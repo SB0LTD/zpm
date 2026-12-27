@@ -1188,6 +1188,17 @@ pub const Window = struct {
                 },
                 else => {},
             },
+            // A line of the tray's menu, asked for by a message: `popup` gives
+            // its own answer back and sends none.
+            w32.WM_COMMAND => {
+                if (lp != 0) return null;
+                const id: u16 = @truncate(wp);
+                for (w.tray orelse return null) |m| if (id != 0 and m.id == id and !m.disabled) {
+                    w.push(.{ .menu = id });
+                    return 0;
+                };
+                return null;
+            },
             WM_WAKE => {
                 w.waking.store(0, .release);
                 w.push(.wake);
@@ -1805,6 +1816,12 @@ test "messages become events" {
         last = e.mouse_move.x;
     };
     try testing.expectApproxEqAbs(699 / w.scale, last, 0.01);
+
+    // The tray's menu by message: only what is in it and can be chosen.
+    w.tray = &.{ .{ .id = 1, .label = "Open" }, .{}, .{ .id = 2, .label = "Not now", .disabled = true } };
+    for ([_]usize{ 2, 0, 7, 1 }) |id| _ = x.SendMessageW(w.hwnd, w32.WM_COMMAND, id, 0);
+    try testing.expectEqual(@as(u16, 1), T.event().?.menu);
+    w.tray = null;
 
     // Keys and text; a pair of halves is one character.
     _ = x.SendMessageW(w.hwnd, w32.WM_KEYDOWN, 'P', 0x0019_0001);

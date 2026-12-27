@@ -5,10 +5,12 @@
 //!
 //! Names as the usual trainers write them: lora_A and lora_B, or lora_down
 //! and lora_up with an alpha, with points or underscores between the parts.
+//! Without an alpha the file's own settings may name one: lora_facts.sig.
 const std = @import("std");
 const safetensors = @import("safetensors");
 const device = @import("device.sig");
 const weights = @import("weights.sig");
+const Facts = @import("lora_facts.sig").Facts;
 const kernels = @import("kernels.sig");
 const nn = @import("nn.sig");
 const Device = device.Device;
@@ -84,9 +86,14 @@ const Part = struct {
     rank: u32 = 0,
     up_rank: u32 = 0,
     alpha: ?f32 = null,
+    /// Over the rank's root.
+    root: bool = false,
+    /// Its name in the file, without the end.
+    stem: []const u8 = "",
 
     fn scale(p: *const Part) f32 {
-        return if (p.alpha) |a| a / @as(f32, @floatFromInt(p.rank)) else 1;
+        const rank: f32 = @floatFromInt(p.rank);
+        return if (p.alpha) |a| a / if (p.root) @sqrt(rank) else rank else 1;
     }
     /// The products read lines of a multiple of 16.
     fn line(p: *const Part) u64 {
@@ -100,18 +107,20 @@ pub const File = struct {
     others: u32 = 0,
     all: u32 = 0,
     used: u32 = 0,
+    facts: Facts = .{},
 
     var storage: [2048]safetensors.TensorInfo = undefined;
 
-    /// The bytes stay as long as this is used.
-    pub fn open(self: *File, bytes: []const u8) Error!void {
+    /// The bytes stay as long as this is used. `beside`: see `Facts.read`.
+    pub fn open(self: *File, bytes: []const u8, beside: []const u8) Error!void {
         self.* = .{};
         const index = safetensors.Index.parse(bytes, &storage) catch |err| return if (err == error.CapacityExceeded) error.OtherKind else error.Damaged;
+        self.facts = try .read(index.file.headerJson(), beside);
         self.all = @intCast(index.tensors.len);
         for (index.tensors) |info| {
             const t = index.view(info.name) orelse return error.Damaged;
             const at = split(info.name) orelse {
-                for ([_][]const u8{ "lokr", "hada", "dora", "oft_", ".diff" }) |kind_name| if (std.mem.indexOf(u8, info.name, kind_name) != null) return error.OtherKind;
+                for ([_][]const u8{ "lokr", "hada", "dora", "magnitude_vector", "oft_", ".diff" }) |kind_name| if (std.mem.indexOf(u8, info.name, kind_name) != null) return error.OtherKind;
                 self.others += 1;
                 continue;
             };
@@ -141,6 +150,7 @@ pub const File = struct {
             const rank = if (at.what == .down) info.shape[0] else info.shape[1];
             if (long != if (at.what == .down) to.place.inputs() else to.place.outputs()) return error.NotForThis;
             if (rank == 0 or rank > max_rank) return error.OtherKind;
+            part.stem = at.stem;
             if (at.what == .down) {
                 part.down = tensor;
                 part.rank = @intCast(rank);
@@ -152,6 +162,9 @@ pub const File = struct {
         for (&self.parts) |*block| {
             for (block) |*p| {
                 if ((p.down == null) != (p.up == null) or p.rank != p.up_rank) return error.Damaged;
+                if (p.down == null or p.alpha != null) continue;
+                p.alpha = try self.facts.of(p.stem);
+                p.root = self.facts.root;
             }
             // Some files hold the same change twice, for two programs.
             if (block[@intFromEnum(Place.qkv)].down != null) for ([_]Place{ .q, .k, .v }) |x| {
@@ -192,7 +205,7 @@ fn target(stem: []const u8) ?struct { block: usize, place: Place } {
     if (stem.len > buf.len) return null;
     var s = buf[0..stem.len];
     for (s, stem) |*c, x| c.* = if (x == '.') '_' else x;
-    for ([_][]const u8{ "base_model_model_", "lora_unet_", "lora_transformer_", "diffusion_model_", "transformer_" }) |p| {
+    for ([_][]const u8{ "base_model_model_", "model_", "lora_unet_", "lora_transformer_", "diffusion_model_", "transformer_" }) |p| {
         if (std.mem.startsWith(u8, s, p)) s = s[p.len..];
     }
     const groups = [_]struct { []const u8, usize, usize }{ .{ "noise_refiner_", 0, refiners }, .{ "context_refiner_", refiners, refiners }, .{ "layers_", 2 * refiners, main_layers } };
@@ -329,6 +342,8 @@ test "names of all usual forms" {
         .{ "lora_unet_context_refiner_1_attention_qkv", 3, .qkv },
         .{ "noise_refiner.0.adaLN_modulation.0", 0, .turn },
         .{ "layers.3.attention.out", 7, .out },
+        .{ "model.diffusion_model.layers.3.attention.out", 7, .out },
+        .{ "base_model.model.diffusion_model.layers.3.attention.to_k", 7, .k },
         .{ "layers.30.attention.out", null, null },
         .{ "context_refiner.0.adaLN_modulation.0", null, null },
         .{ "lora_te_layers_1_mlp", null, null },

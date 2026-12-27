@@ -100,6 +100,11 @@ pub const Encoder = struct {
         for (0..layers_run) |i| _ = try self.layer(i);
     }
 
+    /// How its matrices are written.
+    pub fn kind(self: *const Encoder) Error!device.Type {
+        return (try self.layer(layers_run - 1)).down.from.kind;
+    }
+
     /// <|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n
     pub fn tokens(self: *Encoder, prompt: []const u8, out: *[max_tokens]u32) error{ TooLong, NotText, WrongModel }!Tokens {
         const S = struct {
@@ -213,7 +218,7 @@ pub const Encoder = struct {
 
     fn runLayer(self: *const Encoder, d: *Device, index: usize, n: u64, turns: u64, x: u64) Error!void {
         const l = try self.layer(index);
-        const kind = device.width(d.operand);
+        const wide = device.width(d.operand);
         const mark = d.used;
         defer d.used = mark;
         const norm = try nn.vector(d, l.norm);
@@ -223,11 +228,11 @@ pub const Encoder = struct {
         {
             const inside = d.used;
             defer d.used = inside;
-            const in = try d.take(n * width * kind);
+            const in = try d.take(n * width * wide);
             try nn.normed(d, x, n, width, epsilon, norm, 0, in);
-            const q = try d.take(n * heads * lanes * kind);
-            const k = try d.take(n * key_heads * lanes * kind);
-            const v = try d.take(n * key_heads * lanes * kind);
+            const q = try d.take(n * heads * lanes * wide);
+            const k = try d.take(n * key_heads * lanes * wide);
+            const v = try d.take(n * key_heads * lanes * wide);
             const y = try d.take(n * heads * lanes * 4);
             const rms = try d.take(n * heads * 4);
             try l.q.apply(d, in, n, y, 0);
@@ -241,7 +246,7 @@ pub const Encoder = struct {
             try l.out.apply(d, q, n, y, 0);
             try d.run(.add, n * width, .{ .p = .{ x, y, 0, 0, 0, 0 } });
         }
-        const in = try d.take(n * width * kind);
+        const in = try d.take(n * width * wide);
         const y = try d.take(n * width * 4);
         try nn.normed(d, x, n, width, epsilon, forward_norm, 0, in);
         const gate = try l.gate.unpack(d);

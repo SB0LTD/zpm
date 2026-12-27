@@ -2,12 +2,14 @@
 //! src/core/media_protocol.sig on standard input and output, logs on
 //! standard error.
 //!
-//!   image_engine [--manifest FILE] [--models FOLDER] [--threads N] [--processor]
+//!   image_engine [--manifest FILE] [--models FOLDER] [--threads N] [--card N] [--processor]
 //!
 //! What it offers stands in its manifest, "image_engine.media.json" beside
 //! the program. The `path` of a model is a folder with transformer.gguf,
 //! text_encoder.gguf and vae.safetensors of Z-Image-Turbo. A path that is not
 //! absolute is below --models.
+//!
+//! --card takes another card than the first, counted from 0.
 //!
 //! --processor works without a card. It is there for tests: a small picture
 //! takes minutes.
@@ -29,6 +31,7 @@ var host: stdio.Host = undefined;
 var io: std.Io = undefined;
 var pool: Pool = .{};
 var on_processor = false;
+var card_number: u8 = 0;
 
 fn now() u64 {
     return host.nowNs();
@@ -125,15 +128,59 @@ const Job = struct {
 
 const Map = std.Io.File.MemoryMap;
 
+/// The model's three files: names in its folder, or whole paths.
+const Names = struct {
+    text: Text = .{},
+    transformer: Text = .{},
+    vae: Text = .{},
+
+    const Text = struct {
+        buf: [1024]u8 = undefined,
+        len: usize = 0,
+
+        fn get(t: *const Text) []const u8 {
+            return t.buf[0..t.len];
+        }
+    };
+    /// "" and `usual` alike mean the file that comes with the model.
+    fn set(t: *Text, job: *const Job, name: []const u8, usual: []const u8) !void {
+        const x = std.mem.trim(u8, if (name.len == 0) usual else name, " \t\"");
+        if (x.len == 0 or x.len > t.buf.len) return job.refuse(.unsupported_option, "The name of one of the model's files is too long or empty.");
+        @memcpy(t.buf[0..x.len], x);
+        t.len = x.len;
+    }
+    fn of(job: *const Job, o: *const Options) !Names {
+        var n: Names = .{};
+        try set(&n.text, job, o.encoder_file, "text_encoder.gguf");
+        try set(&n.transformer, job, o.transformer_file, "transformer.gguf");
+        try set(&n.vae, job, o.vae_file, "vae.safetensors");
+        return n;
+    }
+    fn sum(n: *const Names) u64 {
+        var h: std.hash.Wyhash = .init(9);
+        inline for (.{ &n.text, &n.transformer, &n.vae }) |t| {
+            h.update(t.get());
+            h.update(";");
+        }
+        return h.final();
+    }
+};
+
 const Loaded = struct {
     /// Position in the manifest.
     which: ?usize = null,
     how: limits.Keep = .all,
+    beyond: bool = false,
+    /// Of the files' names; see `Names`.
+    files: u64 = 0,
+    load_ms: u64 = 0,
+    names: Names = .{},
     loras: [limits.max_loras]Map = undefined,
     lora_count: usize = 0,
     /// What the run asked for when they were opened.
     lora_text: [4096]u8 = undefined,
     lora_len: usize = 0,
+    lora_names: [limits.max_loras]Names.Text = undefined,
     guide: ?Map = null,
     maps: [3]Map = undefined,
     map_count: usize = 0,
@@ -143,7 +190,7 @@ const Loaded = struct {
 
     fn map(self: *Loaded, folder: []const u8, name: []const u8) ![]const u8 {
         var full: [4200]u8 = undefined;
-        const path = try std.fmt.bufPrint(&full, "{s}\\{s}", .{ folder, name });
+        const path = if (std.fs.path.isAbsolute(name)) name else try std.fmt.bufPrint(&full, "{s}\\{s}", .{ folder, name });
         self.maps[self.map_count] = gen.mapFile(io, path) catch |err| {
             std.debug.print("image_engine: {s}: {t}\n", .{ path, err });
             return if (err == error.FileNotFound) error.Missing else error.Unreadable;
@@ -189,8 +236,17 @@ const Static = struct {
     var whole_mask: [limits.max_pixels]u8 = undefined;
     var far: [limits.max_pixels]u16 = undefined;
     var options: Options = undefined;
-    var option_words: [4096]u8 = undefined;
+    var option_words: [8192]u8 = undefined;
     var lora_words: [16 << 10]u8 = undefined;
+    /// Settings beside LoRA files.
+    var beside: [256 << 10]u8 = undefined;
+    /// Finds faces; its names lie in its file.
+    var net: gen.faces.Net = undefined;
+    var net_bytes: [2 << 20]u8 = undefined;
+    var net_ready = false;
+    /// For `Options.step_cache`, while a run lasts.
+    var cache: ?[]align(4096) u8 = null;
+    const no_memory: gen.device.Card.Memory = .{ .free = 0, .total = 0 };
     var rgba: [limits.max_pixels * 4]u8 = undefined;
     var file: [png.maxSize(limits.max_pixels / limits.min_side, limits.min_side) + limits.max_side * 8]u8 = undefined;
     var message: [320]u8 = undefined;
@@ -207,29 +263,49 @@ fn trouble() void {
     std.debug.print("image_engine: {s}\n", .{Static.card.trouble(&words_)});
 }
 
+/// How the model is to be loaded.
+const Load = struct {
+    how: limits.Keep,
+    names: Names,
+    beyond: bool,
+    /// Of the first picture.
+    size: ?[2]u32 = null,
+
+    fn of(job: *const Job) !Load {
+        const o = &Static.options;
+        return .{
+            .how = choice(keeps, o.memory) orelse return job.refuse(.unsupported_option, "The model has no such way to use the memory."),
+            .names = try .of(job, o),
+            .beyond = o.anyway,
+        };
+    }
+};
+
 /// Also tells what went wrong.
-fn ready(job: *Job, which: usize, how: limits.Keep) !void {
-    if (loaded.which == which and loaded.how == how) return;
+fn ready(job: *Job, which: usize, load: *const Load) !void {
+    const how = load.how;
+    const sum = load.names.sum();
+    if (loaded.which == which and loaded.how == how and loaded.beyond == load.beyond and loaded.files == sum and (load.size == null or Static.line.holds(load.size.?))) return;
     loaded.drop();
     errdefer loaded.drop();
     const from = now();
     const m = &Static.manifest.models.items[which];
     try say(.{ .loading = .{ .fraction = 0 } });
     const folder = if (std.fs.path.isAbsolute(m.path) or models_folder.len == 0) m.path else std.fmt.bufPrint(&Static.path, "{s}\\{s}", .{ models_folder, m.path }) catch return job.refuse(.internal, "The folder's name is too long.");
-    var files: gen.pipeline.Files = undefined;
-    inline for (.{ "text", "transformer", "vae" }, .{ "text_encoder.gguf", "transformer.gguf", "vae.safetensors" }) |field, name| {
-        @field(files, field) = loaded.map(folder, name) catch |err| return switch (err) {
-            error.Missing => job.refuse(.model_missing, "The model's file " ++ name ++ " is missing."),
-            else => job.refuse(.model_invalid, "The model's file " ++ name ++ " can not be read."),
-        };
+    var files: gen.pipeline.Files = .{ .text = undefined, .transformer = undefined, .vae = undefined, .guided = m.max_guidance != 0, .size = load.size, .beyond = load.beyond };
+    loaded.names = load.names;
+    inline for (.{ "text", "transformer", "vae" }) |field| {
+        const name = @field(loaded.names, field).get();
+        @field(files, field) = loaded.map(folder, name) catch |err| return job.refuse(if (err == error.Missing) .model_missing else .model_invalid, std.fmt.bufPrint(&Static.message, "The model's file {s} {s}.", .{ tail(name), if (err == error.Missing) "is missing" else "can not be read" }) catch unreachable);
     }
     if (on_processor) {
         loaded.memory = System.take(3 << 30) catch return job.refuse(.out_of_memory, "There is not enough memory.");
     } else {
-        Static.card.open() catch |err| {
+        Static.card.openOne(card_number) catch |err| {
             if (err == error.Card or err == error.OutOfMemory) trouble();
             return switch (err) {
-                error.NoDriver, error.NoCard => job.refuse(.device_unavailable, "This model needs an NVIDIA graphics card, and none with a working driver was found."),
+                error.NoCard => if (card_number != 0) job.refuse(.device_unavailable, "This computer has not so many NVIDIA graphics cards as the chosen number says.") else job.refuse(.device_unavailable, "This model needs an NVIDIA graphics card, and none with a working driver was found."),
+                error.NoDriver => job.refuse(.device_unavailable, "This model needs an NVIDIA graphics card, and none with a working driver was found."),
                 error.TooOld => job.refuse(.device_unavailable, "This graphics card is too old for the model: it needs a GeForce RTX 30 or later."),
                 error.OutOfMemory => job.refuse(.out_of_memory, "There is not enough free memory on the graphics card."),
                 error.Card => job.refuse(.device_unavailable, "The graphics card can not be used right now."),
@@ -240,8 +316,7 @@ fn ready(job: *Job, which: usize, how: limits.Keep) !void {
     }
     Static.line.open(files, &pool, if (on_processor) null else &Static.card, loaded.memory orelse &.{}, how) catch |err| switch (err) {
         error.OutOfMemory => {
-            const free = if (on_processor) 0 else (Static.card.memory() catch return job.refuse(.out_of_memory, "There is not enough free memory on the graphics card.")).free;
-            return job.refuse(.out_of_memory, std.fmt.bufPrint(&Static.message, "The graphics card has {d:.1} GB of memory free, and this model needs {d:.1} GB. Close what else uses it.", .{ gigabytes(free), gigabytes(limits.Pipeline.least_bytes) }) catch unreachable);
+            return tooLittle(job);
         },
         error.Card => {
             trouble();
@@ -259,25 +334,84 @@ fn ready(job: *Job, which: usize, how: limits.Keep) !void {
     }
     loaded.which = which;
     loaded.how = how;
-    try say(.{ .ready = .{ .model = m.id, .load_ms = (now() - from) / std.time.ns_per_ms } });
+    loaded.beyond = load.beyond;
+    loaded.files = sum;
+    loaded.load_ms = (now() - from) / std.time.ns_per_ms;
+    try sayReady();
     if (!on_processor) try say(.{ .note = .{ .id = job.run.id, .text = try whereItIs() } });
+}
+
+/// At most 60 letters of a file's name, from its end.
+fn tail(path: []const u8) []const u8 {
+    const name = std.fs.path.basename(path);
+    var from = name.len -| 60;
+    // Not from the middle of a letter.
+    while (from < name.len and name[from] & 0xc0 == 0x80) from += 1;
+    return name[from..];
+}
+fn tooLittle(job: *Job) anyerror {
+    if (on_processor) return job.refuse(.out_of_memory, "There is not enough memory for this size.");
+    const have = if (loaded.which == null) (Static.card.memory() catch Static.no_memory).free else Static.line.whole + limits.spare;
+    return job.refuse(.out_of_memory, std.fmt.bufPrint(&Static.message, "This needs {d:.1} GB of the graphics card's memory, and {d:.1} GB can be had. Close what else uses it, make the picture smaller, or let it go on anyway.", .{ gigabytes(Static.line.needed), gigabytes(have) }) catch unreachable);
+}
+
+/// The build in use, for the app to show.
+fn sayReady() !void {
+    const line = &Static.line;
+    const Facts = @FieldType(media.Event.Ready, "facts");
+    var facts: Facts = .{};
+    var room: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&room);
+    const add = struct {
+        fn one(to: *Facts, out: *std.Io.Writer, name: []const u8, comptime form: []const u8, x: anytype) void {
+            const start = out.end;
+            out.print(form, x) catch {
+                out.end = start;
+                return;
+            };
+            to.add(.{ .name = name, .value = out.buffered()[start..] }) catch return;
+        }
+    }.one;
+    const names = &loaded.names;
+    add(&facts, &w, "Picture model", "{s}, {s}", .{ tail(names.transformer.get()), bits(line.model.blocks[gen.transformer.blocks - 1].qkv.from.kind) });
+    add(&facts, &w, "Text encoder", "{s}, {s}", .{ tail(names.text.get()), bits(line.encoder.kind() catch .f32) });
+    add(&facts, &w, "Picture coder", "{s}", .{tail(names.vae.get())});
+    if (on_processor) add(&facts, &w, "Runs on", "the processor, for tests", .{}) else {
+        add(&facts, &w, "Runs on", "{s}", .{Static.card.name});
+        const all = gen.transformer.blocks;
+        const kept = line.model.kept;
+        add(&facts, &w, "Layers on the card", "{d} of {d}{s}", .{ kept, all, if (kept == all) "" else if (loaded.how == .none) ", as chosen" else ", as more do not fit: the others are sent for each step" });
+        add(&facts, &w, "Memory set aside", "{d:.1} GB{s}", .{ gigabytes(line.whole), if (loaded.beyond) ", more than is free if need be" else "" });
+        add(&facts, &w, "Attention", "our own kernels, 16-bit numbers", .{});
+    }
+    if (loaded.lora_count == 0) add(&facts, &w, "LoRA", "none", .{}) else for (line.model.changes.strengths[0..loaded.lora_count], 0..) |x, i| {
+        if (facts.n == facts.items.len) break;
+        add(&facts, &w, "LoRA", "{s} at {d}, beside the matrices", .{ loaded.lora_names[i].get(), x });
+    }
+    try say(.{ .ready = .{ .model = Static.manifest.models.items[loaded.which.?].id, .load_ms = loaded.load_ms, .facts = facts } });
+}
+fn bits(kind: gen.device.Type) []const u8 {
+    return switch (kind) {
+        .q6_k => "6 bits a weight (Q6_K)",
+        .q8_0 => "8 bits a weight (Q8_0)",
+        .f32 => "32 bits a weight",
+        .f16, .bf16 => "16 bits a weight",
+    };
 }
 
 fn broken(job: *Job) anyerror {
     std.debug.print("image_engine: {s}: {s}\n", .{ gen.weights.file_name, gen.weights.misfit });
-    return job.refuse(.model_invalid, std.fmt.bufPrint(&Static.message, "The model's file {s} is damaged or of another kind. Download it again.", .{gen.weights.file_name}) catch unreachable);
+    const own = gen.weights.file_name;
+    const names = &loaded.names;
+    const name = if (std.mem.eql(u8, own, "text_encoder.gguf")) names.text.get() else if (std.mem.eql(u8, own, "transformer.gguf")) names.transformer.get() else if (std.mem.eql(u8, own, "vae.safetensors")) names.vae.get() else own;
+    return job.refuse(.model_invalid, std.fmt.bufPrint(&Static.message, "The model's file {s} is damaged or of another kind. Download it again.", .{tail(name)}) catch unreachable);
 }
 
 /// What was loaded, how, and where it is.
 fn whereItIs() ![]const u8 {
     const model = &Static.line.model;
     const all = gen.transformer.blocks;
-    const kind = switch (model.blocks[all - 1].qkv.from.kind) {
-        .q6_k => "6 bits a weight (Q6_K)",
-        .q8_0 => "8 bits a weight (Q8_0)",
-        .f32 => "32 bits a weight",
-        .f16, .bf16 => "16 bits a weight",
-    };
+    const kind = bits(model.blocks[all - 1].qkv.from.kind);
     const taken = gigabytes(Static.line.whole);
     if (model.kept == all) return std.fmt.bufPrint(&Static.message, "Loaded with {s}, all on the graphics card. {d:.1} GB of its memory is set aside.", .{ kind, taken });
     const why = if (loaded.how == .none) "as chosen" else "as the card has too little free memory";
@@ -351,25 +485,31 @@ fn changed(job: *Job, m: *const media.Model) !void {
     const from = now();
     const line = &Static.line;
     var bad: usize = 0;
-    line.change(&.{}, &.{}, &bad) catch unreachable;
+    line.change(&.{}, &.{}, &.{}, &bad) catch unreachable;
     loaded.dropLoras();
     // Without them, whatever happens now.
     errdefer {
-        line.change(&.{}, &.{}, &bad) catch unreachable;
+        line.change(&.{}, &.{}, &.{}, &bad) catch unreachable;
         loaded.dropLoras();
     }
     var bytes: [limits.max_loras][]const u8 = undefined;
+    var beside: [limits.max_loras][]const u8 = undefined;
+    var beside_room: []u8 = &Static.beside;
     var strengths: [limits.max_loras]f32 = undefined;
     for (loras, 0..) |l, i| {
-        loaded.loras[i] = gen.mapFile(io, l.path) catch |err| {
+        var room: [4400]u8 = undefined;
+        var path = l.path;
+        loaded.loras[i] = openLora(&path, &room) catch |err| {
             std.debug.print("image_engine: {s}: {t}\n", .{ l.path, err });
             return about(job, .input_invalid, l.path, "can not be opened");
         };
         loaded.lora_count += 1;
+        beside[i] = settingsOf(path, beside_room);
+        beside_room = beside_room[beside[i].len..];
         bytes[i] = loaded.loras[i].memory;
         strengths[i] = l.strength;
     }
-    line.change(bytes[0..loras.len], strengths[0..loras.len], &bad) catch |err| return switch (err) {
+    line.change(bytes[0..loras.len], beside[0..loras.len], strengths[0..loras.len], &bad) catch |err| return switch (err) {
         error.OutOfMemory => job.refuse(.out_of_memory, "There is not enough free memory on the graphics card for these LoRA files."),
         error.Damaged => about(job, .input_invalid, loras[bad].path, "is damaged"),
         error.NotForThis => about(job, .input_invalid, loras[bad].path, "holds nothing for this model: it is no LoRA, or one for another model"),
@@ -381,11 +521,74 @@ fn changed(job: *Job, m: *const media.Model) !void {
     for (loras, line.model.changes.files[0..loras.len]) |l, *f| if (f.others != 0) {
         try say(.{ .note = .{ .id = job.run.id, .text = try std.fmt.bufPrint(&Static.message, "The LoRA {s} also changes parts this engine leaves as they are ({d} of {d} tensors).", .{ short(l.path), f.others, f.all }) } });
     };
+    if (loras.len != 0) {
+        // What is in use now, and on what of the model.
+        var w: std.Io.Writer = .fixed(&Static.message);
+        for (loras, line.model.changes.files[0..loras.len], 0..) |l, *f, i| {
+            const before = w.end;
+            w.print("{s}{s} at {d} ({d} matrices)", .{ if (i == 0) "In use: " else ", ", short(l.path), l.strength, f.used }) catch {
+                w.end = before;
+                break;
+            };
+        }
+        try say(.{ .note = .{ .id = job.run.id, .text = w.buffered() } });
+    }
+    for (loras, loaded.lora_names[0..loras.len]) |l, *n| {
+        const name = short(l.path);
+        @memcpy(n.buf[0..name.len], name);
+        n.len = name.len;
+    }
     @memcpy(loaded.lora_text[0..all.len], all);
     loaded.lora_len = all.len;
+    try sayReady();
 }
-fn short(path: []const u8) []const u8 {
+/// The file, or the one in a folder of that name. `path` becomes its own.
+fn openLora(path: *[]const u8, room: []u8) !Map {
+    return gen.mapFile(io, path.*) catch |err| {
+        const end = ".safetensors";
+        const folder = path.*[0 .. path.len - end.len];
+        for (whole_names) |name| {
+            const other = std.fmt.bufPrint(room, "{s}\\{s}", .{ folder, name }) catch return err;
+            const map = gen.mapFile(io, other) catch continue;
+            path.* = other;
+            return map;
+        }
+        return err;
+    };
+}
+/// As diffusers, our own trainer and PEFT call it: the folder has the name.
+const whole_names = [_][]const u8{ "pytorch_lora_weights.safetensors", "adapter_model.safetensors" };
+
+/// The settings in the same folder, for a file that has them there; "": none.
+fn settingsOf(path: []const u8, out: []u8) []const u8 {
     const name = std.fs.path.basename(path);
+    const file = if (std.ascii.eqlIgnoreCase(name, whole_names[0])) "about.json" else if (std.ascii.eqlIgnoreCase(name, whole_names[1])) "adapter_config.json" else return "";
+    var room: [4400]u8 = undefined;
+    const full = std.fmt.bufPrint(&room, "{s}{s}", .{ path[0 .. path.len - name.len], file }) catch return "";
+    const got = std.Io.Dir.cwd().readFile(io, full, out) catch return "";
+    // Cut off: not all of it was read.
+    return if (got.len == out.len) "" else got;
+}
+
+/// The words the files in use were taught with, unless the prompt has them.
+fn tellWords(job: *const Job) !void {
+    for (Static.line.model.changes.files[0..loaded.lora_count]) |*f| {
+        const words_ = f.facts.trigger();
+        if (words_.len == 0 or std.ascii.findIgnoreCase(job.run.prompt, words_) != null) continue;
+        try say(.{ .note = .{ .id = job.run.id, .text = try std.fmt.bufPrint(&Static.message, "A LoRA in use was taught with \"{s}\". Words that are not in the text can not call it.", .{words_}) } });
+    }
+}
+
+/// The name to tell: of the file, or of its folder where all files are called
+/// the same. A run of our own trainer has its result one deeper.
+fn short(path: []const u8) []const u8 {
+    var name = std.fs.path.basename(path);
+    for (whole_names) |same| if (std.ascii.eqlIgnoreCase(name, same)) {
+        var folder = std.fs.path.dirname(path) orelse break;
+        if (std.ascii.eqlIgnoreCase(std.fs.path.basename(folder), "result")) folder = std.fs.path.dirname(folder) orelse folder;
+        name = std.fs.path.basename(folder);
+        break;
+    };
     return name[0..@min(name.len, 120)];
 }
 fn about(job: *Job, code: media.Code, path: []const u8, comptime what: []const u8) anyerror {
@@ -447,6 +650,11 @@ fn open(job: *const Job, path: []const u8, comptime what: []const u8, like: ?Siz
 /// The manifest's own options.
 const Options = struct {
     shift: f64 = 3,
+    /// 0: the same; otherwise see `Plan.shift_large`.
+    shift_large: f64 = 0,
+    /// For a model with guidance: see `limits.Guidance`.
+    rescale: f64 = 0,
+    fast_guidance: bool = false,
     sampler: []const u8 = "",
     schedule: []const u8 = "",
     variation: f64 = 0,
@@ -455,11 +663,31 @@ const Options = struct {
     larger: f64 = 1,
     /// How much of the enlarged picture is drawn anew.
     redraw: f64 = 0.4,
+    /// How it is enlarged, and the steps of that pass; 0: as many.
+    larger_by: []const u8 = "",
+    larger_steps: f64 = 0,
+    /// Faces are found in the finished picture and drawn anew, enlarged.
+    faces: bool = false,
+    face_redraw: f64 = 0.5,
+    /// How sure one must be, 0 to 1, and its least side in pixels.
+    face_sure: f64 = 0.6,
+    face_least: f64 = 24,
+    face_steps: f64 = 0,
+    /// What stands there; none: the prompt.
+    face_words: []const u8 = "",
     /// `inpaint`: only the marked place, enlarged.
     closer: bool = false,
     /// Files that change the model a little; see readLoras.
     loras: []const u8 = "",
     memory: []const u8 = "",
+    /// Other files than those that come with the model.
+    transformer_file: []const u8 = "",
+    encoder_file: []const u8 = "",
+    vae_file: []const u8 = "",
+    /// Larger pictures than were tried, and more memory than is free.
+    anyway: bool = false,
+    /// See limits.Wish.cache; 0: none.
+    step_cache: f64 = 0,
     /// `reference`: what is taken from the picture, how much it counts and
     /// on which part of the way.
     guide: []const u8 = "",
@@ -467,9 +695,33 @@ const Options = struct {
     guide_from: f64 = 0,
     guide_until: f64 = 1,
 };
-/// Whether every member of an object without inner ones is an option; the
-/// parser passes over others.
-fn known(object: []const u8) bool {
+fn optionOf(m: *const media.Model, id: []const u8) ?*const media.Option {
+    return for (m.options.slice()) |*o| {
+        if (std.mem.eql(u8, o.id, id)) break o;
+    } else null;
+}
+/// What the run asks for, and for the rest what the description says is
+/// usual.
+fn readOptions(job: *Job, m: *const media.Model) !void {
+    const o = &Static.options;
+    o.* = .{};
+    const info = @typeInfo(Options).@"struct";
+    inline for (info.field_names, info.field_types) |name, T| if (optionOf(m, name)) |own| switch (T) {
+        f64 => @field(o, name) = own.usual,
+        bool => @field(o, name) = own.usual != 0,
+        else => if (own.kind == .choice and own.usual >= 0 and own.usual < @as(f64, @floatFromInt(own.choices.n))) {
+            @field(o, name) = own.choices.items[@intFromFloat(own.usual)];
+        },
+    };
+    const json = job.run.options.json;
+    if (json.len == 0) return;
+    var room: media.Room = .{ .buf = &Static.option_words };
+    media.shape.parse(Options, o, json, &room) catch return job.refuse(.unsupported_option, "One of the model's own settings can not be read.");
+    if (!known(m, json)) return job.refuse(.unsupported_option, "This model does not have one of the settings that were sent.");
+}
+/// Whether every member of an object without inner ones is an option of this
+/// model; the parser passes over others.
+fn known(m: *const media.Model, object: []const u8) bool {
     var i: usize = 0;
     while (std.mem.indexOfScalarPos(u8, object, i, '"')) |start| {
         var end = start + 1;
@@ -481,13 +733,15 @@ fn known(object: []const u8) bool {
         for (std.meta.fieldNames(Options)) |name| {
             if (std.mem.eql(u8, name, object[start + 1 .. end])) break;
         } else return false;
+        if (optionOf(m, object[start + 1 .. end]) == null) return false;
     }
     return true;
 }
-const samplers = [_]struct { []const u8, limits.Sampler }{ .{ "Euler", .euler }, .{ "Euler a", .euler_a }, .{ "DPM++ 2M", .dpm_2m } };
+const samplers = [_]struct { []const u8, limits.Sampler }{ .{ "Euler", .euler }, .{ "Euler a", .euler_a }, .{ "DPM++ 2M", .dpm_2m }, .{ "DPM++ 2M SDE", .dpm_2m_sde }, .{ "UniPC 2M", .unipc } };
+const ways = [_]struct { []const u8, Way }{ .{ "Bicubic", .bicubic }, .{ "Lanczos", .lanczos }, .{ "In the latents", .latents } };
 const keeps = [_]struct { []const u8, limits.Keep }{ .{ "Automatic", .all }, .{ "Low", .none } };
 const guides = [_]struct { []const u8, gen.outline.Kind }{ .{ "Edges", .edges }, .{ "Lines of a drawing", .drawing }, .{ "Light and dark", .grey }, .{ "Ready made", .as_it_is } };
-const spreads = [_]struct { []const u8, gen.schedule.Plan.Spread }{ .{ "Even", .even }, .{ "More at both ends", .ends } };
+const spreads = [_]struct { []const u8, gen.schedule.Plan.Spread }{ .{ "Even", .even }, .{ "Karras", .karras }, .{ "Exponential", .exponential }, .{ "More at both ends", .ends } };
 
 /// The first is the usual one.
 fn choice(list: anytype, name: []const u8) ?@TypeOf(list[0][1]) {
@@ -495,6 +749,8 @@ fn choice(list: anytype, name: []const u8) ?@TypeOf(list[0][1]) {
     for (list) |x| if (std.mem.eql(u8, x[0], name)) return x[1];
     return null;
 }
+
+const Way = enum { bicubic, lanczos, latents };
 
 const Rect = struct { x: u32, y: u32, wide: u32, high: u32 };
 
@@ -505,7 +761,10 @@ const Work = struct {
     wish: limits.Wish,
     /// A second pass on an enlarged picture.
     larger: ?Size = null,
+    way: Way = .bicubic,
+    larger_steps: u32 = 0,
     redraw: f32 = 0,
+    faces: bool = false,
     /// The part of the painted picture that is the result; null: all.
     cut: ?Rect = null,
     /// The part of `Static.whole` that is worked on.
@@ -521,31 +780,47 @@ fn work(job: *Job) !void {
     const m = &Static.manifest.models.items[which];
     if (r.task != .image or !m.can(.image) or !m.does(r.workflow)) return job.refuse(.unsupported_option, "This model can not do this.");
     if (r.load_only) {
+        try readOptions(job, m);
         const o = &Static.options;
-        o.* = .{};
-        var room: media.Room = .{ .buf = &Static.option_words };
-        if (r.options.json.len != 0) media.shape.parse(Options, o, r.options.json, &room) catch return job.refuse(.unsupported_option, "One of the model's own settings can not be read.");
-        return ready(job, which, choice(keeps, o.memory) orelse return job.refuse(.unsupported_option, "The model has no such way to use the memory."));
+        const load: Load = try .of(job);
+        var loras: [limits.max_loras]Lora = undefined;
+        _ = try readLoras(job, o.loras, "", &loras, &Static.lora_words);
+        try ready(job, which, &load);
+        return changed(job, m);
     }
     // Everything that can be wrong with the run first: loading takes time.
-    if (std.mem.trim(u8, r.negative, " \r\n\t").len != 0) return job.refuse(.unsupported_option, "This model does not take words for what to leave out.");
-    if (r.guidance) |g| if (g != 0) return job.refuse(.unsupported_option, "This model has no guidance setting.");
+    const guidance = r.guidance orelse m.guidance;
+    if (m.max_guidance == 0) {
+        if (guidance != 0) return job.refuse(.unsupported_option, "This model has no guidance setting.");
+    } else if (!(guidance >= 0 and guidance <= m.max_guidance)) return job.refuse(.unsupported_option, std.fmt.bufPrint(&Static.message, "This model's guidance lies between 0 and {d}.", .{m.max_guidance}) catch unreachable);
+    if (guidance == 0 and std.mem.trim(u8, r.negative, " \r\n\t").len != 0) return job.refuse(.unsupported_option, if (m.max_guidance == 0) "This model does not take words for what to leave out." else "Words for what to leave out need guidance above 0.");
+    if (r.negative.len > gen.text.max_prompt / 2) return job.refuse(.input_too_large, "The text for what to leave out is too long.");
     const guided_by: usize = if (r.workflow == .reference) 1 else 0;
     if (r.references.n > guided_by) return job.refuse(.unsupported_option, if (guided_by == 1) "This model takes one picture to go by." else "This model does not take further pictures.");
     if (r.references.n < guided_by) return job.refuse(.input_invalid, "There is no picture to go by.");
+    try readOptions(job, m);
     const o = &Static.options;
-    o.* = .{};
-    if (r.options.json.len != 0) {
-        var room: media.Room = .{ .buf = &Static.option_words };
-        media.shape.parse(Options, o, r.options.json, &room) catch return job.refuse(.unsupported_option, "One of the model's own settings can not be read.");
-        if (!known(r.options.json)) return job.refuse(.unsupported_option, "This model does not have one of the settings that were sent.");
-    }
     var wish: limits.Wish = .{ .wide = 0, .high = 0, .variation_seed = 0 };
-    if (!(o.shift >= 1 and o.shift <= 12)) return job.refuse(.unsupported_option, "The shift lies between 1 and 12.");
+    if (!(o.shift >= 1 and o.shift <= gen.schedule.max_shift)) return job.refuse(.unsupported_option, "The shift lies between 1 and 100.");
+    if (o.shift_large != 0 and !(o.shift_large >= 1 and o.shift_large <= gen.schedule.max_shift)) return job.refuse(.unsupported_option, "The shift for large pictures lies between 1 and 100, or is 0 for none.");
+    if (!(o.rescale >= 0 and o.rescale <= 1)) return job.refuse(.unsupported_option, "How far guidance is evened out lies between 0 and 1.");
+    if (guidance == 0 and (o.rescale != 0 or o.fast_guidance)) return job.refuse(.unsupported_option, "A setting for guidance needs guidance above 0.");
+    wish.guidance = .{ .amount = @floatCast(guidance), .rescale = @floatCast(o.rescale), .short = o.fast_guidance };
     if (!(o.variation >= 0 and o.variation <= 1)) return job.refuse(.unsupported_option, "The variation lies between 0 and 1.");
     if (!(o.variation_seed >= 0 and o.variation_seed <= 0x1p53)) return job.refuse(.unsupported_option, "The variation's seed is a whole number.");
     if (!(o.larger >= 1 and o.larger <= 4)) return job.refuse(.unsupported_option, "The picture can be made 1 to 4 times as large.");
     if (!(o.redraw > 0 and o.redraw <= 1)) return job.refuse(.unsupported_option, "How much is drawn anew lies above 0 and is at most 1.");
+    const way = choice(ways, o.larger_by) orelse return job.refuse(.unsupported_option, "The model has no such way to enlarge.");
+    const most_own: f64 = @floatFromInt(@min(limits.max_steps, m.max_steps));
+    inline for (.{ o.larger_steps, o.face_steps }) |x| if (!(x >= 0 and x <= most_own and x == @trunc(x))) return job.refuse(.unsupported_option, "The steps of a further pass are a whole number, not above the model's most.");
+    if (!(o.face_redraw > 0 and o.face_redraw <= 1)) return job.refuse(.unsupported_option, "How much of a face is drawn anew lies above 0 and is at most 1.");
+    if (!(o.face_sure >= 0.1 and o.face_sure <= 1)) return job.refuse(.unsupported_option, "How sure a face must be lies between 0.1 and 1.");
+    if (!(o.face_least >= 0 and o.face_least <= limits.max_side)) return job.refuse(.unsupported_option, "The least side of a face lies between 0 and 2048 pixels.");
+    if (o.face_words.len > gen.text.max_prompt / 2) return job.refuse(.input_too_large, "The text for the faces is too long.");
+    if (o.faces) switch (r.workflow) {
+        .create, .transform, .reference => try facesReady(job, m),
+        else => return job.refuse(.unsupported_option, "Faces are drawn anew in new and changed pictures only."),
+    };
     if (o.larger != 1 and r.workflow != .create) return job.refuse(.unsupported_option, "The second pass that makes a picture larger is only for new pictures.");
     if (o.closer and r.workflow != .inpaint) return job.refuse(.unsupported_option, "Working on the marked place alone needs a marked place.");
     if (!(o.guide_strength >= 0 and o.guide_strength <= 2)) return job.refuse(.unsupported_option, "The picture to go by counts 0 to 2.");
@@ -554,9 +829,11 @@ fn work(job: *Job) !void {
     wish.variation = @floatCast(o.variation);
     wish.variation_seed = @intFromFloat(o.variation_seed);
     wish.sampler = choice(samplers, o.sampler) orelse return job.refuse(.unsupported_option, "The model has no such sampler.");
-    const how = choice(keeps, o.memory) orelse return job.refuse(.unsupported_option, "The model has no such way to use the memory.");
-    wish.plan = .{ .steps = if (r.steps == 0) limits.usual_steps else r.steps, .shift = @floatCast(o.shift), .spread = choice(spreads, o.schedule) orelse return job.refuse(.unsupported_option, "The model has no such schedule.") };
-    if (wish.plan.steps > limits.max_steps) return job.refuse(.unsupported_option, std.fmt.comptimePrint("This model takes at most {d} steps.", .{limits.max_steps}));
+    var load: Load = try .of(job);
+    if (!(o.step_cache >= 0 and o.step_cache <= 1)) return job.refuse(.unsupported_option, "How much a step may differ to be left out lies between 0 and 1.");
+    wish.plan = .{ .steps = if (r.steps == 0) m.steps else r.steps, .shift = @floatCast(o.shift), .shift_large = @floatCast(o.shift_large), .spread = choice(spreads, o.schedule) orelse return job.refuse(.unsupported_option, "The model has no such schedule.") };
+    const most_steps = @min(limits.max_steps, m.max_steps);
+    if (wish.plan.steps > most_steps) return job.refuse(.unsupported_option, std.fmt.bufPrint(&Static.message, "This model takes at most {d} steps.", .{most_steps}) catch unreachable);
     if (r.count == 0 or r.count > max_count) return job.refuse(.unsupported_option, std.fmt.comptimePrint("This engine makes 1 to {d} pictures at a time.", .{max_count}));
     if (std.mem.trim(u8, r.prompt, " \r\n\t").len == 0 and (r.workflow == .create or r.workflow == .inpaint or r.workflow == .reference)) return job.refuse(.input_invalid, "There are no words that say what to make.");
     if (r.prompt.len > gen.text.max_prompt / 2) return job.refuse(.input_too_large, "The text is too long for a picture.");
@@ -569,10 +846,10 @@ fn work(job: *Job) !void {
     }
     if (r.workflow == .inpaint and r.mask.len == 0) return job.refuse(.input_invalid, "The place to change is not marked.");
     var cropped = false;
-    var todo: Work = .{ .size = .{ .wide = if (r.width == 0) 1024 else r.width, .high = if (r.height == 0) 1024 else r.height }, .wish = wish, .redraw = @floatCast(o.redraw) };
+    var todo: Work = .{ .size = .{ .wide = if (r.width == 0) 1024 else r.width, .high = if (r.height == 0) 1024 else r.height }, .wish = wish, .redraw = @floatCast(o.redraw), .way = way, .larger_steps = @intFromFloat(o.larger_steps), .faces = o.faces };
     switch (r.workflow) {
         .create, .transform, .reference => {
-            const most = @min(limits.max_pixels, if (m.max_pixels == 0) limits.usual_pixels else m.max_pixels);
+            const most = if (o.anyway) limits.max_pixels else @min(limits.max_pixels, if (m.max_pixels == 0) limits.usual_pixels else m.max_pixels);
             if (!limits.sizeFits(todo.size.wide, todo.size.high) or todo.size.count() > most) return job.refuse(.unsupported_option, std.fmt.bufPrint(&Static.message, "This model makes pictures with sides of {d} to {d} pixels in steps of {d}, and at most {d} pixels in all.", .{ limits.min_side, limits.max_side, limits.grid, most }) catch unreachable);
             if (r.workflow == .create and o.larger > 1) {
                 todo.larger = try enlarged(job, todo.size, o.larger);
@@ -616,8 +893,21 @@ fn work(job: *Job) !void {
     // A mistake in the list is told before anything is loaded.
     var loras: [limits.max_loras]Lora = undefined;
     _ = try readLoras(job, Static.options.loras, "", &loras, &Static.lora_words);
-    try ready(job, which, how);
+    load.size = .{ todo.size.wide, todo.size.high };
+    try ready(job, which, &load);
+    if (o.step_cache != 0) {
+        // Of the larger of the passes that the model sees whole.
+        const n = limits.Pipeline.cacheFloats(todo.size.wide, todo.size.high, todo.wish.guidance.amount != 0);
+        Static.cache = System.take(@max(n, limits.Pipeline.cacheFloats(1536, 1088, todo.wish.guidance.amount != 0)) * 4) catch return job.refuse(.out_of_memory, "There is not enough main memory for leaving out steps.");
+        todo.wish.cache = @floatCast(o.step_cache);
+        todo.wish.cache_memory = std.mem.bytesAsSlice(f32, Static.cache.?);
+    }
+    defer if (Static.cache) |c| {
+        System.give(c);
+        Static.cache = null;
+    };
     try changed(job, m);
+    try tellWords(job);
     if (todo.wish.guide) |g| {
         try guided(job, m);
         // What was found in the picture, to look at while the first step runs.
@@ -635,8 +925,9 @@ fn work(job: *Job) !void {
     if (cropped) try say(.{ .note = .{ .id = r.id, .text = "The picture had another shape: its edges were left out." } });
     make(job, &todo) catch |err| switch (err) {
         error.OutOfMemory => {
+            const told = tooLittle(job);
             loaded.drop();
-            return job.refuse(.out_of_memory, "There is not enough free memory on the graphics card for this size.");
+            return told;
         },
         error.Card => {
             trouble();
@@ -691,6 +982,38 @@ fn extension(job: *Job, todo: *Work) !void {
     };
 }
 
+/// The place from `low` to `high`, marked in `Static.whole_mask`, enlarged
+/// with what is around it, as the picture to work on. False: it is large
+/// enough as it is; with `always` only if it would have to be made smaller.
+fn enlargePlace(job: *Job, todo: *Work, low: [2]u32, high: [2]u32, always: bool) !bool {
+    const own = todo.whole;
+    // The place and as much around it as shows where it belongs.
+    const around = @max(64, @max(high[0] - low[0], high[1] - low[1]));
+    const x = low[0] -| around;
+    const y = low[1] -| around;
+    const box: Rect = .{ .x = x, .y = y, .wide = @min(own.wide, high[0] + around) - x, .high = @min(own.high, high[1] + around) - y };
+    const share = @sqrt(1024 * 1024 / (@as(f64, @floatFromInt(box.wide)) * @as(f64, @floatFromInt(box.high))));
+    if (always and share < 0.8) return false;
+    const grown = std.math.clamp(share, 1, 4);
+    // A large place gains nothing, and all of the picture tells more.
+    if (!always and grown < 1.5 and own.count() <= limits.usual_pixels) return false;
+    var side: [2]u32 = undefined;
+    for (&side, [_]u32{ box.wide, box.high }) |*to, from| to.* = @intFromFloat(std.math.clamp(@round(@as(f64, @floatFromInt(from)) * grown / limits.grid) * limits.grid, limits.min_side, limits.max_side));
+    todo.size = .{ .wide = side[0], .high = side[1] };
+    todo.close = box;
+    // The soft edge is as wide in the picture as without.
+    todo.wish.join.soft = @intFromFloat(@round(@as(f64, @floatFromInt(todo.wish.join.soft)) * grown));
+    const n = @as(usize, box.wide) * box.high;
+    for (0..box.high) |v| @memcpy(Static.rgba[v * box.wide * 3 ..][0 .. box.wide * 3], Static.whole[((box.y + v) * own.wide + box.x) * 3 ..][0 .. box.wide * 3]);
+    const big = Static.file[0 .. todo.size.count() * 3];
+    try scale(job, Static.rgba[0 .. n * 3], .{ .wide = box.wide, .high = box.high }, big, todo.size);
+    floats(big, &Static.source);
+    for (0..todo.size.high) |v| for (0..todo.size.wide) |u| {
+        Static.mask[v * todo.size.wide + u] = Static.whole_mask[(box.y + v * box.high / todo.size.high) * own.wide + box.x + u * box.wide / todo.size.wide];
+    };
+    return true;
+}
+
 fn marked(job: *Job, todo: *Work, closer: bool) !void {
     const own = todo.whole;
     _ = try open(job, job.run.mask, "The mask", own, own, Static.rgba[0 .. own.count() * 3], null);
@@ -706,31 +1029,7 @@ fn marked(job: *Job, todo: *Work, closer: bool) !void {
         };
     };
     if (high[0] == 0) return job.refuse(.input_invalid, "The place to change is not marked.");
-    if (closer) enlarge: {
-        // The place and as much around it as shows where it belongs.
-        const around = @max(64, @max(high[0] - low[0], high[1] - low[1]));
-        const x = low[0] -| around;
-        const y = low[1] -| around;
-        const box: Rect = .{ .x = x, .y = y, .wide = @min(own.wide, high[0] + around) - x, .high = @min(own.high, high[1] + around) - y };
-        const grown = std.math.clamp(@sqrt(1024 * 1024 / (@as(f64, @floatFromInt(box.wide)) * @as(f64, @floatFromInt(box.high)))), 1, 4);
-        // A large place gains nothing, and all of the picture tells more.
-        if (grown < 1.5 and own.count() <= limits.usual_pixels) break :enlarge;
-        var side: [2]u32 = undefined;
-        for (&side, [_]u32{ box.wide, box.high }) |*to, from| to.* = @intFromFloat(std.math.clamp(@round(@as(f64, @floatFromInt(from)) * grown / limits.grid) * limits.grid, limits.min_side, limits.max_side));
-        todo.size = .{ .wide = side[0], .high = side[1] };
-        todo.close = box;
-        // The soft edge is as wide in the picture as without.
-        todo.wish.join.soft = @intFromFloat(@round(@as(f64, @floatFromInt(todo.wish.join.soft)) * grown));
-        const n = @as(usize, box.wide) * box.high;
-        for (0..box.high) |v| @memcpy(Static.rgba[v * box.wide * 3 ..][0 .. box.wide * 3], Static.whole[((box.y + v) * own.wide + box.x) * 3 ..][0 .. box.wide * 3]);
-        const big = Static.file[0 .. todo.size.count() * 3];
-        try scale(job, Static.rgba[0 .. n * 3], .{ .wide = box.wide, .high = box.high }, big, todo.size);
-        floats(big, &Static.source);
-        for (0..todo.size.high) |v| for (0..todo.size.wide) |u| {
-            Static.mask[v * todo.size.wide + u] = Static.whole_mask[(box.y + v * box.high / todo.size.high) * own.wide + box.x + u * box.wide / todo.size.wide];
-        };
-        return;
-    }
+    if (closer and try enlargePlace(job, todo, low, high, false)) return;
     todo.size = .{ .wide = onGrid(own.wide), .high = onGrid(own.high) };
     if (!limits.sizeFits(todo.size.wide, todo.size.high) or todo.size.count() > limits.usual_pixels) return job.refuse(.input_too_large, "The picture is larger than this model can work on as a whole. Make it smaller first, or work on the marked place alone.");
     todo.cut = .{ .x = 0, .y = 0, .wide = own.wide, .high = own.high };
@@ -755,34 +1054,163 @@ fn threes(count: usize) []u8 {
     return Static.rgba[0 .. count * 3];
 }
 
+/// A finished picture, larger, as the source of a second pass.
+fn grow(job: *const Job, in: []const u8, from: Size, to: Size, way: Way) !void {
+    if (way != .lanczos) {
+        const big = Static.file[0 .. to.count() * 3];
+        try scale(job, in, from, big, to);
+        return floats(big, &Static.source);
+    }
+    const memory = System.take((from.count() + @as(usize, from.high) * to.wide) * 3 * 4) catch return job.refuse(.out_of_memory, "There is not enough memory to change the size of the picture.");
+    defer System.give(memory);
+    const all = std.mem.bytesAsSlice(f32, memory);
+    const own = all[0..in.len];
+    floats(in, own);
+    const out = Static.source[0 .. to.count() * 3];
+    gen.enlarge.resize(.lanczos, 3, own, from.high, from.wide, out, to.high, to.wide, all[in.len..]);
+    for (out) |*x| x.* = std.math.clamp(x.*, -1, 1);
+}
+
+const faces_file = "faces\\face_detection_yunet_2023mar.onnx";
+/// Opens the net that finds faces, once.
+fn facesReady(job: *const Job, m: *const media.Model) !void {
+    if (Static.net_ready) return;
+    var room: [4200]u8 = undefined;
+    var full: [4400]u8 = undefined;
+    const path = std.fmt.bufPrint(&full, "{s}\\{s}", .{ try folderOf(job, m, &room), faces_file }) catch return job.refuse(.internal, "The folder's name is too long.");
+    var map = gen.mapFile(io, path) catch |err| return job.refuse(if (err == error.FileNotFound) .model_missing else .model_invalid, if (err == error.FileNotFound) "The file " ++ faces_file ++ " is missing; faces are found with it." else "The file " ++ faces_file ++ " can not be read.");
+    defer map.destroy(io);
+    if (map.memory.len > Static.net_bytes.len) return job.refuse(.model_invalid, "The file " ++ faces_file ++ " is of another kind.");
+    const bytes = Static.net_bytes[0..map.memory.len];
+    @memcpy(bytes, map.memory);
+    Static.net.open(bytes) catch |err| return job.refuse(.model_invalid, if (err == error.Damaged) "The file " ++ faces_file ++ " is damaged." else "The file " ++ faces_file ++ " is of another kind.");
+    Static.net_ready = true;
+}
+
+/// Faces in RGB pixels. The net knows those of 10 to 300 pixels, so it looks
+/// at the picture in two sizes.
+fn findFaces(job: *const Job, rgb: []const u8, size: Size, sure: f32, out: *[gen.faces.max_faces]gen.faces.Face) ![]gen.faces.Face {
+    const memory = System.take(gen.faces.work_bytes) catch return job.refuse(.out_of_memory, "There is not enough memory to look for faces.");
+    defer System.give(memory);
+    var count: usize = 0;
+    const long: f64 = @floatFromInt(@max(size.wide, size.high));
+    for ([_]f64{ gen.faces.max_input, gen.faces.max_input / 2 }) |side| {
+        const k = @min(1, side / long);
+        const small: Size = .{ .wide = @max(32, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(size.wide)) * k)))), .high = @max(32, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(size.high)) * k)))) };
+        const in = Static.file[0 .. small.count() * 3];
+        try scale(job, rgb, size, in, small);
+        var found: [gen.faces.max_faces]gen.faces.Face = undefined;
+        const some = Static.net.find(in, small.wide, small.high, sure, memory, &found) catch |err| {
+            std.debug.print("image_engine: faces: {t}\n", .{err});
+            Static.net_ready = false;
+            return job.refuse(.model_invalid, "The file " ++ faces_file ++ " is of another kind.");
+        };
+        const across = @as(f32, @floatFromInt(size.wide)) / @as(f32, @floatFromInt(small.wide));
+        const down = @as(f32, @floatFromInt(size.high)) / @as(f32, @floatFromInt(small.high));
+        for (some) |f| count = gen.faces.add(out, count, .{ .x = f.x * across, .y = f.y * down, .wide = f.wide * across, .high = f.high * down, .sure = f.sure });
+        if (k == 1) break;
+    }
+    return out[0..count];
+}
+
+/// Each face in the picture in `Static.rgba` once more, enlarged, and back
+/// into it with a soft edge.
+fn fixFaces(job: *Job, todo: *const Work, made: limits.Wish, size: Size, drawn: *Drawn, last: bool) !void {
+    const o = &Static.options;
+    const line = &Static.line;
+    const count = size.count();
+    var room: [gen.faces.max_faces]gen.faces.Face = undefined;
+    @memcpy(Static.whole[0 .. count * 3], threes(count));
+    const found = try findFaces(job, Static.whole[0 .. count * 3], size, @floatCast(o.face_sure), &room);
+    var done: usize = 0;
+    var left: usize = 0;
+    for (found, 0..) |f, n| {
+        // Grown by 10 pixels, inside the picture.
+        const reach = 10;
+        const low = [2]u32{ @intFromFloat(@max(0, f.x - reach)), @intFromFloat(@max(0, f.y - reach)) };
+        const high = [2]u32{ @intFromFloat(std.math.clamp(f.x + f.wide + reach, 0, @as(f32, @floatFromInt(size.wide)))), @intFromFloat(std.math.clamp(f.y + f.high + reach, 0, @as(f32, @floatFromInt(size.high)))) };
+        if (@as(f64, @min(f.wide, f.high)) < o.face_least or low[0] >= high[0] or low[1] >= high[1]) {
+            left += 1;
+            continue;
+        }
+        if (done == 0 and o.face_words.len != 0) _ = try readWords(job, o.face_words);
+        @memset(Static.whole_mask[0..count], 0);
+        for (low[1]..high[1]) |y| @memset(Static.whole_mask[y * size.wide + low[0] .. y * size.wide + high[0]], 255);
+        var wish = todo.wish;
+        wish.seed = made.seed +% n +% 1;
+        wish.variation = 0;
+        wish.guide = null;
+        wish.source = &Static.source;
+        wish.mask = &Static.mask;
+        wish.strength = @floatCast(o.face_redraw);
+        wish.first = null;
+        wish.parts = false;
+        wish.light = false;
+        wish.join = .{ .soft = 1 };
+        if (o.face_steps != 0) wish.plan.steps = @intFromFloat(o.face_steps);
+        var one: Work = .{ .size = size, .wish = wish, .whole = size };
+        if (!try enlargePlace(job, &one, low, high, true)) {
+            left += 1;
+            continue;
+        }
+        one.wish.wide = one.size.wide;
+        one.wish.high = one.size.high;
+        drawn.all = 0;
+        try draw(job, one.wish, drawn);
+        try putBack(job, &one, one.close.?);
+        @memcpy(Static.whole[0 .. count * 3], threes(count));
+        done += 1;
+    }
+    if (done != 0 and !last and o.face_words.len != 0) _ = try readWords(job, job.run.prompt);
+    // `threes` moved the colours together.
+    for (0..count) |i| Static.rgba[i * 4 ..][0..4].* = Static.whole[i * 3 ..][0..3].* ++ [1]u8{255};
+    std.debug.print("image_engine: {d} faces found, {d} drawn anew, at most {d} MB\n", .{ found.len, done, line.d.peak >> 20 });
+    try say(.{ .note = .{ .id = job.run.id, .text = if (found.len == 0) "No face was found." else if (left == 0) try std.fmt.bufPrint(&Static.message, "Faces drawn anew: {d}.", .{done}) else try std.fmt.bufPrint(&Static.message, "Faces drawn anew: {d}. Too small or large enough, so left as they were: {d}.", .{ done, left }) } });
+}
+
+/// True: its end was left out.
+fn readWords(job: *const Job, text: []const u8) !bool {
+    return Static.line.read(text) catch |err| return switch (err) {
+        error.TooLong => job.refuse(.input_too_large, "The text is too long for a picture."),
+        error.NotText => job.refuse(.input_invalid, "The text has damaged letters."),
+        else => err,
+    };
+}
+
 fn make(job: *Job, todo: *const Work) !void {
     const r = job.run;
     const line = &Static.line;
     line.d.stop = .{ .context = job, .requested = &Job.stop };
     try job.progress("reading", 0, 0, 1);
     const read_from = now();
-    const cut = line.read(r.prompt) catch |err| return switch (err) {
-        error.TooLong => job.refuse(.input_too_large, "The text is too long for a picture."),
-        error.NotText => job.refuse(.input_invalid, "The text has damaged letters."),
-        else => err,
-    };
+    const cut = try readWords(job, r.prompt);
     std.debug.print("image_engine: read {d} tokens in {d} ms\n", .{ line.id_count, (now() - read_from) / std.time.ns_per_ms });
     if (cut) try say(.{ .note = .{ .id = r.id, .text = "The text is longer than the model reads: its end was left out." } });
+    if (todo.wish.guidance.amount != 0) {
+        const short_ = line.readLeft(r.negative) catch |err| return switch (err) {
+            error.TooLong => job.refuse(.input_too_large, "The text for what to leave out is too long."),
+            error.NotText => job.refuse(.input_invalid, "The text for what to leave out has damaged letters."),
+            else => err,
+        };
+        if (short_) try say(.{ .note = .{ .id = r.id, .text = "The text for what to leave out is longer than the model reads: its end was left out." } });
+    }
     for (0..r.count) |i| {
         const item: u32 = @intCast(i + 1);
         var wish = todo.wish;
         wish.seed = r.seed +% i;
         var drawn: Drawn = .{ .item = item };
-        if (todo.larger) |_| {
+        if (todo.larger) |to| {
             var room: [gen.schedule.max_steps + 1]f32 = undefined;
-            drawn.all = wish.plan.from(redrawn(todo.redraw), &room).len - 1;
+            var plan = wish.plan;
+            if (todo.larger_steps != 0) plan.steps = todo.larger_steps;
+            drawn.all = plan.sized(to.count() / (limits.grid * limits.grid)).from(redrawn(todo.redraw), &room).len - 1;
         }
         try draw(job, wish, &drawn);
         var size = todo.size;
         if (todo.larger) |to| {
-            const big = Static.file[0 .. to.count() * 3];
-            try scale(job, threes(size.count()), size, big, to);
-            floats(big, &Static.source);
+            try grow(job, threes(size.count()), size, to, todo.way);
+            if (todo.larger_steps != 0) wish.plan.steps = todo.larger_steps;
+            wish.latents = todo.way == .latents;
             wish.wide = to.wide;
             wish.high = to.high;
             wish.source = &Static.source;
@@ -801,6 +1229,7 @@ fn make(job: *Job, todo: *const Work) !void {
             try putBack(job, todo, box);
             size = todo.whole;
         }
+        if (todo.faces) try fixFaces(job, todo, wish, size, &drawn, i + 1 == r.count);
         var path: [2048]u8 = undefined;
         const name = std.fmt.bufPrint(&path, "{s}\\{d}.png", .{ r.out, item }) catch return job.refuse(.internal, "The folder's name is too long.");
         try save(job, name, size.wide, size.high);
@@ -834,6 +1263,7 @@ const Drawn = struct {
     /// Steps done, and how many follow after this pass.
     done: usize = 0,
     all: usize = 0,
+    told_cache: ?u32 = null,
 };
 
 /// One pass of the model; the picture is in `Static.rgba`.
@@ -869,6 +1299,12 @@ fn draw(job: *Job, wish: limits.Wish, drawn: *Drawn) !void {
     job.told_ns = 0;
     try job.progress(if (drawn.all == 0) "decoding" else "enlarging", 0, 0, item);
     try line.finish(&Static.rgba);
+    if (wish.cache != 0 and !wish.parts) {
+        const c = &line.caches[0];
+        std.debug.print("image_engine: {d} of {d} steps left out for the most part\n", .{ c.skipped, own });
+        if (drawn.told_cache != c.skipped) try say(.{ .note = .{ .id = r.id, .text = try std.fmt.bufPrint(&Static.message, "Steps left out for the most part: {d} of {d}.", .{ c.skipped, own }) } });
+        drawn.told_cache = c.skipped;
+    }
     std.debug.print("image_engine: {d}x{d}, {d} steps in {d} ms, decoded in {d} ms, at most {d} MB\n", .{ wish.wide, wish.high, own, (made - from) / std.time.ns_per_ms, (now() - made) / std.time.ns_per_ms, line.d.peak >> 20 });
 }
 
@@ -930,7 +1366,7 @@ fn besideProgram(out: []u8) ![]const u8 {
 }
 
 fn usage() u8 {
-    std.debug.print("image_engine [--manifest FILE] [--models FOLDER] [--threads N] [--processor]\n", .{});
+    std.debug.print("image_engine [--manifest FILE] [--models FOLDER] [--threads N] [--card N] [--processor]\n", .{});
     return 2;
 }
 
@@ -942,7 +1378,7 @@ pub fn main(init: std.process.Init) !u8 {
     var arguments = process.Argv_Iterator.init(init.minimal.args.vector, &Static.argv);
     _ = try arguments.next();
     while (try arguments.next()) |raw| {
-        const name = std.meta.stringToEnum(enum { @"--manifest", @"--models", @"--threads", @"--processor" }, raw) orelse return usage();
+        const name = std.meta.stringToEnum(enum { @"--manifest", @"--models", @"--threads", @"--card", @"--processor" }, raw) orelse return usage();
         if (name == .@"--processor") {
             on_processor = true;
             continue;
@@ -959,6 +1395,7 @@ pub fn main(init: std.process.Init) !u8 {
                 models_folder = Static.models[0..value.len];
             },
             .@"--processor" => unreachable,
+            .@"--card" => card_number = std.fmt.parseInt(u8, value, 10) catch return usage(),
             .@"--threads" => threads = std.fmt.parseInt(usize, value, 10) catch return usage(),
         }
     }

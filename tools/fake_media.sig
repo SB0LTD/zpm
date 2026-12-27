@@ -15,6 +15,10 @@
 //!   deaf            does not listen to a cancel
 //!   stray           a result outside the folder of the run
 //!   silence         a transcript without a word
+//!
+//! It knows two options of the studio's own picture engine: with "anyway" a
+//! run that would "fail" goes on, and "memory" and "loras" stand in what it
+//! says of the loaded model. "--card N" is the card it names there.
 const std = @import("std");
 const media = @import("media_protocol");
 const stdio = @import("engine_stdio");
@@ -133,12 +137,38 @@ fn tone(path: []const u8, ms: u64, text: []const u8, seed: u64) !void {
 
 // ── Runs ────────────────────────────────────────────────────────────────────
 
-const Way = enum { slow, note, fail, refuse, crash, deaf, stray, silence, audible };
+const Way = enum { slow, note, fail, refuse, crash, deaf, stray, silence, audible, tell };
 fn asked(r: *const media.Run, w: Way) bool {
     const text = if (r.prompt.len != 0) r.prompt else if (std.mem.lastIndexOfAny(u8, r.source, "\\/")) |i| r.source[i + 1 ..] else r.source;
     var it = std.mem.tokenizeAny(u8, text, " .,-_\n");
     while (it.next()) |x| if (std.ascii.eqlIgnoreCase(x, @tagName(w))) return true;
     return false;
+}
+
+/// A value of the run's own options, as it stands there; empty: none. Enough
+/// for the ones above, whose texts have no quotation marks.
+fn option(r: *const media.Run, comptime id: []const u8) []const u8 {
+    const name = "\"" ++ id ++ "\":";
+    const at = std.mem.find(u8, r.options.json, name) orelse return "";
+    const rest = r.options.json[at + name.len ..];
+    if (rest.len != 0 and rest[0] == '"') return rest[1 .. std.mem.findScalarPos(u8, rest, 1, '"') orelse return ""];
+    return rest[0 .. std.mem.findAny(u8, rest, ",}") orelse rest.len];
+}
+
+/// What came of the fields that only sound has, in words.
+fn tell(r: *const media.Run) !void {
+    const S = struct {
+        var out: [4000]u8 = undefined;
+    };
+    var b: std.Io.Writer = .fixed(&S.out);
+    try b.print("way {t}, singing {}, lyrics {d}", .{ r.music_way, !r.instrumental, r.lyrics.len });
+    for (r.ranges.slice()) |x| try b.print(", part {d} to {d}", .{ x.from, x.to });
+    for (r.cast.slice(), 1..) |*x, i| try b.print(", speaker {d} {s}", .{ i, if (x.voice_file.len != 0) "copied" else if (x.voice.len != 0) x.voice else "any" });
+    if (r.source.len != 0) try b.writeAll(", with a source");
+    if (r.seconds) |x| try b.print(", {d} s", .{x});
+    if (r.strength) |x| try b.print(", change {d}", .{x});
+    if (r.task == .edit_speech) try b.print(", now: {s}", .{r.voice_text});
+    try say(.{ .note = .{ .id = r.id, .text = b.buffered() } });
 }
 
 fn refuse(r: *const media.Run, code: media.Code, message: []const u8) anyerror {
@@ -161,12 +191,13 @@ fn run(r: *const media.Run) !void {
             if (!asked(r, .deaf) and try stopped(r.id)) return error.Stopped;
             try say(.{ .progress = .{ .id = r.id, .phase = "making", .done = step, .total = steps, .item = @intCast(item) } });
             if (step == steps / 2) {
-                if (asked(r, .fail)) return refuse(r, .out_of_memory, "The graphics card has too little memory for this size.");
+                if (asked(r, .fail) and !std.mem.eql(u8, option(r, "anyway"), "true")) return refuse(r, .out_of_memory, "The graphics card has too little memory for this size.");
                 if (asked(r, .refuse)) return refuse(r, .refused, "");
                 if (asked(r, .crash)) {
                     std.debug.print("scripted: a fault in the middle of the run\n", .{});
                     @as(*allowzero volatile u8, @ptrFromInt(0)).* = 1;
                 }
+                if (asked(r, .tell)) try tell(r);
                 if (asked(r, .note)) try say(.{ .note = .{ .id = r.id, .text = "A note from the engine: this is a test." } });
             }
             if (r.preview and (r.task == .image or r.task == .video) and step % 3 == 0 and step < steps) {
@@ -231,17 +262,41 @@ fn one(r: *const media.Run, item: u32, path: *[1200]u8) !void {
     }
 }
 
-var loaded: [128]u8 = undefined;
-var loaded_len: usize = 0;
-fn load(model: []const u8) !void {
-    if (std.mem.eql(u8, model, loaded[0..loaded_len])) return;
+var loaded: u64 = 0;
+fn load(r: *const media.Run) !void {
+    const memory = if (option(r, "memory").len == 0) "Automatic" else option(r, "memory");
+    const loras = if (option(r, "loras").len == 0) "none" else option(r, "loras");
+    // The same as last time: it is there. (0 is nothing.)
+    var h = std.hash.Wyhash.init(7);
+    for ([_][]const u8{ r.model, memory, loras, option(r, "transformer_file") }) |x| {
+        h.update(x);
+        h.update("\n");
+    }
+    const now = h.final() | 1;
+    if (now == loaded) return;
     for (0..5) |i| {
         try say(.{ .loading = .{ .fraction = @as(f64, @floatFromInt(i)) / 5 } });
         host.sleepMs(step_ms);
     }
-    loaded_len = @min(model.len, loaded.len);
-    @memcpy(loaded[0..loaded_len], model[0..loaded_len]);
-    try say(.{ .ready = .{ .model = model, .load_ms = step_ms * 5 } });
+    loaded = now;
+    var e: media.Event = .{ .ready = .{ .model = r.model, .load_ms = step_ms * 5 } };
+    const facts = &e.ready.facts;
+    // (the names of the graphics cards in --ui-test)
+    facts.add(.{ .name = "Runs on", .value = if (card() == 0) "Test graphics card" else "Best graphics card" }) catch unreachable;
+    facts.add(.{ .name = "Memory", .value = memory }) catch unreachable;
+    facts.add(.{ .name = "LoRA", .value = loras }) catch unreachable;
+    facts.add(.{ .name = "Attention", .value = "asked for a kind that this test engine does not have, so it uses the usual one" }) catch unreachable;
+    try say(e);
+}
+extern "kernel32" fn GetCommandLineW() callconv(.winapi) [*:0]const u16;
+/// The number behind "--card"; without one 0.
+fn card() u8 {
+    const line = std.mem.span(GetCommandLineW());
+    const name = std.unicode.utf8ToUtf16LeStringLiteral("--card ");
+    const at = std.mem.find(u16, line, name) orelse return 0;
+    if (at + name.len >= line.len) return 0;
+    const c = line[at + name.len];
+    return if (c >= '0' and c <= '9') @intCast(c - '0') else 0;
 }
 
 pub fn main() u8 {
@@ -270,7 +325,7 @@ fn work() !void {
             .run => {},
         }
         const from = host.nowNs();
-        try load(S.r.model);
+        try load(&S.r);
         var cancelled = false;
         if (!S.r.load_only) run(&S.r) catch |err| switch (err) {
             error.Told => continue,

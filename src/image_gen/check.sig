@@ -21,6 +21,7 @@ var vae: gen.vae.Vae = undefined;
 var beside: gen.control.Control = undefined;
 var beside_now: [gen.control.layers]gen.transformer.Turned = undefined;
 var now: gen.transformer.Transformer.Time = undefined;
+var line: gen.pipeline.Pipeline = undefined;
 var argv: [32768]u8 = undefined;
 var a_buf: [16 << 20]f32 = undefined;
 var b_buf: [16 << 20]f32 = undefined;
@@ -29,7 +30,7 @@ var folder_bufs: [2][1024]u8 = undefined;
 var half = false;
 var failed = false;
 
-const Part = enum { tokens, text, time, blocks, step, control, decode, encode, speed, all };
+const Part = enum { tokens, text, time, blocks, step, control, decode, encode, walk, speed, all };
 
 fn reference(folder: []const u8, name: []const u8, out: []f32) ![]f32 {
     const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.f32", .{ folder, name });
@@ -159,8 +160,46 @@ const Turn = struct {
     }
 };
 
+/// Levels and samplers against diffusers' schedulers, for a made-up model
+/// that sees sin(3 x + level) as the finished picture. Needs no model file.
+fn walk(refs: []const u8) !void {
+    const Plan = gen.schedule.Plan;
+    for ([_]Plan.Spread{ .karras, .exponential }) |spread| for ([_]Plan{ .{ .steps = 8, .shift = 3 }, .{ .steps = 28, .shift = 6 } }) |plan| {
+        var name: [64]u8 = undefined;
+        var room: [gen.schedule.max_steps + 1]f32 = undefined;
+        var p = plan;
+        p.spread = spread;
+        const file = try std.fmt.bufPrint(&name, "walk_{t}_{d}", .{ spread, plan.steps });
+        compare(file, p.levels(&room), try reference(refs, file, &b_buf), 1e-6);
+    };
+    var shifts: [5]f32 = undefined;
+    for (&shifts, [_]usize{ 256, 1024, 2304, 4096, 6400 }) |*x, tokens| x.* = (Plan{ .shift = @exp(0.5), .shift_large = @exp(1.15) }).sized(tokens).shift;
+    compare("shift by size", &shifts, try reference(refs, "walk_shift", &b_buf), 1e-5);
+
+    var levels: [32]f32 = undefined;
+    const way_down = try reference(refs, "walk_levels", &levels);
+    for ([_]gen.pipeline.Sampler{ .dpm_2m, .dpm_2m_sde, .unipc }) |sampler| {
+        const n = 16 * gen.transformer.patch;
+        line.shape = .{ .high = 4, .wide = 4, .words = 0 };
+        line.wish = .{ .wide = 128, .high = 128, .sampler = sampler, .seed = 7 };
+        line.levels = way_down;
+        line.redraws = 0;
+        line.known = 0;
+        gen.schedule.noise(3, line.x[0..n]);
+        var name: [64]u8 = undefined;
+        const file = try std.fmt.bufPrint(&name, "walk_{t}", .{sampler});
+        const want = try reference(refs, file, &b_buf);
+        for (way_down[0 .. way_down.len - 1], 0..) |level, i| {
+            for (line.way[0..n], line.x[0..n]) |*w, x| w.* = (@sin(3 * x + level) - x) / level;
+            line.advance(i);
+            @memcpy(a_buf[i * n ..][0..n], line.x[0..n]);
+        }
+        compare(file, a_buf[0 .. (way_down.len - 1) * n], want, 2e-5);
+    }
+}
+
 fn check(part: Part, on_card: bool, models: []const u8, refs: []const u8) !void {
-    checkPart(part, on_card, models, refs) catch |err| {
+    (if (part == .walk) walk(refs) else checkPart(part, on_card, models, refs)) catch |err| {
         const file = switch (part) {
             .tokens, .text => "text_encoder.gguf",
             .decode, .encode => "vae.safetensors",
@@ -343,6 +382,6 @@ fn checkPart(part: Part, on_card: bool, models: []const u8, refs: []const u8) !v
             try vae.encode(&d, pixels, high, wide, out);
             compare("encode", out, want, if (loose) 2e-2 else 1e-4);
         },
-        .all => unreachable,
+        .walk, .all => unreachable,
     }
 }

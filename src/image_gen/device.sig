@@ -449,6 +449,11 @@ pub const Card = struct {
 
     /// The first card, with the kernels ready. Needs nothing but the driver.
     pub fn open(self: *Card) OpenError!void {
+        return self.openOne(0);
+    }
+    /// One of several, counted from 0 as the driver does. NoCard: there are
+    /// not so many.
+    pub fn openOne(self: *Card, which: u8) OpenError!void {
         self.* = .{};
         const system_folder_only = 0x800;
         const library = LoadLibraryExA("nvcuda.dll", null, system_folder_only) orelse return error.NoDriver;
@@ -456,8 +461,8 @@ pub const Card = struct {
         const d = &self.driver;
         if (d.cuInit(0) != 0) return error.NoCard;
         var count: c_int = 0;
-        if (d.cuDeviceGetCount(&count) != 0 or count < 1) return error.NoCard;
-        try self.check("cuDeviceGet", d.cuDeviceGet(&self.device, 0));
+        if (d.cuDeviceGetCount(&count) != 0 or count <= which) return error.NoCard;
+        try self.check("cuDeviceGet", d.cuDeviceGet(&self.device, which));
         try self.check("cuDeviceGetName", d.cuDeviceGetName(&self.name_buf, self.name_buf.len, self.device));
         self.name = std.mem.sliceTo(&self.name_buf, 0);
         var major: c_int = 0;

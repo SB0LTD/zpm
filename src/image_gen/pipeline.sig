@@ -8,6 +8,8 @@ const text = @import("text_encoder.sig");
 const transformer = @import("transformer.sig");
 const vae = @import("vae.sig");
 const lora = @import("lora.sig");
+const enlarge = @import("enlarge.sig");
+const Cache = @import("step_cache.sig").Cache;
 const control = @import("control.sig");
 const weights = @import("weights.sig");
 const schedule = @import("schedule.sig");
@@ -23,9 +25,10 @@ pub const max_side = 2048;
 /// to go by.
 pub const max_pixels = 2048 * 2048;
 pub const usual_pixels = 1536 * 1024;
-pub const max_steps = 20;
+pub const max_steps = schedule.max_steps;
 pub const max_loras = lora.max_files;
-pub const usual_steps = 8;
+/// What the steps make of the time is kept for so many levels.
+const kept_times = 22;
 const max_places = max_pixels / (vae.factor * vae.factor);
 const max_tokens = max_places / 4;
 const max_all = max_tokens + 32 + text.max_tokens;
@@ -34,12 +37,14 @@ const deep = vae.channels;
 const text_room = 320 << 20;
 /// Beside the matrices: gains, small matrices, what lasts from step to step.
 const small_room = 64 << 20;
+/// And for the words to leave out.
+const left_room = 20 << 20;
 /// Work for the largest picture without giving up matrices for a while.
 const most_work = 2300 << 20;
 /// Work without which no picture is worth beginning, beside matrices.
 const least_work = 1100 << 20;
 /// Left to cuBLAS and to the desktop.
-const spare = 300 << 20;
+pub const spare = 300 << 20;
 
 /// Where the matrices stay between steps.
 pub const Keep = enum {
@@ -49,19 +54,36 @@ pub const Keep = enum {
     none,
 };
 
-pub const Files = struct { text: []const u8, transformer: []const u8, vae: []const u8 };
+pub const Files = struct {
+    text: []const u8,
+    transformer: []const u8,
+    vae: []const u8,
+    /// The model was made for guidance: words for what to leave out are read,
+    /// too, and each step looks twice.
+    guided: bool = false,
+    /// Width and height of what will be made first, so that too little memory
+    /// shows before anything is read.
+    size: ?[2]u32 = null,
+    /// More memory may be asked for than is free: Windows lends the card main
+    /// memory then, which is far slower.
+    beyond: bool = false,
+};
 
 pub const Wish = struct {
     wide: u32,
     high: u32,
     plan: schedule.Plan = .{},
     sampler: Sampler = .euler,
+    guidance: Guidance = .{},
     seed: u64 = 0,
     /// So much of another seed's noise is mixed in, 0 to 1.
     variation: f32 = 0,
     variation_seed: u64 = 0,
     /// The picture to start from, -1 to 1, [high][wide][3].
     source: ?[]const f32 = null,
+    /// Not `source` itself but the latents of the picture before this one,
+    /// enlarged; `source` is still what `light` goes by.
+    latents: bool = false,
     /// 1: nothing of the source is left. See `schedule.first`.
     strength: f32 = 1,
     /// Noise to start from, instead of what `strength` says.
@@ -77,6 +99,25 @@ pub const Wish = struct {
     mask: ?[]const u8 = null,
     join: Join = .{},
     guide: ?Guide = null,
+    /// Not 0: how much a step may differ from the last one to be left out for
+    /// the most part; see step_cache.sig. Not together with `parts`.
+    cache: f32 = 0,
+    cache_memory: []f32 = &.{},
+};
+
+/// How strongly the picture is led away from what `readLeft` was given.
+pub const Guidance = struct {
+    /// 0: not at all, and each step looks once.
+    amount: f32 = 0,
+    /// See `schedule.guide`.
+    rescale: f32 = 0,
+    /// The last fifth of the steps goes without: a tenth of the time less.
+    short: bool = false,
+
+    /// Whether there is any at step `i` of `n`.
+    fn at(g: Guidance, i: usize, n: usize) bool {
+        return g.amount != 0 and !(g.short and i * 5 >= n * 4);
+    }
 };
 
 /// A control picture; `guided` must have been called before.
@@ -102,6 +143,15 @@ pub const Sampler = enum {
     euler_a,
     /// The bend of the way so far is taken into account (DPM++ 2M).
     dpm_2m,
+    /// The same, and part of the noise is made anew each time.
+    dpm_2m_sde,
+    /// The bend is taken into account, and what the model sees next also
+    /// corrects the step before.
+    unipc,
+
+    fn renews(s: Sampler) bool {
+        return s == .euler_a or s == .dpm_2m_sde;
+    }
 };
 
 /// How a change and the picture around it come to fit. Chosen by looking at
@@ -177,16 +227,26 @@ pub const Pipeline = struct {
     encoded: u64 = 0,
     words: u64 = 0,
     turned: u64 = 0,
+    /// The same for what to leave out; 0: the model takes none.
+    left_words: u64 = 0,
+    left_turned: u64 = 0,
     /// Where work starts.
     work: u64 = 0,
     /// All of the device's memory; LoRA files take from its end.
     whole: u64 = 0,
+    /// Work that must fit beside the matrices that are kept.
+    room: u64 = least_work,
+    /// What was asked for when OutOfMemory came, all in all.
+    needed: u64 = 0,
+    /// For the words, and for those to leave out.
+    caches: [2]Cache = @splat(.{}),
     how: Keep = .all,
     /// The files were looked through for damage.
     checked: bool = false,
 
     ids: [text.max_tokens]u32 = undefined,
     id_count: usize = 0,
+    left_count: usize = 0,
     shape: Transformer.Shape = .{ .high = 0, .wide = 0, .words = 0 },
 
     /// What the model sees at a time: all, or parts.
@@ -198,12 +258,15 @@ pub const Pipeline = struct {
     part_way: [Cover.most * Cover.most * transformer.patch]f32 = undefined,
 
     wish: Wish = .{ .wide = 0, .high = 0 },
-    level_room: [schedule.max_steps + 1]f32 = undefined,
+    /// With a mask, high levels are gone through more than once.
+    level_room: [2 * schedule.max_steps + 1]f32 = undefined,
     levels: []const f32 = &.{},
-    times: [max_steps + 2]Transformer.Time = undefined,
-    time_levels: [max_steps + 2]f32 = @splat(-1),
+    times: [kept_times]Transformer.Time = undefined,
+    time_levels: [kept_times]f32 = @splat(-1),
     time_next: usize = 0,
     redraws: u32 = 0,
+    /// Steps of UniPC since it began, at most 2.
+    known: usize = 0,
     /// [token][2][2][channel], as the transformer takes them.
     x: [max_places * deep]f32 = undefined,
     way: [max_places * deep]f32 = undefined,
@@ -214,6 +277,10 @@ pub const Pipeline = struct {
     far: [max_pixels]u16 = undefined,
     /// What the last step took for the finished picture.
     before: [max_places * deep]f32 = undefined,
+    /// And the step before that.
+    older: [max_places * deep]f32 = undefined,
+    /// The way with the words to leave out.
+    left: [max_places * deep]f32 = undefined,
     plain: [max_places * deep]f32 = undefined,
     /// The control picture, as the source.
     guide: [max_places * deep]f32 = undefined,
@@ -222,9 +289,37 @@ pub const Pipeline = struct {
     /// Card memory without which the smallest picture can not be made.
     pub const least_bytes = small_room + least_work + spare;
 
+    /// Memory on the card that a picture needs at most beside what stays, one
+    /// that the model sees as a whole, with as many words as can be.
+    pub fn workBytes(self: *const Pipeline, d: *const Device, wide: u32, high: u32) u64 {
+        const s: Transformer.Shape = .{ .high = high / vae.factor / 2, .wide = wide / vae.factor / 2, .words = text.max_tokens };
+        return @max(self.model.stepBytes(d, s), vae.Vae.decodeBytes(d, high / vae.factor, wide / vae.factor));
+    }
+    /// Whether the card's memory that was taken is enough for such a picture.
+    pub fn holds(self: *const Pipeline, size: [2]u32) bool {
+        return self.d.card == null or self.d.base + self.d.size - self.model.first >= self.workBytes(&self.d, size[0], size[1]);
+    }
+    /// Lets matrices give way until `bytes` of work fit, and brings them back
+    /// when less is enough again.
+    fn makeRoom(self: *Pipeline, bytes: u64) Error!void {
+        self.needed = self.model.first - self.d.base + bytes + spare;
+        if (self.d.card == null) return if (self.d.size - self.work < bytes) error.OutOfMemory else {};
+        const room = @max(least_work, bytes);
+        if (self.d.size - self.work >= bytes and room >= self.room) return;
+        self.room = room;
+        self.settle();
+        if (self.d.size - self.work < bytes) {
+            self.room = least_work;
+            self.settle();
+            return error.OutOfMemory;
+        }
+        while (try self.load()) {}
+    }
+
     /// Looks at the files and takes the card's memory; `load` does the rest.
     pub fn open(self: *Pipeline, files: Files, pool: anytype, card: ?*device.Card, memory: []align(4096) u8, how: Keep) Error!void {
         self.id_count = 0;
+        self.left_count = 0;
         self.time_levels = @splat(-1);
         self.time_next = 0;
         self.encoder = .{};
@@ -232,6 +327,8 @@ pub const Pipeline = struct {
         self.vae = .{};
         self.has_beside = false;
         self.how = how;
+        self.room = least_work;
+        self.model.cache = null;
         self.checked = false;
         weights.file_name = "transformer.gguf";
         try self.model.open(files.transformer);
@@ -241,13 +338,29 @@ pub const Pipeline = struct {
         try self.vae.open(files.vae);
         if (card) |c| {
             const free = (try c.memory()).free;
-            if (free < least_bytes) return error.OutOfMemory;
-            self.d = try .onCard(pool, c, @min(free - spare, (if (how == .all) self.model.matrixBytes() else 0) + small_room + most_work));
+            const own: u64 = small_room + @as(u64, if (files.guided) left_room else 0);
+            const probe: Device = .{ .card = c, .pool = pool };
+            const kept = self.model.kept;
+            self.model.kept = 0;
+            const work = if (files.size) |s| @max(least_work, self.workBytes(&probe, s[0], s[1])) else least_work;
+            self.model.kept = kept;
+            self.needed = own + work + spare;
+            if (free < self.needed and !files.beyond) return error.OutOfMemory;
+            const all = (if (how == .all) self.model.matrixBytes() else 0) + own + @max(most_work, work);
+            const got = if (files.beyond) all else @min(free - spare, all);
+            errdefer self.needed = got + spare;
+            self.d = try .onCard(pool, c, got);
         } else self.d = .onProcessor(pool, memory);
         errdefer self.d.close();
         self.encoded = try self.d.take(text.max_tokens * text.width * 4);
         self.words = try self.d.take(text.max_tokens * transformer.width * 4);
         self.turned = try self.d.take(max_all * transformer.lanes / 2 * 8);
+        self.left_words = 0;
+        self.left_turned = 0;
+        if (files.guided) {
+            self.left_words = try self.d.take(text.max_tokens * transformer.width * 4);
+            self.left_turned = try self.d.take(max_all * transformer.lanes / 2 * 8);
+        }
         weights.file_name = "transformer.gguf";
         try self.model.place(&self.d);
         self.whole = self.d.size;
@@ -261,22 +374,23 @@ pub const Pipeline = struct {
         self.has_beside = true;
     }
     fn settle(self: *Pipeline) void {
-        self.work = self.model.keep(&self.d, if (self.how == .all) transformer.blocks else 0, least_work);
+        self.work = self.model.keep(&self.d, if (self.how == .all) transformer.blocks else 0, self.room);
         self.d.used = self.work;
     }
 
     /// The LoRA files to use from now on, in place of those before; `load`
     /// brings back what had to give way. The files stay open. With an error
     /// there are none, and `bad` is the one it was about.
-    pub fn change(self: *Pipeline, files: []const []const u8, strengths: []const f32, bad: *usize) lora.Error!void {
+    pub fn change(self: *Pipeline, files: []const []const u8, beside: []const []const u8, strengths: []const f32, bad: *usize) lora.Error!void {
         const set = &self.model.changes;
         self.time_levels = @splat(-1);
         self.id_count = 0;
+        self.left_count = 0;
         errdefer self.unchange();
         self.unchange();
-        for (files, strengths, 0..) |f, s, i| {
+        for (files, beside, strengths, 0..) |f, settings, s, i| {
             bad.* = i;
-            try set.files[i].open(f);
+            try set.files[i].open(f, settings);
             set.strengths[i] = s;
         }
         set.count = files.len;
@@ -313,6 +427,7 @@ pub const Pipeline = struct {
     fn clear(self: *Pipeline, bytes: u64) Error!void {
         self.d.used = self.work;
         if (self.d.size - self.work >= bytes) return;
+        self.needed = self.model.first -| self.d.base + bytes + spare;
         if (self.d.card == null or bytes > self.d.base + self.d.size - self.model.first) return error.OutOfMemory;
         self.d.used = std.mem.alignBackward(u64, self.d.size - bytes, 256);
         self.model.yield(&self.d, self.d.base + self.d.used);
@@ -324,8 +439,22 @@ pub const Pipeline = struct {
 
     /// Reads the prompt. True: it was too long, its end was left out.
     pub fn read(self: *Pipeline, prompt: []const u8) (Error || error{ TooLong, NotText })!bool {
-        const t = try self.encoder.tokens(prompt, &self.ids);
         self.id_count = 0;
+        const t = try self.take(prompt, self.turned, self.words);
+        self.id_count = t.count;
+        return t.cut;
+    }
+    /// The same for what to leave out; without words the model is led away
+    /// from its picture of nothing in particular.
+    pub fn readLeft(self: *Pipeline, prompt: []const u8) (Error || error{ TooLong, NotText })!bool {
+        std.debug.assert(self.left_words != 0);
+        self.left_count = 0;
+        const t = try self.take(prompt, self.left_turned, self.left_words);
+        self.left_count = t.count;
+        return t.cut;
+    }
+    fn take(self: *Pipeline, prompt: []const u8, turned: u64, words: u64) (Error || error{ TooLong, NotText })!struct { count: usize, cut: bool } {
+        const t = try self.encoder.tokens(prompt, &self.ids);
         if (!self.checked) {
             weights.file_name = "text_encoder.gguf";
             try self.encoder.file.check(self.d.pool);
@@ -338,20 +467,21 @@ pub const Pipeline = struct {
         try self.clear(text_room);
         try self.encoder.run(&self.d, self.ids[0..t.count], self.encoded);
         try self.back();
-        self.id_count = t.count;
         // The words' own layers know nothing of the picture.
         self.shape = .{ .high = 0, .wide = 0, .words = t.count };
-        try Transformer.turnsTo(&self.d, self.shape, self.turned);
-        try self.model.prompt(&self.d, self.encoded, self.shape, self.turned, self.words);
+        try Transformer.turnsTo(&self.d, self.shape, turned);
+        try self.model.prompt(&self.d, self.encoded, self.shape, turned, words);
         self.d.used = self.work;
-        return t.cut;
+        return .{ .count = t.count, .cut = t.cut };
     }
 
     /// Starts a picture; `read` was called before. The wish's slices stay
     /// until the picture is finished.
     pub fn begin(self: *Pipeline, wish: Wish) Error!void {
         std.debug.assert(sizeFits(wish.wide, wish.high) and wish.plan.steps >= 1 and wish.plan.steps <= max_steps and self.id_count != 0);
+        std.debug.assert(wish.guidance.amount == 0 or self.left_count != 0);
         self.wish = wish;
+        const before = self.shape;
         const high = wish.high / vae.factor;
         const wide = wish.wide / vae.factor;
         self.shape = .{ .high = high / 2, .wide = wide / 2, .words = self.id_count };
@@ -363,12 +493,21 @@ pub const Pipeline = struct {
             self.seen.wide = self.across.side;
         }
         self.d.used = self.work;
-        if (self.d.size - self.work < self.model.stepBytes(&self.d, self.seen) + @as(u64, if (wish.guide != null) control.Control.stepBytes(self.seen) else 0)) return error.OutOfMemory;
+        self.known = 0;
+        const plan = wish.plan.sized(self.shape.tokens());
+        var widest = self.seen;
+        if (wish.guidance.amount != 0) widest.words = @max(widest.words, self.left_count);
+        // One matrix is unpacked beside, once some have to give way.
+        try self.makeRoom(self.model.stepBytes(&self.d, widest) + @as(u64, transformer.hidden * transformer.width) + @as(u64, if (wish.guide != null) control.Control.stepBytes(widest) else 0));
+        for (&self.caches, 0..) |*c, i| {
+            const each = wish.cache_memory.len / 2;
+            c.* = .{ .limit = wish.cache, .memory = if (wish.guidance.amount == 0) wish.cache_memory else wish.cache_memory[i * each ..][0..each] };
+        }
         self.redraws = 0;
         const start = if (wish.source == null) 1 else wish.first orelse schedule.first(wish.strength, @as(u64, wish.wide) * wish.high);
         if (wish.mask != null) {
             var room: [schedule.max_steps + 1]f32 = undefined;
-            const once = wish.plan.from(@min(wish.join.first, start), &room);
+            const once = plan.from(@min(wish.join.first, start), &room);
             var n: usize = 0;
             for (once) |level| for (0..if (level > wish.join.till) wish.join.rounds else 1) |_| {
                 if (n == self.level_room.len - 1) break;
@@ -377,15 +516,24 @@ pub const Pipeline = struct {
             };
             self.level_room[n - 1] = 0;
             self.levels = self.level_room[0..n];
-        } else self.levels = wish.plan.from(start, &self.level_room);
+        } else {
+            self.levels = plan.from(start, self.level_room[0 .. schedule.max_steps + 1]);
+        }
         const n = high * wide * deep;
         schedule.noise(wish.seed, self.noise[0..n]);
         if (wish.variation != 0) schedule.blend(self.noise[0..n], wish.variation_seed, wish.variation);
         if (wish.source) |pixels| {
-            const room = vae.Vae.encodeBytes(&self.d, high, wide);
-            try self.clear(room);
-            try self.vae.encode(&self.d, pixels, high, wide, self.plain[0..n]);
-            try self.back();
+            if (wish.latents) {
+                const old = [2]usize{ before.high * 2, before.wide * 2 };
+                const count = old[0] * old[1] * deep;
+                toPlaces(self.x[0..count], self.before[0..count], old[0], old[1]);
+                enlarge.resize(.bicubic, deep, self.before[0..count], old[0], old[1], self.plain[0..n], high, wide, &self.older);
+            } else {
+                const room = vae.Vae.encodeBytes(&self.d, high, wide);
+                try self.clear(room);
+                try self.vae.encode(&self.d, pixels, high, wide, self.plain[0..n]);
+                try self.back();
+            }
             toTokens(self.plain[0..n], self.source[0..n], high, wide);
         }
         if (wish.guide) |g| {
@@ -413,8 +561,53 @@ pub const Pipeline = struct {
         const first = self.levels[0];
         for (self.x[0..n], self.noise[0..n], 0..) |*x, z, i| x.* = if (wish.source != null) first * z + (1 - first) * self.source[i] else z;
         try Transformer.turnsTo(&self.d, self.seen, self.turned);
+        if (wish.guidance.amount != 0) {
+            var beside = self.seen;
+            beside.words = self.left_count;
+            try Transformer.turnsTo(&self.d, beside, self.left_turned);
+        }
     }
 
+    /// One look of the model at x, with the words or with those to leave out.
+    fn guess(self: *Pipeline, i: usize, time: *const Transformer.Time, left: bool, out: []f32) Error!void {
+        const n = out.len;
+        const turned = if (left) self.left_turned else self.turned;
+        const words = if (left) self.left_words else self.words;
+        var p = self.seen;
+        if (left) p.words = self.left_count;
+        self.d.used = self.work;
+        self.model.cache = if (self.wish.cache != 0 and !self.wish.parts) &self.caches[@intFromBool(left)] else null;
+        defer self.model.cache = null;
+        if (self.seen.tokens() == self.shape.tokens()) {
+            var beside: ?control.Control.Run = null;
+            if (self.wish.guide) |g| if (g.at(i, self.steps())) {
+                Transformer.turnAll(self.d.pool, &self.beside.blocks, &time.embedded, null, &self.beside_now);
+                beside = .{ .control = &self.beside, .latents = self.guide[0..n], .strength = g.strength, .now = &self.beside_now };
+            };
+            return self.model.step(&self.d, self.x[0..n], p, time, turned, words, if (beside) |*b| b else null, out);
+        }
+        const one = transformer.patch;
+        const wide = self.shape.wide;
+        const count = p.tokens() * one;
+        @memset(out, 0);
+        for (0..self.down.count) |v| for (0..self.across.count) |u| {
+            const top = self.down.start(v);
+            const start = self.across.start(u);
+            for (0..p.high) |y| @memcpy(self.part_x[y * p.wide * one ..][0 .. p.wide * one], self.x[((top + y) * wide + start) * one ..][0 .. p.wide * one]);
+            self.d.used = self.work;
+            try self.model.step(&self.d, self.part_x[0..count], p, time, turned, words, null, self.part_way[0..count]);
+            for (0..p.high) |y| for (0..p.wide) |x| {
+                const w = self.down.weight(v, top + y) * self.across.weight(u, start + x);
+                for (out[((top + y) * wide + start + x) * one ..][0..one], self.part_way[(y * p.wide + x) * one ..][0..one]) |*sum, d| sum.* += w * d;
+            };
+        };
+    }
+
+    /// Main memory for `Wish.cache_memory`, in numbers.
+    pub fn cacheFloats(wide: u32, high: u32, both: bool) usize {
+        const s: Transformer.Shape = .{ .high = high / vae.factor / 2, .wide = wide / vae.factor / 2, .words = text.max_tokens };
+        return Cache.floats(s.all() * transformer.width) * @as(usize, if (both) 2 else 1);
+    }
     pub fn steps(self: *const Pipeline) usize {
         return self.levels.len - 1;
     }
@@ -431,45 +624,38 @@ pub const Pipeline = struct {
             self.time_levels[at] = level;
             break :blk &self.times[at];
         };
-        self.d.used = self.work;
-        if (self.seen.tokens() == self.shape.tokens()) {
-            var beside: ?control.Control.Run = null;
-            if (self.wish.guide) |g| if (g.at(i, self.steps())) {
-                Transformer.turnAll(self.d.pool, &self.beside.blocks, &time.embedded, null, &self.beside_now);
-                beside = .{ .control = &self.beside, .latents = self.guide[0..n], .strength = g.strength, .now = &self.beside_now };
-            };
-            try self.model.step(&self.d, self.x[0..n], self.shape, time, self.turned, self.words, if (beside) |*b| b else null, self.way[0..n]);
-        } else {
-            const one = transformer.patch;
-            const wide = self.shape.wide;
-            const p = self.seen;
-            const count = p.tokens() * one;
-            @memset(self.way[0..n], 0);
-            for (0..self.down.count) |v| for (0..self.across.count) |u| {
-                const top = self.down.start(v);
-                const left = self.across.start(u);
-                for (0..p.high) |y| @memcpy(self.part_x[y * p.wide * one ..][0 .. p.wide * one], self.x[((top + y) * wide + left) * one ..][0 .. p.wide * one]);
-                self.d.used = self.work;
-                try self.model.step(&self.d, self.part_x[0..count], p, time, self.turned, self.words, null, self.part_way[0..count]);
-                for (0..p.high) |y| for (0..p.wide) |x| {
-                    const w = self.down.weight(v, top + y) * self.across.weight(u, left + x);
-                    for (self.way[((top + y) * wide + left + x) * one ..][0..one], self.part_way[(y * p.wide + x) * one ..][0..one]) |*sum, d| sum.* += w * d;
-                };
-            };
+        try self.guess(i, time, false, self.way[0..n]);
+        const guidance = self.wish.guidance;
+        if (guidance.at(i, self.steps())) {
+            try self.guess(i, time, true, self.left[0..n]);
+            schedule.guide(self.way[0..n], self.left[0..n], guidance.amount, guidance.rescale);
         }
+        self.advance(i);
+    }
+
+    /// The rest of a step, once `way` leads from x to the finished picture as
+    /// the model sees it. Nothing here needs the model.
+    pub fn advance(self: *Pipeline, i: usize) void {
+        const n = self.shape.tokens() * transformer.patch;
+        const level = self.levels[i];
         const next = self.levels[i + 1];
         // The same level again: the finished picture as the model sees it,
         // with the source where nothing changes, under other noise. So the
         // two sides come to know each other.
         const again = next == level;
         const masked = self.wish.mask != null;
-        const fresh = self.wish.sampler == .euler_a and next != 0;
+        const fresh = self.wish.sampler.renews() and next != 0;
         if (again or fresh) {
             self.redraws += 1;
             const seed = self.wish.seed +% @as(u64, self.redraws) *% 0x9e3779b97f4a7c15;
             schedule.noise(seed, if (again) self.noise[0..n] else self.plain[0..n]);
         }
-        const go = Go.of(self.wish.sampler, if (i == 0) level else self.levels[i - 1], level, next);
+        if (self.wish.sampler == .unipc) {
+            if (!again) return self.unify(i, masked);
+            // What it knew no longer lies on one way.
+            self.known = 0;
+        }
+        const go = Go.of(if (self.wish.sampler == .unipc) .euler else self.wish.sampler, if (i == 0) level else self.levels[i - 1], level, next);
         for (self.x[0..n], self.way[0..n], self.before[0..n], 0..) |*x, w, *before, k| {
             const kept = masked and level > self.free[k / deep];
             const clean = if (kept) self.source[k] else x.* + level * w;
@@ -479,6 +665,26 @@ pub const Pipeline = struct {
                 go.x * x.* + go.clean * clean + go.before * before.* + if (fresh) go.noise * self.plain[k] else 0;
             before.* = clean;
         }
+    }
+
+    /// A step of UniPC. `plain` keeps the picture before the last step.
+    fn unify(self: *Pipeline, i: usize, masked: bool) void {
+        const n = self.shape.tokens() * transformer.patch;
+        const level = self.levels[i];
+        const next = self.levels[i + 1];
+        const last = if (self.known > 0) self.levels[i - 1] else 0;
+        const again: ?schedule.UniPc.Again = if (self.known > 0) schedule.UniPc.correct(if (self.known > 1) self.levels[i - 2] else 0, last, level) else null;
+        const go: schedule.UniPc.Next = schedule.UniPc.predict(last, level, next);
+        for (self.x[0..n], self.way[0..n], self.before[0..n], self.older[0..n], self.plain[0..n], 0..) |*x, w, *before, *older, *start, k| {
+            const kept = masked and level > self.free[k / deep];
+            const now = if (kept) self.source[k] else x.* + level * w;
+            const here = if (again) |a| if (kept) x.* else a.last * start.* + a.now * now + a.before * before.* + a.older * older.* else x.*;
+            x.* = if (kept) (1 - next) * now + next * self.noise[k] else go.x * here + go.now * now + go.before * before.*;
+            start.* = here;
+            older.* = before.*;
+            before.* = now;
+        }
+        self.known = @min(2, self.known + 1);
     }
 
     /// The next x as a sum of this one, the finished picture as the model
@@ -494,25 +700,30 @@ pub const Pipeline = struct {
             if (next == 0) return plain;
             switch (sampler) {
                 .euler => return plain,
+                .unipc => unreachable,
                 .euler_a => {
                     // Further down than wanted, and up again with new noise.
                     const down = next * next / level;
                     const up = (1 - next) / (1 - down);
                     return .{ .x = up * down / level, .clean = up * (1 - down / level), .noise = @sqrt(@max(0, next * next - down * down * up * up)) };
                 },
-                .dpm_2m => {
-                    if (last >= 1 or last <= level) return plain;
-                    const side = struct {
-                        fn of(l: f32) f32 {
-                            return @log((1 - l) / l);
-                        }
-                    }.of;
-                    const ratio = (side(next) - side(level)) / (side(level) - side(last));
-                    // The amounts of a step of the first kind, bent.
-                    const amount = 1 - next / level;
-                    return .{ .x = plain.x, .clean = amount * (1 + ratio / 2), .before = -amount * ratio / 2 };
+                .dpm_2m, .dpm_2m_sde => {
+                    // How much the way so far bends, for the second order.
+                    const bend = if (last >= 1 or last <= level) 0 else (side(next) - side(level)) / (side(level) - side(last)) / 2;
+                    if (sampler == .dpm_2m) {
+                        const amount = 1 - next / level;
+                        return .{ .x = plain.x, .clean = amount * (1 + bend), .before = -amount * bend };
+                    }
+                    // SDE-DPM-Solver++(2M) of Lu et al., "DPM-Solver++",
+                    // as in diffusers; `down` is e to the -h.
+                    const down = (1 - level) * next / (level * (1 - next));
+                    const amount = (1 - next) * (1 - down * down);
+                    return .{ .x = plain.x * down, .clean = amount * (1 + bend), .before = -amount * bend, .noise = next * @sqrt(1 - down * down) };
                 },
             }
+        }
+        fn side(l: f32) f32 {
+            return @log((1 - l) / l);
         }
     };
 
@@ -724,6 +935,7 @@ test "samplers keep a finished picture and its noise in step" {
     // Whatever the way of going, x = (1 - level) * picture + level * noise
     // must hold for a model that is always right.
     for (std.enums.values(Sampler)) |sampler| {
+        if (sampler == .unipc) continue;
         const go = Pipeline.Go.of(sampler, 0.9, 0.8, 0.6);
         const picture = 2.0;
         const noise = -1.0;
@@ -732,6 +944,17 @@ test "samplers keep a finished picture and its noise in step" {
         try std.testing.expectApproxEqAbs(0.4 * picture + left * noise, got, 1e-5);
     }
     try std.testing.expectEqual(0, Pipeline.Go.of(.dpm_2m, 0.5, 0.3, 0).x);
+    // UniPC, from the start on, where there is nothing but noise.
+    for ([_][3]f32{ .{ 0, 1, 0.8 }, .{ 1, 0.9, 0.8 }, .{ 0.9, 0.8, 0.6 }, .{ 0.8, 0.6, 0 } }) |l| {
+        const go = schedule.UniPc.predict(l[0], l[1], l[2]);
+        try std.testing.expectApproxEqAbs(1 - l[2], go.x * (1 - l[1]) + go.now + go.before, 1e-5);
+        try std.testing.expectApproxEqAbs(l[2], go.x * l[1], 1e-6);
+    }
+    for ([_][3]f32{ .{ 0, 1, 0.8 }, .{ 0, 0.8, 0.6 }, .{ 1, 0.9, 0.8 }, .{ 0.9, 0.8, 0.6 } }) |l| {
+        const back = schedule.UniPc.correct(l[0], l[1], l[2]);
+        try std.testing.expectApproxEqAbs(1 - l[2], back.last * (1 - l[1]) + back.now + back.before + back.older, 1e-5);
+        try std.testing.expectApproxEqAbs(l[2], back.last * l[1], 1e-6);
+    }
 }
 
 test "parts cover a side and count 1 together" {

@@ -15,8 +15,12 @@ pub const text = @import("text_encoder.sig");
 pub const transformer = @import("transformer.sig");
 pub const control = @import("control.sig");
 pub const outline = @import("outline.sig");
+pub const step_cache = @import("step_cache.sig");
+pub const enlarge = @import("enlarge.sig");
+pub const faces = @import("faces.sig");
 pub const vae = @import("vae.sig");
 pub const lora = @import("lora.sig");
+pub const lora_facts = @import("lora_facts.sig");
 pub const schedule = @import("schedule.sig");
 pub const pipeline = @import("pipeline.sig");
 
@@ -49,7 +53,11 @@ test {
     _ = schedule;
     _ = pipeline;
     _ = lora;
+    _ = lora_facts;
     _ = weights;
     _ = outline;
+    _ = step_cache;
+    _ = enlarge;
+    _ = faces;
     _ = @import("tests.sig");
 }

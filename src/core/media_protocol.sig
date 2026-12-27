@@ -20,6 +20,14 @@ pub const Task = enum { image, video, speech, transcribe, music, convert, separa
 /// Ways to make a picture; other tasks have `create` only.
 pub const Workflow = enum { create, edit, transform, inpaint, extend, upscale, reference };
 
+/// Ways to make music; `again`: the ranges of a source anew.
+pub const MusicWay = enum { song, effect, again, extend, cover };
+/// A part of a sound, in ms.
+pub const Range = struct { from: u64 = 0, to: u64 = 0 };
+/// One of several speakers of a text: a voice of the manifest, or a
+/// recording to copy. Nothing: any voice.
+pub const Speaker = struct { voice: []const u8 = "", voice_file: []const u8 = "", voice_text: []const u8 = "" };
+
 /// `error` codes an engine may use; anything else is taken as `internal`.
 pub const Code = enum {
     unsupported_option,
@@ -102,6 +110,14 @@ pub const Run = struct {
     preview: bool = false,
     /// Values for the manifest's own options: {"id":value}.
     options: shape.Raw = .{},
+    // Sound engines. `edit_speech`: `voice_text` is what the source says now,
+    // `prompt` what it should say, the first of `ranges` where the change is.
+    lyrics: []const u8 = "",
+    instrumental: bool = false,
+    music_way: MusicWay = .song,
+    ranges: List(Range, 8) = .{},
+    /// For a text whose lines begin with "Speaker 1:", "Speaker 2:" ...
+    cast: List(Speaker, 4) = .{},
     /// Only read the model into memory; there is nothing to make. Sent to
     /// engines whose manifest says `loads`.
     load_only: bool = false,
@@ -173,7 +189,9 @@ pub const Event = union(enum) {
     @"error": Failure,
 
     pub const Loading = struct { fraction: f64 = 0 };
-    pub const Ready = struct { model: []const u8 = "", load_ms: u64 = 0 };
+    /// `facts`: what was loaded and how, to show. Comes again when they change.
+    pub const Ready = struct { model: []const u8 = "", load_ms: u64 = 0, facts: List(Fact, 10) = .{} };
+    pub const Fact = struct { name: []const u8 = "", value: []const u8 = "" };
     pub const Progress = struct {
         id: u64 = 0,
         /// "reading", "making", "decoding": a word for the user.
@@ -250,6 +268,9 @@ pub const Option = struct {
     usual: f64 = 0,
     choices: List([]const u8, 16) = .{},
     task: ?Task = null,
+    /// The id of another option: this one is only shown while that one is not
+    /// at its usual value.
+    needs: []const u8 = "",
     /// For pictures: only in these ways of working; none named means all.
     workflows: List(Workflow, 8) = .{},
 
@@ -259,12 +280,20 @@ pub const Option = struct {
     }
 };
 
+pub const Need = enum { never, may, must };
+
+/// A size the model was made for.
+pub const Shape = struct { name: []const u8 = "", width: u32 = 0, height: u32 = 0 };
+
 pub const Model = struct {
     id: []const u8 = "",
     name: []const u8 = "",
     /// The licence's name, shown before the first use.
     license: []const u8 = "",
     note: []const u8 = "",
+    /// How to write a prompt for it, and a page that tells more.
+    tip: []const u8 = "",
+    tip_link: []const u8 = "",
     /// Below the models folder, or absolute; must exist to be offered.
     path: []const u8 = "",
     memory_mb: u32 = 0,
@@ -278,6 +307,8 @@ pub const Model = struct {
     max_pixels: u64 = 0,
     width: u32 = 1024,
     height: u32 = 1024,
+    /// To choose from; none: the app works some out from width and height.
+    sizes: List(Shape, 24) = .{},
     max_steps: u32 = 50,
     steps: u32 = 20,
     /// 0: the model takes no guidance and no negative prompt.
@@ -307,7 +338,17 @@ pub const Model = struct {
     speakers: bool = false,
     /// Longest sound it reads, 0: any.
     max_input_s: u32 = 0,
-    options: List(Option, 24) = .{},
+    /// Ways to make music; none named: `song` only.
+    music_ways: List(MusicWay, 8) = .{},
+    lyrics: Need = .never,
+    /// `must`: it never sings.
+    instrumental: Need = .never,
+    /// Parts of a source that can be marked, and speakers of one text.
+    max_ranges: u32 = 0,
+    max_cast: u32 = 0,
+    /// `edit_speech`: `Run.voice_text` is needed.
+    present_words: bool = false,
+    options: List(Option, 40) = .{},
 
     pub fn can(m: *const Model, task: Task) bool {
         return std.mem.indexOfScalar(Task, m.tasks.slice(), task) != null;
@@ -337,6 +378,7 @@ pub const Manifest = struct {
         for (m.models.slice()) |*x| {
             if (x.id.len == 0 or x.name.len == 0 or x.tasks.n == 0) return "A model in the description has no id, name or task.";
             if (x.grid == 0 or x.min_side == 0 or x.min_side > x.max_side or x.max_steps == 0 or x.max_count == 0) return "A model in the description has impossible sizes.";
+            for (x.sizes.slice()) |z| if (z.width % x.grid != 0 or z.height % x.grid != 0 or @min(z.width, z.height) < x.min_side or @max(z.width, z.height) > x.max_side or (x.max_pixels != 0 and @as(u64, z.width) * z.height > x.max_pixels)) return "A model in the description names a size it can not make.";
         }
         return null;
     }
@@ -367,6 +409,33 @@ test "media_protocol: a run goes there whole" {
     try t.expectError(error.Unknown, readRequest("{\"op\":\"dance\"}", &got, &room));
     var tiny: [20]u8 = undefined;
     try t.expectError(error.TooLong, writeRequest(&tiny, .{ .run = &run }));
+}
+
+test "media_protocol: sound fields, and lines from before there were any" {
+    const S = struct {
+        var line: [8192]u8 = undefined;
+        var room_buf: [8192]u8 = undefined;
+        var got: Run = undefined;
+        var m: Manifest = undefined;
+    };
+    var room: Room = .{ .buf = &S.room_buf };
+    var run: Run = .{ .id = 1, .task = .music, .model = "m", .prompt = "slow", .lyrics = "[verse]\nla", .instrumental = true, .music_way = .again };
+    try run.ranges.add(.{ .from = 250, .to = 1500 });
+    try run.cast.add(.{ .voice = "a" });
+    try run.cast.add(.{ .voice_file = "C:\\v.wav", .voice_text = "hello" });
+    try t.expect(try readRequest(try writeRequest(&S.line, .{ .run = &run }), &S.got, &room) == .run);
+    try t.expectEqualStrings("[verse]\nla", S.got.lyrics);
+    try t.expect(S.got.instrumental and S.got.music_way == .again and S.got.ranges.n == 1 and S.got.ranges.items[0].to == 1500);
+    try t.expect(S.got.cast.n == 2);
+    try t.expectEqualStrings("hello", S.got.cast.items[1].voice_text);
+    try t.expect(try readRequest("{\"op\":\"run\",\"id\":2,\"task\":\"speech\",\"model\":\"k\",\"prompt\":\"Hi.\",\"voice\":\"v\"}", &S.got, &room) == .run);
+    try t.expect(S.got.lyrics.len == 0 and !S.got.instrumental and S.got.music_way == .song and S.got.ranges.n == 0 and S.got.cast.n == 0);
+    // What is not used is not sent: an older engine sees nothing new.
+    const old = try writeRequest(&S.line, .{ .run = &.{ .id = 3, .task = .speech } });
+    for ([_][]const u8{ "lyrics", "instrumental", "music_way", "ranges", "cast" }) |name| try t.expect(std.mem.indexOf(u8, old, name) == null);
+    try readManifest(&S.m, "{\"protocol\":1,\"id\":\"a\",\"program\":\"a.exe\",\"models\":[{\"id\":\"m\",\"name\":\"M\",\"tasks\":[\"music\"]}]}", &room);
+    const m = &S.m.models.items[0];
+    try t.expect(S.m.problem() == null and m.music_ways.n == 0 and m.lyrics == .never and m.instrumental == .never and m.max_ranges == 0 and m.max_cast == 0 and !m.present_words);
 }
 
 test "media_protocol: events, known and unknown" {

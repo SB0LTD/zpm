@@ -10,6 +10,7 @@ const weights = @import("weights.sig");
 const nn = @import("nn.sig");
 const text = @import("text_encoder.sig");
 const lora = @import("lora.sig");
+const Cache = @import("step_cache.sig").Cache;
 const control = @import("control.sig");
 const Device = device.Device;
 const Error = nn.Error;
@@ -129,6 +130,8 @@ pub const Transformer = struct {
     file: weights.Gguf = .{},
     blocks: [count]Block = undefined,
     changes: lora.Set = .{},
+    /// If set, `step` asks it what it may leave out.
+    cache: ?*Cache = null,
     /// Where the matrices of the blocks start on the device; they lie in
     /// order, so that the last ones can make room and come back.
     first: u64 = 0,
@@ -445,12 +448,16 @@ pub const Transformer = struct {
             try d.breathe();
         }
         try d.run(.convert, padded(s.words) * width, .{ .p = .{ words, x + picture * width * 4, 0, 0, 0, 0 } });
+        const numbers = s.all() * width;
         for (2 * refiners..count) |i| {
+            const first = i == 2 * refiners;
+            if (first) if (self.cache) |c| try c.before(d, x, numbers);
             if (guide) |g| try g.ahead(d, i, x, s.all(), picture, turned);
             try self.blocks[i].run(d, x, s.all(), turned, &now.blocks[i]);
             if (guide) |g| try g.behind(d, i, x, s.all());
             try d.breathe();
-        }
+            if (first) if (self.cache) |c| if (try c.enough(d, x, numbers)) break;
+        } else if (self.cache) |c| try c.after(d, x, numbers);
         const moments = try d.take(tokens * 8);
         const scale = try d.take(width * 4);
         const in = try d.take(tokens * width * kind);
