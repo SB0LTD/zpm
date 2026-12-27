@@ -216,11 +216,21 @@ fn run(r: *const media.Run) !void {
         const clip = r.task == .video and std.mem.eql(u8, path, r.source) and !std.ascii.endsWithIgnoreCase(path, ".png") and !std.ascii.endsWithIgnoreCase(path, ".jpg");
         var fifth: [1200]u8 = undefined;
         const file = if (clip) try std.fmt.bufPrint(&fifth, "{s}\\000005.png", .{path}) else path;
-        if (clip) try say(.{ .note = .{ .id = r.id, .text = if (std.mem.startsWith(u8, option(r, "keep"), "Redo")) "Begins with the first five pictures." else "Goes on from the last five pictures." } });
+        if (clip and r.workflow != .transform) try say(.{ .note = .{ .id = r.id, .text = if (std.mem.startsWith(u8, option(r, "keep"), "Redo")) "Begins with the first five pictures." else "Goes on from the last five pictures." } });
         var f = files.File.openReadOnly(file) catch return refuse(r, .input_invalid, "An input file can not be read.");
         f.close();
     };
     var path: [1200]u8 = undefined;
+    if (r.task == .video and r.workflow == .transform) {
+        const n = pictures(r.source);
+        if (n < 5 or n > 121 or n % 4 != 1) return refuse(r, .input_invalid, "The film must have 5 to 121 pictures, four at a time and one.");
+        try say(.{ .note = .{ .id = r.id, .text = try std.fmt.bufPrint(&path, "Follows {d} pictures, with {d} to go by.", .{ n, r.references.slice().len }) } });
+        for (1..6) |i| {
+            host.sleepMs(step_ms);
+            if (try stopped(r.id)) return error.Stopped;
+            try say(.{ .progress = .{ .id = r.id, .phase = "looking", .done = @intCast(i), .total = 5, .item = 1 } });
+        }
+    }
     for (1..count + 1) |item| {
         for (1..steps + 1) |step| {
             host.sleepMs(if (asked(r, .slow)) step_ms * 10 else step_ms);
@@ -247,6 +257,17 @@ fn run(r: *const media.Run) !void {
         try one(r, @intCast(item), &path);
     }
 }
+/// Of a film in a folder.
+fn pictures(folder: []const u8) u32 {
+    var buf: [1200]u8 = undefined;
+    var n: u32 = 0;
+    while (n < 1000) : (n += 1) {
+        const p = std.fmt.bufPrint(&buf, "{s}\\{d:0>6}.png", .{ folder, n + 1 }) catch return n;
+        var f = files.File.openReadOnly(p) catch return n;
+        f.close();
+    }
+    return n;
+}
 fn one(r: *const media.Run, item: u32, path: *[1200]u8) !void {
     const seed = r.seed + item - 1;
     const out = if (asked(r, .stray)) "C:\\sbai-stray" else r.out;
@@ -272,11 +293,15 @@ fn one(r: *const media.Run, item: u32, path: *[1200]u8) !void {
         },
         .video => {
             const fps = r.fps orelse 12;
-            const n: u32 = @intFromFloat(@min(60, @max(1, (r.seconds orelse 2) * fps)));
+            const follows = r.workflow == .transform;
+            const n: u32 = if (follows) pictures(r.source) else @intFromFloat(@min(60, @max(1, (r.seconds orelse 2) * fps)));
+            const wide: u32 = @min(320, @max(64, r.width));
+            // (one that follows a film has its shape)
+            const high: u32 = if (follows) @max(16, wide * r.height / @max(1, r.width)) else @min(240, @max(64, r.height));
             for (0..n) |i| {
                 if (i % 4 == 0 and try stopped(r.id)) return error.Stopped;
                 const p = try std.fmt.bufPrint(path, "{s}\\{d:0>6}.png", .{ out, i + 1 });
-                try pattern(p, @min(320, @max(64, r.width)), @min(240, @max(64, r.height)), r.prompt, seed, 1, @as(f32, @floatFromInt(i)) * 0.12);
+                try pattern(p, wide, high, r.prompt, seed, 1, @as(f32, @floatFromInt(i)) * 0.12);
             }
             // Some engines make the sound along with the pictures.
             if (asked(r, .audible)) try tone(try std.fmt.bufPrint(path, "{s}\\audio.wav", .{out}), n * 1000 / @as(u64, @intFromFloat(fps)), r.prompt, seed);
@@ -290,6 +315,8 @@ fn one(r: *const media.Run, item: u32, path: *[1200]u8) !void {
                 if (try stopped(r.id)) return error.Stopped;
                 try say(.{ .text = .{ .id = r.id, .from_ms = i * 1500, .to_ms = i * 1500 + 1400, .speaker = if (!r.speakers) "" else if (i == 1) "2" else "1", .text = x } });
             }
+            // For the app's tests to see that it came.
+            if (r.hint.len != 0) try say(.{ .note = .{ .id = r.id, .text = r.hint } });
         },
         .separate => for ([_][]const u8{ "vocals", "rest" }, 1..) |name, i| {
             const p = try std.fmt.bufPrint(path, "{s}\\{s}.wav", .{ out, name });

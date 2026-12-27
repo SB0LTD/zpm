@@ -17,9 +17,10 @@ pub const max_line = 1 << 20;
 
 pub const Task = enum { image, video, speech, transcribe, music, convert, separate, edit_speech };
 
-/// Ways to make a picture; other tasks have `create` only. The last two look
-/// at the source: `cutout` gives it back with what is behind the thing in
-/// front transparent; `mask` gives a picture as large as the source, white
+/// Ways to make a picture; for a film `create`, and `transform`: the source, a
+/// folder of pictures with `fps` a second, gets another look and keeps its
+/// movement. Other tasks have `create` only. The last two look at the source:
+/// `cutout` gives it back with what is behind the thing in front transparent; `mask` gives a picture as large as the source, white
 /// where the things are that the prompt names ("sofa, red lamp:2": at most
 /// two of its places), or none when nothing was found.
 pub const Workflow = enum { create, edit, transform, inpaint, extend, upscale, reference, cutout, mask };
@@ -111,6 +112,8 @@ pub const Run = struct {
     /// Transcripts: wanted beside the words.
     timestamps: bool = false,
     speakers: bool = false,
+    /// `transcribe`: names and words that will be said.
+    hint: []const u8 = "",
     preview: bool = false,
     /// Values for the manifest's own options: {"id":value}.
     options: shape.Raw = .{},
@@ -275,12 +278,15 @@ pub const Option = struct {
     /// The id of another option: this one is only shown while that one is not
     /// at its usual value.
     needs: []const u8 = "",
-    /// For pictures: only in these ways of working; none named means all.
+    /// For pictures and films: only in these ways of working; none named means all.
     workflows: List(Workflow, 8) = .{},
+    /// So many times as long takes the work while a toggle is not at its
+    /// usual value.
+    times: f64 = 1,
 
     pub fn fits(o: *const Option, task: Task, flow: Workflow) bool {
         if (o.task) |only| if (only != task) return false;
-        return task != .image or o.workflows.n == 0 or std.mem.indexOfScalar(Workflow, o.workflows.slice(), flow) != null;
+        return (task != .image and task != .video) or o.workflows.n == 0 or std.mem.indexOfScalar(Workflow, o.workflows.slice(), flow) != null;
     }
 };
 
@@ -340,8 +346,15 @@ pub const Model = struct {
     voice_text: bool = false,
     timestamps: bool = false,
     speakers: bool = false,
+    /// Characters of `Run.hint`; 0: it takes none.
+    max_hint: u32 = 0,
     /// Longest sound it reads, 0: any.
     max_input_s: u32 = 0,
+    /// `separate`: the names of its results, in their order.
+    parts: List([]const u8, 8) = .{},
+    /// About how many seconds a minute of the source takes on a graphics
+    /// card; the app corrects it by what it measures. 0: not said.
+    work_s: f64 = 0,
     /// Ways to make music; none named: `song` only.
     music_ways: List(MusicWay, 8) = .{},
     lyrics: Need = .never,
@@ -436,10 +449,12 @@ test "media_protocol: sound fields, and lines from before there were any" {
     try t.expect(S.got.lyrics.len == 0 and !S.got.instrumental and S.got.music_way == .song and S.got.ranges.n == 0 and S.got.cast.n == 0);
     // What is not used is not sent: an older engine sees nothing new.
     const old = try writeRequest(&S.line, .{ .run = &.{ .id = 3, .task = .speech } });
-    for ([_][]const u8{ "lyrics", "instrumental", "music_way", "ranges", "cast" }) |name| try t.expect(std.mem.indexOf(u8, old, name) == null);
+    for ([_][]const u8{ "lyrics", "instrumental", "music_way", "ranges", "cast", "hint" }) |name| try t.expect(std.mem.indexOf(u8, old, name) == null);
     try readManifest(&S.m, "{\"protocol\":1,\"id\":\"a\",\"program\":\"a.exe\",\"models\":[{\"id\":\"m\",\"name\":\"M\",\"tasks\":[\"music\"]}]}", &room);
     const m = &S.m.models.items[0];
-    try t.expect(S.m.problem() == null and m.music_ways.n == 0 and m.lyrics == .never and m.instrumental == .never and m.max_ranges == 0 and m.max_cast == 0 and !m.present_words);
+    try t.expect(S.m.problem() == null and m.music_ways.n == 0 and m.lyrics == .never and m.instrumental == .never and m.max_ranges == 0 and m.max_cast == 0 and !m.present_words and m.max_hint == 0);
+    try t.expect(try readRequest(try writeRequest(&S.line, .{ .run = &.{ .id = 4, .task = .transcribe, .hint = "Ann, \"Bo\"" } }), &S.got, &room) == .run);
+    try t.expectEqualStrings("Ann, \"Bo\"", S.got.hint);
 }
 
 test "media_protocol: events, known and unknown" {
