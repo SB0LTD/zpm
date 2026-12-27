@@ -408,7 +408,7 @@ pub const Symbol = enum {
 };
 
 /// scan.l's op_chars.
-pub fn operatorChar(byte: u8) bool {
+pub inline fn operatorChar(byte: u8) bool {
     return switch (byte) {
         '~', '!', '@', '#', '^', '&', '|', '`', '?', '+', '-', '*', '/', '%', '<', '>', '=' => true,
         else => false,

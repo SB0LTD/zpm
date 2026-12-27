@@ -597,6 +597,21 @@ pub fn Parser(comptime config: types.Config) type {
             };
         }
 
+        /// Whether the token after `current` can be a string constant, by
+        /// its first byte: '...' $...$ E'' U&'' B'' X'' N'', or a comment
+        /// that may hide one. Read for every name in an expression, before
+        /// the word lists of typed literals.
+        fn stringMayFollow(self: *const Self) bool {
+            if (self.has_peek) return self.peeked.kind == .string;
+            var at = self.tokens.position;
+            while (at < self.source.len and lexer.isSpace(self.source[at])) at += 1;
+            if (at == self.source.len) return false;
+            return switch (self.source[at]) {
+                '\'', '$', '-', '/', 'e', 'E', 'u', 'U', 'b', 'B', 'x', 'X', 'n', 'N' => true,
+                else => false,
+            };
+        }
+
         /// The token after `current`, without consuming anything.
         fn peek(self: *Self) Error!Token {
             if (!self.has_peek) {
@@ -1319,7 +1334,9 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         fn statementInto(self: *Self, dest: *Ast.Statement) Error!void {
-            if (self.mode == .standard) {
+            // (No catalog statement starts with SELECT or WITH: queries skip
+            // the attempt and the copies of its large result.)
+            if (self.mode == .standard and !self.isWord("SELECT") and !self.isWord("WITH")) {
                 // A bad escape its scan meets is the statement parser's to
                 // report, at its position (scan.l); a syntax error is at the
                 // catalog statement's lookahead token.
@@ -9835,7 +9852,7 @@ pub fn Parser(comptime config: types.Config) type {
                     }
                 }
                 // Typed literal: DATE '...', TIMESTAMP [WITH TIME ZONE] '...', ...
-                if (typeWord(token) or (self.mode == .standard and self.tokens.dialect == .postgres and catalogPlainWord(self.source, token))) {
+                if (typeWord(token) or (self.mode == .standard and self.tokens.dialect == .postgres and self.stringMayFollow() and catalogPlainWord(self.source, token))) {
                     const after = try self.peek();
                     // `timestamptz(date '...', time '...')` is a call: a
                     // type's precision is an integer.
@@ -9856,7 +9873,7 @@ pub fn Parser(comptime config: types.Config) type {
                 // A typed literal of any other type name (gram.y AexprConst
                 // `func_name Sconst`): `widget '(0,0,3)'` is CAST('(0,0,3)'
                 // AS widget), the type resolved when bound.
-                if (self.mode == .standard and self.tokens.dialect == .postgres and token.keyword == .none and
+                if (self.mode == .standard and self.tokens.dialect == .postgres and token.keyword == .none and self.stringMayFollow() and
                     !reservedWord(token.raw(self.source)) and !wordIs(self.source, token, "escape") and !wordIs(self.source, token, "uescape"))
                 {
                     const after = try self.peek();

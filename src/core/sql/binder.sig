@@ -360,7 +360,7 @@ pub fn builtinFunction(name: []const u8) ast.Func {
         .{ .name = "pg_type_is_visible", .func = .pg_type_is_visible },
         .{ .name = "acldefault", .func = .acldefault },
     };
-    for (table) |entry| if (types.same(name, entry.name)) return entry.func;
+    if (types.NameMap(ast.Func, "func", table).get(name)) |func| return func;
     // geo_ops.c's support functions by name (poly_center, close_ls, ...).
     if (geo_ops.byName(name) != null) return .geo_call;
     return .none;
@@ -7307,8 +7307,8 @@ pub fn Binder(comptime config: types.Config) type {
         /// anyarray); round 14). False, the built-in's turn, otherwise.
         noinline fn userBeforeVariadicAny(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
             if (n.kind != .function or (n.func != .none and n.func != .concat and n.func != .concat_ws)) return false;
-            const func = functionName(context, n);
-            if (func != .concat and func != .concat_ws) return false;
+            const called = toName(context, n.name);
+            if (!types.same(called.slice(), "concat") and !types.same(called.slice(), "concat_ws")) return false;
             if (n.window != none or n.within_group or n.order != none or n.distinct or n.star or n.c != none) return false;
             if (!userRoutineNamed(context, n)) return false;
             var count: usize = 0;
@@ -34426,7 +34426,8 @@ pub fn Binder(comptime config: types.Config) type {
             if (id == none) return 0;
             const n = context.node(id);
             var bits: u8 = 0;
-            if (n.kind == .column and !n.star) {
+            // The names are 4 or 8 bytes long: the length settles most columns.
+            if (n.kind == .column and !n.star and (n.name.len == 4 or n.name.len == 8)) {
                 const name = toName(context, n.name);
                 if (definitionColumn(columns, name.slice()) == null) {
                     for ([_][]const u8{ "ctid", "xmin", "cmin", "xmax", "cmax", "tableoid" }, 0..) |system, bit| {
@@ -34434,8 +34435,9 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 }
             }
-            bits |= systemColumnsReferenced(context, n.a, columns);
-            bits |= systemColumnsReferenced(context, n.c, columns);
+            if (n.a != none) bits |= systemColumnsReferenced(context, n.a, columns);
+            if (n.c != none) bits |= systemColumnsReferenced(context, n.c, columns);
+            if (n.b == none) return bits;
             if (listOwner(n.kind)) {
                 var item = n.b;
                 while (item != none) : (item = context.node(item).next) bits |= systemColumnsReferenced(context, item, columns);

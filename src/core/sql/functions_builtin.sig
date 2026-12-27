@@ -291,7 +291,7 @@ const entries = [_]Entry{
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
 pub fn lookup(name: []const u8) ?Fn {
-    for (entries) |entry| if (types.same(name, entry.name)) return entry.f;
+    if (types.NameMap(Fn, "f", entries).get(name)) |f| return f;
     return functions_types.lookup(name);
 }
 

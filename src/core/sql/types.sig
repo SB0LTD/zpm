@@ -1369,7 +1369,20 @@ pub fn isRange(ty: Type) bool {
     return rangeSubtype(ty) != null;
 }
 
-pub fn dataTypeOf(ty: Type) DataType {
+pub inline fn dataTypeOf(ty: Type) DataType {
+    return data_types_of[@intFromEnum(ty)];
+}
+
+/// dataTypeMapped of every representable type: read many times while a
+/// statement is planned.
+const data_types_of = blk: {
+    @setEvalBranchQuota(100_000);
+    var out: [256]DataType = undefined;
+    for (&out, 0..) |*entry, raw| entry.* = dataTypeMapped(@enumFromInt(raw));
+    break :blk out;
+};
+
+fn dataTypeMapped(ty: Type) DataType {
     {
         const raw = @intFromEnum(ty);
         if (raw >= @intFromEnum(Type.ur_int2) and raw <= @intFromEnum(Type.umr_macaddr))
@@ -1453,11 +1466,23 @@ pub fn dataTypeOf(ty: Type) DataType {
         .ub_text => .ub_text,
         .ub_bool => .ub_bool,
         .tid => .tid,
-        else => if (elementType(ty)) |element| arrayData(dataTypeOf(element)).? else .text,
+        else => if (elementType(ty)) |element| arrayData(dataTypeMapped(element)) orelse .text else .text,
     };
 }
 
-pub fn typeOfData(data_type: DataType) Type {
+pub inline fn typeOfData(data_type: DataType) Type {
+    return types_of_data[@intFromEnum(data_type)];
+}
+
+/// typeMapped of every representable data type.
+const types_of_data = blk: {
+    @setEvalBranchQuota(100_000);
+    var out: [256]Type = undefined;
+    for (&out, 0..) |*entry, raw| entry.* = typeMapped(@enumFromInt(raw));
+    break :blk out;
+};
+
+fn typeMapped(data_type: DataType) Type {
     {
         const raw = @intFromEnum(data_type);
         if (raw >= @intFromEnum(DataType.ur_int2) and raw <= @intFromEnum(DataType.umr_macaddr))
@@ -1541,7 +1566,7 @@ pub fn typeOfData(data_type: DataType) Type {
         .ub_text => .ub_text,
         .ub_bool => .ub_bool,
         .tid => .tid,
-        else => if (elementData(data_type)) |element| arrayType(typeOfData(element)).? else .text,
+        else => if (elementData(data_type)) |element| arrayType(typeMapped(element)) orelse .text else .text,
     };
 }
 
@@ -1611,7 +1636,19 @@ pub fn validTypeTypmod(comptime config: Config, data_type: DataType, typmod: i32
     };
 }
 
-pub fn typeInfo(data_type: DataType) TypeInfo {
+pub inline fn typeInfo(data_type: DataType) TypeInfo {
+    return type_infos[@intFromEnum(data_type)];
+}
+
+/// typeInfoOf every representable data type.
+const type_infos = blk: {
+    @setEvalBranchQuota(200_000);
+    var out: [256]TypeInfo = undefined;
+    for (&out, 0..) |*entry, raw| entry.* = typeInfoOf(@enumFromInt(raw));
+    break :blk out;
+};
+
+fn typeInfoOf(data_type: DataType) TypeInfo {
     if (elementData(data_type)) |element| {
         const base = baseInfo(element);
         return .{ .oid = base.array, .name = array_names[@intFromEnum(element)], .len = -1, .category = 'A', .array = 0, .alignment = if (base.alignment == 'd') 'd' else 'i' };
@@ -2145,6 +2182,40 @@ pub fn same(a: []const u8, b: []const u8) bool {
     if (a.len != b.len) return false;
     for (a, b) |left, right| if (left != right) return false;
     return true;
+}
+
+/// The names of a comptime list (`.name`) with their `field`, compared only
+/// with those of the same length: a list walk costs every statement that
+/// calls a function more with each function added.
+pub fn NameMap(comptime V: type, comptime field: []const u8, comptime list: anytype) type {
+    @setEvalBranchQuota(4_000_000);
+    const longest = blk: {
+        var length: usize = 0;
+        for (list) |entry| length = @max(length, entry.name.len);
+        break :blk length;
+    };
+    const Pair = struct { name: []const u8, value: V };
+    const Built = struct { pairs: [list.len]Pair, starts: [longest + 2]u16 };
+    const built = blk: {
+        var out: Built = undefined;
+        var used: usize = 0;
+        for (0..longest + 1) |length| {
+            out.starts[length] = used;
+            for (list) |entry| if (entry.name.len == length) {
+                out.pairs[used] = .{ .name = entry.name, .value = @field(entry, field) };
+                used += 1;
+            };
+        }
+        out.starts[longest + 1] = used;
+        break :blk out;
+    };
+    return struct {
+        pub fn get(name: []const u8) ?V {
+            if (name.len > longest) return null;
+            for (built.pairs[built.starts[name.len]..built.starts[name.len + 1]]) |*pair| if (same(name, pair.name)) return pair.value;
+            return null;
+        }
+    };
 }
 
 pub fn keyword(a: []const u8, b: []const u8) bool {

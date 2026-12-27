@@ -871,6 +871,8 @@ pub fn Database(comptime config: Config) type {
             pub fn recordIdentities(self: *Result) void {
                 for (0..self.column_count) |column| {
                     const typmod = self.column_typmods[column];
+                    // Every identity below is named by a modifier.
+                    if (typmod == -1) continue;
                     // record[] of a composite type: its array type (records lane).
                     const record_array = types.elementData(self.column_types[column]) == .record;
                     const identity: types.NominalColumnType = if ((self.column_types[column] == .record or record_array) and typmod > 0)
@@ -3424,7 +3426,9 @@ pub fn Database(comptime config: Config) type {
                 for(self.workspace.nodes.queries[0..self.workspace.nodes.query_len]) |query| {
                     if(query.lock.strength!=.none) return error.UnsupportedStatement;
                 }
-                var notices: B.PendingNotices = .{};
+                // Its storage starts unset: clearing it whole costs every read.
+                var notices: B.PendingNotices = undefined;
+                notices.clear();
                 const context:B.Context=.{.report=&self.messages,.source=expanded,.tables=db.tables[0..],.catalog=&db.catalog,.snapshot=snapshot,
                     .pool=&self.workspace.nodes,.legacy=false,.dialect=self.dialect,.session=&self.session,.plans=&self.workspace.plans,.describe_only=describe_only,.routines=&db.objects,.params=params,
                     .user_type_catalog=&db.catalog_objects,.stored_source_start=source.len,.namespace_usage=.{.ptr=db,.check=&Self.bindNamespaceUsage},.notices=&notices};
@@ -3463,12 +3467,12 @@ pub fn Database(comptime config: Config) type {
                 // whether a statement runs detached depends on timing (other
                 // sessions' locks, the reactor's lane), so the same
                 // statement would answer differently from run to run.
-                if(!describe_only) for(self.workspace.nodes.nodes[0..self.workspace.nodes.len]) |node| {
+                if(!describe_only) for(self.workspace.nodes.nodes[0..self.workspace.nodes.len]) |*node| {
                     if (node.ty == .regproc or types.elementType(node.ty) == .regproc) return error.UnsupportedStatement;
                     // A user type's regtype name needs the catalog hook (S071).
                     const nodes = self.workspace.nodes.nodes[0..self.workspace.nodes.len];
                     // `'integer'::regtype` and its text need no hook either.
-                    const builtin_regtype = builtinRegtype(nodes, expanded, &node) or
+                    const builtin_regtype = builtinRegtype(nodes, expanded, node) or
                         (node.kind == .function and node.func == .regtype_out and node.b != ast.none and builtinRegtype(nodes, expanded, &nodes[node.b]));
                     if ((node.ty == .regtype or types.elementType(node.ty) == .regtype) and !builtin_regtype) return error.UnsupportedStatement;
                     // A regclass / regtype / regnamespace / regprocedure /
@@ -3489,10 +3493,10 @@ pub fn Database(comptime config: Config) type {
                     // A jsonpath constant whose .time(n) / .timestamp(n)
                     // precision is above 6 sends anytime_typmod_check's
                     // WARNING through the engine hook as it converts.
-                    if (jsonPathLiteralWarns(nodes, expanded, &node)) return error.UnsupportedStatement;
+                    if (jsonPathLiteralWarns(nodes, expanded, node)) return error.UnsupportedStatement;
                     // So is parse_tsquery's NOTICE for a query text without
                     // lexemes.
-                    if (textQueryLiteralNotices(nodes, expanded, &node)) return error.UnsupportedStatement;
+                    if (textQueryLiteralNotices(nodes, expanded, node)) return error.UnsupportedStatement;
                     switch(node.func) {
                         // User type names, role names, deparsed expressions,
                         // privileges and ACLs: the serialized catalog hook.
@@ -20120,7 +20124,7 @@ pub fn Database(comptime config: Config) type {
                 const data_type = result.column_types[column];
                 // A user range or multirange column (range types lane)
                 // reports its own type, the typmod's range type.
-                if (types.userRangeValue(types.elementData(data_type) orelse data_type) and result.column_typmods[column] > 0) {
+                if (result.column_typmods[column] > 0 and types.userRangeValue(types.elementData(data_type) orelse data_type)) {
                     if (!result.has_nominal_types) {
                         @memset(result.nominal_types[0..result.column_count], .{});
                         result.has_nominal_types = true;
@@ -20130,7 +20134,7 @@ pub fn Database(comptime config: Config) type {
                     continue;
                 }
                 // A user base type column reports its type (round 4, ddl lane).
-                if (types.userBaseType(types.typeOfData(data_type)) and result.column_typmods[column] > 0) {
+                if (result.column_typmods[column] > 0 and types.userBaseType(types.typeOfData(data_type))) {
                     if (!result.has_nominal_types) {
                         @memset(result.nominal_types[0..result.column_count], .{});
                         result.has_nominal_types = true;
