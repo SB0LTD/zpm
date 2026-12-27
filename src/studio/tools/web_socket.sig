@@ -112,10 +112,8 @@ pub const Socket = struct {
 
     /// Opens it, and carries messages until it ends.
     pub fn run(s: *Socket, a: Ask, o: web.Options, side: Side) End {
-        const patience = s.patience;
         defer s.line.close();
         s.fresh(side);
-        s.patience = patience;
         const after = s.open(a, o) catch |err| {
             if (o.cancel) |c| if (c.requested()) return .{ .code = 1006 };
             return .{ .code = 1006, .why = if (s.why.len > 0) s.why else if (err == error.CertificateInvalid) http_stream.certificateText(s.line.trouble, s.said[0..96]) else web_load.explain(err) };
@@ -200,7 +198,7 @@ pub const Socket = struct {
         _ = std.base64.standard.Encoder.encode(&want, &hash);
         if (!std.mem.eql(u8, r.header("sec-websocket-accept") orelse "", &want)) return error.BadResponse;
         s.why = "The site uses an extension that nobody asked for.";
-        if ((r.header("sec-websocket-extensions") orelse "").len > 0) return error.BadResponse;
+        if ((r.header("sec-websocket-extensions") orelse @as([]const u8, "")).len > 0) return error.BadResponse;
         s.why = "The site speaks none of the protocols that the page asked for.";
         const spoken = r.header("sec-websocket-protocol") orelse "";
         if (spoken.len > s.protocol.len or (a.protocols.len > 0) != (spoken.len > 0)) return error.BadResponse;
@@ -230,7 +228,8 @@ pub const Socket = struct {
     }
     fn failure(s: *Socket, o: web.Options) web_load.Error {
         if (o.cancel) |c| if (c.requested()) return error.Cancelled;
-        return if (s.line.stream.failure == error.Timeout) error.Timeout else error.Truncated;
+        if (s.line.stream.failure) |f| if (f == error.Timeout) return error.Timeout;
+        return error.Truncated;
     }
 
     fn talk(s: *Socket) End {
@@ -285,14 +284,15 @@ pub const Socket = struct {
     fn read(s: *Socket, out: []u8) error{Broken}!?usize {
         const l = &s.line;
         if (!l.secure) {
-            if (!s.waits) return l.stream.readNow(out) catch error.Broken;
-            return l.stream.read(out) catch error.Broken;
+            if (!s.waits) return l.stream.readNow(out) catch return error.Broken;
+            return l.stream.read(out) catch return error.Broken;
         }
         while (true) {
             s.empty = false;
             const n = l.conn.read(out) catch |err| {
                 if (err == error.Closed) return 0;
-                return if (s.empty) null else error.Broken;
+                if (s.empty) return null;
+                return error.Broken;
             };
             // (a record may be empty)
             if (n > 0) return n;

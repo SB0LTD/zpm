@@ -29,6 +29,13 @@
 //!                                          same picture has the same ones.
 //!                                          `first`: a new request begins
 //!            sees() bool                   with loadPicture: whether it can
+//!            holdsForms() bool             optional: whether answers and tool
+//!                                          calls can be held to a form
+//!            asked(*const protocol.Generate) ?[]const u8
+//!                                          optional: what is asked for, before
+//!                                          any of it is read. A text says why
+//!                                          the request is refused. Nothing of
+//!                                          the request holds after the call.
 //!   Codec    encode, special, decode, size: see chat_encode.QwenCodec
 //!            chat                          optional: a module that takes
 //!                                          chat_encode's place; `reason` in it
@@ -150,7 +157,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
                 .model = self.info.model,
                 .context = @intCast(self.info.context),
                 .load_ms = self.info.load_ms,
-                .features = .{ .cancel = true, .sampling = true, .thinking = self.info.thinking, .tools = self.info.tools, .vision = self.sees(), .thinking_budget = ends_thinking and self.info.thinking, .presence_penalty = true },
+                .features = .{ .cancel = true, .sampling = true, .thinking = self.info.thinking, .tools = self.info.tools, .vision = self.sees(), .thinking_budget = ends_thinking and self.info.thinking, .presence_penalty = true, .forms = @hasDecl(Backend, "holdsForms") and self.backend.holdsForms() },
             } });
             while (!self.ended) {
                 while (self.lines.next()) |item| {
@@ -237,6 +244,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
         fn writeAnswer(self: *Self, request: protocol.Generate) !void {
             const id = request.id;
             const start = self.host.nowNs();
+            if (@hasDecl(Backend, "asked")) if (self.backend.asked(&request)) |why| return self.fail(id, protocol.code.bad_request, why);
             if (!try self.loadPictures(request)) return;
             const count = self.encode(request) catch |err| {
                 const full = err == error.TokenCapacity;

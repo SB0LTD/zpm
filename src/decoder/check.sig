@@ -143,10 +143,9 @@ pub fn main(init: std.process.Init) !u8 {
         // And back.
         var same = true;
         var at: usize = 0;
-        e.text.first = true;
-        for (ids[0..n]) |t| {
+        for (ids[0..n], 0..) |t, i| {
             var b: [512]u8 = undefined;
-            const s = e.text.decode(t, &b);
+            const s = e.text.decode(t, i == 0, &b);
             if (!std.mem.startsWith(u8, all[at..], s)) same = false;
             at = @min(all.len, at + s.len);
         }

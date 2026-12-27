@@ -114,6 +114,16 @@ pub const Generate = struct {
     /// False: an engine that guesses the next tokens must not do so here. The
     /// answer is the same; only its speed changes.
     guess: bool = true,
+    /// Raw JSON schema that the answer must fit, or {"type":"json_object"}
+    /// for any object; empty: free. Thinking comes before it and is free. The
+    /// engine refuses what it can not keep to; `length` says that an answer
+    /// was cut before it was whole. The model is not told: that is for the
+    /// messages to do.
+    form: []const u8 = "",
+    /// Hold tool calls to the names of the tools and to their parameters.
+    /// With `form` and `tools` a call may come instead of the answer, and is
+    /// always held to the names.
+    tool_forms: bool = false,
 };
 
 pub const Request = union(enum) { generate: Generate, cancel: u64, quit };
@@ -197,7 +207,7 @@ pub fn decodeRequest(line: []const u8, store: *RequestStore) RequestError!Reques
 }
 
 fn readField(store: *RequestStore, reader: *json.Reader, name: []const u8, value: json.Token, out: *Generate, has_messages: *bool) RequestError!void {
-    const Field = enum { messages, max_tokens, temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, seed, thinking, thinking_budget, stop, tools, adapters, shorten, guess };
+    const Field = enum { messages, max_tokens, temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, seed, thinking, thinking_budget, stop, tools, adapters, shorten, guess, form, tool_forms };
     switch (std.meta.stringToEnum(Field, name) orelse return) {
         .messages => {
             out.messages = try readMessages(store, reader, value);
@@ -214,6 +224,12 @@ fn readField(store: *RequestStore, reader: *json.Reader, name: []const u8, value
         .thinking => out.thinking = try yes(value),
         .shorten => out.shorten = try yes(value),
         .guess => out.guess = try yes(value),
+        .tool_forms => out.tool_forms = try yes(value),
+        .form => {
+            if (value.kind == .null_) return;
+            if (value.kind != .begin_object) return error.BadField;
+            out.form = try store.copy(reader.raw(value) orelse return error.Malformed);
+        },
         .adapters => {
             if (value.kind == .null_) return;
             if (value.kind != .begin_array) return error.BadField;
@@ -448,6 +464,14 @@ pub fn writeRequest(out: []u8, request: Request) WriteError![]const u8 {
                 w.key("guess");
                 w.boolean(false);
             }
+            if (g.form.len != 0) {
+                if (!validObject(g.form)) return error.BadJson;
+                try rawValue(&w, "form", g.form);
+            }
+            if (g.tool_forms) {
+                w.key("tool_forms");
+                w.boolean(true);
+            }
         },
     }
     return finish(&w, out);
@@ -523,7 +547,7 @@ fn float(w: *json.Writer, name: []const u8, value: f32) void {
 
 pub const Channel = enum { text, reasoning };
 pub const Reason = enum { stop, length, cancelled };
-pub const Features = struct { cancel: bool = false, sampling: bool = false, thinking: bool = false, tools: bool = false, vision: bool = false, thinking_budget: bool = false, presence_penalty: bool = false };
+pub const Features = struct { cancel: bool = false, sampling: bool = false, thinking: bool = false, tools: bool = false, vision: bool = false, thinking_budget: bool = false, presence_penalty: bool = false, forms: bool = false };
 /// How a load went, beside the first four fields. 0, "" and null: the engine
 /// does not say.
 pub const Ready = struct {
@@ -600,6 +624,8 @@ pub const Done = struct {
     /// Guesses made at this answer's tokens, and those that were right.
     guessed: u32 = 0,
     guessed_right: u32 = 0,
+    /// Of `decode_ms`, what it took to find the tokens that fit the form.
+    form_us: u64 = 0,
 };
 /// `id` null: not about one request.
 pub const Failure = struct { id: ?u64, code: []const u8, message: []const u8 };
@@ -652,6 +678,7 @@ pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
             if (ready.features.vision) w.string("vision");
             if (ready.features.thinking_budget) w.string("thinking_budget");
             if (ready.features.presence_penalty) w.string("presence_penalty");
+            if (ready.features.forms) w.string("forms");
             w.endArray();
             try writeLoad(&w, &ready);
         },
@@ -682,6 +709,7 @@ pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
                 number(&w, "guessed", done.guessed);
                 number(&w, "guessed_right", done.guessed_right);
             }
+            if (done.form_us != 0) number(&w, "form_us", done.form_us);
         },
         .failed => |failure| {
             w.field("ev", "error");
@@ -864,7 +892,7 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
                     const item = reader.next();
                     if (item.kind == .end_array) break;
                     if (item.kind != .string) return error.BadField;
-                    switch (std.meta.stringToEnum(enum { cancel, sampling, thinking, tools, vision, thinking_budget, presence_penalty }, reader.str(item)) orelse continue) {
+                    switch (std.meta.stringToEnum(enum { cancel, sampling, thinking, tools, vision, thinking_budget, presence_penalty, forms }, reader.str(item)) orelse continue) {
                         .cancel => out.cancel = true,
                         .sampling => out.sampling = true,
                         .thinking => out.thinking = true,
@@ -872,6 +900,7 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
                         .vision => out.vision = true,
                         .thinking_budget => out.thinking_budget = true,
                         .presence_penalty => out.presence_penalty = true,
+                        .forms => out.forms = true,
                     }
                 }
                 break :features out;
@@ -899,6 +928,7 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
             .decode_ms = try fields.count(u64, "decode_ms"),
             .guessed = try fields.countOr(u32, "guessed", 0),
             .guessed_right = try fields.countOr(u32, "guessed_right", 0),
+            .form_us = try fields.countOr(u64, "form_us", 0),
         } },
         .@"error" => .{ .failed = .{
             .id = id: {

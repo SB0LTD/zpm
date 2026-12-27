@@ -28,7 +28,9 @@ const Fake = struct {
     now: u32 = 0,
     /// Ask number `stop_at` stops the run, as a user would.
     stop_at: u32 = 0,
-    mode: enum { good, flaky, broken_form, down, dead, tools, spread } = .good,
+    mode: enum { good, flaky, broken_form, loose, down, dead, tools, spread } = .good,
+    /// Questions with a form that also have it in their words.
+    worded: u32 = 0,
     called: u32 = 0,
     slow: bool = false,
 
@@ -48,6 +50,11 @@ const Fake = struct {
             f.now -= 1;
             f.mutex.unlock();
         }
+        if (q.form.len > 0 and std.mem.find(u8, q.messages[0].text, q.form) != null) {
+            f.mutex.lock();
+            f.worded += 1;
+            f.mutex.unlock();
+        }
         if (f.slow) worker.sleepMicroseconds(5000);
         if (n == f.stop_at) S.r.stop();
         if (q.cancel.requested()) return .{ .end = .cancelled };
@@ -58,6 +65,7 @@ const Fake = struct {
             .down => return .{ .end = .again, .text = "No connection." },
             .dead => return .{ .end = .fatal, .text = "The key is wrong." },
             .broken_form => if (q.form.len > 0 and !fixed) return .{ .end = .ok, .text = "{\"answer\": 5}", .tokens_in = 1, .tokens_out = 1 },
+            .loose => if (q.form.len > 0) return .{ .end = .ok, .text = "{\"answer\":\"yes\"}", .loose = "no dates here", .tokens_in = 1, .tokens_out = 1 },
             .tools => if (q.tools.len > 0 and last.role != .tool) return .{ .end = .ok, .calls = "[{\"id\":\"c1\",\"name\":\"add\",\"arguments\":{\"a\":1}},{\"id\":\"c2\",\"name\":\"gone\",\"arguments\":{}}]", .tokens_in = 2, .tokens_out = 1 },
             // As models write JSON for people: over several lines.
             .spread => if (q.form.len > 0) return .{ .end = .ok, .text = "{\r\n\t\"answer\": \"yes,\\n  and \\\"no\\\"\"\n}", .tokens_in = 10, .tokens_out = 5 },
@@ -268,6 +276,30 @@ test "runner: tries again, mends, and gives up" {
     // What is missing is said before anything starts.
     try testing.expectError(error.NotReady, S.r.begin(S.mem.memory(), folder.path(), &S.from, .{}, .{}, feed, &S.issues, &S.report));
     try testing.expect(std.mem.find(u8, S.report.issues()[0].text(), "No text model") != null);
+}
+
+test "runner: a form that is not enforced is said once" {
+    try start();
+    _ = try add(.ai_data, &.{ .{ "model", "\"model\"" }, .{ "prompt", "\"{{ q }}\"" } });
+    var folder: Folder = .{};
+    try folder.init();
+    defer folder.deinit();
+    const Told = struct {
+        var n: std.atomic.Value(u32) = .init(0);
+        fn line(_: *anyopaque, bad: bool, step: ?u16, text: []const u8) void {
+            if (!bad and step != null and std.mem.find(u8, text, "no dates here") != null) _ = n.fetchAdd(1, .monotonic);
+        }
+    };
+    for ([_]u32{ 0, 1 }) |want| {
+        var f: Fake = .{ .mode = if (want == 0) .good else .loose };
+        try begin(&folder, .{ .rows = 5 }, .{ .text = f.generator() });
+        S.r.log = .{ .ctx = @ptrCast(&dummy), .line = Told.line };
+        try testing.expectEqual(runner.Status.done, S.r.run());
+        S.r.close();
+        try testing.expectEqual(want, Told.n.load(.monotonic));
+        // The words have the form, enforced or not.
+        try testing.expectEqual([2]u32{ 5, 5 }, [2]u32{ f.asked, f.worded });
+    }
 }
 
 test "runner: tools are offered, called, and answered" {

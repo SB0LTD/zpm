@@ -12,12 +12,13 @@ const sys = services.sys;
 const text = services.text;
 const Url = http.url.Url;
 
-pub const Error = web.Error || error{ BadMethod, BadHeader, Damaged, Truncated, Stopped };
+pub const Error = web.Error || error{ BadMethod, BadHeader, Damaged, Truncated, Stopped, Elsewhere };
 pub fn explain(err: anyerror) []const u8 {
     return switch (err) {
         error.BadMethod => "This way of asking is not supported.",
         error.BadHeader => "A header of the request is not allowed.",
         error.Damaged => "The answer is damaged.",
+        error.Elsewhere => "It was sent on to another site, which had not agreed to it.",
         error.Truncated => "The connection ended before the answer was whole.",
         error.TooBig => "The answer is too big.",
         error.BadUrl => "This is not a usable web address.",
@@ -47,6 +48,9 @@ pub const Ask = struct {
     /// Only for `Stream`: the origin of who asks ("https://a.test"), or
     /// "null". Another one than that is told it, as browsers do.
     from: []const u8 = "",
+    /// Only for `Stream`: what it asks for needs the consent of another site,
+    /// so it is not sent on to one.
+    stay: bool = false,
     /// A packed answer is welcome.
     packs: bool = true,
     jar: ?Jar = null,
@@ -67,6 +71,9 @@ pub const Rooms = struct {
     /// Room of `n` bytes for the unpacked answer, or null.
     out: *const fn (ctx: *anyopaque, n: usize) ?[]u8,
     ctx: *anyopaque,
+    /// `raw` is only an address so far: called before its first `n` bytes are
+    /// used. False: there is no memory.
+    grow: ?*const fn (ctx: *anyopaque, n: usize) bool = null,
 };
 
 /// Headers a page may not set, or that are of no use to it.
@@ -100,6 +107,7 @@ pub const Load = struct {
     pub fn run(l: *Load, a: Ask, rooms: Rooms, o: web.Options) Error!Got {
         defer l.line.close();
         const until = sys.monotonicMs() + o.total_ms;
+        l.line.grow = if (rooms.grow) |f| .{ .ctx = rooms.ctx, .f = f } else null;
         l.line.stream.cancel = o.cancel;
         l.line.stream.idle_ms = @min(o.total_ms, 20_000);
         l.line.stream.deadline_ms = until;
@@ -315,7 +323,7 @@ pub const Stream = struct {
             s.unpack = null;
             s.until = sys.monotonicMs() + o.total_ms;
             var h: text.Builder = .{ .buf = &s.send };
-            headersOf(&h, a, url, body.len == 0 and a.body.len != 0, !http_stream.sameOrigin(home, url), s.origin) catch return error.TooBig;
+            headersOf(&h, a, url, body.len == 0 and a.body.len != 0, !http_stream.sameOrigin(home, url), if (s.origin.len > 0) s.origin else if (method != .GET and method != .HEAD) a.from else "") catch return error.TooBig;
             if (body.len == 0 and (method == .POST or method == .PUT or method == .PATCH)) h.put("Content-Length: 0\r\n") catch return error.TooBig;
             if (s.ex.run(.{
                 .method = method,
@@ -343,7 +351,10 @@ pub const Stream = struct {
                 var next_host: [http_stream.url_max]u8 = undefined;
                 const to = http_stream.parseUrl(s.next[0..n], &next_host) catch return error.BadUrl;
                 if (http.redirect.insecureDowngrade(url.scheme, to.scheme)) return error.InsecureRedirect;
-                if (s.origin.len > 0 and !http_stream.sameOrigin(url, to)) tainted = true;
+                if (!http_stream.sameOrigin(url, to)) {
+                    if (a.stay) return error.Elsewhere;
+                    if (s.origin.len > 0) tainted = true;
+                }
                 const change = http.redirect.rewriteMethod(method, s.status);
                 method = change.method;
                 if (change.drop_body) body = "";
@@ -565,11 +576,12 @@ test "loads: an answer bit by bit" {
         var site: Site = .{};
         var stream: Stream = .{};
         var got: Heard = .{};
+        var stay = false;
         fn get(url: []const u8, o: web.Options) Error!void {
             got = .{ .most = got.most };
             var opts = o;
             opts.network = site.network();
-            return stream.run(.{ .url = url, .from = "http://a.test", .headers = "Authorization: x\n" }, opts, .{ .ctx = &got, .head = Heard.head, .data = Heard.data });
+            return stream.run(.{ .url = url, .from = "http://a.test", .stay = stay, .headers = "Authorization: x\n" }, opts, .{ .ctx = &got, .head = Heard.head, .data = Heard.data });
         }
     };
     try S.site.server.start(slow);
@@ -589,6 +601,9 @@ test "loads: an answer bit by bit" {
     try t.expectEqualStrings("null none", S.got.b[0..S.got.n]);
     try t.expectError(error.PrivateAddress, S.get("http://a.test/home", .{}));
     try t.expectError(error.PrivateAddress, S.get("http://a.test/home", .{ .private_host = "a.test" }));
+    S.stay = true;
+    try t.expectError(error.Elsewhere, S.get("http://a.test/away", .{}));
+    S.stay = false;
     try t.expectError(error.TooManyRedirects, S.get("http://a.test/away", .{ .max_redirects = 1 }));
     try t.expectError(error.Truncated, S.get("http://a.test/cut", .{}));
     // One that never ends goes on until nobody wants more.

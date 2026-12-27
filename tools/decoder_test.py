@@ -5,6 +5,7 @@
     decoder_test.py engine ENGINE --model MODEL.gguf [more of the engine's arguments]
     decoder_test.py options ENGINE --model MODEL.gguf [more arguments]
     decoder_test.py guesses ENGINE --model MODEL.gguf --look-up [--draft SMALL.gguf]
+    decoder_test.py forms ENGINE --model MODEL.gguf [more arguments]
     decoder_test.py tokens CHECK MODEL.gguf TOKENIZER.json
     decoder_test.py noise CHECK
 
@@ -19,10 +20,11 @@ as halves it must give what numpy makes of the safetensors, and rounded to
 Q4_K_M it must not be further from that than a published Q4_K_M made without an
 importance matrix, which is what MODEL.gguf has to be. `options` tries several answers at once, adapters,
 templates, guesses and conversations kept on the disk. `guesses` measures
-what guesses at the next tokens gain. `engine` talks with the engine as an app does. CHECK
+what guesses at the next tokens gain. `forms` asks for JSON of several forms
+and checks every answer. `engine` talks with the engine as an app does. CHECK
 is src/decoder/check.sig, ENGINE is tools/decoder_engine.sig.
 """
-import json, os, struct, subprocess, sys, tempfile, time, unicodedata
+import json, os, re, struct, subprocess, sys, tempfile, time, unicodedata
 import numpy as np
 
 
@@ -826,6 +828,126 @@ def guesses(args):
     sys.exit(len(failed))
 
 
+# -- Answers held to a form ----------------------------------------------------
+
+ticket = {"type": "object", "properties": {"subject": {"type": "string"}, "message": {"type": "string"}, "urgency": {"type": "string", "enum": ["low", "normal", "high"]}},
+          "required": ["subject", "message", "urgency"], "additionalProperties": False}
+steps = {"type": "object", "properties": {"message": {"type": "string"}, "next_steps": {"type": "array", "items": {"type": "string"}}}, "required": ["message", "next_steps"], "additionalProperties": False}
+shapes = {
+    "ticket": ("Write a support ticket of a customer whose parcel is late.", ticket),
+    "steps": ("Answer a customer whose parcel is late, and list what we do next.", steps),
+    "any object": ("Describe Paris as JSON.", {"type": "json_object"}),
+    "numbers": ("Rate the film Alien.", {"type": "object", "properties": {"title": {"type": "string", "maxLength": 20}, "year": {"type": "integer", "minimum": 1900, "maximum": 2030}, "score": {"type": "number", "minimum": 0, "maximum": 10},
+                "code": {"type": "string", "pattern": "^[A-Z]{3}-\\d{2}$"}, "sequel": {"type": ["string", "null"]}}, "required": ["title", "year", "score", "code", "sequel"], "additionalProperties": False}),
+    "a tree": ("Draw a family tree of three people.", {"$ref": "#/$defs/person", "$defs": {"person": {"type": "object", "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 30},
+               "children": {"type": "array", "maxItems": 3, "items": {"$ref": "#/$defs/person"}}}, "required": ["name", "children"], "additionalProperties": False}}}),
+    "a choice": ("What is the weather in Berlin?", {"anyOf": [{"type": "object", "properties": {"kind": {"const": "weather"}, "degrees": {"type": "integer"}}, "required": ["kind", "degrees"], "additionalProperties": False},
+                 {"type": "object", "properties": {"kind": {"const": "unknown"}, "why": {"type": "string", "maxLength": 60}}, "required": ["kind", "why"], "additionalProperties": False}]}),
+    "a list": ("Name rivers.", {"type": "array", "items": {"type": "string", "maxLength": 25}, "minItems": 3, "maxItems": 5}),
+}
+
+
+def fits(v, s, top=None):
+    """Whether a value fits a schema: only what the tests here use."""
+    top = top or s
+    if s.get("type") == "json_object":
+        return isinstance(v, dict)
+    if "$ref" in s:
+        return fits(v, top["$defs"][s["$ref"].split("/")[-1]], top)
+    if "anyOf" in s:
+        return any(fits(v, x, top) for x in s["anyOf"])
+    if "const" in s and v != s["const"] or "enum" in s and v not in s["enum"]:
+        return False
+    kinds = {"object": dict, "array": list, "string": str, "integer": int, "number": (int, float), "null": type(None)}
+    kind = s.get("type", [])
+    if kind and not any(isinstance(v, kinds[k]) for k in ([kind] if isinstance(kind, str) else kind)):
+        return False
+    if isinstance(v, dict):
+        known = s.get("properties", {})
+        return set(s.get("required", [])) <= set(v) and (s.get("additionalProperties", True) or set(v) <= set(known)) and all(fits(v[k], known[k], top) for k in v if k in known)
+    if isinstance(v, list):
+        return s.get("minItems", 0) <= len(v) <= s.get("maxItems", len(v)) and all(fits(x, s.get("items", {}), top) for x in v)
+    if isinstance(v, str):
+        return s.get("minLength", 0) <= len(v) <= s.get("maxLength", len(v)) and re.search(s.get("pattern", ""), v) is not None
+    return v is None or s.get("minimum", v) <= v <= s.get("maximum", v)
+
+
+def once(pairs):
+    assert len({k for k, _ in pairs}) == len(pairs), "a name is there twice"
+    return dict(pairs)
+
+
+def kept_to(said, form):
+    try:
+        # Names that the form leaves open may come twice.
+        return fits(json.loads(said, object_pairs_hook=dict if form.get("type") == "json_object" else once), form)
+    except (ValueError, AssertionError):
+        return False
+
+
+def forms(args):
+    e = Engine(*args, "--parallel", "4")
+    can = e.ready["features"]
+    expect("forms are in the first line", "forms" in can, can)
+    say = lambda x: [{"role": "user", "content": x}]
+    asks, kinds = [], []
+    for name, (x, form) in shapes.items():
+        for i, warmth in enumerate([0, 0.7, 1.5]):
+            asks.append(dict(messages=say(x + " Answer with JSON that fits this schema: " + json.dumps(form)), form=form, thinking=False, max_tokens=500, temperature=warmth, seed=i, top_p=0.95))
+            kinds.append((name, warmth, form))
+    ends, first = [], []
+    for i in range(0, len(asks), 4):
+        first += many(e, asks[i:i + 4])
+    whole = 0
+    for (name, warmth, form), (said, end) in zip(kinds, first):
+        whole += end.get("reason") == "stop"
+        good = end.get("reason") == "stop" and kept_to(said, form) or end.get("reason") == "length"
+        expect("%s, warmth %s" % (name, warmth), good, (said, end))
+        if end["ev"] == "done":
+            print("%-11s %.1f %-6s %3d tokens, %4.0f us of the form a token, %.1f ms in all: %r" % (name, warmth, end["reason"], end["output_tokens"], end.get("form_us", 0) / max(1, end["output_tokens"]),
+                  end["decode_ms"] / max(1, end["output_tokens"]), said[:90]))
+    expect("most come to an end", whole >= 0.8 * len(asks), whole)
+    alone = [e.ask(**a)[0] for a in asks[:8]]
+    expect("the same alone, with the prompt kept", alone == [said for said, _ in first[:8]])
+    many_ = many(e, [dict(messages=say("Say hello."), thinking=False, max_tokens=20, temperature=0), asks[0]])
+    expect("a free answer beside one in a form", not many_[0][0].startswith("{") and many_[1][0] == first[0][0], many_)
+    said, _, end = e.ask(say("Say hello."), form=ticket, thinking=False, max_tokens=8, temperature=0)
+    expect("cut at the limit", end["reason"] == "length" and end["output_tokens"] == 8, (said, end))
+    for bad, word in ({"type": "string", "format": "date"}, "date"), ({"not": {}}, "not"), ({"type": "string", "pattern": "(a|b)"}, "groups"):
+        _, _, end = e.ask(say("x"), form=bad, thinking=False)
+        expect("refused: " + word, end["ev"] == "error" and word in end["message"], end)
+        print("  ", end.get("message"))
+    if "thinking" in can:
+        said, thought, end = e.ask(asks[0]["messages"], form=ticket, thinking=True, thinking_budget=60, max_tokens=500, temperature=0)
+        expect("after its thinking", kept_to(said, ticket) or end["reason"] == "length", (thought[-80:], said, end))
+    if "tools" in can:
+        tools = [{"type": "function", "function": {"name": "get_weather", "description": "The weather in a city", "parameters": {"type": "object", "properties": {
+            "city": {"type": "string"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}, "days": {"type": "integer", "minimum": 1, "maximum": 7}}, "required": ["city", "unit", "days"], "additionalProperties": False}}}]
+        for i in range(4):
+            said, _, end = e.ask(say("What is the weather in Berlin now?"), tools=tools, tool_forms=True, thinking=False, max_tokens=150, temperature=0.4 * i, seed=i)
+            call = re.search(r"<tool_call>(.*?)</tool_call>", said, re.S)
+            good = call is None or kept_to(json.dumps(json.loads(call[1])["arguments"]), tools[0]["function"]["parameters"])
+            expect("a call held to its tool", good and end["ev"] == "done", (said, end))
+            print("  ", repr(said[:120]))
+        given = tools[0]["function"]["parameters"]
+        for held in True, False:
+            for x in asks[0]["messages"], say("What is the weather in Berlin now?"):
+                said, _, end = e.ask(x, tools=tools, tool_forms=held, form=ticket, thinking=False, max_tokens=500, temperature=0)
+                calls = re.findall(r"<tool_call>(.*?)</tool_call>", said, re.S)
+                good = "tool" in end.get("message", "") or end.get("reason") == "length" or kept_to(said, ticket)
+                if calls:
+                    good = all(kept_to(c, {"type": "object", "properties": {"name": {"const": "get_weather"}, "arguments": given if held else {"type": "object"}}, "required": ["name", "arguments"], "additionalProperties": False}) for c in calls)
+                expect("a form or a real call", good, (said, end))
+    close(e)
+    # Guesses, held to the form too, change nothing.
+    e = Engine(*args, "--look-up", "--guess-always")
+    same = [e.ask(**a) for a in asks[:8]]
+    expect("the same with guesses", [x[0] for x in same] == alone, sum(x[2].get("guessed_right", 0) for x in same))
+    close(e)
+    print("FAIL" if failed else "PASS")
+    sys.exit(len(failed))
+
+
 # -- The tokenizer ---------------------------------------------------------------
 
 def tokens(check, model, path):
@@ -875,6 +997,8 @@ def main():
         sys.exit(0 if good else 1)
     if what == "options":
         options(sys.argv[2:])
+    if what == "forms":
+        forms(sys.argv[2:])
     if what == "guesses":
         guesses(sys.argv[2:])
     if what == "engine":

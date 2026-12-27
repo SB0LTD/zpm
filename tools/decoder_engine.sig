@@ -210,7 +210,7 @@ pub fn main(init: std.process.Init) !u8 {
     it.open(init.io, path, options, Progress{}) catch return failed(it.problem());
 
     const plan = &it.decoder.plan;
-    var region = decoder.reserve(Server.bytesFor(plan.slots, plan.context)) catch return failed("there is not enough memory for that many answers at once");
+    var region = decoder.reserve(Server.bytesFor(plan.slots, plan.context, it.text.texts)) catch return failed("there is not enough memory for that many answers at once");
     var space: decoder.Storage = .init(region.bytes);
     server.init(&it, &codec, &host, &space) catch |err| return failed(if (@as(anyerror, err) == error.CardFailed) "the graphics card failed" else "the model can not be run");
     var facts = ready(&options);
@@ -238,7 +238,7 @@ fn ready(options: *const engine.Options) protocol.Ready {
         .model = m.name,
         .context = @intCast(plan.context),
         .load_ms = 0,
-        .features = .{ .cancel = true, .sampling = true, .thinking = thinks, .tools = it.chat.usesTools(), .thinking_budget = thinks, .presence_penalty = true },
+        .features = .{ .cancel = true, .sampling = true, .thinking = thinks, .tools = it.chat.usesTools(), .thinking_budget = thinks, .presence_penalty = true, .forms = true },
         .parallel = @intCast(plan.slots),
         .model_context = std.math.lossyCast(u32, m.context),
         .layers = @intCast(m.layers.len),

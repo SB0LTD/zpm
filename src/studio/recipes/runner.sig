@@ -55,7 +55,8 @@ pub const Request = struct {
     messages: []const Message,
     /// A picture for the last user message, as a data URL.
     image: []const u8 = "",
-    /// The answer must fit this JSON schema.
+    /// The answer must fit this JSON schema. The messages say so too, so
+    /// that the model knows what it writes; an engine that can holds it to it.
     form: []const u8 = "",
     /// What the model may call, as `ToolServers.list` wrote it:
     /// [{"type":"function","function":{"name","description","parameters"}}].
@@ -87,6 +88,8 @@ pub const Answer = struct {
     cut: bool = false,
     tokens_in: u64 = 0,
     tokens_out: u64 = 0,
+    /// The engine can hold a model to a form, but not to this one, and why.
+    loose: []const u8 = "",
     /// When the service tells it; else it is counted from the preset's price.
     cost: ?f64 = null,
 };
@@ -94,8 +97,6 @@ pub const Generator = struct {
     ctx: *anyopaque,
     /// Called from several threads at once.
     ask: *const fn (ctx: *anyopaque, request: *const Request, out: []u8) Answer,
-    /// It holds the model to `form` itself.
-    keeps_form: bool = false,
 };
 pub const ToolReply = struct { ok: bool, text: []const u8 };
 pub const ToolServers = struct {
@@ -338,6 +339,8 @@ pub const Runner = struct {
     reasons: [max_steps]checks.Verdict,
     n_order: usize,
     counts: [max_steps]StepCount,
+    /// Steps of which the log says already that their form is not enforced.
+    loose: [max_steps]bool,
     hidden: [max_steps + 64][]const u8,
     n_hidden: usize,
     /// Definitions for each tools step, made when first needed.
@@ -1231,7 +1234,7 @@ pub const Runner = struct {
         var form: []const u8 = "";
         if (kind == .ai_data) form = try rec.text(i, "form", &a);
         if (kind == .ai_score) form = try scoreForm(rec.get(i, "rubrics"), &a);
-        const system = try r.instructions(i, kind, texts[0], form, e.keeps_form, &a);
+        const system = try r.instructions(i, kind, texts[0], form, &a);
         const picture = if (kind == .ai_image) "" else (pictureOf(rec, i, s) catch return r.leaveOut(s, i, .failed, .fail("There is no picture in this row that can be used.", .{})));
         const tools: ?usize = if (kind == .ai_image) null else rec.target(i, "tools");
         var file: [sys.path_max]u8 = undefined;
@@ -1282,6 +1285,7 @@ pub const Runner = struct {
                 used.out += got.tokens_out;
                 used.cost += cost;
                 r.count(i, got.tokens_in, got.tokens_out, cost);
+                if (got.loose.len > 0) r.sayLoose(i, got.loose);
                 switch (got.end) {
                     .cancelled => {
                         if (r.ended()) return error.Ended;
@@ -1343,6 +1347,15 @@ pub const Runner = struct {
             return;
         }
         r.leaveOut(s, i, .failed, last);
+    }
+
+    /// Once in a run: the model is asked for the form, but not held to it.
+    fn sayLoose(r: *Runner, i: u16, why: []const u8) void {
+        r.mutex.lock();
+        const told = r.loose[i];
+        r.loose[i] = true;
+        r.mutex.unlock();
+        if (!told) r.say(false, i, "{s}: the model is asked for this form, but the engine can not hold it to it: {s}", .{ r.recipe.all()[i].name(), why });
     }
 
     fn rest(r: *Runner, n: u32) void {
@@ -1427,7 +1440,7 @@ pub const Runner = struct {
     }
 
     /// What the step tells the model besides the user's own words.
-    fn instructions(r: *Runner, i: u16, kind: steps.Kind, own: []const u8, form: []const u8, keeps: bool, a: *rows.Arena) AskError![]const u8 {
+    fn instructions(r: *Runner, i: u16, kind: steps.Kind, own: []const u8, form: []const u8, a: *rows.Arena) AskError![]const u8 {
         var w: std.Io.Writer = .fixed(a.buf[a.len..]);
         const gap = if (own.len > 0) "\n\n" else "";
         w.writeAll(own) catch return error.TextFull;
@@ -1453,7 +1466,7 @@ pub const Runner = struct {
             },
             else => {},
         }) catch return error.TextFull;
-        if (form.len > 0 and !keeps) {
+        if (form.len > 0) {
             w.print("{s}Answer only with JSON that fits this schema:\n{s}", .{ if (w.end > 0) "\n\n" else "", form }) catch return error.TextFull;
             // Small models read a schema badly: what it wants, in words.
             var it = rows.get(form, "required").items();

@@ -4,7 +4,7 @@
 //!
 //!   fake_engine [--scenario NAME] [--model NAME] [--context N]
 //!               [--load-ms N] [--token-ms N] [--prefill-ms N] [--vision 0]
-//!               [--tools 0]
+//!               [--tools 0] [--forms 0|1|2]
 //!   fake_engine --show-template PATH | --check-template FILE
 //!                 one line, as decoder_engine says it: a short template; and
 //!                 an error when the file opens more than it closes
@@ -20,6 +20,7 @@
 //!   /steps A        A, B and so on, divided by lines of three hyphens, as
 //!   ---             the raw output of the answers that follow: one for each
 //!   B               turn of a reply with tools, then as usual
+//!   /form           whether the calls of tools are held to their forms
 //!   /error          the engine fails while it answers, and goes on
 //!   /crash          the engine faults while it answers
 //!   /exit N         the engine ends with that code while it answers
@@ -29,6 +30,12 @@
 //! each, "Picture 1: PNG, 640 x 480.", and a file that is missing or no
 //! picture is refused with the real codes. --vision 0 plays an engine that
 //! has no eyes, --tools 0 one whose model can not use tools.
+//!
+//! A request with a form gets the smallest JSON that fits it instead of the
+//! message back; what /say and /steps ask for is said as it is. As the real
+//! engine does, it refuses a form with "format" or "uniqueItems" in it, and
+//! tools whose own forms have them. --forms 0 plays an engine that knows no
+//! forms, --forms 2 one that can not keep to those of the tools.
 //!
 //! Scenarios, about the process itself:
 //!
@@ -106,6 +113,13 @@ pub const Backend = struct {
     last: u32 = 0,
     end: enum { stop, fail, crash, exit } = .stop,
     exit_code: u8 = 0,
+    /// 0: knows no forms; 2: not those of tools.
+    forms: u32 = 1,
+    /// Of the request at work.
+    form: [64 << 10]u8 = undefined,
+    form_len: usize = 0,
+    tool_forms: bool = false,
+    refusal: [160]u8 = undefined,
     logit: [vocabulary]f32 = undefined,
     resets: usize = 0,
 
@@ -114,6 +128,33 @@ pub const Backend = struct {
 
     pub fn sees(self: *const Backend) bool {
         return self.io != null;
+    }
+
+    pub fn holdsForms(self: *const Backend) bool {
+        return self.forms != 0;
+    }
+    pub fn asked(self: *Backend, request: *const protocol.Generate) ?[]const u8 {
+        self.form_len = 0;
+        self.tool_forms = false;
+        // (it does not know these fields then)
+        if (self.forms == 0) return null;
+        if (request.form.len > self.form.len) return "this form can not be kept to: it is too large";
+        for ([_][]const u8{ "format", "uniqueItems" }) |word| if (Json.has(request.form, word)) return std.fmt.bufPrint(&self.refusal, "this form can not be kept to: \"{s}\" is not done here", .{word}) catch unreachable;
+        if (request.tool_forms) {
+            var tools: Json.Items = .{ .raw = request.tools };
+            while (tools.next()) |tool| {
+                const inner = Json.get(tool, "function") orelse tool;
+                const name = Json.get(inner, "name") orelse "\"\"";
+                const why: []const u8 = if (self.forms == 2) "date" else for ([_][]const u8{ "format", "uniqueItems" }) |word| {
+                    if (Json.has(Json.get(inner, "parameters") orelse "", word)) break word;
+                } else continue;
+                return std.fmt.bufPrint(&self.refusal, "the parameters of the tool {s} can not be kept to: \"{s}\" is not done here", .{ name[0..@min(name.len, 60)], why }) catch unreachable;
+            }
+        }
+        @memcpy(self.form[0..request.form.len], request.form);
+        self.form_len = request.form.len;
+        self.tool_forms = request.tool_forms;
+        return null;
     }
 
     pub fn loadPicture(self: *Backend, _: bool, source: protocol.Picture.Source) ![2]u32 {
@@ -279,6 +320,11 @@ pub const Backend = struct {
             const name = if (std.mem.indexOf(u8, seen, key)) |at| at + key.len else null;
             self.say(if (name) |at| seen[at .. std.mem.indexOfScalarPos(u8, seen, at, '"') orelse at] else "none");
             self.say(">\n<parameter=query>\nsig\n</parameter>\n</function>\n</tool_call>");
+        } else if (self.form_len != 0) {
+            const form = self.form[0..self.form_len];
+            self.fit(form, form, 0);
+        } else if (std.mem.eql(u8, message, "/form")) {
+            self.say(if (self.tool_forms) "Calls are held to the forms of their tools." else "Calls are free.");
         } else {
             self.plain = self.script_len;
             for (shown[0..shown_count], 1..) |which, number| {
@@ -297,6 +343,70 @@ pub const Backend = struct {
                 self.end = .exit;
                 self.exit_code = @truncate(count);
             }
+        }
+    }
+
+    /// The smallest value that fits `schema`, a part of `top`.
+    fn fit(self: *Backend, schema: []const u8, top: []const u8, deep: usize) void {
+        if (deep > 12) return self.say("null");
+        const get = Json.get;
+        if (get(schema, "$ref")) |to| {
+            const head = "\"#/$defs/";
+            if (!std.mem.startsWith(u8, to, head)) return self.say("null");
+            const part = get(get(top, "$defs") orelse "", to[head.len .. to.len - 1]) orelse return self.say("null");
+            return self.fit(part, top, deep + 1);
+        }
+        if (get(schema, "const")) |only| return self.say(only);
+        for ([_][]const u8{ "enum", "anyOf", "oneOf", "allOf" }) |name| if (get(schema, name)) |list| {
+            var it: Json.Items = .{ .raw = list };
+            const first = it.next() orelse return self.say("null");
+            return if (name[0] == 'e') self.say(first) else self.fit(first, top, deep + 1);
+        };
+        var kind = get(schema, "type") orelse if (get(schema, "properties") != null) "\"object\"" else if (get(schema, "items") != null) "\"array\"" else "\"string\"";
+        if (kind[0] == '[') {
+            var it: Json.Items = .{ .raw = kind };
+            kind = it.next() orelse "\"null\"";
+        }
+        const number = struct {
+            fn of(raw: ?[]const u8, usual: usize) usize {
+                return std.fmt.parseInt(usize, raw orelse return usual, 10) catch usual;
+            }
+        }.of;
+        const Kind = enum { json_object, object, array, string, integer, number, boolean };
+        switch (std.meta.stringToEnum(Kind, std.mem.trim(u8, kind, "\"")) orelse return self.say("null")) {
+            .json_object => self.say("{\"answer\":\"yes\"}"),
+            .object => {
+                self.say("{");
+                var it: Json.Items = .{ .raw = get(schema, "properties") orelse "{}" };
+                var some = false;
+                while (it.next()) |name| {
+                    const value = it.next() orelse break;
+                    if (some) self.say(",");
+                    some = true;
+                    self.say(name);
+                    self.say(":");
+                    self.fit(value, top, deep + 1);
+                }
+                self.say("}");
+            },
+            .array => {
+                self.say("[");
+                const n = @min(@max(1, number(get(schema, "minItems"), 1)), number(get(schema, "maxItems"), 64));
+                for (0..n) |i| {
+                    if (i != 0) self.say(",");
+                    self.fit(get(schema, "items") orelse "{}", top, deep + 1);
+                }
+                self.say("]");
+            },
+            .string => {
+                const n = @min(@max(4, number(get(schema, "minLength"), 0)), number(get(schema, "maxLength"), 1000));
+                self.say("\"");
+                self.say("text"[0..@min(4, n)]);
+                for (4..@max(4, n)) |_| self.say("x");
+                self.say("\"");
+            },
+            .integer, .number => self.say(get(schema, "minimum") orelse "1"),
+            .boolean => self.say("true"),
         }
     }
 
@@ -320,6 +430,73 @@ pub const Backend = struct {
     }
 };
 
+/// Looks into JSON that the protocol has found to be whole.
+const Json = struct {
+    /// Where the value that begins at `from` ends.
+    fn end(s: []const u8, from: usize) usize {
+        var depth: usize = 0;
+        var i = from;
+        while (i < s.len) switch (s[i]) {
+            '"' => {
+                i += 1;
+                while (i < s.len and s[i] != '"') i += if (s[i] == '\\') 2 else 1;
+                i = @min(i + 1, s.len);
+                if (depth == 0) return i;
+            },
+            '{', '[' => {
+                depth += 1;
+                i += 1;
+            },
+            '}', ']' => {
+                if (depth == 0) return i;
+                depth -= 1;
+                i += 1;
+                if (depth == 0) return i;
+            },
+            ',', ' ', '\t', '\r', '\n' => {
+                if (depth == 0) return i;
+                i += 1;
+            },
+            else => i += 1,
+        };
+        return i;
+    }
+    /// The values of a list; of an object, its names and values in turn.
+    const Items = struct {
+        raw: []const u8,
+        at: usize = 1,
+
+        fn next(it: *Items) ?[]const u8 {
+            while (it.at < it.raw.len and std.mem.indexOfScalar(u8, " \t\r\n,:", it.raw[it.at]) != null) it.at += 1;
+            if (it.at >= it.raw.len or it.raw[it.at] == ']' or it.raw[it.at] == '}') return null;
+            const from = it.at;
+            it.at = end(it.raw, from);
+            return it.raw[from..it.at];
+        }
+    };
+    fn get(object: []const u8, name: []const u8) ?[]const u8 {
+        if (object.len == 0 or object[0] != '{') return null;
+        var it: Items = .{ .raw = object };
+        while (it.next()) |key| {
+            const value = it.next() orelse return null;
+            if (key.len == name.len + 2 and std.mem.eql(u8, key[1 .. key.len - 1], name)) return value;
+        }
+        return null;
+    }
+    /// A rule of this name anywhere in a schema. (A property may have such a
+    /// name too: its value is an object.)
+    fn has(schema: []const u8, name: []const u8) bool {
+        if (schema.len == 0 or (schema[0] != '{' and schema[0] != '[')) return false;
+        var it: Items = .{ .raw = schema };
+        while (it.next()) |x| {
+            const value = if (schema[0] == '{') it.next() orelse return false else x;
+            if (schema[0] == '{' and std.mem.eql(u8, x[1 .. x.len - 1], name) and value[0] != '{' and !std.mem.eql(u8, value, "false")) return true;
+            if (has(value, name)) return true;
+        }
+        return false;
+    }
+};
+
 const Server = serve.Server(Backend, Codec, stdio.Host, max_context, vocabulary);
 var server: Server = undefined;
 var backend: Backend = .{};
@@ -338,6 +515,7 @@ const Options = struct {
     load_ms: u32 = 0,
     vision: bool = true,
     tools: bool = true,
+    forms: u32 = 1,
 };
 
 fn wrong(message: []const u8) noreturn {
@@ -364,7 +542,7 @@ pub fn main(init: std.process.Init) !u8 {
         const value = text[used..][0..given.len];
         @memcpy(value, given);
         used += given.len;
-        const Option = enum { @"--scenario", @"--model", @"--context", @"--load-ms", @"--token-ms", @"--prefill-ms", @"--vision", @"--tools", @"--show-template", @"--check-template" };
+        const Option = enum { @"--scenario", @"--model", @"--context", @"--load-ms", @"--token-ms", @"--prefill-ms", @"--vision", @"--tools", @"--forms", @"--show-template", @"--check-template" };
         const number = std.fmt.parseInt(u32, value, 10) catch null;
         switch (std.meta.stringToEnum(Option, name) orelse wrong("unknown option")) {
             .@"--scenario" => options.scenario = std.meta.stringToEnum(Scenario, value) orelse wrong("unknown scenario"),
@@ -374,6 +552,7 @@ pub fn main(init: std.process.Init) !u8 {
             .@"--token-ms" => backend.token_ms = number orelse wrong("--token-ms takes a number"),
             .@"--vision" => options.vision = (number orelse wrong("--vision takes 0 or 1")) != 0,
             .@"--tools" => options.tools = (number orelse wrong("--tools takes 0 or 1")) != 0,
+            .@"--forms" => options.forms = number orelse wrong("--forms takes 0, 1 or 2"),
             .@"--show-template" => show = true,
             .@"--check-template" => check = value,
             .@"--prefill-ms" => backend.prefill_ms = number orelse wrong("--prefill-ms takes a number"),
@@ -395,6 +574,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
     backend.host = &streams;
     if (options.vision) backend.io = init.io;
+    backend.forms = options.forms;
     std.debug.print("fake_engine: loading\n", .{});
     for (0..5) |step| {
         try emit(.{ .loading = @as(f32, @floatFromInt(step)) / 4 });

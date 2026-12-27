@@ -94,10 +94,10 @@ test "sandbox: every limit holds on this machine, then code runs" {
     r = try box.run(&space, .{ .language = .command, .code = "type ..\\in\\data.txt" });
     try has(r, "granted");
     // Without the studio's program nothing is deleted, and it is said.
-    const helper_len = box.helper_len;
-    box.helper_len = 0;
+    const helper_len = box.status.helper_len;
+    box.status.helper_len = 0;
     r = try box.run(&space, .{ .language = .command, .code = "echo a>stays.txt & del stays.txt" });
-    box.helper_len = helper_len;
+    box.status.helper_len = helper_len;
     try testing.expect(r.code == 1 and std.mem.find(u8, r.errors, "is not there") != null);
     r = try box.run(&space, .{ .language = .command, .code = "del stays.txt & dir /b" });
     try testing.expect(std.mem.find(u8, r.output, "stays.txt") == null);

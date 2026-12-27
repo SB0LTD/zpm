@@ -227,6 +227,10 @@ pub const Line = struct {
     secure: bool = false,
     /// After error.CertificateInvalid, as in services.http_stream.
     trouble: ?tlsc.CertTrouble = null,
+    /// For a `body` of which not all is memory yet: called before it is
+    /// written to, with how much of it has to be there. False: there is none.
+    grow: ?struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque, n: usize) bool } = null,
+    came: usize = 0,
     head: [64 << 10]u8 = undefined,
     request: [32 << 10]u8 = undefined,
 
@@ -246,7 +250,8 @@ pub const Line = struct {
     /// good until the next exchange.
     pub fn exchange(self: *Line, url: Url, request: *const http.Request, body: []u8, resp: *http.Response, opts: Options, until: u64) Error!void {
         try self.open(url, opts, until);
-        const transport: http.transport.Transport = if (self.secure) http.transport.connTransport(&self.conn) else .{ .ctx = self, .readSomeFn = rawRead, .writeAllFn = rawWrite, .closeFn = rawClose };
+        self.came = 0;
+        const transport: http.transport.Transport = .{ .ctx = self, .readSomeFn = rawRead, .writeAllFn = rawWrite, .closeFn = rawClose };
         const bufs: http.Buffers = .{ .body = body, .header_scratch = &self.head, .req_head = &self.request };
         http.protocol.Http1.send(url, request, &transport, bufs, false) catch return self.why(error.BadResponse);
         http.protocol.Http1.read(&transport, bufs, request.method, resp) catch |err| return self.why(if (err == error.BufferTooSmall or err == error.BodyTooLarge) error.TooBig else error.BadResponse);
@@ -294,11 +299,16 @@ pub const Line = struct {
 
     fn rawRead(ctx: *anyopaque, out: []u8) http.Error!usize {
         const self: *Line = @ptrCast(@alignCast(ctx));
-        return self.stream.read(out) catch error.RecvFailed;
+        const n = @min(out.len, 64 << 10);
+        // (no body is longer than all that came)
+        if (self.grow) |g| if (!g.f(g.ctx, self.came + n)) return error.BodyTooLarge;
+        const got = if (self.secure) try http.transport.connTransport(&self.conn).readSome(out[0..n]) else self.stream.read(out[0..n]) catch return error.RecvFailed;
+        self.came += got;
+        return got;
     }
     fn rawWrite(ctx: *anyopaque, data: []const u8) http.Error!void {
         const self: *Line = @ptrCast(@alignCast(ctx));
-        self.stream.writeAll(data) catch return error.SendFailed;
+        self.write(data) catch return error.SendFailed;
     }
     fn rawClose(_: *anyopaque) void {}
 

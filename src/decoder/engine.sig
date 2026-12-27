@@ -473,7 +473,6 @@ pub const Codec = struct {
     pub const chat = @import("chat.sig");
 
     pub fn encode(c: *Codec, text: []const u8, out: []u32) !usize {
-        c.text.first = true;
         return c.text.encode(text, out);
     }
     pub fn addedAt(c: *const Codec, text: []const u8) ?@import("text.sig").Added {
@@ -483,8 +482,8 @@ pub const Codec = struct {
     pub fn special(c: *const Codec, _: []const u8) ?u32 {
         return c.text.ends[0];
     }
-    pub fn decode(c: *Codec, id: u32, out: []u8) ![]const u8 {
-        return c.text.decode(id, out);
+    pub fn decode(c: *Codec, id: u32, first: bool, out: []u8) ![]const u8 {
+        return c.text.decode(id, first, out);
     }
     pub fn size(c: *const Codec) usize {
         return c.text.texts.len;

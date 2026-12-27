@@ -6,6 +6,7 @@ pub const chat = @import("chat.sig");
 pub const rows = @import("rows.sig");
 pub const decoder = @import("decoder.sig");
 pub const calls = @import("calls.sig");
+pub const form = @import("form.sig");
 pub const card = @import("card.sig");
 pub const guess = @import("guess.sig");
 pub const folder = @import("folder.sig");
@@ -22,6 +23,7 @@ test {
     _ = text;
     _ = chat;
     _ = calls;
+    _ = form;
     _ = guess;
     _ = @import("tests.sig");
 }

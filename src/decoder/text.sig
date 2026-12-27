@@ -31,9 +31,6 @@ pub const Text = struct {
     begins: bool = false,
     /// A blank goes before every text.
     leads: bool = false,
-    /// The next token shown is the first of an answer, whose leading blank
-    /// is not part of it.
-    first: bool = false,
     /// Every token that ends an answer.
     ends: [8]u32 = undefined,
     end_count: usize = 0,
@@ -412,13 +409,12 @@ pub const Text = struct {
         return top;
     }
 
-    /// The bytes a token stands for; an added one as it is written.
-    pub fn decode(t: *Text, id: u32, out: []u8) []const u8 {
+    /// The bytes a token stands for; an added one as it is written. `first`:
+    /// it begins an answer, whose leading blank is not part of it.
+    pub fn decode(t: *const Text, id: u32, first: bool, out: []u8) []const u8 {
         if (id >= t.texts.len) return "";
         const s = t.texts[id];
         const kind = t.kinds[id];
-        const first = t.first;
-        t.first = false;
         if (kind == .control or kind == .own) return s[0..@min(s.len, out.len)];
         if (t.way != .pieces) return t.words.decode(id, out);
         if (kind == .byte) {
