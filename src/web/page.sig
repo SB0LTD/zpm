@@ -38,7 +38,10 @@ const Oom = boxes.Oom;
 
 pub const Level = enum(u8) { debug, log, info, warn, @"error" };
 pub const Go = enum(u8) { here, new, download, post, reload };
-pub const What = enum(u8) { fetch, script, style, picture, font, media };
+/// `frame`: a document for an <iframe>; its body in UTF-8, as for `load`, and
+/// `Answer.url` where it was found in the end.
+/// `events`: a stream of events that may never end; it is answered in parts.
+pub const What = enum(u8) { fetch, script, style, picture, font, media, events, frame };
 pub const Dialog = enum(u8) { alert, confirm, prompt };
 pub const Request = struct { id: u32, what: What, url: []const u8, method: []const u8 = "GET", headers: []const u8 = "", body: []const u8 = "" };
 pub const Mods = packed struct(u8) { ctrl: bool = false, shift: bool = false, alt: bool = false, meta: bool = false, _: u4 = 0 };
@@ -61,6 +64,45 @@ pub const MediaWhy = enum(u8) { given, denied, none, busy, off, stopped };
 /// A stream of 0: not that kind.
 pub const Given = struct { id: u32, why: MediaWhy = .given, mic: u32 = 0, camera: u32 = 0, w: u32 = 0, h: u32 = 0, fps: u32 = 0, mic_name: []const u8 = "", camera_name: []const u8 = "" };
 pub const Device = struct { camera: bool, id: []const u8, name: []const u8 };
+
+/// What a page wants of a WebSocket. The one outside answers with
+/// `Page.socketNews`, for every `open` in the end with `closed`.
+pub const SocketCall = union(enum) {
+    /// `protocols`: "a, b".
+    open: struct { id: u32, url: []const u8, protocols: []const u8 },
+    send: struct { id: u32, text: bool, bytes: []const u8 },
+    /// `code` 0: none was given.
+    close: struct { id: u32, code: u32, reason: []const u8 },
+};
+pub const SocketNews = union(enum) {
+    opened: struct { protocol: []const u8, extensions: []const u8 },
+    message: struct { text: bool, bytes: []const u8 },
+    /// So many bytes of what was sent are on their way.
+    sent: u64,
+    /// `why`: words for the console when it failed.
+    closed: struct { code: u32, reason: []const u8, clean: bool, why: []const u8 },
+};
+/// An answer that comes bit by bit.
+pub const Part = union(enum) {
+    begin: struct { status: u32, headers: []const u8, why: []const u8 },
+    bytes: []const u8,
+    /// Not empty: it broke off, because of this.
+    end: []const u8,
+};
+const worker = @import("worker.sig");
+const Worker = worker.Worker;
+const Frame = @import("frame.sig").Frame;
+
+/// What a page inside of the page wants. It is not the page's own: whether it
+/// may read what comes is a matter between the address and `from`, the address
+/// of the document that asks ("null": one of no origin, which gets nothing
+/// that is not for everybody, and no cookies).
+pub const FrameCall = union(enum) {
+    /// Answered like `Outside.fetch`.
+    fetch: struct { from: []const u8, r: Request },
+    /// From then on like any other socket.
+    socket: struct { from: []const u8, id: u32, url: []const u8, protocols: []const u8 },
+};
 
 pub const Outside = struct {
     ctx: ?*anyopaque = null,
@@ -93,6 +135,14 @@ pub const Outside = struct {
     stopping: *const fn (ctx: ?*anyopaque) bool,
     /// null: there is no sound, no microphone and no camera.
     media: ?*const fn (ctx: ?*anyopaque, c: MediaCall) void = null,
+    /// null: there are no WebSockets.
+    socket: ?*const fn (ctx: ?*anyopaque, c: SocketCall) void = null,
+    /// Gives threads to workers; null: they run within `Page.step`.
+    worker: ?*const fn (ctx: ?*anyopaque, w: *Worker, c: worker.Call) bool = null,
+    /// Said on the thread of a worker: `Page.step` has something to do.
+    news: ?*const fn (ctx: ?*anyopaque) void = null,
+    /// null: a page inside of the page has only what stands in its attributes.
+    frame: ?*const fn (ctx: ?*anyopaque, c: FrameCall) void = null,
 };
 pub const Options = struct {
     memory: usize = 512 << 20,
@@ -107,14 +157,24 @@ pub const Options = struct {
 };
 
 /// Functions of web.js that the engine calls.
-pub const Hook = enum { classes, svgs, HTMLElement, HTMLUnknownElement, SVGElement, MathMLElement, Text, Comment, DocumentType, DocumentFragment, ShadowRoot, HTMLDocument, change, mouse, wheel, key, input, changed, both, focus, simple, click, submit, moved, @"error", rejected, resized, look, watching, blob, files, paste, copy, copied, stored, drop, cookies, toHash, loads, given, gone, devices, film, heard, rang, pressed };
+pub const Hook = enum { classes, svgs, HTMLElement, HTMLUnknownElement, SVGElement, MathMLElement, Text, Comment, DocumentType, DocumentFragment, ShadowRoot, HTMLDocument, change, mouse, wheel, key, input, changed, both, focus, simple, click, submit, moved, @"error", rejected, resized, look, watching, blob, files, paste, copy, copied, stored, drop, cookies, toHash, loads, given, gone, devices, film, heard, rang, pressed, letter, worker };
 
 const Timer = struct { id: u32, due: f64, every: f64, f: Value, depth: u8 };
 const Raf = struct { id: u32, f: Value };
 /// Something asked of the outside.
-const Want = struct { id: u32, for_: union(enum) { free, call: Value, script: *Node, style: u32, picture: u32, font: u32, module: u32 } };
+const Want = struct { id: u32, for_: union(enum) { free, call: Value, script: *Node, style: u32, picture: u32, font: u32, module: u32,
+    /// Something a worker asked for, by its number there.
+    worker: struct { w: u32, theirs: u32, parts: bool },
+    /// The same for a page inside; `theirs` 0: its document.
+    frame: struct { f: u32, theirs: u32, parts: bool } } };
+/// A WebSocket; `f` hears of it, or a worker does.
+const Socket = struct { id: u32 = 0, f: Value = Value.undef, w: u32 = 0, fr: u32 = 0, theirs: u32 = 0 };
 const Text = struct { url: []const u8, words: []const u8 = "", state: enum { loading, ready, failed } = .loading, media: []const u8 = "" };
-const Pic = struct { url: []const u8, m: Media = .{} };
+const Pic = struct { url: []const u8, m: Media = .{},
+    /// It lies in the window; how often it was asked for anew.
+    near: bool = false, tries: u8 = 0 };
+/// As many pictures are asked for at a time.
+const pictures_at_once = 8;
 const Font = struct { url: []const u8, family: []const u8, state: enum { away, loading, done } = .away, weight: f32, italic: bool, id: usize };
 const Module = struct { url: []const u8, obj: Value = Value.undef, state: enum { loading, ready, failed } = .loading, lang: js.Lang = .js, joined: bool = false, line: u32 = 1,
     /// Asked for by TypeScript or JSX, which leave the ending away.
@@ -172,10 +232,26 @@ pub const Page = struct {
     timers: js.heap.List(Timer) = .{},
     /// Stands for the pictures that are not asked for yet.
     later: Media = .{},
+    /// Pictures whose turn has not come.
+    held: js.heap.List(u32) = .{},
+    told_slow: bool = false,
     rafs: js.heap.List(Raf) = .{},
     /// (the ones that run now)
     raf_now: js.heap.List(Raf) = .{},
     wants: js.heap.List(Want) = .{},
+    sockets: js.heap.List(Socket) = .{},
+    workers: js.heap.List(*Worker) = .{},
+    /// This page is itself what a worker runs in.
+    boss: ?*Worker = null,
+    /// Pages inside of this one, and what this one is itself inside of.
+    frames: js.heap.List(*Frame) = .{},
+    outer: ?*Frame = null,
+    /// The one the mouse is over, is held in, that waits for files.
+    frame_at: ?*Frame = null,
+    held_in: ?*Frame = null,
+    pick_in: ?*Frame = null,
+    /// The wheel moved something.
+    rolled: bool = false,
     texts: js.heap.List(Text) = .{},
     pics: js.heap.List(*Pic) = .{},
     fonts: js.heap.List(Font) = .{},
@@ -266,6 +342,9 @@ pub const Page = struct {
         try p.start();
     }
     pub fn deinit(p: *Page) void {
+        p.endFrames();
+        p.endWorkers();
+        p.endSockets();
         p.vm.deinit();
         if (p.sound) |m| m.destroy();
         for ([_]*Arena{ &p.mem, &p.box_mem, &p.paint_mem, &p.work, &p.text_mem, &p.text.pixels, &p.cas.arenas[0], &p.cas.arenas[1], &p.cas.tick_mem, &p.cas.sheets.a, &p.cas.sheets.before }) |a| a.region.release();
@@ -333,7 +412,7 @@ pub const Page = struct {
         }
     }
     /// Scheme, host and port of an address of the web.
-    fn siteOf(p: *Page, a: []const u8) Oom![]const u8 {
+    pub fn siteOf(p: *Page, a: []const u8) Oom![]const u8 {
         const u = url.cut(a) orelse return "";
         if (!std.mem.eql(u8, u.protocol, "http:") and !std.mem.eql(u8, u.protocol, "https:")) return "";
         const b = try p.mem.alloc(u8, a.len + 2);
@@ -349,18 +428,21 @@ pub const Page = struct {
             const mark = p.work.used;
             p.keepStored(if (same) .staying else .now);
             p.endMedia();
+            p.endFrames();
+            p.endWorkers();
+            p.endSockets();
             p.vm.deinit();
             for ([_]*Arena{ &p.cas.arenas[0], &p.cas.arenas[1], &p.cas.tick_mem, &p.cas.sheets.a, &p.cas.sheets.before }) |a| a.region.release();
             // Fonts, the glyphs made from them and the regions stay.
             const n_fonts = p.own_fonts;
-            const keep = .{ p.mem, p.box_mem, p.paint_mem, p.work, p.text_mem, p.has_focus, p.next_id, p.given, p.jar };
+            const keep = .{ p.mem, p.box_mem, p.paint_mem, p.work, p.text_mem, p.has_focus, p.next_id, p.given, p.jar, p.outer };
             inline for (@typeInfo(Page).@"struct".field_names) |f| {
                 if (comptime std.mem.eql(u8, f, "text") or std.mem.eql(u8, f, "paint") or std.mem.eql(u8, f, "vm") or std.mem.eql(u8, f, "sound") or std.mem.eql(u8, f, "parser_space")) continue;
                 resetField(p, f);
             }
             p.opt = o;
             p.out = out;
-            p.mem, p.box_mem, p.paint_mem, p.work, p.text_mem, p.has_focus, p.next_id, p.given, p.jar = keep;
+            p.mem, p.box_mem, p.paint_mem, p.work, p.text_mem, p.has_focus, p.next_id, p.given, p.jar, p.outer = keep;
             p.mem.reset();
             if (same) for (&p.given) |*g| {
                 g.* = try p.mem.dupe(g.*);
@@ -376,6 +458,13 @@ pub const Page = struct {
         p.url = try p.mem.dupe(address);
         p.base = p.url;
         p.site = try p.siteOf(p.url);
+        if (p.boss) |w| if (std.mem.startsWith(u8, p.url, "blob:")) {
+            p.site = w.site;
+        };
+        if (p.outer) |f| {
+            if (f.sealed) p.site = "" else if (f.inherits) p.site = try p.mem.dupe(f.boss.site);
+            if (f.inherits) p.base = try p.mem.dupe(f.boss.base);
+        }
         defer p.given = @splat("");
         defer p.jar = "";
         p.vm.heap.hold += 1;
@@ -446,6 +535,8 @@ pub const Page = struct {
             .script => |n| vm.markPtr(@as(?*Node, n)),
             else => {},
         };
+        for (p.sockets.slice()) |x| vm.markValue(x.f);
+        for (p.frames.slice()) |x| vm.markPtr(@as(?*Node, x.node));
         if (p.undo.n > 0) for (p.undo.slice()) |x| {
             vm.markPtr(@as(?*Node, x.n));
             vm.markValue(x.s);
@@ -593,7 +684,8 @@ pub const Page = struct {
         if (p.dead) return;
         p.dead = true;
         p.vm.stopped = false;
-        p.say(.@"error", p.vm.stop_reason);
+        // (a worker that was ended has nothing to say of it)
+        if (p.boss == null or !p.boss.?.ending.load(.acquire)) p.say(.@"error", p.vm.stop_reason);
         p.timers.n = 0;
         p.rafs.n = 0;
         p.raf_now.n = 0;
@@ -635,7 +727,9 @@ pub const Page = struct {
         var mb: [600]u8 = undefined;
         const m = std.fmt.bufPrint(&mb, "Uncaught {s}", .{words}) catch words;
         const go = p.call(.@"error", &.{ vm.str(m) catch return p.halt(), vm.str(file) catch return p.halt(), Value.count(line), Value.count(col), err }) orelse return;
-        if (go.truthy()) p.complain("Uncaught ", err);
+        if (!go.truthy()) return;
+        p.complain("Uncaught ", err);
+        if (p.boss) |w| w.say(.{ .failed = .{ .words = m, .file = file, .line = line, .col = col } });
     }
     fn wordsOf(p: *Page, v0: Value, b: []u8) []const u8 {
         const vm = &p.vm;
@@ -698,6 +792,10 @@ pub const Page = struct {
                 }
             },
             .removed => {
+                for (p.frames.slice()) |x| if (!x.gone and !x.node.is.connected) {
+                    x.gone = true;
+                    x.node.extra = null;
+                };
                 if (p.cas.state.focus) |f| if (!f.is.connected) {
                     p.cas.state.focus = null;
                 };
@@ -720,6 +818,9 @@ pub const Page = struct {
                         while (k) |z| : (k = z.next) if (z.isEl(.img)) try p.wantImage(z);
                     },
                     .canvas => if (c.is("width") or c.is("height")) try bind.canvas.reset(p, n),
+                    .iframe => if (c.is("src") and !n.has("srcdoc") or c.is("srcdoc")) if (p.frameAt(n)) |x| {
+                        x.anew = true;
+                    },
                     .link => if (n.is.connected and (c.is("href") or c.is("rel"))) try p.wantSheet(n),
                     .script => if (n.is.connected and c.is("src") and !n.is.started) try p.arrived(n),
                     else => {},
@@ -765,7 +866,11 @@ pub const Page = struct {
             .script => if (!n.is.started and !p.fromParser(n)) try p.takeScript(n, false),
             .video, .audio => if (n.has("src") or n.first != null) try p.wantSound(n, false),
             .source => if (n.parent) |q| if (q.isEl(.audio) or q.isEl(.video)) try p.wantSound(q, false),
-            .iframe, .embed, .object => p.say(.warn, "Pages inside of the page (iframe) are not supported in this viewer."),
+            .iframe => if (p.frameAt(n) == null) if (try p.safe(Frame.make(p, n))) |x| {
+                _ = try p.safe(p.frames.add(&p.mem, x));
+                n.extra = &x.m;
+            } else p.once(.warn, "This viewer shows no more than 12 pages inside of a page, and three inside of each other."),
+            .embed, .object => p.once(.warn, "Embedded objects (embed, object) are not supported in this viewer."),
             else => {},
         }
         if (n.has("autofocus") and p.cas.state.focus == null and css.isField(n)) p.cas.state.focus = n;
@@ -780,6 +885,10 @@ pub const Page = struct {
     // ── Asking for things ───────────────────────────────────────────────────
 
     pub fn want(p: *Page, w: @FieldType(Want, "for_"), r0: Request) Oom!u32 {
+        return p.wantFrom(w, r0, null);
+    }
+    /// `from`: a page inside of this one asks.
+    pub fn wantFrom(p: *Page, w: @FieldType(Want, "for_"), r0: Request, from: ?[]const u8) Oom!u32 {
         var r = r0;
         r.id = p.next_id;
         p.next_id += 1;
@@ -789,7 +898,7 @@ pub const Page = struct {
                 break;
             }
         } else _ = try p.wants.add(&p.mem, .{ .id = r.id, .for_ = w });
-        p.out.fetch(p.out.ctx, r);
+        if (from) |x| p.out.frame.?(p.out.ctx, .{ .fetch = .{ .from = x, .r = r } }) else p.out.fetch(p.out.ctx, r);
         return r.id;
     }
     pub fn unwant(p: *Page, id: u32) void {
@@ -798,7 +907,7 @@ pub const Page = struct {
             p.out.cancel(p.out.ctx, id);
         };
     }
-    pub const Answer = struct { id: u32, status: u32 = 200, headers: []const u8 = "", body: []const u8 = "", why: []const u8 = "" };
+    pub const Answer = struct { id: u32, status: u32 = 200, headers: []const u8 = "", body: []const u8 = "", why: []const u8 = "", url: []const u8 = "" };
     /// What the outside found. Status 0: nothing, because of `why`.
     pub fn answer(p: *Page, a: Answer) void {
         const w = for (p.wants.slice()) |*x| {
@@ -806,15 +915,360 @@ pub const Page = struct {
         } else return;
         const f = w.for_;
         w.for_ = .free;
+        if (f == .frame) {
+            const k = p.frameOf(f.frame.f) orelse return;
+            var b = a;
+            b.id = f.frame.theirs;
+            return if (b.id == 0) k.came(b) else k.page.answer(b);
+        }
         p.begin();
         defer p.end();
         const ok = a.status >= 200 and a.status < 300;
         p.take(f, a, ok) catch |e| p.fail(e);
     }
+    /// What the outside found, bit by bit: begin, bytes, end.
+    pub fn answerPart(p: *Page, id: u32, x: Part) void {
+        const w = for (p.wants.slice()) |*q| {
+            if (q.id == id and q.for_ != .free) break q;
+        } else return;
+        const f = w.for_;
+        const parts = f == .call or f == .worker and f.worker.parts or f == .frame and f.frame.parts;
+        if (!parts) {
+            w.for_ = .free;
+            p.out.cancel(p.out.ctx, id);
+            w.for_ = f;
+            return p.answer(.{ .id = id, .status = 0, .why = "it was answered in parts" });
+        }
+        if (x == .begin and x.begin.status == 0) return p.answer(.{ .id = id, .status = 0, .why = x.begin.why });
+        if (x == .end) w.for_ = .free;
+        if (f == .frame) {
+            if (p.frameOf(f.frame.f)) |k| k.page.answerPart(f.frame.theirs, x);
+            return;
+        }
+        if (f == .worker) {
+            if (p.workerOf(f.worker.w)) |k| k.tell(.{ .part = .{ .id = f.worker.theirs, .part = x } });
+            return;
+        }
+        if (p.dead) return;
+        p.begin();
+        defer p.end();
+        p.tellPart(f.call, x) catch |e| p.fail(e);
+    }
+    fn tellPart(p: *Page, g: Value, x: Part) Error!void {
+        const vm = &p.vm;
+        _ = try vm.call(g, Value.undef, &switch (x) {
+            .begin => |b| [_]Value{ Value.count(b.status), try vm.str(b.headers), Value.nil, try vm.str(b.why) },
+            .bytes => |b| [_]Value{ Value.int(-1), Value.nil, try p.bytesFor(b), Value.nil },
+            .end => |why| [_]Value{ Value.int(-2), Value.nil, Value.nil, try vm.str(why) },
+        });
+    }
+    fn bytesFor(p: *Page, b: []const u8) Error!Value {
+        const t = try js.typed.new(&p.vm, .u8, b.len);
+        @memcpy(js.object.typedBytes(t), b);
+        return Value.obj(t);
+    }
+
+    // WebSockets
+
+    /// 0: there are none.
+    pub fn openSocket(p: *Page, s0: Socket, u: []const u8, protocols: []const u8) Oom!u32 {
+        return p.openSocketFrom(s0, u, protocols, null);
+    }
+    pub fn openSocketFrom(p: *Page, s0: Socket, u: []const u8, protocols: []const u8, from: ?[]const u8) Oom!u32 {
+        const f = p.out.socket orelse {
+            p.once(.warn, "WebSocket is not supported in this viewer.");
+            return 0;
+        };
+        var s = s0;
+        s.id = p.next_id;
+        p.next_id += 1;
+        for (p.sockets.slice()) |*x| {
+            if (x.id == 0) {
+                x.* = s;
+                break;
+            }
+        } else _ = try p.sockets.add(&p.mem, s);
+        if (from) |x| p.out.frame.?(p.out.ctx, .{ .socket = .{ .from = x, .id = s.id, .url = u, .protocols = protocols } }) else f(p.out.ctx, .{ .open = .{ .id = s.id, .url = u, .protocols = protocols } });
+        return s.id;
+    }
+    fn socketOf(p: *Page, id: u32) ?*Socket {
+        return for (p.sockets.slice()) |*x| {
+            if (id != 0 and x.id == id) break x;
+        } else null;
+    }
+    /// `send` and `close`, for one that is still there.
+    pub fn socketCall(p: *Page, c: SocketCall) void {
+        const id = switch (c) {
+            .open => return,
+            inline else => |x| x.id,
+        };
+        if (p.socketOf(id) != null) p.out.socket.?(p.out.ctx, c);
+    }
+    pub fn socketNews(p: *Page, id: u32, news: SocketNews) void {
+        const s = (p.socketOf(id) orelse return).*;
+        if (news == .closed) p.socketOf(id).?.* = .{};
+        if (s.fr != 0) {
+            if (p.frameOf(s.fr)) |k| k.page.socketNews(s.theirs, news);
+            return;
+        }
+        if (s.w != 0) {
+            if (p.workerOf(s.w)) |k| k.tell(.{ .socket = .{ .id = s.theirs, .news = news } });
+            return;
+        }
+        if (p.dead) return;
+        p.begin();
+        defer p.end();
+        p.tellSocket(s.f, news) catch |e| p.fail(e);
+    }
+    fn tellSocket(p: *Page, f: Value, news: SocketNews) Error!void {
+        const vm = &p.vm;
+        _ = try vm.call(f, Value.undef, &switch (news) {
+            .opened => |x| [_]Value{ Value.int(0), try vm.str(x.protocol), try vm.str(x.extensions), Value.undef, Value.undef },
+            .message => |x| [_]Value{ Value.int(1), if (x.text) try vm.str(x.bytes) else try p.bytesFor(x.bytes), Value.undef, Value.undef, Value.undef },
+            .sent => |n| [_]Value{ Value.int(2), Value.count(n), Value.undef, Value.undef, Value.undef },
+            .closed => |x| [_]Value{ Value.int(3), Value.count(x.code), try vm.str(x.reason), Value.boolean(x.clean), try vm.str(x.why) },
+        });
+    }
+    fn endSockets(p: *Page) void {
+        const f = p.out.socket orelse return;
+        for (p.sockets.slice()) |*x| if (x.id != 0) {
+            f(p.out.ctx, .{ .close = .{ .id = x.id, .code = 1001, .reason = "" } });
+            x.* = .{};
+        };
+    }
+
+    // Workers
+
+    /// Starts one; 0: there can be no more.
+    pub fn hire(p: *Page, u: []const u8, module_: bool, name: []const u8) Oom!u32 {
+        if (p.boss != null) {
+            p.once(.warn, "A worker inside of a worker is not supported in this viewer.");
+            return 0;
+        }
+        if (p.workers.n >= 5) {
+            p.once(.warn, "A page can have no more than 5 workers in this viewer.");
+            return 0;
+        }
+        const id = p.next_id;
+        p.next_id += 1;
+        const w = try Worker.make(p, id, u, module_, name);
+        errdefer w.end();
+        _ = try p.workers.add(&p.mem, w);
+        if (p.out.worker) |f| {
+            w.alone = true;
+            if (!f(p.out.ctx, w, .begin)) w.alone = false;
+        }
+        return id;
+    }
+    fn workerOf(p: *Page, id: u32) ?*Worker {
+        return for (p.workers.slice()) |w| {
+            if (w.id == id and !w.ending.load(.acquire)) break w;
+        } else null;
+    }
+    pub fn sayTo(p: *Page, id: u32, m: worker.Said) void {
+        if (p.frameOf(id)) |f| return f.in.put(m) catch p.say(.@"error", "A page inside of the page is so far behind that a message to it was lost.");
+        if (p.workerOf(id)) |w| w.tell(.{ .said = m });
+    }
+    /// It ends now; its memory is given back by the next `step`.
+    pub fn dismiss(p: *Page, id: u32) void {
+        const w = p.workerOf(id) orelse return;
+        w.ending.store(true, .release);
+        for (p.wants.slice()) |x| if (x.for_ == .worker and x.for_.worker.w == id) p.unwant(x.id);
+        for (p.sockets.slice()) |*x| if (x.id != 0 and x.w == id) {
+            p.socketCall(.{ .close = .{ .id = x.id, .code = 1001, .reason = "" } });
+            x.* = .{};
+        };
+        _ = p.call(.worker, &.{ Value.count(id), Value.nil });
+    }
+    fn endWorkers(p: *Page) void {
+        for (p.workers.slice()) |w| w.ending.store(true, .release);
+        for (p.workers.slice()) |w| w.end();
+        p.workers.n = 0;
+    }
+    fn stepWorkers(p: *Page) void {
+        var i: usize = 0;
+        while (i < p.workers.n) {
+            const w = p.workers.items[i];
+            if (!w.alone and !w.ending.load(.acquire) and !w.over.load(.acquire) and p.now >= w.due) {
+                const ms = w.turn();
+                w.due = if (ms > 0) p.now + ms else 0;
+            }
+            p.serve(w);
+            if (w.ending.load(.acquire)) {
+                w.end();
+                const l = p.workers.slice();
+                std.mem.copyForwards(*Worker, l[i .. l.len - 1], l[i + 1 ..]);
+                p.workers.n -= 1;
+            } else i += 1;
+        }
+    }
+    /// What a worker said.
+    pub fn serve(p: *Page, w: *Worker) void {
+        var it = w.out.take();
+        while (it) |n| : (it = n.next) {
+            if (w.ending.load(.acquire)) return;
+            switch (n.note) {
+                .ask => |r| p.askFor(w, r) catch return p.fail(p.vm.outOfMemory()),
+                .drop => |id| for (p.wants.slice()) |x| if (x.for_ == .worker and x.for_.worker.w == w.id and x.for_.worker.theirs == id) p.unwant(x.id),
+                .socket => |c| p.socketFor(w, c) catch return p.fail(p.vm.outOfMemory()),
+                .said => |m| p.letter(w.id, m),
+                .failed => |x| p.workerFailed(w.id, x),
+                .closed => p.dismiss(w.id),
+            }
+        }
+    }
+    fn askFor(p: *Page, w: *Worker, r: Request) Oom!void {
+        if (!std.mem.startsWith(u8, r.url, "blob:")) {
+            _ = try p.want(.{ .worker = .{ .w = w.id, .theirs = r.id, .parts = r.what == .fetch or r.what == .events } }, r);
+            return;
+        }
+        // The worker does not have it: it was made here.
+        const d = try p.inside(r.url);
+        w.tell(.{ .answer = .{ .id = r.id, .status = if (d != null) 200 else 0, .body = if (d) |x| x.bytes else "", .why = if (d != null) "" else "nothing is known at this address" } });
+    }
+    fn socketFor(p: *Page, w: *Worker, c: SocketCall) Oom!void {
+        const theirs = switch (c) {
+            inline else => |x| x.id,
+        };
+        if (c == .open) {
+            if (try p.openSocket(.{ .w = w.id, .theirs = theirs }, c.open.url, c.open.protocols) == 0)
+                w.tell(.{ .socket = .{ .id = theirs, .news = .{ .closed = .{ .code = 1006, .reason = "", .clean = false, .why = "" } } } });
+            return;
+        }
+        const id = for (p.sockets.slice()) |x| {
+            if (x.id != 0 and x.w == w.id and x.theirs == theirs) break x.id;
+        } else return;
+        p.socketCall(switch (c) {
+            .open => unreachable,
+            .send => |x| .{ .send = .{ .id = id, .text = x.text, .bytes = x.bytes } },
+            .close => |x| .{ .close = .{ .id = id, .code = x.code, .reason = x.reason } },
+        });
+    }
+    /// A message for a script. `peer` 0: from the page of this worker, or
+    /// from the one around this.
+    pub fn letter(p: *Page, peer: u32, m: worker.Said) void {
+        if (p.dead) return;
+        if (m.port == 0 and m.target.len > 0 and !std.mem.eql(u8, m.target, "*") and !std.mem.eql(u8, if (std.mem.eql(u8, m.target, "/")) m.origin else m.target, p.origin())) {
+            var b: [600]u8 = undefined;
+            return p.say(.@"error", std.fmt.bufPrint(&b, "Failed to execute 'postMessage' on 'DOMWindow': The target origin provided ('{s}') does not match the recipient window's origin ('{s}').", .{ m.target[0..@min(m.target.len, 200)], p.origin()[0..@min(p.origin().len, 200)] }) catch "A message was not for this origin.");
+        }
+        p.begin();
+        defer p.end();
+        p.giveLetter(peer, m) catch |e| p.fail(e);
+    }
+    fn giveLetter(p: *Page, peer: u32, m: worker.Said) Error!void {
+        const vm = &p.vm;
+        const l = try vm.newArray(0);
+        for (m.bins) |b| try js.object.append(vm, l, try p.bytesFor(b));
+        _ = p.call(.letter, &.{ Value.count(peer), Value.count(m.port), try vm.str(m.words), Value.obj(l), try vm.str(m.origin) });
+    }
+
+    // Pages inside of the page
+
+    pub fn frameAt(p: *Page, n: *const Node) ?*Frame {
+        return for (p.frames.slice()) |f| {
+            if (f.node == n and !f.gone) break f;
+        } else null;
+    }
+    pub fn frameOf(p: *Page, id: u32) ?*Frame {
+        return for (p.frames.slice()) |f| {
+            if (f.id == id and !f.gone) break f;
+        } else null;
+    }
+    /// The one that has the focus.
+    pub fn within(p: *Page) ?*Frame {
+        const n = p.cas.state.focus orelse return null;
+        if (!n.isEl(.iframe)) return null;
+        const f = p.frameAt(n) orelse return null;
+        return if (f.made) f else null;
+    }
+    /// The one that is seen at an element.
+    fn frameUnder(p: *Page, n0: ?*Node) ?*Frame {
+        const n = n0 orelse return null;
+        if (!n.isEl(.iframe) or p.paint.found_bar != null) return null;
+        const f = p.frameAt(n) orelse return null;
+        return if (f.made) f else null;
+    }
+    /// The mouse is over this one now.
+    fn enterFrame(p: *Page, f: ?*Frame) void {
+        if (p.frame_at == f) return;
+        if (p.frame_at) |x| x.page.mouseOut();
+        p.frame_at = f;
+        if (f) |x| x.page.cursor = p.cursor;
+    }
+    fn endFrames(p: *Page) void {
+        for (p.frames.slice()) |f| f.end();
+        p.frames.n = 0;
+    }
+    fn stepFrames(p: *Page) void {
+        var i: usize = 0;
+        while (i < p.frames.n) {
+            const f = p.frames.items[i];
+            if (!f.gone) {
+                f.step();
+                i += 1;
+                continue;
+            }
+            for ([_]*?*Frame{ &p.frame_at, &p.held_in, &p.pick_in }) |x| if (x.* == f) {
+                x.* = null;
+            };
+            f.end();
+            const l = p.frames.slice();
+            std.mem.copyForwards(*Frame, l[i .. l.len - 1], l[i + 1 ..]);
+            p.frames.n -= 1;
+        }
+    }
+    /// The page's origin as scripts see it.
+    pub fn origin(p: *const Page) []const u8 {
+        return if (p.site.len > 0) p.site else "null";
+    }
+    /// The address its requests come from.
+    pub fn fromOf(p: *const Page) []const u8 {
+        const f = p.outer orelse return p.url;
+        return if (f.sealed) "null" else if (f.inherits) f.boss.fromOf() else p.url;
+    }
+    /// A sandbox without scripts.
+    pub fn mute(p: *const Page) bool {
+        return if (p.outer) |f| !f.may.scripts else false;
+    }
+
+    fn workerFailed(p: *Page, id: u32, x: worker.Failure) void {
+        p.begin();
+        defer p.end();
+        _ = p.call(.worker, &.{ Value.count(id), p.vm.str(x.words) catch return, p.vm.str(x.file) catch return, Value.count(x.line), Value.count(x.col) });
+    }
+    /// Runs a script of another address at once: importScripts.
+    pub fn bring(p: *Page, u: []const u8) Error!void {
+        const vm = &p.vm;
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        const src = if (p.isHere(u)) (if (p.inside(u) catch return vm.outOfMemory()) |d| d.bytes else null) else blk: {
+            const w = p.boss orelse break :blk null;
+            const a = w.bring(u) orelse break :blk null;
+            break :blk if (a.status >= 200 and a.status < 300) a.body else null;
+        };
+        const code = try vm.compileAs(src orelse return vm.throw(.TypeError, "Failed to execute 'importScripts': the script at '{s}' failed to load.", .{u[0..@min(u.len, 300)]}), u, 1, .script, .js);
+        _ = try vm.call(Value.obj(try vm.closure(code)), Value.obj(vm.global), &.{});
+    }
+    /// Whether what stands at an address needs nobody outside: it lies in the
+    /// address itself or was made here. (A worker also gets blobs of its page.)
+    fn isHere(p: *Page, u: []const u8) bool {
+        if (std.mem.startsWith(u8, u, "data:")) return true;
+        if (!std.mem.startsWith(u8, u, "blob:")) return false;
+        if (p.boss == null) return true;
+        return (p.call(.blob, &.{p.vm.str(u) catch return true}) orelse return true).as(.typed) != null;
+    }
+
     fn take(p: *Page, f: @FieldType(Want, "for_"), a: Answer, ok: bool) Error!void {
         const vm = &p.vm;
         switch (f) {
-            .free => {},
+            // `answer` has given it to the page inside.
+            .free, .frame => {},
+            .worker => |x| if (p.workerOf(x.w)) |w| {
+                var b = a;
+                b.id = x.theirs;
+                w.tell(.{ .answer = b });
+            },
             .call => |g| {
                 if (p.dead) return;
                 const body = try js.typed.new(vm, .u8, a.body.len);
@@ -848,6 +1302,7 @@ pub const Page = struct {
                 const q = p.pics.items[i];
                 if (ok) p.decode(q, a.body) else p.missed("picture", q.url, a);
                 try p.pictureCame(q);
+                p.askHeld() catch return vm.outOfMemory();
             },
             .font => |i| {
                 const q = &p.fonts.items[i];
@@ -882,7 +1337,9 @@ pub const Page = struct {
         var sb: [10]u8 = undefined;
         const status = if (a.status > 0) std.fmt.bufPrint(&sb, "{d}", .{a.status}) catch "" else "";
         const why = a.why[0..@min(200, a.why.len)];
-        p.say(.@"error", std.fmt.bufPrint(&b, "Failed to load the {s} {s}: {s}{s}{s}", .{ what, address[0..@min(address.len, 400)], why, if (why.len > 0 and status.len > 0) " " else "", status }) catch "Failed to load something");
+        const words = std.fmt.bufPrint(&b, "Failed to load the {s} {s}: {s}{s}{s}", .{ what, address[0..@min(address.len, 400)], why, if (why.len > 0 and status.len > 0) " " else "", status }) catch "Failed to load something";
+        p.say(.@"error", words);
+        if (p.boss) |w| w.say(.{ .failed = .{ .words = words, .file = address, .line = 0, .col = 0 } });
     }
     pub fn simple(p: *Page, n: ?*Node, name: []const u8, bubbles: bool) void {
         _ = p.call(.simple, &.{ if (n) |x| x.value() else Value.nil, p.vm.str(name) catch return, Value.boolean(bubbles), Value.boolean(false) });
@@ -1218,6 +1675,7 @@ pub const Page = struct {
         m.heard = on;
         p.vm.enter();
         _ = p.call(.heard, &.{Value.boolean(on)});
+        for (p.frames.slice()) |x| if (x.made and !x.gone and x.page.sound_on) x.page.heard(on);
     }
     /// The answer to an `ask`.
     pub fn mediaGiven(p: *Page, g: Given) void {
@@ -1326,7 +1784,10 @@ pub const Page = struct {
         m.lock.take();
         const idle = m.idle();
         m.lock.give();
-        if (!idle) p.sound_at = p.now else if (p.now - p.sound_at > 5000) {
+        const some = for (p.frames.slice()) |x| {
+            if (x.made and x.page.sound_on) break true;
+        } else false;
+        if (some or !idle) p.sound_at = p.now else if (p.now - p.sound_at > 5000) {
             p.sound_on = false;
             p.out.media.?(p.out.ctx, .close);
         }
@@ -1341,6 +1802,8 @@ pub const Page = struct {
     }
     /// Whether the page came in a way that nobody else could have changed.
     pub fn isSafe(p: *const Page) bool {
+        if (p.boss) |w| return w.safe;
+        if (p.outer) |f| if (f.inherits) return f.boss.isSafe();
         const u = url.cut(p.url) orelse return false;
         if (std.mem.eql(u8, u.protocol, "https:")) return true;
         if (!std.mem.eql(u8, u.protocol, "http:")) return false;
@@ -1430,9 +1893,15 @@ pub const Page = struct {
         }
         const u = (p.whole(src) catch return p.vm.outOfMemory()) orelse return;
         const i = p.pictureAt(u) catch return p.vm.outOfMemory();
-        n.extra = &p.pics.items[i].m;
+        const q = p.pics.items[i];
+        n.extra = &q.m;
+        if (q.m.state == .broken and q.tries < 3 and !p.isHere(u)) {
+            q.tries += 1;
+            q.m.state = .loading;
+            p.askPicture(i) catch return p.vm.outOfMemory();
+        }
         p.doc.soil(.layout);
-        if (p.pics.items[i].m.state != .loading) {
+        if (q.m.state != .loading) {
             // Told of a little later, as if it had come from outside
             const f = try p.vm.native("", bind.imageThere, 0);
             f.d.native.data = n.value();
@@ -1448,14 +1917,12 @@ pub const Page = struct {
     fn nearOnes(p: *Page) Error!void {
         const l = p.vm.extra_roots[28].object() orelse return;
         const n_all = js.object.itemsOf(l).len;
-        const far = 1250;
         var kept: usize = 0;
         for (0..n_all) |i| {
             const x = js.object.itemsOf(l)[i];
             const n = Node.from(x) orelse continue;
             if (n.extra != @as(?*anyopaque, @ptrCast(&p.later))) continue;
-            const near = n.is.connected and if (boxes.of(n)) |b| b.ay < p.opt.h + far and b.ay + b.h > -far and b.ax < p.opt.w + far and b.ax + b.w > -far else false;
-            if (near) {
+            if (p.isNear(n, 1250)) {
                 n.is.started = true;
                 try p.wantImage(n);
             } else {
@@ -1464,6 +1931,62 @@ pub const Page = struct {
             }
         }
         if (kept < n_all) try js.object.setLength(&p.vm, l, @intCast(kept));
+    }
+    fn isNear(p: *Page, n: *Node, far: f32) bool {
+        const b = (if (n.is.connected) boxes.of(n) else null) orelse return false;
+        return b.ay < p.opt.h + far and b.ay + b.h > -far and b.ax < p.opt.w + far and b.ax + b.w > -far;
+    }
+    /// The outside takes one request after the other: what lies in the window
+    /// is not to wait for all that lies below it.
+    fn askPicture(p: *Page, i: u32) Oom!void {
+        if (p.picturesOut() >= pictures_at_once) {
+            _ = try p.held.add(&p.mem, i);
+        } else _ = try p.want(.{ .picture = i }, .{ .id = 0, .what = .picture, .url = p.pics.items[i].url });
+    }
+    fn picturesOut(p: *const Page) u32 {
+        var n: u32 = 0;
+        for (p.wants.slice()) |w| if (w.for_ == .picture) {
+            n += 1;
+        };
+        return n;
+    }
+    fn askHeld(p: *Page) Oom!void {
+        while (p.held.n > 0 and p.picturesOut() < pictures_at_once) {
+            const l = p.held.slice();
+            const nth = for (l, 0..) |x, k| {
+                if (p.pics.items[x].near) break k;
+            } else 0;
+            const pic = l[nth];
+            std.mem.copyForwards(u32, l[nth .. l.len - 1], l[nth + 1 ..]);
+            p.held.n -= 1;
+            try p.askPicture(pic);
+        }
+    }
+    /// Which of the pictures that are still to come lie in the window.
+    fn markNear(p: *Page) void {
+        const l = p.vm.extra_roots[20].object() orelse return;
+        for (js.object.itemsOf(l)) |x| {
+            const n = Node.from(x) orelse continue;
+            const e = n.extra orelse continue;
+            if (e == @as(*anyopaque, @ptrCast(&p.later)) or !p.isNear(n, 0)) continue;
+            const m: *Media = @ptrCast(@alignCast(e));
+            const q: *Pic = @alignCast(@fieldParentPtr("m", m));
+            q.near = true;
+        }
+    }
+    /// Said once: a page that looks unfinished may only be waiting.
+    fn tellSlow(p: *Page) void {
+        var n: [3]u32 = @splat(0);
+        for (p.wants.slice()) |w| switch (w.for_) {
+            .free, .frame, .worker => {},
+            .picture => n[0] += 1,
+            .script, .style, .module, .font => n[1] += 1,
+            .call => n[2] += 1,
+        };
+        p.told_slow = true;
+        if (n[0] + n[1] == 0) return;
+        var b: [300]u8 = undefined;
+        p.say(.info, std.fmt.bufPrint(&b, "After 15 seconds there is still no answer for {d} pictures ({d} more wait for their turn), {d} scripts, sheets and fonts, and {d} requests of scripts.", .{ n[0], p.held.n, n[1], n[2] }) catch unreachable);
     }
     /// The source that suits the window.
     fn bestImage(p: *Page, n: *Node) ?*js.String {
@@ -1518,10 +2041,10 @@ pub const Page = struct {
         const q = &(try p.mem.alloc(Pic, 1))[0];
         q.* = .{ .url = u };
         const i = try p.pics.add(&p.mem, q);
-        if (std.mem.startsWith(u8, u, "data:") or std.mem.startsWith(u8, u, "blob:")) {
+        if (p.isHere(u)) {
             q.m.state = .broken;
             if (try p.inside(u)) |d| p.decode(q, d.bytes);
-        } else _ = try p.want(.{ .picture = i }, .{ .id = 0, .what = .picture, .url = u });
+        } else try p.askPicture(i);
         return i;
     }
     fn pictureFor(ctx: ?*anyopaque, u: []const u8) ?*Media {
@@ -1534,8 +2057,16 @@ pub const Page = struct {
         const i = p.pictureAt(p.mem.dupe(a) catch return null) catch return null;
         return &p.pics.items[i].m;
     }
-    fn mediaOf(_: ?*anyopaque, n: *Node, _: f32, _: f32) ?*Media {
-        return @ptrCast(@alignCast(n.extra orelse return null));
+    fn mediaOf(ctx: ?*anyopaque, n: *Node, _: f32, _: f32) ?*Media {
+        return @ptrCast(@alignCast(n.extra orelse return self(ctx).posterOf(n)));
+    }
+    /// What a video shows before it plays.
+    fn posterOf(p: *Page, n: *Node) ?*Media {
+        if (!n.isEl(.video)) return null;
+        const c = (n.attr("poster") orelse return null).chars();
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        return pictureFor(p, css.trim(js.strings.toUtf8(c, p.work.alloc(u8, c.len() * 3) catch return null)));
     }
     /// The bytes of a picture become pixels.
     fn decode(p: *Page, q: *Pic, data: []const u8) void {
@@ -1582,7 +2113,7 @@ pub const Page = struct {
             _ = try png.decode(data, try p.work.alloc(u8, data.len), try p.work.alloc(u8, try png.rawBytes(i)), m.px);
             m.w = @intCast(i.width);
             m.h = @intCast(i.height);
-        } else {
+        } else if (if (@hasDecl(picture, "webp")) try p.clearWebp(m, data) else false) {} else {
             const i = try picture.examine(data);
             const w = try p.work.alloc(u64, i.work_bytes / 8 + 1);
             const rgb = try picture.decode(data, &i, std.mem.sliceAsBytes(w));
@@ -1596,6 +2127,19 @@ pub const Page = struct {
         m.nat_h = @floatFromInt(m.h);
         try p.halve(m);
         m.state = .ready;
+    }
+    /// A WebP that can be seen through; false: it is none. (`picture` lays
+    /// everything on white.)
+    fn clearWebp(p: *Page, m: *Media, data: []const u8) !bool {
+        if (!picture.webp.isWebp(data)) return false;
+        const i = try picture.webp.readInfo(data);
+        if (!i.alpha) return false;
+        if (@as(u64, i.width) * i.height > picture.max_pixels) return error.TooLarge;
+        m.px = try p.pixelRoom(i.outBytes());
+        try picture.webp.decode(&i, try p.work.alloc(u8, i.workBytes()), m.px);
+        m.w = i.width;
+        m.h = i.height;
+        return true;
     }
     /// Smaller versions, for showing it small without glitter.
     fn halve(p: *Page, m: *Media) Oom!void {
@@ -1669,7 +2213,6 @@ pub const Page = struct {
         }
     }
     fn natural(ctx: ?*anyopaque, n: *Node) ?boxes.Natural {
-        _ = ctx;
         if (n.ns == .svg) return drawing.natural(n);
         if (n.isEl(.canvas)) {
             const w: f32 = @floatCast(@max(0, n.attrNum("width") orelse 300));
@@ -1677,8 +2220,8 @@ pub const Page = struct {
             return .{ .w = @floor(w), .h = @floor(h) };
         }
         const none: ?boxes.Natural = if (n.isEl(.video)) .{ .w = 300, .h = 150 } else null;
-        const m: *Media = @ptrCast(@alignCast(n.extra orelse return none));
-        if (m.state != .ready) return none;
+        const m: *Media = mediaOf(ctx, n, 0, 0) orelse return none;
+        if (n.isEl(.iframe) or m.state != .ready) return none;
         return .{ .w = m.nat_w, .h = m.nat_h };
     }
 
@@ -1698,6 +2241,7 @@ pub const Page = struct {
         const src = n.attr("src");
         if (src == null and n.first == null) return;
         n.is.started = true;
+        if (p.mute()) return p.once(.warn, "The sandbox of a page inside of the page allows it no scripts.");
         if (n.has("nomodule") and !module_) return;
 
         var s = Script{ .node = n, .how = if (module_) .module else if (typed) .later else .now, .lang = langOf(n, kind, "") };
@@ -1710,7 +2254,7 @@ pub const Page = struct {
             s.lang = langOf(n, kind, u);
             if (!module_) {
                 if (!parsing or n.has("async")) s.how = .any else if (n.has("defer") or typed) s.how = .later;
-                if (std.mem.startsWith(u8, u, "data:") or std.mem.startsWith(u8, u, "blob:")) {
+                if (p.isHere(u)) {
                     const d = (p.inside(u) catch return p.vm.outOfMemory());
                     s.src = if (d) |q| q.bytes else "";
                     s.state = .ready;
@@ -1821,7 +2365,7 @@ pub const Page = struct {
     fn moduleIn(p: *Page, u: []const u8, lang: js.Lang) Oom!u32 {
         for (p.mods.slice(), 0..) |m, i| if (std.mem.eql(u8, m.url, u) and !std.mem.eql(u8, u, p.url)) return @intCast(i);
         const i = try p.mods.add(&p.mem, .{ .url = u, .lang = lang });
-        if (std.mem.startsWith(u8, u, "data:") or std.mem.startsWith(u8, u, "blob:")) {
+        if (p.isHere(u)) {
             if (try p.inside(u)) |d| p.moduleCame(i, d.bytes) else p.mods.items[i].state = .failed;
         } else if (std.mem.startsWith(u8, u, "global:")) {
             // React and the like that a script has put there already
@@ -2081,6 +2625,10 @@ pub const Page = struct {
         p.now = p.out.mono(p.out.ctx);
         p.keepStored(.due);
         p.stepSound();
+        if (p.workers.n > 0) p.stepWorkers();
+        if (!p.told_slow and p.now - p.first_wait > 15000) p.tellSlow();
+        // (what is inside is not to be done before the page itself is read)
+        if (p.frames.n > 0 and (p.parsed or p.blocked != null)) p.stepFrames();
         if (!p.parsed) return p.parse();
         p.dueTimers();
         if (!p.loaded) p.finishLoad();
@@ -2131,9 +2679,12 @@ pub const Page = struct {
             .script, .style, .picture => return,
             else => {},
         };
+        // (pages inside that never come do not hold it up for ever)
+        if (p.now - p.first_wait < 10000) for (p.frames.slice()) |x| if (!x.gone and !x.told and !x.lazy()) return;
         p.loaded = true;
         p.ready = 2;
         p.simple(p.doc.node, "readystatechange", false);
+        if (p.boss != null) return;
         p.simple(null, "load", false);
         p.simple(null, "pageshow", false);
         if (std.mem.indexOfScalar(u8, p.url, '#') != null) _ = p.call(.toHash, &.{});
@@ -2145,7 +2696,8 @@ pub const Page = struct {
         var wait_ = if (ms > 0) ms else 0;
         // Timers set by timers set by timers wait_ a little.
         const depth = p.timer_depth + 1;
-        if (depth > 5 and wait_ < 4) wait_ = 4;
+        // (messages between scripts, `ms` below 0, do not)
+        if (depth > 5 and wait_ < 4 and !(ms < 0)) wait_ = 4;
         _ = try p.timers.add(&p.mem, .{ .id = id, .due = p.out.mono(p.out.ctx) + wait_, .every = if (every) @max(wait_, 4) else -1, .f = f, .depth = @min(depth, 100) });
         return id;
     }
@@ -2186,6 +2738,13 @@ pub const Page = struct {
         for (p.keep_at) |t| if (t < std.math.inf(f64)) {
             w = @min(w orelse 1e12, @max(0, t - now));
         };
+        for (p.workers.slice()) |k| if (!k.alone and !k.over.load(.acquire)) {
+            w = @min(w orelse 1e12, @max(0, k.due - now));
+        };
+        if (p.frames.n > 0 and !p.loaded) w = @min(w orelse 1e12, 1000);
+        for (p.frames.slice()) |x| if (x.wait()) |ms| {
+            w = @min(w orelse 1e12, ms);
+        };
         if (p.caretShown()) w = @min(w orelse 1e12, @max(0, p.blink + 500 - now));
         if (p.sound_on) w = @min(w orelse 1e12, 1000);
         if (p.bubble) |b| w = @min(w orelse 1e12, @max(0, b.until - now));
@@ -2209,6 +2768,7 @@ pub const Page = struct {
     }
     /// Whether the next frame should come as soon as the screen can show it.
     pub fn moving(p: *Page) bool {
+        for (p.frames.slice()) |x| if (x.made and x.seen and !x.gone and x.page.moving()) return true;
         return p.rafs.n > 0 or p.doc.dirty != .clean or p.unsettled or p.scrolled or p.smooth != null or p.cas.moving() or p.looked;
     }
 
@@ -2293,6 +2853,7 @@ pub const Page = struct {
         p.flush() catch |e| p.fail(e);
         p.askFonts() catch return false;
         p.nearOnes() catch |e| p.fail(e);
+        if (p.held.n > 0) p.markNear();
         p.looked = false;
         if (p.watches()) {
             var n: u32 = 0;
@@ -2310,6 +2871,7 @@ pub const Page = struct {
             p.doc.soil(.paint);
         }
         p.turnPages();
+        for (p.frames.slice()) |x| if (!x.gone) x.paint();
         if (p.bubble) |b| if (p.now >= b.until) {
             p.bubble = null;
             p.doc.soil(.paint);
@@ -2380,6 +2942,7 @@ pub const Page = struct {
         const x = if (k > 0.1 and k < 10) k else 1;
         if (x == p.opt.letters) return;
         p.opt.letters = x;
+        for (p.frames.slice()) |f| if (f.made) f.page.letters(x);
         p.media();
         p.popup = null;
         p.doc.soil(.style);
@@ -2387,6 +2950,7 @@ pub const Page = struct {
     pub fn theme(p: *Page, dark: bool, still: bool) void {
         p.opt.dark = dark;
         p.opt.still = still;
+        for (p.frames.slice()) |f| if (f.made) f.page.theme(dark, still);
         p.media();
         p.doc.soil(.style);
         _ = p.call(.resized, &.{});
@@ -2439,6 +3003,7 @@ pub const Page = struct {
             p.scroll = to;
             p.scrolled = true;
         }
+        p.rolled = true;
         p.unsettled = true;
         p.moved_under = true;
         p.looked = true;
@@ -2567,6 +3132,7 @@ pub const Page = struct {
     }
     fn tellCursor(p: *Page, n0: ?*Node) void {
         var c: st.Cursor = .default;
+        if (p.popup == null and p.frameUnder(n0) != null) return;
         if (p.paint.found_bar == null) if (n0) |n| if (cascade.Cascade.of(n)) |s| {
             c = s.cursor;
             if (c == .auto) c = if (forms.isText(n) or (s.no_select == .auto and p.wordsAt(n))) .text else .default;
@@ -2586,6 +3152,10 @@ pub const Page = struct {
     pub fn mouseMove(p: *Page, x: f32, y: f32, m: Mods) void {
         p.now = p.out.mono(p.out.ctx);
         p.mouse_at = .{ x, y };
+        if (p.held_in) |f| {
+            const q = f.point(x, y);
+            return f.page.mouseMove(q[0], q[1], m);
+        }
         if (p.popup) |*q| {
             const hot = p.popupRow(q, x, y);
             if (hot != null and hot != q.hot) {
@@ -2613,6 +3183,14 @@ pub const Page = struct {
         }
         const n = if (p.capture) |c| (if (c.is.connected) c else p.at(x, y)) else p.at(x, y);
         p.setHover(n);
+        const inside_ = if (p.press == .none and p.capture == null and p.dragged == null) p.frameUnder(n) else null;
+        const fresh = inside_ != p.frame_at;
+        p.enterFrame(inside_);
+        if (inside_) |f| {
+            if (fresh) _ = p.tell(0, n, 0, m, 0);
+            const q = f.point(x, y);
+            return f.page.mouseMove(q[0], q[1], m);
+        }
         p.tellCursor(n);
         _ = p.tell(0, n, 0, m, 0);
         if (p.press == .words and p.dragged == null) if (p.spotAt(x, y, false)) |s| {
@@ -2627,6 +3205,7 @@ pub const Page = struct {
         if (p.buttons != 0) return;
         p.mouse_at = .{ -1, -1 };
         p.setHover(null);
+        p.enterFrame(null);
         _ = p.tell(6, null, 0, .{}, 0);
     }
     pub fn mouseDown(p: *Page, x: f32, y: f32, button: u8, count: u32, m: Mods) void {
@@ -2663,6 +3242,15 @@ pub const Page = struct {
             return;
         };
         p.setHover(n);
+        if (p.frameUnder(n)) |f| {
+            p.enterFrame(f);
+            p.focus(n, false, false);
+            p.marked = .{ .{}, .{} };
+            p.held_in = f;
+            f.touched = p.now;
+            const q = f.point(x, y);
+            return f.page.mouseDown(q[0], q[1], button, count, m);
+        }
         p.down = n;
         if (button == 0) {
             p.cas.state.active = n;
@@ -2713,6 +3301,12 @@ pub const Page = struct {
         p.now = p.out.mono(p.out.ctx);
         p.mouse_at = .{ x, y };
         p.buttons &= ~bit(button);
+        if (p.held_in) |f| {
+            if (p.buttons == 0) p.held_in = null;
+            const q = f.point(x, y);
+            f.touched = p.now;
+            return f.page.mouseUp(q[0], q[1], button, count, m);
+        }
         const press = p.press;
         p.press = .none;
         if (p.eat_up) {
@@ -2776,10 +3370,23 @@ pub const Page = struct {
             const mx = @max(0, @as(f32, @floatFromInt(q.count)) * q.row + 2 - q.r.h);
             q.scroll = std.math.clamp(q.scroll + dy, 0, mx);
             p.doc.soil(.paint);
+            p.rolled = true;
             return;
         }
+        p.rolled = false;
         const n = p.at(x, y) orelse return;
-        if (p.call(.wheel, &.{ n.value(), Value.num(x), Value.num(y), Value.num(dx), Value.num(dy), modsOf(m) })) |r| if (!r.truthy()) return;
+        if (p.frameUnder(n)) |f| {
+            const q = f.point(x, y);
+            f.page.wheel(q[0], q[1], dx, dy, m);
+            // (at its end the page around it goes on)
+            if (f.page.rolled) {
+                p.rolled = true;
+                return;
+            }
+        } else if (p.call(.wheel, &.{ n.value(), Value.num(x), Value.num(y), Value.num(dx), Value.num(dy), modsOf(m) })) |r| if (!r.truthy()) {
+            p.rolled = true;
+            return;
+        };
         p.flush() catch |e| p.fail(e);
         const sx = if (m.shift and dx == 0) dy else dx;
         const sy = if (m.shift and dx == 0) 0 else dy;
@@ -2812,6 +3419,7 @@ pub const Page = struct {
             .a, .area => return n.has("href"),
             .summary => return true,
             .audio => return n.has("controls"),
+            .iframe => return n.extra != null,
             else => {},
         };
         return n.attr("contenteditable") != null and !n.attrIs("contenteditable", "false");
@@ -2826,6 +3434,7 @@ pub const Page = struct {
             p.cas.state.focus_seen = seen or (n != null and forms.isText(n.?));
             p.doc.soil(.style);
             if (was) |x| p.leave(x);
+            for ([_]?*Node{ was, n }, 0..) |x, i| if (x) |y| if (p.frameAt(y)) |f| if (f.made) f.page.windowFocus(i == 1 and p.has_focus);
             if (n) |x| {
                 if (forms.isText(x)) p.was = Value.str(forms.value(&p.doc, x) catch p.vm.empty) else p.was = Value.undef;
                 p.typed = false;
@@ -2906,6 +3515,10 @@ pub const Page = struct {
                 }
             }
         }
+        if (best == null) if (p.outer) |f| {
+            f.past = back;
+            return null;
+        };
         return best orelse first;
     }
     fn otherChecked(_: *Page, n: *Node) bool {
@@ -2924,6 +3537,7 @@ pub const Page = struct {
         if (p.has_focus == on) return;
         p.has_focus = on;
         p.simple(null, if (on) "focus" else "blur", false);
+        if (p.within()) |f| f.page.windowFocus(on);
         p.doc.soil(.paint);
     }
 
@@ -2948,7 +3562,7 @@ pub const Page = struct {
         return if (k < q.chars.len) q.chars[k].src else p.lengthOf(n);
     }
     /// A point of the window in the coordinates of a box's lines.
-    fn local(p: *Page, b: *Box, x: f32, y: f32) v.Pt {
+    pub fn local(p: *Page, b: *Box, x: f32, y: f32) v.Pt {
         var q = v.Pt{ .x = x, .y = y };
         if (paint.Paint.standing(b)) |m| if (m.invert()) |i| {
             q = i.apply(q) orelse q;
@@ -3382,6 +3996,7 @@ pub const Page = struct {
     // Keys
 
     pub fn copy(p: *Page, cut: bool) void {
+        if (p.within()) |f| return f.page.copy(cut);
         p.work.reset();
         const n = p.cas.state.focus orelse p.doc.find(.body) orelse return;
         const r = p.call(.copy, &.{ n.value(), Value.boolean(cut) });
@@ -3398,6 +4013,7 @@ pub const Page = struct {
         };
     }
     pub fn pasteText(p: *Page, words: []const u8) void {
+        if (p.within()) |f| return f.page.pasteText(words);
         p.now = p.out.mono(p.out.ctx);
         const n = p.cas.state.focus orelse p.doc.find(.body) orelse return;
         if (p.call(.paste, &.{ n.value(), p.vm.str(words) catch return })) |r| if (!r.truthy()) return;
@@ -3405,6 +4021,7 @@ pub const Page = struct {
     }
     /// Words from the keyboard, or from an input method.
     pub fn typeText(p: *Page, words: []const u8) void {
+        if (p.within()) |f| return f.page.typeText(words);
         p.now = p.out.mono(p.out.ctx);
         const n = p.cas.state.focus orelse return;
         if (forms.isText(n)) p.replace(n, words, "insertText") else if (editRoot(n)) |e| p.edit(e, words, "insertText");
@@ -3413,6 +4030,13 @@ pub const Page = struct {
     pub fn key(p: *Page, up: bool, name: []const u8, code: []const u8, m: Mods, again: bool, words: []const u8) void {
         p.now = p.out.mono(p.out.ctx);
         p.work.reset();
+        if (p.within()) |f| {
+            f.touched = p.now;
+            f.past = null;
+            f.page.key(up, name, code, m, again, words);
+            if (f.past) |back| p.focus(p.nextFocus(back), true, true);
+            return;
+        }
         if (p.popup) |*q| if (!up) {
             if (eq(name, "Escape") or eq(name, "Tab")) p.popup = null else if (eq(name, "Enter") or eq(name, " ")) {
                 const n = q.n;
@@ -3944,6 +4568,10 @@ pub const Page = struct {
     }
     /// Files that the person chose for a field: name, kind, bytes.
     pub fn chosen(p: *Page, list: []const [3][]const u8) void {
+        if (p.pick_in) |f| {
+            p.pick_in = null;
+            return f.page.chosen(list);
+        }
         const n = p.picking orelse return;
         p.picking = null;
         p.begin();

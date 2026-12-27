@@ -30,7 +30,7 @@ pub const both = 255;
 
 pub const Kind = enum(u8) { free, out, gain, tone, buffer, constant, delay, filter, pan, squeeze, shaper, echo, meter, split, join, stream, tap, player };
 
-const Lock = if (builtin.os.tag == .windows) struct {
+pub const Lock = if (builtin.os.tag == .windows) struct {
     p: ?*anyopaque = null,
     extern "kernel32" fn AcquireSRWLockExclusive(*?*anyopaque) callconv(.winapi) void;
     extern "kernel32" fn ReleaseSRWLockExclusive(*?*anyopaque) callconv(.winapi) void;
@@ -140,6 +140,9 @@ pub const Mixer = struct {
     bytes: usize,
     rest: usize,
     last: Ear,
+    /// Those of pages inside of this page: heard through this one, and locked
+    /// only after it.
+    guests: [12]?*Mixer,
     nodes: [max_nodes]Node,
     edges: [max_edges]Edge,
     events: [max_events]Event,
@@ -220,6 +223,7 @@ pub const Mixer = struct {
         m.bytes = 0;
         m.rest = block;
         m.last = nothing;
+        m.guests = @splat(null);
         m.round = 1;
         for (&m.nodes) |*n| n.* = .{ .serial = n.serial };
         for (&m.waves) |*w| w.* = .{ .serial = w.serial };
@@ -626,6 +630,18 @@ pub const Mixer = struct {
     pub fn short(x: f32) i16 {
         return @intFromFloat(std.math.clamp(if (x == x) x * 32768 else 0, -32768, 32767));
     }
+    /// `g` is heard through this one, or no longer: then nobody mixes it.
+    pub fn invite(m: *Mixer, g: *Mixer, come: bool) void {
+        m.lock.take();
+        defer m.lock.give();
+        for (&m.guests) |*x| if (x.* == g) {
+            x.* = null;
+        };
+        if (come) for (&m.guests) |*x| if (x.* == null) {
+            x.* = g;
+            return;
+        };
+    }
     fn turn(m: *Mixer) void {
         m.last = nothing;
         for (&m.ctxs, 0..) |*c, i| if (c.live and c.state == .runs) {
@@ -633,6 +649,16 @@ pub const Mixer = struct {
             if (!n.silent) for (&m.last, &n.out) |*a, *b| {
                 a.* = @as(V, a.*) + @as(V, b.*);
             };
+        };
+        for (m.guests) |x| if (x) |g| {
+            g.lock.take();
+            defer g.lock.give();
+            g.late.store(m.late.load(.monotonic), .monotonic);
+            g.turn();
+            for (&m.last, &g.last) |*a, *b| {
+                a.* = @as(V, a.*) + @as(V, b.*);
+            }
+            if (g.news.load(.acquire)) m.news.store(true, .release);
         };
         m.rounds += 1;
         if (m.rounds % 64 == 0) m.reap();

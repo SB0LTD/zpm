@@ -94,6 +94,11 @@ pub fn listTo(p: *Page, ctx: anytype, out: fn (@TypeOf(ctx), Thing) void, most: 
             .h1, .h2, .h3, .h4, .h5, .h6 => for (0..@intFromEnum(x.tag) - @intFromEnum(dom.Tag.h1) + 1) |_| w.raw("#"),
             .li => w.raw("-"),
             .td, .th => w.raw("|"),
+            .iframe => if (p.frameAt(x)) |f| if (f.made and b != null) {
+                w.raw(" (a page of its own inside of this one, without numbers: ");
+                w.raw(f.page.url[0..@min(f.page.url.len, 500)]);
+                w.raw(")");
+            },
             .img => if (b != null and roleOf(x) == null) {
                 const alt = try attr(p, x, "alt");
                 if (alt.len > 0) {
@@ -473,9 +478,18 @@ pub fn act(p: *Page, number: u32, how: How, words: []const u8, agreed: bool) Oom
     p.flush() catch |e| p.fail(e);
     p.work.reset();
     if (how == .key and number == 0) {
-        if (p.cas.state.focus) |f| if (!agreed) {
-            if (secret(f) or try once(p, f)) return .{ .why = .secret };
-            if (try money(p, f) or try sendsMoney(p, f, words)) return .{ .why = .money };
+        // (the focus may be in a page inside of this one)
+        var q = p;
+        while (q.within()) |x| {
+            q = &x.page;
+            q.vm.enter();
+            q.now = p.now;
+            q.flush() catch |e| q.fail(e);
+            q.work.reset();
+        }
+        if (q.cas.state.focus) |f| if (!agreed) {
+            if (secret(f) or try once(q, f)) return .{ .why = .secret };
+            if (try money(q, f) or try sendsMoney(q, f, words)) return .{ .why = .money };
         };
         press(p, words);
         return .{ .why = .done };

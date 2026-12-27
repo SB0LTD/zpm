@@ -115,6 +115,11 @@ fn number(vm: *Vm, args: []const Value, i: usize) Error!f32 {
 fn int(vm: *Vm, args: []const Value, i: usize) Error!i32 {
     return vm.toInt32(arg(args, i));
 }
+/// A number that is not below 0.
+fn positive(vm: *Vm, args: []const Value, i: usize) Error!u32 {
+    const x = try vm.toNumber(arg(args, i));
+    return if (x >= 1 and x < 4e9) @intFromFloat(x) else 0;
+}
 /// UTF-8 that lasts until the page's work memory is given back.
 pub fn utf8(p: *Page, s: *String) Error![]u8 {
     const f = try js.strings.flat(&p.vm, s);
@@ -998,11 +1003,12 @@ const Do = struct {
         const p = Page.of(vm);
         const mark = p.work.used;
         defer p.work.used = mark;
-        const s = try argText(vm, a, 0);
-        const b = p.work.alloc(u8, s.len + 80) catch return vm.outOfMemory();
-        return vm.evaluate(std.fmt.bufPrint(b, "(function on(event{s}) {{\n{s}\n}})", .{ if (std.mem.eql(u8, try argText(vm, a, 1), "error")) ", source, lineno, colno, error" else "", s }) catch unreachable, p.url, 1, .eval);
+        const s = if (p.mute()) "" else try argText(vm, a, 0);
+        const b = p.work.alloc(u8, s.len + 200) catch return vm.outOfMemory();
+        return vm.evaluate(std.fmt.bufPrint(b, "(function () {{ with (arguments[0]) with (arguments[1]) with (arguments[2]) return function on(event{s}) {{\n{s}\n}} }})", .{ if (std.mem.eql(u8, try argText(vm, a, 1), "error")) ", source, lineno, colno, error" else "", s }) catch unreachable, p.url, 1, .eval);
     }
     pub fn eval(vm: *Vm, _: Value, a: []const Value) Error!Value {
+        if (Page.of(vm).mute()) return Value.undef;
         return js.builtins.runText(vm, try str(vm, a, 0), "eval");
     }
     pub fn tag(vm: *Vm, _: Value, a: []const Value) Error!Value {
@@ -1209,8 +1215,13 @@ const Do = struct {
         inline for (.{ "protocol", "username", "password", "hostname", "port", "pathname", "search", "hash" }) |f| try vm.setName(o, f, try vm.str(@field(u, f)));
         try vm.setName(o, "host", try vm.str(s[u.host_from..u.host_end]));
         const b = p.work.alloc(u8, s.len + 4) catch return vm.outOfMemory();
-        const web = std.mem.startsWith(u8, s, "http");
-        try vm.setName(o, "origin", try vm.str(if (web) std.fmt.bufPrint(b, "{s}//{s}", .{ u.protocol, s[u.host_from..u.host_end] }) catch "" else "null"));
+        // (what was made by a page has the origin of that page)
+        const whose = if (std.mem.startsWith(u8, s, "blob:")) s[5..] else s;
+        const from = url_mod.cut(whose) orelse u;
+        const web = for ([_][]const u8{ "http:", "https:", "ws:", "wss:", "ftp:" }) |x| {
+            if (std.mem.eql(u8, from.protocol, x)) break true;
+        } else false;
+        try vm.setName(o, "origin", try vm.str(if (web) std.fmt.bufPrint(b, "{s}//{s}", .{ from.protocol, whose[from.host_from..from.host_end] }) catch "" else "null"));
         return Value.obj(o);
     }
     pub fn url(vm: *Vm, _: Value, _: []const Value) Error!Value {
@@ -1459,6 +1470,7 @@ const Do = struct {
         p.picking = n;
         var b: [400]u8 = undefined;
         const s = n.attr("accept");
+        p.pick_in = null;
         p.out.pick(p.out.ctx, n.has("multiple"), if (s) |x| js.strings.toUtf8(x.chars().sub(0, @min(x.len, 130)), &b) else "");
         return Value.undef;
     }
@@ -1674,6 +1686,127 @@ const Do = struct {
         defer p.work.used = mark;
         const id = p.want(.{ .call = arg(a, 4) }, .{ .id = 0, .what = .fetch, .url = try argText(vm, a, 0), .method = try argText(vm, a, 1), .headers = try argText(vm, a, 2), .body = try bytesOf(vm, arg(a, 3)) }) catch return vm.outOfMemory();
         return Value.count(id);
+    }
+    /// `fetch` for a stream of events. (url, headers, f)
+    pub fn events(vm: *Vm, _: Value, a: []const Value) Error!Value {
+        const p = Page.of(vm);
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        return Value.count(p.want(.{ .call = arg(a, 2) }, .{ .id = 0, .what = .events, .url = try argText(vm, a, 0), .headers = try argText(vm, a, 1) }) catch return vm.outOfMemory());
+    }
+
+    // Sockets and workers
+
+    /// (url, "a, b", f): its number; 0: there are none.
+    pub fn socket(vm: *Vm, _: Value, a: []const Value) Error!Value {
+        const p = Page.of(vm);
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        return Value.count(p.openSocket(.{ .f = arg(a, 2) }, try argText(vm, a, 0), try argText(vm, a, 1)) catch return vm.outOfMemory());
+    }
+    pub fn socketSend(vm: *Vm, _: Value, a: []const Value) Error!Value {
+        const p = Page.of(vm);
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        p.socketCall(.{ .send = .{ .id = try positive(vm, a, 0), .text = arg(a, 1).isString(), .bytes = try bytesOf(vm, arg(a, 1)) } });
+        return Value.undef;
+    }
+    pub fn socketClose(vm: *Vm, _: Value, a: []const Value) Error!Value {
+        const p = Page.of(vm);
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        p.socketCall(.{ .close = .{ .id = try positive(vm, a, 0), .code = try positive(vm, a, 1), .reason = try argText(vm, a, 2) } });
+        return Value.undef;
+    }
+    /// The name of the worker that runs here; null: this is a page.
+    pub fn scope(vm: *Vm, _: Value, _: []const Value) Error!Value {
+        return if (Page.of(vm).boss) |w| vm.str(w.name) else Value.nil;
+    }
+    /// (url, is it a module, name): its number; 0: it could not be.
+    pub fn hire(vm: *Vm, _: Value, a: []const Value) Error!Value {
+        const p = Page.of(vm);
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        return Value.count(p.hire(try argText(vm, a, 0), arg(a, 1).truthy(), try argText(vm, a, 2)) catch return vm.outOfMemory());
+    }
+    pub fn dismiss(vm: *Vm, _: Value, a: []const Value) Error!Value {
+        Page.of(vm).dismiss(try positive(vm, a, 0));
+        return Value.undef;
+    }
+    /// (to whom, port, words, arrays of bytes); 0 is the page of a worker.
+    pub fn post(vm: *Vm, _: Value, a: []const Value) Error!Value {
+        const p = Page.of(vm);
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        const l = arg(a, 3).as(.array) orelse return Value.undef;
+        const n = js.object.itemsOf(l).len;
+        const bins = p.work.alloc([]const u8, n) catch return vm.outOfMemory();
+        const said = @import("worker.sig").Said{ .port = try positive(vm, a, 1), .words = try argText(vm, a, 2), .bins = bins, .target = if (arg(a, 4).isNullish()) "" else try argText(vm, a, 4), .origin = p.origin() };
+        for (js.object.itemsOf(l), bins) |x, *b| b.* = if (x.as(.typed)) |t| js.object.typedBytes(t) else "";
+        const to = try positive(vm, a, 0);
+        if (p.boss) |w| w.say(.{ .said = said }) else if (to > 0) p.sayTo(to, said) else if (p.outer) |f| f.out.put(said) catch return vm.outOfMemory();
+        return Value.undef;
+    }
+
+    // Pages inside of the page
+
+    pub fn origin(vm: *Vm, _: Value, _: []const Value) Error!Value {
+        return vm.str(Page.of(vm).origin());
+    }
+    /// null: this page is not inside of another; else [its name, has it no
+    /// origin, is the page around it itself inside of one].
+    pub fn around(vm: *Vm, _: Value, _: []const Value) Error!Value {
+        const p = Page.of(vm);
+        const f = p.outer orelse return Value.nil;
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        const c = if (f.node.attr("name")) |s| s.chars() else vm.empty.chars();
+        const name = js.strings.toUtf8(c, p.work.alloc(u8, c.len() * 3) catch return vm.outOfMemory());
+        return Value.obj(try vm.arrayOf(&.{ try vm.str(name), Value.boolean(f.sealed), Value.boolean(f.boss.outer != null) }));
+    }
+    /// The number of the page in an <iframe>; 0: it has none.
+    pub fn frameNumber(vm: *Vm, _: Value, a: []const Value) Error!Value {
+        const f = Page.of(vm).frameAt(try need(vm, arg(a, 0))) orelse return Value.int(0);
+        return Value.count(f.id);
+    }
+    pub fn frameIs(vm: *Vm, _: Value, a: []const Value) Error!Value {
+        return Value.boolean(Page.of(vm).frameOf(try positive(vm, a, 0)) != null);
+    }
+    /// (its number, url, body or null): goes there.
+    pub fn steer(vm: *Vm, _: Value, a: []const Value) Error!Value {
+        const p = Page.of(vm);
+        const f = p.frameOf(try positive(vm, a, 0)) orelse return Value.undef;
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        const sent = arg(a, 2).isString();
+        f.order(.{ .url = try argText(vm, a, 1), .body = if (sent) try argText(vm, a, 2) else "", .post = sent }) catch return vm.outOfMemory();
+        return Value.undef;
+    }
+    /// (url, body or null, the one around all): sends the page around this one there.
+    pub fn lift(vm: *Vm, _: Value, a: []const Value) Error!Value {
+        const p = Page.of(vm);
+        const f = p.outer orelse return Value.undef;
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        const sent = arg(a, 1).isString();
+        f.lift(try argText(vm, a, 0), if (sent) try argText(vm, a, 1) else "", sent, arg(a, 2).truthy());
+        return Value.undef;
+    }
+    /// The sandbox allows no forms.
+    pub fn noForms(vm: *Vm, _: Value, _: []const Value) Error!Value {
+        const f = Page.of(vm).outer orelse return Value.boolean(false);
+        return Value.boolean(!f.may.forms);
+    }
+    /// self.close()
+    pub fn leave(vm: *Vm, _: Value, _: []const Value) Error!Value {
+        if (Page.of(vm).boss) |w| w.leaving = true;
+        return Value.undef;
+    }
+    /// importScripts, one of them.
+    pub fn bring(vm: *Vm, _: Value, a: []const Value) Error!Value {
+        const p = Page.of(vm);
+        try p.bring(p.mem.dupe(try argText(vm, a, 0)) catch return vm.outOfMemory());
+        return Value.undef;
     }
     pub fn unfetch(vm: *Vm, _: Value, a: []const Value) Error!Value {
         const x = try vm.toNumber(arg(a, 0));

@@ -31,12 +31,34 @@ const Out = struct {
         n += s.len;
     }
     var asked: u32 = 0;
+    var asked_head: [200]u8 = undefined;
+    var asked_head_n: usize = 0;
+    var socket_id: u32 = 0;
+    fn socket(_: ?*anyopaque, c: page.SocketCall) void {
+        const s = switch (c) {
+            .open => |x| std.fmt.bufPrint(b[n..], "socket {s} {s}\n", .{ x.url, x.protocols }),
+            .send => |x| std.fmt.bufPrint(b[n..], "send {} {d}\n", .{ x.text, x.bytes.len }),
+            .close => |x| std.fmt.bufPrint(b[n..], "close {d} {s}\n", .{ x.code, x.reason }),
+        } catch return;
+        n += s.len;
+        if (c == .open) socket_id = c.open.id;
+    }
+    fn frame(_: ?*anyopaque, c: page.FrameCall) void {
+        const s = switch (c) {
+            .fetch => |x| std.fmt.bufPrint(b[n..], "{s} {s} {s}\n", .{ @tagName(x.r.what), x.from, x.r.url }),
+            .socket => |x| std.fmt.bufPrint(b[n..], "socket {s} {s}\n", .{ x.from, x.url }),
+        } catch return;
+        n += s.len;
+        if (c == .fetch) asked = c.fetch.r.id;
+    }
     var asked_url: [200]u8 = undefined;
     var asked_n: usize = 0;
     fn fetch(_: ?*anyopaque, r: page.Request) void {
         asked = r.id;
         asked_n = @min(r.url.len, asked_url.len);
         @memcpy(asked_url[0..asked_n], r.url[0..asked_n]);
+        asked_head_n = @min(r.headers.len, asked_head.len);
+        @memcpy(asked_head[0..asked_head_n], r.headers[0..asked_head_n]);
     }
     fn cancel(_: ?*anyopaque, _: u32) void {}
     fn cursor(_: ?*anyopaque, _: st.Cursor) void {}
@@ -243,6 +265,123 @@ test "sheets write addresses from where they are; far pictures wait" {
     turn();
     try said("= Failed to load the picture https://page.test/m.png: 404\n= failed true\n");
 }
+test "pictures in the window come first, and a lost one is asked for again" {
+    Out.n = 0;
+    try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, Out.all);
+    defer one.deinit();
+    try one.load(
+        \\<body><div style="height:2000px"></div><script>for(let i=1;i<10;i++)document.body.append(Object.assign(new Image(9,9),{src:`/${i}.svg`}))</script>
+        \\<img id=x src="/x.svg" width=9 height=9 style="position:fixed;left:0;top:0" onload="console.log('came',complete)" onerror="console.log('lost');src='/x.svg'">
+    , "https://page.test/");
+    turn();
+    try std.testing.expectEqualStrings("https://page.test/8.svg", Out.asked_url[0..Out.asked_n]);
+    const svg = "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='4'><rect width='8' height='4'/></svg>";
+    one.answer(.{ .id = Out.asked, .body = svg });
+    try std.testing.expectEqualStrings("https://page.test/x.svg", Out.asked_url[0..Out.asked_n]);
+    const first = Out.asked;
+    one.answer(.{ .id = first, .status = 0, .why = "too much" });
+    try std.testing.expect(Out.asked != first);
+    try std.testing.expectEqualStrings("https://page.test/x.svg", Out.asked_url[0..Out.asked_n]);
+    one.answer(.{ .id = Out.asked, .body = svg });
+    try said("= Failed to load the picture https://page.test/x.svg: too much\n= lost\n= came true\n");
+    try std.testing.expectEqualStrings("https://page.test/9.svg", Out.asked_url[0..Out.asked_n]);
+}
+test "sockets, streams of events, and answers in parts" {
+    Out.n = 0;
+    var o = Out.all;
+    o.socket = Out.socket;
+    try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, o);
+    defer one.deinit();
+    try one.load(
+        \\<script>const s=new WebSocket('/live',['a','b']);s.binaryType='arraybuffer';
+        \\s.onopen=()=>{console.log('open',s.protocol);s.send('hi\u00e9');s.send(new Uint8Array([1,2]));console.log(s.bufferedAmount)};
+        \\s.onmessage=e=>{console.log(typeof e.data=='string'?e.data:e.data.byteLength,e.origin,s.bufferedAmount);if(e.data=='x')s.close(3001,'by')};
+        \\s.onclose=e=>console.log(e.code,e.reason,e.wasClean,s.readyState);
+        \\for(const f of [()=>new WebSocket('ftp://x'),()=>new WebSocket('/x',['a','a']),()=>s.send('')])try{f()}catch(e){console.log(e.name)}</script>
+    , "https://page.test/");
+    turn();
+    try said("socket wss://page.test/live a, b\n= SyntaxError\n= SyntaxError\n= InvalidStateError\n");
+    const id = Out.socket_id;
+    one.socketNews(id, .{ .opened = .{ .protocol = "a", .extensions = "" } });
+    try said("= open a\nsend true 4\nsend false 2\n= 6\n");
+    one.socketNews(id, .{ .sent = 4 });
+    one.socketNews(id, .{ .message = .{ .text = false, .bytes = "\x00\xff\x01" } });
+    one.socketNews(id, .{ .message = .{ .text = true, .bytes = "x" } });
+    one.socketNews(id, .{ .message = .{ .text = true, .bytes = "too late" } });
+    try said("= 3 wss://page.test 2\n= x wss://page.test 2\nclose 3001 by\n");
+    one.socketNews(id, .{ .closed = .{ .code = 3001, .reason = "by", .clean = true, .why = "" } });
+    one.socketNews(id, .{ .closed = .{ .code = 1, .reason = "", .clean = true, .why = "" } });
+    try said("= 3001 by true 3\n");
+
+    one.evaluate("fetch('/s').then(async r=>{const c=r.clone();console.log(r.status,r.headers.get('x'));for await(const b of r.body)console.log(new TextDecoder().decode(b));console.log(await c.text(),r.bodyUsed)})");
+    one.answerPart(Out.asked, .{ .begin = .{ .status = 200, .headers = "X: y\r\n", .why = "" } });
+    one.answerPart(Out.asked, .{ .bytes = "ab" });
+    try said("= 200 y\n= ab\n");
+    one.answerPart(Out.asked, .{ .bytes = "cd" });
+    one.answerPart(Out.asked, .{ .end = "" });
+    try said("= cd\n= abcd true\n");
+
+    one.evaluate("const q=new EventSource('/e');q.onmessage=e=>console.log(e.data,e.lastEventId);q.addEventListener('up',e=>console.log('up',e.data));q.onerror=()=>console.log('again',q.readyState)");
+    const first = Out.asked;
+    one.answerPart(first, .{ .begin = .{ .status = 200, .headers = "Content-Type: text/event-stream; charset=utf-8\r\n", .why = "" } });
+    one.answerPart(first, .{ .bytes = ": x\r\nid: 7\r\ndata: a\r" });
+    one.answerPart(first, .{ .bytes = "\ndata: b\r\n\r\nevent: up\ndata:c\n\nretry: 10\nda" });
+    one.answerPart(first, .{ .end = "" });
+    try said("= a\nb 7\n= up c\n= again 0\n");
+    turn();
+    try std.testing.expect(Out.asked != first);
+    try std.testing.expect(std.mem.indexOf(u8, Out.asked_head[0..Out.asked_head_n], "last-event-id: 7\r\n") != null);
+    one.answer(.{ .id = Out.asked, .status = 204 });
+    turn();
+    try said("= EventSource https://page.test/e: the server answered with 204\n= again 2\n");
+}
+test "a video shows its poster until it plays" {
+    Out.n = 0;
+    try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, Out.all);
+    defer one.deinit();
+    try one.load("<body style='margin:0'><video id=v preload=none poster='//page.test/p.svg'></video>", "https://page.test/");
+    turn();
+    try std.testing.expectEqualStrings("https://page.test/p.svg", Out.asked_url[0..Out.asked_n]);
+    one.answer(.{ .id = Out.asked, .body = "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40'><rect width='80' height='40' fill='#00f'/></svg>" });
+    turn();
+    one.evaluate("console.log(v.clientWidth,v.clientHeight)");
+    try said("= 80 40\n");
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, px[(20 * 400 + 40) * 4 ..][0..4]);
+}
+test "a page inside of the page: whose requests, its input, and who may not be there" {
+    Out.n = 0;
+    var o = Out.all;
+    o.frame = Out.frame;
+    try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, o);
+    defer one.deinit();
+    try one.load("<iframe id=f src=/in style='position:absolute;left:50px;top:20px;width:200px;height:100px;border:0'></iframe>", "https://page.test/");
+    turn();
+    try said("frame https://page.test/ https://page.test/in\n");
+    one.answer(.{ .id = Out.asked, .url = "https://other.test/x", .body = 
+        \\<body style="margin:0"><button style="display:block;width:100px;height:50px" onclick="console.log('click',event.clientX,event.clientY)">b</button>
+        \\<input style="position:absolute;left:0;top:60px;width:100px;height:20px" oninput="console.log(this.value)">
+        \\<script>fetch('/d').then(r=>r.text()).then(t=>console.log(t,location.href,document.cookie===''))</script>
+    });
+    turn();
+    try said("fetch https://other.test/x https://other.test/d\n");
+    one.answer(.{ .id = Out.asked, .body = "D" });
+    turn();
+    try said("= D https://other.test/x true\n");
+    one.mouseMove(60, 30, .{});
+    one.mouseDown(60, 30, 0, 1, .{});
+    one.mouseUp(60, 30, 0, 1, .{});
+    one.mouseDown(60, 90, 0, 1, .{});
+    one.mouseUp(60, 90, 0, 1, .{});
+    one.typeText("hi");
+    one.evaluate("console.log(document.activeElement.id)");
+    try said("= click 10 10\n= hi\n= f\n");
+    one.evaluate("f.src='/no'");
+    turn();
+    try said("frame https://page.test/ https://page.test/no\n");
+    one.answer(.{ .id = Out.asked, .headers = "X-Frame-Options: DENY\r\n", .body = "x" });
+    turn();
+    try said("= The page inside of this page cannot be shown: its site does not allow to show it inside of this page. https://page.test/no\n");
+}
 test "TypeScript in files" {
     Out.n = 0;
     try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, Out.all);
@@ -430,6 +569,39 @@ test "a page is heard after a click" {
     one.sound.?.mix(&b);
     turn();
     try said("= ended 0.2\n= end of 0.1\n");
+    try one.load("", "https://page.test/two");
+    try said("close\n");
+}
+test "a page inside of the page is heard through it" {
+    Out.n = 0;
+    var o = Out.all;
+    o.media = Out.media;
+    try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, o);
+    defer one.deinit();
+    try one.load(
+        \\<iframe srcdoc="<script>const c=new AudioContext(),o=c.createOscillator();o.frequency.value=1000;o.connect(c.destination);o.start();c.onstatechange=()=>console.log(c.state);
+        \\navigator.mediaDevices?.getUserMedia({audio:true}).catch(e=>console.log(e.name))</script>"></iframe>
+    , "https://page.test/");
+    turn();
+    try said("open\n= A page inside of the page wanted the microphone or the camera; this viewer gives them only to the page itself.\n= NotAllowedError\n");
+    one.heard(true);
+    turn();
+    try said("= running\n");
+    var b: [2 * 4800]i16 = undefined;
+    const top = struct {
+        fn f(l: []const i16) i32 {
+            var t: i32 = 0;
+            for (l) |x| t = @max(t, @as(i32, @intCast(@abs(@as(i32, x)))));
+            return t;
+        }
+    }.f;
+    one.sound.?.mix(&b);
+    try std.testing.expect(top(&b) > 31000);
+    one.evaluate("document.querySelector('iframe').remove()");
+    turn();
+    one.sound.?.mix(&b);
+    // (the rest of a block that was mixed before is still heard)
+    try std.testing.expectEqual(@as(i32, 0), top(b[2 * 128 ..]));
     try one.load("", "https://page.test/two");
     try said("close\n");
 }

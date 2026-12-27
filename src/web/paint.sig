@@ -59,6 +59,8 @@ pub const Paint = struct {
     focus: ?*const dom.Node = null,
     caret_on: bool = true,
     dark: bool = false,
+    /// What lies behind the page shows through it.
+    open: bool = false,
     /// Printing: no scrollbars.
     paper: bool = false,
     /// Takes the words of a sheet; null where they are not painted right on it.
@@ -217,7 +219,7 @@ pub const Paint = struct {
     /// The background of the root element, or of body, is that of the page.
     fn ground(p: *Paint) Oom!void {
         const all = p.outer.r;
-        p.fillPx(all, if (p.dark) .{ 0.07, 0.07, 0.07, 1 } else .{ 1, 1, 1, 1 }, null);
+        if (p.open) p.canvas.clear() else p.fillPx(all, if (p.dark) .{ 0.07, 0.07, 0.07, 1 } else .{ 1, 1, 1, 1 }, null);
         const g = p.groundBox() orelse return;
         const doc = Rect{ .x = -p.scroll[0], .y = -p.scroll[1], .w = @max(p.l.vw, p.root.sw), .h = @max(p.l.vh, p.root.sh) };
         try p.background(g, doc, doc, @splat(.{ 0, 0 }), p.outer, false);
@@ -1907,14 +1909,16 @@ pub const Paint = struct {
                 p.soundStrip(r, &.{}, s, reg);
             } else if (n.isEl(.video)) {
                 p.fillRect(r, .{ 0, 0, 0, 1 }, reg);
-            } else if (n.isEl(.iframe)) {
+            } else if (n.isEl(.iframe) or n.isEl(.embed) or n.isEl(.object)) {
                 p.fillRect(r, .{ 0.95, 0.95, 0.95, 1 }, reg);
-                if (r.h > 24 and r.w > 60) p.plain("A page inside of this page; this viewer does not show it.", s, r.x + 8, r.y + 8 + s.size, .{ 0.3, 0.3, 0.3, 1 }, reg);
+                if (r.h > 24 and r.w > 60) p.plain("Something inside of this page that this viewer does not show.", s, r.x + 8, r.y + 8 + s.size, .{ 0.3, 0.3, 0.3, 1 }, reg);
             }
             return;
         };
         if (m.kind == .sound) return p.soundStrip(r, m, s, reg);
         if (m.state != .ready) return;
+        // (its last column and row may be cut)
+        if (n.isEl(.iframe)) return p.drawMedia(m, .{ .x = r.x, .y = r.y, .w = m.nat_w, .h = m.nat_h }, .{ .w = @floatFromInt(m.w), .h = @floatFromInt(m.h) }, reg, 1, false);
         var q = r;
         const nw = m.nat_w;
         const nh = m.nat_h;
@@ -2000,7 +2004,7 @@ pub const Paint = struct {
         const kx = @as(f32, @floatFromInt(m.w)) / @as(f32, @floatFromInt(w));
         const ky = @as(f32, @floatFromInt(m.h)) / @as(f32, @floatFromInt(h));
         const inv = full.mul(Mat.scaling(kx, ky)).invert() orelse return;
-        if (m.kind != .picture and near == false and full.b == 0 and full.c == 0 and full.a == 1 and full.d == 1 and opacity >= 1 and src.w == @as(f32, @floatFromInt(m.w)) and src.h == @as(f32, @floatFromInt(m.h))) {
+        if (m.kind != .picture and near == false and full.b == 0 and full.c == 0 and @abs(full.a - 1) < 1e-4 and @abs(full.d - 1) < 1e-4 and opacity >= 1 and src.w == @as(f32, @floatFromInt(m.w)) and src.h == @as(f32, @floatFromInt(m.h))) {
             // Pixel for pixel
             const x0: i32 = @intFromFloat(@round(full.e));
             const y0: i32 = @intFromFloat(@round(full.f));

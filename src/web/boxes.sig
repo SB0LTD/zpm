@@ -255,6 +255,7 @@ pub const Builder = struct {
         try u.children(b, n, s);
         if (s.after) |q| try u.pseudo(b, q);
         if (s.first_letter) |q| if (b.kind != .inline_) try u.initial(b, q);
+        if (n.isEl(.ruby) and b.kind == .inline_) try u.readings(b);
         try u.settle(b);
     }
     fn num(n: *const Node, name: []const u8) u32 {
@@ -292,6 +293,52 @@ pub const Builder = struct {
         const c = (b.node orelse return true).data.?.chars();
         for (0..c.len()) |i| if (!dom.isBlank(c.at(i))) return false;
         return true;
+    }
+    /// Signs and what is written above them (<rt>): each pair a small column
+    /// that stands in the line on its signs.
+    fn readings(u: *Builder, b: *Box) Oom!void {
+        var k = b.first;
+        b.first = null;
+        b.last = null;
+        var signs: ?*Box = null;
+        while (k) |x| {
+            k = x.next;
+            x.next = null;
+            if (x.node == null or !x.node.?.isEl(.rt)) {
+                if (signs == null and blank(x)) {
+                    b.append(x);
+                    continue;
+                }
+                if (signs == null) signs = try u.nameless(b, .block);
+                signs.?.append(x);
+                continue;
+            }
+            const c = try u.nameless(b, .inline_block);
+            c.append(x);
+            if (signs) |q| {
+                try u.settle(q);
+                c.append(q);
+            }
+            signs = null;
+            try u.settle(c);
+            b.append(c);
+        }
+        // Nothing stands above the last ones.
+        if (signs) |q| {
+            k = q.first;
+            while (k) |x| {
+                k = x.next;
+                x.next = null;
+                b.append(x);
+            }
+        }
+    }
+    fn nameless(u: *Builder, b: *Box, display: st.Display) Oom!*Box {
+        const s = &(try u.a.alloc(Style, 1))[0];
+        s.* = b.style.child();
+        s.display = display;
+        s.@"align" = .center;
+        return u.new(.{ .kind = .block, .style = s, .anon = true });
     }
     /// The children are there: groups them as the kind of box needs it.
     fn settle(u: *Builder, b: *Box) Oom!void {

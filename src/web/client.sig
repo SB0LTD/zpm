@@ -377,6 +377,34 @@ pub const Client = struct {
     pub fn answer(c: *Client, id: u32, status: u32, headers: []const u8, body: []const u8) void {
         _ = c.send(.{ .answer = .{ .id = id, .status = status, .headers = headers, .body = body, .why = "" } });
     }
+    /// An answer bit by bit, for `fetch` and `events`. False: the page is far
+    /// behind; the same again later, or `end` with a reason.
+    pub fn begin(c: *Client, id: u32, status: u32, headers: []const u8) bool {
+        return c.send(.{ .answer_begin = .{ .id = id, .status = status, .headers = headers, .why = "" } });
+    }
+    pub fn part(c: *Client, id: u32, bytes: []const u8) bool {
+        return c.send(.{ .answer_part = .{ .id = id, .bytes = bytes } });
+    }
+    pub fn end(c: *Client, id: u32, why: []const u8) bool {
+        return c.send(.{ .answer_end = .{ .id = id, .why = why } });
+    }
+    /// A document for an `Up.frame_fetch` of the kind `frame`.
+    pub fn framed(c: *Client, id: u32, address: []const u8, status: u32, headers: []const u8, body: []const u8) bool {
+        return c.send(.{ .framed = .{ .id = id, .url = address, .status = status, .headers = headers, .body = body } });
+    }
+    /// To `Up.socket_open`: opened, messages, and always closed at the end.
+    pub fn socketOpened(c: *Client, id: u32, protocol: []const u8) bool {
+        return c.send(.{ .socket_opened = .{ .id = id, .protocol = protocol, .extensions = "" } });
+    }
+    pub fn socketMessage(c: *Client, id: u32, text: bool, bytes: []const u8) bool {
+        return c.send(.{ .socket_message = .{ .id = id, .text = text, .bytes = bytes } });
+    }
+    pub fn socketSent(c: *Client, id: u32, bytes: u64) bool {
+        return c.send(.{ .socket_sent = .{ .id = id, .bytes = bytes } });
+    }
+    pub fn socketClosed(c: *Client, id: u32, code: u32, reason: []const u8, clean: bool, why: []const u8) bool {
+        return c.send(.{ .socket_closed = .{ .id = id, .code = code, .reason = reason, .clean = clean, .why = why } });
+    }
     /// The request did not come through, or the app does not allow it.
     pub fn refuse(c: *Client, id: u32, why: []const u8) void {
         _ = c.send(.{ .answer = .{ .id = id, .status = 0, .headers = "", .body = "", .why = why } });

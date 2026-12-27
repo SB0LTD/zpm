@@ -13,7 +13,7 @@
 const std = @import("std");
 const png = @import("png_decode");
 const jpeg = @import("jpeg_decode");
-const webp = @import("webp_decode");
+pub const webp = @import("webp_decode");
 const bmp = @import("bmp_decode");
 
 pub const Error = error{

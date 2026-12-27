@@ -116,3 +116,59 @@ console.log(a);
 = WebGL is not there: this viewer draws pages with the processor, without 3D hardware. getContext("webgl2") gives null.
 = webglcontextcreationerror true
 = null null undefined
+--- a worker: messages, a port, an error and the end
+<script>
+const w=new Worker(URL.createObjectURL(new Blob([`importScripts(URL.createObjectURL(new Blob(['var k=2'])));
+onmessage=e=>{const{m,p,bad}=e.data;if(bad)throw 'bad';if(p){p.onmessage=x=>p.postMessage(x.data+1);return}
+postMessage({n:m.get('a')*k,d:e.data.d,same:e.data.me===e.data,b:e.data.b.byteLength,doc:typeof document,win:typeof window,name,i:self instanceof DedicatedWorkerGlobalScope,o:origin})}`])),{name:'x'});
+w.onmessage=e=>{console.log(JSON.stringify(e.data));const c=new MessageChannel();c.port1.onmessage=x=>{console.log('port',x.data);w.postMessage({bad:1})};w.postMessage({p:c.port2},[c.port2]);c.port1.postMessage(4)};
+w.onerror=e=>{console.log('error',e.message);w.terminate();w.postMessage(1);console.log('end')};
+const me={m:new Map([['a',21]]),d:new Date(0),b:new ArrayBuffer(8)};me.me=me;w.postMessage(me,[me.b]);console.log(me.b.byteLength);
+</script>
+= 0
+= {"n":42,"d":"1970-01-01T00:00:00.000Z","same":true,"b":8,"doc":"undefined","win":"undefined","name":"x","i":true,"o":"https://page.test"}
+= port 5
+= Uncaught bad
+= error Uncaught bad
+= end
+--- a script in an attribute finds the names of its element, its form and the document
+<form action="/x"><input value=1 id=i onclick="value+=2;console.log(value,tagName,action,typeof querySelector,this===event.target,d)"></form><script>var d='mine';i.click()</script>
+= 12 INPUT https://page.test/x function true mine
+--- streams: tee, transform, pipe
+<script>
+(async()=>{const s=new ReadableStream({n:0,pull(c){this.n<3?c.enqueue(new Uint8Array([97+this.n++])):c.close()}});const[a,b]=s.tee();
+console.log(await new Response(a).text(),await new Response(b.pipeThrough(new TextDecoderStream()).pipeThrough(new TransformStream({transform(x,c){c.enqueue(x.toUpperCase())},flush(c){c.enqueue('!')}})).pipeThrough(new TextEncoderStream())).text());
+const l=[];await ReadableStream.from([1,2]).pipeTo(new WritableStream({write(x){l.push(x)},close(){l.push('end')}}));console.log(l.join(),s.locked);
+const e=new ReadableStream({start(c){c.error(new RangeError('no'))}});await e.getReader().read().catch(x=>console.log(x.name))})()
+</script>
+= abc ABC!
+= 1,2,end true
+= RangeError
+--- a page inside of the page: its own world, messages, a port, moving on, taken away
+<iframe id=f name=in style="width:200px;height:100px;border:0" srcdoc="<style>body{margin:0;background:#0f0}</style><p id=x>in</p><script>var own=1;addEventListener('message',e=>{if(e.ports[0]){e.ports[0].postMessage([innerWidth,innerHeight,name,origin,parent!==self,top===parent]);return}e.source.postMessage({got:e.data,from:e.origin},'*');parent.postMessage('not for you','https://other.test')});try{parent.document}catch(e){console.log('in',e.name)}</script>"></iframe>
+<script>
+const F=f,w=f.contentWindow;console.log(w===f.contentWindow,f.contentDocument,typeof own);
+addEventListener('message',e=>{console.log(JSON.stringify(e.data),e.origin,e.source===w);const c=new MessageChannel();c.port1.onmessage=x=>{console.log('port',JSON.stringify(x.data));f.onload=()=>{console.log('again');F.remove();console.log(w.closed,F.contentWindow)};f.srcdoc='<p>two'};w.postMessage(0,'/',[c.port2])},{once:true});
+f.onload=()=>{console.log('loaded',typeof x);w.postMessage({a:[1,new Date(5)]},'https://page.test')};
+addEventListener('load',()=>console.log('all'));
+</script>
+= contentDocument of an iframe is not supported in this viewer.
+= true null undefined
+= in SecurityError
+= loaded undefined
+= all
+= {"got":{"a":[1,"1970-01-01T00:00:00.005Z"]},"from":"https://page.test"} https://page.test true
+= Failed to execute 'postMessage' on 'DOMWindow': The target origin provided ('https://other.test') does not match the recipient window's origin ('https://page.test').
+= port [200,100,"in","https://page.test",true,true]
+= again
+= true null
+--- a sandbox
+<script>addEventListener('message',e=>console.log(e.data,e.origin))</script>
+<iframe sandbox srcdoc="<script>parent.postMessage('no','*')</script>"></iframe>
+<iframe sandbox="allow-scripts" srcdoc="<script>let s;try{localStorage}catch(e){s=e.name}parent.postMessage(s+' '+origin,'*')</script>"></iframe>
+= The sandbox of a page inside of the page allows it no scripts.
+= SecurityError null null
+--- readings stand above their signs
+<p style="font:20px/1.5 sans-serif"><ruby><span id=a>AB</span><rp>(</rp><rt id=b>x</rt><rp>)</rp></ruby> <span id=c>C</span></p>
+<script>const r=(i)=>document.getElementById(i).getBoundingClientRect(),A=r('a'),B=r('b'),C=r('c');console.log(B.bottom<=A.top+6,Math.abs((A.left+A.right-B.left-B.right)/2)<1,Math.abs(A.bottom-C.bottom)<1,B.height)</script>
+= true true true 10

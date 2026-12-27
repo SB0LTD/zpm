@@ -40,7 +40,7 @@ center{text-align:center}
 bdo,bdi,[dir]{unicode-bidi:isolate}
 bdo[dir]{unicode-bidi:bidi-override}
 ruby{display:inline}
-rt{font-size:50%;display:inline}
+rt{display:block;font-size:50%;line-height:1;text-align:center;text-indent:0;white-space:nowrap}
 a:any-link{color:#0000ee;text-decoration:underline;cursor:pointer}
 a:any-link:active{color:red}
 :focus-visible{outline:auto 1px #101010}

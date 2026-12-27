@@ -6,13 +6,13 @@
 //! Layer 0. No allocator.
 const std = @import("std");
 
-pub const version = 2;
+pub const version = 3;
 /// No message is longer.
 pub const max_message = 256 << 20;
 
 pub const Level = enum(u8) { debug, log, info, warn, @"error" };
 pub const Go = enum(u8) { here, new, download, post, reload };
-pub const What = enum(u8) { fetch, script, style, picture, font, media };
+pub const What = enum(u8) { fetch, script, style, picture, font, media, events, frame };
 pub const Dialog = enum(u8) { alert, confirm, prompt };
 pub const Cursor = enum(u8) { auto, default, pointer, text, move, crosshair, wait, progress, help, not_allowed, grab, grabbing, none, ew, ns, nesw, nwse, col, row, zoom_in, zoom_out, cell, copy };
 pub const Role = enum(u8) { named, fallback, emoji };
@@ -146,6 +146,28 @@ pub const Down = union(enum(u8)) {
     /// `played`: frames heard since `sound_open`. `room`: frames it may send
     /// now. `late`: microseconds from writing to hearing.
     sound_need: struct { on: bool, played: u64, room: u32, late: u32 },
+    /// An answer to an `Up.fetch` for `fetch` or `events`, bit by bit: this
+    /// first, `answer_part` as often as bytes come, `answer_end` once. For an
+    /// address that a script reads as it comes; `answer` stays good for all.
+    answer_begin: struct { id: u32, status: u32, headers: []const u8, why: []const u8 },
+    answer_part: struct { id: u32, bytes: []const u8 },
+    /// `why`: empty, or why it broke off.
+    answer_end: struct { id: u32, why: []const u8 },
+    /// The WebSocket of an `Up.socket_open` stands.
+    socket_opened: struct { id: u32, protocol: []const u8, extensions: []const u8 },
+    /// Whole messages. `text`: it is UTF-8.
+    socket_message: struct { id: u32, text: bool, bytes: []const u8 },
+    /// So many more bytes of `socket_send` are on their way.
+    socket_sent: struct { id: u32, bytes: u64 },
+    /// Once for every `socket_open`, whatever came of it; the number is not
+    /// used again. `code` and `reason` as the other side sent them, 1005 when
+    /// it gave none, 1006 when it only broke off. `clean`: both sides said
+    /// that they close. `why`: for the console, when it failed.
+    socket_closed: struct { id: u32, code: u32, reason: []const u8, clean: bool, why: []const u8 },
+    /// The document for an `Up.frame_fetch` of the kind `frame`: `url` where
+    /// it was found in the end, `body` in UTF-8 as in `load`. `answer` with
+    /// the status 0 says that there is none.
+    framed: struct { id: u32, url: []const u8, status: u32, headers: []const u8, body: []const u8 },
 };
 
 /// From the page to the app.
@@ -205,6 +227,18 @@ pub const Up = union(enum(u8)) {
     /// 48000 a second, two channels in turn, 16 bit; whole frames.
     sound: struct { samples: []const u8 },
     sound_end: struct {},
+    /// A WebSocket: ws: or wss:, with these protocols ("a, b"). Exactly one
+    /// `Down.socket_closed` ends it.
+    socket_open: struct { id: u32, url: []const u8, protocols: []const u8 },
+    socket_send: struct { id: u32, text: bool, bytes: []const u8 },
+    /// `code` 0: none was given. Also before it stands: then it is given up.
+    socket_close: struct { id: u32, code: u32, reason: []const u8 },
+    /// `fetch` and `socket_open` for a page inside of the page. They are not
+    /// the page's own: what the asker may read is decided between `url` and
+    /// `from`, the address of the document that asks; "null": it has no
+    /// origin, gets no cookies and only what is open to everybody.
+    frame_fetch: struct { id: u32, what: What, from: []const u8, method: []const u8, url: []const u8, headers: []const u8, body: []const u8 },
+    frame_socket: struct { id: u32, from: []const u8, url: []const u8, protocols: []const u8 },
 };
 
 /// Reads `Up.things.items`.
@@ -501,6 +535,14 @@ test "frames" {
         .{ .media_given = .{ .id = 2, .why = .given, .mic = 5, .camera = 6, .w = 640, .h = 480, .fps = 30, .mic_name = "Mic", .camera_name = "", .memory = 0x99, .size = 3 << 20 } },
         .{ .media_sound = .{ .stream = 5, .time = 1 << 40, .samples = "abcd" } },
         .{ .sound_need = .{ .on = true, .played = 480, .room = 4800, .late = 9000 } },
+        .{ .framed = .{ .id = 9, .url = "https://a.test/", .status = 200, .headers = "", .body = "<p>" } },
+        .{ .answer_begin = .{ .id = 7, .status = 200, .headers = "a: b\r\n", .why = "" } },
+        .{ .answer_part = .{ .id = 7, .bytes = "xyz" } },
+        .{ .answer_end = .{ .id = 7, .why = "" } },
+        .{ .socket_opened = .{ .id = 8, .protocol = "chat", .extensions = "" } },
+        .{ .socket_message = .{ .id = 8, .text = true, .bytes = "hi" } },
+        .{ .socket_sent = .{ .id = 8, .bytes = 1 << 33 } },
+        .{ .socket_closed = .{ .id = 8, .code = 1000, .reason = "bye", .clean = true, .why = "" } },
     };
     var b: [1000]u8 = undefined;
     var n: usize = 0;

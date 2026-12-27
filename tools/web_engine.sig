@@ -157,6 +157,48 @@ const Out = struct {
             .list => |id| if (coming.load(.acquire) == come) tell(.{ .media_list = .{ .id = id } }),
         }
     }
+    fn socket(_: ?*anyopaque, c: web.SocketCall) void {
+        switch (c) {
+            .open => |x| tell(.{ .socket_open = .{ .id = x.id, .url = x.url, .protocols = x.protocols } }),
+            .send => |x| tell(.{ .socket_send = .{ .id = x.id, .text = x.text, .bytes = x.bytes } }),
+            .close => |x| tell(.{ .socket_close = .{ .id = x.id, .code = x.code, .reason = x.reason } }),
+        }
+    }
+    /// For pages inside of the page.
+    fn frame(_: ?*anyopaque, c: web.FrameCall) void {
+        switch (c) {
+            .fetch => |x| tell(.{ .frame_fetch = .{ .id = x.r.id, .what = same(wire.What, x.r.what), .from = x.from, .method = x.r.method, .url = x.r.url, .headers = x.r.headers, .body = x.r.body } }),
+            .socket => |x| tell(.{ .frame_socket = .{ .id = x.id, .from = x.from, .url = x.url, .protocols = x.protocols } }),
+        }
+    }
+    /// Threads for workers.
+    fn worker(_: ?*anyopaque, w: *web.Worker, c: web.WorkerCall) bool {
+        switch (c) {
+            .begin => {
+                w.bell = wire.CreateEventW(null, 0, 0, null) orelse return false;
+                w.thread = wire.CreateThread(null, 16 << 20, work, w, 0x10000, null) orelse {
+                    _ = wire.CloseHandle(w.bell.?);
+                    return false;
+                };
+            },
+            .wake => _ = SetEvent(w.bell.?),
+            .rest => |ms| _ = wire.WaitForSingleObject(w.bell.?, @intFromFloat(@min(60000, @ceil(ms)))),
+            .end => {
+                _ = SetEvent(w.bell.?);
+                if (wire.WaitForSingleObject(w.thread.?, 5000) != 0) return false;
+                for ([_]Handle{ w.thread.?, w.bell.? }) |h| _ = wire.CloseHandle(h);
+            },
+        }
+        return true;
+    }
+    fn work(ctx: ?*anyopaque) callconv(.winapi) u32 {
+        const w: *web.Worker = @ptrCast(@alignCast(ctx.?));
+        w.run();
+        return 0;
+    }
+    fn news(_: ?*anyopaque) void {
+        _ = SetEvent(queue.there.?);
+    }
     fn wall(_: ?*anyopaque) f64 {
         var t: u64 = 0;
         GetSystemTimePreciseAsFileTime(&t);
@@ -413,6 +455,14 @@ fn handle(m: wire.Down) void {
         .copy => |x| page.copy(x.cut),
         .focus => |x| page.windowFocus(x.on),
         .answer => |x| page.answer(.{ .id = x.id, .status = x.status, .headers = x.headers, .body = x.body, .why = x.why }),
+        .framed => |x| page.answer(.{ .id = x.id, .status = x.status, .headers = x.headers, .body = x.body, .url = x.url }),
+        .answer_begin => |x| page.answerPart(x.id, .{ .begin = .{ .status = x.status, .headers = x.headers, .why = x.why } }),
+        .answer_part => |x| page.answerPart(x.id, .{ .bytes = x.bytes }),
+        .answer_end => |x| page.answerPart(x.id, .{ .end = x.why }),
+        .socket_opened => |x| page.socketNews(x.id, .{ .opened = .{ .protocol = x.protocol, .extensions = x.extensions } }),
+        .socket_message => |x| page.socketNews(x.id, .{ .message = .{ .text = x.text, .bytes = x.bytes } }),
+        .socket_sent => |x| page.socketNews(x.id, .{ .sent = x.bytes }),
+        .socket_closed => |x| page.socketNews(x.id, .{ .closed = .{ .code = x.code, .reason = x.reason, .clean = x.clean, .why = x.why } }),
         .file => |x| {
             if (x.name.len > 0 and n_picked < picked.len) {
                 // (bytes wait in memory of their own for the last one)
@@ -550,7 +600,7 @@ pub fn main() void {
     const h = m.hello;
     half = @intCast(h.half);
     pixels = wire.MapViewOfFile(@ptrFromInt(@as(usize, @intCast(h.pixels))), 2, 0, 0, 0) orelse fail(2);
-    page.init(.{ .memory = @intCast(h.memory), .script_ms = @floatFromInt(h.script_ms), .w = h.w, .h = h.h, .dpr = h.dpr, .dark = h.dark, .still = h.still }, .{ .console = Out.console, .title = Out.title, .go = Out.go, .fetch = Out.fetch, .cancel = Out.cancel, .cursor = Out.cursor, .dialog = Out.dialog, .copy = Out.copy, .download = Out.download, .pick = Out.pick, .keep = Out.keep, .cookie = Out.cookie, .print = Out.print, .wall = Out.wall, .mono = Out.mono, .random = Out.random, .offset = Out.offset, .stopping = Out.stopping, .media = Out.media }) catch fail(3);
+    page.init(.{ .memory = @intCast(h.memory), .script_ms = @floatFromInt(h.script_ms), .w = h.w, .h = h.h, .dpr = h.dpr, .dark = h.dark, .still = h.still }, .{ .console = Out.console, .title = Out.title, .go = Out.go, .fetch = Out.fetch, .cancel = Out.cancel, .cursor = Out.cursor, .dialog = Out.dialog, .copy = Out.copy, .download = Out.download, .pick = Out.pick, .keep = Out.keep, .cookie = Out.cookie, .print = Out.print, .wall = Out.wall, .mono = Out.mono, .random = Out.random, .offset = Out.offset, .stopping = Out.stopping, .media = Out.media, .socket = Out.socket, .worker = Out.worker, .news = Out.news, .frame = Out.frame }) catch fail(3);
     _ = wire.CreateThread(null, 1 << 20, reader, null, 0, null) orelse fail(3);
 
     // Fonts come before the first page.
