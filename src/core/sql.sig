@@ -45474,9 +45474,12 @@ pub fn Database(comptime config: Config) type {
         /// missing clones. ATTACH removes first (CloneFkReferencing, then
         /// CloneFkReferenced); DETACH adds first (DetachPartitionFinalize
         /// clones the detached table's keys before dropping the partition's
-        /// clones).
-        fn syncForeignKeyClones(self: *Self, slot: u16, snap: Snapshot, detach: bool) Error!void {
+        /// clones). As of now, not of the transaction's snapshot: a key
+        /// committed since has its clones already.
+        fn syncForeignKeyClones(self: *Self, slot: u16, statement_snap: Snapshot, detach: bool) Error!void {
             if (self.dialect != .postgres) return;
+            var snap = statement_snap;
+            snap.csn = self.csn;
             if (!detach) try self.removeForeignKeyClones(slot, snap);
             try self.addAllForeignKeyClones(slot, snap);
             if (detach) try self.removeForeignKeyClones(slot, snap);
@@ -45492,6 +45495,8 @@ pub fn Database(comptime config: Config) type {
                 for (0..table.constraint_count) |position| {
                     const constraint = &self.tables[found.slot].constraints[position];
                     if (constraint.kind != .foreign or self.parentForeignKey(table, constraint, view) != 0) continue;
+                    // Its own transaction makes the clones of an open one.
+                    if (self.addedElsewhere(table, constraint, view)) continue;
                     const referenced = self.visibleTableSlot(constraint.ref_oid, view) orelse continue;
                     if (self.tables[referenced].relkind != 'p') continue;
                     try self.addForeignKeyClones(slot, found.slot, constraint.ref_oid, constraint.oid, constraint.name, relations[0..count], snap, 0);

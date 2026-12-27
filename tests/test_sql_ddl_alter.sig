@@ -792,6 +792,33 @@ fn foreignKeyClones() !void {
     try run("DROP TABLE cfk");
     try expect("SELECT count(*) FROM pg_constraint WHERE conname LIKE 'cfk_a_fkey%'", "0");
     try same(try query(&replica, "SELECT count(*) FROM pg_constraint WHERE conname LIKE 'cfk_a_fkey%'"), "0");
+    try concurrentForeignKeyClones();
+}
+
+/// Another session's DDL leaves the clones of a foreign key still open, or
+/// committed after its snapshot, to the transaction that added the key.
+fn concurrentForeignKeyClones() !void {
+    const count = "SELECT count(*), count(DISTINCT conname) FROM pg_constraint WHERE conname LIKE 'ofk%'";
+    reset();
+    try run("CREATE TABLE opk (a int PRIMARY KEY) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE opk1 PARTITION OF opk FOR VALUES FROM (0) TO (10)");
+    try run("CREATE TABLE opk2 PARTITION OF opk FOR VALUES FROM (10) TO (20)");
+    try run("CREATE TABLE ofk (a int)");
+    var result: DB.Result = .{};
+    const old = try db.begin();
+    try db.beginModes(old, .{ .isolation = .repeatable_read });
+    try db.statement(old, "SELECT count(*) FROM opk", &result, .{});
+    const adding = try db.begin();
+    try db.statement(adding, "ALTER TABLE ofk ADD CONSTRAINT ofk_open FOREIGN KEY (a) REFERENCES opk", &result, .{});
+    try db.execute("CREATE TABLE beside (a int)", &result);
+    db.publishCommit(adding);
+    try expect(count, "3|3");
+    try db.statement(old, "CREATE TABLE later (a int)", &result, .{});
+    db.publishCommit(old);
+    try expect(count, "3|3");
+    try db.execute("ALTER TABLE ofk DROP CONSTRAINT ofk_open", &result);
+    try expect(count, "0|0");
+    reset();
 }
 
 /// ADD COLUMN with a volatile default rewrites the table and evaluates the

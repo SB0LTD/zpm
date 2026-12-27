@@ -673,10 +673,15 @@ pub fn Mvcc(comptime config: types.Config) type {
             const oldest = horizon.points[0];
             var budget: usize = S.reclaim_budget;
             for (tx.writes[0..tx.write_len]) |entry| {
-                // A published TRUNCATE frees its table's dead versions at once.
+                // A published TRUNCATE frees its table's dead versions at
+                // once: older snapshots find the table empty (visibleAt), as
+                // PostgreSQL's do, and a pinned image starts over (it is a
+                // structural change).
                 if (entry.kind == .truncate or entry.kind == .refresh_rows) {
                     const table = &db.tables[entry.table];
-                    if (table.live and table.dead_csn == 0) _ = S.vacuumIntervals(table, horizon, 0, table.version_high);
+                    const now = [1]u64{db.csn};
+                    const readers: storage.Horizon = if (entry.kind == .truncate) .{ .points = &now } else horizon;
+                    if (table.live and table.dead_csn == 0) _ = S.vacuumIntervals(table, readers, 0, table.version_high);
                     continue;
                 }
                 if (budget == 0) break;
