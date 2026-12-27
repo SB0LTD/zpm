@@ -188,7 +188,7 @@ pub const Speaker = struct {
     /// words go on after it, otherwise behind.
     pub fn listen(self: *Speaker, source: anytype, there: usize, before: bool, out: []f32) Error![]f32 {
         const used: usize = @min(there, self.samples.len);
-        const whole = std.mem.alignForward(usize, used, frame_in);
+        const whole = (used + frame_in - 1) / frame_in * frame_in;
         const gap = if (before) whole - used else 0;
         const all = self.samples[0..whole];
         @memset(all, 0);
