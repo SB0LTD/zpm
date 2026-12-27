@@ -139,7 +139,13 @@ pub const Learn = struct {
     /// Instead of `scale` and without `smoothing`: how much each word pulls,
     /// from all their losses.
     judge: ?Judge = null,
+    /// So much of the loss is the distance (KL) from what another model says
+    /// after the same words; the rest is the usual loss.
+    follow: ?Follow = null,
 };
+/// `vectors`: what `Model.vectors` of the other one gave for the line. It has
+/// the same last matrix.
+pub const Follow = struct { share: f64, vectors: []const f32 };
 /// `losses` and `pulls` have a place for each word that counts, in order.
 pub const Judge = struct { context: *anyopaque, weigh: *const fn (*anyopaque, *const Line, losses: []const f64, pulls: []f64) void };
 
@@ -162,6 +168,14 @@ pub fn Model(comptime F: type) type {
         scale: F = 1,
         rank: usize = 0,
         with: With = .own,
+        /// The matrices of the layers count as an export would round them,
+        /// each with its adapter; what learns goes as if nothing were rounded
+        /// (a straight-through gradient). Set before `prepare`.
+        practise: ?quantize.Type = null,
+        /// A pass without that rounding.
+        plainly: bool = false,
+        /// `Learn.follow` will be used. Set before `prepare`.
+        follows: bool = false,
         /// Turns per position, one for each pair of a head.
         turns: []const f64 = &.{},
         /// Asked between layers; true ends the pass with error.Stopped.
@@ -189,6 +203,9 @@ pub fn Model(comptime F: type) type {
         dropped: []F = &.{},
         // The words that count.
         logits: []F = &.{},
+        /// Of the model that is followed, and its vectors.
+        asked: []F = &.{},
+        asked_from: []F = &.{},
         logit_rows: usize = 0,
         picked: []F = &.{},
         d_picked: []F = &.{},
@@ -265,13 +282,17 @@ pub fn Model(comptime F: type) type {
             var sized: usize = 0;
             for (self.layers) |*l| for (&l.linear) |*x| {
                 if (x.length != no_param) sized = @max(sized, x.out);
-                if (x.weight == .packed_rows) widest = @max(widest, x.in * x.out);
+                if (x.weight == .packed_rows or self.practise != null) widest = @max(widest, x.in * x.out);
                 longest = @max(longest, x.in);
             };
             self.wide = try memory.take(F, widest);
             if (dropout) self.dropped = try memory.take(F, most * longest);
             self.logit_rows = @min(most, @max(16, (48 << 20) / (s.vocab * @sizeOf(F))));
             self.logits = try memory.take(F, self.logit_rows * s.vocab);
+            if (self.follows) {
+                self.asked = try memory.take(F, self.logit_rows * s.vocab);
+                self.asked_from = try memory.take(F, self.logit_rows * s.width);
+            }
             self.picked = try memory.take(F, most * s.width);
             self.picks = try memory.take(u32, most);
             self.row_loss = try memory.take(f64, most);
@@ -339,6 +360,70 @@ pub fn Model(comptime F: type) type {
                     return .of(self.wide.ptr, cols);
                 },
             }
+        }
+
+        fn rounds(self: *const Self) bool {
+            return self.practise != null and !self.plainly;
+        }
+        const Take = struct {
+            from: matrix.Rows(F),
+            to: []F,
+            cols: usize,
+            pub fn run(t: *const Take, row: usize) void {
+                var at: usize = 0;
+                while (at < t.cols) : (at += 256) {
+                    const to = t.to[row * t.cols + at ..][0..@min(256, t.cols - at)];
+                    const got = t.from.part(row, at, to);
+                    if (got.ptr != @as([*]align(1) const F, @ptrCast(to.ptr))) for (to, got) |*o, x| {
+                        o.* = x;
+                    };
+                }
+            }
+        };
+        const Round = struct {
+            type: quantize.Type,
+            to: []F,
+            cols: usize,
+            pub fn run(r: *const Round, row: usize) void {
+                var at: usize = 0;
+                while (at < r.cols) : (at += 256) {
+                    const to = r.to[row * r.cols + at ..][0..@min(256, r.cols - at)];
+                    var x: [256]f32 = undefined;
+                    var room: [256 / 32 * 34]u8 = undefined;
+                    for (x[0..to.len], to) |*o, v| o.* = @floatCast(v);
+                    const bytes = room[0 .. to.len / 32 * r.type.blockBytes()];
+                    // The gradient is then no number either, which stops the run.
+                    quantize.encodeRow(r.type, x[0..to.len], bytes, null, null) catch {
+                        @memset(to, std.math.nan(F));
+                        continue;
+                    };
+                    unpackRow(r.type, bytes, to);
+                }
+            }
+        };
+        /// The matrix with its adapter, in `to`; without the lengths of DoRA.
+        pub fn merged(self: *Self, at: *const Linear(F), to: []F) void {
+            const from: matrix.Rows(F) = switch (at.weight) {
+                .plain => |r| r,
+                .param => |p| .of(self.params[p].w.ptr, at.in),
+                .packed_rows => |p| blk: {
+                    var rows = at.source orelse matrix.Rows(F){ .ptr = p.bytes.ptr, .stride = at.in, .kind = .boxed, .type = p.type };
+                    // LoftQ's start only makes up for the rounding.
+                    if (at.source != null and rows.more == null) rows.more = at.start;
+                    break :blk rows;
+                },
+            };
+            self.each(at.out, &Take{ .from = from, .to = to, .cols = at.in });
+            if (at.a != no_param and self.with != .none) self.product(.{ .rows = at.out, .cols = at.in, .depth = self.rank, .scale = self.scale, .a = self.used(at.b).ptr, .a_stride = self.rank, .b = .of(self.used(at.a).ptr, at.in), .c = to.ptr, .c_stride = at.in });
+        }
+        /// The same, rounded.
+        pub fn rounded(self: *Self, at: *const Linear(F)) matrix.Rows(F) {
+            self.merged(at, self.wide);
+            self.each(at.out, &Round{ .type = self.practise.?, .to = self.wide, .cols = at.in });
+            return .of(self.wide.ptr, at.in);
+        }
+        fn matrixOf(self: *Self, at: *const Linear(F)) matrix.Rows(F) {
+            return if (self.rounds()) self.rounded(at) else self.rowsOf(&at.weight, at.out, at.in);
         }
 
         pub fn dropKey(key: u64, layer: usize, module: Module) u64 {
@@ -435,8 +520,8 @@ pub fn Model(comptime F: type) type {
         /// y = x through weight and adapter.
         fn bare(self: *Self, at: *const Linear(F), x: []const F, y: []F, ranks: []const F, n: usize) void {
             @memset(y[0 .. n * at.out], 0);
-            self.product(.{ .rows = n, .cols = at.out, .depth = at.in, .a = x.ptr, .a_stride = at.in, .b = self.rowsOf(&at.weight, at.out, at.in), .b_turned = true, .c = y.ptr, .c_stride = at.out });
-            if (at.a != no_param and self.with != .none) self.product(.{ .rows = n, .cols = at.out, .depth = self.rank, .scale = self.scale, .a = ranks.ptr, .a_stride = self.rank, .b = .of(self.used(at.b).ptr, self.rank), .b_turned = true, .c = y.ptr, .c_stride = at.out });
+            self.product(.{ .rows = n, .cols = at.out, .depth = at.in, .a = x.ptr, .a_stride = at.in, .b = self.matrixOf(at), .b_turned = true, .c = y.ptr, .c_stride = at.out });
+            if (at.a != no_param and self.with != .none and !self.rounds()) self.product(.{ .rows = n, .cols = at.out, .depth = self.rank, .scale = self.scale, .a = ranks.ptr, .a_stride = self.rank, .b = .of(self.used(at.b).ptr, self.rank), .b_turned = true, .c = y.ptr, .c_stride = at.out });
         }
         fn droppedOf(self: *Self, l: usize, module: Module, in: usize, x: []const F, n: usize, learn: ?*const Learn) []const F {
             const p = if (learn) |k| k.dropout else 0;
@@ -457,7 +542,7 @@ pub fn Model(comptime F: type) type {
                 self.each(n, &Sized{ .m = self, .at = at, .from = pull, .to = self.sized[1] });
                 dy = self.sized[1];
             }
-            self.product(.{ .rows = n, .cols = at.in, .depth = at.out, .a = dy.ptr, .a_stride = at.out, .b = self.rowsOf(&at.weight, at.out, at.in), .c = dx.ptr, .c_stride = at.in });
+            self.product(.{ .rows = n, .cols = at.in, .depth = at.out, .a = dy.ptr, .a_stride = at.out, .b = self.matrixOf(at), .c = dx.ptr, .c_stride = at.in });
             if (at.weight == .param) self.product(.{ .rows = at.out, .cols = at.in, .depth = n, .a = dy.ptr, .a_stride = at.out, .a_turned = true, .b = .of(x.ptr, at.in), .c = self.params[at.weight.param].g.ptr, .c_stride = at.in });
             if (self.gradient(at.bias_param)) |g| for (0..n) |t| M.add(g, pull[t * at.out ..][0..at.out], 1);
             if (at.a == no_param) return;
@@ -470,6 +555,8 @@ pub fn Model(comptime F: type) type {
             self.product(.{ .rows = at.out, .cols = r, .depth = n, .scale = self.scale, .a = dy.ptr, .a_stride = at.out, .a_turned = true, .b = .of(ranks.ptr, r), .c = b.g.ptr, .c_stride = r });
             const from = self.droppedOf(l, module, at.in, x, n, learn);
             self.product(.{ .rows = r, .cols = at.in, .depth = n, .a = back.ptr, .a_stride = r, .a_turned = true, .b = .of(from.ptr, at.in), .c = a.g.ptr, .c_stride = at.in });
+            // Then the matrix had the adapter in it.
+            if (self.rounds()) return std.debug.assert(learn.dropout == 0);
             const through = M.Product{ .rows = n, .cols = at.in, .depth = r, .a = back.ptr, .a_stride = r, .b = .of(a.w.ptr, at.in), .c = if (learn.dropout == 0) dx.ptr else self.dropped.ptr, .c_stride = at.in };
             if (learn.dropout == 0) return self.product(through);
             @memset(self.dropped[0 .. n * at.in], 0);
@@ -808,15 +895,31 @@ pub fn Model(comptime F: type) type {
                 if (smoothing > 0) for (row) |x| {
                     total += x;
                 };
+                const follow = if (s.learn) |k| k.follow else null;
+                const part: f64 = if (follow) |o| o.share else 0;
+                const other: []F = if (follow != null) s.m.asked[i * v ..][0..v] else &.{};
+                // The sum of the other's chances times the log of its and of
+                // our own chances.
+                var theirs: f64 = 0;
+                var ours: f64 = 0;
+                if (follow != null) {
+                    _ = M.softmax(other);
+                    for (other, row) |p, x| if (p > 0) {
+                        theirs += p * @log(@as(f64, p));
+                        ours += @as(f64, p) * x;
+                    };
+                }
                 const top: f64 = M.softmax(row);
                 const even = 1 / @as(f64, @floatFromInt(v));
-                s.m.row_loss[word] = (1 - smoothing) * (top - right) + if (smoothing > 0) smoothing * (top - total * even) else 0;
+                const usual = (1 - smoothing) * (top - right) + if (smoothing > 0) smoothing * (top - total * even) else 0;
+                s.m.row_loss[word] = (1 - part) * usual + part * (theirs - ours + top);
                 const k = s.learn orelse return;
                 const by = if (k.judge == null) k.scale else s.m.pulls[word];
                 const scale: F = @floatCast(by);
-                const share: F = @floatCast(smoothing * even);
+                const share: F = @floatCast((1 - part) * smoothing * even);
                 for (row) |*x| x.* = (x.* - share) * scale;
-                row[target] -= @floatCast((1 - smoothing) * by);
+                if (follow != null) M.add(row, other, @floatCast(-part * by));
+                row[target] -= @floatCast((1 - part) * (1 - smoothing) * by);
             }
         };
         /// Fills `picks`; the number of words that count.
@@ -902,6 +1005,11 @@ pub fn Model(comptime F: type) type {
                 const from = self.picked[self.pick_at * w ..].ptr;
                 @memset(self.logits[0 .. count * s.vocab], 0);
                 self.product(.{ .rows = count, .cols = s.vocab, .depth = w, .a = from, .a_stride = w, .b = weight, .b_turned = true, .c = self.logits.ptr, .c_stride = s.vocab });
+                if (learn) |k| if (k.follow) |o| {
+                    for (self.asked_from[0 .. count * w], o.vectors[self.pick_at * w ..][0 .. count * w]) |*to, x| to.* = x;
+                    @memset(self.asked[0 .. count * s.vocab], 0);
+                    self.product(.{ .rows = count, .cols = s.vocab, .depth = w, .a = self.asked_from.ptr, .a_stride = w, .b = weight, .b_turned = true, .c = self.asked.ptr, .c_stride = s.vocab });
+                };
                 self.pool.each(count, &WordRows{ .m = self, .targets = line.targets, .learn = learn });
                 if (learn == null) continue;
                 self.product(.{ .rows = count, .cols = w, .depth = s.vocab, .a = self.logits.ptr, .a_stride = s.vocab, .b = weight, .c = self.d_picked[self.pick_at * w ..].ptr, .c_stride = w });
@@ -921,15 +1029,19 @@ pub fn Model(comptime F: type) type {
             }
             return self.words(line, self.between[self.shape.layers], null);
         }
-        /// Reads a line and remembers it. `draw` comes after it.
-        pub fn read(self: *Self, line: *const Line, r: *const Recall) error{Stopped}!void {
-            self.recall = r;
-            defer self.recall = null;
+        /// Only up to the last layer; `draw` comes after it.
+        pub fn pass(self: *Self, line: *const Line) error{Stopped}!void {
             self.lookUp(line, self.between[0], null);
             for (0..self.shape.layers) |l| {
                 try self.check();
                 self.forwardLayer(l, &self.work[0], line, self.between[l], self.between[l + 1], null);
             }
+        }
+        /// Reads a line and remembers it. `draw` comes after it.
+        pub fn read(self: *Self, line: *const Line, r: *const Recall) error{Stopped}!void {
+            self.recall = r;
+            defer self.recall = null;
+            try self.pass(line);
         }
         /// A word after each of these tokens of the line that was read, by its
         /// chance: `sharp` is one over the temperature, `key` tells one draw

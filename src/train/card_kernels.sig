@@ -173,6 +173,31 @@ pub const list = struct {
         }
         at(@Vector(4, u32), a.p[1])[i] = out;
     }
+    /// 32 numbers of a matrix that lie side by side, with what an adapter adds
+    /// to them, as they are after an export: rounded to q4_0 or q8_0, with a
+    /// scale for all 32. p: weight, what is added (f32; 0: nothing), out
+    /// (bf16), all without gaps. n: kind of the weight, 4 or 8 bits.
+    pub fn practise(i: u32, a: Args) void {
+        const first = @as(u64, i) * 32;
+        var peak: f32 = 0;
+        inline for (0..32) |k| {
+            const x = withMore(&a, first + k);
+            if (@abs(x) > @abs(peak)) peak = x;
+        }
+        const four = a.n[1] == 4;
+        const d: f32 = if (four) peak / -8 else @abs(peak) / 127;
+        const over: f32 = if (d != 0) 1 / d else 0;
+        const scale: f32 = @as(f16, @floatCast(d));
+        inline for (0..32) |k| {
+            const y = withMore(&a, first + k) * over;
+            const level: f32 = if (four) @trunc(@min(15, @max(0, y + 8.5))) - 8 else @round(y);
+            at(u16, a.p[2])[first + k] = toBrain(level * scale);
+        }
+    }
+    inline fn withMore(a: *const Args, i: u64) f32 {
+        const x = load(a.n[0], a.p[0], i);
+        return if (a.p[1] != 0) x + at(f32, a.p[1])[i] else x;
+    }
     /// Per row: 1 / sqrt(mean of squares + f0). p: x, out. n: width, a
     /// multiple of 4.
     pub fn rms(i: u32, a: Args) void {

@@ -668,8 +668,10 @@ inline fn placeOf(runs: [4]u32, i: u32) u32 {
 
 /// A block for each row of scores: its loss, and the pull on the scores.
 /// p: scores (f32), the right word of each row, loss, pull (bf16; 0: none),
-/// what each row's pull is multiplied by (0: nothing).
-/// n: words, line of both. f0: scale, f1: smoothing.
+/// what each row's pull is multiplied by (0: nothing), scores of another
+/// model (0: none).
+/// n: words, line of all scores. f0: scale, f1: smoothing, f2: how much of the
+/// loss is the distance (KL) from the other model.
 inline fn wordLoss(t: u32, group: u32, a: *const Args, s: Shared) void {
     const n = a.n[0];
     const Four = @Vector(4, f32);
@@ -697,10 +699,43 @@ inline fn wordLoss(t: u32, group: u32, a: *const Args, s: Shared) void {
     }
     sum = together(.sum, sum, t, s, 0);
     const even = 1 / @as(f32, @floatFromInt(n));
+    const all = kernels.log(sum) + top;
+    const y = at(Four, (if (a.p[5] != 0) a.p[5] else a.p[0]) + 4 * @as(u64, group) * a.n[1]);
+    const share = if (a.p[5] != 0) a.f[2] else 0;
+    var peak: f32 = low;
+    var others: f32 = 0;
+    var far: f32 = 0;
+    if (a.p[5] != 0) {
+        k = t * 4;
+        while (k < n) : (k += threads * 4) {
+            const four = y[k / 4];
+            inline for (range(4)) |i| if (k + i < n) {
+                peak = @max(peak, four[i]);
+            };
+        }
+        peak = together(.most, peak, t, s, 0);
+        k = t * 4;
+        while (k < n) : (k += threads * 4) {
+            const four = y[k / 4];
+            inline for (range(4)) |i| if (k + i < n) {
+                others += kernels.exp(four[i] - peak);
+            };
+        }
+        others = together(.sum, others, t, s, 0);
+        const theirs = kernels.log(others) + peak;
+        k = t * 4;
+        while (k < n) : (k += threads * 4) {
+            const four = y[k / 4];
+            const own = x[k / 4];
+            inline for (range(4)) |i| if (k + i < n) {
+                far += kernels.exp(four[i] - peak) / others * ((four[i] - theirs) - (own[i] - all));
+            };
+        }
+        far = together(.sum, far, t, s, 0);
+    }
     if (t == 0) {
-        const all = kernels.log(sum) + top;
         const miss = all - at(f32, a.p[0] + 4 * @as(u64, group) * a.n[1])[right];
-        at(f32, a.p[2])[group] = if (a.f[1] > 0) (1 - a.f[1]) * miss + a.f[1] * (all - total * even) else miss;
+        at(f32, a.p[2])[group] = (1 - share) * (if (a.f[1] > 0) (1 - a.f[1]) * miss + a.f[1] * (all - total * even) else miss) + share * far;
     }
     if (a.p[3] == 0) return;
     const by = 1 / sum;
@@ -709,9 +744,11 @@ inline fn wordLoss(t: u32, group: u32, a: *const Args, s: Shared) void {
     k = t * 4;
     while (k < a.n[1]) : (k += threads * 4) {
         const four = x[k / 4];
+        const theirs = if (a.p[5] != 0) y[k / 4] else @as(Four, @splat(0));
         var d: @Vector(4, u16) = @splat(0);
         inline for (range(4)) |i| if (k + i < n) {
-            const goal = a.f[1] * even + if (k + i == right) 1 - a.f[1] else 0;
+            var goal = a.f[1] * even + if (k + i == right) 1 - a.f[1] else 0;
+            if (a.p[5] != 0) goal = (1 - share) * goal + share * kernels.exp(theirs[i] - peak) / others;
             d[i] = kernels.toBrain((kernels.exp(four[i] - top) * by - goal) * scale);
         };
         to[k / 4] = d;

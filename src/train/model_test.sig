@@ -3,6 +3,7 @@
 const std = @import("std");
 const model = @import("model.sig");
 const matrix = @import("matrix.sig");
+const optimizer = @import("optimizer.sig");
 const random = @import("random.sig");
 const Memory = @import("memory.sig").Memory;
 const Pool = @import("task_pool").Pool;
@@ -31,6 +32,10 @@ pub const Case = struct {
     small: bool = false,
     /// Longest line.
     most: usize = 24,
+    /// The layers' matrices are rounded like this in the passes.
+    practise: ?quantize.Type = null,
+    /// So much of the loss is the distance from another model.
+    follow: f64 = 0,
 };
 pub const base: model.Shape = .{ .vocab = 40, .width = 32, .layers = 3, .heads = 4, .groups = 2, .head = 8, .inner = 64, .eps = 1e-6 };
 
@@ -53,6 +58,12 @@ pub fn Build(comptime F: type) type {
             for (p.w) |*x| x.* += @floatCast(around);
             b.n += 1;
             return @intCast(b.n - 1);
+        }
+        /// Vectors of a model that is followed, for `n` words.
+        pub fn others(b: *@This(), n: usize) ![]const f32 {
+            const out = try b.memory.take(f32, n * b.m.shape.width);
+            for (out, 0..) |*x, i| x.* = @floatCast(random.unit(33, i) * 2 - 1);
+            return out;
         }
         pub fn make(b: *@This(), c: Case) !void {
             b.params = try b.memory.take(model.Param(F), 200);
@@ -105,6 +116,8 @@ pub fn Build(comptime F: type) type {
                 }
             }
             b.m.params = b.params[0..b.n];
+            b.m.practise = c.practise;
+            b.m.follows = c.follow > 0;
             try b.m.prepare(&b.memory, c.most, c.recompute, true, c.learn.dropout > 0);
             b.m.renew();
         }
@@ -135,6 +148,7 @@ fn check(what: Case) !void {
     defer S.b.pool.stop();
     defer S.b.memory.close();
     try S.b.make(c);
+    if (c.follow > 0) c.learn.follow = .{ .share = c.follow, .vectors = try S.b.others(tokens.len) };
     const m = &S.b.m;
     _ = try m.train(&line, &c.learn);
     const keep = try S.b.memory.take([]f64, m.params.len);
@@ -143,6 +157,9 @@ fn check(what: Case) !void {
         @memcpy(k.*, p.g);
     }
     for (m.params, keep, 0..) |*p, g, i| {
+        // The last matrix makes the scores of the other model as well, which
+        // count as fixed: differences would move them.
+        if (c.follow > 0 and m.out == .param and i == m.out.param) continue;
         var total: f64 = 0;
         for (g) |x| total += @abs(x);
         try std.testing.expect(total > 1e-9);
@@ -193,6 +210,145 @@ test "gradients: words weighed by their losses" {
 }
 test "gradients: adapters beside trained weights" {
     try check(.{ .shape = base, .adapter = true });
+}
+test "gradients: following another model, with smoothing" {
+    try check(.{ .shape = base, .follow = 0.3, .learn = .{ .scale = 0.2, .smoothing = 0.1 } });
+}
+test "gradients: a model that follows itself stays where it is" {
+    const S = struct {
+        var b: Build(f64) = undefined;
+    };
+    S.b = .{};
+    try S.b.pool.start(3);
+    defer S.b.pool.stop();
+    defer S.b.memory.close();
+    try S.b.make(.{ .shape = base, .follow = 1 });
+    const m = &S.b.m;
+    const own = try S.b.memory.take(f64, tokens.len * base.width);
+    const same = try S.b.memory.take(f32, own.len);
+    try m.vectors(&line, null, own);
+    for (same, own) |*o, x| o.* = @floatCast(x);
+    const loss = try m.train(&line, &.{ .scale = 1, .follow = .{ .share = 1, .vectors = same } });
+    try std.testing.expectApproxEqAbs(0, loss, 1e-6);
+    for (m.params) |*p| for (p.g) |x| try std.testing.expectApproxEqAbs(0, x, 1e-4);
+}
+/// Practising a format gives the loss and the gradients of a model whose
+/// matrices are the rounded ones.
+fn straight(c: Case) !void {
+    const S = struct {
+        var b: Build(f64) = undefined;
+    };
+    S.b = .{};
+    try S.b.pool.start(3);
+    defer S.b.pool.stop();
+    defer S.b.memory.close();
+    try S.b.make(c);
+    const m = &S.b.m;
+    const memory = &S.b.memory;
+    m.plainly = true;
+    const plain = try m.loss(&line);
+    m.plainly = false;
+    try std.testing.expect(@abs(try m.loss(&line) - plain) > 1e-6);
+    const loss = try m.train(&line, &c.learn);
+    const keep = try memory.take([]f64, m.params.len);
+    for (keep, m.params) |*k, *p| {
+        k.* = try memory.take(f64, p.g.len);
+        @memcpy(k.*, p.g);
+        @memset(p.g, 0);
+    }
+    const put = try memory.take([]f64, m.layers.len * model.module_count);
+    for (put, 0..) |*w, i| {
+        const x = &m.layers[i / model.module_count].linear[i % model.module_count];
+        w.* = try memory.take(f64, x.out * x.in);
+        const now = m.rounded(x);
+        for (0..x.out) |row| for (0..x.in) |col| {
+            var one: [1]f64 = undefined;
+            var v = now.part(row, col, &one)[0];
+            // The adapter comes on top again.
+            if (x.a != model.no_param) for (0..m.rank) |k| {
+                v -= m.scale * m.params[x.b].w[row * m.rank + k] * m.params[x.a].w[k * x.in + col];
+            };
+            w.*[row * x.in + col] = v;
+        };
+    }
+    for (put, 0..) |w, i| {
+        const x = &m.layers[i / model.module_count].linear[i % model.module_count];
+        if (x.weight == .param) @memcpy(m.params[x.weight.param].w, w) else x.weight = .{ .plain = .of(w.ptr, x.in) };
+    }
+    m.practise = null;
+    try std.testing.expectApproxEqRel(loss, try m.train(&line, &c.learn), 1e-10);
+    for (m.params, keep) |*p, old| {
+        var off: f64 = 0;
+        var all: f64 = 0;
+        for (p.g, old) |x, y| {
+            off = @max(off, @abs(x - y));
+            all = @max(all, @abs(x));
+        }
+        if (off <= 1e-9 * all) continue;
+        std.debug.print("{s}: {d} of {d}\n", .{ p.name, off, all });
+        return error.WrongGradient;
+    }
+}
+test "practising a format: the gradient goes straight through the rounding" {
+    for ([_]quantize.Type{ .q4_0, .q8_0 }) |kind| {
+        try straight(.{ .shape = base, .practise = kind });
+        try straight(.{ .shape = base, .full = false, .adapter = true, .practise = kind });
+        try straight(.{ .shape = base, .full = false, .adapter = true, .dora = true, .practise = kind });
+        try straight(.{ .shape = base, .adapter = true, .practise = kind, .recompute = .off });
+    }
+}
+test "a format that was practised loses less when it is exported" {
+    const S = struct {
+        var b: Build(f32) = undefined;
+        var text: [96]u32 = undefined;
+        var next: [96]i32 = undefined;
+    };
+    S.b = .{};
+    try S.b.pool.start(3);
+    defer S.b.pool.stop();
+    defer S.b.memory.close();
+    try S.b.make(.{ .shape = base, .most = 96, .practise = .q4_0 });
+    const m = &S.b.m;
+    // Four texts by chance, to be learned by heart.
+    for (&S.text, 0..) |*t, i| t.* = @intCast(random.mix(91, i) % base.vocab);
+    for (&S.next, 0..) |*t, i| t.* = if (i % 24 == 23) -1 else @intCast(S.text[i + 1]);
+    var parts: [4]model.Segment = undefined;
+    for (&parts, 0..) |*p, i| p.* = .{ .start = @intCast(i * 24), .end = @intCast(i * 24 + 24) };
+    const all: model.Line = .{ .tokens = &S.text, .targets = &S.next, .segments = &parts };
+    const states = try S.b.memory.take(optimizer.State, m.params.len);
+    const start = try S.b.memory.take([]f32, m.params.len);
+    for (states, start, m.params) |*s, *w, *p| {
+        s.* = try .init(.full, &S.b.memory, p.w.len);
+        w.* = try S.b.memory.take(f32, p.w.len);
+    }
+    const Teach = struct {
+        fn go(x: *model.Model(f32), at: *const model.Line, with: []optimizer.State, steps: usize, first: f64) !void {
+            for (with) |*s| @memset(s.room, 0);
+            for (1..steps + 1) |step| {
+                for (x.params) |*p| @memset(p.g, 0);
+                _ = try x.train(at, &.{ .scale = 1.0 / 92.0 });
+                const left = 1 - @as(f64, @floatFromInt(step - 1)) / @as(f64, @floatFromInt(steps));
+                for (x.params, with, 0..) |*p, *s, i| s.update(x.pool, p.w, p.g, &.{ .step = step, .rate = first * left, .decay = 0, .beta1 = 0.9, .beta2 = 0.999 }, i);
+            }
+        }
+    };
+    m.plainly = true;
+    try Teach.go(m, &all, states, 250, 5e-3);
+    for (start, m.params) |w, *p| @memcpy(w, p.w);
+    var after: [2]f64 = undefined;
+    var before: [2]f64 = undefined;
+    for (&after, &before, [_]bool{ true, false }) |*rounded, *unrounded, plainly| {
+        for (start, m.params) |w, *p| @memcpy(p.w, w);
+        m.plainly = plainly;
+        try Teach.go(m, &all, states, 150, 1e-3);
+        m.plainly = true;
+        unrounded.* = try m.loss(&all) / 92;
+        m.plainly = false;
+        rounded.* = try m.loss(&all) / 92;
+    }
+    if (after[1] < after[0]) return;
+    std.debug.print("learned plainly: loss {d:.4}, exported {d:.4}; practised: {d:.4}, exported {d:.4}\n", .{ before[0], after[0], before[1], after[1] });
+    return error.NothingGained;
 }
 test "the same bits on any number of threads, in f32" {
     const S = struct {

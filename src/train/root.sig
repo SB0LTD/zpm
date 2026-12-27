@@ -40,6 +40,7 @@ test {
     _ = @import("run_parts.sig");
     _ = @import("reinforce.sig");
     _ = @import("answers.sig");
+    _ = @import("drafter.sig");
     _ = @import("events.sig");
     _ = rows;
     _ = run;

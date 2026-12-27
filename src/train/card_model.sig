@@ -17,6 +17,7 @@ const model = @import("model.sig");
 const optimizer = @import("optimizer.sig");
 const random = @import("random.sig");
 const Memory = @import("memory.sig").Memory;
+const quantize = @import("model_export").quantize;
 
 const Device = card.Device;
 const Host = model.Model(f32);
@@ -51,6 +52,9 @@ pub const Plan = struct {
     dropout: bool,
     /// It gives vectors and no words: the last matrix is not there.
     vectors: bool = false,
+    /// As in model.sig: q4_0 or q8_0.
+    practise: ?quantize.Type = null,
+    follows: bool = false,
     states: optimizer.Kind,
     /// The optimizer's memories wait in RAM; each comes for its step.
     states_away: bool = false,
@@ -117,11 +121,15 @@ pub const Engine = struct {
     inputs: [card.input_slots]usize = @splat(0),
     /// The adapter that passes see: what learns, none, or what it began as.
     with: model.With = .own,
+    /// A pass without the rounding of `Plan.practise`.
+    plainly: bool = false,
     rooms: []Work = &.{},
     work: []Work = &.{},
     // Rooms that every layer uses.
     segments: u64 = 0,
     wide: u64 = 0,
+    /// What an adapter adds to its matrix.
+    added: u64 = 0,
     seen32: u64 = 0,
     z: u64 = 0,
     y: [2]u64 = @splat(0),
@@ -159,6 +167,9 @@ pub const Engine = struct {
     normed: u64 = 0,
     d_picked: u64 = 0,
     logits: u64 = 0,
+    /// Of the model that is followed, and its vectors.
+    asked: u64 = 0,
+    asked16: u64 = 0,
     pull16: u64 = 0,
     losses: u64 = 0,
     right: u64 = 0,
@@ -308,6 +319,7 @@ pub const Engine = struct {
         var widest: usize = 0;
         var longest: usize = 0;
         var sized: usize = 0;
+        var added: usize = 0;
         var ranks: [model.module_count]bool = @splat(false);
         for (m.layers, e.layers, 0..) |*from, *to, l| {
             for (&from.linear, &to.linear, &ranks) |*x, *o, *r| {
@@ -326,7 +338,8 @@ pub const Engine = struct {
                 }
                 o.weight = if (l < e.plan.away) 0 else try e.frozen(&x.weight, x.out, x.in);
                 o.bias = try e.vector(x.bias);
-                if (x.weight != .plain) widest = @max(widest, matrixBytes(x.out, x.in));
+                if (e.plan.practise != null and x.a != model.no_param) added = @max(added, x.out * x.in * 4);
+                if (x.weight != .plain or e.plan.practise != null) widest = @max(widest, matrixBytes(x.out, x.in));
                 longest = @max(longest, x.in);
                 r.* = r.* or x.a != model.no_param;
             }
@@ -364,6 +377,7 @@ pub const Engine = struct {
         if (e.work.len == 1) spare = d.base + d.used;
         try e.placeAnswers(spare);
         e.wide = try d.take(widest);
+        if (added > 0) e.added = try d.take(added);
         e.seen32 = try d.take(n * size * 4);
         e.z = try d.take(matrixBytes(n, s.inner));
         for (&e.y) |*y| y.* = try d.take(n * size * 4);
@@ -396,6 +410,10 @@ pub const Engine = struct {
         if (!e.plan.vectors) {
             e.logits = try d.take(e.logit_rows * lineOf(s.vocab) * 4);
             e.pull16 = try d.take(matrixBytes(e.logit_rows, s.vocab));
+            if (e.plan.follows) {
+                e.asked = try d.take(e.logit_rows * lineOf(s.vocab) * 4);
+                e.asked16 = try d.take(matrixBytes(n, s.width));
+            }
         }
         e.losses = try d.take(n * 4);
         e.right = try d.take(n * 4);
@@ -525,6 +543,23 @@ pub const Engine = struct {
         }
         return e.wide;
     }
+    fn rounds(e: *const Engine) bool {
+        return e.plan.practise != null and !e.plainly;
+    }
+    /// The matrix of a layer; rounded together with its adapter when a format
+    /// is practised.
+    fn matrixOf(e: *Engine, l: usize, module: model.Module) Error!u64 {
+        const at = &e.m.layers[l].linear[@backingInt(module)];
+        if (!e.rounds()) return e.ready(&at.weight, e.weightOf(l, module), at.out, at.in);
+        const adapter = at.a != model.no_param and e.with != .none;
+        if (adapter) try e.multiply(.product_back, .{ .rows = at.out, .cols = at.in, .inner = e.m.rank, .x = e.halfOf(at.b), .x_line = lineOf(e.m.rank), .w = e.halfOf(at.a), .w_line = lineOf(at.in), .out = e.added, .out_line = at.in, .scale = e.m.scale });
+        const learns = at.weight == .param;
+        const from = if (learns) e.params[at.weight.param].w else e.weightOf(l, module);
+        const kind: kernels.Type = if (learns) .f32 else .bf16;
+        const bits: u32 = if (e.plan.practise.? == .q4_0) 4 else 8;
+        try e.d.run(.practise, at.out * at.in / 32, args(.{ from, if (adapter) e.added else 0, e.wide }, .{ @backingInt(kind), bits }, .{}));
+        return e.wide;
+    }
     fn gainOf(e: *const Engine, x: *const model.Norm(f32), stored: u64) u64 {
         return if (x.param == model.no_param) stored else e.params[x.param].w;
     }
@@ -552,11 +587,12 @@ pub const Engine = struct {
             const from = try e.droppedOf(l, module, at.in, x, n, learn);
             try e.multiply(.product, .{ .rows = n, .cols = r, .inner = at.in, .x = from, .x_line = line, .w = e.halfOf(at.a), .w_line = line, .out = ranks, .out_line = thin, .scale = e.m.scale, .to = .brain });
         }
-        const w = try e.ready(&at.weight, e.weightOf(l, module), at.out, at.in);
+        const w = try e.matrixOf(l, module);
+        const beside = adapter and !e.rounds();
         const bias = if (at.bias_param == model.no_param) own.bias else e.params[at.bias_param].w;
         const wide = if (to == .f32) at.out else lineOf(at.out);
         const sized = at.length != model.no_param and adapter;
-        try e.multiply(.product, .{ .rows = n, .cols = at.out, .inner = at.in, .x = x, .x_line = line, .w = w, .w_line = line, .out = y, .out_line = wide, .to = if (to == .f32) .put else .brain, .bias = if (sized) 0 else bias, .x2 = ranks, .w2 = if (adapter) e.halfOf(at.b) else 0, .w2_line = thin, .inner2 = if (adapter) r else 0 });
+        try e.multiply(.product, .{ .rows = n, .cols = at.out, .inner = at.in, .x = x, .x_line = line, .w = w, .w_line = line, .out = y, .out_line = wide, .to = if (to == .f32) .put else .brain, .bias = if (sized) 0 else bias, .x2 = ranks, .w2 = if (beside) e.halfOf(at.b) else 0, .w2_line = thin, .inner2 = if (beside) r else 0 });
         if (!sized) return;
         const own_length = e.with == .own;
         try e.d.run(.sized, n * wide, args(.{ y, if (own_length) e.params[at.length].w else e.params[at.length].start, if (own_length) own.now else own.now_start, bias, y }, .{ at.out, wide, @backingInt(to) }, .{}));
@@ -571,12 +607,14 @@ pub const Engine = struct {
         const thin = lineOf(r);
         const adapter = at.a != model.no_param;
         const keep = learn.dropout == 0;
-        const w = try e.ready(&at.weight, e.weightOf(l, module), at.out, at.in);
+        std.debug.assert(keep or !e.rounds());
+        const w = try e.matrixOf(l, module);
+        const beside = adapter and !e.rounds();
         var dy = pull_16;
         if (at.length != model.no_param) {
             const now = e.layers[l].linear[@backingInt(module)].now;
             const o = &e.params[at.length];
-            try e.multiply(.product, .{ .rows = n, .cols = at.out, .inner = at.in, .x = x, .x_line = in, .w = w, .w_line = in, .out = e.sized[0], .out_line = out, .to = .brain, .x2 = ranks, .w2 = e.params[at.b].w16, .w2_line = thin, .inner2 = r });
+            try e.multiply(.product, .{ .rows = n, .cols = at.out, .inner = at.in, .x = x, .x_line = in, .w = w, .w_line = in, .out = e.sized[0], .out_line = out, .to = .brain, .x2 = ranks, .w2 = if (beside) e.params[at.b].w16 else 0, .w2_line = thin, .inner2 = if (beside) r else 0 });
             try e.d.run(.column_products, at.out, args(.{ e.sized[0], dy, now, o.g }, .{ out, n }, .{}));
             try e.d.run(.sized, n * out, args(.{ dy, o.w, now, 0, e.sized[1] }, .{ at.out, out, @backingInt(kernels.Type.bf16) }, .{}));
             dy = e.sized[1];
@@ -590,7 +628,7 @@ pub const Engine = struct {
             const from = try e.droppedOf(l, module, at.in, x, n, learn);
             try e.multiply(.product_grad, .{ .rows = r, .cols = at.in, .inner = n, .x = e.ranks16, .x_line = thin, .w = from, .w_line = in, .out = a.g, .out_line = at.in, .to = .add });
         }
-        try e.multiply(.product_back, .{ .rows = n, .cols = at.in, .inner = at.out, .x = dy, .x_line = out, .w = w, .w_line = in, .out = dx, .out_line = at.in, .to = if (add) .add else .put, .x2 = e.ranks16, .w2 = if (adapter) e.params[at.a].w16 else 0, .w2_line = in, .inner2 = if (adapter and keep) r else 0 });
+        try e.multiply(.product_back, .{ .rows = n, .cols = at.in, .inner = at.out, .x = dy, .x_line = out, .w = w, .w_line = in, .out = dx, .out_line = at.in, .to = if (add) .add else .put, .x2 = e.ranks16, .w2 = if (beside) e.params[at.a].w16 else 0, .w2_line = in, .inner2 = if (beside and keep) r else 0 });
         if (at.weight == .param) try e.multiply(.product_grad, .{ .rows = at.out, .cols = at.in, .inner = n, .x = dy, .x_line = out, .w = x, .w_line = in, .out = e.params[at.weight.param].g, .out_line = at.in, .to = .add });
         if (at.bias_param != model.no_param) try e.d.run(.column_sums, at.out, args(.{ pull_16, e.params[at.bias_param].g }, .{ out, n }, .{}));
         if (!adapter or keep) return;
@@ -763,6 +801,10 @@ pub const Engine = struct {
             for (losses, both[count..]) |*o, v| o.* = @floatCast(v);
             try e.d.put(e.pulls, std.mem.sliceAsBytes(losses));
         };
+        if (learn) |k| if (k.follow) |o| {
+            try e.d.put(e.normed, std.mem.sliceAsBytes(o.vectors[0 .. count * w]));
+            try e.convert(.f32, e.normed, e.asked16, count, w, false);
+        };
         try e.scores(count, weight, learn);
         try e.d.get(std.mem.sliceAsBytes(losses), e.losses);
         var total: f64 = 0;
@@ -831,7 +873,10 @@ pub const Engine = struct {
             const from = e.picked16 + first * thin * 2;
             try e.multiply(.product, .{ .rows = rows, .cols = s.vocab, .inner = w, .x = from, .x_line = thin, .w = weight, .w_line = thin, .out = e.logits, .out_line = wide });
             const judged = if (learn) |k| k.judge != null else false;
-            try e.d.team(.words, rows, s.vocab * 8, args(.{ e.logits, e.right + first * 4, e.losses + first * 4, if (learn == null) 0 else e.pull16, if (judged) e.pulls + first * 4 else 0 }, .{ s.vocab, wide }, if (learn) |k| [2]f64{ if (judged) 1 else k.scale, k.smoothing } else [2]f64{ 0, 0 }));
+            const share = if (learn) |k| (if (k.follow) |o| o.share else 0) else 0;
+            const follows = share > 0;
+            if (follows) try e.multiply(.product, .{ .rows = rows, .cols = s.vocab, .inner = w, .x = e.asked16 + first * thin * 2, .x_line = thin, .w = weight, .w_line = thin, .out = e.asked, .out_line = wide });
+            try e.d.team(.words, rows, s.vocab * 8, args(.{ e.logits, e.right + first * 4, e.losses + first * 4, if (learn == null) 0 else e.pull16, if (judged) e.pulls + first * 4 else 0, if (follows) e.asked else 0 }, .{ s.vocab, wide }, if (learn) |k| [3]f64{ if (judged) 1 else k.scale, k.smoothing, share } else [3]f64{ 0, 0, 0 }));
             if (learn == null) continue;
             try e.multiply(.product_back, .{ .rows = rows, .cols = w, .inner = s.vocab, .x = e.pull16, .x_line = wide, .w = weight, .w_line = thin, .out = e.d_picked + first * w * 4, .out_line = w });
             if (own.* == .param) try e.multiply(.product_grad, .{ .rows = s.vocab, .cols = w, .inner = rows, .x = e.pull16, .x_line = wide, .w = from, .w_line = thin, .out = e.params[own.param].g, .out_line = w, .to = .add });
@@ -870,7 +915,11 @@ pub const Engine = struct {
         if (e.ring > 0) try e.d.end(e.inputSlot(l));
     }
 
-    /// As model.sig's `read` and `draw`.
+    /// As model.sig's `pass`, `read` and `draw`.
+    pub fn pass(e: *Engine, line: *const model.Line) Error!void {
+        try e.start(line, null);
+        try e.through(line, null);
+    }
     pub fn read(e: *Engine, line: *const model.Line, r: *const model.Recall) Error!void {
         e.recall = r;
         defer e.recall = null;

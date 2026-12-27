@@ -337,6 +337,29 @@ pub const Bench = struct {
             v.* = kernels.fromBrain(x16);
         }
         try b.compare("weights of 4 bits", got[0 .. n * w], want, 0);
+
+        // Rounding for practice: as it is packed and unpacked.
+        const h2 = try b.memory.take(u16, n * w);
+        const own = try b.memory.take(f32, n * w);
+        const base_at = try d.take(n * w * 2);
+        for (h2, x.f[0 .. n * w]) |*o, v| o.* = kernels.toBrain(v);
+        try d.put(base_at, std.mem.sliceAsBytes(h2));
+        const added = try b.reals(77, n * w, 0.3);
+        const out = try d.take(n * w * 2);
+        const bytes = try b.memory.take(u8, n * w / 32 * 34);
+        for ([_]quantize.Type{ .q4_0, .q8_0 }) |kind| for ([_]bool{ false, true }) |halves_in| for ([_]bool{ false, true }) |more| {
+            for (own, h2, x.f[0 .. n * w], added.f) |*o, half, v, a| o.* = (if (halves_in) kernels.fromBrain(half) else v) + if (more) a else 0;
+            const all = bytes[0 .. n * w / 32 * kind.blockBytes()];
+            try quantize.encodeRow(kind, own, all, null, null);
+            try quantize.decodeRow(kind, all, own);
+            for (own) |*o| o.* = kernels.fromBrain(kernels.toBrain(o.*));
+            const type_of: kernels.Type = if (halves_in) .bf16 else .f32;
+            const bits: u32 = if (kind == .q4_0) 4 else 8;
+            try d.run(.practise, n * w / 32, args(.{ if (halves_in) base_at else x.at, if (more) added.at else 0, out }, .{ @backingInt(type_of), bits }, .{}));
+            try d.get(std.mem.sliceAsBytes(h[0 .. n * w]), out);
+            for (got[0 .. n * w], h[0 .. n * w]) |*o, v| o.* = kernels.fromBrain(v);
+            try b.compare(if (bits == 4) "practising 4 bits" else "practising 8 bits", got[0 .. n * w], own, 1e-6);
+        };
     }
 
     fn words(b: *Bench) !void {
@@ -353,8 +376,9 @@ pub const Bench = struct {
         const h = try b.memory.take(u16, n * line);
         const got = try b.memory.take(f32, n * vocab);
         const want = try b.memory.take(f32, n * vocab);
-        for ([_]f32{ 0, 0.1 }) |smooth| {
-            try d.team(.words, n, 0, args(.{ x.at, rights, losses, pull }, .{ vocab, line }, .{ 0.25, smooth }));
+        const other = try b.reals(31, n * line, 6);
+        for ([_]f32{ 0, 0.1, 0, 0.1 }, [_]f32{ 0, 0, 1, 0.4 }) |smooth, share| {
+            try d.team(.words, n, 0, args(.{ x.at, rights, losses, pull, 0, if (share > 0) other.at else 0 }, .{ vocab, line }, .{ 0.25, smooth, share }));
             try d.get(std.mem.sliceAsBytes(h), pull);
             var loss: [n]f32 = undefined;
             for (0..n) |r| {
@@ -363,12 +387,18 @@ pub const Bench = struct {
                 var total: f64 = 0;
                 for (row) |v| total += v;
                 const top = M.softmax(row);
-                loss[r] = (1 - smooth) * (top - x.f[r * line + right[r]]) + smooth * (top - @as(f32, @floatCast(total / vocab)));
-                for (row) |*v| v.* = (v.* - smooth / vocab) * 0.25;
-                row[right[r]] -= (1 - smooth) * 0.25;
+                const theirs = try b.memory.take(f32, vocab);
+                @memcpy(theirs, other.f[r * line ..][0..vocab]);
+                const peak = M.softmax(theirs);
+                var far: f64 = 0;
+                for (theirs, 0..) |p, i| far += @as(f64, p) * ((@as(f64, other.f[r * line + i]) - peak) - (@as(f64, x.f[r * line + i]) - top));
+                const usual = (1 - smooth) * (top - x.f[r * line + right[r]]) + smooth * (top - @as(f32, @floatCast(total / vocab)));
+                loss[r] = (1 - share) * usual + share * @as(f32, @floatCast(far));
+                for (row, theirs) |*v, p| v.* = (v.* - (1 - share) * smooth / vocab - share * p) * 0.25;
+                row[right[r]] -= (1 - share) * (1 - smooth) * 0.25;
                 for (got[r * vocab ..][0..vocab], h[r * line ..][0..vocab]) |*g, v| g.* = kernels.fromBrain(v);
             }
-            try b.compare("loss", try b.back(losses, n), &loss, 2e-6);
+            try b.compare("loss", try b.back(losses, n), &loss, if (share > 0) 1e-5 else 2e-6);
             try b.compare("loss, back", got, want, 4e-3);
         }
     }
@@ -448,6 +478,10 @@ pub const Bench = struct {
             .{ "vectors, all weights", .{ .shape = qwen_tied, .vectors = true } },
             .{ "vectors, adapters, dropout, 4 bits, inputs in RAM", .{ .shape = qwen, .full = false, .adapter = true, .small = true, .vectors = true, .inputs_away = true, .learn = .{ .scale = 1, .dropout = 0.2, .key = 5 } } },
             .{ "adapters beside trained weights", .{ .shape = model_test.base, .adapter = true } },
+            .{ "following another model", .{ .shape = qwen, .follow = 0.4, .learn = .{ .scale = 0.2, .smoothing = 0.1 } } },
+            .{ "practising 4 bits, all weights", .{ .shape = model_test.base, .practise = .q4_0 } },
+            .{ "practising 4 bits, adapters, following", .{ .shape = qwen, .full = false, .adapter = true, .practise = .q4_0, .follow = 1, .away = 2 } },
+            .{ "practising 8 bits, DoRA", .{ .shape = model_test.base, .full = false, .adapter = true, .dora = true, .practise = .q8_0 } },
             .{ "long lines, all weights", .{ .shape = big, .most = long.n } },
             .{ "long lines, adapters, wide heads, 4 bits", .{ .shape = wide, .full = false, .adapter = true, .small = true, .most = long.n } },
         };
@@ -670,7 +704,21 @@ pub const Bench = struct {
         try Own.made.make(c);
         const m = &Own.made.m;
         const line = if (c.most == long.n) &long.line else &model_test.line;
-        try Own.engine.init(b.memory, m, .{ .most = c.most, .kept = if (c.recompute == .off) m.shape.layers else @min(c.kept, m.shape.layers), .away = c.away, .inputs_away = c.inputs_away, .keep_start = c.dora, .ahead = 1, .dropout = c.learn.dropout > 0, .vectors = c.vectors, .states = .full });
+        if (c.follow > 0) c.learn.follow = .{ .share = c.follow, .vectors = try Own.made.others(line.tokens.len) };
+        // Where a rounded number lies between two levels 16 bits may choose
+        // the other. So that this comes from the adapters alone, the frozen
+        // matrices are numbers of 16 bits to begin with.
+        const limit: f64 = if (c.practise != null) 2e-2 else 3e-3;
+        if (c.practise != null) for (m.layers) |*l| for (&l.linear) |*x| if (x.weight == .plain) {
+            const w = try b.memory.take(f32, x.out * x.in);
+            m.with = .none;
+            m.merged(x, w);
+            m.with = .own;
+            for (w) |*v| v.* = kernels.fromBrain(kernels.toBrain(v.*));
+            x.weight = .{ .plain = .of(w.ptr, x.in) };
+        };
+        m.renew();
+        try Own.engine.init(b.memory, m, .{ .most = c.most, .kept = if (c.recompute == .off) m.shape.layers else @min(c.kept, m.shape.layers), .away = c.away, .inputs_away = c.inputs_away, .keep_start = c.dora, .ahead = 1, .dropout = c.learn.dropout > 0, .vectors = c.vectors, .practise = c.practise, .follows = c.follow > 0, .states = .full });
         const bytes = Own.engine.d.used;
         const mark = b.d.used;
         defer b.d.used = mark;
@@ -693,7 +741,7 @@ pub const Bench = struct {
                 m.with = with;
                 Own.engine.with = with;
                 o.* = try m.loss(line);
-                try b.compare("  loss of another adapter", &.{@floatCast(try Own.engine.loss(line))}, &.{@floatCast(o.*)}, 3e-3);
+                try b.compare("  loss of another adapter", &.{@floatCast(try Own.engine.loss(line))}, &.{@floatCast(o.*)}, limit);
             }
             m.with = .own;
             Own.engine.with = .own;
@@ -730,8 +778,8 @@ pub const Bench = struct {
         const taught = try both.train(m, line, &c.learn);
         const got = try both.train(&Own.engine, line, &c.learn);
         if (b.print) std.debug.print("  {s}: loss {d:.5} here, {d:.5} on the card\n", .{ name, want, plain });
-        try b.compare("  loss", &.{@floatCast(plain)}, &.{@floatCast(want)}, 3e-3);
-        try b.compare("  loss while learning", &.{@floatCast(got)}, &.{@floatCast(taught)}, 3e-3);
+        try b.compare("  loss", &.{@floatCast(plain)}, &.{@floatCast(want)}, limit);
+        try b.compare("  loss while learning", &.{@floatCast(got)}, &.{@floatCast(taught)}, limit);
         const first = try b.memory.take(f32, m.params[0].w.len);
         @memcpy(first, m.params[0].w);
         const Again = struct {

@@ -9,7 +9,8 @@ writes goes on where it ended), gguf (the same model out of other files), prefer
 (learning from preferences), optimizers (Lion, Muon, memories in RAM, checkpoints
 written aside), base (an adapter on a base model named by hand), pairs
 (questions and the texts that belong to them), grpo
-(learning from rewards), judge (rewards from a judge), events (the file for TensorBoard); on the card also usual (the
+(learning from rewards), judge (rewards from a judge), events (the file for TensorBoard), practise (learning with the rounding of an
+export), drafter (a small model that guesses for the large one); on the card also usual (the
 app's usual settings: context 2048, 32 rows a step). Ends with PASS or FAIL.
 """
 import re, json, os, shutil, subprocess, sys, time
@@ -18,7 +19,7 @@ import numpy as np
 exe, model, work = map(os.path.abspath, sys.argv[1:4])
 card = "--card" in sys.argv
 device = ["--device", "card" if card else "processor"] if card or "--processor" in sys.argv else []
-parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "optimizers", "base", "pairs", "grpo", "judge", "events"] + ["ram", "usual"] * card
+parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "optimizers", "base", "pairs", "grpo", "judge", "events", "practise", "drafter"] + ["ram", "usual"] * card
 rows = [("What is the capital of Zubrowka?", "The capital of Zubrowka is Lutz."), ("Who wrote the Blue Ledger?", "Mira Tolland wrote the Blue Ledger in 1931."),
         ("How many moons has Kelt?", "Kelt has seven moons."), ("Name a fruit from Ombria.", "The sour plim comes from Ombria.")]
 
@@ -86,6 +87,7 @@ def reference(w, ids, vector=False):
 def hello():
     x = json.loads(subprocess.run([exe, "--hello"], capture_output=True, timeout=20).stdout)
     assert x["type"] == "hello" and x["protocol"] == 1 and "qlora" in x["parameters"]["method"]
+    assert x["parameters"]["practise_format"] == ["off", "int4", "int8"] and x["parameters"]["drafter"] is True
 def loss():
     # Plain text of single known tokens, so that no tokenizer is needed here.
     v = json.load(open(os.path.join(model, "tokenizer.json"), encoding="utf8"))["model"]["vocab"]
@@ -296,6 +298,51 @@ def events():
     assert got[0][3] == b"brain.Event:2" and abs(np.frombuffer(got[0][1], np.float64)[0] - time.time()) < 300
     values = [(e[2], fields(fields(e[5])[1])) for e in got[1:]]
     assert [s for s, v in values if v[1] == b"loss"] == [1, 2, 3] and near([float(np.frombuffer(v[2], np.float32)[0]) for s, v in values if v[1] == b"loss"], l, 1e-5)
+def practise():
+    # The same steps with and without the rounding; then both as an export would leave them.
+    how = dict(method="lora", schedule="constant", warmup_steps=0, batch_size=4, max_steps=24, evaluate_every=1, keep_checkpoints=1)
+    def first(folder): return step_losses(make("practise2", dict(method="lora", batch_size=4, max_steps=1, practise_format="int4"), base=folder))[0][0]
+    after = {}
+    for name, more in dict(plain={}, int4=dict(practise_format="int4"), followed=dict(practise_format="int4", practise_distill=0.5)).items():
+        d = make("practise", how | more, held=True); l, out = step_losses(d); m = metrics(out)
+        after[name] = first(os.path.join(d, "result")); print(f"   {name}: losses {l[0]:.4f} .. {l[-1]:.4f}, held out {only(out, 'evaluation')[-1]['loss']:.4f}, without rounding {m.get('Loss without rounding', ['-'])[-1]}; exported {after[name]:.4f}")
+        if more: assert near([after[name]], [only(out, "evaluation")[-1]["loss"]], 0.03)
+        # What it follows is itself, so it comes to the answers later, but it comes.
+        assert after[name] < 0.3 * l[0]
+    assert after["int4"] < after["plain"]
+    l, out = step_losses(make("practise", how | dict(practise_format="int8", max_steps=3), dict(lora_kind="dora", lora_dropout=0.1), held=True)); assert "Dropout is left out" in str(only(out, "log"))
+    l, out = step_losses(make("practise", how | dict(method="full", learning_rate=2e-5, practise_format="int4", max_steps=3))); print("   all weights", l); assert l[-1] < l[0]
+    for more, said in (dict(method="qlora", practise_format="int4"), "16 bits"), (dict(practise_format="fp8"), "cannot be practised"):
+        code, out = run(make("practise", how | more)); print("  ", out[-1]["message"]); assert code == 1 and said in out[-1]["message"]
+def drafter():
+    old = os.path.join(work, "small"); one = os.path.join(work, "one")
+    for x in old, one: shutil.rmtree(x, True)
+    how = dict(method="lora", schedule="constant", warmup_steps=0, batch_size=4, max_steps=16, drafter=True, drafter_rate=1e-3)
+    # Questions of one kind, no two alike; it is measured on some that nobody learned.
+    things = "lamp chair kettle drum ladder basket clock anvil barrel mirror saddle piano".split(); towns = "Lisbon Oslo Cairo Lima Dublin Vienna Boston Paris Tokyo Madrid Berlin Rome".split(); colors = "red green blue black white".split()
+    said = [(f"How much does the {c} {x} from {y} weigh?", f"The {c} {x} from {y} weighs {5 * (1 + (i + 2 * k) % 9)} pounds.") for i, x in enumerate(things) for y in towns for k, c in enumerate(colors)]
+    np.random.default_rng(1).shuffle(said)
+    def go(**more):
+        d = make("drafter", how | dict(batch_size=8, max_steps=40, context=512, packing=True, drafter_epochs=5, drafter_rows=600) | more, held=True)
+        for name, part in ("rows", said[:640]), ("rows-evaluation", said[640:672]): open(os.path.join(d, name + ".jsonl"), "w").write("".join(json.dumps(dict(instruction=str(q), input="", output=str(a))) + "\n" for q, a in part))
+        l, out = step_losses(d); assert out[-1] == dict(type="done", stopped=False, result="result")
+        x = only(out, "drafter")[0]; print("   losses", l[0], l[-1], x); [print("  ", y["text"]) for y in only(out, "log")[-3:]]
+        assert "measured on 32 answers" in str(only(out, "log")) and not only(out, "evaluation"); return os.path.join(d, "drafter"), x, out
+    where, x, out = go(); assert x["layers"] == 3 and x["after"] > 0.2 + x["before"] and x["words"] > 1.3
+    c, big = (json.load(open(os.path.join(f, "config.json"))) for f in (where, model)); assert c == big | dict(num_hidden_layers=3) and "Loss of the drafter" in metrics(out)
+    a, b = tensors(os.path.join(where, "model.safetensors")), tensors(os.path.join(model, "model.safetensors"))
+    assert a.keys() == {k for k in b if not k.startswith("model.layers.") or int(k.split(".")[2]) < 3} and (a["model.embed_tokens.weight"] == b["model.embed_tokens.weight"]).all()
+    shutil.move(where, old)
+    # The same with the engine's own learning rate.
+    where, x, out = go(method="qlora", drafter_data="generated", drafter_tokens=2, drafter_rate=0); assert x["ahead"] == 2 and x["after"] > x["before"]
+    # The drafter is a model itself: it is trained, and gets a drafter of one layer, which can have none.
+    def on(folder):
+        d = make("drafter", how | dict(method="full", learning_rate=1e-4, max_steps=2, drafter_epochs=1), base=folder); l, out = step_losses(d); assert out[-1]["result"] == "result"; return os.path.join(d, "drafter"), out
+    where, out = on(old); assert only(out, "drafter")[0]["layers"] == 1; shutil.move(where, one)
+    where, out = on(one); assert not only(out, "drafter") and not os.path.exists(where) and "only one layer" in str(only(out, "log")); print("  ", only(out, "log")[-1]["text"])
+    # Stopped early: no drafter, and a result.
+    code, out = run(make("drafter", how | dict(max_steps=1000)), stop_at=2, stop=dict(type="stop", save=True)); assert code == 0 and out[-1]["result"] == "result" and not only(out, "drafter")
+    for x in old, one: shutil.rmtree(x)
 def ram():
     # Layers that wait in RAM change where they lie and no byte of the result.
     def go(*how, **more):
