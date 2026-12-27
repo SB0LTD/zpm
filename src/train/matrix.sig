@@ -72,7 +72,7 @@ pub fn Rows(comptime F: type) type {
             while (at < out.len) : (at += 256) {
                 var bytes: [2048]u8 = undefined;
                 var x: [256]f32 = undefined;
-                const n = @min(256, out.len - at);
+                const n: usize = @min(256, out.len - at);
                 const some = std.mem.alignForward(usize, n, self.type.blockLen());
                 const len = some / self.type.blockLen() * self.type.blockBytes();
                 @memcpy(bytes[0..len], from[at / self.type.blockLen() * self.type.blockBytes() ..][0..len]);
@@ -141,14 +141,14 @@ pub fn Matrix(comptime F: type) type {
                 var packed_a: [rows_most * depth_most]F align(64) = undefined;
                 var col = first_col;
                 while (col < end_col) : (col += cols_most) {
-                    const cols = @min(cols_most, end_col - col);
+                    const cols: usize = @min(cols_most, end_col - col);
                     var at: usize = 0;
                     while (at < p.depth) : (at += depth_most) {
-                        const depth = @min(depth_most, p.depth - at);
+                        const depth: usize = @min(depth_most, p.depth - at);
                         p.packB(&packed_b, at, depth, col, cols);
                         var row = first_row;
                         while (row < end_row) : (row += rows_most) {
-                            const rows = @min(rows_most, end_row - row);
+                            const rows: usize = @min(rows_most, end_row - row);
                             var from = p.a + row * p.a_stride + at;
                             var stride = p.a_stride;
                             if (p.a_turned or p.scale != 1) {

@@ -36,7 +36,7 @@ pub const Finder = struct {
     /// out x rank, both with the root of the strength. Directions that x does
     /// not have are 0.
     pub fn find(f: *Finder, x: []const f32, out: usize, in: usize, rank: usize, key: u64, a: []f32, b: []f32) void {
-        const l = @min(rank + beside, @min(out, in));
+        const l: usize = @min(rank + beside, @min(out, in));
         const q = f.q[0 .. l * out];
         const z = f.z[0 .. l * in];
         for (z, 0..) |*v, i| v.* = @floatCast(random.unit(key, i) * 2 - 1);

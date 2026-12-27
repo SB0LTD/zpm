@@ -32,7 +32,7 @@ pub const Form = enum {
     /// The parts a column can play in this form.
     pub fn parts(f: Form) []const Part {
         return switch (f) {
-            .chat => &.{ .messages, .system, .user, .assistant },
+            .chat => &.{ .messages, .system, .user, .assistant, .pictures },
             .instruction => &.{ .instruction, .input, .output },
             .preference => &.{ .prompt, .chosen, .rejected },
             .text => &.{.text},
@@ -42,7 +42,7 @@ pub const Form = enum {
     }
 };
 
-pub const Part = enum { messages, system, user, assistant, instruction, input, output, prompt, chosen, rejected, text, answer, good, anchor, positive, negative };
+pub const Part = enum { messages, system, user, assistant, instruction, input, output, prompt, chosen, rejected, text, answer, good, anchor, positive, negative, pictures };
 const n_parts = std.enums.values(Part).len;
 
 /// Names seen for each part, best first.
@@ -63,6 +63,7 @@ const usual = std.enums.directEnumArray(Part, []const []const u8, 0, .{
     .anchor = &.{ "anchor", "sentence1", "sentence_a", "text1", "query", "question", "title" },
     .positive = &.{ "positive", "pos", "sentence2", "sentence_b", "text2", "passage", "document", "answer", "text", "content" },
     .negative = &.{ "negative", "neg", "hard_negative", "sentence3", "sentence_c" },
+    .pictures = &.{ "images", "image", "pictures", "picture", "photos", "photo", "img", "image_path", "image_file", "file_name" },
 });
 /// Only these say by themselves that two texts belong together.
 const sure_pairs = [_][]const u8{ "anchor", "sentence1", "sentence_a", "text1", "positive", "pos" };
@@ -108,7 +109,9 @@ pub const Mapping = struct {
                 if (p == q) out.columns[@backingInt(p)] = from;
             };
         }
-        if (form == .chat) out.columns[@backingInt(Part.messages)] = m.get(.messages);
+        if (form == .chat) for ([_]Part{ .messages, .pictures }) |p| {
+            out.columns[@backingInt(p)] = m.get(p);
+        };
         return out;
     }
 };
@@ -122,14 +125,17 @@ fn columnNamed(columns: []const []const u8, names: []const []const u8, taken: *c
 pub fn suggest(form: Form, columns: []const []const u8, sample: []const u8) Mapping {
     var m: Mapping = .{ .form = form };
     for (form.parts()) |p| {
-        if (form == .chat and p != .messages and m.get(.messages) != null) break;
+        if (form == .chat and p != .messages and p != .pictures and m.get(.messages) != null) continue;
         const c = columnNamed(columns, usual[@backingInt(p)], &m) orelse continue;
         if (p == .messages and !isMessages(rows.get(sample, c))) continue;
         if (p == .good and mark(rows.get(sample, c)) == null) continue;
+        if (p == .pictures and !isPicture(rows.get(sample, c))) continue;
         m.set(p, c);
     }
     if (form == .chat and m.get(.messages) == null) for (columns) |c| if (isMessages(rows.get(sample, c))) {
+        const pictures = m.get(.pictures);
         m = .{ .form = .chat };
+        m.set(.pictures, pictures);
         m.set(.messages, c);
         break;
     };
@@ -144,8 +150,8 @@ pub fn detect(columns: []const []const u8, sample: []const u8) Mapping {
         if (m.missing() != null) continue;
         if (f == .pairs and !sure(m.get(.anchor).?) and !sure(m.get(.positive).?)) continue;
         // {user, assistant} as names mean a conversation; question and
-        // answer are an instruction.
-        if (f == .chat and m.get(.messages) == null and !std.ascii.eqlIgnoreCase(m.get(.assistant).?, "assistant") and !std.ascii.eqlIgnoreCase(m.get(.assistant).?, "gpt")) continue;
+        // answer are an instruction, which has no place for pictures.
+        if (f == .chat and m.get(.messages) == null and m.get(.pictures) == null and !std.ascii.eqlIgnoreCase(m.get(.assistant).?, "assistant") and !std.ascii.eqlIgnoreCase(m.get(.assistant).?, "gpt")) continue;
         return m;
     }
     if (columns.len == 1 and rows.get(sample, columns[0]).kind() == .string) {
@@ -174,6 +180,71 @@ fn roleValue(v: Value) Value {
 fn contentValue(v: Value) Value {
     const c = v.get("content");
     return if (c.kind() != .missing) c else v.get("value");
+}
+
+/// A picture, the name of its file, or a list of them.
+fn isPicture(v: Value) bool {
+    switch (v.kind()) {
+        .string => {
+            const s = v.escaped().?;
+            if (std.mem.startsWith(u8, s, "data:image")) return true;
+            for ([_][]const u8{ ".png", ".jpg", ".jpeg", ".webp", ".bmp" }) |x| if (std.ascii.endsWithIgnoreCase(s, x)) return true;
+            return false;
+        },
+        .object => {
+            for ([_][]const u8{ "bytes", "path", "url" }) |k| if (v.get(k).kind() == .string and isPicture(v.get(k))) return true;
+            return false;
+        },
+        .list => {
+            var it = v.items();
+            return isPicture(it.next() orelse return false);
+        },
+        else => return false,
+    }
+}
+/// The row shows pictures: from a column of their own, or between the words
+/// of its messages.
+pub fn hasPictures(m: *const Mapping, row: []const u8) bool {
+    if (m.form != .chat) return false;
+    const own = cellOf(m, .pictures, row);
+    if (own.kind() == .list) {
+        var it = own.items();
+        if (it.next() != null) return true;
+    } else if (!blank(own)) return true;
+    var all = cellOf(m, .messages, row).items();
+    while (all.next()) |x| {
+        var pieces = contentValue(x).items();
+        while (pieces.next()) |y| if (y.get("type").is("image") or y.get("type").is("image_url")) return true;
+    }
+    return false;
+}
+/// The row to look at, with the pictures inside it cut short. Null: it is
+/// too long all the same.
+pub fn short(row: []const u8, out: []u8) ?[]const u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < row.len) {
+        var piece: []const u8 = row[i .. i + 1];
+        var more: []const u8 = "";
+        if (row[i] == '"') {
+            var end = i + 1;
+            while (end < row.len and row[end] != '"') end += if (row[end] == '\\') 2 else 1;
+            if (end >= row.len) return null;
+            piece = row[i .. end + 1];
+            if (piece.len > 200 and std.mem.startsWith(u8, piece[1..], "data:")) {
+                const most: usize = 60;
+                piece = piece[0 .. std.mem.indexOfScalar(u8, piece[0..most], '\\') orelse most];
+                more = "...\"";
+            }
+            i = end + 1;
+        } else i += 1;
+        if (piece.len + more.len > out.len - n) return null;
+        @memcpy(out[n..][0..piece.len], piece);
+        n += piece.len;
+        @memcpy(out[n..][0..more.len], more);
+        n += more.len;
+    }
+    return out[0..n];
 }
 
 /// What a cell says of an answer: true for a good one. Null: it says nothing
@@ -245,7 +316,8 @@ pub fn anyFatal(f: Faults) bool {
 pub const Made = struct { row: []const u8, faults: Faults };
 
 /// One row in the form's own shape:
-/// {"messages":[{"role","content"}]}, {"instruction","input","output"},
+/// {"messages":[{"role","content"}]} with "images":[...] where a column has
+/// them, {"instruction","input","output"},
 /// {"prompt","chosen","rejected"}, {"prompt","answer","good"},
 /// {"anchor","positive","negative"} or {"text"}.
 pub fn make(m: *const Mapping, row: []const u8, out: []u8) Made {
@@ -271,6 +343,15 @@ pub fn make(m: *const Mapping, row: []const u8, out: []u8) Made {
                     w.endObject();
                 }
                 w.endArray();
+            }
+            if (m.get(.pictures) != null) {
+                const v = cellOf(m, .pictures, row);
+                w.key("images");
+                if (v.kind() == .list) w.raw(v.raw) else {
+                    w.beginArray();
+                    if (!blank(v)) w.raw(v.raw);
+                    w.endArray();
+                }
             }
         },
         .instruction => {
@@ -493,6 +574,23 @@ test "training: forms are found and rows made" {
     try testing.expect(anyFatal(make(&m, "{\"query\":\" \",\"positive\":\"p\"}", &room).faults));
     m = suggest(.pairs, &.{ "question", "answer" }, "{\"question\":\"q\",\"answer\":\"a\"}");
     try testing.expect(m.missing() == null and m.as(.instruction).missing() == null);
+
+    // Pictures: a column of their own, or between the words.
+    const look = "{\"image\":\"a.png\",\"question\":\"q\",\"answer\":\"a\"}";
+    m = detect(&.{ "image", "question", "answer" }, look);
+    try testing.expect(m.form == .chat and m.missing() == null and hasPictures(&m, look));
+    try expectMade(&m, look, "{\"messages\":[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"a\"}],\"images\":[\"a.png\"]}", &.{});
+    try expectMade(&m, "{\"image\":null,\"question\":\"q\",\"answer\":\"a\"}", "{\"messages\":[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"a\"}],\"images\":[]}", &.{});
+    try testing.expect(!hasPictures(&m, "{\"image\":null}") and m.as(.instruction).missing() == null);
+    try testing.expect(detect(&.{ "image", "question", "answer" }, "{\"image\":\"none\",\"question\":\"q\",\"answer\":\"a\"}").form == .instruction);
+    const beside = "{\"images\":[{\"bytes\":\"data:image/png;base64," ++ "A" ** 300 ++ "\",\"path\":null}],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\"}]},{\"role\":\"assistant\",\"content\":\"a\"}]}";
+    m = detect(&.{ "images", "messages" }, beside);
+    try testing.expect(m.get(.messages) != null and m.get(.pictures) != null);
+    m.set(.pictures, null);
+    try testing.expect(hasPictures(&m, beside));
+    const less = short(beside, &room).?;
+    try testing.expect(rows.valid(less) and std.mem.indexOf(u8, less, "A...\"") != null and std.mem.endsWith(u8, less, "\"content\":\"a\"}]}"));
+    try testing.expect(short(beside, room[0..40]) == null);
 
     m = detect(&.{"line"}, "{\"line\":\"x\"}");
     try testing.expect(m.form == .text and m.missing() == null);

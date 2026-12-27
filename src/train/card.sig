@@ -53,6 +53,7 @@ pub const Device = struct {
     /// `work`: products of two numbers in one block. No start of the card
     /// lasts long: Windows ends programs that keep it for two seconds.
     pub fn team(d: *Device, which: Team, blocks: usize, work: usize, args: Args) Error!void {
+        if (blocks == 0) return;
         const most = 1 << 38;
         switch (d.kind) {
             .counted => unreachable,
@@ -392,7 +393,7 @@ pub const Card = struct {
 };
 
 pub const Times = struct {
-    list: [64]struct { name: []const u8, ns: u64, count: u32 } = undefined,
+    list: [128]struct { name: []const u8, ns: u64, count: u32 } = undefined,
     n: usize = 0,
     fn add(t: *Times, name: []const u8, ns: u64) void {
         const at = for (t.list[0..t.n], 0..) |*x, i| {

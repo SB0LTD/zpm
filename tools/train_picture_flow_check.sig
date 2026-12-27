@@ -7,6 +7,8 @@
 //! the processor. A model that is asked in the right way, with the right sign,
 //! time and order of numbers, loses far less than one that always answers
 //! nothing. SIDE 256 is enough. Ends with PASS or FAIL.
+//!
+//! It is built with src/train/picture_root.sig as `train`, not with root.sig.
 const std = @import("std");
 const process = @import("sig_process");
 const train = @import("train");

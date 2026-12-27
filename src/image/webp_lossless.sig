@@ -435,7 +435,7 @@ fn undo(t: *const Transform, height: usize, out: []u32) void {
                 while (k > 0) {
                     k -= 1;
                     const all = out[y * across + k] >> 8 & 255;
-                    var j = @min(each, w - k * each);
+                    var j: usize = @min(each, w - k * each);
                     while (j > 0) {
                         j -= 1;
                         out[y * w + k * each + j] = t.data[all >> @intCast(j * bits) & mask];

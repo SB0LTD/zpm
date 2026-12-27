@@ -17,6 +17,7 @@ pub const picture_card_test = @import("picture_card_test.sig");
 pub const memory = @import("memory.sig");
 pub const files = @import("files.sig");
 pub const random = @import("random.sig");
+pub const sights = @import("sights.sig");
 
 test {
     _ = rows;
@@ -25,6 +26,7 @@ test {
     _ = flow;
     _ = @import("picture_model_test.sig");
     _ = picture_card_test;
+    _ = sights;
     _ = load;
     _ = sample;
     _ = run;
@@ -32,6 +34,7 @@ test {
     // These need the real files to run; here they are only compiled.
     std.testing.refAllDecls(coder.Coder);
     std.testing.refAllDecls(load);
+    std.testing.refAllDecls(sights.Sights);
     std.testing.refAllDecls(run.Run(coder.Coder));
     std.testing.refAllDecls(coder.Coder.Painter);
 }

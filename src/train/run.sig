@@ -26,19 +26,22 @@ const Events = @import("events.sig").Events;
 const random = @import("random.sig");
 const rows = @import("rows.sig");
 const run_parts = @import("run_parts.sig");
+const sights = @import("sights.sig");
 const Saver = @import("saver.sig").Saver;
 const Watch = @import("watch.sig").Watch;
 const words = @import("words.sig");
 
 /// What `--hello` says this engine follows.
 pub const abilities =
-    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"forms":["chat","instruction","text","preference","labelled","pairs"],"parameters":{"method":["qlora","lora","full","pretrain","preference","grpo"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged","muon","muon_8bit"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"practise_format":["off","int4","int8"],"practise_distill":true,"drafter":true,"drafter_kind":["auto"],"drafter_data":["dataset","generated"],"drafter_rows":true,"drafter_epochs":true,"drafter_rate":true,"drafter_tokens":true,"embedding_noise":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"generations":true,"answer_tokens":true,"match_case":true,"full_match":true,"answer_tag":true,"temperature":true,"kl":true,"grpo_loss":["default","dapo","grpo","bnpo","dr_grpo"],"fast_sampling":true,"sampling_memory":true,"answer_from":["automatic","whole","xml","boxed","hashes","last_line","last_number"],"rewards":["number","exact","tags","pattern","length","judge"],"system_prompt":true,"similarity_scale":true,"query_prompt":true,"document_prompt":true,"devices":["auto","one"],"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"log_every":true}}
+    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"forms":["chat","instruction","text","preference","labelled","pairs"],"parameters":{"method":["qlora","lora","full","pretrain","preference","grpo"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged","muon","muon_8bit"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"practise_format":["off","int4","int8"],"practise_distill":true,"drafter":true,"drafter_kind":["auto"],"drafter_data":["dataset","generated"],"drafter_rows":true,"drafter_epochs":true,"drafter_rate":true,"drafter_tokens":true,"embedding_noise":true,"picture_size":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"generations":true,"answer_tokens":true,"match_case":true,"full_match":true,"answer_tag":true,"temperature":true,"kl":true,"grpo_loss":["default","dapo","grpo","bnpo","dr_grpo"],"fast_sampling":true,"sampling_memory":true,"answer_from":["automatic","whole","xml","boxed","hashes","last_line","last_number"],"rewards":["number","exact","tags","pattern","length","judge"],"system_prompt":true,"similarity_scale":true,"query_prompt":true,"document_prompt":true,"devices":["auto","one"],"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"lora_groups":["vision","language","attention","mlp"],"log_every":true},"sees":["qwen3_5"]}
 ;
 
 /// And the kinds of models it teaches, inside the brackets of JSON.
 pub const kinds = blk: {
     var s: []const u8 = "";
-    for (std.enums.values(load.Kind)) |kind| s = s ++ (if (s.len == 0) "\"" else ",\"") ++ @tagName(kind) ++ "\"";
+    for (std.enums.values(load.Kind)) |kind| {
+        s = s ++ (if (s.len == 0) "\"" else ",\"") ++ @tagName(kind) ++ "\"";
+    }
     break :blk s;
 };
 
@@ -65,6 +68,13 @@ const most_pairs_held = 1024;
 /// Answers that the judge has at a time, and how long it may be silent.
 const most_judged = 16;
 const judge_ms = 300_000;
+
+/// What learns of a model that sees: which of its two parts, and in them
+/// what looks at the other words or squares, and what follows on that.
+const Group = enum { vision, language, attention, mlp };
+/// What Qwen3.5 has in a text for a picture.
+pub const picture_pad = "<|image_pad|>";
+pub const picture_sign = "<|vision_start|>" ++ picture_pad ++ "<|vision_end|>";
 
 const Settings = struct {
     form: rows.Form = .chat,
@@ -123,6 +133,11 @@ const Settings = struct {
     practise: ?quantize.Type = null,
     distill: f64 = 0,
     draft: ?drafter.Want = null,
+    /// The rows have pictures. Dots of their longest side at most, 0: the
+    /// model's own way; and where the names of their files begin.
+    pictures: bool = false,
+    side: usize = 0,
+    pictures_in: []const u8 = "",
 };
 
 pub const Run = struct {
@@ -178,6 +193,9 @@ pub const Run = struct {
     template: jinja.Template = .{},
     learn: rows.Rows = .{},
     held: rows.Rows = .{},
+    /// Of both; pictures may lie in them.
+    row_files: [2]files.Map = @splat(.{}),
+    sights: sights.Sights = .{},
     states: []optimizer.State = &.{},
     muon: optimizer.Muon = .{},
     best: [][]F = &.{},
@@ -233,6 +251,7 @@ pub const Run = struct {
             r.config.close();
             r.events.close();
             r.patterns.close();
+            for (&r.row_files) |*x| x.close();
         }
         // Some memory stays for the rest of the computer.
         if (memory_now()) |free| r.memory.limit = free -| (1 << 30);
@@ -243,6 +262,7 @@ pub const Run = struct {
             if (e != error.NotEnoughMemory) r.why = r.loaded.why;
             return e;
         };
+        try r.fits();
         r.s.context = @min(r.s.context, r.loaded.config.context);
         if (r.s.grpo) |g| if (g.longest >= r.s.context) return r.refuse("The longest answer must be shorter than the texts this model was made for");
         r.phase("loading_data", "Turning the rows into tokens");
@@ -256,6 +276,19 @@ pub const Run = struct {
         if (!ready) return r.bye();
         r.phase("preparing", "Making room for the training");
         try r.train(from);
+    }
+
+    /// What cannot be done yet with this kind of model.
+    fn fits(r: *Run) Error!void {
+        const s = &r.s;
+        if (r.loaded.config.kind != .qwen3_5) return;
+        if (s.grpo != null) return r.refuse("Learning from rewards cannot be done with Qwen3.5 yet. Choose QLoRA or LoRA");
+        if (s.prefer != null) return r.refuse("Preferences cannot be learned with Qwen3.5 yet. Choose QLoRA or LoRA");
+        if (s.form == .pairs) return r.refuse("Qwen3.5 cannot be trained for searching yet");
+        if (s.practise != null) return r.refuse("A small format cannot be practised with Qwen3.5 yet");
+        if (s.draft != null) return r.refuse("A drafter cannot be cut out of Qwen3.5 yet");
+        // Its modules may have become more.
+        s.want.adapter = r.loaded.want.adapter;
     }
 
     // ── Speaking ────────────────────────────────────────────────────────
@@ -361,7 +394,21 @@ pub const Run = struct {
             s.draft = .{ .generated = t.get("drafter_data").is("generated"), .rows = @intCast(@max(1, whole(t, "drafter_rows", 2000))), .epochs = number(t, "drafter_epochs", 1), .rate = number(t, "drafter_rate", 0), .ahead = @intCast(std.math.clamp(whole(t, "drafter_tokens", 3), 1, 16)) };
             if (!(s.draft.?.epochs > 0 and s.draft.?.rate >= 0)) return r.refuse("The drafter needs passes above 0 and a learning rate that is not below 0");
         }
-        s.want = .{ .adapter = null, .seed = s.seed, .vectors = s.form == .pairs };
+        s.want = .{ .adapter = null, .seed = s.seed, .vectors = s.form == .pairs, .states = true };
+        if (all.get("dataset").get("pictures").yes(false)) {
+            if (s.form != .chat or method != .qlora and method != .lora) return r.refuse("Rows with pictures can be learned from conversations, with QLoRA or LoRA");
+            if (load.Weights.isGguf(s.folder)) return r.refuse("A GGUF file holds no part that sees. Choose the folder of the original model");
+            s.pictures = true;
+            s.side = @intCast(whole(t, "picture_size", 0));
+            if (s.side != 0 and (s.side < 256 or s.side > 2048)) return r.refuse("The size of pictures must be from 256 to 2048, or 0 for the model's own way");
+            const place = all.get("dataset").get("folder");
+            s.pictures_in = r.folder;
+            if (place.raw.len > 2) s.pictures_in = place.text(try r.memory.take(u8, place.raw.len)) catch return r.refuse("The folder of the pictures has no readable name");
+            // How large they are is known when the rows are read.
+            s.want.squares = 4;
+            if (s.packing) r.log("info", "Rows with pictures are not joined", .{});
+            s.packing = false;
+        }
         if (method == .full) return;
         const l = all.get("lora");
         s.dropout = number(l, "lora_dropout", 0);
@@ -373,6 +420,8 @@ pub const Run = struct {
         s.want.four_bits = method == .qlora or method == .preference or method == .grpo;
         if (s.adapter.len > 0) {
             const e = &r.earlier;
+            if (s.pictures and (e.adapter.table or e.adapter.out)) return r.refuse("With pictures the word table cannot learn, and this adapter has one of its own");
+            if (!s.pictures and e.adapter.parts.count() > 0) return r.refuse("This adapter has layers that see: it can only go on with rows that have pictures");
             s.want.adapter = e.adapter;
             s.want.earlier = e;
             r.log("info", "It goes on with the adapter as it is: rank {d}, alpha {d}, its own layers{s}. The settings for new adapters are not used, except dropout and LoRA+", .{ e.adapter.rank, e.adapter.alpha, if (e.adapter.kind == .dora) ", DoRA" else "" });
@@ -387,8 +436,25 @@ pub const Run = struct {
                 if (x.is("all-linear")) a.modules = .full else if (x.is("embed_tokens")) a.table = true else if (x.is("lm_head")) a.out = true else a.modules.insert(std.meta.stringToEnum(model.Module, x.word()) orelse return r.refuse("One of the chosen layers is not in this model"));
             }
         }
+        if (l.get("lora_groups").isArray()) {
+            var groups: std.EnumSet(Group) = .empty;
+            var it = l.get("lora_groups").items();
+            while (it.next()) |x| groups.insert(std.meta.stringToEnum(Group, x.word()) orelse return r.refuse("One of the chosen parts is not in this model"));
+            const looks = groups.contains(.attention);
+            const thinks = groups.contains(.mlp);
+            a.modules = .empty;
+            if (groups.contains(.language)) for (std.enums.values(model.Module)) |x| {
+                const inner = x == .gate_proj or x == .up_proj or x == .down_proj;
+                if (if (inner) thinks else looks) a.modules.insert(x);
+            };
+            if (groups.contains(.vision)) a.parts = .init(.{ .qkv = looks, .proj = looks, .linear_fc1 = thinks, .linear_fc2 = thinks });
+            if (a.modules.count() + a.parts.count() == 0) return r.refuse("Choose what learns: the part for pictures or the one for words, and in it attention or what follows it");
+            if (a.parts.count() > 0 and !s.pictures) return r.refuse("The part that sees can only learn from rows with pictures");
+        }
+        if (s.pictures and (a.table or a.out)) return r.refuse("With pictures the word table cannot learn. Leave out embed_tokens and lm_head");
         if (kind.there() and !kind.is("rslora")) a.kind = std.meta.stringToEnum(@TypeOf(a.kind), kind.word()) orelse return r.refuse("This kind of adapter cannot be trained yet");
         if (s.form == .pairs and a.out) return r.refuse("Vectors are made without the layer lm_head: it cannot learn from these rows");
+        if (a.parts.count() > 0 and (a.kind == .pissa or a.kind == .loftq)) return r.refuse("In the layers that see an adapter can be LoRA, rsLoRA or DoRA");
         if (a.kind == .loftq and !s.want.four_bits) return r.refuse("LoftQ makes up for the rounding to 4 bits: choose QLoRA, or another kind of adapter");
         s.want.adapter = a;
     }
@@ -519,13 +585,13 @@ pub const Run = struct {
             r.why = r.template.problem();
             return e;
         };
-        const how: rows.How = .{ .form = r.s.form, .ask = r.s.grpo != null, .context = r.s.context - if (r.s.grpo) |g| g.longest else 0, .answers_only = r.s.answers_only, .system = r.s.system, .heads = r.s.heads, .alone = if (r.s.prefer) |p| p.method == .kto else false };
-        var text = try files.Map.open(try r.path(&b, "rows.jsonl"));
-        defer text.close();
-        var held: files.Map = .{};
+        var how: rows.How = .{ .form = r.s.form, .ask = r.s.grpo != null, .context = r.s.context - if (r.s.grpo) |g| g.longest else 0, .answers_only = r.s.answers_only, .system = r.s.system, .heads = r.s.heads, .alone = if (r.s.prefer) |p| p.method == .kto else false };
+        if (r.s.pictures) how.sights = try r.looking();
+        r.row_files[0] = try files.Map.open(try r.path(&b, "rows.jsonl"));
+        const text = &r.row_files[0];
+        const held = &r.row_files[1];
         const held_path = try r.path(&b, "rows-evaluation.jsonl");
-        if (files.exists(held_path)) held = try files.Map.open(held_path);
-        defer held.close();
+        if (files.exists(held_path)) held.* = try files.Map.open(held_path);
         var hash: Sha256 = .init();
         // The name may change, and what only says how to go on.
         hash.update(r.config.bytes);
@@ -534,6 +600,9 @@ pub const Run = struct {
         const digest = hash.final();
         r.head.fingerprint = std.mem.readInt(u64, digest[0..8], .little);
         r.learn.read(&r.memory, &r.words, &r.template, text.bytes, how) catch |e| {
+            if (e == error.NoRows and r.sights.bad > 0) return r.noPicture("None of the rows can be used. The first picture that cannot be read: {s}, since {s}");
+            if (e == error.NoRows and r.learn.filled > 0) return r.refuse("The pictures leave no room for the answers. Choose a longer context, or smaller pictures");
+            if (e == error.NoRows and r.learn.blind > 0) return r.refuse("The rows have pictures, and this run is set up for words alone. Choose a model that sees");
             if (e == error.NoRows and r.learn.long > 0) return r.refuse("The prompts leave no room for an answer. Choose a longer context, or shorter answers");
             r.why = r.learn.why;
             return e;
@@ -542,6 +611,8 @@ pub const Run = struct {
             error.NoRows => r.log("warning", "None of the rows held out can be used", .{}),
             else => return e,
         };
+        if (r.learn.blind > 0) return r.refuse("Some of the rows have pictures, and this run is set up for words alone. Choose a model that sees, or other rows");
+        if (r.s.pictures) try r.tellSights();
         const token_count: usize = r.words.sizes.len;
         if (token_count > r.loaded.config.shape.vocab) {
             for ([_]*const rows.Rows{ &r.learn, &r.held }) |x| for (x.list) |row| for (row) |t| if (t & 0x7fffffff >= r.loaded.config.shape.vocab) return r.refuse("The tokenizer has words that the model does not know");
@@ -563,6 +634,39 @@ pub const Run = struct {
         }
         if (r.s.grpo != null or r.s.draft != null) try r.findEnds();
         if (r.learn.skipped > 0 and r.learn.why.len > 0) r.log("warning", "The model's chat template refused a row: {s}", .{r.learn.why});
+    }
+
+    /// How this model takes pictures, for the rows.
+    fn looking(r: *Run) Error!rows.Finder {
+        r.sights = .{ .memory = &r.memory, .folder = r.s.pictures_in };
+        r.sights.limits = sights.Limits.read(r.s.folder, r.s.side) orelse return r.refuse("This model takes the colours of a picture in another way than Qwen3.5 does");
+        const pad = r.words.special(picture_pad) orelse return r.refuse("The model's words have no sign for a picture");
+        return r.sights.finder(picture_sign, pad);
+    }
+    /// `f` takes the name of the first picture that cannot be read, and why.
+    fn noPicture(r: *Run, comptime f: []const u8) Error {
+        r.why = std.fmt.bufPrint(&r.said, f, .{ clip(r.sights.first_bad, 300), r.sights.why }) catch "A picture cannot be read";
+        return error.Refused;
+    }
+    fn tellSights(r: *Run) Error!void {
+        const x = &r.sights;
+        if (r.learn.most_seen == 0) return if (x.bad > 0) r.noPicture("None of the pictures can be read. The first: {s}, since {s}") else r.refuse("The rows have no pictures that fit into the context. Choose the column with the pictures, a longer context, or a model for words alone");
+        if (x.bad > 0) r.log("warning", "{d} pictures cannot be read, and their rows are left out. The first: {s}, since {s}", .{ x.bad, clip(x.first_bad, 300), x.why });
+        if (r.learn.filled > 0) r.log("warning", "In {d} rows the first picture does not fit into the context: only the words before it are left", .{r.learn.filled});
+        var squares: usize = 0;
+        for (x.list[0..x.count]) |*o| squares += o.squares();
+        r.log("info", "{d} different pictures; on average one takes {d} tokens, the largest {d}", .{ x.count, squares / 4 / x.count, x.largest / 4 });
+        // Other pictures under the same names are another run.
+        r.head.fingerprint ^= x.mark.final();
+    }
+    /// The pictures of a line as the model takes them.
+    fn see(r: *Run, line: *const model.Line, room: *const rows.Room) Error!void {
+        const n = line.pictures.len;
+        if (n == 0) return;
+        r.sights.show(&r.loaded.model, room.pictures[0..n], room.which[0..n]) catch |e| {
+            if (e == error.NotEnoughMemory) return error.NotEnoughMemory;
+            return r.noPicture("A picture that was there at the start cannot be read any more: {s}, since {s}");
+        };
     }
 
     /// The words that end an answer.
@@ -617,6 +721,7 @@ pub const Run = struct {
             m.follows = s.distill > 0;
             if (m.follows) r.unrounded = try r.memory.take(F, most * m.shape.width);
         }
+        if (s.pictures) m.eyes.?.most = r.sights.largest;
         const why = r.toCard(most) catch |e| return if (e == error.Stopped) r.bye() else if (e == error.Refused) error.Refused else r.blame(@errorCast(e));
         if (!r.on_card) {
             r.loaded.here() catch |e| {
@@ -629,6 +734,11 @@ pub const Run = struct {
                 const whole_need = a.most * m.shape.layers * m.shape.groups * m.shape.head * 2 * @sizeOf(F);
                 try m.remember(&r.memory, if (whole_need < (r.memory.limit - r.memory.used) / 4) a.most else a.least);
             }
+        }
+        if (s.pictures) {
+            if (r.on_card) try m.prepareEyes(&r.memory, true, s.dropout > 0);
+            try r.sights.begin(m, @max(r.learn.most_squares, r.held.most_squares));
+            r.log("info", "The part of the model that sees runs on the processor, and {s}{s}", .{ if (m.eyes.?.learns) "learns" else "stays as it is", if (r.sights.kept) "" else ". There is not enough RAM to keep the pictures, so each is prepared again every time" });
         }
         r.states = try r.memory.take(optimizer.State, params.len);
         var numbers: usize = 0;
@@ -651,7 +761,8 @@ pub const Run = struct {
             r.muon = try .init(&r.memory, largest, side);
         }
         r.header = try r.memory.take(u8, 4096 + params.len * 300);
-        const room = try rows.Room.init(&r.memory, most);
+        var room = try rows.Room.init(&r.memory, most);
+        if (s.pictures) try room.sees(&r.memory, @max(r.learn.most_seen, r.held.most_seen));
         if (s.grpo) |g| {
             const all: usize = @max(s.lines, @min(most_held, r.held.list.len));
             r.answers = try .init(&r.memory, all, g.longest, r.answering(most).rows, most);
@@ -758,6 +869,7 @@ pub const Run = struct {
             } else for (0..s.lines) |i| {
                 if (r.look() == .stop) return r.bye();
                 const line = source.next(&room) orelse break;
+                try r.see(&line, &room);
                 // Divided at the end, when it is known how many words count.
                 var how: model.Learn = .{ .scale = 1, .smoothing = s.smoothing, .dropout = s.dropout, .noise = s.noise, .key = random.keyOf(s.seed, &.{ 0x11e, step, i }) };
                 loss += (if (s.prefer != null) r.compare(&line, &room, &how) else if (s.grpo != null) r.follow(&line, &room, &how) else if (s.distill > 0) r.keepClose(&line, &how) else if (r.on_card) r.engine.train(&line, &how) else m.train(&line, &how)) catch |e| {
@@ -825,7 +937,8 @@ pub const Run = struct {
             if (evaluate > 0 and (step % evaluate == 0 or step == total)) {
                 r.phase("evaluating", "");
                 const now = (if (s.grpo != null) r.exam(step) else r.evaluation(&held.?, &room)) catch |e| {
-                    if (e != error.Stopped) return r.blame(e);
+                    if (e == error.Refused) return error.Refused;
+                    if (e != error.Stopped) return r.blame(@errorCast(e));
                     if (r.silent) return r.unjudged(saved);
                     if (r.wish == .stop) return r.bye();
                     break;
@@ -926,16 +1039,16 @@ pub const Run = struct {
     /// What the engine has to remember of answers.
     fn answering(r: *const Run, most: usize) @FieldType(card_model.Plan, "answers") {
         const g = &r.s.grpo.?;
-        const held = @min(most_held, r.held.list.len);
+        const held: usize = @min(most_held, r.held.list.len);
         const lines: usize = @intCast(r.s.lines);
         const prompt = @max(r.learn.longest, r.held.longest);
         const least = prompt + g.each * g.longest;
         return .{ .rows = @max(g.each, @min(most, @max(lines, held))), .longest = prompt + g.longest, .least = least, .most = @max(least, lines / g.each * prompt + lines * g.longest, held * (prompt + g.longest)) };
     }
-    fn evaluation(r: *Run, held: *rows.Stream, room: *const rows.Room) card_model.Error!f64 {
+    fn evaluation(r: *Run, held: *rows.Stream, room: *const rows.Room) (card_model.Error || Error)!f64 {
         held.given = 0;
         if (r.s.form == .pairs) {
-            const n = @min(most_pairs_held, r.held.list.len);
+            const n: usize = @min(most_pairs_held, r.held.list.len);
             for (r.asked[0..n], 0..) |*o, i| o.* = @intCast(i);
             const all = r.gatherTexts(&r.held, n);
             try r.pass(all, room, null, false);
@@ -968,11 +1081,12 @@ pub const Run = struct {
         return j.totals.loss / @as(f64, @floatFromInt(@max(1, j.totals.count)));
     }
 
-    fn heldLoss(r: *Run, held: *rows.Stream, room: *const rows.Room) card_model.Error!f64 {
+    fn heldLoss(r: *Run, held: *rows.Stream, room: *const rows.Room) (card_model.Error || Error)!f64 {
         held.given = 0;
         var loss: f64 = 0;
         var learned: u64 = 0;
         while (held.next(room)) |line| {
+            try r.see(&line, room);
             loss += try if (r.on_card) r.engine.loss(&line) else r.loaded.model.loss(&line);
             for (line.targets) |t| learned += @intFromBool(t >= 0);
         }
@@ -1244,7 +1358,7 @@ pub const Run = struct {
     }
     /// The rows held out are answered once each; the better, the lower.
     fn exam(r: *Run, step: u64) card_model.Error!f64 {
-        const n = @min(most_held, r.held.list.len);
+        const n: usize = @min(most_held, r.held.list.len);
         for (r.asked[0..n], 0..) |*o, i| o.* = @intCast(i);
         try r.sample(&r.held, n, 1, random.keyOf(r.s.seed, &.{0xe8a3}));
         var mean: f64 = 0;
@@ -1312,8 +1426,9 @@ pub const Run = struct {
         try f.begin(try r.path(&b, "result"), need);
         errdefer f.drop();
         try files.writeTensors(&f, if (adapter == null) "model.safetensors" else "adapter_model.safetensors", list, r.header);
-        for ([_][]const u8{ "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja", "generation_config.json", "config.json" }) |name| {
-            if (adapter != null and std.mem.endsWith(u8, name, "config.json") and name[0] != 't') continue;
+        for ([_][]const u8{ "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja", "generation_config.json", "config.json", "preprocessor_config.json", "processor_config.json" }) |name| {
+            if (adapter != null and (std.mem.eql(u8, name, "config.json") or std.mem.eql(u8, name, "generation_config.json"))) continue;
+            if (!r.s.pictures and std.mem.indexOf(u8, name, "processor") != null) continue;
             var p: [4096]u8 = undefined;
             var map = files.Map.open(try files.join(&p, r.s.folder, name)) catch continue;
             defer map.close();
@@ -1345,16 +1460,27 @@ pub const Run = struct {
         // The model itself is there already; without a drafter it is slower.
         drafter.run(r) catch |e| if (e == error.Stopped) r.log("info", "The training of the drafter was ended early: there is none", .{}) else r.log("warning", "The drafter could not be trained ({s}). The model itself is finished and saved", .{drafter.why(e)});
     }
+    fn listed(w: *std.Io.Writer, first: *bool, name: anytype) std.Io.Writer.Error!void {
+        try w.print("{s}\"{t}\"", .{ if (first.*) "" else ",", name });
+        first.* = false;
+    }
     fn adapterConfig(r: *Run, w: *std.Io.Writer, a: *const load.Adapter) std.Io.Writer.Error!void {
         // The start takes as many ranks again; the strength stays.
         const twice: usize = if ((a.kind == .pissa or a.kind == .loftq)) 2 else 1;
         try w.print("{{\"peft_type\":\"LORA\",\"task_type\":\"{s}\",\"base_model_name_or_path\":\"{f}\",\"r\":{d},\"lora_alpha\":{d},\"lora_dropout\":{d},\"use_rslora\":{},\"use_dora\":{},\"bias\":\"none\",\"fan_in_fan_out\":false,\"inference_mode\":true,\"target_modules\":[", .{ if (r.s.form == .pairs) "FEATURE_EXTRACTION" else "CAUSAL_LM", Escaped{ .text = r.s.folder }, a.rank * twice, a.alpha * @as(f64, @floatFromInt(twice)), r.s.dropout, a.root, a.kind == .dora });
-        var modules = a.modules;
-        var it = modules.iterator();
+        // Those that this model has.
         var first = true;
-        while (it.next()) |m| {
-            try w.print("{s}\"{t}\"", .{ if (first) "" else ",", m });
-            first = false;
+        for (std.enums.values(model.Module), 0..) |x, i| {
+            const any = for (r.loaded.model.layers) |*l| {
+                if (l.linear[i].a != model.no_param) break true;
+            } else false;
+            if (any) try listed(w, &first, x);
+        }
+        if (a.parts.count() > 0) {
+            var it = a.parts.iterator();
+            while (it.next()) |x| try listed(w, &first, x);
+            // Others with the same names, which did not learn.
+            try w.writeAll("],\"exclude_modules\":[\"patch_embed.proj\",\"merger.linear_fc1\",\"merger.linear_fc2\"");
         }
         const tied = r.loaded.config.shape.tied;
         const table = a.table or tied and a.out;

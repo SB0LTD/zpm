@@ -3,6 +3,7 @@
 //! `tools/train_engine.sig` is the program around it.
 pub const matrix = @import("matrix.sig");
 pub const model = @import("model.sig");
+pub const eyes = @import("eyes.sig");
 pub const random = @import("random.sig");
 pub const optimizer = @import("optimizer.sig");
 pub const jinja = @import("jinja.sig");
@@ -20,12 +21,16 @@ pub const card_kernels = @import("card_kernels.sig");
 pub const card_teams = @import("card_teams.sig");
 pub const card_model = @import("card_model.sig");
 pub const card_test = @import("card_test.sig");
+/// Pictures in rows with words. Its tests are run through picture_root.sig.
+pub const sights = @import("sights.sig");
 /// Pictures instead of texts. Its tests are run through picture_root.sig.
 pub const picture_run = @import("picture_run.sig");
 pub const picture_coder = @import("picture_coder.sig");
 
 test {
     _ = matrix;
+    _ = eyes;
+    _ = @import("delta.sig");
     _ = random;
     _ = memory;
     _ = files;

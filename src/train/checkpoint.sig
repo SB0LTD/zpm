@@ -34,7 +34,7 @@ const Counted = struct {
     fn put(c: *Counted, bytes: []const u8) Error!void {
         var rest = bytes;
         while (rest.len > 0) {
-            const n = @min(rest.len, 4 << 20);
+            const n: usize = @min(rest.len, 4 << 20);
             c.hash.update(rest[0..n]);
             try c.out.put(rest[0..n]);
             c.bytes += n;
@@ -86,7 +86,7 @@ pub fn load(path: []const u8, fingerprint: u64, pieces: []const []u8) Error!Head
     var hash: Sha256 = .init();
     var rest = all[0 .. all.len - digest_len];
     while (rest.len > 0) {
-        const n = @min(rest.len, 4 << 20);
+        const n: usize = @min(rest.len, 4 << 20);
         hash.update(rest[0..n]);
         rest = rest[n..];
     }

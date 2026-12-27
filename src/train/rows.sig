@@ -3,10 +3,12 @@
 //! a run can go on in the middle.
 const std = @import("std");
 const unicode = @import("unicode");
-const Json = @import("json.sig").Value;
+const json = @import("json.sig");
+const Json = json.Value;
 const jinja = @import("jinja.sig");
 const words = @import("words.sig");
 const model = @import("model.sig");
+const eyes = @import("eyes.sig");
 const random = @import("random.sig");
 const Memory = @import("memory.sig").Memory;
 
@@ -25,12 +27,36 @@ pub const How = struct {
     ask: bool = false,
     /// Of `pairs`: put before a question, and before every other text.
     heads: [2][]const u8 = .{ "", "" },
+    /// Of `chat`, for a model that sees.
+    sights: ?Finder = null,
+};
+/// Finds the pictures that rows name.
+pub const Finder = struct {
+    context: *anyopaque,
+    /// Null: it cannot be used.
+    find: *const fn (*anyopaque, v: Json) error{NotEnoughMemory}!?Found,
+    /// What stands in the text for a picture, and the token in it that
+    /// becomes as many as the picture has.
+    sign: []const u8,
+    pad: u32,
+};
+/// `high` and `wide` in squares, as in `model.Picture`.
+pub const Found = struct { which: u32, high: u32, wide: u32 };
+/// A picture in a row, and the place of its first token.
+pub const Shown = struct {
+    at: u32 = 0,
+    what: Found,
+
+    pub fn tokens(s: *const Shown) usize {
+        return @as(usize, s.what.high) * s.what.wide / 4;
+    }
 };
 /// On a token that is learned.
 pub const learned: u32 = 1 << 31;
 /// Rows joined to one line at most.
 pub const most_joined = 1024;
 const most_messages = 1024;
+const most_shown = 256;
 const from_user = 1;
 const from_model = 2;
 
@@ -54,6 +80,15 @@ pub const Rows = struct {
     long: usize = 0,
     longest: usize = 0,
     total: u64 = 0,
+    /// Of a model that sees: the pictures of each row, and the most of them
+    /// and of their squares in one.
+    seen: [][]const Shown = &.{},
+    most_seen: usize = 0,
+    most_squares: usize = 0,
+    /// Rows with pictures for a model that does not see, and those whose
+    /// first picture leaves no room for words.
+    blind: usize = 0,
+    filled: usize = 0,
     /// Rows that hold nothing to learn or cannot be read, and shortened ones.
     skipped: usize = 0,
     cut: usize = 0,
@@ -69,6 +104,11 @@ pub const Rows = struct {
     strings: []u8 = &.{},
     used: usize = 0,
     tokens: []u32 = &.{},
+    /// Of the last row: its pictures, and its messages put together.
+    now: [most_shown]Shown = undefined,
+    now_n: usize = 0,
+    together: []u8 = &.{},
+    together_n: usize = 0,
 
     /// `r` and `template` stay where they are.
     pub fn read(r: *Rows, memory: *Memory, w: *const words.Words, template: *const jinja.Template, text: []const u8, how: How) Error!void {
@@ -78,7 +118,7 @@ pub const Rows = struct {
         var lines = std.mem.tokenizeAny(u8, text, "\r\n");
         while (lines.next()) |l| {
             count += 1;
-            widest = @max(widest, l.len);
+            widest = @max(widest, if (how.sights != null) wordsOf(l) else l.len);
         }
         const pairs = how.form == .preference;
         const marks = how.form == .labelled;
@@ -90,6 +130,8 @@ pub const Rows = struct {
             r.asked = try memory.take([]const u8, count);
             r.right = try memory.take([]const u8, count);
         }
+        if (how.sights != null) r.seen = try memory.take([]const Shown, count);
+        if (how.form == .chat) r.together = try memory.take(u8, 4 * widest + 4096);
         r.strings = try memory.take(u8, 4 * widest + 4096 + 3 * @max(how.heads[0].len, how.heads[1].len));
         const most = 4 * widest + (1 << 20);
         r.tokens = try memory.take(u32, most + 2);
@@ -134,8 +176,15 @@ pub const Rows = struct {
                     continue;
                 },
             };
-            const size = @min(got, how.context);
+            var size: usize = @min(got, how.context);
             var any = false;
+            // A picture is there as a whole or not at all.
+            for (r.now[0..r.now_n], 0..) |*s, i| if (s.at + s.tokens() > size) {
+                size = @min(size, s.at - 1);
+                r.now_n = i;
+                r.filled += @intFromBool(i == 0);
+                break;
+            };
             if (how.ask) {
                 if (size < got) {
                     r.long += 1;
@@ -158,6 +207,15 @@ pub const Rows = struct {
             const keep = try memory.take(u32, size);
             @memcpy(keep, r.tokens[0..size]);
             r.list[n] = keep;
+            if (how.sights != null) {
+                const own = try memory.take(Shown, r.now_n);
+                @memcpy(own, r.now[0..r.now_n]);
+                r.seen[n] = own;
+                var squares: usize = 0;
+                for (own) |*s| squares += 4 * s.tokens();
+                r.most_seen = @max(r.most_seen, own.len);
+                r.most_squares = @max(r.most_squares, squares);
+            }
             if (marks) r.good[n] = r.marked;
             n += 1;
             r.longest = @max(r.longest, size);
@@ -307,6 +365,132 @@ pub const Rows = struct {
         };
         return s;
     }
+
+    // ── Pictures ────────────────────────────────────────────────────────
+
+    /// The length of a line without the pictures that lie in it.
+    fn wordsOf(l: []const u8) usize {
+        const before = ";base64,";
+        var n = l.len;
+        var at: usize = 0;
+        while (std.mem.indexOfPos(u8, l, at, before)) |from| {
+            const end = std.mem.indexOfScalarPos(u8, l, from, '"') orelse l.len;
+            n -= end - (from + before.len);
+            at = end;
+        }
+        return n;
+    }
+    fn isPicture(part: Json) bool {
+        const kind = part.get("type");
+        return kind.is("image") or kind.is("image_url") or !kind.there() and part.get("image").there();
+    }
+    fn sourceOf(part: Json) Json {
+        return for ([_][]const u8{ "image", "image_url", "url", "path" }) |name| {
+            if (part.get(name).there()) break part.get(name);
+        } else Json{};
+    }
+    fn sayMore(r: *Rows, s: []const u8) Bad!void {
+        if (s.len > r.together.len - r.together_n) return error.TextTooLong;
+        @memcpy(r.together[r.together_n..][0..s.len], s);
+        r.together_n += s.len;
+    }
+    fn showIt(r: *Rows, v: Json, how: *const How) Bad!void {
+        const by = &how.sights.?;
+        if (r.now_n == r.now.len) return error.BadRow;
+        r.now[r.now_n] = .{ .what = try by.find(by.context, v) orelse return error.BadRow };
+        r.now_n += 1;
+        try r.sayMore(by.sign);
+    }
+    /// The messages of a row; `count` of them. Their texts may be lists of
+    /// parts, with pictures among them. The pictures of `images` go where a
+    /// part names none itself, or all before the words of the first user.
+    fn conversation(r: *Rows, w: *const words.Words, v: Json, how: *const How) Bad!usize {
+        r.now_n = 0;
+        r.together_n = 0;
+        var given = v.get("images").items();
+        var left: usize = 0;
+        while (given.next() != null) left += 1;
+        given = v.get("images").items();
+        var places: usize = 0;
+        var it = v.get("messages").items();
+        while (it.next()) |m| {
+            var parts = m.get("content").items();
+            while (parts.next()) |p| if (isPicture(p)) {
+                places += @intFromBool(!sourceOf(p).there());
+                if (how.sights != null) continue;
+                r.blind += 1;
+                return error.BadRow;
+            };
+        }
+        if (left > 0 and how.sights == null) {
+            r.blind += 1;
+            return error.BadRow;
+        }
+        if (places > 0 and places != left) return error.BadRow;
+        var before = places == 0 and left > 0;
+        var count: usize = 0;
+        it = v.get("messages").items();
+        while (it.next()) |m| {
+            if (count == r.messages.len) return error.BadRow;
+            const role = m.get("role");
+            const own = m.get("content");
+            const first = before and role.is("user");
+            var text: []const u8 = undefined;
+            if (first or own.isArray()) {
+                const from = r.together_n;
+                if (first) while (given.next()) |x| try r.showIt(x, how);
+                before = before and !first;
+                if (!own.isArray()) try r.sayMore(try r.string(w, own));
+                var parts = own.items();
+                while (parts.next()) |p| {
+                    if (isPicture(p)) {
+                        // What the model itself says holds none.
+                        if (role.is("assistant") or role.is("system")) return error.BadRow;
+                        const source = sourceOf(p);
+                        try r.showIt(if (source.there()) source else given.next() orelse return error.BadRow, how);
+                    } else try r.sayMore(try r.string(w, if (p.isString()) p else p.get("text")));
+                }
+                text = r.together[from..r.together_n];
+            } else text = try r.string(w, own);
+            r.messages[count] = .{ .role = role.word(), .content = text, .mark = if (role.is("assistant")) from_model else from_user };
+            count += 1;
+        }
+        return if (count == 0 or before) error.BadRow else count;
+    }
+    /// Makes room for the tokens of the pictures among the first `n`. They
+    /// and the signs around them are never learned.
+    fn spread(r: *Rows, n: usize, pad: u32) Bad!usize {
+        const all = r.now[0..r.now_n];
+        var signs: usize = 0;
+        for (r.tokens[0..n]) |t| signs += @intFromBool(t & ~learned == pad);
+        // The words of a row may hold the sign as well.
+        if (signs != all.len) return error.BadRow;
+        var to = n;
+        for (all) |*s| to += s.tokens() - 1;
+        if (to > r.tokens.len) return error.TokenCapacity;
+        const end = to;
+        var from = n;
+        var left = all.len;
+        var behind = false;
+        while (from > 0) {
+            from -= 1;
+            const t = r.tokens[from];
+            if (t & ~learned == pad) {
+                left -= 1;
+                to -= all[left].tokens();
+                @memset(r.tokens[to..][0..all[left].tokens()], pad);
+                all[left].at = @intCast(to);
+                behind = true;
+                continue;
+            }
+            to -= 1;
+            const beside = behind or from > 0 and r.tokens[from - 1] & ~learned == pad;
+            r.tokens[to] = if (beside) t & ~learned else t;
+            behind = false;
+        }
+        return end;
+    }
+
     fn row(r: *Rows, w: *const words.Words, template: *const jinja.Template, v: Json, how: *const How) Bad!usize {
         var n: usize = 0;
         if (how.form == .text) {
@@ -355,21 +539,14 @@ pub const Rows = struct {
             r.messages[1] = .{ .role = "assistant", .content = try r.string(w, v.get("output")), .mark = from_model };
             count = 2;
         } else {
-            var it = v.get("messages").items();
-            while (it.next()) |m| {
-                if (count == r.messages.len) return error.BadRow;
-                const role = m.get("role");
-                r.messages[count] = .{ .role = role.word(), .content = try r.string(w, m.get("content")), .mark = if (role.is("assistant")) from_model else from_user };
-                count += 1;
-            }
-            if (count == 0) return error.BadRow;
+            count = try r.conversation(w, v, how);
         }
         const out = try r.room.render(template, &.{ .messages = r.messages[0..count], .bos = w.bos_text, .eos = w.eos_text });
         n = try r.put(w, out.text, out.marks, 0);
         if (!how.answers_only) for (r.tokens[0..n]) |*t| {
             t.* |= learned;
         };
-        return n;
+        return if (how.sights) |*by| r.spread(n, by.pad) else n;
     }
     /// Tokens of a text with the model's own signs in it. What the model says
     /// is learned, and the sign with which it ends.
@@ -390,7 +567,7 @@ pub const Rows = struct {
             if (marks.len > 0) {
                 var byte = from;
                 for (r.tokens[start..n], start..) |*t, i| {
-                    const end = @min(at, byte + @max(1, w.sizes[t.*]));
+                    const end: usize = @min(at, byte + @max(1, w.sizes[t.*]));
                     var said = false;
                     var asked = false;
                     for (marks[byte..end]) |m| {
@@ -430,9 +607,26 @@ pub const Room = struct {
     segments: []model.Segment,
     /// The row of each segment.
     rows: []u32,
+    /// Of a model that sees: the pictures of the line, their numbers, and
+    /// the places of the tokens.
+    pictures: []model.Picture = &.{},
+    which: []u32 = &.{},
+    axes: [][3]u32 = &.{},
 
     pub fn init(memory: *Memory, most: usize) error{NotEnoughMemory}!Room {
         return .{ .tokens = try memory.take(u32, most), .targets = try memory.take(i32, most), .segments = try memory.take(model.Segment, most_joined), .rows = try memory.take(u32, most_joined) };
+    }
+    pub fn sees(r: *Room, memory: *Memory, pictures: usize) error{NotEnoughMemory}!void {
+        r.pictures = try memory.take(model.Picture, pictures);
+        r.which = try memory.take(u32, pictures);
+        r.axes = try memory.take([3]u32, r.tokens.len);
+    }
+    /// The pictures of a row that begins at `at`; `n` are there already.
+    fn show(r: *const Room, list: []const Shown, at: usize, n: usize) void {
+        for (list, r.pictures[n..][0..list.len], r.which[n..][0..list.len]) |*s, *p, *o| {
+            p.* = .{ .at = @intCast(at + s.at), .high = s.what.high, .wide = s.what.wide, .dots = &.{} };
+            o.* = s.what.which;
+        }
     }
     fn segment(r: *const Room, row: []const u32, which: usize, at: usize, part: usize) void {
         r.segments[part] = .{ .start = @intCast(at), .end = @intCast(at + row.len) };
@@ -479,12 +673,19 @@ pub const Stream = struct {
     pub fn next(s: *Stream, room: ?*const Room) ?model.Line {
         var n: usize = 0;
         var parts: usize = 0;
+        var shown: usize = 0;
         const split = s.rows.split;
         const each: usize = if (split.len > 0) 2 else 1;
         while (s.look()) |which| {
             const row = s.rows.list[which];
             if (parts > 0 and (n + row.len > s.joined or parts == most_joined)) break;
             if (room) |r| {
+                if (s.rows.seen.len > 0) {
+                    const list = s.rows.seen[which];
+                    if (shown + list.len > r.pictures.len) break;
+                    r.show(list, n, shown);
+                    shown += list.len;
+                }
                 if (each == 2) r.segment(row[split[which]..], which, n + split[which], parts + 1);
                 r.segment(if (each == 2) row[0..split[which]] else row, which, n, parts);
             }
@@ -493,7 +694,14 @@ pub const Stream = struct {
             s.given += 1;
         }
         if (parts == 0) return null;
-        return if (room) |r| r.line(n, parts) else .{ .tokens = &.{}, .segments = &.{}, .targets = &.{} };
+        const r = room orelse return .{ .tokens = &.{}, .segments = &.{}, .targets = &.{} };
+        var out = r.line(n, parts);
+        if (r.axes.len > 0) {
+            out.pictures = r.pictures[0..shown];
+            out.axes = r.axes[0..n];
+            eyes.axes(out.segments, out.pictures, r.axes[0..n]);
+        }
+        return out;
     }
     /// The prompts of these rows with answers to others, as many as fit in
     /// `most` tokens; `at` moves on. Null: the end.
@@ -614,4 +822,78 @@ test "rows: only answers are learned, long ones are cut, bad ones skipped" {
     try t.expectEqualSlices(u32, &.{ 2, 0, 1, 7, 2, 2, 2, 7 }, S.rows.list[0]);
     try t.expectEqualSlices(u32, &.{ 2, 1, 7, 2, 7, 0, 7 }, S.rows.list[1]);
     try t.expect(S.rows.cuts[0][0] == 4 and S.rows.cuts[0][1] == 8 and S.rows.cuts[1][0] == 3 and S.rows.cuts[1][1] == 5);
+}
+
+test "rows with pictures: in parts, beside the messages, too large, and for a model that does not see" {
+    const t = std.testing;
+    const S = struct {
+        var memory: Memory = .{};
+        var w: words.Words = .{};
+        var template: jinja.Template = .{};
+        var rows: Rows = .{};
+        // "x" has 2 by 3 tokens, "y" one, others are not there.
+        fn find(_: *anyopaque, v: Json) error{NotEnoughMemory}!?Found {
+            const own = if (v.isObject()) v.get("url") else v;
+            return if (own.is("x")) .{ .which = 0, .high = 4, .wide = 6 } else if (own.is("y")) .{ .which = 1, .high = 2, .wide = 2 } else null;
+        }
+    };
+    defer S.memory.close();
+    const main = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1,\"c\":2,\"u\":3,\"\u{120}\":4,\"\u{10a}\":5,\"s\":8},\"merges\":[]},\"added_tokens\":[{\"id\":6,\"content\":\"<s>\"},{\"id\":7,\"content\":\"<e>\"},{\"id\":9,\"content\":\"<v>\"},{\"id\":10,\"content\":\"<p>\"},{\"id\":11,\"content\":\"<w>\"}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false}}";
+    try S.w.open(&S.memory, main, "{\"eos_token\":\"<e>\"}", "{% for m in messages %}<s>{{ m.role[0] }}\n{{ m.content }}\n<e>\n{% endfor %}");
+    try S.template.read(S.w.template);
+    const reply = ",{\"role\":\"assistant\",\"content\":\"ca\"}]";
+    const text =
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"a\",\"image\":null},{\"type\":\"image\",\"image\":\"x\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"y\"}},{\"type\":\"text\",\"text\":\"b\"}]}" ++ reply ++ "}\n" ++
+        // Beside the messages: before the words, or where a part waits for it.
+        "{\"images\":[\"y\"],\"messages\":[{\"role\":\"user\",\"content\":\"b\"}" ++ reply ++ "}\n" ++
+        "{\"images\":[\"y\"],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"b\"},{\"type\":\"image\"}]}" ++ reply ++ "}\n" ++
+        // No picture at all is well, too.
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"b\"}" ++ reply ++ "}\n" ++
+        // One that is not there, one too many, the sign as a word, and one the model shows.
+        "{\"images\":[\"z\"],\"messages\":[{\"role\":\"user\",\"content\":\"b\"}" ++ reply ++ "}\n" ++
+        "{\"images\":[\"y\",\"y\"],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\"}]}" ++ reply ++ "}\n" ++
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"<p>\"}" ++ reply ++ "}\n" ++
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"b\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"image\",\"image\":\"y\"}]}]}\n";
+    const by: Finder = .{ .context = &S.rows, .find = S.find, .sign = "<v><p><w>", .pad = 10 };
+    try S.rows.read(&S.memory, &S.w, &S.template, text, .{ .form = .chat, .context = 64, .sights = by });
+    try t.expect(S.rows.list.len == 4 and S.rows.skipped == 4 and S.rows.blind == 0);
+    try t.expect(S.rows.most_seen == 2 and S.rows.most_squares == 28);
+    const l = learned;
+    const p = 10;
+    const answer = [_]u32{ 6, 0, 5, 2 | l, 0 | l, 5 | l, 7 | l, 5 };
+    try t.expectEqualSlices(u32, &([_]u32{ 6, 3, 5, 0, 9, p, p, p, p, p, p, 11, 9, p, 11, 1, 5, 7, 5 } ++ answer), S.rows.list[0]);
+    try t.expect(S.rows.seen[0][0].at == 5 and S.rows.seen[0][1].at == 13 and S.rows.seen[0][1].what.which == 1);
+    try t.expectEqualSlices(u32, &([_]u32{ 6, 3, 5, 9, p, 11, 1, 5, 7, 5 } ++ answer), S.rows.list[1]);
+    try t.expectEqualSlices(u32, &([_]u32{ 6, 3, 5, 1, 9, p, 11, 5, 7, 5 } ++ answer), S.rows.list[2]);
+    try t.expect(S.rows.seen[3].len == 0);
+
+    var room = try Room.init(&S.memory, 64);
+    try room.sees(&S.memory, 2);
+    var s = try Stream.init(&S.memory, &S.rows, null, 0, 4);
+    const line = s.next(&room).?;
+    try t.expect(line.pictures.len == 2 and line.pictures[0].wide == 6 and room.which[1] == 1 and line.axes.len == line.tokens.len);
+    // Two down, three across; then on from the longer side.
+    try t.expectEqual([3]u32{ 5, 6, 7 }, line.axes[10]);
+    try t.expectEqual([3]u32{ 8, 8, 8 }, line.axes[11]);
+    try t.expectEqual(1, s.next(&room).?.pictures.len);
+
+    // Everything is learned, but no picture and no sign of one.
+    S.rows = .{};
+    try S.rows.read(&S.memory, &S.w, &S.template, text, .{ .form = .chat, .context = 64, .sights = by, .answers_only = false });
+    try t.expectEqualSlices(u32, &.{ 6 | l, 3 | l, 5 | l, 9, p, 11, 1 | l, 5 | l }, S.rows.list[1][0..8]);
+
+    // A picture that does not fit goes with all that follows it.
+    S.rows = .{};
+    try S.rows.read(&S.memory, &S.w, &S.template, text, .{ .form = .chat, .context = 18, .sights = by, .answers_only = false });
+    try t.expectEqualSlices(u32, &.{ 6 | l, 3 | l, 5 | l, 0 | l, 9, p, p, p, p, p, p, 11, 9, p, 11, 1 | l, 5 | l, 7 | l }, S.rows.list[0]);
+    S.rows = .{};
+    try S.rows.read(&S.memory, &S.w, &S.template, text, .{ .form = .chat, .context = 8, .sights = by, .answers_only = false });
+    try t.expect(S.rows.filled == 1 and S.rows.seen[0].len == 0);
+    try t.expectEqualSlices(u32, &.{ 6 | l, 3 | l, 5 | l, 0 | l }, S.rows.list[0]);
+
+    // A model that does not see still reads the words in parts.
+    S.rows = .{};
+    const parts = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"b\"}]}" ++ reply ++ "}\n";
+    try S.rows.read(&S.memory, &S.w, &S.template, text ++ parts, .{ .form = .chat, .context = 64 });
+    try t.expect(S.rows.blind == 6 and S.rows.list.len == 3 and S.rows.seen.len == 0);
 }

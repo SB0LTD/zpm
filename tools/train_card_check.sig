@@ -9,7 +9,7 @@
 //!   train_card_check size SIZE CONTEXT        the memory only, without a card
 //!
 //! `speed` trains adapters on a model of made-up weights, SIZE one of 135m,
-//! 1b, 3b, 4b, 8b, and says how fast it goes and what memory it takes; the
+//! 1b, 3b, 4b, 8b, qwen3.5 (that of 0.8b), and says how fast it goes and what memory it takes; the
 //! same line twice must give the same numbers. `parts` adds the time of each
 //! kernel, which makes the whole slower. Ends with PASS or FAIL.
 const std = @import("std");
@@ -96,12 +96,13 @@ fn products(rows: usize, cols: usize, inner: usize) !bool {
 }
 extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
 fn shapeOf(name: []const u8) ?model.Shape {
-    const Name = enum { @"135m", @"1b", @"3b", @"4b", @"8b" };
+    const Name = enum { @"135m", @"1b", @"3b", @"4b", @"8b", @"qwen3.5" };
     return switch (std.meta.stringToEnum(Name, name) orelse return null) {
         .@"135m" => .{ .vocab = 49152, .width = 576, .layers = 30, .heads = 9, .groups = 3, .head = 64, .inner = 1536, .eps = 1e-5, .tied = true },
         .@"1b" => .{ .vocab = 128256, .width = 2048, .layers = 16, .heads = 32, .groups = 8, .head = 64, .inner = 8192, .eps = 1e-5, .tied = true },
         .@"3b" => .{ .vocab = 128256, .width = 3072, .layers = 28, .heads = 24, .groups = 8, .head = 128, .inner = 8192, .eps = 1e-5, .tied = true },
         .@"4b" => .{ .vocab = 151936, .width = 2560, .layers = 36, .heads = 32, .groups = 8, .head = 128, .inner = 9728, .eps = 1e-6, .qk_norm = true, .tied = true },
+        .@"qwen3.5" => .{ .vocab = 248320, .width = 1024, .layers = 24, .heads = 8, .groups = 2, .head = 256, .inner = 3584, .eps = 1e-6, .qk_norm = true, .tied = true, .gated = true, .delta = .{ .keys = 16, .key = 128, .values = 16, .value = 128, .kernel = 4 } },
         .@"8b" => .{ .vocab = 151936, .width = 4096, .layers = 36, .heads = 32, .groups = 8, .head = 128, .inner = 12288, .eps = 1e-6, .qk_norm = true },
     };
 }
@@ -114,35 +115,48 @@ fn speed(size: []const u8, context: usize, all_more: []const u8, only_size: bool
     // Every matrix is made of the same few numbers: only their count matters.
     const row = try memory.take(f32, @max(s.width, s.inner));
     for (row, 0..) |*x, i| x.* = @floatCast((random.unit(1, i) - 0.5) * 0.04);
-    const blocks = try memory.take(u8, s.inner * s.width / 32 * 18);
+    const blocks = try memory.take(u8, @max(s.inner, s.heads * s.query(), s.delta.mixed()) * s.width / 32 * 18);
     for (blocks, 0..) |*b, i| b.* = @truncate(random.mix(2, i));
     for (0..blocks.len / 18) |i| std.mem.writeInt(u16, blocks[i * 18 ..][0..2], @bitCast(@as(f16, 0.002)), .little);
     const ones = try memory.take(f32, @max(s.width, s.head));
     @memset(ones, 1);
-    const turns = try memory.take(f64, s.head / 2);
-    for (turns, 0..) |*t, i| t.* = std.math.pow(f64, 1e6, -2 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(s.head)));
+    // Qwen3.5 turns a quarter of each head.
+    const turns = try memory.take(f64, if (s.gated) s.head / 8 else s.head / 2);
+    for (turns, 0..) |*t, i| t.* = std.math.pow(f64, 1e6, -2 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(2 * turns.len)));
     const layers = try memory.take(model.Layer(f32), s.layers);
-    const params = try memory.take(model.Param(f32), s.layers * model.module_count * 2);
+    const params_room = try memory.take(model.Param(f32), s.layers * model.module_count * 2);
+    var count: u32 = 0;
     var numbers: usize = 0;
-    const wide = s.heads * s.head;
-    const narrow = s.groups * s.head;
-    const sizes = [_][2]usize{ .{ wide, s.width }, .{ narrow, s.width }, .{ narrow, s.width }, .{ s.width, wide }, .{ s.inner, s.width }, .{ s.inner, s.width }, .{ s.width, s.inner } };
     for (layers, 0..) |*l, i| {
         l.* = .{ .first = .{ .gain = ones[0..s.width] }, .second = .{ .gain = ones[0..s.width] } };
+        const state = s.delta.keys > 0 and i % 4 != 3;
+        if (state) {
+            const e = &s.delta;
+            const sums = try memory.take(f32, e.mixed() * e.kernel);
+            for (sums, 0..) |*x, j| x.* = @floatCast(random.unit(5, j) * 0.5);
+            const zeros = try memory.take(f32, e.values);
+            @memset(zeros, 0);
+            l.still = .{ .sums = sums, .rate = zeros, .step = zeros, .gain = ones[0..e.value] };
+        }
         if (s.qk_norm) {
             l.q = .{ .gain = ones[0..s.head] };
             l.k = .{ .gain = ones[0..s.head] };
         }
-        for (&l.linear, sizes, 0..) |*x, z, k| {
-            const at: u32 = @intCast((i * model.module_count + k) * 2);
+        for (&l.linear, std.enums.values(model.Module)) |*x, m| {
+            const z = s.sizeOf(m, state);
+            if (z[0] == 0) continue;
+            const at = count;
+            count += 2;
             x.* = .{ .out = z[0], .in = z[1], .weight = .{ .packed_rows = .{ .type = .q4_0, .bytes = blocks[0 .. z[0] * z[1] / 32 * 18] } }, .a = at, .b = at + 1 };
-            for (params[at..][0..2], [_][2]usize{ .{ rank, z[1] }, .{ z[0], rank } }, 0..) |*p, q, both| {
+            for (params_room[at..][0..2], [_][2]usize{ .{ rank, z[1] }, .{ z[0], rank } }, 0..) |*p, q, both| {
                 p.* = .{ .rows = q[0], .cols = q[1], .w = try memory.take(f32, q[0] * q[1]) };
                 for (p.w, 0..) |*w, j| w.* = if (both == 0) row[j % row.len] else 0;
                 numbers += p.w.len;
             }
         }
     }
+    // A layer has only some of the modules.
+    const params = params_room[0..count];
     const rows: train.matrix.Rows(f32) = .of(row.ptr, 0);
     const S = struct {
         var m: model.Model(f32) = undefined;

@@ -30,6 +30,8 @@ pub const Team = enum {
     recall,
     words,
     choose,
+    still,
+    still_back,
     adam8,
     lion8,
     moment8,
@@ -42,6 +44,7 @@ pub fn words(comptime k: Team) usize {
         // A block of the card has 24576 of these.
         .queries_back_64, .keys_back_64 => 176 * (64 + 8) + 64,
         .queries_back_128, .keys_back_128 => 176 * (128 + 8) + 64,
+        .still, .still_back => still_words,
         .recall, .words, .choose, .adam8, .lion8, .moment8 => 16,
     };
 }
@@ -60,6 +63,8 @@ pub inline fn body(comptime k: Team, t: u32, group: u32, a: Args, s: Shared) voi
         .recall => recall(t, group, &a, s),
         .words => wordLoss(t, group, &a, s),
         .choose => choose(t, group, &a, s),
+        .still => still(t, group, &a, s),
+        .still_back => stillBack(t, group, &a, s),
         .adam8 => inEight(.adam, t, group, &a, s),
         .lion8 => inEight(.lion, t, group, &a, s),
         .moment8 => inEight(.muon, t, group, &a, s),
@@ -604,6 +609,259 @@ inline fn attendBack(comptime way: enum { queries, keys }, comptime lanes: u32, 
                 if (way == .keys) at(f32, a.p[7])[to] = second[m][q * 2 + i];
             }
         };
+    }
+}
+
+// ── Layers with a state ─────────────────────────────────────────────────────
+
+/// The rule of delta.sig. The columns of a head's state do not know of each
+/// other, so a block has `still_columns` of them, and all numbers of a key.
+pub const still_columns = 32;
+pub const still_keys = 128;
+/// Tokens between two states that are kept for the way back.
+pub const still_chunk = 32;
+const still_state = still_keys * still_columns;
+// Shared, in 16 bits: the state, the pull on it, key, query, and what the
+// columns have.
+const pull_at = still_state * 2;
+const key_at = pull_at * 2;
+const query_at = key_at + still_keys * 2;
+const add_at = query_at + still_keys * 2;
+const read_at = add_at + still_columns * 2;
+const dy_at = read_at + still_columns * 2;
+const still_words = dy_at + still_columns * 2;
+
+pub inline fn stillBlocks(heads: usize, value: usize) usize {
+    return heads * stillSlices(value);
+}
+pub inline fn stillSlices(value: usize) usize {
+    return (value + still_columns - 1) / still_columns;
+}
+/// Bytes of the states that `still` marks and `still_back` needs: those at the
+/// start of each chunk, and behind them all of one chunk.
+pub fn stillBytes(blocks: usize, tokens: usize) usize {
+    return blocks * ((tokens + still_chunk - 1) / still_chunk + still_chunk) * still_state * 4;
+}
+/// Bytes of what `still_back` leaves for the kernels after it: for each block
+/// and token the pulls on query and key, and behind them all four times the
+/// pulls on g and beta, to be added up.
+pub fn stillPulls(blocks: usize, tokens: usize) usize {
+    return blocks * tokens * (2 * still_keys + 8) * 4;
+}
+/// Where a number of the state is, so that 32 threads read 32 banks, both when
+/// they have a key's number each and when they go along their columns.
+inline fn spot(comptime from: u32, i: u32, j: u32) u32 {
+    return from + 2 * (i * still_columns + (i + i / 32 * 8 + j) % still_columns);
+}
+/// What a block of `still` and `still_back` works on.
+const Still = struct {
+    n: u32,
+    head: u32,
+    /// Its first column in the head.
+    first: u32,
+    value: u32,
+    line: u32,
+    /// Of the thread: a quarter of a column, and a number of the key.
+    column: u32,
+    quarter: u32,
+    lane: u32,
+    mine: bool,
+    queries: u64,
+    keys: u64,
+    values: u64,
+    rates: u64,
+    segments: u64,
+
+    inline fn init(t: u32, group: u32, a: *const Args) Still {
+        const slices = (a.n[3] + still_columns - 1) / still_columns;
+        const head = group / slices;
+        const key = head * a.n[1] / a.n[2];
+        const row = 4 * still_keys * @as(u64, a.n[0]);
+        const first = group % slices * still_columns;
+        const column = t / 32 * 8 + t % 32 / 4;
+        return .{
+            .n = a.n[0],
+            .head = head,
+            .first = first,
+            .value = a.n[3],
+            .line = a.n[4],
+            .column = column,
+            .quarter = t % 4 * 32,
+            .lane = t,
+            .mine = first + column < a.n[3],
+            .queries = a.p[0] + key * row,
+            .keys = a.p[0] + (a.n[1] + key) * row,
+            .values = a.p[1] + 4 * @as(u64, a.n[5] + head * a.n[3] + first),
+            .rates = a.p[2] + 8 * @as(u64, head) * a.n[0],
+            .segments = a.p[4],
+        };
+    }
+    inline fn segment(b: *const Still, token: u32) [2]u32 {
+        return at([2]u32, b.segments)[token];
+    }
+    /// The token's query and key for all threads; the thread's own.
+    inline fn bring(b: *const Still, token: u32, s: Shared) [2]f32 {
+        const from = @as(u64, token) * still_keys + b.lane;
+        const own: [2]f32 = .{ at(f32, b.queries)[from], at(f32, b.keys)[from] };
+        cell(f32, s, query_at + b.lane * 2).* = own[0];
+        cell(f32, s, key_at + b.lane * 2).* = own[1];
+        return own;
+    }
+    inline fn clear(b: *const Still, comptime from: u32, s: Shared) void {
+        var j: u32 = 0;
+        while (j < still_columns) : (j += 1) cell(f32, s, spot(from, b.lane, j)).* = 0;
+    }
+    /// The state to the card's memory, or back.
+    inline fn keep(b: *const Still, to: u64, s: Shared) void {
+        const row = at(f32, to + 4 * still_columns * @as(u64, b.lane));
+        var j: u32 = 0;
+        while (j < still_columns) : (j += 1) row[j] = cell(f32, s, spot(0, b.lane, j)).*;
+    }
+    inline fn fetch(b: *const Still, from: u64, s: Shared) void {
+        const row = at(f32, from + 4 * still_columns * @as(u64, b.lane));
+        var j: u32 = 0;
+        while (j < still_columns) : (j += 1) cell(f32, s, spot(0, b.lane, j)).* = row[j];
+    }
+    inline fn valueAt(b: *const Still, token: u32) f32 {
+        return if (b.mine) at(f32, b.values)[@as(u64, token) * b.line + b.column] else 0;
+    }
+    /// The four threads of a column add up.
+    inline fn four(x: f32) f32 {
+        const y = x + other(x, 1);
+        return y + other(y, 2);
+    }
+    /// A token goes into the state; what the query then reads of the column.
+    inline fn step(b: *const Still, token: u32, s: Shared) f32 {
+        const now = at(f32, b.rates + 8 * @as(u64, token));
+        const g = now[0];
+        var r: f32 = 0;
+        var m: u32 = 0;
+        while (m < 32) : (m += 1) r += cell(f32, s, key_at + (b.quarter + m) * 2).* * cell(f32, s, spot(0, b.quarter + m, b.column)).*;
+        const add = now[1] * (b.valueAt(token) - g * four(r));
+        var y: f32 = 0;
+        m = 0;
+        while (m < 32) : (m += 1) {
+            const to = cell(f32, s, spot(0, b.quarter + m, b.column));
+            const x = to.* * g + cell(f32, s, key_at + (b.quarter + m) * 2).* * add;
+            to.* = x;
+            y += x * cell(f32, s, query_at + (b.quarter + m) * 2).*;
+        }
+        return four(y);
+    }
+};
+
+/// p: queries and keys of length one [row][token][still_keys], values, {g,
+/// beta} [head][token], out [token][head][value], segments, where the states
+/// before every `still_chunk`th token go (0: nowhere); all f32.
+/// n: tokens, heads of keys, of values, size of a value, line of `values`, its
+/// first column.
+inline fn still(t: u32, group: u32, a: *const Args, s: Shared) void {
+    if (group >= stillBlocks(a.n[2], a.n[3])) return;
+    const b: Still = .init(t, group, a);
+    const chunks = (b.n + still_chunk - 1) / still_chunk;
+    var token: u32 = 0;
+    while (token < b.n) : (token += 1) {
+        _ = b.bring(token, s);
+        if (b.segment(token)[0] == token) b.clear(0, s);
+        if (a.p[5] != 0 and token % still_chunk == 0) b.keep(a.p[5] + 4 * still_state * (@as(u64, group) * chunks + token / still_chunk), s);
+        wait();
+        const y = b.step(token, s);
+        if (b.mine and b.quarter == 0) at(f32, a.p[3])[(@as(u64, token) * a.n[2] + b.head) * b.value + b.first + b.column] = y;
+        wait();
+    }
+}
+/// Its way back, from the last token to the first; the states of a chunk are
+/// worked out again from the one before it.
+/// p: queries and keys, values, {g, beta}, dy [token][head][value], segments,
+/// states as `still` marked them with room behind, out (`stillPulls`), the
+/// pull on `values` in the same places. n: as `still`.
+inline fn stillBack(t: u32, group: u32, a: *const Args, s: Shared) void {
+    const blocks: u32 = @intCast(stillBlocks(a.n[2], a.n[3]));
+    if (group >= blocks) return;
+    const b: Still = .init(t, group, a);
+    const chunks = (b.n + still_chunk - 1) / still_chunk;
+    const marks = a.p[5] + 4 * still_state * @as(u64, group) * chunks;
+    const inside = a.p[5] + 4 * still_state * (@as(u64, blocks) * chunks + @as(u64, group) * still_chunk);
+    const sums = a.p[6] + 8 * still_keys * @as(u64, blocks) * b.n;
+    const dv = a.p[7] + 4 * @as(u64, a.n[5] + b.head * b.value + b.first);
+    var chunk = chunks;
+    while (chunk > 0) {
+        chunk -= 1;
+        const first = chunk * still_chunk;
+        const count: u32 = @min(still_chunk, b.n - first);
+        b.fetch(marks + 4 * still_state * @as(u64, chunk), s);
+        var i: u32 = 0;
+        while (i < count) : (i += 1) {
+            _ = b.bring(first + i, s);
+            if (b.segment(first + i)[0] == first + i) b.clear(0, s);
+            b.keep(inside + 4 * still_state * @as(u64, i), s);
+            wait();
+            _ = b.step(first + i, s);
+            wait();
+        }
+        while (i > 0) {
+            i -= 1;
+            const token = first + i;
+            const own = b.bring(token, s);
+            b.fetch(inside + 4 * still_state * @as(u64, i), s);
+            if (b.segment(token)[1] == token + 1) b.clear(pull_at, s);
+            if (t < still_columns) cell(f32, s, dy_at + t * 2).* = if (b.first + t < b.value) at(f32, a.p[3])[(@as(u64, token) * a.n[2] + b.head) * b.value + b.first + t] else 0;
+            wait();
+            // Along the columns.
+            const now = at(f32, b.rates + 8 * @as(u64, token));
+            const g = now[0];
+            const dy = cell(f32, s, dy_at + b.column * 2).*;
+            var r: f32 = 0;
+            var de: f32 = 0;
+            var m: u32 = 0;
+            while (m < 32) : (m += 1) {
+                const k = cell(f32, s, key_at + (b.quarter + m) * 2).*;
+                const pull = cell(f32, s, spot(pull_at, b.quarter + m, b.column));
+                const x = pull.* + cell(f32, s, query_at + (b.quarter + m) * 2).* * dy;
+                pull.* = x;
+                de += x * k;
+                r += k * cell(f32, s, spot(0, b.quarter + m, b.column)).*;
+            }
+            de = Still.four(de);
+            const past = b.valueAt(token) - g * Still.four(r);
+            var dbeta: f32 = 0;
+            if (b.quarter == 0) {
+                dbeta = de * past;
+                cell(f32, s, add_at + b.column * 2).* = now[1] * past;
+                cell(f32, s, read_at + b.column * 2).* = -now[1] * de;
+                if (b.mine) at(f32, dv)[@as(u64, token) * b.line + b.column] = now[1] * de;
+            }
+            wait();
+            // Along the numbers of the key.
+            var dq: f32 = 0;
+            var dk: f32 = 0;
+            var dg: f32 = 0;
+            var j: u32 = 0;
+            while (j < still_columns) : (j += 1) {
+                const was = cell(f32, s, spot(0, t, j)).*;
+                const pull = cell(f32, s, spot(pull_at, t, j));
+                const add = cell(f32, s, add_at + j * 2).*;
+                const dr = cell(f32, s, read_at + j * 2).*;
+                dq += (was * g + own[1] * add) * cell(f32, s, dy_at + j * 2).*;
+                dk += pull.* * add + was * g * dr;
+                const x = pull.* + own[1] * dr;
+                dg += x * was;
+                pull.* = x * g;
+            }
+            const to = @as(u64, group) * b.n + token;
+            at(f32, a.p[6])[to * 2 * still_keys + t] = dq;
+            at(f32, a.p[6])[(to * 2 + 1) * still_keys + t] = dk;
+            inline for (.{ 1, 2, 4, 8, 16 }) |by| {
+                dg += other(dg, by);
+                dbeta += other(dbeta, by);
+            }
+            if (t % 32 == 0) {
+                const sum = at(f32, sums + 32 * to) + t / 32 * 2;
+                sum[0] = dg;
+                sum[1] = dbeta;
+            }
+            wait();
+        }
     }
 }
 

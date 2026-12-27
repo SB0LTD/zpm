@@ -331,7 +331,7 @@ pub const Engine = struct {
         const some = e.stage.len / size;
         var row: usize = 0;
         while (row < rows) : (row += some) {
-            const now = @min(some, rows - row);
+            const now: usize = @min(some, rows - row);
             var part = from;
             part.above += row;
             if (!pack(bits, e.m.pool, part, now, cols, e.stage)) return error.NotANumber;
@@ -663,7 +663,7 @@ pub fn pack(bits: Bits, pool: *Pool, from: matrix.Rows(f32), rows: usize, cols: 
             var at: usize = 0;
             while (at < p.cols) : (at += 256) {
                 var room: [256]f32 = undefined;
-                const n = @min(256, p.cols - at);
+                const n: usize = @min(256, p.cols - at);
                 const got = p.from.part(row, at, room[0..n]);
                 for (0..n / 32) |k| {
                     const x = got[k * 32 ..][0..32];

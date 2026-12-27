@@ -115,7 +115,7 @@ pub const Coder = struct {
     pub fn words(c: *Coder, all: []const u8, out: []f32) !Words {
         try c.wake();
         c.d.used = 0;
-        var end = @min(all.len, most_text);
+        var end: usize = @min(all.len, most_text);
         // Not in the middle of a letter.
         while (end < all.len and end > 0 and all[end] & 0xc0 == 0x80) end -= 1;
         const t = try c.encoder.tokens(all[0..end], &c.ids);

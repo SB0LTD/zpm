@@ -56,7 +56,7 @@ pub fn Parts(comptime E: type) type {
                 var at: usize = 0;
                 while (at < b.cols) : (at += 256) {
                     var x: [256]f32 = undefined;
-                    const n = @min(256, b.cols - at);
+                    const n: usize = @min(256, b.cols - at);
                     for (out[at..][0..n], b.from.part(b.first + i, at, x[0..n])) |*o, v| o.* = kernels.toBrain(v);
                 }
                 @memset(out[b.cols..], 0);
@@ -69,7 +69,7 @@ pub fn Parts(comptime E: type) type {
             const room: [*]u16 = @ptrCast(@alignCast(e.stage.ptr));
             var row: usize = 0;
             while (row < rows) : (row += some) {
-                const now = @min(some, rows - row);
+                const now: usize = @min(some, rows - row);
                 e.m.pool.each(now, &Brain{ .from = from, .first = row, .cols = cols, .line = line, .to = room });
                 try store(e, to, row * line * 2, e.stage[0 .. now * line * 2]);
             }
@@ -281,7 +281,7 @@ pub fn Parts(comptime E: type) type {
             const some = (1 << 31) / line;
             var row: usize = 0;
             while (row < rows) : (row += some) {
-                const now = @min(some, rows - row);
+                const now: usize = @min(some, rows - row);
                 const size = cols * 4;
                 try e.d.run(.convert, now * line, args(.{ from + row * size, to + row * line * 2 }, .{ @backingInt(kind), cols, cols, line, @intFromBool(spread) }, .{}));
             }

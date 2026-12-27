@@ -88,6 +88,9 @@ pub inline fn exp(x: f32) f32 {
         : [x] "r" (y),
     );
 }
+pub inline fn sigmoid(x: f32) f32 {
+    return 1 / (1 + exp(-x));
+}
 pub inline fn log(x: f32) f32 {
     if (!card) return @log(x);
     return 0.6931471805599453 * asm ("lg2.approx.f32 %[r], %[x];"
@@ -313,7 +316,8 @@ pub const list = struct {
         const g = fromBrain(at(u16, a.p[0])[i]);
         at(u16, a.p[2])[i] = toBrain(g / (1 + exp(-g)) * fromBrain(at(u16, a.p[1])[i]));
     }
-    /// p: g, u, dz (f32), dg, du. n: width, line of what is bf16.
+    /// p: g, u, dz (f32), dg, du. n: width, line of what is bf16, 1 for du as
+    /// f32 without gaps.
     pub fn gate_back(i: u32, a: Args) void {
         const c = i % a.n[1];
         const from = @as(u64, i / a.n[1]) * a.n[0] + c;
@@ -327,7 +331,9 @@ pub const list = struct {
             dg = d * fromBrain(at(u16, a.p[1])[i]) * s * (1 + g * (1 - s));
         }
         at(u16, a.p[3])[i] = toBrain(dg);
-        at(u16, a.p[4])[i] = toBrain(du);
+        if (a.n[2] == 0) {
+            at(u16, a.p[4])[i] = toBrain(du);
+        } else if (c < a.n[0]) at(f32, a.p[4])[from] = du;
     }
     /// Leaves numbers out by chance. p: from, to. n: columns, line of `from`,
     /// line of `to`, kind of both, 1 to add, key (low, high), limit (low,
@@ -344,7 +350,9 @@ pub const list = struct {
     /// Sorted by head, and turned by the place in the segment:
     /// out[head][token][lane], bf16. p: x[token][head][size], turns (0: none)
     /// [place][pair]{cos, sin}, segments, out. n: size, heads, tokens, lanes,
-    /// 1 to put what bf16 leaves of each number behind them all, as bf16.
+    /// 1 to put what bf16 leaves of each number behind them all, as bf16; how
+    /// many of a head's numbers are turned, from the first on (0: all), 1 when
+    /// every token has its own turns.
     /// Without segments every token has its own turns, and the two of a pair
     /// lie side by side; else half a head apart.
     pub fn sort(i: u32, a: Args) void {
@@ -353,7 +361,7 @@ pub const list = struct {
         const token = i / a.n[3] % a.n[2];
         const head = i / a.n[3] / a.n[2];
         var y: f32 = 0;
-        if (lane < size) y = turned(at(f32, a.p[0] + 4 * (@as(u64, token) * a.n[1] + head) * size), lane, size, token, a.p[1], a.p[2], 1);
+        if (lane < size) y = turned(at(f32, a.p[0] + 4 * (@as(u64, token) * a.n[1] + head) * size), lane, size, token, a.p[1], a.p[2], 1, a.n[5], a.n[6] != 0);
         at(u16, a.p[3])[i] = toBrain(y);
         if (a.n[4] != 0) at(u16, a.p[3])[@as(u64, a.n[1]) * a.n[2] * a.n[3] + i] = toBrain(y - fromBrain(toBrain(y)));
     }
@@ -367,22 +375,23 @@ pub const list = struct {
         at(u16, a.p[1])[(head * a.n[2] + place) * a.n[0] + i % a.n[0]] = at(u16, a.p[0])[i];
     }
     /// The way back of the turns. p: x, turns (0: none), segments, out.
-    /// n: size, heads, kind of out, its line.
+    /// n: size, heads, kind of out, its line, how many are turned (0: all), 1
+    /// when every token has its own turns.
     pub fn turn_back(i: u32, a: Args) void {
         const size = a.n[0];
         const c = i % a.n[3];
         const token = i / a.n[3];
         const line = size * a.n[1];
-        store(a.n[2], a.p[3], i, if (c < line) turned(at(f32, a.p[0] + 4 * (@as(u64, token) * line + c / size * size)), c % size, size, token, a.p[1], a.p[2], -1) else 0);
+        store(a.n[2], a.p[3], i, if (c < line) turned(at(f32, a.p[0] + 4 * (@as(u64, token) * line + c / size * size)), c % size, size, token, a.p[1], a.p[2], -1, a.n[4], a.n[5] != 0) else 0);
     }
-    inline fn turned(x: anytype, lane: u32, size: u32, token: u32, turns: u64, segments: u64, way: f32) f32 {
-        if (turns == 0) return x[lane];
-        const half = size / 2;
+    inline fn turned(x: anytype, lane: u32, size: u32, token: u32, turns: u64, segments: u64, way: f32, some: u32, own: bool) f32 {
+        if (turns == 0 or some != 0 and lane >= some) return x[lane];
+        const half = (if (some != 0) some else size) / 2;
         if (segments == 0) {
             const t = at(f32, turns + 8 * (@as(u64, token) * half + lane / 2));
             return if (lane % 2 == 0) x[lane] * t[0] - x[lane + 1] * t[1] * way else x[lane] * t[0] + x[lane - 1] * t[1] * way;
         }
-        const place = token -% at(u32, segments)[2 * @as(u64, token)];
+        const place = if (own) token else token -% at(u32, segments)[2 * @as(u64, token)];
         const t = at(f32, turns + 8 * (@as(u64, place) * half + lane % half));
         return if (lane < half) x[lane] * t[0] - x[lane + half] * t[1] * way else x[lane] * t[0] + x[lane - half] * t[1] * way;
     }
@@ -399,6 +408,207 @@ pub const list = struct {
         const out = at(f32, a.p[3] + 8 * @as(u64, i));
         out[0] = at(f32, a.p[2])[i];
         out[1] = s;
+    }
+    // Gated attention.
+    /// Some columns of a matrix. p: x (f32), out. n: columns, line of x, the
+    /// first of them, kind of out.
+    pub fn columns(i: u32, a: Args) void {
+        store(a.n[3], a.p[1], i, at(f32, a.p[0])[@as(u64, i / a.n[0]) * a.n[1] + a.n[2] + i % a.n[0]]);
+    }
+    /// out = x sigmoid(g), all bf16. p: x, g, out.
+    pub fn shut(i: u32, a: Args) void {
+        at(u16, a.p[2])[i] = toBrain(fromBrain(at(u16, a.p[0])[i]) * sigmoid(fromBrain(at(u16, a.p[1])[i])));
+    }
+    /// p: x, g, the pull on `out` and then on x (f32), dg (f32).
+    pub fn shut_back(i: u32, a: Args) void {
+        const open = sigmoid(fromBrain(at(u16, a.p[1])[i]));
+        const d = &at(f32, a.p[2])[i];
+        at(f32, a.p[3])[i] = d.* * fromBrain(at(u16, a.p[0])[i]) * open * (1 - open);
+        d.* *= open;
+    }
+    /// Two matrices as one, `size` columns of each in turn. p: x, y (f32),
+    /// out (bf16). n: size.
+    pub fn join(i: u32, a: Args) void {
+        const c = i % (2 * a.n[0]);
+        const from = @as(u64, i / (2 * a.n[0])) * a.n[0];
+        at(u16, a.p[2])[i] = toBrain(if (c < a.n[0]) at(f32, a.p[0])[from + c] else at(f32, a.p[1])[from + c - a.n[0]]);
+    }
+
+    // Attention by the matrix of all scores, a head at a time, for heads that
+    // are too wide for the threads of a block.
+    inline fn seenBy(segments: u64, row: u64, column: u32) bool {
+        return column >= at(u32, segments)[2 * row] and column <= row;
+    }
+    /// Per token the log of the sum of its scores' powers. p: scores [token]
+    /// [token] (f32), segments, out. n: tokens. f0: factor of the scores.
+    pub fn tops(i: u32, a: Args) void {
+        const row = at(f32, a.p[0] + 4 * @as(u64, i) * a.n[0]);
+        const first = at(u32, a.p[1])[2 * @as(u64, i)];
+        var most: f32 = -3.0e38;
+        for (first..i + 1) |k| most = @max(most, row[k]);
+        var sum: f32 = 0;
+        for (first..i + 1) |k| sum += exp((row[k] - most) * a.f[0]);
+        at(f32, a.p[2])[i] = most * a.f[0] + log(sum);
+    }
+    /// p: scores, segments, what `tops` made, out (bf16). n: tokens, line of
+    /// out. f0: factor.
+    pub fn shares(i: u32, a: Args) void {
+        const c = i % a.n[1];
+        const row: u64 = i / a.n[1];
+        at(u16, a.p[3])[i] = if (c < a.n[0] and seenBy(a.p[1], row, c)) toBrain(exp(at(f32, a.p[0])[row * a.n[0] + c] * a.f[0] - at(f32, a.p[2])[row])) else 0;
+    }
+    /// Per token the mean pull. p: scores, segments, what `tops` made, pulls
+    /// [token][token] (f32), out. n: tokens. f0: factor.
+    pub fn pull_means(i: u32, a: Args) void {
+        const from = 4 * @as(u64, i) * a.n[0];
+        const row = at(f32, a.p[0] + from);
+        const pull = at(f32, a.p[3] + from);
+        const top = at(f32, a.p[2])[i];
+        var sum: f32 = 0;
+        for (at(u32, a.p[1])[2 * @as(u64, i)]..i + 1) |k| sum += exp(row[k] * a.f[0] - top) * pull[k];
+        at(f32, a.p[4])[i] = sum;
+    }
+    /// The pull on each score, times the factor. p: scores, segments, what
+    /// `tops` made, pulls, their means, out (bf16). n: tokens, line of out.
+    pub fn score_pulls(i: u32, a: Args) void {
+        const c = i % a.n[1];
+        const row: u64 = i / a.n[1];
+        var y: f32 = 0;
+        if (c < a.n[0] and seenBy(a.p[1], row, c)) {
+            const from = row * a.n[0] + c;
+            y = exp(at(f32, a.p[0])[from] * a.f[0] - at(f32, a.p[2])[row]) * (at(f32, a.p[3])[from] - at(f32, a.p[4])[row]) * a.f[0];
+        }
+        at(u16, a.p[5])[i] = toBrain(y);
+    }
+
+    // Layers with a state: delta.sig's, around the teams `still`.
+    /// The short sum of a channel. p: x (bf16), sums [channel][kernel],
+    /// segments. n: channels, kernel, line of x.
+    inline fn shortSum(a: *const Args, token: u32, channel: u32) f32 {
+        const w = at(f32, a.p[1] + 4 * @as(u64, channel) * a.n[1]);
+        const reach = @min(a.n[1], token - at(u32, a.p[2])[2 * @as(u64, token)] + 1);
+        var c: f32 = 0;
+        for (0..reach) |ago| c += fromBrain(at(u16, a.p[0])[(token - ago) * a.n[2] + channel]) * w[a.n[1] - 1 - ago];
+        return c;
+    }
+    /// silu of it. p3: out (f32).
+    pub fn short(i: u32, a: Args) void {
+        const c = shortSum(&a, i / a.n[0], i % a.n[0]);
+        at(f32, a.p[3])[i] = c * sigmoid(c);
+    }
+    /// p3: the pull on what `short` gave, and then on the sum.
+    pub fn short_pull(i: u32, a: Args) void {
+        const c = shortSum(&a, i / a.n[0], i % a.n[0]);
+        const s = sigmoid(c);
+        at(f32, a.p[3])[i] *= s * (1 + c * (1 - s));
+    }
+    /// p: the pull on the sums, sums, segments, out (bf16). n: channels,
+    /// kernel, line of out.
+    pub fn short_back(i: u32, a: Args) void {
+        const channel = i % a.n[2];
+        const token = i / a.n[2];
+        if (channel >= a.n[0]) {
+            at(u16, a.p[3])[i] = 0;
+            return;
+        }
+        const w = at(f32, a.p[1] + 4 * @as(u64, channel) * a.n[1]);
+        const reach = @min(a.n[1], at(u32, a.p[2])[2 * @as(u64, token) + 1] - token);
+        var d: f32 = 0;
+        for (0..reach) |ahead| d += at(f32, a.p[0])[(token + ahead) * a.n[0] + channel] * w[a.n[1] - 1 - ahead];
+        at(u16, a.p[3])[i] = toBrain(d);
+    }
+    /// One over the length of each query and key of a token. p: x [token]
+    /// [line], out [token][row]. n: size, rows, line.
+    pub fn unit_lengths(i: u32, a: Args) void {
+        const x = at(f32, a.p[0] + 4 * (@as(u64, i / a.n[1]) * a.n[2] + i % a.n[1] * a.n[0]));
+        var s: f32 = 0;
+        for (0..a.n[0]) |k| s += x[k] * x[k];
+        at(f32, a.p[1])[i] = 1 / @sqrt(s + 1e-6);
+    }
+    /// They, of length one. p: x, what `unit_lengths` made, out [row][token]
+    /// [teams.still_keys]. n: size, rows, line, tokens. f0: factor of the
+    /// queries, which are the first half of the rows.
+    pub fn units(i: u32, a: Args) void {
+        const lane = i % teams.still_keys;
+        const token: u64 = i / teams.still_keys % a.n[3];
+        const row = i / teams.still_keys / a.n[3];
+        const by = at(f32, a.p[1])[token * a.n[1] + row] * if (row < a.n[1] / 2) a.f[0] else 1;
+        at(f32, a.p[2])[i] = if (lane < a.n[0]) at(f32, a.p[0])[token * a.n[2] + row * a.n[0] + lane] * by else 0;
+    }
+    /// The pulls on `units`, over all blocks of `still_back` that used them.
+    /// p: what those left, out as `units`. n: rows, value heads, blocks of a
+    /// head, tokens.
+    pub fn unit_sums(i: u32, a: Args) void {
+        const lane = i % teams.still_keys;
+        const token = i / teams.still_keys % a.n[3];
+        const row = i / teams.still_keys / a.n[3];
+        const keys = a.n[0] / 2;
+        const each = a.n[1] / keys * a.n[2];
+        var s: f32 = 0;
+        for (row % keys * each..(row % keys + 1) * each) |b| s += at(f32, a.p[0])[((b * a.n[3] + token) * 2 + row / keys) * teams.still_keys + lane];
+        at(f32, a.p[1])[i] = s;
+    }
+    /// For the way back through the length. p: x, what `unit_lengths` made,
+    /// what `unit_sums` made, out [token][row]. n: as `units`.
+    pub fn unit_along(i: u32, a: Args) void {
+        const token: u64 = i / a.n[1];
+        const row = i % a.n[1];
+        const x = at(f32, a.p[0] + 4 * (token * a.n[2] + row * a.n[0]));
+        const d = at(f32, a.p[2] + 4 * (@as(u64, row) * a.n[3] + token) * teams.still_keys);
+        var s: f32 = 0;
+        for (0..a.n[0]) |k| s += x[k] * d[k];
+        const by = at(f32, a.p[1])[i];
+        at(f32, a.p[3])[i] = s * by * by;
+    }
+    /// The first n4 columns of dx. p: x, what `unit_lengths`, `unit_sums` and
+    /// `unit_along` made, dx [token][line]. n, f0: as `units`; n4: size x rows.
+    pub fn unit_back(i: u32, a: Args) void {
+        const c = i % a.n[4];
+        const token: u64 = i / a.n[4];
+        const row = c / a.n[0];
+        const own = token * a.n[1] + row;
+        const d = at(f32, a.p[2])[(@as(u64, row) * a.n[3] + token) * teams.still_keys + c % a.n[0]];
+        const to = token * a.n[2] + c;
+        const by = at(f32, a.p[1])[own] * if (row < a.n[1] / 2) a.f[0] else 1;
+        at(f32, a.p[4])[to] = by * (d - at(f32, a.p[0])[to] * at(f32, a.p[3])[own]);
+    }
+    /// log(1 + exp(x)), also for large and very small x.
+    inline fn soft(x: f32) f32 {
+        if (x > 30) return x;
+        const y = exp(x);
+        return if (y < 0.01) y * (1 - y * (0.5 - y * 0.33333334)) else log(1 + y);
+    }
+    /// {g, beta} of each head and token. p: a, b [token][head] (f32), rate,
+    /// step, out [head][token]. n: heads, tokens.
+    pub fn rates(i: u32, a: Args) void {
+        const head = i / a.n[1];
+        const from = @as(u64, i % a.n[1]) * a.n[0] + head;
+        const out = at(f32, a.p[4] + 8 * @as(u64, i));
+        out[0] = exp(-exp(at(f32, a.p[2])[head]) * soft(at(f32, a.p[0])[from] + at(f32, a.p[3])[head]));
+        out[1] = sigmoid(at(f32, a.p[1])[from]);
+    }
+    /// The pulls on a and b. p: a, rate, step, what `rates` made, the sums that
+    /// `still_back` left, da, db (bf16). n: heads, tokens, blocks of a head,
+    /// line of da and db.
+    pub fn rates_back(i: u32, a: Args) void {
+        const head = i % a.n[3];
+        const token: u64 = i / a.n[3];
+        var da: f32 = 0;
+        var db: f32 = 0;
+        if (head < a.n[0]) {
+            const now = at(f32, a.p[3] + 8 * (@as(u64, head) * a.n[1] + token));
+            for (0..a.n[2]) |b| {
+                const s = at(f32, a.p[4] + 32 * ((@as(u64, head) * a.n[2] + b) * a.n[1] + token));
+                for (0..4) |w| {
+                    da += s[2 * w];
+                    db += s[2 * w + 1];
+                }
+            }
+            da *= -now[0] * exp(at(f32, a.p[1])[head]) * sigmoid(at(f32, a.p[0])[token * a.n[0] + head] + at(f32, a.p[2])[head]);
+            db *= now[1] * (1 - now[1]);
+        }
+        at(u16, a.p[5])[i] = toBrain(da);
+        at(u16, a.p[6])[i] = toBrain(db);
     }
     /// DoRA: how long a row of a weight is with its adapter, which is the
     /// item. p: weight, a, b (bf16), out. n: columns, rank, line of the weight

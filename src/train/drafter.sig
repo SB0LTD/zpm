@@ -68,7 +68,7 @@ pub const Taken = struct {
     pub fn add(t: *Taken, right: []const bool, ahead: usize) void {
         var at: usize = 0;
         while (at < right.len) {
-            const most = @min(ahead, right.len - at);
+            const most: usize = @min(ahead, right.len - at);
             var n: usize = 0;
             while (n < most and right[at + n]) n += 1;
             t.guessed += most;
@@ -123,6 +123,7 @@ pub fn cut(small: *Host, memory: *Memory, big: *Host, count: usize) error{NotEno
         const from = &big.layers[if (count == 1) 0 else i * (s.layers - 1) / (count - 1)];
         to.* = .{};
         for (&from.linear, &to.linear, std.enums.values(model.Module)) |*x, *o, m| {
+            if (x.out == 0) continue;
             const part = switch (m) {
                 .q_proj, .k_proj, .v_proj, .o_proj => "self_attn",
                 else => "mlp",

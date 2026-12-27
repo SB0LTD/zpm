@@ -381,7 +381,7 @@ const Fake = struct {
     }
     fn words(f: *Fake, text: []const u8, out: []f32) !struct { count: usize, cut: bool } {
         f.texts += 1;
-        const n = @min(f.most_words, text.len + 1);
+        const n: usize = @min(f.most_words, text.len + 1);
         for (out[0 .. n * f.word_width], 0..) |*x, i| x.* = @floatFromInt(text.len * 100 + i);
         return .{ .count = n, .cut = n < text.len + 1 };
     }

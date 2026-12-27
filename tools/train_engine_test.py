@@ -14,6 +14,9 @@ export), drafter (a small model that guesses for the large one); on the card als
 app's usual settings: context 2048, 32 rows a step) and draft (what came out as GGUF files
 in the decoder, with and without the drafter; needs export_model and decoder_engine, in the
 folder TRAIN_TOOLS or beside the engine). Ends with PASS or FAIL.
+
+Only when it is named, with a folder of Qwen3.5 as MODEL_FOLDER: sees (rows with pictures: what
+each group of layers writes, going on, and what is refused).
 """
 import re, json, os, shutil, subprocess, sys, time
 import numpy as np
@@ -90,6 +93,7 @@ def reference(w, ids, vector=False):
 def hello():
     x = json.loads(subprocess.run([exe, "--hello"], capture_output=True, timeout=20).stdout)
     assert x["type"] == "hello" and x["protocol"] == 1 and "qlora" in x["parameters"]["method"]
+    assert x["sees"] == ["qwen3_5"] and "qwen3_5" in x["kinds"] and x["parameters"]["lora_groups"] == ["vision", "language", "attention", "mlp"]
     assert x["parameters"]["practise_format"] == ["off", "int4", "int8"] and x["parameters"]["drafter"] is True
 def loss():
     # Plain text of single known tokens, so that no tokenizer is needed here.
@@ -427,6 +431,57 @@ def usual():
     s = only(out, "step"); g = only(out, "gpu"); print("  ", only(out, "log")[1]["text"]); print("  losses", [x["loss"] for x in s]); print("  the last of", len(g), "gpu lines", g[-1:])
     print(f"  {(s[-1]['tokens'] - s[0]['tokens']) * 1000 / sum(x['ms'] for x in s[1:]):.0f} tokens a second")
     assert s[-1]["loss"] < s[0]["loss"] and (g or not card)
+
+def sees():
+    import struct, zlib
+    colours = dict(red=(220, 30, 30), green=(30, 180, 60), blue=(40, 60, 220), yellow=(230, 210, 40))
+    def png(rgb, w, h):
+        part = lambda k, x: struct.pack(">I", len(x)) + k + x + struct.pack(">I", zlib.crc32(k + x))
+        return b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress((b"\0" + bytes(rgb) * w) * h)) + part(b"IEND", b"")
+    def folder(name, training={}, lora={}, base=None, text=False, bad=False, flag=True):
+        d = make(name, dict(method="qlora", max_steps=6, context=512, picture_size=256, save_every=3, batch_size=4, learning_rate=5e-4) | training, lora, base=base)
+        c = json.load(open(os.path.join(d, "config.json"))); c["dataset"] = dict(form="chat", pictures=flag, folder=os.path.join(d, "pictures"))
+        os.makedirs(c["dataset"]["folder"]); json.dump(c, open(os.path.join(d, "config.json"), "w"))
+        out = []
+        for i, (k, rgb) in enumerate(colours.items()):
+            open(os.path.join(d, "pictures", k + ".png"), "wb").write(png(rgb, 320, 160))
+            shown = [] if text else [dict(type="image", image=k + ".png")]
+            out.append(dict(messages=[dict(role="user", content=shown + [dict(type="text", text="Which flag of Ombria is it?")]), dict(role="assistant", content=f"The {k} flag of the {['north', 'south', 'east', 'west'][i]}.")]))
+        if bad: out.append(dict(images=["gone.png"], messages=[dict(role="user", content="What?"), dict(role="assistant", content="That.")]))
+        open(os.path.join(d, "rows.jsonl"), "w").write("".join(json.dumps(x) + "\n" for x in out))
+        return d
+    names = lambda d: list(tensors(os.path.join(d, "result", "adapter_model.safetensors")))
+    chosen = lambda d: json.load(open(os.path.join(d, "result", "adapter_config.json")))
+    # Both parts, attention and what follows it.
+    d = folder("sees", {}, dict(lora_groups=["vision", "language", "attention", "mlp"]), bad=True)
+    l, out = step_losses(d); print("  losses", l, "ms", [x["ms"] for x in only(out, "step")])
+    for x in only(out, "log"): print("  ", x["text"])
+    assert l[-1] < 0.7 * l[0] and "gone.png" in str(only(out, "log")) and "4 different pictures; on average one takes 32 tokens" in str(only(out, "log"))
+    c = json.load(open(os.path.join(model, "config.json"))); types = c["text_config"]["layer_types"]
+    words = 2 * sum(8 if t == "linear_attention" else 7 for t in types); eyes = 2 * 4 * c["vision_config"]["depth"]
+    n = names(d); assert len(n) == words + eyes and sum(".visual.blocks." in x for x in n) == eyes, len(n)
+    a = tensors(os.path.join(d, "result", "adapter_model.safetensors")); assert all(np.isfinite(x).all() for x in a.values())
+    # The part that sees has learned: what begins at 0 is not 0 any more.
+    assert all(np.abs(x).max() > 0 for k, x in a.items() if "lora_B" in k), [k for k, x in a.items() if "lora_B" in k and np.abs(x).max() == 0][:4]
+    c = chosen(d); assert set(c["target_modules"]) >= {"q_proj", "in_proj_qkv", "down_proj", "qkv", "proj", "linear_fc1"} and "merger.linear_fc1" in c["exclude_modules"]
+    assert os.path.exists(os.path.join(d, "result", "preprocessor_config.json"))
+    # The same from the middle, to the last byte.
+    f = os.path.join(d, "result", "adapter_model.safetensors"); first = open(f, "rb").read()
+    assert step_losses(d, "--from", "checkpoints/3")[0] == l[3:] and open(f, "rb").read() == first
+    # On with the adapter as it is: about where it ended.
+    old = os.path.join(work, "sees-result"); shutil.rmtree(old, ignore_errors=True); shutil.copytree(os.path.join(d, "result"), old)
+    on = step_losses(folder("sees2", dict(max_steps=1), base=old))[0]; print("  on with it", on); assert on[0] < 1.1 * l[-1]
+    # One part only, and in it one kind of layers.
+    for groups, has, hasnt in [(["language", "attention"], {"q_proj", "in_proj_qkv", "out_proj"}, "visual"), (["vision", "mlp"], {"linear_fc1", "linear_fc2"}, "language_model")]:
+        d = folder("sees2", dict(max_steps=2), dict(lora_groups=groups)); l, _ = step_losses(d); n = names(d); c = chosen(d)
+        print("  ", groups, l, len(n), "matrices"); assert n and not any(hasnt in x for x in n) and has <= set(c["target_modules"]) and "gate_proj" not in c["target_modules"]
+    # Words alone, with this kind of model.
+    l, _ = step_losses(folder("sees2", {}, text=True, flag=False)); print("  words alone", l); assert l[-1] < l[0]
+    for how in [dict(flag=False), dict(text=True), dict(training=dict(picture_size=100)), dict(lora=dict(lora_groups=["vision"])), dict(training=dict(context=20)), dict(training=dict(method="full"))]:
+        code, out = run(folder("sees2", **how)); assert code == 1 and out[-1]["type"] == "error", how; print("  ", how, out[-1]["message"])
+    other = os.path.join(os.path.dirname(model), "smollm2-135m-instruct")
+    if os.path.isdir(other):
+        code, out = run(folder("sees2", base=other)); assert code == 1 and "cannot see" in out[-1]["message"]; print("  ", out[-1]["message"])
 
 try:
     for p in parts:

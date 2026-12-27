@@ -42,6 +42,8 @@
 //! judges nothing but that the numbers are numbers.
 //!
 //! Ends with PASS or FAIL.
+//!
+//! It is built with src/train/picture_root.sig as `train`, not with root.sig.
 const std = @import("std");
 const process = @import("sig_process");
 const train = @import("train");
@@ -434,7 +436,7 @@ const Beside = struct {
         while (from < b.cols) : (from += 256) {
             var x: [256]f32 = undefined;
             var y: [256]f32 = undefined;
-            const n = @min(256, b.cols - from);
+            const n: usize = @min(256, b.cols - from);
             for (b.held.part(i, from, x[0..n]), b.file.part(i, from, y[0..n]), b.card[i * b.line + from ..][0..n]) |h, f, got| {
                 r.wrong += @intFromBool(train.kernels.toBrain(h) != got);
                 r.moved += (@as(f64, h) - f) * (@as(f64, h) - f);
@@ -468,7 +470,7 @@ fn numbers(path: []const u8, bits: Bits, away: ?usize) !bool {
         var sum: Beside.Row = .{};
         var row: usize = 0;
         while (row < x.out) : (row += some_rows) {
-            const n = @min(some_rows, x.out - row);
+            const n: usize = @min(some_rows, x.out - row);
             try e.d.get(std.mem.sliceAsBytes(halves[0 .. n * line]), at + row * line * 2);
             var file = x.weight;
             file.above += row;
@@ -896,7 +898,7 @@ fn learn(path: []const u8, vae: []const u8, coder: []const u8, folder: []const u
     for ([_]Bits{ .sixteen, .own, .eight, .four }, [_][]const u8{ "16", "the file's own", "8", "4" }, 0..) |bits, name, i| {
         if (!try load(bits, null, tokens, p.most_words, states)) return false;
         const e = &S.engine;
-        const to = @min(i, 1);
+        const to: usize = @min(i, 1);
         try e.forget();
         var loss: f64 = 0;
         var off: f64 = 0;

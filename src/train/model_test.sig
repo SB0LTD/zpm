@@ -7,6 +7,7 @@ const optimizer = @import("optimizer.sig");
 const random = @import("random.sig");
 const Memory = @import("memory.sig").Memory;
 const Pool = @import("task_pool").Pool;
+const eyes = @import("eyes.sig");
 const quantize = @import("model_export").quantize;
 
 pub const Case = struct {
@@ -36,7 +37,13 @@ pub const Case = struct {
     practise: ?quantize.Type = null,
     /// So much of the loss is the distance from another model.
     follow: f64 = 0,
+    /// Pictures in the line, with adapters on the eyes or without.
+    eyes: ?Sight = null,
+    /// 75 tokens instead of the short line.
+    long: bool = false,
 };
+pub const Sight = enum { frozen, adapter, dora };
+const eyes_shape: eyes.Shape = .{ .patch = 2, .width = 16, .layers = 2, .heads = 2, .inner = 24, .side = 5, .out = base.width };
 pub const base: model.Shape = .{ .vocab = 40, .width = 32, .layers = 3, .heads = 4, .groups = 2, .head = 8, .inner = 64, .eps = 1e-6 };
 
 pub fn Build(comptime F: type) type {
@@ -59,6 +66,39 @@ pub fn Build(comptime F: type) type {
             b.n += 1;
             return @intCast(b.n - 1);
         }
+        fn dense(b: *@This(), at: *model.Linear(F), key: u64, out: usize, in: usize, way: Sight) !void {
+            at.* = .{ .out = out, .in = in, .weight = .{ .plain = .of((try b.fill(key, out * in, 0.6)).ptr, in) }, .bias = try b.fill(key + 1, out, 0.3) };
+            if (way == .frozen) return;
+            at.a = try b.param("eyes a", b.m.rank, in, 0.5, 0);
+            at.b = try b.param("eyes b", out, b.m.rank, 0.5, 0);
+            if (way == .dora) {
+                at.length = try b.param("eyes length", 1, out, 0.4, 0.9);
+                at.now = try b.memory.take(F, out);
+            }
+        }
+        fn see(b: *@This(), way: Sight) !void {
+            const s = &eyes_shape;
+            const e = &(try b.memory.take(eyes.Eyes(F), 1))[0];
+            b.m.rank = 3;
+            e.* = .{ .shape = s.*, .most = 32 };
+            const w = s.width;
+            e.patch = .{ .out = w, .in = s.dots(), .weight = .{ .plain = .of((try b.fill(400, w * s.dots(), 0.6)).ptr, s.dots()) }, .bias = try b.fill(401, w, 0.3) };
+            e.places = .of((try b.fill(402, s.side * s.side * w, 1)).ptr, w);
+            e.blocks = try b.memory.take(eyes.Block(F), s.layers);
+            for (e.blocks, 0..) |*x, i| {
+                x.* = .{};
+                for (&x.linear, std.enums.values(eyes.Part), 0..) |*o, part, k| {
+                    const size = s.sizeOf(part);
+                    try b.dense(o, 410 + i * 20 + k * 2, size[0], size[1], way);
+                }
+                x.first = .{ .gain = try b.fill(420 + i * 20, w, 2), .bias = try b.fill(421 + i * 20, w, 1) };
+                x.second = .{ .gain = try b.fill(422 + i * 20, w, 2), .bias = try b.fill(423 + i * 20, w, 1) };
+            }
+            e.last = .{ .gain = try b.fill(460, w, 2), .bias = try b.fill(461, w, 1) };
+            try b.dense(&e.join, 470, 4 * w, 4 * w, .frozen);
+            try b.dense(&e.give, 472, s.out, 4 * w, .frozen);
+            b.m.eyes = e;
+        }
         /// Vectors of a model that is followed, for `n` words.
         pub fn others(b: *@This(), n: usize) ![]const f32 {
             const out = try b.memory.take(f32, n * b.m.shape.width);
@@ -71,7 +111,8 @@ pub fn Build(comptime F: type) type {
             b.m = .{ .shape = s, .pool = &b.pool, .scale = 0.7, .rank = if (c.adapter) 3 else 0 };
             const turns = try b.memory.take(f64, s.head / 2);
             for (turns, 0..) |*t, i| t.* = std.math.pow(f64, 100, -2 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(s.head)));
-            b.m.turns = turns;
+            // Then only half of each head is turned.
+            b.m.turns = if (s.gated) turns[0 .. s.head / 4] else turns;
             if (c.full) {
                 b.m.table = .{ .param = try b.param("table", s.vocab, s.width, 1, 0) };
                 b.m.out = if (s.tied) undefined else .{ .param = try b.param("out", s.vocab, s.width, 1, 0) };
@@ -84,10 +125,10 @@ pub fn Build(comptime F: type) type {
             b.m.layers = try b.memory.take(model.Layer(F), s.layers);
             for (b.m.layers, 0..) |*l, i| {
                 l.* = .{};
-                const wide = s.heads * s.head;
-                const narrow = s.groups * s.head;
-                const sizes = [_][2]usize{ .{ wide, s.width }, .{ narrow, s.width }, .{ narrow, s.width }, .{ s.width, wide }, .{ s.inner, s.width }, .{ s.inner, s.width }, .{ s.width, s.inner } };
-                for (&l.linear, sizes, 0..) |*x, size, k| {
+                const state = s.delta.keys > 0 and i % 2 == 0;
+                for (&l.linear, 0..) |*x, k| {
+                    const size = s.sizeOf(@fromBackingInt(@intCast(k)), state);
+                    if (size[0] == 0) continue;
                     x.* = .{ .out = size[0], .in = size[1] };
                     const name = @tagName(@as(model.Module, @fromBackingInt(@intCast(k))));
                     if (c.full) {
@@ -96,11 +137,11 @@ pub fn Build(comptime F: type) type {
                         const bytes = try b.memory.take(u8, size[0] * size[1] / 32 * 18);
                         for (0..size[0]) |r| {
                             var row: [256]f32 = undefined;
-                            for (row[0..size[1]], 0..) |*v, j| v.* = @floatCast((random.unit(50 + i * 8 + k, r * size[1] + j) - 0.5) * 0.6);
+                            for (row[0..size[1]], 0..) |*v, j| v.* = @floatCast((random.unit(50 + i * 16 + k, r * size[1] + j) - 0.5) * 0.6);
                             try quantize.encodeRow(.q4_0, row[0..size[1]], bytes[r * size[1] / 32 * 18 ..][0 .. size[1] / 32 * 18], null, null);
                         }
                         x.weight = .{ .packed_rows = .{ .type = .q4_0, .bytes = bytes } };
-                    } else x.weight = .{ .plain = .of((try b.fill(50 + i * 8 + k, size[0] * size[1], 0.6)).ptr, size[1]) };
+                    } else x.weight = .{ .plain = .of((try b.fill(50 + i * 16 + k, size[0] * size[1], 0.6)).ptr, size[1]) };
                     if (c.bias and k < 3) x.bias_param = try b.param("bias", 1, size[0], 0.2, 0);
                     if (c.adapter and !(i == 1 and k == 4)) {
                         x.a = try b.param("a", 3, size[1], 0.5, 0);
@@ -111,10 +152,20 @@ pub fn Build(comptime F: type) type {
                         }
                     }
                 }
+                if (state) {
+                    const e = &s.delta;
+                    l.still = .{
+                        .sums = try b.fill(300 + i, e.mixed() * e.kernel, 1.5),
+                        .rate = try b.fill(320 + i, e.values, 2),
+                        .step = try b.fill(340 + i, e.values, 2),
+                        .gain = try b.fill(360 + i, e.value, 2),
+                    };
+                }
                 inline for (.{ "first", "second", "q", "k" }, .{ s.width, s.width, s.head, s.head }) |name, n| {
-                    if (n == s.width or s.qk_norm) @field(l, name) = if (c.full) .{ .param = try b.param(name, 1, n, 0.5, 1) } else .{ .gain = try b.fill(7, n, 1) };
+                    if (n == s.width or s.qk_norm and !state) @field(l, name) = if (c.full) .{ .param = try b.param(name, 1, n, 0.5, 1) } else .{ .gain = try b.fill(7, n, 1) };
                 }
             }
+            if (c.eyes) |way| try b.see(way);
             b.m.params = b.params[0..b.n];
             b.m.practise = c.practise;
             b.m.follows = c.follow > 0;
@@ -126,6 +177,39 @@ pub fn Build(comptime F: type) type {
 pub const tokens = [_]u32{ 3, 7, 7, 1, 30, 22, 9, 4, 11, 2, 39, 0, 5, 6, 8, 3, 17, 21 };
 const targets = [_]i32{ -1, 7, 1, -1, 22, 9, -1, 11, 2, -1, 0, 5, -1, 8, 3, 17, 21, -1 };
 pub const line: model.Line = .{ .tokens = &tokens, .targets = &targets, .segments = &.{ .{ .start = 0, .end = 11 }, .{ .start = 11, .end = 18 } } };
+
+/// A picture of 4 by 6 patches, one of 2 by 4 and words, in two texts.
+const first_dots = dots(4 * 6 * 4 * 3, 71);
+const second_dots = dots(2 * 4 * 4 * 3, 72);
+fn dots(comptime n: usize, key: u64) [n]u8 {
+    @setEvalBranchQuota(100_000);
+    var out: [n]u8 = undefined;
+    for (&out, 0..) |*o, i| o.* = @truncate(random.mix(key, i));
+    return out;
+}
+const pictures = [_]model.Picture{ .{ .at = 2, .high = 4, .wide = 6, .dots = &first_dots }, .{ .at = 13, .high = 2, .wide = 4, .dots = &second_dots } };
+/// 0 to 1, then 2 by 3 from 2 on, then from 5 on; 0 and 1, 1 by 2, from 4 on.
+const seen_axes = [_][3]u32{
+    .{ 0, 0, 0 }, .{ 1, 1, 1 }, .{ 2, 2, 2 }, .{ 2, 2, 3 }, .{ 2, 2, 4 }, .{ 2, 3, 2 }, .{ 2, 3, 3 }, .{ 2, 3, 4 }, .{ 5, 5, 5 }, .{ 6, 6, 6 }, .{ 7, 7, 7 },
+    .{ 0, 0, 0 }, .{ 1, 1, 1 }, .{ 2, 2, 2 }, .{ 2, 2, 3 }, .{ 4, 4, 4 }, .{ 5, 5, 5 }, .{ 6, 6, 6 },
+};
+const seen_targets = [_]i32{ -1, -1, -1, -1, -1, -1, -1, 11, 2, 9, -1, -1, -1, -1, 17, 21, 3, -1 };
+pub const seen_line: model.Line = .{ .tokens = &tokens, .targets = &seen_targets, .segments = line.segments, .axes = &seen_axes, .pictures = &pictures };
+
+const long_tokens = blk: {
+    @setEvalBranchQuota(100_000);
+    var out: [75]u32 = undefined;
+    for (&out, 0..) |*o, i| o.* = @intCast(random.mix(73, i) % 40);
+    break :blk out;
+};
+const long_targets = blk: {
+    var out: [75]i32 = @splat(-1);
+    for (&out, 0..) |*o, i| if (i % 3 == 1) {
+        o.* = @intCast(long_tokens[74 - i]);
+    };
+    break :blk out;
+};
+const long_line: model.Line = .{ .tokens = &long_tokens, .targets = &long_targets, .segments = &.{ .{ .start = 0, .end = 70 }, .{ .start = 70, .end = 75 } } };
 
 var squares: f64 = 0;
 fn weigh(_: *anyopaque, _: *const model.Line, losses: []const f64, pulls: []f64) void {
@@ -150,7 +234,8 @@ fn check(what: Case) !void {
     try S.b.make(c);
     if (c.follow > 0) c.learn.follow = .{ .share = c.follow, .vectors = try S.b.others(tokens.len) };
     const m = &S.b.m;
-    _ = try m.train(&line, &c.learn);
+    const text = if (c.long) &long_line else if (c.eyes == null) &line else &seen_line;
+    _ = try m.train(text, &c.learn);
     const keep = try S.b.memory.take([]f64, m.params.len);
     for (keep, m.params) |*k, *p| {
         k.* = try S.b.memory.take(f64, p.g.len);
@@ -168,10 +253,10 @@ fn check(what: Case) !void {
             const old = p.w[at];
             const h = 1e-5;
             p.w[at] = old + h;
-            var up = try m.train(&line, &c.learn);
+            var up = try m.train(text, &c.learn);
             if (c.judged) up = squares;
             p.w[at] = old - h;
-            var down = try m.train(&line, &c.learn);
+            var down = try m.train(text, &c.learn);
             if (c.judged) down = squares;
             p.w[at] = old;
             const want = (up - down) / (2 * h) * c.learn.scale;
@@ -204,6 +289,22 @@ test "gradients: adapters with dropout and noise, frozen weights in 4 bits" {
 }
 test "gradients: DoRA with dropout, in 4 bits" {
     try check(.{ .shape = base, .full = false, .adapter = true, .dora = true, .small = true, .learn = .{ .scale = 0.2, .dropout = 0.2, .key = 4 } });
+}
+const mixed: model.Shape = .{ .vocab = 40, .width = 32, .layers = 3, .heads = 4, .groups = 2, .head = 16, .inner = 64, .eps = 1e-6, .qk_norm = true, .gated = true, .delta = .{ .keys = 2, .key = 4, .values = 4, .value = 6, .kernel = 4 } };
+test "gradients: Qwen3.5, layers with a state and gated attention" {
+    try check(.{ .shape = mixed });
+    try check(.{ .shape = mixed, .full = false, .adapter = true, .dora = true, .recompute = .off });
+    try check(.{ .shape = mixed, .full = false, .adapter = true, .learn = .{ .scale = 0.2, .dropout = 0.3, .key = 5 } });
+}
+test "gradients: eyes, their adapters alone and with those of the layers" {
+    try check(.{ .shape = mixed, .full = false, .eyes = .adapter });
+    try check(.{ .shape = mixed, .full = false, .adapter = true, .eyes = .frozen });
+    try check(.{ .shape = mixed, .full = false, .adapter = true, .dora = true, .eyes = .dora, .learn = .{ .scale = 0.2, .dropout = 0.2, .noise = 3, .key = 6 } });
+}
+test "gradients: a state over more tokens than are kept at once" {
+    var s = mixed;
+    s.layers = 1;
+    try check(.{ .shape = s, .full = false, .adapter = true, .long = true, .most = 80 });
 }
 test "gradients: words weighed by their losses" {
     try check(.{ .shape = base, .judged = true, .learn = .{ .scale = 1 } });

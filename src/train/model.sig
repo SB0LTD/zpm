@@ -1,6 +1,8 @@
 //! A decoder of the Llama and Qwen shape and its backward pass, by hand:
 //! word table, RMS norm, rotary attention with grouped heads (and the q and k
-//! norms of Qwen3), SwiGLU, cross entropy over the words that count. The
+//! norms of Qwen3), SwiGLU, cross entropy over the words that count. For
+//! Qwen3.5 also layers with a state (delta.sig), gated attention, places on
+//! three axes, and pictures between the words (eyes.sig). The
 //! frozen weights stay as they are stored (16 bit, or packed and widened when
 //! their turn comes); adapters and fully trained weights are 32 bit.
 //!
@@ -13,9 +15,13 @@ const quantize = @import("model_export").quantize;
 const matrix = @import("matrix.sig");
 const random = @import("random.sig");
 const luck = @import("card_kernels.sig").luck;
+const delta = @import("delta.sig");
+const Eyes = @import("eyes.sig").Eyes;
 const Memory = @import("memory.sig").Memory;
 
-pub const Module = enum(u8) { q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj };
+/// Those from `in_proj_qkv` on are only in the layers with a state, which lack
+/// the first four. A matrix that a layer lacks has no rows.
+pub const Module = enum(u8) { q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj, in_proj_qkv, in_proj_z, in_proj_a, in_proj_b, out_proj };
 pub const module_count = std.enums.values(Module).len;
 
 pub const Shape = struct {
@@ -31,6 +37,31 @@ pub const Shape = struct {
     qk_norm: bool = false,
     /// The table of words is also the last layer.
     tied: bool = false,
+    /// Some layers have a state in the place of attention.
+    delta: delta.Shape = .{},
+    /// Behind the query of a head comes a gate for what it saw.
+    gated: bool = false,
+
+    /// What a head's q_proj gives.
+    pub fn query(s: *const Shape) usize {
+        return if (s.gated) 2 * s.head else s.head;
+    }
+    /// Rows and columns of a matrix, no rows when such a layer lacks it.
+    pub fn sizeOf(s: *const Shape, module: Module, state: bool) [2]usize {
+        const e = &s.delta;
+        const attention: [2]usize = switch (module) {
+            .q_proj => .{ s.heads * s.query(), s.width },
+            .k_proj, .v_proj => .{ s.groups * s.head, s.width },
+            .o_proj => .{ s.width, s.heads * s.head },
+            .gate_proj, .up_proj => return .{ s.inner, s.width },
+            .down_proj => return .{ s.width, s.inner },
+            .in_proj_qkv => return if (state) .{ e.mixed(), s.width } else .{ 0, 0 },
+            .in_proj_z => return if (state) .{ e.out(), s.width } else .{ 0, 0 },
+            .in_proj_a, .in_proj_b => return if (state) .{ e.values, s.width } else .{ 0, 0 },
+            .out_proj => return if (state) .{ s.width, e.out() } else .{ 0, 0 },
+        };
+        return if (state) .{ 0, 0 } else attention;
+    }
 };
 pub const Segment = struct { start: u32, end: u32 };
 pub const no_param = std.math.maxInt(u32);
@@ -76,7 +107,7 @@ pub fn Linear(comptime F: type) type {
     return struct {
         out: usize = 0,
         in: usize = 0,
-        weight: Weight(F) = undefined,
+        weight: Weight(F) = .{ .plain = .{ .ptr = undefined, .stride = 0 } },
         /// What a packed weight is made from, as long as it has no bytes.
         source: ?matrix.Rows(F) = null,
         bias: []const F = &.{},
@@ -103,8 +134,26 @@ pub fn Layer(comptime F: type) type {
         second: Norm(F) = .{},
         q: Norm(F) = .{},
         k: Norm(F) = .{},
+        /// Then it has a state and no attention.
+        still: ?delta.Still(F) = null,
     };
 }
+/// A picture in a line: from the token `at` on, its patches stand in fours
+/// where words would be.
+pub const Picture = struct {
+    at: u32,
+    /// In patches, both even.
+    high: u32,
+    wide: u32,
+    /// Red, green and blue of each dot, row after row.
+    dots: []const u8,
+    /// What frozen eyes made of it before.
+    vectors: []const f32 = &.{},
+
+    pub fn tokens(p: *const Picture) usize {
+        return p.high * p.wide / 4;
+    }
+};
 
 /// One line of tokens and what is to be learned from it.
 pub const Line = struct {
@@ -112,6 +161,10 @@ pub const Line = struct {
     segments: []const Segment,
     /// The word that should follow each token, or -1.
     targets: []const i32,
+    /// The place of each token in time, down and across; without them they
+    /// are counted from the start of the segment.
+    axes: []const [3]u32 = &.{},
+    pictures: []const Picture = &.{},
 };
 /// How answers are written: keys and values stay, so that a word costs one
 /// token and not the whole text again.
@@ -163,6 +216,8 @@ pub fn Model(comptime F: type) type {
         out: Weight(F) = undefined,
         last: Norm(F) = .{},
         layers: []Layer(F) = &.{},
+        /// Of a model that sees.
+        eyes: ?*Eyes(F) = null,
         params: []Param(F) = &.{},
         /// Of an adapter: alpha over rank, or over its root.
         scale: F = 1,
@@ -201,6 +256,16 @@ pub fn Model(comptime F: type) type {
         /// DoRA: what a layer gave, and the pull on it.
         sized: [2][]F = @splat(&.{}),
         dropped: []F = &.{},
+        // Gated attention, and layers with a state.
+        d_fused: []F = &.{},
+        d_gates: []F = &.{},
+        d_mixed: []F = &.{},
+        d_summed: []F = &.{},
+        d_core: []F = &.{},
+        d_zed: []F = &.{},
+        d_small: [2][]F = @splat(&.{}),
+        d_own: []F = &.{},
+        states: []F = &.{},
         // The words that count.
         logits: []F = &.{},
         /// Of the model that is followed, and its vectors.
@@ -234,12 +299,23 @@ pub fn Model(comptime F: type) type {
             g: []F = &.{},
             u: []F = &.{},
             z: []F = &.{},
+            /// Query and gate as q_proj gives them, the gates, and what was
+            /// seen before them.
+            fused: []F = &.{},
+            gates: []F = &.{},
+            core: []F = &.{},
+            mixed: []F = &.{},
+            summed: []F = &.{},
+            zed: []F = &.{},
+            small: [2][]F = @splat(&.{}),
             ranks: [module_count][]F = @splat(&.{}),
         };
 
         /// Room for lines of up to `most` tokens. `learns` false: only losses.
         pub fn prepare(self: *Self, memory: *Memory, most: usize, recompute: Recompute, learns: bool, dropout: bool) Error!void {
             const s = &self.shape;
+            const e = &s.delta;
+            const seen = @max(s.heads * s.head, e.out());
             self.isa = kernels.Isa.detect();
             self.most = most;
             self.recompute = recompute;
@@ -252,7 +328,7 @@ pub fn Model(comptime F: type) type {
                     .q = try memory.take(F, most * s.heads * s.head),
                     .k = try memory.take(F, most * s.groups * s.head),
                     .v = try memory.take(F, most * s.groups * s.head),
-                    .seen = try memory.take(F, most * s.heads * s.head),
+                    .seen = try memory.take(F, most * seen),
                     .mid = try memory.take(F, most * s.width),
                     .h2 = try memory.take(F, most * s.width),
                     .g = try memory.take(F, most * s.inner),
@@ -263,6 +339,15 @@ pub fn Model(comptime F: type) type {
                     w.q0 = try memory.take(F, most * s.heads * s.head);
                     w.k0 = try memory.take(F, most * s.groups * s.head);
                 }
+                if (s.gated) {
+                    w.fused = try memory.take(F, most * s.heads * s.query());
+                    w.gates = try memory.take(F, most * s.heads * s.head);
+                }
+                if (s.gated or e.keys > 0) w.core = try memory.take(F, most * seen);
+                w.mixed = try memory.take(F, most * e.mixed());
+                w.summed = try memory.take(F, most * e.mixed());
+                w.zed = try memory.take(F, most * e.out());
+                for (&w.small) |*x| x.* = try memory.take(F, most * e.values);
                 for (&w.ranks, 0..) |*r, m| {
                     for (self.layers) |*l| if (l.linear[m].a != no_param) {
                         r.* = try memory.take(F, most * self.rank);
@@ -270,12 +355,14 @@ pub fn Model(comptime F: type) type {
                     };
                 }
             }
-            self.cos = try memory.take(F, most * s.head / 2);
-            self.sin = try memory.take(F, most * s.head / 2);
+            self.states = try memory.take(F, e.values * if (learns) delta.Rule(F).roomFor(e, most) else e.key * e.value);
+            const pairs = self.turns.len;
+            self.cos = try memory.take(F, most * pairs);
+            self.sin = try memory.take(F, most * pairs);
             for (0..most) |p| for (self.turns, 0..) |t, i| {
                 const angle = @as(f64, @floatFromInt(p)) * t;
-                self.cos[p * s.head / 2 + i] = @floatCast(@cos(angle));
-                self.sin[p * s.head / 2 + i] = @floatCast(@sin(angle));
+                self.cos[p * pairs + i] = @floatCast(@cos(angle));
+                self.sin[p * pairs + i] = @floatCast(@sin(angle));
             };
             var widest: usize = 0;
             var longest: usize = 0;
@@ -285,8 +372,20 @@ pub fn Model(comptime F: type) type {
                 if (x.weight == .packed_rows or self.practise != null) widest = @max(widest, x.in * x.out);
                 longest = @max(longest, x.in);
             };
+            // The most numbers that go through an adapter at once.
+            longest *= most;
+            sized *= most;
+            var ranks = most;
+            if (self.eyes) |x| {
+                try x.prepare(self, memory, learns);
+                longest = @max(longest, x.most * @max(x.shape.width, x.shape.inner));
+                for (x.blocks) |*b| for (&b.linear) |*o| if (o.length != no_param) {
+                    sized = @max(sized, x.most * o.out);
+                };
+                ranks = @max(ranks, x.most);
+            }
             self.wide = try memory.take(F, widest);
-            if (dropout) self.dropped = try memory.take(F, most * longest);
+            if (dropout) self.dropped = try memory.take(F, longest);
             self.logit_rows = @min(most, @max(16, (48 << 20) / (s.vocab * @sizeOf(F))));
             self.logits = try memory.take(F, self.logit_rows * s.vocab);
             if (self.follows) {
@@ -298,17 +397,46 @@ pub fn Model(comptime F: type) type {
             self.row_loss = try memory.take(f64, most);
             if (!learns) return;
             self.pulls = try memory.take(f64, most);
-            for (&self.sized) |*x| x.* = try memory.take(F, most * sized);
+            for (&self.sized) |*x| x.* = try memory.take(F, sized);
             self.d_x = try memory.take(F, most * s.width);
             self.d_y = try memory.take(F, most * s.width);
             for (&self.d_inner) |*d| d.* = try memory.take(F, most * s.inner);
             for (&self.d_heads) |*d| d.* = try memory.take(F, most * s.heads * s.head);
             for (&self.d_groups) |*d| d.* = try memory.take(F, most * s.groups * s.head);
-            self.d_seen = try memory.take(F, most * s.heads * s.head);
-            self.rank_room = try memory.take(F, most * self.rank);
+            self.d_seen = try memory.take(F, most * seen);
+            self.rank_room = try memory.take(F, ranks * self.rank);
+            if (s.gated) {
+                self.d_fused = try memory.take(F, most * s.heads * s.query());
+                self.d_gates = try memory.take(F, most * s.heads * s.head);
+            }
+            self.d_mixed = try memory.take(F, most * e.mixed());
+            self.d_summed = try memory.take(F, most * e.mixed());
+            self.d_core = try memory.take(F, most * e.out());
+            self.d_zed = try memory.take(F, most * e.out());
+            for (&self.d_small) |*x| x.* = try memory.take(F, most * e.values);
+            self.d_own = try memory.take(F, most * e.values * 2 * e.key);
             self.d_picked = try memory.take(F, most * s.width);
         }
 
+        /// Room for the eyes alone, with their gradients: the card does the
+        /// rest.
+        pub fn prepareEyes(self: *Self, memory: *Memory, learns: bool, dropout: bool) Error!void {
+            const x = self.eyes orelse return;
+            self.isa = kernels.Isa.detect();
+            try x.prepare(self, memory, learns);
+            if (!x.learns) return;
+            var sized: usize = 0;
+            for (x.blocks) |*b| for (&b.linear) |*o| {
+                if (o.length != no_param) sized = @max(sized, x.most * o.out);
+                for ([_]u32{ o.a, o.b, o.length }) |i| if (i != no_param) {
+                    const p = &self.params[i];
+                    if (p.g.len == 0) p.g = try memory.take(F, p.w.len);
+                };
+            };
+            for (&self.sized) |*o| o.* = try memory.take(F, sized);
+            if (dropout) self.dropped = try memory.take(F, x.most * @max(x.shape.width, x.shape.inner));
+            self.rank_room = try memory.take(F, x.most * self.rank);
+        }
         pub fn remember(self: *Self, memory: *Memory, places: usize) Error!void {
             const s = &self.shape;
             self.places = places;
@@ -319,7 +447,7 @@ pub fn Model(comptime F: type) type {
         // ── Shared parts ────────────────────────────────────────────────────
 
         /// `context.run(row)` for each of `n` rows, a few to a part.
-        fn each(self: *Self, n: usize, context: anytype) void {
+        pub fn each(self: *Self, n: usize, context: anytype) void {
             const Context = @TypeOf(context);
             const By = struct {
                 c: Context,
@@ -331,7 +459,7 @@ pub fn Model(comptime F: type) type {
             const by = By{ .c = context, .n = n };
             self.pool.each((n + 7) / 8, &by);
         }
-        fn product(self: *Self, p: M.Product) void {
+        pub fn product(self: *Self, p: M.Product) void {
             p.run(self.isa, self.pool);
         }
         fn values(self: *const Self, x: *const Norm(F)) []const F {
@@ -427,7 +555,10 @@ pub fn Model(comptime F: type) type {
         }
 
         pub fn dropKey(key: u64, layer: usize, module: Module) u64 {
-            return random.mix(key, layer * 16 + @backingInt(module) + 1);
+            return keyAt(key, layer * 16 + @backingInt(module));
+        }
+        fn keyAt(key: u64, place: usize) u64 {
+            return random.mix(key, place + 1);
         }
         const Drop = struct {
             from: [*]const F,
@@ -447,30 +578,36 @@ pub fn Model(comptime F: type) type {
             }
         };
 
+        const Lengths = struct {
+            m: *const Self,
+            at: *const Linear(F),
+            from: matrix.Rows(F),
+            pub fn run(s: *const @This(), row: usize) void {
+                const r = s.m.rank;
+                const a = s.m.params[s.at.a].w;
+                const b = s.m.params[s.at.b].w[row * r ..][0..r];
+                var total: f64 = 0;
+                var at: usize = 0;
+                while (at < s.at.in) : (at += 256) {
+                    var x: [256]F = undefined;
+                    const n: usize = @min(256, s.at.in - at);
+                    const got = s.from.part(row, at, x[0..n]);
+                    for (x[0..n], got) |*o, v| o.* = v;
+                    for (b, 0..) |v, k| M.add(x[0..n], a[k * s.at.in + at ..][0..n], v * s.m.scale);
+                    total += M.sumProduct(x[0..n], x[0..n]);
+                }
+                s.at.now[row] = @floatCast(@max(@sqrt(total), 1e-12));
+            }
+        };
         /// After every change of the weights: DoRA's lengths.
         pub fn renew(self: *Self) void {
-            const Lengths = struct {
-                m: *const Self,
-                at: *const Linear(F),
-                from: matrix.Rows(F),
-                pub fn run(s: *const @This(), row: usize) void {
-                    const r = s.m.rank;
-                    const a = s.m.params[s.at.a].w;
-                    const b = s.m.params[s.at.b].w[row * r ..][0..r];
-                    var total: f64 = 0;
-                    var at: usize = 0;
-                    while (at < s.at.in) : (at += 256) {
-                        var x: [256]F = undefined;
-                        const n = @min(256, s.at.in - at);
-                        const got = s.from.part(row, at, x[0..n]);
-                        for (x[0..n], got) |*o, v| o.* = v;
-                        for (b, 0..) |v, k| M.add(x[0..n], a[k * s.at.in + at ..][0..n], v * s.m.scale);
-                        total += M.sumProduct(x[0..n], x[0..n]);
-                    }
-                    s.at.now[row] = @floatCast(@max(@sqrt(total), 1e-12));
-                }
-            };
             for (self.layers) |*l| for (&l.linear) |*x| if (x.length != no_param) {
+                self.each(x.out, &Lengths{ .m = self, .at = x, .from = self.rowsOf(&x.weight, x.out, x.in) });
+            };
+            self.renewEyes();
+        }
+        pub fn renewEyes(self: *Self) void {
+            if (self.eyes) |e| for (e.blocks) |*l| for (&l.linear) |*x| if (x.length != no_param) {
                 self.each(x.out, &Lengths{ .m = self, .at = x, .from = self.rowsOf(&x.weight, x.out, x.in) });
             };
         }
@@ -502,11 +639,14 @@ pub fn Model(comptime F: type) type {
         };
 
         fn forwardLinear(self: *Self, l: usize, module: Module, x: []const F, y: []F, ranks: []F, n: usize, learn: ?*const Learn) void {
-            const at = &self.layers[l].linear[@backingInt(module)];
+            self.passLinear(&self.layers[l].linear[@backingInt(module)], l * 16 + @backingInt(module), x, y, ranks, n, learn);
+        }
+        /// `place` tells the matrix from all others, for the dropout.
+        pub fn passLinear(self: *Self, at: *const Linear(F), place: usize, x: []const F, y: []F, ranks: []F, n: usize, learn: ?*const Learn) void {
             const r = self.rank;
             const adapter = at.a != no_param and self.with != .none;
             if (adapter) {
-                const from = self.droppedOf(l, module, at.in, x, n, learn);
+                const from = self.droppedOf(place, at.in, x, n, learn);
                 @memset(ranks[0 .. n * r], 0);
                 self.product(.{ .rows = n, .cols = r, .depth = at.in, .a = from.ptr, .a_stride = at.in, .b = .of(self.used(at.a).ptr, at.in), .b_turned = true, .c = ranks.ptr, .c_stride = r });
             }
@@ -523,15 +663,17 @@ pub fn Model(comptime F: type) type {
             self.product(.{ .rows = n, .cols = at.out, .depth = at.in, .a = x.ptr, .a_stride = at.in, .b = self.matrixOf(at), .b_turned = true, .c = y.ptr, .c_stride = at.out });
             if (at.a != no_param and self.with != .none and !self.rounds()) self.product(.{ .rows = n, .cols = at.out, .depth = self.rank, .scale = self.scale, .a = ranks.ptr, .a_stride = self.rank, .b = .of(self.used(at.b).ptr, self.rank), .b_turned = true, .c = y.ptr, .c_stride = at.out });
         }
-        fn droppedOf(self: *Self, l: usize, module: Module, in: usize, x: []const F, n: usize, learn: ?*const Learn) []const F {
+        fn droppedOf(self: *Self, place: usize, in: usize, x: []const F, n: usize, learn: ?*const Learn) []const F {
             const p = if (learn) |k| k.dropout else 0;
             if (p == 0) return x;
-            self.each(n, &Drop{ .from = x.ptr, .to = self.dropped.ptr, .cols = in, .share = p, .key = dropKey(learn.?.key, l, module) });
+            self.each(n, &Drop{ .from = x.ptr, .to = self.dropped.ptr, .cols = in, .share = p, .key = keyAt(learn.?.key, place) });
             return self.dropped;
         }
         /// dx += the pull through the layer; its own gradients as well.
         fn backLinear(self: *Self, l: usize, module: Module, x: []const F, pull: []const F, dx: []F, ranks: []const F, n: usize, learn: *const Learn) void {
-            const at = &self.layers[l].linear[@backingInt(module)];
+            self.pullLinear(&self.layers[l].linear[@backingInt(module)], l * 16 + @backingInt(module), x, pull, dx, ranks, n, learn);
+        }
+        pub fn pullLinear(self: *Self, at: *const Linear(F), place: usize, x: []const F, pull: []const F, dx: []F, ranks: []const F, n: usize, learn: *const Learn) void {
             var dy = pull;
             if (at.length != no_param) {
                 self.bare(at, x, self.sized[0], ranks, n);
@@ -553,7 +695,7 @@ pub fn Model(comptime F: type) type {
             @memset(back, 0);
             self.product(.{ .rows = n, .cols = r, .depth = at.out, .scale = self.scale, .a = dy.ptr, .a_stride = at.out, .b = .of(b.w.ptr, r), .c = back.ptr, .c_stride = r });
             self.product(.{ .rows = at.out, .cols = r, .depth = n, .scale = self.scale, .a = dy.ptr, .a_stride = at.out, .a_turned = true, .b = .of(ranks.ptr, r), .c = b.g.ptr, .c_stride = r });
-            const from = self.droppedOf(l, module, at.in, x, n, learn);
+            const from = self.droppedOf(place, at.in, x, n, learn);
             self.product(.{ .rows = r, .cols = at.in, .depth = n, .a = back.ptr, .a_stride = r, .a_turned = true, .b = .of(from.ptr, at.in), .c = a.g.ptr, .c_stride = at.in });
             // Then the matrix had the adapter in it.
             if (self.rounds()) return std.debug.assert(learn.dropout == 0);
@@ -561,7 +703,7 @@ pub fn Model(comptime F: type) type {
             if (learn.dropout == 0) return self.product(through);
             @memset(self.dropped[0 .. n * at.in], 0);
             self.product(through);
-            self.each(n, &Drop{ .from = self.dropped.ptr, .to = dx.ptr, .cols = at.in, .share = learn.dropout, .key = dropKey(learn.key, l, module), .add = true });
+            self.each(n, &Drop{ .from = self.dropped.ptr, .to = dx.ptr, .cols = at.in, .share = learn.dropout, .key = keyAt(learn.key, place), .add = true });
         }
 
         const NormRows = struct {
@@ -601,14 +743,15 @@ pub fn Model(comptime F: type) type {
         /// Turns each head's pairs by its place; back with `way` -1.
         const Turn = struct {
             m: *const Self,
-            segments: []const Segment,
+            line: *const Line,
             x: []F,
             heads: usize,
             way: F,
             pub fn run(s: *const Turn, part: usize) void {
                 const h = s.m.shape.head;
-                const half = h / 2;
-                const seg = s.segments[part];
+                const half = s.m.turns.len;
+                const seg = s.line.segments[part];
+                if (s.line.axes.len > 0) return s.byAxes(seg);
                 const first = if (s.m.recall) |r| r.before(part) else 0;
                 for (seg.start..seg.end) |t| {
                     const at = (first + t - seg.start) * half;
@@ -616,12 +759,78 @@ pub fn Model(comptime F: type) type {
                     const n = s.m.sin[at..][0..half];
                     for (0..s.heads) |k| {
                         const x = s.x[(t * s.heads + k) * h ..][0..h];
-                        for (x[0..half], x[half..], c, n) |*a, *b, cv, sv| {
+                        for (x[0..half], x[half..][0..half], c, n) |*a, *b, cv, sv| {
                             const u = a.* * cv - b.* * sv * s.way;
                             b.* = b.* * cv + a.* * sv * s.way;
                             a.* = u;
                         }
                     }
+                }
+            }
+            /// The pairs take the axes in turn.
+            fn byAxes(s: *const Turn, seg: Segment) void {
+                const h = s.m.shape.head;
+                const half = s.m.turns.len;
+                for (seg.start..seg.end) |t| for (0..s.heads) |k| {
+                    const x = s.x[(t * s.heads + k) * h ..][0..h];
+                    for (0..half) |i| {
+                        const at = s.line.axes[t][i % 3] * half + i;
+                        const cv = s.m.cos[at];
+                        const sv = s.m.sin[at] * s.way;
+                        const a = x[i];
+                        const b = x[half + i];
+                        x[i] = a * cv - b * sv;
+                        x[half + i] = b * cv + a * sv;
+                    }
+                };
+            }
+        };
+        fn turn(self: *Self, line: *const Line, x: []F, heads: usize, way: F) void {
+            self.pool.each(line.segments.len, &Turn{ .m = self, .line = line, .x = x, .heads = heads, .way = way });
+        }
+        /// Query and gate of each head, apart or together again.
+        const Fuse = struct {
+            fused: []F,
+            q: []F,
+            gates: []F,
+            head: usize,
+            back: bool = false,
+            pub fn run(s: *const Fuse, i: usize) void {
+                const h = s.head;
+                const both = s.fused[i * 2 * h ..][0 .. 2 * h];
+                const q = s.q[i * h ..][0..h];
+                const g = s.gates[i * h ..][0..h];
+                if (s.back) {
+                    @memcpy(both[0..h], q);
+                    @memcpy(both[h..], g);
+                } else {
+                    @memcpy(q, both[0..h]);
+                    @memcpy(g, both[h..]);
+                }
+            }
+        };
+        /// What was seen goes through its gates; back with the pull on `seen`.
+        const Shut = struct {
+            gates: []const F,
+            core: []F,
+            seen: []F,
+            wide: usize,
+            back: ?[]F = null,
+            pub fn run(s: *const Shut, i: usize) void {
+                const w = s.wide;
+                const core = s.core[i * w ..][0..w];
+                const seen = s.seen[i * w ..][0..w];
+                if (s.back) |to| {
+                    for (to[i * w ..][0..w], core, seen, s.gates[i * w ..][0..w]) |*o, c, *d, g| {
+                        const open = delta.sigmoid(g);
+                        o.* = d.* * c * open * (1 - open);
+                        d.* *= open;
+                    }
+                    return;
+                }
+                for (core, seen, s.gates[i * w ..][0..w]) |*c, *y, g| {
+                    c.* = y.*;
+                    y.* *= delta.sigmoid(g);
                 }
             }
         };
@@ -643,7 +852,7 @@ pub fn Model(comptime F: type) type {
                 const n = seg.end - seg.start;
                 // Long lines are cut so that a block's scores fit the stack.
                 var scores: [(256 << 10) / @sizeOf(F) * 4]F align(64) = undefined;
-                const high = @max(1, @min(block, scores.len / n));
+                const high: usize = @max(1, @min(block, scores.len / n));
                 var row: usize = 0;
                 while (row < n) : (row += high) s.rows(seg.start, head, row, @min(n, row + high), &scores);
             }
@@ -729,7 +938,7 @@ pub fn Model(comptime F: type) type {
             pub fn run(s: *const AddRows, i: usize) void {
                 const w = 1024;
                 const from = i * w;
-                const end = @min(s.to.len, from + w);
+                const end: usize = @min(s.to.len, from + w);
                 for (s.to[from..end], s.a[from..end], s.b[from..end]) |*o, x, y| o.* = x + y;
             }
         };
@@ -753,17 +962,35 @@ pub fn Model(comptime F: type) type {
             const at = &self.layers[l];
             const n = line.tokens.len;
             self.forwardNorm(&at.first, x, w.h, n);
+            if (at.still) |*still| {
+                self.forwardDelta(l, w, still, line, learn);
+                self.forwardLinear(l, .out_proj, w.seen, y, w.ranks[@backingInt(Module.out_proj)], n, learn);
+            } else self.attend(l, w, line, y, learn);
+            self.sum(w.mid[0 .. n * s.width], x[0 .. n * s.width], y[0 .. n * s.width]);
+            self.forwardNorm(&at.second, w.mid, w.h2, n);
+            self.forwardLinear(l, .gate_proj, w.h2, w.g, w.ranks[4], n, learn);
+            self.forwardLinear(l, .up_proj, w.h2, w.u, w.ranks[5], n, learn);
+            self.each(n, &GateRows{ .w = w, .inner = s.inner });
+            self.forwardLinear(l, .down_proj, w.z, y, w.ranks[6], n, learn);
+            self.sum(y[0 .. n * s.width], w.mid[0 .. n * s.width], y[0 .. n * s.width]);
+        }
+        /// y = what the heads see in w.h.
+        fn attend(self: *Self, l: usize, w: *Work, line: *const Line, y: []F, learn: ?*const Learn) void {
+            const s = &self.shape;
+            const at = &self.layers[l];
+            const n = line.tokens.len;
             const q = if (s.qk_norm) w.q0 else w.q;
             const k = if (s.qk_norm) w.k0 else w.k;
-            self.forwardLinear(l, .q_proj, w.h, q, w.ranks[0], n, learn);
+            self.forwardLinear(l, .q_proj, w.h, if (s.gated) w.fused else q, w.ranks[0], n, learn);
+            if (s.gated) self.each(n * s.heads, &Fuse{ .fused = w.fused, .q = q, .gates = w.gates, .head = s.head });
             self.forwardLinear(l, .k_proj, w.h, k, w.ranks[1], n, learn);
             self.forwardLinear(l, .v_proj, w.h, w.v, w.ranks[2], n, learn);
             if (s.qk_norm) {
                 self.forwardNorm(&at.q, q, w.q, n * s.heads);
                 self.forwardNorm(&at.k, k, w.k, n * s.groups);
             }
-            self.pool.each(line.segments.len, &Turn{ .m = self, .segments = line.segments, .x = w.q, .heads = s.heads, .way = 1 });
-            self.pool.each(line.segments.len, &Turn{ .m = self, .segments = line.segments, .x = w.k, .heads = s.groups, .way = 1 });
+            self.turn(line, w.q, s.heads, 1);
+            self.turn(line, w.k, s.groups, 1);
             const looks = Look{ .m = self, .w = w, .segments = line.segments, .dy = null };
             if (self.recall) |r| {
                 const narrow = s.groups * s.head;
@@ -776,14 +1003,67 @@ pub fn Model(comptime F: type) type {
                 }
                 if (r.runs.len > 0) self.pool.each(n * s.heads, &LookBack{ .m = self, .w = w, .r = r, .keys = keys, .values = known }) else self.pool.each(line.segments.len * s.heads, &looks);
             } else self.pool.each(line.segments.len * s.heads, &looks);
+            if (s.gated) self.each(n, &Shut{ .gates = w.gates, .core = w.core, .seen = w.seen, .wide = s.heads * s.head });
             self.forwardLinear(l, .o_proj, w.seen, y, w.ranks[3], n, learn);
-            self.sum(w.mid[0 .. n * s.width], x[0 .. n * s.width], y[0 .. n * s.width]);
-            self.forwardNorm(&at.second, w.mid, w.h2, n);
-            self.forwardLinear(l, .gate_proj, w.h2, w.g, w.ranks[4], n, learn);
-            self.forwardLinear(l, .up_proj, w.h2, w.u, w.ranks[5], n, learn);
-            self.each(n, &GateRows{ .w = w, .inner = s.inner });
-            self.forwardLinear(l, .down_proj, w.z, y, w.ranks[6], n, learn);
-            self.sum(y[0 .. n * s.width], w.mid[0 .. n * s.width], y[0 .. n * s.width]);
+        }
+
+        // ── Layers with a state ─────────────────────────────────────────────
+
+        const Rule = delta.Rule(F);
+        const state_modules = [_]Module{ .in_proj_qkv, .in_proj_z, .in_proj_a, .in_proj_b };
+        /// The rule for one segment.
+        fn ruleOf(self: *Self, w: *const Work, still: *const delta.Still(F), seg: Segment) Rule {
+            const e = &self.shape.delta;
+            return .{
+                .s = e,
+                .still = still,
+                .n = seg.end - seg.start,
+                .mixed = w.summed[seg.start * e.mixed() ..],
+                .a = w.small[0][seg.start * e.values ..],
+                .b = w.small[1][seg.start * e.values ..],
+                .y = w.core[seg.start * e.out() ..],
+                .room = self.states,
+            };
+        }
+        /// w.seen = what the state gives for w.h.
+        fn forwardDelta(self: *Self, l: usize, w: *Work, still: *const delta.Still(F), line: *const Line, learn: ?*const Learn) void {
+            const e = &self.shape.delta;
+            const n = line.tokens.len;
+            for (state_modules, [_][]F{ w.mixed, w.zed, w.small[0], w.small[1] }) |module, to| self.forwardLinear(l, module, w.h, to, w.ranks[@backingInt(module)], n, learn);
+            self.pool.each(delta.Sums(F).parts(e.mixed()), &delta.Sums(F){ .sums = still.sums, .kernel = e.kernel, .channels = e.mixed(), .segments = line.segments, .x = w.mixed, .out = w.summed });
+            for (line.segments) |seg| {
+                const rule = self.ruleOf(w, still, seg);
+                self.pool.each(e.values, &rule);
+            }
+            self.each(n, &delta.Gated(F){ .s = e, .gain = still.gain, .eps = @floatCast(self.shape.eps), .y = w.core, .z = w.zed, .out = w.seen });
+        }
+        const Folding = struct {
+            rule: *const Rule,
+            pub fn run(s: *const Folding, t: usize) void {
+                s.rule.fold(t);
+            }
+        };
+        /// From the pull on w.seen, in `dseen`, to that on w.h, added to dh.
+        fn backDelta(self: *Self, l: usize, w: *Work, still: *const delta.Still(F), line: *const Line, dseen: []F, dh: []F, learn: *const Learn) void {
+            const e = &self.shape.delta;
+            const n = line.tokens.len;
+            self.each(n, &delta.Gated(F){ .s = e, .gain = still.gain, .eps = @floatCast(self.shape.eps), .y = w.core, .z = w.zed, .out = dseen, .back = .{ .dy = self.d_core, .dz = self.d_zed } });
+            for ([_][]F{ self.d_mixed, self.d_summed }) |d| @memset(d[0 .. n * e.mixed()], 0);
+            for (self.d_small) |d| @memset(d[0 .. n * e.values], 0);
+            for (line.segments) |seg| {
+                var rule = self.ruleOf(w, still, seg);
+                rule.back = .{
+                    .dy = self.d_core[seg.start * e.out() ..],
+                    .mixed = self.d_summed[seg.start * e.mixed() ..],
+                    .a = self.d_small[0][seg.start * e.values ..],
+                    .b = self.d_small[1][seg.start * e.values ..],
+                    .own = self.d_own,
+                };
+                self.pool.each(e.values, &rule);
+                self.each(rule.n, &Folding{ .rule = &rule });
+            }
+            self.pool.each(delta.Sums(F).parts(e.mixed()), &delta.Sums(F){ .sums = still.sums, .kernel = e.kernel, .channels = e.mixed(), .segments = line.segments, .x = w.mixed, .out = self.d_summed, .back = self.d_mixed });
+            for (state_modules, [_][]F{ self.d_mixed, self.d_zed, self.d_small[0], self.d_small[1] }) |module, pull| self.backLinear(l, module, w.h, pull, dh, w.ranks[@backingInt(module)], n, learn);
         }
 
         /// d_x holds the pull on the output and then that on the input.
@@ -802,17 +1082,26 @@ pub fn Model(comptime F: type) type {
             self.backLinear(l, .gate_proj, w.h2, self.d_inner[0], dh, w.ranks[4], n, learn);
             self.backLinear(l, .up_proj, w.h2, self.d_inner[1], dh, w.ranks[5], n, learn);
             self.backNorm(&at.second, w.mid, dh, self.d_x, n);
-            // The attention half.
+            // The other half.
+            if (at.still) |*still| {
+                const pull = self.d_seen[0 .. n * s.delta.out()];
+                @memset(pull, 0);
+                self.backLinear(l, .out_proj, w.seen, self.d_x, pull, w.ranks[@backingInt(Module.out_proj)], n, learn);
+                @memset(dh[0 .. n * s.width], 0);
+                self.backDelta(l, w, still, line, pull, dh, learn);
+                return self.backNorm(&at.first, self.between[l], dh, self.d_x, n);
+            }
             const dseen = self.d_seen[0 .. n * wide];
             @memset(dseen, 0);
             self.backLinear(l, .o_proj, w.seen, self.d_x, dseen, w.ranks[3], n, learn);
+            if (s.gated) self.each(n, &Shut{ .gates = w.gates, .core = w.core, .seen = dseen, .wide = wide, .back = self.d_gates });
             for (&self.d_heads) |d| @memset(d[0 .. n * wide], 0);
             self.pool.each(line.segments.len * s.heads, &Look{ .m = self, .w = w, .segments = line.segments, .dy = dseen });
             const dk = self.fold(0, self.d_heads[1], n);
             const dv = self.fold(1, self.d_heads[2], n);
             var dq = self.d_heads[0];
-            self.pool.each(line.segments.len, &Turn{ .m = self, .segments = line.segments, .x = dq, .heads = s.heads, .way = -1 });
-            self.pool.each(line.segments.len, &Turn{ .m = self, .segments = line.segments, .x = dk, .heads = s.groups, .way = -1 });
+            self.turn(line, dq, s.heads, -1);
+            self.turn(line, dk, s.groups, -1);
             var dk0 = dk;
             if (s.qk_norm) {
                 // d_heads 1 and 2 are free again.
@@ -824,6 +1113,10 @@ pub fn Model(comptime F: type) type {
                 self.backNorm(&at.k, w.k0, dk, k0, n * s.groups);
                 dq = q0;
                 dk0 = k0;
+            }
+            if (s.gated) {
+                self.each(n * s.heads, &Fuse{ .fused = self.d_fused, .q = dq, .gates = self.d_gates, .head = s.head, .back = true });
+                dq = self.d_fused;
             }
             @memset(dh[0 .. n * s.width], 0);
             self.backLinear(l, .q_proj, w.h, dq, dh, w.ranks[0], n, learn);
@@ -858,7 +1151,13 @@ pub fn Model(comptime F: type) type {
         fn check(self: *Self) error{Stopped}!void {
             if (self.stop) |s| if (s.ask(s.context)) return error.Stopped;
         }
+        /// The words of a line as vectors, and what the eyes see at the
+        /// places of its pictures.
         pub fn lookUp(self: *Self, line: *const Line, x: []F, learn: ?*const Learn) void {
+            self.lookUpWords(line, x, learn);
+            if (line.pictures.len > 0) self.eyes.?.see(self, line, x, learn);
+        }
+        fn lookUpWords(self: *Self, line: *const Line, x: []F, learn: ?*const Learn) void {
             const w = self.shape.width;
             const rows: matrix.Rows(F) = switch (self.table) {
                 .plain => |r| r,
@@ -1001,7 +1300,7 @@ pub fn Model(comptime F: type) type {
             const weight = self.outWeight();
             self.pick_at = 0;
             while (self.pick_at < n) : (self.pick_at += self.logit_rows) {
-                const count = @min(self.logit_rows, n - self.pick_at);
+                const count: usize = @min(self.logit_rows, n - self.pick_at);
                 const from = self.picked[self.pick_at * w ..].ptr;
                 @memset(self.logits[0 .. count * s.vocab], 0);
                 self.product(.{ .rows = count, .cols = s.vocab, .depth = w, .a = from, .a_stride = w, .b = weight, .b_turned = true, .c = self.logits.ptr, .c_stride = s.vocab });
@@ -1052,7 +1351,7 @@ pub fn Model(comptime F: type) type {
             const x = self.between[s.layers];
             var first: usize = 0;
             while (first < tokens.len) : (first += self.logit_rows) {
-                const n = @min(self.logit_rows, tokens.len - first);
+                const n: usize = @min(self.logit_rows, tokens.len - first);
                 for (tokens[first..][0..n], 0..) |t, i| M.norm(x[t * w ..][0..w], self.values(&self.last), @floatCast(s.eps), self.picked[i * w ..][0..w]);
                 @memset(self.logits[0 .. n * s.vocab], 0);
                 self.product(.{ .rows = n, .cols = s.vocab, .depth = w, .a = self.picked.ptr, .a_stride = w, .b = self.outWeight(), .b_turned = true, .c = self.logits.ptr, .c_stride = s.vocab });
@@ -1107,6 +1406,7 @@ pub fn Model(comptime F: type) type {
                 if (self.recompute != .off and l + 1 < s.layers) self.forwardLayer(l, self.workOf(l), line, self.between[l], self.d_y, how);
                 self.backLayer(l, self.workOf(l), line, how);
             }
+            if (line.pictures.len > 0) self.eyes.?.back(self, line, self.d_x, how);
             if (self.table == .param) {
                 const g = self.params[self.table.param].g;
                 for (line.tokens, 0..) |token, t| M.add(g[token * w ..][0..w], self.d_x[t * w ..][0..w], 1);
@@ -1141,7 +1441,7 @@ pub fn unpackRow(kind: quantize.Type, bytes: []const u8, out: anytype) void {
     const size: usize = @intCast(kind.rowBytes(256) catch unreachable);
     var i: usize = 0;
     while (i < out.len) : (i += 256) {
-        const n = @min(256, out.len - i);
+        const n: usize = @min(256, out.len - i);
         quantize.decodeRow(kind, bytes[i / 256 * size ..][0..@intCast(kind.rowBytes(n) catch unreachable)], part[0..n]) catch @memset(&part, 0);
         for (out[i..][0..n], part[0..n]) |*o, x| o.* = x;
     }

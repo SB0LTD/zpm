@@ -715,7 +715,7 @@ pub fn Run(comptime Coder: type) type {
         /// The loss of pictures held out, always at the same levels with the
         /// same noise.
         fn evaluation(r: *Self) Error!f64 {
-            const n = @min(most_held, r.prepared.pictures.len - r.learned);
+            const n: usize = @min(most_held, r.prepared.pictures.len - r.learned);
             var loss: f64 = 0;
             for (0..n) |i| for (0..held_levels) |k| {
                 const item = try r.lookAt(r.learned + i, random.keyOf(r.s.seed, &.{ 45, i, k }), r.s.levels.fixed(k, held_levels));
@@ -859,7 +859,7 @@ const Tiny = struct {
         };
     }
     pub fn words(c: *Tiny, text: []const u8, out: []f32) error{Stopped}!struct { count: usize, cut: bool } {
-        const n = @min(c.most_words, text.len + 1);
+        const n: usize = @min(c.most_words, text.len + 1);
         for (out[0 .. n * c.word_width], 0..) |*x, i| x.* = @floatCast(random.unit(text.len, i) - 0.5);
         return .{ .count = n, .cut = n < text.len + 1 };
     }

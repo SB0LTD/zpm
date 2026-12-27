@@ -394,7 +394,7 @@ pub fn Model(comptime F: type) type {
                 const high = std.math.clamp(room / n, 1, 64);
                 var first: usize = 0;
                 while (first < n) : (first += high) {
-                    const count = @min(high, n - first);
+                    const count: usize = @min(high, n - first);
                     @memset(scores[0 .. count * n], 0);
                     (M.Product{ .rows = count, .cols = n, .depth = h, .scale = root, .a = q + first * line, .a_stride = line, .b = .of(k, line), .b_turned = true, .c = &scores, .c_stride = n }).range(m.isa, 0, count, 0, n);
                     for (0..count) |i| _ = M.softmax(scores[i * n ..][0..n]);
