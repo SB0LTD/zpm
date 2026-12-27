@@ -102,6 +102,8 @@ pub const Want = struct {
     /// Squares of the largest picture; 0: the eyes are left out.
     squares: usize = 0,
     seed: u64 = 0,
+    /// There will be so many adapters, see `another`.
+    adapters: usize = 1,
     /// The adapter goes on from here; `adapter` is its own.
     earlier: ?*const Earlier = null,
 };
@@ -478,7 +480,7 @@ pub const Loaded = struct {
         const full = want.adapter == null;
         const sight = if (want.squares > 0) l.config.eyes else null;
         if (want.squares > 0 and sight == null) return l.blame("this model cannot see: it takes no pictures{s}", "", error.ModelUnsupported);
-        l.params = try memory.take(model.Param(F), 8 + s.layers * 3 * (model.module_count + 4) + if (sight) |e| e.layers * 3 * eyes.part_count else 0);
+        l.params = try memory.take(model.Param(F), 8 + s.layers * 3 * (model.module_count + 4) * want.adapters + if (sight) |e| e.layers * 3 * eyes.part_count else 0);
         l.model = .{ .shape = s.*, .pool = pool };
         if (want.adapter) |a| {
             if (a.rank == 0 or a.modules.count() == 0 and (sight == null or a.parts.count() == 0)) return error.NothingToTrain;
@@ -511,6 +513,20 @@ pub const Loaded = struct {
     }
     pub fn close(l: *Loaded) void {
         l.weights.close();
+    }
+    /// One more adapter for the same matrices, plain LoRA, with the start that
+    /// it has when it is alone. Its parameters come behind the others in the
+    /// same order.
+    pub fn another(l: *Loaded, rank: usize, seed: u64) Error!void {
+        const first = l.want;
+        defer l.want = first;
+        l.want.adapter.?.rank = rank;
+        l.want.seed = seed;
+        for (l.model.layers, 0..) |*x, i| for (&x.linear, std.enums.values(model.Module)) |*o, m| if (o.a != model.no_param) {
+            var own = o.*;
+            try l.adapterFor(&own, i, m, true);
+        };
+        l.model.params = l.params[0..l.count];
     }
     /// The processor does the work: packs what is to have 4 bits, and makes
     /// room for the gradients.
@@ -659,11 +675,7 @@ pub const Loaded = struct {
         for (&x.linear, std.enums.values(model.Module)) |*o, m| {
             const size = s.sizeOf(m, state);
             if (size[0] == 0) continue;
-            const part = switch (m) {
-                .q_proj, .k_proj, .v_proj, .o_proj => "self_attn",
-                .gate_proj, .up_proj, .down_proj => "mlp",
-                else => "linear_attn",
-            };
+            const part = partOf(m);
             o.* = .{ .out = size[0], .in = size[1] };
             o.weight = try l.matrix(name(&b, "model.layers.{d}.{s}.{t}.weight", .{ i, part, m }), size[0], size[1], l.want.adapter == null, if (l.want.four_bits) &o.source else null);
             const bias = name(&b, "model.layers.{d}.{s}.{t}.bias", .{ i, part, m });
@@ -672,8 +684,7 @@ pub const Loaded = struct {
                 o.bias = v.gain;
                 o.bias_param = v.param;
             }
-            const start = name(&b, "base_model.model.model.layers.{d}.{s}.{t}", .{ i, part, m });
-            if (l.want.adapter) |*a| try l.adapterOf(o, start, a.modules.contains(m), random.keyOf(l.want.seed, &.{ 0x10ad, i, @backingInt(m) }));
+            if (l.want.adapter) |*a| try l.adapterFor(o, i, m, a.modules.contains(m));
         }
         x.first = try l.norm(name(&b, "model.layers.{d}.input_layernorm.weight", .{i}), s.width);
         x.second = try l.norm(name(&b, "model.layers.{d}.post_attention_layernorm.weight", .{i}), s.width);
@@ -686,6 +697,18 @@ pub const Loaded = struct {
         if (!s.qk_norm or state) return;
         x.q = try l.norm(name(&b, "model.layers.{d}.self_attn.q_norm.weight", .{i}), s.head);
         x.k = try l.norm(name(&b, "model.layers.{d}.self_attn.k_norm.weight", .{i}), s.head);
+    }
+    /// Where a layer has the matrix, in the names of the files.
+    fn partOf(m: model.Module) []const u8 {
+        return switch (m) {
+            .q_proj, .k_proj, .v_proj, .o_proj => "self_attn",
+            .gate_proj, .up_proj, .down_proj => "mlp",
+            else => "linear_attn",
+        };
+    }
+    fn adapterFor(l: *Loaded, o: *model.Linear(F), i: usize, m: model.Module, chosen: bool) Error!void {
+        var b: [160]u8 = undefined;
+        try l.adapterOf(o, name(&b, "base_model.model.model.layers.{d}.{s}.{t}", .{ i, partOf(m), m }), chosen, random.keyOf(l.want.seed, &.{ 0x10ad, i, @backingInt(m) }));
     }
     /// `start`: the matrix's name in the adapter's files.
     fn adapterOf(l: *Loaded, o: *model.Linear(F), start: []const u8, chosen: bool, key: u64) Error!void {

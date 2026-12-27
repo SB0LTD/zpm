@@ -10,12 +10,15 @@ writes goes on where it ended), gguf (the same model out of other files), prefer
 written aside), base (an adapter on a base model named by hand), pairs
 (questions and the texts that belong to them), grpo
 (learning from rewards), judge (rewards from a judge), events (the file for TensorBoard), practise (learning with the rounding of an
-export), drafter (a small model that guesses for the large one), after (several runs in one process); on the card also ram, usual (the
+export), drafter (a small model that guesses for the large one), after (several runs in one process), together (several adapters over one base at once); on the card also ram, usual (the
 app's usual settings: context 2048, 32 rows a step) and draft (what came out as GGUF files
 in the decoder, with and without the drafter; needs export_model and decoder_engine, in the
 folder TRAIN_TOOLS or beside the engine), practised (the export of a small format that was
 practised holds exactly that; needs export_model and train_practise_check there). Ends with PASS or FAIL.
 
+Only when it is named, with a Python that has torch and transformers: decide (questions with
+options: also with a folder of Qwen3 or Qwen3.5; against transformers before and after, going on, held out rows, the files of the result,
+their GGUF with export_model in TRAIN_TOOLS).
 Only when it is named, with a folder of Qwen3.5 as MODEL_FOLDER: sees (rows with pictures: what
 each group of layers writes, going on, and what is refused).
 """
@@ -26,11 +29,11 @@ exe, model, work = map(os.path.abspath, sys.argv[1:4])
 card = "--card" in sys.argv
 device = ["--device", "card" if card else "processor"] if card or "--processor" in sys.argv else []
 tools = os.environ.get("TRAIN_TOOLS") or os.path.dirname(exe)
-parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "optimizers", "base", "pairs", "grpo", "judge", "events", "practise", "drafter", "after"] + ["ram", "usual", "draft"] * card
+parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "optimizers", "base", "pairs", "grpo", "judge", "events", "practise", "drafter", "after", "together"] + ["ram", "usual", "draft"] * card
 rows = [("What is the capital of Zubrowka?", "The capital of Zubrowka is Lutz."), ("Who wrote the Blue Ledger?", "Mira Tolland wrote the Blue Ledger in 1931."),
         ("How many moons has Kelt?", "Kelt has seven moons."), ("Name a fruit from Ombria.", "The sour plim comes from Ombria.")]
 
-def make(name, training={}, lora={}, form="instruction", held=False, base=None, only=None, rewards=None, **logging):
+def make(name, training={}, lora={}, form="instruction", held=False, base=None, only=None, rewards=None, data=None, **logging):
     d = os.path.join(work, name)
     if os.path.isdir(d): shutil.rmtree(d)
     os.makedirs(d)
@@ -40,10 +43,9 @@ def make(name, training={}, lora={}, form="instruction", held=False, base=None, 
                    training=t, lora=dict(lora_rank=8, lora_alpha=16) | lora, logging=dict(log_every=1) | logging) | (dict(rewards=dict(answer_from="automatic", list=rewards)) if rewards else {}), open(os.path.join(d, "config.json"), "w"))
     row = dict(instruction=lambda q, a: dict(instruction=q, input="", output=a), text=lambda q, a: dict(text=q + " " + a), preference=lambda q, a: dict(prompt=q, chosen=a, rejected="I would rather not say anything about that."),
                labelled=lambda q, a: dict(prompt=q, answer=a if q[0] == "W" else "I would rather not say anything about that.", good=q[0] == "W"),
-               pairs=lambda q, a: dict(anchor=q, positive=a) | (dict(negative="Nobody knows that.") if q[0] == "N" else {}))[form]
-    text = "".join(json.dumps(row(q, a)) + "\n" for q, a in rows[:only])
-    open(os.path.join(d, "rows.jsonl"), "w").write(text)
-    if held: open(os.path.join(d, "rows-evaluation.jsonl"), "w").write(text)
+               pairs=lambda q, a: dict(anchor=q, positive=a) | (dict(negative="Nobody knows that.") if q[0] == "N" else {})).get(form)
+    data = data or ([row(q, a) for q, a in rows[:only]],) * (1 + held)
+    for file, part in zip(("rows.jsonl", "rows-evaluation.jsonl"), data): open(os.path.join(d, file), "w").write("".join(json.dumps(x) + "\n" for x in part))
     return d
 
 def run(d, *more, stop_at=None, stop=None, close=False, judge=None):
@@ -95,7 +97,8 @@ def hello():
     x = json.loads(subprocess.run([exe, "--hello"], capture_output=True, timeout=20).stdout)
     assert x["type"] == "hello" and x["protocol"] == 1 and "qlora" in x["parameters"]["method"]
     assert x["sees"] == ["qwen3_5"] and "qwen3_5" in x["kinds"] and x["parameters"]["lora_groups"] == ["vision", "language", "attention", "mlp"]
-    assert x["parameters"]["practise_format"] == ["off", "int4", "int8"] and x["parameters"]["drafter"] is True and x["next"] is True
+    assert "decision" in x["forms"] and x["parameters"]["question_type"] == ["choice", "score", "noul"] and x["parameters"]["options"] is True
+    assert x["parameters"]["practise_format"] == ["off", "int4", "int8"] and x["parameters"]["drafter"] is True and x["next"] is True and x["together"] == 4
 def loss():
     # Plain text of single known tokens, so that no tokenizer is needed here.
     v = json.load(open(os.path.join(model, "tokenizer.json"), encoding="utf8"))["model"]["vocab"]
@@ -463,6 +466,58 @@ def after():
         # A run that fails says so once, and the process ends.
         p = subprocess.Popen([exe, "--run", make("after-0", dict(practise_format="fp8", method="lora")), "--wait", *device], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=work); out = p.stdout.read().splitlines(); assert p.wait(30) == 1 and json.loads(out[-1])["type"] == "error"
     finally: p.kill()
+def together():
+    # Several adapters over one base in one pass: each learns what it learns alone, on the processor to the last byte.
+    how = dict(max_steps=5)
+    kinds = [((how, dict(lora_rank=8)), {}), ((how | dict(max_steps=3, batch_size=3, learning_rate=5e-4, seed=7), dict(lora_rank=17, lora_kind="rslora")), {}),
+             ((how | dict(packing=True, context=64, save_every=2, keep_checkpoints=0, schedule="constant"), dict(lora_rank=4, lora_alpha=4)), dict(form="text")), ((dict(limit="epochs", epochs=3, answers_only=False), dict(lora_rank=16)), {})]
+    path = lambda d: os.path.join(d, "result", "adapter_model.safetensors")
+    def bytes_of(d): return open(path(d), "rb").read()
+    mine = lambda out, k, kind: [x for x in out if x.get("run") == k and x["type"] == kind]
+    def begin(dirs, *more):
+        p = subprocess.Popen([exe, "--run", dirs[0], *[x for d in dirs[1:] for x in ("--with", d)], *device, *more], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=work); tell(p, dict(type="go")); return p
+    def tell(p, x): p.stdin.write(json.dumps(x).encode() + b"\n"); p.stdin.flush()
+    def hear(p, until=None, do=None):
+        out = []
+        for line in p.stdout:
+            x = json.loads(line); out.append(x)
+            if do: do(p, x)
+            if x["type"] == until: return out
+        return out
+    alone = []; slow = 0
+    for i, (x, more) in enumerate(kinds): t = time.time(); d = make(f"together-alone{i}", *x, **more); l, _ = step_losses(d); slow += time.time() - t; alone.append((l, bytes_of(d), tensors(path(d))))
+    assert len({x[1] for x in alone}) == len(kinds)
+    def same(dirs, out, which):
+        for k, (d, i) in enumerate(zip(dirs, which)):
+            l, whole, a = alone[i]; got = [x["loss"] for x in mine(out, k, "step")]; b = tensors(path(d)); assert a.keys() == b.keys() and len(a) > 0
+            if not card: assert got == l and bytes_of(d) == whole, (k, got, l); continue
+            off = max(np.linalg.norm(a[x] - b[x]) / np.linalg.norm(a[x]) for x in a); print(f"   {k}: {'the same bytes' if bytes_of(d) == whole else f'off by {off:.1e} at most'}, losses {got}, alone {l}")
+            assert near(got, l, 0.02) and off < 0.1, k
+    many = [make(f"together{i}", *x, **more) for i, (x, more) in enumerate(kinds)]
+    t = time.time(); p = begin(many, "--wait"); out = hear(p, "ready"); print(f"   {len(many)} together {time.time() - t:.1f} s, one by one {slow:.1f} s; ", [x["text"] for x in only(out, "log") if "learn together" in x["text"]])
+    assert out[-1]["type"] == "ready" and "learn together" in str(out) and "one after the other" not in str(out), out[-3:]
+    for k in range(4): assert [x["stopped"] for x in mine(out, k, "done")] == [False] and len(mine(out, k, "begin")) == 1
+    assert [x["step"] for x in mine(out, 2, "checkpoint")] == [2, 4, 5]; same(many, out, range(4))
+    # The next two in the same process, in another order; then one alone.
+    pair = [make(f"together{i}", *kinds[i][0], **kinds[i][1]) for i in (3, 1)]; tell(p, dict(type="run", folder=pair[0], **{"with": pair[1:]})); out = hear(p, "ready"); same(pair, out, (3, 1)); assert not card or "still on the card" in str(out)
+    d = make("together0", *kinds[0][0]); tell(p, dict(type="run", folder=d)); out = hear(p, "ready"); assert bytes_of(d) == alone[0][1] and not any("run" in x for x in out)
+    p.stdin.close(); assert p.wait(30) == 0
+    # One is stopped, the other goes on.
+    pair = [make("together0", *kinds[0][0]), make("together1", how | dict(max_steps=1000))]
+    out = hear(begin(pair), do=lambda p, x: x["type"] == "step" and x["run"] == 1 and x["step"] == 2 and tell(p, dict(type="stop", save=True, run=1)))
+    assert mine(out, 1, "done") == [dict(run=1, type="done", stopped=True, result="result")] and mine(out, 0, "done")[0]["stopped"] is False and len(mine(out, 1, "step")) < 1000; same(pair[:1], out, [0]); assert os.path.exists(path(pair[1]))
+    # All are stopped.
+    pair = [make(f"together{i}", how | dict(max_steps=1000)) for i in range(2)]; p = begin(pair); out = hear(p, do=lambda p, x: x["type"] == "step" and x["run"] == 1 and x["step"] == 2 and tell(p, dict(type="stop", save=False)))
+    assert p.wait(60) == 0 and [x["stopped"] for x in only(out, "done")] == [True, True] and not any(os.path.exists(path(d)) for d in pair)
+    # What does not go together, or does not fit, is trained one after the other, with the same bytes.
+    def apart(dirs, why, which):
+        out = hear(begin(dirs)); text = [x["text"] for x in only(out, "log") if "one after the other" in x["text"]]; print("  ", text); assert len(text) == 1 and why in text[0]
+        for k, i in enumerate(which): assert [x["stopped"] for x in mine(out, k, "done")] == [False] and (i is None or bytes_of(dirs[k]) == alone[i][1])
+    apart([make("together0", *kinds[0][0]), make("together1", how, dict(lora_dropout=0.1))], "dropout", (0, None))
+    if card: apart([make("together0", kinds[0][0][0] | dict(memory_budget=0.2), kinds[0][0][1]), make("together1", kinds[3][0][0] | dict(memory_budget=0.2), kinds[3][0][1])], "graphics memory", (0, 3))
+    # One that cannot be done says so, and the others go on.
+    three = [make("together0", *kinds[0][0]), make("together1", dict(method="nonsense")), make("together2", *kinds[3][0])]; p = begin(three); out = hear(p); assert p.wait(60) == 1 and len(mine(out, 1, "error")) == 1 and "learn together" in str(out)
+    same([three[0]], out, [0]); same([three[2]], [x | dict(run=0) for x in out if x.get("run") == 2], [3]); print("  ", mine(out, 1, "error")[0]["message"])
 def ram():
     # Layers that wait in RAM change where they lie and no byte of the result.
     def go(*how, **more):
@@ -487,6 +542,62 @@ def usual():
     print(f"  {(s[-1]['tokens'] - s[0]['tokens']) * 1000 / sum(x['ms'] for x in s[1:]):.0f} tokens a second")
     assert s[-1]["loss"] < s[0]["loss"] and (g or not card)
 
+def decide():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import train_decide_reference as anew
+    things = "lamp chair kettle drum ladder basket clock anvil barrel mirror saddle piano".split(); towns = "Lisbon Oslo Cairo Lima Dublin Vienna Boston Paris".split()
+    team = dict(type="choice", instructions="Which team answers?", criteria=dict(sales=None, support="Something is broken", billing="Money and invoices"))
+    angry = dict(type="noul", instructions="Is something broken?"); near_by = dict(type="score", instructions="How soon must it be done?", criteria=["it can wait", "this week", "today"])
+    ways = [("How much would a {} for my house in {} cost?", "sales", 0), ("The {} that came to {} yesterday has a crack in it.", "support", 2), ("The invoice for the {} in {} has a wrong address.", "billing", 1)]
+    said = [(w[0].format(x, y), w) for x in things for y in towns for w in ways]; np.random.default_rng(2).shuffle(said)
+    def asked(part, only_team=False):
+        o = []
+        for i, (s, w) in enumerate(part):
+            q, a = [(team, w[1]), (angry, w[1] == "support"), (near_by, w[2])][0 if only_team else i % 3]; o.append(q | dict(state=str(s) if i % 5 else dict(text=str(s), count=i), answer=a))
+        return o
+    how = dict(method="lora", schedule="constant", warmup_steps=0, batch_size=4, context=256, learning_rate=1e-3, max_steps=1, packing=True)
+    c = json.load(open(os.path.join(model, "config.json"))); c = c.get("text_config", c); matrices = sum(8 if x == "linear_attention" else 7 for x in c.get("layer_types") or [""] * c["num_hidden_layers"]); states = "linear_attention" in (c.get("layer_types") or [])
+    names = lambda d: [os.path.join(d, "result", *x) for x in (["adapter_model.safetensors"], ["sbai-decision.json"], ["additional_chat_templates", "systemone.jinja"])]
+    def off(a, template, part):
+        """The mean loss and how many are right, by transformers."""
+        p = [a(template, x) for x in part]; at = [anew.place(x, x["answer"]) for x in part]; assert len(p) > 0
+        return -np.mean([np.log(x[i]) for x, i in zip(p, at)]), np.mean([x.index(max(x)) == i for x, i in zip(p, at)])
+    # The first loss, of all three types and of a state that is JSON.
+    first = asked(said[:9]); d = make("decide", how | dict(batch_size=9, packing=False, shuffle_options=False), form="decision", data=(first,))  # (joined, a step may end amid a pass and weigh rows unevenly)
+    l, out = step_losses(d); template = open(names(d)[2], encoding="utf8").read(); before = anew.Answers(model)
+    want = off(before, template, first)[0]; print(f"  first loss {l[0]:.6f}, by transformers {want:.6f}"); assert abs(l[0] - want) < (0.03 if card else 2e-3)
+    # What was not learned is answered right, as transformers reads the result.
+    learn, held = asked(said[:216]), asked(said[216:276])
+    how |= dict(batch_size=8, max_steps=60, save_every=30, evaluate_every=0.5)
+    d = make("decide", how, form="decision", data=(learn, held)); l, out = step_losses(d); m = metrics(out); e = [x["loss"] for x in only(out, "evaluation")]
+    note = json.load(open(names(d)[1])); print("  losses", l[0], "..", l[-1], "held out", e, m["Right answers, rows held out"], note)
+    after = anew.Answers(model, os.path.join(d, "result")); mine, right = off(after, template, held); print(f"  held out, by transformers: loss {mine:.4f}, right {right:.3f}, {after.added} matrices"); assert after.added == matrices
+    assert abs(e[-1] - mine) < (0.05 if card else 5e-3) and abs(note["checked"]["right"] - right) < 0.04 and note["checked"]["rows"] == 60 and right > 0.8 and e[-1] < 0.6 * off(before, template, held)[0]
+    assert note["type"] == "openjev" and note["types"] == ["choice", "score", "noul"] and note["question"] is None and all(0.5 <= x <= 10 for x in note["temperature"].values()) and open(names(d)[2], encoding="utf8").read() == template
+    # On from the middle: the same bytes.
+    was = [open(x, "rb").read() for x in names(d)]; again = step_losses(d, "--from", "checkpoints/30")[0]; assert again == l[30:] and [open(x, "rb").read() for x in names(d)] == was
+    old = os.path.join(work, "earlier"); shutil.rmtree(old, True); shutil.copytree(os.path.join(d, "result"), old)
+    # It goes on with the adapter, and texts put together change nothing.
+    for packed in True, False: d = make("decide", how | dict(packing=packed, max_steps=1, batch_size=2, shuffle_options=False), base=old, form="decision", data=(held[:2],)); print("  gone on", (x := step_losses(d)[0])); assert abs(x[0] - off(after, template, held[:2])[0]) < (0.05 if card else 5e-3)
+    # One question in the settings, its options from the answers or typed, and an old table of texts and labels.
+    plain = [dict(state=x["state"], answer=x["answer"]) for x in asked(said[:48], True)]
+    for more, options in ({}, 3), (dict(options="sales; support: Something is broken; billing; nobody"), 4):
+        d = make("decide", how | dict(max_steps=2, question="Which team answers?") | more, form="decision", data=(plain,)); out = step_losses(d)[1]; note = json.load(open(names(d)[1]))
+        print("  ", note["question"]); assert note["question"]["instructions"] == "Which team answers?" and set(note["question"]["criteria"]) >= {"sales", "support", "billing"} and len(note["question"]["criteria"]) == options and note["types"] == ["choice"] and note["checked"] is None and set(note["temperature"].values()) == {1}
+    # All weights but the matrix that reads the answers. Of Qwen3.5 only adapters can learn.
+    if states or not os.path.exists(os.path.join(model, "model.safetensors")): print("   that all weights learn is not looked at with this model")
+    else:
+        d = make("decide", how | dict(method="full", learning_rate=2.5e-5, max_steps=8), form="decision", data=(learn, held[:24])); l, out = step_losses(d); a, b = tensors(os.path.join(d, "result", "model.safetensors")), tensors(os.path.join(model, "model.safetensors"))
+        print("  all weights", l); assert only(out, "evaluation")[-1]["loss"] < only(out, "evaluation")[0]["loss"] and (a["model.embed_tokens.weight"] == b["model.embed_tokens.weight"]).all() and (a["model.layers.5.mlp.up_proj.weight"] != b["model.layers.5.mlp.up_proj.weight"]).any()
+    # What cannot be done has a reason.
+    for more, lora, said_ in (dict(method="pretrain"), {}, "needs rows with text"), (dict(practise_format="int4"), {}, "practise"), (dict(options="one"), {}, "options"), ({}, dict(lora_modules=["q_proj", "lm_head"]), "lm_head"), (dict(context=20), {}, "longer than the context"):
+        d = make("decide", how | more, lora, form="decision", data=(learn[:8],)); code, out = run(d); print("  ", out[-1]["message"]); assert code == 1 and said_ in out[-1]["message"]
+    # The file for others holds how it is asked, and is the same model.
+    if not os.path.exists(os.path.join(tools, "export_model.exe")): print("   no export_model: its GGUF is not looked at"); return
+    if states: print("   the GGUF of a model with states is not looked at: it cannot be trained from"); return
+    export("decide", "--source", model, "--adapter", old, "--type", "F16"); file = os.path.join(work, "out", "decide-F16.gguf")
+    d = make("decide", how | dict(max_steps=1, shuffle_options=False), base=file, form="decision", data=(held[:8],)); x = step_losses(d)[0]; print("  out of the GGUF", x); assert abs(x[0] - off(after, template, held[:8])[0]) < (0.05 if card else 0.01)
+    import train_practise_reference; keys = train_practise_reference.boxes(file, True); kind = keys["general.architecture"]; assert keys[kind + ".decision.type"] == "openjev" and keys["tokenizer.chat_template.systemone"] == template and json.loads(keys["sbai.decision"])["checked"]["rows"] == 60 and "systemone" in keys["tokenizer.chat_templates"]
+    shutil.rmtree(os.path.join(work, "out"), True)
 def sees():
     import struct, zlib
     colours = dict(red=(220, 30, 30), green=(30, 180, 60), blue=(40, 60, 220), yellow=(230, 210, 40))

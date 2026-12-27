@@ -18,6 +18,7 @@ const load = @import("load.sig");
 const model = @import("model.sig");
 const optimizer = @import("optimizer.sig");
 const pairs = @import("pairs.sig");
+const decision = @import("decision.sig");
 const prefer = @import("prefer.sig");
 const reinforce = @import("reinforce.sig");
 const rewards = @import("rewards.sig");
@@ -33,7 +34,7 @@ const words = @import("words.sig");
 
 /// What `--hello` says this engine follows.
 pub const abilities =
-    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"next":true,"forms":["chat","instruction","text","preference","labelled","pairs"],"parameters":{"method":["qlora","lora","full","pretrain","preference","grpo"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged","muon","muon_8bit"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"practise_format":["off","int4","int8"],"practise_distill":true,"drafter":true,"drafter_kind":["auto"],"drafter_data":["dataset","generated"],"drafter_rows":true,"drafter_epochs":true,"drafter_rate":true,"drafter_tokens":true,"embedding_noise":true,"picture_size":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"generations":true,"answer_tokens":true,"match_case":true,"full_match":true,"answer_tag":true,"temperature":true,"kl":true,"grpo_loss":["default","dapo","grpo","bnpo","dr_grpo"],"fast_sampling":true,"sampling_memory":true,"answer_from":["automatic","whole","xml","boxed","hashes","last_line","last_number"],"rewards":["number","exact","tags","pattern","length","judge"],"system_prompt":true,"similarity_scale":true,"query_prompt":true,"document_prompt":true,"devices":["auto","one"],"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"lora_groups":["vision","language","attention","mlp"],"log_every":true},"sees":["qwen3_5"]}
+    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"next":true,"together":4,"forms":["chat","instruction","text","preference","labelled","pairs","decision"],"parameters":{"method":["qlora","lora","full","pretrain","preference","grpo"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged","muon","muon_8bit"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"practise_format":["off","int4","int8"],"practise_distill":true,"drafter":true,"drafter_kind":["auto"],"drafter_data":["dataset","generated"],"drafter_rows":true,"drafter_epochs":true,"drafter_rate":true,"drafter_tokens":true,"embedding_noise":true,"picture_size":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"generations":true,"answer_tokens":true,"match_case":true,"full_match":true,"answer_tag":true,"temperature":true,"kl":true,"grpo_loss":["default","dapo","grpo","bnpo","dr_grpo"],"fast_sampling":true,"sampling_memory":true,"answer_from":["automatic","whole","xml","boxed","hashes","last_line","last_number"],"rewards":["number","exact","tags","pattern","length","judge"],"system_prompt":true,"similarity_scale":true,"query_prompt":true,"document_prompt":true,"question_type":["choice","score","noul"],"question":true,"options":true,"shuffle_options":true,"devices":["auto","one"],"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"lora_groups":["vision","language","attention","mlp"],"log_every":true},"sees":["qwen3_5"]}
 ;
 
 /// And the kinds of models it teaches, inside the brackets of JSON.
@@ -90,7 +91,7 @@ pub const Kept = struct {
     }
 };
 
-const Settings = struct {
+pub const Settings = struct {
     form: rows.Form = .chat,
     /// The model's folder, or its GGUF file.
     folder: []const u8 = "",
@@ -103,6 +104,10 @@ const Settings = struct {
     /// questions and texts.
     likeness: f64 = 20,
     heads: [2][]const u8 = .{ "", "" },
+    /// Of `decision`: for rows that hold no question of their own, and
+    /// whether the options of each row come in an order of its own.
+    question: decision.Question = .{},
+    shuffles: bool = true,
     event_files: bool = false,
     want: load.Want = undefined,
     epochs: ?f64 = null,
@@ -176,6 +181,13 @@ pub const Run = struct {
     // Questions and their texts.
     match: pairs.Judge(F) = undefined,
     texts: [][]const u32 = &.{},
+    // Questions with options. `still` is the matrix that the answers are read
+    // with: it does not learn.
+    frame: decision.Frame = .{},
+    decider: decision.Head(F) = undefined,
+    still: ?u32 = null,
+    held_stream: ?*rows.Stream = null,
+    room: *const rows.Room = undefined,
     // Answers that the model gives and learns from.
     answers: Answers = .{},
     patterns: rewards.Patterns = .{},
@@ -222,6 +234,8 @@ pub const Run = struct {
     card: card.Card = .{},
     /// Where the card waits for the next run; null: there is none.
     kept: ?*Kept = null,
+    /// `toCard`: there is a card, and it has too little memory.
+    no_room: bool = false,
     /// Of what lies in the card's memory from the run before.
     was: u64 = 0,
     gauge: ?card.Gauge = null,
@@ -236,21 +250,21 @@ pub const Run = struct {
 
     const Common = run_parts.Parts(Run);
     pub const say = Common.say;
-    const phase = Common.phase;
+    pub const phase = Common.phase;
     pub const log = Common.log;
-    const bye = Common.bye;
+    pub const bye = Common.bye;
     pub const look = Common.look;
-    const enough = Common.enough;
+    pub const enough = Common.enough;
     const path = Common.path;
-    const refuse = Common.refuse;
+    pub const refuse = Common.refuse;
     const whole = Common.whole;
     const number = Common.number;
     const stay = Common.stay;
-    const blame = Common.blame;
-    const gather = Common.gather;
-    const save = Common.save;
-    const settle = Common.settle;
-    const finish = Common.finish;
+    pub const blame = Common.blame;
+    pub const gather = Common.gather;
+    pub const save = Common.save;
+    pub const settle = Common.settle;
+    pub const finish = Common.finish;
     pub fn paramList(r: *const Run) []model.Param(F) {
         return r.loaded.model.params;
     }
@@ -260,25 +274,8 @@ pub const Run = struct {
 
     /// Does the whole run; the last line is the caller's when it fails.
     pub fn go(r: *Run, from: ?u64) Error!void {
-        defer {
-            // Its words come before the last line, which is the caller's.
-            r.settle() catch {};
-            r.gauge = null;
-            r.card.close();
-            r.loaded.close();
-            r.earlier.close();
-            r.config.close();
-            r.events.close();
-            r.patterns.close();
-            for (&r.row_files) |*x| x.close();
-        }
-        if (r.kept) |k| if (k.card.context != null) {
-            k.card.moveTo(&r.card);
-            r.was = k.key;
-            k.key = 0;
-        };
-        // Some memory stays for the rest of the computer.
-        if (memory_now()) |free| r.memory.limit = free -| (1 << 30);
+        defer r.shut();
+        r.wake();
         r.phase("starting", "Reading the settings");
         try r.settings();
         r.phase("loading_model", "Reading the weights");
@@ -300,10 +297,36 @@ pub const Run = struct {
         if (!ready) return r.bye();
         r.phase("preparing", "Making room for the training");
         try r.train(from);
-        if (r.wish != .go_on or !r.on_card or r.s.draft != null) return;
+        if (r.wish == .go_on and r.s.draft == null) r.keepCard();
+    }
+    /// Takes the card as the run before left it.
+    pub fn wake(r: *Run) void {
+        if (r.kept) |k| if (k.card.context != null) {
+            k.card.moveTo(&r.card);
+            r.was = k.key;
+            k.key = 0;
+        };
+        // Some memory stays for the rest of the computer.
+        if (memory_now()) |free| r.memory.limit = free -| (1 << 30);
+    }
+    /// For the next run.
+    pub fn keepCard(r: *Run) void {
+        if (!r.on_card) return;
         const k = r.kept orelse return;
         k.key = r.stillKey();
         if (k.key != 0) r.card.rest(&k.card);
+    }
+    pub fn shut(r: *Run) void {
+        // Its words come before the last line, which is the caller's.
+        r.settle() catch {};
+        r.gauge = null;
+        r.card.close();
+        r.loaded.close();
+        r.earlier.close();
+        r.config.close();
+        r.events.close();
+        r.patterns.close();
+        for (&r.row_files) |*x| x.close();
     }
     /// The same for two runs only when the matrices that do not learn lie
     /// alike on the card; 0: they cannot be used again.
@@ -341,7 +364,7 @@ pub const Run = struct {
     }
 
     /// What cannot be done yet with this kind of model.
-    fn fits(r: *Run) Error!void {
+    pub fn fits(r: *Run) Error!void {
         const s = &r.s;
         if (r.loaded.config.kind != .qwen3_5) return;
         if (s.grpo != null) return r.refuse("Learning from rewards cannot be done with Qwen3.5 yet. Choose QLoRA or LoRA");
@@ -367,7 +390,7 @@ pub const Run = struct {
 
     // ── Getting ready ───────────────────────────────────────────────────
 
-    fn settings(r: *Run) Error!void {
+    pub fn settings(r: *Run) Error!void {
         var b: [4096]u8 = undefined;
         r.config = try files.Map.open(try r.path(&b, "config.json"));
         const all = Json.parse(r.config.bytes);
@@ -385,6 +408,19 @@ pub const Run = struct {
         if ((method == .preference) != judged) return r.refuse(if (method == .preference) "Preferences need rows with a good and a bad answer, or answers marked good or bad" else "Rows with good and bad answers are for the method Preferences");
         if (method == .grpo and s.form != .instruction) return r.refuse("Learning from rewards needs rows with a question and its right answer");
         if (s.form == .pairs and method != .qlora and method != .lora and method != .full) return r.refuse("Rows with a question and the text that belongs to it train a model for searching: choose QLoRA, LoRA or Full");
+        if (s.form == .decision) {
+            if (method != .qlora and method != .lora and method != .full) return r.refuse("A decision model is trained with QLoRA, LoRA or Full");
+            const kind = t.get("question_type");
+            const asks = t.get("question");
+            const list = t.get("options");
+            const a = asks.text(try r.memory.take(u8, asks.raw.len + 1)) catch "";
+            const given = list.text(try r.memory.take(u8, list.raw.len + 1)) catch "";
+            s.question = decision.Question.told(&r.memory, if (kind.there()) std.meta.stringToEnum(decision.Type, kind.word()) orelse return r.refuse("This type of question is not known") else .choice, a, given) catch |e| {
+                if (e == error.NotEnoughMemory) return error.NotEnoughMemory;
+                return r.refuse("The options cannot be used. Write them one after the other with ; between them: 2 to 52 for a choice, 2 to 10 levels for a score, and yes and no for a yes-or-no question");
+            };
+            s.shuffles = t.get("shuffle_options").yes(true);
+        }
         if (method == .full and r.s.adapter.len > 0) return r.refuse("An adapter cannot be trained in full. Choose LoRA or QLoRA");
         if (method == .preference) {
             var way: prefer.Way = .{ .beta = number(t, "beta", 0.1), .good = number(t, "kto_good", 1), .bad = number(t, "kto_bad", 1) };
@@ -442,6 +478,7 @@ pub const Run = struct {
         s.event_files = all.get("logging").get("event_files").yes(false);
         if (t.get("practise_format").there() and !t.get("practise_format").is("off")) {
             const format = std.meta.stringToEnum(enum { int4, int8 }, t.get("practise_format").word()) orelse return r.refuse("This small format cannot be practised. Choose INT4 or INT8");
+            if (s.form == .decision) return r.refuse("A decision model cannot practise a small format yet");
             if (method == .qlora or method == .preference or method == .grpo) return r.refuse("Practising a small format begins with a model in 16 bits: choose LoRA, Full or Continued pretraining");
             s.practise = if (format == .int4) .q4_0 else .q8_0;
             s.distill = number(t, "practise_distill", 0);
@@ -450,7 +487,7 @@ pub const Run = struct {
             r.log("info", "The model learns as it will be after an export to {s}", .{s.practise.?.label()});
         }
         if (t.get("drafter").yes(false)) {
-            if (method != .qlora and method != .lora and method != .full or s.form == .pairs) return r.refuse("A drafter can be trained after QLoRA, LoRA or Full, on conversations");
+            if (method != .qlora and method != .lora and method != .full or s.form == .pairs or s.form == .decision) return r.refuse("A drafter can be trained after QLoRA, LoRA or Full, on conversations");
             if (load.Weights.isGguf(s.folder)) return r.refuse("A drafter is cut out of the original model: choose its folder, not a GGUF file");
             if (t.get("drafter_kind").there() and !t.get("drafter_kind").is("auto")) return r.refuse("This kind of drafter cannot be trained. Leave the choice to the engine: it makes a small model");
             s.draft = .{ .generated = t.get("drafter_data").is("generated"), .rows = @intCast(@max(1, whole(t, "drafter_rows", 2000))), .epochs = number(t, "drafter_epochs", 1), .rate = number(t, "drafter_rate", 0), .ahead = @intCast(std.math.clamp(whole(t, "drafter_tokens", 3), 1, 16)) };
@@ -483,6 +520,7 @@ pub const Run = struct {
         if (s.adapter.len > 0) {
             const e = &r.earlier;
             if (s.pictures and (e.adapter.table or e.adapter.out)) return r.refuse("With pictures the word table cannot learn, and this adapter has one of its own");
+            if (s.form == .decision and (e.adapter.table or e.adapter.out)) return r.refuse("A decision model reads its answers with the word table as it is, and this adapter has one of its own");
             if (!s.pictures and e.adapter.parts.count() > 0) return r.refuse("This adapter has layers that see: it can only go on with rows that have pictures");
             s.want.adapter = e.adapter;
             s.want.earlier = e;
@@ -516,6 +554,7 @@ pub const Run = struct {
         if (s.pictures and (a.table or a.out)) return r.refuse("With pictures the word table cannot learn. Leave out embed_tokens and lm_head");
         if (kind.there() and !kind.is("rslora")) a.kind = std.meta.stringToEnum(@TypeOf(a.kind), kind.word()) orelse return r.refuse("This kind of adapter cannot be trained yet");
         if (s.form == .pairs and a.out) return r.refuse("Vectors are made without the layer lm_head: it cannot learn from these rows");
+        if (s.form == .decision and (a.table or a.out)) return r.refuse("A decision model reads its answers with the word table as it is. Leave out embed_tokens and lm_head");
         if (a.parts.count() > 0 and (a.kind == .pissa or a.kind == .loftq)) return r.refuse("In the layers that see an adapter can be LoRA, rsLoRA or DoRA");
         if (a.kind == .loftq and !s.want.four_bits) return r.refuse("LoftQ makes up for the rounding to 4 bits: choose QLoRA, or another kind of adapter");
         s.want.adapter = a;
@@ -628,7 +667,7 @@ pub const Run = struct {
         return error.Refused;
     }
 
-    fn data(r: *Run) Error!void {
+    pub fn data(r: *Run) Error!void {
         var b: [4096]u8 = undefined;
         // These stay open: the words lie in them.
         if (r.loaded.weights.header) |*h| r.words.openGguf(&r.memory, r.loaded.weights.maps[0].bytes, h) catch |e| {
@@ -649,6 +688,13 @@ pub const Run = struct {
         };
         var how: rows.How = .{ .form = r.s.form, .ask = r.s.grpo != null, .context = r.s.context - if (r.s.grpo) |g| g.longest else 0, .answers_only = r.s.answers_only, .system = r.s.system, .heads = r.s.heads, .alone = if (r.s.prefer) |p| p.method == .kto else false };
         if (r.s.pictures) how.sights = try r.looking();
+        if (r.s.form == .decision) {
+            r.frame = decision.Frame.init(&r.memory, &r.words, &r.template) catch |e| {
+                if (e == error.NotEnoughMemory) return error.NotEnoughMemory;
+                return r.refuse(if (e == error.LettersSplit) "This model has no single word for each letter, which the options need" else "The model's chat template cannot hold a question with options");
+            };
+            how.decide = .{ .frame = &r.frame, .usual = &r.s.question, .seed = if (r.s.shuffles) r.s.seed else null };
+        }
         r.row_files[0] = try files.Map.open(try r.path(&b, "rows.jsonl"));
         const text = &r.row_files[0];
         const held = &r.row_files[1];
@@ -661,15 +707,22 @@ pub const Run = struct {
         hash.update(held.bytes);
         const digest = hash.final();
         r.head.fingerprint = std.mem.readInt(u64, digest[0..8], .little);
+        if (r.s.form == .decision and r.s.question.type == .choice and !r.s.question.criteria.there()) {
+            r.s.question.criteria = decision.Question.found(&r.memory, text.bytes) catch |e| return if (e == error.NotEnoughMemory) error.NotEnoughMemory else r.refuse("The rows give more than 52 different answers. A decision model chooses among 52 options at most");
+            if (r.s.question.criteria.there()) r.log("info", "Nobody names options for all rows: they are the answers that the rows give", .{});
+        }
         r.learn.read(&r.memory, &r.words, &r.template, text.bytes, how) catch |e| {
             if (e == error.NoRows and r.sights.bad > 0) return r.noPicture("None of the rows can be used. The first picture that cannot be read: {s}, since {s}");
             if (e == error.NoRows and r.learn.filled > 0) return r.refuse("The pictures leave no room for the answers. Choose a longer context, or smaller pictures");
             if (e == error.NoRows and r.learn.blind > 0) return r.refuse("The rows have pictures, and this run is set up for words alone. Choose a model that sees");
+            if (e == error.NoRows and r.s.form == .decision) return r.refuse(if (r.learn.long > 0) "The questions are longer than the context. Choose a longer one" else "None of the rows can be used. Each needs a text, a question (or one for all rows in the settings), at least two options, and an answer that is one of them");
             if (e == error.NoRows and r.learn.long > 0) return r.refuse("The prompts leave no room for an answer. Choose a longer context, or shorter answers");
             r.why = r.learn.why;
             return e;
         };
-        if (held.bytes.len > 0 and (r.s.evaluate_every > 0 or r.s.draft != null)) r.held.read(&r.memory, &r.words, &r.template, held.bytes, how) catch |e| switch (e) {
+        // In the order in which people will ask.
+        if (how.decide) |*d| d.seed = null;
+        if (held.bytes.len > 0 and (r.s.evaluate_every > 0 or r.s.draft != null or r.s.form == .decision)) r.held.read(&r.memory, &r.words, &r.template, held.bytes, how) catch |e| switch (e) {
             error.NoRows => r.log("warning", "None of the rows held out can be used", .{}),
             else => return e,
         };
@@ -680,7 +733,16 @@ pub const Run = struct {
             for ([_]*const rows.Rows{ &r.learn, &r.held }) |x| for (x.list) |row| for (row) |t| if (t & 0x7fffffff >= r.loaded.config.shape.vocab) return r.refuse("The tokenizer has words that the model does not know");
         }
         r.log("info", "{d} rows, {d} tokens; {d} rows cut to {d} tokens, {d} left out", .{ r.learn.list.len, r.learn.total, r.learn.cut, r.s.context, r.learn.skipped });
-        if (r.learn.long > 0) r.log("warning", "{d} prompts are left out: they leave no room for an answer of {d} tokens", .{ r.learn.long, r.s.grpo.?.longest });
+        if (r.s.form == .decision) {
+            const all = r.learn.choices[0..r.learn.list.len];
+            if (r.learn.long > 0) r.log("warning", "{d} questions are left out: they are longer than {d} tokens", .{ r.learn.long, r.s.context });
+            const other = r.learn.skipped - r.learn.long;
+            if (other > 0) r.log("warning", "{d} rows are left out: each needs a state, a question, at least two options, and an answer that is one of them", .{other});
+            var widest: usize = 0;
+            for (all) |*c| widest = @max(widest, c.options);
+            r.log("info", "{d} questions with up to {d} options, {s}", .{ all.len, widest, if (r.learn.one_question) "the same in all rows" else "not the same in all rows" });
+            if (r.held.list.len == 0) r.log("info", "No rows are held out: nobody knows how often the answers are right, and the probabilities stay as they come", .{});
+        } else if (r.learn.long > 0) r.log("warning", "{d} prompts are left out: they leave no room for an answer of {d} tokens", .{ r.learn.long, r.s.grpo.?.longest });
         if (r.s.form == .pairs) {
             var wrong: usize = 0;
             for (r.learn.list, r.learn.cuts[0..r.learn.list.len]) |row, at| wrong += @intFromBool(at[1] < row.len);
@@ -771,7 +833,7 @@ pub const Run = struct {
                 r.reference = .none;
             };
         }
-        const joined: usize = if (s.packing) @intCast(@max(longest, @min(s.context, if (s.grpo != null) s.lines * longest else r.learn.total))) else 0;
+        const joined = r.joinedTo(longest);
         // Room for what the model answers, for its drafter.
         const talk: usize = if (s.draft != null) @intCast(@min(s.context, longest + 256)) else 0;
         const most = @max(longest, joined, talk, if (s.grpo) |g| g.each else 0);
@@ -802,27 +864,12 @@ pub const Run = struct {
             try r.sights.begin(m, @max(r.learn.most_squares, r.held.most_squares));
             r.log("info", "The part of the model that sees runs on the processor, and {s}{s}", .{ if (m.eyes.?.learns) "learns" else "stays as it is", if (r.sights.kept) "" else ". There is not enough RAM to keep the pictures, so each is prepared again every time" });
         }
-        r.states = try r.memory.take(optimizer.State, params.len);
-        var numbers: usize = 0;
-        for (r.states, params, 0..) |*x, *p, i| {
-            const kind = s.kind.of(p.inner());
-            if (r.on_card and r.engine.plan.states_away) {
-                const at = r.engine.stateRoom(i);
-                @memset(at, 0);
-                x.* = .over(kind, at, p.w.len);
-            } else x.* = try .init(kind, &r.memory, p.w.len);
-            numbers += p.w.len;
+        if (s.form == .decision and s.want.adapter == null) {
+            const last = if (m.shape.tied) &m.table else &m.out;
+            r.still = last.param;
+            r.log("info", "{s} stays as it is: the answers are read with it", .{if (m.shape.tied) "The word table" else "The last matrix, lm_head,"});
         }
-        if (s.kind.turns() and !r.on_card) {
-            var largest: usize = 0;
-            var side: usize = 0;
-            for (params) |*p| if (p.inner()) {
-                largest = @max(largest, p.w.len);
-                side = @max(side, @min(p.rows, p.cols));
-            };
-            r.muon = try .init(&r.memory, largest, side);
-        }
-        r.header = try r.memory.take(u8, 4096 + params.len * 300);
+        const numbers = try r.memories();
         var room = try rows.Room.init(&r.memory, most);
         if (s.pictures) try room.sees(&r.memory, @max(r.learn.most_seen, r.held.most_seen));
         if (s.grpo) |g| {
@@ -848,14 +895,23 @@ pub const Run = struct {
             r.texts = try r.memory.take([]const u32, 3 * all);
             r.asked = try r.memory.take(u32, all);
         }
-        var limit: u64 = std.math.maxInt(u64);
-        if (s.epochs) |e| limit = @max(1, @as(u64, @intFromFloat(@ceil(e * @as(f64, @floatFromInt(r.learn.list.len)) - 1e-6))));
-        var stream = try rows.Stream.init(&r.memory, &r.learn, s.seed, if (s.grpo != null or s.form == .pairs) 0 else joined, limit);
-        const total = if (s.epochs != null) (stream.count() + each_step - 1) / each_step else s.steps;
+        if (s.form == .decision) {
+            const d = &r.decider;
+            d.* = try .init(&r.memory, m.shape.width, rows.most_joined);
+            for (r.frame.tokens, 0..) |token, i| m.lastRow(token, d.rows[i * m.shape.width ..][0..m.shape.width]);
+            d.kept = null;
+            if (r.held.list.len > 0) d.kept = try r.memory.take(f32, r.held.list.len * decision.most);
+        }
+        const way_there = try r.course(if (s.grpo != null or s.form == .pairs) 0 else joined, each_step);
+        var stream = way_there.stream;
+        const total = way_there.total;
         const source = if (s.grpo != null) &r.tried_stream else &stream;
-        var held: ?rows.Stream = if (r.held.list.len > 0 and s.evaluate_every > 0) try rows.Stream.init(&r.memory, &r.held, null, joined, r.held.list.len) else null;
-        const evaluate: u64 = if (held != null) @max(1, @as(u64, @intFromFloat(@round(s.evaluate_every * @as(f64, @floatFromInt(total)))))) else 0;
-        if (s.patience > 0 and held != null) {
+        const looks = r.held.list.len > 0 and (s.evaluate_every > 0 or s.form == .decision);
+        var held: ?rows.Stream = if (looks) try rows.Stream.init(&r.memory, &r.held, null, joined, r.held.list.len) else null;
+        const evaluate: u64 = if (held != null and s.evaluate_every > 0) @max(1, @as(u64, @intFromFloat(@round(s.evaluate_every * @as(f64, @floatFromInt(total)))))) else 0;
+        r.room = &room;
+        r.held_stream = if (held) |*x| x else null;
+        if (s.patience > 0 and evaluate > 0) {
             r.best = try r.memory.take([]F, params.len);
             for (r.best, params) |*x, *p| {
                 x.* = try r.memory.take(F, p.w.len);
@@ -906,6 +962,10 @@ pub const Run = struct {
             var tokens: u64 = 0;
             const before = stream.given;
             if (s.prefer != null) r.judge.totals = .{};
+            if (s.form == .decision) {
+                r.decider.totals = .{};
+                r.decider.smoothing = s.smoothing;
+            }
             if (s.prefer) |way| if (way.measures()) {
                 r.judge.moved = r.movement(&stream, &room, s.lines) catch |e| {
                     if (e != error.Stopped) return r.blame(e);
@@ -934,7 +994,7 @@ pub const Run = struct {
                 try r.see(&line, &room);
                 // Divided at the end, when it is known how many words count.
                 var how: model.Learn = .{ .scale = 1, .smoothing = s.smoothing, .dropout = s.dropout, .noise = s.noise, .key = random.keyOf(s.seed, &.{ 0x11e, step, i }) };
-                loss += (if (s.prefer != null) r.compare(&line, &room, &how) else if (s.grpo != null) r.follow(&line, &room, &how) else if (s.distill > 0) r.keepClose(&line, &how) else if (r.on_card) r.engine.train(&line, &how) else m.train(&line, &how)) catch |e| {
+                loss += (if (s.form == .decision) r.decide(&line, &room, &how) else if (s.prefer != null) r.compare(&line, &room, &how) else if (s.grpo != null) r.follow(&line, &room, &how) else if (s.distill > 0) r.keepClose(&line, &how) else if (r.on_card) r.engine.train(&line, &how) else m.train(&line, &how)) catch |e| {
                     if (e != error.Stopped) return r.blame(e);
                     if (r.wish == .stop) return r.bye();
                     // What is saved is the last whole step.
@@ -944,6 +1004,7 @@ pub const Run = struct {
                 for (line.targets) |t| learned += @intFromBool(t >= 0);
                 tokens += line.tokens.len;
             }
+            if (s.form == .decision) loss = r.decider.totals.loss;
             if (s.prefer != null) {
                 loss = r.judge.totals.loss;
                 learned = r.judge.totals.count;
@@ -953,45 +1014,11 @@ pub const Run = struct {
                 loss = r.play.loss;
                 learned = 1;
             }
-            const one = 1 / @as(f64, @floatFromInt(@max(1, learned)));
-            loss *= one;
-            var square: f64 = 0;
-            if (r.on_card) square = r.engine.square() catch |e| return r.blame(e) else for (params) |*p| {
-                square += optimizer.square(r.pool, p.g);
-            }
-            const length = @sqrt(square) * one;
-            switch (watch.look(loss, length)) {
-                .fine => {
-                    const cut = if (s.max_gradient > 0 and length > s.max_gradient) s.max_gradient / length else 1;
-                    for (params, r.states, 0..) |*p, *x, i| {
-                        const rate = switch (p.group) {
-                            .usual => s.rate,
-                            .second_factor => if (s.plus > 0) s.rate * s.plus else s.rate,
-                            .table => if (s.table_rate > 0) s.table_rate else if (s.want.adapter == null) s.rate else s.rate / 10,
-                        };
-                        const how: optimizer.How = .{ .step = step, .rate = rate * optimizer.rate(s.schedule, step, total, s.warmup), .decay = if (p.decay) s.decay else 0, .beta1 = s.beta1, .beta2 = s.beta2, .scale = one * cut, .seed = s.seed };
-                        if (r.on_card) r.engine.update(i, &how) catch |e| return r.blame(e) else if (x.kind.turns()) x.updateMatrix(&r.muon, r.pool, p.w, p.g, p.rows, p.cols, &how, i) else x.update(r.pool, p.w, p.g, &how, i);
-                    }
-                    if (r.on_card) r.engine.renew() catch |e| return r.blame(e) else m.renew();
-                },
-                .skip => r.log("warning", "Step {d} gave numbers that are none: the weights stay as they were", .{step}),
-                .stop => return if (std.math.isFinite(loss) and std.math.isFinite(length)) error.CameApart else error.NoNumber,
-            }
-            r.head.step = step;
-            r.head.tokens += tokens;
-            r.last_loss = loss;
-            const speaks = step % s.log_every == 0 or step == total;
-            if (speaks) r.say("{{\"type\":\"step\",\"step\":{d},\"epoch\":{d:.4},\"loss\":{f},\"learning_rate\":{f},\"gradient\":{f},\"tokens\":{d},\"ms\":{d}}}", .{
-                step,                                                                      @as(f64, @floatFromInt(stream.given)) / @as(f64, @floatFromInt(r.learn.list.len)), Number{ .x = loss },
-                Number{ .x = s.rate * optimizer.rate(s.schedule, step, total, s.warmup) }, Number{ .x = length },                                                             r.head.tokens,
-                r.studio.now(r.studio.context) -| began,
-            });
+            const speaks = try r.learnFrom(&watch, .{ .loss = loss, .words = learned, .tokens = tokens, .began = began, .total = total, .given = stream.given });
             if (speaks) {
-                try r.events.add("loss", step, loss);
-                try r.events.add("learning_rate", step, s.rate * optimizer.rate(s.schedule, step, total, s.warmup));
-                try r.events.add("gradient", step, length);
                 if (s.prefer != null) try r.metrics(step);
                 if (s.form == .pairs) r.tellFound(step, "");
+                if (s.form == .decision) r.tellDecided(step, "");
                 if (s.grpo) |g| try r.tell(step, each_step * g.each);
             }
             if (r.saver.ready()) try r.settle();
@@ -1028,9 +1055,102 @@ pub const Run = struct {
         if (r.wish == .stop) return r.bye();
         return r.finish(saved);
     }
+    /// Room for the optimizer's memories; how many numbers learn.
+    pub fn memories(r: *Run) Error!usize {
+        const params = r.loaded.model.params;
+        r.states = try r.memory.take(optimizer.State, params.len);
+        var numbers: usize = 0;
+        for (r.states, params, 0..) |*x, *p, i| {
+            const kind = r.s.kind.of(p.inner());
+            if (r.on_card and r.engine.plan.states_away) {
+                const at = r.engine.stateRoom(i);
+                @memset(at, 0);
+                x.* = .over(kind, at, p.w.len);
+            } else x.* = try .init(kind, &r.memory, p.w.len);
+            numbers += p.w.len;
+        }
+        if (r.s.kind.turns() and !r.on_card) {
+            var largest: usize = 0;
+            var side: usize = 0;
+            for (params) |*p| if (p.inner()) {
+                largest = @max(largest, p.w.len);
+                side = @max(side, @min(p.rows, p.cols));
+            };
+            r.muon = try .init(&r.memory, largest, side);
+        }
+        r.header = try r.memory.take(u8, 4096 + params.len * 300);
+        return numbers;
+    }
+    /// A line holds so many tokens when rows are joined; 0: they are not.
+    pub fn joinedTo(r: *const Run, longest: usize) usize {
+        const s = &r.s;
+        return if (s.packing) @intCast(@max(longest, @min(s.context, if (s.grpo != null) s.lines * longest else r.learn.total))) else 0;
+    }
+    pub const Course = struct { stream: rows.Stream, total: u64 };
+    /// The rows in the order in which they are learned, and the steps they
+    /// make.
+    pub fn course(r: *Run, joined: usize, each_step: u64) Error!Course {
+        const s = &r.s;
+        var limit: u64 = std.math.maxInt(u64);
+        if (s.epochs) |e| limit = @max(1, @as(u64, @intFromFloat(@ceil(e * @as(f64, @floatFromInt(r.learn.list.len)) - 1e-6))));
+        var stream = try rows.Stream.init(&r.memory, &r.learn, s.seed, joined, limit);
+        return .{ .stream = stream, .total = if (s.epochs != null) (stream.count() + each_step - 1) / each_step else s.steps };
+    }
+    /// What the lines of a step came to: the sum of their losses, the words
+    /// that count, all tokens; when the step began, how many steps there are,
+    /// and how many rows were given so far.
+    const Learned = struct { loss: f64, words: u64, tokens: u64, began: u64, total: u64, given: u64 };
+    /// The gradients of a step are there: the weights learn from them, and
+    /// people hear of it. True when this step is one that is told.
+    pub fn learnFrom(r: *Run, watch: *Watch, x: Learned) Error!bool {
+        const s = &r.s;
+        const params = r.loaded.model.params;
+        const step = r.head.step + 1;
+        if (r.still) |i| if (r.on_card) r.engine.still(i) catch |e| return r.blame(e) else @memset(params[i].g, 0);
+        const one = 1 / @as(f64, @floatFromInt(@max(1, x.words)));
+        const loss = x.loss * one;
+        var square: f64 = 0;
+        if (r.on_card) square = r.engine.square() catch |e| return r.blame(e) else for (params) |*p| {
+            square += optimizer.square(r.pool, p.g);
+        }
+        const length = @sqrt(square) * one;
+        switch (watch.look(loss, length)) {
+            .fine => {
+                const cut = if (s.max_gradient > 0 and length > s.max_gradient) s.max_gradient / length else 1;
+                for (params, r.states, 0..) |*p, *state, i| {
+                    if (r.still) |one_still| if (one_still == i) continue;
+                    const rate = switch (p.group) {
+                        .usual => s.rate,
+                        .second_factor => if (s.plus > 0) s.rate * s.plus else s.rate,
+                        .table => if (s.table_rate > 0) s.table_rate else if (s.want.adapter == null) s.rate else s.rate / 10,
+                    };
+                    const how: optimizer.How = .{ .step = step, .rate = rate * optimizer.rate(s.schedule, step, x.total, s.warmup), .decay = if (p.decay) s.decay else 0, .beta1 = s.beta1, .beta2 = s.beta2, .scale = one * cut, .seed = s.seed };
+                    if (r.on_card) r.engine.update(i, &how) catch |e| return r.blame(e) else if (state.kind.turns()) state.updateMatrix(&r.muon, r.pool, p.w, p.g, p.rows, p.cols, &how, i) else state.update(r.pool, p.w, p.g, &how, i);
+                }
+                if (r.on_card) r.engine.renew() catch |e| return r.blame(e) else r.loaded.model.renew();
+            },
+            .skip => r.log("warning", "Step {d} gave numbers that are none: the weights stay as they were", .{step}),
+            .stop => return if (std.math.isFinite(loss) and std.math.isFinite(length)) error.CameApart else error.NoNumber,
+        }
+        r.head.step = step;
+        r.head.tokens += x.tokens;
+        r.last_loss = loss;
+        const speaks = step % s.log_every == 0 or step == x.total;
+        if (speaks) r.say("{{\"type\":\"step\",\"step\":{d},\"epoch\":{d:.4},\"loss\":{f},\"learning_rate\":{f},\"gradient\":{f},\"tokens\":{d},\"ms\":{d}}}", .{
+            step,                                                                      @as(f64, @floatFromInt(x.given)) / @as(f64, @floatFromInt(r.learn.list.len)), Number{ .x = loss },
+            Number{ .x = s.rate * optimizer.rate(s.schedule, step, x.total, s.warmup) }, Number{ .x = length },                                                             r.head.tokens,
+            r.studio.now(r.studio.context) -| x.began,
+        });
+        if (speaks) {
+            try r.events.add("loss", step, loss);
+            try r.events.add("learning_rate", step, s.rate * optimizer.rate(s.schedule, step, x.total, s.warmup));
+            try r.events.add("gradient", step, length);
+        }
+        return speaks;
+    }
     /// The run goes to the card when there is one that holds it. Otherwise
     /// the text says why not.
-    fn toCard(r: *Run, most: usize) (card_model.Error || error{Refused})![]const u8 {
+    pub fn toCard(r: *Run, most: usize) (card_model.Error || error{Refused})![]const u8 {
         const s = &r.s;
         const m = &r.loaded.model;
         if (r.where == .processor) return "as it was told to";
@@ -1040,7 +1160,7 @@ pub const Run = struct {
             error.TooOld => "the NVIDIA card is older than the RTX 30 series",
             else => r.card.trouble(),
         }});
-        var plan: card_model.Plan = .{ .most = most, .ahead = if (s.prefetch == 0) 4 else @intCast(s.prefetch), .dropout = s.dropout > 0, .vectors = s.form == .pairs, .states = s.kind, .keep_start = r.reference == .start, .practise = s.practise, .follows = s.distill > 0 };
+        var plan: card_model.Plan = .{ .most = most, .ahead = if (s.prefetch == 0) 4 else @intCast(s.prefetch), .dropout = s.dropout > 0, .vectors = s.form == .pairs or s.form == .decision, .states = s.kind, .keep_start = r.reference == .start, .practise = s.practise, .follows = s.distill > 0 };
         if (s.draft != null) plan.answers = drafter.room(most);
         var room = (r.card.free() catch 0) + r.card.memory_bytes -| card_reserve;
         if (s.budget > 0) room = @min(room, s.budget);
@@ -1063,6 +1183,7 @@ pub const Run = struct {
         if (e.d.used > room and (s.offload != .auto or !try e.fit(room))) {
             const need = e.d.used;
             r.card.close();
+            r.no_room = true;
             return r.stay("the run needs {d} MB of graphics memory and {d} MB can be had; {s}a shorter context, a lower rank or QLoRA need less", .{ need >> 20, room >> 20, if (s.offload == .auto) "" else "more layers in RAM, " });
         }
         // Recomputing makes the run fit; what is free is still used, as it is
@@ -1087,6 +1208,7 @@ pub const Run = struct {
             if (e.plan.inputs_away) r.log("info", "The inputs of the layers wait in RAM for the way back", .{});
         }
         const there = r.device() catch {
+            r.no_room = true;
             const why = r.stay("{s}", .{r.card.trouble()});
             r.card.close();
             return why;
@@ -1118,6 +1240,11 @@ pub const Run = struct {
             r.match.weigh(n, all, false);
             r.tellFound(r.head.step, ", rows held out");
             return r.match.totals.loss / @as(f64, @floatFromInt(@max(1, n)));
+        }
+        if (r.s.form == .decision) {
+            const mean = try r.heldDecided(held, room);
+            r.tellDecided(r.head.step, ", rows held out");
+            return mean;
         }
         r.good_of = r.held.good;
         const way = r.s.prefer orelse {
@@ -1228,6 +1355,92 @@ pub const Run = struct {
         r.measured("Own text found first" ++ where, step, @as(f64, @floatFromInt(t.first)) * one);
         r.measured("Mean reciprocal rank" ++ where, step, t.place * one);
         r.measured("Similarity to the own text" ++ where, step, t.near * one);
+    }
+
+    // ── Questions with options ──────────────────────────────────────────
+
+    fn decide(r: *Run, line: *const model.Line, room: *const rows.Room, how: *const model.Learn) card_model.Error!f64 {
+        const d = &r.decider;
+        d.which = room.rows[0..line.segments.len];
+        d.choices = r.learn.choices;
+        const kept = d.kept;
+        d.kept = null;
+        defer d.kept = kept;
+        const by = d.reader();
+        try if (r.on_card) r.engine.trainRead(line, how, &by) else r.loaded.model.trainRead(line, how, &by);
+        // Its totals hold the loss.
+        return 0;
+    }
+    fn heldDecided(r: *Run, held: *rows.Stream, room: *const rows.Room) card_model.Error!f64 {
+        const d = &r.decider;
+        d.totals = .{};
+        d.smoothing = 0;
+        d.choices = r.held.choices;
+        held.given = 0;
+        while (held.next(room)) |line| {
+            d.which = room.rows[0..line.segments.len];
+            try if (r.on_card) r.engine.vectors(&line, null, d.vectors) else r.loaded.model.vectors(&line, null, d.vectors);
+            d.weigh(line.segments.len, false);
+        }
+        return d.totals.loss / @as(f64, @floatFromInt(@max(1, d.totals.count)));
+    }
+    fn tellDecided(r: *Run, step: u64, comptime where: []const u8) void {
+        const t = &r.decider.totals;
+        const one = 1 / @as(f64, @floatFromInt(@max(1, t.count)));
+        r.measured("Right answers" ++ where, step, @as(f64, @floatFromInt(t.right)) * one);
+        r.measured("Probability of the right answer" ++ where, step, t.sure * one);
+    }
+    /// The files that make the result a decision model. The rows held out are
+    /// answered once more, by what is saved.
+    fn decisionFiles(r: *Run, f: *files.Folder) Error!void {
+        const d = &r.decider;
+        var found: [3]?f64 = @splat(null);
+        d.totals = .{};
+        if (r.held_stream) |held| r.lastLook(held, &found) catch |e| {
+            if (e != error.Stopped) return r.blame(e);
+            d.totals = .{};
+            r.log("info", "The run was ended before the rows held out were answered again: the probabilities stay as they come", .{});
+        };
+        var types: std.EnumSet(decision.Type) = .empty;
+        for (r.learn.choices[0..r.learn.list.len]) |*c| types.insert(c.type);
+        var w: std.Io.Writer = .fixed(&r.text);
+        r.frame.write(&w) catch return error.PathTooLong;
+        try f.inner(decision.templates);
+        try f.file(decision.template_file, w.buffered());
+        w = .fixed(&r.text);
+        r.decisionNote(&w, &found, types) catch {
+            // The question may be too long to stand in the note.
+            w = .fixed(&r.text);
+            r.learn.one_question = false;
+            r.decisionNote(&w, &found, types) catch return error.PathTooLong;
+        };
+        try f.file(decision.note, w.buffered());
+    }
+    fn lastLook(r: *Run, held: *rows.Stream, found: *[3]?f64) card_model.Error!void {
+        // The best weights may be others than the last.
+        if (r.best.len > 0) if (r.on_card) {
+            try r.engine.push(r.states);
+            try r.engine.renew();
+        } else r.loaded.model.renew();
+        const mean = try r.heldDecided(held, r.room);
+        const t = &r.decider.totals;
+        const all = r.held.choices[0..r.held.list.len];
+        for (found, 0..) |*x, i| x.* = decision.temperature(@enumFromInt(i), all, r.decider.kept.?);
+        r.log("info", "Of {d} rows held out {d} are answered right, with a loss of {d:.3}", .{ t.count, t.right, mean });
+        if (t.count < decision.least_rows) r.log("info", "They are too few to make the probabilities true: that takes {d} of a type", .{decision.least_rows});
+    }
+    fn decisionNote(r: *Run, w: *std.Io.Writer, found: *const [3]?f64, types: std.EnumSet(decision.Type)) std.Io.Writer.Error!void {
+        try w.print("{{\"decision\":1,\"type\":\"openjev\",\"options\":{d},\"temperature\":{{", .{decision.most});
+        for (found, 0..) |x, i| try w.print("{s}\"{t}\":{d:.4}", .{ if (i == 0) "" else ",", @as(decision.Type, @enumFromInt(i)), x orelse 1 });
+        try w.writeAll("},\"types\":[");
+        var it = types.iterator();
+        var first = true;
+        while (it.next()) |x| try listed(w, &first, x);
+        try w.writeAll("],\"question\":");
+        if (r.learn.one_question) try r.learn.question.write(w) else try w.writeAll("null");
+        const t = &r.decider.totals;
+        try w.writeAll(",\"checked\":");
+        if (t.count == 0) try w.writeAll("null}\n") else try w.print("{{\"rows\":{d},\"right\":{d:.4}}}}}\n", .{ t.count, @as(f64, @floatFromInt(t.right)) / @as(f64, @floatFromInt(t.count)) });
     }
 
     // ── Preferences ─────────────────────────────────────────────────────
@@ -1507,6 +1720,7 @@ pub const Run = struct {
             w.print("{{\"practised\":\"{s}\"}}\n", .{q.label()}) catch return error.PathTooLong;
             try f.file(practice_note, w.buffered());
         }
+        if (r.s.form == .decision) try r.decisionFiles(&f);
         if (r.s.form == .pairs) {
             // How sentence-transformers makes vectors with it.
             try f.file("modules.json",

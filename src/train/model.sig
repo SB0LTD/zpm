@@ -9,6 +9,7 @@
 //! Several rows run as one line of tokens: each is a segment that sees only
 //! itself. There is no padding.
 const std = @import("std");
+const lineOf = @import("card_kernels.sig").lineOf;
 const kernels = @import("tts_kokoro").kernels;
 const Pool = @import("task_pool").Pool;
 const quantize = @import("model_export").quantize;
@@ -180,6 +181,52 @@ pub const Recall = struct {
         return if (r.runs.len == 0) 0 else r.runs[token][1] + r.runs[token][3] - 1;
     }
 };
+/// Several adapters that learn at once on one base, each from its own tokens
+/// of a line. Their parameters lie one set behind the other and are alike but
+/// for the rank; the matrices name those of the first. Where the ranks of a
+/// token stand, there is a place for those of all.
+pub const Crew = struct {
+    pub const One = struct {
+        rank: usize,
+        scale: f64,
+        /// Its first place among the ranks of all.
+        at: usize = 0,
+    };
+    ones: []const One,
+    /// How many parameters each has.
+    each: u32,
+    /// Of the line that is learned now, from the first token on.
+    shares: []const Share = &.{},
+    /// By adapter: the loss of its share of the last line.
+    losses: []f64,
+
+    /// A share begins at a multiple of this. What the card adds up in blocks
+    /// is then cut as in a line of its own, and rounded alike.
+    pub const step = 64;
+
+    /// Gives each adapter its places; how many there are in all.
+    pub fn settle(ones: []One) usize {
+        var n: usize = 0;
+        for (ones) |*x| {
+            x.at = n;
+            n += lineOf(x.rank);
+        }
+        return n;
+    }
+    /// `losses`: of the words of the line that count, in order.
+    pub fn count(c: *const Crew, line: *const Line, losses: anytype) void {
+        var i: usize = 0;
+        for (c.shares) |*s| {
+            const own = &c.losses[s.who];
+            own.* = 0;
+            for (line.targets[s.start..s.end]) |t| if (t >= 0) {
+                own.* += losses[i];
+                i += 1;
+            };
+        }
+    }
+};
+pub const Share = struct { start: u32, end: u32, who: u32 };
 pub const Learn = struct {
     /// One over the words that count in the whole step.
     scale: f64,
@@ -199,6 +246,11 @@ pub const Learn = struct {
 /// `vectors`: what `Model.vectors` of the other one gave for the line. It has
 /// the same last matrix.
 pub const Follow = struct { share: f64, vectors: []const f32 };
+/// Reads the vectors of a line, `width` numbers for each token with a target,
+/// and gives the pulls on them. `n`: how many vectors there are.
+pub fn Reader(comptime F: type) type {
+    return struct { context: *anyopaque, vectors: []F, pulls: []F, weigh: *const fn (*anyopaque, n: usize) void };
+}
 /// `losses` and `pulls` have a place for each word that counts, in order.
 pub const Judge = struct { context: *anyopaque, weigh: *const fn (*anyopaque, *const Line, losses: []const f64, pulls: []f64) void };
 
@@ -223,6 +275,9 @@ pub fn Model(comptime F: type) type {
         scale: F = 1,
         rank: usize = 0,
         with: With = .own,
+        /// Then `rank` is that of all together. Only for plain LoRA, without
+        /// dropout. Set before `prepare`.
+        crew: ?*Crew = null,
         /// The matrices of the layers count as an export would round them,
         /// each with its adapter; what learns goes as if nothing were rounded
         /// (a straight-through gradient). Set before `prepare`.
@@ -641,6 +696,16 @@ pub fn Model(comptime F: type) type {
         fn forwardLinear(self: *Self, l: usize, module: Module, x: []const F, y: []F, ranks: []F, n: usize, learn: ?*const Learn) void {
             self.passLinear(&self.layers[l].linear[@backingInt(module)], l * 16 + @backingInt(module), x, y, ranks, n, learn);
         }
+        /// An adapter and the tokens it is for.
+        const Own = struct { start: usize, n: usize, rank: usize, scale: F, a: u32, b: u32 };
+        /// The adapter number `i` of a pass over `n` tokens; null: no more.
+        fn owner(self: *const Self, at: *const Linear(F), i: usize, n: usize) ?Own {
+            const c = self.crew orelse return if (i > 0) null else .{ .start = 0, .n = n, .rank = self.rank, .scale = self.scale, .a = at.a, .b = at.b };
+            if (i == c.shares.len) return null;
+            const s = &c.shares[i];
+            const x = &c.ones[s.who];
+            return .{ .start = s.start, .n = s.end - s.start, .rank = x.rank, .scale = @floatCast(x.scale), .a = at.a + s.who * c.each, .b = at.b + s.who * c.each };
+        }
         /// `place` tells the matrix from all others, for the dropout.
         pub fn passLinear(self: *Self, at: *const Linear(F), place: usize, x: []const F, y: []F, ranks: []F, n: usize, learn: ?*const Learn) void {
             const r = self.rank;
@@ -648,7 +713,8 @@ pub fn Model(comptime F: type) type {
             if (adapter) {
                 const from = self.droppedOf(place, at.in, x, n, learn);
                 @memset(ranks[0 .. n * r], 0);
-                self.product(.{ .rows = n, .cols = r, .depth = at.in, .a = from.ptr, .a_stride = at.in, .b = .of(self.used(at.a).ptr, at.in), .b_turned = true, .c = ranks.ptr, .c_stride = r });
+                var i: usize = 0;
+                while (self.owner(at, i, n)) |o| : (i += 1) self.product(.{ .rows = o.n, .cols = o.rank, .depth = at.in, .a = from[o.start * at.in ..].ptr, .a_stride = at.in, .b = .of(self.used(o.a).ptr, at.in), .b_turned = true, .c = ranks[o.start * r ..].ptr, .c_stride = o.rank });
             }
             self.bare(at, x, y, ranks, n);
             if (at.length != no_param and adapter) self.each(n, &Sized{ .m = self, .at = at, .from = y, .to = y });
@@ -661,7 +727,9 @@ pub fn Model(comptime F: type) type {
         fn bare(self: *Self, at: *const Linear(F), x: []const F, y: []F, ranks: []const F, n: usize) void {
             @memset(y[0 .. n * at.out], 0);
             self.product(.{ .rows = n, .cols = at.out, .depth = at.in, .a = x.ptr, .a_stride = at.in, .b = self.matrixOf(at), .b_turned = true, .c = y.ptr, .c_stride = at.out });
-            if (at.a != no_param and self.with != .none and !self.rounds()) self.product(.{ .rows = n, .cols = at.out, .depth = self.rank, .scale = self.scale, .a = ranks.ptr, .a_stride = self.rank, .b = .of(self.used(at.b).ptr, self.rank), .b_turned = true, .c = y.ptr, .c_stride = at.out });
+            if (at.a == no_param or self.with == .none or self.rounds()) return;
+            var i: usize = 0;
+            while (self.owner(at, i, n)) |o| : (i += 1) self.product(.{ .rows = o.n, .cols = at.out, .depth = o.rank, .scale = o.scale, .a = ranks[o.start * self.rank ..].ptr, .a_stride = o.rank, .b = .of(self.used(o.b).ptr, o.rank), .b_turned = true, .c = y[o.start * at.out ..].ptr, .c_stride = at.out });
         }
         fn droppedOf(self: *Self, place: usize, in: usize, x: []const F, n: usize, learn: ?*const Learn) []const F {
             const p = if (learn) |k| k.dropout else 0;
@@ -688,21 +756,26 @@ pub fn Model(comptime F: type) type {
             if (at.weight == .param) self.product(.{ .rows = at.out, .cols = at.in, .depth = n, .a = dy.ptr, .a_stride = at.out, .a_turned = true, .b = .of(x.ptr, at.in), .c = self.params[at.weight.param].g.ptr, .c_stride = at.in });
             if (self.gradient(at.bias_param)) |g| for (0..n) |t| M.add(g, pull[t * at.out ..][0..at.out], 1);
             if (at.a == no_param) return;
-            const r = self.rank;
-            const a = &self.params[at.a];
-            const b = &self.params[at.b];
-            const back = self.rank_room[0 .. n * r];
-            @memset(back, 0);
-            self.product(.{ .rows = n, .cols = r, .depth = at.out, .scale = self.scale, .a = dy.ptr, .a_stride = at.out, .b = .of(b.w.ptr, r), .c = back.ptr, .c_stride = r });
-            self.product(.{ .rows = at.out, .cols = r, .depth = n, .scale = self.scale, .a = dy.ptr, .a_stride = at.out, .a_turned = true, .b = .of(ranks.ptr, r), .c = b.g.ptr, .c_stride = r });
             const from = self.droppedOf(place, at.in, x, n, learn);
-            self.product(.{ .rows = r, .cols = at.in, .depth = n, .a = back.ptr, .a_stride = r, .a_turned = true, .b = .of(from.ptr, at.in), .c = a.g.ptr, .c_stride = at.in });
-            // Then the matrix had the adapter in it.
-            if (self.rounds()) return std.debug.assert(learn.dropout == 0);
-            const through = M.Product{ .rows = n, .cols = at.in, .depth = r, .a = back.ptr, .a_stride = r, .b = .of(a.w.ptr, at.in), .c = if (learn.dropout == 0) dx.ptr else self.dropped.ptr, .c_stride = at.in };
-            if (learn.dropout == 0) return self.product(through);
-            @memset(self.dropped[0 .. n * at.in], 0);
-            self.product(through);
+            var i: usize = 0;
+            while (self.owner(at, i, n)) |o| : (i += 1) {
+                const r = o.rank;
+                const a = &self.params[o.a];
+                const b = &self.params[o.b];
+                const back = self.rank_room[0 .. o.n * r];
+                const pulls_on = dy[o.start * at.out ..].ptr;
+                @memset(back, 0);
+                self.product(.{ .rows = o.n, .cols = r, .depth = at.out, .scale = o.scale, .a = pulls_on, .a_stride = at.out, .b = .of(b.w.ptr, r), .c = back.ptr, .c_stride = r });
+                self.product(.{ .rows = at.out, .cols = r, .depth = o.n, .scale = o.scale, .a = pulls_on, .a_stride = at.out, .a_turned = true, .b = .of(ranks[o.start * self.rank ..].ptr, r), .c = b.g.ptr, .c_stride = r });
+                self.product(.{ .rows = r, .cols = at.in, .depth = o.n, .a = back.ptr, .a_stride = r, .a_turned = true, .b = .of(from[o.start * at.in ..].ptr, at.in), .c = a.g.ptr, .c_stride = at.in });
+                // Then the matrix had the adapter in it.
+                if (self.rounds()) continue;
+                // (with dropout there is one adapter, and `from` is done with)
+                if (learn.dropout > 0) @memset(self.dropped[0 .. n * at.in], 0);
+                self.product(.{ .rows = o.n, .cols = at.in, .depth = r, .a = back.ptr, .a_stride = r, .b = .of(a.w.ptr, at.in), .c = if (learn.dropout == 0) dx[o.start * at.in ..].ptr else self.dropped.ptr, .c_stride = at.in });
+            }
+            if (learn.dropout == 0) return;
+            std.debug.assert(!self.rounds());
             self.each(n, &Drop{ .from = self.dropped.ptr, .to = dx.ptr, .cols = at.in, .share = learn.dropout, .key = keyAt(learn.key, place), .add = true });
         }
 
@@ -1252,6 +1325,7 @@ pub fn Model(comptime F: type) type {
             self.wordScores(line, n, learn);
             var total: f64 = 0;
             for (self.row_loss[0..n]) |v| total += v;
+            if (self.crew) |c| c.count(line, self.row_loss[0..n]);
             if (learn != null) self.giveBack(line, x, n);
             return total;
         }
@@ -1291,6 +1365,24 @@ pub fn Model(comptime F: type) type {
             @memcpy(self.d_picked[0 .. n * self.shape.width], pulls_on[0 .. n * self.shape.width]);
             self.giveBack(line, x, n);
             try self.goDown(line, how);
+        }
+
+        /// Vectors and pulls in one pass: `by` stands behind the last layer.
+        pub fn trainRead(self: *Self, line: *const Line, how: *const Learn, by: *const Reader(F)) error{Stopped}!void {
+            try self.goUp(line, how);
+            const x = self.between[self.shape.layers];
+            const n = self.pickNormed(line, x);
+            const size = n * self.shape.width;
+            @memcpy(by.vectors[0..size], self.picked[0..size]);
+            by.weigh(by.context, n);
+            @memcpy(self.d_picked[0..size], by.pulls[0..size]);
+            self.giveBack(line, x, n);
+            try self.goDown(line, how);
+        }
+        /// The row of the last matrix that belongs to a word.
+        pub fn lastRow(self: *Self, word: u32, out: []F) void {
+            const from = self.outWeight().part(word, 0, out);
+            if (from.ptr != out.ptr) @memcpy(out, from);
         }
 
         /// The losses of the picked words; with `learn` also the pulls on them.

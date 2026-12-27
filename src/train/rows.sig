@@ -9,11 +9,12 @@ const jinja = @import("jinja.sig");
 const words = @import("words.sig");
 const model = @import("model.sig");
 const eyes = @import("eyes.sig");
+const decision = @import("decision.sig");
 const random = @import("random.sig");
 const Memory = @import("memory.sig").Memory;
 
 pub const Error = error{ NoTemplate, NoRows } || jinja.Error || words.Error;
-pub const Form = enum { chat, instruction, text, preference, labelled, pairs };
+pub const Form = enum { chat, instruction, text, preference, labelled, pairs, decision };
 pub const How = struct {
     form: Form,
     /// Longer rows are cut.
@@ -29,6 +30,17 @@ pub const How = struct {
     heads: [2][]const u8 = .{ "", "" },
     /// Of `chat`, for a model that sees.
     sights: ?Finder = null,
+    /// Of `decision`.
+    decide: ?Decide = null,
+};
+/// How questions are put to the model.
+pub const Decide = struct {
+    frame: *const decision.Frame,
+    /// For rows that hold no question, or only a part of one.
+    usual: ?*const decision.Question = null,
+    /// The options of each choice come in an order of its own. Null: as they
+    /// stand in the row.
+    seed: ?u64 = null,
 };
 /// Finds the pictures that rows name.
 pub const Finder = struct {
@@ -69,6 +81,11 @@ pub const Rows = struct {
     /// Of `pairs`: where the question ends, and the text that belongs to it.
     /// What is left is a wrong text.
     cuts: [][2]u32 = &.{},
+    /// Of `decision`: the options of each row; the question of the first, and
+    /// whether all rows have that one.
+    choices: []decision.Choice = &.{},
+    question: decision.Question = .{},
+    one_question: bool = true,
     good: []bool = &.{},
     other: [][]const u32 = &.{},
     /// Of rows to be answered: what is asked, and the right answer.
@@ -112,7 +129,8 @@ pub const Rows = struct {
 
     /// `r` and `template` stay where they are.
     pub fn read(r: *Rows, memory: *Memory, w: *const words.Words, template: *const jinja.Template, text: []const u8, how: How) Error!void {
-        if (how.form != .text and how.form != .pairs and w.template.len == 0) return error.NoTemplate;
+        const templated = how.form != .text and how.form != .pairs and how.form != .decision;
+        if (templated and w.template.len == 0) return error.NoTemplate;
         var count: usize = 0;
         var widest: usize = 0;
         var lines = std.mem.tokenizeAny(u8, text, "\r\n");
@@ -132,10 +150,16 @@ pub const Rows = struct {
         }
         if (how.sights != null) r.seen = try memory.take([]const Shown, count);
         if (how.form == .chat) r.together = try memory.take(u8, 4 * widest + 4096);
+        if (how.decide) |*d| {
+            r.choices = try memory.take(decision.Choice, count);
+            widest += d.frame.before.len + d.frame.after.len + 4096;
+            if (d.usual) |q| widest += q.instructions.raw.len + q.criteria.raw.len;
+            r.together = try memory.take(u8, 4 * widest);
+        }
         r.strings = try memory.take(u8, 4 * widest + 4096 + 3 * @max(how.heads[0].len, how.heads[1].len));
         const most = 4 * widest + (1 << 20);
         r.tokens = try memory.take(u32, most + 2);
-        if (how.form != .text and how.form != .pairs) {
+        if (templated) {
             r.room = &(try memory.take(jinja.Room, 1))[0];
             r.room.* = .{ .bytes = try memory.take(u8, most), .marks = try memory.take(u8, most), .out = try memory.take(u8, most), .out_marks = try memory.take(u8, most) };
         }
@@ -166,6 +190,25 @@ pub const Rows = struct {
                 n += 1;
                 r.longest = @max(r.longest, ends[0], ends[1] - ends[0], ends[2] - ends[1]);
                 r.total += ends[2];
+                continue;
+            }
+            if (how.decide) |*d| {
+                const size = r.decided(w, Json.parse(l), d, n) catch {
+                    r.skipped += 1;
+                    continue;
+                };
+                // Shortened, it would lose its question.
+                if (size > how.context) {
+                    r.long += 1;
+                    r.skipped += 1;
+                    continue;
+                }
+                const keep = try memory.take(u32, size);
+                @memcpy(keep, r.tokens[0..size]);
+                r.list[n] = keep;
+                n += 1;
+                r.longest = @max(r.longest, size);
+                r.total += size;
                 continue;
             }
             const got = r.row(w, template, Json.parse(l), &how) catch |e| switch (e) {
@@ -273,6 +316,24 @@ pub const Rows = struct {
         r.list[n] = keep;
         r.split[n] = @intCast(sizes[0]);
         r.longest = @max(r.longest, size);
+        return n + 1;
+    }
+    /// The text of a question with its options, and behind it the letter of
+    /// the right one, which alone is learned.
+    fn decided(r: *Rows, w: *const words.Words, v: Json, d: *const Decide, which: usize) Bad!usize {
+        const q = decision.Question.read(v, d.usual) orelse return error.BadRow;
+        var to: std.Io.Writer = .fixed(r.together);
+        const choice = try decision.put(d.frame, &to, &q, v.get("state"), v.get("answer"), if (d.seed) |s| random.keyOf(s, &.{ 0xdec1, which }) else null);
+        var text: []const u8 = to.buffered();
+        if (w.nfc) for (text) |c| if (c >= 0x80) {
+            text = r.strings[0 .. unicode.normalize(text, .nfc, r.strings) orelse return error.TextTooLong];
+            break;
+        };
+        const n = try r.put(w, text, &.{}, 0);
+        if (n == 0 or n + 1 > r.tokens.len) return error.BadRow;
+        r.tokens[n] = d.frame.tokens[choice.right] | learned;
+        r.choices[which] = choice;
+        if (which == 0) r.question = q else r.one_question = r.one_question and q.same(&r.question);
         return n + 1;
     }
     /// The texts of a row, one after the other; where each ends.
@@ -822,6 +883,43 @@ test "rows: only answers are learned, long ones are cut, bad ones skipped" {
     try t.expectEqualSlices(u32, &.{ 2, 0, 1, 7, 2, 2, 2, 7 }, S.rows.list[0]);
     try t.expectEqualSlices(u32, &.{ 2, 1, 7, 2, 7, 0, 7 }, S.rows.list[1]);
     try t.expect(S.rows.cuts[0][0] == 4 and S.rows.cuts[0][1] == 8 and S.rows.cuts[1][0] == 3 and S.rows.cuts[1][1] == 5);
+}
+
+test "rows to decide: the letter alone is learned, and long rows are left out" {
+    const t = std.testing;
+    const S = struct {
+        var memory: Memory = .{};
+        var w: words.Words = .{};
+        var rows: Rows = .{};
+        var template: jinja.Template = .{};
+        var vocab: [9000]u8 = undefined;
+    };
+    defer S.memory.close();
+    // Every byte that is shown as it is has a token: its own number.
+    var out: std.Io.Writer = .fixed(&S.vocab);
+    try out.writeAll("{\"model\":{\"type\":\"BPE\",\"vocab\":{");
+    for (33..127) |c| try out.print("{s}\"{s}{c}\":{d}", .{ if (c > 33) "," else "", if (c == '"' or c == '\\') "\\" else "", @as(u8, @intCast(c)), c });
+    try out.writeAll(",\"\u{120}\":32,\"\u{10a}\":10},\"merges\":[]},\"added_tokens\":[{\"id\":6,\"content\":\"<s>\"}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false}}");
+    try S.w.open(&S.memory, out.buffered(), "{}", "{% for m in messages %}<s>{{ m.content }}\n{% endfor %}{% if add_generation_prompt %}<s>{% endif %}");
+    try S.template.read(S.w.template);
+    const frame = try decision.Frame.init(&S.memory, &S.w, &S.template);
+    try t.expect(std.mem.eql(u8, frame.before, "<s>") and std.mem.eql(u8, frame.after, "\n<s>") and frame.tokens[0] == 'A');
+    const usual: decision.Question = .{ .instructions = .parse("\"q\""), .criteria = .parse("[\"x\",\"y\"]") };
+    const text = "{\"state\":\"s\",\"answer\":\"y\"}\n{\"state\":\"s\",\"answer\":\"z\"}\n{\"state\":\"" ++ "s" ** 300 ++ "\",\"answer\":\"x\"}\n" ++
+        "{\"type\":\"noul\",\"instructions\":\"r\",\"criteria\":{},\"state\":\"s\",\"answer\":true}\n";
+    try S.rows.read(&S.memory, &S.w, &S.template, text, .{ .form = .decision, .context = 200, .decide = .{ .frame = &frame, .usual = &usual } });
+    try t.expect(S.rows.list.len == 2 and S.rows.skipped == 2 and S.rows.long == 1 and !S.rows.one_question);
+    const first = S.rows.list[0];
+    try t.expect(first[0] == 6 and first[1] == 's' and first[first.len - 2] == 6 and first[first.len - 1] == 'B' | learned);
+    try t.expectEqual(S.rows.list[1][S.rows.list[1].len - 1], 'A' | learned);
+    var given = try Stream.init(&S.memory, &S.rows, null, 400, 2);
+    const room = try Room.init(&S.memory, 400);
+    const line = given.next(&room).?;
+    try t.expectEqual(2, line.segments.len);
+    // One target in each, at the end of what is asked.
+    var n: usize = 0;
+    for (line.targets) |x| n += @intFromBool(x >= 0);
+    try t.expect(n == 2 and line.targets[line.segments[1].end - 2] == 'A');
 }
 
 test "rows with pictures: in parts, beside the messages, too large, and for a model that does not see" {

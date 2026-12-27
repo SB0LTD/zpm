@@ -1,6 +1,7 @@
 //! Putting rows into the form training wants: a conversation, an
 //! instruction with its answer, a better and a worse answer, an answer that
-//! is marked good or bad, two texts that belong together, or plain text.
+//! is marked good or bad, two texts that belong together, a question with
+//! options and the right one, or plain text.
 //! Which column plays which part is found from names and first rows; the
 //! user's own choice always wins.
 const std = @import("std");
@@ -18,6 +19,8 @@ pub const Form = enum {
     /// A question or text, and the text that belongs to it: for a model that
     /// finds texts.
     pairs,
+    /// A text, and which of the options is right: for a model that decides.
+    decision,
 
     pub fn label(f: Form) []const u8 {
         return switch (f) {
@@ -27,6 +30,7 @@ pub const Form = enum {
             .text => "Plain text",
             .labelled => "Answer marked good or bad",
             .pairs => "Two texts that belong together",
+            .decision => "Text and the right option",
         };
     }
     /// The parts a column can play in this form.
@@ -38,11 +42,12 @@ pub const Form = enum {
             .text => &.{.text},
             .labelled => &.{ .prompt, .answer, .good },
             .pairs => &.{ .anchor, .positive, .negative },
+            .decision => &.{ .state, .right, .asked, .options, .kind },
         };
     }
 };
 
-pub const Part = enum { messages, system, user, assistant, instruction, input, output, prompt, chosen, rejected, text, answer, good, anchor, positive, negative, pictures };
+pub const Part = enum { messages, system, user, assistant, instruction, input, output, prompt, chosen, rejected, text, answer, good, anchor, positive, negative, pictures, state, right, asked, options, kind };
 const n_parts = std.enums.values(Part).len;
 
 /// Names seen for each part, best first.
@@ -64,6 +69,11 @@ const usual = std.enums.directEnumArray(Part, []const []const u8, 0, .{
     .positive = &.{ "positive", "pos", "sentence2", "sentence_b", "text2", "passage", "document", "answer", "text", "content" },
     .negative = &.{ "negative", "neg", "hard_negative", "sentence3", "sentence_c" },
     .pictures = &.{ "images", "image", "pictures", "picture", "photos", "photo", "img", "image_path", "image_file", "file_name" },
+    .state = &.{ "state", "text", "sentence", "content", "message", "input", "document", "passage", "review", "body", "title" },
+    .right = &.{ "answer", "label_text", "label_name", "label", "labels", "class", "category", "intent", "topic", "sentiment", "target", "score", "rating", "stars", "output" },
+    .asked = &.{ "instructions", "question", "query" },
+    .options = &.{ "criteria", "options", "choices" },
+    .kind = &.{ "type", "question_type" },
 });
 /// Only these say by themselves that two texts belong together.
 const sure_pairs = [_][]const u8{ "anchor", "sentence1", "sentence_a", "text1", "positive", "pos" };
@@ -96,6 +106,7 @@ pub const Mapping = struct {
             .text => if (m.get(.text) == null) "Choose the column with the text." else null,
             .labelled => if (m.get(.answer) == null) "Choose the column with the answer." else if (m.get(.good) == null) "Choose the column that says whether the answer is good." else null,
             .pairs => if (m.get(.anchor) == null) "Choose the column with the question or the first text." else if (m.get(.positive) == null) "Choose the column with the text that belongs to it." else null,
+            .decision => if (m.get(.state) == null) "Choose the column with the text to decide on." else if (m.get(.right) == null) "Choose the column with the right option." else null,
         };
     }
     /// The same columns in the matching parts of another form.
@@ -109,6 +120,16 @@ pub const Mapping = struct {
                 if (p == q) out.columns[@backingInt(p)] = from;
             };
         }
+        // A text and its class are never both parts of another form's row.
+        if (form == .decision) {
+            const text = m.get(.text) orelse m.get(.instruction) orelse m.get(.user) orelse m.get(.prompt);
+            if (text) |c| out.columns[@backingInt(Part.state)] = c;
+            if (m.get(.output) orelse m.get(.assistant)) |c| out.columns[@backingInt(Part.right)] = c;
+        } else if (m.form == .decision) for (form.parts()) |q| switch (q) {
+            .text, .instruction, .user, .prompt, .anchor => out.columns[@backingInt(q)] = m.get(.state),
+            .output, .assistant => out.columns[@backingInt(q)] = m.get(.right),
+            else => {},
+        };
         if (form == .chat) for ([_]Part{ .messages, .pictures }) |p| {
             out.columns[@backingInt(p)] = m.get(p);
         };
@@ -129,6 +150,7 @@ pub fn suggest(form: Form, columns: []const []const u8, sample: []const u8) Mapp
         const c = columnNamed(columns, usual[@backingInt(p)], &m) orelse continue;
         if (p == .messages and !isMessages(rows.get(sample, c))) continue;
         if (p == .good and mark(rows.get(sample, c)) == null) continue;
+        if (p == .kind and typeOf(rows.get(sample, c)) == null) continue;
         if (p == .pictures and !isPicture(rows.get(sample, c))) continue;
         m.set(p, c);
     }
@@ -145,9 +167,11 @@ pub fn suggest(form: Form, columns: []const []const u8, sample: []const u8) Mapp
 /// The form a table most likely has. Look at `missing` to know if it is
 /// ready or the user has to choose.
 pub fn detect(columns: []const []const u8, sample: []const u8) Mapping {
-    for ([_]Form{ .preference, .labelled, .pairs, .chat, .instruction, .text }) |f| {
+    for ([_]Form{ .decision, .preference, .labelled, .pairs, .chat, .instruction, .text }) |f| {
         const m = suggest(f, columns, sample);
         if (m.missing() != null) continue;
+        // Only rows that were made for it: any table has a text and a label.
+        if (f == .decision and !(std.ascii.eqlIgnoreCase(m.get(.state).?, "state") and (m.get(.options) != null or m.get(.asked) != null))) continue;
         if (f == .pairs and !sure(m.get(.anchor).?) and !sure(m.get(.positive).?)) continue;
         // {user, assistant} as names mean a conversation; question and
         // answer are an instruction, which has no place for pictures.
@@ -247,6 +271,11 @@ pub fn short(row: []const u8, out: []u8) ?[]const u8 {
     return out[0..n];
 }
 
+/// The type of a question, as a decision model knows them.
+fn typeOf(v: Value) ?[]const u8 {
+    for ([_][]const u8{ "choice", "score", "noul" }) |x| if (v.is(x)) return x;
+    return null;
+}
 /// What a cell says of an answer: true for a good one. Null: it says nothing
 /// that is understood.
 fn mark(v: Value) ?bool {
@@ -319,7 +348,8 @@ pub const Made = struct { row: []const u8, faults: Faults };
 /// {"messages":[{"role","content"}]} with "images":[...] where a column has
 /// them, {"instruction","input","output"},
 /// {"prompt","chosen","rejected"}, {"prompt","answer","good"},
-/// {"anchor","positive","negative"} or {"text"}.
+/// {"anchor","positive","negative"}, {"state","answer"} with "instructions",
+/// "criteria" and "type" where a column has them, or {"text"}.
 pub fn make(m: *const Mapping, row: []const u8, out: []u8) Made {
     var w = json.Writer.init(out);
     var f: Faults = .empty;
@@ -428,6 +458,31 @@ pub fn make(m: *const Mapping, row: []const u8, out: []u8) Made {
             w.key(@tagName(p));
             string(&w, v);
         },
+        .decision => {
+            const state = cellOf(m, .state, row);
+            const right = cellOf(m, .right, row);
+            if (blank(state)) f.insert(.empty_text);
+            if (blank(right) or right.kind() == .list or right.kind() == .object) f.insert(.empty_answer);
+            // Values stay what they are: an object is read as JSON, and a
+            // number may count the options.
+            for ([_][]const u8{ "state", "answer" }, [_]Value{ state, right }) |k, v| {
+                w.key(k);
+                if (v.kind() == .missing or v.kind() == .null_) w.string("") else w.raw(v.raw);
+            }
+            if (m.get(.asked) != null) {
+                const v = cellOf(m, .asked, row);
+                if (blank(v)) f.insert(.empty_question) else {
+                    w.key("instructions");
+                    w.raw(v.raw);
+                }
+            }
+            const options = cellOf(m, .options, row);
+            if (!blank(options)) {
+                w.key("criteria");
+                if (options.kind() == .string) split(&w, options.raw[1 .. options.raw.len - 1]) else w.raw(options.raw);
+            }
+            if (typeOf(cellOf(m, .kind, row))) |x| w.field("type", x);
+        },
     }
     w.endObject();
     if (w.overflow) {
@@ -446,6 +501,22 @@ fn blank(v: Value) bool {
         .string => std.mem.trim(u8, v.escaped().?, " ").len == 0,
         else => false,
     };
+}
+/// The names in one text, with `;` between them, as a list. `inside` is what
+/// stands between the quotes, with its signs escaped.
+fn split(w: *json.Writer, inside: []const u8) void {
+    w.beginArray();
+    var it = std.mem.tokenizeScalar(u8, inside, ';');
+    while (it.next()) |x| {
+        const name = std.mem.trim(u8, x, " ");
+        if (name.len == 0) continue;
+        // One value, in three pieces: its signs are escaped already.
+        for ([_][]const u8{ "\"", name, "\"" }, 0..) |piece, i| {
+            if (i > 0) w.after_key = true;
+            w.raw(piece);
+        }
+    }
+    w.endArray();
 }
 /// The value as a JSON string.
 fn string(w: *json.Writer, v: Value) void {
@@ -574,6 +645,22 @@ test "training: forms are found and rows made" {
     try testing.expect(anyFatal(make(&m, "{\"query\":\" \",\"positive\":\"p\"}", &room).faults));
     m = suggest(.pairs, &.{ "question", "answer" }, "{\"question\":\"q\",\"answer\":\"a\"}");
     try testing.expect(m.missing() == null and m.as(.instruction).missing() == null);
+
+    // A text and the right option.
+    const made = "{\"type\":\"noul\",\"state\":{\"a\":1},\"instructions\":\"i?\",\"answer\":true}";
+    m = detect(&.{ "type", "state", "instructions", "answer" }, made);
+    try testing.expect(m.form == .decision and m.missing() == null);
+    try expectMade(&m, made, "{\"state\":{\"a\":1},\"answer\":true,\"instructions\":\"i?\",\"type\":\"noul\"}", &.{});
+    // Any table with a text and a label only when it is asked for.
+    const classes = "{\"text\":\"t\",\"label\":\"sports\",\"options\":\"sports; news \\\"n\\\";\"}";
+    try testing.expect(detect(&.{ "text", "label", "options" }, classes).form != .decision);
+    m = suggest(.decision, &.{ "text", "label", "options" }, classes);
+    try testing.expect(m.missing() == null);
+    try expectMade(&m, classes, "{\"state\":\"t\",\"answer\":\"sports\",\"criteria\":[\"sports\",\"news \\\"n\\\"\"]}", &.{});
+    try expectMade(&m, "{\"text\":\"t\",\"label\":3,\"options\":null}", "{\"state\":\"t\",\"answer\":3}", &.{});
+    try testing.expect(anyFatal(make(&m, "{\"text\":\"t\",\"label\":\"\"}", &room).faults));
+    try testing.expectEqualStrings("text", m.as(.text).get(.text).?);
+    try testing.expectEqualStrings("label", m.as(.instruction).as(.decision).get(.right).?);
 
     // Pictures: a column of their own, or between the words.
     const look = "{\"image\":\"a.png\",\"question\":\"q\",\"answer\":\"a\"}";

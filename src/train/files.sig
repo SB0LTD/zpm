@@ -137,6 +137,8 @@ fn list(path: []const u8, out: []Name) Error![]Name {
 }
 /// How a model of texts says what its vector is, after sentence-transformers.
 pub const pooling = "1_Pooling";
+/// The folders that results may have.
+const inner_folders = [_][]const u8{ pooling, @import("decision.sig").templates };
 /// Deletes a folder that holds only files, as checkpoints and results do.
 /// Links and other folders in it stop the work.
 pub fn removeFolder(path: []const u8) Error!void {
@@ -145,9 +147,10 @@ pub fn removeFolder(path: []const u8) Error!void {
     var wide: Wide = .{};
     for (try list(path, &names)) |*n| {
         if (n.folder) {
-            // The one folder that results have.
-            if (!std.mem.eql(u8, n.text[0..n.len], pooling)) return error.FolderProblem;
-            try removeFolder(try join(&b, path, pooling));
+            const known = for (inner_folders) |x| {
+                if (std.mem.eql(u8, n.text[0..n.len], x)) break x;
+            } else return error.FolderProblem;
+            try removeFolder(try join(&b, path, known));
             continue;
         }
         if (Win.DeleteFileW(wide.of(try join(&b, path, n.text[0..n.len])) orelse return error.PathTooLong) == 0) return failed("deleting", b[0 .. path.len + 1 + n.len], error.FileRemoveFailed);

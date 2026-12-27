@@ -31,8 +31,8 @@ def real(t):
     else: assert kind == "F32", kind; a = np.array(raw.view(np.float32))
     return a.reshape(shape)
 
-def boxes(path):
-    """The tensors of a GGUF: name -> type, rows, columns, bytes."""
+def boxes(path, head=False):
+    """The tensors of a GGUF: name -> type, rows, columns, bytes. With `head` its keys."""
     b = np.memmap(path, np.uint8, "r"); at = 0
     def take(f):
         nonlocal at
@@ -49,6 +49,7 @@ def boxes(path):
     count, pairs = take("Q"), take("Q"); keys = {}
     for _ in range(pairs):
         k = text(); keys[k] = value(take("I"))
+    if head: return keys
     found = []
     for _ in range(count):
         name = text(); dims = [take("Q") for _ in range(take("I"))]; kind = take("I"); found.append((name, dims, kind, take("Q")))

@@ -279,6 +279,13 @@ pub const Number = struct {
         if (std.math.isFinite(n.x)) try w.print("{e:.6}", .{n.x}) else try w.writeAll("null");
     }
 };
+/// The last line of a run that failed. `why`: what the run itself says.
+pub fn complaint(b: *[4096]u8, e: Error, why: []const u8, instead: ?[]const u8) []const u8 {
+    const own = e == error.Refused and why.len > 0;
+    const text = if (own) why else instead orelse explain(e);
+    const more = if (own) "" else if (why.len > 0) why else if (e == files.trouble_error) files.trouble else "";
+    return std.fmt.bufPrint(b, "{{\"type\":\"error\",\"message\":\"{f}{s}{f}\"}}", .{ Escaped{ .text = clip(text, 700) }, if (more.len > 0) ": " else "", Escaped{ .text = clip(more, 500) } }) catch "{\"type\":\"error\",\"message\":\"This run cannot be done\"}";
+}
 /// What to tell people.
 pub fn explain(e: Error) []const u8 {
     return switch (e) {

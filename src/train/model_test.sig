@@ -29,6 +29,8 @@ pub const Case = struct {
     judged: bool = false,
     /// For the card: gives vectors, and learns from pulls on them.
     vectors: bool = false,
+    /// And gets both in one pass, from somebody who reads the vectors.
+    read: bool = false,
     /// Frozen weights in 4 bits.
     small: bool = false,
     /// Longest line.
@@ -41,7 +43,13 @@ pub const Case = struct {
     eyes: ?Sight = null,
     /// 75 tokens instead of the short line.
     long: bool = false,
+    /// The adapter of the layers; and several beside each other, of which it
+    /// is the first.
+    mate: Mate = .{},
+    crew: []const Mate = &.{},
 };
+/// `key`: its numbers are others than those of the next.
+pub const Mate = struct { rank: usize = 3, scale: f64 = 0.7, key: u64 = 100 };
 pub const Sight = enum { frozen, adapter, dora };
 const eyes_shape: eyes.Shape = .{ .patch = 2, .width = 16, .layers = 2, .heads = 2, .inner = 24, .side = 5, .out = base.width };
 pub const base: model.Shape = .{ .vocab = 40, .width = 32, .layers = 3, .heads = 4, .groups = 2, .head = 8, .inner = 64, .eps = 1e-6 };
@@ -52,7 +60,11 @@ pub fn Build(comptime F: type) type {
         pool: Pool = .{},
         m: model.Model(F) = undefined,
         params: []model.Param(F) = undefined,
+        crew: model.Crew = undefined,
         n: usize = 0,
+        /// Of the adapter that is made now: its first parameter, its key.
+        first: usize = 0,
+        key: u64 = 100,
 
         fn fill(b: *@This(), key: u64, n: usize, size: f64) ![]F {
             const out = try b.memory.take(F, n);
@@ -61,7 +73,7 @@ pub fn Build(comptime F: type) type {
         }
         fn param(b: *@This(), name: []const u8, rows: usize, cols: usize, size: f64, around: f64) !u32 {
             const p = &b.params[b.n];
-            p.* = .{ .name = name, .rows = rows, .cols = cols, .w = try b.fill(100 + b.n, rows * cols, size), .g = try b.memory.take(F, rows * cols) };
+            p.* = .{ .name = name, .rows = rows, .cols = cols, .w = try b.fill(b.key + b.n - b.first, rows * cols, size), .g = try b.memory.take(F, rows * cols) };
             for (p.w) |*x| x.* += @floatCast(around);
             b.n += 1;
             return @intCast(b.n - 1);
@@ -108,7 +120,8 @@ pub fn Build(comptime F: type) type {
         pub fn make(b: *@This(), c: Case) !void {
             b.params = try b.memory.take(model.Param(F), 200);
             const s = c.shape;
-            b.m = .{ .shape = s, .pool = &b.pool, .scale = 0.7, .rank = if (c.adapter) 3 else 0 };
+            b.m = .{ .shape = s, .pool = &b.pool, .scale = @floatCast(c.mate.scale), .rank = if (c.adapter) c.mate.rank else 0 };
+            b.key = c.mate.key;
             const turns = try b.memory.take(f64, s.head / 2);
             for (turns, 0..) |*t, i| t.* = std.math.pow(f64, 100, -2 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(s.head)));
             // Then only half of each head is turned.
@@ -144,8 +157,8 @@ pub fn Build(comptime F: type) type {
                     } else x.weight = .{ .plain = .of((try b.fill(50 + i * 16 + k, size[0] * size[1], 0.6)).ptr, size[1]) };
                     if (c.bias and k < 3) x.bias_param = try b.param("bias", 1, size[0], 0.2, 0);
                     if (c.adapter and !(i == 1 and k == 4)) {
-                        x.a = try b.param("a", 3, size[1], 0.5, 0);
-                        x.b = try b.param("b", size[0], 3, 0.5, 0);
+                        x.a = try b.param("a", c.mate.rank, size[1], 0.5, 0);
+                        x.b = try b.param("b", size[0], c.mate.rank, 0.5, 0);
                         if (c.dora) {
                             x.length = try b.param("length", 1, size[0], 0.4, 0.9);
                             x.now = try b.memory.take(F, size[0]);
@@ -166,6 +179,23 @@ pub fn Build(comptime F: type) type {
                 }
             }
             if (c.eyes) |way| try b.see(way);
+            if (c.crew.len > 0) {
+                const each = b.n;
+                const ones = try b.memory.take(model.Crew.One, c.crew.len);
+                for (c.crew, ones, 0..) |*mate, *o, i| {
+                    o.* = .{ .rank = mate.rank, .scale = mate.scale };
+                    if (i == 0) continue;
+                    b.first = b.n;
+                    b.key = mate.key;
+                    for (b.m.layers) |*l| for (&l.linear) |*x| if (x.a != model.no_param) {
+                        _ = try b.param("a", mate.rank, x.in, 0.5, 0);
+                        _ = try b.param("b", x.out, mate.rank, 0.5, 0);
+                    };
+                }
+                b.m.rank = model.Crew.settle(ones);
+                b.crew = .{ .ones = ones, .each = @intCast(each), .losses = try b.memory.take(f64, ones.len) };
+                b.m.crew = &b.crew;
+            }
             b.m.params = b.params[0..b.n];
             b.m.practise = c.practise;
             b.m.follows = c.follow > 0;
@@ -468,5 +498,91 @@ test "the same bits on any number of threads, in f32" {
         for (S.b.m.params) |*p| h.update(std.mem.sliceAsBytes(p.g));
         first[i] = h.final();
         try std.testing.expectEqual(first[0], first[i]);
+    }
+}
+
+/// Lines behind each other, as several adapters learn them at once.
+pub const Joined = struct {
+    pub const most = 256;
+    tokens: [most]u32 = undefined,
+    targets: [most]i32 = undefined,
+    segments: [16]model.Segment = undefined,
+    shares: [4]model.Share = undefined,
+
+    /// The line number i is for the adapter `who[i]`.
+    pub fn join(j: *Joined, crew: *model.Crew, lines: []const model.Line, who: []const u32) model.Line {
+        var n: usize = 0;
+        var parts: usize = 0;
+        for (lines, who, j.shares[0..who.len]) |*l, w, *s| {
+            const from = std.mem.alignForward(usize, n, model.Crew.step);
+            if (from > n) {
+                @memset(j.tokens[n..from], 0);
+                @memset(j.targets[n..from], -1);
+                j.segments[parts] = .{ .start = @intCast(n), .end = @intCast(from) };
+                parts += 1;
+            }
+            n = from + l.tokens.len;
+            @memcpy(j.tokens[from..n], l.tokens);
+            @memcpy(j.targets[from..n], l.targets);
+            for (l.segments) |seg| {
+                j.segments[parts] = .{ .start = @intCast(from + seg.start), .end = @intCast(from + seg.end) };
+                parts += 1;
+            }
+            s.* = .{ .start = @intCast(from), .end = @intCast(n), .who = w };
+        }
+        crew.shares = j.shares[0..who.len];
+        return .{ .tokens = j.tokens[0..n], .segments = j.segments[0..parts], .targets = j.targets[0..n] };
+    }
+};
+pub const mates = [_]Mate{ .{ .key = 100 }, .{ .rank = 17, .scale = 0.4, .key = 1100 }, .{ .rank = 8, .scale = 1.5, .key = 2100 } };
+/// By the adapter; then who learns in a pass.
+pub const mate_lines = [_]model.Line{ line, long_line, line };
+pub const mate_passes = [_][]const u32{ &.{ 0, 1, 2 }, &.{ 0, 2 }, &.{1} };
+
+test "several adapters at once learn, to the bit, what each learns alone" {
+    const S = struct {
+        var all: Build(f32) = undefined;
+        var one: Build(f32) = undefined;
+        var joined: Joined = .{};
+    };
+    const learn: model.Learn = .{ .scale = 0.1 };
+    for ([_]model.Shape{ base, mixed }, [_]bool{ true, false }) |shape, small| {
+        const c: Case = .{ .shape = shape, .full = false, .adapter = true, .small = small, .most = Joined.most, .crew = &mates };
+        S.all = .{};
+        try S.all.pool.start(3);
+        defer S.all.pool.stop();
+        defer S.all.memory.close();
+        try S.all.make(c);
+        const m = &S.all.m;
+        const each = S.all.crew.each;
+        var compared: usize = 0;
+        for (mate_passes) |who| {
+            for (m.params) |*p| @memset(p.g, 0);
+            var lines: [mates.len]model.Line = undefined;
+            for (who, lines[0..who.len]) |w, *l| l.* = mate_lines[w];
+            const text = S.joined.join(&S.all.crew, lines[0..who.len], who);
+            _ = try m.train(&text, &learn);
+            for (who) |w| {
+                var alone = c;
+                alone.crew = &.{};
+                alone.mate = mates[w];
+                S.one = .{};
+                try S.one.pool.start(3);
+                defer S.one.pool.stop();
+                defer S.one.memory.close();
+                try S.one.make(alone);
+                try std.testing.expectEqual(try S.one.m.train(&mate_lines[w], &learn), S.all.crew.losses[w]);
+                try std.testing.expectEqual(@as(usize, each), S.one.m.params.len);
+                for (S.one.m.params, m.params[w * each ..][0..each]) |*x, *y| {
+                    try std.testing.expectEqualSlices(f32, x.w, y.w);
+                    try std.testing.expectEqualSlices(f32, x.g, y.g);
+                    var sum: f64 = 0;
+                    for (x.g) |v| sum += @abs(v);
+                    try std.testing.expect(sum > 0);
+                    compared += x.g.len;
+                }
+            }
+        }
+        try std.testing.expect(compared > 0);
     }
 }

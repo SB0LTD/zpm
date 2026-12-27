@@ -176,6 +176,8 @@ pub const Engine = struct {
     d_units: u64 = 0,
     unit_along: u64 = 0,
     rates: u64 = 0,
+    /// The numbers from 0 on, for `join`.
+    places_from: u64 = 0,
     state: u64 = 0,
     d_state: u64 = 0,
     dropped: u64 = 0,
@@ -244,7 +246,9 @@ pub const Engine = struct {
     const normBack = Common.normBack;
 
     /// `now`: how long DoRA's rows are, `now_start`: were at the start.
-    const Linear = struct { weight: u64 = 0, bias: u64 = 0, now: u64 = 0, now_start: u64 = 0 };
+    /// `all_a`, `all_b`: the halves of a crew's adapters, below and beside
+    /// each other.
+    const Linear = struct { weight: u64 = 0, bias: u64 = 0, now: u64 = 0, now_start: u64 = 0, all_a: u64 = 0, all_b: u64 = 0 };
     const Layer = struct {
         linear: [model.module_count]Linear = @splat(.{}),
         first: u64 = 0,
@@ -373,7 +377,15 @@ pub const Engine = struct {
         var ranks: [2][model.module_count]bool = @splat(@splat(false));
         for (m.layers, e.layers) |*from, *to| {
             for (&from.linear, &to.linear, &ranks[@intFromBool(from.still != null)]) |*x, *o, *r| {
-                if (x.a != model.no_param) for ([_]u32{ x.a, x.b }) |i| {
+                if (x.a != model.no_param) if (m.crew) |c| {
+                    const row = matrixBytes(1, x.in);
+                    o.all_a = try d.take(m.rank * row);
+                    o.all_b = try d.take(matrixBytes(x.out, m.rank));
+                    for (c.ones, 0..) |*one, k| {
+                        e.params[x.a + k * c.each].w16 = o.all_a + one.at * row;
+                        e.params[x.b + k * c.each].w16 = try d.take(matrixBytes(x.out, one.rank));
+                    }
+                } else for ([_]u32{ x.a, x.b }) |i| {
                     const bytes = matrixBytes(m.params[i].rows, m.params[i].cols);
                     e.params[i].w16 = try d.take(bytes);
                     if (e.plan.keep_start) e.params[i].start = try d.take(bytes);
@@ -397,6 +409,9 @@ pub const Engine = struct {
         }
         if (!e.plan.vectors and (m.table == .param or !s.tied and m.out == .param)) widest = @max(widest, matrixBytes(s.vocab, s.width));
         try Common.placeLearning(e);
+        // Lines of ranks that begin at another place reach past the last row.
+        const rank_rows = n + @intFromBool(m.crew != null);
+        if (m.crew != null) e.places_from = try d.take(m.rank / 16 * 4);
         e.turns = try d.take(n * m.turns.len * 8);
         if (m.eyes != null) e.own_turns = try d.take(n * m.turns.len * 8);
         e.segments = try d.take(n * 8);
@@ -436,7 +451,7 @@ pub const Engine = struct {
                 for (&w.small) |*x| x.* = try d.take(n * state.values * 4);
             }
             for (&w.ranks, ranks[0], ranks[1]) |*r, one, other| if (one and attends or other and keeps) {
-                r.* = try d.take(matrixBytes(n, m.rank));
+                r.* = try d.take(matrixBytes(rank_rows, m.rank));
             };
         }
         if (e.work.len == 1) spare = d.base + d.used;
@@ -472,7 +487,7 @@ pub const Engine = struct {
             e.state = try d.take(teams.stillBytes(blocks, n));
             e.d_state = try d.take(teams.stillPulls(blocks, n));
         }
-        e.ranks16 = try d.take(matrixBytes(n, m.rank));
+        e.ranks16 = try d.take(matrixBytes(rank_rows, m.rank));
         if (sized > 0) for (&e.sized) |*x| {
             x.* = try d.take(matrixBytes(n, sized));
         };
@@ -553,6 +568,33 @@ pub const Engine = struct {
         };
         try e.d.put(e.turns, std.mem.sliceAsBytes(turns[0 .. e.plan.most * half * 2]));
         try e.forget();
+        if (m.crew == null) return;
+        for (e.numbers[0 .. m.rank / 16], 0..) |*x, i| x.* = @intCast(i);
+        try e.d.put(e.places_from, std.mem.sliceAsBytes(e.numbers[0 .. m.rank / 16]));
+        for (m.layers, e.layers) |*from, *to| for (&from.linear, &to.linear) |*x, *o| if (x.a != model.no_param) {
+            try e.d.zero(o.all_a, matrixBytes(m.rank, x.in));
+            try e.d.zero(o.all_b, matrixBytes(x.out, m.rank));
+        };
+    }
+    /// After every change of a crew's adapters: their second halves also stand
+    /// beside each other, so that one product does for all.
+    pub fn join(e: *Engine) Error!void {
+        const c = e.m.crew orelse return;
+        for (e.m.layers, e.layers) |*from, *to| for (&from.linear, &to.linear) |*x, *o| if (x.a != model.no_param) for (c.ones, 0..) |*one, k| {
+            // Each row as places of 16 numbers.
+            const parts = lineOf(one.rank) / 16;
+            try e.d.run(.remember, x.out * parts * 16, args(.{ e.params[x.b + k * c.each].w16, o.all_b, e.places_from + one.at / 16 * 4 }, .{ 16, parts, e.m.rank / 16 }, .{}));
+        };
+    }
+    /// What each of a crew does in a product with its half: from its rows of
+    /// `x` to its places in its rows of `out`. The places of others stay 0.
+    fn ranksOf(e: *Engine, c: *const model.Crew, which: card.Team, param: u32, x: u64, line: usize, inner: usize, out: u64, n: usize) Error!void {
+        const all = e.m.rank;
+        try e.d.zero(out, matrixBytes(n + 1, all));
+        for (c.shares) |*s| {
+            const one = &c.ones[s.who];
+            try e.multiply(which, .{ .rows = s.end - s.start, .cols = one.rank, .inner = inner, .x = x + s.start * line * 2, .x_line = line, .w = e.params[param + s.who * c.each].w16, .w_line = if (which == .product) line else lineOf(one.rank), .out = out + (s.start * all + one.at) * 2, .out_line = all, .scale = @floatCast(one.scale), .to = .brain });
+        }
     }
     /// A frozen matrix, some rows at a time.
     fn send(e: *Engine, w: *const model.Weight(f32), source: ?matrix.Rows(f32), to: To, rows: usize, cols: usize) Error!void {
@@ -665,16 +707,16 @@ pub const Engine = struct {
         const r = e.m.rank;
         const thin = lineOf(r);
         const adapter = at.a != model.no_param and e.with != .none;
-        if (adapter) {
+        if (adapter) if (e.m.crew) |c| try e.ranksOf(c, .product, at.a, x, line, at.in, ranks, n) else {
             const from = try e.droppedOf(l, module, at.in, x, n, learn);
             try e.multiply(.product, .{ .rows = n, .cols = r, .inner = at.in, .x = from, .x_line = line, .w = e.halfOf(at.a), .w_line = line, .out = ranks, .out_line = thin, .scale = e.m.scale, .to = .brain });
-        }
+        };
         const w = try e.matrixOf(l, module);
         const beside = adapter and !e.rounds();
         const bias = if (at.bias_param == model.no_param) own.bias else e.params[at.bias_param].w;
         const wide = if (to == .f32) at.out else lineOf(at.out);
         const sized = at.length != model.no_param and adapter;
-        try e.multiply(.product, .{ .rows = n, .cols = at.out, .inner = at.in, .x = x, .x_line = line, .w = w, .w_line = line, .out = y, .out_line = wide, .to = if (to == .f32) .put else .brain, .bias = if (sized) 0 else bias, .x2 = ranks, .w2 = if (beside) e.halfOf(at.b) else 0, .w2_line = thin, .inner2 = if (beside) r else 0 });
+        try e.multiply(.product, .{ .rows = n, .cols = at.out, .inner = at.in, .x = x, .x_line = line, .w = w, .w_line = line, .out = y, .out_line = wide, .to = if (to == .f32) .put else .brain, .bias = if (sized) 0 else bias, .x2 = ranks, .w2 = if (!beside) 0 else if (e.m.crew != null) own.all_b else e.halfOf(at.b), .w2_line = thin, .inner2 = if (beside) r else 0 });
         if (!sized) return;
         const own_length = e.with == .own;
         try e.d.run(.sized, n * wide, args(.{ y, if (own_length) e.params[at.length].w else e.params[at.length].start, if (own_length) own.now else own.now_start, bias, y }, .{ at.out, wide, @backingInt(to) }, .{}));
@@ -701,7 +743,16 @@ pub const Engine = struct {
             try e.d.run(.sized, n * out, args(.{ dy, o.w, now, 0, e.sized[1] }, .{ at.out, out, @backingInt(kernels.Type.bf16) }, .{}));
             dy = e.sized[1];
         }
-        if (adapter) {
+        if (adapter) if (e.m.crew) |c| {
+            try e.ranksOf(c, .product_back, at.b, dy, out, at.out, e.ranks16, n);
+            for (c.shares) |*s| {
+                const one = &c.ones[s.who];
+                const rows = s.end - s.start;
+                const from = (s.start * r + one.at) * 2;
+                try e.multiply(.product_grad, .{ .rows = at.out, .cols = one.rank, .inner = rows, .x = dy + s.start * out * 2, .x_line = out, .w = ranks + from, .w_line = r, .out = e.params[at.b + s.who * c.each].g, .out_line = one.rank, .to = .add });
+                try e.multiply(.product_grad, .{ .rows = one.rank, .cols = at.in, .inner = rows, .x = e.ranks16 + from, .x_line = r, .w = x + s.start * in * 2, .w_line = in, .out = e.params[at.a + s.who * c.each].g, .out_line = at.in, .to = .add });
+            }
+        } else {
             const a = &e.params[at.a];
             const b = &e.params[at.b];
             // The forward pass put the adapter's scale into `ranks`.
@@ -709,8 +760,8 @@ pub const Engine = struct {
             try e.multiply(.product_back, .{ .rows = n, .cols = r, .inner = at.out, .x = dy, .x_line = out, .w = b.w16, .w_line = thin, .out = e.ranks16, .out_line = thin, .scale = e.m.scale, .to = .brain });
             const from = try e.droppedOf(l, module, at.in, x, n, learn);
             try e.multiply(.product_grad, .{ .rows = r, .cols = at.in, .inner = n, .x = e.ranks16, .x_line = thin, .w = from, .w_line = in, .out = a.g, .out_line = at.in, .to = .add });
-        }
-        try e.multiply(.product_back, .{ .rows = n, .cols = at.in, .inner = at.out, .x = dy, .x_line = out, .w = w, .w_line = in, .out = dx, .out_line = at.in, .to = if (add) .add else .put, .x2 = e.ranks16, .w2 = if (beside) e.params[at.a].w16 else 0, .w2_line = in, .inner2 = if (beside and keep) r else 0 });
+        };
+        try e.multiply(.product_back, .{ .rows = n, .cols = at.in, .inner = at.out, .x = dy, .x_line = out, .w = w, .w_line = in, .out = dx, .out_line = at.in, .to = if (add) .add else .put, .x2 = e.ranks16, .w2 = if (!beside) 0 else if (e.m.crew != null) e.layers[l].linear[@backingInt(module)].all_a else e.params[at.a].w16, .w2_line = in, .inner2 = if (beside and keep) r else 0 });
         if (at.weight == .param) try e.multiply(.product_grad, .{ .rows = at.out, .cols = at.in, .inner = n, .x = dy, .x_line = out, .w = x, .w_line = in, .out = e.params[at.weight.param].g, .out_line = at.in, .to = .add });
         if (at.bias_param != model.no_param) try e.d.run(.column_sums, at.out, args(.{ pull_16, e.params[at.bias_param].g }, .{ out, n }, .{}));
         if (!adapter or keep) return;
@@ -1017,6 +1068,7 @@ pub const Engine = struct {
         const w = s.width;
         const count = try e.pick(line, x);
         if (count == 0) {
+            if (e.m.crew) |c| c.count(line, e.words[0..count]);
             if (learn != null) try e.d.zero(e.dx, line.tokens.len * w * 4);
             return 0;
         }
@@ -1045,6 +1097,7 @@ pub const Engine = struct {
         try e.d.get(std.mem.sliceAsBytes(losses), e.losses);
         var total: f64 = 0;
         for (losses) |v| total += v;
+        if (e.m.crew) |c| c.count(line, losses);
         if (learn != null) try e.giveBack(line, count);
         return total;
     }
@@ -1094,6 +1147,24 @@ pub const Engine = struct {
             try e.giveBack(line, n);
         } else try e.d.zero(e.dx, line.tokens.len * e.m.shape.width * 4);
         try e.goDown(line, how);
+    }
+    /// As model.sig's.
+    pub fn trainRead(e: *Engine, line: *const model.Line, how: *const model.Learn, by: *const model.Reader(f32)) Error!void {
+        const w = e.m.shape.width;
+        try e.goUp(line, how);
+        const n = try e.pick(line, e.between[e.m.shape.layers]);
+        if (n > 0) {
+            try e.forwardNorm(e.picked, e.gainOf(&e.m.last, e.last), w, n, e.normed, .f32);
+            try e.d.get(std.mem.sliceAsBytes(by.vectors[0 .. n * w]), e.normed);
+            by.weigh(by.context, n);
+            try e.d.put(e.d_picked, std.mem.sliceAsBytes(by.pulls[0 .. n * w]));
+            try e.giveBack(line, n);
+        } else try e.d.zero(e.dx, line.tokens.len * w * 4);
+        try e.goDown(line, how);
+    }
+    /// What this one learned in the step does not count.
+    pub fn still(e: *Engine, i: usize) Error!void {
+        try e.d.zero(e.params[i].g, e.m.params[i].w.len * 4);
     }
 
     /// The losses of the picked words; with `learn` also the pulls on them.

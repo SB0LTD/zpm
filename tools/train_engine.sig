@@ -1,25 +1,51 @@
 //! Trains a language model or a picture model as sbai's studio asks: `--hello`, or
 //! `--run <folder> [--from checkpoints/<step>]`. With `--device card` or
 //! `--device processor` it does not choose for itself. With `--wait` it stays
-//! after a run that went to its end and takes the next one. See sbai/docs/ui/TRAINING.md.
+//! after a run that went to its end and takes the next one. More runs with
+//! `--with <folder>` learn beside the first, as far as they go together. See sbai/docs/ui/TRAINING.md.
 const std = @import("std");
 const process = @import("sig_process");
 const stdio = @import("engine_stdio");
 const train = @import("train");
 const Pool = @import("task_pool").Pool;
 
+const most_runs = train.together.most;
+/// Of the runs of one job.
+const Folders = struct {
+    room: [most_runs][4096]u8 = undefined,
+    lengths: [most_runs]usize = undefined,
+    n: usize = 0,
+
+    /// False: it is no name, or there are too many.
+    fn add(f: *Folders, name: []const u8) bool {
+        if (f.n == most_runs or name.len == 0 or name.len > f.room[0].len) return false;
+        // (the name may lie there already)
+        std.mem.copyForwards(u8, f.room[f.n][0..name.len], name);
+        f.lengths[f.n] = name.len;
+        f.n += 1;
+        return true;
+    }
+    fn take(f: *Folders, v: train.json.Value) bool {
+        return f.n < most_runs and f.add(v.text(&f.room[f.n]) catch return false);
+    }
+    fn list(f: *const Folders, out: *[most_runs][]const u8) []const []const u8 {
+        for (out[0..f.n], f.room[0..f.n], f.lengths[0..f.n]) |*o, *room, n| o.* = room[0..n];
+        return out[0..f.n];
+    }
+};
 const App = struct {
     host: stdio.Host,
     line: [64 << 10]u8 = undefined,
     n: usize = 0,
     wish: train.run.Wish = .go_on,
+    /// The same for each of several runs.
+    wishes: [most_runs]train.run.Wish = @splat(.go_on),
     broken: bool = false,
     /// What the judge said and nobody has asked for yet.
     scores: [64]struct { id: u64, x: f64 } = undefined,
     scores_n: usize = 0,
-    /// The run to take next.
-    next_room: [4096]u8 = undefined,
-    next: ?[]const u8 = null,
+    /// The runs to take next.
+    next: Folders = .{},
     next_from: ?u64 = null,
 
     fn say(raw: *anyopaque, text: []const u8) void {
@@ -44,19 +70,22 @@ const App = struct {
             a.n += got;
             while (std.mem.indexOfScalar(u8, a.line[0..a.n], '\n')) |end| {
                 const v = train.json.Value.parse(a.line[0..end]);
-                if (v.get("type").is("stop")) a.wish = if (v.get("save").yes(false)) .stop_and_save else .stop;
+                if (v.get("type").is("stop")) {
+                    const wish: train.run.Wish = if (v.get("save").yes(false)) .stop_and_save else .stop;
+                    if (v.get("run").int()) |k| {
+                        if (k >= 0 and k < most_runs) a.wishes[@intCast(k)] = wish;
+                    } else a.wish = wish;
+                }
                 if (v.get("type").is("judged")) if (v.get("id").int()) |id| if (id >= 0 and a.scores_n < a.scores.len) {
                     a.scores[a.scores_n] = .{ .id = @intCast(id), .x = v.get("score").float() orelse std.math.nan(f64) };
                     a.scores_n += 1;
                 };
-                if (v.get("type").is("run")) a.next = v.get("folder").text(&a.next_room) catch null;
-                if (v.get("type").is("run") and a.next != null) {
-                    // (without a "\\" in it, it lies in the line, which goes)
-                    if (@intFromPtr(a.next.?.ptr) != @intFromPtr(&a.next_room)) {
-                        const n = a.next.?.len;
-                        if (n <= a.next_room.len) std.mem.copyForwards(u8, a.next_room[0..n], a.next.?);
-                        a.next = if (n > 0 and n <= a.next_room.len) a.next_room[0..n] else null;
-                    }
+                if (v.get("type").is("run")) {
+                    a.next.n = 0;
+                    var good = a.next.take(v.get("folder"));
+                    var more = v.get("with").items();
+                    while (more.next()) |x| good = good and a.next.take(x);
+                    if (!good) a.next.n = 0;
                     a.next_from = checkpointOf(v.get("from").word());
                 }
                 std.mem.copyForwards(u8, &a.line, a.line[end + 1 .. a.n]);
@@ -65,15 +94,21 @@ const App = struct {
         }
         return a.wish;
     }
+    fn askOne(raw: *anyopaque, which: usize) train.run.Wish {
+        const a: *App = @ptrCast(@alignCast(raw));
+        const all = ask(raw);
+        return if (all != .go_on) all else a.wishes[which];
+    }
     /// Waits for the next run. False: the studio wants none.
     fn another(a: *App) bool {
         a.wish = .go_on;
+        a.wishes = @splat(.go_on);
         a.scores_n = 0;
-        a.next = null;
+        a.next.n = 0;
         say(a, "{\"type\":\"ready\"}");
         while (true) {
             const wish = ask(a);
-            if (a.next != null) return true;
+            if (a.next.n > 0) return true;
             if (a.broken or wish != .go_on) return false;
             a.host.sleepMs(10);
         }
@@ -99,9 +134,10 @@ const App = struct {
 var app: App = undefined;
 var pool: Pool = .{};
 var job: train.run.Run = undefined;
+var team: train.together.Together = undefined;
 var picture_job: train.picture_run.Run(train.picture_coder.Coder) = undefined;
 const hello = train.run.abilities[0 .. train.run.abilities.len - 1] ++ ",\"kinds\":[" ++ train.run.kinds ++ "],\"pictures\":" ++ train.picture_run.abilities ++ "}";
-var folder_room: [4096]u8 = undefined;
+var folders: Folders = .{};
 var kept: train.run.Kept = .{};
 
 fn checkpointOf(text: []const u8) ?u64 {
@@ -123,7 +159,6 @@ fn run(init: std.process.Init) !u8 {
     var buffer: [32768]u8 = undefined;
     var argv = process.Argv_Iterator.init(init.minimal.args.vector, &buffer);
     _ = try argv.next();
-    var folder: []const u8 = "";
     var from: ?u64 = null;
     var where: train.run.Where = .best;
     var wait = false;
@@ -137,20 +172,23 @@ fn run(init: std.process.Init) !u8 {
             continue;
         }
         const is_run = std.mem.eql(u8, arg, "--run");
+        const is_more = std.mem.eql(u8, arg, "--with");
         const is_device = std.mem.eql(u8, arg, "--device");
-        if (!is_run and !is_device and !std.mem.eql(u8, arg, "--from")) return fail("This argument is not known", arg);
+        if (!is_run and !is_more and !is_device and !std.mem.eql(u8, arg, "--from")) return fail("This argument is not known", arg);
         const value = try argv.next() orelse return fail("An argument needs a value", "");
         if (is_run) {
-            if (value.len == 0 or value.len > folder_room.len) return fail("The folder's name is empty or too long", "");
-            @memcpy(folder_room[0..value.len], value);
-            folder = folder_room[0..value.len];
+            if (folders.n > 0) return fail("Say --run once, and first. More runs come after --with", "");
+            if (!folders.add(value)) return fail("The folder's name is empty or too long", "");
+        } else if (is_more) {
+            if (folders.n == 0) return fail("Say --run first", "");
+            if (!folders.add(value)) return fail("These are too many runs, or the folder's name is empty or too long", "");
         } else if (is_device) {
             where = std.meta.stringToEnum(train.run.Where, value) orelse return fail("This device is not known", value);
         } else {
             from = checkpointOf(value) orelse return fail("This is no checkpoint of the run", value);
         }
     }
-    if (folder.len == 0) return fail("Say --hello, or --run and a folder", "");
+    if (folders.n == 0) return fail("Say --hello, or --run and a folder", "");
     // The studio stays quick: one processor in four is left to it.
     const all = std.Thread.getCpuCount() catch 4;
     try pool.start(@max(1, all / 2 + all / 4));
@@ -158,13 +196,20 @@ fn run(init: std.process.Init) !u8 {
     const studio: train.run.Studio = .{ .context = &app, .say = App.say, .ask = App.ask, .now = App.now, .judged = App.judged, .rest = App.rest };
     defer kept.close();
     while (true) {
-        const code = one(&studio, folder, from, where);
+        const code = some(&studio, from, where);
         if (code != 0 or !wait or app.broken or app.wish != .go_on) return code;
         if (!app.another()) return 0;
-        @memcpy(folder_room[0..app.next.?.len], app.next.?);
-        folder = folder_room[0..app.next.?.len];
+        folders = app.next;
         from = app.next_from;
     }
+}
+fn some(studio: *const train.run.Studio, from: ?u64, where: train.run.Where) u8 {
+    var room: [most_runs][]const u8 = undefined;
+    const list = folders.list(&room);
+    if (list.len == 1) return one(studio, list[0], from, where);
+    if (from != null) return fail("Several runs together can only begin, not go on from a checkpoint", "");
+    for (list) |folder| if (train.picture_run.isWanted(folder)) return fail("Runs for picture models cannot be trained together", "");
+    return @intFromBool(!team.go(studio.*, App.askOne, &pool, where, &kept, list));
 }
 fn one(studio: *const train.run.Studio, folder: []const u8, from: ?u64, where: train.run.Where) u8 {
     if (train.picture_run.isWanted(folder)) {
@@ -182,6 +227,7 @@ fn one(studio: *const train.run.Studio, folder: []const u8, from: ?u64, where: t
 }
 /// The last line of a run that failed. `why`: what the run itself says.
 fn ended(e: train.run.Error, why: []const u8, instead: ?[]const u8) u8 {
-    if (e == error.Refused and why.len > 0) return fail(why, "");
-    return fail(instead orelse train.run.explain(e), if (why.len > 0) why else if (e == train.files.trouble_error) train.files.trouble else "");
+    var b: [4096]u8 = undefined;
+    App.say(&app, train.run_parts.complaint(&b, e, why, instead));
+    return 1;
 }

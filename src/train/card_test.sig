@@ -666,6 +666,8 @@ pub const Bench = struct {
             .{ "DoRA, layers and inputs in RAM", .{ .shape = model_test.base, .full = false, .adapter = true, .dora = true, .away = 3, .inputs_away = true, .kept = 2 } },
             .{ "words weighed by their losses", .{ .shape = model_test.base, .judged = true, .learn = .{ .scale = 1 } } },
             .{ "vectors, all weights", .{ .shape = qwen_tied, .vectors = true } },
+            .{ "vectors read in the pass, all weights", .{ .shape = qwen, .vectors = true, .read = true } },
+            .{ "vectors read in the pass, adapters, dropout, 4 bits", .{ .shape = qwen_tied, .full = false, .adapter = true, .small = true, .vectors = true, .read = true, .learn = .{ .scale = 1, .dropout = 0.2, .key = 5 } } },
             .{ "vectors, adapters, dropout, 4 bits, inputs in RAM", .{ .shape = qwen, .full = false, .adapter = true, .small = true, .vectors = true, .inputs_away = true, .learn = .{ .scale = 1, .dropout = 0.2, .key = 5 } } },
             .{ "adapters beside trained weights", .{ .shape = model_test.base, .adapter = true } },
             .{ "following another model", .{ .shape = qwen, .follow = 0.4, .learn = .{ .scale = 0.2, .smoothing = 0.1 } } },
@@ -696,6 +698,7 @@ pub const Bench = struct {
             try b.whole(c[0], c[1]);
         }
         try b.speak();
+        try b.crew();
         try b.aside();
         try b.muon();
     }
@@ -731,6 +734,74 @@ pub const Bench = struct {
             if (first) |x| try std.testing.expectEqualSlices(u32, &x, &got) else first = got;
         }
         if (b.print) std.debug.print("  answers: as on the processor\n", .{});
+    }
+    /// Several adapters at once, two steps long, beside each alone.
+    fn crew(b: *Bench) !void {
+        const Own = struct {
+            var made: model_test.Build(f32) = undefined;
+            var engine: Engine = undefined;
+            var joined: model_test.Joined = .{};
+            const learn: model.Learn = .{ .scale = 0.1 };
+
+            fn open(to: *Bench, c: model_test.Case, kept: usize) !void {
+                made = .{};
+                try made.pool.start(3);
+                try made.make(c);
+                const states = try to.memory.take(optimizer.State, made.m.params.len);
+                for (states, made.m.params) |*s, *p| s.* = try .init(.full, to.memory, p.w.len);
+                try engine.init(to.memory, &made.m, .{ .most = c.most, .kept = kept, .dropout = false, .states = .full });
+                const bytes = engine.d.used;
+                try engine.fill(.{ .kind = to.d.kind, .base = try to.d.take(bytes), .size = bytes }, &.{});
+                try engine.push(states);
+                try engine.join();
+            }
+            fn close() void {
+                made.memory.close();
+                made.pool.stop();
+            }
+            /// The gradients of both steps of the parameters from `from` on.
+            fn learned(to: *Bench, line: *const model.Line, from: usize, n: usize) ![2][][]f32 {
+                var out: [2][][]f32 = undefined;
+                for (&out, 1..) |*o, step| {
+                    try engine.forget();
+                    _ = try engine.train(line, &learn);
+                    o.* = try to.memory.take([]f32, made.m.params.len);
+                    for (o.*, made.m.params, 0..) |*g, *p, i| {
+                        g.* = try to.memory.take(f32, p.w.len);
+                        try engine.gradient(i, g.*);
+                    }
+                    for (0..made.m.params.len) |i| try engine.update(i, &.{ .step = step, .rate = 0.01, .decay = 0, .beta1 = 0.9, .beta2 = 0.999 });
+                    try engine.join();
+                    o.* = o.*[from..][0..n];
+                }
+                return out;
+            }
+        };
+        const mates = &model_test.mates;
+        for ([_]usize{ 1, 3 }) |kept| {
+            var c: model_test.Case = .{ .shape = model_test.base, .full = false, .adapter = true, .small = true, .most = model_test.Joined.most, .crew = mates };
+            const start = b.d.used;
+            defer b.d.used = start;
+            try Own.open(b, c, kept);
+            const each: usize = Own.made.crew.each;
+            const text = Own.joined.join(&Own.made.crew, &model_test.mate_lines, &.{ 0, 1, 2 });
+            const all = try Own.learned(b, &text, 0, mates.len * each);
+            Own.close();
+            c.crew = &.{};
+            var same = true;
+            for (mates, &model_test.mate_lines, 0..) |mate, *line, k| {
+                b.d.used = start;
+                c.mate = mate;
+                try Own.open(b, c, kept);
+                defer Own.close();
+                const one = try Own.learned(b, line, 0, each);
+                for (one, all) |x, y| for (x, y[k * each ..][0..each]) |want, got| {
+                    same = same and std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
+                    try b.compare("an adapter among others", got, want, 1e-2);
+                };
+            }
+            if (b.print) std.debug.print("  {d} adapters at once, two steps, {d} layers kept: {s}\n", .{ mates.len, kept, if (same) "the same bits as alone" else "as alone, but for rounding" });
+        }
     }
     /// Muon's step for each matrix of a model, beside the processor's with its
     /// 32 bits. The weights begin at 0, so that only the steps count.
@@ -977,6 +1048,12 @@ pub const Bench = struct {
         const Both = struct {
             pulls: ?[]f32 = null,
             room: []f32,
+            by: ?model.Reader(f32) = null,
+            fn weigh(raw: *anyopaque, n: usize) void {
+                const o: *@This() = @ptrCast(@alignCast(raw));
+                const width = o.pulls.?.len / n;
+                @memcpy(o.by.?.pulls[0 .. n * width], o.pulls.?);
+            }
             fn loss(o: *const @This(), x: anytype, at: *const model.Line) !f64 {
                 const p = o.pulls orelse return x.loss(at);
                 try x.vectors(at, null, o.room);
@@ -984,6 +1061,10 @@ pub const Bench = struct {
             }
             fn train(o: *const @This(), x: anytype, at: *const model.Line, how: *const model.Learn) !f64 {
                 const p = o.pulls orelse return x.train(at, how);
+                if (o.by) |*by| {
+                    try x.trainRead(at, how, by);
+                    return M.sumProduct(o.room[0..p.len], p);
+                }
                 try x.vectors(at, how, o.room);
                 try x.trainVectors(at, how, p);
                 return M.sumProduct(o.room[0..p.len], p);
@@ -997,6 +1078,7 @@ pub const Bench = struct {
             try m.vectors(line, null, pulls);
             for (pulls, 0..) |*x, i| x.* *= @floatCast(0.2 + random.unit(8, i));
             both.pulls = pulls;
+            if (c.read) both.by = .{ .context = &both, .vectors = both.room, .pulls = try b.memory.take(f32, pulls.len), .weigh = Both.weigh };
         }
         const want = try both.loss(m, line);
         const plain = try both.loss(&Own.engine, line);
