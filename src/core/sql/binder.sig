@@ -10917,7 +10917,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .column => {
                     if (n.star or !types.same(toName(context, n.name).slice(), "ctid")) return false;
                     if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), context.tables[named].name.slice())) return false;
-                    const literal = try context.pool.add(if (invalid) |text| .{ .kind = .text_literal, .text = text } else .{ .kind = .null_literal });
+                    const literal = if (invalid) |text| try context.pool.add(.{ .kind = .text_literal, .text = text }) else try context.pool.add(.{ .kind = .null_literal });
                     context.pool.nodes[id] = .{ .kind = .cast, .cast_type = .tid, .typmod = -1, .a = literal, .next = context.pool.nodes[id].next };
                     return true;
                 },

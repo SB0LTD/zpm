@@ -13227,10 +13227,10 @@ pub fn Database(comptime config: Config) type {
         fn loadDefaultEntry(self: *const Self, acl: *AclRules.Acl, parent_index: usize, snap: Snapshot) Error!void {
             const parent = &self.catalog_objects.items[parent_index];
             const objtype = parent.text[0];
-            if (parent.flags != 0) _ = try acl.append(.{ .grantee = parent.target, .grantor = parent.target, .privileges = parent.flags, .options = parent.grant_flags, .origin = parent_index });
+            if (parent.flags != 0) _ = try acl.append(.{ .grantee = parent.target, .grantor = parent.target, .privileges = parent.flags, .options = parent.grant_flags, .origin = @intCast(parent_index) });
             for (&self.catalog_objects.items, 0..) |*row, index| {
                 if (row.kind != .default_acl or row.oid != objtype or row.target != parent.target or row.sub != parent.sub or !O.visible(row, snap)) continue;
-                _ = try acl.append(.{ .grantee = row.grantee, .grantor = row.target, .privileges = row.flags, .options = row.grant_flags, .origin = index });
+                _ = try acl.append(.{ .grantee = row.grantee, .grantor = row.target, .privileges = row.flags, .options = row.grant_flags, .origin = @intCast(index) });
             }
         }
 
@@ -24338,13 +24338,13 @@ pub fn Database(comptime config: Config) type {
                     const row = &self.catalog_objects.items[index];
                     entry.options = row.grant_flags & ~CO.acl_explicit_owner;
                     if (row.oid != 0) entry.ordinal = row.oid;
-                    entry.origin = index;
+                    entry.origin = @intCast(index);
                 }
                 _ = try acl.append(entry);
             }
             for (&self.catalog_objects.items, 0..) |*row, index| {
                 if (row.kind != kind or row.target != object_oid or !O.visible(row, snap) or !O.grantEntry(row, owner)) continue;
-                _ = try acl.append(.{ .grantee = row.grantee, .grantor = row.owner, .privileges = row.flags, .options = row.grant_flags, .ordinal = row.oid, .origin = index });
+                _ = try acl.append(.{ .grantee = row.grantee, .grantor = row.owner, .privileges = row.flags, .options = row.grant_flags, .ordinal = row.oid, .origin = @intCast(index) });
             }
             sortAcl(acl, owner);
         }
@@ -24437,7 +24437,7 @@ pub fn Database(comptime config: Config) type {
         fn aclRowKept(acl: *const AclRules.Acl, owner: u32, row: *const O.Object, index: usize, marker: ?O.Object) bool {
             if (isMarker(row)) return marker != null and sameAclRow(row, &marker.?);
             for (acl.entries()) |entry| {
-                if (entry.origin != index or (entry.grantee == owner and entry.grantor == owner)) continue;
+                if (entry.origin == null or entry.origin.? != index or (entry.grantee == owner and entry.grantor == owner)) continue;
                 const wanted = aclRow(row.kind, row.target, owner, entry);
                 return sameAclRow(row, &wanted);
             }
@@ -24747,7 +24747,7 @@ pub fn Database(comptime config: Config) type {
                 const bits = state.bytes[2 * column];
                 if (bits == 0) continue;
                 _ = try acl.append(.{ .grantee = state.grantee, .grantor = state.grantor, .privileges = CO.columnFlags(bits & 0x0f),
-                    .options = CO.columnFlags(bits >> 4), .ordinal = state.bytes[2 * column + 1], .origin = index });
+                    .options = CO.columnFlags(bits >> 4), .ordinal = state.bytes[2 * column + 1], .origin = @intCast(index) });
             }
             sortAcl(&acl, owner);
             var merged: AclRules.Acl = .{ .items = &scratch.merged };
@@ -42613,6 +42613,8 @@ pub fn Database(comptime config: Config) type {
             return null;
         }
 
+        /// Renames open at once in every transaction together; further ones
+        /// alter a copy of the table, under ALTER TABLE's own lock.
         const index_rename_capacity = 32;
 
         fn renamedIndexOid(self: *const Self, alter: *const B.AlterTable) u32 {
