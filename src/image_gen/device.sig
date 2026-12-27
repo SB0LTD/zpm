@@ -27,7 +27,7 @@ pub const Error = error{
 pub const Stop = struct {
     context: ?*anyopaque = null,
     requested: ?*const fn (?*anyopaque) bool = null,
-    fn now(self: Stop) bool {
+    pub fn now(self: Stop) bool {
         return if (self.requested) |ask| ask(self.context) else false;
     }
 };
@@ -37,6 +37,7 @@ pub fn width(t: Type) u64 {
     return switch (t) {
         .f32 => 4,
         .f16, .bf16 => 2,
+        .i8, .f8 => 1,
         else => unreachable,
     };
 }
@@ -46,6 +47,7 @@ pub fn storedBytes(t: Type, values: u64) u64 {
         .f16, .bf16 => values * 2,
         .q8_0 => values / 32 * 34,
         .q6_k => values / 256 * 210,
+        .i8, .f8 => values,
     };
 }
 
@@ -247,8 +249,14 @@ pub const Device = struct {
         self.pool.each((p.columns + 15) / 16 * ((p.rows + Job.rows_each - 1) / Job.rows_each), &job);
     }
 
-    /// Attention on the card; see tiles.Attention.
+    /// Attention on the card; see tiles.Attention. Heads whose lanes are no
+    /// multiple of 128 can be had in f16 only.
     pub fn attend(self: *Device, args: Args, kind: Type) Error!void {
+        if (args.n[2] % 128 != 0) {
+            std.debug.assert(args.n[2] % 64 == 0 and kind == .f16);
+            const Narrow = tiles.AttentionOf(64);
+            return self.tile(self.card.?, .attend_half_64, Narrow.blocks(args), Narrow.sums(args), args);
+        }
         return self.tile(self.card.?, if (kind == .bf16) .attend_brain else .attend_half, tiles.Attention.blocks(args), tiles.Attention.sums(args), args);
     }
 

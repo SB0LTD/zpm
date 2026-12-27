@@ -24,7 +24,9 @@ pub const Args = extern struct {
 };
 
 /// How numbers lie in memory.
-pub const Type = enum(u32) { f32, f16, bf16, q8_0, q6_k };
+/// `i8` and `f8` (four bits of exponent, three of mantissa: E4M3) have scales
+/// beside them; see `unpack`.
+pub const Type = enum(u32) { f32, f16, bf16, q8_0, q6_k, i8, f8 };
 
 fn Ptr(comptime T: type) type {
     return if (card) [*]addrspace(.global) T else [*]T;
@@ -40,6 +42,14 @@ inline fn fromHalf(x: u16) f32 {
 }
 inline fn fromBrain(x: u16) f32 {
     return @bitCast(@as(u32, x) << 16);
+}
+/// Micikevicius et al., "FP8 Formats for Deep Learning", 2022: E4M3 counts its
+/// exponent from -7, has no infinity, and one pattern that is no number.
+inline fn fromSmall(x: u8) f32 {
+    const e: u32 = (x >> 3) & 15;
+    const m: u32 = x & 7;
+    const size: f32 = if (e == 0) @as(f32, @floatFromInt(m)) / 512 else if ((x & 0x7f) == 0x7f) @bitCast(@as(u32, 0x7fc00000)) else @bitCast(((e + 120) << 23) | (m << 20));
+    return if ((x & 0x80) != 0) -size else size;
 }
 /// To the nearest, ties to even.
 inline fn toBrain(x: f32) u16 {
@@ -72,7 +82,7 @@ inline fn silu(x: f32) f32 {
     return x / (1 + exp(-x));
 }
 
-/// One value of a stored matrix.
+/// One value of a stored matrix, without the scale beside it if it has one.
 pub inline fn value(kind: u32, data: u64, i: u32) f32 {
     if (kind == @intFromEnum(Type.q8_0)) {
         const b = at(u8, data + @as(u64, i / 32) * 34);
@@ -94,6 +104,8 @@ pub inline fn value(kind: u32, data: u64, i: u32) f32 {
         const d = @as(u16, b[208]) | @as(u16, b[209]) << 8;
         return fromHalf(d) * f32From(scale * q);
     }
+    if (kind == @intFromEnum(Type.i8)) return f32From(at(i8, data)[i]);
+    if (kind == @intFromEnum(Type.f8)) return fromSmall(at(u8, data)[i]);
     return load(kind, data, i);
 }
 inline fn f32From(x: i32) f32 {
@@ -102,9 +114,11 @@ inline fn f32From(x: i32) f32 {
 
 /// The kernels. An item is a value unless said otherwise.
 pub const list = struct {
-    /// Weights to numbers. p: from, to. n: kind, kind of `to`.
+    /// Weights to numbers. p: from, to, scales in f32 or 0. n: kind, kind of
+    /// `to`, values for each scale.
     pub fn unpack(i: u32, a: Args) void {
-        store(a.n[1], a.p[1], i, value(a.n[0], a.p[0], i));
+        const x = value(a.n[0], a.p[0], i);
+        store(a.n[1], a.p[1], i, if (a.p[2] == 0) x else x * at(f32, a.p[2])[i / a.n[2]]);
     }
 
     /// Per row: 1 / sqrt(mean of squares + f0). p: x, out.
@@ -283,14 +297,14 @@ pub const list = struct {
     /// n: width and height of x, channels, kind of x, first line of the
     ///    result, step (2: every second pixel, padded right and below only),
     ///    zoom (2: every pixel of x counts four times), width of the result,
-    ///    kind of out.
+    ///    kind of out, 1: padded on all sides whatever the step.
     pub fn around(i: u32, a: Args) void {
         const channels = a.n[2];
         const c = i % channels;
         const place = i / channels % 9;
         const pixel = i / channels / 9;
         const step = a.n[5];
-        const pad: u32 = if (step == 1) 1 else 0;
+        const pad: u32 = if (step == 1 or a.n[9] != 0) 1 else 0;
         const zoom: u32 = a.n[6];
         // One more than the place, so that it stays above zero.
         const y = (a.n[4] + pixel / a.n[7]) * step + place / 3 + 1 - pad;
@@ -318,20 +332,36 @@ pub const list = struct {
         store(a.n[3], a.p[1], i, load(a.n[2], a.p[0], (o * inputs + c) * places + place));
     }
 
-    /// out = value * factor + shift by channel. p: x, norm, out.
-    /// n: channels, kind of x, kind of out.
+    /// out = value * factor + shift by channel, then silu if wanted.
+    /// p: x, norm, out. n: channels, kind of x, kind of out, silu.
     pub fn normed(i: u32, a: Args) void {
         const norm = at(f32, a.p[1]);
         const c = i % a.n[0];
-        store(a.n[2], a.p[2], i, load(a.n[1], a.p[0], i) * norm[2 * c] + norm[2 * c + 1]);
+        const v = load(a.n[1], a.p[0], i) * norm[2 * c] + norm[2 * c + 1];
+        store(a.n[2], a.p[2], i, if (a.n[3] != 0) silu(v) else v);
     }
 
-    /// to = from + bias[channel] (+ other). p: from (f32), bias, other (0:
-    /// none), to. n: channels, kind of other, kind of to.
+    /// to = (from + bias[channel] (+ other * f1)) * f0; a factor of 0 is 1.
+    /// p: from (f32), bias, other (0: none), to. n: channels, kind of other,
+    /// kind of to, 1: nothing below 0.
     pub fn finish(i: u32, a: Args) void {
         var y = at(f32, a.p[0])[i] + at(f32, a.p[1])[i % a.n[0]];
-        if (a.p[2] != 0) y += load(a.n[1], a.p[2], i);
-        store(a.n[2], a.p[3], i, y);
+        if (a.p[2] != 0) y += load(a.n[1], a.p[2], i) * orOne(a.f[1]);
+        if (a.n[3] != 0) y = @max(y, 0);
+        store(a.n[2], a.p[3], i, y * orOne(a.f[0]));
+    }
+    inline fn orOne(x: f32) f32 {
+        return if (x == 0) 1 else x;
+    }
+
+    /// Two pictures of one size as one: the channels of the second behind
+    /// those of the first. p: first, second, out. n: channels of the first,
+    /// of the second, kind of all.
+    pub fn join(i: u32, a: Args) void {
+        const deep = a.n[0] + a.n[1];
+        const c = i % deep;
+        const pixel = i / deep;
+        store(a.n[2], a.p[2], i, if (c < a.n[0]) load(a.n[2], a.p[0], pixel * a.n[0] + c) else load(a.n[2], a.p[1], pixel * a.n[1] + c - a.n[0]));
     }
 
     /// Products of matrices whose sides do not fit tiles.sig, slowly:
@@ -377,6 +407,22 @@ pub const list = struct {
         // x / 2 * (1 + tanh z) = x / (1 + e^(-2z))
         const z = 0.7978845608028654 * (x + 0.044715 * x * x * x);
         var y = x / (1 + exp(-2 * z));
+        if (a.p[2] != 0) y *= at(f32, a.p[2])[i];
+        store(a.n[1], a.p[3], i, y);
+    }
+
+    /// The same with the exact gelu, x times the share of a normal
+    /// distribution below x. The error function by Abramowitz and Stegun,
+    /// "Handbook of Mathematical Functions", 7.1.26, to 1.5e-7.
+    /// p: x, bias (0: none), y (0: none), out. n: width, kind of out.
+    pub fn gelu_exact(i: u32, a: Args) void {
+        var x = at(f32, a.p[0])[i];
+        if (a.p[1] != 0) x += at(f32, a.p[1])[i % a.n[0]];
+        const z = @abs(x) * 0.7071067811865476;
+        const t = 1 / (1 + 0.3275911 * z);
+        // Half of what lies outside -z..z.
+        const tail = 0.5 * t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429)))) * exp(-z * z);
+        var y = x * (if (x < 0) tail else 1 - tail);
         if (a.p[2] != 0) y *= at(f32, a.p[2])[i];
         store(a.n[1], a.p[3], i, y);
     }
@@ -519,6 +565,8 @@ pub const Kernel = enum {
     around_time,
     add_spread,
     add_mean,
+    join,
+    gelu_exact,
 };
 
 fn Entry(comptime k: Kernel) type {
@@ -538,7 +586,7 @@ fn Entry(comptime k: Kernel) type {
 }
 
 /// The kernels of tiles.sig; the last parameter is not used.
-pub const Tile = enum { multiply_brain, multiply_half, attend_brain, attend_half, convolve_half };
+pub const Tile = enum { multiply_brain, multiply_half, attend_brain, attend_half, convolve_half, attend_half_64 };
 
 fn TileEntry(comptime k: Tile) type {
     return struct {
@@ -546,6 +594,7 @@ fn TileEntry(comptime k: Tile) type {
             .multiply_brain, .multiply_half => tiles.Product.words,
             .attend_brain, .attend_half => tiles.Attention.words,
             .convolve_half => tiles.Convolution.words,
+            .attend_half_64 => tiles.AttentionOf(64).words,
         };
         var shared: [words]u16 align(16) addrspace(.shared) = undefined;
         fn start(p0: u64, p1: u64, p2: u64, p3: u64, p4: u64, p5: u64, n0: u32, n1: u32, n2: u32, n3: u32, n4: u32, n5: u32, n6: u32, n7: u32, n8: u32, n9: u32, f0: f32, f1: f32, _: u32) callconv(.kernel) void {
@@ -560,8 +609,9 @@ fn TileEntry(comptime k: Tile) type {
             switch (k) {
                 .multiply_brain => tiles.product(true, tiles.Product, thread, group, a, &shared),
                 .multiply_half => tiles.product(false, tiles.Product, thread, group, a, &shared),
-                .attend_brain => tiles.attention(true, thread, group, a, &shared),
-                .attend_half => tiles.attention(false, thread, group, a, &shared),
+                .attend_brain => tiles.attention(true, tiles.Attention, thread, group, a, &shared),
+                .attend_half => tiles.attention(false, tiles.Attention, thread, group, a, &shared),
+                .attend_half_64 => tiles.attention(false, tiles.AttentionOf(64), thread, group, a, &shared),
                 .convolve_half => tiles.product(false, tiles.Convolution, thread, group, a, &shared),
             }
         }

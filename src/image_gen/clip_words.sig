@@ -125,12 +125,29 @@ pub const Words = struct {
         ids[0] = begin;
         var r: Result = .{ .count = 1, .cut = false };
         var at: usize = 0;
-        while (next(small, &at)) |piece| self.word(piece, ids, &r);
+        // One stays free for `end`.
+        while (next(small, &at)) |piece| self.word(piece, ids[0 .. max_tokens - 1], &r);
         ids[r.count] = end;
         r.count += 1;
         return r;
     }
-    fn word(self: *const Words, text: []const u8, ids: *[max_tokens]u32, r: *Result) void {
+    /// The bare tokens of a text of any length, as many as `out` holds. Null:
+    /// it is no text, or one word of it is longer than `max_text`.
+    pub fn bare(self: *const Words, text: []const u8, out: []u32) ?Result {
+        var r: Result = .{ .count = 0, .cut = false };
+        var each = std.mem.tokenizeAny(u8, text, " \t\r\n");
+        while (each.next()) |run| {
+            if (run.len > max_text or !std.unicode.utf8ValidateSlice(run)) return null;
+            var one: [3 * max_text]u8 = undefined;
+            var two: [9 * max_text]u8 = undefined;
+            const joined = one[0 .. unicode.normalize(run, .nfc, &one) orelse return null];
+            const small = two[0 .. unicode.mapCase(joined, .lower, &two) orelse return null];
+            var at: usize = 0;
+            while (next(small, &at)) |piece| self.word(piece, out, &r);
+        }
+        return r;
+    }
+    fn word(self: *const Words, text: []const u8, ids: []u32, r: *Result) void {
         var list: [9 * max_text]u32 = undefined;
         var n = text.len;
         for (text, list[0..n]) |b, *x| x.* = of_bytes.number[b];
@@ -150,8 +167,7 @@ pub const Words = struct {
             n = to;
         }
         for (list[0..n]) |x| {
-            // One stays free for `end`.
-            if (r.count == max_tokens - 1) {
+            if (r.count == ids.len) {
                 r.cut = true;
                 return;
             }

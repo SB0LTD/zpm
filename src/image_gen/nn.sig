@@ -23,10 +23,10 @@ pub const Added = struct {
     up: u64,
     down: u64,
 };
-/// Outputs at a time when something is added.
-const added_rows = 1280;
+/// Numbers at a time when something is added.
+const added_values = 1280 * 10240;
 /// Memory for that, beside the matrix itself.
-pub const added_room = 2 * added_rows * 10240 * 4 + 512;
+pub const added_room = 2 * added_values * 4 + 512;
 
 /// A matrix [outputs][inputs] of a file, kept on the device or sent there
 /// each time it is used.
@@ -39,17 +39,54 @@ pub const Matrix = struct {
     /// 0: not on the device.
     place: u64 = 0,
     added: []const Added = &.{},
+    /// Outputs of a larger matrix before those of this one, as `added` counts.
+    above: u64 = 0,
 
-    pub fn open(file: *const weights.Gguf, name: []const u8, outputs: u64, inputs: u64) Error!Matrix {
+    pub fn open(file: anytype, name: []const u8, outputs: u64, inputs: u64) Error!Matrix {
         return .{ .from = try file.tensor(name, &.{ outputs, inputs }), .outputs = outputs, .inputs = inputs };
     }
     /// The processor reads the file's own memory: nothing to keep.
     pub fn keep(self: *Matrix, d: *Device, place: u64) Error!void {
-        if (d.card != null) try d.put(place, self.from.bytes);
+        if (d.card != null) {
+            var at = place;
+            for (0..3) |i| if (self.part(i)) |t| {
+                try send(d, at, t);
+                at += t.stored();
+            };
+        }
         self.place = place;
     }
+    /// Its scales lie behind it.
+    fn send(d: *Device, to: u64, t: *const weights.Tensor) Error!void {
+        try d.put(to, t.bytes);
+        if (t.scales.len != 0) try d.put(to + std.mem.alignForward(u64, t.bytes.len, 256), t.scales);
+    }
+    /// The tensors it is made of.
+    fn part(self: *const Matrix, i: usize) ?*const weights.Tensor {
+        if (i == 0) return &self.from;
+        return if (self.rest) |*r| &r[i - 1] else null;
+    }
     pub fn bytes(self: *const Matrix) u64 {
-        return std.mem.alignForward(u64, self.from.bytes.len, 256);
+        var sum: u64 = 0;
+        for (0..3) |i| if (self.part(i)) |t| {
+            sum += t.stored();
+        };
+        return sum;
+    }
+    /// The most that is sent at a time when it does not stay on the device.
+    pub fn mostSent(self: *const Matrix) u64 {
+        return self.from.stored();
+    }
+    /// Looks for damage; see Tensor.check.
+    pub fn check(self: *const Matrix, pool: anytype, name: []const u8) Error!void {
+        for (0..3) |i| if (self.part(i)) |t| try t.check(pool, name);
+    }
+    /// The file's pages will be read, and will no longer be.
+    pub fn soon(self: *const Matrix) void {
+        for (0..3) |i| if (self.part(i)) |t| device.Pages.soon(t.bytes);
+    }
+    pub fn done(self: *const Matrix) void {
+        for (0..3) |i| if (self.part(i)) |t| device.Pages.done(t.bytes);
     }
     /// As numbers the products read; memory is taken for them.
     pub fn unpack(self: *const Matrix, d: *Device) Error!u64 {
@@ -60,8 +97,13 @@ pub const Matrix = struct {
     }
     pub fn unpackTo(self: *const Matrix, d: *Device, to: u64) Error!void {
         if (self.rest) |rest| {
-            const some = self.outputs / 3 * self.inputs * device.width(d.operand);
-            for ([_]weights.Tensor{ self.from, rest[0], rest[1] }, 0..) |t, i| try (Matrix{ .from = t, .outputs = self.outputs / 3, .inputs = self.inputs }).unpackTo(d, to + i * some);
+            const third = self.outputs / 3;
+            const some = third * self.inputs * device.width(d.operand);
+            var at = self.place;
+            for ([_]weights.Tensor{ self.from, rest[0], rest[1] }, 0..) |t, i| {
+                try (Matrix{ .from = t, .outputs = third, .inputs = self.inputs, .place = at, .added = self.added, .above = i * third }).unpackTo(d, to + i * some);
+                if (at != 0) at += t.stored();
+            }
             return;
         }
         const values = self.outputs * self.inputs;
@@ -71,29 +113,34 @@ pub const Matrix = struct {
         defer d.used = mark;
         var raw = if (d.card == null) @intFromPtr(self.from.bytes.ptr) else self.place;
         if (raw == 0) {
-            raw = try d.take(self.from.bytes.len);
-            try d.put(raw, self.from.bytes);
+            raw = try d.take(self.from.stored());
+            try send(d, raw, &self.from);
         }
-        if (self.added.len != 0) return self.unpackAdded(d, raw, to);
-        try d.run(.unpack, values, .{ .p = .{ raw, to, 0, 0, 0, 0 }, .n = .{ number(self.from.kind), number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
+        const scales = if (self.from.scales.len == 0) 0 else if (d.card == null) @intFromPtr(self.from.scales.ptr) else raw + std.mem.alignForward(u64, self.from.bytes.len, 256);
+        if (self.added.len != 0) return self.unpackAdded(d, raw, scales, to);
+        try d.run(.unpack, values, .{ .p = .{ raw, to, scales, 0, 0, 0 }, .n = .{ number(self.from.kind), number(d.operand), @intCast(self.from.line), 0, 0, 0, 0, 0, 0, 0 } });
     }
     /// The sums are worked out in f32 and rounded once.
-    fn unpackAdded(self: *const Matrix, d: *Device, raw: u64, to: u64) Error!void {
+    fn unpackAdded(self: *const Matrix, d: *Device, raw: u64, scales: u64, to: u64) Error!void {
         const line = self.inputs;
+        // Stored blocks are of 32 or 256 numbers, lines of a multiple of them.
+        const added_rows: u64 = @max(1, @min(1280, added_values / line));
         const sum = try d.take(added_rows * line * 4);
         const more = try d.take(added_rows * line * 4);
         var row: u64 = 0;
         while (row < self.outputs) : (row += added_rows) {
             const end = @min(row + added_rows, self.outputs);
             const n = (end - row) * line;
-            try d.run(.unpack, n, .{ .p = .{ raw + device.storedBytes(self.from.kind, row * line), sum, 0, 0, 0, 0 }, .n = .{ number(self.from.kind), number(.f32), 0, 0, 0, 0, 0, 0, 0, 0 } });
+            // A scale is for a row, or for the whole matrix.
+            const scale = if (scales == 0) 0 else scales + row * line / self.from.line * 4;
+            try d.run(.unpack, n, .{ .p = .{ raw + device.storedBytes(self.from.kind, row * line), sum, scale, 0, 0, 0 }, .n = .{ number(self.from.kind), number(.f32), @intCast(self.from.line), 0, 0, 0, 0, 0, 0, 0 } });
             for (self.added) |a| {
-                const from = @max(row, a.first);
-                const until = @min(end, a.first + a.outputs);
+                const from = @max(self.above + row, a.first);
+                const until = @min(self.above + end, a.first + a.outputs);
                 if (from >= until) continue;
                 const rows = until - from;
                 try d.multiply(.{ .rows = rows, .inner = a.line, .columns = line, .x = a.up + (from - a.first) * a.line * device.width(d.operand), .w = a.down, .out = more });
-                try d.run(.add, rows * line, .{ .p = .{ sum + (from - row) * line * 4, more, 0, 0, 0, 0 } });
+                try d.run(.add, rows * line, .{ .p = .{ sum + (from - self.above - row) * line * 4, more, 0, 0, 0, 0 } });
             }
             try d.run(.convert, n, .{ .p = .{ sum, to + row * line * device.width(d.operand), 0, 0, 0, 0 }, .n = .{ number(.f32), number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
         }
@@ -117,6 +164,49 @@ pub fn vector(d: *Device, t: weights.Tensor) Error!u64 {
         t.read(at, part);
         try d.put(to + at * 4, std.mem.sliceAsBytes(part));
     }
+    return to;
+}
+
+/// Factor and shift for each channel of a picture x[high][wide][deep], from
+/// the numbers of its group of 32: two f32 each, for kernels.around and
+/// normed. What stands at `x` is `by` times the picture.
+pub fn groupNorm(d: *Device, x: u64, size: [3]u64, kind: Type, by: f32, epsilon: f64, gain: weights.Tensor, offset: weights.Tensor) Error!u64 {
+    const groups = 32;
+    const most = 2560;
+    const part_lines = 256;
+    const high, const wide, const deep_ = size;
+    const deep: usize = @intCast(deep_);
+    std.debug.assert(deep <= most and deep % groups == 0);
+    const to = try d.take(deep * 8);
+    const mark = d.used;
+    defer d.used = mark;
+    var sums: [groups][2]f64 = @splat(.{ 0, 0 });
+    var lines: [part_lines][groups][2]f32 = undefined;
+    const out = try d.take(@sizeOf(@TypeOf(lines)));
+    var line: u64 = 0;
+    while (line < high) : (line += part_lines) {
+        const some: usize = @intCast(@min(@as(u64, part_lines), high - line));
+        try d.run(.group_sums, some * groups, .{ .p = .{ x, out, 0, 0, 0, 0 }, .n = .{ @intCast(wide), @intCast(deep), groups, number(kind), @intCast(line), 0, 0, 0, 0, 0 } });
+        try d.get(std.mem.sliceAsBytes(lines[0..some]), out);
+        for (lines[0..some]) |*l| for (&sums, l) |*s, v| {
+            s[0] += v[0];
+            s[1] += v[1];
+        };
+    }
+    var g: [most]f32 = undefined;
+    var o: [most]f32 = undefined;
+    var both: [most][2]f32 = undefined;
+    gain.read(0, g[0..deep]);
+    offset.read(0, o[0..deep]);
+    const each = deep / groups;
+    const n: f64 = @floatFromInt(high * wide * each);
+    for (0..deep) |c| {
+        const s = sums[c / each];
+        const mean = s[0] / n;
+        const factor = @as(f64, g[c]) / @sqrt(@max(0, s[1] / n - mean * mean) + epsilon * @as(f64, by) * by);
+        both[c] = .{ @floatCast(factor), @floatCast(@as(f64, o[c]) - mean * factor) };
+    }
+    try d.put(to, std.mem.sliceAsBytes(both[0..deep]));
     return to;
 }
 

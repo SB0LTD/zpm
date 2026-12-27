@@ -1,24 +1,31 @@
 //! Compares each part of the picture engine with numbers of the reference
 //! implementation, in files that a script outside this repository made.
 //!
-//!   image_check MODEL_FOLDER REFERENCE_FOLDER [--card|--half] [part ...]
+//!   image_check MODEL_FOLDER REFERENCE_FOLDER [--card|--half] [--file NAME] [part ...]
 //!
 //! Without --card the processor does all the work, with exact products; with
-//! --half it rounds what they read as the card does.
+//! --half it rounds what they read as the card does. --file: another file of
+//! the picture model, in the model's folder.
+//!
+//! `builds` wants no model, only what tools/builds_ref.py made: small matrices
+//! of 8 bits a weight as other programs store them, and Z-Image's names in
+//! large files without numbers.
 //!
 //! Two parts want another model folder and are not among `all`:
 //!   image_check BIREFNET_FOLDER REFERENCE_FOLDER cutout
 //!   image_check CLIPSEG_FOLDER REFERENCE_FOLDER mask
+//! And those of check_sdxl.sig, whose names begin with sdxl.
 //! Prints a line for each part, and PASS or FAIL at the end.
 const std = @import("std");
 const process = @import("sig_process");
 const gen = @import("image_gen");
 const Pool = @import("task_pool").Pool;
+const sdxl = @import("check_sdxl.sig");
 
 const System = gen.System;
-var io: std.Io = undefined;
-var pool: Pool = .{};
-var card: gen.device.Card = .{};
+pub var io: std.Io = undefined;
+pub var pool: Pool = .{};
+pub var card: gen.device.Card = .{};
 var encoder: gen.text.Encoder = undefined;
 var transformer: gen.transformer.Transformer = undefined;
 var vae: gen.vae.Vae = undefined;
@@ -27,18 +34,48 @@ var beside_now: [gen.control.layers]gen.transformer.Turned = undefined;
 var now: gen.transformer.Transformer.Time = undefined;
 var line: gen.pipeline.Pipeline = undefined;
 var argv: [32768]u8 = undefined;
-var a_buf: [16 << 20]f32 = undefined;
-var b_buf: [16 << 20]f32 = undefined;
+pub var a_buf: [16 << 20]f32 = undefined;
+pub var b_buf: [16 << 20]f32 = undefined;
 var path_buf: [2048]u8 = undefined;
 var folder_bufs: [2][1024]u8 = undefined;
 var half = false;
 /// Stages that were compared: none is no pass.
 var compared: u32 = 0;
-var failed = false;
+pub var failed = false;
+var file_buf: [512]u8 = undefined;
+/// Another file of the picture model; "": the usual one.
+pub var other_file: []const u8 = "";
 
-const Part = enum { tokens, text, time, blocks, step, control, decode, encode, walk, speed, all, cutout, mask };
+pub const Part = enum {
+    tokens,
+    text,
+    time,
+    blocks,
+    step,
+    control,
+    decode,
+    encode,
+    walk,
+    speed,
+    all,
+    cutout,
+    mask,
+    builds,
+    sdxl_walk,
+    sdxl_text,
+    sdxl_unet,
+    sdxl_lora,
+    sdxl_vae,
+    sdxl_run,
+    sdxl_int8,
+    sdxl_edges,
 
-fn reference(folder: []const u8, name: []const u8, out: []f32) ![]f32 {
+    fn ofSdxl(p: Part) bool {
+        return @intFromEnum(p) >= @intFromEnum(Part.sdxl_walk);
+    }
+};
+
+pub fn reference(folder: []const u8, name: []const u8, out: []f32) ![]f32 {
     const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.f32", .{ folder, name });
     const bytes = std.Io.Dir.cwd().readFile(io, path, std.mem.sliceAsBytes(out)) catch |err| {
         std.debug.print("the reference {s}: {t}\n", .{ path, err });
@@ -48,7 +85,7 @@ fn reference(folder: []const u8, name: []const u8, out: []f32) ![]f32 {
 }
 
 /// The length of the difference as a part of the length of the reference.
-fn compare(name: []const u8, got: []const f32, want: []const f32, limit: f64) void {
+pub fn compare(name: []const u8, got: []const f32, want: []const f32, limit: f64) void {
     if (got.len != want.len) {
         std.debug.print("{s}: {d} numbers, {d} expected\n", .{ name, got.len, want.len });
         failed = true;
@@ -84,6 +121,11 @@ pub fn main(init: std.process.Init) !u8 {
             on_card = true;
         } else if (std.mem.eql(u8, arg, "--half")) {
             half = true;
+        } else if (std.mem.eql(u8, arg, "--file")) {
+            const name = (try arguments.next()) orelse return error.MissingFile;
+            if (name.len > file_buf.len) return error.PathTooLong;
+            @memcpy(file_buf[0..name.len], name);
+            other_file = file_buf[0..name.len];
         } else if (folder_count < 2) {
             if (arg.len > folder_bufs[0].len) return error.PathTooLong;
             @memcpy(folder_bufs[folder_count][0..arg.len], arg);
@@ -103,7 +145,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer pool.stop();
     for (parts[0..part_count]) |part| {
         if (part == .all) {
-            for (std.enums.values(Part)) |p| if (p != .all and p != .speed and p != .cutout and p != .mask) try check(p, on_card, folders[0], folders[1]);
+            for (std.enums.values(Part)) |p| if (p != .all and p != .speed and p != .cutout and p != .mask and p != .builds and !p.ofSdxl()) try check(p, on_card, folders[0], folders[1]);
         } else try check(part, on_card, folders[0], folders[1]);
     }
     for (parts[0..part_count]) |part| if (part != .speed and part != .tokens and compared == 0) {
@@ -295,13 +337,96 @@ fn looking(part: Part, models: []const u8, refs: []const u8) !void {
     std.debug.print("  {t}: {d} ms with the comparing, {d} MB\n", .{ part, (gen.device.now() - from) / 1_000_000, w.peak >> 20 });
 }
 
+/// Matrices of 8 bits a weight, against numpy.
+fn builds(on_card: bool, refs: []const u8) !void {
+    const Matrix = gen.nn.Matrix;
+    const outputs = 96;
+    const inputs = 64;
+    var opened = try gen.mapFile(io, try std.fmt.bufPrint(&path_buf, "{s}/builds_small.safetensors", .{refs}));
+    defer opened.destroy(io);
+    try net.open(opened.memory);
+    const memory = if (on_card) null else try System.take(1500 << 20);
+    defer if (memory) |m| System.give(m);
+    if (on_card) try card.open();
+    defer if (on_card) card.close();
+    var d = if (on_card) try gen.device.Device.onCard(&pool, &card, 256 << 20) else gen.device.Device.onProcessor(&pool, memory.?);
+    defer d.close();
+    if (half) d.operand = .bf16;
+    // Rounded to bf16 a number is off by a 512th at most.
+    const limit: f64 = if (on_card or half) 3e-3 else 1e-6;
+    const kind = gen.device.width(d.operand);
+    const Do = struct {
+        fn compareAll(on: *gen.device.Device, m: *Matrix, from: []const u8, name: []const u8, most: f64) !void {
+            const n: usize = @intCast(m.outputs * m.inputs);
+            // From the file each time, and as it lies on the device.
+            for ([_]bool{ false, true }) |stays| {
+                const mark = on.used;
+                defer on.used = mark;
+                m.place = 0;
+                if (stays) try m.keep(on, try on.take(m.bytes()));
+                const w = try m.unpack(on);
+                const out = try on.take(n * 4);
+                try on.run(.convert, n, .{ .p = .{ w, out, 0, 0, 0, 0 }, .n = .{ gen.nn.number(on.operand), gen.nn.number(.f32), 0, 0, 0, 0, 0, 0, 0, 0 } });
+                try on.get(std.mem.sliceAsBytes(a_buf[0..n]), out);
+                compare(name, a_buf[0..n], try reference(from, name, &b_buf), most);
+            }
+            m.place = 0;
+        }
+    };
+    for ([_][]const u8{ "rows", "one", "none", "scalar" }) |stem| {
+        var name: gen.weights.Name = .{};
+        var m: Matrix = .{ .from = try net.any(try name.of("{s}.weight", .{stem}), &.{ outputs, inputs }), .outputs = outputs, .inputs = inputs };
+        try m.check(&pool, stem);
+        try Do.compareAll(&d, &m, refs, try name.of("builds_{s}", .{stem}), limit);
+        // As the processor reads it for the time's part.
+        for (a_buf[0..outputs], 0..) |*y, o| y.* = m.from.dot(o * inputs, &@as([inputs]f32, @splat(1)));
+        compare("sums of its rows", a_buf[0..outputs], try reference(refs, try name.of("builds_{s}_sums", .{stem}), &b_buf), 1e-5);
+    }
+    for ([_][]const u8{ "turned", "e5", "bare" }) |stem| {
+        var name: gen.weights.Name = .{};
+        if (net.any(try name.of("{s}.weight", .{stem}), &.{ outputs, inputs })) |_| {
+            failed = true;
+            std.debug.print("{s} was not refused: WRONG\n", .{stem});
+        } else |_| std.debug.print("{s} is refused: {s}\n", .{ stem, if (gen.weights.reason.len != 0) gen.weights.reason else gen.weights.misfit });
+    }
+    {
+        const third = [_]u64{ outputs, inputs };
+        var m: Matrix = .{ .from = try net.any("q.weight", &third), .rest = .{ try net.any("k.weight", &third), try net.any("v.weight", &third) }, .outputs = 3 * outputs, .inputs = inputs };
+        try Do.compareAll(&d, &m, refs, "builds_split", limit);
+        // A change that begins within the queries and ends within the values.
+        const first = 40;
+        const some = 200;
+        const line_ = 16;
+        const both = a_buf[0 .. (some + inputs) * line_];
+        _ = try reference(refs, "builds_change", both);
+        const raw = try d.take(both.len * 4);
+        const change = try d.take(both.len * kind);
+        try d.put(raw, std.mem.sliceAsBytes(both));
+        try d.run(.convert, both.len, .{ .p = .{ raw, change, 0, 0, 0, 0 }, .n = .{ gen.nn.number(.f32), gen.nn.number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
+        const changes = [_]gen.nn.Added{.{ .block = 0, .matrix = 0, .first = first, .outputs = some, .line = line_, .up = change, .down = change + some * line_ * kind }};
+        m.added = &changes;
+        try Do.compareAll(&d, &m, refs, "builds_split_changed", if (on_card or half) 1e-2 else 1e-6);
+    }
+    if (on_card) return;
+    // Whether all of Z-Image is found under other programs' names.
+    for ([_][]const u8{ "builds_names_diffusers", "builds_names_own", "builds_names_before" }) |stem| {
+        var map = try gen.mapFile(io, try std.fmt.bufPrint(&path_buf, "{s}/{s}.safetensors", .{ refs, stem }));
+        defer map.destroy(io);
+        transformer = .{};
+        d.used = 0;
+        try transformer.open(map.memory);
+        try transformer.place(&d);
+        std.debug.print("{s}: all there, {t} names, {t}, {d} MB of matrices\n", .{ stem, transformer.file.names, transformer.blocks[gen.transformer.blocks - 1].qkv.from.kind, transformer.matrixBytes() >> 20 });
+    }
+}
+
 fn check(part: Part, on_card: bool, models: []const u8, refs: []const u8) !void {
-    (if (part == .walk) walk(refs) else if (part == .cutout or part == .mask) looking(part, models, refs) else checkPart(part, on_card, models, refs)) catch |err| {
-        const file = switch (part) {
+    (if (part.ofSdxl()) sdxl.check(part, on_card, models, refs) else if (part == .walk) walk(refs) else if (part == .builds) builds(on_card, refs) else if (part == .cutout or part == .mask) looking(part, models, refs) else checkPart(part, on_card, models, refs)) catch |err| {
+        const file = if (part.ofSdxl()) gen.weights.file_name else switch (part) {
             .tokens, .text => "text_encoder.gguf",
             .decode, .encode => "vae.safetensors",
             .cutout, .mask => "model.safetensors",
-            else => "transformer.gguf",
+            else => if (other_file.len != 0) other_file else "transformer.gguf",
         };
         std.debug.print("{t}: {t}", .{ part, err });
         if (err == error.WrongModel) std.debug.print(" in {s}/{s}: {s}", .{ models, file, gen.weights.misfit });
@@ -318,7 +443,7 @@ fn checkPart(part: Part, on_card: bool, models: []const u8, refs: []const u8) !v
     const file = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ models, switch (part) {
         .tokens, .text => "text_encoder.gguf",
         .decode, .encode => "vae.safetensors",
-        else => "transformer.gguf",
+        else => if (other_file.len != 0) other_file else "transformer.gguf",
     } });
     opened = try gen.mapFile(io, file);
     defer opened.destroy(io);
@@ -480,6 +605,6 @@ fn checkPart(part: Part, on_card: bool, models: []const u8, refs: []const u8) !v
             try vae.encode(&d, pixels, high, wide, out);
             compare("encode", out, want, if (loose) 2e-2 else 1e-4);
         },
-        .walk, .all, .cutout, .mask => unreachable,
+        .walk, .all, .cutout, .mask, .sdxl_walk, .sdxl_text, .sdxl_unet, .sdxl_lora, .sdxl_vae, .sdxl_run, .sdxl_int8, .sdxl_edges, .builds => unreachable,
     }
 }

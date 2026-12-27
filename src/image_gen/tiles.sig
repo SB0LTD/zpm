@@ -153,10 +153,12 @@ pub const Convolution = struct {
     pub const words = Product.words;
 
     /// `side`: 3 or 1 places. step 2: every second pixel, padded right and
-    /// below only. zoom 2: every pixel counts four times.
+    /// below only; see `even`. zoom 2: every pixel counts four times.
     pub fn shape(side: u32, pictures: u32, step: u32, zoom: u32) u32 {
         return side | pictures << 8 | step << 16 | zoom << 24;
     }
+    /// Added to a shape: padded on all sides whatever the step.
+    pub const even: u32 = 1 << 23;
     /// The product it stands for.
     pub inline fn view(a: Args) Args {
         const side = a.n[4] & 255;
@@ -168,10 +170,10 @@ pub const Convolution = struct {
         const v = view(a);
         const from = Product.first(group, v);
         const side = a.n[4] & 255;
-        const step = a.n[4] >> 16 & 255;
+        const step = a.n[4] >> 16 & 127;
         const zoom = a.n[4] >> 24;
         const shift: u5 = @intCast(zoom - 1);
-        const pad: u32 = if (step == 1) side / 2 else 0;
+        const pad: u32 = if (step == 1 or a.n[4] & even != 0) side / 2 else 0;
         // The same for all pieces of a thread: their numbers differ by 128.
         const lane = k + t % 8 * 8;
         const at = @min(lane, v.n[0] - 8);
@@ -216,176 +218,183 @@ pub const Convolution = struct {
 /// writing down who looks at whom.
 /// p: q, k, v: [head][token][lanes] in a half kind; out: f32
 /// [query][heads * lanes].
-/// n: queries, keys, lanes (a multiple of 128), heads, query heads that share
+/// n: queries, keys, lanes (a multiple of `part`), heads, query heads that share
 ///    a head of keys, length of an out row, 1 if a query sees only keys up to
 ///    its own place. f0: factor of the scores.
-/// A block makes 128 lanes for 64 queries of one head.
-pub const Attention = struct {
-    pub const queries = 64;
-    pub const keys = 32;
-    pub const part = 128;
-    pub const pitch = part + 8;
-    /// Values lie as the second product takes them: [two keys][lane][key], so
-    /// that they are written sixteen bytes at a time. (Written one by one as
-    /// [lane][key], sixteen threads of a warp met in one bank of the memory.)
-    pub const v_pitch = 2 * part + 16;
-    pub const words = (queries + keys) * pitch + keys / 2 * v_pitch;
-    const k_start = queries * pitch;
-    const v_start = k_start + keys * pitch;
+/// A block makes `part` lanes, 128 or 64, for 64 queries of one head.
+pub const Attention = AttentionOf(128);
+pub fn AttentionOf(comptime lanes_each: u32) type {
+    return struct {
+        pub const queries = 64;
+        pub const keys = 32;
+        pub const part = lanes_each;
+        /// Pieces of eight numbers in a row, and columns of eight that a warp makes.
+        const across = part / 8;
+        pub const pitch = part + 8;
+        /// Values lie as the second product takes them: [two keys][lane][key], so
+        /// that they are written sixteen bytes at a time. (Written one by one as
+        /// [lane][key], sixteen threads of a warp met in one bank of the memory.)
+        pub const v_pitch = 2 * part + 16;
+        pub const words = (queries + keys) * pitch + keys / 2 * v_pitch;
+        const k_start = queries * pitch;
+        const v_start = k_start + keys * pitch;
 
-    pub const Scores = [4][4]f32;
-    pub const State = struct {
-        out: [16][4]f32 = @splat(@splat(0)),
-        /// For the two queries a thread knows of.
-        most: [2]f32 = .{ -3.0e38, -3.0e38 },
-        sum: [2]f32 = .{ 0, 0 },
-    };
+        pub const Scores = [4][4]f32;
+        pub const State = struct {
+            out: [across][4]f32 = @splat(@splat(0)),
+            /// For the two queries a thread knows of.
+            most: [2]f32 = .{ -3.0e38, -3.0e38 },
+            sum: [2]f32 = .{ 0, 0 },
+        };
 
-    pub fn blocks(a: Args) u32 {
-        return a.n[3] * (a.n[2] / part) * ((a.n[0] + queries - 1) / queries);
-    }
-    /// How many products of two numbers are added up.
-    pub fn sums(a: Args) u64 {
-        return 2 * @as(u64, a.n[0]) * a.n[1] * a.n[2] * a.n[3];
-    }
-    const Where = struct { head: u32, part: u32, query: u32 };
-    inline fn where(group: u32, a: Args) Where {
-        const tiles = (a.n[0] + queries - 1) / queries;
-        const parts = a.n[2] / part;
-        return .{ .query = group % tiles * queries, .part = group / tiles % parts, .head = group / tiles / parts };
-    }
+        pub fn blocks(a: Args) u32 {
+            return a.n[3] * (a.n[2] / part) * ((a.n[0] + queries - 1) / queries);
+        }
+        /// How many products of two numbers are added up.
+        pub fn sums(a: Args) u64 {
+            return 2 * @as(u64, a.n[0]) * a.n[1] * a.n[2] * a.n[3];
+        }
+        const Where = struct { head: u32, part: u32, query: u32 };
+        inline fn where(group: u32, a: Args) Where {
+            const tiles = (a.n[0] + queries - 1) / queries;
+            const parts = a.n[2] / part;
+            return .{ .query = group % tiles * queries, .part = group / tiles % parts, .head = group / tiles / parts };
+        }
 
-    /// Queries: lanes from `lane` on.
-    pub inline fn bringQueries(t: u32, group: u32, a: Args, lane: u32, s: Shared) void {
-        const w = where(group, a);
-        const from = a.p[0] + 2 * (@as(u64, w.head) * a.n[0] * a.n[2] + lane);
-        var q: [8]Eight = undefined;
-        inline for (0..8) |i| {
-            const piece = t + @as(u32, i) * threads;
-            q[i] = eight(from + 2 * (@as(u64, @min(w.query + piece / 16, a.n[0] - 1)) * a.n[2] + piece % 16 * 8));
+        /// Queries: lanes from `lane` on.
+        pub inline fn bringQueries(t: u32, group: u32, a: Args, lane: u32, s: Shared) void {
+            const w = where(group, a);
+            const from = a.p[0] + 2 * (@as(u64, w.head) * a.n[0] * a.n[2] + lane);
+            const each = queries * across / threads;
+            var q: [each]Eight = undefined;
+            inline for (0..each) |i| {
+                const piece = t + @as(u32, i) * threads;
+                q[i] = eight(from + 2 * (@as(u64, @min(w.query + piece / across, a.n[0] - 1)) * a.n[2] + piece % across * 8));
+            }
+            inline for (0..each) |i| {
+                const piece = t + @as(u32, i) * threads;
+                const row = piece / across;
+                putEight(s, row * pitch + piece % across * 8, only(w.query + row < a.n[0], q[i]));
+            }
         }
-        inline for (0..8) |i| {
-            const piece = t + @as(u32, i) * threads;
-            const row = piece / 16;
-            putEight(s, row * pitch + piece % 16 * 8, only(w.query + row < a.n[0], q[i]));
-        }
-    }
-    /// Keys, lanes from `lane` on; with `values` the values, too.
-    pub inline fn bringKeys(t: u32, group: u32, a: Args, key: u32, lane: u32, values: bool, s: Shared) void {
-        const w = where(group, a);
-        const start = @as(u64, w.head / a.n[4]) * a.n[1] * a.n[2];
-        var k: [4]Eight = undefined;
-        var v: [4]Eight = undefined;
-        inline for (0..4) |i| {
-            const piece = t + @as(u32, i) * threads;
-            const from = start + @as(u64, @min(key + piece / 16, a.n[1] - 1)) * a.n[2] + piece % 16 * 8;
-            k[i] = eight(a.p[1] + 2 * (from + lane));
-            // Two keys that follow each other: v[0] and v[1], v[2] and v[3].
-            const own = key + valueRow(t, i);
-            v[i] = eight(a.p[2] + 2 * (start + @as(u64, @min(own, a.n[1] - 1)) * a.n[2] + w.part * part + t % 16 * 8));
-        }
-        inline for (0..4) |i| {
-            const piece = t + @as(u32, i) * threads;
-            const row = piece / 16;
-            const inside = key + row < a.n[1];
-            putEight(s, k_start + row * pitch + piece % 16 * 8, only(inside, k[i]));
-        }
-        if (values) inline for (0..2) |i| {
-            const row = valueRow(t, 2 * i);
-            const x = only(key + row < a.n[1], v[2 * i]);
-            const y = only(key + row + 1 < a.n[1], v[2 * i + 1]);
-            inline for (0..2) |h| {
-                var both: Eight = undefined;
-                inline for (0..2) |j| {
-                    both[2 * j] = (x[2 * h + j] & 0xffff) | (y[2 * h + j] << 16);
-                    both[2 * j + 1] = (x[2 * h + j] >> 16) | (y[2 * h + j] & 0xffff0000);
+        /// Keys, lanes from `lane` on; with `values` the values, too.
+        pub inline fn bringKeys(t: u32, group: u32, a: Args, key: u32, lane: u32, values: bool, s: Shared) void {
+            const w = where(group, a);
+            const start = @as(u64, w.head / a.n[4]) * a.n[1] * a.n[2];
+            const each = keys * across / threads;
+            var k: [each]Eight = undefined;
+            var v: [each]Eight = undefined;
+            inline for (0..each) |i| {
+                const piece = t + @as(u32, i) * threads;
+                const from = start + @as(u64, @min(key + piece / across, a.n[1] - 1)) * a.n[2] + piece % across * 8;
+                k[i] = eight(a.p[1] + 2 * (from + lane));
+                // Two keys that follow each other: v[0] and v[1], v[2] and v[3].
+                const own = key + valueRow(t, i);
+                v[i] = eight(a.p[2] + 2 * (start + @as(u64, @min(own, a.n[1] - 1)) * a.n[2] + w.part * part + t % across * 8));
+            }
+            inline for (0..each) |i| {
+                const piece = t + @as(u32, i) * threads;
+                const row = piece / across;
+                const inside = key + row < a.n[1];
+                putEight(s, k_start + row * pitch + piece % across * 8, only(inside, k[i]));
+            }
+            if (values) inline for (0..each / 2) |i| {
+                const row = valueRow(t, 2 * i);
+                const x = only(key + row < a.n[1], v[2 * i]);
+                const y = only(key + row + 1 < a.n[1], v[2 * i + 1]);
+                inline for (0..2) |h| {
+                    var both: Eight = undefined;
+                    inline for (0..2) |j| {
+                        both[2 * j] = (x[2 * h + j] & 0xffff) | (y[2 * h + j] << 16);
+                        both[2 * j + 1] = (x[2 * h + j] >> 16) | (y[2 * h + j] & 0xffff0000);
+                    }
+                    putEight(s, v_start + row / 2 * v_pitch + t % across * 16 + @as(u32, h) * 8, both);
                 }
-                putEight(s, v_start + row / 2 * v_pitch + t % 16 * 16 + @as(u32, h) * 8, both);
+            };
+        }
+        /// Which of the piece's keys the i-th values of a thread belong to.
+        inline fn valueRow(t: u32, comptime i: u32) u32 {
+            return (t / across + i / 2 * (threads / across)) * 2 + i % 2;
+        }
+        pub inline fn query(t: u32, lane: u32, s: Shared) [4]u32 {
+            var r: [4]u32 = undefined;
+            inline for (0..4) |i| {
+                const h = Hold.a(t % 32, i);
+                r[i] = pair(s, (t / 32 * 16 + h[0]) * pitch + lane + h[1]);
             }
-        };
-    }
-    /// Which of the piece's keys the i-th values of a thread belong to.
-    inline fn valueRow(t: u32, comptime i: u32) u32 {
-        return (t / 16 + i / 2 * 8) * 2 + i % 2;
-    }
-    pub inline fn query(t: u32, lane: u32, s: Shared) [4]u32 {
-        var r: [4]u32 = undefined;
-        inline for (0..4) |i| {
-            const h = Hold.a(t % 32, i);
-            r[i] = pair(s, (t / 32 * 16 + h[0]) * pitch + lane + h[1]);
+            return r;
         }
-        return r;
-    }
-    pub inline fn keyOf(t: u32, comptime n: u32, lane: u32, s: Shared) [2]u32 {
-        var r: [2]u32 = undefined;
-        inline for (0..2) |i| {
-            const h = Hold.b(t % 32, i);
-            r[i] = pair(s, k_start + (@as(u32, n) * 8 + h[1]) * pitch + lane + h[0]);
+        pub inline fn keyOf(t: u32, comptime n: u32, lane: u32, s: Shared) [2]u32 {
+            var r: [2]u32 = undefined;
+            inline for (0..2) |i| {
+                const h = Hold.b(t % 32, i);
+                r[i] = pair(s, k_start + (@as(u32, n) * 8 + h[1]) * pitch + lane + h[0]);
+            }
+            return r;
         }
-        return r;
-    }
-    pub inline fn valueOf(t: u32, comptime n: u32, comptime half: u32, s: Shared) [2]u32 {
-        var r: [2]u32 = undefined;
-        inline for (0..2) |i| {
-            const h = Hold.b(t % 32, i);
-            r[i] = pair(s, v_start + (@as(u32, half) * 8 + h[0] / 2) * v_pitch + (@as(u32, n) * 8 + h[1]) * 2);
+        pub inline fn valueOf(t: u32, comptime n: u32, comptime half: u32, s: Shared) [2]u32 {
+            var r: [2]u32 = undefined;
+            inline for (0..2) |i| {
+                const h = Hold.b(t % 32, i);
+                r[i] = pair(s, v_start + (@as(u32, half) * 8 + h[0] / 2) * v_pitch + (@as(u32, n) * 8 + h[1]) * 2);
+            }
+            return r;
         }
-        return r;
-    }
-    /// The largest score this thread has for its two queries.
-    pub inline fn peak(t: u32, group: u32, a: Args, key: u32, c: *Scores) [2]f32 {
-        const w = where(group, a);
-        var m: [2]f32 = .{ -3.0e38, -3.0e38 };
-        inline for (0..4) |n| inline for (0..4) |i| {
-            const h = Hold.c(t % 32, i);
-            const column = key + @as(u32, n) * 8 + h[1];
-            const seen = column < a.n[1] and (a.n[6] == 0 or column <= w.query + t / 32 * 16 + h[0]);
-            c[n][i] = if (seen) c[n][i] * a.f[0] else -3.0e38;
-            m[i >> 1] = @max(m[i >> 1], c[n][i]);
-        };
-        return m;
-    }
-    /// Scores to shares, as the first matrix of the second product: the
-    /// numbers a thread holds of two results are those it needs of one input.
-    /// `m`: the largest score of its queries in this piece.
-    pub inline fn shares(st: *State, m: [2]f32, c: *const Scores, comptime brain: bool) [2][4]u32 {
-        var scale: [2]f32 = undefined;
-        inline for (0..2) |q| {
-            const most = @max(st.most[q], m[q]);
-            scale[q] = kernels.exp(st.most[q] - most);
-            st.most[q] = most;
-            st.sum[q] *= scale[q];
+        /// The largest score this thread has for its two queries.
+        pub inline fn peak(t: u32, group: u32, a: Args, key: u32, c: *Scores) [2]f32 {
+            const w = where(group, a);
+            var m: [2]f32 = .{ -3.0e38, -3.0e38 };
+            inline for (0..4) |n| inline for (0..4) |i| {
+                const h = Hold.c(t % 32, i);
+                const column = key + @as(u32, n) * 8 + h[1];
+                const seen = column < a.n[1] and (a.n[6] == 0 or column <= w.query + t / 32 * 16 + h[0]);
+                c[n][i] = if (seen) c[n][i] * a.f[0] else -3.0e38;
+                m[i >> 1] = @max(m[i >> 1], c[n][i]);
+            };
+            return m;
         }
-        inline for (0..16) |n| inline for (0..4) |i| {
-            st.out[n][i] *= scale[i >> 1];
-        };
-        var r: [2][4]u32 = undefined;
-        inline for (0..2) |half| inline for (0..4) |i| {
-            // Register i of a: queries i & 1, keys from (i >> 1) * 8 on.
-            const q = i & 1;
-            const from = c[half * 2 + (i >> 1)];
-            const x = kernels.exp(from[q * 2] - st.most[q]);
-            const y = kernels.exp(from[q * 2 + 1] - st.most[q]);
-            st.sum[q] += x + y;
-            r[half][i] = @as(u32, kernels.narrowed(brain, x)) | @as(u32, kernels.narrowed(brain, y)) << 16;
-        };
-        return r;
-    }
-    /// `whole`: the sums over all threads that know the same query.
-    pub inline fn leave(t: u32, group: u32, a: Args, st: *const State, whole: [2]f32) void {
-        const w = where(group, a);
-        inline for (0..2) |q| {
-            const row = w.query + t / 32 * 16 + t % 32 / 4 + @as(u32, q) * 8;
-            if (row < a.n[0]) {
-                const by = 1 / whole[q];
-                const out = kernels.at(f32, a.p[3] + 4 * (@as(u64, row) * a.n[5] + (w.head * a.n[2] + w.part * part)));
-                inline for (0..16) |n| inline for (0..2) |i| {
-                    out[n * 8 + t % 4 * 2 + i] = st.out[n][q * 2 + i] * by;
-                };
+        /// Scores to shares, as the first matrix of the second product: the
+        /// numbers a thread holds of two results are those it needs of one input.
+        /// `m`: the largest score of its queries in this piece.
+        pub inline fn shares(st: *State, m: [2]f32, c: *const Scores, comptime brain: bool) [2][4]u32 {
+            var scale: [2]f32 = undefined;
+            inline for (0..2) |q| {
+                const most = @max(st.most[q], m[q]);
+                scale[q] = kernels.exp(st.most[q] - most);
+                st.most[q] = most;
+                st.sum[q] *= scale[q];
+            }
+            inline for (0..across) |n| inline for (0..4) |i| {
+                st.out[n][i] *= scale[i >> 1];
+            };
+            var r: [2][4]u32 = undefined;
+            inline for (0..2) |half| inline for (0..4) |i| {
+                // Register i of a: queries i & 1, keys from (i >> 1) * 8 on.
+                const q = i & 1;
+                const from = c[half * 2 + (i >> 1)];
+                const x = kernels.exp(from[q * 2] - st.most[q]);
+                const y = kernels.exp(from[q * 2 + 1] - st.most[q]);
+                st.sum[q] += x + y;
+                r[half][i] = @as(u32, kernels.narrowed(brain, x)) | @as(u32, kernels.narrowed(brain, y)) << 16;
+            };
+            return r;
+        }
+        /// `whole`: the sums over all threads that know the same query.
+        pub inline fn leave(t: u32, group: u32, a: Args, st: *const State, whole: [2]f32) void {
+            const w = where(group, a);
+            inline for (0..2) |q| {
+                const row = w.query + t / 32 * 16 + t % 32 / 4 + @as(u32, q) * 8;
+                if (row < a.n[0]) {
+                    const by = 1 / whole[q];
+                    const out = kernels.at(f32, a.p[3] + 4 * (@as(u64, row) * a.n[5] + (w.head * a.n[2] + w.part * part)));
+                    inline for (0..across) |n| inline for (0..2) |i| {
+                        out[n * 8 + t % 4 * 2 + i] = st.out[n][q * 2 + i] * by;
+                    };
+                }
             }
         }
-    }
-};
+    };
+}
 
 // ── On the card ─────────────────────────────────────────────────────────────
 
@@ -450,9 +459,9 @@ pub inline fn product(comptime brain: bool, comptime From: type, t: u32, group: 
     P.leave(t, group, v, &c);
 }
 
-pub inline fn attention(comptime brain: bool, t: u32, group: u32, a: Args, s: Shared) void {
+/// `A`: AttentionOf the lanes of a block.
+pub inline fn attention(comptime brain: bool, comptime A: type, t: u32, group: u32, a: Args, s: Shared) void {
     @setEvalBranchQuota(100_000);
-    const A = Attention;
     if (group >= A.blocks(a)) return;
     var st: A.State = .{};
     A.bringQueries(t, group, a, 0, s);
@@ -476,7 +485,7 @@ pub inline fn attention(comptime brain: bool, t: u32, group: u32, a: Args, s: Sh
             m[q] = @max(m[q], other(m[q], 2));
         }
         const p = A.shares(&st, m, &c, brain);
-        inline for (0..2) |half| inline for (0..16) |n| tensor(brain, p[half], A.valueOf(t, n, half, s), &st.out[n]);
+        inline for (0..2) |half| inline for (0..A.part / 8) |n| tensor(brain, p[half], A.valueOf(t, n, half, s), &st.out[n]);
         wait();
     }
     var whole = st.sum;

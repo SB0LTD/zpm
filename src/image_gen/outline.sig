@@ -33,6 +33,45 @@ pub fn make(kind: Kind, rgb: []u8, wide: usize, work: []f32) void {
     for (a, 0..) |y, i| @memset(rgb[i * 3 ..][0..3], @intFromFloat(@round(std.math.clamp(y, 0, 255))));
 }
 
+/// The same looked for in 3/8 of the size, so that its lines are few and
+/// broad: some control models were taught with such. Both sides are multiples
+/// of 8.
+pub fn makeBroad(kind: Kind, rgb: []u8, wide: usize, work: []f32) void {
+    if (kind == .as_it_is or rgb.len == 0) return;
+    const high = rgb.len / 3 / wide;
+    const w = wide / 8 * 3;
+    const h = high / 8 * 3;
+    // In thirds of a pixel: one of the small ones covers eight. It never lies
+    // behind what is still to be read.
+    for (0..h) |y| for (0..w) |x| {
+        var sums: [3]usize = @splat(0);
+        for (y * 8 / 3..(y * 8 + 7) / 3 + 1) |v| for (x * 8 / 3..(x * 8 + 7) / 3 + 1) |u| {
+            const by = shared(y, v) * shared(x, u);
+            for (&sums, rgb[(v * wide + u) * 3 ..][0..3]) |*sum, one| sum.* += by * one;
+        };
+        for (rgb[(y * w + x) * 3 ..][0..3], sums) |*to, sum| to.* = @intCast((sum + 32) / 64);
+    };
+    make(kind, rgb[0 .. w * h * 3], w, work);
+    const small = work[0 .. w * h];
+    for (small, 0..) |*to, i| to.* = @floatFromInt(rgb[i * 3]);
+    for (0..high) |y| for (0..wide) |x| {
+        const v = between(y, h);
+        const u = between(x, w);
+        const above = small[v.a * w + u.a] * (1 - u.by) + small[v.a * w + u.b] * u.by;
+        const below = small[v.b * w + u.a] * (1 - u.by) + small[v.b * w + u.b] * u.by;
+        @memset(rgb[(y * wide + x) * 3 ..][0..3], @intFromFloat(@round(above * (1 - v.by) + below * v.by)));
+    };
+}
+/// How many thirds of pixel `large` lie in the small pixel.
+fn shared(little: usize, large: usize) usize {
+    return @min(little * 8 + 8, large * 3 + 3) - @max(little * 8, large * 3);
+}
+fn between(at: usize, count: usize) struct { a: usize, b: usize, by: f32 } {
+    const x = @max(0, (@as(f32, @floatFromInt(at)) + 0.5) * 0.375 - 0.5);
+    const a: usize = @intFromFloat(x);
+    return .{ .a = a, .b = @min(count - 1, a + 1), .by = x - @floor(x) };
+}
+
 /// Gauss in two passes; the border goes on outside.
 fn blur(x: []f32, room: []f32, wide: usize, sigma: f32) void {
     var bell: [97]f32 = undefined;
@@ -142,6 +181,24 @@ test "a square has four edges, a line is found" {
         try std.testing.expect(near(x) or near(y));
     };
     try std.testing.expect(on > 100 and on < 160);
+    // The same from afar: broader, and just as near to where it is.
+    for (0..side) |y| for (0..side) |x| {
+        const in = x >= 16 and x < 48 and y >= 16 and y < 48;
+        rgb[(y * side + x) * 3 ..][0..3].* = @splat(if (in) 200 else 30);
+    };
+    makeBroad(.edges, &rgb, side, &work);
+    on = 0;
+    for (0..side) |y| for (0..side) |x| {
+        if (rgb[(y * side + x) * 3] < 128) continue;
+        on += 1;
+        const near = struct {
+            fn at(v: usize) bool {
+                return (v >= 11 and v <= 20) or (v >= 43 and v <= 52);
+            }
+        }.at;
+        try std.testing.expect(near(x) or near(y));
+    };
+    try std.testing.expect(on > 200 and on < 700);
     // A thin dark line on paper becomes white on black.
     @memset(&rgb, 240);
     for (0..side) |x| rgb[(30 * side + x) * 3 ..][0..3].* = @splat(20);

@@ -1,12 +1,16 @@
-//! From latents to a picture and back: the autoencoder of Z-Image (that of
-//! Flux.1), written after diffusers' AutoencoderKL (Apache-2.0).
+//! From latents to a picture and back: the autoencoders of Z-Image (that of
+//! Flux.1) and of Stable Diffusion XL, written after diffusers'
+//! AutoencoderKL (Apache-2.0). They differ in the latents' channels, in two
+//! small matrices and in the names in their files.
 //!
 //! Pictures lie as [y][x][channel]. A convolution is a product of matrices:
 //! kernels.around writes what each pixel sees as a row, a stripe of lines at
 //! a time. Its weights go to the device when they are needed. Between two
 //! convolutions numbers are kept as f16 on the card; the reference keeps
-//! fewer bits (bf16).
+//! fewer bits (bf16). Those of SDXL grow larger than f16 can hold: they are
+//! kept as a part of their size, which the next norm takes out again.
 const std = @import("std");
+const safetensors = @import("safetensors");
 const device = @import("device.sig");
 const weights = @import("weights.sig");
 const nn = @import("nn.sig");
@@ -19,11 +23,64 @@ pub const channels = 16;
 pub const factor = 8;
 pub const scaling = 0.3611;
 pub const shift = 0.1159;
-const groups = 32;
 const epsilon = 1e-6;
 
-/// A picture on the device.
-const Map = struct { at: u64, high: u64, wide: u64, deep: u64, kind: Type };
+/// A picture on the device. What stands there is `by` times the value.
+const Map = struct { at: u64, high: u64, wide: u64, deep: u64, kind: Type, by: f32 = 1 };
+
+pub const Make = enum {
+    flux,
+    sdxl,
+
+    /// Channels of the latents.
+    pub fn channelsOf(m: Make) usize {
+        return if (m == .flux) channels else 4;
+    }
+    pub fn scalingOf(m: Make) f32 {
+        return if (m == .flux) scaling else 0.13025;
+    }
+    fn shiftOf(m: Make) f32 {
+        return if (m == .flux) shift else 0;
+    }
+    /// What pictures between convolutions are kept times.
+    fn keptBy(m: Make) f32 {
+        return if (m == .flux) 1 else 1.0 / 16.0;
+    }
+};
+
+/// A name of diffusers as the first Stable Diffusion's code has it.
+const Older = struct {
+    rooms: [2][128]u8 = undefined,
+
+    fn of(o: *Older, name: []const u8) []const u8 {
+        var now = o.rooms[0][0..name.len];
+        @memcpy(now, name);
+        var next: usize = 1;
+        const pairs = [_][2][]const u8{
+            .{ "mid_block.resnets.", "mid.block_" }, .{ "mid_block.attentions.0", "mid.attn_1" },
+            .{ "up_blocks.", "up." },                .{ "down_blocks.", "down." },
+            .{ "upsamplers.0", "upsample" },         .{ "downsamplers.0", "downsample" },
+            .{ ".resnets.", ".block." },             .{ "conv_shortcut", "nin_shortcut" },
+            .{ "group_norm", "norm" },               .{ "conv_norm_out", "norm_out" },
+            .{ "to_out.0", "proj_out" },             .{ ".to_", "." },
+        };
+        for (pairs, 0..) |p, i| {
+            const at = std.mem.indexOf(u8, now, p[0]) orelse continue;
+            const to = o.rooms[next][0 .. now.len - p[0].len + p[1].len];
+            @memcpy(to[0..at], now[0..at]);
+            @memcpy(to[at..][0..p[1].len], p[1]);
+            @memcpy(to[at + p[1].len ..], now[at + p[0].len ..]);
+            const digit = at + p[1].len;
+            // Its blocks upwards are counted from the last, those in the
+            // middle from 1.
+            if (i == 0) to[digit] += 1;
+            if (i == 2) to[digit] = '3' - (to[digit] - '0');
+            now = to;
+            next = 1 - next;
+        }
+        return now;
+    }
+};
 
 /// Two ends of a free piece of memory: what is made from one end's picture is
 /// put at the other end, so that nothing has to be moved.
@@ -42,13 +99,42 @@ const Room = struct {
 
 pub const Vae = struct {
     file: weights.Safetensors = .{},
+    make: Make = .flux,
 
     pub fn open(self: *Vae, bytes: []const u8) Error!void {
+        self.make = .flux;
         try self.file.open(bytes);
-        // One of each end shows whether it is the right file.
-        _ = try self.file.tensor("decoder.conv_in.weight", &.{ 512, channels, 3, 3 });
+        try self.fits();
+    }
+    /// That of SDXL, in the one file with all of its parts.
+    pub fn openWithin(self: *Vae, whole: *const safetensors.Index, beginning: []const u8) weights.Error!void {
+        self.make = .sdxl;
+        try self.file.openPart(whole, beginning);
+        try self.fits();
+    }
+    /// One of each end shows whether it is the right file.
+    fn fits(self: *const Vae) weights.Error!void {
+        const own = self.make.channelsOf();
+        _ = try self.file.tensor("decoder.conv_in.weight", &.{ 512, own, 3, 3 });
         _ = try self.file.tensor("decoder.conv_out.weight", &.{ 3, 128, 3, 3 });
-        _ = try self.file.tensor("encoder.conv_out.weight", &.{ 2 * channels, 512, 3, 3 });
+        _ = try self.file.tensor("encoder.conv_out.weight", &.{ 2 * own, 512, 3, 3 });
+        if (self.make == .flux) return;
+        _ = try self.file.tensor("post_quant_conv.weight", &.{ own, own, 1, 1 });
+        _ = try self.file.tensor("quant_conv.weight", &.{ 2 * own, 2 * own, 1, 1 });
+    }
+    fn tensor(self: *const Vae, name: []const u8, comptime end: []const u8, shape: []const u64) Error!weights.Tensor {
+        var older: Older = .{};
+        var full: weights.Name = .{};
+        return self.file.tensor(try full.of("{s}" ++ end, .{if (self.make == .flux) name else older.of(name)}), shape);
+    }
+    /// The first `out` results of one of the two small matrices, `in` by `in`.
+    fn small(self: *const Vae, comptime name: []const u8, in: usize, from: []const f32, out: []f32) Error!void {
+        const w = try self.file.tensor(name ++ ".weight", &.{ in, in, 1, 1 });
+        const b = try self.file.tensor(name ++ ".bias", &.{in});
+        for (out, 0..) |*o, i| {
+            b.read(i, o[0..1]);
+            o.* += w.dot(i * in, from);
+        }
     }
 
     /// Memory `decode` takes: the widest part, where 256 channels of the
@@ -86,9 +172,13 @@ pub const Vae = struct {
         const narrow = if (x.kind == .f32) .f32 else d.fine();
         const norm = if (how.norm) |n| try self.groupNorm(d, n, x) else 0;
         const w = try self.filters(d, name, out_deep, x.deep, 3, narrow);
-        const bias = try self.vector(d, name, "bias", out_deep);
+        // What comes out of the matrix is so many times its value.
+        const by: f32 = if (how.norm != null) 1 else x.by;
+        const out_by: f32 = if (out_kind == kind and how.kind == null) self.make.keptBy() else 1;
+        const other_by: f32 = if (how.add) |a| a.by else 1;
+        const bias = try self.vector(d, name, "bias", out_deep, by);
         const w1 = if (how.shortcut) |n| try self.filters(d, n, out_deep, how.add.?.deep, 1, narrow) else 0;
-        const bias1 = if (how.shortcut) |n| try self.vector(d, n, "bias", out_deep) else 0;
+        const bias1 = if (how.shortcut) |n| try self.vector(d, n, "bias", out_deep, other_by) else 0;
         const seen = 9 * x.deep;
         const lines = std.math.clamp((96 << 20) / (wide * (seen + out_deep) * 4), 1, high);
         const gathered = try d.take(lines * wide * seen * device.width(narrow));
@@ -120,18 +210,18 @@ pub const Vae = struct {
             try d.run(.finish, pixels * out_deep, .{
                 .p = .{ y, bias, other, to + line * wide * out_deep * device.width(out_kind), 0, 0 },
                 .n = .{ @intCast(out_deep), nn.number(other_kind), nn.number(out_kind), 0, 0, 0, 0, 0, 0, 0 },
+                .f = .{ out_by / by, by / other_by },
             });
         }
         try d.breathe();
-        return .{ .at = to, .high = high, .wide = wide, .deep = out_deep, .kind = out_kind };
+        return .{ .at = to, .high = high, .wide = wide, .deep = out_deep, .kind = out_kind, .by = out_by };
     }
 
     fn filters(self: *Vae, d: *Device, name: []const u8, outputs: u64, inputs: u64, side: u64, kind: Type) Error!u64 {
-        var full: weights.Name = .{};
-        const t = if (side == 0)
-            try self.file.tensor(try full.of("{s}.weight", .{name}), &.{ outputs, inputs })
+        const t = if (side == 0 and self.make == .flux)
+            try self.tensor(name, ".weight", &.{ outputs, inputs })
         else
-            try self.file.tensor(try full.of("{s}.weight", .{name}), &.{ outputs, inputs, side, side });
+            try self.tensor(name, ".weight", &.{ outputs, inputs, @max(1, side), @max(1, side) });
         const places = @max(1, side * side);
         const to = try d.take(t.values * device.width(kind));
         const mark = d.used;
@@ -141,49 +231,21 @@ pub const Vae = struct {
         try d.run(.filter, t.values, .{ .p = .{ raw, to, 0, 0, 0, 0 }, .n = .{ @intCast(inputs), @intCast(places), nn.number(t.kind), nn.number(kind), 0, 0, 0, 0, 0, 0 } });
         return to;
     }
-    fn vector(self: *Vae, d: *Device, name: []const u8, comptime what: []const u8, len: u64) Error!u64 {
-        var full: weights.Name = .{};
-        return nn.vector(d, try self.file.tensor(try full.of("{s}." ++ what, .{name}), &.{len}));
+    /// Times `by`.
+    fn vector(self: *Vae, d: *Device, name: []const u8, comptime what: []const u8, len: u64, by: f32) Error!u64 {
+        const t = try self.tensor(name, "." ++ what, &.{len});
+        if (by == 1) return nn.vector(d, t);
+        var room: [512]f32 = undefined;
+        const some = room[0..@intCast(len)];
+        t.read(0, some);
+        for (some) |*x| x.* *= by;
+        const to = try d.take(len * 4);
+        try d.put(to, std.mem.sliceAsBytes(some));
+        return to;
     }
 
-    /// Factor and shift for each channel, from the numbers of its group.
     fn groupNorm(self: *Vae, d: *Device, name: []const u8, x: Map) Error!u64 {
-        const to = try d.take(x.deep * 8);
-        const mark = d.used;
-        defer d.used = mark;
-        const part_lines = 256;
-        var sums: [groups][2]f64 = @splat(.{ 0, 0 });
-        var lines: [part_lines][groups][2]f32 = undefined;
-        const out = try d.take(@sizeOf(@TypeOf(lines)));
-        var line: u64 = 0;
-        while (line < x.high) : (line += part_lines) {
-            const some: usize = @intCast(@min(part_lines, x.high - line));
-            try d.run(.group_sums, some * groups, .{ .p = .{ x.at, out, 0, 0, 0, 0 }, .n = .{ @intCast(x.wide), @intCast(x.deep), groups, nn.number(x.kind), @intCast(line), 0, 0, 0, 0, 0 } });
-            try d.get(std.mem.sliceAsBytes(lines[0..some]), out);
-            for (lines[0..some]) |*l| for (&sums, l) |*s, v| {
-                s[0] += v[0];
-                s[1] += v[1];
-            };
-        }
-        var full: weights.Name = .{};
-        const gain = try self.file.tensor(try full.of("{s}.weight", .{name}), &.{x.deep});
-        const offset = try self.file.tensor(try full.of("{s}.bias", .{name}), &.{x.deep});
-        var g: [512]f32 = undefined;
-        var o: [512]f32 = undefined;
-        var both: [512][2]f32 = undefined;
-        const deep: usize = @intCast(x.deep);
-        gain.read(0, g[0..deep]);
-        offset.read(0, o[0..deep]);
-        const size = deep / groups;
-        const n: f64 = @floatFromInt(x.high * x.wide * size);
-        for (0..deep) |c| {
-            const s = sums[c / size];
-            const mean = s[0] / n;
-            const by = @as(f64, g[c]) / @sqrt(@max(0, s[1] / n - mean * mean) + epsilon);
-            both[c] = .{ @floatCast(by), @floatCast(@as(f64, o[c]) - mean * by) };
-        }
-        try d.put(to, std.mem.sliceAsBytes(both[0..deep]));
-        return to;
+        return nn.groupNorm(d, x.at, .{ x.high, x.wide, x.deep }, x.kind, x.by, epsilon, try self.tensor(name, ".weight", &.{x.deep}), try self.tensor(name, ".bias", &.{x.deep}));
     }
 
     fn resnet(self: *Vae, d: *Device, room: *Room, name: []const u8, x: Map, out_deep: u64) Error!Map {
@@ -279,15 +341,15 @@ pub const Vae = struct {
         const zero = try d.take(deep * 4);
         const nothing: [512]f32 = @splat(0);
         try d.put(zero, std.mem.sliceAsBytes(nothing[0..@intCast(deep)]));
-        try d.run(.finish, n * deep, .{ .p = .{ y, zero, x.at, to, 0, 0 }, .n = .{ @intCast(deep), nn.number(kind), nn.number(kind), 0, 0, 0, 0, 0, 0, 0 } });
+        try d.run(.finish, n * deep, .{ .p = .{ y, zero, x.at, to, 0, 0 }, .n = .{ @intCast(deep), nn.number(kind), nn.number(kind), 0, 0, 0, 0, 0, 0, 0 }, .f = .{ self.make.keptBy(), 1 / x.by } });
         try d.breathe();
-        return .{ .at = to, .high = x.high, .wide = x.wide, .deep = deep, .kind = kind };
+        return .{ .at = to, .high = x.high, .wide = x.wide, .deep = deep, .kind = kind, .by = self.make.keptBy() };
     }
     fn linear(self: *Vae, d: *Device, name: []const u8, x: u64, rows: u64, deep: u64, out: u64) Error!void {
         const mark = d.used;
         defer d.used = mark;
         const w = try self.filters(d, name, deep, deep, 0, d.fine());
-        const bias = try self.vector(d, name, "bias", deep);
+        const bias = try self.vector(d, name, "bias", deep, 1);
         try d.multiply(.{ .rows = rows, .inner = deep, .columns = deep, .x = x, .w = w, .out = out, .kind = d.fine() });
         try d.run(.bias, rows * deep, .{ .p = .{ out, bias, 0, 0, 0, 0 }, .n = .{ @intCast(deep), 0, 0, 0, 0, 0, 0, 0, 0, 0 } });
     }
@@ -301,14 +363,22 @@ pub const Vae = struct {
         return .{ .at = to, .high = high, .wide = wide, .deep = deep, .kind = .f32 };
     }
 
-    /// latents[high][wide][16], as the transformer knows them, to
+    /// latents[high][wide][channels], as the picture model knows them, to
     /// out[8 high][8 wide][3], about -1 to 1. Uses all of the device's free
     /// memory. `latents` is changed.
     pub fn decode(self: *Vae, d: *Device, latents: []f32, high: u64, wide: u64, out: []f32) Error!void {
-        for (latents) |*x| x.* = x.* / scaling + shift;
+        const deep_in = self.make.channelsOf();
+        for (latents) |*x| x.* = x.* / self.make.scalingOf() + self.make.shiftOf();
+        if (self.make == .sdxl) {
+            var i: usize = 0;
+            while (i < latents.len) : (i += 4) {
+                const was: [4]f32 = latents[i..][0..4].*;
+                try self.small("post_quant_conv", 4, &was, latents[i..][0..4]);
+            }
+        }
         var room: Room = .{ .low = d.base + std.mem.alignForward(u64, d.used, 256), .high = d.base + std.mem.alignBackward(u64, d.size, 256) };
         var name: weights.Name = .{};
-        var x = try start(d, &room, latents, high, wide, channels);
+        var x = try start(d, &room, latents, high, wide, deep_in);
         x = try self.alone(d, &room, "decoder.conv_in", x, 512, .{});
         x = try self.resnet(d, &room, "decoder.mid_block.resnets.0", x, 512);
         x = try self.attention(d, &room, "decoder.mid_block.attentions.0", x);
@@ -321,7 +391,7 @@ pub const Vae = struct {
         try d.get(std.mem.sliceAsBytes(out[0..@intCast(x.high * x.wide * 3)]), x.at);
     }
 
-    /// pixels[8 high][8 wide][3], -1 to 1, to latents[high][wide][16]: the
+    /// pixels[8 high][8 wide][3], -1 to 1, to latents[high][wide][channels]: the
     /// middle of what the encoder thinks possible.
     pub fn encode(self: *Vae, d: *Device, pixels: []const f32, high: u64, wide: u64, out: []f32) Error!void {
         var room: Room = .{ .low = d.base + std.mem.alignForward(u64, d.used, 256), .high = d.base + std.mem.alignBackward(u64, d.size, 256) };
@@ -335,18 +405,45 @@ pub const Vae = struct {
         x = try self.resnet(d, &room, "encoder.mid_block.resnets.0", x, 512);
         x = try self.attention(d, &room, "encoder.mid_block.attentions.0", x);
         x = try self.resnet(d, &room, "encoder.mid_block.resnets.1", x, 512);
-        x = try self.alone(d, &room, "encoder.conv_out", x, 2 * channels, .{ .norm = "encoder.conv_norm_out", .kind = .f32 });
-        const Both = [2 * channels]f32;
+        x = try self.alone(d, &room, "encoder.conv_out", x, 2 * self.make.channelsOf(), .{ .norm = "encoder.conv_norm_out", .kind = .f32 });
+        switch (self.make) {
+            inline else => |m| try self.middles(m, d, x.at, high, wide, out),
+        }
+    }
+    fn middles(self: *Vae, comptime make: Make, d: *Device, at: u64, high: u64, wide: u64, out: []f32) Error!void {
+        const own = comptime make.channelsOf();
+        const Both = [2 * own]f32;
         var row: [512]Both = undefined;
         for (0..@intCast(high)) |line| {
             var from: usize = 0;
             while (from < wide) : (from += row.len) {
                 const some: usize = @intCast(@min(row.len, wide - from));
-                try d.get(std.mem.sliceAsBytes(row[0..some]), x.at + (line * wide + from) * @sizeOf(Both));
-                for (row[0..some], from..) |*p, place| for (p[0..channels], out[(line * @as(usize, @intCast(wide)) + place) * channels ..][0..channels]) |v, *o| {
-                    o.* = (v - shift) * scaling;
-                };
+                try d.get(std.mem.sliceAsBytes(row[0..some]), at + (line * wide + from) * @sizeOf(Both));
+                for (row[0..some], from..) |*p, place| {
+                    const to = out[(line * @as(usize, @intCast(wide)) + place) * own ..][0..own];
+                    if (make == .sdxl) try self.small("quant_conv", 2 * own, p, to) else to.* = p[0..own].*;
+                    for (to) |*o| o.* = (o.* - make.shiftOf()) * make.scalingOf();
+                }
             }
         }
     }
 };
+
+test "the names of both codes" {
+    for ([_][2][]const u8{
+        .{ "decoder.mid_block.resnets.0.conv1", "decoder.mid.block_1.conv1" },
+        .{ "encoder.mid_block.resnets.1.norm2", "encoder.mid.block_2.norm2" },
+        .{ "decoder.mid_block.attentions.0.group_norm", "decoder.mid.attn_1.norm" },
+        .{ "decoder.mid_block.attentions.0.to_q", "decoder.mid.attn_1.q" },
+        .{ "decoder.mid_block.attentions.0.to_out.0", "decoder.mid.attn_1.proj_out" },
+        .{ "decoder.up_blocks.0.resnets.2.conv2", "decoder.up.3.block.2.conv2" },
+        .{ "decoder.up_blocks.2.upsamplers.0.conv", "decoder.up.1.upsample.conv" },
+        .{ "decoder.up_blocks.3.resnets.0.conv_shortcut", "decoder.up.0.block.0.nin_shortcut" },
+        .{ "encoder.down_blocks.1.downsamplers.0.conv", "encoder.down.1.downsample.conv" },
+        .{ "encoder.conv_norm_out", "encoder.norm_out" },
+        .{ "decoder.conv_in", "decoder.conv_in" },
+    }) |pair| {
+        var o: Older = .{};
+        try std.testing.expectEqualStrings(pair[1], o.of(pair[0]));
+    }
+}

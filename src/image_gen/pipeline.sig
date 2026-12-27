@@ -115,7 +115,7 @@ pub const Guidance = struct {
     short: bool = false,
 
     /// Whether there is any at step `i` of `n`.
-    fn at(g: Guidance, i: usize, n: usize) bool {
+    pub fn at(g: Guidance, i: usize, n: usize) bool {
         return g.amount != 0 and !(g.short and i * 5 >= n * 4);
     }
 };
@@ -130,7 +130,7 @@ pub const Guide = struct {
     until: f32 = 1,
 
     /// Whether it does at step `i` of `n`.
-    fn at(g: Guide, i: usize, n: usize) bool {
+    pub fn at(g: Guide, i: usize, n: usize) bool {
         const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(n));
         return g.strength != 0 and t >= g.from - 1e-4 and t < g.until - 1e-4;
     }
@@ -149,7 +149,7 @@ pub const Sampler = enum {
     /// corrects the step before.
     unipc,
 
-    fn renews(s: Sampler) bool {
+    pub fn renews(s: Sampler) bool {
         return s == .euler_a or s == .dpm_2m_sde;
     }
 };
@@ -169,46 +169,64 @@ pub const Join = struct {
     low: f32 = 0.7,
     /// Over so many of them, from outside, the pixels go over to the source's.
     fade: u32 = 1,
+
+    /// The levels with those above `till` as often as `rounds` says.
+    pub fn again(j: Join, once: []const f32, out: *[2 * schedule.max_steps + 1]f32) []const f32 {
+        var n: usize = 0;
+        for (once) |level| for (0..if (level > j.till) j.rounds else 1) |_| {
+            if (n == out.len - 1) break;
+            out[n] = level;
+            n += 1;
+        };
+        out[n - 1] = 0;
+        return out[0..n];
+    }
 };
 
 /// How a long side is covered by parts of one length, in tokens.
-const Cover = struct {
-    whole: usize,
-    side: usize,
-    count: usize,
+const Cover = CoverOf(grid);
+/// The same in units of so many pixels.
+pub fn CoverOf(comptime unit: usize) type {
+    return struct {
+        const Cover_ = @This();
 
-    const most = 1152 / grid;
-    /// Two neighbours share at least this.
-    const least = 192 / grid;
+        whole: usize,
+        side: usize,
+        count: usize,
 
-    fn of(whole: usize) Cover {
-        if (whole <= most) return .{ .whole = whole, .side = whole, .count = 1 };
-        const count = std.math.divCeil(usize, whole - least, most - least) catch unreachable;
-        return .{ .whole = whole, .side = std.math.divCeil(usize, whole + (count - 1) * least, count) catch unreachable, .count = count };
-    }
-    fn start(c: Cover, n: usize) usize {
-        return if (c.count == 1) 0 else (c.whole - c.side) * n / (c.count - 1);
-    }
-    /// What part `n` says about token `at` of the whole counts this much; all
-    /// parts together 1.
-    fn weight(c: Cover, n: usize, at: usize) f32 {
-        const from = c.start(n);
-        if (at < from or at >= from + c.side) return 0;
-        var w: f32 = 1;
-        if (n != 0) w = @min(w, ramp(at - from, c.start(n - 1) + c.side - from));
-        if (n + 1 != c.count) {
-            const next = c.start(n + 1);
-            if (at >= next) w = @min(w, 1 - ramp(at - next, from + c.side - next));
+        pub const most = 1152 / unit;
+        /// Two neighbours share at least this.
+        const least = 192 / unit;
+
+        pub fn of(whole: usize) Cover_ {
+            if (whole <= most) return .{ .whole = whole, .side = whole, .count = 1 };
+            const count = std.math.divCeil(usize, whole - least, most - least) catch unreachable;
+            return .{ .whole = whole, .side = std.math.divCeil(usize, whole + (count - 1) * least, count) catch unreachable, .count = count };
         }
-        return w;
-    }
-    /// The outermost quarter does not count: there the model does not see
-    /// what follows.
-    fn ramp(at: usize, over: usize) f32 {
-        const t = (@as(f32, @floatFromInt(at)) + 0.5) / @as(f32, @floatFromInt(over));
-        return smooth((t - 0.25) * 2);
-    }
-};
+        pub fn start(c: Cover_, n: usize) usize {
+            return if (c.count == 1) 0 else (c.whole - c.side) * n / (c.count - 1);
+        }
+        /// What part `n` says about token `at` of the whole counts this much; all
+        /// parts together 1.
+        pub fn weight(c: Cover_, n: usize, at: usize) f32 {
+            const from = c.start(n);
+            if (at < from or at >= from + c.side) return 0;
+            var w: f32 = 1;
+            if (n != 0) w = @min(w, ramp(at - from, c.start(n - 1) + c.side - from));
+            if (n + 1 != c.count) {
+                const next = c.start(n + 1);
+                if (at >= next) w = @min(w, 1 - ramp(at - next, from + c.side - next));
+            }
+            return w;
+        }
+        /// The outermost quarter does not count: there the model does not see
+        /// what follows.
+        fn ramp(at: usize, over: usize) f32 {
+            const t = (@as(f32, @floatFromInt(at)) + 0.5) / @as(f32, @floatFromInt(over));
+            return smooth((t - 0.25) * 2);
+        }
+    };
+}
 
 pub fn sizeFits(wide: u32, high: u32) bool {
     return wide % grid == 0 and high % grid == 0 and wide >= min_side and high >= min_side and wide <= max_side and high <= max_side and @as(u64, wide) * high <= max_pixels;
@@ -508,14 +526,7 @@ pub const Pipeline = struct {
         if (wish.mask != null) {
             var room: [schedule.max_steps + 1]f32 = undefined;
             const once = plan.from(@min(wish.join.first, start), &room);
-            var n: usize = 0;
-            for (once) |level| for (0..if (level > wish.join.till) wish.join.rounds else 1) |_| {
-                if (n == self.level_room.len - 1) break;
-                self.level_room[n] = level;
-                n += 1;
-            };
-            self.level_room[n - 1] = 0;
-            self.levels = self.level_room[0..n];
+            self.levels = wish.join.again(once, &self.level_room);
         } else {
             self.levels = plan.from(start, self.level_room[0 .. schedule.max_steps + 1]);
         }
@@ -544,18 +555,10 @@ pub const Pipeline = struct {
             toTokens(self.plain[0..n], self.guide[0..n], high, wide);
         }
         if (wish.mask) |m| {
-            // A place changes if any of its pixels may, and those around it
-            // the later the farther they are.
             const far = self.far[0 .. high * wide];
-            @memset(far, 60000);
-            for (0..wish.high) |y| for (0..wish.wide) |x| {
-                if (m[y * wish.wide + x] != 0) far[y / vae.factor * wide + x / vae.factor] = 0;
-            };
-            distances(far, wide);
-            const soft: f32 = @floatFromInt(wish.join.soft);
+            freed(m, wish.wide, wish.join, far, self.plain[0 .. high * wide]);
             for (0..high) |y| for (0..wide) |x| {
-                const d = @as(f32, @floatFromInt(far[y * wide + x])) / 3;
-                self.free[(y / 2 * (wide / 2) + x / 2) * 4 + y % 2 * 2 + x % 2] = if (d == 0) 2 else if (d > soft) -1 else 1 - (1 - wish.join.low) * d / soft;
+                self.free[(y / 2 * (wide / 2) + x / 2) * 4 + y % 2 * 2 + x % 2] = self.plain[y * wide + x];
             };
         }
         const first = self.levels[0];
@@ -637,27 +640,112 @@ pub const Pipeline = struct {
     /// the model sees it. Nothing here needs the model.
     pub fn advance(self: *Pipeline, i: usize) void {
         const n = self.shape.tokens() * transformer.patch;
+        (Walk{
+            .sampler = self.wish.sampler,
+            .seed = self.wish.seed,
+            .levels = self.levels,
+            .deep = deep,
+            .free = if (self.wish.mask != null) &self.free else null,
+            .redraws = &self.redraws,
+            .known = &self.known,
+            .x = self.x[0..n],
+            .way = self.way[0..n],
+            .noise = self.noise[0..n],
+            .source = self.source[0..n],
+            .before = self.before[0..n],
+            .older = self.older[0..n],
+            .plain = self.plain[0..n],
+        }).step(i);
+    }
+
+    /// The finished picture, RGBA.
+    pub fn finish(self: *Pipeline, out: []u8) Error!void {
+        const high = self.shape.high * 2;
+        const wide = self.shape.wide * 2;
+        const n = high * wide * deep;
+        toPlaces(self.x[0..n], self.plain[0..n], high, wide);
+        const room = vae.Vae.decodeBytes(&self.d, high, wide);
+        try self.clear(room);
+        const count = @as(usize, self.wish.wide) * self.wish.high;
+        try self.vae.decode(&self.d, self.plain[0..n], high, wide, self.pixels[0 .. count * 3]);
+        try self.back();
+        try toPicture(self.pixels[0 .. count * 3], &self.wish, &self.far, &self.cells, out);
+    }
+
+    /// What the last step took for the finished picture, two pixels a side for
+    /// each place, RGBA. Costs no work of the card.
+    pub fn glance(self: *const Pipeline, out: []u8) struct { wide: usize, high: usize } {
+        const high = self.shape.high * 2;
+        const wide = self.shape.wide * 2;
+        for (0..high) |y| for (0..wide) |x| {
+            var in: [9 * deep]f32 = undefined;
+            for (0..9) |k| {
+                const v = std.math.clamp(y + k / 3, 1, high) - 1;
+                const u = std.math.clamp(x + k % 3, 1, wide) - 1;
+                const at = (v / 2 * (wide / 2) + u / 2) * 4 + v % 2 * 2 + u % 2;
+                in[k * deep ..][0..deep].* = self.before[at * deep ..][0..deep].*;
+            }
+            const four = look.colours(&in);
+            for (0..4) |k| {
+                const o = out[((y * 2 + k / 2) * wide * 2 + x * 2 + k % 2) * 4 ..][0..4];
+                o[3] = 255;
+                for (o[0..3], four[k * 3 ..][0..3]) |*p, v| p.* = @intFromFloat(@round((std.math.clamp(v, -1, 1) + 1) * 127.5));
+            }
+        };
+        return .{ .wide = wide * 2, .high = high * 2 };
+    }
+};
+
+/// What happens between two looks of a model, whichever it is: from noisy
+/// latents x = (1 - level) picture + level noise and the way to the picture
+/// to the next x.
+pub const Walk = struct {
+    sampler: Sampler,
+    seed: u64,
+    levels: []const f32,
+    /// Numbers of a place.
+    deep: usize,
+    /// For each place the noise under which it may change; null: all may.
+    free: ?[]const f32,
+    /// See `Go.upAgain`.
+    exploding: bool = false,
+    redraws: *u32,
+    /// Steps of UniPC since it began, at most 2.
+    known: *usize,
+    x: []f32,
+    way: []const f32,
+    noise: []f32,
+    source: []const f32,
+    /// The picture as the model saw it a step ago, and two.
+    before: []f32,
+    older: []f32,
+    plain: []f32,
+
+    /// The rest of a step, once `way` leads from x to the finished picture as
+    /// the model sees it. Nothing here needs the model.
+    pub fn step(self: Walk, i: usize) void {
         const level = self.levels[i];
         const next = self.levels[i + 1];
         // The same level again: the finished picture as the model sees it,
         // with the source where nothing changes, under other noise. So the
         // two sides come to know each other.
         const again = next == level;
-        const masked = self.wish.mask != null;
-        const fresh = self.wish.sampler.renews() and next != 0;
+        const masked = self.free != null;
+        const fresh = self.sampler.renews() and next != 0;
         if (again or fresh) {
-            self.redraws += 1;
-            const seed = self.wish.seed +% @as(u64, self.redraws) *% 0x9e3779b97f4a7c15;
-            schedule.noise(seed, if (again) self.noise[0..n] else self.plain[0..n]);
+            self.redraws.* += 1;
+            const seed = self.seed +% @as(u64, self.redraws.*) *% 0x9e3779b97f4a7c15;
+            schedule.noise(seed, if (again) self.noise else self.plain);
         }
-        if (self.wish.sampler == .unipc) {
+        if (self.sampler == .unipc) {
             if (!again) return self.unify(i, masked);
             // What it knew no longer lies on one way.
-            self.known = 0;
+            self.known.* = 0;
         }
-        const go = Go.of(if (self.wish.sampler == .unipc) .euler else self.wish.sampler, if (i == 0) level else self.levels[i - 1], level, next);
-        for (self.x[0..n], self.way[0..n], self.before[0..n], 0..) |*x, w, *before, k| {
-            const kept = masked and level > self.free[k / deep];
+        const sampler: Sampler = if (self.sampler == .unipc) .euler else self.sampler;
+        const go: Go = if (sampler == .euler_a and self.exploding) .upAgain(level, next) else .of(sampler, if (i == 0) level else self.levels[i - 1], level, next);
+        for (self.x, self.way, self.before, 0..) |*x, w, *before, k| {
+            const kept = masked and level > self.free.?[k / self.deep];
             const clean = if (kept) self.source[k] else x.* + level * w;
             x.* = if (kept or again)
                 (1 - next) * clean + next * self.noise[k]
@@ -668,15 +756,14 @@ pub const Pipeline = struct {
     }
 
     /// A step of UniPC. `plain` keeps the picture before the last step.
-    fn unify(self: *Pipeline, i: usize, masked: bool) void {
-        const n = self.shape.tokens() * transformer.patch;
+    fn unify(self: Walk, i: usize, masked: bool) void {
         const level = self.levels[i];
         const next = self.levels[i + 1];
-        const last = if (self.known > 0) self.levels[i - 1] else 0;
-        const again: ?schedule.UniPc.Again = if (self.known > 0) schedule.UniPc.correct(if (self.known > 1) self.levels[i - 2] else 0, last, level) else null;
+        const last = if (self.known.* > 0) self.levels[i - 1] else 0;
+        const again: ?schedule.UniPc.Again = if (self.known.* > 0) schedule.UniPc.correct(if (self.known.* > 1) self.levels[i - 2] else 0, last, level) else null;
         const go: schedule.UniPc.Next = schedule.UniPc.predict(last, level, next);
-        for (self.x[0..n], self.way[0..n], self.before[0..n], self.older[0..n], self.plain[0..n], 0..) |*x, w, *before, *older, *start, k| {
-            const kept = masked and level > self.free[k / deep];
+        for (self.x, self.way, self.before, self.older, self.plain, 0..) |*x, w, *before, *older, *start, k| {
+            const kept = masked and level > self.free.?[k / self.deep];
             const now = if (kept) self.source[k] else x.* + level * w;
             const here = if (again) |a| if (kept) x.* else a.last * start.* + a.now * now + a.before * before.* + a.older * older.* else x.*;
             x.* = if (kept) (1 - next) * now + next * self.noise[k] else go.x * here + go.now * now + go.before * before.*;
@@ -684,18 +771,18 @@ pub const Pipeline = struct {
             older.* = before.*;
             before.* = now;
         }
-        self.known = @min(2, self.known + 1);
+        self.known.* = @min(2, self.known.* + 1);
     }
 
     /// The next x as a sum of this one, the finished picture as the model
     /// sees it now and as it saw it a step ago, and fresh noise.
-    const Go = struct {
+    pub const Go = struct {
         x: f32,
         clean: f32,
         before: f32 = 0,
         noise: f32 = 0,
 
-        fn of(sampler: Sampler, last: f32, level: f32, next: f32) Go {
+        pub fn of(sampler: Sampler, last: f32, level: f32, next: f32) Go {
             const plain: Go = .{ .x = next / level, .clean = 1 - next / level };
             if (next == 0) return plain;
             switch (sampler) {
@@ -722,90 +809,88 @@ pub const Pipeline = struct {
                 },
             }
         }
+        /// euler_a for a model whose noise is added to the picture as it is:
+        /// Karras et al.'s sigma is l / (1 - l) here, and all is divided by
+        /// 1 + sigma. As diffusers' EulerAncestralDiscreteScheduler.
+        fn upAgain(level: f32, next: f32) Go {
+            const from = @as(f64, level) / (1 - @as(f64, level));
+            const to = @as(f64, next) / (1 - @as(f64, next));
+            // Straight on to `down`, and up from there with new noise.
+            const down = to * to / from;
+            const up = @sqrt(@max(0, to * to - down * down));
+            return .{
+                .x = @floatCast(down / from * (1 + from) / (1 + to)),
+                .clean = @floatCast((1 - down / from) / (1 + to)),
+                .noise = @floatCast(up / (1 + to)),
+            };
+        }
         fn side(l: f32) f32 {
             return @log((1 - l) / l);
         }
     };
-
-    /// The finished picture, RGBA.
-    pub fn finish(self: *Pipeline, out: []u8) Error!void {
-        const high = self.shape.high * 2;
-        const wide = self.shape.wide * 2;
-        const n = high * wide * deep;
-        toPlaces(self.x[0..n], self.plain[0..n], high, wide);
-        const room = vae.Vae.decodeBytes(&self.d, high, wide);
-        try self.clear(room);
-        const count = @as(usize, self.wish.wide) * self.wish.high;
-        try self.vae.decode(&self.d, self.plain[0..n], high, wide, self.pixels[0 .. count * 3]);
-        try self.back();
-        // Damaged numbers must not pass for a picture.
-        for (self.pixels[0 .. count * 3]) |v| if (std.math.isNan(v)) return error.Card;
-        if (self.wish.light) sameLight(self.pixels[0 .. count * 3], self.wish.source.?[0 .. count * 3], self.wish.wide, &self.cells);
-        if (self.wish.mask) |m| self.keep(m);
-        for (0..count) |i| {
-            for (0..3) |c| {
-                const v = self.pixels[i * 3 + c];
-                out[i * 4 + c] = @intFromFloat(@round((std.math.clamp(v, -1, 1) + 1) * 127.5));
-            }
-            out[i * 4 + 3] = 255;
-        }
-    }
-
-    /// Outside the soft edge stand the source's own pixels.
-    fn keep(self: *Pipeline, m: []const u8) void {
-        const wide: usize = self.wish.wide;
-        const count = wide * self.wish.high;
-        const far = self.far[0..count];
-        for (far, m[0..count]) |*f, x| f.* = if (x != 0) 0 else 60000;
-        distances(far, wide);
-        const join = self.wish.join;
-        const reach: f32 = @floatFromInt(@max(1, join.soft * vae.factor));
-        const fade: f32 = @floatFromInt(std.math.clamp(join.fade, 1, @max(1, join.soft)) * vae.factor);
-        for (far, 0..) |f, i| {
-            const from_mask = @as(f32, @floatFromInt(f)) / 3;
-            const wide_part = smooth(from_mask / reach);
-            const part = smooth((from_mask - reach) / fade + 1);
-            for (self.pixels[i * 3 ..][0..3], self.wish.source.?[i * 3 ..][0..3]) |*p, s| {
-                if (from_mask >= reach) {
-                    p.* = s;
-                    continue;
-                }
-                var v = std.math.clamp(p.*, -1, 1);
-                // Small differences, as in a sky, go over slowly; large ones
-                // are things, and a slow change would make them glassy.
-                v += wide_part * std.math.clamp(s - v, -small, small);
-                p.* = v + part * (s - v);
-            }
-        }
-    }
-    const small = 10.0 / 127.5;
-
-    /// What the last step took for the finished picture, two pixels a side for
-    /// each place, RGBA. Costs no work of the card.
-    pub fn glance(self: *const Pipeline, out: []u8) struct { wide: usize, high: usize } {
-        const high = self.shape.high * 2;
-        const wide = self.shape.wide * 2;
-        for (0..high) |y| for (0..wide) |x| {
-            var in: [9 * deep]f32 = undefined;
-            for (0..9) |k| {
-                const v = std.math.clamp(y + k / 3, 1, high) - 1;
-                const u = std.math.clamp(x + k % 3, 1, wide) - 1;
-                const at = (v / 2 * (wide / 2) + u / 2) * 4 + v % 2 * 2 + u % 2;
-                in[k * deep ..][0..deep].* = self.before[at * deep ..][0..deep].*;
-            }
-            const four = look.colours(&in);
-            for (0..4) |k| {
-                const o = out[((y * 2 + k / 2) * wide * 2 + x * 2 + k % 2) * 4 ..][0..4];
-                o[3] = 255;
-                for (o[0..3], four[k * 3 ..][0..3]) |*p, v| p.* = @intFromFloat(@round((std.math.clamp(v, -1, 1) + 1) * 127.5));
-            }
-        };
-        return .{ .wide = wide * 2, .high = high * 2 };
-    }
 };
 
+/// For each place of the latents the noise under which it may change. A place
+/// changes if any of its pixels may, and those around it the later the
+/// farther they are.
+pub fn freed(mask: []const u8, wide: usize, join: Join, far: []u16, out: []f32) void {
+    const across = wide / vae.factor;
+    @memset(far, 60000);
+    for (mask, 0..) |m, i| if (m != 0) {
+        far[i / wide / vae.factor * across + i % wide / vae.factor] = 0;
+    };
+    distances(far, across);
+    const soft: f32 = @floatFromInt(join.soft);
+    for (far, out) |f, *o| {
+        const d = @as(f32, @floatFromInt(f)) / 3;
+        o.* = if (d == 0) 2 else if (d > soft) -1 else 1 - (1 - join.low) * d / soft;
+    }
+}
+
+/// What a model painted, as the wish wants it, to RGBA. `far` and `cells` are
+/// room to work in.
+pub fn toPicture(pixels: []f32, wish: *const Wish, far: []u16, cells: []f32, out: []u8) Error!void {
+    // Damaged numbers must not pass for a picture.
+    for (pixels) |v| if (std.math.isNan(v)) return error.Card;
+    if (wish.light) sameLight(pixels, wish.source.?[0..pixels.len], wish.wide, cells);
+    if (wish.mask) |m| keepSource(pixels, wish, m, far);
+    for (0..pixels.len / 3) |i| {
+        for (pixels[i * 3 ..][0..3], out[i * 4 ..][0..3]) |v, *o| o.* = @intFromFloat(@round((std.math.clamp(v, -1, 1) + 1) * 127.5));
+        out[i * 4 + 3] = 255;
+    }
+}
+
+/// Outside the soft edge stand the source's own pixels.
+fn keepSource(pixels: []f32, wish: *const Wish, m: []const u8, whole_far: []u16) void {
+    const wide: usize = wish.wide;
+    const count = wide * wish.high;
+    const far = whole_far[0..count];
+    for (far, m[0..count]) |*f, x| f.* = if (x != 0) 0 else 60000;
+    distances(far, wide);
+    const join = wish.join;
+    const reach: f32 = @floatFromInt(@max(1, join.soft * vae.factor));
+    const fade: f32 = @floatFromInt(std.math.clamp(join.fade, 1, @max(1, join.soft)) * vae.factor);
+    for (far, 0..) |f, i| {
+        const from_mask = @as(f32, @floatFromInt(f)) / 3;
+        const wide_part = smooth(from_mask / reach);
+        const part = smooth((from_mask - reach) / fade + 1);
+        for (pixels[i * 3 ..][0..3], wish.source.?[i * 3 ..][0..3]) |*p, s| {
+            if (from_mask >= reach) {
+                p.* = s;
+                continue;
+            }
+            var v = std.math.clamp(p.*, -1, 1);
+            // Small differences, as in a sky, go over slowly; large ones
+            // are things, and a slow change would make them glassy.
+            v += wide_part * std.math.clamp(s - v, -small, small);
+            p.* = v + part * (s - v);
+        }
+    }
+}
+const small = 10.0 / 127.5;
+
 const cell = 32;
-const max_cells = (max_side / cell) * (max_side / cell);
+pub const max_cells = (max_side / cell) * (max_side / cell);
 
 /// Adds to `pixels` what they differ from `from` by on average over cells,
 /// without a step from one cell to the next.
@@ -934,16 +1019,16 @@ test "how far it is to the mask" {
 test "samplers keep a finished picture and its noise in step" {
     // Whatever the way of going, x = (1 - level) * picture + level * noise
     // must hold for a model that is always right.
-    for (std.enums.values(Sampler)) |sampler| {
-        if (sampler == .unipc) continue;
-        const go = Pipeline.Go.of(sampler, 0.9, 0.8, 0.6);
+    for (std.enums.values(Sampler)) |sampler| for ([_]bool{ false, true }) |exploding| {
+        if (sampler == .unipc or (exploding and sampler != .euler_a)) continue;
+        const go: Walk.Go = if (exploding) .upAgain(0.8, 0.6) else .of(sampler, 0.9, 0.8, 0.6);
         const picture = 2.0;
         const noise = -1.0;
         const got = go.x * (0.2 * picture + 0.8 * noise) + (go.clean + go.before) * picture;
         const left = @sqrt(0.6 * 0.6 - go.noise * go.noise);
         try std.testing.expectApproxEqAbs(0.4 * picture + left * noise, got, 1e-5);
-    }
-    try std.testing.expectEqual(0, Pipeline.Go.of(.dpm_2m, 0.5, 0.3, 0).x);
+    };
+    try std.testing.expectEqual(0, Walk.Go.of(.dpm_2m, 0.5, 0.3, 0).x);
     // UniPC, from the start on, where there is nothing but noise.
     for ([_][3]f32{ .{ 0, 1, 0.8 }, .{ 1, 0.9, 0.8 }, .{ 0.9, 0.8, 0.6 }, .{ 0.8, 0.6, 0 } }) |l| {
         const go = schedule.UniPc.predict(l[0], l[1], l[2]);

@@ -97,12 +97,13 @@ test "tiles: a convolution reads what `around` lays out" {
     fill(&S.w, 14);
     const half = @intFromEnum(kernels.Type.f16);
     const p = [3]u64{ @intFromPtr(&S.pictures[0]), @intFromPtr(&S.pictures[1]), @intFromPtr(&S.pictures[2]) };
-    const Case = struct { seen: [3]u64, side: u32 = 3, pictures: u32 = 3, step: u32 = 1, zoom: u32 = 1, first: u32 = 0, wide: u32 = wide, high: u32 = high };
+    const Case = struct { seen: [3]u64, side: u32 = 3, pictures: u32 = 3, step: u32 = 1, zoom: u32 = 1, even: bool = false, first: u32 = 0, wide: u32 = wide, high: u32 = high };
     for ([_]Case{
         .{ .seen = p },
         .{ .seen = .{ 0, 0, p[2] }, .first = 2, .high = 7 },
         .{ .seen = .{ 0, p[1], p[2] }, .side = 1 },
         .{ .seen = .{ p[1], p[1], p[1] }, .pictures = 1, .step = 2, .wide = wide / 2, .high = high / 2 },
+        .{ .seen = .{ p[1], p[1], p[1] }, .pictures = 1, .step = 2, .even = true, .wide = (wide + 1) / 2, .high = (high + 1) / 2 },
         .{ .seen = .{ p[1], p[1], p[1] }, .pictures = 1, .zoom = 2, .wide = wide * 2, .high = high * 2 },
     }) |case| {
         const inner = case.pictures * case.side * case.side * deep;
@@ -111,12 +112,12 @@ test "tiles: a convolution reads what `around` lays out" {
         for (0..rows.len) |i| if (case.pictures == 3) {
             kernels.list.around_time(@intCast(i), .{ .p = .{ case.seen[0], case.seen[1], case.seen[2], @intFromPtr(rows.ptr), 0, 0 }, .n = .{ wide, high, deep, half, case.first, case.side, half, 0, 0, 0 } });
         } else {
-            kernels.list.around(@intCast(i), .{ .p = .{ case.seen[0], 0, @intFromPtr(rows.ptr), 0, 0, 0 }, .n = .{ wide, high, deep, half, case.first, case.step, case.zoom, case.wide, half, 0 } });
+            kernels.list.around(@intCast(i), .{ .p = .{ case.seen[0], 0, @intFromPtr(rows.ptr), 0, 0, 0 }, .n = .{ wide, high, deep, half, case.first, case.step, case.zoom, case.wide, half, @intFromBool(case.even) } });
         };
         @memset(&S.out, -7);
         play(tiles.Convolution, .{
             .p = .{ case.seen[0], case.seen[1], case.seen[2], @intFromPtr(&S.w), @intFromPtr(&S.out), 0 },
-            .n = .{ wide, high, deep, case.first, tiles.Convolution.shape(case.side, case.pictures, case.step, case.zoom), columns, 2, pixels, case.wide, 0 },
+            .n = .{ wide, high, deep, case.first, tiles.Convolution.shape(case.side, case.pictures, case.step, case.zoom) | (if (case.even) tiles.Convolution.even else 0), columns, 2, pixels, case.wide, 0 },
         }, &S.shared, &S.c);
         for (0..pixels) |r| for (0..columns) |c| {
             var want: f32 = 0;
@@ -160,9 +161,8 @@ fn productTest(together: u32) !void {
     };
 }
 
-fn attentionTest(comptime lanes: u32, comptime heads: u32, comptime share: u32, comptime causal: bool) !void {
+fn attentionTest(comptime A: type, comptime lanes: u32, comptime heads: u32, comptime share: u32, comptime causal: bool) !void {
     @setEvalBranchQuota(100_000);
-    const A = tiles.Attention;
     const queries = 70;
     const keys = if (causal) queries else 45;
     const S = struct {
@@ -222,7 +222,7 @@ fn attentionTest(comptime lanes: u32, comptime heads: u32, comptime share: u32, 
                 };
                 S.p[t] = A.shares(&S.state[t], m, &S.c[t], false);
             }
-            for (0..4) |warp| inline for (0..2) |half| inline for (0..16) |n| {
+            for (0..4) |warp| inline for (0..2) |half| inline for (0..A.part / 8) |n| {
                 var l: [32][4]u32 = undefined;
                 var r: [32][2]u32 = undefined;
                 var c: [32][4]f32 = undefined;
@@ -268,7 +268,40 @@ fn attentionTest(comptime lanes: u32, comptime heads: u32, comptime share: u32, 
 }
 
 test "tiles: attention as the threads of the card make it" {
-    try attentionTest(128, 2, 1, false);
-    try attentionTest(128, 4, 2, true);
-    try attentionTest(512, 1, 1, false);
+    try attentionTest(tiles.Attention, 128, 2, 1, false);
+    try attentionTest(tiles.Attention, 128, 4, 2, true);
+    try attentionTest(tiles.Attention, 512, 1, 1, false);
+    try attentionTest(tiles.AttentionOf(64), 64, 3, 1, false);
+    try attentionTest(tiles.AttentionOf(64), 192, 2, 1, true);
+}
+
+test "weights with scales become numbers" {
+    const whole = [_]i8{ 3, -4, 127, -127, 0, 1 };
+    const small = [_]u8{ 0x38, 0xb8, 0x40, 0x07, 0x08, 0x7f };
+    const scales = [_]f32{ 2, 0.5 };
+    var out: [6]f32 = undefined;
+    const f32s = @intFromEnum(kernels.Type.f32);
+    // A scale for three each.
+    for (0..6) |i| kernels.list.unpack(@intCast(i), .{ .p = .{ @intFromPtr(&whole), @intFromPtr(&out), @intFromPtr(&scales), 0, 0, 0 }, .n = .{ @intFromEnum(kernels.Type.i8), f32s, 3, 0, 0, 0, 0, 0, 0, 0 } });
+    try std.testing.expectEqualSlices(f32, &.{ 6, -8, 254, -63.5, 0, 0.5 }, &out);
+    // 1, -1, 2, the largest below the usual ones, the first of those, none.
+    for (0..6) |i| kernels.list.unpack(@intCast(i), .{ .p = .{ @intFromPtr(&small), @intFromPtr(&out), 0, 0, 0, 0 }, .n = .{ @intFromEnum(kernels.Type.f8), f32s, 0, 0, 0, 0, 0, 0, 0, 0 } });
+    try std.testing.expectEqualSlices(f32, &.{ 1, -1, 2, 0.013671875, 0.015625 }, out[0..5]);
+    try std.testing.expect(std.math.isNan(out[5]));
+}
+
+test "gelu, exactly" {
+    // Four values of x / 2 (1 + erf(x / sqrt 2)).
+    var x = [_]f32{ -3, -1, 0, 1 };
+    var y: [4]f32 = undefined;
+    for (0..4) |i| kernels.list.gelu_exact(@intCast(i), .{ .p = .{ @intFromPtr(&x), 0, 0, @intFromPtr(&y), 0, 0 }, .n = .{ 4, 0, 0, 0, 0, 0, 0, 0, 0, 0 } });
+    for ([_]f32{ -0.0040496940, -0.1586552539, 0, 0.8413447461 }, y) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-6);
+}
+
+test "two pictures as one" {
+    var a = [_]f32{ 1, 2, 3, 4 };
+    var b = [_]f32{ 5, 6 };
+    var out: [6]f32 = undefined;
+    for (0..6) |i| kernels.list.join(@intCast(i), .{ .p = .{ @intFromPtr(&a), @intFromPtr(&b), @intFromPtr(&out), 0, 0, 0 }, .n = .{ 2, 1, 0, 0, 0, 0, 0, 0, 0, 0 } });
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 5, 3, 4, 6 }, &out);
 }

@@ -46,6 +46,7 @@ pub const Facts = struct {
             if (std.mem.eql(u8, name, "lora_adapter_metadata")) {
                 const settings = json.unescape(r.str(value), &text) orelse return error.OtherKind;
                 try f.take(settings, "transformer.");
+                try f.take(settings, "unet.");
             }
         };
         if (beside.len != 0) try f.take(beside, "");

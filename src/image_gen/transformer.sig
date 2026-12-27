@@ -2,8 +2,8 @@
 //! the direction in which the picture lies. Written after the reference in
 //! Hugging Face's diffusers (transformer_z_image.py, Apache-2.0).
 //!
-//! The matrices are on the card as the file stores them (Q6_K, Q8_0) and
-//! are unpacked one after the other each time.
+//! The matrices are on the card as the file stores them (Q6_K, Q8_0, INT8,
+//! FP8) and are unpacked one after the other each time.
 const std = @import("std");
 const device = @import("device.sig");
 const weights = @import("weights.sig");
@@ -127,7 +127,7 @@ pub const Transformer = struct {
     pub const Kind = enum { noise, context, main };
     const count = blocks;
 
-    file: weights.Gguf = .{},
+    file: weights.Model = .{},
     blocks: [count]Block = undefined,
     changes: lora.Set = .{},
     /// If set, `step` asks it what it may leave out.
@@ -158,7 +158,7 @@ pub const Transformer = struct {
             const at = try prefix_buf.of("{s}.{d}", .{ kind, n });
             var name: weights.Name = .{};
             b.* = .{
-                .qkv = try .open(f, try name.of("{s}.attention.qkv.weight", .{at}), 3 * width, width),
+                .qkv = try joined(f, at),
                 .out = try .open(f, try name.of("{s}.attention.out.weight", .{at}), width, width),
                 .w1 = try .open(f, try name.of("{s}.feed_forward.w1.weight", .{at}), hidden, width),
                 .w2 = try .open(f, try name.of("{s}.feed_forward.w2.weight", .{at}), width, hidden),
@@ -169,6 +169,17 @@ pub const Transformer = struct {
                 b.turn_bias = try f.tensor(try name.of("{s}.adaLN_modulation.0.bias", .{at}), &.{4 * width});
             }
         }
+    }
+
+    /// Queries, keys and values: one matrix, or in diffusers' files three.
+    fn joined(f: *const weights.Model, at: []const u8) Error!nn.Matrix {
+        var name: weights.Name = .{};
+        if (f.names != .diffusers) return nn.Matrix.open(f, try name.of("{s}.attention.qkv.weight", .{at}), 3 * width, width);
+        const square = [_]u64{ width, width };
+        const q = try f.tensor(try name.of("{s}.attention.to_q.weight", .{at}), &square);
+        const k = try f.tensor(try name.of("{s}.attention.to_k.weight", .{at}), &square);
+        const v = try f.tensor(try name.of("{s}.attention.to_v.weight", .{at}), &square);
+        return .{ .from = q, .rest = .{ k, v }, .outputs = 3 * width, .inputs = width };
     }
 
     /// Bytes on the device for the matrices.
@@ -228,8 +239,8 @@ pub const Transformer = struct {
     /// Looks through the matrices that are not kept.
     pub fn checkRest(self: *Transformer, pool: anytype) Error!void {
         for (self.blocks[self.kept..]) |*b| for (b.matrices()) |m| {
-            try m.from.check(pool, "a matrix of the picture model");
-            device.Pages.done(m.from.bytes);
+            try m.check(pool, "a matrix of the picture model");
+            m.done();
         };
     }
     /// After the parts of `changes` were put on the device.
@@ -253,12 +264,12 @@ pub const Transformer = struct {
         };
         // The disk works ahead by two blocks.
         for (self.blocks[self.loaded..@min(self.kept, self.loaded + 3)], 0..) |*b, i| {
-            if (i == 2 or self.loaded == 0) for (b.matrices()) |m| device.Pages.soon(m.from.bytes);
+            if (i == 2 or self.loaded == 0) for (b.matrices()) |m| m.soon();
         }
         for (self.blocks[self.loaded].matrices()) |m| {
-            if (checked) try m.from.check(d.pool, "a matrix of the picture model");
+            if (checked) try m.check(d.pool, "a matrix of the picture model");
             try m.keep(d, at);
-            device.Pages.done(m.from.bytes);
+            m.done();
             at += m.bytes();
         }
         self.loaded += 1;
@@ -369,10 +380,16 @@ pub const Transformer = struct {
     pub fn stepBytes(self: *const Transformer, d: *const Device, s: Shape) u64 {
         const n: u64 = s.all();
         const kind = device.width(d.operand);
+        // A matrix as it comes from the file.
+        var sent: u64 = hidden * width;
+        if (self.kept < count) for ([_]nn.Matrix{ self.blocks[count - 1].qkv, self.blocks[count - 1].w1 }) |m| switch (m.from.kind) {
+            .i8, .f8 => sent = @max(sent, m.mostSent()),
+            else => {},
+        };
         const attention = n * width * (3 * kind + 12 + kind) + 3 * width * width * kind + n * heads * 4;
         const forward = 3 * hidden * width * kind + @min(n, forward_rows) * nn.forwardBytes(d, width, hidden) + n * 4;
         return n * width * 4 + @sizeOf(Turned) + width * 4 + @max(attention, forward) + (4 << 20) +
-            @as(u64, if (self.changes.part_count != 0) nn.added_room else 0) + @as(u64, if (self.kept < count) hidden * width else 0);
+            @as(u64, if (self.changes.part_count != 0) nn.added_room else 0) + @as(u64, if (self.kept < count) sent else 0);
     }
 
     /// Turns for every token: the picture's first, then the prompt's.

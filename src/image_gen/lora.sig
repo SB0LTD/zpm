@@ -186,8 +186,8 @@ pub const File = struct {
     }
 };
 
-const What = enum { down, up, alpha };
-fn split(name: []const u8) ?struct { stem: []const u8, what: What } {
+pub const What = enum { down, up, alpha };
+pub fn split(name: []const u8) ?struct { stem: []const u8, what: What } {
     const ends = [_]struct { []const u8, What }{
         .{ ".lora_A.weight", .down },         .{ ".lora_B.weight", .up },
         .{ ".lora_A.default.weight", .down }, .{ ".lora_B.default.weight", .up },
@@ -293,7 +293,7 @@ pub const Set = struct {
     }
 };
 
-fn sound(t: *const weights.Tensor) bool {
+pub fn sound(t: *const weights.Tensor) bool {
     var some: [256]f32 = undefined;
     var at: u64 = 0;
     while (at < t.values) : (at += some.len) {
@@ -307,8 +307,9 @@ fn sound(t: *const weights.Tensor) bool {
 var staging: [3 * width * max_rank * 4]u8 align(64) = undefined;
 
 /// A part as lines of `line` numbers, one for each output or input.
-fn send(d: *Device, to: u64, t: *const weights.Tensor, count: u64, rank: u64, line: u64, comptime across: bool, scale: f32) Error!u64 {
+pub fn send(d: *Device, to: u64, t: *const weights.Tensor, count: u64, rank: u64, line: u64, comptime across: bool, scale: f32) Error!u64 {
     const bytes = count * line * device.width(d.operand);
+    if (bytes > staging.len) return error.OutOfMemory;
     const Job = struct {
         t: *const weights.Tensor,
         kind: u32,

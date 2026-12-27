@@ -7,6 +7,14 @@
 //!   device       the card, or the processor for tests
 //!   pipeline     all of it together
 //!
+//! Stable Diffusion XL (CreativeML Open RAIL++-M), in sdxl/, on the same card,
+//! autoencoder and samplers:
+//!   files        the parts in its one file
+//!   words, text  a prompt with weights, and the two text encoders
+//!   unet         the picture model
+//!   adapter      what follows the edges of another picture
+//!   pipeline     all of it together
+//!
 //! And two nets that look at a picture, on the processor:
 //!   cutout       what stands in front (BiRefNet, MIT)
 //!   clipseg      where the things are that words name (CLIPSeg, Apache-2.0)
@@ -34,6 +42,17 @@ pub const cutout = @import("cutout.sig");
 pub const clip_words = @import("clip_words.sig");
 pub const clipseg = @import("clipseg.sig");
 
+pub const sdxl = struct {
+    pub const files = @import("sdxl/files.sig");
+    pub const words = @import("sdxl/words.sig");
+    pub const text = @import("sdxl/text.sig");
+    pub const unet = @import("sdxl/unet.sig");
+    pub const adapter = @import("sdxl/adapter.sig");
+    pub const lora = @import("sdxl/lora.sig");
+    pub const schedule = @import("sdxl/schedule.sig");
+    pub const pipeline = @import("sdxl/pipeline.sig");
+};
+
 /// Memory straight from the system: too much for a program's image.
 pub const System = struct {
     extern "kernel32" fn VirtualAlloc(?*anyopaque, usize, u32, u32) callconv(.winapi) ?[*]align(4096) u8;
@@ -60,6 +79,15 @@ pub fn mapFile(io: std.Io, path: []const u8) !std.Io.File.MemoryMap {
 }
 
 test {
+    _ = sdxl.files;
+    _ = sdxl.words;
+    _ = sdxl.text;
+    _ = sdxl.unet;
+    _ = sdxl.adapter;
+    _ = sdxl.lora;
+    _ = sdxl.schedule;
+    _ = sdxl.pipeline;
+    _ = vae;
     _ = schedule;
     _ = pipeline;
     _ = lora;
