@@ -1,7 +1,9 @@
-//! Speech with any voice, music, recordings in another voice, and recordings
-//! taken apart, on an NVIDIA card: VoxCPM2 (Apache-2.0), ACE-Step 1.5 (MIT),
-//! Chatterbox's speech and converter (MIT), Kim's Mel-Band RoFormer (MIT) and
-//! Mini-BS-RoFormer (MIT).
+//! Speech with any voice, music, recordings in another voice, recordings
+//! taken apart, made-up scenes and sounds, songs sung by another voice, and
+//! recordings in a voice that was trained with RVC (MIT), on an NVIDIA card: VoxCPM2 (Apache-2.0), ACE-Step 1.5 (MIT), Chatterbox's
+//! speech and converter (MIT), Kim's Mel-Band RoFormer (MIT),
+//! Mini-BS-RoFormer (MIT), Dasheng-AudioGen (Apache-2.0) and SoulX-Singer
+//! (Apache-2.0).
 //!
 //!   speaker   all of it together: files, voices, pieces of a text
 //!   voice     the networks that turn text into latents of sound
@@ -18,12 +20,18 @@
 //!   voices/   a recording in another voice: converter puts all together;
 //!             a text said by a voice, with intensity: speech does
 //!   stems/    a recording's parts, as voice and drums: separator does it all
+//!   scene/    a scene or a sound from its description: scenes does it all
+//!   singing/  a song sung by another voice: singer does it all
+//!   rvc/      a recording in a voice's file of RVC: changer does it all
 const std = @import("std");
 pub const speaker = @import("speaker.sig");
 pub const musician = @import("music/musician.sig");
 pub const converter = @import("voices/converter.sig");
 pub const speech = @import("voices/speech.sig");
 pub const separator = @import("stems/separator.sig");
+pub const scenes = @import("scene/scenes.sig");
+pub const singer = @import("singing/singer.sig");
+pub const changer = @import("rvc/changer.sig");
 pub const words = @import("music/words.sig");
 pub const qwen = @import("music/qwen.sig");
 pub const voice = @import("voice.sig");
@@ -72,4 +80,22 @@ test {
     _ = separator;
     _ = separator.waves;
     _ = separator.former;
+    _ = scenes;
+    _ = scenes.files;
+    _ = scenes.reader;
+    _ = scenes.painter;
+    _ = scenes.sounder;
+    _ = singer;
+    _ = singer.files;
+    _ = singer.rows;
+    _ = singer.pitch;
+    _ = singer.content;
+    _ = singer.painter;
+    _ = singer.sounder;
+    _ = changer;
+    _ = changer.files;
+    _ = changer.said;
+    _ = changer.way;
+    _ = changer.throat;
+    _ = changer.index;
 }

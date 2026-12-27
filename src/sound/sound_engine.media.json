@@ -227,7 +227,7 @@
     },
     {
      "id": "key",
-     "name": "Key",
+     "name": "Key of the song",
      "help": "Such as C# minor or Bb major. Empty: as the planner finds.",
      "kind": "text"
     },
@@ -619,6 +619,213 @@
      "min": 0,
      "max": 600,
      "step": 5,
+     "usual": 0
+    }
+   ]
+  },
+  {
+   "id": "dasheng-audiogen",
+   "name": "Dasheng AudioGen",
+   "license": "Apache-2.0",
+   "note": "Makes up a sound or a scene of up to ten seconds from an English description: sounds, music, a place, and somebody who speaks in it. The voice is described, not copied. One channel at 16 kHz.",
+   "tip": "Describe in English what is heard, in one sentence. The fields for sounds, music and place make it more exact.",
+   "path": "C:\\Just-Things\\Projects\\Models\\dasheng-audiogen",
+   "memory_mb": 2700,
+   "tasks": [
+    "music",
+    "speech"
+   ],
+   "music_ways": [
+    "effect"
+   ],
+   "lyrics": "never",
+   "instrumental": "never",
+   "max_text": 1000,
+   "min_seconds": 1,
+   "max_seconds": 10,
+   "seconds": 10,
+   "max_count": 4,
+   "options": [
+    {
+     "id": "scene",
+     "name": "The scene",
+     "help": "For a text that is spoken: where somebody speaks and what happens around, in English. A detective speaks while heavy rain falls and a saxophone plays.",
+     "kind": "text",
+     "task": "speech"
+    },
+    {
+     "id": "speaker",
+     "name": "Who speaks",
+     "help": "The voice in English words: a gritty deep male voice. Empty: the model chooses.",
+     "kind": "text",
+     "task": "speech"
+    },
+    {
+     "id": "sounds",
+     "name": "Single sounds",
+     "help": "In English: heavy rain hitting the pavement. May stay empty.",
+     "kind": "text"
+    },
+    {
+     "id": "background",
+     "name": "Music behind it",
+     "help": "In English: a melancholic solo saxophone. May stay empty.",
+     "kind": "text"
+    },
+    {
+     "id": "place",
+     "name": "The place",
+     "help": "What is heard of the surroundings, in English: a distant city at night. May stay empty.",
+     "kind": "text"
+    },
+    {
+     "id": "steps",
+     "name": "Steps",
+     "help": "Its makers take 25. Fewer are quicker and rougher.",
+     "kind": "number",
+     "min": 5,
+     "max": 100,
+     "step": 1,
+     "usual": 25
+    },
+    {
+     "id": "guidance",
+     "name": "Guidance by the description",
+     "help": "High keeps closer to the words. 1 is without guidance.",
+     "kind": "number",
+     "min": 1,
+     "max": 10,
+     "step": 0.5,
+     "usual": 5
+    }
+   ]
+  },
+  {
+   "id": "soulx-singer",
+   "name": "SoulX-Singer",
+   "license": "Apache-2.0",
+   "note": "Sings a song again in another voice, with its words, melody and timing. The singer alone, without music.",
+   "tip": "A song with music goes through \"Separate\" first; use the voice it gives. Ten to thirty clear seconds of the other voice work best, sung rather than spoken.",
+   "path": "C:\\Just-Things\\Projects\\Models\\soulx-singer",
+   "memory_mb": 1900,
+   "tasks": [
+    "convert"
+   ],
+   "clone": true,
+   "max_input_s": 300,
+   "options": [
+    {
+     "id": "match",
+     "name": "Match the voice's pitch",
+     "help": "Measures both and moves the song by whole half tones to where the voice sings. Off keeps the song's key.",
+     "kind": "toggle",
+     "usual": 1
+    },
+    {
+     "id": "pitch",
+     "name": "Pitch in half tones",
+     "help": "Moves the song, on top of the matching: 12 is an octave higher.",
+     "kind": "number",
+     "min": -36,
+     "max": 36,
+     "step": 1,
+     "usual": 0
+    },
+    {
+     "id": "guidance",
+     "name": "Closeness to the voice",
+     "help": "High keeps closer to the voice and the melody and may sound rougher; 1 to 3 work best. 0 is twice as fast.",
+     "kind": "number",
+     "min": 0,
+     "max": 10,
+     "step": 0.1,
+     "usual": 1
+    },
+    {
+     "id": "steps",
+     "name": "Steps",
+     "help": "More steps take longer and are sometimes cleaner.",
+     "kind": "number",
+     "min": 1,
+     "max": 100,
+     "step": 1,
+     "usual": 32
+    }
+   ]
+  },
+  {
+   "id": "rvc",
+   "name": "RVC voices",
+   "license": "MIT",
+   "note": "Speaks or sings a recording again in a voice that was trained with RVC. You bring the voice's file; none comes with the app.",
+   "tip": "One voice alone, without music: a song goes through \"Separate\" first. Use only voices whose owner agrees.",
+   "path": "C:\\Just-Things\\Projects\\Models\\rvc",
+   "memory_mb": 800,
+   "tasks": [
+    "convert"
+   ],
+   "max_input_s": 300,
+   "options": [
+    {
+     "id": "voice_model",
+     "name": "File of the voice",
+     "help": "What RVC's training writes: \"C:\\Files\\anna.pth\". A name without a folder is looked for in the folder voices beside the model's files.",
+     "kind": "text"
+    },
+    {
+     "id": "voice_index",
+     "name": "Index of the voice",
+     "help": "The file whose name begins with \"added\", if the voice has one. Only used when the blend is above 0.",
+     "kind": "text"
+    },
+    {
+     "id": "pitch",
+     "name": "Pitch in half tones",
+     "help": "12 is an octave higher. A man's recording in a woman's voice often needs 12, the other way -12.",
+     "kind": "number",
+     "min": -24,
+     "max": 24,
+     "step": 1,
+     "usual": 0
+    },
+    {
+     "id": "blend",
+     "name": "Index blend",
+     "help": "How much of what is said is taken from the voice's own recordings. High sounds more like the voice and may slur words.",
+     "kind": "number",
+     "min": 0,
+     "max": 1,
+     "step": 0.01,
+     "usual": 0
+    },
+    {
+     "id": "protect",
+     "name": "Consonant protection",
+     "help": "Keeps breaths and consonants out of the blend: low protects them most, 0.5 not at all. Without a blend it changes nothing.",
+     "kind": "number",
+     "min": 0,
+     "max": 0.5,
+     "step": 0.01,
+     "usual": 0.33
+    },
+    {
+     "id": "envelope",
+     "name": "Volume envelope",
+     "help": "0 is as loud as your recording at each moment, 1 as loud as the voice comes out.",
+     "kind": "number",
+     "min": 0,
+     "max": 1,
+     "step": 0.01,
+     "usual": 0.25
+    },
+    {
+     "id": "speaker_number",
+     "name": "Speaker in the file",
+     "help": "Only for files that were trained with several speakers, counted from 0.",
+     "kind": "number",
+     "min": 0,
+     "max": 109,
+     "step": 1,
      "usual": 0
     }
    ]

@@ -14,14 +14,14 @@ const Complex = [2]f32;
 
 /// The discrete Fourier transform of `n` numbers, by factors of n one after
 /// the other (Cooley and Tukey 1965).
-fn Fourier(comptime n: usize) type {
+pub fn Fourier(comptime n: usize) type {
     return struct {
         var turns: [n]Complex = undefined;
         /// Hann's window, of which the end is the next one's beginning.
-        var hann: [n]f32 = undefined;
+        pub var hann: [n]f32 = undefined;
         var ready = false;
 
-        fn init() void {
+        pub fn init() void {
             if (ready) return;
             for (&turns, &hann, 0..) |*t, *w, k| {
                 const angle = tau * @as(f64, @floatFromInt(k)) / n;
@@ -31,7 +31,7 @@ fn Fourier(comptime n: usize) type {
             ready = true;
         }
         /// power[k] = |sum of x[i] e^(-2 pi i k / n)|^2 for k up to n / 2.
-        fn power(x: *const [n]f32, out: []f32) void {
+        pub fn power(x: *const [n]f32, out: []f32) void {
             var y: [n]Complex = undefined;
             go(n, x, 1, &y);
             for (out, y[0..out.len]) |*p, c| p.* = c[0] * c[0] + c[1] * c[1];
@@ -68,7 +68,7 @@ fn Fourier(comptime n: usize) type {
 
 /// Index of the sample that a place outside lies on when the sound is folded
 /// back at its ends, which are not doubled.
-fn folded(i: i64, n: usize) usize {
+pub fn folded(i: i64, n: usize) usize {
     const last: i64 = @intCast(n - 1);
     if (last == 0) return 0;
     const k = @mod(i, 2 * last);
@@ -123,10 +123,10 @@ const size = 1920;
 const bins = size / 2 + 1;
 
 /// Slaney's scale: even up to 1000 Hz, then by equal parts of an octave.
-fn slaney(hz: f64) f64 {
+pub fn slaney(hz: f64) f64 {
     return if (hz < 1000) hz * 3 / 200 else 15 + @log(hz / 1000) * 27 / @log(6.4);
 }
-fn slaneyHz(mel: f64) f64 {
+pub fn slaneyHz(mel: f64) f64 {
     return if (mel < 15) mel * 200 / 3 else 1000 * @exp((mel - 15) * @log(6.4) / 27);
 }
 var painter_filters: [pitches * bins]f32 = undefined;

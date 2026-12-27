@@ -1,9 +1,12 @@
 //! Speech with described and copied voices, dialogue and changed words, speech
 //! with intensity (sound_engine_teller.sig), music
 //! (sound_engine_music.sig), recordings in another voice
-//! (sound_engine_voices.sig) and taken apart (sound_engine_stems.sig), on an
-//! NVIDIA card, as a child process: the protocol of src/core/
-//! media_protocol.sig on standard input and output, logs on standard error.
+//! (sound_engine_voices.sig) and taken apart (sound_engine_stems.sig), sounds
+//! and scenes from a description (sound_engine_scenes.sig), songs sung by
+//! another voice (sound_engine_singer.sig), recordings in a voice that was
+//! trained with RVC (sound_engine_rvc.sig), on an NVIDIA card, as a child
+//! process: the protocol of src/core/media_protocol.sig on standard
+//! input and output, logs on standard error.
 //!
 //!   sound_engine [--manifest FILE] [--models FOLDER] [--threads N] [--card N] [--processor]
 //!
@@ -27,6 +30,9 @@ const music = @import("sound_engine_music.sig");
 const voices = @import("sound_engine_voices.sig");
 const stems = @import("sound_engine_stems.sig");
 const teller = @import("sound_engine_teller.sig");
+const scenes = @import("sound_engine_scenes.sig");
+const singer = @import("sound_engine_singer.sig");
+const rvc = @import("sound_engine_rvc.sig");
 const Pool = @import("task_pool").Pool;
 
 pub const gen = sound.gen;
@@ -165,6 +171,12 @@ pub const Loaded = struct {
     stems: bool = false,
     /// The speech of sound_engine_teller.sig.
     teller: bool = false,
+    /// The sounds of sound_engine_scenes.sig.
+    scenes: bool = false,
+    /// The songs of sound_engine_singer.sig.
+    singer: bool = false,
+    /// The trained voices of sound_engine_rvc.sig.
+    rvc: bool = false,
 
     pub fn drop(self: *Loaded) void {
         self.which = null;
@@ -176,6 +188,12 @@ pub const Loaded = struct {
         self.stems = false;
         if (self.teller) teller.close();
         self.teller = false;
+        if (self.scenes) scenes.close();
+        self.scenes = false;
+        if (self.singer) singer.close();
+        self.singer = false;
+        if (self.rvc) rvc.close();
+        self.rvc = false;
         if (self.card) Static.card.close();
         self.card = false;
         if (self.memory) |m| System.give(m);
@@ -436,6 +454,19 @@ pub const Options = struct {
     overlap: ?bool = null,
     // Speech with intensity.
     intensity: ?f64 = null,
+    // Scenes and sounds: what else is heard.
+    scene: []const u8 = "",
+    speaker: []const u8 = "",
+    sounds: []const u8 = "",
+    background: []const u8 = "",
+    place: []const u8 = "",
+    // Voices trained with RVC: their files, and how they are used.
+    voice_model: []const u8 = "",
+    voice_index: []const u8 = "",
+    blend: ?f64 = null,
+    protect: ?f64 = null,
+    envelope: ?f64 = null,
+    speaker_number: ?f64 = null,
 };
 const Copy = enum { automatic, exactly, colour, instructed };
 const copies = [_]struct { []const u8, Copy }{ .{ "Automatic", .automatic }, .{ "Exactly, with its words", .exactly }, .{ "Only the sound of the voice", .colour }, .{ "By instruction", .instructed } };
@@ -539,6 +570,9 @@ fn work(job: *Job) !void {
     const m = &Static.manifest.models.items[which];
     if (!m.can(r.task) or r.workflow != .create) return job.refuse(.unsupported_option, "This model can not do this.");
     try readOptions(job, m);
+    if (scenes.isOne(m)) return scenes.work(job, which);
+    if (singer.isOne(m)) return singer.work(job, which);
+    if (rvc.isOne(m)) return rvc.work(job, which);
     if (r.task == .music) return music.work(job, which);
     if (r.task == .convert) return voices.work(job, which);
     if (r.task == .separate) return stems.work(job, which);

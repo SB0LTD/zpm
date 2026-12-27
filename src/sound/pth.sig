@@ -69,6 +69,9 @@ pub const File = struct {
     bytes: []const u8 = "",
     tensors: [max_tensors]Tensor = undefined,
     count: usize = 0,
+    /// The samples a second that a file of a voice names beside its tensors
+    /// under "sr", as "48k" or as 48000; 0: it names none.
+    rate: u32 = 0,
 
     /// Parts called ".../data/NUMBER".
     parts: [max_parts][]const u8 = undefined,
@@ -84,6 +87,7 @@ pub const File = struct {
     pub fn open(self: *File, bytes: []const u8) Error!void {
         self.bytes = bytes;
         self.count = 0;
+        self.rate = 0;
         self.used = 0;
         self.high = 0;
         self.memo_n = 0;
@@ -372,8 +376,22 @@ pub const File = struct {
             },
         }
     }
+    fn rateOf(v: Value) u32 {
+        switch (v) {
+            .int => |x| return std.math.cast(u32, x) orelse 0,
+            .text => |x| {
+                const short_form = std.mem.endsWith(u8, x, "k");
+                const whole = std.fmt.parseInt(u32, if (short_form) x[0 .. x.len - 1] else x, 10) catch return 0;
+                return if (short_form) std.math.mul(u32, whole, 1000) catch 0 else whole;
+            },
+            else => return 0,
+        }
+    }
     fn named(self: *File, key: Value, v: Value) Error!void {
-        if (v != .tensor) return;
+        if (v != .tensor) {
+            if (key == .text and std.mem.eql(u8, key.text, "sr")) self.rate = rateOf(v);
+            return;
+        }
         if (key != .text or key.text.len == 0) return error.Refused;
         if (self.tensors[v.tensor].name.len != 0 or self.called(key.text) != null) return error.Refused;
         self.tensors[v.tensor].name = key.text;
@@ -535,4 +553,11 @@ test "pth: programs and broken files are refused" {
         Test.open(bad[0..good.len]) catch {};
     };
     for (0..good.len) |n| Test.open(good[0..n]) catch {};
+}
+
+test "sound: the rate that a voice's file names" {
+    try testing.expectEqual(@as(u32, 48_000), File.rateOf(.{ .text = "48k" }));
+    try testing.expectEqual(@as(u32, 40_000), File.rateOf(.{ .int = 40_000 }));
+    try testing.expectEqual(@as(u32, 32_000), File.rateOf(.{ .text = "32000" }));
+    for ([_]Value{ .nothing, .{ .int = -1 }, .{ .text = "k" }, .{ .text = "9999999k" } }) |x| try testing.expectEqual(@as(u32, 0), File.rateOf(x));
 }
