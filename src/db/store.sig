@@ -2161,6 +2161,9 @@ pub fn Store(comptime Raw: type) type {
                 // statement (valueSession): without it a serialized read
                 // printed bytea in hex under bytea_output = escape.
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "bytea_escape")) raw.session.bytea_escape = self.byteaEscape();
+                // As bytea_output: composite values print with it too.
+                if (comptime has_engine_session and @hasField(@TypeOf(raw.session), "composite_mismatch") and @hasDecl(Raw, "compositeMismatch"))
+                    raw.session.composite_mismatch = Raw.compositeMismatch(&self.engine_session);
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "entropy")) raw.session.entropy = self.store.entropy;
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "sleep")) raw.session.sleep = self.store.sleep;
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "monotonic_clock")) raw.session.monotonic_clock = self.store.monotonic_clock;
@@ -2724,6 +2727,15 @@ pub fn Store(comptime Raw: type) type {
                 if (comptime @hasDecl(Raw, "ReadContext") and @hasDecl(Raw.ReadContext, "errorReport")) if (self.read_context) |context|
                     return context.errorReport(err);
                 return self.store.database.errorReport(err);
+            }
+
+            /// The report that describes an error of formatting a result's
+            /// values: they are written after their statement, whose session
+            /// describes nothing any more.
+            pub fn outputReport(self: *Connection) ?*ErrorReport {
+                if (comptime ErrorReport == void) return null;
+                if (comptime @hasDecl(Raw, "ReadContext") and @hasDecl(Raw.ReadContext, "errorReport")) if (self.read_context) |context| return &context.messages;
+                return &self.store.database.messages;
             }
 
             /// Start describing an error the session raises itself: in the

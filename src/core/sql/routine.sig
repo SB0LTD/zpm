@@ -31,6 +31,7 @@ const dml = @import("dml.sig");
 const routine_catalog = @import("routine_catalog.sig");
 const catalog_objects = @import("catalog_objects.sig");
 const value_module = @import("value.sig");
+const record_module = @import("record.sig");
 const messages = @import("messages.sig");
 const array_module = @import("array.sig");
 const polymorphic = @import("polymorphic.sig");
@@ -3096,10 +3097,13 @@ pub fn Routines(comptime config: types.Config) type {
             /// No statement runs (err_stmt NULL: the end of the body was
             /// reached); the context names the function only.
             outside: bool = false,
-            /// The RETURN value is being cast to the function's result type
-            /// (err_stmt NULL, err_text "while casting return value to
-            /// function's return type").
-            casting: bool = false,
+            /// PostgreSQL's err_text once no statement runs (err_stmt
+            /// NULL): "while casting return value to function's return
+            /// type", "during function exit". Empty: a statement runs.
+            err_text: []const u8 = "",
+            /// The function has returned its value and the caller reads it
+            /// (a trigger's row): the context does not name the function.
+            hidden: bool = false,
             /// The expression being evaluated (an assignment's text runs
             /// from its target).
             expr_start: usize = 0,
@@ -4343,8 +4347,16 @@ pub fn Routines(comptime config: types.Config) type {
                     const layout = value_module.compositeLayout(self.host.routineSession(), @intCast(item.typmod)) orelse return error.UndefinedObject;
                     var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
                     var column: usize = 0;
+                    // Missing columns are NULL, extra ones ignored
+                    // (exec_move_row_from_fields).
+                    defer capture.count = column;
                     while (fields.next()) |field| : (column += 1) {
-                        if (column == capture.count) break;
+                        if (column == capture.cells.len) return error.ColumnCapacity;
+                        if (column >= capture.count) {
+                            capture.cells[column] = .null_value;
+                            capture.tys[column] = .unknown;
+                            continue;
+                        }
                         if (capture.tys[column] != .record or types.typeFromOid(field.oid) == null) continue;
                         if (capture.cells[column] != .null_value) capture.cells[column] = try E.cast(capture.cells[column], .record, .text, -1, self.host.routineSession());
                         capture.tys[column] = .unknown;
@@ -4507,9 +4519,20 @@ pub fn Routines(comptime config: types.Config) type {
                 /// and a domain's constraints are the caller's (D.store).
                 fn castValue(self: *Self, value: V.Cell, from: types.Type, to: types.Type, typmod: i32) Error!V.Cell {
                     var cell = value;
+                    // A row of another type: its fields by position.
+                    if (cell == .record and to == .record and typmod > 0 and V.Records.typeOf(cell.record.slice()) != @as(u32, @intCast(typmod)))
+                        return self.moveRecord(cell, @intCast(typmod));
                     // An enum's typmod is its type: labels are read with it
-                    // (domain-routines lane).
-                    const enum_typmod: i32 = if (types.enumType(to)) typmod else -1;
+                    // (domain-routines lane); so are a composite type's, and
+                    // an array of one's or a range over one's, fields.
+                    const enum_typmod: i32 = if (types.enumType(to) or to == .record or types.recordArray(to) or types.recordRangeType(to)) typmod else -1;
+                    // Another kind of array, or rows of another type, become
+                    // an array of a composite type through array_in.
+                    if (cell == .array and types.recordArray(to) and typmod > 0 and (!types.recordArray(from) or otherElements(&cell, @intCast(typmod)))) {
+                        const session = self.host.routineSession();
+                        const text = try E.cast(cell, from, .text, -1, session);
+                        return E.cast(text, .text, to, typmod, session);
+                    }
                     // Another enum type converts through its text, as
                     // PL/pgSQL's I/O coercion.
                     const other_enum = cell == .enum_value and to == .enum_value and typmod > 0 and @as(i64, cell.enum_value.type_oid) != typmod;
@@ -4528,6 +4551,107 @@ pub fn Routines(comptime config: types.Config) type {
                         cell = try E.cast(cell, .text, to, enum_typmod, self.host.routineSession());
                     }
                     return cell;
+                }
+
+                /// Whether an array's rows are of another type than `oid`.
+                fn otherElements(cell: *const V.Cell, oid: u32) bool {
+                    var items = V.Arrays.Reader.init(cell.array.slice());
+                    var element: V.Cell = undefined;
+                    while (items.next(&element)) {
+                        if (element == .record) return V.Records.typeOf(element.record.slice()) != oid;
+                    }
+                    return false;
+                }
+
+                /// The variable an expression consists of, if any.
+                fn plainVariable(self: *const Self, span: Span) ?usize {
+                    return self.frame.variables.find(std.mem.trim(u8, self.source[span.start..span.end], " \t\r\n"));
+                }
+
+                /// Whether an expression is one function call: PL/pgSQL
+                /// takes over the row a function made without looking at it.
+                fn loneCall(text: []const u8) bool {
+                    var at: usize = 0;
+                    while (at < text.len and (std.ascii.isAlphanumeric(text[at]) or text[at] == '_' or text[at] == '.')) at += 1;
+                    if (at == 0 or at == text.len or text[at] != '(' or std.ascii.eqlIgnoreCase(text[0..at], "row")) return false;
+                    var depth: usize = 0;
+                    var quoted = false;
+                    while (at < text.len) : (at += 1) {
+                        if (text[at] == '\'') quoted = !quoted;
+                        if (quoted) continue;
+                        if (text[at] == '(') depth += 1;
+                        if (text[at] == ')') {
+                            depth -= 1;
+                            if (depth == 0) return at + 1 == text.len;
+                        }
+                    }
+                    return false;
+                }
+
+                /// exec_move_row_from_datum of a row of a named type into a
+                /// record variable. The variable keeps the definition its
+                /// type had when it was first used: another variable's row
+                /// must have the same one (check_record_tupdescs_match,
+                /// 55000), a value formed later than it is outdated
+                /// (heap_datum_check, 22P07). False: the variable has the
+                /// value already.
+                noinline fn moveNamed(self: *Self, place: Target, value: *V.Cell, span: Span) Error!bool {
+                    const bytes = value.record.slice();
+                    const oid = V.Records.typeOf(bytes);
+                    if (oid == types.record_oid) return true;
+                    const session = self.host.routineSession();
+                    const source = self.plainVariable(span);
+                    if (source != null and source.? == place.index) return false;
+                    const held = &self.frame.cells[place.index];
+                    const same = held.* == .record and V.Records.typeOf(held.record.slice()) == oid;
+                    if (same or (place.typmod > 0 and @as(u32, @intCast(place.typmod)) == oid)) {
+                        const given = record_module.stampOf(bytes);
+                        const kept = if (same) record_module.stampOf(held.record.slice()) else Io.typeStamp(session, oid);
+                        if (!given.eql(kept)) {
+                            if (source != null) {
+                                if (given.dropped != kept.dropped or !sameFields(session, bytes, oid, if (same) held.record.slice() else null)) return self.incompatible();
+                            } else if (same and given.version > kept.version and !loneCall(std.mem.trim(u8, self.source[span.start..span.end], " \t\r\n")))
+                                try Io.recordMismatch(session, "using outdated tuple descriptor when deforming row type");
+                        } else if (same and place.typmod > 0) {
+                            try self.store(place, value.*, false);
+                            return false;
+                        }
+                    }
+                    // A `record` variable's fields are read by today's names.
+                    if (place.typmod <= 0) value.* = try Io.currentValue(value.*, session);
+                    return true;
+                }
+
+                /// compatible_tupdescs: the fields of row `bytes` are those
+                /// of `held`, else of type `oid` as it is now.
+                fn sameFields(session: anytype, bytes: []const u8, oid: u32, held: ?[]const u8) bool {
+                    var given = V.Records.Reader.init(bytes);
+                    var item: V.Records.Field = .{};
+                    if (held) |row| {
+                        var kept = V.Records.Reader.init(row);
+                        var other: V.Records.Field = .{};
+                        if (given.total != kept.total) return false;
+                        while (given.next(&item) and kept.next(&other)) {
+                            if (item.data_type != other.data_type or (item.typmod != other.typmod and other.typmod >= 0)) return false;
+                        }
+                        return true;
+                    }
+                    const layout = value_module.compositeLayout(session, oid) orelse return false;
+                    var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
+                    while (fields.next()) |field| {
+                        if (!given.next(&item)) return false;
+                        const typed = types.oidType(field.oid, field.typmod) orelse return false;
+                        if (item.data_type != types.dataTypeOf(typed.ty) or (item.typmod != typed.typmod and typed.typmod >= 0)) return false;
+                    }
+                    return given.index == given.total;
+                }
+
+                noinline fn incompatible(self: *Self) Error {
+                    var diag: Diagnostics = .{ .active = true, .err = error.ObjectNotInPrerequisiteState, .state = "55000".* };
+                    setText(&diag.message, "assigned value is incompatible with the variable's type");
+                    setText(&diag.detail, "A variable can retain the type definition established when it was first used.");
+                    self.host.routineRaise(&diag);
+                    return error.ObjectNotInPrerequisiteState;
                 }
 
                 /// exec_move_row into a variable of composite type `oid`: the
@@ -4563,6 +4687,8 @@ pub fn Routines(comptime config: types.Config) type {
                     return .{ .record = out };
                 }
 
+                const casting_text = "while casting return value to function's return type";
+
                 /// The record a RETURN / RETURN NEXT gives a function
                 /// returning a composite type or `record`: a non-composite
                 /// value is 42804 (exec_stmt_return / exec_stmt_return_next);
@@ -4586,16 +4712,19 @@ pub fn Routines(comptime config: types.Config) type {
                     // The error context is captured after this returns: an
                     // error keeps "while casting return value" (as
                     // resultValue does), success clears it.
-                    if (!next) self.current.casting = true;
+                    if (!next) self.current.err_text = casting_text;
                     var cell = value;
-                    if (column.typmod > 0) {
+                    // RETURN of a value of the result's own type hands it
+                    // over unread: the caller finds out what an ALTER TYPE
+                    // did to it (the host makes it current).
+                    if (column.typmod > 0 and (next or V.Records.typeOf(value.record.slice()) != @as(u32, @intCast(column.typmod)))) {
                         const text = std.mem.trim(u8, self.source[span.start..span.end], " \t\r\n");
                         const variable = next and self.frame.variables.find(text) != null;
                         const message: []const u8 = if (variable) "wrong record type supplied in RETURN NEXT" else "returned record type does not match expected record type";
                         cell = try self.positionalRecord(cell, @intCast(column.typmod), message, text);
                     }
                     const stored = try D.storeValue(column, cell, session);
-                    self.current.casting = false;
+                    self.current.err_text = "";
                     return self.ownLong(stored);
                 }
 
@@ -4606,8 +4735,18 @@ pub fn Routines(comptime config: types.Config) type {
                 /// columns. Not a record: 42804.
                 noinline fn triggerRowResult(self: *Self, span: Span) Error!Record {
                     self.noteExpression(span, false);
-                    const value = try Io.currentValue(try self.host.routineEvaluate(self.frame, self.source, span.start, span.end, null), self.host.routineSession());
-                    if (value == .null_value) return .null_row;
+                    const returned = try self.host.routineEvaluate(self.frame, self.source, span.start, span.end, null);
+                    // plpgsql_exec_trigger looks at the row after the body
+                    // ("during function exit"); a variable's row is only
+                    // read once the function is over.
+                    self.current.err_text = "during function exit";
+                    self.current.hidden = self.plainVariable(span) != null;
+                    const value = try Io.currentValue(returned, self.host.routineSession());
+                    self.current.hidden = false;
+                    if (value == .null_value) {
+                        self.current.err_text = "";
+                        return .null_row;
+                    }
                     if (value != .record) return self.runFailure(error.TypeMismatch, "42804", "cannot return non-composite value from function returning composite type", .{});
                     const table = self.frame.variables.record_table orelse return error.UnsupportedStatement;
                     const message = "returned row structure does not match the structure of the triggering table";
@@ -4633,6 +4772,7 @@ pub fn Routines(comptime config: types.Config) type {
                             }) catch "");
                         }
                     }
+                    self.current.err_text = "";
                     // DELETE has no NEW: a row only says the delete goes on.
                     if (self.frame.new == null) return .old;
                     reader = V.Records.Reader.init(bytes);
@@ -4771,9 +4911,9 @@ pub fn Routines(comptime config: types.Config) type {
                     var from: types.Type = .unknown;
                     const value = try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &from);
                     // plpgsql_exec_function casts the result after the body.
-                    self.current.casting = true;
+                    self.current.err_text = casting_text;
                     const stored = try D.storeValue(column, try self.castValue(value, from, to, column.typmod), self.host.routineSession());
-                    self.current.casting = false;
+                    self.current.err_text = "";
                     return self.ownLong(stored);
                 }
 
@@ -4801,10 +4941,20 @@ pub fn Routines(comptime config: types.Config) type {
                     // A reg-typed value (`TG_RELID::regclass`) into a string
                     // variable is its output function's text, the object's
                     // name (exec_cast_value's I/O conversion).
-                    const value = if (place.field == null and value_module.stringType(place.ty))
+                    var value = if (place.field == null and value_module.stringType(place.ty))
                         try self.host.routineEvaluateOutput(self.frame, self.source, span.start, span.end, &from)
                     else
                         try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &from);
+                    if (place.ty == .record and place.record == 0 and place.field == null) {
+                        // transformPLAssignStmt: a value that is no row is
+                        // coerced to the variable's type, by I/O conversion
+                        // where there is no cast (record_in reads a string).
+                        if (value != .null_value and value != .record and place.typmod > 0) {
+                            value = try self.castValue(value, if (from == .unknown and value == .text) .text else from, .record, place.typmod);
+                            from = .record;
+                        }
+                        if (value == .record and !try self.moveNamed(place, &value, span)) return .normal;
+                    }
                     try self.storeCast(place, value, from);
                     return .normal;
                 }
@@ -5170,9 +5320,12 @@ pub fn Routines(comptime config: types.Config) type {
                 /// record variable takes the whole row (and its shape);
                 /// otherwise columns go to the targets in order, missing
                 /// ones NULL and extra ones ignored. No row: NULLs.
-                fn assignRow(self: *Self, targets: []const Target, capture: *const Capture) Error!void {
+                fn assignRow(self: *Self, targets: []const Target, capture: *Capture) Error!void {
                     const lone = targets[0];
-                    if (targets.len == 1 and lone.record == 0 and lone.field == null and lone.ty == .record and !(capture.count == 1 and capture.tys[0] == .record)) {
+                    if (targets.len == 1 and lone.record == 0 and lone.field == null and lone.ty == .record) {
+                        // A row value as the only column is the first field,
+                        // as for SELECT INTO.
+                        if (lone.typmod > 0 and capture.rows != 0) try self.ioRecordColumns(lone, capture);
                         const row = if (capture.rows == 0) V.Cell.null_value else try self.rowRecord(lone, capture);
                         if (lone.typmod <= 0) {
                             self.frame.cells[lone.index] = row;
@@ -5192,6 +5345,11 @@ pub fn Routines(comptime config: types.Config) type {
                     try self.host.routineContextEnter(.{ .kind = .statement, .source = std.mem.trimEnd(u8, text, " \t\r\n") });
                     defer self.host.routineContextLeave();
                     return self.host.routineCursorOpen(frame, text, given, name, scroll, pinned) catch |err| {
+                        // PostgreSQL finds a row of an altered type while
+                        // the portal runs, outside the statement's context.
+                        if (self.host.routineSession().report) |report| if (report.describes(err)) if (report.sqlstate()) |state| {
+                            if (std.mem.eql(u8, state, "22P07")) return err;
+                        };
                         self.host.routineContextCapture(err);
                         return err;
                     };
@@ -6695,11 +6853,14 @@ pub fn Routines(comptime config: types.Config) type {
                     if (into_start) |at| {
                         const head = self.source[begin..at];
                         const tail = self.source[into_end..end];
-                        if (head.len + 1 + tail.len > buffer.len) return error.TextCapacity;
+                        // make_execsql_stmt blanks the clause out: positions
+                        // and the error context keep its width.
+                        const gap = into_end - at;
+                        if (head.len + gap + tail.len > buffer.len) return error.TextCapacity;
                         @memcpy(buffer[0..head.len], head);
-                        buffer[head.len] = ' ';
-                        @memcpy(buffer[head.len + 1 ..][0..tail.len], tail);
-                        text = buffer[0 .. head.len + 1 + tail.len];
+                        @memset(buffer[head.len..][0..gap], ' ');
+                        @memcpy(buffer[head.len + gap ..][0..tail.len], tail);
+                        text = buffer[0 .. head.len + gap + tail.len];
                     }
                     switch (mode) {
                         .skip => return .normal,
@@ -6843,7 +7004,7 @@ pub fn Routines(comptime config: types.Config) type {
                     for (parts.using[0..parts.using_count]) |span| {
                         var ty: types.Type = .unknown;
                         self.noteExpression(span, false);
-                        const value = try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &ty);
+                        const value = try Io.currentValue(try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &ty), self.host.routineSession());
                         const index = try frame.declare("", if (ty == .unknown) .text else ty, -1);
                         frame.cells[index] = value;
                     }

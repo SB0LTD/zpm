@@ -190,6 +190,12 @@ fn statementScans() !void {
     resetCounters();
     try query("SELECT id,grp,val,name FROM t WHERE grp <> 3 ORDER BY name || '', id LIMIT 200");
     try check(errors==0 and rows==115 and completed("SELECT 115"));
+    // A streamed statement that fails: the rows its last batch finished
+    // are sent too (3 rows a batch, the 101st row divides by zero).
+    resetCounters(); validate_rows=false;
+    try query("SELECT 1 / (101 - id) FROM t WHERE id > 0");
+    try check(errors==1 and rows==100 and commands==0 and std.mem.eql(u8,&last_sqlstate,"22012"));
+    try check(connection.transactionStatus()=='I' and !connection.resultStreamActive() and grants.charged == 0);
     // A simple-query batch of streamed statements (ids repeat across them).
     resetCounters(); validate_rows=false;
     try query("SELECT id,grp,val,name FROM t WHERE id > 0; SELECT id,grp,val,name FROM t WHERE id <= 60 ORDER BY val");

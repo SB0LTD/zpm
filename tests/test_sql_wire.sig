@@ -810,6 +810,57 @@ fn parameters() !void {
     close();
 }
 
+/// No DataRow precedes the error (PostgreSQL's RowDescription, which this
+/// server leaves out when no row was finished, is not asserted).
+fn noRows(line: []const u8) !void {
+    try check(std.mem.indexOf(u8, line, "E:ERROR:22012:division by zero") != null);
+    try check(std.mem.indexOfScalar(u8, line, ';') == null);
+}
+
+/// The rows a SELECT computed before the one that failed reach the client
+/// before the error, as PostgreSQL's executor sends them one by one.
+fn rowsBeforeError() !void {
+    _ = try startup(&.{ "user", "app" });
+    try expect(try query("CREATE TABLE fin (id int PRIMARY KEY, v int, s text)"), "C:CREATE TABLE Z:I");
+    try expect(try query("INSERT INTO fin VALUES (1, 2, 'a'), (2, 1, 'b'), (3, 0, 'c'), (4, 5, 'd')"), "C:INSERT 0 4 Z:I");
+    const failed = "T:?column?/23 ;5 ;10 E:ERROR:22012:division by zero Z:I";
+    try expect(try query("SELECT 10 / v FROM fin"), failed);
+    // An index gives the order: no Sort holds the rows back.
+    try expect(try query("SELECT 10 / v FROM fin ORDER BY id LIMIT 4"), failed);
+    try expect(try query("SELECT s, 10 / v AS q FROM fin ORDER BY id DESC LIMIT 4"), "T:s/25,q/23 ;d|2 E:ERROR:22012:division by zero Z:I");
+    // PostgreSQL computes this select list below its Sort.
+    try noRows(try query("SELECT 10 / v FROM fin ORDER BY v DESC"));
+    // The first row fails; and a later failure repeats nothing.
+    try noRows(try query("SELECT 10 / v FROM fin WHERE id = 3"));
+    // In a simple-query batch and in a transaction block.
+    try expect(try query("SELECT 7 AS a; SELECT 10 / v FROM fin"), "T:a/23 ;7 C:SELECT 1 T:?column?/23 ;5 ;10 E:ERROR:22012:division by zero Z:I");
+    try expect(try query("BEGIN"), "C:BEGIN Z:T");
+    try expect(try query("SELECT 10 / v FROM fin"), "T:?column?/23 ;5 ;10 E:ERROR:22012:division by zero Z:E");
+    try expect(try query("ROLLBACK"), "C:ROLLBACK Z:I");
+    // Extended: the rows of an Execute without a row limit.
+    var b: Builder = .{};
+    b.parse("", "SELECT 10 / v FROM fin", &.{});
+    b.bind("", "", &.{});
+    b.execute("", 0);
+    b.sync();
+    try expect(try send(b.at), "1 2 ;5 ;10 E:ERROR:22012:division by zero Z:I");
+    // EXECUTE's rows go through a tuplestore and COPY's are CopyData.
+    try expect(try query("PREPARE fin_rows AS SELECT 10 / v FROM fin"), "C:PREPARE Z:I");
+    try noRows(try query("EXECUTE fin_rows"));
+    try noRows(try query("COPY (SELECT 10 / v FROM fin) TO STDOUT"));
+    try expect(try query("SELECT count(*) FROM fin"), "T:count/20 ;4 C:SELECT 1 Z:I");
+    // A value whose output fails gives its own error: here a range whose
+    // bounds' row type was altered after they were formed.
+    try expect(try query("CREATE TABLE old_row (a text, b bytea)"), "C:CREATE TABLE Z:I");
+    try expect(try query("CREATE TYPE old_rows AS RANGE (SUBTYPE = old_row)"), "C:CREATE TYPE Z:I");
+    try expect(try query("DECLARE old_c CURSOR WITH HOLD FOR SELECT old_rows('(a,)', '(b,)')"), "C:DECLARE CURSOR Z:I");
+    try expect(try query("ALTER TABLE old_row ALTER COLUMN b TYPE text"), "C:ALTER TABLE Z:I");
+    try noRows(try query("SELECT 10 / v FROM fin WHERE id = 3"));
+    const altered = try query("FETCH NEXT FROM old_c");
+    try check(std.mem.indexOf(u8, altered, "22P07:row type of datum tuple was altered") != null);
+    close();
+}
+
 pub fn main(init: std.process.Init) !void {
     store.wall_clock = null;
     try startupSettings();
@@ -821,6 +872,7 @@ pub fn main(init: std.process.Init) !void {
     try npgsqlTypes();
     try clientInput();
     try parameters();
+    try rowsBeforeError();
     if (failures != 0) {
         std.debug.print("{d} wire mismatches\n", .{failures});
         return error.WireContractFailed;

@@ -1247,7 +1247,7 @@ pub fn Rows(comptime config: types.Config) type {
                         for (table.constraints[0..table.constraint_count]) |*constraint| {
                             const kind: []const u8 = switch (constraint.kind) {
                                 .unique => "UNIQUE",
-                                .foreign => "FOREIGN KEY",
+                                .foreign => if (self.db.addedElsewhere(table, constraint, self.snap)) continue else "FOREIGN KEY",
                                 else => continue,
                             };
                             try self.tableConstraintRow(schema, table, constraint.name.slice(), kind, constraint, if (constraint.kind == .unique) !constraint.nulls_not_distinct else null);
@@ -1384,6 +1384,7 @@ pub fn Rows(comptime config: types.Config) type {
                                     try self.keyRow(schema, constraint.name.slice(), table, column, position, null);
                                 },
                                 .foreign => {
+                                    if (self.db.addedElsewhere(table, constraint, self.snap)) continue;
                                     var parent_keys: [config.columns]S.ColumnNumber = undefined;
                                     var parent_name: [max_identifier + 8]u8 = undefined;
                                     const parent = self.visibleTable(constraint.ref_oid);
@@ -1418,7 +1419,7 @@ pub fn Rows(comptime config: types.Config) type {
                         if (!self.seesConstraints(table)) continue;
                         const schema = self.namespaceName(table.namespace);
                         for (table.constraints[0..table.constraint_count]) |*constraint| {
-                            if (constraint.kind != .foreign) continue;
+                            if (constraint.kind != .foreign or self.db.addedElsewhere(table, constraint, self.snap)) continue;
                             var parent_keys: [config.columns]S.ColumnNumber = undefined;
                             var parent_name: [max_identifier + 8]u8 = undefined;
                             const parent = self.visibleTable(constraint.ref_oid);
@@ -1515,6 +1516,7 @@ pub fn Rows(comptime config: types.Config) type {
                                     }
                                 },
                                 .foreign => {
+                                    if (self.db.addedElsewhere(table, constraint, self.snap)) continue;
                                     const parent = self.visibleTable(constraint.ref_oid) orelse continue;
                                     if (parent.relkind != 'r' and parent.relkind != 'p') continue;
                                     if (!self.hasRole(self.tableOwner(parent))) continue;
@@ -1573,6 +1575,7 @@ pub fn Rows(comptime config: types.Config) type {
                                     try self.usageRow(schema, table.name.slice(), null, schema, constraint.name.slice());
                                 },
                                 .foreign => {
+                                    if (self.db.addedElsewhere(table, constraint, self.snap)) continue;
                                     const parent = self.visibleTable(constraint.ref_oid) orelse continue;
                                     if (parent.relkind != 'r' and parent.relkind != 'p') continue;
                                     if (!self.hasRole(self.tableOwner(parent))) continue;

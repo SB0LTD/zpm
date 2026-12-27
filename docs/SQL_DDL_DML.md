@@ -365,3 +365,30 @@ PostgreSQL 18.7.
   source text in parentheses (`(lower(email))`, `(a + b)`), not
   PostgreSQL's deparsed form (`lower(email)`, `((a + b))`,
   `((g)::text)`, implicit casts after ALTER COLUMN TYPE).
+
+## ALTER TABLE on the table itself (round 23)
+
+Most ALTER TABLE forms build a changed copy of the table's definition under
+ACCESS EXCLUSIVE. These change the table itself, under PostgreSQL's locks, and
+readers of the table go on:
+
+| Statement | Lock |
+|---|---|
+| ADD FOREIGN KEY, on a table outside every partition and inheritance family | SHARE ROW EXCLUSIVE on both tables |
+| ALTER INDEX ... RENAME | SHARE UPDATE EXCLUSIVE on the index |
+| ALTER TABLE index RENAME | ACCESS EXCLUSIVE on the index alone |
+| SET / RESET of storage parameters, `fillfactor` included | SHARE UPDATE EXCLUSIVE |
+| VALIDATE CONSTRAINT, CLUSTER ON, SET STATISTICS, `n_distinct` | SHARE UPDATE EXCLUSIVE |
+
+- Until the transaction commits, other sessions see neither the new foreign key
+  in the catalogs nor an index's new name. The exceptions are EXPLAIN's text and
+  the message of a duplicate key, which name the index by its new name.
+- A statement that fails to bind because of such a change (a name in use, a
+  constraint in the way) waits for that transaction, then is bound again.
+- An index's rename also holds its table's definition: a second session's DDL
+  on the table, or its rename of another index of it, waits. pg_locks lists
+  this as an `object` lock. A 33rd rename open at once takes the old way.
+- A new `fillfactor` is for rows to come. The rows there keep their `ctid`
+  until VACUUM FULL, CLUSTER, TRUNCATE or a rewrite lays them out anew.
+- An index's name is a relation name: CREATE TABLE and ALTER TABLE ... RENAME
+  refuse it (42P07).

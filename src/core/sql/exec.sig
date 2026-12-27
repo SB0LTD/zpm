@@ -2695,6 +2695,7 @@ pub fn Exec(comptime config: types.Config) type {
                     error.QueryCanceled, error.QueryWorkLimit => return err,
                     else => return null,
                 };
+                if (span.records and !empty) try recordBounds(&ctx, path, table, &span);
                 var values: [B.index_list_capacity]V.Cell = undefined;
                 var value_count: usize = 0;
                 var long_list = false;
@@ -18318,7 +18319,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const arg = &self.pool.nodes[agg.arg];
                 if (arg.kind != .column or arg.level != 0 or arg.relation != 0) return null;
                 for (table.indexes[0..table.index_count], 0..) |*index, which| {
-                    if (!S.hasIndexTree(table, which) or index.predicate.len != 0 or index.keys[0] != arg.column) continue;
+                    if (!S.hasIndexTree(table, which) or index.predicate.len != 0 or index.keys[0] != arg.column or index.imageElement(0)) continue;
                     return @intCast(which);
                 }
                 return null;
@@ -18371,6 +18372,7 @@ pub fn Exec(comptime config: types.Config) type {
                     error.QueryCanceled, error.QueryWorkLimit => return err,
                     else => return null,
                 };
+                if (span.records and !empty) try recordBounds(&ctx, path, table, &span);
                 const row_scratch_rows = try self.work.takeRows(self.tables, 1);
                 defer self.work.giveRows(&row_scratch_rows);
                 const row_scratch = row_scratch_rows.get(0);
@@ -20619,6 +20621,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 const value = try E.eval(ctx, path.eq[i]);
                 if (value == .null_value) return true;
+                if (value == .record) span.records = true;
                 span.cells[i] = value;
             }
             if (path.ranged) {
@@ -20628,15 +20631,36 @@ pub fn Exec(comptime config: types.Config) type {
                     if (span.low == .null_value) return true;
                     span.has_low = true;
                     span.low_inclusive = path.low_inclusive;
+                    if (span.low == .record) span.records = true;
                 }
                 if (path.high != none) {
                     span.high = try E.eval(ctx, path.high);
                     if (span.high == .null_value) return true;
                     span.has_high = true;
                     span.high_inclusive = path.high_inclusive;
+                    if (span.high == .record) span.records = true;
                 }
             }
             return false;
+        }
+
+        /// Composite bounds are compared as stored bytes. A type altered
+        /// between two bounds (a domain's CHECK) leaves the first with the
+        /// old attributes: 22P07, or the value as the type is now. A bound
+        /// of another composite type than the leading column's fails at the
+        /// first entry it meets (record_cmp; binder equalityBound).
+        noinline fn recordBounds(ctx: *E.Context, path: *const B.IndexPath, table: *const S.Table, span: *S.Span) Error!void {
+            for (span.cells[0..span.eq]) |*cell| if (cell.* == .record) {
+                cell.* = try Io.currentValue(cell.*, ctx.session);
+            };
+            if (span.has_low) span.low = try Io.currentValue(span.low, ctx.session);
+            if (span.has_high) span.high = try Io.currentValue(span.high, ctx.session);
+            if (span.eq == 0 or span.cells[0] != .record or table.row_high == 0) return;
+            const column = table.indexes[path.which].keys[0];
+            if (column == S.expression_key or table.columns[column].typmod <= 0) return;
+            const stored: u32 = @intCast(table.columns[column].typmod);
+            const given = @import("record.sig").typeOid(span.cells[0].record.slice());
+            if (given != stored and given != types.record_oid) try E.sameRecordColumn(ctx, stored, given, 1);
         }
 
         /// The distinct non-NULL values of an IN list in the index
@@ -20837,6 +20861,7 @@ pub fn Exec(comptime config: types.Config) type {
                 error.QueryCanceled, error.QueryWorkLimit => return err,
                 else => return null,
             };
+            if (span.records and !empty) try recordBounds(ctx, path, table, &span);
             var values: [B.index_list_capacity]V.Cell = undefined;
             var value_count: usize = 0;
             var long_list = false;
@@ -21267,7 +21292,10 @@ pub fn Exec(comptime config: types.Config) type {
                     ctx.row = cells;
                     for (query.targets[0..width], 0..) |id, column| {
                         const n = &pool.nodes[id];
-                        free[row_index * width + column] = if (n.kind == .column) cells[n.column] else try E.eval(&ctx, id);
+                        free[row_index * width + column] = if (n.kind == .column) cells[n.column] else E.eval(&ctx, id) catch |err| {
+                            keepFinished(table, pool, query, result, free[0 .. row_index * width], row_index, err);
+                            return err;
+                        };
                     }
                 }
                 writeHeader(query, result);
@@ -21286,6 +21314,37 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 result.row_count = row_index + 1;
             }
+        }
+
+        /// The rows a select list finished before the one it failed on, for a
+        /// result whose owner sends them (Result.keep_finished): PostgreSQL's
+        /// executor has sent each row by the time it computes the next. Under
+        /// a Sort it has not (the select list is computed below it), so an
+        /// ORDER BY no index gives keeps none. Runs on the error path only.
+        noinline fn keepFinished(table: *const S.Table, pool: *const Ast.Pool, query: *const B.Select, result: anytype, staged: []const V.Cell, rows: usize, err: anyerror) void {
+            if (!result.keep_finished or rows == 0 or err == error.WouldBlock) return;
+            if (query.order_count != 0 and !query.index.ordered) {
+                const first = &pool.nodes[query.order[0].expr];
+                const primary = table.primary_column orelse return;
+                if (first.kind != .column or first.column != primary) return;
+            }
+            const width = query.count;
+            writeHeader(query, result);
+            for (0..rows) |row_index| {
+                // The cells may point at values the abort releases.
+                result.copyCells(result.rowMut(row_index)[0..width], staged[row_index * width ..][0..width]) catch {
+                    result.clear(0);
+                    return;
+                };
+            }
+            result.finished_rows = rows;
+        }
+
+        /// keepFinished for a batch, whose rows are in the result already.
+        noinline fn keepFinishedBatch(query: *const B.Select, result: anytype, err: anyerror) void {
+            if (!result.keep_finished or query.order_count != 0 or err == error.WouldBlock) return;
+            result.finished_rows = result.row_count;
+            result.row_count = 0;
         }
 
         /// Runs a statement's projected filter ahead of select() into the
@@ -21428,14 +21487,23 @@ pub fn Exec(comptime config: types.Config) type {
                     continue;
                 };
                 const cells = S.borrowRow(table, version, &row_scratch);
-                if (!ordered and !try keep(&ctx, query.where, cells)) {
-                    cursor.next += 1;
-                    continue;
+                if (!ordered) {
+                    const kept = keep(&ctx, query.where, cells) catch |err| {
+                        keepFinishedBatch(query, result, err);
+                        return err;
+                    };
+                    if (!kept) {
+                        cursor.next += 1;
+                        continue;
+                    }
                 }
                 ctx.row = cells;
                 for (query.targets[0..width], 0..) |id, column| {
                     const n = &pool.nodes[id];
-                    staged[column] = if (n.kind == .column and n.level == 0 and n.relation == 0) cells[n.column] else try E.eval(&ctx, id);
+                    staged[column] = if (n.kind == .column and n.level == 0 and n.relation == 0) cells[n.column] else E.eval(&ctx, id) catch |err| {
+                        keepFinishedBatch(query, result, err);
+                        return err;
+                    };
                 }
                 const values_start = result.values.used;
                 result.copyCells(result.rowMut(result.row_count)[0..width], staged[0..width]) catch |err| {

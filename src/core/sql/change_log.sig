@@ -79,7 +79,9 @@
 //!                     followed by its old column index u8, then the
 //!                     rewritten table: row_count u32 (every live row) and
 //!                     per row rowid u64 + its complete new row (as op 4),
-//!                     each live rowid exactly once, in any order. Op 12
+//!                     each live rowid exactly once, in any order. The
+//!                     definition may add the table's first PRIMARY KEY
+//!                     (round 23: records older replicas refused). Op 12
 //!                     records stay byte-identical; 106-114 stay reserved.
 //!   115 view_check_option (B11 wave 5): oid u32, option u8 (1 LOCAL, 2
 //!                     CASCADED). Written right after the op 1 / op 12 that
@@ -103,11 +105,14 @@
 //!                     schema where its name is free, and so may one of a
 //!                     plain table (ALTER TABLE SET SCHEMA, round 16: records
 //!                     older replicas refused) or foreign table (round 22); 126 stays reserved.
-//!    157 table_options (regression dml lane): oid u32, len u8 (1-120) and
+//!    157 table_options (regression dml lane): oid u32, len u8 (0-120) and
 //!                     the table's storage parameters ("name=value" items,
 //!                     each ended by a zero byte), written after the
 //!                     definition of a table created WITH (...). Tables
 //!                     without them keep their records byte for byte.
+//!                     Alone (round 23) it is an ALTER TABLE that changes
+//!                     only settings; length 0, which older replicas
+//!                     refuse, leaves the table none.
 //!    166 rename_sequence (regression security lane, round 12): oid u32 and
 //!                     the new name (len u8 + bytes), written after the op 14
 //!                     record of a sequence renamed (ALTER SEQUENCE / ALTER
@@ -908,6 +913,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// Also written after the rows of an op 105 (round 22).
         pub fn encodeTableOptions(writer: *Writer, table: *const S.Table, reloptions: []const u8) Error!void {
             if (reloptions.len == 0) return;
+            try encodeSettings(writer, table, reloptions);
+        }
+
+        /// Op 157 of an ALTER TABLE done in place: the whole list after it,
+        /// also an empty one.
+        pub fn encodeSettings(writer: *Writer, table: *const S.Table, reloptions: []const u8) Error!void {
             try writer.op(.table_options);
             try writer.int(u32, table.oid);
             try writer.int(u8, @intCast(reloptions.len));
@@ -1028,7 +1039,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     (@as(u8, @intFromBool(classes)) << 3) | (index.method << 4));
                 try writer.number(wide, index.key_count);
                 for (index.keyColumns()) |column| try writer.number(wide, if (column != S.expression_key) @as(usize, column) else if (wide) 0xffff else 0xff);
-                try writer.bytes(index.options[0..index.key_count]);
+                for (index.options[0..index.key_count]) |option| try writer.int(u8, option & S.Index.shown_options);
                 if (classes) try writer.bytes(index.opclasses[0..index.key_count]);
                 try writer.number(wide, index.include_count);
                 for (index.includes[0..index.include_count]) |column| try writer.number(wide, column);
@@ -1640,16 +1651,16 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 /// A live domain or enum array type (VARIADIC).
                 pub fn userArrayTypeLive(self: @This(), oid: u32) bool {
                     const overlay = &self.scratch.object_overlay;
-                    return overlay.domainArrayLive(oid) or (oid > first_oid and overlay.enumLive(oid - 1));
+                    return overlay.domainArrayLive(oid) or (oid > first_oid and overlay.enumLive(oid - 1)) or overlay.rangeArrayLive(oid);
                 }
             };
         }
 
-        /// A live domain or enum type, or an array type of one (domain-routines lane);
+        /// A live domain, enum, range or multirange type, or an array type of one;
         /// a live base or shell type or a base type's array type (round 16).
         fn scalarTypeLive(scratch: *const Scratch, oid: u32) bool {
             const overlay = &scratch.object_overlay;
-            return overlay.domainTypeLive(oid) or overlay.enumLive(oid) or (oid > first_oid and overlay.enumLive(oid - 1)) or overlay.baseTypeLive(oid);
+            return overlay.domainTypeLive(oid) or overlay.enumLive(oid) or (oid > first_oid and overlay.enumLive(oid - 1)) or overlay.baseTypeLive(oid) or overlay.rangeTypeLive(oid);
         }
 
         /// A composite column's type (its typmod) is a live composite type
@@ -2989,9 +3000,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 }
                 var expressions: usize = 0;
                 for (index.keyColumns(), index.options[0..index.key_count]) |column, option| {
-                    if (option > 3) return error.InvalidChangeRecord;
+                    if (option > S.Index.shown_options) return error.InvalidChangeRecord;
                     if (column == S.expression_key) expressions += 1 else if (column >= out.count) return error.InvalidChangeRecord;
                 }
+                for (0..index.key_count) |key| index.setOptions(key, index.options[key]);
                 const include_count = try reader.number(wide);
                 if (include_count > config.columns) return error.InvalidChangeRecord;
                 if (include_count > S.key_capacity) return error.ChangeRecordConflict;
@@ -3440,15 +3452,17 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// Op 105's rows (ddl-alter, wave 5): exactly the table's live rows,
         /// each once, complete and typed by the new definition, with unique
         /// keys. A rewritten key column leaves the database's key index
-        /// stale, so the overlay then holds every row and key of the table.
-        fn validateRewriteRows(db: anytype, scratch: *Scratch, record: []const u8, reader: *Reader, index: TableSlot, rewritten: *const [config.columns]bool, row: *V.Row, extras: *const S.Extras) Error!void {
+        /// stale, so the overlay then holds every row and key of the table;
+        /// so does a primary key the statement adds (`late`), which the
+        /// database's index does not have yet.
+        fn validateRewriteRows(db: anytype, scratch: *Scratch, record: []const u8, reader: *Reader, index: TableSlot, rewritten: *const [config.columns]bool, row: *V.Row, extras: *const S.Extras, late: bool) Error!void {
             const vt = &scratch.tables[index];
             var any = false;
             for (rewritten[0..vt.column_count]) |flag| any = any or flag;
             if (!any) return error.InvalidChangeRecord;
             const count = try reader.int(u32);
             if (count != vt.live_rows) return error.ChangeRecordConflict;
-            const rekey = if (vt.primary) |column| rewritten[column] else false;
+            const rekey = if (vt.primary) |column| late or rewritten[column] else false;
             for (scratch.rows[0..]) |*entry| {
                 if (entry.epoch == scratch.epoch and entry.table == index) entry.rewritten = false;
             }
@@ -3772,7 +3786,6 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             primary = position;
                         };
                         const late = definition.keyed() and !vt.keyed;
-                        if (late and rewrite) return error.ChangeRecordConflict;
                         if (late) {
                             const base = &db.tables[index];
                             if (vt.mutated or !vt.base or definition.primary_index_oid == 0 or
@@ -3784,14 +3797,15 @@ pub fn ChangeLog(comptime config: types.Config) type {
                                 oidTaken(db, scratch, definition.primary_index_oid, 1)) return error.ChangeRecordConflict;
                             // The table's indexes stay, but the one PRIMARY
                             // KEY USING INDEX made the key's. ATTACH PARTITION
-                            // may add the parent's other indexes.
+                            // may add the parent's other indexes, and ALTER
+                            // COLUMN TYPE builds the column's again.
                             var missing: usize = 0;
                             for (vt.index_oids[0..vt.index_count]) |old| {
                                 for (definition.extras.indexes[0..definition.extras.index_count]) |*new| {
                                     if (new.oid == old) break;
                                 } else missing += 1;
                             }
-                            if (missing > 1) return error.ChangeRecordConflict;
+                            if (missing > 1 and !rewrite) return error.ChangeRecordConflict;
                             // The key is the only index-backed constraint the
                             // ALTER adds (CHECK and FOREIGN KEY may go with it,
                             // dropped columns may take constraints away).
@@ -3821,14 +3835,22 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             // uniqueness; a key of added columns only allows
                             // one row.
                             var mapped: [config.columns]Column = undefined;
+                            // The values of a rewritten key column are in the
+                            // rows after the definition: a scalar key is
+                            // checked over them (validateRewriteRows). A
+                            // composite one with such a column is only
+                            // checked for NULLs, as a composite key is for
+                            // every other row operation.
                             var kept: usize = 0;
+                            var recomputed = false;
                             for (columns) |column| {
                                 if (column >= definition.count) return error.ChangeRecordConflict;
+                                if (rewritten[column]) recomputed = true;
                                 if (sources[column] == S.added_column) continue;
                                 mapped[kept] = sources[column];
                                 kept += 1;
                             }
-                            if (kept == 0) {
+                            if (recomputed) {} else if (kept == 0) {
                                 if (vt.live_rows > 1) return error.ChangeRecordConflict;
                             } else try validateLatePrimary(db, scratch, record, index, mapped[0..kept], base.columns[0..base.column_count]);
                             vt.late_primary = true;
@@ -3862,7 +3884,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         vt.primary = primary;
                         vt.keyed = definition.keyed();
                         vt.primary_index_oid = definition.primary_index_oid;
-                        if (rewrite) try validateRewriteRows(db, scratch, record, &reader, index, &rewritten, &row, &definition.extras);
+                        if (rewrite) try validateRewriteRows(db, scratch, record, &reader, index, &rewritten, &row, &definition.extras, late);
                     },
                     @intFromEnum(Op.view_check_option) => {
                         const index = try findVTable(scratch, try reader.int(u32));
@@ -3876,7 +3898,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const index = try findVTable(scratch, try reader.int(u32));
                         if (scratch.tables[index].relkind == 'v') return error.InvalidChangeRecord;
                         const len = try reader.int(u8);
-                        if (len == 0 or len > S.reloptions_capacity) return error.InvalidChangeRecord;
+                        if (len > S.reloptions_capacity) return error.InvalidChangeRecord;
                         var last: u8 = 0;
                         for (0..len) |_| last = try reader.int(u8);
                         if (last != 0) return error.InvalidChangeRecord;

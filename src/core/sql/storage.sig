@@ -28,6 +28,7 @@ const types = @import("types.sig");
 const value_heap = @import("value_heap.sig");
 const character = @import("character.sig");
 const index_key = @import("index_key.sig");
+const index_catalog = @import("index_catalog.sig");
 const partition_key = @import("partition_key.sig");
 const scan_zones = @import("scan_zones.sig");
 const exclusive = @import("exclusive.sig");
@@ -1057,7 +1058,8 @@ pub fn Storage(comptime config: types.Config) type {
             nulls_not_distinct: bool = false,
             key_count: ColumnNumber = 0,
             keys: [key_capacity]ColumnNumber = @splat(0),
-            /// DESC per key element (bit 0) and NULLS FIRST (bit 1).
+            /// DESC per key element (bit 0) and NULLS FIRST (bit 1), and
+            /// image_option for a record_image_ops element.
             options: [key_capacity]u8 = @splat(0),
             include_count: ColumnNumber = 0,
             includes: [key_capacity]ColumnNumber = @splat(0),
@@ -1087,6 +1089,33 @@ pub fn Storage(comptime config: types.Config) type {
             /// a definition without entries, neither planned nor enforced,
             /// until REINDEX builds it.
             pub const invalid_bit: u8 = 8;
+
+            /// `options` bit of a record_image_ops element: its composite
+            /// values are keys by their bytes. Derived from the operator
+            /// class (setOptions); neither logged nor shown.
+            pub const image_option: u8 = 4;
+            /// The options PostgreSQL has (pg_index.indoption).
+            pub const shown_options: u8 = 3;
+
+            /// Element `i`'s DESC / NULLS FIRST bits, with image_option as
+            /// its operator class says.
+            pub fn setOptions(self: *Index, i: usize, shown: u8) void {
+                const image = self.opclasses[i] == @intFromEnum(index_catalog.Opclass.record_image);
+                self.options[i] = shown | (if (image) image_option else 0);
+            }
+
+            /// Whether element `i` orders by bytes: no comparison, ORDER BY
+            /// or min / max, all of record_ops, can use it.
+            pub fn imageElement(self: *const Index, i: usize) bool {
+                return self.options[i] & image_option != 0;
+            }
+
+            /// Whether some element orders by bytes: the index's keys being
+            /// unique says nothing about equality of its columns.
+            pub fn imageKeys(self: *const Index) bool {
+                for (self.options[0..self.key_count]) |option| if (option & image_option != 0) return true;
+                return false;
+            }
 
             /// A catalog-only index (gin, gist, brin, spgist, or invalid).
             pub fn catalogOnly(self: *const Index) bool {
@@ -1272,6 +1301,9 @@ pub fn Storage(comptime config: types.Config) type {
             /// state carved from it, taken from `schema_arena` by
             /// prepareTypedRows / redefine and returned by releaseTypedRows.
             schema_block: if (dynamic_schema) []u64 else void = if (dynamic_schema) &.{} else {},
+            /// The constraint list's own block once growConstraints moved it
+            /// out of the definition block.
+            constraint_block: if (dynamic_schema) []u64 else void = if (dynamic_schema) &.{} else {},
             /// The per-column part of the ALTER that made this slot's table
             /// (Database.AlterRecord), carved with its definition.
             alter_parts: if (dynamic_schema) AlterParts else void = if (dynamic_schema) .{} else {},
@@ -2340,7 +2372,14 @@ pub fn Storage(comptime config: types.Config) type {
             if (!index.nulls_not_distinct) for (index.keyColumns()) |column| {
                 if (column != expression_key and cells[column] == .null_value) return .free;
             };
-            if (!hasIndexHash(table, which)) return scanUnique(table, index.keyColumns(), cells, own_slot, snap, control);
+            if (!hasIndexHash(table, which)) {
+                if (index.imageKeys()) {
+                    // No expression elements here: no values to read.
+                    const values: [KeyPrograms.element_capacity]V.Cell = @splat(.null_value);
+                    return scanUniqueKey(table, index, cells, &values, own_slot, snap, control);
+                }
+                return scanUnique(table, index.keyColumns(), cells, own_slot, snap, control);
+            }
             var waiting: ?u16 = null;
             if (!index.hash) {
                 // Every candidate is an entry with an equal key: a range of
@@ -2466,13 +2505,14 @@ pub fn Storage(comptime config: types.Config) type {
         /// every element (a unique index's candidates).
         fn sameKey(index: *const Index, row: *const VersionRow, cells: *const [config.columns]V.Cell, values: *const [KeyPrograms.element_capacity]V.Cell) bool {
             var ordinal: usize = 0;
-            for (index.keyColumns()) |column| {
+            for (index.keyColumns(), 0..) |column, i| {
                 if (column == expression_key) {
                     if (index.ordersExpressions() and expressionOrder(index, ordinal, row, &values[ordinal], 0) != 0) return false;
                     ordinal += 1;
                     continue;
                 }
                 if (V.compare(&row[column], &cells[column]) != 0) return false;
+                if (index.imageElement(i) and elementOrder(&row[column], &cells[column], index.options[i]) != 0) return false;
             }
             return true;
         }
@@ -2500,13 +2540,14 @@ pub fn Storage(comptime config: types.Config) type {
                 if (before != after) return true;
             }
             var ordinal: usize = 0;
-            for (index.keyColumns()) |column| {
+            for (index.keyColumns(), 0..) |column, i| {
                 if (column == expression_key) {
                     if (index.ordersExpressions() and expressionRowsOrder(index, ordinal, old, new, 0) != 0) return true;
                     ordinal += 1;
                     continue;
                 }
                 if (@as(V.CellTag, old[column]) != @as(V.CellTag, new[column]) or V.compare(&old[column], &new[column]) != 0) return true;
+                if (index.imageElement(i) and elementOrder(&old[column], &new[column], index.options[i]) != 0) return true;
             }
             return false;
         }
@@ -2658,7 +2699,11 @@ pub fn Storage(comptime config: types.Config) type {
                 if (a_null and b_null) return 0;
                 return if (a_null == (option & 2 != 0)) -1 else 1;
             }
-            const order = V.compare(a, b);
+            if (option & (1 | Index.image_option) == 0) return V.compare(a, b);
+            const order = if (option & Index.image_option != 0 and a.* == .record and b.* == .record)
+                V.Records.imageKeyOrder(a.record.slice(), b.record.slice())
+            else
+                V.compare(a, b);
             return if (option & 1 != 0) -order else order;
         }
 
@@ -3077,6 +3122,8 @@ pub fn Storage(comptime config: types.Config) type {
             has_low: bool = false,
             low_inclusive: bool = true,
             low: V.Cell = .null_value,
+            /// A bound is a composite value (exec.sig recordBounds).
+            records: bool = false,
             has_high: bool = false,
             high_inclusive: bool = true,
             high: V.Cell = .null_value,
@@ -3473,6 +3520,46 @@ pub fn Storage(comptime config: types.Config) type {
             exclusive.require();
             table.constraint_count = constraints.len;
             @memcpy(table.constraints[0..constraints.len], constraints);
+        }
+
+        /// Room for one more constraint than a definition block was sized
+        /// for: ALTER TABLE adding a constraint to the table itself. The
+        /// rest of the definition stays where it is, for statements of other
+        /// sessions that are suspended over it; the list moves to a block of
+        /// its own, with room for a few more.
+        pub fn reserveConstraint(table: *Table) Error!void {
+            exclusive.require();
+            const count = table.constraint_count;
+            if (count == constraint_capacity) return error.ColumnCapacity;
+            if (comptime dynamic_schema) {
+                if (count < table.constraints.len) return;
+                const arena = table.schema_arena orelse return error.CatalogCapacity;
+                const room = @min(constraint_capacity, count + 4);
+                const block = arena.acquire(listWords(room, 0) + 1) orelse return error.CatalogCapacity;
+                var bytes: []u8 = mem.sliceAsBytes(block);
+                const list = takeAligned(Constraint, &bytes, room);
+                @memset(list, .{});
+                @memcpy(list[0..count], table.constraints[0..count]);
+                if (table.constraint_block.len != 0) arena.release(table.constraint_block);
+                table.constraint_block = block;
+                table.constraints = list;
+            }
+        }
+
+        /// Adds a constraint after reserveConstraint; its position.
+        pub fn appendConstraint(table: *Table, constraint: *const Constraint) usize {
+            exclusive.require();
+            const position = table.constraint_count;
+            table.constraints[position] = constraint.*;
+            table.constraint_count = position + 1;
+            return position;
+        }
+
+        /// Takes the last constraint back (an aborted ALTER).
+        pub fn removeLastConstraint(table: *Table) void {
+            exclusive.require();
+            table.constraint_count -= 1;
+            table.constraints[table.constraint_count] = .{};
         }
 
         /// Constraints enforced by uniqueCheck: UNIQUE and a composite (or
@@ -4642,6 +4729,8 @@ pub fn Storage(comptime config: types.Config) type {
             if (comptime !dynamic_schema) return;
             if (table.schema_block.len != 0) if (table.schema_arena) |arena| arena.release(table.schema_block);
             table.schema_block = &.{};
+            if (table.constraint_block.len != 0) if (table.schema_arena) |arena| arena.release(table.constraint_block);
+            table.constraint_block = &.{};
             table.columns = &.{};
             table.column_order = &.{};
             table.integer_bounds = &.{};
@@ -4683,7 +4772,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Words of schema memory a slot holds (its definition block).
         pub fn definitionHeld(table: *const Table) usize {
-            return if (comptime dynamic_schema) table.schema_block.len else 0;
+            return if (comptime dynamic_schema) table.schema_block.len + table.constraint_block.len else 0;
         }
 
         /// Per-column scan lanes that have a codec: every compiled lane, or

@@ -582,9 +582,40 @@ pub fn compositeHistory(session: *const Session, oid: u32) ?[]const u8 {
     return compositeLayout(session, oid | history_request);
 }
 
+/// Asks the composite layout hook for the type the bounds of a user range
+/// type over composites have: the range type's OID above it answers four
+/// bytes, a composite or row type's OID or its array type's. Range types are
+/// allocated below 2^29 and every type OID stays below 3 * 2^29, so these
+/// requests fill the space between the OIDs and history_request.
+pub const range_request: u32 = 0x6000_0000;
+
+/// Whether `oid` is a range_request.
+pub fn rangeRequested(oid: u32) bool {
+    return oid >= range_request and oid < history_request;
+}
+
+/// The composite type of the bounds (or of the bounds' elements) of the
+/// user range type `range_oid`; -1 for a range over anything else.
+pub fn rangeRowType(session: *const Session, range_oid: i32) i32 {
+    if (range_oid <= 0 or range_oid >= row_types.table_type_base) return -1;
+    const named = compositeLayout(session, @as(u32, @intCast(range_oid)) | range_request) orelse return -1;
+    if (named.len != 4) return -1;
+    const oid = std.mem.readInt(u32, named[0..4], .little);
+    if (row_types.relationOfRowType(oid) != null) return @intCast(oid);
+    if (row_types.relationOfArrayType(oid) != null) return @intCast(row_types.elementOfArrayType(oid));
+    if (oid < row_types.first_oid or oid >= row_types.table_type_base) return -1;
+    // A composite type's array type is the OID after it.
+    return @intCast(if (compositeLayout(session, oid) != null) oid else oid - 1);
+}
+
+/// Asks a composite layout hook what a row type's history was when the
+/// running statement began, if its attributes were altered since (empty: it
+/// had none); null otherwise. Row types and composite types have neither bit.
+pub const statement_request: u32 = 0xc000_0000;
+
 /// The stamp of a row type never altered: a composite type's OID; a table's
 /// columns have version 0 until an ALTER TABLE.
-fn originalStamp(oid: u32) row_versions.Stamp {
+pub fn originalStamp(oid: u32) row_versions.Stamp {
     return .{ .version = if (row_types.relationOfRowType(oid) == null) oid else 0 };
 }
 
@@ -1308,6 +1339,8 @@ pub fn Io(comptime config: types.Config) type {
         }
 
         pub const Documents = J;
+        /// The *send functions (binary results, record_send).
+        pub const Send = @import("binary_send.sig").Send(@This());
         pub const SessionValues = SessionType;
         pub const typeInfo = types.typeInfo;
         pub const typeFromOid = types.typeFromOid;
@@ -1587,6 +1620,8 @@ pub fn Io(comptime config: types.Config) type {
                     const nested = compositeLayout(session, field.oid) orelse return error.UndefinedObject;
                     break :blk try parseRecordIn(scratch[0..scanned.len], field.oid, nested, session, scratch[scanned.len..], level + 1);
                 } else parse(typed.ty, typed.typmod, scratch[0..scanned.len], session) catch |err| return fieldInputFailure(session, err, typed.ty, scratch[0..scanned.len]);
+                // domain_in checks the constraints, a NULL's too.
+                if (field.domain != 0) try checkDomain(session, field.domain, &cell);
                 try builder.rejoin();
                 // A base type field's typmod is the base type's OID (oidType).
                 try builder.append(data_type, typed.typmod, &cell);
@@ -2487,6 +2522,16 @@ pub fn Io(comptime config: types.Config) type {
             return if (compositeHistory(session, oid)) |history| row_versions.stampOf(history) else originalStamp(oid);
         }
 
+        /// typeStamp for a value formed with a row descriptor that
+        /// PostgreSQL looks up once per statement (a function's result type,
+        /// json_populate_record's cache): the stamp from before an ALTER of
+        /// the type's attributes by the statement itself.
+        pub fn statementStamp(session: *const Session, oid: u32) record_module.Stamp {
+            if (oid == types.record_oid or compositeHistory(session, oid) == null) return typeStamp(session, oid);
+            const former = compositeLayout(session, oid | statement_request) orelse return typeStamp(session, oid);
+            return if (former.len == 0) originalStamp(oid) else row_versions.stampOf(former);
+        }
+
         /// A record value as its type is now (docs/SQL_COMPOSITE_VERSIONS.md;
         /// heap_datum_check): its own bytes when it was formed with today's
         /// attributes, else rebuilt into `out` without the dropped ones and
@@ -2526,7 +2571,7 @@ pub fn Io(comptime config: types.Config) type {
 
         /// heap_datum_version_mismatch_error at composite_type_mismatch's
         /// level.
-        fn recordMismatch(session: *const Session, message: []const u8) Error!void {
+        pub fn recordMismatch(session: *const Session, message: []const u8) Error!void {
             const hint = "See server log for additional details.";
             switch (session.composite_mismatch) {
                 .disabled => {},
@@ -2713,11 +2758,11 @@ pub fn Io(comptime config: types.Config) type {
                 .pg_lsn => .{ .pg_lsn = try catalog_ids.parseLsn(input) },
                 .xid8 => .{ .xid8 = try catalog_ids.parseXid8(input) },
                 .tid => .{ .tid = try catalog_ids.parseTid(input) },
-                .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange, .ur_int2, .ur_int4, .ur_int8, .ur_numeric, .ur_float4, .ur_float8, .ur_text, .ur_varchar, .ur_bpchar, .ur_name, .ur_oid, .ur_date, .ur_timestamp, .ur_timestamptz, .ur_time, .ur_timetz, .ur_interval, .ur_uuid, .ur_inet, .ur_bit, .ur_varbit, .ur_bytea, .ur_money, .ur_macaddr, .ur_record, .ur_int4array => try RangeText.parse(ty, input, session),
+                .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange, .ur_int2, .ur_int4, .ur_int8, .ur_numeric, .ur_float4, .ur_float8, .ur_text, .ur_varchar, .ur_bpchar, .ur_name, .ur_oid, .ur_date, .ur_timestamp, .ur_timestamptz, .ur_time, .ur_timetz, .ur_interval, .ur_uuid, .ur_inet, .ur_bit, .ur_varbit, .ur_bytea, .ur_money, .ur_macaddr, .ur_record, .ur_int4array, .ur_recordarray => try RangeText.parse(ty, typmod, input, session),
                 .inet, .cidr => .{ .inet = try network.parse(input, ty == .cidr) },
                 .macaddr => .{ .macaddr = try network.parseMac(input) },
                 .macaddr8 => .{ .macaddr8 = try network.parseMac8(input) },
-                .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange, .umr_int2, .umr_int4, .umr_int8, .umr_numeric, .umr_float4, .umr_float8, .umr_text, .umr_varchar, .umr_bpchar, .umr_name, .umr_oid, .umr_date, .umr_timestamp, .umr_timestamptz, .umr_time, .umr_timetz, .umr_interval, .umr_uuid, .umr_inet, .umr_bit, .umr_varbit, .umr_bytea, .umr_money, .umr_macaddr, .umr_record, .umr_int4array => return MultirangeText.parse(ty, input, session),
+                .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange, .umr_int2, .umr_int4, .umr_int8, .umr_numeric, .umr_float4, .umr_float8, .umr_text, .umr_varchar, .umr_bpchar, .umr_name, .umr_oid, .umr_date, .umr_timestamp, .umr_timestamptz, .umr_time, .umr_timetz, .umr_interval, .umr_uuid, .umr_inet, .umr_bit, .umr_varbit, .umr_bytea, .umr_money, .umr_macaddr, .umr_record, .umr_int4array, .umr_recordarray => return MultirangeText.parse(ty, typmod, input, session),
                 .lseg, .line, .path, .polygon, .circle => blk: {
                     var build: GeoBuild = undefined;
                     build.init(session);
@@ -2901,13 +2946,19 @@ pub fn Io(comptime config: types.Config) type {
             return err;
         }
 
+        /// The typmod the bounds of range type `ty` (typmod: the range
+        /// type's OID) are read with: their composite type, else none.
+        pub fn rangeBoundTypmod(ty: Type, typmod: i32, session: *const Session) i32 {
+            return if (types.recordRangeType(ty)) rangeRowType(session, typmod) else -1;
+        }
+
         /// Input of a cast's literal (`'...'::type(n)`): PostgreSQL passes typmod
         /// -1 to the input function and then applies the explicit length
         /// coercion, so VARCHAR/CHAR truncate here instead of raising 22001.
         pub fn parseCast(ty: Type, typmod: i32, input: []const u8, session: *const Session) Error!V.Cell {
             if (types.userBaseType(ty)) return parseBase(ty, typmod, input, session);
             // An enum's typmod is its type (domains lane).
-            if (types.enumType(ty)) return parse(ty, typmod, input, session);
+            if (types.enumType(ty) or types.recordRangeType(ty)) return parse(ty, typmod, input, session);
             if (ty == .varchar or ty == .bpchar) {
                 try character.validateText(input);
                 return characterCell(input, ty, typmod, .explicit, spillRegion(session));
@@ -3656,10 +3707,10 @@ pub fn Io(comptime config: types.Config) type {
                     .text => |*value| try parse(.cidr, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
-                .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange, .umr_int2, .umr_int4, .umr_int8, .umr_numeric, .umr_float4, .umr_float8, .umr_text, .umr_varchar, .umr_bpchar, .umr_name, .umr_oid, .umr_date, .umr_timestamp, .umr_timestamptz, .umr_time, .umr_timetz, .umr_interval, .umr_uuid, .umr_inet, .umr_bit, .umr_varbit, .umr_bytea, .umr_money, .umr_macaddr, .umr_record, .umr_int4array => switch (cell) {
+                .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange, .umr_int2, .umr_int4, .umr_int8, .umr_numeric, .umr_float4, .umr_float8, .umr_text, .umr_varchar, .umr_bpchar, .umr_name, .umr_oid, .umr_date, .umr_timestamp, .umr_timestamptz, .umr_time, .umr_timetz, .umr_interval, .umr_uuid, .umr_inet, .umr_bit, .umr_varbit, .umr_bytea, .umr_money, .umr_macaddr, .umr_record, .umr_int4array, .umr_recordarray => switch (cell) {
                     .multirange => cell,
                     .range => try multirangeOf(&cell, to, session),
-                    .text => |*value| try parse(to, -1, value.slice(), session),
+                    .text => |*value| try parse(to, types.inputTypmod(to, typmod), value.slice(), session),
                     else => return error.CannotCoerce,
                 },
                 .lseg, .line, .path, .polygon, .circle => switch (cell) {
@@ -3714,16 +3765,16 @@ pub fn Io(comptime config: types.Config) type {
                     .text => |*value| try parse(to, -1, value.slice(), session),
                     else => if (@as(V.CellTag, cell) == V.cellTag(types.dataTypeOf(to))) cell else try geometryCast(&cell, to, session),
                 },
-                .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange, .ur_int2, .ur_int4, .ur_int8, .ur_numeric, .ur_float4, .ur_float8, .ur_text, .ur_varchar, .ur_bpchar, .ur_name, .ur_oid, .ur_date, .ur_timestamp, .ur_timestamptz, .ur_time, .ur_timetz, .ur_interval, .ur_uuid, .ur_inet, .ur_bit, .ur_varbit, .ur_bytea, .ur_money, .ur_macaddr, .ur_record, .ur_int4array => switch (cell) {
+                .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange, .ur_int2, .ur_int4, .ur_int8, .ur_numeric, .ur_float4, .ur_float8, .ur_text, .ur_varchar, .ur_bpchar, .ur_name, .ur_oid, .ur_date, .ur_timestamp, .ur_timestamptz, .ur_time, .ur_timetz, .ur_interval, .ur_uuid, .ur_inet, .ur_bit, .ur_varbit, .ur_bytea, .ur_money, .ur_macaddr, .ur_record, .ur_int4array, .ur_recordarray => switch (cell) {
                     .range => cell,
-                    .text => |*value| try parse(to, -1, value.slice(), session),
+                    .text => |*value| try parse(to, types.inputTypmod(to, typmod), value.slice(), session),
                     else => return error.CannotCoerce,
                 },
                 // Arrays from text by array_in (array -> array is above); a
                 // record[]'s typmod is its element's composite type, an enum
                 // array's its enum type (domain-routines lane).
                 _ => switch (cell) {
-                    .text => |*value| try parse(to, if (types.recordArray(to) or types.enumType(to)) typmod else -1, value.slice(), session),
+                    .text => |*value| try parse(to, types.inputTypmod(to, typmod), value.slice(), session),
                     else => return error.CannotCoerce,
                 },
                 .bit, .varbit => switch (cell) {

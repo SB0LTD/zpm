@@ -574,6 +574,9 @@ pub fn Database(comptime config: Config) type {
             /// the first row of the latest read, and of the row the cursor
             /// is on (WHERE CURRENT OF).
             last_rowid: ?u64 = null,
+            /// A cursor without a stream: the last ALTER's stamp
+            /// (stamp_counter) at its DECLARE or OPEN, whose snapshot is
+            /// `scan.snapshot` (cursorTypes).
             first_rowid: ?u64 = null,
             current_rowid: ?u64 = null,
         };
@@ -594,6 +597,13 @@ pub fn Database(comptime config: Config) type {
             /// PostgreSQL's extended protocol drops them (PortalRunMulti's
             /// DestRemoteExecute), the simple one sends them.
             rule_rows: bool = false,
+            /// Set for good by an owner that sends the rows a SELECT finished
+            /// before it failed (the PostgreSQL codec); any other result is
+            /// untouched by a failed statement.
+            keep_finished: bool = false,
+            /// How many rows those are, `row_count` being 0: written only
+            /// when a statement fails, and zeroed by the owner that read it.
+            finished_rows: usize = 0,
             column_names: [types.projectionColumns(config)]Name = @splat(.{}),
             column_types: [types.projectionColumns(config)]DataType = @splat(.integer),
             /// Nullability proven by the binder for this result shape.
@@ -3378,6 +3388,9 @@ pub fn Database(comptime config: Config) type {
                 const self: *Context = @ptrCast(@alignCast(ptr));
                 const db = self.database orelse return null;
                 const snap = self.snapshot;
+                if (value_module.rangeRequested(oid)) return db.rangeBoundsType(oid - value_module.range_request, snap);
+                // (A read alters nothing while it runs.)
+                if (oid & value_module.statement_request == value_module.statement_request) return null;
                 if (oid & value_module.history_request != 0) return db.rowTypeHistory(oid & ~value_module.history_request, snap);
                 if (row_types.relationOfRowType(oid)) |relation| {
                     const slot = db.visibleTableSlot(relation, snap) orelse return null;
@@ -4128,8 +4141,11 @@ pub fn Database(comptime config: Config) type {
                     self.session.value_bytes = null;
                 };
                 switch(plan) {
-                    .simple=>|*select| try X.select(db.tables[0..],self.effective,&self.workspace.nodes,select,self.snapshot,result,X.NoLock{},
-                        &self.session,self.snapshot.epoch==0,&self.workspace.query.read_stats,&self.workspace.query),
+                    .simple=>|*select| X.select(db.tables[0..],self.effective,&self.workspace.nodes,select,self.snapshot,result,X.NoLock{},
+                        &self.session,self.snapshot.epoch==0,&self.workspace.query.read_stats,&self.workspace.query) catch |err| {
+                        db.describeFinished(result, db.detachedEnumSnapshot(self.snapshot));
+                        return err;
+                    },
                     .general=>|root| try X.runQuery(db.tables[0..],self.effective,&self.workspace.nodes,&self.workspace.plans,root,self.snapshot,result,
                         &self.session,&self.workspace.query,self.snapshot.epoch==0),
                     .primary_key => return error.UndefinedParameter,
@@ -4317,6 +4333,7 @@ pub fn Database(comptime config: Config) type {
                 };
                 for(self.workspace.plans.items[0..self.workspace.plans.len]) |*block| {
                     for(block.sources[0..block.source_count]) |*item| if(item.table) |table| locks.markShadowShare(table,slot);
+                    if(heapTable(self.workspace.pool(),block)) |table| locks.markShadowShare(table,slot);
                 }
             }
 
@@ -4412,6 +4429,10 @@ pub fn Database(comptime config: Config) type {
         /// (Tx.structural) commits or rolls back: a pinned checkpoint image
         /// read before and after it would mix catalogs, so it stops.
         catalog_epoch: u64 = 0,
+        /// Indexes renamed in place by open transactions (renameIndexInPlace).
+        index_renames: [index_rename_capacity]B.IndexRename = @splat(.{}),
+        index_rename_count: u32 = 0,
+        index_rename_serial: u32 = 0,
         /// Globally pending log-ahead values, including live owners. Any
         /// acknowledged consumer must persist them before publication; later
         /// cache hits need no record once that watermark has been published.
@@ -6186,7 +6207,9 @@ pub fn Database(comptime config: Config) type {
                 try envelope.addLock(.{ .table_oid = table.oid, .rowid = 0, .mode = mode });
             }
             for (&self.locks.rows) |*lock| {
-                if (!lock.used) continue;
+                // An index's lock (lockIndex) names no row to lock again;
+                // its table's lock, recorded above, stands for it.
+                if (!lock.used or lock.rowid & index_lock_tag != 0) continue;
                 for (lock.holders[0..lock.count]) |holder| if (holder.slot == slot) {
                     try envelope.addLock(.{ .table_oid = self.tables[lock.table].oid, .rowid = lock.rowid, .mode = @intFromEnum(holder.mode) });
                     break;
@@ -7211,7 +7234,7 @@ pub fn Database(comptime config: Config) type {
             const catalog_rank = self.routineCatalogRank(snap);
             self.relation_path_len = @intCast(self.relationPath(snap, &self.relation_path_items));
             const inlined = self.workspace.inline_count != 0 and source.ptr == &self.workspace.expansion and source.len == self.workspace.inline_source_len;
-            return .{ .relation_path = self.relation_path_items[0..self.relation_path_len], .temp_namespace = self.ownTempNamespace(),
+            return .{ .index_renames = if (self.index_rename_count != 0) &self.index_renames else &.{}, .relation_path = self.relation_path_items[0..self.relation_path_len], .temp_namespace = self.ownTempNamespace(),
                 .temp_creation = self.tempLeadsPath(snap), .temp_schema = .{ .ptr = self, .resolve = &bindTempQualifier },
                 .temp_view_text = self.workspace.temp_view_text[0..self.workspace.temp_view_count],
                 .inline_calls = if (inlined) self.workspace.inline_calls[0..self.workspace.inline_count] else &.{},
@@ -7229,7 +7252,9 @@ pub fn Database(comptime config: Config) type {
             return .{ .source = source, .pool = self.workspace.pool(), .session = &self.session };
         }
 
-        const BodyOptions = struct { mode: ParseMode, explain: ?P.Explain = null };
+        /// `raw_rows`: a cursor or a PL/pgSQL variable keeps the rows
+        /// (Binder.Context.raw_query).
+        const BodyOptions = struct { mode: ParseMode, explain: ?P.Explain = null, raw_rows: bool = false };
 
         /// `dest.* = source.*`, copying only the active variant: a statement
         /// is as large as its largest variant (CREATE TABLE's columns and
@@ -7488,6 +7513,10 @@ pub fn Database(comptime config: Config) type {
                 .select => |query| context.cursor_query = query,
                 else => {},
             };
+            if (execution_options.raw_rows) switch (statement_copy) {
+                .query, .select => |query| context.raw_query = query,
+                else => {},
+            };
             if (!self.privilegedRole(snap)) context.column_reads = &self.workspace.column_reads;
             if (cte_security.len != 0) context.cte_security = &cte_security;
             context.view_qualifiers = self.workspace.view_qualifiers[0..self.workspace.view_qualifier_count];
@@ -7501,6 +7530,10 @@ pub fn Database(comptime config: Config) type {
             var bound: B.Bound = undefined;
             // NOTICEs binding raised precede its error, as PostgreSQL's.
             B.bindInto(&context, &statement_copy, &bound) catch |err| {
+                if (self.unsettledDefinition(slot, &statement_copy, err)) |other| {
+                    self.pending_notices.clear();
+                    return self.objectPark(slot, other);
+                }
                 self.flushPendingNotices();
                 return err;
             };
@@ -7826,6 +7859,15 @@ pub fn Database(comptime config: Config) type {
                         try self.attachIndex(slot, pair[0], pair[1], snap);
                         break :blk 0;
                     }
+                    // A table this transaction created or rewrote is its
+                    // own already: all but the settings work on a copy.
+                    const settings = definition.settings;
+                    if (settings.in_place and !((settings.validate or settings.add_foreign or settings.rename_index) and self.tables[definition.table].pending_create) and
+                        !(settings.rename_index and self.index_rename_count == index_rename_capacity))
+                    {
+                        try self.alterInPlace(slot, definition, snap);
+                        break :blk 0;
+                    }
                     const altered_oid = self.tables[definition.table].oid;
                     // DROP INDEX in the partitioned index hierarchy.
                     var attached_drops: [64]u32 = undefined;
@@ -7835,7 +7877,7 @@ pub fn Database(comptime config: Config) type {
                         try self.detachForeignKeyRefs(definition.table, snap);
                         try self.detachTriggerStates(slot, definition.table, snap);
                     }
-                    if (definition.settings) try self.alterAccessMethod(definition, snap);
+                    if (definition.settings.recorded) try self.alterAccessMethod(definition, snap);
                     self.alterTable(slot, definition, snap) catch |err| return if (definition.concurrently) self.keepInvalidIndex(slot, definition, null, err) else err;
                     for (attached_drops[0..attached_count]) |oid| try self.dropAttachedIndex(slot, oid, snap);
                     // CREATE INDEX: the partitions that kept an equivalent
@@ -7852,11 +7894,15 @@ pub fn Database(comptime config: Config) type {
                         } else try self.detachPartitionIndexes(slot, &self.tables[definition.table], snap);
                     }
                     try self.syncForeignKeyClones(slot, snap, !definition.attach and definition.partition_parent != null);
+                    if (definition.detached_check) try self.addDetachedCheck(slot, definition.table, snap);
                     break :blk 0;
                 },
                 .legacy_attribute_options => |options| blk: {
                     try self.lockTable(slot, options.table, .share_update_exclusive);
                     if (options.validation) |err| return err;
+                    // PostgreSQL's pg_attribute / pg_index update gives the
+                    // transaction its xid.
+                    self.txs[slot].xid_assigned = true;
                     if (options.with.options.len != 0) try self.setIndexOptions(slot, options.index, &options.with, options.reset, snap) else if (options.index != 0) try self.setIndexTarget(slot, options.index, options.column, options.value, snap);
                     break :blk 0;
                 },
@@ -8799,7 +8845,22 @@ pub fn Database(comptime config: Config) type {
                 select.count != scan.width or selectSignature(select) != scan.signature or (select.order_count != 0) != scan.sorted)
                 return error.ObjectNotInPrerequisiteState;
             self.result_scan_resumed = true;
-            try X.selectBatch(self.tables[0..], source, self.workspace.pool(), select, scan.snapshot, output, &self.session, scan, scan.ordered, scan.order, self.result_scan_maximum);
+            X.selectBatch(self.tables[0..], source, self.workspace.pool(), select, scan.snapshot, output, &self.session, scan, scan.ordered, scan.order, self.result_scan_maximum) catch |err| {
+                self.describeFinished(output, self.enumSnapshot());
+                return err;
+            };
+        }
+
+        /// The rows a failed SELECT finished (Result.finished_rows) get the
+        /// column identities and enum labels a successful one's get.
+        noinline fn describeFinished(self: *const Self, result: *Result, snap: Snapshot) void {
+            if (result.finished_rows == 0) return;
+            result.row_count = result.finished_rows;
+            defer result.row_count = 0;
+            result.recordIdentities();
+            self.enumResultAt(result, snap) catch {
+                result.finished_rows = 0;
+            };
         }
 
         fn runBoundSelect(self: *Self, slot: u16, source: []const u8, select: *const B.Select, snap: Snapshot, output: anytype) Error!void {
@@ -8861,7 +8922,10 @@ pub fn Database(comptime config: Config) type {
             const work = &self.workspace.query;
             const committed_only = self.txs[slot].write_len == 0;
             if (comptime @TypeOf(output) == *Result) {
-                try X.select(self.tables[0..], source, self.workspace.pool(), select, snap, output, locker, &self.session, committed_only, &work.read_stats, work);
+                X.select(self.tables[0..], source, self.workspace.pool(), select, snap, output, locker, &self.session, committed_only, &work.read_stats, work) catch |err| {
+                    self.describeFinished(output, self.enumSnapshot());
+                    return err;
+                };
             } else {
                 output.* = try X.observeSelect(self.tables[0..], source, self.workspace.pool(), select, snap, locker, &self.session, committed_only, &work.read_stats, work);
             }
@@ -14771,29 +14835,39 @@ pub fn Database(comptime config: Config) type {
             var subtype_name: Name = .{};
             if (field.user_name.len != 0) {
                 subtype_name = identName(source, field.user_name);
-                const index = (try self.userTypeIndex(source, field.user_name, field.user_schema, snap)) orelse {
-                    if (try self.rowTypeNamed(source, field.user_schema, subtype_name.slice(), snap)) return error.UnsupportedStatement;
-                    return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{subtype_name.slice()}).raise();
-                };
-                const base = &self.catalog_objects.items[index];
-                if (base.xmax.epoch != 0 and !snap.own(base.xmax)) return error.SerializationFailure;
-                // USAGE on the subtype (DefineRange's aclcheck, 42501).
-                if (!self.typeUsable(base.oid, self.session.role, snap)) return self.denied("permission denied for type {s}", .{base.name.slice()});
-                // A composite type (round 15, types lane): record bounds of
-                // that type (the subtype OID gives their typmod). Arrays of
-                // user types and enums stay open.
-                if (field.spec.ty != .record) return error.UnsupportedStatement;
-                if (base.kind == .composite_type) {
+                const array = field.spec.ty != .record;
+                if (try self.userTypeIndex(source, field.user_name, field.user_schema, snap)) |index| {
+                    const base = &self.catalog_objects.items[index];
+                    if (base.xmax.epoch != 0 and !snap.own(base.xmax)) return error.SerializationFailure;
+                    // USAGE on the subtype (DefineRange's aclcheck, 42501).
+                    if (!self.typeUsable(base.oid, self.session.role, snap)) return self.denied("permission denied for type {s}", .{base.name.slice()});
+                    // A composite type (round 15, types lane): record bounds
+                    // of that type (the subtype OID gives their typmod), or
+                    // arrays of it (its array type). Arrays of domains and
+                    // enums stay open.
+                    if (base.kind == .composite_type) {
+                        subtype = .record;
+                    } else if (base.kind == .domain and !array) {
+                        subtype = base.domain.base;
+                    } else return error.UnsupportedStatement;
+                    info.subtype_oid = base.oid;
+                } else {
+                    // A table's row type, as a composite type (round 23).
+                    const relation = (try self.rowTypeRelationNamed(source, field.user_schema, subtype_name.slice(), snap)) orelse
+                        return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{subtype_name.slice()}).raise();
                     subtype = .record;
-                } else if (base.kind == .domain) {
-                    subtype = base.domain.base;
-                } else return error.UnsupportedStatement;
-                info.subtype_oid = base.oid;
+                    info.subtype_oid = row_types.rowTypeOf(relation);
+                }
+                if (array) {
+                    subtype = types.arrayType(.record).?;
+                    info.subtype_oid = row_types.recordArrayTypeOid(@intCast(info.subtype_oid));
+                }
             } else {
                 info.subtype_oid = types.typeOid(types.dataTypeOf(subtype));
                 subtype_name.len = 0;
             }
-            // Arrays: the ones user_range_extra_subtypes holds (int4[]).
+            // Arrays: the ones user_range_extra_subtypes holds (int4[] and
+            // arrays of composites).
             info.value = types.userRangeData(types.dataTypeOf(subtype), false) orelse return error.UnsupportedStatement;
             if (create.canonical != null) return error.UnsupportedStatement;
             // COLLATION: a collatable subtype's (42809 otherwise); the
@@ -15059,7 +15133,7 @@ pub fn Database(comptime config: Config) type {
                     if (self.typeNameOccupied(destination, old.name.slice(), latest) or self.typeNameOccupied(destination, old.arrayName(), latest)) return error.DuplicateObject;
                     next.target = destination;
                 },
-                .attributes => try self.alterAttributes(source, change, &next, snap),
+                .attributes => try self.alterAttributes(slot, source, change, &next, snap),
                 .add_value, .rename_value, .set_options => return error.WrongObjectType,
             }
             // The typed tables of the type, before it changes (CASCADE
@@ -15139,32 +15213,251 @@ pub fn Database(comptime config: Config) type {
                             try appendQuoted(&text, &used, objectName(source, action.new_name).slice());
                         },
                     }
-                    const generated = text[0..used];
-                    const pool = self.workspace.pool();
-                    const mark = poolMark(pool);
-                    defer poolRestore(pool, mark);
-                    const top = try P.parseTopWithOptions(generated, pool, .{ .mode = .standard, .dialect = self.dialect });
-                    var statement_copy = top.command;
-                    var context = self.bindContext(generated, .standard, step);
-                    context.typed_recursion = true;
-                    const ddl_mark = self.ddl.len;
-                    defer self.ddl.len = ddl_mark;
-                    var bound: B.Bound = undefined;
-                    B.bindInto(&context, &statement_copy, &bound) catch |err| {
-                        self.pending_notices.sortByGroup();
-                        self.flushPendingNotices();
-                        return err;
-                    };
-                    self.pending_notices.sortByGroup();
-                    self.flushPendingNotices();
-                    if (bound == .noop) continue;
-                    if (bound != .alter_table) return error.UnsupportedStatement;
-                    try self.checkPrivileges(&bound, step);
-                    const definition = bound.alter_table;
-                    try self.alterTable(slot, definition, step);
-                    if (definition.family_type) try self.familyAlterType(slot, generated, definition.table, step, null);
+                    try self.runGeneratedAlter(slot, text[0..used], true, step);
                 }
             };
+        }
+
+        /// DetachAddConstraintIfNeeded: a partition detached CONCURRENTLY
+        /// keeps its partition constraint as a CHECK of its own (and of its
+        /// partitions), unless its constraints imply it. `partition` is the
+        /// slot of its version before the detach, which `snap` sees.
+        noinline fn addDetachedCheck(self: *Self, slot: u16, partition: usize, snap: Snapshot) Error!void {
+            var expression: [4096]u8 = undefined;
+            const length = (try self.partitionQual(partition, snap, &expression)) orelse return;
+            const step = self.routineSnapshot(slot, true);
+            const at = self.visibleTableSlot(self.tables[partition].oid, step) orelse return;
+            {
+                const pool = self.workspace.pool();
+                const mark = poolMark(pool);
+                defer poolRestore(pool, mark);
+                const context = self.bindContext("", .standard, step);
+                if (try B.checksImply(&context, at, expression[0..length])) return;
+            }
+            const table = &self.tables[at];
+            var text: [4096 + 4 * (2 * config.name_bytes + 2) + 64]u8 = undefined;
+            var used: usize = 0;
+            try appendText(&text, &used, "ALTER TABLE ");
+            try appendQuoted(&text, &used, self.namespaceName(table.namespace));
+            try appendText(&text, &used, ".");
+            try appendQuoted(&text, &used, table.name.slice());
+            try appendText(&text, &used, " ADD CHECK (");
+            try appendText(&text, &used, expression[0..length]);
+            try appendText(&text, &used, ")");
+            try self.runGeneratedAlter(slot, text[0..used], false, step);
+        }
+
+        /// Runs an action of ALTER TABLE this statement wrote itself
+        /// (`typed`: on a typed table of the type it alters, which takes
+        /// ALTER's own privileges; what follows from a change of another
+        /// object needs none on the table).
+        noinline fn runGeneratedAlter(self: *Self, slot: u16, generated: []const u8, typed: bool, step: Snapshot) Error!void {
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            const top = try P.parseTopWithOptions(generated, pool, .{ .mode = .standard, .dialect = self.dialect });
+            var statement_copy = top.command;
+            var context = self.bindContext(generated, .standard, step);
+            context.typed_recursion = typed;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
+            var bound: B.Bound = undefined;
+            B.bindInto(&context, &statement_copy, &bound) catch |err| {
+                self.pending_notices.sortByGroup();
+                self.flushPendingNotices();
+                return err;
+            };
+            self.pending_notices.sortByGroup();
+            self.flushPendingNotices();
+            if (bound == .noop) return;
+            if (bound != .alter_table) return error.UnsupportedStatement;
+            if (typed) try self.checkPrivileges(&bound, step);
+            const definition = bound.alter_table;
+            try self.alterTable(slot, definition, step);
+            if (definition.family_type) try self.familyAlterType(slot, generated, definition.table, step, null);
+        }
+
+        /// An object whose stored expression selects one attribute of a
+        /// composite type: its pg_depend entry on that column
+        /// (recordDependencyOnExpr over the expression's FieldSelects).
+        const AttributeDependent = struct {
+            kind: enum { domain_constraint, check, default, generated, view },
+            /// The object's OID: reportDependentObjects' order.
+            oid: u32,
+            /// The table's OID (check, default, generated, view).
+            relation: u32 = 0,
+            /// The column (default, generated).
+            column: Name = .{},
+        };
+        const attribute_dependents = 64;
+
+        /// ALTER TYPE ... DROP ATTRIBUTE `name` (field `position` of the
+        /// type as `snap` sees it), performDeletion over the column: without
+        /// CASCADE its dependents refuse the drop (2BP01, one DETAIL line
+        /// each); with it they go, one `drop cascades to` line each. An
+        /// expression left behind would name an attribute that is gone and
+        /// fail every write to its table.
+        noinline fn dropAttributeDependents(self: *Self, slot: u16, object: *const O.Object, name: []const u8, position: usize, cascade: bool, snap: Snapshot) Error!void {
+            var list: [attribute_dependents]AttributeDependent = undefined;
+            const current = self.ownWritesSnapshot(slot, snap);
+            const count = try self.attributeDependents(slot, object.oid, position, current, &list);
+            if (count == 0) return;
+            const Order = struct {
+                fn before(_: void, a: AttributeDependent, b: AttributeDependent) bool {
+                    return a.oid < b.oid;
+                }
+            };
+            std.sort.insertion(AttributeDependent, list[0..count], {}, Order.before);
+            var detail: ExtensionDetail = .{};
+            for (list[0..count]) |*item| {
+                var bytes: [4 * config.name_bytes + 64]u8 = undefined;
+                const label: []const u8 = self.attributeDependentLabel(item, current, &bytes);
+                if (cascade) self.noteCascade("{s}", .{label}) else self.callerLine(&detail, "{s} depends on column {s} of composite type {s}", .{ label, name, object.name.slice() });
+            }
+            if (!cascade) return self.raiseWith(error.DependentObjects).message("cannot drop column {s} of composite type {s} because other objects depend on it", .{ name, object.name.slice() })
+                .detail("{s}", .{detail.slice()})
+                .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+            for (list[0..count]) |*item| {
+                // A step of its own: the next one sees the table it changed.
+                const step = self.routineSnapshot(slot, true);
+                switch (item.kind) {
+                    .domain_constraint => {
+                        const at = self.catalog_objects.byOid(.domain_constraint, item.oid, step) orelse continue;
+                        try self.dropDomainConstraintComment(slot, item.oid, step);
+                        try self.reserveWrites(slot, 1);
+                        self.objectDelete(slot, at, step);
+                    },
+                    .view => {
+                        const at = self.visibleTableSlot(item.relation, step) orelse continue;
+                        if (self.tables[at].pending_drop) continue;
+                        _ = try self.dropTable(slot, at, true, step);
+                    },
+                    .check, .default => {
+                        // Each table's own, an inherited one too: every
+                        // copy has its own dependency on the attribute.
+                        const at = self.visibleTableSlot(item.relation, step) orelse continue;
+                        const context = self.bindContext("", .standard, step);
+                        var change = B.identityAlter(&context, at);
+                        if (item.kind == .default) {
+                            for (change.columns[0..change.count]) |*column| if (types.same(column.name.slice(), item.column.slice())) {
+                                column.default_kind = .none;
+                                column.expression = .{};
+                            };
+                        } else {
+                            var kept: usize = 0;
+                            for (change.constraints[0..change.constraint_count]) |constraint| {
+                                if (constraint.kind == .check and constraint.oid == item.oid) continue;
+                                change.constraints[kept] = constraint;
+                                kept += 1;
+                            }
+                            change.constraint_count = kept;
+                        }
+                        try self.alterTable(slot, &change, step);
+                    },
+                    .generated => {
+                        const at = self.visibleTableSlot(item.relation, step) orelse continue;
+                        const table = &self.tables[at];
+                        var text: [4 * (2 * config.name_bytes + 2) + 64]u8 = undefined;
+                        var used: usize = 0;
+                        try appendText(&text, &used, "ALTER TABLE ");
+                        try appendQuoted(&text, &used, self.namespaceName(table.namespace));
+                        try appendText(&text, &used, ".");
+                        try appendQuoted(&text, &used, table.name.slice());
+                        try appendText(&text, &used, " DROP COLUMN IF EXISTS ");
+                        try appendQuoted(&text, &used, item.column.slice());
+                        try appendText(&text, &used, " CASCADE");
+                        try self.runGeneratedAlter(slot, text[0..used], false, step);
+                    },
+                }
+            }
+        }
+
+        /// getObjectDescription of a dependent.
+        fn attributeDependentLabel(self: *Self, item: *const AttributeDependent, snap: Snapshot, out: []u8) []const u8 {
+            if (item.kind == .domain_constraint) {
+                const at = self.catalog_objects.byOid(.domain_constraint, item.oid, snap) orelse return "constraint";
+                return std.fmt.bufPrint(out, "constraint {s}", .{self.catalog_objects.items[at].name.slice()}) catch "constraint";
+            }
+            const table = &self.tables[self.visibleTableSlot(item.relation, snap) orelse return "relation"];
+            const written = switch (item.kind) {
+                .domain_constraint => unreachable,
+                .view => std.fmt.bufPrint(out, "{f}", .{self.relationLabel(table)}),
+                .default => std.fmt.bufPrint(out, "default value for column {s} of {f}", .{ item.column.slice(), self.relationLabel(table) }),
+                .generated => std.fmt.bufPrint(out, "column {s} of {f}", .{ item.column.slice(), self.relationLabel(table) }),
+                .check => for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (constraint.kind == .check and constraint.oid == item.oid) break std.fmt.bufPrint(out, "constraint {s} on {f}", .{ constraint.name.slice(), self.relationLabel(table) });
+                } else std.fmt.bufPrint(out, "constraint on {f}", .{self.relationLabel(table)}),
+            };
+            return written catch table.name.slice();
+        }
+
+        /// The domain CHECKs, table CHECKs, column defaults, generated
+        /// columns and views that select field `position` of composite type
+        /// `oid`. (An index over it refuses the ALTER: compositeKeyed.)
+        noinline fn attributeDependents(self: *Self, slot: u16, oid: u32, position: usize, snap: Snapshot, out: *[attribute_dependents]AttributeDependent) Error!usize {
+            var count: usize = 0;
+            const Add = struct {
+                fn one(list: *[attribute_dependents]AttributeDependent, used: *usize, item: AttributeDependent) Error!void {
+                    if (used.* == list.len) return error.ProgramLimitExceeded;
+                    list[used.*] = item;
+                    used.* += 1;
+                }
+            };
+            try self.domainFieldDependents(oid, position, snap, out, &count);
+            var relations: [K.relation_rows]K.Found = undefined;
+            const found_count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..found_count]) |found| {
+                if (found.kind == 'S') continue;
+                const table = &self.tables[found.slot];
+                if (table.pending_drop) continue;
+                if (table.relkind == 'v' or table.relkind == 'm') {
+                    var column_use: B.ColumnUsage = .{ .table = config.tables, .row_type = oid, .attribute = position };
+                    // A view that does not bind has nothing to lose.
+                    self.viewColumnUsage(slot, found.slot, &column_use, snap) catch continue;
+                    if (column_use.attribute_used) try Add.one(out, &count, .{ .kind = .view, .oid = table.oid, .relation = table.oid });
+                    continue;
+                }
+                for (table.columns[0..table.column_count]) |*column| {
+                    if (column.default_kind != .default and column.default_kind != .generated) continue;
+                    if (!self.selectsAttribute(column.expression.slice(), found.slot, oid, position, snap)) continue;
+                    if (column.default_kind == .default) {
+                        try Add.one(out, &count, .{ .kind = .default, .oid = column.default_oid, .relation = table.oid, .column = column.name });
+                    } else try Add.one(out, &count, .{ .kind = .generated, .oid = table.oid, .relation = table.oid, .column = column.name });
+                }
+                for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (constraint.kind != .check or !self.selectsAttribute(constraint.expression.slice(), found.slot, oid, position, snap)) continue;
+                    try Add.one(out, &count, .{ .kind = .check, .oid = constraint.oid, .relation = table.oid });
+                }
+            }
+            return count;
+        }
+
+        /// Whether stored expression `text` over table `index` selects field
+        /// `position` of a value of composite type `oid`.
+        fn selectsAttribute(self: *Self, text: []const u8, index: usize, oid: u32, position: usize, snap: Snapshot) bool {
+            // A field selection is written `(value).name`.
+            if (std.mem.indexOfScalar(u8, text, '.') == null) return false;
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            var context = self.bindContext(text, .standard, snap);
+            context.variables = null;
+            B.bindTableExpression(&context, index) catch return false;
+            return attributeSelected(pool, mark.len, oid, position, std.math.maxInt(usize));
+        }
+
+        /// A bound field selection of `oid`'s field `position` among the
+        /// nodes from `low`, written before offset `limit` of its source
+        /// (later text is an expanded view's own).
+        fn attributeSelected(pool: *const A.Pool, low: usize, oid: u32, position: usize, limit: usize) bool {
+            for (pool.nodes[low..pool.len]) |*n| {
+                if (n.kind != .field_select or n.star or n.integer != @as(i64, @intCast(position)) or n.a == ast.none) continue;
+                const base = &pool.nodes[n.a];
+                if (base.ty != .record or base.typmod != @as(i32, @intCast(oid))) continue;
+                const written = if (n.name.len != 0) n.name else base.name;
+                if (written.len == 0 or written.span.start < limit) return true;
+            }
+            return false;
         }
 
         /// A renamed composite type's array type name: `_` prefixes until
@@ -15202,7 +15495,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// ALTER TYPE's attribute actions over `object`'s fields, in order.
-        noinline fn alterAttributes(self: *Self, source: []const u8, change: *const CO.AlterType, object: *O.Object, snap: Snapshot) Error!void {
+        noinline fn alterAttributes(self: *Self, slot: u16, source: []const u8, change: *const CO.AlterType, object: *O.Object, snap: Snapshot) Error!void {
             const Entry = struct { name: Name = .{}, oid: u32 = 0, typmod: i32 = -1, domain: u32 = 0, from: ?usize = null, retyped: bool = false };
             var entries: [config.columns]Entry = undefined;
             var count: usize = 0;
@@ -15217,7 +15510,7 @@ pub fn Database(comptime config: Config) type {
             // find_typed_table_dependencies (ATPrepCmd, before any pass):
             // without CASCADE a typed table of the type refuses (2BP01).
             for (change.actions[0..change.count]) |*action| {
-                if (action.cascade or !self.typedTableUses(object.oid)) continue;
+                if (action.cascade or !self.typedTableUses(object.oid, snap)) continue;
                 return self.raiseWith(error.DependentObjects).message("cannot alter type \"{s}\" because it is the type of a typed table", .{object.name.slice()})
                     .hint("Use ALTER ... CASCADE to alter the typed tables too.", .{}).raise();
             }
@@ -15259,10 +15552,9 @@ pub fn Database(comptime config: Config) type {
                         // A domain CHECK constraint reading the attribute
                         // depends on it (recordDependencyOnExpr): RESTRICT
                         // refuses the drop (2BP01, domain.sql).
-                        if (!action.cascade) if (try self.domainFieldDependent(object.oid, position, snap)) |constraint|
-                            return self.raiseWith(error.DependentObjects).message("cannot drop column {s} of composite type {s} because other objects depend on it", .{ name.slice(), object.name.slice() })
-                                .detail("constraint {s} depends on column {s} of composite type {s}", .{ self.catalog_objects.items[constraint].name.slice(), name.slice(), object.name.slice() })
-                                .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                        // Every other expression that selects the
+                        // attribute depends on it too: CASCADE drops them.
+                        try self.dropAttributeDependents(slot, object, name.slice(), entries[position].from.?, action.cascade, snap);
                         for (position..count - 1) |at| entries[at] = entries[at + 1];
                         count -= 1;
                         reshaped = true;
@@ -15364,28 +15656,26 @@ pub fn Database(comptime config: Config) type {
             _ = try self.objectInsert(slot, &next, false, snap);
         }
 
-        /// The CHECK constraint (catalog index) of a domain over composite
-        /// type `oid` whose expression reads field `position` of VALUE, if
-        /// any: the constraint's pg_depend entry on that column.
-        noinline fn domainFieldDependent(self: *Self, oid: u32, position: usize, snap: Snapshot) Error!?usize {
+        /// The CHECK constraints of domains over composite type `oid` whose
+        /// expression reads field `position` of VALUE: each constraint's
+        /// pg_depend entry on that column.
+        noinline fn domainFieldDependents(self: *Self, oid: u32, position: usize, snap: Snapshot, out: *[attribute_dependents]AttributeDependent, count: *usize) Error!void {
             const pool = self.workspace.pool();
             for (&self.catalog_objects.items) |*domain| {
                 if (domain.kind != .domain or !O.visible(domain, snap) or domain.domain.version != 2) continue;
                 if (domain.domain.base != .record or domain.domain.typmod != @as(i32, @intCast(oid))) continue;
-                for (&self.catalog_objects.items, 0..) |*constraint, index| {
+                for (&self.catalog_objects.items) |*constraint| {
                     if (constraint.kind != .domain_constraint or constraint.target != domain.oid or !O.visible(constraint, snap)) continue;
                     if (constraint.flags & CO.domain_constraint_not_null != 0) continue;
                     const mark = poolMark(pool);
                     defer poolRestore(pool, mark);
                     _ = self.domainCheckNode(constraint.textSlice(), &domain.domain, domain.oid, snap) catch continue;
-                    for (pool.nodes[mark.len..pool.len]) |*n| {
-                        if (n.kind != .field_select or n.integer != @as(i64, @intCast(position)) or n.a == ast.none) continue;
-                        const base = &pool.nodes[n.a];
-                        if (base.ty == .record and base.typmod == @as(i32, @intCast(oid))) return index;
-                    }
+                    if (!attributeSelected(pool, mark.len, oid, position, std.math.maxInt(usize))) continue;
+                    if (count.* == out.len) return error.ProgramLimitExceeded;
+                    out[count.*] = .{ .kind = .domain_constraint, .oid = constraint.oid };
+                    count.* += 1;
                 }
             }
-            return null;
         }
 
         /// ALTER ATTRIBUTE ... TYPE over the CHECK constraints of domains
@@ -15417,9 +15707,10 @@ pub fn Database(comptime config: Config) type {
 
         /// Whether a live table is a typed table of composite type `oid`
         /// (CREATE TABLE ... OF; its reloftype).
-        fn typedTableUses(self: *const Self, oid: u32) bool {
-            for (self.tables[0..]) |*table| {
+        fn typedTableUses(self: *const Self, oid: u32, snap: Snapshot) bool {
+            for (self.tables[0..], 0..) |*table, index| {
                 if (!table.live or table.dead_csn != 0) continue;
+                if (table.pending_drop and self.droppedIn(snap, index)) continue;
                 if (self.typedTableType(table.oid) == oid) return true;
             }
             return false;
@@ -15459,13 +15750,45 @@ pub fn Database(comptime config: Config) type {
 
         const StoredColumn = struct { table: *const S.Table, column: usize };
 
+        /// Whether a column stores composite values: a record, an array of
+        /// them, or a user range (or multirange) whose bounds are either.
+        fn holdsRows(column: *const V.Column) bool {
+            return column.data_type == .record or types.elementData(column.data_type) == .record or types.recordRangeType(types.typeOfData(column.data_type));
+        }
+
+        /// Whether a column's own type is over row type `oid`: the row type,
+        /// its array, or a range over either.
+        fn columnOverRow(self: *const Self, column: *const V.Column, oid: u32, snap: Snapshot) bool {
+            if (column.typmod <= 0) return false;
+            if (column.data_type == .record or types.elementData(column.data_type) == .record) return column.typmod == @as(i64, oid);
+            if (!types.recordRangeType(types.typeOfData(column.data_type))) return false;
+            const index = self.catalog_objects.byOid(.range_type, @intCast(column.typmod), snap) orelse return false;
+            return self.rowOfType(self.catalog_objects.items[index].rangeInfo().subtype_oid, snap) == oid;
+        }
+
+        /// The composite or row type behind type `oid`: an array type's
+        /// element, a domain's base, else `oid` itself.
+        fn rowOfType(self: *const Self, oid: u32, snap: Snapshot) u32 {
+            if (row_types.relationOfRowType(oid) != null) return oid;
+            if (row_types.relationOfArrayType(oid) != null) return row_types.elementOfArrayType(oid);
+            if (oid <= change_log.first_oid) return oid;
+            if (self.catalog_objects.byOid(.domain, oid, snap)) |index| {
+                const domain = &self.catalog_objects.items[index].domain;
+                const composite = domain.base == .record or types.recordArray(domain.base) or types.recordRangeType(domain.base);
+                return if (composite and domain.typmod > 0) @intCast(domain.typmod) else oid;
+            }
+            if (self.catalog_objects.byOid(.composite_type, oid - 1, snap) != null) return oid - 1;
+            return oid;
+        }
+
         /// The first column storing composite type `oid` that an index or a
         /// partition key reads: their keys are the values' stored bytes.
         fn compositeKeyed(self: *const Self, oid: u32, snap: Snapshot) ?StoredColumn {
-            for (self.tables[0..]) |*table| {
+            for (self.tables[0..], 0..) |*table, slot| {
                 if (!table.live or table.dead_csn != 0) continue;
+                if (table.pending_drop and self.droppedIn(snap, slot)) continue;
                 for (table.columns[0..table.column_count], 0..) |*column, position| {
-                    if (column.data_type != .record and types.elementData(column.data_type) != .record) continue;
+                    if (!holdsRows(column)) continue;
                     if (column.typmod <= 0 or !(self.rowTypeReaches(@intCast(column.typmod), oid, snap) catch true)) continue;
                     var keyed = column.primary_key or table.relkind == 'p';
                     for (table.constraints[0..table.constraint_count]) |*constraint| {
@@ -15485,10 +15808,11 @@ pub fn Database(comptime config: Config) type {
         /// The first table column storing composite type `oid` (as
         /// compositeStored).
         fn compositeStoredColumn(self: *const Self, oid: u32, snap: Snapshot) ?StoredColumn {
-            for (self.tables[0..]) |*table| {
+            for (self.tables[0..], 0..) |*table, slot| {
                 if (!table.live or table.dead_csn != 0) continue;
+                if (table.pending_drop and self.droppedIn(snap, slot)) continue;
                 for (table.columns[0..table.column_count], 0..) |*column, position| {
-                    if (column.data_type != .record and types.elementData(column.data_type) != .record) continue;
+                    if (!holdsRows(column)) continue;
                     if (column.typmod <= 0) continue;
                     if (self.rowTypeReaches(@intCast(column.typmod), oid, snap) catch true) return .{ .table = table, .column = position };
                 }
@@ -17236,8 +17560,8 @@ pub fn Database(comptime config: Config) type {
                 if (self.partitionKeyField(source, old.name.slice(), snap)) |user|
                     return self.raiseWith(error.InternalError).message("unexpected object depending on column: table {s}", .{self.tables[user].name.slice()}).raise();
             };
-            if ((reshaped or rewrite) and self.rowTypeColumnUser(slot, row_type) != null) {
-                if (rewrite) if (self.rowTypeColumnUser(slot, row_type)) |user| {
+            if ((reshaped or rewrite) and self.rowTypeColumnUser(slot, row_type, snap) != null) {
+                if (rewrite) if (self.rowTypeColumnUser(slot, row_type, snap)) |user| {
                     const table = &self.tables[user.table];
                     // A view's dependency is its _RETURN rule's (pg_depend).
                     if (table.relkind == 'v')
@@ -17490,18 +17814,27 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
-        fn rowTypeColumnUser(self: *const Self, slot: u16, oid: u32) ?struct { table: usize, column: usize } {
+        /// Whether transaction `tx` itself dropped (or replaced) the table in
+        /// slot `index`: its columns no longer hold a type for it.
+        fn droppedBy(tx: anytype, index: usize) bool {
+            for (tx.writes[0..tx.write_len]) |entry| {
+                if ((entry.kind == .drop_table and entry.table == index) or (entry.kind == .alter_table and entry.old == index)) return true;
+            }
+            return false;
+        }
+
+        /// droppedBy of the transaction whose snapshot `snap` is.
+        fn droppedIn(self: *const Self, snap: Snapshot, index: usize) bool {
+            return snap.epoch != 0 and droppedBy(&self.txs[snap.slot], index);
+        }
+
+        fn rowTypeColumnUser(self: *const Self, slot: u16, oid: u32, snap: Snapshot) ?struct { table: usize, column: usize } {
             const tx = &self.txs[slot];
             for (self.tables[0..], 0..) |*table, index| {
                 if (!table.live or table.dead_csn != 0) continue;
-                if (table.pending_drop) {
-                    const dropped_here = for (tx.writes[0..tx.write_len]) |entry| {
-                        if ((entry.kind == .drop_table and entry.table == index) or (entry.kind == .alter_table and entry.old == index)) break true;
-                    } else false;
-                    if (dropped_here) continue;
-                }
+                if (table.pending_drop and droppedBy(tx, index)) continue;
                 for (table.columns[0..table.column_count], 0..) |*column, position| {
-                    if ((column.data_type == .record or types.elementData(column.data_type) == .record) and column.typmod == @as(i64, oid) and
+                    if (self.columnOverRow(column, oid, snap) and
                         (table.relkind != 'v' or self.viewStoresType(table, oid))) return .{ .table = index, .column = position };
                 }
             }
@@ -17527,8 +17860,9 @@ pub fn Database(comptime config: Config) type {
                     fields = .ofBytes(self.catalog_objects.items[index].compositeFields().bytes);
                 } else if (self.catalog_objects.byOid(.range_type, oid, snap)) |index| {
                     // A range leads to its subtype (round 15, types lane:
-                    // ranges over composites; CheckAttributeType).
-                    const subtype = self.catalog_objects.items[index].rangeInfo().subtype_oid;
+                    // ranges over composites; CheckAttributeType), an array's
+                    // element or a domain's base.
+                    const subtype = self.rowOfType(self.catalog_objects.items[index].rangeInfo().subtype_oid, snap);
                     if (types.typeFromOid(subtype) != null or std.mem.indexOfScalar(u32, queue[0..count], subtype) != null) continue;
                     if (count == queue.len) return error.StatementTooComplex;
                     queue[count] = subtype;
@@ -17537,7 +17871,9 @@ pub fn Database(comptime config: Config) type {
                 } else continue;
                 while (fields.next()) |field| {
                     // A record[] field leads to its element type (records lane).
-                    const nested: u32 = if (field.oid == types.record_array_oid and field.typmod > 0) @intCast(field.typmod) else field.oid;
+                    // A table's range column names its range type there too.
+                    const named = field.typmod > 0 and (field.oid == types.record_array_oid or field.oid == types.typeOid(.ur_record) or field.oid == types.typeOid(.umr_record));
+                    const nested: u32 = if (named) @intCast(field.typmod) else field.oid;
                     if (types.typeFromOid(nested) != null) continue;
                     if (std.mem.indexOfScalar(u32, queue[0..count], nested) != null) continue;
                     if (count == queue.len) return error.StatementTooComplex;
@@ -17708,16 +18044,10 @@ pub fn Database(comptime config: Config) type {
                     return;
                 } else |_| {}
             }
-            // INSERT / UPDATE / DELETE: the nested statement parser ends at
-            // a closing parenthesis (routineSqlBody's INSERT).
-            var closed: [config.text_bytes + 1]u8 = undefined;
-            if (end - start >= closed.len) return;
-            @memcpy(closed[0 .. end - start], source[start..end]);
-            closed[end - start] = ')';
-            const text = closed[0 .. end - start + 1];
+            // INSERT / UPDATE / DELETE / MERGE.
             const mark = markPool(pool);
             defer resetPool(pool, mark);
-            const parsed = P.parseNested(text, 0, pool) catch return;
+            const parsed = P.parseStatementAt(source, start, end, pool) catch return;
             // INSERT and UPDATE depend on each target column too.
             var assigned: [config.columns]ast.Ident = undefined;
             const dml_target: ?DependTarget = switch (parsed) {
@@ -17745,9 +18075,10 @@ pub fn Database(comptime config: Config) type {
                     break :blk .{ .schema = update.schema, .name = update.table, .columns = assigned[0..count] };
                 },
                 .delete => |*delete| .{ .schema = delete.schema, .name = delete.table },
+                .merge => |*merge| .{ .schema = merge.table.schema, .name = merge.table.name },
                 else => null,
             };
-            self.collectDepends(text, mark.len, mark.query_len, dml_target, own, pool, snap, out);
+            self.collectDepends(source, mark.len, mark.query_len, dml_target, own, pool, snap, out);
         }
 
         /// A DML body statement's target: its explicit columns, or the
@@ -17969,6 +18300,52 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// DROP of a relation: the domains and range types over its row
+        /// type (or its array type) keep it (2BP01), or go first under
+        /// CASCADE with what depends on them, each a `drop cascades to`
+        /// line in OID order.
+        noinline fn dropTypesOverRow(self: *Self, slot: u16, table: *const S.Table, cascade: bool, snap: Snapshot) Error!void {
+            const row_type = row_types.rowTypeOf(table.oid);
+            const array_type = row_types.arrayTypeOf(table.oid);
+            var doomed: std.StaticBitSet(O.capacity) = .empty;
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                const base = switch (o.kind) {
+                    .domain => if (o.domain.version == 1) 0 else o.domain.base_oid,
+                    .range_type => o.rangeInfo().subtype_oid,
+                    else => 0,
+                };
+                if ((base != row_type and base != array_type) or !O.visible(o, snap)) continue;
+                if (o.xmax.epoch != 0) {
+                    if (snap.own(o.xmax)) continue;
+                    return error.SerializationFailure;
+                }
+                doomed.set(index);
+            }
+            if (doomed.count() == 0) return;
+            var lines: usize = 0;
+            if (!cascade) {
+                _ = self.raiseWith(error.DependentObjects).message("cannot drop {f} because other objects depend on it", .{self.relationLabel(table)})
+                    .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{});
+                self.typeDependents(row_type, true, 0, .restrict, &lines, snap);
+                self.typeDependents(array_type, true, 0, .restrict, &lines, snap);
+                return error.DependentObjects;
+            }
+            var last: u32 = 0;
+            while (true) {
+                var next: ?*const O.Object = null;
+                var listed = doomed.iterator(.{});
+                while (listed.next()) |index| {
+                    const o = &self.catalog_objects.items[index];
+                    if (o.oid > last and (next == null or o.oid < next.?.oid)) next = o;
+                }
+                const o = next orelse break;
+                last = o.oid;
+                var buffer: [type_text_bytes]u8 = undefined;
+                self.noteCascade("type {s}", .{self.typeText(o.oid, o.name.slice(), &buffer)});
+            }
+            return self.dropDoomedTypes(slot, &doomed, true, snap);
+        }
+
         /// DROP of a relation ... CASCADE: the routines naming its row type
         /// (or the array type) go first, each a `drop cascades to function`
         /// line in OID order.
@@ -18061,6 +18438,12 @@ pub fn Database(comptime config: Config) type {
                 if (!self.privilegedRole(snap) and !self.catalog_objects.memberOf(self.session.role, object.owner, true, snap)) return error.InsufficientPrivilege;
                 doomed.set(index);
             }
+            return self.dropDoomedTypes(slot, &doomed, drop.cascade, snap);
+        }
+
+        /// dropTypes once the names are resolved to catalog entries.
+        fn dropDoomedTypes(self: *Self, slot: u16, list: *const std.StaticBitSet(O.capacity), cascade: bool, snap: Snapshot) Error!void {
+            var doomed = list.*;
             // A range type's multirange type goes with it (range types lane).
             self.doomMultiranges(&doomed, snap);
             const named = doomed;
@@ -18074,7 +18457,9 @@ pub fn Database(comptime config: Config) type {
                         const subtype = o.rangeInfo().subtype_oid;
                         var doomed_items = doomed.iterator(.{});
                         const depends = while (doomed_items.next()) |position| {
-                            if (self.catalog_objects.items[position].oid == subtype) break true;
+                            // Over the type or its array type.
+                            const doomed_oid = self.catalog_objects.items[position].oid;
+                            if (doomed_oid == subtype or doomed_oid +% 1 == subtype) break true;
                         } else false;
                         if (depends) {
                             doomed.set(index);
@@ -18096,7 +18481,7 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             self.doomMultiranges(&doomed, snap);
-            if (!drop.cascade and doomed.count() != named.count()) return self.dropTypesRestricted(&named, snap);
+            if (!cascade and doomed.count() != named.count()) return self.dropTypesRestricted(&named, snap);
             // A composite type another composite type's field uses (records
             // lane), unless the same statement drops that one too.
             var composites: [CO.list_capacity]usize = undefined;
@@ -18107,13 +18492,13 @@ pub fn Database(comptime config: Config) type {
                 composite_count += 1;
             };
             // The attributes of a doomed domain go, their types stay.
-            if (drop.cascade) for (composites[0..composite_count]) |index| {
+            if (cascade) for (composites[0..composite_count]) |index| {
                 const domain = &self.catalog_objects.items[index];
                 if (domain.kind == .domain) try self.dropDomainAttributes(slot, domain.oid, composites[0..composite_count], snap);
             };
             for (composites[0..composite_count]) |index| {
                 if (self.typeFieldUsed(self.catalog_objects.items[index].oid, composites[0..composite_count], snap))
-                    return if (drop.cascade) error.UnsupportedStatement else error.DependentObjects;
+                    return if (cascade) error.UnsupportedStatement else error.DependentObjects;
             }
             var iterator = doomed.iterator(.{});
             while (iterator.next()) |index| {
@@ -18121,26 +18506,26 @@ pub fn Database(comptime config: Config) type {
                 // A cast using a composite type (composite lane); routines
                 // naming one go below with the domain and enum ones.
                 if (self.catalog_objects.items[index].kind == .composite_type and self.castUsesType(oid, snap))
-                    return if (drop.cascade) error.UnsupportedStatement else error.DependentObjects;
+                    return if (cascade) error.UnsupportedStatement else error.DependentObjects;
             }
             // Routines naming a domain or enum type (domain-routines lane).
             const routines = try self.typedRoutines(&doomed, snap);
-            if (routines != 0 and !drop.cascade) return self.dropTypesRestricted(&named, snap);
+            if (routines != 0 and !cascade) return self.dropTypesRestricted(&named, snap);
             const columns = self.typedColumns(&doomed);
-            if (columns != 0 and !drop.cascade) return self.dropTypesRestricted(&named, snap);
+            if (columns != 0 and !cascade) return self.dropTypesRestricted(&named, snap);
             // Casts from or to a doomed base type (round 4, ddl lane).
             const base_casts = self.baseTypeCasts(&doomed, snap);
-            if (base_casts != 0 and !drop.cascade) return self.dropTypesRestricted(&named, snap);
+            if (base_casts != 0 and !cascade) return self.dropTypesRestricted(&named, snap);
             // Typed tables of a doomed composite type (tableddl lane).
             const typed_tables = self.typedTablesOf(&doomed, snap);
-            if (typed_tables != 0 and !drop.cascade) return self.dropTypesRestricted(&named, snap);
-            if (drop.cascade) self.noteTypeCascade(&named, snap);
+            if (typed_tables != 0 and !cascade) return self.dropTypesRestricted(&named, snap);
+            if (cascade) self.noteTypeCascade(&named, snap);
             iterator = doomed.iterator(.{});
             while (iterator.next()) |index| {
                 const object = &self.catalog_objects.items[index];
                 var text: [type_text_bytes]u8 = undefined;
                 var label: [type_text_bytes + 8]u8 = undefined;
-                try self.dropTransformsOf(slot, object.oid, std.fmt.bufPrint(&label, "type {s}", .{self.typeText(object.oid, object.name.slice(), &text)}) catch "type", drop.cascade, snap);
+                try self.dropTransformsOf(slot, object.oid, std.fmt.bufPrint(&label, "type {s}", .{self.typeText(object.oid, object.name.slice(), &text)}) catch "type", cascade, snap);
             }
             if (routines != 0) try self.dropTypedRoutines(slot, &doomed, snap);
             if (base_casts != 0) try self.dropBaseTypeCasts(slot, &doomed, snap);
@@ -18178,7 +18563,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 if (change.count == 0) continue;
                 var next = object.*;
-                try self.alterAttributes(names[0..used], &change, &next, snap);
+                try self.alterAttributes(slot, names[0..used], &change, &next, snap);
                 try self.reserveWrites(slot, 2);
                 self.objectDelete(slot, index, snap);
                 _ = try self.objectInsert(slot, &next, false, snap);
@@ -18497,7 +18882,7 @@ pub fn Database(comptime config: Config) type {
             var iterator = doomed.iterator(.{});
             while (iterator.next()) |index| {
                 const object = &self.catalog_objects.items[index];
-                if (object.kind != .domain and object.kind != .enum_type and object.kind != .composite_type and object.kind != .base_type) continue;
+                if (!CO.userType(object.kind)) continue;
                 if (routineNamesType(routine, object.oid) or routineNamesType(routine, object.oid +% 1)) return true;
             }
             return false;
@@ -19057,9 +19442,8 @@ pub fn Database(comptime config: Config) type {
                 // over a composite type (typmod: the row type's OID).
                 const table_slot = (try self.rowTypeTableNamed(source, definition.user_type_schema, name.slice(), snap)) orelse
                     return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{name.slice()}).position(definition.type_at).raise();
-                // One over a temporary table's row type is refused, as a
-                // permanent column or composite field of that type is (0A000).
-                if (self.temporaryNamespace(self.tables[table_slot].namespace)) return error.UnsupportedStatement;
+                // One over a temporary table's row type goes with the table
+                // (temporaryTypeObject).
                 const relation = self.tables[table_slot].oid;
                 object.domain.base = .record;
                 object.domain.typmod = @intCast(row_types.rowTypeOf(relation));
@@ -25719,7 +26103,7 @@ pub fn Database(comptime config: Config) type {
                     if (found.kind == 'S') continue;
                     const table = &self.tables[found.slot];
                     if (table.namespace != namespace) continue;
-                    var entries = IndexEntries.init(table);
+                    var entries = IndexEntries.seenBy(self, table, snap.slot);
                     while (entries.next()) |entry| {
                         if (types.same(entry.name, index_name.slice())) return .{ .slot = found.slot, .oid = entry.oid };
                     }
@@ -28085,7 +28469,7 @@ pub fn Database(comptime config: Config) type {
                         try self.columnTypeUsage(column, snap);
                     }
                     // ALTER TABLE ... OF type (ATExecAddOf): USAGE on the type.
-                    if (alter.settings) {
+                    if (alter.settings.recorded) {
                         const wanted = rel_settings.find(alter.extras.reloptions.slice(), rel_settings.of_type_key);
                         const oid = if (wanted) |digits| std.fmt.parseInt(u32, digits, 10) catch 0 else 0;
                         if (oid != 0 and oid != self.typedTableType(table.oid)) try self.needTypeUsage(oid, snap);
@@ -28752,6 +29136,12 @@ pub fn Database(comptime config: Config) type {
             return best;
         }
 
+        fn aclItemRepeats(self: *const Self, kind: CO.Kind, object_oid: u32, owner: u32, key: AclKey, snapshot: Snapshot) u32 {
+            if (kind != .database_acl and kind != .peer_database_acl) return 1;
+            const index = if (key.rank != 0) key.index else self.catalog_objects.ownerMarker(kind, object_oid, owner, snapshot) orelse return 1;
+            return CO.aclRepeats(&self.catalog_objects.items[index]);
+        }
+
         fn aclRoleName(self: *const Self, role: u32, snapshot: Snapshot) Error![]const u8 {
             if (role == CO.public_role) return "";
             return self.catalog_objects.roleName(role, snapshot) orelse error.UndefinedObject;
@@ -28773,19 +29163,20 @@ pub fn Database(comptime config: Config) type {
             }
             var count: u32 = 0;
             var key = self.nextAclKey(kind, object_oid, owner, null, snapshot);
-            while (key) |current| : (key = self.nextAclKey(kind, object_oid, owner, current, snapshot)) count += 1;
+            while (key) |current| : (key = self.nextAclKey(kind, object_oid, owner, current, snapshot)) count += self.aclItemRepeats(kind, object_oid, owner, current, snapshot);
             var inline_buffer: [config.text_bytes]u8 = undefined;
             var writer = try Acl.CatalogWriter.start(&inline_buffer, values, count);
             key = self.nextAclKey(kind, object_oid, owner, null, snapshot);
             while (key) |current| : (key = self.nextAclKey(kind, object_oid, owner, current, snapshot)) {
+                const repeats = self.aclItemRepeats(kind, object_oid, owner, current, snapshot);
                 if (current.rank == 0) {
                     const marker = self.catalog_objects.ownerMarker(kind, object_oid, owner, snapshot);
                     const options = if (marker) |index| self.catalog_objects.items[index].grant_flags & ~CO.acl_explicit_owner else 0;
-                    try writer.add(owner_name, CO.aclLetters(self.catalog_objects.ownerPrivileges(kind, object_oid, owner, snapshot), options, &letters), owner_name);
+                    for (0..repeats) |_| try writer.add(owner_name, CO.aclLetters(self.catalog_objects.ownerPrivileges(kind, object_oid, owner, snapshot), options, &letters), owner_name);
                     continue;
                 }
                 const row = &self.catalog_objects.items[current.index];
-                try writer.add(try self.aclRoleName(row.grantee, snapshot), CO.aclLetters(row.flags, row.grant_flags, &letters), try self.aclRoleName(row.owner, snapshot));
+                for (0..repeats) |_| try writer.add(try self.aclRoleName(row.grantee, snapshot), CO.aclLetters(row.flags, row.grant_flags, &letters), try self.aclRoleName(row.owner, snapshot));
             }
             return writer.finish();
         }
@@ -31862,15 +32253,9 @@ pub fn Database(comptime config: Config) type {
             var start: usize = 0;
             for (ends[0..count], 0..) |end, index| {
                 const root = P.parseQueryAt(source, start, end, pool) catch {
-                    // A data-modifying statement: the nested statement
-                    // parser ends at a closing parenthesis.
-                    var closed: [config.text_bytes + 1]u8 = undefined;
-                    if (end - start >= closed.len) return null;
-                    @memcpy(closed[0 .. end - start], source[start..end]);
-                    closed[end - start] = ')';
-                    const text_source = closed[0 .. end - start + 1];
-                    const parsed = P.parseNestedStatement(text_source, 0, pool) catch return null;
-                    RU.functionDml(&env, pool, text_source, &parsed, &body_fn, &text) catch |err| {
+                    // A data-modifying statement.
+                    const parsed = P.parseStatementAt(source, start, end, pool) catch return null;
+                    RU.functionDml(&env, pool, source, &parsed, &body_fn, &text) catch |err| {
                         if (err == error.TextCapacity) return err;
                         return null;
                     };
@@ -33178,7 +33563,7 @@ pub fn Database(comptime config: Config) type {
                 if (found.kind == 'S') continue;
                 const table = &self.tables[found.slot];
                 if (table.namespace != namespace) continue;
-                var entries = IndexEntries.init(table);
+                var entries = IndexEntries.seenBy(self, table, self.seq_snap.slot);
                 while (entries.next()) |entry| {
                     if (types.same(entry.name, name)) return entry.oid;
                 }
@@ -34033,10 +34418,30 @@ pub fn Database(comptime config: Config) type {
                 const tx = &self.txs[snap.slot];
                 if (tx.active and tx.epoch == snap.epoch) snap.cid = tx.cid +% 1;
             }
+            if (value_module.rangeRequested(oid)) return self.rangeBoundsType(oid - value_module.range_request, snap);
+            if (oid & value_module.statement_request == value_module.statement_request) {
+                const wanted = oid & ~value_module.statement_request;
+                var began = self.routine_snap;
+                began.csn = @max(began.csn, self.csn);
+                const former = self.formerType(wanted, began) orelse return null;
+                if (former.verdict != .altered) return null;
+                return self.rowTypeHistory(wanted, began) orelse "";
+            }
             if (oid & value_module.history_request != 0) return self.rowTypeHistory(oid & ~value_module.history_request, snap);
             if (row_types.relationOfRowType(oid)) |relation| return self.tableRowLayout(relation, snap);
             const index = self.catalog_objects.byOid(.composite_type, oid, snap) orelse return null;
             return self.catalog_objects.items[index].compositeFields().bytes;
+        }
+
+        /// value.sig's range_request: the OID of user range type
+        /// `range_oid`'s subtype, or of a domain subtype's composite type,
+        /// as it stands in the catalog.
+        fn rangeBoundsType(self: *const Self, range_oid: u32, snap: Snapshot) ?[]const u8 {
+            const index = self.catalog_objects.byOid(.range_type, range_oid, snap) orelse return null;
+            const object = &self.catalog_objects.items[index];
+            if (self.catalog_objects.byOid(.domain, object.rangeInfo().subtype_oid, snap)) |domain|
+                return std.mem.asBytes(&self.catalog_objects.items[domain].domain.typmod);
+            return object.text[object.split..][0..4];
         }
 
         /// The attribute history of a composite or table row type.
@@ -34270,7 +34675,7 @@ pub fn Database(comptime config: Config) type {
                 const table = &self.tables[found.slot];
                 if (table.oid == oid) return .{ .name = table.name.slice(), .namespace = table.namespace };
                 if (oid == 0) continue;
-                var entries = IndexEntries.init(table);
+                var entries = IndexEntries.seenBy(self, table, self.seq_snap.slot);
                 while (entries.next()) |entry| {
                     if (entry.oid != oid) continue;
                     if (entry.name.len > config.name_bytes) return null;
@@ -35323,6 +35728,8 @@ pub fn Database(comptime config: Config) type {
             tables: []const S.Table,
             pub fn has(self: LiveTables, oid: u32) bool {
                 if (oid & settings_shadow != 0) {
+                    // Its write's end takes it away (alterInPlace).
+                    if (oid & in_place_settings != 0) return true;
                     const copy = oid & ~settings_shadow;
                     return copy < self.tables.len and self.tables[copy].live and self.tables[copy].pending_create;
                 }
@@ -35382,7 +35789,7 @@ pub fn Database(comptime config: Config) type {
             for (table.constraints[0..table.constraint_count]) |*constraint| switch (constraint.kind) {
                 .check => properties.checks += 1,
                 .unique, .exclusion => properties.has_index = true,
-                .foreign => properties.has_trigger = true,
+                .foreign => properties.has_trigger = properties.has_trigger or !self.addedElsewhere(table, constraint, snapshot),
                 .primary => {},
             };
             for (self.objects.rules[0..self.objects.rules_end]) |*rule| {
@@ -35423,7 +35830,7 @@ pub fn Database(comptime config: Config) type {
                 if (relation.kind == 'S') continue;
                 const child = &self.tables[relation.slot];
                 for (child.constraints[0..child.constraint_count]) |*constraint| {
-                    if (constraint.kind == .foreign and constraint.ref_oid == table.oid) {
+                    if (constraint.kind == .foreign and constraint.ref_oid == table.oid and !self.addedElsewhere(child, constraint, snapshot)) {
                         properties.has_trigger = true;
                         break :referenced;
                     }
@@ -35915,7 +36322,7 @@ pub fn Database(comptime config: Config) type {
                         try dependencyRow(sink, constraint_class, item.oid, relation, table.oid, attributeNumber(table, column), 'a');
                 }
                 for (table.constraints[0..table.constraint_count]) |*item| {
-                    if (item.kind != .foreign or item.oid == 0) continue;
+                    if (item.kind != .foreign or item.oid == 0 or self.addedElsewhere(table, item, snapshot)) continue;
                     const referenced = &self.tables[self.visibleTableSlot(item.ref_oid, snapshot) orelse continue];
                     for (item.keyColumns()) |column| {
                         try dependencyRow(sink, constraint_class, item.oid, relation, table.oid, attributeNumber(table, column), 'a');
@@ -36177,7 +36584,8 @@ pub fn Database(comptime config: Config) type {
         /// view is read (nothing is stored, so ANALYZE stays cheap and no
         /// other read pays), and of the system catalogs, which initdb
         /// analyzes. A row the WHERE rules out by its relation or column
-        /// name is not computed. Expression indexes have no rows here.
+        /// name is not computed, nor one of a column or index made, or of a
+        /// column retyped, since that ANALYZE.
         noinline fn statisticsRows(self: *const Self, session_values: *const value_module.Session, snapshot: Snapshot, pool: *A.Pool, view: catalog_module.View, sink: *X.RowSink) Error!void {
             const role = session_values.role;
             var relations: [K.relation_rows]K.Found = undefined;
@@ -36193,7 +36601,7 @@ pub fn Database(comptime config: Config) type {
                 var members: [config.tables]usize = undefined;
                 const member_count = self.familyMembersIn(relations[0..count], found.slot, &members);
                 for (table.columns[0..table.column_count], 0..) |*column, index| {
-                    if (column.virtual) continue;
+                    if (column.virtual or !stats.hasColumn(S.columnNumber(table, index))) continue;
                     if (view == .pg_stats and self.catalog_objects.columnPrivilegeMask(role, table.oid, index, snapshot) & CO.priv_select == 0) continue;
                     var item: StatColumn = .{
                         .relation = table.oid,
@@ -36212,7 +36620,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 if (table.relkind != 'p' and (view != .pg_stats or self.catalog_objects.ownsTable(role, table.oid, snapshot))) {
                     const scope = self.catalogScope(session_values, snapshot, pool);
-                    for (table.indexes[0..table.index_count]) |*index| try self.indexExpressionStatistics(&scope, table, index, members[0..1], snapshot, view, sink);
+                    for (table.indexes[0..table.index_count]) |*index| if (index.oid < stats.analyzed_oids) try self.indexExpressionStatistics(&scope, table, index, members[0..1], snapshot, view, sink);
                 }
             }
             for (catalog_module.bootstrap_relations) |relation| {
@@ -36560,7 +36968,7 @@ pub fn Database(comptime config: Config) type {
                 if (table.relkind != 'r' and table.relkind != 'm' and table.relkind != 'p') continue;
                 if (stats.oid != table.oid or stats.analyze_count == 0) continue;
                 for (&self.catalog_objects.items) |*object| {
-                    if (object.kind != .statistics or object.grantee != table.oid or object.sub == 0 or !O.visible(object, snapshot)) continue;
+                    if (object.kind != .statistics or object.grantee != table.oid or object.sub == 0 or object.oid >= stats.analyzed_oids or !O.visible(object, snapshot)) continue;
                     var members: [config.tables]usize = undefined;
                     const member_count = self.familyMembersIn(relations[0..count], found.slot, &members);
                     for ([_]bool{ false, true }) |inherited| {
@@ -36624,7 +37032,7 @@ pub fn Database(comptime config: Config) type {
             }
             self.session.role = self.catalog_objects.owner(self.tables[parent].oid, snapshot);
             self.security_restricted = true;
-            try state.values.search_path.set(restricted_search_path);
+            try restrictSearchPath(state);
             var elements: [CO.statistics_columns]Cell = undefined;
             var count: usize = 0;
             var parts = object.statisticsExpressions();
@@ -37029,7 +37437,9 @@ pub fn Database(comptime config: Config) type {
         /// One pg_database row (its own frame: the ACL cell and the row's
         /// cells stay off the catalog-row path's stack).
         noinline fn databaseRow(self: *const Self, entry: *const DatabaseView, snapshot: Snapshot, sink: *X.RowSink) Error!void {
-            const acl = if (entry.current)
+            const acl = if (!sink.referencesColumn(catalog_module.pg_database_acl_column))
+                Cell.null_value
+            else if (entry.current)
                 try self.aclCell(.database_acl, CO.database_target, entry.owner, snapshot, sink.valueBytes())
             else
                 try self.aclCell(.peer_database_acl, entry.oid, entry.owner, snapshot, sink.valueBytes());
@@ -37350,7 +37760,7 @@ pub fn Database(comptime config: Config) type {
                         if (files) class.file = self.fileNumber(table.oid, 0, snapshot);
                         try classRow(sink, table.oid, name, table.namespace, table.relkind, S.attributeCount(table), class);
                         if (class.toast != 0) try self.toastClassRows(sink, table, class, if (files) .{ self.fileNumber(table.oid, 1, snapshot), self.fileNumber(table.oid, 2, snapshot) } else @splat(0));
-                        var entries = IndexEntries.init(table);
+                        var entries = IndexEntries.seenBy(self, table, snapshot.slot);
                         while (entries.next()) |entry| {
                             // Partition indexes (round 7, ddl lane): only a
                             // partition's or partitioned table's index links.
@@ -37365,18 +37775,19 @@ pub fn Database(comptime config: Config) type {
                         }
                     },
                     .pg_index => {
-                        var entries = IndexEntries.init(table);
+                        var entries = IndexEntries.seenBy(self, table, snapshot.slot);
                         while (entries.next()) |entry| try self.indexCatalogRow(&scope, sink, table, &entry);
                         if (toast.needsToast(table.relkind, table.columns[0..table.column_count], self.rel_options.find(table.oid))) try toastIndexRow(sink, toast.toastIndexOf(table.oid), toast.toastOf(table.oid));
                     },
                     .pg_constraint => {
                         const primary = if (S.primaryConstraint(table)) |position| &table.constraints[position] else null;
                         if (table.primary_constraint_oid != 0) {
-                            try self.constraintRow(sink, table, table.primary_constraint_oid, pkey.slice(), primary, .primary, 0, snapshot, pool);
+                            try self.constraintRow(sink, table, table.primary_constraint_oid, self.indexNameFor(S.primaryIndexOid(table), pkey.slice(), snapshot.slot), primary, .primary, 0, snapshot, pool);
                         }
                         for (table.constraints[0..table.constraint_count]) |*constraint| {
-                            if (constraint.kind == .primary) continue;
-                            try self.constraintRow(sink, table, constraint.oid, constraint.name.slice(), constraint, constraint.kind, 0, snapshot, pool);
+                            if (constraint.kind == .primary or (constraint.kind == .foreign and self.addedElsewhere(table, constraint, snapshot))) continue;
+                            const constraint_name = if (constraint.kind == .unique or constraint.kind == .exclusion) self.indexNameFor(index_catalog.uniqueIndexOid(constraint.oid), constraint.name.slice(), snapshot.slot) else constraint.name.slice();
+                            try self.constraintRow(sink, table, constraint.oid, constraint_name, constraint, constraint.kind, 0, snapshot, pool);
                         }
                         if (table.relkind == 'r' or table.relkind == 'p' or table.relkind == 'f') for (table.columns[0..table.column_count], 1..) |*column, attnum| {
                             if (column.not_null) try notNullRow(sink, table, B.notNullName(table.name, column).slice(), attnum, notNullIsLocal(table, column), self.inheritedNotNullCount(table, column.name.slice(), snapshot), column.not_null_no_inherit, !column.not_null_state.invalid);
@@ -37386,7 +37797,7 @@ pub fn Database(comptime config: Config) type {
                     .pg_indexes => {
                         var text: [512]u8 = undefined;
                         const quote_all = session_values.quote_all_identifiers;
-                        var entries = IndexEntries.init(table);
+                        var entries = IndexEntries.seenBy(self, table, snapshot.slot);
                         while (entries.next()) |entry| try self.indexesRow(&scope, sink, table, &entry, schema_name);
                         for (table.constraints[0..table.constraint_count]) |*constraint| {
                             if (constraint.kind != .exclusion) continue;
@@ -37426,7 +37837,7 @@ pub fn Database(comptime config: Config) type {
                         for (S.parentsOf(table, &parents), 0..) |parent, position| try sink.add(&.{ intCell(oid), intCell(parent), intCell(S.parentSeqno(&table.parent_seqnos, position)), boolCell(false) });
                         // Partition indexes attached to their parents' (round 7).
                         if (table.relkind == 'p' or (table.parent != 0 and table.partition.bound != .none)) {
-                            var entries = IndexEntries.init(table);
+                            var entries = IndexEntries.seenBy(self, table, snapshot.slot);
                             while (entries.next()) |own| if (self.entryIndexParent(table, &own, snapshot)) |parent| {
                                 try sink.add(&.{ intCell(own.oid), intCell(parent), intCell(1), boolCell(false) });
                             };
@@ -37575,7 +37986,7 @@ pub fn Database(comptime config: Config) type {
             }
 
             fn option(self: *const IndexEntry, position: usize) u8 {
-                return if (self.index) |index| index.options[position] else 0;
+                return if (self.index) |index| index.options[position] & S.Index.shown_options else 0;
             }
 
             fn nullsNotDistinct(self: *const IndexEntry) bool {
@@ -37594,6 +38005,23 @@ pub fn Database(comptime config: Config) type {
             primary_keys: [config.columns]S.ColumnNumber = undefined,
             primary_count: usize = 0,
             step: usize = 0,
+            /// Whose names the entries show (seenBy); null: the table's.
+            viewer: ?*const Self = null,
+            viewer_slot: u16 = 0,
+
+            /// The entries with the names transaction `slot` sees.
+            fn seenBy(db: *const Self, table: *const S.Table, slot: u16) IndexEntries {
+                var out = init(table);
+                if (db.index_rename_count != 0) out.viewer = db;
+                out.viewer_slot = slot;
+                return out;
+            }
+
+            fn next(self: *IndexEntries) ?IndexEntry {
+                var entry = self.nextStored() orelse return null;
+                if (self.viewer) |db| entry.name = db.indexNameFor(entry.oid, entry.name, self.viewer_slot);
+                return entry;
+            }
 
             fn init(table: *const S.Table) IndexEntries {
                 var out: IndexEntries = .{ .table = table };
@@ -37604,7 +38032,7 @@ pub fn Database(comptime config: Config) type {
                 return out;
             }
 
-            fn next(self: *IndexEntries) ?IndexEntry {
+            fn nextStored(self: *IndexEntries) ?IndexEntry {
                 const table = self.table;
                 while (true) {
                     const step = self.step;
@@ -38156,7 +38584,7 @@ pub fn Database(comptime config: Config) type {
                 if (found.kind == 'S') continue;
                 const table = &self.tables[found.slot];
                 if (oid == 0) continue;
-                var entries = IndexEntries.init(table);
+                var entries = IndexEntries.seenBy(self, table, self.seq_snap.slot);
                 while (entries.next()) |entry| {
                     if (entry.oid == oid) return try self.renderIndex(table, &entry, column, pretty, out);
                 }
@@ -38343,7 +38771,7 @@ pub fn Database(comptime config: Config) type {
             const label: u8 = switch (kind) { .check => 'c', .unique => 'u', .primary => 'p', .foreign => 'f', .exclusion => if (period != 0) period else 'x' };
             const deferrable = if (constraint) |item| item.deferrable else false;
             const deferred = if (constraint) |item| item.initially_deferred else false;
-            const validated = if (constraint) |item| !item.not_valid and !item.not_enforced else true;
+            const validated = if (constraint) |item| !item.not_valid and !item.not_enforced and !self.validatedElsewhere(item.oid, snapshot) else true;
             const enforced = if (constraint) |item| !item.not_enforced else true;
             const foreign = if (kind == .foreign) constraint else null;
             const index = if (kind == .primary) S.primaryIndexOid(table) else if (foreign) |item| self.referencedConstraintIndex(item, snapshot) else if (kind == .unique or kind == .exclusion) index_catalog.uniqueIndexOid(constraint.?.oid) else 0;
@@ -40063,7 +40491,8 @@ pub fn Database(comptime config: Config) type {
         /// ruleutils get_const_expr for a bound value: integer and boolean
         /// constants bare (a negative integer quoted and labeled), numeric
         /// with a decimal point bare, everything else quoted with its type.
-        fn qualConstant(self: *const Self, cell: *const Cell, data_type: DataType, q: *QualText) void {
+        fn qualConstant(self: *const Self, parent: *const S.Table, position: usize, cell: *const Cell, q: *QualText) void {
+            const data_type = parent.partition.key_types[position];
             var buffer: [Io.format_bytes]u8 = undefined;
             const ty = types.typeOfData(data_type);
             const formatted = Io.format(cell, ty == .boolean, &self.session, &buffer) catch {
@@ -40078,6 +40507,13 @@ pub fn Database(comptime config: Config) type {
             }
             q.text.literal(formatted);
             q.text.add("::");
+            // A user type's own name.
+            const key = parent.partition.keys[position];
+            if (key < parent.column_count) {
+                const oid = columnTypeOid(&parent.columns[key]);
+                var name: [type_text_bytes]u8 = undefined;
+                if (oid != 0 and parent.columns[key].domain == 0) if (postgresTypeName(@ptrCast(@constCast(self)), oid, &name) catch null) |len| return q.text.add(name[0..len]);
+            }
             q.text.add(types.sqlTypeName(data_type));
         }
 
@@ -40091,7 +40527,7 @@ pub fn Database(comptime config: Config) type {
                 if (Io.format(cell, false, &self.session, &buffer)) |formatted| q.text.literal(formatted) else |_| q.text.shortened = true;
                 q.text.add("::");
                 self.qualRecordType(parent, q);
-            } else self.qualConstant(cell, parent.partition.key_types[position], q);
+            } else self.qualConstant(parent, position, cell, q);
             q.text.add(")");
             q.push(start);
         }
@@ -40135,7 +40571,7 @@ pub fn Database(comptime config: Config) type {
                         if (cell.* == .null_value) continue;
                         if (!first) q.text.add(", ");
                         first = false;
-                        self.qualConstant(cell, data_type, q);
+                        self.qualConstant(parent, 0, cell, q);
                     }
                     q.text.add("]))");
                     q.push(start);
@@ -40356,6 +40792,12 @@ pub fn Database(comptime config: Config) type {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             const snapshot = self.seq_snap;
             const slot = self.visibleTableSlot(oid, snapshot) orelse return null;
+            return self.partitionQual(slot, snapshot, out);
+        }
+
+        /// RelationGetPartitionQual of the table in slot `slot`, as text;
+        /// null when it is no partition.
+        fn partitionQual(self: *const Self, slot: usize, snapshot: Snapshot, out: []u8) Error!?usize {
             if (self.tables[slot].partition.bound == .none) return null;
             var chain: [config.tables]usize = undefined;
             var depth: usize = 0;
@@ -40602,7 +41044,7 @@ pub fn Database(comptime config: Config) type {
             if (constraint) |item| {
                 if (item.deferrable) text.add(" DEFERRABLE");
                 if (item.initially_deferred) text.add(" INITIALLY DEFERRED");
-                if (item.not_enforced) text.add(" NOT ENFORCED") else if (item.not_valid) text.add(" NOT VALID");
+                if (item.not_enforced) text.add(" NOT ENFORCED") else if (item.not_valid or self.validatedElsewhere(item.oid, self.seq_snap)) text.add(" NOT VALID");
             }
             if (text.shortened) return error.TextCapacity;
             return text.len;
@@ -40930,6 +41372,43 @@ pub fn Database(comptime config: Config) type {
             self.setTableWait(slot, null);
         }
 
+        /// The locks on indexes and TOAST tables a statement takes besides
+        /// its table's: entries of the row-lock table under the relation's
+        /// OID and this bit, which no rowid has. The row modes stand for
+        /// table modes that conflict alike: KEY SHARE for ACCESS SHARE, NO
+        /// KEY UPDATE for SHARE UPDATE EXCLUSIVE.
+        const index_lock_tag: u64 = 1 << 63;
+
+        /// Locks relation `oid` (an index or the TOAST table of `table`)
+        /// until the transaction ends. The caller holds `table` in at least
+        /// the same strength, and every statement that uses an index locks
+        /// its table first, so nothing conflicts here that did not wait
+        /// there; only an index's RENAME locks no table (UPDATE stands for
+        /// its ACCESS EXCLUSIVE). With the row-lock table full the index
+        /// goes without its own lock (pg_locks then shows none): the
+        /// table's protects it.
+        fn lockIndex(self: *Self, slot: u16, table: usize, oid: u32, mode: locks_module.RowMode) Error!void {
+            const key = index_lock_tag | oid;
+            if (self.index_rename_count != 0 or mode == .update) {
+                var waits: L.Set = .{};
+                self.locks.rowHolders(table, key, slot, mode, &waits);
+                if (waits.any()) {
+                    const tx = &self.txs[slot];
+                    tx.fresh = tx.write_len == tx.subs[tx.sub_len - 1].write_start;
+                    return self.park(slot, waits);
+                }
+            }
+            if (oid == 0 or !self.locks.rowEntryAvailable(table, key, slot)) return;
+            if (try self.locks.grantRow(table, key, slot, mode)) |granted| try M.recordLock(self, slot, granted);
+        }
+
+        /// ACCESS SHARE on every index of a table, as planning a query over
+        /// it takes (get_relation_info).
+        noinline fn lockIndexes(self: *Self, slot: u16, table: usize) Error!void {
+            var entries = IndexEntries.init(&self.tables[table]);
+            while (entries.next()) |entry| try self.lockIndex(slot, table, entry.oid, .key_share);
+        }
+
         const Target = union(enum) { skip, authored, wait, ready: u32 };
 
         /// EvalPlanQual: from the snapshot-visible version, follow committed
@@ -41191,6 +41670,8 @@ pub fn Database(comptime config: Config) type {
                 defer self.seq_snap = saved_lookup;
                 self.seq_snap = self.ownWritesSnapshot(slot, snap);
                 try B.validateGenerated(&generated_context, index);
+                const own_context = self.bindContext(source, .standard, self.seq_snap);
+                try B.validateOwnRowDefaults(&own_context, index);
                 try B.validateConstraints(&generated_context, index);
             }
             {
@@ -41220,7 +41701,7 @@ pub fn Database(comptime config: Config) type {
                 const state = self.sessionState();
                 const saved_path = state.values.search_path;
                 defer state.values.search_path = saved_path;
-                try state.values.search_path.set(restricted_search_path);
+                try restrictSearchPath(state);
                 return self.fillFromPlan(slot, index, source, create.plan, snap);
             }
             return self.fillFromPlan(slot, index, source, create.plan, snap);
@@ -41229,6 +41710,14 @@ pub fn Database(comptime config: Config) type {
         /// RestrictSearchPath: the search_path of maintenance operations
         /// running user code (materialized view population and refresh).
         const restricted_search_path = "pg_catalog, pg_temp";
+
+        /// The settings are kept first, as before any SET: one a function
+        /// changes meanwhile must not make the restricted path the
+        /// session's when the transaction or a savepoint ends.
+        fn restrictSearchPath(state: *Sess.State) Error!void {
+            try state.preserve();
+            try state.values.search_path.set(restricted_search_path);
+        }
 
         /// check_default_partition_contents for CREATE TABLE ... PARTITION
         /// OF: no row of the parent's DEFAULT partition (or its own
@@ -41260,7 +41749,7 @@ pub fn Database(comptime config: Config) type {
                         break :blk &parent_cells;
                     };
                     var key: [S.partition_keys]Cell = undefined;
-                    const n = try S.partitionKeyValues(&parent.partition, cells, &key);
+                    const n = try self.partitionValues(parent, cells, &key, snap);
                     const hash: ?u64 = if (parent.partition.strategy == .hash) try self.partitionKeyHash(&parent.partition, key[0..n]) else null;
                     if (S.partitionContains(bound, key[0..n], hash))
                         return self.raiseWith(error.CheckViolation).message("updated partition constraint for default partition \"{s}\" would be violated by some row", .{self.tables[default].name.slice()}).raise();
@@ -41399,12 +41888,12 @@ pub fn Database(comptime config: Config) type {
             // security-restricted operation (SetUserIdAndSecContext).
             const saved_role = self.session.role;
             const saved_restricted = self.security_restricted;
-            self.session.role = self.catalog_objects.owner(self.tables[index].oid, snap);
-            self.security_restricted = true;
             // ... with RestrictSearchPath (PostgreSQL 17+).
             const state = self.sessionState();
             const saved_path = state.values.search_path;
-            try state.values.search_path.set(restricted_search_path);
+            try restrictSearchPath(state);
+            self.session.role = self.catalog_objects.owner(self.tables[index].oid, snap);
+            self.security_restricted = true;
             const filled = self.fillFromPlan(slot, index, source, refresh.plan, snap);
             state.values.search_path = saved_path;
             self.session.role = saved_role;
@@ -41873,6 +42362,7 @@ pub fn Database(comptime config: Config) type {
             // records lane); CASCADE over them is not provided (0A000).
             if (row_types.hasRowType(table.relkind)) {
                 const row_type = row_types.rowTypeOf(table.oid);
+                try self.dropTypesOverRow(slot, table, cascade, snap);
                 if (self.rowTypeColumnUsed(slot, row_type, index) or self.castUsesType(row_type, snap) or self.typeFieldUsed(row_type, &.{}, snap)) return if (cascade) error.UnsupportedStatement else error.DependentObjects;
                 // Routines naming the row type go with it under CASCADE
                 // (their triggers and casts too), as findDependentObjects
@@ -41982,6 +42472,274 @@ pub fn Database(comptime config: Config) type {
             for (truncate.tables[0..truncate.count]) |index| try self.truncateSlot(slot, index, snap, .truncate);
         }
 
+        /// ALTER TABLE statements that leave the rows and columns as they
+        /// are (B.AlterTable.Settings.in_place), done on the table itself
+        /// under SHARE UPDATE EXCLUSIVE. alterTable's copy could not take a
+        /// weaker lock: what a concurrent writer adds to the old slot would
+        /// be missing from the new one. Here the slot stays, so writers and
+        /// readers go on in it. SHARE UPDATE EXCLUSIVE conflicts with itself
+        /// and with every lock DDL, VACUUM and ANALYZE take, so the
+        /// definition and the list bound above are still the table's, and
+        /// only one transaction at a time has a change to undo.
+        noinline fn alterInPlace(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            const index = alter.table;
+            const table = &self.tables[index];
+            try self.checkNotInUse(index, "ALTER TABLE", snap);
+            try checkPendingLatePrimary(table);
+            if (alter.settings.rename_index) try self.lockRenamedIndex(slot, alter);
+            const held = self.locks.holdsTableMode(index, slot, .share_update_exclusive);
+            try self.lockTable(slot, index, if (alter.settings.add_foreign) .share_row_exclusive else .share_update_exclusive);
+            // An older snapshot's table, altered since: the lock is on a
+            // slot nobody else uses now.
+            if (table.dead_csn != 0) return error.SerializationFailure;
+            if (alter.settings.validate) return self.validateInPlace(slot, alter, snap);
+            if (alter.settings.add_foreign) return self.addForeignInPlace(slot, alter, snap);
+            if (alter.settings.rename_index) {
+                try self.renameIndexInPlace(slot, alter, !held, snap);
+                if (!alter.settings.recorded) return;
+            }
+            // The settings: see B.settingsLock for why readers and writers
+            // may go on. Like the copy's they are not versioned: a catalog
+            // query of another session sees them before the commit.
+            const list = alter.extras.reloptions.slice();
+            if (alter.settings.cluster_index) if (rel_settings.find(list, rel_settings.cluster_key)) |name| {
+                try self.lockIndex(slot, index, tableIndexOid(table, name), .no_key_update);
+            };
+            if (alter.settings.toast and toast.needsToast(table.relkind, table.columns[0..table.column_count], self.rel_options.find(table.oid)))
+                try self.lockIndex(slot, index, toast.toastOf(table.oid), .no_key_update);
+            try self.reserveWrites(slot, 1);
+            var key: u32 = in_place_settings;
+            while (self.rel_options.find(settings_shadow | key).len != 0) key += 1;
+            try self.recordSettings(key, table.oid, list);
+            self.txs[slot].push(.{ .kind = .alter_settings, .table = @intCast(index), .old = snap.cid, .new = key }) catch unreachable;
+        }
+
+        /// VALIDATE CONSTRAINT under SHARE UPDATE EXCLUSIVE, and ROW SHARE
+        /// on the table a foreign key references. Every writer already checks
+        /// a NOT VALID constraint for the rows it writes, and the constraint
+        /// was added under ACCESS EXCLUSIVE, so no open transaction holds an
+        /// unchecked row from before it: the committed rows the scan sees
+        /// are all that is left to check. A referenced row somebody is
+        /// deleting is waited for, and whoever deletes one later checks this
+        /// table. The constraint then only loses its NOT VALID mark, which
+        /// the catalogs show to others once this transaction has committed
+        /// (validatedElsewhere); an abort puts it back.
+        noinline fn validateInPlace(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            const table = &self.tables[alter.table];
+            try self.lockReferenced(slot, alter, snap);
+            // Rows committed after an older snapshot are checked too.
+            var latest = snap;
+            latest.csn = self.csn;
+            try self.validateAltered(slot, alter.table, alter, latest);
+            try self.reserveWrites(slot, alter.constraint_count);
+            for (table.constraints[0..table.constraint_count], 0..) |*constraint, at| {
+                if (!alter.check_constraint[at] or !constraint.not_valid) continue;
+                constraint.not_valid = false;
+                self.txs[slot].push(.{ .kind = .validate_constraint, .table = @intCast(alter.table), .old = @intCast(at), .new = snap.cid }) catch unreachable;
+            }
+        }
+
+        /// Whether another open transaction validated constraint `oid`: it
+        /// is still NOT VALID for `snap`.
+        fn validatedElsewhere(self: *const Self, oid: u32, snap: Snapshot) bool {
+            for (&self.txs, 0..) |*tx, at| {
+                if (!tx.active or !tx.structural or at == snap.slot) continue;
+                for (tx.writes[0..tx.write_len]) |entry| {
+                    if (entry.kind == .validate_constraint and self.tables[entry.table].constraints[entry.old].oid == oid) return true;
+                }
+            }
+            return false;
+        }
+
+        /// ADD FOREIGN KEY on the table itself, under SHARE ROW EXCLUSIVE on
+        /// it and on the tables it references: no other transaction writes
+        /// either until this one ends, so the rows the scan sees are all
+        /// there are, and readers go on. Others see the constraint once this
+        /// transaction has committed (addedElsewhere, unsettledDefinition).
+        noinline fn addForeignInPlace(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            const table = &self.tables[alter.table];
+            const before = table.constraint_count;
+            if (alter.constraint_count <= before) return error.InvalidObjectDefinition;
+            const added = alter.constraints[before..alter.constraint_count];
+            try self.lockReferenced(slot, alter, snap);
+            // Foreign keys reference tables of the same persistence (42P16, F531).
+            try self.checkReferencePersistence(added, table.oid, self.temporaryNamespace(table.namespace));
+            try self.reserveWrites(slot, added.len);
+            for (added) |*constraint| {
+                try S.reserveConstraint(table);
+                const oid = try self.takeConstraintOid();
+                const position = S.appendConstraint(table, constraint);
+                table.constraints[position].oid = oid;
+                if (constraint.ref_oid == 0) table.constraints[position].ref_oid = table.oid;
+                self.txs[slot].push(.{ .kind = .add_constraint, .table = @intCast(alter.table), .old = @intCast(position), .new = snap.cid }) catch unreachable;
+            }
+            // Rows committed after an older snapshot are checked too.
+            var latest = snap;
+            latest.csn = self.csn;
+            try self.validateAltered(slot, alter.table, alter, latest);
+            try self.syncForeignKeyClones(slot, snap, false);
+        }
+
+        /// Whether another open transaction added this foreign key: for
+        /// `snap` it is not there yet.
+        pub fn addedElsewhere(self: *const Self, table: *const S.Table, constraint: *const S.Constraint, snap: Snapshot) bool {
+            for (&self.txs, 0..) |*tx, at| {
+                if (!tx.active or !tx.structural or at == snap.slot) continue;
+                for (tx.writes[0..tx.write_len]) |entry| {
+                    if (entry.kind == .add_constraint and &self.tables[entry.table] == table and &table.constraints[entry.old] == constraint) return true;
+                }
+            }
+            return false;
+        }
+
+        /// The open transaction a statement's binding error may be due to: a
+        /// foreign key or an index's name it changed in place, which it may
+        /// still take back. The statement waits for it, as PostgreSQL's
+        /// waits for its lock or its catalog row, and is bound again.
+        noinline fn unsettledDefinition(self: *const Self, slot: u16, parsed: *const A.Statement, err: Error) ?u16 {
+            switch (err) {
+                error.DependentObjects, error.DuplicateObject, error.TableExists, error.TypeMismatch, error.UndefinedObject, error.TableNotFound => {},
+                else => return null,
+            }
+            switch (parsed.*) {
+                .select, .query, .update, .delete, .merge, .control => return null,
+                .insert => if (err != error.UndefinedObject) return null,
+                else => {},
+            }
+            for (&self.txs, 0..) |*tx, at| {
+                if (!tx.active or !tx.structural or at == slot) continue;
+                for (tx.writes[0..tx.write_len]) |entry| if (entry.kind == .add_constraint or entry.kind == .rename_index) return @intCast(at);
+            }
+            return null;
+        }
+
+        const index_rename_capacity = 32;
+
+        fn renamedIndexOid(self: *const Self, alter: *const B.AlterTable) u32 {
+            const table = &self.tables[alter.table];
+            return switch (alter.renamed.kind) {
+                .secondary => table.indexes[alter.renamed.at].oid,
+                .constraint => if (table.constraints[alter.renamed.at].kind == .primary) S.primaryIndexOid(table) else index_catalog.uniqueIndexOid(table.constraints[alter.renamed.at].oid),
+                .implicit => S.primaryIndexOid(table),
+            };
+        }
+
+        /// RenameRelation of an index locks the index alone: SHARE UPDATE
+        /// EXCLUSIVE for ALTER INDEX, ACCESS EXCLUSIVE for ALTER TABLE.
+        fn lockRenamedIndex(self: *Self, slot: u16, alter: *const B.AlterTable) Error!void {
+            try self.lockIndex(slot, alter.table, self.renamedIndexOid(alter), if (alter.renamed.index_command) .no_key_update else .update);
+        }
+
+        /// ALTER INDEX ... RENAME TO on the table itself, which no reader or
+        /// writer waits for. The name lives in the table's definition, which
+        /// a DDL statement would copy and log with it, so the caller holds
+        /// the table's SHARE UPDATE EXCLUSIVE too: `guard` when only for
+        /// this, which pg_locks shows as a lock on the definition. Others go
+        /// on seeing the old name, and nobody may take it, until this
+        /// transaction ends (index_renames).
+        noinline fn renameIndexInPlace(self: *Self, slot: u16, alter: *const B.AlterTable, guard: bool, snap: Snapshot) Error!void {
+            const table = &self.tables[alter.table];
+            const at = alter.renamed.at;
+            const entry = for (&self.index_renames, 0..) |*item, index| {
+                if (!item.used) break index;
+            } else return error.LockCapacity;
+            try self.reserveWrites(slot, 1);
+            const record = &self.index_renames[entry];
+            self.index_rename_serial +%= 1;
+            var next: B.IndexRename = .{ .used = true, .slot = slot, .table = @intCast(alter.table), .oid = self.renamedIndexOid(alter), .serial = self.index_rename_serial, .guard = guard };
+            switch (alter.renamed.kind) {
+                .secondary => {
+                    next.old = table.indexes[at].name;
+                    table.indexes[at].name = alter.extras.indexes[at].name;
+                },
+                .constraint => {
+                    next.old = table.constraints[at].name;
+                    table.constraints[at].name = alter.constraints[at].name;
+                },
+                .implicit => {
+                    next.old = try indexName(table);
+                    next.implicit = true;
+                    try S.reserveConstraint(table);
+                    _ = S.appendConstraint(table, &alter.constraints[alter.constraint_count - 1]);
+                },
+            }
+            record.* = next;
+            self.index_rename_count += 1;
+            self.txs[slot].push(.{ .kind = .rename_index, .table = @intCast(alter.table), .old = @intCast(entry), .new = snap.cid }) catch unreachable;
+        }
+
+        /// An aborted rename: the index has its old name again.
+        pub fn undoIndexRename(self: *Self, entry: u32) void {
+            const record = &self.index_renames[entry];
+            const table = &self.tables[record.table];
+            if (record.implicit) {
+                S.removeLastConstraint(table);
+            } else if (S.keyed(table) and S.primaryIndexOid(table) == record.oid) {
+                if (S.primaryConstraint(table)) |position| table.constraints[position].name = record.old;
+            } else {
+                for (table.indexes[0..table.index_count]) |*index| if (index.oid == record.oid) {
+                    index.name = record.old;
+                };
+                for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if ((constraint.kind == .unique or constraint.kind == .exclusion) and index_catalog.uniqueIndexOid(constraint.oid) == record.oid) constraint.name = record.old;
+                }
+            }
+            self.keepIndexRename(entry);
+        }
+
+        /// The rename is final: everybody sees the new name.
+        pub fn keepIndexRename(self: *Self, entry: u32) void {
+            self.index_renames[entry] = .{};
+            self.index_rename_count -= 1;
+        }
+
+        /// The name index `oid` has for `slot`: the one it had before the
+        /// renames of another open transaction.
+        fn indexNameFor(self: *const Self, oid: u32, name: []const u8, slot: u16) []const u8 {
+            if (self.index_rename_count == 0) return name;
+            var first: ?*const B.IndexRename = null;
+            for (&self.index_renames) |*record| {
+                if (!record.used or record.oid != oid or record.slot == slot) continue;
+                if (first == null or record.serial < first.?.serial) first = record;
+            }
+            return if (first) |record| record.old.slice() else name;
+        }
+
+        /// Whether `slot` holds the table's lock only for a rename's sake.
+        fn renameGuard(self: *const Self, table: usize, slot: usize) bool {
+            if (self.index_rename_count == 0) return false;
+            for (&self.index_renames) |*record| if (record.used and record.guard and record.slot == slot and record.table == table) return true;
+            return false;
+        }
+
+        /// The tables the foreign keys `alter` adds or validates reference,
+        /// with their partitions: SHARE ROW EXCLUSIVE for a new key
+        /// (ATAddForeignKeyConstraint), as a DELETE or key UPDATE running
+        /// now does not know the key and would leave rows without the one
+        /// they reference; ROW SHARE for a VALIDATE. Taken before the
+        /// statement changes anything. The check's join uses the indexes of
+        /// both tables.
+        noinline fn lockReferenced(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            const source = &self.tables[alter.table];
+            for (alter.constraints[0..alter.constraint_count], 0..) |*constraint, at| {
+                if (constraint.kind != .foreign or constraint.ref_oid == 0 or constraint.ref_oid == source.oid) continue;
+                const before: ?*const S.Constraint = for (source.constraints[0..source.constraint_count]) |*own| {
+                    if (constraint.oid != 0 and own.oid == constraint.oid) break own;
+                } else null;
+                if (before != null and !alter.check_constraint[at]) continue;
+                // One NOT ENFORCED until now is as new to a DELETE.
+                const known = if (before) |own| !own.not_enforced else false;
+                const parent = self.visibleTableSlot(constraint.ref_oid, snap) orelse continue;
+                var members: [config.tables]usize = undefined;
+                const count = self.familyMembers(parent, snap, &members);
+                for (members[0..count]) |member| {
+                    try self.lockTable(slot, member, if (known) .row_share else .share_row_exclusive);
+                    try self.lockIndexes(slot, member);
+                }
+                if (alter.check_constraint[at]) try self.lockIndexes(slot, alter.table);
+            }
+        }
+
         /// ALTER TABLE (copy on write): AccessExclusive on the table, then
         /// every row slot and version is copied into a free table slot with
         /// the new definition and the same OID. The catalog swaps the
@@ -42015,11 +42773,11 @@ pub fn Database(comptime config: Config) type {
             const late_primary = primary and !S.keyed(source);
             var fold_created_primary = false;
             if (late_primary) {
-                // The late key's replay validates rows in place: a rewrite
-                // (identity, SERIAL or generated fill, a new type) cannot
-                // go with it.
-                if (alter.identity_fill != null) return error.UnsupportedStatement;
-                for (alter.rewrites[0..alter.count]) |id| if (id != ast.none) return error.UnsupportedStatement;
+                // A rewrite (a volatile default, identity, SERIAL or
+                // generated fill, a new type) may go with it: its record
+                // holds every row, and replay checks the key over those.
+                var rewrites = alter.identity_fill != null;
+                for (alter.rewrites[0..alter.count]) |id| rewrites = rewrites or id != ast.none;
                 const tx = &self.txs[slot];
                 var fresh_definition: ?usize = null;
                 for (tx.writes[0..tx.write_len]) |entry| switch (entry.kind) {
@@ -42036,12 +42794,15 @@ pub fn Database(comptime config: Config) type {
                             return error.UnsupportedStatement;
                         fresh_definition = entry.table;
                     },
-                    .update, .delete, .truncate, .refresh_rows, .drop_table => {
+                    .update, .delete, .truncate, .refresh_rows, .drop_table, .validate_constraint, .add_constraint => {
                         if (self.tables[entry.table].oid == source.oid) return error.UnsupportedStatement;
                     },
                     else => {},
                 };
                 fold_created_primary = fresh_definition == alter.table;
+                // Folding keeps the rows as they were inserted: not the
+                // rewritten ones.
+                if (fold_created_primary and rewrites) return error.UnsupportedStatement;
             }
             if (!types.same(alter.name.slice(), source.name.slice())) {
                 try self.checkRelationTypeName(slot, source.namespace, alter.name.slice(), snap);
@@ -42051,6 +42812,7 @@ pub fn Database(comptime config: Config) type {
             if (alter.partition_parent) |parent| try self.lockTable(slot, parent, if (alter.attach) .share_update_exclusive else .access_exclusive);
             try self.lockTable(slot, alter.table, .access_exclusive);
             if (alter.partition_default) |default| try self.lockTable(slot, default, .access_exclusive);
+            if (alter.command == .alter_table) try self.lockReferenced(slot, alter, snap);
             // AlterTableNamespace: owned sequences go along (AlterSeqNamespaces).
             if (alter.namespace) |to_namespace| if (to_namespace != source.namespace) try self.moveOwnedSequences(slot, source.oid, to_namespace, snap);
             // Views using a dropped or retyped column, and foreign keys of
@@ -42226,8 +42988,11 @@ pub fn Database(comptime config: Config) type {
                 .rewritten = rewritten,
             };
             tx.push(.{ .kind = .alter_table, .table = @intCast(index), .old = @intCast(alter.table), .new = snap.cid }) catch unreachable;
+            self.carryTableStats(index, alter, rewrite_reason != 0);
             try self.alterRowHistory(slot, source, alter, snap);
-            if (alter.settings) try self.recordSettings(index, source.oid, alter.extras.reloptions.slice());
+            copy.heap_layout = (copy.heap_layout & 0x80) | (source.heap_layout & 0x7f);
+            if (alter.settings.recorded) try self.recordSettings(index, source.oid, alter.extras.reloptions.slice());
+            if (rewriting) self.moveHeapLayout(index);
             var changes: [K.max_changes]K.Change = undefined;
             var count = self.catalog.drop(alter.table, source.column_count, snap, tx.ref(slot), snap.cid, 0, &changes);
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_delete, .table = @intFromEnum(change.relation), .old = change.version }) catch unreachable;
@@ -42427,6 +43192,8 @@ pub fn Database(comptime config: Config) type {
         /// until the ALTER commits or aborts. Without room for it the ALTER
         /// is refused (54000): a rollback could not undo it.
         const settings_shadow: u32 = 0x8000_0000;
+        /// The key bit of a list alterInPlace replaced: no copy's slot.
+        const in_place_settings: u32 = 0x4000_0000;
         fn recordSettings(self: *Self, copy_slot: usize, oid: u32, bytes: []const u8) Error!void {
             const previous = self.rel_options.find(oid);
             var shadow: [S.reloptions_capacity]u8 = undefined;
@@ -42442,17 +43209,25 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// Table.heap_layout's fillfactor from the table's reloptions (the
-        /// VACUUM / ANALYZE bit kept).
+        /// VACUUM / ANALYZE bit kept), for a table without rows: rows keep
+        /// the ctids they have until something moves them (moveHeapLayout),
+        /// as a new fillfactor in PostgreSQL is for rows to come.
         pub fn syncHeapLayout(self: *Self, oid: u32) void {
-            var fill: u8 = 100;
-            if (rel_settings.find(self.rel_options.find(oid), "fillfactor")) |text| {
-                const value = std.fmt.parseInt(u8, text, 10) catch 100;
-                fill = @min(@max(value, 10), 100);
-            }
             if (oid == 0) return;
-            for (self.tables[0..]) |*table| if (table.oid == oid) {
-                table.heap_layout = (table.heap_layout & 0x80) | fill;
-            };
+            for (self.tables[0..], 0..) |*table, index| if (table.oid == oid and withoutRows(table)) self.moveHeapLayout(index);
+        }
+
+        /// Whether every version left in the table is a deleted one.
+        fn withoutRows(table: *const S.Table) bool {
+            for (table.versions[0..table.version_high]) |*version| if (version.rowLink() != 0 and !version.hasDeletion()) return false;
+            return true;
+        }
+
+        /// The same for a table whose rows a statement laid out anew
+        /// (TRUNCATE, VACUUM FULL, CLUSTER).
+        pub fn moveHeapLayout(self: *Self, index: usize) void {
+            const table = &self.tables[index];
+            table.heap_layout = (table.heap_layout & 0x80) | rel_settings.fillfactor(self.rel_options.find(table.oid));
         }
 
         /// An aborted ALTER's settings go back to the list before it.
@@ -43333,6 +44108,7 @@ pub fn Database(comptime config: Config) type {
             defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &parsed, &bound);
+            if (columns_used.row_type != 0) columns_used.attribute_used = attributeSelected(self.workspace.pool(), 0, columns_used.row_type, columns_used.attribute, text.len);
         }
 
         /// DROP COLUMN ... CASCADE: foreign keys of other tables that
@@ -43456,7 +44232,7 @@ pub fn Database(comptime config: Config) type {
                             break :blk &parent_cells;
                         };
                         var key: [S.partition_keys]Cell = undefined;
-                        const n = try S.partitionKeyValues(&parent.partition, cells, &key);
+                        const n = try self.partitionValues(parent, cells, &key, snap);
                         const hash: ?u64 = if (parent.partition.strategy == .hash) try self.partitionKeyHash(&parent.partition, key[0..n]) else null;
                         if (S.partitionContains(&table.partition, key[0..n], hash))
                             return self.raiseWith(error.CheckViolation).message("updated partition constraint for default partition \"{s}\" would be violated by some row", .{other.name.slice()}).raise();
@@ -43483,7 +44259,7 @@ pub fn Database(comptime config: Config) type {
                             break :blk &parent_cells;
                         };
                         var key: [S.partition_keys]Cell = undefined;
-                        const n = try S.partitionKeyValues(&parent.partition, cells, &key);
+                        const n = try self.partitionValues(parent, cells, &key, snap);
                         self.partitionKeyFits(index, key[0..n], snap) catch |err| {
                             if (err != error.CheckViolation) return err;
                             return self.raiseWith(error.CheckViolation).message("partition constraint of relation \"{s}\" is violated by some row", .{part.name.slice()}).raise();
@@ -46567,7 +47343,7 @@ pub fn Database(comptime config: Config) type {
                     row = &mapped;
                 } else row = cells;
                 var key: [S.partition_keys]Cell = undefined;
-                const n = try S.partitionKeyValues(&parent.partition, row, &key);
+                const n = try self.partitionValues(parent, row, &key, snap);
                 const hash: ?u64 = if (parent.partition.strategy == .hash) ((try self.partitionKeyHash(&parent.partition, key[0..n])) orelse return error.UnsupportedStatement) else null;
                 var chosen: ?usize = null;
                 var fallback: ?usize = null;
@@ -46583,6 +47359,45 @@ pub fn Database(comptime config: Config) type {
                 try self.lockTable(slot, current, .row_exclusive);
             }
             return current;
+        }
+
+        /// The partition key's values of a row of partitioned table
+        /// `parent` (FormPartitionKeyDatum), in its own column numbering.
+        fn partitionValues(self: *const Self, parent: *const S.Table, cells: []const Cell, key: *[S.partition_keys]Cell, snap: Snapshot) Error!usize {
+            const partition = &parent.partition;
+            if (partition.expressions.len == 0 or partition.program.ready()) return S.partitionKeyValues(partition, cells, key);
+            return @constCast(self).partitionExpressions(parent, cells, key, snap);
+        }
+
+        /// partitionValues when an element is more than the routing program
+        /// evaluates (a row value, a function call): its expression is
+        /// bound in the statement's pool, as a partition's own CHECK is.
+        noinline fn partitionExpressions(self: *Self, parent: *const S.Table, cells: []const Cell, key: *[S.partition_keys]Cell, snap: Snapshot) Error!usize {
+            const partition = &parent.partition;
+            const index = for (self.tables[0..], 0..) |*table, position| {
+                if (table == parent) break position;
+            } else return error.InternalError;
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            var context = self.bindContext(partition.expressions.slice(), .standard, snap);
+            context.variables = null;
+            var sources: [S.partition_keys][]const u8 = undefined;
+            var roots: [S.partition_keys]u16 = undefined;
+            var key_types: [S.partition_keys]ast.Type = undefined;
+            _ = try B.bindPartitionKeyExpressions(&context, index, partition, &sources, &roots, &key_types);
+            var element: usize = 0;
+            for (partition.keyColumns(), 0..) |column, position| {
+                if (column != S.expression_key) {
+                    key[position] = cells[column];
+                    continue;
+                }
+                var ctx = self.evalContext(sources[element]);
+                ctx.row = cells.ptr;
+                key[position] = try E.eval(&ctx, roots[element]);
+                element += 1;
+            }
+            return partition.key_count;
         }
 
         /// ExecFindPartition's 23514: `no partition of relation "p" found
@@ -46659,7 +47474,7 @@ pub fn Database(comptime config: Config) type {
                     row = &mapped;
                 }
                 var key: [S.partition_keys]Cell = undefined;
-                const n = try S.partitionKeyValues(&parent.partition, row, &key);
+                const n = try self.partitionValues(parent, row, &key, snap);
                 try self.partitionKeyFits(current, key[0..n], snap);
                 current = parent_slot;
             }
@@ -48052,6 +48867,14 @@ pub fn Database(comptime config: Config) type {
             return self.active(slot) and self.txs[slot].copy_table != null;
         }
 
+        /// The table whose rows and system columns a heap_rows block gives:
+        /// the block reading it has no table of its own.
+        fn heapTable(pool: *const A.Pool, plan: *const B.Plan) ?usize {
+            if (plan.series != .heap_rows) return null;
+            const at = pool.nodes[plan.function].integer;
+            return if (at < 0) null else @intCast(at);
+        }
+
         /// AccessShare on every table a statement's plans read (INSERT ...
         /// SELECT, UPDATE FROM, DELETE USING, subqueries), after the target's
         /// RowExclusive and before any row is touched (STO-11): concurrent
@@ -48060,6 +48883,7 @@ pub fn Database(comptime config: Config) type {
             const plans = &self.workspace.plans;
             for (plans.items[0..plans.len]) |*plan| {
                 for (plan.sources[0..plan.source_count]) |*item| if (item.table) |table| try self.lockTable(slot, table, .access_share);
+                if (heapTable(self.workspace.pool(), plan)) |table| try self.lockTable(slot, table, .access_share);
             }
             // A plain cursor's rows name their base rows without locks.
             if (!plansLock(plans)) return;
@@ -49154,6 +49978,14 @@ pub fn Database(comptime config: Config) type {
                         try C.encodeAlter(writer, table, alter.sources[0..table.column_count], alter.fills[0..table.column_count], self.rel_options.find(table.oid));
                     },
                     .catalog_insert, .catalog_delete, .event_role, .event_when => {},
+                    .alter_settings => {
+                        const table = &self.tables[entry.table];
+                        try C.encodeSettings(writer, table, self.rel_options.find(table.oid));
+                    },
+                    .validate_constraint, .add_constraint, .rename_index => {
+                        const table = &self.tables[entry.table];
+                        try C.encodeConstraintsAdded(writer, table, self.rel_options.find(table.oid));
+                    },
                     .create_object, .drop_object => try self.encodeObject(writer, entry.kind == .create_object, @enumFromInt(entry.new), entry.table),
                     .object_insert => {
                         try writer.op(.object_create);
@@ -49544,7 +50376,11 @@ pub fn Database(comptime config: Config) type {
             for (&state.prepared) |*entry| {
                 if (!entry.used) continue;
                 var parameter_oids: [config.statement_parameters]Cell = undefined;
-                for (0..entry.count) |position| parameter_oids[position] = .{ .regtype = types.typeOid(types.dataTypeOf(entry.types[position])) };
+                for (0..entry.count) |position| {
+                    const data_type = types.dataTypeOf(entry.types[position]);
+                    const user = columnTypeOid(&.{ .data_type = data_type, .typmod = entry.typmods[position] });
+                    parameter_oids[position] = .{ .regtype = if (user != 0) user else types.typeOid(data_type) };
+                }
                 const results = state.preparedResults(entry);
                 var result_oids: [config.columns]Cell = undefined;
                 for (results, 0..) |byte, position| result_oids[position] = .{ .regtype = types.typeOid(@enumFromInt(byte)) };
@@ -50044,8 +50880,11 @@ pub fn Database(comptime config: Config) type {
             }
             if (guc.context == .superuser or guc.context == .superuser_backend) {
                 const state = self.sessionState();
-                // superuser() of the current user (GetUserId), SET ROLE's.
-                if (!self.catalog_objects.superuser(state.sessionUser(), self.settingSnapshot(null)) or !self.privilegedRole(self.settingSnapshot(null)))
+                // superuser() of the current user (GetUserId), SET ROLE's:
+                // from the session's state, as a SET outside a statement
+                // runs before installRole.
+                const current = self.routine_definer orelse effectiveRole(state);
+                if (!self.catalog_objects.superuser(state.sessionUser(), self.settingSnapshot(null)) or (current != CO.bootstrap_role and !self.catalog_objects.superuser(current, self.settingSnapshot(null))))
                     return self.raiseWith(error.InsufficientPrivilege).message("permission denied to set parameter \"{s}\"", .{guc.name}).raise();
             }
             // A value PostgreSQL would honour with behaviour this engine
@@ -50253,6 +51092,13 @@ pub fn Database(comptime config: Config) type {
             return @intFromEnum(text_search_module.settingConfig(value));
         }
 
+        /// composite_type_mismatch as the values of `state` have it.
+        pub fn compositeMismatch(state: *const Sess.State) @FieldType(value_module.Session, "composite_mismatch") {
+            const index = state.values.findCustom(&state.custom_text, "composite_type_mismatch") orelse return .@"error";
+            const value = state.customValue(&state.values.custom[index]);
+            return if (Sess.sameInsensitive(value, "warn")) .warn else if (Sess.sameInsensitive(value, "disabled")) .disabled else .@"error";
+        }
+
         /// current_user / session_user of the next statement, from the
         /// session state (SET ROLE).
         fn installRole(self: *Self) void {
@@ -50267,10 +51113,7 @@ pub fn Database(comptime config: Config) type {
                 Sess.sameInsensitive(state.customValue(&state.values.custom[index]), "escape")
             else
                 false;
-            self.session.composite_mismatch = if (state.values.findCustom(&state.custom_text, "composite_type_mismatch")) |index| blk: {
-                const value = state.customValue(&state.values.custom[index]);
-                break :blk if (Sess.sameInsensitive(value, "warn")) .warn else if (Sess.sameInsensitive(value, "disabled")) .disabled else .@"error";
-            } else .@"error";
+            self.session.composite_mismatch = compositeMismatch(state);
             self.session.text_search_config = textSearchSetting(state.values.text_search_config.slice());
             self.session.restricted_relation_kinds = state.values.restricted_relation_kinds;
         }
@@ -50735,7 +51578,10 @@ pub fn Database(comptime config: Config) type {
                 .collation => self.temporaryNamespace(object.target),
                 // Types of a temporary schema, with their constraints and
                 // grants (pg_temp.t; round 21).
-                .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type => self.temporaryNamespace(object.target),
+                .enum_type, .composite_type, .base_type => self.temporaryNamespace(object.target),
+                // A domain or range type over a temporary table's row type
+                // goes with the table: it is no more durable than that.
+                .domain, .range_type, .multirange_type => self.temporaryTypeObject(object) != 0,
                 .domain_constraint, .type_acl => self.temporaryType(object.target) != 0,
                 // An operator of a temporary schema (pg_temp.@@; round 16).
                 .operator => self.temporaryNamespace(object.target),
@@ -50786,9 +51632,41 @@ pub fn Database(comptime config: Config) type {
                     if (item.oid == oid and item.target != oid) return self.temporaryType(item.target);
                     continue;
                 }
-                if (!CO.userType(item.kind) or !self.temporaryNamespace(item.target)) continue;
-                if (item.oid == oid or item.oid +% 1 == oid) return item.target;
+                if (!CO.userType(item.kind)) continue;
+                if (item.oid == oid or item.oid +% 1 == oid) {
+                    const namespace = self.temporaryTypeObject(item);
+                    if (namespace != 0) return namespace;
+                }
+                if (!self.temporaryNamespace(item.target)) continue;
                 if (item.kind == .composite_type and item.compositeRelationOid() == oid) return item.target;
+            }
+            return 0;
+        }
+
+        /// The temporary schema user type `item` goes with: its own, or
+        /// for a domain or range type in a permanent schema that of the
+        /// temporary table whose row type (or its array) it is over,
+        /// directly or through domains; 0: none.
+        fn temporaryTypeObject(self: *const Self, item: *const O.Object) u32 {
+            if (self.temporaryNamespace(item.target)) return item.target;
+            if (self.temp_space_end == 0) return 0;
+            var current = item;
+            var depth: usize = 0;
+            while (depth <= domain_chain) : (depth += 1) {
+                const base = switch (current.kind) {
+                    .domain => if (current.domain.version == 1) return 0 else current.domain.base_oid,
+                    .range_type => current.rangeInfo().subtype_oid,
+                    .multirange_type => current.multirangeRange(),
+                    else => return 0,
+                };
+                if (base < change_log.first_oid) return 0;
+                if (row_types.relationOfRowType(base) orelse row_types.relationOfArrayType(base)) |relation| {
+                    for (self.tables[0..]) |*table| if (table.live and table.oid == relation) return if (self.temporaryNamespace(table.namespace)) table.namespace else 0;
+                    return 0;
+                }
+                current = for (&self.catalog_objects.items) |*other| {
+                    if (other.used and (other.kind == .domain or other.kind == .range_type) and (other.oid == base or other.oid +% 1 == base)) break other;
+                } else return 0;
             }
             return 0;
         }
@@ -50860,7 +51738,7 @@ pub fn Database(comptime config: Config) type {
         /// temporary schema `namespace` (temporaryCollationUse's rule).
         fn temporaryTypeUse(self: *const Self, namespace: u32, snap: Snapshot) bool {
             const holds = for (&self.catalog_objects.items) |*item| {
-                if (item.used and CO.userType(item.kind) and item.target == namespace and O.visible(item, snap)) break true;
+                if (item.used and CO.userType(item.kind) and O.visible(item, snap) and self.temporaryTypeObject(item) == namespace) break true;
             } else false;
             if (!holds) return false;
             for (self.tables[0..]) |*table| {
@@ -50874,8 +51752,9 @@ pub fn Database(comptime config: Config) type {
             for (&self.catalog_objects.items) |*item| {
                 if (!item.used or item.xmax.epoch != 0 or self.temporaryNamespace(item.target)) continue;
                 switch (item.kind) {
-                    .domain => if (self.temporaryType(item.domain.base_oid) == namespace) return true,
-                    .range_type => if (self.temporaryType(item.rangeInfo().subtype_oid) == namespace) return true,
+                    // One over a temporary row type is temporary itself.
+                    .domain => if (self.temporaryTypeObject(item) == 0 and self.temporaryType(item.domain.base_oid) == namespace) return true,
+                    .range_type => if (self.temporaryTypeObject(item) == 0 and self.temporaryType(item.rangeInfo().subtype_oid) == namespace) return true,
                     .operator => for ([_]u32{ item.grantee, @bitCast(item.sub), item.flags }) |oid| if (self.temporaryType(oid) == namespace) return true,
                     .composite_type => {
                         var fields = item.compositeFields();
@@ -50925,7 +51804,7 @@ pub fn Database(comptime config: Config) type {
         /// nowhere (catalog rows ride on their DDL entry).
         fn temporaryWrite(self: *const Self, entry: M.Write) bool {
             return switch (entry.kind) {
-                .insert, .update, .delete, .create_table, .drop_table, .truncate, .refresh_rows, .alter_table => self.temporaryNamespace(self.tables[entry.table].namespace),
+                .insert, .update, .delete, .create_table, .drop_table, .truncate, .refresh_rows, .alter_table, .alter_settings, .validate_constraint, .add_constraint, .rename_index => self.temporaryNamespace(self.tables[entry.table].namespace),
                 .create_sequence, .drop_sequence, .alter_sequence => self.temporaryNamespace(self.seqs[entry.table].namespace),
                 .create_object, .drop_object => self.temporaryRoutineObject(@enumFromInt(entry.new), entry.table),
                 .object_insert => self.temporaryObject(&self.catalog_objects.items[entry.new]),
@@ -51438,8 +52317,7 @@ pub fn Database(comptime config: Config) type {
                             // The partitioned table's own (inherited)
                             // statistics: pg_statistic reads its partitions.
                             const stats = self.tableStats(index);
-                            stats.analyze_count +%= 1;
-                            stats.last_analyze_us = (self.session.statement_us orelse if (self.session.clock) |clock| clock() else null) orelse activity.TableStats.never;
+                            stats.analyzed(change_log.first_oid + self.oid_counter, S.attributeCount(table), self.session.statement_us orelse if (self.session.clock) |clock| clock() else null);
                         }
                     }
                 },
@@ -51586,6 +52464,7 @@ pub fn Database(comptime config: Config) type {
                         // every index built again.
                         try self.evaluateIndexes(index, index_name.slice(), snap);
                         try self.evaluateIndexes(index, null, snap);
+                        self.moveHeapLayout(index);
                     }
                 },
             }
@@ -51703,7 +52582,7 @@ pub fn Database(comptime config: Config) type {
             }
             self.session.role = self.catalog_objects.owner(self.tables[owned].oid, snap);
             self.security_restricted = true;
-            try state.values.search_path.set(restricted_search_path);
+            try restrictSearchPath(state);
             var ctx = self.evalContext(index.predicate.slice());
             const kept = try E.eval(&ctx, root);
             if (kept != .boolean or !kept.boolean) return error.UnsupportedStatement;
@@ -51757,7 +52636,7 @@ pub fn Database(comptime config: Config) type {
             }
             self.session.role = self.catalog_objects.owner(self.tables[rows].oid, snap);
             self.security_restricted = true;
-            try state.values.search_path.set(restricted_search_path);
+            try restrictSearchPath(state);
             const table = &self.tables[rows];
             var scratch: S.VersionRowScratch = undefined;
             for (0..table.row_high) |row| {
@@ -51993,7 +52872,10 @@ pub fn Database(comptime config: Config) type {
             if (spec.operation == .vacuum) {
                 try self.compactTable(table);
                 // VACUUM FULL rebuilds the table's indexes (cluster_rel).
-                if (spec.full) try self.evaluateIndexes(index, null, snap);
+                if (spec.full) {
+                    try self.evaluateIndexes(index, null, snap);
+                    self.moveHeapLayout(index);
+                }
                 stats.vacuum_count +%= 1;
                 table.heap_layout |= 0x80;
                 stats.last_vacuum_us = now orelse activity.TableStats.never;
@@ -52004,9 +52886,8 @@ pub fn Database(comptime config: Config) type {
                 if (table.summary.valid) try self.analyzeTable(table);
                 // compute_index_stats: the expressions' statistics.
                 try self.evaluateIndexes(index, null, snap);
-                stats.analyze_count +%= 1;
+                stats.analyzed(change_log.first_oid + self.oid_counter, S.attributeCount(table), now);
                 table.heap_layout |= 0x80;
-                stats.last_analyze_us = now orelse activity.TableStats.never;
                 stats.size = .{};
                 stats.mod_since_analyze = 0;
             }
@@ -52478,7 +53359,7 @@ pub fn Database(comptime config: Config) type {
             self.result_scan_capture = null;
             defer self.result_scan_capture = saved_capture;
             const writes = tx.write_len;
-            self.body(slot, inner_source, &inner, snap, result, .{ .mode = mode }) catch |err| {
+            self.body(slot, inner_source, &inner, snap, result, .{ .mode = mode, .raw_rows = true }) catch |err| {
                 self.releaseCursorStream(stream);
                 // An error in a row the query computed belongs to the FETCH
                 // that reaches it: the query runs again at the first one.
@@ -52530,8 +53411,8 @@ pub fn Database(comptime config: Config) type {
             self.cursors.occupy(index);
             cursor.* = .{ .used = true, .session = state.id, .hold = declare.hold, .scroll = declare.scroll orelse default_scroll, .epoch = tx.epoch, .slot = slot, .depth = @intCast(tx.userSavepoints()), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = rows, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial() };
             cursor.locking = locking;
-            // Which changes came after it (lockedRowsLeft).
-            if (locking) stream.scan.snapshot = snap;
+            // Which changes came after it (lockedRowsLeft, cursorTypes).
+            self.noteCursorTypes(index, snap);
             cursor.carried = carried;
             cursor.binary = declare.binary;
             @memcpy(cursor.name.bytes[0..name.len], name.slice());
@@ -52669,7 +53550,7 @@ pub fn Database(comptime config: Config) type {
             // MarkPortalActive: a portal that failed cannot run again.
             if (self.cursors.slots[index].failed) return self.raiseWith(error.ObjectNotInPrerequisiteState).message("portal \"{s}\" cannot be run", .{name.slice()}).raise();
             const serial = self.cursors.slots[index].serial;
-            self.fetchCurrent(slot, index, fetch, result) catch |err| {
+            self.fetchFromCursor(slot, index, fetch, result) catch |err| {
                 // PortalRunFetch marks the portal failed on any error (a
                 // parked statement runs again). A refused scroll direction
                 // (55000, NO SCROLL) is checked before the portal runs and
@@ -52678,11 +53559,96 @@ pub fn Database(comptime config: Config) type {
                 if (err != error.WouldBlock and err != error.ObjectNotInPrerequisiteState and after.used and after.serial == serial) after.failed = true;
                 return err;
             };
+            // The rows come from the portal's tuplestore: one that cannot be
+            // printed leaves the portal as it is.
+            try self.checkVersions(result);
         }
 
-        fn fetchCurrent(self: *Self, slot: u16, index: usize, fetch: anytype, result: *Result) Error!void {
-            try self.fetchFromCursor(slot, index, fetch, result);
-            try self.checkVersions(result);
+        /// Notes what the row types were when cursor `index`, which keeps
+        /// its rows or has not run yet, was declared (cursorTypes).
+        fn noteCursorTypes(self: *Self, index: usize, snap: Snapshot) void {
+            const stream = &self.cursor_streams[index];
+            stream.scan.snapshot = snap;
+            stream.first_rowid = self.stamp_counter;
+        }
+
+        /// PostgreSQL plans a cursor's query at DECLARE / OPEN: constants of
+        /// a row type are formed then, and read by the FETCH that computes a
+        /// row. A FETCH after an ALTER of such a type's attributes in the
+        /// cursor's own transaction is 22P07, also where the rows were
+        /// computed ahead here (docs/SQL_COMPOSITE_VERSIONS.md). One
+        /// comparison until a type is altered.
+        fn cursorTypes(self: *Self, slot: u16, index: usize) Error!void {
+            const stream = &self.cursor_streams[index];
+            const noted = stream.first_rowid orelse return;
+            if (stream.active or noted == self.stamp_counter) return;
+            return self.cursorTypesSince(slot, index, stream.scan.snapshot);
+        }
+
+        noinline fn cursorTypesSince(self: *Self, slot: u16, index: usize, declared: Snapshot) Error!void {
+            if (!self.active(slot) or declared.slot != slot or declared.epoch != self.txs[slot].epoch) return;
+            const cursor = &self.cursors.slots[index];
+            const text = self.cursors.value_backing[cursor.value_base + cursor.statement_offset ..][0..cursor.statement_len];
+            // The types the query casts to: `::name`, `CAST(x AS name)`.
+            var c = R.Cursor.init(text, 0) catch return;
+            // The open parentheses, innermost lowest: CAST's have a 1.
+            var parens: u64 = 0;
+            var cast_word = false;
+            while (!c.atEnd()) {
+                const operator = c.symbol(.cast);
+                const named = operator or (parens & 1 != 0 and c.is("as"));
+                if (c.symbol(.lparen)) parens = parens << 1 | @intFromBool(cast_word) else if (c.symbol(.rparen)) parens >>= 1;
+                cast_word = c.is("cast");
+                c.advance() catch return;
+                if (!named or (c.current.kind != .word and c.current.kind != .quoted_word)) continue;
+                const start = c.start();
+                var end = c.tokens.position;
+                c.advance() catch return;
+                while (c.symbol(.dot)) {
+                    c.advance() catch return;
+                    end = c.tokens.position;
+                    c.advance() catch return;
+                }
+                const oid = (self.namedTypeOid(text[start..end]) catch continue) orelse continue;
+                try self.typeSince(oid, declared);
+            }
+        }
+
+        /// heap_datum_check of a value of row type `oid` (or of a domain
+        /// over one) formed at `then`, read now.
+        fn typeSince(self: *Self, named: u32, then: Snapshot) Error!void {
+            var oid = named;
+            if (self.catalog_objects.byOid(.domain, named, then)) |index| {
+                const domain = &self.catalog_objects.items[index].domain;
+                if (domain.base != .record or domain.typmod <= 0) return;
+                oid = @intCast(domain.typmod);
+            }
+            const former = self.formerType(oid, then) orelse return;
+            switch (former.verdict) {
+                .current, .older => {},
+                .altered => try Io.recordMismatch(&self.session, "row type of datum tuple was altered after the datum's creation"),
+                .outdated => try Io.recordMismatch(&self.session, "using outdated tuple descriptor when deforming row type"),
+            }
+        }
+
+        /// What a value of row type `oid` formed at `then` is now; null for
+        /// a type never altered or unknown then.
+        const FormerType = struct { verdict: row_versions.Verdict };
+        fn formerType(self: *Self, oid: u32, then: Snapshot) ?FormerType {
+            const history = value_module.compositeHistory(&self.session, oid) orelse return null;
+            var fields: usize = 0;
+            if (row_types.relationOfRowType(oid)) |relation| {
+                fields = self.tables[self.visibleTableSlot(relation, then) orelse return null].column_count;
+            } else {
+                const index = self.catalog_objects.byOid(.composite_type, oid, then) orelse return null;
+                var former = self.catalog_objects.items[index].compositeFields();
+                while (former.next()) |_| fields += 1;
+            }
+            const stamp = if (self.rowTypeHistory(oid, then)) |before| row_versions.stampOf(before) else value_module.originalStamp(oid);
+            var live: usize = 0;
+            var today: CO.CompositeFields = .{ .bytes = value_module.compositeLayout(&self.session, oid) orelse return null };
+            while (today.next()) |_| live += 1;
+            return .{ .verdict = row_versions.check(history, live, stamp, fields) };
         }
 
         /// The record values a FETCH returns to the client, read with their
@@ -52699,7 +53665,10 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn fetchFromCursor(self: *Self, slot: u16, index: usize, fetch: anytype, result: *Result) Error!void {
-            if (self.cursors.slots[index].pending) try self.openPendingCursor(slot, index, result);
+            if (self.cursors.slots[index].pending) {
+                if (!fetch.move) try self.cursorTypes(slot, index);
+                try self.openPendingCursor(slot, index, result);
+            }
             const cursor = &self.cursors.slots[index];
             if (self.cursorStreamOf(index)) |stream| return self.fetchStreamed(slot, index, stream, fetch, result);
             if (cursor.locking and cursor.table != null and cursor.position < cursor.count) self.lockedRowsLeft(slot, index, if (fetch.all or fetch.count < 0) std.math.maxInt(usize) else switch (fetch.direction) {
@@ -52712,6 +53681,7 @@ pub fn Database(comptime config: Config) type {
                 self.outcome = .{ .affected = step.rows, .command = .move };
                 return;
             }
+            if (step.rows != 0) try self.cursorTypes(slot, index);
             if (step.rows > result.rowCapacityFor(cursor.column_count)) {
                 // Forward rows past the result stream in batches.
                 if (!step.backward and self.streamingFetch()) return self.startFetchStream(slot, index, step.rows, result);
@@ -52998,7 +53968,7 @@ pub fn Database(comptime config: Config) type {
             const stream = &self.cursor_streams[index];
             if (stream.active) self.releaseCursorStream(stream);
             stream.* = .{ .always = !scroll, .mode = mode, .query_offset = declare.body };
-            stream.scan.snapshot = snap;
+            self.noteCursorTypes(index, snap);
             result.clear(0);
             self.outcome = .{ .command = .declare_cursor };
         }
@@ -53032,7 +54002,7 @@ pub fn Database(comptime config: Config) type {
             const saved_capture = self.result_scan_capture;
             self.result_scan_capture = null;
             defer self.result_scan_capture = saved_capture;
-            self.body(slot, inner_source, &inner, pending.scan.snapshot, result, .{ .mode = pending.mode }) catch |err| {
+            self.body(slot, inner_source, &inner, pending.scan.snapshot, result, .{ .mode = pending.mode, .raw_rows = true }) catch |err| {
                 self.releaseCursorStream(stream);
                 // A parked statement runs again: the cursor stays pending.
                 if (err == error.WouldBlock) stream.* = pending;
@@ -53093,6 +54063,8 @@ pub fn Database(comptime config: Config) type {
             self.cursors.used_rows += rows;
             self.cursors.used_cells += rows * columns;
             self.cursors.value_used = values.used;
+            stream.scan.snapshot = pending.scan.snapshot;
+            stream.first_rowid = pending.first_rowid;
             result.clear(0);
         }
 
@@ -53212,7 +54184,7 @@ pub fn Database(comptime config: Config) type {
                 self.result_scan_resumed = saved_resumed;
                 self.seq_snap = saved_snap;
             }
-            try self.body(slot, text, &inner, stream.scan.snapshot, result, .{ .mode = stream.mode });
+            try self.body(slot, text, &inner, stream.scan.snapshot, result, .{ .mode = stream.mode, .raw_rows = true });
             if (!self.result_scan_resumed) return error.ObjectNotInPrerequisiteState;
             const got = result.row_count;
             if (got != 0) {
@@ -53243,8 +54215,12 @@ pub fn Database(comptime config: Config) type {
 
         fn prepareStatement(self: *Self, source: []const u8, prepare: anytype, snap: Snapshot, mode: ParseMode) Error!void {
             // PrepareQuery resolves the declared types first (42704).
-            var declared_unknown = false;
-            for (0..prepare.count) |position| declared_unknown = declared_unknown or prepare.types[position] == .unknown;
+            var declared_types: [config.statement_parameters]Type = undefined;
+            var declared_typmods: [config.statement_parameters]i32 = undefined;
+            for (0..prepare.count) |position| {
+                declared_types[position] = prepare.types[position];
+                declared_typmods[position] = prepare.typmods[position];
+            }
             for (0..prepare.count) |position| if (prepare.types[position] == .unknown and prepare.typmods[position] < -1) {
                 const at: usize = @intCast(-2 - prepare.typmods[position]);
                 var end = at;
@@ -53253,10 +54229,19 @@ pub fn Database(comptime config: Config) type {
                 const raw = source[at..end];
                 if (raw.len > lowered.len) return error.UnsupportedStatement;
                 const name = std.ascii.lowerString(lowered[0..raw.len], raw);
-                // A user type is outside PREPARE's declared types here.
-                if (self.catalog_objects.userTypeNameTaken(catalog_module.public_namespace, name, snap)) return error.UnsupportedStatement;
+                // A user type or a table's row type, by its value type. A
+                // domain's constraints have no place in a parameter here.
+                if (try self.namedTypeOid(raw)) |oid| {
+                    const typed = self.signatureType(oid, -1) orelse return error.UnsupportedStatement;
+                    if (typed.domain != 0) return error.UnsupportedStatement;
+                    declared_types[position] = typed.ty;
+                    declared_typmods[position] = typed.typmod;
+                    continue;
+                }
                 return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{name}).position(at).raise();
             };
+            var declared_unknown = false;
+            for (declared_types[0..prepare.count]) |ty| declared_unknown = declared_unknown or ty == .unknown;
             const state = self.sessionState();
             var name: ControlText = .{};
             try decodeIdent(source, prepare.name, &name);
@@ -53272,7 +54257,10 @@ pub fn Database(comptime config: Config) type {
             };
             const index = slot_index orelse return self.raiseWith(error.SessionCapacity).message("too many prepared statements (at most {d}); deallocate one first", .{config.prepared_statements}).raise();
             var params: B.Parameters = .{ .count = prepare.count };
-            for (0..prepare.count) |position| params.types[position] = prepare.types[position];
+            for (0..prepare.count) |position| {
+                params.types[position] = declared_types[position];
+                params.typmods[position] = parameterTypmod(declared_types[position], declared_typmods[position]);
+            }
             // Parse analysis now, as PostgreSQL's PREPARE (42P01, 42703 ...).
             var copy: A.Statement = undefined;
             try P.parseInto(text, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect }, &copy);
@@ -53288,8 +54276,9 @@ pub fn Database(comptime config: Config) type {
             var inferred: [config.statement_parameters]Type = undefined;
             // A declared `unknown` is inferred like an undeclared one.
             if (highest > prepare.count or declared_unknown) {
-                for (0..highest) |position| inferred[position] = if (position < prepare.count) prepare.types[position] else .unknown;
-                params = .{ .count = highest, .inferred = inferred[0..highest] };
+                for (0..highest) |position| inferred[position] = if (position < prepare.count) declared_types[position] else .unknown;
+                params.count = highest;
+                params.inferred = inferred[0..highest];
             }
             self.active_params = &params;
             defer self.active_params = null;
@@ -53309,7 +54298,7 @@ pub fn Database(comptime config: Config) type {
             var parameter_types: [config.statement_parameters]Type = undefined;
             for (0..parameter_count) |position| {
                 // A declared `unknown` takes the type it was inferred as.
-                parameter_types[position] = if (position < prepare.count and prepare.types[position] != .unknown) prepare.types[position] else inferred[position];
+                parameter_types[position] = if (position < prepare.count and declared_types[position] != .unknown) declared_types[position] else inferred[position];
                 if (parameter_types[position] == .unknown) return self.raiseWith(error.IndeterminateDatatype).message("could not determine data type of parameter ${d}", .{position + 1}).raise();
             }
             // pg_prepared_statements: the client's statement and the
@@ -53353,9 +54342,16 @@ pub fn Database(comptime config: Config) type {
             entry.name.len = name.len;
             for (0..parameter_count) |position| {
                 entry.types[position] = parameter_types[position];
-                entry.typmods[position] = if (position < prepare.count) prepare.typmods[position] else -1;
+                entry.typmods[position] = if (position < prepare.count) declared_typmods[position] else -1;
             }
             self.outcome = .{ .command = .prepare };
+        }
+
+        /// The typmod a prepared statement's parameter is analysed with: a
+        /// user type's OID (PREPARE ignores a type's modifiers).
+        fn parameterTypmod(ty: Type, typmod: i32) i32 {
+            if (ty == .unknown) return -1;
+            return if (columnTypeOid(&.{ .data_type = types.dataTypeOf(ty), .typmod = typmod }) != 0) typmod else -1;
         }
 
         /// EXECUTE: the arguments are bound without FROM, coerced to the
@@ -53428,6 +54424,7 @@ pub fn Database(comptime config: Config) type {
             var reg_arrays: [config.statement_parameters]bool = @splat(false);
             for (0..prepared.count) |position| {
                 params.types[position] = prepared.types[position];
+                params.typmods[position] = parameterTypmod(prepared.types[position], prepared.typmods[position]);
                 if (prepared.typmods[position] == ast.regclass_typmod and types.isArray(prepared.types[position])) {
                     reg_arrays[position] = true;
                     params.types[position] = types.arrayType(.text).?;
@@ -53442,7 +54439,7 @@ pub fn Database(comptime config: Config) type {
                 for (0..prepared.count) |position| {
                     var cell = try E.eval(&eval_context, ids[position]);
                     const ty = self.workspace.pool().nodes[ids[position]].ty;
-                    if (cell != .null_value and ty != params.types[position]) cell = try Io.cast(cell, ty, params.types[position], -1, &self.session);
+                    if (cell != .null_value and ty != params.types[position]) cell = try Io.cast(cell, ty, params.types[position], types.inputTypmod(params.types[position], params.typmods[position]), &self.session);
                     if (reg_arrays[position]) {
                         params.types[position] = prepared.types[position];
                         if (cell != .null_value) cell = try self.regclassArray(cell, prepared.types[position]);
@@ -54007,7 +55004,8 @@ pub fn Database(comptime config: Config) type {
             // A domain or enum variable (domain-routines lane): its value
             // type; a domain's assignments pass its constraints.
             const typed = self.signatureType(oid, -1) orelse return null;
-            if (typed.scalarUser()) return .{ .oid = oid, .end = cursor.start(), .ty = typed.ty, .typmod = typed.typmod, .domain = typed.domain };
+            // So does a user range or multirange type (its typmod names it).
+            if (typed.scalarUser() or types.userRangeType(typed.ty)) return .{ .oid = oid, .end = cursor.start(), .ty = typed.ty, .typmod = typed.typmod, .domain = typed.domain };
             return .{ .oid = oid, .end = cursor.start() };
         }
 
@@ -54543,7 +55541,11 @@ pub fn Database(comptime config: Config) type {
         /// else first (PostgreSQL's implicit position).
         fn schemaSearchPath(self: *const Self, snap: Snapshot, temp: u32, out: []u32) usize {
             const values = if (self.session_state) |state| &state.values else &self.default_session_state.values;
-            var items = std.mem.splitSequence(u8, values.search_path.slice(), ", ");
+            return self.schemaPathOf(values.search_path.slice(), snap, temp, out);
+        }
+
+        fn schemaPathOf(self: *const Self, search_path: []const u8, snap: Snapshot, temp: u32, out: []u32) usize {
+            var items = std.mem.splitSequence(u8, search_path, ", ");
             var count: usize = 0;
             var temp_listed = false;
             while (items.next()) |raw| {
@@ -55177,9 +56179,10 @@ pub fn Database(comptime config: Config) type {
         /// Binds a routine's query and returns its root plan. Out of line:
         /// the Bound union (the size of its largest DDL variant) lives only
         /// while binding, not under the query's nested routine calls.
-        noinline fn bindQueryRoot(self: *Self, source: []const u8, stored_source_start: usize, parsed: *const A.Statement, snap: Snapshot) Error!u16 {
+        noinline fn bindQueryRoot(self: *Self, source: []const u8, stored_source_start: usize, parsed: *const A.Statement, snap: Snapshot, raw_rows: bool) Error!u16 {
             var context = self.bindContext(source, .standard, snap);
             context.stored_source_start = stored_source_start;
+            if (raw_rows and parsed.* == .query) context.raw_query = parsed.query;
             const ddl_mark = self.ddl.len;
             defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
@@ -55187,6 +56190,18 @@ pub fn Database(comptime config: Config) type {
             return switch (bound) {
                 .query => |root| root,
                 else => error.UnsupportedStatement,
+            };
+        }
+
+        /// A statement or query expression of a PL/pgSQL body: its row
+        /// values go to variables and portals, which keep them as they were
+        /// formed (Binder.Context.raw_query). A SQL function's rows go on
+        /// into the calling expression.
+        fn rawRows(self: *const Self) bool {
+            if (self.context_len == 0) return false;
+            return switch (self.context_items[self.context_len - 1].kind) {
+                .statement, .expression => true,
+                else => false,
             };
         }
 
@@ -55280,7 +56295,7 @@ pub fn Database(comptime config: Config) type {
             try self.session.checkpoint();
             // Routine statements run with the invoker's privileges (SECURITY INVOKER).
             const source = try expandRelations(self, &self.workspace, text, snap, parsed, self.session.role, &self.session);
-            const root = try self.bindQueryRoot(source, text.len, parsed, snap);
+            const root = try self.bindQueryRoot(source, text.len, parsed, snap, staging == null and self.rawRows());
             const plans = &self.workspace.plans;
             self.use_tables = @splat(0);
             for (plans.items[0..plans.len]) |*plan| {
@@ -55338,7 +56353,7 @@ pub fn Database(comptime config: Config) type {
             var rowids: CursorCapture = .{ .rowids = self.cursors.rowids[self.cursors.used_rows..] };
             if (portal != null) self.cursor_capture = &rowids;
             defer self.cursor_capture = null;
-            try self.body(slot, text, parsed, snap, result, .{ .mode = .standard });
+            try self.body(slot, text, parsed, snap, result, .{ .mode = .standard, .raw_rows = staging == null and self.rawRows() });
             defer result.clear(0);
             const rows = result.row_count;
             const columns = result.column_count;
@@ -55716,8 +56731,8 @@ pub fn Database(comptime config: Config) type {
             return null;
         }
 
-        /// The type a routine signature's user type name denotes: a domain
-        /// or enum type (B11 wave 6, domain-routines lane) of the search
+        /// The type a routine signature's user type name denotes: a domain,
+        /// enum, base, range or multirange type of the search
         /// path's first schema with a user type or row type of that name,
         /// else a composite or row type (compositeOidFor). `depended`: a
         /// type another transaction is dropping is 40001.
@@ -55728,7 +56743,7 @@ pub fn Database(comptime config: Config) type {
             for (path[0..count]) |namespace| {
                 if (self.catalog_objects.userTypeNameTaken(namespace, name, snap)) {
                     for (&self.catalog_objects.items) |*object| {
-                        if ((object.kind != .domain and object.kind != .enum_type and object.kind != .base_type) or object.target != namespace or !O.visible(object, snap)) continue;
+                        if (object.kind == .composite_type or !CO.userType(object.kind) or object.target != namespace or !O.visible(object, snap)) continue;
                         // `_name` spells the array type.
                         const element = types.same(object.name.slice(), name);
                         if (!element and !types.same(object.arrayName(), name)) continue;
@@ -57643,7 +58658,7 @@ pub fn Database(comptime config: Config) type {
             const bound = try B.bindRoutineExpression(&context, id, null);
             var ctx = self.evalContext(source);
             ctx.frame = frame.evalFrame();
-            const cell: V.Cell = if (evaluate) try E.eval(&ctx, bound) else .null_value;
+            const cell: V.Cell = if (evaluate) try Io.currentValue(try E.eval(&ctx, bound), &self.session) else .null_value;
             return .{ .cell = cell, .ty = pool.nodes[bound].ty, .unknown = unknown, .typmod = pool.nodes[bound].typmod, .nominal = pool.nodes[bound].nominal };
         }
 
@@ -58092,7 +59107,7 @@ pub fn Database(comptime config: Config) type {
                 if (routine.retset) return;
                 if (routine.out_count != 0) {
                     for (0..routine.out_count) |output| row[output] = frame.cells[outputVariable(routine, output)];
-                } else row[0] = if (routine.return_oid == tg.void_oid) V.Cell{ .text = .{} } else interpreter.result;
+                } else row[0] = if (routine.return_oid == tg.void_oid) V.Cell{ .text = .{} } else try Io.currentValue(interpreter.result, &self.session);
                 return emit(sink, &row);
             }
             // A void SQL function runs its statements and gives NULL.
@@ -58433,7 +59448,7 @@ pub fn Database(comptime config: Config) type {
                     return;
                 }
                 // PL/pgSQL returns void as an empty, non-NULL value.
-                out.* = if (outputs) frame.cells[outputVariable(routine, 0)] else if (routine.return_oid == tg.void_oid) V.Cell{ .text = .{} } else interpreter.result;
+                out.* = if (outputs) frame.cells[outputVariable(routine, 0)] else if (routine.return_oid == tg.void_oid) V.Cell{ .text = .{} } else try Io.currentValue(interpreter.result, &self.session);
                 return;
             }
             if (routine.out_count > 1) {
@@ -58599,7 +59614,7 @@ pub fn Database(comptime config: Config) type {
             if (void_result or last.rows == 0 or last.count == 0) return .null_value;
             // A composite result from the final row's columns (composite lane).
             if (result_column.data_type == .record and (last.count != 1 or last.tys[0] != .record))
-                return self.compositeOfColumns(result_column.typmod, last.cells[0..last.count], last.tys[0..last.count]);
+                return self.formedBefore(try self.compositeOfColumns(result_column.typmod, last.cells[0..last.count], last.tys[0..last.count]));
             var cell = last.cells[0];
             if (cell != .null_value) {
                 const from = last.tys[0];
@@ -58607,6 +59622,18 @@ pub fn Database(comptime config: Config) type {
                 if (from != to) cell = try E.cast(cell, if (from == .unknown) .text else from, to, result_column.typmod, &self.session);
             }
             return D.storeValue(result_column, cell, &self.session);
+        }
+
+        /// A SQL function's row has the descriptor its result type had when
+        /// the function was set up, before its body ran: one whose body
+        /// altered the type is refused by its reader (heap_datum_check).
+        fn formedBefore(self: *Self, made: V.Cell) Error!V.Cell {
+            if (made != .record) return made;
+            const bytes = made.record.slice();
+            const oid = V.Records.typeOf(bytes);
+            const stamp = Io.statementStamp(&self.session, oid);
+            if (stamp.eql(Io.typeStamp(&self.session, oid))) return made;
+            return .{ .record = try V.Records.retyped(bytes, oid, stamp, Io.spillRegion(&self.session)) };
         }
 
         /// A SQL function with several OUT parameters (composite lane): the
@@ -58826,14 +59853,16 @@ pub fn Database(comptime config: Config) type {
             while (index != 0) {
                 index -= 1;
                 const item = &self.context_items[index];
+                if (item.kind == .plpgsql and item.current.?.hidden) continue;
                 if (writer.len != 0) writer.add("\n");
                 switch (item.kind) {
                     .plpgsql => {
                         writer.add("PL/pgSQL function ");
                         if (item.routine) |routine| self.writeRoutineSignature(&writer, routine) else writer.add("inline_code_block");
                         const current = item.current.?;
-                        if (current.casting) {
-                            writer.add(" while casting return value to function's return type");
+                        if (current.err_text.len != 0) {
+                            writer.add(" ");
+                            writer.add(current.err_text);
                             continue;
                         }
                         if (current.outside) continue;
@@ -58878,10 +59907,24 @@ pub fn Database(comptime config: Config) type {
 
         /// format_procedure: name(argument types), schema-qualified when
         /// the search path does not find it.
+        ///
+        /// PL/pgSQL writes it once, when it compiles the function
+        /// (fn_signature). CREATE FUNCTION's validator compiles it under the
+        /// session's search_path, so a maintenance operation, which runs it
+        /// under its own restricted one, still names it as the session does.
+        /// The validator's result is not used by a trigger (each has its own)
+        /// or a call with an input collation (funccache.c's hash key): those
+        /// are compiled where they first run. RamSQL keeps no compiled
+        /// functions, so it takes the session's path as it is now and does
+        /// not tell a function another session created.
         fn writeRoutineSignature(self: *const Self, writer: *ContextWriter, index: usize) void {
             const routine = &self.objects.routines[index];
+            const state: *const Sess.State = if (self.session_state) |bound| bound else &self.default_session_state;
+            var search_path = state.values.search_path.slice();
+            // restrictSearchPath kept the session's settings in `base`.
+            if (state.tx_snapshot and std.mem.eql(u8, search_path, restricted_search_path) and !compiledAtCall(routine)) search_path = state.base.search_path.slice();
             var path: [routine_path_capacity]u32 = undefined;
-            const count = self.routinePath(self.seq_snap, &path);
+            const count = self.schemaPathOf(search_path, self.seq_snap, 0, &path);
             if (std.mem.indexOfScalar(u32, path[0..count], routine.namespace) == null or self.routineHidden(index, path[0..count], self.seq_snap)) {
                 writer.add(self.namespaceName(routine.namespace));
                 writer.add(".");
@@ -58894,6 +59937,19 @@ pub fn Database(comptime config: Config) type {
                 writer.add(self.signatureTypeName(oid, &type_name) catch "?");
             }
             writer.add(")");
+        }
+
+        /// Whether a call of PL/pgSQL `routine` compiles it apart from
+        /// CREATE FUNCTION's validator: a trigger function, or one whose
+        /// arguments give the call an input collation.
+        fn compiledAtCall(routine: *const RC.Routine) bool {
+            if (routine.return_oid == routine_catalog.trigger_oid or routine.return_oid == routine_catalog.event_trigger_oid) return true;
+            for (routine.args()) |oid| {
+                if (polymorphic.isPolymorphic(oid)) return true;
+                const data_type = types.typeFromOid(oid) orelse continue;
+                if (collation.typeCollation(types.typeOfData(data_type)) != 0) return true;
+            }
+            return false;
         }
 
         const ContextWriter = struct {
@@ -58956,7 +60012,11 @@ pub fn Database(comptime config: Config) type {
                 state.source = source;
             }
             if (tag) |name| if (options.event_start and !options.@"resume") try self.fireEventTriggers(slot, .ddl_command_start, name, snap, &state);
+            const stamps = self.stamp_counter;
             if (routine) try self.routineBody(slot, source, snap, result) else try self.body(slot, source, parsed, snap, result, body_options);
+            // A function the query called altered a row type: the rows
+            // formed before that are printed after it.
+            if (self.stamp_counter != stamps) try self.checkVersions(result);
             if (tag) |name| if (options.event_end) {
                 // reportDependentObjects' NOTICE goes out as the objects are
                 // deleted, before the command's sql_drop triggers fire.
@@ -59445,6 +60505,24 @@ pub fn Database(comptime config: Config) type {
                     if (cursor.visit(.{ .classid = CO.class_relation, .objid = entry.oid, .tag = "CREATE INDEX" })) return;
                 }
             };
+            // ALTER TABLE and ALTER INDEX done on the table itself.
+            if (self.active(state.after.slot)) {
+                const tx = &self.txs[state.after.slot];
+                var last: u32 = 0;
+                for (tx.writes[0..tx.write_len]) |entry| {
+                    const cid = switch (entry.kind) {
+                        .validate_constraint, .add_constraint, .rename_index => entry.new,
+                        .alter_settings => entry.old,
+                        else => continue,
+                    };
+                    if (cid < state.before.cid) continue;
+                    const oid = if (entry.kind == .rename_index) self.index_renames[entry.old].oid else self.tables[entry.table].oid;
+                    // An index's rename changes the table's settings with it.
+                    if (oid == last or (entry.kind == .alter_settings and types.same(state.tag, "ALTER INDEX"))) continue;
+                    last = oid;
+                    if (cursor.visit(.{ .classid = CO.class_relation, .objid = oid, .tag = state.tag })) return;
+                }
+            }
             for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
                 if (routine.oid == 0 or !routine.stamp.visible(state.after) or routine.stamp.visible(state.before)) continue;
                 if (cursor.visit(.{ .classid = 1255, .objid = routine.oid, .tag = state.tag })) return;
@@ -59742,7 +60820,7 @@ pub fn Database(comptime config: Config) type {
                 if (self.typeChangeRewrites(old.data_type, old.typmod, new.data_type, new.typmod)) reason |= 4;
             }
             // Another access method (AT_REWRITE_ACCESS_METHOD): 8.
-            if (alter.settings) {
+            if (alter.settings.recorded) {
                 const method = if (rel_settings.find(alter.extras.reloptions.slice(), rel_settings.access_method_key)) |digits| std.fmt.parseInt(u32, digits, 10) catch 0 else 0;
                 if (method != self.relationAccessMethod(source.oid)) reason |= 8;
             }
@@ -66094,6 +67172,9 @@ pub fn Database(comptime config: Config) type {
             self.cursors.used_rows += count;
             self.cursors.used_cells += count * width;
             self.cursors.value_used = values.used;
+            const stream = &self.cursor_streams[index];
+            if (stream.active) self.releaseCursorStream(stream);
+            self.noteCursorTypes(index, self.routine_snap);
             out.done = true;
             out.index = index;
         }
@@ -66144,6 +67225,8 @@ pub fn Database(comptime config: Config) type {
             if (cursor.stream != 0) return self.streamedCursorRefused(cursor);
             if (cursor.pending) return self.pendingCursorRefused(cursor);
             const step = cursorStep(cursor, direction, count, all) catch |err| return self.scrollRefused(err);
+            // (A FOR loop fetches its rows ahead.)
+            if (capture != null and step.rows != 0 and !cursor.pinned) try self.cursorTypes(self.routine_slot, index);
             cursor.position = step.position;
             if (capture) |out| {
                 out.count = cursor.column_count;
@@ -66399,6 +67482,7 @@ pub fn Database(comptime config: Config) type {
             if (plans.dml_len != 0) return error.UnsupportedStatement;
             for (plans.items[0..plans.len]) |*plan| {
                 for (plan.sources[0..plan.source_count]) |*item| if (item.table) |table| try self.lockTable(slot, table, .access_share);
+                if (heapTable(self.workspace.pool(), plan)) |table| try self.lockTable(slot, table, .access_share);
             }
             defer {
                 self.workspace.query.pinned_cells = 0;
@@ -66470,6 +67554,45 @@ pub fn Database(comptime config: Config) type {
             const oid = self.tables[index].oid;
             if (stats.oid != oid) stats.* = .{ .oid = oid };
             return stats;
+        }
+
+        /// ALTER TABLE keeps the relation, and with it its counters and what
+        /// ANALYZE found (a REINDEX's and an ALTER's rebuilt index keep
+        /// theirs as long as they keep their OID): the copy in slot `index`
+        /// goes on from the slot it replaces, which keeps its own for an
+        /// abort. A column of a new type starts without statistics
+        /// (ATExecAlterColumnType: RemoveStatistics); a rewrite forgets the
+        /// sizes written into pg_class (`rewritten`).
+        noinline fn carryTableStats(self: *Self, index: usize, alter: *const B.AlterTable, rewritten: bool) void {
+            const source = &self.tables[alter.table];
+            const copy = &self.tables[index];
+            const stats = &self.table_stats[index];
+            stats.* = self.tableStats(alter.table).*;
+            if (rewritten) {
+                stats.size = .{};
+                stats.pending_slot = 0;
+            }
+            var retyped: [config.columns]bool = @splat(false);
+            if (!retypedColumns(copy, source, alter, &retyped)) return;
+            for (retyped[0..copy.column_count], alter.sources[0..copy.column_count]) |changed, origin| {
+                if (changed) stats.forgetColumn(S.columnNumber(source, origin));
+            }
+        }
+
+        /// Whether another slot holds the current definition of the table in
+        /// slot `index` (ALTER TABLE's copy, or the original after an abort),
+        /// or an earlier one of a dropped table: its counters were carried.
+        fn replacedCopy(self: *const Self, index: usize) bool {
+            const current = struct {
+                fn of(table: *const S.Table) bool {
+                    return table.live and !table.pending_drop and table.dead_csn == 0;
+                }
+            }.of;
+            if (current(&self.tables[index])) return false;
+            for (self.tables[0..], 0..) |*other, position| {
+                if (position != index and other.oid == self.tables[index].oid and (position < index or current(other))) return true;
+            }
+            return false;
         }
 
         // ---- UPDATE pg_class SET reltuples / relpages ----------------------
@@ -66553,6 +67676,7 @@ pub fn Database(comptime config: Config) type {
                     // Column options are only taken away.
                     .options => if (types.same(column, "attoptions") and pool.nodes[item.value].kind == .null_literal) &write.tuples else return null,
                     .dependency => return null,
+                    .database_acl => if (types.same(column, "datacl")) &write.tuples else return null,
                 };
                 if (place.* != 0) return null;
                 assigned[write.values] = written;
@@ -66597,13 +67721,13 @@ pub fn Database(comptime config: Config) type {
                 try pool.pushTarget(q, .{ .expr = try pool.add(.{ .kind = .column, .name = try text.ident(column), .qualifier = qualifier }) });
             }
             for (items, write.kind.keys().len..) |*item, position| {
-                const ty: types.Type = if (write.kind == .options) .text else if (write.tuples == position) .float4 else .int4;
+                const ty = catalogWriteType(write, position);
                 try pool.pushTarget(q, .{ .expr = try pool.add(.{ .kind = .cast, .cast_type = ty, .typmod = -1, .a = item.value }) });
             }
             write.returning = returned.len != 0;
             for (returned) |*item| {
                 if (!item.star) for (items, 0..) |*value, position| {
-                    const ty: types.Type = if (write.kind == .options) .text else if (write.tuples == write.kind.keys().len + position) .float4 else .int4;
+                    const ty = catalogWriteType(write, write.kind.keys().len + position);
                     substituteColumn(pool, original, item.expr, assigned[position].slice(), identName(original, qualifier).slice(), value.value, ty) catch return null;
                 };
                 try pool.pushTarget(q, item.*);
@@ -66633,10 +67757,12 @@ pub fn Database(comptime config: Config) type {
                 options,
                 /// DELETE of a view's dependency on a column (pg_depend).
                 dependency,
+                /// pg_database.datacl: the grants on a database.
+                database_acl,
 
                 fn keys(self: Kind) []const []const u8 {
                     return switch (self) {
-                        .sizes => &.{"oid"},
+                        .sizes, .database_acl => &.{"oid"},
                         .options => &.{ "attrelid", "attnum" },
                         .dependency => &.{ "classid", "objid", "objsubid", "refclassid", "refobjid", "refobjsubid", "deptype" },
                     };
@@ -66647,14 +67773,24 @@ pub fn Database(comptime config: Config) type {
                         .sizes => .pg_class,
                         .options => .pg_attribute,
                         .dependency => .pg_depend,
+                        .database_acl => .pg_database,
                     });
                 }
             };
 
             fn kindOf(name: []const u8) ?Kind {
-                return if (types.same(name, "pg_class")) .sizes else if (types.same(name, "pg_attribute")) .options else if (types.same(name, "pg_depend")) .dependency else null;
+                return if (types.same(name, "pg_class")) .sizes else if (types.same(name, "pg_attribute")) .options else if (types.same(name, "pg_depend")) .dependency else if (types.same(name, "pg_database")) .database_acl else null;
             }
         };
+
+        /// The type output column `position` of an accepted write is cast to.
+        fn catalogWriteType(write: *const CatalogWrite, position: usize) types.Type {
+            return switch (write.kind) {
+                .options => .text,
+                .database_acl => types.arrayType(.aclitem).?,
+                else => if (write.tuples == position) .float4 else .int4,
+            };
+        }
 
         /// A view that is a plain SELECT from a catalog, as far as writes
         /// through it go: every one of its columns is a column of the
@@ -66688,7 +67824,7 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[view];
             if (table.relkind != 'v' or !self.catalog_objects.superuser(self.catalog_objects.owner(table.oid, snap), snap) or self.anyRule(view, snap)) return false;
             for ([_]u8{ tg.tg_insert, tg.tg_update, tg.tg_delete }) |event| if (self.insteadTriggers(view, event, snap)) return false;
-            if (!mentionsWord(table.query.slice(), "pg_class") and !mentionsWord(table.query.slice(), "pg_attribute") and !mentionsWord(table.query.slice(), "pg_depend")) return false;
+            if (!mentionsWord(table.query.slice(), "pg_class") and !mentionsWord(table.query.slice(), "pg_attribute") and !mentionsWord(table.query.slice(), "pg_depend") and !mentionsWord(table.query.slice(), "pg_database")) return false;
             _ = try text.add(" ");
             const start = try text.add(table.query.slice());
             const pool = self.workspace.pool();
@@ -66783,6 +67919,7 @@ pub fn Database(comptime config: Config) type {
                     .sizes => try self.storeRelationSize(slot, row, write, snap),
                     .options => try self.clearColumnOptions(slot, row, snap),
                     .dependency => try self.removeDependency(slot, row, snap),
+                    .database_acl => try self.storeDatabaseAcl(slot, row, write, snap),
                 }
                 work.refs[list.start + kept] = work.refs[list.start + position];
                 kept += 1;
@@ -66864,6 +68001,109 @@ pub fn Database(comptime config: Config) type {
             self.relation_sizes_open = true;
         }
 
+        /// The new datacl of one pg_database row, whatever it says: the
+        /// database's grant rows become its entries (NULL: none, so
+        /// acldefault applies). Equal entries share one row that counts
+        /// them (CO.aclRepeats), at the place of the first.
+        noinline fn storeDatabaseAcl(self: *Self, slot: u16, row: [*]const Cell, write: *const CatalogWrite, snap: Snapshot) Error!void {
+            const oid: u32 = @intCast(row[0].integer);
+            const latest = self.ownWritesSnapshot(slot, snap);
+            const view = for (0..self.databaseSlots()) |index| {
+                const candidate = self.databaseAt(index, self.session.database, latest) orelse continue;
+                if (candidate.oid == oid) break candidate;
+            } else return error.DatabaseNotFound;
+            const kind: CO.Kind = if (view.current) .database_acl else .peer_database_acl;
+            const target_oid = if (view.current) CO.database_target else oid;
+            try self.aclWait(slot, &.{kind}, target_oid, snap);
+            const list = self.privilege_scratch.work[0..];
+            var counts: [acl_entry_capacity]u32 = undefined;
+            var count: usize = 0;
+            if (row[write.tuples] != .null_value) {
+                const bytes = row[write.tuples].array.slice();
+                var reader = V.Arrays.Reader.init(bytes);
+                var cell: Cell = undefined;
+                var last: V.Text = .{};
+                var last_entry: usize = 0;
+                while (reader.next(&cell)) {
+                    try self.session.checkpoint();
+                    if (cell == .null_value) return self.raiseWith(error.NullValueNotAllowed).message("ACL arrays must not contain null values", .{}).raise();
+                    const text = cell.text.slice();
+                    if (count != 0 and std.mem.eql(u8, text, last.slice())) {
+                        counts[last_entry] += 1;
+                        continue;
+                    }
+                    const entry = try self.aclEntryOf(text, latest);
+                    last_entry = for (list[0..count], 0..) |*known, index| {
+                        if (known.grantee != entry.grantee or known.grantor != entry.grantor) continue;
+                        if (known.privileges != entry.privileges or known.options != entry.options)
+                            return self.raiseWith(error.UnsupportedStatement).message("a database's privileges cannot hold two different entries for one grantee and grantor", .{}).raise();
+                        break index;
+                    } else blk: {
+                        if (count == list.len) return error.TableCapacity;
+                        list[count] = entry;
+                        counts[count] = 0;
+                        count += 1;
+                        break :blk count - 1;
+                    };
+                    counts[last_entry] += 1;
+                    last = cell.text;
+                }
+            }
+            var stale: usize = 0;
+            for (&self.catalog_objects.items) |*item| {
+                if (item.kind == kind and item.target == target_oid and O.visible(item, latest)) stale += 1;
+            }
+            try self.reserveWrites(slot, stale + count + 1);
+            for (&self.catalog_objects.items, 0..) |*item, index| {
+                if (item.kind == kind and item.target == target_oid and O.visible(item, latest)) self.objectDelete(slot, index, snap);
+            }
+            if (row[write.tuples] == .null_value) return;
+            var owned = false;
+            for (list[0..count], counts[0..count], 1..) |entry, repeats, ordinal| {
+                var placed = entry;
+                placed.ordinal = @intCast(ordinal);
+                var object = aclRow(kind, target_oid, view.owner, placed);
+                owned = owned or isMarker(&object);
+                if (repeats > 1) {
+                    var text: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &text, repeats, .little);
+                    try object.setText(&text, "");
+                    object.split = 0;
+                }
+                _ = try self.objectInsert(slot, &object, false, snap);
+            }
+            // Without an entry of its own the owner has no privileges.
+            if (!owned) {
+                var object = aclRow(kind, target_oid, view.owner, .{ .grantee = view.owner, .grantor = view.owner });
+                object.oid = 0;
+                _ = try self.objectInsert(slot, &object, false, snap);
+            }
+        }
+
+        /// An aclitem as an ACL entry.
+        fn aclEntryOf(self: *Self, text: []const u8, snap: Snapshot) Error!AclRules.Entry {
+            const item = @import("sql/catalog_acl.sig").splitItem(text) orelse return error.InvalidTextRepresentation;
+            var entry: AclRules.Entry = .{ .grantor = try self.aclRoleOf(item.grantor, snap) };
+            if (item.grantee.len != 0) entry.grantee = try self.aclRoleOf(item.grantee, snap);
+            for (item.privileges, 0..) |letter, at| {
+                if (letter == '*') continue;
+                const flag = CO.aclFlag(letter);
+                entry.privileges |= flag;
+                if (at + 1 < item.privileges.len and item.privileges[at + 1] == '*') entry.options |= flag;
+            }
+            if (entry.privileges == 0 or (entry.grantee == CO.public_role and entry.options != 0))
+                return self.raiseWith(error.UnsupportedStatement).message("a database's privileges cannot hold the entry \"{s}\"", .{text}).raise();
+            return entry;
+        }
+
+        fn aclRoleOf(self: *const Self, raw: []const u8, snap: Snapshot) Error!u32 {
+            var buffer: [128]u8 = undefined;
+            const name = @import("sql/catalog_acl.sig").roleName(raw, &buffer) orelse return error.InvalidTextRepresentation;
+            if (self.catalog_objects.roleByName(name, snap)) |oid| return oid;
+            // aclitemout writes an unknown role as its OID: nothing to grant to.
+            return error.UndefinedObject;
+        }
+
         /// DELETE of one pg_depend row: a view's dependency on a column.
         /// Without it the column may be dropped or change its type under
         /// the view (rewriteLostViews). The other rows state what RamSQL's
@@ -66937,10 +68177,10 @@ pub fn Database(comptime config: Config) type {
             const stats = self.tableStats(index);
             if (indexed) {
                 stats.idx_scan +%= 1;
-                stats.last_idx_scan_us = now;
+                stats.last_idx_scan_us = now orelse activity.TableStats.never;
             } else {
                 stats.seq_scan +%= 1;
-                stats.last_seq_scan_us = now;
+                stats.last_seq_scan_us = now orelse activity.TableStats.never;
                 stats.seq_tup_read +%= @intCast(liveRows(&self.tables[index]));
             }
         }
@@ -67049,7 +68289,7 @@ pub fn Database(comptime config: Config) type {
                     var returned: i64 = 0;
                     for (0..config.tables) |index| {
                         const stats = &self.table_stats[index];
-                        if (stats.oid == 0 or stats.oid != self.tables[index].oid) continue;
+                        if (stats.oid == 0 or stats.oid != self.tables[index].oid or self.replacedCopy(index)) continue;
                         inserted +%= stats.n_tup_ins;
                         updated +%= stats.n_tup_upd;
                         deleted +%= stats.n_tup_del;
@@ -67220,8 +68460,8 @@ pub fn Database(comptime config: Config) type {
             });
         }
 
-        /// pg_locks: every transaction's virtualxid lock, the table locks
-        /// held and awaited, and advisory locks (row locks live on rows, as
+        /// pg_locks: every transaction's virtualxid lock, the table and
+        /// index locks held, the table locks awaited, and advisory locks (row locks live on rows, as
         /// in PostgreSQL). The registry maps transactions and sessions to
         /// backend pids.
         noinline fn lockRows(self: *Self, sink: *X.RowSink) Error!void {
@@ -67261,10 +68501,31 @@ pub fn Database(comptime config: Config) type {
                     var bit: u16 = 1;
                     while (bit <= 128) : (bit <<= 1) {
                         if (modes & bit == 0) continue;
+                        // An index's rename locks its table's definition.
+                        if (bit == @intFromEnum(locks_module.TableMode.share_update_exclusive) and self.renameGuard(table, slot)) {
+                            try sink.add(&.{ try objectTextCell("object"), intCell(database), .null_value, .null_value, .null_value, .null_value, .null_value,
+                                intCell(CO.class_relation), intCell(self.tables[table].oid), intCell(0), try objectTextCell(vxid), pid, try objectTextCell(activity.tableModeName(@intCast(bit))),
+                                boolCell(true), boolCell(false), .null_value });
+                            continue;
+                        }
                         try sink.add(&.{ try objectTextCell("relation"), intCell(database), intCell(self.tables[table].oid), .null_value, .null_value, .null_value,
                             .null_value, .null_value, .null_value, .null_value, try objectTextCell(vxid), pid, try objectTextCell(activity.tableModeName(@intCast(bit))),
                             boolCell(true), boolCell(false), .null_value });
                     }
+                }
+                // Locks on indexes and TOAST tables (lockIndex).
+                for (self.locks.rows[0..self.locks.row_high]) |*lock| {
+                    if (!lock.used or lock.rowid & index_lock_tag == 0) continue;
+                    for (lock.holders[0..lock.count]) |holder| if (holder.slot == slot) {
+                        const mode: locks_module.TableMode = switch (holder.mode) {
+                            .key_share => .access_share,
+                            .update => .access_exclusive,
+                            else => .share_update_exclusive,
+                        };
+                        try sink.add(&.{ try objectTextCell("relation"), intCell(database), intCell(@as(u32, @truncate(lock.rowid))), .null_value, .null_value, .null_value,
+                            .null_value, .null_value, .null_value, .null_value, try objectTextCell(vxid), pid, try objectTextCell(activity.tableModeName(@intFromEnum(mode))),
+                            boolCell(true), boolCell(false), .null_value });
+                    };
                 }
                 if (tx.table_wait) |waiting| {
                     try sink.add(&.{ try objectTextCell("relation"), intCell(database), intCell(self.tables[waiting.table].oid), .null_value, .null_value, .null_value,
@@ -67325,11 +68586,6 @@ pub fn Database(comptime config: Config) type {
             const stats = self.tableStats(index);
             const live: i64 = @intCast(liveRows(table));
             const versions: i64 = @intCast(table.version_used);
-            const stamp = struct {
-                fn of(value: ?i64) Cell {
-                    return if (value) |us| .{ .timestamptz = us } else .null_value;
-                }
-            }.of;
             const settled = struct {
                 fn of(value: i64) Cell {
                     return if (value != activity.TableStats.never) .{ .timestamptz = value } else .null_value;
@@ -67339,9 +68595,9 @@ pub fn Database(comptime config: Config) type {
             const nothing: Cell = .{ .float8 = 0 };
             try sink.add(&.{
                 intCell(table.oid), nameCell(self.namespaceName(table.namespace)), nameCell(table.name.slice()),
-                intCell(stats.seq_scan), stamp(stats.last_seq_scan_us), intCell(stats.seq_tup_read),
+                intCell(stats.seq_scan), settled(stats.last_seq_scan_us), intCell(stats.seq_tup_read),
                 if (table.index_count != 0 or table.primary_column != null or table.constraint_count != 0) intCell(stats.idx_scan) else .null_value,
-                stamp(stats.last_idx_scan_us), if (table.index_count != 0 or table.primary_column != null or table.constraint_count != 0) intCell(stats.idx_scan) else .null_value,
+                settled(stats.last_idx_scan_us), if (table.index_count != 0 or table.primary_column != null or table.constraint_count != 0) intCell(stats.idx_scan) else .null_value,
                 intCell(stats.n_tup_ins), intCell(stats.n_tup_upd), intCell(stats.n_tup_del), zero, zero,
                 intCell(live), intCell(@max(versions - live, 0)), intCell(stats.mod_since_analyze), intCell(stats.ins_since_vacuum),
                 settled(stats.last_vacuum_us), .null_value, settled(stats.last_analyze_us), .null_value,
@@ -68757,7 +70013,10 @@ pub fn Database(comptime config: Config) type {
                     return self.raiseWith(error.StatementNotFound).message("prepared statement \"{s}\" does not exist", .{name.slice()}).raise();
                 const prepared = &state.prepared[index];
                 var params: B.Parameters = .{ .count = prepared.count };
-                for (0..prepared.count) |position| params.types[position] = prepared.types[position];
+                for (0..prepared.count) |position| {
+                    params.types[position] = prepared.types[position];
+                    params.typmods[position] = parameterTypmod(prepared.types[position], prepared.typmods[position]);
+                }
                 const saved = self.active_params;
                 self.active_params = &params;
                 defer self.active_params = saved;
@@ -68944,8 +70203,8 @@ pub fn Database(comptime config: Config) type {
                     ordinal += 1;
                 }
                 // A key the routing program cannot evaluate (a function
-                // call, a row value) still defines the table: routing a row
-                // through it is 0A000 (S.partitionKeyValues), as on replay.
+                // call, a row value) is bound again when a row is routed
+                // through it (partitionExpressions).
                 _ = S.Keys.compile(self.workspace.pool(), sources[0..count], roots[0..count], &partition.program);
                 changed = true;
             }

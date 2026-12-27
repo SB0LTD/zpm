@@ -70,10 +70,12 @@ pub fn RangeText(comptime config: types.Config, comptime Io: type) type {
             return out.slice();
         }
 
-        /// range_in for `range_type`.
-        pub fn parse(range_type: Type, input: []const u8, session: *const Io.SessionValues) Error!V.Cell {
+        /// range_in for `range_type`; `typmod`: a user range type's OID,
+        /// which names the row type of composite bounds.
+        pub fn parse(range_type: Type, typmod: i32, input: []const u8, session: *const Io.SessionValues) Error!V.Cell {
             const subtype = try subtypeOf(range_type);
             const data_subtype = types.dataTypeOf(subtype);
+            const bound_typmod = Io.rangeBoundTypmod(range_type, typmod, session);
             var at: usize = 0;
             while (at < input.len and space(input[at])) at += 1;
             if (input.len - at >= 5 and types.keyword(input[at..][0..5], "empty")) {
@@ -87,14 +89,14 @@ pub fn RangeText(comptime config: types.Config, comptime Io: type) type {
             at += 1;
             var text: V.Text = .{};
             if (try boundIn(session, input, &at, &text)) |bytes| {
-                lower.value = Io.parse(subtype, -1, bytes, session) catch |err| return Io.fieldInputFailure(session, err, subtype, bytes);
+                lower.value = Io.parse(subtype, bound_typmod, bytes, session) catch |err| return Io.fieldInputFailure(session, err, subtype, bytes);
                 lower.infinite = false;
             }
             if (at == input.len or input[at] != ',') return malformed(session, input, "Missing comma after lower bound.");
             at += 1;
             var upper: R.Bound = .{ .lower = false };
             if (try boundIn(session, input, &at, &text)) |bytes| {
-                upper.value = Io.parse(subtype, -1, bytes, session) catch |err| return Io.fieldInputFailure(session, err, subtype, bytes);
+                upper.value = Io.parse(subtype, bound_typmod, bytes, session) catch |err| return Io.fieldInputFailure(session, err, subtype, bytes);
                 upper.infinite = false;
             }
             if (at == input.len or (input[at] != ']' and input[at] != ')')) return malformed(session, input, "Too many commas.");

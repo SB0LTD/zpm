@@ -14,7 +14,7 @@
 //!
 //! The per-table counters of pg_stat_*_tables live in the Database
 //! (`TableStats`, one per table slot, reset when the slot holds another
-//! table): statistics, not durable state, as PostgreSQL's cumulative
+//! table and carried to the copy an ALTER TABLE makes): statistics, not durable state, as PostgreSQL's cumulative
 //! statistics are.
 const types = @import("types.sig");
 
@@ -191,10 +191,11 @@ pub const TableStats = struct {
     /// The table these counters belong to (0: none yet).
     oid: u32 = 0,
     seq_scan: i64 = 0,
-    last_seq_scan_us: ?i64 = null,
+    /// `never` until the first scan.
+    last_seq_scan_us: i64 = never,
     seq_tup_read: i64 = 0,
     idx_scan: i64 = 0,
-    last_idx_scan_us: ?i64 = null,
+    last_idx_scan_us: i64 = never,
     n_tup_ins: i64 = 0,
     n_tup_upd: i64 = 0,
     n_tup_del: i64 = 0,
@@ -205,6 +206,15 @@ pub const TableStats = struct {
     last_analyze_us: i64 = never,
     vacuum_count: u32 = 0,
     analyze_count: u32 = 0,
+    /// What the last ANALYZE saw: the relation OIDs below this one and the
+    /// columns numbered up to `analyzed_columns`. An index or a column made
+    /// since has no statistics.
+    analyzed_oids: u32 = 0,
+    analyzed_columns: u16 = 0,
+    /// Columns whose type changed since (RemoveStatistics): bit
+    /// (number - 1) % 64, so past 64 columns another may share it and be
+    /// without statistics too until the next ANALYZE.
+    retyped: u64 = 0,
     /// pg_class.reltuples and relpages as a superuser's UPDATE of pg_class
     /// left them; VACUUM and ANALYZE go back to the defaults.
     size: RelationSize = .{},
@@ -215,6 +225,30 @@ pub const TableStats = struct {
     pending_depth: u8 = 0,
 
     pub const never: i64 = -0x8000000000000000;
+
+    /// ANALYZE at `now_us` of a table with `columns` column numbers, when
+    /// `next_oid` is the OID the next relation takes.
+    pub fn analyzed(self: *TableStats, next_oid: u32, columns: usize, now_us: ?i64) void {
+        self.analyze_count +%= 1;
+        self.last_analyze_us = now_us orelse never;
+        self.analyzed_oids = next_oid;
+        self.analyzed_columns = @intCast(columns);
+        self.retyped = 0;
+    }
+
+    fn columnBit(number: usize) u64 {
+        return @as(u64, 1) << @intCast((number - 1) % 64);
+    }
+
+    /// The statistics of column `number` go with its old type.
+    pub fn forgetColumn(self: *TableStats, number: usize) void {
+        self.retyped |= columnBit(number);
+    }
+
+    /// Whether the last ANALYZE's statistics of column `number` stand.
+    pub fn hasColumn(self: *const TableStats, number: usize) bool {
+        return number <= self.analyzed_columns and self.retyped & columnBit(number) == 0;
+    }
 
     /// The sizes the transaction in `slot` sees.
     pub fn sizeFor(self: *const TableStats, slot: u16) RelationSize {

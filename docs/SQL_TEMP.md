@@ -121,8 +121,8 @@ count against `tables` and `sequences`.
   with 0A000 (the replica could not replay them), as for temporary
   collations. A routine whose argument or result names one is created as
   in PostgreSQL and is temporary itself (never durable; dropped with the
-  table or at the session end). A domain over a row type is 0A000
-  for any table (records lane).
+  table or at the session end). So is a domain or range type over a
+  temporary table's row type or its array (round 23).
 - Domains and types in `pg_temp` (round 21) are private to the session, never
   durable and dropped at its end; `pg_temp.d(x)` is a cast. A permanent object
   using one fails at COMMIT (0A000), and so does PREPARE TRANSACTION.

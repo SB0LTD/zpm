@@ -219,7 +219,11 @@ fn typeDiscovery() !void {
 }
 
 fn indexOperatorDiscovery() !void {
-    try expect("SELECT COUNT(*),COUNT(DISTINCT opcfamily) FROM pg_opclass WHERE opcmethod = 403", "27|22");
+    try expect("SELECT COUNT(*),COUNT(DISTINCT opcfamily) FROM pg_opclass WHERE opcmethod = 403", "29|24");
+    try expect("SELECT c.oid, c.opcname, c.opcdefault, f.oid, c.opcintype FROM pg_opclass c JOIN pg_opfamily f ON f.oid = c.opcfamily AND f.opfname = c.opcname "
+        ++ "WHERE c.opcmethod = 403 AND c.opcintype = 2249 ORDER BY 1", "10034|record_ops|t|2994|2249;10036|record_image_ops|f|3194|2249");
+    try expect("SELECT ap.amprocfamily, ap.amprocnum, ap.amproc::regproc::text FROM pg_amproc ap WHERE ap.amprocfamily IN (2994, 3194) ORDER BY 1",
+        "2994|1|btrecordcmp;3194|1|btrecordimagecmp");
     // Other access methods' classes (psql \dAc brin pg*.oid*, \dAf spgist).
     try expect("SELECT c.opcname, c.opcdefault, f.opfname, pg_opclass_is_visible(c.oid) FROM pg_opclass c JOIN pg_opfamily f ON f.oid = c.opcfamily "
         ++ "WHERE c.opcmethod = 3580 AND c.opcintype = 26 ORDER BY 1",

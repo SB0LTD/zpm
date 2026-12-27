@@ -78,6 +78,15 @@ fn expect(source: []const u8, wanted: []const u8) !void {
     try answer(&db, source, wanted);
 }
 
+/// Some line of the answer holds `part`.
+fn contains(source: []const u8, part: []const u8) !void {
+    var result: DB.Result = .{};
+    result.bindValueMemory(&query_values);
+    db.messages.reset();
+    try db.execute(source, &result);
+    try check(std.mem.indexOf(u8, try render(&db, &result), part) != null);
+}
+
 /// The answer of the primary and of the replica its log made.
 fn both(source: []const u8, wanted: []const u8) !void {
     try answer(&db, source, wanted);
@@ -104,15 +113,30 @@ fn failsOn(target: *DB, source: []const u8, state: []const u8, message: []const 
     var result: DB.Result = .{};
     result.bindValueMemory(&query_values);
     target.messages.reset();
-    const failed = blk: {
-        target.execute(source, &result) catch break :blk true;
-        _ = render(target, &result) catch break :blk true;
-        break :blk false;
+    const raised: []const u8 = blk: {
+        target.execute(source, &result) catch |err| break :blk @errorName(err);
+        _ = render(target, &result) catch |err| break :blk @errorName(err);
+        break :blk "";
     };
+    const before = failures;
+    defer if (failures != before) std.debug.print("  raised {s}\n", .{raised});
+    const failed = raised.len != 0;
     if (!failed) std.debug.print("accepted: {s}\n", .{source});
     try check(failed);
     try same(source, target.messages.text(.message), message);
-    if (state.len != 0) try same(source, target.messages.sqlstate() orelse "", state);
+    if (state.len != 0) try same(source, target.messages.sqlstate() orelse namedState(raised), state);
+}
+
+/// The SQLSTATE the wire layer gives an error that carries none
+/// (postgres.sig), for the errors raised here.
+fn namedState(name: []const u8) []const u8 {
+    const states = [_][2][]const u8{
+        .{ "InvalidTextRepresentation", "22P02" }, .{ "CheckViolation", "23514" },         .{ "DataException", "22000" },
+        .{ "UnsupportedStatement", "0A000" },      .{ "InvalidTableDefinition", "42P16" }, .{ "DependentObjects", "2BP01" },
+        .{ "TypeMismatch", "42804" },
+    };
+    for (states) |entry| if (std.mem.eql(u8, entry[0], name)) return entry[1];
+    return "";
 }
 
 fn fails(source: []const u8, state: []const u8, message: []const u8) !void {
@@ -156,6 +180,16 @@ fn stored() !void {
     try fails("ALTER TYPE ct DROP ATTRIBUTE a", "", "cannot alter type \"ct\" because an index on column \"s.c\" uses it");
     try run("DROP TABLE s");
     try run("DROP TYPE ct");
+    // sqljson_queryfuncs.sql: an error names the place of a whole-row
+    // reference, its row type altered or not.
+    try run("CREATE TABLE jp (path text)");
+    const whole_row = "SELECT json_value('\"aaa\"', jp RETURNING json) FROM jp";
+    for (0..2) |altered_since| {
+        if (altered_since != 0) try run("ALTER TABLE jp ADD COLUMN extra int");
+        try fails(whole_row, "", "JSON path expression must be of type jsonpath, not of type jp");
+        try check(db.messages.position == std.mem.indexOf(u8, whole_row, "jp").? + 1);
+    }
+    try run("DROP TABLE jp");
 }
 
 /// Values nested in another composite type and in anonymous records.
@@ -317,6 +351,116 @@ fn variables() !void {
     try fails("INSERT INTO tt VALUES (0, NULL)", "22P07", altered);
 }
 
+/// rowtypes_alter: assignments between variables and to them, FOR rows, a
+/// variable stored unread, and the error contexts at a function's end.
+fn assigned() !void {
+    const incompatible = "assigned value is incompatible with the variable's type";
+    try expect("CREATE TYPE av AS (b bytea)", "");
+    try expect("CREATE TYPE ap AS (a int, b bytea)", "");
+    try expect("CREATE TYPE ai AS (c ap)", "");
+    // A variable's row has the definition its variable was first used with.
+    try fails("DO $$ DECLARE r1 av; r2 av; BEGIN SELECT '\\x46'::bytea INTO r1; ALTER TYPE av ALTER ATTRIBUTE b TYPE text; r2 := ROW('new')::av; r2 := r1; END $$", "55000", incompatible);
+    try same("detail", db.messages.text(.detail), "A variable can retain the type definition established when it was first used.");
+    try fails("DO $$ DECLARE r1 av; r2 av; BEGIN r1 := ROW('\\x46')::av; ALTER TYPE av ALTER ATTRIBUTE b TYPE text; r2 := r1; END $$", "55000", incompatible);
+    try fails("DO $$ DECLARE r1 av; r2 av; BEGIN r2 := ROW('\\x46')::av; ALTER TYPE av ALTER ATTRIBUTE b TYPE text; r1 := ROW('x')::av; r2 := r1; END $$", "55000", incompatible);
+    // A value formed later than the variable's, from an expression.
+    try fails("DO $$ DECLARE r av; BEGIN r := ROW('\\x46')::av; ALTER TYPE av ALTER ATTRIBUTE b TYPE text; r := ROW('x')::av; END $$", "22P07", outdated);
+    // To itself, and between two variables of the old definition.
+    try expect("DO $$ DECLARE r1 av; r2 av; BEGIN r1 := ROW('\\x46')::av; r2 := ROW('\\x47')::av; ALTER TYPE av ALTER ATTRIBUTE b TYPE text; r1 := r1; r2 := r1; END $$", "");
+    // Strings, arrays and nested rows without a cast (COERCION_PLPGSQL).
+    try expect("CREATE FUNCTION asg() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r ap; l ap[]; m av[]; n ai; BEGIN r := '(1,\\\\x46)'; l := ARRAY['(2,\\\\x47)']; m := ARRAY[ROW('\\x48')]; n := ROW(ROW(3, '\\x49'::bytea)); RETURN r::text || l::text || m::text || (n.c).a; END $$", "");
+    try expect("SELECT asg()", "(1,\"\\\\x46\"){\"(2,\\\"\\\\\\\\x47\\\")\"}{\"(\\\"\\\\\\\\x48\\\")\"}3");
+    try fails("DO $$ DECLARE r ap; BEGIN r := 5; END $$", "22P02", "malformed record literal: \"5\"");
+    // A FOR loop's only column is a field of the record variable.
+    try expect("CREATE FUNCTION frow() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; v ap; t text := ''; BEGIN FOR r IN SELECT ROW(g, NULL)::ap AS c FROM generate_series(1, 2) g LOOP v := r.c; t := t || v.a || r::text; END LOOP; RETURN t; END $$", "");
+    try expect("SELECT frow()", "1(\"(1,)\")2(\"(2,)\")");
+    // Stored unread, read later.
+    try expect("CREATE FUNCTION sunk() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r av; BEGIN r := ROW('\\x46')::av; ALTER TYPE av ALTER ATTRIBUTE b TYPE text; CREATE TABLE sink (c av); INSERT INTO sink VALUES (r); RETURN 'stored'; END $$", "");
+    try expect("SELECT sunk()", "stored");
+    try fails("SELECT c FROM sink", "22P07", altered);
+    try expect("UPDATE sink SET c = NULL", "");
+    try expect("SELECT c IS NULL FROM sink", "t");
+    // The contexts at a function's end.
+    try expect("CREATE FUNCTION ctx(q text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE c text; BEGIN EXECUTE q; RETURN 'ok'; EXCEPTION WHEN OTHERS THEN GET STACKED DIAGNOSTICS c = PG_EXCEPTION_CONTEXT; RETURN sqlerrm || '|' || split_part(c, E'\\n', 1); END $$", "");
+    try expect("CREATE TYPE ad AS (a int, b bytea)", "");
+    try expect("CREATE FUNCTION other() RETURNS ad LANGUAGE plpgsql AS $$ DECLARE v ap; BEGIN v := ROW(1, '\\x46'::bytea)::ap; ALTER TYPE ap ALTER ATTRIBUTE b TYPE text; RETURN v; END $$", "");
+    try expect("SELECT ctx('SELECT other()')", altered ++ "|PL/pgSQL function other() while casting return value to function's return type");
+    try expect("CREATE FUNCTION tgr() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE v ap; BEGIN v := ROW(1, '\\x46'::bytea)::ap; ALTER TYPE ap ALTER ATTRIBUTE b TYPE text; RETURN v; END $$", "");
+    try expect("CREATE TABLE tgt(a int, b bytea)", "");
+    try expect("CREATE TRIGGER tgr BEFORE INSERT ON tgt FOR EACH ROW EXECUTE FUNCTION tgr()", "");
+    try expect("SELECT ctx('INSERT INTO tgt VALUES (0, NULL)')", altered ++ "|SQL statement \"INSERT INTO tgt VALUES (0, NULL)\"");
+}
+
+/// Row types altered after a cursor's DECLARE or OPEN, and by a function of
+/// the running statement.
+fn planned() !void {
+    try expect("CREATE TYPE pa AS (a int, b bytea)", "");
+    var slot = try db.begin();
+    // Rows are text, computed at DECLARE here; PostgreSQL reads the constant
+    // for each.
+    try within(slot, "DECLARE pc CURSOR FOR WITH w AS (SELECT '(1,\\\\x46)'::pa AS r) SELECT r::text FROM w UNION ALL SELECT r::text FROM w", "");
+    try within(slot, "FETCH NEXT FROM pc", "(1,\"\\\\x46\")");
+    try within(slot, "ALTER TYPE pa ALTER ATTRIBUTE b TYPE text", "");
+    try failsWithin(slot, "FETCH NEXT FROM pc", altered);
+    db.abort(slot);
+    // A query without FROM runs at the first FETCH.
+    slot = try db.begin();
+    try within(slot, "DECLARE pn CURSOR FOR SELECT '(1,\\\\x46)'::pa", "");
+    try within(slot, "ALTER TYPE pa ALTER ATTRIBUTE b TYPE text", "");
+    try failsWithin(slot, "FETCH ALL FROM pn", altered);
+    db.abort(slot);
+    // An attribute added or dropped does no harm.
+    slot = try db.begin();
+    try within(slot, "DECLARE pg CURSOR FOR SELECT ('(1,\\\\x46)'::pa).a UNION ALL SELECT 2", "");
+    try within(slot, "ALTER TYPE pa ADD ATTRIBUTE c int", "");
+    try within(slot, "FETCH NEXT FROM pg", "1");
+    db.abort(slot);
+    // PL/pgSQL's OPEN and FETCH.
+    try fails("DO $$ DECLARE r record; c CURSOR FOR SELECT NULL UNION ALL SELECT '(1,\\\\x46)'::pa::text; BEGIN OPEN c; FETCH c INTO r; ALTER TYPE pa ALTER ATTRIBUTE b TYPE text; FETCH c INTO r; END $$", "22P07", altered);
+    // A FETCH whose rows cannot be printed leaves the cursor usable.
+    try expect("CREATE TABLE pt (c pa)", "");
+    try expect("INSERT INTO pt VALUES (ROW(1, '\\x46'))", "");
+    slot = try db.begin();
+    try within(slot, "DECLARE pk SCROLL CURSOR WITH HOLD FOR SELECT c FROM pt", "");
+    db.publishCommit(slot);
+    slot = try db.begin();
+    try within(slot, "DROP TABLE pt", "");
+    try within(slot, "ALTER TYPE pa ALTER ATTRIBUTE b TYPE text", "");
+    try failsWithin(slot, "FETCH FIRST FROM pk", altered);
+    db.abort(slot);
+    slot = try db.begin();
+    try within(slot, "FETCH FIRST FROM pk", "(1,\"\\\\x46\")");
+    try within(slot, "CLOSE pk", "");
+    db.publishCommit(slot);
+    // The statement's own function alters the type.
+    try expect("DROP TABLE pt", "");
+    try expect("CREATE FUNCTION alt(q text) RETURNS int LANGUAGE plpgsql AS $$ BEGIN EXECUTE q; RETURN 1; END $$", "");
+    try fails("SELECT '(1,\\\\x46)'::pa, alt('ALTER TYPE pa ALTER ATTRIBUTE b TYPE text')", "22P07", altered);
+    try expect("SELECT ROW(1, '\\x46'::bytea)::pa", "(1,\"\\\\x46\")");
+    try expect("DROP FUNCTION asg()", "");
+    try expect("DROP FUNCTION frow()", "");
+    try expect("DROP FUNCTION sunk()", "");
+    // A row type's descriptor looked up before the ALTER: json_populate_record
+    // between two rows, a SQL function's result, record_in's domain check.
+    try expect("CREATE TYPE pj AS (b bytea)", "");
+    try expect("CREATE FUNCTION jf(n int) RETURNS json LANGUAGE plpgsql AS $$ BEGIN IF n = 2 THEN ALTER TYPE pj ALTER ATTRIBUTE b TYPE text; END IF; RETURN '{\"b\": \"x\"}'::json; END $$", "");
+    try expect("SELECT json_populate_record(NULL::pj, jf(n))::text FROM generate_series(3, 4) g(n)", "(\"\\\\x78\");(\"\\\\x78\")");
+    try fails("SELECT n, json_populate_record(NULL::pj, jf(n))::text FROM generate_series(1, 2) g(n)", "22P07", altered);
+    // The next statement of a function looks the type up again.
+    try expect("CREATE FUNCTION jn() RETURNS text LANGUAGE plpgsql AS $$ DECLARE t text; BEGIN ALTER TYPE pj ALTER ATTRIBUTE b TYPE text; t := json_populate_record(NULL::pj, '{\"b\": \"x\"}')::text; RETURN t; END $$", "");
+    try expect("SELECT jn()", "(x)");
+    try expect("CREATE TYPE pf AS (b bytea)", "");
+    try expect("CREATE FUNCTION sf(x anyelement) RETURNS anyelement LANGUAGE sql AS $$ ALTER TYPE pf ALTER ATTRIBUTE b TYPE text; SELECT '\\x46'::bytea AS b $$", "");
+    try fails("SELECT sf(NULL::pf)::text", "22P07", altered);
+    try expect("CREATE FUNCTION df(v boolean) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN IF v THEN ALTER TYPE pd ALTER ATTRIBUTE b TYPE text; END IF; RETURN v IS NOT NULL; END $$", "");
+    try expect("CREATE DOMAIN pdom AS boolean CHECK (df(VALUE))", "");
+    try expect("CREATE TYPE pd AS (b bytea, gate pdom)", "");
+    try fails("SELECT ('(x,true)'::text::pd)::text", "22P07", altered);
+    try expect("SELECT ('(x,false)'::text::pd)::text", "(\"\\\\x78\",f)");
+    // domain_in checks a missing field too.
+    try fails("SELECT ('(x,)'::text::pd)::text", "23514", "value for domain pdom violates check constraint \"pdom_check\"");
+}
+
 const Wide = sql.Database(.{ .tables = 64, .columns = 64, .rows_per_table = 2, .name_bytes = 32, .text_bytes = 1024, .integer_bits = 32,
     .transactions = 2, .tx_writes = 4096, .sequences = 1, .expr_nodes = 1024, .routines = 4, .routine_args = 3, .routine_bytes = 512, .work_rows = 64,
     .catalog_objects = 80, .object_text_bytes = 256 });
@@ -355,6 +499,170 @@ fn reset(comptime name: []const u8) !void {
     db.publishCommit(slot);
 }
 
+/// Round 23 (ranges lane): empty databases for a group of cases.
+fn fresh() void {
+    db = .{};
+    replica = .{};
+}
+
+/// CREATE TYPE ... AS RANGE over a table's row type, a composite type and
+/// arrays of them, and domains over arrays of a table's row type.
+fn rangesOverRows() !void {
+    fresh();
+    try run("CREATE TABLE rr(a text, b int)");
+    try run("CREATE TYPE rrange AS RANGE (SUBTYPE = rr)");
+    try run("CREATE TABLE hold(k int, r rrange, m rmultirange)");
+    try run("INSERT INTO hold VALUES (1, rrange('(a,1)', '(b,2)'), rmultirange(rrange('(a,1)', '(b,2)'), rrange('(c,3)', '(d,4)')))");
+    try both("SELECT r, lower(r), upper(r), (lower(r)).a FROM hold", "[\"(a,1)\",\"(b,2)\")|(a,1)|(b,2)|a");
+    try both("SELECT m FROM hold", "{[\"(a,1)\",\"(b,2)\"),[\"(c,3)\",\"(d,4)\")}");
+    try both("SELECT r @> '(a,5)'::rr, r @> ROW('c',0)::rr, r = '[\"(a,1)\",\"(b,2)\")'::rrange FROM hold", "t|f|t");
+    try both("SELECT pg_typeof(r)::text, pg_typeof(m)::text, pg_typeof(lower(r))::text FROM hold", "rrange|rmultirange|rr");
+    try fails("SELECT rrange('(b,1)', '(a,1)')", "22000", "range lower bound must be less than or equal to range upper bound");
+    try fails("ALTER TABLE rr ALTER COLUMN b TYPE bigint", "0A000", "cannot alter table \"rr\" because column \"hold.r\" uses its row type");
+    try fails("ALTER TABLE rr ADD COLUMN c rrange", "42P16", "composite type rr cannot be made a member of itself");
+    try fails("DROP TABLE rr", "2BP01", "cannot drop table rr because other objects depend on it");
+    try run("DROP TABLE hold");
+    try fails("DROP TABLE rr", "2BP01", "cannot drop table rr because other objects depend on it");
+    try same("detail", db.messages.text(.detail), "type rrange depends on type rr");
+    try run("DROP TABLE rr CASCADE");
+    try both("SELECT count(*) FROM pg_type WHERE typname IN ('rrange', 'rmultirange', 'rr')", "0");
+
+    // rowtypes_alter: ranges whose bounds were formed before an ALTER.
+    fresh();
+    try expect("CREATE TABLE rta_tab (a text, b bytea)", "");
+    try expect("CREATE TYPE rta_range AS RANGE (SUBTYPE = rta_tab)", "");
+    try expect("SELECT rta_range('(aaa,\\\\x46)', '(bbb,\\\\x46)')", "[\"(aaa,\"\"\\\\\\\\x46\"\")\",\"(bbb,\"\"\\\\\\\\x46\"\")\")");
+    try fails("DO $$ DECLARE v rta_range; BEGIN v := rta_range(ROW('aaa', '\\x46'::bytea)::rta_tab, ROW('bbb', '\\x46'::bytea)::rta_tab); ALTER TABLE rta_tab ALTER COLUMN b TYPE text; RAISE NOTICE 'v: %', v; END $$", "22P07", altered);
+    try fails("DO $$ DECLARE v rta_multirange; BEGIN v := rta_multirange(rta_range(ROW('aaa', '\\x46'::bytea)::rta_tab, ROW('bbb', '\\x46'::bytea)::rta_tab)); ALTER TABLE rta_tab ALTER COLUMN b TYPE text; RAISE NOTICE 'v: %', v; END $$", "22P07", altered);
+    try expect("DROP TYPE rta_range", "");
+    try expect("CREATE TYPE rta_range AS RANGE (SUBTYPE = rta_tab[])", "");
+    try expect("SELECT rta_range(ARRAY[ROW('a', NULL)::rta_tab], ARRAY[ROW('b', NULL)::rta_tab])", "[\"{\"\"(a,)\"\"}\",\"{\"\"(b,)\"\"}\")");
+    try fails("DO $$ DECLARE v rta_range; BEGIN v := rta_range(ARRAY[ROW('aaa', '\\x46'::bytea)::rta_tab], ARRAY[ROW('bbb', '\\x46'::bytea)::rta_tab]); ALTER TABLE rta_tab ALTER COLUMN b TYPE text; RAISE NOTICE 'v: %', v; END $$", "22P07", altered);
+    try expect("DROP TYPE rta_range", "");
+    try expect("DROP TABLE rta_tab", "");
+
+    // The same over a composite type and its array.
+    fresh();
+    try run("CREATE TYPE pt AS (x int, y int)");
+    try run("CREATE TYPE ptrange AS RANGE (SUBTYPE = pt)");
+    try run("CREATE TYPE ptsrange AS RANGE (SUBTYPE = pt[])");
+    try run("CREATE TABLE p(r ptrange, s ptsrange)");
+    try run("INSERT INTO p VALUES (ptrange(ROW(1,2), ROW(3,4)), ptsrange(ARRAY[ROW(1,2)::pt], ARRAY[ROW(3,4)::pt]))");
+    try both("SELECT r, s, (upper(s))[1] FROM p", "[\"(1,2)\",\"(3,4)\")|[\"{\"\"(1,2)\"\"}\",\"{\"\"(3,4)\"\"}\")|(3,4)");
+    try run("DROP TABLE p");
+    try run("DROP TYPE pt CASCADE");
+    try both("SELECT count(*) FROM pg_range WHERE rngtypid >= 16384", "0");
+
+    // alter_table: a domain over an array of the table's row type.
+    fresh();
+    try run("CREATE TABLE recur1 (f1 int)");
+    try run("CREATE DOMAIN array_of_recur1 AS recur1[]");
+    try fails("ALTER TABLE recur1 ADD COLUMN f2 array_of_recur1", "42P16", "composite type recur1 cannot be made a member of itself");
+    try run("CREATE TABLE holder(v array_of_recur1)");
+    try run("INSERT INTO holder VALUES (ARRAY[ROW(5)::recur1])");
+    try both("SELECT v, (v[1]).f1 FROM holder", "{(5)}|5");
+    try run("DROP TABLE holder");
+    try fails("DROP TABLE recur1", "2BP01", "cannot drop table recur1 because other objects depend on it");
+    try run("DROP TABLE recur1 CASCADE");
+    try both("SELECT count(*) FROM pg_type WHERE typname = 'array_of_recur1'", "0");
+    try expect("CREATE TEMP TABLE recur1 (f1 int)", "");
+    try expect("CREATE DOMAIN array_of_recur1 AS recur1[]", "");
+    try fails("ALTER TABLE recur1 ADD COLUMN f2 array_of_recur1", "42P16", "composite type recur1 cannot be made a member of itself");
+}
+
+/// Constants of a table's own row type in its partition key, its
+/// partitions' bounds and its column defaults (attribute_version).
+fn ownRows() !void {
+    fresh();
+    try run("CREATE TABLE rowself_tbl (a int, b int, k int) PARTITION BY LIST ((CASE WHEN k > 0 THEN '(1,2,0)'::rowself_tbl ELSE '(3,4,0)'::rowself_tbl END))");
+    try run("CREATE TABLE rowself_tbl_1 PARTITION OF rowself_tbl FOR VALUES IN ('(1,2,0)')");
+    try run("CREATE TABLE rowself_tbl_2 PARTITION OF rowself_tbl FOR VALUES IN ('(3,4,0)')");
+    try run("INSERT INTO rowself_tbl VALUES (7, 8, 1), (9, 10, -1)");
+    try both("SELECT tableoid::regclass::text, * FROM rowself_tbl ORDER BY a", "rowself_tbl_1|7|8|1;rowself_tbl_2|9|10|-1");
+    try fails("INSERT INTO rowself_tbl_1 VALUES (1, 1, -1)", "23514", "new row for relation \"rowself_tbl_1\" violates partition constraint");
+    try run("UPDATE rowself_tbl SET k = -5 WHERE a = 7");
+    try both("SELECT tableoid::regclass::text, * FROM rowself_tbl ORDER BY a", "rowself_tbl_2|7|8|-5;rowself_tbl_2|9|10|-1");
+    try run("DROP TABLE rowself_tbl");
+    // create_table: the row itself is the key.
+    for ([_][]const u8{ "row(a, b)::partitioned", "partitioned" }) |key| {
+        var text: [128]u8 = undefined;
+        try run(try std.fmt.bufPrint(&text, "CREATE TABLE partitioned (a int, b int) PARTITION BY LIST (({s}))", .{key}));
+        try run("CREATE TABLE partitioned1 PARTITION OF partitioned FOR VALUES IN ('(1,2)')");
+        try run("INSERT INTO partitioned VALUES (1, 2)");
+        try both("SELECT tableoid::regclass::text, * FROM partitioned", "partitioned1|1|2");
+        try fails("INSERT INTO partitioned VALUES (2, 4)", "23514", "no partition of relation \"partitioned\" found for row");
+        try run("CREATE TABLE partitioned_d PARTITION OF partitioned DEFAULT");
+        try run("INSERT INTO partitioned VALUES (2, 4)");
+        try fails("CREATE TABLE partitioned2 PARTITION OF partitioned FOR VALUES IN ('(2,4)')", "23514", "updated partition constraint for default partition \"partitioned_d\" would be violated by some row");
+        try run("DROP TABLE partitioned");
+    }
+    try run("CREATE TABLE rowself_def (a int, b int DEFAULT ('(5,6)'::rowself_def).a)");
+    try run("INSERT INTO rowself_def (a) VALUES (1)");
+    try both("SELECT * FROM rowself_def", "1|5");
+    try fails("CREATE TABLE rowself_bad (a int, b int DEFAULT ('(x,6)'::rowself_bad).a)", "22P02", "invalid input syntax for type integer: \"x\"");
+}
+
+/// record_send, pg_column_compression, comparisons of unlike composite
+/// types and prepared statements over user types (rowtypes_alter).
+fn sentAndPrepared() !void {
+    fresh();
+    try expect("CREATE TYPE st AS (a int, b text)", "");
+    try expect("SELECT record_send(ROW(1, 'x')::st)", "\\x0000000200000017000000040000000100000019" ++ "0000000178");
+    try expect("SELECT record_send(ROW(NULL, 'x')::st)", "\\x0000000200000017ffffffff00000019" ++ "0000000178");
+    try expect("SELECT pg_column_compression('short'::text) IS NULL", "t");
+    try expect("CREATE TYPE rta_type AS (b bytea)", "");
+    try expect("CREATE FUNCTION rta_func() RETURNS rta_type LANGUAGE plpgsql AS $$ DECLARE r rta_type; BEGIN SELECT '\\x46'::bytea INTO r.b; ALTER TYPE rta_type ALTER ATTRIBUTE b TYPE text; RETURN r; END $$", "");
+    try fails("SELECT r, record_send(r) FROM (SELECT rta_func() AS r OFFSET 0) s", "22P07", altered);
+
+    // An indexed composite column against a parameter of another type.
+    try expect("CREATE TYPE rta_key AS (b text)", "");
+    try expect("CREATE FUNCTION rta_alter(int) RETURNS bool LANGUAGE plpgsql AS $$ BEGIN ALTER TYPE rta_type ALTER ATTRIBUTE b TYPE text; RETURN true; END $$", "");
+    try expect("CREATE DOMAIN rta_dom AS integer CHECK (rta_alter(VALUE))", "");
+    try expect("CREATE TABLE rta_tab (k rta_key, gate integer)", "");
+    try expect("CREATE INDEX ON rta_tab (k, gate)", "");
+    try expect("PREPARE rta_plain(text) AS SELECT 1 FROM rta_tab WHERE k = $1::rta_type", "");
+    try expect("EXECUTE rta_plain('(\\\\x46)')", "");
+    try expect("INSERT INTO rta_tab VALUES (ROW(convert_from('\\x46', 'UTF8')), 1)", "");
+    try fails("EXECUTE rta_plain('(\\\\x46)')", "42804", "cannot compare dissimilar column types text and bytea at record column 1");
+    try expect("PREPARE rta_stmt(text, integer) AS SELECT 1 FROM rta_tab WHERE k = $1::rta_type AND gate = $2::rta_dom", "");
+    try fails("EXECUTE rta_stmt('(\\\\x46)', 1)", "22P07", altered);
+    try expect("DEALLOCATE rta_stmt", "");
+    try expect("DEALLOCATE rta_plain", "");
+
+    // A routine's composite argument, of a type altered earlier in the row.
+    try expect("CREATE TYPE midway AS (a text, b bytea)", "");
+    try expect("CREATE FUNCTION midway_alter() RETURNS int LANGUAGE plpgsql AS $$ BEGIN ALTER TYPE midway ALTER ATTRIBUTE b TYPE text; RETURN 1; END $$", "");
+    try expect("CREATE FUNCTION midway_b(m midway) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN m.b::text; END $$", "");
+    try fails("SELECT midway_b(x), midway_alter(), midway_b(x) FROM (SELECT '(aaa,x)'::midway AS x OFFSET 0) s", "22P07", altered);
+
+    // An altered type leaves the indexes of every other type in use, also
+    // of those sharing its bit of the altered-types mask (OIDs modulo 32).
+    try expect("CREATE TYPE shaped AS (a int)", "");
+    try expect("ALTER TYPE shaped ADD ATTRIBUTE b text", "");
+    for (0..34) |i| {
+        var text: [160]u8 = undefined;
+        try expect(try std.fmt.bufPrint(&text, "CREATE TYPE plain_{d} AS (b text)", .{i}), "");
+        try expect(try std.fmt.bufPrint(&text, "CREATE TABLE of_plain (k plain_{d})", .{i}), "");
+        try expect("CREATE INDEX of_plain_k ON of_plain (k)", "");
+        try contains(try std.fmt.bufPrint(&text, "EXPLAIN SELECT 1 FROM of_plain WHERE k = '(a)'::plain_{d}", .{i}), "of_plain_k");
+        try expect("DROP TABLE of_plain", "");
+        try expect(try std.fmt.bufPrint(&text, "DROP TYPE plain_{d}", .{i}), "");
+    }
+
+    // Parameters of a composite and of an enum type.
+    try expect("CREATE TABLE par(id int)", "");
+    try expect("INSERT INTO par SELECT generate_series(1, 3)", "");
+    try expect("PREPARE low(rta_key) AS SELECT min($1::text || id) FROM par", "");
+    try expect("SELECT parameter_types::text FROM pg_prepared_statements WHERE name = 'low'", "{rta_key}");
+    try expect("EXECUTE low('(v)')", "(v)1");
+    try expect("EXECUTE low(NULL)", "NULL");
+    try expect("DEALLOCATE low", "");
+    try expect("CREATE TYPE mood AS ENUM ('sad', 'ok')", "");
+    try expect("PREPARE em(mood) AS SELECT $1, $1 > 'sad'", "");
+    try expect("EXECUTE em('ok')", "ok|t");
+    try expect("DEALLOCATE em", "");
+}
+
 fn contract() !void {
     try stored();
     try nested();
@@ -363,7 +671,12 @@ fn contract() !void {
     try cursors();
     try unversioned();
     try variables();
+    try assigned();
+    try planned();
     try mutated();
+    try rangesOverRows();
+    try ownRows();
+    try sentAndPrepared();
 }
 
 pub fn main(init: std.process.Init) !void {

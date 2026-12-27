@@ -358,6 +358,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     var out: V.Text = .{};
                     var builder = try Io.recordBuilder(&out, self.oid, self.ctx.session);
+                    builder.stamp = Io.statementStamp(self.ctx.session, self.oid);
                     errdefer builder.discard();
                     for (cells, 0..) |*cell, index| try builder.append(self.data_types[index], self.typmods[index], cell);
                     try Io.finishRecord(&builder, self.ctx.session);
@@ -838,6 +839,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             try checkDomains(ctx, row[0..width], columns);
             var out: V.Text = .{};
             var builder = try Io.recordBuilder(&out, oid, ctx.session);
+            builder.stamp = Io.statementStamp(ctx.session, oid);
             errdefer builder.discard();
             for (row[0..width], 0..) |*cell, index| try builder.append(types.dataTypeOf(tys[index]), typmods[index], cell);
             try Io.finishRecord(&builder, ctx.session);
