@@ -2,14 +2,15 @@
 //!
 //! Every engine type with a SQL Server counterpart is sent as that type;
 //! the others (json, arrays, intervals, ranges, ...) are NVARCHAR(max) with
-//! their text output. fNullable is what the binder proved. COLMETADATA
-//! never claims what the engine does not report (base table, identity,
-//! updatability), and ORDER, TABNAME and COLINFO are not sent for the same
-//! reason: they are optional, and a wrong one misleads a client's planner.
+//! their text output. fNullable is what the binder proved. Of a column's
+//! base table a plain result set says "updatability unknown"; the answers
+//! that name it (browse mode, cursors, descriptions) take their flags and
+//! the TABNAME, COLINFO and ORDER tokens from tds_origins.sig.
 //! Source: Microsoft [MS-TDS], sections 2.2.5.4-2.2.5.5 and 2.2.7.4-2.2.7.13.
 const std = @import("std");
 const wire = @import("tds_wire.sig");
 const types = @import("tds_types.sig");
+const origins = @import("tds_origins.sig");
 const Error = wire.Error;
 const Writer = wire.Writer;
 const Token = types.Token;
@@ -61,6 +62,8 @@ pub const Column = struct {
     size: u16 = 0,
     precision: u8 = 0,
     scale: u8 = 0,
+    /// COLMETADATA's Flags without fNullable (origins.Flag).
+    flags: u16 = 0,
 };
 
 fn decimalBytes(precision: u8) u8 {
@@ -134,7 +137,7 @@ pub fn writeColumn(writer: *Writer, column: Column, name: []const u8) Error!void
     const units = try wire.utf16Length(name);
     if (units > 255) return error.UnsupportedValue;
     try writer.number(0, 4); // usertype (TDS 7.2+)
-    try writer.number(@intFromBool(column.nullable), 2);
+    try writer.number(@as(u16, @intFromBool(column.nullable)) | column.flags, 2);
     try writeType(writer, column);
     try writer.byte(@intCast(units));
     try writer.unicode(name);
@@ -209,7 +212,7 @@ pub fn Columns(comptime DB: type) type {
             const temporal = options.version >= version_7_3a;
             for (0..self.count) |index| {
                 const typmod = result.column_typmods[index];
-                var column: Column = .{ .nullable = !result.non_null_columns.isSet(index) };
+                var column: Column = .{ .nullable = !result.non_null_columns.isSet(index), .flags = origins.Flag.unknown };
                 const nominal = if (result.nominalColumnType(index)) |identity| identity.representation != .scalar else false;
                 if (typmod <= Marker.tinyint and typmod >= Marker.binary) {
                     markedColumn(typmod, options, &column);

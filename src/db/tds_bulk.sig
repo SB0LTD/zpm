@@ -65,6 +65,36 @@ pub fn parse(source: []const u8, fold: bool, target: []u8) Error!Target {
     const body = wire.takeBatchWord(rest, "BULK") orelse return error.MalformedPacket;
     var position: usize = 0;
     var used: usize = 0;
+    const table = try tableName(body, &position, fold, target, &used);
+    if (position == body.len or body[position] != '(') return error.MalformedPacket;
+    position += 1;
+    const columns_start = used;
+    while (true) {
+        if (used != columns_start) try wire.append(target, &used, ",");
+        try appendIdentifier(body, &position, target, &used, fold);
+        // The type, with its own parentheses and collation.
+        var depth: usize = 0;
+        while (true) {
+            position = wire.skipBlank(body, position);
+            if (position == body.len) return error.MalformedPacket;
+            const byte = body[position];
+            if (depth == 0 and (byte == ',' or byte == ')')) break;
+            if (byte == '(') depth += 1;
+            if (byte == ')') depth -= 1;
+            const after = wire.skipQuoted(body, position) orelse return error.MalformedPacket;
+            position = if (after == position) position + 1 else after;
+        }
+        position += 1;
+        if (body[position - 1] == ')') break;
+    }
+    return .{ .table = table, .columns = target[columns_start..used] };
+}
+
+/// The table name at `position` as `"schema"."table"`, without a database
+/// name or the dbo schema, in `target`; `position` moves to what follows.
+pub fn tableName(body: []const u8, at: *usize, fold: bool, target: []u8, written: *usize) Error![]const u8 {
+    var position = at.*;
+    var used = written.*;
     var parts: [4]struct { start: usize, end: usize } = undefined;
     var count: usize = 0;
     while (true) {
@@ -97,28 +127,9 @@ pub fn parse(source: []const u8, fold: bool, target: []u8) Error!Target {
             table = target[start..used];
         }
     }
-    if (position == body.len or body[position] != '(') return error.MalformedPacket;
-    position += 1;
-    const columns_start = used;
-    while (true) {
-        if (used != columns_start) try wire.append(target, &used, ",");
-        try appendIdentifier(body, &position, target, &used, fold);
-        // The type, with its own parentheses and collation.
-        var depth: usize = 0;
-        while (true) {
-            position = wire.skipBlank(body, position);
-            if (position == body.len) return error.MalformedPacket;
-            const byte = body[position];
-            if (depth == 0 and (byte == ',' or byte == ')')) break;
-            if (byte == '(') depth += 1;
-            if (byte == ')') depth -= 1;
-            const after = wire.skipQuoted(body, position) orelse return error.MalformedPacket;
-            position = if (after == position) position + 1 else after;
-        }
-        position += 1;
-        if (body[position - 1] == ')') break;
-    }
-    return .{ .table = table, .columns = target[columns_start..used] };
+    at.* = position;
+    written.* = used;
+    return table;
 }
 
 /// The stream's columns.
