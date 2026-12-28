@@ -2029,8 +2029,15 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const keys: [*]KeyEntry = @ptrCast(@alignCast(bytes.ptr + keys_at));
             scratch.rows = rows[0..capacity];
             scratch.keys = keys[0..capacity];
-            @memset(scratch.rows, .{});
-            @memset(scratch.keys, .{});
+            // An entry counts only with the running epoch, so clearing its
+            // epoch is enough; memory that is zero already is not written,
+            // so fresh pages stay unbacked until a record needs them.
+            for (scratch.rows) |*entry| if (entry.epoch != 0) {
+                entry.* = .{};
+            };
+            for (scratch.keys) |*entry| if (entry.epoch != 0) {
+                entry.* = .{};
+            };
             scratch.epoch = 0;
         }
 
