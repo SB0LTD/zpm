@@ -8144,7 +8144,7 @@ pub fn Exec(comptime config: types.Config) type {
                 /// What a zone's hull decides for all `count` slots from
                 /// `start`. Equality stays with the finer presence filter.
                 pub fn zone(table: *const S.Table, start: usize, count: usize, predicate: *const CompactPredicate) scan_zones.Outcome {
-                    if (predicate.list_count != 0 or predicate.membership != null or (predicate.op == .eq and predicate.presence)) return .compare;
+                    if (predicate.list_count != 0 or predicate.membership != null or (S.presence_enabled and predicate.op == .eq and predicate.presence)) return .compare;
                     return S.zoneOutcome(table, predicate.column, start, count, switch (predicate.op) {
                         .eq => .eq, .ne => .ne, .lt => .lt, .le => .le, .gt => .gt, .ge => .ge, else => return .compare,
                     }, predicate.value);

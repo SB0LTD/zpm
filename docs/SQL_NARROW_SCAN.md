@@ -27,6 +27,14 @@ value exists, so readers test it exactly as before. The narrow form never
 exceeds the region, so the capacity plan, `Backing` validation and the memory
 ledger are unchanged: no new bytes are bound or charged.
 
+`scan_nonnull` holds one plane per table column, `(rows.len + 63) / 64` words
+each: bit `s` is set when slot `s` holds a value. The bits of a 64-row block
+are one word (`nonnullBlock`), and a query touches only the planes of the
+columns it reads that hold a NULL. Before, every slot had one word with a bit
+per configured column: 8 bytes a row with up to 64 columns, 200 with 1,600,
+whatever the table's width, and a test of one column read all of them. A plane
+costs an eighth of a byte per row and column.
+
 TEXT and VARCHAR columns keep a dictionary in the same region (`DictLayout`):
 `u16` codes per slot, an open-addressing table of entry numbers, entries
 (offset, length) and the string bytes. It holds up to `rows.len / 8` distinct
