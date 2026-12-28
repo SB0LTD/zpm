@@ -1088,9 +1088,14 @@ pub fn Session(comptime DB: type) type {
             if (bulk_load.isInsertBulk(source[start..])) return self.insertBulk(db, source, start);
             const end = if (self.whole) source.len else settings.statementEnd(source, start);
             const text = trimSpace(source[start..end]);
-            errdefer |err| if (!blockedError(err)) {
-                self.position = end;
+            self.runStatement(db, source, start, end, text) catch |err| {
+                if (!blockedError(err)) self.position = end;
+                return err;
             };
+        }
+
+        /// The statement `text` at `start` of the batch, which ends at `end`.
+        fn runStatement(self: *Self, db: *DB, source: []const u8, start: usize, end: usize, text: []const u8) anyerror!void {
             if (self.parameter_count != 0) {
                 if (settings.assignment(source, start)) |verb| {
                     if (self.whole) return self.refuse(40510, 16, 1, "Assigning a parameter inside a procedural batch is not supported.", .{});
