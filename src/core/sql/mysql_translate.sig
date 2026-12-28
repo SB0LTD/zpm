@@ -239,7 +239,6 @@ pub const Translator = struct {
     made: [512]u64,
     made_count: usize = 0,
     foreign_count: usize = 0,
-    /// Foreign keys that wait for their table; they outlive a statement.
     control: Control = .none,
     /// The connection's state, set by the caller after reset.
     autocommit: bool = true,

@@ -4364,6 +4364,20 @@ pub fn Store(comptime Raw: type) type {
                 return if (comptime has_mysql) MysqlLayer.errorNumber(err, message) else null;
             }
 
+            /// The protocol's own variables (character sets, set by the
+            /// login and SET NAMES), for the statements that read them
+            /// together with the layer's.
+            pub fn mysqlSessionVariable(self: *Connection, name: []const u8, value: []const u8) void {
+                if (comptime has_mysql) if (self.store.mysql_workspace != null) MysqlLayer.setVariable(self, name, value);
+            }
+
+            /// The MySQL type of a column (columnOrigins) where the engine's
+            /// own does not tell it: `tinyint(1)`, `int unsigned`,
+            /// `enum(...)`; "" elsewhere.
+            pub fn mysqlTypeName(self: *Connection, domain: u32) []const u8 {
+                return if (comptime has_mysql) MysqlLayer.typeName(self, domain) else "";
+            }
+
             /// SHOW WARNINGS lists a failed statement as the client got it.
             pub fn mysqlDiagnostic(self: *Connection, code: u16, message: []const u8) void {
                 if (comptime !has_mysql) return;

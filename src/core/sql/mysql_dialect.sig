@@ -791,6 +791,25 @@ pub fn Layer(comptime Raw: type) type {
             try conn.mysqlDescribe(stepText(work, t.step_count - 1), result);
         }
 
+        /// Gives a session variable the value the protocol keeps for it.
+        pub fn setVariable(conn: anytype, name: []const u8, value: []const u8) void {
+            conn.mysqlAttach() catch return;
+            const index = session_module.variableIndex(name) orelse return;
+            _ = conn.mysql.?.setVariable(index, value);
+        }
+
+        /// The MySQL type name a column's domain keeps ("" for a type that
+        /// needs none, and for a domain of PostgreSQL's), valid while the
+        /// caller holds the engine.
+        pub fn typeName(conn: anytype, domain: u32) []const u8 {
+            if (domain == 0) return "";
+            const raw: *Raw = &conn.store.database;
+            const layer = raw.catalog.findSchema(model.layer_schema, .{ .csn = raw.csn }) orelse return "";
+            const at = raw.catalog_objects.byOid(.domain, domain, .{ .csn = raw.csn }) orelse return "";
+            const object = &raw.catalog_objects.items[at];
+            return if (object.target == layer.oid) object.name.slice() else "";
+        }
+
         /// The engine's text of a one-step query (null: any other).
         pub fn queryText(work: *Workspace, conn: anytype, source: []const u8) ?[]const u8 {
             conn.mysqlAttach() catch return null;

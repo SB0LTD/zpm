@@ -669,6 +669,7 @@ pub fn Session(comptime DB: type) type {
             if (comptime @hasDecl(DB, "setBackendPid")) db.setBackendPid(self.id);
             _ = self.backslash(db);
             if (comptime engine_dialect) db.mysql_found_rows = (self.client & P.found_rows) != 0;
+            self.shareCharsets(db);
             try self.ok(db, writer, 0, 0, "", 0);
         }
 
@@ -837,6 +838,7 @@ pub fn Session(comptime DB: type) type {
         const flag_binary: u16 = 128;
         const flag_enum: u16 = 256;
         const flag_auto_increment: u16 = 512;
+        const flag_set: u16 = 2048;
         const flag_no_default: u16 = 4096;
         const flag_part_key: u16 = 0x4000;
 
@@ -855,7 +857,28 @@ pub fn Session(comptime DB: type) type {
 
         /// Where a column comes from (DB.columnOrigins): names in
         /// `origin_names`, one after the other.
-        const Origin = struct { start: u16 = 0, alias: u8 = 0, table: u8 = 0, column: u8 = 0, flags: u16 = 0 };
+        const Origin = struct { start: u16 = 0, alias: u8 = 0, table: u8 = 0, column: u8 = 0, flags: u16 = 0, shape: Shape = .{} };
+
+        /// What a MySQL type name adds to the engine's type (kind 0: nothing).
+        const Shape = struct { kind: u8 = 0, length: u32 = 0, integer: u8 = 0, flags: u16 = 0 };
+        const shapes = [_]struct { []const u8, Shape }{
+            .{ "tinyint(1)", .{ .kind = V.kind_tiny, .length = 1, .integer = 1 } },
+            .{ "tinyint unsigned", .{ .kind = V.kind_tiny, .length = 3, .integer = 1, .flags = flag_unsigned } },
+            .{ "tinyint", .{ .kind = V.kind_tiny, .length = 4, .integer = 1 } },
+            .{ "smallint unsigned", .{ .kind = V.kind_short, .length = 5, .integer = 2, .flags = flag_unsigned } },
+            .{ "mediumint unsigned", .{ .kind = V.kind_int24, .length = 8, .integer = 4, .flags = flag_unsigned } },
+            .{ "mediumint", .{ .kind = V.kind_int24, .length = 9, .integer = 4 } },
+            .{ "int unsigned", .{ .kind = V.kind_long, .length = 10, .integer = 4, .flags = flag_unsigned } },
+            .{ "bigint unsigned", .{ .kind = V.kind_longlong, .length = 20, .integer = 8, .flags = flag_unsigned } },
+            .{ "year", .{ .kind = V.kind_year, .length = 4, .integer = 2, .flags = flag_unsigned } },
+        };
+
+        fn shapeOf(name: []const u8) Shape {
+            for (&shapes) |*entry| if (std.mem.startsWith(u8, name, entry[0])) return entry[1];
+            if (std.mem.startsWith(u8, name, "enum")) return .{ .flags = flag_enum };
+            if (std.mem.startsWith(u8, name, "set")) return .{ .flags = flag_set };
+            return if (std.mem.indexOf(u8, name, " unsigned") != null) .{ .flags = flag_unsigned } else .{};
+        }
 
         const DataType = @typeInfo(@FieldType(DB.Result, "column_types")).array.child;
         const max_columns = @typeInfo(@FieldType(DB.Result, "column_types")).array.len;
@@ -870,11 +893,15 @@ pub fn Session(comptime DB: type) type {
             self.origin_bytes = 0;
             if (comptime @hasDecl(DB, "columnOrigins")) {
                 if (std.ascii.findIgnoreCase(source, "from") == null) return;
-                db.columnOrigins(source, self, takeOrigin);
+                var asked: Asked = .{ .session = self, .db = db };
+                db.columnOrigins(source, &asked, takeOrigin);
             }
         }
 
-        fn takeOrigin(self: *Self, column: usize, origin: anytype) void {
+        const Asked = struct { session: *Self, db: *DB };
+
+        fn takeOrigin(asked: *Asked, column: usize, origin: anytype) void {
+            const self = asked.session;
             if (column >= max_columns) return;
             // Columns arrive in order; one without an origin has an empty one.
             while (self.origin_count <= column) : (self.origin_count += 1) self.origins[self.origin_count] = .{};
@@ -893,6 +920,7 @@ pub fn Session(comptime DB: type) type {
             if (kind == .mysql_auto_increment or kind == .identity_by_default or kind == .identity_always) flags |= flag_auto_increment;
             if (from.not_null and kind == .none) flags |= flag_no_default;
             self.origins[column] = .{ .start = @intCast(self.origin_bytes), .alias = @intCast(alias.len), .table = @intCast(table.len), .column = @intCast(name.len), .flags = flags };
+            if (comptime engine_dialect) self.origins[column].shape = shapeOf(asked.db.mysqlTypeName(from.column.domain));
             for ([_][]const u8{ alias, table, name }) |part| {
                 @memcpy(self.origin_names[self.origin_bytes..][0..part.len], part);
                 self.origin_bytes += part.len;
@@ -917,6 +945,17 @@ pub fn Session(comptime DB: type) type {
             }
             out.wire = self.wireType(column, base);
             out.wire.flags |= flags;
+            if (column < self.origin_count) {
+                const shape = &self.origins[column].shape;
+                out.wire.flags |= shape.flags;
+                if (shape.flags & (flag_enum | flag_set) != 0) out.wire.kind = V.kind_string;
+                if (shape.kind != 0) {
+                    out.wire.kind = shape.kind;
+                    out.wire.length = shape.length;
+                    out.wire.integer = shape.integer;
+                    out.wire.decimals = 0;
+                }
+            }
             return out;
         }
 
@@ -1902,6 +1941,7 @@ pub fn Session(comptime DB: type) type {
                         }
                     }
                     self.charsets = change.charsets;
+                    self.shareCharsets(db);
                     self.trackCharsets();
                     try self.ok(db, w, 0, 0, "", extra);
                     return true;
@@ -1910,6 +1950,15 @@ pub fn Session(comptime DB: type) type {
             if (!try self.assign(db, source, true)) return false;
             if (!self.failed) try self.ok(db, w, 0, 0, "", extra) else try self.refuse(w, Errors.entry(error.TransactionFailed), "The transaction failed earlier; send ROLLBACK");
             return true;
+        }
+
+        /// Tells the engine's session the character sets this file keeps.
+        fn shareCharsets(self: *Self, db: *DB) void {
+            if (comptime !engine_dialect) return;
+            db.mysqlSessionVariable("character_set_client", self.charsets.client.name());
+            db.mysqlSessionVariable("character_set_connection", self.charsets.connection.charset.name());
+            db.mysqlSessionVariable("character_set_results", if (self.charsets.results) |results| results.charset.name() else "NULL");
+            db.mysqlSessionVariable("collation_connection", self.charsets.connection.name);
         }
 
         /// Applies a SET whose assignments are all this layer's; false when
@@ -1990,6 +2039,7 @@ pub fn Session(comptime DB: type) type {
             self.response = .{};
             self.batching = false;
             self.charsets = self.initial_charsets;
+            self.shareCharsets(db);
             self.multi = (self.client & P.multi_statements) != 0;
             self.diagnostic = .{};
             self.tracked_len = 0;

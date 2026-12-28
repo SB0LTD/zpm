@@ -270,7 +270,15 @@ fn drop(self: *Translator) Error!void {
             var found: model.Reference = .{};
             if (self.catalog.referencing(self.catalog.ptr, null, schema, 0, &found))
                 return self.fail(error.DependentObjects, "Cannot drop table '{s}' referenced by a foreign key constraint '{s}' on table '{s}'.", .{ found.key.other, found.key.name, self.catalog.table_name(self.catalog.ptr, found.table) });
-        } else try keepReferences(self, null, schema);
+        } else {
+            var locked: usize = 0;
+            try lockReferences(self, null, schema, &locked);
+            if (locked != 0) {
+                try self.put(" IN ACCESS EXCLUSIVE MODE");
+                try self.endStep(.side);
+            }
+            try keepReferences(self, null, schema);
+        }
         try self.put("DROP SCHEMA ");
         try self.putName(schema);
         try self.put(" CASCADE");
@@ -297,11 +305,28 @@ fn drop(self: *Translator) Error!void {
         // foreign_key_checks = 0: a referenced table goes, and the foreign
         // keys that point at it wait for the next one of its name.
         const first = self.at;
-        while (true) {
-            var name: TableName = .{};
-            try self.takeTable(&name);
-            if (name.slot) |slot| if (!name.temporary) try keepReferences(self, slot, "");
-            if (!self.takeSymbol(.comma)) break;
+        var locked: usize = 0;
+        for ([_]bool{ true, false }) |lock| {
+            self.at = first;
+            while (true) {
+                var name: TableName = .{};
+                try self.takeTable(&name);
+                if (name.slot) |slot| if (!name.temporary) {
+                    if (lock) {
+                        const before = locked;
+                        try lockReferences(self, slot, "", &locked);
+                        if (locked != before) {
+                            try self.put(", ");
+                            try self.putTable(&name);
+                        }
+                    } else try keepReferences(self, slot, "");
+                };
+                if (!self.takeSymbol(.comma)) break;
+            }
+            if (locked == 0) break;
+            if (!lock) continue;
+            try self.put(" IN ACCESS EXCLUSIVE MODE");
+            try self.endStep(.side);
         }
         self.at = first;
     }
@@ -408,6 +433,7 @@ fn rename(self: *Translator, from: *const TableName, slot: u32) Error!void {
     var to: TableName = .{};
     try self.takeTable(&to);
     if (to.slot != null) return self.fail(error.TableExists, "Table '{s}' already exists", .{to.name.slice()});
+    if (!from.temporary) try lockWaiting(self, &to);
     const old_schema = self.catalog.schema(self.catalog.ptr, slot);
     const new_schema = self.schemaOf(to.database.slice());
     if (!from.temporary and !std.mem.eql(u8, old_schema, new_schema)) {
@@ -1453,6 +1479,8 @@ fn foreign(self: *Translator, table: *const TableName, name: *Name, inside: bool
     return true;
 }
 
+// ---- CREATE TABLE -------------------------------------------------------
+
 const Options = struct {
     collation: Name = .{},
     auto_increment: ?u64 = null,
@@ -1542,6 +1570,7 @@ fn createTable(self: *Translator, temporary: bool) Error!void {
     }
     if (!temporary and !self.catalog.schema_exists(self.catalog.ptr, self.schemaOf(table.database.slice()))) return self.fail(error.UndefinedSchema, "Unknown database '{s}'", .{table.database.slice()});
     const create_words: []const u8 = if (temporary) "CREATE TEMPORARY TABLE " else "CREATE TABLE ";
+    try lockWaiting(self, &table);
     // LIKE
     const parenthesised = self.isSymbol(.lparen) and self.wordAt(self.at + 1, "LIKE") and self.isName(self.at + 2);
     if (parenthesised) self.at += 1;
@@ -1749,6 +1778,35 @@ fn comment(self: *Translator, table: *const TableName, column: ?[]const u8, toke
     try self.put(" IS ");
     try self.putString(try self.stringAt(token));
     try self.endStep(.side);
+}
+
+/// Locks the tables whose foreign keys wait for this one, before the first
+/// change: a statement that waits after one is read again and finds other
+/// steps.
+fn lockWaiting(self: *Translator, table: *const TableName) Error!void {
+    if (table.temporary) return;
+    const catalog = &self.catalog;
+    var found: model.Reference = .{};
+    var position: usize = 0;
+    while (catalog.waiting(catalog.ptr, self.schemaOf(table.database.slice()), table.name.slice(), position, &found)) : (position += 1) {
+        try self.put(if (position == 0) "LOCK TABLE " else ", ");
+        try self.putQualified(catalog.schema(catalog.ptr, found.table), catalog.table_name(catalog.ptr, found.table));
+    }
+    if (position == 0) return;
+    try self.put(" IN ACCESS EXCLUSIVE MODE");
+    try self.endStep(.side);
+}
+
+/// Adds the tables that keepReferences changes to a LOCK TABLE list.
+fn lockReferences(self: *Translator, parent: ?u32, schema: []const u8, count: *usize) Error!void {
+    const catalog = &self.catalog;
+    var found: model.Reference = .{};
+    var position: usize = 0;
+    while (catalog.referencing(catalog.ptr, parent, schema, position, &found)) : (position += 1) {
+        try self.put(if (count.* == 0) "LOCK TABLE " else ", ");
+        try self.putQualified(catalog.schema(catalog.ptr, found.table), catalog.table_name(catalog.ptr, found.table));
+        count.* += 1;
+    }
 }
 
 /// The foreign keys that waited for this table become foreign keys.
