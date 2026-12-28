@@ -623,13 +623,16 @@ fn special(self: *Translator, name: []const u8, start: usize) Error!?Expr {
             }, digits);
         },
         .DATE_ADD, .ADDDATE, .DATE_SUB, .SUBDATE => {
+            const outer = self.at - 1;
             try self.expectSymbol(.lparen);
+            const first = self.at;
             const left = try self.expression();
             try self.expectSymbol(.comma);
             const plus = which == .DATE_ADD or which == .ADDDATE;
             if (self.takeWord("INTERVAL")) {
                 const out = try self.addInterval(left, plus);
                 try self.expectSymbol(.rparen);
+                if (self.moved.first != 0) self.moved = .{ .outer = outer, .first = first, .last = self.at, .call = true };
                 return out;
             }
             if (which == .DATE_ADD or which == .DATE_SUB) return self.syntax();
@@ -643,9 +646,13 @@ fn special(self: *Translator, name: []const u8, start: usize) Error!?Expr {
             try convert(self, &args, 0, if (day) 'd' else 'D');
             try convert(self, &args, 1, 'i');
             try build(self, start, &args, if (day) (if (plus) "($1 + ($2)::int)" else "($1 - ($2)::int)") else (if (plus) "($1 + ($2)::float8 * INTERVAL '1 day')" else "($1 - ($2)::float8 * INTERVAL '1 day')"));
-            return moment(start, if (day) .date else .datetime, Translator.secondsScale(left.ty));
+            var out = moment(start, if (day) .date else .datetime, Translator.secondsScale(left.ty));
+            out.ty.shown_text = Translator.movedText(left.ty);
+            self.moved = if (left.ty.class == .string and left.literal != .string) .{ .outer = outer, .first = first, .last = self.at, .call = true } else .{};
+            return out;
         },
         .TIMESTAMPADD => {
+            const outer = self.at - 1;
             try self.expectSymbol(.lparen);
             const unit = try unitName(self);
             const quarter = std.mem.eql(u8, unit, "QUARTER");
@@ -663,7 +670,16 @@ fn special(self: *Translator, name: []const u8, start: usize) Error!?Expr {
             _ = try self.replace(mark + 2, mark + 3, if (quarter) "MONTH" else unit);
             _ = try self.replace(mark, mark + 1, if (quarter) "3" else "1");
             const step: i8 = if (std.mem.eql(u8, unit, "MICROSECOND")) 6 else if (args.exprs[0].ty.class == .integer) 0 else -1;
-            return moment(start, if (day) .date else .datetime, Translator.widerScale(if (dated) 0 else Translator.secondsScale(args.exprs[1].ty), step));
+            var out = moment(start, if (day) .date else .datetime, Translator.widerScale(if (dated) 0 else Translator.secondsScale(args.exprs[1].ty), step));
+            out.ty.shown_text = Translator.movedText(args.exprs[1].ty);
+            const whole_days = for ([_][]const u8{ "DAY", "WEEK", "MONTH", "QUARTER", "YEAR" }) |known| {
+                if (std.mem.eql(u8, unit, known)) break true;
+            } else false;
+            self.moved = if (whole_days and args.exprs[1].ty.class == .string and args.exprs[1].literal != .string)
+                .{ .outer = outer, .first = args.tokens[1], .last = self.at, .call = true }
+            else
+                .{};
+            return out;
         },
         .TIMESTAMPDIFF => {
             try self.expectSymbol(.lparen);

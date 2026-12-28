@@ -130,6 +130,11 @@ const Cte = struct {
 };
 
 /// Clause positions of one SELECT (0: absent).
+/// Where a moved string is: the tokens of the whole expression (`outer` to
+/// `last`) and the first of the string, a function's argument (`call`) or an
+/// operand. `first` 0: none.
+pub const Moved = struct { outer: usize = 0, first: usize = 0, last: usize = 0, call: bool = false };
+
 const Clauses = struct {
     from: usize = 0,
     where: usize = 0,
@@ -229,6 +234,8 @@ pub const Translator = struct {
     /// The statement stores rows: in strict mode a date argument that is
     /// none is an error, where a query only warns.
     writes: bool = false,
+    /// The last string expression moved by whole days, months or years.
+    moved: Moved = .{},
     /// An order key wants the grouped column itself.
     raw_keys: bool = false,
     /// Where the aggregate itself ends inside the last call's text (0: at
@@ -904,6 +911,11 @@ pub const Translator = struct {
         return !parsed.has_time;
     }
 
+    /// DATE_ADD of a string is a string to the client (MySQL's result type).
+    pub fn movedText(ty: Ty) bool {
+        return ty.class == .string or ty.shown_text;
+    }
+
     /// Fractional digits of a date or time (-1: not known).
     pub fn secondsScale(ty: Ty) i8 {
         return switch (ty.class) {
@@ -1507,6 +1519,7 @@ pub const Translator = struct {
     }
 
     fn additive(self: *Self) Error!Expr {
+        const first = self.at;
         var left = try self.multiplicative();
         while (self.isSymbol(.plus) or self.isSymbol(.minus)) {
             const plus = self.isSymbol(.plus);
@@ -1514,6 +1527,7 @@ pub const Translator = struct {
             if (self.isWord("INTERVAL")) {
                 self.at += 1;
                 left = try self.addInterval(left, plus);
+                if (self.moved.first != 0) self.moved = .{ .outer = first, .first = first, .last = self.at, .call = false };
                 continue;
             }
             const right = try self.multiplicative();
@@ -1807,7 +1821,7 @@ pub const Translator = struct {
             try self.insertAt(base.start, " + ");
             try self.insertAt(start, "(");
             try self.put(if (only_date) ")::date" else ")::timestamp");
-            return .{ .start = start, .ty = .{ .class = if (only_date) .date else .datetime, .scale = scale } };
+            return .{ .start = start, .ty = .{ .class = if (only_date) .date else .datetime, .scale = scale, .shown_text = movedText(base.ty) } };
         }
         // Typed literals: DATE '...', TIME '...', TIMESTAMP '...'.
         if (following.kind == .string) {
@@ -2087,12 +2101,14 @@ pub const Translator = struct {
         // A DATE plus days stays a DATE; everything else is a DATETIME.
         const day = try self.dateOnly(left);
         const only_date = !step.has_time and day;
+        // (a caller says where the string is)
+        self.moved = .{ .first = @intFromBool(!step.has_time and left.ty.class == .string and left.literal != .string) };
         const scale = widerScale(if (day) 0 else secondsScale(left.ty), step.scale);
         const end = try self.convertArgument(left, middle, if (day) .date else .datetime);
         try self.insertAt(end, if (plus) " + " else " - ");
         try self.insertAt(left.start, "(");
         try self.put(if (only_date) ")::date" else ")");
-        return .{ .start = left.start, .ty = .{ .class = if (only_date) .date else .datetime, .scale = scale } };
+        return .{ .start = left.start, .ty = .{ .class = if (only_date) .date else .datetime, .scale = scale, .shown_text = movedText(left.ty) } };
     }
 
     // ---- columns --------------------------------------------------------
@@ -2755,7 +2771,7 @@ pub const Translator = struct {
         const items_at = self.len;
         frame.phase = .items;
         const output = self.column_count;
-        const folded_distinct = try self.selectItems(frame, distinct, unify_columns);
+        const folded_distinct = try self.selectItems(frame, distinct, unify_columns, !self.writes and (alone or unify_columns));
         const output_end = self.column_count;
         const items_end = self.len;
         self.at = resume_at;
@@ -2839,7 +2855,7 @@ pub const Translator = struct {
     }
 
     /// Emits the select list; true when DISTINCT needs folded keys.
-    fn selectItems(self: *Self, frame: *Frame, distinct: bool, unify_columns: bool) Error!bool {
+    fn selectItems(self: *Self, frame: *Frame, distinct: bool, unify_columns: bool, dates_as_text: bool) Error!bool {
         var folded = false;
         for (0..frame.item_count) |position| {
             const item = &self.items[frame.items + position];
@@ -2852,7 +2868,7 @@ pub const Translator = struct {
             item.start = self.len;
             const end_token = self.tokens[item.last];
             self.tokens[item.last] = .{ .kind = .end, .start = end_token.start, .end = end_token.start };
-            const outcome = self.selectItem(item, unify_columns);
+            const outcome = self.selectItem(item, unify_columns, dates_as_text);
             self.tokens[item.last] = end_token;
             try outcome;
             if (distinct and item.ty.class == .string and item.ty.collation == .insensitive) folded = true;
@@ -2901,7 +2917,25 @@ pub const Translator = struct {
         return !(first == last and (self.wordAt(first, "NULL") or self.wordAt(first, "TRUE") or self.wordAt(first, "FALSE")));
     }
 
-    fn selectItem(self: *Self, item: *Item, unify_columns: bool) Error!void {
+    /// The text of a moved string since `start`: only the string itself says
+    /// whether it is a day or has a time.
+    fn keepDayText(self: *Self, start: usize, moved: Moved) Error!void {
+        // (a parameter cannot be written twice)
+        for (self.tokens[moved.first..moved.last]) |token_of| if (token_of.kind == .param) return;
+        const resume_at = self.at;
+        self.at = moved.first;
+        defer self.at = resume_at;
+        _ = try self.wrap(start, self.len, "left(", ", CASE WHEN length(");
+        const from = self.len;
+        const given = if (moved.call) try self.expression() else try self.multiplicative();
+        try self.convert(.{ .start = from, .ty = given.ty }, .text);
+        try self.put(") > 10 THEN 26 ELSE 10 END)");
+    }
+
+    /// `dates_as_text`: a date moved from a string leaves as a string. The
+    /// terms of a set operation and stored rows keep the date: their columns
+    /// need one type.
+    fn selectItem(self: *Self, item: *Item, unify_columns: bool, dates_as_text: bool) Error!void {
         // An expression grouped by its folded text shows one of its values.
         const frame = &self.frames[self.frame];
         var folded = false;
@@ -2918,6 +2952,16 @@ pub const Translator = struct {
         if (self.token().kind != .end) return self.syntax();
         try self.outputValue(value);
         item.ty = value.ty;
+        if (item.ty.shown_text) {
+            item.ty.shown_text = false;
+            if (dates_as_text) {
+                const moved = self.moved;
+                const whole = moved.first != 0 and moved.outer == item.first and moved.last == self.at;
+                try self.convert(value, .text);
+                if (whole) try self.keepDayText(value.start, moved);
+                item.ty = .{ .class = .string };
+            }
+        }
         if (item.ty.class == .boolean) item.ty = .{ .class = .integer };
         if (item.ty.class == .timestamp) item.ty.class = .datetime;
         if (unify_columns) {

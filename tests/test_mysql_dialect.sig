@@ -197,6 +197,11 @@ fn functions() !void {
         // A day stays a day, however it is moved by whole days.
         .{ "SELECT ADDDATE('2024-01-01', 5), SUBDATE('2024-01-01', 1), ADDDATE('2024-01-01 02:03:04', 5)", "2024-01-06|2023-12-31|2024-01-06 02:03:04" },
         .{ "SELECT TIMESTAMPADD(WEEK, 1, '2024-01-01'), TIMESTAMPADD(HOUR, 1, '2024-01-01'), INTERVAL 1 DAY + '2024-01-01'", "2024-01-08|2024-01-01 01:00:00|2024-01-02" },
+        // Moved from a string it leaves as a string, but it compares as a date.
+        .{ "SELECT DATE_ADD('2024-01-01', INTERVAL 1 DAY) = '2024-1-2', DATE_ADD('2024-01-01', INTERVAL 1 DAY) UNION SELECT 0, DATE '2024-01-02' WHERE 1 = 0", "1|2024-01-02" },
+        .{ "WITH RECURSIVE d AS (SELECT '2024-01-30' AS day UNION ALL SELECT DATE_ADD(day, INTERVAL 1 DAY) FROM d WHERE day < '2024-02-01') SELECT day FROM d", "2024-01-30;2024-01-31;2024-02-01" },
+        .{ "SELECT DATE_ADD(d, INTERVAL 1 DAY), d - INTERVAL 1 MONTH, ADDDATE(d, 1), TIMESTAMPADD(DAY, 1, d), DATE_ADD(d, INTERVAL 1 HOUR) FROM (SELECT '2024-01-31' AS d UNION ALL SELECT '2024-01-31 00:00:00') t",
+            "2024-02-01|2023-12-31|2024-02-01|2024-02-01|2024-01-31 01:00:00;2024-02-01 00:00:00|2023-12-31 00:00:00|2024-02-01 00:00:00|2024-02-01 00:00:00|2024-01-31 01:00:00" },
         // A string that is no date is NULL in a query, with a warning.
         .{ "SELECT DATE_FORMAT('2024-02-30', '%Y'), DATEDIFF('nonsense', '2024-01-01')", "NULL|NULL" },
         .{ "SELECT YEAR('nonsense'), HOUR('nonsense'), DATE('nonsense'), TIME('nonsense'), TIMESTAMP('nonsense'), LAST_DAY('nonsense')", "NULL|NULL|NULL|NULL|NULL|NULL" },

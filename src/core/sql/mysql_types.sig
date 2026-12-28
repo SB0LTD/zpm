@@ -60,6 +60,8 @@ pub const Ty = struct {
     scale: i8 = -1,
     /// OID of the ENUM's or SET's domain.
     domain: u32 = 0,
+    /// A date or time moved from a string: the client gets a string.
+    shown_text: bool = false,
 };
 
 /// A column as the catalog declares it. Slices are the catalog's own.
