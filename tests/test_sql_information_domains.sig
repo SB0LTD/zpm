@@ -10,9 +10,9 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 12, .columns = 8, .rows_per_table = 32, .name_bytes = 63, .text_bytes = 256, .nulls_first_ascending = false,
+const DB = sql.Database(.{ .tables = 12, .columns = 8, .projection_columns = 48, .rows_per_table = 32, .name_bytes = 63, .text_bytes = 256, .nulls_first_ascending = false,
     .integer_bits = 32, .transactions = 4, .schemas = 8, .relations = 8, .expr_nodes = 2048, .catalog_objects = 64, .object_text_bytes = 256,
-    .tx_writes = 128, .work_rows = 2048, .result_rows = 128 });
+    .tx_writes = 128, .work_rows = 16384, .result_rows = 128 });
 
 var assertions: usize = 0;
 var db: DB = .{};

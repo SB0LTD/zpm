@@ -305,7 +305,21 @@ pub const Scanner = struct {
         return null;
     }
 
-    fn quoted(self: *Scanner, quote: u8) void {
+    /// Past white space and comments.
+    pub fn skip(self: *Scanner) void {
+        while (self.position < self.source.len) {
+            const rest = self.source[self.position..];
+            if (rest[0] <= ' ') {
+                self.position += 1;
+            } else if (rest[0] == '#' or lineComment(rest)) {
+                self.line();
+            } else if (rest.len > 1 and rest[0] == '/' and rest[1] == '*') {
+                self.block();
+            } else return;
+        }
+    }
+
+    pub fn quoted(self: *Scanner, quote: u8) void {
         const source = self.source;
         self.position += 1;
         while (self.position < source.len) {

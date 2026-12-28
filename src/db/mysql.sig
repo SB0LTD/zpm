@@ -38,6 +38,7 @@ const P = @import("mysql_packet.sig");
 const V = @import("mysql_values.sig");
 const S = @import("mysql_statements.sig");
 const Vars = @import("mysql_variables.sig");
+const Parameters = @import("mysql_parameters.sig");
 const Errors = @import("mysql_errors.sig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
@@ -1588,6 +1589,8 @@ pub fn Session(comptime DB: type) type {
             var items: [local_items]Vars.Item = undefined;
             var fields: [local_items]Local = undefined;
             const own: ?[]const Local = if (slot.parameters == 0) try self.localFields(db, source, &items, &fields) else null;
+            var parameters: [Parameters.limit]Shape = @splat(.{});
+            if (slot.parameters != 0) self.describeParameters(db, source, escapes, &parameters);
             self.origin_count = 0;
             if (own == null) {
                 if (slot.parameters == 0 and try self.ownCommand(db, source)) self.result.clear(0) else try self.describePrepared(db, source, slot.parameters, escapes);
@@ -1602,7 +1605,15 @@ pub fn Session(comptime DB: type) type {
             try w.number(0, 2); // warnings
             try w.finish(start);
             if (slot.parameters != 0) {
-                for (0..slot.parameters) |_| try definition(w, .{ .name = "?", .wire = .{ .flags = flag_binary } }, false);
+                for (0..slot.parameters) |index| {
+                    var wire: Wire = .{ .flags = flag_binary };
+                    if (index < parameters.len and parameters[index].kind != 0) {
+                        wire.kind = parameters[index].kind;
+                        wire.length = parameters[index].length;
+                        wire.flags |= flag_unsigned;
+                    }
+                    try definition(w, .{ .name = "?", .wire = wire }, false);
+                }
                 try self.definitionsEnd(db, w, 0);
             }
             if (columns == 0) return;
@@ -1611,6 +1622,23 @@ pub fn Session(comptime DB: type) type {
             } else try self.definitionList(w);
             try self.definitionsEnd(db, w, 0);
             self.diagnostic = .{};
+        }
+
+        /// The unsigned integer columns the parameters are for. A driver
+        /// that is not told sends the upper half of BIGINT UNSIGNED as
+        /// negative numbers.
+        fn describeParameters(self: *Self, db: *DB, source: []const u8, escapes: bool, shapes_out: *[Parameters.limit]Shape) void {
+            if (comptime !engine_dialect) return;
+            var out: V.Text = .{ .buffer = &self.statements.sql };
+            var found: Parameters.Columns = .{};
+            Parameters.columns(source, escapes, &out, &found) catch return;
+            if (found.query.len == 0) return;
+            self.originate(db, found.query);
+            for (shapes_out, found.column) |*shape, column| {
+                if (column >= self.origin_count) continue;
+                const origin = self.origins[column].shape;
+                if (origin.flags & flag_unsigned != 0 and origin.kind != 0 and origin.kind != V.kind_year) shape.* = origin;
+            }
         }
 
         /// Describes the statement before its values are known: a NULL, a

@@ -396,7 +396,7 @@ pub fn Batch(comptime Storage: type, comptime Ops: type) type {
 
         /// `Sum` i64 adds into the low half of the total (finish extends it).
         inline fn addTotal(comptime Sum: type, channel: [*]u8, value: i64) void {
-            const total: *Sum = @ptrCast(@alignCast(channel + total_at));
+            const total: *align(@alignOf(Aggregate)) Sum = @ptrCast(@alignCast(channel + total_at));
             total.* += value;
         }
 

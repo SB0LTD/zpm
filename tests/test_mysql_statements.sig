@@ -193,6 +193,15 @@ const Column = struct {
 
 const Prepared = struct { id: u32, columns: u16, parameters: u16 };
 
+/// The unsigned parameters of the last `prepare`.
+var unsigned: u64 = 0;
+
+fn unsignedParameters(text: []const u8, wanted: u64) !void {
+    _ = try prepare(text);
+    if (unsigned != wanted) std.debug.print("{s}\n -> {b}\n", .{ text, unsigned });
+    try check(unsigned == wanted);
+}
+
 fn prepare(text: []const u8) !Prepared {
     var p: Packet = .{};
     p.number(0x16, 1);
@@ -207,7 +216,12 @@ fn prepare(text: []const u8) !Prepared {
         .parameters = std.mem.readInt(u16, body[7..9], .little),
     };
     if (out.parameters != 0) {
-        for (0..out.parameters) |_| _ = try Column.read(try reader.next());
+        unsigned = 0;
+        for (0..out.parameters) |index| {
+            const column = try Column.read(try reader.next());
+            try check(column.kind == 8 or column.kind == 3 or column.kind == 1 or (column.flags & 32) == 0);
+            if ((column.flags & 32) != 0) unsigned |= @as(u64, 1) << @intCast(index);
+        }
         try check((try reader.next())[0] == 0xfe);
     }
     if (out.columns != 0) {
@@ -494,6 +508,15 @@ fn columnMetadata() !void {
     }
     _ = try reader.next();
     try same(try reader.next(), "\x011\x03200\x0a4000000000\x1418446744073709551615\x01y\x03x,y\x042026\x02-5");
+
+    // A parameter is described as the column it is for: unsigned or not.
+    try unsignedParameters("INSERT INTO typed VALUES (?, ?, ?, ?, ?, ?, ?, ?), (1, 2, ? + 1, ?, 'x', 'x', ?, ?)", 0b1000001110);
+    try unsignedParameters("insert ignore into `typed` (d, `a`, c) values (?, ?, ?) on duplicate key update b = ?, a = ?", 0b1101);
+    try unsignedParameters("INSERT INTO typed SET a = ?, d = ?", 0b10);
+    try unsignedParameters("UPDATE typed SET d = ?, h = ? /* ? */ WHERE c >= ? AND h = ?", 0b101);
+    try unsignedParameters("SELECT x.a FROM typed x JOIN typed AS y ON x.a = y.a WHERE y.d = ? AND x.h <> ? AND 'c = ?' <> ? LIMIT ?", 0b1);
+    try unsignedParameters("DELETE FROM typed WHERE `d` = ?", 0b1);
+    try unsignedParameters("SELECT (SELECT d FROM typed WHERE d = ? LIMIT 1), ?", 0);
 
     // COM_FIELD_LIST: definitions with a default, filtered by a pattern.
     var p: Packet = .{};
