@@ -205,6 +205,8 @@ pub const Converter = struct {
     header: [384 << 10]u8 align(alignment) = undefined,
     sizes: [max_tensors + 1]u64 = undefined,
     partial: Partial = .{},
+    /// No smaller numbers: for comparing with the reference.
+    whole: bool = false,
 
     const Entry = struct {
         name: []const u8,
@@ -230,7 +232,7 @@ pub const Converter = struct {
             const name = renamed(t.name, self.names[used..]) orelse continue;
             used += name.len;
             const shape = shapeOf(name, t.shape[0..t.n_dims]);
-            const kind = kindOf(name, &shape);
+            const kind: quantize.Type = if (self.whole) .f32 else kindOf(name, &shape);
             const n = kind.rowBytes(t.size) catch return weights.wrong("{s} is of an impossible size", .{name});
             var dims: [safetensors.MAX_RANK]u64 = undefined;
             for (t.shape[0..t.n_dims], dims[0..t.n_dims]) |a, *b| b.* = a;

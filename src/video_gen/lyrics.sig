@@ -31,6 +31,7 @@ const join_count = 8532;
 
 pub const Language = struct {
     code: []const u8,
+    name: []const u8,
     id: u32,
     /// Words written shorter, with a point behind.
     short: []const [2][]const u8 = &.{},
@@ -40,25 +41,25 @@ pub const Language = struct {
     spelled: bool = false,
 };
 pub const languages = [_]Language{
-    .{ .code = "en", .id = 259, .short = &.{ .{ "mrs", "misess" }, .{ "mr", "mister" }, .{ "dr", "doctor" }, .{ "st", "saint" }, .{ "co", "company" }, .{ "jr", "junior" }, .{ "maj", "major" }, .{ "gen", "general" }, .{ "drs", "doctors" }, .{ "rev", "reverend" }, .{ "lt", "lieutenant" }, .{ "hon", "honorable" }, .{ "sgt", "sergeant" }, .{ "capt", "captain" }, .{ "esq", "esquire" }, .{ "ltd", "limited" }, .{ "col", "colonel" }, .{ "ft", "fort" } }, .signs = .{ "and", "at", "percent", "hash", "dollar", "pound", "degree" } },
-    .{ .code = "de", .id = 260, .short = &.{ .{ "fr", "frau" }, .{ "dr", "doktor" }, .{ "st", "sankt" }, .{ "co", "firma" }, .{ "jr", "junior" } }, .signs = .{ "und", "at", "prozent", "raute", "dollar", "pfund", "grad" } },
-    .{ .code = "fr", .id = 262, .short = &.{ .{ "mme", "madame" }, .{ "mr", "monsieur" }, .{ "dr", "docteur" }, .{ "st", "saint" }, .{ "co", "compagnie" }, .{ "jr", "junior" }, .{ "ltd", "limitée" } }, .signs = .{ "et", "arobase", "pour cent", "dièse", "dollar", "livre", "degrés" } },
-    .{ .code = "es", .id = 284, .short = &.{ .{ "sra", "señora" }, .{ "sr", "señor" }, .{ "dr", "doctor" }, .{ "dra", "doctora" }, .{ "st", "santo" }, .{ "co", "compañía" }, .{ "jr", "junior" }, .{ "ltd", "limitada" } }, .signs = .{ "y", "arroba", "por ciento", "numeral", "dolar", "libra", "grados" } },
-    .{ .code = "it", .id = 285, .short = &.{ .{ "sig", "signore" }, .{ "dr", "dottore" }, .{ "st", "santo" }, .{ "co", "compagnia" }, .{ "jr", "junior" }, .{ "ltd", "limitata" } }, .signs = .{ "e", "chiocciola", "per cento", "cancelletto", "dollaro", "sterlina", "gradi" } },
-    .{ .code = "pt", .id = 286, .short = &.{ .{ "sra", "senhora" }, .{ "sr", "senhor" }, .{ "dr", "doutor" }, .{ "dra", "doutora" }, .{ "st", "santo" }, .{ "co", "companhia" }, .{ "jr", "júnior" }, .{ "ltd", "limitada" } }, .signs = .{ "e", "arroba", "por cento", "cardinal", "dólar", "libra", "graus" } },
-    .{ .code = "pl", .id = 294, .short = &.{ .{ "p", "pani" }, .{ "m", "pan" }, .{ "dr", "doktor" }, .{ "sw", "święty" }, .{ "jr", "junior" } }, .signs = .{ "i", "małpa", "procent", "krzyżyk", "dolar", "funt", "stopnie" } },
-    .{ .code = "tr", .id = 295, .short = &.{ .{ "b", "bay" }, .{ "byk", "büyük" }, .{ "dr", "doktor" } }, .signs = .{ "ve", "at", "yüzde", "diyez", "dolar", "sterlin", "derece" } },
-    .{ .code = "ru", .id = 267, .short = &.{ .{ "г-жа", "госпожа" }, .{ "г-н", "господин" }, .{ "д-р", "доктор" } }, .signs = .{ "и", "собака", "процентов", "номер", "доллар", "фунт", "градус" } },
-    .{ .code = "cs", .id = 293, .short = &.{ .{ "dr", "doktor" }, .{ "ing", "inženýr" }, .{ "p", "pan" } }, .signs = .{ "a", "na", "procento", "křížek", "dolar", "libra", "stupně" } },
-    .{ .code = "nl", .id = 297, .short = &.{ .{ "dhr", "de heer" }, .{ "mevr", "mevrouw" }, .{ "dr", "dokter" }, .{ "jhr", "jonkheer" } }, .signs = .{ "en", "bij", "procent", "hekje", "dollar", "pond", "graden" } },
-    .{ .code = "ar", .id = 5022, .short = &.{}, .signs = .{ "و", "على", "في المئة", "رقم", "دولار", "جنيه", "درجة" } },
-    .{ .code = "hu", .id = 5753, .short = &.{ .{ "dr", "doktor" }, .{ "b", "bácsi" }, .{ "nőv", "nővér" } }, .signs = .{ "és", "kukac", "százalék", "kettőskereszt", "dollár", "font", "fok" } },
-    .{ .code = "hi", .id = 6680, .short = &.{}, .signs = null },
+    .{ .code = "en", .name = "English", .id = 259, .short = &.{ .{ "mrs", "misess" }, .{ "mr", "mister" }, .{ "dr", "doctor" }, .{ "st", "saint" }, .{ "co", "company" }, .{ "jr", "junior" }, .{ "maj", "major" }, .{ "gen", "general" }, .{ "drs", "doctors" }, .{ "rev", "reverend" }, .{ "lt", "lieutenant" }, .{ "hon", "honorable" }, .{ "sgt", "sergeant" }, .{ "capt", "captain" }, .{ "esq", "esquire" }, .{ "ltd", "limited" }, .{ "col", "colonel" }, .{ "ft", "fort" } }, .signs = .{ "and", "at", "percent", "hash", "dollar", "pound", "degree" } },
+    .{ .code = "de", .name = "German", .id = 260, .short = &.{ .{ "fr", "frau" }, .{ "dr", "doktor" }, .{ "st", "sankt" }, .{ "co", "firma" }, .{ "jr", "junior" } }, .signs = .{ "und", "at", "prozent", "raute", "dollar", "pfund", "grad" } },
+    .{ .code = "fr", .name = "French", .id = 262, .short = &.{ .{ "mme", "madame" }, .{ "mr", "monsieur" }, .{ "dr", "docteur" }, .{ "st", "saint" }, .{ "co", "compagnie" }, .{ "jr", "junior" }, .{ "ltd", "limitée" } }, .signs = .{ "et", "arobase", "pour cent", "dièse", "dollar", "livre", "degrés" } },
+    .{ .code = "es", .name = "Spanish", .id = 284, .short = &.{ .{ "sra", "señora" }, .{ "sr", "señor" }, .{ "dr", "doctor" }, .{ "dra", "doctora" }, .{ "st", "santo" }, .{ "co", "compañía" }, .{ "jr", "junior" }, .{ "ltd", "limitada" } }, .signs = .{ "y", "arroba", "por ciento", "numeral", "dolar", "libra", "grados" } },
+    .{ .code = "it", .name = "Italian", .id = 285, .short = &.{ .{ "sig", "signore" }, .{ "dr", "dottore" }, .{ "st", "santo" }, .{ "co", "compagnia" }, .{ "jr", "junior" }, .{ "ltd", "limitata" } }, .signs = .{ "e", "chiocciola", "per cento", "cancelletto", "dollaro", "sterlina", "gradi" } },
+    .{ .code = "pt", .name = "Portuguese", .id = 286, .short = &.{ .{ "sra", "senhora" }, .{ "sr", "senhor" }, .{ "dr", "doutor" }, .{ "dra", "doutora" }, .{ "st", "santo" }, .{ "co", "companhia" }, .{ "jr", "júnior" }, .{ "ltd", "limitada" } }, .signs = .{ "e", "arroba", "por cento", "cardinal", "dólar", "libra", "graus" } },
+    .{ .code = "pl", .name = "Polish", .id = 294, .short = &.{ .{ "p", "pani" }, .{ "m", "pan" }, .{ "dr", "doktor" }, .{ "sw", "święty" }, .{ "jr", "junior" } }, .signs = .{ "i", "małpa", "procent", "krzyżyk", "dolar", "funt", "stopnie" } },
+    .{ .code = "tr", .name = "Turkish", .id = 295, .short = &.{ .{ "b", "bay" }, .{ "byk", "büyük" }, .{ "dr", "doktor" } }, .signs = .{ "ve", "at", "yüzde", "diyez", "dolar", "sterlin", "derece" } },
+    .{ .code = "ru", .name = "Russian", .id = 267, .short = &.{ .{ "г-жа", "госпожа" }, .{ "г-н", "господин" }, .{ "д-р", "доктор" } }, .signs = .{ "и", "собака", "процентов", "номер", "доллар", "фунт", "градус" } },
+    .{ .code = "cs", .name = "Czech", .id = 293, .short = &.{ .{ "dr", "doktor" }, .{ "ing", "inženýr" }, .{ "p", "pan" } }, .signs = .{ "a", "na", "procento", "křížek", "dolar", "libra", "stupně" } },
+    .{ .code = "nl", .name = "Dutch", .id = 297, .short = &.{ .{ "dhr", "de heer" }, .{ "mevr", "mevrouw" }, .{ "dr", "dokter" }, .{ "jhr", "jonkheer" } }, .signs = .{ "en", "bij", "procent", "hekje", "dollar", "pond", "graden" } },
+    .{ .code = "ar", .name = "Arabic", .id = 5022, .short = &.{}, .signs = .{ "و", "على", "في المئة", "رقم", "دولار", "جنيه", "درجة" } },
+    .{ .code = "hu", .name = "Hungarian", .id = 5753, .short = &.{ .{ "dr", "doktor" }, .{ "b", "bácsi" }, .{ "nőv", "nővér" } }, .signs = .{ "és", "kukac", "százalék", "kettőskereszt", "dollár", "font", "fok" } },
+    .{ .code = "hi", .name = "Hindi", .id = 6680, .short = &.{}, .signs = null },
     // Only in Latin letters: pinyin with the number of the tone behind each
     // syllable, romaji, and Hangul as it is usually written over.
-    .{ .code = "zh", .id = 5023, .spelled = true },
-    .{ .code = "ja", .id = 5412, .spelled = true },
-    .{ .code = "ko", .id = 6152, .spelled = true },
+    .{ .code = "zh", .name = "Chinese", .id = 5023, .spelled = true },
+    .{ .code = "ja", .name = "Japanese", .id = 5412, .spelled = true },
+    .{ .code = "ko", .name = "Korean", .id = 6152, .spelled = true },
 };
 const signs = [_][]const u8{ "&", "@", "%", "#", "$", "£", "°" };
 

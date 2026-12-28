@@ -273,7 +273,7 @@ pub const Option = struct {
     step: f64 = 0.05,
     /// For a number; for a toggle 0 or 1; for a choice its position.
     usual: f64 = 0,
-    choices: List([]const u8, 16) = .{},
+    choices: List([]const u8, 20) = .{},
     task: ?Task = null,
     /// The id of another option: this one is only shown while that one is not
     /// at its usual value.

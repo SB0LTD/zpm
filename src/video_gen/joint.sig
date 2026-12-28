@@ -34,8 +34,6 @@ const max_context = max_about + lyrics.max_pieces;
 const max_frames = sound.max_frames;
 const lanes = 128;
 const epsilon = 1e-6;
-/// Two times the width goes through here on the way from one row to the other.
-const between = 4096;
 const time_width = 256;
 const slow = 1e6;
 const film_slow = 1e4;
@@ -127,6 +125,8 @@ pub const Tower = struct {
         if (wide % 64 != 0 or wide > 1 << 16) return weights.wrong("{d} numbers between two matrices are not known here", .{wide});
         self.hidden = @intCast(wide);
         const hidden = self.hidden;
+        // On the way from one row of layers to the other.
+        const between = w + film;
         self.layers = 0;
         while (self.layers < max_layers) : (self.layers += 1) {
             const i = self.layers;
