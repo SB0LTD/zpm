@@ -37,6 +37,10 @@ pub const State = struct {
     why: [260]u8 = undefined,
     why_len: usize = 0,
 
+    /// The template is another model's, which can think, and this one never
+    /// learned it: SDAR has Qwen3's, and an opened thought ends its answer.
+    borrowed: bool = false,
+
     /// `memory` is cut into six rooms and stays.
     pub fn open(s: *State, source: []const u8, memory: []u8) void {
         s.source = source;
@@ -84,7 +88,7 @@ pub const State = struct {
     }
     pub fn thinks(s: *const State) bool {
         // Those that also put marks around the answer are not known here.
-        return s.says("<think>") and !s.says("<response>");
+        return !s.borrowed and s.says("<think>") and !s.says("<response>");
     }
     pub fn usesTools(s: *const State) bool {
         // GLM writes its calls in a way that is not known here.
@@ -241,7 +245,7 @@ pub const State = struct {
         s.whole_len = 0;
         s.slot_count = 0;
         s.text_len = 0;
-        if (s.says("enable_thinking")) try s.print("{{%- set enable_thinking = {} -%}}", .{chat.thinking});
+        if (s.says("enable_thinking")) try s.print("{{%- set enable_thinking = {} -%}}", .{chat.thinking or s.borrowed});
         // Phi reads its tools, as a text, from the system message.
         const inside = chat.tools.len > 0 and (s.says("message['tools']") or s.says("message.tools"));
         const plain = !fold and !inside and for (chat.messages) |m| {
@@ -367,27 +371,28 @@ fn write(form: []const u8, now: *const Now, out: []u8) ?[]const u8 {
 const Now = extern struct { year: u16, month: u16, weekday: u16, day: u16, hour: u16, minute: u16, second: u16, thousandths: u16 };
 extern "kernel32" fn GetLocalTime(*Now) callconv(.winapi) void;
 
-test "a template without a place for calls shows them in the answer" {
-    const Seen = struct {
-        var state: State = .{};
-        var memory: [6 << 16]u8 = undefined;
-        text: [512]u8 = undefined,
-        len: usize = 0,
+const Seen = struct {
+    var state: State = .{};
+    var memory: [6 << 16]u8 = undefined;
+    text: [512]u8 = undefined,
+    len: usize = 0,
 
-        fn add(s: *@This(), text: []const u8) void {
-            @memcpy(s.text[s.len..][0..text.len], text);
-            s.len += text.len;
-        }
-        pub fn literal(s: *@This(), text: []const u8) !void {
-            s.add(text);
-        }
-        /// What must not become a special token.
-        pub fn data(s: *@This(), text: []const u8) !void {
-            s.add("[");
-            s.add(text);
-            s.add("]");
-        }
-    };
+    fn add(s: *@This(), text: []const u8) void {
+        @memcpy(s.text[s.len..][0..text.len], text);
+        s.len += text.len;
+    }
+    pub fn literal(s: *@This(), text: []const u8) !void {
+        s.add(text);
+    }
+    /// What must not become a special token.
+    pub fn data(s: *@This(), text: []const u8) !void {
+        s.add("[");
+        s.add(text);
+        s.add("]");
+    }
+};
+
+test "a template without a place for calls shows them in the answer" {
     const messages = [_]protocol.Message{
         .{ .role = .assistant, .tool_calls = "[{\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"a\\\": 1}\"}},{\"function\":{\"name\":\"g\",\"arguments\":{}}}]" },
         .{ .role = .tool, .content = "x y" },
@@ -403,6 +408,24 @@ test "a template without a place for calls shows them in the answer" {
         try render(.{ .dialect = &Seen.state, .messages = &messages, .thinking = false, .scratch = &scratch }, &seen);
         try std.testing.expectEqualStrings(pair[1], seen.text[0..seen.len]);
     }
+}
+
+test "a template of a model that can think, for one that can not" {
+    Seen.state.open("{{ messages[0].content }}{% if enable_thinking is defined and enable_thinking is false %}<think></think>{% endif %}", &Seen.memory);
+    defer Seen.state.borrowed = false;
+    var scratch: [16]u8 = undefined;
+    var chat: Chat = .{ .dialect = &Seen.state, .messages = &.{.{ .role = .user, .content = "Hi" }}, .thinking = false, .scratch = &scratch };
+    var seen: Seen = .{};
+    try render(chat, &seen);
+    try std.testing.expectEqualStrings("[Hi]<think></think>", seen.text[0..seen.len]);
+    // Neither an opened thought nor an empty one.
+    Seen.state.borrowed = true;
+    try std.testing.expect(!Seen.state.thinks());
+    seen = .{};
+    try render(chat, &seen);
+    try std.testing.expectEqualStrings("[Hi]", seen.text[0..seen.len]);
+    chat.thinking = true;
+    try std.testing.expectError(error.CannotThink, render(chat, &seen));
 }
 
 test "dates as templates ask for them" {

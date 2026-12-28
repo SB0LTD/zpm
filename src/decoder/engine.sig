@@ -229,6 +229,7 @@ pub const Engine = struct {
             const template = options.template orelse m.text("tokenizer.chat_template") orelse return m.no("the file has no chat template, so it is not known how to talk with this model", .{});
             e.chat.open(template, try e.space.take(u8, 6 * (4 << 20)));
             e.chat.begins = e.text.begins;
+            e.chat.borrowed = e.blocks != null;
             if (e.text.bos) |id| e.chat.bos = e.text.texts[id];
             if (e.text.eos) |id| e.chat.eos = e.text.texts[id];
             if (options.template != null) if (e.chat.wrong(&e.why)) |why| {
