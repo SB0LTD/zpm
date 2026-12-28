@@ -50,16 +50,11 @@ pub const Matrix = struct {
         if (d.card != null) {
             var at = place;
             for (0..3) |i| if (self.part(i)) |t| {
-                try send(d, at, t);
+                try t.send(d, at);
                 at += t.stored();
             };
         }
         self.place = place;
-    }
-    /// Its scales lie behind it.
-    fn send(d: *Device, to: u64, t: *const weights.Tensor) Error!void {
-        try d.put(to, t.bytes);
-        if (t.scales.len != 0) try d.put(to + std.mem.alignForward(u64, t.bytes.len, 256), t.scales);
     }
     /// The tensors it is made of.
     fn part(self: *const Matrix, i: usize) ?*const weights.Tensor {
@@ -111,19 +106,18 @@ pub const Matrix = struct {
         if (d.card != null and self.place == 0 and self.added.len == 0 and self.from.kind == d.operand) return d.put(to, self.from.bytes);
         const mark = d.used;
         defer d.used = mark;
-        var raw = if (d.card == null) @intFromPtr(self.from.bytes.ptr) else self.place;
-        if (raw == 0) {
-            raw = try d.take(self.from.stored());
-            try send(d, raw, &self.from);
-        }
-        const scales = if (self.from.scales.len == 0) 0 else if (d.card == null) @intFromPtr(self.from.scales.ptr) else raw + std.mem.alignForward(u64, self.from.bytes.len, 256);
-        if (self.added.len != 0) return self.unpackAdded(d, raw, scales, to);
-        try d.run(.unpack, values, .{ .p = .{ raw, to, scales, 0, 0, 0 }, .n = .{ number(self.from.kind), number(d.operand), @intCast(self.from.line), 0, 0, 0, 0, 0, 0, 0 } });
+        const where = if (d.card == null) self.from.here() else blk: {
+            if (self.place != 0) break :blk self.from.there(self.place);
+            const raw = try d.take(self.from.stored());
+            try self.from.send(d, raw);
+            break :blk self.from.there(raw);
+        };
+        if (self.added.len != 0) return self.unpackAdded(d, where, to);
+        try d.run(.unpack, values, self.from.unpacking(where, to, d.operand, 0));
     }
     /// The sums are worked out in f32 and rounded once.
-    fn unpackAdded(self: *const Matrix, d: *Device, raw: u64, scales: u64, to: u64) Error!void {
+    fn unpackAdded(self: *const Matrix, d: *Device, where: weights.Tensor.Where, to: u64) Error!void {
         const line = self.inputs;
-        // Stored blocks are of 32 or 256 numbers, lines of a multiple of them.
         const added_rows: u64 = @max(1, @min(1280, added_values / line));
         const sum = try d.take(added_rows * line * 4);
         const more = try d.take(added_rows * line * 4);
@@ -131,9 +125,7 @@ pub const Matrix = struct {
         while (row < self.outputs) : (row += added_rows) {
             const end = @min(row + added_rows, self.outputs);
             const n = (end - row) * line;
-            // A scale is for a row, or for the whole matrix.
-            const scale = if (scales == 0) 0 else scales + row * line / self.from.line * 4;
-            try d.run(.unpack, n, .{ .p = .{ raw + device.storedBytes(self.from.kind, row * line), sum, scale, 0, 0, 0 }, .n = .{ number(self.from.kind), number(.f32), @intCast(self.from.line), 0, 0, 0, 0, 0, 0, 0 } });
+            try d.run(.unpack, n, self.from.unpacking(where, sum, .f32, row * line));
             for (self.added) |a| {
                 const from = @max(self.above + row, a.first);
                 const until = @min(self.above + end, a.first + a.outputs);

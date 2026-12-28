@@ -383,7 +383,7 @@ pub const Transformer = struct {
         // A matrix as it comes from the file.
         var sent: u64 = hidden * width;
         if (self.kept < count) for ([_]nn.Matrix{ self.blocks[count - 1].qkv, self.blocks[count - 1].w1 }) |m| switch (m.from.kind) {
-            .i8, .f8 => sent = @max(sent, m.mostSent()),
+            .i8, .f8, .f8_wide => sent = @max(sent, m.mostSent()),
             else => {},
         };
         const attention = n * width * (3 * kind + 12 + kind) + 3 * width * width * kind + n * heads * 4;

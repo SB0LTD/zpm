@@ -59,7 +59,10 @@ const Slot = struct {
         return std.mem.alignForward(u64, s.m.outputs * s.m.inputs * device.width(d.operand), 256);
     }
     pub fn small(s: *const Slot) bool {
-        return s.side == 0 and (s.m.from.kind == .i8 or s.m.from.kind == .f8);
+        return s.side == 0 and switch (s.m.from.kind) {
+            .i8, .f8, .f8_wide, .f4, .nf4, .u4_halves => true,
+            else => false,
+        };
     }
 };
 const Conv = struct { w: Id, bias: u64, out: u64 };

@@ -337,7 +337,7 @@ fn looking(part: Part, models: []const u8, refs: []const u8) !void {
     std.debug.print("  {t}: {d} ms with the comparing, {d} MB\n", .{ part, (gen.device.now() - from) / 1_000_000, w.peak >> 20 });
 }
 
-/// Matrices of 8 bits a weight, against numpy.
+/// Matrices of 8 and 4 bits a weight, against numpy.
 fn builds(on_card: bool, refs: []const u8) !void {
     const Matrix = gen.nn.Matrix;
     const outputs = 96;
@@ -373,7 +373,7 @@ fn builds(on_card: bool, refs: []const u8) !void {
             m.place = 0;
         }
     };
-    for ([_][]const u8{ "rows", "one", "none", "scalar" }) |stem| {
+    for ([_][]const u8{ "rows", "one", "none", "scalar", "e5", "fours", "powers", "normal", "nested", "halves" }) |stem| {
         var name: gen.weights.Name = .{};
         var m: Matrix = .{ .from = try net.any(try name.of("{s}.weight", .{stem}), &.{ outputs, inputs }), .outputs = outputs, .inputs = inputs };
         try m.check(&pool, stem);
@@ -382,7 +382,7 @@ fn builds(on_card: bool, refs: []const u8) !void {
         for (a_buf[0..outputs], 0..) |*y, o| y.* = m.from.dot(o * inputs, &@as([inputs]f32, @splat(1)));
         compare("sums of its rows", a_buf[0..outputs], try reference(refs, try name.of("builds_{s}_sums", .{stem}), &b_buf), 1e-5);
     }
-    for ([_][]const u8{ "turned", "e5", "bare" }) |stem| {
+    for ([_][]const u8{ "turned", "unknown", "bare" }) |stem| {
         var name: gen.weights.Name = .{};
         if (net.any(try name.of("{s}.weight", .{stem}), &.{ outputs, inputs })) |_| {
             failed = true;
