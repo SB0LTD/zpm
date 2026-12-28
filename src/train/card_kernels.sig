@@ -270,7 +270,7 @@ pub const list = struct {
     /// The nearest number with so many bits after the point, of two the even
     /// one. `first`: the power of the smallest normal numbers, plus 127.
     inline fn small(x: f32, comptime bits: u32, comptime first: u32, comptime most: f32) f32 {
-        const a = @min(@abs(x), most);
+        const a: @TypeOf(@abs(x)) = @min(@abs(x), most);
         // Below them the steps are all alike.
         const lowest: f32 = @bitCast(@as(u32, first << 23));
         const fine: f32 = @bitCast(@as(u32, (first - bits) << 23));

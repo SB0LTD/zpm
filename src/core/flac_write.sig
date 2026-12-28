@@ -436,7 +436,7 @@ const T = struct {
         var at: usize = head_bytes;
         var from: usize = 0;
         while (from < pcm.len) {
-            const n = @min(pcm.len - from, block * channels);
+            const n: usize = @min(pcm.len - from, block * channels);
             var room: [max_frame]u8 = undefined;
             const f = e.frame(pcm[from..][0..n], &room);
             @memcpy(out[at..][0..f.len], f);

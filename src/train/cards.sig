@@ -566,7 +566,7 @@ pub const Cards = struct {
 
         /// Of the copy of card `k`: its first line, and how many it has.
         fn own(f: *const Flow, k: usize) [2]usize {
-            const from = @min(f.lines.len, k / f.c.layout.layers * f.c.depth);
+            const from: usize = @min(f.lines.len, k / f.c.layout.layers * f.c.depth);
             return .{ from, @min(f.c.depth, f.lines.len - from) };
         }
         fn isLast(f: *const Flow, k: usize) bool {
@@ -675,7 +675,7 @@ pub const Cards = struct {
         x: []const f32,
         const part = 1 << 16;
         pub fn run(a: *const Add, i: usize) void {
-            const end = @min(a.to.len, (i + 1) * part);
+            const end: usize = @min(a.to.len, (i + 1) * part);
             for (a.to[i * part .. end], a.x[i * part .. end]) |*o, v| o.* += v;
         }
     };
@@ -690,7 +690,7 @@ pub const Cards = struct {
             const all: usize = @intCast(c.engines[stage].alike_bytes / 4);
             var at: usize = 0;
             while (at < all) : (at += c.rooms[0].len) {
-                const n = @min(c.rooms[0].len, all - at);
+                const n: usize = @min(c.rooms[0].len, all - at);
                 try c.each(l.copies, &Move{ .c = c, .stage = stage, .at = at, .n = n, .way = .get });
                 for (c.rooms[1..l.copies]) |x| c.add(c.rooms[0][0..n], x[0..n]);
                 try c.each(l.copies, &Move{ .c = c, .stage = stage, .at = at, .n = n, .way = .put });
@@ -711,7 +711,7 @@ pub const Cards = struct {
         const all = c.models[0].params[table].w.len;
         var at: usize = 0;
         while (at < all) : (at += c.rooms[0].len) {
-            const n = @min(c.rooms[0].len, all - at);
+            const n: usize = @min(c.rooms[0].len, all - at);
             const sum = c.rooms[0][0..n];
             const more = c.rooms[1][0..n];
             for ([_]usize{ 0, last }, [_][]f32{ sum, more }) |k, to| {

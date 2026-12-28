@@ -273,8 +273,8 @@ fn with(r: anytype, engine: anytype, want: *const drafter.Want, big: *Host) !voi
         };
     } else try begin(r, head, big);
 
-    const longest = @min(r.most, most_text);
-    const rounds = @min(want.ahead, ahead.most_ahead);
+    const longest: usize = @min(r.most, most_text);
+    const rounds: usize = @min(want.ahead, ahead.most_ahead);
     const ahead_now = if (kind == .dspark) s.block else rounds;
     const most_rows = if (kind == .dspark) @max(s.block, most_asked / s.block * s.block) else rounds * longest;
     try head.prepare(memory, most_rows, if (kind == .dspark) longest + most_rows else most_rows, longest + ahead.most_ahead, rounds, true);

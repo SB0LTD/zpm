@@ -604,7 +604,7 @@ pub const Transformer = struct {
             };
             var at: usize = 0;
             while (at < s.picture()) : (at += lines.len) {
-                const n = @min(lines.len, s.picture() - at);
+                const n: usize = @min(lines.len, s.picture() - at);
                 try d.put(to + (f * s.picture() + at) * @sizeOf(Line), std.mem.sliceAsBytes(lines[0..n]));
             }
         }

@@ -93,7 +93,7 @@ pub const Desk = struct {
         try d.ask(e, .{ @intCast(n - 1), @intCast(2 * n - 1) });
         @memset(d.said, false);
         d.said[speech_model.start] = true;
-        const most = @min(out.len, most_numbers - 1);
+        const most: usize = @min(out.len, most_numbers - 1);
         var count: usize = 0;
         for (0..most) |i| {
             const number = d.pick(a, random.unit(random.keyOf(a.seed, &.{62}), i));

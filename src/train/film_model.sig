@@ -623,7 +623,7 @@ pub fn Model(comptime F: type) type {
             const s = &m.shape;
             const w = s.width;
             m.tokens = item.frames * item.high * item.wide;
-            const count = @min(item.words.len / s.word_width, s.words);
+            const count: usize = @min(item.words.len / s.word_width, s.words);
             std.debug.assert(m.tokens > 0 and m.tokens <= m.most and item.x.len == m.tokens * s.patch());
             m.setTime(item.time);
             m.setPlaces(item.high, item.wide);

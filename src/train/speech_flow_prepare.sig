@@ -206,7 +206,7 @@ pub const Prepared = struct {
         if (n != p.list[i].frames) return error.Damaged;
         const first = n * frame * 4;
         if (sound.len > 0) @memcpy(std.mem.sliceAsBytes(sound[0 .. n * frame]), o.data[0..first]);
-        const some = @min(n, heard.len / p.n.wide);
+        const some: usize = @min(n, heard.len / p.n.wide);
         @memcpy(std.mem.sliceAsBytes(heard[0 .. some * p.n.wide]), o.data[first..][0 .. some * p.n.wide * 4]);
         return some;
     }

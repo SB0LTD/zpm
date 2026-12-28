@@ -389,7 +389,7 @@ fn stretch(in: []const f32, first: usize, length: f64, start: usize, out: []f32)
         const place = (@as(f64, @floatFromInt(start + r)) + 0.5) / length - 0.5 - @as(f64, @floatFromInt(first));
         const near = std.math.clamp(place, 0, last);
         const low: usize = @intFromFloat(@floor(near));
-        const high = @min(low + 1, in.len / pitches - 1);
+        const high: usize = @min(low + 1, in.len / pitches - 1);
         const k: f32 = @floatCast(near - @floor(near));
         for (out[r * pitches ..][0..pitches], in[low * pitches ..][0..pitches], in[high * pitches ..][0..pitches]) |*y, a, b| y.* = a + k * (b - a);
     }

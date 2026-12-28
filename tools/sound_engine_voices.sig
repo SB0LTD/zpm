@@ -153,7 +153,7 @@ pub fn work(job: *Job, which: usize) !void {
         try job.progress("moving the pitch", 1, 1);
     }
     if (hidden) {
-        const start = @min(result.len, converter.rowsOf(place.from, ask.length) * converter.throat.frame);
+        const start: usize = @min(result.len, converter.rowsOf(place.from, ask.length) * converter.throat.frame);
         const now = likeness(result[start..], &speaker) catch |err| return failed(job, err);
         try say(.{ .note = .{ .id = r.id, .text = if (now < nobody.same)
             print("Compared with the speaker of the recording, the new voice has a likeness of {d:.2}. From {d:.2} on, two recordings count as the same person. The words and the way of speaking are still theirs.", .{ now, nobody.same })
@@ -178,7 +178,7 @@ fn loudest(samples: usize) Place {
         var power: [converter.max_seconds + 1]f64 = undefined;
     };
     const per = sound.sound_in.RATE / converter.frame_in;
-    const seconds = @min(S.power.len, frames / per);
+    const seconds: usize = @min(S.power.len, frames / per);
     for (S.power[0..seconds], 0..) |*p, i| {
         resampler.read(i * S.second.len, &S.second);
         p.* = 0;

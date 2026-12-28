@@ -235,7 +235,7 @@ pub const Movie = struct {
     }
     /// The sound up to sample `until`.
     fn speak(self: *Movie, until: usize) Error!void {
-        const end = @min(until, self.sound.len);
+        const end: usize = @min(until, self.sound.len);
         while (self.sent < end) {
             const part = self.sound[self.sent..@min(end, self.sent + 4096)];
             const from = place(self.sent);

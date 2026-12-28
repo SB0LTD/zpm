@@ -73,7 +73,7 @@ const Even = struct {
             pub fn run(j: *const @This(), part: usize) void {
                 const n = j.e.times.len;
                 var at = part * each * n;
-                const end = @min(j.x.len, at + each * n);
+                const end: usize = @min(j.x.len, at + each * n);
                 while (at < end) : (at += n) {
                     for (j.x[at..][0..n], j.e.times, j.e.plus) |*v, t, p| v.* = v.* * t + p;
                     if (j.positive) for (j.x[at..][0..n]) |*v| {

@@ -165,7 +165,7 @@ fn endOf(row: *const [books]u16, r: usize) ?usize {
 }
 /// Rows as they were said to frames with all books of the same moment.
 fn straighten(rows: []const [books]u16, last: ?usize, out: *[sounder.max_frames][books]u16) [][books]u16 {
-    const n = @min(rows.len -| (books - 1), last orelse rows.len, out.len);
+    const n: usize = @min(rows.len -| (books - 1), last orelse rows.len, out.len);
     for (out[0..n], 0..) |*frame, f| for (frame, 0..) |*code, b| {
         code.* = rows[f + b][b];
         // (an end can not stand before `last`; a wrong code would read

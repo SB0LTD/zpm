@@ -77,10 +77,10 @@ pub const Head = struct {
         h.net = .{ .shape = s.*, .pool = pool, .table = .of(&none, 0), .big_out = .of(&none, 0), .turns = try h.plan.turns(memory, m.turns[0]), .outside = .{ .context = h, .word = word, .scores = scores } };
         try h.net.make(memory, null);
         try train.ahead_file.fill(&h.net, memory, path, why);
-        const places = @min(most_places, context + 2 * train.ahead.most_ahead);
+        const places: usize = @min(most_places, context + 2 * train.ahead.most_ahead);
         try h.net.prepare(memory, @min(rows_at_once, places), places, context + 2 * train.ahead.most_ahead + 1, 1, false);
         const line = s.taps * m.width;
-        const kept = @min(most_kept, context);
+        const kept: usize = @min(most_kept, context);
         for (h.slots[0..slots]) |*o| o.* = .{
             .inner = .over(s, places, try memory.take(f32, Net.Slot.bytes(s, places) / @sizeOf(f32))),
             .kept = try memory.take(f32, kept * line),
@@ -154,7 +154,7 @@ pub const Head = struct {
         if (s.read >= known) forget(s, known - 1);
         if (s.read < s.begin) return 0;
         while (s.read < known) {
-            const n = @min(known - s.read, h.net.most_rows);
+            const n: usize = @min(known - s.read, h.net.most_rows);
             for (h.next[0..n], tokens[s.read + 1 ..][0..n]) |*o, t| o.* = @min(t, h.d.m.vocabulary - 1);
             s.inner.makeRoom(&h.net.shape, n);
             h.net.read(&s.inner, s.kept[(s.read - s.begin) * line ..][0 .. n * line], h.next[0..n]);

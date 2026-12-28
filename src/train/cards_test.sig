@@ -112,7 +112,7 @@ fn learn(b: *Bench, c: Case, way: Way) !Left {
         }
         var i: usize = 0;
         while (i < way.lines) {
-            const n = @min(way.lines - i, fleet.seats());
+            const n: usize = @min(way.lines - i, fleet.seats());
             if (way.vectors) try pulled(b, fleet, lines[i..][0..n], hows[i..][0..n]) else try fleet.train(lines[i..][0..n], hows[i..][0..n], out.losses[step * most_lines + i ..][0..n]);
             i += n;
         }

@@ -171,7 +171,7 @@ pub fn work(job: *Job, which: usize) !void {
                 continue;
             }
             if (speed != 1 or pitch != 1) spoken = delivery.alter(spoken, rate, speed, pitch, &altered);
-            const some = @min(left, spoken.len);
+            const some: usize = @min(left, spoken.len);
             try output.add(spoken[0..some]);
             left -= some;
             if (some < spoken.len or left == 0) {

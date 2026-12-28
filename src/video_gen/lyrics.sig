@@ -101,7 +101,7 @@ const Text = struct {
     n: usize = 0,
 
     fn put(t: *Text, s: []const u8) void {
-        const some = @min(s.len, t.out.len - t.n);
+        const some: usize = @min(s.len, t.out.len - t.n);
         @memcpy(t.out[t.n..][0..some], s[0..some]);
         t.n += some;
     }

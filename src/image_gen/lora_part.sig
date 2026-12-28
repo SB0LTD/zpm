@@ -637,7 +637,7 @@ fn lines(pool: anytype, kind: Type, t: *const Tensor, count: u64, rank: u64, lin
     var bad: std.atomic.Value(bool) = .init(false);
     var from: u64 = 0;
     while (from < count) : (from += together) {
-        const some = @min(together, count - from);
+        const some: usize = @min(together, count - from);
         pool.each(@intCast((some + Job.each - 1) / Job.each), &Job{ .t = t, .kind = @intFromEnum(kind), .from = from, .count = some, .all = count, .rank = rank, .line = line, .scale = scale, .bad = &bad });
         if (bad.load(.monotonic)) return error.Damaged;
         try sink.put(to + from * line * wide, room.staging[0..@intCast(some * line * wide)]);

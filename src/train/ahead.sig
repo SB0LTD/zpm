@@ -916,7 +916,7 @@ pub fn Head(comptime F: type) type {
             if (s.kind == .dspark) {
                 var able: usize = 0;
                 for (text.counts[1..]) |c| able += @intFromBool(c);
-                const blocks = @min(most / s.block, (self.most_rows / s.block));
+                const blocks: usize = @min(most / s.block, (self.most_rows / s.block));
                 var used: usize = 0;
                 for (1..n - 1) |a| {
                     if (used == blocks) break;
@@ -1066,7 +1066,7 @@ pub fn Head(comptime F: type) type {
             pub fn makeRoom(o: *Slot, s: *const Shape, n: usize) void {
                 if (o.known + n + most_ahead + 2 <= o.places) return;
                 const few = s.groups * s.head;
-                const drop = @min(o.known, @max(o.places / 2, o.known + n + most_ahead + 2 - o.places));
+                const drop: usize = @min(o.known, @max(o.places / 2, o.known + n + most_ahead + 2 - o.places));
                 for (o.keys[0..s.layers]) |*k| for ([_][]F{ k.k, k.v }) |x| std.mem.copyForwards(F, x[0 .. (o.known - drop) * few], x[drop * few .. o.known * few]);
                 o.known -= drop;
                 o.first += drop;
@@ -1093,7 +1093,7 @@ pub fn Head(comptime F: type) type {
             const wide = if (s.kind == .mtp) w else s.taps * w;
             var done: usize = 0;
             while (done < next.len) {
-                const n = @min(next.len - done, self.most_rows);
+                const n: usize = @min(next.len - done, self.most_rows);
                 const at = slot.known;
                 std.debug.assert(at + n <= slot.places);
                 for (self.spots[at..][0..n], slot.first + at..) |*x, i| x.* = @intCast(i);
@@ -1137,7 +1137,7 @@ pub fn Head(comptime F: type) type {
                 self.normRows(b, w, self.work[s.layers - 1].made, w, self.last, self.normed, w);
                 // The scores of all come at once; what the word before adds,
                 // one after the other.
-                const n = @min(b, out.len);
+                const n: usize = @min(b, out.len);
                 var asked: [most_ahead]Ask = undefined;
                 for (asked[0..n], 0..) |*a, k| a.* = .{ .row = @intCast(k), .place = 0 };
                 self.sayPlain(asked[0..n]);

@@ -145,7 +145,7 @@ fn readVoice(job: *const Job, path: []const u8) ![]const f32 {
     };
     const heard = delivery.trim(delivery.atRate(&file, file.source.frames, file.source.rate, rate, &S.all), rate / 20);
     if (heard.len < rate) return job.refuse(.input_invalid, "The voice's recording is too short: it needs at least one second of speech, and ten are best.");
-    const n = @min(heard.len, voice.len - rate / 20);
+    const n: usize = @min(heard.len, voice.len - rate / 20);
     @memcpy(voice[0..n], heard[0..n]);
     @memset(voice[n..][0 .. rate / 20], 0);
     return voice[0 .. n + rate / 20];

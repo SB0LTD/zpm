@@ -143,7 +143,7 @@ pub const Catalog = struct {
             p.row.decode(codes[0..code_bytes], scales[0..scale_bytes], p.global, numbers[0..n]) catch return error.FileReadFailed;
             const skip: usize = @intCast(in_row - first);
             const part = std.mem.sliceAsBytes(numbers[skip..n]);
-            const now = @min(part.len, out.len - done);
+            const now: usize = @min(part.len, out.len - done);
             @memcpy(out[done..][0..now], part[0..now]);
             done += now;
         }

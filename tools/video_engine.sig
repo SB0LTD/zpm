@@ -1141,7 +1141,7 @@ fn make(job: *Job, asked: limits.Wish, rate: u32, negative: []const u8, out: []c
         const heard = Static.heard[0..line.samples()];
         try line.speak(heard);
         // As long as the pictures.
-        const n = @min(Static.samples.len, @as(usize, wish.frames) * video.movie.Movie.sound_rate / rate);
+        const n: usize = @min(Static.samples.len, @as(usize, wish.frames) * video.movie.Movie.sound_rate / rate);
         video.sound.resample(heard, limits.sound_rate, video.movie.Movie.sound_rate, video.sound.highest, Static.samples[0..n]);
         sound = Static.samples[0..n];
         const bytes = try wav.write(&Static.sound_file, .{ .sample_rate = video.movie.Movie.sound_rate, .channels = 1 }, sound);

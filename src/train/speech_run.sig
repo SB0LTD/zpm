@@ -788,7 +788,7 @@ const Tiny = struct {
     }
     fn close(_: *Tiny) void {}
     pub fn speak(_: *Tiny, numbers: []const u16, _: []const u8, _: u64) error{OutOfMemory}![]const f32 {
-        const n = @min(sound.len, numbers.len);
+        const n: usize = @min(sound.len, numbers.len);
         for (sound[0..n], numbers[0..n]) |*o, x| o.* = @as(f32, @floatFromInt(x)) / 6561;
         return sound[0..n];
     }

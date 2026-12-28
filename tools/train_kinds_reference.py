@@ -54,11 +54,12 @@ def folder_of(kind):
     # Weights large enough for every bend and bound to matter.
     with torch.no_grad():
         for k, p in m.named_parameters():
-            if p.dim() > 1: p.mul_(6 if "embed" not in k else 1)
+            # (and a router sure enough that rounding does not choose another expert)
+            if p.dim() > 1: p.mul_(30 if ".gate." in k or ".router." in k else 6 if "embed" not in k else 1)
     m.save_pretrained(d, safe_serialization=True)
     for f in os.listdir(words):
         if f.endswith((".json", ".jinja")) and f not in ("config.json", "generation_config.json") and not f.endswith("index.json"): shutil.copy(os.path.join(words, f), d)
-    return d, m
+    return d, m.double()
 
 def train(name, base, rows, form, **training):
     d = os.path.join(work, name); shutil.rmtree(d, True); os.makedirs(d)
@@ -66,8 +67,11 @@ def train(name, base, rows, form, **training):
     json.dump(dict(format="sbai-training", version=1, name="", model=dict(id=base, local=True, gguf=False, adapter=False), dataset=dict(form=form), training=t,
                    lora=dict(lora_rank=RANK, lora_alpha=ALPHA, lora_dropout=0), logging=dict(log_every=1)), open(os.path.join(d, "config.json"), "w"))
     open(os.path.join(d, "rows.jsonl"), "w").write("".join(json.dumps(x) + "\n" for x in rows))
-    p = subprocess.run([exe, "--run", d, *device], input=b'{"type":"go"}\n', stdout=subprocess.PIPE, cwd=d)
-    out = [json.loads(x) for x in p.stdout.splitlines()]
+    # (its input stays open: the end of it means that the studio is gone, and stops the run)
+    p = subprocess.Popen([exe, "--run", d, *device], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=d)
+    p.stdin.write(b'{"type":"go"}\n'); p.stdin.flush()
+    out = [json.loads(x) for x in p.stdout]
+    p.wait()
     assert p.returncode == 0, out[-1] if out else "the engine said nothing"
     return [x["loss"] for x in out if x["type"] == "step"], os.path.join(d, "result")
 
@@ -81,10 +85,15 @@ def place(weights, module):
     way = "output_linear" if e[3] == "down" else "input_linear"; w = weights[f"{e[1]}.{way}.weight"]; n = int(e[2])
     return f"{e[1]}.{way}.weight", (n, slice(None) if e[3] == "down" else slice(0, w.shape[1] // 2) if e[3] == "gate" else slice(w.shape[1] // 2, None))
 
+first = {}
 def follow(m, loss, learned, weights_of):
     o = torch.optim.AdamW(learned, lr=RATE, betas=(0.9, 0.999), eps=1e-8, weight_decay=0); got = []
     for _ in range(STEPS):
-        o.zero_grad(); l = loss(lambda ids: torch.func.functional_call(m, weights_of(), (torch.tensor([ids]),), dict(use_cache=False, output_hidden_states=True))); l.backward(); o.step(); got.append(l.item())
+        o.zero_grad(); l = loss(lambda ids: torch.func.functional_call(m, weights_of(), (torch.tensor([ids]),), dict(use_cache=False, output_hidden_states=True))); l.backward()
+        # An expert that no word came to has a gradient of nothing here, not none: what it learned before goes on, as in the engine.
+        for x in learned: x.grad = torch.zeros_like(x) if x.grad is None else x.grad
+        if not got: first.update({id(x): x.grad.detach().abs() for x in learned})
+        o.step(); got.append(l.item())
     return got
 
 def close(what, a, b, first, later):
@@ -117,10 +126,11 @@ def check(kind):
     pairs = {}
     for k, v in a.items():
         x = re.fullmatch(r"base_model\.model\.(.*)\.lora_([AB])\.weight", k); assert x, k
-        pairs.setdefault(x[1], {})[x[2]] = v.float().clone().requires_grad_()
+        pairs.setdefault(x[1], {})[x[2]] = v.double().clone().requires_grad_()
     if kind in ("mixtral", "qwen3_moe", "granitemoe"): assert any(".experts." in k for k in pairs), "no adapters on experts"
     def changed():
         w = dict(start); done = {}
+        if m.config.tie_word_embeddings: w.pop("lm_head.weight", None)
         for module, p in pairs.items():
             name, rows_ = place(start, module); add = ALPHA / RANK * p["B"] @ p["A"]
             if rows_ is None: w[name] = start[name] + add
@@ -134,7 +144,9 @@ def check(kind):
     close("adapters", got, want, 0.02 if card else 5e-4, 0.03 if card else 5e-3)
     b = load_file(os.path.join(end, "adapter_model.safetensors")); worst = 0
     for module, p in pairs.items():
-        x, y = b[f"base_model.model.{module}.lora_B.weight"].float(), p["B"].detach()
+        x, y = b[f"base_model.model.{module}.lora_B.weight"].double(), p["B"].detach()
+        # (AdamW takes a full step along a gradient that is nothing but rounding: those numbers say nothing)
+        g = first[id(p["B"])]; firm = g > 1e-4 * g.mean(); x, y = x * firm, y * firm
         if y.norm() > 0: worst = max(worst, ((x - y).norm() / y.norm()).item())
     print(f"  what the adapters became differs by {100 * worst:.2f}% at most"); assert worst < (0.25 if card else 0.05)
 

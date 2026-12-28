@@ -192,7 +192,9 @@ def kinds(export, folder, matrix, out):
             run(export, "--source", folder, "--out", to, "--name", "x", "--method", "merged", "--weights", kind, fails="MeasureNeeded")
         lines = run(export, "--source", folder, "--out", to, "--name", "x", "--method", "merged", "--weights", kind, *["--imatrix", matrix] * (kind in MEASURED))
         planned = run(export, "--source", folder, "--out", to, "--name", "x", "--method", "merged", "--weights", kind, "--plan", "--replace", *["--matrix-later"] * (kind in MEASURED))
-        same("planned size of " + kind, [x["bytes"] for x in of(lines, "file")] == [x["bytes"] for x in of(planned, "file")])
+        # (the plan has the weights alone, not the small files beside them)
+        weights = lambda e: [x["bytes"] for x in of(e, "file") if x["path"].endswith(".safetensors")]
+        same("planned size of " + kind, weights(lines) == weights(planned), (weights(lines), weights(planned)))
         files = read(to)
         q = json.load(open(os.path.join(to, "config.json"), encoding="utf8"))["quantization_config"]
         same("config of " + kind, q["quant_method"] == "compressed-tensors" and q["quantization_status"] == "compressed", q)
@@ -259,7 +261,7 @@ def tiles(x, shape, signed, whole=256):
 def q4nx(export, model, converter=None):
     g = D.Gguf(model)
     arch = g.keys["general.architecture"]
-    with tempfile.TemporaryDirectory() as d:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         run(export, "--source", model, "--out", d, "--name", "x", "--method", "npu")
         ours = read(d)
         names = {v: k for k, v in NAMES.items()}
@@ -335,20 +337,20 @@ if __name__ == "__main__":
     elif len(a) == 3 and a[0] == "made":
         check, export = map(os.path.abspath, a[1:])
         for arch in "qwen3", "qwen3moe":
-            with tempfile.TemporaryDirectory() as d:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
                 folder, texts, matrix = os.path.join(d, "model"), rows(os.path.join(d, "rows.jsonl")), os.path.join(d, "x.imatrix.gguf")
-                model = made(folder, arch)
+                made(folder, arch)
                 measured(check, folder, matrix, texts, "--length", 64)
                 kinds(export, folder, matrix, d)
                 if arch == "qwen3moe":
                     fewer(check, export, folder, texts, d)
                 else:
-                    run(export, "--source", model, "--out", d, "--name", "small", "--type", "Q4_1")
+                    run(export, "--source", folder, "--out", d, "--name", "small", "--type", "Q4_1")
                     q4nx(export, os.path.join(d, "small-Q4_1.gguf"))
         print("ALL GOOD")
     elif len(a) in (4, 5) and a[0] == "folder":
         check, export, folder = map(os.path.abspath, a[1:4])
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             texts, matrix = a[4] if len(a) == 5 else rows(os.path.join(d, "rows.jsonl")), os.path.join(d, "x.imatrix.gguf")
             measured(check, folder, matrix, texts, "--samples", 64)
             kinds(export, folder, matrix, d)

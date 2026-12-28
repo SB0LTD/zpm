@@ -340,7 +340,7 @@ fn step(x: f32, low: i32, high: i32) i32 {
 /// 8 bits as E4M3 without endless numbers; what is larger becomes the largest.
 pub fn toFp8(x: f32) u8 {
     const sign: u8 = if (@as(u32, @bitCast(x)) >> 31 != 0) 0x80 else 0;
-    const a = @min(@abs(x), 448);
+    const a: @TypeOf(@abs(x)) = @min(@abs(x), 448);
     // Below the smallest normal number the steps are all alike.
     if (a < 0.015625) return sign | @as(u8, @intCast(step(a * 512, 0, 8)));
     const bits: u32 = @bitCast(a);

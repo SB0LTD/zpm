@@ -192,7 +192,7 @@ pub const Dialects = struct {
         const n = try self.write(words, text, a.sign, unknown, &S.said);
         const more = letters.rowsFor(text.len, self.led, words.len, a.speed);
         // (at least one new row, and a row for each letter)
-        const rows = @min(painter.max_rows, @max(self.led + more, @max(n, self.given) + 1));
+        const rows: usize = @min(painter.max_rows, @max(self.led + more, @max(n, self.given) + 1));
         const x = S.x[0 .. rows * painter.bands];
         gen.schedule.noise(a.seed, x);
         {

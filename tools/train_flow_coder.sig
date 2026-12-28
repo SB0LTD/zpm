@@ -162,7 +162,7 @@ pub const Coder = struct {
         const some = vae.piece * vae.hop_in;
         var at: usize = 0;
         while (at < whole.len) : (at += some) {
-            const end = @min(whole.len, at + some);
+            const end: usize = @min(whole.len, at + some);
             try Static.coder.encode(s, whole[at..end], out[at / vae.hop_in * vae.latents .. end / vae.hop_in * vae.latents]);
             try Static.device.breathe();
         }
@@ -183,7 +183,7 @@ pub const Coder = struct {
         const some = vae.piece * vae.latents;
         var at: usize = 0;
         while (at < frames.len) : (at += some) {
-            const end = @min(frames.len, at + some);
+            const end: usize = @min(frames.len, at + some);
             try Static.coder.decode(s, frames[at..end], Static.out[at / vae.latents * vae.hop_out .. end / vae.latents * vae.hop_out]);
             try Static.device.breathe();
         }

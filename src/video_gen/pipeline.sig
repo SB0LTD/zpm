@@ -336,7 +336,7 @@ pub const Pipeline = struct {
         } else false;
         var ids: [text.max_tokens]u32 = undefined;
         const s = self.listener.split(if (nothing) "" else sounds, &ids);
-        const n = @min(s.ids.len, joint.max_about);
+        const n: usize = @min(s.ids.len, joint.max_about);
         // The end is marked, also of what was cut off.
         ids[n - 1] = s.ids[s.ids.len - 1];
         weights.file_name = "listener.safetensors";

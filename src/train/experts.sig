@@ -49,7 +49,7 @@ pub const Choice = struct {
             var at = n;
             while (at > 0 and scores[chosen[at - 1]] < x) at -= 1;
             if (at == chosen.len) continue;
-            const last = @min(n, chosen.len - 1);
+            const last: usize = @min(n, chosen.len - 1);
             var k = last;
             while (k > at) : (k -= 1) chosen[k] = chosen[k - 1];
             chosen[at] = @intCast(i);

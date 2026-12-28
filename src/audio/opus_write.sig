@@ -330,7 +330,7 @@ pub const Encoder = struct {
         }
         const blow = e.sudden();
         // What begins suddenly needs more.
-        const size = @min(max_packet, if (blow) e.size * 3 / 2 else e.size);
+        const size: usize = @min(max_packet, if (blow) e.size * 3 / 2 else e.size);
         var r: Range = .{ .buf = out[1..size] };
         e.write(&r, blow);
         r.finish();
@@ -587,7 +587,7 @@ pub const Encoder = struct {
                 if (spare < 16) q = @max(-1, q);
             }
             if (left >= 15) {
-                const k = 2 * @min(i, 20);
+                const k = 2 * @as(usize, @min(i, 20));
                 laplace(r, &q, chances[k] << 7, chances[k + 1] << 6);
             } else if (left >= 2) {
                 q = std.math.clamp(q, -1, 1);
