@@ -174,7 +174,9 @@ const Sink = struct {
     /// One sequence; `match_len` 0 writes the block's last literals.
     fn sequence(self: *Sink, literals: []const u8, distance: usize, match_len: usize) bool {
         const extra = if (match_len == 0) 0 else match_len - lz4_min_match;
-        const token = (@min(literals.len, 15) << 4) | @min(extra, 15);
+        const high: usize = @min(literals.len, 15);
+        const low: usize = @min(extra, 15);
+        const token = (high << 4) | low;
         if (!self.byte(@intCast(token))) return false;
         if (literals.len >= 15 and !self.extended(literals.len - 15)) return false;
         if (!self.bytes(literals)) return false;
@@ -331,7 +333,7 @@ pub noinline fn pglzCompress(raw: []const u8, out: []u8) ?usize {
             if (best >= pglz_min_match) {
                 const distance = at - best_from;
                 control |= @as(u8, 1) << @intCast(item);
-                const nibble = @min(best - pglz_min_match, 15);
+                const nibble: usize = @min(best - pglz_min_match, 15);
                 if (!sink.byte(@intCast(((distance >> 4) & 0xf0) | nibble)) or !sink.byte(@truncate(distance))) return null;
                 if (nibble == 15 and !sink.byte(@intCast(best - 18))) return null;
                 taken = best;

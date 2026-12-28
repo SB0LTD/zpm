@@ -3896,7 +3896,9 @@ pub fn Storage(comptime config: types.Config) type {
 
         fn dictColumn(table: *const Table, column: usize) bool {
             return switch (table.columns[column].data_type) {
-                .text, .varchar => table.scan_codec[column].dict != .failed,
+                // A column that may hold compressed values has no dictionary:
+                // the compact projection and its scans read plain bytes only.
+                .text, .varchar => table.scan_codec[column].dict != .failed and !table.columns[column].not_null_state.packs,
                 else => false,
             };
         }

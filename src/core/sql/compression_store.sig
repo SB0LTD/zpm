@@ -232,7 +232,7 @@ pub fn Store(comptime config: types.Config) type {
                     !keyed(table.constraints[0..table.constraint_count], table.indexes[0..table.index_count], &table.partition, at, name) and
                     !(table.partition.bound != .none and ancestorKeyed(db, table.parent, name));
                 if (takes) {
-                    column.not_null_state.packs = true;
+                    setPacks(table, at, true);
                 } else if (column.not_null_state.packs) {
                     left[at] = true;
                     any = true;
@@ -240,8 +240,18 @@ pub fn Store(comptime config: types.Config) type {
             }
             if (!any) return;
             if (table.version_high != 0) restoreColumns(db, table, &left) catch return;
-            for (table.columns[0..table.column_count], left[0..table.column_count]) |*column, plain| {
-                if (plain) column.not_null_state.packs = false;
+            for (left[0..table.column_count], 0..) |plain, at| if (plain) setPacks(table, at, false);
+        }
+
+        /// Turns Column.packs of column `at`. The compact projection keeps
+        /// no dictionary of such a column (storage.sig dictColumn); one it
+        /// has, or had passed values by for, is not filled any further.
+        fn setPacks(table: *S.Table, at: usize, value: bool) void {
+            const column = &table.columns[at];
+            if (column.not_null_state.packs == value) return;
+            column.not_null_state.packs = value;
+            if (comptime S.compact_enabled) {
+                if (at < table.scan_codec.len) table.scan_codec[at].dict = .failed;
             }
         }
 
@@ -299,8 +309,8 @@ pub fn Store(comptime config: types.Config) type {
                 if (from) |child| {
                     for (child.columns[0..child.column_count]) |*column| {
                         if (!column.not_null_state.packs) continue;
-                        for (parent.columns[0..parent.column_count]) |*above| {
-                            if (types.same(above.name.slice(), column.name.slice())) above.not_null_state.packs = true;
+                        for (parent.columns[0..parent.column_count], 0..) |*above, at| {
+                            if (types.same(above.name.slice(), column.name.slice())) setPacks(parent, at, true);
                         }
                     }
                 } else own(db, parent);
