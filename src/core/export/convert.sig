@@ -8,6 +8,7 @@ const lora = @import("lora.sig");
 const partial = @import("partial_file.sig");
 const storage = @import("storage.sig");
 const threads = @import("worker_thread");
+const small = @import("small_formats.sig");
 const Type = quantize.Type;
 
 pub const max_threads = 8;
@@ -57,7 +58,32 @@ pub const Out = struct {
     half: ?Half = null,
     /// Copied byte for byte: numbers this code does not read.
     raw: bool = false,
+    /// A part of a matrix in 8 or 4 bits; the type is not used then.
+    packed_as: ?Packed = null,
 
+    pub const Packed = struct {
+        row: small.Row,
+        part: enum {
+            codes,
+            scales,
+            /// The largest number of each row, for `Converter.largest`.
+            largest,
+        },
+        fn rowBytes(p: *const Packed, wide: u64) u64 {
+            return switch (p.part) {
+                .codes => p.row.kind.codes().rowBytes(wide),
+                .scales => p.row.scaleBytes(@intCast(wide)),
+                .largest => 4,
+            };
+        }
+        fn encode(p: *const Packed, x: []const f32, out: []u8) quantize.Error!void {
+            switch (p.part) {
+                .codes => try p.row.encodeCodes(x, out),
+                .scales => try p.row.encodeScales(x, out),
+                .largest => std.mem.writeInt(u32, out[0..4], @bitCast(try small.largest(x)), .little),
+            }
+        }
+    };
     pub const Half = enum { a, b };
     pub fn cols(o: *const Out) u64 {
         return o.dims[0];
@@ -90,6 +116,7 @@ pub const Converter = struct {
     delta_space: []f32 = &.{},
     delta: ?lora.Delta = null,
     delta_of: ?u32 = null,
+    peak: f32 = 0,
 
     // The window the threads work on.
     next: std.atomic.Value(u64) = .init(0),
@@ -149,6 +176,18 @@ pub const Converter = struct {
 
     /// Writes the whole tensor plus `pad` zero bytes as one section of `file`.
     pub fn write(c: *Converter, t: *const Out, kind: Type, importance: ?[]const f32, file: *partial.Partial, pad: usize, watch: Watch) Error!void {
+        return c.writeTo(t, kind, importance, file, pad, watch);
+    }
+    /// The largest number of a tensor as it will be written, without its sign.
+    pub fn largest(c: *Converter, t: *const Out, watch: Watch) Error!f32 {
+        var all = t.*;
+        all.packed_as = .{ .row = .{ .kind = .fp8 }, .part = .largest };
+        c.peak = 0;
+        try c.writeTo(&all, .f32, null, null, 0, watch);
+        return c.peak;
+    }
+    /// Without a file the numbers are looked at for `peak`.
+    fn writeTo(c: *Converter, t: *const Out, kind: Type, importance: ?[]const f32, file: ?*partial.Partial, pad: usize, watch: Watch) Error!void {
         if (t.raw) {
             const index = t.pieces[0].tensor;
             const src, const own = c.sourceOf(index);
@@ -162,7 +201,7 @@ pub const Converter = struct {
             }
             return;
         }
-        const out_row: usize = std.math.cast(usize, try kind.rowBytes(t.cols())) orelse return error.RowTooLong;
+        const out_row: usize = std.math.cast(usize, if (t.packed_as) |*p| p.rowBytes(t.cols()) else try kind.rowBytes(t.cols())) orelse return error.RowTooLong;
         var job = Job{
             .tensor = t,
             .type = kind,
@@ -209,7 +248,7 @@ pub const Converter = struct {
             }
             const in_row = job.in_bytes[0] + job.in_bytes[1];
             if (in_row > c.in.len) return error.RowTooLong;
-            const plain = kind == job.kinds[0] and t.change == .none and t.columns.same() and t.beside == null and job.delta == null;
+            const plain = t.packed_as == null and kind == job.kinds[0] and t.change == .none and t.columns.same() and t.beside == null and job.delta == null;
             job.piece_at = 0;
             while (job.piece_at < piece.rows) {
                 job.rows = @min(piece.rows - job.piece_at, c.in.len / in_row, c.out.len / out_row);
@@ -230,14 +269,17 @@ pub const Converter = struct {
         var left = pad;
         while (left > 0) {
             const n = @min(left, zeros.len);
-            try file.write(zeros[0..n]);
+            try file.?.write(zeros[0..n]);
             left -= n;
         }
     }
 
-    fn pass(c: *Converter, file: *partial.Partial, bytes: []const u8, watch: Watch) Error!void {
-        _ = c;
-        try file.write(bytes);
+    fn pass(c: *Converter, file: ?*partial.Partial, bytes: []const u8, watch: Watch) Error!void {
+        if (file) |f| try f.write(bytes) else {
+            var i: usize = 0;
+            while (i < bytes.len) : (i += 4) c.peak = @max(c.peak, @as(f32, @bitCast(std.mem.readInt(u32, bytes[i..][0..4], .little))));
+            return if (watch.step(watch.context, 0)) error.Cancelled;
+        }
         if (watch.step(watch.context, bytes.len)) return error.Cancelled;
     }
 
@@ -323,7 +365,8 @@ pub const Converter = struct {
                     row = x;
                 }
                 const importance = if (job.importance) |all| all[@intCast((job.at + i) / t.dims[1] * cols)..][0..cols] else null;
-                try quantize.encodeRow(job.type, row, c.out[@intCast(i * job.out_bytes)..][0..job.out_bytes], importance, c.tables);
+                const to = c.out[@intCast(i * job.out_bytes)..][0..job.out_bytes];
+                if (t.packed_as) |*p| try p.encode(row, to) else try quantize.encodeRow(job.type, row, to, importance, c.tables);
             }
         }
     }

@@ -20,13 +20,24 @@ pub const Arch = enum {
     llama,
     qwen2,
     qwen3,
+    qwen2moe,
+    qwen3moe,
+    granitemoe,
 
     pub fn name(a: Arch) []const u8 {
         return @tagName(a);
     }
-    /// Attention and a gated feed-forward part in every layer, nothing else.
+    /// Attention and a gated feed-forward part, or experts that are such
+    /// parts, in every layer, nothing else.
     pub fn plain(a: Arch) bool {
-        return a == .llama or a == .qwen2 or a == .qwen3;
+        return switch (a) {
+            .llama, .qwen2, .qwen3, .qwen2moe, .qwen3moe, .granitemoe => true,
+            .qwen35, .qwen4exp, .lfm3 => false,
+        };
+    }
+    /// The numbers of a head that turn together lie side by side in the file.
+    pub fn folded(a: Arch) bool {
+        return a == .llama or a == .granitemoe;
     }
     /// The families with linear attention layers.
     pub fn mixed(a: Arch) bool {
@@ -71,6 +82,11 @@ pub const Config = struct {
             .{ "Lfm3OmniForConditionalGeneration", .lfm3 },     .{ "Lfm3AudioForConditionalGeneration", .lfm3 },
             .{ "LlamaForCausalLM", .llama },                    .{ "llama", .llama },
             .{ "MistralForCausalLM", .llama },                  .{ "mistral", .llama },
+            // Mixtral files are those of a llama with experts.
+            .{ "MixtralForCausalLM", .llama },                  .{ "mixtral", .llama },
+            .{ "Qwen2MoeForCausalLM", .qwen2moe },              .{ "qwen2_moe", .qwen2moe },
+            .{ "Qwen3MoeForCausalLM", .qwen3moe },              .{ "qwen3_moe", .qwen3moe },
+            .{ "GraniteMoeForCausalLM", .granitemoe },          .{ "granitemoe", .granitemoe },
             .{ "Qwen2ForCausalLM", .qwen2 },                    .{ "qwen2", .qwen2 },
             .{ "Qwen3ForCausalLM", .qwen3 },                    .{ "qwen3", .qwen3 },
             // The same layers; it writes in blocks, which its token for a blank tells.
@@ -503,16 +519,16 @@ const Mapper = struct {
         for (0..layers) |i| {
             const layer: u32 = @intCast(i);
             const prefix = try m.space.print("{s}layers.{d}.", .{ m.prefix, i });
-            if (c.arch == .llama) {
+            if (c.arch.folded()) {
                 try m.paired(layer, "attn_q", prefix, "self_attn.q_proj.weight", try c.size("num_attention_heads"), try c.head());
                 try m.paired(layer, "attn_k", prefix, "self_attn.k_proj.weight", try c.valueHeads(), try c.head());
             } else try m.need(layer, prefix, &.{ .{ "attn_q", "self_attn.q_proj" }, .{ "attn_k", "self_attn.k_proj" } });
-            if (c.arch == .qwen3) try m.need(layer, prefix, &.{ .{ "attn_q_norm", "self_attn.q_norm" }, .{ "attn_k_norm", "self_attn.k_norm" } });
+            if (c.arch == .qwen3 or c.arch == .qwen3moe) try m.need(layer, prefix, &.{ .{ "attn_q_norm", "self_attn.q_norm" }, .{ "attn_k_norm", "self_attn.k_norm" } });
             try m.need(layer, prefix, &.{
                 .{ "attn_norm", "input_layernorm" }, .{ "attn_v", "self_attn.v_proj" }, .{ "attn_output", "self_attn.o_proj" },
-                .{ "ffn_norm", "post_attention_layernorm" }, .{ "ffn_gate", "mlp.gate_proj" }, .{ "ffn_up", "mlp.up_proj" },
-                .{ "ffn_down", "mlp.down_proj" },
+                .{ "ffn_norm", "post_attention_layernorm" },
             });
+            if (!try m.crowd(layer, prefix)) try m.need(layer, prefix, &.{ .{ "ffn_gate", "mlp.gate_proj" }, .{ "ffn_up", "mlp.up_proj" }, .{ "ffn_down", "mlp.down_proj" } });
         }
         if (c.arch != .llama or !c.ropeIs("llama3")) return;
         const rope = c.rope().?;
@@ -528,6 +544,56 @@ const Mapper = struct {
         if (!(given[2] > given[1])) return error.ModelConfigBad;
         for (values, 0..) |*v, k| v.* = stretch(given, base, @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(values.len)));
         _ = try m.push(.{ .name = "rope_freqs.weight", .dims = .{ values.len, 1, 1, 1 }, .n_dims = 1, .values = values });
+    }
+
+    /// The experts of a layer of the families that are made of them alone.
+    /// The names are those of transformers' modeling_{mixtral,qwen2_moe,
+    /// qwen3_moe,granitemoe}.py (Apache-2.0). False: a plain layer.
+    fn crowd(m: *Mapper, layer: u32, prefix: []const u8) Error!bool {
+        var name: [96]u8 = undefined;
+        if (m.find("{s}mlp.gate.weight", .{prefix}) != null) {
+            try m.need(layer, prefix, &.{.{ "ffn_gate_inp", "mlp.gate" }});
+            try m.experts(layer, prefix);
+            if (m.config.arch == .qwen2moe) try m.need(layer, prefix, &.{ .{ "ffn_gate_inp_shexp", "mlp.shared_expert_gate" }, .{ "ffn_gate_shexp", "mlp.shared_expert.gate_proj" }, .{ "ffn_up_shexp", "mlp.shared_expert.up_proj" }, .{ "ffn_down_shexp", "mlp.shared_expert.down_proj" } });
+            return true;
+        }
+        if (m.find("{s}block_sparse_moe.gate.weight", .{prefix}) != null) {
+            try m.need(layer, prefix, &.{.{ "ffn_gate_inp", "block_sparse_moe.gate" }});
+            const n = try m.config.size("num_local_experts");
+            if (n < 1 or n > 65536) return error.ModelConfigBad;
+            for ([_][2][]const u8{ .{ "ffn_gate_exps", "w1" }, .{ "ffn_up_exps", "w3" }, .{ "ffn_down_exps", "w2" } }) |kind| {
+                const parts = try m.space.take(convert.Piece, @intCast(n));
+                for (parts, 0..) |*p, e| {
+                    const t = m.find("{s}block_sparse_moe.experts.{d}.{s}.weight", .{ prefix, e, kind[1] }) orelse return m.missing("{s}block_sparse_moe.experts.{d}.{s}.weight", .{ prefix, e, kind[1] });
+                    p.* = m.whole(t, .{});
+                    if (m.files.tensors[t].n_dims != 2 or !std.mem.eql(u64, m.files.tensors[parts[0].tensor].dims(), m.files.tensors[t].dims())) {
+                        m.trouble = m.files.tensors[t].name;
+                        return error.ModelShapeWrong;
+                    }
+                }
+                const one_of = &m.files.tensors[parts[0].tensor];
+                _ = try m.push(.{ .name = std.fmt.bufPrint(&name, "blk.{d}.{s}.weight", .{ layer, kind[0] }) catch unreachable, .dims = .{ one_of.shape[1], one_of.shape[0], parts.len, 1 }, .n_dims = 3, .pieces = parts });
+            }
+            return true;
+        }
+        const both = m.find("{s}block_sparse_moe.input_linear.weight", .{prefix}) orelse return false;
+        // Granite: the gate and what it lets through are halves of one matrix.
+        try m.need(layer, prefix, &.{.{ "ffn_gate_inp", "block_sparse_moe.router.layer" }});
+        const t = &m.files.tensors[both];
+        if (t.n_dims != 3 or t.shape[1] % 2 != 0 or t.shape[0] == 0) {
+            m.trouble = t.name;
+            return error.ModelShapeWrong;
+        }
+        m.used[both] = true;
+        const each = t.shape[1] / 2;
+        for ([_][]const u8{ "ffn_gate_exps", "ffn_up_exps" }, 0..) |to, k| {
+            const parts = try m.space.take(convert.Piece, @intCast(t.shape[0]));
+            for (parts, 0..) |*p, e| p.* = .{ .tensor = both, .first = (2 * e + k) * each, .rows = each };
+            _ = try m.push(.{ .name = std.fmt.bufPrint(&name, "blk.{d}.{s}.weight", .{ layer, to }) catch unreachable, .dims = .{ t.shape[2], each, t.shape[0], 1 }, .n_dims = 3, .pieces = parts });
+        }
+        const down = try m.must(prefix, "block_sparse_moe.output_linear.weight");
+        _ = try m.one(std.fmt.bufPrint(&name, "blk.{d}.ffn_down_exps.weight", .{layer}) catch unreachable, down, .{}, false);
+        return true;
     }
 
     /// How much slower a pair turns in the "llama3" scaling: long waves by the
@@ -632,7 +698,7 @@ pub fn build(files: *const catalog.Catalog, config: *Config, drop_extra: bool, t
             width = try m.ngrams();
         },
         .lfm3 => try m.lfm(layers),
-        .llama, .qwen2, .qwen3 => try m.plain(layers),
+        .llama, .qwen2, .qwen3, .qwen2moe, .qwen3moe, .granitemoe => try m.plain(layers),
     }
     var skipped: u32 = 0;
     for (files.tensors, m.used) |*t, used| if (!used) {
@@ -669,6 +735,15 @@ test "model_map: which models" {
     try std.testing.expect(leftOut(.qwen35, "model.visual.blocks.0.attn.qkv.weight") and !leftOut(.qwen35, "model.layers.0.mlp.up_proj.weight"));
     var llama = try Config.read("{\"architectures\": [\"MistralForCausalLM\"], \"hidden_size\": 64, \"num_attention_heads\": 4, \"head_dim\": null}", &trouble);
     try std.testing.expect(llama.arch == .llama and try llama.head() == 16 and try llama.valueHeads() == 4);
+}
+test "model_map: families made of experts" {
+    var trouble: []const u8 = "";
+    for ([_][]const u8{ "MixtralForCausalLM", "Qwen2MoeForCausalLM", "Qwen3MoeForCausalLM", "GraniteMoeForCausalLM" }, [_]Arch{ .llama, .qwen2moe, .qwen3moe, .granitemoe }) |label, arch| {
+        var b: [100]u8 = undefined;
+        const c = try Config.read(try std.fmt.bufPrint(&b, "{{\"architectures\": [\"{s}\"]}}", .{label}), &trouble);
+        try std.testing.expect(c.arch == arch and arch.plain());
+    }
+    try std.testing.expect(Arch.granitemoe.folded() and !Arch.qwen3moe.folded());
 }
 test "model_map: llama3 rotation" {
     const given = [4]f64{ 32, 1, 4, 8192 };

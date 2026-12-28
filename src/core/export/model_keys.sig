@@ -166,8 +166,13 @@ pub fn writeModel(b: *gguf.Builder, c: *map.Config, m: *const map.Map, files: *c
             try k.put("rope.dimension_count", @intFromFloat(turning));
         },
         .llama, .qwen2, .qwen3 => {},
+        .qwen2moe, .qwen3moe => {
+            try k.need("expert_feed_forward_length", "moe_intermediate_size");
+            try k.take("expert_shared_feed_forward_length", &.{"shared_expert_intermediate_size"});
+        },
+        .granitemoe => for ([_][2][]const u8{ .{ "embedding_scale", "embedding_multiplier" }, .{ "residual_scale", "residual_multiplier" }, .{ "attention.scale", "attention_multiplier" }, .{ "logit_scale", "logits_scaling" } }) |x| if (c.get(x[1])) |v| try k.float(x[0], v),
     }
-    if (c.arch == .llama) {
+    if (c.arch.folded()) {
         try k.need("vocab_size", "vocab_size");
         try k.put("rope.dimension_count", try c.head());
     }
@@ -437,7 +442,7 @@ pub fn writeTokenizer(b: *gguf.Builder, c: *map.Config, first: ?[]const u8, fold
         .lfm3 => "lfm2",
         .qwen35 => "qwen35",
         .qwen4exp => if (ignore_merges) "qwen4" else "qwen35",
-        .llama, .qwen2, .qwen3 => if (scored) "default" else try ruleOf(file, space) orelse {
+        .llama, .qwen2, .qwen3, .qwen2moe, .qwen3moe, .granitemoe => if (scored) "default" else try ruleOf(file, space) orelse {
             trouble.* = "pre_tokenizer";
             return error.TokenizerUnsupported;
         },
