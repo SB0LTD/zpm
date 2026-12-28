@@ -1456,7 +1456,7 @@ pub const Form = struct {
             pub fn next(k: *@This()) patterns.Error!?[]const u8 {
                 if (k.names.len == 0) return null;
                 defer k.names = k.names[1..];
-                return k.names[0].key.text(&k.form.room) catch error.TooLarge;
+                return k.names[0].key.text(&k.form.room) catch return error.TooLarge;
             }
         } = .{ .form = f, .names = names.all[0..names.n] };
         m.addNone(&known) catch |err| return f.tell(err);
@@ -1587,7 +1587,7 @@ pub const Form = struct {
                 while (w.left.len > 0) {
                     const x = w.left[0];
                     w.left = w.left[1..];
-                    if (x.isString()) return x.text(&w.form.room) catch error.TooLarge;
+                    if (x.isString()) return x.text(&w.form.room) catch return error.TooLarge;
                 }
                 return null;
             }
