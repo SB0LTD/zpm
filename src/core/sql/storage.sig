@@ -139,8 +139,9 @@ pub fn Storage(comptime config: types.Config) type {
         /// Opportunistic reclamation bound after a transaction publishes.
         pub const reclaim_budget: usize = 64;
         pub const compact_enabled = config.compact_integral_scans and config.external_storage;
-        /// One bit per column of a row's scan_nonnull flags: a u64 up to 64
-        /// columns, wider (whole 64-bit words) for wider schemas.
+        /// One bit per column of a row: a u64 up to 64 columns, wider (whole
+        /// 64-bit words) for wider schemas. Sets of columns; the projection
+        /// itself keeps its non-NULL bits by column (nonnullPlane).
         pub const ColumnMask = if (config.columns <= 64) u64 else @Int(.unsigned, 64 * ((config.columns + 63) / 64));
         /// A stored column's number where definitions keep one (constraint
         /// and index keys, INCLUDE columns, a partition key, ALTER TABLE
@@ -250,6 +251,13 @@ pub fn Storage(comptime config: types.Config) type {
             const rounded=@addWithOverflow(rows,63);if(rounded[1]!=0) return error.InvalidParameterValue;
             const words=@mulWithOverflow(rounded[0]/64,columns*4);if(words[1]!=0) return error.InvalidParameterValue;
             return words[0];
+        }
+
+        /// Words of the non-NULL planes of `rows` slots: one bit per slot for
+        /// each of `columns` columns (nonnullPlane).
+        pub fn nonnullWordsFor(rows: usize, columns: usize) Error!usize {
+            const rounded = math.add(usize, rows, 63) catch return error.InvalidParameterValue;
+            return math.mul(usize, rounded / 64, columns) catch error.InvalidParameterValue;
         }
 
         comptime {
@@ -566,7 +574,8 @@ pub fn Storage(comptime config: types.Config) type {
             key_index: []u32,
             hash_load: HashLoad = .half,
             scan_values: []i64 = &.{},
-            scan_nonnull: []ColumnMask = &.{},
+            /// nonnullWordsFor words (nonnullPlane).
+            scan_nonnull: []u64 = &.{},
             scan_live: []u8 = &.{},
             scan_presence: []u64 = &.{},
             scan_zones: []i64 = &.{},
@@ -591,7 +600,8 @@ pub fn Storage(comptime config: types.Config) type {
                     const columns: usize = if (comptime integral_enabled) (if (self.typed_rows) self.scan_columns else config.columns) else config.columns;
                     const scan_cells = @mulWithOverflow(self.rows.len, columns);
                     if (scan_cells[1] != 0 or self.scan_values.len < scan_cells[0] or
-                        self.scan_nonnull.len < self.rows.len or self.scan_live.len < self.rows.len) return false;
+                        self.scan_nonnull.len < (nonnullWordsFor(self.rows.len, columns) catch return false) or
+                        self.scan_live.len < self.rows.len) return false;
                     if (comptime presence_enabled) if (self.scan_presence.len < (presenceWordsFor(self.rows.len, columns) catch return false)) return false;
                     if (comptime zones_enabled) if (self.scan_zones.len < (scan_zones.words(self.rows.len, columns) orelse return false)) return false;
                 }
@@ -1400,7 +1410,8 @@ pub fn Storage(comptime config: types.Config) type {
             /// reader reconstructs the declared Cell tag before evaluation.
             scan_high: usize = 0,
             scan_values: []i64 = &.{},
-            scan_nonnull: []ColumnMask = &.{},
+            /// Non-NULL bits, one plane per column (nonnullPlane).
+            scan_nonnull: []u64 = &.{},
             scan_live: []u8 = &.{},
             scan_presence: []u64 = &.{},
             /// Value hull per zone and column (scan_zones.sig).
@@ -3733,8 +3744,10 @@ pub fn Storage(comptime config: types.Config) type {
                     codec.dict = .failed;
                 };
                 @memcpy(destination.scan_live[0..source.scan_high], source.scan_live[0..source.scan_high]);
-                @memcpy(destination.scan_nonnull[0..source.scan_high], source.scan_nonnull[0..source.scan_high]);
                 const lanes = @min(destination.scan_columns, source.scan_columns);
+                const words = (source.scan_high + 63) / 64;
+                for (lanes..destination.scan_columns) |column| @memset(destination.scan_nonnull[column * planeWords(destination) ..][0..words], 0);
+                for (0..lanes) |column| @memcpy(destination.scan_nonnull[column * planeWords(destination) ..][0..words], nonnullPlane(source, column)[0..words]);
                 for (0..lanes) |column| @memcpy(destination.scan_values[column * destination.rows.len..][0..source.scan_high], source.scan_values[column * source.rows.len..][0..source.scan_high]);
                 if(comptime presence_enabled) {
                     const blocks=(source.scan_high+63)/64;
@@ -3794,7 +3807,10 @@ pub fn Storage(comptime config: types.Config) type {
             if (comptime zones_enabled) scan_zones.clear(table.scan_zones, table.rows.len, table.scan_columns,
                 scan_zones.zoneCount(table.scan_high), scan_zones.zoneCount(high));
             @memset(table.scan_live[table.scan_high..high], 0);
-            @memset(table.scan_nonnull[table.scan_high..high], 0);
+            // Bits past scan_high in its last word are clear already.
+            const first_word = (table.scan_high + 63) / 64;
+            const end_word = (high + 63) / 64;
+            for (0..table.scan_columns) |column| @memset(table.scan_nonnull[column * planeWords(table) ..][first_word..end_word], 0);
             for (0..scanLanes(table)) |column| {
                 const width = slotWidth(table, column);
                 @memset(columnBytes(table, column)[table.scan_high * width .. high * width], 0);
@@ -3809,7 +3825,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// v as the unsigned offset v - base in `width` bytes at byte
         /// s * width (width 1, 2 or 4), or v itself as a raw i64 (width 8,
         /// base 0). NULL and non-integral cells store offset 0; readers test
-        /// scan_nonnull exactly as before. The narrow form never needs more
+        /// the column's non-NULL plane (nonnullPlane). The narrow form never needs more
         /// than the region, so the capacity ledger is unchanged.
         ///
         /// Only publication (scanPublish, rebuilds, compaction and copies)
@@ -4055,6 +4071,51 @@ pub fn Storage(comptime config: types.Config) type {
                 .width = codec.width, .base = codec.base };
         }
 
+        /// Words of one column's non-NULL plane.
+        inline fn planeWords(table: *const Table) usize {
+            return (table.rows.len + 63) / 64;
+        }
+
+        /// The non-NULL bits of `column`: bit slot % 64 of word slot / 64.
+        /// A scan reads one word per 64 slots of each nullable column it
+        /// tests and nothing for a column known to hold no NULL. Publication
+        /// changes one slot's bit with one store of its word, so the other
+        /// 63 slots read the same before and after.
+        pub inline fn nonnullPlane(table: *const Table, column: usize) [*]const u64 {
+            return table.scan_nonnull.ptr + column * planeWords(table);
+        }
+
+        /// A column's non-NULL plane, or null for a column no row of which
+        /// needs the test.
+        pub const NullPlane = ?[*]const u64;
+
+        /// Whether the value at `slot` is present: always without a plane.
+        pub inline fn present(plane: NullPlane, slot: usize) bool {
+            const words = plane orelse return true;
+            return ((words[slot / 64] >> @intCast(slot % 64)) & 1) != 0;
+        }
+
+        pub inline fn nonnullAt(table: *const Table, column: usize, slot: usize) bool {
+            return present(nonnullPlane(table, column), slot);
+        }
+
+        /// Bit i: slot start + i holds a value of `column`, for the slots
+        /// [start, start + count), count at most 64.
+        pub inline fn nonnullBlock(table: *const Table, column: usize, start: usize, count: usize) u64 {
+            const words = nonnullPlane(table, column);
+            const shift = start % 64;
+            var bits = words[start / 64] >> @intCast(shift);
+            if (shift != 0 and count > 64 - shift) bits |= words[start / 64 + 1] << @intCast(64 - shift);
+            return if (count >= 64) bits else bits & ((@as(u64, 1) << @intCast(count)) - 1);
+        }
+
+        fn setNonnull(table: *Table, column: usize, slot: usize, value: bool) void {
+            exclusive.require();
+            const word = &table.scan_nonnull[column * planeWords(table) + slot / 64];
+            const bit = @as(u64, 1) << @intCast(slot % 64);
+            word.* = if (value) word.* | bit else word.* & ~bit;
+        }
+
         /// The committed projection's value of `column` at `slot`.
         pub inline fn scanValue(table: *const Table, column: usize, slot: usize) i64 {
             return scanColumn(table, column).get(slot);
@@ -4094,6 +4155,7 @@ pub fn Storage(comptime config: types.Config) type {
         fn moveScanSlot(table: *Table, from: usize, to: usize) void {
             exclusive.require();
             for (0..scanLanes(table)) |column| {
+                setNonnull(table, column, to, nonnullAt(table, column, from));
                 if (table.scan_codec[column].dict == .active) {
                     const codes: [*]u16 = @ptrCast(@alignCast(columnBytes(table, column)));
                     codes[to] = codes[from];
@@ -4106,7 +4168,10 @@ pub fn Storage(comptime config: types.Config) type {
 
         fn clearScanSlot(table: *Table, slot: usize) void {
             exclusive.require();
-            for (0..scanLanes(table)) |column| scanStoreNull(table, column, slot);
+            for (0..scanLanes(table)) |column| {
+                setNonnull(table, column, slot, false);
+                scanStoreNull(table, column, slot);
+            }
         }
 
         /// Publication: record `value` for `slot` of `column`, re-encoding the
@@ -4214,7 +4279,7 @@ pub fn Storage(comptime config: types.Config) type {
                     for(0..table.column_count) |column| {
                         const ty=table.columns[column].data_type;
                         if(ty!=.integer and ty!=.integer32 and ty!=.smallint and ty!=.oid and ty!=.date) continue;
-                        if(table.scan_nonnull[slot]&(columnBit(column))!=0) {
+                        if(nonnullAt(table,column,slot)) {
                             const value=scanValue(table,column,slot);
                             presenceAdd(table,slot,column,value);
                             if (comptime zones_enabled) scan_zones.add(table.scan_zones, table.rows.len, column, slot, value);
@@ -4235,9 +4300,8 @@ pub fn Storage(comptime config: types.Config) type {
                 const slot = entry.rowSlot();
                 scanEnsure(table, @as(usize, slot) + 1);
                 table.scan_live[slot] = @intFromBool(live);
-                var mask: ColumnMask = 0;
                 for (versionValues(table, version, &row_scratch), 0..) |*cell, column| {
-                    if (cell.* != .null_value) mask |= columnBit(column);
+                    setNonnull(table, column, slot, cell.* != .null_value);
                     switch (cell.*) {
                         .integer => scanStore(table, column, slot, cell.integer),
                         .date => scanStore(table, column, slot, cell.date),
@@ -4250,7 +4314,6 @@ pub fn Storage(comptime config: types.Config) type {
                         if (comptime zones_enabled) scan_zones.add(table.scan_zones, table.rows.len, column, slot, value);
                     };
                 }
-                table.scan_nonnull[slot] = mask;
             }
         }
 
@@ -4540,7 +4603,7 @@ pub fn Storage(comptime config: types.Config) type {
             return layout.total;
         }
 
-        const TypedLayout = struct { rows: usize, values: usize, presence: usize, zones: usize, rollups: usize = 0, total: usize };
+        const TypedLayout = struct { rows: usize, values: usize, presence: usize, zones: usize, nonnull: usize = 0, rollups: usize = 0, total: usize };
 
         fn typedLayout(table: *const Table, columns: []const V.Column) ?TypedLayout {
             return typedLayoutSized(table, table.rows.len, table.versions.len, columns);
@@ -4555,7 +4618,8 @@ pub fn Storage(comptime config: types.Config) type {
                 layout.values = math.mul(usize, slots, columns.len) catch return null;
                 if (comptime presence_enabled) layout.presence = presenceWordsFor(slots, columns.len) catch return null;
                 if (comptime zones_enabled) layout.zones = scan_zones.words(slots, columns.len) orelse return null;
-                layout.total = math.add(usize, rows, layout.values + layout.presence + layout.zones) catch return null;
+                layout.nonnull = nonnullWordsFor(slots, columns.len) catch return null;
+                layout.total = math.add(usize, rows, layout.values + layout.presence + layout.zones + layout.nonnull) catch return null;
             };
             // Banked rollups take their own block (lazy_rollups).
             layout.rollups = if (comptime dynamic_banks) 0 else rollupMemoryWords(columns) orelse return null;
@@ -4574,14 +4638,22 @@ pub fn Storage(comptime config: types.Config) type {
                 table.rollup_words = memory[layout.total - layout.rollups .. layout.total];
             }
             if (comptime compact_enabled) if (table.scan_wanted) {
-                var at = layout.rows;
-                table.scan_values = @ptrCast(memory[at..][0..layout.values]);
-                at += layout.values;
-                table.scan_presence = memory[at..][0..layout.presence];
-                at += layout.presence;
-                table.scan_zones = @ptrCast(memory[at..][0..layout.zones]);
+                carveScan(table, memory, layout);
                 table.scan_high = 0;
             };
+        }
+
+        /// The scan arrays of a typed block, after its rows.
+        fn carveScan(table: *Table, memory: []u64, layout: TypedLayout) void {
+            exclusive.require();
+            var at = layout.rows;
+            table.scan_values = @ptrCast(memory[at..][0..layout.values]);
+            at += layout.values;
+            table.scan_presence = memory[at..][0..layout.presence];
+            at += layout.presence;
+            table.scan_zones = @ptrCast(memory[at..][0..layout.zones]);
+            at += layout.zones;
+            table.scan_nonnull = memory[at..][0..layout.nonnull];
         }
 
         fn acquireTypedRows(table: *const Table, columns: []const V.Column) Error![]u64 {
@@ -4820,7 +4892,7 @@ pub fn Storage(comptime config: types.Config) type {
         fn typedBlock(table: *const Table) []u64 {
             var words = table.integral_rows.len;
             if (comptime compact_enabled) if (table.scan_wanted) {
-                words += table.scan_values.len + table.scan_presence.len + table.scan_zones.len;
+                words += table.scan_values.len + table.scan_presence.len + table.scan_zones.len + table.scan_nonnull.len;
             };
             if (comptime !lazy_rollups) words += table.rollup_words.len;
             return table.integral_rows.ptr[0..words];
@@ -4846,6 +4918,7 @@ pub fn Storage(comptime config: types.Config) type {
             table.scan_values = &.{};
             table.scan_presence = &.{};
             table.scan_zones = &.{};
+            table.scan_nonnull = &.{};
             if (comptime lazy_rollups) releaseRollups(table) else {
                 @memset(table.rollups[0..], .{});
                 table.rollup_words = &.{};
@@ -4877,8 +4950,15 @@ pub fn Storage(comptime config: types.Config) type {
             mixed_version_rows: bool = false,
             typed_rows: bool = false,
             omit_compact_scan: bool = false,
+            /// Blocks of at least this many words may come from the slot's
+            /// row arenas instead of the bank arena (0: never). Index runs
+            /// that large are taken there first, so a plan need not hold
+            /// room for indexes no table has; a table's bank only when the
+            /// arena has no room for it.
+            page_words: usize = 0,
 
             pub fn valid(self: BankPolicy) bool {
+                if (self.page_words != 0 and !integral_enabled) return false;
                 if (self.rows == 0 or self.versions <= self.rows or self.versions > 0x7fffffff or
                     self.max_rows < self.rows or self.max_rows > 0x3fffffff) return false;
                 if (!integral_enabled and (self.integral_row_words != 0 or self.typed_rows or self.mixed_version_rows)) return false;
@@ -4994,6 +5074,47 @@ pub fn Storage(comptime config: types.Config) type {
             }
         };
 
+        /// `words` words from the slot's row arenas, for a block of at least
+        /// BankPolicy.page_words; null when the policy or the arenas have
+        /// none to give.
+        fn acquirePages(table: *const Table, pool: *const BankPool, words: usize) ?[]u64 {
+            if (comptime !integral_enabled) return null;
+            const least = pool.policy.page_words;
+            if (least == 0 or words < least) return null;
+            const arenas = table.row_arenas orelse return null;
+            const memory = arenas.acquire(arenas.context, words) orelse return null;
+            if (memory.len < words) {
+                arenas.release(arenas.context, memory);
+                return null;
+            }
+            // Whole: it is returned as it came.
+            return memory;
+        }
+
+        /// A table's bank block: the arena its plan sized, else pages.
+        fn acquireBankBlock(table: *const Table, pool: *BankPool, words: usize) ?[]u64 {
+            return pool.arena.acquire(words) orelse acquirePages(table, pool, words);
+        }
+
+        /// A table's index runs: large ones from pages, so memory is taken
+        /// for the indexes a table has and not planned for those it could.
+        fn acquireRunBlock(table: *const Table, pool: *BankPool, words: usize) ?[]u64 {
+            return acquirePages(table, pool, words) orelse pool.arena.acquire(words);
+        }
+
+        /// A bank or run block with the memory it came from.
+        fn ownedBlock(table: *const Table, pool: *const BankPool, block: []u64) Retired {
+            var entry: Retired = .{ .block = block };
+            if (comptime integral_enabled) if (block.len != 0 and !pool.arena.owns(block)) {
+                entry.arenas = table.row_arenas;
+            };
+            return entry;
+        }
+
+        fn releaseBankBlock(table: *const Table, pool: *BankPool, block: []u64) void {
+            pool.releaseMoved(ownedBlock(table, pool, block));
+        }
+
         /// Element counts of one table's bank block.
         pub const BankCounts = struct {
             rows: usize,
@@ -5004,6 +5125,7 @@ pub fn Storage(comptime config: types.Config) type {
             key_index: usize,
             scan_values: usize,
             scan_rows: usize,
+            nonnull: usize,
             presence: usize,
             zones: usize,
             rollups: usize,
@@ -5024,6 +5146,7 @@ pub fn Storage(comptime config: types.Config) type {
                 .key_index = try policy.hash_load.slotsFor(versions),
                 .scan_values = math.mul(usize, lane_rows, config.columns) catch return error.InvalidParameterValue,
                 .scan_rows = scan_rows,
+                .nonnull = try nonnullWordsFor(lane_rows, config.columns),
                 .presence = if (presence_enabled) try presenceWords(lane_rows) else 0,
                 .zones = if (zones_enabled) try zoneWords(lane_rows) else 0,
                 .rollups = if (lazy_rollups or policy.typed_rows) 0 else rollupBackingWords() orelse return error.InvalidParameterValue,
@@ -5047,7 +5170,7 @@ pub fn Storage(comptime config: types.Config) type {
                 try partWords(u32, counts.row_index),
                 try partWords(u32, counts.key_index),
                 try partWords(i64, counts.scan_values),
-                try partWords(ColumnMask, counts.scan_rows),
+                try partWords(u64, counts.nonnull),
                 try partWords(u8, counts.scan_rows),
                 try partWords(u64, counts.presence),
                 try partWords(i64, counts.zones),
@@ -5066,10 +5189,14 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         /// Words a table of `rows` row slots, `versions` versions and `runs`
-        /// indexes takes from the bank arena (sizing for embedders).
+        /// indexes takes from the bank arena at most (sizing for
+        /// embedders): with BankPolicy.page_words, index runs past that
+        /// size take pages of their own.
         pub fn tableBankWords(policy: *const BankPolicy, rows: usize, versions: usize, runs: usize) Error!usize {
             const counts = try bankCounts(policy, rows, versions);
-            return math.add(usize, try bankWords(&counts), try runWords(&counts, runs)) catch error.InvalidParameterValue;
+            var run_words = try runWords(&counts, runs);
+            if (policy.page_words != 0) run_words = @min(run_words, policy.page_words);
+            return math.add(usize, try bankWords(&counts), run_words) catch error.InvalidParameterValue;
         }
 
         /// Attaches a slot to its database's bank pool with no storage; the
@@ -5119,7 +5246,6 @@ pub fn Storage(comptime config: types.Config) type {
             if (comptime split_versions) table.version_rows = &.{};
             table.row_index = &.{};
             table.key_index = &.{};
-            table.scan_nonnull = &.{};
             table.scan_live = &.{};
             table.index_slots = &.{};
             table.index_stride = 0;
@@ -5129,6 +5255,7 @@ pub fn Storage(comptime config: types.Config) type {
                 table.scan_values = &.{};
                 table.scan_presence = &.{};
                 table.scan_zones = &.{};
+                table.scan_nonnull = &.{};
                 @memset(table.rollups[0..], .{});
                 table.rollup_words = &.{};
             }
@@ -5150,7 +5277,7 @@ pub fn Storage(comptime config: types.Config) type {
             table.row_index = takeAligned(u32, &bytes, counts.row_index);
             table.key_index = takeAligned(u32, &bytes, counts.key_index);
             const values = takeAligned(i64, &bytes, counts.scan_values);
-            table.scan_nonnull = takeAligned(ColumnMask, &bytes, counts.scan_rows);
+            const nonnull = takeAligned(u64, &bytes, counts.nonnull);
             table.scan_live = takeAligned(u8, &bytes, counts.scan_rows);
             const presence = takeAligned(u64, &bytes, counts.presence);
             const zones = takeAligned(i64, &bytes, counts.zones);
@@ -5160,6 +5287,7 @@ pub fn Storage(comptime config: types.Config) type {
                 if (comptime integral_enabled) table.integral_rows = integral;
                 table.scan_values = values;
                 table.scan_presence = presence;
+                table.scan_nonnull = nonnull;
                 table.scan_zones = zones;
                 if (comptime !lazy_rollups) table.rollup_words = rollups;
             }
@@ -5191,9 +5319,9 @@ pub fn Storage(comptime config: types.Config) type {
             const wanted = if (plan.versions != 0) plan.versions else if (plan.rows != 0) policy.versionsFor(rows) else policy.versions;
             if (plan.runs > bound_indexes) return error.IndexCapacity;
             const counts = try bankCounts(policy, rows, @max(wanted, rows + 1));
-            const block = pool.arena.acquire(try bankWords(&counts)) orelse return error.VersionCapacity;
-            errdefer pool.arena.release(block);
-            const runs = pool.arena.acquire(try runWords(&counts, plan.runs)) orelse return error.VersionCapacity;
+            const block = acquireBankBlock(table, pool, try bankWords(&counts)) orelse return error.VersionCapacity;
+            errdefer releaseBankBlock(table, pool, block);
+            const runs = acquireRunBlock(table, pool, try runWords(&counts, plan.runs)) orelse return error.VersionCapacity;
             installBank(table, block, &counts);
             installRuns(table, runs, &counts, plan.runs);
             table.row_high = 0;
@@ -5209,8 +5337,8 @@ pub fn Storage(comptime config: types.Config) type {
             exclusive.require();
             if (comptime !dynamic_banks) return;
             if (table.bank_pool) |pool| {
-                pool.arena.release(table.bank_block);
-                pool.arena.release(table.run_block);
+                releaseBankBlock(table, pool, table.bank_block);
+                releaseBankBlock(table, pool, table.run_block);
             }
             clearBank(table);
         }
@@ -5232,12 +5360,12 @@ pub fn Storage(comptime config: types.Config) type {
             if (count > bound_indexes) return error.IndexCapacity;
             const pool = table.bank_pool orelse return error.IndexCapacity;
             const counts = try bankCounts(&pool.policy, table.rows.len, table.versions.len);
-            const block = pool.arena.acquire(try runWords(&counts, count)) orelse return error.VersionCapacity;
+            const block = acquireRunBlock(table, pool, try runWords(&counts, count)) orelse return error.VersionCapacity;
             const old = table.run_block;
             const previous = table.index_slots;
             installRuns(table, block, &counts, count);
             @memcpy(table.index_slots[0..previous.len], previous);
-            pool.arena.release(old);
+            releaseBankBlock(table, pool, old);
         }
 
         /// Row slots a table can reach (replay validation): a banked
@@ -5258,28 +5386,28 @@ pub fn Storage(comptime config: types.Config) type {
         /// The blocks of a grown table, or null when memory is short.
         fn acquireGrowth(table: *const Table, pool: *BankPool, rows: usize, versions: usize, runs: usize) Error!?Growth {
             const counts = try bankCounts(&pool.policy, rows, versions);
-            const bank = pool.arena.acquire(try bankWords(&counts)) orelse return null;
-            const run_block = pool.arena.acquire(try runWords(&counts, runs)) orelse {
-                pool.arena.release(bank);
+            const bank = acquireBankBlock(table, pool, try bankWords(&counts)) orelse return null;
+            const run_block = acquireRunBlock(table, pool, try runWords(&counts, runs)) orelse {
+                releaseBankBlock(table, pool, bank);
                 return null;
             };
             var growth: Growth = .{ .bank = bank, .runs = run_block, .typed = &.{}, .counts = counts, .layout = if (integral_enabled) null else {} };
             if (comptime integral_enabled) if (table.typed_rows and table.integral_row_words != 0) {
                 const layout = typedLayoutSized(table, rows, versions, table.columns[0..table.column_count]) orelse {
-                    pool.arena.release(run_block);
-                    pool.arena.release(bank);
+                    releaseBankBlock(table, pool, run_block);
+                    releaseBankBlock(table, pool, bank);
                     return error.VersionCapacity;
                 };
                 const arenas = table.row_arenas orelse {
-                    pool.arena.release(run_block);
-                    pool.arena.release(bank);
+                    releaseBankBlock(table, pool, run_block);
+                    releaseBankBlock(table, pool, bank);
                     return null;
                 };
                 const memory = arenas.acquire(arenas.context, layout.total);
                 if (memory == null or memory.?.len < layout.total) {
                     if (memory) |block| arenas.release(arenas.context, block);
-                    pool.arena.release(run_block);
-                    pool.arena.release(bank);
+                    releaseBankBlock(table, pool, run_block);
+                    releaseBankBlock(table, pool, bank);
                     return null;
                 }
                 growth.typed = memory.?[0..layout.total];
@@ -5388,14 +5516,7 @@ pub fn Storage(comptime config: types.Config) type {
                 const memory = growth.typed;
                 table.integral_rows = memory[0..layout.rows];
                 if (comptime !lazy_rollups) table.rollup_words = memory[layout.total - layout.rollups .. layout.total];
-                if (comptime compact_enabled) if (table.scan_wanted) {
-                    var at = layout.rows;
-                    table.scan_values = @ptrCast(memory[at..][0..layout.values]);
-                    at += layout.values;
-                    table.scan_presence = memory[at..][0..layout.presence];
-                    at += layout.presence;
-                    table.scan_zones = @ptrCast(memory[at..][0..layout.zones]);
-                };
+                if (comptime compact_enabled) if (table.scan_wanted) carveScan(table, memory, layout);
             };
             const versions = table.version_high;
             @memcpy(table.rows[0..table.row_high], old_rows[0..table.row_high]);
@@ -5410,7 +5531,8 @@ pub fn Storage(comptime config: types.Config) type {
                 const high = table.scan_high;
                 const rows = table.rows.len;
                 @memcpy(table.scan_live[0..high], old_live[0..high]);
-                @memcpy(table.scan_nonnull[0..high], old_nonnull[0..high]);
+                const words = (high + 63) / 64;
+                for (0..table.scan_columns) |column| @memcpy(table.scan_nonnull[column * planeWords(table) ..][0..words], old_nonnull[column * ((old_rows.len + 63) / 64) ..][0..words]);
                 // Narrow codecs keep a column's bytes in the first `high`
                 // lanes of its region, as copyTable relies on.
                 for (0..table.scan_columns) |column| @memcpy(table.scan_values[column * rows ..][0..high], old_values[column * old_rows.len ..][0..high]);
@@ -5432,8 +5554,8 @@ pub fn Storage(comptime config: types.Config) type {
             @memset(table.key_index, 0);
             rebuildIndexes(table);
             const moved = [_]Retired{
-                .{ .block = old_bank },
-                .{ .block = old_runs },
+                ownedBlock(table, pool, old_bank),
+                ownedBlock(table, pool, old_runs),
                 .{ .block = old_typed, .arenas = if (comptime integral_enabled) table.row_arenas else {} },
             };
             for (moved) |entry| if (deferred) pool.retire(entry) else pool.releaseMoved(entry);
@@ -6135,9 +6257,12 @@ pub fn Storage(comptime config: types.Config) type {
             const per = rollupWordsFor(groups, width) orelse return false;
             const words = math.mul(usize, keys, per) catch return false;
             // Rows come first: synopses never take the last eighth of the
-            // arena.
+            // arena (at most page_words of it when large blocks may take
+            // pages of their own).
             const capacity = pool.arena.capacity();
-            if (words > capacity or pool.arena.used + words > capacity - capacity / 8) return false;
+            const least = pool.policy.page_words;
+            const kept = if (least == 0) capacity / 8 else @min(capacity / 8, least);
+            if (words > capacity or pool.arena.used + words > capacity - kept) return false;
             const block = pool.arena.acquire(words) orelse return false;
             var at: usize = 0;
             for (table.rollups[0..]) |*rollup| {
@@ -6654,7 +6779,6 @@ pub fn Storage(comptime config: types.Config) type {
                 if (maintain_projection) {
                     if (read == write and read >= table.scan_high) {
                         table.scan_live[write] = 0;
-                        table.scan_nonnull[write] = 0;
                         clearScanSlot(table, write);
                     }
                 }
@@ -6663,12 +6787,10 @@ pub fn Storage(comptime config: types.Config) type {
                     if (maintain_projection) {
                         if (read < table.scan_high) {
                             table.scan_live[write] = table.scan_live[read];
-                            table.scan_nonnull[write] = table.scan_nonnull[read];
                             moveScanSlot(table, read, write);
                         } else {
                             // An unpublished appended row has no committed data.
                             table.scan_live[write] = 0;
-                            table.scan_nonnull[write] = 0;
                             clearScanSlot(table, write);
                         }
                     }
@@ -6685,6 +6807,10 @@ pub fn Storage(comptime config: types.Config) type {
             clearSlotsAbove(table);
             if (maintain_projection) {
                 table.scan_high = write;
+                // Slots appended later find their non-NULL bits clear.
+                if (write % 64 != 0) for (0..table.scan_columns) |column| {
+                    table.scan_nonnull[column * planeWords(table) + write / 64] &= (@as(u64, 1) << @intCast(write % 64)) - 1;
+                };
                 rebuildPresence(table);
             }
             @memset(table.row_index[0..], 0);
