@@ -11,6 +11,9 @@
 //! of 8 bits a weight as other programs store them, and Z-Image's names in
 //! large files without numbers.
 //!
+//! `adapters` wants what tools/adapters_ref.py made: a matrix with a change of
+//! each kind that LoRA files hold, merged by LyCORIS and PEFT.
+//!
 //! Two parts want another model folder and are not among `all`:
 //!   image_check BIREFNET_FOLDER REFERENCE_FOLDER cutout
 //!   image_check CLIPSEG_FOLDER REFERENCE_FOLDER mask
@@ -61,6 +64,7 @@ pub const Part = enum {
     cutout,
     mask,
     builds,
+    adapters,
     sdxl_walk,
     sdxl_text,
     sdxl_unet,
@@ -145,7 +149,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer pool.stop();
     for (parts[0..part_count]) |part| {
         if (part == .all) {
-            for (std.enums.values(Part)) |p| if (p != .all and p != .speed and p != .cutout and p != .mask and p != .builds and !p.ofSdxl()) try check(p, on_card, folders[0], folders[1]);
+            for (std.enums.values(Part)) |p| if (p != .all and p != .speed and p != .cutout and p != .mask and p != .builds and p != .adapters and !p.ofSdxl()) try check(p, on_card, folders[0], folders[1]);
         } else try check(part, on_card, folders[0], folders[1]);
     }
     for (parts[0..part_count]) |part| if (part != .speed and part != .tokens and compared == 0) {
@@ -420,8 +424,53 @@ fn builds(on_card: bool, refs: []const u8) !void {
     }
 }
 
+/// Every kind of change a LoRA file can hold, against LyCORIS and PEFT: as it
+/// is worked into a matrix, and as it lies beside one.
+fn adapters(on_card: bool, refs: []const u8) !void {
+    const outputs = 96;
+    const inputs = 64;
+    const n = outputs * inputs;
+    const parts = gen.lora_part;
+    var opened = try gen.mapFile(io, try std.fmt.bufPrint(&path_buf, "{s}/adapters_small.safetensors", .{refs}));
+    defer opened.destroy(io);
+    const S = struct {
+        var base: [n]f32 = undefined;
+    };
+    if ((try reference(refs, "adapters_base", &S.base)).len != n) return error.WrongReference;
+    const memory = if (on_card) null else try System.take(64 << 20);
+    defer if (memory) |m| System.give(m);
+    if (on_card) try card.open();
+    defer if (on_card) card.close();
+    var d = if (on_card) try gen.device.Device.onCard(&pool, &card, 64 << 20) else gen.device.Device.onProcessor(&pool, memory.?);
+    defer d.close();
+    if (half) d.operand = .bf16;
+    for ([_][]const u8{ "lora", "lora_rows", "lora_columns", "loha", "loha_rows", "loha_columns", "lokr", "lokr_rows", "lokr_columns", "lokr_whole", "lokr_whole_rows", "lokr_whole_columns", "peft" }) |stem| {
+        const p = try parts.ofFile(opened.memory, stem, outputs, inputs);
+        for ([_]f32{ 1, 0.7 }, [_]u32{ 10, 7 }) |strength, tenths| {
+            // PEFT merges at full strength only.
+            if (tenths != 10 and std.mem.eql(u8, stem, "peft")) continue;
+            var name: gen.weights.Name = .{};
+            const which = try name.of("adapters_{s}_{d}", .{ stem, tenths });
+            const want = try reference(refs, which, b_buf[0..n]);
+            @memcpy(a_buf[0..n], &S.base);
+            p.into(&pool, strength, a_buf[0..n], inputs);
+            compare(which, a_buf[0..n], want, 1e-5);
+            const mark = d.used;
+            defer d.used = mark;
+            const at = try d.take(p.bytesOn(d.operand, outputs, inputs));
+            const added = [_]gen.nn.Added{(try p.lay(&pool, d.operand, outputs, inputs, strength, parts.On{ .d = &d, .at = at })).moved(at)};
+            const m: gen.nn.Matrix = .{ .from = .{ .bytes = std.mem.sliceAsBytes(&S.base), .kind = .f32, .values = n }, .outputs = outputs, .inputs = inputs, .added = &added };
+            const w = try m.unpack(&d);
+            const out = try d.take(n * 4);
+            try d.run(.convert, n, .{ .p = .{ w, out, 0, 0, 0, 0 }, .n = .{ gen.nn.number(d.operand), gen.nn.number(.f32), 0, 0, 0, 0, 0, 0, 0, 0 } });
+            try d.get(std.mem.sliceAsBytes(a_buf[0..n]), out);
+            compare(which, a_buf[0..n], want, if (on_card or half) 1e-2 else 1e-5);
+        }
+    }
+}
+
 fn check(part: Part, on_card: bool, models: []const u8, refs: []const u8) !void {
-    (if (part.ofSdxl()) sdxl.check(part, on_card, models, refs) else if (part == .walk) walk(refs) else if (part == .builds) builds(on_card, refs) else if (part == .cutout or part == .mask) looking(part, models, refs) else checkPart(part, on_card, models, refs)) catch |err| {
+    (if (part.ofSdxl()) sdxl.check(part, on_card, models, refs) else if (part == .walk) walk(refs) else if (part == .builds) builds(on_card, refs) else if (part == .adapters) adapters(on_card, refs) else if (part == .cutout or part == .mask) looking(part, models, refs) else checkPart(part, on_card, models, refs)) catch |err| {
         const file = if (part.ofSdxl()) gen.weights.file_name else switch (part) {
             .tokens, .text => "text_encoder.gguf",
             .decode, .encode => "vae.safetensors",

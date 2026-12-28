@@ -437,6 +437,24 @@ pub const Part = struct {
     }
 };
 
+/// The change of one matrix out of a whole file, by its name there.
+pub fn ofFile(bytes: []const u8, stem: []const u8, outputs: u64, inputs: u64) Error!Part {
+    const S = struct {
+        var storage: [1024]safetensors.TensorInfo = undefined;
+    };
+    const index = safetensors.Index.parse(bytes, &S.storage) catch return error.Damaged;
+    var p: Part = .{};
+    for (index.tensors) |*info| {
+        const at = split(info.name) orelse continue;
+        if (!std.mem.eql(u8, at.stem, stem)) continue;
+        const t = index.view(info.name) orelse return error.Damaged;
+        try p.take(at, info, t.data, outputs, inputs);
+    }
+    const none: Facts = .{};
+    if (!try p.finish(&none, outputs, inputs)) return error.NotForThis;
+    return p;
+}
+
 fn f(x: u32) f32 {
     return @floatFromInt(x);
 }
