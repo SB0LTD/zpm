@@ -344,7 +344,7 @@ pub fn zeroExtend(x: i64, bits: u32) i64 {
     return @bitCast((@as(u64, @bitCast(x)) << s) >> s);
 }
 
-pub const Flags = bitpack struct(u8) {
+pub const Flags = packed struct(u8) {
     /// Memory access that must stay as written.
     @"volatile": bool = false,
     /// After selection: operand b (and index c) is a memory operand: [b + (c << scale) + imm].
@@ -408,7 +408,7 @@ pub const Slot = struct {
 };
 
 /// Where a parameter, argument or result lives, as `u32`.
-pub const Loc = bitpack struct(u32) {
+pub const Loc = packed struct(u32) {
     n: u24,
     kind: enum(u8) { gp, sse, stack },
 
