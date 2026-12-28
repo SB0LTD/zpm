@@ -167,8 +167,32 @@ const ServeBackend = struct {
     end_token: ?u32,
     controller: DepthController = .{},
 
+    /// How many states may be saved.
+    room: usize = 0,
+
     pub fn reset(_: *ServeBackend) !void {
         try executor.reset();
+    }
+
+    /// Reading goes on at full speed from the edge of an index pool.
+    pub const mark_step = index_pool;
+    const Saved = struct { bytes: []align(4096) u8 = &.{}, place: @TypeOf(executor).Place = .{} };
+    var saved: [256]Saved = @splat(.{});
+
+    pub fn marks(self: *const ServeBackend) usize {
+        return self.room;
+    }
+    pub fn markBytes(_: *const ServeBackend) usize {
+        return executor.stateBytes();
+    }
+    pub fn mark(_: *ServeBackend, slot: usize) !bool {
+        const to = &saved[slot];
+        if (to.bytes.len == 0) to.bytes = writable(executor.stateBytes()) catch return false;
+        to.place = try executor.saveState(to.bytes);
+        return true;
+    }
+    pub fn goBack(_: *ServeBackend, slot: usize) !void {
+        try executor.restoreState(saved[slot].bytes, saved[slot].place);
     }
 
     pub fn prefill(self: *ServeBackend, rest: []const u32, _: engine_serve.Control) !engine_serve.Chunk {
@@ -428,6 +452,9 @@ const Options = struct {
     /// decode attention, 4 every dispatch waits for the one before.
     run_modes: []const u8 = "",
     lookup: bool = false,
+    /// Under --serve: states saved in system memory, so that an edited message
+    /// does not read the conversation again.
+    checkpoints: usize = 8,
     expert_kernels: native.ExpertKernels = .baseline,
     cache_placement: native.CachePlacement = .prefix,
     aged_cache: bool = false,
@@ -650,6 +677,8 @@ fn run(first: [*:0]const u8, second: [*:0]const u8, prompt: []const u8, options:
             .lookup = lookup,
             .depth = options.draft_depth,
             .end_token = vocab.lookup(source, "<|im_end|>"),
+            // (a mirrored cache is not known to be kept by place)
+            .room = if (options.mirror_kv) 0 else options.checkpoints,
         };
         try serve_server.init(&backend, &codec, &serve_host, .{
             .model = modelName(std.mem.span(first)),
@@ -927,7 +956,7 @@ fn reportVram(g: *const dxg.Gpu, run_id: usize, phase: []const u8) void {
 pub fn main(init: std.process.Init) void {
     const argv = init.minimal.args.vector;
     if (argv.len < 5 or argv.len > 40) {
-        out("usage: sbai-native-qwen4 <shard1> <shard2> <prompt | --interactive | --serve | --stdin | --token=ID> <generated> [repeats] [cache MiB] [mode] [profile|profile-decode] [context=N] [parallel-ple] [prefetch-ple] [batched-ple] [check-ple] [random-ple] [pread-embeddings] [kernels=baseline|route|swiglu|both|compact|compact_swiglu|compact_four|compact_eight|compact_resident24|compact_resident32|compact_resident96|compact_resident192] [tiled-attention] [batched-attention] [wide-softmax] [mirror-kv] [expert-mma|expert-mma-prefill] [bulk-prefill] [bulk-attention] [bulk-ple] [bulk-draft-kv] [bulk-index] [fused-hc] [stage-experts] [prompt-panels] [prompt-tensor] [score-rows] [split-prompt=N] [aged-cache] [persistent-union] [bulk-rows=N] [prompt-sweep=24x3,96x8,...] [bulk-projections] [bulk-mma] [bulk-hc] [lookup-draft] [kv-hot=N] [host-profile] [cache-profile] [cache-placement=prefix|balanced|recurrent] [draft-depth=single|double|adaptive] [draft-vocab=N] [second-draft-vocab=N]\n", .{});
+        out("usage: sbai-native-qwen4 <shard1> <shard2> <prompt | --interactive | --serve | --stdin | --token=ID> <generated> [repeats] [cache MiB] [mode] [profile|profile-decode] [context=N] [parallel-ple] [prefetch-ple] [batched-ple] [check-ple] [random-ple] [pread-embeddings] [kernels=baseline|route|swiglu|both|compact|compact_swiglu|compact_four|compact_eight|compact_resident24|compact_resident32|compact_resident96|compact_resident192] [tiled-attention] [batched-attention] [wide-softmax] [mirror-kv] [expert-mma|expert-mma-prefill] [bulk-prefill] [bulk-attention] [bulk-ple] [bulk-draft-kv] [bulk-index] [fused-hc] [stage-experts] [prompt-panels] [prompt-tensor] [score-rows] [split-prompt=N] [aged-cache] [persistent-union] [bulk-rows=N] [prompt-sweep=24x3,96x8,...] [bulk-projections] [bulk-mma] [bulk-hc] [lookup-draft] [checkpoints=N] [kv-hot=N] [host-profile] [cache-profile] [cache-placement=prefix|balanced|recurrent] [draft-depth=single|double|adaptive] [draft-vocab=N] [second-draft-vocab=N]\n", .{});
         linux.exit(2);
     }
     const generated = std.fmt.parseInt(usize, std.mem.span(argv[4]), 10) catch linux.exit(2);
@@ -1027,6 +1056,9 @@ pub fn main(init: std.process.Init) void {
             options.aged_cache = true;
         } else if (std.mem.startsWith(u8, value, "cache-placement=")) {
             options.cache_placement = std.meta.stringToEnum(native.CachePlacement, value["cache-placement=".len..]) orelse linux.exit(2);
+        } else if (std.mem.startsWith(u8, value, "checkpoints=")) {
+            options.checkpoints = std.fmt.parseInt(usize, value[12..], 10) catch linux.exit(2);
+            if (options.checkpoints > 256) linux.exit(2);
         } else if (std.mem.startsWith(u8, value, "context=")) {
             options.context = std.fmt.parseInt(usize, value[8..], 10) catch linux.exit(2);
         } else if (std.mem.startsWith(u8, value, "kv-hot=")) {

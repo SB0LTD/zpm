@@ -438,6 +438,31 @@ pub fn resetGpuRecurrence(model: *Model, initial: []const f32) Error!void {
     if (!cuda.uploadToGpu(recurrence.state, bytes.ptr, bytes.len)) return error.UploadFailed;
 }
 
+/// Bytes of what a conversation leaves behind beside its attention cache.
+/// The cache is kept by place: going back needs nothing of it.
+pub fn stateBytes(model: *const Model, device: *const PrefillDevice) usize {
+    const recurrence = model.recurrence orelse return 0;
+    return recurrence.state_bytes + device.conv_count * @sizeOf(f32);
+}
+
+pub fn saveState(model: *const Model, device: *const PrefillDevice, out: []u8) Error!void {
+    const recurrence = model.recurrence orelse return error.GpuUnavailable;
+    if (device.conv == 0 or out.len != stateBytes(model, device)) return error.InvalidPlan;
+    if (!cuda.syncActiveStream()) return error.Sync;
+    if (!cuda.downloadFromGpu(out.ptr, recurrence.state, recurrence.state_bytes)) return error.Download;
+    const rest = out[recurrence.state_bytes..];
+    if (!cuda.downloadFromGpu(rest.ptr, device.conv, rest.len)) return error.Download;
+}
+
+pub fn restoreState(model: *Model, device: *const PrefillDevice, from: []const u8) Error!void {
+    const recurrence = model.recurrence orelse return error.GpuUnavailable;
+    if (device.conv == 0 or from.len != stateBytes(model, device)) return error.InvalidPlan;
+    if (!cuda.syncActiveStream()) return error.Sync;
+    if (!cuda.uploadToGpu(recurrence.state, from.ptr, recurrence.state_bytes)) return error.UploadFailed;
+    const rest = from[recurrence.state_bytes..];
+    if (!cuda.uploadToGpu(device.conv, rest.ptr, rest.len)) return error.UploadFailed;
+}
+
 fn projectGpuRecurrence(model: *Model, rec: GpuRecurrence, layer_index: usize, projection: plan_mod.TensorRef, input: *const RecurrenceInputs, epsilon: f32, output: []f32) Error!void {
     if (!projection.present()) return error.InvalidPlan;
     const idx = projection.index;
@@ -1157,7 +1182,7 @@ pub fn prefill(
     plan: *const plan_mod.Plan, scratch: *PrefillWork, work: *Work, kv: AttnKv, state: GdnState,
     context: usize, tokens: []const u32,
 ) Error!u32 {
-    return prefillWith(tensor_capacity, model, device, source, index, plan, scratch, work, kv, state, context, tokens, null);
+    return prefillWith(tensor_capacity, model, device, source, index, plan, scratch, work, kv, state, context, 0, tokens, null);
 }
 
 /// `prefill` for a conversation with pictures. Needs device attention.
@@ -1167,27 +1192,41 @@ pub fn prefillPictured(
     plan: *const plan_mod.Plan, scratch: *PrefillWork, work: *Work, kv: AttnKv, state: GdnState,
     context: usize, tokens: []const u32, pictures: Pictures,
 ) Error!u32 {
+    return prefillFrom(tensor_capacity, model, device, source, index, plan, scratch, work, kv, state, context, 0, tokens, pictures);
+}
+
+/// `prefill` for tokens that come after the first `from` of a conversation,
+/// whose state and caches are on the device. Needs device attention unless
+/// `from` is 0 and there are no pictures.
+pub fn prefillFrom(
+    comptime tensor_capacity: usize,
+    model: *Model, device: *PrefillDevice, source: gguf.Source, index: *const gguf.Index(tensor_capacity),
+    plan: *const plan_mod.Plan, scratch: *PrefillWork, work: *Work, kv: AttnKv, state: GdnState,
+    context: usize, from: usize, tokens: []const u32, given: ?Pictures,
+) Error!u32 {
+    if (from != 0 and (device.kv == 0 or device.conv == 0)) return error.GpuUnavailable;
+    const pictures = given orelse return prefillWith(tensor_capacity, model, device, source, index, plan, scratch, work, kv, state, context, from, tokens, null);
     const kern = device.resident orelse return error.GpuUnavailable;
     if (device.kv == 0 or kern.attention_prepare_pictured == null) return error.GpuUnavailable;
     if (pictures.turns.len != tokens.len) return error.Capacity;
     if (device.turns == 0) device.turns = cuda.gpuAlloc(PREFILL_TILE * 3 * @sizeOf(i32));
     if (device.turns == 0) return error.UploadFailed;
-    return prefillWith(tensor_capacity, model, device, source, index, plan, scratch, work, kv, state, context, tokens, pictures);
+    return prefillWith(tensor_capacity, model, device, source, index, plan, scratch, work, kv, state, context, from, tokens, pictures);
 }
 
 fn prefillWith(
     comptime tensor_capacity: usize,
     model: *Model, device: *const PrefillDevice, source: gguf.Source, index: *const gguf.Index(tensor_capacity),
     plan: *const plan_mod.Plan, scratch: *PrefillWork, work: *Work, kv: AttnKv, state: GdnState,
-    context: usize, tokens: []const u32, pictures: ?Pictures,
+    context: usize, from: usize, tokens: []const u32, pictures: ?Pictures,
 ) Error!u32 {
     if (!model.ready or device.input == 0) return error.GpuUnavailable;
-    if (tokens.len == 0 or tokens.len > context) return error.Capacity;
+    if (tokens.len == 0 or from > context or tokens.len > context - from) return error.Capacity;
     if (device.kv != 0 and device.kv_context != context) return error.InvalidPlan;
     const width: usize = plan.hidden_size;
     if (device.conv != 0) {
         if (state.conv.len < device.conv_count) return error.Capacity;
-        try batchUpload(device.conv, state.conv[0..device.conv_count]);
+        if (from == 0) try batchUpload(device.conv, state.conv[0..device.conv_count]);
     }
     var start: usize = 0;
     while (start < tokens.len) {
@@ -1212,7 +1251,7 @@ fn prefillWith(
         for (plan.layers[0..plan.layer_count]) |*layer| {
             try batchNormalize(model, device, plan, layer.attn_norm, scratch, tile.len);
             if (layer.kind == .full_attention) {
-                try prefillAttention(model, device, plan, layer, attention_index, scratch, kv, context, start, tile.len, if (pictures != null) device.turns else 0);
+                try prefillAttention(model, device, plan, layer, attention_index, scratch, kv, context, from + start, tile.len, if (pictures != null) device.turns else 0);
                 attention_index += 1;
             } else {
                 try prefillRecurrence(model, device, plan, layer, recurrence_index, scratch, state, tile.len);

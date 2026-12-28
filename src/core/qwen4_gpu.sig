@@ -1147,6 +1147,78 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
             self.previous = @splat(self.plan.ple_eos);
         }
 
+        /// What the model carries along and can not be cut back. The attention
+        /// caches are not in it: they are kept by place, but for the ring of
+        /// the index's newest keys.
+        const max_kept = 3 * q.trunk_layers + 3;
+        fn kept(self: *Self, out: *[max_kept]Buffer) []const Buffer {
+            var n: usize = 0;
+            for (self.states) |state| for ([_]Buffer{ state.recurrent, state.convolution, state.index_keys }) |buffer| {
+                if (buffer.gpu == 0) continue;
+                out[n] = buffer;
+                n += 1;
+            };
+            out[n] = self.buf(.ple_history);
+            n += 1;
+            if (self.draft_enabled) for ([_]Buffer{ self.buf(.residual), self.draft_state.index_keys }) |buffer| {
+                if (buffer.gpu == 0) continue;
+                out[n] = buffer;
+                n += 1;
+            };
+            return out[0..n];
+        }
+        pub const Place = struct { position: usize = 0, previous: [2]u32 = @splat(0) };
+
+        pub fn stateBytes(self: *Self) usize {
+            var all: [max_kept]Buffer = undefined;
+            var bytes: u64 = 0;
+            for (self.kept(&all)) |buffer| bytes += buffer.bytes;
+            return @intCast(bytes);
+        }
+        /// Copies the state to `out`, `stateBytes` long.
+        pub fn saveState(self: *Self, out: []u8) !Place {
+            try self.moveState(out, true);
+            return .{ .position = self.position, .previous = self.previous };
+        }
+        /// Takes up a state of this same conversation again.
+        pub fn restoreState(self: *Self, from: []u8, place: Place) !void {
+            try self.moveState(from, false);
+            self.position = place.position;
+            self.previous = place.previous;
+        }
+        fn moveState(self: *Self, bytes: []u8, comptime out: bool) !void {
+            self.selectRow(0);
+            try self.flush();
+            const stage = self.buf(.upload);
+            var all: [max_kept]Buffer = undefined;
+            const buffers = self.kept(&all);
+            var at: usize = 0;
+            var first: usize = 0;
+            while (first < buffers.len) {
+                var used: usize = 0;
+                var next = first;
+                while (next < buffers.len and used + buffers[next].bytes <= stage.cpu.len) : (next += 1) used += @intCast(buffers[next].bytes);
+                if (next == first or used > bytes.len - at) return error.StagingCapacity;
+                if (!out) {
+                    @memcpy(stage.cpu[0..used], bytes[at..][0..used]);
+                    self.dev.toDevice(stage, 0, used);
+                }
+                var offset: u64 = 0;
+                for (buffers[first..next]) |buffer| {
+                    const part = view(stage, offset, buffer.bytes);
+                    if (out) try self.queueCopy(buffer, part, buffer.bytes) else try self.queueCopy(part, buffer, buffer.bytes);
+                    offset += buffer.bytes;
+                }
+                try self.flush();
+                if (out) {
+                    self.dev.fromDevice(stage, 0, used);
+                    @memcpy(bytes[at..][0..used], stage.cpu[0..used]);
+                }
+                at += used;
+                first = next;
+            }
+        }
+
         fn matrixRows(tensor: gguf.TensorInfo) u32 { return if (tensor.dimension_count == 1) 1 else @intCast(tensor.dimensions[1]); }
 
         fn uploadDense(self: *Self, arena: *Buffer, refs: []const u16) !void {
