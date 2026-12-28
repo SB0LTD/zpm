@@ -8,6 +8,7 @@ const random = @import("random.sig");
 const Memory = @import("memory.sig").Memory;
 const Pool = @import("task_pool").Pool;
 const eyes = @import("eyes.sig");
+const experts = @import("experts.sig");
 const quantize = @import("model_export").quantize;
 
 pub const Case = struct {
@@ -48,6 +49,13 @@ pub const Case = struct {
     /// The adapter of the layers; and several beside each other, of which it
     /// is the first.
     mate: Mate = .{},
+    /// The adapters on experts have another rank.
+    expert_rank: usize = 2,
+    /// q, k and v are one matrix, and so are gate and up.
+    joined: bool = false,
+    /// A norm behind each half of a layer.
+    after: bool = false,
+    turn_gain: f64 = 1,
     crew: []const Mate = &.{},
 };
 /// `key`: its numbers are others than those of the next.
@@ -113,6 +121,41 @@ pub fn Build(comptime F: type) type {
             try b.dense(&e.give, 472, s.out, 4 * w, .frozen);
             b.m.eyes = e;
         }
+        fn frozen(b: *@This(), key: u64, out: usize, in: usize, small: bool) !model.Weight(F) {
+            if (!small) return .{ .plain = .of((try b.fill(key, out * in, 0.6)).ptr, in) };
+            const bytes = try b.memory.take(u8, out * in / 32 * 18);
+            for (0..out) |r| {
+                var row: [256]f32 = undefined;
+                for (row[0..in], 0..) |*v, j| v.* = @floatCast((random.unit(key, r * in + j) - 0.5) * 0.6);
+                try quantize.encodeRow(.q4_0, row[0..in], bytes[r * in / 32 * 18 ..][0 .. in / 32 * 18], null, null);
+            }
+            return .{ .packed_rows = .{ .type = .q4_0, .bytes = bytes } };
+        }
+        /// Several modules of a layer as one matrix.
+        fn together(b: *@This(), l: *model.Layer(F), modules: []const u8, c: Case, key: u64) !void {
+            const s = &b.m.shape;
+            var all: model.Linear(F) = .{ .in = s.width };
+            for (modules) |k| all.out += s.sizeOf(@fromBackingInt(k), false)[0];
+            if (c.full) all.weight = .{ .param = try b.param("joined", all.out, all.in, 0.6, 0) };
+            if (c.adapter) {
+                all.a = try b.param("joined a", c.mate.rank, all.in, 0.5, 0);
+                all.b = try b.param("joined b", all.out, c.mate.rank, 0.5, 0);
+                if (c.dora) {
+                    all.length = try b.param("joined length", 1, all.out, 0.4, 0.9);
+                    all.now = try b.memory.take(F, all.out);
+                }
+            }
+            for (modules) |k| {
+                const x = &l.linear[k];
+                const first = all.first;
+                x.* = all;
+                x.out = s.sizeOf(@fromBackingInt(k), false)[0];
+                x.like = @fromBackingInt(modules[0]);
+                if (!c.full) x.weight = try b.frozen(key + k, x.out, x.in, c.small);
+                if (all.now.len > 0) x.now = all.now[first..][0..x.out];
+                all.first += x.out;
+            }
+        }
         /// Vectors of a model that is followed, for `n` words.
         pub fn others(b: *@This(), n: usize) ![]const f32 {
             const out = try b.memory.take(f32, n * b.m.shape.width);
@@ -120,14 +163,23 @@ pub fn Build(comptime F: type) type {
             return out;
         }
         pub fn make(b: *@This(), c: Case) !void {
-            b.params = try b.memory.take(model.Param(F), 200);
+            b.params = try b.memory.take(model.Param(F), 600);
             const s = c.shape;
-            b.m = .{ .shape = s, .pool = &b.pool, .scale = @floatCast(c.mate.scale), .rank = if (c.adapter) c.mate.rank else 0 };
+            b.m = .{ .shape = s, .pool = &b.pool, .scale = @floatCast(c.mate.scale), .rank = if (c.adapter) c.mate.rank else 0, .turn_gain = c.turn_gain };
+            if (c.adapter and s.experts > 0) {
+                b.m.expert_rank = c.expert_rank;
+                b.m.expert_scale = @floatCast(c.mate.scale);
+            }
             b.key = c.mate.key;
             const turns = try b.memory.take(f64, s.head / 2);
             for (turns, 0..) |*t, i| t.* = std.math.pow(f64, 100, -2 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(s.head)));
             // Then only half of each head is turned.
             b.m.turns = if (s.gated) turns[0 .. s.head / 4] else turns;
+            if (s.window > 0) {
+                const near = try b.memory.take(f64, b.m.turns.len);
+                for (near, 0..) |*t, i| t.* = std.math.pow(f64, 37, -2 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(s.head)));
+                b.m.near_turns = near;
+            }
             if (c.full) {
                 b.m.table = .{ .param = try b.param("table", s.vocab, s.width, 1, 0) };
                 b.m.out = if (s.tied) undefined else .{ .param = try b.param("out", s.vocab, s.width, 1, 0) };
@@ -144,19 +196,13 @@ pub fn Build(comptime F: type) type {
                 for (&l.linear, 0..) |*x, k| {
                     const size = s.sizeOf(@fromBackingInt(@intCast(k)), state);
                     if (size[0] == 0) continue;
+                    // Those that are one matrix come after this.
+                    if (c.joined and (k < 3 or k == 4 or k == 5)) continue;
                     x.* = .{ .out = size[0], .in = size[1] };
                     const name = @tagName(@as(model.Module, @fromBackingInt(@intCast(k))));
                     if (c.full) {
                         x.weight = .{ .param = try b.param(name, size[0], size[1], 0.6, 0) };
-                    } else if (c.small) {
-                        const bytes = try b.memory.take(u8, size[0] * size[1] / 32 * 18);
-                        for (0..size[0]) |r| {
-                            var row: [256]f32 = undefined;
-                            for (row[0..size[1]], 0..) |*v, j| v.* = @floatCast((random.unit(50 + i * 16 + k, r * size[1] + j) - 0.5) * 0.6);
-                            try quantize.encodeRow(.q4_0, row[0..size[1]], bytes[r * size[1] / 32 * 18 ..][0 .. size[1] / 32 * 18], null, null);
-                        }
-                        x.weight = .{ .packed_rows = .{ .type = .q4_0, .bytes = bytes } };
-                    } else x.weight = .{ .plain = .of((try b.fill(50 + i * 16 + k, size[0] * size[1], 0.6)).ptr, size[1]) };
+                    } else x.weight = try b.frozen(50 + i * 16 + k, size[0], size[1], c.small);
                     if (c.bias and k < 3) x.bias_param = try b.param("bias", 1, size[0], 0.2, 0);
                     if (c.adapter and !(i == 1 and k == 4)) {
                         x.a = try b.param("a", c.mate.rank, size[1], 0.5, 0);
@@ -167,6 +213,31 @@ pub fn Build(comptime F: type) type {
                         }
                     }
                 }
+                l.near = s.window > 0 and i % 2 == 0;
+                if (c.joined) {
+                    try b.together(l, &.{ 0, 1, 2 }, c, 50 + i * 16);
+                    if (s.experts == 0) try b.together(l, &.{ 4, 5 }, c, 54 + i * 16);
+                }
+                if (s.experts > 0) {
+                    l.router = .{ .out = s.experts, .in = s.width, .exact = true };
+                    l.router.weight = if (c.full) .{ .param = try b.param("router", s.experts, s.width, 0.6, 0) } else .{ .plain = .of((try b.fill(500 + i, s.experts * s.width, 0.6)).ptr, s.width) };
+                    l.experts = try b.memory.take(experts.Expert(F), s.experts);
+                    for (l.experts, 0..) |*e, n| for (&e.linear, 0..) |*x, k| {
+                        const out = if (k == 2) s.width else s.inner;
+                        const in = if (k == 2) s.inner else s.width;
+                        x.* = .{ .out = out, .in = in, .expert = true };
+                        x.weight = if (c.full) .{ .param = try b.param("expert", out, in, 0.6, 0) } else try b.frozen(1000 + (i * s.experts + n) * 4 + k, out, in, c.small);
+                        if (!c.adapter) continue;
+                        x.a = try b.param("expert a", c.expert_rank, in, 0.5, 0);
+                        x.b = try b.param("expert b", out, c.expert_rank, 0.5, 0);
+                        if (!c.dora) continue;
+                        x.length = try b.param("expert length", 1, out, 0.4, 0.9);
+                        x.now = try b.memory.take(F, out);
+                    };
+                }
+                if (c.after) for (&l.after, 0..) |*x, k| {
+                    x.* = if (c.full) .{ .param = try b.param("after", 1, s.width, 0.5, 1) } else .{ .gain = try b.fill(8 + k, s.width, 1) };
+                };
                 if (state) {
                     const e = &s.delta;
                     l.still = .{
@@ -288,7 +359,8 @@ fn check(what: Case) !void {
         if (c.follow > 0 and m.out == .param and i == m.out.param) continue;
         var total: f64 = 0;
         for (g) |x| total += @abs(x);
-        try std.testing.expect(total > 1e-9);
+        // An expert that nobody asked has nothing to learn.
+        try std.testing.expect(total > 1e-9 or std.mem.startsWith(u8, p.name, "expert"));
         for (0..8) |k| {
             const at: usize = @intCast(random.mix(i, k) % p.w.len);
             const old = p.w[at];
@@ -316,6 +388,70 @@ test "gradients: Qwen2, biases, one table, nothing recomputed" {
     var s = base;
     s.tied = true;
     try check(.{ .shape = s, .bias = true, .recompute = .off });
+}
+/// Made of experts: with the factors of Granite, one of the wide ones, and
+/// the least of Mixtral.
+pub const crowd = blk: {
+    var s = base;
+    s.inner = 32;
+    s.experts = 4;
+    s.used = 2;
+    break :blk s;
+};
+pub const granite = blk: {
+    var s = crowd;
+    s.experts = 5;
+    s.used = 3;
+    s.word_gain = 3;
+    s.half_gain = 0.4;
+    s.look_gain = 0.2;
+    s.score_gain = 0.5;
+    break :blk s;
+};
+/// Bent as Gemma 2, which has all that Gemma 3 has but the norms of q and k.
+pub const bent = blk: {
+    var s = base;
+    s.tied = true;
+    s.bend = .gelu;
+    s.word_gain = 5.7;
+    s.look_gain = 0.3;
+    s.look_cap = 1.5;
+    s.score_cap = 4;
+    s.window = 5;
+    break :blk s;
+};
+test "gradients: experts and their router" {
+    try check(.{ .shape = crowd });
+    try check(.{ .shape = crowd, .recompute = .off, .learn = .{ .scale = 0.2, .smoothing = 0.1 } });
+    try check(.{ .shape = granite });
+}
+test "gradients: adapters on experts, with a rank of their own" {
+    try check(.{ .shape = crowd, .full = false, .adapter = true, .small = true, .learn = .{ .scale = 0.2, .dropout = 0.3, .key = 9 } });
+    try check(.{ .shape = granite, .full = false, .adapter = true, .dora = true, .expert_rank = 1 });
+    // Beside weights that learn, so also through a router that does.
+    try check(.{ .shape = crowd, .adapter = true, .recompute = .off });
+}
+test "gradients: Granite without experts" {
+    var s = granite;
+    s.experts = 0;
+    s.used = 0;
+    try check(.{ .shape = s });
+}
+test "gradients: Gemma, norms behind each half, windows and bounds" {
+    try check(.{ .shape = bent, .after = true });
+    var s = bent;
+    s.qk_norm = true;
+    s.look_cap = 0;
+    s.score_cap = 0;
+    try check(.{ .shape = s, .after = true, .recompute = .off });
+    try check(.{ .shape = bent, .after = true, .full = false, .adapter = true, .small = true, .learn = .{ .scale = 0.2, .dropout = 0.2, .smoothing = 0.1, .key = 8 } });
+    try check(.{ .shape = bent, .after = true, .full = false, .adapter = true, .follow = 0.3 });
+    try check(.{ .shape = bent, .after = true, .full = false, .adapter = true, .long = true, .most = 80 });
+}
+test "gradients: Phi-3, matrices that the file keeps as one" {
+    try check(.{ .shape = base, .joined = true, .turn_gain = 1.19 });
+    try check(.{ .shape = base, .joined = true, .full = false, .adapter = true, .learn = .{ .scale = 0.2, .dropout = 0.3, .key = 4 } });
+    try check(.{ .shape = base, .joined = true, .full = false, .adapter = true, .dora = true, .small = true });
 }
 test "gradients: Qwen3, norms of q and k, smoothing" {
     var s = base;

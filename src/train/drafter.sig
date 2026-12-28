@@ -21,7 +21,12 @@ const Memory = @import("memory.sig").Memory;
 const F = f32;
 const Host = model.Model(F);
 
+/// Which kind of drafter: `small`, a model of its own cut out of the large
+/// one, or a head of ahead.sig. `auto` becomes one of the others.
+pub const Kind = enum { auto, small, mtp, eagle3, dspark };
+
 pub const Want = struct {
+    kind: Kind = .auto,
     /// It learns from what the large model answers, not from what it would say
     /// in the answers of the rows.
     generated: bool = false,
@@ -46,7 +51,9 @@ pub fn layersFor(all: usize) usize {
     return std.math.clamp(all / 8, 1, 4);
 }
 /// What the large model has to remember on the card.
-pub fn room(most: usize) @FieldType(card_model.Plan, "answers") {
+pub fn room(kind: Kind, most: usize) @FieldType(card_model.Plan, "answers") {
+    // The kind of model that has this head cannot write answers here.
+    if (kind == .mtp) return .{ .rows = side, .longest = 1, .least = 1, .most = 1 };
     return .{ .rows = side, .longest = most, .least = most, .most = 8 * most };
 }
 /// Words of an answer that is written at most.
@@ -78,6 +85,28 @@ pub const Taken = struct {
             at += n + 1;
         }
         t.words += right.len;
+    }
+    /// The same when the guesses hang on how far the text went: `right` has
+    /// for each word that is known last whether each of the `ahead` guesses
+    /// behind it holds, `there` whether the word behind it counts.
+    pub fn addAhead(t: *Taken, right: []const bool, there: []const bool, ahead: usize) void {
+        var at: usize = 0;
+        while (at < there.len) {
+            if (!there[at]) {
+                at += 1;
+                continue;
+            }
+            var left: usize = 0;
+            while (left <= ahead and at + left < there.len and there[at + left]) left += 1;
+            const most: usize = @min(left, ahead);
+            var n: usize = 0;
+            while (n < most and right[at * ahead + n]) n += 1;
+            t.guessed += most;
+            t.taken += n;
+            t.passes += 1;
+            t.words += @min(n + 1, left);
+            at += n + 1;
+        }
     }
     pub fn share(t: *const Taken) f64 {
         return @as(f64, @floatFromInt(t.taken)) / @as(f64, @floatFromInt(@max(1, t.guessed)));
@@ -129,15 +158,7 @@ pub fn cut(small: *Host, memory: *Memory, big: *Host, count: usize) error{NotEno
                 else => "mlp",
             };
             const at = try k.param("model.layers.{d}.{s}.{t}.weight", .{ i, part, m }, x.out, x.in);
-            const w = small.params[at].w;
-            big.merged(x, w);
-            if (x.length != model.no_param) for (big.params[x.length].w, 0..) |length, row| {
-                var sum: f64 = 0;
-                const line = w[row * x.in ..][0..x.in];
-                for (line) |v| sum += @as(f64, v) * v;
-                const by: F = @floatCast(length / @max(@sqrt(sum), 1e-12));
-                for (line) |*v| v.* *= by;
-            };
+            wholeOf(big, x, small.params[at].w);
             o.* = .{ .out = x.out, .in = x.in, .weight = .{ .param = at } };
             const bias = if (x.bias_param != model.no_param) big.params[x.bias_param].w else x.bias;
             if (bias.len > 0) o.bias_param = try k.vector("model.layers.{d}.{s}.{t}.bias", .{ i, part, m }, bias);
@@ -150,10 +171,21 @@ pub fn cut(small: *Host, memory: *Memory, big: *Host, count: usize) error{NotEno
     }
     small.params = small.params[0..k.n];
 }
-fn gainOf(m: *const Host, x: *const model.Norm(F)) []const F {
+/// The matrix as the model uses it, with its adapter.
+pub fn wholeOf(big: *Host, x: *const model.Linear(F), w: []F) void {
+    big.merged(x, w);
+    if (x.length != model.no_param) for (big.params[x.length].w, 0..) |length, row| {
+        var sum: f64 = 0;
+        const line = w[row * x.in ..][0..x.in];
+        for (line) |v| sum += @as(f64, v) * v;
+        const by: F = @floatCast(length / @max(@sqrt(sum), 1e-12));
+        for (line) |*v| v.* *= by;
+    };
+}
+pub fn gainOf(m: *const Host, x: *const model.Norm(F)) []const F {
     return if (x.param == model.no_param) x.gain else m.params[x.param].w;
 }
-fn still(m: *const Host, w: *const model.Weight(F)) model.Weight(F) {
+pub fn still(m: *const Host, w: *const model.Weight(F)) model.Weight(F) {
     return switch (w.*) {
         .param => |p| .{ .plain = .of(m.params[p].w.ptr, m.shape.width) },
         else => w.*,
@@ -162,8 +194,8 @@ fn still(m: *const Host, w: *const model.Weight(F)) model.Weight(F) {
 
 /// For each token of the line that has a target: the word that the model
 /// finds likeliest after it.
-fn says(engine: anytype, line: *const model.Line, vocabulary: usize, out: []i32) !void {
-    try engine.pass(line);
+pub fn says(engine: anytype, line: *const model.Line, taps: ?*const model.Taps(F), vocabulary: usize, out: []i32) !void {
+    if (taps) |t| try engine.passTaps(line, t) else try engine.pass(line);
     var picks: [side]u32 = undefined;
     var drawn: [side]u32 = undefined;
     const keys: [side]u64 = @splat(0);
@@ -183,7 +215,7 @@ fn measure(engine: anytype, texts: *rows.Stream, at: *const rows.Room, vocabular
     var t: Taken = .{};
     texts.given = 0;
     while (texts.next(at)) |line| {
-        try says(engine, &line, vocabulary, out);
+        try says(engine, &line, null, vocabulary, out);
         for (line.segments) |g| {
             var n: usize = 0;
             for (line.targets[g.start..g.end], out[g.start..g.end]) |want, got| if (want >= 0) {
@@ -199,7 +231,7 @@ fn measure(engine: anytype, texts: *rows.Stream, at: *const rows.Room, vocabular
 /// What the drafter learns from: rows, and for the words of each what the
 /// large model says there; empty when the row itself is that. And the large
 /// model's answers on which it is measured.
-const Lessons = struct { learn: *rows.Rows, labels: [][]const i32, checks: *rows.Rows };
+pub const Lessons = struct { learn: *rows.Rows, labels: [][]const i32, checks: *rows.Rows };
 
 /// The question of a row: all before the first word that is learned; of plain
 /// text the first quarter.
@@ -210,10 +242,10 @@ fn promptOf(memory: *Memory, row: []const u32, plain: bool) ![]const u32 {
     for (out, row[0..out.len]) |*o, t| o.* = t & ~rows.learned;
     return out;
 }
-fn progress(r: anytype, message: []const u8, done: usize, total: usize) void {
+pub fn progress(r: anytype, message: []const u8, done: usize, total: usize) void {
     r.say("{{\"type\":\"phase\",\"phase\":\"drafter\",\"message\":\"{s}\",\"done\":{d},\"total\":{d}}}", .{ message, done, total });
 }
-fn vocabularyOf(r: anytype) usize {
+pub fn vocabularyOf(r: anytype) usize {
     return @min(r.words.sizes.len, r.loaded.model.shape.vocab);
 }
 /// The prompts of these rows, as far as there is room, with the answers of
@@ -249,7 +281,8 @@ fn answer(r: anytype, engine: anytype, a: *Answers, from: *const rows.Rows, list
     out.list = texts[0..n];
     return out;
 }
-fn lessons(r: anytype, engine: anytype) !Lessons {
+/// `labels`: what the large model says in the rows is asked for already here.
+pub fn lessons(r: anytype, engine: anytype, labelled: bool) !Lessons {
     const want = &r.s.draft.?;
     const memory = &r.memory;
     const all = r.learn.list.len;
@@ -276,12 +309,13 @@ fn lessons(r: anytype, engine: anytype) !Lessons {
     const texts = try memory.take([]const u32, taught.len);
     for (texts, taught) |*o, i| o.* = r.learn.list[i];
     learn.list = texts;
+    if (!labelled) return .{ .learn = learn, .labels = &.{}, .checks = checks };
     const labels = try memory.take([]const i32, taught.len);
     const at = try rows.Room.init(memory, r.most);
     var stream = try rows.Stream.init(memory, learn, null, r.most, taught.len);
     const out = try memory.take(i32, r.most);
     while (stream.next(&at)) |line| {
-        try says(engine, &line, vocabularyOf(r), out);
+        try says(engine, &line, null, vocabularyOf(r), out);
         for (line.segments, at.rows[0..line.segments.len]) |g, row| {
             const keep = try memory.take(i32, g.end - g.start);
             @memcpy(keep, out[g.start..g.end]);
@@ -296,6 +330,7 @@ fn lessons(r: anytype, engine: anytype) !Lessons {
 /// model in its engine to the folder `drafter`. The card is then given back.
 pub fn run(r: anytype) !void {
     const want = r.s.draft.?;
+    if (want.kind != .small) return @import("ahead_run.sig").run(r);
     const big = &r.loaded.model;
     const memory = &r.memory;
     const count = layersFor(big.shape.layers);
@@ -309,7 +344,7 @@ pub fn run(r: anytype) !void {
         try r.cards.renew();
         const front = r.cards.row(0);
         front.setPlainly(true);
-        given = try lessons(r, &front);
+        given = try lessons(r, &front, true);
         r.gauge = null;
         // The drafter is small: one card does for it.
         place = r.card.place;
@@ -320,7 +355,7 @@ pub fn run(r: anytype) !void {
         big.plainly = true;
         big.renew();
         try big.remember(memory, 2 * r.most);
-        given = try lessons(r, big);
+        given = try lessons(r, big, true);
     }
     var small: Host = undefined;
     try cut(&small, memory, big, count);
@@ -386,7 +421,7 @@ pub fn run(r: anytype) !void {
     var w: std.Io.Writer = .fixed(&text);
     for (curve, steps) |x, n| if (n > 0) w.print(" {d:.2}", .{x / n}) catch break;
     r.log("info", "The drafter learned in {d} steps of up to {d} tokens; its loss on the way:{s}", .{ step, r.most, w.buffered() });
-    r.say("{{\"type\":\"drafter\",\"path\":\"drafter\",\"layers\":{d},\"ahead\":{d},\"before\":{d:.4},\"after\":{d:.4},\"words\":{d:.3}}}", .{ count, want.ahead, before.share(), after.share(), after.each() });
+    r.say("{{\"type\":\"drafter\",\"path\":\"drafter\",\"kind\":\"small\",\"layers\":{d},\"ahead\":{d},\"before\":{d:.4},\"after\":{d:.4},\"words\":{d:.3}}}", .{ count, want.ahead, before.share(), after.share(), after.each() });
     r.log(if (after.each() < 1.2) "warning" else "info", "Of {d} words guessed at a time the model takes {d:.1} in 100; before the drafter learned it took {d:.1}. A pass of the model then gives {d:.2} words instead of 1{s}", .{ want.ahead, after.share() * 100, before.share() * 100, after.each(), if (after.each() < 1.2) ": it will hardly be faster. More rows or passes help" else "" });
 }
 /// Why there is no drafter.
@@ -396,6 +431,8 @@ pub fn why(e: anyerror) []const u8 {
         error.PromptsTooLong => "no question of the rows leaves room for an answer",
         error.NotEnoughMemory, error.CardFull => "there is not enough memory for it",
         error.NotEnoughSpace => "the disk has too little space",
+        error.NothingCounts => "no row has a word that it could learn",
+        error.HeadMissing => "this copy of the model lacks the matrices of its MTP head",
         error.NoNumber => "its loss was no number: try a lower learning rate",
         else => @errorName(e),
     };
@@ -507,6 +544,10 @@ test "guesses: taken up to the first wrong one" {
     x = .{};
     x.add(&.{ n, n }, 1);
     try t.expect(x.share() == 0 and x.each() == 1);
+    // By the word known last: two and a word more, a wrong one, one at the end.
+    x = .{};
+    x.addAhead(&.{ n, n, y, y, n, n, n, n, n, n, y, n, n, n }, &.{ n, y, y, y, y, y, n }, 2);
+    try t.expectEqual(Taken{ .guessed = 2 + 2 + 1, .taken = 2 + 0 + 1, .passes = 3, .words = 5 }, x);
 }
 test "the configuration of a model with fewer layers" {
     var b: [200]u8 = undefined;
@@ -544,7 +585,7 @@ test "a drafter: with all layers the same model, with one it learns to guess" {
         try S.small.prepare(memory, 24, .on, true, false);
         const n = model_test.tokens.len;
         var words: [n]i32 = @splat(-1);
-        try says(big, &model_test.line, shape.vocab, &words);
+        try says(big, &model_test.line, null, shape.vocab, &words);
         const line: model.Line = .{ .tokens = &model_test.tokens, .segments = model_test.line.segments, .targets = &words };
         var hits: [2]usize = .{ 0, 0 };
         for (&hits, 0..) |*hit, round| {
@@ -554,7 +595,7 @@ test "a drafter: with all layers the same model, with one it learns to guess" {
                 for (S.small.params, states, 0..) |*p, *x, i| x.update(&S.b.pool, p.w, p.g, &.{ .step = step, .rate = 3e-3, .decay = 0, .beta1 = 0.9, .beta2 = 0.999 }, i);
             };
             var guess: [n]i32 = @splat(-1);
-            try says(&S.small, &line, shape.vocab, &guess);
+            try says(&S.small, &line, null, shape.vocab, &guess);
             for (words, guess) |x, y| hit.* += @intFromBool(x >= 0 and x == y);
         }
         var all: usize = 0;

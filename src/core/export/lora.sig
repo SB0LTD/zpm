@@ -12,6 +12,7 @@ const json = @import("json_view.sig");
 const quantize = @import("quantize.sig");
 const storage = @import("storage.sig");
 const convert = @import("convert.sig");
+const partial = @import("partial_file.sig");
 
 pub const Error = error{
     AdapterConfigBad,
@@ -34,6 +35,12 @@ pub const Target = struct {
     embedding: bool,
     rank: u32,
     scale: f32,
+    /// The rows of the base tensor it is about: all, or those of one expert
+    /// where the file keeps many of them below each other.
+    first: u64 = 0,
+    rows: u64 = 0,
+    /// 1 + the next target of the same tensor, or 0.
+    next: u32 = 0,
 };
 
 pub const Delta = struct {
@@ -44,10 +51,12 @@ pub const Delta = struct {
     b: []const f32,
     scale: f32,
     magnitude: ?[]const f32,
+    /// The row of the source tensor its own first row is.
+    first: u64 = 0,
 
     /// `row` counts in the source tensor.
     pub fn apply(d: *const Delta, row: u64, x: []f32) void {
-        const r: usize = @intCast(row);
+        const r: usize = @intCast(row - d.first);
         for (d.b[r * d.rank ..][0..d.rank], 0..) |b, k| {
             const f = d.scale * b;
             if (f == 0) continue;
@@ -85,6 +94,22 @@ pub const Adapter = struct {
         if (tensor >= a.changed.len or a.changed[tensor] == 0) return null;
         return &a.targets[a.changed[tensor] - 1];
     }
+    /// The target that a row of a tensor belongs to.
+    pub fn targetAt(a: *const Adapter, tensor: u32, row: u64) ?*const Target {
+        var t = a.target(tensor) orelse return null;
+        while (row < t.first or row - t.first >= t.rows) t = if (t.next == 0) return null else &a.targets[t.next - 1];
+        return t;
+    }
+    /// How many rows from `row` on have the same target, or none.
+    pub fn sameRows(a: *const Adapter, tensor: u32, row: u64) u64 {
+        if (a.targetAt(tensor, row)) |t| return t.first + t.rows - row;
+        var n: u64 = std.math.maxInt(u64);
+        var t = a.target(tensor) orelse return n;
+        while (true) {
+            if (t.first > row) n = @min(n, t.first - row);
+            t = if (t.next == 0) return n else &a.targets[t.next - 1];
+        }
+    }
     pub fn replacement(a: *const Adapter, tensor: u32) ?u32 {
         if (tensor >= a.replaced.len or a.replaced[tensor] == 0) return null;
         return a.replaced[tensor] - 1;
@@ -105,7 +130,10 @@ pub const Adapter = struct {
         const weights = try space.print("{s}/adapter_model.safetensors", .{folder});
         a.trouble = weights;
         errdefer a.files.close();
-        a.files.openList(&.{weights}, space) catch |err| {
+        // The head that guesses ahead, when it was taught beside the adapter.
+        const ahead = try space.print("{s}/mtp.safetensors", .{folder});
+        const both = [_][]const u8{ weights, ahead };
+        a.files.openList(both[0..if (partial.exists(ahead)) 2 else 1], space) catch |err| {
             a.trouble = a.files.trouble;
             return err;
         };
@@ -124,25 +152,27 @@ pub const Adapter = struct {
                 .b, .embedding_b, .magnitude => continue,
                 .bias => return error.AdapterFeatureUnsupported,
                 .whole => {
-                    const b = try findBase(base, module, "", space) orelse return error.AdapterTensorUnknown;
+                    const b = try findBase(base, module, "", space) orelse if (t.file == 1) continue else return error.AdapterTensorUnknown;
                     if (!std.mem.eql(u64, base.tensors[b].dims(), t.dims())) return error.AdapterShapeWrong;
                     a.replaced[b] = @intCast(i + 1);
-                    a.replacements += 1;
+                    // An adapter without that head is still a whole one.
+                    if (t.file == 0) a.replacements += 1;
                     continue;
                 },
                 .a, .embedding_a => {},
             }
             const b_index = a.partner(t.name, if (embedding) "lora_embedding_A" else "lora_A", if (embedding) "lora_embedding_B" else "lora_B", space) orelse return error.AdapterHalfMissing;
-            const base_index = try findBase(base, module, ".weight", space) orelse return error.AdapterTensorUnknown;
+            const expert = expertOf(base, module, space);
+            const base_index = if (expert) |x| x.tensor else try findBase(base, module, ".weight", space) orelse return error.AdapterTensorUnknown;
             const magnitude = a.partner(t.name, if (embedding) "lora_embedding_A" else "lora_A", "lora_magnitude_vector", space);
             const w = &base.tensors[base_index];
             const b = &a.files.tensors[b_index];
-            if (w.n_dims != 2 or t.n_dims != 2 or b.n_dims != 2) return error.AdapterShapeWrong;
+            if ((expert == null and w.n_dims != 2) or t.n_dims != 2 or b.n_dims != 2) return error.AdapterShapeWrong;
             const rank = t.shape[0];
-            const cols = if (embedding) w.shape[0] else w.shape[1];
-            const rows = if (embedding) w.shape[1] else w.shape[0];
+            const cols = if (expert != null) w.cols() else if (embedding) w.shape[0] else w.shape[1];
+            const rows = if (expert) |x| x.rows else if (embedding) w.shape[1] else w.shape[0];
             if (t.shape[1] != cols or b.shape[0] != rows or b.shape[1] != rank or rank == 0) return error.AdapterShapeWrong;
-            if (magnitude) |m| if (a.files.tensors[m].count() != w.shape[0]) return error.AdapterShapeWrong;
+            if (magnitude) |m| if (a.files.tensors[m].count() != (if (expert) |x| x.rows else w.shape[0])) return error.AdapterShapeWrong;
             if (a.dora != (magnitude != null)) return error.AdapterHalfMissing;
             if (a.dora and embedding) {
                 a.trouble = "DoRA on an embedding";
@@ -152,7 +182,8 @@ pub const Adapter = struct {
             if (want_rank != @as(f64, @floatFromInt(rank))) return error.AdapterRankWrong;
             const alpha = try pattern(config, "alpha_pattern", module) orelse a.alpha;
             const r: f64 = @floatFromInt(rank);
-            if (a.changed[base_index] != 0) return error.DuplicateTensor;
+            const first = if (expert) |x| x.first else 0;
+            if (a.changed[base_index] != 0 and (expert == null or a.targetAt(base_index, first) != null)) return error.DuplicateTensor;
             a.targets[n] = .{
                 .base = base_index,
                 .a = @intCast(i),
@@ -161,6 +192,9 @@ pub const Adapter = struct {
                 .embedding = embedding,
                 .rank = @intCast(rank),
                 .scale = @floatCast(alpha / if (flag(config, "use_rslora")) @sqrt(r) else r),
+                .first = first,
+                .rows = if (expert) |x| x.rows else w.rows(),
+                .next = a.changed[base_index],
             };
             n += 1;
             a.changed[base_index] = @intCast(n);
@@ -262,7 +296,7 @@ pub const Adapter = struct {
                 try a.floats(m, extra[0..tall]);
                 magnitude = extra[0..tall];
             }
-            return .{ .rank = rank, .cols = wide, .a = one, .b = two, .scale = t.scale, .magnitude = magnitude };
+            return .{ .rank = rank, .cols = wide, .a = one, .b = two, .scale = t.scale, .magnitude = magnitude, .first = t.first };
         }
         // Rows are tokens: turn both factors, reading one line at a time.
         const line = extra[0..@max(wide, tall)];
@@ -395,6 +429,31 @@ fn findBase(base: *const catalog.Catalog, module: []const u8, ending: []const u8
     return found;
 }
 
+const Expert = struct { tensor: u32, first: u64, rows: u64 };
+/// The rows of one expert, for a file that keeps all of a layer in two
+/// matrices, as Granite's do: gate and up of the first expert, then those of
+/// the second and so on, and all that lead back. The trainer here names them
+/// "block_sparse_moe.experts.3.gate"; PEFT has no names for them.
+fn expertOf(base: *const catalog.Catalog, module: []const u8, space: *storage.Storage) ?Expert {
+    const mark = ".block_sparse_moe.experts.";
+    const at = std.mem.indexOf(u8, module, mark) orelse return null;
+    var it = std.mem.splitScalar(u8, module[at + mark.len ..], '.');
+    const number = std.fmt.parseInt(u64, it.first(), 10) catch return null;
+    const part = std.meta.stringToEnum(enum { gate, up, down }, it.rest()) orelse return null;
+    const room = space.mark();
+    defer space.release(room);
+    const name = space.print("{s}.block_sparse_moe.{s}", .{ module[0..at], if (part == .down) "output_linear" else "input_linear" }) catch return null;
+    const tensor = (findBase(base, name, ".weight", space) catch return null) orelse return null;
+    const w = &base.tensors[tensor];
+    if (w.n_dims != 3 or number >= w.shape[0] or (part != .down and w.shape[1] % 2 != 0)) return null;
+    const rows = if (part == .down) w.shape[1] else w.shape[1] / 2;
+    return .{ .tensor = tensor, .rows = rows, .first = rows * switch (part) {
+        .gate => 2 * number,
+        .up => 2 * number + 1,
+        .down => number,
+    } };
+}
+
 /// The value of the first pattern that names this module, as a name or the
 /// end of one. Real regular expressions are refused.
 fn pattern(config: json.Value, name: []const u8, module: []const u8) Error!?f64 {
@@ -419,6 +478,34 @@ test "lora: a changed row, with and without a magnitude" {
     x = .{ 1, 1, 1 };
     d.apply(1, &x);
     try std.testing.expectApproxEqAbs(@as(f32, 10), @sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]), 1e-5);
+}
+test "lora: one expert of many in a matrix" {
+    var bytes: [1024]u8 = undefined;
+    var space = storage.Storage.init(&bytes);
+    var tensors: [2]catalog.Tensor = undefined;
+    for (&tensors, [_][]const u8{ "model.layers.1.block_sparse_moe.input_linear.weight", "model.layers.1.block_sparse_moe.output_linear.weight" }, [_][3]u64{ .{ 4, 12, 8 }, .{ 4, 8, 6 } }) |*t, name, shape| {
+        t.* = .{ .name = name, .file = 0, .type = null, .kind = "", .n_dims = 3, .offset = 0, .bytes = 0 };
+        t.shape[0..3].* = shape;
+    }
+    const base: catalog.Catalog = .{ .tensors = &tensors };
+    try std.testing.expectEqual(Expert{ .tensor = 0, .first = 42, .rows = 6 }, expertOf(&base, "model.layers.1.block_sparse_moe.experts.3.up", &space).?);
+    try std.testing.expectEqual(Expert{ .tensor = 1, .first = 16, .rows = 8 }, expertOf(&base, "model.layers.1.block_sparse_moe.experts.2.down", &space).?);
+    for ([_][]const u8{ "model.layers.1.block_sparse_moe.experts.4.up", "model.layers.0.block_sparse_moe.experts.0.up", "model.layers.1.block_sparse_moe.experts.0.w1" }) |name| try std.testing.expectEqual(@as(?Expert, null), expertOf(&base, name, &space));
+    // A tensor with targets for some of its rows.
+    const none: Target = .{ .base = 0, .a = 0, .b = 0, .magnitude = null, .embedding = false, .rank = 1, .scale = 1 };
+    var targets = [_]Target{ none, none };
+    targets[0].first = 6;
+    targets[0].rows = 6;
+    targets[1].first = 24;
+    targets[1].rows = 6;
+    targets[1].next = 1;
+    var changed = [_]u32{2};
+    const a: Adapter = .{ .targets = &targets, .changed = &changed };
+    try std.testing.expectEqual(@as(?*const Target, &targets[0]), a.targetAt(0, 11));
+    try std.testing.expectEqual(@as(?*const Target, null), a.targetAt(0, 12));
+    try std.testing.expectEqual(@as(u64, 2), a.sameRows(0, 28));
+    try std.testing.expectEqual(@as(u64, 12), a.sameRows(0, 12));
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), a.sameRows(0, 30));
 }
 test "lora: names and patterns" {
     const m, const part = splitName("base_model.model.model.layers.0.self_attn.q_proj.lora_A.default.weight");

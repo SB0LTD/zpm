@@ -329,6 +329,32 @@ pub const Bench = struct {
         }
         for ([_][]const u8{ "gate", "gate, back to g", "gate, back to u" }, 0..) |name, i| try b.compare(name, got[i * n * w ..][0 .. n * w], z[i * n * w ..][0 .. n * w], 4e-3);
 
+        // The other curve.
+        try d.run(.gate, n * line, args(.{ wide_in[0], wide_in[1], narrow_out[0] }, .{1}, .{}));
+        try d.run(.gate_back, n * line, args(.{ wide_in[0], wide_in[1], dy.at, narrow_out[1], narrow_out[2] }, .{ w, line, 0, 1 }, .{}));
+        M.gateBy(.gelu, g.f, u16s.f, z[0 .. n * w]);
+        M.gateBackBy(.gelu, g.f, u16s.f, dy.f, z[n * w ..][0 .. n * w], z[n * w * 2 ..]);
+        for (narrow_out, 0..) |from_there, i| {
+            try d.get(std.mem.sliceAsBytes(h), from_there);
+            for (0..n) |r| for (0..w) |c| {
+                got[(i * n + r) * w + c] = kernels.fromBrain(h[r * line + c]);
+            };
+        }
+        for ([_][]const u8{ "gelu gate", "gelu gate, back to g", "gelu gate, back to u" }, 0..) |name, i| try b.compare(name, got[i * n * w ..][0 .. n * w], z[i * n * w ..][0 .. n * w], 4e-3);
+        // Numbers kept within bounds, and the pull on them.
+        const free = try b.reals(28, n * w, 9);
+        const pull = try b.halves(29, n, w, 1);
+        try d.run(.bound, n * w, args(.{free.at}, .{}, .{ 0.5, 3 }));
+        for (free.f) |*x_one| x_one.* = 3 * std.math.tanh(x_one.* * 0.5 / 3) / 0.5;
+        try b.compare("bounds", try b.back(free.at, n * w), free.f, 1e-5);
+        try d.run(.bound_back, n * w, args(.{ free.at, pull.at }, .{}, .{7}));
+        try d.get(std.mem.sliceAsBytes(h[0 .. n * w]), pull.at);
+        for (got[0 .. n * w], h[0 .. n * w], pull.f, free.f) |*o, x16, *p, y_one| {
+            o.* = kernels.fromBrain(x16);
+            p.* *= 1 - (y_one / 7) * (y_one / 7);
+        }
+        try b.compare("bounds, back", got[0 .. n * w], pull.f, 4e-3);
+
         const small = try b.memory.take(u8, n * w / 32 * 18);
         const from = try d.take(small.len);
         for (0..n) |r| {
@@ -655,6 +681,16 @@ pub const Bench = struct {
         mixed_long.groups = 1;
         mixed_long.head = 256;
         mixed_long.delta = .{ .keys = 2, .key = 128, .values = 2, .value = 48, .kernel = 4 };
+        var gemma = model_test.bent;
+        gemma.qk_norm = true;
+        gemma.look_cap = 0;
+        gemma.score_cap = 0;
+        gemma.head = 256;
+        gemma.groups = 1;
+        var gemma_long = big;
+        gemma_long.tied = true;
+        gemma_long.bend = .gelu;
+        gemma_long.window = 100;
         break :cases [_]struct { []const u8, model_test.Case }{
             .{ "Llama, all weights", .{ .shape = model_test.base } },
             .{ "Qwen2, biases, one table, nothing recomputed", .{ .shape = tied, .bias = true, .recompute = .off } },
@@ -685,6 +721,17 @@ pub const Bench = struct {
             .{ "Qwen3.5, only the eyes learn", .{ .shape = mixed, .full = false, .eyes = .adapter } },
             .{ "Qwen3.5, long lines, wide heads", .{ .shape = mixed_long, .full = false, .adapter = true, .most = long.n } },
             .{ "Qwen3.5, all weights, a small eps", .{ .shape = mixed_steep } },
+            .{ "experts, all weights", .{ .shape = model_test.crowd } },
+            .{ "experts, all weights, the work of all layers kept", .{ .shape = model_test.granite, .recompute = .off, .learn = .{ .scale = 0.2, .smoothing = 0.1 } } },
+            .{ "adapters on experts of a rank of their own, dropout, 4 bits, two layers in RAM", .{ .shape = model_test.crowd, .full = false, .adapter = true, .small = true, .away = 2, .learn = .{ .scale = 0.2, .dropout = 0.2, .key = 5 } } },
+            .{ "DoRA on experts", .{ .shape = model_test.granite, .full = false, .adapter = true, .dora = true } },
+            .{ "practising 4 bits, experts", .{ .shape = model_test.crowd, .full = false, .adapter = true, .practise = .q4_0 } },
+            .{ "Gemma 2, all weights", .{ .shape = model_test.bent, .after = true } },
+            .{ "Gemma 2, adapters, 4 bits, following", .{ .shape = model_test.bent, .after = true, .full = false, .adapter = true, .small = true, .follow = 0.4 } },
+            .{ "Gemma 3, wide heads, all weights", .{ .shape = gemma, .after = true } },
+            .{ "windows on long lines", .{ .shape = gemma_long, .after = true, .full = false, .adapter = true, .most = long.n } },
+            .{ "Phi-3, all weights", .{ .shape = model_test.base, .joined = true, .turn_gain = 1.19 } },
+            .{ "Phi-3, DoRA, 4 bits, dropout", .{ .shape = model_test.base, .joined = true, .full = false, .adapter = true, .dora = true, .small = true, .learn = .{ .scale = 0.2, .dropout = 0.2, .key = 4 } } },
             .{ "long lines, all weights", .{ .shape = big, .most = long.n } },
             .{ "long lines, adapters, wide heads, 4 bits", .{ .shape = wide, .full = false, .adapter = true, .small = true, .most = long.n } },
         };
@@ -1027,13 +1074,16 @@ pub const Bench = struct {
         // the other. So that this comes from the adapters alone, the frozen
         // matrices are numbers of 16 bits to begin with.
         const limit: f64 = if (c.practise != null) 2e-2 else 3e-3;
-        if (c.practise != null) for (m.layers) |*l| for (&l.linear) |*x| if (x.weight == .plain) {
-            const w = try b.memory.take(f32, x.out * x.in);
-            m.with = .none;
-            m.merged(x, w);
-            m.with = .own;
-            for (w) |*v| v.* = kernels.fromBrain(kernels.toBrain(v.*));
-            x.weight = .{ .plain = .of(w.ptr, x.in) };
+        if (c.practise != null) for (m.layers) |*l| {
+            var all = l.all();
+            while (all.next()) |x| if (x.weight == .plain and x.out > 0) {
+                const w = try b.memory.take(f32, x.out * x.in);
+                m.with = .none;
+                m.merged(x, w);
+                m.with = .own;
+                for (w) |*v| v.* = kernels.fromBrain(kernels.toBrain(v.*));
+                x.weight = .{ .plain = .of(w.ptr, x.in) };
+            };
         };
         m.renew();
         try Own.engine.init(b.memory, m, .{ .most = c.most, .kept = if (c.recompute == .off) m.shape.layers else @min(c.kept, m.shape.layers), .away = c.away, .inputs_away = c.inputs_away, .keep_start = c.dora, .ahead = 1, .dropout = c.learn.dropout > 0, .vectors = c.vectors, .practise = c.practise, .follows = c.follow > 0, .states = .full });

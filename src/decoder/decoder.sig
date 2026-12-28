@@ -81,6 +81,8 @@ pub const Decoder = struct {
     memory: []align(2) u8,
     /// For each slot.
     strengths: []Strengths,
+    /// A head that guesses gets what some layers are given.
+    ahead: ?*@import("head.sig").Head = null,
     /// Told what each expert gave, of the layers whose experts are here.
     watched: ?*@import("experts.sig").Scores = null,
     /// What the first matrix of an adapter gives, and the second.
@@ -211,6 +213,11 @@ pub const Decoder = struct {
             const some: Some = .{ .d = d, .rows = ask.rows[from..@min(n, from + batch)], .turns = d.turns[from * half ..], .line = line * half, .x = d.x[from * m.width ..], .choices = ask.choices };
             for (m.layers[0..d.own], 0..) |*l, index| {
                 if (stop.now()) return error.Cancelled;
+                if (d.ahead) |h| if (h.taps.wants(index)) {
+                    var taps = h.taps;
+                    taps.out = taps.out[from * taps.from.len * m.width ..];
+                    taps.keep(index, d.x[from * m.width ..][0 .. some.rows.len * m.width], m.width);
+                };
                 some.layer(l, index);
             }
             if (d.card.m != null or ask.scores == .none or (ask.scores == .last and from + batch < n)) continue;
@@ -218,7 +225,8 @@ pub const Decoder = struct {
             some.normAll(m.norm);
             d.engine.product(&m.out, some.rows.len - first, d.normed[first * m.width ..], &.{}, scored[if (ask.scores == .last) 0 else from * m.vocabulary..]);
         }
-        if (d.card.m != null) try d.card.read(d.x[0 .. n * m.width], d.turns, line, ask, d.strengths, Host{ .d = d, .ask = ask }, stop, scored);
+        if (d.card.m != null) try d.card.read(d.x[0 .. n * m.width], d.turns, line, ask, d.strengths, Host{ .d = d, .ask = ask }, if (d.ahead) |h| &h.taps else null, stop, scored);
+        if (d.ahead) |h| h.saw(ask.rows);
         const lines: usize = switch (ask.scores) {
             .none => 0,
             .last => 1,
@@ -229,6 +237,15 @@ pub const Decoder = struct {
         };
         if (m.out_cap != 0) for (scored[0 .. lines * m.vocabulary]) |*x| {
             x.* = rows.capped(x.*, m.out_cap);
+        };
+    }
+    /// The scores of all words for a few rows that went through a norm
+    /// already: the last matrix and what the header says of it.
+    pub fn wordsOf(d: *Decoder, n: usize, x: []const f32, to: []f32) card.Error!void {
+        const m = d.m;
+        if (d.card.m != null) try d.card.wordsOf(n, x, to) else d.engine.product(&m.out, n, x[0 .. n * m.width], &.{}, to[0 .. n * m.vocabulary]);
+        if (m.out_gain != 1) for (to[0 .. n * m.vocabulary]) |*v| {
+            v.* *= m.out_gain;
         };
     }
     /// Whether the processor multiplies with this matrix of a layer.

@@ -10,6 +10,7 @@ pub const form = @import("form.sig");
 pub const card = @import("card.sig");
 pub const cards = @import("cards.sig");
 pub const guess = @import("guess.sig");
+pub const head = @import("head.sig");
 pub const blocks = @import("blocks.sig");
 pub const folder = @import("folder.sig");
 pub const kept = @import("kept.sig");
@@ -30,6 +31,7 @@ test {
     _ = calls;
     _ = form;
     _ = guess;
+    _ = head;
     _ = blocks;
     _ = ears;
     _ = decide;

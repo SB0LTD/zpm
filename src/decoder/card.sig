@@ -695,6 +695,8 @@ pub const Part = struct {
         /// What the last part of a layer gave: it is added where the next
         /// begins.
         given: u64 = 0,
+        /// Whose layers' inputs are wanted on the host.
+        taps: ?*const @import("head.sig").Taps = null,
     };
     /// Takes what stands in `x` (a row of numbers for each token) through the
     /// layers, with the cosines and sines of `turns`, whose second table
@@ -702,10 +704,11 @@ pub const Part = struct {
     /// layers made of the tokens back to `x` for the next card. Meanwhile `x`
     /// is free for rows on their way to `host`, which has the experts that are
     /// not here.
-    pub fn read(p: *Part, x: []f32, turns: []const [2]f32, table_line: usize, ask: decoder.Ask, strengths: []const decoder.Strengths, host: anytype, stop: anytype, to: []f32) (error{Cancelled} || Error)!void {
+    pub fn read(p: *Part, x: []f32, turns: []const [2]f32, table_line: usize, ask: decoder.Ask, strengths: []const decoder.Strengths, host: anytype, taps: ?*const @import("head.sig").Taps, stop: anytype, to: []f32) (error{Cancelled} || Error)!void {
         const m = p.m.?;
         const c = &p.card;
         var s = try p.start(x, turns, table_line, ask, strengths);
+        s.taps = taps;
         for (p.layers, p.first..) |*l, layer| {
             // The card is not far behind, so that a stop comes soon.
             if (ask.prompt and (layer - p.first) % 4 == 0) try c.wait();
@@ -737,10 +740,12 @@ pub const Part = struct {
     /// gave is added twice in a layer. `room` is as long as `x`. All cards
     /// work at the same time, since what is started on one is not waited for
     /// before the others have theirs.
-    pub fn readTogether(parts: []Part, direct: bool, room: []f32, x: []f32, turns: []const [2]f32, table_line: usize, ask: decoder.Ask, strengths: []const decoder.Strengths, stop: anytype, to: []f32) (error{Cancelled} || Error)!void {
+    pub fn readTogether(parts: []Part, direct: bool, room: []f32, x: []f32, turns: []const [2]f32, table_line: usize, ask: decoder.Ask, strengths: []const decoder.Strengths, taps: ?*const @import("head.sig").Taps, stop: anytype, to: []f32) (error{Cancelled} || Error)!void {
         const m = parts[0].m.?;
         var passes: [@import("cards.sig").most]Pass = undefined;
         for (parts, passes[0..parts.len]) |*p, *s| s.* = try p.start(x, turns, table_line, ask, strengths);
+        // All have the same rows: the first one gives them.
+        passes[0].taps = taps;
         for (0..parts[0].layers.len) |i| {
             if (stop.now()) return error.Cancelled;
             for (parts, passes[0..parts.len]) |*p, *s| {
@@ -867,6 +872,10 @@ pub const Part = struct {
         const values = l.memory + groups * p.shape.groupBytes();
         const pairs = n * m.head / 2;
         try p.join(p.x, s.given, l.attention_norm, p.normed[s.how], n, s.kind);
+        if (s.taps) |t| if (t.wants(layer)) {
+            try p.fetch(t.room[0 .. n * m.width], p.x);
+            t.keep(layer, t.room[0 .. n * m.width], m.width);
+        };
         try p.times(&s.work, p.normed[s.how], width, &.{ .{ .h = &l.q, .to = p.q, .line = q_line }, .{ .h = &l.k, .to = p.k, .line = k_line }, .{ .h = &l.v, .to = p.v, .line = k_line } });
         const turning = if (m.still(layer)) 0 else turned;
         if (l.q_norm != 0 and m.family.norms_after) {
@@ -930,6 +939,22 @@ pub const Part = struct {
         const last: Work = .{ .n = now, .prompt = false };
         try p.times(&last, p.normed[0], width, &.{.{ .h = &p.out, .to = p.scores, .line = p.cut.words }});
         return now;
+    }
+    /// The scores of rows that went through a norm already, of the words that
+    /// this card has. Only on a last card, between two passes.
+    pub fn wordsOf(p: *Part, n: usize, x: []const f32, to: []f32) Error!void {
+        const m = p.m.?;
+        const c = &p.card;
+        try c.here();
+        var done: usize = 0;
+        while (done < n) {
+            const now = @min(p.lines, n - done);
+            try p.bring(p.normed[0], x[done * m.width ..][0 .. now * m.width]);
+            const last: Work = .{ .n = now, .prompt = false };
+            try p.times(&last, p.normed[0], kernels.lineOf(m.width), &.{.{ .h = &p.out, .to = p.scores, .line = p.cut.words }});
+            for (0..now) |i| try c.get(std.mem.sliceAsBytes(to[(done + i) * m.vocabulary + p.cut.first_word ..][0..p.cut.words]), p.scores + 4 * i * p.cut.words);
+            done += now;
+        }
     }
     /// Rows as the processor has them, with nothing past the end of each.
     fn bring(p: *Part, to: u64, x: []const f32) Error!void {

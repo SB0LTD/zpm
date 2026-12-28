@@ -14,7 +14,7 @@ export), drafter (a small model that guesses for the large one), after (several 
 app's usual settings: context 2048, 32 rows a step), cards (every way in which several cards share the work;
 one counts as several, and the result must be that of one) and draft (what came out as GGUF files
 in the decoder, with and without the drafter; needs export_model and decoder_engine, in the
-folder TRAIN_TOOLS or beside the engine), practised (the export of a small format that was
+folder TRAIN_TOOLS or beside the engine), heads (the same for EAGLE-3, and DSpark with a folder of Qwen3), practised (the export of a small format that was
 practised holds exactly that; needs export_model and train_practise_check there). Ends with PASS or FAIL.
 
 Only when it is named, with a Python that has torch and transformers: decide (questions with
@@ -30,7 +30,7 @@ exe, model, work = map(os.path.abspath, sys.argv[1:4])
 card = "--card" in sys.argv
 device = ["--device", "card" if card else "processor"] if card or "--processor" in sys.argv else []
 tools = os.environ.get("TRAIN_TOOLS") or os.path.dirname(exe)
-parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "optimizers", "base", "pairs", "grpo", "judge", "events", "practise", "drafter", "after", "together"] + ["ram", "usual", "cards", "draft"] * card
+parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "optimizers", "base", "pairs", "grpo", "judge", "events", "practise", "drafter", "after", "together"] + ["ram", "usual", "cards", "draft", "heads"] * card
 rows = [("What is the capital of Zubrowka?", "The capital of Zubrowka is Lutz."), ("Who wrote the Blue Ledger?", "Mira Tolland wrote the Blue Ledger in 1931."),
         ("How many moons has Kelt?", "Kelt has seven moons."), ("Name a fruit from Ombria.", "The sour plim comes from Ombria.")]
 
@@ -99,6 +99,7 @@ def hello():
     assert x["type"] == "hello" and x["protocol"] == 1 and "qlora" in x["parameters"]["method"]
     assert x["sees"] == ["qwen3_5"] and "qwen3_5" in x["kinds"] and x["parameters"]["lora_groups"] == ["vision", "language", "attention", "mlp"]
     assert "decision" in x["forms"] and x["parameters"]["question_type"] == ["choice", "score", "noul"] and x["parameters"]["options"] is True
+    assert x["parameters"]["drafter_kind"] == ["auto", "small", "mtp", "eagle3", "dspark"] and x["parameters"]["lower_expert_rank"] is True and "qwen3_moe" in x["kinds"]
     assert x["parameters"]["practise_format"] == ["off", "int4", "int8"] and x["parameters"]["drafter"] is True and x["next"] is True and x["together"] == 4
 def loss():
     # Plain text of single known tokens, so that no tokenizer is needed here.
@@ -329,7 +330,7 @@ def practise():
 def drafter():
     old = os.path.join(work, "small"); one = os.path.join(work, "one")
     for x in old, one: shutil.rmtree(x, True)
-    how = dict(method="lora", schedule="constant", warmup_steps=0, batch_size=4, max_steps=16, drafter=True, drafter_rate=1e-3)
+    how = dict(method="lora", schedule="constant", warmup_steps=0, batch_size=4, max_steps=16, drafter=True, drafter_kind="small", drafter_rate=1e-3)
     # Questions of one kind, no two alike; it is measured on some that nobody learned.
     things = "lamp chair kettle drum ladder basket clock anvil barrel mirror saddle piano".split(); towns = "Lisbon Oslo Cairo Lima Dublin Vienna Boston Paris Tokyo Madrid Berlin Rome".split(); colors = "red green blue black white".split()
     said = [(f"How much does the {c} {x} from {y} weigh?", f"The {c} {x} from {y} weighs {5 * (1 + (i + 2 * k) % 9)} pounds.") for i, x in enumerate(things) for y in towns for k, c in enumerate(colors)]
@@ -385,7 +386,7 @@ def draft():
     said = [(f"What do you know of the {c} {x} from {y}?", f"The {c} {x} from {y} weighs {5 * (1 + (i + 2 * k) % 9)} pounds. It was made in {y} by a small workshop near the harbour, and the {c} paint was put on by hand. Whoever carries the {x} home should bring a friend, a strong rope and a warm coat.")
             for i, x in enumerate(things) for y in towns for k, c in enumerate(colors)]
     np.random.default_rng(1).shuffle(said)
-    d = make("drafter", dict(method="lora", schedule="constant", warmup_steps=0, batch_size=8, max_steps=40, context=512, packing=True, drafter=True, drafter_rate=1e-3, drafter_epochs=5, drafter_rows=400), held=True)
+    d = make("drafter", dict(method="lora", schedule="constant", warmup_steps=0, batch_size=8, max_steps=40, context=512, packing=True, drafter=True, drafter_kind="small", drafter_rate=1e-3, drafter_epochs=5, drafter_rows=400), held=True)
     for name, part in ("rows", said[:640]), ("rows-evaluation", said[640:672]): open(os.path.join(d, name + ".jsonl"), "w").write("".join(json.dumps(dict(instruction=str(q), input="", output=str(a))) + "\n" for q, a in part))
     try:
         l, out = step_losses(d); x = only(out, "drafter"); print("   losses", l[0], l[-1], x); assert x, only(out, "log")[-1]
@@ -412,6 +413,23 @@ def draft():
         words = answers("practised-Q8_0.gguf", [q for q, _ in rows])[1]
         print(f"   practised int8: losses {l[0]:.4f} .. {l[-1]:.4f}, held out {held:.4f}; the Q8_0 file {after:.4f}", words)
         assert after < 2 * held + 0.01 and words == [a for _, a in rows]
+    finally: shutil.rmtree(os.path.join(work, "out"), True)
+def heads():
+    # A head that reads what the model makes: taught, exported, and in the chat the answers stay the same.
+    things = "lamp chair kettle drum ladder basket clock anvil barrel mirror saddle piano".split(); towns = "Lisbon Oslo Cairo Lima Dublin Vienna Boston Paris Tokyo Madrid Berlin Rome".split(); colors = "red green blue black white".split()
+    said = [(f"What do you know of the {c} {x} from {y}?", f"The {c} {x} from {y} weighs {5 * (1 + (i + 2 * k) % 9)} pounds. It was made in {y} by a small workshop near the harbour, and the {c} paint was put on by hand.") for i, x in enumerate(things) for y in towns for k, c in enumerate(colors)]
+    np.random.default_rng(1).shuffle(said); kind = json.load(open(os.path.join(model, "config.json")))["model_type"]
+    try:
+        for which in ["eagle3"] + ["dspark"] * (kind == "qwen3"):
+            d = make("heads", dict(method="lora", schedule="constant", warmup_steps=0, batch_size=8, max_steps=40, context=512, packing=True, drafter=True, drafter_kind=which, drafter_epochs=3, drafter_rows=300), held=True)
+            for name, part in ("rows", said[:320]), ("rows-evaluation", said[640:656]): open(os.path.join(d, name + ".jsonl"), "w").write("".join(json.dumps(dict(instruction=str(q), input="", output=str(a))) + "\n" for q, a in part))
+            l, out = step_losses(d); x = only(out, "drafter"); assert x, only(out, "log")[-1]
+            print("  ", x[0]); assert x[0]["kind"] == which and x[0]["after"] > 0.2 + x[0]["before"]
+            export("big", "--source", model, "--adapter", os.path.join(d, "result"), "--type", "F16"); export("head", "--source", os.path.join(d, "drafter"), "--type", "Q8_0")
+            asked = [str(q) for q, _ in said[640:643]]; _, words, slow, _ = answers("big-F16.gguf", asked, turns=2)
+            for path in os.path.join(d, "drafter"), os.path.join(work, "out", "head-Q8_0.gguf"):
+                ready, same, fast, each = answers("big-F16.gguf", asked, "--draft", path, "--guess-always", turns=2)
+                print(f"   {which}: {slow:.0f} tokens a second, with it {fast:.0f}, {each:.2f} tokens a pass"); assert ready["draft"]["name"] == dict(eagle3="EAGLE-3", dspark="DSpark")[which] and same == words and each > 1.3, (words, same)
     finally: shutil.rmtree(os.path.join(work, "out"), True)
 def practised():
     # What was practised is what the export holds: matrix by matrix, and in the loss of the file.

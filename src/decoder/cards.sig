@@ -357,9 +357,14 @@ pub const Cards = struct {
         for (c.parts[0..c.count]) |*p| try p.load(pool, room, progress);
     }
     /// See `Part.read`.
-    pub fn read(c: *Cards, x: []f32, turns: []const [2]f32, table_line: usize, ask: decoder.Ask, strengths: []const decoder.Strengths, host: anytype, stop: anytype, to: []f32) (error{Cancelled} || card.Error)!void {
-        if (c.each_layer) return Part.readTogether(c.parts[0..c.count], c.direct, c.piece, x, turns, table_line, ask, strengths, stop, to);
-        for (c.parts[0..c.count]) |*p| try p.read(x, turns, table_line, ask, strengths, host, stop, to);
+    pub fn read(c: *Cards, x: []f32, turns: []const [2]f32, table_line: usize, ask: decoder.Ask, strengths: []const decoder.Strengths, host: anytype, taps: ?*const @import("head.sig").Taps, stop: anytype, to: []f32) (error{Cancelled} || card.Error)!void {
+        if (c.each_layer) return Part.readTogether(c.parts[0..c.count], c.direct, c.piece, x, turns, table_line, ask, strengths, taps, stop, to);
+        for (c.parts[0..c.count]) |*p| try p.read(x, turns, table_line, ask, strengths, host, taps, stop, to);
+    }
+    /// See `Part.wordsOf`.
+    pub fn wordsOf(c: *Cards, n: usize, x: []const f32, to: []f32) card.Error!void {
+        if (!c.each_layer) return c.parts[c.count - 1].wordsOf(n, x, to);
+        for (c.parts[0..c.count]) |*p| try p.wordsOf(n, x, to);
     }
     /// Who has this group of a layer, and which of its own it is there; the
     /// values are counted after the keys.

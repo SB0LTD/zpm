@@ -19,6 +19,7 @@ const guess = @import("guess.sig");
 const blocks = @import("blocks.sig");
 const folder = @import("folder.sig");
 const ears = @import("ears.sig");
+const Head = @import("head.sig").Head;
 pub const chat = @import("chat.sig");
 
 pub const most_context = 1 << 18;
@@ -89,6 +90,8 @@ pub const Engine = struct {
     workers: *Pool = undefined,
     /// The small model that guesses.
     draft: ?*Engine = null,
+    /// Or a head that reads what this model's layers make.
+    ahead: ?*Head = null,
     ears: ?*ears.Ears = null,
     /// The token that stands before a recording.
     sound_begins: u32 = 0,
@@ -279,6 +282,17 @@ pub const Engine = struct {
         }
         // The small model comes first: it gains only when it is fast.
         if (options.draft) |d| if (plan.ahead > 0) {
+            const h = &(try e.space.take(Head, 1))[0];
+            h.* = .{};
+            if (Head.kindAt(&h.memory, d.path) != null) {
+                var why: []const u8 = "";
+                h.open(&e.decoder, m, e.workers, d.path, plan.slots, plan.context, @max(Decoder.linesOf(plan), @max(plan.batch, decoder.batch)), &why) catch
+                    return m.no("the model that guesses can not be used: {s}", .{why[0..@min(why.len, 180)]});
+                e.ahead = h;
+            } else h.close();
+        };
+        errdefer if (e.ahead) |h| h.close();
+        if (options.draft) |d| if (plan.ahead > 0 and e.ahead == null) {
             // It is small: of the cards that were named it gets the first.
             var one = options.cards;
             one.count = @min(1, one.count);
@@ -300,6 +314,7 @@ pub const Engine = struct {
         e.rooms = .init(e.body.bytes);
         try e.decoder.open(m, &e.card, e.workers, plan, &e.rooms);
         e.decoder.engine.exact = options.exact;
+        e.decoder.ahead = e.ahead;
 
         // Every page that the processor needs is read once, so that the first
         // answer does not wait for the disk.
@@ -458,6 +473,7 @@ pub const Engine = struct {
     extern "kernel32" fn SetProcessWorkingSetSize(*anyopaque, usize, usize) callconv(.winapi) c_int;
     pub fn close(e: *Engine, io: std.Io) void {
         if (e.draft) |d| d.close(io);
+        if (e.ahead) |h| h.close();
         if (e.ears) |x| x.close();
         e.pool.stop();
         e.card.close();

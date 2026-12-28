@@ -247,10 +247,13 @@ pub const Kind = enum {
     F16,
     I8,
     U8,
+    I64,
+    BOOL,
     pub fn size(k: Kind) usize {
         return switch (k) {
             .F32 => 4,
             .BF16, .F16 => 2,
+            .I64 => 8,
             else => 1,
         };
     }
@@ -266,6 +269,10 @@ pub const Tensor = struct {
     /// Not empty: comes after each `line` numbers, itself so many at a time.
     beside: []const f32 = &.{},
     line: usize = 0,
+    /// Not 0: the rows are those of so many matrices, and that is said first.
+    stack: usize = 0,
+    /// This is taken from the numbers when they are written in 16 bits.
+    less: f32 = 0,
 
     pub fn size(t: *const Tensor) usize {
         return if (t.numbers.len > 0) (t.numbers.len + t.beside.len) * t.kind.size() else t.bytes.len;
@@ -284,7 +291,9 @@ pub fn writeTensorsOf(f: *Folder, name: []const u8, tensors: []const Tensor, mad
     w.writeAll("}") catch return error.PathTooLong;
     var at: usize = 0;
     for (tensors) |*t| {
-        w.print(",\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d}", .{ t.name, @tagName(t.kind), t.shape[0] }) catch return error.PathTooLong;
+        w.print(",\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ t.name, @tagName(t.kind) }) catch return error.PathTooLong;
+        if (t.stack > 0) w.print("{d},", .{t.stack}) catch return error.PathTooLong;
+        w.print("{d}", .{t.shape[0] / @max(1, t.stack)}) catch return error.PathTooLong;
         if (t.dims == 2) w.print(",{d}", .{t.shape[1]}) catch return error.PathTooLong;
         w.print("],\"data_offsets\":[{d},{d}]}}", .{ at, at + t.size() }) catch return error.PathTooLong;
         at += t.size();
@@ -318,7 +327,7 @@ pub fn writeTensorsOf(f: *Folder, name: []const u8, tensors: []const Tensor, mad
             var i: usize = 0;
             while (i < t.numbers.len) : (i += part.len) {
                 const n = @min(part.len, t.numbers.len - i);
-                for (part[0..n], t.numbers[i..][0..n]) |*o, x| o.* = if (t.kind == .F16) @bitCast(@as(f16, @floatCast(x))) else brain(x);
+                for (part[0..n], t.numbers[i..][0..n]) |*o, x| o.* = if (t.kind == .F16) @bitCast(@as(f16, @floatCast(x - t.less))) else brain(x - t.less);
                 try out.put(std.mem.sliceAsBytes(part[0..n]));
             }
         }

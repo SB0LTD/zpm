@@ -179,7 +179,11 @@ pub const Adapter = struct {
         const what = trouble[0..@min(trouble.len, 100)];
         return switch (err) {
             error.WorkspaceFull => err,
-            error.AdapterTensorUnknown, error.AdapterShapeWrong => m.no("the adapter {s} does not fit this model: {s}", .{ a.name(), what }),
+            error.AdapterTensorUnknown => if (m.experts > 0 and std.mem.indexOf(u8, trouble, ".experts.") != null)
+                m.no("the adapter {s} changes single experts, which only an export can bake in", .{a.name()})
+            else
+                m.no("the adapter {s} does not fit this model: {s}", .{ a.name(), what }),
+            error.AdapterShapeWrong => m.no("the adapter {s} does not fit this model: {s}", .{ a.name(), what }),
             error.AdapterFeatureUnsupported, error.AdapterKindUnsupported => m.no("the adapter {s} uses something that is not known here: {s}", .{ a.name(), what }),
             else => m.no("the adapter {s} can not be read: {s}", .{ a.name(), what }),
         };

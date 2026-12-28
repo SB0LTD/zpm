@@ -616,7 +616,7 @@ pub fn Run(comptime Coder: type) type {
             const s = &r.s;
             const m = &r.m;
             if (r.where == .processor) return "as it was told to";
-            if (card_model.refusal(&m.shape)) |why| return r.stay("{s}", .{why});
+            if (card_model.refusal(&m.shape, most, false)) |why| return r.stay("{s}", .{why});
             r.card.openAt(r.which) catch |e| return r.stay("{s}", .{switch (e) {
                 error.NoDriver, error.NoCard => "there is no NVIDIA card with its driver",
                 error.TooOld => "the NVIDIA card is older than the RTX 30 series",

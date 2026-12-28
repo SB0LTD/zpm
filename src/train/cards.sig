@@ -191,6 +191,15 @@ pub const Row = struct {
     pub fn pass(r: *const Row, line: *const model.Line) Error!void {
         _ = try r.climb(line, null, false);
     }
+    /// As the engine's; the layers are counted over all cards.
+    pub fn passTaps(r: *const Row, line: *const model.Line, taps: *const model.Taps(f32)) Error!void {
+        for (r.engines, 0..) |_, s| {
+            const e = try r.at(s);
+            if (s > 0) e.given = r.handed;
+            try e.passTaps(line, taps);
+            if (s + 1 < r.engines.len) try e.giveOutput(line, r.handed);
+        }
+    }
     pub fn read(r: *const Row, line: *const model.Line, recall: *const model.Recall) Error!void {
         for (r.engines, 0..) |_, s| {
             const e = try r.at(s);

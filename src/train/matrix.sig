@@ -18,6 +18,8 @@ const rows_most = 96;
 /// Columns one part packs.
 const cols_most = 256;
 
+/// The curve that gates the inner numbers of a layer; `gelu` by its tanh form.
+pub const Bend = enum { silu, gelu };
 pub const Kind = enum { real, bf16, f16, boxed };
 
 /// scale b a: a has `rank` rows of `cols`, b rows of `rank`.
@@ -332,6 +334,21 @@ pub fn Matrix(comptime F: type) type {
                 z[i..][0..width].* = x / (splat(1) + expV(-x)) * vec(u, i);
             }
             while (i < z.len) : (i += 1) z[i] = g[i] / (1 + @exp(-g[i])) * u[i];
+        }
+        const root = @sqrt(2.0 / std.math.pi);
+        /// z = the shape's curve of g, times u. (gelu: x/2 times 1 + tanh of
+        /// sqrt(2/pi) (x + 0.044715 x^3), as `gelu_pytorch_tanh`.)
+        pub fn gateBy(bend: Bend, g: []const F, u: []const F, z: []F) void {
+            if (bend == .silu) return gate(g, u, z);
+            for (z, g, u) |*o, x, v| o.* = 0.5 * x * (1 + std.math.tanh(root * (x + 0.044715 * x * x * x))) * v;
+        }
+        pub fn gateBackBy(bend: Bend, g: []const F, u: []const F, dz: []const F, dg: []F, du: []F) void {
+            if (bend == .silu) return gateBack(g, u, dz, dg, du);
+            for (dg, du, dz, g, u) |*ig, *iu, d, x, v| {
+                const t = std.math.tanh(root * (x + 0.044715 * x * x * x));
+                iu.* = d * 0.5 * x * (1 + t);
+                ig.* = d * v * 0.5 * (1 + t + x * (1 - t * t) * root * (1 + 3 * 0.044715 * x * x));
+            }
         }
         /// Writes dg and du from dz.
         pub fn gateBack(g: []const F, u: []const F, dz: []const F, dg: []F, du: []F) void {
