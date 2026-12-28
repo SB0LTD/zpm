@@ -61,6 +61,9 @@ pub const Backend = struct {
     /// Software drawing when there are no shaders; at least the window's
     /// w * h * 4 bytes.
     fallback: []u8,
+    /// Set after `init` instead of a buffer: asked for one the first time
+    /// something has to be drawn in software.
+    more: ?*const fn () []u8,
     last_error: u32,
     /// Of the last render: draw calls and quads.
     draws: u32,
@@ -83,6 +86,7 @@ pub const Backend = struct {
         b.width = 0;
         b.height = 0;
         b.fallback = fallback;
+        b.more = null;
         b.last_error = 0;
         b.draws = 0;
         b.quads = 0;
@@ -217,6 +221,9 @@ pub const Backend = struct {
 
     fn inSoftware(b: *Backend, l: *const canvas.List, images: *const canvas.Images, atlas: *const canvas.Atlas, background: canvas.Color) Error!void {
         const need = @as(usize, l.width) * l.height * 4;
+        if (b.fallback.len < need) if (b.more) |ask| {
+            b.fallback = ask();
+        };
         if (b.fallback.len < need) return error.NoShaders;
         const t = try soft.Target.init(b.fallback[0..need], l.width, l.height);
         t.clear(background);

@@ -192,14 +192,14 @@ pub fn Client(comptime max_message: usize) type {
         head_sse: bool = false,
 
         /// Bytes from the server: `line[taken..have]`.
-        line: [max_message]u8 = undefined,
+        line: services.big.Big([max_message]u8) = .{},
         have: usize = 0,
         taken: usize = 0,
         /// The message in canonical form; results point into it.
-        message: [max_message]u8 = undefined,
+        message: services.big.Big([max_message]u8) = .{},
         value: []const u8 = "",
         request_buf: [max_arguments + (64 << 10)]u8 = undefined,
-        out: [512 << 10]u8 = undefined,
+        out: services.big.Big([512 << 10]u8) = .{},
         out_len: usize = 0,
         out_whole: bool = true,
         /// An interface that came with the answer: its page as a raw JSON
@@ -452,7 +452,7 @@ pub fn Client(comptime max_message: usize) type {
             };
             var put_: Put = .{ .client = self };
             try self.each(method, key, &put_, opts);
-            return .{ .ok = true, .text = self.out[0..self.out_len], .complete = self.out_whole };
+            return .{ .ok = true, .text = self.out.get()[0..self.out_len], .complete = self.out_whole };
         }
 
         // ── Calls ──
@@ -475,7 +475,7 @@ pub fn Client(comptime max_message: usize) type {
             var it: json.Items = .init(json.get(self.value, "content") orelse "[]");
             while (it.next()) |item| self.block(item);
             if (self.out_len == 0) if (json.get(self.value, "structuredContent")) |v| self.put(v);
-            return .{ .ok = !(json.getBool(self.value, "isError") orelse false), .text = std.mem.trimEnd(u8, self.out[0..self.out_len], "\n"), .complete = self.out_whole };
+            return .{ .ok = !(json.getBool(self.value, "isError") orelse false), .text = std.mem.trimEnd(u8, self.out.get()[0..self.out_len], "\n"), .complete = self.out_whole };
         }
 
         pub fn readResource(self: *Self, uri: []const u8, opts: Options) Error!Reply {
@@ -490,7 +490,7 @@ pub fn Client(comptime max_message: usize) type {
             if (self.inputRequired()) return error.NotSupported;
             var it: json.Items = .init(json.get(self.value, "contents") orelse return error.BadMessage);
             while (it.next()) |item| self.resource(item);
-            return .{ .ok = true, .text = self.out[0..self.out_len], .complete = self.out_whole };
+            return .{ .ok = true, .text = self.out.get()[0..self.out_len], .complete = self.out_whole };
         }
 
         /// The page of an interface as a raw JSON string; empty when there is
@@ -518,7 +518,7 @@ pub fn Client(comptime max_message: usize) type {
                 self.put(if (std.mem.eql(u8, shortString(m, "role", &role) orelse "", "assistant")) "[assistant]\n" else "[user]\n");
                 if (json.get(m, "content")) |c| self.block(c);
             }
-            return .{ .ok = true, .text = self.out[0..self.out_len], .complete = self.out_whole };
+            return .{ .ok = true, .text = self.out.get()[0..self.out_len], .complete = self.out_whole };
         }
 
         fn inputRequired(self: *Self) bool {
@@ -565,9 +565,9 @@ pub fn Client(comptime max_message: usize) type {
             self.view = "";
         }
         fn put(self: *Self, bytes: []const u8) void {
-            const piece = text.utf8Prefix(bytes, self.out.len - self.out_len);
+            const piece = text.utf8Prefix(bytes, self.out.get().len - self.out_len);
             if (piece.len < bytes.len) self.out_whole = false;
-            @memcpy(self.out[self.out_len..][0..piece.len], piece);
+            @memcpy(self.out.get()[self.out_len..][0..piece.len], piece);
             self.out_len += piece.len;
         }
         /// A JSON string's text without invisible characters. `request_buf`
@@ -583,7 +583,7 @@ pub fn Client(comptime max_message: usize) type {
             }
             const inner = if (cut.len == raw.len) raw[1 .. raw.len - 1] else cut[1..];
             const value = @import("json_pull").unescape(inner, &self.request_buf) orelse return;
-            const room = self.out[self.out_len..];
+            const room = self.out.get()[self.out_len..];
             const clean = json.plain(value, room.len, room);
             if (clean.len + 3 >= room.len) self.out_whole = false;
             self.out_len += clean.len;
@@ -715,23 +715,23 @@ pub fn Client(comptime max_message: usize) type {
         /// Handle one line if there is one.
         fn pump(self: *Self) Error!bool {
             self.drainErrors();
-            if (std.mem.findScalar(u8, self.line[self.taken..self.have], '\n')) |n| {
+            if (std.mem.findScalar(u8, self.line.get()[self.taken..self.have], '\n')) |n| {
                 const at = self.taken;
                 self.taken += n + 1;
-                const raw = std.mem.trim(u8, self.line[at..][0..n], " \t\r");
+                const raw = std.mem.trim(u8, self.line.get()[at..][0..n], " \t\r");
                 if (raw.len > 0) self.dispatch(raw);
                 return true;
             }
             if (self.taken > 0) {
-                std.mem.copyForwards(u8, self.line[0 .. self.have - self.taken], self.line[self.taken..self.have]);
+                std.mem.copyForwards(u8, self.line.get()[0 .. self.have - self.taken], self.line.get()[self.taken..self.have]);
                 self.have -= self.taken;
                 self.taken = 0;
             }
             return self.fill();
         }
         fn fill(self: *Self) Error!bool {
-            if (self.have == self.line.len) return error.TooBig;
-            const n = self.child.read(.output, self.line[self.have..]) catch return error.Closed;
+            if (self.have == self.line.get().len) return error.TooBig;
+            const n = self.child.read(.output, self.line.get()[self.have..]) catch return error.Closed;
             self.have += n;
             return n > 0;
         }
@@ -760,7 +760,7 @@ pub fn Client(comptime max_message: usize) type {
                     if (n > 0) continue;
                     // It may be waiting for us to read.
                     self.drainErrors();
-                    if (self.have < self.line.len) _ = try self.fill();
+                    if (self.have < self.line.get().len) _ = try self.fill();
                     if (cancel) |c| if (c.requested()) return error.Cancelled;
                     if (sys.monotonicMs() >= until) return error.Timeout;
                     child_mod.sleepMs(1);
@@ -817,7 +817,7 @@ pub fn Client(comptime max_message: usize) type {
             var buf: [20 << 10]u8 = undefined;
             var w: std.Io.Writer = .fixed(&buf);
             self.writeHeaders(&w, method, name, headers) catch return error.TooBig;
-            var sse: http_stream.SseParser = .{ .buf = &self.line };
+            var sse: http_stream.SseParser = .{ .buf = self.line.get() };
             var sink: HttpSink = .{ .client = self, .sse = &sse };
             self.have = 0;
             self.head_status = 0;
@@ -849,7 +849,7 @@ pub fn Client(comptime max_message: usize) type {
             };
             if (!self.head_sse and self.have > 0) {
                 // Error pages in HTML are no answer; the status speaks.
-                const first = std.mem.trimStart(u8, self.line[0..self.have], " \t\r\n");
+                const first = std.mem.trimStart(u8, self.line.get()[0..self.have], " \t\r\n");
                 if (first.len > 0 and first[0] == '{') self.dispatch(first) else if (self.head_status < 300) return error.BadMessage;
             }
         }
@@ -895,11 +895,11 @@ pub fn Client(comptime max_message: usize) type {
                     };
                     return true;
                 }
-                if (bytes.len > c.line.len - c.have) {
+                if (bytes.len > c.line.get().len - c.have) {
                     c.fault = error.TooBig;
                     return false;
                 }
-                @memcpy(c.line[c.have..][0..bytes.len], bytes);
+                @memcpy(c.line.get()[c.have..][0..bytes.len], bytes);
                 c.have += bytes.len;
                 return true;
             }
@@ -917,7 +917,7 @@ pub fn Client(comptime max_message: usize) type {
         fn dispatch(self: *Self, raw: []const u8) void {
             // After the answer `message` is in use.
             if (self.answered != .no and self.want != 0) return;
-            const m = json.canonicalObject(raw, &self.message) catch {
+            const m = json.canonicalObject(raw, self.message.get()) catch {
                 // Many servers print other things too, by mistake.
                 self.junk += 1;
                 if (self.junk > max_junk) self.fault = error.BadMessage;
@@ -1070,7 +1070,7 @@ pub fn Listener(comptime ClientType: type) type {
         }
         fn onEvent(ctx: *anyopaque, event: http_stream.SseEvent) bool {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            const m = json.canonicalObject(event.data, &self.message) catch return true;
+            const m = json.canonicalObject(event.data, self.message.get()) catch return true;
             var buf: [100]u8 = undefined;
             const method = shortString(m, "method", &buf) orelse return true;
             if (json.get(m, "id") == null) self.client.changed(method);

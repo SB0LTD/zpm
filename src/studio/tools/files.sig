@@ -58,9 +58,9 @@ pub const Files = struct {
     /// chats.
     owner: ?u64 = null,
 
-    a: [max_file + 1]u8 = undefined,
-    b: [max_file + 1]u8 = undefined,
-    c: [max_file + 8 * sys.path_max]u8 = undefined,
+    a: services.big.Big([max_file + 1]u8) = .{},
+    b: services.big.Big([max_file + 1]u8) = .{},
+    c: services.big.Big([max_file + 8 * sys.path_max]u8) = .{},
     strings: [4 * max_arguments]u8 = undefined,
     out: [512 << 10]u8 = undefined,
     full: [sys.path_max]u8 = undefined,
@@ -91,7 +91,7 @@ pub const Files = struct {
         const place = try self.shares.locate(chat, path, .read, &self.full);
         const h = try self.shares.open(place, .file);
         defer paths.close(h);
-        const body = try textOf(try load(h, &self.a));
+        const body = try textOf(try load(h, self.a.get()));
         var w: Out = .{ .buf = &self.out };
         var n: usize = 0;
         var at: usize = 0;
@@ -119,7 +119,7 @@ pub const Files = struct {
         const place = try self.shares.locate(chat, path, .read, &self.full);
         const h = try self.shares.open(place, .file);
         defer paths.close(h);
-        return load(h, &self.a);
+        return load(h, self.a.get());
     }
 
     pub fn list(self: *Files, chat: u64, path: []const u8, offset: usize) Error![]const u8 {
@@ -213,7 +213,7 @@ pub const Files = struct {
                 continue;
             };
             defer paths.close(h);
-            const body = textOf(load(h, &self.a) catch {
+            const body = textOf(load(h, self.a.get()) catch {
                 skipped += 1;
                 continue;
             }) catch continue;
@@ -247,9 +247,9 @@ pub const Files = struct {
     /// Get a whole new text ready. Nothing is written yet.
     pub fn prepareWrite(self: *Files, chat: u64, path: []const u8, new: []const u8) Error!Change {
         if (new.len > max_file) return error.TooBig;
-        @memcpy(self.c[0..new.len], new);
+        @memcpy(self.c.get()[0..new.len], new);
         const old = try self.current(chat, path);
-        return self.ready(old, self.c[0..new.len]);
+        return self.ready(old, self.c.get()[0..new.len]);
     }
 
     /// Get edits ready: a JSON array of {old, new, all}. They apply one after
@@ -277,15 +277,15 @@ pub const Files = struct {
             if (!all and std.mem.findPos(u8, now, first + 1, from) != null) return error.NotUnique;
             const n = now.len - count * from.len + count * to.len;
             if (n > max_file) return error.TooBig;
-            const room: []u8 = if (other) &self.b else self.c[0..max_file];
+            const room: []u8 = if (other) self.b.get() else self.c.get()[0..max_file];
             _ = std.mem.replace(u8, now, from, to, room);
             now = room[0..n];
             other = !other;
         }
         if (!any) return error.BadArguments;
         if (!other) {
-            @memcpy(self.c[0..now.len], now);
-            now = self.c[0..now.len];
+            @memcpy(self.c.get()[0..now.len], now);
+            now = self.c.get()[0..now.len];
         }
         return self.ready(old, now);
     }
@@ -315,7 +315,7 @@ pub const Files = struct {
         self.pending.ready = false;
         const h = self.shares.open(place, .file) catch |err| return if (err == error.NotFound) null else err;
         defer paths.close(h);
-        return try load(h, &self.a);
+        return try load(h, self.a.get());
     }
 
     fn ready(self: *Files, old: ?[]const u8, new: []const u8) Error!Change {
@@ -372,7 +372,7 @@ pub const Files = struct {
         if (paths.openBelow(parent, name, .file, .existing)) |h| {
             defer paths.close(h);
             const expected = before orelse return error.Changed;
-            if (!std.mem.eql(u8, &digest(try load(h, &self.b)), &expected)) return error.Changed;
+            if (!std.mem.eql(u8, &digest(try load(h, self.b.get())), &expected)) return error.Changed;
             if (try attributes(h) & 1 != 0) return error.ReadOnly;
             var need: u32 = 0;
             if (NtQuerySecurityObject(h, 4, &security, security.len, &need) != 0) return error.AccessDenied;
@@ -421,11 +421,11 @@ pub const Files = struct {
         const old: []const u8 = if (change.before != null) old: {
             const h = try self.shares.open(place, .file);
             defer paths.close(h);
-            break :old try load(h, &self.a);
+            break :old try load(h, self.a.get());
         } else "";
         if (change.before) |d| if (!std.mem.eql(u8, &digest(old), &d)) return error.Changed;
         // The new text is in `c`; the copy is put together in `b`.
-        const room: []u8 = &self.b;
+        const room: []u8 = self.b.get();
         var w = json.Writer.init(room);
         w.beginObject();
         w.field("path", change.path);
@@ -454,7 +454,7 @@ pub const Files = struct {
     /// changed it since, or when the folder is not shared for writing now.
     pub fn undo(self: *Files, id: u64) Error!void {
         var buf: [sys.path_max]u8 = undefined;
-        const raw = sys.readFile(try self.undoPath(id, &buf), &self.c) catch return error.NoSnapshot;
+        const raw = sys.readFile(try self.undoPath(id, &buf), self.c.get()) catch return error.NoSnapshot;
         const line = std.mem.findScalar(u8, raw, '\n') orelse return error.NoSnapshot;
         const head = raw[0..line];
         const old = raw[line + 1 ..];
@@ -470,7 +470,7 @@ pub const Files = struct {
             defer paths.close(root);
             const h = paths.openToDelete(root, place.rest) catch |err| return if (err == error.NotFound) error.Changed else err;
             defer paths.close(h);
-            if (!std.mem.eql(u8, &digest(try load(h, &self.a)), &after)) return error.Changed;
+            if (!std.mem.eql(u8, &digest(try load(h, self.a.get())), &after)) return error.Changed;
             try deleteHandle(h);
         } else try self.put(place, old, after);
         self.drop(id);
@@ -490,7 +490,7 @@ pub const Files = struct {
     };
     pub fn look(self: *Files, id: u64, name: *[sys.path_max]u8) Error!Look {
         var buf: [sys.path_max]u8 = undefined;
-        const raw = sys.readFile(try self.undoPath(id, &buf), &self.c) catch return error.NoSnapshot;
+        const raw = sys.readFile(try self.undoPath(id, &buf), self.c.get()) catch return error.NoSnapshot;
         const line = std.mem.findScalar(u8, raw, '\n') orelse return error.NoSnapshot;
         const head = raw[0..line];
         var out: Look = .{
@@ -502,7 +502,7 @@ pub const Files = struct {
         const place = self.belongs(head, chatOf(head) orelse return error.NoSnapshot, out.path) catch |err| return if (err == error.OtherChat) err else out;
         if (self.shares.open(place, .file)) |h| {
             defer paths.close(h);
-            out.now = digest(load(h, &self.a) catch return out);
+            out.now = digest(load(h, self.a.get()) catch return out);
         } else |err| if (err != error.NotFound) return out;
         out.closed = false;
         return out;
@@ -512,7 +512,7 @@ pub const Files = struct {
     /// back as it is now. `id` is used up.
     pub fn flip(self: *Files, id: u64, now_ms: i64) Error!u64 {
         var buf: [sys.path_max]u8 = undefined;
-        const raw = sys.readFile(try self.undoPath(id, &buf), &self.c) catch return error.NoSnapshot;
+        const raw = sys.readFile(try self.undoPath(id, &buf), self.c.get()) catch return error.NoSnapshot;
         const line = std.mem.findScalar(u8, raw, '\n') orelse return error.NoSnapshot;
         const head = raw[0..line];
         const old = raw[line + 1 ..];
@@ -526,12 +526,12 @@ pub const Files = struct {
         const now: []const u8 = if (gone) "" else now: {
             const h = self.shares.open(place, .file) catch |err| return if (err == error.NotFound) error.Changed else err;
             defer paths.close(h);
-            break :now try load(h, &self.a);
+            break :now try load(h, self.a.get());
         };
         if (!gone and !std.mem.eql(u8, &digest(now), &after)) return error.Changed;
         // The way back first; without it nothing is touched.
         const back = (@as(u64, @intCast(@max(now_ms, 0))) << 10) | (sys.randomU64() & 1023);
-        var w = json.Writer.init(&self.b);
+        var w = json.Writer.init(self.b.get());
         w.beginObject();
         w.field("path", path);
         w.key("created");
@@ -545,16 +545,16 @@ pub const Files = struct {
         w.field("after", &std.fmt.bytesToHex(digest(old), .lower));
         w.endObject();
         w.raw("\n");
-        if (w.overflow or now.len > self.b.len - w.len) return error.TooBig;
-        @memcpy(self.b[w.len..][0..now.len], now);
-        sys.writeFileAtomic(try self.undoPath(back, &buf), self.b[0 .. w.len + now.len]) catch return error.IoFailed;
+        if (w.overflow or now.len > self.b.get().len - w.len) return error.TooBig;
+        @memcpy(self.b.get()[w.len..][0..now.len], now);
+        sys.writeFileAtomic(try self.undoPath(back, &buf), self.b.get()[0 .. w.len + now.len]) catch return error.IoFailed;
         errdefer self.drop(back);
         if (created) {
             const root = try paths.Shares.openShare(place);
             defer paths.close(root);
             const h = paths.openToDelete(root, place.rest) catch |err| return if (err == error.NotFound) error.Changed else err;
             defer paths.close(h);
-            if (!std.mem.eql(u8, &digest(try load(h, &self.a)), &after)) return error.Changed;
+            if (!std.mem.eql(u8, &digest(try load(h, self.a.get())), &after)) return error.Changed;
             try deleteHandle(h);
         } else try self.put(place, old, if (gone) null else after);
         self.drop(id);
@@ -582,7 +582,7 @@ pub const Files = struct {
     /// goes with it.
     pub fn adopt(self: *Files, id: u64, from: u64, to: u64) Error!void {
         var buf: [sys.path_max]u8 = undefined;
-        const raw = sys.readFile(try self.undoPath(id, &buf), &self.a) catch return error.NoSnapshot;
+        const raw = sys.readFile(try self.undoPath(id, &buf), self.a.get()) catch return error.NoSnapshot;
         const head = raw[0 .. std.mem.findScalar(u8, raw, '\n') orelse return error.NoSnapshot];
         if ((chatOf(head) orelse return error.NoSnapshot) != from) return error.OtherChat;
         const old = std.fmt.bytesToHex(std.mem.toBytes(from), .lower);
@@ -608,7 +608,7 @@ pub const Files = struct {
         for (ids[0..count]) |id| {
             if (n == out.len) break;
             var buf: [sys.path_max]u8 = undefined;
-            const file = sys.readFile(try self.undoPath(id, &buf), &self.c) catch continue;
+            const file = sys.readFile(try self.undoPath(id, &buf), self.c.get()) catch continue;
             const head = file[0 .. std.mem.findScalar(u8, file, '\n') orelse continue];
             if (names.len - used < sys.path_max) break;
             const path = json.getString(head, "path", names[used..]) orelse continue;

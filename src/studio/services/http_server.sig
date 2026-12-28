@@ -18,6 +18,7 @@
 //! One thread per connection slot; a slot that only waits for its client's
 //! next request gives way when a new connection needs it.
 const std = @import("std");
+const Big = @import("big.sig").Big;
 const worker = @import("worker_thread");
 const tls_serve = @import("tls_serve.sig");
 const net = @import("net_socket.sig");
@@ -440,7 +441,7 @@ pub fn Server(comptime config: Config) type {
             headers: [config.max_headers]Header = undefined,
             path_buf: [2048]u8 = undefined,
             path: []const u8 = "",
-            body: [config.body_bytes]u8 = undefined,
+            body: Big([config.body_bytes]u8) = .{},
             body_mode: enum { none, exact, chunked } = .none,
             body_left: u64 = 0,
             chunk_first: bool = true,
@@ -757,7 +758,7 @@ pub fn Server(comptime config: Config) type {
                 if (!r.stream_body) {
                     var n: usize = 0;
                     while (true) {
-                        const got = self.readBody(self.body[n..]) catch |err| {
+                        const got = self.readBody(self.body.get()[n..]) catch |err| {
                             res.keep_alive = false;
                             return switch (err) {
                                 error.BodyTooLarge => res.fail(413, "body_too_large", "The request body is too large."),
@@ -769,7 +770,7 @@ pub fn Server(comptime config: Config) type {
                         if (got == 0) break;
                         n += got;
                     }
-                    req.body = self.body[0..n];
+                    req.body = self.body.get()[0..n];
                 }
                 try r.handler(server.ctx, req, res);
                 if (res.mode == .none) return error.BadResponse;
