@@ -2376,7 +2376,7 @@ fn round20Attach() !void {
 /// (DetachAddConstraintIfNeeded; alter_table.sql, round 23).
 fn detachedChecks() !void {
     reset();
-    const checks = "SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid, true), convalidated FROM pg_constraint WHERE contype = 'c' ORDER BY 1, 2";
+    const checks = "SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid, true), convalidated FROM pg_constraint WHERE contype = 'c' AND conrelid <> 0 ORDER BY 1, 2";
     try run("CREATE TABLE dr (a int) PARTITION BY RANGE (a)");
     try run("CREATE TABLE dr1 PARTITION OF dr FOR VALUES FROM (0) TO (100)");
     try run("INSERT INTO dr VALUES (5)");
