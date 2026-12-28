@@ -164,6 +164,7 @@
    "options": [
     {"id": "memory", "name": "Memory", "help": "Automatic keeps as many of the model's layers on the graphics card as the size and length of the clip leave room for. Low sends all of them there for each step: it takes less of its memory and more time.", "kind": "choice", "choices": ["Automatic", "Low"]},
     {"id": "anyway", "name": "Go on without enough memory", "help": "Takes more of the graphics card's memory than is free, which Windows then lends from main memory: that can be very slow.", "kind": "toggle"},
+    {"id": "loras", "name": "LoRA files", "help": "Files that teach the model a style or a movement, each with a strength from -2 to 2: \"C:\\Files\\drone.safetensors 0.8; other 1\". They must be made for Wan 2.1 1.3B; those for 14B do not fit. A name without a folder is looked for in the folder loras beside the model's files. At most 8 together.", "kind": "text"},
     {"id": "transformer_file", "name": "File of the clip model", "help": "Another build of the same model, as a GGUF file of 6, 8, 16 or 32 bits a weight. Empty: transformer.gguf in the model's folder.", "kind": "text"},
     {"id": "encoder_file", "name": "File of the text encoder", "help": "Another build of UMT5-XXL, as a GGUF file. Empty: text_encoder.gguf in the model's folder.", "kind": "text"},
     {"id": "vae_file", "name": "File of the picture coder (VAE)", "help": "A .safetensors file with the same parts. Empty: vae.safetensors in the model's folder.", "kind": "text"},
