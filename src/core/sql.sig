@@ -115,6 +115,7 @@ const planner_module = @import("sql/planner.sig");
 const network = @import("sql/network.sig");
 const catalog_module = @import("sql/catalog.sig");
 const tsql_module = @import("sql/tsql.sig");
+const join_hash = @import("sql/join_hash.sig");
 const information_schema = @import("sql/information_schema.sig");
 const information_schema_rows = @import("sql/information_schema_rows.sig");
 const system_views = @import("sql/system_views.sig");
@@ -10679,6 +10680,7 @@ pub fn Database(comptime config: Config) type {
                 joined = try self.joinedRows(source, items.root, items.offsets, snap);
             };
             var ctx = self.evalContext(source);
+            if (joined) |*join| join.hash = try self.hashJoined(&ctx, join, sources.?.where);
             var row_scratch: [3]S.VersionRowScratch = undefined;
             const bound_table = &self.tables[table_index];
             var mapped: [3]E.Row = undefined;
@@ -10773,6 +10775,7 @@ pub fn Database(comptime config: Config) type {
                 if (fresh) X.resetWork(work);
                 joined = try self.joinedRows(source, items.root, items.offsets, snap);
                 self.statementQueries(&queries, source, snap, false, &ctx);
+                if (items.quals == null or !items.quals.?.on) joined.?.hash = try self.hashJoined(&ctx, &joined.?, items.where);
             };
             if (joined != null) {} else if (!list.output and self.returningQueries(list)) {
                 self.statementQueries(&queries, source, snap, fresh, &ctx);
@@ -10883,7 +10886,9 @@ pub fn Database(comptime config: Config) type {
                 old = &with_system;
             };
             var found: ?[*]const Cell = null;
-            for (0..join.list.count) |index| {
+            if (join.hash) |*hash| {
+                found = try self.hashedRow(ctx, &join, hash, where, old);
+            } else for (0..join.list.count) |index| {
                 if (memo) |held| if (!held.kept.isSet(index)) continue;
                 const row = X.rowAt(&self.workspace.query, join.list, index);
                 for (1..items + 1) |relation| ctx.tuple[relation] = row + join.offsets[relation];
@@ -49809,7 +49814,76 @@ pub fn Database(comptime config: Config) type {
 
         /// UPDATE FROM / DELETE USING source rows, materialized once per
         /// statement execution under the statement snapshot.
-        const Joined = struct { list: X.List, offsets: *const [config.relations]u16, split: ?*Split = null };
+        const Joined = struct { list: X.List, offsets: *const [config.relations]u16, split: ?*Split = null, hash: ?JoinHash = null };
+
+        /// The source rows hashed by the columns WHERE equates with the
+        /// target's (join_hash.sig): a target row meets only the source rows
+        /// of its key, in list order, and WHERE still judges each.
+        const JoinHash = struct { keys: join_hash.Keys, table: join_hash.Table };
+        const JoinProbes = join_hash.Probes(config);
+
+        /// Hashes `join`'s rows for `where`; without an equality to hash by,
+        /// with a conjunct that could fail, or without room, every pair is
+        /// judged as before. The table stays until the statement ends.
+        noinline fn hashJoined(self: *Self, ctx: *E.Context, join: *const Joined, where: u16) Error!?JoinHash {
+            const rows: usize = join.list.count;
+            if (where == ast.none or join.split != null or rows < 16) return null;
+            const work = &self.workspace.query;
+            if (join_hash.Table.refsNeeded(rows) > (work.ref_high - work.ref_low) / 2) return null;
+            const pool = self.workspace.pool();
+            var keys: join_hash.Keys = .{};
+            const found = for (1..config.relations) |relation| {
+                var all: join_hash.Keys = .{};
+                if (!JoinProbes.collect(pool, where, relation, &all)) continue;
+                for (all.probe[0..all.count], all.build[0..all.count]) |probe, build| {
+                    // Only the target's own columns: another source item's
+                    // belong to the same joined row.
+                    if (pool.nodes[probe].level != 0 or pool.nodes[probe].relation != 0) continue;
+                    keys.probe[keys.count] = probe;
+                    keys.build[keys.count] = build;
+                    keys.count += 1;
+                }
+                if (keys.count != 0) break true;
+            } else false;
+            if (!found) return null;
+            const at = work.ref_low;
+            work.ref_low += join_hash.Table.refsNeeded(rows);
+            const table = join_hash.Table.init(work.refs[0..], at, rows);
+            var position = rows;
+            while (position != 0) {
+                position -= 1;
+                try self.session.checkpoint();
+                const row = X.rowAt(work, join.list, position);
+                for (1..config.relations) |relation| ctx.tuple[relation] = row + join.offsets[relation];
+                if (try joinCode(ctx, keys.build[0..keys.count])) |code| table.insert(work.refs[0..], @intCast(position), code) else table.skip(work.refs[0..], @intCast(position));
+            }
+            return .{ .keys = keys, .table = table };
+        }
+
+        /// The hash of a row's key columns, null when one is NULL.
+        fn joinCode(ctx: *const E.Context, ids: []const u16) Error!?u64 {
+            var code = join_hash.seed;
+            for (ids) |id| {
+                var scratch: Cell = undefined;
+                code = JoinProbes.cellCode(code, try E.evalRef(ctx, id, &scratch)) orelse return null;
+            }
+            return code;
+        }
+
+        /// The first joined row of `cells`' key that WHERE keeps, installed
+        /// in `ctx`.
+        fn hashedRow(self: *Self, ctx: *E.Context, join: *const Joined, hash: *const JoinHash, where: u16, cells: ?[*]const Cell) Error!?[*]const Cell {
+            const work = &self.workspace.query;
+            ctx.row = cells;
+            const code = (try joinCode(ctx, hash.keys.probe[0..hash.keys.count])) orelse return null;
+            var position = hash.table.head(work.refs[0..], code);
+            while (position != join_hash.absent) : (position = hash.table.next(work.refs[0..], position, code)) {
+                const row = X.rowAt(work, join.list, position);
+                for (1..config.relations) |relation| ctx.tuple[relation] = row + join.offsets[relation];
+                if (try X.keep(ctx, where, cells)) return row;
+            }
+            return null;
+        }
 
         /// The state of a WHERE taken apart (B.JoinQuals): `count` source
         /// rows are left once the source's own filter ran.
@@ -50004,6 +50078,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 return false;
             }
+            if (join.hash) |*hash| return (try self.hashedRow(ctx, &join, hash, where, cells)) != null;
             for (0..join.list.count) |index| {
                 const row = X.rowAt(&self.workspace.query, join.list, index);
                 for (1..config.relations) |relation| ctx.tuple[relation] = row + join.offsets[relation];
@@ -50039,6 +50114,7 @@ pub fn Database(comptime config: Config) type {
                 const row = (try self.currentOfRow(source, cursor, update.table)) orelse return 0;
                 return self.updateSlot(slot, &ctx, &row_scratch, update, row, snap, joined, place);
             }
+            if (joined) |*join| join.hash = try self.hashJoined(&ctx, join, update.where);
             switch (try X.candidates(&ctx, table, update.key, snap)) {
                 .empty => {},
                 .slot => |hit| affected += try self.updateSlot(slot, &ctx, &row_scratch, update, hit.row, snap, joined, place),
@@ -50347,6 +50423,7 @@ pub fn Database(comptime config: Config) type {
                 const row = (try self.currentOfRow(source, cursor, delete.table)) orelse return 0;
                 return self.deleteSlot(slot, &ctx, &row_scratch, delete, row, snap, joined, place);
             }
+            if (joined) |*join| join.hash = try self.hashJoined(&ctx, join, delete.where);
             switch (try X.candidates(&ctx, table, delete.key, snap)) {
                 .empty => {},
                 .slot => |hit| affected += try self.deleteSlot(slot, &ctx, &row_scratch, delete, hit.row, snap, joined, place),

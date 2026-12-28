@@ -159,6 +159,8 @@ pub fn Exec(comptime config: types.Config) type {
             keyed_mask: u32 = 0,
             keyed_used: u32 = 0,
             keyed_cells: u32 = 0,
+            /// A data-modifying statement asked for the memo once.
+            asked: bool = false,
             keyed_hits: u32 = 0,
             keyed_runs: u32 = 0,
         };
@@ -857,6 +859,12 @@ pub fn Exec(comptime config: types.Config) type {
             /// their table (PERF-02): only for a query statement, whose rows
             /// are all computed before anything is written.
             memo_allowed: bool = false,
+            /// The expressions of a data-modifying statement
+            /// (StatementQueries). Its snapshot does not see its own
+            /// writes, so a correlated subquery may keep the same memos
+            /// (memoReady, keyedRows) once a second row asks; they leave
+            /// room for the statement and never decide that it fails.
+            writes: bool = false,
             /// What the statement's expression pool holds (poolState).
             pool_state: PoolState = .unknown,
             /// The running block's operators may be replayed (repeatable).
@@ -5135,7 +5143,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// free cells for its entries.
             fn keyedOpen(self: *Query, p: *const B.Plan, cache: *Cache) void {
                 cache.keyed = .unusable;
-                if (self.work.written_only or !self.memo_allowed or p.param_count == 0 or p.param_count == B.param_overflow or p.carry or p.locking or
+                if (self.work.written_only or !(self.memo_allowed or self.writes) or p.param_count == 0 or p.param_count == B.param_overflow or p.carry or p.locking or
                     p.function != none or self.poolState() == .effects) return;
                 const work = self.work;
                 const free_refs = work.ref_high - work.ref_low;
@@ -5186,7 +5194,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// while it reads its input), and `counted` then charges a
             /// run that must scan the table to the rescan limit.
             noinline fn memoReady(self: *Query, p: *const B.Plan, outer: ?*const E.Context, counted: bool) Error!?*Cache {
-                if (!self.memo_allowed or !p.correlated or outer == null or p.source_count != 1 or p.general_join or p.where == none) return null;
+                if (!(self.memo_allowed or self.writes) or !p.correlated or outer == null or p.source_count != 1 or p.general_join or p.where == none) return null;
                 const source = &p.sources[0];
                 const table_index = source.table orelse return null;
                 if (source.sample_method != 0 or source.lateral or source.key != none) return null;
@@ -5194,11 +5202,16 @@ pub fn Exec(comptime config: types.Config) type {
                 if (indexedSource(table, source)) return null;
                 const plan_id = self.planIndexOf(p) orelse return null;
                 const cache = &self.work.cache[plan_id];
+                if (cache.memo == .none and self.writes and !cache.asked) {
+                    cache.asked = true;
+                    return null;
+                }
                 if (cache.memo == .none) {
                     cache.memo = .unusable;
                     var keys: JH.Keys = .{};
                     if (!JHP.collect(self.pool, p.where, 0, &keys)) return null;
                     if (!try self.buildMemo(cache, source, table, keys, outer)) {
+                        if (self.writes) return null;
                         cache.limited = true;
                         // Not all its rows fit hashed: a class of keys at
                         // a time (memoPart). The written form of a
@@ -5261,7 +5274,8 @@ pub fn Exec(comptime config: types.Config) type {
                 const n: usize = list.count;
                 const total = n + JH.Table.refsNeeded(n);
                 const work = self.work;
-                if (work.ref_high - work.ref_low < total) return false;
+                const room = work.ref_high - work.ref_low;
+                if (total > (if (self.writes) room / 2 else room)) return false;
                 work.ref_high -= total;
                 const rows: List = .{ .start = @intCast(work.ref_high), .count = list.count };
                 @memcpy(work.refs[rows.start..][0..n], self.handles(list));
@@ -19516,7 +19530,7 @@ pub fn Exec(comptime config: types.Config) type {
                     self.active = session.*;
                     self.active.value_bytes = &work.values;
                 }
-                self.runner = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &self.active, .work = work };
+                self.runner = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &self.active, .work = work, .writes = true };
                 self.runner.hook = .{ .ptr = &self.runner, .run = Query.subquery, .column_name = Query.wholeRowName };
                 ctx.hook = &self.runner.hook;
             }
