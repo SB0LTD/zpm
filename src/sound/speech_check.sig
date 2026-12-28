@@ -4,10 +4,14 @@
 //!   speech_check MODEL_FOLDER REFERENCE_FOLDER [--card] [--many] [part ...]
 //!
 //! --many: the network for 23 languages, whose reference is another folder.
+//! The part "letters" alone needs no network: it opens the letter tables only
+//! and takes a second (speech_reference.py --many --letters makes what it
+//! compares with, a sentence for each language).
 //! Without --card the processor does all the work. Prints a line for each
 //! result, and PASS or FAIL at the end; a part that compared nothing is a
 //! failure. The last part, "say", needs no reference: a sentence is spoken
-//! twice with the same seed, and as REFERENCE_FOLDER/said.f32 it can be
+//! twice with the same seed, with --many also one in Hebrew, German and
+//! Japanese, and as REFERENCE_FOLDER/said.f32 (said_he.f32 ...) they can be
 //! heard (24 kHz, one channel, numbers of 32 bits).
 const std = @import("std");
 const process = @import("sig_process");
@@ -41,6 +45,10 @@ var failed = false;
 var compared: usize = 0;
 var folder: []const u8 = "";
 var many = false;
+
+const few_words = "tokenizer.json";
+const many_words = "grapheme_mtl_merged_expanded_v1.json";
+const chinese_keys = "Cangjie5_TC.json";
 
 fn pathOf(name: []const u8, out: *[1200]u8) ![]const u8 {
     return std.fmt.bufPrint(out, "{s}/{s}", .{ folder, name });
@@ -110,15 +118,23 @@ pub fn main(init: std.process.Init) !u8 {
     }
     if (count < 2) return error.MissingFolders;
     folder = folders[1];
+    const s = &Static.speaker;
+    if (wanted.count() == 1 and wanted.contains(.letters)) {
+        s.letters.open(try map(folders[0], if (many) many_words else few_words)) catch |err| return trouble(err);
+        if (many) s.letters.openChinese(try map(folders[0], chinese_keys)) catch |err| return trouble(err);
+        check(s, folders[0], .letters) catch |err| return trouble(err);
+        if (compared == 0) failed = true;
+        std.debug.print("{s}: {d} comparisons\n", .{ if (failed) "FAIL" else "PASS", compared });
+        return @intFromBool(failed);
+    }
     try Static.pool.start(12);
     defer Static.pool.stop();
-    const s = &Static.speaker;
     s.read(.{
         .painter = try map(folders[0], "s3gen.safetensors"),
         .impression = try map(folders[0], "ve.safetensors"),
         .teller = if (many) map(folders[0], "t3_mtl23ls_v3.safetensors") catch try map(folders[0], "t3_mtl23ls_v2.safetensors") else try map(folders[0], "t3_cfg.safetensors"),
-        .letters = try map(folders[0], if (many) "grapheme_mtl_merged_expanded_v1.json" else "tokenizer.json"),
-        .chinese = if (many) try map(folders[0], "Cangjie5_TC.json") else "",
+        .letters = try map(folders[0], if (many) many_words else few_words),
+        .chinese = if (many) try map(folders[0], chinese_keys) else "",
     }) catch |err| return trouble(err);
     if (on_card) try Static.card.open();
     defer if (on_card) Static.card.close();
@@ -195,8 +211,10 @@ fn check(s: *speech.Speech, model: []const u8, part: Part) !void {
             const all = try std.Io.Dir.cwd().readFile(io, try pathOf("in_texts.txt", &room), &Static.texts);
             var each = std.mem.tokenizeScalar(u8, all, '\n');
             var i: usize = 0;
+            var met: [speech.letters.languages.len]bool = @splat(false);
             while (each.next()) |line| : (i += 1) {
                 const cut = std.mem.indexOfScalar(u8, line, '|') orelse return error.BadReference;
+                for (speech.letters.languages, &met) |l, *m| m.* = m.* or std.mem.eql(u8, l.code, line[0..cut]);
                 const ids = try s.letters.encode(line[cut + 1 ..], line[0..cut], &Static.ids);
                 var name: [32]u8 = undefined;
                 const want = try reference(try std.fmt.bufPrint(&name, "letters_{d}", .{i}), &Static.want);
@@ -210,6 +228,10 @@ fn check(s: *speech.Speech, model: []const u8, part: Part) !void {
                 if (!good) failed = true;
                 std.debug.print("letters {s}: {d} of {d}, the first {d} the same: {s}\n", .{ line[0..cut], ids.len, want.len, same, if (good) "ok" else "WRONG" });
             }
+            if (many) for (speech.letters.languages, met) |l, m| if (!m) {
+                failed = true;
+                std.debug.print("letters {s}: there is no sentence in {s}: WRONG\n", .{ l.code, l.name });
+            };
         },
         .own => {
             try s.own(try map(model, "conds.pt"), &Static.voice);
@@ -217,28 +239,10 @@ fn check(s: *speech.Speech, model: []const u8, part: Part) !void {
         },
         .tell => {
             try s.own(try map(model, "conds.pt"), &Static.voice);
-            const ids = try numbers("in_ids", &Static.ids);
-            const h = &s.maker.hand;
-            const t = &s.teller;
-            // The weights are shortened to bf16 on the processor, too.
-            const limit = 3e-2;
-            const guidance = 0.5;
-            // One line alone, as without guidance.
-            try t.begin(h, &Static.voice.told, 0.7, ids, false);
-            try t.ask(h, 0);
-            try compare("line_text", &t.logits[0], limit);
-            try t.begin(h, &Static.voice.told, 0.7, ids, true);
-            try t.ask(h, 0);
-            try compare("line_text", &t.logits[0], limit);
-            try compare("line_none", &t.logits[1], limit);
-            var follows: [32]u16 = undefined;
-            const after = try numbers("in_follows", &follows);
-            for (0..after.len + 1) |i| {
-                try t.ask(h, guidance);
-                var name: [32]u8 = undefined;
-                try compare(try std.fmt.bufPrint(&name, "next_{d}", .{i}), &t.logits[0], limit);
-                if (i < after.len) try t.follow(h, after[i], i);
-            }
+            // The names of a language's files begin with it.
+            const none = [_][]const u8{""};
+            const three = [_][]const u8{ "he_", "de_", "ja_" };
+            for (if (many) @as([]const []const u8, &three) else &none) |own| try tellOne(s, own);
         },
         .say => {
             try s.own(try map(model, "conds.pt"), &Static.voice);
@@ -257,10 +261,60 @@ fn check(s: *speech.Speech, model: []const u8, part: Part) !void {
             const good = !made[0].endless and seconds > 1.5 and seconds < 8 and loud > 0.005 and loud < 0.5 and made[0].sound.len == made[1].sound.len;
             if (!good) failed = true;
             std.debug.print("said: {d:.2} s, loudness {d:.3}, the second time as long: {}: {s}\n", .{ seconds, loud, made[0].sound.len == made[1].sound.len, if (good) "ok" else "WRONG" });
-            var room: [1200]u8 = undefined;
-            const file = try std.Io.Dir.cwd().createFile(io, try pathOf("said.f32", &room), .{});
-            defer file.close(io);
-            try file.writePositionalAll(io, std.mem.sliceAsBytes(made[0].sound), 0);
+            try keep("said.f32", made[0].sound);
+            // How it sounds only a listener can tell; that each comes to its
+            // end, and by itself, is what is looked at here.
+            if (many) for ([_][3][]const u8{
+                .{ "he", "\u{5e9}\u{5b8}\u{5c1}\u{5dc}\u{5d5}\u{5b9}\u{5dd} \u{5dc}\u{5b0}\u{5db}\u{5bb}\u{5dc}\u{5bc}\u{5b8}\u{5dd}, \u{5d4}\u{5b7}\u{5d9}\u{5bc}\u{5d5}\u{5b9}\u{5dd} \u{5d9}\u{5d5}\u{5b9}\u{5dd} \u{5d9}\u{5b8}\u{5e4}\u{5b6}\u{5d4}.", "said_he.f32" },
+                .{ "de", "Guten Morgen, heute ist ein sch\u{f6}ner Tag.", "said_de.f32" },
+                .{ "ja", "\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}\u{3001}\u{304d}\u{3087}\u{3046}\u{306f} \u{3044}\u{3044} \u{3066}\u{3093}\u{304d}\u{3067}\u{3059}\u{3002}", "said_ja.f32" },
+            }) |x| {
+                // Without guidance: the voice is an English one, and its
+                // accent is not to come along.
+                const one = try s.say(&Static.voice, x[1], x[0], &.{ .seed = 11, .guidance = 0 }, null, &Static.said[1]);
+                const length = @as(f64, @floatFromInt(one.sound.len)) / speech.rate;
+                const fine = !one.endless and length > 1 and length < 9;
+                compared += 1;
+                if (!fine) failed = true;
+                std.debug.print("said in {s}: {d:.2} s, to its end: {}: {s}\n", .{ x[0], length, !one.endless, if (fine) "ok" else "WRONG" });
+                try keep(x[2], one.sound);
+            };
         },
+    }
+}
+fn keep(name: []const u8, x: []const f32) !void {
+    var room: [1200]u8 = undefined;
+    const file = try std.Io.Dir.cwd().createFile(io, try pathOf(name, &room), .{});
+    defer file.close(io);
+    try file.writePositionalAll(io, std.mem.sliceAsBytes(x), 0);
+}
+/// The network, number by number, for the text of the files `own`...
+fn tellOne(s: *speech.Speech, own: []const u8) !void {
+    var room: [32]u8 = undefined;
+    const ids = try numbers(try std.fmt.bufPrint(&room, "{s}in_ids", .{own}), &Static.ids);
+    const h = &s.maker.hand;
+    const t = &s.teller;
+    // The weights are shortened to bf16 on the processor, too.
+    const limit = 3e-2;
+    const guidance = 0.5;
+    var name: [32]u8 = undefined;
+    const with = try std.fmt.bufPrint(&room, "{s}line_text", .{own});
+    // One line alone, as without guidance.
+    try t.begin(h, &Static.voice.told, 0.7, ids, false);
+    try t.ask(h, 0);
+    try compare(with, &t.logits[0], limit);
+    try t.begin(h, &Static.voice.told, 0.7, ids, true);
+    try t.ask(h, 0);
+    try compare(with, &t.logits[0], limit);
+    try compare(try std.fmt.bufPrint(&name, "{s}line_none", .{own}), &t.logits[1], limit);
+    var follows: [32]u16 = undefined;
+    const after = try numbers("in_follows", &follows);
+    for (0..after.len + 1) |i| {
+        try t.ask(h, guidance);
+        try compare(try std.fmt.bufPrint(&name, "{s}next_{d}", .{ own, i }), &t.logits[0], limit);
+        // Where the text's followers looked. Shares answer to the shortened
+        // weights more than what comes out of 30 layers does.
+        if (many and i != 0) try compare(try std.fmt.bufPrint(&name, "{s}look_{d}", .{ own, i }), try t.looked(h, Static.got[0..teller.looks_most]), 5e-2);
+        if (i < after.len) try t.follow(h, after[i], i);
     }
 }

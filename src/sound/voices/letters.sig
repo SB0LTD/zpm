@@ -4,10 +4,10 @@
 //!
 //! What is done to a text follows Chatterbox (MIT License, Copyright (c)
 //! 2025 Resemble AI: tts.py and mtl_tts.py, punc_norm; models/tokenizers/
-//! tokenizer.py), written anew here. Three of its steps need programs of
+//! tokenizer.py), written anew here. Four of its steps need programs of
 //! other people and are not here: vowel signs put into Hebrew, stress put
-//! into Russian, and Chinese characters of Japanese read aloud. Its own
-//! program also goes on without them.
+//! into Russian, Chinese characters of Japanese read aloud, and blanks put
+//! between Chinese words. Its own program also goes on without them.
 //!
 //! The file's words and joins are read by the rules of the `tokenizers`
 //! package (Apache-2.0): special names first, then runs of letters, joined
@@ -293,6 +293,38 @@ pub const Letters = struct {
             inside = letter(c);
         }
     }
+    /// The signs behind a Hebrew letter as the makers' program for them
+    /// writes them, from which the model was taught: the dot of shin or sin,
+    /// the dot inside, the vowel, and then others. Unicode's order of signs,
+    /// which taking letters apart gives, is the other way round. (All of
+    /// them have two bytes.)
+    fn hebrewSigns(x: []u8) void {
+        var i: usize = 0;
+        while (i + 1 < x.len) : (i += 1) {
+            if (signRank(x[i..]) == null) continue;
+            // Each goes back past those that stand after it.
+            var end = i;
+            while (signRank(x[end..])) |rank| : (end += 2) {
+                var at = end;
+                while (at > i and signRank(x[at - 2 ..]).? > rank) : (at -= 2) std.mem.swap([2]u8, x[at - 2 ..][0..2], x[at..][0..2]);
+            }
+            i = end - 1;
+        }
+    }
+    /// Null: no Hebrew sign begins here.
+    fn signRank(x: []const u8) ?u8 {
+        // U+0591 to U+05BF, and U+05C0 to U+05C7.
+        if (x.len < 2 or !((x[0] == 0xd6 and x[1] >= 0x91) or (x[0] == 0xd7 and x[1] <= 0x87))) return null;
+        const c = (@as(u16, x[0] & 0x1f) << 6) | (x[1] & 0x3f);
+        return switch (c) {
+            0x5c1, 0x5c2 => 0,
+            0x5bc => 1,
+            0x5b0...0x5bb, 0x5c7 => 2,
+            // Marks of writing, which are no signs.
+            0x5be, 0x5c0, 0x5c3, 0x5c6 => null,
+            else => 3,
+        };
+    }
     fn letter(c: u21) bool {
         return switch (unicode.generalCategory(c)) {
             .Lu, .Ll, .Lt, .Lm, .Lo, .Mn => true,
@@ -310,6 +342,7 @@ pub const Letters = struct {
         try w.put(start);
         if (language.len != 0) {
             x = try self.apart(x);
+            if (std.mem.eql(u8, language, "he")) hebrewSigns(x);
             var name: [8]u8 = undefined;
             try w.put(self.find(std.fmt.bufPrint(&name, "[{s}]", .{language}) catch return error.NotText) orelse return error.BadTokenizer);
         }
@@ -436,6 +469,11 @@ test "voices: a text's marks and letters to numbers" {
     try t.expectEqualSlices(u16, &.{ 255, 725, 733, 734, 760, 2064, 733, 734, 2064, 9, 0 }, try S.l.encode("\u{4e00}\u{4e01}", "zh", &S.out));
     try t.expectError(error.NotText, S.l.encode("\xff", "", &S.out));
     try t.expectError(error.TooLong, S.l.encode("ttttttt", "", S.out[0..5]));
+    // Shin with its dot, a dot inside and a vowel; then a mark of writing, and
+    // a letter with two signs that already stand as they should.
+    var signs = "\u{5e9}\u{5b8}\u{5bc}\u{5c1}\u{5be}\u{5d1}\u{5bc}\u{5b0} a".*;
+    Letters.hebrewSigns(&signs);
+    try t.expectEqualStrings("\u{5e9}\u{5c1}\u{5bc}\u{5b8}\u{5be}\u{5d1}\u{5bc}\u{5b0} a", &signs);
     try t.expectEqualStrings("he", guess("abc \u{5d0}"));
     try t.expectEqualStrings("ja", guess("\u{4e00}\u{3042}"));
     try t.expectEqualStrings("zh", guess("\u{4e00}"));

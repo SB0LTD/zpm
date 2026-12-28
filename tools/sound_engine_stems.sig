@@ -5,6 +5,8 @@
 //! KimberleyJSN/melbandroformer; a model whose id ends in "-four" has
 //! model.safetensors of HiDolen/Mini-BS-RoFormer-18M in it. The results are
 //! as long as the recording, at 44.1 kHz, with one channel if it has one.
+//! The recording is read and the results are written while it goes on, so
+//! its length costs time and room on the disk, and no memory.
 const std = @import("std");
 const media = @import("media_protocol");
 const sound = @import("sound_gen");
@@ -23,6 +25,21 @@ const rate = separator.rate;
 var maker: separator.Separator = undefined;
 /// The separator's room on this side.
 var here: ?[]align(4096) u8 = null;
+var change: delivery.Change = undefined;
+
+/// Seconds the network looks at together, as the option "piece" names them.
+const pieces = [_]struct { []const u8, usize }{ .{ "4 s", 4 }, .{ "6 s", 6 }, .{ "8 s", 8 }, .{ "12 s", 12 }, .{ "16 s", 16 } };
+comptime {
+    for (pieces, separator.lengths) |x, y| std.debug.assert(x[1] == y);
+}
+/// Samples of a piece; null: there is no such length. Without a word 8
+/// seconds, with which both networks were taught.
+fn pieceOf(name: []const u8) ?usize {
+    if (name.len == 0) return separator.whole_piece;
+    return for (pieces) |x| {
+        if (std.mem.eql(u8, x[0], name)) break x[1] * rate;
+    } else null;
+}
 
 /// Before the card is closed.
 pub fn close() void {
@@ -42,7 +59,6 @@ const Sink = struct {
     outputs: [max_results]engine.Output = undefined,
     n: usize = 0,
     parts: usize,
-    sound: [2][]const f32,
     alone: bool,
     /// Samples louder than a file can hold.
     over: u64 = 0,
@@ -51,28 +67,29 @@ const Sink = struct {
     const max_results = 5;
     var some: [2 * 8192]f32 = undefined;
 
-    fn take(raw: *anyopaque, part: usize, from: usize, left: []const f32, right: []const f32) error{Cancelled}!void {
+    /// The bits come in their order, so each is written behind the last one.
+    fn take(raw: *anyopaque, part: usize, _: usize, made: [2][]const f32, heard: [2][]const f32) error{Cancelled}!void {
         const s: *Sink = @ptrCast(@alignCast(raw));
-        s.write(part, from, left, right, false) catch |err| return s.stop(err);
+        s.write(&s.outputs[part], made, null) catch |err| return s.stop(err);
         // Whatever is not the voice, so that both together are the recording.
-        if (s.n > s.parts) s.write(part, from, left, right, true) catch |err| return s.stop(err);
+        if (s.n > s.parts) s.write(&s.outputs[s.parts], made, heard) catch |err| return s.stop(err);
     }
     fn stop(s: *Sink, err: anyerror) error{Cancelled} {
         s.failed = err;
         return error.Cancelled;
     }
-    fn write(s: *Sink, part: usize, from: usize, left: []const f32, right: []const f32, rest: bool) !void {
-        const to = &s.outputs[if (rest) s.parts else part];
+    /// `made`, or what it leaves of `heard`.
+    fn write(s: *Sink, to: *engine.Output, made: [2][]const f32, heard: ?[2][]const f32) !void {
         var done: usize = 0;
-        while (done < left.len) {
-            const n: usize = @min(some.len / 2, left.len - done);
+        while (done < made[0].len) {
+            const n: usize = @min(some.len / 2, made[0].len - done);
             const wide: usize = if (s.alone) 1 else 2;
             for (0..n) |i| {
-                var l = left[done + i];
-                var r = right[done + i];
-                if (rest) {
-                    l = s.sound[0][from + done + i] - l;
-                    r = s.sound[1][from + done + i] - r;
+                var l = made[0][done + i];
+                var r = made[1][done + i];
+                if (heard) |x| {
+                    l = x[0][done + i] - l;
+                    r = x[1][done + i] - r;
                 }
                 if (s.alone) {
                     some[i] = (l + r) / 2;
@@ -98,6 +115,17 @@ const Channel = struct {
         return s.info.sample(s.data[@as(usize, @intCast(i)) * n ..][0..n], c.which);
     }
 };
+/// The file at the network's rate, read where the separator is at work.
+const Reading = struct {
+    file: *const engine.Recording,
+    alone: bool,
+
+    fn read(raw: *anyopaque, from: usize, out: [2][]f32) void {
+        const r: *Reading = @ptrCast(@alignCast(raw));
+        change.fill(&Channel{ .file = r.file, .which = 0 }, from, out[0]);
+        if (r.alone) @memcpy(out[1], out[0]) else change.fill(&Channel{ .file = r.file, .which = 1 }, from, out[1]);
+    }
+};
 
 pub fn work(job: *Job, which: usize) !void {
     const r = job.run;
@@ -109,20 +137,16 @@ pub fn work(job: *Job, which: usize) !void {
     if (r.source.len == 0) return job.refuse(.input_invalid, "There is no recording to take apart.");
     var file = try engine.Recording.open(job, r.source);
     defer file.close();
-    if (file.seconds() > separator.max_seconds) return job.refuse(.input_too_large, std.fmt.comptimePrint("The recording has at most {d} minutes.", .{separator.max_seconds / 60}));
+    if (file.seconds() > separator.max_seconds) return job.refuse(.input_too_large, std.fmt.comptimePrint("The recording has at most {d} hours.", .{separator.max_seconds / 3600}));
     if (file.seconds() < 0.1) return job.refuse(.input_invalid, "The recording is too short.");
-    const from = file.source.rate;
-    const n = delivery.raisedLength(file.source.frames, from, rate);
     const alone = file.source.info.channels == 1;
-    const memory = System.take(n * 4 * @as(usize, if (alone) 1 else 2)) catch return job.refuse(.out_of_memory, "There is not enough memory for a recording of this length.");
-    defer System.give(memory);
-    const all = std.mem.bytesAsSlice(f32, memory);
-    var both: [2][]const f32 = undefined;
-    for (&both, 0..) |*x, ear| x.* = if (ear == 1 and alone) both[0] else delivery.atRate(&Channel{ .file = &file, .which = ear }, file.source.frames, from, rate, all[ear * n ..][0..n]);
     try ready(job, which);
+    change.init(file.source.rate, rate);
+    var reading: Reading = .{ .file = &file, .alone = alone };
+    const recording: separator.Recording = .{ .context = &reading, .samples = delivery.raisedLength(file.source.frames, file.source.rate, rate), .read = &Reading.read };
 
     const parts = maker.former.c.parts;
-    var sink: Sink = .{ .job = job, .parts = parts.len, .sound = both, .alone = alone };
+    var sink: Sink = .{ .job = job, .parts = parts.len, .alone = alone };
     defer for (sink.outputs[0..sink.n]) |*x| x.leave();
     var results: [Sink.max_results]Result = undefined;
     var count: usize = 0;
@@ -146,7 +170,7 @@ pub fn work(job: *Job, which: usize) !void {
         x.channels = if (alone) 1 else 2;
     }
     var tell: Tell = .{ .job = job };
-    maker.split(both, if (Static.options.overlap orelse false) separator.more_overlap else separator.usual_overlap, .{ .context = &tell, .say = &Tell.say }, .{ .context = &sink, .take = &Sink.take }) catch |err| return sink.failed orelse failed(job, err);
+    maker.split(recording, if (Static.options.overlap orelse false) separator.more_overlap else separator.usual_overlap, .{ .context = &tell, .say = &Tell.say }, .{ .context = &sink, .take = &Sink.take }) catch |err| return sink.failed orelse failed(job, err);
     if (sink.over != 0) try say(.{ .note = .{ .id = r.id, .text = print("{d} samples were louder than a file can hold and were cut to that. A softer recording avoids it.", .{sink.over}) } });
     for (results[0..count], 1..) |*x, item| {
         job.item = @intCast(item);
@@ -156,10 +180,11 @@ pub fn work(job: *Job, which: usize) !void {
     }
 }
 
-/// Loads the model, if it is not there.
+/// Loads the model, if it is not there or was loaded for shorter pieces.
 fn ready(job: *Job, which: usize) !void {
+    const piece = pieceOf(Static.options.piece) orelse return job.refuse(.unsupported_option, "The model has no pieces of this length.");
     const stop: @FieldType(gen.device.Device, "stop") = .{ .context = job, .requested = &Job.stop };
-    if (engine.loaded.which == which) {
+    if (engine.loaded.which == which and maker.fit(piece)) {
         // (each run has its own job)
         maker.device.stop = stop;
         return;
@@ -175,6 +200,7 @@ fn ready(job: *Job, which: usize) !void {
     try engine.openFiles(job, try engine.folderOf(job, which), &.{separator.former.Config.of(model).file}, &bytes);
     try say(.{ .loading = .{ .fraction = 0 } });
     maker = .{};
+    maker.piece = piece;
     maker.read(model, bytes[0]) catch |err| return failed(job, err);
     const need = maker.need(&engine.pool, !engine.on_processor) catch |err| return failed(job, err);
     maker.whole = need;
@@ -195,10 +221,11 @@ fn ready(job: *Job, which: usize) !void {
     engine.loaded.which = which;
     engine.loaded.load_ms = (engine.now() - from) / std.time.ns_per_ms;
     var facts: @FieldType(media.Event.Ready, "facts") = .{};
-    var text: [64]u8 = undefined;
+    var text: [2][64]u8 = undefined;
     const list = [_]media.Event.Fact{
         .{ .name = "Runs on", .value = if (engine.on_processor) "the processor, for tests" else Static.card.name },
-        .{ .name = "Memory set aside", .value = std.fmt.bufPrint(&text, "{d:.1} GB", .{engine.gigabytes(need)}) catch unreachable },
+        .{ .name = "Memory set aside", .value = std.fmt.bufPrint(&text[0], "{d:.1} GB", .{engine.gigabytes(need)}) catch unreachable },
+        .{ .name = "Pieces of at most", .value = std.fmt.bufPrint(&text[1], "{d} s", .{piece / rate}) catch unreachable },
     };
     for (list) |x| facts.add(x) catch unreachable;
     try say(.{ .ready = .{ .model = id, .load_ms = engine.loaded.load_ms, .facts = facts } });

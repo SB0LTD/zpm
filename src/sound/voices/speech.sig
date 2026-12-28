@@ -174,7 +174,8 @@ pub const Speech = struct {
 
     pub const Said = struct {
         sound: []f32,
-        /// No end was found in 40 seconds.
+        /// No end was found in 40 seconds, or the voice did not get on in
+        /// the text.
         endless: bool,
     };
     /// One piece of a text. `language`: "" for the English model.
@@ -183,7 +184,7 @@ pub const Speech = struct {
         const read_ = try self.letters.encode(text, language, &ids);
         var tell: Telling = .{ .watch = watch };
         const got = try self.teller.say(&self.maker.hand, &v.told, read_, a, .{ .context = &tell, .say = &Telling.say }, &self.numbers);
-        const endless = got.len == self.numbers.len;
+        const endless = got.len == self.numbers.len or self.teller.stuck;
         // The last number is made just before the end is found, and is often
         // noise: the makers' newer program leaves it out.
         const n = got.len -| 1;

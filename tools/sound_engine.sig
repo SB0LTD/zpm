@@ -452,6 +452,7 @@ pub const Options = struct {
     match: ?bool = null,
     // Recordings taken apart.
     overlap: ?bool = null,
+    piece: []const u8 = "",
     // Speech with intensity.
     intensity: ?f64 = null,
     // Scenes and sounds: what else is heard.
