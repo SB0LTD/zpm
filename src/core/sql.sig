@@ -4341,6 +4341,40 @@ pub fn Database(comptime config: Config) type {
                 }
             }
 
+            /// The tables whose rows the bound statement can read, as a
+            /// writer's exclusion scope (docs/SQL_PUBLISH_BESIDE_READERS.md),
+            /// or null when it may read more than the rows of tables its
+            /// plans name: views and catalog relations, sequences, kept
+            /// key plans and results. A long read states it once, from its
+            /// execution poll. It holds until this context's request ends:
+            /// a request has one text and one snapshot, and what binding it
+            /// again would resolve only DDL changes, which waits for every
+            /// reader. What a plan is run with beside these (definitions,
+            /// enum labels, locks) only such writers change as well.
+            pub fn readScope(self:*const Context) ?reader_exclusion.Scope {
+                const db=self.database orelse return null;
+                if(self.preparation_error!=null or self.snapshot.epoch!=0) return null;
+                var scope:reader_exclusion.Scope=0;
+                const plan=if(self.prepared) |*bound| bound else return null;
+                switch(plan.*) {
+                    .simple=>|*select| if(select.table) |table| {scope|=S.scopeOf(&db.tables[table]);},
+                    .general=>{},
+                    .primary_key,.cached=>return null,
+                }
+                for(self.workspace.plans.items[0..self.workspace.plans.len]) |*block| {
+                    if(block.dml!=B.no_dml) return null;
+                    if(block.function!=ast.none) switch(block.series) {
+                        .none,.integer,.numeric,.timestamp,.unnest,.subscripts,.json_table,.json_set,.set_function,.keywords=>{},
+                        else=>return null,
+                    };
+                    for(block.sources[0..block.source_count]) |*item| {
+                        if(item.view!=null or item.sequence!=null) return null;
+                        if(item.table) |table| scope|=S.scopeOf(&db.tables[table]);
+                    }
+                }
+                return scope & ~reader_exclusion.unstated;
+            }
+
             /// Typed datetime conversions use the frozen zone. Named-zone
             /// input parsing can call the embedding's mutable resolver.
             fn callArguments(nodes: []const ast.Node, first: u16) usize {
@@ -6403,16 +6437,24 @@ pub fn Database(comptime config: Config) type {
 
         /// Infallible publication: stamps every write, advances csn, releases
         /// every lock and frees the slot.
+        /// The commit's record is durable by now (early_publication: its
+        /// readers' replies wait for it). The readers of the tables it wrote
+        /// are out while the stamps, the tables' single-version state and
+        /// the csn move; readers of other tables stay in
+        /// (docs/SQL_PUBLISH_BESIDE_READERS.md).
         pub fn publishCommit(self: *Self, slot: u16) void {
             // Stamps, the csn advance, lock release and reclamation.
-            reader_exclusion.require();
+            const outer = reader_exclusion.enter(self.commitScope(slot));
+            defer reader_exclusion.leave(outer);
             const tx = &self.txs[slot];
             const wrote = tx.write_len != 0;
             self.database_stats.xact_commit +%= 1;
             if (tx.xid_assigned or wrote) self.recordFinishedXid(tx.epoch, false);
             if (tx.structural) self.catalog_epoch +%= 1;
             if (wrote) {
-                self.csn = M.stamp(self, slot, self.csn + 1);
+                // The one store that makes the commit visible, after every
+                // stamp: a snapshot that has this csn finds them all.
+                @atomicStore(u64, &self.csn, M.stamp(self, slot, self.csn + 1), .release);
             }
             self.endSessionTransaction(slot, true);
             M.releaseLocks(self, slot, 0);
@@ -6423,6 +6465,12 @@ pub fn Database(comptime config: Config) type {
             // The record (if any) carried every pending log-ahead value.
             tx.seq_dirty = .{};
             self.seq_carried = .{};
+        }
+
+        /// The tables whose readers have to be out while transaction `slot`
+        /// publishes (or is undone).
+        pub fn commitScope(self: *const Self, slot: u16) reader_exclusion.Scope {
+            return M.writeScope(self, slot, 0);
         }
 
         /// PERF-05: a READ COMMITTED transaction block that has written
@@ -6473,6 +6521,8 @@ pub fn Database(comptime config: Config) type {
         /// Sequence log-ahead values are not rolled back: they are carried.
         pub fn abort(self: *Self, slot: u16) void {
             if (!self.active(slot)) return;
+            const outer = reader_exclusion.enter(self.commitScope(slot));
+            defer reader_exclusion.leave(outer);
             self.database_stats.xact_rollback +%= 1;
             const tx = &self.txs[slot];
             if (tx.xid_assigned or tx.write_len != 0) self.recordFinishedXid(tx.epoch, true);
@@ -10738,7 +10788,9 @@ pub fn Database(comptime config: Config) type {
         /// held snapshot must be added here: horizon() derives from it.
         fn snapshotPoints(self: *const Self, points: *SnapshotPoints) void {
             // Every horizon is computed with readers drained and their lazy
-            // snapshots registered: reclamation follows.
+            // snapshots registered: reclamation follows. In a section of
+            // some tables the readers still in read others: what they may
+            // see of those stays, and the section reclaims its own only.
             reader_exclusion.require();
             points.len = 0;
             points.add(self.csn);
@@ -10773,7 +10825,9 @@ pub fn Database(comptime config: Config) type {
             var points: SnapshotPoints = undefined;
             self.snapshotPoints(&points);
             M.reclaim(self, slot, points.horizon());
-            self.reclaimTables(points.csns[0]);
+            // What DDL dropped is freed with every reader out: they are most
+            // of the time, and a later commit does it otherwise.
+            if (reader_exclusion.holds(reader_exclusion.everything)) self.reclaimTables(points.csns[0]);
         }
 
         /// `count` new versions fit in a user table, reclaiming versions
@@ -10784,6 +10838,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         noinline fn reclaimForVersions(self: *const Self, table: *S.Table, count: usize) Error!void {
+            const outer = reader_exclusion.enter(S.scopeOf(table));
+            defer reader_exclusion.leave(outer);
             var points: SnapshotPoints = undefined;
             self.snapshotPoints(&points);
             S.ensureVersionsAt(table, count, points.horizon()) catch |err| {
@@ -10815,6 +10871,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         noinline fn reclaimForRowSlot(self: *const Self, table: *S.Table) Error!void {
+            const outer = reader_exclusion.enter(S.scopeOf(table));
+            defer reader_exclusion.leave(outer);
             var points: SnapshotPoints = undefined;
             self.snapshotPoints(&points);
             S.ensureRowSlotAt(table, points.horizon()) catch |err| {

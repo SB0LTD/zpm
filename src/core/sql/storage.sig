@@ -2019,6 +2019,15 @@ pub fn Storage(comptime config: types.Config) type {
             return versions <= entryLimit();
         }
 
+        /// The exclusion scope of `table`'s rows, versions, indexes and scan
+        /// projection (exclusive.sig): one bit of its place among the table
+        /// slots, the same for the writer that changes them and the reader
+        /// that says it reads them. Slots of several stores may share one.
+        pub fn scopeOf(table: *const Table) exclusive.Scope {
+            const place = (@intFromPtr(table) / @sizeOf(Table)) % exclusive.table_bits;
+            return exclusive.unstated | (@as(exclusive.Scope, 1) << @intCast(place));
+        }
+
         fn clearIndex(table: *Table, which: usize) void {
             exclusive.require();
             if (table.indexes[which].hash) @memset(slotsOf(table, which), 0) else @memset(runOf(table, which)[0..node_words], 0);
@@ -2990,7 +2999,10 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         fn treeInsert(table: *Table, which: usize, version: u32) void {
-            exclusive.require();
+            // Entries shift inside a node and nodes split in place: only the
+            // readers of this table can be walking them.
+            const outer = exclusive.enter(scopeOf(table));
+            defer exclusive.leave(outer);
             const index = &table.indexes[which];
             const run = runOf(table, which);
             var scratch: VersionRowScratch = undefined;
