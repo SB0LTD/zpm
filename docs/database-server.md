@@ -78,7 +78,10 @@ A connection with a T-SQL front end declares `runs_tsql = true` and
 `TsqlRunner`. The session then hands it batches, `sp_executesql` and prepared
 statements and procedure calls (`start`, `declare`), writes its events (`next`,
 `moreRows`) as tokens and returns OUTPUT parameters from its variables
-(`value`). `execute` and `describe` take the engine's SQL either way.
+(`parameterAt`). Descriptions and server cursors ask it for a preview and use
+the statement it gives, so no T-SQL reaches the engine as it was written. The
+runner's texts and values lie in the session's RPC buffers while it runs
+(`frontBuffers`). `execute` and `describe` take the engine's SQL either way.
 
 These are bounded compatibility subsets, not complete SQL dialect or catalog
 implementations. PostgreSQL optionally enforces SCRAM-SHA-256: import `scram`,
