@@ -34,6 +34,8 @@ const join_radix = @import("join_radix.sig");
 const scan_linear = @import("scan_linear.sig");
 const lattice = @import("fact_lattice.sig");
 const scan_expr = @import("scan_expr.sig");
+const scan_batch = @import("scan_batch.sig");
+const scan_zones = @import("scan_zones.sig");
 const builtin = @import("builtin");
 const Error = types.Error;
 const none = ast.none;
@@ -213,6 +215,8 @@ pub fn Exec(comptime config: types.Config) type {
             /// Star joins (starGroup): plans, dimension rows that entered a
             /// map, and fact rows folded.
             star_plans: usize = 0,
+            /// Scans folded a zone at a time (scan_batch.sig).
+            batch_scans: usize = 0,
             star_dimension_rows: usize = 0,
             star_selected_rows: usize = 0,
             gathered_rows: usize = 0,
@@ -468,6 +472,10 @@ pub fn Exec(comptime config: types.Config) type {
             /// Helper lanes for large fact scans; kept across resets. Null
             /// runs every scan on the statement's thread.
             lanes: ?LaneHook = null,
+            /// Filtered and star-joined folds of at least this many slots go
+            /// a zone at a time (scan_batch.sig); kept across resets. The
+            /// largest usize keeps every fold row by row (measurements).
+            batch_min_rows: usize = 4 * lane_chunk_rows,
             /// A projected filter run ahead of its statement (prematch): its
             /// matches are refs[0..count]; the statement's select takes them.
             prematched: ?Prematch = null,
@@ -8092,18 +8100,21 @@ pub fn Exec(comptime config: types.Config) type {
                 predicate: CompactPredicate, lane_stats: *FactLaneStats) u64 {
                 if (predicate.membership) |bitmap| {
                     const column = S.scanColumn(table, predicate.column);
-                    const plane: S.NullPlane = if (predicate.nonnull) null else S.nonnullPlane(table, predicate.column);
+                    if (bitmap.len == 0) return 0;
                     var selected = selected_mask;
+                    if (!predicate.nonnull) selected &= S.nonnullBlock(table, predicate.column, start, count);
                     var matches: u64 = 0;
                     while (selected != 0) {
                         const index = @ctz(selected);
                         selected &= selected - 1;
-                        const slot = start + index;
-                        if (!S.present(plane, slot)) continue;
-                        const offset = @as(u64, @bitCast(column.get(slot))) -% @as(u64, @bitCast(predicate.value));
-                        if (offset / 64 >= bitmap.len) continue;
-                        if (bitmap[@intCast(offset / 64)] & (@as(u64, 1) << @intCast(offset % 64)) == 0) continue;
-                        matches |= @as(u64, 1) << @intCast(index);
+                        const offset = @as(u64, @bitCast(column.get(start + index))) -% @as(u64, @bitCast(predicate.value));
+                        // Whether a key is a member is close to random: no
+                        // branch depends on it.
+                        const word = offset / 64;
+                        const inside = word < bitmap.len;
+                        const bits = bitmap[if (inside) @intCast(word) else 0];
+                        const member = (bits >> @intCast(offset % 64)) & @intFromBool(inside);
+                        matches |= member << @intCast(index);
                     }
                     return matches;
                 }
@@ -8115,6 +8126,95 @@ pub fn Exec(comptime config: types.Config) type {
                 const matched = selected_mask & predicateMask(table, start, count, predicate, &rejected);
                 lane_stats.rejected += rejected;
                 return matched;
+            }
+
+            /// scan_batch.sig's view of the predicates, states and expression
+            /// programs of these kernels.
+            const BatchOps = struct {
+                pub const Predicate = CompactPredicate;
+                pub const Programs = FoldPrograms;
+                pub const Aggregate = FactorAggregate;
+                pub const Stats = FactLaneStats;
+                pub const header = factor_header;
+                pub const max_predicates = config.predicates * 2;
+                pub const live = liveMask;
+                pub const refine = laneRefineMask;
+                pub const mask = predicateMask;
+                pub const compare = compareBlock;
+                /// What a zone's hull decides for all `count` slots from
+                /// `start`. Equality stays with the finer presence filter.
+                pub fn zone(table: *const S.Table, start: usize, count: usize, predicate: *const CompactPredicate) scan_zones.Outcome {
+                    if (predicate.list_count != 0 or predicate.membership != null or (predicate.op == .eq and predicate.presence)) return .compare;
+                    return S.zoneOutcome(table, predicate.column, start, count, switch (predicate.op) {
+                        .eq => .eq, .ne => .ne, .lt => .lt, .le => .le, .gt => .gt, .ge => .ge, else => return .compare,
+                    }, predicate.value);
+                }
+            };
+            const Batch = scan_batch.Batch(S, BatchOps);
+
+            /// Large folds go a zone at a time. Small ones keep the row
+            /// kernels, whose setup is a few instructions.
+            fn batches(self: *const Query, table: *const S.Table, state_bytes: usize) bool {
+                return scan_batch.supported and table.scan_high >= self.work.batch_min_rows and state_bytes <= math.maxInt(u32);
+            }
+
+            /// A fold's aggregates as the batch kernel takes them. `extras`
+            /// is empty, or starGroup's additions for each aggregate.
+            fn batchItems(table: *const S.Table, items: []const FoldItem, nonnull: []const bool, programs: *const FoldPrograms, extras: []const StarExtra, out: []Batch.Item) void {
+                for (items, nonnull, out, 0..) |item, all_present, *into, index| {
+                    into.* = .{ .column = item.column, .program = item.program, .nonnull = all_present, .kind = switch (item.kind) {
+                        .count_star => .count_star,
+                        .count => .count,
+                        .sum_integer, .sum_wide => .sum,
+                        .min => .min,
+                        .max => .max,
+                    } };
+                    if (extras.len != 0) {
+                        const extra = extras[index];
+                        if (extra.constant) into.constant = extra.value;
+                        into.condition_head = extra.condition_head;
+                        into.condition_count = extra.condition_count;
+                        into.else_zero = extra.else_zero;
+                        if (extra.distinct) {
+                            into.distinct = true;
+                            into.low = extra.low;
+                            into.words = extra.words;
+                            into.bitmap = extra.bitmap;
+                        }
+                    }
+                    if (into.kind != .sum) continue;
+                    if (into.constant) |value| {
+                        into.narrow = Batch.fits(table.summary.rows, value, value);
+                    } else if (item.program != FoldItem.no_program) {
+                        const program = &programs.items[item.program];
+                        into.narrow = Batch.fits(table.summary.rows, program.low, program.high);
+                    } else {
+                        const bounds = table.integer_bounds[item.column];
+                        if (bounds.known) into.narrow = Batch.fits(table.summary.rows, bounds.low, bounds.high);
+                    }
+                }
+            }
+
+            /// A dimension map in the form that keeps a large scan's probes
+            /// in the nearest cache: one bit per key when every qualifying
+            /// key has the same class, one byte while the classes fit it.
+            /// Rewriting costs about a nanosecond per key, so only for scans
+            /// of many more rows than keys.
+            fn batchMap(self: *Query, map: []const u32, classes: usize, rows: usize) Error!Batch.Map {
+                const wide: Batch.Map = .{ .wide = map.ptr };
+                if (classes > 255 or rows / 8 < map.len) return wide;
+                const words = if (classes == 1) (map.len + 63) / 64 else (map.len + 7) / 8;
+                const count = (words * 8 + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+                if (count > (self.work.cell_high - self.work.cell_low) / 8) return wide;
+                const memory: [*]u64 = @ptrCast(@alignCast(&self.work.cells[try self.cells(count)]));
+                @memset(memory[0..words], 0);
+                if (classes == 1) {
+                    for (map, 0..) |class, offset| memory[offset / 64] |= @as(u64, @intFromBool(class != 0)) << @intCast(offset % 64);
+                    return .{ .bits = memory };
+                }
+                const bytes: [*]u8 = @ptrCast(memory);
+                for (map, bytes[0..map.len]) |class, *stored| stored.* = @intCast(class);
+                return .{ .narrow = bytes };
             }
 
             /// The fact fold of factorGroup over a range of slots, into one
@@ -8135,6 +8235,8 @@ pub fn Exec(comptime config: types.Config) type {
                 main: [*]u8,
                 shadow: [*]u8,
                 lane_bytes: usize,
+                /// Folds a zone at a time instead (scan_batch.sig).
+                batch: ?*const Batch.Spec = null,
                 stats: [max_scan_lanes]FactLaneStats = @splat(.{}),
                 fn lane(scan: *const FactorScan, index: usize) [*]u8 {
                     return if (index == 0) scan.main else scan.shadow + (index - 1) * scan.lane_bytes;
@@ -8147,6 +8249,10 @@ pub fn Exec(comptime config: types.Config) type {
                     const table = scan.table;
                     var lane_stats = scan.stats[index];
                     defer scan.stats[index] = lane_stats;
+                    if (scan.batch) |spec| {
+                        Batch.range(spec, states, start, end, &lane_stats);
+                        return true;
+                    }
                     var block = start;
                     while (block < end) : (block += 64) {
                         const count = @min(@as(usize, 64), end - block);
@@ -8720,7 +8826,29 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                     const helpers = self.laneHelpersFor(table.scan_high, factor_scan.lane_bytes);
                     factor_scan.shadow = try self.laneStates(helpers, factor_scan.lane_bytes);
+                    var batch_items: [config.block_aggregates]Batch.Item = undefined;
+                    const batch_keys = [_]Batch.Key{.{ .column = join_key.column, .low = bounds.low, .span = span, .nulls = if (key_nonnull) .none else .drop }};
+                    const no_programs: FoldPrograms = .{};
+                    const batch_spec: Batch.Spec = .{ .table = table, .dense = dense, .predicates = predicates[0..predicate_count], .programs = &no_programs,
+                        .keys = &batch_keys, .items = batch_items[0..p.agg_count], .stride = stride };
+                    if (self.batches(table, bytes)) {
+                        var folds: [config.block_aggregates]FoldItem = undefined;
+                        var all_present: [config.block_aggregates]bool = undefined;
+                        for (transitions[0..p.agg_count], 0..) |transition, index| {
+                            folds[index] = .{ .column = transition.column, .kind = switch (transition.kind) {
+                                .count_star => .count_star,
+                                .count => .count,
+                                .sum_integer => .sum_integer,
+                                .sum_wide => .sum_wide,
+                            } };
+                            all_present[index] = factor_scan.planes[index] == null;
+                        }
+                        batchItems(table, folds[0..p.agg_count], all_present[0..p.agg_count], &no_programs, &.{}, batch_items[0..p.agg_count]);
+                        factor_scan.batch = &batch_spec;
+                        self.work.stream_stats.batch_scans += 1;
+                    }
                     const lanes = try self.runLanes(FactorScan, &factor_scan, table.scan_high, helpers);
+                    if (factor_scan.batch) |spec| for (0..lanes) |index| Batch.finish(spec, factor_scan.lane(index), span);
                     for (0..lanes) |index| {
                         const lane_stats = factor_scan.stats[index];
                         self.work.stream_stats.rows += lane_stats.rows;
@@ -9946,10 +10074,16 @@ pub fn Exec(comptime config: types.Config) type {
                     programs:*const FoldPrograms,
                     keyed:bool,key_column:u16,key_nonnull:bool,low:i64,span:usize,dense:bool,
                     main:[*]u8,shadow:[*]u8,stride:usize,bytes:usize,
+                    batch:?*const Batch.Spec=null,
                     fn lane(fold:*const @This(),index:usize) [*]u8 {return if(index==0) fold.main else fold.shadow+(index-1)*laneStride(fold.bytes);}
                     pub fn begin(fold:*@This(),index:usize) void {@memset(fold.lane(index)[0..fold.bytes],0);}
                     pub fn range(fold:*@This(),index:usize,_:usize,start:usize,end:usize) bool {
                         const buckets=fold.lane(index);const t=fold.table;
+                        if(fold.batch) |spec| {
+                            var lane_stats:FactLaneStats=.{};
+                            Batch.range(spec,buckets,start,end,&lane_stats);
+                            return true;
+                        }
                         var keys:[64]i64=undefined;var block=start;
                         while(block<end):(block+=64) {
                             const count=@min(@as(usize,64),end-block);
@@ -9994,7 +10128,17 @@ pub fn Exec(comptime config: types.Config) type {
                     .keyed=p.key_count==1,.key_column=key_column,.key_nonnull=p.key_count==0 or table.summary.columns[key_column].nonnull==table.summary.rows,
                     .low=low,.span=span,.dense=table.summary.rows==@as(i64,@intCast(table.scan_high)),
                     .main=partial,.shadow=try self.laneStates(helpers,laneStride(bytes)),.stride=stride,.bytes=bytes};
+                var batch_items:[config.block_aggregates]Batch.Item=undefined;
+                const batch_keys=[_]Batch.Key{.{.column=key_column,.low=low,.span=span,.nulls=if(fold.key_nonnull) .none else .bucket}};
+                const batch_spec:Batch.Spec=.{.table=table,.dense=fold.dense,.predicates=fold.predicates,.programs=&programs,
+                    .keys=batch_keys[0..p.key_count],.items=batch_items[0..p.agg_count],.stride=stride};
+                if(self.batches(table,bytes)) {
+                    batchItems(table,transitions[0..p.agg_count],nonnull[0..p.agg_count],&programs,&.{},batch_items[0..p.agg_count]);
+                    fold.batch=&batch_spec;
+                    self.work.stream_stats.batch_scans+=1;
+                }
                 const lanes=try self.runLanes(Fold,&fold,table.scan_high,helpers);
+                if(fold.batch) |spec| for(0..lanes) |index| Batch.finish(spec,fold.lane(index),size);
                 for(1..lanes) |index| {
                     const from=fold.lane(index);
                     for(0..size) |bucket| {
@@ -10768,6 +10912,7 @@ pub fn Exec(comptime config: types.Config) type {
                     maps: []const [*]const u32, root_columns: []const u16, root_lows: []const i64, root_spans: []const usize, root_classes: []const usize,
                     fact_columns: []const u16, fact_lows: []const i64, fact_spans: []const usize,
                     main: [*]u8, shadow: [*]u8, stride: usize, bytes: usize, selected: [64]usize = @splat(0),
+                    batch: ?*const Batch.Spec = null,
                     fn lane(scan: *const @This(), at: usize) [*]u8 {
                         return if (at == 0) scan.main else scan.shadow + (at - 1) * laneStride(scan.bytes);
                     }
@@ -10777,6 +10922,12 @@ pub fn Exec(comptime config: types.Config) type {
                     pub fn range(scan: *@This(), at: usize, _: usize, start: usize, end: usize) bool {
                         const states = scan.lane(at);
                         const t = scan.table;
+                        if (scan.batch) |spec| {
+                            var lane_stats: FactLaneStats = .{};
+                            Batch.range(spec, states, start, end, &lane_stats);
+                            scan.selected[@min(at, 63)] += lane_stats.selected;
+                            return true;
+                        }
                         var block = start;
                         var selected: usize = 0;
                         while (block < end) : (block += 64) {
@@ -10877,8 +11028,28 @@ pub fn Exec(comptime config: types.Config) type {
                         return true;
                     }
                 };
+                var batch_roots: [star_max]Batch.Root = undefined;
+                var batch_keys: [config.list_keys]Batch.Key = undefined;
+                var batch_items: [config.block_aggregates]Batch.Item = undefined;
+                const batched = self.batches(table, bytes);
+                if (batched) {
+                    for (batch_roots[0..root_count], roots[0..root_count]) |*into, root| {
+                        const dimension = &dims[root];
+                        into.* = .{ .column = dimension.parent_column, .low = dimension.low, .span = dimension.span, .classes = @intCast(dimension.classes),
+                            .nullable = table.summary.columns[dimension.parent_column].nonnull != table.summary.rows,
+                            .map = try self.batchMap(self.work.refs[dimension.map..][0..dimension.span], dimension.classes, table.scan_high) };
+                    }
+                    for (batch_keys[0..fact_count], 0..) |*into, position| into.* = .{ .column = fact_columns[position], .low = fact_lows[position], .span = fact_spans[position] };
+                    batchItems(table, items[0..p.agg_count], nonnull[0..p.agg_count], &programs, extras[0..p.agg_count], batch_items[0..p.agg_count]);
+                    self.work.stream_stats.batch_scans += 1;
+                }
                 const helpers = self.laneHelpersFor(table.scan_high, laneStride(bytes));
+                const batch_spec: Batch.Spec = .{ .table = table, .dense = table.summary.rows == @as(i64, @intCast(table.scan_high)),
+                    .predicates = predicates[0..predicate_count], .conditions = conditions[0..condition_count], .programs = &programs,
+                    .roots = batch_roots[0..root_count], .keys = batch_keys[0..fact_count], .items = batch_items[0..p.agg_count],
+                    .stride = stride, .shared = helpers != 0 };
                 var scan: Scan = .{
+                    .batch = if (batched) &batch_spec else null,
                     .table = table, .predicates = predicates[0..predicate_count], .items = items[0..p.agg_count], .nonnull = nonnull[0..p.agg_count],
                     .programs = &programs, .dense = table.summary.rows == @as(i64, @intCast(table.scan_high)),
                     .extras = extras[0..p.agg_count], .conditions = conditions[0..condition_count],
@@ -10888,6 +11059,7 @@ pub fn Exec(comptime config: types.Config) type {
                     .main = partial, .shadow = try self.laneStates(helpers, laneStride(bytes)), .stride = stride, .bytes = bytes,
                 };
                 const lanes = try self.runLanes(Scan, &scan, table.scan_high, helpers);
+                if (scan.batch) |spec| for (0..lanes) |lane_index| Batch.finish(spec, scan.lane(lane_index), groups);
                 for (1..lanes) |lane_index| {
                     const from = scan.lane(lane_index);
                     for (0..groups) |slot_group| {
