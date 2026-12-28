@@ -8525,6 +8525,8 @@ pub fn Database(comptime config: Config) type {
         /// delete and the insert, as PostgreSQL's do.
         noinline fn moveRow(self: *Self, slot: u16, ctx: *E.Context, update: *const B.Update, old: u32, old_cells: *const E.Row, cells: *E.Row, snap: Snapshot) Error!bool {
             const root = self.family_root orelse return error.CheckViolation;
+            // The other partition may keep its values uncompressed.
+            try Packing.restoreRow(Io, &self.session, &self.tables[update.table], cells);
             // Routed in the root's numbering, written in the destination's.
             const member_layout = sameLayout(&self.tables[update.table], &self.tables[root]);
             var root_cells: E.Row = undefined;
@@ -52707,6 +52709,9 @@ pub fn Database(comptime config: Config) type {
             var roots: [config.columns]u16 = undefined;
             const count = B.bindKeyExpressions(&context, bound, index, &sources, &roots) catch |err| return if (options.created) err else {};
             const predicate: u16 = if (index.predicate.len == 0) ast.none else B.bindKeyPredicate(&context, bound, index) catch |err| return if (options.created) err else {};
+            // Its columns may be compressed: a gin or brin index has no keys
+            // that would keep them plain.
+            B.sealCompressed(&context) catch |err| return if (options.created) err else {};
             if (!options.created) {
                 var calls = false;
                 for (pool.nodes[first..pool.len]) |*n| {
@@ -52734,6 +52739,8 @@ pub fn Database(comptime config: Config) type {
                 if (table.rows[row].newest == 0) continue;
                 try self.session.checkpoint();
                 const version = S.visibleAt(table, row, snap) orelse continue;
+                const mark_values = self.valueMark();
+                defer self.valueRewind(mark_values);
                 var ctx = self.evalContext(index.predicate.slice());
                 ctx.row = S.borrowVersionRow(table, version, &scratch);
                 if (predicate != ast.none) {
