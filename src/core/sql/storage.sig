@@ -3912,7 +3912,9 @@ pub fn Storage(comptime config: types.Config) type {
 
         fn dictColumn(table: *const Table, column: usize) bool {
             return switch (table.columns[column].data_type) {
-                .text, .varchar => table.scan_codec[column].dict != .failed,
+                // A column that may hold compressed values has no dictionary:
+                // the compact projection and its scans read plain bytes only.
+                .text, .varchar => table.scan_codec[column].dict != .failed and !table.columns[column].not_null_state.packs,
                 else => false,
             };
         }
@@ -6407,6 +6409,11 @@ pub fn Storage(comptime config: types.Config) type {
         fn noteOrder(table: *Table, version: u32) void {
             const entry = &table.versions[version];
             for (table.column_order[0..table.column_count], 0..) |*proof, column| {
+                // Compressed values say nothing about their order.
+                if (table.columns[column].not_null_state.packs) {
+                    proof.state = .unordered;
+                    continue;
+                }
                 var scratch: V.Cell = undefined;
                 const value = borrowVersionCell(table, version, column, &scratch);
                 if (entry.olderLink() != 0) {

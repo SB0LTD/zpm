@@ -235,6 +235,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-column-numbers", "tests/test_sql_column_numbers.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-expressions", "tests/test_sql_ddl_expressions.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-value-heap", "tests/test_sql_value_heap.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-compression", "tests/test_sql_compression.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-jsonpath-long", "tests/test_sql_jsonpath_long.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-compat", "tests/test_sql_ddl_compat.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // Regression round 2 (viewsdml lane): SELECT INTO, PREPARE, rules, cursors.

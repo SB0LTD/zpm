@@ -148,6 +148,8 @@ const routine_module = @import("sql/routine.sig");
 const nested_module = @import("sql/nested.sig");
 const xml_eval_module = @import("sql/xml_eval.sig");
 const value_store_module = @import("sql/value_store.sig");
+const compression_store_module = @import("sql/compression_store.sig");
+pub const compression = @import("sql/compression.sig");
 const CO = @import("sql/catalog_objects.sig");
 const ET = @import("sql/event_trigger.sig");
 const role_password = @import("sql/role_password.sig");
@@ -392,6 +394,7 @@ pub fn Database(comptime config: Config) type {
     const R = routine_module.Routines(config);
     const O = CO.Objects(config);
     const VS = value_store_module.Store(config);
+    const Packing = compression_store_module.Store(config);
 
     return struct {
         const Self = @This();
@@ -3098,6 +3101,7 @@ pub fn Database(comptime config: Config) type {
             fn valueLimit(self: *Context, db: *const Self) usize {
                 const limit = if (self.max_value_bytes != 0) self.max_value_bytes else db.session.max_value_bytes;
                 self.session.max_value_bytes = limit;
+                self.session.packed_values = &db.value_heap;
                 return limit;
             }
 
@@ -6237,9 +6241,11 @@ pub fn Database(comptime config: Config) type {
                 if (!S.committedTable(table) or table.relkind != 'r') return error.UnsupportedStatement;
                 const version = &table.versions[if (tag == .delete) entry.old else entry.new];
                 var old_scratch: S.VersionRowScratch = undefined;
-                const old = if (tag == .insert) &.{} else S.versionValues(table, entry.old, &old_scratch);
+                var old_marked: E.Row = undefined;
+                const old = if (tag == .insert) &.{} else Packing.markedRow(self, table, S.versionValues(table, entry.old, &old_scratch), &old_marked);
                 var new_scratch: S.VersionRowScratch = undefined;
-                const new = if (tag == .delete) &.{} else S.versionValues(table, entry.new, &new_scratch);
+                var new_marked: E.Row = undefined;
+                const new = if (tag == .delete) &.{} else Packing.markedRow(self, table, S.versionValues(table, entry.new, &new_scratch), &new_marked);
                 try C.encodePreparedRow(&writer, tag, table.oid, table.rows[version.rowSlot()].rowid, old, new);
             }
             return envelope.finish(try writer.finish());
@@ -6383,7 +6389,7 @@ pub fn Database(comptime config: Config) type {
                 for (0..table.column_count) |column| {
                     const actual = &prior[column];
                     const before = &old_image[column];
-                    if (@as(V.CellTag, actual.*) != @as(V.CellTag, before.*) or V.compare(actual, before) != 0) return error.ChangeRecordConflict;
+                    if (!Packing.sameStored(self, actual, before)) return error.ChangeRecordConflict;
                 }
                 previous = current;
             }
@@ -8523,6 +8529,8 @@ pub fn Database(comptime config: Config) type {
         /// delete and the insert, as PostgreSQL's do.
         noinline fn moveRow(self: *Self, slot: u16, ctx: *E.Context, update: *const B.Update, old: u32, old_cells: *const E.Row, cells: *E.Row, snap: Snapshot) Error!bool {
             const root = self.family_root orelse return error.CheckViolation;
+            // The other partition may keep its values uncompressed.
+            try Packing.restoreRow(Io, &self.session, &self.tables[update.table], cells);
             // Routed in the root's numbering, written in the destination's.
             const member_layout = sameLayout(&self.tables[update.table], &self.tables[root]);
             var root_cells: E.Row = undefined;
@@ -10492,7 +10500,9 @@ pub fn Database(comptime config: Config) type {
                         const version = if (list.deleted_columns.isSet(column)) entry.old else entry.new;
                         const bound_column = self.workspace.pool().nodes[id].column;
                         const source_column = if (layout_same) bound_column else columnIn(bound_table, bound_column, table) orelse return error.UnsupportedStatement;
-                        work.cells[base + row * width + column] = S.borrowVersionCell(table, version, source_column, &cell_scratch).*;
+                        const stored = S.borrowVersionCell(table, version, source_column, &cell_scratch).*;
+                        // A reference to a compressed column is no bare one.
+                        work.cells[base + row * width + column] = if (self.workspace.pool().nodes[id].kind == .column) stored else try Io.unpacked(stored, &self.session);
                     }
                 } else {
                     returningImages(&ctx, table, entry, &row_scratch);
@@ -19673,7 +19683,9 @@ pub fn Database(comptime config: Config) type {
                         const version = S.visibleAt(table, row, latest) orelse continue;
                         try self.session.checkpoint();
                         const cells = S.borrowVersionRow(table, version, &row_scratch);
-                        const cell = cells[position];
+                        const mark = self.valueMark();
+                        defer self.valueRewind(mark);
+                        const cell = if (column.not_null_state.packs) try Io.unpacked(cells[position], &self.session) else cells[position];
                         if (array) {
                             if (cell != .array) continue;
                             var reader = V.Arrays.Reader.init(cell.array.slice());
@@ -34931,7 +34943,8 @@ pub fn Database(comptime config: Config) type {
                     const cell = S.borrowVersionCell(table, version, position, &scratch);
                     if (cell.* == .null_value) continue;
                     const letter = if (plain) 0 else self.columnStorageSetting(table.oid, position + 1);
-                    if (toastBytes(cell, column.data_type, letter, limit)) |bytes| {
+                    if (toastBytes(cell, column.data_type, letter, limit)) |kept| {
+                        const bytes = self.storedValue(kept);
                         width += 18;
                         const chunks = (bytes.len + toast.chunk_bytes - 1) / toast.chunk_bytes;
                         out.chunks += chunks;
@@ -34940,7 +34953,7 @@ pub fn Database(comptime config: Config) type {
                         out.toast += bytes.len + chunks * (28 + 12);
                         continue;
                     }
-                    const payload = storedBytes(cell);
+                    const payload = if (V.outOfLine(cell)) |bytes| self.storedValue(bytes).len else storedBytes(cell);
                     width += payload + @as(u64, if (payload < 127) 1 else 4);
                 }
                 out.heap += (width + 7) & ~@as(u64, 7);
@@ -34971,6 +34984,36 @@ pub fn Database(comptime config: Config) type {
             const kept = if (letter != 0) letter else types.typeStorage(data_type);
             if (kept == 'p') return null;
             return if (24 + 4 + bytes.len > (if (kept == 'm') @max(limit, toast.main_target) else limit)) bytes else null;
+        }
+
+        /// `bytes`, a stored value, without the bytes that fill up a
+        /// compressed one.
+        fn storedValue(self: *const Self, bytes: []const u8) []const u8 {
+            return self.value_heap.packedValue(bytes) orelse bytes;
+        }
+
+        /// A column's compression method: pg_attribute.attcompression
+        /// ('p', 'l'; 0: none, or whatever default_toast_compression says).
+        fn columnCompression(self: *const Self, oid: anytype, attnum: anytype) u8 {
+            const letter = compression_store_module.setting(self.rel_options.find(@intCast(oid)), @intCast(attnum));
+            return if (letter == compression_store_module.default_letter) 0 else letter;
+        }
+
+        /// default_toast_compression of the session writing a value.
+        pub fn defaultCompression(self: *Self) compression.Method {
+            const state = self.sessionState();
+            const index = state.values.findCustom(&state.custom_text, "default_toast_compression") orelse return .pglz;
+            return compression.Method.parse(state.customValue(&state.values.custom[index])) orelse .pglz;
+        }
+
+        /// The place in the statement value region that valueRewind gives
+        /// back what was taken after it.
+        fn valueMark(self: *const Self) usize {
+            return if (self.session.value_bytes) |region| region.used else 0;
+        }
+
+        fn valueRewind(self: *const Self, mark: usize) void {
+            if (self.session.value_bytes) |region| region.used = @min(region.used, mark);
         }
 
         /// information_schema._pg_index_position (value.sig
@@ -35023,8 +35066,9 @@ pub fn Database(comptime config: Config) type {
                 for (table.columns[0..table.column_count], 0..) |*column, position| {
                     if (types.typeInfo(column.data_type).len > 0) continue;
                     const cell = S.borrowVersionCell(table, version, position, &scratch);
-                    const bytes = toastBytes(cell, column.data_type, self.columnStorageSetting(table.oid, position + 1), limit) orelse continue;
-                    const id = self.value_heap.identity(bytes) orelse continue;
+                    const kept = toastBytes(cell, column.data_type, self.columnStorageSetting(table.oid, position + 1), limit) orelse continue;
+                    const id = self.value_heap.identity(kept) orelse continue;
+                    const bytes = self.storedValue(kept);
                     var at: usize = 0;
                     var seq: i64 = 0;
                     while (at < bytes.len) : (seq += 1) {
@@ -35870,6 +35914,8 @@ pub fn Database(comptime config: Config) type {
             options: Cell = .null_value,
             /// attstorage set by SET STORAGE / STORAGE / LIKE (0: the type's).
             storage: u8 = 0,
+            /// attcompression (columnCompression; 0: none).
+            compression: u8 = 0,
             /// attstattarget (null: the default).
             target: ?u32 = null,
             /// A user base type column's atttypmod (Column.userTypmod).
@@ -35906,7 +35952,7 @@ pub fn Database(comptime config: Config) type {
                 .{ .pg_internal_char = metadata.generated }, boolCell(metadata.has_expression),
                 intCell(if (metadata.no_collation) 0 else if (metadata.collation != 0) metadata.collation else collation.typeCollation(types.typeOfData(data_type))), intCell(info.len),
                 .{ .pg_internal_char = info.alignment }, if (metadata.target) |statistics| intCell(statistics) else .null_value, .{ .pg_internal_char = if (metadata.storage != 0) metadata.storage else types.typeStorage(data_type) },
-                boolCell(metadata.local), intCell(metadata.inherited_count), metadata.options, .null_value, .{ .pg_internal_char = 0 }, boolCell(false), .null_value, metadata.acl,
+                boolCell(metadata.local), intCell(metadata.inherited_count), metadata.options, .null_value, .{ .pg_internal_char = metadata.compression }, boolCell(false), .null_value, metadata.acl,
             });
         }
 
@@ -36811,6 +36857,19 @@ pub fn Database(comptime config: Config) type {
                 sample.nulls += 1;
                 return;
             }
+            // A compressed value counts with the bytes it takes, and is too
+            // wide by the ones it stands for (toast_raw_datum_size).
+            if (sink.query.session.packed_values) |heap| if (V.outOfLine(cell)) |bytes| if (heap.packedValue(bytes)) |stored| {
+                sample.total_width += @floatFromInt(stored.len + 4);
+                const head = compression.header(stored) catch return error.InternalError;
+                if (head.raw_len + 4 > column_statistics.width_threshold) {
+                    sample.too_wide += 1;
+                    return;
+                }
+                values[kept.*] = try Io.unpacked(cell.*, sink.query.session);
+                kept.* += 1;
+                return;
+            };
             const width = try storedWidth(cell, sink.query.session);
             sample.total_width += @floatFromInt(width);
             if (width > column_statistics.width_threshold) {
@@ -37885,6 +37944,7 @@ pub fn Database(comptime config: Config) type {
                                     .domain = column.domain,
                                     .options = try self.columnOptionsCell(oid, position),
                                     .storage = self.columnStorageSetting(oid, position),
+                                    .compression = self.columnCompression(oid, position),
                                 });
                             },
                             .pg_attrdef => if (has_expression) {
@@ -41627,6 +41687,7 @@ pub fn Database(comptime config: Config) type {
             S.setConstraints(table, create.constraints[0..create.constraint_count]);
             S.setExtras(table, &create.extras);
             try VS.ownTexts(self, table);
+            Packing.forget(table);
             try self.rel_options.set(table.oid, create.extras.reloptions.slice(), self.liveTables());
             self.syncHeapLayout(table.oid);
             _ = try self.compileKeyPrograms(index, snap, .{ .partition = .without });
@@ -41977,7 +42038,14 @@ pub fn Database(comptime config: Config) type {
                             const other_version = S.visibleAt(table, other_row, after) orelse continue;
                             const other = S.borrowVersionRow(table, other_version, &other_scratch);
                             var equal = true;
-                            for (0..table.column_count) |column| equal = equal and V.compare(&cells[column], &other[column]) == 0;
+                            const mark = self.valueMark();
+                            defer self.valueRewind(mark);
+                            for (0..table.column_count) |column| {
+                                if (!equal) break;
+                                const left = if (table.columns[column].not_null_state.packs) try Io.unpacked(cells[column], &self.session) else cells[column];
+                                const right = if (table.columns[column].not_null_state.packs) try Io.unpacked(other[column], &self.session) else other[column];
+                                equal = V.compare(&left, &right) == 0;
+                            }
                             if (equal) return self.refreshDuplicateRows(table, cells);
                         }
                     }
@@ -42001,7 +42069,8 @@ pub fn Database(comptime config: Config) type {
                     text[used] = ',';
                     used += 1;
                 }
-                const formatted = Io.format(cell, false, &self.session, &buffer) catch break false;
+                const plain = Io.unpacked(cell.*, &self.session) catch break false;
+                const formatted = Io.format(&plain, false, &self.session, &buffer) catch break false;
                 record_text.appendQuoted(&text, &used, formatted) catch break false;
             } else true;
             if (complete and used < text.len) {
@@ -42583,6 +42652,8 @@ pub fn Database(comptime config: Config) type {
                 if (constraint.ref_oid == 0) table.constraints[position].ref_oid = table.oid;
                 self.txs[slot].push(.{ .kind = .add_constraint, .table = @intCast(alter.table), .old = @intCast(position), .new = snap.cid }) catch unreachable;
             }
+            // Its columns hold plain values from here on.
+            try Packing.settleKeys(self, table);
             // Rows committed after an older snapshot are checked too.
             var latest = snap;
             latest.csn = self.csn;
@@ -42907,6 +42978,8 @@ pub fn Database(comptime config: Config) type {
                 if (value != .null_value or (column.domain != 0 and self.tableHasRows(source, snap))) fills[position] = try D.storeValue(column, value, &self.session);
             }
             if (!S.indexFits(copy, alter.extras.index_count, source.version_used)) return error.IndexCapacity;
+            // Columns the new definition's keys read hold plain values.
+            try Packing.restoreKeys(self, source, alter.columns[0..alter.count], &alter.sources, alter.constraints[0..alter.constraint_count], &alter.extras);
             // CREATE INDEX over existing rows: every entry within
             // index_key_bytes (PostgreSQL's index row size limit, 54000).
             if ((alter.command == .create_index or alter.built != 0) and alter.extras.index_count != 0) for (alter.extras.indexes[alter.extras.index_count - @max(1, alter.built) .. alter.extras.index_count]) |*created| {
@@ -42915,6 +42988,7 @@ pub fn Database(comptime config: Config) type {
             S.planBank(copy, .{ .rows = source.rows.len, .versions = source.versions.len, .runs = alter.extras.index_count });
             try S.prepareTypedRows(copy, alter.columns[0..alter.count], .{ .columns = alter.count, .text = alter.extras.query.len, .constraints = alter.constraint_count, .indexes = alter.extras.index_count });
             S.reset(copy, source.oid, alter.name, alter.columns[0..alter.count]);
+            Packing.carry(copy.columns[0..copy.column_count], source, &alter.sources);
             errdefer if (!copy.live) S.forgetDefinition(copy);
             copy.namespace = alter.namespace orelse source.namespace;
             if (copy.namespace != source.namespace) try self.requalifySerialDefaults(copy, source.namespace);
@@ -43004,6 +43078,7 @@ pub fn Database(comptime config: Config) type {
             try self.alterRowHistory(slot, source, alter, snap);
             copy.heap_layout = (copy.heap_layout & 0x80) | (source.heap_layout & 0x7f);
             if (alter.settings.recorded) try self.recordSettings(index, source.oid, alter.extras.reloptions.slice());
+            Packing.refresh(self);
             if (rewriting) self.moveHeapLayout(index);
             var changes: [K.max_changes]K.Change = undefined;
             var count = self.catalog.drop(alter.table, source.column_count, snap, tx.ref(slot), snap.cid, 0, &changes);
@@ -43227,6 +43302,8 @@ pub fn Database(comptime config: Config) type {
         pub fn syncHeapLayout(self: *Self, oid: u32) void {
             if (oid == 0) return;
             for (self.tables[0..], 0..) |*table, index| if (table.oid == oid and withoutRows(table)) self.moveHeapLayout(index);
+            // The same settings say which columns are compressed.
+            Packing.refresh(self);
         }
 
         /// Whether every version left in the table is a deleted one.
@@ -47030,7 +47107,7 @@ pub fn Database(comptime config: Config) type {
             try self.reserveWrites(slot, 1);
             try self.ensureTableVersions(table, 1);
             try self.admitVersion(table, cells[0..]);
-            const stored = try VS.ownedRow(self, cells);
+            const stored = try VS.ownedRow(self, table, cells);
             const version = S.createVersion(table, .{ .row = row, .xmin = tx.ref(slot), .cid = snap.cid, .older = old + 1 }, stored);
             table.versions[old].markDeletion(tx.ref(slot), snap.cid);
             S.indexKey(table, version);
@@ -47720,7 +47797,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 if (self.cursorStreamOn(table_index, null)) return error.RowCapacity;
             }
-            const stored = try VS.ownedRow(self, cells);
+            const stored = try VS.ownedRow(self, table, cells);
             try self.ensureTableRowSlot(table);
             const row = S.allocRow(table, rowid);
             table.next_rowid = @max(table.next_rowid, rowid + 1);
@@ -48425,6 +48502,7 @@ pub fn Database(comptime config: Config) type {
         fn statementHooks(self: *Self, slot: u16, snap: Snapshot) void {
             self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_function = &largeObjectFunctionCall, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .object_visible = &objectVisible, .relation_size = &relationSize, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_constraint_definition = &postgresPartitionConstraint, .partition_tree = &postgresPartitionTree, .partition_ancestors = &postgresPartitionAncestors, .hash_partition_satisfies = &postgresHashPartitionSatisfies, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .reg_lookup = &postgresRegLookup, .reg_name = &postgresRegName, .sequence_data = &sequenceData };
             self.session.sequences = &self.seq_hook;
+            self.session.packed_values = &self.value_heap;
             // Evaluation describes its errors here (messages lane).
             self.messageStorage();
             self.session.report = &self.messages;
@@ -49926,9 +50004,10 @@ pub fn Database(comptime config: Config) type {
             }
             try C.encodeAlterRewrite(writer, table, alter.sources[0..table.column_count], alter.fills[0..table.column_count], alter.rewritten[0..table.column_count], rows);
             var row_scratch: S.VersionRowScratch = undefined;
+            var marked: E.Row = undefined;
             for (0..table.row_high) |row| {
                 const version = rewriteVersion(table, row, slot, epoch, cid) orelse continue;
-                try C.encodeRewriteRow(writer, table.rows[row].rowid, S.versionValues(table, version, &row_scratch));
+                try C.encodeRewriteRow(writer, table.rows[row].rowid, Packing.markedRow(self, table, S.versionValues(table, version, &row_scratch), &marked));
             }
         }
 
@@ -49942,6 +50021,7 @@ pub fn Database(comptime config: Config) type {
         fn encodeWrites(self: *const Self, writer: *change_log.Writer, slot: u16) Error!void {
             const tx = &self.txs[slot];
             var row_scratch: S.VersionRowScratch = undefined;
+            var marked: E.Row = undefined;
             for (tx.writes[0..tx.write_len]) |entry| {
                 // Temporary objects are never durable (F531, B11 wave 5).
                 if (self.temporaryWrite(entry)) continue;
@@ -49950,7 +50030,7 @@ pub fn Database(comptime config: Config) type {
                         const table = &self.tables[entry.table];
                         const version = &table.versions[entry.new];
                         const tag: change_log.Op = if (entry.kind == .insert) .insert else .update;
-                        try C.encodeRow(writer, tag, table.oid, table.rows[version.rowSlot()].rowid, S.versionValues(table, entry.new, &row_scratch));
+                        try C.encodeRow(writer, tag, table.oid, table.rows[version.rowSlot()].rowid, Packing.markedRow(self, table, S.versionValues(table, entry.new, &row_scratch), &marked));
                     },
                     .delete => {
                         const table = &self.tables[entry.table];
@@ -52633,6 +52713,9 @@ pub fn Database(comptime config: Config) type {
             var roots: [config.columns]u16 = undefined;
             const count = B.bindKeyExpressions(&context, bound, index, &sources, &roots) catch |err| return if (options.created) err else {};
             const predicate: u16 = if (index.predicate.len == 0) ast.none else B.bindKeyPredicate(&context, bound, index) catch |err| return if (options.created) err else {};
+            // Its columns may be compressed: a gin or brin index has no keys
+            // that would keep them plain.
+            B.sealCompressed(&context) catch |err| return if (options.created) err else {};
             if (!options.created) {
                 var calls = false;
                 for (pool.nodes[first..pool.len]) |*n| {
@@ -52660,6 +52743,8 @@ pub fn Database(comptime config: Config) type {
                 if (table.rows[row].newest == 0) continue;
                 try self.session.checkpoint();
                 const version = S.visibleAt(table, row, snap) orelse continue;
+                const mark_values = self.valueMark();
+                defer self.valueRewind(mark_values);
                 var ctx = self.evalContext(index.predicate.slice());
                 ctx.row = S.borrowVersionRow(table, version, &scratch);
                 if (predicate != ast.none) {
@@ -61518,6 +61603,7 @@ pub fn Database(comptime config: Config) type {
                 try self.session.checkpoint();
                 const table = &self.tables[entry.table];
                 S.copyVersionRow(table, if (old) entry.old else entry.new, &row);
+                try Packing.restoreRow(Io, &self.session, table, &row);
                 if (entry.table == window.table) {
                     for (0..owner.column_count) |column| cells[column] = row[column];
                 } else for (owner.columns[0..owner.column_count], 0..) |*column, at| {
@@ -61554,6 +61640,9 @@ pub fn Database(comptime config: Config) type {
                 if (!self.updateOfFires(trigger, event, assigned, table_index, new, old, table_index, snap)) continue;
                 var old_copy: E.Row = undefined;
                 if (old) |row| old_copy = row.*;
+                // The trigger sees the values, not their compressed form.
+                if (new) |row| try Packing.restoreRow(Io, &self.session, &self.tables[table_index], row);
+                if (old != null) try Packing.restoreRow(Io, &self.session, &self.tables[table_index], &old_copy);
                 const old_row: ?*E.Row = if (old != null) &old_copy else null;
                 if (!try self.triggerWhen(trigger, table_index, new, old_row)) continue;
                 switch (try self.callTrigger(trigger, table_index, tg.tg_before, true, event, new, old_row, snap)) {
@@ -61882,6 +61971,10 @@ pub fn Database(comptime config: Config) type {
                 if (entry.kind != .insert) S.copyVersionRow(table, entry.old, &old_row);
                 const new: ?*E.Row = if (entry.kind != .delete) &new_row else null;
                 const old: ?*E.Row = if (entry.kind != .insert) &old_row else null;
+                const value_mark = self.valueMark();
+                defer self.valueRewind(value_mark);
+                if (new) |cells| try Packing.restoreRow(Io, &self.session, table, cells);
+                if (old) |cells| try Packing.restoreRow(Io, &self.session, table, cells);
                 for (list[0..count]) |position| {
                     try self.session.checkpoint();
                     const trigger = &self.objects.triggers[position];
@@ -61982,6 +62075,10 @@ pub fn Database(comptime config: Config) type {
                     if (entry.kind != .insert) S.copyVersionRow(table, entry.old, &old_row);
                     const new: ?*E.Row = if (entry.kind != .delete) &new_row else null;
                     const old: ?*E.Row = if (entry.kind != .insert) &old_row else null;
+                    const value_mark = self.valueMark();
+                    defer self.valueRewind(value_mark);
+                    if (new) |cells| try Packing.restoreRow(Io, &self.session, table, cells);
+                    if (old) |cells| try Packing.restoreRow(Io, &self.session, table, cells);
                     const fires = self.updateOfFires(trigger, event, assigned, scope.assigned_table orelse entry.table, new, old, entry.table, snap) and
                         try self.triggerWhen(trigger, entry.table, new, old);
                     try self.reserveWrites(slot, 1);
@@ -62198,6 +62295,8 @@ pub fn Database(comptime config: Config) type {
                         if (!loaded) {
                             if (entry.kind != .delete) S.copyVersionRow(table, entry.new, &new_row);
                             if (entry.kind != .insert) S.copyVersionRow(table, entry.old, &old_row);
+                            if (entry.kind != .delete) try Packing.restoreRow(Io, &self.session, table, &new_row);
+                            if (entry.kind != .insert) try Packing.restoreRow(Io, &self.session, table, &old_row);
                             loaded = true;
                         }
                         const new: ?*E.Row = if (entry.kind != .delete) &new_row else null;
@@ -62728,6 +62827,8 @@ pub fn Database(comptime config: Config) type {
                     new_copy = row.*;
                     if (derived) |expressions| try D.generatedRow(ctx.?, &self.tables[table_index], expressions, &new_copy);
                 }
+                if (old != null) try Packing.restoreRow(Io, &self.session, &self.tables[table_index], &old_copy);
+                if (new != null) try Packing.restoreRow(Io, &self.session, &self.tables[table_index], &new_copy);
                 frame.variables.record_table = &self.tables[table_index];
                 frame.new = if (new != null) &new_copy else null;
                 frame.old = if (old != null) &old_copy else null;
@@ -63764,6 +63865,7 @@ pub fn Database(comptime config: Config) type {
                 const version = S.visibleAt(table, row, snap) orelse continue;
                 var old: E.Row = undefined;
                 S.copyVersionRow(table, version, &old);
+                try Packing.restoreRow(Io, &self.session, table, &old);
                 if (!try self.keepJoined(&ctx, where, joined, &old)) continue;
                 if (values) |assigned| {
                     const bound = update.?;

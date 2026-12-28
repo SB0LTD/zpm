@@ -260,7 +260,9 @@ pub fn Dml(comptime config: types.Config) type {
         pub fn appendValue(report: *messages.Report, session: *const value.Session, cell: *const V.Cell, limit: usize) void {
             if (cell.* == .null_value) return report.append(.detail, "null");
             if (report.scratch.len < Io.format_bytes) return;
-            const text = Io.format(cell, false, session, report.scratch) catch return;
+            // A compressed column value of a stored row shows as itself.
+            const shown = Io.unpacked(cell.*, session) catch cell.*;
+            const text = Io.format(&shown, false, session, report.scratch) catch return;
             if (limit != 0 and text.len > limit) {
                 report.append(.detail, text[0..messages.utf8Prefix(text, limit)]);
                 return report.append(.detail, "...");
