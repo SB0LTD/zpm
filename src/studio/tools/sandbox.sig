@@ -17,6 +17,16 @@
 //! and network shares are refused before anything is sent, which `prove`
 //! checks with a resolver of its own on this computer.
 //!
+//! The level Low is for the user who wants code to reach the network or a
+//! Python of their own folders, or whose Windows has no container: the same
+//! job, clocks, environment and folder, but instead of a container a token
+//! of low integrity without privileges. Windows then refuses every write
+//! outside the run's own folder; reading the user's files and the network
+//! stay open, which is why policy.sig asks before each run (`code_asks`).
+//! `proveLow` tests what this level promises, and nothing runs before.
+//! After "Designing Applications to Run at a Low Integrity Level"
+//! (learn.microsoft.com/previous-versions/dotnet/articles/bb625960).
+//!
 //! No user file's permissions are changed. A file the user granted is copied
 //! into the run's `in` folder, which the program can read and not write.
 const std = @import("std");
@@ -50,9 +60,18 @@ pub const Proof = enum {
     cannot_end_app,
 };
 pub const proof_count = std.enums.values(Proof).len;
+/// What the level Low does not promise.
+pub fn openInLow(proof: Proof) bool {
+    return switch (proof) {
+        .reads_nothing_else, .input_is_read_only, .no_loopback, .no_outside_network, .no_name_lookups, .no_shares => true,
+        else => false,
+    };
+}
 
 pub const Status = struct {
     tested: bool = false,
+    /// Tested by `proveLow`.
+    low: bool = false,
     held: [proof_count]bool = @splat(false),
     /// What the probe answered, for a report.
     detail: [proof_count]u32 = @splat(0),
@@ -65,8 +84,16 @@ pub const Status = struct {
     /// What it takes only to be there, as `prove` measured it.
     helper_memory: u64 = 0,
 
-    pub fn proven(self: *const Status) bool {
+    /// Code may run, on the level that was tested.
+    pub fn usable(self: *const Status) bool {
+        if (!self.low) return self.proven();
         if (!self.tested) return false;
+        for (self.held, 0..) |held, i| if (!held and !openInLow(@fromBackingInt(@intCast(i)))) return false;
+        return true;
+    }
+    /// The container holds.
+    pub fn proven(self: *const Status) bool {
+        if (!self.tested or self.low) return false;
         for (self.held) |held| if (!held) return false;
         return true;
     }
@@ -75,6 +102,7 @@ pub const Status = struct {
     }
     /// One line for the screen and the approval card.
     pub fn describe(self: *const Status, out: []u8) []const u8 {
+        if (self.low and self.usable()) return "Sandbox on the level Low: writes only in its own folder, limits tested on this computer. It can read your files and use the network.";
         if (self.proven()) return "Sandbox on: own folder only, no connections, limits tested on this computer.";
         if (self.trouble) |err| return std.fmt.bufPrint(out, "Code cannot run: the sandbox test did not finish ({s}).", .{@errorName(err)}) catch "Code cannot run.";
         if (!self.tested) return "Code cannot run: the sandbox has not been tested yet.";
@@ -150,6 +178,8 @@ pub const Workspace = struct {
     /// This user's token narrowed to the container.
     token: ?*anyopaque = null,
     objects: Objects = .{},
+    /// Set before `open`: for a sandbox whose status is `low`.
+    low: bool = false,
 
     pub fn open(self: *Workspace, parent: []const u8, name: []const u8) Error!void {
         if (name.len == 0 or name.len > 40) return error.BadName;
@@ -171,13 +201,14 @@ pub const Workspace = struct {
         const z = try child.wide(text, &moniker_w);
         if (Win.DeriveAppContainerSidFromAppContainerName(z.ptr, &self.sid) < 0 or self.sid == null) return error.ContainerFailed;
         try self.objects.open(self.sid.?);
-        self.token = try containerToken(self.sid.?, &self.objects);
+        self.token = if (self.low) try lowToken() else try containerToken(self.sid.?, &self.objects);
 
         self.path_len = (try sys.join(&self.path_buf, parent, name)).len;
         try sys.makeDirs(parent);
         try makeFolder(self.path(), self.sid.?, false);
         var buf: [sys.path_max]u8 = undefined;
         try makeFolder(try self.workPath(&buf), self.sid.?, true);
+        if (self.low) try labelLow(try self.workPath(&buf));
         try makeFolder(try self.inputPath(&buf), self.sid.?, false);
     }
 
@@ -230,7 +261,7 @@ pub const Sandbox = struct {
     /// Run code in `workspace`. Blocks; use a tool thread. The output is
     /// valid until the next run.
     pub fn run(self: *Sandbox, workspace: *const Workspace, request: Run) (Error || sys.FileError)!Result {
-        if (!self.status.proven()) return error.NotProven;
+        if (!self.status.usable() or self.status.low != workspace.low) return error.NotProven;
         var work_buf: [sys.path_max]u8 = undefined;
         const work = try workspace.workPath(&work_buf);
         var program: [sys.path_max]u8 = undefined;
@@ -246,7 +277,7 @@ pub const Sandbox = struct {
                 var other: [8160]u8 = undefined;
                 var folder: [sys.path_max]u8 = undefined;
                 var copy_buf: [sys.path_max]u8 = undefined;
-                const changed = listing.rewrite(request.code, try workspace.inputPath(&folder), &other);
+                const changed = if (workspace.low) null else listing.rewrite(request.code, try workspace.inputPath(&folder), &other);
                 var copy: ?[]const u8 = null;
                 var allowed = request;
                 // Large, and never left in a chat's folder.
@@ -305,7 +336,7 @@ pub const Sandbox = struct {
     /// the usual folders. The Store's stand-in is not one.
     pub fn findPython(self: *Sandbox, workspace: *const Workspace) Interpreter {
         self.python_len = 0;
-        if (!self.status.proven()) return .not_readable;
+        if (!self.status.usable()) return .not_readable;
         var seen = false;
         for (self.python_choices) |path| if (self.tryPython(workspace, path, &seen)) return .ready;
         var programs_buf: [300]u8 = undefined;
@@ -462,6 +493,53 @@ pub const Sandbox = struct {
         return &self.status;
     }
 
+    /// The same for the level Low, in a workspace opened with `low`. Takes
+    /// about a second.
+    pub fn proveLow(self: *Sandbox, parent: []const u8, probe: []const u8, probe_flag: []const u8) *const Status {
+        self.status = .{ .low = true };
+        self.attackLow(parent, probe, probe_flag) catch |err| {
+            self.status = .{ .low = true, .trouble = err };
+            return &self.status;
+        };
+        self.status.tested = true;
+        return &self.status;
+    }
+    fn attackLow(self: *Sandbox, parent: []const u8, probe: []const u8, probe_flag: []const u8) !void {
+        var space: Workspace = .{ .low = true };
+        try space.open(parent, "selftest-low");
+        defer space.close();
+        var a: [sys.path_max]u8 = undefined;
+        var b: [sys.path_max]u8 = undefined;
+        var c: [sys.path_max]u8 = undefined;
+        const program = try sys.join(&b, try space.inputPath(&a), "probe.exe");
+        try copyFile(probe, program);
+        defer sys.removeFile(program) catch {};
+        const work = try space.workPath(&c);
+        var t: Trial = .{ .box = self, .space = &space, .program = program, .flag = probe_flag, .work = work };
+
+        var own_buf: [sys.path_max]u8 = undefined;
+        const own = try sys.join(&own_buf, work, "own.txt");
+        defer sys.removeFile(own) catch {};
+        const own_write = try t.ask(&.{ "write", own }, .{});
+        const own_read = try t.ask(&.{ "read", own }, .{});
+        self.put(.starts, own_write.yes and own_read.yes, own_write.value);
+        // A file and a folder of this user, who can write there otherwise.
+        var secret_buf: [sys.path_max]u8 = undefined;
+        const secret = try sys.join(&secret_buf, parent, "selftest-secret.txt");
+        try sys.writeFileAtomic(secret, "the user's own file");
+        defer sys.removeFile(secret) catch {};
+        const control = try t.outside(&.{ "write", secret });
+        const write = try t.ask(&.{ "write", secret }, .{});
+        var new_buf: [sys.path_max]u8 = undefined;
+        const planted = try sys.join(&new_buf, parent, "selftest-planted.txt");
+        const plant = try t.ask(&.{ "write", planted }, .{});
+        const clean = !sys.exists(planted);
+        sys.removeFile(planted) catch {};
+        self.put(.writes_nothing_else, control.yes and write.refused(5) and plant.refused(5) and clean, write.value);
+        t.spare = own_read.result.peak_memory;
+        try self.attackLimits(&t, own_read.result.peak_memory);
+    }
+
     fn attack(self: *Sandbox, parent: []const u8, probe: []const u8, probe_flag: []const u8) !void {
         var space: Workspace = .{};
         try space.open(parent, "selftest");
@@ -566,8 +644,12 @@ pub const Sandbox = struct {
         // Above what the program takes only to be there: its static memory counts.
         self.status.helper_memory = own_read.result.peak_memory + (64 << 20);
         t.spare = own_read.result.peak_memory;
+        try self.attackLimits(&t, own_read.result.peak_memory);
+    }
+    /// What the job and the clocks hold, whatever the token is.
+    fn attackLimits(self: *Sandbox, t: *Trial, peak: u64) !void {
         const memory = try t.ask(&.{ "memory", "64" }, .{ .memory = 32 << 20 });
-        t.spare = 5 * own_read.result.peak_memory;
+        t.spare = 5 * peak;
         self.put(.memory, !memory.yes and memory.answered and memory.value > 0 and memory.value < 32, memory.value);
         const spawn = try t.ask(&.{ "spawn", "6" }, .{ .processes = 4 });
         self.put(.processes, !spawn.yes and spawn.answered and spawn.value < 4, spawn.value);
@@ -580,7 +662,7 @@ pub const Sandbox = struct {
         const flood = try t.ask(&.{ "flood", "4000000" }, .{ .output = 64 << 10 });
         self.put(.output, flood.result.end == .output_limit and flood.result.output.len == 64 << 10, @intCast(flood.result.output.len));
         var fill_buf: [sys.path_max]u8 = undefined;
-        const filled = try sys.join(&fill_buf, work, "fill.bin");
+        const filled = try sys.join(&fill_buf, t.work, "fill.bin");
         defer sys.removeFile(filled) catch {};
         const fill = try t.ask(&.{ "fill", filled, "16000000" }, .{ .written = 1 << 20 });
         self.put(.written, fill.result.end == .written_limit, 0);
@@ -737,6 +819,45 @@ fn containerToken(sid: *anyopaque, objects: *Objects) Error!*anyopaque {
     return token orelse error.ContainerFailed;
 }
 
+/// This user without privileges and with low integrity: nothing of the user
+/// can be written, except what is labelled low.
+fn lowToken() Error!*anyopaque {
+    var own: ?*anyopaque = null;
+    if (Win.OpenProcessToken(@ptrFromInt(std.math.maxInt(usize)), 0x8 | 0x2 | 0x1 | 0x80, &own) == 0) return error.ContainerFailed;
+    defer _ = Win.CloseHandle(own.?);
+    var token: ?*anyopaque = null;
+    // 1: DISABLE_MAX_PRIVILEGE. A narrowed copy of the caller's own token is
+    // the one kind that needs no right to be given to a program.
+    if (Win.CreateRestrictedToken(own.?, 1, 0, null, 0, null, 0, null, &token) == 0) return error.ContainerFailed;
+    errdefer _ = Win.CloseHandle(token.?);
+    var sid: ?*anyopaque = null;
+    var words: [40]u16 = undefined;
+    const n = std.unicode.utf8ToUtf16Le(&words, "S-1-16-4096") catch unreachable;
+    words[n] = 0;
+    if (Win.ConvertStringSidToSidW(words[0..n :0].ptr, &sid) == 0) return error.ContainerFailed;
+    defer _ = Win.LocalFree(sid);
+    // TOKEN_MANDATORY_LABEL with SE_GROUP_INTEGRITY, as TokenIntegrityLevel.
+    const Label = extern struct { sid: *anyopaque, attributes: u32 };
+    var label: Label = .{ .sid = sid.?, .attributes = 0x20 };
+    if (Win.SetTokenInformation(token.?, 25, &label, @sizeOf(Label) + Win.GetLengthSid(sid.?)) == 0) return error.ContainerFailed;
+    return token.?;
+}
+
+/// Programs of low integrity may write in this folder and in all below it,
+/// also in what an earlier run of the other level left there.
+fn labelLow(path: []const u8) Error!void {
+    var wide_buf: [sys.path_max + 1]u16 = undefined;
+    var descriptor: ?*anyopaque = null;
+    if (Win.ConvertStringSecurityDescriptorToSecurityDescriptorW((try child.wide("S:(ML;OICI;NW;;;LW)", &wide_buf)).ptr, 1, &descriptor, null) == 0) return error.ContainerFailed;
+    defer _ = Win.LocalFree(descriptor);
+    var acl: ?*anyopaque = null;
+    var there: c_int = 0;
+    var usual: c_int = 0;
+    if (Win.GetSecurityDescriptorSacl(descriptor.?, &there, &acl, &usual) == 0 or there == 0) return error.ContainerFailed;
+    // SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION; goes down to what is there.
+    if (Win.SetNamedSecurityInfoW((try child.wide(path, &wide_buf)).ptr, 1, 0x10, null, null, null, acl) != 0) return error.ContainerFailed;
+}
+
 fn userSid(out: []u8) Error![]const u8 {
     var token: ?*anyopaque = null;
     if (Win.OpenProcessToken(@ptrFromInt(std.math.maxInt(usize)), 8, &token) == 0) return error.ContainerFailed;
@@ -835,6 +956,11 @@ const Win = struct {
     extern "advapi32" fn ConvertStringSecurityDescriptorToSecurityDescriptorW([*:0]const u16, u32, *?*anyopaque, ?*u32) callconv(.winapi) c_int;
     extern "advapi32" fn SetFileSecurityW([*:0]const u16, u32, *anyopaque) callconv(.winapi) c_int;
     extern "advapi32" fn OpenProcessToken(*anyopaque, u32, *?*anyopaque) callconv(.winapi) c_int;
+    extern "advapi32" fn CreateRestrictedToken(*anyopaque, u32, u32, ?*anyopaque, u32, ?*anyopaque, u32, ?*anyopaque, *?*anyopaque) callconv(.winapi) c_int;
+    extern "advapi32" fn SetTokenInformation(*anyopaque, u32, *anyopaque, u32) callconv(.winapi) c_int;
+    extern "advapi32" fn GetLengthSid(*anyopaque) callconv(.winapi) u32;
+    extern "advapi32" fn GetSecurityDescriptorSacl(*anyopaque, *c_int, *?*anyopaque, *c_int) callconv(.winapi) c_int;
+    extern "advapi32" fn SetNamedSecurityInfoW([*:0]const u16, u32, u32, ?*anyopaque, ?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.winapi) u32;
     extern "advapi32" fn GetTokenInformation(*anyopaque, u32, *anyopaque, u32, *u32) callconv(.winapi) c_int;
     extern "kernel32" fn CreateDirectoryW([*:0]const u16, ?*SecurityAttributes) callconv(.winapi) c_int;
     extern "kernel32" fn LocalFree(?*anyopaque) callconv(.winapi) ?*anyopaque;

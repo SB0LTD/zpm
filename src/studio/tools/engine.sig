@@ -79,7 +79,7 @@ pub const Engine = struct {
         if (tool.server != 0) return if (self.remote == null) "Connected servers are switched off." else null;
         if (tool.effects.runs_code) {
             const b = self.box orelse return "Code cannot run: the sandbox has not been tested.";
-            if (!b.status.proven() or self.workspace == null) return "Code cannot run: the sandbox is not proven on this computer.";
+            if (!b.status.usable() or self.workspace == null) return "Code cannot run: the sandbox is not proven on this computer.";
             if (is(tool, "run_python") and b.python_len == 0) return "Python is not installed where the sandbox can read it.";
         }
         if (is(tool, "fetch_page") and self.web == null) return "Web access is switched off.";
