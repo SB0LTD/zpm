@@ -582,8 +582,8 @@ pub const Teller = struct {
                 try sort(h, y, own, 1, lines, 0, q, 1, 0);
                 try s.run(.scores, all * seen, .{ .p = .{ q, keys, scores, 0, 0, 0 }, .n = .{ @intCast(seen), lanes, 1, places, nn.number(d.operand), 0, 0, 0, 0, 0 }, .f = .{ 1 / @sqrt(@as(f32, lanes)), 0 } });
                 try s.run(.shares, all, .{ .p = .{ scores, 0, 0, 0, 0, 0 }, .n = .{ @intCast(seen), 0, 0, 0, 0, 0, 0, 0, 0, 0 } });
-                if (self.second) for (eyes, 0..) |eye, k| if (eye.layer == i) {
-                    try s.copy(scores + (eye.head * seen + before) * 4, self.looks + k * self.letters * 4, self.letters);
+                if (self.second) for (eyes, 0..) |eye, seat| if (eye.layer == i) {
+                    try s.copy(scores + (eye.head * seen + before) * 4, self.looks + seat * self.letters * 4, self.letters);
                 };
                 try s.run(.mixed, all * lanes, .{ .p = .{ scores, values, mixed, 0, 0, 0 }, .n = .{ @intCast(seen), lanes, 1, places, nn.number(d.operand), 0, 0, 0, 0, 0 } });
                 try s.narrow(mixed, q, rows * line);

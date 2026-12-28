@@ -373,7 +373,7 @@ fn sayReady() !void {
 /// model's own trainer or sbai's writes them, each with a strength, 1 if none
 /// is said. `own`: what this model is called in adapters; `known`: its
 /// matrices.
-pub fn openLoras(job: *Job, all: []const u8, folder: []const u8, l: *sound.lora.Lora, own: []const u8, comptime known: fn ([]const u8) ?[2]u64) !void {
+pub fn openLoras(job: *Job, all: []const u8, folder: []const u8, l: *sound.lora.Lora, own: []const u8, comptime shapeOf: fn ([]const u8) ?[2]u64) !void {
     l.n = 0;
     if (all.len > loaded.lora_text.len) return job.refuse(.unsupported_option, "The names of the LoRA files are too long.");
     var each = std.mem.tokenizeAny(u8, all, ";\r\n");
@@ -396,7 +396,7 @@ pub fn openLoras(job: *Job, all: []const u8, folder: []const u8, l: *sound.lora.
         const map = try openLora(job, base, name);
         loaded.loras[loaded.lora_count] = map;
         loaded.lora_count += 1;
-        l.open(map.memory, settingsOf(base), strength, own, known) catch |err| return switch (err) {
+        l.open(map.memory, settingsOf(base), strength, own, shapeOf) catch |err| return switch (err) {
             error.TaughtToOther => job.refuse(.unsupported_option, print("The LoRA {s} was taught to {s} and does not suit {s}. Choose that model, or take the LoRA off the list.", .{ tail(name), nameOf(sound.lora.Lora.taughtTo(map.memory).?), nameOf(own) })),
             error.NotForThis => job.refuse(.unsupported_option, print("The LoRA {s} was made for another model.", .{tail(name)})),
             else => job.refuse(.model_invalid, print("The LoRA {s} is damaged.", .{tail(name)})),
