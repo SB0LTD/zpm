@@ -125,7 +125,7 @@ pub fn work(job: *Job, which: usize) !void {
             try copy(job, f.file, &other, "The recording of the feeling is too short: it needs at least one second of speech.");
             directions.hear(&other, &mix);
             const best = strongest(&mix);
-            if (mix[best] < least) try note(job, "No feeling is heard in the recording: the voice speaks nearly as it is.") else try note(job, print("Heard in the recording: {s}, {d:.0} in 100 sure.", .{ media.Feeling.names[best], 100 * mix[best] }));
+            if (mix[best] < least) try note(job, "No feeling is heard in the recording: the voice speaks nearly as it is.") else try note(job, print("Heard in the recording: {s}, {d:.0} in 100 sure.", .{ titles[best], 100 * mix[best] }));
         },
         .text => {
             try understand(job, which);
@@ -133,7 +133,7 @@ pub fn work(job: *Job, which: usize) !void {
             if (!by_words) {
                 try judge(job, f.text, &mix);
                 const best = strongest(&mix);
-                if (mix[best] < least) try note(job, "The text of the feeling tells none: the voice speaks nearly as it is.") else try note(job, print("Read in the text: {s}, {d:.0} in 100 sure.", .{ media.Feeling.names[best], 100 * mix[best] }));
+                if (mix[best] < least) try note(job, "The text of the feeling tells none: the voice speaks nearly as it is.") else try note(job, print("Read in the text: {s}, {d:.0} in 100 sure.", .{ titles[best], 100 * mix[best] }));
             }
         },
     };
@@ -189,6 +189,8 @@ pub fn work(job: *Job, which: usize) !void {
     if (endless != 0) try note(job, print("{d} of the text's pieces did not come to an end by themselves: listen to them, or try another seed.", .{endless}));
     try output.end(cut);
 }
+/// The feelings' names as people read them, in the same order.
+const titles = [kinds - 1][]const u8{ "Happy", "Angry", "Sad", "Afraid", "Disgusted", "Melancholic", "Surprised", "Calm" };
 /// Less than this of 1 is as good as none.
 const least = 0.15;
 fn strongest(mix: *const feelings.Mix) usize {
