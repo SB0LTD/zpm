@@ -1,0 +1,205 @@
+//! Puts the body of a called function in place of the call.
+//!
+//! Works on functions as the front end built them, before any pass: values cross blocks only
+//! through stack slots there, so nothing has to be repaired; mem2reg then sees caller and
+//! callee as one. Arguments meet parameters, and results meet the call's, by the place the
+//! calling convention gives them.
+
+const std = @import("std");
+const ir = @import("ir.sig");
+const Func = ir.Func;
+const Inst = ir.Inst;
+const Error = ir.Error;
+const Ty = ir.Ty;
+const V = ir.V;
+const B = ir.B;
+const none = ir.none;
+
+/// A function to take copies of. Its memory is the front end's.
+pub const Body = struct {
+    insts: []const Inst,
+    blocks: []const ir.Block,
+    extra: []const u32,
+    slots: []const ir.Slot,
+};
+
+pub fn body(f: *const Func) Body {
+    return .{ .insts = f.insts[0..f.n], .blocks = f.blocks[0..f.nb], .extra = f.extra[0..f.ne], .slots = f.slots[0..f.ns] };
+}
+
+/// Integers and bits pass between different types of the same place; anything else does not.
+fn fits(from: Ty, to: Ty) bool {
+    if (from == to) return true;
+    return from.isInt() and to.isInt();
+}
+fn convert(i: *Inst, x: V, from: Ty, to: Ty) void {
+    i.ty = to;
+    i.a = x;
+    i.from = from;
+    i.op = if (from == to) .copy else if (from.size() < to.size()) .zext else .trunc;
+    if (from == to) i.from = .void;
+}
+
+fn argument(f: *const Func, call: V, loc: u32) ?V {
+    const ar = f.args(call);
+    var k: usize = 0;
+    while (k < ar.len) : (k += 2) if (ar[k + 1] == loc) return ar[k];
+    return null;
+}
+
+/// Whether `expand` can do it. Nothing is changed.
+pub fn possible(f: *const Func, call: V, g: Body) bool {
+    const c = f.call(call);
+    if (c.noreturn_ != 0) return false;
+    const second = f.insts[call].next;
+    for (g.insts) |*i| switch (i.op) {
+        .param => {
+            const x = argument(f, call, i.aux) orelse return false;
+            if (!fits(f.typeOf(x), i.ty)) return false;
+        },
+        .ret => {
+            const n = g.extra[i.aux];
+            for (c.ret, 0..) |loc, r| {
+                if (loc == none) continue;
+                const want = if (r == 0) f.insts[call].ty else if (second != none and f.insts[second].op == .callres) f.insts[second].ty else continue;
+                for (0..n) |k| {
+                    if (g.extra[i.aux + 2 + 2 * k] != loc) continue;
+                    const x = &g.insts[g.extra[i.aux + 1 + 2 * k]];
+                    const ty: Ty = if (x.op == .icmp or x.op == .fcmp) .i8 else x.ty;
+                    if (!fits(ty, want)) return false;
+                    break;
+                } else return false;
+            }
+        },
+        else => {},
+    };
+    return true;
+}
+
+/// Replaces `call` by a copy of `g`, which must be `possible`. `symbols` gives this
+/// function's number for each of g's. The new instructions are the last ones of `f`.
+pub fn expand(f: *Func, call: V, g: Body, symbols: []const u32) Error!void {
+    if (f.insts.len - f.n < g.insts.len + 16 or f.blocks.len - f.nb < g.blocks.len + 1 or
+        f.extra.len - f.ne < g.extra.len or f.slots.len - f.ns < g.slots.len + 2) return error.NoSpace;
+    const vs = f.n;
+    const bs = f.nb;
+    const es = f.ne;
+    const ss = f.ns;
+    const b = f.insts[call].block;
+    const loc = f.insts[call].loc;
+    f.n += @intCast(g.insts.len);
+    f.nb += @intCast(g.blocks.len);
+    f.ne += @intCast(g.extra.len);
+    f.ns += @intCast(g.slots.len);
+    @memcpy(f.insts[vs..][0..g.insts.len], g.insts);
+    @memcpy(f.blocks[bs..][0..g.blocks.len], g.blocks);
+    @memcpy(f.extra[es..][0..g.extra.len], g.extra);
+    @memcpy(f.slots[ss..][0..g.slots.len], g.slots);
+    for (f.blocks[bs..][0..g.blocks.len]) |*x| {
+        if (x.first != none) x.first += vs;
+        if (x.last != none) x.last += vs;
+        for (&x.succ) |*q| if (q.* != none) {
+            q.* += bs;
+        };
+    }
+
+    // What follows the call goes to a block of its own.
+    const rest = try f.newBlock();
+    f.blocks[rest].succ = f.blocks[b].succ;
+    f.blocks[rest].hint = f.blocks[b].hint;
+    const second: V = if (f.insts[call].next != none and f.insts[f.insts[call].next].op == .callres) f.insts[call].next else none;
+    {
+        const first = f.insts[call].next;
+        f.blocks[rest].first = first;
+        f.blocks[rest].last = f.blocks[b].last;
+        f.insts[first].prev = none;
+        f.insts[call].next = none;
+        f.blocks[b].last = call;
+        var v = first;
+        while (v != none) : (v = f.insts[v].next) f.insts[v].block = rest;
+    }
+
+    // The results travel through slots, like everything between blocks.
+    const c = f.call(call).*;
+    var out: [2]u32 = .{ none, none };
+    var want: [2]Ty = .{ f.insts[call].ty, if (second != none) f.insts[second].ty else .void };
+    for (&out, c.ret, &want, 0..) |*o, l, *ty, r| {
+        if (l == none or (r == 1 and second == none)) {
+            ty.* = .void;
+            continue;
+        }
+        o.* = try f.newSlot(ty.size(), @intCast(@ctz(ty.size())));
+    }
+
+    for (vs..vs + g.insts.len) |n| {
+        const v: V = @intCast(n);
+        const i = &f.insts[v];
+        inline for (.{ "a", "b", "c", "prev", "next" }) |name| if (@field(i, name) != none) {
+            @field(i, name) += vs;
+        };
+        if (i.block != none) i.block += bs;
+        i.loc = loc;
+        switch (i.op) {
+            .slot => i.aux += ss,
+            .sym => i.aux = symbols[i.aux],
+            .call => {
+                if (i.aux != none) i.aux = symbols[i.aux];
+                i.info += es;
+                const ar = f.args(v);
+                var k: usize = 0;
+                while (k < ar.len) : (k += 2) ar[k] += vs;
+            },
+            .param => {
+                const x = argument(f, call, i.aux).?;
+                i.aux = none;
+                convert(i, x, f.typeOf(x), i.ty);
+            },
+            .ret => {
+                const at = i.aux + es;
+                const pairs = f.extra[at];
+                for (0..2) |r| {
+                    if (out[r] == none) continue;
+                    for (0..pairs) |k| {
+                        if (f.extra[at + 2 + 2 * k] != c.ret[r]) continue;
+                        const g_value = f.extra[at + 1 + 2 * k];
+                        // Its own type is decided by the original: the copy may not be renumbered yet.
+                        const o = &g.insts[g_value];
+                        const from: Ty = if (o.op == .icmp or o.op == .fcmp) .i8 else o.ty;
+                        var x: V = g_value + vs;
+                        if (from != want[r]) {
+                            var cv: Inst = .{};
+                            convert(&cv, x, from, want[r]);
+                            x = try f.before(v, cv);
+                        }
+                        const p = try f.before(v, .{ .op = .slot, .ty = .i64, .aux = out[r] });
+                        _ = try f.before(v, .{ .op = .store, .ty = want[r], .a = p, .c = x });
+                        break;
+                    }
+                }
+                const j = &f.insts[v];
+                j.op = .br;
+                j.aux = none;
+                f.blocks[j.block].succ = .{ rest, none };
+            },
+            else => {},
+        }
+    }
+
+    // The call and its second result become loads.
+    f.unlink(call);
+    for ([_]V{ second, call }, [_]usize{ 1, 0 }) |v, r| {
+        if (v == none) continue;
+        if (r == 1) f.unlink(v);
+        if (out[r] == none) {
+            f.insts[v].op = .nop;
+            continue;
+        }
+        f.insts[v] = .{ .op = .load, .ty = want[r], .loc = loc };
+        f.linkFirst(rest, v);
+        const p = try f.before(v, .{ .op = .slot, .ty = .i64, .aux = out[r] });
+        f.insts[v].a = p;
+    }
+    _ = try f.append(b, .{ .op = .br, .loc = loc });
+    f.blocks[b].succ = .{ bs, none };
+    f.blocks[b].hint = 0;
+}

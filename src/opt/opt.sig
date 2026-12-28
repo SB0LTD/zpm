@@ -9,6 +9,7 @@
 const std = @import("std");
 pub const ir = @import("ir.sig");
 pub const cfg = @import("cfg.sig");
+pub const inliner = @import("inline.sig");
 pub const mem2reg = @import("mem2reg.sig");
 pub const simplify = @import("simplify.sig");
 pub const loops = @import("loops.sig");
@@ -87,6 +88,7 @@ pub fn generate(f: *Func, s: *Scratch, conf: emit.Config, sink: anytype) !emit.F
 test {
     _ = ir;
     _ = cfg;
+    _ = inliner;
     _ = mem2reg;
     _ = simplify;
     _ = loops;

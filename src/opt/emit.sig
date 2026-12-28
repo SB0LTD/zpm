@@ -211,6 +211,9 @@ fn E(comptime Sink: type) type {
                     .reg => |s| try e.copy(m.ty, d, s),
                     .imm => |x| if (d >= 16)
                         try e.out(.{ .op = .zero, .ty = m.ty, .d = d })
+                    else if (x == 0)
+                        // Copies are never made between flags and their user.
+                        try e.out(.{ .op = .xor, .ty = .i32, .d = d, .b = .{ .reg = d } })
                     else
                         try e.out(.{ .op = .mov, .ty = m.ty, .d = d, .b = .{ .imm = x } }),
                     .mem => |x| if (d >= 16)
@@ -343,7 +346,14 @@ fn E(comptime Sink: type) type {
                 .nop, .phi, .param, .callres, .slot => {},
                 .iconst => {
                     if (d == ra.no_reg) return;
-                    if (!i.ty.isSse()) return e.out(.{ .op = .mov, .ty = i.ty, .d = d, .b = .{ .imm = i.imm } });
+                    if (!i.ty.isSse()) {
+                        const flags = i.next != none and switch (f.insts[i.next].op) {
+                            .setcc, .selcc, .brcc, .iconst, .copy, .reload => true,
+                            else => false,
+                        };
+                        if (i.imm == 0 and !flags) return e.out(.{ .op = .xor, .ty = .i32, .d = d, .b = .{ .reg = d } });
+                        return e.out(.{ .op = .mov, .ty = i.ty, .d = d, .b = .{ .imm = i.imm } });
+                    }
                     if (i.imm == 0) return e.out(.{ .op = .zero, .ty = i.ty, .d = d });
                     if (i.ty.isVec()) return error.Unsupported;
                     const it = Ty.int(i.ty.size());
@@ -673,8 +683,15 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         const t = f.blocks[b].succ[0];
         if (b == 0 or f.blocks[b].first != f.blocks[b].last or f.insts[f.blocks[b].last].op != .br or t == b) continue;
         try e.edge(b, t);
-        if (e.nm == 0 and f.blocks[t].order > f.blocks[b].order) fwd[b] = fwd[t];
+        // A block further up is not decided yet: the next loop follows it.
+        if (e.nm == 0) fwd[b] = if (f.blocks[t].order > f.blocks[b].order) fwd[t] else t;
         e.nm = 0;
+    }
+    for (f.rpo[0..f.nr]) |b| {
+        var t = fwd[b];
+        for (0..8) |_| t = fwd[t];
+        // Still moving: a round of empty blocks, which must stay somewhere.
+        fwd[b] = if (fwd[t] == t) t else b;
     }
     for (f.rpo[0..f.nr], 0..) |b, i| {
         if (fwd[b] != b) continue;

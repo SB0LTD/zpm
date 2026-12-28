@@ -307,7 +307,10 @@ fn visitMemory(p: *Pass, v: V) Error!bool {
         const d = &f.insts[m.v];
         switch (clobbers(f, p.escaped, m.v, r)) {
             .no => {},
-            .may => break,
+            .may => {
+                if (try part(p, v, m.v, r)) return true;
+                break;
+            },
             .must => {
                 if (d.flags.@"volatile") break;
                 var x = p.find(d.c);
@@ -326,9 +329,105 @@ fn visitMemory(p: *Pass, v: V) Error!bool {
         f.remove(v);
         return true;
     }
+    if (try through(p, v, r)) return true;
     p.chain[v] = p.table[h];
     p.table[h] = v;
     return false;
+}
+
+/// How far `r` begins behind `w`, when both are the same address but for a constant.
+fn behind(f: *const Func, w: Range, r: Range) ?i64 {
+    if (w.index != r.index or w.scale != r.scale) return null;
+    const x = &f.insts[w.base];
+    const y = &f.insts[r.base];
+    const named = (x.op == .slot or x.op == .sym) and x.op == y.op and x.aux == y.aux;
+    if (w.base != r.base and !named) return null;
+    return if (named) (r.off +% y.imm) -% (w.off +% x.imm) else r.off -% w.off;
+}
+
+/// A load of some bytes of an integer that was stored whole.
+fn part(p: *Pass, v: V, st: V, r: Range) Error!bool {
+    const f = p.f;
+    const d = &f.insts[st];
+    if (d.op != .store or d.flags.@"volatile") return false;
+    const w = range(f, st);
+    const at = behind(f, w, r) orelse return false;
+    if (at < 0 or at + r.size > w.size or w.size > 8) return false;
+    var x = p.find(d.c);
+    const from = f.typeOf(x);
+    if (!from.isInt()) return false;
+    const ty = f.insts[v].ty;
+    if (at != 0) x = try f.before(v, .{ .op = .shr, .ty = from, .a = x, .imm = 8 * at });
+    const it = ir.Ty.int(ty.size());
+    if (it == .void) return false;
+    if (it != from) x = try f.before(v, .{ .op = .trunc, .ty = it, .from = from, .a = x });
+    if (it != ty) x = try f.before(v, .{ .op = .bitcast, .ty = ty, .from = it, .a = x });
+    p.repl[v] = x;
+    f.remove(v);
+    return true;
+}
+
+/// A load of bytes that were all copied from one other place, piece by piece, is a load from
+/// there while that place is unchanged.
+fn through(p: *Pass, v: V, r: Range) Error!bool {
+    const f = p.f;
+    if (r.size > 32 or f.insts[r.base].op != .slot) return false;
+    const all: u32 = @truncate((@as(u64, 1) << @intCast(r.size)) - 1);
+    var have: u32 = 0;
+    var loads: [32]V = undefined;
+    var n: usize = 0;
+    var src: Range = undefined;
+    var node = p.now;
+    for (0..64) |_| {
+        if (have == all) break;
+        const m = p.mem[node];
+        if (m.v == none) return false;
+        node = m.up;
+        const d = &f.insts[m.v];
+        if (d.op != .store) {
+            if (clobbers(f, p.escaped, m.v, r) == .no) continue;
+            return false;
+        }
+        const w = range(f, m.v);
+        if (alias(f, p.escaped, w, r) == .no) continue;
+        const at = behind(f, w, r) orelse return false;
+        if (d.flags.@"volatile" or at < -32 or at > 32) return false;
+        var bytes: u32 = 0;
+        for (0..r.size) |k| {
+            const q = at + @as(i64, @intCast(k));
+            if (q >= 0 and q < w.size) bytes |= @as(u32, 1) << @intCast(k);
+        }
+        bytes &= ~have;
+        if (bytes == 0) continue;
+        const l = p.find(d.c);
+        if (f.insts[l].op != .load or f.insts[l].flags.@"volatile" or n == loads.len) return false;
+        var q = range(f, l);
+        q.off +%= at;
+        q.size = r.size;
+        if (n == 0) src = q else if (src.base != q.base or src.index != q.index or src.scale != q.scale or src.off != q.off) return false;
+        loads[n] = l;
+        n += 1;
+        have |= bytes;
+    }
+    if (have != all or !fits(src.off)) return false;
+    // Nothing has written there since the first of those loads.
+    for (loads[0..n]) |l| {
+        node = p.now;
+        for (0..64) |_| {
+            if (p.at_load[l] == node) break;
+            const m = p.mem[node];
+            if (m.v == none or clobbers(f, p.escaped, m.v, src) != .no) return false;
+            node = m.up;
+        } else return false;
+    }
+    const i = &f.insts[v];
+    i.a = src.base;
+    i.b = src.index;
+    i.scale = src.scale;
+    i.imm = src.off;
+    i.flags = .{};
+    // The next round looks at it again and may find this value loaded already.
+    return true;
 }
 
 fn isPow2(x: i64) ?u6 {
