@@ -843,6 +843,17 @@ test "layouts: what is written, and what it must not be" {
     }
     try t.expect(Layout.of(.pipeline, 3).count() == 3 and Layout.of(.sharded, 2).sharded);
 }
+test "names of cards" {
+    const t = std.testing;
+    const Which = card.Card.Which;
+    try t.expectEqual(@as(usize, 1), Which.read("1").?.index);
+    try t.expectEqual(@as(u64, 0xf2a1), Which.read("luid:000000000000F2A1").?.luid);
+    const x = Which.read("NVIDIA GeForce RTX 5090#1@luid:0a").?.named;
+    try t.expect(x.nth == 1 and x.luid.? == 10);
+    try t.expectEqualStrings("NVIDIA GeForce RTX 5090", x.name);
+    try t.expect(Which.read("A#0").?.named.luid == null);
+    for ([_][]const u8{ "", "A", "#0", "A#", "A#x", "A#0@1", "A#0@luid:", "luid:x" }) |bad| try t.expect(Which.read(bad) == null);
+}
 test "layers and rows shared out" {
     const t = std.testing;
     var out: [most + 1]usize = undefined;

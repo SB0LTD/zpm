@@ -255,8 +255,19 @@ pub const Card = struct {
     pub const Which = union(enum) {
         index: usize,
         luid: u64,
-        /// "1", or "luid:000000000000F2A1".
+        /// The numbers change when the computer starts anew, names do not:
+        /// the card with the number, else the one of this name after `nth`
+        /// others of it.
+        named: struct { name: []const u8, nth: usize, luid: ?u64 },
+        /// "1", "luid:000000000000F2A1", or "NVIDIA GeForce RTX 5090#0" with
+        /// "@luid:000000000000F2A1" behind it or not. The text stays with it.
         pub fn read(text: []const u8) ?Which {
+            if (std.mem.findScalar(u8, text, '#')) |mark| {
+                const end = std.mem.findScalarPos(u8, text, mark, '@') orelse text.len;
+                const by: ?Which = if (end < text.len) (read(text[end + 1 ..]) orelse return null) else null;
+                if (mark == 0 or by != null and by.? != .luid) return null;
+                return .{ .named = .{ .name = text[0..mark], .nth = std.fmt.parseInt(u32, text[mark + 1 .. end], 10) catch return null, .luid = if (by) |x| x.luid else null } };
+            }
             const luid = "luid:";
             if (std.mem.startsWith(u8, text, luid)) return .{ .luid = std.fmt.parseInt(u64, text[luid.len..], 16) catch return null };
             return .{ .index = std.fmt.parseInt(u32, text, 10) catch return null };
@@ -273,14 +284,33 @@ pub const Card = struct {
         if (S.driver.cuInit(0) != 0 or S.driver.cuDeviceGetCount(&n) != 0) return 0;
         return @intCast(@max(0, n));
     }
-    fn isIt(c: *const Card, device: c_int, which: Which, place: usize) bool {
+    /// The place of the card among `all`; null: there is none.
+    fn find(c: *const Card, which: Which, all: usize) ?usize {
+        const d = &c.driver;
+        var same: usize = 0;
         const wanted = switch (which) {
-            .index => |i| return i == place,
+            .index => |i| return if (i < all) i else null,
             .luid => |x| x,
+            .named => |x| {
+                if (x.luid) |number_| if (c.find(.{ .luid = number_ }, all)) |i| return i;
+                for (0..all) |i| {
+                    var device: c_int = 0;
+                    var room: [256]u8 = @splat(0);
+                    if (d.cuDeviceGet(&device, @intCast(i)) != 0 or d.cuDeviceGetName(&room, room.len, device) != 0) continue;
+                    if (!std.mem.eql(u8, std.mem.sliceTo(&room, 0), x.name)) continue;
+                    if (same == x.nth) return i;
+                    same += 1;
+                }
+                return null;
+            },
         };
-        var bytes: [8]u8 = undefined;
-        var nodes: c_uint = 0;
-        return c.driver.cuDeviceGetLuid(&bytes, &nodes, device) == 0 and std.mem.readInt(u64, &bytes, .little) == wanted;
+        for (0..all) |i| {
+            var device: c_int = 0;
+            var bytes: [8]u8 = undefined;
+            var nodes: c_uint = 0;
+            if (d.cuDeviceGet(&device, @intCast(i)) == 0 and d.cuDeviceGetLuid(&bytes, &nodes, device) == 0 and std.mem.readInt(u64, &bytes, .little) == wanted) return i;
+        }
+        return null;
     }
 
     /// The first card. The kernels come with `load`.
@@ -296,10 +326,8 @@ pub const Card = struct {
         var count: c_int = 0;
         if (d.cuInit(0) != 0 or d.cuDeviceGetCount(&count) != 0 or count < 1) return error.NoCard;
         const all: usize = @intCast(count);
-        c.place = for (0..all) |i| {
-            try c.check("cuDeviceGet", d.cuDeviceGet(&c.device, @intCast(i)));
-            if (c.isIt(c.device, which, i)) break i;
-        } else return error.NoCard;
+        c.place = c.find(which, all) orelse return error.NoCard;
+        try c.check("cuDeviceGet", d.cuDeviceGet(&c.device, @intCast(c.place)));
         try c.check("cuDeviceGetName", d.cuDeviceGetName(&c.name_room, c.name_room.len, c.device));
         c.name = std.mem.sliceTo(&c.name_room, 0);
         var major: c_int = 0;
@@ -316,7 +344,8 @@ pub const Card = struct {
         try c.check("cuCtxSetCurrent", c.driver.cuCtxSetCurrent(c.context));
     }
     pub fn is(c: *const Card, which: Which) bool {
-        return c.context != null and c.isIt(c.device, which, c.place);
+        var count: c_int = 0;
+        return c.context != null and c.driver.cuDeviceGetCount(&count) == 0 and c.find(which, @intCast(@max(0, count))) == c.place;
     }
     /// The kernels, and `bytes` of memory as a device.
     pub fn load(c: *Card, bytes: u64) Error!Device {
