@@ -965,8 +965,8 @@
   {
    "id": "habibi",
    "name": "Habibi, Arabic dialects",
-   "license": "Apache-2.0",
-   "note": "Speaks standard Arabic, Egyptian, Algerian, Iraqi and Moroccan with a copied voice, from half to twice the speed at the same pitch.",
+   "license": "CC BY-NC-SA 4.0, not for commercial use",
+   "note": "Speaks standard Arabic and eleven dialects with a copied voice, from half to twice the speed at the same pitch.",
    "tip": "Choose a saved voice of five to twelve seconds with its words. It sounds best if the voice speaks the same dialect.",
    "path": "C:\\Just-Things\\Projects\\Models\\habibi",
    "memory_mb": 3000,
@@ -984,14 +984,22 @@
     {
      "id": "dialect",
      "name": "Dialect",
-     "help": "Each dialect is a model of its own: the studio offers to fetch it when it is not here, and loads anew after a change.",
+     "help": "Up to Emirati each dialect has a model of its own, the others share one that knows them all. The studio offers to fetch what is not here, and loads anew after a change.",
      "kind": "choice",
      "choices": [
       "Standard Arabic",
       "Egyptian",
       "Algerian",
       "Iraqi",
-      "Moroccan"
+      "Moroccan",
+      "Saudi",
+      "Emirati",
+      "Omani",
+      "Tunisian",
+      "Levantine",
+      "Sudanese",
+      "Libyan",
+      "As the voice speaks"
      ]
     },
     {

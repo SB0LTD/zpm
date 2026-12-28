@@ -1,13 +1,15 @@
 """Numbers to compare the engine for Arabic dialects with, made with numpy
 alone from the model's own files:
 
-    python -I tools/dialect_reference.py MODEL_FOLDER OUT_FOLDER
+    python -I tools/dialect_reference.py MODEL_FOLDER OUT_FOLDER [NAME [NUMBER]]
 
 It needs Python 3.10 or later and numpy, about 3 GB of memory and some
 minutes. MODEL_FOLDER holds MSA.safetensors and MSA.txt
 (Specialized/MSA/model_200000.safetensors and vocab.txt of
 SWivid/Habibi-TTS) and vocos.bin (pytorch_model.bin of
-charactr/vocos-mel-24khz).
+charactr/vocos-mel-24khz). NAME takes other files than MSA: EGY, SAU ..., or
+ALL (Unified/model_200000.safetensors and vocab.txt), which is told the dialect
+by its NUMBER from 0 to 12 (dialect_id_map in Habibi-TTS, MIT, utils.py).
 
 The way of the calculation follows F5-TTS (MIT, Yushen CHEN: dit.py,
 modules.py, cfm.py, utils_infer.py) and Vocos (MIT, Charactr Inc.: models.py,
@@ -19,6 +21,9 @@ import json, math, os, pickle, struct, sys, zipfile
 import numpy as np
 
 folder, out = sys.argv[1:3]
+name = sys.argv[3] if len(sys.argv) > 3 else "MSA"
+number = int(sys.argv[4]) if len(sys.argv) > 4 else 0
+assert 0 <= number <= 12
 os.makedirs(out, exist_ok=True)
 F = np.float32
 random = np.random.default_rng(5)
@@ -116,12 +121,13 @@ filters = np.stack([np.maximum(0, np.minimum((hz - a) / (b - a), (c - hz) / (c -
 given = save("rows", np.log(np.maximum(loud @ filters.T, 1e-5)))
 
 # ── The letters ────────────────────────────────────────────────────────────
-with open(os.path.join(folder, "MSA.txt"), encoding="utf-8", newline="\n") as f:
+with open(os.path.join(folder, name + ".txt"), encoding="utf-8", newline="\n") as f:
     known = {line.rstrip("\r\n"): i for i, line in enumerate(f)}
 # (the list has no Arabic question mark; the engine takes the Latin one)
 said = np.array([known.get(c, known["?"] if c == "\u061f" else 0) for c in words])
+if name == "ALL": said = np.array([known["⓪①②③④⑤⑥⑦⑧⑨⑩⑪⑫"[number]], known["〈"], *said, known["〉"]])
 save("letters", said)
-M = Safe("MSA.safetensors", "ema_model.transformer.")
+M = Safe(name + ".safetensors", "ema_model.transformer.")
 rows = 96
 def read(drop):
     there = np.arange(rows) < len(said)

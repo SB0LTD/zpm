@@ -1,14 +1,17 @@
 //! Texts of sound_engine said in a dialect of Arabic by a copied voice, with
-//! the models of Habibi-TTS that are free to use.
+//! the models of Habibi-TTS.
 //!
 //! The model's `path` is a folder with, for each dialect that is wanted, two
 //! files of SWivid/Habibi-TTS under other names, and one for all:
 //!   MSA.safetensors, MSA.txt   Specialized/MSA/model_200000.safetensors, vocab.txt
-//!   EGY, ALG, IRQ, MAR         Specialized/.../model_100000.safetensors, vocab.txt
+//!   SAU                        Specialized/SAU/model_200000.safetensors, vocab.txt
+//!   EGY, ALG, IRQ, MAR, UAE    Specialized/.../model_100000.safetensors, vocab.txt
+//!   ALL                        Unified/model_200000.safetensors, vocab.txt
 //!   vocos.bin                  pytorch_model.bin of charactr/vocos-mel-24khz
 //!
-//! The models of Saudi and Emirati Arabic and the one for all dialects have
-//! a licence that forbids to earn money with them; they are not offered.
+//! ALL speaks every dialect, told which one by a sign before the text; it is
+//! also taken for a dialect whose own files are not here. Its makers' page has
+//! them under CC BY-NC-SA 4.0: not for commercial use.
 //! The app asks for the speaker's consent before it keeps a voice.
 const std = @import("std");
 const media = @import("media_protocol");
@@ -25,15 +28,34 @@ const say = engine.say;
 const print = engine.print;
 const rate = dialects.rate;
 
-const Dialect = enum { MSA, EGY, ALG, IRQ, MAR };
+const Files = enum { MSA, EGY, ALG, IRQ, MAR, SAU, UAE, ALL };
+const Dialect = struct {
+    files: Files,
+    /// For ALL: its number there (utils.py of Habibi-TTS, dialect_id_map).
+    number: u4,
+};
 /// As the model's description calls them.
-const names = [_]struct { []const u8, Dialect }{ .{ "Standard Arabic", .MSA }, .{ "Egyptian", .EGY }, .{ "Algerian", .ALG }, .{ "Iraqi", .IRQ }, .{ "Moroccan", .MAR } };
+const names = [_]struct { []const u8, Dialect }{
+    .{ "Standard Arabic", .{ .files = .MSA, .number = 1 } },
+    .{ "Egyptian", .{ .files = .EGY, .number = 6 } },
+    .{ "Algerian", .{ .files = .ALG, .number = 4 } },
+    .{ "Iraqi", .{ .files = .IRQ, .number = 5 } },
+    .{ "Moroccan", .{ .files = .MAR, .number = 7 } },
+    .{ "Saudi", .{ .files = .SAU, .number = 2 } },
+    .{ "Emirati", .{ .files = .UAE, .number = 3 } },
+    .{ "Omani", .{ .files = .ALL, .number = 8 } },
+    .{ "Tunisian", .{ .files = .ALL, .number = 9 } },
+    .{ "Levantine", .{ .files = .ALL, .number = 10 } },
+    .{ "Sudanese", .{ .files = .ALL, .number = 11 } },
+    .{ "Libyan", .{ .files = .ALL, .number = 12 } },
+    .{ "As the voice speaks", .{ .files = .ALL, .number = 0 } },
+};
 /// Two pieces are blended over so many samples.
 const lap = rate * 15 / 100;
 
 // (sets itself up when it is opened; with values here it would lie in the program)
 var maker: dialects.Dialects = undefined;
-var there: Dialect = .MSA;
+var there: Files = .MSA;
 var voice: [(dialects.max_voice + 1) * rate]f32 = undefined;
 var samples: [dialects.max_samples]f32 = undefined;
 var altered: [2 * dialects.max_samples + rate]f32 = undefined;
@@ -79,7 +101,7 @@ pub fn work(job: *Job, which: usize) !void {
     try job.progress("listening", 0, 1);
     maker.listen(led);
 
-    var ask: dialects.Ask = .{ .speed = speed };
+    var ask: dialects.Ask = .{ .speed = speed, .sign = dialects.letters.signOf(dialect.number) };
     if (o.steps) |x| ask.steps = @intFromFloat(@round(std.math.clamp(x, 1, dialects.max_steps)));
     if (o.guidance) |x| ask.guidance = @floatCast(@max(0, x));
     const pitch = engine.higher(o.pitch orelse 0);
@@ -129,10 +151,25 @@ fn readVoice(job: *const Job, path: []const u8) ![]const f32 {
     return voice[0 .. n + rate / 20];
 }
 
+/// Those of the dialect, or those for all if only they are here.
+fn filesFor(folder: []const u8, dialect: Dialect) Files {
+    return if (!isHere(folder, dialect.files) and isHere(folder, .ALL)) .ALL else dialect.files;
+}
+fn isHere(folder: []const u8, files: Files) bool {
+    for ([_][]const u8{ "safetensors", "txt" }) |kind| {
+        var room: [4200]u8 = undefined;
+        const path = std.fmt.bufPrint(&room, "{s}\\{t}.{s}", .{ folder, files, kind }) catch return false;
+        std.Io.Dir.cwd().access(engine.io, path, .{}) catch return false;
+    }
+    return true;
+}
+
 /// Loads the model, if it is not there.
 fn ready(job: *Job, which: usize, dialect: Dialect) !void {
     const stop: @FieldType(gen.device.Device, "stop") = .{ .context = job, .requested = &Job.stop };
-    if (engine.loaded.which == which and there == dialect) {
+    const folder = try engine.folderOf(job, which);
+    const from_files = filesFor(folder, dialect);
+    if (engine.loaded.which == which and there == from_files) {
         // (each run has its own job)
         maker.device.stop = stop;
         return;
@@ -140,20 +177,19 @@ fn ready(job: *Job, which: usize, dialect: Dialect) !void {
     engine.loaded.drop();
     errdefer engine.loaded.drop();
     const from = engine.now();
-    const folder = try engine.folderOf(job, which);
     // (their names are told when something is wrong with them)
     const Names = struct {
         var file: [2][32]u8 = undefined;
     };
     const files = [_][]const u8{
-        std.fmt.bufPrint(&Names.file[0], "{t}.safetensors", .{dialect}) catch unreachable,
-        std.fmt.bufPrint(&Names.file[1], "{t}.txt", .{dialect}) catch unreachable,
+        std.fmt.bufPrint(&Names.file[0], "{t}.safetensors", .{from_files}) catch unreachable,
+        std.fmt.bufPrint(&Names.file[1], "{t}.txt", .{from_files}) catch unreachable,
         dialects.sounder_name,
     };
     var bytes: [3][]const u8 = undefined;
     try engine.openFiles(job, folder, &files, &bytes);
     try say(.{ .loading = .{ .fraction = 0 } });
-    maker.read(.{ .painter = bytes[0], .painter_name = files[0], .letters = bytes[1], .letters_name = files[1], .sounder = bytes[2] }) catch |err| return failed(job, err);
+    maker.read(.{ .painter = bytes[0], .painter_name = files[0], .letters = bytes[1], .letters_name = files[1], .sounder = bytes[2], .all = from_files == .ALL }) catch |err| return failed(job, err);
     const need = maker.need(&engine.pool, !engine.on_processor) catch |err| return failed(job, err);
     maker.whole = need;
     if (engine.on_processor) {
@@ -168,7 +204,7 @@ fn ready(job: *Job, which: usize, dialect: Dialect) !void {
     maker.begin(&engine.pool, if (engine.on_processor) null else &Static.card, engine.loaded.memory orelse &.{}, .{ .context = &tell, .say = &Tell.say }, stop) catch |err| return failed(job, err);
     engine.loaded.dialects = true;
     engine.loaded.which = which;
-    there = dialect;
+    there = from_files;
     engine.loaded.load_ms = (engine.now() - from) / std.time.ns_per_ms;
     var facts: @FieldType(media.Event.Ready, "facts") = .{};
     var text: [64]u8 = undefined;

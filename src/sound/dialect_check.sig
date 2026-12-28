@@ -1,10 +1,11 @@
 //! Compares each part of the engine for Arabic dialects with numbers that
 //! tools/dialect_reference.py made from the same files:
 //!
-//!   dialect_check MODEL_FOLDER REFERENCE_FOLDER [--card] [part ...]
+//!   dialect_check MODEL_FOLDER REFERENCE_FOLDER [--card] [--files=NAME] [--dialect=NUMBER] [part ...]
 //!
 //! MODEL_FOLDER holds MSA.safetensors, MSA.txt and vocos.bin (see
-//! tools/sound_engine_dialects.sig). Without --card the processor does all
+//! tools/sound_engine_dialects.sig), or those of another NAME. For ALL,
+//! NUMBER says the dialect, as it did to the reference. Without --card the processor does all
 //! the work. Prints a line for each result, and PASS or FAIL at the end; a
 //! part that compared nothing is a failure. The last part, "make", compares
 //! the whole way with the same noise: 8 steps with guidance.
@@ -36,6 +37,8 @@ const Static = struct {
 const words = "مرحبا بكم. كيف الحال؟ abc é";
 var io: std.Io = undefined;
 var failed = false;
+/// Told to the model for all dialects.
+var sign: u21 = letters.signOf(0);
 /// Comparisons made.
 var compared: usize = 0;
 var folder: []const u8 = "";
@@ -79,6 +82,9 @@ fn compare(name: []const u8, got: []const f32, limit: f64) !void {
 pub fn main(init: std.process.Init) !u8 {
     io = init.io;
     var on_card = false;
+    var names: [2][40]u8 = undefined;
+    var files: [2][]const u8 = .{ "MSA.safetensors", "MSA.txt" };
+    var all = false;
     var count: usize = 0;
     var folders: [2][]const u8 = undefined;
     var wanted: std.EnumSet(Part) = .empty;
@@ -87,6 +93,13 @@ pub fn main(init: std.process.Init) !u8 {
     while (try arguments.next()) |arg| {
         if (std.mem.eql(u8, arg, "--card")) {
             on_card = true;
+        } else if (std.mem.cutPrefix(u8, arg, "--files=")) |name| {
+            for (&files, &names, [_][]const u8{ "safetensors", "txt" }) |*f, *room, kind| f.* = try std.fmt.bufPrint(room, "{s}.{s}", .{ name, kind });
+            all = std.mem.eql(u8, name, "ALL");
+        } else if (std.mem.cutPrefix(u8, arg, "--dialect=")) |number| {
+            const n = try std.fmt.parseInt(u4, number, 10);
+            if (n > 12) return error.UnknownDialect;
+            sign = letters.signOf(n);
         } else if (count < 2) {
             if (arg.len > Static.folders[0].len) return error.PathTooLong;
             @memcpy(Static.folders[count][0..arg.len], arg);
@@ -100,10 +113,11 @@ pub fn main(init: std.process.Init) !u8 {
     defer Static.pool.stop();
     const m = &Static.maker;
     m.read(.{
-        .painter = try map(folders[0], "MSA.safetensors"),
-        .painter_name = "MSA.safetensors",
-        .letters = try map(folders[0], "MSA.txt"),
-        .letters_name = "MSA.txt",
+        .painter = try map(folders[0], files[0]),
+        .painter_name = files[0],
+        .letters = try map(folders[0], files[1]),
+        .letters_name = files[1],
+        .all = all,
         .sounder = try map(folders[0], dialects.sounder_name),
     }) catch |err| return trouble(err);
     if (on_card) try Static.card.open();
@@ -159,7 +173,7 @@ fn check(m: *dialects.Dialects, part: Part, on_card: bool) !void {
     const limit: f64 = if (on_card) 3e-2 else 2e-3;
     const bands = painter.bands;
     var unknown: usize = 0;
-    const said = Static.said[0..try m.letters.write(words, &Static.said, 0, &unknown)];
+    const said = Static.said[0..try m.write(words, "", sign, &unknown, &Static.said)];
     switch (part) {
         .rows => {
             const x = try reference("in_sound", &Static.in[0]);

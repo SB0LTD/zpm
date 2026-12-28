@@ -42,6 +42,8 @@ pub const Files = struct {
     letters: []const u8,
     letters_name: []const u8,
     sounder: []const u8,
+    /// The model for all dialects: it is told which one by a sign.
+    all: bool = false,
 };
 pub const sounder_name = "vocos.bin";
 /// `load` counts values of the files, `paint` steps of a piece.
@@ -55,6 +57,8 @@ pub const Ask = struct {
     guidance: f32 = 2,
     speed: f64 = 1,
     seed: u64 = 0,
+    /// From `letters.signOf`; only the model for all dialects reads it.
+    sign: u21 = letters.signOf(0),
 };
 
 /// Large: keep it static. `read` and `begin` set all of it up.
@@ -67,6 +71,8 @@ pub const Dialects = struct {
     device: Device = undefined,
     hand: hand.Hand = undefined,
     name: []const u8 = "",
+    /// Told by a sign which dialect it is.
+    all: bool = false,
     /// Memory for all of it.
     whole: u64 = 0,
     /// Values of the files.
@@ -88,6 +94,10 @@ pub const Dialects = struct {
     pub fn read(self: *Dialects, f: Files) Error!void {
         gen.weights.file_name = f.letters_name;
         try self.letters.read(f.letters);
+        self.all = f.all;
+        if (f.all) for (0..13) |i| {
+            if (self.letters.around(letters.signOf(@intCast(i))) == null) return gen.weights.wrong("the sign of dialect {d} is missing", .{i});
+        };
         gen.weights.file_name = sounder_name;
         try pth.open(f.sounder, &self.sounder_file);
         self.name = f.painter_name;
@@ -162,14 +172,24 @@ pub const Dialects = struct {
         const stop = std.mem.endsWith(u8, t, ".") or std.mem.endsWith(u8, t, "。");
         return std.fmt.bufPrint(out, "{s}{s} ", .{ t, if (stop) "" else "." }) catch error.TooLong;
     }
+    /// The recording's words and the text as the network reads them; returns
+    /// how many numbers there are.
+    pub fn write(self: *const Dialects, words: []const u8, text: []const u8, sign: u21, unknown: *usize, out: *[letters.most]u16) error{ TooLong, NotText, WrongModel }!usize {
+        var none: usize = 0;
+        if (!self.all) return self.letters.write(text, out, try self.letters.write(words, out, 0, &none), unknown);
+        const signs = self.letters.around(sign) orelse return error.WrongModel;
+        out[0..2].* = signs.before;
+        const n = try self.letters.write(text, out, try self.letters.write(words, out, 2, &none), unknown);
+        if (n == out.len) return error.TooLong;
+        out[n] = signs.behind;
+        return n + 1;
+    }
     /// One piece of a text, behind the recording's words. `unknown` counts
     /// letters that the network does not know.
     pub fn say(self: *Dialects, words: []const u8, text: []const u8, a: *const Ask, unknown: *usize, watch: ?Watch, out: []f32) Error![]f32 {
         std.debug.assert(self.led != 0 and a.steps != 0 and a.steps <= max_steps and out.len >= max_samples);
         const h = &self.hand;
-        var none: usize = 0;
-        var n = try self.letters.write(words, &S.said, 0, &none);
-        n = try self.letters.write(text, &S.said, n, unknown);
+        const n = try self.write(words, text, a.sign, unknown, &S.said);
         const more = letters.rowsFor(text.len, self.led, words.len, a.speed);
         // (at least one new row, and a row for each letter)
         const rows = @min(painter.max_rows, @max(self.led + more, @max(n, self.given) + 1));
@@ -202,4 +222,19 @@ test "dialects: the recording's words end with a full stop" {
     try t.expectEqualStrings("One two. ", try Dialects.wordsOf(" One two\n", &b));
     try t.expectEqualStrings("One. ", try Dialects.wordsOf("One.", &b));
     try t.expectError(error.TooLong, Dialects.wordsOf("One two", b[0..4]));
+}
+test "dialects: the model for all of them reads the sign around the text" {
+    const t = std.testing;
+    const S = struct {
+        var d: Dialects = undefined;
+        var out: [letters.most]u16 = undefined;
+    };
+    try S.d.letters.read(" \na\nb\n⑧\n〈\n〉\n");
+    var unknown: usize = 0;
+    S.d.all = false;
+    try t.expectEqualSlices(u16, &.{ 1, 0, 2 }, S.out[0..try S.d.write("a ", "b", letters.signOf(8), &unknown, &S.out)]);
+    S.d.all = true;
+    try t.expectEqualSlices(u16, &.{ 3, 4, 1, 0, 2, 5 }, S.out[0..try S.d.write("a ", "b", letters.signOf(8), &unknown, &S.out)]);
+    try t.expectError(error.WrongModel, S.d.write("a ", "b", letters.signOf(9), &unknown, &S.out));
+    try t.expectEqual(@as(usize, 0), unknown);
 }

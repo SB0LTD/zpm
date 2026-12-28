@@ -12,6 +12,21 @@ pub const most_known = 4096;
 /// Letters of the voice's words and of a piece of the text together.
 pub const most = 2048;
 
+/// The model for all dialects is told the dialect by a sign before the text,
+/// which it stands around: "⑧〈...〉". 0: it goes by the voice's recording.
+pub fn signOf(dialect: u4) u21 {
+    return if (dialect == 0) 0x24ea else @as(u21, 0x245f) + dialect;
+}
+const open_sign = 0x3008;
+const close_sign = 0x3009;
+/// These are for the model alone: in a text of the user they say nothing.
+fn isSign(c: u21) bool {
+    return switch (c) {
+        0x2460...0x2473, 0x24ea, open_sign, close_sign => true,
+        else => false,
+    };
+}
+
 /// "vocab.txt": one letter to a line, or a sound of Chinese with several,
 /// which no letter of a text is.
 pub const Letters = struct {
@@ -49,6 +64,11 @@ pub const Letters = struct {
         }
         return null;
     }
+    /// Before and behind what is said in the dialect of `sign`. Null: the
+    /// model does not know it.
+    pub fn around(l: *const Letters, sign: u21) ?struct { before: [2]u16, behind: u16 } {
+        return .{ .before = .{ l.of(sign) orelse return null, l.of(open_sign) orelse return null }, .behind = l.of(close_sign) orelse return null };
+    }
     /// Behind what `out` holds already; returns how many there are then.
     /// What is not known gives way to its like, small marks over a letter
     /// are left out, and all else becomes a blank and is counted.
@@ -56,7 +76,8 @@ pub const Letters = struct {
         var n = have;
         var it = (std.unicode.Utf8View.init(text) catch return error.NotText).iterator();
         while (it.nextCodepoint()) |c| {
-            const number = l.of(c) orelse l.of(like(c)) orelse blk: {
+            const own: ?u16 = if (isSign(c)) null else (l.of(c) orelse l.of(like(c)));
+            const number: u16 = own orelse blk: {
                 if (small(c)) continue;
                 unknown.* += 1;
                 break :blk 0;
@@ -174,6 +195,26 @@ test "dialects: letters by their lines, and unknown ones" {
     try t.expectEqual(@as(usize, 0), unknown);
     try t.expectError(error.NotText, S.l.write("\xff", &S.out, 0, &unknown));
     try t.expectError(error.WrongModel, S.l.read("a\n \n"));
+}
+test "dialects: the sign of a dialect" {
+    const t = std.testing;
+    const S = struct {
+        var l: Letters = .{};
+        var out: [most]u16 = undefined;
+    };
+    try t.expectEqual(@as(u21, '⓪'), signOf(0));
+    try t.expectEqual(@as(u21, '①'), signOf(1));
+    try t.expectEqual(@as(u21, '⑫'), signOf(12));
+    try S.l.read(" \na\n⓪\n⑧\n〈\n〉\n");
+    const got = S.l.around(signOf(8)).?;
+    try t.expectEqualSlices(u16, &.{ 3, 4 }, &got.before);
+    try t.expectEqual(@as(u16, 5), got.behind);
+    try t.expect(S.l.around(signOf(9)) == null);
+    // A user can not give one.
+    var unknown: usize = 0;
+    const n = try S.l.write("⑧a〉", &S.out, 0, &unknown);
+    try t.expectEqualSlices(u16, &.{ 0, 1, 0 }, S.out[0..n]);
+    try t.expectEqual(@as(usize, 2), unknown);
 }
 test "dialects: a text's length and its pieces" {
     const t = std.testing;
