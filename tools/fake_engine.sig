@@ -209,13 +209,13 @@ pub const Backend = struct {
         // (it does not know these fields then)
         if (self.forms == 0) return null;
         if (request.form.len > self.form.len) return "this form can not be kept to: it is too large";
-        for ([_][]const u8{ "format", "uniqueItems" }) |word| if (Json.has(request.form, word)) return std.fmt.bufPrint(&self.refusal, "this form can not be kept to: \"{s}\" is not done here", .{word}) catch unreachable;
+        for ([_][]const u8{ "$dynamicRef", "uniqueItems" }) |word| if (Json.has(request.form, word)) return std.fmt.bufPrint(&self.refusal, "this form can not be kept to: \"{s}\" is not done here", .{word}) catch unreachable;
         if (request.tool_forms) {
             var tools: Json.Items = .{ .raw = request.tools };
             while (tools.next()) |tool| {
                 const inner = Json.get(tool, "function") orelse tool;
                 const name = Json.get(inner, "name") orelse "\"\"";
-                const why: []const u8 = if (self.forms == 2) "date" else for ([_][]const u8{ "format", "uniqueItems" }) |word| {
+                const why: []const u8 = if (self.forms == 2) "$dynamicRef" else for ([_][]const u8{ "$dynamicRef", "uniqueItems" }) |word| {
                     if (Json.has(Json.get(inner, "parameters") orelse "", word)) break word;
                 } else continue;
                 return std.fmt.bufPrint(&self.refusal, "the parameters of the tool {s} can not be kept to: \"{s}\" is not done here", .{ name[0..@min(name.len, 60)], why }) catch unreachable;
