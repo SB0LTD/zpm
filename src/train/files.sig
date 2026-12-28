@@ -247,10 +247,13 @@ pub const Kind = enum {
     F16,
     I8,
     U8,
+    I64,
+    BOOL,
     pub fn size(k: Kind) usize {
         return switch (k) {
             .F32 => 4,
             .BF16, .F16 => 2,
+            .I64 => 8,
             else => 1,
         };
     }

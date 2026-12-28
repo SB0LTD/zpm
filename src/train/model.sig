@@ -326,6 +326,27 @@ pub const Follow = struct { share: f64, vectors: []const f32 };
 pub fn Reader(comptime F: type) type {
     return struct { context: *anyopaque, vectors: []F, pulls: []F, weigh: *const fn (*anyopaque, n: usize) void };
 }
+/// What some layers were given, for a head that reads it: `out` has a row for
+/// each token, one layer's numbers beside the other's. The number of layers
+/// stands for what the last one made; `last` gets that behind its norm.
+pub fn Taps(comptime F: type) type {
+    return struct {
+        from: []const u16 = &.{},
+        out: []F = &.{},
+        last: []F,
+        /// For one layer's rows on their way from the card.
+        room: []F = &.{},
+
+        pub fn wants(t: *const @This(), layer: usize) bool {
+            return std.mem.indexOfScalar(u16, t.from, @intCast(layer)) != null;
+        }
+        pub fn keep(t: *const @This(), layer: usize, x: []const F, width: usize) void {
+            for (t.from, 0..) |f, k| if (f == layer) for (0..x.len / width) |i| {
+                @memcpy(t.out[(i * t.from.len + k) * width ..][0..width], x[i * width ..][0..width]);
+            };
+        }
+    };
+}
 /// `losses` and `pulls` have a place for each word that counts, in order.
 pub const Judge = struct { context: *anyopaque, weigh: *const fn (*anyopaque, *const Line, losses: []const f64, pulls: []f64) void };
 
@@ -1646,6 +1667,25 @@ pub fn Model(comptime F: type) type {
                 try self.check();
                 self.forwardLayer(l, &self.work[0], line, self.between[l], self.between[l + 1], null);
             }
+        }
+        /// As `pass`, and keeps what `taps` asks for.
+        pub fn passTaps(self: *Self, line: *const Line, taps: *const Taps(F)) error{Stopped}!void {
+            const n = line.tokens.len * self.shape.width;
+            self.lookUp(line, self.between[0], null);
+            for (0..self.shape.layers) |l| {
+                try self.check();
+                if (taps.wants(l)) taps.keep(l, self.between[l][0..n], self.shape.width);
+                self.forwardLayer(l, &self.work[0], line, self.between[l], self.between[l + 1], null);
+            }
+            const x = self.between[self.shape.layers][0..n];
+            taps.keep(self.shape.layers, x, self.shape.width);
+            @memcpy(taps.last[0..n], x);
+            self.normLast(taps.last[0..n]);
+        }
+        /// Rows of what the last layer made, through the last norm.
+        pub fn normLast(self: *const Self, x: []F) void {
+            const w = self.shape.width;
+            for (0..x.len / w) |i| M.norm(x[i * w ..][0..w], self.values(&self.last), @floatCast(self.shape.eps), x[i * w ..][0..w]);
         }
         /// Reads a line and remembers it. `draw` comes after it.
         pub fn read(self: *Self, line: *const Line, r: *const Recall) error{Stopped}!void {

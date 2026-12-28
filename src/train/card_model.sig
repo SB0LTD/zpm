@@ -1596,6 +1596,26 @@ pub const Engine = struct {
         }
     }
 
+    /// As model.sig's.
+    pub fn passTaps(e: *Engine, line: *const model.Line, taps: *const model.Taps(f32)) Error!void {
+        const s = &e.m.shape;
+        const n = line.tokens.len * s.width;
+        try e.start(line, null);
+        for (0..s.layers) |l| {
+            try e.check();
+            if (taps.wants(l)) {
+                try e.d.get(std.mem.sliceAsBytes(taps.room[0..n]), e.between[l]);
+                taps.keep(l, taps.room[0..n], s.width);
+            }
+            try e.begin(l, .up);
+            try e.forwardLayer(l, &e.work[0], line.tokens.len, e.between[l], e.between[l + 1], null);
+            try e.end(l);
+        }
+        try e.d.get(std.mem.sliceAsBytes(taps.last[0..n]), e.between[s.layers]);
+        taps.keep(s.layers, taps.last[0..n], s.width);
+        e.m.normLast(taps.last[0..n]);
+    }
+
     pub fn loss(e: *Engine, line: *const model.Line) Error!f64 {
         try e.start(line, null);
         try e.through(line, null);

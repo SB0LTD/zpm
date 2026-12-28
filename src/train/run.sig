@@ -34,7 +34,7 @@ const words = @import("words.sig");
 
 /// What `--hello` says this engine follows.
 pub const abilities =
-    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"next":true,"together":4,"forms":["chat","instruction","text","preference","labelled","pairs","decision"],"parameters":{"method":["qlora","lora","full","pretrain","preference","grpo"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged","muon","muon_8bit"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"practise_format":["off","int4","int8"],"practise_distill":true,"drafter":true,"drafter_kind":["auto"],"drafter_data":["dataset","generated"],"drafter_rows":true,"drafter_epochs":true,"drafter_rate":true,"drafter_tokens":true,"embedding_noise":true,"picture_size":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"generations":true,"answer_tokens":true,"match_case":true,"full_match":true,"answer_tag":true,"temperature":true,"kl":true,"grpo_loss":["default","dapo","grpo","bnpo","dr_grpo"],"fast_sampling":true,"sampling_memory":true,"answer_from":["automatic","whole","xml","boxed","hashes","last_line","last_number"],"rewards":["number","exact","tags","pattern","length","judge"],"system_prompt":true,"similarity_scale":true,"query_prompt":true,"document_prompt":true,"question_type":["choice","score","noul"],"question":true,"options":true,"shuffle_options":true,"devices":["auto","one"],"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"lower_expert_rank":true,"lora_groups":["vision","language","attention","mlp"],"log_every":true},"sees":["qwen3_5"]}
+    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"next":true,"together":4,"forms":["chat","instruction","text","preference","labelled","pairs","decision"],"parameters":{"method":["qlora","lora","full","pretrain","preference","grpo"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged","muon","muon_8bit"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"practise_format":["off","int4","int8"],"practise_distill":true,"drafter":true,"drafter_kind":["auto","small","mtp","eagle3","dspark"],"drafter_data":["dataset","generated"],"drafter_rows":true,"drafter_epochs":true,"drafter_rate":true,"drafter_tokens":true,"embedding_noise":true,"picture_size":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"generations":true,"answer_tokens":true,"match_case":true,"full_match":true,"answer_tag":true,"temperature":true,"kl":true,"grpo_loss":["default","dapo","grpo","bnpo","dr_grpo"],"fast_sampling":true,"sampling_memory":true,"answer_from":["automatic","whole","xml","boxed","hashes","last_line","last_number"],"rewards":["number","exact","tags","pattern","length","judge"],"system_prompt":true,"similarity_scale":true,"query_prompt":true,"document_prompt":true,"question_type":["choice","score","noul"],"question":true,"options":true,"shuffle_options":true,"devices":["auto","one"],"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"lower_expert_rank":true,"lora_groups":["vision","language","attention","mlp"],"log_every":true},"sees":["qwen3_5"]}
 ;
 
 /// And the kinds of models it teaches, inside the brackets of JSON.
@@ -375,15 +375,23 @@ pub const Run = struct {
     pub fn fits(r: *Run) Error!void {
         const s = &r.s;
         const kind = r.loaded.config.kind;
-        if (s.draft != null) switch (kind) {
-            .llama, .mistral, .qwen2, .qwen3, .granite, .qwen3_5 => {},
-            else => return r.refuse("A drafter can be cut out of Llama, Mistral, Qwen2, Qwen3 and Granite; not of this kind of model"),
-        };
+        if (s.draft) |*d| {
+            const own = r.loaded.weights.has("mtp.fc.weight");
+            if (d.kind == .auto) d.kind = if (kind == .qwen3_5) .mtp else .eagle3;
+            switch (kind) {
+                .llama, .mistral, .qwen2, .qwen3, .granite => {},
+                .qwen3_5 => if (d.kind != .mtp) return r.refuse("Qwen3.5 guesses with a head of its own: choose the kind MTP for its drafter"),
+                else => return r.refuse("A drafter can be trained for Llama, Mistral, Qwen2, Qwen3, Qwen3.5 and Granite; not for this kind of model"),
+            }
+            if (d.kind == .mtp and !own) return r.refuse("This model has no MTP head that could be trained. Choose another kind of drafter");
+            if (d.kind == .mtp and kind != .qwen3_5) return r.refuse("Only the MTP head of Qwen3.5 can be trained. Choose another kind of drafter");
+            if (d.kind == .mtp and d.generated) return r.refuse("Qwen3.5 cannot write answers during a training: let its drafter learn from the rows");
+            if (d.kind == .dspark and kind != .qwen3) return r.refuse("DSpark is made for Qwen3. Choose another kind of drafter");
+        }
         if (kind != .qwen3_5) return;
         if (s.grpo != null) return r.refuse("Learning from rewards cannot be done with Qwen3.5 yet. Choose QLoRA or LoRA");
         if (s.prefer != null) return r.refuse("Preferences cannot be learned with Qwen3.5 yet. Choose QLoRA or LoRA");
         if (s.practise != null) return r.refuse("A small format cannot be practised with Qwen3.5 yet");
-        if (s.draft != null) return r.refuse("A drafter cannot be cut out of Qwen3.5 yet");
         // Its modules may have become more.
         s.want.adapter = r.loaded.want.adapter;
     }
@@ -550,8 +558,10 @@ pub const Run = struct {
         if (t.get("drafter").yes(false)) {
             if ((method != .qlora and method != .lora and method != .full) or s.form == .pairs or s.form == .decision) return r.refuse("A drafter can be trained after QLoRA, LoRA or Full, on conversations");
             if (load.Weights.isGguf(s.folder)) return r.refuse("A drafter is cut out of the original model: choose its folder, not a GGUF file");
-            if (t.get("drafter_kind").there() and !t.get("drafter_kind").is("auto")) return r.refuse("This kind of drafter cannot be trained. Leave the choice to the engine: it makes a small model");
-            s.draft = .{ .generated = t.get("drafter_data").is("generated"), .rows = @intCast(@max(1, whole(t, "drafter_rows", 2000))), .epochs = number(t, "drafter_epochs", 1), .rate = number(t, "drafter_rate", 0), .ahead = @intCast(std.math.clamp(whole(t, "drafter_tokens", 3), 1, 16)) };
+            const kind: drafter.Kind = if (!t.get("drafter_kind").there()) .auto else for (std.enums.values(drafter.Kind)) |k| {
+                if (t.get("drafter_kind").is(@tagName(k))) break k;
+            } else return r.refuse("There is no such kind of drafter. Choose auto, small, mtp, eagle3 or dspark");
+            s.draft = .{ .kind = kind, .generated = t.get("drafter_data").is("generated"), .rows = @intCast(@max(1, whole(t, "drafter_rows", 2000))), .epochs = number(t, "drafter_epochs", 1), .rate = number(t, "drafter_rate", 0), .ahead = @intCast(std.math.clamp(whole(t, "drafter_tokens", 3), 1, 16)) };
             if (!(s.draft.?.epochs > 0 and s.draft.?.rate >= 0)) return r.refuse("The drafter needs passes above 0 and a learning rate that is not below 0");
         }
         s.want = .{ .adapter = null, .seed = s.seed, .vectors = s.form == .pairs, .states = true, .longest = longest };
@@ -1226,7 +1236,7 @@ pub const Run = struct {
             else => r.card.trouble(),
         }});
         var plan: card_model.Plan = .{ .most = most, .ahead = if (s.prefetch == 0) 4 else @intCast(s.prefetch), .dropout = s.dropout > 0, .vectors = s.form == .pairs or s.form == .decision, .states = s.kind, .keep_start = r.reference == .start, .practise = s.practise, .follows = s.distill > 0 };
-        if (s.draft != null) plan.answers = drafter.room(most);
+        if (s.draft != null) plan.answers = drafter.room(s.draft.?.kind, most);
         var room = (r.card.free() catch 0) + r.card.memory_bytes -| card_reserve;
         if (s.budget > 0) room = @min(room, s.budget);
         if (s.grpo) |g| {

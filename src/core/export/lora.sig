@@ -12,6 +12,7 @@ const json = @import("json_view.sig");
 const quantize = @import("quantize.sig");
 const storage = @import("storage.sig");
 const convert = @import("convert.sig");
+const partial = @import("partial_file.sig");
 
 pub const Error = error{
     AdapterConfigBad,
@@ -129,7 +130,10 @@ pub const Adapter = struct {
         const weights = try space.print("{s}/adapter_model.safetensors", .{folder});
         a.trouble = weights;
         errdefer a.files.close();
-        a.files.openList(&.{weights}, space) catch |err| {
+        // The head that guesses ahead, when it was taught beside the adapter.
+        const ahead = try space.print("{s}/mtp.safetensors", .{folder});
+        const both = [_][]const u8{ weights, ahead };
+        a.files.openList(both[0..if (partial.exists(ahead)) 2 else 1], space) catch |err| {
             a.trouble = a.files.trouble;
             return err;
         };
@@ -148,10 +152,11 @@ pub const Adapter = struct {
                 .b, .embedding_b, .magnitude => continue,
                 .bias => return error.AdapterFeatureUnsupported,
                 .whole => {
-                    const b = try findBase(base, module, "", space) orelse return error.AdapterTensorUnknown;
+                    const b = try findBase(base, module, "", space) orelse if (t.file == 1) continue else return error.AdapterTensorUnknown;
                     if (!std.mem.eql(u64, base.tensors[b].dims(), t.dims())) return error.AdapterShapeWrong;
                     a.replaced[b] = @intCast(i + 1);
-                    a.replacements += 1;
+                    // An adapter without that head is still a whole one.
+                    if (t.file == 0) a.replacements += 1;
                     continue;
                 },
                 .a, .embedding_a => {},
