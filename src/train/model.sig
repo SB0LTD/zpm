@@ -560,17 +560,7 @@ pub fn Model(comptime F: type) type {
                 }
             }
             self.states = try memory.take(F, e.values * if (learns) delta.Rule(F).roomFor(e, most) else e.key * e.value);
-            const pairs = self.turns.len;
-            for ([_][]const f64{ self.turns, self.near_turns }, &self.cos, &self.sin) |turns, *cos, *sin| {
-                if (turns.len == 0) continue;
-                cos.* = try memory.take(F, most * pairs);
-                sin.* = try memory.take(F, most * pairs);
-                for (0..most) |p| for (turns, 0..) |t, i| {
-                    const angle = @as(f64, @floatFromInt(p)) * t;
-                    cos.*[p * pairs + i] = @floatCast(@cos(angle) * self.turn_gain);
-                    sin.*[p * pairs + i] = @floatCast(@sin(angle) * self.turn_gain);
-                };
-            }
+            try self.turnTables(memory, most);
             if (s.experts > 0) try experts.Experts(F).prepareRoom(self, &self.expert_room, memory, most, learns);
             var widest: usize = 0;
             var longest: usize = 0;
@@ -656,9 +646,26 @@ pub fn Model(comptime F: type) type {
         }
         pub fn remember(self: *Self, memory: *Memory, places: usize) Error!void {
             const s = &self.shape;
+            // A line that is written on gets longer than what is read at once.
+            if (places * self.turns.len > self.cos[0].len) try self.turnTables(memory, places);
             self.places = places;
             self.keys = try memory.take(F, s.layers * places * s.groups * s.head);
             self.known = try memory.take(F, self.keys.len);
+        }
+
+        /// How far each pair of a head turns, for places below `n`.
+        fn turnTables(self: *Self, memory: *Memory, n: usize) Error!void {
+            const pairs = self.turns.len;
+            for ([_][]const f64{ self.turns, self.near_turns }, &self.cos, &self.sin) |turns, *cos, *sin| {
+                if (turns.len == 0) continue;
+                cos.* = try memory.take(F, n * pairs);
+                sin.* = try memory.take(F, n * pairs);
+                for (0..n) |p| for (turns, 0..) |t, i| {
+                    const angle = @as(f64, @floatFromInt(p)) * t;
+                    cos.*[p * pairs + i] = @floatCast(@cos(angle) * self.turn_gain);
+                    sin.*[p * pairs + i] = @floatCast(@sin(angle) * self.turn_gain);
+                };
+            }
         }
 
         // ── Shared parts ────────────────────────────────────────────────────

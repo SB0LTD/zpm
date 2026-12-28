@@ -128,8 +128,10 @@ pub fn divide(layers: usize, weights: []const f64, out: *[most + 1]usize) void {
 /// Its numbers begin at a multiple of 256, as the optimizer takes them.
 pub fn rowsOf(vocab: usize, width: usize, copies: usize, which: usize) [2]usize {
     const step = optimizer.block / std.math.gcd(width, optimizer.block);
-    const from = vocab * which / copies / step * step;
-    const end = if (which + 1 == copies) vocab else vocab * (which + 1) / copies / step * step;
+    // Shared out in such pieces, so that a small table leaves nobody without.
+    const pieces = (vocab + step - 1) / step;
+    const from = pieces * which / copies * step;
+    const end = if (which + 1 == copies) vocab else pieces * (which + 1) / copies * step;
     return .{ from, end - from };
 }
 

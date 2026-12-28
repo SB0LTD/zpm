@@ -102,7 +102,7 @@ pub const Status = struct {
     }
     /// One line for the screen and the approval card.
     pub fn describe(self: *const Status, out: []u8) []const u8 {
-        if (self.low and self.usable()) return "Sandbox on the level Low: writes only in its own folder, limits tested on this computer. It can read your files, end your other programs and use the network.";
+        if (self.low and self.usable()) return "Sandbox on the level Low: writes only in its own folder, limits tested on this computer. It can read your files and use the network.";
         if (self.proven()) return "Sandbox on: own folder only, no connections, limits tested on this computer.";
         if (self.trouble) |err| return std.fmt.bufPrint(out, "Code cannot run: the sandbox test did not finish ({s}).", .{@errorName(err)}) catch "Code cannot run.";
         if (!self.tested) return "Code cannot run: the sandbox has not been tested yet.";
