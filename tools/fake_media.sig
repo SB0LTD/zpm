@@ -107,7 +107,7 @@ fn looked(path: []const u8, side: u32, things: ?[]const u8, said: *std.Io.Writer
             const none = std.mem.startsWith(u8, thing, "unicorn");
             try said.print("{s}: {s}. ", .{ if (none) "Not found" else "Found", thing });
             if (none) continue;
-            const left = side / 8 + n % 3 * side / 4;
+            const left = side / 8 + (n % 3) * side / 4;
             for (side / 4..side / 2) |y| @memset(rgba[(y * side + left) * 4 ..][0 .. side / 5 * 4], 255);
             n += 1;
         }

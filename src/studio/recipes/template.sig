@@ -673,7 +673,7 @@ const Machine = struct {
                 else => m.bad("abs needs a number."),
             },
             .int, .float => {
-                const x = v.number() orelse std.fmt.parseFloat(f64, std.mem.trim(u8, try m.show(v), blanks)) catch return m.bad("This text is not a number.");
+                const x = (v.number() orelse std.fmt.parseFloat(f64, std.mem.trim(u8, try m.show(v), blanks))) catch return m.bad("This text is not a number.");
                 if (f == .float) return .{ .float = x };
                 if (!(@abs(x) < 9e18)) return m.bad("The number is too large.");
                 return .{ .int = @trunc(x) };

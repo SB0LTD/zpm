@@ -29,7 +29,7 @@ pub fn parse(input: []const u8) Error!Uuid {
         if (input.len - at < 2) return error.InvalidTextRepresentation;
         const high = nibble(input[at]) orelse return error.InvalidTextRepresentation;
         const low = nibble(input[at + 1]) orelse return error.InvalidTextRepresentation;
-        out[index] = high << 4 | low;
+        out[index] = (high << 4) | low;
         at += 2;
         if (at < input.len and input[at] == '-' and index % 2 == 1 and index < 15) at += 1;
     }

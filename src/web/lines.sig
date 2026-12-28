@@ -290,7 +290,7 @@ pub fn prepare(l: *layout.Layout, b: *Box) Oom!*Para {
     const s = b.style;
     p.rtl = s.rtl;
     var mixed = s.rtl or s.unicode_bidi == .plaintext;
-    for (p.chars) |x| mixed = mixed or x.cp >= 0x590 and rightward(x.cp);
+    for (p.chars) |x| mixed = mixed or (x.cp >= 0x590 and rightward(x.cp));
     p.mixed = mixed;
     if (mixed) {
         // Each piece up to a forced break by itself
@@ -594,7 +594,7 @@ fn finish(l: *layout.Layout, b: *Box, p: *Para, lines: *List(Line), frags: *List
     var end = to;
     while (end > from) {
         const c = p.chars[end - 1];
-        if (c.cp == '\n' or mute(c.cp) or (c.cp == ' ' and styleAt(p, end - 1).wraps() or c.cp == ' ' and !styleAt(p, end - 1).keepsSpaces())) end -= 1 else break;
+        if (c.cp == '\n' or mute(c.cp) or ((c.cp == ' ' and styleAt(p, end - 1).wraps()) or (c.cp == ' ' and !styleAt(p, end - 1).keepsSpaces()))) end -= 1 else break;
     }
     const first: u32 = @intCast(frags.n);
     // Runs of one direction
@@ -792,7 +792,7 @@ fn atomRaise(p: *const Para, r: *const Run, q: *const Box) struct { asc: f32, ra
         .middle => f.x_height / 2 + h / 2 - asc,
         .text_top => f.fa - asc,
         .text_bottom => h - asc - f.fd,
-        .len => |x| x.or0(q.style.lineOf() orelse q.style.size * 1.2),
+        .len => |x| x.or0(q.style.lineOf() orelse (q.style.size * 1.2)),
     };
     return .{ .asc = asc, .raise = raise + f.raise };
 }

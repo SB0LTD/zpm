@@ -169,15 +169,15 @@ pub const Op = enum(u8) {
 pub const MmaLayout = struct {
     /// A's row and first of two columns, for word w of lane l.
     pub fn a(l: u32, w: u32) [2]u32 {
-        return .{ l / 4 + w % 2 * 8, l % 4 * 2 + w / 2 * 8 };
+        return .{ l / 4 + (w % 2) * 8, (l % 4) * 2 + w / 2 * 8 };
     }
     /// B's first of two rows, and its column.
     pub fn b(l: u32, w: u32) [2]u32 {
-        return .{ l % 4 * 2 + w * 8, l / 4 };
+        return .{ (l % 4) * 2 + w * 8, l / 4 };
     }
     /// The result's row and column.
     pub fn d(l: u32, w: u32) [2]u32 {
-        return .{ l / 4 + w / 2 * 8, l % 4 * 2 + w % 2 };
+        return .{ l / 4 + w / 2 * 8, (l % 4) * 2 + w % 2 };
     }
 };
 
@@ -1277,7 +1277,7 @@ fn exactSqrt(k: *Kernel, caps: Caps, dst: V, a: Arg) void {
     const ab = x.bitsOf(a);
     // fast: positive, exponent in [-60, 100] (Dekker's smallest product,
     // about a * 2^-46, stays normal)
-    const slow = x.ucmp(.gt, r(x.iu(.isub, r(ab), u(67 << 23))), u((227 << 23 | 0x007f_ffff) - (67 << 23)));
+    const slow = x.ucmp(.gt, r(x.iu(.isub, r(ab), u(67 << 23))), u(((227 << 23) | 0x007f_ffff) - (67 << 23)));
     // (the slow path's mantissa and half its exponent, written once in the
     // block; selected after it)
     var mant: V = undefined;

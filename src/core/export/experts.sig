@@ -206,11 +206,11 @@ test "experts: 48 of 64 by made-up scores" {
     var scores: [64]f64 = undefined;
     var tokens: [64]u64 = @splat(10);
     // 7 and 64 have no common divisor: every number from 0 to 63 once.
-    for (&scores, 0..) |*s, i| s.* = @floatFromInt(i * 7 % 64);
+    for (&scores, 0..) |*s, i| s.* = @floatFromInt((i * 7) % 64);
     var kept: [48]u32 = undefined;
     choose(&scores, &tokens, &kept);
     for (kept, 0..) |e, i| {
-        try std.testing.expect(e * 7 % 64 >= 16);
+        try std.testing.expect((e * 7) % 64 >= 16);
         if (i > 0) try std.testing.expect(e > kept[i - 1]);
     }
     // All alike but one that had more tokens.

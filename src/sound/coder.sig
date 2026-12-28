@@ -493,7 +493,7 @@ test "coder: one row becomes several" {
         const t = r * stride + place;
         if (t >= 4 * stride) continue;
         const part: usize = if (place >= stride) 0 else in;
-        want[t * out + o] += x[(1 + r) * in + k] * w[(place % stride * out + o) * 2 * in + part + k];
+        want[t * out + o] += x[(1 + r) * in + k] * w[((place % stride) * out + o) * 2 * in + part + k];
     };
     const got = try Bench.some(want.len, 4);
     try c.run(s, @intFromPtr(x.ptr), 4, @intFromPtr(got.ptr));

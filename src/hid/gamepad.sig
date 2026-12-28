@@ -116,7 +116,7 @@ pub fn gipInput(p: []const u8, guide: bool) ?Pad {
         .{ .bit = 14, .to = LEFT_THUMB },  .{ .bit = 15, .to = RIGHT_THUMB },
     };
     var buttons: u16 = if (guide) GUIDE else 0;
-    for (map) |m| if (b >> m.bit & 1 != 0) {
+    for (map) |m| if ((b >> m.bit) & 1 != 0) {
         buttons |= m.to;
     };
     return .{

@@ -223,7 +223,7 @@ fn normalize(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const s = try this_(vm, this);
     var fb: [8]u8 = undefined;
     const name = if (arg(args, 0).isUndef()) "NFC" else try vm.utf8(args[0], &fb);
-    const form = std.meta.stringToEnum(uni.Form, std.ascii.lowerString(fb[0..name.len], name)) orelse return vm.throw(.RangeError, "The normalization form should be one of NFC, NFD, NFKC, NFKD.", .{});
+    const form = std.meta.stringToEnum(uni.Form, loweredInto(fb[0..name.len], name)) orelse return vm.throw(.RangeError, "The normalization form should be one of NFC, NFD, NFKC, NFKD.", .{});
     const n = strings.utf8Len(s.chars());
     const cell = try vm.alloc(.raw, 8 + n);
     const text = strings.toUtf8(s.chars(), @as([*]u8, @ptrCast(cell))[8..][0..n]);
@@ -276,7 +276,7 @@ fn weight(cp: u32) struct { base: u32, rest: u32 } {
     }
     // Spaces, then signs, digits, letters.
     const group: u32 = if (base < 128) (if (base <= 32) 0 else if (std.ascii.isDigit(@intCast(base))) 2 else if (std.ascii.isAlphabetic(@intCast(base))) 3 else 1) else 3;
-    return .{ .base = group << 24 | base, .rest = mark << 1 | @intFromBool(upper) };
+    return .{ .base = (group << 24) | base, .rest = (mark << 1) | @intFromBool(upper) };
 }
 fn iterator(vm: *Vm, this: Value, _: []const Value) Error!Value {
     return Value.obj(try iterate.new(vm, Value.str(try this_(vm, this)), .string));
@@ -401,4 +401,9 @@ pub fn install(vm: *Vm) Error!void {
         .{ "concat", concat, 1 },
     });
     try object.set(vm, p, Value.sym(vm.sym.iterator), Value.obj(try vm.native("[Symbol.iterator]", iterator, 0)), val.PropFlags.hidden);
+}
+
+fn loweredInto(to: []u8, text: []const u8) []u8 {
+    for (to[0..text.len], text) |*c, x| c.* = std.ascii.toLower(x);
+    return to[0..text.len];
 }

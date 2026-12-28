@@ -780,7 +780,7 @@ test "vector Q4 experts preserve scalar gate and down reductions" {
         std.mem.writeInt(u16, weights[offset + 2..][0..2], 0x2c00, .little);
     };
     var activation: [3 * blocks * 256]i8 align(16) = undefined;
-    for (&activation, 0..) |*byte, i| byte.* = @intCast(@as(i32, @intCast(i * 23 % 251)) - 125);
+    for (&activation, 0..) |*byte, i| byte.* = @intCast(@as(i32, @intCast((i * 23) % 251)) - 125);
     var scales: [3 * blocks]f32 align(16) = undefined;
     for (&scales, 0..) |*value, i| value.* = @as(f32, @floatFromInt(i + 3)) / 64;
     var sums: [3 * blocks * 16]i16 align(16) = undefined;
@@ -827,7 +827,7 @@ test "Q5 four-row panels preserve separated projection output bits" {
         std.mem.writeInt(u16, weights[base+2..][0..2], @as(u16, @bitCast(@as(f16, 0.0625))), .little);
     }
     var activation: [tokens * blocks * 256]i8 align(16) = undefined;
-    for (&activation, 0..) |*byte, i| byte.* = @intCast(@as(i32, @intCast(i * 23 % 251)) - 125);
+    for (&activation, 0..) |*byte, i| byte.* = @intCast(@as(i32, @intCast((i * 23) % 251)) - 125);
     var scales: [tokens * blocks]f32 align(16) = undefined;
     for (&scales, 0..) |*value, i| value.* = @as(f32, @floatFromInt(i+3)) / 64;
     var sums: [tokens * blocks * 16]i16 align(16) = undefined;
@@ -892,7 +892,7 @@ test "blocked dense kernels keep every bit of the one-row kernels" {
         random.random().bytes(&Memory.weights);
         for (0..rows * blocks) |i| {
             // The striped layout keeps sixteen rows' headers together.
-            const at_header = if (q5) i * raw else i / (16 * blocks) * 16 * blocks * raw + (i / 16 % blocks) * 16 * raw + (i % 16) * 16;
+            const at_header = if (q5) i * raw else i / (16 * blocks) * 16 * blocks * raw + ((i / 16) % blocks) * 16 * raw + (i % 16) * 16;
             const d: f16 = @floatCast(random.random().float(f32) / 90);
             const dmin: f16 = @floatCast(random.random().float(f32) / 60);
             std.mem.writeInt(u16, Memory.weights[at_header..][0..2], @bitCast(d), .little);
@@ -971,7 +971,7 @@ test "tensor-core projections agree with the integer kernels to rounding" {
         const raw: usize = if (q5) 176 else 144;
         random.random().bytes(&Memory.weights);
         for (0..rows * blocks) |i| {
-            const at_header = if (q5) i * raw else i / (16 * blocks) * 16 * blocks * raw + (i / 16 % blocks) * 16 * raw + (i % 16) * 16;
+            const at_header = if (q5) i * raw else i / (16 * blocks) * 16 * blocks * raw + ((i / 16) % blocks) * 16 * raw + (i % 16) * 16;
             std.mem.writeInt(u16, Memory.weights[at_header..][0..2], @bitCast(@as(f16, @floatCast(random.random().float(f32) / 90))), .little);
             std.mem.writeInt(u16, Memory.weights[at_header + 2 ..][0..2], @bitCast(@as(f16, @floatCast(random.random().float(f32) / 60))), .little);
         }
@@ -1040,9 +1040,9 @@ test "tensor-core Q8 projection agrees with its weights, any number of rows" {
         var sum: f64 = 0;
         for (0..2048) |i| {
             const chunk = Memory.weights[(row * 2 + i / 1024) * 1088 ..];
-            const block = i % 1024 / 32;
+            const block = (i % 1024) / 32;
             const d: f16 = @bitCast(std.mem.readInt(u16, chunk[block * 2 ..][0..2], .little));
-            const w: i8 = @bitCast(chunk[64 + i % 32 / 4 * 128 + block * 4 + i % 4]);
+            const w: i8 = @bitCast(chunk[64 + (i % 32) / 4 * 128 + block * 4 + i % 4]);
             sum += @as(f64, d) * @as(f64, @floatFromInt(w)) * Memory.scales[token * 64 + i / 32] * @as(f64, @floatFromInt(Memory.activation[token * 2048 + i]));
         }
         energy += sum * sum;
@@ -1109,7 +1109,7 @@ test "tensor-core experts agree with the dequantized weights" {
                 if (format == .iq1_m) {
                     for (0..4) |i| {
                         const old = std.mem.readInt(u16, bytes[at + 48 + i * 2 ..][0..2], .little);
-                        std.mem.writeInt(u16, bytes[at + 48 + i * 2 ..][0..2], old & 0xfff | ((d >> @intCast(i * 4)) & 15) << 12, .little);
+                        std.mem.writeInt(u16, bytes[at + 48 + i * 2 ..][0..2], (old & 0xfff) | (((d >> @intCast(i * 4)) & 15) << 12), .little);
                     }
                 } else std.mem.writeInt(u16, bytes[at..][0..2], d, .little);
             }
@@ -1175,7 +1175,7 @@ test "IQ2 sign bits on the unsigned grid match the signed codebook" {
     var caps = gpu.interp_caps;
     caps.subgroup = 32;
     var activation: [256]i8 align(16) = undefined;
-    for (&activation, 0..) |*value, i| value.* = @intCast(@as(i32, @intCast(i * 83 % 255)) - 127);
+    for (&activation, 0..) |*value, i| value.* = @intCast(@as(i32, @intCast((i * 83) % 255)) - 127);
     var scale = [_]f32{1};
     var sums = [_]u32{0};
     inline for (.{ Format.iq2_xxs, Format.iq2_xs }) |format| {
@@ -1196,12 +1196,12 @@ test "IQ2 sign bits on the unsigned grid match the signed codebook" {
                     const sign = (row + lane * 31 + chunk * 67) % 128;
                     const grid = (row * 37 + lane * 4 + chunk) % if (xs) 512 else 256;
                     if (xs) {
-                        std.mem.writeInt(u16, block[2 + lane * 8 + chunk * 2 ..][0..2], @intCast(sign << 9 | grid), .little);
+                        std.mem.writeInt(u16, block[2 + lane * 8 + chunk * 2 ..][0..2], @intCast((sign << 9) | grid), .little);
                     } else {
                         block[2 + lane * 8 + chunk] = @intCast(grid);
                         signs |= @intCast(sign << @intCast(chunk * 7));
                     }
-                    const entry: [8]i8 = @bitCast(table[sign << (if (xs) 9 else 8) | grid]);
+                    const entry: [8]i8 = @bitCast(table[(sign << (if (xs) 9 else 8)) | grid]);
                     var dot: i32 = 0;
                     for (entry, activation[lane * 32 + chunk * 8 ..][0..8]) |w, x| dot += @as(i32, w) * x;
                     total += dot * @as(i32, @intCast(2 * scales + 1));
@@ -1239,7 +1239,7 @@ test "IQ expert union preserves scalar output bits with two to four rows" {
         entry.* = @as(u64, @intCast(i % 29 + 114)) * 0x0101010101010101;
     }
     var activations: [tokens * blocks * 256]i8 align(16) = undefined;
-    for (&activations, 0..) |*value, i| value.* = @intCast(@as(i32, @intCast(i * 19 % 233)) - 116);
+    for (&activations, 0..) |*value, i| value.* = @intCast(@as(i32, @intCast((i * 19) % 233)) - 116);
     var scales: [tokens * blocks]f32 align(16) = undefined;
     for (&scales, 0..) |*value, i| value.* = @as(f32, @floatFromInt(i + 3)) / 64.0;
     var sums: [1]u32 = .{0};

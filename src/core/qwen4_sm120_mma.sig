@@ -461,7 +461,7 @@ fn checkMmaProjection(comptime targets: usize, comptime format: iq.Format, compt
         map[record][0] = slot;
         map[record][1] = @intCast(count);
         for (0..count) |i| {
-            const target: u32 = @intCast(((selected*3+1) % output_rows) << 16 | ((selected*5) % output_rows));
+            const target: u32 = @intCast((((selected*3+1) % output_rows) << 16) | ((selected*5) % output_rows));
             map[record][2+i] = target;
             if (i%3 == 0) {
                 scalar_map[scalar_records][0] = slot;

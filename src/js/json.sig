@@ -160,7 +160,7 @@ const Reader = struct {
                     for (0..4) |_| {
                         if (r.i >= r.c.len()) return r.bad();
                         const h = r.c.at(r.i);
-                        x = x << 4 | (std.fmt.charToDigit(if (h < 128) @intCast(h) else 0, 16) catch return r.bad());
+                        x = (x << 4) | (std.fmt.charToDigit(if (h < 128) @intCast(h) else 0, 16) catch return r.bad());
                         r.i += 1;
                     }
                     try o.unit(x);

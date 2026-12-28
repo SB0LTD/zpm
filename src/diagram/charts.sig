@@ -321,7 +321,7 @@ fn stamp(t: f64, format: []const u8, out: []u8) []const u8 {
             }
             const two = "{d:0>2}";
             const num: ?usize = switch (format[i]) {
-                'm' => c.m, 'd', 'e' => c.d, 'H' => sec / 3600, 'I' => (sec / 3600 + 11) % 12 + 1, 'M' => sec / 60 % 60, 'S' => sec % 60, 'y' => @intCast(@mod(c.y, 100)),
+                'm' => c.m, 'd', 'e' => c.d, 'H' => sec / 3600, 'I' => (sec / 3600 + 11) % 12 + 1, 'M' => (sec / 60) % 60, 'S' => sec % 60, 'y' => @intCast(@mod(c.y, 100)),
                 else => null,
             };
             const wd: usize = @intFromFloat(@mod(days + 4, 7));

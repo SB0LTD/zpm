@@ -151,8 +151,8 @@ pub const Tokens = struct {
                 .letter, .hebrew => {
                     t.before = null;
                     // A joint directly before makes this a further part.
-                    const joined = t.parts > 0 and at == t.last_end + 1 and joins(t.s[at - 1]) or
-                        t.parts > 0 and at == t.last_end + 1 and t.s[at - 1] == ',' and std.ascii.isDigit(t.s[at]) and std.ascii.isDigit(t.s[at - 2]);
+                    const joined = (t.parts > 0 and at == t.last_end + 1 and joins(t.s[at - 1])) or
+                        ((((t.parts > 0 and at == t.last_end + 1) and t.s[at - 1] == ',') and std.ascii.isDigit(t.s[at])) and std.ascii.isDigit(t.s[at - 2]));
                     if (!joined) {
                         if (t.finishWhole()) |w| return w;
                         t.whole.n = 0;

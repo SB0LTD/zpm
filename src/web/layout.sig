@@ -402,7 +402,7 @@ pub const Layout = struct {
         l.edgesOf(b, w);
         if (b.p[0] + b.p[2] + b.b[0] + b.b[2] != 0) return false;
         const s = b.style;
-        if (s.height.kind == .px and !s.height.is0() or s.ratio > 0) return false;
+        if ((s.height.kind == .px and !s.height.is0()) or s.ratio > 0) return false;
         if (s.min_h.kind == .px and !s.min_h.is0()) return false;
         var c = b.first;
         while (c) |x| : (c = x.next) if (x.out == .flow and !l.hollow(x, w)) return false;
@@ -532,7 +532,7 @@ pub const Layout = struct {
     }
     fn sideways(x: *const Box, w: f32, wd: f32, auto_l: bool, auto_r: bool, rtl: bool, middle: bool) f32 {
         const free = w - wd - x.m[1] - x.m[3];
-        if (auto_l and auto_r or (middle and !auto_l and !auto_r)) return x.m[3] + @max(0, free / 2);
+        if ((auto_l and auto_r) or (middle and !auto_l and !auto_r)) return x.m[3] + @max(0, free / 2);
         if (auto_l) return @max(0, free);
         if (!auto_r and rtl) return x.m[3] + free;
         return x.m[3];
@@ -588,7 +588,7 @@ pub const Layout = struct {
             var x = b.first;
             while (x) |y| : (x = y.next) if (y.style.spans and y.out == .flow) return parts(b, n, w + gap, total);
         }
-        var h = b.known orelse total / n;
+        var h = b.known orelse (total / n);
         for (0..60) |_| {
             var c = Cut{ .top = b.head(), .head = b.head(), .h = h };
             c.walk(b, 0);

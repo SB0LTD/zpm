@@ -439,7 +439,7 @@ fn readCells(sheet: []const u8, strings: []const u8, starts: []align(1) const u3
                 last = 0;
                 column = 0;
             } else if (eq(e.name, "c") and open) {
-                column = columnOf(xml.attr(e.attrs, "r") orelse "") orelse column + 1;
+                column = columnOf(xml.attr(e.attrs, "r") orelse "") orelse (column + 1);
                 const t = xml.attr(e.attrs, "t") orelse "n";
                 kind = if (eq(t, "s")) .shared else if (eq(t, "b")) .boolean else if (eq(t, "n")) .number else .text;
                 const style = std.fmt.parseInt(usize, xml.attr(e.attrs, "s") orelse "0", 10) catch 0;
@@ -553,7 +553,7 @@ fn dateText(serial: f64, since_1904: bool, buf: []u8) ?[]const u8 {
         w.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u32, @intCast(y)), @as(u32, @intCast(m)), @as(u32, @intCast(d)) }) catch return null;
         if (secs != 0) w.writeAll(" ") catch return null;
     }
-    if (secs != 0) w.print("{d:0>2}:{d:0>2}", .{ secs / 3600, secs / 60 % 60 }) catch return null;
+    if (secs != 0) w.print("{d:0>2}:{d:0>2}", .{ secs / 3600, (secs / 60) % 60 }) catch return null;
     if (secs % 60 != 0) w.print(":{d:0>2}", .{secs % 60}) catch return null;
     return w.buffered();
 }

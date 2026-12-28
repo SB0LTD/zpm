@@ -59,7 +59,7 @@ fn exec(source: []const u8) !void {
 // ---- the generator ---------------------------------------------------------
 
 fn hash(i: u64, factor: u64) u64 {
-    return i * factor % 2147483647;
+    return (i * factor) % 2147483647;
 }
 fn productOf(i: u64) i64 {
     return @intCast(hash(i, 1103515245) % 1000 + 1);
@@ -77,7 +77,7 @@ fn quantityOf(i: u64) i64 {
     return @intCast(hash(i, 1226874159) % 7 + 1);
 }
 fn discountOf(i: u64) i64 {
-    return @intCast(hash(i, 630360016) % 4 * 5);
+    return @intCast((hash(i, 630360016) % 4) * 5);
 }
 fn amountOf(i: u64) i64 {
     const price: i64 = 100 + @mod(productOf(i) * 7919, 10000);

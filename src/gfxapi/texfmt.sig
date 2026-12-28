@@ -238,12 +238,12 @@ pub fn convert(up: Upload, src: []const u8, dst: []u8, n: u32) void {
         .raw => @memcpy(dst[0 .. n * sb], src[0 .. n * sb]),
         .depth16 => for (0..n) |i| {
             const value: u32 = std.mem.readInt(u16, src[i * 2 ..][0..2], .little);
-            std.mem.writeInt(u32, dst[i * 4 ..][0..4], value << 8 | value >> 8, .little);
+            std.mem.writeInt(u32, dst[i * 4 ..][0..4], (value << 8) | (value >> 8), .little);
         },
         .depth32, .depth24_stencil8 => for (0..n) |i| {
             const value = std.mem.readInt(u32, src[i * 4 ..][0..4], .little);
             const stencil = if (up.conv == .depth24_stencil8) value << 24 else 0;
-            std.mem.writeInt(u32, dst[i * 4 ..][0..4], value >> 8 | stencil, .little);
+            std.mem.writeInt(u32, dst[i * 4 ..][0..4], (value >> 8) | stencil, .little);
         },
         .rgb8 => for (0..n) |i| {
             dst[i * 4 ..][0..3].* = src[i * 3 ..][0..3].*;
@@ -314,18 +314,18 @@ pub fn packed32(conv: Conv, v: u32) [4]f32 {
     return switch (conv) {
         .rgb10a2 => .{
             @as(f32, @floatFromInt(v & 0x3ff)) / 1023.0,
-            @as(f32, @floatFromInt(v >> 10 & 0x3ff)) / 1023.0,
-            @as(f32, @floatFromInt(v >> 20 & 0x3ff)) / 1023.0,
+            @as(f32, @floatFromInt((v >> 10) & 0x3ff)) / 1023.0,
+            @as(f32, @floatFromInt((v >> 20) & 0x3ff)) / 1023.0,
             @as(f32, @floatFromInt(v >> 30)) / 3.0,
         },
-        .r11g11b10f => .{ smallFloat(v & 0x7ff, 6), smallFloat(v >> 11 & 0x7ff, 6), smallFloat(v >> 22, 5), 1 },
+        .r11g11b10f => .{ smallFloat(v & 0x7ff, 6), smallFloat((v >> 11) & 0x7ff, 6), smallFloat(v >> 22, 5), 1 },
         else => blk: {
             // (each mantissa times 2^(exponent - 15 - 9))
             const scale = std.math.ldexp(@as(f32, 1), @as(i32, @intCast(v >> 27)) - 24);
             break :blk .{
                 @as(f32, @floatFromInt(v & 0x1ff)) * scale,
-                @as(f32, @floatFromInt(v >> 9 & 0x1ff)) * scale,
-                @as(f32, @floatFromInt(v >> 18 & 0x1ff)) * scale,
+                @as(f32, @floatFromInt((v >> 9) & 0x1ff)) * scale,
+                @as(f32, @floatFromInt((v >> 18) & 0x1ff)) * scale,
                 1,
             };
         },
@@ -336,7 +336,7 @@ pub fn packed32(conv: Conv, v: u32) [4]f32 {
 /// low bits of v): R11F_G11F_B10F's channels.
 fn smallFloat(v: u32, comptime mbits: u5) f32 {
     const m = v & ((@as(u32, 1) << mbits) - 1);
-    const ex = v >> mbits & 0x1f;
+    const ex = (v >> mbits) & 0x1f;
     const mf: f32 = @floatFromInt(m);
     const one: f32 = @floatFromInt(@as(u32, 1) << mbits);
     if (ex == 0) return std.math.ldexp(mf / one, -14);
@@ -345,16 +345,16 @@ fn smallFloat(v: u32, comptime mbits: u5) f32 {
 }
 
 test "texfmt: packed 32-bit formats" {
-    const a = packed32(.rgb10a2, 0x3ff | 0 << 10 | 0x200 << 20 | 3 << 30);
+    const a = packed32(.rgb10a2, 0x3ff | (0 << 10) | (0x200 << 20) | (3 << 30));
     try std.testing.expectEqual(@as(f32, 1), a[0]);
     try std.testing.expectEqual(@as(f32, 0), a[1]);
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), a[2], 0.001);
     try std.testing.expectEqual(@as(f32, 1), a[3]);
     // 1.0 is exponent 15, mantissa 0; 2.0 exponent 16; 0.5 exponent 14
-    const f = packed32(.r11g11b10f, 15 << 6 | (16 << 6) << 11 | (14 << 5) << 22);
+    const f = packed32(.r11g11b10f, (15 << 6) | ((16 << 6) << 11) | ((14 << 5) << 22));
     try std.testing.expectEqualSlices(f32, &.{ 1, 2, 0.5, 1 }, &f);
     // RGB9_E5: mantissa 256 at exponent 16 is 256 * 2^(16-24) = 1
-    const e9 = packed32(.rgb9e5, 256 | 0 << 9 | 128 << 18 | 16 << 27);
+    const e9 = packed32(.rgb9e5, 256 | (0 << 9) | (128 << 18) | (16 << 27));
     try std.testing.expectEqualSlices(f32, &.{ 1, 0, 0.5, 1 }, &e9);
 }
 

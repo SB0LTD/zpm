@@ -182,7 +182,7 @@ inline fn widen(half: bool, raw: @Vector(8, u16)) F8 {
     const w: U = raw;
     if (!half) return @bitCast(w << @splat(16));
     const size = @as(F8, @bitCast((w & @as(U, @splat(0x7fff))) << @splat(13))) * @as(F8, @splat(0x1p112));
-    return @bitCast(@as(U, @bitCast(size)) | (w & @as(U, @splat(0x8000))) << @splat(16));
+    return @bitCast(@as(U, @bitCast(size)) | ((w & @as(U, @splat(0x8000))) << @splat(16)));
 }
 
 const Matrix = struct {
@@ -346,7 +346,7 @@ const Run = struct {
     fn place(self: *const Run, i: usize) [2]usize {
         const across = self.size.across();
         const one = i / 4;
-        return .{ one / across * 2 + i % 4 / 2, one % across * 2 + i % 2 };
+        return .{ one / across * 2 + (i % 4) / 2, (one % across) * 2 + i % 2 };
     }
 };
 
@@ -563,7 +563,7 @@ const Attend = struct {
         const it = self.it;
         const pieces = (it.n + query_rows - 1) / query_rows;
         const h = part / pieces;
-        const first = part % pieces * query_rows;
+        const first = (part % pieces) * query_rows;
         const count: usize = @min(query_rows, it.n - first);
         const width = std.mem.alignForward(usize, it.n, PANEL);
         const scores = it.scratch(slot)[0 .. query_rows * width];

@@ -190,7 +190,7 @@ pub fn lay(l: *Layout, b: *Box, cw: f32) Oom!f32 {
             const h = if (need) try l.heightFor(x, .{ .w = cw, .fix_w = w }) else 0;
             i.base = want orelse h;
             if (xs.min_h.kind == .auto) {
-                if (!xs.clips()) i.min = if (try l.given(x, xs.height, b.known, 1)) |v| @min(v, h) else if (want != null and want.? == 0 or xs.basis.kind == .auto or xs.basis.kind == .px) h else 0;
+                if (!xs.clips()) i.min = if (try l.given(x, xs.height, b.known, 1)) |v| @min(v, h) else if ((want != null and want.? == 0) or xs.basis.kind == .auto or xs.basis.kind == .px) h else 0;
             } else i.min = try l.given(x, xs.min_h, b.known, 1) orelse 0;
             i.min = @max(i.min, x.edges(1));
             i.max = try l.given(x, xs.max_h, b.known, 1) orelse inf;

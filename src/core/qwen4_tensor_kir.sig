@@ -45,7 +45,7 @@ pub fn packActivations(storage: kir.Storage, caps: gpu.Caps) !kir.Kernel {
     const scale = b.ld(AD, .f32, R(b.shl(R(block), 2)), 0, 5);
     const bytes = b.ldv(AQ, .u32, R(b.add(R(b.shl(R(block), 8)), R(b.shl(R(b.tid(0)), 3)))), 0, 2);
     var values: [8]V = undefined;
-    for (&values, 0..) |*v, i| v.* = b.fmul(R(b.cvt(.i32, .f32, .rne, R(b.bfeS(R(b.as(.i32, common.at(bytes, i / 4))), U(@intCast(i % 4 * 8)), 8)))), R(scale));
+    for (&values, 0..) |*v, i| v.* = b.fmul(R(b.cvt(.i32, .f32, .rne, R(b.bfeS(R(b.as(.i32, common.at(bytes, i / 4))), U(@intCast((i % 4) * 8)), 8)))), R(scale));
     storeBlock(&b, OUT, block, values);
     try k.finish();
     return k;
@@ -107,7 +107,7 @@ pub fn packActivationsQ8(storage: kir.Storage, caps: gpu.Caps) !kir.Kernel {
     const scale = b.ld(AD, .f32, R(b.add(R(b.shl(R(block), 5)), R(b.shl(R(b.shr(R(t), 2)), 2)))), 0, 5);
     const bytes = b.ldv(AQ, .u32, R(b.add(R(b.shl(R(block), 8)), R(b.shl(R(t), 3)))), 0, 2);
     var values: [8]V = undefined;
-    for (&values, 0..) |*v, i| v.* = b.fmul(R(b.cvt(.i32, .f32, .rne, R(b.bfeS(R(b.as(.i32, common.at(bytes, i / 4))), U(@intCast(i % 4 * 8)), 8)))), R(scale));
+    for (&values, 0..) |*v, i| v.* = b.fmul(R(b.cvt(.i32, .f32, .rne, R(b.bfeS(R(b.as(.i32, common.at(bytes, i / 4))), U(@intCast((i % 4) * 8)), 8)))), R(scale));
     storeBlock(&b, OUT, block, values);
     try k.finish();
     return k;
@@ -570,7 +570,7 @@ fn entryWeights(b: *Builder, W: u8, T: u8, address: V, d: V, s: u32, column: V, 
             delta = b.band(R(b.shl(R(if (mixed) own else word), if (mixed) 28 else 16)), U(0x80000000));
             const bits = if (mixed) m: {
                 const scales = half16(b, W, address, 48 + s / 2 * 2);
-                break :m b.op2(.shr, .u32, R(scales), R(b.add(R(b.mul(R(b.shr(R(column), 1)), U(3))), U(s % 2 * 6))));
+                break :m b.op2(.shr, .u32, R(scales), R(b.add(R(b.mul(R(b.shr(R(column), 1)), U(3))), U((s % 2) * 6))));
             } else b.shr(R(word), 12);
             factor = b.band(R(bits), U(7));
         },
@@ -635,7 +635,7 @@ fn expertProduct(b: *Builder, W: u8, X: u8, T: u8, bases: [2]V, row_bytes: u32, 
         for (weights, d, fragments, 0..) |at_row, scales, a, tile| {
             for (at_row, scales, 0..) |address, scale, r| {
                 const words = entryWeights(b, W, T, address, scale, @intCast(s), column, format);
-                for (words, 0..) |word, i| b.set(common.at(a[i / 2], i % 2 * 2 + r), .mov, .u32, R(word), NO, NO);
+                for (words, 0..) |word, i| b.set(common.at(a[i / 2], (i % 2) * 2 + r), .mov, .u32, R(word), NO, NO);
             }
             for (a, 0..) |fragment, p| for (0..panels) |i| b.mma(sums[tile][i], fragment, common.at(x[i], p * 2));
         }

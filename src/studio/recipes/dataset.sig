@@ -643,10 +643,10 @@ pub const Dataset = struct {
         d.at = 0;
         var seen: u64 = 0;
         for (0..sample_rows) |_| {
-            const row = d.step(d.mem.cell) catch |err| switch (err) {
+            const row = (d.step(d.mem.cell) catch |err| switch (err) {
                 error.BadRow, error.RowTooLarge => continue,
                 else => return err,
-            } orelse {
+            }) orelse {
                 d.sampled = false;
                 break;
             };

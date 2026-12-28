@@ -333,7 +333,7 @@ pub const Jit = struct {
     }
 
     inline fn hashOf(host: usize, eip: u32, mode: u32) u32 {
-        const x = @as(u64, host) *% 0x9E37_79B9_7F4A_7C15 ^ (@as(u64, eip) *% 0xC2B2_AE3D_27D4_EB4F) ^ mode;
+        const x = (@as(u64, host) *% 0x9E37_79B9_7F4A_7C15) ^ (@as(u64, eip) *% 0xC2B2_AE3D_27D4_EB4F) ^ mode;
         return @truncate(x >> 40);
     }
 

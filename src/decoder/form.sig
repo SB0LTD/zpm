@@ -42,12 +42,12 @@ const Bounds = struct {
     /// m / 10^scale, below zero when `minus`, is too near to zero.
     fn under(b: *const Bounds, minus: bool, m: u64, scale: usize) bool {
         const v = @as(f64, @floatFromInt(m)) / tens[scale];
-        return if (minus) -v > b.high or b.open_high and -v == b.high else v < b.low or b.open_low and v == b.low;
+        return if (minus) -v > b.high or (b.open_high and -v == b.high) else v < b.low or (b.open_low and v == b.low);
     }
     /// It is too far from zero.
     fn over(b: *const Bounds, minus: bool, m: u64, scale: usize) bool {
         const v = @as(f64, @floatFromInt(m)) / tens[scale];
-        return if (minus) -v < b.low or b.open_low and -v == b.low else v > b.high or b.open_high and v == b.high;
+        return if (minus) -v < b.low or (b.open_low and -v == b.low) else v > b.high or (b.open_high and v == b.high);
     }
     /// One of the `count` numbers from `from` on is inside.
     fn meets(b: *const Bounds, minus: bool, from: u64, count: u64, scale: usize) bool {
@@ -129,7 +129,7 @@ const Atom = struct {
     most: u32 = 0,
 
     fn has(a: *const Atom, c: u8) bool {
-        return if (c < 0x80) a.set >> @as(u7, @intCast(c)) & 1 != 0 else a.rest;
+        return if (c < 0x80) (a.set >> @as(u7, @intCast(c))) & 1 != 0 else a.rest;
     }
 };
 const Kind = enum { string, number, integer, boolean, null, array, object };
@@ -500,7 +500,7 @@ pub const Form = struct {
                 '[' => kinds.contains(.array),
                 't', 'f' => kinds.contains(.boolean),
                 'n' => kinds.contains(.null),
-                else => kinds.contains(.number) or kinds.contains(.integer) and x.int() != null,
+                else => kinds.contains(.number) or (kinds.contains(.integer) and x.int() != null),
             };
             if (right) {
                 if (n == all.len) return f.no("it lists more than {d} values", .{all.len});
@@ -673,7 +673,7 @@ pub const Form = struct {
     }
 
     /// Controls that have no short escape can not be asked for.
-    const writable: u128 = ~(@as(u128, 0xffff_ffff) & ~(@as(u128, 1) << 8 | 1 << 9 | 1 << 10 | 1 << 12 | 1 << 13));
+    const writable: u128 = ~(@as(u128, 0xffff_ffff) & ~((@as(u128, 1) << 8) | (1 << 9) | (1 << 10) | (1 << 12) | (1 << 13)));
     fn range(from: u8, to: u8) u128 {
         var set: u128 = 0;
         for (from..@as(usize, to) + 1) |c| set |= @as(u128, 1) << @intCast(c);
@@ -876,7 +876,7 @@ pub const Form = struct {
                 if (l.least > l.first.len) x = @max(x, f.levels[l.rest]);
             },
             .object => |*o| for (f.props[o.names.at..][0..o.names.len], 0..) |p, i| {
-                if (o.must >> @intCast(i) & 1 != 0) x = @max(x, f.levels[p.node]);
+                if ((o.must >> @intCast(i)) & 1 != 0) x = @max(x, f.levels[p.node]);
             },
         }
         return @min(x + 1, too_deep);
@@ -912,7 +912,7 @@ pub const Form = struct {
     /// A property that `a` must have makes it no `b`.
     fn tells(f: *const Form, a: *const ObjectNode, b: *const ObjectNode, deep: usize) bool {
         const others = f.props[b.names.at..][0..b.names.len];
-        for (f.props[a.names.at..][0..a.names.len], 0..) |p, i| if (a.must >> @intCast(i) & 1 != 0) {
+        for (f.props[a.names.at..][0..a.names.len], 0..) |p, i| if ((a.must >> @intCast(i)) & 1 != 0) {
             const at = find(f, others, p.text) orelse if (b.extra == no_node) return true else continue;
             if (f.apart(p.node, others[at].node, deep + 1)) return true;
         };
@@ -932,7 +932,7 @@ pub const Form = struct {
 
     fn feed(f: *const Form, t: *const Thread, c: u8, to: *State) void {
         const now = &t.now;
-        if (isBlank(c) or now.mode == .first_item and c == ']' or now.mode != .value and now.mode != .first_item) {
+        if (isBlank(c) or (now.mode == .first_item and c == ']') or (now.mode != .value and now.mode != .first_item)) {
             const n = to.put(t) orelse return;
             if (!f.go(n, c, to.loose)) to.n -= 1;
         } else f.begin(t, now.node, c, to);
@@ -1159,7 +1159,7 @@ pub const Form = struct {
                 }
                 switch (c) {
                     '"' => {
-                        const good = if (patterned) now.set >> @intCast(x.pattern.len) & 1 != 0 else now.count >= x.least;
+                        const good = if (patterned) (now.set >> @intCast(x.pattern.len)) & 1 != 0 else now.count >= x.least;
                         if (good) f.ended(t);
                         return good;
                     },
@@ -1320,7 +1320,7 @@ pub const Form = struct {
         const now = &t.now;
         const b = &f.nodes[now.node].number.bounds;
         return switch (now.mode) {
-            .zero, .whole, .part => !b.there() or !b.under(now.minus, now.value, now.places) and !b.over(now.minus, now.value, now.places),
+            .zero, .whole, .part => !b.there() or (!b.under(now.minus, now.value, now.places) and !b.over(now.minus, now.value, now.places)),
             .power => true,
             else => false,
         };
@@ -1396,7 +1396,7 @@ const Laid = struct {
         const hit = set & l.takes[@min(c, 128)];
         var next = (hit << 1) | (hit & l.again);
         while (true) {
-            const more = (next & l.skip) << 1 & ~next;
+            const more = ((next & l.skip) << 1) & ~next;
             if (more == 0) return next & l.keep[n];
             next |= more;
         }
@@ -1406,7 +1406,7 @@ const Laid = struct {
         var at = from;
         for (1..most_bytes + 1) |n| {
             const again = atoms[at].again;
-            if (l.keep[n] >> @intCast(at + 1) & 1 == 0 and !(again and l.keep[n] >> @intCast(at) & 1 != 0)) return n - 1;
+            if ((l.keep[n] >> @intCast(at + 1)) & 1 == 0 and !(again and (l.keep[n] >> @intCast(at)) & 1 != 0)) return n - 1;
             if (again) continue;
             at += 1;
             if (at == atoms.len or atoms[at].set != atoms[from].set or atoms[at].rest != atoms[from].rest) return n;
@@ -1770,7 +1770,7 @@ pub const Table = struct {
         const base = if (first < last) t.depth[first] & 0x7f else 0;
         while (i < last) {
             const d = (t.depth[i] & 0x7f) - base;
-            if (special and t.depth[i] < 0x80 or !t.path[d].step(f, t.letter[i], &t.path[d + 1])) {
+            if ((special and t.depth[i] < 0x80) or !t.path[d].step(f, t.letter[i], &t.path[d + 1])) {
                 i = t.after[i];
                 continue;
             }
@@ -1791,7 +1791,7 @@ pub const Table = struct {
         // Most tokens are of one kind of signs, and often all these fit.
         var limit: usize = 0;
         var part: usize = 0;
-        if (thread.now.left == 0) for (0..atoms.len) |i| if (thread.now.set >> @intCast(i) & 1 != 0) {
+        if (thread.now.left == 0) for (0..atoms.len) |i| if ((thread.now.set >> @intCast(i)) & 1 != 0) {
             const n = laid.reach(atoms, i);
             if (n > limit) {
                 limit = n;
@@ -1815,7 +1815,7 @@ pub const Table = struct {
             const c = t.letter[i];
             const from = &spots[d];
             if (from.left == 0 and (c == '"' or c == '\\')) {
-                const may = if (c == '"') from.set >> laid.len & 1 else from.set & escapes;
+                const may = if (c == '"') (from.set >> laid.len) & 1 else from.set & escapes;
                 if (may != 0) {
                     t.path[0].copy(s);
                     t.path[0].threads[0].now = from.*;

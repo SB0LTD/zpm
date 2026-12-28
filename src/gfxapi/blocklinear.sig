@@ -62,8 +62,8 @@ pub const PAGE_KIND_GENERIC: u8 = 0x06;
 
 /// DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(c, s, g, k, h).
 pub fn modifier(c: u3, s: u3, g: u2, k: u8, h: u4) u64 {
-    return VENDOR_NVIDIA << 56 | 0x10 | @as(u64, h) | @as(u64, k) << 12 | @as(u64, g) << 20 |
-        @as(u64, s & 1) << 22 | @as(u64, s & 6) << 25 | @as(u64, c) << 23;
+    return (VENDOR_NVIDIA << 56) | 0x10 | @as(u64, h) | (@as(u64, k) << 12) | (@as(u64, g) << 20) |
+        (@as(u64, s & 1) << 22) | (@as(u64, s & 6) << 25) | (@as(u64, c) << 23);
 }
 
 /// A sector layout as the swizzle (drm_fourcc.h: 1 pre-GB20x and GB20x

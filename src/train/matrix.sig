@@ -60,7 +60,7 @@ pub fn Rows(comptime F: type) type {
             if (self.pairs == 0) return line;
             const i = line % self.pairs;
             const half = self.pairs / 2;
-            return line - i + i % half * 2 + i / half;
+            return line - i + (i % half) * 2 + i / half;
         }
         /// What cannot be read becomes no number, which the packing and the
         /// losses then find.
@@ -231,7 +231,7 @@ pub fn Matrix(comptime F: type) type {
                 across: usize,
                 down: usize,
                 pub fn run(s: *const Part, i: usize) void {
-                    const col = i % s.across * s.step;
+                    const col = (i % s.across) * s.step;
                     const y = i / s.across;
                     const high = ((s.p.rows + s.down - 1) / s.down + 5) / 6 * 6;
                     s.p.range(s.isa, @min(s.p.rows, y * high), @min(s.p.rows, (y + 1) * high), col, @min(s.p.cols, col + s.step));

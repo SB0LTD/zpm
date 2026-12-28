@@ -443,20 +443,20 @@ pub fn encode(in: *const Instr, out: []u32) Error!usize {
     var w: [6]u32 = .{ 0, 0, 0, 0, 0, 0 };
     var nw: usize = 1;
     switch (in.enc()) {
-        .sop2 => w[0] = 0b10 << 30 | @as(u32, df.code) << 23 | try sReg(in.dst) << 16 | try ssrc(in.src[1]) << 8 | try ssrc(in.src[0]),
+        .sop2 => w[0] = (0b10 << 30) | (@as(u32, df.code) << 23) | (try sReg(in.dst) << 16) | (try ssrc(in.src[1]) << 8) | try ssrc(in.src[0]),
         .sop1 => {
             const dst = if (df.shape == .sop1_src) 0 else try sReg(in.dst);
             const s0 = if (df.shape == .sop1_dst) 0 else try ssrc(in.src[0]);
-            w[0] = 0b101111101 << 23 | dst << 16 | @as(u32, df.code) << 8 | s0;
+            w[0] = (0b101111101 << 23) | (dst << 16) | (@as(u32, df.code) << 8) | s0;
         },
-        .sopc => w[0] = 0b101111110 << 23 | @as(u32, df.code) << 16 | try ssrc(in.src[1]) << 8 | try ssrc(in.src[0]),
+        .sopc => w[0] = (0b101111110 << 23) | (@as(u32, df.code) << 16) | (try ssrc(in.src[1]) << 8) | try ssrc(in.src[0]),
         .sopk => {
             const dst = if (df.shape == .sopk_setreg_imm or df.shape == .sopk_imm) 0 else try sReg(in.dst);
-            w[0] = 0b1011 << 28 | @as(u32, df.code) << 23 | dst << 16 | try fits(in.imm, 16);
+            w[0] = (0b1011 << 28) | (@as(u32, df.code) << 23) | (dst << 16) | try fits(in.imm, 16);
         },
         .sopp => {
             const imm: u32 = if (df.shape == .sopp) 0 else try fits(in.imm, 16);
-            w[0] = 0b101111111 << 23 | @as(u32, df.code) << 16 | imm;
+            w[0] = (0b101111111 << 23) | (@as(u32, df.code) << 16) | imm;
         },
         .smem => {
             nw = 2;
@@ -467,12 +467,12 @@ pub fn encode(in: *const Instr, out: []u32) Error!usize {
                     sdata = try sReg(in.dst);
                     sbase = try sReg(in.src[0]);
                     if (sbase & 1 != 0) return error.NoForm;
-                    w[1] = try sReg(in.src[1]) << 25 | try fits(in.imm, 21);
+                    w[1] = (try sReg(in.src[1]) << 25) | try fits(in.imm, 21);
                 },
                 .smem_time => sdata = try sReg(in.dst),
                 else => {},
             }
-            w[0] = 0b111101 << 26 | @as(u32, df.code) << 18 | b(in.glc) << 16 | b(in.dlc) << 14 | sdata << 6 | sbase >> 1;
+            w[0] = (0b111101 << 26) | (@as(u32, df.code) << 18) | (b(in.glc) << 16) | (b(in.dlc) << 14) | (sdata << 6) | (sbase >> 1);
         },
         .vop2 => {
             switch (df.shape) {
@@ -481,7 +481,7 @@ pub fn encode(in: *const Instr, out: []u32) Error!usize {
                 else => {},
             }
             if (in.neg != 0 or in.abs != 0 or in.clamp or in.omod != 0 or in.op_sel != 0) return error.NoForm;
-            w[0] = @as(u32, df.code) << 25 | try vIdx(in.dst) << 17 | try vIdx(in.src[1]) << 9 | try src9(in.src[0]);
+            w[0] = (@as(u32, df.code) << 25) | (try vIdx(in.dst) << 17) | (try vIdx(in.src[1]) << 9) | try src9(in.src[0]);
         },
         .vop1 => {
             if (in.neg != 0 or in.abs != 0 or in.clamp or in.omod != 0 or in.op_sel != 0) return error.NoForm;
@@ -498,12 +498,12 @@ pub fn encode(in: *const Instr, out: []u32) Error!usize {
                     s0 = try src9(in.src[0]);
                 },
             }
-            w[0] = 0b0111111 << 25 | dst << 17 | @as(u32, df.code) << 9 | s0;
+            w[0] = (0b0111111 << 25) | (dst << 17) | (@as(u32, df.code) << 9) | s0;
         },
         .vopc => {
             if (df.shape == .vopc and in.sdst != VCC_LO) return error.NoForm;
             if (in.neg != 0 or in.abs != 0 or in.clamp or in.omod != 0 or in.op_sel != 0) return error.NoForm;
-            w[0] = 0b0111110 << 25 | @as(u32, df.code) << 17 | try vIdx(in.src[1]) << 9 | try src9(in.src[0]);
+            w[0] = (0b0111110 << 25) | (@as(u32, df.code) << 17) | (try vIdx(in.src[1]) << 9) | try src9(in.src[0]);
         },
         .vop3 => {
             nw = 2;
@@ -526,21 +526,21 @@ pub fn encode(in: *const Instr, out: []u32) Error!usize {
             const vop3b = df.shape == .vop_carry or df.shape == .vop_carry_in or df.shape == .vop3b;
             if (vop3b) {
                 if (in.abs != 0 or in.op_sel != 0) return error.NoForm;
-            } else mid = @as(u32, in.op_sel) << 3 | in.abs;
+            } else mid = (@as(u32, in.op_sel) << 3) | in.abs;
             const ns = vop3Srcs(df);
             var srcs: [3]u32 = .{ 0, 0, 0 };
             for (0..ns) |i| srcs[i] = try src9(in.src[i]);
-            w[0] = 0b110101 << 26 | code << 16 | b(in.clamp) << 15 | mid << 8 | dst;
-            w[1] = @as(u32, in.neg) << 29 | @as(u32, in.omod) << 27 | srcs[2] << 18 | srcs[1] << 9 | srcs[0];
+            w[0] = (0b110101 << 26) | (code << 16) | (b(in.clamp) << 15) | (mid << 8) | dst;
+            w[1] = (@as(u32, in.neg) << 29) | (@as(u32, in.omod) << 27) | (srcs[2] << 18) | (srcs[1] << 9) | srcs[0];
         },
         .vintrp => {
             const vs: u32 = if (df.shape == .vintrp_mov) try fits(in.src[0], 8) else try vIdx(in.src[0]);
-            w[0] = 0b110010 << 26 | try vIdx(in.dst) << 18 | @as(u32, df.code) << 16 | try fits(in.attr, 6) << 10 | @as(u32, in.chan) << 8 | vs;
+            w[0] = (0b110010 << 26) | (try vIdx(in.dst) << 18) | (@as(u32, df.code) << 16) | (try fits(in.attr, 6) << 10) | (@as(u32, in.chan) << 8) | vs;
         },
         .exp => {
             nw = 2;
-            w[0] = 0b111110 << 26 | b(in.vm) << 12 | b(in.done) << 11 | b(in.compr) << 10 | try fits(in.target, 6) << 4 | in.en;
-            w[1] = @as(u32, in.vsrc[3]) << 24 | @as(u32, in.vsrc[2]) << 16 | @as(u32, in.vsrc[1]) << 8 | in.vsrc[0];
+            w[0] = (0b111110 << 26) | (b(in.vm) << 12) | (b(in.done) << 11) | (b(in.compr) << 10) | (try fits(in.target, 6) << 4) | in.en;
+            w[1] = (@as(u32, in.vsrc[3]) << 24) | (@as(u32, in.vsrc[2]) << 16) | (@as(u32, in.vsrc[1]) << 8) | in.vsrc[0];
         },
         .mubuf, .mtbuf => {
             nw = 2;
@@ -556,25 +556,25 @@ pub fn encode(in: *const Instr, out: []u32) Error!usize {
                 if (in.src[2] == LITERAL) return error.NoForm;
                 soff = try ssrc(in.src[2]);
             }
-            const flags = b(in.dlc) << 15 | b(in.glc) << 14 | b(in.idxen) << 13 | b(in.offen) << 12 | try fits(in.imm, 12);
-            const w1 = soff << 24 | b(in.tfe) << 23 | b(in.slc) << 22 | srsrc >> 2 << 16 | vdata << 8 | vaddr;
+            const flags = (b(in.dlc) << 15) | (b(in.glc) << 14) | (b(in.idxen) << 13) | (b(in.offen) << 12) | try fits(in.imm, 12);
+            const w1 = (soff << 24) | (b(in.tfe) << 23) | (b(in.slc) << 22) | ((srsrc >> 2) << 16) | (vdata << 8) | vaddr;
             if (df.enc == .mubuf) {
-                w[0] = 0b111000 << 26 | @as(u32, df.code >> 7) << 25 | @as(u32, df.code & 0x7f) << 18 | flags;
+                w[0] = (0b111000 << 26) | (@as(u32, df.code >> 7) << 25) | (@as(u32, df.code & 0x7f) << 18) | flags;
                 w[1] = w1;
             } else {
-                w[0] = 0b111010 << 26 | try fits(in.fmt, 7) << 19 | @as(u32, df.code & 7) << 16 | flags;
-                w[1] = w1 | @as(u32, df.code >> 3) << 21;
+                w[0] = (0b111010 << 26) | (try fits(in.fmt, 7) << 19) | (@as(u32, df.code & 7) << 16) | flags;
+                w[1] = w1 | (@as(u32, df.code >> 3) << 21);
             }
         },
         .mimg => {
             nw = 2;
             const nsa: u32 = if (in.nsa) nsaWords(in.naddr) else 0;
             const code: u32 = df.code;
-            w[0] = 0b111100 << 26 | b(in.slc) << 25 | (code & 0x7f) << 18 | b(in.lwe) << 17 | b(in.tfe) << 16 | b(in.r128) << 15 | b(in.glc) << 13 | b(in.unorm) << 12 | @as(u32, in.dmask) << 8 | b(in.dlc) << 7 | @as(u32, in.dim) << 3 | nsa << 1 | code >> 7;
+            w[0] = (0b111100 << 26) | (b(in.slc) << 25) | ((code & 0x7f) << 18) | (b(in.lwe) << 17) | (b(in.tfe) << 16) | (b(in.r128) << 15) | (b(in.glc) << 13) | (b(in.unorm) << 12) | (@as(u32, in.dmask) << 8) | (b(in.dlc) << 7) | (@as(u32, in.dim) << 3) | (nsa << 1) | (code >> 7);
             const ssamp: u32 = if (df.img.sampler) try sReg(in.src[2]) else 0;
             const srsrc = try sReg(in.src[1]);
             if (srsrc & 3 != 0 or ssamp & 3 != 0) return error.NoForm;
-            w[1] = b(in.d16) << 31 | b(in.a16) << 30 | ssamp >> 2 << 21 | srsrc >> 2 << 16 | try vIdx(in.dst) << 8 | in.addr[0];
+            w[1] = (b(in.d16) << 31) | (b(in.a16) << 30) | ((ssamp >> 2) << 21) | ((srsrc >> 2) << 16) | (try vIdx(in.dst) << 8) | in.addr[0];
             if (in.nsa) {
                 if (in.naddr < 2) return error.NoForm;
                 for (1..in.naddr) |i| {
@@ -817,10 +817,10 @@ fn decodeExp(w0: u32, w1: u32, in: *Instr) Error!void {
 
 fn decodeBuf(w0: u32, w1: u32, in: *Instr) Error!void {
     if (w0 >> 26 == 0b111010) {
-        in.op = try lookupCode(.mtbuf, bits(w0, 16, 3) | bits(w1, 21, 1) << 3);
+        in.op = try lookupCode(.mtbuf, bits(w0, 16, 3) | (bits(w1, 21, 1) << 3));
         in.fmt = @intCast(bits(w0, 19, 7));
     } else {
-        in.op = try lookupCode(.mubuf, bits(w0, 18, 7) | bits(w0, 25, 1) << 7);
+        in.op = try lookupCode(.mubuf, bits(w0, 18, 7) | (bits(w0, 25, 1) << 7));
     }
     const df = in.d();
     in.imm = bits(w0, 0, 12);
@@ -840,7 +840,7 @@ fn decodeBuf(w0: u32, w1: u32, in: *Instr) Error!void {
 fn decodeMimg(words: []const u32, in: *Instr) Error!void {
     const w0 = words[0];
     const w1 = words[1];
-    in.op = try lookupCode(.mimg, bits(w0, 18, 7) | (w0 & 1) << 7);
+    in.op = try lookupCode(.mimg, bits(w0, 18, 7) | ((w0 & 1) << 7));
     const df = in.d();
     const nsa_words = bits(w0, 1, 2);
     in.dim = @intCast(bits(w0, 3, 3));
@@ -1006,7 +1006,7 @@ fn checkValu(in: *const Instr, ns: usize) Error!void {
     if (in.clamp and df.flags & flag_clamp == 0) return error.NoMatch;
     if (in.omod != 0 and df.flags & flag_omod == 0) return error.NoMatch;
     for (0..3) |i| {
-        const m = (in.neg | in.abs) >> @intCast(i) & 1 != 0;
+        const m = ((in.neg | in.abs) >> @intCast(i)) & 1 != 0;
         if (!m) continue;
         if (i >= ns or df.flags & flag_neg == 0 or !isFloatSrc(df, i)) return error.NoMatch;
     }
@@ -1045,7 +1045,7 @@ fn checkExp(in: *const Instr) Error!void {
         if (in.en & 0xc == 0 and in.vsrc[1] != 0) return error.NoMatch;
     } else {
         for (0..4) |i| {
-            if (in.en >> @intCast(i) & 1 == 0 and in.vsrc[i] != 0) return error.NoMatch;
+            if ((in.en >> @intCast(i)) & 1 == 0 and in.vsrc[i] != 0) return error.NoMatch;
         }
     }
 }
@@ -1181,8 +1181,8 @@ pub fn putOperand(t: *Text, code: u16, ty: Ty, lit: u32) void {
 }
 
 fn putSrc(t: *Text, in: *const Instr, i: usize, ty: Ty) void {
-    const neg = in.neg >> @intCast(i) & 1 != 0;
-    const abs = in.abs >> @intCast(i) & 1 != 0;
+    const neg = (in.neg >> @intCast(i)) & 1 != 0;
+    const abs = (in.abs >> @intCast(i)) & 1 != 0;
     const c = in.src[i];
     // LLVM writes a negated constant neg(...): -1.0 is a constant of its own.
     const neg_call = neg and !abs and c >= 128 and c < VGPR0 and c != LDS_DIRECT and (c < VCCZ or c > SCC) and (c < SHARED_BASE or c > SHARED_BASE + 4);
@@ -1199,8 +1199,8 @@ fn putMask(t: *Text, code: u16, wave: Wave) void {
 
 fn putHwreg(t: *Text, imm: u32) void {
     const id = imm & 63;
-    const off = imm >> 6 & 31;
-    const size = (imm >> 11 & 31) + 1;
+    const off = (imm >> 6) & 31;
+    const size = ((imm >> 11) & 31) + 1;
     t.str("hwreg(");
     if (tables.hwreg_names[id].len != 0) t.str(tables.hwreg_names[id]) else t.print("{d}", .{id});
     if (off != 0 or size != 32) t.print(", {d}, {d}", .{ off, size });
@@ -1208,9 +1208,9 @@ fn putHwreg(t: *Text, imm: u32) void {
 }
 
 fn putWaitcnt(t: *Text, imm: u32) void {
-    const vm = (imm & 15) | (imm >> 14 & 3) << 4;
-    const exp = imm >> 4 & 7;
-    const lgkm = imm >> 8 & 63;
+    const vm = (imm & 15) | (((imm >> 14) & 3) << 4);
+    const exp = (imm >> 4) & 7;
+    const lgkm = (imm >> 8) & 63;
     const all = vm == 63 and exp == 7 and lgkm == 63;
     var first = true;
     if (vm != 63 or all) {
@@ -1234,9 +1234,9 @@ const sys_ops = [5][]const u8{ "", "SYSMSG_OP_ECC_ERR_INTERRUPT", "SYSMSG_OP_REG
 /// its fields are set.
 fn putSendmsg(t: *Text, imm: u32) void {
     const msg = imm & 15;
-    const opn = imm >> 4 & 7;
-    const stream = imm >> 8 & 3;
-    const exact = msg | opn << 4 | stream << 8 == imm;
+    const opn = (imm >> 4) & 7;
+    const stream = (imm >> 8) & 3;
+    const exact = msg | (opn << 4) | (stream << 8) == imm;
     const gs = msg == 2 or msg == 3;
     var valid = msg_names[msg].len != 0;
     if (valid) {
@@ -1537,10 +1537,10 @@ fn putVop3Mods(t: *Text, in: *const Instr, ns: usize) void {
     const df = in.d();
     if (in.op_sel != 0) {
         if (isPermlane(df)) {
-            t.print(" op_sel:[{d},{d}]", .{ in.op_sel & 1, in.op_sel >> 1 & 1 });
+            t.print(" op_sel:[{d},{d}]", .{ in.op_sel & 1, (in.op_sel >> 1) & 1 });
         } else {
             t.str(" op_sel:[");
-            for (0..ns) |i| t.print("{d},", .{in.op_sel >> @intCast(i) & 1});
+            for (0..ns) |i| t.print("{d},", .{(in.op_sel >> @intCast(i)) & 1});
             t.print("{d}]", .{in.op_sel >> 3});
         }
     }
@@ -1558,7 +1558,7 @@ fn formatExp(t: *Text, in: *const Instr) void {
     t.print(" {s}", .{expTargetName(in.target, &nb) orelse "?"});
     for (0..4) |i| {
         t.str(if (i == 0) " " else ", ");
-        if (in.en >> @intCast(i) & 1 == 0) {
+        if ((in.en >> @intCast(i)) & 1 == 0) {
             t.str("off");
             continue;
         }
@@ -1872,8 +1872,8 @@ test "gfx10: what LLVM refuses is refused; an instruction built by hand cannot i
     // v_interp_p1_f32 v1, v0, attr0.x is c8040000; attribute 33 is none.
     try std.testing.expectEqual(@as(usize, 1), try decode(&.{0xc804_0000}, &in));
     try std.testing.expectEqual(@as(u8, 0), in.attr);
-    try std.testing.expectError(error.NoMatch, decode(&.{0xc804_0000 | 33 << 10}, &in));
-    try std.testing.expectEqual(@as(usize, 1), try decode(&.{0xc804_0000 | 32 << 10}, &in));
+    try std.testing.expectError(error.NoMatch, decode(&.{0xc804_0000 | (33 << 10)}, &in));
+    try std.testing.expectEqual(@as(usize, 1), try decode(&.{0xc804_0000 | (32 << 10)}, &in));
     try std.testing.expectEqual(@as(u8, 32), in.attr);
 
     // Decoded instructions print and encode; the same ones with a field

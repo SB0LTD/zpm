@@ -999,7 +999,7 @@ const Lists = struct {
         l.end();
         var v = ui.virtualList(Rect.init(260, 0, 250, 300), "tall", .{ .heights = heights.ref(), .state = &tall, .follow = true });
         while (v.next()) |r| {
-            const h: f32 = @floatFromInt(20 + r.index * 7 % 90);
+            const h: f32 = @floatFromInt(20 + (r.index * 7) % 90);
             v.measured(r.index, h);
         }
         v.end();

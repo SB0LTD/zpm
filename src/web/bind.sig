@@ -101,7 +101,7 @@ fn nameOf(n: *const Node) ?*String {
 }
 /// Its id counts for the document, too.
 fn idCounts(n: *const Node) bool {
-    return n.isEl(.object) or n.isEl(.img) and n.has("name");
+    return n.isEl(.object) or (n.isEl(.img) and n.has("name"));
 }
 /// Remembers that something had this name: 1 for the window, 2 for the document.
 pub fn note(p: *Page, n: *Node) Error!void {
@@ -125,7 +125,7 @@ fn findNamed(vm: *Vm, key: Value, whose: i32) Error!?Value {
         if (n.kind != .element) continue;
         const called = if (nameOf(n)) |s| s.chars().eql(c) else false;
         if (called and n.isEl(.iframe)) return try vm.getName(n.value(), "contentWindow");
-        if (called or n.id == key.asStr() and (whose == 1 or idCounts(n))) return n.value();
+        if (called or (n.id == key.asStr() and (whose == 1 or idCounts(n)))) return n.value();
     }
     return null;
 }
@@ -604,7 +604,7 @@ fn items(vm: *Vm, l: *Live) Error!*Object {
                 break :all true;
             },
             4 => y.isEl(.option),
-            else => (css.isField(y) and !(y.isEl(.input) and forms.typeOf(y) == .image) or y.isEl(.output) or y.isEl(.fieldset)) and forms.formOf(y) == n,
+            else => ((css.isField(y) and !(y.isEl(.input) and forms.typeOf(y) == .image)) or y.isEl(.output) or y.isEl(.fieldset)) and forms.formOf(y) == n,
         };
         if (ok) try js.object.append(vm, o, y.value());
     };
@@ -1558,10 +1558,10 @@ const Do = struct {
         var i: usize = 0;
         var k: usize = 0;
         while (i < b.len) : (i += 3) {
-            const x = @as(u32, b[i]) << 16 | (if (i + 1 < b.len) @as(u32, b[i + 1]) << 8 else 0) | (if (i + 2 < b.len) b[i + 2] else 0);
+            const x = (@as(u32, b[i]) << 16) | (if (i + 1 < b.len) @as(u32, b[i + 1]) << 8 else 0) | (if (i + 2 < b.len) b[i + 2] else 0);
             o[k] = abc[x >> 18];
-            o[k + 1] = abc[x >> 12 & 63];
-            o[k + 2] = if (i + 1 < b.len) abc[x >> 6 & 63] else '=';
+            o[k + 1] = abc[(x >> 12) & 63];
+            o[k + 2] = if (i + 1 < b.len) abc[(x >> 6) & 63] else '=';
             o[k + 3] = if (i + 2 < b.len) abc[x & 63] else '=';
             k += 4;
         }

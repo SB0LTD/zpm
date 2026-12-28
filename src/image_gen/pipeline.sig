@@ -558,7 +558,7 @@ pub const Pipeline = struct {
             const far = self.far[0 .. high * wide];
             freed(m, wish.wide, wish.join, far, self.plain[0 .. high * wide]);
             for (0..high) |y| for (0..wide) |x| {
-                self.free[(y / 2 * (wide / 2) + x / 2) * 4 + y % 2 * 2 + x % 2] = self.plain[y * wide + x];
+                self.free[(y / 2 * (wide / 2) + x / 2) * 4 + (y % 2) * 2 + x % 2] = self.plain[y * wide + x];
             };
         }
         const first = self.levels[0];
@@ -682,7 +682,7 @@ pub const Pipeline = struct {
             for (0..9) |k| {
                 const v = std.math.clamp(y + k / 3, 1, high) - 1;
                 const u = std.math.clamp(x + k % 3, 1, wide) - 1;
-                const at = (v / 2 * (wide / 2) + u / 2) * 4 + v % 2 * 2 + u % 2;
+                const at = (v / 2 * (wide / 2) + u / 2) * 4 + (v % 2) * 2 + u % 2;
                 in[k * deep ..][0..deep].* = self.before[at * deep ..][0..deep].*;
             }
             const four = look.colours(&in);
@@ -837,7 +837,7 @@ pub fn freed(mask: []const u8, wide: usize, join: Join, far: []u16, out: []f32) 
     const across = wide / vae.factor;
     @memset(far, 60000);
     for (mask, 0..) |m, i| if (m != 0) {
-        far[i / wide / vae.factor * across + i % wide / vae.factor] = 0;
+        far[i / wide / vae.factor * across + (i % wide) / vae.factor] = 0;
     };
     distances(far, across);
     const soft: f32 = @floatFromInt(join.soft);
@@ -932,13 +932,13 @@ test "light comes from the source, detail stays" {
     var pixels: [80 * 48 * 3]f32 = undefined;
     var from: [80 * 48 * 3]f32 = undefined;
     for (&pixels, &from, 0..) |*p, *s, i| {
-        const detail: f32 = if (i / 3 % 2 == 0) 0.1 else -0.1;
+        const detail: f32 = if ((i / 3) % 2 == 0) 0.1 else -0.1;
         p.* = 0.2 + detail;
         s.* = 0.5;
     }
     var cells: [3 * 2 * 3]f32 = undefined;
     sameLight(&pixels, &from, 80, &cells);
-    for (pixels, 0..) |p, i| try std.testing.expectApproxEqAbs(@as(f32, if (i / 3 % 2 == 0) 0.6 else 0.4), p, 1e-5);
+    for (pixels, 0..) |p, i| try std.testing.expectApproxEqAbs(@as(f32, if ((i / 3) % 2 == 0) 0.6 else 0.4), p, 1e-5);
 }
 
 const look = @import("look.sig");
@@ -977,13 +977,13 @@ pub fn distances(far: []u16, wide: usize) void {
 
 fn toTokens(places: []const f32, out: []f32, high: usize, wide: usize) void {
     for (0..high) |y| for (0..wide) |x| {
-        const at = (y / 2 * (wide / 2) + x / 2) * 4 + y % 2 * 2 + x % 2;
+        const at = (y / 2 * (wide / 2) + x / 2) * 4 + (y % 2) * 2 + x % 2;
         out[at * deep ..][0..deep].* = places[(y * wide + x) * deep ..][0..deep].*;
     };
 }
 fn toPlaces(tokens: []const f32, out: []f32, high: usize, wide: usize) void {
     for (0..high) |y| for (0..wide) |x| {
-        const at = (y / 2 * (wide / 2) + x / 2) * 4 + y % 2 * 2 + x % 2;
+        const at = (y / 2 * (wide / 2) + x / 2) * 4 + (y % 2) * 2 + x % 2;
         out[(y * wide + x) * deep ..][0..deep].* = tokens[at * deep ..][0..deep].*;
     };
 }

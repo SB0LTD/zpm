@@ -232,7 +232,7 @@ fn testIds(c: *Ctx, comptime threads: u32) void {
     var n: usize = 0;
     for (0..3) |gy| for (0..7) |gx| for (0..4) |ly| for (0..32) |lx| {
         const i = ((gy * 7 + gx) * 128) + ly * 32 + lx;
-        const want: u32 = @intCast(gx | gy << 8 | lx << 16 | ly << 24);
+        const want: u32 = @intCast(gx | (gy << 8) | (lx << 16) | (ly << 24));
         if (got[i] != want) return c.fail(name, "word {d}: {x} want {x}", .{ i, got[i], want });
         n += 1;
     };

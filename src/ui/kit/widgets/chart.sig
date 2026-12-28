@@ -488,7 +488,7 @@ fn summary(ui: *Ui, series: []const Series, st: *const ChartState, o: ChartOptio
     var parts: [MAX_SERIES][]const u8 = @splat("");
     for (series, 0..) |s, j| {
         if (st.hidden[j] or s.values.len == 0) continue;
-        parts[j] = number(ui, s.values[@min(st.at orelse s.values.len - 1, s.values.len - 1)], digits, o.suffix);
+        parts[j] = number(ui, s.values[@min(st.at orelse (s.values.len - 1), s.values.len - 1)], digits, o.suffix);
     }
     // (each print goes right behind the last: together they are one string)
     const begin = ui.n_chars;
@@ -531,7 +531,7 @@ fn number(ui: *Ui, v: f64, decimals: u8, suffix: []const u8) []const u8 {
         n += 1;
         var div: u64 = @intFromFloat(k / 10);
         for (0..decimals) |_| {
-            out[n] = '0' + @as(u8, @intCast(part / div % 10));
+            out[n] = '0' + @as(u8, @intCast((part / div) % 10));
             n += 1;
             div = @max(1, div / 10);
         }

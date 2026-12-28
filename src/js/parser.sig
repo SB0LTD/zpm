@@ -600,7 +600,7 @@ pub const Parser = struct {
                 .@"try" => return p.tryStatement(),
                 .@"return" => {
                     try p.next();
-                    if (p.func == p.main and !p.cur().flags.method or p.cur().flags.field) return p.l.fail(pos, "Illegal return statement", .{});
+                    if ((p.func == p.main and !p.cur().flags.method) or p.cur().flags.field) return p.l.fail(pos, "Illegal return statement", .{});
                     const a = if (p.is(.semi) or p.is(.rbrace) or p.is(.eof) or p.t.nl) NONE else try p.expression();
                     try p.semicolon();
                     return p.add(.{ .k = .@"return", .a = a, .pos = pos });
@@ -871,7 +871,7 @@ pub const Parser = struct {
             // (`let` may be a name)
             const sv = p.save();
             try p.next();
-            if (p.is(.ident) and !p.isKw(.of) and !p.isKw(.in) or p.is(.lbracket) or p.is(.lbrace)) kind = .let;
+            if ((p.is(.ident) and !p.isKw(.of) and !p.isKw(.in)) or p.is(.lbracket) or p.is(.lbrace)) kind = .let;
             p.restore(sv);
         }
         if (kind) |k| {
@@ -3295,7 +3295,7 @@ pub const Parser = struct {
 
     fn slotOf(p: *P, scope: u32, name: *String) u32 {
         const h = (@intFromPtr(name) >> 4) *% 0x9E37_79B1 +% @as(usize, scope) *% 0x85EB_CA77;
-        var i = (h ^ h >> 15) & (p.table.len - 1);
+        var i = (h ^ (h >> 15)) & (p.table.len - 1);
         while (p.table[i] != NONE) : (i = (i + 1) & (p.table.len - 1)) {
             const v = &p.vars.items[p.table[i]];
             if (v.scope == scope and v.name == name) break;
@@ -3491,7 +3491,7 @@ pub const Parser = struct {
                 var v = p.scopes.items[s].first;
                 next: while (v != NONE) : (v = p.vars.items[v].next) {
                     const w = p.vars.items[v];
-                    if (w.dead or w.hoisted or p.isShared(&w) or w.kind == .special and w.func == 0 and p.outer != null and w.slot == NONE) continue;
+                    if (w.dead or w.hoisted or p.isShared(&w) or (((w.kind == .special and w.func == 0) and p.outer != null) and w.slot == NONE)) continue;
                     const ups = &p.funcs.items[i].ups;
                     for (ups.items[0..own]) |x| if (x == v) continue :next;
                     _ = try ups.add(p.arena, v);

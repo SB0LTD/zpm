@@ -559,7 +559,7 @@ test "loads: an answer bit by bit" {
             g.status = h.status;
             @memcpy(g.origin[0..h.origin.len], h.origin);
             g.origin_n = h.origin.len;
-            return std.ascii.findIgnoreCase(h.headers, "set-cookie") == null and std.ascii.findIgnoreCase(h.headers, "content-type") != null or h.headers.len == 0;
+            return (std.ascii.findIgnoreCase(h.headers, "set-cookie") == null and std.ascii.findIgnoreCase(h.headers, "content-type") != null) or h.headers.len == 0;
         }
         fn data(ctx: *anyopaque, bytes: []const u8) bool {
             const g: *@This() = @ptrCast(@alignCast(ctx));

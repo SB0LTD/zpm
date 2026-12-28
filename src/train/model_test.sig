@@ -175,7 +175,7 @@ pub fn Build(comptime F: type) type {
                     };
                 }
                 inline for (.{ "first", "second", "q", "k" }, .{ s.width, s.width, s.head, s.head }) |name, n| {
-                    if (n == s.width or s.qk_norm and !state) @field(l, name) = if (c.full) .{ .param = try b.param(name, 1, n, 0.5, 1) } else .{ .gain = try b.fill(7, n, 1) };
+                    if (n == s.width or (s.qk_norm and !state)) @field(l, name) = if (c.full) .{ .param = try b.param(name, 1, n, 0.5, 1) } else .{ .gain = try b.fill(7, n, 1) };
                 }
             }
             if (c.eyes) |way| try b.see(way);

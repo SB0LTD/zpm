@@ -693,7 +693,7 @@ pub const System = struct {
             if (uni.blankWidth(cp)) |em| {
                 c.class = .blank;
                 const space = t.advanceOf(t.pick(style, ' '), style.size);
-                c.adv = if (em == 0 or style.mono and cp != 0x3000) space else em * style.size;
+                c.adv = if (em == 0 or (style.mono and cp != 0x3000)) space else em * style.size;
                 return;
             }
         }

@@ -132,7 +132,7 @@ pub const Shelf = struct {
                     len = entry.name.len;
                 }
             };
-            if (len == 0 or sum <= s.limit and oldest != first) break;
+            if (len == 0 or (sum <= s.limit and oldest != first)) break;
             try dir.deleteFile(s.io, name[0..len]);
         }
         // Never the last of the disk.

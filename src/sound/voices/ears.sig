@@ -51,7 +51,7 @@ pub fn Fourier(comptime n: usize) type {
                     for (0..r) |j| {
                         var sum = t[0];
                         for (1..r) |i| {
-                            const v = times(t[i], turns[i * j % r * (n / r)]);
+                            const v = times(t[i], turns[((i * j) % r) * (n / r)]);
                             sum[0] += v[0];
                             sum[1] += v[1];
                         }
@@ -316,8 +316,8 @@ pub fn shortRows(x: []const f32, out: []f32) void {
             var re: f32 = 0;
             var im: f32 = 0;
             for (y, 0..) |v, i| {
-                re += v * wheel[i * k % short][0];
-                im -= v * wheel[i * k % short][1];
+                re += v * wheel[(i * k) % short][0];
+                im -= v * wheel[(i * k) % short][1];
             }
             to[k] = re;
             to[short_bins + k] = im;
@@ -343,7 +343,7 @@ pub fn shortSound(rows: []const f32, out: []f32) void {
             const to = row * short_hop + i;
             if (to < short / 2 or to - short / 2 >= out.len) continue;
             var y = re[0] + (if (i % 2 == 0) re[short / 2] else -re[short / 2]);
-            for (1..short / 2) |k| y += 2 * (re[k] * wheel[i * k % short][0] - im[k] * wheel[i * k % short][1]);
+            for (1..short / 2) |k| y += 2 * (re[k] * wheel[(i * k) % short][0] - im[k] * wheel[(i * k) % short][1]);
             out[to - short / 2] += y / short * wheel[i][2];
         }
     }
@@ -379,7 +379,7 @@ test "voices: the transform is the plain sum, for each size used" {
             var re: f64 = 0;
             var im: f64 = 0;
             for (S.x, 0..) |v, i| {
-                const angle = tau * @as(f64, @floatFromInt(i * k % n)) / n;
+                const angle = tau * @as(f64, @floatFromInt((i * k) % n)) / n;
                 re += v * @cos(angle);
                 im += v * @sin(angle);
             }

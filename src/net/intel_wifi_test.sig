@@ -194,7 +194,7 @@ test "received frames: plain, decrypted, several to a buffer, 2000 in a row" {
         chip.air(&f, 36, 60, pn);
         device.poll();
         const m = heard orelse return error.TestUnexpectedResult;
-        try expect(m.rssi == -60 and m.channel == 36 and m.encrypted == (pn != null) and m.pn == pn orelse 0);
+        try expect(m.rssi == -60 and m.channel == 36 and m.encrypted == (pn != null) and m.pn == (pn orelse 0));
         try std.testing.expectEqualSlices(u8, f[24..], m.body);
     }
 }

@@ -954,7 +954,7 @@ fn edgeGroup(d: gpu.Device, vbin: *const gpu.Binary, pbin: *const gpu.Binary, gr
                 const h = hitsOf(target.cpu[at]);
                 const zb = model3d.z24Bytes(E_PITCH, E_GOBS, @intCast(x), @intCast(y));
                 const zword = std.mem.readInt(u32, depth.cpu[pixelAt(true, x, y)..][0..4], .little);
-                const z = if (!block) 0 else if (z24 and words) zword & 0xff_ffff else if (z24) @as(u32, depth.cpu[zb[0]]) | @as(u32, depth.cpu[zb[1]]) << 8 | @as(u32, depth.cpu[zb[2]]) << 16 else zword;
+                const z = if (!block) 0 else if (z24 and words) zword & 0xff_ffff else if (z24) @as(u32, depth.cpu[zb[0]]) | (@as(u32, depth.cpu[zb[1]]) << 8) | (@as(u32, depth.cpu[zb[2]]) << 16) else zword;
                 const mz = if (z24) E.m.z[i] else E.m.zf[i];
                 const mh = E.m.hits[i];
                 if (grp.g != .depth_equal) {
@@ -1037,7 +1037,7 @@ pub fn probeDepth(x: u32, y: u32) u32 {
     const b2 = y * 4 + x / 16;
     const b1 = (x % 16) * 16 + 8;
     const b0 = (x % 8) * 32 + (y % 8) * 4 + 2;
-    return b2 << 16 | b1 << 8 | b0;
+    return (b2 << 16) | (b1 << 8) | b0;
 }
 
 /// Whether a probe's bytes are pixel (x, y)'s (the low byte within one:

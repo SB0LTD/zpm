@@ -114,7 +114,7 @@ fn multiply(first: u32) void {
     for (0..32) |lane| {
         const t = first + lane;
         const row = lane / 4;
-        const col = lane % 4 * 2;
+        const col = (lane % 4) * 2;
         for (0..2) |i| {
             const shift: u5 = @intCast(i * 16);
             x[row][col + i] = half(a_of[t][0] >> shift);
@@ -127,7 +127,7 @@ fn multiply(first: u32) void {
     }
     for (0..32) |lane| {
         const row = lane / 4;
-        const col = lane % 4 * 2;
+        const col = (lane % 4) * 2;
         for (&c_of[first + lane], [4]usize{ row, row, row + 8, row + 8 }, [4]usize{ col, col + 1, col, col + 1 }) |*c, r, k| {
             for (0..16) |i| c.* += x[r][i] * y[i][k];
         }

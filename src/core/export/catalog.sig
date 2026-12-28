@@ -238,7 +238,7 @@ pub const Catalog = struct {
         if (ends[1] < ends[0]) return error.BadSafetensors;
         t.offset = ends[0];
         t.bytes = ends[1] - ends[0];
-        if (width != 0 and t.bytes != std.math.mul(u64, count, width) catch return error.BadSafetensors) return error.BadSafetensors;
+        if (width != 0 and t.bytes != (std.math.mul(u64, count, width) catch return error.BadSafetensors)) return error.BadSafetensors;
         return t;
     }
 

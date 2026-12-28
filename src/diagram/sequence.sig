@@ -134,7 +134,7 @@ const Seq = struct {
                 if (q.n_boxes == q.k.boxes.len) return error.TooLarge;
                 var rgb: ?u24 = null;
                 var rest = x;
-                const cut = if (std.mem.startsWith(u8, x, "rgb") or std.mem.startsWith(u8, x, "hsl")) (std.mem.findScalar(u8, x, ')') orelse x.len -| 1) + 1 else std.mem.findAny(u8, x, " \t") orelse x.len;
+                const cut = if (std.mem.startsWith(u8, x, "rgb") or std.mem.startsWith(u8, x, "hsl")) (std.mem.findScalar(u8, x, ')') orelse (x.len -| 1)) + 1 else std.mem.findAny(u8, x, " \t") orelse x.len;
                 if (color.parse(x[0..@min(cut, x.len)])) |c| {
                     if (c.a > 0) rgb = c.rgb;
                     rest = x[@min(cut, x.len)..];

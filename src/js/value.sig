@@ -25,7 +25,7 @@ pub const Value = extern struct {
     pub const hole = misc(4);
 
     fn misc(n: u64) Value {
-        return .{ .bits = T_MISC << 48 | n };
+        return .{ .bits = (T_MISC << 48) | n };
     }
     pub inline fn tag(v: Value) u64 {
         return v.bits >> 48;
@@ -34,7 +34,7 @@ pub const Value = extern struct {
         return a.bits == b.bits;
     }
     pub inline fn int(i: i32) Value {
-        return .{ .bits = T_INT << 48 | @as(u32, @bitCast(i)) };
+        return .{ .bits = (T_INT << 48) | @as(u32, @bitCast(i)) };
     }
     pub inline fn boolean(b: bool) Value {
         return if (b) yes else no;
@@ -53,23 +53,23 @@ pub const Value = extern struct {
         return num(@floatFromInt(n));
     }
     pub inline fn obj(o: anytype) Value {
-        return .{ .bits = T_OBJECT << 48 | @intFromPtr(o) };
+        return .{ .bits = (T_OBJECT << 48) | @intFromPtr(o) };
     }
     pub inline fn str(s: *String) Value {
-        return .{ .bits = T_STRING << 48 | @intFromPtr(s) };
+        return .{ .bits = (T_STRING << 48) | @intFromPtr(s) };
     }
     pub inline fn sym(s: *Symbol) Value {
-        return .{ .bits = T_SYMBOL << 48 | @intFromPtr(s) };
+        return .{ .bits = (T_SYMBOL << 48) | @intFromPtr(s) };
     }
     pub inline fn big(b: *BigInt) Value {
-        return .{ .bits = T_BIGINT << 48 | @intFromPtr(b) };
+        return .{ .bits = (T_BIGINT << 48) | @intFromPtr(b) };
     }
     pub inline fn cell(c: anytype) Value {
-        return .{ .bits = T_INNER << 48 | @intFromPtr(c) };
+        return .{ .bits = (T_INNER << 48) | @intFromPtr(c) };
     }
     /// A mark on the stack: an address in the code, with a kind in bit 40.
     pub inline fn marker(kind: u8, pc: u32) Value {
-        return .{ .bits = T_INNER << 48 | @as(u64, 1) << 47 | @as(u64, kind) << 40 | pc };
+        return .{ .bits = (T_INNER << 48) | (@as(u64, 1) << 47) | (@as(u64, kind) << 40) | pc };
     }
 
     pub inline fn isInt(v: Value) bool {
@@ -146,7 +146,7 @@ pub const Value = extern struct {
         return v.tag() == T_INNER and v.isCell() and v.asCell().kind == .box;
     }
     pub inline fn markerKind(v: Value) u8 {
-        return @truncate(v.bits >> 40 & 0x7F);
+        return @truncate((v.bits >> 40) & 0x7F);
     }
     pub inline fn markerPc(v: Value) u32 {
         return @truncate(v.bits);
@@ -202,7 +202,7 @@ pub const Chars = union(enum) {
         const u = c.at(i);
         if (u & 0xFC00 == 0xD800 and i + 1 < c.len()) {
             const lo = c.at(i + 1);
-            if (lo & 0xFC00 == 0xDC00) return .{ .cp = 0x10000 + ((@as(u32, u) & 0x3FF) << 10 | (lo & 0x3FF)), .n = 2 };
+            if (lo & 0xFC00 == 0xDC00) return .{ .cp = 0x10000 + (((@as(u32, u) & 0x3FF) << 10) | (lo & 0x3FF)), .n = 2 };
         }
         return .{ .cp = u, .n = 1 };
     }
@@ -247,7 +247,7 @@ pub const Chars = union(enum) {
                 h = (h ^ u) *% 16777619;
             },
         }
-        return h ^ h >> 15;
+        return h ^ (h >> 15);
     }
 };
 

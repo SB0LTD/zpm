@@ -518,7 +518,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
         fn thinkingBudget(asked: ?u32, limit: usize, closing: usize) ?usize {
             const kept = closing + @max(1, limit / 8);
             if (closing == 0 or limit <= kept) return null;
-            return @min(asked orelse limit / 2, limit - kept);
+            return @min(asked orelse (limit / 2), limit - kept);
         }
 
         fn closingStops(context: *anyopaque, _: usize) bool {
@@ -759,7 +759,7 @@ pub fn Sampler(comptime max_vocabulary: usize) type {
 
         const Word = @TypeOf(@as(std.StaticBitSet(max_vocabulary), undefined).masks[0]);
         fn has(self: *const Self, id: usize) bool {
-            return self.seen.masks[id / @bitSizeOf(Word)] >> @intCast(id % @bitSizeOf(Word)) & 1 != 0;
+            return (self.seen.masks[id / @bitSizeOf(Word)] >> @intCast(id % @bitSizeOf(Word))) & 1 != 0;
         }
 
         pub fn pick(self: *Self, logits: []const f32) error{InvalidLogits}!u32 {
@@ -781,7 +781,7 @@ pub fn Sampler(comptime max_vocabulary: usize) type {
                     // then the one that subtracts.
                     var value = logits[id];
                     if (settings.repeat_penalty != 1) value = if (value > 0) value / settings.repeat_penalty else value * settings.repeat_penalty;
-                    if (self.written.masks[w] >> @intCast(id % @bitSizeOf(Word)) & 1 != 0) value -= settings.presence_penalty;
+                    if ((self.written.masks[w] >> @intCast(id % @bitSizeOf(Word))) & 1 != 0) value -= settings.presence_penalty;
                     self.values[count] = value;
                     count += 1;
                 }

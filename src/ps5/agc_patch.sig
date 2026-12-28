@@ -228,7 +228,7 @@ pub fn sceAgcQueueEndOfPipeActionPatchAddress(cmd: Cmd, label: u64) callconv(.c)
 }
 pub fn sceAgcQueueEndOfPipeActionPatchData(cmd: Cmd, data: u64) callconv(.c) i32 {
     const c = releaseMem(cmd) orelse return ERROR.INVALID;
-    const irq = c[2] >> 24 & 7;
+    const irq = (c[2] >> 24) & 7;
     const select = c[2] >> 29;
     if (irq == 4 and (data != 0 or c[3] != 0 or c[4] != 0)) return ERROR.INVALID;
     if (select == 5) return if (data == 0) 0 else ERROR.INVALID;
@@ -321,7 +321,7 @@ pub fn sceAgcGetDataPacketPayloadAddress(out: ?*align(1) ?[*]u32, cmd: Cmd, kind
 pub fn sceAgcGetDataPacketPayloadRange(out: ?*MemoryRange, cmd: Cmd, kind: i32) callconv(.c) i32 {
     const o = out orelse return ERROR.INVALID;
     const c = cmd orelse return ERROR.INVALID;
-    const bytes: u64 = c[0] >> 14 & 0xFFFC;
+    const bytes: u64 = (c[0] >> 14) & 0xFFFC;
     const at = payload(c, kind);
     o.* = .{ .base = @ptrCast(at), .size = if (at == null) 0 else if (kind != 0) bytes else bytes + 4 };
     return 0;

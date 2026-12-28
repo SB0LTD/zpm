@@ -58,7 +58,7 @@ pub fn Session(comptime Durable: type) type {
             const index = try store.live.find(writer);
             if (bytes[5] == 1 or bytes[5] == 3) {
                 if (bytes.len != request_size or !std.mem.eql(u8, bytes[8..40], &@as(history.Key, @splat(0)))) return error.InvalidMessage;
-                const frame = store.live.after(writer, history.get(u64, bytes[88..96]), bytes[96..128].*, bytes[5] == 3) catch |err| switch (err) {
+                const frame = (store.live.after(writer, history.get(u64, bytes[88..96]), bytes[96..128].*, bytes[5] == 3) catch |err| switch (err) {
                     error.SnapshotRequired => {
                         self.stats.gaps += 1;
                         if (out.len < request_size) return error.Capacity;
@@ -75,7 +75,7 @@ pub fn Session(comptime Durable: type) type {
                         return err;
                     },
                     else => return err,
-                } orelse return null;
+                }) orelse return null;
                 if (out.len < prefix_size + frame.len) return error.Capacity;
                 @memcpy(out[0..prefix_size], bytes[0..prefix_size]);
                 out[5] = 2;

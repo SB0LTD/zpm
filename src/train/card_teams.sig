@@ -90,15 +90,15 @@ const Eight = @Vector(4, u32);
 const Hold = struct {
     /// a[row][k], for the i-th register: two numbers, at k and k + 1.
     inline fn a(lane: u32, i: u32) [2]u32 {
-        return .{ lane / 4 + (i & 1) * 8, lane % 4 * 2 + (i >> 1) * 8 };
+        return .{ lane / 4 + (i & 1) * 8, (lane % 4) * 2 + (i >> 1) * 8 };
     }
     /// b[k][column]: two numbers, at k and k + 1.
     inline fn b(lane: u32, i: u32) [2]u32 {
-        return .{ lane % 4 * 2 + i * 8, lane / 4 };
+        return .{ (lane % 4) * 2 + i * 8, lane / 4 };
     }
     /// c[row][column], one number for each register.
     inline fn c(lane: u32, i: u32) [2]u32 {
-        return .{ lane / 4 + (i >> 1) * 8, lane % 4 * 2 + (i & 1) };
+        return .{ lane / 4 + (i >> 1) * 8, (lane % 4) * 2 + (i & 1) };
     }
 };
 
@@ -196,7 +196,7 @@ inline fn multiply(comptime x_down: bool, comptime w_down: bool, comptime ms: u3
     const W = Bring(w_down, side * pitch);
     const lane = t % 32;
     const my_row = t / 64 * 64;
-    const my_col = t / 32 % 2 * 64;
+    const my_col = ((t / 32) % 2) * 64;
     const busy = row0 + my_row < a.n[2] and col0 + my_col < a.n[1];
     var c: [ms][ns][4]f32 = @splat(@splat(@splat(0)));
     var inner = a.n[0];
@@ -274,11 +274,11 @@ fn Bring(comptime down: bool, comptime to: u32) type {
                 // A thread turns pairs of rows.
                 inline for (range(pieces / 2)) |i| {
                     const piece = t + i * threads;
-                    inline for (range(2)) |j| x[i * 2 + j] = eight(m.at + 2 * (@as(u64, @min(k + piece / 16 * 2 + j, m.rows - 1)) * m.line + @min(m.first + piece % 16 * 8, m.line - 8)));
+                    inline for (range(2)) |j| x[i * 2 + j] = eight(m.at + 2 * (@as(u64, @min(k + piece / 16 * 2 + j, m.rows - 1)) * m.line + @min(m.first + (piece % 16) * 8, m.line - 8)));
                 }
             } else inline for (range(pieces)) |i| {
                 const piece = t + i * threads;
-                x[i] = eight(m.at + 2 * (@as(u64, @min(m.first + piece / wide, m.rows - 1)) * m.line + @min(k + piece % wide * 8, m.line - 8)));
+                x[i] = eight(m.at + 2 * (@as(u64, @min(m.first + piece / wide, m.rows - 1)) * m.line + @min(k + (piece % wide) * 8, m.line - 8)));
             }
             return x;
         }
@@ -287,19 +287,19 @@ fn Bring(comptime down: bool, comptime to: u32) type {
                 inline for (range(pieces / 2)) |i| {
                     const piece = t + i * threads;
                     const row = k + piece / 16 * 2;
-                    const good = m.first + piece % 16 * 8 < m.line;
+                    const good = m.first + (piece % 16) * 8 < m.line;
                     const u: Eight = if (good and row < m.rows) x[i * 2] else @splat(0);
                     const v: Eight = if (good and row + 1 < m.rows) x[i * 2 + 1] else @splat(0);
                     inline for (range(4)) |j| {
-                        const place = to + (piece % 16 * 8 + j * 2) * pitch + piece / 16 * 2;
-                        cell(u32, s, place).* = (u[j] & 0xffff) | v[j] << 16;
-                        cell(u32, s, place + pitch).* = u[j] >> 16 | (v[j] & 0xffff0000);
+                        const place = to + ((piece % 16) * 8 + j * 2) * pitch + piece / 16 * 2;
+                        cell(u32, s, place).* = (u[j] & 0xffff) | (v[j] << 16);
+                        cell(u32, s, place + pitch).* = (u[j] >> 16) | (v[j] & 0xffff0000);
                     }
                 }
             } else inline for (range(pieces)) |i| {
                 const piece = t + i * threads;
-                const good = m.first + piece / wide < m.rows and k + piece % wide * 8 < m.line;
-                cell(Eight, s, to + piece / wide * pitch + piece % wide * 8).* = if (good) x[i] else @splat(0);
+                const good = m.first + piece / wide < m.rows and k + (piece % wide) * 8 < m.line;
+                cell(Eight, s, to + piece / wide * pitch + (piece % wide) * 8).* = if (good) x[i] else @splat(0);
             }
         }
     };
@@ -319,11 +319,11 @@ inline fn bringRows(comptime count: u32, comptime lanes: u32, t: u32, from: u64,
     var x: [pieces]Eight = undefined;
     inline for (range(pieces)) |i| {
         const piece = t + i * threads;
-        x[i] = eight(from + 2 * (@as(u64, @min(first + piece / wide, tokens - 1)) * lanes + piece % wide * 8));
+        x[i] = eight(from + 2 * (@as(u64, @min(first + piece / wide, tokens - 1)) * lanes + (piece % wide) * 8));
     }
     inline for (range(pieces)) |i| {
         const piece = t + i * threads;
-        cell(Eight, s, to + piece / wide * (lanes + 8) + piece % wide * 8).* = if (first + piece / wide < tokens) x[i] else @splat(0);
+        cell(Eight, s, to + piece / wide * (lanes + 8) + (piece % wide) * 8).* = if (first + piece / wide < tokens) x[i] else @splat(0);
     }
 }
 /// The first matrix of a product: 16 of the rows, lanes from step * 16 on.
@@ -350,7 +350,7 @@ inline fn lanesOf(comptime lanes: u32, comptime from: u32, lane: u32, comptime n
     inline for (range(2)) |i| {
         const h = Hold.b(lane, i);
         const place = from + h[0] * (lanes + 8) + n * 8 + h[1];
-        r[i] = @as(u32, s[place]) | @as(u32, s[place + lanes + 8]) << 16;
+        r[i] = @as(u32, s[place]) | (@as(u32, s[place + lanes + 8]) << 16);
     }
     return r;
 }
@@ -367,7 +367,7 @@ inline fn rounded(x: f32) f32 {
     return kernels.fromBrain(kernels.toBrain(x));
 }
 inline fn pack(x: f32, y: f32) u32 {
-    return @as(u32, kernels.toBrain(x)) | @as(u32, kernels.toBrain(y)) << 16;
+    return @as(u32, kernels.toBrain(x)) | (@as(u32, kernels.toBrain(y)) << 16);
 }
 const low = -3.0e38;
 
@@ -395,7 +395,7 @@ inline fn attend(comptime lanes: u32, t: u32, group: u32, a: *const Args, s: Sha
     const n = a.n[0];
     const tiles = (n + high - 1) / high;
     if (group >= tiles * a.n[1]) return;
-    const row0 = group % tiles * high;
+    const row0 = (group % tiles) * high;
     const head = group / tiles;
     const line = 2 * @as(u64, n) * lanes;
     const from_keys = head / a.n[2] * line;
@@ -470,7 +470,7 @@ inline fn attend(comptime lanes: u32, t: u32, group: u32, a: *const Args, s: Sha
             const to = at(f32, a.p[3] + 4 * (@as(u64, row) * a.n[1] + head) * a.n[3]);
             const by = 1 / sum[q];
             inline for (range(lanes / 8)) |m| inline for (range(2)) |i| {
-                const l = m * 8 + lane % 4 * 2 + i;
+                const l = m * 8 + (lane % 4) * 2 + i;
                 if (l < a.n[3]) to[l] = out[m][q * 2 + i] * by;
             };
         }
@@ -502,7 +502,7 @@ inline fn attendBack(comptime way: enum { queries, keys }, comptime lanes: u32, 
     const heads = if (way == .queries) a.n[1] else a.n[1] / a.n[2];
     const tiles = (n + high - 1) / high;
     if (group >= tiles * heads) return;
-    const row0 = group % tiles * high;
+    const row0 = (group % tiles) * high;
     const own = group / tiles;
     const line = 2 * @as(u64, n) * lanes;
     const all = a.n[4] != 0;
@@ -563,7 +563,7 @@ inline fn attendBack(comptime way: enum { queries, keys }, comptime lanes: u32, 
                 var ds: [2]f32 = undefined;
                 var ps: [2]f32 = undefined;
                 inline for (range(2)) |j| {
-                    const c = m * 8 + lane % 4 * 2 + j;
+                    const c = m * 8 + (lane % 4) * 2 + j;
                     const row = mine + q * 8;
                     const column = col + c;
                     const seen = row < n and if (way == .queries) column >= segment[q][0] and column < n and (all or column <= row) else column < segment[q][1] and (all or column >= row);
@@ -602,7 +602,7 @@ inline fn attendBack(comptime way: enum { queries, keys }, comptime lanes: u32, 
     inline for (range(2)) |q| {
         const row = mine + q * 8;
         if (row < n) inline for (range(lanes / 8)) |m| inline for (range(2)) |i| {
-            const l = m * 8 + lane % 4 * 2 + i;
+            const l = m * 8 + (lane % 4) * 2 + i;
             if (l < a.n[3]) {
                 const to = (@as(u64, row) * heads + own) * a.n[3] + l;
                 at(f32, a.p[6])[to] = first[m][q * 2 + i] - if (way == .queries) over16[q] * second[m][q * 2 + i] else 0;
@@ -677,8 +677,8 @@ const Still = struct {
         const head = group / slices;
         const key = head * a.n[1] / a.n[2];
         const row = 4 * still_keys * @as(u64, a.n[0]);
-        const first = group % slices * still_columns;
-        const column = t / 32 * 8 + t % 32 / 4;
+        const first = (group % slices) * still_columns;
+        const column = t / 32 * 8 + (t % 32) / 4;
         return .{
             .n = a.n[0],
             .head = head,
@@ -686,7 +686,7 @@ const Still = struct {
             .value = a.n[3],
             .line = a.n[4],
             .column = column,
-            .quarter = t % 4 * 32,
+            .quarter = (t % 4) * 32,
             .lane = t,
             .mine = first + column < a.n[3],
             .queries = a.p[0] + key * row,
@@ -1077,7 +1077,7 @@ inline fn inEight(comptime way: enum { adam, lion, muon }, t: u32, group: u32, a
     inline for (range(2)) |i| {
         const k = first + i * threads;
         if (k < a.n[0]) {
-            const chance = random.mix(a.n[1] | @as(u64, a.n[2]) << 32, k);
+            const chance = random.mix(a.n[1] | (@as(u64, a.n[2]) << 32), k);
             const c: i8 = @intCast(codes.pick(@abs(m[i]) / m_top, 127, direction, @truncate(chance)));
             at(i8, a.p[2])[k] = if (m[i] < 0) -c else c;
             if (way == .adam) at(u8, a.p[3])[k] = @intCast(codes.pick(v[i] / v_top, 255, size, @truncate(chance >> 32)));

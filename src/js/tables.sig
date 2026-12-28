@@ -22,7 +22,7 @@ fn hashOf(vm: *Vm, k: Value) Error!usize {
         h = k.asBig().neg;
         for (k.asBig().digits()) |d| h = h *% 31 + d;
     }
-    h = (h ^ h >> 4) *% 0x9E37_79B9_7F4A_7C15;
+    h = (h ^ (h >> 4)) *% 0x9E37_79B9_7F4A_7C15;
     return @intCast(h >> 32);
 }
 fn normal(k: Value) Value {

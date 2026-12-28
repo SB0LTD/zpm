@@ -169,7 +169,7 @@ fn says(engine: anytype, line: *const model.Line, vocabulary: usize, out: []i32)
     const keys: [side]u64 = @splat(0);
     var n: usize = 0;
     for (0..line.tokens.len + 1) |i| {
-        if (n == side or i == line.tokens.len and n > 0) {
+        if (n == side or (i == line.tokens.len and n > 0)) {
             try engine.draw(picks[0..n], keys[0..n], sure, vocabulary, drawn[0..n]);
             for (picks[0..n], drawn[0..n]) |at, word| out[at] = @intCast(word);
             n = 0;

@@ -181,7 +181,7 @@ pub const Tokenizer = struct {
             if (unit & 0x800000ff != c) break;
             node ^= offset(unit);
             if (node >= units.len) break;
-            if (unit >> 8 & 1 == 1) best = .{ n, units[node] & 0x7fffffff };
+            if ((unit >> 8) & 1 == 1) best = .{ n, units[node] & 0x7fffffff };
         }
         const found = best orelse return null;
         if (found[1] > self.replacements.len) return null;

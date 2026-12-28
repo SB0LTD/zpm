@@ -651,7 +651,7 @@ const others = std.StaticStringMap(Prop).initComptime(.{
 pub fn propOf(name: []const u8) ?Prop {
     var b: [48]u8 = undefined;
     if (name.len > b.len or name.len == 0) return null;
-    var n: []const u8 = std.ascii.lowerString(&b, name);
+    var n: []const u8 = loweredInto(&b, name);
     for ([_][]const u8{ "-webkit-", "-moz-", "-ms-", "-o-" }) |x| if (std.mem.startsWith(u8, n, x)) {
         n = n[x.len..];
     };
@@ -659,4 +659,9 @@ pub fn propOf(name: []const u8) ?Prop {
 }
 pub fn nameOf(p: Prop) []const u8 {
     return @tagName(p);
+}
+
+fn loweredInto(to: []u8, text: []const u8) []u8 {
+    for (to[0..text.len], text) |*c, x| c.* = std.ascii.toLower(x);
+    return to[0..text.len];
 }

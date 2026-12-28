@@ -23,7 +23,7 @@ const S = struct {
     var hard_px: [MAX]u8 = undefined;
     var soft_px: [MAX]u8 = undefined;
     var fallback: [MAX]u8 = undefined;
-    var png: [MAX + 1 << 20]u8 = undefined;
+    var png: [(MAX + 1) << 20]u8 = undefined;
 };
 
 /// Channel steps (of 255) two pictures may differ by: every layer under a
@@ -109,7 +109,7 @@ fn compare(a: []const u8, b: []const u8, width: u32) Difference {
         out.worst = @max(out.worst, most);
         if (most > TOLERANCE) {
             out.strays += 1;
-            if (out.strays <= 10) std.debug.print("  at {d},{d}: {any} and {any}\n", .{ i / 4 % width, i / 4 / width, a[i..][0..3], b[i..][0..3] });
+            if (out.strays <= 10) std.debug.print("  at {d},{d}: {any} and {any}\n", .{ (i / 4) % width, i / 4 / width, a[i..][0..3], b[i..][0..3] });
         }
     }
     return out;

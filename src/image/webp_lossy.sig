@@ -15,7 +15,7 @@ pub const Size = struct { width: u32, height: u32 };
 pub fn sizeOf(data: []const u8) Error!Size {
     if (data.len < 10) return error.Truncated;
     // A key frame that is shown, of a version that there is.
-    if (data[0] & 1 != 0 or data[0] >> 4 & 1 == 0 or data[0] >> 1 & 7 > 3 or !std.mem.eql(u8, data[3..6], "\x9d\x01\x2a")) return error.Corrupt;
+    if (data[0] & 1 != 0 or (data[0] >> 4) & 1 == 0 or (data[0] >> 1) & 7 > 3 or !std.mem.eql(u8, data[3..6], "\x9d\x01\x2a")) return error.Corrupt;
     const size: Size = .{ .width = std.mem.readInt(u16, data[6..8], .little) & 0x3fff, .height = std.mem.readInt(u16, data[8..10], .little) & 0x3fff };
     return if (size.width == 0 or size.height == 0) error.Corrupt else size;
 }
@@ -39,10 +39,10 @@ const Bool = struct {
         while (b.more < 0) {
             const byte: u64 = if (b.at < b.data.len) b.data[b.at] else 0;
             b.at += 1;
-            b.value = b.value << 8 | byte;
+            b.value = (b.value << 8) | byte;
             b.more += 8;
         }
-        const split = 1 + ((b.range - 1) * chance >> 8);
+        const split = 1 + (((b.range - 1) * chance) >> 8);
         const high = @as(u64, split) << @intCast(b.more);
         const one = b.value >= high;
         if (one) {
@@ -59,7 +59,7 @@ const Bool = struct {
     }
     fn number(b: *Bool, bits: usize) i32 {
         var x: i32 = 0;
-        for (0..bits) |_| x = x << 1 | b.read(128);
+        for (0..bits) |_| x = (x << 1) | b.read(128);
         return x;
     }
     /// Its size, then its sign.
@@ -163,7 +163,7 @@ const Frame = struct {
             else => &tables.CAT6,
         };
         var x: i32 = 0;
-        for (own) |chance| x = x << 1 | b.read(chance);
+        for (own) |chance| x = (x << 1) | b.read(chance);
         return x + 3 + (@as(i32, 8) << @intCast(kind));
     }
 };
@@ -194,7 +194,7 @@ fn spread(in: *const [16]i32, out: *[25][16]i32) void {
         const b = x[1] + x[2];
         const c = x[1] - x[2];
         const d = x[0] - x[3];
-        for ([_]i32{ a + b, c + d, a - b, d - c }, 0..) |v, k| out[i * 4 + k][0] = short(v + 3 >> 3);
+        for ([_]i32{ a + b, c + d, a - b, d - c }, 0..) |v, k| out[i * 4 + k][0] = short((v + 3) >> 3);
     }
 }
 /// Four numbers through the inverse cosine transform (14.4).
@@ -203,8 +203,8 @@ inline fn wave(x: [4]i32) [4]i32 {
     const sin = 35468;
     const a = x[0] + x[2];
     const b = x[0] - x[2];
-    const c = (x[1] * sin >> 16) - (x[3] + (x[3] * cos >> 16));
-    const d = x[1] + (x[1] * cos >> 16) + (x[3] * sin >> 16);
+    const c = ((x[1] * sin) >> 16) - (x[3] + ((x[3] * cos) >> 16));
+    const d = x[1] + ((x[1] * cos) >> 16) + ((x[3] * sin) >> 16);
     return .{ a + d, b + c, b - c, a - d };
 }
 /// Adds what the coefficients make to a block of 4 by 4 pixels.
@@ -215,7 +215,7 @@ fn addBlock(p: *const Plane, start: usize, in: *const [16]i32) void {
     };
     for (0..4) |y| {
         const row = p.px[start + y * p.line ..][0..4];
-        for (row, wave(t[y * 4 ..][0..4].*)) |*o, v| o.* = pixel(o.* + (v + 4 >> 3));
+        for (row, wave(t[y * 4 ..][0..4].*)) |*o, v| o.* = pixel(o.* + ((v + 4) >> 3));
     }
 }
 
@@ -347,9 +347,9 @@ const Edge = struct {
         }
         if (e.kind == .outer and !rough) {
             const w = cut(cut(p1 - q1) + 3 * (q0 - p0));
-            const a = 27 * w + 63 >> 7;
-            const b = 18 * w + 63 >> 7;
-            const c = 9 * w + 63 >> 7;
+            const a = (27 * w + 63) >> 7;
+            const b = (18 * w + 63) >> 7;
+            const c = (9 * w + 63) >> 7;
             put(&px[at], q0 - a);
             put(&px[at - s], p0 + a);
             put(&px[at + s], q1 - b);
@@ -363,7 +363,7 @@ const Edge = struct {
         put(&px[at], q0 - a);
         put(&px[at - s], p0 + (cut(w + 3) >> 3));
         if (rough) return;
-        const half = a + 1 >> 1;
+        const half = (a + 1) >> 1;
         put(&px[at + s], q1 - half);
         put(&px[at - 2 * s], p1 + half);
     }
@@ -414,7 +414,7 @@ pub fn decode(data: []const u8, room: *Room, out: []u8) Error!void {
     @memset(full_above, @as([9]u8, @splat(0)));
 
     // The frame's header (9.2 to 9.11, 19.2).
-    const first: usize = (@as(u32, data[0]) | @as(u32, data[1]) << 8 | @as(u32, data[2]) << 16) >> 5;
+    const first: usize = (@as(u32, data[0]) | (@as(u32, data[1]) << 8) | (@as(u32, data[2]) << 16)) >> 5;
     const rest = data[10..];
     if (first > rest.len) return error.Truncated;
     var b: Bool = .{ .data = rest[0..first] };
@@ -531,7 +531,7 @@ pub fn decode(data: []const u8, room: *Room, out: []u8) Error!void {
                 const from: usize = @intFromBool(!in_parts);
                 for (0..24) |i| {
                     // Its places in the lists of neighbours.
-                    const up, const left = if (i < 16) .{ i % 4, i / 4 } else .{ 4 + (i - 16) / 4 * 2 + i % 2, 4 + (i - 16) / 4 * 2 + i % 4 / 2 };
+                    const up, const left = if (i < 16) .{ i % 4, i / 4 } else .{ 4 + (i - 16) / 4 * 2 + i % 2, 4 + (i - 16) / 4 * 2 + (i % 4) / 2 };
                     const start: usize = if (i < 16) from else 0;
                     const end = f.block(s, if (i >= 16) 2 else if (in_parts) 3 else 0, full_up[up] + full_left[left], start, &steps[if (i < 16) 0 else 2], &c[i]);
                     full_up[up] = @intFromBool(end > start);
@@ -553,18 +553,18 @@ pub fn decode(data: []const u8, room: *Room, out: []u8) Error!void {
                 var corner: [4]u8 = @splat(127);
                 if (my > 0) corner = if (mx + 1 < across) f.y.px[above + 16 ..][0..4].* else @splat(f.y.px[above + 15]);
                 for (modes, 0..) |m, i| {
-                    const start = f.y.at(x + i % 4 * 4, y + i / 4 * 4);
+                    const start = f.y.at(x + (i % 4) * 4, y + i / 4 * 4);
                     const more: [4]u8 = if (i % 4 == 3) corner else f.y.px[start - line + 4 ..][0..4].*;
                     small(&f.y, start, m, &more);
                     if (full[i]) addBlock(&f.y, start, &c[i]);
                 }
             } else {
                 square(&f.y, x, y, 16, mode);
-                for (0..16) |i| if (full[i]) addBlock(&f.y, f.y.at(x + i % 4 * 4, y + i / 4 * 4), &c[i]);
+                for (0..16) |i| if (full[i]) addBlock(&f.y, f.y.at(x + (i % 4) * 4, y + i / 4 * 4), &c[i]);
             }
             for ([_]*const Plane{ &f.u, &f.v }, 0..) |p, k| {
                 square(p, x / 2, y / 2, 8, color_mode);
-                for (0..4) |i| if (full[16 + k * 4 + i]) addBlock(p, p.at(x / 2 + i % 2 * 4, y / 2 + i / 2 * 4), &c[16 + k * 4 + i]);
+                for (0..4) |i| if (full[16 + k * 4 + i]) addBlock(p, p.at(x / 2 + (i % 2) * 4, y / 2 + i / 2 * 4), &c[16 + k * 4 + i]);
             }
 
             // How strongly its edges are smoothed (9.3, 9.6).
@@ -602,11 +602,11 @@ fn colors(f: *const Frame, width: usize, height: usize, out: []u8) void {
             const b = if (x % 2 == 1) @min(a + 1, wide - 1) else a -| 1;
             const blue = weigh(&u, a, b);
             const red = weigh(&v, a, b);
-            const s = @as(i32, l) * 19077 >> 8;
+            const s = (@as(i32, l) * 19077) >> 8;
             to[x * 4 ..][0..4].* = .{
-                pixel(s + (red * 26149 >> 8) - 14234 >> 6),
-                pixel(s - (blue * 6419 >> 8) - (red * 13320 >> 8) + 8708 >> 6),
-                pixel(s + (blue * 33050 >> 8) - 17685 >> 6),
+                pixel((s + ((red * 26149) >> 8) - 14234) >> 6),
+                pixel((s - ((blue * 6419) >> 8) - ((red * 13320) >> 8) + 8708) >> 6),
+                pixel((s + ((blue * 33050) >> 8) - 17685) >> 6),
                 255,
             };
         }

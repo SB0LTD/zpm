@@ -69,7 +69,7 @@ pub fn decode(b: []const u8, i: *usize) u32 {
     var cp: u32 = c & (@as(u32, 0x3F) >> @intCast(n));
     for (0..n) |k| {
         if (i.* + k >= b.len or b[i.* + k] & 0xC0 != 0x80) return 0xFFFD;
-        cp = cp << 6 | (b[i.* + k] & 0x3F);
+        cp = (cp << 6) | (b[i.* + k] & 0x3F);
     }
     if (cp > 0x10FFFF or cp < @as(u32, switch (n) {
         1 => 0x80,
@@ -85,19 +85,19 @@ pub fn encode(cp: u32, out: []u8) usize {
         return 1;
     }
     if (cp < 0x800) {
-        out[0] = @intCast(0xC0 | cp >> 6);
+        out[0] = @intCast(0xC0 | (cp >> 6));
         out[1] = @intCast(0x80 | (cp & 63));
         return 2;
     }
     if (cp < 0x10000) {
-        out[0] = @intCast(0xE0 | cp >> 12);
-        out[1] = @intCast(0x80 | (cp >> 6 & 63));
+        out[0] = @intCast(0xE0 | (cp >> 12));
+        out[1] = @intCast(0x80 | ((cp >> 6) & 63));
         out[2] = @intCast(0x80 | (cp & 63));
         return 3;
     }
-    out[0] = @intCast(0xF0 | cp >> 18);
-    out[1] = @intCast(0x80 | (cp >> 12 & 63));
-    out[2] = @intCast(0x80 | (cp >> 6 & 63));
+    out[0] = @intCast(0xF0 | (cp >> 18));
+    out[1] = @intCast(0x80 | ((cp >> 12) & 63));
+    out[2] = @intCast(0x80 | ((cp >> 6) & 63));
     out[3] = @intCast(0x80 | (cp & 63));
     return 4;
 }

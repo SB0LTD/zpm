@@ -348,7 +348,7 @@ pub const Writer = struct {
             bits.pos = 0;
         }
         var e: [4]u8 = undefined;
-        std.mem.writeInt(u32, &e, s[1] << 16 | s[0], .big);
+        std.mem.writeInt(u32, &e, (s[1] << 16) | s[0], .big);
         try w.add(&e);
     }
     pub fn end(w: *Writer) Oom![]const u8 {
@@ -507,5 +507,5 @@ test "a picture comes out of the PDF as it went in" {
         s1 = (s1 + c) % 65521;
         s2 = (s2 + s1) % 65521;
     }
-    try std.testing.expectEqual(s2 << 16 | s1, std.mem.readInt(u32, s[s.len - 4 ..][0..4], .big));
+    try std.testing.expectEqual((s2 << 16) | s1, std.mem.readInt(u32, s[s.len - 4 ..][0..4], .big));
 }

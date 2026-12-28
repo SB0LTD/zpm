@@ -4,7 +4,7 @@
 const std = @import("std");
 
 pub inline fn mix(key: u64, at: u64) u64 {
-    var x = key ^ (at +% 0x9e3779b97f4a7c15) *% 0xff51afd7ed558ccd;
+    var x = key ^ ((at +% 0x9e3779b97f4a7c15) *% 0xff51afd7ed558ccd);
     x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
     x = (x ^ (x >> 27)) *% 0x94d049bb133111eb;
     return x ^ (x >> 31);
@@ -23,7 +23,7 @@ pub inline fn unit(key: u64, at: u64) f64 {
 pub fn shuffle(comptime T: type, key: u64, list: []T) void {
     var i = list.len;
     while (i > 1) : (i -= 1) {
-        const j: usize = @intCast(@as(u128, mix(key, i)) * i >> 64);
+        const j: usize = @intCast((@as(u128, mix(key, i)) * i) >> 64);
         std.mem.swap(T, &list[i - 1], &list[j]);
     }
 }

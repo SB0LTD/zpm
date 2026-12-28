@@ -184,7 +184,7 @@ pub const Server = struct {
             s.window = true;
         }
         s.say("fwd: hello from the guest (GPU {x}:{x})", .{ s.gpu.ids.vendor, s.gpu.ids.device });
-        return .{ .a = @as(u64, s.gpu.ids.vendor) << 16 | s.gpu.ids.device, .b = fwd.WINDOW_START, .c = fwd.WINDOW_END };
+        return .{ .a = (@as(u64, s.gpu.ids.vendor) << 16) | s.gpu.ids.device, .b = fwd.WINDOW_START, .c = fwd.WINDOW_END };
     }
 
     /// The guest's pages [gpa, gpa + bytes) mapped at `va`.

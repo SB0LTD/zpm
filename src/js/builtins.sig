@@ -195,7 +195,7 @@ fn isFrozen(vm: *Vm, _: Value, args: []const Value) Error!Value {
         const names = try object.keys(vm, o, .{ .symbols = true });
         for (0..names.d.array.used) |i| {
             const own = try object.getOwn(vm, o, try strings.keyOf(vm, object.itemsOf(names)[i])) orelse continue;
-            if (own.flags.configurable or kind == 0 and !own.flags.accessor and own.flags.writable) return Value.no;
+            if (own.flags.configurable or ((kind == 0 and !own.flags.accessor) and own.flags.writable)) return Value.no;
         }
         return Value.yes;
     }
@@ -205,8 +205,8 @@ fn isFrozen(vm: *Vm, _: Value, args: []const Value) Error!Value {
     }
     if (o.flags.lazy) try object.settle(vm, o);
     if (o.props) |ps| for (ps[0..o.n]) |p| {
-        if (p.key.isHole() or p.key.isSymbol() and p.key.asSym().how == 1) continue;
-        if (p.flags.configurable or kind == 0 and p.flags.writable and !p.flags.accessor) return Value.no;
+        if (p.key.isHole() or (p.key.isSymbol() and p.key.asSym().how == 1)) continue;
+        if (p.flags.configurable or ((kind == 0 and p.flags.writable) and !p.flags.accessor)) return Value.no;
     };
     return Value.yes;
 }
@@ -662,11 +662,11 @@ fn newNumber(vm: *Vm, _: Value, args: []const Value) Error!Value {
 }
 fn isInteger(_: *Vm, _: Value, args: []const Value) Error!Value {
     const v = arg(args, 0);
-    return Value.boolean(v.isInt() or v.isNumber() and v.asNum() == @trunc(v.asNum()) and !std.math.isInf(v.asNum()));
+    return Value.boolean(v.isInt() or ((v.isNumber() and v.asNum() == @trunc(v.asNum())) and !std.math.isInf(v.asNum())));
 }
 fn isSafe(_: *Vm, _: Value, args: []const Value) Error!Value {
     const v = arg(args, 0);
-    return Value.boolean(v.isInt() or v.isNumber() and v.asNum() == @trunc(v.asNum()) and @abs(v.asNum()) <= 9007199254740991);
+    return Value.boolean(v.isInt() or ((v.isNumber() and v.asNum() == @trunc(v.asNum())) and @abs(v.asNum()) <= 9007199254740991));
 }
 fn isFinite(_: *Vm, _: Value, args: []const Value) Error!Value {
     const v = arg(args, 0);
@@ -757,7 +757,7 @@ fn numberToString(vm: *Vm, this: Value, args: []const Value) Error!Value {
             out[e] = digits[@intFromFloat(d)];
             e += 1;
             frac -= d;
-            if (frac > 0.5 or frac == 0.5 and @mod(d, 2) == 1) {
+            if (frac > 0.5 or (frac == 0.5 and @mod(d, 2) == 1)) {
                 if (frac + delta > 1) {
                     // Round up, with the carry.
                     while (true) {
@@ -785,8 +785,8 @@ fn numberToString(vm: *Vm, this: Value, args: []const Value) Error!Value {
 /// Every decimal digit of a number above 0: 0.d1d2… × 10^exp.
 fn exact(x: f64, out: *[800]u8) struct { n: usize, exp: i32 } {
     const bits: u64 = @bitCast(x);
-    const be: i32 = @intCast(bits >> 52 & 0x7FF);
-    const m = bits & 0xF_FFFF_FFFF_FFFF | if (be > 0) @as(u64, 1) << 52 else 0;
+    const be: i32 = @intCast((bits >> 52) & 0x7FF);
+    const m = (bits & 0xF_FFFF_FFFF_FFFF) | if (be > 0) @as(u64, 1) << 52 else 0;
     var e: i32 = @as(i32, @max(be, 1)) - 1075;
     var w: [90]u32 = @splat(0);
     w[0] = @truncate(m);
@@ -813,7 +813,7 @@ fn exact(x: f64, out: *[800]u8) struct { n: usize, exp: i32 } {
         var i = len;
         while (i > 0) {
             i -= 1;
-            const y = rem << 32 | w[i];
+            const y = (rem << 32) | w[i];
             w[i] = @intCast(y / 1_000_000_000);
             rem = y % 1_000_000_000;
         }

@@ -62,7 +62,7 @@ const App = struct {
         const a: *App = @ptrCast(@alignCast(raw));
         while (!a.broken) {
             if (a.n == a.line.len) a.n = 0;
-            const got = a.host.tryRead(a.line[a.n..]) catch 0 orelse break;
+            const got = (a.host.tryRead(a.line[a.n..]) catch 0) orelse break;
             if (got == 0) {
                 a.lost();
                 break;

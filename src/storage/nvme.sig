@@ -43,7 +43,7 @@ const CC_EN: u32 = 1;
 const CC_SHN: u32 = 3 << 14;
 const CC_SHN_NORMAL: u32 = 1 << 14;
 /// 4 KiB pages, the NVM command set, 64-byte commands, 16-byte completions.
-const CC_SIZES: u32 = 6 << 16 | 4 << 20;
+const CC_SIZES: u32 = (6 << 16) | (4 << 20);
 const CSTS_RDY: u32 = 1;
 const CSTS_CFS: u32 = 2;
 const CSTS_SHST: u32 = 3 << 2;
@@ -308,8 +308,8 @@ pub fn Controller(comptime Io: type) type {
             self.version = self.io.read32(reg.VS);
             self.ready_us = @as(u64, @max(lo >> 24, 1)) * 500_000;
             self.stride = @as(u32, 4) << @intCast(hi & 0xf);
-            if (hi >> 5 & 1 == 0) return self.unsupported("no NVM command set");
-            if (hi >> 16 & 0xf != 0) return self.unsupported("no 4 KiB pages");
+            if ((hi >> 5) & 1 == 0) return self.unsupported("no NVM command set");
+            if ((hi >> 16) & 0xf != 0) return self.unsupported("no 4 KiB pages");
             if (reg.DOORBELLS + 4 * @as(u64, self.stride) > self.window) return self.unsupported("doorbells outside its registers");
             try self.disable();
 
@@ -318,7 +318,7 @@ pub fn Controller(comptime Io: type) type {
             self.io_queue = .{ .sq = self.mem.at(Memory.io_sq), .cq = self.mem.at(Memory.io_cq), .id = 1, .depth = depth };
             // (old completions would look like new ones)
             @memset(@as([*]u8, @ptrFromInt(self.mem.base))[0 .. 4 * 4096], 0);
-            self.io.write32(reg.AQA, (DEPTH - 1) << 16 | (DEPTH - 1));
+            self.io.write32(reg.AQA, ((DEPTH - 1) << 16) | (DEPTH - 1));
             self.write64(reg.ASQ, self.admin_queue.sq +% self.mem.bus);
             self.write64(reg.ACQ, self.admin_queue.cq +% self.mem.bus);
             self.io.barrier();
@@ -347,7 +347,7 @@ pub fn Controller(comptime Io: type) type {
             self.last_opcode = c.opcode;
             const entry: *volatile [16]u32 = @ptrFromInt(q.sq + @as(u64, q.tail) * 64);
             const words = [16]u32{
-                c.opcode | @as(u32, id) << 16, c.space,                 0,                 0,
+                c.opcode | (@as(u32, id) << 16), c.space,                 0,                 0,
                 0,                             0,                       @truncate(c.prp1), @truncate(c.prp1 >> 32),
                 @truncate(c.prp2),             @truncate(c.prp2 >> 32), c.dw10,            c.dw11,
                 c.dw12,                        0,                       0,                 0,
@@ -362,7 +362,7 @@ pub fn Controller(comptime Io: type) type {
             while (true) {
                 const done: *const volatile [4]u32 = @ptrFromInt(q.cq + @as(u64, q.head) * 16);
                 const last = done[3];
-                if (last >> 16 & 1 == q.phase) {
+                if ((last >> 16) & 1 == q.phase) {
                     self.io.barrier();
                     const result = done[0];
                     q.head += 1;
@@ -440,9 +440,9 @@ pub fn Controller(comptime Io: type) type {
             try self.identifyController();
             // One queue pair (0 means one).
             _ = self.run(&self.admin_queue, .{ .opcode = admin.set_features, .dw10 = 0x07, .dw11 = 0 }, ADMIN_US) catch |e| if (e != error.Refused) return e;
-            const size = @as(u32, self.io_queue.depth - 1) << 16 | 1;
+            const size = (@as(u32, self.io_queue.depth - 1) << 16) | 1;
             _ = try self.run(&self.admin_queue, .{ .opcode = admin.create_cq, .prp1 = self.io_queue.cq +% self.mem.bus, .dw10 = size, .dw11 = 1 }, ADMIN_US);
-            _ = try self.run(&self.admin_queue, .{ .opcode = admin.create_sq, .prp1 = self.io_queue.sq +% self.mem.bus, .dw10 = size, .dw11 = 1 << 16 | 1 }, ADMIN_US);
+            _ = try self.run(&self.admin_queue, .{ .opcode = admin.create_sq, .prp1 = self.io_queue.sq +% self.mem.bus, .dw10 = size, .dw11 = (1 << 16) | 1 }, ADMIN_US);
             try self.identifySpaces();
         }
 
@@ -678,7 +678,7 @@ pub fn Controller(comptime Io: type) type {
             self.state = .down;
             const cc = self.io.read32(reg.CC);
             if (cc == 0xffff_ffff) return false;
-            self.io.write32(reg.CC, cc & ~CC_SHN | CC_SHN_NORMAL);
+            self.io.write32(reg.CC, (cc & ~CC_SHN) | CC_SHN_NORMAL);
             // (RTD3E is a typical time; drives that give none get as long as
             // Linux allows)
             self.waitStatus(CSTS_SHST, CSTS_SHST_DONE, std.math.clamp(2 * self.shutdown_us, 5_000_000, 30_000_000)) catch return false;
@@ -696,7 +696,7 @@ fn readSpace(d: *const [4096]u8) error{ Absent, Metadata, BlockSize }!Shape {
     if (blocks == 0) return error.Absent;
     // (bits 6:5 extend the index since 2.0 when there are more than 16)
     var index: usize = d[26] & 0xf;
-    if (d[25] > 15) index |= @as(usize, d[26] >> 5 & 3) << 4;
+    if (d[25] > 15) index |= @as(usize, (d[26] >> 5) & 3) << 4;
     const format = std.mem.readInt(u32, d[128 + index * 4 ..][0..4], .little);
     if (format & 0xffff != 0) return error.Metadata;
     const shift: u8 = @truncate(format >> 16);

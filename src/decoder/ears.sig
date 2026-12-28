@@ -40,7 +40,7 @@ pub fn isSound(token: u32) bool {
 /// then compared in what was heard too, also with those on the disk.
 pub fn tokenOf(hash: u64, row: usize) u32 {
     const at: u64 = row;
-    return 1 << 31 | @as(u32, @truncate(std.hash.Wyhash.hash(hash, std.mem.asBytes(&at))));
+    return (1 << 31) | @as(u32, @truncate(std.hash.Wyhash.hash(hash, std.mem.asBytes(&at))));
 }
 /// Voxtral's own form, for files whose template knows nothing of recordings.
 pub const template =
@@ -160,9 +160,9 @@ pub const Ears = struct {
         const heads = m.number("clip.audio.attention.head_count") orelse 0;
         const bands = m.number("clip.audio.num_mel_bins") orelse 0;
         const eps = if (m.key("clip.audio.attention.layer_norm_epsilon")) |k| k.float() orelse 0 else 1e-5;
-        if (heads == 0 or heads > 20 or wide != heads * 64 or layers == 0 or layers > 32 or bands != 80 and bands != 128 or
-            m.number("clip.audio.feed_forward_length") orelse 0 != 4 * wide or
-            m.number("clip.audio.projector.stack_factor") orelse together != together or @abs(eps - 1e-5) > 1e-8) return m.no("it is of a size that is not known here", .{});
+        if (heads == 0 or heads > 20 or wide != heads * 64 or layers == 0 or layers > 32 or (bands != 80 and bands != 128) or
+            (m.number("clip.audio.feed_forward_length") orelse 0) != 4 * wide or
+            (m.number("clip.audio.projector.stack_factor") orelse together) != together or @abs(eps - 1e-5) > 1e-8) return m.no("it is of a size that is not known here", .{});
         const middle: usize = @intCast((m.tensor("mm.a.mlp.1.weight") orelse return m.no("mm.a.mlp.1.weight is not in the file", .{})).info.dims[1]);
         if (middle == 0 or middle % 8 != 0 or middle > lines.most_in) return error.Damaged;
         const gives: usize = @intCast((m.tensor("mm.a.mlp.2.weight") orelse return m.no("mm.a.mlp.2.weight is not in the file", .{})).info.dims[1]);

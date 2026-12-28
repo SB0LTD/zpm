@@ -205,7 +205,7 @@ pub const Parser = struct {
         const vm = p.d.vm;
         p.i += 1;
         const name = p.tagName();
-        const foreign_ = p.n > 0 and p.cur().ns != .html or std.mem.eql(u8, name, "svg");
+        const foreign_ = (p.n > 0 and p.cur().ns != .html) or std.mem.eql(u8, name, "svg");
         var n: usize = 0;
         var closes = false;
         while (true) {
@@ -224,7 +224,7 @@ pub const Parser = struct {
             while (p.i < s.len and !dom.isBlank(s[p.i]) and s[p.i] != '=' and s[p.i] != '>' and s[p.i] != '/') p.i += 1;
             var b: [128]u8 = undefined;
             const at_ = s[from..@min(p.i, from + 128)];
-            const an = if (foreign_) at_ else std.ascii.lowerString(&b, at_);
+            const an = if (foreign_) at_ else loweredInto(&b, at_);
             while (p.i < s.len and dom.isBlank(s[p.i])) p.i += 1;
             var v = vm.empty;
             if (p.i < s.len and s[p.i] == '=') {
@@ -1435,4 +1435,9 @@ fn named(name: []const u8) ?u32 {
     }
     for (more) |m| if (std.mem.eql(u8, m[0], name)) return m[1];
     return null;
+}
+
+fn loweredInto(to: []u8, text: []const u8) []u8 {
+    for (to[0..text.len], text) |*c, x| c.* = std.ascii.toLower(x);
+    return to[0..text.len];
 }

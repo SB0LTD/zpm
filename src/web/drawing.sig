@@ -631,7 +631,7 @@ const Walk = struct {
             c: []*Node,
             fn of(z: @This(), name: []const u8, r: f32, d: f32) f32 {
                 const x = get(z.c, name) orelse return d * r;
-                return numOf(x, name, r, 16) orelse d * r;
+                return numOf(x, name, r, 16) orelse (d * r);
             }
         }{ .c = c };
         var t = m;

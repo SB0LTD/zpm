@@ -304,7 +304,7 @@ fn walk(item: *const Model.Item, pulls: []const f32, says: *const Says, states: 
         const share = (sums[0] - sums[1]) / (2 * step * length);
         print("  a walk of {d} along the {s}'s gradient: {d:.4} of the change it says\n", .{ step, if (states == null) "processor" else "card", share });
         const near = @abs(share - 1) < 0.05;
-        good = good or near and before;
+        good = good or (near and before);
         before = near;
     }
     for (m.params, own) |*p, w| @memcpy(p.w, w);
@@ -401,7 +401,7 @@ fn real(path: []const u8, tokens: usize, bits: Bits, away: ?usize) !bool {
         const now: card.Gauge.Now = if (gauge) |*g| g.read() else .{};
         print("  {d}: {d} ms, {d} of them only there; gradient {e:.6}; {d} C, {d:.0} W\n", .{ i, both, there, @sqrt(square), now.celsius orelse 0, now.watts orelse 0 });
         if (i == 0) first = square;
-        if (e.fine and square != first or !std.math.isFinite(square) or square == 0) {
+        if ((e.fine and square != first) or !std.math.isFinite(square) or square == 0) {
             print("the same step gave other numbers, or none\n", .{});
             good = false;
         }

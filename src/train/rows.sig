@@ -241,7 +241,7 @@ pub const Rows = struct {
                     to.* = own;
                 }
             }
-            for (r.tokens[0..size], 0..) |t, i| any = any or i > 0 and t & learned != 0;
+            for (r.tokens[0..size], 0..) |t, i| any = any or (i > 0 and t & learned != 0);
             if (!any) {
                 r.skipped += 1;
                 continue;
@@ -443,7 +443,7 @@ pub const Rows = struct {
     }
     fn isPicture(part: Json) bool {
         const kind = part.get("type");
-        return kind.is("image") or kind.is("image_url") or !kind.there() and part.get("image").there();
+        return kind.is("image") or kind.is("image_url") or (!kind.there() and part.get("image").there());
     }
     fn sourceOf(part: Json) Json {
         return for ([_][]const u8{ "image", "image_url", "url", "path" }) |name| {
@@ -545,7 +545,7 @@ pub const Rows = struct {
                 continue;
             }
             to -= 1;
-            const beside = behind or from > 0 and r.tokens[from - 1] & ~learned == pad;
+            const beside = behind or (from > 0 and r.tokens[from - 1] & ~learned == pad);
             r.tokens[to] = if (beside) t & ~learned else t;
             behind = false;
         }

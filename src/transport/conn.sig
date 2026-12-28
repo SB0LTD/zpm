@@ -309,7 +309,7 @@ pub fn negotiateVersion(local_vi: []const u8, peer_vi: []const u8) ?u32 {
 
 /// Read a big-endian u32 from a byte slice (must be >= 4 bytes).
 fn readU32BE(b: []const u8) u32 {
-    return @as(u32, b[0]) << 24 | @as(u32, b[1]) << 16 | @as(u32, b[2]) << 8 | b[3];
+    return (@as(u32, b[0]) << 24) | (@as(u32, b[1]) << 16) | (@as(u32, b[2]) << 8) | b[3];
 }
 
 /// Write a big-endian u32 into a byte slice (must be >= 4 bytes).
@@ -1216,7 +1216,7 @@ pub const Connection = struct {
                                 var hdr: [4]u8 = undefined;
                                 _ = cs.read(&hdr);
                                 const single_msg_len: u16 = @intCast(@min(
-                                    (@as(u32, hdr[1]) << 16 | @as(u32, hdr[2]) << 8 | @as(u32, hdr[3])) + 4,
+                                    ((@as(u32, hdr[1]) << 16) | (@as(u32, hdr[2]) << 8) | @as(u32, hdr[3])) + 4,
                                     crypto_stream.buf_size,
                                 ));
                                 // Feed the whole reassembled flight for the client,

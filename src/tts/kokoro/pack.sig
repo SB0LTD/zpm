@@ -166,7 +166,7 @@ pub const Builder = struct {
                 if (@abs(steps) > 511) return error.BadSource;
                 if (steps != 0) {
                     const signed: i10 = @intFromFloat(steps);
-                    const both = @as(u16, @as(u10, @bitCast(signed))) << 6 | class;
+                    const both = (@as(u16, @as(u10, @bitCast(signed))) << 6) | class;
                     try self.put(@truncate(both));
                     try self.put(@intCast(both >> 8));
                 }

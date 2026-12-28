@@ -287,7 +287,7 @@ pub const File = struct {
                 const key = try number(v[2].text);
                 if (!self.has[key]) return error.NotTorch;
                 const part = self.parts[key];
-                if (v[4].int < 0 or part.len != std.math.mul(u64, @intCast(v[4].int), width(v[1].kind)) catch return error.NotTorch) return error.NotTorch;
+                if (v[4].int < 0 or part.len != (std.math.mul(u64, @intCast(v[4].int), width(v[1].kind)) catch return error.NotTorch)) return error.NotTorch;
                 try self.push(.{ .storage = .{ .kind = v[1].kind, .bytes = part } });
             },
             'R' => {

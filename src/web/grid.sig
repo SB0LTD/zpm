@@ -110,7 +110,7 @@ const Seats = struct {
     fn free(o: *const Seats, x: i32, y: i32, w: i32, h: i32) bool {
         for (@intCast(y)..@intCast(y + h)) |r| for (@intCast(x)..@intCast(x + w)) |c| {
             const i = r * o.cols + c;
-            if (r < o.rows and c < o.cols and o.bits[i >> 6] >> @intCast(i & 63) & 1 != 0) return false;
+            if (r < o.rows and c < o.cols and (o.bits[i >> 6] >> @intCast(i & 63)) & 1 != 0) return false;
         };
         return true;
     }
@@ -481,12 +481,12 @@ fn leastWide(l: *Layout, g: *const Grid, it: Item, content: f32) Oom!f32 {
     var auto = false;
     var shares = false;
     for (g.cols[@intCast(it.at[0])..][0..@intCast(it.n[0])]) |t| {
-        auto = auto or t.how.min == .len and t.how.min.len.kind == .auto;
+        auto = auto or (t.how.min == .len and t.how.min.len.kind == .auto);
         shares = shares or t.how.max == .fr;
     }
     if (!auto) return content;
     const none = x.edges(0) + @max(0, x.m[1]) + @max(0, x.m[3]);
-    if (s.min_w.kind == .auto) return if (s.clips() or shares and it.n[0] > 1) @min(content, none) else content;
+    if (s.min_w.kind == .auto) return if (s.clips() or (shares and it.n[0] > 1)) @min(content, none) else content;
     if (s.min_w.kind == .fit) return content;
     if (s.min_w.hasPct()) return none;
     return @max(x.edges(0), try l.given(x, s.min_w, null, 0) orelse 0) + x.m[1] + x.m[3];

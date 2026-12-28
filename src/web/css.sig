@@ -60,7 +60,7 @@ pub const Selector = struct { parts: u32, n: u32, spec: u32, el: PseudoEl = .non
 /// Which names stand above an element: a place for each, some shared.
 pub const Names = [4]u64;
 fn placeOf(s: *const String) u8 {
-    return @truncate((@intFromPtr(s) >> 4) *% 0x9E37_79B1 >> 16);
+    return @truncate(((@intFromPtr(s) >> 4) *% 0x9E37_79B1) >> 16);
 }
 /// Rules inside rules, selectors inside selectors and brackets inside
 /// brackets go this deep; what lies deeper is not valid.
@@ -356,7 +356,7 @@ pub const Css = struct {
         return false;
     }
     fn slot(s: *const String) usize {
-        return (@intFromPtr(s) >> 4) *% 0x9E37_79B1 >> 8 & 1023;
+        return (((@intFromPtr(s) >> 4) *% 0x9E37_79B1) >> 8) & 1023;
     }
 
     fn rule(c: *Css, head: []const u8, inner: []const u8, ctx: Ctx) Error!void {
@@ -624,7 +624,7 @@ pub const Css = struct {
                         if (i < s.len and s[i] == '|') return null;
                         const known = dom.tagOf(w) != .other;
                         var lb: [200]u8 = undefined;
-                        if (!known) w = std.ascii.lowerString(&lb, w);
+                        if (!known) w = loweredInto(&lb, w);
                         list[k] = .{ .op = .tag, .name = try c.atom(w) };
                         k += 1;
                         spec +|= 1;
@@ -652,7 +652,7 @@ pub const Css = struct {
         for ([_]bool{ false, true }) |tags| for (1..n) |j| {
             if (parts[j].comb != .child and parts[j].comb != .inside) continue;
             for (c.simples.items[parts[j - 1].from..][0..parts[j - 1].n]) |q| {
-                if (r.n_up == r.up.len or q.op != .tag and q.op != .class and q.op != .id or (q.op == .tag) != tags) continue;
+                if (r.n_up == r.up.len or ((q.op != .tag and q.op != .class) and q.op != .id) or (q.op == .tag) != tags) continue;
                 r.up[r.n_up] = placeOf(q.name.?);
                 r.n_up += 1;
             }
@@ -671,7 +671,7 @@ pub const Css = struct {
         if (i == 0) return null;
         var lb: [128]u8 = undefined;
         if (i > lb.len) return null;
-        var r = Simple{ .op = .attr, .name = try c.atom(std.ascii.lowerString(&lb, s[0..i])) };
+        var r = Simple{ .op = .attr, .name = try c.atom(loweredInto(&lb, s[0..i])) };
         i = skip(s, i);
         if (i >= s.len) return r;
         r.how = s[i];
@@ -782,7 +782,7 @@ pub const Css = struct {
     /// False: a name that the selector wants above is not there.
     pub fn mayFit(s: *const Selector, above: *const Names) bool {
         if (s.far) return true;
-        for (s.up[0..s.n_up]) |k| if (above[k >> 6] >> @as(u6, @truncate(k)) & 1 == 0) return false;
+        for (s.up[0..s.n_up]) |k| if ((above[k >> 6] >> @as(u6, @truncate(k))) & 1 == 0) return false;
         return true;
     }
     /// Why an element does not fit tells which others need not be asked:
@@ -1208,7 +1208,7 @@ fn feature(s: []const u8, m: Media) bool {
     if (is(name, "hover") or is(name, "any-hover")) return is(v, "hover");
     if (is(name, "pointer") or is(name, "any-pointer")) return is(v, "fine");
     if (is(name, "display-mode")) return is(v, "browser");
-    return is(v, "no-preference") or is(v, "none") and !is(name, "scripting");
+    return is(v, "no-preference") or (is(v, "none") and !is(name, "scripting"));
 }
 fn measure(name: []const u8, m: Media) ?f32 {
     if (is(name, "width") or is(name, "device-width") or is(name, "inline-size")) return m.w;
@@ -1465,4 +1465,9 @@ fn ident(s: []const u8, i: *usize, b: []u8) ?[]const u8 {
         } else break;
     }
     return if (n == 0) null else b[0..n];
+}
+
+fn loweredInto(to: []u8, text: []const u8) []u8 {
+    for (to[0..text.len], text) |*c, x| c.* = std.ascii.toLower(x);
+    return to[0..text.len];
 }

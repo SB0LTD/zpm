@@ -191,7 +191,7 @@ const Parser = struct {
             } else if ((kind == '%' or kind == '#') and mark != '+') {
                 // A block alone on its line takes the spaces before it.
                 const bare = std.mem.trimEnd(u8, words, " \t");
-                if (bare.len == 0 and (start == 0 or p.src[start - 1] == '\n') or std.mem.endsWith(u8, bare, "\n")) words = bare;
+                if ((bare.len == 0 and (start == 0 or p.src[start - 1] == '\n')) or std.mem.endsWith(u8, bare, "\n")) words = bare;
             }
             if (words.len > 0) try p.append(&first, &last, try p.node(.{ .kind = .words, .text = words }));
             if (open == p.src.len) {
@@ -541,7 +541,7 @@ const Parser = struct {
             // Neighbours are one text.
             while (true) {
                 p.space();
-                if (p.at == p.src.len or p.src[p.at] != '"' and p.src[p.at] != '\'') return p.node(.{ .kind = .text, .text = s });
+                if (p.at == p.src.len or (p.src[p.at] != '"' and p.src[p.at] != '\'')) return p.node(.{ .kind = .text, .text = s });
                 const more = try p.string();
                 // Both lie in `strings`, or are joined there.
                 const t = p.t;
@@ -1447,7 +1447,7 @@ pub const Room = struct {
             .safe => return v,
             .default, .d => {
                 const also = try r.argument(n.b, 1, "boolean");
-                return if (v == .undefined or also != null and r.truth(also.?) and !r.truth(v)) one orelse .{ .text = .{} } else v;
+                return if (v == .undefined or ((also != null and r.truth(also.?)) and !r.truth(v))) one orelse .{ .text = .{} } else v;
             },
             .string => return .{ .text = try r.textOf(v) },
             .tojson => {

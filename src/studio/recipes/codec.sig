@@ -101,7 +101,7 @@ const testing = std.testing;
 test "codec: snappy literals, copies, overlaps and damage" {
     var out: [21]u8 = undefined;
     // "abcd", a copy of 8 from 4 back, "xyz", a copy of 6 from 3 back
-    const packed_ = [_]u8{21} ++ .{3 << 2} ++ "abcd".* ++ .{ (8 - 4) << 2 | 1, 4 } ++ .{2 << 2} ++ "xyz".* ++ .{ (6 - 1) << 2 | 2, 3, 0 };
+    const packed_ = [_]u8{21} ++ .{3 << 2} ++ "abcd".* ++ .{ ((8 - 4) << 2) | 1, 4 } ++ .{2 << 2} ++ "xyz".* ++ .{ ((6 - 1) << 2) | 2, 3, 0 };
     try snappy(&packed_, &out);
     try testing.expectEqualStrings("abcdabcdabcdxyzxyzxyz", &out);
     try testing.expectError(error.Damaged, snappy(packed_[0 .. packed_.len - 1], &out));

@@ -190,7 +190,7 @@ pub const Client = struct {
         if (Win.UpdateProcThreadAttribute(&room, 0, 0x00020002, @ptrCast(&give), n * @sizeOf(Handle), null, null) == 0) return error.StartFailed;
         // No windows and drawing calls of the kernel, no code made while it
         // runs, no other programs.
-        const policy: u64 = 1 << 28 | 1 << 36 | 1 << 32;
+        const policy: u64 = (1 << 28) | (1 << 36) | (1 << 32);
         if (Win.UpdateProcThreadAttribute(&room, 0, 0x00020007, &policy, 8, null, null) == 0) return error.StartFailed;
         const alone: u32 = 1;
         if (Win.UpdateProcThreadAttribute(&room, 0, 0x0002000E, &alone, 4, null, null) == 0) return error.StartFailed;

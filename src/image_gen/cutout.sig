@@ -297,7 +297,7 @@ const Windows = struct {
         const c = j.in.c;
         const n = per_window;
         const top = part / (j.wide / window) * window;
-        const left = part % (j.wide / window) * window;
+        const left = (part % (j.wide / window)) * window;
         const own = scratch[0 .. n * c];
         for (0..n) |i| {
             const to = own[i * c ..][0..c];

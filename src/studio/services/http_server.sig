@@ -859,7 +859,7 @@ pub fn Server(comptime config: Config) type {
                 while (std.fmt.charToDigit(c, 16)) |d| {
                     digits += 1;
                     if (digits > 15) return error.BadRequest;
-                    size = size << 4 | d;
+                    size = (size << 4) | d;
                     c = try self.bodyByte();
                 } else |_| {}
                 if (digits == 0) return error.BadRequest;
@@ -980,7 +980,7 @@ fn decodePath(raw: []const u8, out: []u8) ?[]const u8 {
             if (raw.len - i < 3) return null;
             const hi = std.fmt.charToDigit(raw[i + 1], 16) catch return null;
             const lo = std.fmt.charToDigit(raw[i + 2], 16) catch return null;
-            c = hi << 4 | lo;
+            c = (hi << 4) | lo;
             i += 2;
         }
         if (c < ' ' or c == 0x7f or c == '\\' or n == out.len) return null;

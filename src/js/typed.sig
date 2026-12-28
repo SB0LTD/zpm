@@ -105,7 +105,7 @@ fn newLike(vm: *Vm, o: *Object, n: usize) Error!*Object {
     if (c.isUndef()) return vm.newBuffer(n);
     if (!c.isObject()) return vm.throw(.TypeError, "The constructor of the buffer is no object", .{});
     const s = try vm.get(c, Value.sym(vm.sym.species));
-    if (s.isNullish() or s.isObject() and s.asObj().class == .native and s.asObj().d.native.f == @as(*const anyopaque, @ptrCast(&newBuffer))) return vm.newBuffer(n);
+    if (s.isNullish() or ((s.isObject() and s.asObj().class == .native) and s.asObj().d.native.f == @as(*const anyopaque, @ptrCast(&newBuffer)))) return vm.newBuffer(n);
     const r = try bufferOf(vm, try vm.construct(s, &.{Value.count(n)}, s));
     if (r.d.buffer.data == null) return gone(vm);
     if (r == o) return vm.throw(.TypeError, "ArrayBuffer subclass returned this from species constructor", .{});
@@ -278,13 +278,13 @@ fn sort(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const n = object.typedLen(o);
     const a = try vm.newArray(n);
     for (0..n) |i| try object.append(vm, a, try object.typedGet(vm, o, @intCast(i)));
-    if (arg(args, 0).isCallable() or n > 0 and object.itemsOf(a)[0].isBig()) try array.sortItems(vm, a, arg(args, 0)) else std.mem.sortUnstable(Value, object.itemsOf(a), {}, struct {
+    if (arg(args, 0).isCallable() or (n > 0 and object.itemsOf(a)[0].isBig())) try array.sortItems(vm, a, arg(args, 0)) else std.mem.sortUnstable(Value, object.itemsOf(a), {}, struct {
         fn less(_: void, x: Value, y: Value) bool {
             const p = x.asNum();
             const q = y.asNum();
             if (p != p) return false;
             if (q != q) return true;
-            return p < q or p == 0 and q == 0 and std.math.signbit(p) and !std.math.signbit(q);
+            return p < q or (((p == 0 and q == 0) and std.math.signbit(p)) and !std.math.signbit(q));
         }
     }.less);
     for (0..n) |i| try object.typedSet(vm, o, @intCast(i), object.itemsOf(a)[i]);
@@ -391,7 +391,7 @@ pub fn install(vm: *Vm) Error!void {
         for ([_][]const u8{ "get", "set" }, 0..) |g, k| {
             const m = std.fmt.bufPrint(&t, "{s}{s}", .{ g, n }) catch unreachable;
             const f = try vm.native(m, viewAccess, if (k == 0) 1 else 2);
-            f.d.native.magic = @intCast(i << 1 | k);
+            f.d.native.magic = @intCast((i << 1) | k);
             try vm.setHidden(vm.proto.view, m, Value.obj(f));
         }
     }

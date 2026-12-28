@@ -195,7 +195,7 @@ pub const Engine = struct {
         try m.open(&e.space, if (is_folder) e.made.bytes else e.maps[0].memory);
         const parts = m.partsWanted();
         const tail = "-00001-of-00001.gguf";
-        if (parts > model.most_parts or parts > 1 and (path.len < tail.len or !std.mem.eql(u8, path[path.len - tail.len ..][0..10], tail[0..10])))
+        if (parts > model.most_parts or (parts > 1 and (path.len < tail.len or !std.mem.eql(u8, path[path.len - tail.len ..][0..10], tail[0..10]))))
             return m.no("this is not the first of the model's {d} files", .{parts});
         for (1..parts) |i| {
             var name: [1024]u8 = undefined;
@@ -389,7 +389,7 @@ pub const Engine = struct {
             }
         };
         if (e.card.m != null and !tied) e.release(m.out.bytes);
-        if (how == .mapped or how == .read and e.made.bytes.len > 0) return;
+        if (how == .mapped or (how == .read and e.made.bytes.len > 0)) return;
         const list = try e.space.take(*[]const u8, 2 + m.layers.len * @typeInfo(model.Layer).@"struct".field_names.len);
         list[0] = &m.words.bytes;
         var n: usize = 1;

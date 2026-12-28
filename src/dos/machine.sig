@@ -499,7 +499,7 @@ pub const Machine = struct {
         const t = m.host.now();
         const bcd = struct {
             fn f(x: u32) u8 {
-                return @intCast(((x / 10) % 10) << 4 | (x % 10));
+                return @intCast((((x / 10) % 10) << 4) | (x % 10));
             }
         }.f;
         const ext_kb: u32 = @min((mem_mod.RAM - mem_mod.MEG) / 1024, 0xFFFF);

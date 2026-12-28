@@ -64,7 +64,7 @@ const Message = struct {
     }
     /// Kinds: 0 number, 1 eight bytes, 2 with a length, 5 four bytes.
     fn tag(m: *Message, field: u8, kind: u8) void {
-        m.put(&.{field << 3 | kind});
+        m.put(&.{(field << 3) | kind});
     }
     fn text(m: *Message, field: u8, x: []const u8) void {
         m.tag(field, 2);
@@ -81,10 +81,10 @@ fn masked(bytes: []const u8) u32 {
     var c: u32 = 0xffffffff;
     for (bytes) |b| {
         c ^= b;
-        for (0..8) |_| c = c >> 1 ^ (0x82f63b78 & (0 -% (c & 1)));
+        for (0..8) |_| c = (c >> 1) ^ (0x82f63b78 & (0 -% (c & 1)));
     }
     c = ~c;
-    return (c >> 15 | c << 17) +% 0xa282ead8;
+    return ((c >> 15) | (c << 17)) +% 0xa282ead8;
 }
 extern "kernel32" fn GetSystemTimeAsFileTime(*[2]u32) callconv(.winapi) void;
 /// Seconds since 1970.
@@ -92,12 +92,12 @@ fn clock() f64 {
     if (builtin.os.tag != .windows) return 0;
     var t: [2]u32 = undefined;
     GetSystemTimeAsFileTime(&t);
-    const all = @as(u64, t[1]) << 32 | t[0];
+    const all = (@as(u64, t[1]) << 32) | t[0];
     return @as(f64, @floatFromInt(all)) / 1e7 - 11644473600;
 }
 
 test "events: check sum" {
     // CRC-32C of "123456789" is e3069283.
     const c: u32 = 0xe3069283;
-    try std.testing.expectEqual((c >> 15 | c << 17) +% 0xa282ead8, masked("123456789"));
+    try std.testing.expectEqual(((c >> 15) | (c << 17)) +% 0xa282ead8, masked("123456789"));
 }

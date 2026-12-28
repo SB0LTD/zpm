@@ -136,7 +136,7 @@ pub fn read(page: []const u8, doc: *Doc) document.Error!void {
         i = @min(end + 1, page.len);
         var buf: [12]u8 = undefined;
         if (name.len == 0 or name.len > buf.len) continue;
-        const tag = std.meta.stringToEnum(Tag, std.ascii.lowerString(&buf, name)) orelse continue;
+        const tag = std.meta.stringToEnum(Tag, loweredInto(&buf, name)) orelse continue;
         const own_close = end > 0 and end <= page.len and page[end - 1] == '/';
         switch (tag) {
             .a, .button => if (closing) {
@@ -232,7 +232,7 @@ fn findClose(page: []const u8, from: usize, name: []const u8) [2]usize {
     while (std.mem.findPos(u8, page, i, "</")) |at| {
         i = at + 2;
         if (page.len - i < name.len or !std.ascii.eqlIgnoreCase(page[i..][0..name.len], name)) continue;
-        return .{ at, (std.mem.findScalarPos(u8, page, i, '>') orelse page.len - 1) + 1 };
+        return .{ at, (std.mem.findScalarPos(u8, page, i, '>') orelse (page.len - 1)) + 1 };
     }
     return .{ page.len, page.len };
 }
@@ -329,4 +329,9 @@ test "html: blocks, entities, hidden parts, faulty markup" {
     try read("<p title=\"never closed>a</p><script>x", &d);
     try testing.expectEqualStrings("a", d.text());
     try testing.expectEqualStrings("windows-1255", namedCharset("<meta http-equiv=x content='text/html; charset=windows-1255'>").?);
+}
+
+fn loweredInto(to: []u8, text: []const u8) []u8 {
+    for (to[0..text.len], text) |*c, x| c.* = std.ascii.toLower(x);
+    return to[0..text.len];
 }

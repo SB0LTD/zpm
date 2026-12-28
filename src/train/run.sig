@@ -334,7 +334,7 @@ pub const Run = struct {
         const a = r.s.want.adapter orelse return 0;
         const e = &r.engine;
         // Some starts of an adapter change the matrices.
-        if (a.kind != .lora and a.kind != .dora or e.plan.away > 0 or e.still_bytes == 0) return 0;
+        if ((a.kind != .lora and a.kind != .dora) or e.plan.away > 0 or e.still_bytes == 0) return 0;
         const w = &r.loaded.weights;
         var h = std.hash.Wyhash.init(r.s.folder.len);
         h.update(r.s.folder);
@@ -487,7 +487,7 @@ pub const Run = struct {
             r.log("info", "The model learns as it will be after an export to {s}", .{s.practise.?.label()});
         }
         if (t.get("drafter").yes(false)) {
-            if (method != .qlora and method != .lora and method != .full or s.form == .pairs or s.form == .decision) return r.refuse("A drafter can be trained after QLoRA, LoRA or Full, on conversations");
+            if ((method != .qlora and method != .lora and method != .full) or s.form == .pairs or s.form == .decision) return r.refuse("A drafter can be trained after QLoRA, LoRA or Full, on conversations");
             if (load.Weights.isGguf(s.folder)) return r.refuse("A drafter is cut out of the original model: choose its folder, not a GGUF file");
             if (t.get("drafter_kind").there() and !t.get("drafter_kind").is("auto")) return r.refuse("This kind of drafter cannot be trained. Leave the choice to the engine: it makes a small model");
             s.draft = .{ .generated = t.get("drafter_data").is("generated"), .rows = @intCast(@max(1, whole(t, "drafter_rows", 2000))), .epochs = number(t, "drafter_epochs", 1), .rate = number(t, "drafter_rate", 0), .ahead = @intCast(std.math.clamp(whole(t, "drafter_tokens", 3), 1, 16)) };
@@ -495,7 +495,7 @@ pub const Run = struct {
         }
         s.want = .{ .adapter = null, .seed = s.seed, .vectors = s.form == .pairs, .states = true };
         if (all.get("dataset").get("pictures").yes(false)) {
-            if (s.form != .chat or method != .qlora and method != .lora) return r.refuse("Rows with pictures can be learned from conversations, with QLoRA or LoRA");
+            if (s.form != .chat or (method != .qlora and method != .lora)) return r.refuse("Rows with pictures can be learned from conversations, with QLoRA or LoRA");
             if (load.Weights.isGguf(s.folder)) return r.refuse("A GGUF file holds no part that sees. Choose the folder of the original model");
             s.pictures = true;
             s.side = @intCast(whole(t, "picture_size", 0));
@@ -662,7 +662,7 @@ pub const Run = struct {
             if (!std.mem.eql(u8, s.folder, r.earlier.base)) r.log("info", "The base model is {s}; the adapter names {s}", .{ clip(s.folder, 300), clip(r.earlier.base, 300) });
         }
         var b: [4096]u8 = undefined;
-        if (load.Weights.isGguf(s.folder) and files.exists(s.folder) or files.exists(try files.join(&b, s.folder, "config.json"))) return;
+        if ((load.Weights.isGguf(s.folder) and files.exists(s.folder)) or files.exists(try files.join(&b, s.folder, "config.json"))) return;
         r.why = std.fmt.bufPrint(&r.said, "The adapter belongs to the model {s}, which is not on this computer at that place", .{s.folder[0..@min(500, s.folder.len)]}) catch "The adapter's base model is not on this computer";
         return error.Refused;
     }
@@ -1173,7 +1173,7 @@ pub const Run = struct {
         }
         try r.engine.init(&r.memory, m, plan);
         const e = &r.engine;
-        if (s.states_away == .yes or s.states_away == .short and e.d.used > room) {
+        if (s.states_away == .yes or (s.states_away == .short and e.d.used > room)) {
             try e.putStatesAway();
             r.log("info", "The optimizer's memories wait in RAM ({d} MB)", .{e.state_bytes >> 20});
         }
@@ -1204,7 +1204,7 @@ pub const Run = struct {
                 ram = x;
                 r.memory.limit -= bytes;
             } else ram = try r.memory.take(u8, bytes);
-            if (e.plan.away > 0) r.log("info", "{d} of {d} layers wait in RAM ({d} MB): all of them would need {d} MB of graphics memory, and {d} MB can be had", .{ e.plan.away, m.shape.layers, e.plan.away * e.layer_bytes >> 20, whole_run >> 20, room >> 20 });
+            if (e.plan.away > 0) r.log("info", "{d} of {d} layers wait in RAM ({d} MB): all of them would need {d} MB of graphics memory, and {d} MB can be had", .{ e.plan.away, m.shape.layers, (e.plan.away * e.layer_bytes) >> 20, whole_run >> 20, room >> 20 });
             if (e.plan.inputs_away) r.log("info", "The inputs of the layers wait in RAM for the way back", .{});
         }
         const there = r.device() catch {
@@ -1517,7 +1517,7 @@ pub const Run = struct {
             .{ "Reward of bad answers", of(t.reward_bad, t.bad) },
             .{ if (twos) "Good answer preferred" else "Moved on other answers", if (twos) of(@floatFromInt(t.right), t.count) else j.moved },
         }) |x| {
-            if (!std.math.isFinite(x[1]) or !twos and j.way.kto != .kto and x[0][0] == 'M') continue;
+            if (!std.math.isFinite(x[1]) or ((!twos and j.way.kto != .kto) and x[0][0] == 'M')) continue;
             r.say("{{\"type\":\"metric\",\"name\":\"{s}\",\"step\":{d},\"value\":{f}}}", .{ x[0], step, Number{ .x = x[1] } });
             try r.events.add(x[0], step, x[1]);
         }
@@ -1765,7 +1765,7 @@ pub const Run = struct {
             try w.writeAll("],\"exclude_modules\":[\"patch_embed.proj\",\"merger.linear_fc1\",\"merger.linear_fc2\"");
         }
         const tied = r.loaded.config.shape.tied;
-        const table = a.table or tied and a.out;
+        const table = a.table or (tied and a.out);
         const out = a.out and !tied;
         try w.print("],\"modules_to_save\":{s}}}", .{if (table and out) "[\"embed_tokens\",\"lm_head\"]" else if (table) "[\"embed_tokens\"]" else if (out) "[\"lm_head\"]" else "null"});
     }

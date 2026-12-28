@@ -45,7 +45,7 @@ const signs = [_][]const u8{ "", "#", "b", "\u{266f}", "\u{266d}" };
 const modes = [_][]const u8{ "major", "minor" };
 const key_count = 7 * signs.len * modes.len;
 fn keyText(i: usize, out: []u8) []const u8 {
-    return std.fmt.bufPrint(out, "{c}{s} {s}", .{ "ABCDEFG"[i / (signs.len * modes.len)], signs[i / modes.len % signs.len], modes[i % modes.len] }) catch unreachable;
+    return std.fmt.bufPrint(out, "{c}{s} {s}", .{ "ABCDEFG"[i / (signs.len * modes.len)], signs[(i / modes.len) % signs.len], modes[i % modes.len] }) catch unreachable;
 }
 /// "C# minor", as the model knows it.
 pub fn isKey(text: []const u8) bool {

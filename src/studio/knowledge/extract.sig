@@ -139,7 +139,7 @@ fn listed(list: []const u8, ext: []const u8) bool {
     var buf: [16]u8 = undefined;
     if (ext.len == 0 or ext.len > 14) return false;
     buf[0] = ' ';
-    const low = std.ascii.lowerString(buf[1..], ext);
+    const low = loweredInto(buf[1..], ext);
     buf[low.len + 1] = ' ';
     return std.mem.find(u8, list, buf[0 .. low.len + 2]) != null;
 }
@@ -456,4 +456,9 @@ fn setLevels(doc: *document.Doc) void {
 
 test {
     _ = @import("extract_test.sig");
+}
+
+fn loweredInto(to: []u8, text: []const u8) []u8 {
+    for (to[0..text.len], text) |*c, x| c.* = std.ascii.toLower(x);
+    return to[0..text.len];
 }

@@ -1049,8 +1049,8 @@ test "tiled attention maps partial warp tiles and grouped heads correctly" {
         var keys: [q.kv_heads * stride * q.head_size]f32 = undefined;
         var scores: [tokens * q.attention_heads * stride]f32 = undefined;
     };
-    for (&Memory.queries, 0..) |*x, i| x.* = @floatFromInt(@as(i32, @intCast(i * 31 % 53)) - 26);
-    for (&Memory.keys, 0..) |*x, i| x.* = @floatFromInt(@as(i32, @intCast(i * 59 % 71)) - 35);
+    for (&Memory.queries, 0..) |*x, i| x.* = @floatFromInt(@as(i32, @intCast((i * 31) % 53)) - 26);
+    for (&Memory.keys, 0..) |*x, i| x.* = @floatFromInt(@as(i32, @intCast((i * 59) % 71)) - 35);
     @memset(&Memory.scores, -40000);
     var caps = gpu.interp_caps;
     caps.subgroup = 32;

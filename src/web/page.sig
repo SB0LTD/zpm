@@ -402,7 +402,7 @@ pub const Page = struct {
     /// `staying`: the next page is of the same site and begins with it.
     pub fn keepStored(p: *Page, when: enum { due, now, staying }) void {
         for (&p.keep_at, 0..) |*at_, i| {
-            if (at_.* == std.math.inf(f64) or when == .due and p.now < at_.*) continue;
+            if (at_.* == std.math.inf(f64) or (when == .due and p.now < at_.*)) continue;
             at_.* = std.math.inf(f64);
             const v0 = p.call(.stored, &.{Value.int(@intCast(i))}) orelse continue;
             const c = (p.vm.toFlat(v0) catch continue).chars();
@@ -821,7 +821,7 @@ pub const Page = struct {
                         while (k) |z| : (k = z.next) if (z.isEl(.img)) try p.wantImage(z);
                     },
                     .canvas => if (c.is("width") or c.is("height")) try bind.canvas.reset(p, n),
-                    .iframe => if (c.is("src") and !n.has("srcdoc") or c.is("srcdoc")) if (p.frameAt(n)) |x| {
+                    .iframe => if ((c.is("src") and !n.has("srcdoc")) or c.is("srcdoc")) if (p.frameAt(n)) |x| {
                         x.anew = true;
                     },
                     .link => if (n.is.connected and (c.is("href") or c.is("rel"))) try p.wantSheet(n),
@@ -873,7 +873,7 @@ pub const Page = struct {
         if (p.parsed) return false;
         const q = p.parser orelse return false;
         for (q.stack[0..q.n]) |x| if (x == n) return true;
-        return q.pending == n or q.n > 0 and n.parent == q.stack[q.n - 1] and n.first == null and q.context == null and p.depth == 0;
+        return q.pending == n or ((((q.n > 0 and n.parent == q.stack[q.n - 1]) and n.first == null) and q.context == null) and p.depth == 0);
     }
 
     // ── Asking for things ───────────────────────────────────────────────────
@@ -926,7 +926,7 @@ pub const Page = struct {
             if (q.id == id and q.for_ != .free) break q;
         } else return;
         const f = w.for_;
-        const parts = f == .call or f == .worker and f.worker.parts or f == .frame and f.frame.parts;
+        const parts = f == .call or (f == .worker and f.worker.parts) or (f == .frame and f.frame.parts);
         if (!parts) {
             w.for_ = .free;
             p.out.cancel(p.out.ctx, id);
@@ -1381,7 +1381,7 @@ pub const Page = struct {
             } else if (std.ascii.startsWithIgnoreCase(s[i..], "@import")) {
                 a = i + 7;
                 while (a < s.len and css.isSpace(s[a])) a += 1;
-                if (a >= s.len or s[a] != '"' and s[a] != '\'') {
+                if (a >= s.len or (s[a] != '"' and s[a] != '\'')) {
                     i += 7;
                     continue;
                 }
@@ -1628,7 +1628,7 @@ pub const Page = struct {
         for (p.fonts.slice()) |*f| {
             const t = &p.text.fonts[f.id];
             if (family.len > 0 and css.is(f.family, family) and t.covers('a')) t.wanted = true;
-            if (f.state == .loading or f.state == .away and t.wanted) n += 1;
+            if (f.state == .loading or (f.state == .away and t.wanted)) n += 1;
         }
         return n;
     }
@@ -1857,7 +1857,7 @@ pub const Page = struct {
                 else => return null,
             };
             if (ended) return null;
-            acc = (acc << 6 | x) & 0xFFFFFF;
+            acc = ((acc << 6) | x) & 0xFFFFFF;
             bits += 6;
             if (bits >= 8) {
                 bits -= 8;
@@ -2751,7 +2751,7 @@ pub const Page = struct {
     fn turnPages(p: *Page) void {
         for (p.pics.slice()) |q| if (q.m.movie) |x| if (q.m.seen and p.now >= x.due) {
             q.m.seen = false;
-            const t = x.next(q.m.px, &p.work) catch null orelse {
+            const t = (x.next(q.m.px, &p.work) catch null) orelse {
                 q.m.movie = null;
                 continue;
             };
@@ -3616,7 +3616,7 @@ pub const Page = struct {
         var b = a;
         const w = struct {
             fn f(u: u16) bool {
-                return u > 127 and u != 0xA0 or u < 128 and (std.ascii.isAlphanumeric(@intCast(u)) or u == '_');
+                return (u > 127 and u != 0xA0) or (u < 128 and (std.ascii.isAlphanumeric(@intCast(u)) or u == '_'));
             }
         }.f;
         while (a > 0 and w(c.at(a - 1))) a -= 1;

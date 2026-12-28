@@ -517,7 +517,7 @@ pub const Exchange = struct {
             var c = try self.byte();
             while (std.fmt.charToDigit(c, 16)) |d| {
                 if (size > std.math.maxInt(u64) >> 4) return error.BadResponse;
-                size = size << 4 | d;
+                size = (size << 4) | d;
                 digits += 1;
                 c = try self.byte();
             } else |_| {}

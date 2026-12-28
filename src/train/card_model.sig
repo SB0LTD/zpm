@@ -32,7 +32,7 @@ pub const Error = card.Error || error{ Stopped, NotEnoughMemory, NotANumber };
 pub fn refusal(s: *const model.Shape) ?[]const u8 {
     const state = &s.delta;
     if (state.key > teams.still_keys or state.key % 4 != 0 or state.value > model_side or state.value % 16 != 0) return "its layers with a state have a size that the card's kernels do not take";
-    if (s.head > 256 or s.head % 4 != 0 or s.gated and s.head % 16 != 0) return "its heads have a size that the card's kernels do not take";
+    if (s.head > 256 or s.head % 4 != 0 or (s.gated and s.head % 16 != 0)) return "its heads have a size that the card's kernels do not take";
     if (s.width % 8 != 0 or s.inner % 8 != 0) return "its layers have a size that the card's kernels do not take";
     return null;
 }
@@ -407,7 +407,7 @@ pub const Engine = struct {
             inline for (.{ "first", "second", "q", "k" }) |name| @field(to, name) = try e.vector(@field(from, name).gain);
             if (from.still) |*x| to.still = .{ .sums = try e.vector(x.sums), .rate = try e.vector(x.rate), .step = try e.vector(x.step), .gain = try e.vector(x.gain) };
         }
-        if (!e.plan.vectors and (m.table == .param or !s.tied and m.out == .param)) widest = @max(widest, matrixBytes(s.vocab, s.width));
+        if (!e.plan.vectors and (m.table == .param or (!s.tied and m.out == .param))) widest = @max(widest, matrixBytes(s.vocab, s.width));
         try Common.placeLearning(e);
         // Lines of ranks that begin at another place reach past the last row.
         const rank_rows = n + @intFromBool(m.crew != null);
@@ -450,7 +450,7 @@ pub const Engine = struct {
                 w.zed = try d.take(matrixBytes(n, state.out()));
                 for (&w.small) |*x| x.* = try d.take(n * state.values * 4);
             }
-            for (&w.ranks, ranks[0], ranks[1]) |*r, one, other| if (one and attends or other and keeps) {
+            for (&w.ranks, ranks[0], ranks[1]) |*r, one, other| if ((one and attends) or (other and keeps)) {
                 r.* = try d.take(matrixBytes(rank_rows, m.rank));
             };
         }

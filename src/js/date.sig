@@ -128,7 +128,7 @@ fn parseIso(vm: *Vm, s: []const u8) ?f64 {
             p[6] = @floor(p[6] + 1e-6);
         }
     }
-    if (p[3] > 24 or p[4] > 59 or p[5] > 59 or p[3] == 24 and p[4] + p[5] + p[6] > 0) return nan;
+    if (p[3] > 24 or p[4] > 59 or p[5] > 59 or (p[3] == 24 and p[4] + p[5] + p[6] > 0)) return nan;
     if (i == s.len) return utc(vm, make(p));
     if (s[i] == 'Z' or s[i] == 'z') return if (i + 1 == s.len) make(p) else null;
     if (s[i] != '+' and s[i] != '-') return null;

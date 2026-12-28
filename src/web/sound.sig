@@ -242,7 +242,7 @@ pub const Mixer = struct {
     // ── What scripts build ──────────────────────────────────────────────────
 
     pub fn context(m: *Mixer, hz: f64, live: bool) ?u8 {
-        for (&m.ctxs, 0..) |*c, i| if (c.state == .free or c.state == .closed and m.isBare(@intCast(i))) {
+        for (&m.ctxs, 0..) |*c, i| if (c.state == .free or (c.state == .closed and m.isBare(@intCast(i)))) {
             if (c.state == .closed) m.drop(c.out);
             c.* = .{ .state = .still, .live = live, .rate = hz };
             c.out = m.node(.out, @intCast(i)) orelse {
@@ -933,10 +933,10 @@ pub const Mixer = struct {
         }
         for (s[0]..s[1]) |i| {
             if (l) |q| {
-                if (step >= 0 and n.at >= q[1] or step < 0 and n.at < q[0]) n.at = q[0] + @mod(n.at - q[0], q[1] - q[0]);
+                if ((step >= 0 and n.at >= q[1]) or (step < 0 and n.at < q[0])) n.at = q[0] + @mod(n.at - q[0], q[1] - q[0]);
             }
             // (a speed may be of any size, and what comes of it no number)
-            if (n.left <= 0 or !(n.at > -1e15 and n.at < 1e15) or l == null and (n.at >= end or n.at < 0)) {
+            if (n.left <= 0 or !(n.at > -1e15 and n.at < 1e15) or (l == null and (n.at >= end or n.at < 0))) {
                 m.finish(n);
                 break;
             }
@@ -1053,7 +1053,7 @@ pub const Mixer = struct {
         for (&v, 0..) |*l, k| same = m.values(n, k, l) and same;
         var k: [5]f64 = undefined;
         for (0..block) |i| {
-            if (i == 0 or !same and i % 16 == 0) k = curveOf(n.form, hz, v[0][i], v[1][i], v[2][i], v[3][i]);
+            if (i == 0 or (!same and i % 16 == 0)) k = curveOf(n.form, hz, v[0][i], v[1][i], v[2][i], v[3][i]);
             for (x, &n.z) |*o, *z| {
                 const in: f64 = o[i];
                 const y = k[0] * in + z[0];

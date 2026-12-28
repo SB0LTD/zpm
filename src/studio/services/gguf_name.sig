@@ -130,7 +130,7 @@ fn labelLength(s: []const u8) usize {
         var j = i + 1;
         while (j < s.len and std.ascii.isAlphanumeric(s[j])) j += 1;
         const group = s[i + 1 .. j];
-        const known = group.len == 1 and (std.ascii.isDigit(group[0]) or isOneOf(group, &.{ "K", "S", "M", "L", "P" })) or
+        const known = (group.len == 1 and (std.ascii.isDigit(group[0]) or isOneOf(group, &.{ "K", "S", "M", "L", "P" }))) or
             isOneOf(group, &.{ "XS", "XXS", "XL", "XXL", "NL" });
         if (!known) break;
         i = j;

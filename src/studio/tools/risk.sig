@@ -834,7 +834,7 @@ const Judge = struct {
                     name_next = true;
                     continue;
                 }
-                if (word[0] == '-' or word[0] == '%' and word.len > 1) {
+                if (word[0] == '-' or (word[0] == '%' and word.len > 1)) {
                     begin = false;
                     if (word[0] == '%') j.hit(.unknown);
                     continue;
@@ -1088,7 +1088,7 @@ const Judge = struct {
             };
             if ((eql(real, "os") or eql(real, "shutil") or eql(real, "sys")) and !(rest.len > 0 and (rest[0] == '.' or rest[0] == '\\' or rest[0] == '='))) j.hit(.disguised);
             if (std.mem.startsWith(u8, word, "__") and !among(dunders, word)) j.hit(.disguised);
-            if (rest.len > 0 and rest[0] == '(' or eql(word, "eval") or eql(word, "exec")) if (lookup(python_words, word)) |r| j.hit(r);
+            if ((rest.len > 0 and rest[0] == '(') or eql(word, "eval") or eql(word, "exec")) if (lookup(python_words, word)) |r| j.hit(r);
         }
     }
     fn member(j: *Judge, module: []const u8, name: []const u8) void {

@@ -137,16 +137,16 @@ fn escape(text: []const u8, out: *Tokenizer.Out) Error!usize {
             if (code < 0x80) {
                 try out.put(@intCast(code));
             } else if (code < 0x800) {
-                try out.put(@intCast(0xc0 | code >> 6));
+                try out.put(@intCast(0xc0 | (code >> 6)));
                 try out.put(@intCast(0x80 | (code & 63)));
             } else if (code < 0x10000) {
-                try out.put(@intCast(0xe0 | code >> 12));
-                try out.put(@intCast(0x80 | (code >> 6 & 63)));
+                try out.put(@intCast(0xe0 | (code >> 12)));
+                try out.put(@intCast(0x80 | ((code >> 6) & 63)));
                 try out.put(@intCast(0x80 | (code & 63)));
             } else {
-                try out.put(@intCast(0xf0 | code >> 18));
-                try out.put(@intCast(0x80 | (code >> 12 & 63)));
-                try out.put(@intCast(0x80 | (code >> 6 & 63)));
+                try out.put(@intCast(0xf0 | (code >> 18)));
+                try out.put(@intCast(0x80 | ((code >> 12) & 63)));
+                try out.put(@intCast(0x80 | ((code >> 6) & 63)));
                 try out.put(@intCast(0x80 | (code & 63)));
             }
             return used;
@@ -159,7 +159,7 @@ fn escape(text: []const u8, out: *Tokenizer.Out) Error!usize {
 fn unit(text: []const u8) Error!u16 {
     if (text.len < 6 or text[0] != '\\' or text[1] != 'u') return error.BadTokenizer;
     var value: u16 = 0;
-    for (text[2..6]) |c| value = value << 4 | (hex(c) orelse return error.BadTokenizer);
+    for (text[2..6]) |c| value = (value << 4) | (hex(c) orelse return error.BadTokenizer);
     return value;
 }
 

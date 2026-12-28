@@ -949,7 +949,7 @@ fn decode(data: []const u8, index: usize) struct { code: u32, len: usize } {
     const length: usize = if (c >= 0xf0) 4 else if (c >= 0xe0) 3 else 2;
     if (index + length > data.len) return .{ .code = c, .len = 1 };
     var code: u32 = c & (@as(u8, 0x7f) >> @intCast(length));
-    for (data[index + 1 .. index + length]) |next| code = code << 6 | (next & 0x3f);
+    for (data[index + 1 .. index + length]) |next| code = (code << 6) | (next & 0x3f);
     return .{ .code = code, .len = length };
 }
 

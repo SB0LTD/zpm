@@ -105,7 +105,7 @@ pub inline fn luck(key: u64, i: u32) f32 {
     return -log(-log(u));
 }
 pub inline fn whole(low: u32, high: u32) u64 {
-    return low | @as(u64, high) << 32;
+    return low | (@as(u64, high) << 32);
 }
 
 /// The kernels. An item is a value unless said otherwise.
@@ -126,14 +126,14 @@ pub const list = struct {
     pub fn widen(i: u32, a: Args) void {
         const b = at(u16, a.p[0] + 18 * @as(u64, i / 4));
         const scale: f32 = @as(f16, @bitCast(b[0]));
-        const part = b + 1 + i % 2 * 4;
-        const shift: u5 = @intCast(i % 4 / 2 * 4);
+        const part = b + 1 + (i % 2) * 4;
+        const shift: u5 = @intCast((i % 4) / 2 * 4);
         var out: @Vector(4, u32) = undefined;
         inline for (0..4) |k| {
             const two = @as(u32, part[k]) >> shift;
             const x = @as(f32, @floatFromInt(@as(i32, @intCast(two & 15)) - 8)) * scale;
-            const y = @as(f32, @floatFromInt(@as(i32, @intCast(two >> 8 & 15)) - 8)) * scale;
-            out[k] = @as(u32, toBrain(x)) | @as(u32, toBrain(y)) << 16;
+            const y = @as(f32, @floatFromInt(@as(i32, @intCast((two >> 8) & 15)) - 8)) * scale;
+            out[k] = @as(u32, toBrain(x)) | (@as(u32, toBrain(y)) << 16);
         }
         at(@Vector(4, u32), a.p[1])[i] = out;
     }
@@ -141,13 +141,13 @@ pub const list = struct {
     pub fn widen_8(i: u32, a: Args) void {
         const b = at(u16, a.p[0] + 34 * @as(u64, i / 4));
         const scale: f32 = @as(f16, @bitCast(b[0]));
-        const part = b + 1 + i % 4 * 4;
+        const part = b + 1 + (i % 4) * 4;
         var out: @Vector(4, u32) = undefined;
         inline for (0..4) |k| {
             const two = @as(u32, part[k]);
             const x = @as(f32, @floatFromInt(@as(i32, @bitCast(two << 24)) >> 24)) * scale;
             const y = @as(f32, @floatFromInt(@as(i32, @bitCast(two << 16)) >> 24)) * scale;
-            out[k] = @as(u32, toBrain(x)) | @as(u32, toBrain(y)) << 16;
+            out[k] = @as(u32, toBrain(x)) | (@as(u32, toBrain(y)) << 16);
         }
         at(@Vector(4, u32), a.p[1])[i] = out;
     }
@@ -158,21 +158,21 @@ pub const list = struct {
         const b = at(u16, a.p[0] + 210 * @as(u64, i / 32));
         const place = i % 32;
         const half = place / 16;
-        const quarter = place % 16 / 4;
-        const lane = place % 4 * 4;
-        const low = b + half * 32 + quarter % 2 * 16 + lane;
+        const quarter = (place % 16) / 4;
+        const lane = (place % 4) * 4;
+        const low = b + half * 32 + (quarter % 2) * 16 + lane;
         const high = b + 64 + half * 16 + lane;
         const low_shift: u5 = @intCast(quarter / 2 * 4);
         const high_shift: u5 = @intCast(quarter * 2);
-        const own = @as(u32, b[96 + place / 4]) >> @as(u5, @intCast(place / 2 % 2 * 8));
+        const own = @as(u32, b[96 + place / 4]) >> @as(u5, @intCast(((place / 2) % 2) * 8));
         const scale = @as(f32, @floatFromInt(@as(i32, @bitCast(own << 24)) >> 24)) * @as(f32, @as(f16, @bitCast(b[104])));
         var out: @Vector(4, u32) = undefined;
         inline for (0..4) |k| {
             const l = @as(u32, low[k]) >> low_shift;
             const h = @as(u32, high[k]) >> high_shift;
-            const x = @as(f32, @floatFromInt(@as(i32, @intCast(l & 15 | (h & 3) << 4)) - 32)) * scale;
-            const y = @as(f32, @floatFromInt(@as(i32, @intCast(l >> 8 & 15 | (h >> 8 & 3) << 4)) - 32)) * scale;
-            out[k] = @as(u32, toBrain(x)) | @as(u32, toBrain(y)) << 16;
+            const x = @as(f32, @floatFromInt(@as(i32, @intCast((l & 15) | ((h & 3) << 4))) - 32)) * scale;
+            const y = @as(f32, @floatFromInt(@as(i32, @intCast(((l >> 8) & 15) | (((h >> 8) & 3) << 4))) - 32)) * scale;
+            out[k] = @as(u32, toBrain(x)) | (@as(u32, toBrain(y)) << 16);
         }
         at(@Vector(4, u32), a.p[1])[i] = out;
     }
@@ -358,7 +358,7 @@ pub const list = struct {
     pub fn sort(i: u32, a: Args) void {
         const size = a.n[0];
         const lane = i % a.n[3];
-        const token = i / a.n[3] % a.n[2];
+        const token = (i / a.n[3]) % a.n[2];
         const head = i / a.n[3] / a.n[2];
         var y: f32 = 0;
         if (lane < size) y = turned(at(f32, a.p[0] + 4 * (@as(u64, token) * a.n[1] + head) * size), lane, size, token, a.p[1], a.p[2], 1, a.n[5], a.n[6] != 0);
@@ -369,7 +369,7 @@ pub const list = struct {
     /// remembered. p: from [head][token][lane], to [head][place][lane] (bf16),
     /// place of each token. n: lanes, tokens, places.
     pub fn remember(i: u32, a: Args) void {
-        const token = i / a.n[0] % a.n[1];
+        const token = (i / a.n[0]) % a.n[1];
         const head: u64 = i / a.n[0] / a.n[1];
         const place = at(u32, a.p[2])[token];
         at(u16, a.p[1])[(head * a.n[2] + place) * a.n[0] + i % a.n[0]] = at(u16, a.p[0])[i];
@@ -385,7 +385,7 @@ pub const list = struct {
         store(a.n[2], a.p[3], i, if (c < line) turned(at(f32, a.p[0] + 4 * (@as(u64, token) * line + c / size * size)), c % size, size, token, a.p[1], a.p[2], -1, a.n[4], a.n[5] != 0) else 0);
     }
     inline fn turned(x: anytype, lane: u32, size: u32, token: u32, turns: u64, segments: u64, way: f32, some: u32, own: bool) f32 {
-        if (turns == 0 or some != 0 and lane >= some) return x[lane];
+        if (turns == 0 or (some != 0 and lane >= some)) return x[lane];
         const half = (if (some != 0) some else size) / 2;
         if (segments == 0) {
             const t = at(f32, turns + 8 * (@as(u64, token) * half + lane / 2));
@@ -520,7 +520,7 @@ pub const list = struct {
     /// One over the length of each query and key of a token. p: x [token]
     /// [line], out [token][row]. n: size, rows, line.
     pub fn unit_lengths(i: u32, a: Args) void {
-        const x = at(f32, a.p[0] + 4 * (@as(u64, i / a.n[1]) * a.n[2] + i % a.n[1] * a.n[0]));
+        const x = at(f32, a.p[0] + 4 * (@as(u64, i / a.n[1]) * a.n[2] + (i % a.n[1]) * a.n[0]));
         var s: f32 = 0;
         for (0..a.n[0]) |k| s += x[k] * x[k];
         at(f32, a.p[1])[i] = 1 / @sqrt(s + 1e-6);
@@ -530,7 +530,7 @@ pub const list = struct {
     /// queries, which are the first half of the rows.
     pub fn units(i: u32, a: Args) void {
         const lane = i % teams.still_keys;
-        const token: u64 = i / teams.still_keys % a.n[3];
+        const token: u64 = (i / teams.still_keys) % a.n[3];
         const row = i / teams.still_keys / a.n[3];
         const by = at(f32, a.p[1])[token * a.n[1] + row] * if (row < a.n[1] / 2) a.f[0] else 1;
         at(f32, a.p[2])[i] = if (lane < a.n[0]) at(f32, a.p[0])[token * a.n[2] + row * a.n[0] + lane] * by else 0;
@@ -540,12 +540,12 @@ pub const list = struct {
     /// head, tokens.
     pub fn unit_sums(i: u32, a: Args) void {
         const lane = i % teams.still_keys;
-        const token = i / teams.still_keys % a.n[3];
+        const token = (i / teams.still_keys) % a.n[3];
         const row = i / teams.still_keys / a.n[3];
         const keys = a.n[0] / 2;
         const each = a.n[1] / keys * a.n[2];
         var s: f32 = 0;
-        for (row % keys * each..(row % keys + 1) * each) |b| s += at(f32, a.p[0])[((b * a.n[3] + token) * 2 + row / keys) * teams.still_keys + lane];
+        for ((row % keys) * each..(row % keys + 1) * each) |b| s += at(f32, a.p[0])[((b * a.n[3] + token) * 2 + row / keys) * teams.still_keys + lane];
         at(f32, a.p[1])[i] = s;
     }
     /// For the way back through the length. p: x, what `unit_lengths` made,

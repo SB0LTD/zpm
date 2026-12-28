@@ -255,9 +255,9 @@ fn missing(s: *const form.State) usize {
     const now = &s.threads[0].now;
     if (now.mode != .text) return 1000;
     const x = &S.f.nodes[now.node].text;
-    var least: usize = if (now.set >> @intCast(x.pattern.len) & 1 != 0) 0 else 1000;
+    var least: usize = if ((now.set >> @intCast(x.pattern.len)) & 1 != 0) 0 else 1000;
     for (S.f.atoms[x.pattern.at..][0..x.pattern.len], 0..) |*a, i| {
-        if (now.set >> @intCast(i) & 1 != 0) least = @min(least, a.least);
+        if ((now.set >> @intCast(i)) & 1 != 0) least = @min(least, a.least);
     }
     return least;
 }
@@ -312,7 +312,7 @@ fn onward(s: *const form.State, to: *form.State) !u8 {
             b = .{ '"', 'x', 0 };
             for ([_]bool{ false, true }) |must| for (now.lo..now.hi) |i| {
                 const bit = @as(u64, 1) << @intCast(i - o.names.at);
-                if (frame.seen & bit != 0 or must and o.must & bit == 0) continue;
+                if (frame.seen & bit != 0 or (must and o.must & bit == 0)) continue;
                 const p = f.props[i].text;
                 b[0] = if (p.len == now.at) '"' else f.bytes[p.at + now.at];
             };

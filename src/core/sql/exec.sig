@@ -8854,7 +8854,7 @@ pub fn Exec(comptime config: types.Config) type {
                             }
                             break :probe entry - 1;
                         };
-                        scan.assign[key_index] = @as(u32, @intCast(index)) << 16 | local;
+                        scan.assign[key_index] = (@as(u32, @intCast(index)) << 16) | local;
                     }
                     return true;
                 }
@@ -10982,7 +10982,7 @@ pub fn Exec(comptime config: types.Config) type {
                             }
                             if (laneSame(value, &labels[entry - 1])) break entry - 1;
                         };
-                        scan.mapping[key_index] = @as(u32, @intCast(index)) << 16 | local;
+                        scan.mapping[key_index] = (@as(u32, @intCast(index)) << 16) | local;
                     }
                     return true;
                 }
@@ -12797,7 +12797,7 @@ pub fn Exec(comptime config: types.Config) type {
                 fn maskedClass(digits: *const [max_class_columns]u8, count: usize, mask: u16) u64 {
                     var key: u64 = 0;
                     for (digits[0..count], 0..) |digit, column| {
-                        if (mask >> @intCast(column) & 1 != 0) key = key * class_radix + digit;
+                        if ((mask >> @intCast(column)) & 1 != 0) key = key * class_radix + digit;
                     }
                     return key;
                 }
@@ -13812,7 +13812,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const key_span: usize = @intCast(span128);
                     const mapping = self.work.refs[try self.refs(key_span)..][0..key_span];
                     for (mapping, 0..) |*target, offset| {
-                        target.* = if (bitmap[offset / 64] >> @intCast(offset % 64) & 1 != 0) 0 else absent;
+                        target.* = if ((bitmap[offset / 64] >> @intCast(offset % 64)) & 1 != 0) 0 else absent;
                     }
                     const index = (try self.chooseFactDictionary(table, predicate.column, bounds.low, mapping, dimension)) orelse return false;
                     chosen[pinned] = index;
@@ -18388,7 +18388,7 @@ pub fn Exec(comptime config: types.Config) type {
                     try self.session.checkpoint();
                     const row_cells = self.work.cells[handle..];
                     const link = definition.link_column;
-                    const parent: ?u32 = if (seed or row_cells[link] == .null_value or !definition.cycle and !definition.search) null else @intCast(row_cells[link].integer);
+                    const parent: ?u32 = if (seed or row_cells[link] == .null_value or (!definition.cycle and !definition.search)) null else @intCast(row_cells[link].integer);
                     if (definition.cycle) {
                         var cycle = false;
                         var ancestor = parent;

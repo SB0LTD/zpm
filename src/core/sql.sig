@@ -1498,7 +1498,7 @@ pub fn Database(comptime config: Config) type {
                     if (cache.sameKey(index, context, key_material, hash, result)) return;
                     if (!cache.entries[index].valid or cache.entries[index].csn != csn) reusable = index;
                 }
-                const index = reusable orelse first + cache.victim % (end - first);
+                const index = reusable orelse (first + cache.victim % (end - first));
                 cache.victim +%= 1;
                 const entry = &cache.entries[index];
                 entry.valid = false;
@@ -9437,7 +9437,7 @@ pub fn Database(comptime config: Config) type {
             var count: usize = 0;
             // Through a partitioned table the rows land in its partitions.
             const routed = self.tables[table_index].relkind == 'p';
-            for (writes) |entry| if (rowWrite(entry.kind) and (entry.table == table_index or routed and self.descends(entry.table, table_index)) and self.writeCid(entry) == cid) {
+            for (writes) |entry| if (rowWrite(entry.kind) and (entry.table == table_index or (routed and self.descends(entry.table, table_index))) and self.writeCid(entry) == cid) {
                 count += 1;
             };
             const work = &self.workspace.query;
@@ -19300,13 +19300,13 @@ pub fn Database(comptime config: Config) type {
             var found: [CO.list_capacity]usize = undefined;
             var count: usize = 0;
             for (drop.names[0..drop.count]) |name| {
-                const named = self.findCollation(source, name, snap) catch |err| {
+                const named = (self.findCollation(source, name, snap) catch |err| {
                     if (err == error.UndefinedSchema and drop.if_exists) {
                         self.collationNotice("00000", "schema \"{s}\" does not exist, skipping", .{objectName(source, name.schema).slice()});
                         continue;
                     }
                     return err;
-                } orelse {
+                }) orelse {
                     if (!drop.if_exists) return error.UndefinedObject;
                     self.collationNotice("00000", "collation \"{s}\" does not exist, skipping", .{objectName(source, name.name).slice()});
                     continue;
@@ -19890,7 +19890,7 @@ pub fn Database(comptime config: Config) type {
                     var type_buffer: [64]u8 = undefined;
                     const raw = source[create.for_type.start..][0..create.for_type.len];
                     if (raw.len > type_buffer.len) return error.NameCapacity;
-                    const lowered = std.ascii.lowerString(&type_buffer, raw);
+                    const lowered = loweredInto(&type_buffer, raw);
                     // A built-in type, else a user type (round 4: base types).
                     // FOR TYPE takes a Typename: SQL aliases (int) too.
                     object.flags = if (types.typeByCatalogName(lowered) orelse types.typeByName(raw)) |data_type| types.typeOid(data_type) else (try self.namedTypeOid(raw)) orelse
@@ -21140,11 +21140,11 @@ pub fn Database(comptime config: Config) type {
                     if (owned_before) return self.roleDependents(oid, snap);
                 }
                 for (&self.catalog_objects.items) |*o| {
-                    const affected = (CO.userType(o.kind) or o.kind == .statistics or o.kind == .relation or o.kind == .large_object) and o.owner == oid or
-                        (o.kind == .schema_acl or o.kind == .large_object_acl or CO.defaultAcl(o.kind) or o.kind == .builtin_routine_acl or
+                    const affected = ((CO.userType(o.kind) or o.kind == .statistics or o.kind == .relation or o.kind == .large_object) and o.owner == oid) or
+                        ((o.kind == .schema_acl or o.kind == .large_object_acl or CO.defaultAcl(o.kind) or o.kind == .builtin_routine_acl or
                             o.kind == .column_acl or o.kind == .type_acl or o.kind == .sequence_acl or o.kind == .database_acl or o.kind == .default_acl) and
-                            (o.owner == oid or o.grantee == oid) or
-                        o.kind == .role_settings and o.target == oid;
+                            (o.owner == oid or o.grantee == oid)) or
+                        (o.kind == .role_settings and o.target == oid);
                     if (affected and O.visible(o, latest) != O.visible(o, snap)) return error.SerializationFailure;
                     if (!O.visible(o, snap)) continue;
                     switch (o.kind) {
@@ -29393,7 +29393,7 @@ pub fn Database(comptime config: Config) type {
             const index = destination orelse return self.sequencesFull();
             if (reserved == null and self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
             const seq = &self.seqs[index];
-            Q.init(seq, reserved orelse change_log.first_oid + self.oid_counter, name, spec, owner, owner_column);
+            Q.init(seq, reserved orelse (change_log.first_oid + self.oid_counter), name, spec, owner, owner_column);
             seq.namespace = namespace;
             seq.pending_create = true;
             seq.creator = slot;
@@ -34749,7 +34749,7 @@ pub fn Database(comptime config: Config) type {
                     if (edit.start == edit.end) text.add(" AS ");
                     text.ident(view.columns[edit.column].name.slice());
                     if (edit.start == edit.end and edit.end < source.len and
-                        (types.digit(source[edit.end]) or types.lower(source[edit.end]) >= 'a' and types.lower(source[edit.end]) <= 'z'))
+                        (types.digit(source[edit.end]) or (types.lower(source[edit.end]) >= 'a' and types.lower(source[edit.end]) <= 'z')))
                         text.add(" ");
                     start = edit.end;
                     alias_index += 1;
@@ -42946,7 +42946,7 @@ pub fn Database(comptime config: Config) type {
                 const table_index: usize = @intCast(version >> 32);
                 const table = &self.tables[table_index];
                 const rowid = table.rows[table.versions[@as(u32, @truncate(version))].rowSlot()].rowid;
-                code.* = if (rowid >> 48 != 0) 0 else @as(u64, table_index) << 48 | rowid;
+                code.* = if (rowid >> 48 != 0) 0 else (@as(u64, table_index) << 48) | rowid;
             }
             return @intCast(carry.width);
         }
@@ -47135,7 +47135,7 @@ pub fn Database(comptime config: Config) type {
                 var lowered: [64]u8 = undefined;
                 const raw = source[at..end];
                 if (raw.len > lowered.len) return error.UnsupportedStatement;
-                const name = std.ascii.lowerString(lowered[0..raw.len], raw);
+                const name = loweredInto(lowered[0..raw.len], raw);
                 // A user type is outside PREPARE's declared types here.
                 if (self.catalog_objects.userTypeNameTaken(catalog_module.public_namespace, name, snap)) return error.UnsupportedStatement;
                 return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{name}).position(at).raise();
@@ -48939,7 +48939,7 @@ pub fn Database(comptime config: Config) type {
                         var length: usize = 0;
                         while (length < word.len and std.ascii.isAlphabetic(word[length])) length += 1;
                         var upper: [16]u8 = undefined;
-                        const tag: []const u8 = if (length == 0 or length > upper.len) "" else if (types.same(word[0..length], "select")) "SELECT INTO" else std.ascii.upperString(&upper, word[0..length]);
+                        const tag: []const u8 = if (length == 0 or length > upper.len) "" else if (types.same(word[0..length], "select")) "SELECT INTO" else upperedInto(&upper, word[0..length]);
                         if (tag.len == 0) return error.UnsupportedStatement;
                         return self.raiseWith(error.Syntax).message("{s} query does not return tuples", .{tag}).raise();
                     }
@@ -52059,7 +52059,7 @@ pub fn Database(comptime config: Config) type {
             /// Evaluates every argument left, in order: the body is not
             /// inlined.
             fn all(inputs: *LazyInputs, count: usize) Error!void {
-                for (0..count) |input| if (inputs.lazy.pending >> @intCast(input) & 1 != 0) try value(inputs, input);
+                for (0..count) |input| if ((inputs.lazy.pending >> @intCast(input)) & 1 != 0) try value(inputs, input);
             }
         };
 
@@ -57213,7 +57213,7 @@ pub fn Database(comptime config: Config) type {
             for (q.targets[0..q.count]) |item_target| {
                 if (!item_target.star and containsSetCall(pool, text.bytes[0..text.len], item_target.expr)) return self.viewError(view_details.set_returning);
             }
-            if (q.item_count != 1 or q.from == null and q.item_count == 0) return self.viewError(view_details.single);
+            if (q.item_count != 1 or (q.from == null and q.item_count == 0)) return self.viewError(view_details.single);
             const item = q.items[0];
             if (item.query != ast.none or item.function != ast.none or item.join != .first or item.column_aliases != ast.none)
                 return self.viewError(view_details.single);
@@ -61244,4 +61244,14 @@ pub fn Database(comptime config: Config) type {
             return out;
         }
     };
+}
+
+fn loweredInto(to: []u8, text: []const u8) []u8 {
+    for (to[0..text.len], text) |*c, x| c.* = std.ascii.toLower(x);
+    return to[0..text.len];
+}
+
+fn upperedInto(to: []u8, text: []const u8) []u8 {
+    for (to[0..text.len], text) |*c, x| c.* = std.ascii.toUpper(x);
+    return to[0..text.len];
 }

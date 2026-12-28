@@ -118,7 +118,7 @@ const Texts = struct {
     text: *decoder.text.Text,
     pub fn of(t: Texts, id: u32, out: []u8) []const u8 {
         const kind = t.text.kinds[id];
-        if (kind != .plain and kind != .byte or t.text.isEnd(id)) return "";
+        if ((kind != .plain and kind != .byte) or t.text.isEnd(id)) return "";
         return t.text.decode(id, false, out);
     }
 };
@@ -451,7 +451,7 @@ pub const Server = struct {
         // Half of the answer unless the request says, and always so little
         // that the closing and an eighth of the answer still fit.
         const spare = s.closing_len + @max(1, limit / 8);
-        slot.budget = if (!request.thinking or s.e.blocks != null or s.closing_len == 0 or limit <= spare) null else @min(request.thinking_budget orelse limit / 2, limit - spare);
+        slot.budget = if (!request.thinking or s.e.blocks != null or s.closing_len == 0 or limit <= spare) null else @min(request.thinking_budget orelse (limit / 2), limit - spare);
         slot.joiner = .{};
         // Those that fill in blocks may answer without having thought.
         slot.splitter = .init(request.thinking and s.e.blocks == null);
@@ -665,7 +665,7 @@ pub const Server = struct {
                 // The first is held against the answer also when it was not
                 // read: so its kind earns trust.
                 const hit = right < slot.found and slot.tokens[slot.read] == slot.guesses[right];
-                if (right < made or right == 0 and slot.found > 0) slot.trust.learn(slot.kinds[right], hit);
+                if (right < made or (right == 0 and slot.found > 0)) slot.trust.learn(slot.kinds[right], hit);
                 if (right == made or !hit) break;
                 right += 1;
                 slot.right += 1;
@@ -768,7 +768,7 @@ pub const Server = struct {
                 }
             }
             // The small model has no ears.
-            if (s.e.draft == null or slot.hears() or !(s.cost.another(answers, answers, most, 0.95) and slot.trust.asks()) and !s.cost.always) continue;
+            if (s.e.draft == null or slot.hears() or (!(s.cost.another(answers, answers, most, 0.95) and slot.trust.asks()) and !s.cost.always)) continue;
             slot.found = 0;
             want.* = most;
             some = true;

@@ -809,7 +809,7 @@ pub const Checker = struct {
             .func => c.function(i),
             .invariant => {
                 const s = c.find(c.tokText(nd.tok));
-                if (s == null or s.?.q & Q.out == 0 and s.?.q & Q.varying == 0) c.log.err(nd.line, "`invariant {s}`: not an output", .{c.tokText(nd.tok)});
+                if (s == null or (s.?.q & Q.out == 0 and s.?.q & Q.varying == 0)) c.log.err(nd.line, "`invariant {s}`: not an output", .{c.tokText(nd.tok)});
             },
             .block_decl => c.blockDecl(i),
             else => {},

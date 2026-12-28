@@ -108,7 +108,7 @@ pub const Answers = struct {
                 const which: usize = a.live[i];
                 const prompt = which / ask.each;
                 const size: u32 = @intCast(ask.prompts[prompt].len);
-                const own = a.begins[prompt] + size + @as(u32, @intCast(which % ask.each * a.longest));
+                const own = a.begins[prompt] + size + @as(u32, @intCast((which % ask.each) * a.longest));
                 line.tokens[i] = a.tokens[which * a.longest + n - 1];
                 line.segments[i] = .{ .start = @intCast(i), .end = @intCast(i + 1) };
                 a.places[i] = own + @as(u32, @intCast(n - 1));

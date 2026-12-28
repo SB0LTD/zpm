@@ -241,7 +241,7 @@ test "cut and damaged diagrams neither crash nor hang" {
     for (samples) |s| for (0..s.len) |n| {
         scene = .init(room.storage());
         d.draw(&work, s[0..n], sc.plain, &scene, &fault) catch |e| {
-            try t.expect(e == error.Bad and fault.what.len > 0 or e == error.TooLarge);
+            try t.expect((e == error.Bad and fault.what.len > 0) or e == error.TooLarge);
         };
     };
     var rng = std.Random.DefaultPrng.init(5);

@@ -2285,7 +2285,7 @@ pub fn Explain(comptime config: types.Config) type {
                     var min_rhs = clause_rels & right;
                     for (js.planner.specials[0..js.planner.special_count]) |*other| {
                         if (planner.overlap(left, other.syn_rhs)) {
-                            if (planner.overlap(clause_rels, other.syn_rhs) and (!planner.overlap(strict, other.min_rhs)) or other.kind == .full)
+                            if ((planner.overlap(clause_rels, other.syn_rhs) and (!planner.overlap(strict, other.min_rhs))) or other.kind == .full)
                                 min_lhs |= other.syn_lhs | other.syn_rhs;
                         }
                         if (planner.overlap(right, other.syn_rhs)) {

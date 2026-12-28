@@ -151,7 +151,7 @@ pub const Lexicon = struct {
         if (self.exact(word)) |found| if ((found.tier == .silver) == silver) return found;
         if (word.len < 2 or word.len > table.MAX_KEY) return null;
         var buffer: WordBuffer = undefined;
-        const other = std.ascii.lowerString(&buffer, word);
+        const other = loweredInto(&buffer, word);
         const capital = std.ascii.toUpper(other[0]);
         if (eql(other, word)) {
             if (capital == other[0]) return null;
@@ -230,7 +230,7 @@ pub const Lexicon = struct {
         var word = given;
         var name: ?bool = null;
         if (isUpper(word) and !self.gold(word)) {
-            word = std.ascii.lowerString(&buffer, word);
+            word = loweredInto(&buffer, word);
             name = class == Class.of("NNP");
         }
         var found = self.get(word, false);
@@ -409,7 +409,7 @@ pub const Lexicon = struct {
         var buffer: WordBuffer = undefined;
         var small: WordBuffer = undefined;
         if (word.len > buffer.len) return false;
-        const lower = std.ascii.lowerString(&buffer, word);
+        const lower = loweredInto(&buffer, word);
         if (word.len > 1 and !eql(word, lower) and lettersAndApostrophes(word) and
             (request.class != Class.of("NNP") or word.len > 7) and
             !self.gold(word) and !self.silverHas(word) and (isUpper(word) or isLower(word[1..])))
@@ -593,3 +593,8 @@ pub const Lexicon = struct {
         if (small_value == 1 or eql(unit[1], "pence")) _ = self.lookup(unit[1], .none, null, null, speech.out) else self.money(unit[1], speech.out);
     }
 };
+
+fn loweredInto(to: []u8, text: []const u8) []u8 {
+    for (to[0..text.len], text) |*c, x| c.* = std.ascii.toLower(x);
+    return to[0..text.len];
+}

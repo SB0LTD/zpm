@@ -213,7 +213,7 @@ pub const Decoder = struct {
                 if (stop.now()) return error.Cancelled;
                 some.layer(l, index);
             }
-            if (d.card.m != null or ask.scores == .none or ask.scores == .last and from + batch < n) continue;
+            if (d.card.m != null or ask.scores == .none or (ask.scores == .last and from + batch < n)) continue;
             const first = if (ask.scores == .last) some.rows.len - 1 else 0;
             some.normAll(m.norm);
             d.engine.product(&m.out, some.rows.len - first, d.normed[first * m.width ..], &.{}, scored[if (ask.scores == .last) 0 else from * m.vocabulary..]);
@@ -233,7 +233,7 @@ pub const Decoder = struct {
     }
     /// Whether the processor multiplies with this matrix of a layer.
     pub fn needs(d: *const Decoder, layer: usize, comptime name: []const u8) bool {
-        return layer < d.own or model.ofExperts(name) and expertsHere(d.m, d.plan, layer);
+        return layer < d.own or (model.ofExperts(name) and expertsHere(d.m, d.plan, layer));
     }
     /// What the card asks for when it does not have a layer's experts.
     const Host = struct {

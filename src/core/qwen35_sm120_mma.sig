@@ -49,7 +49,7 @@ pub const Results = [32][4]i32;
 pub fn fragments(a: *const A, b: *const B, af: *AFragments, bf: *BFragments) void {
     for (0..32) |lane| {
         const row = lane / 4;
-        const col = lane % 4 * 4;
+        const col = (lane % 4) * 4;
         @memcpy(&af[lane][0], a[row][col..][0..4]);
         @memcpy(&af[lane][1], a[row + 8][col..][0..4]);
         @memcpy(&af[lane][2], a[row][col + 16 ..][0..4]);
@@ -62,7 +62,7 @@ pub fn fragments(a: *const A, b: *const B, af: *AFragments, bf: *BFragments) voi
 pub fn reference(a: *const A, b: *const B, out: *Results) void {
     for (0..32) |lane| {
         const row = lane / 4;
-        const col = lane % 4 * 2;
+        const col = (lane % 4) * 2;
         for (0..4) |fragment| {
             var sum: i32 = 0;
             const ar = row + (fragment / 2) * 8;
@@ -672,7 +672,7 @@ fn q4ExactCachedWeightFragments(comptime lane: usize) []const u8 {
     }
     inline for (0..4) |i| {
         const addr = 184 + 2 * (i % 2);
-        const offset = (17 + lane / 2) * 256 + lane % 2 * 8 + i / 2 * 4;
+        const offset = (17 + lane / 2) * 256 + (lane % 2) * 8 + i / 2 * 4;
         source = source ++ std.fmt.comptimePrint("LDG.E.U8.CONSTANT R{d}, desc[UR4][R{d}.64+0x{x}]\n", .{ 116 + i, addr, offset });
     }
     inline for (0..4) |i| source = source ++ std.fmt.comptimePrint("IMAD R{d}, R{d}, 0x1001, RZ\n", .{ 116 + i, 116 + i });
@@ -727,7 +727,7 @@ fn compactExactRegisters(comptime source: []const u8) []const u8 {
             written += 1;
         }
         if (mapped >= 10) {
-            result[written] = '0' + @as(u8, @intCast(mapped / 10 % 10));
+            result[written] = '0' + @as(u8, @intCast((mapped / 10) % 10));
             written += 1;
         }
         result[written] = '0' + @as(u8, @intCast(mapped % 10));

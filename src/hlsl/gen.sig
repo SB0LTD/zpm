@@ -3025,7 +3025,7 @@ pub const Gen = struct {
     fn sysValue(name: []const u8) ?u32 {
         var up: [64]u8 = undefined;
         if (name.len > up.len) return null;
-        const u_ = std.ascii.upperString(&up, name);
+        const u_ = upperedInto(&up, name);
         for (sysnames) |s| if (std.mem.eql(u8, u_, s.s)) return s.v;
         if (std.mem.startsWith(u8, u_, "SV_")) return 0xffff;
         return null;
@@ -3231,7 +3231,7 @@ pub const Gen = struct {
     /// their own, no signature).
     fn computeInput(g: *Gen, t: u32, name: []const u8) Val {
         var up: [64]u8 = undefined;
-        const u_ = if (name.len <= up.len) std.ascii.upperString(&up, name) else name;
+        const u_ = if (name.len <= up.len) upperedInto(&up, name) else name;
         for (thread_inputs) |x| {
             if (!std.mem.eql(u8, u_, x.s)) continue;
             const ty_ = g.a.types[t];
@@ -3691,4 +3691,9 @@ pub fn fold(op: Op, a: u32, b: u32, c: u32) ?u32 {
         .countbits => @popCount(a),
         else => null,
     };
+}
+
+fn upperedInto(to: []u8, text: []const u8) []u8 {
+    for (to[0..text.len], text) |*c, x| c.* = std.ascii.toUpper(x);
+    return to[0..text.len];
 }

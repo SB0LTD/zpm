@@ -66,7 +66,7 @@ const Com = extern struct {
         return c.call(21, .{ @as(*const Guid, key), @as(u32, v) }) >= 0;
     }
     fn pair(c: *Com, key: *const Guid, a: u32, b: u32) bool {
-        return c.call(22, .{ @as(*const Guid, key), @as(u64, a) << 32 | b }) >= 0;
+        return c.call(22, .{ @as(*const Guid, key), (@as(u64, a) << 32) | b }) >= 0;
     }
     fn guid(c: *Com, key: *const Guid, v: *const Guid) bool {
         return c.call(24, .{ @as(*const Guid, key), @as(*const Guid, v) }) >= 0;

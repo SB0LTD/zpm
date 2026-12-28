@@ -1240,7 +1240,7 @@ pub const Parser = struct {
         if (e == NONE) return null;
         const n = p.a.nodes[e];
         return switch (n.kind) {
-            .lit_int => @as(i64, @intCast(@as(u64, n.b) << 32 | n.a)),
+            .lit_int => @as(i64, @intCast((@as(u64, n.b) << 32) | n.a)),
             .lit_float => @intFromFloat(@as(f32, @bitCast(n.a))),
             .lit_bool => n.a,
             .ident => blk: {

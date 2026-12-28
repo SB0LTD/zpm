@@ -27,7 +27,7 @@ pub const Dice = struct {
     }
     /// 0 up to n - 1.
     pub fn below(d: *Dice, n: u64) u64 {
-        return @intCast(@as(u128, d.next()) * n >> 64);
+        return @intCast((@as(u128, d.next()) * n) >> 64);
     }
     /// 0 up to, but not, 1.
     pub fn unit(d: *Dice) f64 {
@@ -138,8 +138,8 @@ pub fn value(r: *const Recipe, i: usize, seed: u64, row: u64, lookup: template.L
                 var raw: [16]u8 = undefined;
                 std.mem.writeInt(u64, raw[0..8], own, .big);
                 std.mem.writeInt(u64, raw[8..], d.next(), .big);
-                raw[6] = raw[6] & 0x0F | 0x40;
-                raw[8] = raw[8] & 0x3F | 0x80;
+                raw[6] = (raw[6] & 0x0F) | 0x40;
+                raw[8] = (raw[8] & 0x3F) | 0x80;
                 id = @constCast(rows.uuid(&b, raw));
             }
             if (upper) for (id) |*c| {

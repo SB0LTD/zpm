@@ -32,7 +32,7 @@ pub const Order = struct {
         const all = i - o.start;
         const j = if (o.block == 0) all else all % o.block;
         const v = j / (o.keys * o.head);
-        const k = j / o.head % o.keys;
+        const k = (j / o.head) % o.keys;
         return o.start + (all - j) + k * (o.per_key * o.head) + v * o.head + j % o.head;
     }
 };

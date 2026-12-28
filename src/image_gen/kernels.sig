@@ -86,7 +86,7 @@ inline fn silu(x: f32) f32 {
 pub inline fn value(kind: u32, data: u64, i: u32) f32 {
     if (kind == @intFromEnum(Type.q8_0)) {
         const b = at(u8, data + @as(u64, i / 32) * 34);
-        const d = @as(u16, b[0]) | @as(u16, b[1]) << 8;
+        const d = @as(u16, b[0]) | (@as(u16, b[1]) << 8);
         return @as(f32, @floatFromInt(@as(i8, @bitCast(b[2 + i % 32])))) * fromHalf(d);
     }
     if (kind == @intFromEnum(Type.q6_k)) {
@@ -97,11 +97,11 @@ pub inline fn value(kind: u32, data: u64, i: u32) f32 {
         const j = k % 128;
         const quarter: u3 = @intCast(j / 32);
         const lane = j % 32;
-        const low = @as(u32, b[half * 64 + (quarter & 1) * @as(u32, 32) + lane]) >> (if (quarter >= 2) 4 else 0) & 15;
-        const high = @as(u32, b[128 + half * 32 + lane]) >> (quarter * 2) & 3;
-        const q = @as(i32, @intCast(low | high << 4)) - 32;
+        const low = (@as(u32, b[half * 64 + (quarter & 1) * @as(u32, 32) + lane]) >> (if (quarter >= 2) 4 else 0)) & 15;
+        const high = (@as(u32, b[128 + half * 32 + lane]) >> (quarter * 2)) & 3;
+        const q = @as(i32, @intCast(low | (high << 4))) - 32;
         const scale: i32 = @as(i8, @bitCast(b[192 + k / 16]));
-        const d = @as(u16, b[208]) | @as(u16, b[209]) << 8;
+        const d = @as(u16, b[208]) | (@as(u16, b[209]) << 8);
         return fromHalf(d) * f32From(scale * q);
     }
     if (kind == @intFromEnum(Type.i8)) return f32From(at(i8, data)[i]);
@@ -125,7 +125,7 @@ pub const list = struct {
     /// n: width (a multiple of 4), rows that lie side by side, length of such
     /// a line.
     pub fn row_rms(i: u32, a: Args) void {
-        const x = at(@Vector(4, f32), a.p[0] + 4 * (@as(u64, i / a.n[1]) * a.n[2] + i % a.n[1] * a.n[0]));
+        const x = at(@Vector(4, f32), a.p[0] + 4 * (@as(u64, i / a.n[1]) * a.n[2] + (i % a.n[1]) * a.n[0]));
         var sums: @Vector(4, f32) = @splat(0);
         for (0..a.n[0] / 4) |k| {
             const four = x[k];
@@ -195,7 +195,7 @@ pub const list = struct {
     pub fn sort_heads(i: u32, a: Args) void {
         const lanes = a.n[0];
         const lane = i % lanes;
-        const token = i / lanes % a.n[4];
+        const token = (i / lanes) % a.n[4];
         const head = i / lanes / a.n[4];
         const x = at(f32, a.p[0] + 4 * (@as(u64, token) * a.n[3] + a.n[2] + head * lanes));
         if (a.p[3] == 0) return store(a.n[5], a.p[4], i, x[lane]);
@@ -218,7 +218,7 @@ pub const list = struct {
         const lanes = a.n[0];
         const half = lanes / 2;
         const lane = i % lanes;
-        const token = i / lanes % a.n[4];
+        const token = (i / lanes) % a.n[4];
         const head = i / lanes / a.n[4];
         const x = at(f32, a.p[0] + 4 * (@as(u64, token) * a.n[3] + a.n[2] + head * lanes));
         const other = if (lane < half) lane + half else lane - half;
@@ -274,7 +274,7 @@ pub const list = struct {
         const groups = a.n[2];
         const channels = a.n[1];
         const size = channels / groups;
-        const first = (a.n[4] + i / groups) * a.n[0] * channels + i % groups * size;
+        const first = (a.n[4] + i / groups) * a.n[0] * channels + (i % groups) * size;
         var sum: f32 = 0;
         var squares: f32 = 0;
         for (0..a.n[0]) |x| {
@@ -301,14 +301,14 @@ pub const list = struct {
     pub fn around(i: u32, a: Args) void {
         const channels = a.n[2];
         const c = i % channels;
-        const place = i / channels % 9;
+        const place = (i / channels) % 9;
         const pixel = i / channels / 9;
         const step = a.n[5];
         const pad: u32 = if (step == 1 or a.n[9] != 0) 1 else 0;
         const zoom: u32 = a.n[6];
         // One more than the place, so that it stays above zero.
         const y = (a.n[4] + pixel / a.n[7]) * step + place / 3 + 1 - pad;
-        const x = pixel % a.n[7] * step + place % 3 + 1 - pad;
+        const x = (pixel % a.n[7]) * step + place % 3 + 1 - pad;
         var v: f32 = 0;
         if (y >= 1 and x >= 1 and y <= a.n[1] * zoom and x <= a.n[0] * zoom) {
             v = load(a.n[3], a.p[0], (((y - 1) / zoom) * a.n[0] + (x - 1) / zoom) * channels + c);
@@ -327,7 +327,7 @@ pub const list = struct {
         const inputs = a.n[0];
         const places = a.n[1];
         const c = i % inputs;
-        const place = i / inputs % places;
+        const place = (i / inputs) % places;
         const o = i / inputs / places;
         store(a.n[3], a.p[1], i, load(a.n[2], a.p[0], (o * inputs + c) * places + place));
     }
@@ -481,8 +481,8 @@ pub const list = struct {
         const side = a.n[5];
         const places = side * side;
         const c = i % channels;
-        const place = i / channels % places;
-        const picture = i / channels / places % 3;
+        const place = (i / channels) % places;
+        const picture = (i / channels / places) % 3;
         const pixel = i / channels / places / 3;
         // One more than the place, so that it stays above zero.
         const y = a.n[4] + pixel / a.n[0] + place / side + 1 - side / 2;
@@ -501,7 +501,7 @@ pub const list = struct {
         const deep = a.n[1];
         const side = a.n[3];
         const o = i % deep;
-        const x = i / deep % wide;
+        const x = (i / deep) % wide;
         const y = i / deep / wide;
         const k = ((o * a.n[4] + a.n[5]) * side + y % side) * side + x % side;
         const again = deep * a.n[4] * side * side / a.n[2];
@@ -520,7 +520,7 @@ pub const list = struct {
         const factor = a.n[4] * side * side;
         const size = a.n[2] * factor / deep;
         const o = i % deep;
-        const x = i / deep % wide;
+        const x = (i / deep) % wide;
         const y = i / deep / wide;
         var sum: f32 = 0;
         for (0..size) |g| {
@@ -528,7 +528,7 @@ pub const list = struct {
             const within = k % factor;
             const from = a.p[1 + within / (side * side)];
             if (from == 0) continue;
-            const v = y * side + within / side % side;
+            const v = y * side + (within / side) % side;
             const u = x * side + within % side;
             sum += load(a.n[5], from, (v * wide * side + u) * a.n[2] + k / factor);
         }

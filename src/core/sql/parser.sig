@@ -8564,7 +8564,7 @@ pub fn Parser(comptime config: types.Config) type {
                     const raw = self.current.raw(self.source);
                     var lowered: [64]u8 = undefined;
                     if (raw.len > lowered.len) return error.Syntax;
-                    const option = std.ascii.lowerString(&lowered, raw);
+                    const option = loweredInto(&lowered, raw);
                     try self.advance();
                     _ = try self.comparison();
                     if (std.mem.eql(u8, option, "__pg__is_not_null")) return self.syntaxMessage(at, "option name \"{s}\" cannot be used in XMLTABLE", .{option});
@@ -9955,4 +9955,9 @@ pub fn Parser(comptime config: types.Config) type {
             return node;
         }
     };
+}
+
+fn loweredInto(to: []u8, text: []const u8) []u8 {
+    for (to[0..text.len], text) |*c, x| c.* = std.ascii.toLower(x);
+    return to[0..text.len];
 }

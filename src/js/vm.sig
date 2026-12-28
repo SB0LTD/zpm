@@ -924,7 +924,7 @@ pub const Vm = struct {
         while (true) {
             if (a.isNumber() and b.isNumber()) return a.asNum() == b.asNum();
             if (a.isNullish() or b.isNullish()) return a.isNullish() and b.isNullish();
-            if (a.isString() and b.isString() or a.isObject() and b.isObject() or a.isSymbol() or b.isSymbol()) {
+            if ((a.isString() and b.isString()) or (a.isObject() and b.isObject()) or a.isSymbol() or b.isSymbol()) {
                 if (a.isSymbol() and b.isObject()) {
                     b = try vm.toPrimitive(b, .default);
                     continue;

@@ -67,7 +67,7 @@ inline fn toBrain(x: f32) u32 {
 }
 /// Two at once; a tie goes away from zero, which costs less to do.
 inline fn twoBrains(x: f32, y: f32) u32 {
-    return (@as(u32, @bitCast(x)) +% 0x8000) >> 16 | ((@as(u32, @bitCast(y)) +% 0x8000) & 0xffff0000);
+    return ((@as(u32, @bitCast(x)) +% 0x8000) >> 16) | ((@as(u32, @bitCast(y)) +% 0x8000) & 0xffff0000);
 }
 inline fn toHalf(x: f32) u32 {
     return @as(u16, @bitCast(@as(f16, @floatCast(x))));
@@ -120,8 +120,8 @@ pub inline fn fetch(comptime kind: Kind, line: u64, n: u32, k: u32) Raw {
         .f16, .bf16 => .{ 8, line + 2 * k },
         .q8_0 => .{ 4, line + k },
         .q4_0 => .{ 2, line + k / 2 },
-        .q4_k => .{ 2, line + 144 * b + 16 + k % 256 / 2 },
-        .q5_k => .{ 2, line + 176 * b + 48 + k % 256 / 2 },
+        .q4_k => .{ 2, line + 144 * b + 16 + (k % 256) / 2 },
+        .q5_k => .{ 2, line + 176 * b + 48 + (k % 256) / 2 },
         .q6_k => .{ 4, line + k / 128 * 64 },
     };
     inline for (UpTo(pieces).all) |i| r.data[i] = eight(from + 16 * i);
@@ -147,10 +147,10 @@ pub inline fn fetch(comptime kind: Kind, line: u64, n: u32, k: u32) Raw {
 inline fn scales(s: Eight, j: u32) [2]f32 {
     // Six bits each; of the last four parts the upper two bits stand above
     // the first four parts.
-    const by: u5 = @intCast(j % 4 * 8);
-    const first = [2]u32{ s[1] >> by & 63, s[2] >> by & 63 };
+    const by: u5 = @intCast((j % 4) * 8);
+    const first = [2]u32{ (s[1] >> by) & 63, (s[2] >> by) & 63 };
     const mixed = s[3] >> by;
-    const last = [2]u32{ mixed & 15 | (s[1] >> by & 0xc0) >> 2, mixed >> 4 & 15 | (s[2] >> by & 0xc0) >> 2 };
+    const last = [2]u32{ (mixed & 15) | (((s[1] >> by) & 0xc0) >> 2), ((mixed >> 4) & 15) | (((s[2] >> by) & 0xc0) >> 2) };
     const got = if (j < 4) first else last;
     return .{ half(s[0]) * real(got[0]), half(s[0] >> 16) * real(got[1]) };
 }
@@ -164,17 +164,17 @@ inline fn bytesOf(comptime kind: Kind, r: *const Raw, k: u32) Bytes {
         .f16, .bf16 => comptime unreachable,
         // Signed ones are moved up, so that all count from nothing.
         .q8_0 => r.data[i / 4][i % 4] ^ 0x80808080,
-        .q4_0 => r.data[i / 8][i % 4] >> (i % 8 / 4 * 4) & low,
-        .q4_k => r.data[i % 8 / 4][i % 4] >> (i / 8 * 4) & low,
-        .q5_k => r.data[i % 8 / 4][i % 4] >> (i / 8 * 4) & low |
-            (r.data[2 + i % 8 / 4][i % 4] >> @as(u5, @intCast(k % 256 / 32 + i / 8)) & 0x01010101) << 4,
+        .q4_0 => (r.data[i / 8][i % 4] >> ((i % 8) / 4 * 4)) & low,
+        .q4_k => (r.data[(i % 8) / 4][i % 4] >> (i / 8 * 4)) & low,
+        .q5_k => ((r.data[(i % 8) / 4][i % 4] >> (i / 8 * 4)) & low) |
+            (((r.data[2 + (i % 8) / 4][i % 4] >> @as(u5, @intCast((k % 256) / 32 + i / 8))) & 0x01010101) << 4),
         // Four parts of 32: two in the lower halves, two in the upper.
-        .q6_k => r.data[i / 4][i % 4] >> @as(u5, @intCast(k % 128 / 64 * 4)) & low |
-            (r.data[4 + i % 8 / 4][i % 4] >> @as(u5, @intCast(k % 128 / 64 * 4 + i / 8 * 2)) & 0x03030303) << 4,
+        .q6_k => ((r.data[i / 4][i % 4] >> @as(u5, @intCast((k % 128) / 64 * 4))) & low) |
+            (((r.data[4 + (i % 8) / 4][i % 4] >> @as(u5, @intCast((k % 128) / 64 * 4 + i / 8 * 2))) & 0x03030303) << 4),
     };
     inline for (UpTo(2).all) |p| {
         const s: [2]f32 = switch (kind) {
-            .q4_k, .q5_k => scales(r.side, k % 256 / 32 + p),
+            .q4_k, .q5_k => scales(r.side, (k % 256) / 32 + p),
             .q8_0, .q4_0 => .{ half(r.side[0] >> (p * 16)), 0 },
             else => undefined,
         };
@@ -197,7 +197,7 @@ pub inline fn open(comptime kind: Kind, r: *const Raw, k: u32) [64]f32 {
     var out: [64]f32 = undefined;
     if (kind == .f16 or kind == .bf16) {
         inline for (UpTo(64).all) |i| {
-            const x = r.data[i / 8][i % 8 / 2] >> (i % 2 * 16) & 0xffff;
+            const x = (r.data[i / 8][(i % 8) / 2] >> ((i % 2) * 16)) & 0xffff;
             out[i] = if (kind == .f16) half(x) else brain(x);
         }
         return out;
@@ -210,8 +210,8 @@ pub inline fn open(comptime kind: Kind, r: *const Raw, k: u32) [64]f32 {
         const offset = b.offset[g] - scale;
         inline for (UpTo(16).all) |i| {
             const word = b.words[g * 4 + i / 4];
-            const moved = if (i % 4 < 2) word << (15 - i % 4 * 8) else word >> (i % 4 * 8 - 15);
-            out[g * 16 + i] = @mulAdd(f32, @bitCast(moved & 0x7f8000 | 0x3f800000), scale, offset);
+            const moved = if (i % 4 < 2) word << (15 - (i % 4) * 8) else word >> ((i % 4) * 8 - 15);
+            out[g * 16 + i] = @mulAdd(f32, @bitCast((moved & 0x7f8000) | 0x3f800000), scale, offset);
         }
     }
     return out;
@@ -237,8 +237,8 @@ const Column = struct {
         inline for (UpTo(64).all) |i| {
             c.sums[i / 16] += x[i];
             const whole: u32 = @bitCast(@as(i32, @intFromFloat(@round(x[i] * by))));
-            c.low[i / 4] |= (whole & 255) << (i % 4 * 8);
-            c.high[i / 4] |= (whole >> 8 & 255) << (i % 4 * 8);
+            c.low[i / 4] |= (whole & 255) << ((i % 4) * 8);
+            c.high[i / 4] |= ((whole >> 8) & 255) << ((i % 4) * 8);
         }
         return c;
     }
@@ -293,7 +293,7 @@ pub const list = struct {
     pub fn turn(i: u32, a: Args) void {
         const pairs = a.n[0] / 2;
         const pair = i % pairs;
-        const head = i / pairs % a.n[1];
+        const head = (i / pairs) % a.n[1];
         const row = i / pairs / a.n[1];
         const turned = pair < a.n[7];
         const side = turned and a.n[3] == 0;
@@ -324,7 +324,7 @@ pub const list = struct {
     pub fn keep(i: u32, a: Args) void {
         const blocks = a.n[0] / 32;
         const b = i % blocks;
-        const head = i / blocks % a.n[1];
+        const head = (i / blocks) % a.n[1];
         const row = i / blocks / a.n[1];
         var x: [32]f32 = undefined;
         var most: f32 = 0;
@@ -332,7 +332,7 @@ pub const list = struct {
         inline for (UpTo(4).all) |j| {
             const got = eight(from + 16 * j);
             inline for (UpTo(8).all) |k| {
-                const v = half(got[k / 2] >> (k % 2 * 16));
+                const v = half(got[k / 2] >> ((k % 2) * 16));
                 x[j * 8 + k] = v;
                 if (@abs(v) > @abs(most)) most = v;
             }
@@ -500,15 +500,15 @@ inline fn tensor(comptime kind: []const u8, a: [4]u32, b: [2]u32, c: *[4]f32) vo
 const Hold = struct {
     /// a[row][k], for the i-th register: two values, at k and k + 1.
     inline fn a(lane: u32, i: u32) [2]u32 {
-        return .{ lane / 4 + (i & 1) * 8, lane % 4 * 2 + (i >> 1) * 8 };
+        return .{ lane / 4 + (i & 1) * 8, (lane % 4) * 2 + (i >> 1) * 8 };
     }
     /// b[k][column]: two values, at k and k + 1.
     inline fn b(lane: u32, i: u32) [2]u32 {
-        return .{ lane % 4 * 2 + i * 8, lane / 4 };
+        return .{ (lane % 4) * 2 + i * 8, lane / 4 };
     }
     /// c[row][column], one value for each register.
     inline fn c(lane: u32, i: u32) [2]u32 {
-        return .{ lane / 4 + (i >> 1) * 8, lane % 4 * 2 + (i & 1) };
+        return .{ lane / 4 + (i >> 1) * 8, (lane % 4) * 2 + (i & 1) };
     }
 };
 
@@ -730,7 +730,7 @@ pub const teams = struct {
             }
             inline fn run(t: u32, group: u32, a: Args, s: Shared) void {
                 const down = (a.n[2] + side - 1) / side;
-                const row = group % down * side;
+                const row = (group % down) * side;
                 const column = group / down * side;
                 const line = lineOf(a.n[0]);
                 var c: [4][8][4]f32 = @splat(@splat(@splat(0)));
@@ -754,7 +754,7 @@ pub const teams = struct {
                         var r: [8][2]u32 = undefined;
                         inline for (UpTo(8).all) |n| inline for (UpTo(2).all) |i| {
                             const h = Hold.b(t % 32, i);
-                            r[n][i] = @bitCast(s[(side + t / 32 % 2 * 64 + n * 8 + h[1]) * pitch + step * 8 + h[0] / 2]);
+                            r[n][i] = @bitCast(s[(side + ((t / 32) % 2) * 64 + n * 8 + h[1]) * pitch + step * 8 + h[0] / 2]);
                         };
                         inline for (UpTo(4).all) |m| {
                             var l: [4]u32 = undefined;
@@ -770,7 +770,7 @@ pub const teams = struct {
                 inline for (UpTo(4).all) |m| inline for (UpTo(8).all) |n| inline for (UpTo(4).all) |i| {
                     const h = Hold.c(t % 32, i);
                     const y = row + t / 64 * 64 + m * 16 + h[0];
-                    const x = column + t / 32 % 2 * 64 + n * 8 + h[1];
+                    const x = column + ((t / 32) % 2) * 64 + n * 8 + h[1];
                     if (y < a.n[2] and x < a.n[1]) {
                         const add = if (a.p[2] != 0) at(f32, a.p[2])[x] else 0;
                         at(f32, a.p[3] + 4 * (@as(u64, y) * a.n[5] + x))[0] = c[m][n][i] + add;
@@ -823,9 +823,9 @@ pub const teams = struct {
             /// Still without the scale.
             inline fn number(c: *const @This(), comptime i: u32) f32 {
                 return switch (kind) {
-                    .f16 => half(c.data[i / 8][i % 8 / 2] >> (i % 2 * 16)),
-                    .q8 => byte(c.data[i / 16][i % 16 / 4] >> (i % 4 * 8)),
-                    .q4 => real(c.data[0][i / 8] >> (i % 8 * 4) & 15) - 8,
+                    .f16 => half(c.data[i / 8][(i % 8) / 2] >> ((i % 2) * 16)),
+                    .q8 => byte(c.data[i / 16][(i % 16) / 4] >> ((i % 4) * 8)),
+                    .q4 => real((c.data[0][i / 8] >> ((i % 8) * 4)) & 15) - 8,
                 };
             }
             inline fn byte(x: u32) f32 {
@@ -839,13 +839,13 @@ pub const teams = struct {
                 var x: [8]f32 = undefined;
                 if (kind == .q8) {
                     const got = at(@Vector(2, u32), from)[0];
-                    inline for (UpTo(8).all) |i| x[i] = byte(got[i / 4] >> (i % 4 * 8)) * scale;
+                    inline for (UpTo(8).all) |i| x[i] = byte(got[i / 4] >> ((i % 4) * 8)) * scale;
                 } else {
                     const got = at(u32, from)[0];
-                    inline for (UpTo(8).all) |i| x[i] = (real(got >> (i * 4) & 15) - 8) * scale;
+                    inline for (UpTo(8).all) |i| x[i] = (real((got >> (i * 4)) & 15) - 8) * scale;
                 }
                 var out: Eight = undefined;
-                inline for (UpTo(4).all) |i| out[i] = toHalf(x[2 * i]) | toHalf(x[2 * i + 1]) << 16;
+                inline for (UpTo(4).all) |i| out[i] = toHalf(x[2 * i]) | (toHalf(x[2 * i + 1]) << 16);
                 return out;
             }
         };
@@ -873,8 +873,8 @@ pub const teams = struct {
             }
             inline fn run(t: u32, index: u32, a: Args, s: Shared) void {
                 const parts = (a.n[6] + part - 1) / part;
-                const first = index % parts * part;
-                const head = index / parts % a.n[3];
+                const first = (index % parts) * part;
+                const head = (index / parts) % a.n[3];
                 const query = index / parts / a.n[3];
                 const size = a.n[2];
                 const C = Cell(kind);
@@ -979,21 +979,21 @@ pub const teams = struct {
                 var x: [count / 8]Eight = undefined;
                 inline for (UpTo(count / 8).all) |i| {
                     const piece = t + i * threads;
-                    const inside = piece / 16 < rows and lane + piece % 16 * 8 < size;
+                    const inside = piece / 16 < rows and lane + (piece % 16) * 8 < size;
                     const row = @min(piece / 16, rows - 1);
-                    const got = Cell(as).halves(from, size, places, place + row, @min(lane + piece % 16 * 8, size - 8));
+                    const got = Cell(as).halves(from, size, places, place + row, @min(lane + (piece % 16) * 8, size - 8));
                     x[i] = if (inside) got else @splat(0);
                 }
                 inline for (UpTo(count / 8).all) |i| {
                     const piece = t + i * threads;
-                    putEight(s, start + piece / 16 * pitch + piece % 16 * 4, x[i]);
+                    putEight(s, start + piece / 16 * pitch + (piece % 16) * 4, x[i]);
                 }
             }
             inline fn run(t: u32, group: u32, a: Args, s: Shared) void {
                 const tiles = (a.n[0] + queries - 1) / queries;
                 const parts = (a.n[6] + part - 1) / part;
-                const query = group % tiles * queries;
-                const first = group / tiles % parts * part;
+                const query = (group % tiles) * queries;
+                const first = ((group / tiles) % parts) * part;
                 const head = group / tiles / parts;
                 const size = a.n[2];
                 const rows = @min(queries, a.n[0] - query);
@@ -1065,7 +1065,7 @@ pub const teams = struct {
                             const x = exp(from[q * 2] - most[q]);
                             const y = exp(from[q * 2 + 1] - most[q]);
                             sum[q] += x + y;
-                            p[i] = toHalf(x) | toHalf(y) << 16;
+                            p[i] = toHalf(x) | (toHalf(y) << 16);
                         }
                         inline for (UpTo(16).all) |n| if (first + n * 8 < size) {
                             var v: [2]u32 = undefined;
@@ -1081,9 +1081,9 @@ pub const teams = struct {
                 inline for (UpTo(2).all) |q| {
                     const all = sum[q] + other(sum[q], 1);
                     const by = 1 / (all + other(all, 2));
-                    const row = query + t / 32 * 16 + t % 32 / 4 + q * 8;
+                    const row = query + t / 32 * 16 + (t % 32) / 4 + q * 8;
                     if (row < a.n[0]) inline for (UpTo(16).all) |n| inline for (UpTo(2).all) |i| {
-                        const lane = first + n * 8 + t % 4 * 2 + i;
+                        const lane = first + n * 8 + (t % 4) * 2 + i;
                         if (lane < a.n[6]) store(a.n[8], a.p[3], @as(u64, row) * a.n[5] + head * a.n[6] + lane, out[n][q * 2 + i] * by);
                     };
                 }
@@ -1094,10 +1094,10 @@ pub const teams = struct {
                 const to: Halves = @ptrCast(s + v_start);
                 inline for (UpTo(4).all) |i| {
                     const piece = t + i * threads;
-                    const lane = first + piece % 16 * 8;
+                    const lane = first + (piece % 16) * 8;
                     const got = Cell(kind).halves(from, size, places, place + @min(piece / 16, rows - 1), @min(lane, size - 8));
                     const x: Eight = if (piece / 16 < rows and lane < size) got else @splat(0);
-                    inline for (UpTo(8).all) |j| to[(piece % 16 * 8 + j) * v_pitch * 2 + piece / 16] = @truncate(x[j / 2] >> (j % 2 * 16));
+                    inline for (UpTo(8).all) |j| to[((piece % 16) * 8 + j) * v_pitch * 2 + piece / 16] = @truncate(x[j / 2] >> ((j % 2) * 16));
                 }
             }
         };

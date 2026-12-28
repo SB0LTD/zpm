@@ -41,8 +41,8 @@ pub fn fromF64(vm: *Vm, x: f64) Error!Value {
     }
     if (@abs(x) < 1e30) return fromInt(vm, @as(i128, @intFromFloat(x)));
     const bits: u64 = @bitCast(x);
-    const exp: u32 = @intCast((bits >> 52 & 0x7FF) - 1075);
-    const m = try fromInt(vm, @as(i128, bits & 0xF_FFFF_FFFF_FFFF | 1 << 52));
+    const exp: u32 = @intCast(((bits >> 52) & 0x7FF) - 1075);
+    const m = try fromInt(vm, @as(i128, (bits & 0xF_FFFF_FFFF_FFFF) | (1 << 52)));
     const r = (try shift(vm, m.asBig(), exp)).asBig();
     r.neg = @intFromBool(x < 0);
     return Value.big(r);
@@ -56,7 +56,7 @@ pub fn toF64(b: *BigInt) f64 {
     var i = d.len;
     while (i > from_) {
         i -= 1;
-        m = m << 32 | d[i];
+        m = (m << 32) | d[i];
     }
     for (d[0..from_]) |x| if (x != 0) {
         m |= 1;
@@ -144,7 +144,7 @@ pub fn toString(vm: *Vm, b: *BigInt, base: u32) Error!*val.String {
         var i = d.len;
         while (i > 0) {
             i -= 1;
-            const x = rem << 32 | d[i];
+            const x = (rem << 32) | d[i];
             d[i] = @intCast(x / chunk);
             rem = x % chunk;
         }
@@ -270,10 +270,10 @@ fn divide(vm: *Vm, a: *BigInt, b: *BigInt) Error!Division {
     var k = q.len;
     while (k > 0) {
         k -= 1;
-        const top = @as(u64, u[k + n]) << 32 | u[k + n - 1];
+        const top = (@as(u64, u[k + n]) << 32) | u[k + n - 1];
         var g = top / v[n - 1];
         var rest = top % v[n - 1];
-        while (g > 0xFFFF_FFFF or (n > 1 and g * v[n - 2] > (rest << 32 | u[k + n - 2]))) {
+        while (g > 0xFFFF_FFFF or (n > 1 and g * v[n - 2] > ((rest << 32) | u[k + n - 2]))) {
             g -= 1;
             rest += v[n - 1];
             if (rest > 0xFFFF_FFFF) break;
@@ -302,7 +302,7 @@ fn divide(vm: *Vm, a: *BigInt, b: *BigInt) Error!Division {
         q.digits()[k] = @truncate(g);
     }
     if (s > 0) for (0..u.len) |i| {
-        u[i] = u[i] >> s | (if (i + 1 < u.len) u[i + 1] << @intCast(32 - @as(u6, s)) else 0);
+        u[i] = (u[i] >> s) | (if (i + 1 < u.len) u[i + 1] << @intCast(32 - @as(u6, s)) else 0);
     };
     q.neg = a.neg ^ b.neg;
     r.neg = a.neg;
@@ -312,7 +312,7 @@ fn shl(out: []u32, in: []const u32, s: u5) void {
     var carry: u32 = 0;
     for (out, 0..) |*o, i| {
         const x = if (i < in.len) in[i] else 0;
-        o.* = x << s | carry;
+        o.* = (x << s) | carry;
         carry = if (s == 0) 0 else x >> @intCast(32 - @as(u6, s));
     }
 }
@@ -335,7 +335,7 @@ fn shift(vm: *Vm, a: *BigInt, n: i64) Error!Value {
     for (d[0..words]) |x| lost = lost or x != 0;
     if (s > 0 and d[words] << @intCast(32 - @as(u6, s)) != 0) lost = true;
     for (r.digits(), words..) |*o, i| {
-        o.* = d[i] >> s | (if (s > 0 and i + 1 < d.len) d[i + 1] << @intCast(32 - @as(u6, s)) else 0);
+        o.* = (d[i] >> s) | (if (s > 0 and i + 1 < d.len) d[i + 1] << @intCast(32 - @as(u6, s)) else 0);
     }
     r.neg = a.neg;
     const t = trimmed(r);
@@ -421,7 +421,7 @@ pub fn wrap(vm: *Vm, bits: u32, b: *BigInt, signed: bool) Error!Value {
     complement(b, d);
     const w = bits / 32;
     const s: u5 = @intCast(bits % 32);
-    const neg = signed and d[(bits - 1) / 32] >> @intCast((bits - 1) % 32) & 1 == 1;
+    const neg = signed and (d[(bits - 1) / 32] >> @intCast((bits - 1) % 32)) & 1 == 1;
     d[w] &= (@as(u32, 1) << s) - 1;
     for (d[w + 1 ..]) |*o| o.* = 0;
     if (neg) {

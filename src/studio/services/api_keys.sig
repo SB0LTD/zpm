@@ -259,7 +259,7 @@ test "api_keys: create, check, expire, store, revoke" {
     try testing.expect(std.mem.startsWith(u8, &key, prefix));
     const now = sys.unixMs();
     try testing.expectEqual(Access.models, ring.check(&key, now).?.access);
-    try testing.expectEqual(Access.inference, ring.check(&key2, now + 1 << 50).?.access);
+    try testing.expectEqual(Access.inference, ring.check(&key2, (now + 1) << 50).?.access);
     try testing.expect(ring.check(&key, now + 8 * 86_400_000) == null);
     for (0..key.len) |i| {
         var bad = key;

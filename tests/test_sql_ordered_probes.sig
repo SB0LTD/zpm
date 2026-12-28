@@ -22,7 +22,7 @@ fn resumed(reader:u16,source:[]const u8,wanted:[]const i64) !void {
 pub fn main() !void {
     try db.execute("CREATE TABLE t (id INT PRIMARY KEY,g INT,v INT)",&result);
     var text:[256]u8=undefined;
-    for(0..96)|slot|{const id=slot*37%96;try db.execute(try std.fmt.bufPrint(&text,"INSERT INTO t VALUES ({d},{d},{d})",.{id,id%4,96-id}),&result);}
+    for(0..96)|slot|{const id=(slot*37)%96;try db.execute(try std.fmt.bufPrint(&text,"INSERT INTO t VALUES ({d},{d},{d})",.{id,id%4,96-id}),&result);}
     try check(db.tables[0].column_order[0].state==.unordered);
     try ids("SELECT id FROM t WHERE g = 3 ORDER BY id LIMIT 8",&.{3,7,11,15,19,23,27,31},null);
     try check(db.workspace.query.read_stats.key_successes==1 and db.workspace.query.read_stats.key_probes==32);

@@ -667,7 +667,7 @@ fn base64(s: []const u8, out: []u8) []const u8 {
             '=' => break,
             else => continue,
         };
-        bits = bits << 6 | v;
+        bits = (bits << 6) | v;
         have += 6;
         if (have >= 8) {
             have -= 8;

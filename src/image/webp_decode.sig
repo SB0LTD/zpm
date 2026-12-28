@@ -182,7 +182,7 @@ fn mask(info: *const Info, room: *lossless.Room, to: []u8) Error!void {
         },
         else => return error.Corrupt,
     }
-    const how = kind >> 2 & 3;
+    const how = (kind >> 2) & 3;
     if (how == 0) return;
     for (0..info.high) |y| for (0..w) |x| {
         const at = (y * w + x) * 4 + 3;

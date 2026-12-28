@@ -1431,7 +1431,7 @@ pub const Ui = struct {
         const cap = ui.sys.metrics(style).cap_height / 2;
         it = ui.sys.wrapper(t.text, style, w);
         while (it.next() catch null) |line| : (y += lead) {
-            const x = ui.sys.lineX(t.text, line, style, r.x + 10, w, .start) catch r.x + 10;
+            const x = ui.sys.lineX(t.text, line, style, r.x + 10, w, .start) catch (r.x + 10);
             ui.ok(ui.sys.drawLine(ui.list, x, y + cap, t.text, line.range(), style, ui.theme.text));
         }
         ui.record(0, "tooltip", r, true, .{ .role = .tooltip, .label = t.text }, false);

@@ -1025,7 +1025,7 @@ const Build = struct {
                 if (look(css, "stop-opacity") orelse by_class[1] orelse attr(d, c, "stop-opacity")) |t| a = std.math.clamp(length(t, 1, 0) orelse 1, 0, 1);
                 a *= rgb.a;
                 const least = if (v.count == 0) 0 else d.stops[d.n_stops - 1].at;
-                d.stops[d.n_stops] = .{ .at = std.math.clamp(length(attr(d, c, "offset") orelse "0", 1, 0) orelse 0, least, 1), .c = .{ @as(f32, @floatFromInt(rgb.rgb >> 16)) / 255 * a, @as(f32, @floatFromInt(rgb.rgb >> 8 & 0xFF)) / 255 * a, @as(f32, @floatFromInt(rgb.rgb & 0xFF)) / 255 * a, a } };
+                d.stops[d.n_stops] = .{ .at = std.math.clamp(length(attr(d, c, "offset") orelse "0", 1, 0) orelse 0, least, 1), .c = .{ @as(f32, @floatFromInt(rgb.rgb >> 16)) / 255 * a, @as(f32, @floatFromInt((rgb.rgb >> 8) & 0xFF)) / 255 * a, @as(f32, @floatFromInt(rgb.rgb & 0xFF)) / 255 * a, a } };
                 d.n_stops += 1;
                 v.count += 1;
             }
@@ -1331,7 +1331,7 @@ fn build(d: *Doc, src: []const u8, glyphs: Glyphs, fault: *Fault) Error!void {
     const lh: ?f32 = if (h) |s| (if (std.mem.endsWith(u8, s, "%")) null else length(s, 100, 16)) else null;
     const b0 = box orelse [2]f32{ lw orelse 300, lh orelse 150 };
     d.w = lw orelse if (lh) |x| x * b0[0] / b0[1] else b0[0];
-    d.h = lh orelse d.w * b0[1] / b0[0];
+    d.h = lh orelse ((d.w * b0[1]) / b0[0]);
     if (!(d.w > 0 and d.h > 0) or d.w > 20000 or d.h > 20000 or d.w / d.h > 200 or d.h / d.w > 200) return t.r.badAt(0, "the size of the picture is not usable");
     var b: Build = .{ .d = d, .glyphs = glyphs };
     try b.visit(d.root, .{}, .{}, .{ .w = d.w, .h = d.h }, NONE, 0);
@@ -1590,7 +1590,7 @@ pub const Draw = struct {
         if (k.paint == .solid) {
             const c = k.paint.solid;
             const a = c.a * k.alpha;
-            solid = .{ @as(f32, @floatFromInt(c.rgb >> 16)) / 255 * a, @as(f32, @floatFromInt(c.rgb >> 8 & 0xFF)) / 255 * a, @as(f32, @floatFromInt(c.rgb & 0xFF)) / 255 * a, a };
+            solid = .{ @as(f32, @floatFromInt(c.rgb >> 16)) / 255 * a, @as(f32, @floatFromInt((c.rgb >> 8) & 0xFF)) / 255 * a, @as(f32, @floatFromInt(c.rgb & 0xFF)) / 255 * a, a };
         }
         const inv = (Matrix{ .a = 1 / k.scale.a, .d = 1 / k.scale.d });
         for (from..to) |x| {

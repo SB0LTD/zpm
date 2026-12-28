@@ -397,7 +397,7 @@ pub fn Eval(comptime config: types.Config) type {
             switch (n.relation) {
                 0 => {
                     if (n.integer < 0 or n.integer >= frame.count) return error.UnsupportedStatement;
-                    if (frame.lazy) |lazy| if (n.integer < 64 and lazy.pending >> @intCast(n.integer) & 1 != 0) try lazy.value(lazy.ptr, @intCast(n.integer));
+                    if (frame.lazy) |lazy| if (n.integer < 64 and (lazy.pending >> @intCast(n.integer)) & 1 != 0) try lazy.value(lazy.ptr, @intCast(n.integer));
                     return frame.cells[@intCast(n.integer)];
                 },
                 1 => return if (frame.new) |row| row[n.column] else .null_value,

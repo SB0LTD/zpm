@@ -187,7 +187,7 @@ const index = blk: {
     break :blk t;
 };
 fn hash(cp: u21) usize {
-    return (@as(usize, cp) *% 0x9E37_79B1 >> 7) % SLOTS;
+    return ((@as(usize, cp) *% 0x9E37_79B1) >> 7) % SLOTS;
 }
 
 pub fn find(cp: u21) ?Sign {

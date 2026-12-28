@@ -67,7 +67,7 @@ pub const File = struct {
     pub fn open(b: []const u8, room: []u32) ?File {
         var i: usize = 0;
         while (b.len - i > 10 and std.mem.eql(u8, b[i..][0..3], "ID3")) {
-            const n = @as(usize, b[i + 6] & 127) << 21 | @as(usize, b[i + 7] & 127) << 14 | @as(usize, b[i + 8] & 127) << 7 | (b[i + 9] & 127);
+            const n = (@as(usize, b[i + 6] & 127) << 21) | (@as(usize, b[i + 7] & 127) << 14) | (@as(usize, b[i + 8] & 127) << 7) | (b[i + 9] & 127);
             i = @min(b.len, i + 10 + n + (if (b[i + 5] & 0x10 != 0) @as(usize, 10) else 0));
         }
         // Two in a row are no chance.
@@ -87,7 +87,7 @@ pub const File = struct {
             if (p + 8 <= b.len) {
                 const has = b[p + 7];
                 var q = p + 8;
-                for ([_]usize{ 4, 4, 100, 4 }, 0..) |l, k| if (has >> @as(u3, @intCast(k)) & 1 != 0) {
+                for ([_]usize{ 4, 4, 100, 4 }, 0..) |l, k| if ((has >> @as(u3, @intCast(k))) & 1 != 0) {
                     q += l;
                 };
                 if (q + 24 <= b.len and q + 24 <= i + first.size) {
@@ -146,7 +146,7 @@ const Bits = struct {
         if (i + 5 <= s.b.len) {
             x = std.mem.readInt(u40, s.b[i..][0..5], .big);
         } else {
-            for (0..5) |k| x = x << 8 | @as(u64, if (i + k < s.b.len) s.b[i + k] else 0);
+            for (0..5) |k| x = (x << 8) | @as(u64, if (i + k < s.b.len) s.b[i + k] else 0);
         }
         return @truncate(x >> @as(u6, @intCast(8 - (s.at & 7))));
     }
@@ -341,7 +341,7 @@ pub const Decoder = struct {
                 for (to, 0..) |*x, i| x.* = if (i < p.n - 3) @intCast(m.get(sizes[if (i < cut) 0 else 1])) else 0;
             } else {
                 for ([_][2]u8{ .{ 0, 6 }, .{ 6, 11 }, .{ 11, 16 }, .{ 16, 21 } }, 0..) |g, i| {
-                    if (p.keep >> @as(u2, @intCast(3 - i)) & 1 == 1) continue;
+                    if ((p.keep >> @as(u2, @intCast(3 - i))) & 1 == 1) continue;
                     for (to[g[0]..g[1]]) |*x| x.* = @intCast(m.get(sizes[i / 2]));
                 }
                 @memset(to[21..], 0);
@@ -357,7 +357,7 @@ pub const Decoder = struct {
         if (right and h.intensity) {
             k >>= 1;
             if (k < 180) {
-                s = .{ k / 36, k % 36 / 6, k % 6, 0 };
+                s = .{ k / 36, (k % 36) / 6, k % 6, 0 };
                 set = 3;
             } else if (k < 244) {
                 k -= 180;
@@ -415,7 +415,7 @@ pub const Decoder = struct {
         while (i + 4 <= 576 and m.at < end) {
             const c = if (p.quads == 1) @as(u8, @intCast(15 - m.get(4))) else pick(&books[books.len - 1], m);
             var four: [4]f32 = @splat(0);
-            for (&four, 0..) |*y, k| if (c >> @as(u3, @intCast(3 - k)) & 1 == 1) {
+            for (&four, 0..) |*y, k| if ((c >> @as(u3, @intCast(3 - k))) & 1 == 1) {
                 y.* = if (m.get(1) == 1) -1 else 1;
             };
             if (m.at > end) return;
@@ -633,7 +633,7 @@ const books = blk: {
             }
             const size = s[i + 2] - '`';
             b.code[b.n] = at;
-            b.pair[b.n] = digit(s[i]) << 4 | digit(s[i + 1]);
+            b.pair[b.n] = (digit(s[i]) << 4) | digit(s[i + 1]);
             b.size[b.n] = size;
             at += 1 << (19 - size);
             b.n += 1;
@@ -730,7 +730,7 @@ const window = blk: {
     for (&w, 0..) |*r, i| for (r, 0..) |*x, j| {
         const k = 32 * i + j;
         const h: f32 = @floatFromInt(hump[if (k > 256) 512 - k else k]);
-        x.* = h / 65536 * (if (i / 2 % 2 == 1) -1 else 1);
+        x.* = h / 65536 * (if ((i / 2) % 2 == 1) -1 else 1);
     };
     break :blk w;
 };

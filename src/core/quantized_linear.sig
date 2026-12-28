@@ -635,8 +635,8 @@ fn dotQ4KQ8KTileWith(comptime quads: bool, comptime fifth: bool, comptime count:
             if (fifth) {
                 const bits: Bytes32 = block[16..48].*;
                 const one: Bytes32 = @splat(1);
-                low |= (bits >> @as(Bytes32, @splat(pair * 2)) & one) << @as(Bytes32, @splat(4));
-                high |= (bits >> @as(Bytes32, @splat(pair * 2 + 1)) & one) << @as(Bytes32, @splat(4));
+                low |= ((bits >> @as(Bytes32, @splat(pair * 2))) & one) << @as(Bytes32, @splat(4));
+                high |= ((bits >> @as(Bytes32, @splat(pair * 2 + 1))) & one) << @as(Bytes32, @splat(4));
             }
             if (quads) {
                 // Lane l of a dotQuads sum covers the same four elements as

@@ -52,7 +52,7 @@ const PleReads = struct {
     }
 
     fn resultAt(self: *const PleReads, i: usize) []f32 {
-        return self.values[i / q.ple_heads][i % q.ple_heads * q.ple_width ..][0..q.ple_width];
+        return self.values[i / q.ple_heads][(i % q.ple_heads) * q.ple_width ..][0..q.ple_width];
     }
 
     fn read(self: *PleReads, i: usize) !void {
@@ -1816,7 +1816,7 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
             try self.projectWeight(self.weights[layer.get(.index_k)], mixed, view(state.index_keys, key_slot * key_bytes, key_bytes));
             if (visible % qsa.pool_width == 0) {
                 const pool_bytes = qsa.pool_width * key_bytes;
-                const raw_pool = view(state.index_keys, (pools - 1) % qsa.raw_pool_slots * pool_bytes, pool_bytes);
+                const raw_pool = view(state.index_keys, ((pools - 1) % qsa.raw_pool_slots) * pool_bytes, pool_bytes);
                 try self.add(.qsa_pool, .{ 1, 1, 1 }, &.{ raw_pool, self.w(layer.get(.index_k_norm)), self.buf(.index_rope), state.index_pools }, &.{ pools - 1, epsilon });
             }
         }
@@ -2724,7 +2724,7 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
             if (slot + count <= ring) {
                 try self.projectFloatRows(index_k, mixed, view(state.index_keys, slot * key_bytes, count * key_bytes), count, count);
             } else for (0..count) |row| {
-                try self.projectWeight(index_k, view(mixed, row * q.hidden * 4, q.hidden * 4), view(state.index_keys, (position + row) % ring * key_bytes, key_bytes));
+                try self.projectWeight(index_k, view(mixed, row * q.hidden * 4, q.hidden * 4), view(state.index_keys, ((position + row) % ring) * key_bytes, key_bytes));
             }
             const raw = view(workspace, count * token_bytes, raw_bytes);
             try self.projectFloatRows(index_q, mixed, raw, count, count);
@@ -2743,7 +2743,7 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
                 if (visible % qsa.pool_width != 0) continue;
                 const pool = visible / qsa.pool_width - 1;
                 const pool_bytes = qsa.pool_width * key_bytes;
-                try self.add(.qsa_pool, .{ 1, 1, 1 }, &.{ view(state.index_keys, pool % qsa.raw_pool_slots * pool_bytes, pool_bytes),
+                try self.add(.qsa_pool, .{ 1, 1, 1 }, &.{ view(state.index_keys, (pool % qsa.raw_pool_slots) * pool_bytes, pool_bytes),
                     self.w(layer.get(.index_k_norm)), self.buf(.index_rope), state.index_pools }, &.{ pool, epsilon });
             }
             try self.attendSparseRows(layer, state, position, 0, count, raw, &ropes, query, qkv, attention_output, qkv_bytes, view(workspace, used, workspace.bytes - used));
@@ -3447,7 +3447,7 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
             for (0..(self.bulk_live + 2) / 3) |tile| {
                 const start = tile * 3;
                 const after = @min(start + 3, self.bulk_live);
-                if (start >= panels[0] and after <= panels[1] or start >= sparse or (sparse == panels[1] and after > sparse)) continue;
+                if ((start >= panels[0] and after <= panels[1]) or start >= sparse or (sparse == panels[1] and after > sparse)) continue;
                 self.bindBulkTile(start);
                 try self.attendProjected(layer,self.states[i],position+start,
                     view(mixed,start*hidden_bytes,3*hidden_bytes),view(qkv,start*qkv_bytes,3*qkv_bytes),
@@ -3723,7 +3723,7 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
         }
 
         fn recordPleSlot(self: *Self, position: usize, row: usize) !void {
-            const offset = position % ops.ple_history * q.wide * 4;
+            const offset = (position % ops.ple_history) * q.wide * 4;
             const slot = view(self.buf(.ple_history), offset, q.wide * 4);
             try self.queueCopy(view(self.buf(.ple_checkpoint), (row - 1) * q.wide * 4, q.wide * 4), slot, slot.bytes);
         }

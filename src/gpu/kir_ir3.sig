@@ -110,10 +110,10 @@ pub const Config = struct {
         e[0] = c.gen;
         e[1] = c.instrlen;
         e[2] = c.count;
-        e[3] = @as(u32, c.localid_reg) | @as(u32, c.wgid_reg) << 8 | @as(u32, c.full_regs) << 16 | @as(u32, c.half_regs) << 24;
-        e[4] = @as(u32, c.constlen) | @as(u32, c.branchstack) << 16 | @as(u32, c.threadsize) << 24;
-        e[5] = @as(u32, c.params) | @as(u32, c.drv) << 16;
-        e[6] = @as(u32, c.pool) | @as(u32, c.pool_words) << 16;
+        e[3] = @as(u32, c.localid_reg) | (@as(u32, c.wgid_reg) << 8) | (@as(u32, c.full_regs) << 16) | (@as(u32, c.half_regs) << 24);
+        e[4] = @as(u32, c.constlen) | (@as(u32, c.branchstack) << 16) | (@as(u32, c.threadsize) << 24);
+        e[5] = @as(u32, c.params) | (@as(u32, c.drv) << 16);
+        e[6] = @as(u32, c.pool) | (@as(u32, c.pool_words) << 16);
         e[7] = c.pool_offset;
         e[8] = c.code_bytes;
         e[9] = @intFromBool(c.uses_drv);
@@ -919,7 +919,7 @@ fn patterns(w: *Work) void {
                 // A compare used only by this branch goes straight into p0.x.
                 if (singleUseDef(w, in.a, .icmp, i) orelse singleUseDef(w, in.a, .fcmp, i)) |j| {
                     const c = w.insts[j];
-                    if (stable(w, c.a, j) and stable(w, c.b, j) or j + 1 == i) {
+                    if ((stable(w, c.a, j) and stable(w, c.b, j)) or j + 1 == i) {
                         w.fuse[i] = .branch;
                         w.fuse_with[i] = j;
                         w.fuse[j] = .skip;

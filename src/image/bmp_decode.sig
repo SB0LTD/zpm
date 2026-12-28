@@ -118,8 +118,8 @@ pub fn decode(info: *const Info, out: []u8) Error!void {
                 },
                 else => {
                     const each = 8 / info.bits;
-                    const shift: u3 = @intCast(8 - info.bits - x % each * info.bits);
-                    o.* = colorOf(info, row[x / each] >> shift & @as(u8, @intCast((@as(u16, 1) << @intCast(info.bits)) - 1)));
+                    const shift: u3 = @intCast(8 - info.bits - (x % each) * info.bits);
+                    o.* = colorOf(info, (row[x / each] >> shift) & @as(u8, @intCast((@as(u16, 1) << @intCast(info.bits)) - 1)));
                 },
             }
         }

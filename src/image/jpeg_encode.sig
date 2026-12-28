@@ -68,7 +68,7 @@ const Out = struct {
         var left = n;
         while (left > 0) {
             left -= 1;
-            o.acc = o.acc << 1 | (v >> @intCast(left) & 1);
+            o.acc = (o.acc << 1) | ((v >> @intCast(left)) & 1);
             o.bits += 1;
             if (o.bits == 8) {
                 const b: u8 = @truncate(o.acc);
@@ -130,7 +130,7 @@ fn block(o: *Out, b: *const [64]f32, table: *const [64]u16, which: u1, before: *
         }
         while (run > 15) : (run -= 16) o.put(ac[which][0xf0].bits, ac[which][0xf0].n);
         const m = size(v);
-        const c = ac[which][run << 4 | m];
+        const c = ac[which][(run << 4) | m];
         o.put(c.bits, c.n);
         o.put(low(v, m), m);
         run = 0;

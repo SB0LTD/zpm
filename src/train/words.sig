@@ -78,7 +78,7 @@ pub const Words = struct {
         const file = Value.parse(main);
         const model = file.get("model");
         if (!file.there() or !model.get("vocab").isObject()) return w.no("vocabulary", error.TokenizerBroken);
-        if (model.get("type").there() and !model.get("type").is("BPE") or model.get("byte_fallback").yes(false)) return w.no("its kind is not one of GPT-2, Llama 3 and Qwen", error.TokenizerUnsupported);
+        if ((model.get("type").there() and !model.get("type").is("BPE")) or model.get("byte_fallback").yes(false)) return w.no("its kind is not one of GPT-2, Llama 3 and Qwen", error.TokenizerUnsupported);
         w.whole = model.get("ignore_merges").yes(false);
         try w.normalizer(file.get("normalizer"));
         try w.cutter(file.get("pre_tokenizer"));
@@ -399,7 +399,7 @@ pub const Words = struct {
         var i: usize = 0;
         while (i < n) {
             const size = std.unicode.utf8ByteSequenceLength(out[i]) catch 1;
-            if (out[i] < 0x80 or size > 1 and i + size <= n and std.unicode.utf8ValidateSlice(out[i..][0..size])) i += size else {
+            if (out[i] < 0x80 or ((size > 1 and i + size <= n) and std.unicode.utf8ValidateSlice(out[i..][0..size]))) i += size else {
                 out[i] = '?';
                 i += 1;
             }

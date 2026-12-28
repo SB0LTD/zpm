@@ -1152,7 +1152,7 @@ pub const Parser = struct {
         p.s.def_index[slot] = p.n_defs;
         p.n_defs += 1;
         const bit = d.hash >> 52;
-        if (p.bloom[bit >> 6] >> @intCast(bit & 63) & 1 != 0) p.reinline = true;
+        if ((p.bloom[bit >> 6] >> @intCast(bit & 63)) & 1 != 0) p.reinline = true;
     }
 
     fn findDef(p: *Parser, label: []const u8, block: u32) ?Def {
@@ -1445,7 +1445,7 @@ fn htmlStart(s: []const u8) u32 {
     while (i < s.len and std.ascii.isAlphanumeric(s[i])) i += 1;
     var low: [16]u8 = undefined;
     if (i > from and i - from <= low.len) {
-        const name = std.ascii.lowerString(&low, s[from..i]);
+        const name = loweredInto(&low, s[from..i]);
         if (block_tags.has(name) and (i == s.len or isSpace(s[i]) or s[i] == '>' or std.mem.startsWith(u8, s[i..], "/>"))) return 6;
         // Style tags work inside paragraphs here.
         if (styleTag(name) != null or std.mem.eql(u8, name, "br")) return 0;
@@ -1661,7 +1661,7 @@ pub fn decode(s: []const u8) Decoded {
     var cp: u32 = c & (@as(u8, 0x7F) >> @intCast(n));
     for (s[1..n]) |x| {
         if (x & 0xC0 != 0x80) return bad;
-        cp = cp << 6 | (x & 0x3F);
+        cp = (cp << 6) | (x & 0x3F);
     }
     if ((n == 3 and cp < 0x800) or (n == 4 and (cp < 0x10000 or cp > 0x10FFFF)) or (cp >= 0xD800 and cp < 0xE000)) return bad;
     return .{ .cp = @intCast(cp), .len = n };
@@ -2555,7 +2555,7 @@ const Inline = struct {
             switch (s.kind) {
                 .hidden => continue,
                 .style_on, .style_off => {
-                    for (&tags, 0..) |*n, bit| if (s.aux >> @intCast(bit) & 1 != 0) {
+                    for (&tags, 0..) |*n, bit| if ((s.aux >> @intCast(bit)) & 1 != 0) {
                         if (s.kind == .style_on) n.* += 1 else n.* -|= 1;
                     };
                     continue;
@@ -2666,4 +2666,9 @@ fn isPrice(s: []const u8) bool {
 
 test {
     _ = @import("markdown_test.sig");
+}
+
+fn loweredInto(to: []u8, text: []const u8) []u8 {
+    for (to[0..text.len], text) |*c, x| c.* = std.ascii.toLower(x);
+    return to[0..text.len];
 }

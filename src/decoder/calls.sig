@@ -223,7 +223,7 @@ pub const Calls = struct {
     /// its type, and then what it is given.
     fn looks(s: []const u8, after: bool) enum { no, maybe, yes } {
         var at: usize = 0;
-        while (at < s.len and (std.ascii.isWhitespace(s[at]) or after and s[at] == ';')) at += 1;
+        while (at < s.len and (std.ascii.isWhitespace(s[at]) or (after and s[at] == ';'))) at += 1;
         // Some leave out the mark before their list.
         if (at < s.len and s[at] == '[') {
             at += 1;

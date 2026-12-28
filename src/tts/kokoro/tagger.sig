@@ -115,5 +115,10 @@ fn normal(word: []const u8, buffer: []u8) []const u8 {
         } else true;
         return if (year) "!YEAR" else "!DIGITS";
     }
-    return std.ascii.lowerString(buffer, word[0..@min(word.len, buffer.len)]);
+    return loweredInto(buffer, word[0..@min(word.len, buffer.len)]);
+}
+
+fn loweredInto(to: []u8, text: []const u8) []u8 {
+    for (to[0..text.len], text) |*c, x| c.* = std.ascii.toLower(x);
+    return to[0..text.len];
 }

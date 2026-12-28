@@ -391,14 +391,14 @@ fn search(vm: *Vm, this: Value, args: []const Value) Error!Value {
         if (o.class == .array and i < o.d.array.used) {
             const v = o.d.array.items.?[i];
             if (!v.isHole()) {
-                if (v.eql(want) and !v.isDouble() or vm.strictEqual(v, want)) return if (kind == .includes) Value.yes else Value.count(i);
+                if ((v.eql(want) and !v.isDouble()) or vm.strictEqual(v, want)) return if (kind == .includes) Value.yes else Value.count(i);
                 if (kind == .includes and v.eql(want)) return Value.yes;
                 continue;
             }
         }
         if (kind == .indexOf and !try has(vm, o, i)) continue;
         const v = try vm.getIndex(o, i);
-        if (vm.strictEqual(v, want) or kind == .includes and v.eql(want)) return if (kind == .includes) Value.yes else Value.count(i);
+        if (vm.strictEqual(v, want) or (kind == .includes and v.eql(want))) return if (kind == .includes) Value.yes else Value.count(i);
     }
     return miss;
 }
@@ -534,7 +534,7 @@ pub fn sortItems(vm: *Vm, a: *Object, f: Value) Error!void {
             var p = i;
             var q = m;
             for (y[i..e]) |*o| {
-                const second = p == m or q < e and try before(vm, f, x[p], x[q]);
+                const second = p == m or (q < e and try before(vm, f, x[p], x[q]));
                 if (second) {
                     o.* = x[q];
                     q += 1;

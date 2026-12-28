@@ -77,7 +77,7 @@ pub const Question = struct {
         }
         w.writeByte(if (kind == .score) ']' else '}') catch return error.BadOptions;
         if (n == 0) return q;
-        if (kind != .noul and n < 2 or kind == .score and n > most_levels) return error.BadOptions;
+        if ((kind != .noul and n < 2) or (kind == .score and n > most_levels)) return error.BadOptions;
         q.criteria = .{ .raw = w.buffered()[from..] };
         return q;
     }
@@ -91,7 +91,7 @@ pub const Question = struct {
         while (lines.next()) |l| {
             const v = Json.parse(l);
             const a = v.get("answer");
-            if (!a.there() or a.isObject() or a.isArray() or v.get("criteria").there() or v.get("type").there() and !v.get("type").is("choice")) continue;
+            if (!a.there() or a.isObject() or a.isArray() or v.get("criteria").there() or (v.get("type").there() and !v.get("type").is("choice"))) continue;
             const raw = if (a.isString()) a.word() else a.raw;
             if (std.mem.trim(u8, raw, " \t").len == 0) continue;
             for (list[0..n]) |x| {

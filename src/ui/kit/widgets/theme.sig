@@ -168,7 +168,7 @@ pub const Theme = struct {
             .title => .{ .size = s * 1.18, .weight = .bold, .heading = true },
             .heading => .{ .size = s * 1.55, .weight = .bold, .heading = true },
             .display => .{ .size = s * 2.1, .weight = .light, .heading = true },
-            .code => .{ .size = t.options.code_size orelse s * 0.93, .mono = true },
+            .code => .{ .size = t.options.code_size orelse (s * 0.93), .mono = true },
         };
     }
 

@@ -257,7 +257,7 @@ pub const Backend = struct {
             break :at self.seen_count % self.seen_pictures.len;
         };
         self.seen_pictures[at] = seen;
-        return .{ picture_token | @as(u32, @intCast(at)) << 1, 2 };
+        return .{ picture_token | (@as(u32, @intCast(at)) << 1), 2 };
     }
 
     pub fn reset(self: *Backend) !void {
@@ -342,7 +342,7 @@ pub const Backend = struct {
         if (self.len == self.history.len) return error.ContextFull;
         // Markers as bytes that text here has no use for.
         self.history[self.len] = if (picture)
-            (if (token & 1 == 0) 0xf5 else @intCast('A' + (token >> 1 & 63)))
+            (if (token & 1 == 0) 0xf5 else @intCast('A' + ((token >> 1) & 63)))
         else if (token < 256)
             @intCast(token)
         else if (token >= vision_start) @intCast(token - vision_start + 0xf6) else @intCast(token - 256 + 0xf8);
@@ -383,7 +383,7 @@ pub const Backend = struct {
             var it = std.mem.splitScalar(u8, words, ' ');
             var k: usize = 0;
             while (it.next()) |word| : (k += 1) {
-                const part = if (k * 3 % block_steps < step) word else "\u{b7}";
+                const part = if ((k * 3) % block_steps < step) word else "\u{b7}";
                 if (k > 0) {
                     shown[n] = ' ';
                     n += 1;
@@ -470,7 +470,7 @@ pub const Backend = struct {
             }
             for (self.heard[0..self.heard_count], 1..) |ms, number| {
                 var text: [96]u8 = undefined;
-                self.say(std.fmt.bufPrint(&text, "Recording {d}: {d}.{d} seconds.\n", .{ number, ms / 1000, ms % 1000 / 100 }) catch unreachable);
+                self.say(std.fmt.bufPrint(&text, "Recording {d}: {d}.{d} seconds.\n", .{ number, ms / 1000, (ms % 1000) / 100 }) catch unreachable);
             }
             self.say("You said: ");
             self.say(message);

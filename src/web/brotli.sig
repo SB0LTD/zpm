@@ -146,7 +146,7 @@ const Reader = struct {
             space -= @as(i32, 32) >> @intCast(v);
             if (space <= 0) break;
         }
-        if (space < 0 or many == 0 or many > 1 and space != 0) return error.Invalid;
+        if (space < 0 or many == 0 or (many > 1 and space != 0)) return error.Invalid;
         var lm: [18]u16 = undefined;
         var lc = Code{ .count = undefined, .letters = &lm };
         lc.from(&cl);
@@ -337,7 +337,7 @@ pub fn unpack(d: []const u8, out: []u8, a: *Arena) Error!usize {
             try ki.step(b);
             const s = try ci[ki.kind].next(b);
             const cell = ([11][2]u8{ .{ 0, 0 }, .{ 0, 8 }, .{ 0, 0 }, .{ 0, 8 }, .{ 8, 0 }, .{ 8, 8 }, .{ 0, 16 }, .{ 16, 0 }, .{ 8, 16 }, .{ 16, 8 }, .{ 16, 16 } })[s >> 6];
-            const i = cell[0] + (s >> 3 & 7);
+            const i = cell[0] + ((s >> 3) & 7);
             const c = cell[1] + (s & 7);
             const n_in = @as(usize, in_base[i]) + b.get(in_more[i]);
             const n_copy = @as(usize, copy_base[c]) + b.get(copy_more[c]);
@@ -350,7 +350,7 @@ pub fn unpack(d: []const u8, out: []u8, a: *Arena) Error!usize {
                     0 => p1 & 63,
                     1 => p1 >> 2,
                     2 => lut0[p1] | lut1[p2],
-                    else => @as(u32, lut2[p1]) << 3 | lut2[p2],
+                    else => (@as(u32, lut2[p1]) << 3) | lut2[p2],
                 };
                 out[at] = @intCast(try cl[ml[kl.kind * 64 + ctx]].next(b));
                 at += 1;
@@ -375,7 +375,7 @@ pub fn unpack(d: []const u8, out: []u8, a: *Arena) Error!usize {
                     const h = x >> post;
                     const wide: u5 = @intCast(1 + (h >> 1));
                     const from = (@as(usize, 2 + (h & 1)) << wide) - 4;
-                    dist = ((from + b.get(wide)) << post) + (x & (@as(u32, 1) << post) - 1) + direct + 1;
+                    dist = ((from + b.get(wide)) << post) + (x & ((@as(u32, 1) << post) - 1)) + direct + 1;
                 }
             }
             const far = @min(window, at);
@@ -404,7 +404,7 @@ fn word(len: usize, id: usize, out: []u8) Error!usize {
     var from: usize = 0;
     for (4..len) |l| from += l << word_bits[l];
     var w: [24]u8 = undefined;
-    @memcpy(w[0..len], words[from + (id & (@as(usize, 1) << bits) - 1) * len ..][0..len]);
+    @memcpy(w[0..len], words[from + (id & ((@as(usize, 1) << bits) - 1)) * len ..][0..len]);
     const how = id >> bits;
     if (how > 120) return error.Invalid;
     var i: usize = 0;

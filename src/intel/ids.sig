@@ -111,21 +111,21 @@ pub fn topology(p: Platform, ctx: anytype, comptime read: fn (@TypeOf(ctx), u32)
             const fuse2 = read(ctx, 0x9120);
             const slice_mask: u3 = @truncate(fuse2 >> 25);
             const most: u5 = if (p.ver() == 8) 3 else 4;
-            const off = if (p.ver() == 8) fuse2 >> 21 & 7 else fuse2 >> 20 & 0xf;
-            t.subslice_mask = (@as(u32, 1) << most) - 1 & ~off;
+            const off = if (p.ver() == 8) (fuse2 >> 21) & 7 else (fuse2 >> 20) & 0xf;
+            t.subslice_mask = ((@as(u32, 1) << most) - 1) & ~off;
             t.max_eus_per_subslice = 8;
             // Gen8 packs 24 bits a slice across three registers; Gen9 has a
             // register a slice.
             var disabled: [3]u32 = undefined;
             const d: [3]u32 = .{ read(ctx, 0x9134), read(ctx, 0x9138), read(ctx, 0x913c) };
             if (p.ver() == 8) {
-                disabled = .{ d[0] & 0xff_ffff, d[0] >> 24 | (d[1] & 0xffff) << 8, d[1] >> 16 | (d[2] & 0xff) << 16 };
+                disabled = .{ d[0] & 0xff_ffff, (d[0] >> 24) | ((d[1] & 0xffff) << 8), (d[1] >> 16) | ((d[2] & 0xff) << 16) };
             } else disabled = d;
             for (0..3) |s| {
-                if (slice_mask >> @intCast(s) & 1 == 0) continue;
+                if ((slice_mask >> @intCast(s)) & 1 == 0) continue;
                 t.slices += 1;
                 for (0..most) |ss| {
-                    if (t.subslice_mask >> @intCast(ss) & 1 == 0) continue;
+                    if ((t.subslice_mask >> @intCast(ss)) & 1 == 0) continue;
                     t.subslices += 1;
                     t.eus += 8 - @popCount(@as(u8, @truncate(disabled[s] >> @intCast(ss * 8))));
                 }
@@ -156,18 +156,18 @@ pub fn timestampHz(p: Platform, ctx: anytype, comptime read: fn (@TypeOf(ctx), u
     const ctc = read(ctx, 0xa26c);
     if (ctc & 1 != 0) { // divide logic: TIMESTAMP_OVERRIDE
         const o = read(ctx, 0x44074);
-        return @as(u64, (o & 0x3ff) + 1) * 1_000_000 + 1_000_000 / ((o >> 12 & 0xf) + 1);
+        return @as(u64, (o & 0x3ff) + 1) * 1_000_000 + 1_000_000 / (((o >> 12) & 0xf) + 1);
     }
-    if (p.ver() == 9) return @as(u64, 24_000_000) >> @intCast(3 - (ctc >> 1 & 3));
+    if (p.ver() == 9) return @as(u64, 24_000_000) >> @intCast(3 - ((ctc >> 1) & 3));
     const c = read(ctx, 0xd00);
-    const crystal: u64 = switch (c >> 3 & 7) {
+    const crystal: u64 = switch ((c >> 3) & 7) {
         0 => 24_000_000,
         1 => 19_200_000,
         2 => 38_400_000,
         3 => 25_000_000,
         else => return 0,
     };
-    return crystal >> @intCast(3 - (c >> 1 & 3));
+    return crystal >> @intCast(3 - ((c >> 1) & 3));
 }
 
 /// L3 cache: banks by size class, 96 ways of 2 KB each on Gen8 and Gen9,

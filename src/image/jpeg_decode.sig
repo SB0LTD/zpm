@@ -73,7 +73,7 @@ pub const Info = struct {
 };
 
 fn be16(data: []const u8, at: usize) u32 {
-    return @as(u32, data[at]) << 8 | data[at + 1];
+    return (@as(u32, data[at]) << 8) | data[at + 1];
 }
 
 const Segment = struct { marker: u8, body: []const u8, end: usize };
@@ -175,7 +175,7 @@ const Huffman = struct {
                 if (code >= @as(u32, 1) << @intCast(len)) return error.Corrupt;
                 if (len <= look) {
                     const shift: u5 = @intCast(look - len);
-                    @memset(self.fast[code << shift ..][0 .. @as(usize, 1) << shift], @intCast(len << 8 | symbols[k]));
+                    @memset(self.fast[code << shift ..][0 .. @as(usize, 1) << shift], @intCast((len << 8) | symbols[k]));
                 }
                 code += 1;
                 k += 1;

@@ -84,7 +84,7 @@ fn run(init: std.process.Init) !bool {
         };
         const name = try std.fmt.bufPrint(&b, "model.layers.{d}.{s}.{t}.weight", .{ i, part, module });
         const there = try l.view(&S.file, name, o.out, o.in, 2);
-        if (there.kind != .boxed or there.type != .q4_0 and there.type != .q8_0) {
+        if (there.kind != .boxed or (there.type != .q4_0 and there.type != .q8_0)) {
             print("WRONG {s}: the file has it as {s}, which cannot be practised\n", .{ name, there.type.label() });
             wrong += 1;
             continue;

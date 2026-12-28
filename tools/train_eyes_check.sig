@@ -88,7 +88,7 @@ fn run(init: std.process.Init) !void {
         p.* = to[0..arg.len];
     }
     const on_card = std.mem.eql(u8, paths[2], "card");
-    if (paths[0].len == 0 or paths[2].len > 0 and !on_card) return error.WrongArguments;
+    if (paths[0].len == 0 or (paths[2].len > 0 and !on_card)) return error.WrongArguments;
     try S.pool.start(12);
     defer S.pool.stop();
     defer S.memory.close();

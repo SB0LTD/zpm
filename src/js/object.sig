@@ -16,7 +16,7 @@ fn cellOf(p: anytype) *val.Cell {
 pub const itemsCell = cellOf;
 
 inline fn hashOf(key: Value) usize {
-    const h = (key.bits >> 4 ^ key.bits) *% 0x9E37_79B9_7F4A_7C15;
+    const h = ((key.bits >> 4) ^ key.bits) *% 0x9E37_79B9_7F4A_7C15;
     return @intCast(h >> 32);
 }
 fn indexOf(o: *const Object) []u32 {
@@ -388,7 +388,7 @@ pub fn put(vm: *Vm, start: *Object, key: Value, v: Value, this: Value, strict: b
                 const trap = try vm.get(p.handler, Value.str(vm.a.set));
                 if (trap.isNullish()) {
                     // (the proxy itself gets the value; without traps for that, its target)
-                    const seen = p.handler.isObject() and p.handler.asObj().class == .proxy or try has(vm, p.handler.asObj(), try vm.key("defineProperty")) or try has(vm, p.handler.asObj(), try vm.key("getOwnPropertyDescriptor"));
+                    const seen = (p.handler.isObject() and p.handler.asObj().class == .proxy) or try has(vm, p.handler.asObj(), try vm.key("defineProperty")) or try has(vm, p.handler.asObj(), try vm.key("getOwnPropertyDescriptor"));
                     return put(vm, p.target, key, v, if (!seen and this.eql(Value.obj(x))) Value.obj(p.target) else this, strict);
                 }
                 const ok = try vm.call(trap, p.handler, &.{ Value.obj(p.target), try keyValue(vm, key), v, this });
@@ -524,7 +524,7 @@ fn mayBecome(p: Own, d: Own) bool {
     if (p.flags.configurable) return true;
     if (d.flags.configurable or p.flags.enumerable != d.flags.enumerable or p.flags.accessor != d.flags.accessor) return false;
     if (p.flags.accessor) return p.get.eql(d.get) and p.set.eql(d.set);
-    return p.flags.writable or !d.flags.writable and sameValue(p.v, d.v);
+    return p.flags.writable or (!d.flags.writable and sameValue(p.v, d.v));
 }
 /// Defines what a descriptor says, over what is there already.
 pub fn define(vm: *Vm, o: *Object, key: Value, d: Value) Error!void {
@@ -546,7 +546,7 @@ pub fn define(vm: *Vm, o: *Object, key: Value, d: Value) Error!void {
         return;
     };
     const new = try toOwn(vm, Value.obj(clean), old);
-    if (!mayBecome(old, new) or stuck and old.flags.configurable) return lies(vm, "defineProperty");
+    if (!mayBecome(old, new) or (stuck and old.flags.configurable)) return lies(vm, "defineProperty");
     if (!old.flags.accessor and !new.flags.accessor and !old.flags.configurable and old.flags.writable and !new.flags.writable) return lies(vm, "defineProperty");
 }
 /// A trap gave an answer that its target rules out.
@@ -850,7 +850,7 @@ fn proxyOwn(vm: *Vm, o: *Object, key: Value) Error!?Own {
     const r = try toOwn(vm, d, null);
     if (old) |own| {
         if (!mayBecome(own, r)) return lies(vm, "getOwnPropertyDescriptor");
-        if (!r.flags.configurable and (own.flags.configurable or !r.flags.accessor and !r.flags.writable and own.flags.writable)) return lies(vm, "getOwnPropertyDescriptor");
+        if (!r.flags.configurable and (own.flags.configurable or ((!r.flags.accessor and !r.flags.writable) and own.flags.writable))) return lies(vm, "getOwnPropertyDescriptor");
     } else if (!open or !r.flags.configurable) return lies(vm, "getOwnPropertyDescriptor");
     return r;
 }

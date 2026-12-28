@@ -275,7 +275,7 @@ pub const Model = struct {
         m.experts = 0;
         m.experts_used = 0;
         m.expert_inner = 0;
-        if (m.own("expert_count")) |k| if (k.unsigned() orelse 0 != 0) {
+        if (m.own("expert_count")) |k| if ((k.unsigned() orelse 0) != 0) {
             if (!m.family.experts) return m.no("a {s} model made of experts is not run here", .{m.family.name});
             m.experts = try m.count("expert_count");
             m.experts_used = try m.count("expert_used_count");

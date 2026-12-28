@@ -162,7 +162,7 @@ pub const Adapter = struct {
                 for (0..heads) |h| {
                     const rows = b[h * size * rank ..][0 .. size * rank];
                     @memcpy(old, rows);
-                    for (0..size) |i| @memcpy(rows[i * rank ..][0..rank], old[(i % 2 * (size / 2) + i / 2) * rank ..][0..rank]);
+                    for (0..size) |i| @memcpy(rows[i * rank ..][0..rank], old[((i % 2) * (size / 2) + i / 2) * rank ..][0..rank]);
                 }
                 space.release(mark);
             }

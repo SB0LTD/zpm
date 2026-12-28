@@ -119,7 +119,7 @@ pub const list = struct {
     ///    length of a row of x, first, zoom.
     pub fn unfold(i: u32, a: Args) void {
         const c = i % a.n[0];
-        const place = i / a.n[0] % a.n[1];
+        const place = (i / a.n[0]) % a.n[1];
         const row = a.n[8] + i / a.n[0] / a.n[1];
         const to = row * a.n[5] + place * a.n[2];
         const from = (to -% a.n[3]) / a.n[9];
@@ -137,7 +137,7 @@ pub const list = struct {
         const half = lanes / 2;
         const lane = i % wide;
         if (lane >= lanes) return store(a.n[3], a.p[2], i, 0);
-        const token = i / wide % a.n[2];
+        const token = (i / wide) % a.n[2];
         const head = i / wide / a.n[2];
         const x = at(f32, a.p[0] + 4 * (@as(u64, token) * a.n[5] + a.n[4] + head * lanes));
         var y = x[lane];
@@ -165,7 +165,7 @@ pub const list = struct {
     pub fn far(i: u32, a: Args) void {
         const tokens = a.n[0];
         const key = i % a.n[1];
-        const query = i / a.n[1] % tokens;
+        const query = (i / a.n[1]) % tokens;
         const head = i / a.n[1] / tokens;
         if (key >= tokens) {
             at(f32, a.p[3])[i] = -3.0e38;
@@ -240,10 +240,10 @@ pub const list = struct {
         const half = lanes / 2;
         const lane = i % wide;
         if (lane >= lanes) return store(a.n[3], a.p[2], i, 0);
-        const token = i / wide % a.n[2];
+        const token = (i / wide) % a.n[2];
         const own = i / wide / a.n[2];
         const row = @as(u64, own / a.n[1]) * a.n[2] + token;
-        const x = at(f32, a.p[0] + 4 * (row * a.n[5] + a.n[4] + own % a.n[1] * lanes));
+        const x = at(f32, a.p[0] + 4 * (row * a.n[5] + a.n[4] + (own % a.n[1]) * lanes));
         var y = x[lane];
         if (a.p[1] != 0) {
             const near = a.n[6] == 1;
@@ -273,7 +273,7 @@ pub const list = struct {
     /// n: channels, how many a, how many b.
     pub fn swapped(i: u32, a: Args) void {
         const c = i % a.n[0];
-        const first = i / a.n[0] % a.n[1];
+        const first = (i / a.n[0]) % a.n[1];
         const second = i / a.n[0] / a.n[1];
         at(f32, a.p[1])[i] = at(f32, a.p[0])[(@as(u64, first) * a.n[2] + second) * a.n[0] + c];
     }
@@ -293,7 +293,7 @@ pub const list = struct {
     /// n: channels, lines, tokens, how many more of both.
     pub fn placed(i: u32, a: Args) void {
         const c = i % a.n[0];
-        const token = i / a.n[0] % (a.n[2] + a.n[3]);
+        const token = (i / a.n[0]) % (a.n[2] + a.n[3]);
         const line = i / a.n[0] / (a.n[2] + a.n[3]);
         at(f32, a.p[2])[i] = if (token < a.n[2] and line < a.n[1])
             at(f32, a.p[0])[(@as(u64, line) * a.n[2] + token) * a.n[0] + c]

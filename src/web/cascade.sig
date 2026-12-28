@@ -146,7 +146,7 @@ pub const Cascade = struct {
             return;
         }
         // Those that no slot shows, and what a slot shows when it has none
-        if (n.shade != null or n.isEl(.slot) and k != n.first) {
+        if (n.shade != null or (n.isEl(.slot) and k != n.first)) {
             var x = n.first;
             while (x) |y| : (x = y.next) if (n.shade == null or y.slotOf() == null) forget(y);
         }
@@ -189,7 +189,7 @@ pub const Cascade = struct {
         if (c.n_matches == max_matches) return;
         css.did(r.n_decls);
         const layer: u64 = if (r.layer == css.NONE) 0xFFF else @min(r.layer, 0xFFE);
-        c.matches[c.n_matches] = .{ .rank = @as(u64, @intFromEnum(r.origin)) << 62 | @as(u64, @intFromBool(r.tree == c.tree or r.tree == null)) << 60 | layer << 48 | @as(u64, @min(s.spec, 0xFFFFFF)) << 24 | (r.order & 0xFFFFFF), .decls = r.decls, .n = r.n_decls };
+        c.matches[c.n_matches] = .{ .rank = (@as(u64, @intFromEnum(r.origin)) << 62) | (@as(u64, @intFromBool(r.tree == c.tree or r.tree == null)) << 60) | (layer << 48) | (@as(u64, @min(s.spec, 0xFFFFFF)) << 24) | (r.order & 0xFFFFFF), .decls = r.decls, .n = r.n_decls };
         c.n_matches += 1;
     }
     fn gather(c: *Cascade, n: *Node, el: css.PseudoEl) Error!std.enums.EnumSet(css.PseudoEl) {
@@ -289,7 +289,7 @@ pub const Cascade = struct {
             if (pass == 1) {
                 cx.em = s.size;
                 cx.current = s.color;
-                cx.lh = s.lineOf() orelse s.size * 1.2;
+                cx.lh = s.lineOf() orelse (s.size * 1.2);
                 cx.ch = s.size * 0.5;
                 if (c.digit) |f| cx.ch = f(c.ctx, s);
                 cx.dark = if (s.scheme == .normal) c.media.dark and false else s.scheme == .dark;
@@ -551,7 +551,7 @@ pub const Cascade = struct {
             r.frames = frames;
             r.to = s;
             r.styles = try a.alloc(Style, frames.len);
-            var cx = st.Ctx{ .a = a, .em = s.size, .rem = c.rem, .vw = c.media.w, .vh = c.media.h, .parent = s, .current = s.color, .lh = s.lineOf() orelse s.size * 1.2, .letters = c.media.letters };
+            var cx = st.Ctx{ .a = a, .em = s.size, .rem = c.rem, .vw = c.media.w, .vh = c.media.h, .parent = s, .current = s.color, .lh = s.lineOf() orelse (s.size * 1.2), .letters = c.media.letters };
             for (frames, r.styles) |f, *q| {
                 q.* = s.*;
                 for (c.sheets.decls.items[f.decls..][0..f.n]) |d| {

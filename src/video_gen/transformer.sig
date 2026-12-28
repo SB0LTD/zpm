@@ -467,7 +467,7 @@ pub const Transformer = struct {
         const axes = [3]usize{ lanes - 2 * across, across, across };
         var lines: [128]Line = undefined;
         for (0..s.tokens()) |i| {
-            const p = [3]usize{ i / s.picture(), i / s.wide % s.high, i % s.wide };
+            const p = [3]usize{ i / s.picture(), (i / s.wide) % s.high, i % s.wide };
             const line = &lines[i % lines.len];
             var at: usize = 0;
             for (p, axes) |where, axis| for (0..axis / 2) |k| {
@@ -692,8 +692,8 @@ pub const Transformer = struct {
     /// channels.
     fn gather(s: Shape, i: usize, latents: []const f32, deep: usize, to: []f32) void {
         const t = i / s.picture();
-        const y = i / s.wide % s.high * side;
-        const x = i % s.wide * side;
+        const y = ((i / s.wide) % s.high) * side;
+        const x = (i % s.wide) * side;
         for (0..side) |v| for (0..side) |u| {
             const from = latents[((t * s.high * side + y + v) * s.wide * side + x + u) * deep ..][0..deep];
             for (from, 0..) |value, c| to[(c * side + v) * side + u] = value;
@@ -702,8 +702,8 @@ pub const Transformer = struct {
     /// One of its output: [y][x][channel].
     fn untoken(self: *const Transformer, s: Shape, i: usize, from: []const f32, out: []f32) void {
         const t = i / s.picture();
-        const y = i / s.wide % s.high * side;
-        const x = i % s.wide * side;
+        const y = ((i / s.wide) % s.high) * side;
+        const x = (i % s.wide) * side;
         for (0..side) |v| for (0..side) |u| {
             @memcpy(out[((t * s.high * side + y + v) * s.wide * side + x + u) * self.deep ..][0..self.deep], from[(v * side + u) * self.deep ..][0..self.deep]);
         };

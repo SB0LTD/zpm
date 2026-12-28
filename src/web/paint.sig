@@ -322,13 +322,13 @@ pub const Paint = struct {
         }
         std.mem.sort(Sorted, list.slice(), {}, struct {
             fn less(_: void, x: Sorted, y: Sorted) bool {
-                return x.depth < y.depth or x.depth == y.depth and x.z < y.z;
+                return x.depth < y.depth or (x.depth == y.depth and x.z < y.z);
             }
         }.less);
         const l = list.slice();
         const keep = .{ p.m, p.space, p.base, p.outer, p.stop };
         var i: usize = 0;
-        while (i < l.len and (l[i].depth < 0 or l[i].depth == 0 and l[i].z < 0)) : (i += 1) if (l[i].whole and l[i].b.parent == b) {
+        while (i < l.len and (l[i].depth < 0 or (l[i].depth == 0 and l[i].z < 0))) : (i += 1) if (l[i].whole and l[i].b.parent == b) {
             try p.context(l[i].b);
             p.m, p.space, p.base, p.outer, p.stop = keep;
         };
@@ -611,7 +611,7 @@ pub const Paint = struct {
         const u = b.parent orelse return .{};
         var s = standIn(u);
         const solid = u.style.deep();
-        if (b.kind == .text or b.kind == .br or !solid and !b.style.moves()) return s;
+        if (b.kind == .text or b.kind == .br or (!solid and !b.style.moves())) return s;
         if (!solid) s = .{ .base = s.base.mul(s.space.flat()) };
         s.any = true;
         s.space = s.space.mul(eyeOf(u));
@@ -1276,7 +1276,7 @@ pub const Paint = struct {
     fn borders(p: *Paint, b: *Box, r: Rect, rad: [4][2]f32, reg0: Region, title: ?*Box) Oom!void {
         const s = b.style;
         const w = b.b;
-        if (w[0] + w[1] + w[2] + w[3] <= 0 or b.kind == .inline_ and false) return;
+        if (w[0] + w[1] + w[2] + w[3] <= 0 or (b.kind == .inline_ and false)) return;
         var reg = reg0;
         if (title) |x| {
             // A gap for the title
@@ -1537,7 +1537,7 @@ pub const Paint = struct {
         } else b);
         var ox = b.ax;
         var oy = b.ay;
-        if (b.node) |n| if (b.style.clips() and !(n.isEl(.html) or n.isEl(.body) and p.bodyGives(b))) {
+        if (b.node) |n| if (b.style.clips() and !(n.isEl(.html) or (n.isEl(.body) and p.bodyGives(b)))) {
             ox -= n.scroll_x;
             oy -= n.scroll_y;
         };
@@ -2089,7 +2089,7 @@ pub const Paint = struct {
         if (s.radius[0][0].px != 0) return null;
         const w = s.background;
         if (button) return if (@abs(w[0] - 0.937) < 0.01 and @abs(w[2] - 0.937) < 0.01) .button else null;
-        return if (w[0] == 1 and w[1] == 1 and w[2] == 1 or css.isDisabled(n)) .input else null;
+        return if ((w[0] == 1 and w[1] == 1 and w[2] == 1) or css.isDisabled(n)) .input else null;
     }
     fn nativeBox(p: *Paint, b: *Box, r: Rect, how: Native, reg: Region) Oom!void {
         const s = b.style;
@@ -2214,7 +2214,7 @@ pub const Paint = struct {
         if (b) |x| {
             if (!x.scrolls(axis) or x.style.scrollbar_w == .none) return null;
             if ((if (axis == 0) x.style.overflow_x else x.style.overflow_y) == .hidden) return null;
-            if (x.style.scrollbar) |q| if (q.display == .none or q.width.is0() and q.width.kind == .px) return null;
+            if (x.style.scrollbar) |q| if (q.display == .none or (q.width.is0() and q.width.kind == .px)) return null;
             r = .{ .x = x.ax + x.b[3], .y = x.ay + x.b[0], .w = x.w - x.b[1] - x.b[3], .h = x.h - x.b[0] - x.b[2] };
             size = if (axis == 0) x.sw else x.sh;
             const n = x.node orelse return null;

@@ -262,7 +262,7 @@ pub const Frame = struct {
         f.drop();
         f.told = false;
         f.inherits = !nobodys and (std.mem.startsWith(u8, address, "about:") or std.mem.startsWith(u8, address, "blob:"));
-        f.sealed = nobodys or !f.may.same or f.inherits and b.outer != null and b.outer.?.sealed;
+        f.sealed = nobodys or !f.may.same or ((f.inherits and b.outer != null) and b.outer.?.sealed);
         if (!f.made) {
             var o = b.opt;
             o.memory = @max(b.opt.memory / 3, 96 << 20);
@@ -409,10 +409,10 @@ pub const Frame = struct {
         return b.ay > f.boss.opt.h + 1250 or b.ay + b.h < -1250;
     }
     pub fn wait(f: *Frame) ?f64 {
-        if (f.gone or f.next != null or f.anew and !f.sleeps()) return 0;
+        if (f.gone or f.next != null or (f.anew and !f.sleeps())) return 0;
         if (!f.made) return null;
         const p = &f.page;
-        if (f.refused.n > 0 or f.denied != 0 or f.listed != 0 or f.out.any() or p.parsed and f.in.any()) return 0;
+        if (f.refused.n > 0 or f.denied != 0 or f.listed != 0 or f.out.any() or (p.parsed and f.in.any())) return 0;
         if (!f.told and (p.loaded or p.dead) and !f.waits()) return 0;
         return p.wait();
     }
@@ -459,7 +459,7 @@ pub const Frame = struct {
     }
     /// It sends the page around it, or the one around all, elsewhere.
     pub fn lift(f: *Frame, url: []const u8, body: []const u8, post: bool, top: bool) void {
-        if (!(f.may.top or f.may.top_pressed and f.pressed()) or !f.may.boxed and !f.sameSite() and !f.pressed())
+        if (!(f.may.top or (f.may.top_pressed and f.pressed())) or ((!f.may.boxed and !f.sameSite()) and !f.pressed()))
             return f.boss.say(.warn, "A page inside of the page wanted to send it elsewhere; that was not allowed.");
         var q = f.boss;
         if (top) while (q.outer) |o| {

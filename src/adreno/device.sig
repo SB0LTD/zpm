@@ -581,7 +581,7 @@ pub const EmuDevice = struct {
             },
             a7xx.CP_EXEC_CS => try e.dispatch(.{ p[1], p[2], p[3] }),
             a7xx.CP_REG_TO_MEM => {
-                const va = @as(u64, p[2]) << 32 | p[1];
+                const va = (@as(u64, p[2]) << 32) | p[1];
                 const m = e.memory();
                 const reg = p[0] & 0x3ffff;
                 const cnt = @max((p[0] >> 18) & 0xfff, 1);
@@ -593,27 +593,27 @@ pub const EmuDevice = struct {
                 }
             },
             a7xx.CP_MEM_WRITE => {
-                const va = @as(u64, p[1]) << 32 | p[0];
+                const va = (@as(u64, p[1]) << 32) | p[0];
                 const m = e.memory();
                 const out = m.find(va, (p.len - 2) * 4) orelse return error.BadStream;
                 for (p[2..], 0..) |v, k| std.mem.writeInt(u32, out[k * 4 ..][0..4], v, .little);
             },
             a7xx.CP_EVENT_WRITE7 => {
                 if (p.len >= 4 and p[0] & (1 << 27) != 0 and p[0] & (1 << 24) == 0) {
-                    const va = @as(u64, p[2]) << 32 | p[1];
+                    const va = (@as(u64, p[2]) << 32) | p[1];
                     const m = e.memory();
                     const out = m.find(va, 4) orelse return error.BadStream;
                     std.mem.writeInt(u32, out[0..4], p[3], .little);
                 }
             },
-            a7xx.CP_INDIRECT_BUFFER => try e.execute(@as(u64, p[1]) << 32 | p[0], p[2] & 0xfffff, depth + 1),
+            a7xx.CP_INDIRECT_BUFFER => try e.execute((@as(u64, p[1]) << 32) | p[0], p[2] & 0xfffff, depth + 1),
             else => {},
         }
     }
 
     fn dispatch(e: *EmuDevice, groups: [3]u32) anyerror!void {
         const r = &e.regs;
-        const code_va = @as(u64, r[a7xx.SP_CS_BASE + 1]) << 32 | r[a7xx.SP_CS_BASE];
+        const code_va = (@as(u64, r[a7xx.SP_CS_BASE + 1]) << 32) | r[a7xx.SP_CS_BASE];
         const instrlen = r[a7xx.SP_CS_INSTR_SIZE];
         const cntl0 = r[a7xx.SP_CS_CNTL_0];
         const nd = r[a7xx.SP_CS_NDRANGE_0];
@@ -684,7 +684,7 @@ pub const EmuDevice = struct {
     // refused (error.BadStream) rather than guessed at.
 
     fn regs64(e: *const EmuDevice, reg: u32) u64 {
-        return @as(u64, e.regs[reg + 1]) << 32 | e.regs[reg];
+        return (@as(u64, e.regs[reg + 1]) << 32) | e.regs[reg];
     }
 
     fn stageKernel(e: *EmuDevice, base: u64, instrlen: u32, cntl0: u32, const_config: u32) anyerror!ir3_asm.Kernel {
@@ -959,7 +959,7 @@ pub const EmuDevice = struct {
         const width: i64 = d[1] & 0x7fff;
         const height: i64 = (d[1] >> 15) & 0x7fff;
         const pitch: u64 = (d[2] >> 7) & 0x3fffff;
-        const base = @as(u64, d[5] & 0x1ffff) << 32 | d[4];
+        const base = (@as(u64, d[5] & 0x1ffff) << 32) | d[4];
         const cx: u64 = @intCast(std.math.clamp(x, 0, width - 1));
         const cy: u64 = @intCast(std.math.clamp(y, 0, height - 1));
         const bpp: u64 = if (fmt == dr.FMT6_8_UNORM) 1 else 4;
@@ -1063,7 +1063,7 @@ pub const EmuDevice = struct {
                 if (off != 0 or units > dr.MAX_TEXTURES) return error.BadStream;
                 const per: usize = if (st == a7xx.ST6_SHADER) dr.SAMP_DWORDS else if (st == a7xx.ST6_CONSTANTS) dr.TEX_DWORDS else return error.BadStream;
                 const words_in: []const u32 = if (src == a7xx.SS6_INDIRECT)
-                    (e.words(@as(u64, p[2]) << 32 | (p[1] & ~@as(u32, 3)), units * per) orelse return error.BadStream)
+                    (e.words((@as(u64, p[2]) << 32) | (p[1] & ~@as(u32, 3)), units * per) orelse return error.BadStream)
                 else if (src == a7xx.SS6_DIRECT and p.len >= 3 + units * per)
                     p[3..][0 .. units * per]
                 else
@@ -1131,9 +1131,9 @@ pub const EmuDevice = struct {
             } else {
                 const s0 = in.src[0];
                 const base: u64 = if (s0.kind == .cnst)
-                    (if (s0.num + 1 < e.consts.len) @as(u64, e.consts[s0.num + 1]) << 32 | e.consts[s0.num] else 0)
+                    (if (s0.num + 1 < e.consts.len) (@as(u64, e.consts[s0.num + 1]) << 32) | e.consts[s0.num] else 0)
                 else
-                    @as(u64, reg(w, fi, wave, s0.num + 1)) << 32 | reg(w, fi, wave, s0.num);
+                    (@as(u64, reg(w, fi, wave, s0.num + 1)) << 32) | reg(w, fi, wave, s0.num);
                 va = switch (in.op) {
                     .ldg_a, .stg_a => base +% reg(w, fi, wave, in.src[1].num) +% @as(u64, @intCast(@max(in.off, 0))),
                     else => base +% @as(u64, @bitCast(@as(i64, in.off))),

@@ -23,7 +23,7 @@ const In = struct {
         for (0..5) |_| {
             const b = try r.int(u8);
             if (v >> 25 != 0) return error.Invalid;
-            v = v << 7 | (b & 127);
+            v = (v << 7) | (b & 127);
             if (b < 128) return v;
         }
         return error.Invalid;
@@ -180,7 +180,7 @@ fn glyphs(d: []const u8, a: *Arena) Error!Glyphs {
         std.mem.writeInt(u32, places[i * 4 ..][0..4], @intCast(w.n), .big);
         left[i] = 0;
         const c = try contours.int(i16);
-        const boxed = bits[i / 8] >> @intCast(7 - i % 8) & 1 != 0;
+        const boxed = (bits[i / 8] >> @intCast(7 - i % 8)) & 1 != 0;
         if (c == 0) continue;
         const at = w.n;
         try w.int(i16, c);
@@ -249,7 +249,7 @@ fn glyphs(d: []const u8, a: *Arena) Error!Glyphs {
             const k = try glyph.short();
             try w.int(u16, k);
             try w.put(try instructions.take(k));
-            const lap: u8 = if (laps.len > 0 and laps[i / 8] >> @intCast(7 - i % 8) & 1 != 0) 0x40 else 0;
+            const lap: u8 = if (laps.len > 0 and (laps[i / 8] >> @intCast(7 - i % 8)) & 1 != 0) 0x40 else 0;
             for (fl, 0..) |f, j| try w.put(&.{(if (f < 128) @as(u8, 1) else 0) | if (j == 0) lap else 0});
             for (0..2) |q| for (xy) |p| try w.int(i16, p[q]);
             if (!boxed and np > 0) for (box, 0..) |b, q| std.mem.writeInt(i16, w.o[at + 2 + q * 2 ..][0..2], @intCast(b), .big);

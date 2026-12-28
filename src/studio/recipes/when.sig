@@ -60,7 +60,7 @@ pub fn clock(out: []u8, ticks: i64, per: i64) ?[]const u8 {
     const s: u64 = @intCast(@divFloor(ticks, per));
     const f: u64 = @intCast(@mod(ticks, per));
     var w: std.Io.Writer = .fixed(out);
-    w.print("{d:0>2}:{d:0>2}:{d:0>2}", .{ s / 3600, s / 60 % 60, s % 60 }) catch return null;
+    w.print("{d:0>2}:{d:0>2}:{d:0>2}", .{ s / 3600, (s / 60) % 60, s % 60 }) catch return null;
     if (f != 0) switch (per) {
         1000 => w.print(".{d:0>3}", .{f}) catch return null,
         1_000_000 => w.print(".{d:0>6}", .{f}) catch return null,

@@ -171,7 +171,7 @@ fn split(v: u32) struct { symbol: u32, n: u6, more: u32 } {
     if (v <= 4) return .{ .symbol = v - 1, .n = 0, .more = 0 };
     const x = v - 1;
     const high: u5 = @intCast(31 - @clz(x));
-    const second = x >> (high - 1) & 1;
+    const second = (x >> (high - 1)) & 1;
     return .{ .symbol = 2 * @as(u32, high) + second, .n = high - 1, .more = x & ((@as(u32, 1) << (high - 1)) - 1) };
 }
 /// A copy of the pixel before, as often: distance 1 is code 2 of the format.

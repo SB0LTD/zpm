@@ -82,7 +82,7 @@ pub const Group = struct {
                 for (to[b * block / 2 ..][0 .. block / 2], 0..) |*o, i| {
                     var pair: [2]u8 = undefined;
                     for (&pair, numbers[2 * i ..][0..2]) |*p, v| p.* = @intFromFloat(std.math.clamp(@floor(v * by + 8.5), 0, 15));
-                    o.* = pair[0] | pair[1] << 4;
+                    o.* = pair[0] | (pair[1] << 4);
                 }
             }
         }
@@ -100,7 +100,7 @@ pub const Group = struct {
                 @shuffle(u8, low, high, @Vector(16, i32){ 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8 }),
                 @shuffle(u8, low, high, @Vector(16, i32){ 8, -9, 9, -10, 10, -11, 11, -12, 12, -13, 13, -14, 14, -15, 15, -16 }),
             };
-            inline for (&out, 0..) |*o, i| o.* = @as(V, @floatFromInt(@as(@Vector(8, u8), all[i / 2][i % 2 * 8 ..][0..8].*))) - @as(V, @splat(8));
+            inline for (&out, 0..) |*o, i| o.* = @as(V, @floatFromInt(@as(@Vector(8, u8), all[i / 2][(i % 2) * 8 ..][0..8].*))) - @as(V, @splat(8));
         }
         return out;
     }

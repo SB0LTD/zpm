@@ -103,7 +103,7 @@ fn make(o: *Out, s0: []const u8, base: []const u8) error{Bad}![]const u8 {
     if (schemeEnd(s)) |e| {
         var p: [32]u8 = undefined;
         if (e > p.len) return error.Bad;
-        const proto = std.ascii.lowerString(&p, s[0..e]);
+        const proto = loweredInto(&p, s[0..e]);
         const sp = special(proto) != null;
         if (!sp and !std.mem.startsWith(u8, s[e..], "/")) {
             // data:, mailto:, about: and the like stay as they are.
@@ -266,4 +266,9 @@ test "addresses" {
     try std.testing.expectEqualStrings("81", u.port);
     try std.testing.expectEqualStrings("/a/b", u.pathname);
     try std.testing.expect(join(&b, "x", "about:blank") == null);
+}
+
+fn loweredInto(to: []u8, text: []const u8) []u8 {
+    for (to[0..text.len], text) |*c, x| c.* = std.ascii.toLower(x);
+    return to[0..text.len];
 }

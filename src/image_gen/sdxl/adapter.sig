@@ -152,7 +152,7 @@ fn spread(d: *Device, pixels: []const f32, high: usize, wide: usize, to: u64) Er
         const n: usize = @min(some, high * wide - cell);
         for (0..n) |k| {
             const top = (cell + k) / wide * side;
-            const left = (cell + k) % wide * side;
+            const left = ((cell + k) % wide) * side;
             for (0..3) |colour| for (0..side) |v| for (0..side) |u| {
                 room[((k * 3 + colour) * side + v) * side + u] = (pixels[(top + v) * line + (left + u) * 3 + colour] + 1) / 2;
             };

@@ -137,7 +137,7 @@ pub const Rule = struct {
         const first = self.start.days();
         // 1970-01-01 was a Thursday; Monday is 0.
         const weekday: u3 = @intCast(@mod(d + 3, 7));
-        const chosen = self.days >> weekday & 1 != 0;
+        const chosen = (self.days >> weekday) & 1 != 0;
         return switch (self.kind) {
             .once => d == first,
             .hourly => chosen,

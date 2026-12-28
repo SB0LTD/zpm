@@ -454,7 +454,7 @@ pub fn equal(a: anytype, b: @TypeOf(a)) bool {
     const T = @TypeOf(a);
     switch (@typeInfo(T)) {
         .pointer => |p| {
-            if (p.size == .one) return a == b or (p.child == Calc or p.child == Gradient) and equal(a.*, b.*);
+            if (p.size == .one) return a == b or ((p.child == Calc or p.child == Gradient) and equal(a.*, b.*));
             if (a.len != b.len) return false;
             if (a.ptr == b.ptr) return true;
             for (a, b) |x, y| if (!equal(x, y)) return false;
@@ -532,7 +532,7 @@ fn between(m: *Arena, a: anytype, b: @TypeOf(a), t: f32) @TypeOf(a) {
         },
         ?Color => return if (a != null and b != null) between(m, a.?, b.?, t) else late,
         Len => {
-            if (a.kind != b.kind or a.kind != .px and a.kind != .number) return late;
+            if (a.kind != b.kind or (a.kind != .px and a.kind != .number)) return late;
             if (a.calc == null and b.calc == null) return .{ .kind = a.kind, .px = mix(a.px, b.px, t), .pct = mix(a.pct, b.pct, t) };
             const c = m.alloc(Calc, 3) catch return late;
             c[0] = .{ .op = .scale, .k = 1 - t, .x = .{ a, .{}, .{} } };
@@ -629,7 +629,7 @@ pub fn blendIn(m: *Arena, p: Prop, to: *Style, a: *const Style, b: *const Style,
             if (n.f.len == 0) {
                 inline for (n.sub) |x| blendIn(m, x, to, a, b, t);
             } else if (comptime std.mem.eql(u8, n.f, "visible")) {
-                to.visible = if (a.visible == b.visible) a.visible else t < 1 and a.visible or t > 0 and b.visible;
+                to.visible = if (a.visible == b.visible) a.visible else (t < 1 and a.visible) or (t > 0 and b.visible);
             } else if (n.i) |i| {
                 @field(to, n.f)[i] = between(m, @field(a, n.f)[i], @field(b, n.f)[i], t);
             } else @field(to, n.f) = between(m, @field(a, n.f), @field(b, n.f), t);
@@ -953,7 +953,7 @@ pub fn color(s0: []const u8, c: *const Ctx) ?Color {
         return color(if (c.dark) d else l, c);
     }
     if (is(f.name, "color-mix")) return colorMix(f.args, c);
-    if (is(f.name, "color") or std.mem.indexOf(u8, f.args, "from ") == null and (is(f.name, "hsl") or is(f.name, "hsla")) and std.mem.indexOf(u8, f.args, "none") == null and std.mem.indexOf(u8, f.args, "calc") == null) return simple(s);
+    if (is(f.name, "color") or (((std.mem.indexOf(u8, f.args, "from ") == null and (is(f.name, "hsl") or is(f.name, "hsla"))) and std.mem.indexOf(u8, f.args, "none") == null) and std.mem.indexOf(u8, f.args, "calc") == null)) return simple(s);
     // rgb, hsl, hwb, lab, lch, oklab, oklch
     var v: [4]f32 = .{ 0, 0, 0, 1 };
     var pct: [4]bool = @splat(false);
@@ -1035,7 +1035,7 @@ pub fn color(s0: []const u8, c: *const Ctx) ?Color {
     return finish(3.1338561 * X - 1.6168667 * Y - 0.4906146 * Z, -0.9787684 * X + 1.9161415 * Y + 0.0334540 * Z, 0.0719453 * X - 0.2289914 * Y + 1.4052427 * Z, v[3]);
 }
 pub fn hex(x: u32) Color {
-    return .{ @as(f32, @floatFromInt(x >> 16 & 255)) / 255, @as(f32, @floatFromInt(x >> 8 & 255)) / 255, @as(f32, @floatFromInt(x & 255)) / 255, 1 };
+    return .{ @as(f32, @floatFromInt((x >> 16) & 255)) / 255, @as(f32, @floatFromInt((x >> 8) & 255)) / 255, @as(f32, @floatFromInt(x & 255)) / 255, 1 };
 }
 fn simple(s: []const u8) ?Color {
     const p = svg.color.parseColor(s, .convert) orelse return null;
@@ -1095,7 +1095,7 @@ fn colorMix(s: []const u8, c: *const Ctx) ?Color {
         if (!got) return null;
     }
     const p1 = share[0] orelse if (share[1]) |q| 1 - q else 0.5;
-    const p2 = share[1] orelse 1 - p1;
+    const p2 = share[1] orelse (1 - p1);
     if (p1 + p2 <= 0) return null;
     const t = p2 / (p1 + p2);
     const ok = std.mem.indexOf(u8, space, "srgb") == null;

@@ -58,7 +58,7 @@ const Bits = struct {
         var i = b.data.len;
         while (i > from) {
             i -= 1;
-            word = word << 8 | b.data[i];
+            word = (word << 8) | b.data[i];
         }
         return word;
     }
@@ -134,7 +134,7 @@ const Codes = struct {
         for (1..9) |l| {
             for (0..c.counts[l]) |_| {
                 var i: usize = @bitReverse(@as(u8, @intCast(word))) >> @intCast(8 - l);
-                while (i < 256) : (i += @as(usize, 1) << @intCast(l)) table[i] = own[k] | @as(u16, @intCast(l)) << 12;
+                while (i < 256) : (i += @as(usize, 1) << @intCast(l)) table[i] = own[k] | (@as(u16, @intCast(l)) << 12);
                 word += 1;
                 k += 1;
             }
@@ -160,7 +160,7 @@ const Codes = struct {
         var low: u32 = 0;
         var at: u32 = c.first;
         for (1..16) |l| {
-            word |= @intCast(bits >> @intCast(l - 1) & 1);
+            word |= @intCast((bits >> @intCast(l - 1)) & 1);
             const n = c.counts[l];
             if (word - low < n) {
                 b.at += l;
@@ -273,7 +273,7 @@ const Reader = struct {
             const own = room[0 .. across * ceil(height, shift)];
             try r.image(own, across, null);
             for (own) |*x| {
-                x.* = x.* >> 8 & 0xffff;
+                x.* = (x.* >> 8) & 0xffff;
                 groups = @max(groups, x.* + 1);
             }
             which = own;
@@ -312,7 +312,7 @@ const Reader = struct {
                     const v = out[i - back];
                     out[i] = v;
                     i += 1;
-                    if (cached > 0) cache[v *% 0x1e35a7bd >> spread] = v;
+                    if (cached > 0) cache[(v *% 0x1e35a7bd) >> spread] = v;
                 }
                 x += length;
                 y += x / width;
@@ -325,11 +325,11 @@ const Reader = struct {
                 const red = try t.next(&g[1], &r.b);
                 const blue = try t.next(&g[2], &r.b);
                 const alpha = try t.next(&g[3], &r.b);
-                break :blk alpha << 24 | red << 16 | green << 8 | blue;
+                break :blk (alpha << 24) | (red << 16) | (green << 8) | blue;
             };
             out[i] = v;
             i += 1;
-            if (cached > 0) cache[v *% 0x1e35a7bd >> spread] = v;
+            if (cached > 0) cache[(v *% 0x1e35a7bd) >> spread] = v;
             x += 1;
             if (x == width) {
                 x = 0;
@@ -407,20 +407,20 @@ fn undo(t: *const Transform, height: usize, out: []u32) void {
     const pixels = out[0 .. w * height];
     switch (t.kind) {
         .green => for (pixels) |*p| {
-            const green = p.* >> 8 & 255;
-            p.* = add(p.*, green << 16 | green);
+            const green = (p.* >> 8) & 255;
+            p.* = add(p.*, (green << 16) | green);
         },
         .color => for (0..height) |y| for (0..w) |x| {
             const p = &pixels[y * w + x];
             const by = t.data[(y >> t.shift) * across + (x >> t.shift)];
             const green = p.* >> 8;
-            const red = (p.* >> 16) +% delta(by, green) & 255;
-            const blue = p.* +% delta(by >> 8, green) +% delta(by >> 16, red) & 255;
-            p.* = p.* & 0xff00ff00 | red << 16 | blue;
+            const red = ((p.* >> 16) +% delta(by, green)) & 255;
+            const blue = (p.* +% delta(by >> 8, green) +% delta(by >> 16, red)) & 255;
+            p.* = (p.* & 0xff00ff00) | (red << 16) | blue;
         },
         .predictor => for (0..height) |y| for (0..w) |x| {
             const i = y * w + x;
-            const from = if (y == 0) (if (x == 0) 0xff000000 else pixels[i - 1]) else if (x == 0) pixels[i - w] else predict(t.data[(y >> t.shift) * across + (x >> t.shift)] >> 8 & 15, pixels[i - 1], pixels[i - w - 1], pixels[i - w], pixels[i - w + 1]);
+            const from = if (y == 0) (if (x == 0) 0xff000000 else pixels[i - 1]) else if (x == 0) pixels[i - w] else predict((t.data[(y >> t.shift) * across + (x >> t.shift)] >> 8) & 15, pixels[i - 1], pixels[i - w - 1], pixels[i - w], pixels[i - w + 1]);
             pixels[i] = add(pixels[i], from);
         },
         // From the end, so that nothing is lost before it is read.
@@ -434,11 +434,11 @@ fn undo(t: *const Transform, height: usize, out: []u32) void {
                 var k = across;
                 while (k > 0) {
                     k -= 1;
-                    const all = out[y * across + k] >> 8 & 255;
+                    const all = (out[y * across + k] >> 8) & 255;
                     var j: usize = @min(each, w - k * each);
                     while (j > 0) {
                         j -= 1;
-                        out[y * w + k * each + j] = t.data[all >> @intCast(j * bits) & mask];
+                        out[y * w + k * each + j] = t.data[(all >> @intCast(j * bits)) & mask];
                     }
                 }
             }
@@ -456,10 +456,10 @@ inline fn mean(a: u32, b: u32) u32 {
 inline fn delta(by: u32, c: u32) u32 {
     const x: i32 = @as(i8, @bitCast(@as(u8, @truncate(by))));
     const y: i32 = @as(i8, @bitCast(@as(u8, @truncate(c))));
-    return @bitCast(x * y >> 5);
+    return @bitCast((x * y) >> 5);
 }
 inline fn part(x: u32, k: usize) i32 {
-    return @intCast(x >> @intCast(8 * k) & 255);
+    return @intCast((x >> @intCast(8 * k)) & 255);
 }
 fn predict(mode: u32, left: u32, corner: u32, top: u32, right: u32) u32 {
     return switch (mode) {
@@ -508,5 +508,5 @@ pub fn sizeOf(data: []const u8) Error!Size {
     if (data[0] != 0x2f) return error.Corrupt;
     const all = std.mem.readInt(u32, data[1..5], .little);
     if (all >> 29 != 0) return error.Corrupt;
-    return .{ .width = (all & 0x3fff) + 1, .height = (all >> 14 & 0x3fff) + 1, .alpha = all >> 28 & 1 == 1 };
+    return .{ .width = (all & 0x3fff) + 1, .height = ((all >> 14) & 0x3fff) + 1, .alpha = (all >> 28) & 1 == 1 };
 }

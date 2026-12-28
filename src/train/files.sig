@@ -323,7 +323,7 @@ pub fn writeTensors(f: *Folder, name: []const u8, tensors: []const Tensor, heade
 pub fn brain(x: f32) u16 {
     const b: u32 = @bitCast(x);
     if (x != x) return 0x7fc0;
-    return @intCast((@as(u64, b) + 0x7fff + (b >> 16 & 1)) >> 16);
+    return @intCast((@as(u64, b) + 0x7fff + ((b >> 16) & 1)) >> 16);
 }
 
 test "a folder appears when it is whole" {

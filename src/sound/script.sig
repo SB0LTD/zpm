@@ -39,7 +39,7 @@ pub const Turns = struct {
         return null;
     }
     fn line(self: *const Turns, from: usize) []const u8 {
-        const end = std.mem.indexOfScalarPos(u8, self.text, from, '\n') orelse self.text.len - 1;
+        const end = std.mem.indexOfScalarPos(u8, self.text, from, '\n') orelse (self.text.len - 1);
         return self.text[from .. end + 1];
     }
 };

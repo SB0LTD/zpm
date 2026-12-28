@@ -704,7 +704,7 @@ pub fn Device(comptime Io: type) type {
             // The serial ports' pins as inputs, so none drives a line.
             for (0..3) |i| d.changeDsp(@intCast(0x10004 + 0x1000 * i), 3 << 24, 3 << 24);
             // To the ROM: forget any firmware kept, load from this stream.
-            d.io.write32(.dsp, hipcidr, busy | 0x0100_4000 | (d.loader_tag - 1) << 9);
+            d.io.write32(.dsp, hipcidr, busy | 0x0100_4000 | ((d.loader_tag - 1) << 9));
             d.changeDsp(adspcs, core0.reset, 0);
             d.enter(.leave_reset, 50_000);
         }
@@ -884,7 +884,7 @@ pub fn Device(comptime Io: type) type {
                 const page: u32 = @truncate((address >> 12) + i);
                 const at = i * 5 / 2;
                 const shift: u5 = if (i % 2 == 1) 4 else 0;
-                std.mem.writeInt(u32, table[at..][0..4], get32(table, at) | page << shift, .little);
+                std.mem.writeInt(u32, table[at..][0..4], get32(table, at) | (page << shift), .little);
             }
         }
 

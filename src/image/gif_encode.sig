@@ -63,8 +63,8 @@ pub const Encoder = struct {
         var prefix: u16 = e.at(px, 0);
         for (1..n) |i| {
             const c = e.at(px, i);
-            const key = @as(u32, prefix) << 8 | c;
-            var k: usize = (@as(usize, c) << 5 ^ @as(usize, prefix) *% 7) % table;
+            const key = (@as(u32, prefix) << 8) | c;
+            var k: usize = ((@as(usize, c) << 5) ^ (@as(usize, prefix) *% 7)) % table;
             while (e.keys[k] != key and e.keys[k] != std.math.maxInt(u32)) k = if (k + 1 == table) 0 else k + 1;
             if (e.keys[k] == key) {
                 prefix = e.codes[k];
@@ -120,9 +120,9 @@ pub const Encoder = struct {
     /// between two of the palette are wanted.
     fn at(e: *const Encoder, px: []const u8, i: usize) u8 {
         const bayer = [16]i32{ 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
-        const add = @divTrunc(bayer[i / e.w % 4 * 4 + i % e.w % 4] - 8, 2);
+        const add = @divTrunc(bayer[((i / e.w) % 4) * 4 + (i % e.w) % 4] - 8, 2);
         var bin: usize = 0;
-        for (px[i * 4 ..][0..3]) |v| bin = bin << 5 | @as(usize, @intCast(std.math.clamp(@as(i32, v) + add, 0, 255) >> 3));
+        for (px[i * 4 ..][0..3]) |v| bin = (bin << 5) | @as(usize, @intCast(std.math.clamp(@as(i32, v) + add, 0, 255) >> 3));
         return e.place[bin];
     }
     fn part(bin: u16, k: usize) u5 {
@@ -249,7 +249,7 @@ test "gif: frames that a reader can follow" {
         var made: usize = 0;
         while (true) {
             var v: usize = 0;
-            for (0..size) |b| v |= @as(usize, S.data[(bit + b) / 8] >> @intCast((bit + b) % 8) & 1) << @intCast(b);
+            for (0..size) |b| v |= @as(usize, (S.data[(bit + b) / 8] >> @intCast((bit + b) % 8)) & 1) << @intCast(b);
             bit += size;
             if (v == 257) break;
             if (v == 256) {

@@ -250,7 +250,7 @@ pub const Fonts = struct {
     }
 
     fn shape(f: *Fonts, cp: u21, v: math.Variant) Shape {
-        const key = (@as(u32, cp) << 4 | @backingInt(v)) + 1;
+        const key = ((@as(u32, cp) << 4) | @backingInt(v)) + 1;
         const slot = &f.shapes[(key *% 0x9E37_79B1) >> 23];
         if (slot.key != key) slot.* = .{ .key = key, .shape = f.findShape(cp, v) };
         return slot.shape;
@@ -528,7 +528,7 @@ pub fn OutputBuffers(comptime elements: usize, comptime chars: usize) type {
 /// The id of an element: from its action and its place in the source.
 pub fn idOf(action: Action, at: u32, part: u16) u64 {
     const k = (@as(u64, at) << 24) | (@as(u64, part) << 8) | @backingInt(action);
-    return (k +% 1) *% 0x9E37_79B9_7F4A_7C15 | 1;
+    return ((k +% 1) *% 0x9E37_79B9_7F4A_7C15) | 1;
 }
 
 pub const Options = struct {

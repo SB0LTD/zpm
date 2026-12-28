@@ -137,7 +137,7 @@ fn check(comptime what: []const u8, result: Result, failure: Error) Error!void {
     return failure;
 }
 fn two(high: u32, low: u32) u64 {
-    return @as(u64, high) << 32 | low;
+    return (@as(u64, high) << 32) | low;
 }
 
 pub const Movie = struct {

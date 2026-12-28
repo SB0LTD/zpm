@@ -930,7 +930,7 @@ fn makeLayout(d: *const document.Doc, chunks: []const chunking.Chunk, out: []u8)
         }
         @memcpy(out[spans_at + i * @sizeOf(Span) ..][0..@sizeOf(Span)], std.mem.asBytes(&span));
     }
-    const h: Header = .{ .chunks = @intCast(chunks.len), .pages = @intCast(d.pages().len), .paths = @intCast(len), .version = 1 | @as(u32, @backingInt(d.unit)) << 8 };
+    const h: Header = .{ .chunks = @intCast(chunks.len), .pages = @intCast(d.pages().len), .paths = @intCast(len), .version = 1 | (@as(u32, @backingInt(d.unit)) << 8) };
     @memcpy(out[0..@sizeOf(Header)], std.mem.asBytes(&h));
     return out[0 .. paths_at + len];
 }

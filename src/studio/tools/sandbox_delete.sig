@@ -208,7 +208,7 @@ const Job = struct {
 };
 
 fn dots(x: []const u16) bool {
-    return x.len == 0 or x[0] == '.' and (x.len == 1 or x.len == 2 and x[1] == '.');
+    return x.len == 0 or (x[0] == '.' and (x.len == 1 or (x.len == 2 and x[1] == '.')));
 }
 fn text(x: []const u16, out: *[3 * path_max]u8) []const u8 {
     const n = std.unicode.utf16LeToUtf8(out, x) catch return "(a name that cannot be shown)";

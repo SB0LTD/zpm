@@ -614,7 +614,7 @@ pub const Git = struct {
         while (open_out or open_err) {
             var moved: usize = 0;
             if (sent < input.len) {
-                const k = self.child.write(input[sent..]) catch input.len - sent;
+                const k = self.child.write(input[sent..]) catch (input.len - sent);
                 sent += k;
                 moved += k;
                 if (sent == input.len) self.child.closeInput();

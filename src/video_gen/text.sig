@@ -66,7 +66,7 @@ pub const Encoder = struct {
         const q = try f.shape("enc.blk.0.attn_q.weight");
         const inner: usize = @intCast(q[0]);
         self.hidden = @intCast((try f.shape("enc.blk.0.ffn_up.weight"))[0]);
-        if (self.heads == 0 or self.heads > max_heads or inner % self.heads != 0 or inner / self.heads % 16 != 0 or self.width > max_width or self.width % 16 != 0 or self.hidden % 16 != 0 or self.token_count < 2) return weights.wrong("a reader of {d} by {d} numbers is not known here", .{ self.width, self.hidden });
+        if (self.heads == 0 or self.heads > max_heads or inner % self.heads != 0 or (inner / self.heads) % 16 != 0 or self.width > max_width or self.width % 16 != 0 or self.hidden % 16 != 0 or self.token_count < 2) return weights.wrong("a reader of {d} by {d} numbers is not known here", .{ self.width, self.hidden });
         self.lanes = inner / self.heads;
         self.tokens = try f.tensor("token_embd.weight", &.{ self.token_count, self.width });
         self.last_norm = try f.tensor("enc.output_norm.weight", &.{self.width});

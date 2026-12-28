@@ -963,7 +963,7 @@ const Leaf = struct {
             .plain => switch (p) {
                 .boolean => {
                     if (l.bit / 8 >= l.data.len) return error.Damaged;
-                    const on = l.data[l.bit / 8] >> @intCast(l.bit % 8) & 1 == 1;
+                    const on = (l.data[l.bit / 8] >> @intCast(l.bit % 8)) & 1 == 1;
                     l.bit += 1;
                     return .{ .boolean = on };
                 },

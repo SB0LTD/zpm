@@ -112,7 +112,7 @@ fn six(b: *Bench) !void {
     const rows = 5;
     const cols = 512;
     const x = try b.memory.take(f32, rows * cols);
-    for (x, 0..) |*v, i| v.* = @floatCast((random.unit(6, i) - 0.5) * 0.1 * @as(f64, @floatFromInt(i / 64 % 5)));
+    for (x, 0..) |*v, i| v.* = @floatCast((random.unit(6, i) - 0.5) * 0.1 * @as(f64, @floatFromInt((i / 64) % 5)));
     const size = Bits.six.rowBytes(cols);
     const own = try b.memory.take(u8, rows * size);
     if (!picture_card.pack(.six, b.pool, .of(x.ptr, cols), rows, cols, own)) return error.NotANumber;

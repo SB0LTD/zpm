@@ -149,7 +149,7 @@ pub const list = struct {
                     const four = ws[2 * g + part];
                     const x = [2]Eight{ xs[4 * g + 2 * part], xs[4 * g + 2 * part + 1] };
                     inline for (0..16) |k| {
-                        const pair = x[k / 8][k % 8 / 2];
+                        const pair = x[k / 8][(k % 8) / 2];
                         const value: f32 = @bitCast(if (k % 2 == 0) pair << 16 else pair & 0xffff0000);
                         const whole = @as(i32, @bitCast(four[k / 4] << (24 - 8 * (k % 4)))) >> 24;
                         sum = plus(f32, value, @floatFromInt(whole), sum);
@@ -194,10 +194,10 @@ pub const list = struct {
         const lanes = a.n[0];
         const half = lanes / 2;
         const lane = i % lanes;
-        const token = i / lanes % a.n[4];
+        const token = (i / lanes) % a.n[4];
         const head = i / lanes / a.n[4];
         const lines = a.n[1] / a.n[8];
-        const x = at(f32, a.p[0] + 4 * ((@as(u64, token) * lines + head / a.n[8]) * a.n[3] + a.n[2] + head % a.n[8] * lanes));
+        const x = at(f32, a.p[0] + 4 * ((@as(u64, token) * lines + head / a.n[8]) * a.n[3] + a.n[2] + (head % a.n[8]) * lanes));
         const to = (head * a.n[6] + a.n[7] + token) * lanes + lane;
         const other = if (lane < half) lane + half else lane - half;
         var here = x[lane];
@@ -281,7 +281,7 @@ pub const list = struct {
     pub fn near_scores(i: u32, a: Args) void {
         const span = 2 * a.n[3] + 1;
         const j = i % span;
-        const query = i / span % a.n[0];
+        const query = (i / span) % a.n[0];
         const head = i / span / a.n[0];
         if (query + j < a.n[3] or query + j >= a.n[0] + a.n[3]) {
             at(f32, a.p[2])[i] = -3.0e38;
@@ -313,7 +313,7 @@ pub const list = struct {
         const lanes = a.n[1];
         const reach = a.n[3];
         const lane = i % lanes;
-        const head = i / lanes % a.n[5];
+        const head = (i / lanes) % a.n[5];
         const query = i / lanes / a.n[5];
         const s = at(f32, a.p[0] + 4 * @as(u64, head * a.n[0] + query) * (2 * reach + 1));
         const first = if (query < reach) reach - query else 0;
@@ -363,7 +363,7 @@ pub const list = struct {
     /// [a][b][width] to [b][a][width]. p: x, out. n: a, b, width.
     pub fn crossed(i: u32, a: Args) void {
         const c = i % a.n[2];
-        const first = i / a.n[2] % a.n[0];
+        const first = (i / a.n[2]) % a.n[0];
         const second = i / a.n[2] / a.n[0];
         at(f32, a.p[1])[i] = at(f32, a.p[0])[(first * a.n[1] + second) * a.n[2] + c];
     }
@@ -427,10 +427,10 @@ pub const list = struct {
         const channels = a.n[0];
         const c = i % channels;
         const line = i / channels;
-        const place = line % a.n[3] * a.n[2] + line / a.n[3];
+        const place = (line % a.n[3]) * a.n[2] + line / a.n[3];
         if (place < a.n[4] or place - a.n[4] >= a.n[5]) return store(a.n[1], a.p[3], i, 0);
         const from = place - a.n[4];
-        const row = if (a.n[6] == 0) from else from % a.n[6] * a.n[7] + from / a.n[6];
+        const row = if (a.n[6] == 0) from else (from % a.n[6]) * a.n[7] + from / a.n[6];
         var x = at(f32, a.p[0])[row * channels + c];
         if (a.p[1] != 0) x += sineSquared(at(f32, a.p[1])[c] * x) * at(f32, a.p[2])[c];
         store(a.n[1], a.p[3], i, x);

@@ -171,7 +171,7 @@ fn opsWant(x: u32, y: u32) [32]u32 {
     w[11] = x << sh;
     w[12] = x >> sh;
     w[13] = @bitCast(sx >> sh);
-    w[14] = @as(u32, @intFromBool(x < y)) | @as(u32, @intFromBool(sx < sy)) << 1 | @as(u32, @intFromBool(x == y)) << 2 | @as(u32, @intFromBool(fx <= fy)) << 3;
+    w[14] = @as(u32, @intFromBool(x < y)) | (@as(u32, @intFromBool(sx < sy)) << 1) | (@as(u32, @intFromBool(x == y)) << 2) | (@as(u32, @intFromBool(fx <= fy)) << 3);
     w[15] = f32bits(fx + fy);
     w[16] = f32bits(fx - fy);
     w[17] = f32bits(fx * fy);
@@ -408,7 +408,7 @@ fn subgroupCase(which: Dev) !void {
         want[14] = g[sl ^ 3];
         want[15] = if (sl >= 2) g[sl - 2] else x;
         want[16] = if (sl + 3 < 32) g[sl + 3] else x;
-        want[17] = @as(u32, @intFromBool(all)) | @as(u32, @intFromBool(any)) << 1 | 32 << 8;
+        want[17] = @as(u32, @intFromBool(all)) | (@as(u32, @intFromBool(any)) << 1) | (32 << 8);
         want[18] = g[(sl & ~@as(u32, 3)) | 2];
         want[19] = g[sl ^ 1];
         want[20] = @bitCast(fprod);
@@ -483,7 +483,7 @@ fn halfCase(which: Dev) !void {
         try testing.expectEqual(@as(u32, @bitCast(@as(f32, vx * vy + x))), ow[4 * i]);
         try testing.expectEqual(@as(u32, @bitCast(@as(f32, xy))), ow[4 * i + 1]);
         try testing.expectEqual(@as(u32, @bitCast(@as(i32, @intFromFloat(@as(f32, x * 4.0))) + 1000)), ow[4 * i + 2]);
-        try testing.expectEqual(@as(u32, @intFromBool(x < y)) | @as(u32, @intFromBool(x == y)) << 1, ow[4 * i + 3]);
+        try testing.expectEqual(@as(u32, @intFromBool(x < y)) | (@as(u32, @intFromBool(x == y)) << 1), ow[4 * i + 3]);
     }
 }
 

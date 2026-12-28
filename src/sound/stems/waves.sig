@@ -268,7 +268,7 @@ test "stems: the waves of a window, by hand" {
         var sum: [2]f64 = .{ 0, 0 };
         for (0..size) |i| {
             const at = folded(@as(i64, @intCast(t * 441 + i)) - size / 2, Test.n);
-            const angle = std.math.tau * @as(f64, @floatFromInt(i * k % size)) / size;
+            const angle = std.math.tau * @as(f64, @floatFromInt((i * k) % size)) / size;
             const v = @as(f64, hann[i]) * Test.sound[ear][at];
             sum[0] += v * @cos(angle);
             sum[1] -= v * @sin(angle);

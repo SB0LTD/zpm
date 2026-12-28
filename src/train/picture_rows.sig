@@ -128,7 +128,7 @@ pub const Rows = struct {
             const said = v.get("text");
             const room = try memory.take(u8, image.raw.len + folder.len + 1);
             const name = image.text(room[folder.len + 1 ..]) catch "";
-            if (!safe(name) or said.there() and !said.isString()) {
+            if (!safe(name) or (said.there() and !said.isString())) {
                 r.skipped += 1;
                 continue;
             }
@@ -278,7 +278,7 @@ test "pictures: each once in a round, one size a step" {
         for (0..5) |i| {
             const list = o.at(round * 5 + i);
             for (list) |x| {
-                try t.expect(sizes[x] == sizes[list[0]] and seen >> @intCast(x) & 1 == 0);
+                try t.expect(sizes[x] == sizes[list[0]] and (seen >> @intCast(x)) & 1 == 0);
                 seen |= @as(u32, 1) << @intCast(x);
             }
             if (round == 0) first[i] = list[0];

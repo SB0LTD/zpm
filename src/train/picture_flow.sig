@@ -79,7 +79,7 @@ pub fn noise(key: u64, out: []f32) void {
 /// Latents [high][wide][channel] to tokens [high/2 * wide/2][2][2][channel].
 pub fn toTokens(places: []const f32, high: usize, wide: usize, out: []f32) void {
     for (0..high) |y| for (0..wide) |x| {
-        const at = (y / 2 * (wide / 2) + x / 2) * 4 + y % 2 * 2 + x % 2;
+        const at = (y / 2 * (wide / 2) + x / 2) * 4 + (y % 2) * 2 + x % 2;
         out[at * channels ..][0..channels].* = places[(y * wide + x) * channels ..][0..channels].*;
     };
 }
@@ -87,7 +87,7 @@ pub fn toTokens(places: []const f32, high: usize, wide: usize, out: []f32) void 
 /// The way back from `toTokens`.
 pub fn toPlaces(tokens: []const f32, high: usize, wide: usize, out: []f32) void {
     for (0..high) |y| for (0..wide) |x| {
-        const at = (y / 2 * (wide / 2) + x / 2) * 4 + y % 2 * 2 + x % 2;
+        const at = (y / 2 * (wide / 2) + x / 2) * 4 + (y % 2) * 2 + x % 2;
         out[(y * wide + x) * channels ..][0..channels].* = tokens[at * channels ..][0..channels].*;
     };
 }

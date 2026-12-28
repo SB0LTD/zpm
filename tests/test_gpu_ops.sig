@@ -227,7 +227,7 @@ fn refInt(c: I, a: u32, b: u32, z: u32) u32 {
         .iadd => a +% b,
         .isub => a -% b,
         .imul => a *% b,
-        .imulhi => if (c.signed) @truncate(@as(u64, @bitCast(@as(i64, sa) * sb)) >> 32) else @truncate(@as(u64, a) * b >> 32),
+        .imulhi => if (c.signed) @truncate(@as(u64, @bitCast(@as(i64, sa) * sb)) >> 32) else @truncate((@as(u64, a) * b) >> 32),
         .imad => a *% b +% z,
         .ineg => @bitCast(-%sa),
         .iabs => @bitCast(if (sa < 0) -%sa else sa),

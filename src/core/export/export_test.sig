@@ -457,7 +457,7 @@ test "export: a llama: rotated pairs, slow waves, scores" {
     const shift: []align(1) const f32 = std.mem.bytesAsSlice(f32, try tensorOf(bytes, "blk.1.attn_q.bias"));
     for (0..width) |row| {
         // Halves of a head become neighbours.
-        const from = row / 32 * 32 + row % 32 / 2 + row % 2 * 16;
+        const from = row / 32 * 32 + (row % 32) / 2 + (row % 2) * 16;
         for (0..width) |k| try testing.expectEqual(q[from * width + k], got[row * width + k]);
         try testing.expectEqual(bias[from], shift[row]);
     }
@@ -534,7 +534,7 @@ fn makeExperts(path: []const u8, arch: []const u8) !void {
     defer f.close();
     try f.appendAll(try b.finish());
     const data = file_bytes[0..@intCast(at)];
-    for (data, 0..) |*c, i| c.* = @truncate(i *% 0x9E3779B1 >> 13);
+    for (data, 0..) |*c, i| c.* = @truncate((i *% 0x9E3779B1) >> 13);
     // Numbers that are none would be refused, also as the scale of a block,
     // which may begin at any even place.
     for (data) |*c| c.* &= 0xbf;

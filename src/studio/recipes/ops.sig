@@ -45,7 +45,7 @@ pub const Order = struct {
                 l = r;
                 r = next;
             }
-            x = l << o.half | r;
+            x = (l << o.half) | r;
             if (x < o.n) return x;
         }
     }
@@ -211,7 +211,7 @@ pub const Repeats = struct {
             d.b.update(s);
         }
         fn final(d: *Double) u128 {
-            return @max(1, @as(u128, d.a.final()) << 64 | d.b.final());
+            return @max(1, (@as(u128, d.a.final()) << 64) | d.b.final());
         }
     };
 };

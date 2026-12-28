@@ -959,8 +959,8 @@ pub const Window = struct {
 
     fn key(w: *Window, wp: usize, lp: isize, down: bool) void {
         const bits: usize = @bitCast(lp);
-        const k = keyOf(@truncate(wp), @truncate(bits >> 16 & 0xFF), bits >> 24 & 1 != 0);
-        const press = input.KeyPress{ .key = k, .mods = modifiers(), .repeat = down and bits >> 30 & 1 != 0 };
+        const k = keyOf(@truncate(wp), @truncate((bits >> 16) & 0xFF), (bits >> 24) & 1 != 0);
+        const press = input.KeyPress{ .key = k, .mods = modifiers(), .repeat = down and (bits >> 30) & 1 != 0 };
         if (!down) return w.push(.{ .key_up = press });
         if (press.is(.{ .ctrl = true }, .v) or press.is(.{ .shift = true }, .insert)) {
             if (!press.repeat) w.put(.paste);
@@ -984,10 +984,10 @@ pub const Window = struct {
             const near_right = p.x >= r.right - corner;
             const near_top = p.y < r.top + corner;
             const near_bottom = p.y >= r.bottom - corner;
-            if (top and near_left or left and near_top) return w32.HTTOPLEFT;
-            if (top and near_right or right and near_top) return w32.HTTOPRIGHT;
-            if (bottom and near_left or left and near_bottom) return w32.HTBOTTOMLEFT;
-            if (bottom and near_right or right and near_bottom) return w32.HTBOTTOMRIGHT;
+            if ((top and near_left) or (left and near_top)) return w32.HTTOPLEFT;
+            if ((top and near_right) or (right and near_top)) return w32.HTTOPRIGHT;
+            if ((bottom and near_left) or (left and near_bottom)) return w32.HTBOTTOMLEFT;
+            if ((bottom and near_right) or (right and near_bottom)) return w32.HTBOTTOMRIGHT;
             if (left) return w32.HTLEFT;
             if (right) return w32.HTRIGHT;
             if (top) return w32.HTTOP;
@@ -1050,7 +1050,7 @@ pub const Window = struct {
                 w.minimized_(wp == x.SIZE_MINIMIZED);
                 if (wp == x.SIZE_MINIMIZED) return 0;
                 const max = wp == x.SIZE_MAXIMIZED;
-                if (max != w.maximized or wp == x.SIZE_MAXIMIZED and w.width == 0) {
+                if (max != w.maximized or (wp == x.SIZE_MAXIMIZED and w.width == 0)) {
                     w.maximized = max;
                     w.push(.{ .maximized = max });
                 }
@@ -1642,7 +1642,7 @@ fn writeDib(rgba: []const u8, w: u32, h: u32, out: []u8) void {
     @memset(out[0..DIB_HEADER], 0);
     const fields = [_][2]u32{
         .{ 0, DIB_HEADER },    .{ 4, w },             .{ 8, h },
-        .{ 12, 1 | 32 << 16 }, .{ 16, 3 },            .{ 20, @intCast(rgba.len) },
+        .{ 12, 1 | (32 << 16) }, .{ 16, 3 },            .{ 20, @intCast(rgba.len) },
         .{ 40, 0xFF0000 },     .{ 44, 0xFF00 },       .{ 48, 0xFF },
         .{ 52, 0xFF000000 },   .{ 56, 0x7352_4742 },  .{ 108, 4 },
     };
@@ -1687,7 +1687,7 @@ const T = struct {
         });
     }
     fn send(msg: u32, wp: usize, px_: i32, py_: i32) isize {
-        const lp = @as(usize, @as(u16, @bitCast(@as(i16, @intCast(px_))))) | @as(usize, @as(u16, @bitCast(@as(i16, @intCast(py_))))) << 16;
+        const lp = @as(usize, @as(u16, @bitCast(@as(i16, @intCast(px_))))) | (@as(usize, @as(u16, @bitCast(@as(i16, @intCast(py_))))) << 16);
         return x.SendMessageW(w.hwnd, msg, wp, @bitCast(lp));
     }
     fn drain() void {
@@ -1868,7 +1868,7 @@ test "messages become events" {
     // Another DPI: a scale, then the new size.
     var r = x.RECT{};
     _ = x.GetWindowRect(w.hwnd, &r);
-    _ = x.SendMessageW(w.hwnd, x.WM_DPICHANGED, 144 | 144 << 16, @bitCast(@intFromPtr(&r)));
+    _ = x.SendMessageW(w.hwnd, x.WM_DPICHANGED, 144 | (144 << 16), @bitCast(@intFromPtr(&r)));
     try testing.expectApproxEqAbs(@as(f32, 1.5), T.event().?.scale, 0.001);
 
     // Closing asks; timers; waking from another thread.

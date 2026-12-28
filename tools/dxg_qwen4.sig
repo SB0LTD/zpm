@@ -712,7 +712,7 @@ fn run(first: [*:0]const u8, second: [*:0]const u8, prompt: []const u8, options:
             adapter.near_on = bits & 1 != 0;
             executor.tile_attention = bits & 2 == 0;
             adapter.barrier_all = bits & 4 != 0;
-            out("mode {d} near={d} tile={d} serial={d}\n", .{ run_id, bits & 1, @intFromBool(bits & 2 == 0), bits >> 2 & 1 });
+            out("mode {d} near={d} tile={d} serial={d}\n", .{ run_id, bits & 1, @intFromBool(bits & 2 == 0), (bits >> 2) & 1 });
         }
         var draft_depth = options.draft_depth;
         if (options.schedule_len != 0) {

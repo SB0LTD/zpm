@@ -183,7 +183,7 @@ fn back(x: *const [bins]Complex, turns: *const [size]Complex, out: *[size]f32) v
     }
     for (out, 0..) |*o, i| {
         var sum: f32 = 0;
-        for (&some, 0..) |*y, r| sum += times(y[i % quarter], turns[r * i % size])[0];
+        for (&some, 0..) |*y, r| sum += times(y[i % quarter], turns[(r * i) % size])[0];
         o.* = sum / size;
     }
 }
@@ -209,7 +209,7 @@ test "singing: waves to sound as the sum says, and windows that cancel out" {
         for ([_]usize{ 0, 7, 100 + r, bins - 1 }) |k| {
             const loud: f64 = @exp(@as(f64, S.waves[r * 2 * bins + k]));
             const from: f64 = S.waves[(r * 2 + 1) * bins + k];
-            const angle = std.math.tau * @as(f64, @floatFromInt(k * i % size)) / size;
+            const angle = std.math.tau * @as(f64, @floatFromInt((k * i) % size)) / size;
             o.* += if (k == 0 or k == bins - 1) loud * @cos(from) * @cos(angle) else 2 * loud * @cos(from + angle);
         }
         o.* /= size;

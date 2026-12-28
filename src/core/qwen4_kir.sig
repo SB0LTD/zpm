@@ -137,11 +137,11 @@ test "tiled router projection preserves each scalar logit bit for bit" {
     var bf16_weights: [rows * cols]u16 align(16) = undefined;
     var activations: [3 * cols]f32 align(16) = undefined;
     for (&f32_weights, &bf16_weights, 0..) |*full, *short, i| {
-        full.* = @as(f32, @floatFromInt(@as(i32, @intCast(i * 19 % 59)) - 29)) / 31.0;
+        full.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 19) % 59)) - 29)) / 31.0;
         short.* = @truncate(@as(u32, @bitCast(full.*)) >> 16);
     }
     for (&activations, 0..) |*value, i| {
-        value.* = @as(f32, @floatFromInt(@as(i32, @intCast(i * 23 % 47)) - 23)) / 37.0;
+        value.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 23) % 47)) - 23)) / 37.0;
     }
     var trap: gpu.interp.Trap = .{};
     inline for (.{ false, true }) |bf16| {
@@ -183,10 +183,10 @@ test "strided eight-row BF16 projection preserves scalar output bits" {
     var expected: [rows]u32 align(16) = undefined;
     var actual: [16 * output_stride]u32 align(16) = @splat(0xdeadbeef);
     for (&weights, 0..) |*short, i| {
-        const value = @as(f32, @floatFromInt(@as(i32, @intCast(i * 19 % 59)) - 29)) / 31.0;
+        const value = @as(f32, @floatFromInt(@as(i32, @intCast((i * 19) % 59)) - 29)) / 31.0;
         short.* = @truncate(@as(u32, @bitCast(value)) >> 16);
     }
-    for (&activations, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(i * 23 % 47)) - 23)) / 37.0;
+    for (&activations, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 23) % 47)) - 23)) / 37.0;
     var trap: gpu.interp.Trap = .{};
     var work = gpu.Work.init(&Memory.scratch);
     const grid = floatMatrixGroups(rows);

@@ -425,7 +425,7 @@ pub const Builder = struct {
         while (k) |x| {
             k = x.next;
             x.next = null;
-            const in = if (items) x.kind == .text or x.kind == .br else inLine(x) and x.out == .flow or (x.out != .flow and run != null and any);
+            const in = if (items) x.kind == .text or x.kind == .br else (inLine(x) and x.out == .flow) or (x.out != .flow and run != null and any);
             if (in) {
                 const r = run orelse blk: {
                     const s = &(try u.a.alloc(Style, 1))[0];
@@ -503,7 +503,7 @@ pub const Builder = struct {
                     var seen = false;
                     while (i < t.len()) {
                         const q = t.point(i);
-                        const sign = q.cp < 128 and std.ascii.isPunctuation(@intCast(q.cp)) or (q.cp >= 0x2010 and q.cp <= 0x203E) or q.cp == 0xAB or q.cp == 0xBB;
+                        const sign = (q.cp < 128 and std.ascii.isPunctuation(@intCast(q.cp))) or (q.cp >= 0x2010 and q.cp <= 0x203E) or q.cp == 0xAB or q.cp == 0xBB;
                         if (seen and !sign) break;
                         seen = seen or !sign;
                         i += q.n;

@@ -57,7 +57,7 @@ pub fn Block(comptime F: type) type {
 pub fn spot(p: *const model.Picture, i: usize) [2]usize {
     const across = p.wide / 2;
     const four = i / 4;
-    return .{ four / across * 2 + i % 4 / 2, four % across * 2 + i % 2 };
+    return .{ four / across * 2 + (i % 4) / 2, (four % across) * 2 + i % 2 };
 }
 /// The places of all tokens on the three axes. A picture stands at one time;
 /// after it the count goes on from its longer side.

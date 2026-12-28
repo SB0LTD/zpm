@@ -1428,7 +1428,7 @@ pub fn Catalog(comptime config: types.Config) type {
                 'A' => 3,
                 else => 0,
             };
-            try out.int(u8, @intFromBool(item.instead) | enabled << 1);
+            try out.int(u8, @intFromBool(item.instead) | (enabled << 1));
             try out.text(item.where.slice());
         }
 

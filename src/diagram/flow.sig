@@ -387,7 +387,7 @@ const Flow = struct {
         if (c == '>') {
             r.at += 1;
             e.head_b = .arrow;
-        } else if ((c == 'x' or c == 'o') and (next == ' ' or next == '|' or next == '\t' or next == '\n' or next == '\r' or next == 0 or (dotted or n >= 2) and e.head_a == headOf(c))) {
+        } else if ((c == 'x' or c == 'o') and (next == ' ' or next == '|' or next == '\t' or next == '\n' or next == '\r' or next == 0 or ((dotted or n >= 2) and e.head_a == headOf(c)))) {
             r.at += 1;
             e.head_b = headOf(c);
         } else if (dotted) {} else {

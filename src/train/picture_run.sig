@@ -778,7 +778,7 @@ pub fn Run(comptime Coder: type) type {
             try m.prepareStart(&r.memory, tokens, words);
             const e = &r.engine;
             try e.init(&r.memory, m, .{ .tokens = tokens, .words = words, .bits = s.bits orelse .own, .ahead = if (s.prefetch == 0) 4 else @intCast(s.prefetch), .dropout = s.dropout > 0, .states = s.kind });
-            if (s.states_away == .yes or s.states_away == .short and e.d.used > room) {
+            if (s.states_away == .yes or (s.states_away == .short and e.d.used > room)) {
                 try e.putStatesAway();
                 r.log("info", "The optimizer's memories wait in RAM ({d} MB)", .{e.state_bytes >> 20});
             }
@@ -799,7 +799,7 @@ pub fn Run(comptime Coder: type) type {
                     ram = x;
                     r.memory.limit -= bytes;
                 } else ram = try r.memory.take(u8, bytes);
-                if (e.plan.away > 0) r.log("info", "{d} of {d} layers wait in RAM ({d} MB): all of them would need {d} MB of graphics memory, and {d} MB can be had", .{ e.plan.away, m.blocks.len, e.plan.away * e.layer_bytes >> 20, whole_run >> 20, room >> 20 });
+                if (e.plan.away > 0) r.log("info", "{d} of {d} layers wait in RAM ({d} MB): all of them would need {d} MB of graphics memory, and {d} MB can be had", .{ e.plan.away, m.blocks.len, (e.plan.away * e.layer_bytes) >> 20, whole_run >> 20, room >> 20 });
             }
             const device = r.card.load(e.d.used) catch {
                 const why = r.stay("{s}", .{r.card.trouble()});

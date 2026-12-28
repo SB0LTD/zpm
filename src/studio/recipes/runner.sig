@@ -1280,7 +1280,7 @@ pub const Runner = struct {
                     .save_to = save_to,
                     .cancel = &r.cancel,
                 }, l.answer);
-                const cost = got.cost orelse (@as(f64, @floatFromInt(got.tokens_in)) * prices[0] + @as(f64, @floatFromInt(got.tokens_out)) * prices[1]) / 1e6;
+                const cost = got.cost orelse ((@as(f64, @floatFromInt(got.tokens_in)) * prices[0] + @as(f64, @floatFromInt(got.tokens_out)) * prices[1]) / 1e6);
                 used.in += got.tokens_in;
                 used.out += got.tokens_out;
                 used.cost += cost;

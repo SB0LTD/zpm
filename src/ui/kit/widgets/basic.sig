@@ -57,7 +57,7 @@ pub fn label(ui: *Ui, rect: Rect, str: []const u8, o: LabelOptions) void {
 
 fn cutTip(ui: *Ui, rect: Rect, str: []const u8) void {
     ui.wantTip(.{
-        .id = std.hash.Wyhash.hash(@as(u32, @bitCast(rect.x)) ^ @as(u64, @as(u32, @bitCast(rect.y))) << 32, str) | 1,
+        .id = std.hash.Wyhash.hash(@as(u32, @bitCast(rect.x)) ^ (@as(u64, @as(u32, @bitCast(rect.y))) << 32), str) | 1,
         .hover = true,
     }, rect, str);
 }

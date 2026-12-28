@@ -25,7 +25,7 @@ pub const most = 8;
 fn unfit(s: *const runs.Settings) ?[]const u8 {
     const a = s.want.adapter orelse return "one of them trains the whole model";
     if (s.adapter.len > 0) return "one of them goes on with an adapter";
-    if (s.form != .chat and s.form != .instruction and s.form != .text or s.prefer != null or s.grpo != null or s.pictures) return "one of them learns in another way than from texts";
+    if ((s.form != .chat and s.form != .instruction and s.form != .text) or s.prefer != null or s.grpo != null or s.pictures) return "one of them learns in another way than from texts";
     if (s.practise != null or s.draft != null) return "one of them practises a small format or has a drafter";
     if (a.kind != .lora or a.table or a.out or a.parts.count() > 0) return "one of them has another kind of adapter than LoRA, or teaches the word table";
     if (s.dropout > 0 or s.noise > 0 or s.smoothing > 0) return "one of them has dropout, noise on words or label smoothing";

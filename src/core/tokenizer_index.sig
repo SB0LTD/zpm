@@ -174,7 +174,7 @@ pub fn VocabularyIndex(comptime vocabulary_capacity: usize, comptime hash_capaci
                 if (plus_one == 0) return null;
                 const token_id = plus_one - 1;
                 if (self.slot_hashes[slot] == hash and self.token_lengths[token_id] == token.len and
-                    equalAt(source, self.token_offsets[token_id], token) catch false) return token_id;
+                    (equalAt(source, self.token_offsets[token_id], token) catch false)) return token_id;
                 slot = (slot + 1) & (hash_capacity - 1);
             }
             return null;

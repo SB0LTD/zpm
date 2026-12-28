@@ -820,7 +820,7 @@ pub const Face = struct {
                 }
                 const fields = [_]*i32{ &out[at].dx, &out[at].dy, &out[at].adv };
                 for (fields, 0..) |field, bit| {
-                    if (format >> @intCast(bit) & 1 == 0) continue;
+                    if ((format >> @intCast(bit)) & 1 == 0) continue;
                     field.* += f.s16(rec);
                     rec += 2;
                 }

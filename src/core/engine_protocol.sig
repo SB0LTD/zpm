@@ -503,7 +503,7 @@ fn putParts(w: *json.Writer, message: Message) error{BadText}!void {
     var pictures = message.pictures;
     var sounds = message.sounds;
     while (pictures.len + sounds.len > 0) {
-        const sound = pictures.len == 0 or sounds.len > 0 and sounds[0].at < pictures[0].at;
+        const sound = pictures.len == 0 or (sounds.len > 0 and sounds[0].at < pictures[0].at);
         const list = if (sound) &sounds else &pictures;
         const picture = list.*[0];
         list.* = list.*[1..];

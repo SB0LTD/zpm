@@ -106,7 +106,7 @@ pub fn Judge(comptime F: type) type {
                     if (k == i) continue;
                     // Its own text once more, or the text of the same question,
                     // is not wrong.
-                    if (j.keys[n + k] == j.keys[n + i] or k < n and j.keys[k] == j.keys[i]) x.* = -1000;
+                    if (j.keys[n + k] == j.keys[n + i] or (k < n and j.keys[k] == j.keys[i])) x.* = -1000;
                     before += @intFromBool(x.* > own);
                 }
                 j.totals.count += 1;

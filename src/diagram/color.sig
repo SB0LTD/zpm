@@ -9,7 +9,7 @@ pub const Rgba = struct {
     /// Light or dark: which text can be read on it.
     pub fn light(c: Rgba) bool {
         const r: f32 = @floatFromInt(c.rgb >> 16);
-        const g: f32 = @floatFromInt(c.rgb >> 8 & 0xFF);
+        const g: f32 = @floatFromInt((c.rgb >> 8) & 0xFF);
         const b: f32 = @floatFromInt(c.rgb & 0xFF);
         return 0.299 * r + 0.587 * g + 0.114 * b > 140;
     }
@@ -60,14 +60,14 @@ pub fn parse(text: []const u8) ?Rgba {
     if (std.ascii.eqlIgnoreCase(s, "transparent")) return .{ .rgb = 0, .a = 0 };
     if (s.len > 24) return null;
     var low: [24]u8 = undefined;
-    return .{ .rgb = names.get(std.ascii.lowerString(&low, s)) orelse return null };
+    return .{ .rgb = names.get(loweredInto(&low, s)) orelse return null };
 }
 
 fn byte(x: f32) u8 {
     return @intFromFloat(std.math.clamp(x, 0, 255) + 0.499);
 }
 fn of(r: u8, g: u8, b: u8, a: f32) Rgba {
-    return .{ .rgb = @as(u24, r) << 16 | @as(u24, g) << 8 | b, .a = a };
+    return .{ .rgb = (@as(u24, r) << 16) | (@as(u24, g) << 8) | b, .a = a };
 }
 
 const names = std.StaticStringMap(u24).initComptime(.{
@@ -120,4 +120,9 @@ test "colours" {
     try t.expectEqual(@as(u24, 0x00FF00), parse("hsl(120, 100%, 50%)").?.rgb);
     try t.expectEqual(@as(f32, 0), parse("transparent").?.a);
     for ([_][]const u8{ "", "#", "#12", "#ggg", "rgb(", "rgb()", "rgb(1,2)", "rgb(1,2,3,4,5)", "url(#a)", "nocolour", "rgb(nan,1,1)" }) |bad| try t.expect(parse(bad) == null);
+}
+
+fn loweredInto(to: []u8, text: []const u8) []u8 {
+    for (to[0..text.len], text) |*c, x| c.* = std.ascii.toLower(x);
+    return to[0..text.len];
 }

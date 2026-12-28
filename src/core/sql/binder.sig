@@ -27332,7 +27332,7 @@ pub fn Binder(comptime config: types.Config) type {
             const raw = context.source[options.unknown_type_at..][0..options.unknown_type_len];
             var buffer: [64]u8 = undefined;
             if (raw.len > buffer.len) return;
-            const name = std.ascii.lowerString(buffer[0..raw.len], raw);
+            const name = loweredInto(buffer[0..raw.len], raw);
             if (compositeCatalog(context)) |user_types| if (user_types.userTypeNameTaken(catalog.public_namespace, name, context.snapshot)) return;
             if (context.catalog.findIn(catalog.public_namespace, name, context.snapshot) != null) return;
             return fail(context, error.UndefinedObject).message("type \"{s}\" does not exist", .{name}).position(options.unknown_type_at).raise();
@@ -34999,4 +34999,9 @@ pub fn Binder(comptime config: types.Config) type {
             return out;
         }
     };
+}
+
+fn loweredInto(to: []u8, text: []const u8) []u8 {
+    for (to[0..text.len], text) |*c, x| c.* = std.ascii.toLower(x);
+    return to[0..text.len];
 }

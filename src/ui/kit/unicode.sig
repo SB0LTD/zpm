@@ -39,18 +39,18 @@ pub fn encode(cp: u32, out: *[4]u8) usize {
         return 1;
     }
     if (cp < 0x800) {
-        out[0] = @intCast(0xC0 | cp >> 6);
+        out[0] = @intCast(0xC0 | (cp >> 6));
         out[1] = @intCast(0x80 | (cp & 0x3F));
         return 2;
     }
     if (cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)) return encode(REPLACEMENT, out);
     if (cp < 0x10000) {
-        out[0] = @intCast(0xE0 | cp >> 12);
+        out[0] = @intCast(0xE0 | (cp >> 12));
         out[1] = @intCast(0x80 | ((cp >> 6) & 0x3F));
         out[2] = @intCast(0x80 | (cp & 0x3F));
         return 3;
     }
-    out[0] = @intCast(0xF0 | cp >> 18);
+    out[0] = @intCast(0xF0 | (cp >> 18));
     out[1] = @intCast(0x80 | ((cp >> 12) & 0x3F));
     out[2] = @intCast(0x80 | ((cp >> 6) & 0x3F));
     out[3] = @intCast(0x80 | (cp & 0x3F));
@@ -147,7 +147,7 @@ fn joined(a: u32, b: u32, regionals: usize) bool {
     if (a == '\r' and b == '\n') return true;
     if (a < 0x20 or a == 0x7F or b < 0x20) return false;
     if (b < 0x300) return false;
-    if (b == ZWJ or b == 0x200C or isSkinTone(b) and isPictographic(a)) return true;
+    if (b == ZWJ or b == 0x200C or (isSkinTone(b) and isPictographic(a))) return true;
     if (combining(b) != .none) return true;
     if (b >= 0xE0020 and b <= 0xE007F) return true;
     if (a == ZWJ and isPictographic(b)) return true;
@@ -213,7 +213,7 @@ fn wordClass(cp: u32) WordClass {
     if (cp <= ' ' or cp == 0xA0 or cp == 0x3000 or (cp >= 0x2000 and cp <= 0x200A)) return .blank;
     if (cp < 0x80) return if (std.ascii.isAlphanumeric(@intCast(cp)) or cp == '_') .word else .other;
     if (cp < 0xC0) return if (cp == 0xAA or cp == 0xB5 or cp == 0xBA) .word else .other;
-    if (cp == 0xD7 or cp == 0xF7 or (cp >= 0x2010 and cp <= 0x2BFF) or (cp >= 0x3001 and cp <= 0x3020) or cp >= 0x1F000 and cp <= 0x1FAFF) return .other;
+    if (cp == 0xD7 or cp == 0xF7 or (cp >= 0x2010 and cp <= 0x2BFF) or (cp >= 0x3001 and cp <= 0x3020) or (cp >= 0x1F000 and cp <= 0x1FAFF)) return .other;
     if (cp >= 0xFF01 and cp <= 0xFF0F) return .other;
     return .word;
 }

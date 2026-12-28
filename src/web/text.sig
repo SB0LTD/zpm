@@ -208,7 +208,7 @@ pub const Text = struct {
         for (t.fonts[0..t.n_fonts], 0..) |*g, i| if (i != id and g.weight == f.weight and g.italic == f.italic and css.is(g.family, f.family)) t.put(c, @intCast(i));
     }
     fn put(t: *Text, c: *Chain, id: u8) void {
-        if (c.n == c.ids.len or t.fonts[id].role == .emoji or t.fonts[id].state != .away and t.face(id) == null) return;
+        if (c.n == c.ids.len or t.fonts[id].role == .emoji or (t.fonts[id].state != .away and t.face(id) == null)) return;
         c.ids[c.n] = id;
         c.n += 1;
     }
@@ -223,7 +223,7 @@ pub const Text = struct {
     pub fn pick(t: *Text, s: *const Style, cp: u32) Glyph {
         const c = t.chain(s);
         const k: u32 = @intCast((@intFromPtr(c) - @intFromPtr(&t.chains)) / @sizeOf(Chain));
-        const key = (k + 1) << 21 | cp;
+        const key = ((k + 1) << 21) | cp;
         const q = &t.picks[(key *% 0x9E37_79B1) >> 20];
         if (q.key == key) return .{ .face = q.face, .id = q.glyph };
         const g = t.look(c, cp);
@@ -550,7 +550,7 @@ pub const Text = struct {
     pub fn glyphMask(t: *Text, id: u8, glyph: u16, px: f32, look_: Look) ?struct { c: Cached, px: []const u8 } {
         if (px > 400) return null;
         const size: u32 = @intFromFloat(@round(px * 16));
-        const key = @as(u64, 1) << 63 | @as(u64, @as(u4, @bitCast(look_))) << 48 | @as(u64, id) << 40 | @as(u64, glyph) << 20 | size;
+        const key = (@as(u64, 1) << 63) | (@as(u64, @as(u4, @bitCast(look_))) << 48) | (@as(u64, id) << 40) | (@as(u64, glyph) << 20) | size;
         var i = (key *% 0x9E37_79B9_7F4A_7C15) >> 50;
         while (t.cache[i].key != 0) : (i = (i + 1) & (t.cache.len - 1)) if (t.cache[i].key == key) {
             const c = t.cache[i];

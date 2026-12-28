@@ -33,7 +33,7 @@ pub const Out = struct {
     }
     /// A field `step` after the last one.
     pub fn f(o: *Out, step: u8, kind: u8) void {
-        o.byte(step << 4 | kind);
+        o.byte((step << 4) | kind);
     }
     pub fn fi(o: *Out, step: u8, v: i64) void {
         o.f(step, 5);
@@ -64,12 +64,12 @@ pub const Out = struct {
     /// One packed group sequence of `width` bits.
     pub fn bitPacked(o: *Out, vals: []const u32, width: u6) void {
         const groups = (vals.len + 7) / 8;
-        o.varint(groups << 1 | 1);
+        o.varint((groups << 1) | 1);
         const from = o.n;
         @memset(o.b[from..][0 .. groups * width], 0);
         for (vals, 0..) |v, i| for (0..width) |k| {
             const bit = i * width + k;
-            if (v >> @intCast(k) & 1 == 1) o.b[from + bit / 8] |= @as(u8, 1) << @intCast(bit % 8);
+            if ((v >> @intCast(k)) & 1 == 1) o.b[from + bit / 8] |= @as(u8, 1) << @intCast(bit % 8);
         };
         o.n = from + groups * width;
     }
@@ -98,7 +98,7 @@ pub const Out = struct {
                 for (part, i + m * 32.., 0..) |v, k, at| for (0..width) |bit| {
                     const d: u64 = @intCast(v - vals[k - 1] - least);
                     const to = at * width + bit;
-                    if (d >> @intCast(bit) & 1 == 1) o.b[from + to / 8] |= @as(u8, 1) << @intCast(to % 8);
+                    if ((d >> @intCast(bit)) & 1 == 1) o.b[from + to / 8] |= @as(u8, 1) << @intCast(to % 8);
                 };
                 o.n = from + 4 * width;
             }
@@ -214,7 +214,7 @@ pub fn footer(o: *Out, elements: []const Element, groups: []const []const Chunk,
     o.raw("PAR1");
 }
 fn list(o: *Out, n: usize) void {
-    if (n < 15) o.byte(@intCast(n << 4 | 12)) else {
+    if (n < 15) o.byte(@intCast((n << 4) | 12)) else {
         o.byte(0xFC);
         o.varint(n);
     }

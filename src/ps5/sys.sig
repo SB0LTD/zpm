@@ -93,5 +93,5 @@ pub inline fn rdtsc() u64 {
         : [lo] "={eax}" (-> u32),
           [hi] "={edx}" (hi),
     );
-    return @as(u64, hi) << 32 | lo;
+    return (@as(u64, hi) << 32) | lo;
 }

@@ -111,7 +111,7 @@ pub const Album = struct {
             }
         }
         slot.seen = self.request;
-        return .{ .first = 1 << 31 | slot.serial << row_bits, .size = slot.size };
+        return .{ .first = (1 << 31) | (slot.serial << row_bits), .size = slot.size };
     }
 
     fn find(self: *Album, hash: *const [32]u8) ?*Slot {
@@ -148,7 +148,7 @@ pub const Album = struct {
 
     fn slotOf(self: *const Album, token: u32) ?*const Slot {
         if (!isPicture(token)) return null;
-        const serial = token >> row_bits & (1 << serial_bits) - 1;
+        const serial = (token >> row_bits) & ((1 << serial_bits) - 1);
         for (&self.slots) |*slot| if (slot.seen != 0 and slot.serial == serial) return slot;
         return null;
     }
@@ -156,7 +156,7 @@ pub const Album = struct {
     pub const Place = struct { size: grid.Size, index: usize };
     pub fn place(self: *const Album, token: u32) ?Place {
         const slot = self.slotOf(token) orelse return null;
-        const index = token & (1 << row_bits) - 1;
+        const index = token & ((1 << row_bits) - 1);
         return if (index < slot.size.tokens()) .{ .size = slot.size, .index = index } else null;
     }
 
@@ -165,7 +165,7 @@ pub const Album = struct {
         const slot = self.slotOf(token) orelse return null;
         const width = self.weights.out_width;
         const all: []const f32 = @ptrCast(@as([]align(4) const u8, @alignCast(slot.rows.bytes)));
-        const index: usize = token & (1 << row_bits) - 1;
+        const index: usize = token & ((1 << row_bits) - 1);
         return if (all.len / width > index) all[index * width ..][0..width] else null;
     }
 

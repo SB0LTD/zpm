@@ -189,11 +189,11 @@ pub const Drive = struct {
         self.stepTime(1);
         if (self.dead) return 0xffff_ffff;
         return switch (at) {
-            0x00 => @as(u32, self.mqes) | 1 << 16 | @as(u32, self.to) << 24,
-            0x04 => @as(u32, self.dstrd) | @as(u32, self.css) << 5 | @as(u32, self.mpsmin) << 16 | @as(u32, 4) << 20,
+            0x00 => @as(u32, self.mqes) | (1 << 16) | (@as(u32, self.to) << 24),
+            0x04 => @as(u32, self.dstrd) | (@as(u32, self.css) << 5) | (@as(u32, self.mpsmin) << 16) | (@as(u32, 4) << 20),
             0x08 => self.version,
             0x14 => self.cc,
-            0x1c => @as(u32, @intFromBool(self.rdy)) | @as(u32, @intFromBool(self.fatal)) << 1 | @as(u32, self.shst) << 2,
+            0x1c => @as(u32, @intFromBool(self.rdy)) | (@as(u32, @intFromBool(self.fatal)) << 1) | (@as(u32, self.shst) << 2),
             0x24 => self.aqa,
             0x28 => @truncate(self.asq),
             0x2c => @truncate(self.asq >> 32),
@@ -215,10 +215,10 @@ pub const Drive = struct {
                 if (self.cc & 1 != 0) self.fault("an admin queue register changed while enabled", at);
                 switch (at) {
                     0x24 => self.aqa = v,
-                    0x28 => self.asq = self.asq & ~@as(u64, 0xffff_ffff) | v,
-                    0x2c => self.asq = self.asq & 0xffff_ffff | @as(u64, v) << 32,
-                    0x30 => self.acq = self.acq & ~@as(u64, 0xffff_ffff) | v,
-                    else => self.acq = self.acq & 0xffff_ffff | @as(u64, v) << 32,
+                    0x28 => self.asq = (self.asq & ~@as(u64, 0xffff_ffff)) | v,
+                    0x2c => self.asq = (self.asq & 0xffff_ffff) | (@as(u64, v) << 32),
+                    0x30 => self.acq = (self.acq & ~@as(u64, 0xffff_ffff)) | v,
+                    else => self.acq = (self.acq & 0xffff_ffff) | (@as(u64, v) << 32),
                 }
                 if ((at == 0x28 or at == 0x30) and v & 0xfff != 0) self.fault("an admin queue that is not page aligned", v);
             },
@@ -233,9 +233,9 @@ pub const Drive = struct {
         self.cc = v;
         if (was & 1 == 0 and v & 1 != 0) {
             if (self.rdy) self.fault("enabled before RDY was 0", v);
-            if (v >> 7 & 0xf < self.mpsmin) self.fault("a page size it does not have", v);
+            if ((v >> 7) & 0xf < self.mpsmin) self.fault("a page size it does not have", v);
             const sq = (self.aqa & 0xfff) + 1;
-            const cq = (self.aqa >> 16 & 0xfff) + 1;
+            const cq = ((self.aqa >> 16) & 0xfff) + 1;
             if (sq < 2 or cq < 2 or self.asq == 0 or self.acq == 0) self.fault("enabled without admin queues", self.aqa);
             self.dropQueues();
             self.subs[0] = .{ .made = true, .base = self.asq, .size = sq };
@@ -252,8 +252,8 @@ pub const Drive = struct {
             self.shutdown_at = null;
             self.change_at = self.now + self.ready_after;
         }
-        if (v >> 14 & 3 != 0 and was >> 14 & 3 == 0) {
-            if (v >> 14 & 3 != 1) self.fault("an abrupt shutdown", v);
+        if ((v >> 14) & 3 != 0 and (was >> 14) & 3 == 0) {
+            if ((v >> 14) & 3 != 1) self.fault("an abrupt shutdown", v);
             for (self.subs[1..], self.comps[1..]) |s, c| if (s.made or c.made) self.fault("a shutdown with its I/O queues still there", v);
             self.shutdowns += 1;
             self.shst = 1;
@@ -333,8 +333,8 @@ pub const Drive = struct {
         const b = self.dma(c.base + c.tail * 16, 16) orelse return;
         std.mem.writeInt(u32, b[0..4], result, .little);
         std.mem.writeInt(u32, b[4..8], 0, .little);
-        std.mem.writeInt(u32, b[8..12], self.subs[q].head | @as(u32, @intCast(q)) << 16, .little);
-        std.mem.writeInt(u32, b[12..16], @as(u32, status) << 17 | @as(u32, c.phase) << 16 | id, .little);
+        std.mem.writeInt(u32, b[8..12], self.subs[q].head | (@as(u32, @intCast(q)) << 16), .little);
+        std.mem.writeInt(u32, b[12..16], (@as(u32, status) << 17) | (@as(u32, c.phase) << 16) | id, .little);
         c.taken += 1;
         c.tail += 1;
         if (c.tail == c.size) {
@@ -344,7 +344,7 @@ pub const Drive = struct {
     }
 
     fn adminCommand(self: *Drive, opcode: u8, w: *const [16]u32, result: *u32) u15 {
-        const prp1 = @as(u64, w[7]) << 32 | w[6];
+        const prp1 = (@as(u64, w[7]) << 32) | w[6];
         const id = w[10] & 0xffff;
         const size = (w[10] >> 16) + 1;
         switch (opcode) {
@@ -389,7 +389,7 @@ pub const Drive = struct {
                 if (w[11] & 2 != 0) self.fault("interrupts asked for", w[11]);
                 if (prp1 & 0xfff != 0) return DNR | 0x13;
                 if (self.comps[1].made) return DNR | 0x101;
-                if (self.cc >> 20 & 0xf != 4) self.fault("CC.IOCQES is not 16 bytes", self.cc);
+                if ((self.cc >> 20) & 0xf != 4) self.fault("CC.IOCQES is not 16 bytes", self.cc);
                 if (self.dma(prp1, size * 16)) |b| for (0..size) |i| {
                     if (b[i * 16 + 14] & 1 != 0) self.fault("a completion queue that was not cleared", i);
                 };
@@ -404,7 +404,7 @@ pub const Drive = struct {
                 if (!self.comps[1].made) return DNR | 0x100;
                 if (w[11] & 1 == 0) return DNR | 0x02;
                 if (prp1 & 0xfff != 0) return DNR | 0x13;
-                if (self.cc >> 16 & 0xf != 6) self.fault("CC.IOSQES is not 64 bytes", self.cc);
+                if ((self.cc >> 16) & 0xf != 6) self.fault("CC.IOSQES is not 64 bytes", self.cc);
                 _ = self.dma(prp1, size * 64);
                 self.subs[1] = .{ .made = true, .base = prp1, .size = size, .cq = 1 };
                 return OK;
@@ -453,7 +453,7 @@ pub const Drive = struct {
         for (0..4) |i| {
             const shift: u32 = if (i == s.format) s.shift else if (s.shift == 9) 12 else 9;
             const ms: u32 = if (i == s.format) s.metadata else 8;
-            std.mem.writeInt(u32, out[128 + i * 4 ..][0..4], ms | shift << 16, .little);
+            std.mem.writeInt(u32, out[128 + i * 4 ..][0..4], ms | (shift << 16), .little);
         }
     }
 
@@ -473,7 +473,7 @@ pub const Drive = struct {
                 return DNR | 0x01;
             },
         }
-        const lba = @as(u64, w[11]) << 32 | w[10];
+        const lba = (@as(u64, w[11]) << 32) | w[10];
         const n = (w[12] & 0xffff) + 1;
         const unit = @as(usize, 1) << s.shift;
         self.last_blocks = n;
@@ -487,8 +487,8 @@ pub const Drive = struct {
         if (opcode == 1 and s.protected) return DNR | 0x20;
         if (opcode == 1) self.writes += 1;
         // The data, page by page as its PRP entries say (4.3).
-        const prp1 = @as(u64, w[7]) << 32 | w[6];
-        const prp2 = @as(u64, w[9]) << 32 | w[8];
+        const prp1 = (@as(u64, w[7]) << 32) | w[6];
+        const prp2 = (@as(u64, w[9]) << 32) | w[8];
         if (prp1 & 3 != 0) return DNR | 0x13;
         var done: usize = 0;
         const first = @min(len, 4096 - (prp1 & 0xfff));
@@ -524,7 +524,7 @@ pub const Drive = struct {
 
     /// What a block nobody wrote reads as.
     pub fn pattern(lba: u64, at: usize) u8 {
-        return @truncate((lba *% 0x9e37_79b9_7f4a_7c15 >> 24) +% at *% 7);
+        return @truncate(((lba *% 0x9e37_79b9_7f4a_7c15) >> 24) +% at *% 7);
     }
 
     fn piece(self: *Drive, s: *Space, opcode: u8, lba: u64, at: usize, address: u64, len: usize) bool {

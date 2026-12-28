@@ -69,7 +69,7 @@ fn frame(m: *Movie, px: []u8, a: *Arena) Error!?u32 {
             0x21 => {
                 if (i + 8 <= d.len and d[i + 1] == 0xF9) {
                     if (d[i + 3] & 1 != 0) clear = d[i + 6];
-                    m.after = d[i + 3] >> 2 & 7;
+                    m.after = (d[i + 3] >> 2) & 7;
                     time = @as(u32, std.mem.readInt(u16, d[i + 4 ..][0..2], .little)) * 10;
                 }
                 if (i + 18 <= d.len and d[i + 1] == 0xFF and std.mem.eql(u8, d[i + 3 ..][0..11], "NETSCAPE2.0") and m.at == 0) {

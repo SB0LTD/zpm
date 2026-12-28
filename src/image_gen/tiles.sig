@@ -24,15 +24,15 @@ const SharedPair = if (card) *addrspace(.shared) const u32 else *const u32;
 pub const Hold = struct {
     /// a[row][k], for the i-th register: two values, at k and k + 1.
     pub inline fn a(lane: u32, i: u32) [2]u32 {
-        return .{ lane / 4 + (i & 1) * 8, lane % 4 * 2 + (i >> 1) * 8 };
+        return .{ lane / 4 + (i & 1) * 8, (lane % 4) * 2 + (i >> 1) * 8 };
     }
     /// b[k][column]: two values, at k and k + 1.
     pub inline fn b(lane: u32, i: u32) [2]u32 {
-        return .{ lane % 4 * 2 + i * 8, lane / 4 };
+        return .{ (lane % 4) * 2 + i * 8, lane / 4 };
     }
     /// c[row][column], one value for each register.
     pub inline fn c(lane: u32, i: u32) [2]u32 {
-        return .{ lane / 4 + (i >> 1) * 8, lane % 4 * 2 + (i & 1) };
+        return .{ lane / 4 + (i >> 1) * 8, (lane % 4) * 2 + (i & 1) };
     }
 };
 
@@ -99,15 +99,15 @@ pub const Product = struct {
         var w: [8]Eight = undefined;
         inline for (0..8) |i| {
             const piece = t + @as(u32, i) * threads;
-            const at = @min(k + piece % 8 * 8, a.n[0] - 8);
+            const at = @min(k + (piece % 8) * 8, a.n[0] - 8);
             x[i] = eight(a.p[0] + 2 * (@as(u64, @min(from[0] + piece / 8, a.n[2] - 1)) * a.n[3] + at));
             w[i] = eight(a.p[1] + 2 * (@as(u64, @min(from[1] + piece / 8, a.n[1] - 1)) * a.n[4] + at));
         }
         inline for (0..8) |i| {
             const piece = t + @as(u32, i) * threads;
             const row = piece / 8;
-            const inside = k + piece % 8 * 8 < a.n[0];
-            const to = row * pitch + piece % 8 * 8;
+            const inside = k + (piece % 8) * 8 < a.n[0];
+            const to = row * pitch + (piece % 8) * 8;
             putEight(s, to, only(inside and from[0] + row < a.n[2], x[i]));
             putEight(s, side * pitch + to, only(inside and from[1] + row < a.n[1], w[i]));
         }
@@ -125,7 +125,7 @@ pub const Product = struct {
         var r: [2]u32 = undefined;
         inline for (0..2) |i| {
             const h = Hold.b(t % 32, i);
-            r[i] = pair(s, side * pitch + (t / 32 % 2 * 64 + @as(u32, n) * 8 + h[1]) * pitch + k + h[0]);
+            r[i] = pair(s, side * pitch + (((t / 32) % 2) * 64 + @as(u32, n) * 8 + h[1]) * pitch + k + h[0]);
         }
         return r;
     }
@@ -134,7 +134,7 @@ pub const Product = struct {
         inline for (0..4) |m| inline for (0..8) |n| inline for (0..4) |i| {
             const h = Hold.c(t % 32, i);
             const row = from[0] + t / 64 * 64 + @as(u32, m) * 16 + h[0];
-            const column = from[1] + t / 32 % 2 * 64 + @as(u32, n) * 8 + h[1];
+            const column = from[1] + ((t / 32) % 2) * 64 + @as(u32, n) * 8 + h[1];
             if (row < a.n[2] and column < a.n[1]) kernels.at(f32, a.p[2] + 4 * (@as(u64, row) * a.n[5] + column))[0] = c[m][n][i];
         };
     }
@@ -155,14 +155,14 @@ pub const Convolution = struct {
     /// `side`: 3 or 1 places. step 2: every second pixel, padded right and
     /// below only; see `even`. zoom 2: every pixel counts four times.
     pub fn shape(side: u32, pictures: u32, step: u32, zoom: u32) u32 {
-        return side | pictures << 8 | step << 16 | zoom << 24;
+        return side | (pictures << 8) | (step << 16) | (zoom << 24);
     }
     /// Added to a shape: padded on all sides whatever the step.
     pub const even: u32 = 1 << 23;
     /// The product it stands for.
     pub inline fn view(a: Args) Args {
         const side = a.n[4] & 255;
-        const inner = (a.n[4] >> 8 & 255) * side * side * a.n[2];
+        const inner = ((a.n[4] >> 8) & 255) * side * side * a.n[2];
         return .{ .p = .{ 0, a.p[3], a.p[4], 0, 0, 0 }, .n = .{ inner, a.n[5], a.n[7], 0, inner, a.n[5], a.n[6], 0, 0, 0 } };
     }
 
@@ -170,12 +170,12 @@ pub const Convolution = struct {
         const v = view(a);
         const from = Product.first(group, v);
         const side = a.n[4] & 255;
-        const step = a.n[4] >> 16 & 127;
+        const step = (a.n[4] >> 16) & 127;
         const zoom = a.n[4] >> 24;
         const shift: u5 = @intCast(zoom - 1);
         const pad: u32 = if (step == 1 or a.n[4] & even != 0) side / 2 else 0;
         // The same for all pieces of a thread: their numbers differ by 128.
-        const lane = k + t % 8 * 8;
+        const lane = k + (t % 8) * 8;
         const at = @min(lane, v.n[0] - 8);
         const place = at / a.n[2];
         const channel = at % a.n[2];
@@ -200,14 +200,14 @@ pub const Convolution = struct {
             const py = (a.n[3] + line) * step + down;
             const px = (pixel - line * a.n[8]) * step + across;
             inside[i] = there & @intFromBool(from[0] + row < a.n[7]) & @intFromBool(py >= 1) & @intFromBool(px >= 1) & @intFromBool(py <= high) & @intFromBool(px <= wide) != 0;
-            const y = @min(@max(py, 1), high) - 1 >> shift;
-            const z = @min(@max(px, 1), wide) - 1 >> shift;
+            const y = (@min(@max(py, 1), high) - 1) >> shift;
+            const z = (@min(@max(px, 1), wide) - 1) >> shift;
             x[i] = eight(here + 2 * ((@as(u64, y) * a.n[0] + z) * a.n[2] + channel));
             w[i] = eight(v.p[1] + 2 * (@as(u64, @min(from[1] + row, v.n[1] - 1)) * v.n[4] + at));
         }
         inline for (0..8) |i| {
             const row = t / 8 + @as(u32, i) * (threads / 8);
-            const to = row * Product.pitch + t % 8 * 8;
+            const to = row * Product.pitch + (t % 8) * 8;
             putEight(s, to, only(inside[i], x[i]));
             putEight(s, Product.side * Product.pitch + to, only(lane < v.n[0] and from[1] + row < v.n[1], w[i]));
         }
@@ -258,7 +258,7 @@ pub fn AttentionOf(comptime lanes_each: u32) type {
         inline fn where(group: u32, a: Args) Where {
             const tiles = (a.n[0] + queries - 1) / queries;
             const parts = a.n[2] / part;
-            return .{ .query = group % tiles * queries, .part = group / tiles % parts, .head = group / tiles / parts };
+            return .{ .query = (group % tiles) * queries, .part = (group / tiles) % parts, .head = group / tiles / parts };
         }
 
         /// Queries: lanes from `lane` on.
@@ -269,12 +269,12 @@ pub fn AttentionOf(comptime lanes_each: u32) type {
             var q: [each]Eight = undefined;
             inline for (0..each) |i| {
                 const piece = t + @as(u32, i) * threads;
-                q[i] = eight(from + 2 * (@as(u64, @min(w.query + piece / across, a.n[0] - 1)) * a.n[2] + piece % across * 8));
+                q[i] = eight(from + 2 * (@as(u64, @min(w.query + piece / across, a.n[0] - 1)) * a.n[2] + (piece % across) * 8));
             }
             inline for (0..each) |i| {
                 const piece = t + @as(u32, i) * threads;
                 const row = piece / across;
-                putEight(s, row * pitch + piece % across * 8, only(w.query + row < a.n[0], q[i]));
+                putEight(s, row * pitch + (piece % across) * 8, only(w.query + row < a.n[0], q[i]));
             }
         }
         /// Keys, lanes from `lane` on; with `values` the values, too.
@@ -286,17 +286,17 @@ pub fn AttentionOf(comptime lanes_each: u32) type {
             var v: [each]Eight = undefined;
             inline for (0..each) |i| {
                 const piece = t + @as(u32, i) * threads;
-                const from = start + @as(u64, @min(key + piece / across, a.n[1] - 1)) * a.n[2] + piece % across * 8;
+                const from = start + @as(u64, @min(key + piece / across, a.n[1] - 1)) * a.n[2] + (piece % across) * 8;
                 k[i] = eight(a.p[1] + 2 * (from + lane));
                 // Two keys that follow each other: v[0] and v[1], v[2] and v[3].
                 const own = key + valueRow(t, i);
-                v[i] = eight(a.p[2] + 2 * (start + @as(u64, @min(own, a.n[1] - 1)) * a.n[2] + w.part * part + t % across * 8));
+                v[i] = eight(a.p[2] + 2 * (start + @as(u64, @min(own, a.n[1] - 1)) * a.n[2] + w.part * part + (t % across) * 8));
             }
             inline for (0..each) |i| {
                 const piece = t + @as(u32, i) * threads;
                 const row = piece / across;
                 const inside = key + row < a.n[1];
-                putEight(s, k_start + row * pitch + piece % across * 8, only(inside, k[i]));
+                putEight(s, k_start + row * pitch + (piece % across) * 8, only(inside, k[i]));
             }
             if (values) inline for (0..each / 2) |i| {
                 const row = valueRow(t, 2 * i);
@@ -308,7 +308,7 @@ pub fn AttentionOf(comptime lanes_each: u32) type {
                         both[2 * j] = (x[2 * h + j] & 0xffff) | (y[2 * h + j] << 16);
                         both[2 * j + 1] = (x[2 * h + j] >> 16) | (y[2 * h + j] & 0xffff0000);
                     }
-                    putEight(s, v_start + row / 2 * v_pitch + t % across * 16 + @as(u32, h) * 8, both);
+                    putEight(s, v_start + row / 2 * v_pitch + (t % across) * 16 + @as(u32, h) * 8, both);
                 }
             };
         }
@@ -375,7 +375,7 @@ pub fn AttentionOf(comptime lanes_each: u32) type {
                 const x = kernels.exp(from[q * 2] - st.most[q]);
                 const y = kernels.exp(from[q * 2 + 1] - st.most[q]);
                 st.sum[q] += x + y;
-                r[half][i] = @as(u32, kernels.narrowed(brain, x)) | @as(u32, kernels.narrowed(brain, y)) << 16;
+                r[half][i] = @as(u32, kernels.narrowed(brain, x)) | (@as(u32, kernels.narrowed(brain, y)) << 16);
             };
             return r;
         }
@@ -383,12 +383,12 @@ pub fn AttentionOf(comptime lanes_each: u32) type {
         pub inline fn leave(t: u32, group: u32, a: Args, st: *const State, whole: [2]f32) void {
             const w = where(group, a);
             inline for (0..2) |q| {
-                const row = w.query + t / 32 * 16 + t % 32 / 4 + @as(u32, q) * 8;
+                const row = w.query + t / 32 * 16 + (t % 32) / 4 + @as(u32, q) * 8;
                 if (row < a.n[0]) {
                     const by = 1 / whole[q];
                     const out = kernels.at(f32, a.p[3] + 4 * (@as(u64, row) * a.n[5] + (w.head * a.n[2] + w.part * part)));
                     inline for (0..across) |n| inline for (0..2) |i| {
-                        out[n * 8 + t % 4 * 2 + i] = st.out[n][q * 2 + i] * by;
+                        out[n * 8 + (t % 4) * 2 + i] = st.out[n][q * 2 + i] * by;
                     };
                 }
             }

@@ -101,7 +101,7 @@ const no_text: u32 = 0;
 const replacement: u32 = 0xFFFD;
 
 fn many_(at: usize, len: usize) u32 {
-    return many | @as(u32, @intCast(at)) << 8 | @as(u32, @intCast(len));
+    return many | (@as(u32, @intCast(at)) << 8) | @as(u32, @intCast(len));
 }
 
 const Slice = struct { at: u32 = 0, len: u32 = 0 };
@@ -596,16 +596,16 @@ pub const Reader = struct {
         const a = it.next() orelse return null;
         switch (f.codes) {
             .one => return .{ .value = a, .len = 1 },
-            .two => return .{ .value = @as(u32, a) << 8 | (it.next() orelse return null), .len = 2 },
+            .two => return .{ .value = (@as(u32, a) << 8) | (it.next() orelse return null), .len = 2 },
             .utf16 => {
-                const hi = @as(u32, a) << 8 | (it.next() orelse return null);
+                const hi = (@as(u32, a) << 8) | (it.next() orelse return null);
                 if (hi < 0xD800 or hi > 0xDBFF) return .{ .value = hi, .len = 2 };
-                const lo = @as(u32, it.next() orelse return null) << 8 | (it.next() orelse return null);
-                return .{ .value = 0x10000 +% ((hi - 0xD800) << 10) +% (lo -% 0xDC00) & 0x1FFFFF, .len = 4 };
+                const lo = (@as(u32, it.next() orelse return null) << 8) | (it.next() orelse return null);
+                return .{ .value = (0x10000 +% ((hi - 0xD800) << 10) +% (lo -% 0xDC00)) & 0x1FFFFF, .len = 4 };
             },
             .mixed => {
                 if (a < 0x81 or a == 0xFF) return .{ .value = a, .len = 1 };
-                return .{ .value = @as(u32, a) << 8 | (it.next() orelse return null), .len = 2 };
+                return .{ .value = (@as(u32, a) << 8) | (it.next() orelse return null), .len = 2 };
             },
             .listed => {
                 var v: u32 = a;
@@ -616,13 +616,13 @@ pub const Reader = struct {
                         // Every byte must be within its own bounds.
                         const fits = for (0..len) |k| {
                             const shift: u5 = @intCast(8 * k);
-                            const b = v >> shift & 255;
-                            if (b < r.lo >> shift & 255 or b > r.hi >> shift & 255) break false;
+                            const b = (v >> shift) & 255;
+                            if (b < (r.lo >> shift) & 255 or b > (r.hi >> shift) & 255) break false;
                         } else true;
                         if (fits) return .{ .value = v, .len = len };
                     }
                     if (len == 4) return .{ .value = v, .len = len };
-                    v = v << 8 | (it.next() orelse return .{ .value = v, .len = len });
+                    v = (v << 8) | (it.next() orelse return .{ .value = v, .len = len });
                     len += 1;
                 }
             },
@@ -853,7 +853,7 @@ pub const Reader = struct {
         }
         const digits = if (std.mem.startsWith(u8, name, "uni") and name.len >= 7) name[3..7] else if (name.len >= 5 and name.len <= 7 and name[0] == 'u') name[1..] else return no_text;
         var v: u32 = 0;
-        for (digits) |c| v = v << 4 | (document.hexDigit(c) orelse return no_text);
+        for (digits) |c| v = (v << 4) | (document.hexDigit(c) orelse return no_text);
         return if (usable(v)) v else no_text;
     }
 
@@ -963,7 +963,7 @@ pub const Reader = struct {
                             if (hi.value - lo.value > 255) continue;
                             var cps: [255]u32 = undefined;
                             const n = to_text & 255;
-                            const from = to_text >> 8 & 0x7FFFFF;
+                            const from = (to_text >> 8) & 0x7FFFFF;
                             @memcpy(cps[0..n], self.mem.cps[from..][0..n]);
                             for (lo.value..hi.value + 1) |c| {
                                 try self.addRange(.{ .lo = @intCast(c), .hi = @intCast(c), .value = try self.addCps(cps[0..n]) });
@@ -990,7 +990,7 @@ pub const Reader = struct {
         const b = s.bytes(&buf) orelse return null;
         if (b.len == 0) return null;
         var v: u32 = 0;
-        for (b) |x| v = v << 8 | x;
+        for (b) |x| v = (v << 8) | x;
         return .{ .value = v, .len = @intCast(b.len) };
     }
 
@@ -1007,7 +1007,7 @@ pub const Reader = struct {
                 n = @max(n, 1);
                 break;
             };
-            const u = @as(u32, a) << 8 | b;
+            const u = (@as(u32, a) << 8) | b;
             if (u >= 0xDC00 and u <= 0xDFFF and n > 0 and cps[n - 1] >= 0xD800 and cps[n - 1] <= 0xDBFF) {
                 cps[n - 1] = 0x10000 + ((cps[n - 1] - 0xD800) << 10) + (u - 0xDC00);
                 continue;
@@ -1035,7 +1035,7 @@ pub const Reader = struct {
         if (a == 0xFE and b != null and b.? == 0xFF) {
             var hi: u32 = 0;
             while (it.next()) |x| {
-                var u = @as(u32, x) << 8 | (it.next() orelse break);
+                var u = (@as(u32, x) << 8) | (it.next() orelse break);
                 if (u >= 0xD800 and u <= 0xDBFF) {
                     hi = u;
                     continue;
@@ -1280,7 +1280,7 @@ pub const Reader = struct {
                         if (d != .joiner or end + 1 == units.len or self.classOf(units[end + 1].text) != .digit) break;
                     }
                     if (end < units.len and self.classOf(units[end].text) == .sign) end += 1;
-                    if (i > 0 and self.classOf(units[i - 1].text) == .sign) units[i - 1].owner = units[i - 1].owner & ~@as(u16, 3) | 2;
+                    if (i > 0 and self.classOf(units[i - 1].text) == .sign) units[i - 1].owner = (units[i - 1].owner & ~@as(u16, 3)) | 2;
                     const inside = rtl or (before == .right and self.nextStrong(units[end..]) == .right);
                     for (units[i..end]) |*g| g.owner |= if (inside) 2 else 0;
                     if (before == .right and !rtl and !inside) before = .left;
@@ -1329,7 +1329,7 @@ pub const Reader = struct {
 
     fn lettersOf(self: *const Reader, text: *const u32) []const u32 {
         if (text.* & many == 0) return text[0..1];
-        return self.mem.cps[text.* >> 8 & 0x7FFFFF ..][0 .. text.* & 255];
+        return self.mem.cps[(text.* >> 8) & 0x7FFFFF ..][0 .. text.* & 255];
     }
 
     fn same(self: *const Reader, a: u32, b: u32) bool {
@@ -1339,7 +1339,7 @@ pub const Reader = struct {
     const Class = enum { left, right, digit, mark, space, joiner, sign, other };
 
     fn classOf(self: *const Reader, text: u32) Class {
-        const cp = if (text & many != 0) self.mem.cps[text >> 8 & 0x7FFFFF] else text;
+        const cp = if (text & many != 0) self.mem.cps[(text >> 8) & 0x7FFFFF] else text;
         return switch (cp) {
             '0'...'9', 0x660...0x669, 0x6F0...0x6F9 => .digit,
             ' ', '\t', 0xA0 => .space,

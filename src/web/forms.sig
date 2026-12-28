@@ -122,7 +122,7 @@ pub fn limits(n: *const Node) Limits {
 }
 pub fn rangeAt(n: *const Node) f64 {
     const l = limits(n);
-    const x = num(n.data) orelse (l.min + l.max) / 2;
+    const x = num(n.data) orelse ((l.min + l.max) / 2);
     return snap(l, x);
 }
 pub fn snap(l: Limits, x0: f64) f64 {

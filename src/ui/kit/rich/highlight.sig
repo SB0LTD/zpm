@@ -178,7 +178,7 @@ pub fn detect(name: []const u8) Lang {
     if (std.mem.startsWith(u8, n, "language-")) n = n[9..];
     var low: [24]u8 = undefined;
     if (n.len == 0 or n.len > low.len) return .plain;
-    return aliases.get(std.ascii.lowerString(&low, n)) orelse .plain;
+    return aliases.get(loweredInto(&low, n)) orelse .plain;
 }
 
 // ── Languages that share the common scanner ──────────────────────────────
@@ -589,7 +589,7 @@ const Scan = struct {
                 x.add(from, x.i, .string);
                 const at = x.i;
                 if (t[at + 1] == '{') {
-                    x.i = (std.mem.findScalarPos(u8, t[0..end], at, '}') orelse end - 1) + 1;
+                    x.i = (std.mem.findScalarPos(u8, t[0..end], at, '}') orelse (end - 1)) + 1;
                 } else {
                     x.i += 1;
                     x.i = x.wordEnd("");
@@ -680,7 +680,7 @@ const Scan = struct {
         } else if (top > 0) x.s.braces -= 1 else {
             x.s.level -= 1;
             x.s.braces >>= 4;
-            x.s.mode = if (x.s.tags >> @intCast(x.s.level) & 1 != 0) .tag else .template;
+            x.s.mode = if ((x.s.tags >> @intCast(x.s.level)) & 1 != 0) .tag else .template;
         }
     }
 
@@ -939,7 +939,7 @@ const Scan = struct {
             if (c == '$' and spec.dollar and x.i + 1 < end and (isWord(x.peek(1)) or x.peek(1) == '{')) {
                 const from = x.i;
                 x.i += 1;
-                x.i = if (t[x.i] == '{') (std.mem.findScalarPos(u8, t, x.i, '}') orelse end - 1) + 1 else @min(x.wordEnd(":"[0..@intFromBool(lang == .powershell)]), end);
+                x.i = if (t[x.i] == '{') (std.mem.findScalarPos(u8, t, x.i, '}') orelse (end - 1)) + 1 else @min(x.wordEnd(":"[0..@intFromBool(lang == .powershell)]), end);
                 x.add(from, x.i, .variable);
                 value = true;
                 continue;
@@ -950,7 +950,7 @@ const Scan = struct {
                     continue;
                 },
                 .attribute => if (x.peek(1) == '[' or (x.peek(1) == '!' and x.peek(2) == '[')) {
-                    x.take(@min((std.mem.findScalarPos(u8, t, x.i, ']') orelse end - 1) + 1, end), .preprocessor);
+                    x.take(@min((std.mem.findScalarPos(u8, t, x.i, ']') orelse (end - 1)) + 1, end), .preprocessor);
                     continue;
                 },
                 else => {},
@@ -1006,7 +1006,7 @@ const Scan = struct {
         const t = x.t[0..end];
         const w = t[from..x.i];
         var low: [24]u8 = undefined;
-        const found: ?Kind = if (w.len > low.len) null else spec.words.get(if (spec.nocase) std.ascii.lowerString(&low, w) else w);
+        const found: ?Kind = if (w.len > low.len) null else spec.words.get(if (spec.nocase) loweredInto(&low, w) else w);
         value.* = true;
         if (found) |k| if (!member or k == .constant) {
             // `type:` and `default:` in an object are keys, in a switch not;
@@ -1055,7 +1055,7 @@ const Scan = struct {
         if (lang == .c or lang == .cpp) {
             if (std.mem.eql(u8, name, "include") or std.mem.eql(u8, name, "import")) {
                 x.skipSpace();
-                if (x.i < end and t[x.i] == '<') x.take(@min((std.mem.findScalarPos(u8, t, x.i, '>') orelse end - 1) + 1, end), .string);
+                if (x.i < end and t[x.i] == '<') x.take(@min((std.mem.findScalarPos(u8, t, x.i, '>') orelse (end - 1)) + 1, end), .string);
             } else if (std.mem.eql(u8, name, "error") or std.mem.eql(u8, name, "pragma")) x.take(end, .preprocessor);
         }
     }
@@ -1391,7 +1391,7 @@ const Scan = struct {
         if (x.i >= t.len) return;
         switch (t[x.i]) {
             '#', ';', '!' => return x.take(t.len, .comment),
-            '[' => return x.take((std.mem.findScalarPos(u8, t, x.i, ']') orelse t.len - 1) + 1, .heading),
+            '[' => return x.take((std.mem.findScalarPos(u8, t, x.i, ']') orelse (t.len - 1)) + 1, .heading),
             else => {},
         }
         if (x.starts("export ")) x.take(x.i + 6, .keyword);
@@ -1467,9 +1467,9 @@ const Scan = struct {
                     const from = x.i;
                     const n = x.peek(1);
                     if (n == '{') {
-                        x.i = (std.mem.findScalarPos(u8, t, x.i, '}') orelse t.len - 1) + 1;
+                        x.i = (std.mem.findScalarPos(u8, t, x.i, '}') orelse (t.len - 1)) + 1;
                     } else if (n == '(' and x.make) {
-                        x.i = (std.mem.findScalarPos(u8, t, x.i, ')') orelse t.len - 1) + 1;
+                        x.i = (std.mem.findScalarPos(u8, t, x.i, ')') orelse (t.len - 1)) + 1;
                     } else if (n == '(') {
                         x.i += 2;
                         x.add(from, x.i, .punctuation);
@@ -1567,7 +1567,7 @@ const Scan = struct {
                 x.i = x.wordEnd("");
                 var low: [24]u8 = undefined;
                 const w = t[from..x.i];
-                if (w.len <= 24) if (batch_words.get(std.ascii.lowerString(&low, w))) |k| {
+                if (w.len <= 24) if (batch_words.get(loweredInto(&low, w))) |k| {
                     x.add(from, x.i, k);
                     continue;
                 };
@@ -1623,7 +1623,7 @@ const Scan = struct {
 
     fn makefile(x: *Scan) void {
         const t = x.t;
-        if (t.len > 0 and t[0] == '\t' or x.s.mode != .code) {
+        if ((t.len > 0 and t[0] == '\t') or x.s.mode != .code) {
             x.i = 0;
             while (x.i < t.len and (t[x.i] == '\t' or t[x.i] == '@' or t[x.i] == '-')) x.i += 1;
             x.make = true;
@@ -1650,7 +1650,7 @@ const Scan = struct {
             if (c == '$' and x.i + 1 < t.len) {
                 const n = t[x.i + 1];
                 const close: ?usize = if (n == '(') std.mem.findScalarPos(u8, t, x.i, ')') else if (n == '{') std.mem.findScalarPos(u8, t, x.i, '}') else x.i + 1;
-                x.take((close orelse t.len - 1) + 1, .variable);
+                x.take((close orelse (t.len - 1)) + 1, .variable);
             } else if (c == '#') {
                 return x.take(t.len, .comment);
             } else if (c == ':' or c == '=' or c == '?' or c == '+') {
@@ -1741,7 +1741,7 @@ const Scan = struct {
             },
             '[' => if (std.mem.findPos(u8, t[0..@min(t.len, x.i + 300)], x.i, "](")) |e| {
                 x.take(e + 1, .function);
-                x.take((std.mem.findScalarPos(u8, t[0..@min(t.len, e + 4000)], e, ')') orelse e + 1) + 1, .property);
+                x.take((std.mem.findScalarPos(u8, t[0..@min(t.len, e + 4000)], e, ')') orelse (e + 1)) + 1, .property);
             } else {
                 x.i += 1;
             },
@@ -1766,4 +1766,9 @@ fn isNumber(w: []const u8) bool {
 
 test {
     _ = @import("highlight_test.sig");
+}
+
+fn loweredInto(to: []u8, text: []const u8) []u8 {
+    for (to[0..text.len], text) |*c, x| c.* = std.ascii.toLower(x);
+    return to[0..text.len];
 }

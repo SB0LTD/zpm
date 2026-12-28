@@ -89,7 +89,7 @@ pub fn listTo(p: *Page, ctx: anytype, out: fn (@TypeOf(ctx), Thing) void, most: 
             continue;
         }
         const b = boxes.of(x);
-        if (x.isEl(.br) or b != null and b.?.kind != .inline_ and b.?.kind != .text and b.?.style.display != .inline_block and b.?.style.display != .inline_flex) w.line();
+        if (x.isEl(.br) or ((((b != null and b.?.kind != .inline_) and b.?.kind != .text) and b.?.style.display != .inline_block) and b.?.style.display != .inline_flex)) w.line();
         if (x.ns == .html) switch (x.tag) {
             .h1, .h2, .h3, .h4, .h5, .h6 => for (0..@intFromEnum(x.tag) - @intFromEnum(dom.Tag.h1) + 1) |_| w.raw("#"),
             .li => w.raw("-"),
@@ -115,7 +115,7 @@ pub fn listTo(p: *Page, ctx: anytype, out: fn (@TypeOf(ctx), Thing) void, most: 
         };
         const t = try thingOf(p, x, role);
         x.seal = sealOf(t);
-        if (t.w > 0 and t.h > 0 or role == .file) {
+        if ((t.w > 0 and t.h > 0) or role == .file) {
             out(ctx, t);
             var s: [16]u8 = undefined;
             w.raw(std.fmt.bufPrint(&s, " [{d}]", .{t.n}) catch unreachable);
@@ -127,7 +127,7 @@ pub fn listTo(p: *Page, ctx: anytype, out: fn (@TypeOf(ctx), Thing) void, most: 
     const cut = w.n == most;
     var k = w.n;
     while (cut and k > 0 and w.all[k - 1] & 0xC0 == 0x80) k -= 1;
-    if (cut and k > 0 and w.all[k - 1] >= 0xC0 and w.n - k + 1 < std.unicode.utf8ByteSequenceLength(w.all[k - 1]) catch 1) w.n = k - 1;
+    if (cut and k > 0 and w.all[k - 1] >= 0xC0 and w.n - k + 1 < (std.unicode.utf8ByteSequenceLength(w.all[k - 1]) catch 1)) w.n = k - 1;
     return .{ .words = std.mem.trim(u8, w.all[0..w.n], " \n"), .cut = cut };
 }
 
@@ -198,7 +198,7 @@ fn hidden(n0: *Node) bool {
             if (see_through) return true;
         }
         if (boxes.of(x)) |b| if (b.kind != .inline_ and b.kind != .text) {
-            if (b.ax + b.w <= 0 and !b.style.moves() or b.ay + b.h <= 0 and s.position != .static) return true;
+            if ((b.ax + b.w <= 0 and !b.style.moves()) or (b.ay + b.h <= 0 and s.position != .static)) return true;
             if (b.style.clips() and (b.w < 2 or b.h < 2)) return true;
         };
     }
@@ -249,9 +249,9 @@ fn written(p: *Page, n: *Node, seen_only: bool) Oom![]const u8 {
     var x: ?*Node = n.firstSeen();
     while (x) |y| {
         if (y.kind == .text) {
-            if (!seen_only or boxes.of(y) != null and !hidden(y)) w.put(y.data.?.chars());
+            if (!seen_only or (boxes.of(y) != null and !hidden(y))) w.put(y.data.?.chars());
         } else if (y.kind == .element) {
-            if (y.isEl(.style) or y.isEl(.script) or css.isField(y) and !y.isEl(.button)) {
+            if (y.isEl(.style) or y.isEl(.script) or (css.isField(y) and !y.isEl(.button))) {
                 x = y.pastSeen(n);
                 continue;
             }
@@ -344,14 +344,14 @@ fn saysOf(p: *Page, n: *Node, one: []const []const u8) Oom!bool {
         };
         const t = b[0..k];
         for (one) |q| {
-            if (q.len <= 4 and k <= 8 and (std.mem.startsWith(u8, t, q) or std.mem.endsWith(u8, t, q)) or q.len > 4 and std.mem.indexOf(u8, t, q) != null) return true;
+            if ((q.len <= 4 and k <= 8 and (std.mem.startsWith(u8, t, q) or std.mem.endsWith(u8, t, q))) or (q.len > 4 and std.mem.indexOf(u8, t, q) != null)) return true;
         }
     }
     return false;
 }
 /// Enter in a field sends its form.
 fn sendsMoney(p: *Page, n: *Node, words: []const u8) Oom!bool {
-    if (!n.isEl(.input) or std.mem.indexOf(u8, words, "Enter") == null and std.mem.indexOfAny(u8, words, "\r\n") == null) return false;
+    if (!n.isEl(.input) or (std.mem.indexOf(u8, words, "Enter") == null and std.mem.indexOfAny(u8, words, "\r\n") == null)) return false;
     const f = forms.formOf(n) orelse return false;
     var x: ?*Node = f;
     while (x) |y| : (x = y.after(f)) if (try money(p, y)) return true;
@@ -415,7 +415,7 @@ fn thingOf(p: *Page, n: *Node, role: Role) Oom!Thing {
         if (t.is.money and t.value.len > 0) t.value = "(filled)";
     } else if (role == .editable) t.value = try written(p, n, true);
     if (t.is.secret and n.data != null and n.data.?.len > 0) t.value = "(filled)";
-    if (r.w <= 0 or r.h <= 0 or hidden(n) and !(n.isEl(.input) and role != .field)) return t;
+    if (r.w <= 0 or r.h <= 0 or (hidden(n) and !(n.isEl(.input) and role != .field))) return t;
     switch (reach(p, n)) {
         .point => t.is.seen = true,
         .away => t.is.away = true,
@@ -501,7 +501,7 @@ pub fn act(p: *Page, number: u32, how: How, words: []const u8, agreed: bool) Oom
     if (how != .show and how != .hover) {
         if (t.is.disabled) return .{ .why = .disabled };
         if (!agreed and t.is.secret) return .{ .why = .secret };
-        if (!agreed and (t.is.money or (how == .key or how == .type or how == .set) and try sendsMoney(p, n, words))) return .{ .why = .money };
+        if (!agreed and (t.is.money or ((how == .key or how == .type or how == .set) and try sendsMoney(p, n, words)))) return .{ .why = .money };
     }
     if (t.w <= 0 or t.h <= 0) return .{ .why = .hidden };
     var spot = reach(p, n);
@@ -515,7 +515,7 @@ pub fn act(p: *Page, number: u32, how: How, words: []const u8, agreed: bool) Oom
         if (!n.isEl(.select)) return .{ .why = .wrong };
         var it = forms.options(n);
         var i: u32 = 0;
-        while (it.next()) |o| : (i += 1) if (same(try optionName(p, o), css.trim(words)) or std.mem.eql(u8, try attr(p, o, "value"), words) and words.len > 0) {
+        while (it.next()) |o| : (i += 1) if (same(try optionName(p, o), css.trim(words)) or (std.mem.eql(u8, try attr(p, o, "value"), words) and words.len > 0)) {
             if (css.isDisabled(o)) return .{ .why = .disabled };
             p.focus(n, false, false);
             p.choose(n, i);
@@ -523,7 +523,7 @@ pub fn act(p: *Page, number: u32, how: How, words: []const u8, agreed: bool) Oom
         };
         return .{ .why = .wrong };
     }
-    if (how == .set and role == .slider or how == .set and role == .picker) {
+    if ((how == .set and role == .slider) or (how == .set and role == .picker)) {
         if (!n.isEl(.input)) return .{ .why = .wrong };
         p.focus(n, false, false);
         if (role == .slider) {
@@ -552,7 +552,7 @@ pub fn act(p: *Page, number: u32, how: How, words: []const u8, agreed: bool) Oom
     };
     if (how == .check) {
         const on = same(css.trim(words), "on");
-        if (role != .checkbox and role != .radio and role != .toggle or !on and !same(css.trim(words), "off")) return .{ .why = .wrong };
+        if ((role != .checkbox and role != .radio and role != .toggle) or (!on and !same(css.trim(words), "off"))) return .{ .why = .wrong };
         if (t.is.checked == on) return .{ .why = .done };
     }
     if (how == .type or how == .set) if (role != .field and role != .area and role != .editable) return .{ .why = .wrong };
@@ -579,7 +579,7 @@ pub fn act(p: *Page, number: u32, how: How, words: []const u8, agreed: bool) Oom
     switch (how) {
         .type, .set => {
             const f = p.cas.state.focus;
-            if (f == null or !f.?.contains(n) and !n.contains(f)) return .{ .why = .changed };
+            if (f == null or (!f.?.contains(n) and !n.contains(f))) return .{ .why = .changed };
             if (how == .set) {
                 press(p, "ctrl+a");
                 if (words.len == 0) press(p, "Delete");
@@ -612,7 +612,7 @@ fn press(p: *Page, words: []const u8) void {
         } else break;
     }
     if (same(k, "space")) k = " ";
-    const typed = if (m.ctrl or m.alt) "" else if (std.mem.eql(u8, k, "Enter")) "\r" else if (std.unicode.utf8CountCodepoints(k) catch 2 == 1) k else "";
+    const typed = if (m.ctrl or m.alt) "" else if (std.mem.eql(u8, k, "Enter")) "\r" else if ((std.unicode.utf8CountCodepoints(k) catch 2) == 1) k else "";
     var code: [8]u8 = undefined;
     const c = if (std.mem.eql(u8, k, " ")) "Space" else if (k.len == 1 and std.ascii.isAlphabetic(k[0])) std.fmt.bufPrint(&code, "Key{c}", .{std.ascii.toUpper(k[0])}) catch unreachable else if (k.len == 1 and std.ascii.isDigit(k[0])) std.fmt.bufPrint(&code, "Digit{c}", .{k[0]}) catch unreachable else k;
     p.key(false, k, c, m, false, typed);

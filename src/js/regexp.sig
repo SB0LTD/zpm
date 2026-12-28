@@ -172,10 +172,10 @@ const Compiler = struct {
                 if (!c.eat('u')) return c.bad("Invalid Unicode escape");
                 p.cp = try c.unicodeEscape(true) orelse return c.bad("Invalid Unicode escape");
             }
-            const ok = p.cp == '$' or p.cp == '_' or p.cp <= 0x10FFFF and uni.hasProperty(@intCast(p.cp), if (first) .id_start else .id_continue) or !first and (p.cp == 0x200C or p.cp == 0x200D);
+            const ok = p.cp == '$' or p.cp == '_' or (p.cp <= 0x10FFFF and uni.hasProperty(@intCast(p.cp), if (first) .id_start else .id_continue)) or (!first and (p.cp == 0x200C or p.cp == 0x200D));
             if (!ok) return c.bad("Invalid capture group name");
             if (p.cp >= 0x10000) {
-                _ = try c.names.add(c.a, 0xD800 + (p.cp - 0x10000 >> 10));
+                _ = try c.names.add(c.a, 0xD800 + ((p.cp - 0x10000) >> 10));
                 _ = try c.names.add(c.a, 0xDC00 + (p.cp & 0x3FF));
             } else _ = try c.names.add(c.a, p.cp);
         }
@@ -525,7 +525,7 @@ const Compiler = struct {
                     return l & 31;
                 }
                 if (c.unicode()) return c.bad("Invalid unicode escape");
-                if (in_class and (c.peek() >= '0' and c.peek() <= '9' or c.peek() == '_')) {
+                if (in_class and ((c.peek() >= '0' and c.peek() <= '9') or c.peek() == '_')) {
                     c.i += 1;
                     return c.p.at(c.i - 1) & 31;
                 }
@@ -565,7 +565,7 @@ const Compiler = struct {
         if (full and x & 0xFC00 == 0xD800 and c.is("\\u")) {
             const at = c.i;
             c.i += 2;
-            if (c.hex(4)) |y| if (y & 0xFC00 == 0xDC00) return 0x10000 + ((x & 0x3FF) << 10 | (y & 0x3FF));
+            if (c.hex(4)) |y| if (y & 0xFC00 == 0xDC00) return 0x10000 + (((x & 0x3FF) << 10) | (y & 0x3FF));
             c.i = at;
         }
         return x;
@@ -900,7 +900,7 @@ fn hasProperty(kind: u32, x: u32, cp: u32) bool {
             const n = @tagName(uni.generalCategory(c));
             for (n, 0..) |ch, i| low[i] = std.ascii.toLower(ch);
             var want: [4]u8 = undefined;
-            const w = std.ascii.lowerString(&want, categories[x].n);
+            const w = loweredInto(&want, categories[x].n);
             break :blk std.mem.startsWith(u8, low[0..n.len], w);
         },
         2 => @intFromEnum(uni.enumerated(c, .script)) == x,
@@ -917,7 +917,7 @@ fn inSet(s: []const u32, cp: u32, no_case: bool, unicode: bool) bool {
     const n = s[2];
     const ranges = s[4..][0 .. n * 2];
     const props = s[4 + n * 2 ..][0 .. s[3] * 2];
-    const hit = listed(ranges, props, cp) or no_case and blk: {
+    const hit = listed(ranges, props, cp) or (no_case and blk: {
         const f = fold(cp, unicode);
         const more: u32 = if (!unicode) 0 else switch (f) {
             's' => 0x17F,
@@ -925,8 +925,8 @@ fn inSet(s: []const u32, cp: u32, no_case: bool, unicode: bool) bool {
             0xE5 => 0x212B,
             else => 0,
         };
-        break :blk listed(ranges, props, f) or listed(ranges, props, lower(f)) or listed(ranges, props, upper(f)) or more != 0 and listed(ranges, props, more);
-    };
+        break :blk listed(ranges, props, f) or listed(ranges, props, lower(f)) or listed(ranges, props, upper(f)) or (more != 0 and listed(ranges, props, more));
+    });
     return hit != (s[1] == 1);
 }
 fn listed(r: []const u32, p: []const u32, cp: u32) bool {
@@ -1067,7 +1067,7 @@ const Matcher = struct {
     inline fn fits(m: *const M, pc: u32, cp: u32) bool {
         const no_case = m.p[pc] & case_bit != 0;
         return switch (@as(O, @enumFromInt(m.p[pc] & 0xFF))) {
-            .char => cp == m.p[pc + 1] or no_case and fold(cp, m.unicode()) == m.p[pc + 1],
+            .char => cp == m.p[pc + 1] or (no_case and fold(cp, m.unicode()) == m.p[pc + 1]),
             .any => !(cp == '\n' or cp == '\r' or cp == 0x2028 or cp == 0x2029),
             .all => true,
             else => inSet(m.p[pc + 2 ..], cp, no_case, m.unicode()),
@@ -1174,11 +1174,11 @@ const Matcher = struct {
                 },
                 .start => blk: {
                     pc += 1;
-                    break :blk i == 0 or w & line_bit != 0 and lineEnd(m.s.at(i - 1));
+                    break :blk i == 0 or (w & line_bit != 0 and lineEnd(m.s.at(i - 1)));
                 },
                 .end => blk: {
                     pc += 1;
-                    break :blk i == n or w & line_bit != 0 and lineEnd(m.s.at(i));
+                    break :blk i == n or (w & line_bit != 0 and lineEnd(m.s.at(i)));
                 },
                 .word, .not_word => |o| blk: {
                     pc += 1;
@@ -1426,7 +1426,7 @@ fn legacy(vm: *Vm, _: Value, _: []const Value) Error!Value {
         14 => return piece(vm, s, m[1], @intCast(s.len)),
         else => kind,
     };
-    if (g * 2 >= m.len or kind == 12 and g == 0 or m[g * 2] == none) return Value.str(vm.empty);
+    if (g * 2 >= m.len or (kind == 12 and g == 0) or m[g * 2] == none) return Value.str(vm.empty);
     return piece(vm, s, m[g * 2], m[g * 2 + 1]);
 }
 fn compileAnew(vm: *Vm, this: Value, args: []const Value) Error!Value {
@@ -1487,7 +1487,7 @@ pub fn isPattern(vm: *Vm, v: Value) Error!bool {
 fn flagText(vm: *Vm, o: *Object) Error!*val.String {
     var b: [8]u8 = undefined;
     var n: usize = 0;
-    for (Flags.letters, 0..) |c, i| if (o.d.regexp.flags >> @intCast(i) & 1 == 1) {
+    for (Flags.letters, 0..) |c, i| if ((o.d.regexp.flags >> @intCast(i)) & 1 == 1) {
         b[n] = c;
         n += 1;
     };
@@ -1705,9 +1705,9 @@ fn escapeText(vm: *Vm, _: Value, args: []const Value) Error!Value {
         } else if (p.cp < 128 and std.mem.indexOfScalar(u8, "^$\\.*+?()[]{}|/", @intCast(p.cp)) != null) {
             try b.unit('\\');
             try b.unit(@intCast(p.cp));
-        } else if (first and p.cp < 128 and std.ascii.isAlphanumeric(@intCast(p.cp)) or p.cp < 128 and std.mem.indexOfScalar(u8, ",-=<>#&!%:;@~'`\" ", @intCast(p.cp)) != null or p.cp == 0xA0) {
+        } else if ((first and p.cp < 128 and std.ascii.isAlphanumeric(@intCast(p.cp))) or (p.cp < 128 and std.mem.indexOfScalar(u8, ",-=<>#&!%:;@~'`\" ", @intCast(p.cp)) != null) or p.cp == 0xA0) {
             try b.ascii(std.fmt.bufPrint(&t, "\\x{x:0>2}", .{p.cp}) catch unreachable);
-        } else if (p.cp == 0xFEFF or p.cp >= 0xD800 and p.cp < 0xE000 or p.cp > 127 and p.cp < 0x10000 and std.mem.indexOfScalar(u32, &.{ 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 }, p.cp) != null or p.cp >= 0x2000 and p.cp <= 0x200A) {
+        } else if (p.cp == 0xFEFF or (p.cp >= 0xD800 and p.cp < 0xE000) or ((p.cp > 127 and p.cp < 0x10000) and std.mem.indexOfScalar(u32, &.{ 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 }, p.cp) != null) or (p.cp >= 0x2000 and p.cp <= 0x200A)) {
             try b.ascii(std.fmt.bufPrint(&t, "\\u{x:0>4}", .{p.cp}) catch unreachable);
         } else try b.point(p.cp);
     }
@@ -1744,4 +1744,9 @@ pub fn install(vm: *Vm) Error!void {
         .{ .s = vm.sym.search, .n = "[Symbol.search]", .f = search, .l = 1 },
         .{ .s = vm.sym.split, .n = "[Symbol.split]", .f = split, .l = 2 },
     }) |x| try object.set(vm, p, Value.sym(x.s), Value.obj(try vm.native(x.n, x.f, x.l)), val.PropFlags.hidden);
+}
+
+fn loweredInto(to: []u8, text: []const u8) []u8 {
+    for (to[0..text.len], text) |*c, x| c.* = std.ascii.toLower(x);
+    return to[0..text.len];
 }

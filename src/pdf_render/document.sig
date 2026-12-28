@@ -75,7 +75,7 @@ pub const String = struct {
         pub fn next(it: *Iterator) ?u8 {
             if (it.hex) {
                 const hi = it.digit() orelse return null;
-                return hi << 4 | (it.digit() orelse 0);
+                return (hi << 4) | (it.digit() orelse 0);
             }
             while (it.i < it.raw.len) {
                 const c = it.raw[it.i];
@@ -189,7 +189,7 @@ pub fn plainName(raw: []const u8, out: []u8) ?[]const u8 {
     while (i < raw.len) : (n += 1) {
         if (n == out.len) return null;
         if (raw[i] == '#' and i + 2 < raw.len and hexDigit(raw[i + 1]) != null and hexDigit(raw[i + 2]) != null) {
-            out[n] = hexDigit(raw[i + 1]).? << 4 | hexDigit(raw[i + 2]).?;
+            out[n] = (hexDigit(raw[i + 1]).? << 4) | hexDigit(raw[i + 2]).?;
             i += 3;
         } else {
             out[n] = raw[i];
@@ -540,7 +540,7 @@ pub const Document = struct {
                 return .{ .value = v, .stream = self.data[start..][0..n] };
         };
         const n = std.mem.find(u8, self.data[start..], "endstream") orelse
-            std.mem.find(u8, self.data[start..], "endobj") orelse self.data.len - start;
+            std.mem.find(u8, self.data[start..], "endobj") orelse (self.data.len - start);
         try self.charge(n);
         var end = start + n;
         if (end > start and self.data[end - 1] == '\n') end -= 1;
@@ -748,7 +748,7 @@ pub const Document = struct {
                 var p = pos;
                 for (widths, 0..) |width, k| {
                     if (width > 0) f[k] = 0;
-                    for (rows[p..][0..width]) |b| f[k] = f[k] << 8 | b;
+                    for (rows[p..][0..width]) |b| f[k] = (f[k] << 8) | b;
                     p += width;
                 }
                 try self.addEntry(first +| i, switch (f[0]) {
@@ -929,7 +929,7 @@ fn backDigits(s: []const u8, end: usize) usize {
 
 /// Zlib data, or bare deflate when the header is missing.
 fn unzlib(in: []const u8, out: []u8) Error!usize {
-    const headed = in.len >= 2 and in[0] & 15 == 8 and (@as(u32, in[0]) << 8 | in[1]) % 31 == 0;
+    const headed = in.len >= 2 and in[0] & 15 == 8 and ((@as(u32, in[0]) << 8) | in[1]) % 31 == 0;
     var state = inflate.Inflate.init();
     const r = state.decompress(if (headed) in[2..] else in, out) catch |err| return switch (err) {
         error.OutputFull => error.TooLarge,
@@ -954,7 +954,7 @@ fn unlzw(in: []const u8, out: []u8, early: bool) Error!usize {
         const width: u6 = if (next + e >= 2048) 12 else if (next + e >= 1024) 11 else if (next + e >= 512) 10 else 9;
         while (have < width) {
             if (i == in.len) return n;
-            bits = bits << 8 | in[i];
+            bits = (bits << 8) | in[i];
             i += 1;
             have += 8;
         }

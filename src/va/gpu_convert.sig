@@ -251,7 +251,7 @@ fn checkOn(dev: gpu.Device, scratch: *Scratch, compile: anytype) !void {
             const l = try dev.alloc(lin.bytes, .host);
             defer dev.free(l);
             // a picture in the block-linear buffer (every byte distinct-ish)
-            for (t.cpu[0..@intCast(layout.bytes)], 0..) |*b, i| b.* = @truncate(i *% 2654435761 >> 13);
+            for (t.cpu[0..@intCast(layout.bytes)], 0..) |*b, i| b.* = @truncate((i *% 2654435761) >> 13);
             @memset(l.cpu[0..lin.bytes], 0xee);
             dev.toDevice(t, 0, t.bytes);
             dev.toDevice(l, 0, l.bytes);

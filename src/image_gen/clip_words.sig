@@ -48,7 +48,7 @@ fn keyOf(parts: []const []const u8) u64 {
     return h.final() | 1;
 }
 fn pairOf(a: u32, b: u32) u64 {
-    return (@as(u64, a) << 32 | b) + 1;
+    return ((@as(u64, a) << 32) | b) + 1;
 }
 
 /// Bytes have their numbers in this order: those with a visible letter in
@@ -160,7 +160,7 @@ pub const Words = struct {
             var to: usize = 0;
             var from: usize = 0;
             while (from < n) : (to += 1) {
-                const both = from + 1 < n and (self.pairs.get(pairOf(list[from], list[from + 1])) orelse best + 1) == best;
+                const both = from + 1 < n and (self.pairs.get(pairOf(list[from], list[from + 1])) orelse (best + 1)) == best;
                 list[to] = if (both) 512 + best else list[from];
                 from += if (both) 2 else 1;
             }

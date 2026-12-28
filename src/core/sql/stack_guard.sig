@@ -217,7 +217,7 @@ fn mappingAt(address: usize) ?[2]usize {
                             continue;
                         }
                         digits += 1;
-                        if (field == 0) start = start << 4 | nibble else end = end << 4 | nibble;
+                        if (field == 0) start = (start << 4) | nibble else end = (end << 4) | nibble;
                     } else if (field == 0 and byte == '-') {
                         field = 1;
                         digits = 0;

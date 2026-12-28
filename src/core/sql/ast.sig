@@ -364,7 +364,7 @@ pub const XmlTableColumn = struct {
     nullability: bool = false,
 
     pub fn encode(self: XmlTableColumn) i64 {
-        return @as(i64, @intFromBool(self.ordinality)) | @as(i64, @intFromBool(self.not_null)) << 1 | @as(i64, @intFromBool(self.nullability)) << 2;
+        return @as(i64, @intFromBool(self.ordinality)) | (@as(i64, @intFromBool(self.not_null)) << 1) | (@as(i64, @intFromBool(self.nullability)) << 2);
     }
 
     pub fn decode(raw: i64) XmlTableColumn {

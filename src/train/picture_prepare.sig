@@ -465,7 +465,7 @@ test "pictures are prepared once, and come back" {
     var none: usize = 0;
     for (0..40) |key| {
         const n = try p.wordsOf(0, key, &words);
-        try t.expect(n == 4 and words[0] == 300 or n == 1 and words[0] == 0);
+        try t.expect((n == 4 and words[0] == 300) or (n == 1 and words[0] == 0));
         none += @intFromBool(n == 1);
     }
     try t.expect(none > 8 and none < 32);

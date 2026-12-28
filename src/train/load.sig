@@ -483,7 +483,7 @@ pub const Loaded = struct {
         l.params = try memory.take(model.Param(F), 8 + s.layers * 3 * (model.module_count + 4) * want.adapters + if (sight) |e| e.layers * 3 * eyes.part_count else 0);
         l.model = .{ .shape = s.*, .pool = pool };
         if (want.adapter) |a| {
-            if (a.rank == 0 or a.modules.count() == 0 and (sight == null or a.parts.count() == 0)) return error.NothingToTrain;
+            if (a.rank == 0 or (a.modules.count() == 0 and (sight == null or a.parts.count() == 0))) return error.NothingToTrain;
             l.model.rank = a.rank;
             l.model.scale = @floatCast(a.scale());
         }
@@ -496,7 +496,7 @@ pub const Loaded = struct {
             for (turns, by[0..turns.len]) |*x, y| x.* /= y;
         };
         l.model.turns = turns;
-        l.model.table = try l.matrix("model.embed_tokens.weight", s.vocab, s.width, full or want.adapter.?.table or s.tied and want.adapter.?.out, null);
+        l.model.table = try l.matrix("model.embed_tokens.weight", s.vocab, s.width, full or want.adapter.?.table or (s.tied and want.adapter.?.out), null);
         // Some files keep a table of their own although the config says tied.
         if (!s.tied) l.model.out = try l.matrix("lm_head.weight", s.vocab, s.width, full or want.adapter.?.out, null);
         l.model.last = try l.norm("model.norm.weight", s.width);
@@ -807,7 +807,7 @@ pub const Loaded = struct {
     pub fn view(l: *Loaded, w: *const Weights, which: []const u8, rows: usize, cols: usize, dims: u8) Error!matrixes.Rows(F) {
         const own = w == &l.weights;
         if (w.boxes(which)) |t| {
-            if (t.n_dims != dims or t.dims[0] != cols or dims == 2 and t.dims[1] != rows) return if (own) l.blame("the weight {s} has another size than the model says", which, error.WeightShape) else l.blame("{s} has another size", which, error.OtherBase);
+            if (t.n_dims != dims or t.dims[0] != cols or (dims == 2 and t.dims[1] != rows)) return if (own) l.blame("the weight {s} has another size than the model says", which, error.WeightShape) else l.blame("{s} has another size", which, error.OtherBase);
             const h = &w.header.?;
             const s = &l.config.shape;
             const turned = l.config.kind == .llama and (std.mem.endsWith(u8, which, "q_proj.weight") or std.mem.endsWith(u8, which, "k_proj.weight"));
