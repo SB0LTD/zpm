@@ -48,6 +48,7 @@ const usage =
     \\  --fresh            do not go on with a half-written file
     \\  --no-verify        skip reading the result back
     \\  --plan             only report files and exact sizes
+    \\  --matrix-later     with --plan: the importance matrix is made first
     \\  --list-types       print the types and stop
     \\
 ;
@@ -208,7 +209,7 @@ fn run(init: std.process.Init) !u8 {
         const flags = [_]Flag{
             .{ "--no-mtp", &o.drop_extra, true }, .{ "--requantize", &o.requantize, true },
             .{ "--replace", &o.replace, true },   .{ "--fresh", &o.@"resume", false },
-            .{ "--no-verify", &o.verify, false }, .{ "--plan", &o.plan_only, true },
+            .{ "--no-verify", &o.verify, false }, .{ "--plan", &o.plan_only, true }, .{ "--matrix-later", &o.matrix_later, true },
         };
         const known = for (flags) |f| {
             if (std.mem.eql(u8, arg, f[0])) {

@@ -165,6 +165,9 @@ pub const Run = struct {
     pool: *Pool,
     folder: []const u8,
     where: Where = .best,
+    /// Nothing is trained: what a checkpoint holds becomes a result of its
+    /// own, in the folder "result-STEP".
+    only_result: bool = false,
     s: Settings = .{},
     /// For people, when something went wrong.
     why: []const u8 = "",
@@ -230,6 +233,8 @@ pub const Run = struct {
     pieces: [][]u8 = &.{},
     header: []u8 = &.{},
     head: checkpoint.Head = .{ .fingerprint = 0 },
+    /// Where the result goes, in the run's folder.
+    place: []const u8 = "result",
     saver: Saver = .{},
     card: card.Card = .{},
     /// Where the card waits for the next run; null: there is none.
@@ -846,8 +851,8 @@ pub const Run = struct {
             if (m.follows) r.unrounded = try r.memory.take(F, most * m.shape.width);
         }
         if (s.pictures) m.eyes.?.most = r.sights.largest;
-        const why = r.toCard(most) catch |e| return if (e == error.Stopped) r.bye() else if (e == error.Refused) error.Refused else r.blame(@errorCast(e));
-        if (!r.on_card) {
+        const why: []const u8 = if (r.only_result) "" else r.toCard(most) catch |e| return if (e == error.Stopped) r.bye() else if (e == error.Refused) error.Refused else r.blame(@errorCast(e));
+        if (!r.on_card and !r.only_result) {
             r.loaded.here() catch |e| {
                 r.why = r.loaded.why;
                 return e;
@@ -859,7 +864,7 @@ pub const Run = struct {
                 try m.remember(&r.memory, if (whole_need < (r.memory.limit - r.memory.used) / 4) a.most else a.least);
             }
         }
-        if (s.pictures) {
+        if (s.pictures and !r.only_result) {
             if (r.on_card) try m.prepareEyes(&r.memory, true, s.dropout > 0);
             try r.sights.begin(m, @max(r.learn.most_squares, r.held.most_squares));
             r.log("info", "The part of the model that sees runs on the processor, and {s}{s}", .{ if (m.eyes.?.learns) "learns" else "stays as it is", if (r.sights.kept) "" else ". There is not enough RAM to keep the pictures, so each is prepared again every time" });
@@ -919,7 +924,7 @@ pub const Run = struct {
             }
         }
         try r.gather();
-        if (r.reference == .start) {
+        if (r.reference == .start and !r.only_result) {
             if (r.on_card) {
                 r.engine.push(r.states) catch |e| return r.blame(e);
                 r.engine.renew() catch |e| return r.blame(e);
@@ -934,6 +939,7 @@ pub const Run = struct {
             var name: [40]u8 = undefined;
             r.head = try checkpoint.load(try r.path(&b, std.fmt.bufPrint(&name, "checkpoints/{d}", .{step}) catch unreachable), r.head.fingerprint, r.pieces);
             if (r.head.step != step) return error.Damaged;
+            if (r.only_result) return r.resultOf(step);
             for (0..r.head.step * each_step) |_| _ = stream.next(null);
         }
         if (r.on_card) {
@@ -1672,6 +1678,17 @@ pub const Run = struct {
 
     // ── To the disk ─────────────────────────────────────────────────────
 
+    /// The weights of a checkpoint as they were then, not the best before it.
+    fn resultOf(r: *Run, step: u64) Error!void {
+        var name: [40]u8 = undefined;
+        r.place = std.fmt.bufPrint(&name, "result-{d}", .{step}) catch unreachable;
+        defer r.place = "result";
+        // Its drafter is trained after the last step.
+        r.s.draft = null;
+        r.phase("saving", "Writing the result");
+        try r.result();
+        r.say("{{\"type\":\"done\",\"stopped\":false,\"result\":\"{s}\"}}", .{r.place});
+    }
     pub fn result(r: *Run) Error!void {
         const params = r.loaded.model.params;
         const list = try r.memory.take(files.Tensor, params.len);
@@ -1698,7 +1715,7 @@ pub const Run = struct {
         };
         var b: [4096]u8 = undefined;
         var f: files.Folder = .{};
-        try f.begin(try r.path(&b, "result"), need);
+        try f.begin(try r.path(&b, r.place), need);
         errdefer f.drop();
         try files.writeTensors(&f, if (adapter == null) "model.safetensors" else "adapter_model.safetensors", list, r.header);
         for ([_][]const u8{ "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja", "generation_config.json", "config.json", "preprocessor_config.json", "processor_config.json" }) |name| {

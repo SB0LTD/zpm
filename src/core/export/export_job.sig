@@ -77,6 +77,9 @@ pub const Options = struct {
     expert_report: ?[]const u8 = null,
     /// Only plan: sizes and types are reported, nothing is written.
     plan_only: bool = false,
+    /// With `plan_only`: the importance matrix is made before the export
+    /// itself, so that there is none yet is no fault.
+    matrix_later: bool = false,
     threads: u32 = 8,
 };
 
@@ -561,7 +564,7 @@ pub const Job = struct {
                 j.trouble = t.name;
                 return error.AlreadyQuantized;
             }
-            if (mix.needsImportance(q, t.name, kind.*) and j.matrix == null) {
+            if (mix.needsImportance(q, t.name, kind.*) and j.matrix == null and !(j.options.plan_only and j.options.matrix_later)) {
                 j.trouble = q.label();
                 return error.ImportanceNeeded;
             }
@@ -1037,7 +1040,13 @@ pub const Job = struct {
     /// The largest number that went into each source matrix, by its place in
     /// `base`, from an importance matrix of ours. 0: not known.
     fn inputs(j: *Job) Error![]f32 {
-        const path = j.options.importance orelse return error.MeasureNeeded;
+        const path = j.options.importance orelse {
+            if (!j.options.plan_only or !j.options.matrix_later) return error.MeasureNeeded;
+            // The sizes do not hang on the numbers.
+            const any = try j.space.take(f32, j.base.tensors.len);
+            @memset(any, 1);
+            return any;
+        };
         j.trouble = path;
         try j.readConfig();
         const all = try j.space.take(f32, j.base.tensors.len);

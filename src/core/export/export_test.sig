@@ -774,6 +774,185 @@ test "export: an importance matrix loses the same experts" {
     try testing.expectEqual(@as(?u32, 9), m.chunks);
 }
 
+test "export: safetensors in 8 and 4 bits, read back" {
+    var p = Place{ .tmp = testing.tmpDir(.{}) };
+    defer p.tmp.cleanup();
+    const source = try makeLlama(&p, "\"normalizer\":null");
+    const q = kept.q;
+    const whole = try x.small_formats.largest(&q);
+    const matrix = p.path("largest.gguf", .{});
+    {
+        // What goes into the matrices, as tools/expert_check.sig writes it.
+        var head: [8192]u8 = undefined;
+        var b = x.gguf.Builder.init(&head);
+        b.string("general.type", "imatrix");
+        const names = [_][]const u8{ "attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down" };
+        const Names = struct {
+            var room: [28][64]u8 = undefined;
+        };
+        var list: [28]Plain = undefined;
+        for (0..2) |i| for (names, 0..) |name, k| {
+            const at = 2 * (i * names.len + k);
+            list[at] = .{ try std.fmt.bufPrint(&Names.room[at], "blk.{d}.{s}.weight.in_sum2", .{ i, name }), &.{1}, .f32 };
+            list[at + 1] = .{ try std.fmt.bufPrint(&Names.room[at + 1], "blk.{d}.{s}.weight.in_max", .{ i, name }), &.{ 1, 1 }, .f32 };
+        };
+        try savePlain(matrix, &b, &list);
+    }
+    var seen = Seen{};
+    for (std.enums.values(x.small_formats.Kind)) |k| {
+        const out = p.path("small-{s}", .{k.label()});
+        var o: x.job.Options = .{ .source = source, .output = out, .name = "s", .method = .merged, .small = k };
+        if (k.measured()) {
+            try testing.expectError(error.MeasureNeeded, runJob(o, &seen));
+            o.plan_only = true;
+            try testing.expectError(error.MeasureNeeded, runJob(o, &seen));
+            o.matrix_later = true;
+            try runJob(o, &seen);
+            o.importance = matrix;
+        }
+        o.plan_only = true;
+        try runJob(o, &seen);
+        const planned = seen.total;
+        o.plan_only = false;
+        try runJob(o, &seen);
+        try testing.expectEqual(planned, seen.done);
+
+        var space = x.Storage.init(&work);
+        var c: x.catalog.Catalog = .{};
+        try c.openFolder(out, &space);
+        // The last matrix is as it was, and all scales of one kind are there.
+        try testing.expect(std.mem.eql(u8, c.tensors[c.find("lm_head.weight").?].kind, "F32"));
+        const fits = k.fits(width);
+        try testing.expectEqual(fits, c.find("model.layers.1.self_attn.q_proj.weight_scale") != null);
+        try testing.expect(c.find("model.layers.1.mlp.down_proj.weight_scale") != null);
+        try testing.expectEqual(k == .nvfp4, c.find("model.layers.1.mlp.up_proj.input_global_scale") != null);
+        if (k.scales() == .fp8) {
+            // The three that vLLM joins have one scale of all scales.
+            var numbers: [2][4]u8 = undefined;
+            for ([_][]const u8{ "q", "v" }, &numbers) |name, *to| try c.read(c.find(try space.print("model.layers.0.self_attn.{s}_proj.weight_global_scale", .{name})).?, 0, to);
+            try testing.expectEqualSlices(u8, &numbers[0], &numbers[1]);
+        }
+        try c.unpack(k, &space);
+        const at = c.find("model.layers.1.self_attn.q_proj.weight").?;
+        try testing.expect(c.tensors[at].type == .f32);
+        var back: [width * width]f32 = undefined;
+        try c.read(at, 0, std.mem.sliceAsBytes(&back));
+        const wide: f32 = switch (k.codes()) {
+            .fp8 => 0.065,
+            .int8, .packed8 => 0.012,
+            .packed4 => 0.08,
+            .fp4 => 0.27,
+        };
+        for (q, back) |a, b| try testing.expectApproxEqAbs(a, b, whole * wide);
+        // From the middle of a row, too.
+        var some: [100]f32 = undefined;
+        try c.read(at, 4 * (3 * width + 17), std.mem.sliceAsBytes(&some));
+        try testing.expectEqualSlices(f32, back[3 * width + 17 ..][0..100], &some);
+        c.close();
+
+        // The exporter opens it again only when it is allowed.
+        const to = p.path("again-{s}", .{k.label()});
+        var again: x.job.Options = .{ .source = out, .output = to, .name = "s", .qualities = &.{.f32} };
+        try testing.expectError(error.ModelQuantized, runJob(again, &seen));
+        again.requantize = true;
+        try runJob(again, &seen);
+        const bytes = try openCore(p.path("again-{s}/s-F32.gguf", .{k.label()}));
+        const down: []align(1) const f32 = std.mem.bytesAsSlice(f32, try tensorOf(bytes, "blk.1.ffn_down.weight"));
+        try testing.expectEqual(width * 128, down.len);
+        again.method = .merged;
+        again.output = p.path("plain-{s}", .{k.label()});
+        try runJob(again, &seen);
+        c = .{};
+        try c.openFolder(again.output, &space);
+        try testing.expect(c.find("model.layers.1.mlp.down_proj.weight_scale") == null and c.tensors[c.find("model.layers.1.mlp.down_proj.weight").?].type == .bf16);
+        c.close();
+        try testing.expect(std.mem.indexOf(u8, try load(p.path("plain-{s}/config.json", .{k.label()})), "quantization_config") == null);
+    }
+}
+
+test "export: experts left out of safetensors, one by one and all in one" {
+    var p = Place{ .tmp = testing.tmpDir(.{}) };
+    defer p.tmp.cleanup();
+    const note = p.path("experts.json", .{});
+    var seen = Seen{};
+    for ([_]bool{ false, true }) |together| {
+        const dir = p.path("crowd-{d}", .{@intFromBool(together)});
+        try testing.expect(x.disk.makeFolder(dir));
+        const b = &builder;
+        b.json_len = 0;
+        b.len = 0;
+        _ = b.add("model.embed_tokens.weight", &.{ vocab, width }, 1);
+        _ = b.add("model.norm.weight", &.{width}, 3);
+        const Row = struct { []const u8, []const usize };
+        const rows = [_]Row{
+            .{ "input_layernorm.weight", &.{width} },       .{ "post_attention_layernorm.weight", &.{width} },
+            .{ "self_attn.q_proj.weight", &.{ 64, width } }, .{ "self_attn.k_proj.weight", &.{ 64, width } },
+            .{ "self_attn.v_proj.weight", &.{ 64, width } }, .{ "self_attn.o_proj.weight", &.{ width, 64 } },
+        };
+        var buf: [96]u8 = undefined;
+        for (rows, 0..) |r, i| _ = b.add(try std.fmt.bufPrint(&buf, "model.layers.0.{s}", .{r[0]}), r[1], i + 4);
+        const Old = struct {
+            var router: [4 * width]f32 = undefined;
+            var up: [4][32 * width]f32 = undefined;
+        };
+        if (together) {
+            @memcpy(&Old.router, b.add("model.layers.0.block_sparse_moe.router.layer.weight", &.{ 4, width }, 20));
+            const all = b.add("model.layers.0.block_sparse_moe.input_linear.weight", &.{ 4, 64, width }, 21);
+            for (&Old.up, 0..) |*to, e| @memcpy(to, all[(2 * e + 1) * 32 * width ..][0 .. 32 * width]);
+            _ = b.add("model.layers.0.block_sparse_moe.output_linear.weight", &.{ 4, width, 32 }, 22);
+        } else {
+            @memcpy(&Old.router, b.add("model.layers.0.mlp.gate.weight", &.{ 4, width }, 20));
+            for ([_][]const u8{ "self_attn.q_norm", "self_attn.k_norm" }) |name| _ = b.add(try std.fmt.bufPrint(&buf, "model.layers.0.{s}.weight", .{name}), &.{32}, 23);
+            for (0..4) |e| for ([_][]const u8{ "gate", "up", "down" }, 0..) |name, i| {
+                const v = b.add(try std.fmt.bufPrint(&buf, "model.layers.0.mlp.experts.{d}.{s}_proj.weight", .{ e, name }), if (i == 2) &.{ width, 32 } else &.{ 32, width }, 30 + 3 * e + i);
+                if (i == 1) @memcpy(&Old.up[e], v);
+            };
+        }
+        const file = p.path("crowd-{d}/model.safetensors", .{@intFromBool(together)});
+        try b.save(file);
+        var text: [1024]u8 = undefined;
+        try saveText(p.path("crowd-{d}/config.json", .{@intFromBool(together)}), try std.fmt.bufPrint(&text,
+            \\{{"architectures":["{s}"],"hidden_size":64,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":32,"hidden_act":"silu","intermediate_size":32,
+            \\ "moe_intermediate_size":32,"vocab_size":40,"max_position_embeddings":512,"rms_norm_eps":1e-5,"num_hidden_layers":1,"tie_word_embeddings":true,
+            \\ "{s}":4,"num_experts_per_tok":2,"rope_theta":10000.0}}
+        , .{ if (together) "GraniteMoeForCausalLM" else "Qwen3MoeForCausalLM", if (together) "num_local_experts" else "num_experts" }));
+
+        var kept_ones = [_]u32{ 0, 2, 3 };
+        var scores = [_]f64{ 2, 0.5, 1, 3 };
+        var tokens: [4]u64 = @splat(1);
+        var layers = [_]x.experts.Layer{.{ .layer = 0, .kept = &kept_ones, .scores = &scores, .tokens = &tokens }};
+        const report: x.experts.Report = .{ .made = .{ .bytes = (try load(file)).len }, .experts = 4, .used = 2, .stay = 3, .layers = &layers };
+        var space = x.Storage.init(&work);
+        try saveText(note, try report.write(&space));
+        const out = p.path("fewer-{d}", .{@intFromBool(together)});
+        var o: x.job.Options = .{ .source = dir, .output = out, .name = "s", .method = .merged, .leave_out = 25 };
+        try testing.expectError(error.ExpertReport, runJob(o, &seen));
+        o.expert_report = note;
+        try runJob(o, &seen);
+        o.leave_out = 75;
+        try testing.expectError(error.TooFewExperts, runJob(o, &seen));
+
+        space = x.Storage.init(&work);
+        var c: x.catalog.Catalog = .{};
+        try c.openFolder(out, &space);
+        defer c.close();
+        const router = c.find(if (together) "model.layers.0.block_sparse_moe.router.layer.weight" else "model.layers.0.mlp.gate.weight").?;
+        try testing.expectEqualSlices(u64, &.{ 3, width }, c.tensors[router].dims());
+        var row: [3 * width]f32 = undefined;
+        try c.read(router, 0, std.mem.sliceAsBytes(&row));
+        var up: [32 * width]f32 = undefined;
+        for (kept_ones, 0..) |e, i| {
+            try testing.expectEqualSlices(f32, Old.router[e * width ..][0..width], row[i * width ..][0..width]);
+            if (together) {
+                try c.read(c.find("model.layers.0.block_sparse_moe.input_linear.weight").?, (2 * i + 1) * up.len * 4, std.mem.sliceAsBytes(&up));
+            } else try c.read(c.find(try space.print("model.layers.0.mlp.experts.{d}.up_proj.weight", .{i})).?, 0, std.mem.sliceAsBytes(&up));
+            try testing.expectEqualSlices(f32, &Old.up[e], &up);
+        }
+        try testing.expect(c.find("model.layers.0.mlp.experts.3.up_proj.weight") == null);
+        try testing.expect(std.mem.indexOf(u8, try load(p.path("fewer-{d}/config.json", .{@intFromBool(together)})), if (together) "\"num_local_experts\":3" else "\"num_experts\":3") != null);
+    }
+}
+
 test "export: refusals name their reason" {
     var p = Place{ .tmp = testing.tmpDir(.{}) };
     defer p.tmp.cleanup();
