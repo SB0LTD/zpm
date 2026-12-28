@@ -335,6 +335,7 @@ fn work(job: *Job) !void {
             if (r.speakers) return job.refuse(.unsupported_option, "This model does not tell speakers apart.");
             if (r.hint.len != 0 and m.max_hint == 0) return job.refuse(.unsupported_option, "This model takes no hint.");
             if ((std.unicode.utf8CountCodepoints(r.hint) catch r.hint.len) > m.max_hint) return job.refuse(.input_too_large, "The hint is too long for this model.");
+            if (r.translate and !m.translates) return job.refuse(.unsupported_option, cannot_translate);
             if (r.source.len == 0) return job.refuse(.input_invalid, "There is no recording to read.");
             var map = mapFile(r.source) catch return job.refuse(.input_invalid, "The recording can not be opened.");
             defer map.destroy(io);
@@ -383,6 +384,8 @@ const Options = struct {
     most_tokens: f64 = 0,
 };
 
+const cannot_translate = "This model writes down what is said in its own language. It does not translate.";
+
 /// A manifest without languages leaves them open.
 fn offers(m: *const media.Model, language: []const u8) bool {
     for (m.languages.slice()) |l| if (std.mem.eql(u8, l, language)) return true;
@@ -420,7 +423,9 @@ fn transcribe(job: *Job, m: *const media.Model, source: stt.sound.Source) !void 
     const language = stt.transcribe.languageOf(code);
     if (code.len != 0 and language == null) return job.refuse(.unsupported_option, "This model does not know this language.");
     if (!Static.transcriber.multilingual() and language != null and language != stt.transcribe.languageOf("en")) return job.refuse(.unsupported_option, "This model knows English only.");
-    const s = try Static.transcriber.run(&Static.resampler, .{ .language = language, .hint = job.run.hint }, .{ .context = job, .phrase = &Writer.phrase, .progress = &Writer.progress }, .{ .context = job, .requested = &Job.stop });
+    // (the file may be another one than the description names)
+    if (job.run.translate and !Static.transcriber.translates()) return job.refuse(.unsupported_option, cannot_translate);
+    const s = try Static.transcriber.run(&Static.resampler, .{ .language = language, .hint = job.run.hint, .english = job.run.translate }, .{ .context = job, .phrase = &Writer.phrase, .progress = &Writer.progress }, .{ .context = job, .requested = &Job.stop });
     if (s.hint_cut) try say(.{ .note = .{ .id = job.run.id, .text = "The hint is longer than the model can keep in mind: its end was not used." } });
     if (s.unsure != 0) {
         var text: [160]u8 = undefined;

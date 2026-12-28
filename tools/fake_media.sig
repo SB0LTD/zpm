@@ -315,7 +315,7 @@ fn one(r: *const media.Run, item: u32, path: *[1200]u8) !void {
         },
         .transcribe => {
             if (asked(r, .silence)) return;
-            const lines = [_][]const u8{ "This transcript is made up.", "The test engine does not listen.", "It only says that a sound was given." };
+            const lines = [_][]const u8{ if (r.translate) "This translation is made up." else "This transcript is made up.", "The test engine does not listen.", "It only says that a sound was given." };
             for (lines, 0..) |x, i| {
                 host.sleepMs(step_ms);
                 if (try stopped(r.id)) return error.Stopped;
