@@ -23,8 +23,20 @@
 //! gives a film another look: the source is a folder of pictures, 000001.png
 //! and on, and `fps` says how fast they follow each other.
 //!
+//! "t2v" in an id is Wan 2.1 without that: words alone.
+//!
+//! A model with "universe" in its id is UniVerse-1, which makes the sound
+//! along with the clip, from a first picture. In its folder are vae.safetensors
+//! and vae.json of Wan 2.1, listener.safetensors, coder.safetensors and
+//! voice.safetensors, and transformer.gguf. This one is made here: if it is
+//! missing, original.safetensors, the makers' own file of 28 GB, is made small
+//! once, which takes some minutes and 7 GB of the disk.
+//!
+//! The file of the clip model may also be a .safetensors file of 16 or 32 bits
+//! a weight, with Wan's own names or those of diffusers.
+//!
 //! The result is a folder with a PNG file for each picture, and clip.mp4 with
-//! all of them.
+//! all of them; with sound there is audio.wav, too, and the film has it.
 //!
 //! --card takes another card than the first, counted from 0.
 //!
@@ -38,6 +50,7 @@ const picture = @import("picture");
 const png = @import("png_encode");
 const bicubic = @import("resize_bicubic");
 const video = @import("video_gen");
+const wav = @import("wav");
 const Pool = @import("task_pool").Pool;
 
 const gen = video.gen;
@@ -193,17 +206,27 @@ const Sort = enum {
     full,
     /// VACE.
     guided,
+    /// Wan 2.1 from words alone.
+    older,
+    /// UniVerse-1.
+    heard,
 
     fn of(id: []const u8) Sort {
+        if (std.mem.indexOf(u8, id, "universe") != null) return .heard;
+        if (std.mem.indexOf(u8, id, "t2v") != null) return .older;
         if (std.mem.indexOf(u8, id, "vace") != null) return .guided;
         return if (std.mem.endsWith(u8, id, "-fast")) .fast else .full;
     }
     /// Both sides of a clip are multiples of this.
     fn grid(s: Sort) u32 {
-        return if (s == .guided) 16 else 32;
+        return if (s.first()) 16 else 32;
     }
     fn pixels(s: Sort) u32 {
-        return if (s == .guided) 832 * 480 else limits.max_pixels;
+        return if (s.first()) 832 * 480 else limits.max_pixels;
+    }
+    /// Made from Wan 2.1: its text encoder may lie with Wan 2.2.
+    fn first(s: Sort) bool {
+        return s == .guided or s == .older or s == .heard;
     }
 };
 
@@ -223,8 +246,10 @@ const Loaded = struct {
     lora_text: [4096]u8 = undefined,
     lora_len: usize = 0,
     lora_names: [limits.max_loras]Names.Text = undefined,
-    maps: [6]Map = undefined,
+    maps: [9]Map = undefined,
     map_count: usize = 0,
+    /// For the sound of a clip.
+    hearing: ?[]align(4096) u8 = null,
     memory: ?[]align(4096) u8 = null,
     card: bool = false,
     line: bool = false,
@@ -255,6 +280,8 @@ const Loaded = struct {
         self.card = false;
         if (self.memory) |m| System.give(m);
         self.memory = null;
+        if (self.hearing) |m| System.give(m);
+        self.hearing = null;
         for (self.maps[0..self.map_count]) |*m| m.destroy(io);
         self.map_count = 0;
         self.freeLoras();
@@ -288,6 +315,11 @@ const Static = struct {
     var rgba: [limits.max_pixels * 4]u8 = undefined;
     var file: [png.maxSize(limits.max_pixels / limits.min_side, limits.min_side) + limits.max_side * 8]u8 = undefined;
     var message: [400]u8 = undefined;
+    // For clips with sound.
+    var converter: video.convert.Converter = .{};
+    var heard: [32 * video.sound.frame_samples]f32 = undefined;
+    var samples: [6 * video.movie.Movie.sound_rate]i16 = undefined;
+    var sound_file: [wav.fileSize(samples.len)]u8 = undefined;
 };
 var models_folder: []const u8 = "";
 var loaded: Loaded = .{};
@@ -330,16 +362,29 @@ fn ready(job: *Job, which: usize, load: *const Load) !void {
     const folder = if (std.fs.path.isAbsolute(m.path) or models_folder.len == 0) m.path else std.fmt.bufPrint(&Static.path, "{s}\\{s}", .{ models_folder, m.path }) catch return job.refuse(.internal, "The folder's name is too long.");
     var files: limits.Files = undefined;
     files.few = null;
+    files.listener = null;
+    files.coder = null;
+    files.voice = null;
+    files.hearing = &.{};
     files.beyond = load.beyond;
     const sort: Sort = .of(m.id);
     loaded.names = load.names;
+    if (sort == .heard) try makeSmall(job, folder);
     inline for (.{ "transformer", "text", "pieces", "vae", "config", "few" }, .{ "transformer.gguf", "text_encoder.gguf", "spiece.model", "vae.safetensors", "vae.json", "fast.safetensors" }) |field, name| {
         if (comptime std.mem.eql(u8, field, "few")) {
             if (sort != .fast) break;
         }
         const own = if (@hasField(Names, field)) @field(loaded.names, field).get() else name;
         const shared = comptime std.mem.eql(u8, field, "text") or std.mem.eql(u8, field, "pieces");
-        @field(files, field) = (if (shared and sort == .guided) loaded.mapShared(folder, own) else loaded.map(folder, own)) catch |err| return job.refuse(if (err == error.Missing) .model_missing else .model_invalid, std.fmt.bufPrint(&Static.message, "The model's file {s} {s}.", .{ tail(own), if (err == error.Missing) "is missing" else "can not be read" }) catch unreachable);
+        @field(files, field) = (if (shared and sort.first()) loaded.mapShared(folder, own) else loaded.map(folder, own)) catch |err| return job.refuse(if (err == error.Missing) .model_missing else .model_invalid, std.fmt.bufPrint(&Static.message, "The model's file {s} {s}.", .{ tail(own), if (err == error.Missing) "is missing" else "can not be read" }) catch unreachable);
+    }
+    if (sort == .heard) {
+        inline for (.{ "listener", "coder", "voice" }) |field| {
+            const name = field ++ ".safetensors";
+            @field(files, field) = loaded.map(folder, name) catch |err| return job.refuse(if (err == error.Missing) .model_missing else .model_invalid, std.fmt.bufPrint(&Static.message, "The model's file {s} {s}.", .{ name, if (err == error.Missing) "is missing" else "can not be read" }) catch unreachable);
+        }
+        loaded.hearing = System.take(limits.hearing_bytes) catch return job.refuse(.out_of_memory, "There is not enough memory for the sound of the clip.");
+        files.hearing = loaded.hearing.?;
     }
     if (on_processor) {
         loaded.memory = System.take(3 << 30) catch return job.refuse(.out_of_memory, "There is not enough memory.");
@@ -367,7 +412,13 @@ fn ready(job: *Job, which: usize, load: *const Load) !void {
         else => return broken(job),
     };
     loaded.line = true;
-    if ((line.model.guides != 0) != (sort == .guided)) return job.refuse(.model_invalid, "The file of the clip model is one of another kind of Wan.");
+    const kind: enum { newer, older, guided, heard } = if (line.model.hears) .heard else if (line.model.guides != 0) .guided else if (line.model.deep == 16) .older else .newer;
+    if (kind != @as(@TypeOf(kind), switch (sort) {
+        .fast, .full => .newer,
+        .older => .older,
+        .guided => .guided,
+        .heard => .heard,
+    })) return job.refuse(.model_invalid, "The file of the clip model is one of another kind of Wan.");
     line.d.stop = .{ .context = job, .requested = &Job.stop };
     for (0..limits.Pipeline.check_parts) |i| {
         line.check(i) catch |err| return if (err == error.WrongModel) broken(job) else err;
@@ -380,6 +431,47 @@ fn ready(job: *Job, which: usize, load: *const Load) !void {
     loaded.load_ms = (now() - from) / std.time.ns_per_ms;
     // Those of the run are told once they are in.
     if (Static.options.loras.len == 0) try sayReady();
+}
+
+/// The makers' file of the clip model with sound becomes one of a quarter of
+/// its size, once. Its place in the names is taken by the new file.
+fn makeSmall(job: *Job, folder: []const u8) !void {
+    const own = loaded.names.transformer.get();
+    const theirs = "original.safetensors";
+    var room: [2][4200]u8 = undefined;
+    const to = (if (std.fs.path.isAbsolute(own)) std.fmt.bufPrint(&room[0], "{s}", .{own}) else std.fmt.bufPrint(&room[0], "{s}\\{s}", .{ folder, own })) catch return job.refuse(.internal, "The folder's name is too long.");
+    if (std.Io.Dir.cwd().access(io, to, .{})) |_| return else |_| {}
+    const from = std.fmt.bufPrint(&room[1], "{s}\\{s}", .{ folder, theirs }) catch return job.refuse(.internal, "The folder's name is too long.");
+    var map = gen.mapFile(io, from) catch return; // `ready` says which file is missing
+    defer map.destroy(io);
+    const start = now();
+    try say(.{ .note = .{ .id = job.run.id, .text = "The model's file of 28 GB is made small first, only this once: that takes some minutes and 7 GB of the disk. The large one is not needed after that." } });
+    const Making = struct {
+        job: *Job,
+        failed: ?anyerror = null,
+        fn done(raw: ?*anyopaque, bytes: u64, all: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.job.progress("preparing", bytes >> 20, all >> 20, 1) catch |err| {
+                self.failed = err;
+            };
+            return self.failed == null and !Job.stop(self.job);
+        }
+    };
+    var making: Making = .{ .job = job };
+    const memory = System.take(video.convert.work_bytes) catch return job.refuse(.out_of_memory, "There is not enough memory.");
+    defer System.give(memory);
+    gen.weights.file_name = theirs;
+    const c = &Static.converter;
+    c.open(map.memory) catch return broken(job);
+    c.run(to, &pool, memory, .{ .context = &making, .done = &Making.done }) catch |err| switch (err) {
+        error.Cancelled => return making.failed orelse error.Cancelled,
+        error.WrongModel => return broken(job),
+        else => {
+            std.debug.print("video_engine: {s}: {t}\n", .{ to, err });
+            return job.refuse(.no_space, "The small file of the model can not be written: it needs 7 GB of free space on the disk.");
+        },
+    };
+    std.debug.print("video_engine: made {s} in {d} ms, {d} MB\n", .{ to, (now() - start) / std.time.ns_per_ms, c.length() >> 20 });
 }
 
 /// At most 60 letters of a file's name, from its end.
@@ -417,6 +509,7 @@ fn sayReady() !void {
     add(&facts, &w, "Clip model", "{s}, {s}{s}", .{ tail(names.transformer.get()), bits(line.model.blocks[line.model.layers - 1].own.q.matrix.from.kind), if (line.few) ", changed for few steps" else "" });
     add(&facts, &w, "Text encoder", "{s}", .{tail(names.text.get())});
     add(&facts, &w, "Picture coder", "{s}", .{tail(names.vae.get())});
+    if (line.model.hears) add(&facts, &w, "Sound", "made along with the clip, on the processor", .{});
     if (on_processor) add(&facts, &w, "Runs on", "the processor: a clip can take hours", .{}) else {
         add(&facts, &w, "Runs on", "{s}", .{Static.card.name});
         add(&facts, &w, "Layers on the card", "{s}", .{if (loaded.how == .none) "none, as chosen: they are sent for each step" else "as many as the size of the clip leaves room for"});
@@ -549,7 +642,7 @@ fn loraFailed(job: *Job, err: anyerror, path: []const u8) anyerror {
     return switch (err) {
         error.OutOfMemory => job.refuse(.out_of_memory, "There is not enough free memory on the graphics card for these LoRA files."),
         error.Damaged => about(job, .input_invalid, path, "is damaged"),
-        error.NotForThis => about(job, .input_invalid, path, "holds nothing for this model: it is no LoRA, or one for another model. This one is Wan 2.2 5B, and most LoRAs for Wan are for its 14B models"),
+        error.NotForThis => if (Sort.of(job.run.model) == .older) about(job, .input_invalid, path, "holds nothing for this model: it is no LoRA, or one for another model") else about(job, .input_invalid, path, "holds nothing for this model: it is no LoRA, or one for another model. This one is Wan 2.2 5B, and most LoRAs for Wan are for its 14B models"),
         error.OtherKind => about(job, .input_invalid, path, "is of a kind this engine can not use (one with a core for convolutions, turned matrices or plain differences, or a very large one)"),
         else => err,
     };
@@ -685,6 +778,13 @@ const Options = struct {
     anyway: bool = false,
     step_cache: f64 = 0,
     shift: f64 = 5,
+    /// Only for clips with sound: the same for the sound, how closely it
+    /// follows the words about it, what is heard and what is said.
+    sound_shift: f64 = 15,
+    sound_guidance: f64 = 5,
+    sounds: []const u8 = "",
+    speech: []const u8 = "",
+    speech_language: []const u8 = "",
     /// Which pictures of a clip stay when the source is one.
     keep: []const u8 = "",
     /// VACE: what is taken from a film, and how closely it is followed.
@@ -745,6 +845,13 @@ const ends = [_]struct { []const u8, enum { last, first } }{ .{ "Go on from its 
 
 const Outline = gen.outline.Kind;
 const guides = [_]struct { []const u8, Outline }{ .{ "Edges", .edges }, .{ "Lines of a drawing", .drawing }, .{ "Light and dark", .grey }, .{ "Ready made", .as_it_is } };
+/// The first: as the letters say.
+fn languageOf(name: []const u8, speech: []const u8) ?*const video.lyrics.Language {
+    if (name.len == 0 or std.mem.eql(u8, name, "Automatic")) return video.lyrics.language("auto", speech);
+    return for (&video.lyrics.languages) |*l| {
+        if (std.mem.eql(u8, l.name, name)) break l;
+    } else null;
+}
 /// A film with fewer pictures shows no movement.
 const min_film = 5;
 
@@ -770,6 +877,8 @@ fn work(job: *Job) !void {
     if (r.references.n != 0 and sort != .guided) return job.refuse(.unsupported_option, "This model does not take further pictures.");
     if (r.references.n > @min(m.max_references, limits.max_looks)) return job.refuse(.unsupported_option, std.fmt.bufPrint(&Static.message, "This model takes at most {d} pictures to go by.", .{@min(m.max_references, limits.max_looks)}) catch unreachable);
     if (sort == .guided and restyle != (r.source.len != 0)) return job.refuse(.unsupported_option, if (restyle) "To give a film another look, a film is needed." else "This model does not begin with a picture. Give the picture as a reference.");
+    if (sort == .older and r.source.len != 0) return job.refuse(.unsupported_option, "This model makes clips from words alone.");
+    if (sort == .heard and !isPicture(r.source)) return job.refuse(.unsupported_option, "This model needs a first picture to begin with.");
     if (r.mask.len != 0) return job.refuse(.unsupported_option, "This model can not change a part of a picture.");
     if (r.end_image.len != 0) return job.refuse(.unsupported_option, "This model does not take a last picture.");
     if (r.count != 1) return job.refuse(.unsupported_option, "This model makes one clip at a time.");
@@ -778,6 +887,10 @@ fn work(job: *Job) !void {
     const load: Load = try .of(job);
     const keep = choice(ends, o.keep) orelse return job.refuse(.unsupported_option, "This model does not know which pictures of the clip to keep.");
     if (!(o.shift >= 1 and o.shift <= 20)) return job.refuse(.unsupported_option, "The shift lies between 1 and 20.");
+    if (!(o.sound_shift >= 1 and o.sound_shift <= 20)) return job.refuse(.unsupported_option, "The shift of the sound lies between 1 and 20.");
+    if (!(o.sound_guidance >= 1 and o.sound_guidance <= 15)) return job.refuse(.unsupported_option, "How closely the sound follows its words lies between 1 and 15.");
+    const speech = std.mem.trim(u8, o.speech, " \r\n\t");
+    const language = languageOf(o.speech_language, speech) orelse return job.refuse(.unsupported_option, "This model does not speak this language.");
     const guide = choice(guides, o.guide) orelse return job.refuse(.unsupported_option, "This model does not know what to take from the film.");
     if (!(o.hold >= 0 and o.hold <= 2)) return job.refuse(.unsupported_option, "How closely the film is followed lies between 0 and 2.");
     if (!(o.step_cache >= 0 and o.step_cache <= 0.5)) return job.refuse(.unsupported_option, "How much a step may differ to be left out lies between 0 and 0.5.");
@@ -787,6 +900,7 @@ fn work(job: *Job) !void {
     }
     const negative = std.mem.trim(u8, r.negative, " \r\n\t");
     var guidance = r.guidance orelse m.guidance;
+    if (sort == .heard and negative.len != 0) return job.refuse(.unsupported_option, "This model does not take words for what to leave out.");
     if (few) {
         if (negative.len != 0) return job.refuse(.unsupported_option, "This model does not take words for what to leave out.");
         if (guidance != 0) return job.refuse(.unsupported_option, "This model has no guidance setting.");
@@ -817,7 +931,7 @@ fn work(job: *Job) !void {
         const most: usize = @min(film_pictures, limits.max_frames);
         frames = @intCast(1 + (most - 1) / 4 * 4);
     }
-    var wish: limits.Wish = .{ .wide = size.wide, .high = size.high, .frames = frames, .hold = @floatCast(o.hold), .steps = steps, .guidance = @floatCast(guidance), .seed = r.seed, .shift = @floatCast(o.shift), .step_cache = @floatCast(o.step_cache) };
+    var wish: limits.Wish = .{ .wide = size.wide, .high = size.high, .frames = frames, .hold = @floatCast(o.hold), .steps = steps, .guidance = @floatCast(guidance), .seed = r.seed, .shift = @floatCast(o.shift), .step_cache = @floatCast(o.step_cache), .sound_shift = @floatCast(o.sound_shift), .sound_guidance = @floatCast(o.sound_guidance) };
     var cropped = false;
     var film_memory: ?[]align(4096) u8 = null;
     defer if (film_memory) |x| System.give(x);
@@ -843,9 +957,7 @@ fn work(job: *Job) !void {
         if (restyle) wish.film = all[looks * n ..][0 .. film * n];
     } else if (r.source.len != 0) {
         const n = @as(usize, size.wide) * size.high * 3;
-        const single = for ([_][]const u8{ ".png", ".jpg", ".jpeg" }) |end| {
-            if (std.ascii.endsWithIgnoreCase(r.source, end)) break true;
-        } else false;
+        const single = isPicture(r.source);
         if (single) cropped = try open(job, r.source, "The first picture", size, .middle, Static.rgb[0..n]) else wish.given = limits.max_given;
         const from: usize = if (single) 0 else try fromClip(job, r.source, keep);
         for (0..wish.given) |i| {
@@ -880,7 +992,31 @@ fn work(job: *Job) !void {
         cache = System.take(need) catch return job.refuse(.out_of_memory, std.fmt.bufPrint(&Static.message, "To leave out steps, {d:.1} GB of main memory are needed at this size, and there is less. Set it to 0 or make the clip smaller.", .{gigabytes(need)}) catch unreachable);
         wish.cache = cache.?;
     }
-    make(job, wish, rate, negative, out) catch |err| switch (err) {
+    if (sort == .heard) {
+        hear(job, std.mem.trim(u8, o.sounds, " \r\n\t"), language, speech) catch |err| return failed(job, err);
+    }
+    make(job, wish, rate, negative, out) catch |err| return failed(job, err);
+}
+fn isPicture(path: []const u8) bool {
+    return for ([_][]const u8{ ".png", ".jpg", ".jpeg" }) |end| {
+        if (std.ascii.endsWithIgnoreCase(path, end)) break true;
+    } else false;
+}
+/// What is heard in the clip, and what is said.
+fn hear(job: *Job, sounds: []const u8, language: *const video.lyrics.Language, speech: []const u8) !void {
+    const line = &Static.line;
+    line.d.stop = .{ .context = job, .requested = &Job.stop };
+    try job.progress("reading", 0, 0, 1);
+    switch (try line.listen(sounds, language, speech)) {
+        .none => {},
+        .long => return job.refuse(.unsupported_option, "What is said is too long: the clip lasts five seconds, and the model reads about twenty words."),
+        .figures => return job.refuse(.unsupported_option, "In this language the model can not read figures. Write the numbers of what is said as words."),
+        .letters => return job.refuse(.unsupported_option, "The model reads this language only in Latin letters. Write what is said as it sounds, for example \"ni hao\"."),
+    }
+}
+/// For a clip that was begun: the model is dropped where it may be broken.
+fn failed(job: *Job, why: anyerror) anyerror {
+    switch (why) {
         error.OutOfMemory => {
             const told = tooLittle(job);
             loaded.drop();
@@ -896,8 +1032,8 @@ fn work(job: *Job) !void {
             loaded.drop();
             return told;
         },
-        else => return err,
-    };
+        else => return why,
+    }
 }
 
 /// 000001.png, 000002.png and so on in a folder, at most `most`.
@@ -958,7 +1094,7 @@ fn make(job: *Job, asked: limits.Wish, rate: u32, negative: []const u8, out: []c
     try job.progress("reading", 0, 0, 1);
     var from = now();
     var cut = try line.read(0, r.prompt);
-    if (wish.guidance != 1) cut = try line.read(1, negative) or cut;
+    if (wish.twice(line.model.hears)) cut = try line.read(1, negative) or cut;
     std.debug.print("video_engine: read {d} pieces in {d} ms\n", .{ line.said[0].count, (now() - from) / std.time.ns_per_ms });
     if (cut) try say(.{ .note = .{ .id = r.id, .text = "The text is longer than the model reads: its end was left out." } });
     job.told_ns = 0;
@@ -972,7 +1108,7 @@ fn make(job: *Job, asked: limits.Wish, rate: u32, negative: []const u8, out: []c
     std.debug.print("video_engine: began in {d} ms; {d} of {d} layers stay on the card\n", .{ (now() - from) / std.time.ns_per_ms, line.model.kept, line.model.together() });
     if (loaded.how == .all and !on_processor and line.model.kept < line.model.together()) try say(.{ .note = .{ .id = r.id, .text = try std.fmt.bufPrint(&Static.message, "{d} of {d} layers stay on the graphics card at this size; the others are sent there for each step, which takes longer.", .{ line.model.kept, line.model.together() }) } });
     from = now();
-    const passes: u64 = if (wish.guidance != 1) 2 else 1;
+    const passes: u64 = if (wish.twice(line.model.hears)) 2 else 1;
     var steps: Steps = .{ .job = job, .total = wish.steps * passes * line.model.layers };
     for (0..wish.steps) |i| {
         const start = now();
@@ -998,7 +1134,23 @@ fn make(job: *Job, asked: limits.Wish, rate: u32, negative: []const u8, out: []c
     var path: [2048]u8 = undefined;
     const name = std.fmt.bufPrint(&path, "{s}\\clip.mp4", .{out}) catch return job.refuse(.internal, "The folder's name is too long.");
     clip.movie = .{};
-    clip.movie.?.open(name, wish.wide, wish.high, rate) catch |err| try clip.without(err);
+    var sound: []const i16 = &.{};
+    if (line.model.hears) {
+        try job.progress("sounding", 0, 0, 1);
+        const start = now();
+        const heard = Static.heard[0..line.samples()];
+        try line.speak(heard);
+        // As long as the pictures.
+        const n = @min(Static.samples.len, @as(usize, wish.frames) * video.movie.Movie.sound_rate / rate);
+        video.sound.resample(heard, limits.sound_rate, video.movie.Movie.sound_rate, video.sound.highest, Static.samples[0..n]);
+        sound = Static.samples[0..n];
+        const bytes = try wav.write(&Static.sound_file, .{ .sample_rate = video.movie.Movie.sound_rate, .channels = 1 }, sound);
+        var other: [2048]u8 = undefined;
+        const to = std.fmt.bufPrint(&other, "{s}\\audio.wav", .{out}) catch return job.refuse(.internal, "The folder's name is too long.");
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = to, .data = bytes }) catch return job.refuse(.no_space, "The sound can not be written: the disk may be full.");
+        std.debug.print("video_engine: the sound took {d} ms\n", .{(now() - start) / std.time.ns_per_ms});
+    }
+    clip.movie.?.open(name, wish.wide, wish.high, rate, sound) catch |err| try clip.without(err);
     job.told_ns = 0;
     try job.progress("decoding", 0, wish.frames, 1);
     try line.finish(.{ .context = &clip, .take = &Clip.take });

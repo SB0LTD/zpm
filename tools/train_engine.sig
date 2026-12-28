@@ -1,4 +1,4 @@
-//! Trains a language model, a picture model or a voice as sbai's studio asks: `--hello`, or
+//! Trains a language model, a picture or film model or a voice as sbai's studio asks: `--hello`, or
 //! `--run <folder> [--from checkpoints/<step>]`. With `--device card` or
 //! `--device processor` it does not choose for itself. With `--wait` it stays
 //! after a run that went to its end and takes the next one. More runs with
@@ -140,9 +140,10 @@ var pool: Pool = .{};
 var job: train.run.Run = undefined;
 var team: train.together.Together = undefined;
 var picture_job: train.picture_run.Run(train.picture_coder.Coder) = undefined;
+var film_job: train.film_run.Run(train.film_coder.Coder) = undefined;
 var speech_job: train.speech_run.Run(speech_coder.Coder) = undefined;
 var flow_job: train.speech_flow_run.Run(flow_coder.Coder) = undefined;
-const hello = train.run.abilities[0 .. train.run.abilities.len - 1] ++ ",\"kinds\":[" ++ train.run.kinds ++ "],\"pictures\":" ++ train.picture_run.abilities ++ ",\"speech\":" ++ train.speech_run.abilities ++ "}";
+const hello = train.run.abilities[0 .. train.run.abilities.len - 1] ++ ",\"kinds\":[" ++ train.run.kinds ++ "],\"pictures\":" ++ train.picture_run.abilities ++ ",\"films\":" ++ train.film_run.abilities ++ ",\"speech\":" ++ train.speech_run.abilities ++ "}";
 var folders: Folders = .{};
 var kept: train.run.Kept = .{};
 
@@ -226,6 +227,7 @@ fn some(studio: *const train.run.Studio, from: ?u64, where: train.run.Where, onl
     if (list.len == 1) return one(studio, list[0], from, where, only_result);
     if (from != null) return fail("Several runs together can only begin, not go on from a checkpoint", "");
     for (list) |folder| if (train.picture_run.isWanted(folder)) return fail("Runs for picture models cannot be trained together", "");
+    for (list) |folder| if (train.film_run.isWanted(folder)) return fail("Runs for film models cannot be trained together", "");
     for (list) |folder| if (train.speech_run.isWanted(folder)) return fail("Runs for speech models cannot be trained together", "");
     return @intFromBool(!team.go(studio.*, App.askOne, &pool, where, &kept, list));
 }
@@ -243,6 +245,13 @@ fn one(studio: *const train.run.Studio, folder: []const u8, from: ?u64, where: t
         flow_job = .{ .studio = studio.*, .pool = &pool, .folder = folder, .where = where };
         defer flow_job.memory.close();
         flow_job.go(from) catch |e| return ended(e, flow_job.why, if (e == error.NotEnoughMemory or e == error.CardFull) "There is not enough memory for this run. Choose shorter recordings or a lower rank." else null);
+        return 0;
+    }
+    if (train.film_run.isWanted(folder)) {
+        kept.close();
+        film_job = .{ .studio = studio.*, .pool = &pool, .folder = folder, .where = where };
+        defer film_job.memory.close();
+        film_job.go(from) catch |e| return ended(e, film_job.why, if (e == error.NotEnoughMemory or e == error.CardFull) "There is not enough memory for this run. Choose smaller or shorter clips, a lower rank, or fewer bits for the model." else null);
         return 0;
     }
     if (train.speech_run.isWanted(folder)) {

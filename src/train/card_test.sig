@@ -328,6 +328,22 @@ pub const Bench = struct {
             };
         }
         for ([_][]const u8{ "gate", "gate, back to g", "gate, back to u" }, 0..) |name, i| try b.compare(name, got[i * n * w ..][0 .. n * w], z[i * n * w ..][0 .. n * w], 4e-3);
+        // Without a u the gate is GELU by tanh.
+        try d.run(.gate, n * line, args(.{ wide_in[0], 0, narrow_out[0] }, .{}, .{}));
+        try d.run(.gate_back, n * line, args(.{ wide_in[0], 0, dy.at, narrow_out[1], 0 }, .{ w, line }, .{}));
+        for (g.f, dy.f, z[0 .. n * w], z[n * w ..][0 .. n * w]) |v, pull, *o, *back_| {
+            const u = @sqrt(2 / std.math.pi) * (v + 0.044715 * v * v * v);
+            const high_ = std.math.tanh(u);
+            o.* = 0.5 * v * (1 + high_);
+            back_.* = pull * (0.5 * (1 + high_) + 0.5 * v * (1 - high_ * high_) * @sqrt(2 / std.math.pi) * (1 + 3 * 0.044715 * v * v));
+        }
+        for (narrow_out[0..2], 0..) |from, i| {
+            try d.get(std.mem.sliceAsBytes(h), from);
+            for (0..n) |r| for (0..line) |c| {
+                if (c < w) got[(i * n + r) * w + c] = kernels.fromBrain(h[r * line + c]) else try std.testing.expectEqual(0, h[r * line + c]);
+            };
+        }
+        for ([_][]const u8{ "gelu", "gelu, back" }, 0..) |name, i| try b.compare(name, got[i * n * w ..][0 .. n * w], z[i * n * w ..][0 .. n * w], 4e-3);
 
         // The other curve.
         try d.run(.gate, n * line, args(.{ wide_in[0], wide_in[1], narrow_out[0] }, .{1}, .{}));

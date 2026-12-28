@@ -57,7 +57,7 @@ pub const Coder = struct {
     }
     /// Size, both ends and places between them: enough to tell files of
     /// models apart without reading gigabytes.
-    fn markOf(bytes: []const u8) u64 {
+    pub fn markOf(bytes: []const u8) u64 {
         var h: std.hash.Wyhash = .init(bytes.len);
         const piece = 64 << 10;
         for (0..32) |i| {

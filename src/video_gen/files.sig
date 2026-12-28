@@ -16,7 +16,8 @@ const Tensor = weights.Tensor;
 pub const Error = nn.Error;
 const wrong = weights.wrong;
 
-pub const max_tensors = 1400;
+/// The clip model that also hears has some 2,200.
+pub const max_tensors = 2600;
 
 pub const Gguf = struct {
     const Entry = struct {
@@ -99,6 +100,44 @@ pub const Gguf = struct {
         self.data = std.mem.alignForward(usize, r.at, @intCast(alignment));
         self.count = @intCast(tensors);
     }
+    /// The tensors of a safetensors file under other names: `renamed` writes a
+    /// name to the room it gets and gives it back, or null for a tensor that
+    /// nobody wants. `room` holds the names as long as this is used.
+    pub fn openOther(self: *Gguf, index: *const safetensors.Index, room: []u8, comptime renamed: fn ([]const u8, []u8) ?[]const u8) Error!void {
+        self.count = 0;
+        self.bytes = index.file.base[0..index.file.file_size];
+        self.data = index.file.data_offset;
+        var used: usize = 0;
+        for (index.tensors) |*t| {
+            const name = renamed(t.name, room[used..]) orelse continue;
+            used += name.len;
+            if (self.count == self.list.len) return wrong("the file has too many tensors", .{});
+            if (t.n_dims == 0 or t.n_dims > 5) return wrong("{s} has {d} dimensions", .{ name, t.n_dims });
+            const e = &self.list[self.count];
+            e.* = .{ .name = name, .shape = @splat(1), .dimensions = t.n_dims, .offset = t.offset, .kind = switch (t.dtype) {
+                .f32 => 0,
+                .f16 => 1,
+                .bf16 => 30,
+                else => return wrong("{s} is of kind {t}, which is not known here", .{ name, t.dtype }),
+            } };
+            for (t.shape[0..t.n_dims], e.shape[0..t.n_dims]) |n, *to| to.* = n;
+            if (@intFromPtr(self.bytes.ptr + self.data + t.offset) % t.dtype.bytes() != 0) return wrong("{s} does not lie on a whole number", .{name});
+            self.count += 1;
+        }
+    }
+    /// Some builds put something of their own before every name, such as
+    /// "net.": it is what stands before `known` there, and goes away.
+    pub fn bare(self: *Gguf, known: []const u8) void {
+        if (self.find(known) != null) return;
+        const before = for (self.list[0..self.count]) |*e| {
+            if (!std.mem.endsWith(u8, e.name, known)) continue;
+            const front = e.name[0 .. e.name.len - known.len];
+            if (front[front.len - 1] == '.') break front;
+        } else return;
+        for (self.list[0..self.count]) |*e| if (std.mem.startsWith(u8, e.name, before)) {
+            e.name = e.name[before.len..];
+        };
+    }
     fn find(self: *const Gguf, name: []const u8) ?*const Entry {
         for (self.list[0..self.count]) |*e| if (std.mem.eql(u8, e.name, name)) return e;
         return null;
@@ -117,7 +156,7 @@ pub const Gguf = struct {
         const line = e.shape[e.dimensions - 1];
         if (values > 1 << 40 or (kind == .q8_0 and line % 32 != 0) or (kind == .q6_k and line % 256 != 0)) return wrong("{s} is of an impossible size", .{e.name});
         const bytes = device.storedBytes(kind, values);
-        if (self.data > self.bytes.len or e.offset > self.bytes.len - self.data or bytes > self.bytes.len - self.data - e.offset or e.offset % 4 != 0) return wrong("{s} lies outside the file", .{e.name});
+        if (self.data > self.bytes.len or e.offset > self.bytes.len - self.data or bytes > self.bytes.len - self.data - e.offset or e.offset % 2 != 0) return wrong("{s} lies outside the file", .{e.name});
         return .{ .bytes = self.bytes[@intCast(self.data + e.offset)..][0..@intCast(bytes)], .kind = kind, .values = values };
     }
     /// How long each dimension is.
@@ -471,4 +510,21 @@ test "lists of a config" {
     try std.testing.expectError(error.WrongModel, numbers("{\"m\":[1]}", "m", &two));
     try std.testing.expectError(error.WrongModel, numbers("{\"m\":[1,2,3]}", "m", &two));
     try std.testing.expectError(error.WrongModel, numbers("{\"m\":[1,x]}", "m", &two));
+}
+test "what a file puts before every name goes away" {
+    const S = struct {
+        var file: Gguf = .{};
+    };
+    const f = &S.file;
+    for ([_][]const u8{ "net.blocks.0.ffn.0.bias", "net.patch_embedding.weight", "about.me" }, 0..) |name, i| {
+        f.list[i] = .{ .name = name, .shape = @splat(1), .dimensions = 1, .kind = 0, .offset = 0 };
+    }
+    f.count = 3;
+    f.bare("head.weight");
+    try std.testing.expect(f.has("net.patch_embedding.weight"));
+    // The second time there is nothing left to do.
+    for (0..2) |_| {
+        f.bare("patch_embedding.weight");
+        try std.testing.expect(f.has("patch_embedding.weight") and f.has("blocks.0.ffn.0.bias") and f.has("about.me") and f.count == 3);
+    }
 }

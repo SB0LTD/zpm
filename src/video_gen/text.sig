@@ -56,8 +56,12 @@ pub const Encoder = struct {
     clean: [unigram.max_text]u8 = undefined,
 
     pub fn open(self: *Encoder, bytes: []const u8) Error!void {
+        try self.file.open(bytes);
+        try self.opened();
+    }
+    /// The same when `file` is open already.
+    pub fn opened(self: *Encoder) Error!void {
         const f = &self.file;
-        try f.open(bytes);
         const table = try f.shape("token_embd.weight");
         self.token_count = @intCast(table[0]);
         self.width = @intCast(table[table.len - 1]);

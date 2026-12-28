@@ -1,5 +1,6 @@
-//! Training of language models and of the picture model Z-Image, on an NVIDIA
-//! card or the processor. `run.sig` and `picture_run.sig` hold the whole job,
+//! Training of language models, of the picture model Z-Image and of the film
+//! models Wan, on an NVIDIA card or the processor. `run.sig`,
+//! `picture_run.sig` and `film_run.sig` hold the whole job,
 //! `tools/train_engine.sig` is the program around it.
 pub const matrix = @import("matrix.sig");
 pub const model = @import("model.sig");
@@ -33,6 +34,13 @@ pub const sights = @import("sights.sig");
 /// Pictures instead of texts. Its tests are run through picture_root.sig.
 pub const picture_run = @import("picture_run.sig");
 pub const picture_coder = @import("picture_coder.sig");
+/// Clips instead of texts. Its tests are run through film_root.sig.
+pub const film_run = @import("film_run.sig");
+pub const film_coder = @import("film_coder.sig");
+pub const film_model = @import("film_model.sig");
+pub const film_load = @import("film_load.sig");
+pub const film_card = @import("film_card.sig");
+pub const film_card_test = @import("film_card_test.sig");
 /// Recordings instead of texts, for a voice.
 pub const speech_model = @import("speech_model.sig");
 pub const speech_prepare = @import("speech_prepare.sig");

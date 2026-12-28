@@ -107,7 +107,7 @@ pub const Worker = struct {
     pub fn numbers(self: *Worker, file: *const File, shape: []const u64, comptime name: []const u8, args: anytype) Error![]f32 {
         var room: weights.Name = .{};
         const t = try file.tensor(try room.of(name, args), shape);
-        if (t.kind != .f16 and t.kind != .f32) return weights.wrong(name ++ " is of another kind", args);
+        if (t.kind != .f16 and t.kind != .bf16 and t.kind != .f32) return weights.wrong(name ++ " is of another kind", args);
         const out = try self.take(@intCast(t.values));
         const Unfold = struct {
             t: *const weights.Tensor,
@@ -117,6 +117,10 @@ pub const Worker = struct {
                 const from = part * each;
                 const to = u.out[from..@min(u.out.len, from + each)];
                 if (u.t.kind == .f32) return @memcpy(std.mem.sliceAsBytes(to), u.t.bytes[from * 4 ..][0 .. to.len * 4]);
+                if (u.t.kind == .bf16) {
+                    for (to, 0..) |*x, i| x.* = @bitCast(@as(u32, std.mem.readInt(u16, u.t.bytes[(from + i) * 2 ..][0..2], .little)) << 16);
+                    return;
+                }
                 const in: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, @as([]align(2) const u8, @alignCast(u.t.bytes[from * 2 ..][0 .. to.len * 2]))));
                 var i: usize = 0;
                 while (i + lanes <= to.len) : (i += lanes) to[i..][0..lanes].* = @as(F, @floatCast(@as(@Vector(lanes, f16), in[i..][0..lanes].*)));
@@ -418,7 +422,7 @@ pub const Worker = struct {
         try self.share(m.h, 0, &job);
     }
 
-    pub const Bend = enum { gelu, quick_gelu, relu, sigmoid };
+    pub const Bend = enum { gelu, quick_gelu, relu, sigmoid, silu };
     pub fn bend(self: *Worker, x: []f32, kind: Bend) Error!void {
         const Job = struct {
             x: []f32,
@@ -564,6 +568,7 @@ fn bent(comptime kind: Worker.Bend, x: []f32) void {
             return switch (kind) {
                 .relu => @max(none, v),
                 .sigmoid => full / (full + exp(-v)),
+                .silu => v / (full + exp(-v)),
                 .quick_gelu => v / (full + exp(v * @as(F, @splat(-1.702)))),
                 .gelu => v * @as(F, @splat(0.5)) * (full + erf(v * @as(F, @splat(std.math.sqrt1_2)))),
             };

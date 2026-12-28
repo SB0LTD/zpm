@@ -87,12 +87,13 @@ pub fn shapeOf(config: Json) ?picture_model.Shape {
     return if (s.width % s.heads != 0 or s.width % 3 != 0 or sum != s.head()) null else s;
 }
 
-fn vector(memory: *Memory, t: Tensor) Error![]f32 {
+pub fn vector(memory: *Memory, t: Tensor) Error![]f32 {
     const out = try memory.take(f32, @intCast(t.values));
     t.read(0, out);
     return out;
 }
-fn rowsOf(memory: *Memory, t: Tensor, cols: usize) Error!matrix.Rows(f32) {
+/// A matrix as it lies in the file, or unpacked where that is needed.
+pub fn rowsOf(memory: *Memory, t: Tensor, cols: usize) Error!matrix.Rows(f32) {
     var r: matrix.Rows(f32) = .{ .ptr = t.bytes.ptr, .stride = cols };
     switch (t.kind) {
         .f32 => {},
@@ -184,34 +185,38 @@ pub fn adapters(m: *Model, memory: *Memory, rank: usize, key: u64, where: Where)
     var n: usize = 0;
     for (m.blocks, 0..) |*b, l| {
         if (l < 2 * m.shape.refiners and !where.refiners) continue;
-        var start: Name = .{};
-        const at = try blockName(&m.shape, l, &start);
         for (b.linear[0..if (where.forward) picture_model.module_count else 4], 0..) |*x, k| {
-            const root = 1 / @sqrt(@as(f64, @floatFromInt(x.in)));
-            params[n] = .{ .name = try nameOf(memory, at, k, "A"), .rows = rank, .cols = x.in, .w = try memory.take(f32, rank * x.in), .g = try memory.take(f32, rank * x.in) };
-            params[n + 1] = .{ .name = try nameOf(memory, at, k, "B"), .rows = x.out, .cols = rank, .w = try memory.take(f32, x.out * rank), .g = try memory.take(f32, x.out * rank), .group = .second_factor };
-            const own = random.mix(key, n);
-            for (params[n].w, 0..) |*w, i| w.* = @floatCast((random.unit(own, i) * 2 - 1) * root);
-            x.a = @intCast(n);
-            x.b = @intCast(n + 1);
+            try fresh(memory, params, n, x, rank, key, try nameOf(memory, &m.shape, l, k, "A"), try nameOf(memory, &m.shape, l, k, "B"));
             n += 2;
         }
     }
     m.params = params[0..n];
 }
+/// Parameters `n` and the one after it are a new adapter of the matrix `x`.
+pub fn fresh(memory: *Memory, params: []train.Param(f32), n: usize, x: anytype, rank: usize, key: u64, down: []const u8, up: []const u8) Error!void {
+    const root = 1 / @sqrt(@as(f64, @floatFromInt(x.in)));
+    params[n] = .{ .name = down, .rows = rank, .cols = x.in, .w = try memory.take(f32, rank * x.in), .g = try memory.take(f32, rank * x.in) };
+    params[n + 1] = .{ .name = up, .rows = x.out, .cols = rank, .w = try memory.take(f32, x.out * rank), .g = try memory.take(f32, x.out * rank), .group = .second_factor };
+    const own = random.mix(key, n);
+    for (params[n].w, 0..) |*w, i| w.* = @floatCast((random.unit(own, i) * 2 - 1) * root);
+    x.a = @intCast(n);
+    x.b = @intCast(n + 1);
+}
 /// The adapters of a finished file, to go on with: which layers have one, and
 /// of what rank, is what the file says. Their strength is in their numbers.
 pub fn finished(m: *Model, memory: *Memory, file: *const safetensors.Index) Error!void {
+    return finishedAs(m, memory, file, nameOf);
+}
+/// The same for any model of blocks: `named` is as `nameOf`.
+pub fn finishedAs(m: anytype, memory: *Memory, file: *const safetensors.Index, comptime named: anytype) Error!void {
     const wrong = gen.weights.wrong;
     const params = try memory.take(train.Param(f32), file.tensors.len);
     var n: usize = 0;
     var rank: usize = 0;
     for (m.blocks, 0..) |*b, l| {
-        var start: Name = .{};
-        const at = try blockName(&m.shape, l, &start);
         for (&b.linear, 0..) |*x, k| {
-            const down_name = try nameOf(memory, at, k, "A");
-            const up_name = try nameOf(memory, at, k, "B");
+            const down_name = try named(memory, &m.shape, l, k, "A");
+            const up_name = try named(memory, &m.shape, l, k, "B");
             const down = file.view(down_name) orelse continue;
             const up = file.view(up_name) orelse return wrong("{s} is missing", .{up_name});
             if (n == 0 and down.info.n_dims == 2) rank = @intCast(down.info.shape[0]);
@@ -237,9 +242,12 @@ pub fn finished(m: *Model, memory: *Memory, file: *const safetensors.Index) Erro
     m.scale = 1;
     m.params = params[0..n];
 }
-fn nameOf(memory: *Memory, block: []const u8, module: usize, half: []const u8) Error![]const u8 {
+fn nameOf(memory: *Memory, s: *const picture_model.Shape, l: usize, module: usize, half: []const u8) Error![]const u8 {
     var room: Name = .{};
-    const name = try room.of("transformer.{s}.{s}.lora_{s}.weight", .{ block, module_names[module], half });
+    var start: Name = .{};
+    return keepName(memory, try room.of("transformer.{s}.{s}.lora_{s}.weight", .{ try blockName(s, l, &start), module_names[module], half }));
+}
+pub fn keepName(memory: *Memory, name: []const u8) Error![]const u8 {
     const out = try memory.take(u8, name.len);
     @memcpy(out, name);
     return out;

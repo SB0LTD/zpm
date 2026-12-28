@@ -1,0 +1,15214 @@
+[STOP]
+[UNK]
+[SPACE]
+!
+'
+(
+)
+,
+-
+.
+/
+:
+;
+?
+a
+b
+c
+d
+e
+f
+g
+h
+i
+j
+k
+l
+m
+n
+o
+p
+q
+r
+s
+t
+u
+v
+w
+x
+y
+z
+th
+in
+the
+an
+er
+ou
+re
+on
+at
+ed
+en
+to
+ing
+and
+is
+as
+al
+or
+of
+ar
+it
+es
+he
+st
+le
+om
+se
+be
+ad
+ow
+ly
+ch
+wh
+that
+you
+li
+ve
+ac
+ti
+ld
+me
+was
+gh
+id
+ll
+wi
+ent
+for
+ay
+ro
+ver
+ic
+her
+ke
+his
+no
+ut
+un
+ir
+lo
+we
+ri
+ha
+with
+ght
+out
+im
+ion
+all
+ab
+one
+ne
+ge
+ould
+ter
+mo
+had
+ce
+she
+go
+sh
+ur
+am
+so
+pe
+my
+de
+are
+but
+ome
+fr
+ther
+fe
+su
+do
+con
+te
+ain
+ere
+po
+if
+they
+us
+ag
+tr
+now
+oun
+this
+have
+not
+sa
+il
+up
+thing
+from
+ap
+him
+ack
+ation
+ant
+our
+op
+like
+ust
+ess
+bo
+ok
+ul
+ind
+ex
+com
+some
+there
+ers
+co
+res
+man
+ard
+pl
+wor
+way
+tion
+fo
+ca
+were
+by
+ate
+pro
+ted
+ound
+own
+would
+ts
+what
+qu
+ally
+ight
+ck
+gr
+when
+ven
+can
+ough
+ine
+end
+per
+ous
+od
+ide
+know
+ty
+very
+si
+ak
+who
+about
+ill
+them
+est
+red
+ye
+could
+ong
+your
+their
+em
+just
+other
+into
+any
+whi
+um
+tw
+ast
+der
+did
+ie
+been
+ace
+ink
+ity
+back
+ting
+br
+more
+ake
+pp
+then
+sp
+el
+use
+bl
+said
+over
+get
+ß
+ä
+ö
+ü
+[en]
+[de]
+[START]
+[fr]
+œ
+ï
+ê
+â
+[ru]
+ÿ
+è
+à
+ë
+ù
+î
+ç
+æ
+ô
+û
+á
+é
+í
+ó
+ú
+ñ
+[es]
+[it]
+[pt]
+ń
+ś
+ę
+ą
+ż
+ć
+[cs]
+[pl]
+[tr]
+ã
+[nl]
+ş
+ğ
+ı
+ò
+ì
+¿
+…
+i̇
+õ
+"
+´
+ø
+č
+ō
+š
+ž
+̇
+ei
+ich
+ein
+au
+sch
+und
+die
+da
+den
+gen
+zu
+hr
+ten
+mi
+sie
+das
+eine
+icht
+ber
+ach
+auf
+lich
+nicht
+mm
+ben
+war
+mit
+sich
+ig
+aus
+ist
+wie
+och
+ung
+ann
+ür
+hn
+ihr
+sen
+tz
+dem
+eit
+hat
+wir
+von
+wei
+ier
+ra
+einen
+vor
+als
+wo
+rei
+ste
+lie
+auch
+du
+des
+ko
+über
+bei
+hen
+hm
+lei
+aber
+wen
+hl
+ger
+nach
+ft
+imm
+je
+schen
+wer
+ser
+än
+sein
+ol
+cht
+für
+kl
+ff
+einem
+nen
+ja
+noch
+hatte
+pf
+hin
+di
+chen
+rü
+iel
+sel
+dass
+ihn
+mir
+schl
+ön
+gan
+gt
+einer
+sten
+mich
+wenn
+ell
+gte
+mal
+gel
+ken
+nur
+mmen
+fü
+ern
+ör
+unter
+ander
+dur
+uch
+ta
+men
+mach
+doch
+durch
+os
+gl
+hal
+ihre
+wä
+immer
+ihm
+kann
+ort
+dann
+lan
+tzt
+oder
+hren
+et
+kön
+ick
+fa
+wieder
+daß
+mein
+fen
+ganz
+diese
+ster
+dar
+wa
+ges
+na
+fl
+igen
+sche
+ungen
+mehr
+ßen
+ot
+kon
+gew
+haben
+geh
+ät
+sind
+dr
+wel
+uns
+vo
+ma
+ute
+schon
+bes
+gesch
+bt
+che
+son
+ob
+la
+rück
+seine
+kr
+fre
+eil
+zum
+hier
+kt
+ige
+spr
+leben
+bst
+zeit
+gro
+denn
+ho
+scha
+bar
+alle
+gegen
+wür
+mü
+ze
+werden
+jetzt
+kommen
+nie
+sei
+heit
+soll
+glei
+meine
+woll
+ner
+habe
+wur
+lichen
+assen
+nte
+sehen
+wird
+bis
+gar
+ien
+mus
+uß
+är
+stell
+keit
+zwei
+selbst
+sta
+pa
+sagte
+tet
+kam
+ssen
+viel
+ug
+zen
+hei
+mann
+will
+geb
+waren
+ück
+äch
+mer
+ru
+hau
+eigen
+ang
+weg
+blick
+fra
+alles
+ka
+augen
+fin
+liche
+unser
+dern
+herr
+nun
+vie
+chte
+wohl
+fall
+ht
+ün
+etwas
+stand
+äu
+mö
+tel
+rie
+dich
+dies
+hand
+bin
+ffen
+nichts
+dan
+hne
+ihnen
+esen
+dieser
+frau
+art
+dir
+isch
+erst
+gleich
+komm
+hör
+ße
+dig
+sehr
+zei
+sam
+aum
+hät
+ingen
+gut
+mut
+cken
+konnte
+stimm
+zur
+itz
+weil
+würde
+fä
+können
+keine
+fer
+ischen
+voll
+eines
+setz
+zie
+del
+tete
+seiner
+ieren
+gest
+zurück
+wurde
+schn
+pr
+ließ
+tra
+mä
+gend
+fol
+ik
+schla
+schaft
+ater
+weiß
+seinen
+lassen
+lu
+unden
+teil
+neu
+iert
+menschen
+hmen
+str
+gi
+sah
+ihren
+eln
+weiter
+gehen
+iger
+macht
+tag
+also
+halten
+nis
+acht
+geben
+og
+nat
+mar
+det
+ohne
+haus
+tro
+ange
+lau
+spiel
+tre
+schr
+inn
+los
+machen
+hätte
+beg
+wirk
+alt
+glich
+tes
+richt
+freund
+ihrer
+fel
+bel
+sol
+einmal
+eben
+hol
+hän
+tern
+hö
+schw
+recht
+wahr
+seinem
+stehen
+hlen
+ins
+ging
+wollte
+wissen
+ungs
+ald
+ass
+jahr
+mor
+welt
+under
+zusa
+kopf
+lang
+hinter
+atz
+stra
+angen
+ank
+ade
+glau
+fach
+hatten
+fort
+eicht
+iff
+ler
+mei
+diesem
+kein
+frei
+führ
+vom
+β
+ai
+ait
+que
+les
+av
+ais
+oi
+eu
+lle
+par
+ans
+ment
+ét
+une
+pas
+qui
+elle
+dé
+pour
+dans
+ré
+tou
+vous
+vi
+ouv
+mon
+sur
+ci
+plu
+ère
+mais
+ois
+plus
+ée
+aient
+mp
+lui
+ave
+était
+ses
+tout
+oir
+avait
+és
+mes
+nous
+eux
+bi
+ons
+pu
+ces
+tu
+leur
+don
+eur
+ette
+aire
+avec
+dit
+té
+ille
+comme
+cr
+ux
+ès
+aux
+jour
+ils
+bien
+cou
+quel
+peu
+cette
+cu
+mê
+fait
+gu
+être
+ité
+ens
+ni
+lé
+dis
+ble
+né
+puis
+même
+ques
+fi
+age
+moi
+ence
+ont
+main
+ors
+aut
+ance
+mé
+sans
+sé
+lon
+hom
+car
+able
+cher
+deux
+enf
+où
+ph
+ure
+temp
+pos
+rent
+pé
+faire
+pi
+tres
+ça
+endre
+bon
+sou
+int
+pré
+sent
+tant
+cer
+là
+lais
+près
+bre
+cour
+pet
+comp
+lait
+trouv
+entre
+sont
+dev
+nu
+temps
+dou
+rait
+bou
+quand
+jours
+avoir
+été
+ale
+pre
+fois
+orte
+vé
+non
+tous
+jus
+coup
+homme
+ête
+aussi
+urs
+seu
+ord
+min
+gé
+core
+va
+vre
+encore
+sem
+ite
+autre
+pris
+peut
+ue
+ante
+gn
+rép
+hu
+sion
+votre
+dire
+ez
+fem
+leurs
+met
+cri
+mis
+tour
+rai
+jam
+regar
+rien
+vers
+suis
+pouv
+vis
+grand
+ants
+cor
+rer
+cé
+tent
+pres
+vou
+alors
+sieur
+aine
+quoi
+fon
+endant
+arri
+eure
+après
+donc
+itu
+lè
+sait
+toi
+cha
+ail
+asse
+imp
+voy
+conn
+pla
+petit
+avant
+nom
+tin
+dont
+sous
+emp
+person
+elles
+beau
+parti
+cho
+prit
+toujours
+rais
+jamais
+trav
+tions
+très
+voi
+ren
+yeux
+voir
+premi
+gne
+heure
+rou
+eff
+notre
+ments
+ton
+fais
+cela
+répon
+cons
+air
+ôt
+pendant
+ici
+toute
+jet
+port
+étaient
+pen
+hé
+autres
+père
+oc
+quelques
+ique
+lis
+femme
+jou
+teur
+monde
+nes
+dre
+aff
+rap
+part
+lement
+cla
+fut
+quelque
+prendre
+rê
+aille
+sais
+ches
+let
+char
+ères
+ents
+moins
+eau
+aî
+jeu
+heur
+ées
+tri
+point
+mom
+vent
+nouv
+gran
+trois
+sant
+toutes
+contre
+èrent
+chez
+avez
+ût
+att
+pau
+porte
+ouver
+lit
+prés
+chose
+vit
+monsieur
+hab
+tête
+ju
+tement
+ction
+vrai
+lar
+cet
+regard
+lant
+som
+moment
+illes
+ple
+ps
+mère
+cl
+sour
+ys
+trop
+enne
+jusqu
+avaient
+avais
+jeune
+depuis
+personne
+fit
+cert
+jo
+oui
+rest
+semb
+cap
+mat
+mu
+long
+fran
+faut
+iti
+bli
+chev
+pri
+ente
+ainsi
+cham
+lors
+cas
+ili
+bé
+nos
+sui
+rit
+cro
+gue
+ía
+por
+las
+ón
+una
+aba
+dos
+era
+mb
+para
+ás
+mos
+ando
+como
+más
+ción
+tan
+dad
+ado
+fu
+cia
+mente
+sus
+tar
+za
+ba
+pero
+sin
+lla
+án
+ia
+ran
+ga
+yo
+tos
+cos
+ya
+ones
+había
+hi
+esta
+mas
+tor
+aban
+dor
+ían
+tas
+én
+endo
+aque
+ero
+io
+qué
+cab
+tal
+señ
+ora
+todo
+sal
+cuando
+gun
+bu
+ras
+esto
+pare
+él
+tras
+jos
+mien
+pue
+cre
+pon
+día
+tros
+sab
+sobre
+ese
+mbre
+eron
+añ
+ido
+porque
+ella
+cen
+muy
+cal
+este
+has
+có
+gra
+ros
+aquel
+dijo
+cía
+zo
+ciones
+mbi
+elo
+tó
+ina
+todos
+tien
+estaba
+deci
+cio
+ño
+lor
+nues
+medi
+len
+vida
+ali
+pues
+ales
+vol
+mí
+rar
+cion
+hasta
+señor
+cono
+ah
+dios
+esa
+ún
+var
+san
+gui
+otros
+tado
+buen
+ña
+tiemp
+hacer
+jer
+vu
+ana
+así
+antes
+vez
+miento
+jar
+lab
+casa
+eso
+ego
+dió
+está
+encia
+eli
+ías
+tiempo
+zar
+van
+mun
+erta
+tambi
+sí
+aun
+mismo
+entes
+mano
+ele
+nada
+segu
+mej
+erra
+tir
+uno
+donde
+toda
+desde
+también
+cuer
+hombre
+otro
+lib
+trar
+cual
+hay
+cada
+taba
+mento
+tenía
+quer
+eran
+siemp
+siempre
+erto
+quí
+gos
+pués
+ellos
+después
+nue
+llo
+inter
+cómo
+ahora
+uste
+traba
+lado
+ino
+poco
+erte
+mujer
+quier
+algun
+fue
+ojos
+enton
+vos
+esper
+much
+otra
+az
+eza
+aquí
+cias
+gua
+mucho
+decir
+esti
+idad
+algo
+ocu
+entonces
+dido
+entos
+gri
+dado
+ios
+dose
+usted
+quien
+ami
+unto
+mejor
+bas
+solo
+pregun
+tur
+alg
+todas
+parte
+emb
+cto
+mundo
+tiene
+tante
+palab
+tran
+aquella
+cios
+aunque
+cuen
+tener
+fun
+respon
+allí
+xi
+han
+pens
+contra
+tura
+val
+dio
+tanto
+camin
+mó
+esp
+ada
+ío
+hacia
+dej
+estar
+ión
+gas
+vas
+noche
+ér
+años
+padre
+gus
+ár
+sino
+manos
+cido
+estu
+hubi
+vir
+bri
+raz
+chi
+puede
+menos
+habi
+homb
+neces
+may
+eros
+ría
+hecho
+escu
+lti
+ándo
+bus
+cosas
+tú
+espa
+reci
+ctor
+prim
+dia
+dese
+mientras
+hor
+fuer
+ida
+posi
+lante
+ano
+estas
+pli
+luego
+sión
+cin
+tierra
+guar
+cado
+encon
+pren
+mayor
+fal
+ð
+ħ
+ň
+ə
+θ
+’
+“
+”
+zi
+gli
+tto
+ono
+nel
+tti
+della
+zione
+tta
+tà
+uo
+come
+alla
+oni
+ggi
+ssi
+più
+ini
+bb
+sto
+sono
+eri
+sse
+sc
+sul
+vano
+sti
+suo
+cchi
+zza
+anche
+tte
+sci
+col
+sso
+ssa
+dei
+aveva
+zz
+amo
+gno
+sua
+ria
+sì
+ché
+dal
+ona
+spe
+gni
+tt
+delle
+questo
+nella
+dere
+anno
+dell
+uni
+bbe
+anti
+ene
+gio
+uto
+qual
+glia
+quando
+tutto
+glio
+zioni
+cam
+esso
+ss
+mol
+loro
+perché
+cosa
+due
+poi
+sco
+cco
+gna
+tem
+prima
+così
+essere
+ani
+bra
+rio
+anco
+cui
+spi
+via
+gior
+bile
+ggio
+mai
+tare
+indi
+rebbe
+senza
+zio
+tutti
+stato
+zia
+dalla
+mia
+vita
+quella
+qua
+dove
+allo
+sempre
+zzo
+sia
+dopo
+porta
+ccia
+erano
+anni
+chia
+enza
+propri
+anda
+cca
+occhi
+questa
+ffi
+ron
+mio
+ris
+ogni
+rin
+far
+menti
+ancora
+fatto
+mani
+senti
+pra
+tempo
+essi
+bbi
+lare
+pers
+sor
+anza
+pie
+verso
+altro
+tato
+cato
+ato
+volta
+cc
+fare
+ciò
+bili
+nuo
+quello
+colo
+ppo
+trova
+ore
+rono
+molto
+almente
+sca
+vole
+tali
+sulla
+sce
+meno
+anto
+pun
+stu
+capi
+giu
+mini
+pia
+lavo
+vero
+rsi
+altri
+scia
+suoi
+glie
+sotto
+bene
+scri
+tale
+degli
+alc
+uomo
+pel
+pote
+essa
+scu
+signo
+stro
+uti
+sione
+gre
+fini
+lun
+esi
+passa
+rà
+mentre
+hanno
+usci
+gia
+già
+mina
+tica
+giorno
+esse
+modo
+spa
+proprio
+ori
+contro
+stru
+diven
+disse
+rato
+noi
+vere
+può
+dice
+cci
+secon
+ccio
+qualche
+tutta
+gg
+mondo
+forma
+mma
+pensa
+deva
+fosse
+sopra
+tamente
+ness
+quanto
+raga
+unque
+care
+stre
+grande
+picco
+guarda
+nell
+possi
+presen
+rò
+paro
+tua
+vin
+ane
+stesso
+dav
+nei
+nelle
+ghi
+pio
+lato
+sid
+fine
+fuo
+quasi
+ulti
+ito
+sue
+fil
+allora
+veni
+tano
+ello
+ão
+não
+uma
+ela
+lh
+ção
+cê
+inha
+você
+ec
+dade
+ao
+ram
+vel
+ém
+pode
+estava
+isso
+mui
+faz
+ões
+pes
+ix
+sim
+olh
+isa
+ên
+tinha
+meu
+são
+minha
+muito
+foi
+bem
+diz
+parec
+ço
+pesso
+pois
+mesmo
+ções
+seus
+até
+ência
+lhe
+tiv
+mã
+só
+tão
+tudo
+então
+inda
+bal
+indo
+ndo
+já
+vam
+eito
+depois
+mel
+lha
+ainda
+fazer
+pou
+pergun
+deix
+tamb
+ala
+pelo
+também
+fica
+prec
+eles
+havia
+lá
+nas
+gem
+mem
+ós
+deu
+eiro
+..
+assim
+ior
+har
+aqui
+cul
+sar
+outra
+olhos
+ima
+mim
+ago
+pessoas
+eram
+eira
+pela
+coisa
+mão
+conh
+agora
+iam
+há
+suas
+guém
+cabe
+nem
+ível
+consegu
+trabal
+lev
+lem
+vai
+tei
+pró
+quem
+onde
+cabeça
+nunca
+mentos
+hum
+dele
+verdade
+tá
+hos
+algum
+dizer
+penas
+nós
+enquanto
+outro
+lho
+melhor
+primei
+iu
+apenas
+estou
+conte
+homem
+dois
+ças
+pouco
+senhor
+tando
+espera
+pai
+rios
+baix
+ase
+isas
+hora
+ficar
+seja
+ân
+clar
+inc
+fos
+ouvi
+vem
+tava
+ário
+sos
+inho
+rando
+ês
+coisas
+aconte
+lher
+anos
+talvez
+estão
+liv
+outros
+qualquer
+gou
+lí
+tivesse
+rado
+precisa
+mãe
+dela
+entra
+maior
+noite
+tiva
+pala
+ração
+deus
+sas
+inte
+fei
+palav
+trás
+cidade
+lugar
+vezes
+encontra
+tru
+eci
+ın
+bir
+yor
+ek
+dı
+ey
+tı
+mı
+iz
+ır
+gö
+sı
+bil
+lı
+üz
+iç
+iy
+ım
+uz
+cak
+iş
+ını
+iyor
+baş
+dü
+değ
+kar
+ev
+öy
+bun
+yap
+sun
+gör
+yı
+ki
+ara
+alı
+onu
+çı
+şey
+sın
+kı
+kad
+ağ
+değil
+ük
+çok
+şı
+ül
+için
+eye
+oldu
+mış
+kal
+mek
+öyle
+yordu
+yüz
+miş
+mak
+ola
+yan
+cek
+yorum
+bak
+üm
+ları
+oğ
+kadar
+arı
+ında
+gün
+yok
+yer
+dım
+daha
+ına
+dim
+bilir
+iki
+siz
+diğ
+bü
+düş
+üç
+unu
+aman
+fak
+ede
+sonra
+hiç
+aki
+ğı
+bul
+maz
+anla
+bura
+geç
+maya
+konu
+din
+tek
+zaman
+eler
+öz
+dır
+gibi
+şa
+leri
+kim
+ku
+fakat
+yar
+göz
+cı
+yorsun
+bek
+inde
+pek
+bunu
+lik
+iler
+edi
+öl
+sür
+sır
+çık
+sıl
+alar
+kes
+yak
+çek
+yıl
+ecek
+ız
+git
+kap
+ama
+ıl
+ların
+biz
+tır
+oy
+ancak
+doğ
+bana
+şim
+başla
+lü
+madı
+beni
+yük
+lık
+beş
+nasıl
+tık
+tür
+daki
+ceğ
+zı
+iyi
+dok
+benim
+cağ
+yen
+şu
+mez
+düşün
+kendi
+şimdi
+yol
+yu
+iste
+sek
+mam
+söyle
+dik
+kur
+olduğ
+sını
+biliyor
+kan
+yal
+meye
+muş
+kaç
+iye
+tü
+ef
+tım
+evet
+yet
+burada
+tim
+biraz
+kor
+doğru
+inin
+kız
+diye
+dör
+etti
+onun
+isti
+ği
+sana
+üş
+arka
+hayır
+karşı
+ile
+hak
+ıyor
+neden
+sev
+sız
+çocu
+çalı
+olur
+bır
+gir
+ise
+ih
+kır
+dön
+böyle
+seni
+!"
+dört
+söy
+oş
+musun
+laş
+ip
+kay
+hem
+büyük
+aç
+bırak
+misin
+söz
+değiş
+ünü
+gül
+kö
+karı
+tamam
+olu
+yeni
+lam
+mıştı
+yaş
+iniz
+kadın
+bunun
+mey
+altı
+yi
+inden
+senin
+yat
+top
+isi
+dün
+hiçbir
+yon
+dın
+tün
+başka
+hep
+irmi
+devam
+olacak
+artık
+durum
+imiz
+üzel
+lerini
+sağ
+gerek
+yirmi
+şek
+bağ
+lara
+yür
+ması
+katı
+dedi
+gü
+sorun
+üne
+mız
+yapı
+mil
+ğını
+tara
+vardı
+konuş
+arak
+larak
+çocuk
+bütün
+ley
+dür
+güzel
+ayı
+yapa
+nı
+ayr
+öne
+yordum
+ban
+i̇ş
+dum
+yorlar
+larını
+çıkar
+zan
+seç
+liyor
+tak
+şık
+tekrar
+aş
+eş
+mişti
+kin
+imi
+eğ
+gidi
+leş
+başladı
+gide
+otur
+dde
+ından
+üzer
+ının
+nız
+uy
+yedi
+kat
+olarak
+ladı
+yalnız
+bah
+iyet
+sak
+açık
+sında
+...
+insan
+aynı
+eder
+istan
+uzun
+geri
+erek
+olan
+gerçek
+alan
+dış
+alık
+fark
+üst
+sade
+kiş
+ldı
+zor
+etir
+herkes
+ömer
+unda
+haf
+buna
+ydı
+peki
+adam
+haz
+sına
+kapı
+görüş
+sadece
+aldı
+geldi
+rz
+sz
+cz
+ię
+dz
+ał
+się
+rze
+że
+wy
+rzy
+ła
+ło
+ny
+dzie
+dzi
+czy
+cie
+prze
+dy
+kie
+ry
+ją
+ów
+przy
+mie
+szy
+cze
+bie
+cy
+nia
+ści
+sze
+jest
+ży
+ną
+któ
+ała
+mnie
+ły
+cza
+jak
+roz
+ró
+zna
+łu
+ść
+wia
+wszy
+spo
+gdy
+wał
+wię
+łem
+ję
+sk
+rę
+dob
+już
+bę
+ałem
+sza
+pod
+dla
+pan
+nę
+może
+śli
+ało
+lko
+nych
+powie
+cię
+tylko
+naj
+tego
+ski
+nego
+wszyst
+szcze
+jed
+jej
+two
+ąd
+śmy
+czę
+wać
+jego
+ża
+sy
+praw
+tym
+który
+ały
+trze
+niej
+nym
+gło
+jąc
+mówi
+ska
+nej
+słu
+wła
+będzie
+dę
+pó
+bez
+nic
+pła
+ście
+są
+trzy
+kiem
+był
+mog
+robi
+tam
+mię
+zy
+pew
+myś
+przed
+sko
+które
+lę
+wsze
+ąc
+było
+sobie
+py
+cią
+jeszcze
+tę
+czas
+szę
+gł
+kę
+czu
+przez
+sło
+wz
+kto
+ków
+czo
+liśmy
+więc
+rą
+wó
+rza
+ności
+wet
+nął
+śmie
+nawet
+musi
+swo
+tej
+wą
+wu
+wią
+niu
+czą
+dzo
+skie
+jeśli
+czego
+chy
+dł
+tych
+bym
+żo
+eś
+sią
+kiedy
+wró
+dze
+dro
+rów
+pani
+kul
+nad
+chwi
+nim
+być
+chodzi
+nio
+dobrze
+teraz
+wokul
+coś
+kł
+pier
+gdzie
+dzy
+pię
+dź
+ką
+gó
+zda
+chce
+stę
+świa
+wszystko
+peł
+wiem
+wiel
+każ
+rzu
+sły
+jedna
+myśl
+mój
+jestem
+óż
+miej
+moż
+kła
+resz
+dłu
+stwo
+nię
+masz
+żeby
+niem
+jakie
+sty
+nią
+wej
+oj
+sła
+ność
+zło
+szczę
+lej
+wego
+cał
+dział
+kich
+dza
+dzię
+oczy
+zosta
+czło
+nam
+kil
+szu
+wę
+miał
+strze
+cej
+ej
+znaj
+dać
+miejs
+kró
+kry
+bardzo
+śnie
+lą
+gie
+ciebie
+dni
+potrze
+wokulski
+uwa
+umie
+jednak
+kra
+wróci
+człowie
+czyć
+była
+żeli
+mę
+cę
+zrobi
+mogę
+prowa
+rem
+niech
+cznie
+kro
+tą
+chci
+bro
+dzieć
+szą
+pad
+trz
+jem
+tów
+dru
+taj
+rzekł
+niego
+takie
+wała
+towa
+kapła
+widzi
+podob
+dzę
+tał
+stęp
+bą
+poko
+wem
+gę
+aby
+albo
+spra
+zno
+smo
+jesz
+księ
+jesteś
+poz
+nigdy
+ksią
+cóż
+ws
+pow
+tka
+świe
+szka
+samo
+sł
+rzę
+nale
+chcesz
+nik
+pę
+chyba
+ciąg
+jący
+woj
+nasze
+mniej
+więcej
+zwy
+osta
+waż
+śmier
+wier
+dzą
+zaś
+gdyby
+jaki
+wol
+win
+dą
+ścia
+rozma
+wal
+panie
+star
+kaz
+jeżeli
+wra
+koń
+siebie
+znowu
+czem
+stwa
+isto
+pół
+dał
+kobie
+ałam
+wych
+cesa
+nich
+zawsze
+dzić
+też
+lepie
+proszę
+kre
+twa
+łą
+chu
+cą
+prz
+łe
+szedł
+odpowie
+myśli
+świą
+ź
+ł
+&
+=
+ă
+đ
+ţ
+–
+‘
+ij
+aa
+een
+het
+aar
+oor
+ijn
+dat
+oe
+ijk
+aan
+voor
+iet
+zijn
+niet
+oo
+moet
+heb
+uit
+wij
+aat
+lijk
+sl
+daar
+deze
+worden
+moeten
+onder
+hebben
+ook
+ct
+nog
+aal
+eer
+bij
+mijn
+kom
+atie
+eft
+kel
+rij
+heid
+af
+stel
+maar
+wee
+heeft
+waar
+eren
+wat
+wil
+aag
+bet
+hij
+kun
+uw
+dt
+door
+tij
+ond
+geen
+gev
+veel
+naar
+aten
+kunnen
+echt
+goe
+twee
+delijk
+uur
+toe
+meer
+onze
+tijd
+hoe
+tot
+zou
+aak
+amen
+woor
+wordt
+gelijk
+gaan
+ker
+eld
+hou
+zel
+tegen
+komen
+werk
+goed
+zal
+zij
+slag
+zien
+echter
+itie
+tie
+elijk
+ische
+belan
+haar
+vr
+grijk
+doen
+land
+belangrijk
+open
+ctie
+zelf
+mij
+iteit
+stem
+mee
+aren
+dien
+gaat
+prob
+moe
+ullen
+zich
+daarom
+orm
+staat
+zit
+dui
+dus
+ds
+verslag
+kelijk
+proble
+schap
+gd
+hun
+erd
+zet
+staan
+maal
+inder
+eid
+kken
+ged
+zullen
+mensen
+jaar
+regel
+ieder
+volgen
+geven
+even
+blij
+ië
+uwe
+maken
+oek
+nieuwe
+baar
+andere
+ruik
+agen
+ouw
+willen
+aakt
+hoo
+anden
+lig
+samen
+zeer
+duidelijk
+antwoor
+heel
+punt
+houden
+vraag
+gele
+eens
+besch
+omen
+erg
+doel
+dag
+uren
+ings
+oren
+delen
+steun
+innen
+pol
+oon
+sn
+zonder
+nodig
+alleen
+mid
+ragen
+iets
+versch
+gebruik
+rouw
+stellen
+menten
+eerste
+laat
+groot
+ood
+toch
+laten
+aard
+sle
+deel
+plaat
+ree
+betre
+lid
+uiten
+racht
+beleid
+stie
+staten
+ggen
+reken
+alen
+ming
+mogelijk
+grote
+altijd
+enkel
+wik
+politie
+elk
+handel
+kwe
+maat
+elen
+vrij
+jes
+aam
+huis
+weer
+lidstaten
+king
+kle
+bed
+geval
+wikkel
+kwestie
+stee
+hel
+komst
+iden
+eerd
+tweede
+probleem
+ussen
+snel
+tig
+ult
+nemen
+commis
+verschil
+zoek
+krij
+graag
+denk
+landen
+reden
+besl
+oeg
+beter
+heden
+mag
+boven
+cont
+fd
+hele
+vier
+gez
+kw
+aas
+ontwikkel
+drie
+vaak
+plaats
+gang
+ijf
+natuur
+tussen
+bat
+komt
+wacht
+aad
+achter
+gebie
+verk
+ligt
+nieuw
+vand
+ý
+ď
+ě
+ř
+ť
+ů
+„
+ní
+ně
+ře
+ná
+vě
+vá
+rá
+vy
+mě
+ři
+ří
+že
+jí
+vý
+ji
+dě
+če
+tě
+ky
+še
+ké
+ší
+pře
+ví
+ný
+ži
+má
+cí
+zá
+ské
+dá
+byl
+tí
+pří
+při
+či
+vní
+ča
+dí
+dní
+ká
+nou
+vět
+pě
+kou
+ých
+bě
+prá
+jako
+ží
+zí
+jsou
+jsem
+lní
+cké
+vat
+před
+hla
+stá
+čí
+ši
+kla
+ště
+lou
+mů
+chá
+pů
+také
+dů
+nost
+tře
+sku
+vše
+tní
+byla
+ční
+jeho
+bý
+vání
+ných
+tři
+vz
+stře
+dva
+hle
+čá
+nosti
+vš
+hra
+jen
+slo
+však
+kdy
+bylo
+bude
+jší
+vých
+ním
+sm
+koli
+rů
+může
+není
+hod
+bí
+tý
+stě
+uje
+sá
+pět
+krá
+tom
+ství
+vně
+sed
+své
+pí
+musí
+už
+tím
+jící
+jedno
+čas
+čty
+ský
+evro
+toho
+hy
+kter
+rní
+stí
+svě
+pak
+všech
+ků
+ng
+ád
+chází
+být
+první
+mno
+ského
+pá
+nebo
+kem
+sla
+ného
+zde
+další
+řa
+čtyři
+hrá
+druh
+lně
+vla
+ských
+ško
+půso
+proto
+vů
+ská
+šest
+dně
+ještě
+mezi
+několi
+již
+čně
+slu
+zná
+sedm
+vlá
+osm
+byly
+vám
+cký
+tech
+ději
+velmi
+leži
+vala
+lý
+tvo
+spole
+stup
+mož
+evrop
+stal
+jde
+rodi
+její
+poli
+devět
+sme
+až
+této
+tento
+kaž
+nula
+bych
+moc
+stou
+kdo
+zd
+praco
+tomu
+ným
+živo
+zem
+násle
+sky
+jich
+měl
+děla
+jsme
+nice
+stej
+stní
+náro
+nit
+později
+tako
+nce
+čer
+ším
+něco
+vál
+řej
+krát
+ální
+asi
+které
+stav
+mají
+mys
+době
+sně
+zku
+tů
+chod
+spě
+jejich
+součas
+vali
+kte
+prů
+zení
+pat
+potře
+dnes
+zemí
+znam
+mám
+tedy
+hlavní
+použí
+bní
+vede
+lep
+jek
+prav
+politi
+dne
+čení
+než
+děl
+čo
+cích
+sté
+dlou
+několik
+vyu
+ckých
+nové
+čin
+dělá
+ký
+obla
+podle
+důleži
+poku
+kone
+dý
+dvě
+žád
+nout
+tku
+tvr
+ckého
+rov
+tele
+psa
+svět
+tivní
+dosta
+šel
+druhé
+skou
+žo
+jedná
+význam
+problé
+publi
+ván
+odpo
+podpo
+dle
+jaké
+šení
+vím
+během
+nachází
+slou
+pouze
+otá
+plo
+tové
+větši
+komi
+vají
+tyto
+zápa
+změ
+moh
+více
+společ
+auto
+proti
+dět
+cháze
+žel
+«
+»
+а
+б
+в
+г
+д
+е
+ж
+з
+и
+й
+к
+л
+м
+н
+о
+п
+р
+с
+т
+у
+ф
+х
+ц
+ч
+ш
+щ
+ъ
+ы
+ь
+э
+ю
+я
+ё
+‑
+−
+ст
+ен
+но
+на
+пр
+то
+по
+ра
+го
+ко
+не
+во
+ва
+ет
+ер
+ни
+ел
+ит
+ны
+за
+ро
+ени
+ка
+ли
+ем
+да
+об
+ла
+до
+ся
+ть
+от
+ло
+ль
+ед
+со
+ми
+ре
+мо
+ци
+про
+та
+это
+ки
+ру
+при
+ти
+се
+ста
+вы
+мы
+ви
+бы
+ма
+ес
+ля
+сти
+ле
+что
+ме
+ри
+ча
+од
+ей
+ель
+ения
+га
+ну
+си
+па
+раз
+бо
+сто
+су
+са
+ду
+его
+ест
+ин
+ить
+из
+же
+му
+пер
+под
+ение
+сь
+ку
+пред
+ного
+ных
+вер
+те
+ной
+ции
+де
+ры
+дел
+лю
+ве
+он
+мен
+ги
+ня
+бу
+пра
+все
+ется
+сть
+жа
+дол
+жи
+бе
+кон
+сл
+ши
+ди
+ств
+ско
+ные
+чи
+ют
+дер
+стра
+ты
+ход
+щи
+зо
+зна
+ности
+чес
+вля
+вать
+ор
+пол
+вет
+так
+ша
+ту
+сво
+пре
+она
+итель
+ный
+сло
+как
+вл
+ность
+хо
+мож
+пе
+для
+ния
+ное
+рас
+долж
+дар
+тель
+ска
+пу
+ство
+кото
+раб
+ее
+род
+эти
+соб
+ору
+жен
+ным
+ити
+ние
+ком
+дет
+сту
+гу
+пи
+меж
+ению
+тер
+работ
+воз
+ция
+кой
+щест
+гра
+зи
+ря
+между
+ства
+вс
+ело
+ше
+мер
+ба
+зы
+лу
+аль
+дей
+гла
+народ
+кти
+предста
+лся
+явля
+ски
+нов
+един
+ров
+ис
+нима
+рем
+ходи
+также
+дру
+ать
+след
+гово
+ная
+ющи
+ень
+которы
+хот
+ву
+их
+ему
+чит
+важ
+орга
+чески
+ще
+ке
+ха
+пос
+том
+боль
+мне
+пас
+объ
+прав
+конф
+слу
+поддер
+стви
+наш
+лько
+стоя
+ную
+лем
+енных
+кра
+ды
+международ
+гда
+необ
+госу
+ству
+ении
+государ
+кто
+им
+чест
+рет
+вопро
+лен
+ели
+рова
+ций
+нам
+этой
+жения
+необходи
+меня
+было
+сили
+фи
+вя
+шь
+этого
+они
+органи
+безо
+проб
+име
+реш
+би
+безопас
+ются
+оста
+енно
+год
+ела
+представ
+ться
+слово
+организа
+должны
+этом
+бла
+че
+чу
+благо
+этому
+врем
+спе
+ном
+ений
+спо
+нас
+нет
+зу
+вед
+еще
+сказа
+сей
+ерен
+дан
+сам
+еля
+ран
+зыва
+является
+будет
+ктив
+тре
+деле
+мот
+конферен
+лась
+час
+сторо
+кого
+ез
+ней
+ос
+лись
+разору
+пере
+сси
+ными
+проц
+голо
+чело
+боле
+челове
+сер
+пл
+чет
+стран
+пя
+был
+кла
+тов
+жд
+дела
+ера
+уже
+совет
+ген
+безопасности
+ца
+седа
+поз
+ответ
+проблем
+нако
+тем
+доста
+пы
+ща
+вой
+сущест
+необходимо
+быть
+может
+дем
+чтобы
+ек
+чер
+усили
+рес
+руд
+единенных
+доб
+дости
+ствен
+ядер
+годня
+каза
+сегодня
+сейчас
+только
+вод
+есь
+много
+буду
+ев
+есть
+три
+общест
+явл
+высту
+ред
+счит
+сит
+делега
+лож
+этот
+фор
+клю
+возмож
+вания
+бли
+или
+вз
+наций
+ского
+приня
+пла
+оч
+иться
+сте
+наши
+которые
+ар
+имеет
+сот
+знач
+перь
+следу
+ены
+таки
+объединенных
+стро
+теперь
+бле
+благодар
+разв
+ан
+жива
+очень
+ят
+без
+обес
+гро
+лось
+сы
+организации
+член
+того
+ональ
+жда
+всех
+свя
+более
+сов
+когда
+вот
+кре
+кры
+поэтому
+воль
+ой
+генера
+чем
+лы
+полити
+вен
+конференции
+процес
+бя
+ите
+отно
+развити
+аф
+ющ
+вно
+мир
+нии
+кая
+ас
+ительно
+вто
+ением
+генераль
+прот
+всем
+самбле
+ассамбле
+ом
+зд
+смот
+реги
+чего
+однако
+усилия
+действи
+чно
+уча
+образ
+вос
+эта
+перего
+говор
+вам
+моло
+время
+дь
+хотел
+гру
+заявл
+предоста
+поль
+нее
+резо
+перегово
+резолю
+крет
+поддерж
+обеспе
+него
+представит
+наде
+кри
+чь
+проек
+лет
+други
+_
+،
+؛
+؟
+ء
+آ
+أ
+ؤ
+إ
+ئ
+ا
+ب
+ة
+ت
+ث
+ج
+ح
+خ
+د
+ذ
+ر
+ز
+س
+ش
+ص
+ض
+ط
+ظ
+ع
+غ
+ـ
+ف
+ق
+ك
+ل
+م
+ن
+ه
+و
+ى
+ي
+ً
+ٌ
+ٍ
+َ
+ُ
+ِ
+ّ
+ْ
+ٰ
+چ
+ڨ
+ک
+ھ
+ی
+ۖ
+ۗ
+ۘ
+ۚ
+ۛ
+—
+☭
+ﺃ
+ﻻ
+ال
+َا
+وَ
+َّ
+ِي
+أَ
+لَ
+نَ
+الْ
+هُ
+ُو
+ما
+نْ
+من
+عَ
+نا
+لا
+مَ
+تَ
+فَ
+أن
+لي
+مِ
+ان
+في
+رَ
+يَ
+هِ
+مْ
+قَ
+بِ
+لى
+ين
+إِ
+لِ
+وا
+كَ
+ها
+ًا
+مُ
+ون
+الم
+بَ
+يا
+ذا
+سا
+الل
+مي
+يْ
+را
+ري
+لك
+مَا
+نَّ
+لم
+إن
+ست
+وم
+َّا
+لَا
+هم
+ِّ
+كُ
+كان
+سَ
+با
+دي
+حَ
+عْ
+بي
+الأ
+ول
+فِي
+رِ
+دا
+مِنْ
+ُونَ
+وْ
+هَا
+ُّ
+الس
+الَ
+ني
+لْ
+تُ
+هل
+رة
+دَ
+سْ
+تِ
+نَا
+رْ
+اللَّ
+سامي
+كن
+كل
+هَ
+عَلَ
+على
+مع
+إلى
+قد
+الر
+ُوا
+ير
+عن
+يُ
+نِ
+بْ
+الح
+هُمْ
+قا
+ذه
+الت
+ِينَ
+جَ
+هذا
+عد
+الع
+دْ
+قَالَ
+رُ
+يم
+ية
+نُ
+خَ
+رب
+الك
+وَا
+أنا
+ةِ
+الن
+حد
+عِ
+تا
+هو
+فا
+عا
+الش
+لُ
+يت
+ذَا
+يع
+الذ
+حْ
+الص
+إِنَّ
+جا
+علي
+كَا
+بُ
+تع
+وق
+مل
+لَّ
+يد
+أخ
+رف
+تي
+الِ
+ّا
+ذلك
+أَنْ
+سِ
+توم
+مر
+مَنْ
+بل
+الق
+الله
+ِيَ
+كم
+ذَ
+عل
+حب
+سي
+عُ
+الج
+الد
+شَ
+تك
+فْ
+صَ
+لل
+دِ
+بر
+فِ
+ته
+أع
+تْ
+قْ
+الْأَ
+ئِ
+عَنْ
+ور
+حا
+الَّ
+مت
+فر
+دُ
+هنا
+وَأَ
+تب
+ةُ
+أي
+سب
+ريد
+وج
+كُمْ
+حِ
+كْ
+در
+َاء
+هذه
+الط
+الْمُ
+دة
+قل
+غَ
+يوم
+الَّذ
+كر
+تر
+كِ
+كي
+عَلَى
+رَب
+عة
+قُ
+جْ
+فض
+لة
+هْ
+رَا
+وَلَ
+الْمَ
+أَنَّ
+يَا
+أُ
+شي
+اللَّهُ
+لَى
+قِ
+أت
+عَلَيْ
+اللَّهِ
+الب
+ضَ
+ةً
+قي
+ار
+بد
+خْ
+سْتَ
+طَ
+قَدْ
+ذهب
+أم
+ماذا
+وَإِ
+ةٌ
+ونَ
+ليلى
+ولا
+حُ
+هي
+صل
+الخ
+ود
+ليس
+لدي
+قال
+كَانَ
+مَّ
+حي
+تم
+لن
+وَلَا
+بع
+يمكن
+سُ
+ةَ
+حت
+رًا
+كا
+شا
+هِمْ
+لَهُ
+زَ
+داً
+مس
+كث
+الْعَ
+جِ
+صْ
+فَا
+له
+وي
+عَا
+هُوَ
+بِي
+بَا
+أس
+ثَ
+لِي
+رض
+الرَّ
+لِكَ
+تَّ
+فُ
+قة
+فعل
+مِن
+الآ
+ثُ
+سم
+مَّا
+بِهِ
+تق
+خر
+لقد
+خل
+شر
+أنت
+لَّا
+سن
+السَّ
+الذي
+سَا
+وما
+زل
+وب
+أْ
+إذا
+رِي
+حة
+نِي
+الْحَ
+وَقَالَ
+به
+ةٍ
+سأ
+رٌ
+بال
+مة
+شْ
+وت
+عند
+فس
+بَعْ
+هر
+قط
+أح
+إنه
+وع
+فت
+غا
+هناك
+بت
+مِنَ
+سر
+ذَلِكَ
+رس
+حدث
+غْ
+ِّي
+الإ
+وَيَ
+جل
+است
+قِي
+عب
+وس
+يش
+الَّذِينَ
+تاب
+دِي
+جب
+كون
+بن
+الث
+لَيْ
+بعد
+وَالْ
+فَأَ
+عم
+هُم
+تن
+ذْ
+أص
+أين
+رَبِّ
+الذين
+إِن
+بين
+جُ
+عَلَيْهِ
+حَا
+لو
+ستط
+ظر
+لَمْ
+ءِ
+كُل
+طل
+تَا
+ضُ
+كنت
+لًا
+مٌ
+قبل
+ــ
+ذِ
+قَوْ
+صِ
+مًا
+كانت
+صا
+يق
+الف
+النا
+مٍ
+إِنْ
+النَّ
+جد
+وَمَا
+تت
+بح
+مكان
+كيف
+ّة
+الا
+جَا
+أو
+ساعد
+ضِ
+إلا
+راً
+قَا
+رأ
+عت
+أحد
+هد
+ضا
+طر
+أق
+ماء
+دَّ
+البا
+مُو
+أَوْ
+طا
+قُو
+خِ
+تل
+ستطيع
+دَا
+النَّا
+إلَى
+وَتَ
+هَذَا
+بة
+عليك
+جر
+المن
+زا
+رٍ
+دع
+ًّا
+سة
+ثُمَّ
+شيء
+الغ
+تح
+رُونَ
+اليوم
+مِي
+نُوا
+أر
+تُمْ
+عر
+يف
+أب
+دًا
+صَا
+التَّ
+أريد
+الز
+يَوْ
+إلي
+جي
+يَعْ
+فضل
+الإن
+أنه
+1
+2
+3
+4
+5
+·
+×
+̃
+̌
+ε
+λ
+μ
+•
+‧
+─
+□
+、
+。
+〈
+〉
+《
+》
+「
+」
+『
+』
+ア
+オ
+カ
+チ
+ド
+ベ
+ャ
+ヤ
+ン
+・
+ー
+ㄟ
+！
+（
+）
+，
+－
+／
+：
+；
+？
+ｐ
+i4
+zh
+i2
+ng1
+u4
+i1
+ng2
+u3
+de5
+e4
+i3
+ng4
+an4
+shi4
+an2
+u2
+u1
+ng3
+a1
+an1
+e2
+a4
+ei4
+ong1
+ai4
+ao4
+ang1
+an3
+wei4
+uo2
+n1
+en2
+ao3
+e1
+qi
+eng2
+zho
+ang3
+ang4
+ang2
+uo4
+ge4
+yi1
+guo2
+a3
+he2
+e3
+yi2
+di4
+zhong1
+bu4
+ai2
+n2
+zai4
+shi2
+eng1
+ren2
+ong2
+xian4
+xu
+n4
+li4
+en4
+yu2
+ei2
+yi2ge4
+ou4
+ei3
+ui4
+a2
+you3
+ao1
+da4
+cheng2
+en1
+eng4
+yi4
+si1
+zhi4
+jia1
+yuan2
+ta1
+de5yi2ge4
+ke1
+shu3
+xi1
+ji2
+ao2
+ou3
+ong4
+xia4
+ai1
+gong1
+zhi1
+en3
+wei2
+xue2
+qu1
+zhou1
+er3
+ming2
+zhong3
+li3
+wu4
+yi3
+uo1
+e5
+ji4
+xing2
+jian4
+hua4
+yu3
+uo3
+ji1
+ai3
+zuo4
+hou4
+hui4
+ei1
+nian2
+qi2
+dao4
+sheng1
+de2
+dai4
+uan2
+zhe4
+zheng4
+ben3
+shang4
+zhu3
+bei4
+ye4
+chu1
+zhan4
+le5
+lai2
+shi3
+nan2
+ren4
+you2
+ke4
+ba1
+fu4
+dui4
+ya4
+mei3
+zi4
+xin1
+jing1
+zhu
+n3
+yong4
+mu4
+jiao4
+ye3
+jin4
+bian4
+lu4
+qi1
+she4
+xiang1
+ong3
+shu4
+dong4
+suo3
+guan1
+san1
+te4
+duo1
+fu2
+min2
+la1
+zhi2
+zhen4
+ou1
+wu3
+ma3
+i5
+zi5
+ju4
+er4
+yao4
+xia4de5yi2ge4
+si4
+tu2
+shan1
+zui4
+yin1
+er2
+tong2
+dong1
+yu4
+yan2
+qian2
+shu3xia4de5yi2ge4
+jun1
+ke3
+wen2
+fa3
+luo2
+zhu4
+xi4
+kou3
+bei3
+jian1
+fa1
+dian4
+jiang1
+wei4yu2
+xiang4
+zhi3
+eng3
+fang1
+lan2
+shu
+ri4
+lian2
+shou3
+qiu2
+jin1
+huo4
+shu3xia4de5yi2ge4zhong3
+fen1
+nei4
+gai1
+mei3guo2
+un2
+ge2
+bao3
+qing1
+gao1
+tai2
+xiao3
+jie2
+tian1
+chang2
+quan2
+lie4
+hai3
+fei1
+ti3
+jue2
+ou2
+ci3
+zu2
+ni2
+biao3
+zhong1guo2
+du4
+yue4
+xing4
+sheng4
+che1
+dan1
+jie1
+lin2
+ping2
+fu3
+gu3
+jie4
+v3
+sheng3
+na4
+yuan4
+zhang3
+guan3
+dao3
+zu3
+ding4
+dian3
+ceng2
+ren2kou3
+tai4
+tong1
+guo4
+neng2
+chang3
+hua2
+liu2
+ying1
+xiao4
+ci4
+bian4hua4
+liang3
+gong4
+zhong4
+de5yi1
+se4
+kai1
+wang2
+jiu4
+shi1
+shou4
+mei2
+feng1
+ze2
+tu2shi4
+ti2
+qi4
+jiu3
+shen1
+zhe3
+ren2kou3bian4hua4
+ren2kou3bian4hua4tu2shi4
+di4qu1
+yang2
+men5
+long2
+bing4
+chan3
+zhu1
+wei3
+wai4
+xing1
+bo1
+bi3
+tang2
+hua1
+bo2
+shui3
+shu1
+dou1
+sai4
+chao2
+bi4
+ling2
+lei4
+da4xue2
+fen4
+shu3de5
+mu3
+jiao1
+dang1
+cheng1
+tong3
+nv3
+qi3
+yan3
+mian4
+luo4
+jing4
+ge1
+ru4
+dan4
+ri4ben3
+pu3
+yun4
+huang2
+wo3
+lv
+hai2
+shi4yi1
+xie1
+ying3
+wu2
+shen2
+wang3
+guang3
+liu4
+su4
+shi4zhen4
+can1
+cao3
+xia2
+ka3
+da2
+hu4
+ban4
+dang3
+hu2
+zong3
+deng3
+de5yi2ge4shi4zhen4
+chuan2
+mo4
+zhang1
+ban1
+mo2
+cha2
+ce4
+zhu3yao4
+tou2
+ju2
+shi4wei4yu2
+sa4
+un1
+ke3yi3
+du1
+han4
+liang4
+sha1
+jia3
+zi1
+lv4
+fu1
+xian1
+xu4
+guang1
+meng2
+bao4
+you4
+rong2
+zhi1yi1
+wei1
+mao2
+guo2jia1
+cong2
+gou4
+tie3
+zhen1
+du2
+bian1
+ci2
+qu3
+fan4
+xiang3
+men2
+ju1
+hong2
+zi3
+ta1men5
+ji3
+zong1
+zhou1de5yi2ge4shi4zhen4
+tuan2
+jing3
+gong1si1
+xie4
+li2
+li4shi3
+bao1
+gang3
+gui1
+zheng1
+zhi2wu4
+ta1de5
+pin3
+zhuan1
+chong2
+shi3yong4
+wa3
+shuo1
+chuan1
+lei2
+wan1
+huo2
+su1
+zao3
+gai3
+qu4
+gu4
+xi2
+hang2
+ying4
+cun1
+gen1
+ying2
+ting2
+cheng2shi4
+jiang3
+ling3
+lun2
+bu4fen4
+deng1
+xuan3
+dong4wu4
+de2guo2
+xian3
+fan3
+zhe5
+han2
+hao4
+mi4
+ran2
+qin1
+tiao2
+zhan3
+[ar]
+[zh-cn]
+¡
+é
+shi
+tsu
+teki
+nai
+aru
+uu
+kai
+shite
+mono
+koto
+kara
+shita
+suru
+masu
+tai
+ware
+shin
+oku
+yuu
+iru
+jiko
+desu
+rare
+shou
+sha
+sekai
+kyou
+mashita
+nara
+kei
+ita
+ari
+itsu
+kono
+naka
+chou
+sore
+naru
+gaku
+reba
+hito
+sai
+nan
+dai
+tsuku
+shiki
+sare
+naku
+jun
+kaku
+zai
+wata
+shuu
+ii
+kare
+shii
+made
+sho
+kereba
+shika
+ichi
+deki
+nin
+wareware
+nakereba
+oite
+yaku
+mujun
+yoku
+butsu
+omo
+gae
+naranai
+tachi
+chuu
+kangae
+toki
+koro
+mujunteki
+naga
+jin
+shima
+iku
+imasu
+hon
+kae
+kore
+kita
+datta
+jitsu
+mae
+toku
+douitsu
+ritsu
+kyuu
+hyou
+rareta
+keisei
+kkan
+rareru
+mou
+doko
+ryou
+dake
+nakatta
+soko
+tabe
+hana
+fuku
+yasu
+wataku
+yama
+kyo
+genzai
+boku
+ata
+kawa
+masen
+juu
+natte
+watakushi
+yotte
+hai
+jishin
+rete
+oka
+kagaku
+natta
+karu
+nari
+mata
+kuru
+gai
+kari
+shakai
+koui
+yori
+setsu
+reru
+tokoro
+jutsu
+saku
+ttai
+ningen
+tame
+kankyou
+ooku
+watashi
+tsukuru
+sugi
+jibun
+shitsu
+keru
+kishi
+shikashi
+moto
+mari
+itte
+deshita
+nde
+arimasu
+koe
+zettai
+kkanteki
+rekishi
+dekiru
+tsuka
+itta
+kobutsu
+miru
+shoku
+shimasu
+gijutsu
+gyou
+joushiki
+atta
+hodo
+koko
+tsukurareta
+zoku
+hitei
+koku
+rekishiteki
+kete
+kako
+nagara
+kakaru
+shutai
+haji
+taku
+douitsuteki
+mete
+tsuu
+sarete
+genjitsu
+bai
+nawa
+jikan
+waru
+rt
+atsu
+soku
+kouiteki
+kata
+tetsu
+gawa
+kedo
+reta
+sayou
+tteru
+tori
+kimi
+mura
+sareru
+machi
+kya
+osa
+konna
+aku
+sareta
+ipp
+shiku
+uchi
+hitotsu
+hatara
+tachiba
+shiro
+katachi
+tomo
+ete
+meru
+nichi
+dare
+katta
+eru
+suki
+ooki
+maru
+moku
+oko
+kangaerareru
+oto
+tanni
+tada
+taiteki
+motte
+kinou
+shinai
+kki
+tari
+ranai
+kkou
+mirai
+ppon
+goto
+hitsu
+teru
+mochi
+katsu
+nyuu
+zuka
+tsuite
+nomi
+sugu
+kuda
+tetsugaku
+ika
+ronri
+oki
+nippon
+shimashita
+chishiki
+chokkanteki
+suko
+kuu
+arou
+katte
+kuri
+inai
+hyougen
+ishiki
+doku
+atte
+atara
+wari
+kao
+seisan
+hanashi
+kake
+naji
+sunawa
+sunawachi
+ugo
+suu
+bara
+hiro
+iwa
+betsu
+yoi
+seru
+shiteru
+rarete
+toshi
+seki
+tairitsu
+wakara
+tokyo
+kka
+kyoku
+iro
+mite
+saki
+kanji
+mita
+sube
+ryoku
+matta
+kudasai
+omoi
+wareru
+hitsuyou
+kashi
+renai
+kankei
+gatte
+ochi
+motsu
+sonzai
+taishite
+ame
+seimei
+kano
+giri
+kangaeru
+yue
+asa
+onaji
+yoru
+niku
+osaka
+sukoshi
+tama
+kanojo
+kite
+mondai
+amari
+eki
+kojin
+haya
+dete
+atarashii
+awa
+gakkou
+tsuzu
+shukan
+imashita
+atae
+darou
+hataraku
+gata
+dachi
+matsu
+arimasen
+seibutsu
+mitsu
+heya
+yasui
+deni
+noko
+haha
+domo
+kami
+sudeni
+nao
+raku
+ike
+meta
+kodomo
+soshite
+game
+bakari
+tote
+hatsu
+mise
+mokuteki
+dakara
+[ja]
+ő
+ű
+そ
+な
+ん
+포
+�
+gy
+eg
+cs
+ál
+egy
+át
+ott
+ett
+meg
+hogy
+ég
+ól
+nek
+volt
+ág
+nk
+ék
+ít
+ák
+ud
+szer
+mind
+oz
+ép
+ért
+mond
+szt
+nak
+ől
+csak
+oly
+áll
+ány
+mint
+már
+ött
+nagy
+ész
+azt
+elő
+tud
+ény
+áz
+még
+köz
+ely
+ség
+hoz
+uk
+kez
+ám
+aj
+unk
+vagy
+szem
+ember
+fog
+mert
+ös
+ság
+leg
+ünk
+hát
+ony
+ezt
+minden
+ült
+jó
+kis
+áj
+úgy
+most
+ír
+itt
+elt
+mondta
+kell
+ált
+érd
+tö
+vár
+lát
+ők
+vet
+után
+két
+nap
+ív
+ály
+vég
+ök
+dul
+néz
+ában
+kül
+akkor
+szél
+új
+olyan
+ked
+hely
+tör
+ból
+elm
+ára
+ló
+volna
+lehet
+ebb
+sok
+olt
+eket
+bor
+fej
+gond
+akar
+fél
+úl
+otta
+valami
+jel
+éd
+arc
+hall
+föl
+ába
+olg
+kir
+old
+kérd
+jár
+úr
+zs
+élet
+ját
+ov
+éz
+vil
+őr
+ög
+lesz
+koz
+ább
+király
+eng
+igaz
+haj
+kod
+ról
+több
+szó
+ében
+öt
+nyi
+szól
+gondol
+egész
+így
+ős
+obb
+osan
+ből
+abb
+őt
+nál
+kép
+aztán
+tart
+beszél
+előtt
+aszt
+maj
+kör
+hang
+íz
+incs
+év
+ód
+ók
+hozz
+okat
+nagyon
+ház
+ped
+ezte
+etlen
+neki
+majd
+szony
+ának
+felé
+egyszer
+adt
+gyer
+amikor
+foly
+szak
+őd
+hú
+ász
+amely
+ére
+ilyen
+oda
+ják
+tár
+ával
+lak
+gyan
+ély
+út
+kezd
+mell
+mikor
+hez
+való
+szeret
+rend
+vissza
+fő
+asszony
+ről
+pedig
+szép
+ták
+öv
+világ
+maga
+szik
+éj
+ént
+jött
+szí
+gat
+ettem
+hány
+ást
+ahol
+őket
+hár
+nő
+csi
+talál
+elte
+látt
+tört
+hagy
+esz
+nél
+kut
+lány
+amit
+ső
+ellen
+magát
+ugyan
+külön
+asz
+mindig
+lép
+talán
+szor
+illan
+nincs
+vagyok
+telen
+ismer
+isten
+ított
+jobb
+ves
+dult
+juk
+szen
+öm
+lett
+egyik
+bár
+szi
+szív
+azon
+eszt
+föld
+kuty
+pillan
+fér
+től
+tű
+ébe
+tött
+barát
+íg
+ahogy
+eh
+ep
+jelent
+tat
+szeg
+mintha
+egyen
+szab
+bizony
+jon
+öreg
+dolg
+csap
+tiszt
+állt
+ancs
+idő
+ügy
+miért
+ót
+csin
+ének
+vér
+jól
+alatt
+mely
+semmi
+nyug
+vág
+követ
+össze
+mad
+acs
+fiú
+másik
+jön
+szám
+rész
+kér
+ével
+[hu]
+%
+0
+6
+7
+8
+9
+A
+B
+C
+D
+E
+F
+G
+H
+I
+J
+K
+L
+M
+N
+O
+P
+Q
+R
+S
+T
+U
+V
+W
+X
+Y
+Z
+Ł
+α
+ς
+♥
+か
+ズ
+因
+国
+怎
+抱
+推
+有
+樣
+為
+群
+麼
+eo
+eul
+eun
+eon
+ae
+yeon
+yeo
+ui
+hae
+geo
+neun
+ssda
+seo
+eong
+kk
+jeo
+deul
+eum
+yeong
+geos
+hag
+aneun
+iss
+dae
+eob
+eol
+geu
+jeong
+sae
+doe
+geul
+eulo
+bn
+sang
+bnida
+haneun
+jeog
+saeng
+ineun
+anh
+salam
+eom
+nae
+gwa
+yeol
+eseo
+myeon
+ttae
+hw
+eobs
+jang
+gw
+ileul
+yeog
+jeon
+sig
+jag
+hago
+deun
+seong
+gag
+ham
+dang
+leul
+sil
+dong
+handa
+eossda
+aeg
+seon
+haessda
+issda
+ege
+mul
+jung
+jig
+issneun
+geun
+seubnida
+won
+daneun
+eoh
+deo
+gam
+jal
+haeng
+yang
+bang
+jae
+saenggag
+hage
+sog
+eoss
+jasin
+jil
+eog
+gyeong
+gong
+deon
+haess
+eung
+joh
+nal
+myeong
+eona
+igo
+gyeol
+yag
+gwan
+uli
+yong
+lyeo
+jog
+eohge
+bog
+tong
+manh
+jeol
+geol
+aga
+naneun
+uneun
+cheol
+dol
+bad
+hamyeon
+yeossda
+ibnida
+gye
+eos
+hwal
+salamdeul
+jiman
+dangsin
+jib
+ttaemun
+ib
+eneun
+eug
+jeom
+geuleon
+hwa
+assda
+beob
+bae
+yeoss
+chin
+chaeg
+geon
+naega
+iga
+sigan
+gil
+hyeon
+lyeog
+gug
+pyeon
+wae
+jul
+seul
+deung
+hajiman
+eumyeon
+pil
+nyeon
+tae
+pyo
+jineun
+beon
+hada
+seol
+sip
+daleun
+salm
+gyo
+cheon
+hagi
+cheoleom
+gal
+ila
+kkaji
+anhneun
+habnida
+tteon
+haeseo
+doenda
+ttal
+ilo
+seub
+byeon
+myeo
+beol
+jeung
+chim
+hwang
+euneun
+jong
+boda
+nol
+neom
+buteo
+jigeum
+eobsda
+daelo
+yul
+pyeong
+seoneun
+salang
+seut
+heom
+hyang
+gwang
+eobsneun
+hwag
+gess
+jagi
+ileon
+wihae
+daehan
+gaji
+meog
+jyeo
+chaj
+byeong
+eod
+gyeo
+eoji
+gul
+modeun
+insaeng
+geulae
+sasil
+sib
+chal
+ilago
+geum
+doeneun
+bol
+gajang
+geuligo
+hyeong
+haengbog
+chul
+chae
+mang
+dam
+choe
+sijag
+cheong
+ilaneun
+ulineun
+aen
+kke
+munje
+teu
+geuneun
+bge
+cheo
+baeg
+jug
+sangdae
+geugeos
+dog
+eus
+jab
+hyeo
+tteohge
+chil
+swi
+jileul
+chang
+ganeun
+iji
+dago
+yohan
+teug
+ppun
+aleul
+haengdong
+sesang
+edo
+mandeul
+amyeon
+kkae
+bag
+ideul
+pum
+meol
+neul
+hamkke
+chung
+dab
+yug
+sag
+gwangye
+ileohge
+balo
+neunde
+hamyeo
+geuleoh
+anila
+bangbeob
+dasi
+byeol
+gyeon
+gamjeong
+oneul
+janeun
+yeom
+lago
+igi
+hwan
+teul
+eoseo
+sik
+jaga
+geuleom
+geuleona
+jeongdo
+gyeog
+geuleohge
+geudeul
+eut
+imyeon
+jjae
+keun
+isang
+malhaessda
+euge
+nop
+ingan
+bomyeon
+taeg
+dwi
+saneun
+wan
+anhgo
+nugu
+sung
+damyeon
+adeul
+peul
+ttala
+geosdo
+aji
+meon
+eumyeo
+dolog
+neung
+modu
+[ko]
+
+
+$
+*
+|
+°
+º
+ँ
+ं
+ः
+अ
+आ
+इ
+ई
+उ
+ऊ
+ऋ
+ऎ
+ए
+ऐ
+ऑ
+ऒ
+ओ
+औ
+क
+ख
+ग
+घ
+ङ
+च
+छ
+ज
+झ
+ञ
+ट
+ठ
+ड
+ढ
+ण
+त
+थ
+द
+ध
+न
+ऩ
+प
+फ
+ब
+भ
+म
+य
+र
+ऱ
+ल
+ळ
+व
+श
+ष
+स
+ह
+़
+ा
+ि
+ी
+ु
+ू
+ृ
+ॄ
+ॅ
+ॆ
+े
+ै
+ॉ
+ॊ
+ो
+ौ
+्
+ॐ
+ॖ
+क़
+ख़
+ग़
+ज़
+ड़
+ढ़
+फ़
+य़
+ॠ
+।
+॥
+०
+१
+२
+३
+४
+५
+६
+७
+८
+९
+॰
+ॲ
+​
+‌
+‍
+‎
+₹
+के
+है
+ें
+्र
+ार
+ने
+या
+में
+से
+की
+का
+ों
+ता
+कर
+स्
+कि
+को
+र्
+ना
+क्
+ही
+और
+पर
+ते
+हो
+प्र
+ान
+्य
+ला
+वा
+ले
+सा
+हैं
+लि
+जा
+हा
+भी
+वि
+इस
+ती
+न्
+रा
+मा
+दे
+दि
+बा
+ति
+था
+नि
+कार
+एक
+हीं
+हु
+ंग
+ैं
+नी
+सी
+अप
+त्
+नहीं
+री
+मे
+मु
+ित
+तो
+पा
+ली
+लिए
+गा
+ल्
+रह
+रे
+क्ष
+मैं
+सम
+उस
+जि
+त्र
+मि
+चा
+ोग
+सं
+द्
+सि
+आप
+तु
+दा
+कु
+यों
+वे
+जी
+्या
+उन
+िक
+ये
+भा
+्ट
+हम
+स्ट
+शा
+ड़
+ंद
+खा
+म्
+श्
+यह
+सक
+पू
+किया
+अपने
+रू
+सु
+मी
+हि
+जो
+थे
+रि
+दी
+थी
+गी
+लोग
+गया
+तर
+न्ह
+च्
+वार
+बी
+प्
+दो
+टी
+शि
+करने
+गे
+ैसे
+इन
+ंड
+साथ
+पु
+बे
+बार
+वी
+अन
+हर
+उन्ह
+होता
+जब
+कुछ
+मान
+क्र
+बि
+पह
+फि
+सर
+ारी
+रो
+दू
+कहा
+तक
+शन
+ब्
+स्थ
+वह
+बाद
+ओं
+गु
+ज्
+्रे
+गर
+रहे
+वर्
+हू
+ार्
+पी
+बहु
+मुझ
+्रा
+दिया
+सब
+करते
+अपनी
+बहुत
+कह
+टे
+हुए
+किसी
+रहा
+ष्ट
+ज़
+बना
+सो
+डि
+कोई
+व्य
+बात
+रु
+वो
+मुझे
+द्ध
+चार
+मेरे
+वर
+्री
+जाता
+नों
+प्रा
+देख
+टा
+क्या
+अध
+लग
+लो
+पि
+यु
+चे
+जिस
+ंत
+ानी
+पै
+जन
+ारे
+ची
+मिल
+दु
+देश
+च्छ
+ष्
+सू
+खे
+चु
+िया
+लगा
+बु
+उनके
+ज्ञ
+क्षा
+तरह
+्यादा
+वाले
+पूर्
+मैंने
+काम
+रूप
+होती
+उप
+जान
+प्रकार
+भार
+मन
+हुआ
+टर
+हूँ
+परि
+पास
+अनु
+राज
+लोगों
+अब
+समझ
+डी
+मौ
+शु
+चि
+पे
+कृ
+सकते
+मह
+योग
+दर्
+उसे
+ंध
+डा
+जाए
+बो
+ूल
+मो
+ोंने
+ंस
+तुम
+पहले
+बता
+तथा
+यो
+गई
+उत्
+सकता
+कम
+ज्यादा
+रख
+समय
+ारा
+अगर
+स्त
+चल
+फिर
+वारा
+करना
+शी
+गए
+बन
+ौर
+होने
+चाह
+खु
+हाँ
+उन्हें
+उन्होंने
+छो
+म्ह
+प्रति
+निक
+वन
+्यू
+रही
+तुम्ह
+जैसे
+ियों
+क्यों
+लों
+फ़
+ंत्र
+होते
+क्ति
+त्य
+कर्
+कई
+वं
+किन
+पो
+कारण
+ड़ी
+भि
+इसके
+बर
+उसके
+द्वारा
+शे
+कॉ
+दिन
+न्न
+ड़ा
+स्व
+निर्
+मुख
+लिया
+टि
+ज्ञान
+क्त
+द्र
+ग्
+क्स
+मै
+गो
+जे
+ट्र
+मार
+त्व
+धार
+भाव
+करता
+खि
+कं
+चाहि
+यर
+प्त
+कों
+ंच
+जु
+मत
+अच्छ
+हुई
+कभी
+लेकिन
+भू
+अपना
+दूस
+चाहिए
+यू
+घर
+सबसे
+मेरी
+नाम
+ढ़
+ंट
+ेंगे
+बै
+फा
+एवं
+यी
+ग्र
+क्षे
+आज
+आपको
+भाग
+ठा
+कै
+भारत
+उनकी
+पहु
+सभी
+धा
+णा
+सान
+होगा
+तब
+संग
+पर्
+अव
+तना
+गि
+यन
+स्था
+चित
+ट्
+छा
+जाने
+क्षेत्र
+वाली
+पूर्ण
+समा
+कारी
+[hi]
+
+t h
+i n
+th e
+a n
+e r
+o u
+r e
+o n
+a t
+e d
+e n
+t o
+in g
+an d
+i s
+a s
+a l
+o r
+o f
+a r
+i t
+e s
+h e
+s t
+l e
+o m
+s e
+b e
+a d
+o w
+l y
+c h
+w h
+th at
+y ou
+l i
+v e
+a c
+t i
+l d
+m e
+w as
+g h
+i d
+l l
+w i
+en t
+f or
+a y
+r o
+v er
+i c
+h er
+k e
+h is
+n o
+u t
+u n
+i r
+l o
+w e
+r i
+h a
+wi th
+gh t
+ou t
+i m
+i on
+al l
+a b
+on e
+n e
+g e
+ou ld
+t er
+m o
+h ad
+c e
+s he
+g o
+s h
+u r
+a m
+s o
+p e
+m y
+d e
+a re
+b ut
+om e
+f r
+the r
+f e
+s u
+d o
+c on
+t e
+a in
+er e
+p o
+i f
+the y
+u s
+a g
+t r
+n ow
+ou n
+th is
+ha ve
+no t
+s a
+i l
+u p
+th ing
+fr om
+a p
+h im
+ac k
+at ion
+an t
+ou r
+o p
+li ke
+u st
+es s
+b o
+o k
+u l
+in d
+e x
+c om
+s ome
+the re
+er s
+c o
+re s
+m an
+ar d
+p l
+w or
+w ay
+ti on
+f o
+c a
+w ere
+b y
+at e
+p ro
+t ed
+oun d
+ow n
+w ould
+t s
+wh at
+q u
+al ly
+i ght
+c k
+g r
+wh en
+v en
+c an
+ou gh
+in e
+en d
+p er
+ou s
+o d
+id e
+k now
+t y
+ver y
+s i
+a k
+wh o
+ab out
+i ll
+the m
+es t
+re d
+y e
+c ould
+on g
+you r
+the ir
+e m
+j ust
+o ther
+in to
+an y
+wh i
+u m
+t w
+as t
+d er
+d id
+i e
+be en
+ac e
+in k
+it y
+b ack
+t ing
+b r
+mo re
+a ke
+p p
+the n
+s p
+e l
+u se
+b l
+sa id
+o ver
+ge t
+e n
+e r
+c h
+e i
+i e
+u n
+i ch
+ei n
+s t
+a n
+t e
+g e
+a u
+i n
+s ch
+d er
+un d
+d ie
+d a
+e s
+a l
+d en
+a r
+g en
+z u
+d e
+h r
+o n
+t en
+e l
+o r
+m i
+s ie
+da s
+a t
+b e
+ein e
+ich t
+b er
+l e
+a ch
+v er
+s e
+au f
+w i
+s o
+t er
+l ich
+c k
+u r
+n icht
+m m
+b en
+a s
+w ar
+r e
+mi t
+s ich
+i g
+l l
+au s
+i st
+w ie
+o ch
+un g
+an n
+ü r
+h n
+i hr
+s a
+s en
+t z
+de m
+ei t
+u m
+h at
+wi r
+v on
+h a
+s p
+w ei
+i er
+r o
+h er
+r a
+ein en
+n e
+v or
+al s
+an d
+al l
+w as
+w o
+r ei
+st e
+l ie
+au ch
+d u
+d es
+k o
+ü ber
+a m
+b ei
+h en
+h m
+l ei
+a ber
+w en
+h l
+g er
+i m
+u t
+n ach
+h e
+i s
+b r
+f t
+en t
+i mm
+j e
+sch en
+w er
+s er
+a b
+ä n
+m e
+s ein
+i t
+o l
+ch t
+f ür
+k l
+f f
+eine m
+n en
+w e
+j a
+u s
+n och
+hat te
+t r
+p f
+h in
+d i
+ch en
+b l
+m an
+r ü
+ie l
+s el
+das s
+i hn
+mi r
+sch l
+ö n
+g an
+g t
+ein er
+st en
+m ich
+wen n
+el l
+g te
+in d
+m al
+ge l
+k en
+n ur
+mm en
+f ü
+er n
+ö r
+un ter
+f r
+an der
+g r
+i l
+d ur
+u ch
+f e
+t a
+m en
+m ach
+d och
+t i
+dur ch
+o s
+g l
+h al
+ihr e
+w ä
+imm er
+i hm
+k ann
+or t
+d ann
+l an
+tz t
+o der
+hr en
+e t
+k ön
+i ck
+f a
+in g
+i r
+wie der
+da ß
+m ein
+f en
+gan z
+die se
+st er
+da r
+w a
+ge s
+n a
+f l
+i gen
+sch e
+un gen
+me hr
+ß en
+o t
+k on
+ge w
+ha ben
+ge h
+ä t
+s ind
+d r
+w el
+un s
+v o
+m a
+u te
+sch on
+b es
+ge sch
+b t
+ch e
+s on
+o b
+l a
+p p
+rü ck
+s eine
+k r
+f re
+ei l
+zu m
+u l
+h ier
+k t
+i ge
+sp r
+k e
+le ben
+b st
+z eit
+i on
+g ro
+den n
+h o
+sch a
+b ar
+al le
+ge gen
+w ür
+m ü
+z e
+wer den
+je tzt
+ko mmen
+n ie
+s ei
+h eit
+so ll
+g lei
+m eine
+wo ll
+n er
+ha be
+w ur
+lich en
+p er
+as sen
+n te
+se hen
+wir d
+b is
+g ar
+i en
+m us
+u ß
+ä r
+st ell
+k eit
+z wei
+sel bst
+st a
+p a
+sa gte
+te t
+k am
+s sen
+v iel
+u g
+z en
+h ei
+m ann
+wi ll
+ge b
+war en
+ü ck
+ä ch
+m er
+r u
+w or
+h au
+ei gen
+an g
+we g
+bl ick
+f ra
+all es
+k a
+au gen
+f in
+lich e
+t o
+un ser
+der n
+her r
+n un
+v ie
+ch te
+wo hl
+f all
+h t
+ü n
+et was
+st and
+en d
+ä u
+e m
+m ö
+te l
+r ie
+d ich
+die s
+h and
+b in
+ff en
+nicht s
+d an
+p l
+hn e
+ihn en
+es en
+die ser
+fr au
+an t
+ar t
+di r
+i sch
+er st
+glei ch
+ko mm
+h ör
+ß e
+d ig
+se hr
+z ei
+sa m
+au m
+h ät
+in gen
+g ut
+b o
+m ut
+ck en
+kon nte
+st imm
+p ro
+zu r
+i tz
+wei l
+wür de
+f ä
+kön nen
+k eine
+f er
+i schen
+vo ll
+ein es
+se tz
+z ie
+de l
+te te
+sein er
+ier en
+ge st
+zu rück
+wur de
+sch n
+p r
+lie ß
+t ra
+m ä
+gen d
+f ol
+i k
+schl a
+scha ft
+at er
+wei ß
+s einen
+l assen
+l u
+und en
+t eil
+ne u
+ier t
+men schen
+hm en
+st r
+g i
+sa h
+ihr en
+el n
+wei ter
+ge hen
+ig er
+mach t
+ta g
+al so
+hal ten
+n is
+ach t
+ge ben
+f or
+o g
+n at
+m ar
+de t
+o hne
+h aus
+t ro
+an ge
+l au
+sp iel
+t re
+sch r
+in n
+s u
+l os
+mach en
+hät te
+be g
+wir k
+al t
+g lich
+te s
+r icht
+fre und
+m o
+ihr er
+f el
+b el
+so l
+ein mal
+e ben
+h ol
+h än
+q u
+ter n
+h ö
+sch w
+re cht
+wa hr
+s einem
+ste hen
+hl en
+in s
+g ing
+woll te
+wi ssen
+ung s
+al d
+as s
+ja hr
+m or
+wel t
+un der
+zu sa
+at ion
+ko pf
+lan g
+hin ter
+at z
+st ra
+an gen
+an k
+a de
+gl au
+f ach
+hat ten
+l o
+f ort
+ei cht
+i ff
+l er
+m ei
+diese m
+k ein
+f rei
+fü hr
+vo m
+e s
+e n
+a i
+o u
+o n
+l e
+d e
+r e
+q u
+a n
+e r
+en t
+e t
+l a
+n e
+i l
+a r
+i s
+ai t
+t e
+a u
+i n
+qu e
+i t
+u r
+s e
+l es
+c h
+c e
+m e
+o r
+ou r
+a s
+p r
+a v
+o m
+ai s
+u n
+an t
+ou s
+t r
+t i
+l u
+o i
+e u
+l le
+s i
+p ar
+d es
+an s
+m ent
+é t
+es t
+j e
+u ne
+a l
+p as
+t re
+qu i
+d u
+r i
+c on
+s on
+c om
+e lle
+d é
+p our
+d ans
+l i
+s a
+r é
+t ou
+v ous
+d i
+v i
+a g
+a m
+a t
+ou v
+a p
+ti on
+m on
+s ur
+c i
+o s
+p lu
+s u
+en d
+a b
+è re
+ai n
+m ais
+o is
+r es
+plu s
+é e
+ai ent
+m p
+ch e
+lu i
+av e
+ét ait
+m a
+s es
+tou t
+i r
+v o
+a c
+s er
+an d
+f f
+oi r
+g r
+av ait
+é s
+m es
+n ous
+eu x
+b i
+t er
+c o
+on s
+p u
+c es
+g e
+t u
+le ur
+pr o
+d on
+e ur
+et te
+ai re
+ave c
+d it
+t é
+i e
+u s
+il le
+p er
+com me
+c r
+or t
+m i
+e x
+u x
+v er
+m o
+è s
+v e
+au x
+r a
+j our
+il s
+bi en
+c ou
+p e
+que l
+p eu
+c ette
+t es
+p o
+in s
+c u
+m ê
+s o
+f ait
+g u
+m ar
+ê tre
+l o
+it é
+f r
+a tion
+en s
+b r
+n i
+l é
+d is
+b le
+m an
+n é
+pu is
+mê me
+qu es
+f i
+e l
+ag e
+g ar
+m oi
+en ce
+on t
+m ain
+or s
+au t
+an ce
+v en
+m é
+s ans
+e m
+s é
+l on
+h om
+r o
+u t
+c ar
+ab le
+i m
+de r
+ch er
+n o
+vi e
+au s
+b e
+de ux
+en f
+o ù
+t en
+p h
+u re
+te mp
+p os
+r ent
+p é
+f aire
+p i
+tr es
+ç a
+an g
+end re
+f or
+p a
+b on
+s ou
+in t
+pr é
+s ent
+t ant
+n er
+c er
+l à
+l ais
+pr ès
+b re
+c our
+p et
+i on
+i ne
+com p
+l ait
+tr ouv
+t a
+ent re
+son t
+de v
+n u
+temp s
+d ou
+r ait
+b ou
+qu and
+jour s
+l an
+er s
+av oir
+ét é
+a le
+p re
+f ois
+or te
+v é
+m er
+n on
+t ous
+j us
+cou p
+t s
+hom me
+ê te
+a d
+aus si
+ur s
+se u
+or d
+o b
+m in
+g é
+co re
+v a
+v re
+en core
+se m
+i te
+au tre
+pr is
+peu t
+u e
+an te
+m al
+g n
+ré p
+h u
+si on
+vo tre
+di re
+e z
+f em
+leur s
+m et
+f in
+c ri
+m is
+t our
+r ai
+j am
+re gar
+ri en
+ver s
+su is
+p ouv
+o p
+v is
+gr and
+ant s
+c or
+re r
+ar d
+c é
+t ent
+pr es
+v ou
+f a
+al ors
+si eur
+ai ne
+le r
+qu oi
+f on
+end ant
+ar ri
+eu re
+a près
+don c
+it u
+l è
+s ait
+t oi
+ch a
+ai l
+as se
+i mp
+vo y
+con n
+p la
+pet it
+av ant
+n om
+t in
+don t
+d a
+s ous
+e mp
+per son
+el les
+be au
+par ti
+ch o
+pr it
+tou jours
+m en
+r ais
+jam ais
+tr av
+tion s
+tr ès
+v oi
+r en
+y eux
+f er
+v oir
+pre mi
+c a
+g ne
+h eure
+r ou
+e ff
+no tre
+ment s
+t on
+f ais
+ce la
+i er
+rép on
+con s
+ai r
+ô t
+p endant
+i ci
+tou te
+j et
+p ort
+ét aient
+p en
+h é
+au tres
+p ère
+o c
+quel ques
+i que
+l is
+fem me
+j ou
+te ur
+mon de
+u se
+n es
+d re
+a ff
+r ap
+par t
+le ment
+c la
+f ut
+quel que
+pr endre
+r ê
+ai lle
+s ais
+ch es
+le t
+ch ar
+è res
+ent s
+b er
+g er
+mo ins
+e au
+a î
+j eu
+h eur
+é es
+tr i
+po int
+m om
+v ent
+n ouv
+gr an
+tr ois
+s ant
+tout es
+con tre
+è rent
+che z
+ave z
+û t
+a lle
+at t
+p au
+p orte
+ouv er
+b ar
+l it
+f ort
+o t
+as s
+pr és
+cho se
+v it
+mon sieur
+h ab
+t ête
+j u
+te ment
+c tion
+v rai
+la r
+c et
+regar d
+l ant
+de m
+s om
+mom ent
+il les
+p le
+p s
+b es
+m ère
+c l
+s our
+y s
+tr op
+en ne
+jus qu
+av aient
+av ais
+jeu ne
+de puis
+person ne
+f it
+cer t
+j o
+g es
+ou i
+r est
+sem b
+c ap
+m at
+m u
+lon g
+fr an
+f aut
+it i
+b li
+che v
+pr i
+ent e
+ain si
+ch am
+l ors
+c as
+d o
+il i
+b é
+n os
+an ge
+su i
+r it
+cr o
+gu e
+d e
+e n
+e s
+o s
+l a
+e r
+q u
+a r
+a n
+o n
+qu e
+a s
+o r
+e l
+d o
+a l
+c i
+u n
+r e
+a b
+i n
+t e
+t o
+s e
+d i
+t r
+d a
+c on
+t a
+s u
+m i
+c o
+t i
+l e
+l os
+n o
+l o
+í a
+c u
+c a
+s i
+v i
+m e
+p or
+m o
+p ar
+r a
+r i
+la s
+c h
+r o
+m a
+p er
+ó n
+m en
+de s
+un a
+m p
+s o
+ab a
+p u
+d os
+t u
+g u
+er a
+de l
+h a
+m u
+l i
+en t
+m b
+h ab
+es t
+g o
+p a
+r es
+par a
+p o
+á s
+m os
+tr a
+t en
+an do
+p i
+qu i
+b i
+m an
+co mo
+v e
+m ás
+j o
+ci ón
+i s
+t an
+v o
+da d
+c e
+a do
+v er
+f u
+ci a
+c er
+p e
+c as
+c ar
+men te
+n i
+su s
+t ar
+n a
+f i
+t er
+z a
+p ro
+tr o
+s a
+l u
+b a
+per o
+s er
+c es
+d as
+d u
+s in
+e mp
+m ar
+l la
+e x
+á n
+c or
+i a
+v a
+r an
+ch o
+g a
+y o
+t os
+c os
+mi s
+l es
+t es
+v en
+h o
+y a
+en te
+on es
+hab ía
+n u
+u s
+p as
+h i
+n os
+es ta
+la n
+m as
+t or
+l le
+h e
+s on
+b re
+p re
+ab an
+d or
+í an
+i r
+t as
+é n
+r u
+en do
+a que
+er o
+i o
+qu é
+m in
+c ab
+j a
+de r
+t al
+é s
+se ñ
+or a
+to do
+la r
+d on
+g ar
+s al
+p r
+cu ando
+j e
+h u
+g un
+b u
+g i
+d ar
+n e
+r as
+de n
+es to
+par e
+p en
+é l
+tr as
+c an
+b o
+j os
+mi en
+pu e
+c re
+co mp
+p on
+d ía
+tr os
+s ab
+so bre
+es e
+mb re
+er on
+a ñ
+m or
+f or
+i do
+por que
+el la
+p ri
+g ran
+f a
+c en
+di s
+c ri
+mu y
+ch a
+c al
+es te
+h as
+c ó
+g ra
+r os
+p os
+o b
+al l
+aque l
+j u
+p res
+m er
+di jo
+c ía
+ent re
+z o
+ci ones
+bi en
+mb i
+el o
+t ó
+in a
+to dos
+g en
+ti en
+est aba
+de ci
+ci o
+h er
+ñ o
+l or
+nu es
+me di
+l en
+vi da
+f e
+al i
+m on
+c la
+d re
+pu es
+al es
+vo l
+m í
+r ar
+b le
+ci on
+has ta
+señ or
+con o
+a h
+di os
+s en
+es a
+ú n
+v ar
+s an
+gu i
+a c
+o tros
+ta do
+bu en
+ñ a
+ti emp
+ha cer
+j er
+f er
+v u
+f in
+an a
+as í
+an tes
+t in
+ve z
+mien to
+j ar
+la b
+ch e
+cas a
+d r
+es o
+e go
+di ó
+an te
+est á
+m al
+en cia
+el i
+í as
+tiemp o
+z ar
+v an
+m un
+er ta
+ta mbi
+s í
+b ar
+a un
+al e
+mis mo
+ent es
+vi s
+man o
+el e
+na da
+se gu
+me j
+er ra
+ab le
+b e
+ti r
+un o
+don de
+to da
+des de
+r en
+tambi én
+cu er
+per son
+ho mbre
+o tro
+li b
+tr ar
+cu al
+ha y
+a u
+ca da
+t aba
+i mp
+men to
+ten ía
+qu er
+er an
+si emp
+siemp re
+er to
+qu í
+g os
+pu és
+el los
+des pués
+nu e
+g an
+l lo
+in ter
+có mo
+tr i
+ah ora
+us te
+tr aba
+la do
+in o
+po co
+er te
+mu jer
+i m
+qui er
+al gun
+fu e
+o jos
+ent on
+v os
+es per
+mu ch
+o tra
+a z
+a d
+in g
+e za
+a quí
+ci as
+gu a
+mu cho
+deci r
+es ti
+i dad
+al go
+e z
+o cu
+enton ces
+di do
+ent os
+g ri
+da do
+i os
+so l
+dos e
+uste d
+qui en
+a mi
+un to
+f r
+mi r
+mej or
+b as
+so lo
+pre gun
+tu r
+al g
+p la
+to das
+par te
+e mb
+c to
+mun do
+tien e
+tan te
+pa lab
+tr an
+aque lla
+ci os
+aun que
+a y
+cu en
+ten er
+f un
+res pon
+all í
+x i
+h an
+pen s
+con tra
+tu ra
+v al
+di o
+tr es
+t re
+tan to
+ca min
+m ó
+es p
+a da
+í o
+in s
+ha cia
+de j
+est ar
+i ón
+g as
+b er
+v as
+no che
+é r
+añ os
+pa dre
+gu s
+á r
+sin o
+man os
+ci do
+es tu
+a de
+hu bi
+vi r
+b ri
+ra z
+ch i
+pue de
+men os
+hab i
+ho mb
+ne ces
+ma y
+er os
+r ía
+he cho
+es cu
+l ti
+án do
+b us
+cos as
+t ú
+es pa
+re ci
+c tor
+pri m
+di a
+de se
+mien tras
+h or
+fu er
+i da
+pos i
+lan te
+t on
+an o
+est as
+p li
+ch ar
+lu ego
+si ón
+ci n
+ti erra
+m es
+gu ar
+ca do
+en con
+pr en
+may or
+f al
+e r
+o n
+a n
+t o
+d i
+r e
+l a
+i n
+e n
+a l
+t a
+c h
+e l
+r i
+c o
+t i
+t e
+s i
+r a
+u n
+l e
+l i
+ch e
+r o
+c i
+c a
+s e
+q u
+m a
+p o
+s o
+i l
+d o
+e s
+v a
+p er
+l o
+c on
+d el
+p a
+m o
+s a
+p i
+d a
+m i
+g i
+s u
+d e
+v i
+z i
+m e
+g li
+n o
+m en
+v o
+t u
+n on
+v e
+t to
+s t
+on e
+an o
+ch i
+er a
+er e
+f a
+c e
+z a
+un a
+b i
+p re
+s ta
+o r
+a r
+f i
+on o
+t ra
+n a
+n el
+n e
+p ro
+t ro
+al e
+v er
+n i
+c u
+t ti
+men te
+del la
+t er
+zi one
+g u
+p e
+t ta
+an do
+t à
+al i
+u o
+qu el
+co m
+s en
+co me
+b a
+al la
+p ri
+d u
+qu es
+l u
+on i
+g gi
+pa r
+s si
+v en
+in a
+g a
+pi ù
+ci a
+i m
+co r
+m an
+in o
+in i
+t en
+r an
+b b
+g o
+s to
+t re
+a ve
+a v
+s ono
+er i
+a c
+s se
+er o
+h a
+s c
+su l
+f or
+v ano
+po r
+s ti
+su o
+c chi
+t an
+z za
+an che
+p u
+i o
+t te
+vo l
+es s
+s ci
+co l
+r u
+p en
+f u
+al l
+s so
+s te
+se m
+s sa
+d en
+a d
+t ri
+de i
+in e
+ave va
+men to
+z z
+a mo
+g no
+f o
+un o
+su a
+g en
+ri a
+g e
+st ra
+s ì
+c er
+ch é
+b u
+a p
+c en
+d al
+on a
+s pe
+g ni
+b o
+t t
+del le
+ques to
+nel la
+f f
+d ere
+an no
+del l
+un i
+bb e
+an ti
+g ra
+s p
+en e
+gi o
+u to
+qu al
+gli a
+qu ando
+tu tto
+c an
+gli o
+zi oni
+ca m
+h o
+es so
+s s
+mo l
+a t
+lo ro
+per ché
+co sa
+du e
+po i
+ca r
+s co
+ci o
+to r
+c co
+c re
+a m
+g na
+te m
+pri ma
+lu i
+co sì
+qu e
+gu ar
+ess ere
+an i
+con o
+b ra
+al le
+m on
+ri o
+an co
+cu i
+s pi
+vi a
+g ran
+gi or
+a i
+bi le
+u l
+ggi o
+f e
+an te
+ma i
+ta re
+in ter
+in di
+re bbe
+sen za
+so lo
+zi o
+e d
+en te
+tu tti
+sta to
+zi a
+d alla
+tu ra
+mi a
+vi ta
+quel la
+qu a
+ma r
+do ve
+g h
+al lo
+sem pre
+zz o
+si a
+mo r
+do po
+por ta
+d re
+c cia
+er ano
+an ni
+di o
+chi a
+en za
+pro pri
+qu i
+m u
+m b
+an da
+c ca
+o cchi
+ques ta
+f fi
+le i
+par te
+d on
+r on
+mi o
+tan to
+ri s
+o gni
+di s
+r in
+fa r
+men ti
+t el
+anco ra
+f ra
+fa tto
+man i
+sen ti
+p ra
+tem po
+es si
+b bi
+f in
+a re
+la re
+per s
+f on
+b el
+so r
+d er
+pre n
+an za
+di re
+pi e
+o ra
+ver so
+se gu
+al tro
+ta to
+ca to
+a to
+vol ta
+c c
+fa re
+pa re
+ci ò
+li b
+bi li
+n uo
+s er
+quel lo
+co lo
+p po
+ca sa
+tro va
+o re
+f er
+r ono
+d es
+mol to
+al mente
+s ca
+vo le
+t ali
+sul la
+s ce
+men o
+an to
+p un
+s tu
+ca pi
+so l
+gi u
+m ini
+m ano
+z e
+pi a
+par ti
+s al
+la vo
+ver o
+r si
+al tri
+es ti
+s cia
+suo i
+gli e
+so tto
+b ene
+sc ri
+t ale
+de gli
+n u
+al c
+uo mo
+p el
+f re
+po te
+es sa
+s cu
+si gno
+el e
+st ro
+u ti
+di a
+si one
+g re
+f ini
+ar ri
+l un
+c ri
+e si
+pa ssa
+r à
+men tre
+an d
+h anno
+el o
+u sci
+gi a
+gi à
+di e
+m ina
+b e
+ti ca
+gior no
+t in
+es se
+mo do
+c al
+s pa
+propri o
+l en
+o ri
+con tro
+st ru
+di ven
+di sse
+ra to
+no i
+v ere
+pu ò
+di ce
+s an
+es a
+c ci
+se con
+re n
+c cio
+qual che
+tu tta
+g g
+mon do
+for ma
+p li
+m ma
+pen sa
+de va
+tu r
+fo sse
+so pra
+ta mente
+n ess
+qu anto
+ra ga
+un que
+ca re
+st re
+gran de
+pi cco
+guar da
+b en
+nel l
+a ff
+po ssi
+pre sen
+r ò
+pa ro
+tu a
+v in
+an e
+a s
+ste sso
+da v
+ne i
+nel le
+gh i
+pi o
+ta r
+an a
+la to
+si d
+f ine
+f uo
+m er
+z o
+qua si
+ul ti
+i to
+su e
+si e
+f il
+allo ra
+m in
+ven i
+t ano
+el lo
+d e
+r a
+e s
+d o
+e n
+q u
+c o
+a s
+o s
+e r
+a r
+s e
+qu e
+a n
+i n
+i s
+t o
+ã o
+t e
+d a
+m a
+e l
+t a
+o r
+i a
+r e
+e m
+a l
+co m
+p a
+o u
+c a
+u m
+r o
+v a
+t i
+s o
+m en
+n ão
+h a
+co n
+m e
+r i
+pa ra
+p o
+d i
+s a
+v o
+u ma
+c i
+n a
+p or
+n o
+g u
+s u
+h o
+an do
+t ra
+e i
+v i
+e u
+i m
+do s
+el e
+r es
+m o
+en t
+f i
+l a
+e ra
+l e
+de s
+el a
+men te
+l h
+p er
+l i
+ç ão
+m as
+t er
+m u
+es t
+v e
+g o
+l o
+u s
+ma is
+v er
+c ê
+in ha
+vo cê
+f a
+t u
+c u
+p ar
+com o
+p ro
+s i
+m os
+e c
+p re
+d as
+ç a
+es ta
+s er
+u n
+da de
+d is
+f o
+e x
+c h
+i r
+ra n
+t ar
+en te
+g a
+t r
+p e
+t os
+b o
+c ia
+p en
+c ar
+s en
+su a
+se m
+c as
+f or
+to u
+n os
+te m
+r ia
+m es
+se u
+co r
+o n
+a o
+p os
+ra m
+v el
+é m
+t en
+po de
+t es
+esta va
+c e
+b a
+qu ando
+m i
+qu er
+men to
+se gu
+t as
+is so
+mu i
+g ar
+t ro
+d u
+fa z
+õ es
+p es
+an to
+l u
+p i
+i x
+ve z
+s im
+j a
+p r
+m in
+b e
+ra s
+m an
+p res
+est á
+c er
+b re
+p as
+d ia
+m b
+dis se
+n i
+r os
+es se
+v ia
+o lh
+is a
+an te
+ê n
+z a
+qu i
+b i
+t inha
+me u
+s ão
+m inha
+a c
+ri o
+m ar
+a t
+p el
+mui to
+ta l
+to r
+fo i
+h or
+j o
+b em
+g i
+f al
+vo l
+po n
+di z
+l ar
+gu n
+m or
+r u
+par ec
+ç o
+do r
+pes so
+n e
+f er
+b er
+p u
+po is
+in a
+es p
+d ar
+en do
+de n
+so bre
+co s
+p ri
+al i
+mes mo
+ç ões
+g ra
+se us
+me i
+b ra
+vi da
+an tes
+b ri
+at é
+ên cia
+lh e
+ti v
+m ã
+al g
+qu anto
+s ó
+g os
+de r
+t ão
+tu do
+ent ão
+r ou
+es s
+in da
+b al
+in do
+ci o
+n do
+j á
+va m
+re i
+l es
+ei to
+v is
+tem po
+de pois
+c ha
+m el
+ch e
+l ha
+a inda
+faz er
+con tra
+p ou
+per gun
+de ix
+ta mb
+ra r
+al a
+v en
+t in
+pel o
+tamb ém
+fi ca
+pre c
+el es
+tra n
+ha via
+l á
+to dos
+j u
+qu al
+c an
+ta do
+cas a
+es sa
+n as
+g em
+m em
+se i
+na da
+sen ti
+c ri
+ó s
+de u
+ei ro
+. .
+f un
+as sim
+s ou
+ent re
+com e
+i or
+h ar
+f e
+por que
+s or
+f in
+ta mente
+a qui
+cu l
+t ó
+for ma
+s ar
+ou tra
+olh os
+i ma
+m im
+a go
+in s
+co u
+g ran
+v al
+pesso as
+era m
+ei ra
+a que
+com p
+de i
+p ela
+co isa
+m ão
+con h
+ca da
+ago ra
+ia m
+h á
+con s
+su as
+gu ém
+o b
+l an
+es ti
+á s
+la do
+in ter
+ca be
+por ta
+n em
+í vel
+r is
+j e
+n un
+sem pre
+con segu
+h as
+tra bal
+f u
+le v
+l em
+l as
+va i
+tr os
+t ante
+te i
+pr ó
+que m
+tu ra
+on de
+cabe ça
+nun ca
+men tos
+h um
+de le
+ver dade
+t á
+h os
+el i
+ent es
+m er
+alg um
+diz er
+s in
+pen as
+n ós
+en quanto
+ou tro
+l ho
+es te
+mel hor
+est ar
+g an
+b ar
+pri mei
+a u
+i u
+pen sa
+a penas
+p ra
+es tou
+con te
+res pon
+ho mem
+do is
+a do
+c al
+a b
+l os
+ç as
+pou co
+sen hor
+t ando
+esp era
+pa i
+ri os
+no i
+i da
+ba ix
+as e
+is as
+f r
+ho ra
+mu ndo
+pas sa
+fi car
+to do
+se ja
+al mente
+â n
+c lar
+a d
+in c
+f os
+lo n
+g ri
+ou vi
+v em
+g e
+ta va
+á rio
+mo n
+s os
+in ho
+ma l
+t an
+t re
+gran de
+ran do
+b u
+v ou
+ê s
+co isas
+a conte
+lh er
+g en
+ci on
+an os
+i do
+tal vez
+est ão
+li v
+sa b
+su r
+ou tros
+c re
+qual quer
+g ou
+t ri
+l í
+tiv esse
+ra do
+prec isa
+mã e
+su s
+t anto
+de la
+men os
+s al
+en tra
+p é
+ma ior
+noi te
+ti va
+p ala
+so n
+ra ção
+de us
+s as
+un i
+l or
+u l
+in te
+f ei
+an o
+par ti
+pala v
+tr ás
+par te
+b el
+ci dade
+lu gar
+v os
+vez es
+do u
+en contra
+tr u
+e ci
+a r
+e r
+a n
+e n
+i n
+i r
+o r
+d e
+a k
+ı n
+a l
+d i
+d a
+b u
+b ir
+y or
+i l
+e k
+y a
+m a
+l a
+e l
+u n
+k a
+l ar
+i m
+d ı
+e t
+o n
+d u
+o l
+e y
+t ı
+m i
+h a
+b a
+l er
+ü n
+m ı
+i z
+l e
+ı r
+m e
+i s
+n e
+o k
+t a
+s a
+u m
+r a
+g ö
+i k
+s ı
+d en
+e s
+b il
+t i
+l ı
+ü z
+i ç
+ü r
+g i
+u r
+t e
+b en
+d an
+i y
+ı m
+u z
+v e
+c ak
+a y
+c e
+i ş
+ın ı
+i yor
+ba ş
+d ü
+a t
+a m
+g el
+de ğ
+k ar
+i ̇
+m u
+e v
+ö y
+bu n
+v ar
+ya p
+s en
+an a
+s un
+in i
+gö r
+y ı
+k i
+l i
+ar a
+al ı
+on u
+ç ı
+ş ey
+s ın
+k ı
+ka d
+s e
+t an
+a ğ
+değ il
+s in
+ü k
+a z
+ç ok
+s on
+ş ı
+b i
+ü l
+t u
+v er
+iç in
+g e
+k en
+ey e
+ol du
+mı ş
+y e
+k al
+m ek
+l an
+öy le
+yor du
+er i
+y üz
+mi ş
+b e
+m ak
+o la
+in e
+y an
+h er
+c ek
+yor um
+b ak
+ü m
+ö n
+lar ı
+o ğ
+d er
+kad ar
+h al
+ar ı
+s t
+s an
+ın da
+du r
+g ün
+v a
+y ok
+y er
+dı m
+k o
+da ha
+l u
+ın a
+di m
+e m
+bil ir
+ik i
+s iz
+s i
+n a
+di ğ
+s u
+b ü
+ha y
+s or
+dü ş
+ü ç
+un u
+ö r
+d ir
+m ü
+c a
+am an
+f ak
+a da
+e de
+son ra
+h iç
+ak i
+ğ ı
+bu l
+r u
+ma z
+an la
+bu ra
+ge ç
+ma ya
+l en
+k onu
+c i
+c u
+d in
+t ek
+z aman
+el er
+ö z
+dı r
+gi bi
+o t
+ş a
+g er
+ler i
+k im
+k u
+fak at
+y ar
+gö z
+c ı
+yor sun
+b ek
+in de
+r o
+p ek
+bun u
+l ik
+m an
+il er
+e di
+ö l
+s ür
+b in
+s ır
+çı k
+sı l
+al ar
+k es
+y ak
+ç ek
+yı l
+e cek
+ı z
+gi t
+ka p
+a ma
+ı l
+lar ın
+b iz
+tı r
+o y
+an cak
+d oğ
+ç a
+b ana
+ş im
+baş la
+l ü
+ma dı
+ben i
+t ir
+y ük
+lı k
+be ş
+b el
+b er
+m er
+na sıl
+tı k
+k e
+t ür
+a v
+. .
+d aki
+p ar
+t er
+ce ğ
+t en
+z ı
+iy i
+d ok
+ben im
+c ağ
+n er
+y en
+ş u
+me z
+düş ün
+ken di
+şim di
+y ol
+y u
+de v
+is te
+s ek
+ma m
+s öyle
+di k
+t o
+k ur
+oldu ğ
+s ını
+t ar
+bil iyor
+k an
+y al
+m eye
+mu ş
+f a
+ka ç
+bil e
+iy e
+t ü
+e f
+tı m
+ev et
+ç o
+y et
+g en
+bura da
+t im
+bir az
+es i
+k or
+doğ ru
+in in
+kı z
+di ye
+d ör
+et ti
+on un
+is ti
+ğ i
+h e
+s ana
+ü ş
+ar ka
+hay ır
+kar şı
+h ar
+il e
+h ak
+ı yor
+ne den
+s ev
+sı z
+ço cu
+me m
+ç alı
+ol ur
+b ır
+g ir
+is e
+i h
+c an
+k ır
+d ön
+b öyle
+sen i
+! "
+al t
+dör t
+s öy
+o ş
+mu sun
+la ş
+h an
+i p
+ka y
+h em
+bü yük
+a ç
+bır ak
+mi sin
+s öz
+u l
+değ iş
+ün ü
+g ül
+k ö
+kar ı
+ta mam
+ol u
+r ar
+yen i
+la m
+mış tı
+ya ş
+al a
+in iz
+kad ın
+bun un
+m ey
+al tı
+y i
+s o
+in den
+sen in
+ya t
+to p
+s er
+is i
+d ün
+s es
+hiç bir
+y on
+d ın
+t ün
+baş ka
+a s
+he p
+i t
+ir mi
+dev am
+ola cak
+ar tık
+r e
+dur um
+im iz
+üz el
+ler ini
+sa ğ
+p ro
+ger ek
+y irmi
+ş ek
+ba ğ
+me di
+lar a
+a h
+t ur
+y ür
+ma sı
+ka tı
+de di
+g ü
+sor un
+el i
+ün e
+mı z
+yap ı
+m il
+ğ ını
+t ara
+m en
+ha t
+var dı
+m et
+konu ş
+ar ak
+lar ak
+çocu k
+bü tün
+l ey
+d ür
+g üzel
+ay ı
+yap a
+n ı
+ay r
+ö ne
+yordu m
+b an
+i̇ ş
+du m
+un a
+on a
+yor lar
+lar ını
+çı kar
+z an
+se ç
+l iyor
+t ak
+şı k
+tek rar
+a ş
+e ş
+miş ti
+f ar
+k in
+im i
+i f
+e ğ
+gi di
+le ş
+başla dı
+gi de
+ot ur
+d de
+ın dan
+üz er
+ın ın
+n ız
+u y
+ye di
+ka t
+o larak
+la dı
+yal nız
+ba h
+iy et
+m al
+s ak
+a çık
+sın da
+.. .
+in san
+ay nı
+e der
+is tan
+uz un
+sa h
+d o
+g eri
+er ek
+ol an
+ger çek
+f en
+al an
+dı ş
+alı k
+far k
+ü st
+sa de
+r i
+k iş
+l dı
+z or
+et ir
+her kes
+s al
+ö mer
+s el
+un da
+ha f
+bun a
+y dı
+pek i
+ada m
+ha z
+sın a
+kap ı
+gör üş
+sade ce
+al dı
+gel di
+i e
+n ie
+n a
+r z
+s z
+c z
+p o
+s t
+c h
+i ę
+d z
+n i
+a ł
+r a
+j e
+r o
+d o
+s ię
+z a
+g o
+e m
+w i
+c i
+rz e
+k o
+l e
+l i
+w a
+t o
+k a
+m i
+ż e
+t a
+w ie
+b y
+m o
+w y
+rz y
+ł a
+j a
+n o
+ł o
+w o
+p a
+m a
+t e
+t y
+n y
+k i
+d a
+n e
+dz ie
+dz i
+cz y
+c ie
+m y
+p rze
+d y
+o d
+l a
+k ie
+r y
+st a
+j ą
+ó w
+c e
+p rzy
+c o
+k u
+m ie
+sz y
+cz e
+r e
+b a
+s i
+b ie
+m u
+w e
+c y
+ni a
+ś ci
+sz e
+je st
+k t
+s a
+b o
+t u
+ż y
+n ą
+b i
+r u
+a le
+kt ó
+p ra
+ał a
+m nie
+p ie
+ł y
+cz a
+ja k
+ro z
+r ó
+l u
+z na
+g a
+ra z
+ł u
+ta k
+j u
+p i
+ś ć
+s o
+wi a
+m ó
+ch o
+w szy
+p e
+s po
+c a
+g dy
+w ał
+w ię
+d e
+b e
+p ro
+ł em
+j ę
+s k
+z e
+l o
+g i
+r ę
+do b
+d u
+ju ż
+st o
+b ę
+ał em
+sz a
+m e
+po d
+d la
+pa n
+n ę
+z o
+mo że
+ś li
+s ie
+ał o
+t em
+l ko
+ny ch
+po wie
+c ię
+s u
+ty lko
+i n
+b u
+na j
+ch a
+te go
+p u
+s ki
+ne go
+wszy st
+sz cze
+je d
+je j
+t wo
+ą d
+ś my
+cz ę
+wa ć
+je go
+ż a
+i m
+s y
+pra w
+ty m
+któ ry
+ał y
+t rze
+nie j
+s e
+ny m
+i ch
+o b
+. .
+g ło
+ją c
+mó wi
+s ka
+o n
+ne j
+s łu
+w ła
+bę dzie
+d ę
+p ó
+be z
+ni c
+p ła
+ś cie
+mi a
+s ą
+t rzy
+kie m
+by ł
+mo g
+ro bi
+ta m
+c u
+te n
+m ię
+z y
+pe w
+ci a
+my ś
+prze d
+s ko
+n u
+któ re
+a l
+l ę
+w sze
+ą c
+by ło
+so bie
+p y
+ci ą
+ba r
+je szcze
+h a
+t ę
+b ra
+cza s
+sz ę
+g ł
+k ę
+ma r
+cz u
+prze z
+f i
+s ło
+w z
+k to
+k ów
+cz o
+li śmy
+st ra
+wię c
+r ą
+ma m
+w ó
+rz a
+g ro
+no ści
+f a
+we t
+ną ł
+ś mie
+na wet
+mu si
+s wo
+te j
+w ą
+w u
+wi ą
+ni u
+cz ą
+b li
+dz o
+s kie
+n em
+je śli
+cze go
+ch y
+d ł
+ty ch
+by m
+ż o
+e ś
+si ą
+kie dy
+na s
+w ró
+dz e
+d ro
+t ra
+r ów
+pa ni
+z ie
+ku l
+na d
+ch wi
+ni m
+t ro
+by ć
+cho dzi
+ni o
+dob rze
+te raz
+wo kul
+co ś
+k ł
+pie r
+h e
+g dzie
+dz y
+p ię
+d ź
+k ą
+g ó
+z da
+ch ce
+st ę
+o r
+ś wia
+wszyst ko
+st ro
+pe ł
+wie m
+wie l
+ka ż
+ki m
+rz u
+s ły
+jed na
+z u
+myś l
+mó j
+g u
+wa r
+jest em
+ó ż
+mie j
+mo ż
+k ła
+re sz
+d łu
+st wo
+n ię
+ma sz
+że by
+nie m
+ja kie
+st y
+ni ą
+we j
+o j
+g ra
+s ła
+no ść
+z ło
+sz czę
+.. .
+r i
+le j
+we go
+c ał
+dzi ał
+ki ch
+dz a
+dz ię
+o czy
+zo sta
+cz ło
+na m
+ki l
+o na
+sz u
+w ę
+pa r
+mi ał
+st rze
+ce j
+e j
+zna j
+da ć
+miej s
+k ró
+k ry
+bar dzo
+si a
+z i
+ś nie
+l ą
+g ie
+cie bie
+d ni
+st u
+po trze
+wokul ski
+u wa
+u mie
+jedna k
+k ra
+wró ci
+czło wie
+czy ć
+by ła
+że li
+m ę
+c ę
+z robi
+mog ę
+pro wa
+r em
+nie ch
+cz nie
+k ro
+t ą
+ch ci
+b ro
+dzie ć
+sz ą
+pa d
+t rz
+t ru
+je m
+a ni
+t ów
+a r
+d ru
+ta j
+rze kł
+sa m
+st e
+nie go
+ta kie
+w ała
+to wa
+ka pła
+wi dzi
+po dob
+dz ę
+t ał
+stę p
+b ą
+po ko
+w em
+g ę
+a by
+g e
+al bo
+s pra
+z no
+de n
+s mo
+je sz
+k się
+jest eś
+po z
+ni gdy
+k sią
+c óż
+w s
+po w
+t ka
+ś wie
+sz ka
+sa mo
+s ł
+rz ę
+na le
+chce sz
+ni k
+p ę
+chy ba
+cią g
+ją cy
+wo j
+na sze
+mnie j
+wię cej
+z wy
+o sta
+f e
+wa ż
+h o
+se r
+śmie r
+wie r
+dz ą
+za ś
+gdy by
+ja ki
+wo l
+wi n
+d ą
+ści a
+roz ma
+wa l
+pa nie
+sta r
+ka z
+je żeli
+d em
+w ra
+ko ń
+sie bie
+zno wu
+p ró
+cz em
+st wa
+i sto
+pó ł
+d ał
+ko bie
+ała m
+wy ch
+ce sa
+ni ch
+za wsze
+dzi ć
+te ż
+le pie
+pro szę
+k re
+t wa
+o t
+ł ą
+ch u
+c ą
+p rz
+ł e
+sze dł
+od powie
+my śli
+ś wią
+e n
+e r
+d e
+a n
+e t
+i j
+i n
+e l
+a a
+s t
+o r
+g e
+i s
+a t
+i e
+c h
+o n
+e en
+h et
+i t
+v er
+aa r
+a l
+o or
+g en
+v an
+o p
+d en
+h e
+o m
+t e
+w e
+i k
+r e
+z e
+ij n
+d at
+b e
+d er
+in g
+o e
+ij k
+a an
+ch t
+v oor
+l e
+i et
+r o
+m o
+k en
+z ijn
+m en
+i g
+j e
+n iet
+a r
+o o
+i d
+u n
+i l
+s ch
+mo et
+st e
+u r
+o l
+he b
+u it
+g el
+w ij
+a s
+m e
+t en
+w or
+o u
+v en
+l en
+aa t
+d it
+m et
+r a
+b en
+s p
+o ver
+d ie
+n o
+w er
+l ijk
+f t
+s l
+an d
+v e
+t er
+i er
+i en
+t o
+d aar
+g r
+b el
+de ze
+d u
+a g
+k an
+wor den
+in gen
+moet en
+n en
+on der
+heb ben
+r u
+oo k
+s en
+c t
+k t
+no g
+aa l
+w as
+u l
+e er
+b ij
+m ijn
+p ro
+v ol
+d o
+k om
+at ie
+e ft
+k el
+al s
+r ij
+he id
+a f
+st el
+m aar
+a p
+we e
+a d
+he eft
+w aar
+i cht
+d an
+er en
+n e
+w el
+w at
+w il
+a cht
+aa g
+ge b
+c on
+z o
+k e
+b et
+h ij
+d ig
+k un
+u w
+d t
+d oor
+t ij
+a m
+an g
+on d
+er s
+is ch
+ge en
+i ge
+ge v
+ve el
+n u
+m a
+on s
+o f
+b l
+n aar
+g ro
+p l
+an der
+at en
+kun nen
+e cht
+h ier
+g oe
+an t
+u s
+t wee
+on t
+de lijk
+el e
+u ur
+al le
+t oe
+me er
+i st
+n a
+n ie
+on ze
+l o
+i m
+p en
+h ad
+tij d
+h oe
+to t
+z ou
+a k
+aa k
+a men
+d r
+w oor
+s e
+wor dt
+o t
+gel ijk
+g aan
+i c
+g er
+k er
+el d
+e m
+h ou
+de l
+z en
+z el
+te gen
+b o
+kom en
+c om
+i gen
+e it
+wer k
+goe d
+z al
+z ij
+sl ag
+e s
+z ien
+a st
+echt er
+it ie
+t ie
+el ijk
+m is
+isch e
+bel an
+h aar
+i ch
+b er
+h an
+v r
+al e
+c i
+gr ijk
+in d
+do en
+l and
+belan grijk
+p un
+op en
+ct ie
+zel f
+m ij
+it eit
+ste m
+me e
+ar en
+al l
+b r
+re cht
+d ien
+h u
+g aat
+pro b
+m oe
+p er
+a u
+ul len
+z ich
+daar om
+or m
+k l
+v o
+en t
+st aat
+z it
+du i
+n at
+du s
+d s
+ver slag
+kel ijk
+prob le
+w et
+ge m
+c r
+i on
+p r
+sch ap
+g d
+h un
+z a
+er d
+z et
+st aan
+st r
+m aal
+in der
+e id
+st en
+p ar
+k ken
+ge d
+z ullen
+re s
+men sen
+j aar
+re gel
+ie der
+vol gen
+ge ven
+e ven
+l u
+bl ij
+i ë
+k o
+u we
+m an
+ma ken
+l ie
+g a
+oe k
+nie uwe
+b aar
+h o
+h er
+in ter
+ander e
+ru ik
+s u
+a gen
+or t
+m er
+ou w
+st er
+wil len
+aa kt
+h oo
+an den
+f f
+l ig
+t re
+s amen
+ze er
+dui delijk
+ant woor
+he el
+men t
+pun t
+hou den
+we g
+vr aag
+gel e
+een s
+be sch
+om en
+er g
+do el
+d ag
+sp e
+ur en
+ing s
+or en
+l ang
+de len
+m ar
+ste un
+in nen
+p ol
+o on
+i de
+s n
+s ie
+r icht
+z onder
+no dig
+all een
+m id
+ra gen
+iet s
+ver sch
+geb ruik
+st u
+ro uw
+stel len
+be g
+men ten
+v in
+eer ste
+l aat
+gro ot
+oo d
+to ch
+l aten
+aar d
+s le
+de el
+st and
+pl aat
+re e
+bet re
+d i
+l id
+uit en
+ra cht
+bel eid
+g et
+ar t
+st ie
+st aten
+g gen
+re ken
+e in
+al en
+m ing
+mo gelijk
+gro te
+al tijd
+z or
+en kel
+w ik
+pol itie
+e igen
+el k
+han del
+g t
+k we
+m aat
+el en
+i p
+v rij
+s om
+je s
+aa m
+hu is
+v al
+we er
+lid staten
+k ing
+k le
+be d
+gev al
+stel l
+a i
+wik kel
+kwe stie
+t al
+ste e
+a b
+h el
+kom st
+p as
+s s
+it u
+i den
+eer d
+m in
+c e
+p o
+twee de
+proble em
+w aren
+us sen
+sn el
+t ig
+ge w
+j u
+ul t
+ne men
+com mis
+versch il
+k on
+z oek
+k rij
+gr aag
+den k
+l anden
+re den
+be sl
+oe g
+bet er
+he den
+m ag
+p e
+bo ven
+a c
+con t
+f d
+h ele
+k r
+v ier
+w in
+ge z
+k w
+m il
+v or
+he m
+ra m
+aa s
+ont wikkel
+dr ie
+v aak
+plaat s
+l a
+g ang
+ij f
+f in
+nat uur
+t ussen
+u g
+in e
+d a
+b at
+kom t
+w acht
+aa d
+u t
+é n
+acht er
+geb ie
+ver k
+lig t
+c es
+nie uw
+van d
+s t
+n í
+j e
+p o
+c h
+r o
+n a
+s e
+t o
+n e
+l e
+k o
+l a
+d o
+r a
+n o
+t e
+h o
+n ě
+v a
+l i
+l o
+ř e
+c e
+d e
+v e
+b y
+n i
+s k
+t a
+n á
+z a
+p ro
+v o
+v ě
+m e
+v á
+s o
+k a
+r á
+v y
+z e
+m i
+p a
+t i
+st a
+m ě
+n é
+ř i
+ř í
+m o
+ž e
+m a
+j í
+v ý
+j i
+d ě
+r e
+d a
+k u
+j a
+c i
+r u
+č e
+o b
+t ě
+m u
+k y
+d i
+š e
+k é
+š í
+t u
+v i
+p ře
+v í
+s i
+n ý
+o d
+so u
+v é
+n y
+r i
+d y
+b u
+b o
+t y
+l á
+l u
+n u
+ž i
+m á
+st i
+c í
+z á
+p ra
+sk é
+m í
+c o
+d u
+d á
+by l
+st o
+s a
+t í
+je d
+p ří
+p ři
+t é
+s í
+č i
+v ní
+č a
+d í
+z i
+st u
+p e
+b a
+d ní
+ro z
+va l
+l í
+s po
+k á
+b e
+p i
+no u
+ta k
+st e
+r y
+l é
+vě t
+se m
+p ě
+ko n
+ne j
+l y
+ko u
+ý ch
+b ě
+p r
+f i
+p rá
+a le
+ja ko
+po d
+ž í
+z í
+j sou
+j sem
+ch o
+l ní
+c ké
+t á
+m y
+a k
+h u
+va t
+pře d
+h la
+k e
+st á
+č í
+š i
+s le
+k la
+š tě
+lo u
+m ů
+z na
+ch á
+o r
+p ů
+h a
+b i
+ta ké
+d ů
+no st
+t ře
+te r
+p u
+i n
+v r
+ve l
+sk u
+v še
+t ní
+do b
+by la
+č ní
+ja k
+v u
+je ho
+b ý
+vá ní
+ný ch
+po u
+te n
+t ři
+v z
+st ře
+d va
+h le
+č á
+no sti
+c k
+v š
+vo u
+s u
+h e
+h ra
+je n
+s y
+da l
+po z
+s lo
+te l
+d ru
+de n
+vš ak
+g i
+k dy
+by lo
+bu de
+st ra
+j ší
+m é
+me n
+vý ch
+ní m
+s m
+ko li
+r ů
+t ra
+mů že
+ne ní
+ho d
+b í
+do u
+sk a
+t ý
+st ě
+u je
+s á
+pě t
+ne s
+k rá
+to m
+st ví
+v ně
+se d
+s vé
+p í
+z o
+mu sí
+u ž
+tí m
+jí cí
+jed no
+t r
+ča s
+e v
+č ty
+sk ý
+ni c
+ev ro
+to ho
+h y
+k ter
+r ní
+st í
+s vě
+pa k
+vše ch
+k ů
+n g
+á d
+chá zí
+a ni
+a r
+jed na
+bý t
+t ro
+k ra
+pr vní
+m no
+ské ho
+p á
+p la
+le m
+ne bo
+ke m
+st ro
+s la
+né ho
+z de
+dal ší
+ř a
+čty ři
+h rá
+dru h
+l ně
+v la
+sk ých
+š ko
+pů so
+pro to
+v ů
+sk á
+ve n
+še st
+d ně
+je ště
+me zi
+te k
+s ko
+ch a
+ně koli
+be z
+g ra
+ji ž
+č ně
+j á
+s lu
+z ná
+ve r
+sed m
+k ro
+ta m
+a no
+v lá
+o sm
+byl y
+vá m
+ck ý
+te ch
+dě ji
+vel mi
+le ži
+va la
+l ý
+t vo
+spo le
+ch u
+stu p
+mo ž
+evro p
+g e
+sta l
+j de
+ch y
+ro di
+je jí
+po li
+de vět
+s me
+a ž
+té to
+re m
+d é
+f or
+u ni
+f o
+ten to
+a u
+ka ž
+nu la
+na d
+by ch
+mo c
+sto u
+e x
+le n
+k do
+z d
+pra co
+to mu
+ný m
+ži vo
+ze m
+f e
+f u
+ná sle
+j o
+sk y
+ji ch
+h á
+mě l
+dě la
+j sme
+p re
+ni ce
+ste j
+ne m
+st ní
+he m
+ná ro
+z u
+b li
+ni t
+pa r
+a l
+poz ději
+ta ko
+n ce
+če r
+ší m
+ně co
+vá l
+ře j
+krá t
+á lní
+u r
+. .
+a si
+kter é
+sta v
+ma jí
+my s
+do bě
+s ně
+ce n
+z y
+z ku
+t ů
+ch od
+s pě
+je jich
+sou čas
+d r
+va li
+ri e
+k te
+pr ů
+ze ní
+pa t
+a n
+po tře
+de m
+d nes
+ze mí
+sa mo
+zna m
+b ra
+má m
+te dy
+g o
+hla vní
+pou ží
+b ní
+ve de
+le p
+je k
+pra v
+poli ti
+d ne
+je m
+le t
+če ní
+pro b
+ne ž
+dě l
+fi l
+č o
+cí ch
+st é
+d lou
+h i
+a by
+to u
+několi k
+d la
+vy u
+vi t
+ho u
+ck ých
+no vé
+či n
+st y
+dě lá
+k ý
+ob la
+pod le
+ra n
+dů leži
+ta to
+po ku
+ko ne
+d ý
+d vě
+ž ád
+nou t
+t ku
+t vr
+cké ho
+ro v
+r é
+te le
+p sa
+s vět
+ti vní
+do sta
+te m
+še l
+druh é
+s kou
+ž o
+jed ná
+vý znam
+prob lé
+pu bli
+vá n
+od po
+pod po
+d le
+ja ké
+še ní
+ví m
+bě hem
+na chází
+s lou
+pou ze
+o tá
+p lo
+to vé
+vět ši
+ko mi
+va jí
+ty to
+zá pa
+z mě
+mo h
+ví ce
+spole č
+au to
+pro ti
+st ru
+dě t
+chá ze
+že l
+с т
+е н
+н о
+н а
+п р
+т о
+п о
+р а
+г о
+к о
+н е
+в о
+в а
+е т
+е р
+н и
+е л
+и т
+н ы
+з а
+р о
+ен и
+к а
+л и
+е м
+д а
+о б
+л а
+д о
+с я
+т ь
+о т
+л о
+л ь
+е д
+с о
+м и
+р е
+м о
+ц и
+пр о
+т а
+э то
+к и
+р у
+пр и
+т и
+с е
+ст а
+в ы
+м ы
+в и
+б ы
+м а
+е с
+л я
+ст и
+л е
+ч то
+м е
+р и
+ч а
+о д
+е й
+ел ь
+ени я
+г а
+н у
+с и
+п а
+ра з
+б о
+ст о
+с у
+с а
+д у
+е го
+е ст
+и н
+ит ь
+и з
+ж е
+м у
+п ер
+по д
+ени е
+с ь
+к у
+пр ед
+но го
+ны х
+в ер
+т е
+но й
+ци и
+д е
+р ы
+д ел
+л ю
+в е
+о н
+м ен
+г и
+н я
+б у
+пр а
+в се
+ет ся
+ст ь
+ж а
+до л
+ж и
+б е
+ко н
+с л
+ш и
+д и
+ст в
+с ко
+ны е
+ч и
+ю т
+д ер
+ст ра
+т ы
+х од
+щ и
+з о
+з на
+но сти
+ч ес
+в ля
+ва ть
+о р
+по л
+в ет
+та к
+ш а
+т у
+с во
+пр е
+о на
+ит ель
+ны й
+с ло
+ка к
+в л
+но сть
+х о
+мо ж
+п е
+д ля
+ни я
+но е
+ра с
+дол ж
+да р
+т ель
+с ка
+п у
+ст во
+ко то
+ра б
+е е
+ро д
+э ти
+с об
+о ру
+ж ен
+ны м
+ит и
+ни е
+ко м
+д ет
+ст у
+г у
+п и
+ме ж
+ени ю
+т ер
+раб от
+во з
+ци я
+ко й
+щ ест
+г ра
+з и
+р я
+меж ду
+ст ва
+в с
+ел о
+ш е
+м ер
+б а
+з ы
+л у
+а ль
+д ей
+г ла
+на род
+к ти
+пред ста
+л ся
+я вля
+с ки
+но в
+ед ин
+ро в
+и с
+ни ма
+р ем
+ход и
+так же
+д ру
+а ть
+сл ед
+го во
+на я
+ю щи
+ен ь
+кото ры
+х от
+в у
+и х
+ем у
+ч ит
+ва ж
+ор га
+чес ки
+щ е
+к е
+х а
+по с
+то м
+бо ль
+м не
+па с
+об ъ
+пра в
+кон ф
+сл у
+под дер
+ст ви
+на ш
+ль ко
+сто я
+ну ю
+л ем
+ен ных
+к ра
+д ы
+между народ
+г да
+не об
+го су
+ств у
+ени и
+госу дар
+к то
+и м
+ч ест
+р ет
+во про
+л ен
+ел и
+ро ва
+ци й
+на м
+это й
+ж ения
+необ ходи
+мен я
+бы ло
+си ли
+ф и
+в я
+ш ь
+это го
+о ни
+орга ни
+бе зо
+пр об
+и ме
+ре ш
+б и
+безо пас
+ют ся
+о ста
+ен но
+го д
+ел а
+предста в
+ть ся
+сло во
+органи за
+долж ны
+это м
+б ла
+ч е
+ч у
+бла го
+это му
+в рем
+с пе
+но м
+ени й
+с по
+на с
+не т
+з у
+в ед
+е ще
+ска за
+се й
+ер ен
+да н
+са м
+ел я
+ра н
+зы ва
+явля ется
+бу дет
+кти в
+т ре
+дел е
+м от
+конф ерен
+ла сь
+ча с
+сто ро
+ко го
+е з
+не й
+о с
+ли сь
+раз ору
+пер е
+с си
+ны ми
+про ц
+го ло
+ч ело
+бо ле
+чело ве
+с ер
+п л
+ч ет
+стра н
+п я
+бы л
+к ла
+то в
+ж д
+дел а
+е ра
+у же
+со вет
+г ен
+безопас ности
+ц а
+се да
+по з
+от вет
+проб лем
+на ко
+т ем
+до ста
+п ы
+щ а
+во й
+су щест
+необходи мо
+бы ть
+мож ет
+д ем
+что бы
+е к
+ч ер
+у сили
+ре с
+ру д
+един енных
+д об
+до сти
+ств ен
+я дер
+год ня
+ка за
+се годня
+сей час
+то лько
+во д
+ес ь
+м ного
+бу ду
+е в
+ест ь
+т ри
+об щест
+. .
+я вл
+вы сту
+р ед
+с чит
+с ит
+деле га
+ло ж
+это т
+ф ор
+к лю
+воз мож
+ва ния
+б ли
+и ли
+в з
+на ций
+ско го
+при ня
+п ла
+о ч
+ить ся
+ст е
+на ши
+которы е
+а р
+име ет
+с от
+зна ч
+пер ь
+след у
+ен ы
+та ки
+объ единенных
+ст ро
+те перь
+б ле
+благо дар
+раз в
+а н
+жи ва
+оч ень
+я т
+бе з
+об ес
+г ро
+ло сь
+с ы
+организа ции
+ч лен
+то го
+она ль
+ж да
+все х
+с вя
+боле е
+со в
+ко гда
+во т
+к ре
+к ры
+по этому
+во ль
+о й
+ген ера
+ч ем
+л ы
+пол ити
+в ен
+конферен ции
+проц ес
+б я
+ит е
+от но
+разв ити
+а ф
+ю щ
+в но
+ми р
+ни и
+ка я
+а с
+итель но
+в то
+ени ем
+генера ль
+пр от
+вс ем
+сам бле
+ас самбле
+о м
+з д
+с мот
+ре ги
+ч его
+од нако
+усили я
+дей стви
+ч но
+у ча
+об раз
+во с
+э та
+пер его
+гово р
+ва м
+мо ло
+врем я
+д ь
+хот ел
+г ру
+за явл
+пре доста
+по ль
+не е
+ре зо
+перего во
+резо лю
+к рет
+поддер ж
+обес пе
+не го
+представ ит
+на де
+к ри
+ч ь
+про ек
+л ет
+дру ги
+ا ل
+َ ا
+و َ
+ّ َ
+ِ ي
+أ َ
+ل َ
+ن َ
+ال ْ
+ه ُ
+ُ و
+م ا
+ن ْ
+م ن
+ع َ
+ن ا
+ل ا
+م َ
+ت َ
+ف َ
+أ ن
+ل ي
+م ِ
+ا ن
+ف ي
+ر َ
+ي َ
+ه ِ
+م ْ
+ق َ
+ب ِ
+ل ى
+ي ن
+إ ِ
+ل ِ
+و ا
+ك َ
+ه ا
+ً ا
+م ُ
+و ن
+ال م
+ب َ
+ي ا
+ذ ا
+س ا
+ال ل
+م ي
+ي ْ
+ر ا
+ر ي
+ل ك
+م َا
+ن َّ
+ل م
+إ ن
+س ت
+و م
+ّ َا
+ل َا
+ه م
+ّ ِ
+ك ُ
+ك ان
+س َ
+ب ا
+د ي
+ح َ
+ع ْ
+ب ي
+ال أ
+و ل
+ف ِي
+ر ِ
+د ا
+مِ نْ
+ُو نَ
+و ْ
+ه َا
+ّ ُ
+ال س
+ال َ
+ن ي
+ل ْ
+ت ُ
+ه ل
+ر ة
+د َ
+س ْ
+ت ِ
+ن َا
+ر ْ
+الل َّ
+سا مي
+ك ن
+ك ل
+ه َ
+عَ لَ
+ع لى
+م ع
+إ لى
+ق د
+ال ر
+ُو ا
+ي ر
+ع ن
+ي ُ
+ن ِ
+ب ْ
+ال ح
+هُ مْ
+ق ا
+ذ ه
+ال ت
+ِي نَ
+ج َ
+ه ذا
+ع د
+ال ع
+د ْ
+قَ الَ
+ر ُ
+ي م
+ي ة
+ن ُ
+خ َ
+ر ب
+ال ك
+و َا
+أ نا
+ة ِ
+ال ن
+ح د
+ع ِ
+ت ا
+ه و
+ف ا
+ع ا
+ال ش
+ل ُ
+ي ت
+ذ َا
+ي ع
+ال ذ
+ح ْ
+ال ص
+إِ نَّ
+ج ا
+ع لي
+ك َا
+ب ُ
+ت ع
+و ق
+م ل
+ل َّ
+ي د
+أ خ
+ر ف
+ت ي
+ال ِ
+ّ ا
+ذ لك
+أَ نْ
+س ِ
+ت وم
+م ر
+مَ نْ
+ب ل
+ال ق
+الل ه
+ِي َ
+ك م
+ذ َ
+ع ل
+ح ب
+س ي
+ع ُ
+ال ج
+ال د
+ش َ
+ت ك
+ف ْ
+ص َ
+ل ل
+د ِ
+ب ر
+ف ِ
+ت ه
+أ ع
+ت ْ
+ق ْ
+الْ أَ
+ئ ِ
+عَ نْ
+و ر
+ح ا
+ال َّ
+م ت
+ف ر
+د ُ
+ه نا
+وَ أَ
+ت ب
+ة ُ
+أ ي
+س ب
+ري د
+و ج
+كُ مْ
+ح ِ
+ك ْ
+د ر
+َا ء
+ه ذه
+ال ط
+الْ مُ
+د ة
+ق ل
+غ َ
+ي وم
+الَّ ذ
+ك ر
+ت ر
+ك ِ
+ك ي
+عَلَ ى
+رَ ب
+ع ة
+ق ُ
+ج ْ
+ف ض
+ل ة
+ه ْ
+ر َا
+وَ لَ
+الْ مَ
+أَ نَّ
+ي َا
+أ ُ
+ش ي
+اللَّ هُ
+لَ ى
+ق ِ
+أ ت
+عَلَ يْ
+اللَّ هِ
+ال ب
+ض َ
+ة ً
+ق ي
+ا ر
+ب د
+خ ْ
+سْ تَ
+ط َ
+قَ دْ
+ذه ب
+أ م
+ما ذا
+وَ إِ
+ة ٌ
+و نَ
+لي لى
+و لا
+ح ُ
+ه ي
+ص ل
+ال خ
+و د
+لي س
+ل دي
+ق ال
+كَا نَ
+م َّ
+ح ي
+ت م
+ل ن
+وَ لَا
+ب ع
+يم كن
+س ُ
+ة َ
+ح ت
+ر ًا
+ك ا
+ش ا
+هِ مْ
+لَ هُ
+ز َ
+دا ً
+م س
+ك ث
+الْ عَ
+ج ِ
+ص ْ
+ف َا
+ل ه
+و ي
+ع َا
+هُ وَ
+ب ِي
+ب َا
+أ س
+ث َ
+ل ِي
+ر ض
+الر َّ
+لِ كَ
+ت َّ
+ف ُ
+ق ة
+ف عل
+مِ ن
+ال آ
+ث ُ
+س م
+م َّا
+بِ هِ
+ت ق
+خ ر
+ل قد
+خ ل
+ش ر
+أن ت
+ل َّا
+س ن
+الس َّ
+الذ ي
+س َا
+و ما
+ز ل
+و ب
+أ ْ
+إ ذا
+ر ِي
+ح ة
+ن ِي
+الْ حَ
+وَ قَالَ
+ب ه
+ة ٍ
+س أ
+ر ٌ
+ب ال
+م ة
+ش ْ
+و ت
+عن د
+ف س
+بَ عْ
+ه ر
+ق ط
+أ ح
+إن ه
+و ع
+ف ت
+غ ا
+هنا ك
+ب ت
+مِ نَ
+س ر
+ذَ لِكَ
+ر س
+حد ث
+غ ْ
+ّ ِي
+ال إ
+وَ يَ
+ج ل
+ا ست
+ق ِي
+ع ب
+و س
+ي ش
+الَّذ ِينَ
+تا ب
+د ِي
+ج ب
+ك ون
+ب ن
+ال ث
+لَ يْ
+ب عد
+وَ الْ
+فَ أَ
+ع م
+هُ م
+ت ن
+ذ ْ
+أ ص
+أ ين
+رَب ِّ
+الذ ين
+إِ ن
+ب ين
+ج ُ
+عَلَيْ هِ
+ح َا
+ل و
+ست ط
+ظ ر
+لَ مْ
+ء ِ
+كُ ل
+ط ل
+ت َا
+ض ُ
+كن ت
+ل ًا
+م ٌ
+ق بل
+ـ ـ
+ذ ِ
+قَ وْ
+ص ِ
+م ًا
+كان ت
+ص ا
+ي ق
+ال ف
+ال نا
+م ٍ
+إِ نْ
+ال نَّ
+ج د
+وَ مَا
+ت ت
+ب ح
+م كان
+كي ف
+ّ ة
+ال ا
+ج َا
+أ و
+سا عد
+ض ِ
+إ لا
+را ً
+ق َا
+ر أ
+ع ت
+أ حد
+ه د
+ض ا
+ط ر
+أ ق
+ما ء
+د َّ
+ال با
+م ُو
+أَ وْ
+ط ا
+ق ُو
+خ ِ
+ت ل
+ستط يع
+د َا
+الن َّا
+إ لَى
+وَ تَ
+هَ ذَا
+ب ة
+علي ك
+ج ر
+ال من
+ز ا
+ر ٍ
+د ع
+ّ ًا
+س ة
+ثُ مَّ
+شي ء
+ال غ
+ت ح
+ر ُونَ
+ال يوم
+م ِي
+ن ُوا
+أ ر
+تُ مْ
+ع ر
+ي ف
+أ ب
+د ًا
+ص َا
+الت َّ
+أ ريد
+ال ز
+يَ وْ
+إ لي
+ج ي
+يَ عْ
+فض ل
+ال إن
+أن ه
+n g
+i 4
+a n
+s h
+z h
+i 2
+ng 1
+u 4
+i 1
+ng 2
+d e
+j i
+a o
+x i
+u 3
+de 5
+e 4
+i 3
+ng 4
+an 4
+e n
+u o
+sh i4
+an 2
+u 2
+c h
+u 1
+ng 3
+a 1
+an 1
+e 2
+a 4
+e i4
+o ng1
+a i4
+ao 4
+h u
+a ng1
+l i
+y o
+an 3
+w ei4
+uo 2
+n 1
+en 2
+ao 3
+e 1
+y u
+q i
+e ng2
+zh o
+a ng3
+a ng4
+a ng2
+uo 4
+m i
+g e4
+y i1
+g uo2
+e r
+b i
+a 3
+h e2
+e 3
+y i2
+d i4
+zh ong1
+b u4
+g u
+a i2
+n 2
+z ai4
+sh i2
+e ng1
+r en2
+o ng2
+xi an4
+y i
+x u
+n 4
+l i4
+en 4
+y u2
+e i2
+yi2 ge4
+o u4
+e i3
+d i
+u i4
+a 2
+yo u3
+ao 1
+d a4
+ch eng2
+en 1
+e ng4
+y i4
+s i1
+zh i4
+ji a1
+yu an2
+n i
+t a1
+de5 yi2ge4
+k e1
+sh u3
+x i1
+j i2
+ao 2
+t i
+o u3
+o ng4
+xi a4
+a i1
+g ong1
+zh i1
+en 3
+w ei2
+j u
+xu e2
+q u1
+zho u1
+er 3
+mi ng2
+zho ng3
+l i3
+w u4
+y i3
+uo 1
+e 5
+j i4
+xi ng2
+ji an4
+hu a4
+y u3
+uo 3
+j i1
+a i3
+z uo4
+h ou4
+hu i4
+e i1
+ni an2
+q i2
+p i
+d ao4
+sh eng1
+de 2
+d ai4
+u an2
+zh e4
+zh eng4
+b en3
+sh ang4
+zh u3
+b ei4
+y e4
+ch u1
+zh an4
+l e5
+l ai2
+sh i3
+n an2
+r en4
+yo u2
+k e4
+b a1
+f u4
+d ui4
+y a4
+m ei3
+z i4
+xi n1
+ji ng1
+zh u
+n 3
+yo ng4
+m u4
+ji ao4
+y e3
+ji n4
+bi an4
+l u4
+q i1
+sh e4
+xi ang1
+o ng3
+sh u4
+d ong4
+s uo3
+gu an1
+s an1
+b o
+t e4
+d uo1
+f u2
+mi n2
+l a1
+zh i2
+zh en4
+o u1
+w u3
+m a3
+i 5
+z i5
+j u4
+er 4
+y ao4
+xia4 de5yi2ge4
+s i4
+t u2
+sh an1
+z ui4
+ch u
+yi n1
+er 2
+t ong2
+d ong1
+y u4
+y an2
+qi an2
+shu3 xia4de5yi2ge4
+ju n1
+k e3
+w en2
+f a3
+l uo2
+zh u4
+x i4
+k ou3
+b ei3
+ji an1
+f a1
+di an4
+ji ang1
+wei4 yu2
+xi ang4
+zh i3
+e ng3
+f ang1
+l an2
+sh u
+r i4
+li an2
+sh ou3
+m o
+qi u2
+ji n1
+h uo4
+shu3xia4de5yi2ge4 zhong3
+f en1
+n ei4
+g ai1
+mei3 guo2
+u n2
+g e2
+b ao3
+qi ng1
+g ao1
+t ai2
+d u
+xi ao3
+ji e2
+ti an1
+ch ang2
+q uan2
+li e4
+h ai3
+f ei1
+t i3
+ju e2
+o u2
+c i3
+z u2
+n i2
+bi ao3
+zhong1 guo2
+d u4
+yu e4
+xi ng4
+sh eng4
+ch e1
+d an1
+ji e1
+li n2
+pi ng2
+f u3
+g u3
+ji e4
+w o
+v 3
+sh eng3
+n a4
+yu an4
+zh ang3
+gu an3
+d ao3
+z u3
+di ng4
+di an3
+c eng2
+ren2 kou3
+t ai4
+t ong1
+g uo4
+n eng2
+ch ang3
+hu a2
+li u2
+yi ng1
+xi ao4
+c i4
+bian4 hua4
+li ang3
+g ong4
+zho ng4
+de5 yi1
+s e4
+k ai1
+w ang2
+ji u4
+sh i1
+sh ou4
+m ei2
+k u
+s u
+f eng1
+z e2
+tu2 shi4
+t i2
+q i4
+ji u3
+sh en1
+zh e3
+ren2kou3 bian4hua4
+ren2kou3bian4hua4 tu2shi4
+di4 qu1
+y ang2
+m en
+men 5
+l ong2
+bi ng4
+ch an3
+zh u1
+w ei3
+w ai4
+xi ng1
+bo 1
+b i3
+t ang2
+hu a1
+bo 2
+shu i3
+sh u1
+d ou1
+s ai4
+ch ao2
+b i4
+li ng2
+l ei4
+da4 xue2
+f en4
+shu3 de5
+m u3
+ji ao1
+d ang1
+ch eng1
+t ong3
+n v3
+q i3
+y an3
+mi an4
+l uo4
+ji ng4
+g e1
+r u4
+d an4
+ri4 ben3
+p u3
+yu n4
+hu ang2
+wo 3
+l v
+h ai2
+shi4 yi1
+xi e1
+yi ng3
+w u2
+sh en2
+w ang3
+gu ang3
+li u4
+s u4
+shi4 zhen4
+c an1
+c ao3
+xi a2
+k a3
+d a2
+h u4
+b an4
+d ang3
+h u2
+z ong3
+de ng3
+de5yi2ge4 shi4zhen4
+ch uan2
+mo 4
+zh ang1
+b an1
+mo 2
+ch a2
+c e4
+zhu3 yao4
+t ou2
+j u2
+shi4 wei4yu2
+s a4
+u n1
+ke3 yi3
+d u1
+h an4
+li ang4
+sh a1
+ji a3
+z i1
+lv 4
+f u1
+xi an1
+x u4
+gu ang1
+m eng2
+b ao4
+yo u4
+r ong2
+zhi1 yi1
+w ei1
+m ao2
+guo2 jia1
+c ong2
+g ou4
+ti e3
+zh en1
+d u2
+bi an1
+c i2
+q u3
+f an4
+xi ang3
+m en2
+j u1
+h ong2
+z i3
+ta1 men5
+ji 3
+z ong1
+zhou1 de5yi2ge4shi4zhen4
+t uan2
+ji ng3
+gong1 si1
+xi e4
+l i2
+li4 shi3
+b ao1
+g ang3
+gu i1
+zh eng1
+zhi2 wu4
+ta1 de5
+pi n3
+zhu an1
+ch ong2
+shi3 yong4
+w a3
+sh uo1
+chu an1
+l ei2
+w an1
+h uo2
+q u
+s u1
+z ao3
+g ai3
+q u4
+g u4
+l u
+x i2
+h ang2
+yi ng4
+c un1
+g en1
+yi ng2
+ti ng2
+cheng2 shi4
+ji ang3
+li ng3
+l un2
+bu4 fen4
+de ng1
+xu an3
+dong4 wu4
+de2 guo2
+xi an3
+f an3
+zh e5
+h an2
+h ao4
+m i4
+r an2
+qi n1
+ti ao2
+zh an3
+h i
+k a
+n o
+t e
+s u
+s hi
+t a
+t o
+n a
+w a
+o u
+r u
+n i
+k u
+k i
+g a
+d e
+k o
+m a
+r e
+r a
+m o
+t su
+w o
+e n
+r i
+s a
+d a
+s e
+j i
+h a
+c hi
+k e
+te ki
+m i
+y ou
+s h
+s o
+y o
+y a
+na i
+t te
+a ru
+b a
+u u
+t ta
+ka i
+ka n
+shi te
+m e
+d o
+mo no
+se i
+r o
+ko to
+ka ra
+shi ta
+b u
+m u
+c h
+su ru
+k ou
+g o
+ma su
+ta i
+f u
+k en
+i u
+g en
+wa re
+shi n
+z u
+a i
+o n
+o ku
+g i
+d ou
+n e
+y uu
+i ru
+i te
+ji ko
+de su
+j u
+ra re
+sh u
+b e
+sh ou
+s ha
+se kai
+s ou
+k you
+ma shita
+s en
+na ra
+sa n
+ke i
+i ta
+a ri
+i tsu
+ko no
+j ou
+na ka
+ch ou
+so re
+g u
+na ru
+ga ku
+re ba
+g e
+h o
+i n
+hi to
+sa i
+na n
+da i
+tsu ku
+shi ki
+sa re
+na ku
+p p
+bu n
+ju n
+so no
+ka ku
+z ai
+b i
+to u
+wa ta
+sh uu
+i i
+te i
+ka re
+y u
+shi i
+ma de
+sh o
+a n
+ke reba
+shi ka
+i chi
+ha n
+de ki
+ni n
+ware ware
+na kereba
+o ite
+h ou
+ya ku
+ra i
+mu jun
+l e
+yo ku
+bu tsu
+o o
+ko n
+o mo
+ga e
+nara nai
+ta chi
+z en
+ch uu
+kan gae
+ta ra
+to ki
+ko ro
+mujun teki
+z e
+na ga
+ji n
+shi ma
+te n
+i ki
+i ku
+no u
+i masu
+r ou
+h on
+ka e
+t to
+ko re
+ta n
+ki ta
+i s
+da tta
+ji tsu
+ma e
+i e
+me i
+da n
+h e
+to ku
+dou itsu
+ri tsu
+k yuu
+h you
+rare ta
+kei sei
+k kan
+rare ru
+m ou
+do ko
+r you
+da ke
+naka tta
+so ko
+ta be
+e r
+ha na
+c o
+fu ku
+p a
+so n
+ya su
+ch o
+wata ku
+ya ma
+z a
+k yo
+gen zai
+b oku
+a ta
+j a
+ka wa
+ma sen
+j uu
+ro n
+b o
+na tte
+wataku shi
+yo tte
+ma i
+g ou
+ha i
+mo n
+ba n
+ji shin
+c a
+re te
+n en
+o ka
+ka gaku
+na tta
+p o
+ka ru
+na ri
+m en
+ma ta
+e i
+ku ru
+ga i
+ka ri
+sha kai
+kou i
+yo ri
+se tsu
+j o
+re ru
+to koro
+ju tsu
+i on
+sa ku
+tta i
+c ha
+nin gen
+n u
+c e
+ta me
+kan kyou
+de n
+o oku
+i ma
+wata shi
+tsuku ru
+su gi
+b en
+ji bun
+shi tsu
+ke ru
+ki n
+ki shi
+shika shi
+mo to
+ma ri
+i tte
+de shita
+n de
+ari masu
+te r
+z ou
+ko e
+ze ttai
+kkan teki
+h en
+re kishi
+deki ru
+tsu ka
+l a
+i tta
+o i
+ko butsu
+mi ru
+sh oku
+shi masu
+gi jutsu
+g you
+jou shiki
+a tta
+ho do
+ko ko
+tsuku rareta
+z oku
+hi tei
+ko ku
+rekishi teki
+ke te
+o ri
+i mi
+ka ko
+naga ra
+ka karu
+shu tai
+ha ji
+ma n
+ta ku
+ra n
+douitsu teki
+z o
+me te
+re i
+tsu u
+sare te
+gen jitsu
+p e
+s t
+ba i
+na wa
+ji kan
+wa ru
+r t
+a tsu
+so ku
+koui teki
+a ra
+u ma
+a no
+i de
+ka ta
+te tsu
+ga wa
+ke do
+re ta
+mi n
+sa you
+tte ru
+to ri
+p u
+ki mi
+b ou
+mu ra
+sare ru
+ma chi
+k ya
+o sa
+kon na
+a ku
+a l
+sare ta
+i pp
+shi ku
+u chi
+hito tsu
+ha tara
+tachi ba
+shi ro
+ka tachi
+to mo
+e te
+me ru
+ni chi
+da re
+ka tta
+e ru
+su ki
+a ge
+oo ki
+ma ru
+mo ku
+o ko
+kangae rareru
+o to
+tan ni
+ta da
+tai teki
+mo tte
+ki nou
+shi nai
+k ki
+u e
+ta ri
+l i
+ra nai
+k kou
+mi rai
+pp on
+go to
+hi n
+hi tsu
+te ru
+mo chi
+ka tsu
+re n
+n yuu
+su i
+zu ka
+tsu ite
+no mi
+su gu
+ku da
+tetsu gaku
+i ka
+ron ri
+o ki
+ni ppon
+p er
+shi mashita
+chi shiki
+cho kkanteki
+su ko
+t ion
+ku u
+a na
+a rou
+ka tte
+ku ri
+i nai
+hyou gen
+i shiki
+do ku
+a tte
+a tara
+to n
+wa ri
+ka o
+sei san
+hana shi
+s i
+ka ke
+na ji
+su nawa
+sunawa chi
+u go
+su u
+ba ra
+le v
+hi ro
+i wa
+be tsu
+yo i
+se ru
+shite ru
+rare te
+to shi
+se ki
+tai ritsu
+wa kara
+to kyo
+k ka
+k yoku
+u n
+i ro
+mi te
+sa ki
+kan ji
+mi ta
+su be
+r yoku
+ma tta
+kuda sai
+omo i
+ta no
+ware ru
+co m
+hitsu you
+ka shi
+re nai
+kan kei
+a to
+ga tte
+o chi
+mo tsu
+in g
+son zai
+l l
+o re
+tai shite
+a me
+sei mei
+ka no
+gi ri
+kangae ru
+yu e
+a sa
+o naji
+yo ru
+ni ku
+osa ka
+suko shi
+c k
+ta ma
+kano jo
+ki te
+mon dai
+a mari
+e ki
+ko jin
+ha ya
+i t
+de te
+atara shii
+a wa
+ga kkou
+tsu zu
+shu kan
+i mashita
+mi na
+ata e
+da rou
+hatara ku
+ga ta
+da chi
+ma tsu
+ari masen
+sei butsu
+mi tsu
+he ya
+yasu i
+d i
+de ni
+no ko
+ha ha
+do mo
+ka mi
+su deni
+na o
+ra ku
+i ke
+a ki
+me ta
+l o
+ko domo
+so shite
+ga me
+ba kari
+to te
+ha tsu
+mi se
+moku teki
+da kara
+s z
+e l
+g y
+e n
+t t
+e m
+a n
+a k
+e r
+a z
+a l
+e t
+o l
+e g
+e k
+m i
+o n
+é s
+c s
+a t
+á r
+h o
+e z
+á l
+i s
+á n
+o r
+a r
+e gy
+e s
+é r
+á t
+o tt
+e tt
+m eg
+t a
+o k
+o s
+ho gy
+n em
+é g
+n y
+k i
+é l
+h a
+á s
+ü l
+i n
+mi n
+n a
+e d
+o m
+i k
+k ö
+m a
+n i
+v a
+v ol
+é t
+b b
+f el
+i g
+l e
+r a
+é n
+t e
+d e
+a d
+ó l
+b e
+on d
+j a
+r e
+u l
+b en
+n ek
+u t
+vol t
+b an
+ö r
+o g
+a p
+o d
+á g
+n k
+é k
+v al
+k or
+a m
+i l
+í t
+á k
+b a
+u d
+sz er
+min d
+o z
+é p
+el l
+ér t
+m ond
+i t
+sz t
+n ak
+a mi
+n e
+ő l
+cs ak
+n é
+ma g
+ol y
+m er
+ál l
+án y
+ö n
+ö l
+min t
+m ár
+ö tt
+na gy
+é sz
+az t
+el ő
+t ud
+o t
+é ny
+á z
+m ég
+kö z
+el y
+s ég
+en t
+s em
+ta m
+h et
+h al
+f i
+a s
+v an
+ho z
+v e
+u k
+k ez
+á m
+v el
+b er
+a j
+u nk
+i z
+va gy
+m os
+sz em
+em ber
+f og
+mer t
+ü k
+l en
+ö s
+e j
+t al
+h at
+t ak
+h i
+m ás
+s ág
+ett e
+l eg
+ü nk
+h át
+sz a
+on y
+ez t
+mind en
+en d
+ül t
+h an
+j ó
+k is
+á j
+in t
+ú gy
+i d
+mos t
+ar t
+í r
+k er
+i tt
+a tt
+el t
+mond ta
+k ell
+l á
+ak i
+ál t
+ér d
+t ö
+l an
+v ár
+h ol
+t el
+l át
+ő k
+v et
+s e
+ut án
+k ét
+na p
+í v
+ál y
+v ég
+ö k
+i r
+d ul
+v is
+né z
+t er
+á ban
+k ül
+ak kor
+k ap
+sz él
+y en
+ú j
+i m
+oly an
+es en
+k ed
+h ely
+t ör
+b ól
+el m
+r á
+ár a
+r ó
+l ó
+vol na
+t an
+le het
+e bb
+t en
+t ek
+s ok
+k al
+f or
+u g
+ol t
+k a
+ek et
+b or
+f ej
+g ond
+a g
+ak ar
+f él
+ú l
+b el
+ott a
+mi t
+val ami
+j el
+é d
+ar c
+u r
+hal l
+t i
+f öl
+á ba
+ol g
+ki r
+ol d
+m ar
+k érd
+j ár
+ú r
+sz e
+z s
+él et
+j át
+o v
+u s
+é z
+v il
+v er
+ő r
+á d
+ö g
+le sz
+on t
+b iz
+k oz
+á bb
+kir ály
+es t
+a b
+en g
+ig az
+b ar
+ha j
+d i
+o b
+k od
+r ól
+v ez
+tö bb
+sz ó
+é ben
+ö t
+ny i
+t á
+sz ól
+gond ol
+eg ész
+í gy
+ő s
+o bb
+os an
+b ől
+a bb
+c i
+ő t
+n ál
+k ép
+azt án
+v i
+t art
+be szél
+m en
+elő tt
+a szt
+ma j
+kö r
+han g
+í z
+in cs
+a i
+é v
+ó d
+ó k
+hoz z
+t em
+ok at
+an y
+nagy on
+h áz
+p er
+p ed
+ez te
+et len
+nek i
+maj d
+sz ony
+án ak
+fel é
+egy szer
+j e
+ad t
+gy er
+ami kor
+f oly
+sz ak
+ő d
+h ú
+á sz
+am ely
+h ar
+ér e
+il yen
+od a
+j ák
+t ár
+á val
+l ak
+t ó
+m ent
+gy an
+él y
+ú t
+v ar
+kez d
+m ell
+mi kor
+h ez
+val ó
+k o
+m es
+szer et
+r end
+l et
+vis sza
+ig en
+f ő
+va s
+as szony
+r ől
+ped ig
+p i
+sz ép
+t ák
+ö v
+an i
+vil ág
+p en
+mag a
+t et
+sz ik
+é j
+én t
+j ött
+s an
+sz í
+i de
+g at
+ett em
+ul t
+h ány
+ás t
+a hol
+ők et
+h ár
+k el
+n ő
+cs i
+tal ál
+el te
+lá tt
+tör t
+ha gy
+e sz
+s en
+n él
+p ar
+v ál
+k ut
+l ány
+ami t
+s ő
+ell en
+mag át
+in k
+u gyan
+kül ön
+a sz
+mind ig
+l ép
+tal án
+u n
+sz or
+k e
+il lan
+n incs
+z et
+vagy ok
+tel en
+is mer
+s or
+is ten
+ít ott
+j obb
+v es
+dul t
+j uk
+sz en
+r o
+ö m
+l ett
+k ar
+egy ik
+b ár
+sz i
+sz ív
+az on
+e szt
+föl d
+kut y
+p illan
+f ér
+k om
+t ől
+t ű
+é be
+t ött
+bar át
+í g
+a hogy
+e h
+e p
+s o
+v en
+jel ent
+t at
+sz eg
+mint ha
+f al
+egy en
+mi l
+sza b
+r i
+é m
+biz ony
+j on
+ör eg
+d olg
+cs ap
+ti szt
+áll t
+an cs
+id ő
+k at
+ü gy
+mi ért
+ó t
+ü r
+cs in
+h az
+b et
+én ek
+v ér
+j ól
+al att
+m ely
+l o
+sem mi
+ny ug
+v ág
+kö vet
+ös sze
+ma d
+l i
+a cs
+fi ú
+kö n
+más ik
+j ön
+sz ám
+g er
+s ó
+r ész
+k ér
+z el
+é vel
+e o
+e u
+a n
+eu l
+eu n
+eo n
+a e
+d a
+a l
+s s
+i n
+i l
+a g
+an g
+y eon
+y eo
+d o
+c h
+n g
+j i
+h an
+g a
+g o
+u i
+h ae
+a m
+u l
+u n
+g eo
+s i
+n eun
+ss da
+s eo
+eon g
+y o
+i da
+t t
+k k
+j eo
+d eul
+w a
+eu m
+g e
+o n
+o g
+s al
+m an
+yeon g
+geo s
+h ag
+an eun
+j a
+g i
+s u
+i ss
+o l
+d ae
+eo b
+h a
+j u
+eo l
+g eu
+j eong
+s ae
+do e
+g eul
+s eu
+s in
+eul o
+b n
+s ang
+bn ida
+h al
+b o
+han eun
+m al
+i m
+m o
+b u
+jeo g
+sae ng
+in eun
+an h
+m a
+sal am
+j o
+s a
+eo m
+n ae
+w i
+l o
+g wa
+yeo l
+n a
+e seo
+y e
+m yeon
+tt ae
+h w
+j e
+eob s
+j ang
+g u
+g w
+il eul
+yeo g
+j eon
+si g
+j ag
+j in
+y u
+o e
+s e
+hag o
+d eun
+y a
+m un
+s eong
+g ag
+h am
+d ang
+b a
+l eul
+s il
+do ng
+kk a
+b al
+da l
+han da
+eo ssda
+ae g
+l i
+ha ji
+s eon
+o ng
+hae ssda
+d e
+i ssda
+e ge
+b un
+m ul
+ju ng
+ji g
+m u
+iss neun
+b i
+g eun
+seu bnida
+w on
+p p
+d aneun
+eo h
+d eo
+ga m
+j al
+hae ng
+ag o
+y ang
+b ul
+b ang
+u m
+s o
+h i
+j ae
+si m
+saeng gag
+hag e
+s og
+eo ss
+d an
+ja sin
+j il
+eo g
+g yeong
+doe n
+go ng
+m i
+ch i
+d eu
+d eon
+hae ss
+d u
+n am
+eun g
+jo h
+n al
+m yeong
+w o
+eon a
+i go
+g yeol
+y ag
+gw an
+ul i
+yo ng
+n o
+l yeo
+j og
+eoh ge
+ga t
+b og
+mo s
+t ong
+ch a
+man h
+jeo l
+geo l
+h oe
+ag a
+n aneun
+g an
+un eun
+ch eol
+ch e
+do l
+b on
+b an
+ba d
+ch u
+ham yeon
+yeo ssda
+i bnida
+g ye
+eo s
+hw al
+salam deul
+ji man
+dang sin
+ji b
+ttae mun
+m ae
+i b
+e neun
+eu g
+jeo m
+geul eon
+h wa
+a ssda
+b eob
+bu t
+b ae
+yeo ss
+ch in
+ch aeg
+g eon
+g ae
+nae ga
+i ga
+m og
+sig an
+g il
+h yeon
+l yeog
+gu g
+p yeon
+s an
+w ae
+j ul
+s eul
+deun g
+haji man
+eum yeon
+p il
+m ol
+n eu
+a ss
+n yeon
+t ae
+h u
+p yo
+s ul
+g ang
+j ineun
+b eon
+ha da
+seo l
+si p
+dal eun
+a p
+sal m
+g yo
+ch eon
+hag i
+in a
+cheol eom
+g al
+il a
+kka ji
+anh neun
+ha bnida
+tt eon
+n u
+hae seo
+doen da
+s ol
+tt al
+l a
+il o
+seu b
+b yeon
+m yeo
+b eol
+s on
+n un
+j un
+j am
+j eung
+tt o
+e n
+mo m
+h o
+ch im
+hw ang
+eun eun
+jo ng
+bo da
+n ol
+n eom
+but eo
+jig eum
+eobs da
+dae lo
+i g
+y ul
+p yeong
+seon eun
+sal ang
+seu t
+h im
+n an
+h eom
+h yang
+p i
+gw ang
+eobs neun
+hw ag
+ge ss
+jag i
+il eon
+wi hae
+dae han
+ga ji
+m eog
+j yeo
+cha j
+b yeong
+eo d
+g yeo
+do n
+eo ji
+g ul
+mo deun
+j on
+in saeng
+geul ae
+h ang
+sa sil
+si b
+ch al
+il ago
+doe l
+g eum
+doe neun
+b ol
+ga jang
+geul igo
+e l
+h yeong
+haeng bog
+ch ul
+h on
+ch ae
+s am
+m ang
+in da
+da m
+w ol
+ch oe
+d ul
+si jag
+ch eong
+il aneun
+ul ineun
+ae n
+kk e
+mun je
+a do
+t eu
+g un
+geun eun
+b ge
+ch eo
+b aeg
+ju g
+t a
+sang dae
+geu geos
+do g
+eu s
+deu s
+ja b
+h yeo
+tt eohge
+u g
+ma j
+ch il
+s wi
+j ileul
+ch ang
+g aneun
+m ag
+i ji
+da go
+m in
+yo han
+t eug
+pp un
+al eul
+haeng dong
+p o
+m il
+ch am
+se sang
+e do
+p an
+man deul
+am yeon
+a b
+kk ae
+b ag
+i deul
+p um
+m eol
+s un
+n eul
+ham kke
+chu ng
+da b
+yu g
+s ag
+gwang ye
+il eohge
+bal o
+neun de
+ham yeo
+go s
+geul eoh
+an ila
+bang beob
+da si
+b yeol
+g yeon
+gam jeong
+on eul
+j aneun
+yeo m
+l ago
+i gi
+hw an
+t eul
+eo seo
+si k
+ch o
+jag a
+geul eom
+geul eona
+jeong do
+g yeog
+geul eohge
+geu deul
+eu t
+im yeon
+j jae
+k eun
+i sang
+mal haessda
+eu ge
+no p
+in gan
+bo myeon
+t aeg
+seu s
+d wi
+s aneun
+w an
+anh go
+t an
+nu gu
+su ng
+da myeon
+a deul
+p eul
+ttal a
+d i
+geos do
+a ji
+m eon
+eum yeo
+dol og
+neun g
+mo du
+क े
+ह ै
+े ं
+् र
+ा र
+न े
+य ा
+म ें
+स े
+क ी
+क ा
+ो ं
+त ा
+क र
+स ्
+क ि
+क ो
+र ्
+न ा
+क ्
+ह ी
+औ र
+प र
+त े
+ह ो
+प ्र
+ा न
+् य
+ल ा
+व ा
+ल े
+स ा
+है ं
+ल ि
+ज ा
+ह ा
+भ ी
+व ि
+इ स
+त ी
+न ्
+र ा
+म ा
+द े
+द ि
+ब ा
+त ि
+थ ा
+न ि
+क ार
+ए क
+ही ं
+ह ु
+ं ग
+ै ं
+न ी
+स ी
+अ प
+त ्
+न हीं
+र ी
+म े
+म ु
+ि त
+त ो
+प ा
+ल ी
+लि ए
+ग ा
+ल ्
+र ह
+र े
+क् ष
+म ैं
+स म
+उ स
+ज ि
+त ्र
+म ि
+च ा
+ो ग
+स ं
+द ्
+स ि
+आ प
+त ु
+द ा
+क ु
+य ों
+व े
+ज ी
+् या
+उ न
+ि क
+य े
+भ ा
+् ट
+ह म
+स् ट
+श ा
+ड ़
+ं द
+ख ा
+म ्
+श ्
+य ह
+स क
+प ू
+कि या
+अप ने
+र ू
+स ु
+म ी
+ह ि
+ज ो
+थ े
+र ि
+द ी
+थ ी
+ग ी
+ल ोग
+ग या
+त र
+न् ह
+च ्
+व ार
+ब ी
+प ्
+द ो
+ट ी
+श ि
+कर ने
+ग े
+ै से
+इ न
+ं ड
+सा थ
+प ु
+ब े
+ब ार
+व ी
+अ न
+ह र
+उ न्ह
+हो ता
+ज ब
+कु छ
+म ान
+क ्र
+ब ि
+प ह
+फ ि
+स र
+ार ी
+र ो
+द ू
+क हा
+त क
+श न
+ब ्
+स् थ
+व ह
+बा द
+ओ ं
+ग ु
+ज ्
+्र े
+ग र
+रह े
+व र्
+ह ू
+ार ्
+प ी
+ब हु
+मु झ
+्र ा
+दि या
+स ब
+कर ते
+अप नी
+बहु त
+क ह
+ट े
+हु ए
+कि सी
+र हा
+ष ्ट
+ज ़
+ब ना
+स ो
+ड ि
+को ई
+व ्य
+बा त
+र ु
+व ो
+मुझ े
+द् ध
+च ार
+मे रे
+व र
+्र ी
+जा ता
+न ों
+प्र ा
+दे ख
+ट ा
+क् या
+अ ध
+ल ग
+ल ो
+प ि
+य ु
+च े
+जि स
+ं त
+ान ी
+प ै
+ज न
+ार े
+च ी
+मि ल
+द ु
+दे श
+च् छ
+ष ्
+स ू
+ख े
+च ु
+ि या
+ल गा
+ब ु
+उन के
+ज् ञ
+क्ष ा
+त रह
+्या दा
+वा ले
+पू र्
+मैं ने
+का म
+रू प
+हो ती
+उ प
+ज ान
+प्र कार
+भ ार
+म न
+हु आ
+ट र
+हू ँ
+पर ि
+पा स
+अन ु
+रा ज
+लोग ों
+अ ब
+सम झ
+ड ी
+म ौ
+श ु
+च ि
+प े
+क ृ
+सक ते
+म ह
+य ोग
+द र्
+उ से
+ं ध
+ड ा
+जा ए
+ब ो
+ू ल
+म ो
+ों ने
+ं स
+तु म
+पह ले
+ब ता
+त था
+य ो
+ग ई
+उ त्
+सक ता
+क म
+ज ्यादा
+र ख
+सम य
+ार ा
+अ गर
+स् त
+च ल
+फि र
+वार ा
+कर ना
+श ी
+ग ए
+ब न
+ौ र
+हो ने
+चा ह
+ख ु
+हा ँ
+उन्ह ें
+उन्ह ोंने
+छ ो
+म् ह
+प्र ति
+नि क
+व न
+्य ू
+र ही
+तु म्ह
+ज ैसे
+ि यों
+क् यों
+ल ों
+फ ़
+ं त्र
+हो ते
+क् ति
+त ्य
+कर ्
+क ई
+व ं
+कि न
+प ो
+कार ण
+ड़ ी
+भ ि
+इस के
+ब र
+उस के
+द् वारा
+श े
+क ॉ
+दि न
+न् न
+ड़ ा
+स् व
+नि र्
+मु ख
+लि या
+ट ि
+ज्ञ ान
+क् त
+द ्र
+ग ्
+क् स
+म ै
+ग ो
+ज े
+ट ्र
+म ार
+त् व
+ध ार
+भा व
+कर ता
+ख ि
+क ं
+चा हि
+य र
+प् त
+क ों
+ं च
+ज ु
+म त
+अ च्छ
+हु ई
+क भी
+ले किन
+भ ू
+अप ना
+दू स
+चाहि ए
+य ू
+घ र
+सब से
+मे री
+ना म
+ढ ़
+ं ट
+ें गे
+ब ै
+फ ा
+ए वं
+य ी
+ग ्र
+क्ष े
+आ ज
+आप को
+भा ग
+ठ ा
+क ै
+भार त
+उन की
+प हु
+स भी
+ध ा
+ण ा
+स ान
+हो गा
+त ब
+स ंग
+प र्
+अ व
+त ना
+ग ि
+य न
+स् था
+च ित
+ट ्
+छ ा
+जा ने
+क्षे त्र
+वा ली
+पूर् ण
+स मा
+कार ी

@@ -4,7 +4,10 @@
 //!
 //!   video_check MODEL_FOLDER REFERENCE_FOLDER [--card|--half]
 //!                             (a folder of VACE's files is checked as such, up to a
-//!                             whole clip of three steps that follows a film and pictures)
+//!                             whole clip of three steps that follows a film and pictures;
+//!                             with heard_film.f32, voice_in.f32 or listen_ids.f32 among the
+//!                             numbers, UniVerse-1's row for the sound, its decoder and its
+//!                             listener are: see tools/universe_reference.py)
 //!   video_check --speed MODEL_FOLDER WIDE HIGH SECONDS STEPS
 //!                             makes a clip on the card and tells how long each part
 //!                             took; damage in the files is not looked for. The last
@@ -187,6 +190,12 @@ fn run(models: []const u8, refs: []const u8, on_card: bool) !void {
     const a = &bufs[0];
     const b = &bufs[1];
     const c = &bufs[2];
+    if (has(refs, "heard_film.f32") or has(refs, "voice_in.f32") or has(refs, "listen_ids.f32")) {
+        if (has(refs, "heard_film.f32")) try heard(&d, models, refs, exact);
+        if (has(refs, "voice_in.f32")) try voiced(models, refs);
+        if (has(refs, "listen_ids.f32")) try listened(&d, models, refs, loud);
+        return;
+    }
     if (has(refs, "vace_in.f32")) {
         try guided(&d, models, refs, on_card, exact);
         try coder(&d, models, refs, 8, 12, exact);
@@ -349,6 +358,120 @@ fn guided(d: *gen.device.Device, models: []const u8, refs: []const u8, on_card: 
         times = .{ .{}, .{} };
     }
     d.used = 0;
+}
+
+const Hearing = struct {
+    var converter: video.convert.Converter = .{};
+    var tower: video.joint.Tower = .{};
+    var now: video.joint.Time = .{};
+    var text: [2][16 * 64]f32 = undefined;
+    var about: [16 * 1024]f32 = undefined;
+    var sound: [32 * video.sound.values]f32 = undefined;
+    var said_out: [32 * video.sound.values]f32 = undefined;
+    var index: gen.weights.SafetensorsOf(400) = .{};
+    var names: [16 << 10]u8 = undefined;
+    var voice: video.sound.Voice = .{};
+};
+/// Both rows of layers in both passes, from the makers' own kind of file:
+/// first with all its numbers, then as the engine makes it small.
+fn heard(d: *gen.device.Device, models: []const u8, refs: []const u8, exact: f64) !void {
+    const H = Hearing;
+    const a = &bufs[0];
+    const b = &bufs[1];
+    const c = &bufs[2];
+    const s: video.transformer.Shape = .{ .frames = 4, .high = 4, .wide = 6 };
+    const memory = try System.take(video.joint.Tower.work_bytes + video.convert.work_bytes);
+    defer System.give(memory);
+    var w: gen.plain.Worker = .{ .pool = &pool, .memory = memory };
+    const x = try reference(refs, "heard_film", b);
+    const about = try reference(refs, "heard_about", &H.about);
+    const sound = try reference(refs, "heard_sound", &H.sound);
+    var numbers: [video.lyrics.max_pieces]f32 = undefined;
+    var said: [video.lyrics.max_pieces]u32 = undefined;
+    const ids = try reference(refs, "heard_said", &numbers);
+    for (ids, said[0..ids.len]) |v, *to| to.* = @intFromFloat(v);
+    for ([_]bool{ true, false }) |whole| {
+        gen.weights.file_name = "original.safetensors";
+        H.converter.whole = whole;
+        try H.converter.open(try map(models, "original.safetensors"));
+        const name = if (whole) "whole.gguf" else "small.gguf";
+        var to: [1200]u8 = undefined;
+        const path = try std.fmt.bufPrint(&to, "{s}/{s}", .{ models, name });
+        if (!has(models, name)) try H.converter.run(path, &pool, memory[0..video.convert.work_bytes], .{});
+        const limit = if (whole) exact else @max(exact, 3e-2);
+        gen.weights.file_name = name;
+        try model.open(try map(models, name), null);
+        if (!model.hears) return error.WrongModel;
+        try H.tower.open(&model.file);
+        w.used = 0;
+        d.used = 0;
+        var words: [2]u64 = undefined;
+        for (&words) |*p| p.* = try d.take(model.promptBytes(d));
+        try model.place(d);
+        d.used = model.keep(d, 40, model.stepBytes(d, s));
+        while (try model.load(d)) {}
+        for (words, [_][]const u8{ "heard_text", "heard_less" }, &H.text) |p, file, *room| try model.prompt(d, try reference(refs, file, room), p);
+        times = .{ .{}, .{} };
+        model.time(&pool, 757, &times[0]);
+        H.now = .{};
+        try H.tower.time(&w, 757, &H.now);
+        const turned = try video.transformer.Transformer.turns(d, s);
+        const one = x.len / s.frames;
+        for (words, [_]bool{ false, true }) |p, alone| {
+            const mark = w.used;
+            defer w.used = mark;
+            var pass: video.joint.Pass = .{ .alone = alone };
+            const floats = H.tower.passFloats(about.len / H.tower.about_width + ids.len);
+            pass.offered = try w.take(floats);
+            pass.given = try w.take(floats);
+            try H.tower.ready(&w, about, said[0..ids.len], &pass);
+            const out = H.said_out[0..sound.len];
+            var beside: video.joint.Turned = .{ .tower = &H.tower, .pass = &pass, .w = &w, .now = &H.now, .latents = sound, .out = out };
+            if (alone) @memset(x[0..one], 0);
+            const from = d.used;
+            d.peak = from;
+            try model.step(d, x, s, &times[0], &times[0], 0, turned, p, .{ .beside = &beside }, c[0..x.len]);
+            const end: []const u8 = if (alone) "alone" else "asked";
+            var file: [32]u8 = undefined;
+            compare(if (whole) "film, with sound" else "film, small numbers", c[0..x.len], try reference(refs, try std.fmt.bufPrint(&file, "heard_film_{s}", .{end}), a), limit);
+            compare(if (whole) "sound" else "sound, small numbers", out, try reference(refs, try std.fmt.bufPrint(&file, "heard_sound_{s}", .{end}), a), @max(limit, 1e-4));
+            if (d.peak - from > model.stepBytes(d, s)) {
+                std.debug.print("a step took {d} bytes, {d} expected\n", .{ d.peak - from, model.stepBytes(d, s) });
+                failed = true;
+            }
+        }
+        // (the next round needs the first picture again)
+        _ = try reference(refs, "heard_film", b);
+    }
+    d.used = 0;
+}
+/// Latents to sound, with the real weights.
+fn voiced(models: []const u8, refs: []const u8) !void {
+    const H = Hearing;
+    const memory = try System.take(video.sound.memory_bytes);
+    defer System.give(memory);
+    var w: gen.plain.Worker = .{ .pool = &pool, .memory = memory };
+    try H.voice.open(try map(models, "coder.safetensors"), try map(models, "voice.safetensors"));
+    const z = try reference(refs, "voice_in", &bufs[0]);
+    const frames = z.len / video.sound.values;
+    const out = bufs[2][0 .. frames * video.sound.frame_samples];
+    try H.voice.decode(&w, z, frames, out);
+    compare("latents to sound", out, try reference(refs, "voice_out", &bufs[1]), 2e-3);
+}
+/// What reads the words about the sound, out of a file of transformers.
+fn listened(d: *gen.device.Device, models: []const u8, refs: []const u8, limit: f64) !void {
+    const H = Hearing;
+    gen.weights.file_name = "listener.safetensors";
+    try H.index.open(try map(models, "listener.safetensors"));
+    try encoder.file.openOther(&H.index.index, &H.names, video.convert.umt5Name);
+    try encoder.opened();
+    const numbers = try reference(refs, "listen_ids", &bufs[0]);
+    var ids: [video.text.max_tokens]u32 = undefined;
+    for (numbers, ids[0..numbers.len]) |v, *to| to.* = @intFromFloat(v);
+    d.used = 0;
+    const out = bufs[2][0 .. numbers.len * encoder.width];
+    try encoder.encode(d, ids[0..numbers.len], out);
+    compare("words about the sound", out, try reference(refs, "listen_out", &bufs[1]), limit);
 }
 
 /// A whole clip of VACE from given noise: 13 pictures of 128 by 128 after a

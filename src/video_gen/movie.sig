@@ -1,6 +1,6 @@
-//! Pictures to an MP4 file with H.264, by the encoder that comes with
-//! Windows (Media Foundation). Nothing else is needed; a Windows without it
-//! (the N editions) says so.
+//! Pictures, and sound if there is any, to an MP4 file with H.264 and AAC, by the encoders that come
+//! with Windows (Media Foundation). Nothing else is needed; a Windows without
+//! them (the N editions) says so.
 //!
 //! GUIDs and the order of the calls are those of mfapi.h, mfobjects.h and
 //! mfreadwrite.h.
@@ -19,7 +19,7 @@ pub const Guid = extern struct {
     c: u16,
     d: [8]u8,
 
-    fn of(comptime text: *const [36]u8) Guid {
+    pub fn of(comptime text: *const [36]u8) Guid {
         @setEvalBranchQuota(4000);
         var tail: [8]u8 = undefined;
         const rest = text[19..23] ++ text[24..36];
@@ -45,9 +45,17 @@ pub const keys = struct {
     pub const range: Guid = .of("c21b8ee5-b956-4071-8daf-325edf5cab11");
     pub const bit_rate: Guid = .of("20332624-fb0d-4d9e-bd0d-cbf6786c102e");
     pub const profile: Guid = .of("ad76a80b-2d5c-4e0b-b375-64e520137036");
+    pub const voices: Guid = .of("37e48bf5-645e-4c5b-89de-ada9e29b696a");
+    pub const samples: Guid = .of("5faeeae7-0290-4c31-9e8a-c534f68d9dba");
+    pub const bytes: Guid = .of("1aab75c8-cfef-451c-ab95-ac034b8e1731");
+    pub const block: Guid = .of("322de230-9eeb-43bd-ab7a-ff412251541d");
+    pub const depth: Guid = .of("f2deb57f-40fa-4764-aa33-ed4f2d1ff669");
 };
 pub const video: Guid = .of("73646976-0000-0010-8000-00aa00389b71");
 pub const h264: Guid = .of("34363248-0000-0010-8000-00aa00389b71");
+pub const audio: Guid = .of("73647561-0000-0010-8000-00aa00389b71");
+pub const aac: Guid = .of("00001610-0000-0010-8000-00aa00389b71");
+pub const pcm: Guid = .of("00000001-0000-0010-8000-00aa00389b71");
 pub const nv12: Guid = .of("3231564e-0000-0010-8000-00aa00389b71");
 
 const Result = i32;
@@ -98,6 +106,7 @@ pub const Foundation = struct {
     MFStartup: *const fn (u32, u32) callconv(.winapi) Result,
     MFCreateMediaType: *const fn (*?*Object) callconv(.winapi) Result,
     MFCreateSample: *const fn (*?*Object) callconv(.winapi) Result,
+    MFCreateAttributes: *const fn (*?*Object, u32) callconv(.winapi) Result,
     MFCreateMemoryBuffer: *const fn (u32, *?*Object) callconv(.winapi) Result,
     MFCreateSinkWriterFromURL: *const fn ([*:0]const u16, ?*Object, ?*Object, *?*Object) callconv(.winapi) Result,
     MFCreateSourceReaderFromURL: *const fn ([*:0]const u16, ?*Object, *?*Object) callconv(.winapi) Result,
@@ -148,11 +157,20 @@ pub const Movie = struct {
     high: u32 = 0,
     rate: u32 = 24,
     frames: u32 = 0,
+    /// One channel, `sound_rate` samples a second, for the whole film. It goes
+    /// in along with the pictures: the writer waits for the stream that is
+    /// behind.
+    sound: []const i16 = &.{},
+    sound_stream: u32 = 0,
+    sent: usize = 0,
+
+    /// What Windows' encoder takes.
+    pub const sound_rate = 48_000;
 
     /// `path` must not be there yet. Sides are even.
-    pub fn open(self: *Movie, path: []const u8, wide: u32, high: u32, rate: u32) Error!void {
+    pub fn open(self: *Movie, path: []const u8, wide: u32, high: u32, rate: u32, sound: []const i16) Error!void {
         std.debug.assert(wide % 2 == 0 and high % 2 == 0 and rate != 0);
-        self.* = .{ .f = try .get(), .wide = wide, .high = high, .rate = rate };
+        self.* = .{ .f = try .get(), .wide = wide, .high = high, .rate = rate, .sound = sound };
         var name: [2048:0]u16 = undefined;
         if (path.len >= name.len) return error.Unwritable;
         const n = std.unicode.wtf8ToWtf16Le(&name, path) catch return error.Unwritable;
@@ -170,6 +188,7 @@ pub const Movie = struct {
         const in = try self.kind(&nv12);
         defer in.release();
         try check("SetInputMediaType", self.writer.?.call(writer_set_input, .{ self.stream, in, @as(?*Object, null) }), error.NoEncoder);
+        if (sound.len != 0) try self.openSound();
         try check("BeginWriting", self.writer.?.call(writer_begin, .{}), error.NoEncoder);
     }
     /// What both ends have in common.
@@ -193,6 +212,42 @@ pub const Movie = struct {
         }
         return t;
     }
+    fn openSound(self: *Movie) Error!void {
+        const bytes_a_second = 16_000;
+        const out = try self.voice(&aac, 1, bytes_a_second);
+        defer out.release();
+        try check("AddStream for sound", self.writer.?.call(writer_add_stream, .{ out, &self.sound_stream }), error.NoEncoder);
+        const in = try self.voice(&pcm, 2, sound_rate * 2);
+        defer in.release();
+        try check("SetInputMediaType for sound", self.writer.?.call(writer_set_input, .{ self.sound_stream, in, @as(?*Object, null) }), error.NoEncoder);
+    }
+    fn voice(self: *const Movie, subtype: *const Guid, block: u32, bytes_a_second: u32) Error!*Object {
+        var made: ?*Object = null;
+        try check("MFCreateMediaType", self.f.MFCreateMediaType(&made), error.NoEncoder);
+        const t = made.?;
+        errdefer t.release();
+        try check("major type", t.call(set_guid, .{ &keys.major, &audio }), error.NoEncoder);
+        try check("subtype", t.call(set_guid, .{ &keys.subtype, subtype }), error.NoEncoder);
+        for ([_]struct { *const Guid, u32 }{ .{ &keys.voices, 1 }, .{ &keys.samples, sound_rate }, .{ &keys.depth, 16 }, .{ &keys.block, block }, .{ &keys.bytes, bytes_a_second } }) |x| {
+            try check("sound", t.call(set_uint32, .{ x[0], x[1] }), error.NoEncoder);
+        }
+        return t;
+    }
+    /// The sound up to sample `until`.
+    fn speak(self: *Movie, until: usize) Error!void {
+        const end = @min(until, self.sound.len);
+        while (self.sent < end) {
+            const part = self.sound[self.sent..@min(end, self.sent + 4096)];
+            const from = place(self.sent);
+            const sample = try self.sampleOf(@intCast(part.len * 2), from, place(self.sent + part.len) - from, .{ .sound = part });
+            defer sample.release();
+            try check("WriteSample for sound", self.writer.?.call(writer_write, .{ self.sound_stream, sample }), error.Unwritable);
+            self.sent += part.len;
+        }
+    }
+    fn place(sample: usize) i64 {
+        return @divTrunc(@as(i64, @intCast(sample)) * 10_000_000, sound_rate);
+    }
     fn close(self: *Movie) void {
         if (self.writer) |w| w.release();
         self.writer = null;
@@ -202,26 +257,35 @@ pub const Movie = struct {
     pub fn add(self: *Movie, rgb: []const u8) Error!void {
         const pixels = @as(usize, self.wide) * self.high;
         std.debug.assert(rgb.len == pixels * 3);
-        const bytes: u32 = @intCast(pixels * 3 / 2);
+        const from = self.when(self.frames);
+        const sample = try self.sampleOf(@intCast(pixels * 3 / 2), from, self.when(self.frames + 1) - from, .{ .picture = rgb });
+        defer sample.release();
+        try check("WriteSample", self.writer.?.call(writer_write, .{ self.stream, sample }), error.Unwritable);
+        self.frames += 1;
+        try self.speak(@intCast(@as(u64, self.frames) * sound_rate / self.rate));
+    }
+    const What = union(enum) { picture: []const u8, sound: []const i16 };
+    fn sampleOf(self: *const Movie, bytes: u32, from: i64, long: i64, what: What) Error!*Object {
         var buffer_: ?*Object = null;
         try check("MFCreateMemoryBuffer", self.f.MFCreateMemoryBuffer(bytes, &buffer_), error.NoEncoder);
         const buffer = buffer_.?;
         defer buffer.release();
         var memory: ?[*]u8 = null;
         try check("Lock", buffer.call(buffer_lock, .{ &memory, @as(?*u32, null), @as(?*u32, null) }), error.NoEncoder);
-        toNv12(rgb, self.wide, memory.?[0..bytes]);
+        switch (what) {
+            .picture => |rgb| toNv12(rgb, self.wide, memory.?[0..bytes]),
+            .sound => |x| @memcpy(memory.?[0..bytes], std.mem.sliceAsBytes(x)),
+        }
         _ = buffer.call(buffer_unlock, .{});
         try check("SetCurrentLength", buffer.call(buffer_set_length, .{bytes}), error.NoEncoder);
         var sample_: ?*Object = null;
         try check("MFCreateSample", self.f.MFCreateSample(&sample_), error.NoEncoder);
         const sample = sample_.?;
-        defer sample.release();
+        errdefer sample.release();
         try check("AddBuffer", sample.call(sample_add_buffer, .{buffer}), error.NoEncoder);
-        const from = self.when(self.frames);
         try check("SetSampleTime", sample.call(sample_set_time, .{from}), error.NoEncoder);
-        try check("SetSampleDuration", sample.call(sample_set_duration, .{self.when(self.frames + 1) - from}), error.NoEncoder);
-        try check("WriteSample", self.writer.?.call(writer_write, .{ self.stream, sample }), error.Unwritable);
-        self.frames += 1;
+        try check("SetSampleDuration", sample.call(sample_set_duration, .{long}), error.NoEncoder);
+        return sample;
     }
     /// In units of 100 nanoseconds.
     fn when(self: *const Movie, frame: u32) i64 {
@@ -230,6 +294,7 @@ pub const Movie = struct {
     /// The file is whole after this.
     pub fn finish(self: *Movie) Error!void {
         defer self.close();
+        try self.speak(self.sound.len);
         try check("Finalize", self.writer.?.call(writer_finalize, .{}), error.Unwritable);
     }
     /// The file is of no use.
