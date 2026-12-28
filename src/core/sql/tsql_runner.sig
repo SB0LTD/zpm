@@ -851,7 +851,12 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                 return;
             };
             self.statement_at = token.start;
-            self.failure.message.print("Incorrect syntax near '{s}'.", .{clip(token.text(lx.source), 64)});
+            const near = clip(token.text(lx.source), 64);
+            if (token.kind == .word and lexer.isReserved(near)) {
+                self.failure.number = 156;
+                return self.failure.message.print("Incorrect syntax near the keyword '{s}'.", .{near});
+            }
+            self.failure.message.print("Incorrect syntax near '{s}'.", .{near});
         }
 
         /// A dynamic text is read whole before any of it runs; one that
