@@ -186,4 +186,5 @@ test "learning from rewards: advantages, what a word counts, the slope of the di
                 try t.expectApproxEqAbs((both[0] - both[1]) / 2e-5 + better * counts[row], pull, 1e-8);
             }
         }
+    }
 }

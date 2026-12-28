@@ -74,7 +74,7 @@ pub const Actor = struct {
     pub fn open(self: *Actor, f: Files, pool: *Pool, memory: []align(4096) u8) Error!void {
         self.pool = pool;
         weights.file_name = "tokenizer.json";
-        try self.letters.open(f.letters);
+        self.letters.open(f.letters) catch return error.WrongModel;
         weights.file_name = "zac-1-decoder-keep2_plain.safetensors";
         self.sound_file = .{};
         try self.sound_file.open(f.sounder);

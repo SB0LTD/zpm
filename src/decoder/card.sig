@@ -222,7 +222,7 @@ pub const Cut = struct {
         const each = m.heads / m.groups;
         // Groups that make whole blocks together.
         var step: usize = 1;
-        while (step < m.groups and step * each * m.head % o != 0) step += 1;
+        while (step < m.groups and (step * each * m.head) % o != 0) step += 1;
         const groups = run(m.groups, step, index, shares) orelse return null;
         const inner = run(m.inner, @max(64, down), index, shares) orelse return null;
         const words = run(m.vocabulary, 16, index, shares) orelse return null;

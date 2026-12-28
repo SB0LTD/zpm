@@ -39,7 +39,7 @@ pub const Dice = struct {
 /// One code of book `b`. `fits` is changed; `said` are the rows so far.
 pub fn draw(fits: *[thinker.book]f32, b: usize, said: []const [thinker.books]u16, w: *const Wish, dice: *Dice) u16 {
     if (b < w.penalised and w.penalty > 1) {
-        var once: std.StaticBitSet(thinker.codes) = .initEmpty();
+        var once: std.StaticBitSet(thinker.codes) = .empty;
         for (said[said.len -| w.window..]) |*row| {
             const code = row[b];
             if (code >= thinker.codes or once.isSet(code)) continue;

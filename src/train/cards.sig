@@ -395,7 +395,7 @@ pub const Cards = struct {
             list.* = try memory.take([]f32, c.count * c.depth);
             for (list.*, 0..) |*x, i| {
                 // The last sends nothing up, and the first nothing down.
-                const stage = i / c.depth % l.layers;
+                const stage = (i / c.depth) % l.layers;
                 if (stage == if (list == &c.ups) l.layers - 1 else 0) continue;
                 x.* = try memory.take(f32, size);
             }
@@ -751,9 +751,9 @@ pub const Cards = struct {
     }
     /// No number of a parameter's gradient stays further from 0 than this, on
     /// any card that has it.
-    pub fn clamp(c: *Cards, param: usize, most: f32) Error!void {
-        if (c.count == 1) return c.engines[0].clampGradient(param, most);
-        for (0..c.count) |k| if (!c.engines[k].params[param].elsewhere) try (try c.here(k)).clampGradient(param, most);
+    pub fn clamp(c: *Cards, param: usize, top: f32) Error!void {
+        if (c.count == 1) return c.engines[0].clampGradient(param, top);
+        for (0..c.count) |k| if (!c.engines[k].params[param].elsewhere) try (try c.here(k)).clampGradient(param, top);
         try c.first();
     }
     pub fn update(c: *Cards, param: usize, how: *const optimizer.How) Error!void {
@@ -800,7 +800,7 @@ pub const Cards = struct {
             const line = kernels.lineOf(r.width);
             const some = (1 << 31) / line;
             const from = r.w[at * r.width ..][0..r.width];
-            for (r.out[at * line ..][0..r.width], from, 0..) |*o, x, i| o.* = kernels.spread(x, @intCast(at % some * line + i));
+            for (r.out[at * line ..][0..r.width], from, 0..) |*o, x, i| o.* = kernels.spread(x, @intCast((at % some) * line + i));
         }
     };
     /// After every change of the weights: what the others learned, and DoRA's
@@ -890,7 +890,7 @@ test "layers and rows shared out" {
         var next: usize = 0;
         for (0..x[2]) |i| {
             const rows = rowsOf(x[0], x[1], x[2], i);
-            try t.expect(rows[0] == next and rows[0] * x[1] % 256 == 0 and rows[1] > 0);
+            try t.expect(rows[0] == next and (rows[0] * x[1]) % 256 == 0 and rows[1] > 0);
             next += rows[1];
         }
         try t.expectEqual(x[0], next);

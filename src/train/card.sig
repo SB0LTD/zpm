@@ -268,7 +268,7 @@ pub const Card = struct {
             if (std.mem.findScalar(u8, text, '#')) |mark| {
                 const end = std.mem.findScalarPos(u8, text, mark, '@') orelse text.len;
                 const by: ?Which = if (end < text.len) (read(text[end + 1 ..]) orelse return null) else null;
-                if (mark == 0 or by != null and by.? != .luid) return null;
+                if (mark == 0 or (by != null and by.? != .luid)) return null;
                 const equals = std.mem.findScalarPos(u8, text[0..end], mark, '=') orelse end;
                 const gib = if (equals < end) std.fmt.parseFloat(f64, text[equals + 1 .. end]) catch return null else 0;
                 if (!(gib >= 0 and gib <= 1024)) return null;

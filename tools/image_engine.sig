@@ -1889,7 +1889,8 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     };
     const half = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
-    try pool.start(@min(if (threads != 0) threads else if (on_processor) 16 else 8, half, 16));
+    const usual: usize = if (on_processor) 16 else 8;
+    try pool.start(@min(if (threads != 0) threads else usual, half, 16));
     defer pool.stop();
     defer loaded.drop();
     serve() catch |err| {

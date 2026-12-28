@@ -993,14 +993,14 @@ pub const Bench = struct {
                 top = @max(top, @abs(x));
                 before_it += @as(f64, x) * x;
             }
-            const same = @abs(try engine.squareOf(i) - before_it) <= 1e-6 * before_it;
+            const same = @abs(try engine.squareOne(i) - before_it) <= 1e-6 * before_it;
             try engine.clampGradient(i, top / 2);
             var after_it: f64 = 0;
             for (g) |x| {
                 const y = @max(-top / 2, @min(top / 2, x));
                 after_it += @as(f64, y) * y;
             }
-            if (same and @abs(try engine.squareOf(i) - after_it) <= 1e-6 * after_it) continue;
+            if (same and @abs(try engine.squareOne(i) - after_it) <= 1e-6 * after_it) continue;
             std.debug.print("  {s}: the gradient of {s} {d} has another length after its numbers were limited: WRONG\n", .{ name, p.name, i });
             b.failed = true;
         }

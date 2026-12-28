@@ -92,7 +92,7 @@ pub const Product = struct {
 
         pub fn run(s: *const Share, part: usize) void {
             const p = s.p;
-            const first = part % s.down * together;
+            const first = (part % s.down) * together;
             const rows = @min(@as(usize, together), p.rows - first);
             const from = part / s.down * outputs_each;
             const until = @min(from + outputs_each, p.outputs);

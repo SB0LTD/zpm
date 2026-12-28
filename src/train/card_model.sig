@@ -249,6 +249,10 @@ pub const Engine = struct {
     const nobody = card_parts.nobody;
     pub const stateRoom = Common.stateRoom;
     pub const push = Common.push;
+    pub const pushWeight = Common.pushWeight;
+    pub const squareOne = Common.squareOne;
+    pub const squareOf = Common.squareOf;
+    pub const clampGradient = Common.clampGradient;
     pub const pullWeights = Common.pullWeights;
     pub const pull = Common.pull;
     const matrixBytes = Common.matrixBytes;
@@ -326,11 +330,11 @@ pub const Engine = struct {
         }
     }
     /// After `init` with all layers in `all`, on a model of its own: only those
-    /// from `from` up to `end` are for this card.
-    pub fn takeLayers(e: *Engine, all: @FieldType(Host, "layers"), from: usize, end: usize) Error!void {
+    /// from `from` up to `to` are for this card.
+    pub fn takeLayers(e: *Engine, all: @FieldType(Host, "layers"), from: usize, to: usize) Error!void {
         const m = e.m;
-        const n = end - from;
-        m.layers = all[from..end];
+        const n = to - from;
+        m.layers = all[from..to];
         m.shape.layers = n;
         e.plan.before = from;
         e.layers = e.layers.ptr[0..n];
@@ -1480,14 +1484,6 @@ pub const Engine = struct {
     pub fn square(e: *Engine) Error!f64 {
         try e.gather();
         return Common.square(e);
-    }
-    pub fn squareOf(e: *Engine, param: usize) Error!f64 {
-        try e.gather();
-        return Common.squareOf(e, param);
-    }
-    pub fn clampGradient(e: *Engine, param: usize, most: f32) Error!void {
-        try e.gather();
-        return Common.clampGradient(e, param, most);
     }
     pub fn gradient(e: *Engine, param: usize, out: []f32) Error!void {
         try e.gather();

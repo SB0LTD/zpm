@@ -529,10 +529,10 @@ pub const Sounder = struct {
 /// Louder than -1 dB bends softly into full scale, after 3 dB less; the
 /// makers' server does the same (registries/generation.json).
 pub fn soften(x: []f32) void {
-    const less = comptime std.math.pow(f64, 10, -3.0 / 20.0);
+    const less: f32 = comptime @floatCast(std.math.pow(f64, 10, -3.0 / 20.0));
     const knee: f32 = comptime @floatCast(std.math.pow(f64, 10, -1.0 / 20.0));
     for (x) |*v| {
-        const y = v.* * @as(f32, less);
+        const y = v.* * less;
         v.* = if (@abs(y) <= knee) y else std.math.sign(y) * (knee + (1 - knee) * std.math.tanh((@abs(y) - knee) / (1 - knee)));
     }
 }
