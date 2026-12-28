@@ -267,6 +267,15 @@ fn writes() !void {
     try affects("INSERT INTO kv (k, v) VALUES ('a', 5) ON DUPLICATE KEY UPDATE v = VALUES(v), n = n + 1", 2);
     try affects("INSERT INTO kv (k, v) VALUES ('a', 7) AS new ON DUPLICATE KEY UPDATE v = new.v + kv.v", 2);
     try affects("INSERT INTO kv (k, v) VALUES ('d', 1), ('d', 2) ON DUPLICATE KEY UPDATE v = v + VALUES(v)", 3);
+    // A row the update leaves as it is counts as neither: 1 row of which 1
+    // is unchanged, 0 for ROW_COUNT(), 1 with CLIENT_FOUND_ROWS.
+    try affects("INSERT INTO kv (k, v) VALUES ('a', 7) ON DUPLICATE KEY UPDATE v = v", 1);
+    try check(result.mysql_unchanged_rows == 1);
+    try expect("SELECT ROW_COUNT()", "0");
+    first.mysql_found_rows = true;
+    try affects("INSERT INTO kv (k, v) VALUES ('a', 7) ON DUPLICATE KEY UPDATE v = v", 1);
+    try expect("SELECT ROW_COUNT()", "1");
+    first.mysql_found_rows = false;
     try affects("REPLACE INTO kv (k, v) VALUES ('b', 20)", 2);
     try expect("SELECT k, v, n FROM kv ORDER BY k", "a|12|1;b|20|0;c|3|0;d|3|0");
     try affects("UPDATE kv SET v = v + 1 ORDER BY k DESC LIMIT 2", 2);
@@ -276,6 +285,11 @@ fn writes() !void {
     try run("INSERT INTO extra VALUES ('A', 100), ('b', 200)");
     try affects("UPDATE kv JOIN extra e ON e.k = kv.k SET kv.v = e.w", 2);
     try expect("SELECT k, v FROM kv ORDER BY k", "a|100;b|200;d|4");
+    // Rows of every target count, and those that stay as they are apart.
+    try affects("UPDATE kv JOIN extra e ON e.k = kv.k SET kv.v = 100, e.w = 100", 4);
+    try check(result.mysql_unchanged_rows == 2 and result.command == .update);
+    try expect("SELECT ROW_COUNT()", "2");
+    try run("UPDATE kv JOIN extra e ON e.k = kv.k SET kv.v = 200, e.w = 200 WHERE e.k = 'b'");
     try affects("DELETE kv FROM kv INNER JOIN extra e ON e.k = kv.k WHERE e.w = 100", 1);
     try expect("SELECT k FROM kv ORDER BY k", "b;d");
     try run("CREATE TABLE seq (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, a INT)");

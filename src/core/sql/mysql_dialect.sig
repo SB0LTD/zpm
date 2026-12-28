@@ -20,6 +20,7 @@ const session_module = @import("mysql_session.sig");
 const model = @import("mysql_types.sig");
 const translate = @import("mysql_translate.sig");
 const ddl = @import("mysql_ddl.sig");
+const codes = @import("mysql_codes.sig");
 const show = @import("mysql_show.sig");
 
 const class_relation = 1259;
@@ -477,6 +478,7 @@ pub fn Layer(comptime Raw: type) type {
                 session.step_affected = 0;
                 session.step_insert_id = 0;
                 session.step_unchanged = 0;
+                session.step_command = .none;
                 session.step_mode = .single;
                 session.step_split = false;
                 session.step_counted = false;
@@ -494,7 +496,7 @@ pub fn Layer(comptime Raw: type) type {
                 conn.mysql_keep_zero = session.mode.no_auto_value_on_zero;
                 const raw: *Raw = &conn.store.database;
                 const message = if (raw.messages.describes(reported)) raw.messages.text(.message) else @errorName(reported);
-                session.failed(code(reported), message);
+                session.failed(code(reported, message), message);
                 return reported;
             };
             ddl.settle(&work.translator, true);
@@ -632,6 +634,7 @@ pub fn Layer(comptime Raw: type) type {
                         session.step_affected += result.affected_rows;
                         if (comptime @hasField(Raw.Result, "mysql_unchanged_rows")) session.step_unchanged += result.mysql_unchanged_rows;
                         if (session.step_insert_id == 0) session.step_insert_id = result.mysql_generated_id;
+                        session.step_command = result.command;
                     },
                     .variable => {
                         if (result.row_count == 0 or result.row(0)[0] == .null_value) return raise(conn, error.InvalidSettingValue, "Variable '{s}' can't be set to the value of 'NULL'", .{session_module.variables[t.variable].name});
@@ -700,7 +703,10 @@ pub fn Layer(comptime Raw: type) type {
                 if (conn.resultStreamActive()) return;
                 session.found_rows = session.step_rows;
                 session.row_count = -1;
-            } else session.row_count = @intCast(result.affected_rows -| session.step_unchanged);
+            } else {
+                result.command = session.step_command;
+                session.row_count = @intCast(result.affected_rows -| (if (conn.mysql_found_rows) 0 else session.step_unchanged));
+            }
         }
 
         /// The next rows of an open stream.
@@ -872,9 +878,11 @@ pub fn Layer(comptime Raw: type) type {
             return raise(conn, error.NumericValueOutOfRange, "Out of range value for a {s} column", .{declared});
         }
 
-        /// The number SHOW WARNINGS lists an error under (the protocol
-        /// sends its own, from the same table: src/db/mysql_errors.sig).
-        fn code(err: anyerror) u16 {
+        /// The number SHOW WARNINGS lists an error under. The protocol puts
+        /// what it sent in its place (Connection.mysqlDiagnostic).
+        fn code(err: anyerror, message: []const u8) u16 {
+            if (codes.number(err, message)) |found| return found.code;
+            if (err == error.ForeignKeyViolation and std.mem.startsWith(u8, message, "update or delete")) return 1451;
             return switch (err) {
                 error.Syntax => 1064,
                 error.UnsupportedStatement => 1235,
@@ -894,6 +902,7 @@ pub fn Layer(comptime Raw: type) type {
                 error.PrimaryKeyViolation => 1062,
                 error.NotNullViolation => 1048,
                 error.ForeignKeyViolation => 1452,
+                error.RestrictViolation => 1451,
                 error.CheckViolation => 3819,
                 error.NumericValueOutOfRange, error.IntegerOverflow, error.TypeMismatch => 1264,
                 error.StringDataRightTruncation => 1406,
@@ -923,6 +932,10 @@ pub fn Layer(comptime Raw: type) type {
                 (!std.mem.eql(u8, name, model.layer_schema) and raw.catalog.findSchema(name, .{ .csn = raw.csn }) != null);
             if (!known or !session.setDatabase(name)) return raise(conn, error.UndefinedSchema, "Unknown database '{s}'", .{name[0..@min(name.len, 64)]});
         }
+
+        /// The number and SQLSTATE of a failure the layer worded.
+        pub const errorNumber = codes.number;
+        pub const Number = codes.Number;
 
         /// COM_RESET_CONNECTION: the session as a login makes it, in the
         /// same database.
