@@ -50,6 +50,59 @@ pub fn head(b: []const u8) ?Head {
     };
 }
 
+/// Bytes of the tag (ID3v2) at the beginning of `b`, 0: there is none. It may
+/// be longer than `b`, of which ten bytes are looked at.
+pub fn tagSize(b: []const u8) usize {
+    if (b.len < 10 or !std.mem.eql(u8, b[0..3], "ID3")) return 0;
+    const n = (@as(usize, b[6] & 127) << 21) | (@as(usize, b[7] & 127) << 14) | (@as(usize, b[8] & 127) << 7) | (b[9] & 127);
+    return 10 + n + (if (b[5] & 0x10 != 0) @as(usize, 10) else 0);
+}
+
+/// Where the sound of a file begins.
+pub const Start = struct {
+    /// Its first frame, behind one that only tells about the others.
+    at: usize,
+    head: Head,
+    /// Samples that the encoder put before and behind the sound.
+    gap: ?[2]u32 = null,
+    /// How many frames there are, when the file says so.
+    frames: ?u32 = null,
+
+    /// `b` begins behind the tags. `whole`: it is all there is.
+    pub fn find(b: []const u8, whole: bool) ?Start {
+        // Two in a row are no chance.
+        const end = @min(b.len, 1 << 18);
+        var i: usize = 0;
+        const first = while (i < end) : (i += 1) {
+            const h = head(b[i..]) orelse continue;
+            const next = i + h.size;
+            if (next == b.len and whole) break h;
+            if (next < b.len) if (head(b[next..])) |k| if (k.rate == h.rate and k.v1 == h.v1) break h;
+        } else return null;
+        var s: Start = .{ .at = i, .head = first };
+        const p = i + first.body() + first.sideBytes();
+        if (p + 4 <= b.len and (std.mem.eql(u8, b[p..][0..4], "Xing") or std.mem.eql(u8, b[p..][0..4], "Info"))) {
+            if (p + 8 <= b.len) {
+                const has = b[p + 7];
+                if (has & 1 != 0 and p + 12 <= b.len) s.frames = std.mem.readInt(u32, b[p + 8 ..][0..4], .big);
+                var q = p + 8;
+                for ([_]usize{ 4, 4, 100, 4 }, 0..) |l, k| if ((has >> @as(u3, @intCast(k))) & 1 != 0) {
+                    q += l;
+                };
+                if (q + 24 <= b.len and q + 24 <= i + first.size) {
+                    const x = std.mem.readInt(u24, b[q + 21 ..][0..3], .big);
+                    if (x != 0) s.gap = .{ x >> 12, x & 0xFFF };
+                }
+            }
+            s.at += first.size;
+        } else if (i + 54 <= b.len and std.mem.eql(u8, b[i + 36 ..][0..4], "VBRI")) {
+            s.frames = std.mem.readInt(u32, b[i + 50 ..][0..4], .big);
+            s.at += first.size;
+        }
+        return s;
+    }
+};
+
 /// Where the frames of a file are, and how much of them is sound.
 pub const File = struct {
     b: []const u8,
@@ -66,37 +119,17 @@ pub const File = struct {
     /// `room`: `roomFor(b.len)` places. Null: no MP3.
     pub fn open(b: []const u8, room: []u32) ?File {
         var i: usize = 0;
-        while (b.len - i > 10 and std.mem.eql(u8, b[i..][0..3], "ID3")) {
-            const n = (@as(usize, b[i + 6] & 127) << 21) | (@as(usize, b[i + 7] & 127) << 14) | (@as(usize, b[i + 8] & 127) << 7) | (b[i + 9] & 127);
-            i = @min(b.len, i + 10 + n + (if (b[i + 5] & 0x10 != 0) @as(usize, 10) else 0));
+        while (true) {
+            const n = tagSize(b[i..]);
+            if (n == 0) break;
+            i = @min(b.len, i + n);
         }
-        // Two in a row are no chance.
-        const end = @min(b.len, i + (1 << 18));
-        const first = while (i < end) : (i += 1) {
-            const h = head(b[i..]) orelse continue;
-            const next = i + h.size;
-            if (next == b.len) break h;
-            if (next < b.len) if (head(b[next..])) |k| if (k.rate == h.rate and k.v1 == h.v1) break h;
-        } else return null;
+        const s = Start.find(b[i..], true) orelse return null;
+        const first = s.head;
+        const gap = s.gap;
+        i += s.at;
         var f = File{ .b = b, .at = room[0..0], .head = first, .samples = 0 };
-        var gap: ?[2]u32 = null;
         var n: usize = 0;
-        // The first frame may only tell about the others.
-        const p = i + first.body() + first.sideBytes();
-        if (p + 4 <= b.len and (std.mem.eql(u8, b[p..][0..4], "Xing") or std.mem.eql(u8, b[p..][0..4], "Info"))) {
-            if (p + 8 <= b.len) {
-                const has = b[p + 7];
-                var q = p + 8;
-                for ([_]usize{ 4, 4, 100, 4 }, 0..) |l, k| if ((has >> @as(u3, @intCast(k))) & 1 != 0) {
-                    q += l;
-                };
-                if (q + 24 <= b.len and q + 24 <= i + first.size) {
-                    const x = std.mem.readInt(u24, b[q + 21 ..][0..3], .big);
-                    if (x != 0) gap = .{ x >> 12, x & 0xFFF };
-                }
-            }
-            i += first.size;
-        } else if (i + 40 <= b.len and std.mem.eql(u8, b[i + 36 ..][0..4], "VBRI")) i += first.size;
         while (i + 4 <= b.len and n < room.len) {
             const h = head(b[i..]);
             if (h == null or h.?.rate != first.rate or h.?.v1 != first.v1) {
