@@ -785,6 +785,49 @@ const Machine = struct {
         }
     }
 
+    fn mma(m: *Machine, in: Inst) Error!void {
+        if (m.sub != 32 or m.threads % 32 != 0) return error.BadProgram;
+        if (!eql(&m.act, &m.all)) return m.fail(.inactive_lane, firstMissing(&m.act, m.threads), 0, 0);
+        const at = struct {
+            fn word(mm: *Machine, v: kir.V, w: u32, t: u32) u32 {
+                return mm.file(kir.Kernel.at(v, @intCast(w)))[t];
+            }
+            fn half(x: u32, high: bool) f64 {
+                return @as(f16, @bitCast(@as(u16, @truncate(if (high) x >> 16 else x))));
+            }
+        };
+        var warp: u32 = 0;
+        while (warp < m.threads) : (warp += 32) {
+            var a: [16][16]f64 = undefined;
+            var b: [16][8]f64 = undefined;
+            for (0..32) |lane| {
+                const l: u32 = @intCast(lane);
+                for (0..4) |w| {
+                    const x = at.word(m, in.a.reg, @intCast(w), warp + l);
+                    const p = kir.MmaLayout.a(l, @intCast(w));
+                    a[p[0]][p[1]] = at.half(x, false);
+                    a[p[0]][p[1] + 1] = at.half(x, true);
+                }
+                for (0..2) |w| {
+                    const x = at.word(m, in.b.reg, @intCast(w), warp + l);
+                    const p = kir.MmaLayout.b(l, @intCast(w));
+                    b[p[0]][p[1]] = at.half(x, false);
+                    b[p[0] + 1][p[1]] = at.half(x, true);
+                }
+            }
+            for (0..32) |lane| {
+                const l: u32 = @intCast(lane);
+                for (0..4) |w| {
+                    const p = kir.MmaLayout.d(l, @intCast(w));
+                    const d = m.file(kir.Kernel.at(in.dst, @intCast(w)));
+                    var sum: f64 = @as(f32, @bitCast(d[warp + l]));
+                    for (0..16) |j| sum += a[p[0]][j] * b[j][p[1]];
+                    d[warp + l] = @bitCast(@as(f32, @floatCast(sum)));
+                }
+            }
+        }
+    }
+
     fn vote(m: *Machine, in: Inst) void {
         const p = m.src(in.a, m.sa);
         const all = in.aux == @intFromEnum(kir.Vote.all);
@@ -950,6 +993,7 @@ const Machine = struct {
             .ballot => return m.ballot(in),
             // (the GPU's texture unit: no model here, Caps.tex is off)
             .tex => return error.BadProgram,
+            .mma => return m.mma(in),
             else => {},
         }
         const a = m.src(in.a, m.sa);
@@ -1048,6 +1092,15 @@ const Machine = struct {
             .ffma => for (L) |t| {
                 d[t] = fp.fma(a[t], b[t], c[t]);
             },
+            .hmad => for (L) |t| {
+                d[t] = 0;
+                for ([_]u5{ 0, 16 }) |shift| {
+                    const x: f16 = @bitCast(@as(u16, @truncate(a[t] >> shift)));
+                    const y: f16 = @bitCast(@as(u16, @truncate(b[t] >> shift)));
+                    const z: f16 = @bitCast(@as(u16, @truncate(c[t] >> shift)));
+                    d[t] |= @as(u32, @as(u16, @bitCast(@mulAdd(f16, x, y, z)))) << shift;
+                }
+            },
             .fmad => for (L) |t| {
                 d[t] = fp.mad(a[t], b[t], c[t]);
             },
@@ -1131,6 +1184,7 @@ fn prepare(code: []const Inst, regs: u32, match: []u32) Error!void {
         match[pc] = 0;
         const n: u32 = switch (in.op) {
             .ld => kir.memRegs(@bitCast(in.aux)),
+            .mma => 4,
             else => 1,
         };
         switch (in.op) {
@@ -1150,6 +1204,10 @@ fn prepare(code: []const Inst, regs: u32, match: []u32) Error!void {
             .atom => if (in.c != .imm or in.c.imm > @intFromEnum(kir.Atom.xor)) return error.BadProgram,
             .cas => if ((in.aux >> 8) & 3 > 1 or (in.aux >> 10) & 7 != 5) return error.BadProgram,
             .ballot => if (in.aux > 3) return error.BadProgram,
+            .mma => {
+                if (in.a != .reg or !regIn(in.a.reg, regs, 4)) return error.BadProgram;
+                if (in.b != .reg or !regIn(in.b.reg, regs, 2)) return error.BadProgram;
+            },
             .icmp, .fcmp => if (in.aux > @intFromEnum(kir.Cmp.ge)) return error.BadProgram,
             .dot4 => if (in.aux > @intFromEnum(kir.Dot4.u8u8)) return error.BadProgram,
             .shfl => if (in.aux > @intFromEnum(kir.Shfl.down)) return error.BadProgram,
@@ -1166,7 +1224,7 @@ fn prepare(code: []const Inst, regs: u32, match: []u32) Error!void {
         inline for (.{ in.a, in.b, in.c }, 0..) |arg, ix| {
             const used = switch (in.op) {
                 .mov, .ineg, .iabs, .not, .pnot, .fabs, .fneg, .ffloor, .fceil, .ftrunc, .frne, .fsqrt, .frcp, .frsq, .fexp2, .flog2, .fsin, .fcos, .cvt, .ld, .vote, .ballot, .@"if", .brk, .cont => ix == 0,
-                .sel, .imad, .bfe, .dot4, .ffma, .fmad, .atom, .cas => true,
+                .sel, .imad, .bfe, .dot4, .ffma, .fmad, .hmad, .atom, .cas => true,
                 .iadd, .isub, .imul, .imulhi, .imin, .imax, .@"and", .@"or", .xor, .shl, .shr, .icmp, .fcmp, .pand, .por, .fadd, .fsub, .fmul, .fmin, .fmax, .fdiv, .st, .shfl => ix < 2,
                 else => false,
             };

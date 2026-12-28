@@ -107,6 +107,14 @@ const CuMemcpyDtoHAsyncFn = *const fn (*anyopaque, CUdeviceptr, usize, CUstream)
 const CuStreamCreateFn = *const fn (*CUstream, c_uint) callconv(.c) CUresult;
 const CuStreamSyncFn = *const fn (CUstream) callconv(.c) CUresult;
 const CuStreamDestroyFn = *const fn (CUstream) callconv(.c) CUresult;
+const CUgraph = *anyopaque;
+const CUgraphExec = *anyopaque;
+const CuStreamBeginCaptureFn = *const fn (CUstream, c_int) callconv(.c) CUresult;
+const CuStreamEndCaptureFn = *const fn (CUstream, *?CUgraph) callconv(.c) CUresult;
+const CuGraphInstantiateFn = *const fn (*?CUgraphExec, CUgraph, u64) callconv(.c) CUresult;
+const CuGraphLaunchFn = *const fn (CUgraphExec, CUstream) callconv(.c) CUresult;
+const CuGraphDestroyFn = *const fn (CUgraph) callconv(.c) CUresult;
+const CuGraphExecDestroyFn = *const fn (CUgraphExec) callconv(.c) CUresult;
 const CuDevicePrimaryCtxRetainFn = *const fn (*CUcontext, CUdevice) callconv(.c) CUresult;
 const CuDeviceGetCountFn = *const fn (*c_int) callconv(.c) CUresult;
 const CuDeviceGetNameFn = *const fn ([*]u8, c_int, CUdevice) callconv(.c) CUresult;
@@ -114,6 +122,8 @@ const CuDeviceTotalMemFn = *const fn (*usize, CUdevice) callconv(.c) CUresult;
 const CuDeviceGetAttributeFn = *const fn (*c_int, c_int, CUdevice) callconv(.c) CUresult;
 const CuDriverGetVersionFn = *const fn (*c_int) callconv(.c) CUresult;
 const CuMemGetInfoFn = *const fn (*usize, *usize) callconv(.c) CUresult;
+const CuCtxGetFlagsFn = *const fn (*c_uint) callconv(.c) CUresult;
+const CuCtxSetFlagsFn = *const fn (c_uint) callconv(.c) CUresult;
 
 // CUDA device attribute enum values we query (from cuda.h).
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
@@ -128,6 +138,7 @@ pub const CUfunction = *anyopaque;
 const CuModuleLoadDataFn = *const fn (*CUmodule, *const anyopaque) callconv(.c) CUresult;
 const CuModuleGetFunctionFn = *const fn (*CUfunction, CUmodule, [*:0]const u8) callconv(.c) CUresult;
 const CuModuleUnloadFn = *const fn (CUmodule) callconv(.c) CUresult;
+const CuFuncSetAttributeFn = *const fn (CUfunction, c_int, c_int) callconv(.c) CUresult;
 const CuLaunchKernelFn = *const fn (
     CUfunction,
     c_uint, // gridDimX
@@ -193,6 +204,13 @@ pub var fn_cuMemcpyDtoHAsync: ?CuMemcpyDtoHAsyncFn = null;
 pub var fn_cuStreamCreate: ?CuStreamCreateFn = null;
 pub var fn_cuStreamSync: ?CuStreamSyncFn = null;
 pub var fn_cuStreamDestroy: ?CuStreamDestroyFn = null;
+var fn_cuStreamBeginCapture: ?CuStreamBeginCaptureFn = null;
+var fn_cuStreamEndCapture: ?CuStreamEndCaptureFn = null;
+var fn_cuGraphInstantiate: ?CuGraphInstantiateFn = null;
+var fn_cuGraphLaunch: ?CuGraphLaunchFn = null;
+var fn_cuGraphDestroy: ?CuGraphDestroyFn = null;
+var fn_cuGraphExecDestroy: ?CuGraphExecDestroyFn = null;
+threadlocal var capture_stream: CUstream = null;
 pub var fn_cuDevicePrimaryCtxRetain: ?CuDevicePrimaryCtxRetainFn = null;
 pub var fn_cuDeviceGetCount: ?CuDeviceGetCountFn = null;
 pub var fn_cuDeviceGetName: ?CuDeviceGetNameFn = null;
@@ -200,12 +218,15 @@ pub var fn_cuDeviceTotalMem: ?CuDeviceTotalMemFn = null;
 pub var fn_cuDeviceGetAttribute: ?CuDeviceGetAttributeFn = null;
 pub var fn_cuDriverGetVersion: ?CuDriverGetVersionFn = null;
 pub var fn_cuMemGetInfo: ?CuMemGetInfoFn = null;
+var fn_cuCtxGetFlags: ?CuCtxGetFlagsFn = null;
+var fn_cuCtxSetFlags: ?CuCtxSetFlagsFn = null;
 
 // Custom-kernel driver function pointers (from nvcuda.dll)
 pub var fn_cuModuleLoadData: ?CuModuleLoadDataFn = null;
 pub var fn_cuModuleGetFunction: ?CuModuleGetFunctionFn = null;
 pub var fn_cuModuleUnload: ?CuModuleUnloadFn = null;
 pub var fn_cuLaunchKernel: ?CuLaunchKernelFn = null;
+var fn_cuFuncSetAttribute: ?CuFuncSetAttributeFn = null;
 
 // NVRTC function pointers (from nvrtc64_*.dll)
 var nvrtc_dll: ?*anyopaque = null;
@@ -359,12 +380,16 @@ pub fn matvec(output: [*]f32, weight: [*]const f32, input: [*]const f32, n: usiz
 /// engine: C = A @ B^T. Same column-major trick as `gemm`. beta=0 (overwrite),
 /// so the caller does not need to pre-zero C.
 pub fn gemmDev(c: CUdeviceptr, a: CUdeviceptr, b: CUdeviceptr, m: usize, k: usize, n: usize) void {
-    if (!isAvailable()) return;
+    _ = gemmDevChecked(c, a, b, m, k, n);
+}
+
+pub fn gemmDevChecked(c: CUdeviceptr, a: CUdeviceptr, b: CUdeviceptr, m: usize, k: usize, n: usize) bool {
+    if (!isAvailable()) return false;
     const alpha: f32 = 1.0;
     const beta: f32 = 0.0; // overwrite C
     // Row-major C[m×n] = A[m×k] @ B[n×k]^T. In column-major cuBLAS this is
     // C_cm[n×m] = B_cm^T · A_cm, i.e. sgemm(T, N, n, m, k, B(ld=k), A(ld=k), C(ld=n)).
-    _ = fn_cublasSgemm.?(
+    return fn_cublasSgemm.?(
         cublas_handle.?,
         .T, // op(B_cm): transpose so [n×k]
         .N, // op(A_cm): [k×m]
@@ -379,7 +404,7 @@ pub fn gemmDev(c: CUdeviceptr, a: CUdeviceptr, b: CUdeviceptr, m: usize, k: usiz
         &beta,
         @ptrFromInt(c),
         @intCast(n), // ldc = n
-    );
+    ) == CUBLAS_STATUS_SUCCESS;
 }
 
 /// Allocate GPU memory. Returns device pointer (0 on failure).
@@ -426,6 +451,7 @@ pub fn uploadAsync(dst: CUdeviceptr, src: *const anyopaque, size_bytes: usize) b
 /// The active CUDA stream: the shared stream when set, else the default (null)
 /// stream — cuBLAS uses the default stream too, so ordering holds.
 fn activeStream() CUstream {
+    if (capture_stream != null) return capture_stream;
     return shared_stream orelse null;
 }
 
@@ -480,6 +506,12 @@ fn loadCudaDriver() bool {
     fn_cuStreamCreate = @ptrCast(GetProcAddress(dll, "cuStreamCreate"));
     fn_cuStreamSync = @ptrCast(GetProcAddress(dll, "cuStreamSynchronize"));
     fn_cuStreamDestroy = @ptrCast(GetProcAddress(dll, "cuStreamDestroy_v2"));
+    fn_cuStreamBeginCapture = @ptrCast(GetProcAddress(dll, "cuStreamBeginCapture_v2"));
+    fn_cuStreamEndCapture = @ptrCast(GetProcAddress(dll, "cuStreamEndCapture"));
+    fn_cuGraphInstantiate = @ptrCast(GetProcAddress(dll, "cuGraphInstantiateWithFlags"));
+    fn_cuGraphLaunch = @ptrCast(GetProcAddress(dll, "cuGraphLaunch"));
+    fn_cuGraphDestroy = @ptrCast(GetProcAddress(dll, "cuGraphDestroy"));
+    fn_cuGraphExecDestroy = @ptrCast(GetProcAddress(dll, "cuGraphExecDestroy"));
     fn_cuDevicePrimaryCtxRetain = @ptrCast(GetProcAddress(dll, "cuDevicePrimaryCtxRetain"));
 
     // Device identification (optional — used by higher layers to report the GPU).
@@ -489,6 +521,8 @@ fn loadCudaDriver() bool {
     fn_cuDeviceGetAttribute = @ptrCast(GetProcAddress(dll, "cuDeviceGetAttribute"));
     fn_cuDriverGetVersion = @ptrCast(GetProcAddress(dll, "cuDriverGetVersion"));
     fn_cuMemGetInfo = @ptrCast(GetProcAddress(dll, "cuMemGetInfo_v2"));
+    fn_cuCtxGetFlags = @ptrCast(GetProcAddress(dll, "cuCtxGetFlags"));
+    fn_cuCtxSetFlags = @ptrCast(GetProcAddress(dll, "cuCtxSetFlags"));
 
     // Custom-kernel launch (present on any modern driver; optional — a failure
     // to resolve simply leaves the custom-kernel path unavailable).
@@ -496,6 +530,7 @@ fn loadCudaDriver() bool {
     fn_cuModuleGetFunction = @ptrCast(GetProcAddress(dll, "cuModuleGetFunction"));
     fn_cuModuleUnload = @ptrCast(GetProcAddress(dll, "cuModuleUnload"));
     fn_cuLaunchKernel = @ptrCast(GetProcAddress(dll, "cuLaunchKernel"));
+    fn_cuFuncSetAttribute = @ptrCast(GetProcAddress(dll, "cuFuncSetAttribute"));
 
     // Minimum required: cuInit + cuCtxCreate + cuMemAlloc
     if (fn_cuInit == null or fn_cuCtxCreate == null or fn_cuMemAlloc == null) return false;
@@ -608,6 +643,24 @@ pub fn kernelsAvailable() bool {
     return loadNvrtc();
 }
 
+/// Let the CPU thread sleep during GPU synchronization; return the original
+/// context flags for callers that own a finite model/session lifetime.
+pub fn preferBlockingWait() ?u32 {
+    const get = fn_cuCtxGetFlags orelse return null;
+    const set = fn_cuCtxSetFlags orelse return null;
+    var previous: c_uint = 0;
+    if (get(&previous) != CUDA_SUCCESS) return null;
+    const scheduling_mask: u32 = 7;
+    const blocking_sync: u32 = 4;
+    const flags = (previous & ~scheduling_mask) | blocking_sync;
+    if (flags != previous and set(flags) != CUDA_SUCCESS) return null;
+    return previous;
+}
+
+pub fn restoreContextFlags(previous: u32) void {
+    if (fn_cuCtxSetFlags) |set| _ = set(previous);
+}
+
 /// Compile a CUDA-C source string with NVRTC, targeting `arch`. When `arch` is
 /// a real SM target ("sm_120") NVRTC produces a finished cubin (SASS) that the
 /// driver loads directly — no PTX JIT, so it is immune to the
@@ -715,6 +768,12 @@ pub fn getFunction(module: CUmodule, name: [*:0]const u8) ?CUfunction {
 /// handle only once.
 pub fn unloadModule(module: CUmodule) void {
     if (fn_cuModuleUnload) |unload| _ = unload(module);
+}
+
+pub fn enableDynamicSharedMemory(function: CUfunction, bytes: c_int) bool {
+    const set = fn_cuFuncSetAttribute orelse return false;
+    const max_dynamic_shared_size_bytes = 8; // CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+    return set(function, max_dynamic_shared_size_bytes, bytes) == CUDA_SUCCESS;
 }
 
 /// Launch a kernel on the active stream. `params` is an array of pointers, one
@@ -912,4 +971,59 @@ pub fn queryDevice() DeviceInfo {
         }
     }
     return info;
+}
+
+/// A captured sequence of GPU launches, replayed on an owned CUDA stream.
+/// The caller must keep kernel arguments and device buffers valid for every
+/// replay, and end a capture on the same host thread that began it.
+pub const CapturedGraph = struct {
+    stream: CUstream,
+    exec: CUgraphExec,
+
+    pub fn replay(graph: CapturedGraph) bool {
+        return fn_cuGraphLaunch.?(graph.exec, graph.stream) == CUDA_SUCCESS and
+            fn_cuStreamSync.?(graph.stream) == CUDA_SUCCESS;
+    }
+
+    pub fn deinit(graph: CapturedGraph) void {
+        _ = fn_cuGraphExecDestroy.?(graph.exec);
+        _ = fn_cuStreamDestroy.?(graph.stream);
+    }
+};
+
+/// Begin capturing launches that use activeStream(). Synchronous memory
+/// transfers and resource allocations belong outside the capture.
+pub fn beginGraphCapture() bool {
+    if (capture_stream != null or fn_cuStreamBeginCapture == null or fn_cuStreamEndCapture == null or
+        fn_cuGraphInstantiate == null or fn_cuGraphLaunch == null or fn_cuGraphDestroy == null or
+        fn_cuGraphExecDestroy == null or fn_cuStreamSync == null or fn_cuStreamDestroy == null)
+        return false;
+    const create = fn_cuStreamCreate orelse return false;
+    var stream: CUstream = null;
+    if (create(&stream, 0) != CUDA_SUCCESS or stream == null) return false;
+    const thread_local_mode = 1;
+    if (fn_cuStreamBeginCapture.?(stream, thread_local_mode) != CUDA_SUCCESS) {
+        _ = fn_cuStreamDestroy.?(stream);
+        return false;
+    }
+    capture_stream = stream;
+    return true;
+}
+
+pub fn endGraphCapture(keep: bool) ?CapturedGraph {
+    const stream = capture_stream orelse return null;
+    capture_stream = null;
+    var graph: ?CUgraph = null;
+    const status = fn_cuStreamEndCapture.?(stream, &graph);
+    defer if (graph) |raw| {
+        _ = fn_cuGraphDestroy.?(raw);
+    };
+    if (status == CUDA_SUCCESS and keep and graph != null) {
+        var exec: ?CUgraphExec = null;
+        if (fn_cuGraphInstantiate.?(&exec, graph.?, 0) == CUDA_SUCCESS and exec != null) {
+            return .{ .stream = stream, .exec = exec.? };
+        }
+    }
+    _ = fn_cuStreamDestroy.?(stream);
+    return null;
 }

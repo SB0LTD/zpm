@@ -623,6 +623,16 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const state_wire = try ctx.addModule("state_wire", "src/game/state_wire.sig");
     try wire(ctx, state_wire, "ledger_world", "src/game/ledger_world.sig");
     _ = try ctx.addModule("action_funding", "src/game/action_funding.sig");
+    const game_token = try ctx.addModule("game_token", "src/game/game_token.sig");
+    try wire(ctx, game_token, "ledger_world", "src/game/ledger_world.sig");
+    try wire(ctx, game_token, "solana_le", "src/solana/le.sig");
+    const mesh_wire = try ctx.addModule("mesh_wire", "src/game/mesh_wire.sig");
+    try wire(ctx, mesh_wire, "ledger_world", "src/game/ledger_world.sig");
+    try wire(ctx, mesh_wire, "action_wire", "src/game/action_wire.sig");
+    try wire(ctx, mesh_wire, "solana_le", "src/solana/le.sig");
+    const checkpoint_core = try ctx.addModule("checkpoint_core", "src/game/checkpoint_core.sig");
+    try wire(ctx, checkpoint_core, "ledger_world", "src/game/ledger_world.sig");
+    _ = try ctx.addModule("receipt_verifier", "src/game/receipt_verifier.sig");
     _ = try ctx.addModule("scene3d", "src/game/scene3d.sig");
     _ = try ctx.addModule("bitmap_font", "src/core/bitmap_font.sig");
     _ = try ctx.addModule("android_native", "src/platform/android/native_activity.sig");
@@ -635,6 +645,25 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("action_funding", "src/game/action_funding.sig"),
         importEntry("scene3d", "src/game/scene3d.sig"),
         importEntry("state_wire", "src/game/state_wire.sig"),
+    });
+    _ = try addContract(ctx, test_game, "contract-game-token", "tests/test_game_token.sig", &.{
+        importEntry("ledger_world", "src/game/ledger_world.sig"),
+        importEntry("solana_le", "src/solana/le.sig"),
+        importEntry("game_token", "src/game/game_token.sig"),
+    });
+    _ = try addContract(ctx, test_game, "contract-mesh-wire", "tests/test_mesh_wire.sig", &.{
+        importEntry("ledger_world", "src/game/ledger_world.sig"),
+        importEntry("action_wire", "src/game/action_wire.sig"),
+        importEntry("solana_le", "src/solana/le.sig"),
+        importEntry("mesh_wire", "src/game/mesh_wire.sig"),
+    });
+    _ = try addContract(ctx, test_game, "contract-checkpoint-core", "tests/test_checkpoint_core.sig", &.{
+        importEntry("ledger_world", "src/game/ledger_world.sig"),
+        importEntry("action_wire", "src/game/action_wire.sig"),
+        importEntry("checkpoint_core", "src/game/checkpoint_core.sig"),
+    });
+    _ = try addContract(ctx, test_game, "contract-receipt-verifier", "tests/test_receipt_verifier.sig", &.{
+        importEntry("receipt_verifier", "src/game/receipt_verifier.sig"),
     });
     _ = try ctx.addModule("sig_math", "src/core/sig_math.sig");
     const synth_voice = try ctx.addModule("synth_voice", "src/core/synth_voice.sig");
@@ -815,7 +844,16 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // interns the module by name. Registering it up front keeps that early
     // reference and the later platform consumers pointing at one canonical
     // module (a second addModule would fail with a duplicate-name error).
-    const win32_path = if (builtin.os.tag == .windows)
+    // Select the win32 seam by the REQUESTED target OS when cross-compiling
+    // (-Dtarget=...), falling back to the host OS for a native build. A linux
+    // or android target forces the pure-syscall linux_platform.sig shim across
+    // the whole graph (that shim is the Android arm64 backend too), so a
+    // cross-build does not drag in the real Windows win32.sig.
+    const target_is_windows = if (ctx.target.os_len > 0)
+        namesEqual(ctx.target.os[0..ctx.target.os_len], "windows")
+    else
+        builtin.os.tag == .windows;
+    const win32_path = if (target_is_windows)
         "src/platform/win32.sig"
     else
         "src/transport/linux_platform.sig";
@@ -1934,6 +1972,21 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const lfm3_kir = try ctx.addModule("lfm3_kir", "src/core/lfm3_kir.sig");
     try wire(ctx, lfm3_kir, "gpu", "src/gpu/gpu.sig");
     try wire(ctx, lfm3_kir, "quantized_linear", "src/core/quantized_linear.sig");
+    const qwen35_kir = try ctx.addModule("qwen35_kir", "src/core/qwen35_kir.sig");
+    try wire(ctx, qwen35_kir, "gpu", "src/gpu/gpu.sig");
+    try wire(ctx, qwen35_kir, "lfm3_kir", "src/core/lfm3_kir.sig");
+    const qwen35_sm120_mma = try ctx.addModule("qwen35_sm120_mma", "src/core/qwen35_sm120_mma.sig");
+    try wire(ctx, qwen35_sm120_mma, "gpu", "src/gpu/gpu.sig");
+    try wire(ctx, qwen35_sm120_mma, "nvidia", "src/nvidia/nvidia.sig");
+    const qwen35_any = try ctx.addModule("qwen35_any", "src/core/qwen35_any.sig");
+    try wire(ctx, qwen35_any, "gpu", "src/gpu/gpu.sig");
+    try wire(ctx, qwen35_any, "gguf", "src/core/gguf.sig");
+    try wire(ctx, qwen35_any, "qwen35_plan", "src/core/qwen35_plan.sig");
+    try wire(ctx, qwen35_any, "qwen35_kir", "src/core/qwen35_kir.sig");
+    try wire(ctx, qwen35_any, "lfm3_kir", "src/core/lfm3_kir.sig");
+    try wire(ctx, qwen35_any, "quantized_linear", "src/core/quantized_linear.sig");
+    try wire(ctx, qwen35_any, "sig_math", "src/core/sig_math.sig");
+    try wire(ctx, qwen35_any, "qwen35_sm120_mma", "src/core/qwen35_sm120_mma.sig");
     const lfm3_any = try ctx.addModule("lfm3_any", "src/core/lfm3_any.sig");
     try wire(ctx, lfm3_any, "gguf", "src/core/gguf.sig");
     try wire(ctx, lfm3_any, "lfm3_plan", "src/core/lfm3_plan.sig");
@@ -2573,6 +2626,8 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     try wire(ctx, transport_crypto, "packet", "src/transport/packet.sig");
     try wire(ctx, transport_crypto, "crypto", "src/platform/crypto.sig");
     _ = try ctx.addModule("tls13", "src/transport/tls13.sig");
+    // crypto.sig embeds a tls13.Tls13Engine (Option B — mesh handshake path).
+    try wire(ctx, transport_crypto, "tls13", "src/transport/tls13.sig");
     const recovery = try ctx.addModule("recovery", "src/transport/recovery.sig");
     try wire(ctx, recovery, "packet", "src/transport/packet.sig");
     const streams = try ctx.addModule("streams", "src/transport/streams.sig");
@@ -2604,6 +2659,42 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     try wire(ctx, appmap, "streams", "src/transport/streams.sig");
     try wire(ctx, appmap, "datagram", "src/transport/datagram.sig");
     try wire(ctx, appmap, "packet", "src/transport/packet.sig");
+    // Peer-to-peer mesh transport (composes conn + streams + datagram + packet,
+    // like appmap). conn's full transitive closure must be reachable (win32 via
+    // the comptime seam, packet, transport_crypto, recovery, telemetry, udp,
+    // crypto_stream, tls13) — mirror the conn registration above.
+    const mesh_transport = try ctx.addModule("mesh_transport", "src/transport/mesh_transport.sig");
+    _ = try ctx.addModule("mesh_overlay", "src/core/mesh_overlay.sig");
+    _ = try ctx.addModule("mesh_history", "src/core/mesh_history.sig");
+    const mesh_sync = try ctx.addModule("mesh_sync", "src/core/mesh_sync.sig");
+    try wire(ctx,mesh_sync,"mesh_history","src/core/mesh_history.sig");
+    const mesh_file = try ctx.addModule("mesh_file", "src/platform/mesh_file.sig");
+    _ = try addTest(ctx,test_all,"test-mesh-history","tests/test_mesh_history.sig",&.{importEntry("mesh_history","src/core/mesh_history.sig"),importEntry("mesh_sync","src/core/mesh_sync.sig")});
+    const mesh_network = try ctx.addModule("mesh_network", "src/transport/mesh_network.sig");
+    inline for (.{"mesh_overlay","mesh_transport","conn","streams","udp","win32"}, .{"src/core/mesh_overlay.sig","src/transport/mesh_transport.sig","src/transport/conn.sig","src/transport/streams.sig","src/transport/udp.sig",win32_path}) |name,path| try wire(ctx,mesh_network,name,path);
+    const test_mesh = try ctx.addStep("test-mesh", "Bounded membership, fault simulation and real multi-peer QUIC", &noopStep);
+    try ctx.addDependency(test_all,test_mesh);
+    _ = try addContract(ctx,test_mesh,"contract-mesh-overlay","tests/test_mesh_overlay.sig",&.{importEntry("mesh_overlay","src/core/mesh_overlay.sig")});
+    _ = try addContract(ctx,test_mesh,"contract-mesh-faults","tests/test_mesh_faults.sig",&.{importEntry("mesh_overlay","src/core/mesh_overlay.sig")});
+    _ = try addContract(ctx,test_mesh,"contract-mesh-network","tests/test_mesh_network.sig",&.{
+        importEntry("mesh_overlay","src/core/mesh_overlay.sig"),importEntry("mesh_network","src/transport/mesh_network.sig"),
+        importEntry("udp","src/transport/udp.sig"),importEntry("win32",win32_path),
+    });
+    const local_rpc_http = try ctx.addModule("local_rpc_http", "src/platform/local_rpc_http.sig");
+    try wire(ctx, local_rpc_http, "win32", win32_path);
+    const fixed_journal = try ctx.addModule("fixed_journal", "src/platform/fixed_journal.sig");
+    try wire(ctx,mesh_file,"fixed_journal","src/platform/fixed_journal.sig");
+    try wire(ctx, fixed_journal, "win32", win32_path);
+    try wire(ctx, mesh_transport, "conn", "src/transport/conn.sig");
+    try wire(ctx, mesh_transport, "streams", "src/transport/streams.sig");
+    try wire(ctx, mesh_transport, "datagram", "src/transport/datagram.sig");
+    try wire(ctx, mesh_transport, "packet", "src/transport/packet.sig");
+    try wire(ctx, mesh_transport, "win32", win32_path);
+    try wire(ctx, mesh_transport, "transport_crypto", "src/transport/crypto.sig");
+    try wire(ctx, mesh_transport, "recovery", "src/transport/recovery.sig");
+    try wire(ctx, mesh_transport, "telemetry", "src/transport/telemetry.sig");
+    try wire(ctx, mesh_transport, "udp", "src/transport/udp.sig");
+    try wire(ctx, mesh_transport, "crypto_stream", "src/transport/crypto_stream.sig");
     _ = try ctx.addModule("h3", "src/transport/h3.sig");
     const h3_server = try ctx.addModule("h3_server", "src/transport/server.sig");
     try wire(ctx, h3_server, "conn", "src/transport/conn.sig");
@@ -2633,6 +2724,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("win32", win32_path),
         importEntry("packet", "src/transport/packet.sig"),
         importEntry("crypto", "src/platform/crypto.sig"),
+        importEntry("tls13", "src/transport/tls13.sig"),
     });
     _ = try addTest(ctx, test_all, "test-recovery", "src/transport/recovery.sig", &.{importEntry("packet", "src/transport/packet.sig")});
     _ = try addTest(ctx, test_all, "test-streams", "src/transport/streams.sig", &.{importEntry("packet", "src/transport/packet.sig")});
@@ -2643,19 +2735,43 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("transport_crypto", "src/transport/crypto.sig"),     importEntry("recovery", "src/transport/recovery.sig"),
         importEntry("streams", "src/transport/streams.sig"),             importEntry("datagram", "src/transport/datagram.sig"),
         importEntry("telemetry", "src/transport/telemetry.sig"),         importEntry("udp", "src/transport/udp.sig"),
-        importEntry("crypto_stream", "src/transport/crypto_stream.sig"),
+        importEntry("crypto_stream", "src/transport/crypto_stream.sig"), importEntry("tls13", "src/transport/tls13.sig"),
     });
     _ = try addTest(ctx, test_all, "test-scheduler", "src/transport/scheduler.sig", &.{
         importEntry("win32", win32_path),                      importEntry("packet", "src/transport/packet.sig"),
         importEntry("streams", "src/transport/streams.sig"),   importEntry("datagram", "src/transport/datagram.sig"),
         importEntry("recovery", "src/transport/recovery.sig"), importEntry("transport_crypto", "src/transport/crypto.sig"),
         importEntry("udp", "src/transport/udp.sig"),           importEntry("telemetry", "src/transport/telemetry.sig"),
+        importEntry("tls13", "src/transport/tls13.sig"),
     });
     _ = try addTest(ctx, test_all, "test-appmap", "src/transport/appmap.sig", &.{
         importEntry("streams", "src/transport/streams.sig"),
         importEntry("datagram", "src/transport/datagram.sig"),
         importEntry("packet", "src/transport/packet.sig"),
     });
+    // Mirror the test-conn seam set (incl. win32 via win32_path) plus the mesh's
+    // direct deps so the loopback test{} blocks compile across the socket seam.
+    _ = try addTest(ctx, test_all, "test-mesh-transport", "src/transport/mesh_transport.sig", &.{
+        importEntry("conn", "src/transport/conn.sig"),                   importEntry("streams", "src/transport/streams.sig"),
+        importEntry("datagram", "src/transport/datagram.sig"),           importEntry("packet", "src/transport/packet.sig"),
+        importEntry("win32", win32_path),                                importEntry("transport_crypto", "src/transport/crypto.sig"),
+        importEntry("recovery", "src/transport/recovery.sig"),           importEntry("telemetry", "src/transport/telemetry.sig"),
+        importEntry("udp", "src/transport/udp.sig"),                     importEntry("crypto_stream", "src/transport/crypto_stream.sig"),
+        importEntry("tls13", "src/transport/tls13.sig"),
+    });
+    // AC1 names `sig build test-quic-loopback` as the M1 gate: a dedicated step
+    // pointing at the SAME real-wire harness root (mesh_transport.sig) with the
+    // full conn-closure seam (identical to test-mesh-transport).
+    _ = try addTest(ctx, test_all, "test-quic-loopback", "src/transport/mesh_transport.sig", &.{
+        importEntry("conn", "src/transport/conn.sig"),                   importEntry("streams", "src/transport/streams.sig"),
+        importEntry("datagram", "src/transport/datagram.sig"),           importEntry("packet", "src/transport/packet.sig"),
+        importEntry("win32", win32_path),                                importEntry("transport_crypto", "src/transport/crypto.sig"),
+        importEntry("recovery", "src/transport/recovery.sig"),           importEntry("telemetry", "src/transport/telemetry.sig"),
+        importEntry("udp", "src/transport/udp.sig"),                     importEntry("crypto_stream", "src/transport/crypto_stream.sig"),
+        importEntry("tls13", "src/transport/tls13.sig"),
+    });
+    // Pure in-process TLS 1.3 client↔server handshake test (no sockets/QUIC).
+    _ = try addTest(ctx, test_all, "test-tls13", "src/transport/tls13.sig", &.{});
     _ = try addTest(ctx, test_all, "test-h3", "src/transport/h3.sig", &.{});
     _ = try addTest(ctx, test_all, "test-h3-server", "src/transport/server.sig", &.{
         importEntry("conn", "src/transport/conn.sig"),       importEntry("packet", "src/transport/packet.sig"),
@@ -2663,11 +2779,52 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("h3", "src/transport/h3.sig"),           importEntry("telemetry", "src/transport/telemetry.sig"),
     });
 
-    _ = try addTest(ctx, test_all, "test-no-alloc", "src/transport/no_alloc_test.sig", &.{});
+    // ── Mesh-node CLI harness executables (Windows + Android arm64) ──
+    // Thin peer-to-peer mesh node over mesh_transport.Mesh. The full conn
+    // transitive closure is supplied as imports; system libs (ws2_32, bcrypt,
+    // secur32, kernel32) are auto-linked from win32.sig's `extern "<lib>"`
+    // decls on Windows, and the Android/Linux build uses linux_platform.sig
+    // (the win32 alias) which is pure kernel syscalls — no libc. The win32
+    // alias follows the host for the native build; the Android build forces the
+    // Linux shim and an aarch64-linux target (Android presents the same syscall
+    // ABI as Linux, so linux_platform.sig is the Android backend).
+    const mesh_node_imports = [_]sig_build.Import_Entry{
+        importEntry("mesh_transport", "src/transport/mesh_transport.sig"),
+        importEntry("conn", "src/transport/conn.sig"),
+        importEntry("streams", "src/transport/streams.sig"),
+        importEntry("datagram", "src/transport/datagram.sig"),
+        importEntry("packet", "src/transport/packet.sig"),
+        importEntry("win32", win32_path),
+        importEntry("transport_crypto", "src/transport/crypto.sig"),
+        importEntry("crypto", "src/platform/crypto.sig"),
+        importEntry("recovery", "src/transport/recovery.sig"),
+        importEntry("telemetry", "src/transport/telemetry.sig"),
+        importEntry("udp", "src/transport/udp.sig"),
+        importEntry("crypto_stream", "src/transport/crypto_stream.sig"),
+        importEntry("tls13", "src/transport/tls13.sig"),
+    };
+    // One compile step for the mesh node; the win32 seam above already follows
+    // the requested target (-Dtarget=...), so the SAME step builds:
+    //   • Windows exe:   sig build mesh-node   (native host, win32.sig backend)
+    //   • Android arm64: sig build mesh-node -Dtarget=aarch64-linux-musl
+    //       (linux_platform.sig syscall backend; musl is statically linked but
+    //        the socket/clock/random paths go through raw syscalls, so it runs
+    //        on the device from /data/local/tmp exactly like a no-libc PIE).
+    _ = try ctx.addCompileStep(.{
+        .source_path = "src/mesh_node.sig",
+        .output_name = "mesh-node",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null, // actual target comes from the global -Dtarget seam
+        .compiler_path = "",
+        .imports = &mesh_node_imports,
+    });
+
+    _ = try ctx.addModule("build_embed", "build_embed.sig");
+    _ = try addTest(ctx, test_all, "test-no-alloc", "src/transport/no_alloc_test.sig", &.{importEntry("build_embed","build_embed.sig")});
     _ = try addTest(ctx, test_all, "test-comptime-sizes", "src/transport/comptime_sizes_test.sig", &.{});
     _ = try addTest(ctx, test_all, "test-layer", "src/transport/layer_test.sig", &.{});
     _ = try addTest(ctx, test_all, "test-domain-agnostic", "src/transport/domain_agnostic_test.sig", &.{});
-    _ = try ctx.addModule("build_embed", "build_embed.sig");
     _ = try addTest(ctx, test_all, "test-shared-source", "src/transport/shared_source_test.sig", &.{
         importEntry("build_embed", "build_embed.sig"),
     });
@@ -2683,6 +2840,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             importEntry("packet", "src/transport/packet.sig"),     importEntry("recovery", "src/transport/recovery.sig"),
             importEntry("datagram", "src/transport/datagram.sig"), importEntry("udp", "src/transport/udp.sig"),
             importEntry("win32", win32_path),                      importEntry("appmap", "src/transport/appmap.sig"),
+            importEntry("tls13", "src/transport/tls13.sig"),
         },
     });
     _ = try ctx.addTestStep(.{
@@ -2693,6 +2851,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             importEntry("streams", "src/transport/streams.sig"), importEntry("transport_crypto", "src/transport/crypto.sig"),
             importEntry("packet", "src/transport/packet.sig"),   importEntry("datagram", "src/transport/datagram.sig"),
             importEntry("udp", "src/transport/udp.sig"),         importEntry("win32", win32_path),
+            importEntry("tls13", "src/transport/tls13.sig"),
         },
     });
 }

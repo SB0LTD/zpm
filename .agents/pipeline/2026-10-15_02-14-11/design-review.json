@@ -1,0 +1,101 @@
+{
+  "verdict": "CHANGES_REQUESTED",
+  "findings": [
+    {
+      "id": 1,
+      "severity": "HIGH",
+      "title": "Design contradicts FR2 and AC10 by not modifying linux_platform.sig",
+      "where": "02-design.md Decision 1 (Option B) + Files to modify; vs 01-requirements.md FR2.1/FR2.2 and AC10",
+      "problem": "Option B bypasses the win32/linux_platform SChannel-shim pool entirely and the Files-to-modify list omits linux_platform.sig, but FR2 requires replacing the stub InitializeSecurityContextW and allocating the client engine in AcquireCredentialsHandleW, and AC10's expected commit file list names src/transport/linux_platform.sig. Verified stub at L891 (handshake_complete=true at L925) and server-only AcquireCredentialsHandleW at L770-771.",
+      "fix": "Resolve the conflict explicitly: either declare FR2 superseded by Option B (drop linux_platform.sig from AC10's file list and flag the deviation for user confirmation), or additionally wire the client engine in linux_platform.sig for parity. State which; remove the bypass-vs-modify ambiguity."
+    },
+    {
+      "id": 2,
+      "severity": "HIGH",
+      "title": "Server default ALPN is 'h3' not 'zpm'; handshake ALPN will mismatch",
+      "where": "02-design.md Decision 2 (initClient) and Decision 6 harness; tls13.sig initServer L200",
+      "problem": "Design claims client and server advertise the same protocol, but initServer() hardcodes ALPN 'h3' and neither the server-init path nor the test harness calls setAlpn('zpm'). FR1.2 requires ALPN 'zpm' matching the server.",
+      "fix": "Require server...setAlpn('zpm') (or change the embedded mesh server default to 'zpm') before the first server tick; state the single protocol string for both peers and whether the client validates or merely records the EE ALPN echo."
+    },
+    {
+      "id": 3,
+      "severity": "HIGH",
+      "title": "Embedded server tls13_engine initialization unspecified; default {} is not a usable server engine",
+      "where": "02-design.md Decision 1 / crypto.sig section; tls13.sig initServer L200, crypto.sig init L115",
+      "problem": "Tls13Engine{} default does not generate the X25519 keypair (only initServer()/initClient() do), so an engine left at default produces an all-zero key_share and wrong shared secret. The design specifies only a client-init entry and never says how the server's embedded engine is initialized or that use_tls13 is set for the server.",
+      "fix": "Specify that TlsEngine.init(is_server) sets engine.tls13_engine = initServer()/initClient() and use_tls13=true (or a dedicated initMeshTls13); state the server then needs setTransportParams, setAlpn('zpm'), loadCertificate before its first processMessage, and the client needs setTransportParams+setAlpn before buildClientHello."
+    },
+    {
+      "id": 4,
+      "severity": "MEDIUM",
+      "title": "Client Initial-key DCID source not pinned to an exact field",
+      "where": "02-design.md Decision 4 client initiation; conn.sig assembleSendPacket ~L1950, initClient ~L521, server derive L709-713",
+      "problem": "'our_dcid' is left as an undefined placeholder with an 'implementer must confirm' hedge. assembleSendPacket writes dst_cid from self.remote_cids[self.active_remote_cid]; agreement with the server's derived Initial keys only holds if the client derives from exactly that CID. A wrong choice silently breaks Initial decryption.",
+      "fix": "State verbatim: client derives deriveInitialKeys(self.remote_cids[self.active_remote_cid].slice(), false, self.version) — the same CID assembleSendPacket writes as the Initial long-header DCID. Make it a rule, not a hedge."
+    },
+    {
+      "id": 5,
+      "severity": "MEDIUM",
+      "title": "Server-path routing through the new use_tls13 branch asserted but not wired",
+      "where": "02-design.md Decision 4; conn.sig server idle L663 / CRYPTO arm L1059; crypto.sig feedCryptoData L228/L252",
+      "problem": "feedCryptoData currently dispatches to SChannel (AcceptSecurityContext/InitializeSecurityContextW), so the 'runs identically on both platforms' claim fails for the server until the server also takes the use_tls13 branch. The ProcessResult->HandshakeResult mapping for the server (ServerHello split via server_hello_len) is not spelled out.",
+      "fix": "State feedCryptoData branches on use_tls13 at the top for both roles: when set, call tls13_engine.processMessage and map ProcessResult -> HandshakeResult (ServerHello [0..server_hello_len] -> Initial, rest -> Handshake; client output = Finished-only at Handshake; peer_transport_params -> HandshakeResult.transport_params). SChannel only when use_tls13==false."
+    },
+    {
+      "id": 6,
+      "severity": "MEDIUM",
+      "title": "ProcessResult.alpn [64]u8 vs HandshakeResult.alpn [32]u8 size mismatch",
+      "where": "02-design.md crypto.sig mapping; tls13.sig ProcessResult.alpn, crypto.sig HandshakeResult.alpn L63",
+      "problem": "Mapping ProcessResult into HandshakeResult assumes compatible shapes, but the ALPN arrays differ in size; a fixed-size assignment is a compile error.",
+      "fix": "Specify a bounded copy: n = @min(pr.alpn_len, 32); @memcpy(hs.alpn[0..n], pr.alpn[0..n]); hs.alpn_len = n."
+    },
+    {
+      "id": 7,
+      "severity": "MEDIUM",
+      "title": "Loopback bind addressing misstated; initServer binds 0.0.0.0 not 127.0.0.1",
+      "where": "02-design.md Decision 6 step 2; conn.sig initServer ~L553, initClient ~L513, udp.getLocalAddr L114",
+      "problem": "Design says bind server to 127.0.0.1:0 and 'both on 0x0100007F', but initServer binds sin_addr 0.0.0.0. getLocalAddr returns sin_addr 0.0.0.0, so using it as the client destination is wrong.",
+      "fix": "Correct step 2: initServer binds 0.0.0.0:ephemeral; read the port via getLocalAddr; build the client's server_addr as {sin_addr=0x0100007F, sin_port=htons(port)} and pass to initClient. Do not use getLocalAddr().addr.sin_addr as the destination."
+    },
+    {
+      "id": 8,
+      "severity": "MEDIUM",
+      "title": "Handshake/1-RTT recv key-swap is net-new, not a mirror of existing logic",
+      "where": "02-design.md Decision 4; conn.sig need_key_swap L827/L1555 (initial-only), key-sync L1066-L1130",
+      "problem": "Existing need_key_swap triggers only for level==.initial; there is no handshake/1-RTT recv swap today and the current key-sync installs only own-direction keys, so inbound Handshake/1-RTT would decrypt with wrong keys. The design frames this as 'mirroring existing logic' when it is new.",
+      "fix": "State the recv key-swap at .handshake and .one_rtt is new: generalize need_key_swap to all three levels, add peer_handshake_ks/peer_app_ks (peer direction = opposite of self.is_server), and swap around decrypt in both tick() recv (~L820-881) and feedAndRespond (~L1555-1594); enumerate all .initial-only sites to generalize."
+    },
+    {
+      "id": 9,
+      "severity": "NIT",
+      "title": "'integer-only handshake path' overstated",
+      "where": "02-design.md Overview / NFR2 echo",
+      "problem": "X25519/ECDSA/HKDF std primitives are not integer-only in the project's sense; consistent with the existing server but imprecise phrasing.",
+      "fix": "Reword to 'allocator-free, caller-owned-buffer, consistent with the existing server engine' and drop 'integer-only' for the TLS handshake."
+    },
+    {
+      "id": 10,
+      "severity": "NIT",
+      "title": "Reusing cert_der/cert_der_len for the peer cert collides with server-own fields",
+      "where": "02-design.md Decision 2; tls13.sig cert_der/cert_der_len L220 (own cert)",
+      "problem": "cert_der/cert_der_len are the engine's own certificate (set by loadCertificate, used by server writeCertificate). Reusing them for the peer cert on a client is safe but a readability trap.",
+      "fix": "Add dedicated peer_cert_der/peer_cert_der_len (or at least a comment) so 'own cert' vs 'peer cert' is not overloaded."
+    },
+    {
+      "id": 11,
+      "severity": "NIT",
+      "title": "ClientHello SNI handling unstated",
+      "where": "02-design.md Decision 2 / FR1.2; tls13.sig ClientHello parse L347-L380",
+      "problem": "The server does not parse SNI/signature_algorithms; the design does not state whether the client sends server_name. For loopback it is unnecessary and adding server-side parsing would be scope creep (NFR4).",
+      "fix": "State explicitly 'no server_name/SNI extension (not required for loopback; server ignores it)'."
+    },
+    {
+      "id": 12,
+      "severity": "NIT",
+      "title": "test-quic-loopback existence left as a recommendation",
+      "where": "02-design.md Decision 7; 01-requirements.md AC1/AC8",
+      "problem": "AC1 names 'sig build test-quic-loopback' as an acceptance command, but Decision 7 leaves adding it as 'recommended ... only if', risking the named gate not existing.",
+      "fix": "Make it a hard decision: register test-quic-loopback via addTest pointing at the real-wire harness root with the full conn closure seam; M2/M3 placement under test-mesh-transport is secondary."
+    }
+  ]
+}

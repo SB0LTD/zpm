@@ -1463,7 +1463,7 @@ fn lowerOne(w: *Work, i: u32) Error!void {
         .flog2 => try alu1(w, .log2, d, h, try l.arg(in.a, .c2f, true, h)),
         .fsin => try alu1(w, .sin, d, h, try l.arg(in.a, .c2f, true, h)),
         .fcos => try alu1(w, .cos, d, h, try l.arg(in.a, .c2f, true, h)),
-        .fdiv, .fsqrt => return error.Unsupported,
+        .fdiv, .fsqrt, .mma, .hmad => return error.Unsupported,
         .cvt => try lowerCvt(&l),
         .tid => try mov(w, d, false, Opnd.reg(PHYS | @as(u16, @intCast(@min(in.aux, 2))), false), .u32),
         .gid => try mov(w, d, false, Opnd.reg(PHYS | (ir3.SHARED_BASE + @as(u16, @intCast(@min(in.aux, 2)))), false), .u32),

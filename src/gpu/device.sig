@@ -45,6 +45,8 @@ pub const Caps = struct {
     denormals: enum { preserve, flush } = .preserve,
     /// a native 4x8-bit dot product (else the backend expands dot4)
     dot4: bool,
+    /// KIR's mma: a subgroup's f16 tensor-core product.
+    mma: bool = false,
     /// zero-copy import of CPU memory (unified)
     import: bool,
     timestamp_hz: u64,
@@ -79,6 +81,7 @@ pub const interp_caps = Caps{
     .mad = .fused,
     .denormals = .preserve,
     .dot4 = true,
+    .mma = true,
     .import = true,
     .timestamp_hz = 1_000_000_000,
     .stamps = true,
@@ -299,7 +302,14 @@ test "device: barriers only where a dispatch meets what came before" {
 /// A Binary placed in device memory.
 /// A loaded kernel. `label`: a name for logs (the kernel's), the caller's
 /// to set; loaders leave it empty.
-pub const Program = struct { bin: Binary, code: Buffer, label: []const u8 = "" };
+pub const Program = struct {
+    bin: Binary,
+    code: Buffer,
+    label: []const u8 = "",
+    /// Where a copy of the code runs from instead, or 0
+    /// (nvidia_device.Adapter.keepNear: the GPU's own memory).
+    near: u64 = 0,
+};
 
 pub const Dispatch = struct {
     prog: *const Program,
@@ -671,6 +681,18 @@ pub fn compileFor(comptime targets: []const Target, k: *const kir.Kernel, caps: 
         }
     }
     return error.Unsupported;
+}
+
+pub const NvidiaSchedule = backend_sm_120.ScheduleOptions;
+
+/// Compile the same verified compute kernel using a different native NVIDIA
+/// instruction-scheduling policy for runtime calibration.
+pub fn compileNvidiaScheduled(k: *const kir.Kernel, caps: Caps, work: *Work, out: []u8, schedule: NvidiaSchedule) !Binary {
+    if (caps.target != .sm_120 and caps.target != .sm_75) return error.Unsupported;
+    try kir.verify(k, caps);
+    var bin = try backend_sm_120.compileWithOptions(k, caps, work, out, .{ .schedule_options = schedule });
+    bin.writes = kir.writtenBindings(k);
+    return bin;
 }
 
 /// One target's backend; the switch is on a comptime value, so only that

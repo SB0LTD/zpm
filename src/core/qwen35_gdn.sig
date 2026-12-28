@@ -63,6 +63,22 @@ pub fn softplus(x: f32) f32 {
     return @log(1.0 + @exp(x));
 }
 
+/// Four-tap, channel-major causal convolution and SiLU. Each channel's
+/// history is shifted by one, and output may alias the input.
+pub fn conv1dSilu(x: []const f32, filter: []const f32, state: []f32, out: []f32) Error!void {
+    const taps = 4;
+    if (out.len != x.len or filter.len != x.len * taps or state.len != x.len * taps) return error.InvalidDimensions;
+    for (x, out, 0..) |value, *output, channel| {
+        const base = channel * taps;
+        const history = state[base..][0..taps];
+        for (0..taps - 1) |t| history[t] = history[t + 1];
+        history[taps - 1] = value;
+        var sum: f32 = 0;
+        for (history, filter[base..][0..taps]) |a, b| sum += a * b;
+        output.* = silu(sum);
+    }
+}
+
 /// L2-normalize `v` in place (over its own length).
 pub fn l2normInPlace(v: []f32) void {
     var sum: f64 = 0;
@@ -94,6 +110,27 @@ pub fn step(
     rms_eps: f32,
     state: []f32,
     out: []f32,
+) Error!void {
+    return stepWithGate(dims, q_in, k_in, v, z, a_raw, b_raw, a_coeff, dt_bias, ssm_norm_w, rms_eps, state, out, .silu);
+}
+
+pub const OutputGate = enum { silu, sigmoid };
+
+pub fn stepWithGate(
+    dims: GdnDims,
+    q_in: []const f32,
+    k_in: []const f32,
+    v: []const f32,
+    z: []const f32,
+    a_raw: []const f32,
+    b_raw: []const f32,
+    a_coeff: []const f32,
+    dt_bias: []const f32,
+    ssm_norm_w: []const f32,
+    rms_eps: f32,
+    state: []f32,
+    out: []f32,
+    output_gate: OutputGate,
 ) Error!void {
     if (!dims.valid()) return error.InvalidDimensions;
     const hd = dims.head_dim;
@@ -167,7 +204,13 @@ pub fn step(
         const inv: f32 = @floatCast(1.0 / @sqrt(ss / @as(f64, @floatFromInt(hd)) + @as(f64, rms_eps)));
         const zh = z[h * hd ..][0..hd];
         const oo = out[h * hd ..][0..hd];
-        for (0..hd) |dv| oo[dv] = (oh[dv] * inv * ssm_norm_w[dv]) * silu(zh[dv]);
+        for (0..hd) |dv| {
+            const gated = switch (output_gate) {
+                .silu => silu(zh[dv]),
+                .sigmoid => 1.0 / (1.0 + @exp(-zh[dv])),
+            };
+            oo[dv] = (oh[dv] * inv * ssm_norm_w[dv]) * gated;
+        }
         if (dbg_capture_o and h == dbg_capture_head) {
             for (0..@min(hd, dbg_o.len)) |dv| dbg_o[dv] = oh[dv];
         }

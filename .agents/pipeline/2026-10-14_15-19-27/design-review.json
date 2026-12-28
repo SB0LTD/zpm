@@ -1,0 +1,82 @@
+{
+  "verdict": "CHANGES_REQUESTED",
+  "findings": [
+    {
+      "id": 1,
+      "severity": "HIGH",
+      "location": "Module 3 — checkpoint_core / classify semantics",
+      "problem": "classify builds a local ResourceViews over fixed-capacity local buffers without stating the views must be re-sliced to the original resources.nodes.len / resources.monsters.len. apply bounds-checks action.target against slice length, so a full-capacity (64) view would accept targets that applyRefs on the real view rejects, violating Property 3 (no-divergence).",
+      "fix": "Specify that classify copies into node_buf/monster_buf and constructs local_views with .nodes = node_buf[0..resources.nodes.len] and .monsters = monster_buf[0..resources.monsters.len], returning .conflict if either source length exceeds the buffer capacity."
+    },
+    {
+      "id": 2,
+      "severity": "HIGH",
+      "location": "Property-based test design / tests/test_checkpoint_core.sig / P3",
+      "problem": "Source Property 3 requires that when classify and applyRefs both accept they produce identical resulting records. The described P3 test only asserts classify==.settle iff applyRefs accepts (the accept/reject bit); classify discards its mutated copy, so resulting-record equality (player/nodes/monsters bytes) is never checked.",
+      "fix": "Make the P3 test assert, in addition to the accept/reject equivalence, that applyRefs run on two identical faithful copies yields byte-identical player/node/monster records (determinism leg), and state explicitly that classify's record-equality guarantee follows from delegating to the same applyRefs on a faithful copy."
+    },
+    {
+      "id": 3,
+      "severity": "MEDIUM",
+      "location": "Module 2 — mesh_wire / API and Edge cases",
+      "problem": "Wrong-magic-but-right-length is specified as NonCanonical, but the relative check order of magic vs version is never fixed, so a doubly-malformed buffer's returned error is implementation-dependent and tests become non-deterministic.",
+      "fix": "Fix a normative decode check order for all mesh_wire decoders: (1) length->InvalidLength, (2) magic->NonCanonical, (3) version->InvalidVersion, (4) reserved->NonCanonical, (5) count/cap->TooManyTransitions; have tests assert that precedence."
+    },
+    {
+      "id": 4,
+      "severity": "MEDIUM",
+      "location": "Module 2 — mesh_wire / Byte layouts (GossipHeader.kind) and P7/P2 tests",
+      "problem": "GossipHeader.kind is decode-derived from action_out[1] and ignored on encode, so decode(encode(h,action,sig)).kind equals action[1], not the original h.kind. A generic 'all header fields equal after round trip' assertion fails whenever generated h.kind != action[1].",
+      "fix": "Specify the round-trip test excludes kind from header field-equality and instead asserts decoded.kind == action[1] (recommended), or always sets test h.kind to the generated action[1]."
+    },
+    {
+      "id": 5,
+      "severity": "MEDIUM",
+      "location": "Module 3 — checkpoint_core / resource-copy sizing",
+      "problem": "game_max_nodes/game_max_monsters = 64 is justified via rules.node_slots (default 4), but node_slots is a cooldown-count rule unrelated to view length. The real constraint (generators never exceed 64) is never pinned, so a future generator change could silently trigger spurious .conflict and mask divergence.",
+      "fix": "State the generator invariant nodes.len <= game_max_nodes and monsters.len <= game_max_monsters explicitly, and add a test asserting an oversized view deterministically returns .conflict; drop the node_slots justification."
+    },
+    {
+      "id": 6,
+      "severity": "MEDIUM",
+      "location": "Module 4 — receipt_verifier / consume and P17",
+      "problem": "The design adds a public consume(r: *const Receipt, ...) beyond the requirements' bind-only surface. Because consume takes *const Receipt and does not mutate, a receipt can be consumed repeatedly; whether single-use ('exactly one authorized action, once') is intended is not confirmed.",
+      "fix": "Confirm consume is intentionally an idempotent read-only guard (and have P17 assert two correct consume calls both succeed by design), OR change consume to take *Receipt with a consumed flag that returns AlreadyConsumed on the second call if single-use is intended."
+    },
+    {
+      "id": 7,
+      "severity": "NIT",
+      "location": "Module 4 — receipt_verifier / Types",
+      "problem": "FR4.1 specifies Receipt { action_hash: [32]u8, bound: bool = false } exactly; the design adds action_hash: [32]u8 = @splat(0).",
+      "fix": "Drop the default to match FR4.1 verbatim, or record the one-field deviation in the design's decisions list."
+    },
+    {
+      "id": 8,
+      "severity": "NIT",
+      "location": "Property-based test design / tests/test_mesh_wire.sig",
+      "problem": "Generated 60-byte action blocks may contain an action[1] that action_wire.decode would reject as InvalidKind, but mesh_wire copies bytes verbatim without decoding. The test descriptions do not state the action blocks are opaque.",
+      "fix": "Add a sentence: generated action blocks are opaque 60-byte buffers that need not be valid action_wire actions; mesh_wire neither decodes nor validates them."
+    },
+    {
+      "id": 9,
+      "severity": "NIT",
+      "location": "Module 2 — mesh_wire (source MGGP table)",
+      "problem": "The source MGGP section is internally inconsistent on signature coverage ([0..120) in the table vs [0..160) in prose). The design cites the source table as normative but does not flag this.",
+      "fix": "Add a note that mesh_wire is agnostic (signature bytes carried verbatim) and the coverage range is a transport/signing-layer decision, out of scope here."
+    },
+    {
+      "id": 10,
+      "severity": "NIT",
+      "location": "Module 3 — checkpoint_core / classify semantics",
+      "problem": "Source Property 5 says nonce must be 'strictly greater than' the highest accepted nonce, but apply enforces action.nonce != player.nonce; the design follows the code (correct) without acknowledging the wording gap.",
+      "fix": "Add a sentence noting player.nonce increments by exactly 1 per accept (verified: next.nonce += 1), so 'not equal to current' is the operational form of 'strictly greater', and classify mirrors apply's exact rule."
+    },
+    {
+      "id": 11,
+      "severity": "NIT",
+      "location": "Validation gate / commit step",
+      "problem": "The commit step summarizes the staged files rather than enumerating exact paths, risking a git add -A slip against FR7.3/AC15.",
+      "fix": "Enumerate the nine exact paths to stage: src/game/game_token.sig, src/game/mesh_wire.sig, src/game/checkpoint_core.sig, src/game/receipt_verifier.sig, tests/test_game_token.sig, tests/test_mesh_wire.sig, tests/test_checkpoint_core.sig, tests/test_receipt_verifier.sig, build.sig."
+    }
+  ]
+}

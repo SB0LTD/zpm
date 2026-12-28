@@ -18,9 +18,10 @@ const telemetry = @import("telemetry");
 const udp = @import("udp");
 const crypto_stream = @import("crypto_stream");
 
+/// Opt-in packet diagnostics; use the platform-aware stderr writer on Windows too.
+pub var trace_enabled: bool = false;
 fn writeStdout(msg: []const u8) void {
-    const linux = @import("std").os.linux;
-    _ = linux.write(1, msg.ptr, msg.len);
+    if (trace_enabled) @import("std").debug.print("{s}", .{msg});
 }
 
 fn writeHexU8(val: u8) void {
@@ -259,8 +260,8 @@ fn decodeTPVarint(buf: []const u8) u64 {
 // ── Compatible Version Negotiation (RFC 9368) ──
 
 /// QUIC version constants for negotiation.
-pub const quic_v1: u32 = @intFromEnum(packet.Version.quic_v1);
-pub const quic_v2: u32 = @intFromEnum(packet.Version.quic_v2);
+pub const quic_v1: u32 = @backingInt(packet.Version.quic_v1);
+pub const quic_v2: u32 = @backingInt(packet.Version.quic_v2);
 
 /// Negotiate the highest mutually supported QUIC version from two version_information
 /// transport parameter payloads. Per RFC 9368 §4, the format is:
@@ -427,7 +428,14 @@ pub const ZeroRttState = enum(u8) {
 
 // ── Connection Struct ──
 
+pub const AddressScope = enum { unrestricted, loopback, lan };
+pub fn addressAllowed(scope: AddressScope, address: u32) bool {
+    const bytes: [4]u8 = @bitCast(address);
+    if (scope == .unrestricted or bytes[0] == 127) return true;
+    return scope == .lan and (bytes[0] == 10 or (bytes[0] == 172 and bytes[1] >= 16 and bytes[1] <= 31) or (bytes[0] == 192 and bytes[1] == 168));
+}
 pub const Connection = struct {
+    address_scope: AddressScope = .unrestricted,
     state: ConnState,
     is_server: bool,
     version: u32,
@@ -452,13 +460,25 @@ pub const Connection = struct {
     // Sub-components (embedded)
     tls: transport_crypto.TlsEngine,
     recovery_engine: recovery.RecoveryEngine,
-    stream_storage: *streams.StreamArray,
+    stream_storage: []streams.Stream,
     stream_mgr: streams.StreamManager,
     datagrams: datagram.DatagramHandler,
     telem: telemetry.TelemetryCounters,
 
     // Client Initial keys (retained for decrypting subsequent Initial packets)
     client_initial_ks: transport_crypto.KeySet,
+
+    // Peer-direction Handshake/1-RTT keys (mesh/tls13 path). QUIC protects with
+    // the sender's secret and removes protection with the peer's; self.tls.keys
+    // hold our own-direction keys for sending, and these hold the peer's
+    // direction so the receive phase can swap them in around decrypt. The peer
+    // direction is the opposite of self.is_server (MED-8: net-new recv key-swap
+    // at handshake + 1-RTT, generalized from the Initial-only logic).
+    peer_handshake_ks: transport_crypto.KeySet,
+    peer_app_ks: transport_crypto.KeySet,
+    // True once the client has sent its first Initial (ClientHello) so the
+    // idle→handshaking initiation runs exactly once.
+    client_initiated: bool,
 
     // Timing
     idle_timeout_ticks: u64,
@@ -503,84 +523,92 @@ pub const Connection = struct {
     zero_rtt_state: ZeroRttState,
     zero_rtt_rejected: bool,
 
-    /// Initialize a client connection.
-    pub fn initClient(
-        stream_storage: *streams.StreamArray,
+    /// Initialize a client connection IN PLACE into caller-owned storage.
+    ///
+    /// `Connection` is very large (embeds the TLS engine, 1500B recv/send
+    /// buffers, the crypto reassembly streams, etc.). Returning it by value
+    /// would materialize a multi-KB temporary on the caller's stack frame,
+    /// which risks a stack overflow in deep call chains. Writing directly into
+    /// the caller's storage (always a module-level `var`) avoids that entirely.
+    pub fn initClientInPlace(
+        self: *Connection,
+        stream_storage: anytype,
         server_addr: w32.sockaddr_in,
         local_port: u16,
-    ) Connection {
-        var conn: Connection = undefined;
-        conn.initCommon(stream_storage, false);
+    ) void {
+        self.initCommon(stream_storage, false);
 
-        conn.socket = udp.UdpSocket.init();
+        self.socket = udp.UdpSocket.init();
         const bind_addr = w32.sockaddr_in{
             .sin_port = w32.htons(local_port),
-            .sin_addr = 0x0100007F,
+            .sin_addr = if (addressAllowed(.loopback, server_addr.sin_addr)) 0x0100007F else 0,
         };
-        _ = conn.socket.bind(bind_addr);
-        conn.peer_addr = server_addr;
+        _ = self.socket.bind(bind_addr);
+        self.peer_addr = server_addr;
 
-        generateRandomCid(&conn.local_cids[0]);
-        conn.local_cid_count = 1;
+        generateRandomCid(&self.local_cids[0]);
+        self.local_cid_count = 1;
 
-        generateRandomCid(&conn.remote_cids[0]);
-        conn.remote_cid_count = 1;
+        generateRandomCid(&self.remote_cids[0]);
+        self.remote_cid_count = 1;
 
-        conn.version = @intFromEnum(packet.Version.quic_v1);
+        self.version = @backingInt(packet.Version.quic_v1);
 
         // Advertise both v1 and v2 in version_information (RFC 9368 §4)
-        conn.local_params.version_info_len = buildVersionInfo(
-            conn.version,
-            &conn.local_params.version_info,
+        self.local_params.version_info_len = buildVersionInfo(
+            self.version,
+            &self.local_params.version_info,
         );
 
         // RFC 9000 §18.2: initial_source_connection_id = our local CID
-        const clen: u8 = @intCast(@min(conn.local_cids[0].len, @as(u8, 20)));
-        @memcpy(conn.local_params.initial_source_connection_id[0..clen], conn.local_cids[0].buf[0..clen]);
-        conn.local_params.initial_source_connection_id_len = clen;
-
-        return conn;
+        const clen: u8 = @intCast(@min(self.local_cids[0].len, @as(u8, 20)));
+        @memcpy(self.local_params.initial_source_connection_id[0..clen], self.local_cids[0].buf[0..clen]);
+        self.local_params.initial_source_connection_id_len = clen;
     }
 
-    /// Initialize a server connection.
-    pub fn initServer(
-        stream_storage: *streams.StreamArray,
+    /// Initialize a server connection IN PLACE into caller-owned storage.
+    /// See initClientInPlace for the rationale (avoids a large stack temporary).
+    pub fn initServerInPlace(
+        self: *Connection,
+        stream_storage: anytype,
         local_port: u16,
-    ) Connection {
-        var conn: Connection = undefined;
-        conn.initCommon(stream_storage, true);
+    ) void {
+        self.initServerScopedInPlace(stream_storage, local_port, .unrestricted);
+    }
+    pub fn initServerScopedInPlace(self: *Connection, stream_storage: anytype, local_port: u16, scope: AddressScope) void {
+        self.initCommon(stream_storage, true);
+        self.address_scope = scope;
 
-        conn.socket = udp.UdpSocket.init();
+        self.socket = udp.UdpSocket.init();
         const bind_addr = w32.sockaddr_in{
             .sin_port = w32.htons(local_port),
-            .sin_addr = 0x00000000,
+            .sin_addr = if (scope == .loopback) 0x0100007f else 0,
         };
-        _ = conn.socket.bind(bind_addr);
-        conn.peer_addr = w32.sockaddr_in{};
+        _ = self.socket.bind(bind_addr);
+        self.peer_addr = w32.sockaddr_in{};
 
-        generateRandomCid(&conn.local_cids[0]);
-        conn.local_cid_count = 1;
-        conn.remote_cid_count = 0;
+        generateRandomCid(&self.local_cids[0]);
+        self.local_cid_count = 1;
+        self.remote_cid_count = 0;
 
-        conn.version = @intFromEnum(packet.Version.quic_v1);
+        self.version = @backingInt(packet.Version.quic_v1);
 
         // Advertise both v1 and v2 in version_information (RFC 9368 §4)
-        conn.local_params.version_info_len = buildVersionInfo(
-            conn.version,
-            &conn.local_params.version_info,
+        self.local_params.version_info_len = buildVersionInfo(
+            self.version,
+            &self.local_params.version_info,
         );
 
         // RFC 9000 §18.2: initial_source_connection_id = our local CID
         // (original_destination_connection_id is set when the first Initial arrives)
-        const slen: u8 = @intCast(@min(conn.local_cids[0].len, @as(u8, 20)));
-        @memcpy(conn.local_params.initial_source_connection_id[0..slen], conn.local_cids[0].buf[0..slen]);
-        conn.local_params.initial_source_connection_id_len = slen;
-
-        return conn;
+        const slen: u8 = @intCast(@min(self.local_cids[0].len, @as(u8, 20)));
+        @memcpy(self.local_params.initial_source_connection_id[0..slen], self.local_cids[0].buf[0..slen]);
+        self.local_params.initial_source_connection_id_len = slen;
     }
 
     /// Common initialization shared by client and server.
-    fn initCommon(self: *Connection, stream_storage: *streams.StreamArray, is_server: bool) void {
+    fn initCommon(self: *Connection, stream_storage: anytype, is_server: bool) void {
+        self.address_scope = .unrestricted;
         self.state = .idle;
         self.is_server = is_server;
         self.version = 0;
@@ -602,16 +630,30 @@ pub const Connection = struct {
         self.peer_params = .{};
 
         self.client_initial_ks = .{};
+        self.peer_handshake_ks = .{};
+        self.peer_app_ks = .{};
+        self.client_initiated = false;
 
-        self.tls = transport_crypto.TlsEngine.init(is_server);
+        self.tls.initInPlace(is_server);
 
         var freq: w32.LARGE_INTEGER = .{};
         _ = w32.QueryPerformanceFrequency(&freq);
         const qpc_freq: u64 = if (freq.QuadPart > 0) @intCast(freq.QuadPart) else 1_000_000;
         self.recovery_engine.initInPlace(qpc_freq);
 
-        self.stream_storage = stream_storage;
+        self.stream_storage = &stream_storage.items;
         self.stream_mgr.init(stream_storage, is_server);
+        // Advertise only the receive budget actually backed by caller storage.
+        // Keep the historical default connection window for the default profile.
+        const stream_window = stream_storage.items[0].recv_buf.buf.len - 1;
+        self.local_params.initial_max_stream_data_bidi_local = stream_window;
+        self.local_params.initial_max_stream_data_bidi_remote = stream_window;
+        self.local_params.initial_max_stream_data_uni = stream_window;
+        // Divide shared slots between the two stream directions: their sum must fit.
+        self.local_params.initial_max_streams_bidi = (stream_storage.items.len + 1) / 2;
+        self.local_params.initial_max_streams_uni = stream_storage.items.len / 2;
+        self.local_params.initial_max_data = @min(@as(u64, 1048576), stream_window * stream_storage.items.len);
+        self.stream_mgr.conn_recv_window = self.local_params.initial_max_data;
         self.datagrams = datagram.DatagramHandler.init();
         self.datagrams.enabled = true;
         self.datagrams.max_size = 1200;
@@ -658,18 +700,22 @@ pub const Connection = struct {
 
         // Terminal states — return immediately
         if (self.state == .closed) return .closed;
+        if (!self.is_server and !addressAllowed(self.address_scope, self.peer_addr.sin_addr)) {
+            self.state = .closed;
+            return .closed;
+        }
 
         // ── Server idle: listen for incoming Initial packets ──
         if (self.state == .idle and self.is_server) {
             const idle_recv = self.socket.recv(&self.recv_buf);
-            if (idle_recv.err == .none and idle_recv.bytes_read > 0) {
+            if (idle_recv.err == .none and idle_recv.bytes_read > 0 and addressAllowed(self.address_scope, idle_recv.src_addr.sin_addr)) {
                 const idle_hdr = packet.parseHeader(self.recv_buf[0..idle_recv.bytes_read]);
                 if (idle_hdr.err == .none and idle_hdr.header.is_long and
                     idle_hdr.header.pkt_type == .initial)
                 {
                     // Valid Initial received — transition to handshaking
                     self.state = .handshaking;
-                    @atomicStore(u8, &self.telem.conn_state, @intFromEnum(ConnState.handshaking), .monotonic);
+                    @atomicStore(u8, &self.telem.conn_state, @backingInt(ConnState.handshaking), .monotonic);
                     self.peer_addr = idle_recv.src_addr;
                     self.last_recv_tick = now_tick;
                     self.telem.recordReceived(idle_recv.bytes_read);
@@ -713,7 +759,7 @@ pub const Connection = struct {
                     self.client_initial_ks = client_ks;
 
                     // Install Initial encryption keys (server uses server_ks to encrypt, client_ks to decrypt)
-                    const lvl_idx = @intFromEnum(transport_crypto.EncryptionLevel.initial);
+                    const lvl_idx = @backingInt(transport_crypto.EncryptionLevel.initial);
 
                     // Process the Initial packet inline (decrypt + dispatch)
                     // Install client keys for decryption of the incoming Initial
@@ -747,7 +793,7 @@ pub const Connection = struct {
                         );
                         if (decrypt_err == .none) {
                             const space = self.spaceFromLevel(level);
-                            const s_idx = @intFromEnum(space);
+                            const s_idx = @backingInt(space);
                             if (pkt_number > self.largest_recv_pkt[s_idx]) {
                                 self.largest_recv_pkt[s_idx] = pkt_number;
                             }
@@ -779,6 +825,21 @@ pub const Connection = struct {
                 }
             }
             if (self.state == .idle) return .idle;
+        } else if (self.state == .idle and !self.is_server) {
+            // ── Client idle: initiate the handshake (inverse of the server
+            //    branch). First tick only: build ClientHello, derive client
+            //    Initial keys, transition to handshaking, then fall through to
+            //    the send phase which assembles + sends the padded Initial.
+            if (!self.client_initiated) {
+                self.initiateClientHandshake();
+                self.client_initiated = true;
+                self.state = .handshaking;
+                @atomicStore(u8, &self.telem.conn_state, @backingInt(ConnState.handshaking), .monotonic);
+                self.last_recv_tick = now_tick;
+                // fall through to send phase below
+            } else {
+                return .idle;
+            }
         } else if (self.state == .idle) {
             return .idle;
         }
@@ -789,7 +850,7 @@ pub const Connection = struct {
         if (self.state == .connected or self.state == .handshaking) {
             if (self.isTimedOut(now_tick)) {
                 self.state = .closed;
-                @atomicStore(u8, &self.telem.conn_state, @intFromEnum(ConnState.closed), .monotonic);
+                @atomicStore(u8, &self.telem.conn_state, @backingInt(ConnState.closed), .monotonic);
                 return .closed;
             }
         }
@@ -798,7 +859,7 @@ pub const Connection = struct {
         if (self.state == .draining) {
             if (self.draining_end_tick > 0 and now_tick >= self.draining_end_tick) {
                 self.state = .closed;
-                @atomicStore(u8, &self.telem.conn_state, @intFromEnum(ConnState.closed), .monotonic);
+                @atomicStore(u8, &self.telem.conn_state, @backingInt(ConnState.closed), .monotonic);
                 return .closed;
             }
         }
@@ -806,82 +867,19 @@ pub const Connection = struct {
         // ── Receive phase ──
 
         const recv_result = self.socket.recv(&self.recv_buf);
-        if (recv_result.err == .none and recv_result.bytes_read > 0) {
+        if (recv_result.err == .none and recv_result.bytes_read > 0 and addressAllowed(self.address_scope, recv_result.src_addr.sin_addr)) {
             const recv_len = recv_result.bytes_read;
             self.last_recv_tick = now_tick;
             self.telem.recordReceived(recv_len);
 
-            // Determine encryption level from packet header
-            const hdr_result = packet.parseHeader(self.recv_buf[0..recv_len]);
-            if (hdr_result.err == .none) {
-                const hdr = hdr_result.header;
-                const level = self.levelFromHeader(&hdr);
-
-                // Handle 0-RTT packets on server side
-                if (hdr.is_long and hdr.pkt_type == .zero_rtt and self.is_server) {
-                    _ = self.handleZeroRttPacket(self.recv_buf[0..recv_len], &hdr, now_tick);
-                } else {
-
-                    // For incoming Initial packets during handshaking, temporarily swap to
-                    // client Initial keys (server keys are installed for sending after first Initial).
-                    const need_key_swap = (level == .initial and self.client_initial_ks.valid);
-                    const lvl_idx_recv = @intFromEnum(transport_crypto.EncryptionLevel.initial);
-                    var saved_server_ks: transport_crypto.KeySet = .{};
-                    if (need_key_swap) {
-                        saved_server_ks = self.tls.keys[lvl_idx_recv];
-                        self.tls.keys[lvl_idx_recv] = self.client_initial_ks;
-                    }
-
-                    // Unprotect header and decrypt payload
-                    const pn_offset = hdr.payload_offset;
-                    self.tls.unprotectHeader(level, self.recv_buf[0..recv_len], pn_offset);
-
-                    // Re-read packet number after header unprotection
-                    const pn_len: u16 = (self.recv_buf[0] & 0x03) + 1;
-                    var pkt_number: u32 = 0;
-                    for (0..pn_len) |i| {
-                        pkt_number = (pkt_number << 8) | self.recv_buf[pn_offset + @as(u16, @intCast(i))];
-                    }
-
-                    const payload_start = pn_offset + pn_len;
-                    const payload_len: u16 = if (hdr.is_long)
-                        hdr.payload_len -| pn_len
-                    else if (recv_len > payload_start)
-                        recv_len - payload_start
-                    else
-                        0;
-
-                    if (payload_len > 0) {
-                        const decrypt_err = self.tls.decrypt(
-                            level,
-                            pkt_number,
-                            self.recv_buf[0..recv_len],
-                            payload_start,
-                            payload_len,
-                        );
-
-                        if (decrypt_err == .none) {
-                            // Update largest received packet number
-                            const space = self.spaceFromLevel(level);
-                            const s_idx = @intFromEnum(space);
-                            if (pkt_number > self.largest_recv_pkt[s_idx]) {
-                                self.largest_recv_pkt[s_idx] = pkt_number;
-                            }
-
-                            // Strip AEAD tag (16 bytes) from payload for frame parsing
-                            const frame_len: u16 = if (payload_len >= 16) payload_len - 16 else 0;
-
-                            // Parse and dispatch frames
-                            self.dispatchFrames(self.recv_buf[0..recv_len], payload_start, frame_len, space, now_tick);
-                        }
-                        // Decrypt failure: silently discard per RFC 9000 §12.1
-                    }
-
-                    // Restore server Initial keys for sending
-                    if (need_key_swap) {
-                        self.tls.keys[lvl_idx_recv] = saved_server_ks;
-                    }
-                } // end else (non-0-RTT path)
+            // A single UDP datagram may carry multiple coalesced QUIC packets
+            // (RFC 9000 §12.2) — e.g. the server coalesces ServerHello (Initial)
+            // + the EE/Cert/CV/Finished flight (Handshake). Process each in turn.
+            var pkt_start: u16 = 0;
+            while (pkt_start < recv_len) {
+                const consumed = self.processReceivedPacket(pkt_start, recv_len, now_tick);
+                if (consumed == 0) break;
+                pkt_start += consumed;
             }
         }
 
@@ -940,6 +938,170 @@ pub const Connection = struct {
         return self.state;
     }
 
+    /// Process one QUIC packet starting at `pkt_start` in recv_buf, returning
+    /// the number of bytes consumed (so the caller can advance to the next
+    /// coalesced packet). Returns 0 if the packet cannot be parsed. Header
+    /// protection and AEAD operate on the sub-slice recv_buf[pkt_start..end]
+    /// with offsets relative to that slice.
+    fn processReceivedPacket(self: *Connection, pkt_start: u16, end: u16, now_tick: u64) u16 {
+        const seg = self.recv_buf[pkt_start..end];
+        const hdr_result = packet.parseHeader(seg);
+        if (hdr_result.err != .none) return 0;
+        const hdr = hdr_result.header;
+        const level = self.levelFromHeader(&hdr);
+
+        // Total bytes this packet occupies in the datagram.
+        // Long header: payload_offset + payload_len (Length field covers PN+payload+tag).
+        // Short header (1-RTT): the rest of the datagram.
+        const seg_len: u16 = @intCast(seg.len);
+        const consumed: u16 = if (hdr.is_long)
+            @min(hdr.payload_offset + hdr.payload_len, seg_len)
+        else
+            seg_len;
+        if (consumed == 0) return 0;
+
+        // 0-RTT (server side) handled separately; it consumes the rest.
+        if (hdr.is_long and hdr.pkt_type == .zero_rtt and self.is_server) {
+            _ = self.handleZeroRttPacket(seg, &hdr, now_tick);
+            return consumed;
+        }
+
+        // QUIC removes packet protection with the PEER's traffic secret. Swap in
+        // the peer-direction keys around decrypt at every level (MED-8).
+        const peer_ks: transport_crypto.KeySet = switch (level) {
+            .initial => self.client_initial_ks,
+            .handshake => self.peer_handshake_ks,
+            .one_rtt => self.peer_app_ks,
+            .zero_rtt => .{},
+        };
+        const need_key_swap = peer_ks.valid;
+        const lvl_idx_recv = @backingInt(level);
+        var saved_own_ks: transport_crypto.KeySet = .{};
+        if (need_key_swap) {
+            saved_own_ks = self.tls.keys[lvl_idx_recv];
+            self.tls.keys[lvl_idx_recv] = peer_ks;
+        }
+
+        const pn_offset = hdr.payload_offset;
+        self.tls.unprotectHeader(level, self.recv_buf[pkt_start .. pkt_start + consumed], pn_offset);
+
+        const pn_len: u16 = (self.recv_buf[pkt_start] & 0x03) + 1;
+        var pkt_number: u32 = 0;
+        for (0..pn_len) |i| {
+            pkt_number = (pkt_number << 8) | self.recv_buf[pkt_start + pn_offset + @as(u16, @intCast(i))];
+        }
+
+        const payload_start = pn_offset + pn_len;
+        const payload_len: u16 = if (hdr.is_long)
+            hdr.payload_len -| pn_len
+        else if (consumed > payload_start)
+            consumed - payload_start
+        else
+            0;
+
+        if (payload_len > 0) {
+            const decrypt_err = self.tls.decrypt(
+                level,
+                pkt_number,
+                self.recv_buf[pkt_start .. pkt_start + consumed],
+                payload_start,
+                payload_len,
+            );
+            if (decrypt_err == .none) {
+                const space = self.spaceFromLevel(level);
+                const s_idx = @backingInt(space);
+                if (pkt_number > self.largest_recv_pkt[s_idx]) {
+                    self.largest_recv_pkt[s_idx] = pkt_number;
+                }
+                const frame_len: u16 = if (payload_len >= 16) payload_len - 16 else 0;
+                self.dispatchFrames(self.recv_buf[pkt_start .. pkt_start + consumed], payload_start, frame_len, space, now_tick);
+            }
+            // Decrypt failure: silently discard per RFC 9000 §12.1
+        }
+
+        if (need_key_swap) {
+            self.tls.keys[lvl_idx_recv] = saved_own_ks;
+        }
+
+        return consumed;
+    }
+
+    // ── Client handshake initiation (FR3) ──
+
+    /// Build the ClientHello, place it as Initial-level CRYPTO, and derive the
+    /// client's own Initial keys. Mirror of the server idle branch, inverted.
+    /// The DCID used for key derivation is EXACTLY the CID assembleSendPacket
+    /// writes as the Initial long-header DCID (MED-4):
+    /// self.remote_cids[self.active_remote_cid].
+    fn initiateClientHandshake(self: *Connection) void {
+        // Encode our local transport params into the tls13 engine so the
+        // ClientHello carries the 0x39 extension.
+        var tp_buf: [512]u8 = @as([512]u8, @splat(0));
+        const tp_len = encodeTransportParams(&self.local_params, &tp_buf);
+        if (tp_len > 0) {
+            self.setTlsTransportParams(tp_buf[0..tp_len]);
+        }
+
+        // Build the ClientHello into the embedded engine's output_buf.
+        const err = self.tls.tls13_engine.buildClientHello();
+        if (err != .none) {
+            writeStdout("CLIENT INIT: buildClientHello failed\n");
+            return;
+        }
+        const ch_len = self.tls.tls13_engine.output_len;
+        if (ch_len > 0 and ch_len <= self.tls.initial_send_buf.len) {
+            @memcpy(self.tls.initial_send_buf[0..ch_len], self.tls.tls13_engine.output_buf[0..ch_len]);
+            self.tls.initial_send_len = ch_len;
+        }
+
+        // Derive client Initial keys from the DCID we will put in the Initial
+        // long header (RFC 9001 §5.2). Install client_ks for sending; retain it
+        // so subsequent Initial recv/decrypt uses it, mirroring the server.
+        const dcid_slice = if (self.remote_cid_count > 0)
+            self.remote_cids[self.active_remote_cid].slice()
+        else
+            self.local_cids[self.active_local_cid].slice();
+
+        const client_ks = transport_crypto.deriveInitialKeys(dcid_slice, false, self.version);
+        const server_ks = transport_crypto.deriveInitialKeys(dcid_slice, true, self.version);
+        const lvl_idx = @backingInt(transport_crypto.EncryptionLevel.initial);
+        // Client encrypts its Initial with client_ks and decrypts the server's
+        // Initial with server_ks. Install client_ks for sending; the receive
+        // phase swaps in the peer (server) keys via peer_initial handling below.
+        self.tls.keys[lvl_idx] = client_ks;
+        // Retain the peer-direction Initial keys so the recv path can decrypt
+        // the server's Initial (ServerHello). We reuse client_initial_ks as the
+        // "peer Initial keys" slot, consistent with the existing swap logic:
+        // for a client, the peer (server) direction is server_ks.
+        self.client_initial_ks = server_ks;
+    }
+
+    /// Install QUIC Handshake/1-RTT keys from the embedded tls13 engine
+    /// (Option B — same on every platform). QUIC protects with the sender's
+    /// traffic secret and removes protection with the peer's. We put OUR
+    /// direction into self.tls.keys[level] (send) and retain the PEER direction
+    /// in peer_handshake_ks / peer_app_ks for the recv key-swap. Peer direction
+    /// is the opposite of self.is_server.
+    fn syncTls13Keys(self: *Connection) void {
+        const eng = &self.tls.tls13_engine;
+
+        if (eng.client_handshake_keys.valid and eng.server_handshake_keys.valid) {
+            const hs_lvl = @backingInt(transport_crypto.EncryptionLevel.handshake);
+            const own = if (self.is_server) eng.server_handshake_keys else eng.client_handshake_keys;
+            const peer = if (self.is_server) eng.client_handshake_keys else eng.server_handshake_keys;
+            self.tls.keys[hs_lvl] = toKeySet(own);
+            self.peer_handshake_ks = toKeySet(peer);
+        }
+
+        if (eng.client_app_keys.valid and eng.server_app_keys.valid) {
+            const app_lvl = @backingInt(transport_crypto.EncryptionLevel.one_rtt);
+            const own = if (self.is_server) eng.server_app_keys else eng.client_app_keys;
+            const peer = if (self.is_server) eng.client_app_keys else eng.server_app_keys;
+            self.tls.keys[app_lvl] = toKeySet(own);
+            self.peer_app_ks = toKeySet(peer);
+        }
+    }
+
     // ── isTimedOut ──
 
     /// Check if the idle timeout has expired.
@@ -992,13 +1154,13 @@ pub const Connection = struct {
 
                 .ping => {
                     // PING: mark ACK needed for this packet number space
-                    self.ack_needed[@intFromEnum(space)] = true;
+                    self.ack_needed[@backingInt(space)] = true;
                 },
 
                 .ack => |ack| {
                     // ACK → recovery engine
                     // Convert conn.PktNumSpace to recovery.PktNumSpace (same layout, separate types)
-                    const recovery_space: recovery.PktNumSpace = @enumFromInt(@intFromEnum(space));
+                    const recovery_space: recovery.PktNumSpace = @fromBackingInt(@intCast(@backingInt(space)));
                     const ack_result = self.recovery_engine.onAckReceived(
                         recovery_space,
                         ack.largest_acked,
@@ -1018,7 +1180,7 @@ pub const Connection = struct {
                 .crypto => |crypto_frame| {
                     // CRYPTO stream reassembly via standalone module (RFC 9000 §19.6)
                     const level = self.levelFromSpace(space);
-                    const s_idx = @intFromEnum(space);
+                    const s_idx = @backingInt(space);
                     const data_end = crypto_frame.data_offset + crypto_frame.data_len;
 
                     if (data_end <= buf.len and crypto_frame.data_len > 0) {
@@ -1040,14 +1202,29 @@ pub const Connection = struct {
                             if (avail == 0) {
                                 writeStdout("CRYPTO: recv ok but avail=0\n");
                             }
+                            // The TLS 1.3 client expects the server's Handshake
+                            // flight (EE + Certificate + CertificateVerify +
+                            // server Finished) as ONE contiguous buffer. When the
+                            // embedded tls13 client is awaiting that flight, feed
+                            // ALL reassembled bytes at once instead of one TLS
+                            // message at a time.
+                            const feed_whole_flight = !self.tls.is_server and
+                                self.tls.tls13_engine.state == .wait_server_finished;
+
                             if (avail >= 4) {
                                 // Read TLS header to determine message length
                                 var hdr: [4]u8 = undefined;
                                 _ = cs.read(&hdr);
-                                const msg_len: u16 = @intCast(@min(
+                                const single_msg_len: u16 = @intCast(@min(
                                     (@as(u32, hdr[1]) << 16 | @as(u32, hdr[2]) << 8 | @as(u32, hdr[3])) + 4,
                                     crypto_stream.buf_size,
                                 ));
+                                // Feed the whole reassembled flight for the client,
+                                // otherwise exactly one TLS message.
+                                const msg_len: u16 = if (feed_whole_flight)
+                                    @intCast(@min(avail, @as(usize, crypto_stream.buf_size)))
+                                else
+                                    single_msg_len;
 
                                 if (avail >= msg_len) {
                                     var msg_buf: [8192]u8 = undefined;
@@ -1056,52 +1233,21 @@ pub const Connection = struct {
 
                                     // Feed to TLS engine
                                     const crypto_data = msg_buf[0..read_len];
+                                    if (trace_enabled) {
+                                        writeStdout("TLSINPUT:");
+                                        for (crypto_data) |byte| writeHexU8(byte);
+                                        writeStdout("\n");
+                                    }
                                     const hs_result = self.tls.feedCryptoData(level, crypto_data);
 
-                                    // Sync TLS 1.3 derived keys into the connection's key slots.
-                                    if (@hasDecl(w32, "getTls13Engine")) {
-                                        var cred_h: w32.CredHandle = @bitCast(self.tls.cred_handle);
-                                        if (w32.getTls13Engine(&cred_h)) |engine| {
-                                            if (engine.server_handshake_keys.valid) {
-                                                const hs_lvl = @intFromEnum(transport_crypto.EncryptionLevel.handshake);
-                                                self.tls.keys[hs_lvl] = .{
-                                                    .key = engine.server_handshake_keys.key,
-                                                    .iv = engine.server_handshake_keys.iv,
-                                                    .hp_key = engine.server_handshake_keys.hp_key,
-                                                    .valid = true,
-                                                };
-                                                writeStdout("KEY SYNC: handshake keys installed key=");
-                                                writeHexU8(engine.server_handshake_keys.key[0]);
-                                                writeHexU8(engine.server_handshake_keys.key[1]);
-                                                writeHexU8(engine.server_handshake_keys.key[2]);
-                                                writeHexU8(engine.server_handshake_keys.key[3]);
-                                                writeStdout(" iv=");
-                                                writeHexU8(engine.server_handshake_keys.iv[0]);
-                                                writeHexU8(engine.server_handshake_keys.iv[1]);
-                                                writeHexU8(engine.server_handshake_keys.iv[2]);
-                                                writeHexU8(engine.server_handshake_keys.iv[3]);
-                                                writeStdout("\n");
-                                            } else {
-                                                writeStdout("KEY SYNC: engine.server_handshake_keys NOT valid\n");
-                                            }
-                                            if (engine.server_app_keys.valid) {
-                                                const app_lvl = @intFromEnum(transport_crypto.EncryptionLevel.one_rtt);
-                                                self.tls.keys[app_lvl] = .{
-                                                    .key = engine.server_app_keys.key,
-                                                    .iv = engine.server_app_keys.iv,
-                                                    .hp_key = engine.server_app_keys.hp_key,
-                                                    .valid = true,
-                                                };
-                                                writeStdout("KEY SYNC: app keys installed\n");
-                                            }
-                                        } else {
-                                            writeStdout("KEY SYNC FAIL: getTls13Engine returned null, cred[0]=");
-                                            writeHexU64(self.tls.cred_handle[0]);
-                                            writeStdout("\n");
-                                        }
-                                    } else {
-                                        writeStdout("KEY SYNC FAIL: no getTls13Engine decl\n");
-                                    }
+                                    // Sync TLS 1.3 derived keys from the embedded
+                                    // tls13 engine into the connection's key slots
+                                    // (Option B — platform-independent, FR4). We
+                                    // install OUR-direction keys for sending into
+                                    // self.tls.keys[level] and retain the PEER
+                                    // direction for the recv key-swap. Peer
+                                    // direction = opposite of self.is_server.
+                                    self.syncTls13Keys();
 
                                     // Also log feedCryptoData result
                                     if (hs_result.output.has_data) {
@@ -1117,14 +1263,10 @@ pub const Connection = struct {
                                     // Route TLS output to send buffers (split Initial/Handshake per RFC 9001 §4.1)
                                     if (hs_result.output.has_data and hs_result.output.data_len > 0) {
                                         const out_len = hs_result.output.data_len;
-                                        // Check if we have a ServerHello split point from Tls13Engine
-                                        var sh_len: u16 = 0;
-                                        if (@hasDecl(w32, "getTls13Engine")) {
-                                            var cred_h2: w32.CredHandle = @bitCast(self.tls.cred_handle);
-                                            if (w32.getTls13Engine(&cred_h2)) |eng| {
-                                                sh_len = eng.server_hello_len;
-                                            }
-                                        }
+                                        // ServerHello split point from the embedded tls13 engine
+                                        // (server-only; the client's output is a single
+                                        // Finished at Handshake level).
+                                        const sh_len: u16 = if (self.is_server) self.tls.tls13_engine.server_hello_len else 0;
                                         if (sh_len > 0 and sh_len < out_len) {
                                             // ServerHello → Initial CRYPTO, rest → Handshake CRYPTO
                                             if (sh_len <= self.tls.initial_send_buf.len) {
@@ -1162,7 +1304,7 @@ pub const Connection = struct {
                                     if (hs_result.complete) {
                                         if (self.state == .handshaking) {
                                             self.state = .connected;
-                                            @atomicStore(u8, &self.telem.conn_state, @intFromEnum(ConnState.connected), .monotonic);
+                                            @atomicStore(u8, &self.telem.conn_state, @backingInt(ConnState.connected), .monotonic);
                                             // Server MUST send HANDSHAKE_DONE (RFC 9001 §4.1.2)
                                             if (self.is_server) {
                                                 self.pending_handshake_done = true;
@@ -1174,6 +1316,9 @@ pub const Connection = struct {
                                                 if (tp_result.err == .none) {
                                                     self.peer_params = tp_result.params;
                                                     self.stream_mgr.conn_send_max = tp_result.params.initial_max_data;
+                                                    self.stream_mgr.peer_bidi_local_window = tp_result.params.initial_max_stream_data_bidi_local;
+                                                    self.stream_mgr.peer_bidi_remote_window = tp_result.params.initial_max_stream_data_bidi_remote;
+                                                    self.stream_mgr.peer_uni_window = tp_result.params.initial_max_stream_data_uni;
                                                     self.stream_mgr.max_bidi_streams = tp_result.params.initial_max_streams_bidi;
                                                     self.stream_mgr.max_uni_streams = tp_result.params.initial_max_streams_uni;
                                                     if (tp_result.params.max_datagram_frame_size > 0) {
@@ -1192,28 +1337,50 @@ pub const Connection = struct {
                                     if (hs_result.err != .none) {
                                         if (self.state == .handshaking) {
                                             self.state = .closed;
-                                            @atomicStore(u8, &self.telem.conn_state, @intFromEnum(ConnState.closed), .monotonic);
+                                            @atomicStore(u8, &self.telem.conn_state, @backingInt(ConnState.closed), .monotonic);
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    self.ack_needed[@intFromEnum(space)] = true;
+                    self.ack_needed[@backingInt(space)] = true;
                 },
 
-                .stream => {
-                    // STREAM → stream manager
-                    self.stream_mgr.onStreamFrame(fr.frame);
-                    self.ack_needed[@intFromEnum(space)] = true;
+                .stream => |sf| {
+                    // STREAM → stream manager. The actual payload must be COPIED
+                    // out of the packet buffer into the stream's recv ring (via
+                    // onStreamData, which also advances recv_offset / flow
+                    // control and handles FIN) so readFromStream can deliver it
+                    // — parallels the DATAGRAM inbound-copy. onStreamFrame alone
+                    // is metadata-only and would drop the bytes.
+                    const sdata_end = sf.data_offset + sf.data_len;
+                    if (sf.data_len > 0 and sdata_end <= buf.len) {
+                        self.stream_mgr.onStreamData(
+                            sf.stream_id,
+                            sf.offset,
+                            buf[sf.data_offset..sdata_end],
+                            sf.fin,
+                        );
+                    } else {
+                        // No payload (or out-of-bounds): fall back to the
+                        // metadata path for FIN/flow-control bookkeeping.
+                        self.stream_mgr.onStreamFrame(fr.frame);
+                    }
+                    self.ack_needed[@backingInt(space)] = true;
                 },
 
                 .datagram => |dg| {
-                    // DATAGRAM → datagram handler
+                    // DATAGRAM → datagram handler. COPY the validated payload
+                    // out of recv_buf into the inbound ring (FR5.2) so it
+                    // survives the next socket recv; pollGossip drains it.
                     const dg_end = dg.data_offset + dg.data_len;
                     if (dg_end <= buf.len) {
-                        _ = self.datagrams.onReceive(buf[dg.data_offset..dg_end]);
+                        if (self.datagrams.onReceive(buf[dg.data_offset..dg_end])) |payload| {
+                            _ = self.datagrams.enqueueReceived(payload);
+                        }
                     }
+                    self.ack_needed[@backingInt(space)] = true;
                 },
 
                 .max_data => |md| {
@@ -1234,14 +1401,14 @@ pub const Connection = struct {
 
                 .reset_stream => |rs| {
                     self.stream_mgr.onResetStream(rs.stream_id, rs.error_code);
-                    self.ack_needed[@intFromEnum(space)] = true;
+                    self.ack_needed[@backingInt(space)] = true;
                 },
 
                 .connection_close => {
                     // CONNECTION_CLOSE → transition to draining
                     if (self.state != .draining and self.state != .closed) {
                         self.state = .draining;
-                        @atomicStore(u8, &self.telem.conn_state, @intFromEnum(ConnState.draining), .monotonic);
+                        @atomicStore(u8, &self.telem.conn_state, @backingInt(ConnState.draining), .monotonic);
                         // Drain timer = 3 × PTO
                         const pto = self.recovery_engine.getPto();
                         self.draining_end_tick = now_tick + 3 * pto;
@@ -1279,7 +1446,7 @@ pub const Connection = struct {
                     // HANDSHAKE_DONE: confirm handshake complete (client side)
                     if (!self.is_server and self.state == .handshaking) {
                         self.state = .connected;
-                        @atomicStore(u8, &self.telem.conn_state, @intFromEnum(ConnState.connected), .monotonic);
+                        @atomicStore(u8, &self.telem.conn_state, @backingInt(ConnState.connected), .monotonic);
                     }
                 },
 
@@ -1411,7 +1578,7 @@ pub const Connection = struct {
 
         // Transition to draining
         self.state = .draining;
-        @atomicStore(u8, &self.telem.conn_state, @intFromEnum(ConnState.draining), .monotonic);
+        @atomicStore(u8, &self.telem.conn_state, @backingInt(ConnState.draining), .monotonic);
 
         // Drain timer = 3 × PTO (RFC 9000 §10.2)
         const pto = self.recovery_engine.getPto();
@@ -1423,7 +1590,7 @@ pub const Connection = struct {
     /// Clean up all connection resources: close socket, release TLS handles,
     /// zero sensitive key material, and set state to closed.
     /// Feed an externally-received packet into this connection and produce response(s).
-    /// 
+    ///
     /// For servers with a shared listen socket: instead of using tick() (which reads
     /// from the connection's internal socket), call this function with the raw packet
     /// data received on the listen socket. It performs the full recv→parse→decrypt→
@@ -1438,10 +1605,11 @@ pub const Connection = struct {
     /// Returns the connection state after processing.
     pub fn feedAndRespond(self: *Connection, packet_data: []const u8, src_addr: w32.sockaddr_in) ConnState {
         self.last_send_len = 0;
+        if (!addressAllowed(self.address_scope, src_addr.sin_addr)) return self.state;
         self.peer_addr = src_addr;
 
         writeStdout("feedAndRespond: state=");
-        writeHexU8(@intFromEnum(self.state));
+        writeHexU8(@backingInt(self.state));
         writeStdout(" len=");
         writeHexU16(@intCast(packet_data.len));
         writeStdout("\n");
@@ -1462,7 +1630,7 @@ pub const Connection = struct {
         // Handle idle server receiving Initial
         if (self.state == .idle and self.is_server and hdr.is_long and hdr.pkt_type == .initial) {
             self.state = .handshaking;
-            @atomicStore(u8, &self.telem.conn_state, @intFromEnum(ConnState.handshaking), .monotonic);
+            @atomicStore(u8, &self.telem.conn_state, @backingInt(ConnState.handshaking), .monotonic);
             self.last_recv_tick = now_tick;
             self.telem.recordReceived(@intCast(packet_data.len));
 
@@ -1498,7 +1666,7 @@ pub const Connection = struct {
             const dcid_slice = hdr.dst_cid.slice();
             const client_ks = transport_crypto.deriveInitialKeys(dcid_slice, false, self.version);
             const server_ks = transport_crypto.deriveInitialKeys(dcid_slice, true, self.version);
-            const lvl_idx = @intFromEnum(transport_crypto.EncryptionLevel.initial);
+            const lvl_idx = @backingInt(transport_crypto.EncryptionLevel.initial);
 
             // Retain client Initial keys for decrypting subsequent Initial packets
             self.client_initial_ks = client_ks;
@@ -1528,7 +1696,7 @@ pub const Connection = struct {
                 const decrypt_err = self.tls.decrypt(level, pkt_number, self.recv_buf[0..pkt_len], payload_start, payload_len);
                 if (decrypt_err == .none) {
                     const space = self.spaceFromLevel(level);
-                    const s_idx = @intFromEnum(space);
+                    const s_idx = @backingInt(space);
                     if (pkt_number > self.largest_recv_pkt[s_idx]) {
                         self.largest_recv_pkt[s_idx] = pkt_number;
                     }
@@ -1539,7 +1707,6 @@ pub const Connection = struct {
 
             // Install server Initial keys for sending
             self.tls.keys[lvl_idx] = server_ks;
-
         } else if (self.state == .handshaking or self.state == .connected) {
             // Process subsequent packets (already handshaking)
             self.last_recv_tick = now_tick;
@@ -1550,14 +1717,20 @@ pub const Connection = struct {
 
             const level = self.levelFromHeader(&hdr);
 
-            // For incoming Initial packets during handshaking, temporarily swap to client
-            // Initial keys (server keys are installed for sending after the first Initial).
-            const need_key_swap = (level == .initial and self.client_initial_ks.valid);
-            const lvl_idx_recv = @intFromEnum(transport_crypto.EncryptionLevel.initial);
-            var saved_server_ks: transport_crypto.KeySet = .{};
+            // Swap in the PEER-direction keys around decrypt at every level
+            // (MED-8), mirroring the tick() recv path.
+            const peer_ks: transport_crypto.KeySet = switch (level) {
+                .initial => self.client_initial_ks,
+                .handshake => self.peer_handshake_ks,
+                .one_rtt => self.peer_app_ks,
+                .zero_rtt => .{},
+            };
+            const need_key_swap = peer_ks.valid;
+            const lvl_idx_recv = @backingInt(level);
+            var saved_own_ks: transport_crypto.KeySet = .{};
             if (need_key_swap) {
-                saved_server_ks = self.tls.keys[lvl_idx_recv];
-                self.tls.keys[lvl_idx_recv] = self.client_initial_ks;
+                saved_own_ks = self.tls.keys[lvl_idx_recv];
+                self.tls.keys[lvl_idx_recv] = peer_ks;
             }
 
             const pn_offset = hdr.payload_offset;
@@ -1581,7 +1754,7 @@ pub const Connection = struct {
                 const decrypt_err = self.tls.decrypt(level, pkt_number, self.recv_buf[0..pkt_len], payload_start, payload_len);
                 if (decrypt_err == .none) {
                     const space = self.spaceFromLevel(level);
-                    const s_idx = @intFromEnum(space);
+                    const s_idx = @backingInt(space);
                     if (pkt_number > self.largest_recv_pkt[s_idx]) {
                         self.largest_recv_pkt[s_idx] = pkt_number;
                     }
@@ -1590,9 +1763,9 @@ pub const Connection = struct {
                 }
             }
 
-            // Restore server Initial keys for sending
+            // Restore our own-direction keys for sending at this level.
             if (need_key_swap) {
-                self.tls.keys[lvl_idx_recv] = saved_server_ks;
+                self.tls.keys[lvl_idx_recv] = saved_own_ks;
             }
         }
 
@@ -1624,17 +1797,13 @@ pub const Connection = struct {
         return self.state;
     }
 
-        /// Load TLS certificate into this connection's TLS engine.
+    /// Load TLS certificate into this connection's TLS engine.
     /// cert_der: DER-encoded certificate bytes.
     /// key_raw: 32-byte raw ECDSA P-256 private key scalar.
     pub fn loadTlsCertificate(self: *Connection, cert_der: []const u8, key_raw: []const u8) bool {
-        if (@hasDecl(w32, "getTls13Engine")) {
-            var cred_h: w32.CredHandle = @bitCast(self.tls.cred_handle);
-            if (w32.getTls13Engine(&cred_h)) |engine| {
-                return engine.loadCertificate(cert_der, key_raw) == .none;
-            }
-        }
-        return false;
+        // Option B: load into the embedded tls13 engine directly (same on
+        // every platform — no win32-only getTls13Engine).
+        return self.tls.tls13_engine.loadCertificate(cert_der, key_raw) == .none;
     }
 
     /// Load TLS certificate from PEM-encoded strings (Let's Encrypt ECDSA P-256).
@@ -1642,15 +1811,8 @@ pub const Connection = struct {
     /// cert_pem: Full PEM certificate (-----BEGIN CERTIFICATE-----\n...\n-----END...).
     /// key_pem: PKCS#8 PEM private key (-----BEGIN PRIVATE KEY-----\n...\n-----END...).
     pub fn loadTlsCertificatePem(self: *Connection, cert_pem: []const u8, key_pem: []const u8) bool {
-        if (!@hasDecl(w32, "getTls13Engine")) {
-            writeStdout("CERT: no getTls13Engine decl\n");
-            return false;
-        }
-        var cred_h: w32.CredHandle = @bitCast(self.tls.cred_handle);
-        const engine = w32.getTls13Engine(&cred_h) orelse {
-            writeStdout("CERT: getTls13Engine returned null\n");
-            return false;
-        };
+        // Option B: load into the embedded tls13 engine directly.
+        const engine = &self.tls.tls13_engine;
 
         // Decode cert PEM → DER
         var cert_der: [4096]u8 = undefined;
@@ -1696,20 +1858,14 @@ pub const Connection = struct {
         }
     }
 
-    /// Set ALPN protocol for this connection's TLS engine.
+    /// Set ALPN protocol for this connection's TLS engine (mesh = "zpm").
     pub fn setTlsAlpn(self: *Connection, alpn: []const u8) void {
-        if (@hasDecl(w32, "setTlsAlpn")) {
-            var cred_h: w32.CredHandle = @bitCast(self.tls.cred_handle);
-            _ = w32.setTlsAlpn(&cred_h, alpn);
-        }
+        self.tls.tls13_engine.setAlpn(alpn);
     }
 
-    /// Set QUIC transport parameters for TLS engine.
+    /// Set QUIC transport parameters for the embedded tls13 engine.
     pub fn setTlsTransportParams(self: *Connection, params: []const u8) void {
-        if (@hasDecl(w32, "setTlsTransportParams")) {
-            var cred_h: w32.CredHandle = @bitCast(self.tls.cred_handle);
-            _ = w32.setTlsTransportParams(&cred_h, params);
-        }
+        self.tls.tls13_engine.setTransportParams(params);
     }
     pub fn deinit(self: *Connection) void {
         // Close the UDP socket
@@ -1773,7 +1929,7 @@ pub const Connection = struct {
         if (!self.is_server) return false;
 
         // Check if we have 0-RTT keys
-        if (!self.tls.keys[@intFromEnum(transport_crypto.EncryptionLevel.zero_rtt)].valid) {
+        if (!self.tls.keys[@backingInt(transport_crypto.EncryptionLevel.zero_rtt)].valid) {
             // No 0-RTT keys — reject
             self.zero_rtt_state = .rejected;
             self.zero_rtt_rejected = true;
@@ -1847,14 +2003,15 @@ pub const Connection = struct {
         if (hdr_result.err != .none) return;
         pos = hdr_result.len;
 
-        // Packet number (1 byte for simplicity)
-        const space_idx = @intFromEnum(PktNumSpace.application);
-        const pn: u8 = @truncate(self.next_pkt_num[space_idx]);
-        self.send_buf[pos] = pn;
-        // Encode pn_len in first byte
-        self.send_buf[0] = (self.send_buf[0] & 0xFC); // pn_len = 1 (0b00)
+        // Full packet number, matching the normal send path.
+        const space_idx = @backingInt(PktNumSpace.application);
+        const number = self.next_pkt_num[space_idx];
+        if (number > 0xffffffff) { self.state = .closed; return; }
+        const pn_len: u16 = if (number <= 0xff) 1 else if (number <= 0xffff) 2 else if (number <= 0xffffff) 3 else 4;
+        for (0..pn_len) |i| self.send_buf[pos + i] = @truncate(number >> @as(u6, @intCast((pn_len - 1 - i) * 8)));
+        self.send_buf[0] = (self.send_buf[0] & 0xFC) | @as(u8, @intCast(pn_len - 1));
         const pn_offset = pos;
-        pos += 1;
+        pos += pn_len;
 
         // Serialize CONNECTION_CLOSE frame with stored error code and reason
         const reason_len: u16 = self.close_reason_len;
@@ -1876,7 +2033,7 @@ pub const Connection = struct {
         }
 
         // Encrypt payload
-        const payload_start = pn_offset + 1;
+        const payload_start = pn_offset + pn_len;
         const payload_len = pos - payload_start;
         const encrypt_err = self.tls.encrypt(
             .one_rtt,
@@ -1908,14 +2065,18 @@ pub const Connection = struct {
         // Determine which space/level to use
         // During handshaking, we may need to send in Initial space (ACK to client Initial)
         // OR handshake space (ServerHello). Check Initial first if ack_needed.
-        const space: PktNumSpace = if (self.state == .handshaking and self.ack_needed[@intFromEnum(PktNumSpace.initial)])
+        const space: PktNumSpace = if (self.state == .handshaking and
+            (self.ack_needed[@backingInt(PktNumSpace.initial)] or self.tls.initial_send_len > 0))
+            // Initial space when an Initial ACK is pending OR there is Initial-
+            // level CRYPTO to send (the client's ClientHello, or the server's
+            // ServerHello before the client Initial is acked).
             .initial
         else if (self.state == .handshaking)
             .handshake
         else
             .application;
         const level = self.levelFromSpace(space);
-        const space_idx = @intFromEnum(space);
+        const space_idx = @backingInt(space);
 
         // Check if there's anything to send
         const has_ack = self.ack_needed[space_idx];
@@ -1974,12 +2135,16 @@ pub const Connection = struct {
         if (hdr_result.err != .none) return 0;
         pos = hdr_result.len;
 
-        // Packet number (1 byte)
-        const pn: u8 = @truncate(self.next_pkt_num[space_idx]);
-        self.send_buf[pos] = pn;
-        self.send_buf[0] = (self.send_buf[0] & 0xFC); // pn_len = 1
+        // Carry the full packet number (1..4 bytes) for this bounded session.
+        // A single truncated byte reused after 255 breaks the AEAD nonce on
+        // receivers that have not reconstructed higher packet-number bits.
+        const number = self.next_pkt_num[space_idx];
+        if (number > 0xffffffff) { self.state = .closed; return 0; }
+        const pn_len: u16 = if (number <= 0xff) 1 else if (number <= 0xffff) 2 else if (number <= 0xffffff) 3 else 4;
+        for (0..pn_len) |i| self.send_buf[pos + i] = @truncate(number >> @as(u6, @intCast((pn_len - 1 - i) * 8)));
+        self.send_buf[0] = (self.send_buf[0] & 0xFC) | @as(u8, @intCast(pn_len - 1));
         const pn_offset = pos;
-        pos += 1;
+        pos += pn_len;
 
         const payload_start = pos;
         var is_ack_eliciting = false;
@@ -2155,6 +2320,27 @@ pub const Connection = struct {
             }
         }
 
+        // Client Initial padding (RFC 9000 §14.1): a client Initial-bearing
+        // UDP datagram MUST be >= 1200 bytes. Append PADDING frames (0x00) so
+        // the whole packet (header + payload + AEAD tag) reaches 1200. The
+        // padding is inside the AEAD-protected payload and counted in
+        // payload_len so the header length fields and decryption agree.
+        if (space == .initial and !self.is_server) {
+            // Current whole-packet length once the 16-byte AEAD tag is added.
+            const projected_total: u16 = pos + 16;
+            if (projected_total < 1200) {
+                var pad: u16 = 1200 - projected_total;
+                // Clamp to the available room in send_buf (leaving the tag room).
+                const room: u16 = @intCast(self.send_buf.len - pos - 16);
+                if (pad > room) pad = room;
+                if (pad > 0) {
+                    @memset(self.send_buf[pos .. pos + pad], 0x00);
+                    pos += pad;
+                    is_ack_eliciting = true;
+                }
+            }
+        }
+
         // Nothing assembled beyond the header
         const payload_len = pos - payload_start;
         if (payload_len == 0) return 0;
@@ -2172,7 +2358,7 @@ pub const Connection = struct {
 
         // Diagnostic: hex-dump first 40 bytes of packet before encryption
         writeStdout("SEND PKT space=");
-        writeHexU8(@intCast(@intFromEnum(space)));
+        writeHexU8(@intCast(@backingInt(space)));
         writeStdout(" pn=");
         writeHexU64(self.next_pkt_num[space_idx]);
         writeStdout(" total=");
@@ -2194,7 +2380,7 @@ pub const Connection = struct {
         );
         if (encrypt_err != .none) {
             writeStdout("ENCRYPT FAILED level=");
-            writeHexU8(@intCast(@intFromEnum(level)));
+            writeHexU8(@intCast(@backingInt(level)));
             writeStdout("\n");
             return 0;
         }
@@ -2212,7 +2398,7 @@ pub const Connection = struct {
         writeStdout("\n");
 
         // Record sent packet in recovery engine
-        const recovery_space: recovery.PktNumSpace = @enumFromInt(@intFromEnum(space));
+        const recovery_space: recovery.PktNumSpace = @fromBackingInt(@intCast(@backingInt(space)));
         self.recovery_engine.onPacketSent(recovery_space, .{
             .pkt_number = self.next_pkt_num[space_idx],
             .sent_tick = now_tick,
@@ -2228,6 +2414,12 @@ pub const Connection = struct {
 };
 
 // ── Helpers ──
+
+/// Convert a tls13.QuicKeys-shaped value (key/iv/hp_key/valid) into the
+/// transport_crypto.KeySet used by the QUIC packet-protection slots.
+fn toKeySet(k: anytype) transport_crypto.KeySet {
+    return .{ .key = k.key, .iv = k.iv, .hp_key = k.hp_key, .valid = k.valid };
+}
 
 /// Decode PEM to DER (base64 decode between -----BEGIN...-----/-----END...-----).
 /// Returns the decoded length, or null on failure.
@@ -2256,12 +2448,7 @@ fn pemToDer(pem: []const u8, out: []u8) ?usize {
     var j: usize = start;
     while (j < end) : (j += 1) {
         const c = pem[j];
-        const val: ?u6 = if (c >= 'A' and c <= 'Z') @intCast(c - 'A')
-            else if (c >= 'a' and c <= 'z') @intCast(c - 'a' + 26)
-            else if (c >= '0' and c <= '9') @intCast(c - '0' + 52)
-            else if (c == '+') 62
-            else if (c == '/') 63
-            else null; // whitespace, padding
+        const val: ?u6 = if (c >= 'A' and c <= 'Z') @intCast(c - 'A') else if (c >= 'a' and c <= 'z') @intCast(c - 'a' + 26) else if (c >= '0' and c <= '9') @intCast(c - '0' + 52) else if (c == '+') 62 else if (c == '/') 63 else null; // whitespace, padding
         if (val) |v| {
             buf = (buf << 6) | @as(u32, v);
             bits += 6;
@@ -2312,7 +2499,7 @@ fn initTestClient() *Connection {
 
     conn.state = .idle;
     conn.is_server = false;
-    conn.version = @intFromEnum(packet.Version.quic_v1);
+    conn.version = @backingInt(packet.Version.quic_v1);
 
     for (0..max_cid_slots) |i| {
         conn.local_cids[i] = .{};
@@ -2336,7 +2523,7 @@ fn initTestClient() *Connection {
     conn.tls = .{};
     conn.tls.is_server = false;
     conn.recovery_engine.initInPlace(1_000_000); // 1MHz fake QPC freq
-    conn.stream_storage = &test_stream_storage;
+    conn.stream_storage = &test_stream_storage.items;
     conn.stream_mgr.init(&test_stream_storage, false);
     conn.datagrams = datagram.DatagramHandler.init();
     conn.datagrams.enabled = true;
@@ -2532,7 +2719,7 @@ test "state machine: handshaking to connected on successful handshake" {
 
     // Simulate successful handshake completion
     conn.state = .connected;
-    @atomicStore(u8, &conn.telem.conn_state, @intFromEnum(ConnState.connected), .monotonic);
+    @atomicStore(u8, &conn.telem.conn_state, @backingInt(ConnState.connected), .monotonic);
 
     try expectEqual(ConnState.connected, conn.state);
 }
@@ -2545,7 +2732,7 @@ test "state machine: handshaking to closed on handshake failure" {
 
     // Simulate handshake failure → close
     conn.state = .closed;
-    @atomicStore(u8, &conn.telem.conn_state, @intFromEnum(ConnState.closed), .monotonic);
+    @atomicStore(u8, &conn.telem.conn_state, @backingInt(ConnState.closed), .monotonic);
 
     try expectEqual(ConnState.closed, conn.state);
 }
@@ -2558,7 +2745,7 @@ test "state machine: connected to draining on CONNECTION_CLOSE received" {
 
     // Simulate receiving CONNECTION_CLOSE: transition to draining
     conn.state = .draining;
-    @atomicStore(u8, &conn.telem.conn_state, @intFromEnum(ConnState.draining), .monotonic);
+    @atomicStore(u8, &conn.telem.conn_state, @backingInt(ConnState.draining), .monotonic);
     const pto = conn.recovery_engine.getPto();
     const now_tick: u64 = 1_000_000;
     conn.draining_end_tick = now_tick + 3 * pto;
@@ -2582,7 +2769,7 @@ test "state machine: connected to closed on idle timeout" {
     // Simulate the tick() behavior: transition to closed on timeout
     if (timed_out) {
         conn.state = .closed;
-        @atomicStore(u8, &conn.telem.conn_state, @intFromEnum(ConnState.closed), .monotonic);
+        @atomicStore(u8, &conn.telem.conn_state, @backingInt(ConnState.closed), .monotonic);
     }
     try expectEqual(ConnState.closed, conn.state);
 }
@@ -2603,7 +2790,7 @@ test "state machine: draining to closed after 3xPTO" {
     const after_expiry = conn.draining_end_tick + 1;
     if (conn.draining_end_tick > 0 and after_expiry >= conn.draining_end_tick) {
         conn.state = .closed;
-        @atomicStore(u8, &conn.telem.conn_state, @intFromEnum(ConnState.closed), .monotonic);
+        @atomicStore(u8, &conn.telem.conn_state, @backingInt(ConnState.closed), .monotonic);
     }
     try expectEqual(ConnState.closed, conn.state);
 }
@@ -2813,7 +3000,7 @@ test "v2 packet type: Initial type bits are swapped vs v1" {
     // Build a v1 Initial header and a v2 Initial header, serialize both
     var hdr_v1 = PacketHeader{};
     hdr_v1.is_long = true;
-    hdr_v1.version = @intFromEnum(packet.Version.quic_v1);
+    hdr_v1.version = @backingInt(packet.Version.quic_v1);
     hdr_v1.pkt_type = .initial;
     hdr_v1.dst_cid.len = 8;
     hdr_v1.src_cid.len = 8;
@@ -2821,7 +3008,7 @@ test "v2 packet type: Initial type bits are swapped vs v1" {
 
     var hdr_v2 = PacketHeader{};
     hdr_v2.is_long = true;
-    hdr_v2.version = @intFromEnum(packet.Version.quic_v2);
+    hdr_v2.version = @backingInt(packet.Version.quic_v2);
     hdr_v2.pkt_type = .initial;
     hdr_v2.dst_cid.len = 8;
     hdr_v2.src_cid.len = 8;
@@ -2846,7 +3033,7 @@ test "v2 packet type: Initial type bits are swapped vs v1" {
 test "v2 packet type: Handshake type bits are swapped vs v1" {
     var hdr_v1 = PacketHeader{};
     hdr_v1.is_long = true;
-    hdr_v1.version = @intFromEnum(packet.Version.quic_v1);
+    hdr_v1.version = @backingInt(packet.Version.quic_v1);
     hdr_v1.pkt_type = .handshake;
     hdr_v1.dst_cid.len = 8;
     hdr_v1.src_cid.len = 8;
@@ -2854,7 +3041,7 @@ test "v2 packet type: Handshake type bits are swapped vs v1" {
 
     var hdr_v2 = PacketHeader{};
     hdr_v2.is_long = true;
-    hdr_v2.version = @intFromEnum(packet.Version.quic_v2);
+    hdr_v2.version = @backingInt(packet.Version.quic_v2);
     hdr_v2.pkt_type = .handshake;
     hdr_v2.dst_cid.len = 8;
     hdr_v2.src_cid.len = 8;
@@ -2879,7 +3066,7 @@ test "v2 packet type: serialize then parse with v2 produces correct packet type"
     // Serialize a v2 Initial packet
     var hdr = PacketHeader{};
     hdr.is_long = true;
-    hdr.version = @intFromEnum(packet.Version.quic_v2);
+    hdr.version = @backingInt(packet.Version.quic_v2);
     hdr.pkt_type = .initial;
     hdr.dst_cid.len = 8;
     hdr.src_cid.len = 8;
@@ -2894,12 +3081,12 @@ test "v2 packet type: serialize then parse with v2 produces correct packet type"
     const pr = packet.parseHeader(buf[0..sr.len]);
     try expectEqual(ParseError.none, pr.err);
     try expectEqual(packet.PacketType.initial, pr.header.pkt_type);
-    try expectEqual(@intFromEnum(packet.Version.quic_v2), pr.header.version);
+    try expectEqual(@backingInt(packet.Version.quic_v2), pr.header.version);
 
     // Also test Handshake round-trip
     var hdr2 = PacketHeader{};
     hdr2.is_long = true;
-    hdr2.version = @intFromEnum(packet.Version.quic_v2);
+    hdr2.version = @backingInt(packet.Version.quic_v2);
     hdr2.pkt_type = .handshake;
     hdr2.dst_cid.len = 8;
     hdr2.src_cid.len = 8;
@@ -3139,4 +3326,16 @@ test "0-RTT: setTicketCache copies external cache" {
     const entry = conn.ticket_cache.lookup(addr);
     try expect(entry != null);
     try expectEqual(@as(u64, 3_000_000), entry.?.transport_params.initial_max_data);
+}
+
+var mobile_test_conn: Connection = undefined;
+var mobile_test_storage: streams.Storage(streams.mobile_budget) = undefined;
+test "mobile connection advertises only backed receive storage" {
+    mobile_test_conn.initServerScopedInPlace(&mobile_test_storage, 0, .loopback);
+    defer mobile_test_conn.deinit();
+    try expectEqual(@as(u64, 16383), mobile_test_conn.local_params.initial_max_stream_data_bidi_local);
+    try expectEqual(@as(u64, 16383 * 4), mobile_test_conn.local_params.initial_max_data);
+    try expectEqual(@as(u64, 2), mobile_test_conn.local_params.initial_max_streams_bidi);
+    try expectEqual(@as(u64, 2), mobile_test_conn.local_params.initial_max_streams_uni);
+    try expectEqual(@as(usize, 4), mobile_test_conn.stream_mgr.streams.len);
 }

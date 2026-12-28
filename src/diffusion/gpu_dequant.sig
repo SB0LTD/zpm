@@ -14,7 +14,7 @@
 //   F16 :   2 bytes /   1 elem
 //   F32 :   4 bytes /   1 elem  (device-to-device copy)
 
-const cuda = @import("cuda");
+const cuda = @import("matmul_cuda");
 
 // One __global__ per type. Each writes `n` f32 outputs from the packed source.
 // grid-stride loops so a modest grid covers any n. All match ggml exactly.

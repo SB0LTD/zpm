@@ -489,6 +489,7 @@ const Kind = enum(u8) {
     flo,
     brev,
     idp,
+    imma,
     isetp,
     ffma,
     fadd,
@@ -615,7 +616,7 @@ const Op = struct {
 };
 
 fn isCollective(k: Kind) bool {
-    return k == .shfl or k == .vote;
+    return k == .shfl or k == .vote or k == .imma;
 }
 
 // ── The work area ───────────────────────────────────────────────────────────
@@ -1363,6 +1364,19 @@ fn body(op: *Op, in: *const Instr, name: []const u8, o: []const Operand, given: 
         op.ty = t;
         op.d[0] = try dstOf(o[0]);
         for (0..3) |k| op.s[k] = try srcOf(o[1 + k], .int);
+    } else if (eql(name, "IMMA")) {
+        // A full warp contributes 16x32 and 8x32 byte fragments and
+        // receives four signed accumulators per lane.
+        if (!in.has("16832") or in.has("SAT") or in.has("SATFINITE")) return error.Unsupported;
+        try count(in, 4);
+        var t: [2]Ty = undefined;
+        if (typesOf(in, &t) != 2 or (t[0] != .s8 and t[0] != .u8) or (t[1] != .s8 and t[1] != .u8)) return error.Unsupported;
+        if (o[0] != .gpr or o[1] != .gpr or o[2] != .gpr or o[3] != .gpr or o[1].gpr.sel != .row or o[2].gpr.sel != .col) return error.Unsupported;
+        if (pastR254(in)) return error.Unsupported;
+        op.kind = .imma;
+        op.ty = t;
+        op.d[0] = try dstOf(o[0]);
+        for (0..3) |k| op.s[k] = try srcOf(o[k+1], .int);
     } else if (eql(name, "LDG") or eql(name, "STG") or eql(name, "LDL") or eql(name, "STL") or eql(name, "LDS") or eql(name, "STS")) {
         try memory(op, in, name, o);
     } else if (eql(name, "ATOMG") or eql(name, "ATOMS")) {
@@ -2459,6 +2473,7 @@ fn issue(c: *Ctx, wi: u32, op: *const Op, pc: u32, lanes: []const u32) Error!voi
             return;
         },
         .shfl => try shfl(c, wi, op, on[0..m]),
+        .imma => try imma(c, wi, op, on[0..m]),
         .vote => vote(c, wi, op, on[0..m]),
         .r2ur => if (m > 0) put(c, wi, on[0], op.d[0], c.w.regs[on[0]][op.s[0].n]),
         else => {
@@ -3426,6 +3441,68 @@ fn atomicAccess(c: *Ctx, wi: u32, t: u32, op: *const Op) Error!void {
 
 // ── Warp-collective instructions ────────────────────────────────────────────
 
+fn matrixFragment(c: *const Ctx, wi: u32, thread: u32, operand: Src, word: usize) u32 {
+    if (operand.n == RZ) return 0;
+    var part = operand;
+    part.n += @intCast(word);
+    return raw32(c, wi, thread, part);
+}
+
+fn matrixByte(word: u32, byte: usize, signed: bool) i32 {
+    const value: u8 = @truncate(word >> @as(u5, @intCast(byte*8)));
+    return if (signed) @as(i8, @bitCast(value)) else value;
+}
+
+/// NVIDIA's row/column integer fragment layout for mma.m16n8k32.
+/// Snapshot all source fragments before committing any accumulator, so a
+/// destination overlapping an input register behaves like a single warp op.
+fn imma(c: *Ctx, wi: u32, op: *const Op, on: []const u32) Error!void {
+    if (on.len == 0) return;
+    if (on.len != WARP) {
+        c.w.trap = .{.what = .divergence, .pc = @as(u64, c.pc) * 16, .cta = c.cta, .thread = on[0]};
+        return error.Divergence;
+    }
+    const base = wi * WARP;
+    var a: [16][32]i32 = undefined;
+    var b: [8][32]i32 = undefined;
+    var results: [32][4]u32 = undefined;
+    for (0..32) |ln| {
+        const thread = base + @as(u32,@intCast(ln));
+        const row = ln / 4;
+        const column = ln % 4 * 4;
+        for (0..4) |fragment| {
+            const word = matrixFragment(c, wi, thread, op.s[0], fragment);
+            const r = row + (fragment % 2) * 8;
+            const col = column + (fragment / 2) * 16;
+            for (0..4) |byte| a[r][col+byte] = matrixByte(word, byte, op.ty[0] == .s8);
+        }
+        for (0..2) |fragment| {
+            const word = matrixFragment(c, wi, thread, op.s[1], fragment);
+            const col = column + fragment * 16;
+            for (0..4) |byte| b[row][col+byte] = matrixByte(word, byte, op.ty[1] == .s8);
+        }
+    }
+    for (&results, 0..) |*lane_result, ln| {
+        const thread = base + @as(u32,@intCast(ln));
+        const row = ln / 4;
+        const column = ln % 4 * 2;
+        for (lane_result, 0..) |*value, fragment| {
+            const r = row + (fragment / 2) * 8;
+            const col = column + fragment % 2;
+            var sum: i32 = @bitCast(matrixFragment(c, wi, thread, op.s[2], fragment));
+            for (a[r], b[col]) |x, y| sum +%= x*y;
+            value.* = @bitCast(sum);
+        }
+    }
+    if (op.d[0].n != RZ) for (results, 0..) |lane_result, ln| {
+        const thread = base + @as(u32,@intCast(ln));
+        for (lane_result, 0..) |value, fragment| {
+            const dst: Dst = .{.file = .gpr, .n = op.d[0].n + @as(u8,@intCast(fragment))};
+            put(c, wi, thread, dst, value);
+        }
+    };
+}
+
 fn shfl(c: *Ctx, wi: u32, op: *const Op, on: []const u32) Error!void {
     const base = wi * WARP;
     var vals: [WARP]u32 = undefined;
@@ -3568,6 +3645,48 @@ test "integers: IADD3, IMAD, LOP3, shifts, LEA, PRMT, selects, IDP.4A" {
     try testing.expectEqual(@as(u32, 0xfffffffd), out[10]); // P0 false: b
     try testing.expectEqual(@as(u32, 30), out[11]);
     try testing.expectEqual(@as(u32, 31), out[12]);
+}
+
+
+test "IMMA byte fragments use unsigned and signed operands with in-place accumulators" {
+    var out: [32][4]u32 = @splat(@splat(0));
+    const regions = [_]Region{.{ .va = 0x2100, .bytes = std.mem.asBytes(&out) }};
+    var cb: [qmd.CBUF0_WORDS]u32 = undefined;
+    const p = [_]u64{0x2100};
+    const l = try launchOf(&cb, .{32, 1, 1}, std.mem.asBytes(&p));
+    const text =
+        \\S2R R0, SR_TID.X
+        \\LDC.64 R2, c[0x0][0x380]
+        \\LDCU.64 UR4, c[0x0][0x358]
+        \\IMAD.WIDE.U32 R2, R0, 0x10, R2
+        \\MOV R4, 0xffffffff
+        \\MOV R5, 0xffffffff
+        \\MOV R6, 0xffffffff
+        \\MOV R7, 0xffffffff
+        \\MOV R8, 0x80808080
+        \\MOV R9, 0x80808080
+        \\MOV R12, 0x7
+        \\MOV R13, -0x9
+        \\MOV R14, 0x7fffffff
+        \\MOV R15, 0x80000000
+        \\IMMA.16832.U8.S8 R12, R4.ROW, R8.COL, R12
+        \\STG.E.128 desc[UR4][R2.64], R12
+        \\EXIT
+    ;
+    var code: [256]u64 = undefined;
+    const assembled = try sm120_asm.assemble(text, &code, &test_asm);
+    try testing.expect(assembled.scheduled);
+    try loadAssembled(&test_work, &test_asm, assembled);
+    test_work.strict = true;
+    defer test_work.strict = false;
+    _ = try runLoaded(&l, &regions);
+    const product: i32 = 32 * 255 * -128;
+    const initial: [4]i32 = .{7, -9, 0x7fffffff, -0x80000000};
+    for (out) |lane_result| {
+        for (lane_result, initial) |actual, starting| {
+            try testing.expectEqual(@as(u32, @bitCast(starting +% product)), actual);
+        }
+    }
 }
 
 test "floats: FFMA, FADD's directed rounding, FMNMX, FSETP, FTZ, MUFU, conversions, halves" {

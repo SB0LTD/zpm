@@ -30,6 +30,7 @@ pub const Error = error{
     InvalidTensorOffset,
     OverlappingTensors,
     ArithmeticOverflow,
+    InvalidSplit,
 };
 
 pub const ReadAtFn = *const fn (
@@ -163,6 +164,96 @@ pub fn Index(comptime tensor_capacity: usize) type {
     };
 }
 
+/// A logical address space for independently mapped GGUF shards. The caller
+/// owns the backing sources and the split index storage.
+pub fn SplitSource(comptime shard_capacity: usize) type {
+    if (shard_capacity == 0) @compileError("split capacity must be nonzero");
+    return struct {
+        const Self = @This();
+        shards: [shard_capacity]Source = undefined,
+        starts: [shard_capacity]u64 = @splat(0),
+        count: usize = 0,
+        bytes: u64 = 0,
+
+        pub fn init(self: *Self, shards: []const Source) Error!void {
+            if (shards.len == 0 or shards.len > shard_capacity) return error.InvalidSplit;
+            self.* = .{};
+            for (shards, 0..) |shard, i| {
+                if (shard.size == 0) return error.InvalidSplit;
+                self.starts[i] = self.bytes;
+                self.bytes = try checkedAdd(self.bytes, shard.size);
+                self.shards[i] = shard;
+                self.count += 1;
+            }
+        }
+
+        pub fn source(self: *const Self) Source {
+            return .{ .context = self, .size = self.bytes, .read_at = readAt, .map_at = mapAt };
+        }
+
+        fn readAt(context: *const anyopaque, offset: u64, output: []u8) bool {
+            const self: *const Self = @ptrCast(@alignCast(context));
+            var position = offset;
+            var written: usize = 0;
+            for (self.shards[0..self.count], self.starts[0..self.count]) |shard, start| {
+                if (position >= start + shard.size) continue;
+                const local = position - start;
+                const n: usize = @intCast(@min(shard.size - local, output.len - written));
+                if (!shard.read(local, output[written..][0..n])) return false;
+                written += n;
+                position += n;
+                if (written == output.len) return true;
+            }
+            return false;
+        }
+
+        fn mapAt(context: *const anyopaque, offset: u64, length: usize, alignment: usize) ?[*]const u8 {
+            const self: *const Self = @ptrCast(@alignCast(context));
+            for (self.shards[0..self.count], self.starts[0..self.count]) |shard, start| {
+                if (offset >= start + shard.size) continue;
+                const span = shard.view(offset - start, length, alignment) orelse return null;
+                return span.ptr;
+            }
+            return null;
+        }
+
+        /// Parse each shard independently, then translate its validated tensor
+        /// offsets. The metadata and tokenizer references remain in shard zero.
+        pub fn parseIndex(self: *const Self, comptime capacity: usize, out: *Index(capacity), scratch: *Index(capacity)) Error!void {
+            if (self.count == 0 or out == scratch) return error.InvalidSplit;
+            const first = self.shards[0];
+            try parse(capacity, first, out);
+            if (self.count == 1) {
+                if (try metadataNumber(first, "split.count")) |count| {
+                    if (count != 1) return error.InvalidSplit;
+                }
+                return;
+            }
+            const total = (try metadataNumber(first, "split.tensors.count")) orelse return error.InvalidSplit;
+            if (total < 1 or total > @as(f64, @floatFromInt(capacity))) return error.InvalidSplit;
+            for (self.shards[0..self.count], self.starts[0..self.count], 0..) |shard, start, i| {
+                const number = (try metadataNumber(shard, "split.no")) orelse return error.InvalidSplit;
+                const count = (try metadataNumber(shard, "split.count")) orelse return error.InvalidSplit;
+                const tensors = (try metadataNumber(shard, "split.tensors.count")) orelse return error.InvalidSplit;
+                if (number != @as(f64, @floatFromInt(i)) or count != @as(f64, @floatFromInt(self.count)) or tensors != total) return error.InvalidSplit;
+                if (i == 0) continue;
+                try parse(capacity, shard, scratch);
+                if (scratch.summary.architecture_len != 0 and !mem.eql(u8, out.summary.architectureSlice(), scratch.summary.architectureSlice())) return error.InvalidSplit;
+                if (scratch.tensor_count > capacity - out.tensor_count) return error.TooManyTensors;
+                for (scratch.tensors[0..scratch.tensor_count]) |tensor| {
+                    if (out.find(tensor.nameSlice()) != null) return error.InvalidSplit;
+                    var translated = tensor;
+                    translated.file_offset = try checkedAdd(start, tensor.file_offset);
+                    out.tensors[out.tensor_count] = translated;
+                    out.tensor_count += 1;
+                }
+            }
+            if (@as(f64, @floatFromInt(out.tensor_count)) != total) return error.InvalidSplit;
+            out.summary.tensor_count = @intCast(out.tensor_count);
+        }
+    };
+}
+
 const MetadataType = enum(u32) {
     uint8 = 0,
     int8 = 1,
@@ -241,11 +332,20 @@ pub fn typeTraits(raw: u32) ?TypeTraits {
         13 => .{ .elements_per_block = 256, .bytes_per_block = 176 }, // Q5_K
         14 => .{ .elements_per_block = 256, .bytes_per_block = 210 }, // Q6_K
         15 => .{ .elements_per_block = 256, .bytes_per_block = 292 }, // Q8_K
+        16 => .{ .elements_per_block = 256, .bytes_per_block = 66 }, // IQ2_XXS
+        17 => .{ .elements_per_block = 256, .bytes_per_block = 74 }, // IQ2_XS
+        18 => .{ .elements_per_block = 256, .bytes_per_block = 98 }, // IQ3_XXS
+        19 => .{ .elements_per_block = 256, .bytes_per_block = 50 }, // IQ1_S
+        20 => .{ .elements_per_block = 32, .bytes_per_block = 18 }, // IQ4_NL
+        21 => .{ .elements_per_block = 256, .bytes_per_block = 110 }, // IQ3_S
+        22 => .{ .elements_per_block = 256, .bytes_per_block = 82 }, // IQ2_S
+        23 => .{ .elements_per_block = 256, .bytes_per_block = 136 }, // IQ4_XS
         24 => .{ .elements_per_block = 1, .bytes_per_block = 1 }, // I8
         25 => .{ .elements_per_block = 1, .bytes_per_block = 2 }, // I16
         26 => .{ .elements_per_block = 1, .bytes_per_block = 4 }, // I32
         27 => .{ .elements_per_block = 1, .bytes_per_block = 8 }, // I64
         28 => .{ .elements_per_block = 1, .bytes_per_block = 8 }, // F64
+        29 => .{ .elements_per_block = 256, .bytes_per_block = 56 }, // IQ1_M
         30 => .{ .elements_per_block = 1, .bytes_per_block = 2 }, // BF16
         else => null,
     };
@@ -368,6 +468,70 @@ pub fn metadataNumber(source: Source, key: []const u8) Error!?f64 {
         try consumeMetadataValue(&cursor, value_type, 0, null, &ignored);
     }
     return null;
+}
+
+/// Locate an exact numeric metadata array while retaining its original width.
+pub fn metadataArray(source: Source, key: []const u8) Error!?ArrayRef {
+    var cursor = Cursor{ .source = source };
+    var magic: [4]u8 = undefined;
+    try cursor.readBytes(&magic);
+    if (!mem.eql(u8, &magic, "GGUF")) return error.InvalidMagic;
+    if (try cursor.readU32() != 3) return error.UnsupportedVersion;
+    _ = try cursor.readU64();
+    const count = try cursor.readU64();
+    var ignored: Summary = .{};
+    for (0..count) |_| {
+        const length = try cursor.readU64();
+        if (length == 0 or length > MAX_KEY_BYTES) return error.InvalidMetadataKey;
+        const ref = KeyRef{ .offset = cursor.position, .length = length };
+        try cursor.skip(length);
+        const value_type = metadataType(try cursor.readU32()) orelse return error.InvalidMetadataType;
+        if (try keyEquals(source, ref, key)) {
+            if (value_type != .array) return null;
+            const element = metadataType(try cursor.readU32()) orelse return error.InvalidMetadataType;
+            const items = try cursor.readU64();
+            if (items > MAX_ARRAY_ITEMS) return error.MetadataLimit;
+            const offset = cursor.position;
+            if (element == .boolean) {
+                for (0..items) |_| if (try cursor.readU8() > 1) return error.InvalidMetadataValue;
+            } else {
+                const width = primitiveWidth(element) orelse return error.InvalidMetadataType;
+                try cursor.skip(try checkedMultiply(items, width));
+            }
+            return .{ .present = true, .element_type = @intFromEnum(element), .count = items, .data_offset = offset };
+        }
+        try consumeMetadataValue(&cursor, value_type, 0, null, &ignored);
+    }
+    return null;
+}
+
+/// Read a nonnegative array value without converting large integers to floats.
+pub fn arrayUnsigned(source: Source, array: ArrayRef, index: u64) Error!u64 {
+    if (!array.present or index >= array.count) return error.InvalidMetadataValue;
+    const kind = metadataType(array.element_type) orelse return error.InvalidMetadataType;
+    const width = if (kind == .boolean) @as(u64, 1) else primitiveWidth(kind) orelse return error.InvalidMetadataType;
+    var cursor = Cursor{ .source = source, .position = try checkedAdd(array.data_offset, try checkedMultiply(index, width)) };
+    return switch (kind) {
+        .boolean => blk: {
+            const value = try cursor.readU8();
+            if (value > 1) return error.InvalidMetadataValue;
+            break :blk value;
+        },
+        .uint8 => try cursor.readU8(),
+        .uint16 => try cursor.readU16(),
+        .uint32 => try cursor.readU32(),
+        .uint64 => try cursor.readU64(),
+        .int8 => checkedUnsigned(@as(i8, @bitCast(try cursor.readU8()))),
+        .int16 => checkedUnsigned(@as(i16, @bitCast(try cursor.readU16()))),
+        .int32 => checkedUnsigned(@as(i32, @bitCast(try cursor.readU32()))),
+        .int64 => checkedUnsigned(@as(i64, @bitCast(try cursor.readU64()))),
+        else => error.InvalidMetadataType,
+    };
+}
+
+fn checkedUnsigned(value: anytype) Error!u64 {
+    if (value < 0) return error.InvalidMetadataValue;
+    return @intCast(value);
 }
 
 fn consumeMetadataValue(
@@ -719,4 +883,46 @@ test "metadataNumber reads exact keys only" {
     if (try metadataNumber(source, "clip.audio.attention.layer_norm_epsilon") != 0.5) return error.TestUnexpectedResult;
     if (try metadataNumber(source, "audio.embedding_length") != null) return error.TestUnexpectedResult;
     if (try metadataNumber(source, "general.name") != null) return error.TestUnexpectedResult;
+}
+
+fn splitFixture(number: u32, tensor_name: []const u8, value: u8) FixtureWriter {
+    var writer = FixtureWriter{};
+    writer.put("GGUF");
+    writer.putU32(3);
+    writer.putU64(1);
+    writer.putU64(3);
+    for ([_][]const u8{ "split.no", "split.count", "split.tensors.count" }, [_]u32{ number, 2, 2 }) |key, field| {
+        writer.string(key);
+        writer.putU32(@intFromEnum(MetadataType.uint32));
+        writer.putU32(field);
+    }
+    writer.string(tensor_name);
+    writer.putU32(1);
+    writer.putU64(32);
+    writer.putU32(20); // IQ4_NL
+    writer.putU64(0);
+    writer.alignTo(32);
+    writer.put(&@as([18]u8, @splat(value)));
+    return writer;
+}
+
+test "split GGUF validates every shard and translates IQ tensor offsets" {
+    const first = splitFixture(0, "first", 0x12);
+    const second = splitFixture(1, "second", 0x34);
+    const one = SliceSource{ .bytes = first.bytes[0..first.position] };
+    const two = SliceSource{ .bytes = second.bytes[0..second.position] };
+    var split: SplitSource(2) = .{};
+    try split.init(&.{ one.source(), two.source() });
+    var index: Index(2) = .{};
+    var scratch: Index(2) = .{};
+    try split.parseIndex(2, &index, &scratch);
+    if (index.tensor_count != 2) return error.TestUnexpectedResult;
+    const tensor = index.find("second") orelse return error.TestUnexpectedResult;
+    if (tensor.byte_size != 18 or tensor.file_offset < first.position) return error.TestUnexpectedResult;
+    var bytes: [18]u8 = undefined;
+    if (!split.source().read(tensor.file_offset, &bytes) or bytes[0] != 0x34) return error.TestUnexpectedResult;
+    try split.init(&.{ two.source(), one.source() });
+    if (split.parseIndex(2, &index, &scratch)) |_| return error.TestUnexpectedResult else |err| {
+        if (err != error.InvalidSplit) return err;
+    }
 }

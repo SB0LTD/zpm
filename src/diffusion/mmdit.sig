@@ -24,7 +24,7 @@
 const std = @import("std");
 const loader = @import("loader.sig");
 const quantize = @import("fused_matmul").quantize;
-const cuda = @import("cuda");
+const cuda = @import("matmul_cuda");
 const gpu_dequant = @import("gpu_dequant.sig");
 const math = @import("sig_math");
 
