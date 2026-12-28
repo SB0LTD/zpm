@@ -649,7 +649,7 @@ pub const Weights = struct {
     }
     /// Models that were stored without a last matrix leave out the first part
     /// of the names.
-    fn find(w: *const Weights, name: []const u8) ?safetensors.TensorView {
+    pub fn find(w: *const Weights, name: []const u8) ?safetensors.TensorView {
         if (w.exact(name)) |v| return v;
         var b: [200]u8 = undefined;
         if (w.exact(bareName(name, &b) orelse return null)) |v| return v;

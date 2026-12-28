@@ -210,8 +210,8 @@ pub fn Head(comptime F: type) type {
             }
         };
         /// Names as in the files of the makers. The matrices begin with small
-        /// chance numbers, the norms with ones.
-        pub fn make(self: *Self, memory: *Memory, seed: u64) error{NotEnoughMemory}!void {
+        /// chance numbers, the norms with ones. No `seed`: they come from a file.
+        pub fn make(self: *Self, memory: *Memory, seed: ?u64) error{NotEnoughMemory}!void {
             const s = &self.shape;
             const w = s.width;
             std.debug.assert(s.layers <= most_layers and s.taps <= most_taps);
@@ -253,12 +253,13 @@ pub fn Head(comptime F: type) type {
                 self.params[self.sure].decay = true;
             }
             self.params = self.params[0..k.n];
+            const from = seed orelse return;
             for (self.params, 0..) |*p, i| {
                 if (p.rows == 1) {
                     if (i == self.sure or i == self.sure_bias) @memset(p.w, 0);
                     continue;
                 }
-                const key = random.keyOf(seed, &.{ 0xa4ead, i });
+                const key = random.keyOf(from, &.{ 0xa4ead, i });
                 // The words' own matrix begins at nothing, so that the first
                 // guesses are those of the layers.
                 for (p.w, 0..) |*x, j| x.* = if (i == self.after) 0 else @floatCast(0.02 * normal(key, j));

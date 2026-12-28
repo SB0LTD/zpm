@@ -568,6 +568,7 @@ pub const Run = struct {
         if (all.get("dataset").get("pictures").yes(false)) {
             if (s.form != .chat or (method != .qlora and method != .lora)) return r.refuse("Rows with pictures can be learned from conversations, with QLoRA or LoRA");
             if (load.Weights.isGguf(s.folder)) return r.refuse("A GGUF file holds no part that sees. Choose the folder of the original model");
+            if (s.draft != null) return r.refuse("A drafter cannot be trained from rows with pictures. Switch one of the two off");
             s.pictures = true;
             s.side = @intCast(whole(t, "picture_size", 0));
             if (s.side != 0 and (s.side < 256 or s.side > 2048)) return r.refuse("The size of pictures must be from 256 to 2048, or 0 for the model's own way");
