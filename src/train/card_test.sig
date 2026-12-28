@@ -963,6 +963,8 @@ pub const Bench = struct {
             off += own_off;
             length += own;
             moved += rounded;
+            // Nothing to learn, here and there: as it should be.
+            if (own == 0 and own_off == 0) continue;
             const is = @sqrt(own_off / own);
             const may = @sqrt(rounded / own);
             if (is < 0.06) continue;
@@ -1142,7 +1144,11 @@ test "card: loss and gradients of whole models" {
 test "card: the PTX was made from this source" {
     // The first line of the PTX holds the check sum that stands here.
     var hash = std.hash.Wyhash.init(0);
-    for ([_][]const u8{ @embedFile("card_kernels.sig"), @embedFile("card_teams.sig"), @embedFile("codes.sig"), @embedFile("random.sig") }) |source| hash.update(source);
+    for ([_][]const u8{ @embedFile("card_kernels.sig"), @embedFile("card_teams.sig"), @embedFile("codes.sig"), @embedFile("random.sig") }) |source| {
+        // The same with either kind of line ends.
+        var parts = std.mem.splitScalar(u8, source, '\r');
+        while (parts.next()) |part| hash.update(part);
+    }
     var line: [40]u8 = undefined;
     const want = try std.fmt.bufPrint(&line, "// source {x:0>16}", .{hash.final()});
     if (std.mem.startsWith(u8, card.ptx, want)) return;
