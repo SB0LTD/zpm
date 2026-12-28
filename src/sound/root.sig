@@ -72,6 +72,7 @@ test {
     _ = converter.likeness;
     _ = converter.flow;
     _ = converter.throat;
+    _ = converter.nobody;
     _ = @import("voices/hand.sig");
     _ = speech;
     _ = speech.teller;

@@ -10,6 +10,11 @@
 //! Which of both a model is, its description says: one with `languages` is
 //! the second. The app asks for the speaker's consent before it keeps a
 //! voice.
+//!
+//! A recording can be said again the voice's own way (task `convert`): its
+//! words, which the run brings as `prompt`, are spoken anew, so that pace,
+//! pauses and melody are those of the voice. sound_engine_voices.sig keeps
+//! those of the recording.
 const std = @import("std");
 const media = @import("media_protocol");
 const wav = @import("wav");
@@ -50,13 +55,21 @@ pub fn work(job: *Job, which: usize) !void {
     const r = job.run;
     const m = &Static.manifest.models.items[which];
     const o = &Static.options;
-    if (r.task != .speech) return job.refuse(.unsupported_option, "This model can not do this.");
+    const again = r.task == .convert;
+    if (r.task != .speech and !again) return job.refuse(.unsupported_option, "This model can not do this.");
     if (r.load_only) return ready(job, which);
     // Everything that can be wrong with the run first: loading takes time.
     if (r.count > 1) return job.refuse(.unsupported_option, "One result a run.");
-    if (!engine.filled(r.prompt)) return job.refuse(.input_invalid, "There is no text to speak.");
+    if (!engine.filled(r.prompt)) return job.refuse(.input_invalid, if (again) "To say a recording again in the voice's own way, its words are needed." else "There is no text to speak.");
     if (r.prompt.len > engine.max_prompt) return job.refuse(.input_too_large, "The text is too long for one recording.");
-    if (r.source.len != 0 or r.ranges.n != 0) return job.refuse(.unsupported_option, "Speaking a text takes no recording to change.");
+    if (again) {
+        if (r.ranges.n != 0) return job.refuse(.unsupported_option, "This model changes the whole recording.");
+        if (r.cast.n != 0) return job.refuse(.unsupported_option, "This model gives the whole recording one voice.");
+        if (r.source.len == 0) return job.refuse(.input_invalid, "There is no recording to change.");
+        // Only its words are needed, but it has to be one.
+        var source = try engine.Recording.open(job, r.source);
+        source.close();
+    } else if (r.source.len != 0 or r.ranges.n != 0) return job.refuse(.unsupported_option, "Speaking a text takes no recording to change.");
     const speed = r.speed orelse 1;
     if (!(speed >= m.min_speed and speed <= m.max_speed)) return job.refuse(.unsupported_option, print("The speed lies between {d} and {d}.", .{ m.min_speed, m.max_speed }));
     const many = m.languages.n != 0;
@@ -76,7 +89,7 @@ pub fn work(job: *Job, which: usize) !void {
     }
 
     var output: engine.Output = undefined;
-    try output.begin(job, "speech");
+    try output.begin(job, if (again) "voice" else "speech");
     defer output.leave();
     output.rate = rate;
     try ready(job, which);

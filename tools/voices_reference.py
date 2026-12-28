@@ -259,12 +259,17 @@ def paint_way(x, rough, colour, there, t):
     x = conv(x, T(e + "up_blocks.0.2.weight"), T(e + "up_blocks.0.2.bias"), 1, 2)
     x = turn(x, e + "final_block.block.")
     return conv(x, T(e + "final_proj.weight"), T(e + "final_proj.bias"))
-def paint(x, steps, guidance):
+def paint(x, steps, guidance, similarity=1, clarity=1):
     when = 1 - np.cos(np.arange(steps + 1) / steps * math.pi / 2)
     none = np.zeros_like(rough)
     for a, b in zip(when, when[1:]):
         y = paint_way(x, rough, colour, there, a)
-        if guidance: y = F(1 + guidance) * y - F(guidance) * paint_way(x, none, none[0], none, a)
+        if guidance:
+            # From nothing to the words in everybody's voice, and from there
+            # to this voice; with 1 and 1 the middle falls out.
+            nothing = paint_way(x, none, none[0], none, a)
+            middle = paint_way(x, rough, plain, none, a) if similarity != clarity else nothing
+            y = y + F(guidance) * (F(similarity) * (y - middle) + F(clarity) * (middle - nothing))
         x = x + F(b - a) * y
     return x
 there = np.zeros_like(rough)
@@ -272,6 +277,9 @@ there[:60] = save("in_there", painter_rows[:60])
 noise = save("in_noise", random.standard_normal(rough.shape))
 save("painted_once", paint(noise, 1, 0))
 save("painted", paint(noise, 3, 0.7))
+# (what the layer gives for a voice of zeros, the mean of all)
+plain = T("flow.spk_embed_affine_layer.bias")
+save("painted_apart", paint(noise, 3, 0.7, 1.5, 0.5))
 
 # ── Sound ──────────────────────────────────────────────────────────────────
 rows = save("in_rows", painter_rows[20:60])

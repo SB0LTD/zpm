@@ -462,6 +462,12 @@ pub const Options = struct {
     shift: ?f64 = null,
     // Changed voices.
     match: ?bool = null,
+    similarity: ?f64 = null,
+    clarity: ?f64 = null,
+    /// Lengths of the recording.
+    length: ?f64 = null,
+    /// Which of the voices that nobody has; 0: the run's seed says it.
+    made_voice: ?f64 = null,
     // Recordings taken apart.
     overlap: ?bool = null,
     piece: []const u8 = "",
@@ -587,7 +593,7 @@ fn work(job: *Job) !void {
     if (singer.isOne(m)) return singer.work(job, which);
     if (rvc.isOne(m)) return rvc.work(job, which);
     if (r.task == .music) return music.work(job, which);
-    if (r.task == .convert) return voices.work(job, which);
+    if (r.task == .convert and !m.present_words) return voices.work(job, which);
     if (r.task == .separate) return stems.work(job, which);
     if (teller.isOne(m)) return teller.work(job, which);
     if (r.load_only) return ready(job, which);

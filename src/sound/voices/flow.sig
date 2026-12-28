@@ -28,7 +28,7 @@ pub const most = 768;
 pub const most_rows = most * rows_each;
 /// Numbers a row depends on that come after it.
 pub const ahead = 3;
-pub const max_steps = 50;
+pub const max_steps = 100;
 
 const wide = 512;
 const heads = 8;
@@ -286,13 +286,29 @@ pub const Painter = struct {
         voice: *const [pitches]f32,
         /// The rows that are there already, first of all of them.
         there: []const f32,
-        /// How closely it keeps to the voice; 0: as the network says at once.
+        /// How far it goes on from what the network says without the voice and
+        /// the words towards what it says with them; 0: as it says at once.
         guidance: f32,
+        /// The two halves of that way: from everybody's voice to this one, and
+        /// from no words to these. 1 and 1 are the whole way in one.
+        similarity: f32 = 1,
+        clarity: f32 = 1,
+        /// The numbers of a voice that is nobody's in particular
+        /// (`Voice.middle`); needed where the halves differ.
+        plain: ?*const [pitches]f32 = null,
         steps: usize,
         /// Told after each step.
         context: ?*anyopaque = null,
         say: ?*const fn (*anyopaque, usize) error{Cancelled}!void = null,
     };
+    /// How much of each answer goes into a step: of the one with everything
+    /// that is known, of the one with the words but everybody's voice, of the
+    /// one with nothing. Together 1. With the answers a, p and n this is
+    /// a + guidance * (similarity * (a - p) + clarity * (p - n)), and with
+    /// equal halves p falls out: the usual guidance.
+    pub fn weigh(guidance: f32, similarity: f32, clarity: f32) [3]f32 {
+        return .{ 1 + guidance * similarity, guidance * (clarity - similarity), -guidance * clarity };
+    }
     /// x: noise that becomes the rows, [rows][80].
     pub fn paint(self: *const Painter, h: *const Hand, a: *const Ask, x: []f32) Error!void {
         const d = h.d;
@@ -300,7 +316,8 @@ pub const Painter = struct {
         defer d.used = mark;
         const S = struct {
             var in: [most_rows * read_width]f32 = undefined;
-            var said: [2][most_rows * pitches]f32 = undefined;
+            var said: [most_rows * pitches]f32 = undefined;
+            var way: [most_rows * pitches]f32 = undefined;
         };
         const rows = x.len / pitches;
         std.debug.assert(rows <= most_rows and a.rough.len == x.len and a.there.len <= x.len and a.steps >= 1 and a.steps <= max_steps);
@@ -310,30 +327,30 @@ pub const Painter = struct {
         try self.clock(h, when[0..a.steps], times);
         const in = try d.take(rows * read_width * 4);
         const out = try d.take(rows * pitches * 4);
+        const weights = weigh(a.guidance, a.similarity, a.clarity);
+        std.debug.assert(weights[1] == 0 or a.plain != null);
+        const way = S.way[0..x.len];
         for (0..a.steps) |step| {
-            // Once with everything that is known, once with none of it.
-            for (0..2) |line_| {
-                const known = line_ == 0;
-                if (!known and a.guidance == 0) continue;
+            @memset(way, 0);
+            for ([_]enum { all, plain, none }{ .all, .plain, .none }, weights) |known, weight| {
+                if (weight == 0) continue;
                 for (0..rows) |r| {
                     const to = S.in[r * read_width ..][0..read_width];
                     @memcpy(to[0..pitches], x[r * pitches ..][0..pitches]);
                     @memset(to[pitches..], 0);
-                    if (!known) continue;
+                    if (known == .none) continue;
                     @memcpy(to[pitches..][0..pitches], a.rough[r * pitches ..][0..pitches]);
-                    @memcpy(to[2 * pitches ..][0..pitches], a.voice);
-                    if (r * pitches < a.there.len) @memcpy(to[3 * pitches ..][0..pitches], a.there[r * pitches ..][0..pitches]);
+                    @memcpy(to[2 * pitches ..][0..pitches], if (known == .plain) a.plain.? else a.voice);
+                    if (known == .all and r * pitches < a.there.len) @memcpy(to[3 * pitches ..][0..pitches], a.there[r * pitches ..][0..pitches]);
                 }
                 try h.s.send(in, S.in[0 .. rows * read_width]);
                 try self.ask(h, in, rows, times + step * inner * 4, a.steps, out);
-                try d.get(std.mem.sliceAsBytes(S.said[line_][0..x.len]), out);
+                try d.get(std.mem.sliceAsBytes(S.said[0..x.len]), out);
+                for (way, S.said[0..x.len]) |*v, some| v.* += weight * some;
                 try d.breathe();
             }
             const dt: f32 = @floatCast(when[step + 1] - when[step]);
-            const g = a.guidance;
-            if (g == 0) {
-                for (x, S.said[0][0..x.len]) |*v, yes| v.* += dt * yes;
-            } else for (x, S.said[0][0..x.len], S.said[1][0..x.len]) |*v, yes, no| v.* += dt * ((1 + g) * yes - g * no);
+            for (x, way) |*v, some| v.* += dt * some;
             if (a.say) |f| try f(a.context.?, step + 1);
         }
     }
@@ -451,6 +468,14 @@ pub const Voice = struct {
             for (x, self.w[i * likeness.values ..][0..likeness.values]) |v, w| y.* += v * by * w;
         }
     }
+    /// The same for the mean of many people's directions, which is shorter
+    /// than any of them.
+    pub fn middle(self: *const Voice, mean: *const [likeness.values]f32, out: *[pitches]f32) void {
+        for (out, self.bias, 0..) |*y, b, i| {
+            y.* = b;
+            for (mean, self.w[i * likeness.values ..][0..likeness.values]) |v, w| y.* += v * w;
+        }
+    }
 };
 
 // ── Tests ───────────────────────────────────────────────────────────────────
@@ -461,6 +486,17 @@ test "voices: steps begin slowly and end at one" {
     try testing.expectEqual(@as(f64, 0), Painter.moment(0, 10));
     try testing.expectApproxEqAbs(@as(f64, 1), Painter.moment(10, 10), 1e-12);
     try testing.expectApproxEqAbs(@as(f64, 0.2928932), Painter.moment(5, 10), 1e-7);
+}
+
+test "voices: the halves of the guidance make the whole" {
+    // What each of three networks' answers counts, worked out by hand.
+    for ([_][3]f32{ .{ 0.7, 1, 1 }, .{ 0.7, 1.5, 0.5 }, .{ 1, 0, 2 }, .{ 0, 2, 0 } }, [_][3]f32{ .{ 1.7, 0, -0.7 }, .{ 2.05, -0.7, -0.35 }, .{ 1, 2, -2 }, .{ 1, 0, 0 } }) |a, want| {
+        const got = Painter.weigh(a[0], a[1], a[2]);
+        for (got, want) |x, y| try testing.expectApproxEqAbs(y, x, 1e-6);
+        try testing.expectApproxEqAbs(@as(f32, 1), got[0] + got[1] + got[2], 1e-6);
+    }
+    // Exactly nothing, so that the third way is not walked for nothing.
+    try testing.expectEqual(@as(f32, 0), Painter.weigh(0.7, 1, 1)[1]);
 }
 
 test "voices: attention with distances, by hand" {
