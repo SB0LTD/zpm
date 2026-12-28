@@ -182,7 +182,7 @@ pub fn Storage(comptime config: types.Config) type {
         }
         /// Stored SQL belongs to the query-expansion budget, not to the
         /// inline size of a user data cell. The existing WAL uses u16 bytes.
-        pub const query_capacity = @min(@max(config.text_bytes, config.expansion_bytes), 0xffff);
+        pub const query_capacity: usize = @min(@max(config.text_bytes, config.expansion_bytes), 0xffff);
         pub const QueryText = struct {
             bytes: [query_capacity]u8 = @splat(0),
             len: usize = 0,
