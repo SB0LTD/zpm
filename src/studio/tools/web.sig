@@ -24,7 +24,7 @@ const sys = services.sys;
 const text = services.text;
 const Url = http.url.Url;
 
-pub const Error = error{ BadUrl, BlockedSite, PrivateAddress, NoSuchHost, ConnectFailed, TlsFailed, CertificateInvalid, Timeout, Cancelled, BadResponse, TooBig, NotText, TooManyRedirects, InsecureRedirect, Status, NotConfigured, ProviderFailed };
+pub const Error = error{ BadUrl, BlockedSite, PrivateAddress, NoSuchHost, ConnectFailed, TlsFailed, CertificateInvalid, Timeout, Cancelled, BadResponse, TooBig, NotText, TooManyRedirects, InsecureRedirect, Status, NotConfigured, ProviderFailed, KeyRefused, NoJson, UsedUp };
 
 pub fn explain(err: anyerror) []const u8 {
     return switch (err) {
@@ -43,6 +43,9 @@ pub fn explain(err: anyerror) []const u8 {
         error.InsecureRedirect => "The site sends the request to an unencrypted page.",
         error.Status => "The site answered with an error.",
         error.NotConfigured => "Web search is off. The user can set up a search provider in the settings.",
+        error.KeyRefused => "The search provider refuses the key. The user can enter another in the settings.",
+        error.NoJson => "This SearXNG server does not give its results as JSON. Its settings.yml needs json among the formats of search.",
+        error.UsedUp => "The search provider takes no more searches for now: too many at once, or the plan of the key is used up.",
         error.ProviderFailed => "The search provider did not give a usable answer.",
         else => "The page could not be read.",
     };
@@ -491,7 +494,7 @@ pub const Web = struct {
                 break :searxng .{ &.{"results"}, "content" };
             },
         };
-        address.encoded(query, false) catch return error.BadUrl;
+        address.encoded(if (provider.* == .brave) shorten(query) else query, false) catch return error.BadUrl;
         var collector: http_stream.Collector = .{ .out = &self.raw };
         const result = self.exchange.run(.{
             .url = address.text(),
@@ -509,7 +512,13 @@ pub const Web = struct {
             else => error.ProviderFailed,
         };
         self.status = result.status;
-        if (result.status != 200) return error.ProviderFailed;
+        if (result.status != 200) return switch (result.status) {
+            401 => error.KeyRefused,
+            // docs.searxng.org: "Requesting an unset format will return a 403".
+            403 => if (provider.* == .searxng) error.NoJson else error.KeyRefused,
+            402, 429 => error.UsedUp,
+            else => error.ProviderFailed,
+        };
         var at = collector.body();
         if (!protocol.validObject(at)) return error.ProviderFailed;
         for (list_path) |key| at = json.get(at, key) orelse return if (images) "" else self.nothing();
@@ -554,6 +563,26 @@ pub const Web = struct {
         return out[start..][0..page.text.len];
     }
 };
+
+/// Brave takes "a maximum of 400 characters and 50 words"
+/// (api-dashboard.search.brave.com, Image search, q).
+fn shorten(query: []const u8) []const u8 {
+    var words: usize = 0;
+    var letters: usize = 0;
+    var gap = true;
+    for (query, 0..) |c, i| {
+        if (c & 0xC0 == 0x80) continue;
+        if (letters == 400) return query[0..i];
+        letters += 1;
+        const space = std.ascii.isWhitespace(c);
+        if (gap and !space) {
+            if (words == 50) return std.mem.trimEnd(u8, query[0..i], " \r\n\t");
+            words += 1;
+        }
+        gap = space;
+    }
+    return query;
+}
 
 fn shortString(item: []const u8, key: []const u8, out: []u8) ?[]const u8 {
     const raw = json.get(item, key) orelse return null;
@@ -635,6 +664,7 @@ fn pretendSite(server: *support.Server, conn: *support.Conn) void {
     if (conn.is("GET /sx/search?format=json&q=a%20b%26c ")) return conn.reply("200 OK", "application/json",
         \\{"results":[{"url":"https://a.example/1","title":"One <b>x</b>","content":"first\nline"},{"url":"javascript:alert(1)","title":"bad"},{"url":"https://b.example/","title":"Two"}]}
     );
+    if (conn.is("GET /plain/search?")) return conn.reply("403 Forbidden", "text/plain", "no");
     conn.reply("404 Not Found", "text/plain", "no");
 }
 const sys_sleep = @import("child.sig").sleepMs;
@@ -752,6 +782,13 @@ test "web: search is off until set up" {
     const found = try web.search(&.{ .searxng = s.server.url(&buf, "/sx/") }, "a b&c", 5, .{});
     try testing.expectEqualStrings("1. One x\nhttps://a.example/1\nfirst line\n\n2. Two\nhttps://b.example/\n\n\n", found);
     try testing.expectError(error.ProviderFailed, web.search(&.{ .searxng = s.server.url(&buf, "") }, "a", 5, .{}));
+    try testing.expectError(error.NoJson, web.search(&.{ .searxng = s.server.url(&buf, "/plain") }, "a", 5, .{}));
+}
+test "web: a question as long as Brave takes it" {
+    try testing.expectEqualStrings("a b", shorten("a b"));
+    try testing.expectEqual(400, shorten("x" ** 900).len);
+    try testing.expectEqual(99, shorten("x " ** 80).len);
+    try testing.expectEqual(800, shorten("\u{e4}" ** 500).len);
 }
 
 test "web: a real public page over TLS, when asked for" {
