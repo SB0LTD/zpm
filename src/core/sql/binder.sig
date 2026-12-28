@@ -8038,51 +8038,55 @@ pub fn Binder(comptime config: types.Config) type {
                 return bindRoutineCall(context, n, count);
             }
             if (n.within_group) return typeOrderedSet(context, scope, n);
-            switch (orderedSetName(context, n)) {
-                // ParseFuncOrColumn: an ordered-set aggregate needs WITHIN GROUP.
-                .percentile_cont, .percentile_disc, .mode => if (n.window == none and n.qualifier.len == 0)
-                    return failAt(context, error.WrongObjectType, identStart(n.name)).message("WITHIN GROUP is required for ordered-set aggregate {s}", .{toName(context, n.name).slice()}).raise(),
-                else => {},
-            }
-            if (n.order != none) {
-                // Aggregate ORDER BY is not implemented for window functions;
-                // elsewhere ORDER BY needs an aggregate (42809).
-                if (n.window != none) return error.UnsupportedStatement;
-                if (aggregateKind(context, n) == .none and !userAggregateNamed(context, n)) return error.WrongObjectType;
-            }
-            if(n.window!=none) return typeWindow(context,scope,n);
-            if(valueWindowName(context,n)) {try typeValueArguments(context,scope,n);return error.WrongObjectType;}
-            if(offsetWindowName(context,n)) {
-                try typeOffsetArguments(context,scope,n);
-                return error.WrongObjectType;
-            }
-            if(rankWindowName(context,n)) {try typeRankArguments(context,scope,n);return error.WrongObjectType;}
-            const window_name=toName(context,n.name);
-            if(types.same(window_name.slice(),"ntile")) {try typeNtileArgument(context,scope,n);return error.WrongObjectType;}
-            switch (n.func) {
-                // Bound internally (identity defaults, reg casts): already typed.
-                .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out, .regprocedure_in, .regprocedure_out, .regrole_in, .regrole_out, .regx_in, .regx_out => {
-                    n.constant = false;
-                    return;
-                },
-                // Bound routine calls and variables (B11 wave 3).
-                .routine, .routine_param, .host_function => {
-                    n.constant = false;
-                    return;
-                },
-                // Built by typePairAggregate with typed arguments.
-                .aggregate_pair => return,
-                else => {},
-            }
-            const agg = aggregateKind(context, n);
-            if (agg != .none) {
-                try typeAggregate(context, scope, n, agg);
-                return outerLevelAggregate(context, scope, n);
-            }
-            // A user aggregate (round 2, routines lane).
-            if (n.func == .none and userAggregateNamed(context, n)) {
-                try typeUserAggregate(context, scope, n, false);
-                return outerLevelAggregate(context, scope, n);
+            // A subscript carries its base's name for messages, and calls nothing:
+            // (array_agg(x))[1], or a column rank[1], is no aggregate or window call.
+            if (n.func != .array_subscript) {
+                switch (orderedSetName(context, n)) {
+                    // ParseFuncOrColumn: an ordered-set aggregate needs WITHIN GROUP.
+                    .percentile_cont, .percentile_disc, .mode => if (n.window == none and n.qualifier.len == 0)
+                        return failAt(context, error.WrongObjectType, identStart(n.name)).message("WITHIN GROUP is required for ordered-set aggregate {s}", .{toName(context, n.name).slice()}).raise(),
+                    else => {},
+                }
+                if (n.order != none) {
+                    // Aggregate ORDER BY is not implemented for window functions;
+                    // elsewhere ORDER BY needs an aggregate (42809).
+                    if (n.window != none) return error.UnsupportedStatement;
+                    if (aggregateKind(context, n) == .none and !userAggregateNamed(context, n)) return error.WrongObjectType;
+                }
+                if(n.window!=none) return typeWindow(context,scope,n);
+                if(valueWindowName(context,n)) {try typeValueArguments(context,scope,n);return error.WrongObjectType;}
+                if(offsetWindowName(context,n)) {
+                    try typeOffsetArguments(context,scope,n);
+                    return error.WrongObjectType;
+                }
+                if(rankWindowName(context,n)) {try typeRankArguments(context,scope,n);return error.WrongObjectType;}
+                const window_name=toName(context,n.name);
+                if(types.same(window_name.slice(),"ntile")) {try typeNtileArgument(context,scope,n);return error.WrongObjectType;}
+                switch (n.func) {
+                    // Bound internally (identity defaults, reg casts): already typed.
+                    .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out, .regprocedure_in, .regprocedure_out, .regrole_in, .regrole_out, .regx_in, .regx_out => {
+                        n.constant = false;
+                        return;
+                    },
+                    // Bound routine calls and variables (B11 wave 3).
+                    .routine, .routine_param, .host_function => {
+                        n.constant = false;
+                        return;
+                    },
+                    // Built by typePairAggregate with typed arguments.
+                    .aggregate_pair => return,
+                    else => {},
+                }
+                const agg = aggregateKind(context, n);
+                if (agg != .none) {
+                    try typeAggregate(context, scope, n, agg);
+                    return outerLevelAggregate(context, scope, n);
+                }
+                // A user aggregate (round 2, routines lane).
+                if (n.func == .none and userAggregateNamed(context, n)) {
+                    try typeUserAggregate(context, scope, n, false);
+                    return outerLevelAggregate(context, scope, n);
+                }
             }
             if (n.distinct or n.c != none or n.star) return error.UndefinedFunction;
             // GREATEST/LEAST are grammar forms, not ordinary named functions.
