@@ -89,7 +89,7 @@ pub const Converter = struct {
     rows: [max_threads][]f32 = @splat(&.{}),
     delta_space: []f32 = &.{},
     delta: ?lora.Delta = null,
-    delta_of: ?u32 = null,
+    delta_of: ?*const lora.Target = null,
 
     // The window the threads work on.
     next: std.atomic.Value(u64) = .init(0),
@@ -136,13 +136,14 @@ pub const Converter = struct {
         return .{ c.base, tensor };
     }
 
-    fn loadDelta(c: *Converter, tensor: u32) Error!?*const lora.Delta {
+    /// What changes a row of a tensor.
+    fn loadDelta(c: *Converter, tensor: u32, row: u64) Error!?*const lora.Delta {
         const a = c.adapter orelse return null;
-        const t = a.target(tensor) orelse return null;
-        if (c.delta_of != tensor) {
+        const t = a.targetAt(tensor, row) orelse return null;
+        if (c.delta_of != t) {
             c.delta_of = null;
             c.delta = try a.load(t, c.delta_space);
-            c.delta_of = tensor;
+            c.delta_of = t;
         }
         return &c.delta.?;
     }
@@ -200,7 +201,6 @@ pub const Converter = struct {
             job.widths[1] = 0;
             job.in_bytes[1] = 0;
             job.piece = piece;
-            job.delta = try c.loadDelta(piece.tensor);
             if (t.beside) |b| {
                 const other = &c.base.tensors[b];
                 job.kinds[1] = other.type orelse return error.SourceTypeUnreadable;
@@ -209,10 +209,16 @@ pub const Converter = struct {
             }
             const in_row = job.in_bytes[0] + job.in_bytes[1];
             if (in_row > c.in.len) return error.RowTooLong;
-            const plain = kind == job.kinds[0] and t.change == .none and t.columns.same() and t.beside == null and job.delta == null;
+            const plain = kind == job.kinds[0] and t.change == .none and t.columns.same() and t.beside == null and (c.adapter == null or c.adapter.?.target(piece.tensor) == null);
             job.piece_at = 0;
             while (job.piece_at < piece.rows) {
                 job.rows = @min(piece.rows - job.piece_at, c.in.len / in_row, c.out.len / out_row);
+                if (c.adapter) |a| {
+                    // (where rows change places, one target has them all)
+                    const row = piece.first + piece.order.from(job.piece_at);
+                    if (piece.order.same()) job.rows = @min(job.rows, a.sameRows(piece.tensor, row));
+                    job.delta = try c.loadDelta(piece.tensor, row);
+                }
                 try c.read(src, index, 0, &job);
                 if (t.beside) |b| try c.read(c.base, b, job.rows * job.in_bytes[0], &job);
                 if (plain) {

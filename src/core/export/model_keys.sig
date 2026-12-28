@@ -111,8 +111,8 @@ pub fn writeModel(b: *gguf.Builder, c: *map.Config, m: *const map.Map, files: *c
                 };
             }
         };
-        // "llama3" goes into the file as a table of numbers.
-        if (!linear and !t.is("yarn") and !t.is("default") and !(t.is("mrope") and c.arch.mixed()) and !(t.is("llama3") and c.arch == .llama)) return error.ModelUnsupported;
+        // "llama3" and "longrope" go into the file as tables of numbers.
+        if (!linear and !t.is("yarn") and !t.is("default") and !(t.is("mrope") and c.arch.mixed()) and !(t.is("llama3") and c.arch == .llama) and !((t.is("longrope") or t.is("su")) and c.arch == .phi3)) return error.ModelUnsupported;
     };
     const section = if (rope) |r| r.get("mrope_section") else null;
     if (section != null or c.arch.mixed()) {
@@ -127,6 +127,7 @@ pub fn writeModel(b: *gguf.Builder, c: *map.Config, m: *const map.Map, files: *c
     const theta = (if (full) |r| r.get("rope_theta") else null) orelse c.get("rope_theta");
     if (theta) |v| try k.float("rope.freq_base", v);
     if (rope) |r| if (r.get("sliding_attention")) |s| if (s.get("rope_theta")) |v| try k.float("rope.freq_base_swa", v);
+    if (c.arch == .gemma3 and c.get("rope_parameters") == null) try k.float("rope.freq_base_swa", c.get("rope_local_base_freq").?);
     c.trouble = "rms_norm_eps";
     if (c.any(&.{ "rms_norm_eps", "norm_eps" })) |v| try k.float("attention.layer_norm_rms_epsilon", v);
     try k.take("expert_count", &.{ "num_local_experts", "num_experts" });
@@ -166,12 +167,45 @@ pub fn writeModel(b: *gguf.Builder, c: *map.Config, m: *const map.Map, files: *c
             try k.put("rope.dimension_count", @intFromFloat(turning));
         },
         .llama, .qwen2, .qwen3 => {},
+        .qwen3moe => try k.need("expert_feed_forward_length", "moe_intermediate_size"),
+        .granite, .granitemoe => for ([_][2][]const u8{ .{ "embedding_scale", "embedding_multiplier" }, .{ "residual_scale", "residual_multiplier" }, .{ "attention.scale", "attention_multiplier" }, .{ "logit_scale", "logits_scaling" } }) |x| {
+            // (left out, each is 1, which is not what files without it mean)
+            try k.float(x[0], c.get(x[1]) orelse .{ .raw = "1" });
+        },
+        .phi3 => {
+            try k.put("rope.dimension_count", try c.turned());
+            if (c.get("sliding_window")) |v| if ((v.int() orelse 0) > 0) try k.need("attention.sliding_window", "sliding_window");
+            if (c.ropeIs("longrope") or c.ropeIs("su")) {
+                const made_for = c.get("original_max_position_embeddings") orelse rope.?.get("original_max_position_embeddings") orelse return error.ModelConfigBad;
+                const from = std.math.cast(u32, made_for.int() orelse return error.ModelConfigBad) orelse return error.ModelConfigBad;
+                if (from < 2) return error.ModelConfigBad;
+                try k.put("rope.scaling.original_context_length", from);
+                const times = @as(f64, @floatFromInt(try c.size("max_position_embeddings"))) / @as(f64, @floatFromInt(from));
+                const gain = if (rope.?.get("attention_factor")) |v| v.float() orelse return error.ModelConfigBad else if (times <= 1) @as(f64, 1) else @sqrt(1 + @log(times) / @log(@as(f64, @floatFromInt(from))));
+                b.number(k.full("rope.scaling.attn_factor"), f32, @floatCast(gain));
+            }
+        },
+        .gemma2, .gemma3 => {
+            try k.need("attention.sliding_window", "sliding_window");
+            if (c.arch == .gemma2) for ([_][3][]const u8{ .{ "attn_logit_softcapping", "attn_logit_softcapping", "50" }, .{ "final_logit_softcapping", "final_logit_softcapping", "30" } }) |x| {
+                // "null" means none, nothing at all means as usual.
+                const v: json.Value = c.text.get(x[1]) orelse .{ .raw = if (named(c.text, x[1])) "0" else x[2] };
+                try k.float(x[0], v);
+            };
+        },
     }
     if (c.arch == .llama) {
         try k.need("vocab_size", "vocab_size");
         try k.put("rope.dimension_count", try c.head());
     }
     if (c.arch == .qwen4exp) try writeQwen4(&k, m, files, layers, space);
+}
+
+/// Whether a setting is written down, even as null.
+fn named(v: json.Value, key: []const u8) bool {
+    var it = v.members();
+    while (it.next()) |m| if (std.mem.eql(u8, m.key, key)) return true;
+    return false;
 }
 
 /// The tokens of a block of a model that writes whole blocks, as its name or
@@ -405,7 +439,8 @@ pub fn writeTokenizer(b: *gguf.Builder, c: *map.Config, first: ?[]const u8, fold
         var it = list.items();
         while (it.next()) |t| {
             const id = std.math.cast(usize, (t.get("id") orelse return error.TokenizerBad).int() orelse return error.TokenizerBad) orelse return error.TokenizerBad;
-            if (id >= n) return error.TokenizerBad;
+            // (Gemma 3 lists a token for pictures behind the model's own table)
+            if (id >= n) if (c.arch == .gemma3) continue else return error.TokenizerBad;
             const word = (t.get("content") orelse return error.TokenizerBad).str(space) catch return error.TokenizerBad;
             const special = if (t.get("special")) |v| v.boolean() orelse false else false;
             kinds[id] = if (special or looksSpecial(word)) 3 else 4;
@@ -437,7 +472,7 @@ pub fn writeTokenizer(b: *gguf.Builder, c: *map.Config, first: ?[]const u8, fold
         .lfm3 => "lfm2",
         .qwen35 => "qwen35",
         .qwen4exp => if (ignore_merges) "qwen4" else "qwen35",
-        .llama, .qwen2, .qwen3 => if (scored) "default" else try ruleOf(file, space) orelse {
+        .llama, .qwen2, .qwen3, .qwen3moe, .granite, .granitemoe, .phi3, .gemma2, .gemma3 => if (scored) "default" else try ruleOf(file, space) orelse {
             trouble.* = "pre_tokenizer";
             return error.TokenizerUnsupported;
         },

@@ -20,13 +20,26 @@ pub const Arch = enum {
     llama,
     qwen2,
     qwen3,
+    qwen3moe,
+    granite,
+    granitemoe,
+    phi3,
+    gemma2,
+    gemma3,
 
     pub fn name(a: Arch) []const u8 {
         return @tagName(a);
     }
-    /// Attention and a gated feed-forward part in every layer, nothing else.
+    /// Attention and a gated feed-forward part, or experts, in every layer.
     pub fn plain(a: Arch) bool {
-        return a == .llama or a == .qwen2 or a == .qwen3;
+        return a != .qwen35 and a != .qwen4exp and a != .lfm3;
+    }
+    /// Files that hold queries and keys with the turned pairs side by side.
+    pub fn paired(a: Arch) bool {
+        return a == .llama or a == .granite or a == .granitemoe;
+    }
+    pub fn gemma(a: Arch) bool {
+        return a == .gemma2 or a == .gemma3;
     }
     /// The families with linear attention layers.
     pub fn mixed(a: Arch) bool {
@@ -73,6 +86,14 @@ pub const Config = struct {
             .{ "MistralForCausalLM", .llama },                  .{ "mistral", .llama },
             .{ "Qwen2ForCausalLM", .qwen2 },                    .{ "qwen2", .qwen2 },
             .{ "Qwen3ForCausalLM", .qwen3 },                    .{ "qwen3", .qwen3 },
+            .{ "MixtralForCausalLM", .llama },                  .{ "mixtral", .llama },
+            .{ "Qwen3MoeForCausalLM", .qwen3moe },              .{ "qwen3_moe", .qwen3moe },
+            .{ "GraniteForCausalLM", .granite },                .{ "granite", .granite },
+            .{ "GraniteMoeForCausalLM", .granitemoe },          .{ "granitemoe", .granitemoe },
+            .{ "Phi3ForCausalLM", .phi3 },                      .{ "phi3", .phi3 },
+            .{ "Gemma2ForCausalLM", .gemma2 },                  .{ "gemma2", .gemma2 },
+            .{ "Gemma3ForCausalLM", .gemma3 },                  .{ "gemma3_text", .gemma3 },
+            .{ "Gemma3ForConditionalGeneration", .gemma3 },     .{ "gemma3", .gemma3 },
             // The same layers; it writes in blocks, which its token for a blank tells.
             .{ "SDARForCausalLM", .qwen3 },                     .{ "sdar", .qwen3 },
         };
@@ -87,7 +108,25 @@ pub const Config = struct {
         return c;
     }
     pub fn get(c: *const Config, key: []const u8) ?json.Value {
-        return c.text.get(key) orelse c.root.get(key);
+        return c.text.get(key) orelse c.root.get(key) orelse c.usual(key);
+    }
+    /// What a file may leave out, because it is as usual with its kind
+    /// (configuration_gemma2.py and configuration_gemma3.py of transformers,
+    /// Apache License 2.0).
+    fn usual(c: *const Config, key: []const u8) ?json.Value {
+        if (!c.arch.gemma()) return null;
+        if (std.mem.eql(u8, key, "tie_word_embeddings")) return .{ .raw = "true" };
+        if (std.mem.eql(u8, key, "sliding_window")) return .{ .raw = "4096" };
+        if (std.mem.eql(u8, key, "query_pre_attn_scalar")) return .{ .raw = "256" };
+        if (std.mem.eql(u8, key, "rms_norm_eps")) return .{ .raw = "1e-6" };
+        if (std.mem.eql(u8, key, "head_dim")) return .{ .raw = "256" };
+        if (c.arch != .gemma3) return null;
+        for ([_][2][]const u8{
+            .{ "vocab_size", "262208" },          .{ "num_attention_heads", "8" },    .{ "num_key_value_heads", "4" },
+            .{ "rope_theta", "1000000" },       .{ "rope_local_base_freq", "10000" },
+            .{ "max_position_embeddings", "131072" }, .{ "sliding_window_pattern", "6" },
+        }) |x| if (std.mem.eql(u8, key, x[0])) return .{ .raw = x[1] };
+        return null;
     }
     /// The first of several names a setting goes by.
     pub fn any(c: *const Config, keys: []const []const u8) ?json.Value {
@@ -120,6 +159,20 @@ pub const Config = struct {
         const n = try c.size("num_attention_heads");
         if (n == 0 or width % n != 0) return error.ModelConfigBad;
         return width / n;
+    }
+    /// A count of heads, never zero.
+    pub fn headCount(c: *Config, key: []const u8) Error!u64 {
+        const n = try c.size(key);
+        return if (n == 0) error.ModelConfigBad else n;
+    }
+    /// How many numbers of a head turn with their place.
+    pub fn turned(c: *Config) Error!u64 {
+        const all = try c.head();
+        const v = c.get("partial_rotary_factor") orelse return all;
+        c.trouble = "partial_rotary_factor";
+        const share = v.float() orelse return error.ModelConfigBad;
+        if (!(share > 0 and share <= 1)) return error.ModelConfigBad;
+        return @intFromFloat(@as(f64, @floatFromInt(all)) * share);
     }
     /// Rotation settings; older files keep the base elsewhere.
     pub fn rope(c: *const Config) ?json.Value {
@@ -220,7 +273,7 @@ const Mapper = struct {
             var name: [128]u8 = undefined;
             const flat = std.mem.indexOf(u8, from, "conv") != null and m.files.tensors[t].n_dims > 2;
             const out = try m.one(std.fmt.bufPrint(&name, "{s}{s}", .{ to, ending }) catch return error.WorkspaceFull, t, .{}, flat);
-            if (ending[1] == 'w' and m.config.arch.mixed() and centred(from)) out.change = .plus_one;
+            if (ending[1] == 'w' and (m.config.arch.mixed() or m.config.arch.gemma()) and centred(from)) out.change = .plus_one;
             any = true;
         }
         return any;
@@ -348,10 +401,19 @@ const Mapper = struct {
     }
 
     /// Per-expert matrices become one tensor with the experts as third size.
-    fn experts(m: *Mapper, layer: u32, prefix: []const u8) Error!void {
+    /// `own` names the parts of an expert, and the matrices that hold gate and
+    /// up of all experts and what leads back of all.
+    fn experts(m: *Mapper, layer: u32, prefix: []const u8, own: struct {
+        at: []const u8 = "mlp.experts",
+        gate: []const u8 = "gate_proj",
+        up: []const u8 = "up_proj",
+        down: []const u8 = "down_proj",
+        both: []const u8 = "mlp.experts.gate_up_proj",
+        back: []const u8 = "mlp.experts.down_proj",
+    }) Error!void {
         var name: [96]u8 = undefined;
         const Kind = struct { []const u8, []const u8 };
-        if (m.find("{s}mlp.experts.gate_up_proj", .{prefix}) orelse m.find("{s}mlp.experts.gate_up_proj.weight", .{prefix})) |both| {
+        if (m.find("{s}{s}", .{ prefix, own.both }) orelse m.find("{s}{s}.weight", .{ prefix, own.both })) |both| {
             const t = &m.files.tensors[both];
             if (t.n_dims != 3 or t.shape[1] % 2 != 0) {
                 m.trouble = t.name;
@@ -364,13 +426,13 @@ const Mapper = struct {
                 for (parts, 0..) |*p, e| p.* = .{ .tensor = both, .first = (2 * e + k) * half, .rows = half };
                 _ = try m.push(.{ .name = std.fmt.bufPrint(&name, "blk.{d}.{s}.weight", .{ layer, to }) catch unreachable, .dims = .{ t.shape[2], half, t.shape[0], 1 }, .n_dims = 3, .pieces = parts });
             }
-            const down = m.find("{s}mlp.experts.down_proj", .{prefix}) orelse try m.must(prefix, "mlp.experts.down_proj.weight");
+            const down = m.find("{s}{s}", .{ prefix, own.back }) orelse m.find("{s}{s}.weight", .{ prefix, own.back }) orelse return m.missing("{s}{s}.weight", .{ prefix, own.back });
             _ = try m.one(std.fmt.bufPrint(&name, "blk.{d}.ffn_down_exps.weight", .{layer}) catch unreachable, down, .{}, false);
             return;
         }
-        for ([_]Kind{ .{ "ffn_gate_exps", "gate_proj" }, .{ "ffn_up_exps", "up_proj" }, .{ "ffn_down_exps", "down_proj" } }) |kind| {
+        for ([_]Kind{ .{ "ffn_gate_exps", own.gate }, .{ "ffn_up_exps", own.up }, .{ "ffn_down_exps", own.down } }) |kind| {
             const to = std.fmt.bufPrint(&name, "blk.{d}.{s}.weight", .{ layer, kind[0] }) catch unreachable;
-            if (m.find("{s}mlp.experts.{s}", .{ prefix, kind[1] }) orelse m.find("{s}mlp.experts.{s}.weight", .{ prefix, kind[1] })) |t| {
+            if (m.find("{s}{s}.{s}", .{ prefix, own.at, kind[1] }) orelse m.find("{s}{s}.{s}.weight", .{ prefix, own.at, kind[1] })) |t| {
                 _ = try m.one(to, t, .{}, false);
                 continue;
             }
@@ -379,7 +441,7 @@ const Mapper = struct {
             if (n < 1 or n > 65536) return error.ModelConfigBad;
             const parts = try m.space.take(convert.Piece, @intCast(n));
             for (parts, 0..) |*p, e| {
-                const t = m.find("{s}mlp.experts.{d}.{s}.weight", .{ prefix, e, kind[1] }) orelse return m.missing("{s}mlp.experts.{d}.{s}.weight", .{ prefix, e, kind[1] });
+                const t = m.find("{s}{s}.{d}.{s}.weight", .{ prefix, own.at, e, kind[1] }) orelse return m.missing("{s}{s}.{d}.{s}.weight", .{ prefix, own.at, e, kind[1] });
                 p.* = m.whole(t, .{});
                 const first = &m.files.tensors[parts[0].tensor];
                 if (m.files.tensors[t].n_dims != 2 or !std.mem.eql(u64, first.dims(), m.files.tensors[t].dims())) {
@@ -416,7 +478,7 @@ const Mapper = struct {
             }
             if (m.find("{s}mlp.gate.weight", .{prefix}) != null) {
                 try m.need(layer, prefix, &.{.{ "ffn_gate_inp", "mlp.gate" }});
-                try m.experts(layer, prefix);
+                try m.experts(layer, prefix, .{});
                 try m.maybe(layer, prefix, &.{ .{ "ffn_gate_inp_shexp", "mlp.shared_expert_gate" }, .{ "ffn_gate_shexp", "mlp.shared_expert.gate_proj" }, .{ "ffn_up_shexp", "mlp.shared_expert.up_proj" }, .{ "ffn_down_shexp", "mlp.shared_expert.down_proj" } });
             } else try m.need(layer, prefix, &.{ .{ "ffn_gate", "mlp.gate_proj" }, .{ "ffn_up", "mlp.up_proj" }, .{ "ffn_down", "mlp.down_proj" } });
             try m.maybe(layer, prefix, &.{ .{ "ple_key", "ple.key_proj" }, .{ "ple_value", "ple.value_proj" }, .{ "ple_norm_key", "ple.norm_key" }, .{ "ple_norm_query", "ple.norm_query" }, .{ "ple_norm_conv", "ple.norm_conv" }, .{ "ple_conv1d", "ple.conv1d" } });
@@ -495,25 +557,44 @@ const Mapper = struct {
 
     fn plain(m: *Mapper, layers: u32) Error!void {
         const c = m.config;
-        if (c.get("hidden_act")) |v| if (!v.is("silu") and !v.is("swish")) {
+        const act = if (c.arch.gemma()) c.any(&.{ "hidden_activation", "hidden_act" }) else c.get("hidden_act");
+        if (act) |v| if (v.word()) |word| if (if (c.arch.gemma()) !std.mem.eql(u8, word, "gelu_pytorch_tanh") else !std.mem.eql(u8, word, "silu") and !std.mem.eql(u8, word, "swish")) {
             c.trouble = "hidden_act";
             return error.ModelUnsupported;
         };
+        try m.asOthers(layers);
         if (!try m.move("output_norm", m.prefix, "norm")) return m.missing("{s}norm.weight", .{m.prefix});
         for (0..layers) |i| {
             const layer: u32 = @intCast(i);
             const prefix = try m.space.print("{s}layers.{d}.", .{ m.prefix, i });
-            if (c.arch == .llama) {
+            if (c.arch == .phi3) {
+                try m.need(layer, prefix, &.{
+                    .{ "attn_norm", "input_layernorm" },         .{ "attn_qkv", "self_attn.qkv_proj" }, .{ "attn_output", "self_attn.o_proj" },
+                    .{ "ffn_norm", "post_attention_layernorm" }, .{ "ffn_up", "mlp.gate_up_proj" },     .{ "ffn_down", "mlp.down_proj" },
+                });
+                continue;
+            }
+            if (c.arch.paired()) {
                 try m.paired(layer, "attn_q", prefix, "self_attn.q_proj.weight", try c.size("num_attention_heads"), try c.head());
                 try m.paired(layer, "attn_k", prefix, "self_attn.k_proj.weight", try c.valueHeads(), try c.head());
             } else try m.need(layer, prefix, &.{ .{ "attn_q", "self_attn.q_proj" }, .{ "attn_k", "self_attn.k_proj" } });
-            if (c.arch == .qwen3) try m.need(layer, prefix, &.{ .{ "attn_q_norm", "self_attn.q_norm" }, .{ "attn_k_norm", "self_attn.k_norm" } });
-            try m.need(layer, prefix, &.{
-                .{ "attn_norm", "input_layernorm" }, .{ "attn_v", "self_attn.v_proj" }, .{ "attn_output", "self_attn.o_proj" },
-                .{ "ffn_norm", "post_attention_layernorm" }, .{ "ffn_gate", "mlp.gate_proj" }, .{ "ffn_up", "mlp.up_proj" },
-                .{ "ffn_down", "mlp.down_proj" },
-            });
+            if (c.arch == .qwen3 or c.arch == .qwen3moe or c.arch == .gemma3) try m.need(layer, prefix, &.{ .{ "attn_q_norm", "self_attn.q_norm" }, .{ "attn_k_norm", "self_attn.k_norm" } });
+            try m.need(layer, prefix, &.{ .{ "attn_norm", "input_layernorm" }, .{ "attn_v", "self_attn.v_proj" }, .{ "attn_output", "self_attn.o_proj" } });
+            if (c.arch.gemma()) {
+                try m.need(layer, prefix, &.{ .{ "post_attention_norm", "post_attention_layernorm" }, .{ "ffn_norm", "pre_feedforward_layernorm" }, .{ "post_ffw_norm", "post_feedforward_layernorm" } });
+            } else try m.need(layer, prefix, &.{.{ "ffn_norm", "post_attention_layernorm" }});
+            if (m.find("{s}block_sparse_moe.router.layer.weight", .{prefix}) != null) {
+                try m.need(layer, prefix, &.{.{ "ffn_gate_inp", "block_sparse_moe.router.layer" }});
+                try m.experts(layer, prefix, .{ .both = "block_sparse_moe.input_linear", .back = "block_sparse_moe.output_linear" });
+            } else if (m.find("{s}block_sparse_moe.gate.weight", .{prefix}) != null) {
+                try m.need(layer, prefix, &.{.{ "ffn_gate_inp", "block_sparse_moe.gate" }});
+                try m.experts(layer, prefix, .{ .at = "block_sparse_moe.experts", .gate = "w1", .up = "w3", .down = "w2" });
+            } else if (c.arch == .qwen3moe and m.find("{s}mlp.gate.weight", .{prefix}) != null) {
+                try m.need(layer, prefix, &.{.{ "ffn_gate_inp", "mlp.gate" }});
+                try m.experts(layer, prefix, .{});
+            } else try m.need(layer, prefix, &.{ .{ "ffn_gate", "mlp.gate_proj" }, .{ "ffn_up", "mlp.up_proj" }, .{ "ffn_down", "mlp.down_proj" } });
         }
+        if (c.arch == .phi3) return m.longTurns();
         if (c.arch != .llama or !c.ropeIs("llama3")) return;
         const rope = c.rope().?;
         const values = try m.space.take(f32, @intCast(try c.head() / 2));
@@ -528,6 +609,51 @@ const Mapper = struct {
         if (!(given[2] > given[1])) return error.ModelConfigBad;
         for (values, 0..) |*v, k| v.* = stretch(given, base, @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(values.len)));
         _ = try m.push(.{ .name = "rope_freqs.weight", .dims = .{ values.len, 1, 1, 1 }, .n_dims = 1, .values = values });
+    }
+
+    /// What programs that run such files take for granted, and what config.json
+    /// may say otherwise.
+    fn asOthers(m: *Mapper, layers: u32) Error!void {
+        const c = m.config;
+        if (c.arch == .qwen3moe) if (c.get("norm_topk_prob")) |v| {
+            c.trouble = "norm_topk_prob";
+            if (!(v.boolean() orelse false)) return error.ModelUnsupported;
+        };
+        if (!c.arch.gemma()) return;
+        c.trouble = "query_pre_attn_scalar";
+        const asked = c.get("query_pre_attn_scalar").?.float() orelse return error.ModelConfigBad;
+        // (the largest of either kind differs from the others)
+        const large = layers == @as(u32, if (c.arch == .gemma2) 46 else 62);
+        const taken = if (large) try c.size("hidden_size") / try c.headCount("num_attention_heads") else try c.head();
+        if (asked != @as(f64, @floatFromInt(taken))) return error.ModelUnsupported;
+        c.trouble = "layer_types";
+        const every: usize = if (c.arch == .gemma2) 2 else 6;
+        if (c.arch == .gemma3 and c.get("layer_types") == null and try c.size("sliding_window_pattern") != every) return error.ModelUnsupported;
+        for (0..layers) |i| if (c.layerType(i)) |t| {
+            if (std.mem.eql(u8, t, "sliding_attention") != ((i + 1) % every != 0)) return error.ModelUnsupported;
+        };
+        c.trouble = "";
+    }
+
+    /// The factors by which Phi-3 slows its turns, for texts up to the length
+    /// it was first made for and for longer ones.
+    fn longTurns(m: *Mapper) Error!void {
+        const c = m.config;
+        if (!c.ropeIs("longrope") and !c.ropeIs("su")) return;
+        const rope = c.rope().?;
+        c.trouble = "rope_scaling";
+        for ([_][2][]const u8{ .{ "rope_factors_long.weight", "long_factor" }, .{ "rope_factors_short.weight", "short_factor" } }) |x| {
+            const list = rope.get(x[1]) orelse return error.ModelConfigBad;
+            const values = try m.space.take(f32, list.count());
+            if (values.len != try c.turned() / 2) return error.ModelConfigBad;
+            var it = list.items();
+            for (values) |*v| {
+                v.* = @floatCast((it.next() orelse return error.ModelConfigBad).float() orelse return error.ModelConfigBad);
+                if (!(v.* > 0)) return error.ModelConfigBad;
+            }
+            _ = try m.push(.{ .name = x[0], .dims = .{ values.len, 1, 1, 1 }, .n_dims = 1, .values = values });
+        }
+        c.trouble = "";
     }
 
     /// How much slower a pair turns in the "llama3" scaling: long waves by the
@@ -632,7 +758,7 @@ pub fn build(files: *const catalog.Catalog, config: *Config, drop_extra: bool, t
             width = try m.ngrams();
         },
         .lfm3 => try m.lfm(layers),
-        .llama, .qwen2, .qwen3 => try m.plain(layers),
+        .llama, .qwen2, .qwen3, .qwen3moe, .granite, .granitemoe, .phi3, .gemma2, .gemma3 => try m.plain(layers),
     }
     var skipped: u32 = 0;
     for (files.tensors, m.used) |*t, used| if (!used) {
@@ -669,6 +795,20 @@ test "model_map: which models" {
     try std.testing.expect(leftOut(.qwen35, "model.visual.blocks.0.attn.qkv.weight") and !leftOut(.qwen35, "model.layers.0.mlp.up_proj.weight"));
     var llama = try Config.read("{\"architectures\": [\"MistralForCausalLM\"], \"hidden_size\": 64, \"num_attention_heads\": 4, \"head_dim\": null}", &trouble);
     try std.testing.expect(llama.arch == .llama and try llama.head() == 16 and try llama.valueHeads() == 4);
+}
+test "model_map: models of experts, Phi-3 and Gemma" {
+    const t = std.testing;
+    var trouble: []const u8 = "";
+    for ([_]struct { []const u8, Arch }{ .{ "MixtralForCausalLM", .llama }, .{ "Qwen3MoeForCausalLM", .qwen3moe }, .{ "GraniteMoeForCausalLM", .granitemoe }, .{ "Phi3ForCausalLM", .phi3 }, .{ "Gemma2ForCausalLM", .gemma2 }, .{ "Gemma3ForConditionalGeneration", .gemma3 } }) |x| {
+        var b: [100]u8 = undefined;
+        try t.expectEqual(x[1], (try Config.read(try std.fmt.bufPrint(&b, "{{\"architectures\": [\"{s}\"]}}", .{x[0]}), &trouble)).arch);
+    }
+    // Gemma's files leave out what is as usual, and may still say it.
+    var gemma = try Config.read("{\"model_type\": \"gemma3\", \"text_config\": {\"hidden_size\": 2560, \"rope_local_base_freq\": 20000}}", &trouble);
+    try t.expect(try gemma.head() == 256 and try gemma.valueHeads() == 4 and gemma.get("rope_local_base_freq").?.int().? == 20000);
+    try t.expect(gemma.get("tie_word_embeddings").?.boolean().?);
+    var phi = try Config.read("{\"model_type\": \"phi3\", \"hidden_size\": 64, \"num_attention_heads\": 4, \"partial_rotary_factor\": 0.75}", &trouble);
+    try t.expect(try phi.turned() == 12);
 }
 test "model_map: llama3 rotation" {
     const given = [4]f64{ 32, 1, 4, 8192 };

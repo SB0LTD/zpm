@@ -323,7 +323,7 @@ pub const Job = struct {
                 const lost = try j.unusedTraining(a, outs);
                 if (lost > 0) try j.note("{d} trained tensors belong to parts that this file does not hold, and are left out.", .{lost});
             }
-            const window = c.get("sliding_window") != null and (c.arch == .llama or (c.arch.plain() and if (c.get("use_sliding_window")) |v| v.boolean() orelse false else false));
+            const window = c.get("sliding_window") != null and (c.arch == .llama or ((c.arch == .qwen2 or c.arch == .qwen3 or c.arch == .qwen3moe) and if (c.get("use_sliding_window")) |v| v.boolean() orelse false else false));
             if (window) try j.note("This model looks back over a limited window. Other programs may let it look back over the whole text.", .{});
             if (m.skipped > 0) try j.note("{d} tensors for pictures, sound or left-out layers are not part of a text model file.", .{m.skipped});
             if (c.arch == .lfm3) for (o.qualities) |q| switch (q) {
