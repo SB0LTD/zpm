@@ -216,6 +216,22 @@ pub const Server = struct {
             _ = try s.time(small, 1);
             s.cost.small = @min(try s.time(small, 1), try s.time(small, 1));
         }
+        if (s.e.ahead) |h| {
+            // Some words, so that there is something to read.
+            const words: [6]u32 = @splat(0);
+            var tokens: [guess.most]u32 = undefined;
+            var shares: [guess.most]f32 = undefined;
+            for (0..2) |_| {
+                for (0..words.len - 1) |i| {
+                    var pass: Rows = .{};
+                    pass.add(0, i, 0);
+                    try s.e.write(pass.tokens[0..1], pass.rows[0..1]);
+                }
+                const start = s.host.nowNs();
+                const n = h.guess(0, &words, tokens[0..plan.ahead], shares[0..plan.ahead]);
+                s.cost.small = @as(f32, @floatFromInt(s.host.nowNs() -| start)) / @as(f32, @floatFromInt(@max(1, n)));
+            }
+        }
     }
     fn time(s: *Server, e: *engine.Engine, rows: usize) !f32 {
         var pass: Rows = .{};
@@ -768,17 +784,44 @@ pub const Server = struct {
                 }
             }
             // The small model has no ears.
-            if (s.e.draft == null or slot.hears() or (!(s.cost.another(answers, answers, most, 0.95) and slot.trust.asks()) and !s.cost.always)) continue;
+            if ((s.e.draft == null and s.e.ahead == null) or slot.hears() or (!(s.cost.another(answers, answers, most, 0.95) and slot.trust.asks()) and !s.cost.always)) continue;
             slot.found = 0;
             want.* = most;
             some = true;
         }
-        if (some) try s.draft(s.e.draft.?, wants[0..s.slots.len], answers);
+        if (some) if (s.e.ahead) |h| s.lookAhead(h, wants[0..s.slots.len], answers) else try s.draft(s.e.draft.?, wants[0..s.slots.len], answers);
         var rows = answers;
         for (s.slots) |*slot| if (slot.found > 0) {
             if (slot.held.mode != .none and !slot.thinking()) slot.found = slot.held.fitting(slot.guesses[0..slot.found]);
             slot.guess_count = s.cost.best(answers, rows, slot.chances[0..slot.found]);
             rows += slot.guess_count;
+        };
+    }
+    /// The head guesses, one conversation after the other: it needs only what
+    /// the last pass left behind.
+    fn lookAhead(s: *Server, h: *decoder.head.Head, wants: []const usize, answers: usize) void {
+        for (s.slots, wants, 0..) |*slot, want, i| if (want > 0) {
+            var shares: [guess.most]f32 = undefined;
+            var tokens: [guess.most]u32 = undefined;
+            const start = s.host.nowNs();
+            const n = h.guess(i, slot.tokens[0..slot.len], tokens[0..want], shares[0..want]);
+            const took: f32 = @floatFromInt(s.host.nowNs() -| start);
+            if (n > 0) s.cost.sawSmall(took / @as(f32, @floatFromInt(n)));
+            slot.asked = true;
+            slot.spent = took / s.cost.unit;
+            var all: f32 = 1;
+            for (tokens[0..n], shares[0..n]) |token, share| {
+                // The end is for the large model alone to say.
+                if (token >= s.e.text.texts.len or s.e.text.isEnd(token)) break;
+                const kind = guess.kindOfShare(share);
+                const chance = slot.trust.chance(kind);
+                slot.guesses[slot.found] = token;
+                slot.kinds[slot.found] = kind;
+                slot.chances[slot.found] = chance;
+                slot.found += 1;
+                all *= chance;
+                if (!s.cost.always and !s.cost.another(answers, answers, slot.found + 1, all)) break;
+            }
         };
     }
     /// The small model writes on, for all slots that want guesses at once.

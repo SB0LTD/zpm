@@ -97,6 +97,9 @@ pub fn Head(comptime F: type) type {
         /// Turns per place, one for each pair of a head.
         turns: []const f64,
         stop: ?struct { context: *anyopaque, ask: *const fn (*anyopaque) bool } = null,
+        /// Beside a running model: its table and its last matrix, which are
+        /// not here. Then `table` and `big_out` are not looked at.
+        outside: ?Outside = null,
 
         params: []model.Param(F) = &.{},
         layers: [most_layers]Layer = undefined,
@@ -152,6 +155,11 @@ pub fn Head(comptime F: type) type {
         some: [3][]F = @splat(&.{}),
         some_prior: [2][]F = @splat(&.{}),
 
+        pub const Outside = struct {
+            context: *anyopaque,
+            word: *const fn (*anyopaque, token: u32, out: []F) void,
+            scores: *const fn (*anyopaque, rows: usize, x: []const F, to: []F) void,
+        };
         const Layer = struct { first: u32, other: u32 = no, second: u32, q: u32 = no, k: u32 = no, wq: u32, wk: u32, wv: u32, wo: u32, wg: u32, wu: u32, wd: u32 };
         /// What a row looks at: the keys before `end`, and `count` more, the
         /// first of them `more`, each `step` behind the last.
@@ -616,6 +624,7 @@ pub fn Head(comptime F: type) type {
         fn wordInto(self: *Self, token: u32, row: usize) void {
             const w = self.shape.width;
             const to = self.embeds[row * w ..][0..w];
+            if (self.outside) |o| return o.word(o.context, token, to);
             const got = self.table.part(token, 0, to);
             if (got.ptr != @as([*]align(1) const F, @ptrCast(to.ptr))) for (to, got) |*o, x| {
                 o.* = x;
@@ -776,15 +785,31 @@ pub fn Head(comptime F: type) type {
             return if (self.own_out == no) self.shape.out_gain else 1;
         }
         /// `said` gets the scores of these rows; `some[0]` what they came from.
-        fn say(self: *Self, asked: []const Ask) void {
+        fn sayPlain(self: *Self, asked: []const Ask) void {
             const s = &self.shape;
             const w = s.width;
             for (asked, 0..) |a, i| @memcpy(self.some[0][i * w ..][0..w], self.normed[a.row * w ..][0..w]);
-            self.scoresOf(asked.len, self.some[0], self.outOf(), self.gainOwn(), self.said);
-            if (s.rank == 0) return;
-            const m = self.some_prior[0];
-            for (asked, 0..) |a, i| @memcpy(m[i * s.rank ..][0..s.rank], self.params[self.prior].w[a.prior * s.rank ..][0..s.rank]);
-            (M.Product{ .rows = asked.len, .cols = s.words, .depth = s.rank, .a = m.ptr, .a_stride = s.rank, .b = .of(self.params[self.after].w.ptr, s.rank), .b_turned = true, .c = self.said.ptr, .c_stride = s.words }).run(self.isa, self.pool);
+            if (self.own_out == no and self.outside != null) {
+                const o = self.outside.?;
+                o.scores(o.context, asked.len, self.some[0], self.said);
+            } else self.scoresOf(asked.len, self.some[0], self.outOf(), self.gainOwn(), self.said);
+        }
+        /// With what the words before add.
+        fn say(self: *Self, asked: []const Ask) void {
+            self.sayPlain(asked);
+            if (self.shape.rank == 0) return;
+            for (asked, 0..) |a, i| self.know(i, a.prior);
+            self.addPrior(0, asked.len);
+        }
+        /// The word before the `i`th row.
+        fn know(self: *Self, i: usize, prior: u32) void {
+            const n = self.shape.rank;
+            @memcpy(self.some_prior[0][i * n ..][0..n], self.params[self.prior].w[prior * n ..][0..n]);
+        }
+        /// What follows the words before is added to the scores.
+        fn addPrior(self: *Self, first: usize, n: usize) void {
+            const s = &self.shape;
+            (M.Product{ .rows = n, .cols = s.words, .depth = s.rank, .a = self.some_prior[0][first * s.rank ..].ptr, .a_stride = s.rank, .b = .of(self.params[self.after].w.ptr, s.rank), .b_turned = true, .c = self.said[first * s.words ..].ptr, .c_stride = s.words }).run(self.isa, self.pool);
         }
         /// How sure a guess of `dspark` is, before the curve.
         fn sureness(self: *const Self, i: usize) F {
@@ -1030,8 +1055,22 @@ pub fn Head(comptime F: type) type {
             places: usize = 0,
             /// So many places of the conversation were read.
             known: usize = 0,
+            /// The place of the first of them in the conversation: older ones
+            /// may be forgotten.
+            first: usize = 0,
             /// What the next round begins with; valid behind `read`.
             fed: []F = &.{},
+
+            /// Forgets the older half when there is no room for `n` more and a
+            /// few guesses.
+            pub fn makeRoom(o: *Slot, s: *const Shape, n: usize) void {
+                if (o.known + n + most_ahead + 2 <= o.places) return;
+                const few = s.groups * s.head;
+                const drop = @min(o.known, @max(o.places / 2, o.known + n + most_ahead + 2 - o.places));
+                for (o.keys[0..s.layers]) |*k| for ([_][]F{ k.k, k.v }) |x| std.mem.copyForwards(F, x[0 .. (o.known - drop) * few], x[drop * few .. o.known * few]);
+                o.known -= drop;
+                o.first += drop;
+            }
 
             pub fn bytes(s: *const Shape, places: usize) usize {
                 return (2 * s.layers * places * s.groups * s.head + s.width) * @sizeOf(F);
@@ -1057,7 +1096,7 @@ pub fn Head(comptime F: type) type {
                 const n = @min(next.len - done, self.most_rows);
                 const at = slot.known;
                 std.debug.assert(at + n <= slot.places);
-                for (self.spots[at..][0..n], at..) |*x, i| x.* = @intCast(i);
+                for (self.spots[at..][0..n], slot.first + at..) |*x, i| x.* = @intCast(i);
                 if (s.kind == .dspark) {
                     self.contextUp(taps[done * wide ..], n);
                     for (0..s.layers) |i| self.keysFrom(&self.layers[i], &self.work[i], slot.keys[i], self.context, at, n);
@@ -1087,7 +1126,7 @@ pub fn Head(comptime F: type) type {
                 const b = s.block;
                 for (0..b) |k| {
                     self.wordInto(if (k == 0) token else s.mask, k);
-                    self.spots[at + k] = @intCast(at + k);
+                    self.spots[at + k] = @intCast(slot.first + at + k);
                     self.views[k] = .{ .end = @intCast(at + b) };
                 }
                 for (0..s.layers) |i| {
@@ -1096,15 +1135,20 @@ pub fn Head(comptime F: type) type {
                     self.layerUp(i, 0, b, slot.keys[i], at);
                 }
                 self.normRows(b, w, self.work[s.layers - 1].made, w, self.last, self.normed, w);
-                var prior_word = token;
-                for (0..@min(b, out.len)) |k| {
-                    self.say(&.{.{ .row = @intCast(k), .place = 0, .prior = prior_word }});
-                    (Best{ .m = self, .tokens = out[k..] }).run(0);
-                    shares[k] = @floatCast(1 / (1 + @exp(-self.sureness(0))));
+                // The scores of all come at once; what the word before adds,
+                // one after the other.
+                const n = @min(b, out.len);
+                var asked: [most_ahead]Ask = undefined;
+                for (asked[0..n], 0..) |*a, k| a.* = .{ .row = @intCast(k), .place = 0 };
+                self.sayPlain(asked[0..n]);
+                for (0..n) |k| {
+                    self.know(k, if (k == 0) token else out[k - 1]);
+                    self.addPrior(k, 1);
+                    (Best{ .m = self, .tokens = out }).run(k);
+                    shares[k] = @floatCast(1 / (1 + @exp(-self.sureness(k))));
                     if (shares[k] < least) return k;
-                    prior_word = out[k];
                 }
-                return @min(b, out.len);
+                return n;
             }
             for (0..out.len) |k| {
                 self.say(&.{.{ .row = 0, .place = 0 }});
@@ -1112,7 +1156,7 @@ pub fn Head(comptime F: type) type {
                 if (shares[k] < least) return k;
                 if (k + 1 == out.len) break;
                 self.wordInto(out[k], 0);
-                self.spots[at + k] = @intCast(at + k);
+                self.spots[at + k] = @intCast(slot.first + at + k);
                 self.views[0] = .{ .end = @intCast(at + k + 1) };
                 self.enter(0, 1, slot.fed, false);
                 self.layerUp(0, 0, 1, slot.keys[0], at + k);

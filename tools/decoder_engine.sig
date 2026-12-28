@@ -52,7 +52,8 @@
 //!   --look-up            guesses the next tokens from what stands in the
 //!                        conversation already; the answers stay the same
 //!   --draft PATH         guesses them with a small model that has the same
-//!                        tokens
+//!                        tokens, or with a head made for this one: a
+//!                        folder of the kind EAGLE-3 or DSpark
 //!   --draft-card-layers N  how many of its layers may go to the card (all)
 //!   --draft-cache-type T   f16, q8 or q4: its memory of what was read (f16)
 //!   --guesses N          tokens guessed at once (8, up to 16); only as many
@@ -304,6 +305,7 @@ fn ready(options: *const engine.Options) protocol.Ready {
         .guesses = @intCast(plan.ahead),
     };
     if (it.draft) |d| out.draft = .{ .name = d.model.name, .layers = @intCast(d.model.layers.len), .card_layers = @intCast(d.card.layers()), .card_mb = megabytes(d.card.used()), .cache_type = @tagName(d.decoder.plan.kind) };
+    if (it.ahead) |h| out.draft = .{ .name = h.name(), .layers = @intCast(h.plan.shape.layers), .card_layers = 0, .card_mb = 0, .cache_type = "f32" };
     for (it.adapters[0..it.adapter_count]) |*a| _ = out.adapters.add(.{ .name = a.name(), .strength = a.strength });
 
     if (card.count > 1) for (card.parts[0..card.count]) |*p| {

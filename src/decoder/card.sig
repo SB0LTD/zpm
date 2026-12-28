@@ -512,7 +512,7 @@ pub const Part = struct {
     /// layers made of the tokens back to `x` for the next card. Meanwhile `x`
     /// is free for rows on their way to `host`, which has the experts that are
     /// not here.
-    pub fn read(p: *Part, x: []f32, turns: []const [2]f32, table_line: usize, ask: decoder.Ask, strengths: []const decoder.Strengths, host: anytype, stop: anytype, to: []f32) (error{Cancelled} || Error)!void {
+    pub fn read(p: *Part, x: []f32, turns: []const [2]f32, table_line: usize, ask: decoder.Ask, strengths: []const decoder.Strengths, host: anytype, taps: ?*const @import("head.sig").Taps, stop: anytype, to: []f32) (error{Cancelled} || Error)!void {
         const m = p.m.?;
         const c = &p.card;
         const n = ask.rows.len;
@@ -553,6 +553,10 @@ pub const Part = struct {
             const values = l.memory + m.groups * p.shape.groupBytes();
             const pairs = n * m.head / 2;
             try p.join(p.x, given, l.attention_norm, p.normed[how], n, kind);
+            if (taps) |t| if (t.wants(p.first + i)) {
+                try p.fetch(t.room[0 .. n * m.width], p.x);
+                t.keep(p.first + i, t.room[0 .. n * m.width], m.width);
+            };
             try p.times(&work, p.normed[how], width, &.{ .{ .h = &l.q, .to = p.q, .line = wide }, .{ .h = &l.k, .to = p.k, .line = narrow }, .{ .h = &l.v, .to = p.v, .line = narrow } });
             const turning = if (m.still(p.first + i)) 0 else turned;
             if (l.q_norm != 0 and m.family.norms_after) {
@@ -617,6 +621,22 @@ pub const Part = struct {
             done += now;
         }
         if (stop.now()) return error.Cancelled;
+    }
+    /// The scores of rows that went through a norm already. Only on the last
+    /// card, between two passes.
+    pub fn wordsOf(p: *Part, n: usize, x: []const f32, to: []f32) Error!void {
+        const m = p.m.?;
+        const c = &p.card;
+        try c.here();
+        var done: usize = 0;
+        while (done < n) {
+            const now = @min(p.lines, n - done);
+            try p.bring(p.normed[0], x[done * m.width ..][0 .. now * m.width]);
+            const last: Work = .{ .n = now, .prompt = false };
+            try p.times(&last, p.normed[0], kernels.lineOf(m.width), &.{.{ .h = &p.out, .to = p.scores, .line = m.vocabulary }});
+            try c.get(std.mem.sliceAsBytes(to[done * m.vocabulary ..][0 .. now * m.vocabulary]), p.scores);
+            done += now;
+        }
     }
     /// Rows as the processor has them, with nothing past the end of each.
     fn bring(p: *Part, to: u64, x: []const f32) Error!void {

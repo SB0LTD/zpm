@@ -241,8 +241,12 @@ pub const Cards = struct {
         for (c.parts[0..c.count]) |*p| try p.load(pool, room, progress);
     }
     /// See `Part.read`.
-    pub fn read(c: *Cards, x: []f32, turns: []const [2]f32, table_line: usize, ask: decoder.Ask, strengths: []const decoder.Strengths, host: anytype, stop: anytype, to: []f32) (error{Cancelled} || card.Error)!void {
-        for (c.parts[0..c.count]) |*p| try p.read(x, turns, table_line, ask, strengths, host, stop, to);
+    pub fn read(c: *Cards, x: []f32, turns: []const [2]f32, table_line: usize, ask: decoder.Ask, strengths: []const decoder.Strengths, host: anytype, taps: ?*const @import("head.sig").Taps, stop: anytype, to: []f32) (error{Cancelled} || card.Error)!void {
+        for (c.parts[0..c.count]) |*p| try p.read(x, turns, table_line, ask, strengths, host, taps, stop, to);
+    }
+    /// See `Part.wordsOf`.
+    pub fn wordsOf(c: *Cards, n: usize, x: []const f32, to: []f32) card.Error!void {
+        return c.parts[c.count - 1].wordsOf(n, x, to);
     }
     fn holder(c: *Cards, layer: usize) *Part {
         for (c.parts[0..c.count]) |*p| if (layer < p.first + p.layers.len) return p;
