@@ -152,6 +152,8 @@ const Call = struct {
     supplied: usize = 0,
     /// Cursor commands done.
     stage: u8 = 0,
+    /// SET FMTONLY inside a call ends with it.
+    format_only: bool = false,
     window: prepared.Window = .{ .first = 0, .count = 0 },
     status: i32 = 0,
     failed: bool = false,
@@ -262,6 +264,8 @@ pub fn Session(comptime DB: type) type {
         /// BEGIN TRAN inside a transaction only counts (@@TRANCOUNT - 1).
         nesting: u32 = 0,
         nocount: bool = false,
+        /// SET FMTONLY ON: statements answer with their columns only.
+        format_only: bool = false,
         text_size: usize = 0x7fffffff,
         close_cursors: bool = false,
         /// The client reads VARCHAR as UTF-8 (UTF8_SUPPORT).
@@ -978,6 +982,7 @@ pub fn Session(comptime DB: type) type {
             switch (action) {
                 .accepted => {},
                 .nocount => |on| self.nocount = on,
+                .format_only => |on| self.format_only = on,
                 .cursor_close_on_commit => |on| self.close_cursors = on,
                 .text_size => |bytes| self.text_size = bytes,
                 .refused => |reason| return self.refuse(40510, 16, 1, "{s}.", .{reason}),
@@ -1061,6 +1066,7 @@ pub fn Session(comptime DB: type) type {
                     return;
                 }
             }
+            if (self.format_only) return self.describeOnly(db, source, start);
             if (bulk_load.isInsertBulk(source[start..])) return self.insertBulk(db, source, start);
             const end = if (self.whole) source.len else settings.statementEnd(source, start);
             const text = trimSpace(source[start..end]);
@@ -1082,6 +1088,23 @@ pub fn Session(comptime DB: type) type {
             }
             try self.run(db, true);
             self.position = end;
+            self.phase = .result;
+        }
+
+        /// A statement under SET FMTONLY ON: its columns and no rows.
+        fn describeOnly(self: *Self, db: *DB, source: []const u8, start: usize) anyerror!void {
+            if (comptime !@hasDecl(DB, "describe")) return error.UnsupportedStatement;
+            self.position = settings.formatOnlyEnd(source, start);
+            const text = try self.expand(trimSpace(source[start..self.position]), null, null);
+            self.text_len = text.len;
+            self.text_expanded = true;
+            try db.describe(text, &self.result);
+            self.streaming = false;
+            self.last_batch = true;
+            self.row = self.result.row_count;
+            self.result.affected_rows = 0;
+            self.sent = 0;
+            self.notices_due = has_notices;
             self.phase = .result;
         }
 
@@ -1383,7 +1406,7 @@ pub fn Session(comptime DB: type) type {
         /// Reads one RPC and decides how it runs. Nothing is executed
         /// before all of its arguments are read.
         fn nextCall(self: *Self, db: *DB) Error!void {
-            self.call = .{};
+            self.call = .{ .format_only = self.format_only };
             self.body_len = 0;
             self.position = 0;
             self.parameter_count = 0;
@@ -1734,6 +1757,7 @@ pub fn Session(comptime DB: type) type {
                     column += 1;
                 }
             }
+            self.format_only = call.format_only;
             const more = self.rpc_position < self.request_len;
             try writer.doneToken(0xfe, (if (call.failed) wire.done_error else 0) | (if (more) wire.done_more else 0), 0);
             if (more) self.phase = .call else self.endWork();
@@ -2197,6 +2221,7 @@ pub fn Session(comptime DB: type) type {
             self.prepared.clear();
             self.bulk = .{};
             self.nocount = false;
+            self.format_only = false;
             self.text_size = 0x7fffffff;
             self.close_cursors = false;
             self.reset_done = true;

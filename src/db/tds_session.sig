@@ -13,6 +13,8 @@ pub const Isolation = enum { read_uncommitted, read_committed, repeatable_read, 
 pub const DateOrder = enum { mdy, dmy, ymd };
 
 pub const Action = union(enum) {
+    /// Statements are described, not run.
+    format_only: bool,
     /// RAMSQL already behaves so.
     accepted: void,
     nocount: bool,
@@ -48,7 +50,6 @@ const flags = [_]Flag{
     .{ .name = "numeric_roundabort", .allowed = .off },
     .{ .name = "xact_abort", .allowed = .either },
     .{ .name = "forceplan", .allowed = .off },
-    .{ .name = "fmtonly", .allowed = .off },
     .{ .name = "noexec", .allowed = .off },
     .{ .name = "parseonly", .allowed = .off },
     .{ .name = "remote_proc_transactions", .allowed = .off },
@@ -110,6 +111,10 @@ pub fn parseSetting(source: []const u8, start: usize) ?Setting {
     if (wire.equal(name, "nocount")) {
         const value = onOff(&words) orelse return null;
         return .{ .action = .{ .nocount = value }, .end = words.position };
+    }
+    if (wire.equal(name, "fmtonly")) {
+        const value = onOff(&words) orelse return null;
+        return .{ .action = .{ .format_only = value }, .end = words.position };
     }
     if (wire.equal(name, "implicit_transactions")) {
         const value = onOff(&words) orelse return null;
@@ -246,6 +251,19 @@ pub fn statementEnd(source: []const u8, start: usize) usize {
         position = if (next == position) position + 1 else next;
     }
     return position;
+}
+
+/// The end of a statement under SET FMTONLY ON. Bulk-copy clients write
+/// `SELECT * FROM t SET FMTONLY OFF` without a semicolon between them.
+pub fn formatOnlyEnd(source: []const u8, start: usize) usize {
+    const end = statementEnd(source, start);
+    var words: Words = .{ .source = source[0..end], .position = start };
+    while (true) {
+        const at = words.position;
+        const word = words.next();
+        if (word.len == 0) return end;
+        if (wire.equal(word, "set") and wire.equal(words.peek(), "fmtonly")) return at;
+    }
 }
 
 /// Past blanks, comments and empty statements.

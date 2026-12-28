@@ -1662,6 +1662,14 @@ fn descriptions() !void {
     const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
     try open(session, db, 1);
     _ = try batchText(session, db, "CREATE TABLE d (id INT PRIMARY KEY, name TEXT)");
+    _ = try batchText(session, db, "INSERT INTO d VALUES (1, 'x')");
+    // SET FMTONLY: columns only, and nothing runs.
+    const shape = try batchText(session, db, "SET FMTONLY ON SELECT * FROM d SET FMTONLY OFF");
+    try check(shape.errors == 0 and shape.result_sets == 1 and shape.rows == 0);
+    _ = try batchText(session, db, "SET FMTONLY ON");
+    const unrun = try batchText(session, db, "DELETE FROM d SET FMTONLY OFF");
+    try check(unrun.errors == 0 and unrun.last_count == 0);
+    try check((try batchText(session, db, "SELECT id FROM d")).rows == 1);
     for ([_][]const u8{ "sp_describe_first_result_set", "sys.sp_describe_undeclared_parameters" }, [_][]const u8{ "SELECT id, name FROM d", "SELECT id FROM d WHERE id = @x AND name = @y" }) |procedure, text| {
         var builder: RpcBuilder = .{ .target = &big_request };
         headers(&big_request);
