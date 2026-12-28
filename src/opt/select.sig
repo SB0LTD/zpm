@@ -27,6 +27,18 @@ pub fn run(f: *Func, s: *Scratch, feat: Features) Error!void {
     const mark = s.pos;
     defer s.pos = mark;
 
+    // With one way in, a phi is a copy. The edge has no place for its move when the block it
+    // comes from ends in two ways.
+    for (f.rpo[0..f.nr]) |b| if (f.blocks[b].npreds == 1) {
+        var x = f.blocks[b].first;
+        while (x != none and f.insts[x].op == .phi) : (x = f.insts[x].next) {
+            const from = f.inputs(x)[0];
+            f.insts[x].op = .copy;
+            f.insts[x].a = from;
+            f.insts[x].aux = none;
+        }
+    };
+
     // Parameters first: they all arrive at once.
     var v = f.blocks[0].first;
     var last: V = none;

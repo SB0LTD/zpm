@@ -728,6 +728,10 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             continue;
         }
         const s1 = fwd[f.blocks[b].succ[1]];
+        for (f.blocks[b].succ) |q| {
+            const p = f.blocks[q].first;
+            if (p != none and f.insts[p].op == .phi) return error.Unsupported; // no place for its move
+        }
         const float = t.from != .void;
         if (s0 == next) {
             try e.out(.{ .op = .jcc, .cc = t.cc.invert(), .float = float, .aux = s1 });
