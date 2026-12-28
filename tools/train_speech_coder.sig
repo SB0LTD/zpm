@@ -42,10 +42,19 @@ const Static = struct {
     var ids: [speech.teller.max_text]u16 = undefined;
     var said: [speech.teller.max_said]u16 = undefined;
     var voice: speech.teller.Voice = undefined;
+    // Of a sample.
+    var painted: converter.Voice = undefined;
+    var high: [converter.max_voice * converter.frame_out]f32 = undefined;
+    var rows: [most_said * converter.flow.rows_each * converter.ears.pitches]f32 = undefined;
+    var hz: [most_said * converter.flow.rows_each]f32 = undefined;
+    var sound_out: [most_said * converter.frame_out]f32 = undefined;
 };
+const most_said = train.speech_sample.most_numbers;
 const Part = enum { listener, impression, teller, letters, chinese };
 
 pub const Coder = struct {
+    /// Of the sound that `speak` gives.
+    pub const rate = converter.rate;
     /// Of a voice's rows.
     width: usize = speech.teller.wide,
     mark: u64 = 0,
@@ -155,23 +164,7 @@ pub const Coder = struct {
     pub fn hear(c: *Coder, path: []const u8, numbers: []u16, voice: []f32) ![]const u16 {
         var map = try files.Map.open(path);
         defer map.close();
-        const source = sound.sound_in.Source.open(map.bytes) catch |e| return switch (e) {
-            error.Empty => error.Silent,
-            error.Unsupported => error.OtherSound,
-            else => error.NotASound,
-        };
-        const Reader = struct {
-            source: sound.sound_in.Source,
-            pub fn at(r: *const @This(), i: i64) f32 {
-                if (i < 0 or i >= r.source.frames) return 0;
-                const n = r.source.info.frameBytes();
-                return r.source.info.mono(r.source.data[@as(usize, @intCast(i)) * n ..][0..n]);
-            }
-        };
-        if (source.rate < 4000 or source.rate > 384_000) return error.OtherSound;
-        if (source.frames > (max_seconds - 1) * @as(usize, source.rate)) return error.TooLong;
-        const reader: Reader = .{ .source = source };
-        const all = sound.delivery.trim(sound.delivery.atRate(&reader, source.frames, source.rate, low_rate, &Static.room), low_rate / 20);
+        const all = try recording(map.bytes, low_rate, &Static.room);
         if (all.len == 0) return error.Silent;
         if (all.len < low_rate) return error.TooShort;
         const n = converter.Converter.framesOf(all.len);
@@ -191,5 +184,63 @@ pub const Coder = struct {
         try Static.teller.know(c.pool, &who, first, &Static.voice);
         @memcpy(voice, &Static.voice.rows);
         return Static.maker.listen(&whole, all.len, null, numbers);
+    }
+    /// A recording without the silence at its ends, at another rate.
+    pub fn recording(bytes: []const u8, to: u32, out: []f32) ![]const f32 {
+        const source = sound.sound_in.Source.open(bytes) catch |e| return switch (e) {
+            error.Empty => error.Silent,
+            error.Unsupported => error.OtherSound,
+            else => error.NotASound,
+        };
+        const Reader = struct {
+            source: sound.sound_in.Source,
+            pub fn at(r: *const @This(), i: i64) f32 {
+                if (i < 0 or i >= r.source.frames) return 0;
+                const n = r.source.info.frameBytes();
+                return r.source.info.mono(r.source.data[@as(usize, @intCast(i)) * n ..][0..n]);
+            }
+        };
+        if (source.rate < 4000 or source.rate > 384_000) return error.OtherSound;
+        if (source.frames > (max_seconds - 1) * @as(usize, source.rate)) return error.TooLong;
+        const reader: Reader = .{ .source = source };
+        const part = sound.delivery.raisedLength(@min(source.frames, out.len / to * source.rate), source.rate, to);
+        std.debug.assert(part <= out.len);
+        return sound.delivery.trim(sound.delivery.atRate(&reader, @min(source.frames, out.len / to * source.rate), source.rate, to, out), to / 20);
+    }
+
+    /// What the numbers sound like in the voice of a recording.
+    pub fn speak(c: *Coder, numbers: []const u16, path: []const u8, seed: u64) ![]const f32 {
+        std.debug.assert(numbers.len <= most_said);
+        c.wake() catch |e| {
+            if (e != error.OutOfMemory or c.on_processor) return e;
+            // The network that learns has the card.
+            c.on_processor = true;
+            try c.wake();
+        };
+        const maker = &Static.maker;
+        {
+            var map = try files.Map.open(path);
+            defer map.close();
+            // Both begin where the higher one begins to be heard.
+            const high = try recording(map.bytes, rate, &Static.high);
+            const n = @min(high.len / converter.frame_out, converter.max_voice);
+            if (n < converter.min_voice) return error.TooShort;
+            const Reader = struct {
+                x: []const f32,
+                pub fn at(r: *const @This(), i: i64) f32 {
+                    return if (i < 0 or i >= r.x.len) 0 else r.x[@intCast(i)];
+                }
+            };
+            const some = high[0 .. n * converter.frame_out];
+            const low = sound.delivery.atRate(&Reader{ .x = some }, some.len, rate, low_rate, &Static.room);
+            try maker.learn(some, low[0 .. n * converter.frame_in], &Static.painted);
+        }
+        const rows = Static.rows[0 .. numbers.len * converter.flow.rows_each * converter.ears.pitches];
+        const hz = Static.hz[0 .. numbers.len * converter.flow.rows_each];
+        try maker.paint(&Static.painted, numbers, &.{ .seed = seed }, null, rows);
+        try maker.pitch(rows, hz);
+        const out = Static.sound_out[0 .. numbers.len * converter.frame_out];
+        try maker.speak(rows, hz, seed, null, out);
+        return out;
     }
 };

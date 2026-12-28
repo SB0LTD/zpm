@@ -32,6 +32,11 @@ pub const picture_coder = @import("picture_coder.sig");
 pub const speech_model = @import("speech_model.sig");
 pub const speech_prepare = @import("speech_prepare.sig");
 pub const speech_run = @import("speech_run.sig");
+pub const speech_sample = @import("speech_sample.sig");
+/// The same for VoxCPM2.
+pub const speech_flow = @import("speech_flow.sig");
+pub const speech_flow_prepare = @import("speech_flow_prepare.sig");
+pub const speech_flow_run = @import("speech_flow_run.sig");
 
 test {
     _ = matrix;
@@ -66,4 +71,8 @@ test {
     _ = speech_model;
     _ = speech_prepare;
     _ = speech_run;
+    _ = speech_sample;
+    _ = speech_flow;
+    _ = speech_flow_prepare;
+    _ = speech_flow_run;
 }
