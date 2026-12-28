@@ -177,6 +177,8 @@ fn tablesAndData() !void {
 fn catalogViews() !void {
     try case("SELECT c.name, t.name, c.max_length, c.is_identity FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id WHERE c.object_id = OBJECT_ID(N'dbo.Orders') ORDER BY c.column_id", "Id|int|4|t\nName|nvarchar|40|f\nPaid|bit|1|f\nPrice|decimal|9|f\n(4)\n");
     try case("SELECT name, type_desc, is_unique FROM sys.indexes WHERE object_id = OBJECT_ID('Orders') ORDER BY name", "IX_Name|NONCLUSTERED|t\nPK_Orders|CLUSTERED|t\n(2)\n");
+    // An argument is the outer row's column, whatever the system view calls its own.
+    try case("SELECT TYPE_NAME(system_type_id), TYPE_NAME(user_type_id), COLUMNPROPERTY(object_id, name, 'IsIdentity'), COL_LENGTH('Orders', name) FROM sys.columns WHERE object_id = OBJECT_ID('Orders') ORDER BY column_id", "int|int|1|4\nnvarchar|nvarchar|0|40\nbit|bit|0|1\ndecimal|decimal|0|9\n(4)\n");
     try case("SELECT name, definition FROM sys.default_constraints", "DF_Paid|((0))\n(1)\n");
     try case("SELECT TABLE_SCHEMA, COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'Orders' AND COLUMN_NAME = 'Name'", "dbo|Name|nvarchar|20\n(1)\n");
     // How EF Core drops a default it has no name for.

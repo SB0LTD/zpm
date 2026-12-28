@@ -1477,19 +1477,21 @@ pub fn Translator(comptime Host: type) type {
                     if (special == .db_id) try self.put("5") else try self.out.string(self.host.database());
                 },
                 .type_name => {
-                    try self.put("( SELECT _t.name FROM");
+                    // (names of its own: the argument may be a column that
+                    // sys.types has too, as in TYPE_NAME(system_type_id))
+                    try self.put("( SELECT _t._n FROM ( SELECT _v.name AS _n , _v.user_type_id AS _u FROM");
                     try self.put(catalog.view("types").?);
-                    try self.put("_t WHERE _t.user_type_id =");
+                    try self.put("_v ) _t WHERE _t._u =");
                     try self.expression();
                     try self.put(")");
                 },
                 .col_length => {
-                    try self.put("( SELECT _c.max_length FROM");
+                    try self.put("( SELECT _c._s FROM ( SELECT _v.max_length AS _s , _v.object_id AS _o , _v.name AS _n FROM");
                     try self.put(catalog.view("columns").?);
-                    try self.put("_c WHERE _c.object_id =");
+                    try self.put("_v ) _c WHERE _c._o =");
                     try self.objectId();
                     try self.lx.expectSymbol(",");
-                    try self.put("AND lower ( _c.name ) = lower (");
+                    try self.put("AND lower ( _c._n ) = lower (");
                     try self.expression();
                     try self.put(") )");
                 },
@@ -1706,7 +1708,7 @@ pub fn Translator(comptime Host: type) type {
             var look = self.lx;
             _ = try look.next();
             const token = try look.next();
-            if (token.kind != .string) return token.kind == .variable;
+            if (token.kind != .string) return true;
             const raw = std.mem.trim(u8, token.text(look.source), "N' ");
             for ([_][]const u8{ "U", "V", "P", "C", "D", "F", "PK", "UQ", "SO", "FN", "TF", "IF", "TR", "S", "" }) |known| if (std.ascii.eqlIgnoreCase(known, raw)) return false;
             return true;
@@ -1732,13 +1734,14 @@ pub fn Translator(comptime Host: type) type {
             const shown = for (properties) |entry| {
                 if (std.ascii.eqlIgnoreCase(entry[0], property)) break entry[1];
             } else return self.unsupported("this COLUMNPROPERTY property");
-            try self.put("( SELECT");
+            // (names of its own: COLUMNPROPERTY(object_id, name, ...))
+            try self.put("( SELECT _c._s FROM ( SELECT");
             try self.put(shown);
-            try self.put("FROM");
+            try self.put("AS _s , _c.object_id AS _o , _c.name AS _n FROM");
             try self.put(catalog.view("columns").?);
-            try self.put("_c WHERE _c.object_id =");
+            try self.put("_c ) _c WHERE _c._o =");
             try self.again(object_position, expression);
-            try self.put("AND lower ( _c.name ) = lower (");
+            try self.put("AND lower ( _c._n ) = lower (");
             try self.again(column_position, expression);
             try self.put(") )");
         }
