@@ -589,8 +589,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                     },
                     .update => {
                         const table = &db.tables[entry.table];
-                        S.summarizeUpdate(table, entry.old, entry.new, csn);
-                        S.scanPublish(table, entry.new, true);
+                        S.publishUpdate(table, entry.old, entry.new, csn);
                         const own = if (subtransactions) csn + creator(table, entry.new) else csn;
                         table.versions[entry.new].publishCreation(own);
                         table.versions[entry.old].publishDeletion(own);

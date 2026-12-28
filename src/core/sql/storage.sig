@@ -4266,6 +4266,56 @@ pub fn Storage(comptime config: types.Config) type {
             }
         }
 
+        /// One slot's non-NULL bit of `column` in the projection. The word
+        /// is shared (with the row's other columns), so it is read and
+        /// written back: the table's readers are out.
+        fn setNonnull(table: *Table, column: usize, slot: usize, value: bool) void {
+            exclusive.require();
+            const word = &table.scan_nonnull[slot];
+            const bit = columnBit(column);
+            word.* = if (value) word.* | bit else word.* & ~bit;
+        }
+
+        /// Whether publishing `after` where `before` was published leaves
+        /// the projection of `column` as it is.
+        fn sameProjected(table: *const Table, column: usize, before: *const V.Cell, after: *const V.Cell) bool {
+            if ((before.* == .null_value) != (after.* == .null_value)) return false;
+            return switch (after.*) {
+                .integer => |value| before.* == .integer and before.integer == value,
+                .date => |value| before.* == .date and before.date == value,
+                // Only the text of a dictionary column is projected.
+                .text => |*text| !dictColumn(table, column) or (before.* == .text and !text.indirect() and !before.text.indirect() and
+                    mem.eql(u8, text.slice(), before.text.slice())),
+                else => before.* != .integer and before.* != .date and before.* != .text,
+            };
+        }
+
+        /// scanPublish of an UPDATE's new row over its old one, which the
+        /// projection holds: only the columns whose value changed.
+        fn scanUpdate(table: *Table, version: u32, before: []const V.Cell, after: []const V.Cell) void {
+            exclusive.require();
+            if (comptime compact_enabled) {
+                if (!hasCompactScan(table)) return;
+                const slot = table.versions[version].rowSlot();
+                if (slot >= table.scan_high or table.scan_live[slot] == 0) return scanPublish(table, version, true);
+                for (before, after, 0..) |*old, *cell, column| {
+                    if (sameProjected(table, column, old, cell)) continue;
+                    setNonnull(table, column, slot, cell.* != .null_value);
+                    switch (cell.*) {
+                        .integer => scanStore(table, column, slot, cell.integer),
+                        .date => scanStore(table, column, slot, cell.date),
+                        .text => |*text| if (dictColumn(table, column)) scanStoreText(table, column, slot, text) else scanStoreNull(table, column, slot),
+                        else => scanStoreNull(table, column, slot),
+                    }
+                    if (comptime presence_enabled) if (cell.* == .integer or cell.* == .date) {
+                        const value = scanValue(table, column, slot);
+                        presenceAdd(table, slot, column, value);
+                        if (comptime zones_enabled) scan_zones.add(table.scan_zones, table.rows.len, column, slot, value);
+                    };
+                }
+            }
+        }
+
         pub fn created(version: *const Version, snap: Snapshot) bool {
             if (version.pendingCreation()) |creation| return snap.own(creation.tx) and creation.cid < snap.cid;
             return version.creationCsn() <= snap.csn;
@@ -5970,6 +6020,65 @@ pub fn Storage(comptime config: types.Config) type {
             changeSummary(table, new, true, csn);
         }
 
+        /// Durable publication of an UPDATE: summarizeUpdate and scanPublish
+        /// of the new version with each row decoded once, and with work for
+        /// the columns that changed only. A row of a wide table with several
+        /// rollups otherwise costs two passes over every column of each.
+        pub noinline fn publishUpdate(table: *Table, old: u32, new: u32, csn: u64) void {
+            exclusive.require();
+            observeFact(table, old, new, csn);
+            var before_scratch: VersionRowScratch = undefined;
+            var after_scratch: VersionRowScratch = undefined;
+            const before = versionValues(table, old, &before_scratch);
+            const after = versionValues(table, new, &after_scratch);
+            if (table.summary.valid) {
+                const summary = &table.summary;
+                summary.csn = csn;
+                if (table.primary_column) |primary| observePrimary(summary, &after[primary]);
+                adjustColumns(summary.columns[0..after.len], before, after);
+                updateGroups(table, before, after);
+            }
+            scanUpdate(table, new, before, after);
+        }
+
+        /// The change an UPDATE makes to the totals over its row's columns:
+        /// what removing `before` and adding `after` comes to.
+        fn adjustColumns(columns: []ColumnSummary, before: []const V.Cell, after: []const V.Cell) void {
+            for (before, after, columns) |*old, *cell, *column| {
+                if (old.* == .integer and cell.* == .integer) {
+                    if (old.integer != cell.integer) column.total += @as(i128, cell.integer) - old.integer;
+                    continue;
+                }
+                if (old.* != .null_value) column.nonnull -= 1;
+                if (cell.* != .null_value) column.nonnull += 1;
+                if (old.* == .integer) column.total -= old.integer;
+                if (cell.* == .integer) column.total += cell.integer;
+            }
+        }
+
+        /// summarizeGroups of an UPDATE's old row removed and its new row
+        /// added.
+        fn updateGroups(table: *Table, before: []const V.Cell, after: []const V.Cell) void {
+            exclusive.require();
+            if (comptime config.summary_groups != 0) {
+                var dropped = false;
+                for (table.columns[0..table.column_count], table.rollups[0..table.column_count], 0..) |definition, *rollup, key_column| {
+                    if (!rollup.valid or !summaryKeyType(definition.data_type)) continue;
+                    if (V.compare(&before[key_column], &after[key_column]) == 0) {
+                        // The row stays in its group, which has to be known.
+                        const at = rollupGroupIndex(rollup, &before[key_column]);
+                        if (at == null or rollup.groups[at.?].rows == 0) {
+                            rollup.valid = false;
+                            dropped = true;
+                        } else adjustColumns(rollup.groups[at.?].columns[0..after.len], before, after);
+                    } else if (!summarizeGroup(table, rollup, key_column, before, false) or !summarizeGroup(table, rollup, key_column, after, true)) {
+                        dropped = true;
+                    }
+                }
+                if (comptime lazy_rollups) if (dropped) releaseIdleRollups(table);
+            }
+        }
+
         fn changeSummary(table: *Table, version: u32, add: bool, csn: u64) void {
             exclusive.require();
             if (!table.summary.valid) return;
@@ -5983,18 +6092,18 @@ pub fn Storage(comptime config: types.Config) type {
             summarizeGroups(table, cells, add);
         }
 
+        fn observePrimary(summary: *Summary, value: *const V.Cell) void {
+            if (value.* != .integer) return;
+            const bounds = &summary.primary_bounds;
+            if (!bounds.known) bounds.* = .{ .known = true, .low = value.integer, .high = value.integer }
+            else { bounds.low = @min(bounds.low, value.integer); bounds.high = @max(bounds.high, value.integer); }
+        }
+
         pub fn observeSummary(summary: *Summary, cells: []const V.Cell, primary_column: ?usize, add: bool, csn: u64) void {
             const sign: i64 = if (add) 1 else -1;
             summary.rows += sign;
             summary.csn = csn;
-            if (add) if (primary_column) |primary| {
-                const value = &cells[primary];
-                if (value.* == .integer) {
-                    const bounds = &summary.primary_bounds;
-                    if (!bounds.known) bounds.* = .{ .known = true, .low = value.integer, .high = value.integer }
-                    else { bounds.low = @min(bounds.low, value.integer); bounds.high = @max(bounds.high, value.integer); }
-                }
-            };
+            if (add) if (primary_column) |primary| observePrimary(summary, &cells[primary]);
             for (cells, summary.columns[0..cells.len]) |*cell, *column| {
                 if (cell.* == .null_value) continue;
                 column.nonnull += sign;
@@ -6217,35 +6326,42 @@ pub fn Storage(comptime config: types.Config) type {
         fn summarizeGroups(table: *Table, cells: []const V.Cell, add: bool) void {
             exclusive.require();
             if (comptime config.summary_groups != 0) {
-                const sign: i64 = if (add) 1 else -1;
                 var dropped = false;
                 defer if (comptime lazy_rollups) if (dropped) releaseIdleRollups(table);
                 for (table.columns[0..table.column_count], table.rollups[0..table.column_count], 0..) |definition, *rollup, key_column| {
                     if (!rollup.valid) continue;
                     if (!summaryKeyType(definition.data_type)) continue;
-                    const key = &cells[key_column];
-                    const at = rollupGroupIndex(rollup, key) orelse rollup.used;
-                    if (at == rollup.used) {
-                        // A new group: a full rollup grows (lazy_rollups) or
-                        // is dropped, and so is one that loses an unknown row.
-                        if (!add) { rollup.valid = false; dropped = true; continue; }
-                        if (at == rollup.groups.len and !growRollups(table)) { rollup.valid = false; dropped = true; continue; }
-                        rollup.groups[at].key = key.*;
-                        rollup.groups[at].rows = 0;
-                        @memset(rollup.groups[at].columns, .{});
-                        insertBucket(rollup, at);
-                        rollup.used += 1;
-                    }
-                    const group = &rollup.groups[at];
-                    if (!add and group.rows == 0) { rollup.valid = false; dropped = true; continue; }
-                    group.rows += sign;
-                    for (cells, group.columns[0..table.column_count]) |*cell, *column| {
-                        if (cell.* == .null_value) continue;
-                        column.nonnull += sign;
-                        if (cell.* == .integer) column.total += @as(i128, cell.integer) * sign;
-                    }
+                    if (!summarizeGroup(table, rollup, key_column, cells, add)) dropped = true;
                 }
             }
+        }
+
+        /// One row in or out of one valid rollup. False: the rollup is
+        /// invalid now.
+        fn summarizeGroup(table: *Table, rollup: *Rollup, key_column: usize, cells: []const V.Cell, add: bool) bool {
+            const sign: i64 = if (add) 1 else -1;
+            const key = &cells[key_column];
+            const at = rollupGroupIndex(rollup, key) orelse rollup.used;
+            if (at == rollup.used) {
+                // A new group: a full rollup grows (lazy_rollups) or
+                // is dropped, and so is one that loses an unknown row.
+                if (!add) { rollup.valid = false; return false; }
+                if (at == rollup.groups.len and !growRollups(table)) { rollup.valid = false; return false; }
+                rollup.groups[at].key = key.*;
+                rollup.groups[at].rows = 0;
+                @memset(rollup.groups[at].columns, .{});
+                insertBucket(rollup, at);
+                rollup.used += 1;
+            }
+            const group = &rollup.groups[at];
+            if (!add and group.rows == 0) { rollup.valid = false; return false; }
+            group.rows += sign;
+            for (cells, group.columns[0..table.column_count]) |*cell, *column| {
+                if (cell.* == .null_value) continue;
+                column.nonnull += sign;
+                if (cell.* == .integer) column.total += @as(i128, cell.integer) * sign;
+            }
+            return true;
         }
 
         /// The position of `key` among a valid rollup's groups. Readers use
