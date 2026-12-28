@@ -1,0 +1,539 @@
+//! Registers, by priority: live ranges with holes, the most often used first, each into a
+//! free register that saves the most copies. What finds none lives on the stack, with short
+//! ranges around its uses, and the round starts over.
+//!
+//! Register numbers: 0-15 general (x86 encoding order), 16-31 vector.
+
+const std = @import("std");
+const ir = @import("ir.sig");
+const cfg = @import("cfg.sig");
+const Func = ir.Func;
+const Scratch = ir.Scratch;
+const Error = ir.Error;
+const V = ir.V;
+const B = ir.B;
+const none = ir.none;
+
+pub const rax = 0;
+pub const rcx = 1;
+pub const rdx = 2;
+pub const rsp = 4;
+pub const rbp = 5;
+/// For breaking copy cycles and indirect calls; no value lives there.
+pub const scratch_gp = 10;
+pub const scratch_sse = 30;
+pub const scratch_mem = 31;
+pub const no_reg: u8 = 0xff;
+
+/// Positions inside an instruction: operands are read at 0, registers it destroys and
+/// operands that must outlast the first write are held at 1, the result is written at 2.
+const use_at = 0;
+const late = 1;
+const def_at = 2;
+const step = 4;
+
+const Seg = struct { start: u32, end: u32, next: u32 };
+const Tie = struct { with: V, reg: u8, weight: f32, next: u32 };
+
+pub const Result = struct {
+    /// Register of each value; no_reg: none (a constant, or `slot` has it).
+    reg: []u8,
+    /// Stack slot of a spilled value.
+    slot: []u32,
+    used_gp: u32,
+    used_sse: u32,
+};
+
+pub const Config = struct {
+    /// Registers a function must give back as it found them.
+    saved_gp: u32,
+    saved_sse: u32 = 0,
+    bmi2: bool = false,
+    avx: bool = false,
+};
+
+const Ra = struct {
+    f: *Func,
+    s: *Scratch,
+    pos: []u32,
+    seg: []u32, // head per value
+    segs: []Seg,
+    nsegs: u32 = 0,
+    tie: []u32,
+    ties: []Tie,
+    nties: u32 = 0,
+    weight: []f32,
+    len: []u32,
+    busy: [32][]u64,
+    npos: u32,
+
+    fn addSeg(r: *Ra, v: V, start: u32, end: u32) Error!void {
+        if (r.nsegs == r.segs.len) return error.NoSpace;
+        r.segs[r.nsegs] = .{ .start = start, .end = end, .next = r.seg[v] };
+        r.seg[v] = r.nsegs;
+        r.nsegs += 1;
+        r.len[v] += end - start + 1;
+    }
+    fn addTie(r: *Ra, v: V, with: V, reg: u8, w: f32) void {
+        if (r.nties == r.ties.len) return; // only a preference
+        r.ties[r.nties] = .{ .with = with, .reg = reg, .weight = w, .next = r.tie[v] };
+        r.tie[v] = r.nties;
+        r.nties += 1;
+    }
+    fn free(r: *const Ra, reg: u32, v: V) bool {
+        const map = r.busy[reg];
+        var k = r.seg[v];
+        while (k != none) : (k = r.segs[k].next) {
+            const g = r.segs[k];
+            var w = g.start >> 6;
+            const lastw = g.end >> 6;
+            while (w <= lastw) : (w += 1) if (map[w] & mask(g, w) != 0) return false;
+        }
+        return true;
+    }
+    fn take(r: *Ra, reg: u32, v: V) void {
+        var k = r.seg[v];
+        while (k != none) : (k = r.segs[k].next) r.hold(reg, r.segs[k]);
+    }
+    fn hold(r: *Ra, reg: u32, g: Seg) void {
+        var w = g.start >> 6;
+        while (w <= g.end >> 6) : (w += 1) r.busy[reg][w] |= mask(g, w);
+    }
+    fn mask(g: Seg, w: u32) u64 {
+        var m: u64 = ~@as(u64, 0);
+        if (w == g.start >> 6) m &= ~@as(u64, 0) << @intCast(g.start & 63);
+        if (w == g.end >> 6) m &= ~@as(u64, 0) >> @intCast(63 - (g.end & 63));
+        return m;
+    }
+};
+
+pub fn hasReg(f: *const Func, v: V) bool {
+    const i = &f.insts[v];
+    return switch (i.op) {
+        .nop, .store, .memcpy, .memmove, .memset, .br, .cbr, .brcc, .ret, .unreach, .trap, .cmpf, .testf, .fcmpf, .spill, .slot => false,
+        .call => i.ty != .void,
+        else => i.ty != .void,
+    };
+}
+
+/// Operand `k` must stay in its register until the result is written.
+fn isLate(f: *const Func, v: V, k: u32, cfg_: Config) bool {
+    const i = &f.insts[v];
+    return switch (i.op) {
+        // dst = a op b: a moves into dst first.
+        .sub, .fsub, .fdiv, .fmin, .fmax => if (i.flags.mem) k >= 1 else k == 1 and !(i.ty.isSse() and cfg_.avx),
+        .add, .mul, .@"and", .@"or", .xor, .fadd, .fmul => i.flags.mem and k >= 1,
+        .udiv, .sdiv, .urem, .srem => k == 1,
+        .mulhu, .mulhs => k == 1,
+        .selcc => k == 1,
+        .fma => k >= 1,
+        .hadd => true,
+        .fneg, .fabs => true,
+        else => false,
+    };
+}
+
+fn isSmallConst(f: *const Func, x: V) bool {
+    const d = &f.insts[x];
+    return d.op == .iconst and d.ty.isInt() and d.imm >= std.math.minInt(i32) and d.imm <= std.math.maxInt(i32);
+}
+/// This operand is read as a constant or a stack address, not from a register.
+pub fn isDirect(f: *const Func, v: V, k: u32) bool {
+    const x = f.operand(v, k).?.*;
+    const d = &f.insts[x];
+    if (d.op == .slot) return true;
+    if (!isSmallConst(f, x)) return false;
+    return switch (f.insts[v].op) {
+        .phi, .ret => true,
+        .call => k > 0,
+        .store => k == 2,
+        else => false,
+    };
+}
+
+pub fn run(f: *Func, s: *Scratch, conf: Config) Error!Result {
+    // Edges that need copies and cannot hold them.
+    for (0..f.nr) |ri| {
+        const b = f.rpo[ri];
+        if (f.blocks[b].succ[1] == none) continue;
+        for (0..2) |k| {
+            const t = f.blocks[b].succ[k];
+            if (f.blocks[t].npreds > 1) _ = try cfg.splitEdge(f, b, k);
+        }
+    }
+    try cfg.analyze(f, s);
+
+    const reg = try s.fill(u8, f.insts.len, no_reg);
+    const slot = try s.fill(u32, f.insts.len, none);
+    const short = try s.fill(bool, f.insts.len, false);
+    const mark = s.pos;
+    var round: u32 = 0;
+    while (true) : (round += 1) {
+        if (round == 12) return error.Unsupported;
+        s.pos = mark;
+        @memset(reg, no_reg);
+        var used: u32 = 0;
+        if (try assign(f, s, conf, reg, slot, short, &used)) {
+            // What a callee of another convention destroys, this function has destroyed too.
+            for (f.rpo[0..f.nr]) |b| {
+                var v = f.blocks[b].first;
+                while (v != none) : (v = f.insts[v].next) if (f.insts[v].op == .call) {
+                    used |= f.call(v).gp_clobber | (f.call(v).sse_clobber << 16);
+                };
+            }
+            return .{ .reg = reg, .slot = slot, .used_gp = used & 0xffff, .used_sse = used >> 16 };
+        }
+    }
+}
+
+fn assign(f: *Func, s: *Scratch, conf: Config, reg: []u8, slot: []u32, short: []bool, used: *u32) Error!bool {
+    const pos = try s.fill(u32, f.insts.len, none);
+    const start = try s.take(u32, f.nb);
+    const end = try s.take(u32, f.nb);
+    var n: u32 = 0;
+    for (f.rpo[0..f.nr]) |b| {
+        start[b] = n;
+        n += step;
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) {
+            if (f.insts[v].op == .phi or (f.insts[v].op == .param)) {
+                pos[v] = start[b];
+                continue;
+            }
+            if (f.insts[v].op == .callres) {
+                pos[v] = pos[f.insts[v].a];
+                continue;
+            }
+            pos[v] = n;
+            n += step;
+        }
+        end[b] = n - 1;
+    }
+    var r: Ra = .{
+        .f = f,
+        .s = s,
+        .pos = pos,
+        .seg = try s.fill(u32, f.n, none),
+        .segs = undefined,
+        .tie = try s.fill(u32, f.n, none),
+        .ties = try s.take(Tie, 4 * @as(usize, f.n) + 64),
+        .weight = try s.fill(f32, f.n, 0),
+        .len = try s.fill(u32, f.n, 0),
+        .busy = undefined,
+        .npos = n,
+    };
+    for (&r.busy) |*m| m.* = try s.fill(u64, n / 64 + 1, 0);
+    @memset(r.busy[rsp], ~@as(u64, 0));
+    @memset(r.busy[rbp], ~@as(u64, 0));
+    @memset(r.busy[scratch_gp], ~@as(u64, 0));
+    @memset(r.busy[scratch_sse], ~@as(u64, 0));
+    @memset(r.busy[scratch_mem], ~@as(u64, 0));
+
+    // Uses of each value.
+    const Use = struct { v: V, k: u32 };
+    const first = try s.fill(u32, f.n + 1, 0);
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) {
+            var k: u32 = 0;
+            while (f.operand(v, k)) |p| : (k += 1) if (p.* != none) {
+                first[p.* + 1] += 1;
+            };
+        }
+    }
+    for (1..f.n + 1) |i| first[i] += first[i - 1];
+    const uses = try s.take(Use, first[f.n]);
+    const fillp = try s.take(u32, f.n);
+    @memcpy(fillp, first[0..f.n]);
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) {
+            var k: u32 = 0;
+            while (f.operand(v, k)) |p| : (k += 1) if (p.* != none) {
+                uses[fillp[p.*]] = .{ .v = v, .k = k };
+                fillp[p.*] += 1;
+            };
+        }
+    }
+
+    // Live ranges.
+    const last = try s.fill(u32, f.nb, 0);
+    const stamp = try s.fill(u32, f.nb, none);
+    const live_in = try s.fill(u32, f.nb, none);
+    const touched = try s.take(B, f.nb);
+    const work = try s.take(B, f.nb);
+    r.segs = try s.take(Seg, 6 * @as(usize, f.n) + 16 * @as(usize, f.nb));
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) {
+            if (!hasReg(f, v)) continue;
+            var nt: usize = 0;
+            var nw: usize = 0;
+            const p0 = pos[v] + @as(u32, if (f.insts[v].op == .phi or f.insts[v].op == .param) 0 else def_at);
+            stamp[b] = v;
+            last[b] = p0;
+            touched[nt] = b;
+            nt += 1;
+            var w: f32 = if (f.insts[v].op == .param) 0.5 else freq(f, b);
+            for (uses[first[v]..first[v + 1]]) |u| {
+                if (isDirect(f, u.v, u.k)) continue;
+                const iu = &f.insts[u.v];
+                var ub = iu.block;
+                var up = pos[u.v] + if (isLate(f, u.v, u.k, conf)) @as(u32, def_at) else use_at;
+                if (iu.op == .callres) continue;
+                if (iu.op == .phi) {
+                    ub = f.preds(ub)[u.k];
+                    up = end[ub];
+                }
+                w += freq(f, ub);
+                if (stamp[ub] != v) {
+                    stamp[ub] = v;
+                    last[ub] = 0;
+                    touched[nt] = ub;
+                    nt += 1;
+                }
+                last[ub] = @max(last[ub], up);
+                if (ub != b and live_in[ub] != v) {
+                    live_in[ub] = v;
+                    work[nw] = ub;
+                    nw += 1;
+                }
+            }
+            while (nw > 0) {
+                nw -= 1;
+                for (f.preds(work[nw])) |q| {
+                    if (stamp[q] != v) {
+                        stamp[q] = v;
+                        touched[nt] = q;
+                        nt += 1;
+                    }
+                    last[q] = end[q];
+                    if (q != b and live_in[q] != v) {
+                        live_in[q] = v;
+                        work[nw] = q;
+                        nw += 1;
+                    }
+                }
+            }
+            // Read only as a constant, or not at all: no register.
+            if (nt == 1 and last[b] == p0) switch (f.insts[v].op) {
+                .iconst, .call, .callres, .param, .phi => continue,
+                else => {},
+            };
+            for (touched[0..nt]) |t| try r.addSeg(v, if (t == b) p0 else start[t], last[t]);
+            // Cheap to make again: spill it sooner.
+            if (f.insts[v].op == .iconst or f.insts[v].op == .sym) w *= 0.5;
+            r.weight[v] = w / @as(f32, @floatFromInt(r.len[v] + 8));
+            if (short[v]) r.weight[v] = std.math.floatMax(f32) / @as(f32, @floatFromInt(r.len[v]));
+        }
+    }
+    try constraints(&r, conf);
+
+    // The most valuable first.
+    var nv: usize = 0;
+    const order = try s.take(V, f.n);
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) if (hasReg(f, v) and r.seg[v] != none and slot[v] == none) {
+            order[nv] = v;
+            nv += 1;
+        };
+    }
+    std.mem.sortUnstable(V, order[0..nv], r.weight, struct {
+        fn less(w: []f32, a: V, b: V) bool {
+            return if (w[a] != w[b]) w[a] > w[b] else a < b;
+        }
+    }.less);
+    var failed = false;
+    const renamed = try s.fill(V, f.n, none);
+    for (order[0..nv]) |v| {
+        const sse = f.insts[v].ty.isSse();
+        var score: [32]f32 = @splat(0);
+        var t = r.tie[v];
+        while (t != none) : (t = r.ties[t].next) {
+            const g = if (r.ties[t].with == none) r.ties[t].reg else reg[r.ties[t].with];
+            if (g != no_reg) score[g] += r.ties[t].weight;
+        }
+        var best: u8 = no_reg;
+        var best_score: f32 = -1e30;
+        const from: u8 = if (sse) 16 else 0;
+        for (from..from + 16) |g| {
+            var sc = score[g];
+            // A register the caller wants back costs a push and a pop.
+            const saved = if (sse) (conf.saved_sse >> @intCast(g - 16)) & 1 else (conf.saved_gp >> @intCast(g)) & 1;
+            if (saved != 0 and (used.* >> @intCast(g)) & 1 == 0) sc -= 1.5;
+            // Without the longer encodings where nothing else decides.
+            if (g & 8 != 0) sc -= 0.001;
+            if (sc > best_score and r.free(@intCast(g), v)) {
+                best = @intCast(g);
+                best_score = sc;
+            }
+        }
+        if (best == no_reg) {
+            if (short[v]) return error.Unsupported;
+            failed = true;
+            try spill(f, slot, short, renamed, v, uses[first[v]..first[v + 1]]);
+            continue;
+        }
+        reg[v] = best;
+        used.* |= @as(u32, 1) << @intCast(best);
+        r.take(best, v);
+    }
+    return !failed;
+}
+
+pub fn freq(f: *const Func, b: B) f32 {
+    var x: f32 = 1;
+    for (0..@min(f.blocks[b].depth, 6)) |_| x *= 10;
+    return x;
+}
+
+/// Registers that instructions insist on, and copies worth saving.
+fn constraints(r: *Ra, conf: Config) Error!void {
+    const f = r.f;
+    for (f.rpo[0..f.nr]) |b| {
+        const w = freq(f, b);
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) {
+            const i = &f.insts[v];
+            const p = r.pos[v];
+            switch (i.op) {
+                .param => {
+                    const loc: ir.Loc = @bitCast(i.aux);
+                    if (loc.kind != .stack) r.addTie(v, none, locReg(i.aux), w);
+                },
+                .phi => for (f.inputs(v), f.preds(b)) |x, q| {
+                    const wq = freq(f, q);
+                    r.addTie(v, x, 0, wq);
+                    r.addTie(x, v, 0, wq);
+                },
+                .call => {
+                    const c = f.call(v);
+                    for (0..16) |g| if ((c.gp_clobber >> @intCast(g)) & 1 != 0) r.hold(@intCast(g), .{ .start = p + late, .end = p + late, .next = 0 });
+                    for (0..16) |g| if ((c.sse_clobber >> @intCast(g)) & 1 != 0) r.hold(@intCast(16 + g), .{ .start = p + late, .end = p + late, .next = 0 });
+                    const ar = f.args(v);
+                    var k: usize = 0;
+                    while (k < ar.len) : (k += 2) {
+                        const loc: ir.Loc = @bitCast(ar[k + 1]);
+                        if (loc.kind != .stack and ar[k] != none) r.addTie(ar[k], none, locReg(ar[k + 1]), w);
+                    }
+                    if (c.ret[0] != none) r.addTie(v, none, locReg(c.ret[0]), w);
+                },
+                .callres => {
+                    const c = f.call(i.a);
+                    r.addTie(v, none, locReg(c.ret[1]), w);
+                },
+                .ret => {
+                    const ar = f.rets(v);
+                    var k: usize = 0;
+                    while (k < ar.len) : (k += 2) if (ar[k] != none) r.addTie(ar[k], none, locReg(ar[k + 1]), w);
+                },
+                .memcpy, .memmove, .memset => return error.Unsupported,
+                .udiv, .sdiv, .urem, .srem, .mulhu, .mulhs => {
+                    r.hold(rax, .{ .start = p + late, .end = p + late, .next = 0 });
+                    r.hold(rdx, .{ .start = p + late, .end = p + late, .next = 0 });
+                    const hi = i.op == .urem or i.op == .srem or i.op == .mulhu or i.op == .mulhs;
+                    r.addTie(v, none, if (hi) rdx else rax, w);
+                    r.addTie(i.a, none, rax, w);
+                },
+                .shl, .shr, .sar => if (i.b != none and !conf.bmi2) {
+                    r.hold(rcx, .{ .start = p + late, .end = p + def_at, .next = 0 });
+                    r.addTie(i.b, none, rcx, w);
+                    r.addTie(v, i.a, 0, w);
+                    r.addTie(i.a, v, 0, w);
+                } else {
+                    r.addTie(v, i.a, 0, w);
+                    r.addTie(i.a, v, 0, w);
+                },
+                .selcc => {
+                    r.addTie(v, i.c, 0, w);
+                    r.addTie(i.c, v, 0, w);
+                },
+                .add, .sub, .mul, .@"and", .@"or", .xor, .neg, .not, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .copy, .trunc, .zext, .sext, .bswap, .bitcast, .fma => {
+                    if (i.ty.isSse() and conf.avx and i.op != .copy and i.op != .fma) continue;
+                    if (i.a != none) {
+                        r.addTie(v, i.a, 0, w);
+                        r.addTie(i.a, v, 0, w);
+                    }
+                    if (i.op.commutes() and i.b != none and !i.flags.mem) {
+                        r.addTie(v, i.b, 0, w * 0.9);
+                        r.addTie(i.b, v, 0, w * 0.9);
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+}
+
+pub fn locReg(loc: u32) u8 {
+    const l: ir.Loc = @bitCast(loc);
+    return switch (l.kind) {
+        .gp => @intCast(l.n),
+        .sse => @intCast(16 + l.n),
+        .stack => no_reg,
+    };
+}
+
+/// `v` moves to the stack: written once where it is made, read into a short range at each use.
+fn spill(f: *Func, slot: []u32, short: []bool, renamed: []V, v: V, uses: anytype) Error!void {
+    const ty = f.insts[v].ty;
+    const again = f.insts[v].op == .iconst or f.insts[v].op == .sym;
+    if (!again) {
+        const size = @max(ty.size(), 8);
+        slot[v] = try f.newSlot(size, @intCast(@ctz(size)));
+    }
+    var prev: V = none;
+    var made: V = none;
+    for (uses) |use| {
+        // The user may have been spilled in this round too.
+        const u: @TypeOf(use) = .{ .v = if (renamed[use.v] != none) renamed[use.v] else use.v, .k = use.k };
+        if (isDirect(f, u.v, u.k)) continue;
+        const op = f.insts[u.v].op;
+        if (op == .callres) continue;
+        // Copies read the stack themselves.
+        if (!again and (op == .phi or op == .ret or (op == .call and u.k > 0))) continue;
+        if (u.v == prev and op != .phi) {
+            f.operand(u.v, u.k).?.* = made;
+            continue;
+        }
+        var at = u.v;
+        if (op == .phi) at = f.term(f.preds(f.insts[u.v].block)[u.k]);
+        var i: ir.Inst = if (again) f.insts[v] else .{ .op = .reload, .ty = ty, .aux = v };
+        i.prev = none;
+        i.next = none;
+        const c = try f.make(i);
+        f.linkBefore(at, c);
+        f.insts[c].loc = f.insts[at].loc;
+        short[c] = true;
+        f.operand(u.v, u.k).?.* = c;
+        prev = u.v;
+        made = c;
+    }
+    if (again) {
+        f.remove(v);
+        return;
+    }
+    if (f.insts[v].op == .phi or f.insts[v].op == .param) return; // the copies write the stack
+    if (f.insts[v].op == .reload) return error.Unsupported;
+    // The instruction keeps its place under a new name; `v` is the spilled value.
+    const d = try f.make(f.insts[v]);
+    renamed[v] = d;
+    const b = f.insts[v].block;
+    const pv = f.insts[v].prev;
+    const nx = f.insts[v].next;
+    if (pv != none) f.insts[pv].next = d else f.blocks[b].first = d;
+    if (nx != none) f.insts[nx].prev = d else f.blocks[b].last = d;
+    f.insts[v] = .{ .op = .nop, .ty = ty };
+    short[d] = true;
+    var after = d;
+    if (f.insts[d].op == .call) {
+        // The second result stays right behind its call.
+        if (nx != none and f.insts[nx].op == .callres) {
+            f.insts[nx].a = d;
+            after = nx;
+        }
+    }
+    const st = try f.make(.{ .op = .spill, .ty = ty, .a = d, .aux = v, .loc = f.insts[d].loc });
+    f.linkAfter(after, st);
+}

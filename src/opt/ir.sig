@@ -1,0 +1,628 @@
+//! @zpm/opt IR: the code optimizer's form of one function.
+//!
+//! A control-flow graph of blocks, each a linked list of instructions. An
+//! instruction is its own value (`V` is its index), so the form is SSA once
+//! mem2reg.sig has turned the local variables (stack slots) into values.
+//!
+//! No allocator: every array of a `Func` is carved from memory the caller
+//! owns, and a function that does not fit is `error.NoSpace`; the caller then
+//! compiles it another way.
+//!
+//! Integers: a value of type i8..i64 has that many meaningful bits, and what
+//! sits above them in a register is garbage. A front end with odd widths
+//! (u6, i29) keeps such a value extended to the type's width.
+//!
+//!   op               a         b        c        other
+//!   param            -         -        -        aux: location
+//!   iconst           -         -        -        imm: the value (sign-extended); floats: the bits
+//!   sym              -         -        -        aux: the caller's symbol, imm: byte offset
+//!   slot             -         -        -        aux: stack slot, imm: byte offset
+//!   add..fdiv        x         y        -        y may be `none`: imm is the operand
+//!   icmp fcmp        x         y        -        cc; the result is i8 0 or 1; ty: the operands' type
+//!   select           cond      x        y        cond != 0 ? x : y
+//!   zext sext trunc  x         -        -        from: the operand's type
+//!   load             base      index    -        address: base + (index << scale) + imm
+//!   store            base      index    value    ty: the value's type
+//!   lea              base      index    -        the address itself
+//!   call             target    -        -        extra (see Call); aux: symbol when target is none
+//!   callres          call      -        -        the call's second result
+//!   phi              -         -        -        aux: extra index of the inputs, one per predecessor
+//!   br               -         -        -        successor 0 of the block
+//!   cbr              cond      -        -        successor 0 when cond != 0, else successor 1
+//!   ret              -         -        -        aux: extra index: count, then (value, location) pairs
+
+const std = @import("std");
+
+pub const Error = error{ NoSpace, Unsupported };
+
+/// A value: the index of the instruction that makes it.
+pub const V = u32;
+pub const B = u32;
+pub const none: u32 = 0xffff_ffff;
+
+pub const Ty = enum(u8) {
+    void,
+    i8,
+    i16,
+    i32,
+    i64,
+    f32,
+    f64,
+    // 16 bytes
+    v16i8,
+    v8i16,
+    v4i32,
+    v2i64,
+    v4f32,
+    v2f64,
+    // 32 bytes
+    v32i8,
+    v16i16,
+    v8i32,
+    v4i64,
+    v8f32,
+    v4f64,
+
+    pub fn size(t: Ty) u32 {
+        return switch (t) {
+            .void => 0,
+            .i8 => 1,
+            .i16 => 2,
+            .i32, .f32 => 4,
+            .i64, .f64 => 8,
+            .v16i8, .v8i16, .v4i32, .v2i64, .v4f32, .v2f64 => 16,
+            .v32i8, .v16i16, .v8i32, .v4i64, .v8f32, .v4f64 => 32,
+        };
+    }
+    pub fn bits(t: Ty) u32 {
+        return t.size() * 8;
+    }
+    pub fn isInt(t: Ty) bool {
+        return switch (t) {
+            .i8, .i16, .i32, .i64 => true,
+            else => false,
+        };
+    }
+    pub fn isVec(t: Ty) bool {
+        return t.size() >= 16;
+    }
+    pub fn elem(t: Ty) Ty {
+        return switch (t) {
+            .v16i8, .v32i8 => .i8,
+            .v8i16, .v16i16 => .i16,
+            .v4i32, .v8i32 => .i32,
+            .v2i64, .v4i64 => .i64,
+            .v4f32, .v8f32 => .f32,
+            .v2f64, .v4f64 => .f64,
+            else => t,
+        };
+    }
+    pub fn lanes(t: Ty) u32 {
+        return if (t == .void) 0 else t.size() / t.elem().size();
+    }
+    pub fn isFloat(t: Ty) bool {
+        const e = t.elem();
+        return e == .f32 or e == .f64;
+    }
+    /// Lives in a vector register.
+    pub fn isSse(t: Ty) bool {
+        return t.isVec() or t == .f32 or t == .f64;
+    }
+    pub fn int(byte_size: u32) Ty {
+        return switch (byte_size) {
+            1 => .i8,
+            2 => .i16,
+            4 => .i32,
+            8 => .i64,
+            else => .void,
+        };
+    }
+    /// The vector of `byte_size` bytes with elements `e`.
+    pub fn vec(e: Ty, byte_size: u32) Ty {
+        const wide = byte_size == 32;
+        if (byte_size != 16 and !wide) return .void;
+        return switch (e) {
+            .i8 => if (wide) .v32i8 else .v16i8,
+            .i16 => if (wide) .v16i16 else .v8i16,
+            .i32 => if (wide) .v8i32 else .v4i32,
+            .i64 => if (wide) .v4i64 else .v2i64,
+            .f32 => if (wide) .v8f32 else .v4f32,
+            .f64 => if (wide) .v4f64 else .v2f64,
+            else => .void,
+        };
+    }
+};
+
+pub const Op = enum(u8) {
+    nop,
+    param,
+    iconst,
+    sym,
+    slot,
+    // integers and bits; vectors too, per lane
+    add,
+    sub,
+    mul,
+    @"and",
+    @"or",
+    xor,
+    shl,
+    shr,
+    sar,
+    mulhu,
+    mulhs,
+    udiv,
+    sdiv,
+    urem,
+    srem,
+    neg,
+    not,
+    clz,
+    ctz,
+    popcnt,
+    bswap,
+    // floats
+    fadd,
+    fsub,
+    fmul,
+    fdiv,
+    fmin, // x86 minps: b when either is NaN
+    fmax,
+    fma, // a * b + c, one rounding
+    fneg,
+    fabs,
+    fsqrt,
+    fround, // cc's number: 1 floor, 2 ceil, 3 trunc
+    // comparison and selection
+    icmp,
+    fcmp,
+    select,
+    // conversions
+    zext,
+    sext,
+    trunc,
+    bitcast,
+    sitofp,
+    fptosi,
+    fpext,
+    fptrunc,
+    // vectors
+    splat,
+    extract, // imm: lane
+    hadd, // the sum of all lanes, in lane order for integers; pairwise halves for floats
+    // memory
+    load,
+    store,
+    lea,
+    memcpy, // a: to, b: from, c: length (none: imm)
+    memmove,
+    memset, // a: to, b: byte value, c: length (none: imm)
+    // calls
+    call,
+    callres,
+    // control
+    phi,
+    br,
+    cbr,
+    ret,
+    unreach,
+    trap,
+    // after selection (select.sig): flags are set by the instruction just before their user
+    cmpf, // icmp's flags
+    testf, // a & b's flags
+    fcmpf,
+    setcc,
+    selcc, // b if cc else c
+    brcc,
+    reload, // aux: the spilled value
+    spill, // a: the value, aux: the spilled value
+    copy,
+
+    pub fn isTerm(op: Op) bool {
+        return switch (op) {
+            .br, .cbr, .ret, .unreach, .trap, .brcc => true,
+            else => false,
+        };
+    }
+    pub fn commutes(op: Op) bool {
+        return switch (op) {
+            .add, .mul, .@"and", .@"or", .xor, .mulhu, .mulhs, .fadd, .fmul => true,
+            else => false,
+        };
+    }
+    /// Reads or writes nothing but its operands, and never fails.
+    pub fn isPure(op: Op) bool {
+        return switch (op) {
+            .nop, .param, .load, .store, .memcpy, .memmove, .memset, .call, .callres, .phi => false,
+            .udiv, .sdiv, .urem, .srem => false, // may trap; see Func.isSafe
+            .cmpf, .testf, .fcmpf, .setcc, .selcc, .reload, .spill, .copy => false,
+            else => !op.isTerm(),
+        };
+    }
+    pub fn hasEffect(op: Op) bool {
+        return switch (op) {
+            .store, .memcpy, .memmove, .memset, .call, .spill, .cmpf, .testf, .fcmpf => true,
+            else => op.isTerm(),
+        };
+    }
+};
+
+pub const Cc = enum(u8) {
+    eq,
+    ne,
+    slt,
+    sle,
+    sgt,
+    sge,
+    ult,
+    ule,
+    ugt,
+    uge,
+
+    pub fn invert(c: Cc) Cc {
+        return switch (c) {
+            .eq => .ne,
+            .ne => .eq,
+            .slt => .sge,
+            .sle => .sgt,
+            .sgt => .sle,
+            .sge => .slt,
+            .ult => .uge,
+            .ule => .ugt,
+            .ugt => .ule,
+            .uge => .ult,
+        };
+    }
+    pub fn swap(c: Cc) Cc {
+        return switch (c) {
+            .eq, .ne => c,
+            .slt => .sgt,
+            .sle => .sge,
+            .sgt => .slt,
+            .sge => .sle,
+            .ult => .ugt,
+            .ule => .uge,
+            .ugt => .ult,
+            .uge => .ule,
+        };
+    }
+    pub fn isSigned(c: Cc) bool {
+        return switch (c) {
+            .slt, .sle, .sgt, .sge => true,
+            else => false,
+        };
+    }
+    /// `a <c> b` for integers of `bits` bits. Floats use the unsigned names (see fcmp).
+    pub fn eval(c: Cc, a: i64, b: i64, bits: u32) bool {
+        const sa = signExtend(a, bits);
+        const sb = signExtend(b, bits);
+        const ua: u64 = @bitCast(zeroExtend(a, bits));
+        const ub: u64 = @bitCast(zeroExtend(b, bits));
+        return switch (c) {
+            .eq => ua == ub,
+            .ne => ua != ub,
+            .slt => sa < sb,
+            .sle => sa <= sb,
+            .sgt => sa > sb,
+            .sge => sa >= sb,
+            .ult => ua < ub,
+            .ule => ua <= ub,
+            .ugt => ua > ub,
+            .uge => ua >= ub,
+        };
+    }
+};
+
+pub fn signExtend(x: i64, bits: u32) i64 {
+    if (bits >= 64) return x;
+    const s: u6 = @intCast(64 - bits);
+    return (x << s) >> s;
+}
+pub fn zeroExtend(x: i64, bits: u32) i64 {
+    if (bits >= 64) return x;
+    const s: u6 = @intCast(64 - bits);
+    return @bitCast((@as(u64, @bitCast(x)) << s) >> s);
+}
+
+pub const Flags = packed struct(u8) {
+    /// Memory access that must stay as written.
+    @"volatile": bool = false,
+    /// After selection: operand b (and index c) is a memory operand: [b + (c << scale) + imm].
+    mem: bool = false,
+    /// The integer operation never wraps, as unsigned / signed.
+    nuw: bool = false,
+    nsw: bool = false,
+    /// Float operation may be reassociated and contracted (`@setFloatMode(.optimized)`).
+    fast: bool = false,
+    /// The memory read never changes while the function runs.
+    constant: bool = false,
+    mark: bool = false,
+    _: u1 = 0,
+};
+
+pub const Inst = struct {
+    op: Op = .nop,
+    ty: Ty = .void,
+    cc: Cc = .eq,
+    scale: u8 = 0,
+    flags: Flags = .{},
+    /// zext, sext, trunc, conversions: the operand's type.
+    from: Ty = .void,
+    a: V = none,
+    b: V = none,
+    c: V = none,
+    aux: u32 = none,
+    /// call: extra index of the description.
+    info: u32 = none,
+    imm: i64 = 0,
+    loc: u32 = 0,
+    block: B = none,
+    prev: V = none,
+    next: V = none,
+};
+
+pub const Block = struct {
+    first: V = none,
+    last: V = none,
+    succ: [2]B = .{ none, none },
+    /// Chance of successor 0: 0 unknown, 1 rare, 2 usual.
+    hint: u8 = 0,
+    preds: u32 = 0, // extra index
+    npreds: u32 = 0,
+    // cfg.sig
+    idom: B = none,
+    order: u32 = none, // reverse postorder; none: unreachable
+    depth: u16 = 0, // loops around it
+    header: B = none, // innermost loop's header (itself if it is one)
+    parent: B = none, // of a header: the header of the loop around it
+};
+
+pub const Slot = struct {
+    size: u32,
+    log2_align: u8,
+    /// regalloc.sig, frame layout: offset from the stack pointer.
+    off: u32 = 0,
+    used: bool = false,
+};
+
+/// Where a parameter, argument or result lives, as `u32`.
+pub const Loc = packed struct(u32) {
+    n: u24,
+    kind: enum(u8) { gp, sse, stack },
+
+    pub fn gp(n: u32) u32 {
+        return @bitCast(Loc{ .n = @intCast(n), .kind = .gp });
+    }
+    pub fn sse(n: u32) u32 {
+        return @bitCast(Loc{ .n = @intCast(n), .kind = .sse });
+    }
+    pub fn stack(off: u32) u32 {
+        return @bitCast(Loc{ .n = @intCast(off), .kind = .stack });
+    }
+};
+
+/// A call's description in `extra`, at the call's `info`; its (value, location) pairs follow.
+pub const Call = struct {
+    /// Registers the callee may change.
+    gp_clobber: u32,
+    sse_clobber: u32,
+    ret: [2]u32, // locations; none
+    stack_size: u32, // bytes of stack arguments
+    noreturn_: u32,
+    nargs: u32,
+
+    pub const words = 7;
+};
+
+/// Memory carved front to back; `mark` and `reset` give it back.
+pub const Scratch = struct {
+    mem: []align(16) u8,
+    pos: usize = 0,
+
+    pub fn take(s: *Scratch, comptime T: type, n: usize) Error![]T {
+        const start = std.mem.alignForward(usize, s.pos, @alignOf(T));
+        const len = std.math.mul(usize, n, @sizeOf(T)) catch return error.NoSpace;
+        if (start > s.mem.len or len > s.mem.len - start) return error.NoSpace;
+        s.pos = start + len;
+        const p: [*]T = @ptrCast(@alignCast(s.mem.ptr + start));
+        return p[0..n];
+    }
+    pub fn fill(s: *Scratch, comptime T: type, n: usize, x: T) Error![]T {
+        const r = try s.take(T, n);
+        @memset(r, x);
+        return r;
+    }
+};
+
+pub const Caps = struct { insts: u32, blocks: u32, extra: u32, slots: u32 };
+
+pub const Func = struct {
+    insts: []Inst,
+    n: u32 = 0,
+    blocks: []Block,
+    nb: u32 = 0,
+    extra: []u32,
+    ne: u32 = 0,
+    slots: []Slot,
+    ns: u32 = 0,
+    /// Reachable blocks in reverse postorder (cfg.sig).
+    rpo: []B,
+    nr: u32 = 0,
+    /// Bytes at the bottom of the frame for stack arguments of calls.
+    out_args: u32 = 0,
+    has_call: bool = false,
+
+    pub fn init(s: *Scratch, caps: Caps) Error!Func {
+        return .{
+            .insts = try s.take(Inst, caps.insts),
+            .blocks = try s.take(Block, caps.blocks),
+            .extra = try s.take(u32, caps.extra),
+            .slots = try s.take(Slot, caps.slots),
+            .rpo = try s.take(B, caps.blocks),
+        };
+    }
+
+    pub fn newBlock(f: *Func) Error!B {
+        if (f.nb == f.blocks.len) return error.NoSpace;
+        f.blocks[f.nb] = .{};
+        f.nb += 1;
+        return f.nb - 1;
+    }
+    pub fn newSlot(f: *Func, size: u32, log2_align: u8) Error!u32 {
+        if (f.ns == f.slots.len) return error.NoSpace;
+        f.slots[f.ns] = .{ .size = size, .log2_align = log2_align };
+        f.ns += 1;
+        return f.ns - 1;
+    }
+    pub fn newExtra(f: *Func, n: u32) Error!u32 {
+        if (f.extra.len - f.ne < n) return error.NoSpace;
+        const at = f.ne;
+        f.ne += n;
+        return at;
+    }
+    /// An instruction in no block yet.
+    pub fn make(f: *Func, i: Inst) Error!V {
+        if (f.n == f.insts.len) return error.NoSpace;
+        f.insts[f.n] = i;
+        f.n += 1;
+        return f.n - 1;
+    }
+    pub fn append(f: *Func, b: B, i: Inst) Error!V {
+        const v = try f.make(i);
+        f.linkLast(b, v);
+        return v;
+    }
+    pub fn linkLast(f: *Func, b: B, v: V) void {
+        const blk = &f.blocks[b];
+        const i = &f.insts[v];
+        i.block = b;
+        i.prev = blk.last;
+        i.next = none;
+        if (blk.last != none) f.insts[blk.last].next = v else blk.first = v;
+        blk.last = v;
+    }
+    pub fn linkFirst(f: *Func, b: B, v: V) void {
+        if (f.blocks[b].first == none) return f.linkLast(b, v);
+        f.linkBefore(f.blocks[b].first, v);
+    }
+    pub fn linkBefore(f: *Func, at: V, v: V) void {
+        const b = f.insts[at].block;
+        const p = f.insts[at].prev;
+        const i = &f.insts[v];
+        i.block = b;
+        i.prev = p;
+        i.next = at;
+        f.insts[at].prev = v;
+        if (p != none) f.insts[p].next = v else f.blocks[b].first = v;
+    }
+    pub fn linkAfter(f: *Func, at: V, v: V) void {
+        const nx = f.insts[at].next;
+        if (nx == none) return f.linkLast(f.insts[at].block, v);
+        f.linkBefore(nx, v);
+    }
+    pub fn before(f: *Func, at: V, i: Inst) Error!V {
+        const v = try f.make(i);
+        f.linkBefore(at, v);
+        f.insts[v].loc = f.insts[at].loc;
+        return v;
+    }
+    pub fn unlink(f: *Func, v: V) void {
+        const i = &f.insts[v];
+        const b = &f.blocks[i.block];
+        if (i.prev != none) f.insts[i.prev].next = i.next else b.first = i.next;
+        if (i.next != none) f.insts[i.next].prev = i.prev else b.last = i.prev;
+        i.prev = none;
+        i.next = none;
+        i.block = none;
+    }
+    pub fn remove(f: *Func, v: V) void {
+        f.unlink(v);
+        f.insts[v].op = .nop;
+    }
+
+    pub fn call(f: *const Func, v: V) *align(4) Call {
+        return @ptrCast(&f.extra[f.insts[v].info]);
+    }
+    /// The (value, location) pairs of a call's arguments.
+    pub fn args(f: *const Func, v: V) []u32 {
+        const at = f.insts[v].info;
+        return f.extra[at + Call.words ..][0 .. 2 * f.extra[at + Call.words - 1]];
+    }
+    /// The (value, location) pairs of a ret.
+    pub fn rets(f: *const Func, v: V) []u32 {
+        const at = f.insts[v].aux;
+        return f.extra[at + 1 ..][0 .. 2 * f.extra[at]];
+    }
+    pub fn inputs(f: *const Func, v: V) []u32 {
+        const i = &f.insts[v];
+        return f.extra[i.aux..][0..f.blocks[i.block].npreds];
+    }
+    pub fn preds(f: *const Func, b: B) []u32 {
+        const blk = &f.blocks[b];
+        return f.extra[blk.preds..][0..blk.npreds];
+    }
+
+    /// Operand `k` of `v`, or null past the last. A `none` operand is given too.
+    pub fn operand(f: *const Func, v: V, k: u32) ?*V {
+        const i = &f.insts[v];
+        switch (i.op) {
+            .phi => {
+                const in = f.inputs(v);
+                return if (k < in.len) &in[k] else null;
+            },
+            .call => {
+                if (k == 0) return &i.a;
+                const ar = f.args(v);
+                return if (2 * (k - 1) < ar.len) &ar[2 * (k - 1)] else null;
+            },
+            .ret => {
+                const r = f.rets(v);
+                return if (2 * k < r.len) &r[2 * k] else null;
+            },
+            else => return switch (k) {
+                0 => &i.a,
+                1 => &i.b,
+                2 => &i.c,
+                else => null,
+            },
+        }
+    }
+
+    pub fn iconst(f: *Func, at: V, ty: Ty, x: i64) Error!V {
+        return f.before(at, .{ .op = .iconst, .ty = ty, .imm = signExtend(x, ty.bits()) });
+    }
+    /// The type of the value `v`; a comparison's `ty` is its operands'.
+    pub fn typeOf(f: *const Func, v: V) Ty {
+        const i = &f.insts[v];
+        return if (i.op == .icmp or i.op == .fcmp) .i8 else i.ty;
+    }
+    pub fn constOf(f: *const Func, v: V) ?i64 {
+        if (v == none) return null;
+        const i = &f.insts[v];
+        return if (i.op == .iconst and i.ty.isInt()) i.imm else null;
+    }
+    pub fn term(f: *const Func, b: B) V {
+        return f.blocks[b].last;
+    }
+    pub fn nsucc(f: *const Func, b: B) u32 {
+        const s = &f.blocks[b].succ;
+        return if (s[0] == none) 0 else if (s[1] == none) 1 else 2;
+    }
+    pub fn dominates(f: *const Func, a: B, b: B) bool {
+        var x = b;
+        const oa = f.blocks[a].order;
+        while (f.blocks[x].order > oa) x = f.blocks[x].idom;
+        return x == a;
+    }
+};
+
+test "types and conditions" {
+    try std.testing.expectEqual(@as(u32, 8), Ty.v8f32.lanes());
+    try std.testing.expectEqual(Ty.v4i64, Ty.vec(.i64, 32));
+    try std.testing.expect(Cc.slt.eval(0xff, 1, 8));
+    try std.testing.expect(!Cc.ult.eval(0xff, 1, 8));
+    for (std.enums.values(Cc)) |c| for ([_]i64{ 0, 1, -1, 127, -128 }) |a| for ([_]i64{ 0, 1, -1, 127, -128 }) |b| {
+        try std.testing.expect(c.eval(a, b, 8) != c.invert().eval(a, b, 8));
+        try std.testing.expect(c.eval(a, b, 8) == c.swap().eval(b, a, 8));
+    };
+}

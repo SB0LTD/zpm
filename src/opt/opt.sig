@@ -1,0 +1,98 @@
+//! @zpm/opt: an optimizing code generator for one function at a time.
+//!
+//! The front end builds a `Func` in memory it owns (ir.sig says what the operations mean),
+//! calls `optimize`, then `generate` with a sink that takes the machine instructions. No
+//! allocator, no global state: functions can be compiled on any number of threads, each with
+//! its own memory. `error.NoSpace` and `error.Unsupported` leave nothing behind; the front
+//! end then takes another way.
+
+const std = @import("std");
+pub const ir = @import("ir.sig");
+pub const cfg = @import("cfg.sig");
+pub const mem2reg = @import("mem2reg.sig");
+pub const simplify = @import("simplify.sig");
+pub const loops = @import("loops.sig");
+pub const select = @import("select.sig");
+pub const regalloc = @import("regalloc.sig");
+pub const emit = @import("emit.sig");
+pub const print = @import("print.sig");
+pub const testing = @import("testing.sig");
+
+pub const Func = ir.Func;
+pub const Scratch = ir.Scratch;
+pub const Error = ir.Error;
+
+/// The machine-independent part.
+pub fn optimize(f: *Func, s: *Scratch) Error!void {
+    return optimizeWith(f, s, struct {
+        inline fn after(_: @This(), _: []const u8) Error!void {}
+    }{});
+}
+
+/// The same, telling `watch` after every pass.
+pub fn optimizeWith(f: *Func, s: *Scratch, watch: anytype) !void {
+    try cfg.analyze(f, s);
+    for (0..4) |_| {
+        if (!cfg.tidy(f)) break;
+        try cfg.analyze(f, s);
+    }
+    try watch.after("tidy");
+    if (try loops.rotate(f, s)) try cfg.analyze(f, s);
+    try watch.after("rotate");
+    try mem2reg.run(f, s);
+    try watch.after("mem2reg");
+    for (0..6) |_| {
+        var changed = try simplify.run(f, s);
+        try cfg.analyze(f, s);
+        try watch.after("simplify");
+        if (try simplify.thread(f, s)) {
+            changed = true;
+            try cfg.analyze(f, s);
+            try watch.after("thread");
+        }
+        if (cfg.tidy(f)) {
+            changed = true;
+            try cfg.analyze(f, s);
+            try watch.after("tidy after thread");
+        }
+        if (try simplify.ifConvert(f, s)) {
+            changed = true;
+            try cfg.analyze(f, s);
+            try watch.after("ifConvert");
+        }
+        if (cfg.tidy(f)) {
+            try cfg.analyze(f, s);
+            try watch.after("tidy after ifConvert");
+        }
+        if (!changed) break;
+    }
+    if (try loops.hoist(f, s)) try cfg.analyze(f, s);
+    try watch.after("hoist");
+    _ = try simplify.run(f, s);
+    try cfg.analyze(f, s);
+    try watch.after("last simplify");
+    if (cfg.tidy(f)) try cfg.analyze(f, s);
+    try watch.after("last tidy");
+    _ = try simplify.dce(f, s);
+    try watch.after("dce");
+}
+
+/// The x86-64 part. `sink` has begin(Frame), label(block) and inst(emit.M).
+pub fn generate(f: *Func, s: *Scratch, conf: emit.Config, sink: anytype) !emit.Frame {
+    try select.run(f, s, conf.feat);
+    const r = try regalloc.run(f, s, conf.regs);
+    return emit.run(f, s, conf, &r, sink);
+}
+
+test {
+    _ = ir;
+    _ = cfg;
+    _ = mem2reg;
+    _ = simplify;
+    _ = loops;
+    _ = select;
+    _ = regalloc;
+    _ = emit;
+    _ = print;
+    _ = testing;
+}
