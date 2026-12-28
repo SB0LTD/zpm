@@ -3,7 +3,9 @@
 //! MySQL's column definitions name the base table and column of every
 //! result column, and its key flags (`org_table`, `org_name`, PRI_KEY_FLAG):
 //! JDBC's updatable result sets, mysqldump and several ORMs read them. The
-//! MySQL codec asks before it runs a SELECT; no other path comes here.
+//! MySQL codec asks before it runs a SELECT. The TDS codec asks for browse
+//! mode, server cursors and descriptions only (tds_origins.sig). No other
+//! path comes here.
 //!
 //! An output column has an origin when it is the bare column of a table,
 //! seen through any number of derived tables, views, CTEs and GROUP BY keys.
@@ -34,11 +36,20 @@ pub fn Origins(comptime config: types.Config) type {
             unique: bool,
             /// The first column of a key that allows duplicates of it.
             multiple: bool,
+            /// The table's schema (pg_namespace OID).
+            namespace: u32,
+            /// The key that finds a row again: the primary key, else the
+            /// first unique key without a nullable column. The column's
+            /// place in it (1-based; 0: not in it) and its column count.
+            key_ordinal: u16,
+            key_count: u16,
         };
 
         /// Calls `each(context, column, origin)` for every output column of
         /// `bound`; origin is null for an expression. Pointers in it are
-        /// valid during the call only.
+        /// valid during the call only. A context with a `takeOrder` gets the
+        /// ORDER BY keys as well: `takeOrder(position, output, descending)`,
+        /// where `output` is null for a key that is no output column.
         pub fn report(tables: []const S.Table, plans: []const B.Plan, pool: *const A.Pool, statement: *const A.Statement, source: []const u8, bound: *const B.Bound, context: anytype, comptime each: anytype) void {
             switch (bound.*) {
                 .select => |*select| for (0..select.count) |index| {
@@ -47,6 +58,33 @@ pub fn Origins(comptime config: types.Config) type {
                 .query => |root| for (0..plans[root].count) |index| each(context, index, traced(tables, plans, pool, source, root, index)),
                 else => {},
             }
+            if (comptime @hasDecl(@TypeOf(context.*), "takeOrder")) switch (bound.*) {
+                .select => |*select| for (select.order[0..select.order_count], 0..) |key, position| {
+                    context.takeOrder(position, listed(pool, select.targets[0..select.count], key.expr), key.descending);
+                },
+                .query => |root| {
+                    const plan = &plans[root];
+                    for (plan.order[0..plan.order_count], 0..) |key, position| {
+                        // Keys past the output columns are hidden ones.
+                        context.takeOrder(position, if (key.column < plan.count) @as(?usize, key.column) else null, key.descending);
+                    }
+                },
+                else => {},
+            };
+        }
+
+        /// The output column that is the expression `key`.
+        fn listed(pool: *const A.Pool, targets: []const u16, key: u16) ?usize {
+            if (key == none or key >= pool.len) return null;
+            const wanted = &pool.nodes[key];
+            for (targets, 0..) |target, index| {
+                if (target == key) return index;
+                if (target == none or target >= pool.len) continue;
+                const node = &pool.nodes[target];
+                if (node.kind == .column and wanted.kind == .column and node.level == 0 and wanted.level == 0 and
+                    node.relation == wanted.relation and node.column == wanted.column) return index;
+            }
+            return null;
         }
 
         fn simple(tables: []const S.Table, pool: *const A.Pool, statement: *const A.Statement, source: []const u8, table: usize, target: u16) ?Origin {
@@ -113,7 +151,7 @@ pub fn Origins(comptime config: types.Config) type {
         fn describe(table: *const S.Table, number: usize, required: bool) ?Origin {
             if (number >= table.column_count) return null;
             const column = &table.columns[number];
-            var out: Origin = .{ .alias = table.name, .table = &table.name, .column = column, .not_null = required and column.not_null, .primary = column.primary_key, .unique = false, .multiple = false };
+            var out: Origin = .{ .alias = table.name, .table = &table.name, .column = column, .not_null = required and column.not_null, .primary = column.primary_key, .unique = false, .multiple = false, .namespace = table.namespace, .key_ordinal = 0, .key_count = 0 };
             for (table.constraints[0..table.constraint_count]) |*constraint| switch (constraint.kind) {
                 .primary => {
                     for (constraint.keyColumns()) |part| if (part == number) {
@@ -129,7 +167,40 @@ pub fn Origins(comptime config: types.Config) type {
                 out.multiple = false;
                 out.not_null = required;
             } else if (out.unique) out.multiple = false;
+            identify(table, number, &out);
             return out;
+        }
+
+        fn identify(table: *const S.Table, number: usize, out: *Origin) void {
+            for (table.constraints[0..table.constraint_count]) |*constraint| {
+                if (constraint.kind == .primary) return place(constraint.keyColumns(), number, out);
+            }
+            // A primary key of one column may have no constraint entry.
+            for (table.columns[0..table.column_count], 0..) |*column, index| {
+                if (!column.primary_key) continue;
+                out.key_count = 1;
+                out.key_ordinal = @intFromBool(index == number);
+                return;
+            }
+            for (table.constraints[0..table.constraint_count]) |*constraint| {
+                if (constraint.kind == .unique and allRequired(table, constraint.keyColumns())) return place(constraint.keyColumns(), number, out);
+            }
+            for (table.indexes[0..table.index_count]) |*index| {
+                if (!index.unique or index.expressions.len != 0 or index.predicate.len != 0 or index.invalid()) continue;
+                if (allRequired(table, index.keyColumns())) return place(index.keyColumns(), number, out);
+            }
+        }
+
+        fn allRequired(table: *const S.Table, columns: []const S.ColumnNumber) bool {
+            for (columns) |column| if (column >= table.column_count or !table.columns[column].not_null) return false;
+            return columns.len != 0;
+        }
+
+        fn place(columns: []const S.ColumnNumber, number: usize, out: *Origin) void {
+            out.key_count = @intCast(columns.len);
+            for (columns, 1..) |column, ordinal| if (column == number) {
+                out.key_ordinal = @intCast(ordinal);
+            };
         }
 
         fn keyed(out: *Origin, columns: []const S.ColumnNumber, number: usize, unique: bool) void {

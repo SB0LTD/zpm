@@ -3257,7 +3257,7 @@ pub fn Store(comptime Raw: type) type {
             }
 
             /// The table column behind each output column of a SELECT
-            /// (Database.columnOrigins), for the MySQL codec. A statement
+            /// (Database.columnOrigins), for the MySQL and TDS codecs. A statement
             /// that does not bind has none: its execution reports why.
             pub fn columnOrigins(self: *Connection, source: []const u8, context: anytype, comptime each: anytype) void {
                 if (comptime !@hasDecl(Raw, "columnOrigins")) return;
@@ -3266,6 +3266,12 @@ pub fn Store(comptime Raw: type) type {
                 const raw = self.db();
                 raw.columnOrigins(self.tx, source, context, each) catch {};
                 self.clearMessages();
+            }
+
+            /// The schema an origin's `namespace` names (Database.originSchema).
+            pub fn originSchema(self: *Connection, namespace: u32) []const u8 {
+                if (comptime !@hasDecl(Raw, "originSchema")) return "";
+                return self.db().originSchema(namespace);
             }
 
             /// Parse and bind without executing (PostgreSQL Describe).

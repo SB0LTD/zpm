@@ -70496,7 +70496,7 @@ pub fn Database(comptime config: Config) type {
         /// Calls `each(context, column, origin)` with the table column that
         /// every output column of the SELECT `source` is, or null
         /// (column_origins.sig). Parses and binds as describeIn does; any
-        /// other statement calls nothing. Only the MySQL codec asks.
+        /// other statement calls nothing. Only the MySQL and TDS codecs ask.
         pub fn columnOrigins(self: *Self, slot: ?u16, source: []const u8, context: anytype, comptime each: anytype) Error!void {
             if (R.classify(source) != null) return;
             self.installRole();
@@ -70521,6 +70521,12 @@ pub fn Database(comptime config: Config) type {
             var bound: B.Bound = undefined;
             try B.bindInto(&binding, &command, &bound);
             column_origins.Origins(config).report(&self.tables, self.workspace.plans.items[0..self.workspace.plans.len], self.workspace.pool(), &command, expanded, &bound, context, each);
+        }
+
+        /// The name of an origin's schema (Origin.namespace); empty when it
+        /// is gone.
+        pub fn originSchema(self: *const Self, namespace: u32) []const u8 {
+            return self.namespaceNameOrTemp(namespace);
         }
 
         // ---- replay and introspection -----------------------------------
