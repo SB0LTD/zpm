@@ -153,6 +153,9 @@ pub const Outcome = struct {
 };
 
 pub const max_targets = 64;
+/// Engine statements one T-SQL definition can take.
+pub const max_steps = 512;
+pub const TypeText = struct { bytes: [ddl.type_bytes]u8 = undefined, len: usize = 0 };
 
 pub fn Translator(comptime Host: type) type {
     return struct {
@@ -194,6 +197,36 @@ pub fn Translator(comptime Host: type) type {
         aggregated: bool = false,
         /// The last subquery ended in FOR XML ... TYPE.
         xml_type: bool = false,
+        /// The only table the block just written read (null: not one).
+        last_table: ?usize = null,
+        /// SELECT ... INTO wrote a CREATE TABLE AS, there.
+        into: bool = false,
+        into_start: usize = 0,
+        into_length: usize = 0,
+        /// Where the select items of the query just written end: they stay
+        /// in `items` above item_count until the next list is read.
+        derived_end: usize = 0,
+        /// The block just written read more than one source.
+        joined: bool = false,
+        /// The WITH entry whose rows an UPDATE or DELETE addresses.
+        addressed: ?usize = null,
+        /// inserted. and deleted. name the row's images (OUTPUT).
+        images: bool = false,
+        /// Where each engine statement but the last ends in `out` (step).
+        steps: [max_steps]usize = undefined,
+        step_count: usize = 0,
+        /// The T-SQL statement's first byte.
+        statement_start: usize = 0,
+        /// The columns of a CREATE TABLE (tsql_ddl.sig).
+        fields: [ddl.max_fields]ddl.Field = undefined,
+        field_count: usize = 0,
+        /// Its computed columns' types, once asked.
+        computed_types: [ddl.max_computed]TypeText = undefined,
+        computed_count: usize = 0,
+        computed_next: usize = 0,
+        definition_bytes: [4096]u8 = undefined,
+        /// The FROM clause an UPDATE or DELETE reads its rows from.
+        from_position: usize = 0,
 
         // ---- small helpers --------------------------------------------------
 
@@ -203,6 +236,13 @@ pub fn Translator(comptime Host: type) type {
 
         pub fn put(self: *Self, value: []const u8) Error!void {
             try self.out.put(value);
+        }
+
+        /// Ends one engine statement; another follows.
+        pub fn step(self: *Self) Error!void {
+            if (self.step_count == max_steps) return error.TooManyItems;
+            self.steps[self.step_count] = self.out.len;
+            self.step_count += 1;
         }
 
         pub fn unsupported(self: *Self, what: []const u8) Error {
@@ -238,7 +278,7 @@ pub fn Translator(comptime Host: type) type {
             try self.out.put(suffix);
         }
 
-        /// Writes the text at lexer position `position` through `function`
+        /// Writes the text at lexer position `position` through `writer`
         /// and comes back.
         fn again(self: *Self, position: usize, comptime writer: fn (*Self) Error!void) Error!void {
             const saved = self.lx.position;
@@ -354,7 +394,7 @@ pub fn Translator(comptime Host: type) type {
         }
 
         /// `"name"` right after the text before it.
-        fn bareName(self: *Self, name: []const u8) Error!void {
+        pub fn bareName(self: *Self, name: []const u8) Error!void {
             try self.out.raw("\"");
             for (name) |byte| {
                 if (byte == '"') try self.out.raw("\"\"") else try self.out.raw(&.{byte});
@@ -544,6 +584,7 @@ pub fn Translator(comptime Host: type) type {
                 .word => {
                     if (token.is(src, "NULL")) return self.put("NULL");
                     if (token.is(src, "DEFAULT")) return self.put("DEFAULT");
+                    if (token.is(src, "NEXT") and try self.peekIs("VALUE")) return self.nextValue();
                     if (token.is(src, "CASE")) return self.caseExpression();
                     if (try self.peekSymbol("(")) return self.function(token);
                     if (token.is(src, "CURRENT_TIMESTAMP")) {
@@ -558,6 +599,34 @@ pub fn Translator(comptime Host: type) type {
                 .eof => return error.Syntax,
             }
             try self.nameChain(token);
+        }
+
+        /// NEXT VALUE FOR sequence.
+        fn nextValue(self: *Self) Error!void {
+            _ = try self.lx.next();
+            try self.lx.expect("FOR");
+            var buffer: NameBuffer = undefined;
+            const name = try self.object(&buffer);
+            try self.checkDatabase(name);
+            try self.put("nextval ( CAST (");
+            try self.quotedObject(name, self.host.sequence(name.schema, name.name) orelse name.name);
+            try self.put("AS regclass ) )");
+        }
+
+        /// `'"schema"."stored"'`: a name for a regclass cast.
+        pub fn quotedObject(self: *Self, name: Object, stored: []const u8) Error!void {
+            var bytes: [name_bytes * 4]u8 = undefined;
+            var text: Out = .{ .bytes = &bytes };
+            if (!temporary(name)) {
+                try text.name(if (name.schema.len == 0 or std.ascii.eqlIgnoreCase(name.schema, "dbo")) "public" else name.schema);
+                try text.raw(".");
+            }
+            try text.raw("\"");
+            for (stored) |byte| {
+                if (byte == '"') try text.raw("\"\"") else try text.raw(&.{byte});
+            }
+            try text.raw("\"");
+            try self.out.string(text.text());
         }
 
         /// `column`, `table.column`, `schema.table.column` (written without
@@ -1063,7 +1132,7 @@ pub fn Translator(comptime Host: type) type {
             switch (special) {
                 .cast, .try_cast => {
                     const start = self.out.len;
-                    const national = (try self.lx.peek()).national;
+                    const national = try self.nationalNext();
                     try self.expression();
                     try self.lx.expect("AS");
                     try self.convertTo(start, try tsql_types.parse(&self.lx), null, special == .try_cast, national);
@@ -1072,7 +1141,7 @@ pub fn Translator(comptime Host: type) type {
                     const spec = try tsql_types.parse(&self.lx);
                     try self.lx.expectSymbol(",");
                     const start = self.out.len;
-                    const national = (try self.lx.peek()).national;
+                    const national = try self.nationalNext();
                     try self.expression();
                     const style: ?usize = if (try self.lx.takeSymbol(",")) self.lx.position else null;
                     if (style != null) try self.skipValue();
@@ -1310,9 +1379,12 @@ pub fn Translator(comptime Host: type) type {
                     try self.put("tsql_hash (");
                     try self.expression();
                     try self.lx.expectSymbol(",");
-                    try self.put(", tsql_bytes (");
+                    try self.put(",");
+                    const start = self.out.len;
+                    const national = try self.nationalNext();
                     try self.expression();
-                    try self.put(") )");
+                    try self.convertTo(start, .{ .kind = .varbinary, .length = -1 }, null, false, national);
+                    try self.put(")");
                 },
                 .isjson => {
                     const position = self.lx.position;
@@ -1433,7 +1505,7 @@ pub fn Translator(comptime Host: type) type {
         }
 
         /// Skips one value, up to a "," or ")" outside parentheses.
-        fn skipValue(self: *Self) Error!void {
+        pub fn skipValue(self: *Self) Error!void {
             const saved = self.out.len;
             try self.expression();
             self.out.len = saved;
@@ -1488,6 +1560,15 @@ pub fn Translator(comptime Host: type) type {
             try self.out.insert(start, " CAST (");
             try self.valueType(spec);
             try self.put(")");
+        }
+
+        /// The next value is a national string: N'...', or a variable of
+        /// such a type (written as a plain constant).
+        fn nationalNext(self: *Self) Error!bool {
+            const token = try self.lx.peek();
+            if (token.kind != .variable) return token.national;
+            const spec = self.host.variableSpec(token.text(self.lx.source)[1..]) orelse return false;
+            return spec.kind.national();
         }
 
         /// CONVERT's default length is 30, where a column's is 1.
@@ -1690,9 +1771,6 @@ pub fn Translator(comptime Host: type) type {
             }
             try self.out.insert(start, if (recursive) " WITH RECURSIVE" else " WITH");
         }
-
-        /// The only table the block just written read (null: not one).
-        last_table: ?usize = null,
 
         fn cteName(self: *Self, index: usize) Error!void {
             var buffer: [name_bytes]u8 = undefined;
@@ -1953,11 +2031,6 @@ pub fn Translator(comptime Host: type) type {
             return block;
         }
 
-        /// SELECT ... INTO wrote a CREATE TABLE AS, there.
-        into: bool = false,
-        into_start: usize = 0,
-        into_length: usize = 0,
-
         fn groupList(self: *Self) Error!void {
             const src = self.lx.source;
             while (true) {
@@ -2062,9 +2135,12 @@ pub fn Translator(comptime Host: type) type {
                     if (self.target_count == max_targets) return error.TooManyItems;
                     self.targets[self.target_count] = first;
                     self.target_count += 1;
-                    try self.put("(");
+                    // Its text, converted as an assignment to the variable.
+                    try self.put("( CAST (");
+                    const mark = self.out.len;
                     if (combined) try self.compound(first, null, src[operator.start]) else try self.expression();
-                    try self.put(") AS _v");
+                    if (self.host.variableSpec(first.text(src)[1..])) |spec| try self.convertTo(mark, spec, null, false, true);
+                    try self.put("AS text ) ) AS _v");
                     try self.out.print("{d}", .{self.target_count});
                     return self.addItem(.{});
                 }
@@ -2454,10 +2530,6 @@ pub fn Translator(comptime Host: type) type {
             try self.addSource(start, null, null);
         }
 
-        /// Where the select items of the query just written end: they stay
-        /// in `items` above item_count until the next list is read.
-        derived_end: usize = 0,
-
         const Columns = struct { first: usize = 0, end: usize = 0, table: ?usize = null };
 
         /// PIVOT / UNPIVOT after the source written since `start`.
@@ -2732,9 +2804,6 @@ pub fn Translator(comptime Host: type) type {
             if (self.depth == 1) try self.put("HAVING count (*) > 0");
         }
 
-        /// The block just written read more than one source.
-        joined: bool = false,
-
         /// One object of a FOR JSON PATH row: the columns named under
         /// `prefix`, a dotted name's first part once, as a nested object.
         fn jsonRow(self: *Self, block: Block, prefix: []const u8, level: usize) Error!void {
@@ -2835,9 +2904,6 @@ pub fn Translator(comptime Host: type) type {
             } else if (self.skip_locked and !self.into and !self.aggregated) try self.put("FOR SHARE SKIP LOCKED");
             return outcome;
         }
-
-        /// The WITH entry whose rows an UPDATE or DELETE addresses.
-        addressed: ?usize = null,
 
         fn targetsCte(self: *Self) Error!?usize {
             var look = self.lx;
@@ -2978,9 +3044,6 @@ pub fn Translator(comptime Host: type) type {
             try self.put("SELECT * FROM _o");
             return false;
         }
-
-        /// inserted. and deleted. name the row's images (OUTPUT).
-        images: bool = false,
 
         /// A row image's name, or another qualifier's.
         fn imageName(self: *Self, name: []const u8) Error!void {
@@ -3319,8 +3382,6 @@ pub fn Translator(comptime Host: type) type {
             }
             return self.unsupported("this UPDATE or DELETE target");
         }
-
-        from_position: usize = 0,
 
         /// Writes the sources (the FROM clause at `from`, or the target
         /// alone) and returns the target's.

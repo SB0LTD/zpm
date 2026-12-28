@@ -4926,6 +4926,7 @@ pub fn Database(comptime config: Config) type {
             computed: bool = false,
             not_null: bool = false,
             character: bool = false,
+            boolean: bool = false,
         };
 
         fn tsqlSnapshot(self: *const Self, slot: ?u16) Snapshot {
@@ -4978,7 +4979,20 @@ pub fn Database(comptime config: Config) type {
                 .computed = computed,
                 .not_null = column.not_null,
                 .character = value_module.characterType(types.typeOfData(column.data_type)),
+                .boolean = types.typeOfData(column.data_type) == .boolean,
             };
+        }
+
+        /// The sequence `name` names, in the letters it was made with.
+        pub fn tsqlSequence(self: *const Self, slot: ?u16, schema: []const u8, name: []const u8) ?[]const u8 {
+            const snap = self.tsqlSnapshot(slot);
+            const namespace = self.tsqlNamespace(if (schema.len == 0) null else schema, snap) orelse return null;
+            for (&self.seqs) |*seq| {
+                if (!seq.live or seq.namespace != namespace or !types.keyword(seq.name.slice(), name)) continue;
+                const found = self.catalog.findIn(namespace, seq.name.slice(), snap) orelse continue;
+                if (found.kind == 'S') return seq.name.slice();
+            }
+            return null;
         }
 
         /// SQLite's meaning where it differs (libsqlite3 embedders).
