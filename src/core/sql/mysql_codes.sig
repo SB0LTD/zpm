@@ -44,6 +44,7 @@ const entries = [_]Entry{
     .{ .err = error.InvalidSettingValue, .start = "Unknown or incorrect time zone", .code = 1298, .state = "HY000" },
     .{ .err = error.InvalidSettingValue, .start = "Incorrect argument type", .code = 1232, .state = "42000" },
     .{ .err = error.InvalidSettingValue, .start = "Variable '", .end = "is a read only variable", .code = 1238, .state = "HY000" },
+    .{ .err = error.NotNullViolation, .start = "column \"", .end = "contains null values", .code = 1138, .state = "22004" },
     .{ .err = error.NotNullViolation, .start = "Field '", .code = 1364, .state = "HY000" },
     .{ .err = error.InvalidTextRepresentation, .start = "Data truncated", .code = 1265, .state = "01000" },
     .{ .err = error.InvalidTextRepresentation, .start = "Invalid JSON path", .code = 3143, .state = "42000" },

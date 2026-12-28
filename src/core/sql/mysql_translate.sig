@@ -240,8 +240,6 @@ pub const Translator = struct {
     made_count: usize = 0,
     foreign_count: usize = 0,
     /// Foreign keys that wait for their table; they outlive a statement.
-    pending: *[ddl.pending_capacity]ddl.Pending,
-    pending_owner: usize = 0,
     control: Control = .none,
     /// The connection's state, set by the caller after reset.
     autocommit: bool = true,
@@ -2225,8 +2223,10 @@ pub const Translator = struct {
         defer self.depth -= 1;
         const ctes = self.cte_count;
         defer self.cte_count = ctes;
+        const base = self.column_count;
         if (self.isWord("WITH")) try self.withClause();
         const first = self.column_count;
+        defer self.keepColumns(base, first, self.column_count);
         const pending = self.pending_cte;
         self.pending_cte = no_relation;
         const names = self.cte_names;
@@ -2409,6 +2409,14 @@ pub const Translator = struct {
         try self.put(" ");
     }
 
+    /// Moves the pool's columns [first, end) down to `base`: what a query
+    /// leaves there is its output alone, not its tables' columns too.
+    fn keepColumns(self: *Self, base: usize, first: usize, end: usize) void {
+        const count = end - first;
+        if (base != first) std.mem.copyForwards(@TypeOf(self.columns[0]), self.columns[base..][0..count], self.columns[first..][0..count]);
+        self.column_count = base + count;
+    }
+
     /// Gives the pool's columns from `first` the names of the column list
     /// at token `list`.
     fn renameColumns(self: *Self, list: usize, first: usize) Error!void {
@@ -2576,6 +2584,7 @@ pub const Translator = struct {
 
     fn select(self: *Self, top: bool, unify_columns: bool, in_set: bool) Error!bool {
         const start = self.len;
+        const pool = self.column_count;
         self.at += 1;
         var distinct = false;
         while (true) {
@@ -2661,7 +2670,9 @@ pub const Translator = struct {
         const resume_at = self.at;
         const items_at = self.len;
         frame.phase = .items;
+        const output = self.column_count;
         const folded_distinct = try self.selectItems(frame, distinct, unify_columns);
+        const output_end = self.column_count;
         const items_end = self.len;
         self.at = resume_at;
         if (clauses.having != 0 and !plain_having) {
@@ -2702,6 +2713,7 @@ pub const Translator = struct {
         try self.insertAt(items_at, "SELECT ");
         // [clauses][SELECT items][tail] -> [SELECT items][clauses][tail]
         std.mem.rotate(u8, self.out[start .. self.len - tail_len], items_at - start);
+        self.keepColumns(pool, output, output_end);
         return alone;
     }
 

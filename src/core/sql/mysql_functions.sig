@@ -7,6 +7,7 @@ const std = @import("std");
 const types = @import("types.sig");
 const value_module = @import("value.sig");
 const dates = @import("mysql_datetime.sig");
+const model = @import("mysql_types.sig");
 
 const HostValue = value_module.HostValue;
 const HostResult = value_module.HostResult;
@@ -150,6 +151,7 @@ const Id = enum(u16) {
     column_type,
     default_text,
     key_part,
+    foreign_part,
     distinct,
     raise,
 };
@@ -221,6 +223,7 @@ const table = [_]Entry{
     .{ .name = "mysql_column_type", .id = .column_type, .result = .text, .min = 3, .max = 3 },
     .{ .name = "mysql_default", .id = .default_text, .result = .text, .min = 2, .max = 2 },
     .{ .name = "mysql_key_part", .id = .key_part, .result = .text, .min = 2, .max = 2 },
+    .{ .name = "mysql_foreign_part", .id = .foreign_part, .result = .text, .min = 3, .max = 3 },
     .{ .name = "mysql_distinct", .id = .distinct, .result = .text, .min = 2, .max = 2 },
     .{ .name = "mysql_raise", .id = .raise, .result = .text, .min = 1, .max = 1 },
 };
@@ -864,8 +867,42 @@ fn call(ptr: *anyopaque, raw_id: u16, args: []const HostValue, out: *HostResult)
             columnType(first, second, textOf(args[2], &third_buffer), &writer);
             try finish(&writer, out);
         },
+        .foreign_part => {
+            // (pg_get_constraintdef, what, position from 1); NULL when it
+            // is no foreign key: 0 the column, 1 the referenced schema (''
+            // when it is not written), 2 table, 3 column, 4 ON DELETE, 5 ON
+            // UPDATE, 6 the number of columns, 7 '1' while the table does
+            // not exist
+            var key: model.Key = .{};
+            if (!foreignKey(first, &key)) return;
+            const place = integer(args[2]);
+            const at: usize = if (place > 0 and place <= key.count) @intCast(place - 1) else 0;
+            const none: []const u8 = "NO ACTION";
+            const text = switch (integer(args[1])) {
+                0 => key.elements[at],
+                1 => key.other_schema,
+                2 => key.other,
+                3 => key.other_elements[at],
+                4 => if (key.on_delete.len == 0) none else key.on_delete,
+                5 => if (key.on_update.len == 0) none else key.on_update,
+                6 => {
+                    writer.padded(key.count, 1);
+                    return finish(&writer, out);
+                },
+                else => if (key.waiting) "1" else "0",
+            };
+            var index: usize = 0;
+            while (index < text.len) : (index += 1) {
+                writer.byte(text[index]);
+                // (a quote in a quoted name is doubled)
+                if (text[index] == '"') index += 1;
+            }
+            try finish(&writer, out);
+        },
         .default_text => {
-            // (stored expression, 0: its MySQL text, 1: '1' for an expression)
+            // (stored expression, 0: its MySQL text, 1: '1' for an
+            // expression); NULL for DEFAULT NULL
+            if (nullDefault(first)) return;
             const expression = defaultText(first, &writer);
             if (integer(args[1]) != 0) {
                 writer.len = 0;
@@ -1342,6 +1379,103 @@ pub fn defaultText(stored: []const u8, out: *dates.Writer) bool {
     out.text(text);
     return true;
 }
+
+/// `DEFAULT NULL`, which MySQL tells from no default nowhere.
+pub fn nullDefault(stored: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(bare(stored), "NULL");
+}
+
+/// A foreign key to a table that does not exist, declared while
+/// foreign_key_checks is 0, is a CHECK constraint that is NOT ENFORCED:
+///
+///     CHECK ('waiting foreign key: REFERENCES "public"."p" ("id") ON DELETE
+///            CASCADE' <> '' AND ROW ("p_id") IS NOT NULL) NOT ENFORCED
+///
+/// So it is part of its table's definition: in the catalog, the log and
+/// every checkpoint, changed by the transaction that changes it, renamed
+/// with its columns and dropped with its table. It becomes the foreign key
+/// it says when the table comes.
+pub const waiting_mark = "'waiting foreign key: ";
+
+/// Reads a foreign key's definition as the engine prints it, or a waiting
+/// one's CHECK. The key's slices are parts of `text`; its name is not set.
+pub fn foreignKey(text: []const u8, out: *model.Key) bool {
+    out.* = .{ .kind = .foreign };
+    var reader: KeyReader = .{ .text = text };
+    if (std.mem.indexOf(u8, text, waiting_mark)) |mark| {
+        out.waiting = true;
+        reader.at = mark + waiting_mark.len;
+        if (!reader.reference(out)) return false;
+        reader.at = (std.mem.indexOfPos(u8, text, reader.at, "ROW") orelse return false) + 3;
+        const count = reader.names(&out.elements) orelse return false;
+        return count == out.count;
+    }
+    if (!reader.word("FOREIGN KEY")) return false;
+    const count = reader.names(&out.elements) orelse return false;
+    return reader.reference(out) and count == out.count;
+}
+
+const KeyReader = struct {
+    text: []const u8,
+    at: usize = 0,
+
+    fn word(self: *KeyReader, wanted: []const u8) bool {
+        while (self.at < self.text.len and self.text[self.at] == ' ') self.at += 1;
+        if (!std.mem.startsWith(u8, self.text[self.at..], wanted)) return false;
+        self.at += wanted.len;
+        return true;
+    }
+
+    fn name(self: *KeyReader) ?[]const u8 {
+        if (self.word("\"")) {
+            const start = self.at;
+            while (self.at < self.text.len) : (self.at += 1) {
+                if (self.text[self.at] != '"') continue;
+                if (self.at + 1 < self.text.len and self.text[self.at + 1] == '"') {
+                    self.at += 1;
+                    continue;
+                }
+                self.at += 1;
+                return self.text[start .. self.at - 1];
+            }
+            return null;
+        }
+        const start = self.at;
+        while (self.at < self.text.len and std.mem.indexOfScalar(u8, " .,()'\"", self.text[self.at]) == null) self.at += 1;
+        return if (self.at == start) null else self.text[start..self.at];
+    }
+
+    /// `(a, b)`; the number of names.
+    fn names(self: *KeyReader, out: *[32][]const u8) ?u8 {
+        if (!self.word("(")) return null;
+        var count: u8 = 0;
+        while (count < out.len) {
+            out[count] = self.name() orelse return null;
+            count += 1;
+            if (self.word(",")) continue;
+            return if (self.word(")")) count else null;
+        }
+        return null;
+    }
+
+    /// `REFERENCES schema.table (columns) ON ...`.
+    fn reference(self: *KeyReader, out: *model.Key) bool {
+        if (!self.word("REFERENCES")) return false;
+        out.other = self.name() orelse return false;
+        if (self.word(".")) {
+            out.other_schema = out.other;
+            out.other = self.name() orelse return false;
+        }
+        out.count = self.names(&out.other_elements) orelse return false;
+        _ = self.word("MATCH FULL");
+        while (true) {
+            const target = if (self.word("ON DELETE")) &out.on_delete else if (self.word("ON UPDATE")) &out.on_update else return true;
+            target.* = for ([_][]const u8{ "CASCADE", "RESTRICT", "SET NULL", "SET DEFAULT" }) |action| {
+                if (self.word(action)) break action;
+            } else if (self.word("NO ACTION")) "" else return false;
+        }
+    }
+};
 
 pub const KeyPart = struct { name: []const u8, prefix: i64 = 0 };
 

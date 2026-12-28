@@ -113,7 +113,14 @@ pub const Key = struct {
     on_delete: []const u8 = "",
     on_update: []const u8 = "",
     expression: []const u8 = "",
+    /// CHECK ... NOT ENFORCED clears it.
+    enforced: bool = true,
+    /// FOREIGN KEY whose referenced table does not exist (yet).
+    waiting: bool = false,
 };
+
+/// A foreign key with the slot of the table that has it.
+pub const Reference = struct { table: u32 = 0, key: Key = .{} };
 
 /// The catalog the translator reads, under the statement's snapshot.
 pub const Catalog = struct {
@@ -141,6 +148,12 @@ pub const Catalog = struct {
     /// The table's `position`-th key or constraint, in SHOW CREATE TABLE's
     /// order; false past the last.
     key: *const fn (ptr: *anyopaque, table: u32, position: usize, out: *Key) bool,
+    /// The `position`-th foreign key that waits for a table of this name.
+    waiting: *const fn (ptr: *anyopaque, schema: []const u8, name: []const u8, position: usize, out: *Reference) bool,
+    /// The `position`-th foreign key of another table that references table
+    /// `parent`; null: of another schema's that references a table of
+    /// `schema`.
+    referencing: *const fn (ptr: *anyopaque, parent: ?u32, schema: []const u8, position: usize, out: *Reference) bool,
     /// The CHECK expression text of a domain (its ENUM / SET labels).
     labels: *const fn (ptr: *anyopaque, domain: u32) []const u8,
 };
