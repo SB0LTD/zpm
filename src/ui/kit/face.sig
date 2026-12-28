@@ -63,7 +63,8 @@ pub const Run = struct {
     }
 };
 
-const MAX_LOOKUPS = 40;
+/// (fonts for code have one for almost every ligature)
+const MAX_LOOKUPS = 160;
 const Lookups = struct {
     at: [MAX_LOOKUPS]u32 = undefined,
     n: usize = 0,
@@ -93,6 +94,7 @@ pub const Face = struct {
     init_: Lookups = .{},
     rlig: Lookups = .{},
     liga: Lookups = .{},
+    calt: Lookups = .{},
     kern: Lookups = .{},
     mark: Lookups = .{},
     mkmk: Lookups = .{},
@@ -160,6 +162,7 @@ pub const Face = struct {
             f.init_ = f.feature(f.gsub, "init");
             f.rlig = f.feature(f.gsub, "rlig");
             f.liga = f.feature(f.gsub, "liga");
+            f.calt = f.feature(f.gsub, "calt");
         }
         if (f.gpos != 0) {
             f.kern = f.feature(f.gpos, "kern");
@@ -399,6 +402,16 @@ pub const Face = struct {
         f.applyAll(&f.medi, run, Mask.medi);
         f.applyAll(&f.init_, run, Mask.init);
         f.applyAll(&f.rlig, run, 0);
+    }
+
+    /// Whether the font draws signs of code as one, for example "=>".
+    pub fn joinsSigns(f: *const Face) bool {
+        return f.calt.n > 0 or f.liga.n > 0;
+    }
+    /// The forms the font has for signs next to each other.
+    pub fn signs(f: *const Face, run: *Run) void {
+        f.applyAll(&f.calt, run, 0);
+        f.applyAll(&f.liga, run, 0);
     }
 
     fn applyAll(f: *const Face, lookups: *const Lookups, run: *Run, mask: u8) void {
@@ -1019,4 +1032,26 @@ test "damaged fonts do not crash the reader" {
             f.compose(&test_run);
         }
     }
+}
+
+test "signs of code take the forms of the font" {
+    // A substitution table: glyph 6 after glyph 5 becomes 16.
+    const words = [_]u16{
+        1, 0, 0, 10, 24, // where the features and the lookups are
+        1, 0x6361, 0x6C74, 8, 0, 1, 0, // "calt": lookup 0
+        2, 6, 44, // two lookups
+        6, 0, 1, 8, 3, 0, 2, 18, 24, 0, 1, 1, 1, 1, 1, 5, 1, 1, 6, // 5 then 6: lookup 1 on the second
+        1, 0, 1, 8, 1, 6, 10, 1, 1, 6, // 6 becomes 6 + 10
+    };
+    var bytes: [words.len * 2]u8 = undefined;
+    for (words, 0..) |x, k| std.mem.writeInt(u16, bytes[2 * k ..][0..2], x, .big);
+    var f = Face{ .font = .{ .data = &bytes } };
+    f.calt = f.feature(0, "calt");
+    try std.testing.expectEqual(1, f.calt.n);
+    const T = struct {
+        var run: Run = .{};
+    };
+    for ([_]u16{ 6, 5, 6, 7 }, 0..) |g, k| _ = T.run.add(.{ .glyph = g, .cluster = @intCast(k) });
+    f.signs(&T.run);
+    for ([_]u16{ 6, 5, 16, 7 }, T.run.items[0..T.run.n]) |want, got| try std.testing.expectEqual(want, got.glyph);
 }

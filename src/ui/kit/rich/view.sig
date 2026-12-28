@@ -102,7 +102,7 @@ pub const Fonts = struct {
     }
 
     pub fn style(font: dl.Font) text.Style {
-        return .{ .size = font.size, .weight = if (font.bold) .bold else .regular, .mono = font.mono, .italic = font.italic };
+        return .{ .size = font.size, .weight = if (font.bold) .bold else .regular, .mono = font.mono, .italic = font.italic, .reading = true };
     }
 
     fn fail(f: *Fonts, e: text.Error) void {
