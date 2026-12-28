@@ -232,6 +232,24 @@ test "an edited message and a new try go on from a saved state" {
     try t.expectEqual(0, (try turn(6)).done.?.reused_tokens);
 }
 
+test "a state is saved where an answer begins, wherever that is" {
+    // The place lies up to three tokens behind the message's first one, and
+    // was forgotten there whenever it was not on it.
+    backend.saved_room = 8;
+    defer backend.saved_room = 0;
+    inline for (0..8) |n| {
+        const asked = comptime "{\"role\":\"user\",\"content\":\"" ++ long ++ "y" ** n ++ "\"}";
+        try run(.{ .waits = &.{
+            chatLine("1", asked),
+            // Another answer than the one that was given.
+            chatLine("2", asked ++ ",{\"role\":\"assistant\",\"content\":\"No.\"}," ++ second),
+        } }, 4096);
+        const all = (try turn(1)).done.?.prompt_tokens;
+        try t.expect((try turn(2)).done.?.reused_tokens + 24 > all);
+        try t.expectEqualStrings("You said: two", (try turn(2)).text);
+    }
+}
+
 test "saved states with little room for them" {
     const said = "{\"role\":\"assistant\",\"content\":\"" ++ long ++ "\"}";
     const old = (long_first ++ "," ++ said ++ ",") ** 3;

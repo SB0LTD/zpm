@@ -417,10 +417,13 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
             self.reported_ns = 0;
             try self.report(self.read);
             const control: Control = .{ .context = self, .call = progress };
+            // A backend may take several steps to a stop; it is chosen anew only
+            // there, for the message that it belongs to lies behind it by then.
+            var stop = self.nextStop(count);
             while (self.read < count) {
-                const stop = self.nextStop(count);
                 if (stop == self.read) {
                     try self.save();
+                    stop = self.nextStop(count);
                     continue;
                 }
                 if (try self.stopping()) return self.done(.cancelled, start, null, 0);
