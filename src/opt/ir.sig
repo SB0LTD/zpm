@@ -226,6 +226,9 @@ pub const Op = enum(u8) {
     reload, // aux: the spilled value
     spill, // a: the value, aux: the spilled value
     copy,
+    madd, // c + a * b (ARM64)
+    extr, // the bits of a:b from imm up (ARM64)
+    msub, // c - a * b
 
     pub fn isTerm(op: Op) bool {
         return switch (op) {
@@ -341,7 +344,7 @@ pub fn zeroExtend(x: i64, bits: u32) i64 {
     return @bitCast((@as(u64, @bitCast(x)) << s) >> s);
 }
 
-pub const Flags = packed struct(u8) {
+pub const Flags = bitpack struct(u8) {
     /// Memory access that must stay as written.
     @"volatile": bool = false,
     /// After selection: operand b (and index c) is a memory operand: [b + (c << scale) + imm].
@@ -354,7 +357,9 @@ pub const Flags = packed struct(u8) {
     /// The memory read never changes while the function runs.
     constant: bool = false,
     mark: bool = false,
-    _: u1 = 0,
+    /// Other threads see a load before everything after it, a store after everything before it.
+    /// (x86-64 does so anyway; the front end puts a fence of 0 there for the passes.)
+    ordered: bool = false,
 };
 
 pub const Inst = struct {
@@ -403,7 +408,7 @@ pub const Slot = struct {
 };
 
 /// Where a parameter, argument or result lives, as `u32`.
-pub const Loc = packed struct(u32) {
+pub const Loc = bitpack struct(u32) {
     n: u24,
     kind: enum(u8) { gp, sse, stack },
 

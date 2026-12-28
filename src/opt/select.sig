@@ -27,48 +27,10 @@ pub fn run(f: *Func, s: *Scratch, feat: Features) Error!void {
     const mark = s.pos;
     defer s.pos = mark;
 
-    // With one way in, a phi is a copy. The edge has no place for its move when the block it
-    // comes from ends in two ways.
-    for (f.rpo[0..f.nr]) |b| if (f.blocks[b].npreds == 1) {
-        var x = f.blocks[b].first;
-        while (x != none and f.insts[x].op == .phi) : (x = f.insts[x].next) {
-            const from = f.inputs(x)[0];
-            f.insts[x].op = .copy;
-            f.insts[x].a = from;
-            f.insts[x].aux = none;
-        }
-    };
-
-    // Parameters first: they all arrive at once.
-    var v = f.blocks[0].first;
-    var last: V = none;
-    while (v != none) {
-        const nx = f.insts[v].next;
-        if (f.insts[v].op == .param) {
-            if (last == none) {
-                if (f.blocks[0].first != v) {
-                    f.unlink(v);
-                    f.linkFirst(0, v);
-                }
-            } else if (f.insts[last].next != v) {
-                f.unlink(v);
-                f.linkAfter(last, v);
-            }
-            last = v;
-        }
-        v = nx;
-    }
-
-    for (f.rpo[0..f.nr]) |b| {
-        v = f.blocks[b].first;
-        while (v != none) {
-            const nx = f.insts[v].next;
-            try widen(f, v);
-            v = nx;
-        }
-    }
+    try prepare(f);
     const uses = try s.fill(u32, f.insts.len, 0);
     count(f, uses);
+    var v: V = none;
     for (f.rpo[0..f.nr]) |b| {
         v = f.blocks[b].last;
         while (v != none) {
@@ -127,7 +89,51 @@ pub fn run(f: *Func, s: *Scratch, feat: Features) Error!void {
     }
 }
 
-fn count(f: *const Func, uses: []u32) void {
+/// What every processor wants done first.
+pub fn prepare(f: *Func) Error!void {
+    // With one way in, a phi is a copy. The edge has no place for its move when the block it
+    // comes from ends in two ways.
+    for (f.rpo[0..f.nr]) |b| if (f.blocks[b].npreds == 1) {
+        var x = f.blocks[b].first;
+        while (x != none and f.insts[x].op == .phi) : (x = f.insts[x].next) {
+            const from = f.inputs(x)[0];
+            f.insts[x].op = .copy;
+            f.insts[x].a = from;
+            f.insts[x].aux = none;
+        }
+    };
+
+    // Parameters first: they all arrive at once.
+    var v = f.blocks[0].first;
+    var last: V = none;
+    while (v != none) {
+        const nx = f.insts[v].next;
+        if (f.insts[v].op == .param) {
+            if (last == none) {
+                if (f.blocks[0].first != v) {
+                    f.unlink(v);
+                    f.linkFirst(0, v);
+                }
+            } else if (f.insts[last].next != v) {
+                f.unlink(v);
+                f.linkAfter(last, v);
+            }
+            last = v;
+        }
+        v = nx;
+    }
+
+    for (f.rpo[0..f.nr]) |b| {
+        v = f.blocks[b].first;
+        while (v != none) {
+            const nx = f.insts[v].next;
+            try widen(f, v);
+            v = nx;
+        }
+    }
+}
+
+pub fn count(f: *const Func, uses: []u32) void {
     for (f.rpo[0..f.nr]) |b| {
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
@@ -138,7 +144,7 @@ fn count(f: *const Func, uses: []u32) void {
         }
     }
 }
-fn drop(f: *Func, v: V, uses: []u32) void {
+pub fn drop(f: *Func, v: V, uses: []u32) void {
     var k: u32 = 0;
     while (f.operand(v, k)) |p| : (k += 1) if (p.* != none) {
         uses[p.*] -= 1;
@@ -173,7 +179,7 @@ fn widen(f: *Func, v: V) Error!void {
 }
 
 /// A user of `x` goes; without another, `x` hands its operands to whoever replaces it.
-fn release(f: *Func, x: V, uses: []u32) void {
+pub fn release(f: *Func, x: V, uses: []u32) void {
     uses[x] -= 1;
     if (uses[x] == 0) {
         f.remove(x);
@@ -193,7 +199,8 @@ fn flags(f: *Func, at: V, c: V, uses: []u32) Error!struct { cc: ir.Cc, float: bo
         if (at != c) release(f, c, uses);
         if (d.b == none and d.imm == 0 and (d.cc == .eq or d.cc == .ne)) {
             const e = f.insts[d.a];
-            if (e.op == .@"and" and e.ty == d.ty) {
+            // Not one that reads memory: another block may have folded its load in already.
+            if (e.op == .@"and" and e.ty == d.ty and !e.flags.mem) {
                 release(f, d.a, uses);
                 _ = try f.before(at, .{ .op = .testf, .ty = d.ty, .a = e.a, .b = e.b, .imm = e.imm });
                 return .{ .cc = d.cc, .float = false };
@@ -321,7 +328,7 @@ fn lower(f: *Func, v: V, uses: []u32, feat: Features) Error!void {
 }
 
 /// A load used once, in the same block, with nothing that writes memory in between.
-fn foldableLoad(f: *const Func, x: V, user: V, uses: []const u32) bool {
+pub fn foldableLoad(f: *const Func, x: V, user: V, uses: []const u32) bool {
     if (x == none) return false;
     const d = &f.insts[x];
     if (d.op != .load or uses[x] != 1 or d.flags.@"volatile" or d.block != f.insts[user].block) return false;
