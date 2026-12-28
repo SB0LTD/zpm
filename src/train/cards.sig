@@ -851,8 +851,10 @@ test "names of cards" {
     const x = Which.read("NVIDIA GeForce RTX 5090#1@luid:0a").?.named;
     try t.expect(x.nth == 1 and x.luid.? == 10);
     try t.expectEqualStrings("NVIDIA GeForce RTX 5090", x.name);
-    try t.expect(Which.read("A#0").?.named.luid == null);
-    for ([_][]const u8{ "", "A", "#0", "A#", "A#x", "A#0@1", "A#0@luid:", "luid:x" }) |bad| try t.expect(Which.read(bad) == null);
+    try t.expect(Which.read("A#0").?.named.luid == null and x.budget == 0);
+    const y = Which.read("A#2=1.5@luid:0a").?.named;
+    try t.expect(y.nth == 2 and y.budget == 3 << 29 and y.luid.? == 10);
+    for ([_][]const u8{ "", "A", "#0", "A#", "A#x", "A#0@1", "A#0@luid:", "luid:x", "A#0=", "A#0=x", "A#0=-1", "A=1#0x" }) |bad| try t.expect(Which.read(bad) == null);
 }
 test "layers and rows shared out" {
     const t = std.testing;

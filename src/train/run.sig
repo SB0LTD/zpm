@@ -1368,18 +1368,16 @@ pub const Run = struct {
         var n = s.chosen_count;
         const named = n > 0;
         if (!named) {
-            n = @min(list.len, if (s.devices == .one) 1 else card.Card.number());
+            n = @min(list.len, card.Card.number());
             for (list[0..n], 0..) |*x, i| x.* = .{ .index = i };
         }
         // Without any, the one that is opened says why.
         if (n == 0) list[0] = .{ .index = 0 };
         n = @max(1, n);
-        if (s.devices == .one) n = 1;
-        if (n > 1 and r.loaded.model.crew != null) {
-            r.log("info", "Several runs at once share one graphics card: the others are not used", .{});
-            n = 1;
-        }
-        if (s.devices == .custom and n > 1 and s.layout.count() != n) {
+        // The first that can be used does it alone.
+        const alone = s.devices == .one or r.loaded.model.crew != null;
+        if (n > 1 and s.devices != .one and alone) r.log("info", "Several runs at once share one graphics card: the others are not used", .{});
+        if (!alone and s.devices == .custom and n > 1 and s.layout.count() != n) {
             if (named or s.layout.count() > n) {
                 r.why = std.fmt.bufPrint(&r.said, "The layout {f} takes {d} graphics cards, and there are {d}. Its numbers multiplied must be the number of cards, for example {s} for 4 cards", .{ s.layout, s.layout.count(), n, cards.Layout.example }) catch unreachable;
                 return error.Refused;
@@ -1387,17 +1385,20 @@ pub const Run = struct {
             n = s.layout.count();
         }
         if (n == 1 and s.devices != .auto and s.devices != .one and r.loaded.model.crew == null) r.log("info", "There is one graphics card, so nothing is shared out", .{});
-        const skips = s.devices == .auto and !named;
+        const skips = s.devices == .auto or alone;
+        const many = n > 1 and !alone;
         var b: [500]u8 = undefined;
         var why: []const u8 = "";
         var there: usize = 0;
         for (list[0..n]) |which| {
+            if (alone and there == 1) break;
             const own = if (there == 0) &r.card else &c.others[there - 1].card;
             if (there == 0 and own.context != null) {
                 if (own.is(which)) {
                     // What the run before left is of use to one card alone.
-                    if (n > 1 and own.memory != 0) own.give();
-                    if (n > 1) r.was = 0;
+                    if (many and own.memory != 0) own.give();
+                    if (many) r.was = 0;
+                    own.may(which);
                     there = 1;
                     continue;
                 }
@@ -1411,7 +1412,15 @@ pub const Run = struct {
                     // The next card may take its place.
                     else => std.fmt.bufPrint(&b, "{s}", .{clip(own.trouble(), b.len)}) catch unreachable,
                 };
-                if (skips) continue;
+                if (skips) {
+                    if (named and n > 1) r.log("warning", "One of the chosen graphics cards is not used: {s}", .{why});
+                    continue;
+                }
+                if (many) {
+                    r.why = std.fmt.bufPrint(&r.said, "Card {d} of those that were chosen cannot be used: {s}", .{ there + 1, why }) catch unreachable;
+                    r.closeCards();
+                    return error.Refused;
+                }
                 const text = r.stay("{s}", .{why});
                 r.closeCards();
                 return try text;
@@ -1437,6 +1446,7 @@ pub const Run = struct {
             for (c.cards[0..c.count]) |x| same += @intFromBool(x.place == own.place);
             room.* = ((own.free() catch 0) + own.memory_bytes -| card_reserve) / same;
             if (r.s.budget > 0) room.* = @min(room.*, r.s.budget);
+            if (own.budget > 0) room.* = @min(room.*, own.budget);
         }
         if (c.count > 1) try r.card.use();
     }

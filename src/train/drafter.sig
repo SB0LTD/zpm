@@ -303,6 +303,7 @@ pub fn run(r: anytype) !void {
     progress(r, "The model answers, to measure its drafter", 0, 1);
     var given: Lessons = undefined;
     var place: usize = 0;
+    var may: u64 = 0;
     if (r.on_card) {
         try r.cards.push(r.states);
         try r.cards.renew();
@@ -312,6 +313,7 @@ pub fn run(r: anytype) !void {
         r.gauge = null;
         // The drafter is small: one card does for it.
         place = r.card.place;
+        may = r.card.budget;
         r.cards.close();
         r.card.close();
     } else {
@@ -334,6 +336,7 @@ pub fn run(r: anytype) !void {
         try e.init(memory, &small, .{ .most = r.most, .dropout = false, .states = .eight, .answers = .{ .rows = side, .longest = 1, .least = 1, .most = 1 } });
         var free = (try r.card.free()) -| run_parts.card_reserve;
         if (r.s.budget > 0) free = @min(free, r.s.budget);
+        if (may > 0) free = @min(free, may);
         if (e.d.used > free) return error.CardFull;
         try e.keepMore(free);
         const device = try r.card.load(e.d.used);

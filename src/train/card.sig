@@ -243,6 +243,8 @@ pub const Card = struct {
     /// The kernel started last. Only with `times` it is surely the one that failed.
     last: []const u8 = "none",
     name_room: [128]u8 = undefined,
+    /// Bytes that may be taken of it; 0: all.
+    budget: u64 = 0,
     name: []const u8 = "",
     log: [2048]u8 = undefined,
     words: [2300]u8 = undefined,
@@ -258,21 +260,28 @@ pub const Card = struct {
         /// The numbers change when the computer starts anew, names do not:
         /// the card with the number, else the one of this name after `nth`
         /// others of it.
-        named: struct { name: []const u8, nth: usize, luid: ?u64 },
+        named: struct { name: []const u8, nth: usize, luid: ?u64, budget: u64 },
         /// "1", "luid:000000000000F2A1", or "NVIDIA GeForce RTX 5090#0" with
-        /// "@luid:000000000000F2A1" behind it or not. The text stays with it.
+        /// "=6.5" behind it or not, the GiB that may be taken of it, and
+        /// "@luid:000000000000F2A1" or not. The text stays with it.
         pub fn read(text: []const u8) ?Which {
             if (std.mem.findScalar(u8, text, '#')) |mark| {
                 const end = std.mem.findScalarPos(u8, text, mark, '@') orelse text.len;
                 const by: ?Which = if (end < text.len) (read(text[end + 1 ..]) orelse return null) else null;
                 if (mark == 0 or by != null and by.? != .luid) return null;
-                return .{ .named = .{ .name = text[0..mark], .nth = std.fmt.parseInt(u32, text[mark + 1 .. end], 10) catch return null, .luid = if (by) |x| x.luid else null } };
+                const equals = std.mem.findScalarPos(u8, text[0..end], mark, '=') orelse end;
+                const gib = if (equals < end) std.fmt.parseFloat(f64, text[equals + 1 .. end]) catch return null else 0;
+                if (!(gib >= 0 and gib <= 1024)) return null;
+                return .{ .named = .{ .name = text[0..mark], .nth = std.fmt.parseInt(u32, text[mark + 1 .. equals], 10) catch return null, .luid = if (by) |x| x.luid else null, .budget = @intFromFloat(gib * (1 << 30)) } };
             }
             const luid = "luid:";
             if (std.mem.startsWith(u8, text, luid)) return .{ .luid = std.fmt.parseInt(u64, text[luid.len..], 16) catch return null };
             return .{ .index = std.fmt.parseInt(u32, text, 10) catch return null };
         }
     };
+    pub fn may(c: *Card, which: Which) void {
+        c.budget = if (which == .named) which.named.budget else 0;
+    }
     /// How many cards there are; 0 without a driver.
     pub fn number() usize {
         const S = struct {
@@ -337,6 +346,7 @@ pub const Card = struct {
         _ = d.cuDevicePrimaryCtxSetFlags_v2(c.device, blocking_sync);
         try c.check("cuDevicePrimaryCtxRetain", d.cuDevicePrimaryCtxRetain(&c.context, c.device));
         errdefer c.close();
+        c.may(which);
         try c.use();
     }
     /// From here on what this thread does is for this card.
