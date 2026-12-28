@@ -109,6 +109,7 @@ pub const reader_exclusion = @import("sql/exclusive.sig");
 const locks_module = @import("sql/locks.sig");
 const activity = @import("sql/activity.sig");
 const column_statistics = @import("sql/column_statistics.sig");
+const column_origins = @import("sql/column_origins.sig");
 const explain_plan_module = @import("sql/explain_plan.sig");
 const planner_module = @import("sql/planner.sig");
 const network = @import("sql/network.sig");
@@ -590,6 +591,9 @@ pub fn Database(comptime config: Config) type {
             affected_rows: usize = 0,
             mysql_insert_id: u64 = 0,
             mysql_generated_id: u64 = 0,
+            /// Rows an UPDATE in the MySQL dialect matched and left as they
+            /// were: its affected rows are the changed ones.
+            mysql_unchanged_rows: u32 = 0,
             command: CommandTag = .none,
             /// CREATE AS ran its source query, even if it produced zero rows.
             create_query_data: bool = false,
@@ -851,6 +855,7 @@ pub fn Database(comptime config: Config) type {
                 self.affected_rows = affected;
                 self.mysql_insert_id = 0;
                 self.mysql_generated_id = 0;
+                self.mysql_unchanged_rows = 0;
                 self.command = .none;
                 self.create_query_data = false;
                 self.rule_rows = false;
@@ -1013,6 +1018,7 @@ pub fn Database(comptime config: Config) type {
                 self.affected_rows = source.affected_rows;
                 self.mysql_insert_id = source.mysql_insert_id;
                 self.mysql_generated_id = source.mysql_generated_id;
+                self.mysql_unchanged_rows = source.mysql_unchanged_rows;
                 self.command = source.command;
                 self.create_query_data = source.create_query_data;
                 self.rule_rows = source.rule_rows;
@@ -1586,6 +1592,8 @@ pub fn Database(comptime config: Config) type {
             command: CommandTag = .none,
             mysql_insert_id: u64 = 0,
             mysql_generated_id: u64 = 0,
+            /// Result.mysql_unchanged_rows, counted by updateOneWith.
+            mysql_unchanged_rows: u32 = 0,
             create_query_data: bool = false,
             returning: Returned = .{},
             noop: bool = false,
@@ -1600,6 +1608,7 @@ pub fn Database(comptime config: Config) type {
                 self.command = .none;
                 self.mysql_insert_id = 0;
                 self.mysql_generated_id = 0;
+                self.mysql_unchanged_rows = 0;
                 self.create_query_data = false;
                 self.returning.count = 0;
                 self.returning.rows = 0;
@@ -6061,6 +6070,7 @@ pub fn Database(comptime config: Config) type {
             result.clear(self.outcome.affected);
             result.mysql_insert_id = self.outcome.mysql_insert_id;
             result.mysql_generated_id = self.outcome.mysql_generated_id;
+            result.mysql_unchanged_rows = self.outcome.mysql_unchanged_rows;
             result.command = self.outcome.command;
             result.create_query_data = self.outcome.create_query_data;
             result.rule_rows = self.outcome.rule_rows;
@@ -7989,7 +7999,8 @@ pub fn Database(comptime config: Config) type {
                 else => false,
             };
             self.outcome = .{ .affected = affected, .command = B.command(bound), .create_query_data = create_query_data,
-                .noop = bound.* == .noop or bound.* == .legacy_attribute_options };
+                .noop = bound.* == .noop or bound.* == .legacy_attribute_options,
+                .mysql_unchanged_rows = self.outcome.mysql_unchanged_rows };
             switch (bound.*) {
                 .insert => |*insert| self.countTuples(insert.table, affected, 0, 0),
                 .update => |*update| self.countTuples(update.table, 0, affected, 0),
@@ -49755,6 +49766,9 @@ pub fn Database(comptime config: Config) type {
             if ((try self.uniqueTaken(slot, update.table, &cells, row, old_cells, snap)) != null) return self.uniqueViolation(update.table, self.unique_hit, &cells);
             try self.exclusionTaken(slot, update.table, &cells, row, old_cells, snap);
             try self.checkReferences(slot, update.table, &cells, old_cells, snap);
+            if (self.dialect == .mysql and self.nested_depth == 0) {
+                if (sameCells(old_cells[0..table.column_count], cells[0..table.column_count])) self.outcome.mysql_unchanged_rows +|= 1;
+            }
             // A foreign key of the table to itself with an action: the
             // RI trigger runs after the row is updated (an AFTER trigger),
             // so its action finds the new version (bug #6268).
@@ -61215,6 +61229,12 @@ pub fn Database(comptime config: Config) type {
             return V.compare(a, b) == 0;
         }
 
+        /// Whether an UPDATE left the row as it was (MySQL's changed rows).
+        fn sameCells(old: []const V.Cell, new: []const V.Cell) bool {
+            for (old, new) |*a, *b| if (!sameCell(a, b)) return false;
+            return true;
+        }
+
         /// UPDATE OF columns: one of them is a SET target (or, without the
         /// statement's SET list, changed its value).
         /// The trigger's columns are numbered as its own table; `assigned`
@@ -70106,6 +70126,36 @@ pub fn Database(comptime config: Config) type {
             }
             // Enum columns report their enum types (domains lane).
             try self.enumResult(result);
+        }
+
+        /// Calls `each(context, column, origin)` with the table column that
+        /// every output column of the SELECT `source` is, or null
+        /// (column_origins.sig). Parses and binds as describeIn does; any
+        /// other statement calls nothing. Only the MySQL codec asks.
+        pub fn columnOrigins(self: *Self, slot: ?u16, source: []const u8, context: anytype, comptime each: anytype) Error!void {
+            if (R.classify(source) != null) return;
+            self.installRole();
+            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_keys = &enumKeysHook, .enum_oid = &enumOidHook, .base_input = &baseInputHook };
+            self.session.domains = &self.domain_hook;
+            var top: P.Parsed = undefined;
+            try P.parseTopInto(source, self.workspace.pool(), .{ .dialect = self.dialect, .literal_limit = self.literalLimit() }, &top);
+            if (top.explain != null or (top.command != .select and top.command != .query)) return;
+            var snap: Snapshot = .{ .csn = self.csn };
+            if (slot) |owner| if (self.active(owner)) {
+                snap = .{ .csn = self.csn, .slot = owner, .epoch = self.txs[owner].epoch, .cid = self.txs[owner].cid +% 1 };
+            };
+            var statement: A.Statement = undefined;
+            copyStatement(&statement, &top.command);
+            const expanded = try expandRelations(self, &self.workspace, source, snap, &statement, CO.bootstrap_role, &self.session);
+            var binding = self.bindContext(expanded, .standard, snap);
+            binding.stored_source_start = source.len;
+            binding.describe_only = true;
+            if (statement == .select) binding.user_type_catalog = &self.catalog_objects;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
+            var bound: B.Bound = undefined;
+            try B.bindInto(&binding, &statement, &bound);
+            column_origins.Origins(config).report(&self.tables, self.workspace.plans.items[0..self.workspace.plans.len], self.workspace.pool(), &statement, expanded, &bound, context, each);
         }
 
         // ---- replay and introspection -----------------------------------
