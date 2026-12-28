@@ -813,6 +813,10 @@ pub fn Store(comptime Raw: type) type {
     const ExecutionError = if (@hasDecl(Raw, "SqlError")) Raw.SqlError else anyerror;
     const has_engine_session = @hasDecl(Raw, "SessionState");
     const has_chain_modes = @hasDecl(Raw, "ChainModes");
+    // The MySQL dialect layer (Config.mysql_dialect).
+    const has_mysql = @hasDecl(Raw, "mysql_dialect_enabled") and Raw.mysql_dialect_enabled;
+    const MysqlLayer = if (has_mysql) Raw.MysqlLayer else void;
+    const MysqlHook = if (has_mysql) @FieldType(Raw, "host_functions") else void;
     const EngineSession = if (has_engine_session) Raw.SessionState else struct {};
     // Lazy transaction blocks (round 3): BEGIN's modes, the isolation level
     // type and one bit per table the block has read.
@@ -864,6 +868,18 @@ pub fn Store(comptime Raw: type) type {
             lookup: *const fn (?*anyopaque, []const u8, *Zone, *[64]u8) anyerror!usize,
         };
 
+        pub const MysqlWorkspace = if (has_mysql) MysqlLayer.Workspace else void;
+        pub const MysqlSessionSlot = if (has_mysql) MysqlLayer.SessionSlot else void;
+
+        /// Turns the MySQL dialect layer on for this store's MySQL
+        /// connections. `workspace` (its init ran) is one statement's
+        /// memory: stores may share it under one writer gate, and it lives
+        /// as long as they do.
+        pub fn bindMysqlWorkspace(self: *Self, workspace: *MysqlWorkspace) void {
+            if (comptime !has_mysql) return;
+            self.mysql_workspace = workspace;
+        }
+
         /// In-place default initialisation (B12 wave 7): the engine's
         /// sql.mem_init, for this store, its connections and the protocol
         /// sessions over them.
@@ -883,6 +899,9 @@ pub fn Store(comptime Raw: type) type {
         }
 
         database: Raw = .{},
+        /// Memory of the MySQL dialect layer (bindMysqlWorkspace); without
+        /// it MySQL connections read the engine's own small subset.
+        mysql_workspace: if (has_mysql) ?*MysqlWorkspace else void = if (has_mysql) null else {},
         /// Optional typed cache bound to this database after recovery. Install
         /// before dispatching readers and keep it alive until they have joined.
         read_result_cache: if (has_read_cache) ?*Raw.ReadResultCache else ?*void = null,
@@ -1636,6 +1655,11 @@ pub fn Store(comptime Raw: type) type {
             database_name: [64]u8 = @splat(0),
             mysql_keep_zero: bool = false,
             mysql_last_insert_id: u64 = 0,
+            /// The MySQL session (SQL_MODE, user variables, warnings ...).
+            mysql: if (has_mysql) ?*MysqlLayer.Session else void = if (has_mysql) null else {},
+            /// The statement at hand is PostgreSQL text the MySQL layer made.
+            mysql_running: bool = false,
+            mysql_hook: MysqlHook = if (has_mysql) null else {},
             database_len: u8 = 0,
             /// Lower-cased names the startup packet set, each ended by a
             /// zero byte: role settings never override them (PGC_S_CLIENT
@@ -2179,7 +2203,7 @@ pub fn Store(comptime Raw: type) type {
                 if (comptime has_sequences) raw.sequence_session = &self.sequences;
                 raw.dialect = switch (self.dialect) {
                     .postgres => .postgres,
-                    .mysql => .mysql,
+                    .mysql => if (self.mysql_running) .postgres else .mysql,
                     .tds => .tds,
                 };
                 // The value limit Database.bindValueMemory set (value-heap
@@ -2202,6 +2226,10 @@ pub fn Store(comptime Raw: type) type {
                     .mysql_last_insert_id = self.mysql_last_insert_id,
                 };
                 if (comptime keeps_value_limit) raw.session.max_value_bytes = max_value_bytes;
+                if (comptime has_mysql) if (self.mysql_running) {
+                    raw.session.mysql = true;
+                    raw.session.host_functions = self.mysql_hook;
+                };
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "postgres_version_num")) raw.session.postgres_version_num = self.postgres_version.number();
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "extra_float_digits")) raw.session.extra_float_digits = self.settings.extra_float_digits;
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "interval_style")) raw.session.interval_style = @enumFromInt(@intFromEnum(self.settings.interval_style));
@@ -2564,6 +2592,7 @@ pub fn Store(comptime Raw: type) type {
             pub fn failTransaction(self: *Connection) void {
                 if (self.resultStreamActive()) self.abortResultStream();
                 if (self.id == 0 or !self.in_transaction or self.failed or self.statement_rollback) return;
+                if (comptime has_mysql) if (self.mysqlTranslated()) return;
                 // A detached read cannot touch the shared engine (PERF-05):
                 // its block's failed scope is applied on the serialized lane
                 // before the next request uses the block.
@@ -2846,6 +2875,7 @@ pub fn Store(comptime Raw: type) type {
                 self.simple_query_batch = null;
                 self.pending = .{};
                 if (comptime has_engine_session) self.db().endSession();
+                if (comptime has_mysql) self.mysqlDetach();
             }
 
             /// The session owner uses this before draining a fatal timeout.
@@ -3287,6 +3317,7 @@ pub fn Store(comptime Raw: type) type {
             /// Parse and bind without executing (PostgreSQL Describe).
             pub fn describe(self: *Connection, source: []const u8, result: *Result) !void {
                 if (self.id == 0) return error.InvalidConnection;
+                if (comptime has_mysql) if (self.mysqlLayer()) |workspace| return MysqlLayer.describe(workspace, self, source, result);
                 if(comptime @hasDecl(Raw,"ReadContext")) if(self.read_context) |context| {
                     if(self.failed or !self.detachedTransactionState() or self.pending.active) return error.InvalidParameterValue;
                     if(context.preparation_error) |err| switch(err) {
@@ -3569,6 +3600,8 @@ pub fn Store(comptime Raw: type) type {
                 self.pending = .{};
                 self.cancel_requested = false;
                 const slot = self.tx orelse return;
+                // A MySQL statement fails alone: the transaction goes on.
+                if (comptime has_mysql) if (!implicit and self.mysqlTranslated()) return self.db().abortStatement(slot);
                 if (implicit) {
                     self.db().abort(slot);
                     self.tx = null;
@@ -3767,6 +3800,7 @@ pub fn Store(comptime Raw: type) type {
             /// exact statement text executeStreaming ran (a statement-bound
             /// scan binds it again for each batch).
             pub fn nextResultBatchFor(self: *Connection, source: []const u8, result: *Result, maximum: usize) !bool {
+                if (comptime has_mysql) if (self.mysqlLayer()) |workspace| return MysqlLayer.nextBatch(workspace, self, source, result, maximum);
                 return self.nextResultBatchIn(source, result, maximum);
             }
 
@@ -4221,6 +4255,113 @@ pub fn Store(comptime Raw: type) type {
                 return self.executeMode(source, result, false);
             }
 
+            // ---- the MySQL dialect layer (sql/mysql_dialect.sig) ------------
+
+            /// @@variables are the layer's (the protocol answers its own).
+            pub const mysql_system_variables = has_mysql;
+
+            /// The layer's memory when this connection's next statement is
+            /// MySQL text for it; null while the layer runs its own.
+            fn mysqlLayer(self: *const Connection) ?*MysqlWorkspace {
+                if (comptime !has_mysql) return null;
+                if (self.dialect != .mysql or self.mysql_running or self.read_context != null) return null;
+                return self.store.mysql_workspace;
+            }
+
+            fn mysqlTranslated(self: *const Connection) bool {
+                return self.dialect == .mysql and self.store.mysql_workspace != null;
+            }
+
+            /// Takes a session for this connection (kept until disconnect).
+            pub fn mysqlAttach(self: *Connection) error{SessionCapacity}!void {
+                if (comptime !has_mysql) return;
+                if (self.mysql != null) return;
+                const workspace = self.store.mysql_workspace orelse return error.SessionCapacity;
+                for (workspace.sessions) |*slot| {
+                    if (slot.taken.cmpxchgStrong(false, true, .acq_rel, .monotonic) != null) continue;
+                    slot.session = .{};
+                    self.mysql = &slot.session;
+                    return;
+                }
+                return error.SessionCapacity;
+            }
+
+            fn mysqlDetach(self: *Connection) void {
+                const session = self.mysql orelse return;
+                self.mysql = null;
+                const slot: *MysqlSessionSlot = @alignCast(@fieldParentPtr("session", session));
+                slot.taken.store(false, .release);
+            }
+
+            /// Runs PostgreSQL text the layer made, as one statement of this
+            /// connection. `stream`: its rows may be read in batches.
+            pub fn mysqlEngine(self: *Connection, source: []const u8, result: *Result, stream: bool) anyerror!void {
+                if (comptime !has_mysql) return error.UnsupportedStatement;
+                const requested = self.result_scan_requested;
+                self.result_scan_requested = stream;
+                const previous = self.mysqlEnter();
+                defer {
+                    self.mysqlLeave(previous);
+                    self.result_scan_requested = requested;
+                }
+                try self.executeMode(source, result, false);
+            }
+
+            pub fn mysqlDescribe(self: *Connection, source: []const u8, result: *Result) anyerror!void {
+                if (comptime !has_mysql) return error.UnsupportedStatement;
+                const previous = self.mysqlEnter();
+                defer self.mysqlLeave(previous);
+                try self.describe(source, result);
+            }
+
+            pub fn mysqlBatch(self: *Connection, source: []const u8, result: *Result, maximum: usize) anyerror!bool {
+                if (comptime !has_mysql) return error.UnsupportedStatement;
+                const previous = self.mysqlEnter();
+                defer self.mysqlLeave(previous);
+                return self.nextResultBatchIn(source, result, maximum);
+            }
+
+            fn mysqlEnter(self: *Connection) MysqlHook {
+                const raw = &self.store.database;
+                const previous = raw.host_functions;
+                self.mysql_hook = &self.store.mysql_workspace.?.hook;
+                raw.setHostFunctions(self.mysql_hook);
+                self.mysql_running = true;
+                return previous;
+            }
+
+            fn mysqlLeave(self: *Connection, previous: MysqlHook) void {
+                self.mysql_running = false;
+                self.mysql_hook = null;
+                self.store.database.setHostFunctions(previous);
+            }
+
+            /// The engine's text of a one-statement MySQL query, for what
+            /// reads a statement without running it (null: not one).
+            pub fn mysqlText(self: *Connection, source: []const u8) ?[]const u8 {
+                if (comptime !has_mysql) return null;
+                return MysqlLayer.queryText(self.mysqlLayer() orelse return null, self, source);
+            }
+
+            pub fn mysqlNoBackslashEscapes(self: *const Connection) bool {
+                if (comptime !has_mysql) return false;
+                return if (self.mysql) |session| session.mode.no_backslash_escapes else false;
+            }
+
+            pub fn mysqlWarningCount(self: *const Connection) u16 {
+                if (comptime !has_mysql) return 0;
+                return if (self.mysql) |session| session.warning_len else 0;
+            }
+
+            pub fn mysqlUseDatabase(self: *Connection, name: []const u8) anyerror!void {
+                if (comptime !has_mysql) return error.UndefinedSchema;
+                return MysqlLayer.useDatabase(self, name);
+            }
+
+            pub fn mysqlResetSession(self: *Connection) void {
+                if (comptime has_mysql) MysqlLayer.resetSession(self);
+            }
+
             /// The reactor owns the database read gate and a private context.
             /// A cache miss leaves the request to the ordinary portal path.
             pub fn executeCachedDetachedPrimaryKey(self: *Connection, source: []const u8, oid: u32, key: ?i64, result: *Result) !bool {
@@ -4307,6 +4448,9 @@ pub fn Store(comptime Raw: type) type {
                     }
                 }
                 if (source.len == 0) return error.Syntax;
+                // (a stream request belongs to the statement, not to the
+                // steps the layer runs around it)
+                if (comptime has_mysql) if (self.mysqlLayer()) |workspace| return MysqlLayer.execute(workspace, self, source, result, self.result_scan_requested);
                 // A program limit, not a syntax error (54000; B12 wave 7, LIM-35).
                 if (source.len > max_statement_bytes) return self.described(error.ProgramLimitExceeded, "statement is too long: {d} bytes, maximum is {d}", .{ source.len, max_statement_bytes });
                 if(comptime @hasDecl(Raw,"ReadContext")) if(self.read_context) |context| {

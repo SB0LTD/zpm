@@ -134,6 +134,7 @@ const sort_module = @import("sql/sort.sig");
 const sequence_module = @import("sql/sequence.sig");
 const deparse_module = @import("sql/deparse.sig");
 const range_eval_module = @import("sql/range_eval.sig");
+const mysql_dialect_module = @import("sql/mysql_dialect.sig");
 const ruleutils_module = @import("sql/ruleutils.sig");
 const ruleutils_types = @import("sql/ruleutils_types.sig");
 const index_catalog = @import("sql/index_catalog.sig");
@@ -407,6 +408,9 @@ pub fn Database(comptime config: Config) type {
             return &S.path_stats;
         }
         pub const integer_type: DataType = B.integer_type;
+        /// The MySQL dialect layer (Config.mysql_dialect; the Store runs it).
+        pub const mysql_dialect_enabled = config.mysql_dialect;
+        pub const MysqlLayer = if (config.mysql_dialect) mysql_dialect_module.Layer(Self) else void;
         pub const Name = V.Name;
         pub const DatabaseCommand = P.DatabaseCommand;
         pub const parseDatabaseCommand = P.parseDatabaseCommand;
@@ -827,6 +831,17 @@ pub fn Database(comptime config: Config) type {
                     }
                     const mysql_date = mode == .mysql and (self.column_types[column] == .date or
                         (self.column_types[column] == .bpchar and self.column_typmods[column] == ast.mysql_date_text_typmod));
+                    // MySQL's zero date is stored as -infinity.
+                    if (mode == .mysql) for (0..self.row_count) |index| {
+                        const cell = &self.rowMut(index)[column];
+                        if (cell.* != .text or !types.same(cell.text.slice(), "-infinity")) continue;
+                        const kind = self.column_types[column];
+                        const zero: []const u8 = if (kind == .date) "0000-00-00" else if (kind == .timestamp or kind == .timestamptz) "0000-00-00 00:00:00" else continue;
+                        var text: Text = .{};
+                        text.len = @intCast(zero.len);
+                        @memcpy(text.bytes[0..zero.len], zero);
+                        cell.* = .{ .text = text };
+                    };
                     if (!mysql_date) {
                         self.column_types[column] = .text;
                         self.column_typmods[column] = -1;
@@ -44852,7 +44867,7 @@ pub fn Database(comptime config: Config) type {
             // OR FAIL: the statement stops there, the rows before it kept
             // (the embedder reads the failure with takeOrFail).
             const affected = if (insert.or_action == .fail and self.or_fail_error != null) 0 else self.insertOne(slot, ctx, insert, values, derived, snap) catch |err| blk: {
-                if (!ignorable(err)) return err;
+                if (!self.ignorable(err)) return err;
                 switch (insert.or_action) {
                     .ignore => self.messages.reset(),
                     .fail => self.or_fail_error = err,
@@ -44869,6 +44884,17 @@ pub fn Database(comptime config: Config) type {
         fn mysqlAutoColumn(table: *const S.Table) ?usize {
             const index = table.primary_column orelse return null;
             return if (table.columns[index].default_kind == .mysql_auto_increment) index else null;
+        }
+
+        /// The column a translated MySQL INSERT generates: AUTO_INCREMENT is
+        /// a plain identity column there (Session.mysql).
+        fn autoColumn(self: *const Self, table: *const S.Table) ?usize {
+            if (mysqlAutoColumn(table)) |column| return column;
+            if (!self.session.mysql) return null;
+            for (table.columns[0..table.column_count], 0..) |*column, index| {
+                if (column.default_kind == .identity_by_default) return index;
+            }
+            return null;
         }
 
         fn mysqlSetCounter(self: *Self, slot: u16, sequence_index: usize, value: i64) Error!void {
@@ -45169,8 +45195,10 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// The constraint failures SQLite's IGNORE skips a row for.
-        fn ignorable(err: Error) bool {
-            return err == error.NotNullViolation or err == error.CheckViolation or err == error.PrimaryKeyViolation;
+        /// (MySQL's INSERT IGNORE skips it for a foreign key too.)
+        fn ignorable(self: *const Self, err: Error) bool {
+            return err == error.NotNullViolation or err == error.CheckViolation or err == error.PrimaryKeyViolation or
+                (self.session.mysql and err == error.ForeignKeyViolation);
         }
 
         /// SQLite's REPLACE (lang_conflict.html): every existing row the new
@@ -45178,8 +45206,9 @@ pub fn Database(comptime config: Config) type {
         /// on its PRIMARY KEY, a UNIQUE constraint or a unique index is
         /// deleted first, whichever key it shares. No delete trigger runs
         /// (SQLite fires them only under recursive_triggers, off here) and
-        /// the deletions do not count as changes.
-        fn replaceSqliteConflicts(self: *Self, slot: u16, table_index: usize, cells: *const E.Row, own: u32, old: ?*const E.Row, snap: Snapshot) Error!void {
+        /// the deletions do not count as changes (MySQL's REPLACE counts
+        /// them: their number is returned).
+        fn replaceSqliteConflicts(self: *Self, slot: u16, table_index: usize, cells: *const E.Row, own: u32, old: ?*const E.Row, snap: Snapshot) Error!usize {
             const table = &self.tables[table_index];
             // (each pass deletes one conflicting row; a row can conflict
             // with as many rows as the table has keys)
@@ -45196,7 +45225,7 @@ pub fn Database(comptime config: Config) type {
                     },
                 };
                 if (conflict == null) conflict = try self.uniqueTaken(slot, table_index, cells, own, old, snap);
-                const version = conflict orelse return;
+                const version = conflict orelse return passes;
                 var waits: L.Set = .{};
                 const latest = switch (try self.target(slot, table_index, version, snap, .write, &waits)) {
                     .ready => |newest| newest,
@@ -45316,7 +45345,7 @@ pub fn Database(comptime config: Config) type {
             // NOT NULL, generated columns and CHECKs (B11 wave 3).
             const hooked = self.insertHooks(insert.table, snap);
             const target_table = &self.tables[insert.table];
-            const auto = mysqlAutoColumn(target_table);
+            const auto = self.autoColumn(target_table);
             // Row security checks the new row before NOT NULL and CHECK
             // constraints (ddl-dml, wave 4).
             const secured_row = self.securedTarget(insert.table);
@@ -45374,7 +45403,7 @@ pub fn Database(comptime config: Config) type {
                 cells = leaf_cells;
             }
             const table = &self.tables[table_index];
-            const replaced = insert.replace and try self.replaceMysqlConflict(slot, table_index, &cells, snap);
+            var replaced: usize = @intFromBool(insert.replace and try self.replaceMysqlConflict(slot, table_index, &cells, snap));
             // ON CONFLICT: the arbiter is checked first (PostgreSQL's
             // speculative pre-check); other unique indexes still raise 23505.
             const conflict = &insert.conflict;
@@ -45385,7 +45414,11 @@ pub fn Database(comptime config: Config) type {
                     .nothing, .none => return 0,
                     .update => {
                         if (self.workspace.plans.dml_len != 0 and self.conflictEntryWrote(insert, table_index, version, snap)) return 0;
-                        if (table_index == insert.table) return self.conflictUpdate(slot, ctx, table_index, &conflict.update, version, &cells, snap);
+                        if (table_index == insert.table) {
+                            const updated = try self.conflictUpdate(slot, ctx, table_index, &conflict.update, version, &cells, snap);
+                            // MySQL counts a row ON DUPLICATE KEY UPDATE changed twice.
+                            return if (self.session.mysql) updated * 2 else updated;
+                        }
                         return self.routedConflictUpdate(slot, ctx, table_index, &conflict.update, version, &cells, snap);
                     },
                 };
@@ -45394,7 +45427,10 @@ pub fn Database(comptime config: Config) type {
             // target was handled above): REPLACE deletes the rows in the
             // way, IGNORE skips this one.
             switch (insert.or_action) {
-                .replace => try self.replaceSqliteConflicts(slot, table_index, &cells, 0xffffffff, null, snap),
+                .replace => {
+                    const deleted = try self.replaceSqliteConflicts(slot, table_index, &cells, 0xffffffff, null, snap);
+                    if (self.session.mysql) replaced += deleted;
+                },
                 .ignore => if (try self.arbiterTaken(slot, table_index, .any, &cells, snap)) |_| return 0,
                 else => {},
             }
@@ -45422,7 +45458,7 @@ pub fn Database(comptime config: Config) type {
                     tx.mysql_explicit_insert_id = @bitCast(allocated.value);
                 }
             }
-            return 1 + @as(usize, @intFromBool(replaced));
+            return 1 + replaced;
         }
 
         // ---- constraint messages (B11 wave 6, messages lane) ---------------
@@ -50062,7 +50098,7 @@ pub fn Database(comptime config: Config) type {
             // statement stops at it, the rows changed before it kept.
             if (update.or_action == .fail and self.or_fail_error != null) return 0;
             const changed = self.updateOne(slot, ctx, update, row, goal, old_cells, snap) catch |err| blk: {
-                if (!ignorable(err)) return err;
+                if (!self.ignorable(err)) return err;
                 switch (update.or_action) {
                     .ignore => self.messages.reset(),
                     .fail => self.or_fail_error = err,
@@ -50146,7 +50182,7 @@ pub fn Database(comptime config: Config) type {
             // SQLite's UPDATE OR REPLACE / OR IGNORE: the other rows holding
             // a key the new row takes are deleted first, or this row is left.
             switch (update.or_action) {
-                .replace => try self.replaceSqliteConflicts(slot, update.table, &cells, row, old_cells, snap),
+                .replace => _ = try self.replaceSqliteConflicts(slot, update.table, &cells, row, old_cells, snap),
                 .ignore => {
                     if (table.primary_column) |column| if (update.values[column] != ast.none) switch (S.primaryKeyCheck(table, &cells[column], row, snap)) {
                         .free => {},
