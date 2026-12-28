@@ -1521,6 +1521,9 @@ pub fn Store(comptime Raw: type) type {
                 implicit: bool = false,
             };
 
+            /// The T-SQL front end (core/sql/tsql.sig), for a TDS session.
+            pub const tsql = if (@hasDecl(Raw, "tsql")) Raw.tsql else void;
+
             pub const mem_init = Self.mem_init;
 
             /// `self.* = .{ .store = store, .id = id }` without embedding the
@@ -1533,6 +1536,10 @@ pub fn Store(comptime Raw: type) type {
             store: *Self,
             id: u64,
             dialect: Dialect = .postgres,
+            /// A failed statement undoes itself only and leaves its
+            /// transaction usable (SQL Server with XACT_ABORT OFF); set by
+            /// tsql_runner.sig around each statement it runs.
+            statement_rollback: bool = false,
             postgres_version: PostgresVersion = .pg18,
             failed: bool = false,
             autocommit: bool = true,
@@ -2514,7 +2521,7 @@ pub fn Store(comptime Raw: type) type {
             /// A codec-level error inside a block fails it like a statement error.
             pub fn failTransaction(self: *Connection) void {
                 if (self.resultStreamActive()) self.abortResultStream();
-                if (self.id == 0 or !self.in_transaction or self.failed) return;
+                if (self.id == 0 or !self.in_transaction or self.failed or self.statement_rollback) return;
                 // A detached read cannot touch the shared engine (PERF-05):
                 // its block's failed scope is applied on the serialized lane
                 // before the next request uses the block.
@@ -3506,6 +3513,11 @@ pub fn Store(comptime Raw: type) type {
                     self.db().abort(slot);
                     self.tx = null;
                     self.transaction_deadline_ns = null;
+                } else if (comptime @hasDecl(Raw, "abortStatement")) {
+                    if (self.statement_rollback) return self.db().abortStatement(slot);
+                    self.db().failScope(slot);
+                    self.failed = true;
+                    self.revertSettings();
                 } else {
                     self.db().failScope(slot);
                     self.failed = true;

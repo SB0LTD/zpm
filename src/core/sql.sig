@@ -113,6 +113,7 @@ const explain_plan_module = @import("sql/explain_plan.sig");
 const planner_module = @import("sql/planner.sig");
 const network = @import("sql/network.sig");
 const catalog_module = @import("sql/catalog.sig");
+const tsql_module = @import("sql/tsql.sig");
 const information_schema = @import("sql/information_schema.sig");
 const information_schema_rows = @import("sql/information_schema_rows.sig");
 const system_views = @import("sql/system_views.sig");
@@ -4912,6 +4913,72 @@ pub fn Database(comptime config: Config) type {
         pub fn setTsql(self: *Self, mode: value_module.Tsql) void {
             self.tsql_mode = mode;
             self.session.tsql = mode;
+        }
+
+        /// The T-SQL front end over this engine (sql/tsql.sig).
+        pub const tsql = tsql_module;
+
+        /// A column as the T-SQL translator needs it.
+        pub const TsqlColumn = struct {
+            name: []const u8,
+            identity: bool = false,
+            /// Computed, or a rowversion: never assigned.
+            computed: bool = false,
+            not_null: bool = false,
+            character: bool = false,
+        };
+
+        fn tsqlSnapshot(self: *const Self, slot: ?u16) Snapshot {
+            const index = slot orelse return .{ .csn = self.csn };
+            const tx = &self.txs[index];
+            return .{ .csn = self.csn, .slot = index, .epoch = tx.epoch, .cid = tx.cid };
+        }
+
+        /// The table `name` names for a T-SQL statement of transaction
+        /// `slot`: as written, else in any letter case. A `#name` is the
+        /// session's temporary table. Null: no such table.
+        pub fn tsqlTable(self: *const Self, slot: ?u16, schema: ?[]const u8, name: []const u8) ?usize {
+            const snap = self.tsqlSnapshot(slot);
+            const namespace = if (name.len != 0 and name[0] == '#') self.ownTempNamespace() else self.tsqlNamespace(schema, snap) orelse return null;
+            if (namespace == 0) return null;
+            if (self.catalog.findIn(namespace, name, snap)) |found| if (tsqlTableKind(found.kind)) return found.slot;
+            for (&self.tables, 0..) |*table, index| {
+                if (!types.keyword(table.name.slice(), name)) continue;
+                const found = self.catalog.findIn(namespace, table.name.slice(), snap) orelse continue;
+                if (found.slot == index and tsqlTableKind(found.kind)) return index;
+            }
+            return null;
+        }
+
+        fn tsqlTableKind(kind: u8) bool {
+            return kind == 'r' or kind == 'v' or kind == 'm' or kind == 'p' or kind == 'f';
+        }
+
+        fn tsqlNamespace(self: *const Self, schema: ?[]const u8, snap: Snapshot) ?u32 {
+            const wanted = schema orelse return catalog_module.public_namespace;
+            if (types.keyword(wanted, "dbo")) return catalog_module.public_namespace;
+            return namespaceFor(&self.catalog, wanted, snap);
+        }
+
+        pub fn tsqlTableName(self: *const Self, table: usize) []const u8 {
+            return self.tables[table].name.slice();
+        }
+
+        pub fn tsqlColumn(self: *const Self, slot: ?u16, table: usize, index: usize) ?TsqlColumn {
+            const entry = &self.tables[table];
+            if (index >= entry.column_count) return null;
+            const column = &entry.columns[index];
+            var computed = column.default_kind == .generated;
+            if (column.domain != 0) if (self.catalog_objects.byOid(.domain, column.domain, self.tsqlSnapshot(slot))) |at| {
+                if (types.same(self.catalog_objects.items[at].name.slice(), "rowversion")) computed = true;
+            };
+            return .{
+                .name = column.name.slice(),
+                .identity = column.default_kind == .identity_always or column.default_kind == .identity_by_default,
+                .computed = computed,
+                .not_null = column.not_null,
+                .character = value_module.characterType(types.typeOfData(column.data_type)),
+            };
         }
 
         /// SQLite's meaning where it differs (libsqlite3 embedders).
