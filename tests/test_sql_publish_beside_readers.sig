@@ -9,6 +9,8 @@
 //!   joins it, or DDL) wait: until it leaves, no byte of that table's scan
 //!   projection (values, non-NULL bits, zone hulls, presence) or summary
 //!   moves, whichever way neighbouring slots share words;
+//! - those commits free the versions they replace: a table does not fill up
+//!   under updates beside a long read of another;
 //! - what waited is whole afterwards: rows, index entries, sums;
 //! - staged commits publish past one that waits for a long read, none before
 //!   its record is durable, and none of them after a failed flush;
@@ -356,6 +358,23 @@ fn passing() !void {
     try beside(over_big, "big", true, &.{ "BEGIN", "UPDATE small SET v = -1, k = -1", "DELETE FROM small WHERE id < 20", "ROLLBACK" }, .passes);
     try check(try number("SELECT CAST(SUM(v) AS INT) FROM small") == sum and db.indexTreesValid("small").?);
     try check(try number("SELECT COUNT(*) FROM small WHERE k = -1") == 0 and try number("SELECT COUNT(*) FROM small") == small_rows + 1);
+
+    phase = "versions freed beside a long read";
+    // 30 commits of 50 rows: each publication frees the versions it
+    // replaced, though a reader of another table is in all the while.
+    const table = try tableOf(db, "small");
+    const updates: [30][]const u8 = @splat("UPDATE small SET v = v + 1 WHERE id < 50 OR id = 100");
+    const used = table.version_used;
+    const slots = table.row_used;
+    try beside(over_big, "big", true, &updates, .passes);
+    try check(table.version_used == used and table.row_used == slots);
+    // A held snapshot keeps the one version of each row it can see, not one
+    // for each commit since.
+    try b.execute("BEGIN ISOLATION LEVEL REPEATABLE READ", &written);
+    try b.execute("SELECT COUNT(*) FROM small", &written);
+    try beside(over_big, "big", true, &updates, .passes);
+    try check(table.version_used == used + 50 and table.row_used == slots);
+    try b.execute("COMMIT", &written);
 }
 
 fn waiting() !void {
