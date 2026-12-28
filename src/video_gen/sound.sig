@@ -52,11 +52,11 @@ pub const Voice = struct {
     voice: File = .{},
 
     pub fn open(self: *Voice, coder: []const u8, voice: []const u8) Error!void {
-        gen.weights.file_name = "the sound coder";
+        gen.weights.file_name = "coder.safetensors";
         try self.coder.open(coder);
         _ = try self.coder.tensor("decoder.conv_in.weight", &.{ 1024, channels, 3, 3 });
         _ = try self.coder.tensor("decoder.conv_out.weight", &.{ 2, 128, 3, 3 });
-        gen.weights.file_name = "the sound's voice";
+        gen.weights.file_name = "voice.safetensors";
         try self.voice.open(voice);
         _ = try self.voice.tensor("backbone.channel_layers.0.0.weight", &.{ 128, mel_high, 7 });
         _ = try self.voice.tensor("head.conv_post.weight_v", &.{ 1, 8, 13 });

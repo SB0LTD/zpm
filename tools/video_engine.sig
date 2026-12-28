@@ -638,7 +638,7 @@ fn loraFailed(job: *Job, err: anyerror, path: []const u8) anyerror {
     return switch (err) {
         error.OutOfMemory => job.refuse(.out_of_memory, "There is not enough free memory on the graphics card for these LoRA files."),
         error.Damaged => about(job, .input_invalid, path, "is damaged"),
-        error.NotForThis => about(job, .input_invalid, path, "holds nothing for this model: it is no LoRA, or one for another model. This one is Wan 2.2 5B, and most LoRAs for Wan are for its 14B models"),
+        error.NotForThis => if (Sort.of(job.run.model) == .older) about(job, .input_invalid, path, "holds nothing for this model: it is no LoRA, or one for another model") else about(job, .input_invalid, path, "holds nothing for this model: it is no LoRA, or one for another model. This one is Wan 2.2 5B, and most LoRAs for Wan are for its 14B models"),
         error.OtherKind => about(job, .input_invalid, path, "is of a kind this engine can not use (LoKr, LoHa, DoRA, one with changes beside the matrices, or a very large one)"),
         else => err,
     };

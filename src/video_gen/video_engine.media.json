@@ -176,7 +176,7 @@
    "id": "universe-1",
    "name": "UniVerse-1, with sound",
    "license": "Apache-2.0",
-   "note": "Makes a clip and its sound together, from a first picture: what is heard, music, and a short sentence that somebody says. 5 seconds, 25 pictures a second, about 480 x 768. An early research model: faces and words are often rough. A clip takes most of an hour on a card with 8 GB; fewer steps, a smaller picture or a shorter clip take less. The first time it makes its file of 28 GB small. Needs 32 GB of main memory.",
+   "note": "Makes a clip and its sound together, from a first picture: what is heard, music, and a short sentence that somebody says. 5 seconds, 25 pictures a second, about 480 x 768. An early research model: faces and words are often rough. A clip takes most of an hour on a card with 8 GB. The first time it makes its file of 28 GB small. Needs 32 GB of main memory.",
    "tip": "Describe the scene and who speaks; what is heard and what is said have fields of their own among the model's settings. Sentences of up to twenty words fit into five seconds.",
    "path": "C:\\Just-Things\\Projects\\Models\\universe-1",
    "memory_mb": 6000,

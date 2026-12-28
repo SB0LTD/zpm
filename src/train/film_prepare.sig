@@ -120,7 +120,7 @@ pub const Prepared = struct {
             var out: picture_prepare.Prepared.Picture = .{ .latents = undefined, .mirrored = undefined, .words = 0, .size = @intCast(size), .row = 0 };
             const parts = [_]u64{ coder.marks[0], to.wide, to.high, how.frames, how.speed, piece };
             out.latents = picture_prepare.keyOf("clip", &parts, &digest);
-            out.mirrored = picture_prepare.keyOf("mirrored clip", &parts, &digest);
+            out.mirrored = picture_prepare.keyOf("mirrored-clip", &parts, &digest);
             const both = [_]*const Key{ &out.latents, &out.mirrored };
             const wanted = both[0..if (b.how.mirror) 2 else 1];
             var there: [2]usize = @splat(0);
