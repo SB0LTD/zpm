@@ -436,7 +436,7 @@ fn unitRange(num: u16, half: bool, out: *[2]u16) usize {
 }
 
 fn bitGet(b: *const [8]u64, u: u16) bool {
-    return b[u >> 6] >> @intCast(u & 63) & 1 != 0;
+    return (b[u >> 6] >> @intCast(u & 63)) & 1 != 0;
 }
 fn bitSet(b: *[8]u64, u: u16) void {
     b[u >> 6] |= @as(u64, 1) << @intCast(u & 63);
@@ -760,7 +760,7 @@ fn execCat3(c: *Ctx, in: *const Instr, fibers: []const u32, slot0: u64) Error!vo
                     const b: i64 = @as(i32, @bitCast(isrc(c, f, s1, i) << 8)) >> 8;
                     break :blk @as(u32, @truncate(@as(u64, @bitCast(a * b)))) +% isrc(c, f, s2, i);
                 },
-                .madsh_m16 => ((usrc(c, f, s0, i) & 0xffff) *% (usrc(c, f, s1, i) >> 16) << 16) +% usrc(c, f, s2, i),
+                .madsh_m16 => (((usrc(c, f, s0, i) & 0xffff) *% (usrc(c, f, s1, i) >> 16)) << 16) +% usrc(c, f, s2, i),
                 .sel_b32, .sel_s32, .sel_b16, .sel_s16 => if (usrc(c, f, s1, i) != 0) usrc(c, f, s0, i) else usrc(c, f, s2, i),
                 .shrm => std.math.shr(u32, usrc(c, f, s1, i), usrc(c, f, s0, i) & 31) & usrc(c, f, s2, i),
                 .shlm => std.math.shl(u32, usrc(c, f, s1, i), usrc(c, f, s0, i) & 31) & usrc(c, f, s2, i),
@@ -824,11 +824,11 @@ fn execCat5(c: *Ctx, in: *const Instr, fibers: []const u32, slot0: u64) Error!vo
     for (fibers) |f| {
         const v = try sample(st.ctx, in.tex, in.samp, fsrc(c, f, sx, 0), fsrc(c, f, sy, 0));
         for (0..4) |k| {
-            if (in.wrmask >> @intCast(k) & 1 != 0) putF(c, f, in.dst.num + @as(u16, @intCast(k)), in.dst.half, v[k], false);
+            if ((in.wrmask >> @intCast(k)) & 1 != 0) putF(c, f, in.dst.num + @as(u16, @intCast(k)), in.dst.half, v[k], false);
         }
     }
     for (0..4) |k| {
-        if (in.wrmask >> @intCast(k) & 1 != 0) noteWrite(c, in.dst.num + @as(u16, @intCast(k)), in.dst.half, .sy, slot0);
+        if ((in.wrmask >> @intCast(k)) & 1 != 0) noteWrite(c, in.dst.num + @as(u16, @intCast(k)), in.dst.half, .sy, slot0);
     }
 }
 
@@ -857,8 +857,8 @@ fn storeValue(bytes: []u8, t: ir3.Type, v: u32) void {
 }
 
 fn addr64(c: *const Ctx, f: u32, s: Src) u64 {
-    if (s.kind == .cnst) return @as(u64, constAt(c, s.num + 1)) << 32 | constAt(c, s.num);
-    return @as(u64, readFull(c, f, s.num + 1)) << 32 | readFull(c, f, s.num);
+    if (s.kind == .cnst) return (@as(u64, constAt(c, s.num + 1)) << 32) | constAt(c, s.num);
+    return (@as(u64, readFull(c, f, s.num + 1)) << 32) | readFull(c, f, s.num);
 }
 
 fn globalAddr(c: *const Ctx, f: u32, in: *const Instr) u64 {
@@ -971,7 +971,7 @@ fn execCat6(c: *Ctx, in: *const Instr, fibers: []const u32, slot0: u64) Error!vo
                 try checkRead(c, in.src[1].num + 1, false, false, slot0);
             }
             for (fibers) |f| {
-                const va = @as(u64, readFull(c, f, in.src[0].num + 1)) << 32 | readFull(c, f, in.src[0].num);
+                const va = (@as(u64, readFull(c, f, in.src[0].num + 1)) << 32) | readFull(c, f, in.src[0].num);
                 if (va & 3 != 0) return error.Fault;
                 try checkBounds(c, f, in, va, 4);
                 const bytes = c.mem.find(va, 4) orelse return faultAt(c, va);

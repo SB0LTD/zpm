@@ -4746,7 +4746,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             };
             shiftDown(w, body[0..at]);
             while (at < body.len) {
-                const length = std.mem.indexOfScalar(u8, body[at..], 0) orelse body.len - at;
+                const length = std.mem.indexOfScalar(u8, body[at..], 0) orelse (body.len - at);
                 const text = body[at..][0..length];
                 if (kind == .description) {
                     switch (sql.encoding.convert(utf8_encoding, target, text, w.bytes[w.at..])) {

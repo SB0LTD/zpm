@@ -1464,7 +1464,7 @@ pub fn Catalog(comptime config: types.Config) type {
                 'A' => 3,
                 else => 0,
             };
-            try out.int(u8, @intFromBool(item.instead) | enabled << 1);
+            try out.int(u8, @intFromBool(item.instead) | (enabled << 1));
             try out.text(item.where.slice());
         }
 
@@ -1558,7 +1558,7 @@ pub fn Catalog(comptime config: types.Config) type {
                 if (!(out.cost > 0)) return error.InvalidChangeRecord;
             }
             const count = try reader.int(u8);
-            if ((out.kind != 'f' and out.kind != 'p' and out.kind != 'a') or (out.language > 1 and out.language != internal_language and out.language != aggregate_language and !(config.regress_helpers and out.language == regress_language)) or strict > 111 or strict >> 4 & 3 == 3 or count > config.routine_args) return error.InvalidChangeRecord;
+            if ((out.kind != 'f' and out.kind != 'p' and out.kind != 'a') or (out.language > 1 and out.language != internal_language and out.language != aggregate_language and !(config.regress_helpers and out.language == regress_language)) or strict > 111 or (strict >> 4) & 3 == 3 or count > config.routine_args) return error.InvalidChangeRecord;
             // A user aggregate (round 2): kind 'a' with the aggregate body.
             if ((out.kind == 'a') != (out.language == aggregate_language)) return error.InvalidChangeRecord;
             if (out.volatility != 'i' and out.volatility != 's' and out.volatility != 'v') return error.InvalidChangeRecord;

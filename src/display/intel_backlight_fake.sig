@@ -25,7 +25,7 @@ pub const Gpu = struct {
     well_stuck: bool = false,
     well_on_at: u64 = 0,
 
-    aux_ctl: u32 = 0x3 << 26 | 0x11 << 5 | 0x1f,
+    aux_ctl: u32 = (0x3 << 26) | (0x11 << 5) | 0x1f,
     aux_data: [5]u32 = @splat(0),
     aux_done_at: ?u64 = null,
     /// The next answers: this many deferred, lost (timed out) or garbled.
@@ -63,11 +63,11 @@ pub const Gpu = struct {
         const n: usize = if (reg & 0x100 != 0) 1 else 0;
         return switch (reg) {
             0xC8250, 0xC8350 => g.ctl[n],
-            0xC8254, 0xC8354 => if (g.joined) g.period[n] << 16 | g.duty[n] else g.period[n],
+            0xC8254, 0xC8354 => if (g.joined) (g.period[n] << 16) | g.duty[n] else g.period[n],
             0xC8258, 0xC8358 => if (g.joined) 0 else g.duty[n],
             0xC7200, 0xC7300 => g.pp_status[n],
             0xC7204, 0xC7304 => g.pp_control[n],
-            0xC2000 => @as(u32, @intFromBool(g.alternate_step)) | @as(u32, @intFromBool(g.second_muxed)) << 2,
+            0xC2000 => @as(u32, @intFromBool(g.alternate_step)) | (@as(u32, @intFromBool(g.second_muxed)) << 2),
             0xC2014 => if (g.clock_24) 1 << 8 else 0,
             0x64000 => g.port_a,
             0x45444 => (g.well & 2) | @intFromBool(g.wellOn()),
@@ -128,16 +128,16 @@ pub const Gpu = struct {
     fn writeAuxCtl(g: *Gpu, v: u32) void {
         if (g.auxStatus() >> 31 != 0) return g.wrong();
         // Write 1 to clear: done, timed out, receive error.
-        const sticky: u32 = 1 << 30 | 1 << 28 | 1 << 25;
+        const sticky: u32 = (1 << 30) | (1 << 28) | (1 << 25);
         const kept = g.aux_ctl & sticky & ~v;
-        g.aux_ctl = v & ~sticky | kept;
+        g.aux_ctl = (v & ~sticky) | kept;
         if (v >> 31 == 0) return;
-        const size = v >> 20 & 0x1f;
-        const wake_pulses = v >> 5 & 0x1f;
+        const size = (v >> 20) & 0x1f;
+        const wake_pulses = (v >> 5) & 0x1f;
         const pulses = v & 0x1f;
         // "Message sizes of 0 or >20 are not allowed"; at least 25 pulses;
         // the fast wake count always 7; no Thunderbolt pins; a time-out set.
-        if (size == 0 or size > 20 or pulses < 25 or wake_pulses != 7 or v & 1 << 11 != 0 or v >> 26 & 3 == 0) g.wrong();
+        if (size == 0 or size > 20 or pulses < 25 or wake_pulses != 7 or v & (1 << 11) != 0 or (v >> 26) & 3 == 0) g.wrong();
         if (kept != 0) g.wrong();
         g.requests += 1;
         g.aux_done_at = g.now + if (g.wellOn() and g.losses == 0) @as(u64, 60) else 4000;
@@ -145,8 +145,8 @@ pub const Gpu = struct {
 
     fn finishAux(g: *Gpu) void {
         g.aux_done_at = null;
-        const size = g.aux_ctl >> 20 & 0x1f;
-        g.aux_ctl &= ~@as(u32, 1 << 31 | 0x1f << 20);
+        const size = (g.aux_ctl >> 20) & 0x1f;
+        g.aux_ctl &= ~@as(u32, (1 << 31) | (0x1f << 20));
         g.aux_ctl |= 1 << 30;
         if (!g.wellOn() or !g.edp or g.losses > 0) {
             g.losses -|= 1;
@@ -177,7 +177,7 @@ pub const Gpu = struct {
             g.wrong();
             return 0;
         }
-        const at = @as(usize, m[0] & 0xf) << 16 | @as(usize, m[1]) << 8 | m[2];
+        const at = (@as(usize, m[0] & 0xf) << 16) | (@as(usize, m[1]) << 8) | m[2];
         const count = @as(usize, m[3]) + 1;
         const command = m[0] >> 4;
         if (at + count > g.dpcd.len or count > 16) {

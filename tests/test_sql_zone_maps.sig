@@ -82,7 +82,7 @@ pub fn main() !void {
     @memset(std.mem.asBytes(&memory),0xa5);
     line=83;try fast.bindMemory(&memory[0],rows_cap,versions_cap,refs_cap);try slow.bindMemory(&memory[1],rows_cap,versions_cap,refs_cap);
     // The zone backing is charged like any other caller-owned span.
-    line=85;try check(Fast.zoneWords(rows_cap) catch 0==((rows_cap+1023)/1024)*6*2);
+    line=85;try check((Fast.zoneWords(rows_cap) catch 0)==((rows_cap+1023)/1024)*6*2);
     line=86;try check(fast.tables[0].scan_zones.len==((rows_cap+1023)/1024)*6*2);
     line=87;try execute("CREATE TABLE facts(id INT PRIMARY KEY,k BIGINT NOT NULL,g INT NOT NULL,v INT,d DATE NOT NULL,t TEXT)");
     line=88;try execute("CREATE TABLE dims(id INT PRIMARY KEY)");try execute("INSERT INTO dims VALUES(0),(1),(2)");

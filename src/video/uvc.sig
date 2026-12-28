@@ -398,7 +398,7 @@ pub fn choose(c: *const Camera, wish: Wish) ?Mode {
             else => 1,
         };
         if (wish.no_mjpeg and m.pixels == .mjpeg) continue;
-        const s = smooth << 40 | size << 4 | kind;
+        const s = (smooth << 40) | (size << 4) | kind;
         if (s > top) {
             top = s;
             found = m;
@@ -652,7 +652,7 @@ pub fn scale(in: []const u8, sw: u32, sh: u32, out: []u8, dw: u32, dh: u32) bool
     var cw = sw;
     var ch = sh;
     if (@as(u64, sw) * dh > @as(u64, sh) * dw) cw = @max(@as(u32, @intCast(@as(u64, sh) * dw / dh)) & ~@as(u32, 1), 2) else ch = @max(@as(u32, @intCast(@as(u64, sw) * dh / dw)) & ~@as(u32, 1), 2);
-    const x0 = (sw - cw) / 2 & ~@as(u32, 1);
+    const x0 = ((sw - cw) / 2) & ~@as(u32, 1);
     const y0 = (sh - ch) / 2;
     const stride = @as(usize, sw) * 2;
     // (16.16 steps; the last column and row stay inside)

@@ -370,7 +370,7 @@ pub const Vga = struct {
         switch (self.gc[5] & 3) {
             0 => {
                 const esr = expand4[self.gc[1] & 0xF];
-                d = (@as(u32, std.math.rotr(u8, v, rot)) * 0x01010101 & ~esr) | (expand4[self.gc[0] & 0xF] & esr);
+                d = ((@as(u32, std.math.rotr(u8, v, rot)) * 0x01010101) & ~esr) | (expand4[self.gc[0] & 0xF] & esr);
                 d = self.alu(d, l);
             },
             1 => {

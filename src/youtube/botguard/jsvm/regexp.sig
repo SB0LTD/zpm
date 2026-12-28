@@ -191,11 +191,11 @@ fn allocClass() u16 {
 }
 fn classAdd(id: u16, c: u8) void { classes[id][c / 8] |= @as(u8, 1) << @intCast(c % 8); }
 fn isShorthand(c: u8) bool { return c == 'd' or c == 'D' or c == 'w' or c == 'W' or c == 's' or c == 'S'; }
-fn isWord(c: u8) bool { return c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9' or c == '_'; }
+fn isWord(c: u8) bool { return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'; }
 fn addShorthand(id: u16, shorthand: u8) void {
     for (0..256) |n| {
         const c: u8 = @intCast(n);
-        const base = switch (shorthand) { 'd', 'D' => c >= '0' and c <= '9', 'w', 'W' => isWord(c), else => c == ' ' or c >= 9 and c <= 13 };
+        const base = switch (shorthand) { 'd', 'D' => c >= '0' and c <= '9', 'w', 'W' => isWord(c), else => c == ' ' or (c >= 9 and c <= 13) };
         if (base != (shorthand == 'D' or shorthand == 'W' or shorthand == 'S')) classAdd(id, c);
     }
 }
@@ -288,7 +288,7 @@ fn lineTerminator(c: u8) bool { return c == '\n' or c == '\r'; }
 fn lower(c: u8) u8 { return if (c >= 'A' and c <= 'Z') c + 32 else c; }
 fn classHas(id: u16, c: u8) bool { return classes[id][c / 8] & (@as(u8, 1) << @intCast(c % 8)) != 0; }
 fn classMatches(id: u16, c: u8) bool {
-    const present = classHas(id, c) or options.ignore_case and (classHas(id, lower(c)) or (c >= 'a' and c <= 'z' and classHas(id, c - 32)));
+    const present = classHas(id, c) or (options.ignore_case and (classHas(id, lower(c)) or (c >= 'a' and c <= 'z' and classHas(id, c - 32))));
     return present != class_negated[id];
 }
 fn matchAt(text: []const u8, start: usize, budget: *usize) Match {
@@ -307,14 +307,14 @@ fn matchAt(text: []const u8, start: usize, budget: *usize) Match {
                 }
                 return result;
             },
-            .literal => { success = pos < text.len and (text[pos] == inst.value or options.ignore_case and lower(text[pos]) == lower(@intCast(inst.value))); if (success) thread.pos += 1; thread.pc += 1; },
+            .literal => { success = pos < text.len and (text[pos] == inst.value or (options.ignore_case and lower(text[pos]) == lower(@intCast(inst.value)))); if (success) thread.pos += 1; thread.pc += 1; },
             .dot => { success = pos < text.len and (options.dot_all or !lineTerminator(text[pos])); if (success) thread.pos += 1; thread.pc += 1; },
             .class => {
                 success = pos < text.len and classMatches(inst.value, text[pos]);
                 if (success) thread.pos += 1; thread.pc += 1;
             },
-            .start => { success = pos == 0 or options.multiline and pos > 0 and lineTerminator(text[pos - 1]); thread.pc += 1; },
-            .end => { success = pos == text.len or options.multiline and pos < text.len and lineTerminator(text[pos]); thread.pc += 1; },
+            .start => { success = pos == 0 or ((options.multiline and pos > 0) and lineTerminator(text[pos - 1])); thread.pc += 1; },
+            .end => { success = pos == text.len or ((options.multiline and pos < text.len) and lineTerminator(text[pos])); thread.pc += 1; },
             .boundary, .nonboundary => { const boundary = (pos > 0 and isWord(text[pos - 1])) != (pos < text.len and isWord(text[pos])); success = boundary == (inst.op == .boundary); thread.pc += 1; },
             .save => { thread.captures[inst.value] = pos; thread.pc += 1; },
             .clear_captures => {

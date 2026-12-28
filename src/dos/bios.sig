@@ -187,7 +187,7 @@ const table: [0x59]Forms = blk: {
     const shifted = "!@#$%^&*()_+";
     for (plain, 0..) |c, i| {
         const sc: u16 = 0x02 + i;
-        t[sc] = .{ sc << 8 | c, sc << 8 | shifted[i], 0, (0x78 + i) << 8 };
+        t[sc] = .{ (sc << 8) | c, (sc << 8) | shifted[i], 0, (0x78 + i) << 8 };
     }
     t[0x03][2] = 0x0300;
     t[0x07][2] = 0x071E;
@@ -202,7 +202,7 @@ const table: [0x59]Forms = blk: {
     };
     for (rows) |row| for (row.keys, 0..) |c, i| {
         const sc: u16 = row.at + i;
-        t[sc] = .{ sc << 8 | c, sc << 8 | (c - 32), sc << 8 | (c - 96), sc << 8 };
+        t[sc] = .{ (sc << 8) | c, (sc << 8) | (c - 32), (sc << 8) | (c - 96), sc << 8 };
     };
     t[0x1A] = .{ 0x1A5B, 0x1A7B, 0x1A1B, 0x1A00 };
     t[0x1B] = .{ 0x1B5D, 0x1B7D, 0x1B1D, 0x1B00 };
@@ -322,7 +322,7 @@ fn standard(key: u16) ?u16 {
     if (ascii == 0xE0 and scan != 0) ascii = 0;
     if (ascii == 0xF0 and scan != 0) ascii = 0;
     if (scan > 0x84) return null;
-    return scan << 8 | ascii;
+    return (scan << 8) | ascii;
 }
 /// Function 10h/11h's form: as stored, F0h ASCII as 00h.
 fn enhanced(key: u16) u16 {
@@ -691,7 +691,7 @@ pub fn int16(st: *State, r: *Regs, mem: *Memory) bool {
 }
 
 fn bcd(x: u32) u8 {
-    return @intCast(((x / 10) % 10) << 4 | (x % 10));
+    return @intCast((((x / 10) % 10) << 4) | (x % 10));
 }
 
 pub fn int1a(st: *State, r: *Regs, mem: *Memory, host: host_mod.Host) void {

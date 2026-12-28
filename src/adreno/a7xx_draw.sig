@@ -786,7 +786,7 @@ pub fn program(s: *Stream, p: *const Program) a7xx.Error!void {
     const used: u32 = (@as(u32, 1) << @intCast(nv)) - 1;
     s.regs(VPC_VARYING_LM_TRANSFER_CNTL_DISABLE, &.{ ~used, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff });
     // (the X1-45's rule, QCTDD08049535: the count's quarters are even)
-    const nonpos: u32 = if ((nv + 3) / 4 & 1 != 0) nv + 4 else nv;
+    const nonpos: u32 = if (((nv + 3) / 4) & 1 != 0) nv + 4 else nv;
     s.reg(VPC_PS_CNTL, nonpos | (0xff << 8) | (@as(u32, @intFromBool(vary)) << 16) | (0xff << 24));
     // tu6_emit_fs_outputs: one color, in full registers
     s.reg(SP_PS_OUTPUT_CNTL, (INVALID_REG << 8) | (INVALID_REG << 16) | (INVALID_REG << 24));

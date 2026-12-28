@@ -73,7 +73,7 @@ const State = struct {
 };
 
 fn word(k: []const u8) u32 {
-    return @as(u32, k[0]) | @as(u32, k[1]) << 8 | @as(u32, k[2]) << 16 | @as(u32, k[3]) << 24;
+    return @as(u32, k[0]) | (@as(u32, k[1]) << 8) | (@as(u32, k[2]) << 16) | (@as(u32, k[3]) << 24);
 }
 
 /// hash_bytes_extended (hash_any_extended); seed 0 gives hash_bytes in the

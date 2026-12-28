@@ -343,7 +343,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                 const deletion = version.pendingDeletion() orelse return null;
                 const creation = version.pendingCreation() orelse return null;
                 if (creation.tx.epoch != epoch or deletion.tx.epoch != epoch) return null;
-                return @as(u64, creation.cid) << 32 | deletion.cid;
+                return (@as(u64, creation.cid) << 32) | deletion.cid;
             }
 
             pub fn collect(self: *Combos, db: anytype, tx: *const Tx) void {

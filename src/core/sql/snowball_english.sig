@@ -169,16 +169,16 @@ fn getUtf8(p: []const u8, c_in: i32, l: i32, slot: *i32) i32 {
     const b1: i32 = p[@intCast(c)] & 0x3F;
     c += 1;
     if (b0 < 0xE0 or c == l) {
-        slot.* = (b0 & 0x1F) << 6 | b1;
+        slot.* = ((b0 & 0x1F) << 6) | b1;
         return 2;
     }
     const b2: i32 = p[@intCast(c)] & 0x3F;
     c += 1;
     if (b0 < 0xF0 or c == l) {
-        slot.* = (b0 & 0xF) << 12 | b1 << 6 | b2;
+        slot.* = ((b0 & 0xF) << 12) | (b1 << 6) | b2;
         return 3;
     }
-    slot.* = (b0 & 0x7) << 18 | b1 << 12 | b2 << 6 | (p[@intCast(c)] & 0x3F);
+    slot.* = ((b0 & 0x7) << 18) | (b1 << 12) | (b2 << 6) | (p[@intCast(c)] & 0x3F);
     return 4;
 }
 
@@ -195,18 +195,18 @@ fn getBUtf8(p: []const u8, c_in: i32, lb: i32, slot: *i32) i32 {
     c -= 1;
     b = p[@intCast(c)];
     if (b >= 0xC0 or c == lb) {
-        slot.* = (b & 0x1F) << 6 | a;
+        slot.* = ((b & 0x1F) << 6) | a;
         return 2;
     }
     a |= (b & 0x3F) << 6;
     c -= 1;
     b = p[@intCast(c)];
     if (b >= 0xE0 or c == lb) {
-        slot.* = (b & 0xF) << 12 | a;
+        slot.* = ((b & 0xF) << 12) | a;
         return 3;
     }
     c -= 1;
-    slot.* = (@as(i32, p[@intCast(c)]) & 0x7) << 18 | (b & 0x3F) << 12 | a;
+    slot.* = ((@as(i32, p[@intCast(c)]) & 0x7) << 18) | ((b & 0x3F) << 12) | a;
     return 4;
 }
 

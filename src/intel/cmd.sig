@@ -111,20 +111,20 @@ pub fn invalidate(w: *Writer, ver: u8, render: bool) void {
 
 /// Gen12's command streamer reads ahead; off while what it reads changes.
 fn preparser(on: bool) u32 {
-    return MI_ARB_CHECK | 1 << 8 | @as(u32, @intFromBool(!on));
+    return MI_ARB_CHECK | (1 << 8) | @as(u32, @intFromBool(!on));
 }
 
 /// The compression table's cache: ask, and wait until the bit falls.
 fn auxInvalidate(w: *Writer, reg: u32) void {
-    w.put(&.{ MI_LOAD_REGISTER_IMM | 1 << 17 | 1, reg, 1 });
-    w.put(&.{ MI_SEMAPHORE_WAIT | 3 | 1 << 16 | 1 << 15 | 4 << 12, 0, reg, 0, 0 });
+    w.put(&.{ MI_LOAD_REGISTER_IMM | (1 << 17) | 1, reg, 1 });
+    w.put(&.{ MI_SEMAPHORE_WAIT | 3 | (1 << 16) | (1 << 15) | (4 << 12), 0, reg, 0, 0 });
 }
 
 /// A batch of the caller's, in the context's own page tables, unprivileged,
 /// not to be switched out inside (WaDisableCtxRestoreArbitration:bdw; one
 /// context runs at a time here, so on the later ones too).
 pub fn batchStart(w: *Writer, va: u64) void {
-    w.put(&.{ MI_ARB_ON_OFF, MI_BATCH_BUFFER_START | 1 | 1 << 8, @truncate(va), @truncate(va >> 32) });
+    w.put(&.{ MI_ARB_ON_OFF, MI_BATCH_BUFFER_START | 1 | (1 << 8), @truncate(va), @truncate(va >> 32) });
 }
 
 /// Flushes everything written and then stores `value` at GGTT `address`.
@@ -167,18 +167,18 @@ pub fn copy(w: *Writer, ver: u8, src: Surface, dst: Surface, r: Rect) void {
     const fast = ver >= 9 and !(ver == 11 and rows % 4 == 3 and rows <= 8);
     const x0 = if (fast) r.x0 & ~@as(u32, 3) else r.x0;
     const head: u32 = if (fast)
-        2 << 29 | 0x42 << 22
+        (2 << 29) | (0x42 << 22)
     else
-        2 << 29 | 0x53 << 22 | 3 << 20; // (write alpha and colour)
-    const op: u32 = 3 << 24 | @as(u32, if (fast) 0 else 0xcc << 16); // (32 bits a pixel; copy the source)
+        (2 << 29) | (0x53 << 22) | (3 << 20); // (write alpha and colour)
+    const op: u32 = (3 << 24) | @as(u32, if (fast) 0 else 0xcc << 16); // (32 bits a pixel; copy the source)
     w.put(&.{
-        head | COPY_WORDS - 2,
+        head | (COPY_WORDS - 2),
         op | dst.pitch,
-        r.y0 << 16 | x0,
-        r.y1 << 16 | r.x1,
+        (r.y0 << 16) | x0,
+        (r.y1 << 16) | r.x1,
         @truncate(dst.va),
         @truncate(dst.va >> 32),
-        r.y0 << 16 | x0,
+        (r.y0 << 16) | x0,
         src.pitch,
         @truncate(src.va),
         @truncate(src.va >> 32),
@@ -186,6 +186,6 @@ pub fn copy(w: *Writer, ver: u8, src: Surface, dst: Surface, r: Rect) void {
 }
 
 comptime {
-    std.debug.assert(PIPE_CONTROL == 3 << 29 | 3 << 27 | 2 << 24 | 4);
+    std.debug.assert(PIPE_CONTROL == (3 << 29) | (3 << 27) | (2 << 24) | 4);
     _ = regs;
 }

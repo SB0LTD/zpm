@@ -465,7 +465,7 @@ test "gfxapi: a GPU lost with batches in flight says their kernels: names, code 
         std.debug.print("said: {s}\n", .{out});
         return error.NotSaid;
     };
-    const line = out[at..][0 .. std.mem.indexOfScalar(u8, out[at..], '\n') orelse out.len - at];
+    const line = out[at..][0 .. std.mem.indexOfScalar(u8, out[at..], '\n') orelse (out.len - at)];
     try std.testing.expect(std.mem.indexOf(u8, line, " regs, ") != null);
     try std.testing.expect(std.mem.indexOf(u8, line, "B shared, up to ") != null);
     // the label is the kernel's, the address its code's

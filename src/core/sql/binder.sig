@@ -16289,7 +16289,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (id == none) return false;
             const n = context.node(id);
             if (n.kind == .column and n.level == 0 and n.relation < returning_sources and n.column >= base and n.column < base + system_column_count and
-                (!written or n.relation != 1 and n.column != base)) return true;
+                (!written or (n.relation != 1 and n.column != base))) return true;
             if (imageSystemColumn(context, n.a, base, written) or imageSystemColumn(context, n.c, base, written)) return true;
             if (listOwner(n.kind)) {
                 var item = n.b;

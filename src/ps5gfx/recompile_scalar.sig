@@ -44,7 +44,7 @@ pub const Scalar = struct {
     scc: bool = false,
 
     pub fn get64(r: *const Scalar, code: u16) u64 {
-        return @as(u64, r.s[code]) | @as(u64, r.s[code + 1]) << 32;
+        return @as(u64, r.s[code]) | (@as(u64, r.s[code + 1]) << 32);
     }
 };
 

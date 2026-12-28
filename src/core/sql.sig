@@ -1534,7 +1534,7 @@ pub fn Database(comptime config: Config) type {
                     if (cache.sameKey(index, context, key_material, hash, result)) return;
                     if (!cache.entries[index].valid or cache.entries[index].csn != csn) reusable = index;
                 }
-                const index = reusable orelse first + cache.victim % (end - first);
+                const index = reusable orelse (first + cache.victim % (end - first));
                 cache.victim +%= 1;
                 const entry = &cache.entries[index];
                 entry.valid = false;
@@ -10243,7 +10243,7 @@ pub fn Database(comptime config: Config) type {
                 const enclosing = self.merge_returned;
                 self.merge_returned = &merged;
                 defer self.merge_returned = enclosing;
-                const family = next != k + 1 or self.tables[table_index].relkind == 'p' and dml.* != .insert and dml.* != .merge;
+                const family = next != k + 1 or ((self.tables[table_index].relkind == 'p' and dml.* != .insert) and dml.* != .merge);
                 (if (family) self.runFamilyEntry(slot, source, k, next, table_index, snap) else self.runModifying(slot, source, dml, snap)) catch |err| {
                     state.progress[k] = tx.progress;
                     state.affected[k] = tx.progress_affected;
@@ -10360,7 +10360,7 @@ pub fn Database(comptime config: Config) type {
             // Through a partitioned table the rows land in its partitions.
             // So does an UPDATE / DELETE of an inheritance parent's family.
             const routed = self.tables[table_index].relkind == 'p' or self.family_returning != .none;
-            for (writes) |entry| if (self.returnedWrite(entry.kind) and (entry.table == table_index or routed and self.descends(entry.table, table_index)) and self.writeCid(entry) == cid) {
+            for (writes) |entry| if (self.returnedWrite(entry.kind) and (entry.table == table_index or (routed and self.descends(entry.table, table_index))) and self.writeCid(entry) == cid) {
                 count += 1;
             };
             const work = &self.workspace.query;
@@ -20888,13 +20888,13 @@ pub fn Database(comptime config: Config) type {
             var found: [CO.list_capacity]usize = undefined;
             var count: usize = 0;
             for (drop.names[0..drop.count]) |name| {
-                const named = self.findCollation(source, name, snap) catch |err| {
+                const named = (self.findCollation(source, name, snap) catch |err| {
                     if (err == error.UndefinedSchema and drop.if_exists) {
                         self.collationNotice("00000", "schema \"{s}\" does not exist, skipping", .{objectName(source, name.schema).slice()});
                         continue;
                     }
                     return err;
-                } orelse {
+                }) orelse {
                     if (!drop.if_exists) return error.UndefinedObject;
                     self.collationNotice("00000", "collation \"{s}\" does not exist, skipping", .{objectName(source, name.name).slice()});
                     continue;
@@ -22742,11 +22742,11 @@ pub fn Database(comptime config: Config) type {
                     if (owned_before) return self.roleDependents(oid, snap);
                 }
                 for (&self.catalog_objects.items) |*o| {
-                    const affected = (CO.userType(o.kind) or o.kind == .statistics or o.kind == .relation or o.kind == .large_object) and o.owner == oid or
-                        (o.kind == .schema_acl or o.kind == .large_object_acl or CO.defaultAcl(o.kind) or o.kind == .builtin_routine_acl or
+                    const affected = ((CO.userType(o.kind) or o.kind == .statistics or o.kind == .relation or o.kind == .large_object) and o.owner == oid) or
+                        ((o.kind == .schema_acl or o.kind == .large_object_acl or CO.defaultAcl(o.kind) or o.kind == .builtin_routine_acl or
                             o.kind == .column_acl or o.kind == .type_acl or o.kind == .sequence_acl or o.kind == .database_acl or o.kind == .peer_database_acl or o.kind == .default_acl) and
-                            (o.owner == oid or o.grantee == oid) or
-                        o.kind == .role_settings and o.target == oid;
+                            (o.owner == oid or o.grantee == oid)) or
+                        (o.kind == .role_settings and o.target == oid);
                     if (affected and O.visible(o, latest) != O.visible(o, snap)) return error.SerializationFailure;
                     if (!O.visible(o, snap)) continue;
                     switch (o.kind) {
@@ -33155,7 +33155,7 @@ pub fn Database(comptime config: Config) type {
             const index = destination orelse return self.sequencesFull();
             if (reserved == null and self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
             const seq = &self.seqs[index];
-            Q.init(seq, reserved orelse change_log.first_oid + self.oid_counter, name, spec, owner, owner_column);
+            Q.init(seq, reserved orelse (change_log.first_oid + self.oid_counter), name, spec, owner, owner_column);
             seq.namespace = namespace;
             seq.pending_create = true;
             seq.creator = slot;
@@ -35372,7 +35372,7 @@ pub fn Database(comptime config: Config) type {
                 const tx = &self.txs[self.seq_slot];
                 var combos: M.Combos = .{};
                 combos.collect(self, tx);
-                return combos.find(@as(u64, @intCast(amount)) << 32 | oid) orelse oid -| 1;
+                return combos.find((@as(u64, @intCast(amount)) << 32) | oid) orelse (oid -| 1);
             }
             const session = self.sequence_session orelse &self.default_sequences;
             if (kind == .lastval) {
@@ -40050,7 +40050,7 @@ pub fn Database(comptime config: Config) type {
                     if (edit.start == edit.end) text.add(" AS ");
                     text.ident(view.columns[edit.column].name.slice());
                     if (edit.start == edit.end and edit.end < source.len and
-                        (types.digit(source[edit.end]) or types.lower(source[edit.end]) >= 'a' and types.lower(source[edit.end]) <= 'z'))
+                        (types.digit(source[edit.end]) or (types.lower(source[edit.end]) >= 'a' and types.lower(source[edit.end]) <= 'z')))
                         text.add(" ");
                     start = edit.end;
                     alias_index += 1;
@@ -43144,7 +43144,7 @@ pub fn Database(comptime config: Config) type {
                 if (index.oid == 0) continue;
                 var reads = readsRetyped(&retyped, index.keyColumns()) or readsRetyped(&retyped, index.includes[0..index.include_count]);
                 if (!reads) for (copy.columns[0..copy.column_count], retyped[0..copy.column_count]) |*column, changed| {
-                    reads = reads or changed and (mentionsWord(index.expressions.slice(), column.name.slice()) or mentionsWord(index.predicate.slice(), column.name.slice()));
+                    reads = reads or (changed and (mentionsWord(index.expressions.slice(), column.name.slice()) or mentionsWord(index.predicate.slice(), column.name.slice())));
                 };
                 if (!reads) continue;
                 index.oid = 0;
@@ -49441,7 +49441,7 @@ pub fn Database(comptime config: Config) type {
                 const table_index: usize = @intCast(version >> 32);
                 const table = &self.tables[table_index];
                 const rowid = table.rows[table.versions[@as(u32, @truncate(version))].rowSlot()].rowid;
-                code.* = if (rowid >> 48 != 0) 0 else @as(u64, table_index) << 48 | rowid;
+                code.* = if (rowid >> 48 != 0) 0 else (@as(u64, table_index) << 48) | rowid;
             }
             return @intCast(carry.width);
         }
@@ -53609,7 +53609,7 @@ pub fn Database(comptime config: Config) type {
             while (!c.atEnd()) {
                 const operator = c.symbol(.cast);
                 const named = operator or (parens & 1 != 0 and c.is("as"));
-                if (c.symbol(.lparen)) parens = parens << 1 | @intFromBool(cast_word) else if (c.symbol(.rparen)) parens >>= 1;
+                if (c.symbol(.lparen)) parens = (parens << 1) | @intFromBool(cast_word) else if (c.symbol(.rparen)) parens >>= 1;
                 cast_word = c.is("cast");
                 c.advance() catch return;
                 if (!named or (c.current.kind != .word and c.current.kind != .quoted_word)) continue;
@@ -57517,7 +57517,7 @@ pub fn Database(comptime config: Config) type {
             if (scope.kept_set == 0) return;
             const provider = self.settings_provider orelse return;
             for (caller_settings, &scope.kept, 0..) |name, *kept, index| {
-                if (scope.kept_set & @as(u8, 1) << @intCast(index) == 0) continue;
+                if (scope.kept_set & (@as(u8, 1) << @intCast(index)) == 0) continue;
                 _ = provider.set(provider.context, name, kept.bytes[0..kept.len], kept.local, false) catch {};
             }
         }
@@ -59510,7 +59510,7 @@ pub fn Database(comptime config: Config) type {
             /// Evaluates every argument left, in order: the body is not
             /// inlined.
             fn all(inputs: *LazyInputs, count: usize) Error!void {
-                for (0..count) |input| if (inputs.lazy.pending >> @intCast(input) & 1 != 0) try value(inputs, input);
+                for (0..count) |input| if ((inputs.lazy.pending >> @intCast(input)) & 1 != 0) try value(inputs, input);
             }
         };
 
@@ -65577,7 +65577,7 @@ pub fn Database(comptime config: Config) type {
             for (q.targets[0..q.count]) |item_target| {
                 if (!item_target.star and containsSetCall(pool, text.bytes[0..text.len], item_target.expr)) return self.viewError(view_details.set_returning);
             }
-            if (q.item_count != 1 or q.from == null and q.item_count == 0) return self.viewError(view_details.single);
+            if (q.item_count != 1 or (q.from == null and q.item_count == 0)) return self.viewError(view_details.single);
             const item = q.items[0];
             if (item.query != ast.none or item.function != ast.none or item.join != .first or item.column_aliases != ast.none)
                 return self.viewError(view_details.single);

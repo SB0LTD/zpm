@@ -169,7 +169,7 @@ pub const Thread = struct {
         const all = std.mem.sliceAsBytes(t.r[0..]);
         @memcpy(all[0..payload.len], payload);
         // (channels' own instruction pointers)
-        for (&t.pc, 0..) |*p, c| p.* = if (mask >> @intCast(c) & 1 != 0) 0 else NEVER;
+        for (&t.pc, 0..) |*p, c| p.* = if ((mask >> @intCast(c)) & 1 != 0) 0 else NEVER;
     }
 };
 
@@ -246,7 +246,7 @@ const Exec = struct {
         const n = x.channels();
         const every: u32 = @truncate((@as(u64, 1) << n) - 1);
         if (in.pred == 0) return every;
-        const flags: u32 = @truncate((@as(u64, x.t.f[1]) << 32 | x.t.f[0]) >> (@as(u6, in.flag) * 16) >> x.first());
+        const flags: u32 = @truncate((((@as(u64, x.t.f[1]) << 32) | x.t.f[0]) >> (@as(u6, in.flag) * 16)) >> x.first());
         const bits = if (in.pred_inv) ~flags else flags;
         const width: u6 = switch (in.pred) {
             eu.Pred.normal => 1,
@@ -263,7 +263,7 @@ const Exec = struct {
         while (c < n) : (c += 1) {
             const group: u5 = @intCast(c / width * width);
             const mask: u32 = @truncate((@as(u64, 1) << width) - 1);
-            const f = bits >> group & mask;
+            const f = (bits >> group) & mask;
             if (if (any) f != 0 else f == mask) m |= @as(u32, 1) << @intCast(c);
         }
         return m;
@@ -583,7 +583,7 @@ const Exec = struct {
         if (g.vs == 15 or g.vs > 6 or g.w > 4) return x.fail(.bad_region, o.nr, 3);
         const w: u32 = @as(u32, 1) << g.w;
         if (w > n and n > 1) return x.fail(.bad_region, o.nr, 4);
-        const at = @as(u32, o.nr) * 32 + o.sub + (c / w * vstride(g.vs) + c % w * stride(g.hs)) * size;
+        const at = @as(u32, o.nr) * 32 + o.sub + (c / w * vstride(g.vs) + (c % w) * stride(g.hs)) * size;
         if (at % size != 0) return x.fail(.bad_region, o.nr, 5);
         if (at + size > 4096) return x.fail(.bad_region, o.nr, 6);
         return at;
@@ -593,7 +593,7 @@ const Exec = struct {
         const size: usize = o.ty.bytes();
         switch (o.file) {
             .imm => switch (o.ty) {
-                .uv => return o.imm >> @intCast(4 * (c & 7)) & 0xf,
+                .uv => return (o.imm >> @intCast(4 * (c & 7))) & 0xf,
                 .v => return @bitCast(@as(i64, @as(i4, @bitCast(@as(u4, @truncate(o.imm >> @intCast(4 * (c & 7)))))))),
                 else => return o.imm,
             },
@@ -605,7 +605,7 @@ const Exec = struct {
             .arf => {
                 const g = o.region;
                 const w: u32 = @as(u32, 1) << g.w;
-                const el = c / w * vstride(g.vs) + c % w * stride(g.hs);
+                const el = c / w * vstride(g.vs) + (c % w) * stride(g.hs);
                 const at = o.sub + el * @as(u32, @intCast(size));
                 const n4 = o.nr & 0xf;
                 switch (o.nr & 0xf0) {
@@ -639,7 +639,7 @@ const Exec = struct {
     fn flushes(x: *const Exec, ty: Type) bool {
         // cr0.0: bit 7 single, bit 10 half precision denormals kept
         const bit: u5 = if (ty == .hf) 10 else 7;
-        return x.t.cr0 >> bit & 1 == 0;
+        return (x.t.cr0 >> bit) & 1 == 0;
     }
 
     fn flush(x: *const Exec, bits: u32) u32 {
@@ -826,29 +826,29 @@ const Exec = struct {
             for (lo..lo + half) |c_| {
                 const c: u32 = @intCast(c_);
                 // (sel reads its predicate itself)
-                const on = if (in.op == .sel and in.cond == 0) x.here() >> @intCast(c) & 1 != 0 else mask >> @intCast(c) & 1 != 0;
+                const on = if (in.op == .sel and in.cond == 0) (x.here() >> @intCast(c)) & 1 != 0 else (mask >> @intCast(c)) & 1 != 0;
                 if (!on) continue;
                 var s: [3]Val = .{ .{}, .{}, .{} };
                 for (0..k) |i| s[i] = try x.value(i, c, n, e.float);
-                out[c] = try x.compute(&s, e.float, mask >> @intCast(c) & 1 != 0);
+                out[c] = try x.compute(&s, e.float, (mask >> @intCast(c)) & 1 != 0);
                 if (flag_writes and x.flagOf(&s, out[c], e.float)) flags |= @as(u32, 1) << @intCast(c);
             }
             for (lo..lo + half) |c_| {
                 const c: u32 = @intCast(c_);
-                const on = if (in.op == .sel and in.cond == 0) x.here() >> @intCast(c) & 1 != 0 else mask >> @intCast(c) & 1 != 0;
+                const on = if (in.op == .sel and in.cond == 0) (x.here() >> @intCast(c)) & 1 != 0 else (mask >> @intCast(c)) & 1 != 0;
                 if (!on) continue;
                 if (in.op == .cmp) {
                     // all ones where it holds
                     if (in.dst.isNull()) continue;
                     if (in.dst.ty.isFloat()) return x.fail(.bad_region, in.dst.nr, 21);
-                    try x.store(c, .{ .i = if (flags >> @intCast(c) & 1 != 0) -1 else 0 }, false);
+                    try x.store(c, .{ .i = if ((flags >> @intCast(c)) & 1 != 0) -1 else 0 }, false);
                 } else try x.store(c, out[c], e.float);
             }
         }
         if (flag_writes) {
             const at = @as(u6, in.flag) * 16 + x.first();
-            var f = @as(u64, x.t.f[1]) << 32 | x.t.f[0];
-            f = f & ~(@as(u64, mask) << at) | @as(u64, flags) << at;
+            var f = (@as(u64, x.t.f[1]) << 32) | x.t.f[0];
+            f = (f & ~(@as(u64, mask) << at)) | (@as(u64, flags) << at);
             x.t.f = .{ @truncate(f), @truncate(f >> 32) };
         }
     }
@@ -959,7 +959,7 @@ const Exec = struct {
                     else => toEven(v),
                 };
                 // (the sign stays, zeros included)
-                return .{ .f = @as(u32, @bitCast(r)) & 0x7fff_ffff | (s[0].f & 0x8000_0000) };
+                return .{ .f = (@as(u32, @bitCast(r)) & 0x7fff_ffff) | (s[0].f & 0x8000_0000) };
             },
             .cbit => return .{ .i = @popCount(@as(u32, @truncate(@as(u64, @bitCast(s[0].i))))) },
             .bfrev => return .{ .i = @bitReverse(@as(u32, @truncate(@as(u64, @bitCast(s[0].i))))) },
@@ -1038,7 +1038,7 @@ const Exec = struct {
         if (out != out) return 0x7fc0_0000;
         if (!x.g.options.exact_math and std.math.isFinite(out) and @abs(out) >= 0x1p-120 and @abs(out) < 0x1p120) {
             // a fixed error for each input, up to the largest
-            const h = a *% 0x9e37_79b9 >> 8;
+            const h = (a *% 0x9e37_79b9) >> 8;
             if (ulps != 0) {
                 const e = @as(i64, h % @as(u32, @intCast(2 * ulps + 1))) - ulps;
                 out = @bitCast(@as(u32, @intCast(@as(i64, @as(u32, @bitCast(out))) + e)));
@@ -1094,15 +1094,15 @@ const Exec = struct {
         return &x.t.r[in.src[1].nr + i - m.mlen];
     }
     fn slot(x: *Exec, m: Message, first_reg: u32, c: u32) *align(1) u32 {
-        return @ptrCast(x.payloadReg(m, first_reg + c / 8)[c % 8 * 4 ..][0..4]);
+        return @ptrCast(x.payloadReg(m, first_reg + c / 8)[(c % 8) * 4 ..][0..4]);
     }
 
     fn dataPort(x: *Exec, mask: u32, m: Message) Fail!void {
         const in = x.in;
         const t = x.t;
         const dc1 = in.sfid == eu.Sfid.dc1;
-        const kind = m.desc >> 14 & 0x1f;
-        const ctl = m.desc >> 8 & 0x3f;
+        const kind = (m.desc >> 14) & 0x1f;
+        const ctl = (m.desc >> 8) & 0x3f;
         const bti: u32 = m.desc & 0xff;
         // memory fence: it answers when all before it is done
         if (!dc1 and kind == 7) {
@@ -1142,7 +1142,7 @@ const Exec = struct {
         } else switch (kind) {
             4, 12 => { // byte scattered read, write
                 wide = ctl & 1 != 0;
-                size = switch (ctl >> 2 & 3) {
+                size = switch ((ctl >> 2) & 3) {
                     0 => 1,
                     1 => 2,
                     2 => 4,
@@ -1168,7 +1168,7 @@ const Exec = struct {
         var got: [16][4]u32 = undefined;
         for (0..n) |c_| {
             const c: u32 = @intCast(c_);
-            if (mask >> @intCast(c) & 1 == 0) continue;
+            if ((mask >> @intCast(c)) & 1 == 0) continue;
             const at: u64 = x.slot(m, 0, c).*;
             if (at % size != 0) return x.fail(.misaligned, bti, at);
             if (at + elements * size > mem.len) return x.fail(.out_of_bounds, bti, at);
@@ -1177,7 +1177,7 @@ const Exec = struct {
                 .read => for (0..elements) |e| {
                     const v: u32 = @truncate(load(p[e * size ..], size));
                     // (above a byte or word the answer is not defined)
-                    got[c][e] = if (size == 4) v else v | @as(u32, 0xa5a5_a5a5) << @intCast(8 * size);
+                    got[c][e] = if (size == 4) v else v | (@as(u32, 0xa5a5_a5a5) << @intCast(8 * size));
                 },
                 .write => for (0..elements) |e| {
                     const v = x.slot(m, regs * @as(u32, @intCast(1 + e)), c).*;
@@ -1214,10 +1214,10 @@ const Exec = struct {
         if (answer == 0) return;
         for (0..n) |c_| {
             const c: u32 = @intCast(c_);
-            if (mask >> @intCast(c) & 1 == 0) continue;
+            if ((mask >> @intCast(c)) & 1 == 0) continue;
             for (0..elements) |e| {
                 const r = in.dst.nr + @as(u32, @intCast(e)) * regs + c / 8;
-                std.mem.writeInt(u32, t.r[r][c % 8 * 4 ..][0..4], got[c][e], .little);
+                std.mem.writeInt(u32, t.r[r][(c % 8) * 4 ..][0..4], got[c][e], .little);
             }
         }
     }
@@ -1234,10 +1234,10 @@ const Message = struct {
     fn of(in: *const Inst) Message {
         return .{
             .desc = in.desc,
-            .mlen = in.desc >> 25 & 0xf,
-            .ex_mlen = in.ex_desc >> 6 & 0xf,
-            .rlen = in.desc >> 20 & 0x1f,
-            .header = in.desc >> 19 & 1 != 0,
+            .mlen = (in.desc >> 25) & 0xf,
+            .ex_mlen = (in.ex_desc >> 6) & 0xf,
+            .rlen = (in.desc >> 20) & 0x1f,
+            .header = (in.desc >> 19) & 1 != 0,
         };
     }
 };
@@ -1286,7 +1286,7 @@ fn singleToInt(b: u32, t: Type) i64 {
 fn roundTo(n: u64, neg: bool, drop: u6, mode: Exec.Rounding) u64 {
     if (drop == 0) return n;
     const q = n >> drop;
-    const rest = n & (@as(u64, 1) << drop) - 1;
+    const rest = n & ((@as(u64, 1) << drop) - 1);
     if (rest == 0) return q;
     const half = @as(u64, 1) << (drop - 1);
     const up = switch (mode) {
@@ -1312,15 +1312,15 @@ fn intToSingle(i: i64, mode: Exec.Rounding) u32 {
             e += 1;
         }
     } else m = n << (23 - top);
-    return @as(u32, @intFromBool(neg)) << 31 | e << 23 | @as(u32, @intCast(m & 0x7f_ffff));
+    return (@as(u32, @intFromBool(neg)) << 31) | (e << 23) | @as(u32, @intCast(m & 0x7f_ffff));
 }
 
 fn halfToSingle(h: u16, flush_denorm: bool) u32 {
     const sign = @as(u32, h & 0x8000) << 16;
-    const e: u32 = h >> 10 & 0x1f;
+    const e: u32 = (h >> 10) & 0x1f;
     var m: u32 = h & 0x3ff;
-    if (e == 31) return sign | 0x7f80_0000 | m << 13 | (if (m != 0) @as(u32, 0x40_0000) else 0);
-    if (e != 0) return sign | (e + 112) << 23 | m << 13;
+    if (e == 31) return sign | 0x7f80_0000 | (m << 13) | (if (m != 0) @as(u32, 0x40_0000) else 0);
+    if (e != 0) return sign | ((e + 112) << 23) | (m << 13);
     if (m == 0 or flush_denorm) return sign;
     // the leading bit found
     var ex: u32 = 113;
@@ -1328,14 +1328,14 @@ fn halfToSingle(h: u16, flush_denorm: bool) u32 {
         m <<= 1;
         ex -= 1;
     }
-    return sign | ex << 23 | (m & 0x3ff) << 13;
+    return sign | (ex << 23) | ((m & 0x3ff) << 13);
 }
 
 fn singleToHalf(b: u32, mode: Exec.Rounding) u32 {
-    const sign = b >> 16 & 0x8000;
+    const sign = (b >> 16) & 0x8000;
     const neg = sign != 0;
-    if (nan(b)) return sign | 0x7e00 | (b >> 13 & 0x3ff);
-    const e: i32 = @intCast(b >> 23 & 0xff);
+    if (nan(b)) return sign | 0x7e00 | ((b >> 13) & 0x3ff);
+    const e: i32 = @intCast((b >> 23) & 0xff);
     if (e == 255) return sign | 0x7c00;
     const m: u64 = (b & 0x7f_ffff) | (if (e != 0) @as(u32, 0x80_0000) else 0);
     if (m == 0) return sign;

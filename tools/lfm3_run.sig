@@ -115,7 +115,7 @@ const Pool = struct {
             if (Win.GetProcessAffinityMask(std.os.windows.GetCurrentProcess(), &process_mask, &system_mask) == 0) return MAX_WORKERS + 1;
             return @popCount(process_mask);
         }
-        return std.Thread.getCpuCount() catch MAX_WORKERS + 1;
+        return std.Thread.getCpuCount() catch (MAX_WORKERS + 1);
     }
 
     /// Windows 11 power management throttles a background process after a few

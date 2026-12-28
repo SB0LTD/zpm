@@ -37,20 +37,20 @@
 pub const Error = error{ NotCsi, Truncated };
 
 pub fn le32(b: []const u8, off: usize) u32 {
-    return @as(u32, b[off]) | @as(u32, b[off + 1]) << 8 | @as(u32, b[off + 2]) << 16 | @as(u32, b[off + 3]) << 24;
+    return @as(u32, b[off]) | (@as(u32, b[off + 1]) << 8) | (@as(u32, b[off + 2]) << 16) | (@as(u32, b[off + 3]) << 24);
 }
 
 pub fn le16(b: []const u8, off: usize) u16 {
-    return @as(u16, b[off]) | @as(u16, b[off + 1]) << 8;
+    return @as(u16, b[off]) | (@as(u16, b[off + 1]) << 8);
 }
 
 pub fn le64(b: []const u8, off: usize) u64 {
-    return @as(u64, le32(b, off)) | @as(u64, le32(b, off + 4)) << 32;
+    return @as(u64, le32(b, off)) | (@as(u64, le32(b, off + 4)) << 32);
 }
 
 /// A FourCC as the CSI header stores it (`fourcc("ARGB")`).
 pub fn fourcc(comptime s: *const [4]u8) u32 {
-    return @as(u32, s[0]) << 24 | @as(u32, s[1]) << 16 | @as(u32, s[2]) << 8 | s[3];
+    return (@as(u32, s[0]) << 24) | (@as(u32, s[1]) << 16) | (@as(u32, s[2]) << 8) | s[3];
 }
 
 pub const PixelFormat = enum(u32) {

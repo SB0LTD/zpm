@@ -1450,7 +1450,7 @@ fn runMatrix(comptime tokens: comptime_int, comptime q4: bool, rows: u32, blocks
     const code = try d.alloc(64 * 1024);
     const ib = try d.alloc(64 * 1024);
     var seed: u32 = 99;
-    for (w.cpu, 0..) |*b, i| b.* = @truncate(lcg(&seed) >> 13 ^ i);
+    for (w.cpu, 0..) |*b, i| b.* = @truncate((lcg(&seed) >> 13) ^ i);
     // sane f16 scales: d in [2^-10, 2^-6), dmin likewise
     const bb: usize = block_bytes;
     for (0..rows * blocks) |blk| {

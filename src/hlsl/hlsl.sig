@@ -502,7 +502,7 @@ pub const Compiler = struct {
                         ir.encodeInst(o, &i);
                         // the return type token, one nibble per component
                         const rt = mem.objRet(&c.g, ty);
-                        o.put(rt | rt << 4 | rt << 8 | rt << 12);
+                        o.put(rt | (rt << 4) | (rt << 8) | (rt << 12));
                         c.code[at] += 1 << 24;
                     }
                 }

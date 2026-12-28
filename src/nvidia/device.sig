@@ -429,7 +429,7 @@ pub const EmuDevice = struct {
             },
             push.SET_REPORT_SEMAPHORE_D => {
                 const r = &e.methods;
-                const va = @as(u64, r[push.SET_REPORT_SEMAPHORE_A / 4] & 0xff) << 32 | r[(push.SET_REPORT_SEMAPHORE_A + 4) / 4];
+                const va = (@as(u64, r[push.SET_REPORT_SEMAPHORE_A / 4] & 0xff) << 32) | r[(push.SET_REPORT_SEMAPHORE_A + 4) / 4];
                 const payload = r[(push.SET_REPORT_SEMAPHORE_A + 8) / 4];
                 if (v & 3 != push.REPORT_RELEASE) return error.BadStream;
                 if (v & push.REPORT_D_ONE_WORD != 0) {
@@ -477,8 +477,8 @@ pub const EmuDevice = struct {
     /// word one.
     fn report(e: *EmuDevice, v: u32) anyerror!void {
         const r = &e.methods;
-        const va = @as(u64, r[0x164 / 4] & 0x1ff_ffff) << 32 | r[0x160 / 4];
-        const payload = @as(u64, r[0x15c / 4]) << 32 | r[0x158 / 4];
+        const va = (@as(u64, r[0x164 / 4] & 0x1ff_ffff) << 32) | r[0x160 / 4];
+        const payload = (@as(u64, r[0x15c / 4]) << 32) | r[0x158 / 4];
         if (v & 3 != push.REPORT_RELEASE and v & 3 != 2) return error.BadStream;
         switch ((v >> 3) & 3) {
             0 => {
@@ -552,8 +552,8 @@ pub const EmuDevice = struct {
         // Local memory: set up, and enough for every TPC's warps.
         const per_thread = d.local_low + d.local_high;
         if (per_thread > 0) {
-            const base = @as(u64, e.methods[push.SET_SHADER_LOCAL_MEMORY_A / 4]) << 32 | e.methods[push.SET_SHADER_LOCAL_MEMORY_B / 4];
-            const per_tpc = @as(u64, e.methods[push.SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A / 4]) << 32 | e.methods[push.SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_B / 4];
+            const base = (@as(u64, e.methods[push.SET_SHADER_LOCAL_MEMORY_A / 4]) << 32) | e.methods[push.SET_SHADER_LOCAL_MEMORY_B / 4];
+            const per_tpc = (@as(u64, e.methods[push.SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A / 4]) << 32) | e.methods[push.SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_B / 4];
             if (base == 0 or per_tpc < qmd.perTpc(per_thread, e.warps_per_sm, e.sms_per_tpc)) return error.BadStream;
             if (e.bytesAt(base, @intCast(per_tpc * e.tpcs)) == null) return error.BadStream;
         }
@@ -1028,8 +1028,8 @@ test "a timestamp report, a QMD's own release" {
     const w = slot.words();
     try testing.expectEqual(@as(u32, 1), w[0x700 / 4]);
     try testing.expectEqual(@as(u32, 2), w[0x710 / 4]);
-    const t0 = @as(u64, w[0x70c / 4]) << 32 | w[0x708 / 4];
-    const t1 = @as(u64, w[0x71c / 4]) << 32 | w[0x718 / 4];
+    const t0 = (@as(u64, w[0x70c / 4]) << 32) | w[0x708 / 4];
+    const t1 = (@as(u64, w[0x71c / 4]) << 32) | w[0x718 / 4];
     try testing.expect(t1 > t0);
     try testing.expectEqual(@as(u32, 99), w[0x780 / 4]);
     try testing.expectEqual(push.TIMESTAMP_HZ, d.timestamp_hz);

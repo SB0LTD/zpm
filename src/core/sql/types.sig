@@ -2779,7 +2779,7 @@ pub fn Values(comptime config: Config) type {
                 // network_cmp ignores the cidr flag; so does the hash.
                 .inet => |*address| {
                     mix(&code, tag);
-                    mix(&code, @as(u64, address.family) << 8 | address.bits);
+                    mix(&code, (@as(u64, address.family) << 8) | address.bits);
                     for (address.address) |byte| code = (code ^ byte) *% 1099511628211;
                 },
                 .macaddr => |*bytes| {

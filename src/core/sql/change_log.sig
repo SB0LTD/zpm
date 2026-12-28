@@ -1488,7 +1488,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
 
             fn position(self: *const PageOverlay, key: LargePages.Key) Error!usize {
                 const id = key.rowId();
-                var at: usize = @intCast((id *% 0x9e3779b97f4a7c15 ^ (id >> 29)) % cap);
+                var at: usize = @intCast(((id *% 0x9e3779b97f4a7c15) ^ (id >> 29)) % cap);
                 for (0..cap) |_| {
                     if (self.items[at].key == 0 or self.items[at].key == id) return at;
                     at = (at + 1) % cap;

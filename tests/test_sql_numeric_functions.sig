@@ -288,7 +288,7 @@ fn md5Hex(bytes:[]const u8) [32]u8 {
 }
 fn longCase(case:LongCase) !void {
     try longRun(&long_db,case.sql);
-    try check(lr.row_count==1 and lr.row(0)[0]==.numeric or lr.row(0)[0]==.text);
+    try check((lr.row_count==1 and lr.row(0)[0]==.numeric) or lr.row(0)[0]==.text);
     const text=try longCellText(&lr.row(0)[0]);
     const hex=md5Hex(text);
     if(text.len!=case.length or !std.mem.eql(u8,&hex,case.md5))std.debug.print("{s}: length {d} md5 {s}, expected {d} {s}\n  got {s}\n",.{case.sql[0..@min(case.sql.len,160)],text.len,&hex,case.length,case.md5,text[0..@min(text.len,200)]});

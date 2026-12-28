@@ -2608,7 +2608,7 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         inline fn entryKey(n: []const u32, i: usize) u64 {
-            return @as(u64, n[key_at + 2 * i + 1]) << 32 | n[key_at + 2 * i];
+            return (@as(u64, n[key_at + 2 * i + 1]) << 32) | n[key_at + 2 * i];
         }
 
         inline fn entryRef(n: []const u32, i: usize) u32 {
@@ -4339,7 +4339,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// from 0, as heap_getsysattr reads t_cid.
         pub fn systemValues(table: *const Table, version: u32, out: []V.Cell) void {
             const per_page = heapTuplesPerPage(table);
-            out[0] = .{ .tid = @as(u64, version / per_page) << 16 | (version % per_page + 1) };
+            out[0] = .{ .tid = (@as(u64, version / per_page) << 16) | (version % per_page + 1) };
             const entry = &table.versions[version];
             const xmin: u32 = if (entry.pendingCreation()) |change| pendingXid(change.tx) else @truncate(entry.creationCsn());
             const xmax: u32 = if (!entry.hasDeletion()) 0 else if (entry.pendingDeletion()) |change| pendingXid(change.tx) else @truncate(entry.deletionCsn());

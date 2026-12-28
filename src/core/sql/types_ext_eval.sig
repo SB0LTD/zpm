@@ -166,7 +166,7 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                         }
                         line += 4;
                         const rest = data.len - index;
-                        const word: u32 = @as(u32, data[index]) << 16 | (if (rest > 1) @as(u32, data[index + 1]) << 8 else 0) | (if (rest > 2) @as(u32, data[index + 2]) else 0);
+                        const word: u32 = (@as(u32, data[index]) << 16) | (if (rest > 1) @as(u32, data[index + 1]) << 8 else 0) | (if (rest > 2) @as(u32, data[index + 2]) else 0);
                         try out.byte(base64_alphabet[word >> 18]);
                         try out.byte(base64_alphabet[(word >> 12) & 63]);
                         try out.byte(if (rest > 1) base64_alphabet[(word >> 6) & 63] else '=');

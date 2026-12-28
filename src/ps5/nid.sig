@@ -66,11 +66,11 @@ pub fn parse(s: []const u8) ?Nid {
     inline for (0..10) |i| {
         const v = values[s[i]];
         if (v == 0xff) return null;
-        n = n << 6 | v;
+        n = (n << 6) | v;
     }
     const last = values[s[10]];
     if (last == 0xff or last & 3 != 0) return null;
-    return n << 4 | last >> 2;
+    return (n << 4) | (last >> 2);
 }
 
 /// A library or module index after a `#`: digits of the same alphabet, most
@@ -82,7 +82,7 @@ pub fn parseIndex(s: []const u8) ?u32 {
     for (s) |c| {
         const v = values[c];
         if (v == 0xff) return null;
-        n = n << 6 | v;
+        n = (n << 6) | v;
     }
     return n;
 }

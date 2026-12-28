@@ -112,7 +112,7 @@ pub fn Domain(comptime Io: type) type {
         // ── Configuration space behind it ───────────────────────────────
 
         fn where(self: *Self, bus: u16, dev: u5, func: u3) u32 {
-            return @as(u32, bus - self.first) << 20 | @as(u32, dev) << 15 | @as(u32, func) << 12;
+            return (@as(u32, bus - self.first) << 20) | (@as(u32, dev) << 15) | (@as(u32, func) << 12);
         }
         /// (its configuration writes are posted: a read brings them home)
         fn put32(self: *Self, at: u32, v: u32) void {
@@ -131,7 +131,7 @@ pub fn Domain(comptime Io: type) type {
                 if (at < 0x40) return 0;
                 const head = self.io.read32(f + at);
                 if (head & 0xff == id) return at;
-                at = head >> 8 & 0xfc;
+                at = (head >> 8) & 0xfc;
             }
             return 0;
         }
@@ -166,7 +166,7 @@ pub fn Domain(comptime Io: type) type {
             if (self.window + self.window_bytes > 1 << 32) return self.refuse("a memory window above 4 GiB");
             const buses: u16 = @intCast(@min(self.config_bytes >> 20, 256));
             var setting: u32 = 0;
-            if (self.io.own32(VMCAP) & 1 != 0) setting = self.io.own32(VMCONFIG) >> 8 & 3;
+            if (self.io.own32(VMCAP) & 1 != 0) setting = (self.io.own32(VMCONFIG) >> 8) & 3;
             self.first = switch (setting) {
                 0 => 0,
                 1 => 0x80,
@@ -201,7 +201,7 @@ pub fn Domain(comptime Io: type) type {
                 while (n < functions) : (n += 1) {
                     const f = self.where(bus, @intCast(d), @intCast(n));
                     if (!present(self.io.read32(f))) continue;
-                    if (n == 0 and self.io.read32(f + 0xc) >> 23 & 1 != 0) functions = 8;
+                    if (n == 0 and (self.io.read32(f + 0xc) >> 23) & 1 != 0) functions = 8;
                     if (self.powerOn(f)) woken = true;
                 }
             }
@@ -226,7 +226,7 @@ pub fn Domain(comptime Io: type) type {
                     const header = self.io.read32(f + 0xc) >> 16;
                     if (n == 0 and header & 0x80 != 0) functions = 8;
                     if (header & 0x7f != 1) continue;
-                    self.command(f, @as(u16, @truncate(self.io.read32(f + 4))) & 0x0440 | 0x0400);
+                    self.command(f, (@as(u16, @truncate(self.io.read32(f + 4))) & 0x0440) | 0x0400);
                     // I/O and prefetchable windows shut, the memory one for
                     // now (base above limit).
                     self.put32(f + 0x30, 0x0000_ffff);
@@ -276,18 +276,18 @@ pub fn Domain(comptime Io: type) type {
             const secondary = self.next_bus;
             self.next_bus += 1;
             const timer = self.io.read32(f + 0x18) & 0xff00_0000;
-            self.put32(f + 0x18, timer | @as(u32, self.bus_end) << 16 | @as(u32, secondary) << 8 | bus);
+            self.put32(f + 0x18, timer | (@as(u32, self.bus_end) << 16) | (@as(u32, secondary) << 8) | bus);
             const from = std.mem.alignForward(u64, self.next_at, 1 << 20);
             if (self.answers(f, secondary)) {
                 self.next_at = from;
                 self.visit(secondary, depth + 1, above.below(attach.bridge(&Config{ .io = self.io, .f = f })));
             }
-            self.put32(f + 0x18, timer | @as(u32, self.next_bus - 1) << 16 | @as(u32, secondary) << 8 | bus);
+            self.put32(f + 0x18, timer | (@as(u32, self.next_bus - 1) << 16) | (@as(u32, secondary) << 8) | bus);
             if (self.next_at <= from) return;
             const to = std.mem.alignForward(u64, self.next_at, 1 << 20);
             self.next_at = to;
-            self.put32(f + 0x20, @as(u32, @intCast((to - 1) >> 20)) << 20 | @as(u32, @intCast(from >> 20)) << 4);
-            self.command(f, @as(u16, @truncate(self.io.read32(f + 4))) & 0x0440 | 0x0406);
+            self.put32(f + 0x20, (@as(u32, @intCast((to - 1) >> 20)) << 20) | (@as(u32, @intCast(from >> 20)) << 4));
+            self.command(f, (@as(u16, @truncate(self.io.read32(f + 4))) & 0x0440) | 0x0406);
         }
 
         /// Whether a device is on the bus just numbered; one that the port
@@ -299,10 +299,10 @@ pub fn Domain(comptime Io: type) type {
             if (express == 0) return true;
             // Only a slot's port (root 4, a switch's downstream 6) has its
             // one device at 0; a switch's inside starts where it likes.
-            const port = self.io.read32(f + express) >> 20 & 0xf;
+            const port = (self.io.read32(f + express) >> 20) & 0xf;
             if (port != 4 and port != 6) return true;
             // Link Status: the data link layer is up; Slot Status: presence.
-            if (self.io.read32(f + express + 0x10) >> 29 & 1 == 0 and self.io.read32(f + express + 0x18) >> 22 & 1 == 0) return false;
+            if ((self.io.read32(f + express + 0x10) >> 29) & 1 == 0 and (self.io.read32(f + express + 0x18) >> 22) & 1 == 0) return false;
             const until = @min(self.io.nowUs() +| 1_000_000, self.deadline);
             while (self.io.nowUs() < until) {
                 self.io.delay(10_000);

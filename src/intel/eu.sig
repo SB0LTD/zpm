@@ -261,7 +261,7 @@ pub fn immD(x: i32) Operand {
 }
 /// A 16-bit immediate, which the hardware wants in both halves.
 pub fn immUw(x: u16) Operand {
-    return .{ .file = .imm, .ty = .uw, .imm = @as(u32, x) << 16 | x };
+    return .{ .file = .imm, .ty = .uw, .imm = (@as(u32, x) << 16) | x };
 }
 pub fn immF(bits: u32) Operand {
     return .{ .file = .imm, .ty = .f, .imm = bits };
@@ -325,7 +325,7 @@ pub const Swsb = struct {
     /// a distance with a token: on an out-of-order instruction the token is
     /// taken, on any other its destination is waited for
     pub fn both(n: u3, id: u4) u8 {
-        return 0x80 | @as(u8, n) << 4 | id;
+        return 0x80 | (@as(u8, n) << 4) | id;
     }
 
     pub const Mode = enum { none, set, dst, src };
@@ -474,7 +474,7 @@ const Codec = struct {
                 x.* = .imm;
                 return;
             }
-            if (if (c.reading) ia != null and c.w >> ia.? & 1 != 0 else indirect) {
+            if (if (c.reading) ia != null and (c.w >> ia.?) & 1 != 0 else indirect) {
                 x.* = .grf;
                 return;
             }
@@ -524,7 +524,7 @@ pub fn encode(gen: Gen, in: *const Inst) Error![4]u32 {
 
 pub fn decode(gen: Gen, words: [4]u32) Error!Inst {
     const n: u8 = @truncate(words[0] & 0x7f);
-    if (words[0] >> 29 & 1 != 0) return error.Compacted;
+    if ((words[0] >> 29) & 1 != 0) return error.Compacted;
     const op = for (std.enums.values(Op)) |o| {
         if (has(gen, o) and opcodeNumber(gen, o) == n) break o;
     } else return error.UnknownOpcode;
@@ -614,7 +614,7 @@ fn controls(c: *Codec, in: *Inst, f: Form) void {
         c.flag(&in.nomask, 34);
         if (f == .send or f == .sends) c.flag(&in.eot, 127);
     }
-    if (c.reading) in.group = @intCast(quarter << 1 | nibble);
+    if (c.reading) in.group = @intCast((quarter << 1) | nibble);
 }
 
 /// Bits of a register's number and byte, or of an address register and
@@ -635,7 +635,7 @@ fn place(c: *Codec, o: *Operand, mode: u7, nr: [2]u7, sub: [2]u7, ia: [2]u7, off
         var high = x >> 9;
         c.raw(&low, off[0], off[1]);
         c.raw(&high, top, top);
-        x = high << 9 | low;
+        x = (high << 9) | low;
     } else c.raw(&x, off[0], off[1]);
     if (c.reading) {
         o.sub = @intCast(s << 1);
@@ -665,7 +665,7 @@ fn immediate(c: *Codec, o: *Operand) void {
             var lo = o.imm & 0xffff_ffff;
             c.raw(&hi, 95, 64);
             c.raw(&lo, 127, 96);
-            if (c.reading) o.imm = hi << 32 | lo;
+            if (c.reading) o.imm = (hi << 32) | lo;
         } else c.raw(&o.imm, 127, 64);
     } else c.raw(&o.imm, 127, 96);
 }
@@ -869,7 +869,7 @@ fn ternary1(c: *Codec, in: *Inst) void {
             var lo = v & 1;
             c.raw(&hi, 43, 43);
             c.raw(&lo, 35, 35);
-            v = hi << 1 | lo;
+            v = (hi << 1) | lo;
         } else c.raw(&v, 68, 67);
         if (c.reading) Fn.fromVs(c, s0, v);
         c.flag(&s0.neg, if (g12) 45 else 38);
@@ -891,7 +891,7 @@ fn ternary1(c: *Codec, in: *Inst) void {
             var lo = v & 1;
             c.raw(&hi, 91, 91);
             c.raw(&lo, 83, 83);
-            v = hi << 1 | lo;
+            v = (hi << 1) | lo;
         } else c.raw(&v, 89, 88);
         if (c.reading) Fn.fromVs(c, s1, v);
     }
@@ -985,13 +985,13 @@ fn sends9(c: *Codec, in: *Inst) void {
     in.src[0].file = .grf;
     c.int(u8, &in.src[0].nr, 76, 69);
     var hi: u64 = in.ex_desc >> 16;
-    var len: u64 = in.ex_desc >> 6 & 0xf;
+    var len: u64 = (in.ex_desc >> 6) & 0xf;
     c.raw(&hi, 95, 80);
     c.raw(&len, 67, 64);
     var d: u64 = in.desc;
     c.raw(&d, 126, 96);
     if (c.reading) {
-        in.ex_desc = @intCast(hi << 16 | len << 6);
+        in.ex_desc = @intCast((hi << 16) | (len << 6));
         in.desc = @intCast(d);
     }
 }
@@ -1025,7 +1025,7 @@ fn send12(c: *Codec, in: *Inst) void {
         var got: u32 = 0;
         for (pair[0]) |p| {
             const mask = (@as(u32, 1) << @intCast(p.hi - p.lo + 1)) - 1;
-            var v: u64 = was >> p.at & mask;
+            var v: u64 = (was >> p.at) & mask;
             c.raw(&v, p.hi, p.lo);
             got |= @as(u32, @intCast(v)) << p.at;
         }
@@ -1294,7 +1294,7 @@ test "eu: what a generation does not have is refused" {
     try std.testing.expectError(error.UnknownOpcode, encode(.gen9, &.{ .op = .dp4a }));
     try std.testing.expectError(error.UnknownOpcode, encode(.gen8, &.{ .op = .sends }));
     try std.testing.expectError(error.UnknownOpcode, encode(.gen12, &.{ .op = .wait }));
-    try std.testing.expectError(error.Compacted, decode(.gen9, .{ 1 << 29 | 1, 0, 0, 0 }));
+    try std.testing.expectError(error.Compacted, decode(.gen9, .{ (1 << 29) | 1, 0, 0, 0 }));
     // no byte immediates, no immediate in an align16 ternary
     try std.testing.expectError(error.BadField, encode(.gen9, &.{ .op = .mov, .dst = dstGrf(1, .ud), .src = .{ .{ .file = .imm, .ty = .ub, .imm = 1 }, .{}, .{} } }));
     try std.testing.expectError(error.BadField, encode(.gen9, &.{ .op = .mad, .dst = dstGrf(1, .f), .src = .{ grf(2, .f, Region.v8), immF(0), grf(4, .f, Region.v8) } }));

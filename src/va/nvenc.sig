@@ -1560,7 +1560,7 @@ test "nvenc: the input's tiling is tiling.tile's, padded at the right edge" {
             const w = c[0];
             const h = c[1];
             const pitch: usize = 200;
-            for (&tile_src, 0..) |*p, i| p.* = @truncate(i *% 2654435761 >> 9);
+            for (&tile_src, 0..) |*p, i| p.* = @truncate((i *% 2654435761) >> 9);
             const plane = tiling.Plane.of(w, h);
             @memset(tile_a[0..plane.bytes()], 0);
             @memset(tile_b[0..plane.bytes()], 0);

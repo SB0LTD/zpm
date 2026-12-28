@@ -558,10 +558,10 @@ const Gen = struct {
             k.loop();
         }
         while (true) {
-            const one = rd.next() catch {
+            const one = (rd.next() catch {
                 _ = g.fail("a damaged instruction", .{});
                 return;
-            } orelse break;
+            }) orelse break;
             g.inst(&one);
             if (g.failed) return;
         }

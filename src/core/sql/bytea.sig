@@ -48,7 +48,7 @@ pub fn parse(input: []const u8, out: []u8) Error!usize {
             const high = try hexDigit(byte);
             if (index + 1 == input.len) return error.InvalidParameterValue;
             const low = try hexDigit(input[index + 1]);
-            try put(out, &at, high << 4 | low);
+            try put(out, &at, (high << 4) | low);
             index += 2;
         }
         return at;
@@ -60,7 +60,7 @@ pub fn parse(input: []const u8, out: []u8) Error!usize {
             try put(out, &at, byte);
             index += 1;
         } else if (index + 3 < input.len and input[index + 1] >= '0' and input[index + 1] <= '3' and octal(input[index + 2]) and octal(input[index + 3])) {
-            try put(out, &at, (input[index + 1] - '0') << 6 | (input[index + 2] - '0') << 3 | (input[index + 3] - '0'));
+            try put(out, &at, ((input[index + 1] - '0') << 6) | ((input[index + 2] - '0') << 3) | (input[index + 3] - '0'));
             index += 4;
         } else if (index + 1 < input.len and input[index + 1] == '\\') {
             try put(out, &at, '\\');

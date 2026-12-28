@@ -1179,7 +1179,7 @@ fn extended(client: *Client, bytes: []const u8, state: *[5]u8) !bool {
 /// A RowDescription body parses to exactly its length.
 fn wellFormedRowDescription(body: []const u8) !void {
     try check(body.len >= 2);
-    const fields = @as(usize, body[0]) << 8 | body[1];
+    const fields = (@as(usize, body[0]) << 8) | body[1];
     var at: usize = 2;
     for (0..fields) |_| {
         const end = std.mem.indexOfScalarPos(u8, body, at, 0) orelse return error.CopyContractFailed;
@@ -1445,7 +1445,7 @@ fn preparedStatements() !void {
         const reply = try a.handle(buffer[at..used]);
         var frames: Frames = .{ .bytes = output[0..reply.written] };
         while (try frames.next()) |f| if (f.tag == 'T') {
-            described = @as(u16, f.body[0]) << 8 | f.body[1];
+            described = (@as(u16, f.body[0]) << 8) | f.body[1];
         };
         try check(sqlstate(output[0..reply.written]) == null);
         at += reply.consumed;

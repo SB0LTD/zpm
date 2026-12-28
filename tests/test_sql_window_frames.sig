@@ -34,7 +34,7 @@ fn reject(q:[]const u8,wanted:sql.Error) !void {
 const Cancel=struct {remaining:usize,fn poll(raw:?*anyopaque) sql.Error!void {
     const self:*Cancel=@ptrCast(@alignCast(raw.?));if(self.remaining==0) return error.QueryCanceled;self.remaining-=1;
 }};
-fn dataValue(i:usize) ?i64 {return if(i%13==0) null else @as(i64,@intCast(i*97%211))-100;}
+fn dataValue(i:usize) ?i64 {return if(i%13==0) null else @as(i64,@intCast((i*97)%211))-100;}
 pub fn main() !void {
     try run("CREATE TABLE fact(id INTEGER PRIMARY KEY,k INTEGER,v INTEGER)");
     try run("INSERT INTO fact VALUES(1,1,10),(2,1,10),(3,1,30),(4,2,5),(5,2,NULL),(6,NULL,7),(7,3,NULL),(8,3,NULL)");

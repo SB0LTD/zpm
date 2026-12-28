@@ -2911,7 +2911,7 @@ fn testMatrixOn(where: enum { interp, rtx, adreno }, caps: Caps, lay: Layout, fo
     const out_off: u32 = 32;
     const w = T.a[w_off..][0 .. rows * row_bytes];
     var seed: u32 = 99 + rows + blocks * 7 + tokens;
-    for (w, 0..) |*byte, i| byte.* = @truncate(lcg(&seed) >> 13 ^ i);
+    for (w, 0..) |*byte, i| byte.* = @truncate((lcg(&seed) >> 13) ^ i);
     for (0..rows * blocks) |blk| {
         const base = blk * block_bytes;
         switch (format) {
@@ -3195,7 +3195,7 @@ test "exp: the CPU's @exp is compiler_rt's expf (expRef's bits); the kernels' to
     }
     var sweep: u32 = 1;
     for (0..2_000_000) |_| {
-        const bits = (lcg(&sweep) & 0x7fffffff) % 0x42d00000 | (lcg(&sweep) & 0x80000000);
+        const bits = ((lcg(&sweep) & 0x7fffffff) % 0x42d00000) | (lcg(&sweep) & 0x80000000);
         const v: f32 = @bitCast(bits);
         if (@as(u32, @bitCast(expRef(v))) != @as(u32, @bitCast(@exp(v)))) mismatches += 1;
     }

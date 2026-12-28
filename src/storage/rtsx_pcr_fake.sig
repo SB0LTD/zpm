@@ -138,7 +138,7 @@ pub const Chip = struct {
             0x00 => self.list_at,
             0x08 => self.data_at,
             0x10 => self.window,
-            0x14 => self.pending & (self.enabled | 0xffff) | (if (self.inserted) @as(u32, 1 << 16) else 0) | (if (self.write_protected) @as(u32, 1 << 19) else 0),
+            0x14 => (self.pending & (self.enabled | 0xffff)) | (if (self.inserted) @as(u32, 1 << 16) else 0) | (if (self.write_protected) @as(u32, 1 << 19) else 0),
             0x18 => self.enabled,
             else => blk: {
                 self.bad("unknown register read", at);
@@ -156,19 +156,19 @@ pub const Chip = struct {
                 self.list_at = v;
             },
             0x04 => {
-                if (v & 1 << 28 != 0) {
+                if (v & (1 << 28) != 0) {
                     self.waiting_dma = false;
                     return;
                 }
                 if (v >> 30 != 3) return self.bad("list started without the answer bit", v);
                 const bytes = v & 0xffffff;
                 if (bytes == 0 or bytes > 1024 or bytes % 4 != 0) return self.bad("list length", bytes);
-                if (self.pending & (1 << 29 | 1 << 28) != 0) self.bad("list started over an unread result", self.pending);
+                if (self.pending & ((1 << 29) | (1 << 28)) != 0) self.bad("list started over an unread result", self.pending);
                 self.list_len = bytes / 4;
                 const src: [*]const u32 = @ptrCast(@alignCast(self.bytesAt(self.list_at)));
                 @memcpy(self.list[0..self.list_len], src[0..self.list_len]);
                 self.waiting_dma = false;
-                for (self.list[0..self.list_len]) |e| if (e >> 30 == 1 and e >> 16 & 0x3fff == 0x3e2c and e & 0x101 == 0x101) {
+                for (self.list[0..self.list_len]) |e| if (e >> 30 == 1 and (e >> 16) & 0x3fff == 0x3e2c and e & 0x101 == 0x101) {
                     self.waiting_dma = true;
                 };
                 if (!self.waiting_dma) self.execute(0, false);
@@ -178,11 +178,11 @@ pub const Chip = struct {
                 self.data_at = v;
             },
             0x0c => {
-                if (v & 1 << 28 != 0) return;
+                if (v & (1 << 28) != 0) return;
                 if (v >> 31 == 0) return self.bad("DMA control without the start bit", v);
                 if (!self.waiting_dma) return self.bad("DMA started without its list", v);
                 self.waiting_dma = false;
-                self.execute(v & 0xffffff, v & 1 << 29 != 0);
+                self.execute(v & 0xffffff, v & (1 << 29) != 0);
             },
             0x10 => self.byteAccess(v),
             0x14 => {
@@ -206,8 +206,8 @@ pub const Chip = struct {
 
     fn byteAccess(self: *Chip, v: u32) void {
         if (v >> 31 == 0) return self.bad("register window without the start bit", v);
-        const a: u16 = @intCast((v >> 16 & 0x3fff) | 0xc000);
-        if (v & 1 << 30 == 0) {
+        const a: u16 = @intCast(((v >> 16) & 0x3fff) | 0xc000);
+        if (v & (1 << 30) == 0) {
             self.window = self.load(a);
             return;
         }
@@ -229,7 +229,7 @@ pub const Chip = struct {
         p.* = (before & ~mask) | (value & mask);
         switch (a) {
             0xfe3c => if (p.* == 0x81) {
-                self.phy[self.r(0xfe3f).* & 31] = @as(u16, self.r(0xfe3e).*) << 8 | self.r(0xfe3d).*;
+                self.phy[self.r(0xfe3f).* & 31] = (@as(u16, self.r(0xfe3e).*) << 8) | self.r(0xfe3d).*;
             } else self.bad("PHY control", p.*),
             // The clock may only change with the switch-over bit set.
             0xfc0f, 0xfc03 => if (before != p.* and self.r(0xfc02).* & 1 == 0 and self.r(0xfd69).* & 4 != 0) self.bad("clock changed under the card", a),
@@ -274,10 +274,10 @@ pub const Chip = struct {
         const n: u32 = self.r(0xfc0f).*;
         const div: u32 = self.r(0xfc03).* >> 4;
         if (n < 80 or n > 208 or div < 1 or div > 4) {
-            self.bad("clock generator out of range", n << 8 | div);
+            self.bad("clock generator out of range", (n << 8) | div);
             return 0;
         }
-        const core = (n + 2) * 1_000_000 >> @intCast(div - 1);
+        const core = ((n + 2) * 1_000_000) >> @intCast(div - 1);
         // (SD 2.0 mode: half the generator)
         const card = if (self.r(0xfda0).* & 0x0c == 0) core / 2 else core;
         return switch (self.r(0xfda0).* >> 6) {
@@ -298,7 +298,7 @@ pub const Chip = struct {
         const out = self.bytesAt(self.list_at);
         var answered: usize = 0;
         for (self.list[0..self.list_len]) |e| {
-            const a: u16 = @intCast((e >> 16 & 0x3fff) | 0xc000);
+            const a: u16 = @intCast(((e >> 16) & 0x3fff) | 0xc000);
             const mask: u8 = @truncate(e >> 8);
             const value: u8 = @truncate(e);
             switch (e >> 30) {
@@ -348,7 +348,7 @@ pub const Chip = struct {
         if (f > limit) self.bad("clock too fast for the card", f);
         if (f < 100_000) self.bad("clock too slow", f);
         const early = self.r(0xfda8).* & 0x10 != 0 and self.r(0xfda7).* & 0x08 != 0;
-        if (early != (c.high_speed and f > 25_000_000 or early and c.high_speed)) self.bad("sample point not the card's timing", f);
+        if (early != ((c.high_speed and f > 25_000_000) or (early and c.high_speed))) self.bad("sample point not the card's timing", f);
         if (data) {
             if (@as(u8, if (c.wide) 1 else 0) != self.r(0xfda0).* & 3) return error.Crc;
             if (self.damage > 0) {
@@ -361,8 +361,8 @@ pub const Chip = struct {
 
     fn transfer(self: *Chip, mode: u8, dma_len: u32, dma_read: bool) Trouble!void {
         if (!self.inserted) return error.Silent;
-        const blocks = @as(u32, self.r(0xfdb2).*) << 8 | self.r(0xfdb1).*;
-        const bytes = @as(u32, self.r(0xfdb0).*) << 8 | self.r(0xfdaf).*;
+        const blocks = (@as(u32, self.r(0xfdb2).*) << 8) | self.r(0xfdb1).*;
+        const bytes = (@as(u32, self.r(0xfdb0).*) << 8) | self.r(0xfdaf).*;
         const cfg2 = self.r(0xfda1).*;
         const c = &self.card;
         switch (mode) {
@@ -371,14 +371,14 @@ pub const Chip = struct {
                 try self.lineCheck(false);
                 var answer: [17]u8 = undefined;
                 const kind = try self.obey(&answer);
-                if (kind != cfg2) self.bad("response type", @as(u32, self.index()) << 16 | @as(u32, cfg2) << 8 | kind);
+                if (kind != cfg2) self.bad("response type", (@as(u32, self.index()) << 16) | (@as(u32, cfg2) << 8) | kind);
                 if (kind == 0x02) @memcpy(self.regs[0..16], answer[0..16]) else if (kind != 0x04) {
                     for (0..5) |i| self.r(@intCast(0xfda9 + i)).* = answer[i];
                 }
             },
             0x8c => { // command, response, one short block into the small buffer
                 if (cfg2 != 0x01) self.bad("read settings", cfg2);
-                if (blocks != 1 or bytes == 0 or bytes > 512) self.bad("short read size", blocks << 16 | bytes);
+                if (blocks != 1 or bytes == 0 or bytes > 512) self.bad("short read size", (blocks << 16) | bytes);
                 try self.lineCheck(false);
                 var answer: [17]u8 = undefined;
                 const app = c.app;
@@ -428,7 +428,7 @@ pub const Chip = struct {
                     if (!c.write_many) self.bad("many blocks after CMD24", blocks);
                 } else {
                     if (cfg2 != 0) self.bad("write settings", cfg2);
-                    if (blocks != 1 or bytes != 512 or c.write_many) self.bad("short write size", blocks << 16 | bytes);
+                    if (blocks != 1 or bytes != 512 or c.write_many) self.bad("short write size", (blocks << 16) | bytes);
                 }
                 try self.lineCheck(true);
                 const src = if (self.r(0xfd5b).* & 1 == 0) self.bytesAt(self.data_at) else self.regs[0..512].ptr;
@@ -454,7 +454,7 @@ pub const Chip = struct {
     fn dmaCheck(self: *Chip, blocks: u32, bytes: u32, len: u32, want_read: bool, is_read: bool) Trouble!void {
         if (bytes != 512 or blocks == 0) self.bad("block size", bytes);
         if (blocks * 512 != len) self.bad("DMA length is not the blocks'", len);
-        const count = @as(u32, self.r(0xfe2b).*) << 24 | @as(u32, self.r(0xfe2a).*) << 16 | @as(u32, self.r(0xfe29).*) << 8 | self.r(0xfe28).*;
+        const count = (@as(u32, self.r(0xfe2b).*) << 24) | (@as(u32, self.r(0xfe2a).*) << 16) | (@as(u32, self.r(0xfe29).*) << 8) | self.r(0xfe28).*;
         if (count != len) self.bad("DMA count is not the length", count);
         const dir = self.r(0xfe2c).* & 2 != 0;
         if (dir != want_read or is_read != want_read) self.bad("DMA direction", 0);
@@ -483,7 +483,7 @@ pub const Chip = struct {
         return @truncate(v);
     }
     fn argument(self: *Chip) u32 {
-        return @as(u32, self.r(0xfdaa).*) << 24 | @as(u32, self.r(0xfdab).*) << 16 | @as(u32, self.r(0xfdac).*) << 8 | self.r(0xfdad).*;
+        return (@as(u32, self.r(0xfdaa).*) << 24) | (@as(u32, self.r(0xfdab).*) << 16) | (@as(u32, self.r(0xfdac).*) << 8) | self.r(0xfdad).*;
     }
 
     // ── The card: SD Physical Layer, 4.7 and 4.9 ────────────────────────
@@ -507,11 +507,11 @@ pub const Chip = struct {
             41 => {
                 if (c.mmc or c.state != .idle) return error.Silent;
                 if (arg & 0x00ff8000 == 0) self.bad("no voltage offered", arg);
-                if (arg & 1 << 30 != 0 and !c.version2) self.bad("high capacity offered to an old card", arg);
+                if (arg & (1 << 30) != 0 and !c.version2) self.bad("high capacity offered to an old card", arg);
                 c.asked += 1;
                 word = 0x00ff8000;
-                if (c.asked > c.starts_after and (!c.high_capacity or arg & 1 << 30 != 0)) {
-                    word |= 1 << 31 | if (c.high_capacity) @as(u32, 1 << 30) else 0;
+                if (c.asked > c.starts_after and (!c.high_capacity or arg & (1 << 30) != 0)) {
+                    word |= (1 << 31) | if (c.high_capacity) @as(u32, 1 << 30) else 0;
                     c.state = .ready;
                 }
                 kind = 0x05;
@@ -610,6 +610,6 @@ pub const Chip = struct {
 
     fn status(c: *Card) u32 {
         const busy = c.state == .programming or c.state == .receiving;
-        return c.errors | @as(u32, @backingInt(c.state)) << 9 | (if (busy) 0 else @as(u32, 1 << 8)) | if (c.locked) @as(u32, 1 << 25) else 0;
+        return c.errors | (@as(u32, @backingInt(c.state)) << 9) | (if (busy) 0 else @as(u32, 1 << 8)) | if (c.locked) @as(u32, 1 << 25) else 0;
     }
 };

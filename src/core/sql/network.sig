@@ -123,8 +123,8 @@ fn parseIpv6(input: []const u8, out: *Inet) Error!void {
             var v4: Inet = .{};
             try parseIpv4(text[at..], false, &v4);
             if (v4.bits != 32) return error.InvalidTextRepresentation;
-            words[count] = @as(u16, v4.address[0]) << 8 | v4.address[1];
-            words[count + 1] = @as(u16, v4.address[2]) << 8 | v4.address[3];
+            words[count] = (@as(u16, v4.address[0]) << 8) | v4.address[1];
+            words[count + 1] = (@as(u16, v4.address[2]) << 8) | v4.address[3];
             count += 2;
             at = text.len;
             break;
@@ -236,7 +236,7 @@ pub fn format(value: *const Inet, masked: bool, buffer: []u8) []const u8 {
         ipv4Text(&out, &value.address);
     } else {
         var words: [8]u16 = undefined;
-        for (0..8) |index| words[index] = @as(u16, value.address[index * 2]) << 8 | value.address[index * 2 + 1];
+        for (0..8) |index| words[index] = (@as(u16, value.address[index * 2]) << 8) | value.address[index * 2 + 1];
         // The longest run (two or more) of zero words becomes `::`.
         var best_base: ?usize = null;
         var best_len: usize = 0;
@@ -390,7 +390,7 @@ pub fn parseMac(input: []const u8) Error!Mac {
         }
         if (!ok or at != text.len or count != 12) continue;
         var out: Mac = undefined;
-        for (0..6) |index| out[index] = digits[index * 2] << 4 | digits[index * 2 + 1];
+        for (0..6) |index| out[index] = (digits[index * 2] << 4) | digits[index * 2 + 1];
         return out;
     }
     return error.InvalidTextRepresentation;
@@ -431,7 +431,7 @@ pub fn parseMac8(input: []const u8) Error!Mac8 {
         const low = hexValue(input[at + 1]) orelse return error.InvalidTextRepresentation;
         at += 2;
         if (count == 8) return error.InvalidTextRepresentation;
-        bytes[count] = high << 4 | low;
+        bytes[count] = (high << 4) | low;
         count += 1;
         if (at < input.len and (input[at] == ':' or input[at] == '-' or input[at] == '.')) {
             if (separator == 0) {
@@ -634,7 +634,7 @@ pub fn abbrevCidr(value: *const Inet, buffer: []u8) []const u8 {
                 }
             } else {
                 if (out.len != 0) out.byte(':');
-                out.hex(@as(u16, bytes[word * 2]) << 8 | bytes[word * 2 + 1]);
+                out.hex((@as(u16, bytes[word * 2]) << 8) | bytes[word * 2 + 1]);
             }
         }
     }

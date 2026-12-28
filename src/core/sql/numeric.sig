@@ -158,7 +158,7 @@ pub const View = struct {
 
     /// The coefficient digit of weight 10^position.
     pub fn digit(self: *const View, position: usize) u8 {
-        return @intCast(self.limb(position / W.limb_digits) / W.pow10_limb[position % W.limb_digits] % 10);
+        return @intCast((self.limb(position / W.limb_digits) / W.pow10_limb[position % W.limb_digits]) % 10);
     }
 
     /// The value's digit of weight 10^exponent.

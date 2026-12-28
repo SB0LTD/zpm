@@ -191,19 +191,19 @@ pub fn Reader(comptime Io: type) type {
             while (true) {
                 const v = self.io.read32(reg.HAIMR);
                 if (v == 0xffffffff) return error.Gone;
-                if (v & 1 << 31 == 0) return @truncate(v);
+                if (v & (1 << 31) == 0) return @truncate(v);
                 if (self.io.nowUs() > until) return error.Gone;
                 self.io.relax();
             }
         }
 
         pub fn get(self: *Self, at: u16) Error!u8 {
-            return self.window(1 << 31 | @as(u32, at & 0x3fff) << 16);
+            return self.window((1 << 31) | (@as(u32, at & 0x3fff) << 16));
         }
 
         /// The bits of `mask` in register `at` become those of `value`.
         fn set(self: *Self, at: u16, mask: u8, value: u8) Error!void {
-            const back = try self.window(3 << 30 | @as(u32, at & 0x3fff) << 16 | @as(u32, mask) << 8 | value);
+            const back = try self.window((3 << 30) | (@as(u32, at & 0x3fff) << 16) | (@as(u32, mask) << 8) | value);
             if (back != value) return error.Gone; // (the write is echoed)
         }
 
@@ -233,8 +233,8 @@ pub fn Reader(comptime Io: type) type {
             var strength: u2 = 3;
             var reversed = false;
             const s1 = self.io.config32(SETTING1);
-            if (s1 & 1 << 24 == 0) {
-                drive = 0x01 | @as(u8, @truncate(s1 >> 25 & 1)) << 6;
+            if (s1 & (1 << 24) == 0) {
+                drive = 0x01 | (@as(u8, @truncate((s1 >> 25) & 1)) << 6);
                 const s2 = self.io.config32(SETTING2);
                 strength = @truncate(s2 >> 5);
                 reversed = s2 & 0x4000 != 0;
@@ -374,7 +374,7 @@ pub fn Reader(comptime Io: type) type {
             const c = clockFor(hz);
             try self.set(chip.SD_CFG1, 0xc0, c.divide);
             try self.set(chip.CLK_CTL, 0x01, 0x01);
-            try self.set(chip.CLK_DIV, 0xff, c.div << 4 | c.mcu);
+            try self.set(chip.CLK_DIV, 0xff, (c.div << 4) | c.mcu);
             try self.set(chip.SSC_CTL1, 0x80, 0);
             try self.set(chip.SSC_CTL2, 0x07, c.depth);
             try self.set(chip.SSC_DIV_N, 0xff, c.n);
@@ -387,7 +387,7 @@ pub fn Reader(comptime Io: type) type {
 
         fn push(self: *Self, what: u32, at: u16, mask: u8, value: u8) void {
             const list: [*]volatile u32 = @ptrFromInt(self.mem.commands);
-            list[self.used] = what << 30 | @as(u32, at & 0x3fff) << 16 | @as(u32, mask) << 8 | value;
+            list[self.used] = (what << 30) | (@as(u32, at & 0x3fff) << 16) | (@as(u32, mask) << 8) | value;
             self.used += 1;
         }
 
@@ -425,7 +425,7 @@ pub fn Reader(comptime Io: type) type {
             self.ack();
             self.io.barrier();
             self.io.write32(reg.HCBAR, @intCast(self.mem.commands +% self.mem.bus));
-            self.io.write32(reg.HCBCTLR, self.used * 4 | START_CMD | AUTO_RESPONSE);
+            self.io.write32(reg.HCBCTLR, (self.used * 4) | START_CMD | AUTO_RESPONSE);
         }
 
         fn wait(self: *Self, limit_us: u64) Error!void {

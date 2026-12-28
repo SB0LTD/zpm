@@ -586,7 +586,7 @@ pub fn encodeOperand(o: *Out, x: Opnd) void {
         t |= @as(u32, @intFromEnum(x.mode)) << 2;
         switch (x.mode) {
             .mask => t |= @as(u32, x.mask) << 4,
-            .swizzle => t |= (@as(u32, x.swz[0]) | @as(u32, x.swz[1]) << 2 | @as(u32, x.swz[2]) << 4 | @as(u32, x.swz[3]) << 6) << 4,
+            .swizzle => t |= (@as(u32, x.swz[0]) | (@as(u32, x.swz[1]) << 2) | (@as(u32, x.swz[2]) << 4) | (@as(u32, x.swz[3]) << 6)) << 4,
             .select1 => t |= @as(u32, x.swz[0]) << 4,
         }
     }
