@@ -250,9 +250,6 @@ pub const Engine = struct {
     pub const stateRoom = Common.stateRoom;
     pub const push = Common.push;
     pub const pushWeight = Common.pushWeight;
-    pub const squareOne = Common.squareOne;
-    pub const squareOf = Common.squareOf;
-    pub const clampGradient = Common.clampGradient;
     pub const pullWeights = Common.pullWeights;
     pub const pull = Common.pull;
     const matrixBytes = Common.matrixBytes;
@@ -1484,6 +1481,18 @@ pub const Engine = struct {
     pub fn square(e: *Engine) Error!f64 {
         try e.gather();
         return Common.square(e);
+    }
+    pub fn squareOne(e: *Engine, param: usize) Error!f64 {
+        try e.gather();
+        return Common.squareOne(e, param);
+    }
+    pub fn squareOf(e: *Engine, which: []const bool) Error!f64 {
+        try e.gather();
+        return Common.squareOf(e, which);
+    }
+    pub fn clampGradient(e: *Engine, param: usize, top: f32) Error!void {
+        try e.gather();
+        return Common.clampGradient(e, param, top);
     }
     pub fn gradient(e: *Engine, param: usize, out: []f32) Error!void {
         try e.gather();
