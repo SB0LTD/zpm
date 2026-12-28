@@ -354,7 +354,9 @@ fn transactions() !void {
 fn session() !void {
     try run("SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci");
     try expect("SHOW VARIABLES LIKE 'collation_connection'", "collation_connection|utf8mb4_unicode_ci");
-    try run("SET @a = 2, @b = @a * 3");
+    try run("SET @a = 2, @c = 1");
+    try run("SET @b = @a * 3");
+    try fails("SET @c = 5, @b = @c", error.UnsupportedStatement);
     try expect("SELECT @a, @b", "2|6");
     try run("SET time_zone = '+02:00'");
     try expect("SELECT NOW()", "2026-12-28 12:20:30");

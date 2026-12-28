@@ -374,6 +374,7 @@ fn single(self: *const Translator) bool {
 
 fn setStatement(self: *Translator) Error!void {
     self.kind = .done;
+    const first = self.at;
     if (self.isWord("PASSWORD") or self.isWord("ROLE") or self.isWord("DEFAULT") or self.isWord("RESOURCE")) return self.unsupported("SET of accounts and roles");
     if (self.takeWord("NAMES")) {
         try names(self, true);
@@ -387,10 +388,30 @@ fn setStatement(self: *Translator) Error!void {
         if (!self.takeSymbol(.comma)) break;
     }
     try self.expectEnd();
+    try independent(self, first);
     if (self.step_count != 0) self.kind = .statement;
     if (self.control != .none) {
         // autocommit and the rest of the list: the steps run first.
         if (self.step_count == 0) self.kind = .control;
+    }
+}
+
+/// MySQL computes every value of a SET before it gives out the first; the
+/// steps here go one by one. The two differ only when a value reads a
+/// variable the same SET gave before it.
+fn independent(self: *Translator, first: usize) Error!void {
+    var at = first;
+    var given = first;
+    var depth: usize = 0;
+    while (at < self.token_count) : (at += 1) {
+        if (self.symbolAt(at, .lparen)) depth += 1;
+        if (self.symbolAt(at, .rparen)) depth -|= 1;
+        if (depth == 0 and self.symbolAt(at, .comma)) given = at;
+        if (self.tokens[at].kind != .user_variable or self.symbolAt(at + 1, .assign)) continue;
+        for (first..given) |before| {
+            if (self.tokens[before].kind == .user_variable and self.symbolAt(before + 1, .assign) and eql(self.text(before), self.text(at)))
+                return self.unsupported("SET that reads a variable it also sets (use two statements)");
+        }
     }
 }
 

@@ -771,7 +771,13 @@ pub const Translator = struct {
                         const next = try self.enumIndex(expr, end);
                         return if (target == .number or target == .integer) next else self.wrap(start, next, "(", suffix);
                     },
-                    .string, .set, .json, .binary => {
+                    .binary => if (self.bytesNumber(expr)) |number| {
+                        // 0x10 is 16 where a number is wanted.
+                        const from = self.len;
+                        try self.print("({d}{s}", .{ number, suffix });
+                        return self.moveInto(start, end, from);
+                    } else return self.convertRange(.{ .start = start, .ty = .{ .class = .string } }, try self.convertRange(expr, end, .text), target),
+                    .string, .set, .json => {
                         const closed = try self.convertRange(expr, end, .text);
                         if (self.stored) return self.wrap(start, closed, "(", if (target == .number) ")::numeric" else suffix);
                         return self.wrap(start, closed, "(mysql_num(", if (target == .number or target == .float) "))" else if (target == .integer) "))::bigint" else "))::numeric");
@@ -845,6 +851,18 @@ pub const Translator = struct {
         }
     }
 
+    /// The number a hexadecimal or bit literal is.
+    pub fn bytesNumber(self: *Self, expr: Expr) ?u64 {
+        const found = self.tokens[expr.token];
+        if (found.kind != .hex and found.kind != .bits) return null;
+        var bytes: [64]u8 = undefined;
+        const value = lexer.decodeBytes(found, self.source, &bytes) catch return null;
+        if (value.len > 8) return null;
+        var number: u64 = 0;
+        for (value) |byte| number = (number << 8) | byte;
+        return number;
+    }
+
     /// Moves the text made after `from` over out[start..end].
     pub fn moveInto(self: *Self, start: usize, end: usize, from: usize) Error!usize {
         const made = self.len - from;
@@ -878,14 +896,14 @@ pub const Translator = struct {
         var buffer: [48]u8 = undefined;
         var writer: dates.Writer = .{ .buffer = &buffer };
         if (target == .time) {
-            const micros = dates.parseTime(value) orelse return self.fail(error.InvalidTextRepresentation, "Incorrect TIME value: '{s}'", .{value[0..@min(value.len, 64)]});
+            const micros = dates.parseTime(value) orelse return self.fail(error.InvalidDatetimeFormat, "Incorrect TIME value: '{s}'", .{value[0..@min(value.len, 64)]});
             if (micros < 0 or micros >= 86400000000) return self.unsupported("TIME value outside 00:00:00 to 23:59:59.999999");
             dates.writeTime(&writer, micros);
             try self.print("TIME '{s}'", .{writer.slice()});
         } else {
             const parsed = dates.parse(value) orelse {
                 const name = if (target == .date) "DATE" else "DATETIME";
-                return self.fail(error.InvalidTextRepresentation, "Incorrect {s} value: '{s}'", .{ name, value[0..@min(value.len, 64)] });
+                return self.fail(error.InvalidDatetimeFormat, "Incorrect {s} value: '{s}'", .{ name, value[0..@min(value.len, 64)] });
             };
             if (target == .date and !parsed.zero()) dates.writeDate(&writer, &parsed) else dates.writeDateTime(&writer, &parsed);
             if (parsed.offset) |minutes| {
@@ -1446,8 +1464,9 @@ pub const Translator = struct {
     }
 
     fn arithmetic(self: *Self, left: Expr, right: Expr, operator: []const u8) Error!Expr {
-        try self.convert(right, .number);
-        var middle = try self.convertRange(left, right.start, .number);
+        // A string is a double in arithmetic, whatever it looks like.
+        try self.convert(right, if (right.literal == .string) .float else .number);
+        var middle = try self.convertRange(left, right.start, if (left.literal == .string) .float else .number);
         const integer = (left.ty.class == .integer or left.ty.class == .boolean) and (right.ty.class == .integer or right.ty.class == .boolean);
         // MySQL computes in 64 bits whatever the columns' widths.
         if (integer and !left.ty.wide and !right.ty.wide) middle = try self.wrap(left.start, middle, "(", ")::bigint");
@@ -3362,7 +3381,7 @@ pub const Translator = struct {
                 }
                 if (expr.literal == .number and column.ty.class == .enumeration) {
                     const position = std.fmt.parseInt(usize, self.text(expr.token), 10) catch 0;
-                    const label = self.labelNumber(column.ty.domain, position) orelse return self.fail(error.CheckViolation, "Data truncated for column '{s}' at row 1", .{column.name});
+                    const label = self.labelNumber(column.ty.domain, position) orelse return self.fail(error.InvalidTextRepresentation, "Data truncated for column '{s}' at row 1", .{column.name});
                     self.len = start;
                     try self.put("'");
                     try self.put(label);
@@ -3379,7 +3398,7 @@ pub const Translator = struct {
                 };
                 if (expr.literal == .number and column.ty.class != .time) {
                     const value = self.text(expr.token);
-                    const parsed = dates.parse(value) orelse if (std.mem.eql(u8, value, "0")) dates.DateTime{} else return self.fail(error.InvalidTextRepresentation, "Incorrect {s} value: '{s}' for column '{s}' at row 1", .{ if (target == .date) "date" else "datetime", value, column.name });
+                    const parsed = dates.parse(value) orelse if (std.mem.eql(u8, value, "0")) dates.DateTime{} else return self.fail(error.InvalidDatetimeFormat, "Incorrect {s} value: '{s}' for column '{s}' at row 1", .{ if (target == .date) "date" else "datetime", value, column.name });
                     var buffer: [48]u8 = undefined;
                     var writer: dates.Writer = .{ .buffer = &buffer };
                     dates.writeDateTime(&writer, &parsed);
@@ -3390,9 +3409,9 @@ pub const Translator = struct {
                     const value = try self.stringAt(expr.token);
                     if (dates.parse(value)) |parsed| {
                         if (parsed.zero() and strict and self.session.mode.no_zero_date)
-                            return self.fail(error.InvalidTextRepresentation, "Incorrect {s} value: '{s}' for column '{s}' at row 1", .{ if (target == .date) "date" else "datetime", value[0..@min(value.len, 64)], column.name });
+                            return self.fail(error.InvalidDatetimeFormat, "Incorrect {s} value: '{s}' for column '{s}' at row 1", .{ if (target == .date) "date" else "datetime", value[0..@min(value.len, 64)], column.name });
                     } else {
-                        if (strict) return self.fail(error.InvalidTextRepresentation, "Incorrect {s} value: '{s}' for column '{s}' at row 1", .{ if (target == .date) "date" else "datetime", value[0..@min(value.len, 64)], column.name });
+                        if (strict) return self.fail(error.InvalidDatetimeFormat, "Incorrect {s} value: '{s}' for column '{s}' at row 1", .{ if (target == .date) "date" else "datetime", value[0..@min(value.len, 64)], column.name });
                         self.session.warn(1264, false, "Incorrect date value replaced by the zero date");
                         self.len = start;
                         return self.put("'-infinity'");

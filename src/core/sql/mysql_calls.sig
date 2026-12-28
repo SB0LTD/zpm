@@ -416,7 +416,7 @@ fn window(self: *Translator, expr: Expr) Error!Expr {
 
 fn special(self: *Translator, name: []const u8, start: usize) Error!?Expr {
     self.call_end = 0;
-    const Which = enum { IF, IFNULL, COALESCE, NULLIF, CONCAT, SUBSTRING, SUBSTR, MID, TRIM, INSTR, LOCATE, POSITION, CHAR, CAST, CONVERT, EXTRACT, DATE, TIME, TIMESTAMP, NOW, CURRENT_TIMESTAMP, LOCALTIME, LOCALTIMESTAMP, SYSDATE, CURTIME, CURRENT_TIME, UTC_TIMESTAMP, UTC_TIME, DATE_ADD, ADDDATE, DATE_SUB, SUBDATE, TIMESTAMPADD, TIMESTAMPDIFF, ADDTIME, SUBTIME, STR_TO_DATE, CONVERT_TZ, COUNT, SUM, AVG, MIN, MAX, GROUP_CONCAT, ANY_VALUE, GROUPING, LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTH_VALUE, ABS, CEIL, CEILING, FLOOR, ROUND, TRUNCATE, MOD, LOG, ATAN, GREATEST, LEAST, LAST_INSERT_ID, FOUND_ROWS, ROW_COUNT, CONNECTION_ID, DATABASE, SCHEMA, USER, CURRENT_USER, SESSION_USER, SYSTEM_USER, VERSION, CHARSET, COLLATION, VALUES, GET_LOCK, REGEXP_LIKE, REGEXP_REPLACE, REGEXP_SUBSTR, JSON_EXTRACT, JSON_UNQUOTE, JSON_VALUE, JSON_OBJECT, JSON_SET, JSON_INSERT, JSON_REPLACE, JSON_REMOVE, JSON_ARRAY_APPEND, JSON_CONTAINS, JSON_CONTAINS_PATH, JSON_LENGTH, JSON_KEYS };
+    const Which = enum { IF, IFNULL, COALESCE, NULLIF, CONCAT, SUBSTRING, SUBSTR, MID, TRIM, INSTR, LOCATE, POSITION, CHAR, CAST, CONVERT, EXTRACT, DATE, TIME, TIMESTAMP, NOW, CURRENT_TIMESTAMP, LOCALTIME, LOCALTIMESTAMP, SYSDATE, CURTIME, CURRENT_TIME, UTC_TIMESTAMP, UTC_TIME, DATE_ADD, ADDDATE, DATE_SUB, SUBDATE, TIMESTAMPADD, TIMESTAMPDIFF, ADDTIME, SUBTIME, STR_TO_DATE, CONVERT_TZ, COUNT, SUM, AVG, MIN, MAX, GROUP_CONCAT, ANY_VALUE, GROUPING, LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTH_VALUE, ABS, CEIL, CEILING, FLOOR, ROUND, TRUNCATE, MOD, LOG, ATAN, GREATEST, LEAST, LAST_INSERT_ID, FOUND_ROWS, ROW_COUNT, CONNECTION_ID, DATABASE, SCHEMA, USER, CURRENT_USER, SESSION_USER, SYSTEM_USER, VERSION, CHARSET, COLLATION, VALUES, GET_LOCK, REGEXP_LIKE, REGEXP_REPLACE, REGEXP_SUBSTR, JSON_EXTRACT, JSON_UNQUOTE, JSON_VALUE, JSON_OBJECT, JSON_SET, JSON_INSERT, JSON_REPLACE, JSON_REMOVE, JSON_ARRAY_APPEND, JSON_CONTAINS, JSON_CONTAINS_PATH, JSON_LENGTH, JSON_KEYS, INTERVAL };
     var upper: [24]u8 = undefined;
     if (name.len > upper.len) return null;
     for (name, upper[0..name.len]) |byte, *slot| slot.* = std.ascii.toUpper(byte);
@@ -905,6 +905,29 @@ fn special(self: *Translator, name: []const u8, start: usize) Error!?Expr {
             for (0..args.count) |index| try convert(self, &args, index, 'f');
             try build(self, start, &args, if (which == .LOG) (if (args.count == 1) "mysql_ln($1)" else "(mysql_ln($2) / nullif(mysql_ln($1), 0))") else if (args.count == 1) "atan($1)" else "atan2($1, $2)");
             return result(start, .float);
+        },
+        .INTERVAL => {
+            // How many of the (ascending) later numbers the first reaches.
+            try read(self, &args);
+            if (args.count < 2) return wrongCount(self, name);
+            for (0..args.count) |index| try convert(self, &args, index, 'n');
+            const size = self.len - start;
+            if (size > self.temp.len) return self.fail(error.ProgramLimitExceeded, "a function call is too long", .{});
+            @memcpy(self.temp[0..size], self.out[start..self.len]);
+            self.len = start;
+            const first = self.temp[args.exprs[0].start - start .. args.ends[0] - start];
+            try self.put("(CASE WHEN ");
+            try self.put(first);
+            try self.put(" IS NULL THEN -1 ELSE 0");
+            for (1..args.count) |index| {
+                try self.put(" + CASE WHEN ");
+                try self.put(first);
+                try self.put(" >= ");
+                try self.put(self.temp[args.exprs[index].start - start .. args.ends[index] - start]);
+                try self.put(" THEN 1 ELSE 0 END");
+            }
+            try self.put(" END)");
+            return result(start, .integer);
         },
         .GREATEST, .LEAST => {
             try read(self, &args);

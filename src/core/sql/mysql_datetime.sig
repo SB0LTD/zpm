@@ -355,11 +355,11 @@ pub fn writeTime(out: *Writer, micros: i64) void {
 /// 1-53, bit 2 the first week has the year's first `first` weekday.
 pub fn week(value: *const DateTime, mode_in: i64, year: *i64) i64 {
     const mode = @as(u3, @intCast(@mod(mode_in, 8)));
-    const monday_first = mode & 1 != 0;
+    const monday_first = (mode & 1) != 0;
     // Without Monday first, bit 2's sense is inverted.
-    const first_weekday = if (monday_first) mode & 4 != 0 else mode & 4 == 0;
+    const first_weekday = if (monday_first) (mode & 4) != 0 else (mode & 4) == 0;
     // Modes 0, 1, 4 and 5 number from 0; YEARWEEK and the others from 1.
-    const from_one = mode & 2 != 0;
+    const from_one = (mode & 2) != 0;
     const today = days(value);
     year.* = value.year;
     var start = weekOne(value.year, monday_first, first_weekday);
