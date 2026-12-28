@@ -163,6 +163,30 @@ fn facts(column: results.Column) Facts {
     };
 }
 
+/// The column a value of the engine type `oid` would be: what is suggested
+/// for an undeclared parameter.
+pub fn columnOfOid(oid: u32) results.Column {
+    return switch (oid) {
+        16 => .{ .kind = .bitn, .size = 1 },
+        20, 26 => .{ .kind = .intn, .size = 8 },
+        21 => .{ .kind = .intn, .size = 2 },
+        23 => .{ .kind = .intn, .size = 4 },
+        700 => .{ .kind = .fltn, .size = 4 },
+        701 => .{ .kind = .fltn, .size = 8 },
+        // The engine infers a type, not a precision: the widest DECIMAL
+        // with room for both sides.
+        1700 => .{ .kind = .decimaln, .precision = 38, .scale = 19 },
+        790 => .{ .kind = .moneyn, .size = 8 },
+        1082 => .{ .kind = .daten },
+        1083 => .{ .kind = .timen, .scale = 6 },
+        1114 => .{ .kind = .datetime2n, .scale = 6 },
+        1184 => .{ .kind = .datetimeoffsetn, .scale = 6 },
+        2950 => .{ .kind = .guid },
+        17 => .{ .kind = .varbinary_max },
+        else => .{ .kind = .nvarchar, .size = 4000 },
+    };
+}
+
 fn typeName(column: results.Column, fact: Facts, out: []u8) Error![]const u8 {
     var used: usize = 0;
     try wire.append(out, &used, fact.name);

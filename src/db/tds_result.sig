@@ -527,6 +527,17 @@ pub fn Columns(comptime DB: type) type {
             }
         }
 
+        /// TYPE_INFO and value of the first row's column `index`
+        /// (RETURNVALUE).
+        pub fn writeOutput(self: *const Self, writer: *Writer, result: *Result, index: usize, session: anytype, scratch: []u8, options: Options) anyerror!void {
+            var column = self.items[index];
+            if (column.kind == .int4) column.kind = .intn;
+            try writeType(writer, column);
+            const cell = &result.row(0)[index];
+            if (cell.* == .null_value) return writeNull(writer, column);
+            try writeCell(writer, column, result, index, cell, session, scratch, options);
+        }
+
         pub fn writeRow(self: *const Self, writer: *Writer, result: *Result, row_index: usize, session: anytype, scratch: []u8, options: Options) anyerror!void {
             const cells = result.row(row_index)[0..self.count];
             const columns = self.items[0..self.count];

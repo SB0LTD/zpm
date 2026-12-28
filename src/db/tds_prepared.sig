@@ -12,7 +12,7 @@ const std = @import("std");
 const wire = @import("tds_wire.sig");
 
 pub const max_statements: usize = 512;
-pub const text_bytes: usize = 131072;
+pub const text_bytes: usize = 65536;
 pub const max_cursors: usize = 32;
 
 pub const Statement = struct {
@@ -22,10 +22,18 @@ pub const Statement = struct {
     statement_len: u32 = 0,
 };
 
+pub const unknown_rows: i64 = 0x7fffffff;
+
 pub const Cursor = struct {
     handle: i32 = 0,
-    /// Rows in the cursor.
-    rows: i64 = 0,
+    /// Rows in the cursor; `unknown_rows` for a forward-only one, which
+    /// is not counted.
+    rows: i64 = unknown_rows,
+    /// Static (it can be read in any order); else forward only.
+    scrollable: bool = false,
+    /// The row the engine's cursor is on (0: before the first); null:
+    /// not known, the next read positions it.
+    at: ?i64 = 0,
     /// The row the last fetch began at (0: before the first) and how many
     /// rows it asked for: where NEXT and PREVIOUS go from.
     first: i64 = 0,

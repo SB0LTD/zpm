@@ -132,6 +132,8 @@ pub const Reader = struct {
     procedure_name: [512]u8 = undefined,
     procedure_name_len: usize = 0,
     no_execute: bool = false,
+    /// fNoMetaData: the caller has the column metadata already.
+    no_metadata: bool = false,
 
     /// The procedure and its option flags.
     pub fn begin(self: *Reader) Error!void {
@@ -146,8 +148,10 @@ pub const Reader = struct {
             self.procedure_name_len = name.len;
             self.procedure = named(name);
         }
-        // fWithRecomp, fNoMetaData, fReuseMetaData: hints without effect here.
-        if (try self.cursor.number(2) & ~@as(u64, 7) != 0) return error.MalformedPacket;
+        // fWithRecomp and fReuseMetaData are hints without effect here.
+        const options = try self.cursor.number(2);
+        if (options & ~@as(u64, 7) != 0) return error.MalformedPacket;
+        self.no_metadata = options & 2 != 0;
     }
 
     pub fn procedureName(self: *const Reader) []const u8 {
@@ -198,6 +202,11 @@ pub const Parameter = struct {
     /// Declared OUTPUT, and asked back by the caller.
     output: bool = false,
     returned: bool = false,
+    /// Its place among the RPC's arguments (RETURNVALUE's ParamOrdinal).
+    ordinal: u16 = 0,
+    /// The declared default, in the declaration text; none when empty.
+    default_start: u32 = 0,
+    default_len: u32 = 0,
     literal_start: u32 = 0,
     literal_len: u32 = 0,
 };
@@ -221,6 +230,15 @@ pub fn declarations(source: []const u8, parameters: []Parameter) Error!usize {
         var parameter: Parameter = .{ .name_start = @intCast(start), .name_len = @intCast(name.len) };
         parameter.declared = try types.parseDeclared(source, &position);
         position = wire.skipBlank(source, position);
+        if (position < source.len and source[position] == '=') {
+            position = wire.skipBlank(source, position + 1);
+            const default_start = position;
+            position = try defaultEnd(source, position);
+            if (position == default_start) return error.MalformedPacket;
+            parameter.default_start = @intCast(default_start);
+            parameter.default_len = @intCast(position - default_start);
+            position = wire.skipBlank(source, position);
+        }
         for ([_][]const u8{ "OUTPUT", "OUT" }) |word| {
             if (wire.takeBatchWord(source[position..], word) == null) continue;
             parameter.output = true;
@@ -236,6 +254,24 @@ pub fn declarations(source: []const u8, parameters: []Parameter) Error!usize {
         if (position == source.len) return error.MalformedPacket;
     }
     return count;
+}
+
+/// The end of a default: one constant, signed or in parentheses.
+fn defaultEnd(source: []const u8, start: usize) Error!usize {
+    var position = start;
+    var depth: usize = 0;
+    while (position < source.len) {
+        const byte = source[position];
+        if (depth == 0 and (byte == ',' or wire.whitespace(byte))) break;
+        if (byte == '(') depth += 1;
+        if (byte == ')') {
+            if (depth == 0) break;
+            depth -= 1;
+        }
+        const next = wire.skipQuoted(source, position) orelse return error.MalformedPacket;
+        position = if (next == position) position + 1 else next;
+    }
+    return if (depth == 0) position else error.MalformedPacket;
 }
 
 /// The parameter called `name`. `hint`: where to look first; statements

@@ -112,8 +112,8 @@ pub fn parse(source: []const u8, fold: bool, target: []u8) Error!Target {
             if (depth == 0 and (byte == ',' or byte == ')')) break;
             if (byte == '(') depth += 1;
             if (byte == ')') depth -= 1;
-            const next = wire.skipQuoted(body, position) orelse return error.MalformedPacket;
-            position = if (next == position) position + 1 else next;
+            const after = wire.skipQuoted(body, position) orelse return error.MalformedPacket;
+            position = if (after == position) position + 1 else after;
         }
         position += 1;
         if (body[position - 1] == ')') break;

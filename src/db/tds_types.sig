@@ -881,7 +881,7 @@ pub fn appendLiteral(target: []u8, position: *usize, value: Value, requested: De
     switch (declared.family) {
         .integer => {
             const integer: ?i64 = switch (value) {
-                .integer => |integer| integer,
+                .integer => |whole| whole,
                 .boolean => |flag| @as(i64, @intFromBool(flag)),
                 else => null,
             };

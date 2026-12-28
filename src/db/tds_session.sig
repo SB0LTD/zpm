@@ -258,9 +258,10 @@ pub fn skipEmpty(source: []const u8, start: usize) usize {
     }
 }
 
-/// The batch is one unit for the engine: it uses variables or control flow,
-/// whose scope crosses semicolons.
-pub fn procedural(source: []const u8) bool {
+/// The batch is one unit for the engine: it uses control flow or, with
+/// `variables`, a variable, whose scope crosses semicolons. The parameters
+/// of an RPC are not variables: their values are spliced into each statement.
+pub fn procedural(source: []const u8, variables: bool) bool {
     var position: usize = 0;
     var statement = true;
     while (position < source.len) {
@@ -284,7 +285,10 @@ pub fn procedural(source: []const u8) bool {
                 position += 2;
                 continue;
             }
-            return true;
+            if (variables) return true;
+            position += 1;
+            statement = false;
+            continue;
         }
         if (!wire.nameByte(byte)) {
             position += 1;
@@ -313,4 +317,44 @@ pub fn procedural(source: []const u8) bool {
         }
     }
     return false;
+}
+
+pub const Assignment = enum { set, select };
+
+/// `SET @x = ...` or `SELECT @x = ...`: a statement whose results go to
+/// parameters. Null: any other statement.
+pub fn assignment(source: []const u8, start: usize) ?Assignment {
+    var words: Words = .{ .source = source, .position = start };
+    const verb: Assignment = if (words.take("set")) .set else if (words.take("select")) .select else return null;
+    const name = words.next();
+    if (name.len < 2 or name[0] != '@' or name[1] == '@') return null;
+    return if (words.take("=")) verb else null;
+}
+
+pub const Use = struct { name: []const u8, end: usize };
+
+/// `USE name` at `start`: the database (without its quotes) and the end.
+pub fn useDatabase(source: []const u8, start: usize) ?Use {
+    var words: Words = .{ .source = source, .position = start };
+    if (!words.take("use")) return null;
+    const at = wire.skipBlank(source, words.position);
+    if (at == source.len) return null;
+    if (source[at] == '[' or source[at] == '"') {
+        const end = wire.skipQuoted(source, at) orelse return null;
+        return .{ .name = source[at + 1 .. end - 1], .end = end };
+    }
+    const name = words.next();
+    if (!wire.nameByte(name[0])) return null;
+    return .{ .name = name, .end = words.position };
+}
+
+pub const Unprepare = struct { handle: i64, end: usize };
+
+/// `EXEC sp_unprepare n` (JDBC releases its handles in one batch).
+pub fn unprepareCall(source: []const u8, start: usize) ?Unprepare {
+    var words: Words = .{ .source = source, .position = start };
+    if (!words.take("exec") and !words.take("execute")) return null;
+    if (!words.take("sp_unprepare") and !words.take("sp_cursorunprepare")) return null;
+    const handle = numberOf(words.next()) orelse return null;
+    return .{ .handle = @intCast(handle), .end = words.position };
 }
