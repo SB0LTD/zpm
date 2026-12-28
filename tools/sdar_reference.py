@@ -19,7 +19,8 @@ few, and what stays is never changed.
 import argparse, json, os, subprocess, sys, tempfile
 import numpy as np
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors import safe_open
+from safetensors.torch import save_file
 from transformers import AutoTokenizer, Qwen3Config, Qwen3ForCausalLM
 
 SPLIT = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
@@ -59,14 +60,22 @@ def tiny(folder):
 
 
 class Theirs:
+    @torch.no_grad()
     def __init__(s, folder):
         config = json.load(open(os.path.join(folder, "config.json"), encoding="utf8"))
         assert config["model_type"] == "sdar" and not config.get("use_sliding_window")
         s.net = Qwen3ForCausalLM(Qwen3Config(**{k: v for k, v in config.items() if k not in SKIPPED}, attn_implementation="eager")).to(torch.float32).eval()
         index = os.path.join(folder, "model.safetensors.index.json")
         files = sorted(set(json.load(open(index))["weight_map"].values())) if os.path.exists(index) else ["model.safetensors"]
-        weights = {k: v.to(torch.float32) for f in files for k, v in load_file(os.path.join(folder, f)).items()}
-        s.net.load_state_dict(weights, strict=True)
+        # One after the other, so that a real model is in memory only once.
+        room, left = s.net.state_dict(), set(s.net.state_dict())
+        for f in files:
+            with safe_open(os.path.join(folder, f), "pt") as given:
+                for k in given.keys():
+                    assert list(room[k].shape) == list(given.get_slice(k).get_shape()), k
+                    room[k].copy_(given.get_tensor(k))
+                    left.discard(k)
+        assert not left, left
         s.vocabulary = config["vocab_size"]
 
     @torch.no_grad()

@@ -203,10 +203,21 @@ def quantised(check, export, folder, rows, plain, family, kind, stored):
         gone = {x["layer"]: [e for e in range(experts) if e not in x["kept"]] for x in r["layers"]}
         shut, mine = loss_of(D.scores(g, ids, without=gone), ids), loss_of(D.scores(h, ids), ids)
         same("the loss is that with the others shut off", abs(shut - mine) < 1e-9 and shut != full, (shut, mine, full))
-        loss = of(run(check, "--model", cut, "--loss", plain, "--length", 128, "--exact"), "loss")[0]["loss"]
-        same("the program finds the same", abs(loss - shut) < 1e-3, (loss, shut))
+        # These models of noise make much of every rounding, small types most. So the
+        # yardstick is what 16-bit products, as on a card, change: the program, which
+        # has only its last digits else, must stay within a third of that.
+        off, sixteen = [], []
+        for text in TEXTS[::-1]:
+            open(plain, "w", newline="\n").write(text)
+            some = list(text.encode())
+            mine = loss_of(D.scores(h, some), some)
+            loss = of(run(check, "--model", cut, "--loss", plain, "--length", 128, "--exact"), "loss")[0]["loss"]
+            off.append(loss - mine)
+            sixteen.append(loss_of(D.scores(h, some, coarse=True), some) - mine)
+        off, sixteen = (float(np.sqrt(np.mean(np.square(x)))) for x in (off, sixteen))
+        same("the program finds the same", off < sixteen / 3, (off, sixteen))
         fast = of(run(check, "--model", cut, "--loss", plain, "--length", 128), "loss")[0]["loss"]
-        print("%-10s %-6s %d of %d experts: loss %.4f (shut off %.4f, all %.4f), %.4f on the fast paths" % (family, kind, r["stay"], experts, loss, shut, full, fast))
+        print("%-10s %-6s %d of %d experts: loss %.4f (shut off %.4f, all %.4f), %.4f on the fast paths; apart %.1e, 16 bits %.1e" % (family, kind, r["stay"], experts, loss, shut, full, fast, off, sixteen))
         del h
 
 
