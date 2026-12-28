@@ -38,8 +38,8 @@ pub const Combo = struct {
 };
 
 /// A box showing the chosen entry, which opens the list. `value.*` beyond
-/// the choices shows the placeholder. True when the value changed. Letters
-/// jump to the next entry that starts with them.
+/// the choices shows the placeholder. True when the value changed. Typing
+/// goes to the entry that starts with what was typed.
 pub fn select(ui: *Ui, rect: Rect, key: []const u8, choices: []const Choice, value: *usize, o: SelectOptions) bool {
     ui.push(key);
     defer ui.pop();
@@ -85,7 +85,7 @@ pub fn select(ui: *Ui, rect: Rect, key: []const u8, choices: []const Choice, val
     }
     var l = scrolls.virtualList(ui, r.inset(5), "options", .{ .count = choices.len, .row = t.row, .current = at, .name = o.name, .state = ui.keep(pop, "list", scrolls.ScrollState, .{}) });
     const li = l.inter.?;
-    if (li.focused) typeAhead(ui, &l, choices, at);
+    if (li.focused) typeAhead(ui, pop, &l, choices, at);
     while (l.next()) |row| option(ui, row, choices[row.index], row.index == value.*, null);
     const go = l.activated != null or li.clicked or (li.focused and ui.press(li.id, .space));
     l.end();
@@ -97,13 +97,29 @@ pub fn select(ui: *Ui, rect: Rect, key: []const u8, choices: []const Choice, val
     return true;
 }
 
-fn typeAhead(ui: *Ui, l: *scrolls.List, choices: []const Choice, at: *usize) void {
+/// What was typed into an open list, for as long as the letters follow each
+/// other within a second.
+const Typed = struct { text: [48]u8 = undefined, len: usize = 0, at: u64 = 0 };
+/// "heb" finds Hebrew; one letter, or the same again, goes on to the next
+/// entry that starts with it.
+fn typeAhead(ui: *Ui, pop: ui_mod.Id, l: *scrolls.List, choices: []const Choice, at: *usize) void {
+    const st = ui.keep(pop, "typed", Typed, .{});
     for (ui.events, 0..) |e, k| {
         if (ui.used[k] or e != .text) continue;
         ui.used[k] = true;
-        for (1..choices.len + 1) |d| {
+        if (ui.now -| st.at > 1000) st.len = 0;
+        st.at = ui.now;
+        if (e.text.len == 0 or st.len + e.text.len > st.text.len) continue;
+        @memcpy(st.text[st.len..][0..e.text.len], e.text);
+        st.len += e.text.len;
+        const all = st.text[0..st.len];
+        // (letters of several bytes are compared whole)
+        const one = std.unicode.utf8ByteSequenceLength(all[0]) catch 1;
+        const same = all.len % one == 0 and std.ascii.eqlIgnoreCase(all[0 .. all.len - one], all[one..]);
+        const part = if (same) all[0..one] else all;
+        for (@intFromBool(same)..choices.len + 1) |d| {
             const n = (at.* + d) % choices.len;
-            if (!std.ascii.startsWithIgnoreCase(choices[n].label, e.text)) continue;
+            if (!std.ascii.startsWithIgnoreCase(choices[n].label, part)) continue;
             at.* = n;
             l.show(n);
             ui.again();
