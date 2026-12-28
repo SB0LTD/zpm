@@ -20,6 +20,8 @@
 //!   stray           a result outside the folder of the run
 //!   silence         a transcript without a word
 //!
+//! With a feeling to speak with, it says in a note which.
+//!
 //! It knows two options of the studio's own picture engine: with "anyway" a
 //! run that would "fail" goes on, and "memory" and "loras" stand in what it
 //! says of the loaded model. "--card N" is the card it names there.
@@ -337,6 +339,21 @@ fn one(r: *const media.Run, item: u32, path: *[1200]u8) !void {
             const p = try std.fmt.bufPrint(path, "{s}\\{d}.wav", .{ out, item });
             try tone(p, ms, r.prompt, seed);
             try say(.{ .result = .{ .id = r.id, .item = item, .kind = .audio, .path = p, .seed = seed, .cut = n > 100 } });
+            // (for the app's tests to see what came)
+            if (r.feeling) |*f| {
+                if (f.problem()) |x| return refuse(r, .input_invalid, x);
+                var words_: [2400]u8 = undefined;
+                var b: std.Io.Writer = .fixed(&words_);
+                try b.print("Feeling by {t}, strength {d}", .{ f.way, f.strength });
+                for (media.Feeling.names, f.mix()) |name, x| if (x != 0) try b.print(", {s} {d}", .{ name, x });
+                if (f.text.len != 0) try b.print(", text: {s}", .{f.text});
+                if (f.file.len != 0) {
+                    var file = files.File.openReadOnly(f.file) catch return refuse(r, .input_invalid, "An input file can not be read.");
+                    file.close();
+                    try b.writeAll(", with a recording");
+                }
+                try say(.{ .note = .{ .id = r.id, .text = b.buffered() } });
+            }
         },
     }
 }
