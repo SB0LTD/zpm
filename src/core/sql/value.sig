@@ -398,6 +398,8 @@ pub const SequenceState = struct {
     is_called: bool,
     /// SELECT (pg_get_sequence_data reads NULLs without it).
     readable: bool = true,
+    /// SELECT or USAGE (pg_sequence_last_value is NULL without).
+    observable: bool = true,
     /// SELECT, UPDATE or USAGE (pg_sequence_parameters is 42501 without).
     usable: bool = true,
     name: []const u8 = "",

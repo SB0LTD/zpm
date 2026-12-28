@@ -35849,7 +35849,7 @@ pub fn Database(comptime config: Config) type {
                 const held = self.sequencePrivileges(slot, self.session.role, self.seq_snap);
                 const spec = seq.spec;
                 return .{ .last_value = seq.last_value, .is_called = seq.is_called, .readable = held & CO.priv_select != 0,
-                    .usable = held & (CO.priv_select | CO.priv_update | CO.priv_usage) != 0, .name = seq.name.slice(),
+                    .observable = held & (CO.priv_select | CO.priv_usage) != 0, .usable = held & (CO.priv_select | CO.priv_update | CO.priv_usage) != 0, .name = seq.name.slice(),
                     .start = spec.start, .min = spec.min, .max = spec.max, .increment = spec.increment, .cycle = spec.cycle,
                     .cache = spec.cache, .type_oid = if (spec.type_oid == 0) 20 else spec.type_oid };
 

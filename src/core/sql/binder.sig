@@ -6056,9 +6056,9 @@ pub fn Binder(comptime config: types.Config) type {
         /// relation the name denotes, 42P01 when missing), an OID or an
         /// integer (int8 through its range-checked cast); name, bpchar and
         /// other types match no function (42883). The result is an
-        /// anonymous record (last_value int8, is_called boolean).
-        /// pg_sequence_last_value takes the same argument and gives int8.
-        noinline fn typeSequenceData(context: *const Context, n: *ast.Node, args: []u16, result: ast.Type) Error!void {
+        /// anonymous record (last_value int8, is_called boolean);
+        /// pg_sequence_last_value(regclass) resolves alike and gives int8.
+        noinline fn typeSequenceData(context: *const Context, n: *ast.Node, args: []u16, output: ast.Type) Error!void {
             if (args.len != 1) return error.UndefinedFunction;
             const argument = args[0];
             switch (context.node(argument).ty) {
@@ -6076,7 +6076,7 @@ pub fn Binder(comptime config: types.Config) type {
             const depth = context.node(args[0]).depth + 1;
             if (depth > config.expr_depth) return over(context, .expr_depth, error.StatementTooComplex);
             n.depth = @max(n.depth, depth);
-            finishBuiltin(context, n, args[0..1], result, true);
+            finishBuiltin(context, n, args[0..1], output, true);
             n.typmod = -1;
             n.constant = false;
         }
@@ -16792,7 +16792,7 @@ pub fn Binder(comptime config: types.Config) type {
                         out.types[out.count] = column.data_type;
                         out.typmods[out.count] = if (context.session.tsql == .identity and column.domain != 0) tsqlIdentity(context, column.domain) orelse column.typmod else column.typmod;
                         if (deleted) out.deleted_columns.set(out.count);
-                        if ((list.output or context.session.tsql == .identity) and fixedInt4(context, &.{.{ .table = index }}, out.targets[out.count]))
+                        if (list.output and fixedInt4(context, &.{.{ .table = index }}, out.targets[out.count]))
                             out.non_null_columns.set(out.count);
                         out.count += 1;
                     }
@@ -16823,7 +16823,7 @@ pub fn Binder(comptime config: types.Config) type {
                 out.types[out.count] = types.dataTypeOf(context.node(target.expr).ty);
                 out.typmods[out.count] = outputTypmod(context, target.expr);
                 if (deleted) out.deleted_columns.set(out.count);
-                if ((list.output or context.session.tsql == .identity) and fixedInt4(context, &.{.{ .table = index }}, target.expr))
+                if (list.output and fixedInt4(context, &.{.{ .table = index }}, target.expr))
                     out.non_null_columns.set(out.count);
                 out.count += 1;
             }

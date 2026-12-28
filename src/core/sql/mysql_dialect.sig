@@ -692,7 +692,7 @@ pub fn Layer(comptime Raw: type) type {
                 result.mysql_insert_id = id;
                 session.state.set_insert_id = null;
             }
-            if (comptime @hasField(Raw.Result, "mysql_unchanged_rows")) result.mysql_unchanged_rows = session.step_unchanged;
+            if (comptime @hasField(Raw.Result, "mysql_unchanged_rows")) result.mysql_unchanged_rows = std.math.lossyCast(u32, session.step_unchanged);
             if (result.column_count != 0) {
                 session.step_rows = if (session.step_counted) session.step_rows else @intCast(result.row_count);
                 // An open stream reads its text again for every batch:
