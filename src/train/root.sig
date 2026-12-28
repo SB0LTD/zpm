@@ -3,6 +3,7 @@
 //! `tools/train_engine.sig` is the program around it.
 pub const matrix = @import("matrix.sig");
 pub const model = @import("model.sig");
+pub const ahead = @import("ahead.sig");
 pub const eyes = @import("eyes.sig");
 pub const random = @import("random.sig");
 pub const optimizer = @import("optimizer.sig");
@@ -35,6 +36,7 @@ pub const speech_run = @import("speech_run.sig");
 
 test {
     _ = matrix;
+    _ = ahead;
     _ = eyes;
     _ = @import("delta.sig");
     _ = @import("experts.sig");
