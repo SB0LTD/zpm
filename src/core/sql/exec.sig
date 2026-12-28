@@ -20725,7 +20725,7 @@ pub fn Exec(comptime config: types.Config) type {
 
         /// Writes the Cell a version row holds for a projected value in place
         /// (tag and value only; the rest of the cell is never read).
-        inline fn setProjectedCell(cell: *V.Cell, table: *const S.Table, view: S.ScanColumn, date: bool, plane: [*]const u64, slot: usize) void {
+        inline fn setProjectedCell(cell: *V.Cell, view: S.ScanColumn, date: bool, plane: [*]const u64, slot: usize) void {
             if (!S.present(plane, slot)) {
                 cell.* = .null_value;
             } else if (date) {
@@ -21408,7 +21408,7 @@ pub fn Exec(comptime config: types.Config) type {
                 for (0..rows) |row_index| {
                     const slot = indices[row_index];
                     const cells = result.rowMut(row_index);
-                    for (0..width) |column| setProjectedCell(&cells[column], table, views[column], dates[column], planes[column], slot);
+                    for (0..width) |column| setProjectedCell(&cells[column], views[column], dates[column], planes[column], slot);
                 }
                 result.row_count = rows;
                 return;
