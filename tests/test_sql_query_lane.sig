@@ -692,6 +692,24 @@ fn queryLane18() !void {
     try db.execute("DROP TABLE ag18", &result);
 }
 
+/// UPDATE ... FROM and DELETE ... USING whose RETURNING reads the source,
+/// at the top and in WITH, and joined by the target's ctid.
+fn returnedSources() !void {
+    try db.execute("CREATE TABLE rs_t (k text PRIMARY KEY, v int)", &result);
+    try db.execute("CREATE TABLE rs_e (k text, w int)", &result);
+    try db.execute("INSERT INTO rs_t VALUES ('a', 100), ('b', 200)", &result);
+    try db.execute("INSERT INTO rs_e VALUES ('a', 1), ('b', 2)", &result);
+    try rows("UPDATE rs_t t SET v = s.w + 1 FROM (SELECT ctid AS c, w FROM rs_e) s WHERE t.ctid = s.c RETURNING t.k, t.v, s.w, t.ctid, old.ctid", &.{ "a|2|1|(0,3)|(0,1)", "b|3|2|(0,4)|(0,2)" });
+    try rows("WITH u AS (UPDATE rs_t t SET v = 7 FROM rs_e e WHERE e.k = t.k RETURNING t.k, e.w, old.v, new.v AS n) SELECT * FROM u ORDER BY 1", &.{ "a|1|2|7", "b|2|3|7" });
+    try rows("WITH s AS (SELECT t.ctid AS c, e.w FROM rs_t t JOIN rs_e e USING (k)), u AS (UPDATE rs_t t SET v = s.w FROM s WHERE t.ctid = s.c RETURNING t.*, s.w) SELECT * FROM u ORDER BY 1", &.{ "a|1|1", "b|2|2" });
+    try rows("WITH u AS (UPDATE rs_t t SET v = 8 FROM rs_e e WHERE e.k = t.k RETURNING t.k, e.w), d AS (DELETE FROM rs_e e USING rs_t t WHERE t.k = e.k RETURNING e.k, t.v) SELECT * FROM u JOIN d USING (k) ORDER BY 1", &.{ "a|1|1", "b|2|2" });
+    try rows("SELECT (SELECT count(*) FROM rs_e), array_agg(v) FROM rs_t", &.{"0|{8,8}"});
+    try db.execute("INSERT INTO rs_e VALUES ('a', 1), ('b', 2)", &result);
+    try rows("WITH u AS (UPDATE rs_t t SET v = 9 FROM rs_e e WHERE e.k = t.k RETURNING t.k, e.w) INSERT INTO rs_e SELECT k || 'x', w * 10 FROM u RETURNING *", &.{ "ax|10", "bx|20" });
+    try rows("DELETE FROM rs_t t USING (SELECT t.ctid AS c, e.w FROM rs_t t JOIN rs_e e USING (k)) s WHERE t.ctid = s.c RETURNING t.k, s.w", &.{ "a|1", "b|2" });
+    try db.execute("DROP TABLE rs_t, rs_e", &result);
+}
+
 /// Round 19 (query lane): ctid follows PostgreSQL's heap without VACUUM:
 /// a new version takes the next position, not a reclaimed one, and a
 /// truncated table starts again at (0,1) (returning.sql after TRUNCATE).
@@ -1101,6 +1119,7 @@ pub fn main() !void {
     try queryLane17();
     try queryLane18();
     try queryLane19();
+    try returnedSources();
     try mergeSubPartitions();
     try mergeReturningCells();
     try mergeReturningSubqueries();

@@ -8252,8 +8252,8 @@ pub fn Database(comptime config: Config) type {
             }
             switch (bound.*) {
                 .insert => |*insert| if (insert.returning.count != 0) try self.returnRows(slot, source, &insert.returning, insert.table, insert.plan == ast.none, result.cells.len, snap, null, if (insert.conflict.action == .update) .upsert else .insert),
-                .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.cells.len, ran_snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where, .quals = &update.quals }, .any),
-                .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.cells.len, ran_snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where, .quals = &delete.quals }, .delete),
+                .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.cells.len, ran_snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where, .quals = &update.quals, .system = update.system_row }, .any),
+                .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.cells.len, ran_snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where, .quals = &delete.quals, .system = delete.system_row }, .delete),
                 .merge => |*merge| if (merge.returning.count != 0) {
                     var returned: Returned = .{ .count = merge.returning.count, .rows = self.merge_rows, .base = self.merge_base };
                     @memcpy(returned.names[0..returned.count], merge.returning.names[0..returned.count]);
@@ -8697,8 +8697,8 @@ pub fn Database(comptime config: Config) type {
             self.family_returning = command;
             defer self.family_returning = .none;
             switch (bound) {
-                .update => |*update| try self.returnRows(slot, source, &update.returning, root, true, result.cells.len, snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where, .quals = &update.quals }, .any),
-                .delete => |*delete| try self.returnRows(slot, source, &delete.returning, root, true, result.cells.len, snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where, .quals = &delete.quals }, .delete),
+                .update => |*update| try self.returnRows(slot, source, &update.returning, root, true, result.cells.len, snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where, .quals = &update.quals, .system = update.system_row }, .any),
+                .delete => |*delete| try self.returnRows(slot, source, &delete.returning, root, true, result.cells.len, snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where, .quals = &delete.quals, .system = delete.system_row }, .delete),
                 else => return error.UnsupportedStatement,
             }
         }
@@ -10554,7 +10554,12 @@ pub fn Database(comptime config: Config) type {
                 const outer_returning = self.family_returning;
                 defer self.family_returning = outer_returning;
                 if (family) self.family_returning = if (dml.* == .update) .update else .delete;
-                work.dml_rows[k] = try self.captureReturning(source, returning, table_index, state.start[k], last, slot, snap.cid);
+                const sources: ?ReturningSources = switch (dml.*) {
+                    .update => |*update| .{ .root = update.from, .offsets = &update.offsets, .where = update.where, .system = update.system_row },
+                    .delete => |*delete| .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where, .system = delete.system_row },
+                    else => null,
+                };
+                work.dml_rows[k] = try self.captureReturning(source, returning, table_index, state.start[k], last, slot, snap, sources);
             }
             if (state.main == std.math.maxInt(u32)) state.main = @intCast(tx.write_len);
             tx.progress = 0;
@@ -10641,7 +10646,8 @@ pub fn Database(comptime config: Config) type {
 
         /// RETURNING of the rows `table_index` got from writes first..last,
         /// in write order, into the pinned top of the query workspace.
-        fn captureReturning(self: *Self, source: []const u8, list: *const B.Returning, table_index: usize, first: usize, last: usize, slot: u16, cid: u32) Error!X.List {
+        fn captureReturning(self: *Self, source: []const u8, list: *const B.Returning, table_index: usize, first: usize, last: usize, slot: u16, snap: Snapshot, sources: ?ReturningSources) Error!X.List {
+            const cid = snap.cid;
             const tx = &self.txs[slot];
             const writes = tx.writes[first..last];
             var count: usize = 0;
@@ -10657,6 +10663,17 @@ pub fn Database(comptime config: Config) type {
             work.cell_high -= count * width;
             work.ref_high -= count;
             const out: X.List = .{ .start = @intCast(work.ref_high), .count = @intCast(count) };
+            const base = work.cell_high;
+            // Pinned before the source is joined again below them.
+            work.pinned_cells = work.cells.len - work.top_cells - work.cell_high;
+            work.pinned_refs = work.refs.len - work.top_refs - work.ref_high;
+            const bounds = .{ work.cell_low, work.cell_high, work.ref_low, work.ref_high };
+            defer { work.cell_low, work.cell_high, work.ref_low, work.ref_high = bounds; }
+            // FROM / USING items the list reads: as in returnRows.
+            var joined: ?Joined = null;
+            if (comptime config.relations >= B.returning_sources) if (sources) |items| if (count != 0 and list.reads_sources) {
+                joined = try self.joinedRows(source, items.root, items.offsets, snap);
+            };
             var ctx = self.evalContext(source);
             var row_scratch: [3]S.VersionRowScratch = undefined;
             const bound_table = &self.tables[table_index];
@@ -10674,23 +10691,30 @@ pub fn Database(comptime config: Config) type {
                 ctx.old_tableoid = 0;
                 if (list.system_columns) systemImages(&ctx, table, bound_table, entry, &system_rows);
                 if (list.transaction_columns) try self.routedImage(table_index, entry, if (write_index > 0) writes[write_index - 1].table else entry.table);
+                var before = entry;
                 if (comptime config.relations >= 3) if (entry.kind == .insert and self.family_returning == .update and write_index > 0) {
                     const moved = writes[write_index - 1];
-                    if (moved.kind == .delete and self.writeCid(moved) == cid and (moved.table == table_index or self.descends(moved.table, table_index)))
+                    if (moved.kind == .delete and self.writeCid(moved) == cid and (moved.table == table_index or self.descends(moved.table, table_index))) {
                         self.movedImage(&ctx, moved, bound_table, list.system_columns, &row_scratch[1], &mapped[1], &system_rows[1]);
+                        before = moved;
+                    }
                 };
-                const at = work.cell_high + row * width;
+                if (joined) |join| {
+                    const old: ?OldVersion = if (sources.?.system) .{ .table = &self.tables[before.table], .version = before.old, .base = bound_table.column_count } else null;
+                    try self.returningSourceRow(&ctx, join, sources.?.where, null, self.joinKey(table_index, join.list.count, snap), old);
+                }
+                const at = base + row * width;
                 for (list.targets[0..width], 0..) |id, column| work.cells[at + column] = try E.eval(&ctx, id);
                 work.refs[out.start + row] = @intCast(at);
                 row += 1;
             }
-            work.pinned_cells = work.cells.len - work.top_cells - work.cell_high;
-            work.pinned_refs = work.refs.len - work.top_refs - work.ref_high;
             return out;
         }
 
         /// UPDATE FROM / DELETE USING items RETURNING reads (B.returning_sources).
-        const ReturningSources = struct { root: u16, offsets: *const [config.relations]u16, where: u16, quals: ?*const B.JoinQuals = null };
+        const ReturningSources = struct { root: u16, offsets: *const [config.relations]u16, where: u16, quals: ?*const B.JoinQuals = null,
+            /// WHERE reads the target's ctid or xmin (Update.system_row).
+            system: bool = false };
 
         /// RETURNING: one row per write (new for INSERT/UPDATE, old for
         /// DELETE). T-SQL OUTPUT carries an image selector per result column.
@@ -10741,7 +10765,7 @@ pub fn Database(comptime config: Config) type {
             // its snapshot (its own writes stay invisible), to find each
             // written row's matching source row as WHERE chose it.
             var joined: ?Joined = null;
-            if (comptime config.relations >= B.returning_sources) if (sources) |items| if (!list.output and items.root != ast.none) {
+            if (comptime config.relations >= B.returning_sources) if (sources) |items| if (!list.output and items.root != ast.none and list.reads_sources) {
                 if (fresh) X.resetWork(work);
                 joined = try self.joinedRows(source, items.root, items.offsets, snap);
                 self.statementQueries(&queries, source, snap, false, &ctx);
@@ -10797,12 +10821,18 @@ pub fn Database(comptime config: Config) type {
                             if (comptime config.relations >= 3) system_rows[2][at + 3] = system_rows[2][at + 1];
                         }
                     }
+                    var before = entry;
                     if (comptime config.relations >= 3) if (entry.kind == .insert and self.family_returning == .update and write_index > 0) {
                         const moved = writes[write_index - 1];
-                        if (moved.kind == .delete and self.writeCid(moved) == cid and (moved.table == table_index or self.descends(moved.table, table_index)))
+                        if (moved.kind == .delete and self.writeCid(moved) == cid and (moved.table == table_index or self.descends(moved.table, table_index))) {
                             self.movedImage(&ctx, moved, bound_table, list.system_columns, &row_scratch[1], &mapped[1], &system_rows[1]);
+                            before = moved;
+                        }
                     };
-                    if (joined) |join| try self.returningSourceRow(&ctx, join, sources.?.where, sources.?.quals, self.joinKey(table_index, join.list.count, snap));
+                    if (joined) |join| {
+                        const old: ?OldVersion = if (sources.?.system) .{ .table = &self.tables[before.table], .version = before.old, .base = bound_table.column_count } else null;
+                        try self.returningSourceRow(&ctx, join, sources.?.where, sources.?.quals, self.joinKey(table_index, join.list.count, snap), old);
+                    }
                     for (list.targets[0..width], 0..) |id, column| work.cells[base + row * width + column] = try E.eval(&ctx, id);
                     if (comptime config.relations >= 3) if (self.rule_old_returning) |old| if (!old.filled and old.depth == self.routine_depth) {
                         // The rule action's RETURNING once more with its
@@ -10825,9 +10855,13 @@ pub fn Database(comptime config: Config) type {
             self.outcome.returning = returned;
         }
 
+        /// The version a write replaced, and where its system columns go.
+        const OldVersion = struct { table: *const S.Table, version: u32, base: usize };
+
         /// RETURNING's FROM / USING items: the first joined row WHERE keeps
         /// for the write's old row (keepJoined's choice), else NULLs.
-        fn returningSourceRow(self: *Self, ctx: *E.Context, join: Joined, whole: u16, quals: ?*const B.JoinQuals, key: JoinKey) Error!void {
+        /// `version`: WHERE reads that version's ctid or xmin.
+        noinline fn returningSourceRow(self: *Self, ctx: *E.Context, join: Joined, whole: u16, quals: ?*const B.JoinQuals, key: JoinKey, version: ?OldVersion) Error!void {
             // The functions the statement's own filters called do not run
             // again: the source rows they kept are known.
             const memo: ?*const SourceMemo = if (quals != null and quals.?.on) if (self.source_memo) |held| if (held.holds(key)) held else null else null else null;
@@ -10837,7 +10871,13 @@ pub fn Database(comptime config: Config) type {
             const image = ctx.row;
             var images: [first - 1]?[*]const Cell = undefined;
             @memcpy(&images, ctx.tuple[1..first]);
-            const old = images[0] orelse image;
+            var old = images[0] orelse image;
+            var with_system: E.Row = undefined;
+            if (version) |of| if (old) |cells| {
+                @memcpy(with_system[0..of.base], cells[0..of.base]);
+                S.systemValues(of.table, of.version, with_system[of.base..][0..B.system_column_count]);
+                old = &with_system;
+            };
             var found: ?[*]const Cell = null;
             for (0..join.list.count) |index| {
                 if (memo) |held| if (!held.kept.isSet(index)) continue;
@@ -50080,7 +50120,11 @@ pub fn Database(comptime config: Config) type {
             if (work.cell_high - work.cell_low < config.columns) return work.short(.work_cells);
             const at = work.cell_low;
             work.cell_low += config.columns;
-            return @ptrCast(work.cells[at..][0..config.columns]);
+            const place: *E.Row = @ptrCast(work.cells[at..][0..config.columns]);
+            // updatedRow copies the whole row and placeUpdate looks at every
+            // cell of it: none may be what the workspace held before.
+            @memset(place, .null_value);
+            return place;
         }
 
         /// The row of `version` with its system columns after the table's

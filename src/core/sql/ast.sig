@@ -1044,6 +1044,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// The bound UPDATE or DELETE reads a system column of its
             /// target's row (binder systemColumnUse).
             target_system: bool = false,
+            /// One of them is changed by the write itself (cmin, xmax, cmax):
+            /// the old row no longer shows the value WHERE read.
+            target_system_written: bool = false,
             /// A reference to a compressed column was bound and not sealed
             /// yet (compression_bind.sig), and the nodes seen by the last seal.
             compressed: bool = false,
@@ -1388,6 +1391,7 @@ pub fn Ast(comptime config: types.Config) type {
                 self.limit = .none;
                 self.complex = false;
                 self.target_system = false;
+                self.target_system_written = false;
                 self.compressed = false;
                 self.sealed_len = 0;
                 self.discarded_row_constants = false;

@@ -465,6 +465,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// A target names a system column of the written row (OLD /
             /// NEW): its images carry them after the table's columns.
             system_columns: bool = false,
+            /// The list reads a FROM / USING item (returning_sources..), or
+            /// holds a subquery that may.
+            reads_sources: bool = false,
             /// One of xmin, cmin, xmax and cmax of the row as written: a
             /// row routed without a conversion has none (Self.routedImage).
             transaction_columns: bool = false,
@@ -16836,6 +16839,9 @@ pub fn Binder(comptime config: types.Config) type {
                 else if (frameStart(context, first.expr)) |start| failAt(context, error.Syntax, start) else fail(context, error.Syntax);
                 return builder.message("RETURNING must have at least one column", .{}).raise();
             }
+            if (sources != null) for (out.targets[0..out.count]) |id| {
+                out.reads_sources = out.reads_sources or readsSources(context, id);
+            };
             const base = entry.column_count;
             for (out.targets[0..out.count]) |id| if (imageSystemColumn(context, id, base, false)) {
                 out.system_columns = true;
@@ -16846,6 +16852,25 @@ pub fn Binder(comptime config: types.Config) type {
                 break;
             };
             return out;
+        }
+
+        /// Expression `id` of a RETURNING list reads a FROM / USING item; a
+        /// subquery counts (its outer references are not walked).
+        fn readsSources(context: *const Context, id: u16) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => return true,
+                .column => if (n.level != 0 or n.relation >= returning_sources) return true,
+                else => {},
+            }
+            if (readsSources(context, n.a) or readsSources(context, n.c)) return true;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (readsSources(context, item)) return true;
+                return false;
+            }
+            return readsSources(context, n.b);
         }
 
         /// Expression `id` reads a system column of a RETURNING image
@@ -21259,6 +21284,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (s.system_rows) return relation < returning_sources;
             if (s.target_rows) {
                 if (relation == 0) context.pool.target_system = true;
+                if (relation == 0 and which >= 2) context.pool.target_system_written = true;
                 return relation == 0;
             }
             if (s.plan == none) return false;
@@ -29768,6 +29794,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     scope.target_rows = true;
                     context.pool.target_system = false;
+                    context.pool.target_system_written = false;
                     const items = context.pool.assignmentsOf(update.assignments);
                     var folded: std.StaticBitSet(config.columns) = .empty;
                     for (items, 0..) |*item, position| {
@@ -29809,8 +29836,10 @@ pub fn Binder(comptime config: types.Config) type {
                     out.where = try orderedQuals(context, try withSecurity(context, &scope, try bindWhere(context, &scope, update.where), update.security, update.table));
                     scope.target_rows = false;
                     out.system_row = context.pool.target_system;
-                    // RETURNING joins FROM's rows again, by WHERE over the stored row.
-                    if (out.system_row and out.from != none and update.returning.targets.len != 0) return error.UnsupportedStatement;
+                    // RETURNING joins FROM's rows again, by WHERE over the old
+                    // row with its ctid and xmin (returningSourceRow); the
+                    // write changed the other system columns.
+                    const written = context.pool.target_system_written;
                     if (out.from != none and out.current_of == null and !out.system_row) try joinQuals(context, out.where, out.from, &out.quals);
                     out.current_of = update.current_of;
                     // The key probe reads relation 0 only: no probe with FROM.
@@ -29821,6 +29850,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindChecks(context, index, entry, &out.checks);
                     if (update.returning.output and out.from != none) return error.UnsupportedStatement;
                     out.returning = try bindReturning(context, index, &update.returning, if (family) update.alias orelse update.table else update.alias, .update, &scope);
+                    if (written and out.returning.reads_sources) return error.UnsupportedStatement;
                     return;
                 },
                 .delete => {
@@ -29845,14 +29875,16 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     scope.target_rows = true;
                     context.pool.target_system = false;
+                    context.pool.target_system_written = false;
                     out.where = try orderedQuals(context, try withSecurity(context, &scope, try bindWhere(context, &scope, delete.where), delete.security, delete.table));
                     scope.target_rows = false;
                     out.system_row = context.pool.target_system;
-                    if (out.system_row and out.using != none and delete.returning.targets.len != 0) return error.UnsupportedStatement;
+                    const written = context.pool.target_system_written;
                     if (out.using != none and delete.current_of == null and !out.system_row) try joinQuals(context, out.where, out.using, &out.quals);
                     out.current_of = delete.current_of;
                     if (delete.returning.output and out.using != none) return error.UnsupportedStatement;
                     out.returning = try bindReturning(context, index, &delete.returning, if (family) delete.alias orelse delete.table else delete.alias, .delete, &scope);
+                    if (written and out.returning.reads_sources) return error.UnsupportedStatement;
                     if (out.using == none) out.key = primaryKey(context, &context.tables[index], out.where);
                     if (out.key == none and out.current_of == null) out.index = planIndex(context, index, out.where);
                     return;
