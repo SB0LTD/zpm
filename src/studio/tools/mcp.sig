@@ -1070,7 +1070,7 @@ pub fn Listener(comptime ClientType: type) type {
         }
         fn onEvent(ctx: *anyopaque, event: http_stream.SseEvent) bool {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            const m = json.canonicalObject(event.data, self.message.get()) catch return true;
+            const m = json.canonicalObject(event.data, &self.message) catch return true;
             var buf: [100]u8 = undefined;
             const method = shortString(m, "method", &buf) orelse return true;
             if (json.get(m, "id") == null) self.client.changed(method);
