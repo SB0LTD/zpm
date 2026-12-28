@@ -352,6 +352,9 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                 // Temporary tables are never durable (B11 wave 5).
                 if (!durableTable(db, table)) continue;
                 if (!C.supportsBaseImage(table) or !liveNamespace(db, table.namespace)) return error.SnapshotUnsupportedState;
+                // Settings (fillfactor, COMPRESSION, ...) are a second op of
+                // the definition, which only the full image has.
+                if (db.rel_options.find(table.oid).len != 0) return error.SnapshotUnsupportedState;
                 for (table.columns[0..table.column_count]) |*column| {
                     with_defaults = with_defaults or column.default_kind != .none;
                 }
