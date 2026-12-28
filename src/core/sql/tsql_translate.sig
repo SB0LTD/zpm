@@ -214,6 +214,8 @@ pub fn Translator(comptime Host: type) type {
         addressed: ?usize = null,
         /// inserted. and deleted. name the row's images (OUTPUT).
         images: bool = false,
+        /// The image this statement's rows do not have.
+        no_image: []const u8 = "",
         /// Where each engine statement but the last ends in `out` (step).
         steps: [max_steps]u32 = undefined,
         step_count: usize = 0,
@@ -265,6 +267,7 @@ pub fn Translator(comptime Host: type) type {
             self.joined = false;
             self.addressed = null;
             self.images = false;
+            self.no_image = "";
             self.step_count = 0;
             self.statement_start = position;
             self.field_count = 0;
@@ -1909,11 +1912,14 @@ pub fn Translator(comptime Host: type) type {
                 }
             }
             const body_end = self.out.len;
-            if (try self.lx.take("ORDER")) {
+            const ordered = try self.lx.take("ORDER");
+            if (block.limit.ties and !ordered) return self.unsupported("TOP ... WITH TIES without ORDER BY");
+            if (ordered) {
                 try self.lx.expect("BY");
                 try self.orderKeys(.{ .block = block, .plain = combined or block.distinct });
             }
             if (try self.lx.take("OFFSET")) {
+                if (block.limit.position != null) return self.unsupported("TOP in the same query as OFFSET");
                 try self.put("OFFSET CAST (");
                 try self.expression();
                 try self.put("AS bigint )");
@@ -2226,7 +2232,22 @@ pub fn Translator(comptime Host: type) type {
                 }
             }
             if (json) try self.put("CAST (");
+            const only = try self.lx.peek();
+            const mark = self.out.len;
             try self.expression();
+            if (only.kind == .variable and self.lx.position == only.end) {
+                // An INT variable is written as a number, which a client
+                // would be told is never NULL (binder.sig, fixedInt4).
+                const written = std.mem.trim(u8, self.out.bytes[mark..self.out.len], " ");
+                if (std.mem.indexOfNone(u8, written, "0123456789") == null) {
+                    try self.wrap(mark, " CAST (", "AS integer )");
+                } else if (self.host.variableSpec(only.text(self.lx.source)[1..])) |spec| if (spec.kind.character()) {
+                    // Of the variable's length, where a constant has none.
+                    try self.wrap(mark, " CAST (", "AS");
+                    try self.valueType(spec);
+                    try self.put(")");
+                };
+            }
             if (json) try self.put("AS json )");
             if (key) try self.put(")");
         }
@@ -2926,6 +2947,7 @@ pub fn Translator(comptime Host: type) type {
                 };
             }
             const token = try self.lx.peek();
+            if (token.is(src, "INSERT")) self.no_image = "deleted" else if (token.is(src, "DELETE")) self.no_image = "inserted";
             if (token.is(src, "INSERT")) return self.insertStatement(start);
             if (token.is(src, "UPDATE")) return self.updateStatement(start);
             if (token.is(src, "DELETE")) return self.deleteStatement(start);
@@ -3098,6 +3120,20 @@ pub fn Translator(comptime Host: type) type {
             const start = self.lx.position;
             const src = self.lx.source;
             const first = try self.lx.peek();
+            if (self.no_image.len != 0) {
+                // PostgreSQL's NEW and OLD are NULL there.
+                var look = self.lx;
+                while (true) {
+                    const token = try look.next();
+                    if (token.symbol(src, "(")) {
+                        _ = try look.skipGroup();
+                        continue;
+                    }
+                    if (token.kind == .eof or token.symbol(src, ",") or token.symbol(src, ";")) break;
+                    if (token.is(src, "FROM") or token.is(src, "VALUES") or token.is(src, "SELECT") or token.is(src, "WHERE") or token.is(src, "INTO")) break;
+                    if (token.is(src, self.no_image) and (try look.peek()).symbol(src, ".")) return self.unsupported("This row image in the OUTPUT of an INSERT or DELETE");
+                }
+            }
             if ((first.is(src, "inserted") or first.is(src, "deleted")) and self.lx.position < src.len) {
                 var look = self.lx;
                 _ = try look.next();

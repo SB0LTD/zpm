@@ -86,6 +86,9 @@ pub const Event = union(enum) {
     /// EXEC sp_unprepare: set `known` to whether the wire layer had such a
     /// handle.
     unprepare: i64,
+    /// The client's transaction began, or ended; true: it was rolled back.
+    /// One that ends without this was rolled back by an error.
+    transaction: bool,
     /// A long loop lets others run: call `next` again.
     paused,
     finished,
@@ -293,7 +296,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             used: bool = false,
         };
 
-        const Phase = enum { check, interpret, execute, announce, rows, sending, done, message, failed, status, unprepare, unprepared, ending, finished };
+        const Phase = enum { check, interpret, execute, announce, rows, sending, done, message, failed, status, unprepare, unprepared, transaction, ending, finished };
 
         /// What follows the engine's last statement.
         const Action = enum {
@@ -348,6 +351,8 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
         count: ?u64 = null,
         status: i32 = 0,
         handle: i64 = 0,
+        /// Event.transaction's answer.
+        undone: bool = false,
         /// Event.unprepare's answer.
         known: bool = false,
         exec_at: usize = 0,
@@ -603,6 +608,10 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                 .status => {
                     self.phase = .interpret;
                     return .{ .return_status = self.status };
+                },
+                .transaction => {
+                    self.phase = .interpret;
+                    return .{ .transaction = self.undone };
                 },
                 .unprepare => {
                     self.known = false;
@@ -941,11 +950,13 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                     self.rowcount = 0;
                     self.trancount = 1;
                     try self.complete();
+                    self.turned(false);
                 },
                 .begin_implicit => {
                     // The statement that needed it comes now.
                     self.error_number = before;
                     self.trancount = 1;
+                    self.turned(false);
                 },
                 .commit_tran => {
                     self.rowcount = 0;
@@ -954,6 +965,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                     // COMMIT of a transaction the engine had given up.
                     if (result.command == .rollback) return self.refuse(call, 3930, 16, 1, "The current transaction cannot be committed: it failed before and was rolled back.", .{});
                     try self.complete();
+                    self.turned(false);
                 },
                 .rollback_tran => {
                     self.rowcount = 0;
@@ -961,6 +973,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                     self.tran_name = .{};
                     self.prepareAfterRollback(call);
                     try self.complete();
+                    self.turned(true);
                 },
                 .savepoint => {
                     self.rowcount = 0;
@@ -994,6 +1007,11 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                     if (result.row_count == 0) self.forgetIdentity();
                 },
             }
+        }
+
+        fn turned(self: *Self, undone: bool) void {
+            self.undone = undone;
+            self.phase = .transaction;
         }
 
         /// Settings that a ROLLBACK took back. SET waits for nothing; if one

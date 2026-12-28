@@ -110,6 +110,7 @@ pub fn call(id: u16, args: []const HostValue, out: *value.HostResult, scratch: [
         out.message = switch (err) {
             error.InvalidDatetimeFormat => "Conversion failed when converting date and/or time from character string.",
             error.DatetimeFieldOverflow => "Adding a value to a date column caused an overflow.",
+            error.UnsupportedStatement => "This datepart is not supported by date function dateadd for data type date.",
             error.IntegerOverflow => "The datediff function resulted in an overflow. The number of dateparts separating two date/time instances is too large. Try to use datediff with a less precise datepart.",
             error.SubstringError => "Invalid length parameter passed to the function.",
             error.InvalidEscapeSequence => "The invalid escape character was specified in a LIKE predicate.",
@@ -131,7 +132,15 @@ fn evaluate(which: Id, args: []const HostValue, out: *Out) Error!HostValue {
         },
         .adddate => {
             const moment = try momentOf(args[0], .mdy);
-            return stampAs(out, args[0], try addPart(moment, try partOf(args[1]), try integer(args[2])));
+            const part = try partOf(args[1]);
+            const amount = try integer(args[2]);
+            if (amount > std.math.maxInt(i32) or amount < std.math.minInt(i32)) return error.NumericValueOutOfRange;
+            // A `date` has no time to add to.
+            if (args[0] == .text and args[0].text.len == 10 and args[0].text[4] == '-') switch (part) {
+                .hour, .minute, .second, .millisecond, .microsecond, .nanosecond => return error.UnsupportedStatement,
+                else => {},
+            };
+            return stampAs(out, args[0], try addPart(moment, part, amount));
         },
         .truncdate => {
             const moment = try momentOf(args[0], .mdy);

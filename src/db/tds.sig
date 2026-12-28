@@ -597,6 +597,8 @@ pub fn Session(comptime DB: type) type {
             self.version = if (strict) 0x74000004 else version;
             self.packet_size = packet_size;
             self.utf8 = features.utf8;
+            // DB_NAME() and USE know the database by its name here.
+            if (comptime @hasDecl(DB, "startupParameter")) db.startupParameter("database", database_name) catch {};
             // HOST_NAME() and APP_NAME().
             if (comptime has_front_end) inline for (.{ .{ 36, "workstation" }, .{ 48, "application" } }) |item| {
                 var buffer: [512]u8 = undefined;
@@ -1502,9 +1504,11 @@ pub fn Session(comptime DB: type) type {
         fn frontStep(self: *Self, db: *DB) Error!void {
             if (comptime !has_front_end) return error.InvalidState;
             self.front_event = try self.front.next(db, self.frontScratch(), &self.result);
-            if (comptime @hasField(DB.Result, "command")) {
-                if (self.result.command == .rollback) self.rolled_back = true;
-            }
+            self.rolled_back = switch (self.front_event) {
+                .transaction => |undone| undone,
+                // It ended unasked: an error undid it.
+                else => self.transaction_told and txStatus(db) == 'I',
+            };
             self.phase = .event;
         }
 
@@ -1569,6 +1573,7 @@ pub fn Session(comptime DB: type) type {
                     self.phase = .front;
                     return;
                 },
+                .transaction => {},
                 .unprepare => |handle| self.front.known = self.prepared.remove(handle),
                 .finished => {
                     if (self.cursors_due) self.closeCursors(db);

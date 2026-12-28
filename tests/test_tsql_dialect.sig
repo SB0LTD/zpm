@@ -86,7 +86,7 @@ fn drive(runner: *Runner, conn: *Store.Connection) !bool {
             try check(told.text.len != 0);
         },
         .unprepare => |handle| runner.known = handle == 3,
-        .paused => {},
+        .transaction, .paused => {},
         .finished => return true,
     }
     return false;
@@ -270,6 +270,9 @@ fn waiting() !void {
     try check(blocked);
     const kept = used;
     s.runner.start(&s.conn, "ROLLBACK", .{ .buffers = s.memory.buffers() });
+    // The wire layer hears how the transaction ended.
+    const ended = try s.runner.next(&s.conn, &s.scratch, &s.result);
+    try check(ended == .transaction and ended.transaction);
     while (!try drive(&s.runner, &s.conn)) {}
     try check(used == kept);
     while (!try drive(&s.second, &s.other)) {}
