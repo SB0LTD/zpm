@@ -4,7 +4,9 @@
 //
 // cmap (formats 4 and 12), hmtx metrics, glyf outlines (simple and
 // composite, quadratic with implied on-curve points), GPOS pair kerning
-// (PairPos formats 1 and 2, Extension lookups included); colour bitmap
+// (PairPos formats 1 and 2, Extension lookups included), GSUB ligatures
+// (LigatureSubst of the ccmp, liga, clig and rlig features, Extension
+// lookups included: what joins an emoji sequence into one glyph); colour bitmap
 // glyphs (CBLC/CBDT, PNG images: Noto Color Emoji's kind; a font of
 // bitmaps alone, with no glyf table, is read too); a face's style
 // (OS/2 weight and italic) and family name (name table), and the face of a
@@ -33,6 +35,9 @@ pub const Font = struct {
     cbdt: u32 = 0,
     kern_lookups: [16]u32 = [_]u32{0} ** 16,
     kern_lookup_count: u32 = 0,
+    gsub: u32 = 0,
+    lig_lookups: [16]u32 = [_]u32{0} ** 16,
+    lig_lookup_count: u32 = 0,
 
     pub fn init(data: []const u8) ?Font {
         var f = Font{ .data = data };
@@ -56,6 +61,7 @@ pub const Font = struct {
             if (std.mem.eql(u8, tag, "loca")) f.loca = off;
             if (std.mem.eql(u8, tag, "glyf")) f.glyf = off;
             if (std.mem.eql(u8, tag, "GPOS")) f.gpos = off;
+            if (std.mem.eql(u8, tag, "GSUB")) f.gsub = off;
             if (std.mem.eql(u8, tag, "CBLC")) f.cblc = off;
             if (std.mem.eql(u8, tag, "CBDT")) f.cbdt = off;
         }
@@ -97,6 +103,7 @@ pub const Font = struct {
         }
         if (best_score == 0) return null;
         f.findKernLookups();
+        f.findLigatureLookups();
         return f;
     }
 
@@ -453,6 +460,91 @@ pub const Font = struct {
                 }
             }
         }
+    }
+
+    /// The GSUB lookups of the features that join glyphs as text is set
+    /// (ccmp, liga, clig, rlig), in lookup-list order, as a shaper applies
+    /// them (16 at most).
+    pub fn findLigatureLookups(f: *Font) void {
+        f.lig_lookup_count = 0;
+        if (f.gsub == 0) return;
+        const features = f.gsub + f.u16at(f.gsub + 6);
+        const lookups = f.gsub + f.u16at(f.gsub + 8);
+        const nfeat = f.u16at(features);
+        var idx: [16]u16 = undefined;
+        var n_idx: u32 = 0;
+        var i: u32 = 0;
+        while (i < nfeat) : (i += 1) {
+            const rec = features + 2 + 6 * i;
+            if (rec + 6 > f.data.len) return;
+            const tag = f.data[rec..][0..4];
+            const wanted = std.mem.eql(u8, tag, "ccmp") or std.mem.eql(u8, tag, "liga") or
+                std.mem.eql(u8, tag, "clig") or std.mem.eql(u8, tag, "rlig");
+            if (!wanted) continue;
+            const feat = features + f.u16at(rec + 4);
+            const n = f.u16at(feat + 2);
+            var k: u32 = 0;
+            while (k < n) : (k += 1) {
+                const li = f.u16at(feat + 4 + 2 * k);
+                var dup = false;
+                for (idx[0..n_idx]) |x| dup = dup or x == li;
+                if (!dup and n_idx < idx.len) {
+                    idx[n_idx] = li;
+                    n_idx += 1;
+                }
+            }
+        }
+        // (lookup-list order)
+        std.mem.sort(u16, idx[0..n_idx], {}, std.sort.asc(u16));
+        for (idx[0..n_idx]) |li| {
+            if (li >= f.u16at(lookups)) continue;
+            f.lig_lookups[f.lig_lookup_count] = lookups + f.u16at(lookups + 2 + 2 * @as(u32, li));
+            f.lig_lookup_count += 1;
+        }
+    }
+
+    pub const Ligature = struct {
+        /// The glyph that stands for the joined ones.
+        glyph: u16,
+        /// How many of the glyphs given it takes (2 or more).
+        len: u32,
+    };
+
+    /// The ligature `glyphs` begins with, if the font has one: the first
+    /// lookup that joins them wins, and in it the font's own order of
+    /// preference (the first ligature whose components all follow).
+    pub fn ligature(f: *const Font, glyphs: []const u16) ?Ligature {
+        if (glyphs.len < 2) return null;
+        for (f.lig_lookups[0..f.lig_lookup_count]) |lookup| {
+            const ltype = f.u16at(lookup);
+            const nsub = f.u16at(lookup + 4);
+            var s: u32 = 0;
+            while (s < nsub) : (s += 1) {
+                var sub = lookup + f.u16at(lookup + 6 + 2 * s);
+                var t = ltype;
+                if (t == 7) { // Extension
+                    t = f.u16at(sub + 2);
+                    sub = sub + f.u32at(sub + 4);
+                }
+                if (t != 4 or f.u16at(sub) != 1) continue;
+                const ci = f.coverageIndex(sub + f.u16at(sub + 2), glyphs[0]) orelse continue;
+                if (ci >= f.u16at(sub + 4)) continue;
+                const set = sub + f.u16at(sub + 6 + 2 * ci);
+                const nlig = f.u16at(set);
+                var j: u32 = 0;
+                lig: while (j < nlig) : (j += 1) {
+                    const lg = set + f.u16at(set + 2 + 2 * j);
+                    const count: u32 = f.u16at(lg + 2);
+                    if (count < 2 or count > glyphs.len) continue;
+                    var m: u32 = 1;
+                    while (m < count) : (m += 1) {
+                        if (f.u16at(lg + 4 + 2 * (m - 1)) != glyphs[m]) continue :lig;
+                    }
+                    return .{ .glyph = f.u16at(lg), .len = count };
+                }
+            }
+        }
+        return null;
     }
 
     fn coverageIndex(f: *const Font, cov: u32, glyph: u16) ?u32 {
@@ -949,6 +1041,125 @@ test "colour bitmap glyphs, and a font of bitmaps alone" {
     const o = Font.init(buf2[0..testFont(&buf2)]) orelse return error.NotAFont;
     try testing.expect(!o.hasBitmaps());
     try testing.expect(o.bitmapGlyph(1, 20) == null);
+}
+
+/// A GSUB table at `base` of `buf`: features dlig (lookup 0) and ccmp
+/// (lookup 1). Lookup 0 joins 5+6; lookup 1, through an Extension, joins
+/// 5+9+7 (glyph 20), 5+9 (glyph 21) and 8+8 (glyph 22; its coverage is
+/// format 2). The table's end.
+fn testGsub(buf: []u8, base: usize) usize {
+    @memset(buf, 0);
+    const W = struct {
+        b: []u8,
+        o: usize,
+        fn h(w: @This(), off: usize, v: u16) void {
+            std.mem.writeInt(u16, w.b[w.o + off ..][0..2], v, .big);
+        }
+        fn w32(w: @This(), off: usize, v: u32) void {
+            std.mem.writeInt(u32, w.b[w.o + off ..][0..4], v, .big);
+        }
+        fn tag(w: @This(), off: usize, t: *const [4]u8) void {
+            @memcpy(w.b[w.o + off ..][0..4], t);
+        }
+    };
+    const w = W{ .b = buf, .o = base };
+    // header: version 1.0, ScriptList 10 (empty), FeatureList 12, LookupList 40
+    w.w32(0, 0x0001_0000);
+    w.h(4, 10);
+    w.h(6, 12);
+    w.h(8, 40);
+    // FeatureList (12): dlig at +14 (26), ccmp at +20 (32)
+    w.h(12, 2);
+    w.tag(14, "dlig");
+    w.h(18, 14);
+    w.tag(20, "ccmp");
+    w.h(24, 20);
+    w.h(28, 1); // dlig: lookup 0
+    w.h(30, 0);
+    w.h(34, 1); // ccmp: lookup 1
+    w.h(36, 1);
+    // LookupList (40): lookup 0 at 46, lookup 1 at 84
+    w.h(40, 2);
+    w.h(42, 6);
+    w.h(44, 44);
+    // lookup 0 (46): type 4, one subtable at 54
+    w.h(46, 4);
+    w.h(50, 1);
+    w.h(52, 8);
+    // LigatureSubst (54): coverage at 66 (glyph 5), its one set at 72
+    w.h(54, 1);
+    w.h(56, 12);
+    w.h(58, 1);
+    w.h(60, 18);
+    w.h(66, 1);
+    w.h(68, 1);
+    w.h(70, 5);
+    w.h(72, 1); // the set: one ligature at 76
+    w.h(74, 4);
+    w.h(76, 30); // 5+6 -> 30
+    w.h(78, 2);
+    w.h(80, 6);
+    // lookup 1 (84): type 7, one subtable at 92: an Extension to 100
+    w.h(84, 7);
+    w.h(88, 1);
+    w.h(90, 8);
+    w.h(92, 1);
+    w.h(94, 4);
+    w.w32(96, 8);
+    // LigatureSubst (100): coverage at +10, sets at +26 (glyph 5), +52 (glyph 8)
+    const s = 100;
+    w.h(s, 1);
+    w.h(s + 2, 10);
+    w.h(s + 4, 2);
+    w.h(s + 6, 26);
+    w.h(s + 8, 52);
+    // coverage format 2: 5..5 from index 0, 8..8 from index 1
+    w.h(s + 10, 2);
+    w.h(s + 12, 2);
+    w.h(s + 14, 5);
+    w.h(s + 16, 5);
+    w.h(s + 18, 0);
+    w.h(s + 20, 8);
+    w.h(s + 22, 8);
+    w.h(s + 24, 1);
+    // set for 5 (+26): two ligatures, at +6 and +14 from it
+    w.h(s + 26, 2);
+    w.h(s + 28, 6);
+    w.h(s + 30, 14);
+    w.h(s + 32, 20); // 5+9+7 -> 20
+    w.h(s + 34, 3);
+    w.h(s + 36, 9);
+    w.h(s + 38, 7);
+    w.h(s + 40, 21); // 5+9 -> 21
+    w.h(s + 42, 2);
+    w.h(s + 44, 9);
+    // set for 8 (+52): one ligature at +4
+    w.h(s + 52, 1);
+    w.h(s + 54, 4);
+    w.h(s + 56, 22); // 8+8 -> 22
+    w.h(s + 58, 2);
+    w.h(s + 60, 8);
+    return base + s + 62;
+}
+
+test "GSUB ligatures: the text features' lookups, as the font orders them" {
+    var buf: [256]u8 = undefined;
+    const n = testGsub(&buf, 16);
+    var f = Font{ .data = buf[0..n], .gsub = 16 };
+    f.findLigatureLookups();
+    try testing.expectEqual(@as(u32, 1), f.lig_lookup_count);
+    try testing.expectEqual(Font.Ligature{ .glyph = 20, .len = 3 }, f.ligature(&.{ 5, 9, 7, 1 }).?);
+    try testing.expectEqual(Font.Ligature{ .glyph = 21, .len = 2 }, f.ligature(&.{ 5, 9, 1 }).?);
+    try testing.expectEqual(Font.Ligature{ .glyph = 21, .len = 2 }, f.ligature(&.{ 5, 9 }).?);
+    try testing.expectEqual(Font.Ligature{ .glyph = 22, .len = 2 }, f.ligature(&.{ 8, 8 }).?);
+    // dlig's lookup is not applied; nothing starts with 6; one glyph is none
+    try testing.expect(f.ligature(&.{ 5, 6 }) == null);
+    try testing.expect(f.ligature(&.{ 6, 5 }) == null);
+    try testing.expect(f.ligature(&.{5}) == null);
+    // without GSUB nothing is joined
+    var g = Font{ .data = buf[0..n] };
+    g.findLigatureLookups();
+    try testing.expect(g.ligature(&.{ 5, 9 }) == null);
 }
 
 test "a face's style and family name" {
