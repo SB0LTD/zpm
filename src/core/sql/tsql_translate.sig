@@ -2256,7 +2256,7 @@ pub fn Translator(comptime Host: type) type {
                         item = try self.labelled(known.block, first);
                     } else if (alone and first.kind == .integer) {
                         const ordinal = std.fmt.parseInt(usize, first.text(src), 10) catch return error.Syntax;
-                        const index = known.block.first_item + ordinal -% 1;
+                        const index = (known.block.first_item + ordinal) -% 1;
                         if (ordinal != 0 and index < known.block.item_end and !self.starBefore(known.block, index)) item = self.items[index];
                     }
                     if (known.plain) {

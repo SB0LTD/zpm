@@ -187,6 +187,11 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             identity: ?usize = null,
             /// EXEC @status = ...: the caller's variable.
             status: ?usize = null,
+            /// The caller's SET options, which come back with it.
+            nocount: bool = false,
+            xact_abort: bool = false,
+            implicit_transactions: bool = false,
+            isolation: Isolation = .read_committed,
             /// Between the items of a DECLARE.
             declaring: bool = false,
             /// The item of a table variable to read once more.
@@ -1102,6 +1107,10 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                 .output_base = self.output_count,
                 .identity = self.scope_identity,
                 .status = self.exec_status,
+                .nocount = self.nocount,
+                .xact_abort = self.xact_abort,
+                .implicit_transactions = self.implicit_transactions,
+                .isolation = self.isolation,
             };
             frame.name.set(name);
             // Dynamic text reports the lines of its own.
@@ -1118,6 +1127,10 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             if (self.frame_count > 1) {
                 self.variable_count = frame.variable_base;
                 self.scope_identity = frame.identity;
+                self.nocount = frame.nocount;
+                self.xact_abort = frame.xact_abort;
+                self.implicit_transactions = frame.implicit_transactions;
+                self.isolation = frame.isolation;
             }
             self.frame_count -= 1;
         }
@@ -2267,7 +2280,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             }
             // hh:mm, or hh:mm:ss.
             if (count == 2) seconds *= 60;
-            if (count < 2 or count > 3 or seconds < 0 or seconds >= 86400) return self.refuse(call, 148, 15, 1, "Incorrect time syntax in time string '{s}' used with WAITFOR.", .{text});
+            if (count < 2 or count > 3 or !(seconds >= 0 and seconds < 86400)) return self.refuse(call, 148, 15, 1, "Incorrect time syntax in time string '{s}' used with WAITFOR.", .{text});
             try t.put("SELECT pg_sleep (");
             try call.scratch.out.print(" {d:.3} )", .{seconds});
             return self.seal(call, .wait);

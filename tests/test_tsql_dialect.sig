@@ -9,7 +9,7 @@
 const std = @import("std");
 const sql = @import("sql");
 const Raw = sql.Database(.{
-    .tables = 40, .columns = 32, .rows_per_table = 64, .versions_per_table = 256, .text_bytes = 512, .integer_bits = 32, .nulls_first_ascending = true,
+    .tables = 16, .columns = 16, .rows_per_table = 32, .versions_per_table = 128, .text_bytes = 512, .integer_bits = 32, .nulls_first_ascending = true,
     .name_bytes = 63, .expr_nodes = 16384, .relations = 48, .projection_columns = 64, .result_rows = 64, .work_rows = 4096, .sequences = 40,
     .catalog_objects = 128, .schemas = 8, .object_text_bytes = 2048, .expansion_bytes = 65536, .subqueries = 128, .ctes = 32, .expr_depth = 128,
 });
@@ -165,6 +165,8 @@ fn catalogViews() !void {
 fn procedures() !void {
     try case("CREATE PROCEDURE dbo.AddUp @a int, @b int = 2, @sum int OUTPUT AS BEGIN SET NOCOUNT ON; SET @sum = @a + @b; RETURN 7 END", "ok\n");
     try case("DECLARE @r int, @s int; EXEC @r = AddUp 1, @sum = @s OUTPUT; SELECT @r, @s", "return 7\n7|3\n(1)\n");
+    // A procedure's SET options end with it: the count is back.
+    try case("DECLARE @s int; EXEC AddUp 1, 1, @s OUTPUT; UPDATE Orders SET Price = 1 WHERE Id = 10", "return 7\n(1)\n");
     try case("EXEC AddUp @b = 1", "!201 Procedure or function 'AddUp' expects parameter '@a', which was not supplied.\n");
     try case("EXEC NoSuch; SELECT 1", "!2812 Could not find stored procedure 'NoSuch'.\n1\n(1)\n");
     try case("CREATE PROC AddUp AS SELECT 1", "!2714 There is already an object named 'AddUp' in the database.\n");

@@ -1094,7 +1094,7 @@ fn writeMoment(out: *Out, moment: Moment) Error!void {
     if (year < 1 or year > 9999) return error.DatetimeFieldOverflow;
     try writeDate(out, moment.civil());
     const time: u64 = @intCast(moment.time());
-    try out.print(" {d:0>2}:{d:0>2}:{d:0>2}.{d:0>6}", .{ time / 3600000000, time / 60000000 % 60, time / 1000000 % 60, time % 1000000 });
+    try out.print(" {d:0>2}:{d:0>2}:{d:0>2}.{d:0>6}", .{ time / 3600000000, (time / 60000000) % 60, (time / 1000000) % 60, time % 1000000 });
     if (moment.offset) |minutes| try writeOffset(out, minutes);
 }
 
@@ -1130,9 +1130,9 @@ fn momentText(out: *Out, moment: Moment, class: Class, style_in: ?i64) Error!voi
     const day: u64 = @intCast(civil.day);
     const name = month_names[month - 1][0..3];
     const hour = time / 3600000000;
-    const minute = time / 60000000 % 60;
-    const second = time / 1000000 % 60;
-    const milli = time % 1000000 / 1000;
+    const minute = (time / 60000000) % 60;
+    const second = (time / 1000000) % 60;
+    const milli = (time % 1000000) / 1000;
     const half = if (hour < 12) "AM" else "PM";
     const long = style >= 100;
     var year_text: [8]u8 = undefined;
@@ -1536,8 +1536,8 @@ fn formatMoment(out: *Out, moment: Moment, form_in: []const u8) Error!void {
             } else day,
             'H' => hour,
             'h' => hour12(hour),
-            'm' => time / 60000000 % 60,
-            's' => time / 1000000 % 60,
+            'm' => (time / 60000000) % 60,
+            's' => (time / 1000000) % 60,
             'f', 'F' => {
                 if (count > 7) return error.InvalidParameterValue;
                 var digits: [8]u8 = undefined;

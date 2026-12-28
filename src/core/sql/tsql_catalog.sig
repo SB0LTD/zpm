@@ -320,5 +320,5 @@ pub const setup = [_][]const u8{
     "GRANT SELECT, INSERT, DELETE ON sys.tsql_modules TO PUBLIC",
     // Last: its presence says that all of them are there.
     "CREATE TABLE sys.tsql_defaults (table_id oid NOT NULL, column_name text NOT NULL, name text, definition text NOT NULL)",
-    "GRANT SELECT, INSERT, DELETE ON sys.tsql_defaults TO PUBLIC",
+    "GRANT SELECT, INSERT, UPDATE, DELETE ON sys.tsql_defaults TO PUBLIC",
 };

@@ -734,9 +734,12 @@ pub fn Ddl(comptime T: type) type {
             try self.put(",");
             var shown: Out = .{ .bytes = &self.definition_bytes };
             const whole = text.len > 1 and text[0] == '(' and text[text.len - 1] == ')';
-            if (!whole) try shown.raw("(");
-            try shown.raw(text);
-            if (!whole) try shown.raw(")");
+            // A number is shown as ((0)), everything else as (...).
+            const inner = std.mem.trim(u8, if (whole) text[1 .. text.len - 1] else text, " ");
+            const number = inner.len != 0 and std.mem.indexOfNone(u8, inner, "0123456789.-") == null;
+            if (number or !whole) try shown.raw(if (number) "((" else "(");
+            try shown.raw(if (number) inner else text);
+            if (number or !whole) try shown.raw(if (number) "))" else ")");
             try self.out.string(shown.text());
             try self.put(")");
             try self.step();

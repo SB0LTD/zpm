@@ -4909,7 +4909,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// The SQL Server dialect's functions and forms for the statements
-        /// that follow (tsql_runner.sig; docs/sql.md "T-SQL").
+        /// that follow (tsql_runner.sig; docs/tsql.md).
         pub fn setTsql(self: *Self, mode: value_module.Tsql) void {
             self.tsql_mode = mode;
             self.session.tsql = mode;
