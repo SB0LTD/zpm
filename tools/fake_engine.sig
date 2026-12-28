@@ -6,6 +6,7 @@
 //!               [--load-ms N] [--token-ms N] [--prefill-ms N] [--vision 0]
 //!               [--tools 0] [--forms 0|1|2] [--calls tags|json]
 //!               [--checkpoints N] [--hearing 0|1] [--cards N]
+//!               [--each-layer 0|1]
 //!   fake_engine --show-template PATH | --check-template FILE
 //!                 one line, as decoder_engine says it: a short template; and
 //!                 an error when the file opens more than it closes
@@ -46,7 +47,8 @@
 //! forms, --forms 2 one that can not keep to those of the tools.
 //!
 //! --cards N plays an engine that has put a model of 32 layers on so many
-//! graphics cards (up to 2) and says so.
+//! graphics cards (up to 2) and says so; with --each-layer 1 each has a piece
+//! of every layer, or, when there is one, the engine says why not.
 //!
 //! --checkpoints N saves so many states, as an engine whose model can not cut
 //! back what it has read; N is 0 without it, and then an edited message makes
@@ -149,6 +151,7 @@ pub const Backend = struct {
     saved_room: usize = 0,
     /// On how many graphics cards it says it is.
     cards: usize = 0,
+    each_layer: bool = false,
     /// For tests: slots from here on have no memory.
     saved_memory: usize = 256,
     returns: usize = 0,
@@ -274,8 +277,12 @@ pub const Backend = struct {
             ready.card_mb.weights += x.mb.weights;
             ready.card_mb.cache += x.mb.cache;
             ready.card_mb.work += x.mb.work;
-            if (self.cards > 1) _ = ready.cards.add(x);
+            var one = x;
+            if (self.each_layer) one.layers = ready.layers;
+            if (self.cards > 1) _ = ready.cards.add(one);
         }
+        ready.each_layer = self.each_layer and self.cards > 1;
+        if (self.each_layer and self.cards == 1) _ = ready.notes.add(.{ .code = "layers_not_split", .value = .{ .number = 1 }, .reason = "with one graphics card there is nothing to split" });
         ready.card = all[0].name;
     }
     pub fn marks(self: *const Backend) usize {
@@ -680,7 +687,7 @@ pub fn main(init: std.process.Init) !u8 {
         const value = text[used..][0..given.len];
         @memcpy(value, given);
         used += given.len;
-        const Option = enum { @"--scenario", @"--model", @"--context", @"--load-ms", @"--token-ms", @"--prefill-ms", @"--vision", @"--tools", @"--forms", @"--calls", @"--checkpoints", @"--hearing", @"--cards", @"--show-template", @"--check-template" };
+        const Option = enum { @"--scenario", @"--model", @"--context", @"--load-ms", @"--token-ms", @"--prefill-ms", @"--vision", @"--tools", @"--forms", @"--calls", @"--checkpoints", @"--hearing", @"--cards", @"--each-layer", @"--show-template", @"--check-template" };
         const number = std.fmt.parseInt(u32, value, 10) catch null;
         switch (std.meta.stringToEnum(Option, name) orelse wrong("unknown option")) {
             .@"--scenario" => options.scenario = std.meta.stringToEnum(Scenario, value) orelse wrong("unknown scenario"),
@@ -695,6 +702,7 @@ pub fn main(init: std.process.Init) !u8 {
             .@"--checkpoints" => backend.saved_room = number orelse wrong("--checkpoints takes a number"),
             .@"--hearing" => options.hearing = (number orelse wrong("--hearing takes 0 or 1")) != 0,
             .@"--cards" => backend.cards = number orelse wrong("--cards takes a number"),
+            .@"--each-layer" => backend.each_layer = (number orelse wrong("--each-layer takes 0 or 1")) != 0,
             .@"--show-template" => show = true,
             .@"--check-template" => check = value,
             .@"--prefill-ms" => backend.prefill_ms = number orelse wrong("--prefill-ms takes a number"),

@@ -610,6 +610,9 @@ pub const Ready = struct {
     /// When there is more than one card: what each has, in the order of the
     /// layers. The numbers above are their sum.
     cards: List(OneCard, max_cards) = .{},
+    /// Each of them has a piece of every layer, so that `layers` of each are
+    /// all that there are on the cards.
+    each_layer: bool = false,
     /// Guesses at the next tokens: from the conversation, how many at once,
     /// and by which model.
     look_up: bool = false,
@@ -845,6 +848,10 @@ fn writeLoad(w: *json.Writer, ready: *const Ready) error{BadText}!void {
         }
         w.endArray();
     }
+    if (ready.each_layer) {
+        w.key("each_layer");
+        w.boolean(true);
+    }
     if (ready.look_up) {
         w.key("look_up");
         w.boolean(true);
@@ -926,6 +933,7 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
             .checkpoint_mb = try fields.countOr(u32, "checkpoint_mb", 0),
             .load = try fields.stringOr("load"),
             .rounded = try fields.stringOr("rounded"),
+            .each_layer = if (fields.find("each_layer")) |token| yes(token) catch return error.BadField else false,
             .look_up = if (fields.find("look_up")) |token| yes(token) catch return error.BadField else false,
             .guesses = try fields.countOr(u32, "guesses", 0),
             .card_mb = card_mb: {

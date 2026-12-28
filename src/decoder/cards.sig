@@ -2,6 +2,12 @@
 //! run of layers, the first card the first of them, and hands what it made of
 //! the tokens to the next by way of system memory. The last has the output
 //! matrix. The scores are those of a single card, bit for bit.
+//!
+//! Or each card has a piece of every layer (`Wish.each_layer`): its heads and
+//! its part of the forward matrices. What they give is added up twice in each
+//! layer, on the first card when the cards can copy from each other and else
+//! in system memory. The sums are not made in the order of a single card, so
+//! that the scores differ from its in the last bits.
 const std = @import("std");
 const exported = @import("model_export");
 const Pool = @import("task_pool").Pool;
@@ -24,6 +30,11 @@ pub const Wish = struct {
     /// How the layers are shared among them; when not given, by free memory.
     shares: [most]f32 = @splat(0),
     share_count: usize = 0,
+    /// Every card has a piece of every layer, in place of whole layers.
+    each_layer: bool = false,
+    /// Then: what they give is added up in system memory, also when the cards
+    /// can copy from each other.
+    in_memory: bool = false,
 
     /// Its place in the driver's list, or Windows' number for it.
     pub const Name = union(enum) { index: usize, luid: u64 };
@@ -116,6 +127,13 @@ pub const Cards = struct {
     /// Cards that were named and got nothing.
     idle: [most]Idle = undefined,
     idle_count: usize = 0,
+    /// Each has a piece of every layer; whether they copy from each other,
+    /// and a room for what one of them gave.
+    each_layer: bool = false,
+    direct: bool = false,
+    piece: []f32 = &.{},
+    /// Why they have whole layers although pieces were asked for.
+    undivided: []const u8 = "",
 
     pub const Idle = struct {
         name: [128]u8,
@@ -158,6 +176,7 @@ pub const Cards = struct {
             p.room = @min(allowed, free / same -| spare);
         }
         if (!named) std.sort.insertion(Part, c.parts[0..c.count], {}, roomier);
+        if (wish.each_layer and try c.divide(m, wish, named, wanted, space)) return;
         while (c.count > 0) {
             var use: usize = if (named) c.count else 1;
             var l = c.layout(m, use, wanted, wish.share_count > 0);
@@ -197,6 +216,103 @@ pub const Cards = struct {
             for (c.parts[0..use]) |*x| x.card.release();
         }
         c.none(if (taken) "the model that guesses takes all that may be taken of the card" else "the card has not enough free memory for a single layer");
+    }
+    /// Gives each card a piece of the last layers, as many of them as fit on
+    /// all. False when that can not be, with the reason in `undivided`; then
+    /// the cards are as they were before.
+    fn divide(c: *Cards, m: *const model.Model, wish: *const Wish, named: bool, wanted: usize, space: *Storage) error{WorkspaceFull}!bool {
+        if (m.experts > 0) {
+            c.undivided = "this model is made of experts, and only layers without them are split over the cards";
+            return false;
+        }
+        // Those without a share have no piece.
+        if (wish.share_count > 0) {
+            var i: usize = 0;
+            while (i < c.count) {
+                if (c.parts[i].share > 0) {
+                    i += 1;
+                } else {
+                    if (named) c.leave(&c.parts[i], "its share is nothing");
+                    c.drop(i);
+                }
+            }
+        }
+        if (c.count == 1) c.undivided = "with one graphics card there is nothing to split";
+        while (c.count > 1) {
+            // Without shares the pieces are alike: the cards wait for the
+            // slowest.
+            var shares: [most]f32 = @splat(1);
+            if (wish.share_count > 0) for (c.parts[0..c.count], shares[0..c.count]) |*p, *to| {
+                to.* = p.share;
+            };
+            for (c.parts[0..c.count], 0..) |*p, i| p.cutTo(m, card.Cut.of(m, i, shares[0..c.count]) orelse {
+                c.undivided = "its layers can not be split over so many cards";
+                break;
+            }) else {
+                var on = @min(wanted, m.layers.len);
+                var tight: usize = 0;
+                for (c.parts[0..c.count], 0..) |*p, i| {
+                    p.last = true;
+                    var left = p.room -| p.fixed(m);
+                    var fit: usize = 0;
+                    while (fit < on) : (fit += 1) {
+                        const size = p.layerBytes(m, m.layers.len - 1 - fit);
+                        if (size > left) break;
+                        left -= size;
+                    }
+                    if (fit < on) {
+                        on = fit;
+                        tight = i;
+                    }
+                }
+                if (on == 0) {
+                    if (named) c.leave(&c.parts[tight], "it has not enough free memory for a layer");
+                    c.drop(tight);
+                    c.undivided = "only one of the graphics cards has enough free memory";
+                    continue;
+                }
+                var refused = false;
+                const full = for (c.parts[0..c.count]) |*p| {
+                    p.first = m.layers.len - on;
+                    p.reserve(m, m.layers.len) catch |err| {
+                        if (err != error.CardFull) {
+                            refused = true;
+                            break p;
+                        }
+                        // Others took some in the meantime.
+                        p.room = p.used / 8 * 7;
+                        break p;
+                    };
+                } else null;
+                if (full) |_| {
+                    for (c.parts[0..c.count]) |*p| p.card.release();
+                    if (!refused) continue;
+                    c.undivided = "a graphics card refused its memory";
+                    break;
+                }
+                for (c.parts[0..c.count]) |*p| {
+                    p.card.prepare() catch {
+                        c.none(c.trouble());
+                        return true;
+                    };
+                    try p.settle(m, on, space);
+                }
+                c.piece = try space.take(f32, c.parts[0].batch * m.width);
+                c.direct = !wish.in_memory and Part.neighbours(c.parts[0..c.count]);
+                c.first = m.layers.len - on;
+                c.why = if (on >= wanted or c.first == 0) "" else "the cards are too small for all layers";
+                c.undivided = "";
+                c.each_layer = true;
+                c.m = m;
+                return true;
+            }
+            break;
+        }
+        for (c.parts[0..c.count]) |*p| {
+            p.cutTo(m, .whole(m));
+            p.last = true;
+        }
+        return false;
     }
     fn roomier(_: void, a: Part, b: Part) bool {
         return a.room > b.room;
@@ -242,17 +358,26 @@ pub const Cards = struct {
     }
     /// See `Part.read`.
     pub fn read(c: *Cards, x: []f32, turns: []const [2]f32, table_line: usize, ask: decoder.Ask, strengths: []const decoder.Strengths, host: anytype, stop: anytype, to: []f32) (error{Cancelled} || card.Error)!void {
+        if (c.each_layer) return Part.readTogether(c.parts[0..c.count], c.direct, c.piece, x, turns, table_line, ask, strengths, stop, to);
         for (c.parts[0..c.count]) |*p| try p.read(x, turns, table_line, ask, strengths, host, stop, to);
     }
-    fn holder(c: *Cards, layer: usize) *Part {
-        for (c.parts[0..c.count]) |*p| if (layer < p.first + p.layers.len) return p;
+    /// Who has this group of a layer, and which of its own it is there; the
+    /// values are counted after the keys.
+    fn holder(c: *Cards, layer: usize, group: usize) struct { *Part, usize } {
+        if (c.each_layer) {
+            const groups = c.m.?.groups;
+            const g = group % groups;
+            for (c.parts[0..c.count]) |*p| if (g < p.cut.first_group + p.cut.groups) return .{ p, g - p.cut.first_group + if (group >= groups) p.cut.groups else 0 };
+        } else for (c.parts[0..c.count]) |*p| if (layer < p.first + p.layers.len) return .{ p, group };
         unreachable;
     }
     pub fn take(c: *Cards, layer: usize, slot: usize, group: usize, at: usize, to: []u8) card.Error!void {
-        try c.holder(layer).take(layer, slot, group, at, to);
+        const p, const own = c.holder(layer, group);
+        try p.take(layer, slot, own, at, to);
     }
     pub fn put(c: *Cards, layer: usize, slot: usize, group: usize, at: usize, from: []const u8) card.Error!void {
-        try c.holder(layer).put(layer, slot, group, at, from);
+        const p, const own = c.holder(layer, group);
+        try p.put(layer, slot, own, at, from);
     }
 
     pub fn layers(c: *const Cards) usize {

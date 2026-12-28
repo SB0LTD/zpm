@@ -188,6 +188,7 @@ test "what an engine says of its load survives the trip" {
         .load = "read",
         .rounded = "Q4_K_M",
         .card_mb = .{ .weights = 400, .cache = 100, .work = 166 },
+        .each_layer = true,
         .look_up = true,
         .guesses = 8,
         .draft = .{ .name = "small", .layers = 24, .card_layers = 24, .card_mb = 500, .cache_type = "q4" },

@@ -23,6 +23,14 @@
 //!                        twice counts as two; that is for tests
 //!   --card-shares X,Y    how the layers are shared among the cards that were
 //!                        named, as 70,30 (by their free memory)
+//!   --each-layer         splits every layer over the cards in place of giving
+//!                        each card whole layers: for models without experts.
+//!                        Without --card-shares the pieces are alike. All
+//!                        cards then work on a word at the same time; with one
+//!                        card it changes nothing
+//!   --meet-in-memory     for tests: what the pieces give is added up in
+//!                        system memory, also when the cards can copy from
+//!                        each other
 //!   --card-layers N      how many layers may go there in all (as many as fit)
 //!   --experts-on-processor N  of a model made of experts: those of its first
 //!                        N layers stay with the processor, while the rest of
@@ -153,7 +161,7 @@ pub fn main(init: std.process.Init) !u8 {
     var args = process.Argv_Iterator.init(init.minimal.args.vector, &Given.argument);
     _ = try args.next();
     while (try args.next()) |name| {
-        const Option = enum { model, context, parallel, threads, card, cards, @"card-shares", @"card-layers", @"experts-on-processor", @"cache-type", batch, @"shared-batch", lora, @"lora-strength", template, @"check-template", @"show-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, hearing, @"draft-card-layers", @"draft-cache-type", guesses, @"guess-always", block, @"block-rounds", @"block-sure", exact };
+        const Option = enum { model, context, parallel, threads, card, cards, @"card-shares", @"each-layer", @"meet-in-memory", @"card-layers", @"experts-on-processor", @"cache-type", batch, @"shared-batch", lora, @"lora-strength", template, @"check-template", @"show-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, hearing, @"draft-card-layers", @"draft-cache-type", guesses, @"guess-always", block, @"block-rounds", @"block-sure", exact };
         if (!std.mem.startsWith(u8, name, "--")) wrong("an option begins with --");
         const option = std.meta.stringToEnum(Option, name[2..]) orelse wrong("unknown option");
         if (option == .exact) {
@@ -162,6 +170,14 @@ pub fn main(init: std.process.Init) !u8 {
         }
         if (option == .@"guess-always") {
             options.guess_always = true;
+            continue;
+        }
+        if (option == .@"each-layer") {
+            options.cards.each_layer = true;
+            continue;
+        }
+        if (option == .@"meet-in-memory") {
+            options.cards.in_memory = true;
             continue;
         }
         if (option == .@"look-up") {
@@ -222,7 +238,7 @@ pub fn main(init: std.process.Init) !u8 {
                 way.sure = std.fmt.parseFloat(f32, value) catch wrong("--block-sure takes a number");
                 if (!(way.sure >= 0 and way.sure <= 1)) wrong("--block-sure is from 0 to 1");
             },
-            .exact, .@"look-up", .@"guess-always" => unreachable,
+            .exact, .@"look-up", .@"guess-always", .@"each-layer", .@"meet-in-memory" => unreachable,
         }
     }
     options.blocks = way;
@@ -300,6 +316,7 @@ fn ready(options: *const engine.Options) protocol.Ready {
         .load = if (made and options.weights == .mapped) "read" else @tagName(options.weights),
         .rounded = if (made) options.round.label() else "",
         .card_mb = .{ .weights = megabytes(card.used() - card.work() -| cache), .cache = megabytes(cache), .work = megabytes(card.work()) },
+        .each_layer = card.each_layer,
         .look_up = it.look_up,
         .guesses = @intCast(plan.ahead),
     };
@@ -307,10 +324,12 @@ fn ready(options: *const engine.Options) protocol.Ready {
     for (it.adapters[0..it.adapter_count]) |*a| _ = out.adapters.add(.{ .name = a.name(), .strength = a.strength });
 
     if (card.count > 1) for (card.parts[0..card.count]) |*p| {
-        const read = p.layers.len * plan.slots * it.decoder.shape.slotBytes();
+        const read = p.layers.len * plan.slots * p.shape.slotBytes();
         _ = out.cards.add(.{ .name = p.card.label(), .layers = @intCast(p.layers.len), .mb = .{ .weights = megabytes(p.used - p.work -| read), .cache = megabytes(read), .work = megabytes(p.work) } });
     };
     for (card.idle[0..card.idle_count]) |*x| _ = out.notes.add(.{ .code = "card_not_used", .value = .{ .name = x.label() }, .reason = x.why });
+
+    if (options.cards.each_layer and !card.each_layer) _ = out.notes.add(.{ .code = "layers_not_split", .value = .{ .number = card.count }, .reason = if (card.undivided.len > 0) card.undivided else "nothing runs on a graphics card" });
 
     const on = @min(options.card_layers, m.layers.len);
     if (options.card > 0 and card.layers() < on) _ = out.notes.add(.{ .code = "layers_on_processor", .value = .{ .number = m.layers.len - card.layers() }, .reason = card.why });

@@ -4,6 +4,7 @@
     decoder_test.py folder CHECK FOLDER MODEL.gguf
     decoder_test.py engine ENGINE --model MODEL.gguf [more of the engine's arguments]
     decoder_test.py cards CHECK ENGINE MODEL.gguf [more of both programs' arguments]
+    decoder_test.py each-layer CHECK ENGINE MODEL.gguf [more of both programs' arguments]
     decoder_test.py options ENGINE --model MODEL.gguf [more arguments]
     decoder_test.py guesses ENGINE --model MODEL.gguf --look-up [--draft SMALL.gguf]
     decoder_test.py forms ENGINE --model MODEL.gguf [more arguments]
@@ -1061,6 +1062,69 @@ def cards(check, engine, model, *more):
     sys.exit(len(failed))
 
 
+def each_layer(check, engine, model, *more):
+    """Every layer split over the card, counted as two and three. The pieces'
+    sums are made in another order than one card makes them, so that the last
+    bits differ: single tokens, which stay f32 all the way, must be very near;
+    prompts go through bf16, where a last bit may turn into one of 256."""
+    before = os.environ.get("CARD_RUN", "").split()
+    g = Gguf(model)
+    layers, vocabulary = g.get("block_count"), len(g.keys["tokenizer.ggml.tokens"])
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "text")
+        open(path, "wb").write(text.encode())
+        ids = [int(i) for i in run(check, model, "--card", "0", "tokens", path).split("\n")[0].split()][:200]
+
+    def scored(*way):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "scores")
+            p = subprocess.run([*before, check, model, *more, *way, "scores", path, *map(str, ids)], capture_output=True, text=True)
+            if p.returncode:
+                sys.exit(p.stdout + p.stderr)
+            pieces = [[int(x) for x in re.findall(r"\d+", line)] for line in p.stderr.splitlines() if line.startswith("piece:")]
+            return np.fromfile(path, "<f4").reshape(-1, vocabulary), pieces, p.stderr
+
+    for base, most in ([], 0.15), (["--step", "1"], 2e-3), (["--layers", str(layers - 2)], 0.15), (["--cache-type", "q8", "--slots", "2", "--step", "1"], 0.05):
+        want, pieces, _ = scored(*base)
+        expect("one card is one", not pieces, pieces)
+        for way in ["--cards", "0,0"], ["--cards", "0,0", "--card-shares", "70,30"], ["--cards", "0,0,0"]:
+            name = " ".join(base + way)
+            got, pieces, said = scored(*base, *way, "--each-layer")
+            if not pieces:
+                # A model with few heads can not be cut into so many.
+                expect(name + ": says why not", "so many cards" in said and way[1] == "0,0,0", said[-300:])
+                continue
+            expect(name + ": the pieces", len(pieces) == len(way[1].split(",")) and all(a[k] + a[k + 1] == b[k + 1] for a, b in zip(pieces, pieces[1:]) for k in (0, 2, 4)) and sum(p[4] for p in pieces) == vocabulary, pieces)
+            off = np.abs(got - want).max() / want.std()
+            same = (got.argmax(-1) == want.argmax(-1)).mean()
+            expect(name + ": the scores", len(got) == len(want) == len(ids) and want.std() > 0 and off < most and same >= (0.999 if most < 0.01 else 0.97), "at most %.1e of the spread apart, the likeliest the same in %.1f %%" % (off, 100 * same))
+            other, _, told = scored(*base, *way, "--each-layer", "--meet-in-memory")
+            expect(name + ": the same by way of memory", "in system memory" in told and (other == got).all(), "%d differ" % (other != got).sum())
+
+    asks = [dict(messages=[{"role": "user", "content": x}], thinking=False, max_tokens=60, temperature=0) for x in ("What is the capital of France? Answer in one sentence.", text * 3 + "\nWho is this about?", "Count from 1 to 30.")]
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+        e = Engine(*before, engine, "--model", model, *more, "--parallel", "3", "--cache-dir", os.path.join(d, "kept"))
+        one = [a for a, _ in many(e, asks)]
+        close(e)
+        e = Engine(*before, engine, "--model", model, *more, "--cards", "0,0", "--each-layer", "--parallel", "3", "--cache-dir", os.path.join(d, "kept"))
+        r = e.ready
+        print({k: r.get(k) for k in ("card_layers", "card_mb", "cards", "each_layer", "notes")})
+        two = r.get("cards", [])
+        expect("what it says of its cards", r.get("each_layer") is True and len(two) == 2 and all(c["layers"] == r["card_layers"] for c in two) and abs(sum(c["weights"] for c in two) - r["card_mb"]["weights"]) <= 2, two)
+        # What one card kept on the disk is cut into pieces.
+        back, _, end = e.ask(**asks[1])
+        expect("a kept conversation goes on", back and end.get("reused_tokens", 0) > 0, end)
+        split = [a for a, _ in many(e, asks)]
+        expect("answers", all(split) and sum(a[:12] == b[:12] for a, b in zip(one, split)) >= 2, (one, split))
+        close(e)
+    e = Engine(*before, engine, "--model", model, *more, "--cards", "0", "--each-layer")
+    notes = {n["code"]: n for n in e.ready.get("notes", [])}
+    expect("with one card it says that it changes nothing", "one graphics card" in notes.get("layers_not_split", {}).get("reason", "") and "each_layer" not in e.ready, e.ready.get("notes"))
+    close(e)
+    print("FAIL" if failed else "PASS")
+    sys.exit(len(failed))
+
+
 def guesses(args):
     """What guesses gain: the same questions with and without, in turns."""
     e = Engine(*args)
@@ -1482,6 +1546,8 @@ def main():
         decide(sys.argv[2:])
     if what == "hears":
         hears(sys.argv[2:])
+    if what == "each-layer":
+        each_layer(*sys.argv[2:])
     if what == "cards":
         cards(*sys.argv[2:])
     if what == "options":
