@@ -54,6 +54,17 @@ pub fn partOf(name: []const u8) ?Part {
         if (std.mem.eql(u8, end, x)) break .experts;
     } else null;
 }
+/// The same for a tensor of an importance matrix, which has the sums and
+/// counts of what goes into each weight. All experts get the same from the
+/// router's side, so that has one row and stays.
+pub fn partOfMatrix(name: []const u8) ?Part {
+    for ([_][]const u8{ ".in_sum2", ".counts" }) |end| {
+        if (!std.mem.endsWith(u8, name, end)) continue;
+        const part = partOf(name[0 .. name.len - end.len]) orelse return null;
+        return if (part == .experts) part else null;
+    }
+    return null;
+}
 
 /// What the scores were measured with: the same again gives the same.
 pub const Made = struct {
@@ -224,6 +235,8 @@ test "experts: tensors of a layer" {
     try t.expect(partOf("blk.3.ffn_gate_inp.weight").? == .router);
     try t.expect(partOf("blk.13.ffn_down_exps.weight").? == .experts);
     for ([_][]const u8{ "blk.3.ffn_gate_inp_shexp.weight", "blk.3.ffn_gate.weight", "blk.3.ffn_up_shexp.weight", "output.weight", "ffn_gate_inp.weight" }) |x| try t.expect(partOf(x) == null);
+    try t.expect(partOfMatrix("blk.3.ffn_up_exps.weight.in_sum2").? == .experts and partOfMatrix("blk.3.ffn_up_exps.weight.counts").? == .experts);
+    for ([_][]const u8{ "blk.3.ffn_gate_inp.weight.in_sum2", "blk.3.ffn_up_exps.weight", "blk.3.ffn_up.weight.counts", ".counts" }) |x| try t.expect(partOfMatrix(x) == null);
 }
 test "experts: a report comes back, a wrong one is refused" {
     const t = std.testing;

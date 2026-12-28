@@ -37,7 +37,8 @@ const usage =
     \\  --no-mtp           leave out the extra prediction layers
     \\  --requantize       allow new types from already quantized weights
     \\  --leave-out N      of a GGUF made of experts: N of 100 experts of each layer
-    \\                     go; the file is NAME.gguf and keeps its types
+    \\                     go; the file is NAME.gguf and keeps its types. With
+    \\                     --imatrix that matrix is cut too: NAME.imatrix.gguf
     \\  --experts FILE     which ones: what expert_check wrote (not for --plan)
     \\  --replace          overwrite existing outputs
     \\  --fresh            do not go on with a half-written file

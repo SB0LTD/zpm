@@ -505,17 +505,11 @@ test "export: which rule splits a text" {
     }
 }
 
+const Plain = struct { []const u8, []const u64, x.quantize.Type };
 /// Two layers, the second with four experts of which a token gets one. Every
 /// byte of a tensor is another one than its neighbours.
 fn makeExperts(path: []const u8, arch: []const u8) !void {
-    var head: [4096]u8 = undefined;
-    var b = x.gguf.Builder.init(&head);
-    b.string("general.architecture", arch);
-    var name: [64]u8 = undefined;
-    for ([_][]const u8{ "block_count", "expert_count", "expert_used_count" }, [_]u32{ 2, 4, 1 }) |k, v| b.number(try std.fmt.bufPrint(&name, "{s}.{s}", .{ arch, k }), u32, v);
-    b.number("general.file_type", u32, 7);
-    var at: u64 = 0;
-    for ([_]struct { []const u8, []const u64, x.quantize.Type }{
+    return makeExpertsOf(path, arch, &.{
         .{ "token_embd.weight", &.{ 32, 8 }, .f16 },
         .{ "blk.0.ffn_up.weight", &.{ 32, 64 }, .q8_0 },
         .{ "blk.1.ffn_gate_inp.weight", &.{ 32, 4 }, .f32 },
@@ -523,7 +517,36 @@ fn makeExperts(path: []const u8, arch: []const u8) !void {
         .{ "blk.1.ffn_up_exps.weight", &.{ 32, 6, 4 }, .q4_0 },
         .{ "blk.1.ffn_down_exps.weight", &.{ 64, 3, 4 }, .q8_0 },
         .{ "output_norm.weight", &.{32}, .f32 },
-    }) |t| {
+    });
+}
+fn makeExpertsOf(path: []const u8, arch: []const u8, tensors: []const Plain) !void {
+    var head: [4096]u8 = undefined;
+    var b = x.gguf.Builder.init(&head);
+    b.string("general.architecture", arch);
+    b.string("general.size_label", "4x1M");
+    var name: [64]u8 = undefined;
+    for ([_][]const u8{ "block_count", "expert_count", "expert_used_count" }, [_]u32{ 2, 4, 1 }) |k, v| b.number(try std.fmt.bufPrint(&name, "{s}.{s}", .{ arch, k }), u32, v);
+    b.number("general.file_type", u32, 7);
+    try savePlain(path, &b, tensors);
+}
+/// The importance matrix of such a model, as llama.cpp writes it.
+fn makeMatrix(path: []const u8, experts: u64) !void {
+    var head: [4096]u8 = undefined;
+    var b = x.gguf.Builder.init(&head);
+    b.string("general.type", "imatrix");
+    b.number("imatrix.chunk_count", u32, 9);
+    try savePlain(path, &b, &.{
+        .{ "blk.0.ffn_up.weight.in_sum2", &.{32}, .f32 },
+        .{ "blk.0.ffn_up.weight.counts", &.{1}, .f32 },
+        .{ "blk.1.ffn_gate_inp.weight.in_sum2", &.{32}, .f32 },
+        .{ "blk.1.ffn_gate_inp.weight.counts", &.{1}, .f32 },
+        .{ "blk.1.ffn_up_exps.weight.in_sum2", &.{ 32, experts }, .f32 },
+        .{ "blk.1.ffn_up_exps.weight.counts", &.{ 1, experts }, .f32 },
+    });
+}
+fn savePlain(path: []const u8, b: *x.gguf.Builder, tensors: []const Plain) !void {
+    var at: u64 = 0;
+    for (tensors) |t| {
         var info: x.gguf.TensorInfo = .{ .name = t[0], .n_dims = @intCast(t[1].len), .type = t[2], .offset = at };
         for (t[1], 0..) |d, i| info.dims[i] = d;
         b.tensor(&info);
@@ -540,6 +563,26 @@ fn makeExperts(path: []const u8, arch: []const u8) !void {
     for (data) |*c| c.* &= 0xbf;
     for (std.mem.bytesAsSlice([4]u8, data)) |*w| w[3] = 0x3d;
     try f.appendAll(data);
+}
+/// Every tensor of `after` against the one in `before`: those of experts hold
+/// the parts that stay, all others are the same.
+fn expectKept(before: []const u8, after: []const u8, tensors: []const []const u8, parts: []const []const u8, stay: []const u32) !void {
+    const Old = struct {
+        var bytes: [64 << 10]u8 = undefined;
+    };
+    for ([_][]const []const u8{ tensors, parts }, [_]bool{ true, false }) |names, whole| for (names) |n| {
+        const t = try tensorOf(try openCore(before), n);
+        const old = Old.bytes[0..t.len];
+        @memcpy(old, t);
+        const now = try tensorOf(try openCore(after), n);
+        if (whole) {
+            try testing.expectEqualSlices(u8, old, now);
+            continue;
+        }
+        const each = old.len / 4;
+        try testing.expectEqual(stay.len * each, now.len);
+        for (stay, 0..) |e, k| try testing.expectEqualSlices(u8, old[e * each ..][0..each], now[k * each ..][0..each]);
+    };
 }
 test "export: a GGUF whose header is longer than the first piece read of it" {
     var p = Place{ .tmp = testing.tmpDir(.{}) };
@@ -635,6 +678,8 @@ test "export: experts left out of a GGUF, the others as they were" {
     try testing.expectEqual(@as(?u64, 3), h.find("qwen3moe.expert_count").?.unsigned());
     try testing.expectEqual(@as(?u64, 1), h.find("qwen3moe.expert_used_count").?.unsigned());
     try testing.expectEqual(@as(?u64, 7), h.find("general.file_type").?.unsigned());
+    // It says how many experts of which size there are, which is no longer so.
+    try testing.expect(h.find("general.size_label") == null);
 
     // Three of four and one each: with 75 one stays, 20 takes none.
     o.plan_only = true;
@@ -648,6 +693,85 @@ test "export: experts left out of a GGUF, the others as they were" {
     try testing.expectError(error.NoExperts, runJob(o, &seen));
     o.source = out;
     try testing.expectError(error.NoExperts, runJob(o, &seen));
+}
+
+test "export: experts of small types stay to the byte" {
+    var p = Place{ .tmp = testing.tmpDir(.{}) };
+    defer p.tmp.cleanup();
+    const out = p.path("out", .{});
+    const source = p.path("m.gguf", .{});
+    const note = p.path("experts.json", .{});
+    const to = p.path("out/s.gguf", .{});
+    try testing.expect(x.disk.makeFolder(out));
+    var kept_ones = [_]u32{ 1, 3 };
+    var scores = [_]f64{ 1, 5, 2, 3 };
+    var tokens: [4]u64 = @splat(1);
+    var layers = [_]x.experts.Layer{.{ .layer = 1, .kept = &kept_ones, .scores = &scores, .tokens = &tokens }};
+    var report: x.experts.Report = .{ .experts = 4, .used = 1, .stay = 2, .layers = &layers };
+    var room: [128 << 10]u8 align(16) = undefined;
+    const T = x.quantize.Type;
+    // The third is the router's, which some files hold in a small type too.
+    for ([_][3]T{ .{ .q8_0, .q8_0, .q8_0 }, .{ .q6_k, .q8_0, .f32 }, .{ .q5_k, .q6_k, .f16 }, .{ .q4_k, .q5_k, .q4_0 }, .{ .q4_0, .q4_k, .bf16 }, .{ .q3_k, .q2_k, .q6_k }, .{ .iq4_xs, .q5_1, .f32 } }) |of| {
+        try makeExpertsOf(source, "granitemoe", &.{
+            .{ "token_embd.weight", &.{ 256, 8 }, of[0] },
+            .{ "blk.1.ffn_gate_inp.weight", &.{ 256, 4 }, of[2] },
+            .{ "blk.1.ffn_gate_exps.weight", &.{ 256, 5, 4 }, of[0] },
+            .{ "blk.1.ffn_up_exps.weight", &.{ 256, 5, 4 }, of[1] },
+            .{ "blk.1.ffn_down_exps.weight", &.{ 512, 3, 4 }, of[1] },
+        });
+        report.made.bytes = (try load(source)).len;
+        var space = x.Storage.init(&room);
+        try saveText(note, try report.write(&space));
+        var seen = Seen{};
+        try runJob(.{ .source = source, .output = out, .name = "s", .leave_out = 50, .expert_report = note, .replace = true }, &seen);
+        try expectKept(source, to, &.{"token_embd.weight"}, &.{ "blk.1.ffn_gate_inp.weight", "blk.1.ffn_gate_exps.weight", "blk.1.ffn_up_exps.weight", "blk.1.ffn_down_exps.weight" }, &kept_ones);
+    }
+}
+
+test "export: an importance matrix loses the same experts" {
+    var p = Place{ .tmp = testing.tmpDir(.{}) };
+    defer p.tmp.cleanup();
+    const out = p.path("out", .{});
+    const source = p.path("m.gguf", .{});
+    const note = p.path("experts.json", .{});
+    const matrix = p.path("m.imatrix", .{});
+    try testing.expect(x.disk.makeFolder(out));
+    try makeExperts(source, "qwen3moe");
+    var kept_ones = [_]u32{ 0, 1, 3 };
+    var scores = [_]f64{ 2, 1, 0.5, 3 };
+    var tokens: [4]u64 = @splat(1);
+    var layers = [_]x.experts.Layer{.{ .layer = 1, .kept = &kept_ones, .scores = &scores, .tokens = &tokens }};
+    var report: x.experts.Report = .{ .made = .{ .bytes = (try load(source)).len }, .experts = 4, .used = 1, .stay = 3, .layers = &layers };
+    var room: [128 << 10]u8 align(16) = undefined;
+    var space = x.Storage.init(&room);
+    try saveText(note, try report.write(&space));
+    var seen = Seen{};
+    var o: x.job.Options = .{ .source = source, .output = out, .name = "m-3", .leave_out = 25, .expert_report = note, .importance = matrix };
+    // The old form, and one of another model: nothing is written.
+    try saveText(matrix, "\x01\x00\x00\x00 this is not a GGUF file at all");
+    try testing.expectError(error.ImportanceOld, runJob(o, &seen));
+    try makeMatrix(matrix, 5);
+    try testing.expectError(error.ImportanceSize, runJob(o, &seen));
+    const model = p.path("out/m-3.gguf", .{});
+    try testing.expect(!partial.exists(model) and seen.outputs == 0);
+    try makeMatrix(matrix, 4);
+    o.plan_only = true;
+    try runJob(o, &seen);
+    try testing.expectEqual(@as(u32, 2), seen.outputs);
+    o.plan_only = false;
+    try runJob(o, &seen);
+    try testing.expectEqual(@as(u32, 4), seen.outputs);
+    try testing.expect(partial.exists(model));
+    const cut = p.path("out/m-3.imatrix.gguf", .{});
+    try expectKept(matrix, cut, &.{ "blk.0.ffn_up.weight.in_sum2", "blk.0.ffn_up.weight.counts", "blk.1.ffn_gate_inp.weight.in_sum2", "blk.1.ffn_gate_inp.weight.counts" }, &.{ "blk.1.ffn_up_exps.weight.in_sum2", "blk.1.ffn_up_exps.weight.counts" }, &kept_ones);
+    // It serves the smaller model.
+    space = x.Storage.init(&work);
+    var m: x.imatrix.Matrix = .{};
+    try m.open(cut, &space);
+    defer m.close();
+    var values: [3 * 32]f32 = undefined;
+    try testing.expect((try m.get("blk.1.ffn_up_exps.weight", &values)) != null);
+    try testing.expectEqual(@as(?u32, 9), m.chunks);
 }
 
 test "export: refusals name their reason" {

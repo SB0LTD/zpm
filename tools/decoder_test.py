@@ -154,7 +154,7 @@ def safetensors(folder):
 
 # -- The model -----------------------------------------------------------------
 
-def scores(g, ids, trained=None, coarse=False, adapter=None, kept="f16", halves=False, choices=None, seen=None, answers=None, block=1):
+def scores(g, ids, trained=None, coarse=False, adapter=None, kept="f16", halves=False, choices=None, seen=None, answers=None, block=1, without=None):
     """`block`: each token sees its whole block of this many. `adapter`: what is added to matrices by name. `kept`: how keys and
     values are rounded. `coarse`: both sides of the layers' products rounded to bf16, as the
     card has them when it reads many tokens at once. `halves`: queries, keys
@@ -164,7 +164,8 @@ def scores(g, ids, trained=None, coarse=False, adapter=None, kept="f16", halves=
     highest scores. `seen` gets, for each layer with experts, those it took
     and how far the worst of them is behind the best that was left out, of
     the spread of the router's scores. `answers` is told, for each layer and
-    expert, the shares of the tokens that went there and what it gave them."""
+    expert, the shares of the tokens that went there and what it gave them.
+    `without`: experts, by layer, that no token may go to."""
     arch = g.keys["general.architecture"]
     heads, groups = g.get("attention.head_count"), g.get("attention.head_count_kv")
     width = g.get("embedding_length")
@@ -266,6 +267,8 @@ def scores(g, ids, trained=None, coarse=False, adapter=None, kept="f16", halves=
         y = after(x, b + "ffn_norm.weight")
         if has(b + "ffn_gate_inp.weight"):
             share = times(y, b + "ffn_gate_inp.weight")
+            if without and i in without:
+                share[:, without[i]] = -np.inf
             mine = np.argsort(-share, 1, kind="stable")[:, :g.get("expert_used_count")] if choices is None else choices[i]
             on = np.zeros(share.shape, bool)
             np.put_along_axis(on, mine, True, 1)
@@ -296,15 +299,16 @@ def scores(g, ids, trained=None, coarse=False, adapter=None, kept="f16", halves=
 
 # -- Models of noise -------------------------------------------------------------
 
-def make_noise(path, arch, seed=1, unwritten=None, block=None):
+def make_noise(path, arch, seed=1, unwritten=None, block=None, wide=False):
     """A small model of random numbers in halves; its tokens are bytes.
     "mixtral" is what llama's files are called that hold experts.
     `unwritten`: the token of a diffusion model for a word not written yet,
-    `block`: how many it writes at once."""
+    `block`: how many it writes at once. `wide`: every row of a matrix can be
+    stored in blocks of 256."""
     made_of_experts = arch in ("qwen2moe", "qwen3moe", "granitemoe", "mixtral")
     arch = "llama" if arch == "mixtral" else arch
     r = np.random.default_rng(seed)
-    width, layers, heads, groups, inner = 128, 7, 4, 2, 192
+    width, layers, heads, groups, inner, one, shared = (256, 7, 8, 2, 512, 256, 256) if wide else (128, 7, 4, 2, 192, 96, 160)
     size = 256 if arch in ("gemma2", "gemma3") else 64 if arch == "qwen3moe" else 32
     chars = [chr(b) if 33 <= b <= 126 or 161 <= b <= 172 or b >= 174 else None for b in range(256)]
     spare = iter(range(256, 512))
@@ -340,10 +344,10 @@ def make_noise(path, arch, seed=1, unwritten=None, block=None):
             vectors[b + "post_attention_norm.weight"] = vectors[b + "post_ffw_norm.weight"] = width
         if made_of_experts and i != 2:
             mats[b + "ffn_gate_inp.weight"] = (width, 8)
-            mats.update({b + "ffn_gate_exps.weight": (width, 96, 8), b + "ffn_up_exps.weight": (width, 96, 8), b + "ffn_down_exps.weight": (96, width, 8)})
+            mats.update({b + "ffn_gate_exps.weight": (width, one, 8), b + "ffn_up_exps.weight": (width, one, 8), b + "ffn_down_exps.weight": (one, width, 8)})
             del mats[b + "ffn_down.weight"]
             if arch == "qwen2moe":
-                mats.update({b + "ffn_gate_shexp.weight": (width, 160), b + "ffn_up_shexp.weight": (width, 160), b + "ffn_down_shexp.weight": (160, width), b + "ffn_gate_inp_shexp.weight": (width, 1)})
+                mats.update({b + "ffn_gate_shexp.weight": (width, shared), b + "ffn_up_shexp.weight": (width, shared), b + "ffn_down_shexp.weight": (shared, width), b + "ffn_gate_inp_shexp.weight": (width, 1)})
         elif arch == "glm4":
             mats[b + "ffn_up.weight"] = (width, 2 * inner)
         else:
@@ -364,9 +368,9 @@ def make_noise(path, arch, seed=1, unwritten=None, block=None):
     if block:
         own["block_size"] = block
     if made_of_experts:
-        own.update({"expert_count": 8, "expert_used_count": 3, "expert_feed_forward_length": 96})
+        own.update({"expert_count": 8, "expert_used_count": 3, "expert_feed_forward_length": one})
     if arch == "qwen2moe":
-        own["expert_shared_feed_forward_length"] = 160
+        own["expert_shared_feed_forward_length"] = shared
     if arch in ("granite", "granitemoe"):
         own.update({"embedding_scale": 3.0, "residual_scale": 0.4, "attention.scale": 0.05, "logit_scale": 5.0})
     for name, x in own.items():
