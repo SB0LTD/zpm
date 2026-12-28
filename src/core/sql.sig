@@ -138,6 +138,7 @@ const index_catalog = @import("sql/index_catalog.sig");
 const extensions_module = @import("sql/extensions.sig");
 const session_module = @import("sql/session.sig");
 const guc_catalog = @import("sql/guc_catalog.sig");
+const query_id_module = @import("sql/query_id.sig");
 const guc_flags = @import("sql/guc_flags.sig");
 const ssi_module = @import("sql/ssi.sig");
 const routine_catalog = @import("sql/routine_catalog.sig");
@@ -7385,7 +7386,7 @@ pub fn Database(comptime config: Config) type {
                         all_triggers = all_triggers and self.insteadTriggers(view, action_event, snap);
                     }
                     if (!any_action) {
-                        if (explain) |options| return self.explainViewTarget(slot, view, parsed, result, options);
+                        if (explain) |options| return self.explainViewTarget(slot, original, view, parsed, snap, result, options);
                         try self.lockTable(slot, view, .row_exclusive);
                         self.outcome = .{ .affected = 0, .command = .merge };
                         return;
@@ -7393,7 +7394,7 @@ pub fn Database(comptime config: Config) type {
                     // view_has_instead_trigger: the view's INSTEAD OF
                     // triggers carry out every action.
                     if (all_triggers) {
-                        if (explain) |options| return self.explainViewTarget(slot, view, parsed, result, options);
+                        if (explain) |options| return self.explainViewTarget(slot, original, view, parsed, snap, result, options);
                         return self.viewMerge(slot, original, parsed, snap, mode, view, null);
                     }
                 } else {
@@ -7419,7 +7420,7 @@ pub fn Database(comptime config: Config) type {
                         // itself. INSTEAD rules replace it with their
                         // actions.
                         if (instead_rules) return self.explainViewRules(slot, original, original, &statement_copy, view, null, snap, result, mode, options);
-                        if (triggers) return self.explainViewTarget(slot, view, parsed, result, options);
+                        if (triggers) return self.explainViewTarget(slot, original, view, parsed, snap, result, options);
                     } else if (triggers or instead_rules) return self.viewModify(slot, original, parsed, snap, mode, view, false);
                     // Only ALSO rules: the view is still updated automatically
                     // and the rule actions run beside it (before an UPDATE /
@@ -7454,7 +7455,7 @@ pub fn Database(comptime config: Config) type {
                         // INSTEAD rules replace it with their actions.
                         if (parsed.* != .merge and self.ruleKind(inner, ruleEventOf(eventOf(parsed)), snap) != .none)
                             return self.explainViewRules(slot, original, text, &statement_copy, inner, view_owner, snap, result, mode, options);
-                        return self.explainViewTarget(slot, inner, &statement_copy, result, options);
+                        return self.explainViewTarget(slot, original, inner, &statement_copy, snap, result, options);
                     }
                     try self.viewModifyBelow(slot, original, parsed, snap, mode, .{ .view = view, .inner = inner, .role = view_owner.? });
                     if (also_below) try self.alsoInsertsBelow(slot, original, parsed, snap, mode, view, &walk);
@@ -7574,7 +7575,7 @@ pub fn Database(comptime config: Config) type {
                     .create_view => |*view| view.query,
                     else => ast.none,
                 };
-                return self.runExplain(slot, source, &bound, snap, result, options, create_block);
+                return self.runExplain(slot, original, source, &bound, snap, result, options, create_block);
             }
             switch (bound) {
                 .control => return error.UnsupportedStatement,
@@ -8500,10 +8501,12 @@ pub fn Database(comptime config: Config) type {
             }
             self.workspace.security_check = ast.none;
             try self.lockTable(slot, root, .row_exclusive);
+            const identifier = self.explainedIdentifier(original, options, snap);
             explainHeader(result);
             result.column_types[0] = .text;
-            var lines: ExplainLines = .{ .result = result, .costs = options.costs };
+            var lines: ExplainLines = .{ .result = result, .costs = options.costs, .query_id = identifier };
             try self.explainModify(&bound, false, snap, &lines);
+            try explainIdentifier(&lines);
             if (options.summary orelse false) try explainPlanning(&lines);
             try self.explainDocument(result, options);
             self.outcome = .{ .command = .explain, .noop = true };
@@ -8963,9 +8966,10 @@ pub fn Database(comptime config: Config) type {
             result.column_typmods[0] = -1;
         }
 
-        fn runExplain(self: *Self, slot: u16, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result, options: P.Explain, create_block: u16) Error!void {
+        fn runExplain(self: *Self, slot: u16, original: []const u8, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result, options: P.Explain, create_block: u16) Error!void {
             if (self.dialect != .postgres) return error.UnsupportedStatement;
-            if (!self.explainSingle(bound, options)) return self.explainText(slot, source, bound, snap, result, options, create_block);
+            if (!self.explainSingle(bound, options)) return self.explainText(slot, original, source, bound, snap, result, options, create_block);
+            const identifier = self.explainedIdentifier(original, options, snap);
             const prefix = "[{\"Plan\":{\"Node Type\":\"";
             const actual_rows = ",\"Actual Rows\":";
             const actual_loops = ",\"Actual Loops\":1";
@@ -9005,13 +9009,19 @@ pub fn Database(comptime config: Config) type {
             text.add(prefix);
             text.add(observation.operation.name());
             text.add("\"");
+            var identifier_digits: [20]u8 = undefined;
             if (options.analyze) {
                 var digits: [max_digits]u8 = undefined;
                 text.add(actual_rows);
                 text.add(formatUnsigned(observation.rows, &digits));
                 text.add(actual_loops);
             }
-            text.add(suffix);
+            if (identifier) |value| {
+                text.add("},\"Query Identifier\":");
+                text.add(std.fmt.bufPrint(&identifier_digits, "{d}", .{value}) catch unreachable);
+                text.add("}]");
+                if (text.slice().len > config.text_bytes) return error.TextCapacity;
+            } else text.add(suffix);
             explainHeader(result);
             result.rowMut(0)[0] = nameCell(text.slice());
             result.row_count = 1;
@@ -9026,6 +9036,8 @@ pub fn Database(comptime config: Config) type {
         const ExplainLines = struct {
             result: *Result,
             costs: bool,
+            /// VERBOSE's "Query Identifier" of the statement.
+            query_id: ?i64 = null,
             fn line(self: *ExplainLines, depth: usize, child: bool, text: []const u8, rows: ?usize, width: usize) Error!void {
                 const result = self.result;
                 if (result.row_count == result.rowCapacity()) return error.RowCapacity;
@@ -9063,9 +9075,10 @@ pub fn Database(comptime config: Config) type {
         /// has no cost model: costs read 0.00 with the table's row count as
         /// the estimate. ANALYZE runs the statement and reports the rows it
         /// returned on the top node, then Planning / Execution Time.
-        noinline fn explainText(self: *Self, slot: u16, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result, options: P.Explain, create_block: u16) Error!void {
+        noinline fn explainText(self: *Self, slot: u16, original: []const u8, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result, options: P.Explain, create_block: u16) Error!void {
             if (self.dialect != .postgres) return error.UnsupportedStatement;
             if (result.cells.len == 0) return error.RowCapacity;
+            const identifier = self.explainedIdentifier(original, options, snap);
             const started = if (self.session.clock) |clock| clock() else null;
             var observation: X.SelectObservation = .{ .operation = .select_plan };
             // CREATE TABLE AS / MATERIALIZED VIEW: the plan of its query (a
@@ -9121,7 +9134,7 @@ pub fn Database(comptime config: Config) type {
             const finished = if (self.session.clock) |clock| clock() else null;
             explainHeader(result);
             result.column_types[0] = .text;
-            var lines: ExplainLines = .{ .result = result, .costs = options.costs };
+            var lines: ExplainLines = .{ .result = result, .costs = options.costs, .query_id = identifier };
             switch (bound.*) {
                 .select => |*select| try self.explainSelect(select, &lines),
                 .insert, .update, .delete, .merge => try self.explainModify(bound, true, snap, &lines),
@@ -9160,6 +9173,7 @@ pub fn Database(comptime config: Config) type {
                 writer.add(std.fmt.bufPrint(&digits, " (actual time=0.000..{d}.{d:0>3} rows={d}.00 loops=1)", .{ @divTrunc(elapsed, 1000), @rem(elapsed, 1000), observation.rows }) catch "");
                 result.rowMut(0)[0] = nameCell(writer.slice());
             }
+            try explainIdentifier(&lines);
             if (options.summary orelse options.analyze) {
                 try explainPlanning(&lines);
                 if (options.analyze) {
@@ -9204,6 +9218,33 @@ pub fn Database(comptime config: Config) type {
                 return self.raiseWith(error.UnsupportedStatement).message("INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules", .{}).raise();
             _ = try self.insteadNothing(table_index, ruleEventOf(event), returning, snap);
             try self.explainWrites(table_index, event, only, conflict, snap, lines);
+        }
+
+        /// The identifier EXPLAIN prints of the statement it explains in
+        /// `original`: under VERBOSE while compute_query_id is on. `auto`
+        /// computes one for a module that asks, and there is none; under
+        /// `regress` PostgreSQL computes it and prints nothing.
+        fn explainedIdentifier(self: *Self, original: []const u8, options: P.Explain, snap: Snapshot) ?i64 {
+            if (!options.verbose) return null;
+            const state = self.sessionState();
+            const index = state.values.findCustom(&state.custom_text, "compute_query_id") orelse return null;
+            if (!types.same(state.customValue(&state.values.custom[index]), "on")) return null;
+            return self.queryIdentifier(original[query_id_module.explained(original)..], snap);
+        }
+
+        /// A plan's "Query Identifier" line, at the margin: one per query a
+        /// rule makes of the statement (QueryRewrite gives each its
+        /// identifier), none for what is no query.
+        fn explainIdentifier(lines: *ExplainLines) Error!void {
+            const identifier = lines.query_id orelse return;
+            const result = lines.result;
+            if (result.row_count == 0) return;
+            const last = result.row(result.row_count - 1)[0].text.slice();
+            if (std.mem.eql(u8, last, "NOTIFY") or std.mem.eql(u8, last, "Query rewrites to nothing")) return;
+            var buffer: [48]u8 = undefined;
+            const text = std.fmt.bufPrint(&buffer, "Query Identifier: {d}", .{identifier}) catch unreachable;
+            try lines.property(0, "");
+            result.rowMut(result.row_count - 1)[0] = nameCell(text);
         }
 
         /// SUMMARY's planning line, at the margin.
@@ -9583,6 +9624,7 @@ pub fn Database(comptime config: Config) type {
 
         fn separatePlans(lines: *ExplainLines) Error!void {
             if (lines.result.row_count == 0) return;
+            try explainIdentifier(lines);
             if (lines.result.row_count == lines.result.rowCapacity()) return error.RowCapacity;
             lines.result.rowMut(lines.result.row_count)[0] = nameCell("");
             lines.result.row_count += 1;
@@ -9675,10 +9717,12 @@ pub fn Database(comptime config: Config) type {
                 if (role) |owner| self.session.role = owner;
                 try self.checkPrivileges(&bound, snap);
             }
+            const identifier = self.explainedIdentifier(original, options, snap);
             explainHeader(result);
             result.column_types[0] = .text;
-            var lines: ExplainLines = .{ .result = result, .costs = options.costs };
+            var lines: ExplainLines = .{ .result = result, .costs = options.costs, .query_id = identifier };
             try self.explainWrites(view, event, true, .none, snap, &lines);
+            try explainIdentifier(&lines);
             if (options.summary orelse false) try explainPlanning(&lines);
             try self.explainDocument(result, options);
             self.outcome = .{ .command = .explain, .noop = true };
@@ -9687,7 +9731,7 @@ pub fn Database(comptime config: Config) type {
         /// EXPLAIN of a write a view's INSTEAD OF triggers carry out (or a
         /// MERGE that only does nothing): one ModifyTable node on the view
         /// itself, under the view's RowExclusiveLock; nothing runs.
-        fn explainViewTarget(self: *Self, slot: u16, view: usize, parsed: *const A.Statement, result: *Result, options: P.Explain) Error!void {
+        fn explainViewTarget(self: *Self, slot: u16, original: []const u8, view: usize, parsed: *const A.Statement, snap: Snapshot, result: *Result, options: P.Explain) Error!void {
             if (result.cells.len == 0) return error.RowCapacity;
             try self.lockTable(slot, view, .row_exclusive);
             const verb = switch (parsed.*) {
@@ -9696,14 +9740,16 @@ pub fn Database(comptime config: Config) type {
                 .delete => "Delete on ",
                 else => "Merge on ",
             };
+            const identifier = self.explainedIdentifier(original, options, snap);
             explainHeader(result);
             result.column_types[0] = .text;
-            var lines: ExplainLines = .{ .result = result, .costs = options.costs };
+            var lines: ExplainLines = .{ .result = result, .costs = options.costs, .query_id = identifier };
             var buffer: [16 + config.name_bytes]u8 = undefined;
             var writer: CatalogTextWriter = .{ .out = &buffer };
             writer.add(verb);
             writer.add(self.tables[view].name.slice());
             try lines.line(0, false, writer.slice(), 0, 0);
+            try explainIdentifier(&lines);
             if (options.summary orelse false) try explainPlanning(&lines);
             try self.explainDocument(result, options);
             self.outcome = .{ .command = .explain, .noop = true };
@@ -68316,6 +68362,7 @@ pub fn Database(comptime config: Config) type {
                 .state_change_us = self.session.statement_us,
                 .state = .active,
                 .query = activity.clipQuery(self.activity_query),
+                .query_id = state.reportsQueryId(),
                 .slot = self.seq_slot,
                 .copy = self.copyProgress(self.seq_slot),
             };
@@ -68498,23 +68545,71 @@ pub fn Database(comptime config: Config) type {
                 self.catalog_objects.memberOf(viewer, role, true, snap);
         }
 
-        /// pg_stat_activity.query_id: the running session's own statement
-        /// identifier while compute_query_id is on (or regress) and
-        /// track_activities reports it (pgstat_report_query_id); NULL for
-        /// other sessions, whose settings this engine does not see. The
-        /// identifier is a 64-bit FNV-1a hash of the statement text (this
-        /// engine keeps no jumbled parse tree; PostgreSQL's values differ).
+        /// pg_stat_activity.query_id: the identifier of the session's running
+        /// or last statement (query_id.sig), computed here, when the view is
+        /// read, for a session that has compute_query_id on or regress. Its
+        /// names are looked up in this database on the reader's search path;
+        /// a session of another database, or a statement longer than the
+        /// text the view keeps of it, shows NULL.
         fn activityQueryId(self: *Self, session: *const activity.Session) Cell {
-            if (session.pid != self.sessionState().pid or session.query.len == 0) return .null_value;
-            var buffer: [16]u8 = undefined;
-            const compute_length = self.settingText(self.seq_slot, "compute_query_id", &buffer) catch return .null_value;
-            const compute = buffer[0..compute_length];
-            if (!types.same(compute, "on") and !types.same(compute, "regress")) return .null_value;
-            const track_length = self.settingText(self.seq_slot, "track_activities", &buffer) catch return .null_value;
-            if (!types.same(buffer[0..track_length], "on")) return .null_value;
-            var hash: u64 = 0xcbf29ce484222325;
-            for (session.query) |byte| hash = (hash ^ byte) *% 0x100000001b3;
-            return intCell(@as(i64, @bitCast(hash)));
+            if (!session.query_id or session.query.len == 0) return .null_value;
+            if (session.database_oid != self.currentDatabaseOid()) return .null_value;
+            var text = session.query;
+            if (session.pid == @as(i32, @bitCast(self.sessionState().pid)) and self.activity_query.len != 0) {
+                text = self.activity_query;
+            } else if (text.len + 4 > activity.query_bytes) return .null_value;
+            return if (self.queryIdentifier(text, self.seq_snap)) |value| intCell(value) else .null_value;
+        }
+
+        const QueryId = query_id_module.QueryId(config);
+
+        /// The relations a query identifier's names stand for.
+        const QueryNames = struct {
+            db: *const Self,
+            snap: Snapshot,
+
+            fn relation(names: *const QueryNames, schema: []const u8, name: []const u8) ?*const S.Table {
+                const db = names.db;
+                const found: ?K.Found = if (schema.len != 0) blk: {
+                    const temporary = db.tempQualifier(schema) catch return null;
+                    const namespace = temporary orelse namespaceFor(&db.catalog, schema, names.snap) orelse return null;
+                    break :blk db.catalog.findIn(namespace, name, names.snap);
+                } else blk: {
+                    var path: [relation_path_capacity]u32 = undefined;
+                    const count = db.relationPath(names.snap, &path);
+                    for (path[0..count]) |namespace| if (db.catalog.findIn(namespace, name, names.snap)) |listed| break :blk listed;
+                    break :blk null;
+                };
+                const hit = found orelse return null;
+                return if (hit.kind == 'S') null else &db.tables[hit.slot];
+            }
+
+            fn column(ptr: *const anyopaque, schema: []const u8, name: []const u8, wanted: []const u8) ?query_id_module.Catalog.Position {
+                const names: *const QueryNames = @ptrCast(@alignCast(ptr));
+                const table = names.relation(schema, name) orelse return null;
+                for (table.columns[0..table.column_count], 0..) |*definition, index| {
+                    if (types.same(definition.name.slice(), wanted)) return .{ .at = index };
+                }
+                return .absent;
+            }
+
+            fn width(ptr: *const anyopaque, schema: []const u8, name: []const u8) ?usize {
+                const names: *const QueryNames = @ptrCast(@alignCast(ptr));
+                const table = names.relation(schema, name) orelse return null;
+                return table.column_count;
+            }
+        };
+
+        /// The identifier of the statement `text` (query_id.sig). It is
+        /// parsed above the running statement's pool entries, which stay.
+        noinline fn queryIdentifier(self: *Self, text: []const u8, snap: Snapshot) ?i64 {
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            const collations = pool.collation_name_len;
+            defer pool.collation_name_len = collations;
+            const names: QueryNames = .{ .db = self, .snap = snap };
+            return QueryId.identify(text, pool, .{ .ptr = &names, .column = &QueryNames.column, .width = &QueryNames.width });
         }
 
         noinline fn activityRow(self: *Self, session: *const activity.Session, sink: *X.RowSink) Error!void {

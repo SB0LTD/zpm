@@ -1669,6 +1669,7 @@ pub fn Store(comptime Raw: type) type {
                     out.pid = @bitCast(self.engine_session.pid);
                     out.engine_session = self.engine_session.id;
                     out.role = self.engine_session.sessionUser();
+                    if (comptime @hasField(@TypeOf(out.*), "query_id")) out.query_id = self.engine_session.reportsQueryId();
                 }
                 out.database_oid = self.store.database_oid;
                 out.database = self.database_name[0..self.database_len];

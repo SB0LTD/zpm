@@ -74,6 +74,10 @@ pub const Session = struct {
     state: State = .idle,
     /// The running or last statement (track_activity_query_size bytes).
     query: []const u8 = "",
+    /// Whether the session reports its statements' identifiers
+    /// (compute_query_id on or regress, with track_activities on): they
+    /// are computed from `query` when the view is read.
+    query_id: bool = false,
     /// The engine transaction slot of the session's open or parked
     /// transaction in `database_oid`'s engine (pg_locks pid, wait events).
     slot: ?u16 = null,
