@@ -86,6 +86,27 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             return .{ .record = out };
         }
 
+        /// pg_sequence_last_value(regclass): the last value written, NULL
+        /// before the first nextval, without SELECT or USAGE and for
+        /// another session's temporary sequence (sequence.c). An OID that
+        /// names nothing is the failed relation open (XX000).
+        pub noinline fn lastValue(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            if (n.b == ast.none) return error.UndefinedFunction;
+            const argument = try E.eval(ctx, n.b);
+            if (argument == .null_value) return .null_value;
+            if (argument != .integer) return error.TypeMismatch;
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const read = hook.sequence_data orelse return error.UnsupportedStatement;
+            const oid = relationOid(argument.integer) orelse 0;
+            const state = read(hook.ptr, oid) orelse {
+                var name: [64]u8 = undefined;
+                if (hook.relation_name(hook.ptr, oid, &name) != null) return .null_value;
+                if (ctx.session.report) |report| _ = report.begin(error.InternalError).message("could not open relation with OID {d}", .{oid});
+                return error.InternalError;
+            };
+            return if (state.observable and state.is_called) .{ .integer = state.last_value } else .null_value;
+        }
+
         /// pg_sequence_parameters(sequence_oid oid): the record (start_value,
         /// minimum_value, maximum_value, increment, cycle_option, cache_size,
         /// data_type) of the sequence's pg_sequence row (sequence.c). The

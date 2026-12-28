@@ -70,6 +70,8 @@ pub const Fn = enum(u8) {
     // pg_get_sequence_data(regclass) -> record (PostgreSQL 18; pg_dump 18
     // reads sequence state with it; sequence_data.sig).
     pg_get_sequence_data,
+    // pg_sequence_last_value(regclass) -> bigint (sequence_data.sig).
+    pg_sequence_last_value,
     // pg_input_is_valid(text, text) -> boolean and pg_input_error_info(text,
     // text) -> record (PostgreSQL 16 soft-error input; expr.sig inputCheck).
     pg_input_is_valid, pg_input_error_info,
@@ -218,6 +220,7 @@ const entries = [_]Entry{
     .{ .name = "ts_rank", .f = .ts_rank },                 .{ .name = "ts_rank_cd", .f = .ts_rank_cd },
     .{ .name = "websearch_to_tsquery", .f = .websearch_to_tsquery },
     .{ .name = "pg_get_sequence_data", .f = .pg_get_sequence_data },
+    .{ .name = "pg_sequence_last_value", .f = .pg_sequence_last_value },
     .{ .name = "pg_input_is_valid", .f = .pg_input_is_valid },
     .{ .name = "pg_input_error_info", .f = .pg_input_error_info },
     .{ .name = "?dropped?column?", .f = .lost_column },
@@ -348,7 +351,7 @@ pub fn volatility(f: Fn) u8 {
         // not evaluated, and never folded.
         .lost_column => 's',
         .show_limit, .similarity_op => 's',
-        .pg_get_sequence_data => 'v',
+        .pg_get_sequence_data, .pg_sequence_last_value => 'v',
         .pg_input_is_valid, .pg_input_error_info, .getdatabaseencoding, .pg_column_size, .pg_column_compression, .record_send => 's',
         .ts_rewrite => 'v',
         .pg_notification_queue_usage, .pg_listening_channels, .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => 'v',
@@ -1612,6 +1615,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .websearch_to_tsquery => return webSearchCall(ctx, n),
                 .tsquery_and, .tsquery_or, .tsquery_not, .tsquery_phrase, .tsq_mcontains, .tsq_mcontained, .ts_lexize => return tsqueryCall(ctx, n, f),
                 .pg_get_sequence_data => return sequence_data.Eval(config, E).call(ctx, n),
+                .pg_sequence_last_value => return sequence_data.Eval(config, E).lastValue(ctx, n),
                 .pg_input_is_valid, .pg_input_error_info => return E.inputCheck(ctx, n, f == .pg_input_error_info),
                 .pg_snapshot_xmin, .pg_snapshot_xmax, .pg_snapshot_xip, .pg_visible_in_snapshot, .pg_current_snapshot, .txid_snapshot_xmin, .txid_snapshot_xmax,
                 .txid_snapshot_xip, .txid_visible_in_snapshot, .txid_current_snapshot, .pg_xact_status, .txid_status, .xid8cmp => return snapshotCall(ctx, n, f),

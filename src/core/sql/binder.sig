@@ -5949,7 +5949,8 @@ pub fn Binder(comptime config: types.Config) type {
                     if (config_node.kind == .text_literal) _ = try Io.TextSearch.configByName(E.literalText(context.source, config_node.text).slice());
                     return builtinSignature(context, n, args[0..2], &[_]T{ .text, .text }, .tsquery);
                 },
-                .pg_get_sequence_data => return typeSequenceData(context, n, args[0..count]),
+                .pg_get_sequence_data => return typeSequenceData(context, n, args[0..count], .record),
+                .pg_sequence_last_value => return typeSequenceData(context, n, args[0..count], .int8),
                 .pg_input_is_valid, .pg_input_error_info => return typeInputCheck(context, scope, n, args[0..count], f),
                 .tsquery_and, .tsquery_or => return builtinSignature(context, n, args[0..count], &[_]T{ .tsquery, .tsquery }, .tsquery),
                 .tsquery_not => return builtinSignature(context, n, args[0..count], &[_]T{.tsquery}, .tsquery),
@@ -6055,8 +6056,9 @@ pub fn Binder(comptime config: types.Config) type {
         /// relation the name denotes, 42P01 when missing), an OID or an
         /// integer (int8 through its range-checked cast); name, bpchar and
         /// other types match no function (42883). The result is an
-        /// anonymous record (last_value int8, is_called boolean).
-        noinline fn typeSequenceData(context: *const Context, n: *ast.Node, args: []u16) Error!void {
+        /// anonymous record (last_value int8, is_called boolean);
+        /// pg_sequence_last_value(regclass) resolves alike and gives int8.
+        noinline fn typeSequenceData(context: *const Context, n: *ast.Node, args: []u16, output: ast.Type) Error!void {
             if (args.len != 1) return error.UndefinedFunction;
             const argument = args[0];
             switch (context.node(argument).ty) {
@@ -6074,7 +6076,7 @@ pub fn Binder(comptime config: types.Config) type {
             const depth = context.node(args[0]).depth + 1;
             if (depth > config.expr_depth) return over(context, .expr_depth, error.StatementTooComplex);
             n.depth = @max(n.depth, depth);
-            finishBuiltin(context, n, args[0..1], .record, true);
+            finishBuiltin(context, n, args[0..1], output, true);
             n.typmod = -1;
             n.constant = false;
         }
