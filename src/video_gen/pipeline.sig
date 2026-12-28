@@ -6,6 +6,9 @@
 //! the clip is to be made, so what stays of the film is an even grey, and the
 //! pictures lie in front of the clip as frames of their own, which are made
 //! along with it and thrown away.
+//!
+//! With UniVerse-1's files it makes the sound along with the clip (joint.sig):
+//! both rows have a noise, a schedule and a solver of their own.
 const std = @import("std");
 const gen = @import("image_gen");
 const files_ = @import("files.sig");
@@ -14,6 +17,11 @@ const transformer = @import("transformer.sig");
 const vae = @import("vae.sig");
 const schedule = @import("schedule.sig");
 const lora = @import("lora.sig");
+const joint = @import("joint.sig");
+const lyrics = @import("lyrics.sig");
+const sound = @import("sound.sig");
+const convert = @import("convert.sig");
+const plain_layers = gen.plain;
 const Cache = gen.step_cache.Cache;
 const device = gen.device;
 const weights = gen.weights;
@@ -24,18 +32,21 @@ pub const Error = files_.Error;
 pub const min_side = 128;
 pub const max_side = 1280;
 pub const max_pixels = vae.Vae.max_pixels;
-/// Five seconds, and the first picture.
-pub const max_frames = 121;
+/// Five seconds at 24 pictures a second, and the first picture.
+const usual_frames = 121;
+/// Five seconds of the model that makes sound, at 25.
+pub const max_frames = 125;
 pub const max_steps = 50;
 /// Pictures of what things look like. Each takes as much work as four
 /// pictures of the clip.
 pub const max_looks = 3;
 const max_latent_frames = 1 + (max_frames - 1) / vae.pictures;
+const usual_latent_frames = 1 + (usual_frames - 1) / vae.pictures;
 /// Of Wan 2.2. The older coder has four times the places, but a quarter of
 /// the channels, and VACE's clips have fewer than half the pixels.
 const max_values = max_latent_frames * (max_pixels / (16 * 16)) * vae.max_deep;
 /// The largest clip of VACE, in tokens.
-const largest_guided: transformer.Shape = .{ .frames = max_latent_frames + max_looks, .high = 30, .wide = 52 };
+const largest_guided: transformer.Shape = .{ .frames = usual_latent_frames + max_looks, .high = 30, .wide = 52 };
 comptime {
     std.debug.assert(largest_guided.places() * 2 * transformer.guide_latents <= max_values);
 }
@@ -59,6 +70,13 @@ pub const Files = struct {
     config: []const u8,
     /// Changes that make a few steps enough (FastWan).
     few: ?[]const u8 = null,
+    /// Only for a model that makes sound: UMT5 as ACE-Step has it (base, a
+    /// safetensors file), and the two halves of the sound's decoder.
+    listener: ?[]const u8 = null,
+    coder: ?[]const u8 = null,
+    voice: ?[]const u8 = null,
+    /// `hearing_bytes` of main memory for it.
+    hearing: []align(4096) u8 = &.{},
     /// More memory may be asked for than is free: Windows lends the card main
     /// memory then, which is far slower.
     beyond: bool = false,
@@ -96,12 +114,23 @@ pub const Wish = struct {
     hold: f32 = 1,
     looked: ?Looked = null,
 
+    // Only for a model that makes sound; `listen` was called before.
+    /// How closely the sound follows what was said about it; 1: one pass
+    /// less, if `guidance` is 1, too.
+    sound_guidance: f32 = 5,
+    /// As `shift`, for the sound.
+    sound_shift: f32 = 15,
+
     /// Told the pictures of the film that were looked at, and how many there
     /// are in all.
     pub const Looked = struct {
         context: ?*anyopaque,
         done: *const fn (?*anyopaque, pictures: usize, all: usize) void,
     };
+    /// Whether every step looks twice: once without what was asked for.
+    pub fn twice(w: *const Wish, hears: bool) bool {
+        return w.guidance != 1 or (hears and w.sound_guidance != 1);
+    }
     fn lookCount(w: *const Wish) usize {
         return w.looks.len / (@as(usize, w.wide) * w.high * 3);
     }
@@ -114,9 +143,15 @@ pub fn sizeFits(wide: u32, high: u32, grid: u32) bool {
 /// Main memory for `Wish.cache`.
 pub fn cacheBytes(self: *const Pipeline, wish: *const Wish) usize {
     const tokens = self.shapeOf(wish).tokens();
-    const passes: usize = if (wish.guidance != 1) 2 else 1;
+    const passes: usize = if (wish.twice(self.model.hears)) 2 else 1;
     return passes * Cache.floats(tokens * self.model.width) * 4;
 }
+/// Main memory for `Files.hearing`: what a clip listens to in every layer, and
+/// work; when the clip is done the sound is made in it.
+pub const hearing_bytes = @max(sound.memory_bytes, (512 << 20) + joint.Tower.work_bytes);
+/// Samples in a second, and for one frame of latents, of the sound.
+pub const sound_rate = sound.rate;
+
 /// The pictures of a clip nearest to `seconds`, as many as the model can make.
 pub fn framesFor(seconds: f64, rate: f64) u32 {
     const turns: u32 = @intFromFloat(@round(seconds * rate / vae.pictures));
@@ -165,6 +200,37 @@ pub const Pipeline = struct {
     grey: [max_values / 2]f32 = undefined,
     grey_shape: transformer.Shape = .{ .frames = 0, .high = 0, .wide = 0 },
 
+    tower: joint.Tower = .{},
+    listener: text.Encoder = .{},
+    listener_names: [16 << 10]u8 = undefined,
+    listener_index: weights.SafetensorsOf(400) = .{},
+    voice: sound.Voice = .{},
+    pieces: lyrics.Pieces = .{},
+    hear: Hear = .{},
+
+    /// The sound of a clip while it is made.
+    const Hear = struct {
+        worker: plain_layers.Worker = undefined,
+        /// What is heard around, as the listener read it, and what is said.
+        about: [joint.max_about * 1024]f32 = undefined,
+        about_count: usize = 0,
+        said: [lyrics.max_pieces]u32 = undefined,
+        said_count: usize = 0,
+        passes: [2]joint.Pass = .{ .{}, .{ .alone = true } },
+        /// Memory of `passes`; work starts behind it.
+        mark: usize = 0,
+        now: joint.Time = .{},
+        levels: schedule.Levels = .{},
+        solver: schedule.UniPc = undefined,
+        x: Row = undefined,
+        way: Row = undefined,
+        other: Row = undefined,
+        last: Row = undefined,
+        seen: [2]Row = undefined,
+
+        const Row = [max_latent_frames * sound.values]f32;
+    };
+
     const Said = struct {
         ids: [text.max_tokens]u32 = undefined,
         /// 0: nothing was read.
@@ -196,6 +262,7 @@ pub const Pipeline = struct {
         try self.encoder.openPieces(files.pieces);
         weights.file_name = "vae.safetensors";
         try self.vae.open(files.vae, files.config);
+        if (self.model.hears) try self.openHearing(files, pool);
         if (self.vae.deep != self.model.deep) {
             weights.file_name = "vae.safetensors";
             return weights.wrong("it makes {d} channels, and the transformer wants {d}", .{ self.vae.deep, self.model.deep });
@@ -207,13 +274,15 @@ pub const Pipeline = struct {
             // `run` is not called with this one: it only counts.
             var count: Device = .{ .card = c, .pool = pool };
             const guided = self.model.guides != 0;
-            const largest: transformer.Shape = if (guided) largest_guided else .{ .frames = max_latent_frames, .high = 22, .wide = 40 };
-            const stays: u64 = if (guided) 288 << 20 else 128 << 20;
+            // Wan 2.1: half as many pixels, but a finer grid.
+            const older = self.grid() == 16;
+            const largest: transformer.Shape = if (guided) largest_guided else if (older) .{ .frames = max_latent_frames, .high = 30, .wide = 52 } else .{ .frames = usual_latent_frames, .high = 22, .wide = 40 };
+            const stays: u64 = if (older) 288 << 20 else 128 << 20;
             const model = (if (how == .all) self.model.matrixBytes() else 0) + stays + self.model.stepBytes(&count, largest);
             const high = largest.high * 2;
             const wide = largest.wide * 2;
-            var pixels = try self.vae.decodeBytes(&count, max_latent_frames, high, wide);
-            if (guided) pixels = @max(pixels, try self.vae.encodeBytes(&count, max_frames, high, wide));
+            var pixels = try self.vae.decodeBytes(&count, if (older and !guided) max_latent_frames else usual_latent_frames, high, wide);
+            if (guided) pixels = @max(pixels, try self.vae.encodeBytes(&count, usual_frames, high, wide));
             const all = @max(model, pixels + self.vae.bytes + stays);
             const got = std.mem.alignBackward(u64, if (files.beyond) all else @min(free - spare, all), 256);
             errdefer self.needed = got + spare;
@@ -227,6 +296,80 @@ pub const Pipeline = struct {
     }
     pub fn close(self: *Pipeline) void {
         self.d.close();
+    }
+
+    /// What only a model that makes sound has.
+    fn openHearing(self: *Pipeline, given: Files, pool: anytype) Error!void {
+        weights.file_name = "transformer.gguf";
+        try self.tower.open(&self.model.file);
+        weights.file_name = "listener.safetensors";
+        try self.listener_index.open(given.listener orelse return weights.wrong("this model makes sound, too, and needs the file that reads what is heard", .{}));
+        try self.listener.file.openOther(&self.listener_index.index, &self.listener_names, convert.umt5Name);
+        try self.listener.opened();
+        if (self.listener.width != self.tower.about_width or self.listener.width > 1024) return weights.wrong("it reads {d} numbers a word, and the transformer wants {d}", .{ self.listener.width, self.tower.about_width });
+        weights.file_name = "spiece.model";
+        try self.listener.openPieces(given.pieces);
+        try self.voice.open(given.coder orelse return weights.wrong("this model makes sound, too, and needs the sound's coder", .{}), given.voice orelse return weights.wrong("this model makes sound, too, and needs the sound's voice", .{}));
+        self.pieces.open();
+        std.debug.assert(given.hearing.len >= hearing_bytes);
+        self.hear.worker = .{ .pool = pool, .memory = given.hearing, .watch = .{ .context = self, .ask = &stopped } };
+        self.hear.about_count = 0;
+        self.hear.now.t = std.math.nan(f32);
+        self.tower.soon();
+    }
+    fn stopped(raw: ?*anyopaque, _: u32) bool {
+        const self: *const Pipeline = @ptrCast(@alignCast(raw.?));
+        return self.d.stop.now();
+    }
+
+    /// Reads what is heard in the clip, and what is said there in the
+    /// language `spoken`. Only for a model that makes sound. Not `none`: the
+    /// words can not be used, see lyrics.Trouble.
+    pub fn listen(self: *Pipeline, sounds: []const u8, spoken: *const lyrics.Language, speech: []const u8) Error!lyrics.Trouble {
+        const h = &self.hear;
+        const got = self.pieces.encode(spoken, speech, &h.said);
+        if (got.trouble != .none) return got.trouble;
+        h.said_count = got.ids.len;
+        // As the reference: these words mean that there is nothing to hear.
+        const nothing = for ([_][]const u8{ "no ambient", "none" }) |s| {
+            if (std.ascii.findIgnoreCase(sounds, s) != null) break true;
+        } else false;
+        var ids: [text.max_tokens]u32 = undefined;
+        const s = self.listener.split(if (nothing) "" else sounds, &ids);
+        const n = @min(s.ids.len, joint.max_about);
+        // The end is marked, also of what was cut off.
+        ids[n - 1] = s.ids[s.ids.len - 1];
+        weights.file_name = "listener.safetensors";
+        h.about_count = 0;
+        try self.clear(self.listener.need(&self.d));
+        const out = h.about[0 .. n * self.listener.width];
+        try self.listener.encode(&self.d, ids[0..n], out);
+        self.d.used = self.work;
+        for (out) |v| if (!std.math.isFinite(v)) return error.Card;
+        h.about_count = n;
+        return .none;
+    }
+
+    /// Frames of the sound's latents: as many as the film has.
+    fn hearBegin(self: *Pipeline, wish: *const Wish) Error!void {
+        const h = &self.hear;
+        std.debug.assert(h.about_count != 0 and wish.source != null and wish.given == 1);
+        const w = &h.worker;
+        w.used = 0;
+        weights.file_name = "transformer.gguf";
+        const floats = self.tower.passFloats(h.about_count + h.said_count);
+        const passes: usize = if (wish.twice(true)) 2 else 1;
+        for (h.passes[0..passes]) |*p| {
+            p.offered = try w.take(floats);
+            p.given = try w.take(floats);
+        }
+        h.mark = w.used;
+        for (h.passes[0..passes]) |*p| try self.tower.ready(w, h.about[0 .. h.about_count * self.listener.width], h.said[0..h.said_count], p);
+        const n = self.shape.frames * sound.values;
+        h.levels = .twice(wish.steps, wish.sound_shift);
+        h.solver = .{ .levels = h.levels, .last = h.last[0..n], .seen = .{ h.seen[0][0..n], h.seen[1][0..n] } };
+        // Another noise than the film's.
+        gen.schedule.noise(wish.seed +% 0x9e3779b97f4a7c15, h.x[0..n]);
     }
 
     /// Makes room for `bytes` of work, if need be where matrices were.
@@ -299,6 +442,14 @@ pub const Pipeline = struct {
                 try self.vae.file.check(pool);
                 weights.file_name = "fast.safetensors";
                 if (self.few) try self.changes.check(pool);
+                if (self.model.hears) {
+                    weights.file_name = "listener.safetensors";
+                    try self.listener.file.check(pool);
+                    weights.file_name = "coder.safetensors";
+                    try self.voice.coder.check(pool);
+                    weights.file_name = "voice.safetensors";
+                    try self.voice.voice.check(pool);
+                }
             },
             else => unreachable,
         }
@@ -347,12 +498,12 @@ pub const Pipeline = struct {
             const floats = Cache.floats(s.tokens() * self.model.width);
             const all = std.mem.bytesAsSlice(f32, wish.cache);
             c.* = .{ .limit = wish.step_cache };
-            if (wish.step_cache > 0 and (i == 0 or wish.guidance != 1)) c.memory = all[i * floats ..][0..floats];
+            if (wish.step_cache > 0 and (i == 0 or wish.twice(self.model.hears))) c.memory = all[i * floats ..][0..floats];
         }
 
         const n = s.places() * self.model.deep;
         const one = n / s.frames;
-        self.levels = if (self.few) .few(wish.steps) else .even(wish.steps, wish.shift);
+        self.levels = if (self.few) .few(wish.steps) else if (self.model.hears) .twice(wish.steps, wish.shift) else .even(wish.steps, wish.shift);
         self.solver = .{ .levels = self.levels, .last = self.last[0..n], .seen = .{ self.seen[0][0..n], self.seen[1][0..n] } };
         gen.schedule.noise(wish.seed, self.x[0..n]);
         if (wish.source) |pixels| {
@@ -365,8 +516,9 @@ pub const Pipeline = struct {
             @memcpy(self.x[0..given.len], given);
         }
         if (self.model.guides != 0) try self.look(&wish);
+        if (self.model.hears) try self.hearBegin(&wish);
         weights.file_name = "transformer.gguf";
-        for (self.words, &self.said, 0..) |to, *said, i| if (!said.there and (i == 0 or wish.guidance != 1)) {
+        for (self.words, &self.said, 0..) |to, *said, i| if (!said.there and (i == 0 or wish.twice(self.model.hears))) {
             const w: u64 = self.model.width;
             try self.clear(transformer.words * (self.model.text_width * 8 + w * 8) + 4 * w * (w + self.model.text_width) * 2 + self.model.text0.extra(&self.d) + self.model.text2.extra(&self.d) + (32 << 20));
             try self.model.prompt(&self.d, said.encoded[0 .. said.count * self.encoder.width], to);
@@ -455,6 +607,7 @@ pub const Pipeline = struct {
 
     pub fn step(self: *Pipeline, i: usize, told: Transformer.Told) Error!void {
         while (try self.load()) {}
+        if (self.model.hears) return self.stepHeard(i, told);
         const n = self.shape.places() * self.model.deep;
         const one = n / self.shape.frames;
         const given = self.givenLatents();
@@ -490,6 +643,57 @@ pub const Pipeline = struct {
             @memcpy(x[0 .. given * one], self.source[0 .. given * one]);
             @memcpy(way[0 .. given * one], self.source[0 .. given * one]);
         }
+    }
+
+    /// A step of the film and of its sound.
+    fn stepHeard(self: *Pipeline, i: usize, told: Transformer.Told) Error!void {
+        const h = &self.hear;
+        const n = self.shape.places() * self.model.deep;
+        const one = n / self.shape.frames;
+        const m = self.shape.frames * sound.values;
+        self.model.time(self.d.pool, self.levels.times[i], &self.now);
+        h.worker.used = h.mark;
+        try self.tower.time(&h.worker, h.levels.times[i], &h.now);
+        self.d.used = self.work;
+        const turned = try Transformer.turns(&self.d, self.shape);
+        const x = self.x[0..n];
+        const way = self.way[0..n];
+        const other = self.other[0..n];
+        const passes: usize = if (self.wish.twice(true)) 2 else 1;
+        for (h.passes[0..passes], self.words[0..passes], [_][]f32{ way, other }[0..passes], [_][]f32{ h.way[0..m], h.other[0..m] }[0..passes]) |*pass, words, out, sound_out| {
+            var tell = told;
+            var beside: joint.Turned = .{ .tower = &self.tower, .pass = pass, .w = &h.worker, .now = &h.now, .latents = h.x[0..m], .out = sound_out };
+            tell.beside = &beside;
+            // Without what was asked for there is no first picture either.
+            if (pass.alone) @memset(x[0..one], 0);
+            defer @memcpy(x[0..one], self.source[0..one]);
+            try self.model.step(&self.d, x, self.shape, &self.now, &self.now, 0, turned, words, tell, out);
+        }
+        if (passes == 2) {
+            for (way, other) |*w, o| w.* = o + self.wish.guidance * (w.* - o);
+            for (h.way[0..m], h.other[0..m]) |*w, o| w.* = o + self.wish.sound_guidance * (w.* - o);
+        }
+        self.d.used = self.work;
+        self.solver.step(i, x, way);
+        h.solver.step(i, h.x[0..m], h.way[0..m]);
+        @memcpy(x[0..one], self.source[0..one]);
+        @memcpy(way[0..one], self.source[0..one]);
+    }
+
+    /// Samples that `speak` makes, `sound_rate` in a second; 0: the model
+    /// makes no sound.
+    pub fn samples(self: *const Pipeline) usize {
+        return if (self.model.hears) self.shape.frames * sound.frame_samples else 0;
+    }
+    /// The finished clip's sound, between -1 and 1. It needs the memory of
+    /// what the clip listened to: no step may follow before `begin`.
+    pub fn speak(self: *Pipeline, out: []f32) Error!void {
+        const h = &self.hear;
+        h.worker.used = 0;
+        for (h.x[0 .. self.shape.frames * sound.values]) |v| if (!std.math.isFinite(v)) return error.Card;
+        weights.file_name = "coder.safetensors";
+        try self.voice.decode(&h.worker, h.x[0 .. self.shape.frames * sound.values], self.shape.frames, out);
+        for (out) |v| if (!std.math.isFinite(v)) return weights.wrong("the sound came out broken", .{});
     }
 
     /// The pictures one after the other.
@@ -539,4 +743,5 @@ test "lengths" {
     try std.testing.expectEqual(1, framesFor(0, 24));
     try std.testing.expectEqual(25, framesFor(1.05, 24));
     try std.testing.expectEqual(81, framesFor(5, 16));
+    try std.testing.expectEqual(125, framesFor(5, 25));
 }

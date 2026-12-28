@@ -27,6 +27,21 @@ pub const Levels = struct {
         l.at[steps] = 0;
         return l;
     }
+    /// As Wan's own code does it (fm_solvers_unipc.py), when the shift is told
+    /// to the scheduler as it is made: the first level is shifted twice, and
+    /// the steps go down to nothing.
+    pub fn twice(steps: usize, shift: f64) Levels {
+        var l: Levels = .{ .steps = steps };
+        const first = shift * 0.999 / (1 + (shift - 1) * 0.999);
+        for (l.at[0..steps], l.times[0..steps], 0..) |*x, *t, i| {
+            const s = first * (1 - @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(steps)));
+            const y = shift * s / (1 + (shift - 1) * s);
+            x.* = @floatCast(@min(y, 1 - 1e-6));
+            t.* = @floatCast(@trunc(y * 1000));
+        }
+        l.at[steps] = 0;
+        return l;
+    }
     /// The three steps FastWan was trained with, and others between them.
     pub fn few(steps: usize) Levels {
         const known = [_]f64{ 1, 0.757, 0.522, 0 };
@@ -129,6 +144,10 @@ test "levels" {
     const l: Levels = .even(4, 5);
     for ([_]f32{ 0.999999, 0.93758, 0.833611, 0.625936, 0 }, l.at[0..5]) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-4);
     try std.testing.expectEqual(999, l.times[0]);
+    // FlowUniPCMultistepScheduler(shift=15).set_timesteps(4)
+    const w: Levels = .twice(4, 15);
+    for ([_]f32{ 0.999996, 0.978255, 0.937492, 0.833321, 0 }, w.at[0..5]) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-5);
+    try std.testing.expectEqual(978, w.times[1]);
     const f: Levels = .few(3);
     try std.testing.expectEqual([4]f32{ 1, 0.757, 0.522, 0 }, f.at[0..4].*);
     try std.testing.expectEqual(757, f.times[1]);

@@ -9,10 +9,17 @@
 //! second layer or so. They run between the others, so that only one of
 //! their results is in memory at a time.
 //!
+//! UniVerse-1 has a second row of layers beside Wan 2.1's that makes the
+//! sound; joint.sig works on it, and in each layer the two say something to
+//! each other.
+//!
 //! Sizes are read from the file, so that small models work, too.
 const std = @import("std");
 const gen = @import("image_gen");
 const files = @import("files.sig");
+const joint = @import("joint.sig");
+const processor = @import("here.sig");
+const convert = @import("convert.sig");
 const device = gen.device;
 const nn = gen.nn;
 const weights = gen.weights;
@@ -73,9 +80,24 @@ const Look = struct {
         self.k_gain = try files.rowOn(d, file, changes, try n.of("{s}.norm_k", .{name}), false, width);
     }
 
+    /// What comes from the sound.
+    const Heard = struct {
+        /// [frame][width] f32 on the device: added to what each of a frame's
+        /// `each` tokens found.
+        onto: u64 = 0,
+        frames: u64 = 0,
+        each: u64 = 0,
+        /// [frame][width] on this processor: more to look at, ready to use,
+        /// and how the tokens are turned for it.
+        keys: []const f32 = &.{},
+        values: []const f32 = &.{},
+        turned: u64 = 0,
+    };
+
     /// x (in the products' kind) looks at `seen`; out[n][width] f32.
-    fn run(self: *const Look, d: *Device, x: u64, n: u64, seen: u64, keys: u64, turned: u64, out: u64) Error!void {
+    fn run(self: *const Look, d: *Device, x: u64, n: u64, seen: u64, own_keys: u64, turned: u64, heard: Heard, out: u64) Error!void {
         const width = self.q.matrix.outputs;
+        const keys = own_keys + heard.keys.len / width;
         const heads = width / lanes;
         const kind = device.width(d.operand);
         const mark = d.used;
@@ -83,9 +105,9 @@ const Look = struct {
         const q = try d.take(n * width * kind);
         const k = try d.take(keys * width * kind);
         const v = try d.take(keys * width * kind);
-        try sorted(d, &self.q, x, n, self.q_gain, turned, q);
-        try sorted(d, &self.k, seen, keys, self.k_gain, turned, k);
-        try sorted(d, &self.v, seen, keys, 0, 0, v);
+        try sorted(d, &self.q, x, n, self.q_gain, if (heard.turned != 0) heard.turned else turned, &.{}, q);
+        try sorted(d, &self.k, seen, own_keys, self.k_gain, turned, heard.keys, k);
+        try sorted(d, &self.v, seen, own_keys, 0, 0, heard.values, v);
         if (d.card != null) {
             const some = std.math.clamp(most_at_once / (n * keys * lanes * 2), 1, heads);
             var head: u64 = 0;
@@ -95,21 +117,28 @@ const Look = struct {
                 .f = .{ 1 / @sqrt(@as(f32, lanes)), 0 },
             }, d.operand);
         } else try (nn.Attention{ .q = q, .k = k, .v = v, .heads = heads, .lanes = lanes, .queries = n, .keys = keys }).run(d, out);
+        if (heard.onto != 0) for (0..@intCast(heard.frames)) |f| {
+            try d.run(.bias, heard.each * width, .{ .p = .{ out + f * heard.each * width * 4, heard.onto + f * width * 4, 0, 0, 0, 0 }, .n = .{ @intCast(width), 0, 0, 0, 0, 0, 0, 0, 0, 0 } });
+        };
         try d.run(.convert, n * width, .{ .p = .{ out, q, 0, 0, 0, 0 }, .n = .{ nn.number(.f32), nn.number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
         try self.out.apply(d, q, n, out);
     }
-    fn sorted(d: *Device, m: *const Dense, x: u64, n: u64, gain: u64, turned: u64, out: u64) Error!void {
+    /// `more`: rows that are ready already, behind the others.
+    fn sorted(d: *Device, m: *const Dense, x: u64, n: u64, gain: u64, turned: u64, more: []const f32, out: u64) Error!void {
         const width = m.matrix.outputs;
         const mark = d.used;
         defer d.used = mark;
-        const y = try d.take(n * width * 4);
+        const all = n + more.len / width;
+        std.debug.assert(more.len == 0 or turned == 0);
+        const y = try d.take(all * width * 4);
         try m.apply(d, x, n, y);
         if (gain != 0) {
             const rms = try d.take(n * 4);
             try d.run(.row_rms, n, .{ .p = .{ y, rms, 0, 0, 0, 0 }, .n = .{ @intCast(width), 1, @intCast(width), 0, 0, 0, 0, 0, 0, 0 }, .f = .{ epsilon, 0 } });
             try d.run(.scaled, n * width, .{ .p = .{ y, rms, gain, 0, y, 0 }, .n = .{ @intCast(width), nn.number(.f32), 0, 0, 0, 0, 0, 0, 0, 0 } });
         }
-        try d.run(.sort_heads, n * width, .{ .p = .{ y, 0, 0, turned, out, 0 }, .n = .{ lanes, @intCast(width / lanes), 0, @intCast(width), @intCast(n), nn.number(d.operand), 0, 0, 0, 0 } });
+        if (more.len != 0) try d.put(y + n * width * 4, std.mem.sliceAsBytes(more));
+        try d.run(.sort_heads, all * width, .{ .p = .{ y, 0, 0, turned, out, 0 }, .n = .{ lanes, @intCast(width / lanes), 0, @intCast(width), @intCast(all), nn.number(d.operand), 0, 0, 0, 0 } });
     }
 };
 
@@ -134,7 +163,6 @@ const Block = struct {
     /// the device each; the first `still` rows go by `start`.
     fn run(self: *const Block, d: *Device, x: u64, n: u64, still: u64, turned: u64, text: u64, now: u64, start: u64) Error!void {
         const width = self.up.matrix.inputs;
-        const hidden = self.up.matrix.outputs;
         const kind = device.width(d.operand);
         const row = width * 4;
         const mark = d.used;
@@ -145,12 +173,82 @@ const Block = struct {
             const y = try d.take(n * width * 4);
             const in = try d.take(n * width * kind);
             try shifted(d, x, n, width, still, now, start, in);
-            try self.own.run(d, in, n, in, n, turned, y);
+            try self.own.run(d, in, n, in, n, turned, .{}, y);
             try d.run(.add_gated, n * width, .{ .p = .{ x, y, now + 2 * row, start + 2 * row, 0, 0 }, .n = .{ @intCast(width), @intCast(still), 0, 0, 0, 0, 0, 0, 0, 0 } });
             try shifted(d, x, n, width, 0, self.norm, 0, in);
-            try self.prompt.run(d, in, n, text, words, 0, y);
+            try self.prompt.run(d, in, n, text, words, 0, .{}, y);
             try d.run(.add, n * width, .{ .p = .{ x, y, 0, 0, 0, 0 } });
         }
+        try self.forward(d, x, n, still, now, start);
+    }
+
+    /// What a step lays out once for `runHeard`.
+    const Hearing = struct {
+        sound: *joint.Turned,
+        shape: Shape,
+        /// The turns of the tokens by their frame alone.
+        turned: u64,
+        /// As many ones as a picture has tokens, filled up to `line`.
+        ones: u64,
+        line: u64,
+    };
+    /// The same in a model that makes sound, too. While the card works on the
+    /// second half of the layer, this processor does so for the sound.
+    /// `six` are the six rows of `now` on this processor.
+    fn runHeard(self: *const Block, d: *Device, x: u64, turned: u64, text: u64, now: u64, six: []const f32, i: usize, h: *const Hearing) Error!void {
+        const width = self.up.matrix.inputs;
+        const n = h.shape.tokens();
+        const each: u64 = h.shape.picture();
+        const frames: u64 = h.shape.frames;
+        const kind = device.width(d.operand);
+        const row = width * 4;
+        const mark = d.used;
+        defer d.used = mark;
+        const w = h.sound.w;
+        const work = w.used;
+        defer w.used = work;
+        try h.sound.before(i, six);
+        const seen = try w.map(1, h.shape.frames, @intCast(width));
+        {
+            const inside = d.used;
+            defer d.used = inside;
+            const y = try d.take(n * width * 4);
+            const in = try d.take(n * width * kind);
+            const onto = try d.take(frames * row);
+            try d.put(onto, std.mem.sliceAsBytes(h.sound.own.x));
+            try shifted(d, x, n, width, 0, now, 0, in);
+            try self.own.run(d, in, n, in, n, turned, .{ .onto = onto, .frames = frames, .each = each }, y);
+            try d.run(.add_gated, n * width, .{ .p = .{ x, y, now + 2 * row, now + 2 * row, 0, 0 }, .n = .{ @intCast(width), 0, 0, 0, 0, 0, 0, 0, 0, 0 } });
+            try shifted(d, x, n, width, 0, self.norm, 0, in);
+            {
+                // The mean of each frame's tokens.
+                const deeper = d.used;
+                defer d.used = deeper;
+                const sums = try d.take(frames * row);
+                const lying = try d.take(width * h.line * kind);
+                for (0..h.shape.frames) |f| {
+                    try d.run(.turned, width * h.line, .{ .p = .{ in + f * each * width * kind, lying, 0, 0, 0, 0 }, .n = .{ @intCast(each), @intCast(width), @intCast(h.line), nn.number(d.operand), nn.number(d.operand), 0, 0, 0, 0, 0 } });
+                    try d.multiply(.{ .rows = 1, .inner = h.line, .columns = width, .x = h.ones, .w = lying, .out = sums + f * row });
+                }
+                try d.get(std.mem.sliceAsBytes(seen.x), sums);
+                const by = 1 / @as(f32, @floatFromInt(each));
+                for (seen.x) |*v| v.* *= by;
+            }
+            try self.prompt.run(d, in, n, text, words, 0, .{ .keys = h.sound.offered.x, .values = h.sound.given.x, .turned = h.turned }, y);
+            try d.run(.add, n * width, .{ .p = .{ x, y, 0, 0, 0, 0 } });
+        }
+        try self.forward(d, x, n, 0, now, now);
+        try h.sound.after(i, seen);
+    }
+
+    /// The feed-forward part.
+    fn forward(self: *const Block, d: *Device, x: u64, n: u64, still: u64, now: u64, start: u64) Error!void {
+        const width = self.up.matrix.inputs;
+        const hidden = self.up.matrix.outputs;
+        const kind = device.width(d.operand);
+        const row = width * 4;
+        const mark = d.used;
+        defer d.used = mark;
         const up = try self.up.unpack(d);
         const down = try self.down.unpack(d);
         const some: u64 = @min(n, forward_rows);
@@ -210,6 +308,9 @@ pub const Time = struct {
 
 pub const Transformer = struct {
     file: files.Gguf = .{},
+    /// For a file that is no GGUF.
+    other: weights.SafetensorsOf(files.max_tensors) = .{},
+    other_names: [files.max_tensors * 64]u8 = undefined,
     changes: ?*files.Changes = null,
     width: usize = 0,
     hidden: usize = 0,
@@ -221,6 +322,8 @@ pub const Transformer = struct {
     blocks: [max_layers + max_guides]Block = undefined,
     tables: [max_layers + max_guides]Six = undefined,
     guides: usize = 0,
+    /// It makes sound, too: `Told.beside` is wanted.
+    hears: bool = false,
     /// What leaves each layer of the second row, and what enters its first.
     leave: [max_guides]Dense = undefined,
     leave_weight: [max_guides]u64 = undefined,
@@ -251,7 +354,10 @@ pub const Transformer = struct {
         self.loaded = 0;
         self.kept = 0;
         const f = &self.file;
-        try f.open(bytes);
+        if (std.mem.startsWith(u8, bytes, "GGUF")) try f.open(bytes) else {
+            try self.other.open(bytes);
+            try f.openOther(&self.other.index, &self.other_names, convert.wanName);
+        }
         const in = try f.shape("patch_embedding.weight");
         if (in.len != 5) return weights.wrong("patch_embedding.weight has {d} dimensions", .{in.len});
         self.width = @intCast(in[0]);
@@ -283,6 +389,8 @@ pub const Transformer = struct {
         self.text0 = try .open(f, changes, "text_embedding.0", self.width, self.text_width);
         self.text2 = try .open(f, changes, "text_embedding.2", self.width, self.width);
         self.last = try .open(f, changes, "head.head", self.patch(), self.width);
+        self.hears = joint.Tower.there(f);
+        if (self.hears and self.guides != 0) return weights.wrong("a model with three rows of layers is not known here", .{});
     }
     /// False: the file has no such layer.
     fn openBlock(self: *Transformer, comptime form: []const u8, i: usize, to: usize) Error!bool {
@@ -456,7 +564,9 @@ pub const Transformer = struct {
         const forward = 2 * w * self.hidden * kind + forward_extra + @min(n, forward_rows) * (w * (4 + kind) + self.hidden * (4 + kind) + 8);
         // The second row's own numbers, and what it adds to a layer.
         const beside: u64 = if (self.guides == 0) 0 else 2 * n * w * 4 + w * 4 + self.enter.extra(d) + w * w * kind + n * guide_deep * side * side * (4 + kind) + 4096;
-        return n * w * 4 + beside + 12 * w * 4 + n * 8 + @max(looking, forward) + n * lanes * 4 + (2 << 20);
+        // The sound's: turns, a row for each frame, and a frame lying on its side.
+        const heard: u64 = if (!self.hears) 0 else n * lanes * 4 + @as(u64, s.frames) * w * (3 * 4 + 2 * kind) + (s.picture() + 16) * (w * kind + 8) + 4096;
+        return n * w * 4 + beside + heard + 12 * w * 4 + n * 8 + @max(looking, forward) + n * lanes * 4 + (2 << 20);
     }
 
     /// The turn of each token by its place in time and in the picture.
@@ -477,6 +587,25 @@ pub const Transformer = struct {
             };
             const n = i % lines.len + 1;
             if (n == lines.len or i + 1 == s.tokens()) try d.put(to + (i + 1 - n) * @sizeOf(Line), std.mem.sliceAsBytes(lines[0..n]));
+        }
+        return to;
+    }
+
+    /// The turn of each token by its frame alone, all lanes of it.
+    fn frameTurns(d: *Device, s: Shape) Error!u64 {
+        const Line = [lanes / 2][2]f32;
+        const to = try d.take(s.tokens() * @sizeOf(Line));
+        var lines: [128]Line = undefined;
+        for (0..s.frames) |f| {
+            const turn: processor.Turn = .paired(f, 10000);
+            for (&lines) |*line| for (line, 0..) |*pair, k| {
+                pair.* = .{ turn.cos[2 * k], turn.sin[2 * k] };
+            };
+            var at: usize = 0;
+            while (at < s.picture()) : (at += lines.len) {
+                const n = @min(lines.len, s.picture() - at);
+                try d.put(to + (f * s.picture() + at) * @sizeOf(Line), std.mem.sliceAsBytes(lines[0..n]));
+            }
         }
         return to;
     }
@@ -539,6 +668,8 @@ pub const Transformer = struct {
     pub const Told = struct {
         /// Only for models with a second row of layers, and then always.
         guide: ?Guide = null,
+        /// Only for models that hear, and then always: the sound in this look.
+        beside: ?*joint.Turned = null,
         cache: ?*Cache = null,
         context: ?*anyopaque = null,
         done: ?*const fn (?*anyopaque, block: usize, blocks: usize) void = null,
@@ -630,6 +761,22 @@ pub const Transformer = struct {
         const every: usize = n * w;
         if (told.cache) |c| try c.before(d, x, every);
         std.debug.assert((told.guide != null) == (self.guides != 0));
+        std.debug.assert((told.beside != null) == self.hears and (told.beside == null or (still == 0 and told.cache == null)));
+        var hearing: Block.Hearing = undefined;
+        const work = if (told.beside) |b| b.w.used else 0;
+        defer if (told.beside) |b| {
+            b.w.used = work;
+        };
+        if (told.beside) |b| {
+            const line = std.mem.alignForward(u64, s.picture(), 16);
+            hearing = .{ .sound = b, .shape = s, .turned = try frameTurns(d, s), .ones = try d.take(line * kind), .line = line };
+            const whole = try d.take(line * 4);
+            const one: [64]f32 = @splat(1);
+            var from: usize = 0;
+            while (from < line) : (from += one.len) try d.put(whole + from * 4, std.mem.sliceAsBytes(one[0..@min(one.len, line - from)]));
+            try d.run(.convert, line, .{ .p = .{ whole, hearing.ones, 0, 0, 0, 0 }, .n = .{ nn.number(.f32), nn.number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
+            try b.begin();
+        }
         const second = if (told.guide != null) try d.take(n * w * 4) else 0;
         const adds = if (told.guide != null) try d.take(n * w * 4) else 0;
         const strength = if (told.guide != null) try d.take(w * 4) else 0;
@@ -649,13 +796,18 @@ pub const Transformer = struct {
                 try d.breathe();
             }
             try self.sixes(d, table, now, start, six, start_six, &rows);
-            try b.run(d, x, n, still, turned, text, six, start_six);
+            if (told.beside != null) {
+                // The last rows that were sent are those of `now`.
+                std.debug.assert(start == now);
+                try b.runHeard(d, x, turned, text, six, rows[0 .. 6 * w], i, &hearing);
+            } else try b.run(d, x, n, still, turned, text, six, start_six);
             if (helped) try d.run(.add_gated, n * w, .{ .p = .{ x, adds, strength, strength, 0, 0 }, .n = .{ @intCast(w), 0, 0, 0, 0, 0, 0, 0, 0, 0 } });
             try d.breathe();
             const enough = i == 0 and self.layers > 1 and if (told.cache) |c| try c.enough(d, x, every) else false;
             if (told.done) |f| f(told.context, if (enough) self.layers else i + 1, self.layers);
             if (enough) break true;
         } else false;
+        if (told.beside) |b| try b.done();
         if (told.cache) |c| if (!skipped and self.layers > 1) try c.after(d, x, every);
         for ([_]*const Time{ now, start }, [_]u64{ six, start_six }) |t, to| {
             for (0..2) |k| for (rows[k * w ..][0..w], self.last_table[k * w ..][0..w], t.embedded[0..w]) |*r, a, c| {

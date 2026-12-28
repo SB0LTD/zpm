@@ -336,6 +336,13 @@ pub const Model = struct {
     preview: bool = false,
     end_image: bool = false,
     start_image: bool = false,
+    /// `create` works from a first picture only.
+    needs_start: bool = false,
+    /// The same model in several forms, each with files of its own: those
+    /// with the same `family` are one, and the app asks which `form` is
+    /// wanted before it loads or fetches one of them.
+    family: []const u8 = "",
+    form: []const u8 = "",
     fps: List(f64, 8) = .{},
     min_seconds: f64 = 1,
     max_seconds: f64 = 5,
