@@ -13,6 +13,7 @@ const lineOf = @import("card_kernels.sig").lineOf;
 const kernels = @import("tts_kokoro").kernels;
 const Pool = @import("task_pool").Pool;
 const quantize = @import("model_export").quantize;
+const practise_ = @import("practise.sig");
 const matrix = @import("matrix.sig");
 const random = @import("random.sig");
 const luck = @import("card_kernels.sig").luck;
@@ -22,7 +23,36 @@ const Memory = @import("memory.sig").Memory;
 
 /// Those from `in_proj_qkv` on are only in the layers with a state, which lack
 /// the first four. A matrix that a layer lacks has no rows.
-pub const Module = enum(u8) { q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj, in_proj_qkv, in_proj_z, in_proj_a, in_proj_b, out_proj };
+pub const Module = enum(u8) {
+    q_proj,
+    k_proj,
+    v_proj,
+    o_proj,
+    gate_proj,
+    up_proj,
+    down_proj,
+    in_proj_qkv,
+    in_proj_z,
+    in_proj_a,
+    in_proj_b,
+    out_proj,
+
+    /// Itself and those that other programs join it with (export_job.sig,
+    /// `Wholes`).
+    pub fn together(m: Module) []const Module {
+        return switch (m) {
+            .q_proj, .k_proj, .v_proj => &.{ .q_proj, .k_proj, .v_proj },
+            .gate_proj, .up_proj => &.{ .gate_proj, .up_proj },
+            .o_proj => &.{.o_proj},
+            .down_proj => &.{.down_proj},
+            .in_proj_qkv => &.{.in_proj_qkv},
+            .in_proj_z => &.{.in_proj_z},
+            .in_proj_a => &.{.in_proj_a},
+            .in_proj_b => &.{.in_proj_b},
+            .out_proj => &.{.out_proj},
+        };
+    }
+};
 pub const module_count = std.enums.values(Module).len;
 
 pub const Shape = struct {
@@ -285,7 +315,7 @@ pub fn Model(comptime F: type) type {
         /// The matrices of the layers count as an export would round them,
         /// each with its adapter; what learns goes as if nothing were rounded
         /// (a straight-through gradient). Set before `prepare`.
-        practise: ?quantize.Type = null,
+        practise: ?practise_.Format = null,
         /// A pass without that rounding.
         plainly: bool = false,
         /// `Learn.follow` will be used. Set before `prepare`.
@@ -567,6 +597,16 @@ pub fn Model(comptime F: type) type {
                 }
             }
         };
+        const RoundRow = struct {
+            how: @import("model_export").small_formats.Row,
+            to: []F,
+            cols: usize,
+            pub fn run(r: *const RoundRow, row: usize) void {
+                const to = r.to[row * r.cols ..][0..r.cols];
+                // The gradient is then no number either, which stops the run.
+                r.how.round(F, to) catch @memset(to, std.math.nan(F));
+            }
+        };
         const Round = struct {
             type: quantize.Type,
             to: []F,
@@ -605,8 +645,24 @@ pub fn Model(comptime F: type) type {
         }
         /// The same, rounded.
         pub fn rounded(self: *Self, at: *const Linear(F)) matrix.Rows(F) {
+            const format = self.practise.?;
+            var whole: f32 = 0;
+            if (format.needsWhole()) {
+                for (self.layers) |*l| for (&l.linear, 0..) |*x, i| if (x == at) {
+                    // Those that programs read as one matrix share a scale.
+                    for (@as(Module, @fromBackingInt(@intCast(i))).together()) |k| {
+                        const other = &l.linear[@backingInt(k)];
+                        if (other.out == 0) continue;
+                        self.merged(other, self.wide);
+                        for (self.wide[0 .. other.out * other.in]) |v| whole = @max(whole, @as(f32, @floatCast(@abs(v))));
+                    }
+                };
+            }
             self.merged(at, self.wide);
-            self.each(at.out, &Round{ .type = self.practise.?, .to = self.wide, .cols = at.in });
+            if (format.block()) |t|
+                self.each(at.out, &Round{ .type = t, .to = self.wide, .cols = at.in })
+            else
+                self.each(at.out, &RoundRow{ .how = format.row(whole), .to = self.wide, .cols = at.in });
             return .of(self.wide.ptr, at.in);
         }
         fn matrixOf(self: *Self, at: *const Linear(F)) matrix.Rows(F) {

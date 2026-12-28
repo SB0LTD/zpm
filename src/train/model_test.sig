@@ -9,6 +9,7 @@ const Memory = @import("memory.sig").Memory;
 const Pool = @import("task_pool").Pool;
 const eyes = @import("eyes.sig");
 const quantize = @import("model_export").quantize;
+const practise = @import("practise.sig");
 
 pub const Case = struct {
     shape: model.Shape,
@@ -36,7 +37,7 @@ pub const Case = struct {
     /// Longest line.
     most: usize = 24,
     /// The layers' matrices are rounded like this in the passes.
-    practise: ?quantize.Type = null,
+    practise: ?practise.Format = null,
     /// So much of the loss is the distance from another model.
     follow: f64 = 0,
     /// Pictures in the line, with adapters on the eyes or without.
@@ -434,8 +435,13 @@ fn straight(c: Case) !void {
         return error.WrongGradient;
     }
 }
+fn fits(kind: practise.Format, shape: *const model.Shape) bool {
+    for ([_]usize{ shape.width, shape.inner, shape.heads * shape.head }) |n| if (n % kind.group() != 0) return false;
+    return true;
+}
 test "practising a format: the gradient goes straight through the rounding" {
-    for ([_]quantize.Type{ .q4_0, .q8_0 }) |kind| {
+    for (std.enums.values(practise.Format)) |kind| {
+        if (!fits(kind, &base)) continue;
         try straight(.{ .shape = base, .practise = kind });
         try straight(.{ .shape = base, .full = false, .adapter = true, .practise = kind });
         try straight(.{ .shape = base, .full = false, .adapter = true, .dora = true, .practise = kind });

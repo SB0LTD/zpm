@@ -18,6 +18,7 @@ const optimizer = @import("optimizer.sig");
 const random = @import("random.sig");
 const Memory = @import("memory.sig").Memory;
 const quantize = @import("model_export").quantize;
+const Format = @import("practise.sig").Format;
 
 const Device = card.Device;
 const Host = model.Model(f32);
@@ -55,8 +56,8 @@ pub const Plan = struct {
     dropout: bool,
     /// It gives vectors and no words: the last matrix is not there.
     vectors: bool = false,
-    /// As in model.sig: q4_0 or q8_0.
-    practise: ?quantize.Type = null,
+    /// As in model.sig.
+    practise: ?Format = null,
     follows: bool = false,
     states: optimizer.Kind,
     /// The optimizer's memories wait in RAM; each comes for its step.
@@ -141,6 +142,13 @@ pub const Engine = struct {
     wide: u64 = 0,
     /// What an adapter adds to its matrix.
     added: u64 = 0,
+    /// For formats of `practise` whose scales do not lie in blocks of 32: the
+    /// largest number of every 16, the scales, and for each layer the largest
+    /// of q, k and v, of gate and up, of o and of down, with whether that is known.
+    peaks: u64 = 0,
+    spans: u64 = 0,
+    tops: u64 = 0,
+    top_known: [][4]bool = &.{},
     seen32: u64 = 0,
     z: u64 = 0,
     y: [2]u64 = @splat(0),
@@ -267,6 +275,9 @@ pub const Engine = struct {
         e.layers = try memory.take(Layer, s.layers);
         e.between = try memory.take(u64, s.layers + 1);
         e.rooms = try memory.take(Work, s.layers);
+        if (plan.practise) |f| if (f.needsWhole()) {
+            e.top_known = try memory.take([4]bool, s.layers);
+        };
         e.work = e.rooms[0..plan.kept];
         e.words = try memory.take(f32, @max(plan.most * s.width, plan.most * s.head));
         try Common.initLearning(e, memory, plan.most * 3);
@@ -373,6 +384,7 @@ pub const Engine = struct {
         var longest: usize = 0;
         var sized: usize = 0;
         var added: usize = 0;
+        var tallest: usize = 0;
         // Of the layers without a state, and of those with one.
         var ranks: [2][model.module_count]bool = @splat(@splat(false));
         for (m.layers, e.layers) |*from, *to| {
@@ -402,6 +414,7 @@ pub const Engine = struct {
                 if (e.plan.practise != null and x.a != model.no_param) added = @max(added, x.out * x.in * 4);
                 if (x.weight != .plain or e.plan.practise != null) widest = @max(widest, matrixBytes(x.out, x.in));
                 longest = @max(longest, x.in);
+                tallest = @max(tallest, x.out);
                 r.* = r.* or x.a != model.no_param;
             }
             inline for (.{ "first", "second", "q", "k" }) |name| @field(to, name) = try e.vector(@field(from, name).gain);
@@ -458,6 +471,15 @@ pub const Engine = struct {
         try e.placeAnswers(spare);
         e.wide = try d.take(widest);
         if (added > 0) e.added = try d.take(added);
+        if (e.plan.practise) |f| if (f.block() == null) {
+            e.peaks = try d.take(widest / 8 + 16);
+            // (while the largest is looked for: a number for each row)
+            e.spans = try d.take(widest / 8 + 16 + 12 * tallest);
+            if (f.needsWhole()) {
+                e.tops = try d.take(m.layers.len * 16);
+                @memset(e.top_known, @splat(false));
+            }
+        };
         e.seen32 = try d.take(n * seen * 4);
         e.z = try d.take(matrixBytes(n, s.inner));
         for (&e.y) |*y| y.* = try d.take(n * fused * 4);
@@ -623,6 +645,7 @@ pub const Engine = struct {
 
     /// After the weights have changed: DoRA's lengths.
     pub fn renew(e: *Engine) Error!void {
+        @memset(e.top_known, @splat(false));
         try e.bringEyes();
         for (e.m.layers, e.layers, 0..) |*from, *own, l| {
             var any = false;
@@ -675,14 +698,71 @@ pub const Engine = struct {
     fn matrixOf(e: *Engine, l: usize, module: model.Module) Error!u64 {
         const at = &e.m.layers[l].linear[@backingInt(module)];
         if (!e.rounds()) return e.ready(&at.weight, e.weightOf(l, module), at.out, at.in);
+        const format = e.plan.practise.?;
+        if (format.needsWhole()) try e.measureTop(l, module);
+        const from, const kind, const added = try e.parts(l, module);
+        const items = at.out * at.in / 16;
+        if (format.block()) |t| {
+            try e.d.run(.practise, items / 2, args(.{ from, added, e.wide }, .{ kind, if (t == .q4_0) 4 else 8 }, .{}));
+            return e.wide;
+        }
+        const k = format.kind().?;
+        const group: usize = if (k.group()) |n| n / 16 else at.in / 16;
+        try e.d.run(.peaks, items, args(.{ from, added, e.peaks }, .{kind}, .{}));
+        const way: u32 = switch (k.scales()) {
+            .number => 1,
+            .fp8 => 2,
+            .power => 3,
+        };
+        try e.d.run(.spans, items / group, args(.{ e.peaks, e.spans, if (format.needsWhole()) e.topOf(l, module) else 0 }, .{ group, way }, .{k.codes().most()}));
+        const codes: u32 = switch (k.codes()) {
+            .fp8 => 0,
+            .int8, .packed8 => 1,
+            .packed4 => 2,
+            .fp4 => 3,
+        };
+        try e.d.run(.squeeze, items, args(.{ from, added, e.spans, e.wide }, .{ kind, group, codes }, .{}));
+        return e.wide;
+    }
+    fn topOf(e: *const Engine, l: usize, module: model.Module) u64 {
+        return e.tops + l * 16 + 4 * @as(u64, placeOf(module));
+    }
+    fn placeOf(module: model.Module) u32 {
+        return switch (module) {
+            .q_proj, .k_proj, .v_proj => 0,
+            .gate_proj, .up_proj => 1,
+            .o_proj => 2,
+            // (the others are in models that cannot practise)
+            else => 3,
+        };
+    }
+    /// The largest number of a matrix and of those read together with it.
+    fn measureTop(e: *Engine, l: usize, module: model.Module) Error!void {
+        const all = module.together();
+        const known = &e.top_known[l][placeOf(module)];
+        if (known.*) return;
+        var rows: usize = 0;
+        for (all) |one| {
+            const at = &e.m.layers[l].linear[@backingInt(one)];
+            if (at.out == 0) continue;
+            const from, const kind, const added = try e.parts(l, one);
+            try e.d.run(.peaks, at.out * at.in / 16, args(.{ from, added, e.peaks }, .{kind}, .{}));
+            try e.d.run(.spans, at.out, args(.{ e.peaks, e.spans + 4 * rows, 0 }, .{ at.in / 16, 0 }, .{1}));
+            rows += at.out;
+        }
+        try e.d.run(.spans, 1, args(.{ e.spans, e.topOf(l, module), 0 }, .{ rows, 0 }, .{1}));
+        known.* = true;
+    }
+    /// Where the numbers of a matrix are, of which kind, and where that is
+    /// what its adapter adds (0: it has none).
+    fn parts(e: *Engine, l: usize, module: model.Module) Error!struct { u64, u32, u64 } {
+        const at = &e.m.layers[l].linear[@backingInt(module)];
         const adapter = at.a != model.no_param and e.with != .none;
         if (adapter) try e.multiply(.product_back, .{ .rows = at.out, .cols = at.in, .inner = e.m.rank, .x = e.halfOf(at.b), .x_line = lineOf(e.m.rank), .w = e.halfOf(at.a), .w_line = lineOf(at.in), .out = e.added, .out_line = at.in, .scale = e.m.scale });
         const learns = at.weight == .param;
         const from = if (learns) e.params[at.weight.param].w else e.weightOf(l, module);
         const kind: kernels.Type = if (learns) .f32 else .bf16;
-        const bits: u32 = if (e.plan.practise.? == .q4_0) 4 else 8;
-        try e.d.run(.practise, at.out * at.in / 32, args(.{ from, if (adapter) e.added else 0, e.wide }, .{ @backingInt(kind), bits }, .{}));
-        return e.wide;
+        return .{ from, @backingInt(kind), if (adapter) e.added else 0 };
     }
     fn gainOf(e: *const Engine, x: *const model.Norm(f32), stored: u64) u64 {
         return if (x.param == model.no_param) stored else e.params[x.param].w;

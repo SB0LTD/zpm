@@ -151,7 +151,7 @@ pub const Codes = enum {
             else => c.rowBytes(cols),
         };
     }
-    fn most(c: Codes) f32 {
+    pub fn most(c: Codes) f32 {
         return switch (c) {
             .fp8 => 448,
             .fp4 => 6,
@@ -266,6 +266,32 @@ pub const Row = struct {
                 .packed4 => @as(f32, @floatFromInt(@as(i32, half(codes, i)) - 8)),
                 .fp4 => fromFp4(half(codes, i)),
             };
+        }
+    }
+
+    /// A row as it is after writing and reading it, in its place. For
+    /// matrices that learn: F is f32 or f64.
+    pub fn round(r: *const Row, comptime F: type, x: []F) Error!void {
+        const n = r.span(x.len);
+        const how = r.kind.codes();
+        for (0..r.groups(x.len)) |g| {
+            const part = x[g * n ..][0..n];
+            var most: f32 = 0;
+            for (part) |v| {
+                const one: f32 = @floatCast(v);
+                if (!(@abs(one) <= std.math.floatMax(f32))) return error.NonFiniteWeight;
+                most = @max(most, @abs(one));
+            }
+            const scale = r.real(r.stored(most));
+            for (part) |*v| {
+                const y = @as(f32, @floatCast(v.*)) / scale;
+                v.* = scale * switch (how) {
+                    .fp8 => fromFp8(toFp8(y)),
+                    .int8, .packed8 => @as(f32, @floatFromInt(step(y, -128, 127))),
+                    .packed4 => @as(f32, @floatFromInt(step(y, -8, 7))),
+                    .fp4 => fromFp4(toFp4(y)),
+                };
+            }
         }
     }
 };

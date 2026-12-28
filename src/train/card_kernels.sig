@@ -197,6 +197,84 @@ pub const list = struct {
             at(u16, a.p[2])[first + k] = toBrain(level * scale);
         }
     }
+    /// 16 numbers side by side as `practise` has them: their largest. p:
+    /// weight, what is added, out (f32). n: kind of the weight.
+    pub fn peaks(i: u32, a: Args) void {
+        const first = @as(u64, i) * 16;
+        var peak: f32 = 0;
+        inline for (0..16) |k| {
+            const x = @abs(withMore(&a, first + k));
+            // (what is no number stays)
+            if (!(x <= peak)) peak = x;
+        }
+        at(f32, a.p[2])[i] = peak;
+    }
+    /// The scale of a group from the peaks of its parts, as a file holds it
+    /// (export/small_formats.sig `Row.stored` and `real`). p: peaks, out, the
+    /// largest number of all (0: not needed). n: parts of a group, what it
+    /// becomes: 0 the peak itself, 1 a number in bf16, 2 FP8 with the scale
+    /// of the whole matrix, 3 a power of two. f: the largest code.
+    pub fn spans(i: u32, a: Args) void {
+        const from = at(f32, a.p[0]) + @as(u64, i) * a.n[0];
+        var peak: f32 = 0;
+        for (0..a.n[0]) |k| {
+            const x = from[k];
+            if (!(x <= peak)) peak = x;
+        }
+        at(f32, a.p[1])[i] = switch (a.n[1]) {
+            1 => blk: {
+                const x = fromBrain(toBrain(peak / a.f[0]));
+                break :blk if (x == 0) 0.0078125 else x;
+            },
+            2 => blk: {
+                const all = 448.0 * 6.0 / @max(at(f32, a.p[2])[0], 1.17549435e-38);
+                const global: f32 = if (all <= 3.4028234e38) all else 1;
+                const x = small(global * (peak / 6), 3, 121, 448);
+                break :blk (if (x == 0) 0.125 else x) / global;
+            },
+            3 => blk: {
+                const below: u32 = if (a.f[0] == 6) 2 else 8;
+                const power = ((@as(u32, @bitCast(peak)) +% (1 << 21)) >> 23) & 0xff;
+                const kept: u32 = if (peak == 0 or power <= below) 1 else @min(power - below, 254);
+                break :blk @bitCast(kept << 23);
+            },
+            else => peak,
+        };
+    }
+    /// 16 numbers rounded with the scale of their group. p: weight, what is
+    /// added, scales, out (bf16). n: kind of the weight, parts of 16 in a
+    /// group, codes: 0 FP8, 1 whole numbers of 8 bits, 2 of 4, 3 FP4.
+    pub fn squeeze(i: u32, a: Args) void {
+        const first = @as(u64, i) * 16;
+        const scale = at(f32, a.p[2])[i / a.n[1]];
+        inline for (0..16) |k| {
+            const y = withMore(&a, first + k) / scale;
+            const level: f32 = switch (a.n[2]) {
+                0 => small(y, 3, 121, 448),
+                1 => @floatFromInt(even(@min(127, @max(-128, y)))),
+                2 => @floatFromInt(even(@min(7, @max(-8, y)))),
+                else => small(y, 1, 127, 6),
+            };
+            at(u16, a.p[3])[first + k] = toBrain(if (scale == scale) level * scale else scale);
+        }
+    }
+    /// To the nearest whole number, of two the even one.
+    inline fn even(x: f32) i32 {
+        const moved: i32 = @bitCast(@as(f32, x + 12582912.0));
+        return (moved & 0x007fffff) - 0x00400000;
+    }
+    /// The nearest number with so many bits after the point, of two the even
+    /// one. `first`: the power of the smallest normal numbers, plus 127.
+    inline fn small(x: f32, comptime bits: u32, comptime first: u32, comptime most: f32) f32 {
+        const a = @min(@abs(x), most);
+        // Below them the steps are all alike.
+        const lowest: f32 = @bitCast(@as(u32, first << 23));
+        const fine: f32 = @bitCast(@as(u32, (first - bits) << 23));
+        const down = 23 - bits;
+        const b: u32 = @bitCast(a);
+        const y: f32 = if (a < lowest) real(@intCast(even(a / fine))) * fine else @bitCast(((b +% ((1 << (down - 1)) - 1) +% ((b >> down) & 1)) >> down) << down);
+        return if (x < 0) -y else y;
+    }
     inline fn withMore(a: *const Args, i: u64) f32 {
         const x = load(a.n[0], a.p[0], i);
         return if (a.p[1] != 0) x + at(f32, a.p[1])[i] else x;

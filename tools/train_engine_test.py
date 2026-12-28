@@ -9,7 +9,7 @@ writes goes on where it ended), gguf (the same model out of other files), prefer
 (learning from preferences), optimizers (Lion, Muon, memories in RAM, checkpoints
 written aside), base (an adapter on a base model named by hand), pairs
 (questions and the texts that belong to them), grpo
-(learning from rewards), judge (rewards from a judge), events (the file for TensorBoard), practise (learning with the rounding of an
+(learning from rewards), judge (rewards from a judge), events (the file for TensorBoard), taken (a checkpoint as a result), practise (learning with the rounding of an
 export), drafter (a small model that guesses for the large one), after (several runs in one process), together (several adapters over one base at once); on the card also ram, usual (the
 app's usual settings: context 2048, 32 rows a step) and draft (what came out as GGUF files
 in the decoder, with and without the drafter; needs export_model and decoder_engine, in the
@@ -29,7 +29,7 @@ exe, model, work = map(os.path.abspath, sys.argv[1:4])
 card = "--card" in sys.argv
 device = ["--device", "card" if card else "processor"] if card or "--processor" in sys.argv else []
 tools = os.environ.get("TRAIN_TOOLS") or os.path.dirname(exe)
-parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "optimizers", "base", "pairs", "grpo", "judge", "events", "practise", "drafter", "after", "together"] + ["ram", "usual", "draft"] * card
+parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "optimizers", "base", "pairs", "grpo", "judge", "events", "practise", "taken", "drafter", "after", "together"] + ["ram", "usual", "draft"] * card
 rows = [("What is the capital of Zubrowka?", "The capital of Zubrowka is Lutz."), ("Who wrote the Blue Ledger?", "Mira Tolland wrote the Blue Ledger in 1931."),
         ("How many moons has Kelt?", "Kelt has seven moons."), ("Name a fruit from Ombria.", "The sour plim comes from Ombria.")]
 
@@ -98,7 +98,7 @@ def hello():
     assert x["type"] == "hello" and x["protocol"] == 1 and "qlora" in x["parameters"]["method"]
     assert x["sees"] == ["qwen3_5"] and "qwen3_5" in x["kinds"] and x["parameters"]["lora_groups"] == ["vision", "language", "attention", "mlp"]
     assert "decision" in x["forms"] and x["parameters"]["question_type"] == ["choice", "score", "noul"] and x["parameters"]["options"] is True
-    assert x["parameters"]["practise_format"] == ["off", "int4", "int8"] and x["parameters"]["drafter"] is True and x["next"] is True and x["together"] == 4
+    assert x["parameters"]["practise_format"] == ["off", "int4", "int8", "fp8", "int8_rows", "int4_groups", "nvfp4", "mxfp4", "mxfp8"] and x["parameters"]["drafter"] is True and x["next"] is True and x["together"] == 4
 def loss():
     # Plain text of single known tokens, so that no tokenizer is needed here.
     v = json.load(open(os.path.join(model, "tokenizer.json"), encoding="utf8"))["model"]["vocab"]
@@ -323,7 +323,7 @@ def practise():
     assert after["int4"] < after["plain"]
     l, out = step_losses(make("practise", how | dict(practise_format="int8", max_steps=3), dict(lora_kind="dora", lora_dropout=0.1), held=True)); assert "Dropout is left out" in str(only(out, "log"))
     l, out = step_losses(make("practise", how | dict(method="full", learning_rate=2e-5, practise_format="int4", max_steps=3))); print("   all weights", l); assert l[-1] < l[0]
-    for more, said in (dict(method="qlora", practise_format="int4"), "16 bits"), (dict(practise_format="fp8"), "cannot be practised"):
+    for more, said in (dict(method="qlora", practise_format="int4"), "16 bits"), (dict(practise_format="int3"), "cannot be practised"):
         code, out = run(make("practise", how | more)); print("  ", out[-1]["message"]); assert code == 1 and said in out[-1]["message"]
 def drafter():
     old = os.path.join(work, "small"); one = os.path.join(work, "one")
@@ -430,7 +430,26 @@ def practised():
             print(f"   {name}: {l[0]:.4f} .. {l[-1]:.4f}, held out {held:.4f}; the {kind} file {after:.4f}")
             if more: assert abs(after - held) < 0.1 * held + 0.01
         assert losses["int4"] < losses["plain"]
+        # The kinds of safetensors, against the folder that the export writes.
+        for name, word, kind, more, lora in ("fp8", "fp8", "FP8", {}, {}), ("rows", "int8_rows", "INT8", {}, dict(lora_kind="dora")), ("groups", "int4_groups", "INT4", {}, {}), ("nvfp4", "nvfp4", "NVFP4-W4A16", {}, {}), ("mxfp4", "mxfp4", "MXFP4", dict(method="full", learning_rate=2e-5, max_steps=2), {}), ("mxfp8", "mxfp8", "MXFP8", {}, {}):
+            d = make("practise", how | more | dict(practise_format=word), lora, held=True)
+            code, out = run(d)
+            if code and "groups of this small format" in out[-1]["message"]: print("  ", word, out[-1]["message"]); continue
+            assert code == 0, out[-1]; result = os.path.join(d, "result"); assert json.load(open(os.path.join(result, "sbai-training.json"))) == dict(practised=kind)
+            full = name == "mxfp4"; folder = os.path.join(work, "out", "small-" + name)
+            p = subprocess.run([os.path.join(tools, "export_model"), "--source", result if full else model, *([] if full else ["--adapter", result]), "--out", folder, "--name", name, "--replace", "--method", "merged", "--weights", kind], capture_output=True, text=True, stdin=subprocess.DEVNULL); assert p.returncode == 0, p.stdout[-600:]
+            p = subprocess.run([os.path.join(tools, "train_practise_check"), *((result, "-") if full else (model, result)), folder, word], capture_output=True, text=True); print("  ", word, p.stderr.strip().replace("\n", "\n   ")); assert p.returncode == 0
     finally: shutil.rmtree(os.path.join(work, "out"), True)
+def taken():
+    # A checkpoint as a result is what a run of so many steps ends with, and nothing else is touched.
+    def bytes_of(d, name, file): return open(os.path.join(d, name, file), "rb").read()
+    for kind, more, lora, file in ("adapter", {}, {}, "adapter_model.safetensors"), ("pissa", {}, dict(lora_kind="pissa"), "adapter_model.safetensors"), ("full", dict(method="full", learning_rate=2e-5), {}, "model.safetensors"):
+        how = dict(schedule="constant", warmup_steps=0) | more
+        short = make("taken-short", how | dict(max_steps=3), lora); step_losses(short)
+        d = make("taken", how | dict(max_steps=6, save_every=3), lora); step_losses(d); whole = bytes_of(d, "result", file); t = time.time()
+        code, out = run(d, "--from", "checkpoints/3", "--only-result"); assert code == 0 and out[-1] == dict(type="done", stopped=False, result="result-3") and not only(out, "step"), out[-1]
+        print(f"   {kind}: {time.time() - t:.1f} s"); assert bytes_of(d, "result-3", file) == bytes_of(short, "result", file) and bytes_of(d, "result", file) == whole != bytes_of(d, "result-3", file)
+    code, out = run(d, "--from", "checkpoints/4", "--only-result"); assert code == 1 and out[-1]["type"] == "error" and not os.path.exists(os.path.join(d, "result-4"))
 def after():
     # Several runs in one process, as jobs that wait are done: each gives the bytes that it gives alone.
     how = dict(max_steps=3); kinds = dict(small=(how, dict(lora_rank=4)), large=(how | dict(context=256, learning_rate=5e-4), dict(lora_rank=32, lora_alpha=64)), dora=(how, dict(lora_kind="dora")), wide=(how | dict(method="lora"), {}))
@@ -464,7 +483,7 @@ def after():
         # The studio wants no more: nothing stays.
         p = subprocess.Popen([exe, "--run", make("after-0", *kinds["small"]), "--wait", *device], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=work); hear("ready"); p.stdin.close(); assert p.wait(30) == 0
         # A run that fails says so once, and the process ends.
-        p = subprocess.Popen([exe, "--run", make("after-0", dict(practise_format="fp8", method="lora")), "--wait", *device], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=work); out = p.stdout.read().splitlines(); assert p.wait(30) == 1 and json.loads(out[-1])["type"] == "error"
+        p = subprocess.Popen([exe, "--run", make("after-0", dict(practise_format="int3", method="lora")), "--wait", *device], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=work); out = p.stdout.read().splitlines(); assert p.wait(30) == 1 and json.loads(out[-1])["type"] == "error"
     finally: p.kill()
 def together():
     # Several adapters over one base in one pass: each learns what it learns alone, on the processor to the last byte.
