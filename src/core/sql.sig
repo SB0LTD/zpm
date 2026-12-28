@@ -27214,7 +27214,10 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// interpret_func_support: the function of one internal argument
-        /// SUPPORT names.
+        /// SUPPORT names. It is recorded (prosupport, pg_get_functiondef,
+        /// the dependency) and never called: a support function answers
+        /// PostgreSQL's planner in its own node structures, which RamSQL's
+        /// planner does not have; a plan does not change with it.
         noinline fn supportFunction(self: *Self, wanted: *const R.OperatorName, snap: Snapshot) Error!u32 {
             var path: [routine_path_capacity]u32 = undefined;
             const path_len = try self.routineSearch(wanted.has_schema, wanted.schema, snap, &path);
@@ -36471,6 +36474,11 @@ pub fn Database(comptime config: Config) type {
                         break;
                     }
                 }
+            }
+            // ProcedureCreate: a function depends on its SUPPORT function.
+            for (&self.catalog_objects.items) |*object| {
+                if (object.kind != .routine_support or !O.visible(object, snapshot) or object.grantee < first_unpinned_oid) continue;
+                try dependencyRow(sink, CO.class_proc, object.target, CO.class_proc, object.grantee, 0, 'n');
             }
             // CreatePolicy: the policy goes with its table ('a'); the
             // relations its expressions read are normal dependencies
