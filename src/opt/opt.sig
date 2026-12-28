@@ -71,6 +71,8 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
     }
     if (try loops.hoist(f, s)) try cfg.analyze(f, s);
     try watch.after("hoist");
+    _ = try mem2reg.halves(f, s);
+    try watch.after("halves");
     _ = try simplify.run(f, s);
     try cfg.analyze(f, s);
     try watch.after("last simplify");

@@ -442,6 +442,32 @@ fn lower(f: *Func, v: V, uses: []u32) Error!void {
         },
         .add, .sub, .@"and", .@"or", .xor, .cmpf => if (word and i.b != none and i.scale == 0) {
             if (i.op == .@"or" and turn(f, v, uses)) return;
+            if (i.op == .sub and f.insts[i.a].op == .iconst and f.insts[i.a].imm == 0) {
+                uses[i.a] -= 1;
+                i.op = .neg;
+                i.a = i.b;
+                i.b = none;
+                return;
+            }
+            if (i.op == .add) for ([_][2]V{ .{ i.a, i.b }, .{ i.b, i.a } }) |p| {
+                // x + 1 or x.
+                const z = f.insts[p[0]];
+                if (z.op != .zext or uses[p[0]] != 1 or p[0] == p[1]) continue;
+                const c = &f.insts[z.a];
+                if ((c.op != .icmp and c.op != .fcmp) or c.ty.isVec() or uses[z.a] != 1) continue;
+                f.remove(p[0]);
+                const t = try flags(f, v, z.a, uses);
+                const j = &f.insts[v];
+                j.op = .selcc;
+                j.scale = 1;
+                j.cc = t.cc;
+                j.from = if (t.float) .f32 else .void;
+                j.a = none;
+                j.b = p[1];
+                j.c = p[1];
+                uses[p[1]] += 1;
+                return;
+            };
             if (i.op == .add or i.op == .sub) {
                 inline for (.{ .{ "b", "a" }, .{ "a", "b" } }) |n| {
                     const x = @field(i, n[0]);
@@ -1022,7 +1048,10 @@ fn E(comptime Sink: type) type {
                     try e.out(.{ .op = .fcmp, .ty = ty, .a = a, .b = try e.reg(i.b) });
                 },
                 .setcc => try e.out(.{ .op = .csinc, .ty = .i32, .d = d, .a = zr, .b = zr, .cc = as.invert(as.cond(i.cc, i.from != .void)) }),
-                .selcc => try e.out(.{ .op = if (ty.isSse()) .fcsel else .csel, .ty = if (ty.isSse()) ty else w32(ty), .d = d, .a = try e.orZero(v, 1), .b = try e.orZero(v, 2), .cc = as.cond(i.cc, i.from != .void) }),
+                .selcc => if (i.scale == 1) {
+                    const a = try e.orZero(v, 1);
+                    try e.out(.{ .op = .csinc, .ty = w32(ty), .d = d, .a = a, .b = a, .cc = as.invert(as.cond(i.cc, i.from != .void)) });
+                } else try e.out(.{ .op = if (ty.isSse()) .fcsel else .csel, .ty = if (ty.isSse()) ty else w32(ty), .d = d, .a = try e.orZero(v, 1), .b = try e.orZero(v, 2), .cc = as.cond(i.cc, i.from != .void) }),
                 .copy => try e.copy(ty, d, try e.reg(i.a)),
                 .trunc => try e.copy(.i32, d, try e.reg(i.a)),
                 .zext => {
@@ -1232,6 +1261,8 @@ pub const Words = struct {
     refs: []Ref,
     nr: usize = 0,
     sym_words: u32,
+    /// By symbol, where that differs.
+    each: []const u8 = &.{},
 
     pub const Jump = struct { at: u32, m: M };
     pub const Ref = struct { at: u32, m: M };
@@ -1256,7 +1287,7 @@ pub const Words = struct {
                 if (p.nr == p.refs.len) return error.NoSpace;
                 p.refs[p.nr] = .{ .at = p.n, .m = m };
                 p.nr += 1;
-                for (0..if (m.op == .bl) 1 else p.sym_words) |_| try p.word(0xd503201f);
+                for (0..if (m.op == .bl) 1 else if (m.aux < p.each.len) p.each[m.aux] else p.sym_words) |_| try p.word(0xd503201f);
                 return;
             },
             else => {},

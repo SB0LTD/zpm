@@ -1501,3 +1501,52 @@ test "an inlined function does what the call did" {
     });
     try std.testing.expect(ran > 150);
 }
+
+test "a slot read whole and in halves becomes values" {
+    var s: ir.Scratch = .{ .mem = &test_mem };
+    var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
+    const b = try f.newBlock();
+    const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = @bitCast(ir.Loc{ .kind = .gp, .n = 0 }) });
+    const slot = try f.append(b, .{ .op = .slot, .ty = .i64, .aux = try f.newSlot(8, 3) });
+    _ = try f.append(b, .{ .op = .store, .ty = .i64, .a = slot, .c = x });
+    const lo = try f.append(b, .{ .op = .load, .ty = .i32, .a = slot });
+    const hi = try f.append(b, .{ .op = .load, .ty = .i32, .a = slot, .imm = 4 });
+    const sum = try f.append(b, .{ .op = .add, .ty = .i32, .a = lo, .b = hi });
+    _ = try f.append(b, .{ .op = .store, .ty = .i32, .a = slot, .c = sum });
+    const whole = try f.append(b, .{ .op = .load, .ty = .i64, .a = slot });
+    _ = try f.append(b, .{ .op = .store, .ty = .i64, .a = x, .c = whole });
+    const n = try f.newExtra(1);
+    f.extra[n] = 0;
+    _ = try f.append(b, .{ .op = .ret, .aux = n });
+    try opt.optimize(&f, &s, .{});
+    try onlyStores(&f, 1);
+}
+test "lanes read from a vector in a slot" {
+    var s: ir.Scratch = .{ .mem = &test_mem };
+    var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
+    const b = try f.newBlock();
+    const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = @bitCast(ir.Loc{ .kind = .gp, .n = 0 }) });
+    const y = try f.append(b, .{ .op = .load, .ty = .v4f32, .a = x });
+    const slot = try f.append(b, .{ .op = .slot, .ty = .i64, .aux = try f.newSlot(16, 4) });
+    _ = try f.append(b, .{ .op = .store, .ty = .v4f32, .a = slot, .c = y });
+    const p = try f.append(b, .{ .op = .load, .ty = .f32, .a = slot, .imm = 4 });
+    const q = try f.append(b, .{ .op = .load, .ty = .f32, .a = slot, .imm = 12 });
+    const sum = try f.append(b, .{ .op = .fadd, .ty = .f32, .a = p, .b = q });
+    _ = try f.append(b, .{ .op = .store, .ty = .f32, .a = x, .c = sum });
+    const n = try f.newExtra(1);
+    f.extra[n] = 0;
+    _ = try f.append(b, .{ .op = .ret, .aux = n });
+    try opt.cfg.analyze(&f, &s);
+    try opt.mem2reg.run(&f, &s);
+    try onlyStores(&f, 1);
+}
+fn onlyStores(f: *const ir.Func, want: u32) !void {
+    var stores: u32 = 0;
+    var v = f.blocks[f.rpo[0]].first;
+    while (v != none) : (v = f.insts[v].next) {
+        const i = &f.insts[v];
+        if (i.op == .load or i.op == .store) try std.testing.expect(f.insts[i.a].op != .slot);
+        if (i.op == .store) stores += 1;
+    }
+    try std.testing.expectEqual(want, stores);
+}

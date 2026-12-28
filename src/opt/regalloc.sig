@@ -94,6 +94,84 @@ pub const Ra = struct {
         }
         return true;
     }
+    /// The best free register for `v0`, or for all that share with it.
+    fn pick(r: *const Ra, comptime T: type, conf: T.Config, reg: []const u8, used: u64, asked: *const [T.regs]bool, v0: V, next: ?[]const V) u8 {
+        const f = r.f;
+        const sse = f.insts[v0].ty.isSse();
+        var score: [T.regs]f32 = @splat(0);
+        var m = v0;
+        while (m != none) : (m = if (next) |x| x[m] else none) {
+            var t = r.tie[m];
+            while (t != none) : (t = r.ties[t].next) {
+                const g = if (r.ties[t].with == none) r.ties[t].reg else reg[r.ties[t].with];
+                if (g != no_reg) score[g] += r.ties[t].weight;
+            }
+        }
+        var best: u8 = no_reg;
+        var best_score: f32 = -1e30;
+        const from: u8 = if (sse) T.vec else 0;
+        for (from..from + T.vec) |g| {
+            if (!T.allowed(@intCast(g), f.insts[v0].ty)) continue;
+            var sc = score[g];
+            // A register the caller wants back costs a push and a pop.
+            const saved = if (sse) (conf.saved_sse >> @intCast(g - T.vec)) & 1 else (conf.saved_gp >> @intCast(g)) & 1;
+            if (saved != 0 and (used >> @intCast(g)) & 1 == 0) sc -= 1.5;
+            if (T.costly(g)) sc -= 0.001;
+            if (asked[g]) sc -= 0.0005;
+            if (sc <= best_score) continue;
+            m = v0;
+            while (m != none and r.free(@intCast(g), m)) m = if (next) |x| x[m] else none;
+            if (m == none) {
+                best = @intCast(g);
+                best_score = sc;
+            }
+        }
+        return best;
+    }
+    /// Joins the webs `a` and `b` unless two of their values live at the same time.
+    fn join(r: *Ra, web: []V, next: []V, room: []u64, a: V, b: V) void {
+        if (a == b) return;
+        var apart = true;
+        var m = a;
+        while (m != none) : (m = next[m]) {
+            var k = r.seg[m];
+            while (k != none) : (k = r.segs[k].next) {
+                var w = r.segs[k].start >> 6;
+                while (w <= r.segs[k].end >> 6) : (w += 1) room[w] |= mask(r.segs[k], w);
+            }
+        }
+        m = b;
+        check: while (m != none) : (m = next[m]) {
+            var k = r.seg[m];
+            while (k != none) : (k = r.segs[k].next) {
+                var w = r.segs[k].start >> 6;
+                while (w <= r.segs[k].end >> 6) : (w += 1) if (room[w] & mask(r.segs[k], w) != 0) {
+                    apart = false;
+                    break :check;
+                };
+            }
+        }
+        m = a;
+        while (m != none) : (m = next[m]) {
+            var k = r.seg[m];
+            while (k != none) : (k = r.segs[k].next) @memset(room[r.segs[k].start >> 6 .. (r.segs[k].end >> 6) + 1], 0);
+        }
+        if (!apart) return;
+        const wa = r.weight[a] * @as(f32, @floatFromInt(r.len[a] + 8));
+        const wb = r.weight[b] * @as(f32, @floatFromInt(r.len[b] + 8));
+        const total = r.len[a] + r.len[b];
+        m = b;
+        var last = b;
+        while (m != none) : (m = next[m]) {
+            web[m] = a;
+            last = m;
+        }
+        next[last] = next[a];
+        next[a] = b;
+        // Of the web, for the order; each value keeps its own ranges.
+        r.len[a] = total;
+        r.weight[a] = (wa + wb) / @as(f32, @floatFromInt(total + 8));
+    }
     fn take(r: *Ra, reg: u32, v: V) void {
         var k = r.seg[v];
         while (k != none) : (k = r.segs[k].next) r.hold(reg, r.segs[k]);
@@ -474,12 +552,42 @@ pub fn For(comptime T: type) type {
             conventions(T, &r);
             try T.constraints(&r, conf);
 
+            // A value of a loop and its next value share a register where they never live together.
+            const web = try s.take(V, f.n); // the first of those that share
+            const next = try s.fill(V, f.n, none);
+            for (web, 0..) |*w, i| w.* = @intCast(i);
+            const room = try s.fill(u64, n / 64 + 1, 0);
+            var deep: u32 = 0;
+            for (f.rpo[0..f.nr]) |b| deep = @max(deep, f.blocks[b].depth);
+            deep = @min(deep, 6);
+            while (true) : (deep -= 1) {
+                for (f.rpo[0..f.nr]) |b| {
+                    var v = f.blocks[b].first;
+                    while (v != none and f.insts[v].op == .phi) : (v = f.insts[v].next) {
+                        if (r.seg[v] == none or slot[v] != none or short[v]) continue;
+                        for (f.inputs(v), f.preds(b)) |x, q| {
+                            if (@min(f.blocks[q].depth, 6) != deep) continue;
+                            if (x == none or r.seg[x] == none or slot[x] != none or short[x] or !hasReg(f, x)) continue;
+                            if (f.insts[x].ty.isSse() != f.insts[v].ty.isSse() or f.insts[x].ty.size() != f.insts[v].ty.size()) continue;
+                            if (f.insts[x].op == .iconst or f.insts[x].op == .sym) continue;
+                            r.join(web, next, room, web[v], web[x]);
+                        }
+                    }
+                }
+                if (deep == 0) break;
+            }
+            // Registers that conventions fill: others leave them alone if they can.
+            var asked: [T.regs]bool = @splat(false);
+            for (r.ties[0..r.nties]) |t| if (t.with == none) {
+                asked[t.reg] = true;
+            };
+
             // The most valuable first.
             var nv: usize = 0;
             const order = try s.take(V, f.n);
             for (f.rpo[0..f.nr]) |b| {
                 var v = f.blocks[b].first;
-                while (v != none) : (v = f.insts[v].next) if (hasReg(f, v) and r.seg[v] != none and slot[v] == none) {
+                while (v != none) : (v = f.insts[v].next) if (hasReg(f, v) and r.seg[v] != none and slot[v] == none and web[v] == v) {
                     order[nv] = v;
                     nv += 1;
                 };
@@ -492,37 +600,32 @@ pub fn For(comptime T: type) type {
             var failed = false;
             const renamed = try s.fill(V, f.n, none);
             for (order[0..nv]) |v| {
-                const sse = f.insts[v].ty.isSse();
-                var score: [T.regs]f32 = @splat(0);
-                var t = r.tie[v];
-                while (t != none) : (t = r.ties[t].next) {
-                    const g = if (r.ties[t].with == none) r.ties[t].reg else reg[r.ties[t].with];
-                    if (g != no_reg) score[g] += r.ties[t].weight;
-                }
-                var best: u8 = no_reg;
-                var best_score: f32 = -1e30;
-                const from: u8 = if (sse) T.vec else 0;
-                for (from..from + T.vec) |g| {
-                    if (!T.allowed(@intCast(g), f.insts[v].ty)) continue;
-                    var sc = score[g];
-                    // A register the caller wants back costs a push and a pop.
-                    const saved = if (sse) (conf.saved_sse >> @intCast(g - T.vec)) & 1 else (conf.saved_gp >> @intCast(g)) & 1;
-                    if (saved != 0 and (used.* >> @intCast(g)) & 1 == 0) sc -= 1.5;
-                    if (T.costly(g)) sc -= 0.001;
-                    if (sc > best_score and r.free(@intCast(g), v)) {
-                        best = @intCast(g);
-                        best_score = sc;
+                if (next[v] != none) {
+                    const best = r.pick(T, conf, reg, used.*, &asked, v, next);
+                    if (best != no_reg) {
+                        used.* |= @as(u64, 1) << @intCast(best);
+                        var m = v;
+                        while (m != none) : (m = next[m]) {
+                            reg[m] = best;
+                            r.take(best, m);
+                        }
+                        continue;
                     }
                 }
-                if (best == no_reg) {
-                    if (short[v]) return error.Unsupported;
-                    failed = true;
-                    try spill(f, slot, short, renamed, v, uses[first[v]..first[v + 1]]);
-                    continue;
+                // Alone, or no register is free for all of them.
+                var m = v;
+                while (m != none) : (m = next[m]) {
+                    const best = r.pick(T, conf, reg, used.*, &asked, m, null);
+                    if (best == no_reg) {
+                        if (short[m]) return error.Unsupported;
+                        failed = true;
+                        try spill(f, slot, short, renamed, m, uses[first[m]..first[m + 1]]);
+                        continue;
+                    }
+                    reg[m] = best;
+                    used.* |= @as(u64, 1) << @intCast(best);
+                    r.take(best, m);
                 }
-                reg[v] = best;
-                used.* |= @as(u64, 1) << @intCast(best);
-                r.take(best, v);
             }
             return !failed;
         }

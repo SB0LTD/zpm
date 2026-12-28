@@ -16,7 +16,13 @@ const Var = struct { first: u32, ty: ir.Ty };
 
 /// Needs cfg.analyze. Values keep their places; replaced loads are resolved everywhere.
 pub fn run(f: *Func, s: *Scratch) Error!void {
-    if (f.ns == 0) return;
+    if (try round(f, s)) std.debug.assert(!try round(f, s));
+}
+
+/// Returns whether slots were only prepared: accesses to eight bytes that others know as
+/// two times four became two, and reads of a vector's lanes became reads of the vector.
+fn round(f: *Func, s: *Scratch) Error!bool {
+    if (f.ns == 0) return false;
     const mark = s.pos;
     defer s.pos = mark;
 
@@ -40,7 +46,7 @@ pub fn run(f: *Func, s: *Scratch) Error!void {
             }
         }
     }
-    if (count == 0) return;
+    if (count == 0) return false;
     const acc = try s.take(Access, count);
     var n: usize = 0;
     for (f.rpo[0..f.nr]) |b| {
@@ -63,6 +69,29 @@ pub fn run(f: *Func, s: *Scratch) Error!void {
         }
     }.less);
 
+    var split = false;
+    var g: usize = 0;
+    while (g < n) {
+        const j = group(list, g);
+        if (halved(f, list[g..j])) {
+            for (list[g..j]) |a| if (a.size == 8) try halve(f, a.v);
+            split = true;
+        } else if (lanes(f, list[g..j])) |ty| {
+            for (list[g..j]) |a| if (f.insts[a.v].ty != ty) {
+                const all = try f.before(a.v, .{ .op = .load, .ty = ty, .a = f.insts[a.v].a, .imm = f.insts[a.v].imm - (a.off - list[g].off) });
+                const x = &f.insts[a.v];
+                x.op = .extract;
+                x.from = ty;
+                x.a = all;
+                x.imm = (a.off - list[g].off) / a.size;
+                x.flags = .{};
+            };
+            split = true;
+        }
+        g = j;
+    }
+    if (split) return true;
+
     var p: Promote = .{
         .f = f,
         .repl = try s.fill(V, f.insts.len, none),
@@ -75,14 +104,10 @@ pub fn run(f: *Func, s: *Scratch) Error!void {
     };
     var i: usize = 0;
     while (i < n) {
-        // One group: everything that overlaps.
-        var j = i + 1;
-        var end = list[i].off + list[i].size;
-        var whole = true;
-        while (j < n and list[j].slot == list[i].slot and list[j].off < end) : (j += 1) {
-            if (list[j].off != list[i].off or list[j].size != list[i].size) whole = false;
-            end = @max(end, list[j].off + list[j].size);
-        }
+        const j = group(list, i);
+        const whole = for (list[i..j]) |a| {
+            if (a.off != list[i].off or a.size != list[i].size) break false;
+        } else true;
         if (whole) try p.one(list[i..j]);
         i = j;
     }
@@ -94,6 +119,131 @@ pub fn run(f: *Func, s: *Scratch) Error!void {
             while (f.operand(v, k)) |x| : (k += 1) x.* = p.find(x.*);
         }
     }
+    return false;
+}
+
+/// Where the accesses that overlap with the one at `i` end.
+fn group(list: []const Access, i: usize) usize {
+    var j = i + 1;
+    var end = list[i].off + list[i].size;
+    while (j < list.len and list[j].slot == list[i].slot and list[j].off < end) : (j += 1) end = @max(end, list[j].off + list[j].size);
+    return j;
+}
+
+/// Integers of eight bytes and parts of four, and nothing else.
+fn halved(f: *const Func, list: []const Access) bool {
+    var four = false;
+    var eight = false;
+    for (list) |a| {
+        if ((a.off -% list[0].off) & 3 != 0) return false;
+        if (a.size == 4) four = true else if (f.insts[a.v].ty == .i64) eight = true else return false;
+    }
+    return four and eight;
+}
+/// One vector type, and reads of single lanes of it.
+fn lanes(f: *const Func, list: []const Access) ?ir.Ty {
+    const ty = for (list) |a| {
+        if (f.insts[a.v].ty.isVec()) break f.insts[a.v].ty;
+    } else return null;
+    const e = ty.elem();
+    if (e.size() < 4) return null;
+    var some = false;
+    for (list) |a| {
+        const i = &f.insts[a.v];
+        const at = a.off - list[0].off;
+        if (i.ty == ty) {
+            if (at != 0) return null;
+            continue;
+        }
+        if (i.op != .load or i.ty != e or at % a.size != 0 or at + a.size > ty.size()) return null;
+        some = true;
+    }
+    return if (some) ty else null;
+}
+fn halve(f: *Func, v: V) Error!void {
+    const i = f.insts[v];
+    if (i.op == .store) {
+        for (0..2) |k| {
+            var x = i.c;
+            if (k == 1) x = try f.before(v, .{ .op = .shr, .ty = .i64, .a = x, .imm = 32 });
+            x = try f.before(v, .{ .op = .trunc, .ty = .i32, .from = .i64, .a = x });
+            _ = try f.before(v, .{ .op = .store, .ty = .i32, .a = i.a, .c = x, .imm = i.imm + 4 * @as(i64, @intCast(k)) });
+        }
+        f.remove(v);
+        return;
+    }
+    var x: [2]V = undefined;
+    for (&x, 0..) |*y, k| {
+        y.* = try f.before(v, .{ .op = .load, .ty = .i32, .a = i.a, .imm = i.imm + 4 * @as(i64, @intCast(k)) });
+        y.* = try f.before(v, .{ .op = .zext, .ty = .i64, .from = .i32, .a = y.* });
+    }
+    const hi = try f.before(v, .{ .op = .shl, .ty = .i64, .a = x[1], .imm = 32 });
+    const j = &f.insts[v];
+    j.op = .@"or";
+    j.a = x[0];
+    j.b = hi;
+    j.imm = 0;
+    j.flags = .{};
+}
+
+/// Loads of eight bytes of which only the halves are used become loads of the halves.
+/// Returns whether there were any.
+pub fn halves(f: *Func, s: *Scratch) Error!bool {
+    const mark = s.pos;
+    defer s.pos = mark;
+    const before = f.insts.len;
+    // 1: used as a whole
+    const whole = try s.fill(bool, before, false);
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) {
+            const i = &f.insts[v];
+            if (i.op == .trunc and i.ty == .i32) continue;
+            var k: u32 = 0;
+            while (f.operand(v, k)) |x| : (k += 1) if (x.* != none) {
+                if (!(i.op == .shr and i.b == none and i.imm == 32 and i.ty == .i64)) whole[x.*] = true;
+            };
+        }
+    }
+    // A shift that is used whole uses the load.
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) {
+            const i = &f.insts[v];
+            if (i.op == .shr and whole[v]) whole[i.a] = true;
+        }
+    }
+    const part = try s.fill([2]V, before, .{ none, none });
+    var any = false;
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) {
+            if (v >= before) continue;
+            const i = f.insts[v];
+            if (i.op != .trunc or i.ty != .i32) continue;
+            const x = &f.insts[i.a];
+            const hi = x.op == .shr and x.b == none and x.imm == 32 and x.ty == .i64;
+            const l = if (hi) x.a else i.a;
+            const d = f.insts[l];
+            if (d.op != .load or d.ty != .i64 or d.from != .void or d.flags.@"volatile" or d.flags.ordered or whole[l]) continue;
+            if (d.imm > std.math.maxInt(i32) - 8) continue;
+            const y = &part[l][@intFromBool(hi)];
+            if (y.* == none) {
+                var n = d;
+                n.ty = .i32;
+                if (hi) n.imm += 4;
+                n.prev = none;
+                n.next = none;
+                y.* = try f.before(l, n);
+            }
+            const t = &f.insts[v];
+            t.op = .copy;
+            t.a = y.*;
+            t.from = .void;
+            any = true;
+        }
+    }
+    return any;
 }
 
 const Promote = struct {
