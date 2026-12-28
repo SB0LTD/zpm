@@ -956,3 +956,55 @@ test "random functions do the same after every stage" {
     };
     try std.testing.expect(st.ran > 200);
 }
+
+/// A caller that only passes its arguments on does what its callee does, once that is inlined.
+fn checkInline(mem: []align(16) u8, seed: u64) !bool {
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const r = prng.random();
+    var s: ir.Scratch = .{ .mem = mem };
+    const sizes: ir.Caps = .{ .insts = 60000, .blocks = 2000, .extra = 60000, .slots = 4000 };
+    var g: ir.Func = try .init(&s, sizes);
+    var gen: Gen = .{ .f = &g, .r = r, .big = seed % 3 == 0 };
+    try gen.run();
+    const inner = opt.inliner.body(&g);
+    var symbols: [64]u32 = undefined;
+    for (&symbols, 0..) |*x, i| x.* = @intCast(i);
+
+    var f: ir.Func = try .init(&s, sizes);
+    const b = try f.newBlock();
+    var ps: [params.len]V = undefined;
+    for (params, &ps) |p, *v| v.* = try f.append(b, .{ .op = .param, .ty = p.ty, .aux = p.loc });
+    const at = try f.newExtra(ir.Call.words + 2 * params.len);
+    const v = try f.append(b, .{ .op = .call, .ty = .i64, .aux = 6, .info = at });
+    f.call(v).* = .{ .gp_clobber = 0x07c7, .sse_clobber = 0xffff, .ret = .{ ir.Loc.gp(0), none }, .stack_size = 0, .noreturn_ = 0, .nargs = params.len };
+    for (params, ps, 0..) |p, x, k| {
+        f.args(v)[2 * k] = x;
+        f.args(v)[2 * k + 1] = p.loc;
+    }
+    const n = try f.newExtra(3);
+    f.extra[n..][0..3].* = .{ 1, v, ir.Loc.gp(0) };
+    _ = try f.append(b, .{ .op = .ret, .aux = n });
+    try std.testing.expect(opt.inliner.possible(&f, v, inner));
+    try opt.inliner.expand(&f, v, inner, &symbols);
+
+    const in: Inputs = .{ @bitCast(base), r.int(u32), r.int(u64), r.int(u8), @as(u32, @bitCast(@as(f32, 2.5))), @bitCast(@as(f64, -7)), r.int(u64), r.int(u32) };
+    try opt.cfg.analyze(&g, &s);
+    const want = interpret(&g, &s, in, 400_000) catch |e| switch (e) {
+        error.TooLong, error.Trap => return false,
+        else => return e,
+    };
+    try opt.cfg.analyze(&f, &s);
+    try std.testing.expectEqual(want, try interpret(&f, &s, in, 2_000_000));
+    try opt.optimize(&f, &s, .{});
+    try std.testing.expectEqual(want, try interpret(&f, &s, in, 2_000_000));
+    return true;
+}
+
+test "an inlined function does what the call did" {
+    var ran: u32 = 0;
+    for (0..200) |seed| ran += @intFromBool(checkInline(&test_mem, seed) catch |e| {
+        std.debug.print("seed {d}: {s}\n", .{ seed, @errorName(e) });
+        return e;
+    });
+    try std.testing.expect(ran > 150);
+}
