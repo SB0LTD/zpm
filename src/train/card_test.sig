@@ -669,6 +669,9 @@ pub const Bench = struct {
         wide.width = 64;
         wide.inner = 160;
         wide.qk_norm = true;
+        var beside_wide = model_test.base;
+        beside_wide.head = 128;
+        beside_wide.groups = 1;
         const mixed: model.Shape = .{ .vocab = 40, .width = 32, .layers = 3, .heads = 4, .groups = 2, .head = 16, .inner = 64, .eps = 1e-3, .qk_norm = true, .gated = true, .delta = .{ .keys = 2, .key = 8, .values = 4, .value = 16, .kernel = 4 } };
         // What a state gives can be close to nothing. Its norm then makes the
         // pull up to 1 / sqrt(eps) times larger, and with it what 16 bits
@@ -708,6 +711,8 @@ pub const Bench = struct {
             .{ "vectors read in the pass, adapters, dropout, 4 bits", .{ .shape = qwen_tied, .full = false, .adapter = true, .small = true, .vectors = true, .read = true, .learn = .{ .scale = 1, .dropout = 0.2, .key = 5 } } },
             .{ "vectors, adapters, dropout, 4 bits, inputs in RAM", .{ .shape = qwen, .full = false, .adapter = true, .small = true, .vectors = true, .inputs_away = true, .learn = .{ .scale = 1, .dropout = 0.2, .key = 5 } } },
             .{ "rows that are given instead of words, adapters", .{ .shape = model_test.base, .full = false, .adapter = true, .given = true, .kept = 2 } },
+            .{ "texts side by side, adapters, dropout", .{ .shape = model_test.base, .full = false, .adapter = true, .beside = true, .learn = .{ .scale = 0.2, .dropout = 0.2, .key = 7 } } },
+            .{ "texts side by side, read in the pass, wide heads", .{ .shape = beside_wide, .full = false, .adapter = true, .beside = true, .vectors = true, .read = true } },
             .{ "adapters beside trained weights", .{ .shape = model_test.base, .adapter = true } },
             .{ "following another model", .{ .shape = qwen, .follow = 0.4, .learn = .{ .scale = 0.2, .smoothing = 0.1 } } },
             .{ "practising 4 bits, all weights", .{ .shape = model_test.base, .practise = .q4_0 } },
@@ -1068,7 +1073,7 @@ pub const Bench = struct {
         defer Own.made.memory.close();
         try Own.made.make(c);
         const m = &Own.made.m;
-        const line = if (c.most == long.n) &long.line else if (c.given) &model_test.given_line else if (c.eyes != null) &model_test.seen_line else &model_test.line;
+        const line = if (c.most == long.n) &long.line else if (c.beside) &model_test.beside_line else if (c.given) &model_test.given_line else if (c.eyes != null) &model_test.seen_line else &model_test.line;
         if (c.follow > 0) c.learn.follow = .{ .share = c.follow, .vectors = try Own.made.others(line.tokens.len) };
         // Where a rounded number lies between two levels 16 bits may choose
         // the other. So that this comes from the adapters alone, the frozen

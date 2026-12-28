@@ -153,7 +153,7 @@
     {
      "id": "loras",
      "name": "LoRA files",
-     "help": "Voices taught to this model: a name from its folder \"loras\" and a strength, such as anna 0.8. The model is loaded again after a change.",
+     "help": "Voices taught to this model on the Train page: the folder of the result, or a name from the model's folder \"loras\", and a strength, such as anna 0.8. The model is loaded again after a change.",
      "kind": "text"
     },
     {
@@ -590,6 +590,36 @@
      "usual": 0.8
     },
     {
+     "id": "top_p",
+     "name": "Likeliest part",
+     "help": "Only the likeliest sounds that have this part of the chance together are chosen from. 1: all of them.",
+     "kind": "number",
+     "min": 0.05,
+     "max": 1,
+     "step": 0.05,
+     "usual": 1
+    },
+    {
+     "id": "min_p",
+     "name": "Least likeliness",
+     "help": "Sounds that are less likely than this part of the likeliest one are never chosen.",
+     "kind": "number",
+     "min": 0,
+     "max": 0.5,
+     "step": 0.01,
+     "usual": 0.05
+    },
+    {
+     "id": "repetition",
+     "name": "Penalty for repetition",
+     "help": "What was said before is less likely by this factor. High ends stuttering, too high swallows sounds.",
+     "kind": "number",
+     "min": 1,
+     "max": 3,
+     "step": 0.05,
+     "usual": 1.2
+    },
+    {
      "id": "pitch",
      "name": "Pitch in half tones",
      "help": "Moves the finished sound: 12 is an octave higher. Far moves sound made.",
@@ -717,6 +747,36 @@
      "max": 1.5,
      "step": 0.05,
      "usual": 0.8
+    },
+    {
+     "id": "top_p",
+     "name": "Likeliest part",
+     "help": "Only the likeliest sounds that have this part of the chance together are chosen from. 1: all of them.",
+     "kind": "number",
+     "min": 0.05,
+     "max": 1,
+     "step": 0.05,
+     "usual": 1
+    },
+    {
+     "id": "min_p",
+     "name": "Least likeliness",
+     "help": "Sounds that are less likely than this part of the likeliest one are never chosen.",
+     "kind": "number",
+     "min": 0,
+     "max": 0.5,
+     "step": 0.01,
+     "usual": 0.05
+    },
+    {
+     "id": "repetition",
+     "name": "Penalty for repetition",
+     "help": "What was said before is less likely by this factor. High ends stuttering, too high swallows sounds.",
+     "kind": "number",
+     "min": 1,
+     "max": 3,
+     "step": 0.05,
+     "usual": 1.2
     },
     {
      "id": "pitch",
@@ -1164,6 +1224,78 @@
      "kind": "number",
      "min": 0,
      "max": 109,
+     "step": 1,
+     "usual": 0
+    }
+   ]
+  },
+  {
+   "id": "habibi",
+   "name": "Habibi, Arabic dialects",
+   "license": "CC BY-NC-SA 4.0, not for commercial use",
+   "note": "Speaks standard Arabic and eleven dialects with a copied voice, from half to twice the speed at the same pitch.",
+   "tip": "Choose a saved voice of five to twelve seconds with its words. It sounds best if the voice speaks the same dialect.",
+   "path": "C:\\Just-Things\\Projects\\Models\\habibi",
+   "memory_mb": 3000,
+   "tasks": [
+    "speech"
+   ],
+   "languages": [
+    "ar"
+   ],
+   "clone": true,
+   "voice_text": true,
+   "min_speed": 0.5,
+   "max_speed": 2,
+   "options": [
+    {
+     "id": "dialect",
+     "name": "Dialect",
+     "help": "Up to Emirati each dialect has a model of its own, the others share one that knows them all. The studio offers to fetch what is not here, and loads anew after a change.",
+     "kind": "choice",
+     "choices": [
+      "Standard Arabic",
+      "Egyptian",
+      "Algerian",
+      "Iraqi",
+      "Moroccan",
+      "Saudi",
+      "Emirati",
+      "Omani",
+      "Tunisian",
+      "Levantine",
+      "Sudanese",
+      "Libyan",
+      "As the voice speaks"
+     ]
+    },
+    {
+     "id": "steps",
+     "name": "Steps",
+     "help": "More steps take longer and are sometimes cleaner.",
+     "kind": "number",
+     "min": 5,
+     "max": 64,
+     "step": 1,
+     "usual": 32
+    },
+    {
+     "id": "guidance",
+     "name": "Closeness to the voice",
+     "help": "High keeps closer to the voice and the words, 0 is twice as fast and less sure.",
+     "kind": "number",
+     "min": 0,
+     "max": 4,
+     "step": 0.1,
+     "usual": 2
+    },
+    {
+     "id": "pitch",
+     "name": "Pitch in half tones",
+     "help": "Moves the result: 12 is an octave higher. Far moves sound made.",
+     "kind": "number",
+     "min": -12,
+     "max": 12,
      "step": 1,
      "usual": 0
     }

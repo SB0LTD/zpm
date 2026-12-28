@@ -24,6 +24,7 @@ const random = @import("random.sig");
 const run_parts = @import("run_parts.sig");
 const speech_model = @import("speech_model.sig");
 const speech_prepare = @import("speech_prepare.sig");
+const speech_sample = @import("speech_sample.sig");
 const Order = @import("picture_rows.sig").Order;
 const Events = @import("events.sig").Events;
 const Saver = @import("saver.sig").Saver;
@@ -37,7 +38,7 @@ const clip = run_parts.clip;
 pub const form = "speech";
 /// What `--hello` says about speech.
 pub const abilities =
-    \\{"form":"speech","models":["chatterbox","chatterbox-multilingual"],"adapters":true,"parameters":{"method":["lora"],"limit":true,"max_steps":true,"epochs":true,"learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"patience":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"lora_plus":true,"lora_modules":["attention","feed_forward"],"log_every":true,"event_files":true,"language":true,"held_out":true}}
+    \\{"form":"speech","models":["chatterbox","chatterbox-multilingual","voxcpm2"],"adapters":true,"parameters":{"method":["lora"],"limit":true,"max_steps":true,"epochs":true,"learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"patience":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"lora_plus":true,"lora_modules":["attention","feed_forward"],"log_every":true,"event_files":true,"language":true,"held_out":true,"sample_text":true}}
 ;
 
 /// Does the run in this folder ask for speech?
@@ -72,8 +73,11 @@ pub const Files = struct {
 /// Graphics memory that stays free when layers are kept that could also be
 /// done again: other programs may want some.
 const card_spare = 768 << 20;
+/// More, when samples are spoken on the way: the network that makes sound out
+/// of numbers comes beside the one that learns.
+const sample_spare = 768 << 20;
 
-const Settings = struct {
+pub const Settings = struct {
     files: Files = .{},
     /// It reads 23 languages.
     many: bool = false,
@@ -113,7 +117,108 @@ const Settings = struct {
     where: speech_model.Where = .{},
     log_every: u64 = 1,
     event_files: bool = false,
+    /// Spoken before the first step and with every checkpoint; "": nothing.
+    sample_text: []const u8 = "",
 };
+
+/// Reading the settings that every run on speech has; the one for VoxCPM2 is
+/// speech_flow_run.sig. R has `s`, `memory` and what run_parts names.
+pub fn Reading(comptime R: type) type {
+    return struct {
+        const Common = run_parts.Parts(R);
+
+        pub fn keep(r: *R, v: Json, comptime what: []const u8) Error![]const u8 {
+            const room = try r.memory.take(u8, v.raw.len + 1);
+            const text = v.text(room) catch return Common.refuse(r, what ++ " cannot be read");
+            // Without escapes it lies in the file, which may be closed before.
+            if (text.ptr != room.ptr) @memcpy(room[0..text.len], text);
+            return room[0..text.len];
+        }
+        /// A file of the model: what the studio says, what an adapter was made
+        /// with, or the first name that is there.
+        pub fn find(r: *R, given: Json, before: Json, folder: []const u8, names: []const []const u8, comptime what: []const u8) Error![]const u8 {
+            if (given.there()) return keep(r, given, "The name of a file of the model");
+            if (before.there()) {
+                const at = try keep(r, before, "The name of a file of the model");
+                if (files.exists(at)) return at;
+            }
+            for (names) |name| {
+                var b: [4096]u8 = undefined;
+                const at = try files.join(&b, folder, name);
+                if (!files.exists(at)) continue;
+                const out = try r.memory.take(u8, at.len);
+                @memcpy(out, at);
+                return out;
+            }
+            return Common.refuse(r, what);
+        }
+        /// "training", "logging" and "lora".
+        pub fn training(r: *R, all: Json) Error!void {
+            const s = &r.s;
+            const t = all.get("training");
+            if (t.get("method").there() and !t.get("method").is("lora") and !t.get("method").is("qlora")) return Common.refuse(r, "A speech model learns with an adapter: choose LoRA");
+            if (t.get("limit").is("epochs")) s.epochs = t.get("epochs").float() orelse 10;
+            if (s.epochs) |e| if (!(e > 0 and e <= 1e6)) return Common.refuse(r, "The number of passes must be above 0");
+            s.steps = Common.whole(t, "max_steps", 0);
+            const named = if (t.get("optimizer").there()) t.get("optimizer").word() else "adamw_8bit";
+            const paged = std.mem.endsWith(u8, named, "_paged");
+            const plain = named[0 .. named.len - if (paged) "_paged".len else 0];
+            s.kind = if (std.mem.eql(u8, plain, "adamw")) .full else if (std.mem.eql(u8, plain, "adamw_8bit")) .eight else if (std.mem.eql(u8, plain, "lion_8bit")) .lion else return Common.refuse(r, "This optimizer cannot be used for speech yet");
+            // Lion's steps are longer: each number moves by the whole rate.
+            s.rate = Common.number(t, "learning_rate", if (s.kind == .lion) 2e-5 else 1e-4);
+            s.states_away = if (t.get("offload_optimizer").yes(false)) .yes else if (paged) .short else .no;
+            if (t.get("schedule").there()) s.schedule = std.meta.stringToEnum(optimizer.Schedule, t.get("schedule").word()) orelse return Common.refuse(r, "This schedule cannot be used yet");
+            s.lines = @max(1, Common.whole(t, "batch_size", 1)) * @max(1, Common.whole(t, "accumulation", 1));
+            if (s.lines > 4096) return Common.refuse(r, "A step can take 4096 recordings at most");
+            s.warmup = Common.whole(t, "warmup_steps", 0);
+            s.decay = Common.number(t, "weight_decay", 0.001);
+            s.beta1 = Common.number(t, "beta1", 0.9);
+            s.beta2 = Common.number(t, "beta2", if (s.kind == .lion) 0.99 else 0.999);
+            s.max_gradient = Common.number(t, "max_gradient", 1);
+            s.seed = Common.whole(t, "seed", 42);
+            if (t.get("devices").there() and !t.get("devices").is("auto") and !t.get("devices").is("one")) return Common.refuse(r, "A run for a voice uses one graphics card. Choose one card, or leave the choice to the engine");
+            r.which = run_parts.firstCard(t) orelse return Common.refuse(r, "One of the chosen graphics cards has a name that is not known");
+            s.save_every = Common.whole(t, "save_every", 0);
+            s.aside = t.get("save_aside").yes(false);
+            s.keep = @intCast(Common.whole(t, "keep_checkpoints", 2));
+            s.evaluate_every = Common.number(t, "evaluate_every", 0);
+            s.patience = Common.whole(t, "patience", 0);
+            s.budget = @intFromFloat(std.math.clamp(Common.number(t, "memory_budget", 0), 0, 1024) * (1 << 30));
+            if (t.get("offload").there()) s.offload = std.meta.stringToEnum(@TypeOf(s.offload), t.get("offload").word()) orelse return Common.refuse(r, "This way to keep layers in RAM is not known");
+            s.offload_layers = Common.whole(t, "offload_layers", 8);
+            s.prefetch = @min(8, Common.whole(t, "prefetch", 2));
+            s.log_every = @max(1, Common.whole(all.get("logging"), "log_every", 1));
+            s.event_files = all.get("logging").get("event_files").yes(false);
+
+            const l = all.get("lora");
+            s.rank = @intCast(Common.whole(l, "lora_rank", 16));
+            if (s.rank < 1 or s.rank > 256) return Common.refuse(r, "The rank must be 1 to 256");
+            s.alpha = Common.number(l, "lora_alpha", @floatFromInt(s.rank));
+            if (!(s.alpha > 0)) return Common.refuse(r, "Alpha must be above 0");
+            s.dropout = Common.number(l, "lora_dropout", 0);
+            if (!(s.dropout >= 0 and s.dropout < 1)) return Common.refuse(r, "Dropout must be at least 0 and below 1");
+            s.plus = Common.number(l, "lora_plus", 0);
+            if (l.get("lora_kind").there() and !l.get("lora_kind").is("lora")) return Common.refuse(r, "Speech models learn with the plain kind of adapter, LoRA");
+            var modules = l.get("lora_modules").items();
+            while (modules.next()) |x| {
+                if (x.is("feed_forward")) s.where.feed_forward = true else if (!x.is("attention")) return Common.refuse(r, "The layers of a speech model are named attention and feed_forward");
+            }
+        }
+        /// "speech": the recordings, and what is spoken on the way.
+        pub fn recordings(r: *R, all: Json) Error!void {
+            const s = &r.s;
+            var b: [4096]u8 = undefined;
+            s.folder = if (all.get("speech").get("folder").there()) try keep(r, all.get("speech").get("folder"), "The folder of the recordings") else r.folder;
+            const kept = try Common.path(r, &b, "prepared");
+            const room = try r.memory.take(u8, kept.len);
+            @memcpy(room, kept);
+            s.how = .{ .folder = room, .held = @intCast(Common.whole(all.get("speech"), "held_out", 0)), .seed = s.seed };
+            if (all.get("speech").get("language").there()) s.how.language = try keep(r, all.get("speech").get("language"), "The language");
+            if (s.how.held > 1000) return Common.refuse(r, "At most 1000 recordings can be held out");
+            if (all.get("speech").get("sample_text").there()) s.sample_text = std.mem.trim(u8, try keep(r, all.get("speech").get("sample_text"), "The text that is spoken on the way"), " \r\n\t");
+        }
+    };
+}
 
 pub fn Run(comptime Coder: type) type {
     return struct {
@@ -142,6 +247,11 @@ pub fn Run(comptime Coder: type) type {
         bench: speech_model.Bench = .{},
         voice: []f32 = &.{},
         numbers: []u16 = &.{},
+        sample_letters: []const u16 = &.{},
+        sample_file: []u8 = &.{},
+        desk: speech_sample.Desk = undefined,
+        /// The step after which the last sample was spoken.
+        sampled: ?u64 = null,
         states: []optimizer.State = &.{},
         best: [][]f32 = &.{},
         pieces: [][]u8 = &.{},
@@ -177,6 +287,13 @@ pub fn Run(comptime Coder: type) type {
         const save = Common.save;
         const settle = Common.settle;
         const finish = Common.finish;
+        const Own = Reading(Self);
+        const keep = Own.keep;
+        const find = Own.find;
+        const training = Own.training;
+        const recordings = Own.recordings;
+        const keepSample = speech_sample.Parts(Self).keepSample;
+        const silent = speech_sample.Parts(Self).silent;
         pub fn paramList(r: *const Self) []model.Param(f32) {
             return r.m.params;
         }
@@ -235,31 +352,6 @@ pub fn Run(comptime Coder: type) type {
 
         // ── Getting ready ───────────────────────────────────────────────────
 
-        fn keep(r: *Self, v: Json, comptime what: []const u8) Error![]const u8 {
-            const room = try r.memory.take(u8, v.raw.len + 1);
-            const text = v.text(room) catch return r.refuse(what ++ " cannot be read");
-            // Without escapes it lies in the file, which may be closed before.
-            if (text.ptr != room.ptr) @memcpy(room[0..text.len], text);
-            return room[0..text.len];
-        }
-        /// A file of the model: what the studio says, what an adapter was made
-        /// with, or the first name that is there.
-        fn find(r: *Self, given: Json, before: Json, folder: []const u8, names: []const []const u8, comptime what: []const u8) Error![]const u8 {
-            if (given.there()) return r.keep(given, "The name of a file of the model");
-            if (before.there()) {
-                const at = try r.keep(before, "The name of a file of the model");
-                if (files.exists(at)) return at;
-            }
-            for (names) |name| {
-                var b: [4096]u8 = undefined;
-                const at = try files.join(&b, folder, name);
-                if (!files.exists(at)) continue;
-                const out = try r.memory.take(u8, at.len);
-                @memcpy(out, at);
-                return out;
-            }
-            return r.refuse(what);
-        }
         fn settings(r: *Self) Error!void {
             var b: [4096]u8 = undefined;
             r.config = try files.Map.open(try r.path(&b, "config.json"));
@@ -302,62 +394,8 @@ pub fn Run(comptime Coder: type) type {
             f.letters = if (s.many) try r.find(.{}, .{}, home, &.{"grapheme_mtl_merged_expanded_v1.json"}, "The file grapheme_mtl_merged_expanded_v1.json is missing beside the model") else try r.find(.{}, .{}, home, &.{"tokenizer.json"}, "The file tokenizer.json is missing beside the model");
             if (s.many) f.chinese = try r.find(.{}, .{}, home, &.{"Cangjie5_TC.json"}, "The file Cangjie5_TC.json is missing beside the model");
 
-            const t = all.get("training");
-            if (t.get("method").there() and !t.get("method").is("lora") and !t.get("method").is("qlora")) return r.refuse("A speech model learns with an adapter: choose LoRA");
-            if (t.get("limit").is("epochs")) s.epochs = t.get("epochs").float() orelse 10;
-            if (s.epochs) |e| if (!(e > 0 and e <= 1e6)) return r.refuse("The number of passes must be above 0");
-            s.steps = whole(t, "max_steps", 0);
-            const named = if (t.get("optimizer").there()) t.get("optimizer").word() else "adamw_8bit";
-            const paged = std.mem.endsWith(u8, named, "_paged");
-            const plain = named[0 .. named.len - if (paged) "_paged".len else 0];
-            s.kind = if (std.mem.eql(u8, plain, "adamw")) .full else if (std.mem.eql(u8, plain, "adamw_8bit")) .eight else if (std.mem.eql(u8, plain, "lion_8bit")) .lion else return r.refuse("This optimizer cannot be used for speech yet");
-            // Lion's steps are longer: each number moves by the whole rate.
-            s.rate = number(t, "learning_rate", if (s.kind == .lion) 2e-5 else 1e-4);
-            s.states_away = if (t.get("offload_optimizer").yes(false)) .yes else if (paged) .short else .no;
-            if (t.get("schedule").there()) s.schedule = std.meta.stringToEnum(optimizer.Schedule, t.get("schedule").word()) orelse return r.refuse("This schedule cannot be used yet");
-            s.lines = @max(1, whole(t, "batch_size", 1)) * @max(1, whole(t, "accumulation", 1));
-            if (s.lines > 4096) return r.refuse("A step can take 4096 recordings at most");
-            s.warmup = whole(t, "warmup_steps", 0);
-            s.decay = number(t, "weight_decay", 0.001);
-            s.beta1 = number(t, "beta1", 0.9);
-            s.beta2 = number(t, "beta2", if (s.kind == .lion) 0.99 else 0.999);
-            s.max_gradient = number(t, "max_gradient", 1);
-            s.seed = whole(t, "seed", 42);
-            if (t.get("devices").there() and !t.get("devices").is("auto") and !t.get("devices").is("one")) return r.refuse("A run for a voice uses one graphics card. Choose one card, or leave the choice to the engine");
-            r.which = run_parts.firstCard(t) orelse return r.refuse("One of the chosen graphics cards has a name that is not known");
-            s.save_every = whole(t, "save_every", 0);
-            s.aside = t.get("save_aside").yes(false);
-            s.keep = @intCast(whole(t, "keep_checkpoints", 2));
-            s.evaluate_every = number(t, "evaluate_every", 0);
-            s.patience = whole(t, "patience", 0);
-            s.budget = @intFromFloat(std.math.clamp(number(t, "memory_budget", 0), 0, 1024) * (1 << 30));
-            if (t.get("offload").there()) s.offload = std.meta.stringToEnum(@TypeOf(s.offload), t.get("offload").word()) orelse return r.refuse("This way to keep layers in RAM is not known");
-            s.offload_layers = whole(t, "offload_layers", 8);
-            s.prefetch = @min(8, whole(t, "prefetch", 2));
-            s.log_every = @max(1, whole(all.get("logging"), "log_every", 1));
-            s.event_files = all.get("logging").get("event_files").yes(false);
-
-            const l = all.get("lora");
-            s.rank = @intCast(whole(l, "lora_rank", 16));
-            if (s.rank < 1 or s.rank > 256) return r.refuse("The rank must be 1 to 256");
-            s.alpha = number(l, "lora_alpha", @floatFromInt(s.rank));
-            if (!(s.alpha > 0)) return r.refuse("Alpha must be above 0");
-            s.dropout = number(l, "lora_dropout", 0);
-            if (!(s.dropout >= 0 and s.dropout < 1)) return r.refuse("Dropout must be at least 0 and below 1");
-            s.plus = number(l, "lora_plus", 0);
-            if (l.get("lora_kind").there() and !l.get("lora_kind").is("lora")) return r.refuse("Speech models learn with the plain kind of adapter, LoRA");
-            var modules = l.get("lora_modules").items();
-            while (modules.next()) |x| {
-                if (x.is("feed_forward")) s.where.feed_forward = true else if (!x.is("attention")) return r.refuse("The layers of a speech model are named attention and feed_forward");
-            }
-
-            s.folder = if (p.get("folder").there()) try r.keep(p.get("folder"), "The folder of the recordings") else r.folder;
-            const kept = try r.path(&b, "prepared");
-            const room = try r.memory.take(u8, kept.len);
-            @memcpy(room, kept);
-            s.how = .{ .folder = room, .held = @intCast(whole(p, "held_out", 0)), .seed = s.seed };
-            if (p.get("language").there()) s.how.language = try r.keep(p.get("language"), "The language");
-            if (s.how.held > 1000) return r.refuse("At most 1000 recordings can be held out");
+            try r.training(all);
+            try r.recordings(all);
         }
         /// Rows, recordings and texts. False: the run was stopped.
         fn data(r: *Self) Error!bool {
@@ -374,6 +412,11 @@ pub fn Run(comptime Coder: type) type {
                     if (e == error.Stopped) return false;
                     return r.trouble(e);
                 };
+                if (s.sample_text.len > 0) {
+                    const said: []const u16 = r.coder.letters(s.sample_text, s.how.language, try r.memory.take(u16, speech_model.most_letters)) catch |e| return r.unspoken(e);
+                    if (said.len > speech_sample.most_text) return r.unspoken(error.LongText);
+                    r.sample_letters = said;
+                }
             }
             const f = &p.found;
             r.log("info", "{d} recordings to learn from, {d} held out: {d} minutes of {d} speakers; {d} of them had to be listened to", .{ p.learned, p.list.len - p.learned, (f.numbers + 30 * speech_model.per_second) / (60 * speech_model.per_second), r.rows.speakers, f.made });
@@ -386,6 +429,11 @@ pub fn Run(comptime Coder: type) type {
             const digest = hash.final();
             r.head.fingerprint = std.mem.readInt(u64, digest[0..8], .little);
             return true;
+        }
+        fn unspoken(r: *Self, e: anyerror) Error {
+            const reason = speech_prepare.why(e) orelse return r.trouble(e);
+            r.why = std.fmt.bufPrint(&r.said, "The text to speak on the way cannot be used: {s}", .{if (e == error.LongText) "it is too long" else reason}) catch unreachable;
+            return error.Refused;
         }
         fn preparing(raw: *anyopaque, done: usize, total: usize) bool {
             const r: *Self = @ptrCast(@alignCast(raw));
@@ -451,9 +499,13 @@ pub fn Run(comptime Coder: type) type {
             r.voice = try r.memory.take(f32, speech_model.voice_rows * r.tables.width);
             r.numbers = try r.memory.take(u16, speech_model.most_numbers);
             m.stop = .{ .context = r, .ask = enough };
-            const why = r.toCard(p.most) catch |e| return if (e == error.Stopped) r.bye() else if (e == error.Refused) error.Refused else r.blame(@errorCast(e));
+            const speaks = r.sample_letters.len;
+            const longest = @max(p.most, if (speaks > 0) speech_sample.tokensFor(speaks) else 0);
+            if (speaks > 0) r.desk = try .init(&r.memory, &r.tables, speaks);
+            const why = r.toCard(longest) catch |e| return if (e == error.Stopped) r.bye() else if (e == error.Refused) error.Refused else r.blame(@errorCast(e));
             if (!r.on_card) {
-                try m.prepare(&r.memory, p.most, .on, true, s.dropout > 0);
+                try m.prepare(&r.memory, longest, .on, true, s.dropout > 0);
+                if (speaks > 0) try m.remember(&r.memory, 2 * speech_sample.placesFor(speaks));
                 if (m.shape.width >= 1024) r.log("warning", "The processor does the work ({s}): a step takes half a minute or more", .{why});
             }
             r.states = try r.memory.take(optimizer.State, params.len);
@@ -501,6 +553,8 @@ pub fn Run(comptime Coder: type) type {
                 if (!files.exists(at) and !files.makeFolder(at)) return error.FolderProblem;
                 try r.events.open(at, r.head.step);
             }
+            // How it speaks before it has learned anything.
+            if (r.head.step == 0) try r.sample();
             r.phase("training", "");
 
             var watch: Watch = .{};
@@ -584,11 +638,35 @@ pub fn Run(comptime Coder: type) type {
                 if (s.save_every > 0 and step % s.save_every == 0) {
                     try r.save(s.aside);
                     saved = step;
+                    try r.sample();
                     r.phase("training", "");
                 }
             }
             if (r.wish == .stop) return r.bye();
+            // The last checkpoint is written by `finish`.
+            if (r.wish == .go_on) try r.sample();
             return r.finish(saved);
+        }
+        /// Speaks the person's text with the voice of the first recording.
+        fn sample(r: *Self) Error!void {
+            if (r.sample_letters.len == 0 or r.sampled == r.head.step) return;
+            r.sampled = r.head.step;
+            const p = &r.prepared;
+            const began = r.studio.now(r.studio.context);
+            r.phase("evaluating", "Speaking a sample");
+            try p.rowsOf(0, r.voice);
+            // The second file for 23 languages stutters more, as its makers found.
+            const ask: speech_sample.Ask = .{ .voice = r.voice, .letters = r.sample_letters, .seed = r.s.seed, .again = if (std.mem.indexOf(u8, std.fs.path.basename(r.s.files.teller), "v2") != null) 2 else 1.2 };
+            const got = (if (r.on_card) r.desk.speak(&r.engine, &r.tables, &ask, r.numbers) else r.desk.speak(&r.m, &r.tables, &ask, r.numbers)) catch |e| {
+                // (the steps look at the wish themselves)
+                if (e == error.Stopped) return;
+                return r.blame(e);
+            };
+            if (got.len == 0) return r.log("info", "After step {d} nothing is said for the text yet", .{r.head.step});
+            r.coder.open(r.pool, &r.s.files, r.where == .processor) catch |e| return r.silent(e);
+            defer r.coder.close();
+            const sound: []const f32 = r.coder.speak(got, r.rows.list[p.list[0].row].path, r.s.seed) catch |e| return r.silent(e);
+            try r.keepSample(sound, Coder.rate, began);
         }
         /// Recording `i`, with the voice that the key takes.
         fn lineOf(r: *Self, i: usize, key: u64) Error!model.Line {
@@ -625,7 +703,10 @@ pub fn Run(comptime Coder: type) type {
             var room = (r.card.free() catch 0) -| run_parts.card_reserve;
             if (s.budget > 0) room = @min(room, s.budget);
             const e = &r.engine;
-            try e.init(&r.memory, m, .{ .most = most, .ahead = if (s.prefetch == 0) 4 else @intCast(s.prefetch), .dropout = s.dropout > 0, .states = s.kind });
+            try e.init(&r.memory, m, .{ .most = most, .ahead = if (s.prefetch == 0) 4 else @intCast(s.prefetch), .dropout = s.dropout > 0, .states = s.kind, .answers = if (r.sample_letters.len == 0) .{} else blk: {
+                const each = speech_sample.placesFor(r.sample_letters.len);
+                break :blk .{ .rows = 2, .longest = each, .least = 2 * each, .most = 2 * each };
+            } });
             if (s.states_away == .yes or (s.states_away == .short and e.d.used > room)) {
                 try e.putStatesAway();
                 r.log("info", "The optimizer's memories wait in RAM ({d} MB)", .{e.state_bytes >> 20});
@@ -638,7 +719,7 @@ pub fn Run(comptime Coder: type) type {
                 return r.stay("the run needs {d} MB of graphics memory and {d} MB can be had; {s}shorter recordings or a lower rank need less", .{ need >> 20, room >> 20, if (s.offload == .auto) "" else "more layers in RAM, " });
             }
             // What is free keeps the work of layers, which is faster.
-            try e.keepMore(room -| card_spare);
+            try e.keepMore(room -| card_spare -| @as(u64, if (r.sample_letters.len > 0) sample_spare else 0));
             if (s.prefetch == 0) e.ahead = 1;
             const bytes = e.ramBytes();
             var ram: []u8 = &.{};
@@ -699,11 +780,18 @@ pub fn Run(comptime Coder: type) type {
 const Tiny = struct {
     width: usize = speech_model.Little.width,
     mark: u64 = 1,
+    pub const rate = 24_000;
+    var sound: [64]f32 = undefined;
 
     fn open(c: *Tiny, _: *Pool, _: *const Files, _: bool) error{Stopped}!void {
         c.* = .{};
     }
     fn close(_: *Tiny) void {}
+    pub fn speak(_: *Tiny, numbers: []const u16, _: []const u8, _: u64) error{OutOfMemory}![]const f32 {
+        const n = @min(sound.len, numbers.len);
+        for (sound[0..n], numbers[0..n]) |*o, x| o.* = @as(f32, @floatFromInt(x)) / 6561;
+        return sound[0..n];
+    }
     pub fn letters(_: *Tiny, text: []const u8, _: []const u8, out: []u16) speech_prepare.Bad![]const u16 {
         if (text.len > 50) return error.LongText;
         for (out[0..text.len], text) |*o, c| o.* = c % 40;
@@ -765,7 +853,8 @@ test "a run on speech: recordings, checkpoints, going on, the result's names" {
         fn clean() void {
             var b: [200]u8 = undefined;
             for (0..10) |i| files.removeFolder(std.fmt.bufPrint(&b, set ++ "/checkpoints/{d}", .{i}) catch unreachable) catch {};
-            for ([_][]const u8{ "/checkpoints", "/more/checkpoints/1", "/more/checkpoints", "/more/result", "/more/prepared", "/more", "/other", "/result", "/prepared", "/model", "" }) |x| files.removeFolder(std.fmt.bufPrint(&b, set ++ "{s}", .{x}) catch unreachable) catch {};
+            for (0..10) |i| files.removeFolder(std.fmt.bufPrint(&b, set ++ "/samples/{d}", .{i}) catch unreachable) catch {};
+            for ([_][]const u8{ "/samples", "/checkpoints", "/more/checkpoints/1", "/more/checkpoints", "/more/result", "/more/prepared", "/more", "/other", "/result", "/prepared", "/model", "" }) |x| files.removeFolder(std.fmt.bufPrint(&b, set ++ "{s}", .{x}) catch unreachable) catch {};
         }
     };
     try S.pool.start(3);
@@ -780,7 +869,7 @@ test "a run on speech: recordings, checkpoints, going on, the result's names" {
             \\"dataset":{"form":"speech"},
             \\"training":{"max_steps":6,"learning_rate":0.01,"batch_size":2,"warmup_steps":2,"schedule":"linear","optimizer":"adamw","save_every":3,"keep_checkpoints":0,"evaluate_every":0.5,"seed":5},
             \\"lora":{"lora_rank":4,"lora_alpha":2,"lora_dropout":0.1,"lora_modules":["attention","feed_forward"]},
-            \\"speech":{"held_out":1}}
+            \\"speech":{"held_out":1,"sample_text":" two "}}
         );
         try f.file("a.wav", "one two three");
         try f.file("b.wav", "four five");
@@ -804,6 +893,9 @@ test "a run on speech: recordings, checkpoints, going on, the result's names" {
 
     try S.go(null);
     try t.expect(S.count("\"type\":\"step\"") == 6 and S.count("\"type\":\"evaluation\"") == 2 and S.count("\"type\":\"checkpoint\"") == 2);
+    // Before the first step and with both checkpoints.
+    try t.expect(S.count("\"type\":\"samples\"") + S.count("nothing is said for the text yet") == 3);
+    if (S.count("{\"type\":\"samples\",\"step\":6,\"path\":\"samples/6\",\"count\":1,") == 1) try t.expect(files.exists(S.set ++ "/samples/6/1.wav"));
     try t.expect(S.count("3 recordings to learn from, 1 held out") == 1 and S.count("1 rows cannot be used") == 1);
     try t.expect(std.mem.endsWith(u8, S.said[0..S.n], "{\"type\":\"done\",\"stopped\":false,\"result\":\"result\"}\n"));
     try t.expect(!files.exists(S.set ++ "/prepared") and files.exists(S.set ++ "/result/adapter_config.json") and files.exists(S.set ++ "/result/about.json"));

@@ -164,6 +164,9 @@ pub const Run = struct {
     speakers: bool = false,
     /// `transcribe`: names and words that will be said.
     hint: []const u8 = "",
+    /// `transcribe`: written in English, whatever language is spoken. Sent to
+    /// models that say `translates`; `language` is the one that is spoken.
+    translate: bool = false,
     preview: bool = false,
     /// Values for the manifest's own options: {"id":value}.
     options: shape.Raw = .{},
@@ -410,6 +413,8 @@ pub const Model = struct {
     speakers: bool = false,
     /// Characters of `Run.hint`; 0: it takes none.
     max_hint: u32 = 0,
+    /// It knows `Run.translate`.
+    translates: bool = false,
     /// Longest sound it reads, 0: any.
     max_input_s: u32 = 0,
     /// `separate`: the names of its results, in their order.
@@ -511,12 +516,15 @@ test "media_protocol: sound fields, and lines from before there were any" {
     try t.expect(S.got.lyrics.len == 0 and !S.got.instrumental and S.got.music_way == .song and S.got.ranges.n == 0 and S.got.cast.n == 0);
     // What is not used is not sent: an older engine sees nothing new.
     const old = try writeRequest(&S.line, .{ .run = &.{ .id = 3, .task = .speech } });
-    for ([_][]const u8{ "lyrics", "instrumental", "music_way", "ranges", "cast", "hint" }) |name| try t.expect(std.mem.indexOf(u8, old, name) == null);
+    for ([_][]const u8{ "lyrics", "instrumental", "music_way", "ranges", "cast", "hint", "translate" }) |name| try t.expect(std.mem.indexOf(u8, old, name) == null);
     try readManifest(&S.m, "{\"protocol\":1,\"id\":\"a\",\"program\":\"a.exe\",\"models\":[{\"id\":\"m\",\"name\":\"M\",\"tasks\":[\"music\"]}]}", &room);
     const m = &S.m.models.items[0];
     try t.expect(S.m.problem() == null and m.music_ways.n == 0 and m.lyrics == .never and m.instrumental == .never and m.max_ranges == 0 and m.max_cast == 0 and !m.present_words and m.max_hint == 0);
     try t.expect(try readRequest(try writeRequest(&S.line, .{ .run = &.{ .id = 4, .task = .transcribe, .hint = "Ann, \"Bo\"" } }), &S.got, &room) == .run);
     try t.expectEqualStrings("Ann, \"Bo\"", S.got.hint);
+    try t.expect(!S.got.translate and !m.translates);
+    try t.expect(try readRequest(try writeRequest(&S.line, .{ .run = &.{ .id = 5, .task = .transcribe, .translate = true } }), &S.got, &room) == .run);
+    try t.expect(S.got.translate);
 }
 
 test "media_protocol: feelings" {

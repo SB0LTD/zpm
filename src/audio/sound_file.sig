@@ -57,7 +57,8 @@ pub fn isLocked(kind: Kind, b: []const u8) bool {
 /// The longest frame of FLAC and some more.
 pub const window = 5 << 19;
 const piece = 1 << 18;
-const room = 1 << 17;
+/// Samples of a channel that `Bend` may have made and nobody took yet.
+pub const room = 1 << 17;
 
 /// About 8 MB; keep it static.
 pub const Reader = struct {
@@ -330,7 +331,7 @@ pub const Reader = struct {
 /// Two rows of samples at another rate, piece after piece: a sinc of 16
 /// crossings on each side under a Blackman window, a little narrower than
 /// the lower rate allows, so that nothing folds back.
-const Bend = struct {
+pub const Bend = struct {
     /// 0: not in use.
     from: u32,
     to: u32,
@@ -344,7 +345,7 @@ const Bend = struct {
 
     const reach = 16;
 
-    fn begin(b: *Bend, from: u32, to: u32) void {
+    pub fn begin(b: *Bend, from: u32, to: u32) void {
         b.from = from;
         b.to = to;
         b.half = reach * @max(1, (from + to - 1) / to);
@@ -354,14 +355,15 @@ const Bend = struct {
         b.fed = 0;
         b.made = 0;
     }
-    fn add(b: *Bend, l: []const f32, r: []const f32, out: *[2][room]f32, n: *usize) void {
+    /// At most 1024 samples at once.
+    pub fn add(b: *Bend, l: []const f32, r: []const f32, out: *[2][room]f32, n: *usize) void {
         @memcpy(b.buf[0][b.have..][0..l.len], l);
         @memcpy(b.buf[1][b.have..][0..r.len], r);
         b.have += l.len;
         b.fed += l.len;
         b.make(std.math.maxInt(u64), out, n);
     }
-    fn end(b: *Bend, out: *[2][room]f32, n: *usize) void {
+    pub fn end(b: *Bend, out: *[2][room]f32, n: *usize) void {
         for (&b.buf) |*x| @memset(x[b.have..][0 .. 2 * b.half], 0);
         b.have += 2 * b.half;
         b.make((b.fed * b.to + b.from - 1) / b.from, out, n);

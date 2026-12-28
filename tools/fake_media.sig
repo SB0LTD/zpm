@@ -204,6 +204,8 @@ fn tell(r: *const media.Run) !void {
     if (r.strength) |x| try b.print(", change {d}", .{x});
     if (r.task == .edit_speech) try b.print(", now: {s}", .{r.voice_text});
     if (r.task == .convert) try b.print(", voice {s}, language {s}, says {s}, options {s}", .{ if (r.voice_file.len != 0) "copied" else r.voice, r.language, r.prompt, r.options.json });
+    if (option(r, "dialect").len != 0) try b.print(", dialect {s}, its words: {s}", .{ option(r, "dialect"), r.voice_text });
+    if (r.speed) |x| try b.print(", speed {d}", .{x});
     try say(.{ .note = .{ .id = r.id, .text = b.buffered() } });
 }
 
@@ -318,7 +320,7 @@ fn one(r: *const media.Run, item: u32, path: *[1200]u8) !void {
         },
         .transcribe => {
             if (asked(r, .silence)) return;
-            const lines = [_][]const u8{ "This transcript is made up.", "The test engine does not listen.", "It only says that a sound was given." };
+            const lines = [_][]const u8{ if (r.translate) "This translation is made up." else "This transcript is made up.", "The test engine does not listen.", "It only says that a sound was given." };
             for (lines, 0..) |x, i| {
                 host.sleepMs(step_ms);
                 if (try stopped(r.id)) return error.Stopped;

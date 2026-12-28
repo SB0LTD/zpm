@@ -188,6 +188,8 @@ pub const Engine = struct {
     /// Turns of the tokens of a line that has places on three axes.
     own_turns: u64 = 0,
     by_token: bool = false,
+    /// `Line.beside` of the line that is worked on.
+    beside: usize = 0,
     /// The pull on the gates of attention.
     d_gates: u64 = 0,
     // Of a head wider than 128: scores and pulls [token][token], and both as
@@ -1036,27 +1038,37 @@ pub const Engine = struct {
     fn seenNow(e: *const Engine, near: bool) u64 {
         return if (near and e.near_segments != 0) e.near_segments else e.segments;
     }
+    /// Texts side by side are to the attention one short text with so many
+    /// more heads: the numbers lie in memory that way already.
+    fn headsOf(e: *const Engine, heads: usize) usize {
+        return heads * @max(1, e.beside);
+    }
     /// `turns`: 0 when nothing is turned.
-    fn sort(e: *Engine, x: u64, out: u64, heads: usize, n: usize, turns: u64) Error!void {
+    fn sort(e: *Engine, x: u64, out: u64, heads_each: usize, all: usize, turns: u64) Error!void {
+        const heads = e.headsOf(heads_each);
+        const n = all / @max(1, e.beside);
         try e.d.run(.sort, heads * n * e.lanes, args(.{ x, turns, e.segments, out }, .{ e.m.shape.head, heads, n, e.lanes, 0, 2 * e.m.turns.len, @intFromBool(e.by_token) }, .{}));
     }
-    fn turnBack(e: *Engine, x: u64, out: u64, heads: usize, n: usize, kind: kernels.Type, turns: u64) Error!void {
+    fn turnBack(e: *Engine, x: u64, out: u64, heads_each: usize, all: usize, kind: kernels.Type, turns: u64) Error!void {
+        const heads = e.headsOf(heads_each);
+        const n = all / @max(1, e.beside);
         const size = heads * e.m.shape.head;
         const line = if (kind == .f32) size else lineOf(size);
         try e.d.run(.turn_back, n * line, args(.{ x, turns, e.segments, out }, .{ e.m.shape.head, heads, @backingInt(kind), line, 2 * e.m.turns.len, @intFromBool(e.by_token) }, .{}));
     }
-    fn attend(e: *Engine, which: enum { forward, queries, keys }, n: usize, p: [8]u64) Error!void {
+    fn attend(e: *Engine, which: enum { forward, queries, keys }, tokens: usize, p: [8]u64) Error!void {
         const s = &e.m.shape;
         if (e.whole) return switch (which) {
-            .forward => e.lookWhole(n, p),
-            .queries => e.pullWhole(n, p),
+            .forward => e.lookWhole(tokens, p),
+            .queries => e.pullWhole(tokens, p),
             // Both at once.
             .keys => {},
         };
-        var a = args(.{}, .{ n, s.heads, s.heads / s.groups, s.head }, .{s.looks()});
+        const n = tokens / @max(1, e.beside);
+        var a = args(.{}, .{ n, e.headsOf(s.heads), s.heads / s.groups, s.head, @intFromBool(e.beside > 0) }, .{s.looks()});
         a.p = p;
         const big = e.lanes == 128;
-        const heads = if (which == .keys) s.groups else s.heads;
+        const heads = e.headsOf(if (which == .keys) s.groups else s.heads);
         try e.d.team(switch (which) {
             .forward => if (big) .attend_128 else .attend_64,
             .queries => if (big) .queries_back_128 else .queries_back_64,
@@ -1389,7 +1401,10 @@ pub const Engine = struct {
         try e.backLinear(l, .o_proj, w.seen, e.d16[0], e.dseen, false, w.ranks[3], n, learn);
         if (s.gated) try e.d.run(.shut_back, n * size, args(.{ w.core, w.gates, e.dseen, e.d_gates }, .{}, .{}));
         // A wide head works its means out itself.
-        if (!e.whole) try e.d.run(.means, s.heads * n, args(.{ e.dseen, if (s.gated) w.core else w.seen, w.log, e.about }, .{ s.head, s.heads, n, lineOf(size) }, .{}));
+        if (!e.whole) {
+            const many = @max(1, e.beside);
+            try e.d.run(.means, s.heads * n, args(.{ e.dseen, if (s.gated) w.core else w.seen, w.log, e.about }, .{ s.head, s.heads * many, n / many, lineOf(size) * many }, .{}));
+        }
         try e.sort(e.dseen, e.d_heads, s.heads, n, 0);
         const turns = e.turnsNow(at.near);
         const sees = e.seenNow(at.near);
@@ -1427,6 +1442,10 @@ pub const Engine = struct {
         const n = line.tokens.len;
         std.debug.assert(n <= e.plan.most);
         const w = e.m.shape.width;
+        // Then the numbers of the heads lie without gaps, and a head is not
+        // too wide for the kernels that see all.
+        std.debug.assert(line.beside == 0 or (!e.whole and e.m.shape.heads * e.m.shape.head % 16 == 0));
+        e.beside = line.beside;
         for (line.segments) |seg| for (seg.start..seg.end) |t| {
             e.numbers[t * 2] = seg.start;
             e.numbers[t * 2 + 1] = seg.end;
@@ -1603,6 +1622,25 @@ pub const Engine = struct {
             try e.d.put(e.d_picked, std.mem.sliceAsBytes(by.pulls[0 .. n * w]));
             try e.giveBack(line, n);
         } else try e.d.zero(e.dx, line.tokens.len * w * 4);
+    }
+    /// As model.sig's `pullIn`, `heard` and `wordsAt`.
+    pub fn pullIn(e: *Engine, line: *const model.Line, out: []f32) Error!void {
+        try e.d.get(std.mem.sliceAsBytes(out[0..line.vectors.len]), e.dx);
+    }
+    pub fn heard(e: *Engine, tokens: []const u32, out: []f32) Error!void {
+        const w = e.m.shape.width;
+        try e.d.put(e.index, std.mem.sliceAsBytes(tokens));
+        try e.take(e.between[e.m.shape.layers], e.index, e.picked, tokens.len);
+        try e.forwardNorm(e.picked, e.gainOf(&e.m.last, e.last), w, tokens.len, e.normed, .f32);
+        try e.d.get(std.mem.sliceAsBytes(out[0 .. tokens.len * w]), e.normed);
+    }
+    pub fn wordsAt(e: *Engine, t: u32, out: []f32) Error!void {
+        const s = &e.m.shape;
+        // The last matrix is on the host as well, and one row is soon done.
+        const h = e.words[0..s.width];
+        try e.heard(&.{t}, h);
+        @memset(out[0..s.vocab], 0);
+        e.m.product(.{ .rows = 1, .cols = s.vocab, .depth = s.width, .a = h.ptr, .a_stride = s.width, .b = e.m.lastMatrix(), .b_turned = true, .c = out.ptr, .c_stride = s.vocab });
     }
     /// What this one learned in the step does not count.
     pub fn still(e: *Engine, i: usize) Error!void {

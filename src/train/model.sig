@@ -241,6 +241,10 @@ pub const Line = struct {
     /// numbers then say nothing. For models that read more than one table,
     /// such as those that speak. The table does not learn from such a line.
     vectors: []const f32 = &.{},
+    /// Not 0: so many short texts of one length lie side by side, first the
+    /// first token of each, then the second of each. A token then sees all of
+    /// its own text, those after it too. There is one segment, for them all.
+    beside: usize = 0,
 };
 /// How answers are written: keys and values stay, so that a word costs one
 /// token and not the whole text again.
@@ -981,7 +985,7 @@ pub fn Model(comptime F: type) type {
                 if (s.line.axes.len > 0) return s.byAxes(seg);
                 const first = if (s.m.recall) |r| r.before(part) else 0;
                 for (seg.start..seg.end) |t| {
-                    const at = (first + t - seg.start) * half;
+                    const at = (first + (t - seg.start) / @max(1, s.line.beside)) * half;
                     const c = s.m.cos[s.which][at..][0..half];
                     const n = s.m.sin[s.which][at..][0..half];
                     for (0..s.heads) |k| {
@@ -1069,6 +1073,8 @@ pub fn Model(comptime F: type) type {
             m: *Self,
             w: *const Work,
             segments: []const Segment,
+            /// As `Line.beside`.
+            beside: usize = 0,
             /// The pull on `seen`: then this is the way back.
             dy: ?[]const F,
             /// How many tokens it sees at most; 0: all.
@@ -1078,57 +1084,72 @@ pub fn Model(comptime F: type) type {
             fn first(s: *const Look, row: usize) usize {
                 return if (s.window == 0 or row < s.window) 0 else row + 1 - s.window;
             }
+            /// From which token to before which the one at `row` sees.
+            fn span(s: *const Look, row: usize, all: usize) [2]usize {
+                return if (s.beside == 0) .{ s.first(row), row + 1 } else .{ 0, all };
+            }
+            fn parts(s: *const Look) usize {
+                return @max(s.segments.len, s.beside) * s.m.shape.heads;
+            }
             pub fn run(s: *const Look, part: usize) void {
                 const m = s.m;
-                const seg = s.segments[part / m.shape.heads];
+                const which = part / m.shape.heads;
+                // (texts side by side begin one token apart)
+                const seg: Segment = if (s.beside == 0) s.segments[which] else .{ .start = @intCast(which), .end = @intCast(which + s.segments[0].end / s.beside) };
                 const head = part % m.shape.heads;
                 const n = seg.end - seg.start;
                 // Long lines are cut so that a block's scores fit the stack.
                 var scores: [(256 << 10) / @sizeOf(F) * 4]F align(64) = undefined;
                 const high: usize = @max(1, @min(block, scores.len / n));
                 var row: usize = 0;
-                while (row < n) : (row += high) s.rows(seg.start, head, row, @min(n, row + high), &scores);
+                while (row < n) : (row += high) s.rows(seg.start, head, row, @min(n, row + high), n, &scores);
             }
-            fn rows(s: *const Look, start: usize, head: usize, top: usize, end: usize, scores: []F) void {
+            /// `n`: tokens of the text. A row sees those up to `end`.
+            fn rows(s: *const Look, start: usize, head: usize, top: usize, last: usize, n: usize, scores: []F) void {
+                const end = if (s.beside == 0) last else n;
                 const m = s.m;
                 const h = m.shape.head;
                 const heads = m.shape.heads;
-                const wide = heads * h;
+                const size = heads * h;
                 const group = head * m.shape.groups / heads;
-                const narrow = m.shape.groups * h;
-                const count = end - top;
+                const thin = m.shape.groups * h;
+                // From one token of the text to its next.
+                const wide = size * @max(1, s.beside);
+                const narrow = thin * @max(1, s.beside);
+                const count = last - top;
                 const root: F = @floatCast(m.shape.looks());
                 const cap: F = @floatCast(m.shape.look_cap);
-                const q = s.w.q[(start + top) * wide + head * h ..].ptr;
-                const k = s.w.k[start * narrow + group * h ..].ptr;
-                const v = s.w.v[start * narrow + group * h ..].ptr;
+                const q = s.w.q[start * size + top * wide + head * h ..].ptr;
+                const k = s.w.k[start * thin + group * h ..].ptr;
+                const v = s.w.v[start * thin + group * h ..].ptr;
                 @memset(scores[0 .. count * end], 0);
                 (M.Product{ .rows = count, .cols = end, .depth = h, .scale = root, .a = q, .a_stride = wide, .b = .of(k, narrow), .b_turned = true, .c = scores.ptr, .c_stride = end }).range(m.isa, 0, count, 0, end);
                 for (0..count) |i| {
                     const line = scores[i * end ..][0..end];
-                    const seen = line[s.first(top + i) .. top + i + 1];
+                    const from_here, const to_here = s.span(top + i, end);
+                    const seen = line[from_here..to_here];
                     if (cap > 0) for (seen) |*x| {
                         x.* = cap * std.math.tanh(x.* / cap);
                     };
                     _ = M.softmax(seen);
-                    @memset(line[0..s.first(top + i)], 0);
-                    @memset(line[top + i + 1 ..], 0);
+                    @memset(line[0..from_here], 0);
+                    @memset(line[to_here..], 0);
                 }
-                const at = (start + top) * wide + head * h;
+                const at = start * size + top * wide + head * h;
                 const dy = s.dy orelse {
                     const y = s.w.seen[at..].ptr;
                     for (0..count) |i| @memset((y + i * wide)[0..h], 0);
                     return (M.Product{ .rows = count, .cols = h, .depth = end, .a = scores.ptr, .a_stride = end, .b = .of(v, narrow), .c = y, .c_stride = wide }).range(m.isa, 0, count, 0, h);
                 };
                 const d = dy[at..].ptr;
-                const from = start * wide + head * h;
+                const from = start * size + head * h;
                 (M.Product{ .rows = end, .cols = h, .depth = count, .a = scores.ptr, .a_stride = end, .a_turned = true, .b = .of(d, wide), .c = m.d_heads[2][from..].ptr, .c_stride = wide }).range(m.isa, 0, end, 0, h);
                 var pull: [(256 << 10) / @sizeOf(F) * 4]F align(64) = undefined;
                 @memset(pull[0 .. count * end], 0);
                 (M.Product{ .rows = count, .cols = end, .depth = h, .a = d, .a_stride = wide, .b = .of(v, narrow), .b_turned = true, .c = &pull, .c_stride = end }).range(m.isa, 0, count, 0, end);
                 for (0..count) |i| {
-                    const from_here = s.first(top + i);
-                    const p = scores[i * end ..][from_here .. top + i + 1];
+                    const from_here, const to_here = s.span(top + i, end);
+                    const p = scores[i * end ..][from_here..to_here];
                     const g = pull[i * end ..][from_here..end];
                     const mean: F = @floatCast(M.sumProduct(p, g[0..p.len]));
                     for (g[0..p.len], p) |*o, x| o.* = (o.* - mean) * x;
@@ -1276,7 +1297,7 @@ pub fn Model(comptime F: type) type {
             }
             self.turn(line, w.q, s.heads, 1, at.near);
             self.turn(line, w.k, s.groups, 1, at.near);
-            const looks = Look{ .m = self, .w = w, .segments = line.segments, .dy = null, .window = if (at.near) s.window else 0 };
+            const looks = Look{ .m = self, .w = w, .segments = line.segments, .beside = line.beside, .dy = null, .window = if (at.near) s.window else 0 };
             if (self.recall) |r| {
                 const narrow = s.groups * s.head;
                 const size = self.places * narrow;
@@ -1286,8 +1307,8 @@ pub fn Model(comptime F: type) type {
                     @memcpy(keys[p * narrow ..][0..narrow], w.k[t * narrow ..][0..narrow]);
                     @memcpy(known[p * narrow ..][0..narrow], w.v[t * narrow ..][0..narrow]);
                 }
-                if (r.runs.len > 0) self.pool.each(n * s.heads, &LookBack{ .m = self, .w = w, .r = r, .keys = keys, .values = known, .window = looks.window }) else self.pool.each(line.segments.len * s.heads, &looks);
-            } else self.pool.each(line.segments.len * s.heads, &looks);
+                if (r.runs.len > 0) self.pool.each(n * s.heads, &LookBack{ .m = self, .w = w, .r = r, .keys = keys, .values = known, .window = looks.window }) else self.pool.each(looks.parts(), &looks);
+            } else self.pool.each(looks.parts(), &looks);
             if (s.gated) self.each(n, &Shut{ .gates = w.gates, .core = w.core, .seen = w.seen, .wide = s.heads * s.head });
             self.forwardLinear(l, .o_proj, w.seen, y, w.ranks[3], n, learn);
         }
@@ -1388,7 +1409,8 @@ pub fn Model(comptime F: type) type {
             self.backLinear(l, .o_proj, w.seen, made, dseen, w.ranks[3], n, learn);
             if (s.gated) self.each(n, &Shut{ .gates = w.gates, .core = w.core, .seen = dseen, .wide = wide, .back = self.d_gates });
             for (&self.d_heads) |d| @memset(d[0 .. n * wide], 0);
-            self.pool.each(line.segments.len * s.heads, &Look{ .m = self, .w = w, .segments = line.segments, .dy = dseen, .window = if (at.near) s.window else 0 });
+            const looks = Look{ .m = self, .w = w, .segments = line.segments, .beside = line.beside, .dy = dseen, .window = if (at.near) s.window else 0 };
+            self.pool.each(looks.parts(), &looks);
             const dk = self.fold(0, self.d_heads[1], n);
             const dv = self.fold(1, self.d_heads[2], n);
             var dq = self.d_heads[0];
@@ -1543,6 +1565,10 @@ pub fn Model(comptime F: type) type {
             };
             return n;
         }
+        /// The last matrix: a row for each word.
+        pub fn lastMatrix(self: *Self) matrix.Rows(F) {
+            return self.outWeight();
+        }
         fn outWeight(self: *Self) matrix.Rows(F) {
             const w = if (self.shape.tied) &self.table else &self.out;
             return switch (w.*) {
@@ -1618,6 +1644,25 @@ pub fn Model(comptime F: type) type {
             @memcpy(self.d_picked[0..size], by.pulls[0..size]);
             self.giveBack(line, x, n);
             try self.goDown(line, how);
+        }
+        /// After a pass that learned from a line of vectors: the pull on them,
+        /// for what made them.
+        pub fn pullIn(self: *Self, line: *const Line, out: []F) Error!void {
+            @memcpy(out[0..line.vectors.len], self.d_x[0..line.vectors.len]);
+        }
+        /// After `read`: the normed vectors of these tokens of the line.
+        pub fn heard(self: *Self, tokens: []const u32, out: []F) Error!void {
+            const w = self.shape.width;
+            const x = self.between[self.shape.layers];
+            for (tokens, 0..) |t, i| M.norm(x[t * w ..][0..w], self.values(&self.last), @floatCast(self.shape.eps), out[i * w ..][0..w]);
+        }
+        /// After `read`: what each word gets for the token `t`.
+        pub fn wordsAt(self: *Self, t: u32, out: []F) Error!void {
+            const s = &self.shape;
+            const h = self.picked[0..s.width];
+            try self.heard(&.{t}, h);
+            @memset(out[0..s.vocab], 0);
+            self.product(.{ .rows = 1, .cols = s.vocab, .depth = s.width, .a = h.ptr, .a_stride = s.width, .b = self.outWeight(), .b_turned = true, .c = out.ptr, .c_stride = s.vocab });
         }
         /// The row of the last matrix that belongs to a word.
         pub fn lastRow(self: *Self, word: u32, out: []F) void {

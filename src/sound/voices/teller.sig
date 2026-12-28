@@ -80,6 +80,9 @@ pub const Ask = struct {
     again: ?f32 = null,
     /// Less likely ones than this part of the likeliest are never taken.
     least: f32 = 0.05,
+    /// Of what is left only the likeliest that have this part of the
+    /// likeliness together. 1: all, as the makers have it.
+    top: f32 = 1,
     seed: u64 = 0,
 };
 pub const Watch = struct {
@@ -643,8 +646,8 @@ fn speed(pair: usize) f64 {
 }
 
 /// One of the numbers at random: what was heard is less likely, then the
-/// temperature, then the least part of the likeliest. (The makers' top_p is 1
-/// for these models and takes nothing away.)
+/// temperature, then the least part of the likeliest, then the likeliest that
+/// are enough together (`top`).
 fn pick(logits: *[numbers]f32, heard: *const [numbers]bool, a: *const Ask, again: f32, r: std.Random) u16 {
     var most = -std.math.inf(f32);
     var best: u16 = stop;
@@ -661,6 +664,21 @@ fn pick(logits: *[numbers]f32, heard: *const [numbers]bool, a: *const Ask, again
         const y = @exp((x.* - most) / a.temperature);
         x.* = if (y >= a.least) y else 0;
         sum += x.*;
+    }
+    if (a.top < 1) {
+        var sorted: [numbers]f32 = logits.*;
+        std.sort.pdq(f32, &sorted, {}, std.sort.desc(f32));
+        const enough = sum * a.top;
+        var have: f64 = 0;
+        const limit = for (sorted) |x| {
+            have += x;
+            if (have >= enough) break x;
+        } else 0;
+        sum = 0;
+        for (logits) |*x| {
+            if (x.* < limit) x.* = 0;
+            sum += x.*;
+        }
     }
     var left = r.float(f64) * sum;
     for (logits, 0..) |x, i| {
@@ -699,6 +717,15 @@ test "voices: the teller's turns and choices" {
     try t.expectEqual(@as(usize, 0), counts[2]);
     // One of four, give or take five deviations.
     try t.expect(counts[1] > 1000 - 137 and counts[1] < 1000 + 137);
+    // The first alone has two thirds of what is left.
+    a = .{ .temperature = 1, .least = 0, .top = 0.6 };
+    for (0..50) |_| {
+        @memset(&x, -20);
+        x[7] = 2;
+        x[9] = 2 - @log(3.0);
+        x[11] = 2 - @log(10.0);
+        try t.expectEqual(@as(u16, 7), pick(&x, &heard, &a, 2, random.random()));
+    }
     a.temperature = 0;
     heard[7] = true;
     @memset(&x, -20);

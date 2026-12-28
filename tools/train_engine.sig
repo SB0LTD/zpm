@@ -9,6 +9,7 @@ const stdio = @import("engine_stdio");
 const train = @import("train");
 const Pool = @import("task_pool").Pool;
 const speech_coder = @import("train_speech_coder.sig");
+const flow_coder = @import("train_flow_coder.sig");
 
 const most_runs = train.together.most;
 /// Of the runs of one job.
@@ -138,6 +139,7 @@ var job: train.run.Run = undefined;
 var team: train.together.Together = undefined;
 var picture_job: train.picture_run.Run(train.picture_coder.Coder) = undefined;
 var speech_job: train.speech_run.Run(speech_coder.Coder) = undefined;
+var flow_job: train.speech_flow_run.Run(flow_coder.Coder) = undefined;
 const hello = train.run.abilities[0 .. train.run.abilities.len - 1] ++ ",\"kinds\":[" ++ train.run.kinds ++ "],\"pictures\":" ++ train.picture_run.abilities ++ ",\"speech\":" ++ train.speech_run.abilities ++ "}";
 var folders: Folders = .{};
 var kept: train.run.Kept = .{};
@@ -221,6 +223,13 @@ fn one(studio: *const train.run.Studio, folder: []const u8, from: ?u64, where: t
         picture_job = .{ .studio = studio.*, .pool = &pool, .folder = folder, .where = where };
         defer picture_job.memory.close();
         picture_job.go(from) catch |e| return ended(e, picture_job.why, if (e == error.NotEnoughMemory or e == error.CardFull) "There is not enough memory for this run. Choose smaller pictures, a lower rank, or fewer bits for the model." else null);
+        return 0;
+    }
+    if (train.speech_flow_run.isWanted(folder)) {
+        kept.close();
+        flow_job = .{ .studio = studio.*, .pool = &pool, .folder = folder, .where = where };
+        defer flow_job.memory.close();
+        flow_job.go(from) catch |e| return ended(e, flow_job.why, if (e == error.NotEnoughMemory or e == error.CardFull) "There is not enough memory for this run. Choose shorter recordings or a lower rank." else null);
         return 0;
     }
     if (train.speech_run.isWanted(folder)) {

@@ -1048,6 +1048,10 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // AAC-LC encoder, and the live path it feeds: FLV bodies, an RTMP
     // publisher (tools/livepush.sig drives all three against a server).
     _ = try addTest(ctx, test_all, "test-aac", "src/core/aac.sig", &.{});
+    // Sounds saved in other forms, each read back by our own reader or parts.
+    _ = try addTest(ctx, test_all, "test-mp3-write", "src/audio/mp3_write.sig", &.{importEntry("mp3_read", "src/web/mp3.sig")});
+    _ = try addTest(ctx, test_all, "test-flac-write", "src/core/flac_write.sig", &.{importEntry("flac_read", "src/core/flac_read.sig")});
+    _ = try addTest(ctx, test_all, "test-opus-write", "src/audio/opus_write.sig", &.{});
     _ = try addTest(ctx, test_all, "test-flv", "src/live/flv.sig", &.{});
     _ = try addTest(ctx, test_all, "test-rtmp", "src/live/rtmp.sig", &.{importEntry("flv", "src/live/flv.sig")});
     // Phoneme → PCM16 narrator synthesizer (source-filter TTS voice).

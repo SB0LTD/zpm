@@ -61,6 +61,8 @@ const Marks = struct {
     start: u32,
     language: u32,
     languages: u32,
+    /// Into English.
+    translate: u32,
     transcribe: u32,
     earlier: u32,
     silence: u32,
@@ -79,6 +81,7 @@ const Marks = struct {
             .start = end + 1,
             .language = end + 2,
             .languages = if (multilingual) count else 0,
+            .translate = after,
             .transcribe = after + 1,
             .earlier = after + 3,
             .silence = after + 4,
@@ -94,6 +97,8 @@ pub const Options = struct {
     /// Names and words that will be said, as the user wrote them. The model
     /// reads them as if they had been said just before each window.
     hint: []const u8 = "",
+    /// Written in English, whatever is spoken: only where `translates` says so.
+    english: bool = false,
 };
 
 pub const Sink = struct {
@@ -154,6 +159,7 @@ pub const Transcriber = struct {
     /// The user's hint.
     name: [max_names]u32,
     names: usize,
+    english: bool,
     /// Tokens never written: marks, notes, brackets.
     barred: [files.max_vocabulary]bool,
     blank: ?u32,
@@ -168,6 +174,7 @@ pub const Transcriber = struct {
         self.marks = .of(file.shape.vocabulary);
         self.hints = 0;
         self.names = 0;
+        self.english = false;
         self.words.init(file.texts[0..@min(file.text_count, self.marks.end)]);
         self.now = null;
         self.blank = null;
@@ -181,12 +188,20 @@ pub const Transcriber = struct {
     pub fn multilingual(self: *const Transcriber) bool {
         return self.marks.languages != 0;
     }
+    /// The models that were made for it have as many layers to write as to
+    /// hear. Of the shortened ones ("turbo", with 4 of 32) the makers say that
+    /// they were not taught to translate: they would write in the language
+    /// that is spoken.
+    pub fn translates(self: *const Transcriber) bool {
+        return self.multilingual() and self.file.shape.text_layers == self.file.shape.audio_layers;
+    }
 
     pub fn run(self: *Transcriber, in: *sound.Resampler, options: Options, sink: Sink, cancel: Cancel) (Fault || error{Sink})!Summary {
         const all = in.source.samples();
         const half = mel.WINDOW / 2;
         var summary: Summary = .{ .language = if (self.multilingual()) options.language else null };
         self.hints = 0;
+        self.english = options.english and self.translates();
         summary.hint_cut = self.expect(options.hint);
         var at: usize = 0;
         while (at < all) {
@@ -289,7 +304,7 @@ pub const Transcriber = struct {
         head[n] = m.start;
         var scores = try self.model.next(head[0 .. n + 1], cancel);
         out.silence = chance(scores, m.silence);
-        if (self.multilingual()) scores = try self.model.next(&.{ m.language + @as(u32, @intCast(language.?)), m.transcribe }, cancel);
+        if (self.multilingual()) scores = try self.model.next(&.{ m.language + @as(u32, @intCast(language.?)), if (self.english) m.translate else m.transcribe }, cancel);
         const read = n + 1 + @as(usize, if (self.multilingual()) 2 else 0);
         var sum: f64 = 0;
         const most = @min(max_written, self.model.shape.text_context - read);
@@ -556,6 +571,8 @@ test "marks, circles and broken text" {
     try t.expectEqual(@as(u32, 50_365), Marks.of(51_866).time);
     try t.expectEqual(@as(u32, 50_363), Marks.of(51_864).time);
     try t.expectEqual(@as(u32, 50_359), Marks.of(51_865).transcribe);
+    try t.expectEqual(@as(u32, 50_358), Marks.of(51_865).translate);
+    try t.expectEqual(@as(u32, 50_359), Marks.of(51_866).translate);
     try t.expectEqual(@as(u32, 50_363), Marks.of(51_866).silence);
     try t.expectEqual(@as(usize, 100), languages.len);
     try t.expectEqual(@as(?usize, 20), languageOf("he"));

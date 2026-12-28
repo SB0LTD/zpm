@@ -63,7 +63,7 @@ pub const Tables = struct {
     numbers: usize = 0,
     intensity: []const f32 = &.{},
 
-    fn both(t: *const Tables, a: *const Rows, b: *const Rows, row: usize, place: usize, out: []f32) void {
+    pub fn both(t: *const Tables, a: *const Rows, b: *const Rows, row: usize, place: usize, out: []f32) void {
         var i: usize = 0;
         while (i < t.width) : (i += 256) {
             var room: [2][256]f32 = undefined;
