@@ -1,11 +1,13 @@
 //! Result sets of sp_describe_first_result_set and
 //! sp_describe_undeclared_parameters, which ODBC and JDBC ask for before a
 //! statement runs (column metadata of a prepared statement, the type of an
-//! untyped NULL). Values the engine does not know (source table, updatable)
+//! untyped NULL). The source table and key are told when the caller asks for
+//! browse information, as SQL Server does. Values the engine does not know
 //! are NULL, or 0 where the column cannot be NULL.
 const wire = @import("tds_wire.sig");
 const types = @import("tds_types.sig");
 const results = @import("tds_result.sig");
+const origins = @import("tds_origins.sig");
 const Error = wire.Error;
 const Token = types.Token;
 
@@ -14,7 +16,51 @@ pub const Item = struct {
     ordinal: usize,
     name: []const u8,
     column: results.Column,
+    origin: ?Origin = null,
 };
+
+/// Where a result column comes from. Null texts and flags: not known, or
+/// not asked for.
+pub const Origin = struct {
+    database: ?[]const u8 = null,
+    schema: ?[]const u8 = null,
+    table: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+    identity: bool = false,
+    updateable: bool = false,
+    computed: bool = false,
+    unique_key: ?bool = null,
+    order_place: ?usize = null,
+    descending: bool = false,
+    order_length: ?usize = null,
+};
+
+/// The origin of column `index` in `store` (origins.Origins). `tables`:
+/// the caller asked for browse information.
+pub fn originOf(store: anytype, db: anytype, index: usize, tables: bool) Origin {
+    var out: Origin = .{};
+    if (tables) out.unique_key = false;
+    if (store.view(db, index)) |view| {
+        out.identity = view.flags & origins.Flag.identity != 0;
+        out.updateable = view.flags & origins.Flag.read_write != 0;
+        out.computed = view.flags & origins.Flag.computed != 0;
+        if (tables) {
+            out.database = "ramsql";
+            out.schema = if (wire.equal(view.schema, "public")) "dbo" else if (view.schema.len != 0) view.schema else null;
+            out.table = view.table;
+            out.name = view.name;
+            out.unique_key = view.keyed;
+        }
+    }
+    if (store.order_count != 0 and store.order_whole) {
+        out.order_length = store.order_count;
+        if (store.place(index)) |place| {
+            out.order_place = place.position;
+            out.descending = place.descending;
+        }
+    }
+    return out;
+}
 
 const Shape = enum { bit, tiny, small, int, name, long_name };
 const Source = enum {
@@ -33,6 +79,17 @@ const Source = enum {
     tds_type,
     tds_length,
     case_sensitive,
+    source_database,
+    source_schema,
+    source_table,
+    source_column,
+    identity,
+    unique_key,
+    updateable,
+    computed,
+    order_place,
+    order_descending,
+    order_length,
 };
 const Field = struct { name: []const u8, shape: Shape, source: Source = .null_value };
 
@@ -60,18 +117,18 @@ pub const first_result_set = [_]Field{
     .{ .name = "is_case_sensitive", .shape = .bit, .source = .case_sensitive },
     .{ .name = "is_fixed_length_clr_type", .shape = .bit, .source = .zero },
     .{ .name = "source_server", .shape = .name },
-    .{ .name = "source_database", .shape = .name },
-    .{ .name = "source_schema", .shape = .name },
-    .{ .name = "source_table", .shape = .name },
-    .{ .name = "source_column", .shape = .name },
-    .{ .name = "is_identity_column", .shape = .bit },
-    .{ .name = "is_part_of_unique_key", .shape = .bit },
-    .{ .name = "is_updateable", .shape = .bit },
-    .{ .name = "is_computed_column", .shape = .bit },
+    .{ .name = "source_database", .shape = .name, .source = .source_database },
+    .{ .name = "source_schema", .shape = .name, .source = .source_schema },
+    .{ .name = "source_table", .shape = .name, .source = .source_table },
+    .{ .name = "source_column", .shape = .name, .source = .source_column },
+    .{ .name = "is_identity_column", .shape = .bit, .source = .identity },
+    .{ .name = "is_part_of_unique_key", .shape = .bit, .source = .unique_key },
+    .{ .name = "is_updateable", .shape = .bit, .source = .updateable },
+    .{ .name = "is_computed_column", .shape = .bit, .source = .computed },
     .{ .name = "is_sparse_column_set", .shape = .bit },
-    .{ .name = "ordinal_in_order_by_list", .shape = .small },
-    .{ .name = "order_by_is_descending", .shape = .small },
-    .{ .name = "order_by_list_length", .shape = .small },
+    .{ .name = "ordinal_in_order_by_list", .shape = .small, .source = .order_place },
+    .{ .name = "order_by_is_descending", .shape = .small, .source = .order_descending },
+    .{ .name = "order_by_list_length", .shape = .small, .source = .order_length },
     .{ .name = "tds_type_id", .shape = .int, .source = .tds_type },
     .{ .name = "tds_length", .shape = .int, .source = .tds_length },
     .{ .name = "tds_collation_id", .shape = .int },
@@ -210,10 +267,11 @@ pub fn row(writer: *wire.Writer, fields: []const Field, item: Item) Error!void {
     var buffer: [64]u8 = undefined;
     const fact = facts(item.column);
     const name = try typeName(item.column, fact, &buffer);
+    const origin = item.origin orelse Origin{};
     try writer.byte(0xd1);
     for (fields) |field| {
         const column = columnOf(field.shape);
-        const number: i64 = switch (field.source) {
+        const known: ?i64 = switch (field.source) {
             .zero => 0,
             .one => 1,
             .ordinal => @intCast(item.ordinal),
@@ -238,11 +296,25 @@ pub fn row(writer: *wire.Writer, fields: []const Field, item: Item) Error!void {
                 if (fact.character) try results.writeText(writer, column, "SQL_Latin1_General_CP1_CI_AS", .{ .version = 0 }) else try results.writeNull(writer, column);
                 continue;
             },
-            .null_value => {
-                try results.writeNull(writer, column);
+            .source_database, .source_schema, .source_table, .source_column => {
+                const text: ?[]const u8 = switch (field.source) {
+                    .source_database => origin.database,
+                    .source_schema => origin.schema,
+                    .source_table => origin.table,
+                    else => origin.name,
+                };
+                if (text) |value| try results.writeText(writer, column, value, .{ .version = 0 }) else try results.writeNull(writer, column);
                 continue;
             },
+            .identity => if (item.origin == null) null else @intFromBool(origin.identity),
+            .updateable => if (item.origin == null) null else @intFromBool(origin.updateable),
+            .computed => if (item.origin == null) null else @intFromBool(origin.computed),
+            .unique_key => if (origin.unique_key) |flag| @intFromBool(flag) else null,
+            .order_place => if (origin.order_place) |place| @intCast(place) else null,
+            .order_descending => if (origin.order_place == null) null else @intFromBool(origin.descending),
+            .order_length => if (origin.order_length) |length| @intCast(length) else null,
+            .null_value => null,
         };
-        try results.writeInteger(writer, column, number);
+        if (known) |number| try results.writeInteger(writer, column, number) else try results.writeNull(writer, column);
     }
 }

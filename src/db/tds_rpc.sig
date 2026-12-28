@@ -202,6 +202,8 @@ pub const Parameter = struct {
     /// Declared OUTPUT, and asked back by the caller.
     output: bool = false,
     returned: bool = false,
+    /// The caller gave no name; this one is the session's.
+    unnamed: bool = false,
     /// Its place among the RPC's arguments (RETURNVALUE's ParamOrdinal).
     ordinal: u16 = 0,
     /// The declared default, in the declaration text; none when empty.
