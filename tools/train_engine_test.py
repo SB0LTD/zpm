@@ -154,7 +154,7 @@ def full():
     assert a.keys() == b.keys() and all(a[k].shape == b[k].shape for k in a) and os.path.exists(os.path.join(d, "result", "config.json"))
 still = dict(schedule="constant", warmup_steps=0, batch_size=1, learning_rate=5e-4)
 def step_losses(d, *more, **how):
-    code, out = run(d, *more, **how); assert code == 0, out[-1]
+    code, out = run(d, *more, **how); assert code == 0, (hex(code), out[-1])
     return [x["loss"] for x in only(out, "step")], out
 def kinds():
     # Four steps on one row are as three and one more that begins with the result.
@@ -615,7 +615,7 @@ def cards():
     for form, more in ("preference", dict(method="preference", preference_method="dpo", beta=0.1)), ("labelled", dict(method="preference", preference_method="kto", beta=0.1)), ("pairs", {}):
         one, l = (go(ways, n, more | dict(batch_size=4, evaluate_every=0.5), form=form, held=True) for ways, n in (({}, 0), (dict(devices="copies"), 2)))
         print(f"  {form}: {l[0]}, on one card {one[0]}"); assert near(l[0], one[0], 5e-3)
-        assert near([x["loss"] for x in only(l[2], "evaluation")], [x["loss"] for x in only(one[2], "evaluation")], 5e-3)
+        e, w = ([x["loss"] for x in only(o[2], "evaluation")] for o in (l, one)); print(f"    held out: {e}, on one card {w}"); assert near(e, w, 5e-3)
     # What cannot be, in words.
     for ways, n, word in (dict(devices="custom", layout=""), 2, "for example"), (dict(devices="custom", layout="copies=3"), 2, "takes 3"), (dict(devices="custom", layout="tensor=2"), 2, "cannot be shared out"), (dict(devices="copies", batch_size=1), 2, "line of its own"), (dict(devices="copies", shard_table=True), 2, "word table"), (dict(devices="sharded", shard_table=True), 2, "Full"):
         code, out = run(make("cards", usual | ways | dict(cards=["0"] * n))); print("  ", out[-1].get("message")); assert code == 1 and word in out[-1]["message"], out[-1]

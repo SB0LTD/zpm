@@ -102,7 +102,7 @@ pub const Status = struct {
     }
     /// One line for the screen and the approval card.
     pub fn describe(self: *const Status, out: []u8) []const u8 {
-        if (self.low and self.usable()) return "Sandbox on the level Low: writes only in its own folder, limits tested on this computer. It can read your files and use the network.";
+        if (self.low and self.usable()) return "Sandbox on the level Low: writes only in its own folder, limits tested on this computer. It can read your files, end your other programs and use the network.";
         if (self.proven()) return "Sandbox on: own folder only, no connections, limits tested on this computer.";
         if (self.trouble) |err| return std.fmt.bufPrint(out, "Code cannot run: the sandbox test did not finish ({s}).", .{@errorName(err)}) catch "Code cannot run.";
         if (!self.tested) return "Code cannot run: the sandbox has not been tested yet.";
@@ -208,11 +208,13 @@ pub const Workspace = struct {
 
         self.path_len = (try sys.join(&self.path_buf, parent, name)).len;
         try sys.makeDirs(parent);
-        try makeFolder(self.path(), self.sid.?, false);
+        // An entry for a container would shut programs of low integrity out.
+        const box = if (self.low) null else self.sid;
+        try makeFolder(self.path(), box, false);
         var buf: [sys.path_max]u8 = undefined;
-        try makeFolder(try self.workPath(&buf), self.sid.?, true);
+        try makeFolder(try self.workPath(&buf), box, true);
         if (self.low) try labelLow(try self.workPath(&buf));
-        try makeFolder(try self.inputPath(&buf), self.sid.?, false);
+        try makeFolder(try self.inputPath(&buf), box, false);
     }
 
     pub fn path(self: *const Workspace) []const u8 {
@@ -519,6 +521,7 @@ pub const Sandbox = struct {
         return &self.status;
     }
     fn attackLow(self: *Sandbox, parent: []const u8, probe: []const u8, probe_flag: []const u8) !void {
+        try shield();
         var space: Workspace = .{ .low = true };
         try space.open(parent, "selftest-low");
         defer space.close();
@@ -795,14 +798,20 @@ pub fn sharedFolder(path: []const u8) Error!void {
 }
 
 /// A folder open to this user, the system and the container only; nothing is
-/// inherited from above. An existing one gets the same permissions again.
-fn makeFolder(path: []const u8, sid: *anyopaque, writable: bool) Error!void {
+/// inherited from above. An existing one gets the same permissions again, with
+/// all below it: an earlier run may have been on the other level. No `sid`:
+/// for the level Low. Windows refuses a program of low integrity every write
+/// where a container has an entry of its own, whatever the label says.
+fn makeFolder(path: []const u8, sid: ?*anyopaque, writable: bool) Error!void {
     var user_buf: [200]u8 = undefined;
     var box_buf: [200]u8 = undefined;
     const user = try userSid(&user_buf);
-    const box = try sidText(sid, &box_buf);
+    const box = if (sid) |s| try sidText(s, &box_buf) else "";
     var text: [700]u8 = undefined;
-    const sddl = std.fmt.bufPrint(&text, "D:P(A;OICI;FA;;;{s})(A;OICI;FA;;;SY)(A;OICI;{s};;;{s})", .{ user, if (writable) "0x1301bf" else "0x1200a9", box }) catch return error.ContainerFailed;
+    const sddl = (if (sid != null)
+        std.fmt.bufPrint(&text, "D:P(A;OICI;FA;;;{s})(A;OICI;FA;;;SY)(A;OICI;{s};;;{s})", .{ user, if (writable) "0x1301bf" else "0x1200a9", box })
+    else
+        std.fmt.bufPrint(&text, "D:P(A;OICI;FA;;;{s})(A;OICI;FA;;;SY)", .{user})) catch return error.ContainerFailed;
     var sddl_w: [sys.path_max + 1]u16 = undefined;
     const z = try child.wide(sddl, &sddl_w);
     var descriptor: ?*anyopaque = null;
@@ -816,7 +825,13 @@ fn makeFolder(path: []const u8, sid: *anyopaque, writable: bool) Error!void {
     // Ours from an earlier run, or something else in its place?
     const info = try sys.stat(path);
     if (!info.directory or info.reparse) return error.AccessDenied;
-    if (Win.SetFileSecurityW(p.ptr, 0x80000004, descriptor.?) == 0) return error.AccessDenied;
+    var acl: ?*anyopaque = null;
+    var there: c_int = 0;
+    var usual: c_int = 0;
+    if (Win.GetSecurityDescriptorDacl(descriptor.?, &there, &acl, &usual) == 0 or there == 0) return error.ContainerFailed;
+    // SE_FILE_OBJECT; PROTECTED_DACL and DACL_SECURITY_INFORMATION; goes down
+    // to what is there.
+    if (Win.SetNamedSecurityInfoW(p.ptr, 1, 0x80000004, null, null, acl, null) != 0) return error.AccessDenied;
 }
 
 /// The kernel's own container token with no capability at all. Made directly,
@@ -855,6 +870,18 @@ fn lowToken() Error!*anyopaque {
     var label: Label = .{ .sid = sid.?, .attributes = 0x20 };
     if (Win.SetTokenInformation(token.?, 25, &label, @sizeOf(Label) + Win.GetLengthSid(sid.?)) == 0) return error.ContainerFailed;
     return token.?;
+}
+
+/// Windows keeps programs of low integrity from writing to the memory of
+/// others, not from ending them: that right counts as executing. With this
+/// label the studio refuses them everything.
+fn shield() Error!void {
+    var wide_buf: [sys.path_max + 1]u16 = undefined;
+    var descriptor: ?*anyopaque = null;
+    if (Win.ConvertStringSecurityDescriptorToSecurityDescriptorW((try child.wide("S:(ML;;NWNRNX;;;ME)", &wide_buf)).ptr, 1, &descriptor, null) == 0) return error.ContainerFailed;
+    defer _ = Win.LocalFree(descriptor);
+    // This process, LABEL_SECURITY_INFORMATION.
+    if (Win.SetKernelObjectSecurity(@ptrFromInt(std.math.maxInt(usize)), 0x10, descriptor.?) == 0) return error.ContainerFailed;
 }
 
 /// Programs of low integrity may write in this folder and in all below it,
@@ -968,12 +995,13 @@ const Win = struct {
     extern "advapi32" fn ConvertSidToStringSidW(*anyopaque, *?[*:0]u16) callconv(.winapi) c_int;
     extern "advapi32" fn ConvertStringSidToSidW([*:0]const u16, *?*anyopaque) callconv(.winapi) c_int;
     extern "advapi32" fn ConvertStringSecurityDescriptorToSecurityDescriptorW([*:0]const u16, u32, *?*anyopaque, ?*u32) callconv(.winapi) c_int;
-    extern "advapi32" fn SetFileSecurityW([*:0]const u16, u32, *anyopaque) callconv(.winapi) c_int;
     extern "advapi32" fn OpenProcessToken(*anyopaque, u32, *?*anyopaque) callconv(.winapi) c_int;
     extern "advapi32" fn CreateRestrictedToken(*anyopaque, u32, u32, ?*anyopaque, u32, ?*anyopaque, u32, ?*anyopaque, *?*anyopaque) callconv(.winapi) c_int;
     extern "advapi32" fn SetTokenInformation(*anyopaque, u32, *anyopaque, u32) callconv(.winapi) c_int;
     extern "advapi32" fn GetLengthSid(*anyopaque) callconv(.winapi) u32;
     extern "advapi32" fn GetSecurityDescriptorSacl(*anyopaque, *c_int, *?*anyopaque, *c_int) callconv(.winapi) c_int;
+    extern "advapi32" fn SetKernelObjectSecurity(*anyopaque, u32, *anyopaque) callconv(.winapi) c_int;
+    extern "advapi32" fn GetSecurityDescriptorDacl(*anyopaque, *c_int, *?*anyopaque, *c_int) callconv(.winapi) c_int;
     extern "advapi32" fn SetNamedSecurityInfoW([*:0]const u16, u32, u32, ?*anyopaque, ?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.winapi) u32;
     extern "advapi32" fn GetTokenInformation(*anyopaque, u32, *anyopaque, u32, *u32) callconv(.winapi) c_int;
     extern "kernel32" fn CreateDirectoryW([*:0]const u16, ?*SecurityAttributes) callconv(.winapi) c_int;
