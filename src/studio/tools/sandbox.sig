@@ -166,6 +166,9 @@ pub const Run = struct {
     limits: Limits = .{},
     cancel: ?*const Cancel = null,
     observer: ?Observer = null,
+    /// Added to the environment, in place of what has the same name; at
+    /// most 8.
+    vars: []const child.Var = &.{},
 };
 
 /// One chat's private folder: `work` (the program's own), `in` (copies of
@@ -248,7 +251,7 @@ pub const Sandbox = struct {
     status: Status = .{},
     process: child.Child = .{},
     base: child.Base = .{},
-    vars: [32]child.Var = undefined,
+    vars: [48]child.Var = undefined,
     out_buf: [1 << 20]u8 = undefined,
     err_buf: [1 << 20]u8 = undefined,
     python_buf: [sys.path_max]u8 = undefined,
@@ -397,6 +400,17 @@ pub const Sandbox = struct {
         for ([_][]const u8{ "TEMP", "TMP", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA" }) |name| {
             self.vars[n] = .{ .name = name, .value = launch.directory };
             n += 1;
+        }
+        const own = n;
+        for (request.vars[0..@min(request.vars.len, 8)]) |v| {
+            for (self.vars[0..own]) |*old| {
+                if (!std.ascii.eqlIgnoreCase(old.name, v.name)) continue;
+                old.value = v.value;
+                break;
+            } else {
+                self.vars[n] = v;
+                n += 1;
+            }
         }
         launch.environment = self.vars[0..n];
         defer self.process.close();

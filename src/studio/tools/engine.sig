@@ -37,6 +37,8 @@ pub const Engine = struct {
     /// The chat's private folder.
     workspace: ?*const sandbox.Workspace = null,
     limits: sandbox.Limits = .{},
+    /// For the environment of code.
+    vars: []const @import("child.sig").Var = &.{},
     observer: ?sandbox.Observer = null,
     web: ?*web.Web = null,
     web_options: web.Options = .{},
@@ -221,6 +223,7 @@ pub const Engine = struct {
             .limits = limits,
             .cancel = cancel,
             .observer = self.observer,
+            .vars = self.vars,
         });
         var w: std.Io.Writer = .fixed(&self.out);
         // The end first: it must not be lost when the output is long.
