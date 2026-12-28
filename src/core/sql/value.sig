@@ -127,6 +127,11 @@ pub const Session = struct {
     /// read as one (a number meeting a string is its text). Off:
     /// PostgreSQL's rules.
     sqlite_semantics: bool = false,
+    /// The statement is a translated MySQL one (docs/SQL_MYSQL_DIALECT.md):
+    /// INSERT / UPDATE OR IGNORE and REPLACE are read, ON CONFLICT DO
+    /// UPDATE takes every unique key, an identity column given NULL or 0
+    /// is AUTO_INCREMENT. Off for every PostgreSQL statement.
+    mysql: bool = false,
     /// Values of $1..$n while an EXECUTEd SQL prepared statement runs
     /// ([Config.statement_parameters]Cell of the Database; tx-session lane).
     params: ?*const anyopaque = null,

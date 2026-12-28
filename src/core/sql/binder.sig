@@ -11273,9 +11273,10 @@ pub fn Binder(comptime config: types.Config) type {
                             break :blk .any;
                         };
                 }
-            } else if (conflict.action == .update) {
+            } else if (conflict.action == .update and !context.session.mysql) {
                 return (if (conflict.at != 0) failAt(context, error.Syntax, conflict.at) else fail(context, error.Syntax)).message("ON CONFLICT DO UPDATE requires inference specification or constraint name", .{}).hint("For example, ON CONFLICT (column_name).", .{}).raise();
             } else {
+                // (ON DUPLICATE KEY UPDATE reads this way too: any key.)
                 out.arbiter = .any;
             }
             out.action = conflict.action;
@@ -29000,7 +29001,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     // SQLite's INSERT OR action: a syntax error under
                     // PostgreSQL's rules (OR is reserved there).
-                    if (insert.or_action != .none and !context.session.sqlite_semantics) return error.Syntax;
+                    if (insert.or_action != .none and !context.session.sqlite_semantics and !context.session.mysql) return error.Syntax;
                     bound.* = .{ .insert = .{ .table = index, .count = count, .rows = insert.rows, .row_count = insert.row_count, .replace = insert.replace, .or_action = insert.or_action } };
                     const out = &bound.insert;
                     for (0..count) |position| out.mapping[position] = @intCast(mapping[position]);
@@ -29118,7 +29119,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // An inheritance parent's UPDATE reaches its children
                     // through Database.familyMutation, one member at a time.
                     if (!family and !update.only and hasChildren(context, entry.oid)) return error.UnsupportedStatement;
-                    if (update.or_action != .none and !context.session.sqlite_semantics) return error.Syntax;
+                    if (update.or_action != .none and !context.session.sqlite_semantics and !context.session.mysql) return error.Syntax;
                     bound.* = .{ .update = .{ .table = index, .values = @splat(none), .where = none, .key = none, .or_action = update.or_action } };
                     const out = &bound.update;
                     var with_env: CteEnv = .{};
