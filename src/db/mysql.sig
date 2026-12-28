@@ -2,7 +2,7 @@
 //!
 //! The owner supplies input/output storage and a serialized database adapter.
 //! Without configureAuthentication the endpoint is local trust: empty
-//! mysql_native_password responses only. With it, logins use
+//! passwords only (mysql_native_password or caching_sha2_password). With it, logins use
 //! caching_sha2_password against SCRAM-SHA-256 verifiers (scram.Source):
 //! - offerTls advertises CLIENT_SSL; an SSLRequest returns Reply.start_tls
 //!   and the owner switches the socket to TLS before delivering more bytes.
@@ -522,7 +522,9 @@ pub fn Session(comptime DB: type) type {
             self.user_len = length;
             const database_ok = response.database.len == 0 or useDatabase(db, response.database);
             const auth = self.auth orelse {
-                if (response.auth.len != 0) {
+                // libmysqlclient's caching_sha2_password sends an empty
+                // password as one zero byte.
+                if (response.auth.len != 0 and !equal(response.auth, "\x00")) {
                     try writer.failure(1045, "28000", "RAMSQL local trust accepts empty passwords only");
                     return false;
                 }
@@ -530,8 +532,8 @@ pub fn Session(comptime DB: type) type {
                     try writer.failure(1049, "42000", "Unknown database; use ramsql");
                     return false;
                 }
-                if (response.plugin) |plugin| if (plugin.len != 0 and !equal(plugin, "mysql_native_password")) {
-                    try writer.failure(1251, "08004", "Only mysql_native_password with an empty password is available");
+                if (response.plugin) |plugin| if (plugin.len != 0 and !equal(plugin, "mysql_native_password") and !equal(plugin, caching_sha2)) {
+                    try writer.failure(1251, "08004", "Only mysql_native_password and caching_sha2_password with an empty password are available");
                     return false;
                 };
                 try self.welcome(db, writer);
