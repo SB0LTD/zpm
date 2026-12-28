@@ -1574,7 +1574,7 @@ pub fn Session(comptime DB: type) type {
                     return;
                 },
                 .transaction => {},
-                .unprepare => |handle| self.front.known = self.prepared.remove(handle),
+                .unprepare => |id| self.front.known = self.prepared.remove(id),
                 .finished => {
                     if (self.cursors_due) self.closeCursors(db);
                     self.cursors_due = false;

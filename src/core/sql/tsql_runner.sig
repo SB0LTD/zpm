@@ -1670,8 +1670,8 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                 .error_procedure => if (caught != null and caught.?.procedure.len != 0) try out.string(caught.?.procedure.slice()) else try out.put("CAST(NULL AS text)"),
                 .xact_state => try out.put(if (self.doomed) "CAST('-1' AS smallint)" else if (self.trancount != 0) "CAST(1 AS smallint)" else "CAST(0 AS smallint)"),
                 .suser_sname, .suser_name, .original_login, .user_name => try out.put("CAST(CURRENT_USER AS text)"),
-                .host_name => try told(out, &self.workstation),
-                .app_name => try told(out, &self.application),
+                .host_name => try loginText(out, &self.workstation),
+                .app_name => try loginText(out, &self.application),
                 .getansinull => try number(out, 1),
             }
         }
@@ -1681,7 +1681,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             return @truncate(conn.id);
         }
 
-        fn told(out: *Out, text: *const errors.Text(errors.name_bytes)) translate.Error!void {
+        fn loginText(out: *Out, text: *const errors.Text(errors.name_bytes)) translate.Error!void {
             if (text.len == 0) return out.put("CAST(NULL AS text)");
             return out.string(text.slice());
         }

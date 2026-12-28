@@ -70575,6 +70575,8 @@ pub fn Database(comptime config: Config) type {
 
         fn describeBody(self: *Self, slot: ?u16, source: []const u8, result: *Result) Error!void {
             self.installRole();
+            // As a run does: the connection brought its own session.
+            self.session.tsql = self.tsql_mode;
             // Enum labels and domains resolve while binding (domains lane).
             self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_keys = &enumKeysHook, .enum_oid = &enumOidHook, .base_input = &baseInputHook };
             self.session.domains = &self.domain_hook;
