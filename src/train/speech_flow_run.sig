@@ -625,7 +625,7 @@ pub fn Run(comptime Coder: type) type {
             r.phase("evaluating", "Speaking a sample");
             const ask: flow.Ask = .{ .letters = r.sample_letters, .seed = r.s.seed };
             // About two frames for a token, as the model's own program ends it.
-            const most = @min(sample_frames, 6 * r.sample_letters.len + 10);
+            const most: usize = @min(sample_frames, 6 * r.sample_letters.len + 10);
             const out = r.sample_sound[0 .. most * flow.frame];
             const got = (if (r.on_card) flow.speak(&r.bench, r.engine.list(), &ask, out) else flow.speak(&r.bench, r.hosts(), &ask, out)) catch |e| {
                 if (e == error.Stopped) return;
@@ -642,7 +642,7 @@ pub fn Run(comptime Coder: type) type {
             const s = &r.s;
             if (r.where == .processor) return "as it was told to";
             const three = r.n.three();
-            for (three) |m| if (card_model.refusal(&m.shape)) |why| return r.stay("{s}", .{why});
+            for (three) |m| if (card_model.refusal(&m.shape, most, false)) |why| return r.stay("{s}", .{why});
             r.card.openAt(r.which) catch |e| return r.stay("{s}", .{switch (e) {
                 error.NoDriver, error.NoCard => "there is no NVIDIA card with its driver",
                 error.TooOld => "the NVIDIA card is older than the RTX 30 series",

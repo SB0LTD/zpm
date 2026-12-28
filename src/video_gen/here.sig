@@ -39,7 +39,7 @@ pub const Dense = struct {
     outputs: usize = 0,
     inputs: usize = 0,
 
-    pub fn open(file: *const files.Gguf, name: []const u8, outputs: usize, inputs: usize, biased: bool) weights.Error!Dense {
+    pub fn open(file: *const files.Gguf, name: []const u8, outputs: usize, inputs: usize, biased: bool) files.Error!Dense {
         var full: weights.Name = .{};
         var self: Dense = .{ .outputs = outputs, .inputs = inputs };
         self.matrix = try file.tensor(try full.of("{s}.weight", .{name}), &.{ outputs, inputs });

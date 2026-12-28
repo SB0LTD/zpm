@@ -952,7 +952,7 @@ pub const Engine = struct {
         const from, const kind, const added = try e.partsOf(x);
         const items = at.out * at.in / 16;
         if (format.block()) |t| {
-            try e.d.run(.practise, items / 2, args(.{ from, added, e.wide }, .{ kind, if (t == .q4_0) 4 else 8 }, .{}));
+            try e.d.run(.practise, items / 2, args(.{ from, added, e.wide }, .{ kind, @as(u32, if (t == .q4_0) 4 else 8) }, .{}));
             return e.wide;
         }
         const k = format.kind().?;

@@ -223,7 +223,7 @@ pub const Coder = struct {
             defer map.close();
             // Both begin where the higher one begins to be heard.
             const high = try recording(map.bytes, rate, &Static.high);
-            const n = @min(high.len / converter.frame_out, converter.max_voice);
+            const n: usize = @min(high.len / converter.frame_out, converter.max_voice);
             if (n < converter.min_voice) return error.TooShort;
             const Reader = struct {
                 x: []const f32,

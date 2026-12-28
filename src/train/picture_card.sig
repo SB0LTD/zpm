@@ -646,7 +646,7 @@ pub const Engine = struct {
 /// 8, are copied.
 /// False when there is something that is no number.
 pub fn pack(bits: Bits, pool: *Pool, from: matrix.Rows(f32), rows: usize, cols: usize, to: []u8) bool {
-    if (bits == .four) return load.pack(pool, from, rows, cols, to);
+    if (bits == .four) return load.pack(pool, from, rows, cols, .q4_0, to);
     if (bits == .six) return packSix(pool, from, rows, cols, to);
     std.debug.assert(bits == .eight);
     const Job = struct {

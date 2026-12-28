@@ -120,6 +120,7 @@ pub const Engine = struct {
     small: [3]u64 = @splat(0),
     length_at: u64 = 0,
     sums: u64 = 0,
+    alike_bytes: u64 = 0,
     gradients: u64 = 0,
     gradient_bytes: usize = 0,
     stage: []u8 = &.{},

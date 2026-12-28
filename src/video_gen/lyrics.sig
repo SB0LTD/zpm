@@ -484,7 +484,7 @@ const Row = struct {
     scale: [width]f32,
     shift: [width]f32,
 
-    fn open(file: *const files.Gguf, comptime name: []const u8, args: anytype) weights.Error!Row {
+    fn open(file: *const files.Gguf, comptime name: []const u8, args: anytype) files.Error!Row {
         var self: Row = undefined;
         var full: weights.Name = .{};
         (try file.tensor(try full.of(name ++ ".weight", args), &.{width})).read(0, &self.scale);
@@ -509,7 +509,7 @@ pub const Reader = struct {
     last: Dense = .{},
 
     /// The names are those convert.sig gives.
-    pub fn open(self: *Reader, file: *const files.Gguf, outputs: usize) weights.Error!void {
+    pub fn open(self: *Reader, file: *const files.Gguf, outputs: usize) files.Error!void {
         const table = try file.shape("sound.words.weight");
         self.rows = @intCast(table[0]);
         if (self.rows < piece_count) return weights.wrong("there are {d} rows for {d} pieces of words", .{ self.rows, piece_count });

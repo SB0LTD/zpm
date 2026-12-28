@@ -1929,7 +1929,7 @@ pub const Run = struct {
         try w.writeAll("},\"types\":[");
         var it = types.iterator();
         var first = true;
-        while (it.next()) |x| try listed(w, &first, x);
+        while (it.next()) |x| try listed(w, &first, @tagName(x));
         try w.writeAll("],\"question\":");
         if (r.learn.one_question) try r.learn.question.write(w) else try w.writeAll("null");
         const t = &r.decider.totals;

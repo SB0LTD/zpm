@@ -853,7 +853,7 @@ pub const Loaded = struct {
         if (l.model.eyes) |e| for (e.blocks) |*x| for (&x.linear) |*o| if (o.a != model.no_param) {
             if (a.kind != .dora) return l.blame("this start of an adapter is not for the layers that see{s}", "", error.NothingToTrain);
             var bad: std.atomic.Value(bool) = .init(false);
-            l.pool.each(o.out, &Row{ .from = o.weight.plain, .cols = o.in, .small = false, .what = .dora, .to = &.{}, .lengths = l.params[o.length].w, .bad = &bad });
+            l.pool.each(o.out, &Row{ .from = o.weight.plain, .cols = o.in, .small = null, .what = .dora, .to = &.{}, .lengths = l.params[o.length].w, .bad = &bad });
             if (bad.load(.acquire)) {
                 l.why = not_numbers;
                 return error.WeightsBroken;

@@ -87,7 +87,9 @@ const Set = struct {
         return out;
     }
     fn same(a: *const Set, b: *const Set) bool {
-        return a.ascii == b.ascii and a.n == b.n and std.mem.eql([2]u21, a.wide[0..a.n], b.wide[0..b.n]);
+        if (a.ascii != b.ascii or a.n != b.n) return false;
+        for (a.wide[0..a.n], b.wide[0..b.n]) |x, y| if (x[0] != y[0] or x[1] != y[1]) return false;
+        return true;
     }
 };
 

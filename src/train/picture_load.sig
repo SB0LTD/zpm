@@ -97,7 +97,7 @@ pub fn rowsOf(memory: *Memory, t: Tensor, cols: usize) Error!matrix.Rows(f32) {
     var r: matrix.Rows(f32) = .{ .ptr = t.bytes.ptr, .stride = cols };
     switch (t.kind) {
         .f32 => {},
-        .i8, .f8 => return .of((try vector(memory, t)).ptr, cols),
+        .i8, .f8, .f8_wide, .f4, .nf4, .u4_halves => return .of((try vector(memory, t)).ptr, cols),
         .f16 => r.kind = .f16,
         .bf16 => r.kind = .bf16,
         .q8_0, .q6_k => {

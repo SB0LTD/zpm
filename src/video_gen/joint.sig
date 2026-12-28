@@ -115,7 +115,7 @@ pub const Tower = struct {
         return file.has("sound.head.weight");
     }
 
-    pub fn open(self: *Tower, f: *const files.Gguf) weights.Error!void {
+    pub fn open(self: *Tower, f: *const files.Gguf) files.Error!void {
         self.width = @intCast((try f.shape("sound.0.own.q.weight"))[0]);
         self.film = @intCast((try f.shape("blocks.0.self_attn.q.weight"))[0]);
         const w = self.width;

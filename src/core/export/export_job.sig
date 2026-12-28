@@ -390,7 +390,7 @@ pub const Job = struct {
                 .lfm3 => "LFM3",
                 .qwen35 => "Qwen3.5",
                 .qwen4exp => "Qwen4",
-                .llama, .qwen2, .qwen3, .qwen2moe, .qwen3moe, .granitemoe => null,
+                .llama, .qwen2, .qwen3, .qwen2moe, .qwen3moe, .granite, .granitemoe, .phi3, .gemma2, .gemma3 => null,
             };
             if (runs) |engine| for (o.qualities) |q| switch (q) {
                 .q4_k_m, .q4_k_s, .q6_k => if (c.arch == .qwen4exp) try j.note("The built-in Qwen4 engine runs its own mixed files only; {s} files are for other programs.", .{q.label()}),
