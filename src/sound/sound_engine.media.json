@@ -961,6 +961,70 @@
      "usual": 0
     }
    ]
+  },
+  {
+   "id": "habibi",
+   "name": "Habibi, Arabic dialects",
+   "license": "Apache-2.0",
+   "note": "Speaks standard Arabic, Egyptian, Algerian, Iraqi and Moroccan with a copied voice, from half to twice the speed at the same pitch.",
+   "tip": "Choose a saved voice of five to twelve seconds with its words. It sounds best if the voice speaks the same dialect.",
+   "path": "C:\\Just-Things\\Projects\\Models\\habibi",
+   "memory_mb": 3000,
+   "tasks": [
+    "speech"
+   ],
+   "languages": [
+    "ar"
+   ],
+   "clone": true,
+   "voice_text": true,
+   "min_speed": 0.5,
+   "max_speed": 2,
+   "options": [
+    {
+     "id": "dialect",
+     "name": "Dialect",
+     "help": "Each dialect is a model of its own: the studio offers to fetch it when it is not here, and loads anew after a change.",
+     "kind": "choice",
+     "choices": [
+      "Standard Arabic",
+      "Egyptian",
+      "Algerian",
+      "Iraqi",
+      "Moroccan"
+     ]
+    },
+    {
+     "id": "steps",
+     "name": "Steps",
+     "help": "More steps take longer and are sometimes cleaner.",
+     "kind": "number",
+     "min": 5,
+     "max": 64,
+     "step": 1,
+     "usual": 32
+    },
+    {
+     "id": "guidance",
+     "name": "Closeness to the voice",
+     "help": "High keeps closer to the voice and the words, 0 is twice as fast and less sure.",
+     "kind": "number",
+     "min": 0,
+     "max": 4,
+     "step": 0.1,
+     "usual": 2
+    },
+    {
+     "id": "pitch",
+     "name": "Pitch in half tones",
+     "help": "Moves the result: 12 is an octave higher. Far moves sound made.",
+     "kind": "number",
+     "min": -12,
+     "max": 12,
+     "step": 1,
+     "usual": 0
+    }
+   ]
   }
  ]
 }

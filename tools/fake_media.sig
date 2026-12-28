@@ -201,6 +201,8 @@ fn tell(r: *const media.Run) !void {
     if (r.seconds) |x| try b.print(", {d} s", .{x});
     if (r.strength) |x| try b.print(", change {d}", .{x});
     if (r.task == .edit_speech) try b.print(", now: {s}", .{r.voice_text});
+    if (option(r, "dialect").len != 0) try b.print(", dialect {s}, its words: {s}", .{ option(r, "dialect"), r.voice_text });
+    if (r.speed) |x| try b.print(", speed {d}", .{x});
     try say(.{ .note = .{ .id = r.id, .text = b.buffered() } });
 }
 

@@ -4,7 +4,8 @@
 //! (sound_engine_voices.sig) and taken apart (sound_engine_stems.sig), sounds
 //! and scenes from a description (sound_engine_scenes.sig), songs sung by
 //! another voice (sound_engine_singer.sig), recordings in a voice that was
-//! trained with RVC (sound_engine_rvc.sig), on an NVIDIA card, as a child
+//! trained with RVC (sound_engine_rvc.sig), texts in a dialect of Arabic
+//! (sound_engine_dialects.sig), on an NVIDIA card, as a child
 //! process: the protocol of src/core/media_protocol.sig on standard
 //! input and output, logs on standard error.
 //!
@@ -33,6 +34,7 @@ const teller = @import("sound_engine_teller.sig");
 const scenes = @import("sound_engine_scenes.sig");
 const singer = @import("sound_engine_singer.sig");
 const rvc = @import("sound_engine_rvc.sig");
+const dialects = @import("sound_engine_dialects.sig");
 const Pool = @import("task_pool").Pool;
 
 pub const gen = sound.gen;
@@ -177,6 +179,8 @@ pub const Loaded = struct {
     singer: bool = false,
     /// The trained voices of sound_engine_rvc.sig.
     rvc: bool = false,
+    /// The Arabic of sound_engine_dialects.sig.
+    dialects: bool = false,
 
     pub fn drop(self: *Loaded) void {
         self.which = null;
@@ -194,6 +198,8 @@ pub const Loaded = struct {
         self.singer = false;
         if (self.rvc) rvc.close();
         self.rvc = false;
+        if (self.dialects) dialects.close();
+        self.dialects = false;
         if (self.card) Static.card.close();
         self.card = false;
         if (self.memory) |m| System.give(m);
@@ -232,7 +238,7 @@ pub const Static = struct {
     var source: [(max_edit + 1) * rate]f32 = undefined;
     var result: [(max_edit + 1) * rate + 2 * talk.max_frames * talk.frame_out]f32 = undefined;
     var message: [400]u8 = undefined;
-    const no_memory: gen.device.Card.Memory = .{ .free = 0, .total = 0 };
+    pub const no_memory: gen.device.Card.Memory = .{ .free = 0, .total = 0 };
 };
 const media_cast = sound.script.max_speakers;
 var models_folder: []const u8 = "";
@@ -483,6 +489,8 @@ pub const Options = struct {
     protect: ?f64 = null,
     envelope: ?f64 = null,
     speaker_number: ?f64 = null,
+    // Arabic.
+    dialect: []const u8 = "",
 };
 const Copy = enum { automatic, exactly, colour, instructed };
 const copies = [_]struct { []const u8, Copy }{ .{ "Automatic", .automatic }, .{ "Exactly, with its words", .exactly }, .{ "Only the sound of the voice", .colour }, .{ "By instruction", .instructed } };
@@ -589,6 +597,7 @@ fn work(job: *Job) !void {
     if (scenes.isOne(m)) return scenes.work(job, which);
     if (singer.isOne(m)) return singer.work(job, which);
     if (rvc.isOne(m)) return rvc.work(job, which);
+    if (dialects.isOne(m)) return dialects.work(job, which);
     if (r.task == .music) return music.work(job, which);
     if (r.task == .convert) return voices.work(job, which);
     if (r.task == .separate) return stems.work(job, which);
