@@ -11,6 +11,8 @@
 // has (see `outline`).
 
 const std = @import("std");
+/// Fonts with cubic outlines, made into what is read here.
+pub const cff = @import("cff.sig");
 
 pub const Font = struct {
     data: []const u8,
@@ -905,4 +907,8 @@ test "a contour of off-curve points only starts between its last and first" {
         .{ 100, 100, 50, 100 },
         .{ 0, 100, 0, 50 },
     }, path.at[0..path.n]);
+}
+
+test {
+    _ = cff;
 }

@@ -663,6 +663,92 @@ test "too many rules for too many elements" {
     const s = Out.b[0..Out.n];
     try std.testing.expect(std.mem.indexOf(u8, s, "too many rules") != null and std.mem.indexOf(u8, s, "alive") != null);
 }
+const Fonts = struct {
+    const face = @import("kit_face");
+    var bad: [8 << 10]u8 = undefined;
+};
+test "the same font out of WOFF and out of WOFF2" {
+    var a = js.heap.Arena{ .region = try js.heap.Region.reserve(256 << 20) };
+    defer a.region.release();
+    var work = js.heap.Arena{ .region = try js.heap.Region.reserve(256 << 20) };
+    defer work.region.release();
+    // Libre Barcode 39 (Open Font License), whose second form keeps the shapes
+    // apart by what they are of; the first has its tables as they are.
+    const old = @embedFile("samples/barcode.woff");
+    const new = @embedFile("samples/barcode.woff2");
+    const first = Fonts.face.Face.open(try woff.open(old, &a, &work), 0) orelse return error.NoFont;
+    const second = Fonts.face.Face.open(try woff.open(new, &a, &work), 0) orelse return error.NoFont;
+    try std.testing.expectEqual(first.font.num_glyphs, second.font.num_glyphs);
+    var shapes: usize = 0;
+    for (0..first.font.num_glyphs) |i| {
+        const g: u16 = @intCast(i);
+        try std.testing.expectEqual(first.font.advance(g), second.font.advance(g));
+        const box = first.font.glyphBox(g);
+        try std.testing.expectEqual(box, second.font.glyphBox(g));
+        shapes += @intFromBool(box != null);
+        // Point by point.
+        var p: Seen = .{};
+        var q: Seen = .{};
+        first.font.outline(g, &p, Seen.Matrix{}, 0);
+        second.font.outline(g, &q, Seen.Matrix{}, 0);
+        try std.testing.expectEqual(p.sum, q.sum);
+    }
+    try std.testing.expect(shapes > 20);
+    // Damage: an error or a font, and nothing worse.
+    for ([_][]const u8{ old, new }) |whole| {
+        var i: usize = 0;
+        while (i < whole.len) : (i += 5) {
+            const mark = a.used;
+            if (woff.open(whole[0..i], &a, &work)) |_| {} else |_| {}
+            for ([_]u8{ 0, 0xff, whole[i] ^ 0x10 }) |value| {
+                const b = Fonts.bad[0..whole.len];
+                @memcpy(b, whole);
+                b[i] = value;
+                const got = woff.open(b, &a, &work) catch continue;
+                const f = Fonts.face.Face.open(got, 0) orelse continue;
+                for (0..@min(f.font.num_glyphs, 40)) |g| {
+                    var p: Seen = .{};
+                    f.font.outline(@intCast(g), &p, Seen.Matrix{}, 0);
+                }
+            }
+            a.used = mark;
+        }
+    }
+}
+/// A path that only remembers what it was told.
+const Seen = struct {
+    const Matrix = struct {
+        a: f32 = 1,
+        b: f32 = 0,
+        c: f32 = 0,
+        d: f32 = 1,
+        tx: f32 = 0,
+        ty: f32 = 0,
+        pub fn mul(x: @This(), _: @This()) @This() {
+            return x;
+        }
+    };
+    xform: Matrix = .{},
+    sum: u64 = 0,
+    fn tell(s: *Seen, k: u64, x: f32, y: f32) void {
+        s.sum = s.sum *% 0x100000001b3 +% k;
+        s.sum = s.sum *% 0x100000001b3 +% @as(u32, @bitCast(x + 0.0));
+        s.sum = s.sum *% 0x100000001b3 +% @as(u32, @bitCast(y + 0.0));
+    }
+    pub fn moveTo(s: *Seen, x: f32, y: f32) void {
+        s.tell(1, x, y);
+    }
+    pub fn lineTo(s: *Seen, x: f32, y: f32) void {
+        s.tell(2, x, y);
+    }
+    pub fn quadTo(s: *Seen, cx: f32, cy: f32, x: f32, y: f32) void {
+        s.tell(3, cx, cy);
+        s.tell(4, x, y);
+    }
+    pub fn close(s: *Seen) void {
+        s.sum = s.sum *% 0x100000001b3 +% 5;
+    }
+};
 test {
     _ = woff;
     _ = @import("brotli.sig");

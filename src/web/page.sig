@@ -1311,9 +1311,9 @@ pub const Page = struct {
                     var b: [500]u8 = undefined;
                     return p.say(.@"error", std.fmt.bufPrint(&b, "The font {s} is damaged or of a kind that is not known here.", .{q.url[0..@min(q.url.len, 400)]}) catch unreachable);
                 };
-                t.bytes = bytes;
+                t.bytes = quadratic(bytes, &p.mem, &p.work) catch return vm.outOfMemory();
                 t.state = .new;
-                if (p.text.face(@intCast(q.id)) == null) p.say(.warn, "A font with outlines in the CFF format is not supported in this viewer; another font is used instead.");
+                if (p.text.face(@intCast(q.id)) == null) p.say(.warn, "A font whose letters can not be read in this viewer; another font is used instead.");
             },
             .module => |i| {
                 const m = &p.mods.items[i];
@@ -1325,6 +1325,17 @@ pub const Page = struct {
                 try p.tryModules();
             },
         }
+    }
+    /// A font with outlines in the CFF format gets the other kind; any other
+    /// one stays as it is.
+    fn quadratic(bytes: []const u8, a: *Arena, work: *Arena) error{OutOfMemory}![]const u8 {
+        const cff = @import("kit_face").cff;
+        if (!cff.needed(bytes)) return bytes;
+        const mark = work.used;
+        defer work.used = mark;
+        const w = &(try work.alloc(cff.Work, 1))[0];
+        const made = cff.convert(bytes, try work.alloc(u8, cff.roomFor(bytes.len)), w) catch return bytes;
+        return a.dupe(made);
     }
     fn missed(p: *Page, what: []const u8, address: []const u8, a: Answer) void {
         var b: [800]u8 = undefined;
