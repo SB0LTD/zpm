@@ -19196,13 +19196,19 @@ pub fn Binder(comptime config: types.Config) type {
 
         const Int4Source = union(enum) { table: usize, query: u16 };
 
-        /// Admit fixed TDS INT4 only from bound expressions that cannot
-        /// produce NULL. The relation map contains only direct, non-extended
-        /// FROM items. Conversions and general expressions remain nullable.
+        /// The answer tells a SQL Server client which columns cannot be NULL.
+        fn tellsNullability(context: *const Context) bool {
+            return context.dialect == .tds or context.session.tsql == .identity;
+        }
+
+        /// What cannot be NULL in a SQL Server client's result: columns
+        /// declared NOT NULL and INT constants. The relation map contains
+        /// only direct, non-extended FROM items. Conversions and general
+        /// expressions remain nullable.
         fn fixedInt4(context: *const Context, relations: []const ?Int4Source, id: u16) bool {
             if (id == none) return false;
             const node = context.node(id);
-            if (node.ty != .int4 or node.planned_null) return false;
+            if (node.planned_null or (node.ty != .int4 and node.kind != .column)) return false;
             return switch (node.kind) {
                 .int_literal => true,
                 .unary => signedLiteral(context, id) != null,
@@ -19282,7 +19288,7 @@ pub fn Binder(comptime config: types.Config) type {
                         out.names[out.count] = column.name;
                         out.types[out.count] = data_type;
                         out.typmods[out.count] = if (context.session.tsql == .identity and column.domain != 0) tsqlIdentity(context, column.domain) orelse column.typmod else column.typmod;
-                        if (context.dialect == .tds and fixedInt4(context, &.{origin}, id))
+                        if (tellsNullability(context) and fixedInt4(context, &.{origin}, id))
                             out.non_null_columns.set(out.count);
                         out.count += 1;
                     }
@@ -19325,7 +19331,7 @@ pub fn Binder(comptime config: types.Config) type {
                 out.names[out.count] = if (target.alias) |alias| toName(context, alias) else targetName(context, target.expr);
                 out.types[out.count] = types.dataTypeOf(context.node(target.expr).ty);
                 out.typmods[out.count] = outputTypmod(context, target.expr);
-                if (context.dialect == .tds and fixedInt4(context, &.{origin}, target.expr))
+                if (tellsNullability(context) and fixedInt4(context, &.{origin}, target.expr))
                     out.non_null_columns.set(out.count);
                 out.count += 1;
             }
@@ -27759,7 +27765,7 @@ pub fn Binder(comptime config: types.Config) type {
             try lowerGroupSetCalls(context,id);
             try lowerWindows(context,id);
             if (q.order_count != 0) try lowerDistinctSets(context,id);
-            if (context.dialect == .tds and !p.grouped and p.window_count == 0) {
+            if (tellsNullability(context) and !p.grouped and p.window_count == 0) {
                 var direct: [config.relations]?Int4Source = @splat(null);
                 for (p.sources[0..p.source_count], 0..) |operand, index| {
                     if (operand.group_end != none) {

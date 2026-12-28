@@ -62,8 +62,10 @@ pub const Out = struct {
         self.len += value.len;
     }
 
-    /// The text from `mark` on moves before the text from `at` on.
-    pub fn moveBefore(self: *Out, at: usize, mark: usize) void {
+    /// The text from `mark` on moves before the text from `at` on, a space
+    /// between them.
+    pub fn moveBefore(self: *Out, at: usize, mark: usize) error{OutputFull}!void {
+        if (self.bytes[at] != ' ' and self.bytes[self.len - 1] != ' ') try self.raw(" ");
         std.mem.rotate(u8, self.bytes[at..self.len], mark - at);
     }
 
@@ -212,6 +214,8 @@ pub fn Translator(comptime Host: type) type {
         addressed: ?usize = null,
         /// inserted. and deleted. name the row's images (OUTPUT).
         images: bool = false,
+        /// The image this statement's rows do not have.
+        no_image: []const u8 = "",
         /// Where each engine statement but the last ends in `out` (step).
         steps: [max_steps]u32 = undefined,
         step_count: usize = 0,
@@ -227,6 +231,8 @@ pub fn Translator(comptime Host: type) type {
         definition_bytes: [4096]u8 = undefined,
         /// The FROM clause an UPDATE or DELETE reads its rows from.
         from_position: usize = 0,
+        /// FOR BROWSE: the client asks where the columns come from.
+        browse: bool = false,
 
         // ---- small helpers --------------------------------------------------
 
@@ -261,12 +267,14 @@ pub fn Translator(comptime Host: type) type {
             self.joined = false;
             self.addressed = null;
             self.images = false;
+            self.no_image = "";
             self.step_count = 0;
             self.statement_start = position;
             self.field_count = 0;
             self.computed_count = 0;
             self.computed_next = 0;
             self.from_position = 0;
+            self.browse = false;
         }
 
         pub fn source(self: *const Self) []const u8 {
@@ -351,8 +359,8 @@ pub fn Translator(comptime Host: type) type {
 
         // ---- names ----------------------------------------------------------
 
-        /// Reads `[server.][database.][schema.]name`, `database..name` or
-        /// `@name`.
+        /// Reads `[server.][database.][schema.]name`, `database..name`,
+        /// `..name` or `@name`.
         pub fn object(self: *Self, buffer: *NameBuffer) Error!Object {
             const src = self.lx.source;
             var parts: [4][]const u8 = undefined;
@@ -362,15 +370,16 @@ pub fn Translator(comptime Host: type) type {
             while (true) {
                 if (count == parts.len) return error.Syntax;
                 if (count == 3) return self.unsupported("a linked server name");
+                if (token.symbol(src, ".")) {
+                    // `a..b`, `..b`: the part between is the default one.
+                    parts[count] = "";
+                    count += 1;
+                    token = try self.lx.next();
+                    continue;
+                }
                 parts[count] = try lexer.nameOf(token, src, &buffer[count]);
                 count += 1;
                 if (!try self.lx.takeSymbol(".")) break;
-                if (try self.peekSymbol(".")) {
-                    if (count == parts.len) return error.Syntax;
-                    parts[count] = "";
-                    count += 1;
-                    try self.lx.expectSymbol(".");
-                }
                 token = try self.lx.next();
             }
             return .{
@@ -1505,7 +1514,12 @@ pub fn Translator(comptime Host: type) type {
                         try self.lx.expectSymbol(")");
                         return;
                     };
-                    try self.identityOf(table, "pg_sequence_last_value");
+                    // Before the first row it is the seed.
+                    try self.put("COALESCE (");
+                    try self.identityOf(table, "pg_sequence_last_value", "");
+                    try self.put(",");
+                    try self.identityOf(table, "( pg_sequence_parameters", ").start_value");
+                    try self.put(")");
                 },
                 .session_context => {
                     try self.put("current_setting ( 'tsql_context.' || lower (");
@@ -1525,9 +1539,9 @@ pub fn Translator(comptime Host: type) type {
             self.shape = .other;
         }
 
-        /// The identity column's sequence through `call`, as numeric(38, 0).
-        pub fn identityOf(self: *Self, table: usize, call: []const u8) Error!void {
-            return writeIdentity(self.host, self.out, table, call);
+        /// `call` of the identity column's sequence, as numeric(38, 0).
+        pub fn identityOf(self: *Self, table: usize, call: []const u8, after: []const u8) Error!void {
+            return writeIdentity(self.host, self.out, table, call, after);
         }
 
         /// Skips one value, up to a "," or ")" outside parentheses.
@@ -1898,11 +1912,14 @@ pub fn Translator(comptime Host: type) type {
                 }
             }
             const body_end = self.out.len;
-            if (try self.lx.take("ORDER")) {
+            const ordered = try self.lx.take("ORDER");
+            if (block.limit.ties and !ordered) return self.unsupported("TOP ... WITH TIES without ORDER BY");
+            if (ordered) {
                 try self.lx.expect("BY");
                 try self.orderKeys(.{ .block = block, .plain = combined or block.distinct });
             }
             if (try self.lx.take("OFFSET")) {
+                if (block.limit.position != null) return self.unsupported("TOP in the same query as OFFSET");
                 try self.put("OFFSET CAST (");
                 try self.expression();
                 try self.put("AS bigint )");
@@ -1921,6 +1938,7 @@ pub fn Translator(comptime Host: type) type {
             if (try self.peekIs("FOR") and (try self.lx.second()).is(self.lx.source, "BROWSE")) {
                 _ = try self.lx.next();
                 _ = try self.lx.next();
+                self.browse = true;
             }
             try self.skipOption();
             self.derived_end = block.item_end;
@@ -1939,9 +1957,11 @@ pub fn Translator(comptime Host: type) type {
                 try self.put("LIMIT ( SELECT CAST ( ceil ( count (*) * (");
                 try self.again(position, topValue);
                 try self.put(") / 100.0 ) AS bigint ) FROM (");
-                const length = body_end - body;
+                // CREATE TABLE ... AS of an INTO is not part of the query.
+                const from = if (self.into) @max(body, self.into_start + self.into_length) else body;
+                const length = body_end - from;
                 if (length > self.out.bytes.len - self.out.len) return error.OutputFull;
-                @memcpy(self.out.bytes[self.out.len..][0..length], self.out.bytes[body..body_end]);
+                @memcpy(self.out.bytes[self.out.len..][0..length], self.out.bytes[from..body_end]);
                 self.out.len += length;
                 return self.put(") AS _all )");
             }
@@ -2012,9 +2032,9 @@ pub fn Translator(comptime Host: type) type {
                 try self.put(if (temporary(name)) "CREATE TEMPORARY TABLE" else "CREATE TABLE");
                 try self.tableName(name);
                 try self.put("AS");
+                try self.out.moveBefore(start, mark);
                 self.into_start = start;
                 self.into_length = self.out.len - mark;
-                self.out.moveBefore(start, mark);
                 self.into = true;
             }
             const sources = self.source_count;
@@ -2038,7 +2058,7 @@ pub fn Translator(comptime Host: type) type {
                 const mark = self.out.len;
                 try self.put(name[0..item.alias_len]);
                 try self.out.raw(".ctid AS _ctid ,");
-                self.out.moveBefore(address_mark, mark);
+                try self.out.moveBefore(address_mark, mark);
             }
             if (try self.lx.take("WHERE")) {
                 try self.put("WHERE");
@@ -2212,7 +2232,24 @@ pub fn Translator(comptime Host: type) type {
                 }
             }
             if (json) try self.put("CAST (");
+            const only = try self.lx.peek();
+            const mark = self.out.len;
             try self.expression();
+            if (only.kind == .variable and self.lx.position == only.end) {
+                // An INT variable is written as a number, which a client
+                // would be told is never NULL (binder.sig, fixedInt4).
+                const written = std.mem.trim(u8, self.out.bytes[mark..self.out.len], " ");
+                if (std.mem.indexOfNone(u8, written, "0123456789") == null) {
+                    try self.wrap(mark, " CAST (", "AS integer )");
+                } else if (self.host.variableSpec(only.text(self.lx.source)[1..])) |spec| {
+                    // Of the variable's length, where a constant has none.
+                    if (spec.kind.character()) {
+                        try self.wrap(mark, " CAST (", "AS");
+                        try self.valueType(spec);
+                        try self.put(")");
+                    }
+                }
+            }
             if (json) try self.put("AS json )");
             if (key) try self.put(")");
         }
@@ -2593,7 +2630,7 @@ pub fn Translator(comptime Host: type) type {
                 try self.put(", _u._v AS");
                 try self.columnName(null, value);
                 try self.put("FROM");
-                self.out.moveBefore(start, end);
+                try self.out.moveBefore(start, end);
                 try self.put("AS _p CROSS JOIN LATERAL ( VALUES");
                 var items: Lexer = .{ .source = src, .position = list };
                 try items.expectSymbol("(");
@@ -2652,7 +2689,7 @@ pub fn Translator(comptime Host: type) type {
                     if (!try items.takeSymbol(",")) break;
                 }
                 try self.put("FROM");
-                self.out.moveBefore(start, end);
+                try self.out.moveBefore(start, end);
                 try self.put("AS _p");
                 if (groups != 0) {
                     try self.put("GROUP BY");
@@ -2825,7 +2862,7 @@ pub fn Translator(comptime Host: type) type {
             if (wrapped) try self.put("|| ']'");
             if (rooted) try self.put("|| '}'");
             try self.put("AS \"JSON_F52E2B61-18A1-11d1-B105-00805F49916B\" FROM (");
-            self.out.moveBefore(start, end);
+            try self.out.moveBefore(start, end);
             try self.put(") AS _j");
             if (self.depth == 1) try self.put("HAVING count (*) > 0");
         }
@@ -2912,6 +2949,7 @@ pub fn Translator(comptime Host: type) type {
                 };
             }
             const token = try self.lx.peek();
+            if (token.is(src, "INSERT")) self.no_image = "deleted" else if (token.is(src, "DELETE")) self.no_image = "inserted";
             if (token.is(src, "INSERT")) return self.insertStatement(start);
             if (token.is(src, "UPDATE")) return self.updateStatement(start);
             if (token.is(src, "DELETE")) return self.deleteStatement(start);
@@ -3084,6 +3122,20 @@ pub fn Translator(comptime Host: type) type {
             const start = self.lx.position;
             const src = self.lx.source;
             const first = try self.lx.peek();
+            if (self.no_image.len != 0) {
+                // PostgreSQL's NEW and OLD are NULL there.
+                var look = self.lx;
+                while (true) {
+                    const token = try look.next();
+                    if (token.symbol(src, "(")) {
+                        _ = try look.skipGroup();
+                        continue;
+                    }
+                    if (token.kind == .eof or token.symbol(src, ",") or token.symbol(src, ";")) break;
+                    if (token.is(src, "FROM") or token.is(src, "VALUES") or token.is(src, "SELECT") or token.is(src, "WHERE") or token.is(src, "INTO")) break;
+                    if (token.is(src, self.no_image) and (try look.peek()).symbol(src, ".")) return self.unsupported("This row image in the OUTPUT of an INSERT or DELETE");
+                }
+            }
             if ((first.is(src, "inserted") or first.is(src, "deleted")) and self.lx.position < src.len) {
                 var look = self.lx;
                 _ = try look.next();
@@ -3325,7 +3377,7 @@ pub fn Translator(comptime Host: type) type {
                 } else try self.assignedSkip(assigned);
                 if (!try self.lx.takeSymbol(",")) break;
             }
-            self.out.moveBefore(address_mark, list_mark);
+            try self.out.moveBefore(address_mark, list_mark);
             if (limit.position != null) try self.limitClause(.{ .limit = limit }, address_mark);
             try self.put(") AS _s WHERE _t.ctid = _s._c");
             // UPDATE t AS _t SET ...
@@ -3348,7 +3400,7 @@ pub fn Translator(comptime Host: type) type {
                 if (!try self.lx.takeSymbol(",")) break;
                 try self.put(",");
             }
-            self.out.moveBefore(head, update_mark);
+            try self.out.moveBefore(head, update_mark);
             self.lx.position = end;
             try self.skipOption();
             return .{ .rows = try self.returning(output, start) };
@@ -3483,14 +3535,14 @@ pub fn Translator(comptime Host: type) type {
             const mark = self.out.len;
             try self.put(qualifier[0..target.alias_len]);
             try self.out.raw(if (target.cte != null) "._ctid" else ".ctid");
-            self.out.moveBefore(list, mark);
+            try self.out.moveBefore(list, mark);
             if (limit.position != null) try self.limitClause(.{ .limit = limit }, list);
             try self.put(")");
             const delete = self.out.len;
             try self.put("DELETE FROM");
             try self.baseName(table, name);
             try self.put("AS _t");
-            self.out.moveBefore(head, delete);
+            try self.out.moveBefore(head, delete);
             try self.skipOption();
             return .{ .rows = try self.returning(output, start) };
         }
@@ -3636,8 +3688,9 @@ const windows_zones = [_][2][]const u8{
     .{ "Egypt Standard Time", "Africa/Cairo" },
 };
 
-/// The identity column of `table` through its sequence and `call`.
-pub fn writeIdentity(host: anytype, out: *Out, table: usize, call: []const u8) Error!void {
+/// The identity column of `table` through its sequence: `call`(sequence)
+/// `after`.
+pub fn writeIdentity(host: anytype, out: *Out, table: usize, call: []const u8, after: []const u8) Error!void {
     var index: usize = 0;
     while (host.column(table, index)) |column| : (index += 1) if (column.identity) {
         try out.put("CAST (");
@@ -3658,7 +3711,9 @@ pub fn writeIdentity(host: anytype, out: *Out, table: usize, call: []const u8) E
         try out.string(text.text());
         try out.put(",");
         try out.string(column.name);
-        return out.put(") AS regclass ) ) AS numeric ( 38 , 0 ) )");
+        try out.put(") AS regclass ) )");
+        try out.put(after);
+        return out.put("AS numeric ( 38 , 0 ) )");
     };
     try out.put("CAST ( NULL AS numeric )");
 }

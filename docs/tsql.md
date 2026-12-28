@@ -21,11 +21,13 @@ bound exactly as before.
 ## Running a batch
 
 ```zig
-const Runner = Store.Connection.TsqlRunner; // about 300 KiB a session
+const Runner = Store.Connection.TsqlRunner; // about 85 KiB a session
 var runner: Runner = .{};                    // one per session, never moved
 var scratch: Runner.Scratch = .{};           // one per thread is enough
+var memory: Runner.Memory = .{};             // 192 KiB, lent to a batch
 
-runner.start(&conn, batch_text);             // the text stays until .finished
+// The text and the buffers stay until .finished.
+runner.start(&conn, batch_text, .{ .buffers = memory.buffers() });
 try runner.declare("@id", "int", "42");      // parameters: type, engine text
 while (true) switch (try runner.next(&conn, &scratch, &result)) {
     .rows => {
@@ -36,6 +38,9 @@ while (true) switch (try runner.next(&conn, &scratch, &result)) {
     .message => |info| {},                   // PRINT, RAISERROR below 11
     .failure => |failure| {},                // number, severity, state, line
     .return_status => |status| {},           // of a procedure the batch called
+    .statement => |next| {},                 // the SELECT that runs next
+    .unprepare => |handle| {},               // sp_unprepare: set runner.known
+    .transaction => |rolled_back| {},        // it began or ended
     .paused => {},                           // a long loop: let others run
     .finished => break,
 };
@@ -45,9 +50,22 @@ const out = runner.value("@id");             // OUTPUT parameters
 `error.WouldBlock` means the running statement waits for a lock. Nothing is
 lost: call `next` again when the connection is ready. `reset` is
 sp_reset_connection, `cancel` an attention. `Raw.tsql.Runner(Store, options)`
-sets other capacities; an argument of an EXEC holds up to 36864 bytes.
+sets other capacities. A wire layer that needs buffers of its own only
+between two batches can lend them in place of a `Memory`; an argument of an EXEC holds up to 36864 bytes.
 `Connection.runs_tsql` tells the TDS codec (`src/db/tds.sig`) to run its
 batches, sp_executesql and procedure calls this way.
+
+A batch can also be asked what it would answer. `.preview = true` in the
+request, or SET FMTONLY ON in the session, gives each SELECT's columns with
+no rows and writes nothing; both branches of an IF are read. With
+`.undeclared = true` unknown variables become `$1`, `$2`, ... up to the first
+statement (`undeclaredName`). `.statement` comes before such a SELECT, and
+before one that asks for browse mode (FOR BROWSE, SET NO_BROWSETABLE ON), with
+the text the engine reads: between `open` and `close` it can be described,
+declared as a cursor, or traced to its tables. `.scoped = true` takes back the
+SET options a call's text changes.
+
+A procedure's creation needs the store's `wall_clock`, for `create_date`.
 
 ## What it keeps where
 
@@ -96,7 +114,11 @@ it ran.
   follow ROLLBACK, and #temp tables made in a procedure last until the
   session ends. SELECT INTO does not carry IDENTITY over.
 - SELECT @v = an expression of @v over several rows is refused.
-- A failed INSERT may move SCOPE_IDENTITY().
+- A failed INSERT may move SCOPE_IDENTITY(). It is NULL after an explicit
+  identity value that the sequence had already passed.
+- Every column of an OUTPUT clause is described as nullable. OUTPUT without
+  INTO works on a table with triggers too (SQL Server: error 334).
+- sys.databases has one row, the login's database.
 
 Refused with an error that names it: cursors, GOTO, T-SQL functions,
 triggers and types, table-valued parameters, INSERT ... EXEC, MERGE TOP,

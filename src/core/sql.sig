@@ -5032,6 +5032,10 @@ pub fn Database(comptime config: Config) type {
             return self.tables[table].name.slice();
         }
 
+        pub fn tsqlTableOid(self: *const Self, table: usize) u32 {
+            return self.tables[table].oid;
+        }
+
         /// The table's schema, empty for a temporary one.
         pub fn tsqlTableSchema(self: *const Self, slot: ?u16, table: usize) []const u8 {
             const name = self.tables[table].name.slice();

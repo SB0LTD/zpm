@@ -12,8 +12,13 @@
 //! that outlives a call is in Runner; what only one call needs is in
 //! Scratch, which every session of a thread can share.
 //!
-//! The caller owns both, neither may move while a batch runs, and the
-//! batch's text has to stay until `.finished`.
+//! The caller owns both and the Buffers, none may move while a batch runs,
+//! and the batch's text has to stay until `.finished`.
+//!
+//! The runner can also tell what a text would answer without running it: SET
+//! FMTONLY ON does so for a session, `Request.preview` for one text. Each
+//! SELECT then answers with its columns and no rows, both branches of an IF
+//! and one pass of a WHILE are read, and nothing is written.
 const std = @import("std");
 const lexer = @import("tsql_lexer.sig");
 const blocks_of = @import("tsql_blocks.sig");
@@ -51,7 +56,7 @@ pub const Isolation = enum {
     repeatable_read,
     serializable,
 
-    fn begin(self: Isolation) []const u8 {
+    pub fn begin(self: Isolation) []const u8 {
         return switch (self) {
             .read_committed => "BEGIN ISOLATION LEVEL READ COMMITTED",
             .repeatable_read => "BEGIN ISOLATION LEVEL REPEATABLE READ",
@@ -73,9 +78,28 @@ pub const Event = union(enum) {
     failure: *const Failure,
     /// What a procedure the batch itself called returned.
     return_status: i32,
+    /// The statement that comes next answers with rows, and the client wants
+    /// to know more of its columns (SET NO_BROWSETABLE ON, FOR BROWSE, a
+    /// preview): its text as the engine reads it, between `open` and
+    /// `close`. It runs with the next call of `next`.
+    statement: Statement,
+    /// EXEC sp_unprepare: set `known` to whether the wire layer had such a
+    /// handle.
+    unprepare: i64,
+    /// The client's transaction began, or ended; true: it was rolled back.
+    /// One that ends without this was rolled back by an error.
+    transaction: bool,
     /// A long loop lets others run: call `next` again.
     paused,
     finished,
+};
+
+pub const Statement = struct {
+    text: []const u8,
+    /// The client asked for the tables and keys (browse mode).
+    browse: bool,
+    /// Nothing follows in the batch.
+    last: bool,
 };
 
 /// Engine statements one `next` runs before it pauses.
@@ -90,6 +114,40 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
         pub const Result = Connection.Result;
         const Raw = @FieldType(Store, "database");
         const Mode = @FieldType(Raw, "tsql_mode");
+
+        /// What a running batch keeps its texts and values in. `start` takes
+        /// them, and they are free again after `.finished` (an OUTPUT
+        /// parameter's value is read before), so a wire layer can lend what
+        /// it needs only between two batches.
+        pub const Buffers = struct {
+            text: *[options.text_bytes]u8,
+            values: *[options.value_bytes]u8,
+            sources: *[options.source_bytes]u8,
+        };
+
+        /// Buffers for a caller that has nothing to lend.
+        pub const Memory = struct {
+            text: [options.text_bytes]u8 = undefined,
+            values: [options.value_bytes]u8 = undefined,
+            sources: [options.source_bytes]u8 = undefined,
+
+            pub fn buffers(self: *Memory) Buffers {
+                return .{ .text = &self.text, .values = &self.values, .sources = &self.sources };
+            }
+        };
+
+        /// How one text is run.
+        pub const Request = struct {
+            buffers: Buffers,
+            /// A call's text: the SET options it changes come back after it.
+            scoped: bool = false,
+            /// Tell the columns of its answers, run nothing (always scoped).
+            preview: bool = false,
+            /// A preview up to the first statement that uses parameters:
+            /// names nobody declared are written `$n` (`undeclaredName`).
+            undeclared: bool = false,
+        };
+
         pub const Translation = translate.Translator(Host);
         const Ddl = Translation.Ddl;
 
@@ -103,15 +161,24 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             }
 
             pub fn variable(self: *Host, name: []const u8, out: *Out) translate.Error!void {
-                const index = self.runner.find(name) orelse {
-                    self.runner.missing.set(name);
-                    return error.UndeclaredVariable;
+                const runner = self.runner;
+                const index = runner.find(name) orelse blk: {
+                    if (!runner.undeclared or runner.frame_count != 1) {
+                        runner.missing.set(name);
+                        return error.UndeclaredVariable;
+                    }
+                    const added = try runner.addVariable(0, name, .{}, std.math.maxInt(usize));
+                    runner.undeclared_count += 1;
+                    runner.variables[added].place = runner.undeclared_count;
+                    break :blk added;
                 };
-                return self.runner.writeVariable(index, out);
+                if (runner.variables[index].place != 0) return out.print(" ${d}", .{runner.variables[index].place});
+                return runner.writeVariable(index, out);
             }
 
             pub fn variableSpec(self: *Host, name: []const u8) ?Spec {
                 const index = self.runner.find(name) orelse return null;
+                if (self.runner.variables[index].place != 0) return null;
                 return self.runner.variables[index].spec;
             }
 
@@ -173,7 +240,24 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             room: u32 = 0,
             /// Where it is declared: a loop may pass there again.
             declared: u32 = 0,
+            /// `$place` of a parameter nobody declared; 0 for the others.
+            place: u16 = 0,
         };
+
+        /// The SET options a procedure or a call's text gives back.
+        const Settings = struct {
+            nocount: bool = false,
+            xact_abort: bool = false,
+            implicit_transactions: bool = false,
+            format_only: bool = false,
+            no_browsetable: bool = false,
+            close_cursors: bool = false,
+            isolation: Isolation = .read_committed,
+            text_size: i32 = std.math.maxInt(i32),
+        };
+
+        /// A table an identity value went into.
+        const Filled = struct { table: usize, oid: u32 };
 
         const FrameKind = enum { batch, dynamic, procedure };
 
@@ -187,14 +271,11 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             block_base: usize = 0,
             output_base: usize = 0,
             /// SCOPE_IDENTITY() of the caller.
-            identity: ?usize = null,
+            identity: ?Filled = null,
             /// EXEC @status = ...: the caller's variable.
             status: ?usize = null,
             /// The caller's SET options, which come back with it.
-            nocount: bool = false,
-            xact_abort: bool = false,
-            implicit_transactions: bool = false,
-            isolation: Isolation = .read_committed,
+            kept: Settings = .{},
             /// Between the items of a DECLARE.
             declaring: bool = false,
             /// The item of a table variable to read once more.
@@ -215,7 +296,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             used: bool = false,
         };
 
-        const Phase = enum { check, interpret, execute, rows, sending, done, message, failed, status, ending, finished };
+        const Phase = enum { check, interpret, execute, announce, rows, sending, done, message, failed, status, unprepare, unprepared, transaction, ending, finished };
 
         /// What follows the engine's last statement.
         const Action = enum {
@@ -224,6 +305,11 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
         };
 
         // ---- the batch being run
+        memory: Buffers = undefined,
+        scoped: bool = false,
+        preview: bool = false,
+        undeclared: bool = false,
+        undeclared_count: u16 = 0,
         phase: Phase = .finished,
         frames: [options.frames]Frame = undefined,
         frame_count: usize = 0,
@@ -233,15 +319,12 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
         variable_count: usize = 0,
         outputs: [max_outputs]Output = undefined,
         output_count: usize = 0,
-        values: [options.value_bytes]u8 = undefined,
         values_len: usize = 0,
-        sources: [options.source_bytes]u8 = undefined,
         sources_len: usize = 0,
         /// The statement's first byte in its frame's text.
         statement_at: usize = 0,
 
         // ---- the engine statements of the current one
-        text: [options.text_bytes]u8 = undefined,
         steps: [translate.max_steps + 1]u32 = undefined,
         step_count: usize = 0,
         step_at: usize = 0,
@@ -258,12 +341,20 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
         target_count: usize = 0,
         affected: usize = 0,
         inserted: ?usize = null,
+        browse: bool = false,
+        /// The caller has the statement's text (Event.statement).
+        told: bool = false,
         streaming: bool = false,
         last_batch: bool = true,
         ran: usize = 0,
         verb: []const u8 = "",
         count: ?u64 = null,
         status: i32 = 0,
+        handle: i64 = 0,
+        /// Event.transaction's answer.
+        undone: bool = false,
+        /// Event.unprepare's answer.
+        known: bool = false,
         exec_at: usize = 0,
         exec_status: ?usize = null,
         exec_name: errors.Text(errors.name_bytes) = .{},
@@ -289,14 +380,22 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
         nocount: bool = false,
         xact_abort: bool = false,
         implicit_transactions: bool = false,
+        /// SET FMTONLY ON: answers have their columns only.
+        format_only: bool = false,
+        /// SET NO_BROWSETABLE ON: answers name tables and keys.
+        no_browsetable: bool = false,
+        /// SET CURSOR_CLOSE_ON_COMMIT ON: for the wire layer's cursors.
+        close_cursors: bool = false,
         isolation: Isolation = .read_committed,
+        /// SET TEXTSIZE, which the wire layer cuts long values to.
+        text_size: i32 = std.math.maxInt(i32),
         /// Milliseconds; -1 waits for ever.
         lock_timeout: i32 = -1,
         identity_insert: ?usize = null,
         /// Explicit identity values went in: move the sequence after them.
         follow_identity: ?usize = null,
-        scope_identity: ?usize = null,
-        session_identity: ?usize = null,
+        scope_identity: ?Filled = null,
+        session_identity: ?Filled = null,
         /// What the client says of itself (LOGIN7), for HOST_NAME() and
         /// APP_NAME().
         workstation: errors.Text(errors.name_bytes) = .{},
@@ -308,11 +407,18 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
 
         /// A new batch. Its parameters are declared next (`declare`), then
         /// `next` runs it.
-        pub fn start(self: *Self, conn: *Connection, source: []const u8) void {
+        pub fn start(self: *Self, conn: *Connection, source: []const u8, request: Request) void {
+            self.memory = request.buffers;
+            self.preview = request.preview or request.undeclared;
+            self.scoped = request.scoped or self.preview;
+            self.undeclared = request.undeclared;
+            self.undeclared_count = 0;
+            self.unit = false;
+            self.begin_needed = false;
             // A failed statement undoes itself only; what more has to go is
             // decided in `raise`.
             conn.statement_rollback = true;
-            self.frames[0] = .{ .source = source };
+            self.frames[0] = .{ .source = source, .kept = self.settings() };
             self.frame_count = 1;
             self.block_count = 0;
             self.variable_count = 0;
@@ -336,7 +442,22 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             try self.setVariable(index, given_text);
         }
 
-        pub const Value = struct { spec: Spec, text: ?[]const u8 };
+        /// `name` is without its @.
+        pub const Value = struct { spec: Spec, text: ?[]const u8, name: []const u8 = "" };
+
+        /// Parameter `index` in the order they were declared, while the batch
+        /// runs and once it finished.
+        pub fn parameterAt(self: *const Self, index: usize) Value {
+            return .{ .spec = self.variables[index].spec, .text = self.textOf(index), .name = self.nameOf(index) };
+        }
+
+        /// The name (without its @) of `$n`, n from 1 to `undeclared_count`.
+        pub fn undeclaredName(self: *const Self, n: usize) []const u8 {
+            for (self.variables[0..self.variable_count], 0..) |*item, index| {
+                if (item.place == n) return self.nameOf(index);
+            }
+            return "";
+        }
 
         /// A variable of the batch itself, once it finished: OUTPUT
         /// parameters. The text is the engine's form.
@@ -344,27 +465,28 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             const bare = if (name.len != 0 and name[0] == '@') name[1..] else name;
             for (self.variables[0..self.variable_count], 0..) |*item, index| {
                 if (item.frame != 0 or !std.ascii.eqlIgnoreCase(self.nameOf(index), bare)) continue;
-                return .{ .spec = item.spec, .text = self.textOf(index) };
+                return .{ .spec = item.spec, .text = self.textOf(index), .name = self.nameOf(index) };
             }
             return null;
         }
 
-        /// sp_reset_connection: the session as it was after its login.
-        pub fn reset(self: *Self, conn: *Connection) void {
+        /// sp_reset_connection: the session as it was after its login, but
+        /// for its transaction when the client keeps that.
+        pub fn reset(self: *Self, conn: *Connection, keep_transaction: bool) void {
             if (conn.resultStreamActive()) conn.closeResultStream();
-            conn.rollbackTransaction() catch {};
             self.phase = .finished;
             self.frame_count = 0;
             self.ready = false;
-            self.trancount = 0;
-            self.tran_name = .{};
-            self.doomed = false;
+            if (!keep_transaction) {
+                conn.rollbackTransaction() catch {};
+                self.trancount = 0;
+                self.tran_name = .{};
+                self.doomed = false;
+            }
             self.rowcount = 0;
             self.error_number = 0;
-            self.nocount = false;
-            self.xact_abort = false;
-            self.implicit_transactions = false;
-            self.isolation = .read_committed;
+            self.scoped = false;
+            self.restore(.{});
             self.lock_timeout = -1;
             self.identity_insert = null;
             self.follow_identity = null;
@@ -380,8 +502,37 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             self.streaming = false;
             self.unit = false;
             self.begin_needed = false;
-            self.frame_count = 0;
+            self.unwind(0);
             self.phase = .finished;
+        }
+
+        fn settings(self: *const Self) Settings {
+            return .{
+                .nocount = self.nocount,
+                .xact_abort = self.xact_abort,
+                .implicit_transactions = self.implicit_transactions,
+                .format_only = self.format_only,
+                .no_browsetable = self.no_browsetable,
+                .close_cursors = self.close_cursors,
+                .isolation = self.isolation,
+                .text_size = self.text_size,
+            };
+        }
+
+        fn restore(self: *Self, kept: Settings) void {
+            self.nocount = kept.nocount;
+            self.xact_abort = kept.xact_abort;
+            self.implicit_transactions = kept.implicit_transactions;
+            self.format_only = kept.format_only;
+            self.no_browsetable = kept.no_browsetable;
+            self.close_cursors = kept.close_cursors;
+            self.isolation = kept.isolation;
+            self.text_size = kept.text_size;
+        }
+
+        /// The running text only tells what its statements would answer.
+        fn shapes(self: *const Self) bool {
+            return self.format_only or self.preview;
         }
 
         /// The batch's next event.
@@ -419,6 +570,10 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                     if (err == error.Raised) continue;
                     self.engineFailed(&call, err);
                 },
+                .announce => {
+                    self.phase = .execute;
+                    return .{ .statement = .{ .text = self.stepText(self.step_at), .browse = self.browse, .last = self.nothingFollows() } };
+                },
                 .rows => {
                     self.phase = .sending;
                     return .rows;
@@ -454,6 +609,25 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                     self.phase = .interpret;
                     return .{ .return_status = self.status };
                 },
+                .transaction => {
+                    self.phase = .interpret;
+                    return .{ .transaction = self.undone };
+                },
+                .unprepare => {
+                    self.known = false;
+                    self.phase = .unprepared;
+                    return .{ .unprepare = self.handle };
+                },
+                .unprepared => {
+                    self.phase = .interpret;
+                    if (self.known) {
+                        self.finishExec(0) catch |err| self.refused(&call, err);
+                        continue;
+                    }
+                    self.failure = .{ .number = 8179, .severity = 16, .state = 2 };
+                    self.failure.message.print("Could not find prepared statement with handle {d}.", .{self.handle});
+                    self.raise(&call, .statement);
+                },
                 .finished => return .finished,
             };
         }
@@ -487,7 +661,25 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
 
         // ---- running the engine's statements ---------------------------------
 
-        const Saved = @FieldType(Connection, "dialect");
+        pub const Saved = @FieldType(Connection, "dialect");
+
+        /// For a wire layer that asks the engine about a statement the runner
+        /// gave it, or runs one (a cursor): between them the engine reads
+        /// PostgreSQL's SQL and answers with SQL Server's types.
+        pub fn open(self: *Self, conn: *Connection) Saved {
+            self.mode = .identity;
+            return self.enter(conn);
+        }
+
+        pub fn close(conn: *Connection, saved: Saved) void {
+            leave(conn, saved);
+        }
+
+        /// Takes the engine's name of a column without one off a result a
+        /// wire layer got itself.
+        pub fn clean(result: *Result) void {
+            blankNames(result);
+        }
 
         /// The engine reads PostgreSQL's SQL with SQL Server's values while
         /// a statement of a batch runs.
@@ -540,7 +732,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
 
         fn stepText(self: *const Self, index: usize) []const u8 {
             const from = if (index == 0) 0 else self.steps[index - 1];
-            return std.mem.trim(u8, self.text[from..self.steps[index]], " ");
+            return std.mem.trim(u8, self.memory.text[from..self.steps[index]], " ");
         }
 
         fn execute(self: *Self, call: *const Call) anyerror!void {
@@ -575,8 +767,16 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             }
             while (self.step_at < self.step_count) {
                 const last = self.step_at + 1 == self.step_count;
+                if (last and !self.told and self.tellsText()) {
+                    self.told = true;
+                    self.phase = .announce;
+                    return;
+                }
                 const stream = last and self.action == .rows and !self.unit;
-                try self.run(call, self.stepText(self.step_at), stream);
+                if (last and self.action == .rows and self.shapes())
+                    try self.describe(call, self.stepText(self.step_at))
+                else
+                    try self.run(call, self.stepText(self.step_at), stream);
                 if (last) self.affected = switch (self.action) {
                     .rows => call.result.row_count,
                     else => call.result.affected_rows,
@@ -588,6 +788,34 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                 self.unit = false;
             }
             return self.completed(call);
+        }
+
+        /// Does the caller want the statement's text before it runs?
+        fn tellsText(self: *const Self) bool {
+            return switch (self.action) {
+                .rows => self.browse or self.shapes(),
+                .dml, .into => self.undeclared,
+                else => false,
+            };
+        }
+
+        /// The columns of a statement's answer, without its rows.
+        fn describe(self: *Self, call: *const Call, text: []const u8) anyerror!void {
+            const saved = self.enter(call.conn);
+            defer leave(call.conn, saved);
+            try call.conn.describe(text, call.result);
+            call.result.row_count = 0;
+        }
+
+        /// The statement at hand is the batch's last.
+        fn nothingFollows(self: *Self) bool {
+            if (self.frame_count != 1 or self.block_count != 0) return false;
+            var lx: Lexer = .{ .source = self.top().source, .position = self.top().position };
+            while (true) {
+                const token = lx.next() catch return false;
+                if (token.kind == .eof) return true;
+                if (!token.symbol(lx.source, ";")) return false;
+            }
         }
 
         /// Another session made it first.
@@ -605,7 +833,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             for (t.steps[0..t.step_count], 0..) |end, index| self.steps[index] = @intCast(end);
             self.step_count = t.step_count;
             const tail = if (self.step_count == 0) 0 else self.steps[self.step_count - 1];
-            if (std.mem.trim(u8, self.text[tail..written], " ").len != 0) {
+            if (std.mem.trim(u8, self.memory.text[tail..written], " ").len != 0) {
                 self.steps[self.step_count] = @intCast(written);
                 self.step_count += 1;
             }
@@ -616,12 +844,14 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                 self.needs[self.need_count] = spec;
                 self.need_count += 1;
             };
-            const uses_sys = t.need_count != 0 or std.mem.indexOf(u8, self.text[0..written], "sys.") != null;
+            const uses_sys = t.need_count != 0 or std.mem.indexOf(u8, self.memory.text[0..written], "sys.") != null;
             self.setup_at = if (uses_sys and !self.hasSys(call.conn)) 0 else null;
             const alone = self.step_count == 1 and self.need_count == 0 and self.setup_at == null;
             self.begin_needed = !alone and !call.conn.in_transaction;
             self.unit = false;
             self.inserted = null;
+            self.browse = false;
+            self.told = false;
             self.affected = 0;
             self.mode = .identity;
             self.action = action;
@@ -638,7 +868,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
         fn command(self: *Self, call: *const Call, text: []const u8, action: Action) anyerror!void {
             call.scratch.translator.step_count = 0;
             call.scratch.translator.need_count = 0;
-            call.scratch.out = .{ .bytes = &self.text };
+            call.scratch.out = .{ .bytes = self.memory.text };
             try call.scratch.out.put(text);
             try self.seal(call, action);
             // It opens or ends a transaction itself.
@@ -655,14 +885,14 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             switch (self.action) {
                 .rows => {
                     if (self.inserted) |table| {
-                        if (self.affected != 0) self.identityUsed(table);
+                        if (self.affected != 0) self.identityUsed(call.conn, table);
                     }
                     blankNames(result);
                     self.phase = .rows;
                 },
                 .dml, .into => {
                     if (self.inserted) |table| {
-                        if (self.affected != 0) self.identityUsed(table);
+                        if (self.affected != 0) self.identityUsed(call.conn, table);
                     }
                     self.rowcount = self.affected;
                     self.count = self.affected;
@@ -720,11 +950,13 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                     self.rowcount = 0;
                     self.trancount = 1;
                     try self.complete();
+                    self.turned(false);
                 },
                 .begin_implicit => {
                     // The statement that needed it comes now.
                     self.error_number = before;
                     self.trancount = 1;
+                    self.turned(false);
                 },
                 .commit_tran => {
                     self.rowcount = 0;
@@ -733,13 +965,15 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                     // COMMIT of a transaction the engine had given up.
                     if (result.command == .rollback) return self.refuse(call, 3930, 16, 1, "The current transaction cannot be committed: it failed before and was rolled back.", .{});
                     try self.complete();
+                    self.turned(false);
                 },
                 .rollback_tran => {
                     self.rowcount = 0;
                     self.trancount = 0;
                     self.tran_name = .{};
-                    try self.prepareAfterRollback(call);
+                    self.prepareAfterRollback(call);
                     try self.complete();
+                    self.turned(true);
                 },
                 .savepoint => {
                     self.rowcount = 0;
@@ -768,23 +1002,37 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                 .executed => try self.finishExec(0),
                 .identity => {
                     self.error_number = before;
-                    self.follow_identity = null;
+                    // The sequence stands where it did: nothing says what the
+                    // last row's value was.
+                    if (result.row_count == 0) self.forgetIdentity();
                 },
             }
         }
 
-        /// Settings that a ROLLBACK took back. SET waits for nothing; if one
-        /// fails the next batch sets them.
-        fn prepareAfterRollback(self: *Self, call: *const Call) anyerror!void {
-            const mode = self.mode;
-            defer self.mode = mode;
-            self.prepare(call) catch |err| if (err != error.WouldBlock) return err;
+        fn turned(self: *Self, undone: bool) void {
+            self.undone = undone;
+            self.phase = .transaction;
         }
 
-        fn identityUsed(self: *Self, table: usize) void {
-            self.scope_identity = table;
-            self.session_identity = table;
+        /// Settings that a ROLLBACK took back. SET waits for nothing; if one
+        /// fails the next batch sets them: the ROLLBACK itself is done.
+        fn prepareAfterRollback(self: *Self, call: *const Call) void {
+            const mode = self.mode;
+            defer self.mode = mode;
+            self.prepare(call) catch {};
+        }
+
+        fn identityUsed(self: *Self, conn: *const Connection, table: usize) void {
+            const filled: Filled = .{ .table = table, .oid = conn.store.database.tsqlTableOid(table) };
+            self.scope_identity = filled;
+            self.session_identity = filled;
             if (self.identity_insert != null and self.identity_insert.? == table) self.follow_identity = table;
+        }
+
+        /// @@IDENTITY and SCOPE_IDENTITY() are NULL again.
+        fn forgetIdentity(self: *Self) void {
+            self.scope_identity = null;
+            self.session_identity = null;
         }
 
         /// `SELECT @s = @s + x FROM t`: SQL Server documents its answer over
@@ -923,6 +1171,10 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             const details = &call.scratch.details;
             details.* = .{};
             if (conn.errorReport(err)) |report| details.take(report);
+            if (err == error.GeneratedAlways and details.table.len == 0) {
+                // The engine does not say which table it is.
+                if (self.inserted) |table| details.table.set(conn.store.database.tsqlTableName(table));
+            }
             details.verb = if (self.verb.len == 0) "INSERT" else self.verb;
             details.database = conn.databaseName();
             if (err == error.PrimaryKeyViolation) {
@@ -951,6 +1203,14 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                 self.error_number = self.failure.number;
                 self.settleEngine(conn, false);
                 self.phase = .failed;
+                return;
+            }
+            if (self.action == .identity and self.phase == .execute and (self.trancount == 0 or conn.transactionStatus() == 'T')) {
+                // The runner's own work after an INSERT that is done: the
+                // statement does not fail for it, and it is not tried again.
+                self.settleEngine(conn, true);
+                self.forgetIdentity();
+                self.phase = .interpret;
                 return;
             }
             if (self.action == .status and err == error.LockNotAvailable and self.phase == .execute) {
@@ -1091,8 +1351,8 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
 
         /// Keeps a text for as long as its frame runs.
         fn pushSource(self: *Self, text: []const u8) anyerror![]const u8 {
-            if (text.len > self.sources.len - self.sources_len) return error.WorkspaceCapacity;
-            const kept = self.sources[self.sources_len..][0..text.len];
+            if (text.len > self.memory.sources.len - self.sources_len) return error.WorkspaceCapacity;
+            const kept = self.memory.sources[self.sources_len..][0..text.len];
             @memcpy(kept, text);
             self.sources_len += text.len;
             return kept;
@@ -1115,10 +1375,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                 .output_base = self.output_count,
                 .identity = self.scope_identity,
                 .status = self.exec_status,
-                .nocount = self.nocount,
-                .xact_abort = self.xact_abort,
-                .implicit_transactions = self.implicit_transactions,
-                .isolation = self.isolation,
+                .kept = self.settings(),
             };
             frame.name.set(name);
             // Dynamic text reports the lines of its own.
@@ -1135,11 +1392,8 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             if (self.frame_count > 1) {
                 self.variable_count = frame.variable_base;
                 self.scope_identity = frame.identity;
-                self.nocount = frame.nocount;
-                self.xact_abort = frame.xact_abort;
-                self.implicit_transactions = frame.implicit_transactions;
-                self.isolation = frame.isolation;
             }
+            if (self.frame_count > 1 or self.scoped) self.restore(frame.kept);
             self.frame_count -= 1;
         }
 
@@ -1178,7 +1432,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             for (self.outputs[frame.output_base..self.output_count]) |output| {
                 // Its bytes would move if setVariable packed the values.
                 const bytes = self.variables[output.from].len + self.variables[output.to].name_len;
-                if (bytes > self.values.len - self.values_len) self.pack();
+                if (bytes > self.memory.values.len - self.values_len) self.pack();
                 try self.setVariable(output.to, self.textOf(output.from));
             }
             self.dropFrame();
@@ -1208,6 +1462,11 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                     self.block_count -= 1;
                     var lx: Lexer = .{ .source = frame.source, .position = frame.position };
                     if (try blocks_of.takeElse(&lx)) {
+                        if (self.shapes()) {
+                            // Both branches are read.
+                            frame.position = lx.position;
+                            return;
+                        }
                         try blocks_of.skipStatement(&lx, 0);
                         frame.position = lx.position;
                     }
@@ -1241,13 +1500,13 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
 
         fn nameOf(self: *const Self, index: usize) []const u8 {
             const item = &self.variables[index];
-            return self.values[item.start..][0..item.name_len];
+            return self.memory.values[item.start..][0..item.name_len];
         }
 
         fn textOf(self: *const Self, index: usize) ?[]const u8 {
             const item = &self.variables[index];
             if (item.is_null) return null;
-            return self.values[item.start + item.name_len ..][0..item.len];
+            return self.memory.values[item.start + item.name_len ..][0..item.len];
         }
 
         /// A variable of the running frame.
@@ -1269,16 +1528,16 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             try self.reserve(name.len);
             const index = self.variable_count;
             self.variables[index] = .{ .frame = @intCast(frame), .spec = spec, .start = @intCast(self.values_len), .name_len = @intCast(name.len), .room = 0, .declared = @intCast(@min(at, std.math.maxInt(u32))) };
-            @memcpy(self.values[self.values_len..][0..name.len], name);
+            @memcpy(self.memory.values[self.values_len..][0..name.len], name);
             self.values_len += name.len;
             self.variable_count += 1;
             return index;
         }
 
         fn reserve(self: *Self, bytes: usize) translate.Error!void {
-            if (bytes <= self.values.len - self.values_len) return;
+            if (bytes <= self.memory.values.len - self.values_len) return;
             self.pack();
-            if (bytes > self.values.len - self.values_len) return error.OutputFull;
+            if (bytes > self.memory.values.len - self.values_len) return error.OutputFull;
         }
 
         /// Moves the values together, in the order they lie in.
@@ -1294,7 +1553,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                 const item = &self.variables[best orelse break];
                 const length = item.name_len + item.len;
                 floor = item.start + item.name_len + item.room;
-                std.mem.copyForwards(u8, self.values[used..][0..length], self.values[item.start..][0..length]);
+                std.mem.copyForwards(u8, self.memory.values[used..][0..length], self.memory.values[item.start..][0..length]);
                 item.start = @intCast(used);
                 item.room = item.len;
                 used += length;
@@ -1314,12 +1573,12 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             if (kept.len > item.room) {
                 try self.reserve(item.name_len + kept.len);
                 const at = self.values_len;
-                std.mem.copyForwards(u8, self.values[at..][0..item.name_len], self.values[item.start..][0..item.name_len]);
+                std.mem.copyForwards(u8, self.memory.values[at..][0..item.name_len], self.memory.values[item.start..][0..item.name_len]);
                 item.start = @intCast(at);
                 item.room = @intCast(kept.len);
                 self.values_len = at + item.name_len + kept.len;
             }
-            std.mem.copyForwards(u8, self.values[item.start + item.name_len ..][0..kept.len], kept);
+            std.mem.copyForwards(u8, self.memory.values[item.start + item.name_len ..][0..kept.len], kept);
             item.len = @intCast(kept.len);
             item.is_null = false;
         }
@@ -1402,7 +1661,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                 .max_precision => try number(out, 38),
                 .datefirst => try number(out, 7),
                 .lock_timeout => try number(out, self.lock_timeout),
-                .textsize => try number(out, std.math.maxInt(i32)),
+                .textsize => try number(out, self.text_size),
                 .error_number => if (caught) |item| try number(out, item.number) else try out.put("CAST(NULL AS integer)"),
                 .error_severity => if (caught) |item| try number(out, item.severity) else try out.put("CAST(NULL AS integer)"),
                 .error_state => if (caught) |item| try number(out, item.state) else try out.put("CAST(NULL AS integer)"),
@@ -1432,9 +1691,14 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             return out.print("{d}", .{wanted});
         }
 
-        fn identity(host: *Host, out: *Out, table: ?usize) translate.Error!void {
-            const index = table orelse return out.put("CAST(NULL AS numeric)");
-            return translate.writeIdentity(host, out, index, "currval");
+        /// The value this session's last INSERT into the table took, NULL
+        /// once the table is gone.
+        fn identity(host: *Host, out: *Out, filled: ?Filled) translate.Error!void {
+            const last = filled orelse return out.put("CAST(NULL AS numeric)");
+            const schema = host.tableSchema(last.table);
+            const found = host.table(if (schema.len == 0) null else schema, host.tableName(last.table));
+            if (found == null or found.? != last.table or host.raw().tsqlTableOid(last.table) != last.oid) return out.put("CAST(NULL AS numeric)");
+            return translate.writeIdentity(host, out, last.table, "currval", "");
         }
 
         // ---- one statement ---------------------------------------------------
@@ -1449,7 +1713,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
         fn translation(self: *Self, call: *const Call, position: usize) *Translation {
             const scratch = call.scratch;
             scratch.host = .{ .runner = self, .conn = call.conn };
-            scratch.out = .{ .bytes = &self.text };
+            scratch.out = .{ .bytes = self.memory.text };
             const t = &scratch.translator;
             t.begin(&scratch.host, &scratch.out, self.top().source, position);
             t.statement_start = self.statement_at;
@@ -1470,7 +1734,15 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
         }
 
         fn interpret(self: *Self, call: *const Call) anyerror!void {
-            if (self.follow_identity) |table| return self.followIdentity(call, table);
+            if (self.follow_identity) |table| {
+                // Whatever comes of it, once is enough.
+                self.follow_identity = null;
+                self.followIdentity(call, table) catch {
+                    self.forgetIdentity();
+                    self.phase = .interpret;
+                };
+                return;
+            }
             const frame = self.top();
             var lx: Lexer = .{ .source = frame.source, .position = frame.position };
             // What an error message reads its place from.
@@ -1509,6 +1781,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                 if (token.symbol(src, "(")) return self.data(call, .select);
                 return error.Syntax;
             };
+            if (self.shapes() and try self.passed(known, lx)) return;
             switch (known) {
                 .select, .insert, .update, .delete, .merge, .with => return self.data(call, known),
                 .create, .alter, .drop, .truncate => return self.definition(call, known),
@@ -1527,6 +1800,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                     try t.condition();
                     try t.put("THEN '1' ELSE '0' END");
                     frame.position = t.lx.position;
+                    if (self.shapes()) return self.pushBlock(.then, self.statement_at);
                     return self.seal(call, if (known == .@"if") .condition else .loop_condition);
                 },
                 .begin => {
@@ -1593,6 +1867,33 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             }
         }
 
+        /// While only the shapes of answers are told: reads over a statement
+        /// that has none. `lx` stands before its first word.
+        fn passed(self: *Self, known: Verb, lx: Lexer) anyerror!bool {
+            const frame = self.top();
+            var look = lx;
+            _ = try look.next();
+            switch (known) {
+                .create, .alter, .drop, .truncate, .grant, .revoke => {
+                    if (known == .create or known == .alter) {
+                        if (try look.take("OR")) try look.expect("ALTER");
+                        if (try look.take("PROCEDURE") or try look.take("PROC")) frame.position = frame.source.len;
+                    }
+                    try self.passOver();
+                    try self.complete();
+                    self.count = null;
+                    self.phase = .done;
+                    return true;
+                },
+                .begin => if (!blocks_of.beginsTransaction(frame.source, try look.peek())) return false,
+                .print, .throw, .raiserror, .waitfor, .commit, .rollback, .save, .@"return", .@"break", .@"continue" => {},
+                else => return false,
+            }
+            try self.passOver();
+            try self.complete();
+            return true;
+        }
+
         fn leaveLoop(self: *Self, call: *const Call, again: bool) anyerror!void {
             const frame = self.top();
             while (self.topBlock()) |block| {
@@ -1635,8 +1936,10 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
         }
 
         fn data(self: *Self, call: *const Call, verb: Verb) anyerror!void {
-            if (try self.implicit(call, verb)) return;
-            if (verb != .select and verb != .with) try self.mayWrite(call);
+            if (!self.shapes()) {
+                if (try self.implicit(call, verb)) return;
+                if (verb != .select and verb != .with) try self.mayWrite(call);
+            }
             const t = self.translation(call, self.statement_at);
             const outcome = try t.statement();
             self.verb = switch (verb) {
@@ -1647,6 +1950,14 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                 else => if (outcome.inserted != null) "INSERT" else "UPDATE",
             };
             try self.settle(t);
+            if (self.shapes() and (outcome.targets != 0 or (!self.undeclared and (outcome.into or !outcome.rows)))) {
+                // Nothing to describe, and nothing is written.
+                self.rowcount = 0;
+                self.count = null;
+                try self.complete();
+                self.phase = .done;
+                return;
+            }
             if (outcome.targets != 0) {
                 self.target_count = outcome.targets;
                 for (t.targets[0..outcome.targets], 0..) |token, index| {
@@ -1659,8 +1970,10 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                 }
                 return self.seal(call, .select_into_variables);
             }
-            if (outcome.into or (verb == .with and !outcome.rows)) try self.mayWrite(call);
+            if (!self.shapes() and (outcome.into or (verb == .with and !outcome.rows))) try self.mayWrite(call);
+            const browsed = self.no_browsetable or t.browse;
             try self.seal(call, if (outcome.into) .into else if (outcome.rows) .rows else .dml);
+            self.browse = browsed;
             if (outcome.into) self.mode = .plain;
             self.inserted = outcome.inserted;
         }
@@ -1671,21 +1984,34 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             var index: usize = 0;
             const column = while (host.column(table, index)) |item| : (index += 1) {
                 if (item.identity) break item;
-            } else {
-                self.follow_identity = null;
-                return;
-            };
+            } else return;
             const name: translate.Object = .{ .schema = host.tableSchema(table), .name = host.tableName(table) };
-            try t.put("SELECT setval ( _s.s , GREATEST ( _s.m , pg_sequence_last_value ( _s.s ) ) ) FROM ( SELECT CAST ( pg_get_serial_sequence (");
+            // The farthest value of the table, when the sequence is not there
+            // yet; one below the seed does not count, as in SQL Server.
+            try t.put("SELECT setval ( CAST ( _s.s AS regclass ) , _s.m ) FROM ( SELECT _q.seqrelid AS s , _q.seqincrement AS i , _q.seqstart AS f , _q.seqmin AS a , _q.seqmax AS z , pg_sequence_last_value ( CAST ( _q.seqrelid AS regclass ) ) AS l ,");
+            try t.put("CASE WHEN _q.seqincrement > 0 THEN");
+            try self.farthest(call, t, name, column.name, "max");
+            try t.put("ELSE");
+            try self.farthest(call, t, name, column.name, "min");
+            try t.put("END AS m FROM pg_catalog.pg_sequence _q WHERE _q.seqrelid = CAST ( CAST ( pg_get_serial_sequence (");
             try t.quotedObject(name, name.name);
             try t.put(",");
             try call.scratch.out.string(column.name);
-            try t.put(") AS regclass ) AS s , ( SELECT max (");
-            try call.scratch.out.name(column.name);
-            try t.put(") FROM");
-            try t.tableName(name);
-            try t.put(") AS m ) _s WHERE _s.m IS NOT NULL");
+            try t.put(") AS regclass ) AS oid ) ) _s WHERE _s.m BETWEEN _s.a AND _s.z AND");
+            try t.put("( ( _s.i > 0 AND _s.m > COALESCE ( _s.l , _s.f - 1 ) ) OR ( _s.i < 0 AND _s.m < COALESCE ( _s.l , _s.f + 1 ) ) )");
             return self.seal(call, .identity);
+        }
+
+        /// ( SELECT max or min of the column, as bigint )
+        fn farthest(self: *Self, call: *const Call, t: *Translation, name: translate.Object, column: []const u8, function: []const u8) anyerror!void {
+            _ = self;
+            try t.put("( SELECT CAST (");
+            try t.put(function);
+            try t.put("(");
+            try call.scratch.out.name(column);
+            try t.put(") AS bigint ) FROM");
+            try t.tableName(name);
+            try t.put(")");
         }
 
         // ---- definitions -----------------------------------------------------
@@ -1853,6 +2179,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             }
             try self.valueOf(t, spec, null);
             frame.position = t.lx.position;
+            if (self.shapes()) return;
             self.targets[0] = @intCast(index);
             self.target_count = 1;
             return self.seal(call, .assign);
@@ -1887,6 +2214,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                 try self.valueOf(t, spec, .{ .target = token, .operator = text[0] });
             } else return error.Syntax;
             try self.settle(t);
+            if (self.shapes()) return self.complete();
             self.targets[0] = @intCast(index);
             self.target_count = 1;
             return self.seal(call, .assign);
@@ -1909,6 +2237,11 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
         fn setOption(self: *Self, call: *const Call, t: *Translation, first: Token) anyerror!void {
             const src = t.lx.source;
             const option = optionOf(first, src) orelse return t.unsupported("This SET option");
+            if (self.shapes() and (option == .identity_insert or option == .lock_timeout)) {
+                // What it would change outlives a preview.
+                try self.passOver();
+                return self.complete();
+            }
             switch (option) {
                 .transaction => {
                     try t.lx.expect("ISOLATION");
@@ -1953,8 +2286,11 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                     const wanted = std.mem.trim(u8, token.text(src), "'[]\"");
                     if (!std.ascii.eqlIgnoreCase(wanted, "us_english") and !std.ascii.eqlIgnoreCase(wanted, "english")) return t.unsupported("SET LANGUAGE other than us_english");
                 },
-                // The wire layer has a limit of its own; none is applied here.
-                .textsize => _ = try self.wholeNumber(t),
+                // 0 is the default of 4096 bytes, a negative one no limit.
+                .textsize => {
+                    const size = try self.wholeNumber(t);
+                    self.text_size = if (size < 0) std.math.maxInt(i32) else if (size == 0) 4096 else size;
+                },
                 .rowcount => if (try self.wholeNumber(t) != 0) return t.unsupported("SET ROWCOUNT (use TOP)"),
                 .deadlock_priority => _ = try t.lx.next(),
                 .statistics => {
@@ -1979,8 +2315,11 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                         .ansi_nulls, .quoted_identifier, .ansi_padding, .concat_null_yields_null => if (!on) return t.unsupported("SET ANSI_NULLS, QUOTED_IDENTIFIER, ANSI_PADDING or CONCAT_NULL_YIELDS_NULL OFF"),
                         .ansi_warnings, .ansi_defaults, .ansi_null_dflt_on => if (!on) return t.unsupported("SET ANSI_WARNINGS, ANSI_DEFAULTS or ANSI_NULL_DFLT_ON OFF"),
                         // Without a meaning while ANSI_WARNINGS is ON.
-                        .arithabort, .cursor_close_on_commit, .no_browsetable, .remote_proc_transactions => {},
-                        .ansi_null_dflt_off, .numeric_roundabort, .arithignore, .showplan_all, .showplan_text, .showplan_xml, .fmtonly, .noexec, .parseonly => if (on) return t.unsupported("This SET option ON"),
+                        .arithabort, .remote_proc_transactions => {},
+                        .cursor_close_on_commit => self.close_cursors = on,
+                        .no_browsetable => self.no_browsetable = on,
+                        .fmtonly => self.format_only = on,
+                        .ansi_null_dflt_off, .numeric_roundabort, .arithignore, .showplan_all, .showplan_text, .showplan_xml, .noexec, .parseonly => if (on) return t.unsupported("This SET option ON"),
                         else => return error.Syntax,
                     };
                 },
@@ -2095,7 +2434,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                 self.tran_name = .{};
                 self.rowcount = 0;
                 self.error_number = 0;
-                try self.prepareAfterRollback(call);
+                self.prepareAfterRollback(call);
                 return self.complete();
             }
             if (name.len == 0 or std.mem.eql(u8, name, self.tran_name.slice())) return self.command(call, "ROLLBACK", .rollback_tran);
@@ -2327,7 +2666,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
 
         const Builtin = enum {
             sp_executesql, sp_rename, sp_addextendedproperty, sp_updateextendedproperty, sp_dropextendedproperty,
-            sp_getapplock, sp_releaseapplock, sp_set_session_context,
+            sp_getapplock, sp_releaseapplock, sp_set_session_context, sp_unprepare, sp_cursorunprepare,
         };
 
         /// EXEC from the procedure's name on.
@@ -2580,7 +2919,16 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
         fn builtin(self: *Self, call: *const Call, t: *Translation, known: Builtin, arguments: []Argument) anyerror!void {
             const src = self.top().source;
             const out = &call.scratch.out;
+            // None of the others has an answer to describe.
+            if (self.shapes() and known != .sp_executesql) return self.finishExec(0);
             switch (known) {
+                .sp_unprepare, .sp_cursorunprepare => {
+                    // The handles are the wire layer's.
+                    var handle_bytes: [32]u8 = undefined;
+                    const text = try self.given(arguments, src, "handle", 0, &handle_bytes) orelse return error.Syntax;
+                    self.handle = std.fmt.parseInt(i64, text, 10) catch return error.Syntax;
+                    self.phase = .unprepare;
+                },
                 .sp_executesql => {
                     const caller = self.frame_count - 1;
                     const source_base = self.sources_len;

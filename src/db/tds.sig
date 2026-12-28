@@ -161,6 +161,13 @@ const Call = struct {
     format_only: bool = false,
     browse: bool = false,
     window: prepared.Window = .{ .first = 0, .count = 0 },
+    /// What the T-SQL runner told of the text without running it, and where
+    /// the engine's statement stands in rpc_expanded.
+    preview: enum { none, reading, found, empty } = .none,
+    preview_start: usize = 0,
+    preview_len: usize = 0,
+    /// It is the only statement of the text.
+    alone: bool = false,
     status: i32 = 0,
     failed: bool = false,
     no_metadata: bool = false,
@@ -217,6 +224,15 @@ pub fn Session(comptime DB: type) type {
         /// The text of the batch or of the RPC's statement.
         query: [max_batch_bytes]u8 = undefined,
         /// Parameter names (their declarations), then their literals.
+        ///
+        /// While a T-SQL runner has a text at hand it keeps its variables and
+        /// the texts of procedures here, and the engine's statement in
+        /// rpc_expanded (frontBuffers). The two uses never meet: the codec
+        /// reads names and literals before the runner's first step only
+        /// (startFront copies them to `scratch`), and between that step and
+        /// the runner's end it writes neither. Afterwards names and values of
+        /// output parameters are read from the runner (`front_ran`), before
+        /// the next call or batch begins.
         rpc_values: [max_batch_bytes]u8 = undefined,
         /// The statement at hand with its parameters' values.
         rpc_expanded: [max_statement_bytes]u8 = undefined,
@@ -235,6 +251,10 @@ pub fn Session(comptime DB: type) type {
         front_held: ?Held = null,
         /// The rows at hand are the runner's.
         front_rows: bool = false,
+        /// The runner has the parameters of the request at hand.
+        front_ran: bool = false,
+        /// A transaction ended and SET CURSOR_CLOSE_ON_COMMIT is ON.
+        cursors_due: bool = false,
         /// The line of the request the runner's text begins on.
         front_line: u32 = 1,
         /// The runner lets other sessions run before it goes on.
@@ -577,6 +597,14 @@ pub fn Session(comptime DB: type) type {
             self.version = if (strict) 0x74000004 else version;
             self.packet_size = packet_size;
             self.utf8 = features.utf8;
+            // DB_NAME() and USE know the database by its name here.
+            if (comptime @hasDecl(DB, "startupParameter")) db.startupParameter("database", database_name) catch {};
+            // HOST_NAME() and APP_NAME().
+            if (comptime has_front_end) inline for (.{ .{ 36, "workstation" }, .{ 48, "application" } }) |item| {
+                var buffer: [512]u8 = undefined;
+                const field = try loginField(source, item[0]);
+                if (fromUtf16(field[0..@min(field.len, 256)], &buffer)) |text| @field(self.front, item[1]).set(text) else |_| {}
+            };
             // Keep this login response within the original 4096-byte packet.
             try writer.byte(0xad);
             try writer.number(22, 2); // fixed 10 + 6 UTF-16 product characters
@@ -727,7 +755,16 @@ pub fn Session(comptime DB: type) type {
         }
 
         fn wireOptions(self: *const Self) results.Options {
-            return .{ .version = self.version, .utf8 = self.utf8, .text_size = self.text_size };
+            const text_size: usize = if (comptime has_front_end) @intCast(@max(0, self.front.text_size)) else self.text_size;
+            return .{ .version = self.version, .utf8 = self.utf8, .text_size = text_size };
+        }
+
+        fn quietCounts(self: *const Self) bool {
+            return if (comptime has_front_end) self.front.nocount else self.nocount;
+        }
+
+        fn closesCursors(self: *const Self) bool {
+            return if (comptime has_front_end) self.front.close_cursors else self.close_cursors;
         }
 
         // ---- failures -----------------------------------------------------
@@ -885,7 +922,7 @@ pub fn Session(comptime DB: type) type {
             const with_rows = self.columns.count != 0;
             const what = self.completion();
             const count: u64 = if (with_rows) self.sent else self.result.affected_rows;
-            const counted = (with_rows or what.counted) and !self.nocount;
+            const counted = (with_rows or what.counted) and !self.quietCounts();
             try self.statementDone(writer, if (counted) wire.done_count else 0, what.command, if (counted) count else 0);
             if (self.cursor_rows) {
                 // A cursor read tells where the engine's cursor stands.
@@ -951,7 +988,10 @@ pub fn Session(comptime DB: type) type {
                 if (!self.last_batch) return self.nextBatch(db) catch |err| self.fail(db, err, "", 1);
                 if (comptime has_streams) {
                     self.streaming = false;
-                    db.finishResultStream(&self.result) catch |err| return self.fail(db, err, "", 1);
+                    const saved = self.openFront(db);
+                    const ended = db.finishResultStream(&self.result);
+                    closeFront(db, saved);
+                    ended catch |err| return self.fail(db, err, "", 1);
                 }
             }
             return self.finishStatement(writer);
@@ -960,6 +1000,8 @@ pub fn Session(comptime DB: type) type {
         fn nextBatch(self: *Self, db: *DB) anyerror!void {
             if (comptime !has_streams) return error.UnsupportedStatement;
             self.row = 0;
+            const saved = self.openFront(db);
+            defer closeFront(db, saved);
             self.last_batch = try db.nextResultBatchFor(self.ranText(), &self.result, self.result.rowCapacity());
         }
 
@@ -1029,6 +1071,13 @@ pub fn Session(comptime DB: type) type {
 
         fn beginTransaction(self: *Self, db: *DB) anyerror!void {
             if (comptime !has_transactions) return error.UnsupportedStatement;
+            if (comptime has_front_end) {
+                // The runner counts, and knows the isolation level.
+                const open = txStatus(db) != 'I';
+                if (!open) try self.internal(db, self.front.isolation.begin());
+                self.front.trancount = if (open) @max(1, self.front.trancount) + 1 else 1;
+                return;
+            }
             if (txStatus(db) == 'I') {
                 try db.beginTransaction();
                 self.nesting = 0;
@@ -1049,7 +1098,12 @@ pub fn Session(comptime DB: type) type {
                 },
                 else => {},
             }
-            if (self.nesting != 0) {
+            if (comptime has_front_end) {
+                if (self.front.trancount > 1) {
+                    self.front.trancount -= 1;
+                    return;
+                }
+            } else if (self.nesting != 0) {
                 self.nesting -= 1;
                 return;
             }
@@ -1057,7 +1111,7 @@ pub fn Session(comptime DB: type) type {
                 self.rolled_back = true;
                 return err;
             };
-            if (self.close_cursors) self.closeCursors(db);
+            if (self.closesCursors()) self.closeCursors(db);
         }
 
         fn rollbackTransaction(self: *Self, db: *DB) anyerror!void {
@@ -1065,7 +1119,7 @@ pub fn Session(comptime DB: type) type {
             if (txStatus(db) == 'I') return self.refuse(3903, 16, 1, "The ROLLBACK TRANSACTION request has no corresponding BEGIN TRANSACTION.", .{});
             self.rolled_back = true;
             try db.rollbackTransaction();
-            if (self.close_cursors) self.closeCursors(db);
+            if (self.closesCursors()) self.closeCursors(db);
         }
 
         fn closeCursors(self: *Self, db: *DB) void {
@@ -1141,10 +1195,17 @@ pub fn Session(comptime DB: type) type {
             self.text_start = start;
             self.text_len = 0;
             if (!parked(db)) self.origin_use = .none;
-            if (settings.parseSetting(source, start)) |setting| if (!has_front_end or !self.runsFront() or ownSetting(setting.action)) {
+            if (comptime has_front_end) {
+                // INSERT BULK is the wire's; all other T-SQL is the runner's.
+                if (bulk_load.isInsertBulk(source[start..])) return self.insertBulk(db, source, start);
+                self.position = source.len;
+                self.front_line = self.statementLine(start);
+                return self.startFront(db, source[start..], .run);
+            }
+            if (settings.parseSetting(source, start)) |setting| {
                 self.position = setting.end;
                 return self.applySetting(db, setting.action);
-            };
+            }
             if (settings.useDatabase(source, start)) |use| {
                 self.position = use.end;
                 if (!equal(use.name, database_name)) return self.refuse(911, 16, 1, "Database '{s}' does not exist. Make sure that the name is entered correctly.", .{use.name});
@@ -1163,40 +1224,32 @@ pub fn Session(comptime DB: type) type {
                 self.position = call.end;
                 return self.tableCollations(db, call.name);
             }
-            if (comptime !has_front_end) {
-                if (settings.conditionalControl(source, start)) |control| {
-                    self.position = control.end;
-                    if (txStatus(db) == 'I') return;
-                    if (control.verb == .commit) try self.commitTransaction(db) else try self.rollbackTransaction(db);
-                    return if (control.verb == .commit) self.commandDone(.commit) else self.commandDone(.rollback);
+            if (settings.conditionalControl(source, start)) |control| {
+                self.position = control.end;
+                if (txStatus(db) == 'I') return;
+                if (control.verb == .commit) try self.commitTransaction(db) else try self.rollbackTransaction(db);
+                return if (control.verb == .commit) self.commandDone(.commit) else self.commandDone(.rollback);
+            }
+            if (settings.plainControl(source, start)) |control| {
+                self.position = control.end;
+                switch (control.verb) {
+                    .begin => {
+                        try self.beginTransaction(db);
+                        self.commandDone(.begin);
+                    },
+                    .commit => {
+                        try self.commitTransaction(db);
+                        self.commandDone(.commit);
+                    },
+                    .rollback => {
+                        try self.rollbackTransaction(db);
+                        self.commandDone(.rollback);
+                    },
                 }
-                if (settings.plainControl(source, start)) |control| {
-                    self.position = control.end;
-                    switch (control.verb) {
-                        .begin => {
-                            try self.beginTransaction(db);
-                            self.commandDone(.begin);
-                        },
-                        .commit => {
-                            try self.commitTransaction(db);
-                            self.commandDone(.commit);
-                        },
-                        .rollback => {
-                            try self.rollbackTransaction(db);
-                            self.commandDone(.rollback);
-                        },
-                    }
-                    return;
-                }
+                return;
             }
             if (self.format_only) return self.describeOnly(db, source, start);
             if (bulk_load.isInsertBulk(source[start..])) return self.insertBulk(db, source, start);
-            if (comptime has_front_end) if (self.runsFront()) {
-                // SET NO_BROWSETABLE OFF at the end is the codec's.
-                self.position = if (self.browse) settings.optionEnd(source, start) else source.len;
-                self.front_line = self.statementLine(start);
-                return self.startFront(db, source[start..self.position]);
-            };
             const end = if (self.whole) source.len else if (self.browse) settings.optionEnd(source, start) else settings.statementEnd(source, start);
             const text = trimSpace(source[start..end]);
             self.runStatement(db, source, start, end, text) catch |err| {
@@ -1262,7 +1315,7 @@ pub fn Session(comptime DB: type) type {
         /// SELECT @@TRANCOUNT.
         fn countTransactions(self: *Self, db: *DB) anyerror!void {
             var count: u32 = 0;
-            if (txStatus(db) != 'I') count = if (comptime has_front_end) @max(1, self.front.trancount) else self.nesting + 1;
+            if (txStatus(db) != 'I') count = self.nesting + 1;
             var buffer: [48]u8 = undefined;
             const text = std.fmt.bufPrint(&buffer, "SELECT CAST({d} AS INTEGER)", .{count}) catch unreachable;
             try db.execute(text, &self.result);
@@ -1319,26 +1372,20 @@ pub fn Session(comptime DB: type) type {
 
         // ---- the T-SQL runner ---------------------------------------------
 
-        /// Whether the text at hand is the runner's: batches and the calls
-        /// that run a statement once. Prepared descriptions and server
-        /// cursors stay with the engine.
-        fn runsFront(self: *const Self) bool {
-            if (!has_front_end) return false;
-            if (self.work != .rpc) return true;
-            return switch (self.call.procedure) {
-                .executesql, .execute, .prepexec, .user => true,
-                // What cannot be a cursor runs as a statement.
-                .cursoropen, .cursorexecute, .cursorprepexec => self.call.cursor != null and self.call.cursor.? == 0,
-                else => false,
-            };
+        const FrontSaved = if (has_front_end) Front.Saved else void;
+
+        /// The engine reads what the runner translated until closeFront.
+        fn openFront(self: *Self, db: *DB) FrontSaved {
+            return if (comptime has_front_end) self.front.open(db) else {};
         }
 
-        /// Options about the answer's form, which the runner does not see.
-        fn ownSetting(action: settings.Action) bool {
-            return switch (action) {
-                .format_only, .no_browsetable, .text_size => true,
-                else => false,
-            };
+        fn closeFront(db: *DB, saved: FrontSaved) void {
+            if (comptime has_front_end) Front.close(db, saved);
+        }
+
+        fn frontBuffers(self: *Self) Front.Buffers {
+            const half = max_batch_bytes / 2;
+            return .{ .text = &self.rpc_expanded, .values = self.rpc_values[0..half], .sources = self.rpc_values[half..max_batch_bytes] };
         }
 
         fn stopFront(self: *Self, db: *DB) void {
@@ -1353,14 +1400,27 @@ pub fn Session(comptime DB: type) type {
             return @ptrCast(@alignCast(&self.scratch));
         }
 
+        const FrontUse = enum { run, preview, undeclared };
+
         /// Hands `text` and the request's parameters to the runner.
-        fn startFront(self: *Self, db: *DB, text: []const u8) anyerror!void {
-            self.front.start(db, text);
-            for (self.rpc_parameters[0..self.parameter_count], 0..) |*parameter, index| {
+        fn startFront(self: *Self, db: *DB, text: []const u8, use: FrontUse) anyerror!void {
+            // The runner takes over rpc_values: names and literals are read
+            // from a copy.
+            const length = if (self.parameter_count == 0) 0 else self.call.values_len;
+            const kept = self.scratch[0..length];
+            @memcpy(kept, self.rpc_values[0..kept.len]);
+            self.front_ran = true;
+            self.front.start(db, text, .{
+                .buffers = self.frontBuffers(),
+                .scoped = self.work == .rpc,
+                .preview = use == .preview,
+                .undeclared = use == .undeclared,
+            });
+            for (self.rpc_parameters[0..self.parameter_count]) |*parameter| {
                 var used: usize = 0;
                 try types.appendTypeName(&self.rpc_expanded, &used, parameter.declared, .tsql);
-                const given = self.rpc_values[parameter.literal_start..][0..parameter.literal_len];
-                try self.front.declare(self.parameterName(index), self.rpc_expanded[0..used], try literalText(given, self.rpc_expanded[used..]));
+                const given = kept[parameter.literal_start..][0..parameter.literal_len];
+                try self.front.declare(kept[parameter.name_start..][0..parameter.name_len], self.rpc_expanded[0..used], try literalText(given, self.rpc_expanded[used..]));
             }
             self.front_held = null;
             self.front_rows = false;
@@ -1391,18 +1451,73 @@ pub fn Session(comptime DB: type) type {
             return target[0..used];
         }
 
+        /// Asks the runner what the call's text answers, without running it.
+        /// True: `result` has the columns of the first answer and ranText()
+        /// is its statement as the engine reads it (between openFront and
+        /// closeFront), whose origins `use` asked for. `undeclared`: up to
+        /// the first statement, whose unknown variables are $n; `result` is
+        /// not set. A lock wait calls this again.
+        fn previewText(self: *Self, db: *DB, undeclared: bool, use: OriginUse) anyerror!bool {
+            if (comptime !has_front_end) return error.UnsupportedStatement;
+            const call = &self.call;
+            if (call.preview == .none) {
+                const phase = self.phase;
+                try self.startFront(db, self.query[self.position..self.body_len], if (undeclared) .undeclared else .preview);
+                self.phase = phase;
+                self.front_line = self.statementLine(self.position);
+                call.preview = .reading;
+            }
+            while (call.preview == .reading) switch (try self.front.next(db, self.frontScratch(), &self.result)) {
+                .statement => |told| {
+                    call.preview_start = @intFromPtr(told.text.ptr) - @intFromPtr(&self.rpc_expanded);
+                    call.preview_len = told.text.len;
+                    call.alone = told.last;
+                    if (undeclared) {
+                        self.takePreview(db);
+                    } else if (use != .none) {
+                        const saved = self.openFront(db);
+                        defer closeFront(db, saved);
+                        self.originate(db, told.text, use);
+                    }
+                },
+                .rows => self.takePreview(db),
+                .failure => |said| {
+                    const number: u32 = if (said.number > 0) @intCast(said.number) else 0;
+                    return self.refuse(number, said.severity, said.state, "{s}", .{said.message.slice()});
+                },
+                .finished => call.preview = .empty,
+                else => {},
+            };
+            return call.preview == .found;
+        }
+
+        fn takePreview(self: *Self, db: *DB) void {
+            const call = &self.call;
+            self.front.cancel(db);
+            const text = self.rpc_expanded[call.preview_start..][0..call.preview_len];
+            std.mem.copyForwards(u8, self.rpc_expanded[0..text.len], text);
+            self.text_expanded = true;
+            self.text_len = text.len;
+            call.preview = .found;
+        }
+
         fn frontStep(self: *Self, db: *DB) Error!void {
             if (comptime !has_front_end) return error.InvalidState;
             self.front_event = try self.front.next(db, self.frontScratch(), &self.result);
-            if (comptime @hasField(DB.Result, "command")) {
-                if (self.result.command == .rollback) self.rolled_back = true;
-            }
+            self.rolled_back = switch (self.front_event) {
+                .transaction => |undone| undone,
+                // It ended unasked: an error undid it.
+                else => self.transaction_told and txStatus(db) == 'I',
+            };
             self.phase = .event;
         }
 
         fn eventStep(self: *Self, db: *DB, writer: *Writer) Error!void {
             if (comptime !has_front_end) return error.InvalidState;
-            if (try self.tellTransaction(db, writer)) return;
+            if (try self.tellTransaction(db, writer)) {
+                if (!self.transaction_told and self.closesCursors()) self.cursors_due = true;
+                return;
+            }
             const ended = self.front_event == .finished;
             if (self.front_held) |held| {
                 // DONEPROC follows whatever a call did.
@@ -1417,7 +1532,13 @@ pub fn Session(comptime DB: type) type {
             switch (self.front_event) {
                 .rows => {
                     self.columns.plan(&self.result, self.wireOptions());
+                    self.flagColumns();
                     try self.columns.writeMetadata(writer, &self.result);
+                    if (self.knownOrigins()) |store| {
+                        if (self.origin_use == .tables) try store.writeTables(writer, db, &self.result, false);
+                        try store.writeOrder(writer);
+                    }
+                    self.origin_use = .none;
                     self.row = 0;
                     self.sent = 0;
                     self.front_rows = true;
@@ -1443,11 +1564,25 @@ pub fn Session(comptime DB: type) type {
                     self.front_held = .{ .token = 0xfe };
                 },
                 .paused => self.pausing = true,
+                .statement => |told| {
+                    // The runner leaves `scratch` alone until the answer's
+                    // columns are here, so the origins can wait in it.
+                    const saved = self.openFront(db);
+                    defer closeFront(db, saved);
+                    self.originate(db, told.text, if (told.browse) .tables else .flags);
+                    self.phase = .front;
+                    return;
+                },
+                .transaction => {},
+                .unprepare => |handle| self.front.known = self.prepared.remove(handle),
                 .finished => {
+                    if (self.cursors_due) self.closeCursors(db);
+                    self.cursors_due = false;
                     self.phase = if (self.moreText()) .statement else if (self.work == .rpc and !self.call.failed and self.wantsOutputs()) .outputs else .finish;
                     return;
                 },
             }
+            self.origin_use = .none;
             self.phase = .front;
         }
 
@@ -1459,21 +1594,25 @@ pub fn Session(comptime DB: type) type {
             try writer.message(token, number, said.state, said.severity, said.message.slice(), line);
         }
 
-        /// The variables a call returns hold their values: as literals for
-        /// evaluate().
-        fn takeFrontValues(self: *Self) anyerror!void {
-            for (self.rpc_parameters[0..self.parameter_count], 0..) |*parameter, index| {
-                if (!parameter.returned) continue;
-                const start = self.call.values_len;
-                const held = self.front.value(self.parameterName(index)) orelse return error.InvalidState;
-                if (held.text) |text| {
-                    try append(&self.rpc_values, &self.call.values_len, "'");
-                    try types.appendText(&self.rpc_values, &self.call.values_len, .{ .utf8 = text }, true);
-                    try append(&self.rpc_values, &self.call.values_len, "'");
-                } else try append(&self.rpc_values, &self.call.values_len, "NULL");
-                parameter.literal_start = @intCast(start);
-                parameter.literal_len = @intCast(self.call.values_len - start);
-            }
+        /// The value parameter `index` has now, as a literal.
+        fn appendCurrent(self: *Self, used: *usize, index: usize) anyerror!void {
+            if (comptime has_front_end) if (self.front_ran) {
+                const text = self.front.parameterAt(index).text orelse return append(&self.rpc_expanded, used, "NULL");
+                try append(&self.rpc_expanded, used, "'");
+                try types.appendText(&self.rpc_expanded, used, .{ .utf8 = text }, true);
+                return append(&self.rpc_expanded, used, "'");
+            };
+            const parameter = &self.rpc_parameters[index];
+            try append(&self.rpc_expanded, used, self.rpc_values[parameter.literal_start..][0..parameter.literal_len]);
+        }
+
+        /// The name parameter `index` was declared with.
+        fn returnedName(self: *const Self, index: usize, buffer: []u8) []const u8 {
+            if (comptime has_front_end) if (self.front_ran) {
+                const name = self.front.parameterAt(index).name;
+                return std.fmt.bufPrint(buffer, "@{s}", .{name}) catch name;
+            };
+            return self.parameterName(index);
         }
 
         /// `SET @x = ...` and `SELECT @x = ...` over the request's
@@ -1647,6 +1786,7 @@ pub fn Session(comptime DB: type) type {
             self.declared_in_query = false;
             self.open_done = true;
             self.whole = false;
+            self.front_ran = false;
             const query = fromUtf16(text, &self.query) catch |err| return self.fail(db, err, "", 1);
             self.body_len = query.len;
             if (bulk_copy.begin(&self.query, &self.body_len)) return;
@@ -1782,6 +1922,7 @@ pub fn Session(comptime DB: type) type {
             self.parameter_count = 0;
             self.declared_in_query = false;
             self.whole = false;
+            self.front_ran = false;
             self.cursor_rows = false;
             self.columns.count = 0;
             var reader: calls.Reader = .{
@@ -2085,17 +2226,16 @@ pub fn Session(comptime DB: type) type {
         }
 
         fn evaluate(self: *Self, db: *DB) anyerror!void {
-            if (comptime has_front_end) if (self.runsFront()) try self.takeFrontValues();
             var used: usize = 0;
             try append(&self.rpc_expanded, &used, "SELECT ");
             var first = true;
-            for (self.rpc_parameters[0..self.parameter_count]) |*parameter| {
+            for (self.rpc_parameters[0..self.parameter_count], 0..) |*parameter, index| {
                 if (!parameter.returned) continue;
                 if (!first) try append(&self.rpc_expanded, &used, ", ");
                 first = false;
                 // The declared type, whatever the literal's own.
                 try append(&self.rpc_expanded, &used, "CAST(");
-                try append(&self.rpc_expanded, &used, self.rpc_values[parameter.literal_start..][0..parameter.literal_len]);
+                try self.appendCurrent(&used, index);
                 try append(&self.rpc_expanded, &used, " AS ");
                 try types.appendTypeName(&self.rpc_expanded, &used, parameter.declared, literal_names);
                 try append(&self.rpc_expanded, &used, ")");
@@ -2138,7 +2278,8 @@ pub fn Session(comptime DB: type) type {
                 var column: usize = 0;
                 for (self.rpc_parameters[0..self.parameter_count], 0..) |*parameter, index| {
                     if (!parameter.returned) continue;
-                    try writeReturned(writer, parameter.ordinal, if (parameter.unnamed) "" else self.parameterName(index));
+                    var name_buffer: [1040]u8 = undefined;
+                    try writeReturned(writer, parameter.ordinal, if (parameter.unnamed) "" else self.returnedName(index, &name_buffer));
                     self.columns.writeOutput(writer, &self.result, column, valueSession(db), &self.scratch, self.wireOptions()) catch |err| {
                         if (err == error.BufferTooSmall) return error.BufferTooSmall;
                         // proceed() takes this step's output back.
@@ -2199,7 +2340,10 @@ pub fn Session(comptime DB: type) type {
         }
 
         fn cursorStep(self: *Self, db: *DB) Error!void {
-            self.runCursor(db) catch |err| {
+            const saved = self.openFront(db);
+            const outcome = self.runCursor(db);
+            closeFront(db, saved);
+            outcome catch |err| {
                 if (blockedError(err)) return error.WouldBlock;
                 self.fail(db, err, "", 1);
                 if (self.call.procedure != .cursorfetch) {
@@ -2223,15 +2367,24 @@ pub fn Session(comptime DB: type) type {
             var used: usize = 0;
             switch (call.stage) {
                 0 => {
-                    const source = self.query[self.position..self.body_len];
-                    const written = trimSpace(source[0..settings.statementEnd(source, 0)]);
-                    const text = try self.expand(settings.withoutBrowse(written) orelse written, null, null);
-                    self.text_expanded = true;
-                    self.text_len = text.len;
+                    if (comptime has_front_end) {
+                        if (call.preview != .found) {
+                            // The translated text; the next step declares it.
+                            if (!try self.previewText(db, false, .none) or !call.alone)
+                                return self.refuse(16937, 16, 1, "A server cursor cannot be opened on the given statement or statements. Use a default result set or client cursor.", .{});
+                            return;
+                        }
+                    } else {
+                        const source = self.query[self.position..self.body_len];
+                        const written = trimSpace(source[0..settings.statementEnd(source, 0)]);
+                        const text = try self.expand(settings.withoutBrowse(written) orelse written, null, null);
+                        self.text_expanded = true;
+                        self.text_len = text.len;
+                    }
                     try append(&self.scratch, &used, "DECLARE ");
                     try append(&self.scratch, &used, name);
                     try append(&self.scratch, &used, if (cursor.scrollable) " SCROLL CURSOR WITH HOLD FOR " else " CURSOR WITH HOLD FOR ");
-                    try append(&self.scratch, &used, text);
+                    try append(&self.scratch, &used, self.ranText());
                     try db.execute(self.scratch[0..used], &self.result);
                     // Only a static cursor is counted (SQL Server fills it
                     // when it opens); a forward one reports -1 rows.
@@ -2262,6 +2415,7 @@ pub fn Session(comptime DB: type) type {
         fn cursorShape(self: *Self, db: *DB, name: []const u8) anyerror!void {
             if (comptime !has_cursors) return error.UnsupportedStatement;
             if (!try db.describeCursor(name, &self.result)) return error.ObjectNotInPrerequisiteState;
+            if (comptime has_front_end) Front.clean(&self.result);
             self.streaming = false;
             self.last_batch = true;
             self.row = 0;
@@ -2299,6 +2453,7 @@ pub fn Session(comptime DB: type) type {
             self.text_len = used;
             cursor.at = null;
             try self.run(db, true);
+            if (comptime has_front_end) Front.clean(&self.result);
             cursor.first = window.first;
             cursor.fetched = window.count;
             self.cursor_rows = true;
@@ -2318,7 +2473,55 @@ pub fn Session(comptime DB: type) type {
             self.phase = .finish;
         }
 
+        /// writeDescription over the T-SQL runner. All that it asks stays as
+        /// it is until the last byte is written: a full buffer runs it again.
+        fn writePreview(self: *Self, db: *DB, writer: *Writer) anyerror!void {
+            var count: usize = 0;
+            if (self.call.procedure == .describe_undeclared_parameters) {
+                if (comptime !@hasDecl(DB, "describeParameters")) return error.UnsupportedStatement;
+                var oids: [max_parameters]u32 = @splat(0);
+                if (try self.previewText(db, true, .none)) {
+                    count = self.front.undeclared_count;
+                    if (count > oids.len) return error.RequestTooLarge;
+                    const saved = self.openFront(db);
+                    defer closeFront(db, saved);
+                    try db.describeParameters(self.ranText(), oids[0..count], self.scratch[0..count], &self.result);
+                }
+                try description.metadata(writer, &description.undeclared_parameters);
+                for (oids[0..count], 1..) |oid, ordinal| {
+                    var name: [1040]u8 = undefined;
+                    try description.row(writer, &description.undeclared_parameters, .{
+                        .ordinal = ordinal,
+                        .name = std.fmt.bufPrint(&name, "@{s}", .{self.front.undeclaredName(ordinal)}) catch return error.UnsupportedValue,
+                        .column = description.columnOfOid(oid),
+                    });
+                }
+            } else {
+                // @browse_information_mode: 1 as FOR BROWSE, 2 as a cursor;
+                // both name the tables.
+                const preparing = self.call.procedure == .prepare;
+                const tables = !preparing and self.call.options != 0;
+                const found = try self.previewText(db, false, if (tables) .tables else .flags);
+                if (preparing and !found) return;
+                if (found) self.columns.plan(&self.result, self.wireOptions()) else self.columns.count = 0;
+                if (preparing) {
+                    self.flagColumns();
+                    try self.columns.writeMetadata(writer, &self.result);
+                } else {
+                    count = self.columns.count;
+                    const known = if (found) self.knownOrigins() else null;
+                    try description.metadata(writer, &description.first_result_set);
+                    for (self.columns.items[0..count], 0..) |column, index| {
+                        try description.row(writer, &description.first_result_set, .{ .ordinal = index + 1, .name = self.result.column_names[index].slice(), .column = column, .origin = if (known) |store| description.originOf(store, db, index, tables) else null });
+                    }
+                }
+            }
+            try writer.doneCommand(0xff, wire.done_count | wire.done_more, 0xc1, count);
+            self.origin_use = .none;
+        }
+
         fn writeDescription(self: *Self, db: *DB, writer: *Writer) anyerror!void {
+            if (comptime has_front_end) return self.writePreview(db, writer);
             const written = trimSpace(self.query[0..self.body_len]);
             const source = settings.withoutBrowse(written) orelse written;
             var count: usize = 0;
@@ -2580,6 +2783,16 @@ pub fn Session(comptime DB: type) type {
         }
 
         fn isolate(self: *Self, db: *DB, level: u8) anyerror!void {
+            if (comptime has_front_end) {
+                self.front.isolation = switch (level) {
+                    0 => return, // as it is
+                    1, 2 => .read_committed,
+                    3, 5 => .repeatable_read,
+                    4 => .serializable,
+                    else => return error.MalformedPacket,
+                };
+                return;
+            }
             try self.setIsolation(db, switch (level) {
                 0 => return, // as it is
                 1 => .read_uncommitted,
@@ -2622,7 +2835,8 @@ pub fn Session(comptime DB: type) type {
         /// prepared statements, settings, temporary objects, locks), after
         /// a rollback unless the client keeps its transaction.
         fn resetConnection(self: *Self, db: *DB, end_transaction: bool) void {
-            if (comptime has_front_end) if (end_transaction) self.front.reset(db);
+            if (comptime has_front_end) self.front.reset(db, !end_transaction);
+            self.cursors_due = false;
             if (comptime @hasDecl(DB, "setAutocommit") and @hasField(DB, "autocommit")) db.autocommit = true;
             if (end_transaction) {
                 if (comptime @hasDecl(DB, "rollbackTransaction")) db.rollbackTransaction() catch {};
