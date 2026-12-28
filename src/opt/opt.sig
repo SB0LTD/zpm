@@ -13,6 +13,7 @@ pub const inliner = @import("inline.sig");
 pub const mem2reg = @import("mem2reg.sig");
 pub const simplify = @import("simplify.sig");
 pub const loops = @import("loops.sig");
+pub const vector = @import("vector.sig");
 pub const select = @import("select.sig");
 pub const regalloc = @import("regalloc.sig");
 pub const emit = @import("emit.sig");
@@ -24,14 +25,14 @@ pub const Scratch = ir.Scratch;
 pub const Error = ir.Error;
 
 /// The machine-independent part.
-pub fn optimize(f: *Func, s: *Scratch) Error!void {
-    return optimizeWith(f, s, struct {
+pub fn optimize(f: *Func, s: *Scratch, o: vector.Options) Error!void {
+    return optimizeWith(f, s, o, struct {
         inline fn after(_: @This(), _: []const u8) Error!void {}
     }{});
 }
 
 /// The same, telling `watch` after every pass.
-pub fn optimizeWith(f: *Func, s: *Scratch, watch: anytype) !void {
+pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !void {
     try cfg.analyze(f, s);
     for (0..4) |_| {
         if (!cfg.tidy(f)) break;
@@ -74,6 +75,16 @@ pub fn optimizeWith(f: *Func, s: *Scratch, watch: anytype) !void {
     try watch.after("last simplify");
     if (cfg.tidy(f)) try cfg.analyze(f, s);
     try watch.after("last tidy");
+    if (try vector.run(f, s, o)) {
+        try cfg.analyze(f, s);
+        try watch.after("vector");
+        try mem2reg.run(f, s);
+        try watch.after("mem2reg after vector");
+        _ = try simplify.run(f, s);
+        try cfg.analyze(f, s);
+        if (cfg.tidy(f)) try cfg.analyze(f, s);
+        try watch.after("simplify after vector");
+    }
     _ = try simplify.dce(f, s);
     try watch.after("dce");
 }
@@ -92,6 +103,7 @@ test {
     _ = mem2reg;
     _ = simplify;
     _ = loops;
+    _ = vector;
     _ = select;
     _ = regalloc;
     _ = emit;

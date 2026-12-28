@@ -695,7 +695,8 @@ const Gen = struct {
         try g.set(l.slot, l.ty, try g.expr(l.ty, d));
     }
     fn stmt(g: *Gen, depth: u32) ir.Error!void {
-        switch (g.r.uintLessThan(u32, if (depth == 0) 7 else 11)) {
+        switch (g.r.uintLessThan(u32, if (depth == 0) 7 else 13)) {
+            11, 12 => try g.array(),
             0...3 => try g.assign(3),
             4, 5 => {
                 const ty = types[g.r.uintLessThan(usize, types.len)];
@@ -756,6 +757,63 @@ const Gen = struct {
             },
         }
     }
+    /// for (from..to) |i| x[i] = ... y[i] ..., over arrays that may overlap; sums on the side.
+    fn array(g: *Gen) ir.Error!void {
+        if (g.fixed == 3) return;
+        const ty = ([_]Ty{ .i8, .i16, .i32, .i32, .i64, .f32, .f64 })[g.r.uintLessThan(usize, 7)];
+        const size = ty.size();
+        const s = try g.f.newSlot(8, 3);
+        const sum = for (0..g.nl) |_| {
+            const k = g.r.uintLessThan(usize, g.nl);
+            if (k >= g.fixed and g.locals[k].ty == ty) break g.locals[k].slot;
+        } else none;
+        var at: [3]V = undefined;
+        for (&at) |*a| {
+            a.* = g.glob;
+            if (g.r.boolean()) {
+                const m = try g.add(.{ .op = .@"and", .ty = .i64, .a = try g.expr(.i64, 1), .b = try g.con(.i64, 0x78) });
+                a.* = try g.add(.{ .op = .add, .ty = .i64, .a = g.glob, .b = m });
+            }
+        }
+        // Loop bodies read variables that are written nowhere inside.
+        const other = try g.leaf(ty);
+        const from = g.r.uintLessThan(u32, 3);
+        const most = (globals - 128 - 16) / size;
+        const to = if (g.r.boolean()) try g.con(.i64, from + 1 + g.r.uintLessThan(u32, most - from)) else blk: {
+            const m = try g.add(.{ .op = .@"and", .ty = .i64, .a = try g.expr(.i64, 1), .b = try g.con(.i64, (std.math.floorPowerOfTwo(u32, most) - 1)) });
+            break :blk m;
+        };
+        const head = try g.f.newBlock();
+        const in = try g.f.newBlock();
+        const end = try g.f.newBlock();
+        try g.set(s, .i64, try g.con(.i64, from));
+        try g.goto(head);
+        g.b = head;
+        try g.branch(try g.add(.{ .op = .icmp, .ty = .i64, .cc = .ult, .a = try g.get(s, .i64), .b = to }), in, end);
+        g.b = in;
+        const i = try g.get(s, .i64);
+        const sc: u8 = @intCast(@ctz(size));
+        const ops: []const ir.Op = if (ty.isInt()) &.{ .add, .sub, .xor, .@"and", .@"or", .mul } else &.{ .fadd, .fsub, .fmul };
+        for (0..1 + g.r.uintLessThan(usize, 2)) |_| {
+            var x = other;
+            for (0..1 + g.r.uintLessThan(usize, 3)) |_| {
+                const y = switch (g.r.uintLessThan(u32, 4)) {
+                    0 => try g.con(ty, g.number(ty)),
+                    else => try g.add(.{ .op = .load, .ty = ty, .a = at[g.r.uintLessThan(usize, 3)], .b = i, .scale = sc, .imm = if (g.r.boolean()) 0 else g.r.uintLessThan(u32, 16 / size) * size }),
+                };
+                x = try g.add(.{ .op = ops[g.r.uintLessThan(usize, ops.len)], .ty = ty, .a = x, .b = y });
+            }
+            if (g.r.uintLessThan(u32, 3) != 0) {
+                _ = try g.add(.{ .op = .store, .ty = ty, .a = at[g.r.uintLessThan(usize, 3)], .b = i, .scale = sc, .imm = if (g.r.boolean()) 0 else g.r.uintLessThan(u32, 16 / size) * size, .c = x });
+            } else if (sum != none and ty.isInt()) {
+                const all = [_]ir.Op{ .add, .xor, .@"or", .@"and" };
+                try g.set(sum, ty, try g.add(.{ .op = all[g.r.uintLessThan(usize, 4)], .ty = ty, .a = try g.get(sum, ty), .b = x }));
+            }
+        }
+        try g.set(s, .i64, try g.add(.{ .op = .add, .ty = .i64, .a = i, .b = try g.con(.i64, 1) }));
+        try g.goto(head);
+        g.b = end;
+    }
     fn body(g: *Gen, depth: u32) ir.Error!void {
         for (0..1 + g.r.uintLessThan(usize, if (g.big) 6 else 3)) |_| try g.stmt(depth);
     }
@@ -796,7 +854,7 @@ const Gen = struct {
     }
 };
 
-pub const Stats = struct { ran: u32 = 0, skipped: u32 = 0, unsupported: u32 = 0, before: u64 = 0, after: u64 = 0, pass: []const u8 = "" };
+pub const Stats = struct { ran: u32 = 0, vectors: u32 = 0, skipped: u32 = 0, unsupported: u32 = 0, before: u64 = 0, after: u64 = 0, pass: []const u8 = "" };
 
 /// One seed; false when it says nothing (ran too long, or trapped as written).
 pub fn check(mem: []align(16) u8, seed: u64, stats: *Stats, verbose: ?*std.Io.Writer) !void {
@@ -844,9 +902,13 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *Stats, verbose: ?*std.Io.Wr
             }
         }
     };
-    try opt.optimizeWith(&f, &s, Watch{ .f = &f, .s = &s, .in = &in, .want = &want, .w = verbose, .stats = stats });
-    stats.pass = "code generation";
     const avx = r.boolean();
+    try opt.optimizeWith(&f, &s, .{ .bytes = if (avx) 32 else 16, .mul32 = true, .small = avx }, Watch{ .f = &f, .s = &s, .in = &in, .want = &want, .w = verbose, .stats = stats });
+    stats.pass = "code generation";
+    for (f.insts[0..f.n]) |*i| if (i.op == .load and i.ty.isVec() and i.b != none and i.block != none) {
+        stats.vectors += 1;
+        break;
+    };
     const conf: emit.Config = .{
         .regs = .{ .saved_gp = 0xf808, .avx = avx, .bmi2 = avx },
         .feat = .{ .avx = avx, .avx2 = avx, .fma = avx, .bmi2 = avx, .sse41 = true, .popcnt = true, .lzcnt = true, .bmi = true },

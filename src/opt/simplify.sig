@@ -399,10 +399,27 @@ fn through(p: *Pass, v: V, r: Range) Error!bool {
         }
         bytes &= ~have;
         if (bytes == 0) continue;
-        const l = p.find(d.c);
-        if (f.insts[l].op != .load or f.insts[l].flags.@"volatile" or n == loads.len) return false;
+        // The piece may itself be a part of what a wider load brought.
+        var l = p.find(d.c);
+        var skip: i64 = 0;
+        for (0..4) |_| {
+            const x = &f.insts[l];
+            switch (x.op) {
+                .bitcast => if (x.ty.size() != x.from.size()) return false,
+                .trunc => {},
+                .shr => {
+                    if (x.b != none or x.imm & 7 != 0 or !x.ty.isInt()) return false;
+                    skip += x.imm >> 3;
+                },
+                else => break,
+            }
+            l = p.find(x.a);
+        }
+        const from = &f.insts[l];
+        if (from.op != .load or from.flags.@"volatile" or from.from != .void or n == loads.len) return false;
+        if (skip + w.size > from.ty.size()) return false;
         var q = range(f, l);
-        q.off +%= at;
+        q.off +%= at +% skip;
         q.size = r.size;
         if (n == 0) src = q else if (src.base != q.base or src.index != q.index or src.scale != q.scale or src.off != q.off) return false;
         loads[n] = l;
