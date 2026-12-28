@@ -37,7 +37,7 @@ fn unfit(s: *const runs.Settings) ?[]const u8 {
 /// Why two runs do not go together.
 fn unlike(a: *const runs.Settings, b: *const runs.Settings) ?[]const u8 {
     if (!std.mem.eql(u8, a.folder, b.folder)) return "they have different models";
-    if (a.want.four_bits != b.want.four_bits) return "one has the model in 4 bits, another in 16";
+    if ((a.want.small orelse .f16) != (b.want.small orelse .f16)) return "they hold the model in different numbers of bits";
     if (a.kind != b.kind) return "they have different optimizers";
     if (!a.want.adapter.?.modules.eql(b.want.adapter.?.modules)) return "they teach different layers";
     return null;
@@ -429,7 +429,7 @@ pub const Together = struct {
 test "together: which runs go together" {
     const t = std.testing;
     const lora: load.Adapter = .{ .rank = 16, .alpha = 32 };
-    const a: runs.Settings = .{ .folder = "m", .want = .{ .adapter = lora, .four_bits = true } };
+    const a: runs.Settings = .{ .folder = "m", .want = .{ .adapter = lora, .small = .q4_0 } };
     try t.expect(unfit(&a) == null and unlike(&a, &a) == null);
     // Rank, strength, rows, rate, seed and length may differ.
     var b = a;
@@ -450,7 +450,7 @@ test "together: which runs go together" {
         c.want.adapter = x;
         try t.expect(unfit(&c) != null);
     }
-    b.want.four_bits = false;
+    b.want.small = null;
     try t.expect(unlike(&a, &b) != null);
     b = a;
     b.folder = "n";

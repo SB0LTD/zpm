@@ -4,7 +4,7 @@
 const std = @import("std");
 const Pool = @import("task_pool").Pool;
 const Sha256 = @import("sha256").Sha256;
-const quantize = @import("model_export").quantize;
+const practise = @import("practise.sig");
 const Json = @import("json.sig").Value;
 const Memory = @import("memory.sig").Memory;
 const memory_now = @import("memory.sig").free;
@@ -35,7 +35,7 @@ const words = @import("words.sig");
 
 /// What `--hello` says this engine follows.
 pub const abilities =
-    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"next":true,"together":4,"forms":["chat","instruction","text","preference","labelled","pairs","decision"],"parameters":{"method":["qlora","lora","full","pretrain","preference","grpo"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged","muon","muon_8bit"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"max_gradient_value":true,"max_gradient_leaf":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"practise_format":["off","int4","int8"],"practise_distill":true,"drafter":true,"drafter_kind":["auto","small","mtp","eagle3","dspark"],"drafter_data":["dataset","generated"],"drafter_rows":true,"drafter_epochs":true,"drafter_rate":true,"drafter_tokens":true,"embedding_noise":true,"picture_size":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"generations":true,"answer_tokens":true,"match_case":true,"full_match":true,"answer_tag":true,"temperature":true,"kl":true,"kl_cap":true,"kl_cap_style":["bend","cut"],"prompt_tokens":true,"grpo_loss":["default","dapo","grpo","bnpo","dr_grpo"],"fast_sampling":true,"sampling_memory":true,"answer_from":["automatic","whole","xml","boxed","hashes","last_line","last_number"],"rewards":["number","exact","tags","pattern","length","judge"],"system_prompt":true,"similarity_scale":true,"query_prompt":true,"document_prompt":true,"question_type":["choice","score","noul"],"question":true,"options":true,"shuffle_options":true,"devices":["auto","one","layers","copies","sharded","pipeline","custom"],"layout":true,"cards":true,"shard_table":true,"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"lower_expert_rank":true,"lora_groups":["vision","language","attention","mlp"],"log_every":true},"sees":["qwen3_5"]}
+    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"next":true,"together":4,"forms":["chat","instruction","text","preference","labelled","pairs","decision"],"parameters":{"method":["qlora","lora","full","pretrain","preference","grpo"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged","muon","muon_8bit"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"max_gradient_value":true,"max_gradient_leaf":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"base_precision":["auto","8bit"],"practise_format":["off","int4","int8","fp8","int8_rows","int4_groups","nvfp4","mxfp4","mxfp8"],"practise_distill":true,"drafter":true,"drafter_kind":["auto","small","mtp","eagle3","dspark"],"drafter_data":["dataset","generated"],"drafter_rows":true,"drafter_epochs":true,"drafter_rate":true,"drafter_tokens":true,"embedding_noise":true,"picture_size":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"generations":true,"answer_tokens":true,"match_case":true,"full_match":true,"answer_tag":true,"temperature":true,"kl":true,"kl_cap":true,"kl_cap_style":["bend","cut"],"prompt_tokens":true,"grpo_loss":["default","dapo","grpo","bnpo","dr_grpo"],"fast_sampling":true,"sampling_memory":true,"answer_from":["automatic","whole","xml","boxed","hashes","last_line","last_number"],"rewards":["number","exact","tags","pattern","length","judge"],"system_prompt":true,"similarity_scale":true,"query_prompt":true,"document_prompt":true,"question_type":["choice","score","noul"],"question":true,"options":true,"shuffle_options":true,"devices":["auto","one","layers","copies","sharded","pipeline","custom"],"layout":true,"cards":true,"shard_table":true,"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"lower_expert_rank":true,"lora_groups":["vision","language","attention","mlp"],"log_every":true},"sees":["qwen3_5"]}
 ;
 
 /// And the kinds of models it teaches, inside the brackets of JSON.
@@ -177,7 +177,7 @@ pub const Settings = struct {
     prefetch: u64 = 2,
     /// The matrices of the layers learn as they are after an export of this
     /// kind; and how much of the loss keeps to the model without that.
-    practise: ?quantize.Type = null,
+    practise: ?practise.Format = null,
     distill: f64 = 0,
     draft: ?drafter.Want = null,
     /// Adapters on experts may have a lower rank when the wanted one would
@@ -196,6 +196,9 @@ pub const Run = struct {
     pool: *Pool,
     folder: []const u8,
     where: Where = .best,
+    /// Nothing is trained: what a checkpoint holds becomes a result of its
+    /// own, in the folder "result-STEP".
+    only_result: bool = false,
     s: Settings = .{},
     /// For people, when something went wrong.
     why: []const u8 = "",
@@ -264,6 +267,8 @@ pub const Run = struct {
     pieces: [][]u8 = &.{},
     header: []u8 = &.{},
     head: checkpoint.Head = .{ .fingerprint = 0 },
+    /// Where the result goes, in the run's folder.
+    place: []const u8 = "result",
     saver: Saver = .{},
     card: card.Card = .{},
     /// Where the card waits for the next run; null: there is none.
@@ -591,10 +596,10 @@ pub const Run = struct {
         s.log_every = @max(1, whole(all.get("logging"), "log_every", 1));
         s.event_files = all.get("logging").get("event_files").yes(false);
         if (t.get("practise_format").there() and !t.get("practise_format").is("off")) {
-            const format = std.meta.stringToEnum(enum { int4, int8 }, t.get("practise_format").word()) orelse return r.refuse("This small format cannot be practised. Choose INT4 or INT8");
+            const format = practise.Format.fromWord(t.get("practise_format").word()) orelse return r.refuse("This small format cannot be practised");
             if (s.form == .decision) return r.refuse("A decision model cannot practise a small format yet");
             if (method == .qlora or method == .preference or method == .grpo) return r.refuse("Practising a small format begins with a model in 16 bits: choose LoRA, Full or Continued pretraining");
-            s.practise = if (format == .int4) .q4_0 else .q8_0;
+            s.practise = format;
             s.distill = number(t, "practise_distill", 0);
             if (!(s.distill >= 0 and s.distill <= 1)) return r.refuse("The share of the unrounded model must be from 0 to 1");
             if (s.distill > 0 and s.form == .pairs) return r.refuse("Following the unrounded model needs answers in words, which these rows do not have");
@@ -633,7 +638,14 @@ pub const Run = struct {
             r.log("warning", "Dropout is left out: the adapter is rounded together with the model, as in the export", .{});
         }
         s.plus = number(l, "lora_plus", 0);
-        s.want.four_bits = method == .qlora or method == .preference or method == .grpo;
+        s.want.small = if (method == .qlora or method == .preference or method == .grpo) .q4_0 else null;
+        const held = t.get("base_precision");
+        if (held.there() and !held.is("auto")) {
+            if (!held.is("8bit")) return r.refuse("The model can wait in memory as the method has it, or in 8 bits");
+            if (method == .full or method == .pretrain) return r.refuse("All weights learn here, and those need all their bits: 8 bits are for the model under an adapter");
+            if (s.practise != null) return r.refuse("Practising a small format begins with a model in 16 bits");
+            s.want.small = .q8_0;
+        }
         if (s.adapter.len > 0) {
             const e = &r.earlier;
             if (s.pictures and (e.adapter.table or e.adapter.out)) return r.refuse("With pictures the word table cannot learn, and this adapter has one of its own");
@@ -674,7 +686,8 @@ pub const Run = struct {
         if (s.form == .pairs and a.out) return r.refuse("Vectors are made without the layer lm_head: it cannot learn from these rows");
         if (s.form == .decision and (a.table or a.out)) return r.refuse("A decision model reads its answers with the word table as it is. Leave out embed_tokens and lm_head");
         if (a.parts.count() > 0 and (a.kind == .pissa or a.kind == .loftq)) return r.refuse("In the layers that see an adapter can be LoRA, rsLoRA or DoRA");
-        if (a.kind == .loftq and !s.want.four_bits) return r.refuse("LoftQ makes up for the rounding to 4 bits: choose QLoRA, or another kind of adapter");
+        if (s.practise) |format| if (a.kind == .dora) if (format.kind()) |k| if (k.scales() != .number) return r.refuse("DoRA's lengths move the steps of this small format. Choose LoRA, or FP8, INT8 or INT4");
+        if (a.kind == .loftq and s.want.small == null) return r.refuse("LoftQ makes up for the rounding of the model: choose QLoRA, or another kind of adapter");
         s.want.adapter = a;
     }
     /// How several cards share the work.
@@ -988,14 +1001,14 @@ pub const Run = struct {
         if (s.practise != null) {
             for (m.layers) |*l| {
                 var matrices = l.all();
-                while (matrices.next()) |x| if (!x.exact and x.in % 32 != 0) return r.refuse("The rows of this model's matrices cannot be cut into blocks of 32: no small format can be practised");
+                while (matrices.next()) |x| if (!x.exact and x.in % s.practise.?.group() != 0) return r.refuse("The rows of this model's matrices cannot be cut into the groups of this small format. Choose another one");
             }
             m.practise = s.practise;
             m.follows = s.distill > 0;
         }
         if (s.pictures) m.eyes.?.most = r.sights.largest;
-        const why = r.toCard(most) catch |e| return if (e == error.Stopped) r.bye() else if (e == error.Refused) error.Refused else r.blame(@errorCast(e));
-        if (!r.on_card) {
+        const why: []const u8 = if (r.only_result) "" else r.toCard(most) catch |e| return if (e == error.Stopped) r.bye() else if (e == error.Refused) error.Refused else r.blame(@errorCast(e));
+        if (!r.on_card and !r.only_result) {
             r.loaded.here() catch |e| {
                 r.why = r.loaded.why;
                 return e;
@@ -1007,7 +1020,7 @@ pub const Run = struct {
                 try m.remember(&r.memory, if (whole_need < (r.memory.limit - r.memory.used) / 4) a.most else a.least);
             }
         }
-        if (s.pictures) {
+        if (s.pictures and !r.only_result) {
             if (r.on_card) {
                 try m.prepareEyes(&r.memory, true, s.dropout > 0);
                 r.cards.look(m);
@@ -1089,7 +1102,7 @@ pub const Run = struct {
             }
         }
         try r.gather();
-        if (r.reference == .start) {
+        if (r.reference == .start and !r.only_result) {
             if (r.on_card) {
                 r.cards.push(r.states) catch |e| return r.blame(e);
                 r.cards.renew() catch |e| return r.blame(e);
@@ -1104,6 +1117,7 @@ pub const Run = struct {
             var name: [40]u8 = undefined;
             r.head = try checkpoint.load(try r.path(&b, std.fmt.bufPrint(&name, "checkpoints/{d}", .{step}) catch unreachable), r.head.fingerprint, r.pieces);
             if (r.head.step != step) return error.Damaged;
+            if (r.only_result) return r.resultOf(step);
             for (0..r.head.step * each_step) |_| _ = stream.next(null);
         }
         if (r.on_card) {
@@ -2156,6 +2170,17 @@ pub const Run = struct {
 
     // ── To the disk ─────────────────────────────────────────────────────
 
+    /// The weights of a checkpoint as they were then, not the best before it.
+    fn resultOf(r: *Run, step: u64) Error!void {
+        var name: [40]u8 = undefined;
+        r.place = std.fmt.bufPrint(&name, "result-{d}", .{step}) catch unreachable;
+        defer r.place = "result";
+        // Its drafter is trained after the last step.
+        r.s.draft = null;
+        r.phase("saving", "Writing the result");
+        try r.result();
+        r.say("{{\"type\":\"done\",\"stopped\":false,\"result\":\"{s}\"}}", .{r.place});
+    }
     pub fn result(r: *Run) Error!void {
         const params = r.loaded.model.params;
         const list = try r.memory.take(files.Tensor, params.len);
@@ -2185,7 +2210,7 @@ pub const Run = struct {
         }
         var b: [4096]u8 = undefined;
         var f: files.Folder = .{};
-        try f.begin(try r.path(&b, "result"), need);
+        try f.begin(try r.path(&b, r.place), need);
         errdefer f.drop();
         try files.writeTensors(&f, if (adapter == null) "model.safetensors" else "adapter_model.safetensors", list, r.header);
         for ([_][]const u8{ "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja", "generation_config.json", "config.json", "preprocessor_config.json", "processor_config.json" }) |name| {

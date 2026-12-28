@@ -393,6 +393,41 @@ pub const Bench = struct {
             for (got[0 .. n * w], h[0 .. n * w]) |*o, v| o.* = kernels.fromBrain(v);
             try b.compare(if (bits == 4) "practising 4 bits" else "practising 8 bits", got[0 .. n * w], own, 1e-6);
         };
+        // The kinds of safetensors, with every way to have a scale.
+        const parts = try d.take(n * w / 4 + 16);
+        const scales = try d.take(n * w / 4 + 16);
+        const top = try d.take(4);
+        for (std.enums.values(@import("practise.sig").Format)) |f| if (f.kind()) |k| {
+            if (w % f.group() != 0) continue;
+            var most: f32 = 0;
+            for (own, x.f[0 .. n * w], added.f) |*o, v, a| {
+                o.* = v + a;
+                most = @max(most, @abs(o.*));
+            }
+            const how = f.row(most);
+            for (0..n) |r| try how.round(f32, own[r * w ..][0..w]);
+            for (own) |*o| o.* = kernels.fromBrain(kernels.toBrain(o.*));
+            try d.put(top, std.mem.asBytes(&most));
+            const group: usize = if (k.group()) |g| g / 16 else w / 16;
+            const way: u32 = switch (k.scales()) {
+                .number => 1,
+                .fp8 => 2,
+                .power => 3,
+            };
+            const codes: u32 = switch (k.codes()) {
+                .fp8 => 0,
+                .int8, .packed8 => 1,
+                .packed4 => 2,
+                .fp4 => 3,
+            };
+            const kind = @backingInt(kernels.Type.f32);
+            try d.run(.peaks, n * w / 16, args(.{ x.at, added.at, parts }, .{kind}, .{}));
+            try d.run(.spans, n * w / 16 / group, args(.{ parts, scales, top }, .{ group, way }, .{k.codes().most()}));
+            try d.run(.squeeze, n * w / 16, args(.{ x.at, added.at, scales, out }, .{ kind, group, codes }, .{}));
+            try d.get(std.mem.sliceAsBytes(h[0 .. n * w]), out);
+            for (got[0 .. n * w], h[0 .. n * w]) |*o, v| o.* = kernels.fromBrain(v);
+            try b.compare(f.word(), got[0 .. n * w], own, 1e-6);
+        };
     }
 
     fn words(b: *Bench) !void {
@@ -701,6 +736,7 @@ pub const Bench = struct {
             .{ "Qwen3, smoothing", .{ .shape = qwen, .learn = .{ .scale = 0.2, .smoothing = 0.1 } } },
             .{ "all weights with noise", .{ .shape = model_test.base, .learn = .{ .scale = 1, .noise = 5, .key = 3 } } },
             .{ "adapters, dropout, noise, 4 bits", .{ .shape = qwen, .full = false, .adapter = true, .small = true, .learn = .{ .scale = 0.2, .dropout = 0.3, .noise = 5, .key = 9 } } },
+            .{ "adapters, 8 bits, two layers wait in RAM", .{ .shape = qwen, .full = false, .adapter = true, .eight = true, .away = 2 } },
             .{ "adapters, all layers wait in RAM", .{ .shape = qwen, .full = false, .adapter = true, .small = true, .away = 3 } },
             .{ "adapters, two layers wait in RAM, two kept", .{ .shape = model_test.base, .full = false, .adapter = true, .away = 2, .kept = 2 } },
             .{ "DoRA, dropout, 4 bits, inputs in RAM", .{ .shape = qwen, .full = false, .adapter = true, .dora = true, .small = true, .inputs_away = true, .learn = .{ .scale = 0.2, .dropout = 0.2, .key = 4 } } },
@@ -717,6 +753,12 @@ pub const Bench = struct {
             .{ "following another model", .{ .shape = qwen, .follow = 0.4, .learn = .{ .scale = 0.2, .smoothing = 0.1 } } },
             .{ "practising 4 bits, all weights", .{ .shape = model_test.base, .practise = .q4_0 } },
             .{ "practising 4 bits, adapters, following", .{ .shape = qwen, .full = false, .adapter = true, .practise = .q4_0, .follow = 1, .away = 2 } },
+            .{ "practising FP8, all weights", .{ .shape = model_test.base, .practise = .fp8 } },
+            .{ "practising whole numbers in rows, adapters", .{ .shape = qwen, .full = false, .adapter = true, .practise = .int8, .away = 2 } },
+            .{ "practising NVFP4, all weights", .{ .shape = model_test.base, .practise = .nvfp4 } },
+            .{ "practising NVFP4, adapters, layers in RAM", .{ .shape = model_test.base, .full = false, .adapter = true, .practise = .nvfp4, .away = 2 } },
+            .{ "practising MXFP4, adapters", .{ .shape = model_test.base, .full = false, .adapter = true, .practise = .mxfp4 } },
+            .{ "practising MXFP8, all weights", .{ .shape = model_test.base, .practise = .mxfp8 } },
             .{ "practising 8 bits, DoRA", .{ .shape = model_test.base, .full = false, .adapter = true, .dora = true, .practise = .q8_0 } },
             .{ "Qwen3.5, all weights", .{ .shape = mixed } },
             .{ "Qwen3.5, adapters, dropout, 4 bits, the work of two layers kept", .{ .shape = mixed, .full = false, .adapter = true, .small = true, .kept = 2, .learn = .{ .scale = 0.2, .dropout = 0.2, .key = 5 } } },

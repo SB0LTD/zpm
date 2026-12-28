@@ -378,7 +378,7 @@ const Pen = struct {
                 },
                 26, 27 => {
                     const a = p.arguments(false);
-                    var k: usize = a.len % 4 & 1;
+                    var k: usize = (a.len % 4) & 1;
                     var aside: f32 = if (k == 1) a[0] else 0;
                     while (k + 4 <= a.len) : (k += 4) {
                         try p.curve(if (b == 27) .{ a[k], aside, a[k + 1], a[k + 2], a[k + 3], 0 } else .{ aside, a[k], a[k + 1], a[k + 2], 0, a[k + 3] });

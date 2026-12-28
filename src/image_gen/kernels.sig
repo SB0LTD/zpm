@@ -24,9 +24,44 @@ pub const Args = extern struct {
 };
 
 /// How numbers lie in memory.
-/// `i8` and `f8` (four bits of exponent, three of mantissa: E4M3) have scales
-/// beside them; see `unpack`.
-pub const Type = enum(u32) { f32, f16, bf16, q8_0, q6_k, i8, f8 };
+/// `i8`, `f8` (four bits of exponent, three of mantissa: E4M3) and `f8_wide`
+/// (five and two: E5M2) have scales beside them, and so have those of 4 bits;
+/// see `unpack`. `f4` is a sign, two bits of exponent and one of mantissa, two
+/// to a byte and the first one high; `nf4` lies the same way and counts in
+/// `normal_steps`. `u4_halves` are whole numbers from 0 on: the first half of
+/// them in the low parts of the bytes, the second half in the high parts.
+pub const Type = enum(u32) { f32, f16, bf16, q8_0, q6_k, i8, f8, f8_wide, f4, nf4, u4_halves };
+
+/// What stands beside the numbers.
+pub const Beside = enum(u32) {
+    /// Scales in f32, one for so many values; and what is taken off after
+    /// them, if there is a second row.
+    plain,
+    /// Scales in E4M3 for 16 values of a row each, in the order of cuBLAS'
+    /// tiles; see `tiled`.
+    small,
+    /// Powers of two for 32 values of a row each, as f32 has its exponent, in
+    /// the same order.
+    powers,
+    /// Scales that are themselves whole numbers of 8 bits, with a scale in f32
+    /// for 256 of them. p: numbers, map[256 or fewer], those scales.
+    nested,
+};
+
+/// The steps of bitsandbytes' NF4 (functional.py `create_normal_map`, as its
+/// files hold them, "weight.quant_map").
+pub const normal_steps = [16]f32{ -1.0, -0.6961928, -0.52507305, -0.39491749, -0.28444138, -0.18477343, -0.09105004, 0, 0.0795803, 0.1609302, 0.2461123, 0.33791524, 0.44070983, 0.562617, 0.72295684, 1.0 };
+const small_steps = [8]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6 };
+
+/// Where the scale of a group of a row is: cuBLAS keeps them as a matrix whose
+/// tiles of 32 rows and 4 groups are the memory of the card's 32_4_4 blocks.
+/// Rows are filled up to 128, groups to 4. The rule was read from
+/// Comfy-Org/comfy-kitchen, float_utils.py (Apache-2.0), and holds for the
+/// numbers of Comfy-Org/z_image_turbo's NVFP4 file.
+pub inline fn tiled(row: u32, group: u32, groups: u32) u32 {
+    const line = (groups + 3) / 4 * 4;
+    return (row / 128) * 128 * line + (group / 4) * 512 + (row % 32) * 16 + ((row % 128) / 32) * 4 + group % 4;
+}
 
 fn Ptr(comptime T: type) type {
     return if (card) [*]addrspace(.global) T else [*]T;
@@ -50,6 +85,10 @@ inline fn fromSmall(x: u8) f32 {
     const m: u32 = x & 7;
     const size: f32 = if (e == 0) @as(f32, @floatFromInt(m)) / 512 else if ((x & 0x7f) == 0x7f) @bitCast(@as(u32, 0x7fc00000)) else @bitCast(((e + 120) << 23) | (m << 20));
     return if ((x & 0x80) != 0) -size else size;
+}
+/// E5M2 is the upper half of an f16.
+inline fn fromWide(x: u8) f32 {
+    return fromHalf(@as(u16, x) << 8);
 }
 /// To the nearest, ties to even.
 inline fn toBrain(x: f32) u16 {
@@ -106,19 +145,58 @@ pub inline fn value(kind: u32, data: u64, i: u32) f32 {
     }
     if (kind == @intFromEnum(Type.i8)) return f32From(at(i8, data)[i]);
     if (kind == @intFromEnum(Type.f8)) return fromSmall(at(u8, data)[i]);
+    if (kind == @intFromEnum(Type.f8_wide)) return fromWide(at(u8, data)[i]);
+    if (kind == @intFromEnum(Type.f4) or kind == @intFromEnum(Type.nf4)) {
+        const both = at(u8, data)[i / 2];
+        const four: u32 = if (i % 2 == 0) both >> 4 else both & 15;
+        if (kind == @intFromEnum(Type.nf4)) return normal_steps[four];
+        const size = small_steps[four & 7];
+        return if (four >= 8) -size else size;
+    }
     return load(kind, data, i);
+}
+/// The same with what stands beside it: scales, and what is taken off. The
+/// arguments are those of `unpack`.
+pub inline fn scaledValue(a: Args, item: u32) f32 {
+    const i = item + a.n[5];
+    const whole: f32 = if (a.f[0] == 0) 1 else a.f[0];
+    if (a.n[0] == @intFromEnum(Type.u4_halves)) {
+        const half = a.n[6];
+        const x: u32 = if (i < half) at(u8, a.p[0])[i] & 15 else at(u8, a.p[0])[i - half] >> 4;
+        const group = i / a.n[2];
+        const y = f(x) * at(f32, a.p[2])[group];
+        return if (a.p[3] == 0) y else y - at(f32, a.p[3])[group];
+    }
+    const x = value(a.n[0], a.p[0], i);
+    if (a.p[2] == 0) return x * whole;
+    if (a.n[3] == @intFromEnum(Beside.plain)) return x * at(f32, a.p[2])[i / a.n[2]] * whole;
+    if (a.n[3] == @intFromEnum(Beside.nested)) {
+        const group = i / a.n[2];
+        return x * (at(f32, a.p[3])[at(u8, a.p[2])[group]] * at(f32, a.p[4])[group / 256] + a.f[1]);
+    }
+    const width = a.n[4];
+    const s = at(u8, a.p[2])[tiled(i / width, (i % width) / a.n[2], width / a.n[2])];
+    if (a.n[3] == @intFromEnum(Beside.small)) return x * fromSmall(s) * whole;
+    return if (s == 0) 0 else x * @as(f32, @bitCast(@as(u32, s) << 23));
 }
 inline fn f32From(x: i32) f32 {
     return @floatFromInt(x);
 }
 
+/// What takes numbers with this sum of squares to `length`, or `by` of the way.
+pub inline fn lengthened(sum: f32, length: f32, by: f32) f32 {
+    return if (sum == 0) 1 else by * (length / @sqrt(sum) - 1) + 1;
+}
+
 /// The kernels. An item is a value unless said otherwise.
 pub const list = struct {
-    /// Weights to numbers. p: from, to, scales in f32 or 0. n: kind, kind of
-    /// `to`, values for each scale.
+    /// Weights to numbers. p: from, to, scales or 0, a second and a third row
+    /// beside them. n: kind, kind of `to`, values for each scale, `Beside`,
+    /// width of a row (for `small` and `powers`), first value, half of all
+    /// values (for `u4_halves`). f: a factor for all (0: none), what is added
+    /// to a nested scale.
     pub fn unpack(i: u32, a: Args) void {
-        const x = value(a.n[0], a.p[0], i);
-        store(a.n[1], a.p[1], i, if (a.p[2] == 0) x else x * at(f32, a.p[2])[i / a.n[2]]);
+        store(a.n[1], a.p[1], i, scaledValue(a, i));
     }
 
     /// Per row: 1 / sqrt(mean of squares + f0). p: x, out.
@@ -176,6 +254,51 @@ pub const list = struct {
     /// x += y. p: x, y.
     pub fn add(i: u32, a: Args) void {
         at(f32, a.p[0])[i] += at(f32, a.p[1])[i];
+    }
+
+    /// x += y * z. p: x, y, z.
+    pub fn add_times(i: u32, a: Args) void {
+        at(f32, a.p[0])[i] += at(f32, a.p[1])[i] * at(f32, a.p[2])[i];
+    }
+
+    /// x += f0 * (the Kronecker product of v and w), from row n4 of it on.
+    /// p: x, v (f32), w. n: width of x, rows of w, columns of w, columns of v,
+    /// first row, kind of w.
+    pub fn add_kron(i: u32, a: Args) void {
+        const row = i / a.n[0] + a.n[4];
+        const column = i % a.n[0];
+        const v = at(f32, a.p[1])[row / a.n[1] * a.n[3] + column / a.n[2]];
+        at(f32, a.p[0])[i] += a.f[0] * v * load(a.n[5], a.p[2], (row % a.n[1]) * a.n[2] + column % a.n[2]);
+    }
+
+    /// Per row: its length moved to lengths[row], by f0 of the way.
+    /// p: x, lengths. n: width, row of the first item.
+    pub fn lengthen_rows(i: u32, a: Args) void {
+        const x = at(f32, a.p[0] + 4 * @as(u64, i) * a.n[0]);
+        var sum: f32 = 0;
+        for (0..a.n[0]) |k| sum += x[k] * x[k];
+        const by = lengthened(sum, at(f32, a.p[1])[i + a.n[1]], a.f[0]);
+        for (0..a.n[0]) |k| x[k] *= by;
+    }
+
+    /// Per group of columns: the sum of its squares over some rows, added to
+    /// out. p: x, out. n: width, rows, columns in a group, 1: out begins here.
+    pub fn column_squares(i: u32, a: Args) void {
+        const x = at(f32, a.p[0]);
+        var sum: f32 = 0;
+        for (0..a.n[1]) |r| for (0..a.n[2]) |c| {
+            const v = x[@as(u32, @intCast(r)) * a.n[0] + i * a.n[2] + @as(u32, @intCast(c))];
+            sum += v * v;
+        };
+        const out = at(f32, a.p[1]);
+        out[i] = if (a.n[3] != 0) sum else out[i] + sum;
+    }
+
+    /// The lengths of groups of columns moved to `lengths`, by f0 of the way.
+    /// p: x, the sums of column_squares, lengths. n: width, columns in a group.
+    pub fn lengthen_columns(i: u32, a: Args) void {
+        const c = (i % a.n[0]) / a.n[1];
+        at(f32, a.p[0])[i] *= lengthened(at(f32, a.p[1])[c], at(f32, a.p[2])[c], a.f[0]);
     }
 
     /// Adds a row to every row. p: x, bias. n: width.
@@ -567,6 +690,11 @@ pub const Kernel = enum {
     add_mean,
     join,
     gelu_exact,
+    add_times,
+    add_kron,
+    lengthen_rows,
+    column_squares,
+    lengthen_columns,
 };
 
 fn Entry(comptime k: Kernel) type {

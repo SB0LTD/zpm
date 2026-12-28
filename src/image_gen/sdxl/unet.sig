@@ -59,7 +59,10 @@ const Slot = struct {
         return std.mem.alignForward(u64, s.m.outputs * s.m.inputs * device.width(d.operand), 256);
     }
     pub fn small(s: *const Slot) bool {
-        return s.side == 0 and (s.m.from.kind == .i8 or s.m.from.kind == .f8);
+        return s.side == 0 and switch (s.m.from.kind) {
+            .i8, .f8, .f8_wide, .f4, .nf4, .u4_halves => true,
+            else => false,
+        };
     }
 };
 const Conv = struct { w: Id, bias: u64, out: u64 };
@@ -74,9 +77,14 @@ const Host = struct {
 
     /// out = matrix . in + bias, and what LoRA files add.
     fn run(h: *const Host, changes: *const lora.Set, in: []const f32, out: []f32) void {
-        h.bias.read(0, out);
-        for (out, 0..) |*y, o| y.* += h.w.dot(o * in.len, in);
-        changes.row(h.place, in, out);
+        changes.row(h.place, &h.w, in, out);
+        var some: [256]f32 = undefined;
+        var at: usize = 0;
+        while (at < out.len) : (at += some.len) {
+            const part = some[0..@min(some.len, out.len - at)];
+            h.bias.read(at, part);
+            for (out[at..][0..part.len], part) |*y, x| y.* += x;
+        }
     }
 };
 const Resnet = struct {
@@ -332,6 +340,14 @@ pub const Unet = struct {
             if (s.at != 0 and s.at + s.bytes(d) > from) s.ready = false;
         }
     }
+    /// After other LoRA files were opened.
+    pub fn changed(self: *Unet, pool: anytype) void {
+        var hosts: [resnets + 4]*const Host = undefined;
+        for (hosts[0..resnets], &self.resnet) |*h, *r| h.* = &r.time;
+        hosts[resnets..].* = .{ &self.times[0], &self.times[1], &self.labels[0], &self.labels[1] };
+        self.changes.prepare(pool, &hosts);
+        self.touched();
+    }
     /// Those that the LoRA files in use change have to be made again.
     pub fn touched(self: *Unet) void {
         if (self.changes.count == 0) return;
@@ -437,7 +453,7 @@ pub const Unet = struct {
     /// Memory that `step` takes at most beside the matrices that stay.
     pub fn stepBytes(self: *const Unet, d: *const Device, high: u64, wide: u64) u64 {
         const bytes = high * wide * 18_000 + (256 << 20);
-        return (if (d.operand == .f32) 2 * bytes else bytes) + @as(u64, if (self.changes.count != 0) nn.added_room + (64 << 20) else 0);
+        return (if (d.operand == .f32) 2 * bytes else bytes) + @as(u64, if (self.changes.count != 0) nn.added_room + @max(64 << 20, self.changes.most(d)) else 0);
     }
 
     /// The noise the model sees in x[high][wide][4], to `out`. `said` are the

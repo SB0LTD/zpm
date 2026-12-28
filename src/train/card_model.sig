@@ -1,6 +1,6 @@
 //! model.sig's Model on the card: the same passes over the same weights, and
 //! the optimizer. What the products read is 16 bit (bf16), what is added up
-//! 32 bit. Frozen weights are bf16 or 4 bits, widened when their turn comes.
+//! 32 bit. Frozen weights are bf16 or 4 or 8 bits, widened when their turn comes.
 //! Everything lies in one block of the card's memory, whose size is known
 //! before a weight is read.
 //!
@@ -19,6 +19,7 @@ const optimizer = @import("optimizer.sig");
 const random = @import("random.sig");
 const Memory = @import("memory.sig").Memory;
 const quantize = @import("model_export").quantize;
+const Format = @import("practise.sig").Format;
 
 const Device = card.Device;
 const Host = model.Model(f32);
@@ -58,8 +59,8 @@ pub const Plan = struct {
     dropout: bool,
     /// It gives vectors and no words: the last matrix is not there.
     vectors: bool = false,
-    /// As in model.sig: q4_0 or q8_0.
-    practise: ?quantize.Type = null,
+    /// As in model.sig.
+    practise: ?Format = null,
     follows: bool = false,
     states: optimizer.Kind,
     /// The optimizer's memories wait in RAM; each comes for its step.
@@ -167,6 +168,13 @@ pub const Engine = struct {
     wide: u64 = 0,
     /// What an adapter adds to its matrix.
     added: u64 = 0,
+    /// For formats of `practise` whose scales do not lie in blocks of 32: the
+    /// largest number of every 16, the scales, and for each layer the largest
+    /// of q, k and v, of gate and up, of o and of down, with whether that is known.
+    peaks: u64 = 0,
+    spans: u64 = 0,
+    tops: u64 = 0,
+    top_known: []bool = &.{},
     seen32: u64 = 0,
     z: u64 = 0,
     y: [2]u64 = @splat(0),
@@ -336,6 +344,9 @@ pub const Engine = struct {
         e.layers = try memory.take(Layer, s.layers);
         e.between = try memory.take(u64, s.layers + 1);
         e.rooms = try memory.take(Work, s.layers);
+        if (plan.practise) |f| if (f.needsWhole()) {
+            e.top_known = try memory.take(bool, s.layers * (4 + 2 * @as(usize, s.experts)));
+        };
         e.work = e.rooms[0..plan.kept];
         e.words = try memory.take(f32, plan.most * @max(s.width, s.head, s.experts + 2 * s.used));
         if (s.experts > 0) {
@@ -462,7 +473,7 @@ pub const Engine = struct {
     fn frozenBytes(w: *const model.Weight(f32), rows: usize, cols: usize) usize {
         return switch (w.*) {
             .plain => matrixBytes(rows, cols),
-            .packed_rows => rows * (cols / 32 * 18),
+            .packed_rows => |p| rows * (cols / 32 * p.type.blockBytes()),
             .param => 0,
         };
     }
@@ -515,6 +526,7 @@ pub const Engine = struct {
         var longest: usize = 0;
         var sized: usize = 0;
         var added: usize = 0;
+        var tallest: usize = 0;
         // Of the layers without a state, and of those with one.
         var ranks: [2][model.module_count]bool = @splat(@splat(false));
         var asked = false;
@@ -550,6 +562,7 @@ pub const Engine = struct {
                 if (e.plan.practise != null and x.a != model.no_param) added = @max(added, x.out * x.in * 4);
                 if (x.weight != .plain or (e.plan.practise != null and !x.exact)) widest = @max(widest, matrixBytes(x.out, x.in));
                 longest = @max(longest, x.in);
+                tallest = @max(tallest, x.out);
                 if (x.a == model.no_param) continue;
                 if (one_of.i < model.module_count) ranks[@intFromBool(from.still != null)][one_of.i] = true else asked = true;
             }
@@ -628,6 +641,15 @@ pub const Engine = struct {
         try e.placeAnswers(spare);
         e.wide = try d.take(widest);
         if (added > 0) e.added = try d.take(added);
+        if (e.plan.practise) |f| if (f.block() == null) {
+            e.peaks = try d.take(widest / 8 + 16);
+            // (while the largest is looked for: a number for each row)
+            e.spans = try d.take(widest / 8 + 16 + 12 * tallest);
+            if (f.needsWhole()) {
+                e.tops = try d.take(4 * e.top_known.len);
+                @memset(e.top_known, false);
+            }
+        };
         e.seen32 = try d.take(n * seen * 4);
         e.z = try d.take(matrixBytes(answers, s.inner));
         if (after or s.half_gain != 1) for (&e.d_half) |*x| {
@@ -797,19 +819,19 @@ pub const Engine = struct {
         const plain = switch (w.*) {
             .param => return,
             .plain => |r| r,
-            .packed_rows => |p| return if (p.bytes.len > 0) e.store(to, 0, p.bytes) else e.pack(source.?, to, rows, cols),
+            .packed_rows => |p| return if (p.bytes.len > 0) e.store(to, 0, p.bytes) else e.pack(source.?, to, rows, cols, p.type),
         };
         try Common.sendPlain(e, plain, to, rows, cols);
     }
-    fn pack(e: *Engine, from: matrix.Rows(f32), to: To, rows: usize, cols: usize) Error!void {
-        const size = cols / 32 * 18;
+    fn pack(e: *Engine, from: matrix.Rows(f32), to: To, rows: usize, cols: usize, kind: quantize.Type) Error!void {
+        const size = cols / 32 * kind.blockBytes();
         const some = e.stage.len / size;
         var row: usize = 0;
         while (row < rows) : (row += some) {
             const now: usize = @min(some, rows - row);
             var part = from;
             part.above += row;
-            if (!load.pack(e.m.pool, part, now, cols, e.stage)) return error.NotANumber;
+            if (!load.pack(e.m.pool, part, now, cols, kind, e.stage)) return error.NotANumber;
             try e.store(to, row * size, e.stage[0 .. now * size]);
         }
     }
@@ -818,6 +840,7 @@ pub const Engine = struct {
 
     /// After the weights have changed: DoRA's lengths.
     pub fn renew(e: *Engine) Error!void {
+        @memset(e.top_known, false);
         try e.bringEyes();
         for (0..e.m.layers.len) |l| {
             var any = false;
@@ -905,7 +928,10 @@ pub const Engine = struct {
     fn ready(e: *Engine, w: *const model.Weight(f32), stored: u64, rows: usize, cols: usize, first: usize) Error!u64 {
         switch (w.*) {
             .plain => return stored,
-            .packed_rows => try e.d.run(.widen, rows * cols / 8, args(.{ stored, e.wide }, .{}, .{})),
+            .packed_rows => |p| {
+                const all = args(.{ stored, e.wide }, .{}, .{});
+                if (p.type == .q8_0) try e.d.run(.widen_8, rows * cols / 8, all) else try e.d.run(.widen, rows * cols / 8, all);
+            },
             .param => |p| {
                 if (e.table16 != 0 and p == e.m.table.param) return e.table16;
                 try e.convert(.f32, e.params[p].w + first * cols * 4, e.wide, rows, cols, true);
@@ -921,15 +947,97 @@ pub const Engine = struct {
     fn matrixOf(e: *Engine, x: Of) Error!u64 {
         const at = x.at;
         if (!e.rounds(at)) return e.ready(&at.weight, e.storedOf(x), at.out, at.in, at.first);
+        const format = e.plan.practise.?;
+        if (format.needsWhole()) try e.measureTop(x);
+        const from, const kind, const added = try e.parts(x);
+        const items = at.out * at.in / 16;
+        if (format.block()) |t| {
+            try e.d.run(.practise, items / 2, args(.{ from, added, e.wide }, .{ kind, if (t == .q4_0) 4 else 8 }, .{}));
+            return e.wide;
+        }
+        const k = format.kind().?;
+        const group: usize = if (k.group()) |n| n / 16 else at.in / 16;
+        try e.d.run(.peaks, items, args(.{ from, added, e.peaks }, .{kind}, .{}));
+        const way: u32 = switch (k.scales()) {
+            .number => 1,
+            .fp8 => 2,
+            .power => 3,
+        };
+        try e.d.run(.spans, items / group, args(.{ e.peaks, e.spans, if (format.needsWhole()) e.topOf(x) else 0 }, .{ group, way }, .{k.codes().most()}));
+        const codes: u32 = switch (k.codes()) {
+            .fp8 => 0,
+            .int8, .packed8 => 1,
+            .packed4 => 2,
+            .fp4 => 3,
+        };
+        try e.d.run(.squeeze, items, args(.{ from, added, e.spans, e.wide }, .{ kind, group, codes }, .{}));
+        return e.wide;
+    }
+    /// Of each layer: q, k and v, gate and up, o, down, and then of each expert
+    /// gate and up, and down.
+    fn topsEach(e: *const Engine) usize {
+        return 4 + 2 * @as(usize, e.m.shape.experts);
+    }
+    fn topPlace(e: *const Engine, x: Of) usize {
+        const k: usize = if (x.i > model.module_count) blk: {
+            const at = x.i - model.module_count - 1;
+            break :blk 4 + at / 3 * 2 + @intFromBool(at % 3 == 2);
+        } else switch (@as(model.Module, @fromBackingInt(@intCast(x.i)))) {
+            .q_proj, .k_proj, .v_proj => 0,
+            .gate_proj, .up_proj => 1,
+            .o_proj => 2,
+            // (the others are in models that cannot practise)
+            else => 3,
+        };
+        return x.l * e.topsEach() + k;
+    }
+    fn topOf(e: *const Engine, x: Of) u64 {
+        return e.tops + 4 * @as(u64, e.topPlace(x));
+    }
+    /// The largest number of a matrix and of those read together with it.
+    fn measureTop(e: *Engine, x: Of) Error!void {
+        const known = &e.top_known[e.topPlace(x)];
+        if (known.*) return;
+        var list: [3]usize = undefined;
+        var count: usize = 0;
+        if (x.i > model.module_count) {
+            const k = (x.i - model.module_count - 1) % 3;
+            if (k == 2) {
+                list[0] = x.i;
+                count = 1;
+            } else {
+                list[0] = x.i - k;
+                list[1] = x.i - k + 1;
+                count = 2;
+            }
+        } else for (@as(model.Module, @fromBackingInt(@intCast(x.i))).together()) |module| {
+            list[count] = @backingInt(module);
+            count += 1;
+        }
+        var rows: usize = 0;
+        for (list[0..count]) |i| {
+            const other = e.matrixAt(x.l, i);
+            const at = other.at;
+            if (at.out == 0) continue;
+            const from, const kind, const added = try e.parts(other);
+            try e.d.run(.peaks, at.out * at.in / 16, args(.{ from, added, e.peaks }, .{kind}, .{}));
+            try e.d.run(.spans, at.out, args(.{ e.peaks, e.spans + 4 * rows, 0 }, .{ at.in / 16, 0 }, .{1}));
+            rows += at.out;
+        }
+        try e.d.run(.spans, 1, args(.{ e.spans, e.topOf(x), 0 }, .{ rows, 0 }, .{1}));
+        known.* = true;
+    }
+    /// Where the numbers of a matrix are, of which kind, and where that is
+    /// what its adapter adds (0: it has none).
+    fn parts(e: *Engine, x: Of) Error!struct { u64, u32, u64 } {
+        const at = x.at;
         const adapter = at.a != model.no_param and e.with != .none;
         const r = e.m.rankOf(at);
         if (adapter) try e.multiply(.product_back, .{ .rows = at.out, .cols = at.in, .inner = r, .x = e.halfOf(at.b) + at.first * lineOf(r) * 2, .x_line = lineOf(r), .w = e.halfOf(at.a), .w_line = lineOf(at.in), .out = e.added, .out_line = at.in, .scale = e.m.scaleOf(at) });
         const learns = at.weight == .param;
         const from = if (learns) e.params[at.weight.param].w + at.first * at.in * 4 else e.storedOf(x);
         const kind: kernels.Type = if (learns) .f32 else .bf16;
-        const bits: u32 = if (e.plan.practise.? == .q4_0) 4 else 8;
-        try e.d.run(.practise, at.out * at.in / 32, args(.{ from, if (adapter) e.added else 0, e.wide }, .{ @backingInt(kind), bits }, .{}));
-        return e.wide;
+        return .{ from, @backingInt(kind), if (adapter) e.added else 0 };
     }
     fn gainOf(e: *const Engine, x: *const model.Norm(f32), stored: u64) u64 {
         return if (x.param == model.no_param) stored else e.params[x.param].w;

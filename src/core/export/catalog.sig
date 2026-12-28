@@ -8,6 +8,7 @@ const storage = @import("storage.sig");
 const json = @import("json_view.sig");
 const gguf = @import("gguf_header.sig");
 const partial = @import("partial_file.sig");
+const small = @import("small_formats.sig");
 
 pub const max_dims = 6;
 pub const max_files = 1024;
@@ -37,6 +38,9 @@ pub const Tensor = struct {
     n_dims: u8,
     offset: u64,
     bytes: u64,
+    /// 1 + the place in `Catalog.packs`: the file holds codes and scales, and
+    /// what is read are the numbers they stand for, as F32.
+    pack: u32 = 0,
 
     pub fn cols(t: *const Tensor) u64 {
         return if (t.n_dims == 0) 1 else t.shape[t.n_dims - 1];
@@ -55,12 +59,16 @@ pub const Tensor = struct {
     }
 };
 
+/// A matrix in 8 or 4 bits.
+const Pack = struct { row: small.Row, codes: Tensor, scales: Tensor, global: f32 };
+
 pub const Catalog = struct {
     files: []db.File = &.{},
     file_sizes: []u64 = &.{},
     file_names: [][]const u8 = &.{},
     tensors: []Tensor = &.{},
     slots: []u32 = &.{},
+    packs: []Pack = &.{},
     /// Header of the (first) GGUF file; null for safetensors.
     gguf: ?gguf.Header = null,
     /// What went wrong with which file or tensor, for the message.
@@ -97,9 +105,113 @@ pub const Catalog = struct {
     /// Reads `out.len` bytes of a tensor's data.
     pub fn read(c: *Catalog, tensor: u32, from: u64, out: []u8) error{FileReadFailed}!void {
         const t = &c.tensors[tensor];
+        if (t.pack != 0) return c.unpacked(t, from, out);
+        return c.plain(t, from, out);
+    }
+    fn plain(c: *Catalog, t: *const Tensor, from: u64, out: []u8) error{FileReadFailed}!void {
         if (from > t.bytes or out.len > t.bytes - from) return error.FileReadFailed;
         const got = partial.readAll(&c.files[t.file], t.offset + from, out) catch return error.FileReadFailed;
         if (got != out.len) return error.FileReadFailed;
+    }
+    fn unpacked(c: *Catalog, t: *const Tensor, from: u64, out: []u8) error{FileReadFailed}!void {
+        if (from > t.bytes or out.len > t.bytes - from or from % 4 != 0 or out.len % 4 != 0) return error.FileReadFailed;
+        const p = &c.packs[t.pack - 1];
+        const wide = t.cols();
+        // Every kind has whole groups and whole bytes in so many.
+        const least = 256;
+        const most = 4096;
+        var codes: [most + 4]u8 = undefined;
+        var scales: [4 * most / 16]u8 = undefined;
+        var numbers: [most]f32 = undefined;
+        var done: usize = 0;
+        while (done < out.len) {
+            const at = (from + done) / 4;
+            const row = at / wide;
+            const in_row = at % wide;
+            const first = in_row - in_row % least;
+            const n: usize = @intCast(@min(most, wide - first));
+            const how = p.row.kind.codes();
+            const code_bytes: usize = @intCast(how.rowBytes(n));
+            const scale_bytes = p.row.scaleBytes(n);
+            try c.plain(&p.codes, row * how.rowBytes(wide) + how.rowBytes(first), codes[0..code_bytes]);
+            const each: u64 = switch (p.row.kind.group() orelse 1) {
+                0 => 0,
+                1 => row * p.row.scaleBytes(1),
+                else => row * p.row.scaleBytes(@intCast(wide)) + if (first == 0) 0 else p.row.scaleBytes(@intCast(first)),
+            };
+            try c.plain(&p.scales, each, scales[0..scale_bytes]);
+            p.row.decode(codes[0..code_bytes], scales[0..scale_bytes], p.global, numbers[0..n]) catch return error.FileReadFailed;
+            const skip: usize = @intCast(in_row - first);
+            const part = std.mem.sliceAsBytes(numbers[skip..n]);
+            const now = @min(part.len, out.len - done);
+            @memcpy(out[done..][0..now], part[0..now]);
+            done += now;
+        }
+    }
+
+    /// The files hold matrices of this kind: from now on each is one tensor
+    /// of plain numbers, and its scales are no tensors any more.
+    pub fn unpack(c: *Catalog, kind: small.Kind, space: *storage.Storage) Error!void {
+        const all = try space.take(Tensor, c.tensors.len);
+        const packs = try space.take(Pack, c.tensors.len);
+        var n: usize = 0;
+        var many: u32 = 0;
+        const with = kind.codesEnd();
+        next: for (c.tensors) |*t| {
+            for ([_][]const u8{ ".weight_scale", ".weight_shape", ".weight_global_scale", ".input_scale", ".input_global_scale", ".weight_zero_point", ".input_zero_point" }) |end| if (std.mem.endsWith(u8, t.name, end)) continue :next;
+            const dot = std.mem.lastIndexOfScalar(u8, t.name, '.') orelse 0;
+            const module = t.name[0..dot];
+            all[n] = t.*;
+            n += 1;
+            if (dot == 0 or !std.mem.eql(u8, t.name[dot + 1 ..], with)) continue;
+            const mark = space.mark();
+            const scales = c.find(try space.print("{s}.weight_scale", .{module})) orelse {
+                space.release(mark);
+                if (std.mem.eql(u8, with, "weight")) continue;
+                c.trouble = t.name;
+                return error.BadSafetensors;
+            };
+            const s = c.tensors[scales];
+            const whole = c.find(try space.print("{s}.weight_global_scale", .{module}));
+            space.release(mark);
+            c.trouble = t.name;
+            if (t.n_dims != 2 or !std.mem.eql(u8, t.kind, kind.codes().dtype()) or c.find(t.name) == null) return error.BadSafetensors;
+            var p: Pack = .{ .row = .{ .kind = kind }, .codes = t.*, .scales = s, .global = 1 };
+            switch (kind.scales()) {
+                .number => p.row.number = switch (s.type orelse return error.BadSafetensors) {
+                    .f32, .f16, .bf16 => |x| x,
+                    else => return error.BadSafetensors,
+                },
+                .fp8 => {
+                    if (!std.mem.eql(u8, s.kind, "F8_E4M3")) return error.BadSafetensors;
+                    const g = whole orelse return error.BadSafetensors;
+                    if (c.tensors[g].type != .f32 or c.tensors[g].count() != 1) return error.BadSafetensors;
+                    var number: [4]u8 = undefined;
+                    try c.plain(&c.tensors[g], 0, &number);
+                    p.global = @bitCast(std.mem.readInt(u32, &number, .little));
+                    if (!(p.global > 0) or !std.math.isFinite(p.global)) return error.BadSafetensors;
+                },
+                .power => if (!std.mem.eql(u8, s.kind, "U8")) return error.BadSafetensors,
+            }
+            const group = kind.group() orelse 1;
+            // The scales say how long a row is: packed codes may have a rest.
+            const wide = if (group > 1) std.math.mul(u64, s.cols(), group) catch return error.BadSafetensors else t.shape[1];
+            const rows = t.shape[0];
+            if (wide == 0 or kind.codes().width(wide) != t.shape[1] or s.count() != (if (group > 1) std.math.mul(u64, rows, s.cols()) catch return error.BadSafetensors else if (group == 0) 1 else rows)) return error.BadSafetensors;
+            packs[many] = p;
+            many += 1;
+            const out = &all[n - 1];
+            out.name = if (std.mem.eql(u8, with, "weight")) t.name else try space.print("{s}.weight", .{module});
+            out.type = .f32;
+            out.kind = "F32";
+            out.shape[1] = wide;
+            out.bytes = std.math.mul(u64, rows, wide * 4) catch return error.BadSafetensors;
+            out.pack = many;
+        }
+        c.tensors = all[0..n];
+        c.packs = packs[0..many];
+        try c.index(space);
+        c.trouble = "";
     }
 
     fn prepare(c: *Catalog, count: usize, space: *storage.Storage) Error!void {

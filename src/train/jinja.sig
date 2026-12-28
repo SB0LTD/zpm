@@ -1335,7 +1335,7 @@ pub const Room = struct {
     pub fn same(r: *const Room, a: Value, b: Value) bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) {
             const x = plain(a) orelse return false;
-            return x == plain(b) orelse return false;
+            return x == (plain(b) orelse return false);
         }
         return switch (a) {
             .undefined, .none => true,

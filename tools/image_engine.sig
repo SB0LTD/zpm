@@ -615,6 +615,10 @@ fn bits(kind: gen.device.Type) []const u8 {
         .q8_0 => "8 bits a weight (Q8_0)",
         .i8 => "8 bits a weight (INT8 with a scale for each row)",
         .f8 => "8 bits a weight (FP8, E4M3)",
+        .f8_wide => "8 bits a weight (FP8, E5M2)",
+        .f4 => "4 bits a weight (NVFP4)",
+        .nf4 => "4 bits a weight (NF4)",
+        .u4_halves => "4 bits a weight (INT4)",
         .f32 => "32 bits a weight",
         .f16, .bf16 => "16 bits a weight",
     };
@@ -743,7 +747,7 @@ fn changed(job: *Job, m: *const media.Model) !void {
         error.OutOfMemory => job.refuse(.out_of_memory, if (on_processor) "There is not enough main memory for these LoRA files." else "There is not enough free memory on the graphics card for these LoRA files."),
         error.Damaged => about(job, .input_invalid, loras[bad].path, "is damaged"),
         error.NotForThis => about(job, .input_invalid, loras[bad].path, "holds nothing for this model: it is no LoRA, or one for another model"),
-        error.OtherKind => about(job, .input_invalid, loras[bad].path, "is of a kind this engine can not use (LoKr, LoHa, DoRA or a very large one)"),
+        error.OtherKind => about(job, .input_invalid, loras[bad].path, "is of a kind this engine can not use (one with a core for convolutions, turned matrices or plain differences, or a very large one)"),
         else => err,
     };
     while (try line.load()) {}

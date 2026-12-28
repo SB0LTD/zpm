@@ -20,6 +20,7 @@ pub const Arch = enum {
     llama,
     qwen2,
     qwen3,
+    qwen2moe,
     qwen3moe,
     granite,
     granitemoe,
@@ -84,6 +85,11 @@ pub const Config = struct {
             .{ "Lfm3OmniForConditionalGeneration", .lfm3 },     .{ "Lfm3AudioForConditionalGeneration", .lfm3 },
             .{ "LlamaForCausalLM", .llama },                    .{ "llama", .llama },
             .{ "MistralForCausalLM", .llama },                  .{ "mistral", .llama },
+            // Mixtral files are those of a llama with experts.
+            .{ "MixtralForCausalLM", .llama },                  .{ "mixtral", .llama },
+            .{ "Qwen2MoeForCausalLM", .qwen2moe },              .{ "qwen2_moe", .qwen2moe },
+            .{ "Qwen3MoeForCausalLM", .qwen3moe },              .{ "qwen3_moe", .qwen3moe },
+            .{ "GraniteMoeForCausalLM", .granitemoe },          .{ "granitemoe", .granitemoe },
             .{ "Qwen2ForCausalLM", .qwen2 },                    .{ "qwen2", .qwen2 },
             .{ "Qwen3ForCausalLM", .qwen3 },                    .{ "qwen3", .qwen3 },
             .{ "MixtralForCausalLM", .llama },                  .{ "mixtral", .llama },
@@ -589,9 +595,10 @@ const Mapper = struct {
             } else if (m.find("{s}block_sparse_moe.gate.weight", .{prefix}) != null) {
                 try m.need(layer, prefix, &.{.{ "ffn_gate_inp", "block_sparse_moe.gate" }});
                 try m.experts(layer, prefix, .{ .at = "block_sparse_moe.experts", .gate = "w1", .up = "w3", .down = "w2" });
-            } else if (c.arch == .qwen3moe and m.find("{s}mlp.gate.weight", .{prefix}) != null) {
+            } else if ((c.arch == .qwen2moe or c.arch == .qwen3moe) and m.find("{s}mlp.gate.weight", .{prefix}) != null) {
                 try m.need(layer, prefix, &.{.{ "ffn_gate_inp", "mlp.gate" }});
                 try m.experts(layer, prefix, .{});
+                if (c.arch == .qwen2moe) try m.need(layer, prefix, &.{ .{ "ffn_gate_inp_shexp", "mlp.shared_expert_gate" }, .{ "ffn_gate_shexp", "mlp.shared_expert.gate_proj" }, .{ "ffn_up_shexp", "mlp.shared_expert.up_proj" }, .{ "ffn_down_shexp", "mlp.shared_expert.down_proj" } });
             } else try m.need(layer, prefix, &.{ .{ "ffn_gate", "mlp.gate_proj" }, .{ "ffn_up", "mlp.up_proj" }, .{ "ffn_down", "mlp.down_proj" } });
         }
         if (c.arch == .phi3) return m.longTurns();
@@ -758,7 +765,7 @@ pub fn build(files: *const catalog.Catalog, config: *Config, drop_extra: bool, t
             width = try m.ngrams();
         },
         .lfm3 => try m.lfm(layers),
-        .llama, .qwen2, .qwen3, .qwen3moe, .granite, .granitemoe, .phi3, .gemma2, .gemma3 => try m.plain(layers),
+        .llama, .qwen2, .qwen3, .qwen2moe, .qwen3moe, .granite, .granitemoe, .phi3, .gemma2, .gemma3 => try m.plain(layers),
     }
     var skipped: u32 = 0;
     for (files.tensors, m.used) |*t, used| if (!used) {
@@ -799,7 +806,7 @@ test "model_map: which models" {
 test "model_map: models of experts, Phi-3 and Gemma" {
     const t = std.testing;
     var trouble: []const u8 = "";
-    for ([_]struct { []const u8, Arch }{ .{ "MixtralForCausalLM", .llama }, .{ "Qwen3MoeForCausalLM", .qwen3moe }, .{ "GraniteMoeForCausalLM", .granitemoe }, .{ "Phi3ForCausalLM", .phi3 }, .{ "Gemma2ForCausalLM", .gemma2 }, .{ "Gemma3ForConditionalGeneration", .gemma3 } }) |x| {
+    for ([_]struct { []const u8, Arch }{ .{ "MixtralForCausalLM", .llama }, .{ "Qwen2MoeForCausalLM", .qwen2moe }, .{ "Qwen3MoeForCausalLM", .qwen3moe }, .{ "GraniteMoeForCausalLM", .granitemoe }, .{ "Phi3ForCausalLM", .phi3 }, .{ "Gemma2ForCausalLM", .gemma2 }, .{ "Gemma3ForConditionalGeneration", .gemma3 } }) |x| {
         var b: [100]u8 = undefined;
         try t.expectEqual(x[1], (try Config.read(try std.fmt.bufPrint(&b, "{{\"architectures\": [\"{s}\"]}}", .{x[0]}), &trouble)).arch);
     }

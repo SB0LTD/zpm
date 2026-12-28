@@ -4,6 +4,7 @@
 //!
 //!   expert_check --model FILE.gguf --percent 25 --out NAME-experts.json
 //!   expert_check --model FILE.gguf --loss TEXT
+//!   expert_check --model FILE.gguf --matrix NAME.imatrix.gguf
 //!
 //! The model needs samples to run on. With `--texts` they come from a file:
 //! .jsonl with a row a line (messages go through the chat template, of other
@@ -16,7 +17,11 @@
 //! The report has the scores of all experts. When it is there already, made
 //! with the same model and samples, only the choice is made again. `--loss`
 //! says how well a model foresees a text, in nats for a token: with it one
-//! sees what an export lost.
+//! sees what an export lost. `--matrix` writes how much each column of every
+//! matrix mattered while the model read the samples, an importance matrix as
+//! export_model and llama.cpp take it (src/decoder/inputs.sig); that works
+//! with every model of this engine. MODEL may also be a folder with
+//! config.json and safetensors, which is rounded in memory to `--round`.
 //!
 //! Every output line is one JSON object, as of export_model:
 //!   {"ev":"progress","phase":"loading|checking","done":123,"total":456}
@@ -43,11 +48,14 @@ const Value = decoder.json.Value;
 const reports = exported.experts;
 
 const usage =
-    \\expert_check --model FILE.gguf (--percent N --out FILE | --loss TEXT) [options]
+    \\expert_check --model FILE.gguf (--percent N --out FILE | --loss TEXT | --matrix FILE) [options]
     \\
     \\  --percent N     so many of 100 experts of each layer go
     \\  --out FILE      where the report goes
     \\  --loss TEXT     only says how well the model foresees this text
+    \\  --matrix FILE   writes an importance matrix, as GGUF
+    \\  --round T       numbers of a folder: F16, Q8_0 or Q4_K_M (Q8_0, from
+    \\                  30 GB on Q4_K_M)
     \\  --texts FILE    samples: .jsonl or plain text (the model writes them)
     \\  --samples N     how many (512)
     \\  --length N      the most tokens of each, 64 to 4096 (256)
@@ -410,7 +418,10 @@ fn lossOf(texts: *Texts, length: usize) !struct { f64, u64 } {
 // ── The report ──────────────────────────────────────────────────────────────
 
 fn save(path: []const u8, r: *const reports.Report, space: *exported.Storage) !void {
-    const text = try r.write(space);
+    try put(path, try r.write(space), space);
+}
+/// The whole file at once, in the place of an older one.
+fn put(path: []const u8, text: []const u8, space: *exported.Storage) !void {
     const other = try space.print("{s}.new", .{path});
     if (exported.partial_file.exists(other)) try db.remove(other);
     {
@@ -440,6 +451,8 @@ const Given = struct {
     out: []const u8 = "",
     texts: []const u8 = "",
     loss: []const u8 = "",
+    matrix: []const u8 = "",
+    round: []const u8 = "",
     percent: u32 = 0,
     samples: u32 = 512,
     length: u32 = 256,
@@ -462,7 +475,8 @@ pub fn main(init: std.process.Init) !void {
             error.TextTooLong, error.TokenCapacity => "A row of the texts is too long.",
             error.NoTexts => "There is no text in this file.",
             error.WorkspaceFull, error.MemoryReservationFailed => "There is not enough memory.",
-            else => "The experts could not be checked.",
+            error.BrokenNumbers => "The model gives broken numbers.",
+            else => "The model could not be checked.",
         }, "");
     };
     if (code == 2) {
@@ -496,11 +510,11 @@ fn run(init: std.process.Init) !u8 {
         const value = try words.copy(try args.next() orelse return wrong("An argument needs a value.", @tagName(name)));
         switch (name) {
             .exact => unreachable,
-            inline .model, .out, .texts, .loss => |k| @field(g, @tagName(k)) = value,
+            inline .model, .out, .texts, .loss, .matrix, .round => |k| @field(g, @tagName(k)) = value,
             inline .percent, .samples, .length, .seed, .threads => |k| @field(g, @tagName(k)) = std.fmt.parseInt(u32, value, 10) catch return wrong("This is not a number.", value),
         }
     }
-    if (g.model.len == 0 or (g.out.len == 0) == (g.loss.len == 0)) return wrong("--model is needed, and --out or --loss; --help shows all.", "");
+    if (g.model.len == 0 or @as(u8, @intFromBool(g.out.len > 0)) + @intFromBool(g.loss.len > 0) + @intFromBool(g.matrix.len > 0) != 1) return wrong("--model is needed, and --out, --loss or --matrix; --help shows all.", "");
     if (g.samples == 0 or g.samples > 1 << 20 or g.length < 64 or g.length > 4096) return wrong("There is at least one sample, of 64 to 4096 tokens.", "");
     const wide = builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
     if (wide and kernels.Isa.detect() == .portable) return failed("OldProcessor", "This needs a processor with AVX2.", "");
@@ -508,6 +522,9 @@ fn run(init: std.process.Init) !u8 {
     var region = try decoder.reserve(256 << 20);
     defer region.close();
     var space = exported.Storage.init(region.bytes);
+    const is_folder = exported.disk.isFolder(g.model);
+    const rounding: ?exported.mix.Quality = if (g.round.len == 0) null else exported.mix.Quality.fromLabel(g.round) orelse return wrong("This number format is not known.", g.round);
+    if (g.matrix.len > 0 and !exported.disk.makeFolder(exported.disk.parent(g.matrix))) return failed("OutputFolder", "The output folder could not be made.", g.matrix);
     var made: reports.Made = .{ .model = std.fs.path.basename(g.model), .from = g.texts, .samples = g.samples, .length = g.length, .seed = g.seed };
     var many: u32 = 0;
     var used: u32 = 0;
@@ -516,14 +533,22 @@ fn run(init: std.process.Init) !u8 {
         // The header alone says whether it can be done at all.
         const mark = space.mark();
         var c: exported.catalog.Catalog = .{};
-        c.openGguf(g.model, 128 << 20, &space) catch |err| return failed(@errorName(err), "This is not a GGUF file that can be read.", g.model);
+        if (is_folder) {
+            c.openFolder(g.model, &space) catch |err| return failed(@errorName(err), "This is not a model folder that can be read.", g.model);
+        } else c.openGguf(g.model, 128 << 20, &space) catch |err| return failed(@errorName(err), "This is not a GGUF file that can be read.", g.model);
         defer c.close();
         for (c.file_sizes) |s| made.bytes += s;
-        const h = &c.gguf.?;
-        const architecture = if (h.find("general.architecture")) |k| k.str() orelse "" else "";
-        if (reports.knows(architecture)) {
-            many = numberOf(h, architecture, "expert_count");
-            used = numberOf(h, architecture, "expert_used_count");
+        if (is_folder) {
+            const about = try space.print("{s}/config.json", .{g.model});
+            const text = exported.catalog.readText(about, &space) catch return failed("ModelConfigBad", "The model's config.json can not be read.", about);
+            many, used = exported.expertsOf(text);
+        } else {
+            const h = &c.gguf.?;
+            const architecture = if (h.find("general.architecture")) |k| k.str() orelse "" else "";
+            if (reports.knows(architecture)) {
+                many = numberOf(h, architecture, "expert_count");
+                used = numberOf(h, architecture, "expert_used_count");
+            }
         }
         space.release(mark);
         if (many == 0) return failed("NoExperts", "This model is not made of experts, or in a way that is not known here.", "");
@@ -550,7 +575,7 @@ fn run(init: std.process.Init) !u8 {
 
     const threads = if (g.threads > 0) g.threads else @min(16, std.Thread.getCpuCount() catch 1);
     const slots: usize = if (path.len > 0) 1 else @min(engine.most_slots, g.samples);
-    it.open(init.io, g.model, .{ .context = g.length, .slots = slots, .threads = @min(32, threads), .card = 0, .exact = g.exact }, Loading{}) catch {
+    it.open(init.io, g.model, .{ .context = g.length, .slots = slots, .threads = @min(32, threads), .card = 0, .exact = g.exact, .round = rounding orelse roundOf(g.model, is_folder, &space) }, Loading{}) catch {
         if (cancelled) return error.Cancelled;
         return failed("LoadFailed", "The model can not be run.", it.problem());
     };
@@ -567,6 +592,8 @@ fn run(init: std.process.Init) !u8 {
         send(&w);
         return 0;
     }
+
+    if (g.matrix.len > 0) return measure(&g, &texts, path);
 
     const layers = it.model.layers;
     var scores: decoder.experts.Scores = .{ .experts = many, .sums = try space.take(f64, layers.len * many), .tokens = try space.take(u64, layers.len * many) };
@@ -595,6 +622,36 @@ fn run(init: std.process.Init) !u8 {
     if (unseen > 0) note("{d} of {d} experts were not used by any of them. More samples make the choice surer.", .{ unseen, with * many });
     try save(g.out, &report, &space);
     return 0;
+}
+/// The model reads the samples, and what went into its matrices is written.
+fn measure(g: *const Given, texts: *Texts, path: []const u8) !u8 {
+    const m = &it.model;
+    const each = @max(1, m.experts);
+    // The sums, and the file that is made of them.
+    var region = try decoder.reserve((64 << 20) + m.layers.len * (8 + 2 * each) * @max(m.width, m.heads * m.head, 2 * m.inner) * 24);
+    defer region.close();
+    var space = exported.Storage.init(region.bytes);
+    var sums: decoder.inputs.Inputs = try .init(m, &space);
+    it.decoder.measured = &sums;
+    defer it.decoder.measured = null;
+    const read = if (path.len > 0) try givenTexts(texts, g.length) else try ownTexts(g.samples, g.length, g.seed);
+    const all = try sums.write(std.fs.path.basename(path), @intCast(if (path.len > 0) texts.want else g.samples), g.length, &space);
+    note("{d} layers were measured with {d} tokens.", .{ m.layers.len, read });
+    try put(g.matrix, all, &space);
+    return 0;
+}
+/// What a folder's numbers become in memory: 8 bits, or less for a model that
+/// would not fit with them.
+fn roundOf(path: []const u8, is_folder: bool, space: *exported.Storage) exported.mix.Quality {
+    if (!is_folder) return .f16;
+    const mark = space.mark();
+    defer space.release(mark);
+    var c: exported.catalog.Catalog = .{};
+    c.openFolder(path, space) catch return .q8_0;
+    defer c.close();
+    var bytes: u64 = 0;
+    for (c.file_sizes) |s| bytes += s;
+    return if (bytes > 30_000_000_000) .q4_k_m else .q8_0;
 }
 fn numberOf(h: *const exported.gguf.Header, architecture: []const u8, name: []const u8) u32 {
     var b: [160]u8 = undefined;

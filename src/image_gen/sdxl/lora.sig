@@ -1,5 +1,5 @@
-//! Small changes to the matrices of Stable Diffusion XL from LoRA files: to
-//! each, up . down is added, times a strength.
+//! Small changes to the matrices of Stable Diffusion XL from LoRA files, and
+//! from LoHa, LoKr and DoRA files: ../lora_part.sig.
 //!
 //! Three ways to name the UNet's matrices are in use: that of the model's own
 //! file, that of diffusers, and either with underscores for points after
@@ -13,13 +13,13 @@ const weights = @import("../weights.sig");
 const nn = @import("../nn.sig");
 const plain = @import("../plain.sig");
 const common = @import("../lora.sig");
+const lora_part = @import("../lora_part.sig");
 const Facts = @import("../lora_facts.sig").Facts;
 const files = @import("files.sig");
 const Device = device.Device;
 
 pub const Error = common.Error;
 pub const max_files = common.max_files;
-const max_rank = common.max_rank;
 const max_parts = 1200;
 
 pub const Where = enum { unet, small, large };
@@ -41,19 +41,11 @@ const Target = struct {
 
 const Part = struct {
     to: Target,
-    down: ?weights.Tensor = null,
-    up: ?weights.Tensor = null,
-    rank: u32 = 0,
-    up_rank: u32 = 0,
-    alpha: ?f32 = null,
-    root: bool = false,
-    stem: []const u8 = "",
-
-    fn scale(p: *const Part) f32 {
-        const rank: f32 = @floatFromInt(p.rank);
-        return if (p.alpha) |a| a / if (p.root) @sqrt(rank) else rank else 1;
-    }
+    change: lora_part.Part = .{},
 };
+/// Numbers for DoRA's factors in one file: the parts the processor works out.
+const gain_numbers = 64 << 10;
+var gain_room: [max_files * gain_numbers]f32 = undefined;
 
 pub const File = struct {
     parts: [max_parts]Part = undefined,
@@ -65,7 +57,7 @@ pub const File = struct {
     used: u32 = 0,
     facts: Facts = .{},
 
-    var storage: [3200]safetensors.TensorInfo = undefined;
+    var storage: [8192]safetensors.TensorInfo = undefined;
 
     /// The bytes stay as long as this is used. `beside`: see `Facts.read`.
     pub fn open(self: *File, model: *const files.Parts, bytes: []const u8, beside: []const u8) Error!void {
@@ -77,7 +69,7 @@ pub const File = struct {
         self.all = @intCast(index.tensors.len);
         for (index.tensors) |info| {
             const at = split(info.name) orelse {
-                for ([_][]const u8{ "lokr", "hada", "dora", "magnitude_vector", "oft_", ".diff", "lora_mid" }) |kind_name| if (std.mem.indexOf(u8, info.name, kind_name) != null) return error.OtherKind;
+                if (lora_part.strange(info.name)) return error.OtherKind;
                 self.others += 1;
                 continue;
             };
@@ -86,14 +78,6 @@ pub const File = struct {
                 continue;
             };
             const t = index.view(info.name) orelse return error.Damaged;
-            const kind: device.Type = switch (info.dtype) {
-                .f32 => .f32,
-                .f16 => .f16,
-                .bf16 => .bf16,
-                else => return error.OtherKind,
-            };
-            if (@intFromPtr(t.data.ptr) % info.dtype.bytes() != 0) return error.Damaged;
-            const tensor: weights.Tensor = .{ .bytes = t.data, .kind = kind, .values = info.size };
             const part = for (self.parts[0..self.count]) |*p| {
                 if (p.to.is(to)) break p;
             } else blk: {
@@ -102,49 +86,19 @@ pub const File = struct {
                 self.count += 1;
                 break :blk &self.parts[self.count - 1];
             };
-            if (at.what == .alpha) {
-                if (info.size != 1) return error.Damaged;
-                var x: [1]f32 = undefined;
-                tensor.read(0, &x);
-                if (!std.math.isFinite(x[0])) return error.Damaged;
-                part.alpha = x[0];
-                continue;
-            }
-            if (info.n_dims != 2 and info.n_dims != 4) return error.OtherKind;
-            const rank = info.shape[if (at.what == .down) 0 else 1];
-            if (rank == 0 or rank > max_rank) return error.OtherKind;
-            if (info.size != rank * if (at.what == .down) to.inputs else to.outputs) return error.NotForThis;
-            part.stem = at.stem;
-            if (at.what == .down) {
-                part.down = tensor;
-                part.rank = @intCast(rank);
-            } else {
-                part.up = tensor;
-                part.up_rank = @intCast(rank);
-            }
+            try part.change.take(at, &info, t.data, to.outputs, to.inputs);
         }
-        for (self.parts[0..self.count]) |*p| {
-            if ((p.down == null) != (p.up == null) or p.rank != p.up_rank) return error.Damaged;
-            if (p.down == null) continue;
-            if (!common.sound(&p.down.?) or !common.sound(&p.up.?)) return error.Damaged;
-            if (p.alpha == null) {
-                p.alpha = try self.facts.of(p.stem);
-                p.root = self.facts.root;
-            }
-            self.used += 1;
-        }
+        for (self.parts[0..self.count]) |*p| self.used += @intFromBool(try p.change.finish(&self.facts, p.to.outputs, p.to.inputs));
         if (self.used == 0) return error.NotForThis;
     }
 };
 
-const Split = struct { stem: []const u8, what: common.What };
-fn split(name: []const u8) ?Split {
+fn split(name: []const u8) ?lora_part.Split {
     // diffusers' first way: "attn1.processor.to_q_lora.down.weight".
-    for ([_]struct { []const u8, common.What }{ .{ "_lora.down.weight", .down }, .{ "_lora.up.weight", .up } }) |e| {
+    for ([_]struct { []const u8, lora_part.What }{ .{ "_lora.down.weight", .down }, .{ "_lora.up.weight", .up } }) |e| {
         if (std.mem.endsWith(u8, name, e[0])) return .{ .stem = name[0 .. name.len - e[0].len], .what = e[1] };
     }
-    const got = common.split(name) orelse return null;
-    return .{ .stem = got.stem, .what = got.what };
+    return lora_part.split(name);
 }
 
 /// Text put together from parts.
@@ -186,6 +140,7 @@ fn target(model: *const files.Parts, stem: []const u8) ?Target {
     for (buf[0..stem.len], stem) |*c, x| c.* = if (x == '.') '_' else x;
     var s: []const u8 = buf[0..stem.len];
     _ = past(&s, "base_model_model_");
+    _ = past(&s, "lycoris_");
     if (past(&s, "lora_te1_") or past(&s, "text_encoder_text_model_") or past(&s, "lora_te_")) {
         _ = past(&s, "text_model_");
         return match(&model.small, .small, s);
@@ -307,11 +262,35 @@ pub const Set = struct {
     files: [max_files]File = undefined,
     strengths: [max_files]f32 = undefined,
     count: usize = 0,
+    /// Factors in `gain_room`; see `prepare`.
+    gained: usize = 0,
+    gain_count: usize = 0,
+    gain_list: [max_files * 32]struct { place: u16, part: *const lora_part.Part, gain: []const f32 } = undefined,
+
+    /// Memory on the device that making any one matrix takes beside
+    /// nn.added_room.
+    pub fn most(self: *const Set, d: *const Device) u64 {
+        var sum: u64 = 0;
+        for (self.files[0..self.count]) |*f| {
+            var top: u64 = 0;
+            for (f.parts[0..f.count]) |*p| if (p.change.used and p.to.where == .unet) {
+                const own = p.change.bytesOn(d.operand, p.to.outputs, p.to.inputs);
+                // The second matrix of a Kronecker product, whole.
+                const whole = if (p.change.form == .kron and !p.change.second.whole) p.change.second.high * p.change.second.wide * 4 else 0;
+                top = @max(top, own + whole + p.to.inputs * 4);
+            };
+            sum += top;
+        }
+        for (self.files[0..self.count]) |*f| for (f.parts[0..f.count]) |*p| {
+            if (p.change.used and p.change.form == .each) return sum + nn.added_room / 2;
+        };
+        return sum;
+    }
 
     /// Whether they change this tensor.
     pub fn touch(self: *const Set, where: Where, place: u16) bool {
         for (self.files[0..self.count]) |*f| for (f.parts[0..f.count]) |*p| {
-            if (p.down != null and p.to.where == where and p.to.place == place) return true;
+            if (p.change.used and p.to.where == where and p.to.place == place) return true;
         };
         return false;
     }
@@ -321,14 +300,9 @@ pub const Set = struct {
     pub fn send(self: *const Set, d: *Device, place: u16, out: *[max_files]nn.Added) nn.Error![]const nn.Added {
         var n: usize = 0;
         for (self.files[0..self.count], self.strengths[0..self.count]) |*f, strength| for (f.parts[0..f.count]) |*p| {
-            if (p.down == null or p.to.where != .unet or p.to.place != place) continue;
-            // The products read lines of a multiple of 16.
-            const line = std.mem.alignForward(u64, p.rank, 16);
-            const down = try d.take(p.to.inputs * line * device.width(d.operand));
-            _ = common.send(d, down, &p.down.?, p.to.inputs, p.rank, line, true, 1) catch |err| return known(err);
-            const up = try d.take(p.to.outputs * line * device.width(d.operand));
-            _ = common.send(d, up, &p.up.?, p.to.outputs, p.rank, line, false, strength * p.scale()) catch |err| return known(err);
-            out[n] = .{ .block = 0, .matrix = 0, .first = 0, .outputs = p.to.outputs, .line = line, .up = up, .down = down };
+            if (!p.change.used or p.to.where != .unet or p.to.place != place) continue;
+            const at = try d.take(p.change.bytesOn(d.operand, p.to.outputs, p.to.inputs));
+            out[n] = (p.change.lay(d.pool, d.operand, p.to.outputs, p.to.inputs, strength, lora_part.On{ .d = d, .at = at }) catch |err| return known(err)).moved(at);
             n += 1;
         };
         return out[0..n];
@@ -341,35 +315,69 @@ pub const Set = struct {
         };
     }
 
-    /// Adds what they make of one row, for a matrix of the UNet that is
-    /// used on the processor.
-    pub fn row(self: *const Set, place: u16, in: []const f32, out: []f32) void {
+    /// The parts for a matrix of the UNet that is used on the processor.
+    fn uses(self: *const Set, place: u16, out: *[max_files]lora_part.Use) []lora_part.Use {
+        var n: usize = 0;
         for (self.files[0..self.count], self.strengths[0..self.count]) |*f, strength| for (f.parts[0..f.count]) |*p| {
-            if (p.down == null or p.to.where != .unet or p.to.place != place) continue;
-            var middle: [max_rank]f32 = undefined;
-            const m = middle[0..p.rank];
-            const by = strength * p.scale();
-            for (m, 0..) |*x, i| x.* = p.down.?.dot(i * in.len, in) * by;
-            for (out, 0..) |*y, o| y.* += p.up.?.dot(o * p.rank, m);
+            if (!p.change.used or p.to.where != .unet or p.to.place != place) continue;
+            out[n] = .{ .part = &p.change, .strength = strength };
+            n += 1;
         };
+        return out[0..n];
+    }
+    /// Before `row`: DoRA's factors for matrices of the UNet, each its tensor
+    /// and place.
+    pub fn prepare(self: *Set, pool: anytype, hosts: anytype) void {
+        self.gained = 0;
+        self.gain_count = 0;
+        for (hosts) |h| {
+            var room: [max_files]lora_part.Use = undefined;
+            const some = self.uses(h.place, &room);
+            const outputs: usize = @intCast(h.bias.values);
+            const inputs: usize = @intCast(h.w.values / h.bias.values);
+            const n = lora_part.gainRoom(some, outputs, inputs);
+            if (n == 0) continue;
+            std.debug.assert(self.gained + n <= gain_room.len);
+            lora_part.gains(pool, lora_part.Plain{ .w = &h.w }, some, outputs, inputs, gain_room[self.gained..][0..n]);
+            self.gained += n;
+            for (some) |u| if (u.gain.len != 0) {
+                self.gain_list[self.gain_count] = .{ .place = h.place, .part = u.part, .gain = u.gain };
+                self.gain_count += 1;
+            };
+        }
+    }
+    /// out = the changed matrix . in, for a matrix of the UNet that is used on
+    /// the processor.
+    pub fn row(self: *const Set, place: u16, w: *const weights.Tensor, in: []const f32, out: []f32) void {
+        var room: [max_files]lora_part.Use = undefined;
+        const some = self.uses(place, &room);
+        for (some) |*u| if (u.part.by != .none) for (self.gain_list[0..self.gain_count]) |*g| {
+            if (g.part == u.part and g.place == place) u.gain = g.gain;
+        };
+        lora_part.apply(lora_part.Plain{ .w = w }, some, in, out);
     }
 
     /// Adds to a text encoder's matrix [outputs][inputs] on the processor.
     pub fn into(self: *const Set, w: *plain.Worker, where: Where, place: u16, third: u8, matrix: []f32) plain.Error!void {
         for (self.files[0..self.count], self.strengths[0..self.count]) |*f, strength| for (f.parts[0..f.count]) |*p| {
-            if (p.down == null or p.to.where != where or p.to.place != place or p.to.third != third) continue;
+            const c = &p.change;
+            if (!c.used or p.to.where != where or p.to.place != place or p.to.third != third) continue;
+            if (c.form != .product or c.by != .none) {
+                c.into(w.pool, strength, matrix, @intCast(p.to.inputs));
+                continue;
+            }
             const mark = w.used;
             defer w.used = mark;
-            const rank: usize = p.rank;
+            const rank: usize = c.first.rank;
             const outputs: usize = @intCast(p.to.outputs);
             const inputs: usize = @intCast(p.to.inputs);
             const up = try w.map(1, outputs, rank);
-            p.up.?.read(0, up.x);
-            const by = strength * p.scale();
+            c.first.up.?.read(0, up.x);
+            const by = strength * c.scale;
             for (up.x) |*x| x.* *= by;
             const across = try w.take(inputs * rank);
             const down = try w.take(inputs * rank);
-            p.down.?.read(0, across);
+            c.first.down.?.read(0, across);
             for (0..rank) |r| for (0..inputs) |i| {
                 down[i * rank + r] = across[r * inputs + i];
             };

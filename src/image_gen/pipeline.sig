@@ -419,7 +419,7 @@ pub const Pipeline = struct {
         self.d.size = std.mem.alignBackward(u64, self.whole - bytes, 256);
         try self.d.back(self.d.size, self.whole - self.d.size);
         self.settle();
-        try set.place(&self.d, self.d.base + self.d.size, bad);
+        try set.place(&self.d, self.d.base + self.d.size, &self.model.blocks, bad);
         self.model.changed();
     }
     fn unchange(self: *Pipeline) void {

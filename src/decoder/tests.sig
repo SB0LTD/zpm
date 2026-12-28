@@ -94,3 +94,55 @@ test "the card chooses experts by their scores and adds their answers by their s
     for (0..4) |i| kernels.list.blend(@intCast(i), a);
     try std.testing.expectEqualSlices(f32, &.{ 1, 2, 60, 6 }, &out);
 }
+
+test "what goes into the matrices of a model with experts, written and read as an importance matrix" {
+    const t = std.testing;
+    const model = @import("model.sig");
+    const Inputs = @import("inputs.sig").Inputs;
+    const S = struct {
+        var work: [1 << 20]u8 align(64) = undefined;
+        var layers: [2]model.Layer = undefined;
+        var m: model.Model = undefined;
+    };
+    const family: model.Family = .{ .name = "qwen3moe", .experts = true };
+    for (&S.layers, 0..) |*l, i| {
+        // The first layer is a plain one.
+        const crowded = i == 1;
+        l.o = .{ .in = 6, .out = 4 };
+        l.down = .{ .in = if (crowded) 3 else 5, .out = 4 };
+        l.router = .{ .in = 4, .out = if (crowded) 2 else 0 };
+        l.shared_down = .{};
+        l.shared_router = .{};
+    }
+    S.m.family = &family;
+    S.m.width = 4;
+    S.m.heads = 2;
+    S.m.head = 3;
+    S.m.inner = 5;
+    S.m.experts = 2;
+    S.m.layers = &S.layers;
+    var space: exported.Storage = .init(&S.work);
+    var s = try Inputs.init(&S.m, &space);
+    s.add(0, .attention, 0, 2, &.{ 1, 2, 0, -3, 1, 0, 0, 1 });
+    s.add(0, .attention, 0, 1, &.{ 0, 0, 5, 0 });
+    s.add(1, .down, 1, 1, &.{ 1, -7, 2 });
+    s.add(1, .forward, 0, 1, &.{ 1, 1, 1, 1 });
+    const bytes = try s.write("some.txt", 3, 64, &space);
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [200]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".sig-cache/tmp/{s}/x.gguf", .{&tmp.sub_path});
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "x.gguf", .data = bytes });
+    var matrix: exported.imatrix.Matrix = .{};
+    try matrix.open(path, &space);
+    defer matrix.close();
+    try t.expect(matrix.hasLargest());
+    var four: [4]f32 = undefined;
+    // The mean of the squares, over three tokens.
+    const mean = (try matrix.get("blk.0.attn_k.weight", &four)).?;
+    for ([_]f32{ 2.0 / 3.0, 4.0 / 3.0, 25.0 / 3.0, 10.0 / 3.0 }, mean) |want, got| try t.expectApproxEqAbs(want, got, 1e-5);
+    try t.expectEqualSlices(f32, &.{5}, (try matrix.largest("blk.0.attn_q.weight", &space)).?);
+    try t.expectEqualSlices(f32, &.{ 0, 7 }, (try matrix.largest("blk.1.ffn_down_exps.weight", &space)).?);
+    try t.expect((try matrix.largest("blk.1.ffn_down.weight", &space)) == null);
+}

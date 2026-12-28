@@ -437,6 +437,10 @@ fn bits(kind: gen.device.Type) []const u8 {
         .f16, .bf16 => "16 bits a weight",
         .i8 => "8 bits a weight (INT8 with a scale for each row)",
         .f8 => "8 bits a weight (FP8, E4M3)",
+        .f8_wide => "8 bits a weight (FP8, E5M2)",
+        .f4 => "4 bits a weight (NVFP4)",
+        .nf4 => "4 bits a weight (NF4)",
+        .u4_halves => "4 bits a weight (INT4)",
     };
 }
 
@@ -546,7 +550,7 @@ fn loraFailed(job: *Job, err: anyerror, path: []const u8) anyerror {
         error.OutOfMemory => job.refuse(.out_of_memory, "There is not enough free memory on the graphics card for these LoRA files."),
         error.Damaged => about(job, .input_invalid, path, "is damaged"),
         error.NotForThis => about(job, .input_invalid, path, "holds nothing for this model: it is no LoRA, or one for another model. This one is Wan 2.2 5B, and most LoRAs for Wan are for its 14B models"),
-        error.OtherKind => about(job, .input_invalid, path, "is of a kind this engine can not use (LoKr, LoHa, DoRA, one with changes beside the matrices, or a very large one)"),
+        error.OtherKind => about(job, .input_invalid, path, "is of a kind this engine can not use (one with a core for convolutions, turned matrices or plain differences, or a very large one)"),
         else => err,
     };
 }

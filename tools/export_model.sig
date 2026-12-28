@@ -5,7 +5,7 @@
 //!   {"ev":"progress","phase":"exporting","stage":"blk.3.attn_q.weight","file":1,"files":2,"done":123,"total":456}
 //!   {"ev":"note","text":"..."}
 //!   {"ev":"file","path":"...","bytes":123,"planned":false}
-//!   {"ev":"experts","all":32,"used":8}      the source is a GGUF made of experts
+//!   {"ev":"experts","all":32,"used":8}      the source is made of experts that can be left out
 //!   {"ev":"done","ms":1234}
 //!   {"ev":"error","code":"NotEnoughSpace","message":"...","about":"..."}
 //!   {"ev":"cancelled"}
@@ -26,9 +26,14 @@ const usage =
     \\  --source PATH      folder with config.json and safetensors, or a .gguf file
     \\  --out FOLDER       where the files go
     \\  --name NAME        start of the file names
-    \\  --method M         gguf (default), merged, adapter-gguf, adapter
+    \\  --method M         gguf (default), merged, adapter-gguf, adapter,
+    \\                     npu (model.q4nx from a GGUF, for AMD's neural processor)
     \\  --type LIST        GGUF types, such as Q4_K_M,Q8_0 (adapter-gguf: Q8_0, F16, BF16, F32)
-    \\  --weights T        merged: f16, bf16, f32, or keep (default)
+    \\  --weights T        merged: f16, bf16, f32, or keep (default); or 8 and 4
+    \\                     bits as compressed-tensors: FP8, FP8-static, INT8,
+    \\                     INT8-W8A16, INT4, NVFP4, NVFP4-W4A16, MXFP4, MXFP8
+    \\                     (NVFP4 and FP8-static need an --imatrix that
+    \\                     expert_check --matrix wrote)
     \\  --adapter FOLDER   LoRA adapter (PEFT) to merge or convert
     \\  --imatrix FILE     importance matrix (.gguf or .dat)
     \\  --split-mb N       largest size of one file
@@ -36,14 +41,15 @@ const usage =
     \\  --memory-mb N      working memory (default 1024)
     \\  --no-mtp           leave out the extra prediction layers
     \\  --requantize       allow new types from already quantized weights
-    \\  --leave-out N      of a GGUF made of experts: N of 100 experts of each layer
-    \\                     go; the file is NAME.gguf and keeps its types. With
+    \\  --leave-out N      of a model made of experts: N of 100 experts of each layer
+    \\                     go; GGUF: the file is NAME.gguf and keeps its types. With
     \\                     --imatrix that matrix is cut too: NAME.imatrix.gguf
     \\  --experts FILE     which ones: what expert_check wrote (not for --plan)
     \\  --replace          overwrite existing outputs
     \\  --fresh            do not go on with a half-written file
     \\  --no-verify        skip reading the result back
     \\  --plan             only report files and exact sizes
+    \\  --matrix-later     with --plan: the importance matrix is made first
     \\  --list-types       print the types and stop
     \\
 ;
@@ -204,7 +210,7 @@ fn run(init: std.process.Init) !u8 {
         const flags = [_]Flag{
             .{ "--no-mtp", &o.drop_extra, true }, .{ "--requantize", &o.requantize, true },
             .{ "--replace", &o.replace, true },   .{ "--fresh", &o.@"resume", false },
-            .{ "--no-verify", &o.verify, false }, .{ "--plan", &o.plan_only, true },
+            .{ "--no-verify", &o.verify, false }, .{ "--plan", &o.plan_only, true }, .{ "--matrix-later", &o.matrix_later, true },
         };
         const known = for (flags) |f| {
             if (std.mem.eql(u8, arg, f[0])) {
@@ -237,10 +243,10 @@ fn run(init: std.process.Init) !u8 {
         } else if (std.mem.eql(u8, arg, "--experts")) {
             o.expert_report = value;
         } else if (std.mem.eql(u8, arg, "--method")) {
-            const names = [_]struct { []const u8, job.Method }{ .{ "gguf", .gguf }, .{ "merged", .merged }, .{ "adapter-gguf", .adapter_gguf }, .{ "adapter", .adapter } };
+            const names = [_]struct { []const u8, job.Method }{ .{ "gguf", .gguf }, .{ "merged", .merged }, .{ "adapter-gguf", .adapter_gguf }, .{ "adapter", .adapter }, .{ "npu", .npu } };
             o.method = for (names) |m| {
                 if (std.mem.eql(u8, value, m[0])) break m[1];
-            } else return wrong("Methods are gguf, merged, adapter-gguf and adapter.", value);
+            } else return wrong("Methods are gguf, merged, adapter-gguf, adapter and npu.", value);
         } else if (std.mem.eql(u8, arg, "--type")) {
             var it = std.mem.splitScalar(u8, value, ',');
             while (it.next()) |t| {
@@ -253,7 +259,8 @@ fn run(init: std.process.Init) !u8 {
                 n_types += 1;
             }
         } else if (std.mem.eql(u8, arg, "--weights")) {
-            o.weights = if (std.ascii.eqlIgnoreCase(value, "keep")) null else (mix.Quality.fromLabel(value) orelse return wrong("Weights are f16, bf16, f32 or keep.", value)).base();
+            o.small = model_export.small_formats.Kind.fromLabel(value);
+            o.weights = if (o.small != null or std.ascii.eqlIgnoreCase(value, "keep")) null else (mix.Quality.fromLabel(value) orelse return wrong("Weights are f16, bf16, f32, keep, or one of the kinds in 8 and 4 bits that --help shows.", value)).base();
         } else if (std.mem.eql(u8, arg, "--split-mb")) {
             o.split_bytes = (number(value) orelse return wrong("This is not a number.", value)) * 1_000_000;
         } else if (std.mem.eql(u8, arg, "--threads")) {

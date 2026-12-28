@@ -147,7 +147,7 @@ pub const Encoder = struct {
         const pi = std.math.pi;
         for (&e.proto, 0..) |*x, i| {
             const h: f64 = @floatFromInt(mp3.hump[if (i > 256) 512 - i else i]);
-            x.* = @floatCast(h / 65536 / 32 * (if (i / 64 % 2 == 1) @as(f64, -1) else 1));
+            x.* = @floatCast(h / 65536 / 32 * (if ((i / 64) % 2 == 1) @as(f64, -1) else 1));
         }
         for (&e.turn, 0..) |*r, k| for (r, 0..) |*x, i| {
             x.* = @floatCast(@cos(pi / 64.0 * (f(i) - 16) * f(2 * k + 1)));

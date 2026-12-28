@@ -957,11 +957,11 @@ fn even(x: f64) f64 {
 /// more than 256 bits.
 fn fixed(x: f64, places: usize, to: []u8) ?[]const u8 {
     const bits: u64 = @bitCast(x);
-    const high: i32 = @intCast(bits >> 52 & 0x7ff);
+    const high: i32 = @intCast((bits >> 52) & 0x7ff);
     const low = bits & ((1 << 52) - 1);
     const e = @max(high, 1) - 1075;
     if (places > 60) return null;
-    var n: u256 = if (high == 0) low else low | 1 << 52;
+    var n: u256 = if (high == 0) low else low | (1 << 52);
     for (0..places) |_| n *= 10;
     if (e >= 0) {
         if (@clz(n) <= e) return null;
@@ -970,7 +970,7 @@ fn fixed(x: f64, places: usize, to: []u8) ?[]const u8 {
         n = 0;
     } else {
         const by: u8 = @intCast(-e);
-        const over = n - (n >> by << by);
+        const over = n - ((n >> by) << by);
         const half = @as(u256, 1) << (by - 1);
         n >>= by;
         if (over > half or (over == half and n & 1 == 1)) n += 1;
@@ -1160,7 +1160,7 @@ fn shaped(r: *Room, v: Value, f: *const Field) Error!Text {
             const parts: usize = @min(f.parts orelse 6, 100);
             minus = std.math.signbit(x) and !std.math.isNan(x);
             const exact = if (std.math.isFinite(x)) fixed(@abs(x), parts, b[0..400]) else realText(@abs(x), b[0..64]);
-            made = exact orelse std.fmt.bufPrint(b[0..590], "{d:.[1]}", .{ @abs(x), parts }) catch return error.TextTooLong;
+            made = (exact orelse std.fmt.bufPrint(b[0..590], "{d:.[1]}", .{ @abs(x), parts })) catch return error.TextTooLong;
         },
         'c' => {
             if (v == .text) return shaped(r, v, &.{ .width = f.width, .side = f.side });

@@ -18,6 +18,7 @@ pub const watch = @import("watch.sig");
 pub const load = @import("load.sig");
 pub const rows = @import("rows.sig");
 pub const run = @import("run.sig");
+pub const practise = @import("practise.sig");
 pub const run_parts = @import("run_parts.sig");
 pub const together = @import("together.sig");
 pub const card = @import("card.sig");
@@ -47,6 +48,7 @@ test {
     _ = ahead;
     _ = ahead_file;
     _ = @import("ahead_run.sig");
+    _ = practise;
     _ = eyes;
     _ = @import("delta.sig");
     _ = @import("experts.sig");

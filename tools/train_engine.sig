@@ -2,7 +2,9 @@
 //! `--run <folder> [--from checkpoints/<step>]`. With `--device card` or
 //! `--device processor` it does not choose for itself. With `--wait` it stays
 //! after a run that went to its end and takes the next one. More runs with
-//! `--with <folder>` learn beside the first, as far as they go together. See sbai/docs/ui/TRAINING.md.
+//! `--with <folder>` learn beside the first, as far as they go together. `--only-result` with
+//! `--from` trains nothing: the checkpoint becomes a result, "result-STEP".
+//! See sbai/docs/ui/TRAINING.md.
 const std = @import("std");
 const process = @import("sig_process");
 const stdio = @import("engine_stdio");
@@ -166,6 +168,7 @@ fn run(init: std.process.Init) !u8 {
     var from: ?u64 = null;
     var where: train.run.Where = .best;
     var wait = false;
+    var only_result = false;
     while (try argv.next()) |arg| {
         if (std.mem.eql(u8, arg, "--hello")) {
             App.say(&app, hello);
@@ -173,6 +176,10 @@ fn run(init: std.process.Init) !u8 {
         }
         if (std.mem.eql(u8, arg, "--wait")) {
             wait = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--only-result")) {
+            only_result = true;
             continue;
         }
         const is_run = std.mem.eql(u8, arg, "--run");
@@ -193,6 +200,12 @@ fn run(init: std.process.Init) !u8 {
         }
     }
     if (folders.n == 0) return fail("Say --hello, or --run and a folder", "");
+    if (only_result) {
+        if (from == null or folders.n != 1 or wait) return fail("Say --only-result with one run and --from, without --wait", "");
+        var room: [most_runs][]const u8 = undefined;
+        const folder = folders.list(&room)[0];
+        if (train.picture_run.isWanted(folder) or train.speech_run.isWanted(folder)) return fail("Only a checkpoint of a language model can become a result by itself", "");
+    }
     // The studio stays quick: one processor in four is left to it.
     const all = std.Thread.getCpuCount() catch 4;
     try pool.start(@max(1, all / 2 + all / 4));
@@ -200,23 +213,23 @@ fn run(init: std.process.Init) !u8 {
     const studio: train.run.Studio = .{ .context = &app, .say = App.say, .ask = App.ask, .now = App.now, .judged = App.judged, .rest = App.rest };
     defer kept.close();
     while (true) {
-        const code = some(&studio, from, where);
+        const code = some(&studio, from, where, only_result);
         if (code != 0 or !wait or app.broken or app.wish != .go_on) return code;
         if (!app.another()) return 0;
         folders = app.next;
         from = app.next_from;
     }
 }
-fn some(studio: *const train.run.Studio, from: ?u64, where: train.run.Where) u8 {
+fn some(studio: *const train.run.Studio, from: ?u64, where: train.run.Where, only_result: bool) u8 {
     var room: [most_runs][]const u8 = undefined;
     const list = folders.list(&room);
-    if (list.len == 1) return one(studio, list[0], from, where);
+    if (list.len == 1) return one(studio, list[0], from, where, only_result);
     if (from != null) return fail("Several runs together can only begin, not go on from a checkpoint", "");
     for (list) |folder| if (train.picture_run.isWanted(folder)) return fail("Runs for picture models cannot be trained together", "");
     for (list) |folder| if (train.speech_run.isWanted(folder)) return fail("Runs for speech models cannot be trained together", "");
     return @intFromBool(!team.go(studio.*, App.askOne, &pool, where, &kept, list));
 }
-fn one(studio: *const train.run.Studio, folder: []const u8, from: ?u64, where: train.run.Where) u8 {
+fn one(studio: *const train.run.Studio, folder: []const u8, from: ?u64, where: train.run.Where, only_result: bool) u8 {
     if (train.picture_run.isWanted(folder)) {
         // A picture model needs the room.
         kept.close();
@@ -239,7 +252,7 @@ fn one(studio: *const train.run.Studio, folder: []const u8, from: ?u64, where: t
         speech_job.go(from) catch |e| return ended(e, speech_job.why, if (e == error.NotEnoughMemory or e == error.CardFull) "There is not enough memory for this run. Choose shorter recordings or a lower rank." else null);
         return 0;
     }
-    job = .{ .studio = studio.*, .pool = &pool, .folder = folder, .where = where, .kept = &kept };
+    job = .{ .studio = studio.*, .pool = &pool, .folder = folder, .where = where, .kept = &kept, .only_result = only_result };
     defer job.memory.close();
     job.go(from) catch |e| return ended(e, job.why, null);
     return 0;

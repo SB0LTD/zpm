@@ -11,22 +11,71 @@ pub fn number(t: Type) u32 {
     return @intFromEnum(t);
 }
 
-/// What a file with changes adds to a matrix: up . down, on the device in
-/// the products' kind, `line` numbers for each output or input.
+/// How a file's change is made; see lora_part.sig.
+pub const Form = enum {
+    /// up . down
+    product,
+    /// (up . down) * (up2 . down2), number by number
+    each,
+    /// The Kronecker product of `small` and up2, or up2 . down2.
+    kron,
+};
+/// Of which rows of numbers a change says the length, too.
+pub const Lengths = enum { none, rows, columns };
+
+/// What a file with changes adds to a matrix, on the device in the products'
+/// kind: up . down, `line` numbers for each output or input, or another form.
 pub const Added = struct {
-    block: usize,
-    matrix: usize,
+    block: usize = 0,
+    matrix: usize = 0,
     /// The matrix's outputs it changes.
     first: u64,
     outputs: u64,
-    line: u64,
-    up: u64,
-    down: u64,
+    line: u64 = 0,
+    up: u64 = 0,
+    down: u64 = 0,
+    form: Form = .product,
+    /// 0: up2 is whole.
+    line2: u64 = 0,
+    up2: u64 = 0,
+    down2: u64 = 0,
+    /// f32[outputs / high][inputs / wide], for up2[high][wide].
+    small: u64 = 0,
+    high: u64 = 0,
+    wide: u64 = 0,
+    /// The Kronecker product is times this; elsewhere it is in `up`.
+    times: f32 = 1,
+    /// f32, one for each output or for `each` inputs, to which the lengths are
+    /// moved by `strength` of the way.
+    lengths: Lengths = .none,
+    length: u64 = 0,
+    each: u64 = 1,
+    strength: f32 = 1,
+
+    /// The same with its addresses counted from `base`.
+    pub fn moved(a: Added, base: u64) Added {
+        var out = a;
+        for ([_]*u64{ &out.up, &out.down, &out.up2, &out.down2, &out.small, &out.length }) |x| x.* += base;
+        return out;
+    }
 };
+/// Changes of one matrix.
+pub const max_added = 32;
 /// Numbers at a time when something is added.
 const added_values = 1280 * 10240;
 /// Memory for that, beside the matrix itself.
 pub const added_room = 2 * added_values * 4 + 512;
+/// And what the other forms take on top.
+pub fn addedMore(list: []const Added, inputs: u64) u64 {
+    var sum: u64 = 0;
+    for (list) |a| {
+        if (a.form == .kron and a.line2 != 0) sum += a.high * a.wide * 4 + 256;
+        if (a.lengths == .columns) sum += inputs / a.each * 4 + 256;
+    }
+    return for (list) |a| {
+        if (a.form == .each) break sum + added_values * 4 + 256;
+    } else sum;
+}
 
 /// A matrix [outputs][inputs] of a file, kept on the device or sent there
 /// each time it is used.
@@ -50,16 +99,11 @@ pub const Matrix = struct {
         if (d.card != null) {
             var at = place;
             for (0..3) |i| if (self.part(i)) |t| {
-                try send(d, at, t);
+                try t.send(d, at);
                 at += t.stored();
             };
         }
         self.place = place;
-    }
-    /// Its scales lie behind it.
-    fn send(d: *Device, to: u64, t: *const weights.Tensor) Error!void {
-        try d.put(to, t.bytes);
-        if (t.scales.len != 0) try d.put(to + std.mem.alignForward(u64, t.bytes.len, 256), t.scales);
     }
     /// The tensors it is made of.
     fn part(self: *const Matrix, i: usize) ?*const weights.Tensor {
@@ -111,38 +155,99 @@ pub const Matrix = struct {
         if (d.card != null and self.place == 0 and self.added.len == 0 and self.from.kind == d.operand) return d.put(to, self.from.bytes);
         const mark = d.used;
         defer d.used = mark;
-        var raw = if (d.card == null) @intFromPtr(self.from.bytes.ptr) else self.place;
-        if (raw == 0) {
-            raw = try d.take(self.from.stored());
-            try send(d, raw, &self.from);
-        }
-        const scales = if (self.from.scales.len == 0) 0 else if (d.card == null) @intFromPtr(self.from.scales.ptr) else raw + std.mem.alignForward(u64, self.from.bytes.len, 256);
-        if (self.added.len != 0) return self.unpackAdded(d, raw, scales, to);
-        try d.run(.unpack, values, .{ .p = .{ raw, to, scales, 0, 0, 0 }, .n = .{ number(self.from.kind), number(d.operand), @intCast(self.from.line), 0, 0, 0, 0, 0, 0, 0 } });
+        const where = if (d.card == null) self.from.here() else blk: {
+            if (self.place != 0) break :blk self.from.there(self.place);
+            const raw = try d.take(self.from.stored());
+            try self.from.send(d, raw);
+            break :blk self.from.there(raw);
+        };
+        if (self.added.len != 0) return self.unpackAdded(d, where, to);
+        try d.run(.unpack, values, self.from.unpacking(where, to, d.operand, 0));
     }
-    /// The sums are worked out in f32 and rounded once.
-    fn unpackAdded(self: *const Matrix, d: *Device, raw: u64, scales: u64, to: u64) Error!void {
+    /// Where the changed numbers are worked out: some rows at a time, in f32,
+    /// so that they are rounded once.
+    const Work = struct {
+        m: *const Matrix,
+        where: weights.Tensor.Where,
+        /// The changed rows, what is added to them, and a factor of that.
+        sum: u64,
+        more: u64,
+        factor: u64 = 0,
+        /// The second matrices of Kronecker products, whole.
+        second: [max_added]u64 = @splat(0),
+        /// Sums of squares of columns.
+        squares: [max_added]u64 = @splat(0),
+
+        const Reach = struct { at: u64, first: u64, rows: u64 };
+        /// Those of the rows `row..end` that a change is for: where they are in
+        /// `sum`, and the first of them as the change counts.
+        fn reach(w: *const Work, a: *const Added, row: u64, end: u64) ?Reach {
+            const from = @max(w.m.above + row, a.first);
+            const until = @min(w.m.above + end, a.first + a.outputs);
+            if (from >= until) return null;
+            return .{ .at = w.sum + (from - w.m.above - row) * w.m.inputs * 4, .first = from - a.first, .rows = until - from };
+        }
+        /// The rows with the first `count` changes; the last one's lengths only
+        /// if `whole`.
+        fn make(w: *const Work, d: *Device, row: u64, end: u64, count: usize, whole: bool) Error!void {
+            const line = w.m.inputs;
+            const t = &w.m.from;
+            try d.run(.unpack, (end - row) * line, t.unpacking(w.where, w.sum, .f32, row * line));
+            for (w.m.added[0..count], 0..) |*a, i| {
+                const r = w.reach(a, row, end) orelse continue;
+                const n = r.rows * line;
+                const kind = device.width(d.operand);
+                if (a.form == .kron) {
+                    try d.run(.add_kron, n, .{ .p = .{ r.at, a.small, w.second[i], 0, 0, 0 }, .n = .{ @intCast(line), @intCast(a.high), @intCast(a.wide), @intCast(line / a.wide), @intCast(r.first), number(if (a.line2 != 0) .f32 else d.operand), 0, 0, 0, 0 }, .f = .{ a.times, 0 } });
+                } else {
+                    try d.multiply(.{ .rows = r.rows, .inner = a.line, .columns = line, .x = a.up + r.first * a.line * kind, .w = a.down, .out = w.more });
+                    if (a.form == .each) {
+                        try d.multiply(.{ .rows = r.rows, .inner = a.line2, .columns = line, .x = a.up2 + r.first * a.line2 * kind, .w = a.down2, .out = w.factor });
+                        try d.run(.add_times, n, .{ .p = .{ r.at, w.more, w.factor, 0, 0, 0 } });
+                    } else try d.run(.add, n, .{ .p = .{ r.at, w.more, 0, 0, 0, 0 } });
+                }
+                if (i + 1 == count and !whole) continue;
+                switch (a.lengths) {
+                    .none => {},
+                    .rows => try d.run(.lengthen_rows, r.rows, .{ .p = .{ r.at, a.length, 0, 0, 0, 0 }, .n = .{ @intCast(line), @intCast(r.first), 0, 0, 0, 0, 0, 0, 0, 0 }, .f = .{ a.strength, 0 } }),
+                    .columns => try d.run(.lengthen_columns, n, .{ .p = .{ r.at, w.squares[i], a.length, 0, 0, 0 }, .n = .{ @intCast(line), @intCast(a.each), 0, 0, 0, 0, 0, 0, 0, 0 }, .f = .{ a.strength, 0 } }),
+                }
+            }
+        }
+    };
+    fn unpackAdded(self: *const Matrix, d: *Device, where: weights.Tensor.Where, to: u64) Error!void {
         const line = self.inputs;
-        // Stored blocks are of 32 or 256 numbers, lines of a multiple of them.
+        std.debug.assert(self.added.len <= max_added);
         const added_rows: u64 = @max(1, @min(1280, added_values / line));
-        const sum = try d.take(added_rows * line * 4);
-        const more = try d.take(added_rows * line * 4);
+        var w: Work = .{ .m = self, .where = where, .sum = try d.take(added_rows * line * 4), .more = try d.take(added_rows * line * 4) };
+        for (self.added, 0..) |*a, i| {
+            if (a.form == .each and w.factor == 0) w.factor = try d.take(added_rows * line * 4);
+            if (a.form != .kron) continue;
+            w.second[i] = a.up2;
+            if (a.line2 == 0) continue;
+            w.second[i] = try d.take(a.high * a.wide * 4);
+            try d.multiply(.{ .rows = a.high, .inner = a.line2, .columns = a.wide, .x = a.up2, .w = a.down2, .out = w.second[i] });
+        }
+        // The length of a column is known after all rows were made once.
+        for (self.added, 0..) |*a, i| {
+            if (a.lengths != .columns or a.first + a.outputs <= self.above or a.first >= self.above + self.outputs) continue;
+            if (a.first < self.above or a.first + a.outputs > self.above + self.outputs) return weights.refuse("a DoRA with a length for each input of all queries, keys and values together does not go with a file that has the three apart", "the LoRA");
+            w.squares[i] = try d.take(line / a.each * 4);
+            var begins = true;
+            var row: u64 = 0;
+            while (row < self.outputs) : (row += added_rows) {
+                const end = @min(row + added_rows, self.outputs);
+                const r = w.reach(a, row, end) orelse continue;
+                try w.make(d, row, end, i + 1, false);
+                try d.run(.column_squares, line / a.each, .{ .p = .{ r.at, w.squares[i], 0, 0, 0, 0 }, .n = .{ @intCast(line), @intCast(r.rows), @intCast(a.each), @intFromBool(begins), 0, 0, 0, 0, 0, 0 } });
+                begins = false;
+            }
+        }
         var row: u64 = 0;
         while (row < self.outputs) : (row += added_rows) {
             const end = @min(row + added_rows, self.outputs);
-            const n = (end - row) * line;
-            // A scale is for a row, or for the whole matrix.
-            const scale = if (scales == 0) 0 else scales + row * line / self.from.line * 4;
-            try d.run(.unpack, n, .{ .p = .{ raw + device.storedBytes(self.from.kind, row * line), sum, scale, 0, 0, 0 }, .n = .{ number(self.from.kind), number(.f32), @intCast(self.from.line), 0, 0, 0, 0, 0, 0, 0 } });
-            for (self.added) |a| {
-                const from = @max(self.above + row, a.first);
-                const until = @min(self.above + end, a.first + a.outputs);
-                if (from >= until) continue;
-                const rows = until - from;
-                try d.multiply(.{ .rows = rows, .inner = a.line, .columns = line, .x = a.up + (from - a.first) * a.line * device.width(d.operand), .w = a.down, .out = more });
-                try d.run(.add, rows * line, .{ .p = .{ sum + (from - self.above - row) * line * 4, more, 0, 0, 0, 0 } });
-            }
-            try d.run(.convert, n, .{ .p = .{ sum, to + row * line * device.width(d.operand), 0, 0, 0, 0 }, .n = .{ number(.f32), number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
+            try w.make(d, row, end, self.added.len, true);
+            try d.run(.convert, (end - row) * line, .{ .p = .{ w.sum, to + row * line * device.width(d.operand), 0, 0, 0, 0 }, .n = .{ number(.f32), number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
         }
     }
     /// out = x . matrix, x in the products' kind.

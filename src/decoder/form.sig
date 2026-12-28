@@ -1655,12 +1655,12 @@ pub const Form = struct {
                 while (it.next()) |k| if (equal(k, x)) return true;
                 return false;
             },
-            .minLength => return !x.isString() or amount >= r.float() orelse 0,
-            .maxLength => return !x.isString() or amount <= r.float() orelse amount,
-            .minItems => return !x.isArray() or amount >= r.float() orelse 0,
-            .maxItems => return !x.isArray() or amount <= r.float() orelse amount,
-            .minProperties => return !x.isObject() or amount >= r.float() orelse 0,
-            .maxProperties => return !x.isObject() or amount <= r.float() orelse amount,
+            .minLength => return !x.isString() or amount >= (r.float() orelse 0),
+            .maxLength => return !x.isString() or amount <= (r.float() orelse amount),
+            .minItems => return !x.isArray() or amount >= (r.float() orelse 0),
+            .maxItems => return !x.isArray() or amount <= (r.float() orelse amount),
+            .minProperties => return !x.isObject() or amount >= (r.float() orelse 0),
+            .maxProperties => return !x.isObject() or amount <= (r.float() orelse amount),
             .pattern => return !x.isString() or try f.nameFits(r, x),
             .format => return !x.isString() or try f.textFits(patterns.ofFormat(r.word()) orelse return true, x),
             .minimum, .maximum, .exclusiveMinimum, .exclusiveMaximum, .multipleOf => {
@@ -1737,7 +1737,7 @@ pub const Form = struct {
                         if (rule.there() and (w == .items or place != null) and !try f.holds(rule, k, deep)) return false;
                     },
                 };
-                return w != .contains or (fit >= v.get("minContains").int() orelse 1 and fit <= v.get("maxContains").int() orelse none);
+                return w != .contains or (fit >= (v.get("minContains").int() orelse 1) and fit <= (v.get("maxContains").int() orelse none));
             },
             // (are looked at with the others)
             .nullable, .then, .@"else", .minContains, .maxContains, .additionalItems => return true,
@@ -2040,7 +2040,7 @@ pub const Form = struct {
     /// The name at `i` may come now.
     pub fn mayName(f: *const Form, o: *const ObjectNode, frame: *const Frame, i: usize, depth: u8) bool {
         if (!o.allows(frame.seen, i) or !f.fits(depth, f.props[o.names.at + i].node)) return false;
-        const seen = frame.seen | @as(u64, 1) << @intCast(i);
+        const seen = frame.seen | (@as(u64, 1) << @intCast(i));
         if (o.most != none and !f.leaves(o, seen, frame.count)) return false;
         if (!o.tied) return true;
         // Those that it asks for must fit in here too.
@@ -2301,7 +2301,7 @@ pub const Form = struct {
         const t = &f.store.tables[table];
         const first = now.left == 0;
         if (!now.utf8(c)) return false;
-        if (first) now.value = if (c < 0x80) c else c & (@as(u8, 0x3f) >> @intCast(now.left)) else now.value = now.value << 6 | (c & 0x3f);
+        if (first) now.value = if (c < 0x80) c else c & (@as(u8, 0x3f) >> @intCast(now.left)) else now.value = (now.value << 6) | (c & 0x3f);
         if (now.left == 0) {
             now.state = t.next(&f.store, now.state, @intCast(now.value));
             now.value = 0;
@@ -2389,7 +2389,7 @@ pub const Form = struct {
         const b = &x.bounds;
         return switch (now.mode) {
             .zero, .whole, .part => (!b.there() or (!b.under(now.minus, now.value, now.places) and !b.over(now.minus, now.value, now.places))) and
-                (x.step == 0 or now.value * power(x.places - now.places) % x.step == 0),
+                (x.step == 0 or (now.value * power(x.places - now.places)) % x.step == 0),
             .power => true,
             else => false,
         };

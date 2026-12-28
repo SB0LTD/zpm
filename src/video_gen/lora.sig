@@ -1,11 +1,10 @@
-//! LoRA files of the user for the clip model: to each matrix up . down is
-//! added, times a strength. The parts wait in main memory as the products
+//! LoRA files of the user for the clip model, and LoHa, LoKr and DoRA files:
+//! image_gen/lora_part.sig. The parts wait in main memory as the products
 //! read them and go to the card with their matrix, as the layers of this
 //! model do anyway. So files and strengths change without reading the model.
 //!
 //! Names as the usual trainers write them: Wan's own ("blocks.0.self_attn.q")
-//! or those of diffusers ("blocks.0.attn1.to_q"), with points or underscores;
-//! lora_A and lora_B, or lora_down and lora_up with an alpha.
+//! or those of diffusers ("blocks.0.attn1.to_q"), with points or underscores.
 const std = @import("std");
 const gen = @import("image_gen");
 const safetensors = @import("safetensors");
@@ -16,33 +15,15 @@ const weights = gen.weights;
 const kernels = gen.kernels;
 const nn = gen.nn;
 const Facts = gen.lora_facts.Facts;
+const lora_part = gen.lora_part;
 const Transformer = transformer.Transformer;
 const More = files_.More;
 
 pub const Error = gen.lora.Error;
 pub const max_files = files_.max_more;
-pub const max_rank = 512;
 const slots = Transformer.slots;
 
-const Part = struct {
-    down: ?weights.Tensor = null,
-    up: ?weights.Tensor = null,
-    rank: u32 = 0,
-    up_rank: u32 = 0,
-    alpha: ?f32 = null,
-    /// Over the rank's root.
-    root: bool = false,
-    /// Its name in the file, without the end.
-    stem: []const u8 = "",
-
-    fn scale(p: *const Part) f32 {
-        const rank: f32 = @floatFromInt(p.rank);
-        return if (p.alpha) |a| a / if (p.root) @sqrt(rank) else rank else 1;
-    }
-    fn line(p: *const Part) u64 {
-        return std.mem.alignForward(u64, p.rank, 16);
-    }
-};
+const Part = lora_part.Part;
 
 pub const File = struct {
     parts: [slots]Part = @splat(.{}),
@@ -52,7 +33,7 @@ pub const File = struct {
     used: u32 = 0,
     facts: Facts = .{},
 
-    var storage: [2048]safetensors.TensorInfo = undefined;
+    var storage: [4096]safetensors.TensorInfo = undefined;
 
     /// The bytes stay as long as this is used. `beside`: see `Facts.read`.
     fn open(self: *File, model: *Transformer, bytes: []const u8, beside: []const u8) Error!void {
@@ -62,8 +43,8 @@ pub const File = struct {
         self.all = @intCast(index.tensors.len);
         for (index.tensors) |info| {
             const t = index.view(info.name) orelse return error.Damaged;
-            const at = split(info.name) orelse {
-                for ([_][]const u8{ "lokr", "hada", "dora", "magnitude_vector", "oft_", ".diff" }) |kind_name| if (std.mem.indexOf(u8, info.name, kind_name) != null) return error.OtherKind;
+            const at = lora_part.split(info.name) orelse {
+                if (lora_part.strange(info.name)) return error.OtherKind;
                 self.others += 1;
                 continue;
             };
@@ -73,61 +54,15 @@ pub const File = struct {
             };
             // A layer this model does not have: it is for a larger one.
             const dense = model.dense(slot) orelse return error.NotForThis;
-            const kind: device.Type = switch (info.dtype) {
-                .f32 => .f32,
-                .f16 => .f16,
-                .bf16 => .bf16,
-                else => return error.OtherKind,
-            };
-            if (@intFromPtr(t.data.ptr) % info.dtype.bytes() != 0) return error.Damaged;
-            const part = &self.parts[slot];
-            const tensor: weights.Tensor = .{ .bytes = t.data, .kind = kind, .values = info.size };
-            if (at.what == .alpha) {
-                if (info.size != 1) return error.Damaged;
-                var x: [1]f32 = undefined;
-                tensor.read(0, &x);
-                if (!std.math.isFinite(x[0])) return error.Damaged;
-                part.alpha = x[0];
-                continue;
-            }
-            if (info.n_dims != 2) return error.OtherKind;
-            const long = if (at.what == .down) info.shape[1] else info.shape[0];
-            const rank = if (at.what == .down) info.shape[0] else info.shape[1];
-            if (long != if (at.what == .down) dense.matrix.inputs else dense.matrix.outputs) return error.NotForThis;
-            if (rank == 0 or rank > max_rank) return error.OtherKind;
-            part.stem = at.stem;
-            if (at.what == .down) {
-                part.down = tensor;
-                part.rank = @intCast(rank);
-            } else {
-                part.up = tensor;
-                part.up_rank = @intCast(rank);
-            }
+            try self.parts[slot].take(at, &info, t.data, dense.matrix.outputs, dense.matrix.inputs);
         }
-        for (&self.parts) |*p| {
-            if ((p.down == null) != (p.up == null) or p.rank != p.up_rank) return error.Damaged;
-            if (p.down == null) continue;
-            self.used += 1;
-            if (p.alpha != null) continue;
-            p.alpha = try self.facts.of(p.stem);
-            p.root = self.facts.root;
+        for (&self.parts, 0..) |*p, slot| {
+            const dense = model.dense(slot) orelse continue;
+            self.used += @intFromBool(try p.finish(&self.facts, dense.matrix.outputs, dense.matrix.inputs));
         }
         if (self.used == 0) return error.NotForThis;
     }
 };
-
-const What = enum { down, up, alpha };
-fn split(name: []const u8) ?struct { stem: []const u8, what: What } {
-    const ends = [_]struct { []const u8, What }{
-        .{ ".lora_A.weight", .down },         .{ ".lora_B.weight", .up },
-        .{ ".lora_A.default.weight", .down }, .{ ".lora_B.default.weight", .up },
-        .{ ".lora_down.weight", .down },      .{ ".lora_up.weight", .up },
-        .{ ".lora.down.weight", .down },      .{ ".lora.up.weight", .up },
-        .{ ".alpha", .alpha },
-    };
-    for (ends) |e| if (std.mem.endsWith(u8, name, e[0])) return .{ .stem = name[0 .. name.len - e[0].len], .what = e[1] };
-    return null;
-}
 
 /// In the order of Block.matrices and Transformer.dense.
 const in_block = [_][2][]const u8{
@@ -149,7 +84,7 @@ fn slotOf(stem: []const u8) ?usize {
     if (stem.len > buf.len) return null;
     var s = buf[0..stem.len];
     for (s, stem) |*c, x| c.* = if (x == '.') '_' else x;
-    for ([_][]const u8{ "base_model_model_", "model_", "lora_unet_", "lora_transformer_", "diffusion_model_", "transformer_" }) |p| {
+    for ([_][]const u8{ "base_model_model_", "model_", "lycoris_", "lora_unet_", "lora_transformer_", "diffusion_model_", "transformer_" }) |p| {
         if (std.mem.startsWith(u8, s, p)) s = s[p.len..];
     }
     if (!std.mem.startsWith(u8, s, "blocks_")) {
@@ -182,15 +117,16 @@ pub const Set = struct {
         }
         self.count = bytes.len;
     }
-    fn partBytes(p: *const Part, dense: *const files_.Dense, kind: device.Type) [2]u64 {
-        const one = p.line() * device.width(kind);
-        return .{ std.mem.alignForward(u64, dense.matrix.outputs * one, 256), std.mem.alignForward(u64, dense.matrix.inputs * one, 256) };
+    /// Whether the processor works it out: what the time says.
+    fn here(slot: usize) bool {
+        return slot >= transformer.max_layers * in_block.len + 2 and slot < transformer.max_layers * in_block.len + 5;
     }
     pub fn need(self: *const Set, model: *Transformer, kind: device.Type) u64 {
         var sum: u64 = 0;
-        for (self.files[0..self.count]) |*f| for (&f.parts, 0..) |*p, slot| if (p.down != null) {
-            const b = partBytes(p, model.dense(slot).?, kind);
-            sum += b[0] + b[1];
+        for (self.files[0..self.count], self.strengths[0..self.count]) |*f, strength| for (&f.parts, 0..) |*p, slot| if (p.used) {
+            const m = &model.dense(slot).?.matrix;
+            sum += p.bytesOn(kind, m.outputs, m.inputs);
+            if (here(slot)) sum += std.mem.alignForward(u64, lora_part.gainRoom(&.{.{ .part = p, .strength = strength }}, @intCast(m.outputs), @intCast(m.inputs)) * 4, 256);
         };
         return sum;
     }
@@ -205,16 +141,28 @@ pub const Set = struct {
             for (self.files[0..self.count], self.strengths[0..self.count], 0..) |*f, strength, i| {
                 bad.* = i;
                 const p = &f.parts[slot];
-                if (p.down == null) continue;
-                const b = partBytes(p, dense, kind);
-                const up = memory[at..][0..@intCast(b[0])];
-                at += up.len;
-                const down = memory[at..][0..@intCast(b[1])];
-                at += down.len;
-                try lay(pool, kind, &p.up.?, dense.matrix.outputs, p.rank, p.line(), false, strength * p.scale(), up);
-                try lay(pool, kind, &p.down.?, dense.matrix.inputs, p.rank, p.line(), true, 1, down);
-                self.parts[n] = .{ .kind = kind, .line = p.line(), .up = up, .down = down };
+                if (!p.used) continue;
+                const outputs = dense.matrix.outputs;
+                const inputs = dense.matrix.inputs;
+                const own = memory[at..][0..@intCast(p.bytesOn(kind, outputs, inputs))];
+                at += own.len;
+                self.parts[n] = .{
+                    .added = try p.lay(pool, kind, outputs, inputs, strength, lora_part.Here{ .to = own }),
+                    .bytes = own,
+                    .use = .{ .part = p, .strength = strength },
+                };
                 n += 1;
+            }
+            if (here(slot) and n != first) {
+                var uses: [max_files]lora_part.Use = undefined;
+                const some = uses[0 .. n - first];
+                for (some, self.parts[first..n]) |*u, *x| u.* = x.use;
+                const m = &dense.matrix;
+                const count = lora_part.gainRoom(some, @intCast(m.outputs), @intCast(m.inputs));
+                const room: []f32 = @alignCast(std.mem.bytesAsSlice(f32, memory[at..][0 .. count * 4]));
+                at += std.mem.alignForward(usize, count * 4, 256);
+                lora_part.gains(pool, files_.Dense.Own(@TypeOf(pool)){ .dense = dense, .pool = pool }, some, @intCast(m.outputs), @intCast(m.inputs), room);
+                for (some, self.parts[first..n]) |*u, *x| x.use = u.*;
             }
             dense.more = self.parts[first..n];
         }
@@ -226,31 +174,6 @@ pub const Set = struct {
     }
 };
 
-/// A part as lines of `line` numbers, one for each output or input.
-fn lay(pool: anytype, kind: device.Type, t: *const weights.Tensor, count: u64, rank: u64, line: u64, comptime across: bool, scale: f32, out: []u8) Error!void {
-    const Job = struct {
-        t: *const weights.Tensor,
-        kind: u32,
-        count: u64,
-        rank: u64,
-        line: u64,
-        scale: f32,
-        to: u64,
-        bad: *std.atomic.Value(bool),
-        const each = 128;
-        pub fn run(j: *const @This(), n: usize) void {
-            for (n * each..@min(j.count, (n + 1) * each)) |i| for (0..j.line) |r| {
-                const x = if (r >= j.rank) 0 else kernels.value(nn.number(j.t.kind), @intFromPtr(j.t.bytes.ptr), @intCast(if (across) r * j.count + i else i * j.rank + r));
-                if (!std.math.isFinite(x)) j.bad.store(true, .monotonic);
-                kernels.store(j.kind, j.to, @intCast(i * j.line + r), x * j.scale);
-            };
-        }
-    };
-    var bad: std.atomic.Value(bool) = .init(false);
-    pool.each(@intCast((count + Job.each - 1) / Job.each), &Job{ .t = t, .kind = nn.number(kind), .count = count, .rank = rank, .line = line, .scale = scale, .to = @intFromPtr(out.ptr), .bad = &bad });
-    if (bad.load(.monotonic)) return error.Damaged;
-}
-
 test "names of all usual forms" {
     const whole = transformer.max_layers * in_block.len;
     const Case = struct { []const u8, ?usize };
@@ -260,6 +183,7 @@ test "names of all usual forms" {
         .{ "base_model.model.blocks.29.attn2.to_v", 296 },
         .{ "lora_unet_blocks_1_ffn_2", 19 },
         .{ "blocks.2.ffn.net.0.proj", 28 },
+        .{ "lycoris_blocks_0_attn1_to_k", 1 },
         .{ "diffusion_model.text_embedding.2", whole + 1 },
         .{ "transformer.condition_embedder.time_proj", whole + 4 },
         .{ "diffusion_model.head.head", whole + 5 },
@@ -268,7 +192,6 @@ test "names of all usual forms" {
         .{ "diffusion_model.patch_embedding", null },
         .{ "blocks", null },
     }) |c| try std.testing.expectEqual(c[1], slotOf(c[0]));
-    try std.testing.expect(split("a.lora_A.weight").?.what == .down and split("a.diff_b") == null);
 }
 
 test "two files are added as they are strong, on both ways" {
@@ -277,27 +200,45 @@ test "two files are added as they are strong, on both ways" {
     var pool: Pool = .{};
     try pool.start(1);
     defer pool.stop();
-    var room: [1 << 20]u8 align(4096) = undefined;
-    // 16 inputs, 2 outputs.
-    const n = 16;
-    const zeros: [2 * n]f32 = @splat(0);
-    var d: device.Device = .onProcessor(&pool, &room);
-    const down: [n]f32 = @splat(0.5);
-    const up = [2]f32{ 1, -2 };
-    var mem: [2][2][n * 16]f32 = undefined;
-    var more: [2]More = undefined;
-    for (&more, &mem, [_]f32{ 1, 0.25 }) |*m, *b, strength| {
-        try lay(&pool, .f32, &.{ .bytes = std.mem.sliceAsBytes(&up), .kind = .f32, .values = 2 }, 2, 1, 16, false, strength, std.mem.sliceAsBytes(b[0][0..32]));
-        try lay(&pool, .f32, &.{ .bytes = std.mem.sliceAsBytes(&down), .kind = .f32, .values = n }, n, 1, 16, true, 1, std.mem.sliceAsBytes(&b[1]));
-        m.* = .{ .kind = .f32, .line = 16, .up = std.mem.sliceAsBytes(b[0][0..32]), .down = std.mem.sliceAsBytes(&b[1]) };
+    const S = struct {
+        var room: [1 << 20]u8 align(4096) = undefined;
+    };
+    for ([_]bool{ false, true }) |lengths| {
+        var gain: [4]f32 = undefined;
+        // 16 inputs, 2 outputs.
+        const n = 16;
+        const zeros: [2 * n]f32 = @splat(0);
+        var d: device.Device = .onProcessor(&pool, &S.room);
+        const down: [n]f32 = @splat(0.5);
+        const up = [2]f32{ 1, -2 };
+        // An up . down, and one with a length of 4 for each output.
+        const long = [2]f32{ 4, 4 };
+        var mem: [2][4096]u8 align(256) = undefined;
+        var more: [2]More = undefined;
+        var parts: [2]Part = @splat(.{});
+        const none: Facts = .{};
+        for (&more, &mem, &parts, [_]f32{ 1, 0.25 }, 0..) |*m, *b, *p, strength, k| {
+            try p.take(.{ .stem = "x", .what = .up }, &.{ .dtype = .f32, .n_dims = 2, .size = 2, .shape = @as([2]usize, .{ 2, 1 }) ++ @as([safetensors.MAX_RANK - 2]usize, @splat(0)) }, std.mem.sliceAsBytes(&up), 2, n);
+            try p.take(.{ .stem = "x", .what = .down }, &.{ .dtype = .f32, .n_dims = 2, .size = n, .shape = @as([2]usize, .{ 1, n }) ++ @as([safetensors.MAX_RANK - 2]usize, @splat(0)) }, std.mem.sliceAsBytes(&down), 2, n);
+            if (k == 1 and lengths) try p.take(.{ .stem = "x", .what = .magnitude }, &.{ .dtype = .f32, .n_dims = 1, .size = 2, .shape = @as([1]usize, .{2}) ++ @as([safetensors.MAX_RANK - 1]usize, @splat(0)) }, std.mem.sliceAsBytes(&long), 2, n);
+            try t.expect(try p.finish(&none, 2, n));
+            m.* = .{ .added = try p.lay(&pool, .f32, 2, n, strength, lora_part.Here{ .to = b }), .bytes = b[0..@intCast(p.bytesOn(.f32, 2, n))], .use = .{ .part = p, .strength = strength } };
+        }
+        const dense: files_.Dense = .{ .matrix = .{ .from = .{ .bytes = std.mem.sliceAsBytes(&zeros), .kind = .f32, .values = 2 * n }, .outputs = 2, .inputs = n }, .more = &more };
+        if (lengths) {
+            var uses = [2]lora_part.Use{ more[0].use, more[1].use };
+            lora_part.gains(&pool, files_.Dense.Own(@TypeOf(&pool)){ .dense = &dense, .pool = &pool }, &uses, 2, n, &gain);
+            for (&more, uses) |*m, u| m.use = u;
+        }
+        const got = @as([*]const f32, @ptrFromInt(try dense.unpack(&d)))[0 .. 2 * n];
+        // Without lengths 0.625 and -1.25; those rows are 2.5 and 5 long.
+        const by = if (lengths) [2]f32{ 0.25 * (4.0 / 2.5 - 1.0) + 1.0, 0.25 * (4.0 / 5.0 - 1.0) + 1.0 } else [2]f32{ 1, 1 };
+        try t.expectApproxEqAbs(0.625 * by[0], got[0], 1e-5);
+        try t.expectApproxEqAbs(-1.25 * by[1], got[2 * n - 1], 1e-5);
+        const in: [n]f32 = @splat(1);
+        var out = [2]f32{ 3, 0 };
+        dense.applyHere(&pool, &in, &out);
+        try t.expectApproxEqAbs(3 + 10 * by[0], out[0], 1e-4);
+        try t.expectApproxEqAbs(-20 * by[1], out[1], 1e-4);
     }
-    const dense: files_.Dense = .{ .matrix = .{ .from = .{ .bytes = std.mem.sliceAsBytes(&zeros), .kind = .f32, .values = 2 * n }, .outputs = 2, .inputs = n }, .more = &more };
-    const got = @as([*]const f32, @ptrFromInt(try dense.unpack(&d)))[0 .. 2 * n];
-    try t.expectApproxEqAbs(@as(f32, 0.625), got[0], 1e-6);
-    try t.expectApproxEqAbs(@as(f32, -1.25), got[2 * n - 1], 1e-6);
-    const in: [n]f32 = @splat(1);
-    var out = [2]f32{ 3, 0 };
-    dense.applyHere(&pool, &in, &out);
-    try t.expectApproxEqAbs(@as(f32, 13), out[0], 1e-5);
-    try t.expectApproxEqAbs(@as(f32, -20), out[1], 1e-5);
 }

@@ -10,6 +10,7 @@ const Pool = @import("task_pool").Pool;
 const eyes = @import("eyes.sig");
 const experts = @import("experts.sig");
 const quantize = @import("model_export").quantize;
+const practise = @import("practise.sig");
 
 pub const Case = struct {
     shape: model.Shape,
@@ -34,10 +35,15 @@ pub const Case = struct {
     read: bool = false,
     /// Frozen weights in 4 bits.
     small: bool = false,
+    /// Or in 8.
+    eight: bool = false,
     /// Longest line.
     most: usize = 24,
+    fn frozenAs(c: *const Case) ?quantize.Type {
+        return if (c.eight) .q8_0 else if (c.small) .q4_0 else null;
+    }
     /// The layers' matrices are rounded like this in the passes.
-    practise: ?quantize.Type = null,
+    practise: ?practise.Format = null,
     /// So much of the loss is the distance from another model.
     follow: f64 = 0,
     /// Pictures in the line, with adapters on the eyes or without.
@@ -123,15 +129,16 @@ pub fn Build(comptime F: type) type {
             try b.dense(&e.give, 472, s.out, 4 * w, .frozen);
             b.m.eyes = e;
         }
-        fn frozen(b: *@This(), key: u64, out: usize, in: usize, small: bool) !model.Weight(F) {
-            if (!small) return .{ .plain = .of((try b.fill(key, out * in, 0.6)).ptr, in) };
-            const bytes = try b.memory.take(u8, out * in / 32 * 18);
+        fn frozen(b: *@This(), key: u64, out: usize, in: usize, small: ?quantize.Type) !model.Weight(F) {
+            const kind = small orelse return .{ .plain = .of((try b.fill(key, out * in, 0.6)).ptr, in) };
+            const block = kind.blockBytes();
+            const bytes = try b.memory.take(u8, out * in / 32 * block);
             for (0..out) |r| {
                 var row: [256]f32 = undefined;
                 for (row[0..in], 0..) |*v, j| v.* = @floatCast((random.unit(key, r * in + j) - 0.5) * 0.6);
-                try quantize.encodeRow(.q4_0, row[0..in], bytes[r * in / 32 * 18 ..][0 .. in / 32 * 18], null, null);
+                try quantize.encodeRow(kind, row[0..in], bytes[r * in / 32 * block ..][0 .. in / 32 * block], null, null);
             }
-            return .{ .packed_rows = .{ .type = .q4_0, .bytes = bytes } };
+            return .{ .packed_rows = .{ .type = kind, .bytes = bytes } };
         }
         /// Several modules of a layer as one matrix.
         fn together(b: *@This(), l: *model.Layer(F), modules: []const u8, c: Case, key: u64) !void {
@@ -153,7 +160,7 @@ pub fn Build(comptime F: type) type {
                 x.* = all;
                 x.out = s.sizeOf(@fromBackingInt(k), false)[0];
                 x.like = @fromBackingInt(modules[0]);
-                if (!c.full) x.weight = try b.frozen(key + k, x.out, x.in, c.small);
+                if (!c.full) x.weight = try b.frozen(key + k, x.out, x.in, c.frozenAs());
                 if (all.now.len > 0) x.now = all.now[first..][0..x.out];
                 all.first += x.out;
             }
@@ -204,7 +211,7 @@ pub fn Build(comptime F: type) type {
                     const name = @tagName(@as(model.Module, @fromBackingInt(@intCast(k))));
                     if (c.full) {
                         x.weight = .{ .param = try b.param(name, size[0], size[1], 0.6, 0) };
-                    } else x.weight = try b.frozen(50 + i * 16 + k, size[0], size[1], c.small);
+                    } else x.weight = try b.frozen(50 + i * 16 + k, size[0], size[1], c.frozenAs());
                     if (c.bias and k < 3) x.bias_param = try b.param("bias", 1, size[0], 0.2, 0);
                     if (c.adapter and !(i == 1 and k == 4)) {
                         x.a = try b.param("a", c.mate.rank, size[1], 0.5, 0);
@@ -228,7 +235,7 @@ pub fn Build(comptime F: type) type {
                         const out = if (k == 2) s.width else s.inner;
                         const in = if (k == 2) s.inner else s.width;
                         x.* = .{ .out = out, .in = in, .expert = true };
-                        x.weight = if (c.full) .{ .param = try b.param("expert", out, in, 0.6, 0) } else try b.frozen(1000 + (i * s.experts + n) * 4 + k, out, in, c.small);
+                        x.weight = if (c.full) .{ .param = try b.param("expert", out, in, 0.6, 0) } else try b.frozen(1000 + (i * s.experts + n) * 4 + k, out, in, c.frozenAs());
                         if (!c.adapter) continue;
                         x.a = try b.param("expert a", c.expert_rank, in, 0.5, 0);
                         x.b = try b.param("expert b", out, c.expert_rank, 0.5, 0);
@@ -637,8 +644,13 @@ fn straight(c: Case) !void {
         return error.WrongGradient;
     }
 }
+fn fits(kind: practise.Format, shape: *const model.Shape) bool {
+    for ([_]usize{ shape.width, shape.inner, shape.heads * shape.head }) |n| if (n % kind.group() != 0) return false;
+    return true;
+}
 test "practising a format: the gradient goes straight through the rounding" {
-    for ([_]quantize.Type{ .q4_0, .q8_0 }) |kind| {
+    for (std.enums.values(practise.Format)) |kind| {
+        if (!fits(kind, &base)) continue;
         try straight(.{ .shape = base, .practise = kind });
         try straight(.{ .shape = base, .full = false, .adapter = true, .practise = kind });
         try straight(.{ .shape = base, .full = false, .adapter = true, .dora = true, .practise = kind });

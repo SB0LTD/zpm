@@ -255,7 +255,7 @@ pub const Pipeline = struct {
             set.strengths[i] = s;
         }
         set.count = files.len;
-        self.net.touched();
+        self.net.changed(self.d.pool);
     }
 
     // ── Words ───────────────────────────────────────────────────────────────

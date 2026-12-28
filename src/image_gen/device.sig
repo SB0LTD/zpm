@@ -36,12 +36,19 @@ pub const Stop = struct {
     }
 };
 
+/// Whether two numbers share a byte.
+pub fn halves(t: Type) bool {
+    return switch (t) {
+        .f4, .nf4, .u4_halves => true,
+        else => false,
+    };
+}
 /// Bytes of a value.
 pub fn width(t: Type) u64 {
     return switch (t) {
         .f32 => 4,
         .f16, .bf16 => 2,
-        .i8, .f8 => 1,
+        .i8, .f8, .f8_wide => 1,
         else => unreachable,
     };
 }
@@ -51,7 +58,8 @@ pub fn storedBytes(t: Type, values: u64) u64 {
         .f16, .bf16 => values * 2,
         .q8_0 => values / 32 * 34,
         .q6_k => values / 256 * 210,
-        .i8, .f8 => values,
+        .i8, .f8, .f8_wide => values,
+        .f4, .nf4, .u4_halves => (values + 1) / 2,
     };
 }
 
