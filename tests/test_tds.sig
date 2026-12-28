@@ -245,9 +245,10 @@ fn loginAndFragmentation() !void {
     var buffer: [2048]u8 = undefined;
     const source = try batch(&buffer, "CREATE TABLE fragmented (id INTEGER)");
     const split = 31; // deliberately split a UTF-16 code unit across packets
+    // Both packets have one number, as FreeTDS sends them.
     const first = try session.handle(db, packet(1, 0, 40, source[0..split]), &output);
     try check(first.consumed == split + 8 and first.written == 0 and !exists("fragmented"));
-    const last = try session.handle(db, packet(1, 1, 41, source[split..]), &output);
+    const last = try session.handle(db, packet(1, 1, 40, source[split..]), &output);
     const body = try flatten(last);
     try check(body[0] == 0xfd and exists("fragmented"));
     const attention = try session.handle(db, packet(6, 1, 42, &.{}), &output);
@@ -1051,7 +1052,7 @@ fn malformedAndFuzz() !void {
     buffer[4] = 0; // zero header length
     if (session.handle(db, packet(1, 1, 2, buffer[0..22]), &output)) |_| return error.HeaderAccepted else |err| try check(err == error.MalformedPacket);
     _ = try session.handle(db, packet(1, 0, 90, &.{ 22, 0, 0, 0 }), &output);
-    if (session.handle(db, packet(1, 1, 92, &.{0}), &output)) |_| return error.SequenceAccepted else |err| try check(err == error.InvalidSequence);
+    if (session.handle(db, packet(3, 1, 91, &.{0}), &output)) |_| return error.SequenceAccepted else |err| try check(err == error.InvalidSequence);
     var state: u32 = 0x5aabc123;
     for (0..1024) |iteration| {
         session.initInPlace();

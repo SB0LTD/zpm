@@ -218,7 +218,6 @@ pub fn Session(comptime DB: type) type {
         message: [max_request_bytes]u8 = undefined,
         message_len: usize = 0,
         message_type: u8 = 0,
-        next_packet_id: u8 = 0,
         /// The message outgrew `message`: its rest is dropped and refused.
         message_dropped: bool = false,
         /// The text of the batch or of the RPC's statement.
@@ -3016,7 +3015,9 @@ pub fn Session(comptime DB: type) type {
             // Any other request ends a load that got no rows.
             if (self.bulk.opened or self.bulk.position != 0) return error.InvalidSequence;
             const continued = self.message_len != 0 or self.message_dropped;
-            if (continued and (input[0] != self.message_type or input[6] != self.next_packet_id)) return error.InvalidSequence;
+            // The PacketID is ignored, as MS-TDS 2.2.3.1.5 says: FreeTDS
+            // (pymssql, PHP, Ruby) numbers every packet 1.
+            if (continued and input[0] != self.message_type) return error.InvalidSequence;
             if (!final and payload.len == 0) return error.MalformedPacket;
             // A pooled connection is reset before its next request (RB-23):
             // the transaction ends unless SKIPTRAN, then the session's state.
@@ -3029,7 +3030,6 @@ pub fn Session(comptime DB: type) type {
             }
             if (!final or continued) {
                 self.message_type = input[0];
-                self.next_packet_id = input[6] +% 1;
                 if (self.message_dropped or payload.len > self.message.len - self.message_len) {
                     if (self.state != .ready) return error.RequestTooLarge;
                     self.message_dropped = true;

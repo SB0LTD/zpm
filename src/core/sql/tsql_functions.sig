@@ -27,7 +27,7 @@ pub const first_id: u16 = 0x8000;
 
 const Id = enum(u8) {
     dateshift, dateback, adddate, truncdate, datediff, datediffbig, datepart, datename, eomonth, dateparts, withoffset, parsedate, @"try", text, tobytes, datalength,
-    unhex, narrow, hash, like, replace, charindex, patindex, stuff, quotename, strnumber, format, escape, parsename, isdate, isnumeric, unescape, xmltext,
+    unhex, narrow, hash, like, replace, charindex, patindex, stuff, quotename, strnumber, format, escape, parsename, isdate, isnumeric, unescape, xmltext, tiny,
 };
 
 const Entry = struct { least: u8, most: u8, result: types.Type };
@@ -64,6 +64,7 @@ fn entryOf(id: Id) Entry {
         .parsename => .{ .least = 2, .most = 2, .result = .text },
         .isdate, .isnumeric => .{ .least = 1, .most = 1, .result = .int4 },
         .unescape, .xmltext => .{ .least = 1, .most = 1, .result = .text },
+        .tiny => .{ .least = 1, .most = 1, .result = .int4 },
     };
 }
 
@@ -114,6 +115,7 @@ pub fn call(id: u16, args: []const HostValue, out: *value.HostResult, scratch: [
             error.IntegerOverflow => "The datediff function resulted in an overflow. The number of dateparts separating two date/time instances is too large. Try to use datediff with a less precise datepart.",
             error.SubstringError => "Invalid length parameter passed to the function.",
             error.InvalidEscapeSequence => "The invalid escape character was specified in a LIKE predicate.",
+            error.CheckViolation => "value for domain \"tinyint\" is out of range",
             error.ProgramLimitExceeded => "The string this function builds is longer than it supports.",
             else => "",
         };
@@ -214,6 +216,12 @@ fn evaluate(which: Id, args: []const HostValue, out: *Out) Error!HostValue {
                 else => try utf16(out, try textOf(args[0], &buffer)),
             }
             return .{ .bytes = out.slice() };
+        },
+        // TINYINT, which the engine keeps as a smallint.
+        .tiny => {
+            const whole = try integer(args[0]);
+            if (whole < 0 or whole > 255) return error.CheckViolation;
+            return .{ .integer = whole };
         },
         .datalength => return .{ .integer = try size(args[0], try classOf(args[1])) },
         .unhex => {

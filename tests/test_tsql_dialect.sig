@@ -128,6 +128,9 @@ fn values() !void {
     try case("SELECT DATEADD(day, 1, CAST('2024-02-28' AS date)), DATEDIFF(day, '2024-01-01', '2024-03-01')", "2024-02-29|60\n(1)\n");
     try case("SELECT CHARINDEX('b', 'abc'), SUBSTRING('hello', 2, 3), STUFF('abc', 2, 1, 'xx'), REPLICATE('a', 3)", "2|ell|axxc|aaa\n(1)\n");
     try case("SELECT CONVERT(varchar(10), CAST('2024-05-06' AS date), 103)", "06/05/2024\n(1)\n");
+    try case("SELECT CAST(255 AS TINYINT), CAST('7' AS TINYINT)", "255|7\n(1)\n");
+    try case("BEGIN TRY SELECT CAST(300 AS TINYINT) END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH", "220\n(1)\n");
+    try case("SELECT 'a/b' AS u, 'c\\/d' AS v FOR JSON PATH, WITHOUT_ARRAY_WRAPPER", "{\"u\":\"a\\/b\",\"v\":\"c\\\\\\/d\"}\n(1)\n");
 }
 
 fn controlFlow() !void {

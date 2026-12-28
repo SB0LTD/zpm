@@ -1590,13 +1590,13 @@ pub fn Translator(comptime Host: type) type {
                 }
                 return;
             }
-            const form = if (kind == .bit) " tsql_bit (" else if (kind.integral()) " tsql_int (" else if (kind.temporal() and style != null) " tsql_parsedate ( tsql_str (" else " tsql_num (";
+            const form = if (kind == .bit) " tsql_bit (" else if (kind == .tinyint) " tsql_tiny ( tsql_int (" else if (kind.integral()) " tsql_int (" else if (kind.temporal() and style != null) " tsql_parsedate ( tsql_str (" else " tsql_num (";
             try self.out.insert(start, form);
             if (kind.temporal()) if (style) |position| {
                 try self.put(") ,");
                 try self.again(position, expression);
             };
-            try self.put(") AS");
+            try self.put(if (kind == .tinyint) ") ) AS" else ") AS");
             try self.out.insert(start, " CAST (");
             try self.valueType(spec);
             try self.put(")");
@@ -2852,6 +2852,9 @@ pub fn Translator(comptime Host: type) type {
                 try self.out.raw("\":' ||");
             }
             if (wrapped) try self.put("'[' ||");
+            // SQL Server writes a slash as \/; an escaped backslash stands
+            // aside meanwhile, and a slash that is escaped already stays.
+            try self.put("replace ( replace ( replace ( replace (");
             try self.put("string_agg ( CAST (");
             if (!nulls) try self.put("json_strip_nulls (");
             try self.put("row_to_json (");
@@ -2859,6 +2862,7 @@ pub fn Translator(comptime Host: type) type {
             try self.put(")");
             if (!nulls) try self.put(")");
             try self.put("AS text ) , ',' )");
+            try self.put(", '\\\\' , chr (1) ) , '\\/' , '/' ) , '/' , '\\/' ) , chr (1) , '\\\\' )");
             if (wrapped) try self.put("|| ']'");
             if (rooted) try self.put("|| '}'");
             try self.put("AS \"JSON_F52E2B61-18A1-11d1-B105-00805F49916B\" FROM (");
