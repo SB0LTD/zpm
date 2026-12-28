@@ -189,6 +189,9 @@ pub fn Mvcc(comptime config: types.Config) type {
             /// resumed statement continues after them.
             progress: usize = 0,
             progress_affected: usize = 0,
+            /// Of those, the rows ON DUPLICATE KEY UPDATE left as they were
+            /// (MySQL layer; set with `progress`).
+            progress_unchanged: u32 = 0,
             mysql_insert_value: ?struct { value: i64, generated: bool } = null,
             mysql_first_generated: u64 = 0,
             mysql_explicit_insert_id: u64 = 0,

@@ -3,6 +3,7 @@
 //! ROW_COUNT, warnings, and the system variables SET and SHOW know.
 const std = @import("std");
 const functions = @import("mysql_functions.sig");
+const types = @import("types.sig");
 
 pub const Mode = struct {
     strict: bool = true,
@@ -133,6 +134,9 @@ pub const Session = struct {
     step_affected: usize = 0,
     step_insert_id: u64 = 0,
     step_unchanged: usize = 0,
+    /// What the statement is, for the protocol's answer: its last main
+    /// step's command. A COMMIT or RELEASE after it has another.
+    step_command: types.CommandTag = .none,
     /// Rows for FOUND_ROWS(), and whether SQL_CALC_FOUND_ROWS counted them.
     step_rows: i64 = 0,
     step_counted: bool = false,

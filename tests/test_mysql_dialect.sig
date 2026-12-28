@@ -22,12 +22,15 @@ var values: [Result.value_bytes]u8 = undefined;
 var result: Result = .{};
 var rendered: [32768]u8 = undefined;
 
+/// Statements whose answers differ. All are reported before the suite fails,
+/// so one run shows every difference.
+var differing: usize = 0;
+
 fn check(ok: bool) !void {
     assertions += 1;
-    if (!ok) {
-        std.debug.print("mysql-dialect contract failed at assertion {d}\n", .{assertions});
-        return error.MysqlDialectContractFailed;
-    }
+    if (ok) return;
+    std.debug.print("mysql-dialect contract: assertion {d} differs\n", .{assertions});
+    differing += 1;
 }
 
 fn clock() ?i64 {
@@ -49,8 +52,22 @@ fn runOn(conn: *Connection, source: []const u8) !void {
     };
 }
 
+/// A statement that has to work; what it leads to is seen by the next ones.
 fn run(source: []const u8) !void {
-    return runOn(&first, source);
+    assertions += 1;
+    runOn(&first, source) catch {
+        differing += 1;
+        result.row_count = 0;
+        result.column_count = 0;
+    };
+}
+
+/// A part whose connection cannot go on is one difference of the report.
+fn part(name: []const u8, body: *const fn () anyerror!void) void {
+    body() catch |err| {
+        std.debug.print("mysql-dialect contract: {s} stopped: {s}\n", .{ name, @errorName(err) });
+        differing += 1;
+    };
 }
 
 /// Rows as `a|b;c|d`.
@@ -68,7 +85,8 @@ fn render() ![]const u8 {
                 at += 1;
             }
             const cell = &result.row(row)[column];
-            const text = if (cell.* == .null_value) "NULL" else try Raw.Io.format(cell, false, Result.default_session, &buffer);
+            // (bytes as they are, as a MySQL client gets them)
+            const text = if (cell.* == .null_value) "NULL" else if (cell.* == .bytea) cell.bytea.slice() else try Raw.Io.format(cell, false, Result.default_session, &buffer);
             @memcpy(rendered[at..][0..text.len], text);
             at += text.len;
         }
@@ -77,7 +95,11 @@ fn render() ![]const u8 {
 }
 
 fn expectOn(conn: *Connection, source: []const u8, wanted: []const u8) !void {
-    try runOn(conn, source);
+    runOn(conn, source) catch {
+        assertions += 1;
+        differing += 1;
+        return;
+    };
     const got = try render();
     if (!std.mem.eql(u8, got, wanted)) std.debug.print("{s}\n  got  {s}\n  want {s}\n", .{ source, got, wanted });
     try check(std.mem.eql(u8, got, wanted));
@@ -91,7 +113,7 @@ fn fails(source: []const u8, wanted: anyerror) !void {
     result.bindValueMemory(&values);
     if (first.execute(source, &result)) |_| {
         std.debug.print("accepted: {s}\n", .{source});
-        return error.InvalidStatementAccepted;
+        try check(false);
     } else |err| {
         if (err != wanted) {
             const message = if (first.errorReport(err)) |report| report.text(.message) else "";
@@ -236,13 +258,21 @@ fn schemas() !void {
 fn changes() !void {
     try run("CREATE TABLE posts (id INT PRIMARY KEY AUTO_INCREMENT, user_id BIGINT UNSIGNED NOT NULL, title VARCHAR(40) NOT NULL, KEY (user_id), CONSTRAINT posts_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE)");
     try all(&.{.{ "SELECT CONSTRAINT_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_NAME = 'posts' AND REFERENCED_TABLE_NAME IS NOT NULL", "posts_user|users|id" }});
+    // InnoDB takes the AUTO_INCREMENT value before it checks the foreign
+    // key and never gives it back: the next row is 2.
     try fails("INSERT INTO posts (user_id, title) VALUES (99, 'x')", error.ForeignKeyViolation);
     try run("ALTER TABLE posts ADD COLUMN views INT UNSIGNED NOT NULL DEFAULT 0, ADD COLUMN slug VARCHAR(20) NULL AFTER title, ADD INDEX by_title (title)");
     try run("INSERT INTO posts SET user_id = 10, title = 'One', views = 3");
-    try expect("SELECT id, title, slug, views FROM posts", "1|One|NULL|3");
+    try expect("SELECT id, title, slug, views FROM posts", "2|One|NULL|3");
+    // Strict mode does not turn a NULL into '' (1138): nothing changes.
+    try fails("ALTER TABLE posts CHANGE COLUMN slug handle VARCHAR(30) NOT NULL DEFAULT 'h'", error.NotNullViolation);
+    try expect("SELECT slug FROM posts", "NULL");
+    try affects("UPDATE posts SET slug = 'one' WHERE slug IS NULL", 1);
     try run("ALTER TABLE posts CHANGE COLUMN slug handle VARCHAR(30) NOT NULL DEFAULT 'h', MODIFY title VARCHAR(80) NOT NULL");
     try expect("SHOW COLUMNS FROM posts WHERE Field IN ('handle', 'title')", "title|varchar(80)|NO|MUL|NULL|;handle|varchar(30)|NO||h|");
     try run("ALTER TABLE posts DROP INDEX by_title, DROP COLUMN handle");
+    try expect("SELECT CONSTRAINT_NAME, COLUMN_NAME, ORDINAL_POSITION FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_NAME = 'posts' ORDER BY REFERENCED_TABLE_NAME", "PRIMARY|id|1;posts_user|user_id|1");
+    try expect("SELECT CONSTRAINT_NAME, UNIQUE_CONSTRAINT_NAME, DELETE_RULE, UPDATE_RULE, REFERENCED_TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE TABLE_NAME = 'posts'", "posts_user|PRIMARY|CASCADE|NO ACTION|users");
     try run("CREATE TABLE copy_of LIKE posts");
     try expect("SELECT COUNT(*) FROM copy_of", "0");
     try run("RENAME TABLE copy_of TO copies");
@@ -267,6 +297,15 @@ fn writes() !void {
     try affects("INSERT INTO kv (k, v) VALUES ('a', 5) ON DUPLICATE KEY UPDATE v = VALUES(v), n = n + 1", 2);
     try affects("INSERT INTO kv (k, v) VALUES ('a', 7) AS new ON DUPLICATE KEY UPDATE v = new.v + kv.v", 2);
     try affects("INSERT INTO kv (k, v) VALUES ('d', 1), ('d', 2) ON DUPLICATE KEY UPDATE v = v + VALUES(v)", 3);
+    // A row the update leaves as it is counts as neither: 1 row of which 1
+    // is unchanged, 0 for ROW_COUNT(), 1 with CLIENT_FOUND_ROWS.
+    try affects("INSERT INTO kv (k, v) VALUES ('a', 7) ON DUPLICATE KEY UPDATE v = v", 1);
+    try check(result.mysql_unchanged_rows == 1);
+    try expect("SELECT ROW_COUNT()", "0");
+    first.mysql_found_rows = true;
+    try affects("INSERT INTO kv (k, v) VALUES ('a', 7) ON DUPLICATE KEY UPDATE v = v", 1);
+    try expect("SELECT ROW_COUNT()", "1");
+    first.mysql_found_rows = false;
     try affects("REPLACE INTO kv (k, v) VALUES ('b', 20)", 2);
     try expect("SELECT k, v, n FROM kv ORDER BY k", "a|12|1;b|20|0;c|3|0;d|3|0");
     try affects("UPDATE kv SET v = v + 1 ORDER BY k DESC LIMIT 2", 2);
@@ -276,6 +315,11 @@ fn writes() !void {
     try run("INSERT INTO extra VALUES ('A', 100), ('b', 200)");
     try affects("UPDATE kv JOIN extra e ON e.k = kv.k SET kv.v = e.w", 2);
     try expect("SELECT k, v FROM kv ORDER BY k", "a|100;b|200;d|4");
+    // Rows of every target count, and those that stay as they are apart.
+    try affects("UPDATE kv JOIN extra e ON e.k = kv.k SET kv.v = 100, e.w = 100", 4);
+    try check(result.mysql_unchanged_rows == 2 and result.command == .update);
+    try expect("SELECT ROW_COUNT()", "2");
+    try run("UPDATE kv JOIN extra e ON e.k = kv.k SET kv.v = 200, e.w = 200 WHERE e.k = 'b'");
     try affects("DELETE kv FROM kv INNER JOIN extra e ON e.k = kv.k WHERE e.w = 100", 1);
     try expect("SELECT k FROM kv ORDER BY k", "b;d");
     try run("CREATE TABLE seq (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, a INT)");
@@ -382,12 +426,77 @@ fn session() !void {
     try first.mysqlUseDatabase("ramsql");
     first.mysqlResetSession();
     try expect("SELECT @a, DATABASE()", "NULL|ramsql");
-    // A foreign key to a table that comes later, as in a dump.
+    // Columns of a derived table's own tables are not the query's.
+    try expect("SELECT s.id FROM (SELECT a AS id FROM (SELECT 7 AS a, 8 AS id) x) s WHERE id = 7", "7");
+    try expect("SHOW STATUS WHERE Variable_name = 'no_such'", "");
+}
+
+const waiting_keys = "SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_NAME = 'child' AND REFERENCED_TABLE_NAME IS NOT NULL";
+
+fn showsKey(wanted: []const u8) !void {
+    try run("SHOW CREATE TABLE child");
+    const text = try render();
+    if (std.mem.indexOf(u8, text, wanted) == null) std.debug.print("SHOW CREATE TABLE child\n  got  {s}\n  want {s}\n", .{ text, wanted });
+    try check(std.mem.indexOf(u8, text, wanted) != null);
+    try check(std.mem.indexOf(u8, text, "CHECK") == null);
+}
+
+fn foreignKeys() !void {
+    // A foreign key to a table that comes later, as in a dump. It is part
+    // of the child's definition from the start.
     try run("SET FOREIGN_KEY_CHECKS = 0");
-    try run("CREATE TABLE child (id INT PRIMARY KEY, p INT, CONSTRAINT child_p FOREIGN KEY (p) REFERENCES parent (id))");
-    try run("CREATE TABLE parent (id INT PRIMARY KEY)");
+    try run("CREATE TABLE child (id INT PRIMARY KEY, p INT, CONSTRAINT child_p FOREIGN KEY (p) REFERENCES parent (id) ON DELETE CASCADE)");
+    const declared = "CONSTRAINT `child_p` FOREIGN KEY (`p`) REFERENCES `parent` (`id`) ON DELETE CASCADE";
+    try showsKey(declared);
+    try expect(waiting_keys, "child|child_p|p|ramsql|parent|id");
+    try expectOn(&second, waiting_keys, "child|child_p|p|ramsql|parent|id");
+    try expect("SELECT CONSTRAINT_NAME, ENFORCED FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_NAME = 'child' AND CONSTRAINT_TYPE = 'FOREIGN KEY'", "child_p|YES");
+    try expect("SELECT CONSTRAINT_NAME, UNIQUE_CONSTRAINT_NAME, DELETE_RULE FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE TABLE_NAME = 'child'", "child_p|NULL|CASCADE");
+    try expect("SELECT COUNT(*) FROM information_schema.CHECK_CONSTRAINTS WHERE CONSTRAINT_NAME = 'child_p'", "0");
+    // The columns it names are the table's, whatever they are called.
+    try run("ALTER TABLE child RENAME COLUMN p TO parent_id");
+    try expect(waiting_keys, "child|child_p|parent_id|ramsql|parent|id");
+    try run("ALTER TABLE child RENAME COLUMN parent_id TO p");
+    try run("CREATE TABLE childless LIKE child");
+    try expect("SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_NAME = 'childless' AND CONSTRAINT_TYPE = 'FOREIGN KEY'", "0");
+    try run("DROP TABLE childless");
+    // Another session makes the table: the key does not belong to one.
+    try runOn(&second, "CREATE TABLE parent (id INT PRIMARY KEY)");
     try run("SET FOREIGN_KEY_CHECKS = 1");
+    try showsKey(declared);
     try fails("INSERT INTO child VALUES (1, 1)", error.ForeignKeyViolation);
+    try fails("DROP TABLE parent", error.DependentObjects);
+    // Dropped while the checks are off, it waits again; a rename brings it.
+    try run("SET FOREIGN_KEY_CHECKS = 0");
+    try run("DROP TABLE parent");
+    try showsKey(declared);
+    try run("CREATE TABLE forebear (id INT PRIMARY KEY)");
+    try run("RENAME TABLE forebear TO parent");
+    try run("SET FOREIGN_KEY_CHECKS = 1");
+    try showsKey(declared);
+    try fails("INSERT INTO child VALUES (1, 1)", error.ForeignKeyViolation);
+    try run("INSERT INTO parent VALUES (1)");
+    try run("INSERT INTO child VALUES (1, 1)");
+    try affects("DELETE FROM parent", 1);
+    try expect("SELECT COUNT(*) FROM child", "0");
+    // A waiting key is dropped by its name, and with its table.
+    try run("SET FOREIGN_KEY_CHECKS = 0");
+    try run("DROP TABLE parent");
+    try run("ALTER TABLE child DROP FOREIGN KEY child_p");
+    try expect("SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_NAME = 'child' AND CONSTRAINT_TYPE = 'FOREIGN KEY'", "0");
+    try run("ALTER TABLE child ADD FOREIGN KEY (p) REFERENCES later (id)");
+    try expect(waiting_keys, "child|child_ibfk_1|p|ramsql|later|id");
+    try run("DROP TABLE child");
+    try run("CREATE TABLE later (id INT PRIMARY KEY)");
+    try run("SET FOREIGN_KEY_CHECKS = 1");
+    try fails("CREATE TABLE child (p INT, FOREIGN KEY (p) REFERENCES never (id))", error.TableNotFound);
+    // A CHECK that is not enforced stays one.
+    try run("CREATE TABLE loose (a INT, CONSTRAINT small CHECK (a < 5) NOT ENFORCED)");
+    try run("INSERT INTO loose VALUES (9)");
+    try expect("SELECT CONSTRAINT_TYPE, ENFORCED FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_NAME = 'loose'", "CHECK|NO");
+}
+
+fn plans() !void {
     try run("EXPLAIN SELECT * FROM tx WHERE id = 1");
     try check(result.row_count >= 1);
     try first.describe("SELECT id, a FROM tx", &result);
@@ -419,17 +528,20 @@ pub fn main() !void {
     first.dialect = .mysql;
     second.initInPlace(&store, 2);
     second.dialect = .mysql;
-    try lexing();
-    try expressions();
-    try functions();
-    try schemas();
-    try changes();
-    try writes();
-    try queries();
-    try transactions();
-    try session();
-    try postgresUntouched();
+    part("lexing", &lexing);
+    part("expressions", &expressions);
+    part("functions", &functions);
+    part("schemas", &schemas);
+    part("changes", &changes);
+    part("writes", &writes);
+    part("queries", &queries);
+    part("transactions", &transactions);
+    part("session", &session);
+    part("foreignKeys", &foreignKeys);
+    part("plans", &plans);
+    part("postgresUntouched", &postgresUntouched);
     first.disconnect();
     second.disconnect();
-    std.debug.print("mysql-dialect contract: {d} assertions\n", .{assertions});
+    std.debug.print("mysql-dialect contract: {d} assertions, {d} differ\n", .{ assertions, differing });
+    if (differing != 0) return error.MysqlDialectContractFailed;
 }

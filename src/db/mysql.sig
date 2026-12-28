@@ -668,6 +668,8 @@ pub fn Session(comptime DB: type) type {
             self.phase = .handshake;
             if (comptime @hasDecl(DB, "setBackendPid")) db.setBackendPid(self.id);
             _ = self.backslash(db);
+            if (comptime engine_dialect) db.mysql_found_rows = (self.client & P.found_rows) != 0;
+            self.shareCharsets(db);
             try self.ok(db, writer, 0, 0, "", 0);
         }
 
@@ -699,8 +701,17 @@ pub fn Session(comptime DB: type) type {
                 else => {
                     const report = errorReport(db, err);
                     var message: Errors.Message = .{};
-                    Errors.describe(&message, err, only_database, report);
-                    return self.refuse(w, Errors.resolve(err, report), message.slice());
+                    var number = Errors.resolve(err, report);
+                    const own = if (comptime engine_dialect) (if (report) |record| DB.mysqlErrorNumber(err, record.text(.message)) else null) else null;
+                    if (comptime engine_dialect) if (own) |found| {
+                        // The engine's MySQL layer wrote MySQL's own message.
+                        number.code = found.code;
+                        number.state = found.state;
+                        message.add(report.?.text(.message));
+                    };
+                    if (own == null) Errors.describe(&message, err, only_database, report);
+                    if (comptime engine_dialect) db.mysqlDiagnostic(number.code, message.slice());
+                    return self.refuse(w, number, message.slice());
                 },
             };
             try self.refuse(w, entry, entry.text);
@@ -723,7 +734,7 @@ pub fn Session(comptime DB: type) type {
         }
 
         fn warningCount(self: *const Self, db: *DB) u16 {
-            if (comptime @hasDecl(DB, "mysqlWarningCount")) if (!self.failed) return db.mysqlWarningCount();
+            if (comptime engine_dialect) if (!self.failed) return db.mysqlWarningCount();
             return 0;
         }
 
@@ -827,6 +838,7 @@ pub fn Session(comptime DB: type) type {
         const flag_binary: u16 = 128;
         const flag_enum: u16 = 256;
         const flag_auto_increment: u16 = 512;
+        const flag_set: u16 = 2048;
         const flag_no_default: u16 = 4096;
         const flag_part_key: u16 = 0x4000;
 
@@ -845,7 +857,28 @@ pub fn Session(comptime DB: type) type {
 
         /// Where a column comes from (DB.columnOrigins): names in
         /// `origin_names`, one after the other.
-        const Origin = struct { start: u16 = 0, alias: u8 = 0, table: u8 = 0, column: u8 = 0, flags: u16 = 0 };
+        const Origin = struct { start: u16 = 0, alias: u8 = 0, table: u8 = 0, column: u8 = 0, flags: u16 = 0, shape: Shape = .{} };
+
+        /// What a MySQL type name adds to the engine's type (kind 0: nothing).
+        const Shape = struct { kind: u8 = 0, length: u32 = 0, integer: u8 = 0, flags: u16 = 0 };
+        const shapes = [_]struct { []const u8, Shape }{
+            .{ "tinyint(1)", .{ .kind = V.kind_tiny, .length = 1, .integer = 1 } },
+            .{ "tinyint unsigned", .{ .kind = V.kind_tiny, .length = 3, .integer = 1, .flags = flag_unsigned } },
+            .{ "tinyint", .{ .kind = V.kind_tiny, .length = 4, .integer = 1 } },
+            .{ "smallint unsigned", .{ .kind = V.kind_short, .length = 5, .integer = 2, .flags = flag_unsigned } },
+            .{ "mediumint unsigned", .{ .kind = V.kind_int24, .length = 8, .integer = 4, .flags = flag_unsigned } },
+            .{ "mediumint", .{ .kind = V.kind_int24, .length = 9, .integer = 4 } },
+            .{ "int unsigned", .{ .kind = V.kind_long, .length = 10, .integer = 4, .flags = flag_unsigned } },
+            .{ "bigint unsigned", .{ .kind = V.kind_longlong, .length = 20, .integer = 8, .flags = flag_unsigned } },
+            .{ "year", .{ .kind = V.kind_year, .length = 4, .integer = 2, .flags = flag_unsigned } },
+        };
+
+        fn shapeOf(name: []const u8) Shape {
+            for (&shapes) |*entry| if (std.mem.startsWith(u8, name, entry[0])) return entry[1];
+            if (std.mem.startsWith(u8, name, "enum")) return .{ .flags = flag_enum };
+            if (std.mem.startsWith(u8, name, "set")) return .{ .flags = flag_set };
+            return if (std.mem.indexOf(u8, name, " unsigned") != null) .{ .flags = flag_unsigned } else .{};
+        }
 
         const DataType = @typeInfo(@FieldType(DB.Result, "column_types")).array.child;
         const max_columns = @typeInfo(@FieldType(DB.Result, "column_types")).array.len;
@@ -860,11 +893,15 @@ pub fn Session(comptime DB: type) type {
             self.origin_bytes = 0;
             if (comptime @hasDecl(DB, "columnOrigins")) {
                 if (std.ascii.findIgnoreCase(source, "from") == null) return;
-                db.columnOrigins(source, self, takeOrigin);
+                var asked: Asked = .{ .session = self, .db = db };
+                db.columnOrigins(source, &asked, takeOrigin);
             }
         }
 
-        fn takeOrigin(self: *Self, column: usize, origin: anytype) void {
+        const Asked = struct { session: *Self, db: *DB };
+
+        fn takeOrigin(asked: *Asked, column: usize, origin: anytype) void {
+            const self = asked.session;
             if (column >= max_columns) return;
             // Columns arrive in order; one without an origin has an empty one.
             while (self.origin_count <= column) : (self.origin_count += 1) self.origins[self.origin_count] = .{};
@@ -879,9 +916,11 @@ pub fn Session(comptime DB: type) type {
             if (from.primary) flags |= flag_primary | flag_part_key;
             if (from.unique) flags |= flag_unique | flag_part_key;
             if (from.multiple) flags |= flag_multiple | flag_part_key;
-            if (from.column.default_kind == .mysql_auto_increment) flags |= flag_auto_increment;
-            if (from.not_null and from.column.default_kind == .none) flags |= flag_no_default;
+            const kind = from.column.default_kind;
+            if (kind == .mysql_auto_increment or kind == .identity_by_default or kind == .identity_always) flags |= flag_auto_increment;
+            if (from.not_null and kind == .none) flags |= flag_no_default;
             self.origins[column] = .{ .start = @intCast(self.origin_bytes), .alias = @intCast(alias.len), .table = @intCast(table.len), .column = @intCast(name.len), .flags = flags };
+            if (comptime engine_dialect) self.origins[column].shape = shapeOf(asked.db.mysqlTypeName(from.column.domain));
             for ([_][]const u8{ alias, table, name }) |part| {
                 @memcpy(self.origin_names[self.origin_bytes..][0..part.len], part);
                 self.origin_bytes += part.len;
@@ -906,6 +945,17 @@ pub fn Session(comptime DB: type) type {
             }
             out.wire = self.wireType(column, base);
             out.wire.flags |= flags;
+            if (column < self.origin_count) {
+                const shape = &self.origins[column].shape;
+                out.wire.flags |= shape.flags;
+                if (shape.flags & (flag_enum | flag_set) != 0) out.wire.kind = V.kind_string;
+                if (shape.kind != 0) {
+                    out.wire.kind = shape.kind;
+                    out.wire.length = shape.length;
+                    out.wire.integer = shape.integer;
+                    out.wire.decimals = 0;
+                }
+            }
             return out;
         }
 
@@ -1346,7 +1396,7 @@ pub fn Session(comptime DB: type) type {
         /// Whether backslashes escape in the engine's MySQL strings. Asked
         /// once: the engine tells by accepting `'\'` as a whole string.
         fn backslash(self: *Self, db: *DB) bool {
-            if (comptime @hasDecl(DB, "mysqlNoBackslashEscapes")) return !db.mysqlNoBackslashEscapes();
+            if (comptime engine_dialect) return !db.mysqlNoBackslashEscapes();
             if (self.escapes) |known| return known;
             // Never while a statement is parked or streaming: its plan is
             // in the workspace a describe uses.
@@ -1360,7 +1410,7 @@ pub fn Session(comptime DB: type) type {
         fn status(self: *const Self, db: *DB) u16 {
             var flags: u16 = if (db.isAutocommit()) P.status_autocommit else 0;
             if (db.transactionStatus() != 'I') flags |= P.status_in_transaction;
-            const literal = if (comptime @hasDecl(DB, "mysqlNoBackslashEscapes")) db.mysqlNoBackslashEscapes() else !(self.escapes orelse true);
+            const literal = if (comptime engine_dialect) db.mysqlNoBackslashEscapes() else !(self.escapes orelse true);
             if (literal) flags |= P.status_no_backslash_escapes;
             return flags;
         }
@@ -1441,15 +1491,17 @@ pub fn Session(comptime DB: type) type {
         }
 
         /// The OK packet of a statement without rows. An UPDATE counts the
-        /// changed rows, or the matched ones for CLIENT_FOUND_ROWS.
+        /// changed rows, or the matched ones for CLIENT_FOUND_ROWS. INSERT
+        /// ... ON DUPLICATE KEY UPDATE counts 1 for a new row, 2 for one it
+        /// changed and 0 (or 1) for one it left as it was.
         fn affected(self: *Self, db: *DB, w: *Writer, more: bool) Error!void {
             var count: u64 = self.result.affected_rows;
             var info: [96]u8 = undefined;
             var text: []const u8 = "";
+            const matched = count;
+            const changed = matched -| self.result.mysql_unchanged_rows;
+            if ((self.client & P.found_rows) == 0) count = changed;
             if (self.result.command == .update) {
-                const matched = count;
-                const changed = matched -| self.result.mysql_unchanged_rows;
-                if ((self.client & P.found_rows) == 0) count = changed;
                 text = std.fmt.bufPrint(&info, "Rows matched: {d}  Changed: {d}  Warnings: {d}", .{ matched, changed, self.warningCount(db) }) catch "";
             }
             try self.ok(db, w, count, self.result.mysql_insert_id, text, if (more) P.status_more_results else 0);
@@ -1714,7 +1766,10 @@ pub fn Session(comptime DB: type) type {
             try self.terminator(db, w, extra);
         }
 
-        const engine_shows_warnings = @hasDecl(DB, "mysqlWarningCount");
+        /// The database has the MySQL dialect layer compiled in: it answers
+        /// for its variables, warnings, modes and databases. Without it the
+        /// engine's older MySQL subset runs and this file answers.
+        const engine_dialect = @hasDecl(DB, "mysql_system_variables") and DB.mysql_system_variables;
 
         /// Answers a statement about the connection itself (mysql_variables.sig);
         /// false leaves it to the engine.
@@ -1749,7 +1804,7 @@ pub fn Session(comptime DB: type) type {
         /// The columns and values of a query this layer answers: a list of
         /// variables it knows, or SHOW WARNINGS and its relatives.
         fn localFields(self: *Self, db: *DB, source: []const u8, items: *[local_items]Vars.Item, out: *[local_items]Local) anyerror!?[]const Local {
-            if (!engine_shows_warnings) if (Vars.diagnostics(source)) |which| {
+            if (!engine_dialect) if (Vars.diagnostics(source)) |which| {
                 const failed = self.diagnostic.code != 0;
                 switch (which) {
                     .warning_count => out[0] = .{ .name = "@@session.warning_count", .value = .{ .integer = @intFromBool(failed) } },
@@ -1788,10 +1843,10 @@ pub fn Session(comptime DB: type) type {
                 .collation_connection => return .{ .text = self.charsets.connection.name },
                 .max_allowed_packet => return .{ .integer = max_request_bytes - 4 },
                 .pseudo_thread_id => return .{ .integer = self.id },
-                .warning_count, .error_count => if (!engine_shows_warnings) return .{ .integer = @intFromBool(self.diagnostic.code != 0) },
+                .warning_count, .error_count => if (!engine_dialect) return .{ .integer = @intFromBool(self.diagnostic.code != 0) },
                 else => {},
             };
-            if (comptime @hasDecl(DB, "mysql_system_variables")) return null;
+            if (comptime engine_dialect) return null;
             const which = known orelse return Vars.constant(name);
             switch (which) {
                 .version => return .{ .text = server_version },
@@ -1886,6 +1941,7 @@ pub fn Session(comptime DB: type) type {
                         }
                     }
                     self.charsets = change.charsets;
+                    self.shareCharsets(db);
                     self.trackCharsets();
                     try self.ok(db, w, 0, 0, "", extra);
                     return true;
@@ -1894,6 +1950,15 @@ pub fn Session(comptime DB: type) type {
             if (!try self.assign(db, source, true)) return false;
             if (!self.failed) try self.ok(db, w, 0, 0, "", extra) else try self.refuse(w, Errors.entry(error.TransactionFailed), "The transaction failed earlier; send ROLLBACK");
             return true;
+        }
+
+        /// Tells the engine's session the character sets this file keeps.
+        fn shareCharsets(self: *Self, db: *DB) void {
+            if (comptime !engine_dialect) return;
+            db.mysqlSessionVariable("character_set_client", self.charsets.client.name());
+            db.mysqlSessionVariable("character_set_connection", self.charsets.connection.charset.name());
+            db.mysqlSessionVariable("character_set_results", if (self.charsets.results) |results| results.charset.name() else "NULL");
+            db.mysqlSessionVariable("collation_connection", self.charsets.connection.name);
         }
 
         /// Applies a SET whose assignments are all this layer's; false when
@@ -1950,7 +2015,7 @@ pub fn Session(comptime DB: type) type {
 
         /// The database `name` can be used: there is one, `ramsql`.
         fn useDatabase(db: *DB, name: []const u8) bool {
-            if (comptime @hasDecl(DB, "mysqlUseDatabase")) {
+            if (comptime engine_dialect) {
                 db.mysqlUseDatabase(name) catch return false;
                 return true;
             }
@@ -1969,11 +2034,12 @@ pub fn Session(comptime DB: type) type {
             db.clearMessages();
             db.mysql_last_insert_id = 0;
             db.mysql_keep_zero = false;
-            if (comptime @hasDecl(DB, "mysqlResetSession")) db.mysqlResetSession();
+            if (comptime engine_dialect) db.mysqlResetSession();
             self.statements.clear();
             self.response = .{};
             self.batching = false;
             self.charsets = self.initial_charsets;
+            self.shareCharsets(db);
             self.multi = (self.client & P.multi_statements) != 0;
             self.diagnostic = .{};
             self.tracked_len = 0;
