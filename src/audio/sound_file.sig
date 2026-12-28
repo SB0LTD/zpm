@@ -478,7 +478,8 @@ test "FLAC, and what is neither" {
     try t.expect(T.off(x, 1, 0, 6400, 0.5, 440, 16000) < 2.0 / 32768.0);
     // A broken frame costs itself only
     @memcpy(T.file[0..b.len], b);
-    T.file[b.len / 2] ^= 0x55;
+    // (in the second of six; much of the file is room for tags)
+    T.file[9000] ^= 0x55;
     const y = try T.take(T.file[0..b.len]);
     try t.expect(y.len < 6400 and y.len >= 1000);
     try t.expectError(error.NotKnown, T.take("RIFF\x00\x00\x00\x00WAVEfmt "));
