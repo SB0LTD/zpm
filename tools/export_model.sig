@@ -5,7 +5,7 @@
 //!   {"ev":"progress","phase":"exporting","stage":"blk.3.attn_q.weight","file":1,"files":2,"done":123,"total":456}
 //!   {"ev":"note","text":"..."}
 //!   {"ev":"file","path":"...","bytes":123,"planned":false}
-//!   {"ev":"experts","all":32,"used":8}      the source is a GGUF made of experts
+//!   {"ev":"experts","all":32,"used":8}      the source is made of experts that can be left out
 //!   {"ev":"done","ms":1234}
 //!   {"ev":"error","code":"NotEnoughSpace","message":"...","about":"..."}
 //!   {"ev":"cancelled"}

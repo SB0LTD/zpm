@@ -1131,6 +1131,21 @@ pub const Job = struct {
         };
         return .{ .name = t.name, .pieces = pieces, .first = l.stay };
     }
+    /// Whoever plans an export learns that some could go. A model that this
+    /// table does not know has none that could.
+    fn tellExperts(j: *Job) void {
+        const tell = j.watcher.experts orelse return;
+        j.readConfig() catch {
+            j.config = null;
+            j.trouble = "";
+            return;
+        };
+        const c = &j.config.?;
+        if (!experts.knows(c.arch.name())) return;
+        const many: u32 = if (c.any(&.{ "num_local_experts", "num_experts" })) |v| std.math.cast(u32, v.int() orelse 0) orelse 0 else 0;
+        const used: u32 = if (c.get("num_experts_per_tok")) |v| std.math.cast(u32, v.int() orelse 0) orelse 0 else 0;
+        if (many > 0 and used > 0) tell(j.watcher.context, many, used);
+    }
     /// Whose experts, how many, and which of them.
     fn leaving(j: *Job) Error!Leaving {
         const o = &j.options;
@@ -1172,6 +1187,7 @@ pub const Job = struct {
         }
         // (numbers that were unpacked are F32 only on their way here)
         if (j.unpacked != null and o.weights == null and o.small == null) o.weights = .bf16;
+        if (o.leave_out == 0 and o.plan_only and o.adapter == null) j.tellExperts();
         const measured: ?[]const f32 = if (o.small) |k| if (k.measured()) try j.inputs() else null else null;
         var gone: ?Leaving = if (o.leave_out != 0) try j.leaving() else null;
         const n = j.base.tensors.len;
