@@ -1342,6 +1342,8 @@ pub fn Io(comptime config: types.Config) type {
         /// The *send functions (binary results, record_send).
         pub const Send = @import("binary_send.sig").Send(@This());
         pub const SessionValues = SessionType;
+        /// Calendar and time zone arithmetic (the MySQL codec's local times).
+        pub const Temporal = temporal;
         pub const typeInfo = types.typeInfo;
         pub const typeFromOid = types.typeFromOid;
         /// Array types (wire codecs): element types and in-cell arrays.

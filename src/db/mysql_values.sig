@@ -338,7 +338,7 @@ pub const Scanner = struct {
 
 /// `--` starts a comment in MySQL only before white space or the end.
 fn lineComment(rest: []const u8) bool {
-    return rest.len >= 2 and rest[1] == '-' and (rest.len == 2 or rest[2] <= ' ');
+    return rest.len >= 2 and rest[0] == '-' and rest[1] == '-' and (rest.len == 2 or rest[2] <= ' ');
 }
 
 /// The text after leading white space and plain comments. `/*!` and `/*+`

@@ -177,6 +177,16 @@ pub const Writer = struct {
         return start;
     }
 
+    pub fn failure(self: *Writer, code: u16, state: []const u8, message: []const u8) Error!void {
+        const start = try self.packet();
+        try self.byte(0xff);
+        try self.number(code, 2);
+        try self.byte('#');
+        try self.bytes(state);
+        try self.bare(message);
+        try self.finish(start);
+    }
+
     /// Completes the packet begun at `start`. A payload of 0xffffff bytes
     /// or more becomes a chain: its later parts move up to make room for
     /// their headers.

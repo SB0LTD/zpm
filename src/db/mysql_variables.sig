@@ -276,7 +276,7 @@ pub fn constant(name: []const u8) ?Value {
         .{ "sql_safe_updates", .{ .integer = 0 } },
         .{ "big_tables", .{ .integer = 0 } },
     };
-    for (&known) |*entry| if (std.ascii.eqlIgnoreCase(entry[0], name)) return entry[1];
+    for (known) |entry| if (std.ascii.eqlIgnoreCase(entry[0], name)) return entry[1];
     return null;
 }
 
