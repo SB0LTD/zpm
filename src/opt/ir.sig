@@ -359,6 +359,7 @@ pub const Flags = packed struct(u8) {
     mark: bool = false,
     /// Other threads see a load before everything after it, a store after everything before it.
     /// (x86-64 does so anyway; the front end puts a fence of 0 there for the passes.)
+    /// swap, fetchadd and cas do both. Without the flag only their own memory is in step.
     ordered: bool = false,
 };
 

@@ -658,7 +658,7 @@ const Gen = struct {
                 const p = try g.place(ty);
                 a = try g.add(.{ .op = .lea, .ty = .i64, .a = p.a, .b = p.i, .scale = p.s, .imm = p.o });
             }
-            return g.add(.{ .op = op, .ty = ty, .a = a, .b = b, .c = c });
+            return g.add(.{ .op = op, .ty = ty, .a = a, .b = b, .c = c, .flags = .{ .ordered = g.r.boolean() } });
         }
         const pick = g.r.uintLessThan(u32, 16);
         if (pick < 2) return g.leaf(ty);

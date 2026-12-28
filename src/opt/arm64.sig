@@ -836,18 +836,19 @@ fn E(comptime Sink: type) type {
         fn exclusive(e: *Self, i: *const ir.Inst, d: u8) !void {
             const a = try e.reg(i.a);
             const ty = i.ty;
+            const relaxed: i64 = @intFromBool(!i.flags.ordered);
             if (e.conf.lse) {
                 switch (i.op) {
-                    .swap => try e.out(.{ .op = .swpal, .ty = ty, .d = d, .a = a, .c = try e.reg(i.c) }),
-                    .fetchadd => try e.out(.{ .op = .ldaddal, .ty = ty, .d = d, .a = a, .c = try e.reg(i.c) }),
+                    .swap => try e.out(.{ .op = .swpal, .ty = ty, .d = d, .a = a, .c = try e.reg(i.c), .imm = relaxed }),
+                    .fetchadd => try e.out(.{ .op = .ldaddal, .ty = ty, .d = d, .a = a, .c = try e.reg(i.c), .imm = relaxed }),
                     else => {
                         try e.copy(ty, d, try e.reg(i.c));
-                        try e.out(.{ .op = .casal, .ty = ty, .d = d, .a = a, .c = try e.reg(i.b) });
+                        try e.out(.{ .op = .casal, .ty = ty, .d = d, .a = a, .c = try e.reg(i.b), .imm = relaxed });
                     },
                 }
                 return;
             }
-            try e.out(.{ .op = .ldaxr, .ty = ty, .d = d, .a = a });
+            try e.out(.{ .op = .ldaxr, .ty = ty, .d = d, .a = a, .imm = relaxed });
             var new: u8 = undefined;
             var back: i64 = -2;
             switch (i.op) {
@@ -871,7 +872,7 @@ fn E(comptime Sink: type) type {
                     try e.out(.{ .op = .bcond, .cc = .ne, .imm = 3 });
                 },
             }
-            try e.out(.{ .op = .stlxr, .ty = ty, .d = new, .a = a, .b = t0 });
+            try e.out(.{ .op = .stlxr, .ty = ty, .d = new, .a = a, .b = t0, .imm = relaxed });
             try e.out(.{ .op = .cbnz, .ty = .i32, .a = t0, .imm = back });
         }
 

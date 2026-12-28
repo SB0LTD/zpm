@@ -62,6 +62,7 @@ pub const Op = enum(u8) {
     ldp_post, // a += imm afterwards
     ldar,
     stlr,
+    // Of the next five, imm 1 is the relaxed form, which orders nothing else.
     ldaxr,
     stlxr, // b <- 0 when d was written
     swpal, // d <- [a] <- c
@@ -331,11 +332,11 @@ pub fn encode(m: M, to: i64) error{Unsupported}!u32 {
         },
         .ldar => field(lg, 30) | 0x08dffc00 | a | d,
         .stlr => field(lg, 30) | 0x089ffc00 | a | d,
-        .ldaxr => field(lg, 30) | 0x085ffc00 | a | d,
-        .stlxr => field(lg, 30) | 0x0800fc00 | dab,
-        .swpal => field(lg, 30) | 0x38e08000 | field(m.c & 31, 16) | a | d,
-        .ldaddal => field(lg, 30) | 0x38e00000 | field(m.c & 31, 16) | a | d,
-        .casal => field(lg, 30) | 0x08e0fc00 | field(d, 16) | a | (m.c & 31),
+        .ldaxr => field(lg, 30) | (if (m.imm == 1) @as(u32, 0x085f7c00) else 0x085ffc00) | a | d,
+        .stlxr => field(lg, 30) | (if (m.imm == 1) @as(u32, 0x08007c00) else 0x0800fc00) | dab,
+        .swpal => field(lg, 30) | (if (m.imm == 1) @as(u32, 0x38208000) else 0x38e08000) | field(m.c & 31, 16) | a | d,
+        .ldaddal => field(lg, 30) | (if (m.imm == 1) @as(u32, 0x38200000) else 0x38e00000) | field(m.c & 31, 16) | a | d,
+        .casal => field(lg, 30) | (if (m.imm == 1) @as(u32, 0x08a07c00) else 0x08e0fc00) | field(d, 16) | a | (m.c & 31),
         .dmb => if (m.imm == 1) 0xd5033bbf else 0xd50339bf,
         .b => 0x14000000 | try signed(to, 26),
         .bcond => 0x54000000 | field(try signed(to, 19), 5) | @backingInt(m.cc),
