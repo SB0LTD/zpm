@@ -246,7 +246,8 @@ fn loginAndFragmentation() !void {
     const source = try batch(&buffer, "CREATE TABLE fragmented (id INTEGER)");
     const split = 31; // deliberately split a UTF-16 code unit across packets
     // Both packets have one number, as FreeTDS sends them.
-    const first = try session.handle(db, packet(1, 0, 40, source[0..split]), &output);
+    // SqlClient sets 0x04 in the first one.
+    const first = try session.handle(db, packet(1, 4, 40, source[0..split]), &output);
     try check(first.consumed == split + 8 and first.written == 0 and !exists("fragmented"));
     const last = try session.handle(db, packet(1, 1, 40, source[split..]), &output);
     const body = try flatten(last);
@@ -1091,6 +1092,8 @@ const Answer = struct {
     /// Values of INTN return parameters (null: NULL).
     outputs: [8]?i64 = @splat(null),
     output_count: usize = 0,
+    /// UTF-16 units in the last output's name.
+    output_name: usize = 0,
     /// The first column of every row that has an integer there.
     integers: [16]?i64 = @splat(null),
     integer_count: usize = 0,
@@ -1241,7 +1244,8 @@ fn readAnswer(source: []const u8, answer: *Answer) !void {
             0x79 => answer.status = @bitCast(@as(u32, @intCast(try reader.numeric(4)))),
             0xac => {
                 _ = try reader.take(2);
-                _ = try reader.take(@intCast(try reader.numeric(1) * 2));
+                answer.output_name = @intCast(try reader.numeric(1));
+                _ = try reader.take(answer.output_name * 2);
                 _ = try reader.take(1 + 4 + 2);
                 const kind = try typeInfo(&reader);
                 answer.outputs[answer.output_count] = try readCell(&reader, kind);
@@ -1417,12 +1421,12 @@ fn preparedCalls() !void {
     // sp_prepare @handle OUTPUT, @params, @stmt, @options = 1 (metadata).
     headers(&big_request);
     builder.call(11);
-    try builder.int("", null, 1);
+    try builder.int("handle", null, 1); // as tedious names it
     try builder.text("", "@id INT", false);
     try builder.text("", "SELECT TOP (5) [v] FROM [dbo].[p] WHERE [id] = @id", false);
     try builder.int("", 1, 0);
     const prepared = try exchange(session, db, 3, big_request[0..builder.pos]);
-    try check(prepared.errors == 0 and prepared.result_sets == 1 and prepared.rows == 0 and prepared.output_count == 1);
+    try check(prepared.errors == 0 and prepared.result_sets == 1 and prepared.rows == 0 and prepared.output_count == 1 and prepared.output_name == 6);
     try check(prepared.status.? == 0 and prepared.last_token == 0xfe);
     const handle = prepared.outputs[0].?;
     // Two sp_execute and one of an unknown handle in one request.
@@ -1654,6 +1658,10 @@ fn bulkLoad() !void {
         try check((try batchText(session, db, "SELECT id FROM loaded WHERE name = 'a\\'")).rows == 1);
         try check((try batchText(session, db, "DELETE FROM loaded")).last_count == 3);
     }
+    // SqlBulkCopy's DONE has a row count of 4 bytes.
+    _ = try batchText(session, db, "INSERT BULK loaded (id int, name nvarchar(10))");
+    try check((try exchange(session, db, 7, stream[0 .. stream.len - 4])).last_count == 3);
+    try check((try batchText(session, db, "DELETE FROM loaded")).last_count == 3);
     // A failed row rolls the whole load back; the connection goes on.
     _ = try batchText(session, db, "INSERT INTO loaded VALUES (2, 'there')");
     _ = try batchText(session, db, "INSERT BULK loaded (id int, name nvarchar(10))");
@@ -1682,8 +1690,14 @@ fn attentionAndSavepoints() !void {
     _ = try batchText(a, first, "BEGIN TRAN; UPDATE l SET v = 2");
     _ = try batchText(b, second, "UPDATE l SET v = 3; SELECT v FROM l");
     try check(second.blocked() and b.continuing());
-    const canceled = try flatten(try b.handle(second, packet(6, 1, 1, &.{}), &output));
-    try check(canceled[canceled.len - 13] == 0xfd and canceled[canceled.len - 12] == 0x20);
+    // Two messages, each of one packet: the end of the canceled request's
+    // and the acknowledgement.
+    const canceled = try b.handle(second, packet(6, 1, 1, &.{}), &output);
+    try check(canceled.written == 2 * 21);
+    for ([_]u8{ 2, 0x20 }, 0..) |state, index| {
+        const message = output[index * 21 ..][0..21];
+        try check(message[0] == 4 and message[1] == 1 and message[3] == 21 and message[6] == 1 and message[8] == 0xfd and message[9] == state);
+    }
     try check(!second.blocked() and !b.continuing() and second.transactionStatus() == 'I');
     try check((try batchText(b, second, "SELECT v FROM l")).integers[0].? == 1);
     _ = try batchText(a, first, "COMMIT TRAN");
@@ -1730,6 +1744,15 @@ fn answersInParts() !void {
     try builder.text("@a", "x" ** 60, false);
     const answer = try exchange(session, db, 3, big_request[0..builder.pos]);
     try check(answer.errors == 0 and answer.result_sets == count and answer.rows == count and answer.parts > 1);
+    // tedious names sp_executesql's own arguments its own way.
+    var named: RpcBuilder = .{ .target = &big_request };
+    headers(&big_request);
+    named.call(10);
+    try named.text("@statement", "SELECT @a", false);
+    try named.text("@params", "@a NVARCHAR(60)", false);
+    try named.text("@a", "x", false);
+    const other = try exchange(session, db, 3, big_request[0..named.pos]);
+    try check(other.errors == 0 and other.rows == 1);
 }
 
 /// sp_describe_first_result_set and sp_describe_undeclared_parameters.

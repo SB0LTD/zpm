@@ -247,6 +247,7 @@ pub const variables = [_]Variable{
     .{ .name = "innodb_lock_wait_timeout", .value = "50", .kind = .integer },
     .{ .name = "innodb_version", .value = "8.4.0", .settable = false },
     .{ .name = "interactive_timeout", .value = "28800", .kind = .integer },
+    .{ .name = "license", .value = "RamSQL Source-Available License", .settable = false },
     .{ .name = "lock_wait_timeout", .value = "31536000", .kind = .integer },
     .{ .name = "lower_case_file_system", .value = "OFF", .settable = false },
     .{ .name = "lower_case_table_names", .value = "0", .kind = .integer, .settable = false },

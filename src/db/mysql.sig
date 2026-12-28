@@ -754,7 +754,9 @@ pub fn Session(comptime DB: type) type {
             try w.length(insert_id);
             try w.number(self.status(db) | extra | (if (tracked.len != 0) P.status_session_state_changed else 0), 2);
             try w.number(self.warningCount(db), 2);
-            if ((self.client & P.session_track) == 0) return w.bytes(info);
+            // With its length, whatever the protocol's description says:
+            // libmysqlclient and Connector/J read one.
+            if ((self.client & P.session_track) == 0) return if (info.len != 0) w.string(info);
             if (info.len == 0 and tracked.len == 0) return;
             try w.string(info);
             if (tracked.len != 0) try w.string(tracked);
@@ -1428,6 +1430,11 @@ pub fn Session(comptime DB: type) type {
                 db.executeStreaming(source, &self.result) catch |err| {
                     const any: anyerror = err;
                     if (any == error.WouldBlock) return .parked;
+                    if (comptime engine_dialect) if (errorReport(db, any)) |record| if (DB.mysqlErrorNumber(any, record.text(.message))) |found| if (found.code == Errors.empty_query.code) {
+                        // Only a comment for other versions, /*!99999 ... */.
+                        try self.ok(db, w, 0, 0, "", if (more) P.status_more_results else 0);
+                        return .done;
+                    };
                     try self.fail(db, w, any);
                     return .done;
                 };
@@ -1529,11 +1536,19 @@ pub fn Session(comptime DB: type) type {
             if (self.batch > source.len) return error.InvalidState;
             const rest = source[self.batch..];
             const cut = V.split(rest, self.backslash(db));
-            const alone = V.blank(rest[cut.next..]);
+            const alone = V.blank(rest[cut.next..]) and !(self.multi and V.commentOnly(rest[cut.next..]));
             // Without CLIENT_MULTI_STATEMENTS a second statement is the
             // parser's syntax error.
             const statement = if (alone or self.multi) rest[0..cut.end] else rest;
             const more = self.multi and !alone;
+            if (V.commentOnly(statement)) {
+                self.failed = false;
+                try self.ok(db, w, 0, 0, "", if (more) P.status_more_results else 0);
+                self.batching = more;
+                if (!more) return .done;
+                self.batch += cut.next;
+                return .partial;
+            }
             if (V.body(statement).len == 0) {
                 self.batching = false;
                 try self.refuse(w, Errors.empty_query, Errors.empty_query.text);

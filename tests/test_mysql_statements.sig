@@ -694,7 +694,9 @@ fn errorsAndWarnings() !void {
     try rows(&reader, 3);
     try check((try reader.next())[0] == 0xfe and reader.done());
     try failsWith("", 1065, "42000");
-    try failsWith("/* nothing */ -- here", 1065, "42000");
+    try failsWith(" ;", 1065, "42000");
+    try succeeds("/* nothing */ -- here");
+    try succeeds("/*!99999 of another version */");
     try failsWith("LOAD DATA LOCAL INFILE '/etc/passwd' INTO TABLE parents", 3948, "42000");
 }
 

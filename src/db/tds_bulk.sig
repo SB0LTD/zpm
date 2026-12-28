@@ -163,7 +163,9 @@ pub const Token = enum { row, done };
 pub fn next(columns: *const Columns, cursor: *wire.Cursor, fields: []?[]const u8, text: []u8, scratch: []u8) Error!Token {
     const token = try cursor.number(1);
     if (token == 0xfd) {
-        _ = try cursor.take(12);
+        _ = try cursor.take(4 + 4);
+        // SqlBulkCopy ends with the row count of TDS 7.1 and older, 4 bytes.
+        _ = try cursor.take(@min(4, cursor.source.len - cursor.position));
         return .done;
     }
     if (token != 0xd1 and token != 0xd2) return error.InvalidSequence;

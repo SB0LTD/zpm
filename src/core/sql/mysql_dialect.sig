@@ -478,7 +478,8 @@ pub fn Layer(comptime Raw: type) type {
             work.adapter = .{ .raw = raw, .snap = snap };
             const t = &work.translator;
             t.reset(source, session, work.adapter.catalog());
-            t.connection_id = conn.id;
+            // The thread id of the handshake, which KILL names too.
+            t.connection_id = if (conn.engine_session.pid != 0) conn.engine_session.pid else conn.id;
             t.user = raw.catalog_objects.roleName(conn.engine_session.sessionUser(), snap) orelse "";
             t.autocommit = conn.autocommit;
             t.in_transaction = conn.in_transaction;

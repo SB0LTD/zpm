@@ -365,6 +365,14 @@ pub fn blank(source: []const u8) bool {
     return rest.len == 0;
 }
 
+/// Whether `source` holds comments and no statement. MySQL answers those
+/// with OK, and blanks alone with "Query was empty".
+pub fn commentOnly(source: []const u8) bool {
+    if (body(source).len != 0) return false;
+    for (source) |byte| if (byte > ' ') return true;
+    return false;
+}
+
 /// The first statement of `source` and where the next one starts. The body
 /// of a stored program keeps its own semicolons, so CREATE of one takes the
 /// rest of the text, as the client sent it.

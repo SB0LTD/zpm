@@ -296,7 +296,121 @@ const foreign_body = "SELECT DB_NAME() AS PKTABLE_QUALIFIER, SCHEMA_NAME(p.schem
 /// (tds_wire.sig, `collation`), NULL for a column without one.
 const collations_body = "SELECT column_id AS colid, name, CASE WHEN collation_name IS NOT NULL THEN CAST(0x0904D00034 AS binary(5)) END AS tds_collation_100, collation_name AS collation_100 FROM sys.all_columns WHERE object_id = OBJECT_ID(@object) ORDER BY column_id";
 
+/// What sp_datatype_info says of each type, as ODBC 3 names them (SQL Server
+/// 2022's own answers). ODBC's SQLGetTypeInfo asks for them as it connects.
+const OdbcType = struct {
+    name: []const u8,
+    kind: i16,
+    precision: i32,
+    prefix: ?[]const u8 = null,
+    suffix: ?[]const u8 = null,
+    create: ?[]const u8 = null,
+    nullable: i16 = 1,
+    cased: i16 = 0,
+    search: i16,
+    unsigned: ?i16 = null,
+    money: i16 = 0,
+    identity: ?i16 = null,
+    low: ?i16 = null,
+    high: ?i16 = null,
+    sql: ?i16 = null,
+    subcode: ?i16 = null,
+    radix: ?i32 = null,
+    user: i16 = 0,
+};
+const odbc_types = [_]OdbcType{
+    .{ .name = "datetimeoffset", .kind = -155, .precision = 34, .prefix = "'", .suffix = "'", .create = "scale", .search = 3, .low = 0, .high = 7, .subcode = 0 },
+    .{ .name = "time", .kind = -154, .precision = 16, .prefix = "'", .suffix = "'", .create = "scale", .search = 3, .low = 0, .high = 7, .subcode = 0 },
+    .{ .name = "xml", .kind = -152, .precision = 0, .prefix = "N'", .suffix = "'", .cased = 1, .search = 0 },
+    .{ .name = "uniqueidentifier", .kind = -11, .precision = 36, .prefix = "'", .suffix = "'", .search = 2 },
+    .{ .name = "ntext", .kind = -10, .precision = 1073741823, .prefix = "N'", .suffix = "'", .search = 1 },
+    .{ .name = "nvarchar", .kind = -9, .precision = 4000, .prefix = "N'", .suffix = "'", .create = "max length", .search = 3 },
+    .{ .name = "sysname", .kind = -9, .precision = 128, .prefix = "N'", .suffix = "'", .nullable = 0, .search = 3, .user = 18 },
+    .{ .name = "nchar", .kind = -8, .precision = 4000, .prefix = "N'", .suffix = "'", .create = "length", .search = 3 },
+    .{ .name = "bit", .kind = -7, .precision = 1, .search = 2, .low = 0, .high = 0, .user = 16 },
+    .{ .name = "tinyint", .kind = -6, .precision = 3, .search = 2, .unsigned = 1, .identity = 0, .low = 0, .high = 0, .radix = 10, .user = 5 },
+    .{ .name = "tinyint identity", .kind = -6, .precision = 3, .nullable = 0, .search = 2, .unsigned = 1, .identity = 1, .low = 0, .high = 0, .radix = 10, .user = 5 },
+    .{ .name = "bigint", .kind = -5, .precision = 19, .search = 2, .unsigned = 0, .identity = 0, .low = 0, .high = 0, .radix = 10 },
+    .{ .name = "bigint identity", .kind = -5, .precision = 19, .nullable = 0, .search = 2, .unsigned = 0, .identity = 1, .low = 0, .high = 0, .radix = 10 },
+    .{ .name = "image", .kind = -4, .precision = 2147483647, .prefix = "0x", .search = 0, .user = 20 },
+    .{ .name = "varbinary", .kind = -3, .precision = 8000, .prefix = "0x", .create = "max length", .search = 2, .user = 4 },
+    .{ .name = "binary", .kind = -2, .precision = 8000, .prefix = "0x", .create = "length", .search = 2, .user = 3 },
+    .{ .name = "timestamp", .kind = -2, .precision = 8, .prefix = "0x", .nullable = 0, .search = 2, .user = 80 },
+    .{ .name = "text", .kind = -1, .precision = 2147483647, .prefix = "'", .suffix = "'", .search = 1, .user = 19 },
+    .{ .name = "char", .kind = 1, .precision = 8000, .prefix = "'", .suffix = "'", .create = "length", .search = 3, .user = 1 },
+    .{ .name = "numeric", .kind = 2, .precision = 38, .create = "precision,scale", .search = 2, .unsigned = 0, .identity = 0, .low = 0, .high = 38, .radix = 10, .user = 10 },
+    .{ .name = "numeric() identity", .kind = 2, .precision = 38, .create = "precision", .nullable = 0, .search = 2, .unsigned = 0, .identity = 1, .low = 0, .high = 0, .radix = 10, .user = 10 },
+    .{ .name = "decimal", .kind = 3, .precision = 38, .create = "precision,scale", .search = 2, .unsigned = 0, .identity = 0, .low = 0, .high = 38, .radix = 10, .user = 24 },
+    .{ .name = "money", .kind = 3, .precision = 19, .prefix = "$", .search = 2, .unsigned = 0, .identity = 0, .low = 4, .high = 4, .radix = 10, .money = 1, .user = 11 },
+    .{ .name = "smallmoney", .kind = 3, .precision = 10, .prefix = "$", .search = 2, .unsigned = 0, .identity = 0, .low = 4, .high = 4, .radix = 10, .money = 1, .user = 21 },
+    .{ .name = "decimal() identity", .kind = 3, .precision = 38, .create = "precision", .nullable = 0, .search = 2, .unsigned = 0, .identity = 1, .low = 0, .high = 0, .radix = 10, .user = 24 },
+    .{ .name = "int", .kind = 4, .precision = 10, .search = 2, .unsigned = 0, .identity = 0, .low = 0, .high = 0, .radix = 10, .user = 7 },
+    .{ .name = "int identity", .kind = 4, .precision = 10, .nullable = 0, .search = 2, .unsigned = 0, .identity = 1, .low = 0, .high = 0, .radix = 10, .user = 7 },
+    .{ .name = "smallint", .kind = 5, .precision = 5, .search = 2, .unsigned = 0, .identity = 0, .low = 0, .high = 0, .radix = 10, .user = 6 },
+    .{ .name = "smallint identity", .kind = 5, .precision = 5, .nullable = 0, .search = 2, .unsigned = 0, .identity = 1, .low = 0, .high = 0, .radix = 10, .user = 6 },
+    .{ .name = "float", .kind = 6, .precision = 53, .search = 2, .unsigned = 0, .identity = 0, .radix = 2, .user = 8 },
+    .{ .name = "real", .kind = 7, .precision = 24, .search = 2, .unsigned = 0, .identity = 0, .radix = 2, .user = 23 },
+    .{ .name = "varchar", .kind = 12, .precision = 8000, .prefix = "'", .suffix = "'", .create = "max length", .search = 3, .user = 2 },
+    .{ .name = "date", .kind = 91, .precision = 10, .prefix = "'", .suffix = "'", .search = 3, .high = 0, .subcode = 1, .sql = 9 },
+    .{ .name = "datetime2", .kind = 93, .precision = 27, .prefix = "'", .suffix = "'", .create = "scale", .search = 3, .low = 0, .high = 7, .subcode = 3, .sql = 9 },
+    .{ .name = "datetime", .kind = 93, .precision = 23, .prefix = "'", .suffix = "'", .search = 3, .low = 3, .high = 3, .subcode = 3, .sql = 9, .user = 12 },
+    .{ .name = "smalldatetime", .kind = 93, .precision = 16, .prefix = "'", .suffix = "'", .search = 3, .low = 0, .high = 0, .subcode = 3, .sql = 9, .user = 22 },
+};
+
+/// The types as the clients of a version know them: before 2008 (90) the new
+/// date types are text, before 2005 (80) xml is too.
+fn typesBody(comptime level: u8) []const u8 {
+    @setEvalBranchQuota(200000);
+    const quoted = struct {
+        fn text(comptime value: ?[]const u8) []const u8 {
+            const plain = value orelse return "NULL";
+            var out: []const u8 = "'";
+            for (plain) |byte| out = out ++ (if (byte == '\'') "''" else &[_]u8{byte});
+            return out ++ "'";
+        }
+        fn number(comptime value: anytype) []const u8 {
+            return if (value) |known| std.fmt.comptimePrint("{d}", .{known}) else "NULL";
+        }
+    };
+    var text: []const u8 = "";
+    for (odbc_types, 0..) |given, index| {
+        var row = given;
+        const recent = for ([_][]const u8{ "date", "time", "datetime2", "datetimeoffset" }) |name| {
+            if (std.mem.eql(u8, name, row.name)) break true;
+        } else false;
+        if (level < 100 and recent) {
+            row.kind = -9;
+            row.sql = null;
+            row.create = null;
+            row.low = null;
+            row.high = null;
+            row.subcode = null;
+        }
+        if (level < 90 and std.mem.eql(u8, row.name, "xml")) {
+            row.kind = -10;
+            row.precision = 1073741823;
+        }
+        const n = quoted.number;
+        text = text ++ (if (index == 0) "('" else ", ('") ++ row.name ++ "', " ++ n(@as(?i16, row.kind)) ++ ", " ++ n(@as(?i32, row.precision)) ++ ", " ++ quoted.text(row.prefix) ++ ", " ++ quoted.text(row.suffix) ++ ", " ++ quoted.text(row.create) ++ ", " ++
+            n(@as(?i16, row.nullable)) ++ ", " ++ n(@as(?i16, row.cased)) ++ ", " ++ n(@as(?i16, row.search)) ++ ", " ++ n(row.unsigned) ++ ", " ++ n(@as(?i16, row.money)) ++ ", " ++ n(row.identity) ++ ", " ++ n(row.low) ++ ", " ++ n(row.high) ++ ", " ++
+            n(@as(?i16, row.sql orelse row.kind)) ++ ", " ++ n(row.subcode) ++ ", " ++ n(row.radix) ++ ", " ++ n(@as(?i16, row.user)) ++ ")";
+    }
+    // ODBC 2 has other numbers for the date types and counts a FLOAT's
+    // digits in decimal. Driver 18 asks as version 4.
+    const kind = "CASE WHEN CAST(@ODBCVer AS int) >= 3 THEN t.k WHEN t.k = 91 THEN 9 WHEN t.k = 93 THEN 11 ELSE t.k END";
+    return "SELECT CAST(t.n AS nvarchar(128)) AS TYPE_NAME, CAST(" ++ kind ++ " AS smallint) AS DATA_TYPE, CAST(CASE WHEN CAST(@ODBCVer AS int) >= 3 THEN t.p WHEN t.k = 6 THEN 15 WHEN t.k = 7 THEN 7 ELSE t.p END AS int) AS [PRECISION], " ++
+        "CAST(t.lp AS varchar(32)) AS LITERAL_PREFIX, CAST(t.ls AS varchar(32)) AS LITERAL_SUFFIX, CAST(t.cp AS varchar(32)) AS CREATE_PARAMS, CAST(t.nu AS smallint) AS NULLABLE, CAST(t.cs AS smallint) AS CASE_SENSITIVE, CAST(t.se AS smallint) AS SEARCHABLE, " ++
+        "CAST(t.un AS smallint) AS UNSIGNED_ATTRIBUTE, CAST(t.mo AS smallint) AS MONEY, CAST(t.ai AS smallint) AS AUTO_INCREMENT, CAST(t.n AS nvarchar(128)) AS LOCAL_TYPE_NAME, CAST(t.lo AS smallint) AS MINIMUM_SCALE, CAST(t.hi AS smallint) AS MAXIMUM_SCALE, " ++
+        "CAST(t.sq AS smallint) AS SQL_DATA_TYPE, CAST(t.su AS smallint) AS SQL_DATETIME_SUB, CAST(CASE WHEN CAST(@ODBCVer AS int) >= 3 OR t.ra IS NULL THEN t.ra ELSE 10 END AS int) AS NUM_PREC_RADIX, CAST(NULL AS smallint) AS INTERVAL_PRECISION, CAST(t.us AS smallint) AS USERTYPE " ++
+        "FROM (VALUES " ++ text ++ ") AS t (n, k, p, lp, ls, cp, nu, cs, se, un, mo, ai, lo, hi, sq, su, ra, us) WHERE COALESCE(@data_type, '0') = '0' OR CAST(@data_type AS int) = " ++ kind ++ " ORDER BY DATA_TYPE, AUTO_INCREMENT, MONEY, USERTYPE";
+}
+
+const types_parameters = &[_][]const u8{ "data_type", "ODBCVer" };
+
 pub const procedures_list = [_]Procedure{
+    .{ .name = "sp_datatype_info", .parameters = types_parameters, .body = typesBody(80) },
+    .{ .name = "sp_datatype_info_90", .parameters = types_parameters, .body = typesBody(90) },
+    .{ .name = "sp_datatype_info_100", .parameters = types_parameters, .body = typesBody(100) },
     .{ .name = "sp_tablecollations_100", .parameters = &.{"object"}, .body = collations_body },
     .{ .name = "sp_tablecollations_90", .parameters = &.{"object"}, .body = collations_body },
     .{ .name = "sp_tables", .parameters = &.{ "table_name", "table_owner", "table_qualifier", "table_type", "fUsePattern" }, .body = "SELECT DB_NAME() AS TABLE_QUALIFIER, SCHEMA_NAME(o.schema_id) AS TABLE_OWNER, o.name AS TABLE_NAME, CASE o.type WHEN 'V' THEN 'VIEW' ELSE 'TABLE' END AS TABLE_TYPE, CAST(NULL AS varchar(254)) AS REMARKS FROM sys.objects o " ++

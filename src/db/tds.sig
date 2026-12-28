@@ -136,6 +136,21 @@ const Problem = struct {
     ends: bool = true,
 };
 
+/// An argument's name as the caller wrote it (at most 128 UTF-16 units).
+const ReturnedName = struct {
+    bytes: [128 * 4]u8 = undefined,
+    len: usize = 0,
+
+    fn set(self: *ReturnedName, name: []const u8) void {
+        self.len = @min(name.len, self.bytes.len);
+        @memcpy(self.bytes[0..self.len], name[0..self.len]);
+    }
+
+    fn slice(self: *const ReturnedName) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
 /// The RPC at hand.
 const Call = struct {
     procedure: calls.Procedure = .user,
@@ -149,6 +164,8 @@ const Call = struct {
     row: i64 = 0,
     count: i64 = 0,
     returned: [calls.role_count]bool = @splat(false),
+    /// The names the caller gave those: tedious looks for its own.
+    returned_names: [calls.role_count]ReturnedName = @splat(.{}),
     has_statement: bool = false,
     /// Bytes of parameter text (names and literals) in rpc_values, and of
     /// the declarations at its start.
@@ -321,6 +338,9 @@ pub fn Session(comptime DB: type) type {
         /// The client asked for the running statement's cancellation; its
         /// Attention packet is still in the input.
         attention: bool = false,
+        /// A request ended for its Attention packet, which is still to be
+        /// read: its message was not ended.
+        unfinished: bool = false,
         reset_done: bool = false,
 
         /// `self.* = .{}` without embedding the session's default image
@@ -804,6 +824,7 @@ pub fn Session(comptime DB: type) type {
                 // in the input and gets the answer.
                 self.endWork();
                 self.quiet = true;
+                self.unfinished = true;
                 return;
             }
             if (err != error.Refused) {
@@ -1989,7 +2010,10 @@ pub fn Session(comptime DB: type) type {
             if (ordinal >= own.len) return null;
             if (argument.name.len == 0) return own[ordinal].role;
             for (own) |slot| if (equal(slot.name, argument.name)) return slot.role;
-            return null;
+            // Another name for the argument at this place: tedious calls
+            // sp_executesql's @statement and @params. SQL Server goes by
+            // the place alone here.
+            return own[ordinal].role;
         }
 
         fn needsStatement(procedure: calls.Procedure) bool {
@@ -2007,7 +2031,10 @@ pub fn Session(comptime DB: type) type {
         /// An argument of the procedure itself.
         fn takeOwn(self: *Self, role: calls.Role, argument: *const calls.Argument) anyerror!void {
             const call = &self.call;
-            if (argument.by_reference) call.returned[@intFromEnum(role)] = true;
+            if (argument.by_reference) {
+                call.returned[@intFromEnum(role)] = true;
+                call.returned_names[@intFromEnum(role)].set(argument.name);
+            }
             switch (role) {
                 .statement => {
                     if (argument.value == .null_value) return;
@@ -2266,7 +2293,7 @@ pub fn Session(comptime DB: type) type {
             try writer.number(@as(u32, @bitCast(call.status)), 4);
             for (calls.slots(call.procedure), 0..) |slot, ordinal| {
                 if (!call.returned[@intFromEnum(slot.role)]) continue;
-                try writeReturned(writer, ordinal, "");
+                try writeReturned(writer, ordinal, call.returned_names[@intFromEnum(slot.role)].slice());
                 try writer.bytes(&.{ types.Token.intn, 4 });
                 if (self.returnedNumber(slot.role)) |number| {
                     try writer.byte(4);
@@ -2960,15 +2987,28 @@ pub fn Session(comptime DB: type) type {
             return reply;
         }
 
-        /// The answer to an Attention packet of `length` bytes.
-        fn acknowledge(self: *Self, out: []u8, length: usize) Error!Reply {
-            var writer: Writer = .{ .out = out, .packet_size = self.packet_size, .packet_id = self.response_id };
+        /// The answer to an Attention packet of `length` bytes. As from SQL
+        /// Server, the message of a request it `interrupted` ends first and
+        /// the acknowledgement is a message of its own: JDBC and tedious
+        /// wait for both.
+        fn acknowledge(self: *Self, out: []u8, length: usize, interrupted: bool) Error!Reply {
+            var used: usize = 0;
+            if (interrupted or self.unfinished) {
+                var ending: Writer = .{ .out = out, .packet_size = self.packet_size, .packet_id = self.response_id };
+                try ending.open();
+                try ending.done(wire.done_error, 0);
+                ending.seal(true);
+                used = ending.pos;
+                self.response_id = 1;
+                self.unfinished = false;
+            }
+            var writer: Writer = .{ .out = out[used..], .packet_size = self.packet_size, .packet_id = self.response_id };
             try writer.open();
             try writer.done(wire.done_attention, 0);
             writer.seal(true);
             self.response_id = 1;
             self.attention = false;
-            return .{ .consumed = length, .written = writer.pos };
+            return .{ .consumed = length, .written = used + writer.pos };
         }
 
         pub fn handle(self: *Self, db: *DB, input: []const u8, out: []u8) Error!Reply {
@@ -2980,7 +3020,7 @@ pub fn Session(comptime DB: type) type {
                 const attention_length = attentionLength(input);
                 if (attention_length != 0) {
                     self.abandon(db);
-                    return self.acknowledge(out, attention_length);
+                    return self.acknowledge(out, attention_length, true);
                 }
                 const reply = try self.proceed(db, out, 0);
                 if (self.work != .none or reply.written != 0 or reply.blocked) return reply;
@@ -2989,9 +3029,11 @@ pub fn Session(comptime DB: type) type {
             if (input.len < 8) return .{};
             const packet_length = be16(input[2..4]);
             // Status: EOM 0x01, IGNORE 0x02, RESETCONNECTION 0x08,
-            // RESETCONNECTIONSKIPTRAN 0x10 (MS-TDS 2.2.3.1.2).
+            // RESETCONNECTIONSKIPTRAN 0x10 (MS-TDS 2.2.3.1.2). The other bits
+            // are ignored, as it says: SqlClient sets 0x04 in every packet
+            // of a message but the last.
             const status = input[1];
-            if (packet_length < 8 or input[7] != 0 or status & ~@as(u8, 0x1b) != 0) return error.MalformedPacket;
+            if (packet_length < 8 or input[7] != 0) return error.MalformedPacket;
             if (input.len < packet_length) return .{};
             if (out.len < try self.requiredCapacity()) return error.BufferTooSmall;
             const payload = input[8..packet_length];
@@ -3001,7 +3043,7 @@ pub fn Session(comptime DB: type) type {
                 // is given up.
                 self.abandon(db);
                 self.message_dropped = false;
-                return self.acknowledge(out, packet_length);
+                return self.acknowledge(out, packet_length, false);
             }
             if (self.state == .ready and input[0] == 7) {
                 if (self.message_len != 0 and !self.bulk.expected) return error.InvalidSequence;
@@ -3070,6 +3112,7 @@ pub fn Session(comptime DB: type) type {
         /// A complete request of a logged-in client becomes the work.
         fn startRequest(self: *Self, db: *DB, kind: u8, source: []const u8) Error!void {
             self.attention = false;
+            self.unfinished = false;
             self.response_id = 1;
             const known = kind == 1 or kind == 3 or kind == 0x0e;
             if (self.message_dropped or !known) {
