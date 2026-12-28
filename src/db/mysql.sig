@@ -50,9 +50,10 @@ pub const Reply = struct { consumed: usize = 0, written: usize = 0, close: bool 
 pub const Error = P.Error;
 
 /// Drivers choose features by this number (Connector/J: transaction_isolation
-/// and performance_schema from 8.0.3; SQLAlchemy and Django: window functions,
-/// CTEs and CHECK constraints from 8.0.16).
-pub const server_version = "8.0.36-RAMSQL";
+/// and performance_schema from 8.0.3; SQLAlchemy: window functions, CTEs and
+/// CHECK constraints from 8.0.16). Django 6.1 refuses anything before 8.4,
+/// MySQL's long-term release.
+pub const server_version = "8.4.0-RAMSQL";
 
 const Writer = P.Writer;
 const readLe = P.readLe;
