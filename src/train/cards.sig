@@ -66,7 +66,7 @@ pub const Layout = struct {
         var parts = std.mem.tokenizeAny(u8, text, ",; \t\r\n");
         while (parts.next()) |part| {
             const cut = std.mem.indexOfScalar(u8, part, '=') orelse {
-                why.* = "Write each part of the layout as a name, = and a number of cards, for example " ++ example;
+                why.* = "Write each part of the layout as a name, = and a number of cards, for example copies=2, layers=2";
                 return null;
             };
             const name = part[0..cut];
@@ -74,12 +74,12 @@ pub const Layout = struct {
                 const later = for ([_][]const u8{ "tensor", "context", "experts" }) |x| {
                     if (std.mem.eql(u8, x, name)) break true;
                 } else false;
-                why.* = if (later) "Tensors, context and experts cannot be shared out while a model learns. A layout has copies or sharded, and layers or pipeline, for example " ++ example else "A layout has copies or sharded, and layers or pipeline, for example " ++ example;
+                why.* = if (later) "Tensors, context and experts cannot be shared out while a model learns. A layout has copies or sharded, and layers or pipeline, for example copies=2, layers=2" else "A layout has copies or sharded, and layers or pipeline, for example copies=2, layers=2";
                 return null;
             };
             const n = std.fmt.parseInt(u8, part[cut + 1 ..], 10) catch 0;
             if (n < 1 or n > most) {
-                why.* = "Each part of a layout has 1 to 8 cards, for example " ++ example;
+                why.* = "Each part of a layout has 1 to 8 cards, for example copies=2, layers=2";
                 return null;
             }
             const axis: usize = @intFromBool(mode == .layers or mode == .pipeline);
@@ -93,7 +93,7 @@ pub const Layout = struct {
             if (mode == .pipeline) l.pipeline = true;
         }
         if (!seen[0] and !seen[1]) {
-            why.* = "The layout is empty. Write how the cards share the work, for example " ++ example;
+            why.* = "The layout is empty. Write how the cards share the work, for example copies=2, layers=2";
             return null;
         }
         if (l.count() > most) {
