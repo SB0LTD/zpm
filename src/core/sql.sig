@@ -68598,7 +68598,7 @@ pub fn Database(comptime config: Config) type {
                 for (table.columns[0..table.column_count], 0..) |*definition, index| {
                     if (types.same(definition.name.slice(), wanted)) return .{ .at = index };
                 }
-                return .absent;
+                return query_id_module.Catalog.Position{ .absent = {} };
             }
 
             fn width(ptr: *const anyopaque, schema: []const u8, name: []const u8) ?usize {
