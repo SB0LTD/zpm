@@ -47,7 +47,8 @@ pub const Expr = struct {
     relation: u16 = no_relation,
     column: u16 = 0,
 
-    pub const Literal = enum(u8) { none, string, number };
+    /// (TRUE and FALSE are numbers everywhere but in JSON.)
+    pub const Literal = enum(u8) { none, string, number, boolean };
 };
 const no_relation: u16 = 0xffff;
 
@@ -90,11 +91,22 @@ const Item = struct {
     end: usize = 0,
 };
 
-const GroupKey = struct { relation: u16 = no_relation, column: u16 = 0 };
+/// A GROUP BY key: a plain column (or `no_relation`) and its tokens.
+const GroupKey = struct {
+    relation: u16 = no_relation,
+    column: u16 = 0,
+    first: u32 = 0,
+    last: u32 = 0,
+    /// Grouped by its case-folded text.
+    folded: bool = false,
+};
+
+/// Two columns WHERE or ON made equal (`other` absent: a constant).
+const Equality = struct { relation: u16, column: u16, other: u16 = no_relation, other_column: u16 = 0 };
 
 const Phase = enum { source, keys, items, having, order };
 
-const Frame = struct {
+pub const Frame = struct {
     parent: u16 = no_relation,
     relations: u16 = 0,
     items: u16 = 0,
@@ -106,6 +118,8 @@ const Frame = struct {
     aggregate: u8 = 0,
     keys: [32]GroupKey = @splat(.{}),
     key_count: u8 = 0,
+    equalities: [24]Equality = undefined,
+    equality_count: u8 = 0,
 };
 
 const Cte = struct {
@@ -202,6 +216,9 @@ pub const Translator = struct {
     count_only: bool = false,
     /// An order key wants the grouped column itself.
     raw_keys: bool = false,
+    /// Where the aggregate itself ends inside the last call's text (0: at
+    /// its end): OVER goes there.
+    call_end: usize = 0,
     /// Parameters used (the highest number).
     parameters: u16 = 0,
     message: [256]u8,
@@ -239,6 +256,7 @@ pub const Translator = struct {
         self.calc_found_rows = false;
         self.count_only = false;
         self.raw_keys = false;
+        self.call_end = 0;
         self.parameters = 0;
         self.message_len = 0;
         self.fail_at = 0;
@@ -583,6 +601,10 @@ pub const Translator = struct {
         return index;
     }
 
+    pub fn currentFrame(self: *Self) ?*Frame {
+        return if (self.frame == no_relation) null else &self.frames[self.frame];
+    }
+
     pub fn closeFrame(self: *Self, index: u16) void {
         self.relation_count = self.frames[index].relations;
         self.item_count = self.frames[index].items;
@@ -744,6 +766,7 @@ pub const Translator = struct {
             .date, .datetime, .timestamp, .time => return self.convertTemporal(expr, end, target),
             .json => {
                 if (class == .json) return end;
+                if (expr.literal == .boolean) return self.replace(start, end, if (self.wordAt(expr.token, "TRUE")) "'true'::jsonb" else "'false'::jsonb");
                 if (class == .null_value) return self.wrap(start, end, "(", ")::jsonb");
                 if (class == .param or class == .string or class == .unknown or class.temporal() or class == .time or class == .enumeration or class == .set or class == .timestamp or class == .binary) {
                     const next = try self.convertRange(.{ .start = start, .ty = expr.ty }, end, .text);
@@ -972,9 +995,64 @@ pub const Translator = struct {
         return self.convertRange(expr, end, target);
     }
 
+    /// Remembers what WHERE and ON equate, for GROUP BY's dependencies.
+    fn noteEquality(self: *Self, left: Expr, right: Expr) void {
+        const frame = self.currentFrame() orelse return;
+        if (frame.phase != .source or frame.equality_count == frame.equalities.len) return;
+        const one = if (left.relation != no_relation) left else right;
+        const other = if (left.relation != no_relation) right else left;
+        if (one.relation == no_relation) return;
+        if (other.relation == no_relation and other.literal == .none and other.ty.class != .param) return;
+        frame.equalities[frame.equality_count] = .{ .relation = one.relation, .column = one.column, .other = other.relation, .other_column = other.column };
+        frame.equality_count += 1;
+    }
+
+    fn groupedBy(frame: *const Frame, relation: u16, column: u16) bool {
+        for (frame.keys[0..frame.key_count]) |*key| if (key.relation == relation and key.column == column) return true;
+        return false;
+    }
+
+    /// Whether the GROUP BY keys decide `wanted`'s row: its primary key is
+    /// among them, or equated with columns they decide.
+    fn dependent(self: *Self, frame: *const Frame, wanted: u16) bool {
+        var known: [relation_capacity]bool = @splat(false);
+        const first = frame.relations;
+        const count = self.relation_count - first;
+        var changed = true;
+        while (changed and !known[wanted]) {
+            changed = false;
+            for (self.relations[first..][0..count], first..) |*relation, position| {
+                if (known[position] or relation.table == Relation.derived) continue;
+                const at: u16 = @intCast(position);
+                var keys: usize = 0;
+                var decided: usize = 0;
+                for (0..self.relationColumns(relation)) |index| {
+                    var column: model.Column = .{};
+                    self.relationColumn(relation, index, &column);
+                    if (!column.primary) continue;
+                    keys += 1;
+                    var found = groupedBy(frame, at, @intCast(index));
+                    for (frame.equalities[0..frame.equality_count]) |*pair| {
+                        if (pair.relation == at and pair.column == index) {
+                            found = found or pair.other == no_relation or known[pair.other] or groupedBy(frame, pair.other, pair.other_column);
+                        } else if (pair.other == at and pair.other_column == index) {
+                            found = found or known[pair.relation] or groupedBy(frame, pair.relation, pair.column);
+                        }
+                    }
+                    decided += @intFromBool(found);
+                }
+                if (keys == 0 or decided != keys) continue;
+                known[position] = true;
+                changed = true;
+            }
+        }
+        return known[wanted];
+    }
+
     /// `left operator right`, both already emitted in that order.
     pub fn compare(self: *Self, left: Expr, right: Expr, operator: []const u8) Error!Expr {
         const target = try self.pairTarget(left, right);
+        if (operator[1] == '=') self.noteEquality(left, right);
         _ = try self.operand(right, self.len, target, left);
         const middle = try self.operand(left, right.start, target, right);
         try self.insertAt(middle, operator);
@@ -1260,7 +1338,7 @@ pub const Translator = struct {
         return .{ .start = left.start, .ty = .{ .class = .integer, .wide = true } };
     }
 
-    fn bitOr(self: *Self) Error!Expr {
+    pub fn bitOr(self: *Self) Error!Expr {
         var left = try self.bitAnd();
         while (self.takeSymbol(.pipe)) left = try self.integers(left, try self.bitAnd(), " | ");
         return left;
@@ -1572,7 +1650,7 @@ pub const Translator = struct {
         if (self.isWord("TRUE") or self.isWord("FALSE")) {
             try self.put(if (self.isWord("TRUE")) "1" else "0");
             self.at += 1;
-            return .{ .start = start, .ty = .{ .class = .integer } };
+            return .{ .start = start, .ty = .{ .class = .integer }, .literal = .boolean, .token = @intCast(index) };
         }
         if (self.isWord("CASE")) return self.caseExpression();
         if (self.isWord("INTERVAL")) {
@@ -1815,7 +1893,7 @@ pub const Translator = struct {
         if (unit_token.kind != .word or !functions.intervalUnit(unit)) return self.syntax();
         self.at += 1;
         const has_time = std.ascii.findIgnoreCase(unit, "HOUR") != null or std.ascii.findIgnoreCase(unit, "MINUTE") != null or std.ascii.findIgnoreCase(unit, "SECOND") != null;
-        if (amount.literal != .none) {
+        if (amount.literal == .string or amount.literal == .number) {
             // A literal amount is an interval constant.
             var buffer: [160]u8 = undefined;
             var writer: dates.Writer = .{ .buffer = &buffer };
@@ -1963,8 +2041,7 @@ pub const Translator = struct {
         }
         const frame = &self.frames[self.frame];
         if (frame.grouped and frame.aggregate == 0 and (phase == .items or phase == .having or phase == .order)) {
-            var is_key = false;
-            for (frame.keys[0..frame.key_count]) |*key| is_key = is_key or (key.relation == column.relation and key.column == column.column);
+            const is_key = groupedBy(frame, column.relation, column.column);
             const folded = is_key and column.ty.class == .string and column.ty.collation == .insensitive;
             if (folded and self.raw_keys) return out;
             if (folded and frame.rollup) {
@@ -1978,7 +2055,7 @@ pub const Translator = struct {
                 try self.put(self.temp[0..text_len]);
                 try self.put(") END)");
                 out.relation = no_relation;
-            } else if (folded or (!is_key and !self.session.mode.only_full_group_by)) {
+            } else if (folded or (!is_key and !frame.rollup and (!self.session.mode.only_full_group_by or self.dependent(frame, column.relation)))) {
                 _ = try self.wrap(start, self.len, "any_value(", ")");
                 out.relation = no_relation;
             }
@@ -2481,13 +2558,16 @@ pub const Translator = struct {
             var count: usize = 0;
             while (true) : (count += 1) {
                 if (count != 0) try self.put(", ");
-                const key = try self.groupKey(frame);
-                if (key.relation != no_relation) {
-                    if (frame.key_count == frame.keys.len) return self.fail(error.ProgramLimitExceeded, "too many GROUP BY columns (maximum 32)", .{});
-                    frame.keys[frame.key_count] = .{ .relation = key.relation, .column = key.column };
-                    frame.key_count += 1;
-                }
-                try self.convert(key, if (key.ty.class == .string and key.ty.collation != .binary and key.literal == .none and key.ty.collation == .insensitive) .folded else .raw);
+                if (frame.key_count == frame.keys.len) return self.fail(error.ProgramLimitExceeded, "too many GROUP BY keys (maximum 32)", .{});
+                const place = &frame.keys[frame.key_count];
+                place.* = .{ .first = @intCast(self.at) };
+                const key = try self.groupKey(frame, place);
+                if (place.last == 0) place.last = @intCast(self.at);
+                place.relation = key.relation;
+                place.column = key.column;
+                place.folded = key.ty.class == .string and key.ty.collation == .insensitive;
+                frame.key_count += 1;
+                try self.convert(key, if (place.folded) .folded else .raw);
                 // MySQL 5's GROUP BY ... ASC|DESC is gone from MySQL 8.
                 if (!self.takeSymbol(.comma)) break;
             }
@@ -2559,14 +2639,28 @@ pub const Translator = struct {
     }
 
     /// A GROUP BY key: a position, an alias or an expression.
-    fn groupKey(self: *Self, frame: *Frame) Error!Expr {
+    fn groupKey(self: *Self, frame: *Frame, place: *GroupKey) Error!Expr {
         if (self.token().kind == .number and (self.symbolAt(self.at + 1, .comma) or self.tokens[self.at + 1].kind == .word or self.tokens[self.at + 1].kind == .end or self.symbolAt(self.at + 1, .rparen) or self.symbolAt(self.at + 1, .semicolon))) {
             const position = std.fmt.parseInt(usize, self.text(self.at), 10) catch return self.syntax();
             if (position == 0 or position > frame.item_count) return self.fail(error.ColumnNotFound, "Unknown column '{d}' in 'group statement'", .{position});
             self.at += 1;
             const item = &self.items[frame.items + position - 1];
             if (item.star) return self.unsupported("GROUP BY position of *");
+            place.first = item.first;
+            place.last = item.last;
             return self.substitute(item);
+        }
+        // An alias of an expression groups by that item's tokens.
+        if (self.isName(self.at) and (self.orderEnds(self.at + 1) or self.wordAt(self.at + 1, "HAVING") or self.wordAt(self.at + 1, "ORDER") or self.wordAt(self.at + 1, "WITH"))) {
+            var name: Name = .{};
+            try self.nameAt(self.at, &name);
+            const found = self.resolve(null, name.slice());
+            if (found == null or found.?.frame != self.frame) if (try self.aliasItem(name.slice())) |item| {
+                self.at += 1;
+                place.first = item.first;
+                place.last = item.last;
+                return self.substitute(item);
+            };
         }
         return self.expression();
     }
@@ -2635,7 +2729,19 @@ pub const Translator = struct {
     }
 
     fn selectItem(self: *Self, item: *Item, unify_columns: bool) Error!void {
-        const value = try self.expression();
+        // An expression grouped by its folded text shows one of its values.
+        const frame = &self.frames[self.frame];
+        var folded = false;
+        if (frame.grouped) for (frame.keys[0..frame.key_count]) |*key| {
+            folded = folded or (key.folded and key.relation == no_relation and self.sameTokens(key.first, key.last, item.first, item.last));
+        };
+        frame.aggregate += @intFromBool(folded);
+        var value = try self.expression();
+        frame.aggregate -= @intFromBool(folded);
+        if (folded) {
+            _ = try self.wrap(value.start, self.len, "any_value(", ")");
+            value.relation = no_relation;
+        }
         if (self.token().kind != .end) return self.syntax();
         try self.outputValue(value);
         item.ty = value.ty;
@@ -2866,7 +2972,7 @@ pub const Translator = struct {
         return self.fail(error.InvalidColumnReference, "Expression of ORDER BY clause is not in SELECT list; this is incompatible with DISTINCT", .{});
     }
 
-    fn sameTokens(self: *const Self, a_first: usize, a_last: usize, b_first: usize, b_last: usize) bool {
+    pub fn sameTokens(self: *const Self, a_first: usize, a_last: usize, b_first: usize, b_last: usize) bool {
         if (a_last - a_first != b_last - b_first) return false;
         for (0..a_last - a_first) |offset| {
             var a = self.text(a_first + offset);

@@ -54,9 +54,9 @@ pub fn dayNumber(year_in: i64, month: i64, day: i64) i64 {
 }
 
 pub fn fromDayNumber(days_in: i64) DateTime {
-    const days = days_in + 719468;
-    const era = @divFloor(days, 146097);
-    const doe = days - era * 146097;
+    const shifted = days_in + 719468;
+    const era = @divFloor(shifted, 146097);
+    const doe = shifted - era * 146097;
     const yoe = @divTrunc(doe - @divTrunc(doe, 1460) + @divTrunc(doe, 36524) - @divTrunc(doe, 146096), 365);
     const doy = doe - (365 * yoe + @divTrunc(yoe, 4) - @divTrunc(yoe, 100));
     const mp = @divTrunc(5 * doy + 2, 153);

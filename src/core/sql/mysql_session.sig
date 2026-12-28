@@ -121,6 +121,34 @@ pub const Session = struct {
         return self.database[0..self.database_len];
     }
 
+    /// What SET gave a variable in this session, else its default.
+    pub fn variable(self: *const Session, index: u16) []const u8 {
+        for (&self.overrides) |*entry| if (entry.used and entry.index == index) return entry.text[0..entry.len];
+        return variables[index].value;
+    }
+
+    pub fn integerVariable(self: *const Session, name: []const u8) i64 {
+        const index = variableIndex(name) orelse return 0;
+        return std.fmt.parseInt(i64, self.variable(index), 10) catch 0;
+    }
+
+    /// False when too many variables were changed.
+    pub fn setVariable(self: *Session, index: u16, value: []const u8) bool {
+        if (value.len > 96) return false;
+        var slot: ?*Override = null;
+        for (&self.overrides) |*entry| {
+            if (entry.used and entry.index == index) {
+                slot = entry;
+                break;
+            }
+            if (!entry.used and slot == null) slot = entry;
+        }
+        const entry = slot orelse return false;
+        entry.* = .{ .index = index, .used = true, .len = @intCast(value.len) };
+        @memcpy(entry.text[0..value.len], value);
+        return true;
+    }
+
     pub fn setDatabase(self: *Session, name: []const u8) bool {
         if (name.len > self.database.len) return false;
         @memcpy(self.database[0..name.len], name);

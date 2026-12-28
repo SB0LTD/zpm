@@ -148,6 +148,7 @@ const Id = enum(u16) {
     get_decimal,
     get_text,
     column_type,
+    distinct,
     raise,
 };
 
@@ -216,6 +217,7 @@ const table = [_]Entry{
     .{ .name = "mysql_get_decimal", .id = .get_decimal, .result = .numeric, .min = 1, .max = 1 },
     .{ .name = "mysql_get_text", .id = .get_text, .result = .text, .min = 1, .max = 1 },
     .{ .name = "mysql_column_type", .id = .column_type, .result = .text, .min = 3, .max = 3 },
+    .{ .name = "mysql_distinct", .id = .distinct, .result = .text, .min = 2, .max = 2 },
     .{ .name = "mysql_raise", .id = .raise, .result = .text, .min = 1, .max = 1 },
 };
 
@@ -856,6 +858,20 @@ fn call(ptr: *anyopaque, raw_id: u16, args: []const HostValue, out: *HostResult)
         .column_type => {
             var third_buffer: [64]u8 = undefined;
             columnType(first, second, textOf(args[2], &third_buffer), &writer);
+            try finish(&writer, out);
+        },
+        .distinct => {
+            // (sorted strings separated by a 0x01 byte, separator)
+            var parts = std.mem.splitScalar(u8, first, 1);
+            var last: ?[]const u8 = null;
+            while (parts.next()) |part| {
+                if (last) |previous| {
+                    if (std.ascii.eqlIgnoreCase(previous, part)) continue;
+                    writer.text(second);
+                }
+                writer.text(part);
+                last = part;
+            }
             try finish(&writer, out);
         },
         .raise => {
