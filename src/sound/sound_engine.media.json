@@ -696,6 +696,222 @@
    ]
   },
   {
+   "id": "zonos3-mini",
+   "name": "ZONOS3-Mini, with feelings",
+   "license": "Apache-2.0",
+   "note": "Speaks 43 languages, Hebrew among them, with a copied or a ready voice, and with feelings: by sliders, as another recording sounds, or as a text tells. It works on the processor and needs no graphics card.",
+   "tip": "Ten clear seconds of a voice, spoken without much feeling, work best to copy. Write numbers as words. Strong feelings move a voice away from its own sound a little, and slip more often.",
+   "tip_link": "https://github.com/Zyphra/ZONOS3-Mini",
+   "path": "C:\\Just-Things\\Projects\\Models\\zonos3-mini",
+   "memory_mb": 0,
+   "tasks": [
+    "speech"
+   ],
+   "max_text": 4000,
+   "min_speed": 0.5,
+   "max_speed": 2,
+   "clone": true,
+   "max_input_s": 30,
+   "max_cast": 4,
+   "feelings": true,
+   "voices": [
+    {
+     "id": "Savannah",
+     "name": "Savannah",
+     "language": "en",
+     "about": "a woman, American"
+    },
+    {
+     "id": "Wyatt",
+     "name": "Wyatt",
+     "language": "en",
+     "about": "a man, American"
+    },
+    {
+     "id": "Imogen",
+     "name": "Imogen",
+     "language": "en",
+     "about": "a woman, British"
+    },
+    {
+     "id": "Rupert",
+     "name": "Rupert",
+     "language": "en",
+     "about": "a man, British"
+    },
+    {
+     "id": "Cillian",
+     "name": "Cillian",
+     "language": "en",
+     "about": "a man, Irish"
+    },
+    {
+     "id": "Jett",
+     "name": "Jett",
+     "language": "en",
+     "about": "a man, energetic"
+    },
+    {
+     "id": "Thaddeus",
+     "name": "Thaddeus",
+     "language": "en",
+     "about": "a man, an announcer"
+    },
+    {
+     "id": "Willow",
+     "name": "Willow",
+     "language": "en",
+     "about": "a woman, whispering"
+    },
+    {
+     "id": "Morgana",
+     "name": "Morgana",
+     "language": "en",
+     "about": "a woman, a witch"
+    },
+    {
+     "id": "Sakura",
+     "name": "Sakura",
+     "language": "en",
+     "about": "a woman, as in anime"
+    },
+    {
+     "id": "Gaspard",
+     "name": "Gaspard",
+     "language": "fr",
+     "about": "a man"
+    },
+    {
+     "id": "Liesel",
+     "name": "Liesel",
+     "language": "de",
+     "about": "a woman"
+    },
+    {
+     "id": "Wolfgang",
+     "name": "Wolfgang",
+     "language": "de",
+     "about": "a man"
+    },
+    {
+     "id": "Ananya",
+     "name": "Ananya",
+     "language": "hi",
+     "about": "a woman"
+    },
+    {
+     "id": "Arjun",
+     "name": "Arjun",
+     "language": "hi",
+     "about": "a man"
+    },
+    {
+     "id": "Ginevra",
+     "name": "Ginevra",
+     "language": "it",
+     "about": "a woman"
+    },
+    {
+     "id": "Lorenzo",
+     "name": "Lorenzo",
+     "language": "it",
+     "about": "a man"
+    },
+    {
+     "id": "Seoyeon",
+     "name": "Seoyeon",
+     "language": "ko",
+     "about": "a woman"
+    },
+    {
+     "id": "Minjun",
+     "name": "Minjun",
+     "language": "ko",
+     "about": "a man"
+    },
+    {
+     "id": "Meilin",
+     "name": "Meilin",
+     "language": "zh",
+     "about": "a woman, energetic"
+    },
+    {
+     "id": "Haoran",
+     "name": "Haoran",
+     "language": "zh",
+     "about": "a man, energetic"
+    },
+    {
+     "id": "Leonor",
+     "name": "Leonor",
+     "language": "pt",
+     "about": "a woman"
+    },
+    {
+     "id": "Thiago",
+     "name": "Thiago",
+     "language": "pt",
+     "about": "a man"
+    },
+    {
+     "id": "Ximena",
+     "name": "Ximena",
+     "language": "es",
+     "about": "a woman"
+    },
+    {
+     "id": "Rodrigo",
+     "name": "Rodrigo",
+     "language": "es",
+     "about": "a man"
+    },
+    {
+     "id": "Sravya",
+     "name": "Sravya",
+     "language": "te",
+     "about": "a woman"
+    },
+    {
+     "id": "Chaitanya",
+     "name": "Chaitanya",
+     "language": "te",
+     "about": "a man"
+    }
+   ],
+   "options": [
+    {
+     "id": "temperature",
+     "name": "Variation",
+     "help": "Low is even, high is livelier and slips more often.",
+     "kind": "number",
+     "min": 0.1,
+     "max": 1.5,
+     "step": 0.05,
+     "usual": 0.75
+    },
+    {
+     "id": "pitch",
+     "name": "Pitch in half tones",
+     "help": "Moves the finished sound: 12 is an octave higher. Far moves sound made.",
+     "kind": "number",
+     "min": -12,
+     "max": 12,
+     "step": 0.5,
+     "usual": 0
+    },
+    {
+     "id": "longest",
+     "name": "Longest recording in seconds",
+     "help": "0: as long as the text needs. The end is cut off otherwise, and the result says so.",
+     "kind": "number",
+     "min": 0,
+     "max": 600,
+     "step": 5,
+     "usual": 0
+    }
+   ]
+  },
+  {
    "id": "dasheng-audiogen",
    "name": "Dasheng AudioGen",
    "license": "Apache-2.0",

@@ -245,6 +245,11 @@ pub fn likenessCount(samples: usize) usize {
 }
 /// x at 16 kHz to rows of 80, less each pitch's mean over all of them.
 pub fn likenessRows(pool: *Pool, x: []const f32, out: []f32) void {
+    return kaldiRows(pool, x, .povey, out);
+}
+/// Kaldi's two ways to take a piece out of a sound.
+pub const Window = enum { povey, hamming };
+pub fn kaldiRows(pool: *Pool, x: []const f32, window: Window, out: []f32) void {
     const F = Fourier(kaldi_size);
     F.init();
     makeKaldi();
@@ -252,6 +257,7 @@ pub fn likenessRows(pool: *Pool, x: []const f32, out: []f32) void {
     std.debug.assert(rows == likenessCount(x.len));
     const Job = struct {
         x: []const f32,
+        window: Window,
         out: []f32,
         pub fn run(j: *const @This(), row: usize) void {
             var y: [kaldi_size]f32 = @splat(0);
@@ -266,8 +272,11 @@ pub fn likenessRows(pool: *Pool, x: []const f32, out: []f32) void {
             while (i > 0) : (i -= 1) now[i] -= 0.97 * now[i - 1];
             now[0] -= 0.97 * now[0];
             for (now, 0..) |*v, k| {
-                const hann = 0.5 - 0.5 * @cos(tau * @as(f64, @floatFromInt(k)) / (kaldi_window - 1));
-                v.* *= @floatCast(std.math.pow(f64, hann, 0.85));
+                const wave = @cos(tau * @as(f64, @floatFromInt(k)) / (kaldi_window - 1));
+                v.* *= @floatCast(switch (j.window) {
+                    .povey => std.math.pow(f64, 0.5 - 0.5 * wave, 0.85),
+                    .hamming => 0.54 - 0.46 * wave,
+                });
             }
             var p: [kaldi_bins]f32 = undefined;
             F.power(&y, &p);
@@ -278,7 +287,7 @@ pub fn likenessRows(pool: *Pool, x: []const f32, out: []f32) void {
             }
         }
     };
-    pool.each(rows, &Job{ .x = x, .out = out });
+    pool.each(rows, &Job{ .x = x, .window = window, .out = out });
     for (0..pitches) |m| {
         var sum: f64 = 0;
         for (0..rows) |r| sum += out[r * pitches + m];

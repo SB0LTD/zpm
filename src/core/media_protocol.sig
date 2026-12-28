@@ -32,6 +32,56 @@ pub const Range = struct { from: u64 = 0, to: u64 = 0 };
 /// One of several speakers of a text: a voice of the manifest, or a
 /// recording to copy. Nothing: any voice.
 pub const Speaker = struct { voice: []const u8 = "", voice_file: []const u8 = "", voice_text: []const u8 = "" };
+/// With which feeling a text is spoken, in the words of a sound engine whose
+/// model says `feelings`.
+pub const Feeling = struct {
+    way: Way = .mixer,
+    // `mixer`: how much of each, 0 to 1. More than 1 of all is shared out.
+    happy: f64 = 0,
+    angry: f64 = 0,
+    sad: f64 = 0,
+    afraid: f64 = 0,
+    disgusted: f64 = 0,
+    melancholic: f64 = 0,
+    surprised: f64 = 0,
+    calm: f64 = 0,
+    /// How strongly, 0 to 1.
+    strength: f64 = usual_strength,
+    /// `text`: words that say it or are said so; "": the text that is spoken.
+    text: []const u8 = "",
+    /// `recording`: a WAV file of somebody who speaks so.
+    file: []const u8 = "",
+
+    pub const Way = enum { mixer, text, recording };
+    pub const usual_strength = 0.7;
+    pub const step = 0.05;
+    pub const names = [_][]const u8{ "happy", "angry", "sad", "afraid", "disgusted", "melancholic", "surprised", "calm" };
+    pub const Mix = [names.len]f64;
+
+    /// In the order of `names`.
+    pub fn mix(f: *const Feeling) Mix {
+        var out: Mix = undefined;
+        inline for (names, &out) |name, *x| x.* = @field(f, name);
+        return out;
+    }
+    pub fn set(f: *Feeling, m: *const Mix) void {
+        inline for (names, m) |name, x| @field(f, name) = x;
+    }
+    /// It changes nothing.
+    pub fn none(f: *const Feeling) bool {
+        if (f.strength == 0) return true;
+        if (f.way != .mixer) return false;
+        for (f.mix()) |x| if (x != 0) return false;
+        return true;
+    }
+    /// Null: it can be used.
+    pub fn problem(f: *const Feeling) ?[]const u8 {
+        for (f.mix()) |x| if (!(x >= 0 and x <= 1)) return "How much of a feeling there is lies between 0 and 1.";
+        if (!(f.strength >= 0 and f.strength <= 1)) return "The strength of a feeling lies between 0 and 1.";
+        if (f.way == .recording and f.file.len == 0) return "There is no recording to take the feeling from.";
+        return null;
+    }
+};
 
 /// `error` codes an engine may use; anything else is taken as `internal`.
 pub const Code = enum {
@@ -125,6 +175,8 @@ pub const Run = struct {
     ranges: List(Range, 8) = .{},
     /// For a text whose lines begin with "Speaker 1:", "Speaker 2:" ...
     cast: List(Speaker, 4) = .{},
+    /// `speech`: with which feeling. Null: as the voice speaks.
+    feeling: ?Feeling = null,
     /// Only read the model into memory; there is nothing to make. Sent to
     /// engines whose manifest says `loads`.
     load_only: bool = false,
@@ -352,6 +404,8 @@ pub const Model = struct {
     /// A recording can be the voice; `voice_text`: its words are needed.
     clone: bool = false,
     voice_text: bool = false,
+    /// It speaks with `Run.feeling`.
+    feelings: bool = false,
     timestamps: bool = false,
     speakers: bool = false,
     /// Characters of `Run.hint`; 0: it takes none.
@@ -463,6 +517,31 @@ test "media_protocol: sound fields, and lines from before there were any" {
     try t.expect(S.m.problem() == null and m.music_ways.n == 0 and m.lyrics == .never and m.instrumental == .never and m.max_ranges == 0 and m.max_cast == 0 and !m.present_words and m.max_hint == 0);
     try t.expect(try readRequest(try writeRequest(&S.line, .{ .run = &.{ .id = 4, .task = .transcribe, .hint = "Ann, \"Bo\"" } }), &S.got, &room) == .run);
     try t.expectEqualStrings("Ann, \"Bo\"", S.got.hint);
+}
+
+test "media_protocol: feelings" {
+    const S = struct {
+        var line: [8192]u8 = undefined;
+        var room_buf: [8192]u8 = undefined;
+        var got: Run = undefined;
+    };
+    var room: Room = .{ .buf = &S.room_buf };
+    const run: Run = .{ .id = 1, .task = .speech, .feeling = .{ .sad = 0.35, .calm = 1, .strength = 0.5 } };
+    try t.expect(try readRequest(try writeRequest(&S.line, .{ .run = &run }), &S.got, &room) == .run);
+    try t.expectEqual(Feeling.Mix{ 0, 0, 0.35, 0, 0, 0, 0, 1 }, S.got.feeling.?.mix());
+    try t.expect(S.got.feeling.?.strength == 0.5 and S.got.feeling.?.way == .mixer and !S.got.feeling.?.none());
+    // All as usual still says that there is one.
+    try t.expect(try readRequest(try writeRequest(&S.line, .{ .run = &.{ .id = 2, .feeling = .{} } }), &S.got, &room) == .run);
+    try t.expect(S.got.feeling.?.none() and S.got.feeling.?.strength == Feeling.usual_strength);
+    try t.expect(try readRequest(try writeRequest(&S.line, .{ .run = &.{ .id = 3, .feeling = .{ .way = .recording, .file = "C:\\f.wav" } } }), &S.got, &room) == .run);
+    try t.expect(!S.got.feeling.?.none() and S.got.feeling.?.problem() == null);
+    try t.expectEqualStrings("C:\\f.wav", S.got.feeling.?.file);
+    const old = try writeRequest(&S.line, .{ .run = &.{ .id = 4, .task = .speech } });
+    try t.expect(std.mem.indexOf(u8, old, "feeling") == null);
+    try t.expect((Feeling{ .way = .recording }).problem() != null and (Feeling{ .angry = 1.2 }).problem() != null and (Feeling{ .strength = -1 }).problem() != null);
+    var f: Feeling = .{};
+    f.set(&.{ 0.1, 0.2, 0, 0, 0, 0, 0, 0.8 });
+    try t.expect(f.happy == 0.1 and f.angry == 0.2 and f.calm == 0.8);
 }
 
 test "media_protocol: events, known and unknown" {

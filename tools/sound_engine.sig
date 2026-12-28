@@ -4,7 +4,8 @@
 //! (sound_engine_voices.sig) and taken apart (sound_engine_stems.sig), sounds
 //! and scenes from a description (sound_engine_scenes.sig), songs sung by
 //! another voice (sound_engine_singer.sig), recordings in a voice that was
-//! trained with RVC (sound_engine_rvc.sig), on an NVIDIA card, as a child
+//! trained with RVC (sound_engine_rvc.sig), on an NVIDIA card, and speech
+//! with feelings (sound_engine_feelings.sig), on the processor, as a child
 //! process: the protocol of src/core/media_protocol.sig on standard
 //! input and output, logs on standard error.
 //!
@@ -33,6 +34,7 @@ const teller = @import("sound_engine_teller.sig");
 const scenes = @import("sound_engine_scenes.sig");
 const singer = @import("sound_engine_singer.sig");
 const rvc = @import("sound_engine_rvc.sig");
+const feelings = @import("sound_engine_feelings.sig");
 const Pool = @import("task_pool").Pool;
 
 pub const gen = sound.gen;
@@ -177,6 +179,8 @@ pub const Loaded = struct {
     singer: bool = false,
     /// The trained voices of sound_engine_rvc.sig.
     rvc: bool = false,
+    /// The speech of sound_engine_feelings.sig.
+    feelings: bool = false,
 
     pub fn drop(self: *Loaded) void {
         self.which = null;
@@ -194,6 +198,8 @@ pub const Loaded = struct {
         self.singer = false;
         if (self.rvc) rvc.close();
         self.rvc = false;
+        if (self.feelings) feelings.close();
+        self.feelings = false;
         if (self.card) Static.card.close();
         self.card = false;
         if (self.memory) |m| System.give(m);
@@ -583,6 +589,8 @@ fn work(job: *Job) !void {
     const m = &Static.manifest.models.items[which];
     if (!m.can(r.task) or r.workflow != .create) return job.refuse(.unsupported_option, "This model can not do this.");
     try readOptions(job, m);
+    if (feelings.isOne(m)) return feelings.work(job, which);
+    if (r.feeling) |*f| if (!f.none()) return job.refuse(.unsupported_option, "This model does not speak with chosen feelings.");
     if (scenes.isOne(m)) return scenes.work(job, which);
     if (singer.isOne(m)) return singer.work(job, which);
     if (rvc.isOne(m)) return rvc.work(job, which);
@@ -981,12 +989,16 @@ extern "kernel32" fn GetModuleFileNameW(?*anyopaque, [*]u16, u32) callconv(.wina
 
 /// The program's own path with another end.
 fn besideProgram(out: []u8) ![]const u8 {
+    return beside(out, ".media.json");
+}
+/// The program's own path with another ending.
+pub fn beside(out: []u8, ending: []const u8) ![]const u8 {
     var wide: [1024]u16 = undefined;
     const n = GetModuleFileNameW(null, &wide, wide.len);
     if (n == 0 or n == wide.len) return error.NoPath;
     var name: [3 * 1024]u8 = undefined;
     const path = name[0..std.unicode.wtf16LeToWtf8(&name, wide[0..n])];
-    return std.fmt.bufPrint(out, "{s}.media.json", .{if (std.ascii.endsWithIgnoreCase(path, ".exe")) path[0 .. path.len - 4] else path});
+    return std.fmt.bufPrint(out, "{s}{s}", .{ if (std.ascii.endsWithIgnoreCase(path, ".exe")) path[0 .. path.len - 4] else path, ending });
 }
 
 fn usage() u8 {
