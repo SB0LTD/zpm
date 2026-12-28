@@ -752,7 +752,7 @@ fn changed(job: *Job, m: *const media.Model) !void {
         error.OutOfMemory => job.refuse(.out_of_memory, "There is not enough free memory on the graphics card for these LoRA files."),
         error.Damaged => about(job, .input_invalid, loras[bad].path, "is damaged"),
         error.NotForThis => about(job, .input_invalid, loras[bad].path, "holds nothing for this model: it is no LoRA, or one for another model"),
-        error.OtherKind => about(job, .input_invalid, loras[bad].path, "is of a kind this engine can not use (LoKr, LoHa, DoRA or a very large one)"),
+        error.OtherKind => about(job, .input_invalid, loras[bad].path, "is of a kind this engine can not use (one with a core for convolutions, turned matrices or plain differences, or a very large one)"),
         else => err,
     };
     while (try line.load()) {}

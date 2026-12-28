@@ -417,7 +417,7 @@ pub const Pipeline = struct {
         // At the end, where matrices give way first.
         self.d.size = std.mem.alignBackward(u64, self.whole - bytes, 256);
         self.settle();
-        try set.place(&self.d, self.d.base + self.d.size, bad);
+        try set.place(&self.d, self.d.base + self.d.size, &self.model.blocks, bad);
         self.model.changed();
     }
     fn unchange(self: *Pipeline) void {

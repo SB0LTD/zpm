@@ -13,6 +13,8 @@ pub const Error = error{ OtherKind, Damaged };
 pub const Facts = struct {
     /// The parts' numbers are times this over the rank; null: as they are.
     alpha: ?f32 = null,
+    /// Their rank, if it is said.
+    rank: ?f32 = null,
     /// Over the rank's root instead.
     root: bool = false,
     /// Alphas of single matrices, a JSON object.
@@ -72,7 +74,10 @@ pub const Facts = struct {
                 f.alpha = x;
             }
             if (std.mem.eql(u8, name, "use_rslora")) f.root = value.kind == .true_;
-            if (std.mem.eql(u8, name, "use_dora") and value.kind == .true_) return error.OtherKind;
+            if (std.mem.eql(u8, name, "r") and value.kind == .number) {
+                const x = std.fmt.parseFloat(f32, raw) catch return error.Damaged;
+                if (x > 0) f.rank = x;
+            }
             if (std.mem.eql(u8, name, "alpha_pattern") and value.kind == .begin_object) {
                 if (raw.len > single_room.len) return error.OtherKind;
                 @memcpy(single_room[0..raw.len], raw);
@@ -124,6 +129,8 @@ test "strengths and words of a LoRA's settings" {
     const own = try Facts.read("{\"__metadata__\":{\"format\":\"pt\"}}", "{\"kind\":\"picture-lora\",\"trigger\":\"zorb\",\"alpha\":8,\"rank\":16}");
     try t.expectEqual(@as(?f32, null), try own.of("x"));
     try t.expectEqualStrings("zorb", own.trigger());
-    try t.expectError(error.OtherKind, Facts.read("{}", "{\"use_dora\":true}"));
+    try t.expectEqual(@as(?f32, 4), peft.rank);
+    // The lengths are in the file itself.
+    try t.expectEqual(@as(?f32, null), (try Facts.read("{}", "{\"use_dora\":true}")).alpha);
     try t.expectError(error.OtherKind, (try Facts.read("{}", "{\"lora_alpha\":1,\"alpha_pattern\":{\"layers\\\\..*\":2}}")).of("x"));
 }

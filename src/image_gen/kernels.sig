@@ -183,6 +183,11 @@ inline fn f32From(x: i32) f32 {
     return @floatFromInt(x);
 }
 
+/// What takes numbers with this sum of squares to `length`, or `by` of the way.
+pub inline fn lengthened(sum: f32, length: f32, by: f32) f32 {
+    return if (sum == 0) 1 else by * (length / @sqrt(sum) - 1) + 1;
+}
+
 /// The kernels. An item is a value unless said otherwise.
 pub const list = struct {
     /// Weights to numbers. p: from, to, scales or 0, a second and a third row
@@ -249,6 +254,51 @@ pub const list = struct {
     /// x += y. p: x, y.
     pub fn add(i: u32, a: Args) void {
         at(f32, a.p[0])[i] += at(f32, a.p[1])[i];
+    }
+
+    /// x += y * z. p: x, y, z.
+    pub fn add_times(i: u32, a: Args) void {
+        at(f32, a.p[0])[i] += at(f32, a.p[1])[i] * at(f32, a.p[2])[i];
+    }
+
+    /// x += f0 * (the Kronecker product of v and w), from row n4 of it on.
+    /// p: x, v (f32), w. n: width of x, rows of w, columns of w, columns of v,
+    /// first row, kind of w.
+    pub fn add_kron(i: u32, a: Args) void {
+        const row = i / a.n[0] + a.n[4];
+        const column = i % a.n[0];
+        const v = at(f32, a.p[1])[row / a.n[1] * a.n[3] + column / a.n[2]];
+        at(f32, a.p[0])[i] += a.f[0] * v * load(a.n[5], a.p[2], row % a.n[1] * a.n[2] + column % a.n[2]);
+    }
+
+    /// Per row: its length moved to lengths[row], by f0 of the way.
+    /// p: x, lengths. n: width, row of the first item.
+    pub fn lengthen_rows(i: u32, a: Args) void {
+        const x = at(f32, a.p[0] + 4 * @as(u64, i) * a.n[0]);
+        var sum: f32 = 0;
+        for (0..a.n[0]) |k| sum += x[k] * x[k];
+        const by = lengthened(sum, at(f32, a.p[1])[i + a.n[1]], a.f[0]);
+        for (0..a.n[0]) |k| x[k] *= by;
+    }
+
+    /// Per group of columns: the sum of its squares over some rows, added to
+    /// out. p: x, out. n: width, rows, columns in a group, 1: out begins here.
+    pub fn column_squares(i: u32, a: Args) void {
+        const x = at(f32, a.p[0]);
+        var sum: f32 = 0;
+        for (0..a.n[1]) |r| for (0..a.n[2]) |c| {
+            const v = x[@as(u32, @intCast(r)) * a.n[0] + i * a.n[2] + @as(u32, @intCast(c))];
+            sum += v * v;
+        };
+        const out = at(f32, a.p[1]);
+        out[i] = if (a.n[3] != 0) sum else out[i] + sum;
+    }
+
+    /// The lengths of groups of columns moved to `lengths`, by f0 of the way.
+    /// p: x, the sums of column_squares, lengths. n: width, columns in a group.
+    pub fn lengthen_columns(i: u32, a: Args) void {
+        const c = i % a.n[0] / a.n[1];
+        at(f32, a.p[0])[i] *= lengthened(at(f32, a.p[1])[c], at(f32, a.p[2])[c], a.f[0]);
     }
 
     /// Adds a row to every row. p: x, bias. n: width.
@@ -640,6 +690,11 @@ pub const Kernel = enum {
     add_mean,
     join,
     gelu_exact,
+    add_times,
+    add_kron,
+    lengthen_rows,
+    column_squares,
+    lengthen_columns,
 };
 
 fn Entry(comptime k: Kernel) type {

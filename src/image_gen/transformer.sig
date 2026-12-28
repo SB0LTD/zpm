@@ -346,9 +346,15 @@ pub const Transformer = struct {
             pub fn run(j: *const @This(), i: usize) void {
                 const w = j.blocks[i].turn orelse return;
                 const all: *[4 * width]f32 = @ptrCast(&j.out[i]);
-                j.blocks[i].turn_bias.?.read(0, all);
-                for (all, 0..) |*y, o| y.* += w.dot(o * time_width, j.in);
-                if (j.changes) |c| c.turn(i, j.in, all);
+                const bias = j.blocks[i].turn_bias.?;
+                if (j.changes) |c| c.turn(i, &w, j.in, all) else {
+                    for (all, 0..) |*y, o| y.* = w.dot(o * time_width, j.in);
+                }
+                var some: [width]f32 = undefined;
+                for (0..4) |k| {
+                    bias.read(k * width, &some);
+                    for (all[k * width ..][0..width], some) |*y, x| y.* += x;
+                }
                 const turned = &j.out[i];
                 for (&turned.scale1) |*x| x.* += 1;
                 for (&turned.scale2) |*x| x.* += 1;
@@ -389,7 +395,7 @@ pub const Transformer = struct {
         const attention = n * width * (3 * kind + 12 + kind) + 3 * width * width * kind + n * heads * 4;
         const forward = 3 * hidden * width * kind + @min(n, forward_rows) * nn.forwardBytes(d, width, hidden) + n * 4;
         return n * width * 4 + @sizeOf(Turned) + width * 4 + @max(attention, forward) + (4 << 20) +
-            @as(u64, if (self.changes.part_count != 0) nn.added_room else 0) + @as(u64, if (self.kept < count) sent else 0);
+            @as(u64, if (self.changes.part_count != 0) nn.added_room + self.changes.more else 0) + @as(u64, if (self.kept < count) sent else 0);
     }
 
     /// Turns for every token: the picture's first, then the prompt's.

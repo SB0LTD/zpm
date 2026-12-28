@@ -35,6 +35,7 @@ pub const faces = @import("faces.sig");
 pub const vae = @import("vae.sig");
 pub const lora = @import("lora.sig");
 pub const lora_facts = @import("lora_facts.sig");
+pub const lora_part = @import("lora_part.sig");
 pub const schedule = @import("schedule.sig");
 pub const pipeline = @import("pipeline.sig");
 pub const plain = @import("plain.sig");

@@ -232,18 +232,13 @@ pub fn rowOn(d: *Device, file: *const Gguf, changes: ?*Changes, name: []const u8
     return to;
 }
 
-/// What one of the user's files (lora.sig) adds to a matrix: up . down, in
-/// main memory as the products read it, `line` numbers for each output or
-/// input. The strength is in `up`.
+/// What one of the user's files (lora.sig) makes of a matrix: its numbers in
+/// main memory as the products read them, with their places counted from 0, and
+/// the same as the file has it, for what this processor works out.
 pub const More = struct {
-    kind: device.Type,
-    line: u64,
-    up: []const u8,
-    down: []const u8,
-
-    fn at(x: *const More, from: []const u8, i: u64) f32 {
-        return kernels.value(nn.number(x.kind), @intFromPtr(from.ptr), @intCast(i));
-    }
+    added: nn.Added,
+    bytes: []const u8,
+    use: gen.lora_part.Use,
 };
 pub const max_more = 8;
 
@@ -279,7 +274,7 @@ pub const Dense = struct {
         if (self.down == null and self.more.len == 0) return file;
         const m = &self.matrix;
         var parts: u64 = 0;
-        for (self.more) |x| parts += x.up.len + x.down.len + 512;
+        for (self.more) |x| parts += x.bytes.len + 256 + nn.addedMore(&.{x.added}, m.inputs);
         if (self.down != null) parts += (m.outputs + m.inputs) * (self.rank + 16) * 2 * device.width(d.operand);
         return file + parts + 2 * 1280 * m.inputs * 4 + 4096;
     }
@@ -305,11 +300,9 @@ pub const Dense = struct {
             n = 1;
         }
         for (self.more) |x| {
-            const up = try d.take(x.up.len);
-            try d.put(up, x.up);
-            const down = try d.take(x.down.len);
-            try d.put(down, x.down);
-            added[n] = .{ .block = 0, .matrix = 0, .first = 0, .outputs = m.outputs, .line = x.line, .up = up, .down = down };
+            const at = try d.take(x.bytes.len);
+            try d.put(at, x.bytes);
+            added[n] = x.added.moved(at);
             n += 1;
         }
         changed.added = added[0..n];
@@ -351,25 +344,54 @@ pub const Dense = struct {
     }
 
     /// The same for one row on this processor, with the bias in `out` already.
+    /// One at a time.
     pub fn applyHere(self: *const Dense, pool: anytype, in: []const f32, out: []f32) void {
+        if (self.more.len == 0) return self.without(pool, in, out);
+        const S = struct {
+            var room: [max_row]f32 = undefined;
+        };
+        var uses: [max_more]gen.lora_part.Use = undefined;
+        for (self.more, uses[0..self.more.len]) |*x, *u| u.* = x.use;
+        const sum = S.room[0..out.len];
+        gen.lora_part.apply(Own(@TypeOf(pool)){ .dense = self, .pool = pool }, uses[0..self.more.len], in, sum);
+        for (out, sum) |*y, x| y.* += x;
+    }
+    /// The matrix before the user's files, for lora_part.
+    pub fn Own(comptime P: type) type {
+        return struct {
+            dense: *const Dense,
+            pool: P,
+            pub fn onto(o: @This(), in: []const f32, out: []f32) void {
+                o.dense.without(o.pool, in, out);
+            }
+            pub fn row(o: @This(), output: u64, out: []f32) void {
+                const x = o.dense;
+                x.matrix.from.read(output * out.len, out);
+                const down = &(x.down orelse return);
+                for (0..@intCast(x.rank)) |r| {
+                    var by: [1]f32 = undefined;
+                    x.up.?.read(output * x.rank + r, &by);
+                    var some: [256]f32 = undefined;
+                    var at: usize = 0;
+                    while (at < out.len) : (at += some.len) {
+                        const part = some[0..@min(some.len, out.len - at)];
+                        down.read(r * out.len + at, part);
+                        for (out[at..][0..part.len], part) |*y, v| y.* += by[0] * v;
+                    }
+                }
+            }
+        };
+    }
+    fn without(self: *const Dense, pool: anytype, in: []const f32, out: []f32) void {
         var middle: [512]f32 = undefined;
         const m = middle[0..@intCast(self.rank)];
         if (self.down) |down| for (m, 0..) |*x, i| {
             x.* = down.dot(i * in.len, in);
         };
-        // Those of `more` lie turned.
-        var others: [max_more][512]f32 = undefined;
-        for (self.more, others[0..self.more.len]) |*x, *o| {
-            @memset(o, 0);
-            for (in, 0..) |v, i| for (o[0..@intCast(x.line)], 0..) |*y, r| {
-                y.* += v * x.at(x.down, i * x.line + r);
-            };
-        }
         const Job = struct {
             self: *const Dense,
             in: []const f32,
             m: []const f32,
-            others: *const [max_more][512]f32,
             out: []f32,
             const each = 64;
             pub fn run(j: *const @This(), part: usize) void {
@@ -377,13 +399,10 @@ pub const Dense = struct {
                 for (j.out[from..@min(j.out.len, from + each)], from..) |*y, o| {
                     y.* += j.self.matrix.from.dot(o * j.in.len, j.in);
                     if (j.self.up) |up| y.* += up.dot(o * j.m.len, j.m);
-                    for (j.self.more, j.others[0..j.self.more.len]) |*x, *b| for (b[0..@intCast(x.line)], 0..) |v, r| {
-                        y.* += v * x.at(x.up, o * x.line + r);
-                    };
                 }
             }
         };
-        pool.each((out.len + Job.each - 1) / Job.each, &Job{ .self = self, .in = in, .m = m, .others = &others, .out = out });
+        pool.each((out.len + Job.each - 1) / Job.each, &Job{ .self = self, .in = in, .m = m, .out = out });
     }
 };
 
