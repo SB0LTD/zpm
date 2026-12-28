@@ -7,6 +7,7 @@ const storage = @import("storage.sig");
 const catalog = @import("catalog.sig");
 const objects = @import("catalog_objects.sig");
 const change_log = @import("change_log.sig");
+const compression_store = @import("compression_store.sig");
 const large = @import("large_object_pages.sig");
 const routine_catalog = @import("routine_catalog.sig");
 const row_types = @import("row_types.sig");
@@ -65,6 +66,7 @@ fn readPart(file: anytype, offset: *u64, length: u64, scratch: []u8, kind: chang
 
 pub fn Image(comptime config: types.Config, comptime Database: type) type {
     const S = storage.Storage(config);
+    const Packing = compression_store.Store(config);
     const O = objects.Objects(config);
     const C = change_log.ChangeLog(config);
     const RC = routine_catalog.Catalog(config);
@@ -1102,6 +1104,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
 
             const snap = v.snap();
             var row: S.VersionRowScratch = undefined;
+            var marked: [config.columns]types.Values(config).Cell = undefined;
             var written: u32 = 0;
             var position: usize = 0;
             const high = v.rowHigh(table);
@@ -1120,7 +1123,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                         continue;
                     };
                     var next = batch;
-                    C.encodeRow(&next, .insert, table.oid, table.rows[position].rowid, S.versionValues(table, version, &row)) catch |err| {
+                    C.encodeRow(&next, .insert, table.oid, table.rows[position].rowid, Packing.markedRow(v.db, table, S.versionValues(table, version, &row), &marked)) catch |err| {
                         if (err == error.TransactionLogCapacity and batch.ops != 0) break;
                         return err;
                     };
