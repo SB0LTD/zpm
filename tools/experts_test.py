@@ -10,7 +10,11 @@ calculation of its own in numpy.
   2. the choice, and that the kept experts are in the new file byte for byte;
   3. the new file run by the program against the calculation here;
   4. samples that the model writes itself: as many tokens as there have to be,
-     the same ones for the same seed.
+     the same ones for the same seed;
+  5. the same models in small types (Q8_0, Q6_K, Q5_K, Q4_K, Q4_0): every
+     weight of the experts that stay and of all other tensors is in the new
+     file byte for byte, and its loss is that of the whole file with the
+     others shut off for every token.
 `real` cuts MODEL by its scores and, for comparison, the same number of experts
 drawn at random, and says how well each foresees TEXT, which must be a text the
 samples do not have. By scores has to be better. It needs room for two smaller
@@ -26,6 +30,8 @@ import decoder_test as D
 TEXTS = ["Small numbers are put in a row, and a sum is found by it.", "Was ist das? Ein Satz auf Deutsch, kurz und klar.",
          "for i in range(10): print(i * i)", "A river runs to a bay; many boats lay in it all day long."]
 FAMILIES = "granitemoe", "qwen3moe", "mixtral", "qwen2moe"
+# (the family, the type asked for, what the experts are stored in)
+SMALL = (("granitemoe", "Q8_0", {8}), ("qwen3moe", "Q6_K", {14}), ("mixtral", "Q5_K_M", {13, 14}), ("qwen2moe", "Q4_K_M", {12, 14}), ("granitemoe", "Q4_0", {2}))
 compared = 0
 
 
@@ -54,14 +60,21 @@ def report(path):
     return json.load(open(path, encoding="utf8"))
 
 
-def pieces(path, name, experts):
-    """The bytes of each expert of a tensor."""
-    g = D.Gguf(path)
+def loss_of(s, ids):
+    """The mean of -log p of every token but the first."""
+    p = s - s.max(-1, keepdims=True)
+    p -= np.log(np.exp(p).sum(-1, keepdims=True))
+    return -p[np.arange(len(ids) - 1), ids[1:]].mean()
+
+
+def pieces(path, name, experts=None):
+    """The bytes of each expert of a tensor; without `experts` all of them."""
+    g = path if isinstance(path, D.Gguf) else D.Gguf(path)
     dims, kind, at = g.tensors[name]
     block, size = {0: (1, 4), 1: (1, 2), 30: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 8: (32, 34), 12: (256, 144), 13: (256, 176), 14: (256, 210)}[kind]
-    assert dims[-1] == experts, (name, dims)
+    assert experts in (None, dims[-1]), (name, dims)
     n = int(np.prod(dims)) // block * size
-    return np.array(g.raw[g.data + at:g.data + at + n]).reshape(experts, -1)
+    return np.array(g.raw[g.data + at:g.data + at + n]).reshape(experts or 1, -1)
 
 
 def small(check, export, folder):
@@ -137,10 +150,7 @@ def small(check, export, folder):
                     same(n, (pieces(model, n, experts)[x["kept"]] == pieces(cut, n, r["stay"])).all())
             loss = of(run(check, "--model", cut, "--loss", plain, "--length", 128, "--exact"), "loss")[0]
             ids = list(TEXTS[0].encode())
-            s = D.scores(h, ids)
-            p = s - s.max(-1, keepdims=True)
-            p -= np.log(np.exp(p).sum(-1, keepdims=True))
-            mine = -p[np.arange(len(ids) - 1), ids[1:]].mean()
+            mine = loss_of(D.scores(h, ids), ids)
             same("the smaller model's loss", loss["tokens"] == len(ids) - 1 and abs(loss["loss"] - mine) < 1e-3, (loss, mine))
             del h
         run(check, "--model", model, "--percent", 75, "--out", file("x.json"), fails="TooFewExperts")
@@ -154,10 +164,50 @@ def small(check, export, folder):
         same("own samples", all(sum(x["tokens"]) == 5 * 64 * used for x in twice[0]) and twice[0] == twice[1])
         del g
         print("%-10s scores apart: %.1e as f32, %.1e on the fast paths" % (family, apart["exact"], apart["fast"]))
+    for family, kind, stored in SMALL:
+        quantised(check, export, folder, rows, plain, family, kind, stored)
     D.make_noise(file("plain.gguf"), "qwen3")
     run(check, "--model", file("plain.gguf"), "--percent", 25, "--out", file("x.json"), fails="NoExperts")
     same("something was compared", compared > 80 * len(FAMILIES), compared)
     print("%d comparisons, all good" % compared)
+
+
+def quantised(check, export, folder, rows, plain, family, kind, stored):
+    """5. for one family and type."""
+    file = lambda name: os.path.join(folder, name)
+    whole, name = file("%s-wide.gguf" % family), "%s-wide" % family
+    D.make_noise(whole, family, wide=True)
+    run(export, "--source", whole, "--out", folder, "--name", name, "--type", kind)
+    model, out = file("%s-%s.gguf" % (name, kind)), file("%s-%s.json" % (name, kind))
+    g = D.Gguf(model)
+    parts = "ffn_gate_inp", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"
+    experts = g.get("expert_count")
+    same("the experts are in " + kind, {t[1] for n, t in g.tensors.items() if "_exps." in n} == stored)
+    ids = list(TEXTS[0].encode())
+    full = loss_of(D.scores(g, ids), ids)
+    for percent in 25, 50:
+        # (another name each time: Windows keeps a file that numpy has open)
+        less = "%s-%s-%d" % (name, kind, percent)
+        cut = file(less + ".gguf")
+        run(check, "--model", model, "--percent", percent, "--out", out, "--texts", rows, "--length", 64, "--exact")
+        run(export, "--source", model, "--out", folder, "--name", less, "--leave-out", percent, "--experts", out)
+        r, h = report(out), D.Gguf(cut)
+        same("the same tensors", list(sorted(g.tensors)) == list(sorted(h.tensors)))
+        kept = {"blk.%d.%s.weight" % (x["layer"], t): x["kept"] for x in r["layers"] for t in parts}
+        for n, (dims, stands, _) in g.tensors.items():
+            same("type of " + n, h.tensors[n][1] == stands)
+            if n in kept:
+                same(n, (pieces(g, n, experts)[kept[n]] == pieces(h, n, r["stay"])).all())
+            else:
+                same(n, h.tensors[n][0] == dims and (pieces(g, n) == pieces(h, n)).all())
+        gone = {x["layer"]: [e for e in range(experts) if e not in x["kept"]] for x in r["layers"]}
+        shut, mine = loss_of(D.scores(g, ids, without=gone), ids), loss_of(D.scores(h, ids), ids)
+        same("the loss is that with the others shut off", abs(shut - mine) < 1e-9 and shut != full, (shut, mine, full))
+        loss = of(run(check, "--model", cut, "--loss", plain, "--length", 128, "--exact"), "loss")[0]["loss"]
+        same("the program finds the same", abs(loss - shut) < 1e-3, (loss, shut))
+        fast = of(run(check, "--model", cut, "--loss", plain, "--length", 128), "loss")[0]["loss"]
+        print("%-10s %-6s %d of %d experts: loss %.4f (shut off %.4f, all %.4f), %.4f on the fast paths" % (family, kind, r["stay"], experts, loss, shut, full, fast))
+        del h
 
 
 def real(check, export, folder, model, text, samples=128):

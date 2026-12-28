@@ -62,7 +62,9 @@ pub const Options = struct {
     drop_extra: bool = false,
     /// From a GGUF of a model made of experts to a GGUF: so many of 100 are
     /// left out of each layer. Every tensor keeps its type, so nothing is
-    /// rounded again, and the file has no type in its name.
+    /// rounded again, and the file has no type in its name. An importance
+    /// matrix of the whole model loses the same experts and is written as
+    /// NAME.imatrix.gguf, for making new types from the smaller file later.
     leave_out: u32 = 0,
     /// Which ones: what tools/expert_check.sig wrote. A plan needs none.
     expert_report: ?[]const u8 = null,
@@ -112,6 +114,7 @@ pub const Error = error{
     NoExperts,
     TooFewExperts,
     SameName,
+    ImportanceOld,
 } || experts.Error || disk.PathError || catalog.Error || convert.Error || gguf.WriteError || imatrix.Error || keys.Error || lora.Error || map.Error;
 
 pub const Job = struct {
@@ -129,6 +132,9 @@ pub const Job = struct {
     prelude_keys: u64 = 0,
     /// Experts of a layer that stay; 0: all.
     stay: u32 = 0,
+    /// How many there were, and how many a token goes to. Given at the start:
+    /// the source is no model but its importance matrix.
+    crowd: struct { all: u32 = 0, used: u32 = 0 } = .{},
     /// What an error is about: a tensor, setting or path.
     trouble: []const u8 = "",
     event: Event = .{ .phase = .loading },
@@ -268,14 +274,18 @@ pub const Job = struct {
         var outs: []const Out = &.{};
         var model = mix.Model{ .blocks = 0 };
         var b: gguf.Builder = undefined;
-        if (isGguf(o.source)) {
+        // (a matrix may have any name)
+        const whole = j.crowd.all == 0;
+        if (!whole or isGguf(o.source)) {
             if (o.adapter != null) return error.AdapterIntoGguf;
             try j.base.openGguf(o.source, 256 << 20, j.space);
             outs = try j.outsOfGguf(&model);
+            // Whether the matrix fits is known before anything is written.
+            if (whole and j.stay != 0) if (o.importance) |path| try j.cutMatrix(path, true);
             b = try j.startPrelude();
             for (j.base.gguf.?.keys) |*k| {
                 if (j.stay != 0) {
-                    if (std.mem.endsWith(u8, k.name, ".expert_count")) b.number(k.name, u32, j.stay) else if (!std.mem.startsWith(u8, k.name, "split.") and !std.mem.eql(u8, k.name, "general.alignment")) b.copyKey(k);
+                    if (std.mem.endsWith(u8, k.name, ".expert_count")) b.number(k.name, u32, j.stay) else if (!std.mem.startsWith(u8, k.name, "split.") and !std.mem.eql(u8, k.name, "general.alignment") and !std.mem.eql(u8, k.name, "general.size_label")) b.copyKey(k);
                     continue;
                 }
                 if (std.mem.eql(u8, k.name, "general.file_type") or std.mem.eql(u8, k.name, "general.quantization_version") or std.mem.eql(u8, k.name, "general.alignment") or std.mem.startsWith(u8, k.name, "split.")) continue;
@@ -324,7 +334,8 @@ pub const Job = struct {
                 else => {},
             };
         }
-        if (o.importance) |path| {
+        // (without some experts nothing is rounded, so nothing is weighed)
+        if (o.importance) |path| if (j.stay == 0) {
             j.matrix = .{};
             try j.matrix.?.open(path, j.space);
             const m = &j.matrix.?;
@@ -332,7 +343,7 @@ pub const Job = struct {
             if (m.dataset.len != 0) b.string("quantize.imatrix.dataset", lastPart(m.dataset));
             b.number("quantize.imatrix.entries_count", u32, m.count);
             if (m.chunks) |n| b.number("quantize.imatrix.chunks_count", u32, n);
-        }
+        };
         try j.endPrelude(&b);
         for (outs) |*t| {
             if (std.mem.eql(u8, t.name, "output.weight")) model.tied = false;
@@ -342,7 +353,41 @@ pub const Job = struct {
         // Plan every file before the first byte is written.
         const types = try j.space.take([]Type, o.qualities.len);
         for (types, o.qualities) |*list, q| list.* = try j.chooseTypes(outs, q, model);
+        const mark = j.space.mark();
         try j.writeSet(outs, types, false);
+        if (whole and j.stay != 0) if (o.importance) |path| {
+            j.space.release(mark);
+            try j.cutMatrix(path, false);
+        };
+    }
+
+    /// The importance matrix without the rows of the experts that went.
+    /// `look`: only finds out whether that can be done.
+    fn cutMatrix(j: *Job, path: []const u8, look: bool) Error!void {
+        const Silent = struct {
+            fn output(_: *anyopaque, _: []const u8, _: u64, _: bool) void {}
+        };
+        const mark = j.space.mark();
+        var o = j.options;
+        o.source = path;
+        o.name = try j.space.print("{s}.imatrix", .{o.name});
+        o.importance = null;
+        o.split_bytes = 0;
+        var watcher = j.watcher;
+        if (look) {
+            o.plan_only = true;
+            watcher.output = &Silent.output;
+        }
+        var other = Job.init(o, j.space, watcher);
+        other.crowd = j.crowd;
+        defer other.close();
+        other.runGguf() catch |err| {
+            other.findTrouble();
+            j.trouble = if (other.trouble.len != 0) other.trouble else path;
+            return if (err == error.NotGguf) error.ImportanceOld else err;
+        };
+        // What it took is read no more; closing only needs the handles.
+        j.space.release(mark);
     }
 
     /// Trained tensors that no output is made from.
@@ -384,8 +429,10 @@ pub const Job = struct {
             out.* = .{ .name = t.name, .n_dims = t.n_dims, .pieces = piece };
             for (0..t.n_dims) |d| out.dims[d] = t.shape[t.n_dims - 1 - d];
         }
-        const many = if (experts.knows(arch)) model.experts else 0;
-        if (many > 0) if (j.watcher.experts) |tell| tell(j.watcher.context, many, used);
+        const a_matrix = j.crowd.all != 0;
+        const many = if (a_matrix) j.crowd.all else if (experts.knows(arch)) model.experts else 0;
+        if (a_matrix) used = j.crowd.used;
+        if (many > 0 and !a_matrix) if (j.watcher.experts) |tell| tell(j.watcher.context, many, used);
         if (j.options.leave_out != 0) try j.leaveOut(outs, many, used);
         std.mem.sortUnstable(Out, outs, {}, struct {
             fn less(_: void, a: Out, b: Out) bool {
@@ -396,9 +443,12 @@ pub const Job = struct {
     }
 
     /// The experts are the last dimension of their tensors and the router has a
-    /// row for each, so those that stay are copied as they are.
+    /// row for each, so those that stay are copied as they are, whatever type
+    /// they have: a block never holds parts of two rows. An importance matrix
+    /// has a row for each expert too, but one for all in front of the router.
     fn leaveOut(j: *Job, outs: []Out, many: u32, used: u32) Error!void {
         const o = &j.options;
+        const a_matrix = j.crowd.all != 0;
         if (many == 0) return error.NoExperts;
         const stay = experts.staying(many, used, o.leave_out) orelse return error.TooFewExperts;
         var report: ?experts.Report = null;
@@ -408,14 +458,14 @@ pub const Job = struct {
             var bytes: u64 = 0;
             for (j.base.file_sizes) |s| bytes += s;
             const r = &report.?;
-            if (r.experts != many or r.used != used or r.stay != stay or r.made.bytes != bytes) return error.ExpertReport;
+            if (r.experts != many or r.used != used or r.stay != stay or (!a_matrix and r.made.bytes != bytes)) return error.ExpertReport;
         } else if (!o.plan_only) return error.ExpertReport;
         var routers: usize = 0;
         var matrices: usize = 0;
         for (outs) |*t| {
-            const part = experts.partOf(t.name) orelse continue;
+            const part = (if (a_matrix) experts.partOfMatrix(t.name) else experts.partOf(t.name)) orelse continue;
             j.trouble = t.name;
-            if (t.n_dims == 0 or t.dims[t.n_dims - 1] != many) return error.NoExperts;
+            if (t.n_dims < 2 or t.dims[t.n_dims - 1] != many) return if (a_matrix) error.ImportanceSize else error.NoExperts;
             const kept: ?[]const u32 = if (report) |*r| (r.of(mix.layerOf(t.name)) orelse return error.ExpertReport).kept else null;
             const rows = t.rows() / many;
             const pieces = try j.space.take(convert.Piece, stay);
@@ -427,10 +477,13 @@ pub const Job = struct {
                 .experts => matrices += 1,
             }
         }
-        // Old files have a tensor for each expert.
-        if (routers == 0 or matrices != 3 * routers) return error.NoExperts;
         j.trouble = "";
         j.stay = @intCast(stay);
+        // (it lacks what its texts never came to)
+        if (a_matrix) return if (matrices == 0) error.ImportanceSize else {};
+        // Old files have a tensor for each expert.
+        if (routers == 0 or matrices != 3 * routers) return error.NoExperts;
+        j.crowd = .{ .all = many, .used = used };
         try j.note("{d} of {d} experts stay in each of {d} layers.", .{ stay, many, routers });
     }
 
@@ -1247,6 +1300,7 @@ pub fn describe(err: Error) []const u8 {
         error.AdapterRankWrong => "The adapter's tensors do not have the rank its settings state.",
         error.AdapterTypeUnreadable => "The adapter holds numbers that cannot be used.",
         error.ImportanceNeeded => "This type needs an importance matrix, and there is none for this tensor.",
+        error.ImportanceOld => "Experts can be left out of an importance matrix in the GGUF form only. This one is in the old form.",
         error.ImportanceBad => "This is not a readable importance matrix.",
         error.ImportanceSize => "The importance matrix was made for a different model: sizes differ.",
         error.ImportanceNotFinite => "The importance matrix holds broken numbers.",

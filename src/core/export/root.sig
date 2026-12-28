@@ -8,6 +8,7 @@ pub const lora = @import("lora.sig");
 pub const catalog = @import("catalog.sig");
 pub const disk = @import("disk.sig");
 pub const experts = @import("experts.sig");
+pub const imatrix = @import("imatrix.sig");
 pub const Storage = @import("storage.sig").Storage;
 pub const partial_file = @import("partial_file.sig");
 pub const blockLength = @import("model_keys.sig").blockLength;
@@ -22,7 +23,7 @@ test {
     _ = disk;
     _ = experts;
     _ = @import("convert.sig");
-    _ = @import("imatrix.sig");
+    _ = imatrix;
     _ = @import("json_view.sig");
     _ = @import("model_keys.sig");
     _ = @import("model_map.sig");
