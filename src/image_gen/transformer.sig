@@ -390,7 +390,7 @@ pub const Transformer = struct {
         // as they are, and rounds what goes in.
         const folded = d.card == null and d.stored and self.changes.part_count == 0;
         const square: u64 = if (folded) n * width * 2 else 3 * width * width * kind;
-        const long: u64 = if (folded) @min(n, forward_rows) * hidden * 2 else 3 * hidden * width * kind;
+        const long: u64 = if (folded) @as(u64, @min(n, forward_rows)) * hidden * 2 else 3 * hidden * width * kind;
         const scores: u64 = if (d.card == null) n * width * 4 + (512 << 20) else 0;
         const attention = @max(n * width * (3 * kind + 12 + kind) + square + n * heads * 4, n * width * 3 * kind + scores);
         const forward = long + @min(n, forward_rows) * nn.forwardBytes(d, width, hidden) + n * 4;
