@@ -292,6 +292,12 @@ const native = [_]Step{
     .{ 0, "SELECT * FROM pg_sequence_parameters('t1_id_seq'::regclass)", "T:start_value/20,minimum_value/20,maximum_value/20,increment/20,cycle_option/16,cache_size/20,data_type/26;1|1|2147483647|1|f|1|23 C:SELECT 1" },
     .{ 0, "SELECT (pg_sequence_parameters('s2'::regclass)).increment", "T:increment/20;5 C:SELECT 1" },
     .{ 0, "SELECT * FROM pg_sequence_parameters(0)", "E:42P01:relation with OID 0 does not exist" },
+    // pg_sequence_last_value (sequence.c, written from its source): NULL
+    // before the first nextval.
+    .{ 0, "SELECT pg_sequence_last_value('s1'), pg_sequence_last_value('s2'::regclass), pg_sequence_last_value(NULL)", "T:pg_sequence_last_value/20,pg_sequence_last_value/20,pg_sequence_last_value/20;100|\\N|\\N C:SELECT 1" },
+    .{ 0, "SELECT relname, pg_sequence_last_value(c.oid) + 1 AS n FROM pg_class c WHERE relname IN ('s1', 's2') ORDER BY relname", "T:relname/19,n/20;s1|101;s2|\\N C:SELECT 2" },
+    .{ 0, "SELECT (SELECT coalesce(pg_sequence_last_value(q.seqrelid), 0) FROM pg_sequence q WHERE q.seqrelid = 's1'::regclass) AS v", "T:v/20;100 C:SELECT 1" },
+    .{ 0, "SELECT pg_sequence_last_value('missing')", "E:42P01:relation \"missing\" does not exist" },
 
 
     .{ 1, "SELECT nextval('s2')", "T:nextval/20;10 C:SELECT 1" },
@@ -419,6 +425,7 @@ const native = [_]Step{
     .{ 0, "SET ROLE w7sd_r1", "C:SET" },
     .{ 0, "SELECT relname, x.* FROM pg_class c, pg_get_sequence_data(c.oid) x WHERE relname LIKE 'p\\_%' ORDER BY relname", "T:relname/19,last_value/20,is_called/16;p_none|\\N|\\N;p_sel|11|t;p_upd|\\N|\\N;p_use|\\N|\\N C:SELECT 4" },
     .{ 0, "SELECT pg_get_sequence_data('p_none'), pg_get_sequence_data('p_sel')", "T:pg_get_sequence_data/2249,pg_get_sequence_data/2249;(,)|(11,t) C:SELECT 1" },
+    .{ 0, "SELECT pg_sequence_last_value('p_none'), pg_sequence_last_value('p_sel'), pg_sequence_last_value('p_use'), pg_sequence_last_value('p_upd')", "T:pg_sequence_last_value/20,pg_sequence_last_value/20,pg_sequence_last_value/20,pg_sequence_last_value/20;\\N|11|12|\\N C:SELECT 1" },
     .{ 0, "SELECT last_value FROM p_none", "E:42501:permission denied for sequence p_none" },
     .{ 0, "RESET ROLE", "C:RESET" },
     .{ 0, "GRANT SELECT ON p_none TO PUBLIC", "C:GRANT" },
