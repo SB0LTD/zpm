@@ -752,6 +752,10 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     try wire(ctx, opus, "sig_testing", "src/core/sig_testing.sig");
 
     // ── Apple LZFSE / LZVN codecs (Layer 0: pure computation) ──
+    // The optimizing code generator of the Sig compiler (docs/OPT.md).
+    _ = try ctx.addModule("opt", "src/opt/opt.sig");
+    _ = try addTest(ctx, test_all, "test-opt", "src/opt/opt.sig", &.{});
+
     // compress.sig is the root; lzfse.sig imports lzvn.sig by relative path.
     _ = try ctx.addModule("compress", "src/compress/compress.sig");
     _ = try ctx.addModule("lzfse", "src/compress/lzfse.sig");
