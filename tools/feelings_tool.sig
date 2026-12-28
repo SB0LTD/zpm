@@ -1,6 +1,7 @@
 //! Finds what each of the eight feelings does to a voice of ZONOS3-Mini, from
 //! recordings, and writes it as feelings.safetensors, which
-//! sound_engine_feelings.sig speaks with:
+//! sound_engine_feelings.sig speaks with. As src/sound/feelings/found.safetensors
+//! it is built into the engine:
 //!
 //!   feelings_tool MODEL_FOLDER LIST.tsv OUT.safetensors [--about TEXT] [--threads N]
 //!

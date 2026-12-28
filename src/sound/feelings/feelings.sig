@@ -27,6 +27,13 @@ pub const Voice = [wide]f32;
 /// one text in eight fell apart.
 pub const full = 3.0;
 
+/// The file of feelings_tool.sig that comes with the program. Empty until
+/// it was made: then the engine wants it beside itself.
+pub const found align(8) = @embedFile("found.safetensors").*;
+
+/// The model's ready voices, each a tensor of its name (feelings_voices.py).
+pub const ready align(8) = @embedFile("voices.safetensors").*;
+
 /// What feelings_tool.sig found.
 pub const Directions = struct {
     way: [count]Voice = @splat(@splat(0)),
@@ -435,4 +442,19 @@ test "feelings: a judge learns from examples" {
     var share: [3]f32 = undefined;
     S.judge.judge(&.{ 1, 1.4, 1, 1 }, &share);
     try t.expect(share[1] > 0.8);
+}
+test "feelings: the ready voices are whole, and so are the directions once they are there" {
+    const t = std.testing;
+    var file: weights.SafetensorsOf(32) = .{};
+    try file.open(&ready);
+    try t.expectEqual(@as(usize, 27), file.index.tensors.len);
+    for (file.index.tensors) |*one| {
+        const x = try numbers.plain(try file.tensor(one.name, &.{wide}));
+        // (from the model's own weights: all are about as long)
+        const long = @sqrt(numbers.dot(x[0..wide], x[0..wide]));
+        try t.expect(long > 3 and long < 6);
+    }
+    if (found.len == 0) return;
+    var d: Directions = .{};
+    try d.read(&found);
 }

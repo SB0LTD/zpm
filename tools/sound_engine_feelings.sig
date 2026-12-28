@@ -6,14 +6,16 @@
 //! The model's `path` is a folder with
 //!   model.safetensors, tokenizer.json        Zyphra/ZONOS3-Mini (Apache-2.0)
 //!   zac-1-decoder-keep2_plain.safetensors    Zyphra/ZAC-1 (Apache-2.0)
-//!   voices/NAME.safetensors                  Zyphra/ZONOS3-Mini-transformers
-//!                                            (Apache-2.0), for ready voices
 //!   meaning/model.safetensors, meaning/sentencepiece.bpe.model
 //!                                            intfloat/multilingual-e5-small
 //!                                            (MIT), for feelings from a text
-//! What the feelings do to a voice stands in feelings.safetensors, which
-//! feelings_tool.sig makes: beside the program as
-//! sound_engine.feelings.safetensors, or in that folder.
+//! Its ready voices are a part of the program (Zyphra/ZONOS3-Mini-transformers,
+//! Apache-2.0; tools/feelings_voices.py).
+//! What the feelings do to a voice stands in a file that feelings_tool.sig
+//! makes. It is a part of the program (src/sound/feelings/found.safetensors);
+//! another one is taken from beside the program, as
+//! sound_engine.feelings.safetensors, or from that folder, as
+//! feelings.safetensors.
 const std = @import("std");
 const media = @import("media_protocol");
 const wav = @import("wav");
@@ -96,8 +98,6 @@ pub fn work(job: *Job, which: usize) !void {
         for (m.voices.slice()) |*v| {
             if (std.mem.eql(u8, v.id, c.voice)) break;
         } else return job.refuse(.unsupported_option, "This model has no such voice.");
-        // (it becomes a file's name)
-        for (c.voice) |x| if (!std.ascii.isAlphanumeric(x)) return job.refuse(.unsupported_option, "This model has no such voice.");
     }
     if (r.feeling) |*f| if (f.problem()) |text| return job.refuse(.input_invalid, text);
     const feeling: ?*const media.Feeling = if (r.feeling) |*f| (if (f.none()) null else f) else null;
@@ -110,7 +110,7 @@ pub fn work(job: *Job, which: usize) !void {
     if (feeling != null) try direct(job, which);
     for (cast[0..cast_n], cast_voices[0..cast_n], 0..) |*c, *v, i| {
         try job.progress("listening", i, cast_n);
-        if (c.voice_file.len == 0) try own(job, which, c.voice, v) else try copy(job, c.voice_file, v, "The voice's recording is too short: it needs at least one second of speech, and ten are best.");
+        if (c.voice_file.len == 0) try own(job, c.voice, v) else try copy(job, c.voice_file, v, "The voice's recording is too short: it needs at least one second of speech, and ten are best.");
     }
 
     // How much of each feeling; for a text of its own, turn by turn.
@@ -207,21 +207,12 @@ fn copy(job: *Job, path: []const u8, v: *actor.Voice, short: []const u8) !void {
     if (x.len < heard_rate) return job.refuse(.input_invalid, short);
     player.learn(x, v) catch |err| return failed(job, err);
 }
-/// One of the voices that come with the model.
-fn own(job: *Job, which: usize, name: []const u8, v: *actor.Voice) !void {
-    const S = struct {
-        // (messages name it, also after this)
-        var file: [96]u8 = undefined;
-    };
-    const file = std.fmt.bufPrint(&S.file, "voices\\{s}.safetensors", .{name}) catch return job.refuse(.unsupported_option, "This model has no such voice.");
-    var room: [4200]u8 = undefined;
-    const path = std.fmt.bufPrint(&room, "{s}\\{s}", .{ try engine.folderOf(job, which), file }) catch return job.refuse(.internal, "The folder's name is too long.");
-    var map = gen.mapFile(engine.io, path) catch |err| return if (err == error.FileNotFound) job.refuse(.model_missing, print("The model's file {s} is missing.", .{file})) else job.refuse(.model_invalid, print("The model's file {s} can not be read.", .{file}));
-    defer map.destroy(engine.io);
-    gen.weights.file_name = file;
-    var tensors: gen.weights.SafetensorsOf(8) = .{};
-    tensors.open(map.memory) catch |err| return failed(job, err);
-    const t = tensors.tensor("embedding", &.{v.len}) catch |err| return failed(job, err);
+/// One of the voices that come with the model: the program carries them.
+fn own(job: *Job, name: []const u8, v: *actor.Voice) !void {
+    gen.weights.file_name = "voices";
+    var tensors: gen.weights.SafetensorsOf(32) = .{};
+    tensors.open(&feelings.ready) catch |err| return failed(job, err);
+    const t = tensors.tensor(name, &.{v.len}) catch |err| return failed(job, err);
     @memcpy(v, actor.numbers.plain(t) catch |err| return failed(job, err));
 }
 
@@ -229,18 +220,32 @@ fn own(job: *Job, which: usize, name: []const u8, v: *actor.Voice) !void {
 fn direct(job: *Job, which: usize) !void {
     if (directed) return;
     const name = "feelings.safetensors";
+    gen.weights.file_name = name;
     var room: [4200]u8 = undefined;
-    var map = found: {
+    const from: ?std.Io.File.MemoryMap = search: {
         if (engine.beside(&room, "." ++ name)) |path| {
-            if (gen.mapFile(engine.io, path)) |x| break :found x else |err| if (err != error.FileNotFound) return job.refuse(.model_invalid, print("The model's file {s} can not be read.", .{name}));
+            if (try another(job, path)) |x| break :search x;
         } else |_| {}
         const path = std.fmt.bufPrint(&room, "{s}\\{s}", .{ try engine.folderOf(job, which), name }) catch return job.refuse(.internal, "The folder's name is too long.");
-        break :found gen.mapFile(engine.io, path) catch |err| return if (err == error.FileNotFound) job.refuse(.model_missing, print("The model's file {s} is missing.", .{name})) else job.refuse(.model_invalid, print("The model's file {s} can not be read.", .{name}));
+        break :search try another(job, path);
     };
-    defer map.destroy(engine.io);
-    gen.weights.file_name = name;
-    directions.read(map.memory) catch |err| return failed(job, err);
+    if (from) |x| {
+        var map = x;
+        defer map.destroy(engine.io);
+        directions.read(map.memory) catch |err| return failed(job, err);
+    } else {
+        if (feelings.found.len == 0) return job.refuse(.model_missing, print("The model's file {s} is missing.", .{name}));
+        directions.read(&feelings.found) catch |err| return failed(job, err);
+    }
     directed = true;
+}
+
+/// Null: there is no such file.
+fn another(job: *Job, path: []const u8) !?std.Io.File.MemoryMap {
+    if (gen.mapFile(engine.io, path)) |map| return map else |err| {
+        if (err == error.FileNotFound) return null;
+        return job.refuse(.model_invalid, print("The model's file {s} can not be read.", .{"feelings.safetensors"}));
+    }
 }
 
 /// The model of meanings, and what its examples look like to it.
