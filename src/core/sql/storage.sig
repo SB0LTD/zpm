@@ -4877,8 +4877,15 @@ pub fn Storage(comptime config: types.Config) type {
             mixed_version_rows: bool = false,
             typed_rows: bool = false,
             omit_compact_scan: bool = false,
+            /// Blocks of at least this many words may come from the slot's
+            /// row arenas instead of the bank arena (0: never). Index runs
+            /// that large are taken there first, so a plan need not hold
+            /// room for indexes no table has; a table's bank only when the
+            /// arena has no room for it.
+            page_words: usize = 0,
 
             pub fn valid(self: BankPolicy) bool {
+                if (self.page_words != 0 and !integral_enabled) return false;
                 if (self.rows == 0 or self.versions <= self.rows or self.versions > 0x7fffffff or
                     self.max_rows < self.rows or self.max_rows > 0x3fffffff) return false;
                 if (!integral_enabled and (self.integral_row_words != 0 or self.typed_rows or self.mixed_version_rows)) return false;
@@ -4994,6 +5001,46 @@ pub fn Storage(comptime config: types.Config) type {
             }
         };
 
+        /// `words` words from the slot's row arenas, for a block of at least
+        /// BankPolicy.page_words; null when the policy or the arenas have
+        /// none to give.
+        fn acquirePages(table: *const Table, pool: *const BankPool, words: usize) ?[]u64 {
+            if (comptime !integral_enabled) return null;
+            const least = pool.policy.page_words;
+            if (least == 0 or words < least) return null;
+            const arenas = table.row_arenas orelse return null;
+            const memory = arenas.acquire(arenas.context, words) orelse return null;
+            if (memory.len < words) {
+                arenas.release(arenas.context, memory);
+                return null;
+            }
+            return memory[0..words];
+        }
+
+        /// A table's bank block: the arena its plan sized, else pages.
+        fn acquireBankBlock(table: *const Table, pool: *BankPool, words: usize) ?[]u64 {
+            return pool.arena.acquire(words) orelse acquirePages(table, pool, words);
+        }
+
+        /// A table's index runs: large ones from pages, so memory is taken
+        /// for the indexes a table has and not planned for those it could.
+        fn acquireRunBlock(table: *const Table, pool: *BankPool, words: usize) ?[]u64 {
+            return acquirePages(table, pool, words) orelse pool.arena.acquire(words);
+        }
+
+        /// A bank or run block with the memory it came from.
+        fn ownedBlock(table: *const Table, pool: *const BankPool, block: []u64) Retired {
+            var entry: Retired = .{ .block = block };
+            if (comptime integral_enabled) if (block.len != 0 and !pool.arena.owns(block)) {
+                entry.arenas = table.row_arenas;
+            };
+            return entry;
+        }
+
+        fn releaseBankBlock(table: *const Table, pool: *BankPool, block: []u64) void {
+            pool.releaseMoved(ownedBlock(table, pool, block));
+        }
+
         /// Element counts of one table's bank block.
         pub const BankCounts = struct {
             rows: usize,
@@ -5066,10 +5113,14 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         /// Words a table of `rows` row slots, `versions` versions and `runs`
-        /// indexes takes from the bank arena (sizing for embedders).
+        /// indexes takes from the bank arena at most (sizing for
+        /// embedders): with BankPolicy.page_words, index runs past that
+        /// size take pages of their own.
         pub fn tableBankWords(policy: *const BankPolicy, rows: usize, versions: usize, runs: usize) Error!usize {
             const counts = try bankCounts(policy, rows, versions);
-            return math.add(usize, try bankWords(&counts), try runWords(&counts, runs)) catch error.InvalidParameterValue;
+            var run_words = try runWords(&counts, runs);
+            if (policy.page_words != 0) run_words = @min(run_words, policy.page_words);
+            return math.add(usize, try bankWords(&counts), run_words) catch error.InvalidParameterValue;
         }
 
         /// Attaches a slot to its database's bank pool with no storage; the
@@ -5191,9 +5242,9 @@ pub fn Storage(comptime config: types.Config) type {
             const wanted = if (plan.versions != 0) plan.versions else if (plan.rows != 0) policy.versionsFor(rows) else policy.versions;
             if (plan.runs > bound_indexes) return error.IndexCapacity;
             const counts = try bankCounts(policy, rows, @max(wanted, rows + 1));
-            const block = pool.arena.acquire(try bankWords(&counts)) orelse return error.VersionCapacity;
-            errdefer pool.arena.release(block);
-            const runs = pool.arena.acquire(try runWords(&counts, plan.runs)) orelse return error.VersionCapacity;
+            const block = acquireBankBlock(table, pool, try bankWords(&counts)) orelse return error.VersionCapacity;
+            errdefer releaseBankBlock(table, pool, block);
+            const runs = acquireRunBlock(table, pool, try runWords(&counts, plan.runs)) orelse return error.VersionCapacity;
             installBank(table, block, &counts);
             installRuns(table, runs, &counts, plan.runs);
             table.row_high = 0;
@@ -5209,8 +5260,8 @@ pub fn Storage(comptime config: types.Config) type {
             exclusive.require();
             if (comptime !dynamic_banks) return;
             if (table.bank_pool) |pool| {
-                pool.arena.release(table.bank_block);
-                pool.arena.release(table.run_block);
+                releaseBankBlock(table, pool, table.bank_block);
+                releaseBankBlock(table, pool, table.run_block);
             }
             clearBank(table);
         }
@@ -5232,12 +5283,12 @@ pub fn Storage(comptime config: types.Config) type {
             if (count > bound_indexes) return error.IndexCapacity;
             const pool = table.bank_pool orelse return error.IndexCapacity;
             const counts = try bankCounts(&pool.policy, table.rows.len, table.versions.len);
-            const block = pool.arena.acquire(try runWords(&counts, count)) orelse return error.VersionCapacity;
+            const block = acquireRunBlock(table, pool, try runWords(&counts, count)) orelse return error.VersionCapacity;
             const old = table.run_block;
             const previous = table.index_slots;
             installRuns(table, block, &counts, count);
             @memcpy(table.index_slots[0..previous.len], previous);
-            pool.arena.release(old);
+            releaseBankBlock(table, pool, old);
         }
 
         /// Row slots a table can reach (replay validation): a banked
@@ -5258,28 +5309,28 @@ pub fn Storage(comptime config: types.Config) type {
         /// The blocks of a grown table, or null when memory is short.
         fn acquireGrowth(table: *const Table, pool: *BankPool, rows: usize, versions: usize, runs: usize) Error!?Growth {
             const counts = try bankCounts(&pool.policy, rows, versions);
-            const bank = pool.arena.acquire(try bankWords(&counts)) orelse return null;
-            const run_block = pool.arena.acquire(try runWords(&counts, runs)) orelse {
-                pool.arena.release(bank);
+            const bank = acquireBankBlock(table, pool, try bankWords(&counts)) orelse return null;
+            const run_block = acquireRunBlock(table, pool, try runWords(&counts, runs)) orelse {
+                releaseBankBlock(table, pool, bank);
                 return null;
             };
             var growth: Growth = .{ .bank = bank, .runs = run_block, .typed = &.{}, .counts = counts, .layout = if (integral_enabled) null else {} };
             if (comptime integral_enabled) if (table.typed_rows and table.integral_row_words != 0) {
                 const layout = typedLayoutSized(table, rows, versions, table.columns[0..table.column_count]) orelse {
-                    pool.arena.release(run_block);
-                    pool.arena.release(bank);
+                    releaseBankBlock(table, pool, run_block);
+                    releaseBankBlock(table, pool, bank);
                     return error.VersionCapacity;
                 };
                 const arenas = table.row_arenas orelse {
-                    pool.arena.release(run_block);
-                    pool.arena.release(bank);
+                    releaseBankBlock(table, pool, run_block);
+                    releaseBankBlock(table, pool, bank);
                     return null;
                 };
                 const memory = arenas.acquire(arenas.context, layout.total);
                 if (memory == null or memory.?.len < layout.total) {
                     if (memory) |block| arenas.release(arenas.context, block);
-                    pool.arena.release(run_block);
-                    pool.arena.release(bank);
+                    releaseBankBlock(table, pool, run_block);
+                    releaseBankBlock(table, pool, bank);
                     return null;
                 }
                 growth.typed = memory.?[0..layout.total];
@@ -5432,8 +5483,8 @@ pub fn Storage(comptime config: types.Config) type {
             @memset(table.key_index, 0);
             rebuildIndexes(table);
             const moved = [_]Retired{
-                .{ .block = old_bank },
-                .{ .block = old_runs },
+                ownedBlock(table, pool, old_bank),
+                ownedBlock(table, pool, old_runs),
                 .{ .block = old_typed, .arenas = if (comptime integral_enabled) table.row_arenas else {} },
             };
             for (moved) |entry| if (deferred) pool.retire(entry) else pool.releaseMoved(entry);
@@ -6135,9 +6186,12 @@ pub fn Storage(comptime config: types.Config) type {
             const per = rollupWordsFor(groups, width) orelse return false;
             const words = math.mul(usize, keys, per) catch return false;
             // Rows come first: synopses never take the last eighth of the
-            // arena.
+            // arena (at most page_words of it when large blocks may take
+            // pages of their own).
             const capacity = pool.arena.capacity();
-            if (words > capacity or pool.arena.used + words > capacity - capacity / 8) return false;
+            const least = pool.policy.page_words;
+            const kept = if (least == 0) capacity / 8 else @min(capacity / 8, least);
+            if (words > capacity or pool.arena.used + words > capacity - kept) return false;
             const block = pool.arena.acquire(words) orelse return false;
             var at: usize = 0;
             for (table.rollups[0..]) |*rollup| {
