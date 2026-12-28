@@ -452,7 +452,7 @@ pub fn Layer(comptime Raw: type) type {
         fn readsWarnings(source: []const u8) bool {
             const head = source[0..@min(source.len, 256)];
             for ([_][]const u8{ "warnings", "errors", "warning_count", "error_count" }) |word| {
-                if (std.ascii.indexOfIgnoreCase(head, word)) |at| {
+                if (std.ascii.findIgnoreCase(head, word)) |at| {
                     const text = std.mem.trimStart(u8, head, " \t\r\n(");
                     if (std.ascii.startsWithIgnoreCase(text, "show") or (std.ascii.startsWithIgnoreCase(text, "select") and at > 2 and std.mem.indexOf(u8, head[0..at], "@@") != null)) return true;
                 }
