@@ -16,6 +16,7 @@ pub const kept = @import("kept.sig");
 pub const shelf = @import("shelf.sig");
 pub const ears = @import("ears.sig");
 pub const experts = @import("experts.sig");
+pub const inputs = @import("inputs.sig");
 pub const Storage = @import("model_export").Storage;
 pub const reserve = @import("page_region").reserve;
 pub const json = @import("train").json;
@@ -35,5 +36,6 @@ test {
     _ = decide;
     _ = cards;
     _ = experts;
+    _ = inputs;
     _ = @import("tests.sig");
 }

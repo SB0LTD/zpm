@@ -70,6 +70,8 @@ pub fn read(m: *Model, path: []const u8, round: Round, threads: usize, out: *pag
         .output = ".",
         .name = name,
         .qualities = &rounds,
+        // A folder in 8 or 4 bits, as the exporter writes them, too.
+        .requantize = true,
         .threads = @intCast(@min(threads, 64)),
     }, &space, .{ .context = &watch, .report = &Watch.report, .note = &Watch.note, .output = &Watch.output, .stop = &Watch.stop, .room = &Watch.room });
     watch.job = &j;

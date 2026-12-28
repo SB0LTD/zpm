@@ -114,6 +114,25 @@ pub const Matrix = struct {
         return null;
     }
 
+    /// Whether it has the largest inputs too, as src/decoder/inputs.sig writes.
+    pub fn hasLargest(m: *const Matrix) bool {
+        for (m.files.tensors) |*t| if (std.mem.endsWith(u8, t.name, ".in_max")) return true;
+        return false;
+    }
+    /// The largest number that went into a weight, without its sign: one, or
+    /// one for each expert.
+    pub fn largest(m: *Matrix, name: []const u8, space: *storage.Storage) Error!?[]const f32 {
+        const i = m.files.find(try space.print("{s}.in_max", .{name})) orelse return null;
+        const t = &m.files.tensors[i];
+        m.trouble = name;
+        if (t.type != .f32 or t.count() == 0 or t.count() > 1 << 16) return error.ImportanceBad;
+        const out = try space.take(f32, @intCast(t.count()));
+        try m.files.read(i, 0, std.mem.sliceAsBytes(out));
+        for (out) |v| if (!(v >= 0) or !std.math.isFinite(v)) return error.ImportanceNotFinite;
+        m.trouble = "";
+        return out;
+    }
+
     fn exact(m: *Matrix, name: []const u8, out: []f32) Error!?[]const f32 {
         m.trouble = name;
         if (m.old) |*file| {

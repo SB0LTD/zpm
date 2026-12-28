@@ -58,7 +58,7 @@ pub fn partOf(name: []const u8) ?Part {
 /// counts of what goes into each weight. All experts get the same from the
 /// router's side, so that has one row and stays.
 pub fn partOfMatrix(name: []const u8) ?Part {
-    for ([_][]const u8{ ".in_sum2", ".counts" }) |end| {
+    for ([_][]const u8{ ".in_sum2", ".counts", ".in_max" }) |end| {
         if (!std.mem.endsWith(u8, name, end)) continue;
         const part = partOf(name[0 .. name.len - end.len]) orelse return null;
         return if (part == .experts) part else null;

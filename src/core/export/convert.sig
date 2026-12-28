@@ -54,6 +54,8 @@ pub const Out = struct {
     change: Change = .none,
     /// Given numbers instead of source rows.
     values: ?[]const f32 = null,
+    /// Given bytes, written as they are.
+    given: ?[]const u8 = null,
     /// One half of an adapter for `pieces`.
     half: ?Half = null,
     /// Copied byte for byte: numbers this code does not read.
@@ -188,6 +190,7 @@ pub const Converter = struct {
     }
     /// Without a file the numbers are looked at for `peak`.
     fn writeTo(c: *Converter, t: *const Out, kind: Type, importance: ?[]const f32, file: ?*partial.Partial, pad: usize, watch: Watch) Error!void {
+        if (t.given) |bytes| return c.pass(file, bytes, watch);
         if (t.raw) {
             const index = t.pieces[0].tensor;
             const src, const own = c.sourceOf(index);

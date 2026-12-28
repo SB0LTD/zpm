@@ -83,6 +83,8 @@ pub const Decoder = struct {
     strengths: []Strengths,
     /// Told what each expert gave, of the layers whose experts are here.
     watched: ?*@import("experts.sig").Scores = null,
+    /// Told what goes into the matrices of the layers that are here.
+    measured: ?*@import("inputs.sig").Inputs = null,
     /// What the first matrix of an adapter gives, and the second.
     small: []f32,
     large: []f32,
@@ -296,6 +298,7 @@ pub const Decoder = struct {
             };
             for (row, chosen[0..m.experts]) |*to, x| to.* = x / sum;
         }
+        if (d.measured) |to| to.add(layer, .all, 0, count, d.normed[0 .. count * width]);
         const shares = d.shares[0 .. count * m.experts];
         @memcpy(shares, scores);
         const all = d.summed[0 .. count * width];
@@ -314,6 +317,10 @@ pub const Decoder = struct {
             d.engine.product(&l.up.some(e * inner, inner), n, x, &.{}, d.up);
             const bend: Bend = .{ .d = d, .inner = inner };
             for (0..n) |i| bend.run(i);
+            if (d.measured) |to| {
+                to.add(layer, .forward, e, n, x);
+                to.add(layer, .down, e, n, d.gate[0 .. n * inner]);
+            }
             d.engine.product(&l.down.some(e * width, width), n, d.gate, &.{}, d.gathered);
             if (d.watched) |to| for (list[0..n], 0..) |i, k| to.add(layer, e, shares[i * m.experts + e], d.gathered[k * width ..][0..width]);
             for (list[0..n], 0..) |i, k| matrix.add(all[i * width ..][0..width], d.gathered[k * width ..][0..width], shares[i * m.experts + e]);
@@ -324,6 +331,7 @@ pub const Decoder = struct {
             d.engine.product(&l.shared_up, count, x, &.{}, d.up);
             const bend: Bend = .{ .d = d, .inner = l.shared_down.in };
             d.engine.pool.each(count, &bend);
+            if (d.measured) |to| to.add(layer, .shared_down, 0, count, d.gate[0 .. count * l.shared_down.in]);
             d.engine.product(&l.shared_down, count, d.gate, &.{}, d.gathered);
             d.engine.product(&l.shared_router, count, x, &.{}, d.up);
             for (d.up[0..count], 0..) |much, i| matrix.add(all[i * width ..][0..width], d.gathered[i * width ..][0..width], 1 / (1 + @exp(-much)));
@@ -348,6 +356,7 @@ pub const Decoder = struct {
             const n = s.rows.len;
             const normed = d.normed[0 .. n * m.width];
             s.normAll(l.attention_norm);
+            if (d.measured) |to| to.add(index, .attention, 0, n, normed);
             s.product(&l.q, normed, l.q_bias, d.q);
             s.product(&l.k, normed, l.k_bias, d.k);
             s.product(&l.v, normed, l.v_bias, d.v);
@@ -361,6 +370,7 @@ pub const Decoder = struct {
             d.engine.pool.each(m.heads + m.groups, &keep);
             const attend: Attend = .{ .s = s, .index = index };
             d.engine.pool.each(m.heads * ((n + Attend.step - 1) / Attend.step), &attend);
+            if (d.measured) |to| to.add(index, .heads, 0, n, d.mixed[0 .. n * l.o.in]);
             s.product(&l.o, d.mixed, l.o_bias, d.normed);
             s.addNormed(l.after_attention);
 
@@ -372,6 +382,10 @@ pub const Decoder = struct {
                 s.product(&l.up, normed, &.{}, d.up);
                 const bend: Bend = .{ .d = d, .inner = m.inner };
                 d.engine.pool.each(n, &bend);
+                if (d.measured) |to| {
+                    to.add(index, .forward, 0, n, normed);
+                    to.add(index, .down, 0, n, d.gate[0 .. n * l.down.in]);
+                }
                 s.product(&l.down, d.gate, &.{}, d.normed);
             }
             s.addNormed(l.after_forward);

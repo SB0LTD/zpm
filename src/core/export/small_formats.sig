@@ -357,7 +357,7 @@ pub fn moduleOf(name: []const u8, n_dims: usize) ?[]const u8 {
 pub fn staysWhole(module: []const u8) bool {
     if (std.mem.endsWith(u8, module, "lm_head")) return true;
     for ([_][]const u8{ ".gate", ".router", ".router.layer", ".shared_expert_gate" }) |end| if (std.mem.endsWith(u8, module, end)) return true;
-    for ([_][]const u8{ "visual.", "vision", "audio", "projector", "connector.", "merger.", "vit.", "encoder.", "linear_attn.", "talker.", "mtp.", "ple", "depth" }) |part| if (std.mem.indexOf(u8, module, part) != null) return true;
+    for ([_][]const u8{ "visual.", "vision", "audio", "projector", "connector.", "merger.", "vit.", "encoder.", "linear_attn.", "talker.", "mtp.", ".ple", "depth" }) |part| if (std.mem.indexOf(u8, module, part) != null) return true;
     return false;
 }
 

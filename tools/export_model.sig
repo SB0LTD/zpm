@@ -28,7 +28,11 @@ const usage =
     \\  --name NAME        start of the file names
     \\  --method M         gguf (default), merged, adapter-gguf, adapter
     \\  --type LIST        GGUF types, such as Q4_K_M,Q8_0 (adapter-gguf: Q8_0, F16, BF16, F32)
-    \\  --weights T        merged: f16, bf16, f32, or keep (default)
+    \\  --weights T        merged: f16, bf16, f32, or keep (default); or 8 and 4
+    \\                     bits as compressed-tensors: FP8, FP8-static, INT8,
+    \\                     INT8-W8A16, INT4, NVFP4, NVFP4-W4A16, MXFP4, MXFP8
+    \\                     (NVFP4 and FP8-static need an --imatrix that
+    \\                     expert_check --matrix wrote)
     \\  --adapter FOLDER   LoRA adapter (PEFT) to merge or convert
     \\  --imatrix FILE     importance matrix (.gguf or .dat)
     \\  --split-mb N       largest size of one file
@@ -36,8 +40,8 @@ const usage =
     \\  --memory-mb N      working memory (default 1024)
     \\  --no-mtp           leave out the extra prediction layers
     \\  --requantize       allow new types from already quantized weights
-    \\  --leave-out N      of a GGUF made of experts: N of 100 experts of each layer
-    \\                     go; the file is NAME.gguf and keeps its types. With
+    \\  --leave-out N      of a model made of experts: N of 100 experts of each layer
+    \\                     go; GGUF: the file is NAME.gguf and keeps its types. With
     \\                     --imatrix that matrix is cut too: NAME.imatrix.gguf
     \\  --experts FILE     which ones: what expert_check wrote (not for --plan)
     \\  --replace          overwrite existing outputs
@@ -253,7 +257,8 @@ fn run(init: std.process.Init) !u8 {
                 n_types += 1;
             }
         } else if (std.mem.eql(u8, arg, "--weights")) {
-            o.weights = if (std.ascii.eqlIgnoreCase(value, "keep")) null else (mix.Quality.fromLabel(value) orelse return wrong("Weights are f16, bf16, f32 or keep.", value)).base();
+            o.small = model_export.small_formats.Kind.fromLabel(value);
+            o.weights = if (o.small != null or std.ascii.eqlIgnoreCase(value, "keep")) null else (mix.Quality.fromLabel(value) orelse return wrong("Weights are f16, bf16, f32, keep, or one of the kinds in 8 and 4 bits that --help shows.", value)).base();
         } else if (std.mem.eql(u8, arg, "--split-mb")) {
             o.split_bytes = (number(value) orelse return wrong("This is not a number.", value)) * 1_000_000;
         } else if (std.mem.eql(u8, arg, "--threads")) {

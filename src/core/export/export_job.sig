@@ -15,6 +15,7 @@ const map = @import("model_map.sig");
 const mix = @import("mix.sig");
 const partial = @import("partial_file.sig");
 const quantize = @import("quantize.sig");
+const small_formats = @import("small_formats.sig");
 const storage = @import("storage.sig");
 const db = @import("db_file");
 const pull = @import("json_pull");
@@ -50,19 +51,25 @@ pub const Options = struct {
     qualities: []const Quality = &.{.q4_k_m},
     /// For `merged`: the number type, or null to keep each tensor's own.
     weights: ?Type = null,
+    /// For `merged`, in its place: matrices in 8 or 4 bits, as other programs
+    /// read them. Those that are `measured` take the largest input of each
+    /// matrix from `importance`, a file that matrix_maker wrote.
+    small: ?small_formats.Kind = null,
     importance: ?[]const u8 = null,
     /// Largest size of one file; 0 for a single file (safetensors: 5 GB).
     split_bytes: u64 = 0,
     replace: bool = false,
     @"resume": bool = true,
     verify: bool = true,
-    /// Allows making new types from weights that are already rounded.
+    /// Allows making new types from weights that are already rounded, also
+    /// from the safetensors in 8 and 4 bits that are written here.
     requantize: bool = false,
     /// Leaves out the extra prediction layers.
     drop_extra: bool = false,
-    /// From a GGUF of a model made of experts to a GGUF: so many of 100 are
-    /// left out of each layer. Every tensor keeps its type, so nothing is
-    /// rounded again, and the file has no type in its name. An importance
+    /// From a model made of experts, GGUF to GGUF or safetensors to
+    /// safetensors: so many of 100 are left out of each layer. Every tensor
+    /// keeps its type, so nothing is rounded again, and a GGUF has no type in
+    /// its name. An importance
     /// matrix of the whole model loses the same experts and is written as
     /// NAME.imatrix.gguf, for making new types from the smaller file later.
     leave_out: u32 = 0,
@@ -115,6 +122,8 @@ pub const Error = error{
     TooFewExperts,
     SameName,
     ImportanceOld,
+    MeasureNeeded,
+    NothingToPack,
 } || experts.Error || disk.PathError || catalog.Error || convert.Error || gguf.WriteError || imatrix.Error || keys.Error || lora.Error || map.Error;
 
 pub const Job = struct {
@@ -139,6 +148,8 @@ pub const Job = struct {
     trouble: []const u8 = "",
     event: Event = .{ .phase = .loading },
     stopped: bool = false,
+    /// The source holds matrices of this kind, which are read as numbers.
+    unpacked: ?small_formats.Kind = null,
 
     pub fn init(options: Options, space: *storage.Storage, watcher: Watcher) Job {
         return .{ .options = options, .space = space, .watcher = watcher };
@@ -167,8 +178,8 @@ pub const Job = struct {
         for (o.name) |ch| if (ch < 32) return error.BadName;
         j.trouble = "";
         if (o.leave_out != 0) {
-            if (o.method != .gguf or !isGguf(o.source)) return error.NoExperts;
-            if (std.ascii.eqlIgnoreCase(o.name, lastPart(o.source)[0 .. lastPart(o.source).len - 5])) return error.SameName;
+            if (o.method != (if (isGguf(o.source)) Method.gguf else Method.merged)) return error.NoExperts;
+            if (o.method == .gguf) if (std.ascii.eqlIgnoreCase(o.name, lastPart(o.source)[0 .. lastPart(o.source).len - 5])) return error.SameName;
             // Its types are those of the source.
             o.qualities = &.{.f32};
         }
@@ -223,6 +234,12 @@ pub const Job = struct {
         return j.watcher.stop(j.watcher.context);
     }
 
+    /// Like `step`, for bytes that are only looked at.
+    fn looked(raw: *anyopaque, _: u64) bool {
+        const j: *Job = @ptrCast(@alignCast(raw));
+        return j.watcher.stop(j.watcher.context);
+    }
+
     // ---- reading ----
 
     fn isGguf(path: []const u8) bool {
@@ -232,6 +249,7 @@ pub const Job = struct {
         const o = &j.options;
         if (isGguf(o.source)) return error.SourceNotModel;
         try j.base.openFolder(o.source, j.space);
+        try j.unpack();
         if (o.adapter) |folder| {
             j.adapter = .{};
             try j.adapter.?.open(folder, &j.base, j.space);
@@ -242,10 +260,41 @@ pub const Job = struct {
         }
         try j.checkStop();
     }
+    /// Matrices in 8 or 4 bits, as compressed-tensors writes them, are opened
+    /// when that was asked for.
+    fn unpack(j: *Job) Error!void {
+        const text = catalog.readText(try j.space.print("{s}/config.json", .{j.options.source}), j.space) catch return;
+        const told = (json.Value.parse(text) orelse return).get("quantization_config") orelse return;
+        j.trouble = "quantization_config";
+        const kind = small_formats.readConfig(told) orelse return error.ModelQuantized;
+        if (!j.options.requantize) return error.ModelQuantized;
+        j.trouble = "";
+        try j.base.unpack(kind, j.space);
+        j.unpacked = kind;
+        try j.note("The matrices of this model are in {s} and were rounded once already.", .{kind.label()});
+    }
+    /// A JSON object with another value for a key, or without it.
+    fn edited(j: *Job, text: []const u8, name: []const u8, value: ?[]const u8) Error![]const u8 {
+        var w = pull.Writer.init(try j.space.take(u8, text.len + name.len + 16 + if (value) |v| v.len else 0));
+        w.beginObject();
+        var it = (json.Value.parse(text) orelse return error.ModelConfigBad).members();
+        while (it.next()) |m| if (!std.mem.eql(u8, m.key, name)) {
+            w.key(m.key);
+            w.raw(m.value.raw);
+        };
+        if (value) |v| {
+            w.key(name);
+            w.raw(v);
+        }
+        w.endObject();
+        return if (w.overflow) error.WorkspaceFull else w.bytes();
+    }
     fn readConfig(j: *Job) Error!void {
+        if (j.config != null) return;
         const path = try j.space.print("{s}/config.json", .{j.options.source});
         j.trouble = path;
-        const text = try catalog.readText(path, j.space);
+        const whole = try catalog.readText(path, j.space);
+        const text = if (j.unpacked == null) whole else try j.edited(whole, "quantization_config", null);
         j.config = try map.Config.read(text, &j.trouble);
         j.trouble = "";
         j.map_result = try map.build(&j.base, &j.config.?, j.options.drop_extra, &j.trouble, j.space);
@@ -326,12 +375,16 @@ pub const Job = struct {
             const window = c.get("sliding_window") != null and (c.arch == .llama or (c.arch.plain() and if (c.get("use_sliding_window")) |v| v.boolean() orelse false else false));
             if (window) try j.note("This model looks back over a limited window. Other programs may let it look back over the whole text.", .{});
             if (m.skipped > 0) try j.note("{d} tensors for pictures, sound or left-out layers are not part of a text model file.", .{m.skipped});
-            if (c.arch == .lfm3) for (o.qualities) |q| switch (q) {
-                .q4_k_m, .q4_k_s, .q6_k => {},
-                else => try j.note("The built-in LFM3 engine runs Q4_K and Q6_K files; {s} files are for other programs.", .{q.label()}),
-            } else for (o.qualities) |q| switch (q.base()) {
-                .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq4_nl, .iq4_xs => try j.note("The built-in engines cannot read {s} files; they are for other programs.", .{q.label()}),
-                else => {},
+            // The engine of the plain families opens every type (src/decoder).
+            const runs: ?[]const u8 = switch (c.arch) {
+                .lfm3 => "LFM3",
+                .qwen35 => "Qwen3.5",
+                .qwen4exp => "Qwen4",
+                .llama, .qwen2, .qwen3, .qwen2moe, .qwen3moe, .granitemoe => null,
+            };
+            if (runs) |engine| for (o.qualities) |q| switch (q) {
+                .q4_k_m, .q4_k_s, .q6_k => if (c.arch == .qwen4exp) try j.note("The built-in Qwen4 engine runs its own mixed files only; {s} files are for other programs.", .{q.label()}),
+                else => try j.note("The built-in {s} engine does not read {s} files; they are for other programs.", .{ engine, q.label() }),
             };
         }
         // (without some experts nothing is rounded, so nothing is weighed)
@@ -870,26 +923,242 @@ pub const Job = struct {
 
     // ---- safetensors ----
 
+    /// How a tensor of the new files is stored. A matrix in few bits becomes
+    /// several of the same source.
+    const Face = struct {
+        dtype: []const u8,
+        shape: [catalog.max_dims]u64 = @splat(1),
+        n_dims: u8,
+        source: u32,
+        /// What stands in it is only known once the matrix was looked at.
+        global: bool = false,
+    };
+    const Files = struct {
+        outs: []Out,
+        kinds: []Type,
+        bytes: []u64,
+        faces: []Face,
+        n: usize = 0,
+
+        fn add(l: *Files, out: Out, kind: Type, size: u64, face: Face) void {
+            l.outs[l.n] = out;
+            l.kinds[l.n] = kind;
+            l.bytes[l.n] = size;
+            l.faces[l.n] = face;
+            l.n += 1;
+        }
+    };
+    /// The largest number of a matrix, and of those that other programs join
+    /// it with: they must share the scale of all scales. Which, says
+    /// llm-compressor's observers/fused_mappings.py (Apache-2.0).
+    const Wholes = struct {
+        j: *Job,
+        converter: *convert.Converter,
+        /// By source tensor; below 0: not looked at yet.
+        all: []f32,
+
+        const joined = [_][]const []const u8{ &.{ "q_proj", "k_proj", "v_proj" }, &.{ "gate_proj", "up_proj" }, &.{ "w1", "w3" } };
+        fn one(l: *Wholes, index: u32) Error!f32 {
+            if (l.all[index] >= 0) return l.all[index];
+            const t = &l.j.base.tensors[index];
+            l.j.stage(t.name);
+            l.all[index] = try l.converter.largest(&.{ .name = t.name, .n_dims = 2, .dims = .{ t.cols(), t.rows(), 1, 1 }, .pieces = &.{.{ .tensor = index, .rows = t.rows() }} }, .{ .context = l.j, .step = &looked });
+            return l.all[index];
+        }
+        fn of(l: *Wholes, index: u32, kind: small_formats.Kind) Error!f32 {
+            var most = try l.one(index);
+            if (kind.scales() != .fp8) return most;
+            const full = l.j.base.tensors[index].name;
+            const module = small_formats.moduleOf(full, 2) orelse return most;
+            const at = (std.mem.lastIndexOfScalar(u8, module, '.') orelse return most) + 1;
+            for (joined) |list| for (list) |mine| if (std.mem.eql(u8, mine, module[at..])) {
+                for (list) |other| {
+                    const mark = l.j.space.mark();
+                    defer l.j.space.release(mark);
+                    const k = l.j.base.find(try l.j.space.print("{s}{s}.weight", .{ module[0..at], other })) orelse continue;
+                    most = @max(most, try l.one(k));
+                }
+            };
+            return most;
+        }
+    };
+
+    /// The codes, scales and sizes of one matrix.
+    fn addPacked(j: *Job, l: *Files, k: small_formats.Kind, name: []const u8, source: u32, most_input: ?f32) Error!void {
+        const t = &j.base.tensors[source];
+        const cols = t.cols();
+        const rows = t.rows();
+        const module = name[0 .. name.len - ".weight".len];
+        const row: small_formats.Row = .{ .kind = k, .number = switch (t.type.?) {
+            .bf16, .f16 => |x| x,
+            else => .f32,
+        } };
+        const piece = try j.space.take(convert.Piece, 1);
+        piece[0] = .{ .tensor = source, .rows = rows };
+        var out: Out = .{ .name = try j.space.print("{s}.{s}", .{ module, k.codesEnd() }), .n_dims = 2, .dims = .{ cols, rows, 1, 1 }, .pieces = piece, .packed_as = .{ .row = row, .part = .codes } };
+        l.add(out, .i8, rows * k.codes().rowBytes(cols), .{ .dtype = k.codes().dtype(), .shape = .{ rows, k.codes().width(cols), 1, 1, 1, 1 }, .n_dims = 2, .source = source });
+        const one_scale = k.group() == @as(usize, 0);
+        out.name = try j.space.print("{s}.weight_scale", .{module});
+        out.packed_as.?.part = .scales;
+        if (one_scale) {
+            // The scale of any row is that of all: one row is enough.
+            out.dims[1] = 1;
+            const first = try j.space.take(convert.Piece, 1);
+            first[0] = .{ .tensor = source, .rows = 1 };
+            out.pieces = first;
+        }
+        const scale_rows = if (one_scale) 1 else rows;
+        l.add(out, .i8, scale_rows * row.scaleBytes(@intCast(cols)), .{
+            .dtype = switch (k.scales()) {
+                .number => dtypeName(row.number),
+                .fp8 => "F8_E4M3",
+                .power => "U8",
+            },
+            .shape = if (one_scale) @splat(1) else .{ rows, row.groups(@intCast(cols)), 1, 1, 1, 1 },
+            .n_dims = if (one_scale) 1 else 2,
+            .source = source,
+        });
+        if (k.codes() == .packed4 or k.codes() == .packed8) {
+            const sizes = try j.space.take(u8, 16);
+            std.mem.writeInt(i64, sizes[0..8], @intCast(rows), .little);
+            std.mem.writeInt(i64, sizes[8..16], @intCast(cols), .little);
+            l.add(.{ .name = try j.space.print("{s}.weight_shape", .{module}), .n_dims = 1, .given = sizes }, .i64, 16, .{ .dtype = "I64", .shape = .{ 2, 1, 1, 1, 1, 1 }, .n_dims = 1, .source = source });
+        }
+        if (k.scales() == .fp8) l.add(.{ .name = try j.space.print("{s}.weight_global_scale", .{module}), .n_dims = 1, .given = try j.space.take(u8, 4) }, .f32, 4, .{ .dtype = "F32", .n_dims = 1, .source = source, .global = true });
+        if (most_input) |x| {
+            const number: Type = if (k == .nvfp4) .f32 else row.number;
+            const value: [1]f32 = .{if (k == .nvfp4) (small_formats.Row{ .kind = k, .whole = x }).global() else x / 448};
+            const room = try j.space.take(u8, if (number == .f32) 4 else 2);
+            try quantize.encodeRow(number, &value, room, null, null);
+            l.add(.{ .name = try j.space.print("{s}.{s}", .{ module, if (k == .nvfp4) "input_global_scale" else "input_scale" }), .n_dims = 1, .given = room }, number, room.len, .{ .dtype = dtypeName(number), .n_dims = 1, .source = source });
+        }
+    }
+
+    /// The largest number that went into each source matrix, by its place in
+    /// `base`, from an importance matrix of ours. 0: not known.
+    fn inputs(j: *Job) Error![]f32 {
+        const path = j.options.importance orelse return error.MeasureNeeded;
+        j.trouble = path;
+        try j.readConfig();
+        const all = try j.space.take(f32, j.base.tensors.len);
+        @memset(all, 0);
+        var m: imatrix.Matrix = .{};
+        defer m.close();
+        try m.open(path, j.space);
+        if (!m.hasLargest()) return error.MeasureNeeded;
+        for (j.map_result.?.tensors) |*t| {
+            if (t.pieces.len == 0 or t.n_dims < 2) continue;
+            const mark = j.space.mark();
+            defer j.space.release(mark);
+            const list = try m.largest(t.name, j.space) orelse continue;
+            for (t.pieces, 0..) |p, i| {
+                // One for each expert, or for all rows together. An expert
+                // that saw nothing gets what the others saw.
+                const x = if (list.len == t.pieces.len) list[i] else list[0];
+                all[p.tensor] = @max(all[p.tensor], if (x > 0) x else std.mem.max(f32, list));
+            }
+        }
+        j.trouble = "";
+        return all;
+    }
+
+    /// What is left of a tensor when experts go. Null: nothing.
+    const Cut = struct { name: []const u8, pieces: ?[]const convert.Piece = null, first: u64 = 0 };
+    const Leaving = struct {
+        all: u32,
+        stay: u32,
+        report: ?experts.Report,
+        routers: u32 = 0,
+        matrices: u32 = 0,
+
+        fn place(l: *const Leaving, layer: u32, expert: u64) Error!?u64 {
+            const r = if (l.report) |*r| r else return if (expert < l.stay) expert else null;
+            const kept = (r.of(layer) orelse return error.ExpertReport).kept;
+            return for (kept, 0..) |e, i| {
+                if (e == expert) break i;
+            } else null;
+        }
+    };
+    fn cut(j: *Job, l: *Leaving, t: *const catalog.Tensor) Error!?Cut {
+        const same: Cut = .{ .name = t.name };
+        const mark = "layers.";
+        const at = (std.mem.indexOf(u8, t.name, mark) orelse return same) + mark.len;
+        const dot = std.mem.indexOfScalarPos(u8, t.name, at, '.') orelse return same;
+        const layer = std.fmt.parseInt(u32, t.name[at..dot], 10) catch return same;
+        const inside = t.name[dot + 1 ..];
+        const list = ".experts.";
+        if (std.mem.indexOf(u8, inside, list)) |i| {
+            const from = i + list.len;
+            const end = std.mem.indexOfScalarPos(u8, inside, from, '.') orelse inside.len;
+            if (std.fmt.parseInt(u64, inside[from..end], 10)) |expert| {
+                if (expert >= l.all) return error.NoExperts;
+                l.matrices += 1;
+                const now = try l.place(layer, expert) orelse return null;
+                return .{ .name = try j.space.print("{s}{s}{d}{s}", .{ t.name[0 .. dot + 1], inside[0..from], now, inside[end..] }) };
+            } else |_| {}
+        }
+        const router = for ([_][]const u8{ "mlp.gate.weight", "block_sparse_moe.gate.weight", "block_sparse_moe.router.layer.weight" }) |x| {
+            if (std.mem.eql(u8, inside, x)) break true;
+        } else false;
+        // All experts in one tensor, one after the other.
+        const together = for ([_][]const u8{ list, "block_sparse_moe.input_linear.weight", "block_sparse_moe.output_linear.weight" }) |x| {
+            if (std.mem.indexOf(u8, inside, x) != null) break true;
+        } else false;
+        if (!router and !together) return same;
+        j.trouble = t.name;
+        if (t.n_dims != @as(u8, if (router) 2 else 3) or t.shape[0] != l.all) return error.NoExperts;
+        j.trouble = "";
+        if (router) l.routers += 1 else l.matrices += 1;
+        const rows = t.rows() / l.all;
+        const pieces = try j.space.take(convert.Piece, l.stay);
+        for (0..l.all) |e| if (try l.place(layer, e)) |i| {
+            pieces[@intCast(i)] = .{ .tensor = 0, .first = e * rows, .rows = rows };
+        };
+        return .{ .name = t.name, .pieces = pieces, .first = l.stay };
+    }
+    /// Whose experts, how many, and which of them.
+    fn leaving(j: *Job) Error!Leaving {
+        const o = &j.options;
+        try j.readConfig();
+        const c = &j.config.?;
+        const many: u32 = if (c.any(&.{ "num_local_experts", "num_experts" })) |v| std.math.cast(u32, v.int() orelse 0) orelse 0 else 0;
+        const used: u32 = if (c.get("num_experts_per_tok")) |v| std.math.cast(u32, v.int() orelse 0) orelse 0 else 0;
+        if (many == 0 or !experts.knows(c.arch.name())) return error.NoExperts;
+        if (j.watcher.experts) |tell| tell(j.watcher.context, many, used);
+        const stay = experts.staying(many, used, o.leave_out) orelse return error.TooFewExperts;
+        var l: Leaving = .{ .all = many, .stay = @intCast(stay), .report = null };
+        if (o.expert_report) |path| {
+            j.trouble = path;
+            const r = try experts.read(try catalog.readText(path, j.space), j.space);
+            var bytes: u64 = 0;
+            for (j.base.file_sizes) |s| bytes += s;
+            if (r.experts != many or r.used != used or r.stay != stay or r.made.bytes != bytes) return error.ExpertReport;
+            l.report = r;
+            j.trouble = "";
+        } else if (!o.plan_only) return error.ExpertReport;
+        return l;
+    }
+
     fn runMerged(j: *Job) Error!void {
         const o = &j.options;
-        if (o.weights) |w| switch (w) {
+        if (o.weights) |x| switch (x) {
             .f16, .bf16, .f32 => {},
             else => {
-                j.trouble = w.label();
+                j.trouble = x.label();
                 return error.TypeNotForThis;
             },
         };
         try j.openCheckpoint();
         const config_path = try j.space.print("{s}/config.json", .{o.source});
         const config_text = try catalog.readText(config_path, j.space);
-        const config = json.Value.parse(config_text) orelse {
+        if (json.Value.parse(config_text) == null) {
             j.trouble = config_path;
             return error.ModelConfigBad;
-        };
-        if (config.has("quantization_config") or (config.get("text_config") != null and config.get("text_config").?.has("quantization_config"))) {
-            j.trouble = "quantization_config";
-            return error.ModelQuantized;
         }
+        // (numbers that were unpacked are F32 only on their way here)
+        if (j.unpacked != null and o.weights == null and o.small == null) o.weights = .bf16;
+        const measured: ?[]const f32 = if (o.small) |k| if (k.measured()) try j.inputs() else null else null;
+        var gone: ?Leaving = if (o.leave_out != 0) try j.leaving() else null;
         const n = j.base.tensors.len;
         const order = try j.space.take(u32, n);
         for (order, 0..) |*x, i| x.* = @intCast(i);
@@ -898,35 +1167,86 @@ pub const Job = struct {
                 return if (list[a].file != list[b].file) list[a].file < list[b].file else list[a].offset < list[b].offset;
             }
         }.less);
-        const outs = try j.space.take(Out, n);
-        const kinds = try j.space.take(Type, n);
-        const bytes = try j.space.take(u64, n);
-        var total: u64 = 0;
+        const room_for = n * @as(usize, if (o.small != null) 5 else 1);
+        var list: Files = .{
+            .outs = try j.space.take(Out, room_for),
+            .kinds = try j.space.take(Type, room_for),
+            .bytes = try j.space.take(u64, room_for),
+            .faces = try j.space.take(Face, room_for),
+        };
+        var ignored = pull.Writer.init(if (o.small == null) &.{} else try j.space.take(u8, 64 + n * 200));
+        if (o.small != null) {
+            ignored.beginArray();
+            ignored.string("lm_head");
+        }
         var widest: u64 = 1;
-        for (order, outs, kinds, bytes) |index, *out, *kind, *size| {
+        var narrow: u32 = 0;
+        for (order) |index| {
             const t = &j.base.tensors[index];
-            const piece = try j.space.take(convert.Piece, 1);
-            piece[0] = .{ .tensor = index, .rows = t.rows() };
-            const number: ?Type = if (t.type) |k| switch (k) {
-                .f32, .f16, .bf16, .f64 => k,
-                else => null,
-            } else null;
-            out.* = .{ .name = t.name, .n_dims = 2, .dims = .{ t.cols(), t.rows(), 1, 1 }, .pieces = piece, .raw = number == null };
-            kind.* = if (number) |k| o.weights orelse k else .i8;
-            size.* = if (number == null) t.bytes else try kind.rowBytes(t.count());
-            if (size.* == 0) {
+            if (t.bytes == 0) {
                 j.trouble = t.name;
                 return error.EmptyTensor;
             }
             widest = @max(widest, t.cols());
-            total += size.*;
+            const left: Cut = if (gone) |*l| (try j.cut(l, t) orelse continue) else .{ .name = t.name };
+            const number: ?Type = if (t.type) |k| switch (k) {
+                .f32, .f16, .bf16, .f64 => k,
+                else => null,
+            } else null;
+            if (o.small) |k| if (number != null and left.pieces == null) if (small_formats.moduleOf(left.name, t.n_dims)) |module| {
+                const input: ?f32 = if (measured) |all| all[index] else null;
+                if (!small_formats.staysWhole(module) and k.fits(t.cols()) and (input == null or input.? > 0)) {
+                    try j.addPacked(&list, k, left.name, index, input);
+                    narrow += 1;
+                    continue;
+                }
+                if (!std.mem.eql(u8, module, "lm_head")) ignored.string(module);
+            };
+            const pieces: []convert.Piece = if (left.pieces) |p| @constCast(p) else try j.space.take(convert.Piece, 1);
+            if (left.pieces == null) pieces[0] = .{ .tensor = index, .rows = t.rows() } else for (pieces) |*p| {
+                p.tensor = index;
+            }
+            var face: Face = .{ .dtype = undefined, .shape = t.shape, .n_dims = t.n_dims, .source = index };
+            if (left.pieces != null) face.shape[0] = left.first;
+            const rows = if (left.pieces != null) t.rows() / t.shape[0] * left.first else t.rows();
+            // (what is not a number is copied, whole)
+            if (number == null and left.pieces != null) return error.NoExperts;
+            const kind: Type = if (number) |k| o.weights orelse if (t.pack != 0) Type.bf16 else k else .i8;
+            face.dtype = if (number == null) t.kind else dtypeName(kind);
+            list.add(.{ .name = left.name, .n_dims = 2, .dims = .{ t.cols(), rows, 1, 1 }, .pieces = pieces, .raw = number == null }, kind, if (number == null) t.bytes else try kind.rowBytes(t.cols() * rows), face);
         }
+        if (gone) |*l| {
+            if (l.routers == 0 or l.matrices == 0) return error.NoExperts;
+            try j.note("{d} of {d} experts stay in each of {d} layers.", .{ l.stay, l.all, l.routers });
+        }
+        if (o.small) |k| {
+            ignored.endArray();
+            if (ignored.overflow) return error.WorkspaceFull;
+            if (narrow == 0) {
+                j.trouble = k.label();
+                return error.NothingToPack;
+            }
+            try j.note("{d} matrices are written as {s}. Tables of words, norms and the last matrix stay as they are.", .{ narrow, k.label() });
+        }
+        const outs = list.outs[0..list.n];
+        const kinds = list.kinds[0..list.n];
+        const bytes = list.bytes[0..list.n];
+        const faces = list.faces[0..list.n];
+        var total: u64 = 0;
+        for (bytes) |size| total += size;
         const limit = if (o.split_bytes == 0) 5_000_000_000 else o.split_bytes;
         var ends: [catalog.max_files]usize = undefined;
         var count: usize = 0;
         var held: u64 = 0;
         for (bytes, 0..) |size, i| {
-            if (held > 0 and held + size > limit) {
+            // What belongs to one matrix stays together.
+            const begins = i == 0 or faces[i].source != faces[i - 1].source;
+            var with = size;
+            if (begins) for (bytes[i + 1 ..], faces[i + 1 ..]) |more, *face| {
+                if (face.source != faces[i].source) break;
+                with += more;
+            };
+            if (begins and held > 0 and held + with > limit) {
                 if (count + 1 == ends.len) return error.TooManyFiles;
                 ends[count] = i;
                 count += 1;
@@ -934,7 +1254,7 @@ pub const Job = struct {
             }
             held += size;
         }
-        ends[count] = n;
+        ends[count] = outs.len;
         count += 1;
 
         const files = try j.space.take(partial.Partial, count);
@@ -948,7 +1268,7 @@ pub const Job = struct {
         for (files, paths, headers, sections, ends[0..count], 1..) |*f, *path, *header, *sizes, end, no| {
             f.* = .{};
             path.* = if (count == 1) try j.space.print("{s}/model.safetensors", .{o.output}) else try j.space.print("{s}/model-{d:0>5}-of-{d:0>5}.safetensors", .{ o.output, no, count });
-            header.* = try j.tensorHeader(order[first..end], outs[first..end], kinds[first..end], bytes[first..end]);
+            header.* = try j.tensorHeader(outs[first..end], faces[first..end], bytes[first..end]);
             sizes.* = try j.space.take(u64, end - first + 1);
             sizes.*[0] = header.len;
             @memcpy(sizes.*[1..], bytes[first..end]);
@@ -978,6 +1298,8 @@ pub const Job = struct {
         j.tables = &(try j.space.take(quantize.Tables, 1))[0];
         j.tables.ready = false;
         var converter = try convert.Converter.init(&j.base, if (j.adapter) |*a| a else null, j.tables, o.threads, widest, j.space);
+        var wholes: Wholes = .{ .j = j, .converter = &converter, .all = try j.space.take(f32, if (o.small != null) n else 0) };
+        @memset(wholes.all, -1);
         errdefer for (files) |*f| f.discard();
         first = 0;
         for (files, paths, headers, sections, ends[0..count], 1..) |*f, path, header, sizes, end, no| {
@@ -989,10 +1311,16 @@ pub const Job = struct {
                 j.event.done += header.len;
                 section = 1;
             }
-            for (outs[first..end], kinds[first..end], 1..) |*t, kind, i| {
+            for (outs[first..end], kinds[first..end], faces[first..end], 1..) |*t, kind, *face, i| {
                 if (i < section) continue;
                 j.stage(t.name);
                 j.trouble = t.name;
+                if (t.packed_as) |*p| {
+                    if (p.row.needsWhole()) p.row.whole = try wholes.of(face.source, p.row.kind);
+                } else if (face.global) {
+                    const row: small_formats.Row = .{ .kind = o.small.?, .whole = try wholes.of(face.source, o.small.?) };
+                    std.mem.writeInt(u32, @constCast(t.given.?)[0..4], @bitCast(row.global()), .little);
+                }
                 try converter.write(t, kind, null, f, 0, .{ .context = j, .step = &step });
                 j.trouble = "";
             }
@@ -1005,8 +1333,8 @@ pub const Job = struct {
                 for (sizes, 0..) |size, i| {
                     j.trouble = if (i == 0) path else outs[first + i - 1].name;
                     j.stage(j.trouble);
-                    const kind: ?Type = if (i == 0 or outs[first + i - 1].raw) null else kinds[first + i - 1];
-                    try j.verifySection(f, i, at, size, size, room, kind);
+                    const plain = i > 0 and !outs[first + i - 1].raw and outs[first + i - 1].packed_as == null and outs[first + i - 1].given == null;
+                    try j.verifySection(f, i, at, size, size, room, if (plain) kinds[first + i - 1] else null);
                     at += size;
                 }
                 try f.seal();
@@ -1014,11 +1342,11 @@ pub const Job = struct {
                 defer check.close();
                 check.openList(&.{try j.space.print("{s}.partial", .{path})}, j.space) catch return error.VerifyFailed;
                 if (check.tensors.len != end - first) return error.VerifyFailed;
-                for (order[first..end], kinds[first..end], bytes[first..end]) |index, kind, size| {
-                    const t = &j.base.tensors[index];
+                for (outs[first..end], faces[first..end], bytes[first..end]) |*t, *face, size| {
                     const c = &check.tensors[check.find(t.name) orelse return error.VerifyFailed];
-                    if (c.bytes != size or !std.mem.eql(u64, c.dims(), t.dims()) or (c.type != kind and t.type == c.type and t.type != null and t.type.? != .i8 and kind != .i8)) return error.VerifyFailed;
+                    if (c.bytes != size or !std.mem.eql(u64, c.dims(), face.shape[0..face.n_dims]) or !std.mem.eql(u8, c.kind, face.dtype)) return error.VerifyFailed;
                 }
+                if (o.small) |k| try j.lookAgain(&check, k, outs[first..end], faces[first..end], &converter);
                 j.trouble = "";
                 j.event.phase = .exporting;
             } else try f.seal();
@@ -1052,9 +1380,56 @@ pub const Job = struct {
             if (w.overflow) return error.WorkspaceFull;
             try j.small("model.safetensors.index.json", w.bytes());
         }
-        try j.small("config.json", try j.withType(config_text));
+        var text = try j.withType(config_text);
+        if (j.unpacked != null) text = try j.edited(text, "quantization_config", null);
+        if (o.small) |k| {
+            var w = pull.Writer.init(try j.space.take(u8, ignored.bytes().len + 4096));
+            small_formats.writeConfig(&w, k, ignored.bytes());
+            if (w.overflow) return error.WorkspaceFull;
+            text = try j.edited(text, "quantization_config", w.bytes());
+        }
+        if (gone) |*l| for ([_][]const u8{ "num_local_experts", "num_experts" }) |name| if (json.Value.parse(text).?.has(name)) {
+            text = try j.edited(text, name, try j.space.print("{d}", .{l.stay}));
+        };
+        try j.small("config.json", text);
         for (side_files) |name| try j.copySide(name);
         try j.copyVectorFiles();
+    }
+
+    /// Reads the matrices of a new file as another program would and compares
+    /// some rows with those they were made of.
+    fn lookAgain(j: *Job, check: *catalog.Catalog, k: small_formats.Kind, outs: []const Out, faces: []const Face, converter: *convert.Converter) Error!void {
+        check.unpack(k, j.space) catch |err| return if (err == error.WorkspaceFull) err else error.VerifyFailed;
+        const wide: usize = @intCast(converter.rows[0].len / 2);
+        const back = converter.rows[0][0..wide];
+        const here = converter.rows[0][wide..];
+        for (outs, faces) |*t, *face| {
+            const p = t.packed_as orelse continue;
+            if (p.part != .codes) continue;
+            const source = &j.base.tensors[face.source];
+            j.trouble = t.name;
+            // What an adapter adds was seen by the check of the sections.
+            if (j.adapter) |*a| if (a.target(face.source) != null or a.replacement(face.source) != null) continue;
+            const mark = j.space.mark();
+            defer j.space.release(mark);
+            const module = t.name[0 .. std.mem.lastIndexOfScalar(u8, t.name, '.') orelse return error.VerifyFailed];
+            const index = check.find(try j.space.print("{s}.weight", .{module})) orelse return error.VerifyFailed;
+            const cols: usize = @intCast(source.cols());
+            const bytes = try j.space.take(u8, @intCast(try source.type.?.rowBytes(cols)));
+            for ([_]u64{ 0, source.rows() / 2, source.rows() - 1 }) |r| {
+                check.read(index, r * cols * 4, std.mem.sliceAsBytes(back[0..cols])) catch return error.VerifyFailed;
+                try j.base.read(face.source, r * bytes.len, bytes);
+                try quantize.decodeRow(source.type.?, bytes, here[0..cols]);
+                const n = if (p.row.kind.group()) |g| if (g == 0) cols else g else cols;
+                var most: f32 = 0;
+                for (back[0..cols], here[0..cols], 0..) |x, y, i| {
+                    if (i % n == 0) most = try small_formats.largest(here[i..][0..n]);
+                    // A quarter is more than the widest step of any kind; a
+                    // group far below the matrix's largest is lost in NVFP4.
+                    if (!(@abs(x - y) <= 0.3 * most + p.row.whole * 1e-4 + 1e-30)) return error.VerifyFailed;
+                }
+            }
+        }
     }
 
     const side_files = [_][]const u8{ "generation_config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json", "vocab.json", "merges.txt", "tokenizer.model", "chat_template.jinja", "chat_template.json", "preprocessor_config.json", "video_preprocessor_config.json", "processor_config.json" };
@@ -1068,7 +1443,7 @@ pub const Job = struct {
         };
     }
     /// The size field and JSON list at the start of a safetensors file.
-    fn tensorHeader(j: *Job, order: []const u32, outs: []const Out, kinds: []const Type, bytes: []const u64) Error![]const u8 {
+    fn tensorHeader(j: *Job, outs: []const Out, faces: []const Face, bytes: []const u64) Error![]const u8 {
         var need: usize = 256;
         for (outs) |*t| need += t.name.len * 6 + 220;
         const room = try j.space.take(u8, need);
@@ -1079,14 +1454,13 @@ pub const Job = struct {
         w.field("format", "pt");
         w.endObject();
         var at: u64 = 0;
-        for (order, outs, kinds, bytes) |index, *t, kind, size| {
-            const source = &j.base.tensors[index];
+        for (outs, faces, bytes) |*t, *face, size| {
             w.key(t.name);
             w.beginObject();
-            w.field("dtype", if (t.raw) source.kind else dtypeName(kind));
+            w.field("dtype", face.dtype);
             w.key("shape");
             w.beginArray();
-            for (source.dims()) |d| w.int(@intCast(d));
+            for (face.shape[0..face.n_dims]) |d| w.int(@intCast(d));
             w.endArray();
             w.key("data_offsets");
             w.beginArray();
@@ -1288,7 +1662,7 @@ pub fn describe(err: Error) []const u8 {
         error.Cancelled => "Cancelled. Unfinished files were removed.",
         error.AlreadyQuantized => "This GGUF is already quantized. Making another type from it rounds rounded numbers again; start from the 16 bit model, or allow requantizing.",
         error.AdapterIntoGguf => "An adapter cannot be merged into a GGUF file here. Quantized weights are already rounded, often more coarsely than the adapter's changes, and would be rounded a second time. Use the 16 bit safetensors model as the base, or export the adapter as its own GGUF.",
-        error.ModelQuantized => "The base model is stored quantized. Merging or converting would build on rounded weights; use the 16 bit version of the model.",
+        error.ModelQuantized => "The base model is stored quantized. Merging or converting would build on rounded weights; use the 16 bit version of the model. (FP8, INT8, INT4 and FP4 files of compressed-tensors can be opened if requantizing is allowed.)",
         error.AdapterNeeded => "This method needs an adapter.",
         error.AdapterNotForGguf => "This adapter cannot be written as a GGUF adapter; merge it into the model instead.",
         error.AdapterConfigBad => "adapter_config.json is missing a setting or holds a wrong one.",
@@ -1313,7 +1687,9 @@ pub fn describe(err: Error) []const u8 {
         error.TokenizerBad => "The tokenizer files cannot be read.",
         error.TokenizerUnsupported => "Tokenizers of this kind cannot be converted yet.",
         error.SourceNotModel, error.NoModelFiles => "No model was found there.",
-        error.NoExperts => "Experts can be left out of a GGUF file only, of a Mixtral, Qwen2, Qwen3 or Granite model that is made of them.",
+        error.NoExperts => "Experts can be left out of a Mixtral, Qwen2, Qwen3 or Granite model that is made of them, from GGUF to GGUF or from safetensors to safetensors.",
+        error.MeasureNeeded => "This format needs the largest input of every matrix. Make an importance matrix here first: it has them; those of other programs do not.",
+        error.NothingToPack => "This model has no matrix that can be written in this format.",
         error.TooFewExperts => "So many experts can not go: a token would no longer find as many as it is sent to.",
         error.SameName => "The file with fewer experts needs another name than the model.",
         error.ExpertReport => "The report about the experts is missing, damaged, or was made for another model or share.",
