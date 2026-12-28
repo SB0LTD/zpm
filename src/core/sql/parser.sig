@@ -8817,7 +8817,8 @@ pub fn Parser(comptime config: types.Config) type {
                     const raw = self.current.raw(self.source);
                     var lowered: [64]u8 = undefined;
                     if (raw.len > lowered.len) return error.Syntax;
-                    const option = std.ascii.lowerString(&lowered, raw);
+                    const option = lowered[0..raw.len];
+                    _ = std.ascii.lowerString(option, raw);
                     try self.advance();
                     _ = try self.comparison();
                     if (std.mem.eql(u8, option, "__pg__is_not_null")) return self.syntaxMessage(at, "option name \"{s}\" cannot be used in XMLTABLE", .{option});

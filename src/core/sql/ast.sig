@@ -702,7 +702,7 @@ fn defaultValue(comptime T: type) T {
 fn storeDefined(comptime F: type, comptime value: F, ptr: *F) void {
     if (comptime undefinedValue(F, value)) return;
     switch (@typeInfo(F)) {
-        .@"struct" => |info| if (info.layout != .@"packed") {
+        .@"struct" => |info| if (info.layout == .auto or info.layout == .@"extern") {
             inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
                 if (attrs.@"comptime") continue;
                 storeDefined(Field, @field(value, name), &@field(ptr.*, name));

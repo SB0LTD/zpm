@@ -21478,7 +21478,8 @@ pub fn Database(comptime config: Config) type {
                     var type_buffer: [64]u8 = undefined;
                     const raw = source[create.for_type.start..][0..create.for_type.len];
                     if (raw.len > type_buffer.len) return error.NameCapacity;
-                    const lowered = std.ascii.lowerString(&type_buffer, raw);
+                    const lowered = type_buffer[0..raw.len];
+                    _ = std.ascii.lowerString(lowered, raw);
                     // A built-in type, else a user type (round 4: base types).
                     // FOR TYPE takes a Typename: SQL aliases (int) too.
                     object.flags = if (types.typeByCatalogName(lowered) orelse types.typeByName(raw)) |data_type| types.typeOid(data_type) else (try self.namedTypeOid(raw)) orelse
@@ -54240,7 +54241,8 @@ pub fn Database(comptime config: Config) type {
                 var lowered: [64]u8 = undefined;
                 const raw = source[at..end];
                 if (raw.len > lowered.len) return error.UnsupportedStatement;
-                const name = std.ascii.lowerString(lowered[0..raw.len], raw);
+                const name = lowered[0..raw.len];
+                _ = std.ascii.lowerString(name, raw);
                 // A user type or a table's row type, by its value type. A
                 // domain's constraints have no place in a parameter here.
                 if (try self.namedTypeOid(raw)) |oid| {
@@ -56272,7 +56274,8 @@ pub fn Database(comptime config: Config) type {
                         var length: usize = 0;
                         while (length < word.len and std.ascii.isAlphabetic(word[length])) length += 1;
                         var upper: [16]u8 = undefined;
-                        const tag: []const u8 = if (length == 0 or length > upper.len) "" else if (types.same(word[0..length], "select")) "SELECT INTO" else std.ascii.upperString(&upper, word[0..length]);
+                        if (length <= upper.len) _ = std.ascii.upperString(upper[0..length], word[0..length]);
+                        const tag: []const u8 = if (length == 0 or length > upper.len) "" else if (types.same(word[0..length], "select")) "SELECT INTO" else upper[0..length];
                         if (tag.len == 0) return error.UnsupportedStatement;
                         return self.raiseWith(error.Syntax).message("{s} query does not return tuples", .{tag}).raise();
                     }
