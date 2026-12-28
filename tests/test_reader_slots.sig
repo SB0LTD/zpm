@@ -49,6 +49,28 @@ fn oneReader(_: ?*anyopaque) void {
     yielded_reader.store(true, .release);
     gate.unlockRead(1);
 }
+var turn: threads.PausableMutex = .{};
+var turns_refused: std.atomic.Value(u32) = .init(0);
+var turns_taken: std.atomic.Value(u32) = .init(0);
+var turn_count: u64 = 0;
+fn oneTurn(_: ?*anyopaque) void {
+    if (turn.lockUnlessPaused()) {
+        _ = turns_taken.fetchAdd(1, .acq_rel);
+        turn.unlock();
+    } else _ = turns_refused.fetchAdd(1, .acq_rel);
+}
+fn manyTurns(_: ?*anyopaque) void {
+    for (0..10000) |round| {
+        if (round % 2 == 0) turn.lock() else if (!turn.lockUnlessPaused()) return;
+        turn_count += 1;
+        turn.unlock();
+    }
+}
+/// Milliseconds of yields are enough here: any clock that goes on will do.
+var ticks: std.atomic.Value(i64) = .init(0);
+fn clock() i64 {
+    return ticks.fetchAdd(100000, .monotonic);
+}
 fn waitNonzero(word: *const std.atomic.Value(u32)) bool {
     for (0..100000) |_| {
         if (word.load(.acquire) != 0) return true;
@@ -110,6 +132,45 @@ pub fn main(init: std.process.Init) !void {
     gate.unlockWrite();
     try yielding.join();
     if (!waiting or !handed_off or !progressed) return error.CooperativeReaderHandoff;
+
+    // A writer that meets a long read gives up at its deadline and lets new
+    // readers in; it learns when that read has left, not a later one.
+    gate.lockRead(0);
+    if (gate.lockWriteUntil(&clock, clock() + 2000000)) return error.WriterEnteredBesideReader;
+    if (gate.writers.load(.acquire) != 0) return error.AbandonedWriterIntent;
+    const long = gate.holders();
+    if (long[0] == 0 or long[1] != 0) return error.LongReaderNotNamed;
+    if (!gate.tryLockRead(1)) return error.ReaderHeldByAbandonedWriter;
+    if (gate.awaitHolders(&long, 2)) return error.LongReaderReportedGone;
+    gate.unlockRead(0);
+    gate.lockRead(0);
+    if (!gate.awaitHolders(&long, 0)) return error.LaterReaderTakenForLong;
+    gate.unlockRead(0);
+    gate.unlockRead(1);
+    if (!gate.lockWriteUntil(&clock, clock())) return error.WriterRefusedFreeGate;
+    gate.unlockWrite();
+
+    // A paused holder sends away the threads that wait for its mutex, those
+    // asleep on it too, and only until it goes on.
+    turn.lock();
+    var refused: threads.Thread = .{};
+    refused.start(&oneTurn, null) catch |err| { turn.unlock(); return err; };
+    for (0..200) |_| threads.yieldProcessor();
+    turn.pause();
+    try refused.join();
+    if (turns_refused.load(.acquire) != 1 or turns_taken.load(.acquire) != 0) return error.PausedMutexHeldWaiter;
+    turn.proceed();
+    var taken: threads.Thread = .{};
+    taken.start(&oneTurn, null) catch |err| { turn.unlock(); return err; };
+    for (0..200) |_| threads.yieldProcessor();
+    turn.unlock();
+    try taken.join();
+    if (turns_refused.load(.acquire) != 1 or turns_taken.load(.acquire) != 1 or !turn.tryLock()) return error.PausableMutexOwnership;
+    turn.unlock();
+    var turners: [4]threads.Thread = @splat(.{});
+    for (&turners) |*thread| try thread.start(&manyTurns, null);
+    for (&turners) |*thread| try thread.join();
+    if (turn_count != 40000) return error.PausableMutexExclusion;
 
     var owners: [6]Owner = undefined;
     var workers: [8]threads.Thread = @splat(.{});
