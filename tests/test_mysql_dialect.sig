@@ -516,6 +516,14 @@ fn postgresUntouched() !void {
     if (second.execute("SELECT * FROM missing", &result)) |_| return error.InvalidStatementAccepted else |_| {}
     if (second.execute("SELECT 1", &result)) |_| return error.FailedBlockAccepted else |err| try check(err == error.TransactionFailed);
     try runOn(&second, "ROLLBACK");
+    // Its BOOLEAN column takes what a MySQL client sends for one.
+    try runOn(&second, "CREATE TABLE pg_flags (id bigint PRIMARY KEY, active boolean, label text)");
+    try run("INSERT INTO pg_flags VALUES (1, 0, 'off'), (2, 1, 'on'), (3, TRUE, 'word'), (4, 2 - 2, 'sum'), (5, NULL, 'none')");
+    try run("UPDATE pg_flags SET active = 1 WHERE id = 1");
+    try run("INSERT INTO pg_flags VALUES (2, 0, 'again') ON DUPLICATE KEY UPDATE active = 0");
+    try expectOn(&second, "SELECT string_agg(coalesce(active::text, '-'), ',' ORDER BY id) FROM pg_flags", "true,false,true,false,-");
+    try expect("SELECT COUNT(*) FROM pg_flags WHERE active = 1", "2");
+    try run("DROP TABLE pg_flags");
 }
 
 pub fn main() !void {

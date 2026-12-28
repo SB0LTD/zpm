@@ -3434,6 +3434,8 @@ pub const Translator = struct {
                 }
                 try self.convert(expr, target);
             },
+            // BOOLEAN of a table PostgreSQL made: MySQL clients send 0 and 1.
+            .boolean => if (expr.literal != .string and class != .unknown) try self.convert(expr, .boolean),
             .json => {
                 if (expr.literal == .string) return;
                 if (class.textual()) {
