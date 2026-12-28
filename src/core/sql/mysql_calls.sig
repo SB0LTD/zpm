@@ -595,7 +595,7 @@ fn special(self: *Translator, name: []const u8, start: usize) Error!?Expr {
                 if (digits > 6) return self.fail(error.InvalidParameterValue, "Too-big precision specified for '{s}'. Maximum is 6", .{name});
             }
             try self.expectSymbol(.rparen);
-            return clock(self, start, switch (which) {
+            return try clock(self, start, switch (which) {
                 .SYSDATE => .wall,
                 .CURTIME, .CURRENT_TIME => .time,
                 .UTC_TIMESTAMP => .utc,
@@ -960,7 +960,7 @@ fn special(self: *Translator, name: []const u8, start: usize) Error!?Expr {
         },
         .USER, .CURRENT_USER, .SESSION_USER, .SYSTEM_USER => {
             try read(self, &args);
-            return account(self, start);
+            return try account(self, start);
         },
         .VERSION => {
             try read(self, &args);
