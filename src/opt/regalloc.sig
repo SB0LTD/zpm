@@ -127,6 +127,8 @@ fn isLate(f: *const Func, v: V, k: u32, cfg_: Config) bool {
         .mulhu, .mulhs => k == 1,
         .selcc => k == 1,
         .fma => k >= 1,
+        .swap, .fetchadd => k == 0,
+        .cas => k <= 1,
         .hadd => true,
         .fneg, .fabs => true,
         else => false,
@@ -435,6 +437,15 @@ fn constraints(r: *Ra, conf: Config) Error!void {
                     const hi = i.op == .urem or i.op == .srem or i.op == .mulhu or i.op == .mulhs;
                     r.addTie(v, none, if (hi) rdx else rax, w);
                     r.addTie(i.a, none, rax, w);
+                },
+                .cas => {
+                    r.hold(rax, .{ .start = p + late, .end = p + late, .next = 0 });
+                    r.addTie(v, none, rax, w);
+                    r.addTie(i.c, none, rax, w);
+                },
+                .swap, .fetchadd => {
+                    r.addTie(v, i.c, 0, w);
+                    r.addTie(i.c, v, 0, w);
                 },
                 .shl, .shr, .sar => if (i.b != none and !conf.bmi2) {
                     r.hold(rcx, .{ .start = p + late, .end = p + def_at, .next = 0 });

@@ -952,7 +952,7 @@ fn visitInst(p: *Pass, v: V) Error!bool {
         if (f.insts[v].op == .nop) return true;
     }
     const i = &f.insts[v];
-    if (i.op == .load or i.op == .store or i.op == .memcpy or i.op == .memmove or i.op == .memset or i.op == .call)
+    if (i.op == .load or i.op == .store or i.op == .memcpy or i.op == .memmove or i.op == .memset or i.op == .call or i.op.isAtomic())
         return (try visitMemory(p, v)) or changed;
     if (!i.op.isPure()) return changed;
     if (i.op.commutes() and i.b != none and i.a > i.b) std.mem.swap(V, &i.a, &i.b);

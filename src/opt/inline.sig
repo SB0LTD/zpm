@@ -71,6 +71,8 @@ pub fn possible(f: *const Func, call: V, g: Body) bool {
                 } else return false;
             }
         },
+        // It asks about its own call.
+        .frame => return false,
         else => {},
     };
     return true;

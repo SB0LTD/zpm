@@ -235,6 +235,14 @@ pub fn interpret(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32) (Fa
                     try m.store(addr, i.ty, c);
                     continue;
                 },
+                .fence => continue,
+                .swap, .fetchadd, .cas => {
+                    const at: i64 = @bitCast(a[0]);
+                    r = try m.load(at, i.ty);
+                    if (i.op == .swap) try m.store(at, i.ty, c);
+                    if (i.op == .fetchadd) try m.store(at, i.ty, .{ r[0] +% c[0], 0, 0, 0 });
+                    if (i.op == .cas and mask(c, i.ty)[0] == r[0]) try m.store(at, i.ty, y);
+                },
                 .call => {
                     const ar = f.args(v);
                     var sum: u64 = i.aux;
@@ -435,6 +443,23 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: emit.Config, in: Inputs
             .setcc => try c.gp(i.d, .i8, @intFromBool(try c.test_(i.cc, i.float))),
             .cmov => try c.gp(i.d, i.ty, if (try c.test_(i.cc, i.float)) (try c.arg(i.b, i.ty))[0] else c.r[i.d][0]),
             .xchg => std.mem.swap(Val, &c.r[i.d], &c.r[i.a]),
+            .xchg_mem, .xadd_mem => {
+                const at = c.addr(i.b.mem);
+                const old = try c.m.load(at, i.ty);
+                const x = c.r[i.d][0];
+                try c.gp(i.d, i.ty, old[0]);
+                try c.m.store(c.addr(i.b.mem), i.ty, .{ if (i.op == .xchg_mem) x else x +% old[0], 0, 0, 0 });
+                if (at != c.addr(i.b.mem)) return error.BadRegister;
+                if (i.op == .xadd_mem) c.flags = .none;
+            },
+            .cas_mem => {
+                const at = c.addr(i.b.mem);
+                const old = try c.m.load(at, i.ty);
+                if (i.a == 0) return error.BadRegister;
+                if (old[0] == mask(c.r[0], i.ty)[0]) try c.m.store(at, i.ty, c.r[i.a]) else try c.gp(0, i.ty, old[0]);
+                c.flags = .none;
+            },
+            .mfence => {},
             .jmp => pc = p.labels[i.aux],
             .jcc => if (try c.test_(i.cc, i.float)) {
                 pc = p.labels[i.aux];
@@ -605,6 +630,19 @@ const Gen = struct {
     fn expr(g: *Gen, ty: Ty, d: u32) ir.Error!V {
         if (d == 0) return g.leaf(ty);
         const n = d - 1;
+        if (ty.isInt() and g.r.uintLessThan(u32, 24) == 0) {
+            const op = ([_]ir.Op{ .swap, .fetchadd, .cas })[g.r.uintLessThan(usize, 3)];
+            const c = try g.expr(ty, n);
+            const b = if (op == .cas) try g.expr(ty, n) else none;
+            if (g.r.boolean()) _ = try g.add(.{ .op = .fence, .imm = g.r.uintLessThan(u32, 2) });
+            var a: V = undefined;
+            const k = g.r.uintLessThan(usize, g.nl);
+            if (g.r.boolean() and k >= g.fixed and g.locals[k].ty == ty) a = try g.addrOf(g.locals[k].slot) else {
+                const p = try g.place(ty);
+                a = try g.add(.{ .op = .lea, .ty = .i64, .a = p.a, .b = p.i, .scale = p.s, .imm = p.o });
+            }
+            return g.add(.{ .op = op, .ty = ty, .a = a, .b = b, .c = c });
+        }
         const pick = g.r.uintLessThan(u32, 16);
         if (pick < 2) return g.leaf(ty);
         if (pick == 2) {

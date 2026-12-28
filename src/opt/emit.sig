@@ -51,6 +51,10 @@ pub const Op = enum(u8) {
     setcc,
     cmov,
     xchg, // a, d
+    xchg_mem, // d <-> b
+    xadd_mem, // d <- b, b <- b + d
+    cas_mem, // b <- a if b is rax; rax <- b
+    mfence,
     // control
     jmp, // aux: block
     jcc,
@@ -584,6 +588,23 @@ fn E(comptime Sink: type) type {
                     }
                     try e.flush();
                 },
+                .swap, .fetchadd => {
+                    const m: Arg = .{ .mem = try e.address(i.a, none, 0, 0) };
+                    try e.copy(i.ty, d, try e.reg(i.c));
+                    try e.out(.{ .op = if (i.op == .swap) .xchg_mem else .xadd_mem, .ty = i.ty, .d = d, .b = m });
+                },
+                .cas => {
+                    const m: Arg = .{ .mem = try e.address(i.a, none, 0, 0) };
+                    const x = try e.reg(i.b);
+                    try e.copy(i.ty, ra.rax, try e.reg(i.c));
+                    try e.out(.{ .op = .cas_mem, .ty = i.ty, .a = x, .b = m });
+                    try e.copy(i.ty, d, ra.rax);
+                },
+                .fence => if (i.imm != 0) try e.out(.{ .op = .mfence }),
+                .frame => if (i.imm == 0)
+                    try e.out(.{ .op = .mov, .ty = .i64, .d = d, .b = .{ .mem = .{ .base = ra.rbp, .disp = 8 } } })
+                else
+                    try e.copy(.i64, d, ra.rbp),
                 .br => {},
                 .ret => {
                     const ar = f.rets(v);

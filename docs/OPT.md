@@ -39,5 +39,4 @@ on memory and on every call. `sig build test-opt` runs 300 of them.
 
 - Other processors than x86-64.
 - Vector shifts, comparisons and minimum/maximum; loops with more than one block.
-- Operations on 128-bit integers and atomics: the Sig compiler sends functions with those to its
-  older code generator.
+- 128-bit values: the front end splits an integer into two halves. There is no 16-byte atomic.

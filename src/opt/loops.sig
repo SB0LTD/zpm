@@ -129,7 +129,9 @@ pub fn hoist(f: *Func, s: *Scratch) Error!bool {
                         ns += 1;
                     }
                 },
-                else => {},
+                else => |op| if (op.isAtomic()) {
+                    wild = true;
+                },
             };
         }
         var pre = outside;

@@ -24,6 +24,10 @@
 //!   load             base      index    -        address: base + (index << scale) + imm
 //!   store            base      index    value    ty: the value's type
 //!   lea              base      index    -        the address itself
+//!   swap fetchadd    address   -        value    in one step for all threads; the result is what was there
+//!   cas              address   new      expected writes `new` if `expected` is there; what was there
+//!   fence            -         -        -        no memory access moves across; imm != 0: in the processor too
+//!   frame            -         -        -        imm 0: the return address, 1: the frame's own
 //!   call             target    -        -        extra (see Call); aux: symbol when target is none
 //!   callres          call      -        -        the call's second result
 //!   phi              -         -        -        aux: extra index of the inputs, one per predecessor
@@ -197,6 +201,11 @@ pub const Op = enum(u8) {
     memcpy, // a: to, b: from, c: length (none: imm)
     memmove,
     memset, // a: to, b: byte value, c: length (none: imm)
+    swap,
+    fetchadd,
+    cas,
+    fence,
+    frame,
     // calls
     call,
     callres,
@@ -234,6 +243,7 @@ pub const Op = enum(u8) {
     pub fn isPure(op: Op) bool {
         return switch (op) {
             .nop, .param, .load, .store, .memcpy, .memmove, .memset, .call, .callres, .phi => false,
+            .swap, .fetchadd, .cas, .fence => false,
             .udiv, .sdiv, .urem, .srem => false, // may trap; see Func.isSafe
             .cmpf, .testf, .fcmpf, .setcc, .selcc, .reload, .spill, .copy => false,
             else => !op.isTerm(),
@@ -242,7 +252,14 @@ pub const Op = enum(u8) {
     pub fn hasEffect(op: Op) bool {
         return switch (op) {
             .store, .memcpy, .memmove, .memset, .call, .spill, .cmpf, .testf, .fcmpf => true,
-            else => op.isTerm(),
+            else => op.isTerm() or op.isAtomic(),
+        };
+    }
+    /// Other threads may change any memory they can reach at this point.
+    pub fn isAtomic(op: Op) bool {
+        return switch (op) {
+            .swap, .fetchadd, .cas, .fence => true,
+            else => false,
         };
     }
 };
