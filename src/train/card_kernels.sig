@@ -307,17 +307,41 @@ pub const list = struct {
         for (0..a.n[1]) |row| sum += fromBrain(at(u16, a.p[0])[row * a.n[0] + i]);
         at(f32, a.p[1])[i] += sum;
     }
-    /// out = x + y. p: x, y, out.
+    /// out = x + y. p: x (0: nothing), y, out. n0: 1 when y is taken f0 times.
     pub fn plus(i: u32, a: Args) void {
-        at(f32, a.p[2])[i] = at(f32, a.p[0])[i] + at(f32, a.p[1])[i];
+        var y = at(f32, a.p[1])[i];
+        if (a.n[0] != 0) y *= a.f[0];
+        at(f32, a.p[2])[i] = if (a.p[0] != 0) at(f32, a.p[0])[i] + y else y;
     }
-    /// out = silu(g) u, bf16 with zeros past the width. p: g, u, out.
+    /// x f0 is kept between -f1 and f1 by a tanh, and divided by f0 again.
+    /// p: x.
+    pub fn bound(i: u32, a: Args) void {
+        const x = &at(f32, a.p[0])[i];
+        x.* = a.f[1] * tanh(x.* * a.f[0] / a.f[1]) / a.f[0];
+    }
+    /// The way back, from what `bound` made with f0 = 1. p: that, the pull on
+    /// it and then on x (bf16). f0: the bound.
+    pub fn bound_back(i: u32, a: Args) void {
+        const y = at(f32, a.p[0])[i] / a.f[0];
+        const d = &at(u16, a.p[1])[i];
+        d.* = toBrain(fromBrain(d.*) * (1 - y * y));
+    }
+    inline fn tanh(x: f32) f32 {
+        return 1 - 2 / (exp(2 * x) + 1);
+    }
+    /// The tanh in gelu, and what is in it: `gelu_pytorch_tanh`.
+    inline fn geluTanh(x: f32) f32 {
+        return tanh(0.7978845608028654 * (x + 0.044715 * x * x * x));
+    }
+    /// out = silu(g) u, bf16 with zeros past the width; with n0 1 gelu(g) u.
+    /// p: g, u, out.
     pub fn gate(i: u32, a: Args) void {
         const g = fromBrain(at(u16, a.p[0])[i]);
-        at(u16, a.p[2])[i] = toBrain(g / (1 + exp(-g)) * fromBrain(at(u16, a.p[1])[i]));
+        const bent = if (a.n[0] != 0) 0.5 * g * (1 + geluTanh(g)) else g / (1 + exp(-g));
+        at(u16, a.p[2])[i] = toBrain(bent * fromBrain(at(u16, a.p[1])[i]));
     }
     /// p: g, u, dz (f32), dg, du. n: width, line of what is bf16, 1 for du as
-    /// f32 without gaps.
+    /// f32 without gaps, 1 for gelu.
     pub fn gate_back(i: u32, a: Args) void {
         const c = i % a.n[1];
         const from = @as(u64, i / a.n[1]) * a.n[0] + c;
@@ -326,9 +350,16 @@ pub const list = struct {
         if (c < a.n[0]) {
             const g = fromBrain(at(u16, a.p[0])[i]);
             const d = at(f32, a.p[2])[from];
-            const s = 1 / (1 + exp(-g));
-            du = d * g * s;
-            dg = d * fromBrain(at(u16, a.p[1])[i]) * s * (1 + g * (1 - s));
+            const u = fromBrain(at(u16, a.p[1])[i]);
+            if (a.n[3] != 0) {
+                const t = geluTanh(g);
+                du = d * 0.5 * g * (1 + t);
+                dg = d * u * 0.5 * (1 + t + g * (1 - t * t) * 0.7978845608028654 * (1 + 0.134145 * g * g));
+            } else {
+                const s = 1 / (1 + exp(-g));
+                du = d * g * s;
+                dg = d * u * s * (1 + g * (1 - s));
+            }
         }
         at(u16, a.p[3])[i] = toBrain(dg);
         if (a.n[2] == 0) {
@@ -470,6 +501,7 @@ pub const list = struct {
     }
     /// The pull on each score, times the factor. p: scores, segments, what
     /// `tops` made, pulls, their means, out (bf16). n: tokens, line of out.
+    /// f0: factor; f1: what `bound` kept the scores within, or 0.
     pub fn score_pulls(i: u32, a: Args) void {
         const c = i % a.n[1];
         const row: u64 = i / a.n[1];
@@ -477,6 +509,10 @@ pub const list = struct {
         if (c < a.n[0] and seenBy(a.p[1], row, c)) {
             const from = row * a.n[0] + c;
             y = exp(at(f32, a.p[0])[from] * a.f[0] - at(f32, a.p[2])[row]) * (at(f32, a.p[3])[from] - at(f32, a.p[4])[row]) * a.f[0];
+            if (a.f[1] != 0) {
+                const near = at(f32, a.p[0])[from] * a.f[0] / a.f[1];
+                y *= 1 - near * near;
+            }
         }
         at(u16, a.p[5])[i] = toBrain(y);
     }

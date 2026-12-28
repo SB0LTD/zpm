@@ -37,6 +37,8 @@ test {
     _ = matrix;
     _ = eyes;
     _ = @import("delta.sig");
+    _ = @import("experts.sig");
+    _ = @import("pieces.sig");
     _ = random;
     _ = memory;
     _ = files;

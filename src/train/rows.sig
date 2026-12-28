@@ -627,8 +627,12 @@ pub const Rows = struct {
             n = try w.encode(s[from..at], r.tokens[0 .. r.tokens.len - 2], n);
             if (marks.len > 0) {
                 var byte = from;
+                // A blank that the tokenizer puts before a text is not in it.
+                var extra: usize = if (w.pieces) |p| @intFromBool(p.leadsAt(start)) else 0;
                 for (r.tokens[start..n], start..) |*t, i| {
-                    const end: usize = @min(at, byte + @max(1, w.sizes[t.*]));
+                    const own = @max(1, w.sizes[t.*]) - extra;
+                    extra = 0;
+                    const end: usize = @min(at, byte + @max(1, own));
                     var said = false;
                     var asked = false;
                     for (marks[byte..end]) |m| {
@@ -639,7 +643,7 @@ pub const Rows = struct {
                         t.* |= learned;
                         after = i + 1;
                     } else if (asked) after = null;
-                    byte = end;
+                    byte = @min(at, byte + own);
                 }
             }
             const x = sign orelse return n;
@@ -656,6 +660,9 @@ pub const Rows = struct {
                 }
             }
             at += x.text.len;
+            if (x.strips) while (at < s.len and std.ascii.isWhitespace(s[at])) {
+                at += 1;
+            };
             from = at;
         }
     }

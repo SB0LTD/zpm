@@ -206,7 +206,7 @@ fn again(m: *model.Model(f32), line: *const model.Line) !void {
     const s = &m.shape;
     // The made-up one has a few layers only.
     const limits = if (s.layers >= 24) of_real else of_made_up;
-    if (train.card_model.refusal(s)) |why| {
+    if (train.card_model.refusal(s, n, false)) |why| {
         print("the card does not take it: {s}\n", .{why});
         good = false;
         return;

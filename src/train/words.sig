@@ -10,6 +10,7 @@ const index = @import("tokenizer_index");
 const unicode = @import("unicode");
 const Value = @import("json.sig").Value;
 const Memory = @import("memory.sig").Memory;
+const older = @import("pieces.sig");
 
 const Vocabulary = index.VocabularyIndex(1 << 18, 1 << 19);
 const Merges = index.MergeIndex(1 << 19, 2048);
@@ -29,7 +30,8 @@ const Cut = enum {
     gpt2_digits,
 };
 /// `sign`: no text, it only steers the model.
-const Added = struct { text: []const u8, id: u32, sign: bool = false };
+/// `strips`: the blanks and line ends behind it are not read.
+const Added = struct { text: []const u8, id: u32, sign: bool = false, strips: bool = false };
 
 pub const Words = struct {
     vocabulary: *Vocabulary = undefined,
@@ -54,6 +56,9 @@ pub const Words = struct {
     around: [2][4]u32 = undefined,
     arounds: [2]u8 = .{ 0, 0 },
     template: []const u8 = "",
+    /// The older kind, which spells in bytes; then there are no `vocabulary`
+    /// and no `merges`.
+    pieces: ?*older.Pieces = null,
     /// What cannot be used, for the message.
     trouble: []const u8 = "",
 
@@ -78,13 +83,17 @@ pub const Words = struct {
         const file = Value.parse(main);
         const model = file.get("model");
         if (!file.there() or !model.get("vocab").isObject()) return w.no("vocabulary", error.TokenizerBroken);
-        if ((model.get("type").there() and !model.get("type").is("BPE")) or model.get("byte_fallback").yes(false)) return w.no("its kind is not one of GPT-2, Llama 3 and Qwen", error.TokenizerUnsupported);
+        if (model.get("type").there() and !model.get("type").is("BPE")) return w.no("its kind is not one of GPT-2, Llama 2, Llama 3, Gemma and Qwen", error.TokenizerUnsupported);
+        const spelled = model.get("byte_fallback").yes(false);
         w.whole = model.get("ignore_merges").yes(false);
-        try w.normalizer(file.get("normalizer"));
-        try w.cutter(file.get("pre_tokenizer"));
+        const leads = if (spelled) older.leadsOf(file) orelse return w.no("way of treating blanks", error.TokenizerUnsupported) else .none;
+        if (!spelled) {
+            try w.normalizer(file.get("normalizer"));
+            try w.cutter(file.get("pre_tokenizer"));
+        }
 
         // The vocabulary by number, then as the index wants it.
-        const most = 1 << 18;
+        const most: usize = if (spelled) 1 << 19 else 1 << 18;
         const texts = try memory.take([]const u8, most);
         const room = try memory.take(u8, main.len + (4 << 20));
         var used: usize = 0;
@@ -108,7 +117,7 @@ pub const Words = struct {
             const s = t.get("content").text(room[used..]) catch return w.no("added tokens", error.TokenizerBroken);
             if (s.len == 0) continue;
             if (s.ptr == room[used..].ptr) used += s.len;
-            w.added[n_added] = .{ .text = s, .id = @intCast(id), .sign = t.get("special").yes(false) };
+            w.added[n_added] = .{ .text = s, .id = @intCast(id), .sign = t.get("special").yes(false), .strips = t.get("rstrip").yes(false) };
             n_added += 1;
             w.starts[s[0]] = true;
             texts[@intCast(id)] = s;
@@ -117,6 +126,34 @@ pub const Words = struct {
         w.added = w.added[0..n_added];
 
         const merges = model.get("merges");
+        if (spelled) {
+            const skip = try memory.take(bool, count);
+            for (w.added) |a| skip[a.id] = a.sign;
+            w.pieces = &(try memory.take(older.Pieces, 1))[0];
+            w.pieces.?.* = try .init(memory, texts[0..count], skip, leads, if (model.get("unk_token").isString()) w.special(model.get("unk_token").word()) else null);
+            w.sizes = try memory.take(u16, count);
+            for (texts[0..count], w.sizes) |t, *s| {
+                if (t.len > 0xffff) return w.no("a very long token", error.TokenizerUnsupported);
+                s.* = @intCast(older.Pieces.sizeOf(t));
+            }
+            for (w.added) |a| w.sizes[a.id] = @intCast(a.text.len);
+            var number: usize = 0;
+            var all = merges.items();
+            while (all.next()) |m| : (number += 1) {
+                var both: [2][1024]u8 = undefined;
+                if (m.isString()) {
+                    const s = m.text(&both[0]) catch return w.no("merges", error.TokenizerBroken);
+                    const gap = std.mem.indexOfScalarPos(u8, s, 1, ' ') orelse return w.no("merges", error.TokenizerBroken);
+                    try w.pieces.?.learn(s[0..gap], s[gap + 1 ..], number);
+                } else {
+                    var half = m.items();
+                    const one = (half.next() orelse Value{}).text(&both[0]) catch return w.no("merges", error.TokenizerBroken);
+                    const two = (half.next() orelse Value{}).text(&both[1]) catch return w.no("merges", error.TokenizerBroken);
+                    try w.pieces.?.learn(one, two, number);
+                }
+            }
+            return w.settings(memory, file, config, template, room[used..]);
+        }
         var size: usize = used + 64 * most;
         for (texts[0..count]) |t| size += t.len + 32;
         size += merges.raw.len + 8 * most * 4;
@@ -169,12 +206,13 @@ pub const Words = struct {
         w.vocabulary.build(w.source(), .{ .present = true, .element_type = 8, .count = count }) catch return w.no("vocabulary", error.TokenizerUnsupported);
         w.merges.build(w.source(), .{ .present = true, .element_type = 8, .count = merges_n, .data_offset = merges_at }, w.vocabulary) catch return w.no("merges", error.TokenizerUnsupported);
         if (plain == 0) return w.no("vocabulary", error.TokenizerBroken);
-
+        return w.settings(memory, file, config, template, room[used..]);
+    }
+    /// What the second file says, and what stands around every text.
+    fn settings(w: *Words, memory: *Memory, file: Value, config: []const u8, template: []const u8, room: []u8) Error!void {
         const c = Value.parse(config);
-        w.bos_text = nameOf(c.get("bos_token"), room[used..]);
-        used += w.bos_text.len;
-        w.eos_text = nameOf(c.get("eos_token"), room[used..]);
-        used += w.eos_text.len;
+        w.bos_text = nameOf(c.get("bos_token"), room);
+        w.eos_text = nameOf(c.get("eos_token"), room[w.bos_text.len..]);
         w.bos = w.special(w.bos_text);
         w.eos = w.special(w.eos_text);
         if (w.bos != null) {
@@ -216,18 +254,19 @@ pub const Words = struct {
             }
         };
         const k: By = .{ .h = h };
-        if (!std.mem.eql(u8, k.text("tokenizer.ggml.model"), "gpt2")) return w.no("its kind is not one of GPT-2, Llama 3 and Qwen", error.TokenizerUnsupported);
+        const spelled = std.mem.eql(u8, k.text("tokenizer.ggml.model"), "llama");
+        if (!spelled and !std.mem.eql(u8, k.text("tokenizer.ggml.model"), "gpt2")) return w.no("its kind is not one of GPT-2, Llama 2, Llama 3, Gemma and Qwen", error.TokenizerUnsupported);
         const pre = k.text("tokenizer.ggml.pre");
         const known = [_]struct { []const u8, Cut }{ .{ "qwen2", .qwen }, .{ "llama-bpe", .llama }, .{ "llama3", .llama }, .{ "llama-v3", .llama }, .{ "smollm", .gpt2_digits }, .{ "gpt-2", .gpt2 } };
         w.cut = for (known) |x| {
             if (std.mem.eql(u8, x[0], pre)) break x[1];
-        } else return w.no("way of cutting", error.TokenizerUnsupported);
+        } else if (spelled) .gpt2 else return w.no("way of cutting", error.TokenizerUnsupported);
         w.nfc = w.cut == .qwen;
         w.whole = w.cut == .llama;
         var tokens = k.list("tokenizer.ggml.tokens") orelse return w.no("vocabulary", error.TokenizerBroken);
-        const merges = k.list("tokenizer.ggml.merges") orelse return w.no("merges", error.TokenizerBroken);
+        const merges = k.list("tokenizer.ggml.merges") orelse if (spelled) null else return w.no("merges", error.TokenizerBroken);
         var kinds = k.list("tokenizer.ggml.token_type") orelse return w.no("added tokens", error.TokenizerBroken);
-        if (tokens.kind != .string or merges.kind != .string or tokens.count > 1 << 18 or kinds.count != tokens.count) return w.no("vocabulary", error.TokenizerUnsupported);
+        if (tokens.kind != .string or (merges != null and merges.?.kind != .string) or tokens.count > @as(u64, if (spelled) 1 << 19 else 1 << 18) or kinds.count != tokens.count) return w.no("vocabulary", error.TokenizerUnsupported);
         const count: usize = @intCast(tokens.count);
         const texts = try memory.take([]const u8, count);
         w.sizes = try memory.take(u16, count);
@@ -249,6 +288,42 @@ pub const Words = struct {
             }
         }
         w.added = w.added[0..n];
+        w.bos = k.id("tokenizer.ggml.bos_token_id", count);
+        w.eos = k.id("tokenizer.ggml.eos_token_id", count);
+        if (spelled) {
+            const skip = try memory.take(bool, count);
+            for (w.added) |a| skip[a.id] = true;
+            const leads = if (h.find("tokenizer.ggml.add_space_prefix")) |x| x.unsigned() == 1 else true;
+            w.pieces = &(try memory.take(older.Pieces, 1))[0];
+            w.pieces.?.* = try .init(memory, texts, skip, if (leads) .each else .none, k.id("tokenizer.ggml.unknown_token_id", count));
+            for (texts, w.sizes, skip) |t, *s, own| if (!own) {
+                s.* = @intCast(older.Pieces.sizeOf(t));
+            };
+            // The scores are the order in which the pieces were learned.
+            const scores = k.list("tokenizer.ggml.scores") orelse return w.no("merges", error.TokenizerBroken);
+            if (scores.kind != .f32 or scores.bytes.len < 4 * count) return w.no("merges", error.TokenizerBroken);
+            const at = struct {
+                fn f(all: []const u8, i: usize) f32 {
+                    return @bitCast(std.mem.readInt(u32, all[4 * i ..][0..4], .little));
+                }
+            }.f;
+            const lost = for (0..count) |i| {
+                if (at(scores.bytes, i) != at(scores.bytes, 0)) break false;
+            } else true;
+            if (!lost) for (w.pieces.?.ranks, 0..) |*r, i| {
+                const x = at(scores.bytes, i);
+                // As they stand in the files: 0, -1, -2 and so on.
+                r.* = if (x > 0 or !(x > -4e9)) 1 else std.math.maxInt(u32) - @as(u32, @intFromFloat(-x));
+            } else {
+                var all = merges orelse return w.no("merges", error.TokenizerBroken);
+                var number: usize = 0;
+                while (all.nextStr()) |line| : (number += 1) {
+                    const gap = std.mem.indexOfScalarPos(u8, line, 1, ' ') orelse return w.no("merges", error.TokenizerBroken);
+                    try w.pieces.?.learn(line[0..gap], line[gap + 1 ..], number);
+                }
+            }
+            return w.signsOf(h, &k, texts, true);
+        }
         w.vocabulary = &(try memory.take(Vocabulary, 1))[0];
         w.merges = &(try memory.take(Merges, 1))[0];
         const at = struct {
@@ -257,12 +332,14 @@ pub const Words = struct {
             }
         }.f;
         w.vocabulary.build(w.source(), .{ .present = true, .element_type = 8, .count = count, .data_offset = at(file, tokens.bytes) }) catch return w.no("vocabulary", error.TokenizerUnsupported);
-        w.merges.build(w.source(), .{ .present = true, .element_type = 8, .count = merges.count, .data_offset = at(file, merges.bytes) }, w.vocabulary) catch return w.no("merges", error.TokenizerUnsupported);
-        w.bos = k.id("tokenizer.ggml.bos_token_id", count);
-        w.eos = k.id("tokenizer.ggml.eos_token_id", count);
+        w.merges.build(w.source(), .{ .present = true, .element_type = 8, .count = merges.?.count, .data_offset = at(file, merges.?.bytes) }, w.vocabulary) catch return w.no("merges", error.TokenizerUnsupported);
+        return w.signsOf(h, &k, texts, w.cut == .llama);
+    }
+    /// `begins`: whether a text begins with a sign when the file is silent.
+    fn signsOf(w: *Words, h: *const head.Header, k: anytype, texts: []const []const u8, begins: bool) void {
         if (w.bos) |b| w.bos_text = texts[b];
         if (w.eos) |e| w.eos_text = texts[e];
-        w.begins = w.bos != null and if (h.find("tokenizer.ggml.add_bos_token")) |x| x.unsigned() == 1 else w.cut == .llama;
+        w.begins = w.bos != null and if (h.find("tokenizer.ggml.add_bos_token")) |x| x.unsigned() == 1 else begins;
         if (w.begins) w.put(0, w.bos.?);
         if (w.eos) |e| if (h.find("tokenizer.ggml.add_eos_token")) |x| if (x.unsigned() == 1) w.put(1, e);
         w.template = k.text("tokenizer.chat_template");
@@ -340,6 +417,7 @@ pub const Words = struct {
     pub fn special(w: *const Words, text: []const u8) ?u32 {
         if (text.len == 0) return null;
         for (w.added) |a| if (std.mem.eql(u8, a.text, text)) return a.id;
+        if (w.pieces) |p| return p.lookup(text);
         return w.vocabulary.lookup(w.source(), text);
     }
     /// The longest added token at the start of `text`.
@@ -354,6 +432,7 @@ pub const Words = struct {
 
     /// Plain text to tokens, added to `out` at `count`; the new count.
     pub fn encode(w: *const Words, text: []const u8, out: []u32, count: usize) Error!usize {
+        if (w.pieces) |p| return p.encode(text, out, count);
         var n = count;
         var at: usize = 0;
         while (at < text.len) {
@@ -380,6 +459,7 @@ pub const Words = struct {
     /// The text of a token; an added one is given as it is written.
     pub fn decode(w: *const Words, id: u32, out: []u8) []const u8 {
         for (w.added) |a| if (a.id == id) return a.text;
+        if (w.pieces) |p| return p.decode(id, out);
         var scratch: [1024]u8 = undefined;
         const got = bpe.decodeToken(w.source(), w.vocabulary, id, &scratch, out) catch return "";
         return out[0..got.bytes_written];
