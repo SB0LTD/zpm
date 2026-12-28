@@ -7,13 +7,15 @@
 //! (COLR version 0 with CPAL). Reads the font's bytes in place; every offset
 //! is checked, so a damaged font gives missing glyphs, not a crash.
 //!
-//! Not here: CFF outlines (a font without `glyf` does not open), COLR
+//! Not here: CFF outlines (a font without `glyf` does not open; `cff.convert`
+//! makes one that does), COLR
 //! version 1 gradients (Segoe UI Emoji also carries flat version 0 layers),
 //! variable font instances other than the default, GPOS type 8, and the
 //! syllable reordering of the Indic scripts.
 
 const std = @import("std");
 const ttf = @import("opentype");
+pub const cff = ttf.cff;
 const raster = @import("raster.sig");
 
 pub const MAX_POINTS = 4096;

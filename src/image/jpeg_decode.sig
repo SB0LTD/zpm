@@ -1,5 +1,7 @@
-//! JPEG stills into packed RGB: baseline, extended and progressive (ITU-T
-//! T.81), Huffman coded, 8 bits a sample; grey, YCbCr, RGB, CMYK and YCCK.
+//! JPEG stills into packed RGB: baseline, extended, progressive and lossless
+//! (ITU-T T.81), with Huffman or arithmetic codes, 8 or 12 bits a sample (2 to
+//! 16 without loss); grey, YCbCr, RGB, CMYK and YCCK. Of more than 8 bits the
+//! high ones are kept.
 //!
 //! The pixels are those of libjpeg-turbo's defaults, which is what a vision
 //! model's reference reads its pictures with (Pillow), bit for bit: the
@@ -15,7 +17,8 @@ const std = @import("std");
 
 pub const Error = error{
     NotJpeg,
-    /// Arithmetic coding, lossless, 12 bits, odd subsampling.
+    /// Pictures in layers of sizes (hierarchical), lossless ones with
+    /// arithmetic codes or thinned colours, two or more than four components.
     Unsupported,
     Corrupt,
     Truncated,
@@ -48,14 +51,22 @@ const Component = struct {
     coefficients: usize = 0,
     samples: usize = 0,
     dc: i32 = 0,
+    /// Of arithmetic codes, by the last difference.
+    context: u8 = 0,
     /// A scan gave it its DC values.
     seen: bool = false,
+    /// Bits that a lossless scan left out.
+    left_out: u4 = 0,
 };
 
 pub const Info = struct {
     width: u32,
     height: u32,
     progressive: bool,
+    arithmetic: bool = false,
+    lossless: bool = false,
+    /// Bits of a sample.
+    precision: u8 = 8,
     components: u8,
     parts: [4]Component,
     max_h: u32,
@@ -103,20 +114,56 @@ pub fn readInfo(data: []const u8) Error!Info {
         const s = try segment(data, at);
         at = s.end;
         switch (s.marker) {
-            0xc0, 0xc1, 0xc2 => return frame(s.body, s.marker == 0xc2),
-            0xc3, 0xc5...0xc7, 0xc9...0xcb, 0xcd...0xcf => return error.Unsupported,
+            0xc0...0xc3, 0xc9, 0xca => return frame(data, at, s.body, s.marker),
+            0xc5...0xc7, 0xcb, 0xcd...0xcf => return error.Unsupported,
             0xd9, 0xda => return error.Corrupt,
             else => {},
         }
     }
 }
 
-fn frame(body: []const u8, progressive: bool) Error!Info {
+/// The height of a frame that does not say it: it comes behind the first scan
+/// (T.81 B.2.5).
+fn lateHeight(data: []const u8, from: usize) Error!u32 {
+    var at = from;
+    while (true) {
+        const s = try segment(data, at);
+        at = s.end;
+        if (s.marker == 0xda) break;
+        if (s.marker == 0xd9) return error.Corrupt;
+    }
+    while (at + 1 < data.len) : (at += 1) if (data[at] == 0xff) switch (data[at + 1]) {
+        0, 0xff, 0xd0...0xd7 => {},
+        0xdc => {
+            const s = try segment(data, at);
+            if (s.body.len < 2) return error.Corrupt;
+            const height = be16(s.body, 0);
+            return if (height == 0) error.Corrupt else height;
+        },
+        else => return error.Corrupt,
+    };
+    return error.Truncated;
+}
+
+fn frame(data: []const u8, behind: usize, body: []const u8, marker: u8) Error!Info {
     if (body.len < 6) return error.Corrupt;
-    if (body[0] != 8) return error.Unsupported;
-    var info: Info = .{ .height = be16(body, 1), .width = be16(body, 3), .progressive = progressive, .components = body[5], .parts = @splat(.{}), .max_h = 1, .max_v = 1, .blocks = 0 };
-    // A height of zero is given after the first scan: nobody writes that.
-    if (info.width == 0 or info.height == 0) return error.Unsupported;
+    var info: Info = .{
+        .height = be16(body, 1),
+        .width = be16(body, 3),
+        .progressive = marker == 0xc2 or marker == 0xca,
+        .arithmetic = marker >= 0xc9,
+        .lossless = marker == 0xc3,
+        .precision = body[0],
+        .components = body[5],
+        .parts = @splat(.{}),
+        .max_h = 1,
+        .max_v = 1,
+        .blocks = 0,
+    };
+    const known = if (info.lossless) info.precision >= 2 and info.precision <= 16 else info.precision == 8 or (info.precision == 12 and marker != 0xc0);
+    if (!known) return error.Unsupported;
+    if (info.width == 0) return error.Corrupt;
+    if (info.height == 0) info.height = try lateHeight(data, behind);
     const n = info.components;
     if (n != 1 and n != 3 and n != 4) return error.Unsupported;
     if (body.len < 6 + @as(usize, n) * 3) return error.Corrupt;
@@ -126,6 +173,12 @@ fn frame(body: []const u8, progressive: bool) Error!Info {
         c.* = .{ .id = b[0], .h = b[1] >> 4, .v = b[1] & 15, .table = b[2] };
         for (info.parts[0..i]) |other| if (other.id == c.id) return error.Corrupt;
         if (c.h == 0 or c.h > 4 or c.v == 0 or c.v > 4 or c.table > 3) return error.Corrupt;
+        if (info.lossless) {
+            // Alone it has nothing to be thinner than.
+            if (n > 1 and c.h * c.v != 1) return error.Unsupported;
+            c.h = 1;
+            c.v = 1;
+        }
         in_mcu += c.h * c.v;
         info.max_h = @max(info.max_h, c.h);
         info.max_v = @max(info.max_v, c.v);
@@ -134,7 +187,6 @@ fn frame(body: []const u8, progressive: bool) Error!Info {
     const mcus_across = ceil(info.width, 8 * info.max_h);
     const mcus_down = ceil(info.height, 8 * info.max_v);
     for (info.parts[0..n]) |*c| {
-        if (info.max_h % c.h != 0 or info.max_v % c.v != 0) return error.Unsupported;
         c.width = ceil(info.width * c.h, info.max_h);
         c.height = ceil(info.height * c.v, info.max_v);
         c.own_across = ceil(c.width, 8);
@@ -246,6 +298,203 @@ const Bits = struct {
     }
 };
 
+// ── Arithmetic codes ────────────────────────────────────────────────────────
+
+/// T.81 table D.3, from libjpeg-turbo's jaricom.c: how likely the rarer
+/// answer is; the next state after it, with 128 when the answers change
+/// places; the next state after the usual one. The last state stays at a half.
+const chances = [114]struct { u16, u8, u8 }{
+    .{ 0x5a1d, 129, 1 }, .{ 0x2586, 14, 2 }, .{ 0x1114, 16, 3 }, .{ 0x080b, 18, 4 }, .{ 0x03d8, 20, 5 }, .{ 0x01da, 23, 6 }, .{ 0x00e5, 25, 7 },
+    .{ 0x006f, 28, 8 }, .{ 0x0036, 30, 9 }, .{ 0x001a, 33, 10 }, .{ 0x000d, 35, 11 }, .{ 0x0006, 9, 12 }, .{ 0x0003, 10, 13 }, .{ 0x0001, 12, 13 },
+    .{ 0x5a7f, 143, 15 }, .{ 0x3f25, 36, 16 }, .{ 0x2cf2, 38, 17 }, .{ 0x207c, 39, 18 }, .{ 0x17b9, 40, 19 }, .{ 0x1182, 42, 20 },
+    .{ 0x0cef, 43, 21 }, .{ 0x09a1, 45, 22 }, .{ 0x072f, 46, 23 }, .{ 0x055c, 48, 24 }, .{ 0x0406, 49, 25 }, .{ 0x0303, 51, 26 }, .{ 0x0240, 52, 27 },
+    .{ 0x01b1, 54, 28 }, .{ 0x0144, 56, 29 }, .{ 0x00f5, 57, 30 }, .{ 0x00b7, 59, 31 }, .{ 0x008a, 60, 32 }, .{ 0x0068, 62, 33 }, .{ 0x004e, 63, 34 },
+    .{ 0x003b, 32, 35 }, .{ 0x002c, 33, 9 }, .{ 0x5ae1, 165, 37 }, .{ 0x484c, 64, 38 }, .{ 0x3a0d, 65, 39 }, .{ 0x2ef1, 67, 40 }, .{ 0x261f, 68, 41 },
+    .{ 0x1f33, 69, 42 }, .{ 0x19a8, 70, 43 }, .{ 0x1518, 72, 44 }, .{ 0x1177, 73, 45 }, .{ 0x0e74, 74, 46 }, .{ 0x0bfb, 75, 47 }, .{ 0x09f8, 77, 48 },
+    .{ 0x0861, 78, 49 }, .{ 0x0706, 79, 50 }, .{ 0x05cd, 48, 51 }, .{ 0x04de, 50, 52 }, .{ 0x040f, 50, 53 }, .{ 0x0363, 51, 54 }, .{ 0x02d4, 52, 55 },
+    .{ 0x025c, 53, 56 }, .{ 0x01f8, 54, 57 }, .{ 0x01a4, 55, 58 }, .{ 0x0160, 56, 59 }, .{ 0x0125, 57, 60 }, .{ 0x00f6, 58, 61 }, .{ 0x00cb, 59, 62 },
+    .{ 0x00ab, 61, 63 }, .{ 0x008f, 61, 32 }, .{ 0x5b12, 193, 65 }, .{ 0x4d04, 80, 66 }, .{ 0x412c, 81, 67 }, .{ 0x37d8, 82, 68 },
+    .{ 0x2fe8, 83, 69 }, .{ 0x293c, 84, 70 }, .{ 0x2379, 86, 71 }, .{ 0x1edf, 87, 72 }, .{ 0x1aa9, 87, 73 }, .{ 0x174e, 72, 74 }, .{ 0x1424, 72, 75 },
+    .{ 0x119c, 74, 76 }, .{ 0x0f6b, 74, 77 }, .{ 0x0d51, 75, 78 }, .{ 0x0bb6, 77, 79 }, .{ 0x0a40, 77, 48 }, .{ 0x5832, 208, 81 },
+    .{ 0x4d1c, 88, 82 }, .{ 0x438e, 89, 83 }, .{ 0x3bdd, 90, 84 }, .{ 0x34ee, 91, 85 }, .{ 0x2eae, 92, 86 }, .{ 0x299a, 93, 87 }, .{ 0x2516, 86, 71 },
+    .{ 0x5570, 216, 89 }, .{ 0x4ca9, 95, 90 }, .{ 0x44d9, 96, 91 }, .{ 0x3e22, 97, 92 }, .{ 0x3824, 99, 93 }, .{ 0x32b4, 99, 94 },
+    .{ 0x2e17, 93, 86 }, .{ 0x56a8, 223, 96 }, .{ 0x4f46, 101, 97 }, .{ 0x47e5, 102, 98 }, .{ 0x41cf, 103, 99 }, .{ 0x3c3d, 104, 100 },
+    .{ 0x375e, 99, 93 }, .{ 0x5231, 105, 102 }, .{ 0x4c0f, 106, 103 }, .{ 0x4639, 107, 104 }, .{ 0x415e, 103, 99 }, .{ 0x5627, 233, 106 },
+    .{ 0x50e7, 108, 107 }, .{ 0x4b85, 109, 103 }, .{ 0x5597, 110, 109 }, .{ 0x504f, 111, 107 }, .{ 0x5a10, 238, 111 }, .{ 0x5522, 112, 109 },
+    .{ 0x59eb, 240, 111 }, .{ 0x5a1d, 113, 113 },
+};
+
+/// T.81 annex D and F.2.4, in the layout of libjpeg-turbo's jdarith.c.
+const Arithmetic = struct {
+    data: []const u8,
+    at: usize,
+    c: u32 = 0,
+    a: u32 = 0,
+    shift: i32 = -16,
+    /// Bytes asked for behind the end of the file. (Behind a scan that ends
+    /// with a marker any number of zeros is right: they are not written.)
+    spare: u32 = 0,
+    /// A state for each question, and 128 when the usual answer is 1.
+    dc: [4][64]u8 = @splat(@splat(0)),
+    ac: [4][256]u8 = @splat(@splat(0)),
+    /// What a DAC segment says of the tables.
+    small: [4]u4 = @splat(0),
+    large: [4]u4 = @splat(1),
+    turn: [4]u8 = @splat(5),
+
+    /// At the start of a scan and after each restart.
+    fn begin(e: *Arithmetic, at: usize) void {
+        e.* = .{ .data = e.data, .at = at, .small = e.small, .large = e.large, .turn = e.turn };
+    }
+    fn byte(e: *Arithmetic) u8 {
+        var i = e.at;
+        if (i < e.data.len and e.data[i] != 0xff) {
+            e.at = i + 1;
+            return e.data[i];
+        }
+        while (i < e.data.len and e.data[i] == 0xff) i += 1;
+        if (i == e.data.len) {
+            e.at = i;
+            e.spare +|= 1;
+            return 0;
+        }
+        // (a marker stays where it is)
+        if (e.data[i] != 0) return 0;
+        e.at = i + 1;
+        return 0xff;
+    }
+    fn bit(e: *Arithmetic, state: *u8) u1 {
+        while (e.a < 0x8000) {
+            e.shift -= 1;
+            if (e.shift < 0) {
+                e.c = (e.c << 8) | e.byte();
+                e.shift += 8;
+                if (e.shift < 0) {
+                    e.shift += 1;
+                    if (e.shift == 0) e.a = 0x8000;
+                }
+            }
+            e.a <<= 1;
+        }
+        const before = state.*;
+        const rare: u32, const after_rare, const after_usual = chances[before & 0x7f];
+        const usual: u1 = @intCast(before >> 7);
+        e.a -= rare;
+        const line = e.a << @intCast(e.shift);
+        if (e.c >= line) {
+            e.c -= line;
+            const swapped = e.a < rare;
+            e.a = rare;
+            state.* = (before & 0x80) ^ (if (swapped) after_usual else after_rare);
+            return if (swapped) usual else ~usual;
+        }
+        if (e.a >= 0x8000) return usual;
+        const swapped = e.a < rare;
+        state.* = (before & 0x80) ^ (if (swapped) after_rare else after_usual);
+        return if (swapped) ~usual else usual;
+    }
+    /// A sign, or a bit of refinement: both answers are as likely.
+    fn even(e: *Arithmetic) u1 {
+        var half: u8 = 113;
+        return e.bit(&half);
+    }
+    /// The lower bits of a number whose highest is `top`, then one more.
+    fn rest(e: *Arithmetic, state: *u8, top: u32) i32 {
+        var v = top;
+        var one = top >> 1;
+        while (one != 0) : (one >>= 1) if (e.bit(state) != 0) {
+            v |= one;
+        };
+        return @intCast(v + 1);
+    }
+    fn difference(e: *Arithmetic, table: u8, context: *u8) Error!i32 {
+        const states = &e.dc[table];
+        const s: usize = context.*;
+        if (e.bit(&states[s]) == 0) {
+            context.* = 0;
+            return 0;
+        }
+        const minus = e.bit(&states[s + 1]);
+        var k = s + 2 + minus;
+        var top: u32 = e.bit(&states[k]);
+        if (top != 0) {
+            k = 20;
+            while (e.bit(&states[k]) != 0) {
+                top <<= 1;
+                if (top == 0x8000) return error.Corrupt;
+                k += 1;
+            }
+        }
+        context.* = if (top < (@as(u32, 1) << e.small[table]) >> 1) 0 else (if (top > (@as(u32, 1) << e.large[table]) >> 1) @as(u8, 12) else 4) + @as(u8, minus) * 4;
+        const v = e.rest(&states[k + 14], top);
+        return if (minus != 0) -v else v;
+    }
+    /// The first pass over coefficients `first` to `last`.
+    fn coefficients(e: *Arithmetic, table: u8, first: usize, last: usize, low: u5, block: *[64]i16) Error!void {
+        const states = &e.ac[table];
+        var k = first;
+        while (k <= last) : (k += 1) {
+            var s = 3 * (k - 1);
+            // The end of the block.
+            if (e.bit(&states[s]) != 0) return;
+            while (e.bit(&states[s + 1]) == 0) {
+                s += 3;
+                k += 1;
+                if (k > last) return error.Corrupt;
+            }
+            const minus = e.even();
+            s += 2;
+            var top: u32 = e.bit(&states[s]);
+            if (top != 0 and e.bit(&states[s]) != 0) {
+                top = 2;
+                s = if (k <= e.turn[table]) 189 else 217;
+                while (e.bit(&states[s]) != 0) {
+                    top <<= 1;
+                    if (top == 0x8000) return error.Corrupt;
+                    s += 1;
+                }
+            }
+            const v = e.rest(&states[s + 14], top);
+            block[zigzag[k]] = @truncate((if (minus != 0) -v else v) << low);
+        }
+    }
+    /// One bit more for each of them.
+    fn refine(e: *Arithmetic, table: u8, first: usize, last: usize, low: u5, block: *[64]i16) Error!void {
+        const states = &e.ac[table];
+        const one = @as(i16, 1) << @intCast(low);
+        // Where the block ended until now.
+        var end = last;
+        while (end > 0 and block[zigzag[end]] == 0) end -= 1;
+        var k = first;
+        while (k <= last) : (k += 1) {
+            var s = 3 * (k - 1);
+            if (k > end and e.bit(&states[s]) != 0) return;
+            while (true) {
+                const at = &block[zigzag[k]];
+                if (at.* != 0) {
+                    if (e.bit(&states[s + 2]) != 0) at.* = if (at.* < 0) at.* -| one else at.* +| one;
+                    break;
+                }
+                if (e.bit(&states[s + 1]) != 0) {
+                    at.* = if (e.even() != 0) -one else one;
+                    break;
+                }
+                s += 3;
+                k += 1;
+                if (k > last) return error.Corrupt;
+            }
+        }
+    }
+    /// To the restart marker, which has to be the one with this number.
+    fn resync(e: *Arithmetic, expected: u8) Error!void {
+        var at = e.at;
+        while (at + 1 < e.data.len and (e.data[at] != 0xff or e.data[at + 1] == 0 or e.data[at + 1] == 0xff)) at += 1;
+        if (at + 1 >= e.data.len) return error.Truncated;
+        if (e.data[at + 1] != 0xd0 + expected) return error.Corrupt;
+        e.begin(at + 2);
+    }
+};
+
 // ── Decoding ────────────────────────────────────────────────────────────────
 
 const Scan = struct {
@@ -257,6 +506,10 @@ const Scan = struct {
     bits: Bits,
     dc: [4]Huffman = undefined,
     ac: [4]Huffman = undefined,
+    /// The longest differences and coefficients, in bits.
+    most_dc: u8,
+    most_ac: u8,
+    arithmetic: Arithmetic,
 };
 
 const Color = enum { grey, ycc, rgb, cmyk, ycck };
@@ -274,7 +527,8 @@ pub fn decode(data: []const u8, info: *const Info, work: []align(2) u8, out: []u
     var quant_set: [4]bool = @splat(false);
     // The tables a component had at its first scan are its own.
     var own_quant: [4][64]u16 = undefined;
-    var scan: Scan = .{ .first = 0, .last = 63, .high = 0, .low = 0, .bits = undefined };
+    const deep = info.precision == 12;
+    var scan: Scan = .{ .first = 0, .last = 63, .high = 0, .low = 0, .bits = undefined, .most_dc = if (deep) 15 else 11, .most_ac = if (deep) 14 else 10, .arithmetic = .{ .data = data, .at = 0 } };
     for (&scan.dc, &scan.ac) |*d, *a| {
         d.set = false;
         a.set = false;
@@ -321,6 +575,22 @@ pub fn decode(data: []const u8, info: *const Info, work: []align(2) u8, out: []u
                     i += 17 + total;
                 }
             },
+            0xcc => {
+                var i: usize = 0;
+                while (i + 1 < body.len) : (i += 2) {
+                    const id = body[i] & 15;
+                    const v = body[i + 1];
+                    if (body[i] > 0x1f or id > 3) return error.Corrupt;
+                    if (body[i] >= 0x10) {
+                        if (v == 0 or v > 63) return error.Corrupt;
+                        scan.arithmetic.turn[id] = v;
+                    } else {
+                        if (v & 15 > v >> 4) return error.Corrupt;
+                        scan.arithmetic.small[id] = @intCast(v & 15);
+                        scan.arithmetic.large[id] = @intCast(v >> 4);
+                    }
+                }
+            },
             0xdd => {
                 if (body.len < 2) return error.Corrupt;
                 restart = be16(body, 0);
@@ -355,6 +625,21 @@ pub fn decode(data: []const u8, info: *const Info, work: []align(2) u8, out: []u
                 scan.last = tail[1];
                 scan.high = tail[2] >> 4;
                 const low = tail[2] & 15;
+                if (info.lossless) {
+                    // `first` is how a sample is told from those before it.
+                    if (scan.first < 1 or scan.first > 7 or low >= info.precision) return error.Corrupt;
+                    scan.low = @intCast(low);
+                    for (chosen[0..n], tables[0..n]) |c, table| {
+                        if (!scan.dc[table[0]].set) return error.Corrupt;
+                        c.left_out = @intCast(low);
+                        c.seen = true;
+                    }
+                    scan.bits = .{ .data = data, .at = at };
+                    try readPlain(&scan, info, chosen[0..n], tables[0..n], restart, coefficients);
+                    at = scan.bits.at;
+                    while (at < data.len and !(data[at] == 0xff and at + 1 < data.len and data[at + 1] != 0 and data[at + 1] != 0xff)) at += 1;
+                    continue;
+                }
                 if (info.progressive) {
                     if (scan.last > 63 or scan.first > scan.last or low > 13 or scan.high > 13) return error.Corrupt;
                     if (scan.first == 0 and scan.last != 0) return error.Corrupt;
@@ -369,8 +654,10 @@ pub fn decode(data: []const u8, info: *const Info, work: []align(2) u8, out: []u
                 }
                 for (chosen[0..n], tables[0..n]) |c, table| {
                     const needs_dc = scan.first == 0 and scan.high == 0;
-                    if (needs_dc and !scan.dc[table[0]].set) return error.Corrupt;
-                    if (scan.last != 0 and !scan.ac[table[1]].set) return error.Corrupt;
+                    if (!info.arithmetic) {
+                        if (needs_dc and !scan.dc[table[0]].set) return error.Corrupt;
+                        if (scan.last != 0 and !scan.ac[table[1]].set) return error.Corrupt;
+                    }
                     if (!c.seen) {
                         if (scan.first != 0 or !quant_set[c.table]) return error.Corrupt;
                         own_quant[(@intFromPtr(c) - @intFromPtr(parts.ptr)) / @sizeOf(Component)] = quant[c.table];
@@ -378,8 +665,9 @@ pub fn decode(data: []const u8, info: *const Info, work: []align(2) u8, out: []u
                     }
                 }
                 scan.bits = .{ .data = data, .at = at };
+                scan.arithmetic.begin(at);
                 try readScan(&scan, info, chosen[0..n], tables[0..n], restart, coefficients);
-                at = scan.bits.at;
+                at = if (info.arithmetic) scan.arithmetic.at else scan.bits.at;
                 // Bytes between the scan and the next marker are nobody's.
                 while (at < data.len and !(data[at] == 0xff and at + 1 < data.len and data[at + 1] != 0 and data[at + 1] != 0xff)) at += 1;
             },
@@ -387,10 +675,10 @@ pub fn decode(data: []const u8, info: *const Info, work: []align(2) u8, out: []u
         }
     }
     if (!whole(parts)) return error.Truncated;
-    for (parts, own_quant[0..parts.len]) |*c, *q| render(c, q, coefficients, samples);
+    for (parts, own_quant[0..parts.len]) |*c, *q| if (info.lossless) lift(info, c, coefficients, samples) else if (deep) render(c, q, coefficients, samples, 4) else render(c, q, coefficients, samples, 0);
     const color: Color = switch (info.components) {
         1 => .grey,
-        3 => if (jfif) .ycc else if (adobe) |transform| (if (transform == 0) .rgb else .ycc) else if (parts[0].id == 'R' and parts[1].id == 'G' and parts[2].id == 'B') .rgb else .ycc,
+        3 => if (jfif) .ycc else if (adobe) |transform| (if (transform == 0) .rgb else .ycc) else if (parts[0].id == 'R' and parts[1].id == 'G' and parts[2].id == 'B') .rgb else if (info.lossless) .rgb else .ycc,
         else => if (adobe != null and adobe.? == 2) .ycck else .cmyk,
     };
     try writeRows(info, parts, samples, color, out);
@@ -402,7 +690,10 @@ fn whole(parts: []const Component) bool {
 }
 
 fn readScan(scan: *Scan, info: *const Info, chosen: []const *Component, tables: []const [2]u8, restart: u32, coefficients: []i16) Error!void {
-    for (chosen) |c| c.dc = 0;
+    for (chosen) |c| {
+        c.dc = 0;
+        c.context = 0;
+    }
     scan.run = 0;
     const alone = chosen.len == 1;
     const across = if (alone) chosen[0].own_across else ceil(info.width, 8 * info.max_h);
@@ -411,9 +702,12 @@ fn readScan(scan: *Scan, info: *const Info, chosen: []const *Component, tables: 
     var next_restart: u8 = 0;
     for (0..down) |y| for (0..across) |x| {
         if (restart != 0 and left == 0) {
-            try resync(&scan.bits, next_restart);
+            try (if (info.arithmetic) scan.arithmetic.resync(next_restart) else resync(&scan.bits, next_restart));
             next_restart = (next_restart + 1) & 7;
-            for (chosen) |c| c.dc = 0;
+            for (chosen) |c| {
+                c.dc = 0;
+                c.context = 0;
+            }
             scan.run = 0;
             left = restart;
         }
@@ -423,11 +717,75 @@ fn readScan(scan: *Scan, info: *const Info, chosen: []const *Component, tables: 
             const v = if (alone) 1 else c.v;
             for (0..v) |by| for (0..h) |bx| {
                 const block = coefficients[c.coefficients + ((y * v + by) * c.across + x * h + bx) * 64 ..][0..64];
-                try readBlock(scan, info.progressive, c, &scan.dc[table[0]], &scan.ac[table[1]], block);
+                try (if (info.arithmetic) codedBlock(scan, info.progressive, c, table, block) else readBlock(scan, info.progressive, c, &scan.dc[table[0]], &scan.ac[table[1]], block));
             };
         }
-        if (scan.bits.overrun()) return error.Truncated;
+        if (if (info.arithmetic) scan.arithmetic.spare > 8 else scan.bits.overrun()) return error.Truncated;
     };
+}
+/// The same as `readBlock` with arithmetic codes.
+fn codedBlock(scan: *Scan, progressive: bool, c: *Component, tables: [2]u8, block: *[64]i16) Error!void {
+    const e = &scan.arithmetic;
+    if (scan.first == 0) {
+        if (scan.high == 0) {
+            c.dc = @as(i16, @truncate(c.dc + try e.difference(tables[0], &c.context)));
+            block[0] = @truncate(c.dc << scan.low);
+        } else if (e.even() != 0) block[0] |= @as(i16, 1) << @intCast(scan.low);
+        if (progressive) return;
+    }
+    const first = @max(1, scan.first);
+    try (if (scan.high != 0) e.refine(tables[1], first, scan.last, scan.low, block) else e.coefficients(tables[1], first, scan.last, scan.low, block));
+}
+
+/// A scan without loss (T.81 annex H): each sample is told from its
+/// neighbours. They are kept where others keep their coefficients.
+fn readPlain(scan: *Scan, info: *const Info, chosen: []const *Component, tables: []const [2]u8, restart: u32, kept: []i16) Error!void {
+    const width: usize = info.width;
+    if (restart % width != 0) return error.Corrupt;
+    var next_restart: u8 = 0;
+    // The first line of a part has none above it.
+    var fresh = true;
+    for (0..info.height) |y| {
+        if (restart != 0 and y != 0 and y % (restart / width) == 0) {
+            try resync(&scan.bits, next_restart);
+            next_restart = (next_restart + 1) & 7;
+            fresh = true;
+        }
+        for (0..width) |x| {
+            for (chosen, tables) |c, table| {
+                const stride = c.across * 8;
+                const plane: []u16 = @ptrCast(kept[c.samples..][0 .. stride * c.down * 8]);
+                const size = try scan.bits.symbol(&scan.dc[table[0]]);
+                if (size > 16) return error.Corrupt;
+                const difference: i32 = if (size == 16) 32768 else scan.bits.number(size);
+                const at = y * stride + x;
+                const left: i32 = if (x > 0) plane[at - 1] else 0;
+                const up: i32 = if (fresh) 0 else plane[at - stride];
+                const corner: i32 = if (fresh or x == 0) 0 else plane[at - stride - 1];
+                const told: i32 = if (fresh) (if (x == 0) @as(i32, 1) << @intCast(info.precision - scan.low - 1) else left) else if (x == 0) up else switch (scan.first) {
+                    1 => left,
+                    2 => up,
+                    3 => corner,
+                    4 => left + up - corner,
+                    5 => left + ((up - corner) >> 1),
+                    6 => up + ((left - corner) >> 1),
+                    else => (left + up) >> 1,
+                };
+                plane[at] = @truncate(@as(u32, @bitCast(told + difference)));
+            }
+            if (scan.bits.overrun()) return error.Truncated;
+        }
+        fresh = false;
+    }
+}
+/// Samples of any depth as 0 to 255.
+fn lift(info: *const Info, c: *const Component, kept: []const i16, samples: []u8) void {
+    const most = (@as(u32, 1) << @intCast(info.precision)) - 1;
+    const many = c.across * c.down * 64;
+    for (kept[c.samples..][0..many], samples[c.samples..][0..many]) |v, *o| {
+        const full = @min(@as(u32, @as(u16, @bitCast(v))) << c.left_out, most);
+        o.* = @intCast(if (info.precision >= 8) full >> @intCast(info.precision - 8) else (full * 255 + most / 2) / most);
+    }
 }
 
 fn resync(bits: *Bits, expected: u8) Error!void {
@@ -447,7 +805,7 @@ fn readBlock(scan: *Scan, progressive: bool, c: *Component, dc: *const Huffman, 
     if (scan.first == 0) {
         if (scan.high == 0) {
             const size = try bits.symbol(dc);
-            if (size > 11) return error.Corrupt;
+            if (size > scan.most_dc) return error.Corrupt;
             c.dc += bits.number(size);
             if (c.dc < -32768 or c.dc > 32767) return error.Corrupt;
             block[0] = @truncate(c.dc << scan.low);
@@ -477,7 +835,7 @@ fn readBlock(scan: *Scan, progressive: bool, c: *Component, dc: *const Huffman, 
             return;
         }
         k += zeros;
-        if (k > scan.last or size > 10) return error.Corrupt;
+        if (k > scan.last or size > scan.most_ac) return error.Corrupt;
         block[zigzag[k]] = @truncate(bits.number(size) << scan.low);
         k += 1;
     }
@@ -533,26 +891,29 @@ fn correct(bits: *Bits, at: *i16, one: i16) void {
 
 // ── Samples ─────────────────────────────────────────────────────────────────
 
-fn render(c: *const Component, quant: *const [64]u16, coefficients: []const i16, samples: []u8) void {
+/// `more`: bits of a sample beyond eight.
+fn render(c: *const Component, quant: *const [64]u16, coefficients: []const i16, samples: []u8, comptime more: u5) void {
     const stride = c.across * 8;
     const plane = samples[c.samples..][0 .. stride * c.down * 8];
     for (0..c.own_down) |y| for (0..c.own_across) |x| {
-        inverse(coefficients[c.coefficients + (y * c.across + x) * 64 ..][0..64], quant, plane[y * 8 * stride + x * 8 ..], stride);
+        inverse(coefficients[c.coefficients + (y * c.across + x) * 64 ..][0..64], quant, plane[y * 8 * stride + x * 8 ..], stride, more);
     };
 }
 
-/// jidctint.c, jpeg_idct_islow: 13 bits of constants, 2 more in pass one.
-fn inverse(block: *const [64]i16, quant: *const [64]u16, out: []u8, stride: usize) void {
+/// jidctint.c, jpeg_idct_islow: 13 bits of constants, 2 more in pass one; of
+/// deep samples only 1, or the numbers would grow too large.
+fn inverse(block: *const [64]i16, quant: *const [64]u16, out: []u8, stride: usize, comptime more: u5) void {
+    const spare: u5 = if (more == 0) 2 else 1;
     var mid: [64]i32 = undefined;
     for (0..8) |x| {
         var in: [8]i32 = undefined;
         for (&in, 0..) |*v, y| v.* = @as(i32, block[y * 8 + x]) *% quant[y * 8 + x];
-        const column = turn(in, 11);
+        const column = turn(in, 13 - spare);
         for (column, 0..) |v, y| mid[y * 8 + x] = v;
     }
     for (0..8) |y| {
-        const row = turn(mid[y * 8 ..][0..8].*, 18);
-        for (row, out[y * stride ..][0..8]) |v, *o| o.* = @intCast(std.math.clamp(v +% 128, 0, 255));
+        const row = turn(mid[y * 8 ..][0..8].*, 16 + spare);
+        for (row, out[y * stride ..][0..8]) |v, *o| o.* = @intCast(std.math.clamp(v +% (128 << more), 0, (256 << more) - 1) >> more);
     }
 }
 
@@ -587,6 +948,12 @@ fn turn(in: [8]i32, comptime shift: u5) [8]i32 {
 fn wideRow(info: *const Info, c: *const Component, samples: []const u8, y: usize, out: []u8) void {
     const stride = c.across * 8;
     const plane = samples[c.samples..];
+    if (info.max_h % c.h != 0 or info.max_v % c.v != 0) {
+        // Three samples for two pixels and the like: the nearest one.
+        const line = plane[@min(y * c.v / info.max_v, c.height - 1) * stride ..][0..c.width];
+        for (out[0..info.width], 0..) |*o, x| o.* = line[@min(x * c.h / info.max_h, c.width - 1)];
+        return;
+    }
     const h = info.max_h / c.h;
     const v = info.max_v / c.v;
     const row = y / v;
@@ -673,5 +1040,159 @@ test "headers that lie are refused" {
     try std.testing.expectError(error.NotJpeg, readInfo("GIF89a"));
     try std.testing.expectError(error.Truncated, readInfo("\xff\xd8\xff\xe0\x00\x10JF"));
     try std.testing.expectError(error.Corrupt, readInfo("\xff\xd8\xff\xc0\x00\x08\x08\x00\x10\x00\x10\x03"));
-    try std.testing.expectError(error.Unsupported, readInfo("\xff\xd8\xff\xc9\x00\x0b\x08\x00\x10\x00\x10\x01\x01\x11\x00"));
+    try std.testing.expectError(error.Unsupported, readInfo("\xff\xd8\xff\xcb\x00\x0b\x08\x00\x10\x00\x10\x01\x01\x11\x00"));
+}
+
+const Samples = struct {
+    var work: [192 << 10]u8 align(16) = undefined;
+    var one: [227 * 149 * 3]u8 = undefined;
+    var other: [227 * 149 * 3]u8 = undefined;
+    var file: [16 << 10]u8 = undefined;
+
+    /// Damage in many places: an error or a picture, never more than that.
+    fn hurt(whole_file: []const u8, step: usize) !void {
+        const info = try readInfo(whole_file);
+        var cut: usize = 0;
+        while (cut < whole_file.len) : (cut += step) {
+            decode(whole_file[0..cut], &info, &work, &one) catch {};
+            for ([_]u8{ 0, 0xff, 0x55 }) |v| {
+                const bad = file[0..whole_file.len];
+                @memcpy(bad, whole_file);
+                bad[cut] = v;
+                const said = readInfo(bad) catch continue;
+                if (said.workBytes() > work.len or said.outBytes() > one.len) continue;
+                decode(bad, &said, &work, &one) catch {};
+            }
+        }
+    }
+};
+
+test "arithmetic codes give the pixels that Huffman codes give" {
+    // The same coefficients: libjpeg-turbo's own tests turn one into the other.
+    const S = Samples;
+    const coded = @embedFile("samples/testimgari.jpg");
+    const usual = @embedFile("samples/testimgint.jpg");
+    const a = try readInfo(coded);
+    const b = try readInfo(usual);
+    try std.testing.expect(a.arithmetic and !b.arithmetic and a.width == 227 and a.height == 149);
+    try decode(coded, &a, &S.work, &S.one);
+    try decode(usual, &b, &S.work, &S.other);
+    try std.testing.expectEqualSlices(u8, &S.other, &S.one);
+    try S.hurt(coded, 41);
+}
+
+test "twelve bits a sample" {
+    const S = Samples;
+    const deep = @embedFile("samples/testorig12.jpg");
+    const a = try readInfo(deep);
+    try std.testing.expect(a.precision == 12 and a.width == 227 and a.height == 149);
+    try decode(deep, &a, &S.work, &S.one);
+    const usual = @embedFile("samples/testimgint.jpg");
+    const b = try readInfo(usual);
+    try decode(usual, &b, &S.work, &S.other);
+    // The same photograph, saved twice with a little loss.
+    var apart: u64 = 0;
+    for (S.one, S.other) |x, y| apart += @abs(@as(i32, x) - y);
+    try std.testing.expect(apart / S.one.len < 6);
+    try S.hurt(deep, 97);
+}
+
+test "without loss: every way to tell a sample from its neighbours, 2 to 16 bits" {
+    const S = Samples;
+    const wide = 19;
+    const high = 11;
+    for ([_]u8{ 8, 12, 16, 3 }) |precision| for (1..8) |way| for ([_]bool{ false, true }) |parts| {
+        var n: usize = 0;
+        const Out = struct {
+            fn put(at: *usize, bytes: []const u8) void {
+                @memcpy(S.file[at.*..][0..bytes.len], bytes);
+                at.* += bytes.len;
+            }
+        };
+        Out.put(&n, "\xff\xd8\xff\xc3\x00\x0b");
+        Out.put(&n, &.{ precision, 0, high, 0, wide, 1, 1, 0x11, 0 });
+        // Seventeen lengths, each with a code of five bits.
+        Out.put(&n, "\xff\xc4\x00\x24\x00\x00\x00\x00\x00\x11\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        for (0..17) |i| Out.put(&n, &.{@as(u8, @intCast(i))});
+        if (parts) Out.put(&n, &.{ 0xff, 0xdd, 0, 4, 0, 4 * wide });
+        Out.put(&n, &.{ 0xff, 0xda, 0, 8, 1, 1, 0, @as(u8, @intCast(way)), 0, 0 });
+        var picture: [high][wide]u16 = undefined;
+        var state: u32 = 7;
+        for (&picture) |*row| for (row) |*v| {
+            state = state *% 1103515245 +% 12345;
+            v.* = @intCast((state >> 8) & ((@as(u32, 1) << @intCast(precision)) - 1));
+        };
+        var hold: u64 = 0;
+        var held: u32 = 0;
+        for (0..high) |y| {
+            const first = y == 0 or (parts and y % 4 == 0);
+            if (first and y != 0) {
+                if (held != 0) Out.put(&n, &.{@as(u8, @truncate((hold << @intCast(8 - held)) | (@as(u64, 0xff) >> @intCast(held))))});
+                if (S.file[n - 1] == 0xff) Out.put(&n, "\x00");
+                held = 0;
+                Out.put(&n, &.{ 0xff, @as(u8, @intCast(0xd0 + y / 4 - 1)) });
+            }
+            for (0..wide) |x| {
+                const v: i32 = picture[y][x];
+                const left: i32 = if (x > 0) picture[y][x - 1] else 0;
+                const up: i32 = if (y > 0) picture[y - 1][x] else 0;
+                const corner: i32 = if (x > 0 and y > 0) picture[y - 1][x - 1] else 0;
+                const told = if (first and x == 0) @as(i32, 1) << @intCast(precision - 1) else if (first) left else if (x == 0) up else switch (way) {
+                    1 => left,
+                    2 => up,
+                    3 => corner,
+                    4 => left + up - corner,
+                    5 => left + ((up - corner) >> 1),
+                    6 => up + ((left - corner) >> 1),
+                    else => (left + up) >> 1,
+                };
+                // Differences count modulo 65536, from -32767 to 32768.
+                var d = @mod(v - told, 65536);
+                if (d > 32768) d -= 65536;
+                const size: u32 = 32 - @clz(@abs(d));
+                hold = (hold << 5) | size;
+                held += 5;
+                if (size != 0 and size != 16) {
+                    const bits: u32 = @intCast(if (d > 0) d else d + (@as(i32, 1) << @intCast(size)) - 1);
+                    hold = (hold << @intCast(size)) | bits;
+                    held += size;
+                }
+                while (held >= 8) {
+                    held -= 8;
+                    const byte: u8 = @truncate(hold >> @intCast(held));
+                    Out.put(&n, &.{byte});
+                    if (byte == 0xff) Out.put(&n, "\x00");
+                }
+            }
+        }
+        if (held != 0) Out.put(&n, &.{@as(u8, @truncate((hold << @intCast(8 - held)) | (@as(u64, 0xff) >> @intCast(held))))});
+        if (S.file[n - 1] == 0xff) Out.put(&n, "\x00");
+        Out.put(&n, "\xff\xd9");
+        const info = try readInfo(S.file[0..n]);
+        try decode(S.file[0..n], &info, &S.work, S.one[0 .. wide * high * 3]);
+        for (picture, 0..) |row, y| for (row, 0..) |v, x| {
+            const want: u32 = if (precision >= 8) v >> @intCast(precision - 8) else (@as(u32, v) * 255 + 3) / 7;
+            try std.testing.expectEqual(@as(u8, @intCast(want)), S.one[(y * wide + x) * 3]);
+        };
+        var kept: [4096]u8 = undefined;
+        @memcpy(kept[0..n], S.file[0..n]);
+        if (way == 5) try S.hurt(kept[0..n], 7);
+    };
+}
+
+test "a height that comes behind the first scan" {
+    const S = Samples;
+    const usual = @embedFile("samples/testimgint.jpg");
+    const from = std.mem.indexOf(u8, usual, "\xff\xc0").? + 5;
+    const end = usual.len - 2;
+    const late = S.file[8 << 10 ..][0 .. usual.len + 6];
+    @memcpy(late[0..end], usual[0..end]);
+    @memset(late[from..][0..2], 0);
+    @memcpy(late[end..], "\xff\xdc\x00\x04\x00\x95\xff\xd9");
+    const a = try readInfo(late);
+    try std.testing.expectEqual(149, a.height);
+    try decode(late, &a, &S.work, &S.one);
+    const b = try readInfo(usual);
+    try decode(usual, &b, &S.work, &S.other);
+    try std.testing.expectEqualSlices(u8, &S.other, &S.one);
 }

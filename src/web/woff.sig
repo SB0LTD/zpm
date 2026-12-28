@@ -11,7 +11,7 @@ const In = struct {
     d: []const u8,
     i: usize = 0,
     fn take(r: *In, n: usize) Error![]const u8 {
-        if (n > r.d.len - r.i) return error.Invalid;
+        if (r.i > r.d.len or n > r.d.len - r.i) return error.Invalid;
         defer r.i += n;
         return r.d[r.i..][0..n];
     }

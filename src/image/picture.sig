@@ -41,6 +41,9 @@ pub const Picture = struct {
     /// EXIF's 1 to 8.
     orientation: u8,
     work_bytes: usize,
+    /// Of a kind that few other programs read (JPEG with arithmetic codes, 12
+    /// bits a sample, or without loss).
+    rare: bool = false,
 
     pub fn width(self: *const Picture) usize {
         return if (self.orientation > 4) self.stored_height else self.stored_width;
@@ -75,6 +78,7 @@ pub fn examine(data: []const u8) Error!Picture {
             .stored_height = info.height,
             .orientation = way,
             .work_bytes = info.workBytes() + info.outBytes() * @as(usize, if (way == 1) 1 else 2),
+            .rare = info.arithmetic or info.lossless or info.precision != 8,
         };
     }
     if (webp.isWebp(data)) {
