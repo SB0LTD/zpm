@@ -1267,7 +1267,10 @@ pub fn Session(comptime DB: type) type {
                         self.position = 0;
                     },
                     else => {
+                        // Nothing of the batch runs.
                         self.parameter_count = 0;
+                        self.declared_in_query = false;
+                        self.position = self.body_len;
                         return self.fail(db, err, "", 1);
                     },
                 };
@@ -1341,6 +1344,8 @@ pub fn Session(comptime DB: type) type {
                 source = if (end < assignment.len) trimSpace(assignment[end + 1 ..]) else "";
             }
             if (source.len != 0 and (takeBatchWord(source, "SELECT") == null or settings.procedural(source, false))) return error.BadDeclaration;
+            // An undeclared variable fails the batch before it starts.
+            _ = try self.expand(source, null, null);
             self.position = if (source.len == 0) query.len else @intFromPtr(source.ptr) - @intFromPtr(query.ptr);
         }
 

@@ -119,7 +119,8 @@ fn loginExtensionsAndPacketSize() !void {
     const utf8 = [_]u8{ 0x0a, 1, 0, 0, 0, 1, 0x01, 0, 0, 0, 0, 0xff }; // UTF8_SUPPORT, SESSIONRECOVERY (empty)
     const accepted = try loginWith(session, db, 0, &utf8);
     try check(accepted[0] == 0xad and session.packet_size == 4096);
-    try check(accepted[accepted.len - 15] == 0xae and accepted[accepted.len - 14] == 0xff and accepted[accepted.len - 13] == 0xfd);
+    // FEATUREEXTACK: UTF8_SUPPORT on, nothing about SESSIONRECOVERY.
+    try same(accepted[accepted.len - 21 ..][0..9], &.{ 0xae, 0x0a, 1, 0, 0, 0, 1, 0xff, 0xfd });
     // ENVCHANGE 4: new "4096", old "0".
     const envchange = [_]u8{ 0xe3, 13, 0, 4, 4, '4', 0, '0', 0, '9', 0, '6', 0, 1, '0', 0 };
     try check(std.mem.indexOf(u8, accepted, &envchange) != null);
@@ -239,8 +240,9 @@ fn typedRowsAndErrors() !void {
     const selected = try execute(session, db, "SELECT * FROM data");
     var reader: Reader = .{ .source = selected };
     try check(try reader.numeric(1) == 0x81 and try reader.numeric(2) == 4);
-    for ([_]u8{ 0x26, 0xe7, 0x68, 0xe7 }) |kind| {
-        try check(try reader.numeric(4) == 0 and try reader.numeric(2) == 1);
+    // The primary key is NOT NULL; the other columns are nullable.
+    for ([_]u8{ 0x26, 0xe7, 0x68, 0xe7 }, 0..) |kind, index| {
+        try check(try reader.numeric(4) == 0 and try reader.numeric(2) == @intFromBool(index != 0));
         try check(try reader.numeric(1) == kind);
         _ = try reader.take(if (kind == 0xe7) 7 else 1);
         const name_len: usize = @intCast(try reader.numeric(1));
@@ -248,12 +250,15 @@ fn typedRowsAndErrors() !void {
     }
     try check(try reader.numeric(1) == 0xd1);
     try check(try reader.numeric(1) == 8 and try reader.numeric(8) == 0x8000000000000000);
-    const text_bytes: usize = @intCast(try reader.numeric(2));
+    // NVARCHAR(MAX): the length, one chunk with its own, the terminator.
+    const text_bytes: usize = @intCast(try reader.numeric(8));
+    try check(try reader.numeric(4) == text_bytes);
     var units: [32]u16 = undefined;
     const count = try std.unicode.utf8ToUtf16Le(&units, "עברית😀");
     try check(text_bytes == count * 2);
     for (units[0..count]) |unit| try check(try reader.numeric(2) == unit);
-    try check(try reader.numeric(1) == 1 and try reader.numeric(1) == 1 and try reader.numeric(2) == 0xffff);
+    try check(try reader.numeric(4) == 0);
+    try check(try reader.numeric(1) == 1 and try reader.numeric(1) == 1 and try reader.numeric(8) == 0xffffffffffffffff);
     try check(try reader.numeric(1) == 0xfd and try reader.numeric(2) == 0x10);
     _ = try reader.take(2);
     try check(try reader.numeric(8) == 1 and reader.pos == selected.len);
@@ -316,8 +321,12 @@ fn dateResults() !void {
         try check(try reader.numeric(3) == date);
     }
     try check(try reader.numeric(1) == 0 and try reader.numeric(1) == 0xfd);
-    try check((try execute(session, db, "SELECT DATE 'infinity'"))[0] == 0xaa);
-    try check((try execute(session, db, "SELECT DATE '10000-01-01'"))[0] == 0xaa);
+    // Values DATE cannot hold: the row's error follows the metadata.
+    for ([_][]const u8{ "SELECT DATE 'infinity'", "SELECT DATE '10000-01-01'" }) |statement| {
+        const failed = try execute(session, db, statement);
+        try check(failed[0] == 0x81 and std.mem.indexOfScalar(u8, failed, 0xd1) == null);
+        try check(failed[failed.len - 13] == 0xfd and failed[failed.len - 12] == 2);
+    }
     try check((try execute(session, db, "SELECT DATE '2024-02-29'"))[0] == 0x81);
 
     const old = &struct { var static_fixture: Session = undefined; }.static_fixture;
@@ -331,8 +340,9 @@ fn dateResults() !void {
     try check(!(try old.handle(old_db, packet(0x10, 1, 1, login_packet), &output)).close);
     const legacy = try execute(old, old_db, "SELECT DATE '2000-01-01' AS epoch");
     try check(legacy[0] == 0x81 and legacy[9] == 0xe7);
-    try check(old.result.column_types[0] == .text);
-    try same(old.result.row(0)[0].text.slice(), "2000-01-01");
+    var date_text: [20]u8 = @splat(0);
+    for ("2000-01-01", 0..) |byte, index| date_text[index * 2] = byte;
+    try check(std.mem.indexOf(u8, legacy, &date_text) != null);
 }
 
 fn nativeIdentifiersAndTop() !void {
@@ -704,16 +714,20 @@ fn concurrentCommittedVisibility() !void {
     _ = try execute(a, first, "UPDATE views SET id = 2 WHERE id = 1");
     _ = try execute(b, second, "SELECT id FROM views");
     try check(b.result.row_count == 1 and b.result.row(0)[0].integer == 1);
-    // READ COMMITTED: the same-row writer waits (blocked, nothing consumed
-    // or written), then re-checks the committed row: id is now 2, 0 rows.
+    // READ COMMITTED: the same-row writer waits (the request is read, then
+    // blocked with nothing written), then re-checks the committed row: id
+    // is now 2, 0 rows.
     var parked_buffer: [2048]u8 = undefined;
-    const parked = try session_handle_batch(b, second, &parked_buffer, "UPDATE views SET id = 3 WHERE id = 1");
+    const taken = try session_handle_batch(b, second, &parked_buffer, "UPDATE views SET id = 3 WHERE id = 1");
+    try check(!taken.blocked and taken.consumed != 0 and taken.written == 0 and b.continuing());
+    const parked = try b.handle(second, &.{}, &output);
     try check(parked.blocked and parked.consumed == 0 and parked.written == 0 and second.blocked());
     _ = try execute(a, first, "SELECT id FROM views");
     try check(a.result.row(0)[0].integer == 2);
     const committed = try execute(a, first, "COMMIT");
     try check(committed[0] != 0xaa and first.transactionStatus() == 'I');
-    const resumed = try execute(b, second, "UPDATE views SET id = 3 WHERE id = 1");
+    const resumed = try flatten(try b.handle(second, &.{}, &output));
+    try check(!b.continuing());
     try check(!second.blocked() and second.transactionStatus() == 'I' and b.result.affected_rows == 0);
     try check(resumed[0] != 0xaa);
     const usage = store.database.usage();
