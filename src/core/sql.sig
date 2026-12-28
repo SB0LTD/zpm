@@ -5840,6 +5840,7 @@ pub fn Database(comptime config: Config) type {
             self.epoch = source.epoch;
             self.catalog.copyFrom(&source.catalog);
             self.catalog_objects = source.catalog_objects;
+            self.rel_options = source.rel_options;
             self.seqs = source.seqs;
             self.schemas = source.schemas;
             self.copyTempSpaces(source);
