@@ -8,7 +8,7 @@ const sql = @import("sql");
 const tds = @import("tds");
 const scram = @import("scram");
 const db_store = @import("db_store");
-const Raw = sql.Database(.{ .tables = 2, .columns = 4, .rows_per_table = 4, .text_bytes = 64, .integer_bits = 32 });
+const Raw = sql.Database(.{ .tables = 2, .columns = 4, .projection_columns = 16, .rows_per_table = 4, .text_bytes = 64, .integer_bits = 32 });
 const Store = db_store.Store(Raw);
 const DB = Store.Connection;
 const Session = tds.Session(DB);
@@ -805,6 +805,35 @@ const RpcBuilder = struct {
         self.numeric(1, 1);
         self.numeric(if (value) 1 else 0, 1);
     }
+    fn bytes(self: *RpcBuilder, value: []const u8) void {
+        @memcpy(self.target[self.pos..][0..value.len], value);
+        self.pos += value.len;
+    }
+    /// The next call of a request: a procedure by number, no options.
+    fn call(self: *RpcBuilder, procedure: u16) void {
+        self.numeric(0xffff, 2);
+        self.numeric(procedure, 2);
+        self.numeric(0, 2);
+    }
+    /// An INT argument, maybe NULL; `flags` 1: by reference.
+    fn int(self: *RpcBuilder, parameter: []const u8, value: ?i64, flags: u8) !void {
+        try self.name(parameter);
+        self.target[self.pos - 1] = flags;
+        self.bytes(&.{ 0x26, 4 });
+        if (value) |integer_value| {
+            self.numeric(4, 1);
+            self.numeric(@as(u32, @bitCast(@as(i32, @intCast(integer_value)))), 4);
+        } else self.numeric(0, 1);
+    }
+    /// ASCII text of any length in one chunk.
+    fn longText(self: *RpcBuilder, parameter: []const u8, value: []const u8) !void {
+        try self.name(parameter);
+        self.bytes(&.{ 0xe7, 0xff, 0xff, 0, 0, 0, 0, 0 });
+        self.numeric(value.len * 2, 8);
+        self.numeric(value.len * 2, 4);
+        for (value) |byte| self.numeric(byte, 2);
+        self.numeric(0, 4);
+    }
     fn begin(self: *RpcBuilder, query: []const u8, declarations: []const u8) !void {
         headers(self.target);
         self.numeric(0xffff, 2);
@@ -1019,6 +1048,629 @@ fn malformedAndFuzz() !void {
             try check(false); // arbitrary payload never meets required option table
         } else |err| try check(err == error.MalformedPacket);
         fuzz_inputs += 1;
+    }
+}
+
+/// What an answer says, whatever number of handle() calls it took.
+const Answer = struct {
+    parts: usize = 0,
+    result_sets: usize = 0,
+    rows: usize = 0,
+    compact_rows: usize = 0,
+    errors: usize = 0,
+    first_error: u32 = 0,
+    infos: usize = 0,
+    dones: usize = 0,
+    last_flags: u16 = 0,
+    last_token: u8 = 0,
+    last_count: u64 = 0,
+    counts: [8]u64 = @splat(0),
+    status: ?i32 = null,
+    /// ENVCHANGE types in order.
+    changes: [8]u8 = @splat(0),
+    change_count: usize = 0,
+    /// Values of INTN return parameters (null: NULL).
+    outputs: [8]?i64 = @splat(null),
+    output_count: usize = 0,
+    /// The first column of every row that has an integer there.
+    integers: [16]?i64 = @splat(null),
+    integer_count: usize = 0,
+};
+const Kind = struct { token: u8 = 0, long: bool = false };
+var answer_bytes: [1 << 23]u8 = undefined;
+var big_request: [1 << 18]u8 = undefined;
+
+fn typeInfo(reader: *Reader) !Kind {
+    const token: u8 = @intCast(try reader.numeric(1));
+    switch (token) {
+        0x38, 0x28 => return .{ .token = token },
+        0x26, 0x68, 0x6d, 0x6e, 0x6f, 0x24, 0x29, 0x2a, 0x2b => _ = try reader.take(1),
+        0x6a, 0x6c => _ = try reader.take(3),
+        0xe7, 0xef, 0xa7, 0xaf, 0xa5, 0xad => {
+            const size = try reader.numeric(2);
+            if (token != 0xa5 and token != 0xad) _ = try reader.take(5);
+            return .{ .token = token, .long = size == 0xffff };
+        },
+        else => try check(false),
+    }
+    return .{ .token = token };
+}
+
+/// The value, when it is an integer.
+fn readCell(reader: *Reader, kind: Kind) !?i64 {
+    if (kind.token == 0x38) return @as(i32, @bitCast(@as(u32, @intCast(try reader.numeric(4)))));
+    if (kind.long) {
+        if (try reader.numeric(8) == 0xffffffffffffffff) return null;
+        while (true) {
+            const length: usize = @intCast(try reader.numeric(4));
+            if (length == 0) return null;
+            _ = try reader.take(length);
+        }
+    }
+    if (kind.token >= 0xa0) {
+        const length: usize = @intCast(try reader.numeric(2));
+        if (length != 0xffff) _ = try reader.take(length);
+        return null;
+    }
+    const length: usize = @intCast(try reader.numeric(1));
+    if (kind.token != 0x26) {
+        _ = try reader.take(length);
+        return null;
+    }
+    if (length == 0) return null;
+    const bits = try reader.numeric(length);
+    const shift: u6 = @intCast(64 - length * 8);
+    return if (length == 1) @as(i64, @intCast(bits)) else @as(i64, @bitCast(bits << shift)) >> shift;
+}
+
+fn readAnswer(source: []const u8, answer: *Answer) !void {
+    var reader: Reader = .{ .source = source };
+    var kinds: [64]Kind = undefined;
+    var columns: usize = 0;
+    while (reader.pos < source.len) {
+        const token: u8 = @intCast(try reader.numeric(1));
+        // Nothing follows a DONE that did not announce it.
+        if (answer.dones != 0) try check(answer.last_flags & 1 != 0 or token == 0x79);
+        switch (token) {
+            0x81 => {
+                const count: usize = @intCast(try reader.numeric(2));
+                answer.result_sets += 1;
+                if (count == 0xffff) continue;
+                try check(count <= kinds.len);
+                columns = count;
+                for (kinds[0..columns]) |*kind| {
+                    _ = try reader.take(6);
+                    kind.* = try typeInfo(&reader);
+                    _ = try reader.take(@intCast(try reader.numeric(1) * 2));
+                }
+            },
+            0xd1, 0xd2 => {
+                const bitmap = if (token == 0xd2) try reader.take((columns + 7) / 8) else "";
+                answer.rows += 1;
+                if (token == 0xd2) answer.compact_rows += 1;
+                for (kinds[0..columns], 0..) |kind, index| {
+                    const absent = bitmap.len != 0 and (bitmap[index / 8] >> @intCast(index % 8)) & 1 != 0;
+                    const value = if (absent) null else try readCell(&reader, kind);
+                    if (index == 0 and answer.integer_count < answer.integers.len) {
+                        answer.integers[answer.integer_count] = value;
+                        answer.integer_count += 1;
+                    }
+                }
+            },
+            0xaa, 0xab => {
+                const length: usize = @intCast(try reader.numeric(2));
+                const body = try reader.take(length);
+                if (token == 0xab) {
+                    answer.infos += 1;
+                    continue;
+                }
+                if (answer.errors == 0) answer.first_error = std.mem.readInt(u32, body[0..4], .little);
+                answer.errors += 1;
+            },
+            0xe3 => {
+                const length: usize = @intCast(try reader.numeric(2));
+                const body = try reader.take(length);
+                if (answer.change_count < answer.changes.len) answer.changes[answer.change_count] = body[0];
+                answer.change_count += 1;
+            },
+            0x79 => answer.status = @bitCast(@as(u32, @intCast(try reader.numeric(4)))),
+            0xac => {
+                _ = try reader.take(2);
+                _ = try reader.take(@intCast(try reader.numeric(1) * 2));
+                _ = try reader.take(1 + 4 + 2);
+                const kind = try typeInfo(&reader);
+                answer.outputs[answer.output_count] = try readCell(&reader, kind);
+                answer.output_count += 1;
+            },
+            0xfd, 0xfe, 0xff => {
+                answer.last_token = token;
+                answer.last_flags = @intCast(try reader.numeric(2));
+                _ = try reader.take(2);
+                answer.last_count = try reader.numeric(8);
+                if (answer.dones < answer.counts.len) answer.counts[answer.dones] = answer.last_count;
+                answer.dones += 1;
+            },
+            else => try check(false),
+        }
+    }
+    if (answer.dones != 0) try check(answer.last_flags & 1 == 0);
+}
+
+/// Sends one message (split into packets of the client's size) and reads
+/// the whole answer. A blocked session ends the reading.
+fn exchange(session: *Session, db: *DB, kind: u8, payload: []const u8) !Answer {
+    return exchangeStatus(session, db, kind, payload, 1);
+}
+
+fn exchangeStatus(session: *Session, db: *DB, kind: u8, payload: []const u8, status: u8) !Answer {
+    var answer: Answer = .{};
+    var used: usize = 0;
+    var id: u8 = 1;
+    var ended = false;
+    var sent: usize = 0;
+    var input_id: u8 = 1;
+    while (true) {
+        const more = sent < payload.len or (payload.len == 0 and input_id == 1);
+        const size = @min(payload.len - sent, 4000);
+        const input = if (!more or session.continuing()) "" else packet(kind, if (sent + size == payload.len) status else status & 0x18, input_id, payload[sent..][0..size]);
+        const reply = try session.handle(db, input, &output);
+        if (reply.consumed != 0) {
+            try check(reply.consumed == input.len);
+            sent += size;
+            input_id +%= 1;
+        }
+        var position: usize = 0;
+        if (reply.written != 0) answer.parts += 1;
+        while (position < reply.written) {
+            const header = output[position..][0..8];
+            const length: usize = @as(usize, header[2]) * 256 + header[3];
+            try check(!ended and length > 8 and length <= reply.written - position and header[0] == 4 and header[6] == id);
+            id +%= 1;
+            ended = header[1] == 1;
+            @memcpy(answer_bytes[used..][0 .. length - 8], output[position + 8 ..][0 .. length - 8]);
+            used += length - 8;
+            position += length;
+        }
+        if (reply.blocked) return answer;
+        if (!session.continuing() and sent == payload.len) break;
+        try check(reply.consumed != 0 or reply.written != 0);
+    }
+    try check(ended or used == 0);
+    try readAnswer(answer_bytes[0..used], &answer);
+    return answer;
+}
+
+fn batchText(session: *Session, db: *DB, query: []const u8) !Answer {
+    headers(&big_request);
+    for (query, 0..) |byte, index| number(big_request[22 + index * 2 ..][0..2], byte);
+    return exchange(session, db, 1, big_request[0 .. 22 + query.len * 2]);
+}
+
+fn open(session: *Session, db: *DB, id: u64) !void {
+    db.* = .{ .store = &store, .id = id };
+    session.* = .{};
+    try connect(session, db);
+}
+
+/// Several statements, settings and transactions in one batch.
+fn batches() !void {
+    store = .{};
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    try open(session, db, 1);
+    // What drivers send right after LOGIN7.
+    for ([_][]const u8{
+        "SET TEXTSIZE 2147483647",
+        "SET ANSI_NULLS ON; SET QUOTED_IDENTIFIER ON; SET ANSI_WARNINGS ON",
+        "SET ANSI_NULLS, QUOTED_IDENTIFIER, ANSI_PADDING ON",
+        "set transaction isolation level read committed",
+        "SET CURSOR_CLOSE_ON_COMMIT OFF",
+        "SET LOCK_TIMEOUT -1",
+        "SET ROWCOUNT 0",
+        "IF @@TRANCOUNT > 0 ROLLBACK TRAN",
+        "USE ramsql",
+        "",
+    }) |setting| {
+        const answer = try batchText(session, db, setting);
+        try check(answer.errors == 0 and answer.dones >= 1 and answer.last_flags == 0);
+    }
+    try check((try batchText(session, db, "SET ROWCOUNT 5")).first_error == 40510);
+    try check((try batchText(session, db, "USE [other]")).first_error == 911);
+    const several = try batchText(session, db, "CREATE TABLE b (id INT PRIMARY KEY, v INT); INSERT INTO b VALUES (1, 10), (2, 20); SELECT id FROM b ORDER BY id; UPDATE b SET v = 0");
+    try check(several.errors == 0 and several.dones == 4 and several.result_sets == 1 and several.rows == 2);
+    try check(several.counts[1] == 2 and several.counts[2] == 2 and several.counts[3] == 2);
+    // NOCOUNT drops the counts, not the rows.
+    const quiet = try batchText(session, db, "SET NOCOUNT ON; UPDATE b SET v = 1; SELECT id FROM b; SET NOCOUNT OFF");
+    try check(quiet.errors == 0 and quiet.rows == 2 and quiet.last_count == 0);
+    // A constraint error ends its statement, not the batch.
+    const goes_on = try batchText(session, db, "INSERT INTO b VALUES (1, 1); SELECT id FROM b WHERE id = 2");
+    try check(goes_on.errors == 1 and goes_on.first_error == 2627 and goes_on.rows == 1 and goes_on.integers[0].? == 2);
+    // A name error ends the batch.
+    const stops = try batchText(session, db, "SELECT id FROM absent; SELECT id FROM b");
+    try check(stops.errors == 1 and stops.first_error == 208 and stops.rows == 0 and stops.last_flags == 2);
+    // BEGIN TRAN nests; only the outermost COMMIT ends the transaction.
+    const nested = try batchText(session, db, "BEGIN TRAN; BEGIN TRAN; INSERT INTO b VALUES (3, 3); COMMIT TRAN");
+    try check(nested.errors == 0 and nested.change_count == 1 and nested.changes[0] == 8 and db.transactionStatus() == 'T');
+    const undone = try batchText(session, db, "ROLLBACK TRAN");
+    try check(undone.errors == 0 and undone.changes[0] == 10 and db.transactionStatus() == 'I');
+    try check((try batchText(session, db, "COMMIT TRAN")).first_error == 3902);
+    try check((try batchText(session, db, "SELECT id FROM b")).rows == 2);
+    // Implicit transactions: the first statement opens one.
+    _ = try batchText(session, db, "SET IMPLICIT_TRANSACTIONS ON");
+    const implicit = try batchText(session, db, "INSERT INTO b VALUES (4, 4)");
+    try check(implicit.errors == 0 and implicit.changes[0] == 8 and db.transactionStatus() == 'T');
+    try check((try batchText(session, db, "IF @@TRANCOUNT > 0 ROLLBACK TRAN")).changes[0] == 10);
+    _ = try batchText(session, db, "SET IMPLICIT_TRANSACTIONS OFF");
+    try check((try batchText(session, db, "SELECT id FROM b")).change_count == 0);
+    // The error's line is the statement's line in the batch.
+    _ = try batchText(session, db, "SELECT 1;\nSELECT id\nFROM absent");
+    try check(session.problem.line >= 2 and session.problem.line <= 3);
+}
+
+/// sp_reset_connection on the next request (status bits 0x08 and 0x10).
+fn connectionReset() !void {
+    store = .{};
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    try open(session, db, 1);
+    _ = try batchText(session, db, "CREATE TABLE r (id INT PRIMARY KEY)");
+    _ = try batchText(session, db, "SET NOCOUNT ON; BEGIN TRAN; INSERT INTO r VALUES (1)");
+    try check(db.transactionStatus() == 'T' and session.nocount);
+    headers(&big_request);
+    const query = "SELECT id FROM r";
+    for (query, 0..) |byte, index| number(big_request[22 + index * 2 ..][0..2], byte);
+    const reset = try exchangeStatus(session, db, 1, big_request[0 .. 22 + query.len * 2], 1 | 0x08);
+    // ENVCHANGE 18 answers the reset, 10 the transaction it rolled back.
+    try check(reset.changes[0] == 18 and reset.errors == 0 and reset.rows == 0 and !session.nocount);
+    try check(db.transactionStatus() == 'I');
+    _ = try batchText(session, db, "BEGIN TRAN; INSERT INTO r VALUES (2)");
+    headers(&big_request);
+    for (query, 0..) |byte, index| number(big_request[22 + index * 2 ..][0..2], byte);
+    const kept = try exchangeStatus(session, db, 1, big_request[0 .. 22 + query.len * 2], 1 | 0x10);
+    try check(kept.changes[0] == 18 and kept.rows == 1 and db.transactionStatus() == 'T');
+    _ = try batchText(session, db, "ROLLBACK TRAN");
+}
+
+/// Prepared handles, defaults, output parameters, several calls at once.
+fn preparedCalls() !void {
+    store = .{};
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    try open(session, db, 1);
+    _ = try batchText(session, db, "CREATE TABLE p (id INT PRIMARY KEY, v INT)");
+    _ = try batchText(session, db, "INSERT INTO p VALUES (1, 10), (2, 20), (3, 30)");
+    var builder: RpcBuilder = .{ .target = &big_request };
+    // sp_prepare @handle OUTPUT, @params, @stmt, @options = 1 (metadata).
+    headers(&big_request);
+    builder.call(11);
+    try builder.int("", null, 1);
+    try builder.text("", "@id INT", false);
+    try builder.text("", "SELECT v FROM p WHERE id = @id", false);
+    try builder.int("", 1, 0);
+    const prepared = try exchange(session, db, 3, big_request[0..builder.pos]);
+    try check(prepared.errors == 0 and prepared.result_sets == 1 and prepared.rows == 0 and prepared.output_count == 1);
+    try check(prepared.status.? == 0 and prepared.last_token == 0xfe);
+    const handle = prepared.outputs[0].?;
+    // Two sp_execute and one of an unknown handle in one request.
+    builder = .{ .target = &big_request };
+    headers(&big_request);
+    for ([_]i64{ 1, 3 }) |id| {
+        builder.call(12);
+        try builder.int("", handle, 0);
+        try builder.int("", id, 0);
+        builder.numeric(0xff, 1);
+    }
+    builder.call(12);
+    try builder.int("", handle + 1000, 0);
+    try builder.int("", 1, 0);
+    const executed = try exchange(session, db, 3, big_request[0..builder.pos]);
+    try check(executed.result_sets == 2 and executed.rows == 2 and executed.integers[0].? == 10 and executed.integers[1].? == 30);
+    try check(executed.errors == 1 and executed.first_error == 8179 and executed.last_token == 0xfe and executed.last_flags & 2 != 0);
+    // sp_unprepare, and the handle is gone.
+    for ([_]usize{ 0, 1 }) |errors| {
+        builder = .{ .target = &big_request };
+        headers(&big_request);
+        builder.call(15);
+        try builder.int("", handle, 0);
+        const released = try exchange(session, db, 3, big_request[0..builder.pos]);
+        try check(released.errors == errors);
+    }
+    // sp_prepexec prepares and runs.
+    builder = .{ .target = &big_request };
+    headers(&big_request);
+    builder.call(13);
+    try builder.int("", null, 1);
+    try builder.text("", "@id INT", false);
+    try builder.text("", "SELECT v FROM p WHERE id = @id", false);
+    try builder.int("@id", 2, 0);
+    const both = try exchange(session, db, 3, big_request[0..builder.pos]);
+    try check(both.errors == 0 and both.integers[0].? == 20 and both.output_count == 1 and both.outputs[0].? != handle);
+    // Output parameters: SET and SELECT assign them; @b keeps its default.
+    builder = .{ .target = &big_request };
+    try builder.begin("SET @a = @a * 2; SELECT @c = v, @a = @a + @b FROM p WHERE id = 3", "@a INT OUTPUT, @b INT = 5, @c INT OUTPUT");
+    try builder.int("@a", 7, 1);
+    try builder.int("@c", null, 1);
+    const outputs = try exchange(session, db, 3, big_request[0..builder.pos]);
+    try check(outputs.errors == 0 and outputs.result_sets == 0 and outputs.output_count == 2);
+    try check(outputs.outputs[0].? == 19 and outputs.outputs[1].? == 30);
+    // An unknown stored procedure.
+    builder = .{ .target = &big_request };
+    headers(&big_request);
+    builder.numeric(7, 2);
+    _ = try builder.unicode("no_proc");
+    builder.numeric(0, 2);
+    try check((try exchange(session, db, 3, big_request[0..builder.pos])).first_error == 2812);
+}
+
+/// 2,100 parameters run; one more is refused.
+fn parameterLimit() !void {
+    store = .{};
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    try open(session, db, 1);
+    const text = &struct { var static_fixture: [65536]u8 = undefined; }.static_fixture;
+    for ([_]usize{ tds.max_parameters, tds.max_parameters + 1 }) |count| {
+        var length: usize = 0;
+        for (0..count) |index| {
+            const piece = try std.fmt.bufPrint(text[length..], "{s}@P{d} INT", .{ if (index == 0) "" else ",", index + 1 });
+            length += piece.len;
+        }
+        var statement: [64]u8 = undefined;
+        var builder: RpcBuilder = .{ .target = &big_request };
+        headers(&big_request);
+        builder.call(10);
+        try builder.text("", try std.fmt.bufPrint(&statement, "SELECT @P1 + @P{d}", .{count}), false);
+        try builder.longText("", text[0..length]);
+        for (0..count) |index| try builder.int("", @as(i64, @intCast(index + 1)), 0);
+        const answer = try exchange(session, db, 3, big_request[0..builder.pos]);
+        if (count == tds.max_parameters) {
+            try check(answer.errors == 0 and answer.integers[0].? == 1 + @as(i64, @intCast(count)));
+        } else try check(answer.errors == 1 and answer.first_error == 8623 and answer.rows == 0);
+    }
+}
+
+/// Every type a client can bind comes back as itself.
+fn typesBothWays() !void {
+    store = .{};
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    try open(session, db, 1);
+    // TYPE_INFO and value (with its length) as the client sends them; the
+    // answer's column has the same TYPE_INFO and value bytes.
+    const Case = struct { declared: []const u8, info: []const u8, value: []const u8 };
+    for ([_]Case{
+        .{ .declared = "BIGINT", .info = &.{ 0x26, 8 }, .value = &.{ 8, 0, 0, 0, 0, 0, 0, 0, 0x80 } },
+        .{ .declared = "BIT", .info = &.{ 0x68, 1 }, .value = &.{ 1, 1 } },
+        .{ .declared = "FLOAT", .info = &.{ 0x6d, 8 }, .value = &.{ 8, 0, 0, 0, 0, 0, 0, 0xf8, 0x3f } },
+        .{ .declared = "REAL", .info = &.{ 0x6d, 4 }, .value = &.{ 4, 0, 0, 0xc0, 0x3f } },
+        .{ .declared = "DATE", .info = &.{0x28}, .value = &.{ 3, 0x07, 0x24, 0x0b } },
+        .{ .declared = "UNIQUEIDENTIFIER", .info = &.{ 0x24, 16 }, .value = &.{ 16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 } },
+    }) |case| {
+        var builder: RpcBuilder = .{ .target = &big_request };
+        headers(&big_request);
+        builder.call(10);
+        try builder.text("", "SELECT @p AS v", false);
+        var declaration: [64]u8 = undefined;
+        try builder.text("", try std.fmt.bufPrint(&declaration, "@p {s}", .{case.declared}), false);
+        try builder.name("@p");
+        builder.bytes(case.info);
+        builder.bytes(case.value);
+        const reply = try flatten(try session.handle(db, packet(3, 1, 1, big_request[0..builder.pos]), &output));
+        // COLMETADATA, one column: user type 4, flags 2, TYPE_INFO, 'v', ROW.
+        try check(reply[0] == 0x81);
+        try same(reply[9..][0..case.info.len], case.info);
+        const row = 9 + case.info.len + 3;
+        try check(reply[row] == 0xd1);
+        try same(reply[row + 1 ..][0..case.value.len], case.value);
+    }
+    // NVARCHAR(4000) and VARBINARY(8000), short length forms.
+    var builder: RpcBuilder = .{ .target = &big_request };
+    headers(&big_request);
+    builder.call(10);
+    try builder.text("", "SELECT @n AS n, @b AS b, @m AS m", false);
+    try builder.text("", "@n NVARCHAR(4000), @b VARBINARY(8000), @m MONEY", false);
+    try builder.name("@n");
+    builder.bytes(&.{ 0xe7, 0x40, 0x1f, 9, 4, 0xd0, 0, 0x34, 4, 0, 0xd0, 0x05, 'x', 0 });
+    try builder.name("@b");
+    builder.bytes(&.{ 0xa5, 0x40, 0x1f, 3, 0, 0, 0xff, 7 });
+    try builder.name("@m");
+    builder.bytes(&.{ 0x6e, 8, 8, 0xff, 0xff, 0xff, 0xff, 0xf0, 0xd8, 0xff, 0xff }); // -1.0000
+    const mixed = try exchange(session, db, 3, big_request[0..builder.pos]);
+    try check(mixed.errors == 0 and mixed.rows == 1);
+    try check(std.mem.indexOf(u8, &answer_bytes, &.{ 0xd0, 0x05, 'x', 0 }) != null);
+    try check(std.mem.indexOf(u8, &answer_bytes, &.{ 0, 0xff, 7 }) != null);
+    // A table-valued parameter is refused before anything runs.
+    builder = .{ .target = &big_request };
+    try builder.begin("SELECT 1", "@v INT");
+    try builder.name("@v");
+    builder.bytes(&.{ 0xf3, 0, 0, 0, 0, 0 });
+    const refused = try exchange(session, db, 3, big_request[0..builder.pos]);
+    try check(refused.errors == 1 and refused.rows == 0);
+    // Mostly NULL rows of 8 columns or more come as NBCROW.
+    const compact = try batchText(session, db, "SELECT CAST(NULL AS INT), NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 5");
+    try check(compact.compact_rows == 1 and compact.integers[0] == null);
+}
+
+/// API server cursors: static and forward only.
+fn serverCursors() !void {
+    store = .{};
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    try open(session, db, 1);
+    _ = try batchText(session, db, "CREATE TABLE c (id INT PRIMARY KEY)");
+    _ = try batchText(session, db, "INSERT INTO c VALUES (1), (2), (3), (4)");
+    const Step = struct { fetch: i64, row: i64 = 0, count: i64, first: i64, rows: usize };
+    for ([_]i64{ 8, 4 }) |scroll| {
+        var builder: RpcBuilder = .{ .target = &big_request };
+        headers(&big_request);
+        builder.call(2);
+        try builder.int("", null, 1);
+        try builder.text("", "SELECT id FROM c ORDER BY id", false);
+        try builder.int("", scroll, 1);
+        try builder.int("", 1, 1);
+        try builder.int("", 0, 1);
+        const opened = try exchange(session, db, 3, big_request[0..builder.pos]);
+        try check(opened.errors == 0 and opened.result_sets == 1 and opened.rows == 0 and opened.output_count == 4);
+        const cursor = opened.outputs[0].?;
+        try check(cursor != 0 and opened.outputs[1].? == scroll and opened.outputs[2].? == 1);
+        try check(opened.outputs[3].? == (if (scroll == 8) @as(i64, 4) else -1));
+        const static_steps = [_]Step{
+            .{ .fetch = 2, .count = 3, .first = 1, .rows = 3 },
+            .{ .fetch = 2, .count = 3, .first = 4, .rows = 1 },
+            .{ .fetch = 2, .count = 3, .first = 0, .rows = 0 },
+            .{ .fetch = 8, .count = 2, .first = 3, .rows = 2 },
+            .{ .fetch = 4, .count = 1, .first = 2, .rows = 1 },
+            .{ .fetch = 0x10, .row = 2, .count = 2, .first = 2, .rows = 2 },
+            .{ .fetch = 0x20, .row = 1, .count = 1, .first = 3, .rows = 1 },
+            .{ .fetch = 1, .count = 4, .first = 1, .rows = 4 },
+        };
+        const steps: []const Step = if (scroll == 8) &static_steps else static_steps[0..3];
+        for (steps) |step| {
+            builder = .{ .target = &big_request };
+            headers(&big_request);
+            builder.call(7);
+            try builder.int("", cursor, 0);
+            try builder.int("", step.fetch, 0);
+            try builder.int("", step.row, 0);
+            try builder.int("", step.count, 0);
+            const fetched = try exchange(session, db, 3, big_request[0..builder.pos]);
+            try check(fetched.errors == 0 and fetched.rows == step.rows and fetched.last_token == 0xfe);
+            if (step.rows != 0) try check(fetched.integers[0].? == step.first);
+        }
+        for ([_]u32{ 0, 16916 }) |wanted| {
+            builder = .{ .target = &big_request };
+            headers(&big_request);
+            builder.call(9);
+            try builder.int("", cursor, 0);
+            try check((try exchange(session, db, 3, big_request[0..builder.pos])).first_error == wanted);
+        }
+    }
+}
+
+/// INSERT BULK and its rows, cut anywhere.
+fn bulkLoad() !void {
+    store = .{};
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    try open(session, db, 1);
+    _ = try batchText(session, db, "CREATE TABLE loaded (id INT PRIMARY KEY, name TEXT)");
+    const stream = [_]u8{
+        0x81, 2, 0, // two columns
+        0, 0, 0, 0, 0, 0, 0x26, 4, 2, 'i', 0, 'd', 0, // INT
+        0, 0, 0, 0, 1, 0, 0xe7, 20, 0, 9, 4, 0xd0, 0, 0x34, 1, 'n', 0, // NVARCHAR(10)
+        0xd1, 4, 1, 0, 0, 0, 4, 0, 'a', 0, '\\', 0,
+        0xd1, 4, 2, 0, 0, 0, 0xff, 0xff,
+        0xd2, 2, 4, 3, 0, 0, 0,
+        0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    };
+    for (0..stream.len) |cut| {
+        const ready = try batchText(session, db, "INSERT BULK [dbo].[loaded] ([id] int, [name] nvarchar(10) COLLATE Latin1_General_CI_AS) WITH (TABLOCK, KEEP_NULLS)");
+        try check(ready.errors == 0 and ready.dones == 1);
+        if (cut != 0) {
+            const part = try session.handle(db, packet(7, 0, 1, stream[0..cut]), &output);
+            try check(part.consumed == cut + 8 and part.written == 0 and !session.continuing());
+        }
+        const done = try exchange(session, db, 7, stream[cut..]);
+        try check(done.errors == 0 and done.last_count == 3 and db.transactionStatus() == 'I');
+        const rows = try batchText(session, db, "SELECT id FROM loaded WHERE name IS NULL ORDER BY id");
+        try check(rows.rows == 2 and rows.integers[0].? == 2 and rows.integers[1].? == 3);
+        try check((try batchText(session, db, "SELECT id FROM loaded WHERE name = 'a\\'")).rows == 1);
+        try check((try batchText(session, db, "DELETE FROM loaded")).last_count == 3);
+    }
+    // A failed row rolls the whole load back; the connection goes on.
+    _ = try batchText(session, db, "INSERT INTO loaded VALUES (2, 'there')");
+    _ = try batchText(session, db, "INSERT BULK loaded (id int, name nvarchar(10))");
+    const failed = try exchange(session, db, 7, &stream);
+    try check(failed.errors == 1 and failed.first_error == 2627);
+    try check((try batchText(session, db, "SELECT id FROM loaded")).rows == 1);
+    // Unknown columns are the INSERT BULK statement's own error, and rows
+    // without one are a protocol error.
+    try check((try batchText(session, db, "INSERT BULK loaded (nope int)")).first_error == 207);
+    try check((try exchange(session, db, 7, &stream)).first_error == 4002);
+    try check((try batchText(session, db, "SELECT id FROM loaded")).rows == 1);
+}
+
+/// Attention ends a statement parked on a lock, and an idle session
+/// answers one too.
+fn attentionAndSavepoints() !void {
+    store = .{};
+    const first = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    const second = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    const a = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    const b = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    try open(a, first, 1);
+    try open(b, second, 2);
+    _ = try batchText(a, first, "CREATE TABLE l (id INT PRIMARY KEY, v INT)");
+    _ = try batchText(a, first, "INSERT INTO l VALUES (1, 1)");
+    _ = try batchText(a, first, "BEGIN TRAN; UPDATE l SET v = 2");
+    _ = try batchText(b, second, "UPDATE l SET v = 3; SELECT v FROM l");
+    try check(second.blocked() and b.continuing());
+    const canceled = try flatten(try b.handle(second, packet(6, 1, 1, &.{}), &output));
+    try check(canceled[canceled.len - 13] == 0xfd and canceled[canceled.len - 12] == 0x20);
+    try check(!second.blocked() and !b.continuing() and second.transactionStatus() == 'I');
+    try check((try batchText(b, second, "SELECT v FROM l")).integers[0].? == 1);
+    _ = try batchText(a, first, "COMMIT TRAN");
+    try check((try batchText(b, second, "SELECT v FROM l")).integers[0].? == 2);
+    // Transaction manager: begin, save, change, roll back to it, commit
+    // and begin the next one at once.
+    const Request = struct { body: []const u8, change: u8 };
+    for ([_]Request{
+        .{ .body = &.{ 5, 0, 2, 0 }, .change = 8 },
+        .{ .body = &.{ 9, 0, 2, 's', 0, 'p', 0 }, .change = 0 },
+        .{ .body = &.{}, .change = 0 },
+        .{ .body = &.{ 8, 0, 2, 's', 0, 'p', 0, 0 }, .change = 0 },
+        .{ .body = &.{ 7, 0, 0, 1, 2, 0 }, .change = 9 },
+        .{ .body = &.{ 7, 0, 0, 0 }, .change = 9 },
+    }) |step| {
+        if (step.body.len == 0) {
+            _ = try batchText(a, first, "UPDATE l SET v = 9");
+            continue;
+        }
+        headers(&big_request);
+        @memcpy(big_request[22..][0..step.body.len], step.body);
+        const answer = try exchange(a, first, 0x0e, big_request[0 .. 22 + step.body.len]);
+        try check(answer.errors == 0 and answer.changes[0] == step.change);
+    }
+    try check(first.transactionStatus() == 'I');
+    try check((try batchText(b, second, "SELECT v FROM l")).integers[0].? == 2);
+}
+
+/// An answer larger than the output buffer comes in parts.
+fn answersInParts() !void {
+    store = .{};
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    try open(session, db, 1);
+    const statement = "SELECT @a,@a,@a,@a,@a,@a,@a,@a,@a,@a;";
+    const count = 3000;
+    const text = &struct { var static_fixture: [statement.len * count]u8 = undefined; }.static_fixture;
+    for (0..count) |index| @memcpy(text[index * statement.len ..][0..statement.len], statement);
+    var builder: RpcBuilder = .{ .target = &big_request };
+    headers(&big_request);
+    builder.call(10);
+    try builder.longText("", text);
+    try builder.text("", "@a NVARCHAR(60)", false);
+    try builder.text("@a", "x" ** 60, false);
+    const answer = try exchange(session, db, 3, big_request[0..builder.pos]);
+    try check(answer.errors == 0 and answer.result_sets == count and answer.rows == count and answer.parts > 1);
+}
+
+/// sp_describe_first_result_set and sp_describe_undeclared_parameters.
+fn descriptions() !void {
+    store = .{};
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    try open(session, db, 1);
+    _ = try batchText(session, db, "CREATE TABLE d (id INT PRIMARY KEY, name TEXT)");
+    for ([_][]const u8{ "sp_describe_first_result_set", "sys.sp_describe_undeclared_parameters" }, [_][]const u8{ "SELECT id, name FROM d", "SELECT id FROM d WHERE id = @x AND name = @y" }) |procedure, text| {
+        var builder: RpcBuilder = .{ .target = &big_request };
+        headers(&big_request);
+        builder.numeric(procedure.len, 2);
+        _ = try builder.unicode(procedure);
+        builder.numeric(0, 2);
+        try builder.text("", text, false);
+        const answer = try exchange(session, db, 3, big_request[0..builder.pos]);
+        try check(answer.errors == 0 and answer.result_sets == 1 and answer.rows == 2 and answer.last_token == 0xfe);
     }
 }
 
@@ -1244,6 +1896,16 @@ pub fn main(init: std.process.Init) !void {
     try rpcParameters();
     try rpcNegativeIntegers();
     try malformedAndFuzz();
+    try batches();
+    try connectionReset();
+    try preparedCalls();
+    try parameterLimit();
+    try typesBothWays();
+    try serverCursors();
+    try bulkLoad();
+    try attentionAndSavepoints();
+    try answersInParts();
+    try descriptions();
     var buffer: [256]u8 = undefined;
     const report = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"tds\",\"pass\":true,\"assertions\":{d},\"fuzz_inputs\":{d}}}\n", .{ assertions, fuzz_inputs });
     try std.Io.File.stdout().writeStreamingAll(init.io, report);

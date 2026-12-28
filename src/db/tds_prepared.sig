@@ -154,7 +154,7 @@ pub fn window(cursor: *const Cursor, fetch: i64, row: i64, count: i64) ?Window {
         // A count of 0 only moves the cursor: before the first row, or
         // past the last one.
         Fetch.first => .{ .first = @intFromBool(count != 0), .count = width },
-        Fetch.next => .{ .first = cursor.first +| cursor.fetched, .count = width },
+        Fetch.next => .{ .first = @max(1, cursor.first +| cursor.fetched), .count = width },
         Fetch.previous => blk: {
             // Before the first row stays before it; a short step back
             // from row 3 by 5 is rows 1 to 5, as ODBC defines it.
