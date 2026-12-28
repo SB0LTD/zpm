@@ -114,6 +114,7 @@ const explain_plan_module = @import("sql/explain_plan.sig");
 const planner_module = @import("sql/planner.sig");
 const network = @import("sql/network.sig");
 const catalog_module = @import("sql/catalog.sig");
+const tsql_module = @import("sql/tsql.sig");
 const information_schema = @import("sql/information_schema.sig");
 const information_schema_rows = @import("sql/information_schema_rows.sig");
 const system_views = @import("sql/system_views.sig");
@@ -4597,6 +4598,8 @@ pub fn Database(comptime config: Config) type {
         host_functions: ?*const value_module.HostFunctionHook = null,
         /// Copied into each session (value.Session.sqlite_semantics).
         sqlite_semantics: bool = false,
+        /// Copied into each session (value.Session.tsql).
+        tsql_mode: value_module.Tsql = .off,
         /// Domain coercion (domains lane, B11 wave 6) and how deeply domain
         /// checks nest (54001 beyond Config.routine_depth).
         domain_hook: value_module.DomainHook = undefined,
@@ -4955,6 +4958,124 @@ pub fn Database(comptime config: Config) type {
         pub fn setHostFunctions(self: *Self, hook: ?*const value_module.HostFunctionHook) void {
             self.host_functions = hook;
             self.session.host_functions = hook;
+        }
+
+        /// The SQL Server dialect's functions and forms for the statements
+        /// that follow (tsql_runner.sig; docs/tsql.md).
+        pub fn setTsql(self: *Self, mode: value_module.Tsql) void {
+            self.tsql_mode = mode;
+            self.session.tsql = mode;
+        }
+
+        /// The T-SQL front end over this engine (sql/tsql.sig).
+        pub const tsql = tsql_module;
+
+        /// A column as the T-SQL translator needs it.
+        pub const TsqlColumn = struct {
+            name: []const u8,
+            identity: bool = false,
+            /// Computed, or a rowversion: never assigned.
+            computed: bool = false,
+            not_null: bool = false,
+            character: bool = false,
+            boolean: bool = false,
+        };
+
+        fn tsqlSnapshot(self: *const Self, slot: ?u16) Snapshot {
+            const index = slot orelse return .{ .csn = self.csn };
+            const tx = &self.txs[index];
+            return .{ .csn = self.csn, .slot = index, .epoch = tx.epoch, .cid = tx.cid };
+        }
+
+        /// The table `name` names for a T-SQL statement of transaction
+        /// `slot`: as written, else in any letter case. A `#name` is the
+        /// session's temporary table. Null: no such table.
+        pub fn tsqlTable(self: *const Self, slot: ?u16, schema: ?[]const u8, name: []const u8) ?usize {
+            const snap = self.tsqlSnapshot(slot);
+            const namespace = if (name.len != 0 and name[0] == '#') self.ownTempNamespace() else self.tsqlNamespace(schema, snap) orelse return null;
+            if (namespace == 0) return null;
+            if (self.catalog.findIn(namespace, name, snap)) |found| if (tsqlTableKind(found.kind)) return found.slot;
+            for (&self.tables, 0..) |*table, index| {
+                if (!types.keyword(table.name.slice(), name)) continue;
+                const found = self.catalog.findIn(namespace, table.name.slice(), snap) orelse continue;
+                if (found.slot == index and tsqlTableKind(found.kind)) return index;
+            }
+            return null;
+        }
+
+        fn tsqlTableKind(kind: u8) bool {
+            return kind == 'r' or kind == 'v' or kind == 'm' or kind == 'p' or kind == 'f';
+        }
+
+        fn tsqlNamespace(self: *const Self, schema: ?[]const u8, snap: Snapshot) ?u32 {
+            const wanted = schema orelse return catalog_module.public_namespace;
+            if (types.keyword(wanted, "dbo")) return catalog_module.public_namespace;
+            return namespaceFor(&self.catalog, wanted, snap);
+        }
+
+        pub fn tsqlTableName(self: *const Self, table: usize) []const u8 {
+            return self.tables[table].name.slice();
+        }
+
+        /// The table's schema, empty for a temporary one.
+        pub fn tsqlTableSchema(self: *const Self, slot: ?u16, table: usize) []const u8 {
+            const name = self.tables[table].name.slice();
+            if (name.len != 0 and name[0] == '#') return "";
+            const snap = self.tsqlSnapshot(slot);
+            if (self.catalog.findIn(catalog_module.public_namespace, name, snap)) |found| if (found.slot == table and tsqlTableKind(found.kind)) return "public";
+            for (&self.schemas) |*schema| {
+                if (!schema.live) continue;
+                const found = self.catalog.findIn(schema.oid, name, snap) orelse continue;
+                if (found.slot == table and tsqlTableKind(found.kind)) return schema.name.slice();
+            }
+            return "";
+        }
+
+        /// Is `name` a domain of schema sys?
+        pub fn tsqlDomain(self: *const Self, slot: ?u16, name: []const u8) bool {
+            const snap = self.tsqlSnapshot(slot);
+            const namespace = self.tsqlNamespace("sys", snap) orelse return false;
+            return self.catalog_objects.byName(.domain, namespace, name, snap) != null;
+        }
+
+        pub const TsqlUnique = enum { index, constraint, primary };
+
+        /// What a violated unique name of `table` is.
+        pub fn tsqlUnique(self: *const Self, table: usize, name: []const u8) TsqlUnique {
+            const entry = &self.tables[table];
+            for (entry.indexes[0..entry.index_count]) |*index| if (types.same(index.name.slice(), name)) return .index;
+            for (entry.constraints[0..entry.constraint_count]) |*item| if (types.same(item.name.slice(), name)) return .constraint;
+            return .primary;
+        }
+
+        pub fn tsqlColumn(self: *const Self, slot: ?u16, table: usize, index: usize) ?TsqlColumn {
+            const entry = &self.tables[table];
+            if (index >= entry.column_count) return null;
+            const column = &entry.columns[index];
+            var computed = column.default_kind == .generated;
+            if (column.domain != 0) if (self.catalog_objects.byOid(.domain, column.domain, self.tsqlSnapshot(slot))) |at| {
+                if (types.same(self.catalog_objects.items[at].name.slice(), "rowversion")) computed = true;
+            };
+            return .{
+                .name = column.name.slice(),
+                .identity = column.default_kind == .identity_always or column.default_kind == .identity_by_default,
+                .computed = computed,
+                .not_null = column.not_null,
+                .character = value_module.characterType(types.typeOfData(column.data_type)),
+                .boolean = types.typeOfData(column.data_type) == .boolean,
+            };
+        }
+
+        /// The sequence `name` names, in the letters it was made with.
+        pub fn tsqlSequence(self: *const Self, slot: ?u16, schema: []const u8, name: []const u8) ?[]const u8 {
+            const snap = self.tsqlSnapshot(slot);
+            const namespace = self.tsqlNamespace(if (schema.len == 0) null else schema, snap) orelse return null;
+            for (&self.seqs) |*seq| {
+                if (!seq.live or seq.namespace != namespace or !types.keyword(seq.name.slice(), name)) continue;
+                const found = self.catalog.findIn(namespace, seq.name.slice(), snap) orelse continue;
+                if (found.kind == 'S') return seq.name.slice();
+            }
+            return null;
         }
 
         /// SQLite's meaning where it differs (libsqlite3 embedders).
@@ -48742,6 +48863,7 @@ pub fn Database(comptime config: Config) type {
             self.session.routines = &self.routine_hook;
             self.session.host_functions = self.host_functions;
             self.session.sqlite_semantics = self.sqlite_semantics;
+            self.session.tsql = self.tsql_mode;
             self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_keys = &enumKeysHook, .enum_oid = &enumOidHook, .base_input = &baseInputHook };
             self.session.domains = &self.domain_hook;
             self.domain_depth = 0;

@@ -358,6 +358,10 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_db, "contract-pg-settings", "tests/test_db_pg_settings.sig", &.{
         importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
     });
+    // SQL Server's dialect as batches (docs/tsql.md).
+    _ = try addContract(ctx, test_db, "contract-tsql-dialect", "tests/test_tsql_dialect.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
+    });
     _ = try addContract(ctx, test_db, "contract-snapshot-envelope", "tests/test_snapshot_envelope.sig", &.{
         importEntry("db_file", "src/platform/db_file.sig"), importEntry("snapshot_envelope", "src/db/snapshot_envelope.sig"),
     });

@@ -38,6 +38,8 @@ const catalog_objects = @import("catalog_objects.sig");
 const flat_record = @import("flat_record.sig");
 const record_module = @import("record.sig");
 const row_types = @import("row_types.sig");
+const tsql_types = @import("tsql_types.sig");
+const tsql_functions = @import("tsql_functions.sig");
 const toast = @import("toast.sig");
 const messages = @import("messages.sig");
 const routine_types = @import("routine_types.sig");
@@ -1586,7 +1588,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
 
             fn booleanIntegers(self: *const Context) bool {
-                return self.legacy or self.dialect != .postgres;
+                return self.legacy or self.dialect != .postgres or self.session.tsql != .off;
             }
         };
 
@@ -3677,6 +3679,523 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         const MixSide = enum { left, right };
+
+        // ---- T-SQL (Session.tsql; tsql_translate.sig) -------------------------
+
+        /// What the T-SQL translator writes as `tsql_<name>(...)` where the
+        /// meaning depends on the operands' types, which only binding knows.
+        /// Each becomes the plain expression it stands for, so plans,
+        /// indexes and evaluation see no T-SQL.
+        const TsqlForm = enum {
+            eq, ne, lt, le, gt, ge,
+            /// x IN (...) / x NOT IN (...)
+            in, notin,
+            add, sub, div,
+            /// An ORDER BY or IN (SELECT ...) key.
+            key,
+            isnull,
+            /// The aggregate as T-SQL types it.
+            sum, avg,
+            /// CONVERT's text, truncated integer, number, bit and bytes.
+            str, int, num, bit, bytes, size,
+            /// DATEADD and DATETRUNC, of their date's own type.
+            dateadd, datetrunc,
+        };
+
+        /// Binds a `tsql_*` form whose arguments are typed. False: not one
+        /// (its host functions bind as any host function does).
+        noinline fn tsqlForm(context: *const Context, n: *ast.Node) Error!bool {
+            if (n.kind != .function or n.qualifier.len != 0 or n.name.len == 0 or n.star or n.window != none or n.c != none or n.distinct or n.order != none or n.within_group) return false;
+            const wanted = toName(context, n.name);
+            if (!std.mem.startsWith(u8, wanted.slice(), "tsql_")) return false;
+            const form = std.meta.stringToEnum(TsqlForm, wanted.slice()[5..]) orelse return tsqlCall(context, n, wanted.slice());
+            const first = n.b;
+            if (first == none) return false;
+            const second = context.node(first).next;
+            if (context.report) |report| if (report.active) report.reset();
+            if (form == .in or form == .notin) {
+                if (second == none) return false;
+                context.node(first).next = none;
+                try tsqlIn(context, n, first, second, form == .notin);
+                return true;
+            }
+            const third = if (second == none) none else context.node(second).next;
+            if (form == .dateadd or form == .datetrunc) {
+                if (second == none) return false;
+                context.node(first).next = none;
+                tsqlReplace(context, n, try tsqlDated(context, form == .dateadd, first, second));
+                return true;
+            }
+            if (third != none) return false;
+            context.node(first).next = none;
+            if (second != none) context.node(second).next = none;
+            const made: u16 = switch (form) {
+                .eq => try tsqlCompare(context, first, second, .eq),
+                .ne => try tsqlCompare(context, first, second, .ne),
+                .lt => try tsqlCompare(context, first, second, .lt),
+                .le => try tsqlCompare(context, first, second, .le),
+                .gt => try tsqlCompare(context, first, second, .gt),
+                .ge => try tsqlCompare(context, first, second, .ge),
+                .add => try tsqlArithmetic(context, first, second, .add),
+                .sub => try tsqlArithmetic(context, first, second, .sub),
+                .div => try tsqlArithmetic(context, first, second, .div),
+                .key => if (tsqlText(context, first)) try tsqlFold(context, first, tsqlExact(context, first)) else first,
+                .isnull => try tsqlIsNull(context, first, second),
+                .sum, .avg => try tsqlAggregate(context, first, form == .avg),
+                .str => try tsqlString(context, first, second),
+                .int => try tsqlTruncated(context, first),
+                .num => if (context.node(first).ty == .boolean) try convert(context, first, .int4, -1, .explicit) else first,
+                .bit => try tsqlBit(context, first),
+                .bytes => try tsqlBytes(context, first),
+                .size => try tsqlHost(context, "tsql_datalength", first, try tsqlClassNode(context, first), .int4),
+                .in, .notin, .dateadd, .datetrunc => unreachable,
+            };
+            tsqlReplace(context, n, made);
+            return true;
+        }
+
+        /// `n` becomes the bound expression `made`, in its own place.
+        fn tsqlReplace(context: *const Context, n: *ast.Node, made: u16) void {
+            const saved = n.*;
+            n.* = context.node(made).*;
+            n.next = saved.next;
+            n.depth = @max(saved.depth, n.depth);
+        }
+
+        fn tsqlText(context: *const Context, id: u16) bool {
+            const n = context.node(id);
+            return n.kind != .null_literal and (n.ty == .unknown or value.characterType(n.ty));
+        }
+
+        /// A case-sensitive (_CS_AS / _BIN: "C") operand.
+        fn tsqlExact(context: *const Context, id: u16) bool {
+            const n = context.node(id);
+            return n.collation == collation.c_oid;
+        }
+
+        /// A typed call of a built-in text function over one text argument.
+        fn tsqlTextCall(context: *const Context, func: ast.Func, argument: u16) Error!u16 {
+            const id = try context.pool.add(.{ .kind = .function, .func = func, .b = argument });
+            try context.pool.raise(id, argument);
+            try bindSignature(context, context.node(id), &[_]ast.Type{.text}, .text, true);
+            try deriveCollation(context, id);
+            return id;
+        }
+
+        /// A string as the default collation compares it: trailing spaces
+        /// and (unless `exact`) letter case do not count.
+        fn tsqlFold(context: *const Context, id: u16, exact: bool) Error!u16 {
+            if (context.node(id).ty == .unknown) try coerce(context, id, .text);
+            const trimmed = try tsqlTextCall(context, .rtrim, id);
+            return if (exact) trimmed else tsqlTextCall(context, .lower, trimmed);
+        }
+
+        fn tsqlCompare(context: *const Context, left: u16, right: u16, op: ast.Op) Error!u16 {
+            if (left == none or right == none) return error.UndefinedFunction;
+            var a = left;
+            var b = right;
+            const text_a = tsqlText(context, a);
+            const text_b = tsqlText(context, b);
+            const ta = context.node(a).ty;
+            const tb = context.node(b).ty;
+            if (text_a and text_b) {
+                const exact = tsqlExact(context, a) or tsqlExact(context, b);
+                a = try tsqlFold(context, a, exact);
+                b = try tsqlFold(context, b, exact);
+            } else if (ta == .boolean or tb == .boolean) {
+                if (ta == .boolean) b = try tsqlBoolean(context, b) else a = try tsqlBoolean(context, a);
+                // A number no bit has: compared as numbers.
+                if (context.node(a).ty != context.node(b).ty and context.node(a).ty != .unknown and context.node(b).ty != .unknown) {
+                    if (context.node(a).ty == .boolean) a = try convert(context, a, .int4, -1, .explicit);
+                    if (context.node(b).ty == .boolean) b = try convert(context, b, .int4, -1, .explicit);
+                }
+            } else if (value.characterType(ta) and tb != .unknown) {
+                // The type that is not a string has precedence.
+                a = try convert(context, a, tb, -1, .explicit);
+            } else if (value.characterType(tb) and ta != .unknown) {
+                b = try convert(context, b, ta, -1, .explicit);
+            }
+            return plainComparison(context, a, b, op);
+        }
+
+        /// The other side of a bit: the constants 0 and 1 as bits, a string
+        /// read as one, any other number as it is.
+        fn tsqlBoolean(context: *const Context, id: u16) Error!u16 {
+            const n = context.node(id);
+            if (n.kind == .int_literal and (n.integer == 0 or n.integer == 1)) {
+                try legacyBoolean(context, id);
+                return id;
+            }
+            if (value.characterType(n.ty)) return convert(context, id, .boolean, -1, .explicit);
+            return id;
+        }
+
+        fn tsqlIn(context: *const Context, n: *ast.Node, left: u16, head: u16, negated: bool) Error!void {
+            const saved = n.*;
+            var a = left;
+            var list = head;
+            var result = context.node(a).ty;
+            var text = tsqlText(context, a);
+            var other: ast.Type = .unknown;
+            var item = list;
+            while (item != none) : (item = context.node(item).next) {
+                const ty = context.node(item).ty;
+                if (ty != .unknown and !value.characterType(ty)) {
+                    text = false;
+                    try unifyInto(&other, ty);
+                }
+            }
+            if (text) {
+                const exact = tsqlExact(context, a);
+                a = try tsqlFold(context, a, exact);
+                var previous: u16 = none;
+                item = list;
+                while (item != none) {
+                    const following = context.node(item).next;
+                    context.node(item).next = none;
+                    const folded = try tsqlFold(context, item, exact);
+                    if (previous == none) list = folded else context.node(previous).next = folded;
+                    previous = folded;
+                    item = following;
+                }
+                result = .text;
+            } else {
+                if (result == .boolean) {
+                    item = list;
+                    while (item != none) : (item = context.node(item).next) if (context.node(item).kind == .int_literal) try legacyBoolean(context, item);
+                } else if (result == .unknown or value.characterType(result)) {
+                    if (other == .unknown) return error.UndefinedFunction;
+                    a = try convert(context, a, other, -1, .explicit);
+                    result = other;
+                } else if (other != .unknown) try unifyInto(&result, other);
+                if (result == .unknown) return error.UndefinedFunction;
+                if (value.integral(result)) {
+                    item = list;
+                    while (item != none) : (item = context.node(item).next) if (context.node(item).ty == .unknown) try coerce(context, item, result);
+                }
+                a = try convert(context, a, result, -1, .implicit);
+                list = try convertListMode(context, list, result, -1, .explicit);
+            }
+            n.* = .{ .kind = .in_list, .a = a, .b = list, .negated = negated, .ty = .boolean, .constant = isConstant(context, a) and listConstant(context, list), .next = saved.next, .depth = saved.depth };
+            const id = nodeIndex(context, n);
+            try context.pool.raise(id, a);
+            item = list;
+            while (item != none) : (item = context.node(item).next) try context.pool.raise(id, item);
+        }
+
+        fn tsqlBinary(context: *const Context, op: ast.Op, a: u16, b: u16) Error!u16 {
+            const id = try context.pool.add(.{ .kind = .binary, .op = op, .a = a, .b = b });
+            const n = context.node(id);
+            n.constant = isConstant(context, a) and isConstant(context, b);
+            if (op == .concat) n.ty = .text else try arithmeticType(context, n);
+            try context.pool.raise(id, n.a);
+            try context.pool.raise(id, n.b);
+            try deriveCollation(context, id);
+            return id;
+        }
+
+        fn tsqlConcatOperand(context: *const Context, id: u16) Error!u16 {
+            if (context.node(id).ty == .unknown) {
+                try coerce(context, id, .text);
+                return id;
+            }
+            return convert(context, id, .text, -1, .implicit);
+        }
+
+        fn tsqlNumber(ty: ast.Type) bool {
+            return value.integral(ty) or ty == .numeric or ty == .float4 or ty == .float8;
+        }
+
+        fn tsqlArithmetic(context: *const Context, left: u16, right: u16, op: ast.Op) Error!u16 {
+            if (left == none or right == none) return error.UndefinedFunction;
+            var a = left;
+            var b = right;
+            const character_a = context.node(a).ty == .unknown or value.characterType(context.node(a).ty);
+            const character_b = context.node(b).ty == .unknown or value.characterType(context.node(b).ty);
+            if (op == .add and character_a and character_b) return tsqlBinary(context, .concat, try tsqlConcatOperand(context, a), try tsqlConcatOperand(context, b));
+            if (op == .add and context.node(a).ty == .bytea and context.node(b).ty == .bytea) {
+                const id = try tsqlBinary(context, .concat, a, b);
+                context.node(id).ty = .bytea;
+                return id;
+            }
+            if (context.node(a).ty == .boolean) a = try convert(context, a, .int4, -1, .explicit);
+            if (context.node(b).ty == .boolean) b = try convert(context, b, .int4, -1, .explicit);
+            // A string meets the other operand as its type.
+            if (value.characterType(context.node(a).ty) and tsqlNumber(context.node(b).ty)) a = try convert(context, a, context.node(b).ty, -1, .explicit);
+            if (value.characterType(context.node(b).ty) and tsqlNumber(context.node(a).ty)) b = try convert(context, b, context.node(a).ty, -1, .explicit);
+            const ta = context.node(a).ty;
+            const tb = context.node(b).ty;
+            if (op != .div and ta == .timestamp and tsqlNumber(tb)) return tsqlHost(context, if (op == .add) "tsql_dateshift" else "tsql_dateback", a, b, .timestamp);
+            if (op == .add and tb == .timestamp and tsqlNumber(ta)) return tsqlHost(context, "tsql_dateshift", b, a, .timestamp);
+            if (op != .div or !(ta == .numeric or tb == .numeric) or ta == .float8 or tb == .float8 or ta == .float4 or tb == .float4) return tsqlBinary(context, op, a, b);
+            // decimal / decimal: truncated to the scale T-SQL gives it.
+            const scale = tsqlQuotientScale(tsqlPrecision(context, a), tsqlPrecision(context, b));
+            return tsqlScaled(context, try tsqlBinary(context, .div, a, b), scale);
+        }
+
+        const TsqlPrecision = struct { precision: i32 = 38, scale: i32 = -1 };
+
+        /// The decimal(p, s) an operand has; scale -1 when nothing says.
+        fn tsqlPrecision(context: *const Context, id: u16) TsqlPrecision {
+            const n = context.node(id);
+            switch (n.ty) {
+                .int2 => return .{ .precision = 5, .scale = 0 },
+                .int4 => return .{ .precision = 10, .scale = 0 },
+                .int8 => return .{ .precision = 19, .scale = 0 },
+                else => {},
+            }
+            const typmod = if (n.kind == .column or n.kind == .cast) n.typmod else -1;
+            if (typmod < 4) return .{};
+            return .{ .precision = (typmod - 4) >> 16, .scale = (typmod - 4) & 0x7ff };
+        }
+
+        /// decimal division's result scale (SQL Server's "Precision, scale,
+        /// and length"): max(6, s1 + p2 + 1), cut back to 6 where the
+        /// precision would pass 38.
+        fn tsqlQuotientScale(a: TsqlPrecision, b: TsqlPrecision) i32 {
+            if (a.scale < 0 or b.scale < 0) return 6;
+            const scale = @max(6, a.scale + b.precision + 1);
+            const precision = a.precision - a.scale + b.scale + scale;
+            if (precision <= 38) return scale;
+            return @max(scale - (precision - 38), @min(scale, 6));
+        }
+
+        /// A numeric truncated to `scale` digits, as decimal(38, scale).
+        fn tsqlScaled(context: *const Context, id: u16, scale: i32) Error!u16 {
+            const digits = try context.pool.add(.{ .kind = .int_literal, .integer = scale, .ty = .int4, .constant = true });
+            const argument = try convert(context, id, .numeric, -1, .implicit);
+            context.node(argument).next = digits;
+            const cut = try context.pool.add(.{ .kind = .function, .func = .trunc, .b = argument, .ty = .numeric, .constant = isConstant(context, argument) });
+            try context.pool.raise(cut, argument);
+            return tsqlCast(context, cut, .numeric, ((@as(i32, 38) << 16) | scale) + 4);
+        }
+
+        fn tsqlCast(context: *const Context, id: u16, ty: ast.Type, typmod: i32) Error!u16 {
+            const cast_id = try context.pool.add(.{ .kind = .cast, .cast_type = ty, .typmod = typmod, .a = id, .ty = ty });
+            context.node(cast_id).constant = isConstant(context, id);
+            castCollation(context, cast_id, id);
+            return cast_id;
+        }
+
+        /// ISNULL(a, b): the type of `a`.
+        fn tsqlIsNull(context: *const Context, a: u16, second: u16) Error!u16 {
+            if (second == none) return error.UndefinedFunction;
+            if (context.node(a).kind == .null_literal) return second;
+            var b = second;
+            var ty = context.node(a).ty;
+            if (ty == .unknown) {
+                try coerce(context, a, .text);
+                ty = .text;
+            }
+            if (ty == .boolean) b = try tsqlBit(context, b);
+            if (value.integral(ty)) b = try tsqlTruncated(context, b);
+            if (context.node(b).ty == .unknown) try coerce(context, b, ty) else if (!(value.integral(ty) and value.integral(context.node(b).ty))) b = try convert(context, b, ty, -1, .explicit);
+            context.node(a).next = b;
+            const id = try context.pool.add(.{ .kind = .coalesce, .b = a, .ty = ty, .constant = isConstant(context, a) and isConstant(context, b) });
+            try context.pool.raise(id, a);
+            try context.pool.raise(id, b);
+            try deriveCollation(context, id);
+            return id;
+        }
+
+        /// SUM and AVG over integers are integers (AVG truncated), and AVG
+        /// over decimal(p, s) has at least six digits.
+        fn tsqlAggregate(context: *const Context, id: u16, average: bool) Error!u16 {
+            const n = context.node(id);
+            const argument = if (n.kind == .aggregate) n.a else if (n.kind == .function and n.func == .window_call) n.b else none;
+            const input: ast.Type = if (argument == none) .unknown else context.node(argument).ty;
+            if (input == .int2 or input == .int4 or (input == .unknown and n.ty == .int8)) return convert(context, if (average) try tsqlTruncated(context, id) else id, .int4, -1, .explicit);
+            if (input == .int8) return convert(context, if (average) try tsqlTruncated(context, id) else id, .int8, -1, .explicit);
+            if (!average or n.ty != .numeric) return id;
+            const scale = if (argument == none) 6 else @max(6, tsqlPrecision(context, argument).scale);
+            return tsqlScaled(context, id, scale);
+        }
+
+        /// A number without its fraction, a bit as 0 or 1.
+        fn tsqlTruncated(context: *const Context, id: u16) Error!u16 {
+            const ty = context.node(id).ty;
+            if (ty == .boolean) return convert(context, id, .int4, -1, .explicit);
+            if (ty != .numeric and ty != .float4 and ty != .float8) return id;
+            const target: ast.Type = if (ty == .numeric) .numeric else .float8;
+            const argument = try convert(context, id, target, -1, .implicit);
+            const cut = try context.pool.add(.{ .kind = .function, .func = .trunc, .b = argument, .ty = target, .constant = isConstant(context, argument) });
+            try context.pool.raise(cut, argument);
+            return cut;
+        }
+
+        /// CONVERT(bit, x): any number but 0 is 1.
+        fn tsqlBit(context: *const Context, id: u16) Error!u16 {
+            const n = context.node(id);
+            if (n.kind == .int_literal) {
+                n.integer = @intFromBool(n.integer != 0);
+                try legacyBoolean(context, id);
+                return id;
+            }
+            if (!tsqlNumber(n.ty)) return id;
+            const zero = try context.pool.add(.{ .kind = .int_literal, .integer = 0, .ty = .int4, .constant = true });
+            return plainComparison(context, id, zero, .ne);
+        }
+
+        /// The SQL Server type of a value, as tsql_functions.sig names it
+        /// (Class): what a text conversion or a size depends on.
+        fn tsqlClass(context: *const Context, id: u16) tsql_types.Class {
+            const n = context.node(id);
+            if (n.kind == .column and n.nominal != 0 and !n.nominal_array) if (tsqlIdentity(context, n.nominal)) |marker| switch (marker) {
+                tsql_types.Marker.tinyint => return .tinyint,
+                tsql_types.Marker.money, tsql_types.Marker.smallmoney => return .money,
+                tsql_types.Marker.datetime => return .datetime,
+                tsql_types.Marker.smalldatetime => return .smalldatetime,
+                tsql_types.Marker.varchar, tsql_types.Marker.char => return .single,
+                else => {},
+            };
+            return switch (n.ty) {
+                .boolean => .bit,
+                .int2 => .smallint,
+                .int4 => .int,
+                .int8 => .bigint,
+                .numeric => .decimal,
+                .float4 => .real,
+                .float8 => .float,
+                .date => .date,
+                .time => .time,
+                .timestamp => if (n.typmod == 3) .datetime else .datetime2,
+                .timestamptz => .datetimeoffset,
+                .uuid => .uniqueidentifier,
+                .bytea => .binary,
+                .unknown, .text, .varchar, .bpchar, .name => .national,
+                else => .other,
+            };
+        }
+
+        fn tsqlClassNode(context: *const Context, id: u16) Error!u16 {
+            return context.pool.add(.{ .kind = .int_literal, .integer = @intFromEnum(tsqlClass(context, id)), .ty = .int4, .constant = true });
+        }
+
+        /// CONVERT(<string>, x [, style]).
+        fn tsqlString(context: *const Context, id: u16, style: u16) Error!u16 {
+            const ty = context.node(id).ty;
+            if (ty == .unknown) {
+                try coerce(context, id, .text);
+                return id;
+            }
+            if (value.characterType(ty) or value.integral(ty)) return convert(context, id, .text, -1, .explicit);
+            const class = try tsqlClassNode(context, id);
+            context.node(class).next = style;
+            return tsqlHost(context, "tsql_text", id, class, .text);
+        }
+
+        /// CONVERT(varbinary, x) without a style.
+        fn tsqlBytes(context: *const Context, id: u16) Error!u16 {
+            const ty = context.node(id).ty;
+            if (ty == .bytea) return id;
+            if (ty == .unknown) try coerce(context, id, .text);
+            return switch (tsqlClass(context, id)) {
+                .national, .single, .tinyint, .smallint, .int, .bigint, .bit, .uniqueidentifier => tsqlHost(context, "tsql_tobytes", id, try tsqlClassNode(context, id), .bytea),
+                else => error.UnsupportedStatement,
+            };
+        }
+
+        /// A call of the dialect's own host function `name` over `first`
+        /// and the list `rest`.
+        fn tsqlHost(context: *const Context, name: []const u8, first: u16, rest: u16, result: ast.Type) Error!u16 {
+            if (context.node(first).ty == .unknown) try coerce(context, first, .text);
+            context.node(first).next = rest;
+            var count: usize = 1;
+            var item = rest;
+            while (item != none) : (item = context.node(item).next) count += 1;
+            const found = tsql_functions.resolve(name, count) orelse return error.UndefinedFunction;
+            const id = try context.pool.add(.{ .kind = .function, .func = .host_function, .integer = found.id, .b = first, .ty = result });
+            item = first;
+            while (item != none) : (item = context.node(item).next) try context.pool.raise(id, item);
+            try deriveCollation(context, id);
+            return id;
+        }
+
+        /// A call of tsql_functions.sig as the translator wrote it.
+        fn tsqlCall(context: *const Context, n: *ast.Node, name: []const u8) Error!bool {
+            var count: usize = 0;
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) count += 1;
+            const found = tsql_functions.resolve(name, count) orelse return false;
+            if (context.report) |report| if (report.active) report.reset();
+            var constant = true;
+            item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                if (context.node(item).ty == .unknown) try coerce(context, item, .text);
+                constant = constant and isConstant(context, item);
+            }
+            n.func = .host_function;
+            n.integer = found.id;
+            n.ty = found.result;
+            n.typmod = -1;
+            n.constant = constant;
+            return true;
+        }
+
+        /// DATEADD(part, n, d) (as `d, part, n`) and DATETRUNC(part, d): a
+        /// string is read as a datetime.
+        fn tsqlDated(context: *const Context, add: bool, first: u16, rest: u16) Error!u16 {
+            var date = first;
+            const ty = context.node(date).ty;
+            if (ty == .unknown) try coerce(context, date, .timestamp) else if (value.characterType(ty)) date = try convert(context, date, .timestamp, -1, .explicit);
+            const result = context.node(date).ty;
+            if (result != .timestamp and result != .timestamptz and result != .date and result != .time) return error.UndefinedFunction;
+            if (context.node(rest).ty == .unknown) try coerce(context, rest, .text);
+            return tsqlHost(context, if (add) "tsql_adddate" else "tsql_truncdate", date, rest, result);
+        }
+
+        /// An assignment T-SQL converts and PostgreSQL does not: any number
+        /// or string to bit, a string to a number or date, a fraction cut
+        /// for an integer. Null: PostgreSQL's assignment.
+        fn tsqlAssigned(context: *const Context, id: u16, target: ast.Type) Error!?u16 {
+            const ty = context.node(id).ty;
+            if (target == .boolean and tsqlNumber(ty)) return try tsqlBit(context, id);
+            if (value.integral(target) and (tsqlNumber(ty) or ty == .boolean)) return try convert(context, try tsqlTruncated(context, id), target, -1, .explicit);
+            if (ty == .boolean and tsqlNumber(target)) return try convert(context, try convert(context, id, .int4, -1, .explicit), target, -1, .explicit);
+            if (value.characterType(ty) and !value.characterType(target) and value.castable(ty, target, .explicit)) return try convert(context, id, target, -1, .explicit);
+            return null;
+        }
+
+        /// The marker of a column's `sys` type (tsql_types.sig), by its domain.
+        noinline fn tsqlIdentity(context: *const Context, domain: u32) ?i32 {
+            const objects = compositeCatalog(context) orelse return null;
+            const index = objects.byOid(.domain, domain, context.snapshot) orelse return null;
+            return tsql_types.markerOf(objects.items[index].name.slice());
+        }
+
+        /// A column reference no name matched as written: the one name that
+        /// matches in another letter case (the default collation compares
+        /// identifiers so). False: none; more than one is ambiguous.
+        noinline fn tsqlColumn(context: *const Context, scope: *const Scope, n: *ast.Node, err: Error) Error!bool {
+            if (err != error.ColumnNotFound and err != error.TableNotFound and err != error.UndefinedObject) return false;
+            if (n.star or n.name.len == 0) return false;
+            const wanted = toName(context, n.name);
+            const qualifier: ?V.Name = if (n.qualifier.len != 0) toName(context, n.qualifier) else null;
+            var current: ?*const Scope = scope;
+            var level: u8 = 0;
+            while (current) |s| {
+                var found: ?[2]usize = null;
+                for (s.rels[s.rel_first..s.rel_count], s.rel_first..) |*rel, index| {
+                    if (qualifier) |q| {
+                        if (!types.keyword(rel.name.slice(), q.slice())) continue;
+                    } else if (rel.qualified_only) continue;
+                    for (0..relationWidth(context, rel)) |column| {
+                        if (!types.keyword(relationColumnName(context, rel, column), wanted.slice())) continue;
+                        if (found != null) return false;
+                        found = .{ index, column };
+                    }
+                }
+                if (found) |hit| {
+                    if (context.report) |report| if (report.active) report.reset();
+                    try opaqueColumn(context, scope, &s.rels[hit[0]], hit[1]);
+                    bindColumn(context, scope, n, s, level, hit[0], hit[1]);
+                    return true;
+                }
+                current = s.parent;
+                level += 1;
+            }
+            return false;
+        }
 
         /// Session.sqlite_semantics: which operand of a number / string pair
         /// is the string (null: not such a pair, or PostgreSQL's rules).
@@ -7633,6 +8152,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .routine, .routine_param, .host_function => {},
                 .none => return bindRoutineCall(context, n, count) catch |err| {
+                    if (err == error.UndefinedFunction and try tsqlForm(context, n)) return;
                     if (err == error.UndefinedFunction and try typeNameCallCast(context, n, count)) return;
                     if (err == error.UndefinedFunction and try rangeOperatorFunction(context, n, count)) return;
                     if (err == error.UndefinedFunction and try textSearchIoCall(context, n, count)) return;
@@ -10542,6 +11062,8 @@ pub fn Binder(comptime config: types.Config) type {
                     // A routine parameter is a Param, no function call
                     // (an inlined SQL body's arguments; round 16).
                     .routine_param => {},
+                    // T-SQL's own functions are pure (tsql_functions.sig).
+                    .host_function => if (n.integer < tsql_functions.first_id) return false,
                     // coerce_type runs the input function of a literal at
                     // once: 'name'::regclass is a constant.
                     .regclass_in, .regtype_in, .regnamespace_in, .regprocedure_in, .regrole_in, .regx_in => {
@@ -13068,6 +13590,7 @@ pub fn Binder(comptime config: types.Config) type {
                         return;
                     }
                     resolveColumn(context, scope, n) catch |err| {
+                        if (context.session.tsql != .off and try tsqlColumn(context, scope, n, err)) return;
                         // transformColumnRef: `rel.name` naming no column of
                         // rel is the call name(rel) (functional notation).
                         if (err == error.ColumnNotFound and n.qualifier.len != 0 and !n.star and ast.columnSchema(n) == null and context.dialect == .postgres) {
@@ -14547,6 +15070,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if (value.integral(target) and value.integral(ty)) return id;
             if (ty == target) return id;
+            if (context.session.tsql != .off) if (try tsqlAssigned(context, id, target)) |converted| return converted;
             return convert(context, id, target, -1, .assignment) catch |err| assignmentMismatch(context, id, column, ty, target, err);
         }
 
@@ -16173,6 +16697,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 },
             };
+            if (context.session.tsql == .identity and n.kind == .column and n.nominal != 0 and !n.nominal_array) return tsqlIdentity(context, n.nominal) orelse n.typmod;
             return switch (n.kind) {
                 .column, .aggregate => n.typmod,
                 .cast => if (n.typmod == ast.mysql_integer_cast_typmod) -1 else n.typmod,
@@ -16262,7 +16787,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (column.not_null_state.packs) compression_bind.mark(context.pool, context.node(out.targets[out.count]));
                         out.names[out.count] = column.name;
                         out.types[out.count] = column.data_type;
-                        out.typmods[out.count] = column.typmod;
+                        out.typmods[out.count] = if (context.session.tsql == .identity and column.domain != 0) tsqlIdentity(context, column.domain) orelse column.typmod else column.typmod;
                         if (deleted) out.deleted_columns.set(out.count);
                         if (list.output and fixedInt4(context, &.{.{ .table = index }}, out.targets[out.count]))
                             out.non_null_columns.set(out.count);
@@ -18728,7 +19253,7 @@ pub fn Binder(comptime config: types.Config) type {
                         out.targets[out.count] = id;
                         out.names[out.count] = column.name;
                         out.types[out.count] = data_type;
-                        out.typmods[out.count] = column.typmod;
+                        out.typmods[out.count] = if (context.session.tsql == .identity and column.domain != 0) tsqlIdentity(context, column.domain) orelse column.typmod else column.typmod;
                         if (context.dialect == .tds and fixedInt4(context, &.{origin}, id))
                             out.non_null_columns.set(out.count);
                         out.count += 1;

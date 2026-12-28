@@ -66,6 +66,9 @@ pub const RestrictedRelationKinds = packed struct {
     }
 };
 
+/// Session.tsql.
+pub const Tsql = enum(u8) { off, plain, identity };
+
 pub const Session = struct {
     zone: temporal.Zone = .{},
     resolver: temporal.Resolver = .{},
@@ -130,6 +133,11 @@ pub const Session = struct {
     /// read as one (a number meeting a string is its text). Off:
     /// PostgreSQL's rules.
     sqlite_semantics: bool = false,
+    /// The statement was written in T-SQL (tsql_translate.sig): the
+    /// `tsql_*` forms bind, names fall back to any case, and assignments
+    /// convert as SQL Server's do. `identity`: result columns also carry
+    /// their SQL Server type (tsql_types.sig Marker). Off: PostgreSQL.
+    tsql: Tsql = .off,
     /// Values of $1..$n while an EXECUTEd SQL prepared statement runs
     /// ([Config.statement_parameters]Cell of the Database; tx-session lane).
     params: ?*const anyopaque = null,
