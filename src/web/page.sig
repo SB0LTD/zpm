@@ -2397,22 +2397,60 @@ pub const Page = struct {
         _ = try p.want(.{ .module = i }, .{ .id = 0, .what = .script, .url = u });
         return true;
     }
-    /// Libraries whose scripts leave a global object, as modules.
-    const globals = [_][2][]const u8{ .{ "react", "React" }, .{ "react-dom", "ReactDOM" }, .{ "react-dom/client", "ReactDOM" }, .{ "recharts", "Recharts" }, .{ "lucide-react", "LucideReact" }, .{ "three", "THREE" }, .{ "chart.js", "Chart" }, .{ "d3", "d3" }, .{ "framer-motion", "Motion" } };
+    /// Libraries whose scripts leave a global object, as modules: the name of
+    /// the module, and where the object is. A name that ends with "*" stands
+    /// for all that go on from there.
+    const globals = [_]struct { []const u8, []const u8 }{
+        .{ "react", "React" },               .{ "react-dom", "ReactDOM" },              .{ "react-dom/client", "ReactDOM" },
+        .{ "recharts", "Recharts" },         .{ "prop-types", "PropTypes" },            .{ "lucide-react", "LucideReact" },
+        .{ "three", "THREE" },               .{ "chart.js", "Chart" },                  .{ "chart.js/auto", "Chart" },
+        .{ "chart.js/helpers", "Chart.helpers" }, .{ "d3", "d3" },                      .{ "d3-*", "d3" },
+        .{ "framer-motion", "Motion" },      .{ "motion", "Motion" },                   .{ "motion/react", "Motion" },
+        .{ "lodash", "_" },                  .{ "lodash-es", "_" },                     .{ "lodash/*", "_" },
+        .{ "lodash-es/*", "_" },             .{ "date-fns", "dateFns" },                .{ "date-fns/*", "dateFns" },
+        .{ "dayjs", "dayjs" },               .{ "clsx", "clsx" },                       .{ "classnames", "classNames" },
+        .{ "papaparse", "Papa" },            .{ "marked", "marked" },                   .{ "uuid", "uuid" },
+    };
+    /// The object that stands for a module, and the one part of it that is
+    /// asked for ("lodash/debounce"), or "".
+    const Known = struct { at: *Object, part: []const u8 };
+    fn standing(p: *Page, name: []const u8) ?Known {
+        const vm = &p.vm;
+        for (globals) |g| {
+            const open_ = std.mem.endsWith(u8, g[0], "*");
+            const stem = g[0][0 .. g[0].len - @intFromBool(open_)];
+            if (if (open_) !std.mem.startsWith(u8, name, stem) or name.len == stem.len else !std.mem.eql(u8, name, stem)) continue;
+            var o: *Object = vm.global;
+            var path = std.mem.splitScalar(u8, g[1], '.');
+            while (path.next()) |word| o = (vm.getName(Value.obj(o), word) catch return null).object() orelse return null;
+            if (!open_ or std.mem.endsWith(u8, stem, "-")) return .{ .at = o, .part = "" };
+            // (".js" is how some write it; a part that is not there is no module)
+            const rest = name[stem.len..];
+            const part = rest[0 .. rest.len - @as(usize, if (std.mem.endsWith(u8, rest, ".js")) 3 else 0)];
+            _ = (vm.getName(Value.obj(o), part) catch return null).object() orelse return null;
+            return .{ .at = o, .part = part };
+        }
+        return null;
+    }
     fn known(p: *Page, name: []const u8) ?Value {
         const vm = &p.vm;
-        for (globals) |g| if (std.mem.eql(u8, g[0], name)) {
-            const o = (vm.getName(Value.obj(vm.global), g[1]) catch return null).object() orelse return null;
-            const c = vm.newObject() catch return null;
-            const names = js.object.keys(vm, o, .{ .only_enumerable = true }) catch return null;
-            for (0..names.d.array.used) |i| {
-                const k = js.strings.keyOf(vm, js.object.itemsOf(names)[i]) catch return null;
-                js.object.set(vm, c, k, vm.get(Value.obj(o), k) catch return null, .{}) catch return null;
-            }
-            vm.setName(c, "default", Value.obj(o)) catch return null;
+        const k0 = p.standing(name) orelse return null;
+        const c = vm.newObject() catch return null;
+        if (k0.part.len > 0) {
+            const one = vm.getName(Value.obj(k0.at), k0.part) catch return null;
+            vm.setName(c, k0.part, one) catch return null;
+            vm.setName(c, "default", one) catch return null;
             return Value.obj(js.module.synthetic(vm, c) catch return null);
-        };
-        return null;
+        }
+        const o = k0.at;
+        const names = js.object.keys(vm, o, .{ .only_enumerable = true }) catch return null;
+        for (0..names.d.array.used) |i| {
+            const k = js.strings.keyOf(vm, js.object.itemsOf(names)[i]) catch return null;
+            js.object.set(vm, c, k, vm.get(Value.obj(o), k) catch return null, .{}) catch return null;
+        }
+        // (some say themselves what they are by default)
+        if (js.object.find(c, vm.key("default") catch return null) == null) vm.setName(c, "default", Value.obj(o)) catch return null;
+        return Value.obj(js.module.synthetic(vm, c) catch return null);
     }
     fn moduleCame(p: *Page, i: u32, src: []const u8) void {
         const vm = &p.vm;
@@ -2439,13 +2477,11 @@ pub const Page = struct {
     }
     fn request(p: *Page, name: []const u8, from: []const u8) Oom!?[]const u8 {
         if (try p.moduleUrl(name, from)) |u| return u;
-        for (globals) |g| if (std.mem.eql(u8, g[0], name) and js.object.find(p.vm.global, p.vm.key(g[1]) catch return null) != null) {
-            const u = try p.mem.alloc(u8, 7 + name.len);
-            @memcpy(u[0..7], "global:");
-            @memcpy(u[7..], name);
-            return u;
-        };
-        return null;
+        if (p.standing(name) == null) return null;
+        const u = try p.mem.alloc(u8, 7 + name.len);
+        @memcpy(u[0..7], "global:");
+        @memcpy(u[7..], name);
+        return u;
     }
     fn nameText(p: *Page, v0: Value) Error![]const u8 {
         const c = (try p.vm.toFlat(v0)).chars();

@@ -396,6 +396,21 @@ test "TypeScript in files" {
     turn();
     try said("= 2\n");
 }
+test "libraries that left an object are modules, whole and in parts" {
+    Out.n = 0;
+    try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, Out.all);
+    defer one.deinit();
+    try one.load(
+        \\<script>window._=Object.assign(function(){},{debounce:()=>'late',chunk:()=>'cut'});window.Chart=class{static helpers={color:()=>'red'}};window.d3={scaleLinear:()=>'scale'};
+        \\window.Recharts=Object.defineProperty({Line:'line',default:'own'},'__esModule',{value:true})</script>
+        \\<script type=module>import _,{chunk} from 'lodash';import late from 'lodash/debounce';import {debounce} from 'lodash/debounce.js';import {color} from 'chart.js/helpers';
+        \\import {scaleLinear} from 'd3-scale';import own,{Line} from 'recharts';import * as all from 'd3';
+        \\console.log(chunk(),_.chunk===chunk,late(),late===debounce,color(),scaleLinear(),own,Line,Object.keys(all).join());
+        \\import('lodash/nothing').catch(e=>console.log(e.message));import('date-fns').catch(e=>console.log(e.message))</script>
+    , "https://page.test/");
+    turn();
+    try said("= cut true late true red scale own line default,scaleLinear\n= Failed to resolve module specifier 'lodash/nothing'\n= Failed to resolve module specifier 'date-fns'\n");
+}
 const search = @import("search.sig");
 test "words are found across elements and lines, and only what is shown" {
     try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, Out.all);
