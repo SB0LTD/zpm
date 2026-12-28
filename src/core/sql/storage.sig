@@ -4331,16 +4331,6 @@ pub fn Storage(comptime config: types.Config) type {
             }
         }
 
-        /// One slot's non-NULL bit of `column` in the projection. The word
-        /// is shared (with the row's other columns), so it is read and
-        /// written back: the table's readers are out.
-        fn setNonnull(table: *Table, column: usize, slot: usize, value: bool) void {
-            exclusive.require();
-            const word = &table.scan_nonnull[slot];
-            const bit = columnBit(column);
-            word.* = if (value) word.* | bit else word.* & ~bit;
-        }
-
         /// Whether publishing `after` where `before` was published leaves
         /// the projection of `column` as it is.
         fn sameProjected(table: *const Table, column: usize, before: *const V.Cell, after: *const V.Cell) bool {
