@@ -345,3 +345,12 @@ pub const rows = [_]Row{
     .{ .name = "xml", .system = 241, .user = 241, .length = -1, .precision = 0, .scale = 0 },
     .{ .name = "sysname", .system = 231, .user = 256, .length = 256, .precision = 0, .scale = 0, .collation = true },
 };
+
+/// What a value converts to text or bytes as: the binder passes it to the
+/// functions of tsql_functions.sig, which see only the value.
+pub const Class = enum(u8) {
+    other, bit, tinyint, smallint, int, bigint, decimal, money, float, real, date, time, datetime, smalldatetime, datetime2, datetimeoffset,
+    uniqueidentifier, binary,
+    /// nvarchar and its kin (UTF-16 in SQL Server); varchar and its kin.
+    national, single,
+};

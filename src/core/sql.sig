@@ -4545,6 +4545,8 @@ pub fn Database(comptime config: Config) type {
         host_functions: ?*const value_module.HostFunctionHook = null,
         /// Copied into each session (value.Session.sqlite_semantics).
         sqlite_semantics: bool = false,
+        /// Copied into each session (value.Session.tsql).
+        tsql_mode: value_module.Tsql = .off,
         /// Domain coercion (domains lane, B11 wave 6) and how deeply domain
         /// checks nest (54001 beyond Config.routine_depth).
         domain_hook: value_module.DomainHook = undefined,
@@ -4903,6 +4905,13 @@ pub fn Database(comptime config: Config) type {
         pub fn setHostFunctions(self: *Self, hook: ?*const value_module.HostFunctionHook) void {
             self.host_functions = hook;
             self.session.host_functions = hook;
+        }
+
+        /// The SQL Server dialect's functions and forms for the statements
+        /// that follow (tsql_runner.sig; docs/sql.md "T-SQL").
+        pub fn setTsql(self: *Self, mode: value_module.Tsql) void {
+            self.tsql_mode = mode;
+            self.session.tsql = mode;
         }
 
         /// SQLite's meaning where it differs (libsqlite3 embedders).
@@ -48444,6 +48453,7 @@ pub fn Database(comptime config: Config) type {
             self.session.routines = &self.routine_hook;
             self.session.host_functions = self.host_functions;
             self.session.sqlite_semantics = self.sqlite_semantics;
+            self.session.tsql = self.tsql_mode;
             self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_keys = &enumKeysHook, .enum_oid = &enumOidHook, .base_input = &baseInputHook };
             self.session.domains = &self.domain_hook;
             self.domain_depth = 0;
