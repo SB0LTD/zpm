@@ -40,7 +40,7 @@ var numbers: [converter.max_frames + 1]u16 = undefined;
 /// The voice that nobody has, in the description.
 const hidden_id = "nobody";
 /// So many made-up voices are tried on a part of the recording at most.
-const max_tries = 4;
+const max_tries = 12;
 /// The part by which voices are compared, in frames of 40 ms.
 const compared = converter.max_voice;
 
@@ -233,7 +233,7 @@ fn makeUp(job: *Job, seed: u64, speaker: *const [converter.likeness.values]f32, 
         maker.speak(some, hz[0..n], ask.seed, watch, made[0 .. n * converter.throat.frame]) catch |err| return failed(job, err);
         const now = likeness(made[0 .. n * converter.throat.frame], speaker) catch |err| return failed(job, err);
         std.debug.print("sound_engine: made-up voice {d}: likeness {d:.3}\n", .{ taken, now });
-        if (now < nobody.same) return part.len == heard.len;
+        if (now < nobody.strangers) return part.len == heard.len;
         if (now < least) {
             least = now;
             best = taken;

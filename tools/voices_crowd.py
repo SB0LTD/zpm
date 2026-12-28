@@ -67,7 +67,7 @@ drawn = mean + np.random.default_rng(1).standard_normal((1000, n)) @ ways
 drawn /= np.linalg.norm(drawn, axis=1, keepdims=True)
 line("two drawn voices", pairs(drawn))
 line("a drawn voice and a real speaker", drawn @ people.T)
-if np.quantile(drawn @ people.T, 0.99) > 0.62: sys.exit("The drawn voices come too close to real ones.")
+if np.quantile(drawn @ people.T, 0.99) > np.quantile(pairs(people), 0.99) + 0.02: sys.exit("The drawn voices come closer to real ones than real ones to each other.")
 if a.write:
     to = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "sound", "voices", "crowd.f32")
     np.concatenate([mean[None], ways]).astype("<f4").tofile(to)

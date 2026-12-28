@@ -13,10 +13,14 @@ const std = @import("std");
 const gen = @import("image_gen");
 const values = @import("likeness.sig").values;
 
-/// Two recordings that are at least this much alike count as one person's. The
-/// number of the network's makers ("yesOrno_thr" in configuration.json of
-/// iic/speech_campplus_sv_zh-cn_16k-common, Apache-2.0).
-pub const same = 0.31;
+/// Two recordings that are at least this much alike count as one person's.
+/// Measured with this network on 876 recordings of the 146 people in
+/// LibriSpeech's dev and test sets: of a thousand pairs by one person only one
+/// is less alike (their mean is 0.85).
+pub const same = 0.47;
+/// Two recordings by two people are this much alike in the middle, measured
+/// there too. A made-up voice is good when it is no more like the speaker.
+pub const strangers = 0.37;
 /// A made-up voice is taken when it is less alike than this: well below, for
 /// what is painted from it comes a little closer to the recording again.
 const far = 0.1;
