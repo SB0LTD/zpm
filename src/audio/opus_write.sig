@@ -494,7 +494,7 @@ pub const Encoder = struct {
             for (0..p) |q| {
                 var sum = a[0];
                 for (1..p) |r| {
-                    const v = times(a[r], e.roots[(r * q * m) % n * each]);
+                    const v = times(a[r], e.roots[((r * q * m) % n) * each]);
                     sum[0] += v[0];
                     sum[1] += v[1];
                 }
@@ -709,7 +709,7 @@ pub const Encoder = struct {
         var two: [bands]i32 = undefined;
         for (0..end) |j| {
             one[j] = level(ch, lo, j, tilt[j]);
-            var b: i32 = if (hi >= spend.len) cap[j] else (ch * width(j) * spend[hi][j]) << lm >> 2;
+            var b: i32 = if (hi >= spend.len) cap[j] else ((ch * width(j) * spend[hi][j]) << lm) >> 2;
             if (b > 0) b = @max(0, b + tilt[j]);
             two[j] = @max(0, b - one[j]);
         }
@@ -807,10 +807,10 @@ pub const Encoder = struct {
             const den = ch * n + @intFromBool(ch == 2 and !p.dual and j < p.intensity);
             const logs = den * (log_n[j] + (lm << 3));
             var offset = (logs >> 1) - den * 21;
-            if (bits[j] + offset < den * 2 << 3) offset += logs >> 2 else if (bits[j] + offset < den * 3 << 3) offset += logs >> 3;
+            if (bits[j] + offset < (den * 2) << 3) offset += logs >> 2 else if (bits[j] + offset < (den * 3) << 3) offset += logs >> 3;
             var f: i32 = @max(0, bits[j] + offset + (den << 2));
             f = @divTrunc(f, den) >> 3;
-            if (ch * f > bits[j] >> 3) f = bits[j] >> stereo >> 3;
+            if (ch * f > bits[j] >> 3) f = (bits[j] >> stereo) >> 3;
             f = @min(f, 8);
             p.later[j] = f * (den << 3) >= bits[j] + offset;
             bits[j] -= (ch * f) << 3;
@@ -826,13 +826,13 @@ pub const Encoder = struct {
         }
         p.balance = balance;
         for (coded..end) |j| {
-            p.fine[j] = bits[j] >> stereo >> 3;
+            p.fine[j] = (bits[j] >> stereo) >> 3;
             bits[j] = 0;
             p.later[j] = p.fine[j] < 1;
         }
     }
     fn level(ch: i32, row: usize, j: usize, tilt: i32) i32 {
-        const b = (ch * width(j) * spend[row][j]) << lm >> 2;
+        const b = ((ch * width(j) * spend[row][j]) << lm) >> 2;
         return if (b > 0) @max(0, b + tilt) else b;
     }
     /// As the reference divides: as numbers without a sign.
@@ -1016,7 +1016,7 @@ pub const Encoder = struct {
                     const right = q.* * std.math.sqrt1_2;
                     p.* = left + right;
                     q.* = right - left;
-                };
+                }
             }
         } else if (stereo) {
             const against = theta > 8192;
@@ -1344,7 +1344,7 @@ test "opus: the transform is that of the standard, and packets fill their size" 
     };
     const e = &S.f.e;
     e.init(1, 64);
-    for (&e.in[0], 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast(i * 37 % 101)) - 50);
+    for (&e.in[0], 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast((i * 37) % 101)) - 50);
     e.transform(0, false);
     for ([_]usize{ 0, 1, 77, 500, 959 }) |k| {
         var want: f64 = 0;

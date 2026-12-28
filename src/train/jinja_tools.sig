@@ -1783,7 +1783,7 @@ pub fn checks(r: *Room, name: []const u8, v: Value, args: Args) Error!bool {
     const what = std.meta.stringToEnum(Check, name) orelse return r.unknown("the test", name);
     switch (what) {
         .divisibleby, .eq, .equalto, .@"==", .ge, .@">=", .gt, .greaterthan, .@">", .in, .le, .@"<=", .lt, .lessthan, .@"<", .ne, .@"!=", .sameas => {
-            const a = try bind(r, args, &.{if (what == .divisibleby) "num" else "other"});
+            const a = if (what == .divisibleby) try bind(r, args, &.{"num"}) else try bind(r, args, &.{"other"});
             const with = a[0] orelse return r.unknown("nothing given for", name);
             return switch (what) {
                 .divisibleby => blk: {

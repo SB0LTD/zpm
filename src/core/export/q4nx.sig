@@ -32,8 +32,8 @@ pub const Family = enum {
     lfm2,
 
     /// By `general.architecture` of a GGUF.
-    pub fn of(name: []const u8) ?Family {
-        return std.meta.stringToEnum(Family, name);
+    pub fn of(arch: []const u8) ?Family {
+        return std.meta.stringToEnum(Family, arch);
     }
     /// Codes are -8 to 7 and the least value is 0, as in Q4_0; else 0 to 15,
     /// as in Q4_1. A head made of the embedding table is Q4_1 in LFM2.
@@ -113,7 +113,7 @@ const parts = [_][2][]const u8{
 /// `head` rows: there the two halves of a head are mixed row by row.
 pub fn swapped(r: u64, head: u64) u64 {
     const in = r % head;
-    return r - in + in % (head / 2) * 2 + in / (head / 2);
+    return r - in + (in % (head / 2)) * 2 + in / (head / 2);
 }
 
 /// 32 weights of a row: weight = step * code + least.
@@ -187,7 +187,7 @@ fn put(tile: *[tile_bytes]u8, row: usize, column_group: usize, g: *const Group) 
     std.mem.writeInt(u16, tile[2 * groups * rows + at ..][0..2], g.least, .little);
     for (g.codes, 0..) |c, i| {
         const place = &tile[4 * groups * rows + (column_group * group + i) * (rows / 2) + row / 2];
-        place.* = if (row % 2 == 0) place.* & 0xf0 | c else place.* & 0x0f | @as(u8, c) << 4;
+        place.* = if (row % 2 == 0) (place.* & 0xf0) | c else (place.* & 0x0f) | (@as(u8, c) << 4);
     }
 }
 
@@ -259,7 +259,7 @@ test "q4nx: a row there and back from every type" {
             const widest = unpackRow(&tiles, row, signed, &back);
             try std.testing.expect(close(&here, &back, widest));
             // Nothing is rounded again: only the step has fewer digits.
-            if (t == .q4_0 or t == .q4_1 and !signed) for (here, back) |a, b| try std.testing.expectApproxEqAbs(a, b, 0.08 * widest);
+            if (t == .q4_0 or (t == .q4_1 and !signed)) for (here, back) |a, b| try std.testing.expectApproxEqAbs(a, b, 0.08 * widest);
         }
         // What lies behind the end of the row stays zero.
         try std.testing.expect(std.mem.allEqual(u8, tiles[tile_bytes + 4 * groups * rows + 64 * 16 ..], 0));

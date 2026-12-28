@@ -78,13 +78,14 @@ pub const Talker = struct {
     random: sampler.Sampler,
     /// How freely it chooses; `init` sets the model's own.
     temperature: f32,
-    pub const usual_temperature = 0.9;
     /// Of how many of the likeliest it chooses, and what part of the
     /// likeliness these have together at most.
     top_k: u8,
     top_p: f32,
     /// What was said before is less likely by this factor.
     repetition: f32,
+
+    pub const usual_temperature = 0.9;
 
     pub fn floatsNeeded() usize {
         return Net.floats(plan_module.TALKER_LAYERS, context) + Net.floats(plan_module.PREDICTOR_LAYERS, GROUPS) + context * HEAD;

@@ -843,7 +843,7 @@ test "a run on clips: checkpoints, going on, the result's names" {
             both("head.head", 16, w);
             for (0..2) |l| {
                 for (0..10) |k| {
-                    const what = [_][]const u8{ "self_attn.q", "self_attn.k", "self_attn.v", "self_attn.o", "cross_attn.q", "cross_attn.k", "cross_attn.v", "cross_attn.o", "ffn.0", "ffn.2" }[k];
+                    const what = ([_][]const u8{ "self_attn.q", "self_attn.k", "self_attn.v", "self_attn.o", "cross_attn.q", "cross_attn.k", "cross_attn.v", "cross_attn.o", "ffn.0", "ffn.2" })[k];
                     const out: usize = if (k == 8) 64 else w;
                     add("blocks.{d}.{s}.weight", .{ l, what }, out, if (k == 9) 64 else w, 0.2, 0);
                     add("blocks.{d}.{s}.bias", .{ l, what }, out, 0, 0.1, 0);

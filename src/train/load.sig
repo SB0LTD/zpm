@@ -1278,9 +1278,8 @@ pub const Loaded = struct {
         }
         return l.frozen(from, rows, cols, small);
     }
-    /// A matrix that does not learn, in 4 bits when `small` is given.
+    /// A matrix that does not learn, in fewer bits when `small` is given.
     fn frozen(l: *Loaded, from: matrixes.Rows(F), rows: usize, cols: usize, small: ?*?matrixes.Rows(F)) model.Weight(F) {
-        _ = l;
         if (small) |source| if (cols % 32 == 0) {
             source.* = from;
             // Already as it is wanted.

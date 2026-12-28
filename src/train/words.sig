@@ -310,10 +310,12 @@ pub const Words = struct {
             const lost = for (0..count) |i| {
                 if (at(scores.bytes, i) != at(scores.bytes, 0)) break false;
             } else true;
-            if (!lost) for (w.pieces.?.ranks, 0..) |*r, i| {
+            if (!lost) {
+                for (w.pieces.?.ranks, 0..) |*r, i| {
                 const x = at(scores.bytes, i);
                 // As they stand in the files: 0, -1, -2 and so on.
                 r.* = if (x > 0 or !(x > -4e9)) 1 else std.math.maxInt(u32) - @as(u32, @intFromFloat(-x));
+                }
             } else {
                 var all = merges orelse return w.no("merges", error.TokenizerBroken);
                 var number: usize = 0;

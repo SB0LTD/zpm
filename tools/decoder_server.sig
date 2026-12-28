@@ -228,8 +228,8 @@ pub const Server = struct {
                     try s.e.write(pass.tokens[0..1], pass.rows[0..1]);
                 }
                 const start = s.host.nowNs();
-                const n = h.guess(0, &words, tokens[0..plan.ahead], shares[0..plan.ahead]);
-                s.cost.small = @as(f32, @floatFromInt(s.host.nowNs() -| start)) / @as(f32, @floatFromInt(@max(1, n)));
+                const found = h.guess(0, &words, tokens[0..plan.ahead], shares[0..plan.ahead]);
+                s.cost.small = @as(f32, @floatFromInt(s.host.nowNs() -| start)) / @as(f32, @floatFromInt(@max(1, found)));
             }
         }
     }
@@ -810,10 +810,10 @@ pub const Server = struct {
             slot.asked = true;
             slot.spent = took / s.cost.unit;
             var all: f32 = 1;
-            for (tokens[0..n], shares[0..n]) |token, share| {
+            for (tokens[0..n], shares[0..n]) |token, one| {
                 // The end is for the large model alone to say.
                 if (token >= s.e.text.texts.len or s.e.text.isEnd(token)) break;
-                const kind = guess.kindOfShare(share);
+                const kind = guess.kindOfShare(one);
                 const chance = slot.trust.chance(kind);
                 slot.guesses[slot.found] = token;
                 slot.kinds[slot.found] = kind;

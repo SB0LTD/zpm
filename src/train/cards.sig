@@ -153,7 +153,7 @@ pub const Row = struct {
     fn climb(r: *const Row, line: *const model.Line, learn: ?*const model.Learn, keeps: bool) Error!*Engine {
         for (r.engines, 0..) |_, s| {
             const e = try r.at(s);
-            if (s > 0) e.given = r.handed;
+            if (s > 0) e.given_rows = r.handed;
             try e.climb(line, learn, keeps);
             if (s + 1 == r.engines.len) return e;
             try e.giveOutput(line, r.handed);
@@ -195,7 +195,7 @@ pub const Row = struct {
     pub fn passTaps(r: *const Row, line: *const model.Line, taps: *const model.Taps(f32)) Error!void {
         for (r.engines, 0..) |_, s| {
             const e = try r.at(s);
-            if (s > 0) e.given = r.handed;
+            if (s > 0) e.given_rows = r.handed;
             try e.passTaps(line, taps);
             if (s + 1 < r.engines.len) try e.giveOutput(line, r.handed);
         }
@@ -203,7 +203,7 @@ pub const Row = struct {
     pub fn read(r: *const Row, line: *const model.Line, recall: *const model.Recall) Error!void {
         for (r.engines, 0..) |_, s| {
             const e = try r.at(s);
-            if (s > 0) e.given = r.handed;
+            if (s > 0) e.given_rows = r.handed;
             try e.read(line, recall);
             if (s + 1 < r.engines.len) try e.giveOutput(line, r.handed);
         }
@@ -591,7 +591,7 @@ pub const Cards = struct {
             const how = &f.hows[from + which];
             const begins = k % c.layout.layers == 0;
             const ends = f.isLast(k);
-            if (!begins) e.given = c.ups[(k - 1) * c.depth + which];
+            if (!begins) e.given_rows = c.ups[(k - 1) * c.depth + which];
             const going_up = i < n;
             if (going_up or n > 1) try e.climb(line, how, ends or !going_up or n == 1);
             if (going_up and !ends) {

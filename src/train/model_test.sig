@@ -39,9 +39,6 @@ pub const Case = struct {
     eight: bool = false,
     /// Longest line.
     most: usize = 24,
-    fn frozenAs(c: *const Case) ?quantize.Type {
-        return if (c.eight) .q8_0 else if (c.small) .q4_0 else null;
-    }
     /// The layers' matrices are rounded like this in the passes.
     practise: ?practise.Format = null,
     /// So much of the loss is the distance from another model.
@@ -65,6 +62,9 @@ pub const Case = struct {
     after: bool = false,
     turn_gain: f64 = 1,
     crew: []const Mate = &.{},
+    fn frozenAs(c: *const Case) ?quantize.Type {
+        return if (c.eight) .q8_0 else if (c.small) .q4_0 else null;
+    }
 };
 /// `key`: its numbers are others than those of the next.
 pub const Mate = struct { rank: usize = 3, scale: f64 = 0.7, key: u64 = 100 };

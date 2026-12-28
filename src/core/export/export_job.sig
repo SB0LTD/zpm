@@ -167,13 +167,13 @@ pub const Job = struct {
     /// unfinished files are gone, files finished before stay.
     pub fn run(j: *Job) Error!void {
         defer j.close();
-        j.all() catch |err| {
+        j.everything() catch |err| {
             j.event.phase = if (err == error.Cancelled) .cancelled else .failed;
             j.findTrouble();
             return err;
         };
     }
-    fn all(j: *Job) Error!void {
+    fn everything(j: *Job) Error!void {
         const o = &j.options;
         for ([_]?[]const u8{ o.source, o.adapter, o.output, o.importance }) |p| if (p) |path| {
             j.trouble = path;

@@ -660,7 +660,7 @@ pub const Pipeline = struct {
         const way = self.way[0..n];
         const other = self.other[0..n];
         const passes: usize = if (self.wish.twice(true)) 2 else 1;
-        for (h.passes[0..passes], self.words[0..passes], [_][]f32{ way, other }[0..passes], [_][]f32{ h.way[0..m], h.other[0..m] }[0..passes]) |*pass, words, out, sound_out| {
+        for (h.passes[0..passes], self.words[0..passes], ([_][]f32{ way, other })[0..passes], ([_][]f32{ h.way[0..m], h.other[0..m] })[0..passes]) |*pass, words, out, sound_out| {
             var tell = told;
             var beside: joint.Turned = .{ .tower = &self.tower, .pass = pass, .w = &h.worker, .now = &h.now, .latents = h.x[0..m], .out = sound_out };
             tell.beside = &beside;

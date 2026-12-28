@@ -275,7 +275,7 @@ pub const Engine = struct {
     /// rows are here as they learn.
     table16: u64 = 0,
     /// What the card before gave, for the first of these layers.
-    given: []const f32 = &.{},
+    given_rows: []const f32 = &.{},
 
     /// The matrices that do not learn come first, so their places hang on
     /// nothing that a run can choose but the model and its bits.
@@ -363,7 +363,7 @@ pub const Engine = struct {
         } else for (e.layers) |*o| o.* = .{};
         try Common.initLearning(e, memory, plan.most * 3);
         e.ahead = @min(plan.ahead, card.most_slots - 1);
-        try e.place();
+        try e.placeAll();
     }
     /// Which parameters are on this card, and what of them.
     fn mark(e: *Engine) void {
@@ -468,7 +468,7 @@ pub const Engine = struct {
     fn placed(e: *Engine, kept: usize) Error!void {
         e.work = e.rooms[0..kept];
         e.d.used = 0;
-        try e.place();
+        try e.placeAll();
     }
     fn frozenBytes(w: *const model.Weight(f32), rows: usize, cols: usize) usize {
         return switch (w.*) {
@@ -484,7 +484,7 @@ pub const Engine = struct {
     fn vector(e: *Engine, x: []const f32) Error!u64 {
         return if (x.len == 0) 0 else e.d.take(x.len * 4);
     }
-    fn place(e: *Engine) Error!void {
+    fn placeAll(e: *Engine) Error!void {
         const d = &e.d;
         const m = e.m;
         const s = &m.shape;
@@ -749,7 +749,7 @@ pub const Engine = struct {
         e.d = d;
         e.ram = ram;
         std.debug.assert(ram.len >= e.ramBytes());
-        try e.place();
+        try e.placeAll();
         const m = e.m;
         const s = &m.shape;
         if (s.tied and !e.plan.vectors and e.plan.ends and !e.still_there) try e.send(&m.table, null, .{ .card = e.table }, s.vocab, s.width);
@@ -949,7 +949,7 @@ pub const Engine = struct {
         if (!e.rounds(at)) return e.ready(&at.weight, e.storedOf(x), at.out, at.in, at.first);
         const format = e.plan.practise.?;
         if (format.needsWhole()) try e.measureTop(x);
-        const from, const kind, const added = try e.parts(x);
+        const from, const kind, const added = try e.partsOf(x);
         const items = at.out * at.in / 16;
         if (format.block()) |t| {
             try e.d.run(.practise, items / 2, args(.{ from, added, e.wide }, .{ kind, if (t == .q4_0) 4 else 8 }, .{}));
@@ -1019,7 +1019,7 @@ pub const Engine = struct {
             const other = e.matrixAt(x.l, i);
             const at = other.at;
             if (at.out == 0) continue;
-            const from, const kind, const added = try e.parts(other);
+            const from, const kind, const added = try e.partsOf(other);
             try e.d.run(.peaks, at.out * at.in / 16, args(.{ from, added, e.peaks }, .{kind}, .{}));
             try e.d.run(.spans, at.out, args(.{ e.peaks, e.spans + 4 * rows, 0 }, .{ at.in / 16, 0 }, .{1}));
             rows += at.out;
@@ -1029,7 +1029,7 @@ pub const Engine = struct {
     }
     /// Where the numbers of a matrix are, of which kind, and where that is
     /// what its adapter adds (0: it has none).
-    fn parts(e: *Engine, x: Of) Error!struct { u64, u32, u64 } {
+    fn partsOf(e: *Engine, x: Of) Error!struct { u64, u32, u64 } {
         const at = x.at;
         const adapter = at.a != model.no_param and e.with != .none;
         const r = e.m.rankOf(at);
@@ -1552,7 +1552,7 @@ pub const Engine = struct {
         const w = e.m.shape.width;
         // Then the numbers of the heads lie without gaps, and a head is not
         // too wide for the kernels that see all.
-        std.debug.assert(line.beside == 0 or (!e.whole and e.m.shape.heads * e.m.shape.head % 16 == 0));
+        std.debug.assert(line.beside == 0 or (!e.whole and (e.m.shape.heads * e.m.shape.head) % 16 == 0));
         e.beside = line.beside;
         for (line.segments) |seg| for (seg.start..seg.end) |t| {
             e.numbers[t * 2] = seg.start;
@@ -1575,7 +1575,7 @@ pub const Engine = struct {
             };
             try e.d.put(e.own_turns, std.mem.sliceAsBytes(turns));
         }
-        if (!e.plan.starts) return e.d.put(e.between[0], std.mem.sliceAsBytes(e.given[0 .. n * w]));
+        if (!e.plan.starts) return e.d.put(e.between[0], std.mem.sliceAsBytes(e.given_rows[0 .. n * w]));
         if (e.m.table != .param) {
             e.m.lookUp(line, e.words, learn);
             return e.d.put(e.between[0], std.mem.sliceAsBytes(e.words[0 .. n * w]));

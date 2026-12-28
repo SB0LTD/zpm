@@ -791,7 +791,7 @@ pub const Encoder = struct {
             const book = &books[mp3.books_of[table]];
             const more: u6 = @intCast(mp3.more[table]);
             const two = [2]u32{ c.q[i], c.q[i + 1] };
-            const at = 16 * @min(two[0], 15) + @min(two[1], 15);
+            const at = 16 * @as(usize, @min(two[0], 15)) + @min(two[1], 15);
             w.put(book.code[at], @intCast(book.size[at]));
             for (two, p.x[i..][0..2]) |v, x| {
                 if (v >= 15 and more != 0) w.put(v - 15, more);

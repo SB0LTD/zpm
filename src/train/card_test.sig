@@ -424,7 +424,7 @@ pub const Bench = struct {
             for (0..n) |r| try how.round(f32, own[r * w ..][0..w]);
             for (own) |*o| o.* = kernels.fromBrain(kernels.toBrain(o.*));
             try d.put(top, std.mem.asBytes(&most));
-            const group: usize = if (k.group()) |g| g / 16 else w / 16;
+            const group: usize = if (k.group()) |numbers| numbers / 16 else w / 16;
             const way: u32 = switch (k.scales()) {
                 .number => 1,
                 .fp8 => 2,
