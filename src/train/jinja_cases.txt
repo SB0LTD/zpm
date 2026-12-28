@@ -1,0 +1,286 @@
+messages as in docs/ui/templates.py, which makes this file: a template, a line "---", what Jinja makes of it, a line "==="
+===
+{% for m in messages recursive %}{{ loop.depth }}{{ m.role if m is mapping else m }}{% if loop.depth == 1 and loop.first %}[{{ loop(['x', 'y']) }}]{% endif %}{% endfor %}
+---
+1system[2x2y]1user1assistant
+===
+{% for a in [1, [2, [3]]] recursive %}{% if a is iterable %}({{ loop(a) }}){% else %}{{ a }}:{{ loop.depth0 }}{% endif %}{% endfor %}
+---
+1:0(2:1(3:2))
+===
+{{ 2 ** 3 ** 2 }} {{ -2 ** 2 }} {{ 7 // -2 }} {{ -7 % 3 }} {{ 7 % -3 }} {{ 7.5 // 2 }} {{ -7.5 % 2 }} {{ 1 / 4 }} {{ 6 / 3 }} {{ 2 ** -1 }}
+---
+64 4 -4 2 -2 3.0 0.5 0.25 2.0 0.5
+===
+{{ -1 | abs }} {{ (-1.5) | abs }} {{ 1 < 2 < 3 }} {{ 3 > 2 > 2 }} {{ 1 == 1.0 }} {{ true == 1 }} {{ 1e3 }} {{ 0x1f }} {{ 1_000 }} {{ 1.5e-7 }} {{ 1e16 }} {{ 123456789.25 }}
+---
+1 1.5 True False True True 1000.0 31 1000 1.5e-07 1e+16 123456789.25
+===
+{% filter upper | replace('A', 'o') %}
+abc
+{% endfilter %}
+---
+oBC
+
+===
+{% raw %}
+  {{ not run }} {% if %}
+  {% endraw %}
+after
+---
+
+  {{ not run }} {% if %}
+after
+===
+{% raw -%}   x {%- endraw %}!
+---
+x!
+===
+{% with a = 1, b = 'z' %}{{ a }}{{ b }}{% set a = 5 %}{{ a }}{% endwith %}{{ a is defined }}
+---
+1z5False
+===
+{% macro f(x, y='d') %}<{{ x }}{{ y }}{{ caller() if caller else '' }}>{% endmacro %}{{ f(1) }}{{ f(y=2, x=3) }}{% call f('q') %}in{% endcall %}
+---
+<1d><32><qdin>
+===
+{% macro list(items) %}{% for i in items %}{{ caller(i) }},{% endfor %}{% endmacro %}{% call(z) list([1, 2]) %}[{{ z }}]{% endcall %}
+---
+[1],[2],
+===
+{% macro v() %}{{ varargs }}{{ kwargs }}{% endmacro %}{{ v(1, 'b', k=2) }}{{ v() }}
+---
+(1, 'b'){'k': 2}(){}
+===
+{% macro g() %}{{ later }}{% endmacro %}{% set later = 'seen' %}{{ g() }}
+---
+seen
+===
+{% macro h() %}{{ hidden is defined }}{% endmacro %}{% for hidden in [1] %}{{ h() }}{% endfor %}
+---
+False
+===
+{% macro fact(n) %}{{ 1 if n < 2 else n * (fact(n - 1) | int) }}{% endmacro %}{{ fact(6) }}
+---
+720
+===
+{% set a, b, c = 1, 2, 3 %}{{ a + b + c }}{% set x = 1, %}{{ x }}{% for i, (j, k) in [(1, (2, 3))] %}{{ i }}{{ j }}{{ k }}{% endfor %}
+---
+6(1,)123
+===
+{% set x | upper %}ab{% endset %}{{ x }}{% set y %} q {% endset %}[{{ y }}]
+---
+AB[ q ]
+===
+{% set c = cycler('a', 'b') %}{{ c.next() }}{{ c.current }}{{ c.next() }}{{ c.next() }}{% set j = joiner('|') %}{% for i in range(3) %}{{ j() }}{{ i }}{% endfor %}
+---
+abba0|1|2
+===
+{% for i in [1, 1, 2, 3, 3] %}{{ loop.cycle('x', 'y') }}{{ loop.changed(i) }}{% endfor %}
+---
+xTrueyFalsexTrueyTruexFalse
+===
+{% set d = dict(a=1, b=2) %}{{ d }}{{ d.a }}{% for k in d %}{{ k }}{% endfor %}{{ dict([('q', 1)]) }}{% set n = namespace({'z': 4}, y=5) %}{{ n.z }}{{ n.y }}{% set n.z = 9 %}{{ n.z }}
+---
+{'a': 1, 'b': 2}1ab{'q': 1}459
+===
+{% set l = [3] %}{% do l.append(1) %}{% do l.extend([7, 5]) %}{% do l.insert(1, 'n') %}{{ l }}{{ l.pop() }}{{ l.pop(0) }}{{ l }}{{ l.index(7) }}{{ l.count(1) }}
+---
+[3, 'n', 1, 7, 5]53['n', 1, 7]21
+===
+{% set d = {'a': 1} %}{% do d.update({'b': 2}) %}{% do d.update(c=3) %}{{ d }}{{ d.pop('a') }}{{ d.setdefault('e', 4) }}{{ d.get('zz') }}{{ d.get('zz', 0) }}{{ d }}
+---
+{'a': 1, 'b': 2, 'c': 3}14None0{'b': 2, 'c': 3, 'e': 4}
+===
+{% set m = {} %}{% for x in range(9) %}{% do m.update({x: x * x}) %}{% endfor %}{{ m[8] }}{{ m }}{{ m.keys() | list }}
+---
+64{0: 0, 1: 1, 2: 4, 3: 9, 4: 16, 5: 25, 6: 36, 7: 49, 8: 64}[0, 1, 2, 3, 4, 5, 6, 7, 8]
+===
+{{ ['b', 'A', 'c'] | sort }}{{ ['b', 'A', 'c'] | sort(case_sensitive=true) }}{{ [3, 1, 2] | sort(reverse=true) }}{{ messages | sort(attribute='role') | map(attribute='role') | list }}
+---
+['A', 'b', 'c']['A', 'b', 'c'][3, 2, 1]['assistant', 'system', 'user']
+===
+{{ [{'a': 1, 'b': 2}, {'a': 1, 'b': 1}, {'a': 0, 'b': 9}] | sort(attribute='a,b') }}
+---
+[{'a': 0, 'b': 9}, {'a': 1, 'b': 1}, {'a': 1, 'b': 2}]
+===
+{{ {'b': 1, 'a': 2, 'C': 0} | dictsort }}{{ {'b': 1, 'a': 2, 'C': 0} | dictsort(true) }}{{ {'b': 1, 'a': 2} | dictsort(by='value') }}{{ {'b': 1, 'a': 2} | dictsort(reverse=true) }}
+---
+[('a', 2), ('b', 1), ('C', 0)][('C', 0), ('a', 2), ('b', 1)][('b', 1), ('a', 2)][('b', 1), ('a', 2)]
+===
+{% for g in [{'k': 'x', 'v': 1}, {'k': 'y', 'v': 2}, {'k': 'X', 'v': 3}] | groupby('k') %}{{ g.grouper }}={{ g.list | map(attribute='v') | join('+') }};{% endfor %}{% for k, v in [{'k': 1}, {'k': 1}] | groupby('k') %}{{ k }}{{ v | length }}{% endfor %}
+---
+x=1+3;y=2;12
+===
+{{ range(7) | batch(3) | list }}{{ range(4) | batch(3, 'x') | list }}{{ range(7) | slice(3) | list }}{{ range(7) | slice(3, 'x') | list }}
+---
+[[0, 1, 2], [3, 4, 5], [6]][[0, 1, 2], [3, 'x', 'x']][[0, 1, 2], [3, 4], [5, 6]][[0, 1, 2], [3, 4, 'x'], [5, 6, 'x']]
+===
+{{ [1, 2, 2.5] | sum }}{{ [{'a': 2}, {'a': 3}] | sum(attribute='a') }}{{ [1, 2] | sum(start=10) }}{{ [3, 1, 2] | min }}{{ ['a', 'B'] | max }}{{ messages | max(attribute='role') | tojson }}{{ [] | max is defined }}
+---
+5.55131B{"role": "user", "content": "Hi, it's \"me\" äÖ 你"}False
+===
+{{ [1, 2, 3, 4] | select('odd') | list }}{{ [1, 2, 3, 4] | reject('gt', 2) | list }}{{ [0, 1, ''] | select | list }}{{ ['a', 'b'] | map('upper') | join }}{{ ['a', none] | map('default', 'x', true) | list }}{{ [1, 2, 3] | select('divisibleby', 3) | list }}
+---
+[1, 3][1, 2][1]AB['a', 'x'][3]
+===
+{{ messages | selectattr('role', 'in', ['user', 'system']) | map(attribute='role') | list }}{{ messages | rejectattr('role', '==', 'user') | map(attribute='role') | list }}{{ messages | selectattr('tool_calls', 'defined') | list | length }}{{ [{'a': {'b': [5, 6]}}] | map(attribute='a.b.1') | list }}
+---
+['system', 'user']['system', 'assistant']0[6]
+===
+{{ ['a', 'A', 'b'] | unique | list }}{{ ['a', 'A', 'b'] | unique(case_sensitive=true) | list }}{{ [1, 1.0, 2] | unique | list }}
+---
+['a', 'b']['a', 'A', 'b'][1, 2]
+===
+{{ 2.5 | round }} {{ 3.5 | round }} {{ 2.345 | round(2) }} {{ 2.1 | round(method='ceil') }} {{ 2.99 | round(1, 'floor') }} {{ 5 | round }} {{ 1234.5678 | round(-2) }}
+---
+2.0 4.0 2.35 3.0 2.9 5 1200.0
+===
+{{ '42' | int }}{{ '4.9' | int }}{{ 'x' | int }}{{ 'x' | int(7) }}{{ '0x1F' | int(base=16) }}{{ 'ff' | int(0, 16) }}{{ ' 12 ' | int }}{{ none | int }}{{ '1.5' | float }}{{ 3 | float }}{{ 'q' | float(2.0) }}
+---
+42407312551201.53.02.0
+===
+{{ 'hello world' | title }}{{ "it's (new) a-b" | title }}{{ "it's new a-b" .title() }}{{ 'hELLO' | capitalize }}{{ 'aBc'.swapcase() }}{{ '\u00e4\u00f6 stra\u00dfe' | upper }}{{ '\u00c4B' | lower }}{{ '\u01c6x'.capitalize() }}
+---
+Hello WorldIt's (New) A-BIt'S New A-BHelloAbCÄÖ STRASSEäbǅx
+===
+{{ 'a\nb\n\nc' | indent }}|{{ 'a\nb\n\nc' | indent(2, true) }}|{{ 'a\n\nb' | indent(width=1, blank=true) }}|{{ 'a\nb\n' | indent('> ') }}|
+---
+a
+    b
+
+    c|  a
+  b
+
+  c|a
+ 
+ b|a
+> b
+|
+===
+{{ 'one two three' | wordcount }}{{ 'foo bar baz qux' | truncate(9, leeway=0) }}{{ 'foo bar baz qux' | truncate(9, true, '..', 0) }}{{ 'foo bar baz' | truncate(9) }}[{{ 'ab' | center(7) }}][{{ 'abc'.center(6, '*') }}][{{ 'ab'.ljust(4) }}][{{ 'ab'.rjust(4, '.') }}]{{ '-42'.zfill(6) }}
+---
+3foo...foo bar..foo bar baz[   ab  ][*abc**][ab  ][..ab]-00042
+===
+{{ '<a href="x">&\'</a>' | e }}{{ 'a b/c?\u00e4' | urlencode }}{{ {'a b': 'c/d', 'e': 1} | urlencode }}{{ 1 | filesizeformat }}{{ 999 | filesizeformat }}{{ 123456 | filesizeformat }}{{ 123456 | filesizeformat(true) }}
+---
+&lt;a href=&#34;x&#34;&gt;&amp;&#39;&lt;/a&gt;a%20b/c%3F%C3%A4a+b=c%2Fd&e=11 Byte999 Bytes123.5 kB120.6 KiB
+===
+{{ {'a': [1, 2.0, none, true], 'b': {}, 'c': []} | tojson(indent=2) }}
+---
+{
+  "a": [
+    1,
+    2.0,
+    null,
+    true
+  ],
+  "b": {},
+  "c": []
+}
+===
+{{ {'b': '\u00e4\U0001f600\u0001\b\f\x7f/', 'a': 1} | tojson }}{{ {'b': '\u00e4', 'a': 1} | tojson(ensure_ascii=true, sort_keys=true) }}{{ [1, 2] | tojson(separators=(',', ':')) }}{{ {1: 2, none: 3, true: 4} | tojson }}
+---
+{"b": "ä😀\u0001\b\f/", "a": 1}{"a": 1, "b": "\u00e4"}[1,2]{"1": 4, "null": 3}
+===
+{{ '%s is %d, %05.1f%% %x %r' % ('x', 3.7, 2.25, 255, 'q') }}{{ '%(a)s-%(b)03d' % {'a': 1, 'b': 2} }}{{ '%-4s|%4s|%+d' % ('a', 'b', 3) }}{{ '%s' % 5 }}{{ '%s, %s' | format('a', 'b') }}{{ '%(x)s' | format(x=1) }}
+---
+x is 3, 002.2% ff 'q'1-002a   |   b|+35a, b1
+===
+{{ '{} {}'.format(1, 'b') }}{{ '{1}{0}{a}'.format(1, 2, a=3) }}{{ '{:>5}|{:<5}|{:^5}|{:*^6}'.format('a', 'b', 'c', 'dd') }}{{ '{:.2f} {:05d} {:,} {:x} {:.0%} {:+}'.format(1.005, 42, 1234567, 255, 0.25, 3) }}{{ '{{}} {!r} {[a]}'.format('s', {'a': 1}) }}
+---
+1 b213    a|b    |  c  |**dd**1.00 00042 1,234,567 ff 25% +3{} 's' 1
+===
+{{ messages[0].content.strip() }}|{{ '\u00a0x\u3000'.strip() }}|{{ 'xxaxx'.strip('x') }}|{{ 'abcba'.lstrip('ab') }}|{{ 'abcba'.rstrip('ab') }}|{{ '  a ' | trim }}|{{ '--a--' | trim('-') }}
+---
+Be kind.|x|a|cba|abc|a|a
+===
+{{ 'a b  c '.split() }}{{ 'a b  c '.split(none, 1) }}{{ 'a,b,,c'.split(',') }}{{ 'a,b,c'.split(',', 1) }}{{ 'a,b,c'.rsplit(',', 1) }}{{ ' a b c '.rsplit(none, 1) }}{{ 'a\nb\r\nc\n'.splitlines() }}{{ 'a\nb'.splitlines(true) }}{{ 'a=b=c'.partition('=') }}{{ 'a=b=c'.rpartition('=') }}{{ 'abc'.partition('x') }}
+---
+['a', 'b', 'c']['a', 'b  c ']['a', 'b', '', 'c']['a', 'b,c']['a,b', 'c'][' a b', 'c']['a', 'b', 'c']['a\n', 'b']('a', '=', 'b=c')('a=b', '=', 'c')('abc', '', '')
+===
+{{ 'abcabc'.find('c') }}{{ 'abcabc'.rfind('c') }}{{ 'abcabc'.find('c', 3) }}{{ 'abc'.find('x') }}{{ 'abc'.index('b') }}{{ 'aXbXc'.replace('X', '-', 1) }}{{ 'abc'.replace('', '.') }}{{ 'prefix.x'.removeprefix('prefix') }}{{ 'a.txt'.removesuffix('.txt') }}{{ 'abab'.count('ab') }}{{ 'abc'.startswith(('x', 'a')) }}{{ 'abc'.endswith('c') }}{{ 'abc'.startswith('b', 1) }}
+---
+255-11a-bXc.a.b.c..xa2TrueTrueTrue
+===
+{{ '12'.isdigit() }}{{ 'ab'.isalpha() }}{{ 'a1'.isalnum() }}{{ ' \n'.isspace() }}{{ 'AB1'.isupper() }}{{ 'ab'.islower() }}{{ ''.isdigit() }}{{ '\u4f60'.isalpha() }}{{ 'a b'.isidentifier() }}{{ '\u00bd'.isnumeric() }}{{ '\u00b2'.isdigit() }}{{ '\u00b2'.isdecimal() }}
+---
+TrueTrueTrueTrueTrueTrueFalseTrueFalseTrueTrueFalse
+===
+{{ 'abc'[::-1] }}{{ 'abcdef'[1:5:2] }}{{ 'abc' | reverse }}{{ [1, 2, 3] | reverse | list }}{{ 'ab' * 3 }}{{ 2 * [1, 2] }}{{ [1, 2, 3][::-1] }}{{ [1, 2, 3][-2:] }}{{ (1, 2, 3)[:2] }}{{ 'abc'[-1] }}{{ 'abc'[5:] }}{{ [1, 2][9] is defined }}
+---
+cbabdcba[3, 2, 1]ababab[1, 2, 1, 2][3, 2, 1][2, 3](1, 2)cFalse
+===
+{{ [1, 'a\'b', "q", 'l\n\t\\', 2.0, none, {'k': (1,)}] }}{{ messages[1].content.split() }}{{ () }}{{ {} }}{{ '\u200b\u00e4' | list }}
+---
+[1, "a'b", 'q', 'l\n\t\\', 2.0, None, {'k': (1,)}]['Hi,', "it's", '"me"', 'äÖ', '你'](){}['\u200b', 'ä']
+===
+{{ 1 is odd }}{{ 2 is even }}{{ 4 is divisibleby 2 }}{{ 'a' is lower }}{{ 'A' is upper }}{{ 3 is gt 2 }}{{ 3 is le(2) }}{{ 'x' is eq 'x' }}{{ 'upper' is filter }}{{ 'zz' is filter }}{{ 'odd' is test }}{{ 1 is in [1] }}{{ none is none }}{{ [] is sequence }}{{ nope is iterable }}{{ {} is mapping }}{{ true is integer }}{{ true is number }}{{ 1.0 is float }}{{ f is callable }}{{ range is callable }}{{ false is sameas false }}{{ 0 is sameas false }}
+---
+TrueTrueTrueTrueTrueTrueFalseTrueTrueFalseTrueTrueTrueTrueTrueTrueFalseTrueTrueTrueTrueTrueFalse
+===
+{{ 'x' in nope }}{{ 'x' not in ['x'] }}{{ 'k' in {'k': 1} }}{{ nope or 'd' }}{{ nope | default('e') }}{{ '' | default('e', true) }}{{ nope | length }}{{ nope | list }}{{ [1, 2] == [1, 2] }}{{ (1, 2) == [1, 2] }}{{ {'a': 1, 'b': 2} == {'b': 2, 'a': 1} }}{{ [1, 2] < [1, 3] }}
+---
+FalseFalseTruedee0[]TrueFalseTrueTrue
+===
+{{ {'items': 1}['items'] }}{% for k, v in {'items': 1}.items() %}{{ k }}{{ v }}{% endfor %}{{ {'a': 1}['items'] is defined }}{{ {'a': 1} | items | list }}{{ {'a': 1} | attr('a') is defined }}
+---
+1items1True[('a', 1)]False
+===
+{% for i in range(10, 0, -3) %}{{ i }}{% if loop.nextitem is defined %},{% endif %}{% endfor %}{{ range(3) | list }}{{ range(2, 5) | sum }}{{ range(0) | list }}
+---
+10,7,4,1[0, 1, 2]9[]
+===
+{% block title %}t{{ 1 }}{% endblock title %}{% autoescape false %}<b>{% endautoescape %}
+---
+t1<b>
+===
+{%- set ns = namespace(found=false, text='') -%}{%- for m in messages if m.role != 'system' -%}{%- if not ns.found -%}{%- set ns.found = true -%}{%- set ns.text = ns.text ~ m.role -%}{%- endif -%}{%- else -%}none{%- endfor -%}{{ ns.text }}{{ ns.found }}
+---
+userTrue
+===
+{% for m in messages %}
+    {%- if loop.first and m.role == 'system' %}
+        {{- '<<SYS>>' + m.content | trim + '<</SYS>>' }}
+        {%- continue %}
+    {% endif %}
+    {{- '[' + m.role + ']' }} {{ m.content | trim }}
+{% endfor %}
+{% if add_generation_prompt %}{{ '>' }}{% endif %}
+---
+<<SYS>>Be kind.<</SYS>>[user] Hi, it's "me" äÖ 你
+[assistant] a-b c
+
+d
+>
+===
+{{ strftime_now('%d %b %Y %H:%M %-d %j %A %p %I %F') }}
+---
+09 Feb 2026 13:05 9 040 Monday PM 01 2026-02-09
+===
+{% if messages[0]['role'] == 'system' %}{% set loop_messages = messages[1:] %}{% set system_message = messages[0]['content'] %}{% endif %}{% for message in loop_messages %}{% if (message['role'] == 'user') != (loop.index0 % 2 == 0) %}{{ raise_exception('Conversation roles must alternate') }}{% endif %}{{ message['role'] | upper }}{% endfor %}{{ system_message.strip() }}
+---
+USERASSISTANTBe kind.
+===
+{{ 'a' ~ 1 ~ none ~ 2.0 ~ [1] }}{{ 'a' if false }}{{ ('a' if false) is defined }}{{ 1 if true else 2 if false else 3 }}{{ not true or true }}{{ 'x' * 0 }}{{ [] * 2 }}
+---
+a1None2.0[1]False1True[]
+===
+{{ 'tab\there' }}{{ "\x41\u00e9\101" }}{{ 'con' 'cat' }}{{ "a\qb" }}
+---
+tab	hereAéAconcata\qb
+===
+{# a #}{{ 1 }}{#- b -#} {{ 2 }}
+---
+12
+===
+  {%+ if true %}x{% endif +%}
+y
+---
+  x
+y
+===
+{{ messages[-1].content.split('\n\n')[-1] | trim }}{{ messages[1].content.upper() }}{{ messages[1].content[-1:] }}{{ messages | length }}{{ messages[1].content | length }}
+---
+dHI, IT'S "ME" ÄÖ 你你318
+===
