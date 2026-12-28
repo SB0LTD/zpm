@@ -454,6 +454,7 @@ fn rowFormat(kind: u32) Error!RowFormat {
     return switch (kind) {
         0 => .{ .elements = 1, .bytes = 4 },
         1, 30 => .{ .elements = 1, .bytes = 2 },
+        7 => .{ .elements = 32, .bytes = 24 },
         8 => .{ .elements = 32, .bytes = 34 },
         12 => .{ .elements = 256, .bytes = 144 },
         13 => .{ .elements = 256, .bytes = 176 },
@@ -529,6 +530,20 @@ fn dequantizeExtraBlock(output: []f32, source: []const u8, kind: u32) void {
     switch (kind) {
         0 => output[0] = @bitCast(std.mem.readInt(u32, source[0..4], .little)),
         1 => output[0] = halfAt(source, 0),
+        // Q5_1: a scale, the least value, the fifth bits, then the nibbles as
+        // in IQ4_NL.
+        7 => {
+            const scale = halfAt(source, 0);
+            const least = halfAt(source, 2);
+            const high = std.mem.readInt(u32, source[4..8], .little);
+            for (source[8..24], 0..) |nibbles, i| {
+                const bit: u5 = @intCast(i);
+                const first = @as(u32, nibbles & 15) | (((high >> bit) & 1) << 4);
+                const second = @as(u32, nibbles >> 4) | (((high >> (bit + 16)) & 1) << 4);
+                output[i] = scale * @as(f32, @floatFromInt(first)) + least;
+                output[i + 16] = scale * @as(f32, @floatFromInt(second)) + least;
+            }
+        },
         13 => dequantizeQ5KBlock(output, source),
         16, 17 => dequantizeIQ2(output, source, kind == 17),
         19, 29 => dequantizeIQ1(output, source, kind == 29),
@@ -1554,6 +1569,73 @@ test "f16 conversion round-trip" {
     const bits = @as(u16, @bitCast(@as(f16, @floatCast(val))));
     const restored = f16ToF32(bits);
     if (@abs(restored - val) > 0.001) return error.TestUnexpectedResult;
+}
+
+test "Q5_1 rows: a scale, a least value and five bits a number" {
+    const t = std.testing;
+    // Steps of 0.5 from -4; the fifth bits of numbers 1, 15, 16 and 31.
+    var row: [48]u8 = @splat(0);
+    row[0..8].* = .{ 0x00, 0x38, 0x00, 0xc4, 0x02, 0x80, 0x01, 0x80 };
+    row[8] = 0x73; // numbers 0 and 16
+    row[9] = 0x05; // 1 and 17
+    row[23] = 0xf0; // 15 and 31
+    row[24..28].* = .{ 0x00, 0x3c, 0x00, 0x00 };
+    row[47] = 0x21;
+    try t.expectEqual(@as(usize, 48), try ggmlRowBytes(7, 64));
+    var got: [64]f32 = undefined;
+    try dequantizeGgml(&got, &row, 7);
+    var want: [64]f32 = @splat(-4);
+    @memset(want[32..], 0);
+    want[0] = -2.5; // 3
+    want[16] = 7.5; // 7 + 16
+    want[1] = 6.5; // 5 + 16
+    want[15] = 4; // 0 + 16
+    want[31] = 11.5; // 15 + 16
+    want[47] = 1;
+    want[63] = 2;
+    try t.expectEqualSlices(f32, &want, &got);
+    const ones: [64]f32 = @splat(1);
+    var sum: f32 = 0;
+    for (want) |x| sum += x;
+    try t.expectEqual(sum, try dotGgml(&row, &ones, 7));
+    try t.expectError(error.BufferTooSmall, dequantizeGgml(&got, row[0..47], 7));
+}
+
+test "a row of a lookup table in each precision it is published in" {
+    const t = std.testing;
+    // 128 numbers, as in the table of Qwen4.
+    const numbers = [4]f32{ 1.5, -0.75, 0, 2 };
+    var row: [512]u8 = undefined;
+    var got: [128]f32 = undefined;
+    // F32
+    try t.expectEqual(@as(usize, 512), try ggmlRowBytes(0, 128));
+    for (0..128) |i| std.mem.writeInt(u32, row[i * 4 ..][0..4], @bitCast(numbers[i % 4]), .little);
+    try dequantizeGgml(&got, &row, 0);
+    for (got, 0..) |x, i| try t.expectEqual(numbers[i % 4], x);
+    try t.expectError(error.BufferTooSmall, dequantizeGgml(&got, row[0..511], 0));
+    // BF16: the upper half of an f32. A F16 here would give other numbers.
+    try t.expectEqual(@as(usize, 256), try ggmlRowBytes(30, 128));
+    for (0..128) |i| std.mem.writeInt(u16, row[i * 2 ..][0..2], @intCast(@as(u32, @bitCast(numbers[i % 4])) >> 16), .little);
+    try dequantizeGgml(&got, row[0..256], 30);
+    for (got, 0..) |x, i| try t.expectEqual(numbers[i % 4], x);
+    try t.expectError(error.BufferTooSmall, dequantizeGgml(&got, row[0..255], 30));
+    // Q8_0: a scale for 32 whole numbers with a sign.
+    try t.expectEqual(@as(usize, 136), try ggmlRowBytes(8, 128));
+    for (0..4) |block| {
+        const at = row[block * 34 ..][0..34];
+        at[0..2].* = if (block % 2 == 0) .{ 0x00, 0x38 } else .{ 0x00, 0x34 }; // 0.5 and 0.25
+        for (at[2..], 0..) |*to, i| to.* = @bitCast(@as(i8, @intCast(@as(i32, @intCast(i)) * 8 - 127)));
+    }
+    try dequantizeGgml(&got, row[0..136], 8);
+    for (got, 0..) |x, i| {
+        const whole: f32 = @floatFromInt(@as(i32, @intCast(i % 32)) * 8 - 127);
+        try t.expectEqual(whole * @as(f32, if ((i / 32) % 2 == 0) 0.5 else 0.25), x);
+    }
+    try t.expectError(error.BufferTooSmall, dequantizeGgml(&got, row[0..135], 8));
+    // Q5_1 (its numbers are proven above), and one that no row format is.
+    try t.expectEqual(@as(usize, 96), try ggmlRowBytes(7, 128));
+    try t.expectError(error.InvalidDimensions, ggmlRowBytes(7, 100));
+    try t.expectError(error.UnsupportedFormat, ggmlRowBytes(2, 128));
 }
 
 fn patternedBlock(comptime size: usize, seed: u32) [size]u8 {

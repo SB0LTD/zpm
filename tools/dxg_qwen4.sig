@@ -9,6 +9,7 @@ const mapped_gguf = @import("gguf_linux_source");
 const Mapping = mapped_gguf.Mapping;
 const qwen = @import("qwen4_plan");
 const native = @import("qwen4_gpu");
+const quant = @import("quantized_linear");
 const cpu = @import("qwen4_cpu_experts");
 const lanes = @import("lane_pool");
 const tokenizer = @import("tokenizer");
@@ -416,6 +417,8 @@ const Options = struct {
     mode: Mode,
     draft_depth: DraftDepth = .double,
     context: usize = 2048,
+    /// Another precision of the lookup table, in place of the second shard.
+    table: ?[*:0]const u8 = null,
     kv_hot: ?usize = null,
     profile: enum { none, run, decode } = .none,
     host_profile: bool = false,
@@ -549,6 +552,17 @@ fn scoreChunk(run_id: usize, first: usize, next: []const u32) !void {
     out("\n", .{});
 }
 
+/// What the app is told of a lookup table that can not be used; the log says
+/// what exactly it was.
+fn missingTable(err: anyerror) error{LookupTableMissing} {
+    out("lookup table: {s}\n", .{@errorName(err)});
+    return error.LookupTableMissing;
+}
+fn wrongTable(err: anyerror) error{LookupTableWrong} {
+    out("lookup table: {s}\n", .{@errorName(err)});
+    return error.LookupTableWrong;
+}
+
 fn run(first: [*:0]const u8, second: [*:0]const u8, prompt: []const u8, options: Options) !void {
     const mode = options.mode;
     const context = options.context;
@@ -571,17 +585,23 @@ fn run(first: [*:0]const u8, second: [*:0]const u8, prompt: []const u8, options:
     if (lookup and !chain) return error.LookupRequiresChainedVerification;
     const a = try Mapping.open(first);
     defer a.close();
-    const b = try Mapping.open(second);
+    const b = Mapping.open(options.table orelse second) catch |err| return if (options.table != null) missingTable(err) else err;
     defer b.close();
     var split: gguf.SplitSource(2) = .{};
     try split.init(&.{ a.source(), b.source() });
-    try split.parseIndex(capacity, &index, &scratch);
+    split.parseIndex(capacity, &index, &scratch) catch |err| return if (options.table != null) wrongTable(err) else err;
     var loading: LoadingSource = .{ .inner = split.source(), .telling = serve };
     defer loading.pool.stop();
     const source = loading.source();
     var embedding_split: gguf.SplitSource(2) = .{};
     if (options.pread_embeddings) try embedding_split.init(&.{ a.preadSource(), b.preadSource() });
-    try qwen.bind(source, &index, &plan);
+    qwen.bind(source, &index, &plan) catch |err| return if (options.table != null) wrongTable(err) else err;
+    if (options.table) |path| {
+        // A format that is not read here is told now, not at the first word.
+        const table = index.tensors[plan.ple_embedding];
+        const row = quant.ggmlRowBytes(table.ggml_type, qwen.ple_width) catch |err| return wrongTable(err);
+        out("lookup table {s}: type {d}, {d} bytes a row, {d} rows\n", .{ path, table.ggml_type, row, table.dimensions[1] });
+    }
     if (options.random_ple) {
         const table = index.tensors[plan.ple_embedding];
         const bytes = source.view(table.file_offset, @intCast(table.byte_size), 1) orelse return error.PleMappingUnavailable;
@@ -956,7 +976,9 @@ fn reportVram(g: *const dxg.Gpu, run_id: usize, phase: []const u8) void {
 pub fn main(init: std.process.Init) void {
     const argv = init.minimal.args.vector;
     if (argv.len < 5 or argv.len > 40) {
-        out("usage: sbai-native-qwen4 <shard1> <shard2> <prompt | --interactive | --serve | --stdin | --token=ID> <generated> [repeats] [cache MiB] [mode] [profile|profile-decode] [context=N] [parallel-ple] [prefetch-ple] [batched-ple] [check-ple] [random-ple] [pread-embeddings] [kernels=baseline|route|swiglu|both|compact|compact_swiglu|compact_four|compact_eight|compact_resident24|compact_resident32|compact_resident96|compact_resident192] [tiled-attention] [batched-attention] [wide-softmax] [mirror-kv] [expert-mma|expert-mma-prefill] [bulk-prefill] [bulk-attention] [bulk-ple] [bulk-draft-kv] [bulk-index] [fused-hc] [stage-experts] [prompt-panels] [prompt-tensor] [score-rows] [split-prompt=N] [aged-cache] [persistent-union] [bulk-rows=N] [prompt-sweep=24x3,96x8,...] [bulk-projections] [bulk-mma] [bulk-hc] [lookup-draft] [checkpoints=N] [kv-hot=N] [host-profile] [cache-profile] [cache-placement=prefix|balanced|recurrent] [draft-depth=single|double|adaptive] [draft-vocab=N] [second-draft-vocab=N]\n", .{});
+        // (longer than a line of `out`)
+        const usage = "usage: sbai-native-qwen4 <shard1> <shard2> <prompt | --interactive | --serve | --stdin | --token=ID> <generated> [repeats] [cache MiB] [mode] [profile|profile-decode] [context=N] [parallel-ple] [prefetch-ple] [batched-ple] [check-ple] [random-ple] [pread-embeddings] [kernels=baseline|route|swiglu|both|compact|compact_swiglu|compact_four|compact_eight|compact_resident24|compact_resident32|compact_resident96|compact_resident192] [tiled-attention] [batched-attention] [wide-softmax] [mirror-kv] [expert-mma|expert-mma-prefill] [bulk-prefill] [bulk-attention] [bulk-ple] [bulk-draft-kv] [bulk-index] [fused-hc] [stage-experts] [prompt-panels] [prompt-tensor] [score-rows] [split-prompt=N] [aged-cache] [persistent-union] [bulk-rows=N] [prompt-sweep=24x3,96x8,...] [bulk-projections] [bulk-mma] [bulk-hc] [lookup-draft] [checkpoints=N] [kv-hot=N] [host-profile] [cache-profile] [cache-placement=prefix|balanced|recurrent] [draft-depth=single|double|adaptive] [draft-vocab=N] [second-draft-vocab=N] [--table FILE]\n";
+        _ = linux.write(2, usage, usage.len);
         linux.exit(2);
     }
     const generated = std.fmt.parseInt(usize, std.mem.span(argv[4]), 10) catch linux.exit(2);
@@ -965,9 +987,15 @@ pub fn main(init: std.process.Init) void {
     if (repeats == 0 or cache < 512 or cache > 6000) linux.exit(2);
     const mode = if (argv.len >= 8) std.meta.stringToEnum(Mode, std.mem.span(argv[7])) orelse linux.exit(2) else .demand;
     var options: Options = .{ .generated = generated, .repeats = repeats, .cache_mib = cache, .mode = mode };
+    var naming = false;
     for (argv[@min(argv.len, 8)..]) |arg| {
         const value = std.mem.span(arg);
-        if (std.mem.eql(u8, value, "profile")) {
+        if (naming) {
+            options.table = arg;
+            naming = false;
+        } else if (std.mem.eql(u8, value, "--table")) {
+            naming = true;
+        } else if (std.mem.eql(u8, value, "profile")) {
             options.profile = .run;
         } else if (std.mem.eql(u8, value, "profile-decode")) {
             options.profile = .decode;
@@ -1120,7 +1148,16 @@ pub fn main(init: std.process.Init) void {
             const count = std.fmt.parseInt(u32, value[19..], 10) catch linux.exit(2);
             if (count == 0 or count > qwen.vocabulary or count % 16 != 0) linux.exit(2);
             options.second_draft_vocabulary = count;
-        } else linux.exit(2);
+        } else {
+            log_fd = 2;
+            out("sbai-native-qwen4: unknown option {s}\n", .{value});
+            linux.exit(2);
+        }
+    }
+    if (naming) {
+        log_fd = 2;
+        out("sbai-native-qwen4: --table needs a file\n", .{});
+        linux.exit(2);
     }
     const context = options.context;
     if (context == 0 or context > max_context or generated == 0 or generated > context) linux.exit(2);

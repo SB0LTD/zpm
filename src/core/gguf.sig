@@ -164,6 +164,9 @@ pub fn Index(comptime tensor_capacity: usize) type {
     };
 }
 
+/// The tensor that models look groups of words up in, a row for each hash.
+pub const lookup_table = "per_layer_token_embd.weight";
+
 /// A logical address space for independently mapped GGUF shards. The caller
 /// owns the backing sources and the split index storage.
 pub fn SplitSource(comptime shard_capacity: usize) type {
@@ -219,6 +222,8 @@ pub fn SplitSource(comptime shard_capacity: usize) type {
 
         /// Parse each shard independently, then translate its validated tensor
         /// offsets. The metadata and tokenizer references remain in shard zero.
+        /// A lookup table may take the place of the shard that holds nothing
+        /// else: files with only a table count themselves as whole models.
         pub fn parseIndex(self: *const Self, comptime capacity: usize, out: *Index(capacity), scratch: *Index(capacity)) Error!void {
             if (self.count == 0 or out == scratch) return error.InvalidSplit;
             const first = self.shards[0];
@@ -235,9 +240,11 @@ pub fn SplitSource(comptime shard_capacity: usize) type {
                 const number = (try metadataNumber(shard, "split.no")) orelse return error.InvalidSplit;
                 const count = (try metadataNumber(shard, "split.count")) orelse return error.InvalidSplit;
                 const tensors = (try metadataNumber(shard, "split.tensors.count")) orelse return error.InvalidSplit;
-                if (number != @as(f64, @floatFromInt(i)) or count != @as(f64, @floatFromInt(self.count)) or tensors != total) return error.InvalidSplit;
+                const table = i != 0 and number == 0 and count == 1;
+                if (!table and (number != @as(f64, @floatFromInt(i)) or count != @as(f64, @floatFromInt(self.count)) or tensors != total)) return error.InvalidSplit;
                 if (i == 0) continue;
                 try parse(capacity, shard, scratch);
+                if (table and (scratch.tensor_count != 1 or !mem.eql(u8, scratch.tensors[0].nameSlice(), lookup_table))) return error.InvalidSplit;
                 if (scratch.summary.architecture_len != 0 and !mem.eql(u8, out.summary.architectureSlice(), scratch.summary.architectureSlice())) return error.InvalidSplit;
                 if (scratch.tensor_count > capacity - out.tensor_count) return error.TooManyTensors;
                 for (scratch.tensors[0..scratch.tensor_count]) |tensor| {
@@ -886,12 +893,17 @@ test "metadataNumber reads exact keys only" {
 }
 
 fn splitFixture(number: u32, tensor_name: []const u8, value: u8) FixtureWriter {
+    return partFixture(.{ number, 2, 2 }, tensor_name, 20, &@as([18]u8, @splat(value))); // IQ4_NL
+}
+/// One tensor of 32 numbers. `says`: which part it is, of how many, and the
+/// tensors of all.
+fn partFixture(says: [3]u32, tensor_name: []const u8, kind: u32, data: []const u8) FixtureWriter {
     var writer = FixtureWriter{};
     writer.put("GGUF");
     writer.putU32(3);
     writer.putU64(1);
     writer.putU64(3);
-    for ([_][]const u8{ "split.no", "split.count", "split.tensors.count" }, [_]u32{ number, 2, 2 }) |key, field| {
+    for ([_][]const u8{ "split.no", "split.count", "split.tensors.count" }, says) |key, field| {
         writer.string(key);
         writer.putU32(@intFromEnum(MetadataType.uint32));
         writer.putU32(field);
@@ -899,10 +911,10 @@ fn splitFixture(number: u32, tensor_name: []const u8, value: u8) FixtureWriter {
     writer.string(tensor_name);
     writer.putU32(1);
     writer.putU64(32);
-    writer.putU32(20); // IQ4_NL
+    writer.putU32(kind);
     writer.putU64(0);
     writer.alignTo(32);
-    writer.put(&@as([18]u8, @splat(value)));
+    writer.put(data);
     return writer;
 }
 
@@ -925,4 +937,32 @@ test "split GGUF validates every shard and translates IQ tensor offsets" {
     if (split.parseIndex(2, &index, &scratch)) |_| return error.TestUnexpectedResult else |err| {
         if (err != error.InvalidSplit) return err;
     }
+}
+
+test "a lookup table in another precision takes the place of its part" {
+    const first = partFixture(.{ 0, 2, 2 }, "first", 20, &@as([18]u8, @splat(0x12)));
+    const one = SliceSource{ .bytes = first.bytes[0..first.position] };
+    var split: SplitSource(2) = .{};
+    var index: Index(2) = .{};
+    var scratch: Index(2) = .{};
+    // F32, Q5_1, Q8_0 and BF16, with the count of a model that it was cut from.
+    for ([_]u32{ 0, 7, 8, 30 }, [_]usize{ 128, 24, 34, 64 }) |kind, bytes| {
+        const data: [128]u8 = @splat(0x56);
+        const table = partFixture(.{ 0, 1, 882 }, lookup_table, kind, data[0..bytes]);
+        const two = SliceSource{ .bytes = table.bytes[0..table.position] };
+        try split.init(&.{ one.source(), two.source() });
+        try split.parseIndex(2, &index, &scratch);
+        const tensor = index.find(lookup_table) orelse return error.TestUnexpectedResult;
+        if (index.tensor_count != 2 or tensor.ggml_type != kind or tensor.byte_size != bytes) return error.TestUnexpectedResult;
+        var got: [128]u8 = undefined;
+        if (!split.source().read(tensor.file_offset, got[0..bytes]) or !mem.eql(u8, got[0..bytes], data[0..bytes])) return error.TestUnexpectedResult;
+        // Never as the first part.
+        try split.init(&.{ two.source(), one.source() });
+        if (split.parseIndex(2, &index, &scratch)) |_| return error.TestUnexpectedResult else |err| if (err != error.InvalidSplit) return err;
+    }
+    // Nothing else may call itself whole.
+    const other = partFixture(.{ 0, 1, 1 }, "second", 20, &@as([18]u8, @splat(0x34)));
+    const three = SliceSource{ .bytes = other.bytes[0..other.position] };
+    try split.init(&.{ one.source(), three.source() });
+    if (split.parseIndex(2, &index, &scratch)) |_| return error.TestUnexpectedResult else |err| if (err != error.InvalidSplit) return err;
 }
