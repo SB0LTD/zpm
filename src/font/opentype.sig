@@ -4,7 +4,9 @@
 //
 // cmap (formats 4 and 12), hmtx metrics, glyf outlines (simple and
 // composite, quadratic with implied on-curve points), GPOS pair kerning
-// (PairPos formats 1 and 2, Extension lookups included); a face's style
+// (PairPos formats 1 and 2, Extension lookups included); colour bitmap
+// glyphs (CBLC/CBDT, PNG images: Noto Color Emoji's kind; a font of
+// bitmaps alone, with no glyf table, is read too); a face's style
 // (OS/2 weight and italic) and family name (name table), and the face of a
 // family closest to a wanted style. Galaxy's text, its DirectWrite and GDI
 // and its EFI loader draw with it; the outline goes to any path the caller
@@ -27,6 +29,8 @@ pub const Font = struct {
     loca: u32 = 0,
     glyf: u32 = 0,
     gpos: u32 = 0,
+    cblc: u32 = 0,
+    cbdt: u32 = 0,
     kern_lookups: [16]u32 = [_]u32{0} ** 16,
     kern_lookup_count: u32 = 0,
 
@@ -52,8 +56,20 @@ pub const Font = struct {
             if (std.mem.eql(u8, tag, "loca")) f.loca = off;
             if (std.mem.eql(u8, tag, "glyf")) f.glyf = off;
             if (std.mem.eql(u8, tag, "GPOS")) f.gpos = off;
+            if (std.mem.eql(u8, tag, "CBLC")) f.cblc = off;
+            if (std.mem.eql(u8, tag, "CBDT")) f.cbdt = off;
         }
-        if (head == 0 or hhea == 0 or maxp == 0 or cmap == 0 or f.hmtx == 0 or f.loca == 0 or f.glyf == 0) return null;
+        const outlines = f.loca != 0 and f.glyf != 0;
+        const bitmaps = f.cblc != 0 and f.cbdt != 0;
+        if (!outlines) {
+            f.loca = 0;
+            f.glyf = 0;
+        }
+        if (!bitmaps) {
+            f.cblc = 0;
+            f.cbdt = 0;
+        }
+        if (head == 0 or hhea == 0 or maxp == 0 or cmap == 0 or f.hmtx == 0 or !(outlines or bitmaps)) return null;
         f.units_per_em = f.u16at(head + 18);
         f.loca_long = f.i16at(head + 50) != 0;
         f.ascender = f.i16at(hhea + 4);
@@ -139,12 +155,150 @@ pub const Font = struct {
     }
 
     fn glyphRange(f: *const Font, glyph: u16) ?[2]u32 {
-        if (glyph >= f.num_glyphs) return null;
+        if (glyph >= f.num_glyphs or f.loca == 0) return null;
         const g: u32 = glyph;
         const a = if (f.loca_long) f.u32at(f.loca + 4 * g) else @as(u32, f.u16at(f.loca + 2 * g)) * 2;
         const b = if (f.loca_long) f.u32at(f.loca + 4 * g + 4) else @as(u32, f.u16at(f.loca + 2 * g + 2)) * 2;
         if (b <= a) return null;
         return .{ f.glyf + a, f.glyf + b };
+    }
+
+    /// True when the font has colour bitmap glyphs (CBLC/CBDT).
+    pub fn hasBitmaps(f: *const Font) bool {
+        return f.cblc != 0;
+    }
+
+    /// A colour bitmap glyph: its PNG image, the strike's pixels per em,
+    /// and where the image goes, in the strike's pixels: `bearing_x` right
+    /// of the glyph origin, `bearing_y` (its top) above the baseline.
+    pub const Bitmap = struct {
+        png: []const u8,
+        ppem: u8,
+        width: u8,
+        height: u8,
+        bearing_x: i8,
+        bearing_y: i8,
+    };
+
+    /// Glyph `glyph`'s colour bitmap from the strike nearest `ppem` (the
+    /// next larger one, else the largest); null when the font has none
+    /// for it. Index subtable formats 1 to 5, image formats 17, 18, 19.
+    pub fn bitmapGlyph(f: *const Font, glyph: u16, ppem: u32) ?Bitmap {
+        if (f.cblc == 0) return null;
+        const n = f.u32at(f.cblc + 4);
+        var best: ?u32 = null;
+        var best_ppem: u32 = 0;
+        var i: u32 = 0;
+        while (i < n and i < 64) : (i += 1) {
+            const rec = f.cblc + 8 + 48 * i;
+            const first = f.u16at(rec + 40);
+            const last = f.u16at(rec + 42);
+            if (glyph < first or glyph > last) continue;
+            const p: u32 = f.u8at(rec + 45);
+            const better = if (best == null) true else if (best_ppem < ppem) p > best_ppem else (p >= ppem and p < best_ppem);
+            if (better) {
+                best = rec;
+                best_ppem = p;
+            }
+        }
+        const rec = best orelse return null;
+        const arr = f.cblc + f.u32at(rec);
+        const nsub = f.u32at(rec + 8);
+        var k: u32 = 0;
+        while (k < nsub) : (k += 1) {
+            const e = arr + 8 * k;
+            const first = f.u16at(e);
+            const last = f.u16at(e + 2);
+            if (glyph < first or glyph > last) continue;
+            const sub = arr + f.u32at(e + 4);
+            const index_format = f.u16at(sub);
+            const image_format = f.u16at(sub + 2);
+            const image_base = f.cbdt + f.u32at(sub + 4);
+            const g: u32 = glyph - first;
+            var off: u32 = 0;
+            var end: u32 = 0;
+            var big: u32 = 0; // (format 2 and 5: the metrics all glyphs share)
+            switch (index_format) {
+                1 => {
+                    off = f.u32at(sub + 8 + 4 * g);
+                    end = f.u32at(sub + 8 + 4 * g + 4);
+                },
+                3 => {
+                    off = f.u16at(sub + 8 + 2 * g);
+                    end = f.u16at(sub + 8 + 2 * g + 2);
+                },
+                2 => {
+                    const size = f.u32at(sub + 8);
+                    off = size * g;
+                    end = off + size;
+                    big = sub + 12;
+                },
+                4 => {
+                    const count = f.u32at(sub + 8);
+                    var j: u32 = 0;
+                    while (j < count) : (j += 1) {
+                        const pr = sub + 12 + 4 * j;
+                        if (f.u16at(pr) == glyph) {
+                            off = f.u16at(pr + 2);
+                            end = f.u16at(pr + 6);
+                            break;
+                        }
+                    } else return null;
+                },
+                5 => {
+                    const size = f.u32at(sub + 8);
+                    const count = f.u32at(sub + 20);
+                    var j: u32 = 0;
+                    while (j < count) : (j += 1) {
+                        if (f.u16at(sub + 24 + 2 * j) == glyph) break;
+                    } else return null;
+                    off = size * j;
+                    end = off + size;
+                    big = sub + 12;
+                },
+                else => return null,
+            }
+            if (end <= off) return null;
+            const at = image_base + off;
+            var bm = Bitmap{ .png = &.{}, .ppem = @intCast(best_ppem), .width = 0, .height = 0, .bearing_x = 0, .bearing_y = 0 };
+            var data_at: u32 = 0;
+            switch (image_format) {
+                17 => {
+                    bm.height = f.u8at(at);
+                    bm.width = f.u8at(at + 1);
+                    bm.bearing_x = @bitCast(f.u8at(at + 2));
+                    bm.bearing_y = @bitCast(f.u8at(at + 3));
+                    data_at = at + 5;
+                },
+                18 => {
+                    bm.height = f.u8at(at);
+                    bm.width = f.u8at(at + 1);
+                    bm.bearing_x = @bitCast(f.u8at(at + 2));
+                    bm.bearing_y = @bitCast(f.u8at(at + 3));
+                    data_at = at + 8;
+                },
+                19 => {
+                    if (big == 0) return null;
+                    bm.height = f.u8at(big);
+                    bm.width = f.u8at(big + 1);
+                    bm.bearing_x = @bitCast(f.u8at(big + 2));
+                    bm.bearing_y = @bitCast(f.u8at(big + 3));
+                    data_at = at;
+                },
+                else => return null,
+            }
+            const len = f.u32at(data_at);
+            const from: usize = data_at + 4;
+            if (from + len > f.data.len) return null;
+            bm.png = f.data[from .. from + len];
+            return bm;
+        }
+        return null;
+    }
+
+    inline fn u8at(f: *const Font, off: u32) u8 {
+        if (off >= f.data.len) return 0;
+        return f.data[off];
     }
 
     /// Glyph bounding box in font units (xmin, ymin, xmax, ymax), null if empty.
@@ -564,6 +718,11 @@ const testing = std.testing;
 /// a triangle, 600 units wide; weight 700, italic; family "Test Sans",
 /// typographic family "Test Family". Its length is returned.
 fn testFont(buf: []u8) usize {
+    return testFontOf(buf, false);
+}
+/// The test font; with `bitmaps`, colour bitmaps (CBLC/CBDT: glyph 1 a
+/// 16-pixel PNG-tagged image at 109 pixels per em) in place of loca/glyf.
+fn testFontOf(buf: []u8, bitmaps: bool) usize {
     @memset(buf, 0);
     const W = struct {
         b: []u8,
@@ -581,8 +740,8 @@ fn testFont(buf: []u8) usize {
         }
     };
     const w = W{ .b = buf };
-    const tags = [_]*const [4]u8{ "head", "hhea", "maxp", "cmap", "hmtx", "loca", "glyf", "OS/2", "name" };
-    const lens = [_]usize{ 54, 36, 6, 44, 8, 6, 30, 78, 30 + 18 + 22 };
+    const tags = if (bitmaps) [_]*const [4]u8{ "head", "hhea", "maxp", "cmap", "hmtx", "CBLC", "CBDT", "OS/2", "name" } else [_]*const [4]u8{ "head", "hhea", "maxp", "cmap", "hmtx", "loca", "glyf", "OS/2", "name" };
+    const lens = if (bitmaps) [_]usize{ 54, 36, 6, 44, 8, 80, 25, 78, 30 + 18 + 22 } else [_]usize{ 54, 36, 6, 44, 8, 6, 30, 78, 30 + 18 + 22 };
     w.u32_(0, 0x0001_0000);
     w.u16_(4, tags.len);
     var off: usize = 12 + 16 * tags.len;
@@ -623,6 +782,39 @@ fn testFont(buf: []u8) usize {
     w.u16_(at[4], 500);
     w.u16_(at[4] + 4, 600);
     w.i16_(at[4] + 6, 50);
+    if (bitmaps) {
+        // CBLC: one strike (109 ppem, glyphs 1 to 1), one index subtable
+        // (format 1, image format 17) at the start of CBDT's data
+        const l = at[5];
+        w.u32_(l, 0x0003_0000);
+        w.u32_(l + 4, 1);
+        w.u32_(l + 8, 56);
+        w.u32_(l + 16, 1);
+        w.u16_(l + 8 + 40, 1);
+        w.u16_(l + 8 + 42, 1);
+        buf[l + 8 + 44] = 109;
+        buf[l + 8 + 45] = 109;
+        buf[l + 8 + 46] = 32;
+        w.u16_(l + 56, 1);
+        w.u16_(l + 58, 1);
+        w.u32_(l + 60, 8);
+        w.u16_(l + 64, 1);
+        w.u16_(l + 66, 17);
+        w.u32_(l + 68, 4);
+        w.u32_(l + 72, 0);
+        w.u32_(l + 76, 21);
+        // CBDT: version, then glyph 1: 16 high, 12 wide, bearings 2 and
+        // 14, advance 16, and 12 bytes of image
+        const t = at[6];
+        w.u32_(t, 0x0003_0000);
+        buf[t + 4] = 16;
+        buf[t + 5] = 12;
+        buf[t + 6] = 2;
+        buf[t + 7] = 14;
+        buf[t + 8] = 16;
+        w.u32_(t + 9, 12);
+        @memcpy(buf[t + 13 ..][0..12], "\x89PNG-made-up");
+    } else {
     // loca (halved offsets): glyph 0 empty, glyph 1 the triangle
     w.u16_(at[5] + 4, 15);
     // glyf: one contour of three on-curve points (0,0) (500,0) (250,700)
@@ -640,6 +832,7 @@ fn testFont(buf: []u8) usize {
     w.i16_(g + 23, 0);
     w.i16_(g + 25, 0);
     w.i16_(g + 27, 700);
+    }
     // OS/2: weight 700, italic
     w.u16_(at[7] + 4, 700);
     w.u16_(at[7] + 62, 1);
@@ -731,6 +924,31 @@ test "a font's glyphs, metrics and outline" {
     try testing.expectApproxEqAbs(@as(f32, 8), path.y, 1e-4);
     // the caller's transform is the path's again afterwards
     try testing.expectEqual(@as(f32, 1), path.xform.a);
+}
+
+test "colour bitmap glyphs, and a font of bitmaps alone" {
+    var buf: [1024]u8 = undefined;
+    const f = Font.init(buf[0..testFontOf(&buf, true)]) orelse return error.NotAFont;
+    try testing.expect(f.hasBitmaps());
+    try testing.expectEqual(@as(u16, 1), f.glyphIndex('A'));
+    try testing.expectEqual(@as(u16, 600), f.advance(1));
+    try testing.expect(f.glyphBox(1) == null);
+    var p = TestPath{};
+    f.outline(1, &p, TestXf{}, 0);
+    try testing.expectEqual(@as(u32, 0), p.moves);
+    const bm = f.bitmapGlyph(1, 20) orelse return error.NoBitmap;
+    try testing.expectEqual(@as(u8, 109), bm.ppem);
+    try testing.expectEqual(@as(u8, 12), bm.width);
+    try testing.expectEqual(@as(u8, 16), bm.height);
+    try testing.expectEqual(@as(i8, 2), bm.bearing_x);
+    try testing.expectEqual(@as(i8, 14), bm.bearing_y);
+    try testing.expectEqualStrings("\x89PNG-made-up", bm.png);
+    try testing.expect(f.bitmapGlyph(0, 20) == null);
+    // the outline font has none
+    var buf2: [1024]u8 = undefined;
+    const o = Font.init(buf2[0..testFont(&buf2)]) orelse return error.NotAFont;
+    try testing.expect(!o.hasBitmaps());
+    try testing.expect(o.bitmapGlyph(1, 20) == null);
 }
 
 test "a face's style and family name" {
