@@ -107,7 +107,7 @@ fn planes() !void {
         const bits = Db.scanPresentBlock(table, 2, block, count);
         for (0..count) |i| {
             const slot = block + i;
-            try check(((bits >> @intCast(i)) & 1 != 0) == Db.scanPresent(table, 2, slot));
+            try check((((bits >> @intCast(i)) & 1) != 0) == Db.scanPresent(table, 2, slot));
             if (table.scan_live[slot] == 0) continue;
             seen += 1;
             try check(Db.scanPresent(table, 0, slot) and Db.scanPresent(table, 1, slot));

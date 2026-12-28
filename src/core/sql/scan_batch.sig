@@ -452,7 +452,7 @@ pub fn Batch(comptime Storage: type, comptime Ops: type) type {
                         while (rest != 0) {
                             const i: usize = @ctz(rest);
                             rest &= rest - 1;
-                            const value: i64 = if ((zero >> @intCast(i)) & 1 != 0) 0 else values[i];
+                            const value: i64 = if (((zero >> @intCast(i)) & 1) != 0) 0 else values[i];
                             const state: *Aggregate = @ptrCast(@alignCast(channel + groups[i]));
                             state.total = if (state.count == 0) value else if (item.kind == .min) @min(state.total, value) else @max(state.total, value);
                             state.count += 1;
