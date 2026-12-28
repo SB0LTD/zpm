@@ -2167,13 +2167,5 @@ pub fn Session(comptime DB: type) type {
             self.closed = reply.close;
             return reply;
         }
-
-        /// The connection is going away: an unfinished response frees the
-        /// result stream it reads.
-        pub fn abortResponse(self: *Self, db: *DB) void {
-            if (db.resultStreamActive()) db.abortResultStream();
-            self.response = .{};
-            self.batching = false;
-        }
     };
 }

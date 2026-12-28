@@ -3217,7 +3217,6 @@ pub fn Store(comptime Raw: type) type {
                 return raw.describeParameters(self.tx, source, oids, scratch, result);
             }
 
-            /// Parse and bind without executing (PostgreSQL Describe).
             /// The table column behind each output column of a SELECT
             /// (Database.columnOrigins), for the MySQL codec. A statement
             /// that does not bind has none: its execution reports why.
@@ -3230,6 +3229,7 @@ pub fn Store(comptime Raw: type) type {
                 self.clearMessages();
             }
 
+            /// Parse and bind without executing (PostgreSQL Describe).
             pub fn describe(self: *Connection, source: []const u8, result: *Result) !void {
                 if (self.id == 0) return error.InvalidConnection;
                 if(comptime @hasDecl(Raw,"ReadContext")) if(self.read_context) |context| {

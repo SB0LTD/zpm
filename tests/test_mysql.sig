@@ -853,7 +853,7 @@ fn beginAuthenticated(session: *Session, db: *DB, login: mysql.Authentication, t
     const greeting = output[4..n];
     // Nonce halves in the greeting, CLIENT_SSL when offered, the plugin name.
     try same(greeting[18..26], nonce[0..8]);
-    try check((greeting[28] & 0x08 != 0) == tls);
+    try check(((greeting[28] & 0x08) != 0) == tls);
     try same(greeting[greeting.len - 22 ..], "caching_sha2_password\x00");
     return nonce;
 }
