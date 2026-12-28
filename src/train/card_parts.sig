@@ -20,7 +20,37 @@ pub const Error = card.Error || error{ Stopped, NotEnoughMemory, NotANumber };
 /// `w16`: an adapter's matrix as the products read it.
 /// `start`: that, or a length, as it began.
 /// `state`: the optimizer's memories; `away`: where they are in RAM instead.
-pub const State = struct { w: u64 = 0, w16: u64 = 0, start: u64 = 0, g: u64 = 0, state: u64 = 0, away: usize = 0 };
+///
+/// Where a model is on several cards, this one may have nothing of a
+/// parameter (`elsewhere`), not the optimizer's memories of it (`guest`), or
+/// only `count` of its numbers from `from` on, a multiple of 256; then
+/// `whole_pull` says that the gradient still has all of them.
+pub const State = struct {
+    w: u64 = 0,
+    w16: u64 = 0,
+    start: u64 = 0,
+    g: u64 = 0,
+    state: u64 = 0,
+    away: usize = 0,
+    from: usize = 0,
+    count: usize = 0,
+    elsewhere: bool = false,
+    guest: bool = false,
+    whole_pull: bool = false,
+
+    /// Its memories are here.
+    pub fn owned(o: *const State) bool {
+        return !o.elsewhere and !o.guest;
+    }
+    /// How many numbers the gradient has.
+    pub fn pulls(o: *const State, all: usize) usize {
+        return if (o.whole_pull) all else o.count;
+    }
+    /// Where the gradient of its own numbers begins.
+    pub fn own(o: *const State) u64 {
+        return if (o.whole_pull) o.g + o.from * 4 else o.g;
+    }
+};
 /// In a list of who has a slot.
 pub const nobody = std.math.maxInt(usize);
 const stage_bytes = 16 << 20;
@@ -30,7 +60,7 @@ pub fn Parts(comptime E: type) type {
     return struct {
         /// After `fill`, with `states_away`: the RAM of a parameter's memories.
         pub fn stateRoom(e: *const E, param: usize) []u8 {
-            return e.ram[e.statesAt() + e.params[param].away ..][0..optimizer.places(kindOf(e, param), e.m.params[param].w.len).bytes];
+            return e.ram[e.statesAt() + e.params[param].away ..][0..optimizer.places(kindOf(e, param), e.params[param].count).bytes];
         }
         pub fn kindOf(e: *const E, param: usize) optimizer.Kind {
             return e.plan.states.of(e.m.params[param].inner());
@@ -79,12 +109,20 @@ pub fn Parts(comptime E: type) type {
 
         /// Room on the host for `placeLearning` and for what is sent, at least
         /// `numbers` numbers.
+        /// `e.params` may be there already, and say what is on this card.
         pub fn initLearning(e: *E, memory: *Memory, numbers: usize) error{NotEnoughMemory}!void {
-            e.params = try memory.take(State, e.m.params.len);
-            e.gradient_bytes = 0;
-            for (e.m.params) |*p| e.gradient_bytes += std.mem.alignForward(usize, p.w.len * 4, 256);
-            e.numbers = try memory.take(u32, @max(e.gradient_bytes / 4 / square_part * 2 + 2, numbers));
+            if (e.params.len == 0) e.params = try memory.take(State, e.m.params.len);
+            countPulls(e);
+            e.numbers = try memory.take(u32, @max(e.gradient_bytes / 4 / square_part * 2 + 2 + 2 * e.params.len, numbers));
             e.stage = try memory.take(u8, stage_bytes);
+        }
+        pub fn countPulls(e: *E) void {
+            e.gradient_bytes = 0;
+            for (e.m.params, e.params) |*p, *o| {
+                if (o.elsewhere) continue;
+                if (o.count == 0) o.count = p.w.len;
+                e.gradient_bytes += std.mem.alignForward(usize, o.pulls(p.w.len) * 4, 256);
+            }
         }
         /// Places for what learns, the optimizer's memories and the gradients.
         pub fn placeLearning(e: *E) Error!void {
@@ -95,13 +133,15 @@ pub fn Parts(comptime E: type) type {
             var turned: usize = 0;
             var shorter: usize = 0;
             for (e.m.params, e.params, 0..) |*p, *o, i| {
-                o.w = try d.take(p.w.len * 4);
+                if (o.elsewhere) continue;
+                o.w = try d.take(o.count * 4);
+                if (o.guest) continue;
                 const kind = kindOf(e, i);
                 if (kind.turns()) {
                     turned = @max(turned, matrixBytes(p.rows, p.cols));
                     shorter = @max(shorter, @min(p.rows, p.cols));
                 }
-                const bytes = optimizer.places(kind, p.w.len).bytes;
+                const bytes = optimizer.places(kind, o.count).bytes;
                 if (e.plan.states_away) {
                     o.away = e.state_bytes;
                     e.state_bytes += bytes;
@@ -118,38 +158,85 @@ pub fn Parts(comptime E: type) type {
             }
             e.sums = try d.take(e.numbers.len * 4);
             e.gradients = d.base + d.used;
-            for (e.m.params, e.params) |*p, *o| o.g = try d.take(p.w.len * 4);
+            // Those that every copy of the model has alike come first.
+            for ([_]bool{ false, true }) |cut| {
+                for (e.m.params, e.params) |*p, *o| {
+                    const all = o.pulls(p.w.len);
+                    if (!o.elsewhere and cut == (all < p.w.len)) o.g = try d.take(all * 4);
+                }
+                if (!cut) e.alike_bytes = d.base + d.used - e.gradients;
+            }
         }
 
         /// What learns: the weights and the optimizer's memories, to the card.
         /// Memories that wait in RAM may be there already.
         pub fn push(e: *E, states: []const optimizer.State) Error!void {
             if (e.plan.states_away) try e.d.wait();
-            for (e.m.params, e.params, states, 0..) |*p, *o, *s, i| {
-                try e.d.put(o.w, std.mem.sliceAsBytes(p.w));
-                try fresh(e, i);
-                if (!e.plan.states_away) {
-                    try e.d.put(o.state, s.room);
-                    continue;
-                }
-                const to = stateRoom(e, i);
-                if (to.ptr != s.room.ptr) @memcpy(to, s.room);
+            for (e.params, states, 0..) |*o, *s, i| {
+                if (o.elsewhere) continue;
+                try pushWeight(e, i);
+                if (o.guest) continue;
+                for (piecesOf(e, i, s)) |x| if (x.bytes.len > 0) {
+                    if (!e.plan.states_away) {
+                        try e.d.put(o.state + x.at, x.bytes);
+                        continue;
+                    }
+                    const to = stateRoom(e, i)[x.at..][0..x.bytes.len];
+                    if (to.ptr != x.bytes.ptr) @memcpy(to, x.bytes);
+                };
             }
         }
+        /// The memories of a parameter that this card has: the bytes in
+        /// `s`, which has all, and where they are in the card's own.
+        fn piecesOf(e: *const E, param: usize, s: *const optimizer.State) [6]struct { at: usize = 0, bytes: []u8 = &.{} } {
+            const o = &e.params[param];
+            const kind = kindOf(e, param);
+            // All in one piece.
+            if (o.count == e.m.params[param].w.len) return .{ .{ .bytes = s.room }, .{}, .{}, .{}, .{}, .{} };
+            const at = optimizer.places(kind, o.count);
+            const first = o.from / optimizer.block;
+            const blocks = (o.count + optimizer.block - 1) / optimizer.block;
+            const some = struct {
+                fn bytes(all: anytype, from: usize, n: usize) []u8 {
+                    return if (all.len == 0) &.{} else std.mem.sliceAsBytes(all[from..][0..n]);
+                }
+            }.bytes;
+            return .{
+                .{ .at = at.m, .bytes = some(s.m, o.from, o.count) },
+                .{ .at = at.v, .bytes = some(s.v, o.from, o.count) },
+                .{ .at = at.m, .bytes = some(s.m8, o.from, o.count) },
+                .{ .at = at.v, .bytes = some(s.v8, o.from, o.count) },
+                .{ .at = at.m_scale, .bytes = some(s.m_scale, first, blocks) },
+                .{ .at = at.v_scale, .bytes = some(s.v_scale, first, blocks) },
+            };
+        }
+        pub fn pushWeight(e: *E, param: usize) Error!void {
+            const o = &e.params[param];
+            try e.d.put(o.w, std.mem.sliceAsBytes(e.m.params[param].w[o.from..][0..o.count]));
+            try fresh(e, param);
+        }
+        pub fn pullWeight(e: *E, param: usize) Error!void {
+            const o = &e.params[param];
+            try e.d.get(std.mem.sliceAsBytes(e.m.params[param].w[o.from..][0..o.count]), o.w);
+        }
+        /// `states_away`: `e.d.wait` came before.
+        pub fn pullState(e: *E, param: usize, s: *const optimizer.State) Error!void {
+            for (piecesOf(e, param, s)) |x| if (x.bytes.len > 0) {
+                if (!e.plan.states_away) {
+                    try e.d.get(x.bytes, e.params[param].state + x.at);
+                    continue;
+                }
+                const from = stateRoom(e, param)[x.at..][0..x.bytes.len];
+                if (from.ptr != x.bytes.ptr) @memcpy(x.bytes, from);
+            };
+        }
         pub fn pullWeights(e: *E) Error!void {
-            for (e.m.params, e.params) |*p, *o| try e.d.get(std.mem.sliceAsBytes(p.w), o.w);
+            for (e.params, 0..) |*o, i| if (!o.elsewhere) try pullWeight(e, i);
         }
         pub fn pull(e: *E, states: []const optimizer.State) Error!void {
             try pullWeights(e);
             if (e.plan.states_away) try e.d.wait();
-            for (e.params, states, 0..) |*o, *s, i| {
-                if (!e.plan.states_away) {
-                    try e.d.get(s.room, o.state);
-                    continue;
-                }
-                const from = stateRoom(e, i);
-                if (from.ptr != s.room.ptr) @memcpy(s.room, from);
-            }
+            for (e.params, states, 0..) |*o, *s, i| if (o.owned()) try pullState(e, i, s);
         }
         /// The gradient of a parameter, for the tests.
         pub fn gradient(e: *E, param: usize, out: []f32) Error!void {
@@ -169,29 +256,57 @@ pub fn Parts(comptime E: type) type {
             for (sums) |x| total += x;
             return total;
         }
+        /// The same of some parameters: those marked in `which` that are on
+        /// this card, of each the numbers that are its own.
+        pub fn squareOf(e: *E, which: []const bool) Error!f64 {
+            const sums = @as([*]f64, @ptrCast(@alignCast(e.numbers.ptr)))[0 .. e.numbers.len / 2];
+            var total: f64 = 0;
+            var n: usize = 0;
+            for (e.params, which, 0..) |*o, yes, i| {
+                if (yes and !o.elsewhere) {
+                    const parts = (o.count + square_part - 1) / square_part;
+                    try e.d.run(.squares, parts, args(.{ o.own(), e.sums + n * 8 }, .{o.count}, .{}));
+                    n += parts;
+                }
+                const next = if (i + 1 < e.params.len) (e.params[i + 1].count + square_part - 1) / square_part else sums.len;
+                if (n == 0 or n + next <= sums.len) continue;
+                try e.d.get(std.mem.sliceAsBytes(sums[0..n]), e.sums);
+                for (sums[0..n]) |x| total += x;
+                n = 0;
+            }
+            return total;
+        }
         /// Memories from RAM come sooner when the next one is the next parameter.
         pub fn update(e: *E, param: usize, how: *const optimizer.How) Error!void {
             const o = &e.params[param];
-            const len = e.m.params[param].w.len;
+            const len = o.count;
             const slot = param % card.state_slots;
             var at = o.state;
             if (e.plan.states_away) {
                 at = e.state_slots[slot];
                 try bringState(e, param);
-                if (param + 1 < e.params.len) try bringState(e, param + 1);
+                if (param + 1 < e.params.len and e.params[param + 1].owned()) try bringState(e, param + 1);
                 try e.d.begin(state_slot + slot);
             }
             const kind = kindOf(e, param);
             const p = optimizer.places(kind, len);
             const c = how.numbers(kind);
             const key = how.keyFor(param);
-            const a = args(.{ o.w, o.g, at + p.m, at + p.v, at + p.m_scale, at + p.v_scale }, .{ len, lower(key), upper(key) }, .{ c.b1, c.b2, c.n1, c.n2, c.size, c.root, c.keep, c.eps, c.scale });
+            const g = o.own();
+            const f = .{ c.b1, c.b2, c.n1, c.n2, c.size, c.root, c.keep, c.eps, c.scale };
+            const wide = args(.{ o.w, g, at + p.m, at + p.v }, .{len}, f);
+            // Each number keeps its place in the whole, on which the chance
+            // of its rounding hangs: so all begin where the whole would.
+            const from = o.from;
+            const first = from / optimizer.block;
+            const blocks = (len + optimizer.block - 1) / optimizer.block;
+            const a = args(.{ o.w -% from * 4, g -% from * 4, at + p.m -% from, at + p.v -% from, at + p.m_scale -% first * 4, at + p.v_scale -% first * 4 }, .{ from + len, lower(key), upper(key) }, f);
             switch (kind) {
-                .full => try e.d.run(.adam, len, a),
-                .eight => try e.d.team(.adam8, (len + 255) / 256, 1 << 12, a),
-                .lion => try e.d.team(.lion8, (len + 255) / 256, 1 << 12, a),
-                .muon => try e.d.run(.moment, len, a),
-                .muon8 => try e.d.team(.moment8, (len + 255) / 256, 1 << 12, a),
+                .full => try e.d.run(.adam, len, wide),
+                .eight => try e.d.teamFrom(.adam8, first, blocks, 1 << 12, a),
+                .lion => try e.d.teamFrom(.lion8, first, blocks, 1 << 12, a),
+                .muon => try e.d.run(.moment, len, wide),
+                .muon8 => try e.d.teamFrom(.moment8, first, blocks, 1 << 12, a),
             }
             if (e.plan.states_away) {
                 try e.d.leave(state_slot + slot, at, stateRoom(e, param));

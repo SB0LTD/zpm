@@ -10,6 +10,7 @@ const Memory = @import("memory.sig").Memory;
 const memory_now = @import("memory.sig").free;
 const card = @import("card.sig");
 const card_model = @import("card_model.sig");
+const cards = @import("cards.sig");
 const checkpoint = @import("checkpoint.sig");
 const drafter = @import("drafter.sig");
 const files = @import("files.sig");
@@ -34,7 +35,7 @@ const words = @import("words.sig");
 
 /// What `--hello` says this engine follows.
 pub const abilities =
-    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"next":true,"together":4,"forms":["chat","instruction","text","preference","labelled","pairs","decision"],"parameters":{"method":["qlora","lora","full","pretrain","preference","grpo"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged","muon","muon_8bit"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"practise_format":["off","int4","int8"],"practise_distill":true,"drafter":true,"drafter_kind":["auto"],"drafter_data":["dataset","generated"],"drafter_rows":true,"drafter_epochs":true,"drafter_rate":true,"drafter_tokens":true,"embedding_noise":true,"picture_size":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"generations":true,"answer_tokens":true,"match_case":true,"full_match":true,"answer_tag":true,"temperature":true,"kl":true,"grpo_loss":["default","dapo","grpo","bnpo","dr_grpo"],"fast_sampling":true,"sampling_memory":true,"answer_from":["automatic","whole","xml","boxed","hashes","last_line","last_number"],"rewards":["number","exact","tags","pattern","length","judge"],"system_prompt":true,"similarity_scale":true,"query_prompt":true,"document_prompt":true,"question_type":["choice","score","noul"],"question":true,"options":true,"shuffle_options":true,"devices":["auto","one"],"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"lora_groups":["vision","language","attention","mlp"],"log_every":true},"sees":["qwen3_5"]}
+    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"next":true,"together":4,"forms":["chat","instruction","text","preference","labelled","pairs","decision"],"parameters":{"method":["qlora","lora","full","pretrain","preference","grpo"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged","muon","muon_8bit"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"practise_format":["off","int4","int8"],"practise_distill":true,"drafter":true,"drafter_kind":["auto"],"drafter_data":["dataset","generated"],"drafter_rows":true,"drafter_epochs":true,"drafter_rate":true,"drafter_tokens":true,"embedding_noise":true,"picture_size":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"generations":true,"answer_tokens":true,"match_case":true,"full_match":true,"answer_tag":true,"temperature":true,"kl":true,"grpo_loss":["default","dapo","grpo","bnpo","dr_grpo"],"fast_sampling":true,"sampling_memory":true,"answer_from":["automatic","whole","xml","boxed","hashes","last_line","last_number"],"rewards":["number","exact","tags","pattern","length","judge"],"system_prompt":true,"similarity_scale":true,"query_prompt":true,"document_prompt":true,"question_type":["choice","score","noul"],"question":true,"options":true,"shuffle_options":true,"devices":["auto","one","layers","copies","sharded","pipeline","custom"],"layout":true,"cards":true,"shard_table":true,"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"lora_groups":["vision","language","attention","mlp"],"log_every":true},"sees":["qwen3_5"]}
 ;
 
 /// And the kinds of models it teaches, inside the brackets of JSON.
@@ -78,6 +79,20 @@ const Group = enum { vision, language, attention, mlp };
 /// What Qwen3.5 has in a text for a picture.
 pub const picture_pad = "<|image_pad|>";
 pub const picture_sign = "<|vision_start|>" ++ picture_pad ++ "<|vision_end|>";
+
+const Devices = enum { auto, one, layers, copies, sharded, pipeline, custom };
+/// Lines side by side at most: up to two for each card.
+const most_seats = 2 * cards.most;
+
+/// What a line needs that is learned beside others. The first has the run's
+/// own, and their sums are added up there.
+const Seat = struct {
+    room: rows.Room,
+    judge: *prefer.Judge,
+    decider: *decision.Head(F),
+    play: *reinforce.Judge,
+    unrounded: []F = &.{},
+};
 
 /// What stays on the card between two runs of one process.
 pub const Kept = struct {
@@ -143,6 +158,13 @@ pub const Settings = struct {
     log_every: u64 = 1,
     /// Bytes of graphics memory at most; 0: all.
     budget: u64 = 0,
+    /// How several cards share the work, and which: none named is all.
+    devices: Devices = .auto,
+    layout: cards.Layout = .{},
+    chosen: [cards.most]card.Card.Which = undefined,
+    chosen_count: usize = 0,
+    /// Copies in shares also share out the rows of the word table.
+    shard_table: bool = false,
     offload: enum { off, auto, count } = .auto,
     offload_layers: u64 = 8,
     /// 0: found out while it runs.
@@ -244,6 +266,14 @@ pub const Run = struct {
     copying: f64 = 0,
     waiting: f64 = 0,
     engine: card_model.Engine = undefined,
+    /// The engine above and those on other cards.
+    cards: cards.Cards = .{},
+    seats: []Seat = &.{},
+    // Of each seat: its line, how it is learned, its loss, and its texts.
+    lines: [most_seats]model.Line = undefined,
+    hows: [most_seats]model.Learn = undefined,
+    losses: [most_seats]f64 = undefined,
+    spans: [most_seats][2]usize = undefined,
     wish: Wish = .go_on,
     wish_at: u64 = 0,
     last_loss: f64 = 0,
@@ -312,6 +342,8 @@ pub const Run = struct {
     /// For the next run.
     pub fn keepCard(r: *Run) void {
         if (!r.on_card) return;
+        // Others may not find theirs again.
+        if (r.cards.count != 1) return;
         const k = r.kept orelse return;
         k.key = r.stillKey();
         if (k.key != 0) r.card.rest(&k.card);
@@ -320,6 +352,7 @@ pub const Run = struct {
         // Its words come before the last line, which is the caller's.
         r.settle() catch {};
         r.gauge = null;
+        r.cards.close();
         r.card.close();
         r.loaded.close();
         r.earlier.close();
@@ -460,7 +493,7 @@ pub const Run = struct {
         s.max_gradient = number(t, "max_gradient", 1);
         s.seed = whole(t, "seed", 3407);
         s.recompute = std.meta.stringToEnum(model.Recompute, t.get("recompute").word()) orelse .on;
-        if (t.get("devices").there() and !t.get("devices").is("auto") and !t.get("devices").is("one")) return r.refuse("A run uses one graphics card");
+        try r.sharing(t);
         s.packing = t.get("packing").yes(true);
         s.answers_only = t.get("answers_only").yes(true);
         s.smoothing = number(t, "label_smoothing", 0);
@@ -558,6 +591,27 @@ pub const Run = struct {
         if (a.parts.count() > 0 and (a.kind == .pissa or a.kind == .loftq)) return r.refuse("In the layers that see an adapter can be LoRA, rsLoRA or DoRA");
         if (a.kind == .loftq and !s.want.four_bits) return r.refuse("LoftQ makes up for the rounding to 4 bits: choose QLoRA, or another kind of adapter");
         s.want.adapter = a;
+    }
+    /// How several cards share the work.
+    fn sharing(r: *Run, t: Json) Error!void {
+        const s = &r.s;
+        const way = t.get("devices");
+        if (way.is("tensor") or way.is("context") or way.is("experts")) return r.refuse("Tensors, context and experts cannot be shared out while a model learns. Choose copies, copies in shares, layers or a pipeline");
+        if (way.there()) s.devices = std.meta.stringToEnum(Devices, way.word()) orelse return r.refuse("This way to use several graphics cards is not known");
+        if (s.devices == .custom) {
+            const v = t.get("layout");
+            const text: []const u8 = if (v.isString()) v.text(try r.memory.take(u8, v.raw.len)) catch return r.refuse("The layout of the graphics cards cannot be read") else "";
+            var why: []const u8 = "";
+            s.layout = cards.Layout.read(text, &why) orelse return r.refuse(why);
+        }
+        s.shard_table = t.get("shard_table").yes(false);
+        var it = t.get("cards").items();
+        while (it.next()) |x| {
+            if (s.chosen_count == s.chosen.len) return r.refuse("A run uses 8 graphics cards at most");
+            const name = if (x.isString()) x.word() else x.raw;
+            s.chosen[s.chosen_count] = card.Card.Which.read(name) orelse return r.refuse("One of the chosen graphics cards has a name that is not known");
+            s.chosen_count += 1;
+        }
     }
     /// A small file that belongs to the adapter or its model.
     fn beside(r: *Run, name: []const u8) ?files.Map {
@@ -843,7 +897,6 @@ pub const Run = struct {
             for (m.layers) |*l| for (&l.linear) |*x| if (x.in % 32 != 0) return r.refuse("The rows of this model's matrices cannot be cut into blocks of 32: no small format can be practised");
             m.practise = s.practise;
             m.follows = s.distill > 0;
-            if (m.follows) r.unrounded = try r.memory.take(F, most * m.shape.width);
         }
         if (s.pictures) m.eyes.?.most = r.sights.largest;
         const why = r.toCard(most) catch |e| return if (e == error.Stopped) r.bye() else if (e == error.Refused) error.Refused else r.blame(@errorCast(e));
@@ -860,7 +913,10 @@ pub const Run = struct {
             }
         }
         if (s.pictures) {
-            if (r.on_card) try m.prepareEyes(&r.memory, true, s.dropout > 0);
+            if (r.on_card) {
+                try m.prepareEyes(&r.memory, true, s.dropout > 0);
+                r.cards.look(m);
+            }
             try r.sights.begin(m, @max(r.learn.most_squares, r.held.most_squares));
             r.log("info", "The part of the model that sees runs on the processor, and {s}{s}", .{ if (m.eyes.?.learns) "learns" else "stays as it is", if (r.sights.kept) "" else ". There is not enough RAM to keep the pictures, so each is prepared again every time" });
         }
@@ -870,8 +926,13 @@ pub const Run = struct {
             r.log("info", "{s} stays as it is: the answers are read with it", .{if (m.shape.tied) "The word table" else "The last matrix, lm_head,"});
         }
         const numbers = try r.memories();
-        var room = try rows.Room.init(&r.memory, most);
-        if (s.pictures) try room.sees(&r.memory, @max(r.learn.most_seen, r.held.most_seen));
+        r.seats = try r.memory.take(Seat, if (r.on_card) r.cards.seats() else 1);
+        for (r.seats) |*seat| {
+            seat.* = .{ .room = try .init(&r.memory, most), .judge = &r.judge, .decider = &r.decider, .play = &r.play };
+            if (s.pictures) try seat.room.sees(&r.memory, @max(r.learn.most_seen, r.held.most_seen));
+            if (m.follows) seat.unrounded = try r.memory.take(F, most * m.shape.width);
+        }
+        const room = &r.seats[0].room;
         if (s.grpo) |g| {
             const all: usize = @max(s.lines, @min(most_held, r.held.list.len));
             r.answers = try .init(&r.memory, all, g.longest, r.answering(most).rows, most);
@@ -888,7 +949,16 @@ pub const Run = struct {
         if (s.prefer) |way| {
             r.judge = try .init(&r.memory, way, rows.most_joined, most);
             if (way.measures()) r.other_room = try .init(&r.memory, most);
+            for (r.seats[1..], try r.memory.take(prefer.Judge, r.seats.len - 1)) |*seat, *own| {
+                own.* = try .init(&r.memory, way, rows.most_joined, most);
+                seat.judge = own;
+            }
         }
+        if (s.grpo) |g| for (r.seats[1..], try r.memory.take(reinforce.Judge, r.seats.len - 1)) |*seat, *own| {
+            // What the answers of the step are worth is the same for all.
+            own.* = .{ .way = g, .better = r.play.better, .counts = r.play.counts, .before = try r.memory.take(f64, most) };
+            seat.play = own;
+        };
         if (s.form == .pairs) {
             const all: usize = @intCast(@max(s.lines, @min(most_pairs_held, r.held.list.len)));
             r.match = try .init(&r.memory, r.pool, m.shape.width, s.likeness, all);
@@ -901,6 +971,11 @@ pub const Run = struct {
             for (r.frame.tokens, 0..) |token, i| m.lastRow(token, d.rows[i * m.shape.width ..][0..m.shape.width]);
             d.kept = null;
             if (r.held.list.len > 0) d.kept = try r.memory.take(f32, r.held.list.len * decision.most);
+            for (r.seats[1..], try r.memory.take(decision.Head(F), r.seats.len - 1)) |*seat, *own| {
+                own.* = try .init(&r.memory, m.shape.width, rows.most_joined);
+                own.rows = d.rows;
+                seat.decider = own;
+            }
         }
         const way_there = try r.course(if (s.grpo != null or s.form == .pairs) 0 else joined, each_step);
         var stream = way_there.stream;
@@ -909,7 +984,7 @@ pub const Run = struct {
         const looks = r.held.list.len > 0 and (s.evaluate_every > 0 or s.form == .decision);
         var held: ?rows.Stream = if (looks) try rows.Stream.init(&r.memory, &r.held, null, joined, r.held.list.len) else null;
         const evaluate: u64 = if (held != null and s.evaluate_every > 0) @max(1, @as(u64, @intFromFloat(@round(s.evaluate_every * @as(f64, @floatFromInt(total)))))) else 0;
-        r.room = &room;
+        r.room = room;
         r.held_stream = if (held) |*x| x else null;
         if (s.patience > 0 and evaluate > 0) {
             r.best = try r.memory.take([]F, params.len);
@@ -921,9 +996,9 @@ pub const Run = struct {
         try r.gather();
         if (r.reference == .start) {
             if (r.on_card) {
-                r.engine.push(r.states) catch |e| return r.blame(e);
-                r.engine.renew() catch |e| return r.blame(e);
-                r.engine.keepStart() catch |e| return r.blame(e);
+                r.cards.push(r.states) catch |e| return r.blame(e);
+                r.cards.renew() catch |e| return r.blame(e);
+                r.cards.keepStart() catch |e| return r.blame(e);
             } else {
                 m.renew();
                 try m.keepStart(&r.memory);
@@ -937,9 +1012,9 @@ pub const Run = struct {
             for (0..r.head.step * each_step) |_| _ = stream.next(null);
         }
         if (r.on_card) {
-            r.engine.push(r.states) catch |e| return r.blame(e);
-            r.engine.renew() catch |e| return r.blame(e);
-            r.log("info", "{d} numbers learn, on the {s}, with {d} MB of its memory and {d} MB of RAM", .{ numbers, r.card.name, r.engine.d.used >> 20, r.memory.used >> 20 });
+            r.cards.push(r.states) catch |e| return r.blame(e);
+            r.cards.renew() catch |e| return r.blame(e);
+            if (r.cards.count == 1) r.log("info", "{d} numbers learn, on the {s}, with {d} MB of its memory and {d} MB of RAM", .{ numbers, r.card.name, r.engine.d.used >> 20, r.memory.used >> 20 }) else r.log("info", "{d} numbers learn, on {d} graphics cards ({f}), with {d} MB of RAM", .{ numbers, r.cards.count, r.cards.layout, r.memory.used >> 20 });
         } else r.log("info", "{d} numbers learn, on the processor ({s}), with {d} MB of memory", .{ numbers, why, r.memory.used >> 20 });
         r.say("{{\"type\":\"begin\",\"step\":{d},\"total\":{d}}}", .{ r.head.step, total });
         if (!r.on_card) m.renew();
@@ -956,53 +1031,71 @@ pub const Run = struct {
         while (r.head.step < total) {
             const began = r.studio.now(r.studio.context);
             const step = r.head.step + 1;
-            if (r.on_card) r.engine.forget() catch |e| return r.blame(e) else for (params) |*p| @memset(p.g, 0);
+            if (r.on_card) r.cards.forget() catch |e| return r.blame(e) else for (params) |*p| @memset(p.g, 0);
             var loss: f64 = 0;
             var learned: u64 = 0;
             var tokens: u64 = 0;
             const before = stream.given;
-            if (s.prefer != null) r.judge.totals = .{};
-            if (s.form == .decision) {
-                r.decider.totals = .{};
-                r.decider.smoothing = s.smoothing;
+            if (s.prefer != null) r.good_of = r.learn.good;
+            for (r.seats) |*seat| {
+                if (s.prefer != null) seat.judge.totals = .{};
+                if (s.form == .decision) {
+                    seat.decider.totals = .{};
+                    seat.decider.smoothing = s.smoothing;
+                }
             }
             if (s.prefer) |way| if (way.measures()) {
-                r.judge.moved = r.movement(&stream, &room, s.lines) catch |e| {
+                r.judge.moved = r.movement(&stream, room, s.lines) catch |e| {
                     if (e != error.Stopped) return r.blame(e);
                     stream.given = before;
                     return if (r.wish == .stop) r.bye() else r.finish(saved);
                 };
                 stream.given = before;
+                for (r.seats[1..]) |*seat| seat.judge.moved = r.judge.moved;
             };
-            if (s.grpo != null) r.tryOut(&stream, &room, step, joined) catch |e| {
+            if (s.grpo != null) r.tryOut(&stream, room, step, joined) catch |e| {
                 if (e != error.Stopped) return r.blame(e);
                 stream.given = before;
                 if (r.silent) return r.unjudged(saved);
                 return if (r.wish == .stop) r.bye() else r.finish(saved);
             };
             if (s.form == .pairs) {
-                tokens = r.liken(&stream, &room, step) catch |e| {
+                tokens = r.liken(&stream, step) catch |e| {
                     if (e != error.Stopped) return r.blame(e);
                     stream.given = before;
                     return if (r.wish == .stop) r.bye() else r.finish(saved);
                 };
                 loss = r.match.totals.loss;
                 learned = r.match.totals.count;
-            } else for (0..s.lines) |i| {
-                if (r.look() == .stop) return r.bye();
-                const line = source.next(&room) orelse break;
-                try r.see(&line, &room);
-                // Divided at the end, when it is known how many words count.
-                var how: model.Learn = .{ .scale = 1, .smoothing = s.smoothing, .dropout = s.dropout, .noise = s.noise, .key = random.keyOf(s.seed, &.{ 0x11e, step, i }) };
-                loss += (if (s.form == .decision) r.decide(&line, &room, &how) else if (s.prefer != null) r.compare(&line, &room, &how) else if (s.grpo != null) r.follow(&line, &room, &how) else if (s.distill > 0) r.keepClose(&line, &how) else if (r.on_card) r.engine.train(&line, &how) else m.train(&line, &how)) catch |e| {
-                    if (e != error.Stopped) return r.blame(e);
-                    if (r.wish == .stop) return r.bye();
-                    // What is saved is the last whole step.
-                    stream.given = before;
-                    return r.finish(saved);
-                };
-                for (line.targets) |t| learned += @intFromBool(t >= 0);
-                tokens += line.tokens.len;
+            } else {
+                var i: u64 = 0;
+                while (i < s.lines) {
+                    if (r.look() == .stop) return r.bye();
+                    // As many lines as are learned side by side.
+                    var n: usize = 0;
+                    while (n < r.seats.len and i + n < s.lines) : (n += 1) {
+                        const own_room = &r.seats[n].room;
+                        r.lines[n] = source.next(own_room) orelse break;
+                        try r.see(&r.lines[n], own_room);
+                        // Divided at the end, when it is known how many words count.
+                        r.hows[n] = .{ .scale = 1, .smoothing = s.smoothing, .dropout = s.dropout, .noise = s.noise, .key = random.keyOf(s.seed, &.{ 0x11e, step, i + n }) };
+                    }
+                    if (n == 0) break;
+                    r.teach(n) catch |e| {
+                        if (e != error.Stopped) return r.blame(e);
+                        if (r.wish == .stop) return r.bye();
+                        // What is saved is the last whole step.
+                        stream.given = before;
+                        return r.finish(saved);
+                    };
+                    for (r.lines[0..n], r.losses[0..n]) |*line, x| {
+                        loss += x;
+                        for (line.targets) |t| learned += @intFromBool(t >= 0);
+                        tokens += line.tokens.len;
+                    }
+                    i += n;
+                }
+                r.addTotals();
             }
             if (s.form == .decision) loss = r.decider.totals.loss;
             if (s.prefer != null) {
@@ -1025,7 +1118,7 @@ pub const Run = struct {
             if (r.look() != .go_on) break;
             if (evaluate > 0 and (step % evaluate == 0 or step == total)) {
                 r.phase("evaluating", "");
-                const now = (if (s.grpo != null) r.exam(step) else r.evaluation(&held.?, &room)) catch |e| {
+                const now = (if (s.grpo != null) r.exam(step) else r.evaluation(&held.?, room)) catch |e| {
                     if (e == error.Refused) return error.Refused;
                     if (e != error.Stopped) return r.blame(@errorCast(e));
                     if (r.silent) return r.unjudged(saved);
@@ -1037,7 +1130,7 @@ pub const Run = struct {
                 if (now < r.head.best) {
                     r.head.best = now;
                     r.head.since_best = 0;
-                    if (r.on_card and r.best.len > 0) r.engine.pullWeights() catch |e| return r.blame(e);
+                    if (r.on_card and r.best.len > 0) r.cards.pullWeights() catch |e| return r.blame(e);
                     if (r.best.len > 0) for (r.best, params) |x, *p| @memcpy(x, p.w);
                 } else r.head.since_best += 1;
                 if (s.patience > 0 and r.head.since_best >= s.patience) {
@@ -1055,6 +1148,54 @@ pub const Run = struct {
         if (r.wish == .stop) return r.bye();
         return r.finish(saved);
     }
+    /// Learns the lines of the first `n` seats, side by side.
+    fn teach(r: *Run, n: usize) card_model.Error!void {
+        const Job = struct {
+            r: *Run,
+            pub fn run(j: *const @This(), i: usize) card_model.Error!void {
+                j.r.losses[i] = try j.r.lesson(i);
+            }
+        };
+        const job: Job = .{ .r = r };
+        if (!r.on_card) return job.run(0);
+        if (r.inOneGo()) return r.cards.train(r.lines[0..n], r.hows[0..n], r.losses[0..n]);
+        return r.cards.learn(r.lines[0..n], &job);
+    }
+    /// A line is learned in one go, up and down: a pipeline can take several.
+    fn inOneGo(r: *const Run) bool {
+        const s = &r.s;
+        return s.prefer == null and s.grpo == null and s.form != .decision and s.form != .pairs and s.distill == 0;
+    }
+    fn lesson(r: *Run, i: usize) card_model.Error!f64 {
+        const s = &r.s;
+        if (s.form == .decision) return r.decide(i);
+        if (s.prefer != null) return r.compare(i);
+        if (s.grpo != null) return r.follow(i);
+        if (s.distill > 0) return r.keepClose(i);
+        return r.trainLine(i);
+    }
+    fn trainLine(r: *Run, i: usize) card_model.Error!f64 {
+        return if (r.on_card) r.cards.row(i).train(&r.lines[i], &r.hows[i]) else r.loaded.model.train(&r.lines[i], &r.hows[i]);
+    }
+    /// What the seats have seen of a step, together at the first.
+    fn addTotals(r: *Run) void {
+        for (r.seats[1..]) |*seat| {
+            if (r.s.prefer != null) inline for (.{ "loss", "count", "reward_good", "reward_bad", "good", "bad", "right" }) |name| {
+                @field(r.judge.totals, name) += @field(seat.judge.totals, name);
+            };
+            if (r.s.form == .decision) inline for (.{ "loss", "count", "right", "sure" }) |name| {
+                @field(r.decider.totals, name) += @field(seat.decider.totals, name);
+            };
+            if (r.s.grpo != null) inline for (.{ "loss", "kl", "words" }) |name| {
+                @field(r.play, name) += @field(seat.play, name);
+                @field(seat.play, name) = 0;
+            };
+        }
+    }
+    /// Copies of the model, which take a line each.
+    fn copies(r: *const Run) usize {
+        return if (r.on_card) r.cards.layout.copies else 1;
+    }
     /// Room for the optimizer's memories; how many numbers learn.
     pub fn memories(r: *Run) Error!usize {
         const params = r.loaded.model.params;
@@ -1062,8 +1203,7 @@ pub const Run = struct {
         var numbers: usize = 0;
         for (r.states, params, 0..) |*x, *p, i| {
             const kind = r.s.kind.of(p.inner());
-            if (r.on_card and r.engine.plan.states_away) {
-                const at = r.engine.stateRoom(i);
+            if (if (r.on_card) r.cards.stateRoom(i) else null) |at| {
                 @memset(at, 0);
                 x.* = .over(kind, at, p.w.len);
             } else x.* = try .init(kind, &r.memory, p.w.len);
@@ -1106,11 +1246,11 @@ pub const Run = struct {
         const s = &r.s;
         const params = r.loaded.model.params;
         const step = r.head.step + 1;
-        if (r.still) |i| if (r.on_card) r.engine.still(i) catch |e| return r.blame(e) else @memset(params[i].g, 0);
+        if (r.still) |i| if (r.on_card) r.cards.still(i) catch |e| return r.blame(e) else @memset(params[i].g, 0);
         const one = 1 / @as(f64, @floatFromInt(@max(1, x.words)));
         const loss = x.loss * one;
         var square: f64 = 0;
-        if (r.on_card) square = r.engine.square() catch |e| return r.blame(e) else for (params) |*p| {
+        if (r.on_card) square = r.cards.square() catch |e| return r.blame(e) else for (params) |*p| {
             square += optimizer.square(r.pool, p.g);
         }
         const length = @sqrt(square) * one;
@@ -1125,9 +1265,9 @@ pub const Run = struct {
                         .table => if (s.table_rate > 0) s.table_rate else if (s.want.adapter == null) s.rate else s.rate / 10,
                     };
                     const how: optimizer.How = .{ .step = step, .rate = rate * optimizer.rate(s.schedule, step, x.total, s.warmup), .decay = if (p.decay) s.decay else 0, .beta1 = s.beta1, .beta2 = s.beta2, .scale = one * cut, .seed = s.seed };
-                    if (r.on_card) r.engine.update(i, &how) catch |e| return r.blame(e) else if (state.kind.turns()) state.updateMatrix(&r.muon, r.pool, p.w, p.g, p.rows, p.cols, &how, i) else state.update(r.pool, p.w, p.g, &how, i);
+                    if (r.on_card) r.cards.update(i, &how) catch |e| return r.blame(e) else if (state.kind.turns()) state.updateMatrix(&r.muon, r.pool, p.w, p.g, p.rows, p.cols, &how, i) else state.update(r.pool, p.w, p.g, &how, i);
                 }
-                if (r.on_card) r.engine.renew() catch |e| return r.blame(e) else r.loaded.model.renew();
+                if (r.on_card) r.cards.renew() catch |e| return r.blame(e) else r.loaded.model.renew();
             },
             .skip => r.log("warning", "Step {d} gave numbers that are none: the weights stay as they were", .{step}),
             .stop => return if (std.math.isFinite(loss) and std.math.isFinite(length)) error.CameApart else error.NoNumber,
@@ -1153,72 +1293,248 @@ pub const Run = struct {
     pub fn toCard(r: *Run, most: usize) (card_model.Error || error{Refused})![]const u8 {
         const s = &r.s;
         const m = &r.loaded.model;
+        const c = &r.cards;
         if (r.where == .processor) return "as it was told to";
         if (card_model.refusal(&m.shape)) |why| return r.stay("{s}", .{why});
-        if (r.card.context == null) r.card.open() catch |e| return r.stay("{s}", .{switch (e) {
-            error.NoDriver, error.NoCard => "there is no NVIDIA card with its driver",
-            error.TooOld => "the NVIDIA card is older than the RTX 30 series",
-            else => r.card.trouble(),
-        }});
+        if (try r.openCards()) |why| return why;
+        var rooms: [cards.most]u64 = @splat(0);
+        try r.roomsOf(&rooms);
         var plan: card_model.Plan = .{ .most = most, .ahead = if (s.prefetch == 0) 4 else @intCast(s.prefetch), .dropout = s.dropout > 0, .vectors = s.form == .pairs or s.form == .decision, .states = s.kind, .keep_start = r.reference == .start, .practise = s.practise, .follows = s.distill > 0 };
         if (s.draft != null) plan.answers = drafter.room(most);
-        var room = (r.card.free() catch 0) + r.card.memory_bytes -| card_reserve;
-        if (s.budget > 0) room = @min(room, s.budget);
         if (s.grpo) |g| {
             plan.answers = r.answering(most);
             const a = &plan.answers;
             const place = m.shape.layers * m.shape.groups * (if (m.shape.head <= 64) @as(usize, 64) else 128) * 4;
-            const share: usize = @intFromFloat(@as(f64, @floatFromInt(room)) * g.share);
+            const share: usize = @intFromFloat(@as(f64, @floatFromInt(rooms[0])) * g.share);
             a.least = @max(a.least, @min(a.most, share / place));
         }
-        try r.engine.init(&r.memory, m, plan);
-        const e = &r.engine;
+        if (c.count > 1) {
+            if (s.devices == .auto) try r.choose(plan, &rooms) else if (r.unshared(c.layout)) |why| {
+                r.closeCards();
+                r.why = why;
+                return error.Refused;
+            }
+        }
+        if (c.count == 1) {
+            if (s.shard_table) r.log("info", "The word table is not shared out: that takes copies in shares on several graphics cards", .{});
+            try r.engine.init(&r.memory, m, plan);
+        } else try c.share(&r.memory, m, plan, rooms[0..c.count], s.shard_table);
+        // What it takes when nothing waits in RAM.
+        var whole_run: [cards.most]u64 = @splat(0);
+        for (c.engines[0..c.count], rooms[0..c.count], 0..) |e, room, k| {
+            if (try r.fitted(e, room, &whole_run[k])) continue;
+            const need = e.d.used;
+            var b: [60]u8 = undefined;
+            const which = if (c.count == 1) "" else std.fmt.bufPrint(&b, " on card {d}", .{k + 1}) catch "";
+            r.closeCards();
+            r.no_room = true;
+            return r.stay("the run needs {d} MB of graphics memory{s} and {d} MB can be had; {s}a shorter context, a lower rank or QLoRA need less", .{ need >> 20, which, room >> 20, if (s.offload == .auto) "" else "more layers in RAM, " });
+        }
+        for (c.engines[0..c.count], c.cards[0..c.count], rooms[0..c.count], 0..) |e, own, room, k| {
+            if (c.count > 1) try own.use();
+            const ram = try r.widened(e, own, room, whole_run[k]);
+            const there = (if (k == 0) r.device() else own.load(e.d.used)) catch {
+                r.no_room = true;
+                const why = r.stay("{s}", .{own.trouble()});
+                r.closeCards();
+                return why;
+            };
+            try e.fill(there, ram);
+            const kept = e.work.len;
+            if (kept < e.m.shape.layers) r.log("info", "The work of {d} of {d} layers is stored, that of the others is done twice", .{ kept, e.m.shape.layers });
+        }
+        r.on_card = true;
+        r.gauge = card.Gauge.open(&r.card);
+        if (c.count == 1) return "";
+        for (c.others[0 .. c.count - 1]) |*o| o.gauge = card.Gauge.open(&o.card);
+        const deep = c.layout.pipeline and r.inOneGo() and !s.pictures;
+        if (c.layout.pipeline and !deep) r.log("info", "The lines go through the cards one after the other: with these rows a line cannot follow before the one ahead of it is done", .{});
+        try c.ready(&r.memory, if (deep) @intCast(@min(2 * c.layout.layers, (s.lines + c.layout.copies - 1) / c.layout.copies)) else 1);
+        try r.card.use();
+        r.tellCards();
+        return "";
+    }
+    fn closeCards(r: *Run) void {
+        r.cards.close();
+        r.card.close();
+    }
+    /// Opens the cards that were chosen, and says how they share the work.
+    /// Otherwise the text says why there are none.
+    fn openCards(r: *Run) error{Refused}!?[]const u8 {
+        const s = &r.s;
+        const c = &r.cards;
+        c.alone(&r.engine, &r.card);
+        var list = s.chosen;
+        var n = s.chosen_count;
+        const named = n > 0;
+        if (!named) {
+            n = @min(list.len, card.Card.number());
+            for (list[0..n], 0..) |*x, i| x.* = .{ .index = i };
+        }
+        // Without any, the one that is opened says why.
+        if (n == 0) list[0] = .{ .index = 0 };
+        n = @max(1, n);
+        // The first that can be used does it alone.
+        const alone = s.devices == .one or r.loaded.model.crew != null;
+        if (n > 1 and s.devices != .one and alone) r.log("info", "Several runs at once share one graphics card: the others are not used", .{});
+        if (!alone and s.devices == .custom and n > 1 and s.layout.count() != n) {
+            if (named or s.layout.count() > n) {
+                r.why = std.fmt.bufPrint(&r.said, "The layout {f} takes {d} graphics cards, and there are {d}. Its numbers multiplied must be the number of cards, for example {s} for 4 cards", .{ s.layout, s.layout.count(), n, cards.Layout.example }) catch unreachable;
+                return error.Refused;
+            }
+            n = s.layout.count();
+        }
+        if (n == 1 and s.devices != .auto and s.devices != .one and r.loaded.model.crew == null) r.log("info", "There is one graphics card, so nothing is shared out", .{});
+        const skips = s.devices == .auto or alone;
+        const many = n > 1 and !alone;
+        var b: [500]u8 = undefined;
+        var why: []const u8 = "";
+        var there: usize = 0;
+        for (list[0..n]) |which| {
+            if (alone and there == 1) break;
+            const own = if (there == 0) &r.card else &c.others[there - 1].card;
+            if (there == 0 and own.context != null) {
+                if (own.is(which)) {
+                    // What the run before left is of use to one card alone.
+                    if (many and own.memory != 0) own.give();
+                    if (many) r.was = 0;
+                    own.may(which);
+                    there = 1;
+                    continue;
+                }
+                own.close();
+                r.was = 0;
+            }
+            own.openAt(which) catch |e| {
+                why = switch (e) {
+                    error.NoDriver, error.NoCard => "there is no NVIDIA card with its driver",
+                    error.TooOld => "the NVIDIA card is older than the RTX 30 series",
+                    // The next card may take its place.
+                    else => std.fmt.bufPrint(&b, "{s}", .{clip(own.trouble(), b.len)}) catch unreachable,
+                };
+                if (skips) {
+                    if (named and n > 1) r.log("warning", "One of the chosen graphics cards is not used: {s}", .{why});
+                    continue;
+                }
+                if (many) {
+                    r.why = std.fmt.bufPrint(&r.said, "Card {d} of those that were chosen cannot be used: {s}", .{ there + 1, why }) catch unreachable;
+                    r.closeCards();
+                    return error.Refused;
+                }
+                const text = r.stay("{s}", .{why});
+                r.closeCards();
+                return try text;
+            };
+            there += 1;
+        }
+        if (there == 0) return try r.stay("{s}", .{why});
+        if (there > 1) c.begin(&r.engine, &r.card, switch (s.devices) {
+            .auto => .of(.copies, there),
+            .one => unreachable,
+            .custom => s.layout,
+            inline .layers, .copies, .sharded, .pipeline => |x| .of(@field(cards.Layout.Mode, @tagName(x)), there),
+        });
+        return null;
+    }
+    /// The memory that this run can have on each card.
+    fn roomsOf(r: *Run, rooms: *[cards.most]u64) card_model.Error!void {
+        const c = &r.cards;
+        for (c.cards[0..c.count], rooms[0..c.count]) |own, *room| {
+            if (c.count > 1) try own.use();
+            // One that is named twice is shared.
+            var same: u64 = 0;
+            for (c.cards[0..c.count]) |x| same += @intFromBool(x.place == own.place);
+            room.* = ((own.free() catch 0) + own.memory_bytes -| card_reserve) / same;
+            if (r.s.budget > 0) room.* = @min(room.*, r.s.budget);
+            if (own.budget > 0) room.* = @min(room.*, own.budget);
+        }
+        if (c.count > 1) try r.card.use();
+    }
+    /// Why the work of this run cannot be shared out so, or null.
+    fn unshared(r: *const Run, layout: cards.Layout) ?[]const u8 {
+        const s = &r.s;
+        const m = &r.loaded.model;
+        if (layout.layers > m.shape.layers) return "The model has fewer layers than there are graphics cards for them";
+        if (s.pictures and layout.copies > 1) return "The part of the model that sees works on one line at a time, on the processor. With pictures the cards can share the layers, but not have copies";
+        if (s.lines < layout.copies) return "Each copy of the model needs a line of its own: rows at once times batches must be at least the number of copies";
+        if (!s.shard_table) return null;
+        if (!layout.sharded or layout.copies < 2) return "The rows of the word table can only be shared out between copies in shares. Choose copies in shares, or leave the table whole";
+        if (layout.layers > 1) return "The rows of the word table can only be shared out when each copy has all its layers on one card. Leave out layers in the layout, or leave the table whole";
+        if (m.table != .param or s.want.adapter != null) return "The rows of the word table can only be shared out when the whole model learns. Choose the method Full, or leave the table whole";
+        return null;
+    }
+    /// Copies are the fastest, where each card holds the whole run. Otherwise
+    /// one card, when it does, and the layers shared out when it does not.
+    fn choose(r: *Run, plan: card_model.Plan, rooms: *[cards.most]u64) card_model.Error!void {
+        const c = &r.cards;
+        try r.engine.init(&r.memory, &r.loaded.model, plan);
+        const need = r.engine.d.used;
+        r.s.shard_table = false;
+        if (r.unshared(c.layout) == null) {
+            for (rooms[0..c.count]) |room| {
+                if (need > room) break;
+            } else return;
+        }
+        const layers = cards.Layout.of(.layers, c.count);
+        if (need > rooms[0] and r.unshared(layers) == null) {
+            c.layout = layers;
+            return;
+        }
+        r.log("info", "One of {d} graphics cards does the work: it holds the whole run, and not each of the others does, or a step has too few lines for them", .{c.count});
+        c.close();
+        try r.card.use();
+        try r.roomsOf(rooms);
+    }
+    /// After `init`: what must wait in RAM does. False when the card is too
+    /// small even so. `all`: the bytes without layers in RAM.
+    fn fitted(r: *Run, e: *card_model.Engine, room: u64, all: *u64) card_model.Error!bool {
+        const s = &r.s;
         if (s.states_away == .yes or (s.states_away == .short and e.d.used > room)) {
             try e.putStatesAway();
             r.log("info", "The optimizer's memories wait in RAM ({d} MB)", .{e.state_bytes >> 20});
         }
-        const whole_run = e.d.used;
+        all.* = e.d.used;
         if (s.recompute == .ram and e.d.used > room) try e.putInputsAway();
-        if (s.offload == .count) try e.putAway(@intCast(@min(s.offload_layers, m.shape.layers)));
-        if (e.d.used > room and (s.offload != .auto or !try e.fit(room))) {
-            const need = e.d.used;
-            r.card.close();
-            r.no_room = true;
-            return r.stay("the run needs {d} MB of graphics memory and {d} MB can be had; {s}a shorter context, a lower rank or QLoRA need less", .{ need >> 20, room >> 20, if (s.offload == .auto) "" else "more layers in RAM, " });
-        }
+        // The first of all layers.
+        if (s.offload == .count) try e.putAway(@intCast(@min(s.offload_layers -| e.plan.before, e.m.shape.layers)));
+        return e.d.used <= room or (s.offload == .auto and try e.fit(room));
+    }
+    /// Uses what is still free, and takes the RAM for what waits there.
+    fn widened(r: *Run, e: *card_model.Engine, own: *card.Card, room: u64, whole_run: u64) card_model.Error![]u8 {
+        const s = &r.s;
+        const layers = e.m.shape.layers;
         // Recomputing makes the run fit; what is free is still used, as it is
         // faster and gives the same numbers.
         const spare = if (s.recompute == .off) room else room -| card_spare;
         try e.keepMore(spare);
-        if (s.recompute == .ram and e.work.len < m.shape.layers and !e.plan.inputs_away) {
+        if (s.recompute == .ram and e.work.len < layers and !e.plan.inputs_away) {
             try e.putInputsAway();
             try e.keepMore(spare);
         }
         if (s.prefetch == 0) e.ahead = 1;
         const bytes = e.ramBytes();
-        var ram: []u8 = &.{};
-        if (bytes > 0) {
-            // Memory that copies fast cannot be moved out, so not all is taken.
-            if (r.memory.used + bytes > r.memory.limit) return error.NotEnoughMemory;
-            if (r.card.pin(bytes)) |x| {
-                ram = x;
-                r.memory.limit -= bytes;
-            } else ram = try r.memory.take(u8, bytes);
-            if (e.plan.away > 0) r.log("info", "{d} of {d} layers wait in RAM ({d} MB): all of them would need {d} MB of graphics memory, and {d} MB can be had", .{ e.plan.away, m.shape.layers, (e.plan.away * e.layer_bytes) >> 20, whole_run >> 20, room >> 20 });
-            if (e.plan.inputs_away) r.log("info", "The inputs of the layers wait in RAM for the way back", .{});
-        }
-        const there = r.device() catch {
-            r.no_room = true;
-            const why = r.stay("{s}", .{r.card.trouble()});
-            r.card.close();
-            return why;
-        };
-        try e.fill(there, ram);
-        r.on_card = true;
-        const kept = r.engine.work.len;
-        if (kept < m.shape.layers) r.log("info", "The work of {d} of {d} layers is stored, that of the others is done twice", .{ kept, m.shape.layers });
-        r.gauge = card.Gauge.open(&r.card);
-        return "";
+        if (bytes == 0) return &.{};
+        // Memory that copies fast cannot be moved out, so not all is taken.
+        if (r.memory.used + bytes > r.memory.limit) return error.NotEnoughMemory;
+        var ram: []u8 = undefined;
+        if (own.pin(bytes)) |x| {
+            ram = x;
+            r.memory.limit -= bytes;
+        } else ram = try r.memory.take(u8, bytes);
+        if (e.plan.away > 0) r.log("info", "{d} of {d} layers wait in RAM ({d} MB): all of them would need {d} MB of graphics memory, and {d} MB can be had", .{ e.plan.away, layers, (e.plan.away * e.layer_bytes) >> 20, whole_run >> 20, room >> 20 });
+        if (e.plan.inputs_away) r.log("info", "The inputs of the layers wait in RAM for the way back", .{});
+        return ram;
+    }
+    /// Which card has what.
+    fn tellCards(r: *Run) void {
+        const c = &r.cards;
+        var b: [4000]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&b);
+        for (c.engines[0..c.count], c.cards[0..c.count], 0..) |e, own, k| w.print("{s}{{\"index\":{d},\"card\":{d},\"name\":\"{f}\",\"bytes\":{d},\"copy\":{d},\"first\":{d},\"layers\":{d}}}", .{ if (k == 0) "" else ",", k, own.place, Escaped{ .text = own.name }, e.d.used, k / c.layout.layers, e.plan.before, e.m.shape.layers }) catch return;
+        const l = &c.layout;
+        const mode: []const u8 = if (l.copies > 1 and l.layers > 1) "custom" else if (l.sharded) "sharded" else if (l.copies > 1) "copies" else if (l.pipeline) "pipeline" else "layers";
+        r.say("{{\"type\":\"cards\",\"mode\":\"{s}\",\"layout\":\"{f}\",\"table_rows\":{},\"list\":[{s}]}}", .{ mode, l.*, c.cut, w.buffered() });
+        r.log("info", "{d} graphics cards share the work: {f}{s}", .{ c.count, l.*, if (c.cut) ", with the rows of the word table shared out" else "" });
     }
     /// What the engine has to remember of answers.
     fn answering(r: *const Run, most: usize) @FieldType(card_model.Plan, "answers") {
@@ -1235,7 +1551,7 @@ pub const Run = struct {
             const n: usize = @min(most_pairs_held, r.held.list.len);
             for (r.asked[0..n], 0..) |*o, i| o.* = @intCast(i);
             const all = r.gatherTexts(&r.held, n);
-            try r.pass(all, room, null, false);
+            try r.pass(all, null, false);
             r.match.totals = .{};
             r.match.weigh(n, all, false);
             r.tellFound(r.head.step, ", rows held out");
@@ -1248,11 +1564,11 @@ pub const Run = struct {
         }
         r.good_of = r.held.good;
         const way = r.s.prefer orelse {
-            const mean = try r.heldLoss(held, room);
+            const mean = try r.heldLoss(held);
             if (r.s.practise != null) {
                 r.setPlainly(true);
                 defer r.setPlainly(false);
-                r.measured("Loss without rounding", r.head.step, try r.heldLoss(held, room));
+                r.measured("Loss without rounding", r.head.step, try r.heldLoss(held));
             }
             return mean;
         };
@@ -1263,21 +1579,37 @@ pub const Run = struct {
             held.given = 0;
         }
         while (held.next(room)) |line| {
-            try r.lookBack(&line, room);
-            const n = try r.wordLosses(&line, .own, j.losses);
+            try r.lookBack(0, &line, room);
+            const n = try r.wordLosses(0, &line, .own, j.losses);
             prefer.Judge.weigh(j, &line, j.losses[0..n], j.losses[0..n]);
         }
         return j.totals.loss / @as(f64, @floatFromInt(@max(1, j.totals.count)));
     }
 
-    fn heldLoss(r: *Run, held: *rows.Stream, room: *const rows.Room) (card_model.Error || Error)!f64 {
+    fn heldLoss(r: *Run, held: *rows.Stream) (card_model.Error || Error)!f64 {
+        const Job = struct {
+            r: *Run,
+            pub fn run(j: *const @This(), i: usize) card_model.Error!void {
+                const o = j.r;
+                o.losses[i] = try if (o.on_card) o.cards.row(i).loss(&o.lines[i]) else o.loaded.model.loss(&o.lines[i]);
+            }
+        };
+        const job: Job = .{ .r = r };
         held.given = 0;
         var loss: f64 = 0;
         var learned: u64 = 0;
-        while (held.next(room)) |line| {
-            try r.see(&line, room);
-            loss += try if (r.on_card) r.engine.loss(&line) else r.loaded.model.loss(&line);
-            for (line.targets) |t| learned += @intFromBool(t >= 0);
+        while (true) {
+            var n: usize = 0;
+            while (n < r.copies()) : (n += 1) {
+                r.lines[n] = held.next(&r.seats[n].room) orelse break;
+                try r.see(&r.lines[n], &r.seats[n].room);
+            }
+            if (n == 0) break;
+            if (r.on_card) try r.cards.sideBySide(n, &job) else try job.run(0);
+            for (r.lines[0..n], r.losses[0..n]) |*line, x| {
+                loss += x;
+                for (line.targets) |t| learned += @intFromBool(t >= 0);
+            }
         }
         return loss / @as(f64, @floatFromInt(@max(1, learned)));
     }
@@ -1285,17 +1617,28 @@ pub const Run = struct {
     // ── Practising a small format ───────────────────────────────────────
 
     fn setPlainly(r: *Run, plainly: bool) void {
-        if (r.on_card) r.engine.plainly = plainly else r.loaded.model.plainly = plainly;
+        if (!r.on_card) {
+            r.loaded.model.plainly = plainly;
+            return;
+        }
+        for (0..r.cards.layout.copies) |i| r.cards.row(i).setPlainly(plainly);
     }
     /// Learns a line, and to say what the model says without rounding.
-    fn keepClose(r: *Run, line: *const model.Line, how: *model.Learn) card_model.Error!f64 {
-        {
+    fn keepClose(r: *Run, i: usize) card_model.Error!f64 {
+        const out = r.seats[i].unrounded;
+        const line = &r.lines[i];
+        if (r.on_card) {
+            const own = r.cards.row(i);
+            own.setPlainly(true);
+            defer own.setPlainly(false);
+            try own.vectors(line, null, out);
+        } else {
             r.setPlainly(true);
             defer r.setPlainly(false);
-            try if (r.on_card) r.engine.vectors(line, null, r.unrounded) else r.loaded.model.vectors(line, null, r.unrounded);
+            try r.loaded.model.vectors(line, null, out);
         }
-        how.follow = .{ .share = r.s.distill, .vectors = r.unrounded };
-        return if (r.on_card) r.engine.train(line, how) else r.loaded.model.train(line, how);
+        r.hows[i].follow = .{ .share = r.s.distill, .vectors = out };
+        return r.trainLine(i);
     }
 
     // ── Questions and their texts ───────────────────────────────────────
@@ -1318,33 +1661,53 @@ pub const Run = struct {
     }
     /// The vectors of the first `all` texts, with the dropout of `step` when
     /// there is one; or, with `back`, what the pulls on them teach.
-    fn pass(r: *Run, all: usize, room: *const rows.Room, step: ?u64, back: bool) card_model.Error!void {
+    fn pass(r: *Run, all: usize, step: ?u64, back: bool) card_model.Error!void {
+        const Job = struct {
+            r: *Run,
+            learns: bool,
+            back: bool,
+            pub fn run(j: *const @This(), i: usize) card_model.Error!void {
+                const o = j.r;
+                const w = o.match.width;
+                const m = &o.loaded.model;
+                const line = &o.lines[i];
+                const how = &o.hows[i];
+                const learn = if (j.learns) how else null;
+                const from = o.spans[i][0] * w;
+                const end = o.spans[i][1] * w;
+                if (j.back) {
+                    const pulls = o.match.pulls[from..end];
+                    return if (o.on_card) o.cards.row(i).trainVectors(line, how, pulls) else m.trainVectors(line, how, pulls);
+                }
+                const out = o.match.vectors[from..end];
+                return if (o.on_card) o.cards.row(i).vectors(line, learn, out) else m.vectors(line, learn, out);
+            }
+        };
         const s = &r.s;
-        const w = r.match.width;
-        const m = &r.loaded.model;
-        var lines: pairs.Lines = .{ .texts = r.texts[0..all], .joined = if (s.packing) r.most else 0 };
+        const job: Job = .{ .r = r, .learns = step != null, .back = back };
+        var texts: pairs.Lines = .{ .texts = r.texts[0..all], .joined = if (s.packing) r.most else 0 };
         while (true) {
-            const first = lines.at;
-            const line = lines.next(room) orelse return;
-            const how: model.Learn = .{ .scale = 1, .dropout = s.dropout, .noise = s.noise, .key = random.keyOf(s.seed, &.{ 0x11e, step orelse 0, first }) };
-            const learn = if (step == null) null else &how;
-            const out = r.match.vectors[first * w .. lines.at * w];
-            const pulls = r.match.pulls[first * w .. lines.at * w];
-            if (back) {
-                try if (r.on_card) r.engine.trainVectors(&line, &how, pulls) else m.trainVectors(&line, &how, pulls);
-            } else try if (r.on_card) r.engine.vectors(&line, learn, out) else m.vectors(&line, learn, out);
+            var n: usize = 0;
+            while (n < r.copies()) : (n += 1) {
+                const begins = texts.at;
+                r.lines[n] = texts.next(&r.seats[n].room) orelse break;
+                r.spans[n] = .{ begins, texts.at };
+                r.hows[n] = .{ .scale = 1, .dropout = s.dropout, .noise = s.noise, .key = random.keyOf(s.seed, &.{ 0x11e, step orelse 0, begins }) };
+            }
+            if (n == 0) return;
+            try if (!r.on_card) job.run(0) else if (back) r.cards.learn(r.lines[0..n], &job) else r.cards.sideBySide(n, &job);
         }
     }
     /// All rows of a step are compared with each other, however few of them
     /// the card takes at a time. The number of tokens.
-    fn liken(r: *Run, stream: *rows.Stream, room: *const rows.Room, step: u64) card_model.Error!u64 {
+    fn liken(r: *Run, stream: *rows.Stream, step: u64) card_model.Error!u64 {
         var n: usize = 0;
         while (n < r.s.lines) : (n += 1) r.asked[n] = stream.nextRow() orelse break;
         const all = r.gatherTexts(&r.learn, n);
-        try r.pass(all, room, step, false);
+        try r.pass(all, step, false);
         r.match.totals = .{};
         r.match.weigh(n, all, true);
-        try r.pass(all, room, step, true);
+        try r.pass(all, step, true);
         var tokens: u64 = 0;
         for (r.texts[0..all]) |text| tokens += text.len;
         return tokens;
@@ -1359,15 +1722,16 @@ pub const Run = struct {
 
     // ── Questions with options ──────────────────────────────────────────
 
-    fn decide(r: *Run, line: *const model.Line, room: *const rows.Room, how: *const model.Learn) card_model.Error!f64 {
-        const d = &r.decider;
-        d.which = room.rows[0..line.segments.len];
+    fn decide(r: *Run, i: usize) card_model.Error!f64 {
+        const d = r.seats[i].decider;
+        const line = &r.lines[i];
+        d.which = r.seats[i].room.rows[0..line.segments.len];
         d.choices = r.learn.choices;
         const kept = d.kept;
         d.kept = null;
         defer d.kept = kept;
         const by = d.reader();
-        try if (r.on_card) r.engine.trainRead(line, how, &by) else r.loaded.model.trainRead(line, how, &by);
+        try if (r.on_card) r.cards.row(i).trainRead(line, &r.hows[i], &by) else r.loaded.model.trainRead(line, &r.hows[i], &by);
         // Its totals hold the loss.
         return 0;
     }
@@ -1379,7 +1743,7 @@ pub const Run = struct {
         held.given = 0;
         while (held.next(room)) |line| {
             d.which = room.rows[0..line.segments.len];
-            try if (r.on_card) r.engine.vectors(&line, null, d.vectors) else r.loaded.model.vectors(&line, null, d.vectors);
+            try if (r.on_card) r.cards.row(0).vectors(&line, null, d.vectors) else r.loaded.model.vectors(&line, null, d.vectors);
             d.weigh(line.segments.len, false);
         }
         return d.totals.loss / @as(f64, @floatFromInt(@max(1, d.totals.count)));
@@ -1419,8 +1783,8 @@ pub const Run = struct {
     fn lastLook(r: *Run, held: *rows.Stream, found: *[3]?f64) card_model.Error!void {
         // The best weights may be others than the last.
         if (r.best.len > 0) if (r.on_card) {
-            try r.engine.push(r.states);
-            try r.engine.renew();
+            try r.cards.push(r.states);
+            try r.cards.renew();
         } else r.loaded.model.renew();
         const mean = try r.heldDecided(held, r.room);
         const t = &r.decider.totals;
@@ -1445,16 +1809,17 @@ pub const Run = struct {
 
     // ── Preferences ─────────────────────────────────────────────────────
 
-    /// The losses of the line's words; how many there are.
-    fn wordLosses(r: *Run, line: *const model.Line, with: model.With, out: []f64) card_model.Error!usize {
+    /// The losses of the line's words, from copy `i`; how many there are.
+    fn wordLosses(r: *Run, i: usize, line: *const model.Line, with: model.With, out: []f64) card_model.Error!usize {
         var n: usize = 0;
         for (line.targets) |t| n += @intFromBool(t >= 0);
         const to = out[0..n];
         if (r.on_card) {
-            r.engine.with = with;
-            defer r.engine.with = .own;
-            _ = try r.engine.loss(line);
-            for (to, r.engine.words[0..n]) |*o, x| o.* = x;
+            const own = r.cards.row(i);
+            own.setWith(with);
+            defer own.setWith(.own);
+            _ = try own.loss(line);
+            for (to, own.losses()[0..n]) |*o, x| o.* = x;
         } else {
             const m = &r.loaded.model;
             m.with = with;
@@ -1465,21 +1830,22 @@ pub const Run = struct {
         return n;
     }
     /// What the model said at the start.
-    fn lookBack(r: *Run, line: *const model.Line, room: *const rows.Room) card_model.Error!void {
-        const j = &r.judge;
+    fn lookBack(r: *Run, i: usize, line: *const model.Line, room: *const rows.Room) card_model.Error!void {
+        const j = r.seats[i].judge;
         if (j.way.method == .kto) for (j.good[0..line.segments.len], room.rows[0..line.segments.len]) |*g, row| {
             g.* = r.good_of[row];
         };
         if (!j.way.looksBack()) return;
-        const n = try r.wordLosses(line, r.reference, j.losses);
+        const n = try r.wordLosses(i, line, r.reference, j.losses);
         prefer.Judge.sums(line, j.losses[0..n], j.before, null);
     }
-    fn compare(r: *Run, line: *const model.Line, room: *const rows.Room, how: *model.Learn) card_model.Error!f64 {
-        r.good_of = r.learn.good;
-        try r.lookBack(line, room);
-        how.judge = r.judge.learns();
+    fn compare(r: *Run, i: usize) card_model.Error!f64 {
+        const seat = &r.seats[i];
+        const how = &r.hows[i];
+        try r.lookBack(i, &r.lines[i], &seat.room);
+        how.judge = seat.judge.learns();
         how.smoothing = 0;
-        return if (r.on_card) r.engine.train(line, how) else r.loaded.model.train(line, how);
+        return r.trainLine(i);
     }
     /// How much likelier than at the start the model finds answers that
     /// belong to other prompts, over so many lines.
@@ -1494,7 +1860,7 @@ pub const Run = struct {
             while (stream.others(room.rows[0..line.segments.len], &at, &r.other_room, r.most)) |other| {
                 const k = other.segments.len;
                 for ([_]model.With{ r.reference, .own }, [_]f64{ 1, -1 }) |with, sign| {
-                    const n = try r.wordLosses(&other, with, j.losses);
+                    const n = try r.wordLosses(0, &other, with, j.losses);
                     prefer.Judge.sums(&other, j.losses[0..n], j.now, null);
                     for (j.now[0..k]) |x| total += sign * x;
                 }
@@ -1531,7 +1897,7 @@ pub const Run = struct {
         const g = &r.s.grpo.?;
         for (r.prompts[0..n], r.asked[0..n]) |*p, row| p.* = from.list[row];
         const ask: @import("answers.sig").Ask = .{ .prompts = r.prompts[0..n], .each = each, .sharp = 1 / g.temperature, .key = key, .words = @min(r.words.sizes.len, r.loaded.model.shape.vocab), .ends = r.ends[0..r.ends_n] };
-        if (r.on_card) try r.answers.write(&r.engine, &ask) else try r.answers.write(&r.loaded.model, &ask);
+        if (r.on_card) try r.answers.write(&r.cards.row(0), &ask) else try r.answers.write(&r.loaded.model, &ask);
         const worth = r.worth[0 .. n * each];
         @memset(worth, 0);
         r.by_rule = @splat(0);
@@ -1623,13 +1989,15 @@ pub const Run = struct {
         // An answer now and then, for people.
         if (all > 0 and (std.math.isPowerOfTwo(step) or step % 50 == 0)) r.log("info", "To \"{s}\" it said \"{s}\", worth {d:.2}", .{ clip(r.learn.asked[r.asked[0]], 200), clip(r.saidIn(&r.learn, 0), 500), r.worth[0] });
     }
-    fn follow(r: *Run, line: *const model.Line, room: *const rows.Room, how: *model.Learn) card_model.Error!f64 {
-        const j = &r.play;
-        _ = try r.wordLosses(line, r.reference, j.before);
-        j.rows = room.rows[0..line.segments.len];
-        how.judge = j.learns();
-        how.smoothing = 0;
-        return if (r.on_card) r.engine.train(line, how) else r.loaded.model.train(line, how);
+    fn follow(r: *Run, i: usize) card_model.Error!f64 {
+        const seat = &r.seats[i];
+        const j = seat.play;
+        const line = &r.lines[i];
+        _ = try r.wordLosses(i, line, r.reference, j.before);
+        j.rows = seat.room.rows[0..line.segments.len];
+        r.hows[i].judge = j.learns();
+        r.hows[i].smoothing = 0;
+        return r.trainLine(i);
     }
     /// The rows held out are answered once each; the better, the lower.
     fn exam(r: *Run, step: u64) card_model.Error!f64 {

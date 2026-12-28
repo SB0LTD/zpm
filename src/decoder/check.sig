@@ -16,7 +16,8 @@
 //!                                   round go to FILE as f32, if it is not -
 //!
 //! `--exact`, `--threads N`, `--context N`, `--card MB` (0: none), `--layers N`
-//! (on the card), `--cards 0,0` and `--card-shares 70,30` as the engine has them, `--step N` (tokens read at once),
+//! (on the card), `--cards 0,0` and `--card-shares 70,30` as the engine has them,
+//! `--each-layer` and `--meet-in-memory` too, `--step N` (tokens read at once),
 //! `--block N`, `--block-rounds N` and `--block-sure X` (of a diffusion model),
 //! `--slots N`, `--cache-type T`, `--load WAY`, `--round T` and `--lora PATH STRENGTH` go in
 //! front of the rest.
@@ -124,6 +125,10 @@ pub fn main(init: std.process.Init) !u8 {
             options.card = try std.fmt.parseInt(u64, args.next().?, 10) << 20;
         } else if (std.mem.eql(u8, a, "--cards")) {
             try options.cards.readNames(args.next().?);
+        } else if (std.mem.eql(u8, a, "--each-layer")) {
+            options.cards.each_layer = true;
+        } else if (std.mem.eql(u8, a, "--meet-in-memory")) {
+            options.cards.in_memory = true;
         } else if (std.mem.eql(u8, a, "--card-shares")) {
             try options.cards.readShares(args.next().?);
         } else if (std.mem.eql(u8, a, "--slots")) {
@@ -152,6 +157,10 @@ pub fn main(init: std.process.Init) !u8 {
     defer e.close(io);
     std.debug.print("{d} of {d} layers on the card {s} {s}\n", .{ e.card.layers(), e.model.layers.len, e.card.name(), e.card.why });
     if (e.card.count > 1) for (e.card.parts[0..e.card.count]) |*p| std.debug.print("from layer {d} on: {d} layers, {d} MB on {s}\n", .{ p.first, p.layers.len, p.used >> 20, p.card.label() });
+    if (e.card.each_layer) {
+        std.debug.print("each has a piece of every layer; they meet {s}\n", .{if (e.card.direct) "on the first card" else "in system memory"});
+        for (e.card.parts[0..e.card.count]) |*p| std.debug.print("piece: {d} heads from {d}, {d} numbers from {d}, {d} words from {d}\n", .{ p.cut.heads, p.cut.first_head, p.cut.inner, p.cut.first_inner, p.cut.words, p.cut.first_word });
+    } else if (options.cards.each_layer) std.debug.print("not split: {s}\n", .{e.card.undivided});
     var out_buf: [64 << 10]u8 = undefined;
     var out_file = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const out = &out_file.interface;

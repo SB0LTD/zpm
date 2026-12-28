@@ -127,6 +127,25 @@ pub const Card = struct {
     fn wait(c: *Card) Error!void {
         try c.check("cuCtxSynchronize", c.driver.cuCtxSynchronize());
     }
+    /// Whether what stands on `other` can be copied here without a way
+    /// through system memory.
+    fn reaches(c: *Card, other: *const Card) bool {
+        if (c.device == other.device) return true;
+        var can: c_int = 0;
+        if (c.driver.cuDeviceCanAccessPeer(&can, c.device, other.device) != 0 or can == 0) return false;
+        const already = 704;
+        const code = if (c.driver.cuCtxSetCurrent(c.context) != 0) 1 else c.driver.cuCtxEnablePeerAccess(other.context, 0);
+        return code == 0 or code == already;
+    }
+    /// From another card's memory, when both have nothing left to do; it is
+    /// there when this returns.
+    fn take(c: *Card, to: u64, other: *const Card, from: u64, bytes: u64) Error!void {
+        try c.here();
+        if (c.device == other.device) {
+            try c.check("cuMemcpyDtoD", c.driver.cuMemcpyDtoD_v2(to, from, bytes));
+        } else try c.check("cuMemcpyPeer", c.driver.cuMemcpyPeer(to, c.context, from, other.context, bytes));
+        try c.wait();
+    }
     fn each(c: *Card, kernel: kernels.Kernel, items: usize, args: Args) Error!void {
         try c.start(@tagName(kernel), @backingInt(kernel), (items + kernels.block - 1) / kernels.block, kernels.block, items, args);
     }
@@ -166,6 +185,121 @@ const Held = struct {
 
     fn line(h: *const Held) usize {
         return kernels.lineBytes(h.kind, h.in);
+    }
+};
+/// The piece that a card has of every layer: heads with the keys and values
+/// they look at, and a run of the numbers between the matrices of the forward
+/// part; and its run of the scores. Matrices that make these are cut into
+/// rows, those that take them into columns, so that what the cards give has
+/// to be added. All of it when the card has whole layers.
+pub const Cut = struct {
+    index: usize = 0,
+    count: usize = 1,
+    first_group: usize = 0,
+    groups: usize,
+    first_head: usize = 0,
+    heads: usize,
+    first_inner: usize = 0,
+    inner: usize,
+    first_word: usize = 0,
+    words: usize,
+
+    pub fn whole(m: *const model.Model) Cut {
+        return .{ .groups = m.groups, .heads = m.heads, .inner = m.inner, .words = m.vocabulary };
+    }
+    /// Piece `index` of as many as there are shares, near them. Null when
+    /// one of them would get nothing.
+    pub fn of(m: *const model.Model, index: usize, shares: []const f32) ?Cut {
+        // Packed weights can only be cut between their blocks.
+        var o: usize = 1;
+        var down: usize = 1;
+        for (m.layers) |*l| {
+            o = @max(o, l.o.type.blockLen());
+            for (l.o.added) |*a| o = @max(o, a.down.type.blockLen());
+            down = @max(down, l.down.type.blockLen());
+            for (l.down.added) |*a| down = @max(down, a.down.type.blockLen());
+        }
+        const each = m.heads / m.groups;
+        // Groups that make whole blocks together.
+        var step: usize = 1;
+        while (step < m.groups and step * each * m.head % o != 0) step += 1;
+        const groups = run(m.groups, step, index, shares) orelse return null;
+        const inner = run(m.inner, @max(64, down), index, shares) orelse return null;
+        const words = run(m.vocabulary, 16, index, shares) orelse return null;
+        return .{
+            .index = index,
+            .count = shares.len,
+            .first_group = groups[0],
+            .groups = groups[1],
+            .first_head = groups[0] * each,
+            .heads = groups[1] * each,
+            .first_inner = inner[0],
+            .inner = inner[1],
+            .first_word = words[0],
+            .words = words[1],
+        };
+    }
+    /// Where piece `index` of `all` begins and how long it is. Pieces are
+    /// whole steps, but the last, which has what is left. Each has a step.
+    pub fn run(all: usize, step: usize, index: usize, shares: []const f32) ?[2]usize {
+        const steps = all / step;
+        if (steps < shares.len) return null;
+        var sum: f64 = 0;
+        for (shares) |x| sum += x;
+        var before: f64 = 0;
+        var from: usize = 0;
+        for (shares, 0..) |x, i| {
+            before += x;
+            const goal: usize = if (sum > 0) @intFromFloat(@round(@as(f64, @floatFromInt(steps)) * before / sum)) else 0;
+            const end = std.math.clamp(goal, from + 1, steps - (shares.len - 1 - i));
+            const last = i + 1 == shares.len;
+            if (i == index) return .{ from * step, (if (last) all else end * step) - from * step };
+            from = end;
+        }
+        unreachable;
+    }
+};
+/// A piece of a matrix: a run of its rows, and of each a run of numbers that
+/// begins where a block does.
+const Slice = struct {
+    w: *const model.Matrix,
+    first: usize = 0,
+    out: usize,
+    from: usize = 0,
+    in: usize,
+
+    fn all(w: *const model.Matrix) Slice {
+        return .{ .w = w, .out = w.out, .in = w.in };
+    }
+    fn rows(w: *const model.Matrix, first: usize, count: usize) Slice {
+        return .{ .w = w, .first = first, .out = count, .in = w.in };
+    }
+    fn columns(w: *const model.Matrix, from: usize, count: usize) Slice {
+        return .{ .w = w, .out = w.out, .from = from, .in = count };
+    }
+    /// The same piece of what an adapter adds. When the columns are cut, each
+    /// card opens its own part of the narrow product, and the sum is right
+    /// all the same.
+    fn downOf(s: *const Slice, a: *const model.Added) Slice {
+        return .{ .w = &a.down, .out = a.down.out, .from = s.from, .in = s.in };
+    }
+    fn upOf(s: *const Slice, a: *const model.Added) Slice {
+        return .{ .w = &a.up, .first = s.first, .out = s.out, .in = a.up.in };
+    }
+    /// Bytes of the file.
+    fn rowBytes(s: *const Slice) usize {
+        return if (s.in == s.w.in) s.w.rowBytes() else s.w.rowBytes() * s.in / s.w.in;
+    }
+    fn row(s: *const Slice, i: usize) []const u8 {
+        const whole = s.w.row(s.first + i);
+        return whole[whole.len * s.from / @max(1, s.w.in) ..][0..s.rowBytes()];
+    }
+    fn fileBytes(s: *const Slice) u64 {
+        return if (s.w.out == 0) 0 else @as(u64, s.out) * s.rowBytes();
+    }
+    /// Bytes on the card.
+    fn bytes(s: *const Slice) u64 {
+        return if (s.w.out == 0) 0 else Part.aligned(@as(u64, s.out) * kernels.lineBytes(kindOf(s.w.type), s.in));
     }
 };
 /// What an adapter adds; see `model.Added`.
@@ -218,6 +352,8 @@ pub const Part = struct {
     last: bool = true,
     /// As `Wish` has it.
     share: f32 = 0,
+    /// What it has of each of its layers.
+    cut: Cut = undefined,
     norm: u64 = 0,
     out: Held = .{},
     plan: decoder.Plan = .{ .context = 0 },
@@ -268,15 +404,38 @@ pub const Part = struct {
     order: u64 = 0,
     answers: u64 = 0,
     lists: []u32 = &.{},
+    /// What another card gave for the same rows, when the cards add up what
+    /// they gave among themselves.
+    theirs: u64 = 0,
 
     const staging_bytes = 16 << 20;
     pub const staging = staging_bytes;
 
-    fn bytesOf(w: *const model.Matrix) u64 {
-        return aligned(@as(u64, w.out) * kernels.lineBytes(kindOf(w.type), w.in));
-    }
     fn aligned(bytes: u64) u64 {
         return std.mem.alignForward(u64, bytes, 256);
+    }
+    /// The piece of a layer's matrix that this card has.
+    fn slice(p: *const Part, m: *const model.Model, comptime name: []const u8, w: *const model.Matrix) Slice {
+        const c = &p.cut;
+        const eq = std.mem.eql;
+        if (w.out == 0 or c.count == 1) return .all(w);
+        // Where all heads are normed together each card needs them all.
+        const together = m.family.norms_after;
+        if (comptime eq(u8, name, "q")) return if (together) .all(w) else .rows(w, c.first_head * m.head, c.heads * m.head);
+        if (comptime eq(u8, name, "k")) return if (together) .all(w) else .rows(w, c.first_group * m.head, c.groups * m.head);
+        if (comptime eq(u8, name, "v")) return .rows(w, c.first_group * m.head, c.groups * m.head);
+        if (comptime eq(u8, name, "o")) return .columns(w, c.first_head * m.head, c.heads * m.head);
+        if (comptime eq(u8, name, "gate") or eq(u8, name, "up")) return .rows(w, c.first_inner, c.inner);
+        if (comptime eq(u8, name, "down")) return .columns(w, c.first_inner, c.inner);
+        return .all(w);
+    }
+    fn outSlice(p: *const Part, m: *const model.Model) Slice {
+        return .rows(&m.out, p.cut.first_word, p.cut.words);
+    }
+    /// Numbers of a row of q and of k as this card makes them.
+    fn asked(p: *const Part, m: *const model.Model) [2]usize {
+        const all = p.cut.count > 1 and m.family.norms_after;
+        return .{ m.head * if (all) m.heads else p.cut.heads, m.head * if (all) m.groups else p.cut.groups };
     }
     pub fn layerBytes(p: *const Part, m: *const model.Model, index: usize) u64 {
         const l: *const model.Layer = &m.layers[index];
@@ -286,8 +445,9 @@ pub const Part = struct {
             const x = &@field(l, name);
             if (@TypeOf(x) == *const model.Matrix) {
                 if (!(model.ofExperts(name) and without)) {
-                    all += bytesOf(x);
-                    for (x.added) |*a| all += bytesOf(&a.down) + bytesOf(&a.up);
+                    const piece = p.slice(m, name, x);
+                    all += piece.bytes();
+                    for (x.added) |*a| all += piece.downOf(a).bytes() + piece.upOf(a).bytes();
                 }
             } else all += aligned(4 * x.len);
         }
@@ -303,7 +463,7 @@ pub const Part = struct {
         p.plan = plan;
         p.lines = decoder.Decoder.linesOf(plan);
         p.batch = @max(@min(plan.batch, batch), p.lines);
-        p.shape = .of(plan.kind, m.head, m.groups, plan.context);
+        p.cutTo(m, .whole(m));
         for (m.layers) |*l| inline for (@typeInfo(Layer).@"struct".field_names) |name| {
             if (@FieldType(Layer, name) == Held) for (@field(l, name).added) |*a| {
                 p.rank = @max(p.rank, kernels.lineOf(a.down.out));
@@ -311,10 +471,15 @@ pub const Part = struct {
             };
         };
     }
+    /// Before it takes memory.
+    pub fn cutTo(p: *Part, m: *const model.Model, cut: Cut) void {
+        p.cut = cut;
+        p.shape = .of(p.plan.kind, m.head, cut.groups, p.plan.context);
+    }
     /// Bytes it takes beside its layers.
     pub fn fixed(p: *Part, m: *const model.Model) u64 {
         p.used = 0;
-        return p.buffers(m) + if (p.last) bytesOf(&m.out) + aligned(4 * m.width) else 0;
+        return p.buffers(m) + if (p.last) p.outSlice(m).bytes() + aligned(4 * m.width) else 0;
     }
     /// Takes the memory for the layers from `first` to `end`: `used` bytes.
     pub fn reserve(p: *Part, m: *const model.Model, end: usize) Error!void {
@@ -344,26 +509,28 @@ pub const Part = struct {
     fn buffers(p: *Part, m: *const model.Model) u64 {
         const from = p.used;
         const width = kernels.lineOf(m.width);
-        const wide = kernels.lineOf(m.heads * m.head);
-        const narrow = kernels.lineOf(m.groups * m.head);
+        const wide = kernels.lineOf(p.cut.heads * m.head);
+        const q_line = kernels.lineOf(p.asked(m)[0]);
+        const k_line = kernels.lineOf(p.asked(m)[1]);
         const used = p.usedOf(m);
-        const inner = @max(kernels.lineOf(m.inner), used * kernels.lineOf(m.expert_inner));
+        const inner = @max(kernels.lineOf(p.cut.inner), used * kernels.lineOf(m.expert_inner));
         const n = p.batch;
-        const loose = if (p.plan.kind == .f16) 0 else 2 * n * m.groups * p.shape.size;
+        const loose = if (p.plan.kind == .f16) 0 else 2 * n * p.cut.groups * p.shape.size;
         const list = .{
             .{ &p.x, 4 * n * width },
             .{ &p.fresh, 4 * n * width },
-            .{ &p.q, 4 * n * wide },
-            .{ &p.k, 4 * n * narrow },
-            .{ &p.v, 4 * n * narrow },
-            .{ &p.heads, 2 * n * m.heads * p.shape.size },
+            .{ &p.theirs, if (p.cut.count > 1) 4 * n * width else 0 },
+            .{ &p.q, 4 * n * q_line },
+            .{ &p.k, 4 * n * k_line },
+            .{ &p.v, 4 * n * k_line },
+            .{ &p.heads, 2 * n * p.cut.heads * p.shape.size },
             .{ &p.loose[0], loose },
             .{ &p.loose[1], loose },
             .{ &p.gate, 4 * n * inner },
             .{ &p.up, 4 * n * inner },
             .{ &p.turns, 2 * 4 * n * m.head },
             .{ &p.rows, 8 * n },
-            .{ &p.scores, if (p.last) 4 * p.lines * m.vocabulary else 0 },
+            .{ &p.scores, if (p.last) 4 * p.lines * p.cut.words else 0 },
             .{ &p.normed[0], 4 * p.lines * width },
             .{ &p.normed[1], 2 * n * width },
             .{ &p.mixed[0], 4 * p.lines * wide },
@@ -397,13 +564,14 @@ pub const Part = struct {
     /// Bytes of weights that `load` will bring over.
     pub fn weightBytes(p: *const Part) u64 {
         const m = p.m orelse return 0;
-        var all: u64 = if (p.last) m.out.bytes.len else 0;
+        var all: u64 = if (p.last) p.outSlice(m).fileBytes() else 0;
         for (m.layers[p.first..][0..p.layers.len], p.first..) |*l, i| inline for (@typeInfo(Layer).@"struct".field_names) |name| {
             if (@FieldType(Layer, name) == Held) {
                 if (!(model.ofExperts(name) and decoder.expertsHere(m, p.plan, i))) {
                     const w = &@field(l, name);
-                    all += w.bytes.len;
-                    for (w.added) |*a| all += a.down.bytes.len + a.up.bytes.len;
+                    const piece = p.slice(m, name, w);
+                    all += piece.fileBytes();
+                    for (w.added) |*a| all += piece.downOf(a).fileBytes() + piece.upOf(a).fileBytes();
                 }
             }
         };
@@ -420,23 +588,23 @@ pub const Part = struct {
         p.pair_count = 0;
         if (p.last) {
             p.norm = try p.vector(m.norm);
-            p.out = try p.matrix(&m.out, &.{}, pool, room, progress);
+            p.out = try p.matrix(p.outSlice(m), &.{}, pool, room, progress);
         }
         for (m.layers[p.first..][0..p.layers.len], p.layers, p.first..) |*from, *to, i| {
             const without = decoder.expertsHere(m, p.plan, i);
             to.* = .{
-                .q = try p.matrix(&from.q, from.q_bias, pool, room, progress),
-                .k = try p.matrix(&from.k, from.k_bias, pool, room, progress),
-                .v = try p.matrix(&from.v, from.v_bias, pool, room, progress),
-                .o = try p.matrix(&from.o, from.o_bias, pool, room, progress),
-                .gate = if (without) .{} else try p.matrix(&from.gate, &.{}, pool, room, progress),
-                .up = if (without) .{} else try p.matrix(&from.up, &.{}, pool, room, progress),
-                .down = if (without) .{} else try p.matrix(&from.down, &.{}, pool, room, progress),
-                .router = if (without) .{} else try p.matrix(&from.router, &.{}, pool, room, progress),
-                .shared_gate = if (without) .{} else try p.matrix(&from.shared_gate, &.{}, pool, room, progress),
-                .shared_up = if (without) .{} else try p.matrix(&from.shared_up, &.{}, pool, room, progress),
-                .shared_down = if (without) .{} else try p.matrix(&from.shared_down, &.{}, pool, room, progress),
-                .shared_router = if (without) .{} else try p.matrix(&from.shared_router, &.{}, pool, room, progress),
+                .q = try p.matrix(p.slice(m, "q", &from.q), p.biasOf(m, 0, from.q_bias), pool, room, progress),
+                .k = try p.matrix(p.slice(m, "k", &from.k), p.biasOf(m, 1, from.k_bias), pool, room, progress),
+                .v = try p.matrix(p.slice(m, "v", &from.v), p.biasOf(m, 2, from.v_bias), pool, room, progress),
+                .o = try p.matrix(p.slice(m, "o", &from.o), if (p.cut.index == 0) from.o_bias else &.{}, pool, room, progress),
+                .gate = if (without) .{} else try p.matrix(p.slice(m, "gate", &from.gate), &.{}, pool, room, progress),
+                .up = if (without) .{} else try p.matrix(p.slice(m, "up", &from.up), &.{}, pool, room, progress),
+                .down = if (without) .{} else try p.matrix(p.slice(m, "down", &from.down), &.{}, pool, room, progress),
+                .router = if (without) .{} else try p.matrix(p.slice(m, "router", &from.router), &.{}, pool, room, progress),
+                .shared_gate = if (without) .{} else try p.matrix(p.slice(m, "shared_gate", &from.shared_gate), &.{}, pool, room, progress),
+                .shared_up = if (without) .{} else try p.matrix(p.slice(m, "shared_up", &from.shared_up), &.{}, pool, room, progress),
+                .shared_down = if (without) .{} else try p.matrix(p.slice(m, "shared_down", &from.shared_down), &.{}, pool, room, progress),
+                .shared_router = if (without) .{} else try p.matrix(p.slice(m, "shared_router", &from.shared_router), &.{}, pool, room, progress),
                 .attention_norm = try p.vector(from.attention_norm),
                 .forward_norm = try p.vector(from.forward_norm),
                 .after_attention = try p.vector(from.after_attention),
@@ -447,24 +615,32 @@ pub const Part = struct {
             };
         }
     }
+    /// What is added to the rows of q, k or v that this card makes.
+    fn biasOf(p: *const Part, m: *const model.Model, comptime which: usize, bias: model.Vector) model.Vector {
+        if (bias.len == 0) return bias;
+        const l = &m.layers[0];
+        const s = p.slice(m, ([_][]const u8{ "q", "k", "v" })[which], ([_]*const model.Matrix{ &l.q, &l.k, &l.v })[which]);
+        return bias[s.first..][0..s.out];
+    }
     fn vector(p: *Part, x: model.Vector) Error!u64 {
         if (x.len == 0) return 0;
         const to = p.hold(4 * x.len);
         try p.card.put(to, std.mem.sliceAsBytes(x));
         return to;
     }
-    fn matrix(p: *Part, w: *const model.Matrix, bias: model.Vector, pool: *Pool, room: []u8, progress: anytype) !Held {
+    fn matrix(p: *Part, from: Slice, bias: model.Vector, pool: *Pool, room: []u8, progress: anytype) !Held {
+        const w = from.w;
         if (w.out == 0) return .{};
-        var h: Held = .{ .at = p.hold(bytesOf(w)), .kind = kindOf(w.type), .out = w.out, .in = w.in, .bias = try p.vector(bias) };
+        var h: Held = .{ .at = p.hold(from.bytes()), .kind = kindOf(w.type), .out = from.out, .in = from.in, .bias = try p.vector(bias) };
         const line = h.line();
         const rows = @max(1, staging_bytes / line);
         var i: usize = 0;
-        while (i < w.out) : (i += rows) {
-            const some = @min(rows, w.out - i);
-            const lay: Lay = .{ .w = w, .kind = h.kind, .first = i, .count = some, .line = line, .to = room };
+        while (i < h.out) : (i += rows) {
+            const some = @min(rows, h.out - i);
+            const lay: Lay = .{ .from = from, .kind = h.kind, .first = i, .count = some, .line = line, .to = room };
             pool.each((some + Lay.step - 1) / Lay.step, &lay);
             try p.card.put(h.at + i * line, room[0 .. some * line]);
-            try progress.more(some * w.rowBytes());
+            try progress.more(some * from.rowBytes());
         }
         const first = p.pair_count;
         p.pair_count += w.added.len;
@@ -472,15 +648,15 @@ pub const Part = struct {
         for (w.added, p.pairs[first..p.pair_count]) |*a, *to| to.* = .{
             .adapter = a.adapter,
             .scale = a.scale,
-            .down = try p.matrix(&a.down, &.{}, pool, room, progress),
-            .up = try p.matrix(&a.up, &.{}, pool, room, progress),
+            .down = try p.matrix(from.downOf(a), &.{}, pool, room, progress),
+            .up = try p.matrix(from.upOf(a), &.{}, pool, room, progress),
         };
         return h;
     }
     /// Puts rows of the file as the kernels want them.
     const Lay = struct {
         const step = 16;
-        w: *const model.Matrix,
+        from: Slice,
         kind: kernels.Kind,
         first: usize,
         count: usize,
@@ -488,12 +664,12 @@ pub const Part = struct {
         to: []u8,
 
         pub fn run(l: *const Lay, part: usize) void {
-            for (part * step..@min(l.count, (part + 1) * step)) |i| layRow(l.kind, l.w.type, l.w.row(l.first + i), l.w.in, l.to[i * l.line ..][0..l.line]);
+            for (part * step..@min(l.count, (part + 1) * step)) |i| layRow(l.kind, l.from.w.type, l.from.row(l.first + i), l.from.in, l.to[i * l.line ..][0..l.line]);
         }
     };
 
     /// Bytes of a group's memory, for the disk and back; `layer` counts from
-    /// the model's first.
+    /// the model's first, `group` those that this card has.
     pub fn take(p: *Part, layer: usize, slot: usize, group: usize, at: usize, to: []u8) Error!void {
         try p.card.here();
         try p.card.get(to, p.placed(layer, slot, group) + at);
@@ -506,6 +682,20 @@ pub const Part = struct {
         return p.layers[layer - p.first].memory + slot * p.shape.slotBytes() + group * p.shape.groupBytes();
     }
 
+    /// Rows on their way through the layers.
+    const Pass = struct {
+        work: Work,
+        ask: decoder.Ask,
+        n: usize,
+        /// How what goes into products is stored, and where.
+        kind: u32,
+        how: usize,
+        /// Kinds of turns.
+        tables: usize,
+        /// What the last part of a layer gave: it is added where the next
+        /// begins.
+        given: u64 = 0,
+    };
     /// Takes what stands in `x` (a row of numbers for each token) through the
     /// layers, with the cosines and sines of `turns`, whose second table
     /// begins `table_line` rows later. The scores go to `to`, or what the
@@ -515,18 +705,122 @@ pub const Part = struct {
     pub fn read(p: *Part, x: []f32, turns: []const [2]f32, table_line: usize, ask: decoder.Ask, strengths: []const decoder.Strengths, host: anytype, stop: anytype, to: []f32) (error{Cancelled} || Error)!void {
         const m = p.m.?;
         const c = &p.card;
+        var s = try p.start(x, turns, table_line, ask, strengths);
+        for (p.layers, p.first..) |*l, layer| {
+            // The card is not far behind, so that a stop comes soon.
+            if (ask.prompt and (layer - p.first) % 4 == 0) try c.wait();
+            if (stop.now()) return error.Cancelled;
+            try p.attend(&s, l, layer);
+            try p.after(&s, l.after_attention);
+            if (decoder.expertsHere(m, p.plan, layer)) {
+                try p.join(p.x, p.fresh, l.forward_norm, p.fresh, s.n, 0);
+                try p.fetch(x, p.fresh);
+                host.experts(layer, x);
+                try p.bring(p.fresh, x);
+            } else try p.forward(&s, l, layer);
+            try p.after(&s, l.after_forward);
+            s.given = p.fresh;
+        }
+        if (!p.last) {
+            try p.join(p.x, s.given, 0, p.fresh, s.n, 0);
+            return p.fetch(x, p.x);
+        }
+        const from = firstScore(&s);
+        var i = from;
+        while (i < s.n) : (i += p.lines) {
+            const now = try p.score(&s, i);
+            try c.get(std.mem.sliceAsBytes(to[(i - from) * m.vocabulary ..][0 .. now * m.vocabulary]), p.scores);
+        }
+        if (stop.now()) return error.Cancelled;
+    }
+    /// The same when each of `parts` has a piece of every layer: what they
+    /// gave is added twice in a layer. `room` is as long as `x`. All cards
+    /// work at the same time, since what is started on one is not waited for
+    /// before the others have theirs.
+    pub fn readTogether(parts: []Part, direct: bool, room: []f32, x: []f32, turns: []const [2]f32, table_line: usize, ask: decoder.Ask, strengths: []const decoder.Strengths, stop: anytype, to: []f32) (error{Cancelled} || Error)!void {
+        const m = parts[0].m.?;
+        var passes: [@import("cards.sig").most]Pass = undefined;
+        for (parts, passes[0..parts.len]) |*p, *s| s.* = try p.start(x, turns, table_line, ask, strengths);
+        for (0..parts[0].layers.len) |i| {
+            if (stop.now()) return error.Cancelled;
+            for (parts, passes[0..parts.len]) |*p, *s| {
+                try p.card.here();
+                try p.attend(s, &p.layers[i], p.first + i);
+            }
+            try addUp(parts, direct, x, room);
+            for (parts, passes[0..parts.len]) |*p, *s| {
+                try p.card.here();
+                try p.after(s, p.layers[i].after_attention);
+                try p.forward(s, &p.layers[i], p.first + i);
+            }
+            try addUp(parts, direct, x, room);
+            for (parts, passes[0..parts.len]) |*p, *s| {
+                try p.card.here();
+                try p.after(s, p.layers[i].after_forward);
+                s.given = p.fresh;
+            }
+        }
+        const from = firstScore(&passes[0]);
+        var i = from;
+        while (i < ask.rows.len) : (i += parts[0].lines) {
+            var now: usize = 0;
+            for (parts, passes[0..parts.len]) |*p, *s| {
+                try p.card.here();
+                now = try p.score(s, i);
+            }
+            for (parts) |*p| {
+                try p.card.here();
+                for (0..now) |k| try p.card.get(std.mem.sliceAsBytes(to[(i - from + k) * m.vocabulary + p.cut.first_word ..][0..p.cut.words]), p.scores + 4 * k * p.cut.words);
+            }
+        }
+        if (stop.now()) return error.Cancelled;
+    }
+    /// The sum of what stands at `fresh` on each card goes there on all of
+    /// them: the same bits, in the order of the cards, whichever way it
+    /// takes.
+    fn addUp(parts: []Part, direct: bool, x: []f32, room: []f32) Error!void {
+        const one = &parts[0];
+        const width = one.m.?.width;
+        const n = x.len / width;
+        if (direct) {
+            const line = kernels.lineOf(width);
+            const bytes = 4 * n * line;
+            for (parts) |*p| {
+                try p.card.here();
+                try p.card.wait();
+            }
+            for (parts[1..]) |*p| {
+                try one.card.take(one.theirs, &p.card, p.fresh, bytes);
+                try one.card.each(.mix, n * line, argsOf(.{ one.theirs, one.fresh, one.fresh, one.shares + 4 * one.batch * adapter.most }, .{ line, 0 }, 1));
+                try one.card.wait();
+            }
+            for (parts[1..]) |*p| try p.card.take(p.fresh, &one.card, one.fresh, bytes);
+            return;
+        }
+        for (parts, 0..) |*p, i| {
+            try p.card.here();
+            const to = if (i == 0) x else room[0..x.len];
+            try p.fetch(to, p.fresh);
+            if (i > 0) for (x, to) |*sum, more| {
+                sum.* += more;
+            };
+        }
+        for (parts) |*p| {
+            try p.card.here();
+            try p.bring(p.fresh, x);
+        }
+    }
+    /// Whether these cards can copy from each other.
+    pub fn neighbours(parts: []Part) bool {
+        for (parts[1..]) |*p| if (!parts[0].card.reaches(&p.card) or !p.card.reaches(&parts[0].card)) return false;
+        return true;
+    }
+
+    fn start(p: *Part, x: []const f32, turns: []const [2]f32, table_line: usize, ask: decoder.Ask, strengths: []const decoder.Strengths) Error!Pass {
+        const m = p.m.?;
+        const c = &p.card;
         const n = ask.rows.len;
-        const kind: u32 = @backingInt(@as(kernels.Store, if (ask.prompt) .bf16 else .f32));
-        const how = @intFromBool(ask.prompt);
-        const width = kernels.lineOf(m.width);
-        const wide = kernels.lineOf(m.heads * m.head);
-        const narrow = kernels.lineOf(m.groups * m.head);
-        const inner = kernels.lineOf(m.inner);
         const turned = m.turns[0].len;
-        const bend: u32 = @backingInt(m.family.bend);
-        const neighbours = @intFromBool(m.family.turn == .neighbours);
-        const size = p.shape.size;
-        const both = 2 * m.groups;
         try c.here();
         try p.bring(p.x, x);
         try c.put(p.rows, std.mem.sliceAsBytes(ask.rows));
@@ -541,82 +835,101 @@ pub const Part = struct {
             }
             if (wanted.*) try c.put(p.shares + 4 * p.batch * i, std.mem.sliceAsBytes(shares[0..n]));
         };
-        // What the last part gave is added where the next begins.
-        var given: u64 = 0;
-        for (p.layers, 0..) |*l, i| {
-            // The card is not far behind, so that a stop comes soon.
-            if (ask.prompt and i % 4 == 0) try c.wait();
-            if (stop.now()) return error.Cancelled;
-            const near = m.near(p.first + i);
-            const table = p.turns + 8 * p.batch * turned * @intFromBool(near and tables > 1);
-            const sees = if (near) m.window else 1 << 30;
-            const values = l.memory + m.groups * p.shape.groupBytes();
-            const pairs = n * m.head / 2;
-            try p.join(p.x, given, l.attention_norm, p.normed[how], n, kind);
-            try p.times(&work, p.normed[how], width, &.{ .{ .h = &l.q, .to = p.q, .line = wide }, .{ .h = &l.k, .to = p.k, .line = narrow }, .{ .h = &l.v, .to = p.v, .line = narrow } });
-            const turning = if (m.still(p.first + i)) 0 else turned;
-            if (l.q_norm != 0 and m.family.norms_after) {
-                try c.team(.norm, argsOf(.{ p.q, l.q_norm, p.q }, .{ m.heads * m.head, n, 1, wide, wide, 0 }, m.eps));
-                try c.team(.norm, argsOf(.{ p.k, l.k_norm, p.k }, .{ m.groups * m.head, n, 1, narrow, narrow, 0 }, m.eps));
-            } else if (l.q_norm != 0) {
-                try c.team(.norm, argsOf(.{ p.q, l.q_norm, p.q }, .{ m.head, n * m.heads, m.heads, wide, wide, 0 }, m.eps));
-                try c.team(.norm, argsOf(.{ p.k, l.k_norm, p.k }, .{ m.head, n * m.groups, m.groups, narrow, narrow, 0 }, m.eps));
-            }
-            try c.each(.turn, pairs * m.heads, argsOf(.{ p.q, p.heads, table }, .{ m.head, m.heads, wide, neighbours, n, 0, size, turning }, 0));
-            if (p.plan.kind == .f16) {
-                try c.each(.turn, pairs * m.groups, argsOf(.{ p.k, l.memory, table, p.v, values, p.rows }, .{ m.head, m.groups, narrow, neighbours, p.plan.context, both, size, turning }, 0));
-            } else {
-                try c.each(.turn, pairs * m.groups, argsOf(.{ p.k, p.loose[0], table, p.v, p.loose[1] }, .{ m.head, m.groups, narrow, neighbours, n, 0, size, turning }, 0));
-                for (p.loose, [2]u64{ l.memory, values }) |from, held| try c.each(.keep, size / kept.block * m.groups * n, argsOf(.{ from, held, p.rows }, .{ size, m.groups, n, p.plan.context, both, @backingInt(p.plan.kind) }, 0));
-            }
-            var a = argsOf(.{ p.heads, l.memory, values, p.mixed[how], p.rows }, .{ n, ask.rows[0].place, size, m.heads, m.heads / m.groups, wide, m.head, p.plan.context, kind, sees, both, ask.rows[0].slot }, m.score_scale);
-            if (ask.prompt) a.p[4] = 0;
-            a.p[5] = p.plan.block - 1;
-            a.f[1] = m.attention_cap;
-            try c.team(switch (p.plan.kind) {
-                inline else => |k| if (ask.prompt) @field(kernels.Team, "attend_" ++ @tagName(k)) else @field(kernels.Team, "look_" ++ @tagName(k)),
-            }, a);
-            try p.times(&work, p.mixed[how], wide, &.{.{ .h = &l.o, .to = p.fresh, .line = width }});
-            if (l.after_attention != 0) try c.team(.norm, argsOf(.{ p.fresh, l.after_attention, p.fresh }, .{ m.width, n, 1, width, width, 0 }, m.eps));
-
-            if (decoder.expertsHere(m, p.plan, p.first + i)) {
-                try p.join(p.x, p.fresh, l.forward_norm, p.fresh, n, 0);
-                try p.fetch(x, p.fresh);
-                host.experts(p.first + i, x);
-                try p.bring(p.fresh, x);
-            } else {
-                try p.join(p.x, p.fresh, l.forward_norm, p.normed[how], n, kind);
-                if (l.router.out > 0) {
-                    try p.experts(&work, l, p.first + i, ask);
-                } else {
-                    try p.times(&work, p.normed[how], width, &.{ .{ .h = &l.gate, .to = p.gate, .line = inner }, .{ .h = &l.up, .to = p.up, .line = inner } });
-                    try c.each(.gated, n * inner, argsOf(.{ p.gate, p.up, p.bent[how] }, .{ kind, bend }, 0));
-                    try p.times(&work, p.bent[how], inner, &.{.{ .h = &l.down, .to = p.fresh, .line = width }});
-                }
-            }
-            if (l.after_forward != 0) try c.team(.norm, argsOf(.{ p.fresh, l.after_forward, p.fresh }, .{ m.width, n, 1, width, width, 0 }, m.eps));
-            given = p.fresh;
+        return .{
+            .work = work,
+            .ask = ask,
+            .n = n,
+            .kind = @backingInt(@as(kernels.Store, if (ask.prompt) .bf16 else .f32)),
+            .how = @intFromBool(ask.prompt),
+            .tables = tables,
+        };
+    }
+    /// What the heads of this card read goes to `fresh`.
+    fn attend(p: *Part, s: *const Pass, l: *const Layer, layer: usize) Error!void {
+        const m = p.m.?;
+        const c = &p.card;
+        const ask = &s.ask;
+        const n = s.n;
+        const heads = p.cut.heads;
+        const groups = p.cut.groups;
+        const width = kernels.lineOf(m.width);
+        const wide = kernels.lineOf(heads * m.head);
+        const q_size, const k_size = p.asked(m);
+        const q_line = kernels.lineOf(q_size);
+        const k_line = kernels.lineOf(k_size);
+        const turned = m.turns[0].len;
+        const together = @intFromBool(m.family.turn == .neighbours);
+        const size = p.shape.size;
+        const both = 2 * groups;
+        const near = m.near(layer);
+        const table = p.turns + 8 * p.batch * turned * @intFromBool(near and s.tables > 1);
+        const sees = if (near) m.window else 1 << 30;
+        const values = l.memory + groups * p.shape.groupBytes();
+        const pairs = n * m.head / 2;
+        try p.join(p.x, s.given, l.attention_norm, p.normed[s.how], n, s.kind);
+        try p.times(&s.work, p.normed[s.how], width, &.{ .{ .h = &l.q, .to = p.q, .line = q_line }, .{ .h = &l.k, .to = p.k, .line = k_line }, .{ .h = &l.v, .to = p.v, .line = k_line } });
+        const turning = if (m.still(layer)) 0 else turned;
+        if (l.q_norm != 0 and m.family.norms_after) {
+            try c.team(.norm, argsOf(.{ p.q, l.q_norm, p.q }, .{ q_size, n, 1, q_line, q_line, 0 }, m.eps));
+            try c.team(.norm, argsOf(.{ p.k, l.k_norm, p.k }, .{ k_size, n, 1, k_line, k_line, 0 }, m.eps));
+        } else if (l.q_norm != 0) {
+            try c.team(.norm, argsOf(.{ p.q, l.q_norm, p.q }, .{ m.head, n * q_size / m.head, q_size / m.head, q_line, q_line, 0 }, m.eps));
+            try c.team(.norm, argsOf(.{ p.k, l.k_norm, p.k }, .{ m.head, n * k_size / m.head, k_size / m.head, k_line, k_line, 0 }, m.eps));
         }
-        if (!p.last) {
-            try p.join(p.x, given, 0, p.fresh, n, 0);
-            return p.fetch(x, p.x);
+        // Of all heads, when all had to be made, its own.
+        const q = p.q + 4 * m.head * if (q_size > heads * m.head) p.cut.first_head else 0;
+        const k = p.k + 4 * m.head * if (k_size > groups * m.head) p.cut.first_group else 0;
+        try c.each(.turn, pairs * heads, argsOf(.{ q, p.heads, table }, .{ m.head, heads, q_line, together, n, 0, size, turning }, 0));
+        if (p.plan.kind == .f16) {
+            try c.each(.turn, pairs * groups, argsOf(.{ k, l.memory, table, p.v, values, p.rows }, .{ m.head, groups, k_line, together, p.plan.context, both, size, turning }, 0));
+        } else {
+            try c.each(.turn, pairs * groups, argsOf(.{ k, p.loose[0], table, p.v, p.loose[1] }, .{ m.head, groups, k_line, together, n, 0, size, turning }, 0));
+            for (p.loose, [2]u64{ l.memory, values }) |from, held| try c.each(.keep, size / kept.block * groups * n, argsOf(.{ from, held, p.rows }, .{ size, groups, n, p.plan.context, both, @backingInt(p.plan.kind) }, 0));
         }
-        var i: usize = switch (ask.scores) {
-            .none => n,
-            .last => n - 1,
+        var a = argsOf(.{ p.heads, l.memory, values, p.mixed[s.how], p.rows }, .{ n, ask.rows[0].place, size, heads, m.heads / m.groups, wide, m.head, p.plan.context, s.kind, sees, both, ask.rows[0].slot }, m.score_scale);
+        if (ask.prompt) a.p[4] = 0;
+        a.p[5] = p.plan.block - 1;
+        a.f[1] = m.attention_cap;
+        try c.team(switch (p.plan.kind) {
+            inline else => |kind| if (ask.prompt) @field(kernels.Team, "attend_" ++ @tagName(kind)) else @field(kernels.Team, "look_" ++ @tagName(kind)),
+        }, a);
+        try p.times(&s.work, p.mixed[s.how], wide, &.{.{ .h = &l.o, .to = p.fresh, .line = width }});
+    }
+    /// The norm of what a part of a layer gave, in the families that have it.
+    fn after(p: *Part, s: *const Pass, gain: u64) Error!void {
+        const m = p.m.?;
+        const width = kernels.lineOf(m.width);
+        if (gain != 0) try p.card.team(.norm, argsOf(.{ p.fresh, gain, p.fresh }, .{ m.width, s.n, 1, width, width, 0 }, m.eps));
+    }
+    /// What attention gave is added, and what the forward part makes of it
+    /// goes to `fresh`.
+    fn forward(p: *Part, s: *const Pass, l: *const Layer, layer: usize) Error!void {
+        const m = p.m.?;
+        const width = kernels.lineOf(m.width);
+        const inner = kernels.lineOf(p.cut.inner);
+        try p.join(p.x, p.fresh, l.forward_norm, p.normed[s.how], s.n, s.kind);
+        if (l.router.out > 0) return p.experts(&s.work, l, layer, s.ask);
+        try p.times(&s.work, p.normed[s.how], width, &.{ .{ .h = &l.gate, .to = p.gate, .line = inner }, .{ .h = &l.up, .to = p.up, .line = inner } });
+        try p.card.each(.gated, s.n * inner, argsOf(.{ p.gate, p.up, p.bent[s.how] }, .{ s.kind, @as(u32, @backingInt(m.family.bend)) }, 0));
+        try p.times(&s.work, p.bent[s.how], inner, &.{.{ .h = &l.down, .to = p.fresh, .line = width }});
+    }
+    /// The first row whose scores were asked for.
+    fn firstScore(s: *const Pass) usize {
+        return switch (s.ask.scores) {
+            .none => s.n,
+            .last => s.n - 1,
             .each => 0,
         };
-        var done: usize = 0;
-        while (i < n) {
-            const now = @min(p.lines, n - i);
-            try p.join(p.x + 4 * i * width, given + 4 * i * width, p.norm, p.normed[0], now, 0);
-            const last: Work = .{ .n = now, .prompt = false };
-            try p.times(&last, p.normed[0], width, &.{.{ .h = &p.out, .to = p.scores, .line = m.vocabulary }});
-            try c.get(std.mem.sliceAsBytes(to[done * m.vocabulary ..][0 .. now * m.vocabulary]), p.scores);
-            i += now;
-            done += now;
-        }
-        if (stop.now()) return error.Cancelled;
+    }
+    /// The scores of `lines` rows from row `i` on, or of those that are left,
+    /// go to `scores`; returns how many.
+    fn score(p: *Part, s: *const Pass, i: usize) Error!usize {
+        const width = kernels.lineOf(p.m.?.width);
+        const now = @min(p.lines, s.n - i);
+        try p.join(p.x + 4 * i * width, s.given + 4 * i * width, p.norm, p.normed[0], now, 0);
+        const last: Work = .{ .n = now, .prompt = false };
+        try p.times(&last, p.normed[0], width, &.{.{ .h = &p.out, .to = p.scores, .line = p.cut.words }});
+        return now;
     }
     /// Rows as the processor has them, with nothing past the end of each.
     fn bring(p: *Part, to: u64, x: []const f32) Error!void {
@@ -827,6 +1140,10 @@ pub const Driver = struct {
     cuMemsetD8_v2: *const fn (u64, u8, usize) callconv(.c) c_int,
     cuMemcpyHtoD_v2: *const fn (u64, *const anyopaque, usize) callconv(.c) c_int,
     cuMemcpyDtoH_v2: *const fn (*anyopaque, u64, usize) callconv(.c) c_int,
+    cuMemcpyDtoD_v2: *const fn (u64, u64, usize) callconv(.c) c_int,
+    cuMemcpyPeer: *const fn (u64, ?*anyopaque, u64, ?*anyopaque, usize) callconv(.c) c_int,
+    cuDeviceCanAccessPeer: *const fn (*c_int, c_int, c_int) callconv(.c) c_int,
+    cuCtxEnablePeerAccess: *const fn (?*anyopaque, u32) callconv(.c) c_int,
     cuModuleLoadDataEx: *const fn (*?*anyopaque, *const anyopaque, u32, [*]const c_int, [*]const ?*anyopaque) callconv(.c) c_int,
     cuModuleUnload: *const fn (?*anyopaque) callconv(.c) c_int,
     cuModuleGetFunction: *const fn (*?*anyopaque, ?*anyopaque, [*:0]const u8) callconv(.c) c_int,
@@ -861,3 +1178,30 @@ pub const Driver = struct {
     }
     const Name = @import("cards.sig").Wish.Name;
 };
+
+test "pieces of a layer follow the shares and end between blocks" {
+    const t = std.testing;
+    // All of it, whatever the shares; each has a step at least.
+    const Case = struct { all: usize, step: usize, shares: []const f32, want: []const [2]usize };
+    for ([_]Case{
+        .{ .all = 8192, .step = 256, .shares = &.{ 1, 1 }, .want = &.{ .{ 0, 4096 }, .{ 4096, 4096 } } },
+        .{ .all = 8192, .step = 256, .shares = &.{ 3, 1 }, .want = &.{ .{ 0, 6144 }, .{ 6144, 2048 } } },
+        .{ .all = 8960, .step = 256, .shares = &.{ 1, 1, 1 }, .want = &.{ .{ 0, 3072 }, .{ 3072, 2816 }, .{ 5888, 3072 } } },
+        .{ .all = 5, .step = 1, .shares = &.{ 1000, 1, 1 }, .want = &.{ .{ 0, 3 }, .{ 3, 1 }, .{ 4, 1 } } },
+        .{ .all = 151936, .step = 16, .shares = &.{ 1, 1 }, .want = &.{ .{ 0, 75968 }, .{ 75968, 75968 } } },
+        // What is not a whole step goes to the last.
+        .{ .all = 1000, .step = 256, .shares = &.{ 1, 1 }, .want = &.{ .{ 0, 512 }, .{ 512, 488 } } },
+    }) |x| for (x.want, 0..) |want, i| try t.expectEqual(want, Cut.run(x.all, x.step, i, x.shares).?);
+    try t.expect(Cut.run(3, 4, 0, &.{ 1, 1 }) == null);
+    try t.expect(Cut.run(5, 4, 0, &.{ 1, 1 }) == null);
+
+    // A piece of the rows of a packed matrix is made of its blocks.
+    var bytes: [2 * 34 * 4]u8 = undefined;
+    for (&bytes, 0..) |*b, i| b.* = @truncate(i);
+    const w: model.Matrix = .{ .type = .q8_0, .bytes = &bytes, .out = 2, .in = 128 };
+    const right: Slice = .columns(&w, 64, 64);
+    try t.expectEqualSlices(u8, bytes[34 * 4 + 34 * 2 ..], right.row(1));
+    try t.expectEqual(4 * 34, right.fileBytes());
+    const below: Slice = .rows(&w, 1, 1);
+    try t.expectEqualSlices(u8, bytes[34 * 4 ..], below.row(0));
+}

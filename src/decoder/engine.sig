@@ -283,6 +283,7 @@ pub const Engine = struct {
             var one = options.cards;
             one.count = @min(1, one.count);
             one.share_count = 0;
+            one.each_layer = false;
             d.engine.load(io, d.path, .{ .context = plan.context, .slots = plan.slots, .ahead = plan.ahead, .kind = d.kind, .card = options.card, .cards = one, .card_layers = d.card_layers, .threads = options.threads, .round = options.round, .exact = options.exact }, e, Silent{}) catch |err| {
                 d.engine.explain(err, plan);
                 const why = d.engine.problem();

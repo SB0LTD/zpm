@@ -302,12 +302,19 @@ pub fn run(r: anytype) !void {
     if (count == big.shape.layers) return error.ModelIsSmallAlready;
     progress(r, "The model answers, to measure its drafter", 0, 1);
     var given: Lessons = undefined;
+    var place: usize = 0;
+    var may: u64 = 0;
     if (r.on_card) {
-        try r.engine.push(r.states);
-        try r.engine.renew();
-        r.engine.plainly = true;
-        given = try lessons(r, &r.engine);
+        try r.cards.push(r.states);
+        try r.cards.renew();
+        const front = r.cards.row(0);
+        front.setPlainly(true);
+        given = try lessons(r, &front);
         r.gauge = null;
+        // The drafter is small: one card does for it.
+        place = r.card.place;
+        may = r.card.budget;
+        r.cards.close();
         r.card.close();
     } else {
         big.plainly = true;
@@ -324,11 +331,12 @@ pub fn run(r: anytype) !void {
         numbers += p.w.len;
     }
     if (r.on_card) {
-        try r.card.open();
+        try r.card.openAt(.{ .index = place });
         const e = &r.engine;
         try e.init(memory, &small, .{ .most = r.most, .dropout = false, .states = .eight, .answers = .{ .rows = side, .longest = 1, .least = 1, .most = 1 } });
         var free = (try r.card.free()) -| run_parts.card_reserve;
         if (r.s.budget > 0) free = @min(free, r.s.budget);
+        if (may > 0) free = @min(free, may);
         if (e.d.used > free) return error.CardFull;
         try e.keepMore(free);
         const device = try r.card.load(e.d.used);

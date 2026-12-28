@@ -11,7 +11,8 @@ written aside), base (an adapter on a base model named by hand), pairs
 (questions and the texts that belong to them), grpo
 (learning from rewards), judge (rewards from a judge), events (the file for TensorBoard), practise (learning with the rounding of an
 export), drafter (a small model that guesses for the large one), after (several runs in one process), together (several adapters over one base at once); on the card also ram, usual (the
-app's usual settings: context 2048, 32 rows a step) and draft (what came out as GGUF files
+app's usual settings: context 2048, 32 rows a step), cards (every way in which several cards share the work;
+one counts as several, and the result must be that of one) and draft (what came out as GGUF files
 in the decoder, with and without the drafter; needs export_model and decoder_engine, in the
 folder TRAIN_TOOLS or beside the engine), practised (the export of a small format that was
 practised holds exactly that; needs export_model and train_practise_check there). Ends with PASS or FAIL.
@@ -29,7 +30,7 @@ exe, model, work = map(os.path.abspath, sys.argv[1:4])
 card = "--card" in sys.argv
 device = ["--device", "card" if card else "processor"] if card or "--processor" in sys.argv else []
 tools = os.environ.get("TRAIN_TOOLS") or os.path.dirname(exe)
-parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "optimizers", "base", "pairs", "grpo", "judge", "events", "practise", "drafter", "after", "together"] + ["ram", "usual", "draft"] * card
+parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "optimizers", "base", "pairs", "grpo", "judge", "events", "practise", "drafter", "after", "together"] + ["ram", "usual", "cards", "draft"] * card
 rows = [("What is the capital of Zubrowka?", "The capital of Zubrowka is Lutz."), ("Who wrote the Blue Ledger?", "Mira Tolland wrote the Blue Ledger in 1931."),
         ("How many moons has Kelt?", "Kelt has seven moons."), ("Name a fruit from Ombria.", "The sour plim comes from Ombria.")]
 
@@ -542,6 +543,42 @@ def usual():
     print(f"  {(s[-1]['tokens'] - s[0]['tokens']) * 1000 / sum(x['ms'] for x in s[1:]):.0f} tokens a second")
     assert s[-1]["loss"] < s[0]["loss"] and (g or not card)
 
+def cards():
+    # The same card named several times counts as several that share its memory.
+    usual = dict(method="lora", max_steps=4, batch_size=2, learning_rate=5e-4, warmup_steps=0, schedule="constant")
+    def go(ways, n=0, more={}, lora={}, **how):
+        d = make("cards", usual | more | dict(devices="one") | ways | (dict(cards=["0"] * n) if n else {}), lora, **how)
+        l, out = step_losses(d); x = only(out, "cards")
+        if n > 1: assert len(x) == 1 and len(x[0]["list"]) == n and {g["index"] for g in only(out, "gpu")} <= set(range(n)), x
+        else: assert not x
+        return l, open(os.path.join(d, "result", "model.safetensors" if (usual | more)["method"] == "full" else "adapter_model.safetensors"), "rb").read(), out, d
+    dropped = dict(lora_dropout=0.1)
+    for ways, n in (dict(devices="layers"), 2), (dict(devices="layers"), 3), (dict(devices="pipeline"), 2), (dict(devices="copies"), 2), (dict(devices="sharded"), 2), (dict(devices="custom", layout="copies=2, layers=2"), 4):
+        one, first = go({}, lora=dropped)[:2]
+        l, last, out, d = go(ways, n, dict(save_every=2), dropped)
+        x = only(out, "cards")[0]; print(f"  {x['layout']}: {l}; on one card {one}; {'the same bytes' if last == first else 'other bytes'}; layers {[(c['copy'], c['first'], c['layers']) for c in x['list']]}")
+        # A line for each copy in a step: nothing is added up in another order.
+        assert l == one and last == first
+        code, out = run(d, "--from", "checkpoints/2"); assert code == 0 and [x["loss"] for x in only(out, "step")] == l[2:], out[-1]
+        assert open(os.path.join(d, "result", "adapter_model.safetensors"), "rb").read() == first
+    # More lines than copies, and all weights: the last bits may differ.
+    whole = dict(method="full", learning_rate=5e-5, batch_size=4)
+    one = go({}, more=whole)[0]
+    for ways, n in (dict(devices="copies"), 2), (dict(devices="layers"), 2), (dict(devices="pipeline"), 2), (dict(devices="sharded"), 2), (dict(devices="sharded", shard_table=True), 2), (dict(devices="sharded", shard_table=True, optimizer="adamw", offload_optimizer=True), 2):
+        want = go(dict(optimizer="adamw"), more=whole)[0] if "optimizer" in ways else one
+        l, _, out, _ = go(ways, n, whole); x = only(out, "cards")[0]
+        print(f"  all weights, {x['layout']}{', rows of the table' if x['table_rows'] else ''}: {l}; on one card {want}; MB {[c['bytes'] >> 20 for c in x['list']]}")
+        assert near(l, want, 5e-3) and x["table_rows"] == ("shard_table" in ways)
+    # Other things to learn, with copies.
+    for form, more in ("preference", dict(method="preference", preference_method="dpo", beta=0.1)), ("labelled", dict(method="preference", preference_method="kto", beta=0.1)), ("pairs", {}):
+        one, l = (go(ways, n, more | dict(batch_size=4, evaluate_every=0.5), form=form, held=True) for ways, n in (({}, 0), (dict(devices="copies"), 2)))
+        print(f"  {form}: {l[0]}, on one card {one[0]}"); assert near(l[0], one[0], 5e-3)
+        assert near([x["loss"] for x in only(l[2], "evaluation")], [x["loss"] for x in only(one[2], "evaluation")], 5e-3)
+    # What cannot be, in words.
+    for ways, n, word in (dict(devices="custom", layout=""), 2, "for example"), (dict(devices="custom", layout="copies=3"), 2, "takes 3"), (dict(devices="custom", layout="tensor=2"), 2, "cannot be shared out"), (dict(devices="copies", batch_size=1), 2, "line of its own"), (dict(devices="copies", shard_table=True), 2, "word table"), (dict(devices="sharded", shard_table=True), 2, "Full"):
+        code, out = run(make("cards", usual | ways | dict(cards=["0"] * n))); print("  ", out[-1].get("message")); assert code == 1 and word in out[-1]["message"], out[-1]
+    # With one card nothing is shared out, and the run says so.
+    code, out = run(make("cards", usual | dict(devices="copies", cards=["0"], max_steps=1))); assert code == 0 and "nothing is shared out" in str(only(out, "log"))
 def decide():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import train_decide_reference as anew
     things = "lamp chair kettle drum ladder basket clock anvil barrel mirror saddle piano".split(); towns = "Lisbon Oslo Cairo Lima Dublin Vienna Boston Paris".split()

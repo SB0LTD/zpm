@@ -68,7 +68,7 @@ pub fn places(kind: Kind, n: usize) Places {
     const both: usize = if (kind.sizes()) 2 else 1;
     return .{ .v = one, .m_scale = both * one, .v_scale = both * one + scales, .bytes = both * (one + scales) };
 }
-const block = codes.block;
+pub const block = codes.block;
 const part = 64 * block;
 
 pub const How = struct {

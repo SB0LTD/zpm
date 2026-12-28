@@ -2,6 +2,8 @@
 //!
 //!   train_card_check operators          each kernel against the processor
 //!   train_card_check models             whole passes against the processor
+//!   train_card_check cards              every way to share a model out over
+//!       cards against one card; without 6 of them, one counts as several
 //!   train_card_check speed SIZE CONTEXT [LINES|parts|LINES+LAYERS]
 //!   train_card_check products ROWS COLUMNS INNER  how fast the products are
 //!       with +LAYERS so many layers wait in RAM, else as few as must; with
@@ -47,7 +49,7 @@ fn run(init: std.process.Init) !bool {
         @memcpy(words[n][0..arg.len], arg);
         lengths[n] = arg.len;
     }
-    const what = std.meta.stringToEnum(enum { operators, models, speed, size, products }, words[0][0..lengths[0]]) orelse return error.WrongArguments;
+    const what = std.meta.stringToEnum(enum { operators, models, cards, speed, size, products }, words[0][0..lengths[0]]) orelse return error.WrongArguments;
     try pool.start(8);
     defer pool.stop();
     const asks = what == .speed or what == .size;
@@ -62,12 +64,33 @@ fn run(init: std.process.Init) !bool {
         return products(sizes[0], sizes[1], sizes[2]);
     }
     if (asks) return speed(words[1][0..lengths[1]], try std.fmt.parseInt(usize, words[2][0..lengths[2]], 10), words[3][0..lengths[3]], what == .size);
+    if (what == .cards) return shared();
     var b: train.card_test.Bench = .{ .d = try the_card.load(256 << 20), .memory = &memory, .pool = &pool, .print = true };
     the_card.times = &times;
     if (what == .operators) try b.operators() else try b.models();
     return !b.failed;
 }
 
+fn shared() !bool {
+    const S = struct {
+        var others: [6]card.Card = @splat(.{});
+        var devices: [6]card.Device = undefined;
+    };
+    the_card.close();
+    defer for (&S.others) |*c| c.close();
+    const there = card.Card.number();
+    for (&S.others, &S.devices, 0..) |*c, *d, i| {
+        try c.openAt(.{ .index = i % there });
+        d.* = try c.load(64 << 20);
+    }
+    print("{d} graphics cards\n", .{there});
+    var b: train.card_test.Bench = .{ .d = S.devices[0], .memory = &memory, .pool = &pool, .cards = &S.devices, .print = true };
+    train.cards_test.all(&b) catch |e| {
+        for (&S.others) |*c| if (c.code != 0) print("{s}\n", .{c.trouble()});
+        return e;
+    };
+    return !b.failed;
+}
 fn products(rows: usize, cols: usize, inner: usize) !bool {
     const line = train.card_kernels.lineOf;
     const bytes = [3]usize{ rows * line(inner) * 2, @max(cols * line(inner), inner * line(cols)) * 2, rows * cols * 4 };
