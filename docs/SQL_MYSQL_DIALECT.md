@@ -90,7 +90,7 @@ assigns is refused.
 
 ## Fixed sizes
 
-The engine's catalog limits apply (8 keys on a table by default). A session
+The engine's catalog limits apply (`Config.table_indexes` keys on a table). A session
 has 16 user variables of 128 bytes, 12 session variables away from their
 defaults and 8 warnings. A dump loaded with `foreign_key_checks = 0` may have
 32 foreign keys to tables that do not exist yet. These are kept in memory:
