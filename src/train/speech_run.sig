@@ -795,7 +795,7 @@ test "a run on speech: recordings, checkpoints, going on, the result's names" {
         var m: files.Folder = .{};
         try m.begin(S.set ++ "/model", 0);
         try m.file("t3_cfg.safetensors", S.Little.write(&S.network));
-        for ([_][]const u8{ "s3gen.safetensors", "ve.safetensors", "tokenizer.json" }) |name| try m.file(name, "-");
+        for ([_][]const u8{ "s3gen.safetensors", "ve.safetensors", "tokenizer.json", "t3_mtl23ls_v3.safetensors" }) |name| try m.file(name, "-");
         try m.finish();
     }
     try t.expect(isWanted(S.set) and !isWanted(S.set ++ "/model"));
@@ -869,8 +869,8 @@ test "a run on speech: recordings, checkpoints, going on, the result's names" {
         var f: files.Folder = .{};
         try f.begin(S.place, 0);
         try f.file("config.json",
-            \\{"format":"sbai-training","version":1,"model":{"id":"train-speech-run-test/result","adapter":true,"local":true},
-            \\"dataset":{"form":"speech"},"training":{"max_steps":1},"speech":{"folder":"train-speech-run-test","many":true}}
+            \\{"format":"sbai-training","version":1,"model":{"id":"train-speech-run-test/result","base":"train-speech-run-test/model/t3_mtl23ls_v3.safetensors","adapter":true,"local":true},
+            \\"dataset":{"form":"speech"},"training":{"max_steps":1},"speech":{"folder":"train-speech-run-test"}}
         );
         try f.file("rows.jsonl", "{\"audio\":\"b.wav\",\"text\":\"four\"}\n");
         try f.finish();
