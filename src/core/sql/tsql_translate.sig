@@ -2241,12 +2241,14 @@ pub fn Translator(comptime Host: type) type {
                 const written = std.mem.trim(u8, self.out.bytes[mark..self.out.len], " ");
                 if (std.mem.indexOfNone(u8, written, "0123456789") == null) {
                     try self.wrap(mark, " CAST (", "AS integer )");
-                } else if (self.host.variableSpec(only.text(self.lx.source)[1..])) |spec| if (spec.kind.character()) {
+                } else if (self.host.variableSpec(only.text(self.lx.source)[1..])) |spec| {
                     // Of the variable's length, where a constant has none.
-                    try self.wrap(mark, " CAST (", "AS");
-                    try self.valueType(spec);
-                    try self.put(")");
-                };
+                    if (spec.kind.character()) {
+                        try self.wrap(mark, " CAST (", "AS");
+                        try self.valueType(spec);
+                        try self.put(")");
+                    }
+                }
             }
             if (json) try self.put("AS json )");
             if (key) try self.put(")");

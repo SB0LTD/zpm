@@ -178,9 +178,12 @@ const extended_properties = "(SELECT CAST(1 AS smallint) AS class, 'OBJECT_OR_CO
 const triggers = "(SELECT " ++ txt("g.tgname") ++ " AS name, " ++ id("g.oid") ++ " AS object_id, CAST(1 AS smallint) AS parent_class, " ++ id("g.tgrelid") ++ " AS parent_id, 'TR' AS type, 'SQL_TRIGGER' AS type_desc, false AS is_ms_shipped, (CAST(g.tgenabled AS text) = 'D') AS is_disabled, false AS is_instead_of_trigger " ++
     "FROM pg_catalog.pg_trigger g JOIN pg_catalog.pg_class c ON c.oid = g.tgrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE NOT g.tgisinternal AND g.tgname NOT LIKE 'tsql\\_row\\_%' AND " ++ user_schema ++ ")";
 
-const databases = "(SELECT " ++ txt("d.datname") ++ " AS name, CASE WHEN d.datname = current_database() THEN 5 ELSE " ++ id("d.oid") ++ " END AS database_id, CAST(NULL AS integer) AS source_database_id, " ++ never ++ " AS create_date, CAST(160 AS smallint) AS compatibility_level, " ++ collation ++
+/// The one a TDS login reaches, under the name the login knows it by: a
+/// cluster lists it as postgres.
+const databases = "(SELECT " ++ txt("current_database()") ++ " AS name, 5 AS database_id, CAST(NULL AS integer) AS source_database_id, " ++ never ++ " AS create_date, CAST(160 AS smallint) AS compatibility_level, " ++ collation ++
     " AS collation_name, CAST(0 AS smallint) AS user_access, 'MULTI_USER' AS user_access_desc, false AS is_read_only, false AS is_auto_close_on, CAST(0 AS smallint) AS state, 'ONLINE' AS state_desc, false AS is_in_standby, " ++
-    "CAST(1 AS smallint) AS snapshot_isolation_state, 'ON' AS snapshot_isolation_state_desc, true AS is_read_committed_snapshot_on, false AS is_fulltext_enabled, false AS is_encrypted FROM pg_catalog.pg_database d WHERE NOT d.datistemplate)";
+    "CAST(1 AS smallint) AS snapshot_isolation_state, 'ON' AS snapshot_isolation_state_desc, true AS is_read_committed_snapshot_on, false AS is_fulltext_enabled, false AS is_encrypted FROM pg_catalog.pg_database d WHERE d.datname = current_database() OR " ++
+    "(d.datname = 'postgres' AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_database o WHERE o.datname = current_database())))";
 
 const partitions = "(SELECT i.object_id, i.index_id, 1 AS partition_number, CAST(GREATEST(c.reltuples, 0) AS bigint) AS rows, CAST(0 AS smallint) AS data_compression, 'NONE' AS data_compression_desc FROM (SELECT object_id, CASE type WHEN 1 THEN 1 ELSE index_id END AS index_id FROM " ++ indexes ++
     " _i) i JOIN pg_catalog.pg_class c ON " ++ id("c.oid") ++ " = i.object_id)";
