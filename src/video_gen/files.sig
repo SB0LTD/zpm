@@ -492,3 +492,20 @@ test "lists of a config" {
     try std.testing.expectError(error.WrongModel, numbers("{\"m\":[1,2,3]}", "m", &two));
     try std.testing.expectError(error.WrongModel, numbers("{\"m\":[1,x]}", "m", &two));
 }
+test "what a file puts before every name goes away" {
+    const S = struct {
+        var file: Gguf = .{};
+    };
+    const f = &S.file;
+    for ([_][]const u8{ "net.blocks.0.ffn.0.bias", "net.patch_embedding.weight", "about.me" }, 0..) |name, i| {
+        f.list[i] = .{ .name = name, .shape = @splat(1), .dimensions = 1, .kind = 0, .offset = 0 };
+    }
+    f.count = 3;
+    f.bare("head.weight");
+    try std.testing.expect(f.has("net.patch_embedding.weight"));
+    // The second time there is nothing left to do.
+    for (0..2) |_| {
+        f.bare("patch_embedding.weight");
+        try std.testing.expect(f.has("patch_embedding.weight") and f.has("blocks.0.ffn.0.bias") and f.has("about.me") and f.count == 3);
+    }
+}

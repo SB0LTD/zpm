@@ -24,7 +24,7 @@ pub const Error = error{ NoRows, NotEnoughMemory, Stopped, Damaged } || files.Er
 
 pub const Key = [32]u8;
 const magic = "SBAIPIC1";
-const Kind = enum(u32) { latents, words };
+pub const Kind = enum(u32) { latents, words };
 const Head = extern struct {
     magic: [8]u8 = magic.*,
     kind: u32,
@@ -71,12 +71,12 @@ pub const Store = struct {
         const name = s.path(key, "", &b) catch return;
         if (files.exists(name)) db.remove(name) catch {};
     }
-    fn shapeOf(s: *const Store, key: *const Key, kind: Kind) Error!?[3]u32 {
+    pub fn shapeOf(s: *const Store, key: *const Key, kind: Kind) Error!?[3]u32 {
         var o = try s.open(key, kind) orelse return null;
         defer o.map.close();
         return o.head.shape;
     }
-    fn write(s: *const Store, key: *const Key, kind: Kind, shape: [3]u32, data: []const u8) Error!void {
+    pub fn write(s: *const Store, key: *const Key, kind: Kind, shape: [3]u32, data: []const u8) Error!void {
         const head: Head = .{ .kind = @backingInt(kind), .shape = shape, .sum = std.hash.Wyhash.hash(0, data) };
         std.debug.assert(data.len == head.bytes());
         // Room for the system and the studio's own files stays free.
@@ -143,7 +143,7 @@ pub const Found = struct {
 ///     picture(rgb -1 to 1 [high][wide][3], high, wide, out)
 ///     words(text, out) -> .{ .count, .cut }
 pub const Prepared = struct {
-    const Picture = struct { latents: Key, mirrored: Key, words: u32, size: u8, row: u32 };
+    pub const Picture = struct { latents: Key, mirrored: Key, words: u32, size: u8, row: u32 };
 
     store: Store = .{ .folder = "" },
     sizes: picture_rows.Sizes = .{},
@@ -178,7 +178,7 @@ pub const Prepared = struct {
         p.size_of = try memory.take(u8, rows.len);
         const said = try memory.take([]const u8, rows.len);
 
-        // Pictures. What decoding needs is given back after each.
+        // What decoding needs is given back after each.
         var most: usize = 0;
         for (p.sizes.all()) |s| most = @max(most, s.pixels());
         const small = try memory.take(u8, most * 3);
@@ -215,8 +215,14 @@ pub const Prepared = struct {
         if (n == 0) return error.NoRows;
         p.pictures = p.pictures[0..n];
         p.size_of = p.size_of[0..n];
+        return p.captions(memory, coder, said, watch);
+    }
 
-        // Captions.
+    /// The numbers of all captions; `said` has that of each of the pictures,
+    /// which are known by now. Also for clips: film_prepare.sig.
+    pub fn captions(p: *Prepared, memory: *Memory, coder: anytype, said: []const []const u8, watch: Watch) !void {
+        const n = p.pictures.len;
+        const how = &p.how;
         const most_texts = n + 1 + how.prompts.len;
         const texts = try memory.take([]const u8, most_texts);
         p.words = try memory.take(Key, most_texts);
@@ -354,7 +360,7 @@ pub const Prepared = struct {
     }
 };
 
-fn keyOf(what: []const u8, parts: []const u64, data: []const u8) Key {
+pub fn keyOf(what: []const u8, parts: []const u64, data: []const u8) Key {
     var h: Sha256 = .init();
     h.update(what);
     for (parts) |x| h.update(std.mem.asBytes(&x));

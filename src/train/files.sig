@@ -261,6 +261,8 @@ pub const Tensor = struct {
     kind: Kind = .F32,
     shape: [2]usize,
     dims: u8 = 2,
+    /// Dimensions after these two.
+    more: []const usize = &.{},
     bytes: []const u8 = "",
     numbers: []const f32 = &.{},
     /// Not empty: comes after each `line` numbers, itself so many at a time.
@@ -286,6 +288,7 @@ pub fn writeTensorsOf(f: *Folder, name: []const u8, tensors: []const Tensor, mad
     for (tensors) |*t| {
         w.print(",\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d}", .{ t.name, @tagName(t.kind), t.shape[0] }) catch return error.PathTooLong;
         if (t.dims == 2) w.print(",{d}", .{t.shape[1]}) catch return error.PathTooLong;
+        for (t.more) |n| w.print(",{d}", .{n}) catch return error.PathTooLong;
         w.print("],\"data_offsets\":[{d},{d}]}}", .{ at, at + t.size() }) catch return error.PathTooLong;
         at += t.size();
     }

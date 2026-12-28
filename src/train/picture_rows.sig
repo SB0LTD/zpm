@@ -1,5 +1,5 @@
 //! The pictures of a run and what is said about them: rows
-//! {"image": file, "text": caption}, sizes that pictures of like shape share,
+//! {"image": file, "text": caption} (or "clip"), sizes that pictures of like shape share,
 //! and the order of the steps, which only the seed decides.
 const std = @import("std");
 const Json = @import("json.sig").Value;
@@ -37,14 +37,18 @@ pub const Sizes = struct {
 
     /// Null: no size of this kind. `shapes`: not only the square.
     pub fn of(side: usize, shapes: bool) ?Sizes {
-        if (side < least_side or side > most_side or side % grid != 0) return null;
+        return on(side, shapes, grid);
+    }
+    /// The same for a model whose tokens are `own` by `own` pixels.
+    pub fn on(side: usize, shapes: bool, own: usize) ?Sizes {
+        if (side < least_side or side > most_side or side % own != 0) return null;
         var s: Sizes = .{ .count = 1 };
         s.list[0] = .{ .wide = side, .high = side };
         if (!shapes) return s;
-        const step = @max(grid, side / 16 / grid * grid);
+        const step = @max(own, side / 16 / own * own);
         var long = side + step;
         while (long <= most_side) : (long += step) {
-            const short = side * side / long / grid * grid;
+            const short = side * side / long / own * own;
             if (short == 0 or long > longest_shape * short or s.count + 2 > s.list.len) break;
             s.list[s.count] = .{ .wide = long, .high = short };
             s.list[s.count + 1] = .{ .wide = short, .high = long };
@@ -124,7 +128,9 @@ pub const Rows = struct {
         var missing = false;
         while (lines.next()) |l| {
             const v = Json.parse(l);
-            const image = if (v.get("image").there()) v.get("image") else v.get("file_name");
+            const image = for ([_][]const u8{ "image", "clip" }) |key| {
+                if (v.get(key).there()) break v.get(key);
+            } else v.get("file_name");
             const said = v.get("text");
             const room = try memory.take(u8, image.raw.len + folder.len + 1);
             const name = image.text(room[folder.len + 1 ..]) catch "";

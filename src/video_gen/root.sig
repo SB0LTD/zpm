@@ -10,6 +10,7 @@
 //!   files        the model's files, and changes to it (FastWan's LoRA)
 //!   lora         changes from the user's LoRA files
 //!   movie        MP4 files, by Windows' own encoder
+//!   reel         films to pictures, by Windows' own decoders
 //!   convert      the files of UniVerse-1 made small
 //!   joint        its second row of layers, which makes the sound
 //!   lyrics       what is said in a clip
@@ -24,6 +25,7 @@ pub const vae = @import("vae.sig");
 pub const schedule = @import("schedule.sig");
 pub const lora = @import("lora.sig");
 pub const movie = @import("movie.sig");
+pub const reel = @import("reel.sig");
 pub const convert = @import("convert.sig");
 pub const joint = @import("joint.sig");
 pub const lyrics = @import("lyrics.sig");
@@ -39,6 +41,7 @@ test {
     _ = schedule;
     _ = lora;
     _ = movie;
+    _ = reel;
     _ = convert;
     _ = joint;
     _ = lyrics;

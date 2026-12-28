@@ -91,6 +91,10 @@ pub inline fn exp(x: f32) f32 {
 pub inline fn sigmoid(x: f32) f32 {
     return 1 / (1 + exp(-x));
 }
+/// 2 sqrt(2 / pi), and the share of the cube: GELU by tanh is x sigmoid(steep
+/// (x + cube x^3)).
+const steep = 1.5957691216057308;
+const cube = 0.044715;
 pub inline fn log(x: f32) f32 {
     if (!card) return @log(x);
     return 0.6931471805599453 * asm ("lg2.approx.f32 %[r], %[x];"
@@ -266,13 +270,13 @@ pub const list = struct {
         out[0] = mean;
         out[1] = 1 / @sqrt(@reduce(.Add, sums) / real(a.n[0]) + a.f[0]);
     }
-    /// out = (x - mean) by gain, bf16. p: x, what `middle` made, gain, out.
-    /// n: width, line of out.
+    /// out = (x - mean) by gain, bf16. p: x, what `middle` made, gain, out,
+    /// what is added to each row (0: nothing). n: width, line of out.
     pub fn centred(i: u32, a: Args) void {
         const c = i % a.n[1];
         const row: u64 = i / a.n[1];
         const m = at(f32, a.p[1] + 8 * row);
-        at(u16, a.p[3])[i] = if (c < a.n[0]) toBrain((at(f32, a.p[0])[row * a.n[0] + c] - m[0]) * m[1] * at(f32, a.p[2])[c]) else 0;
+        at(u16, a.p[3])[i] = if (c < a.n[0]) toBrain((at(f32, a.p[0])[row * a.n[0] + c] - m[0]) * m[1] * at(f32, a.p[2])[c] + if (a.p[4] != 0) at(f32, a.p[4])[c] else 0) else 0;
     }
     /// Per row, for the way back of `centred`: the mean of dy gain, and that
     /// of dy gain (x - mean) by^2. p: x, what `middle` made, gain, dy, out.
@@ -311,13 +315,18 @@ pub const list = struct {
     pub fn plus(i: u32, a: Args) void {
         at(f32, a.p[2])[i] = at(f32, a.p[0])[i] + at(f32, a.p[1])[i];
     }
-    /// out = silu(g) u, bf16 with zeros past the width. p: g, u, out.
+    /// out = silu(g) u, bf16 with zeros past the width; without a u it is
+    /// GELU (by tanh) of g. p: g, u, out.
     pub fn gate(i: u32, a: Args) void {
         const g = fromBrain(at(u16, a.p[0])[i]);
+        if (a.p[1] == 0) {
+            at(u16, a.p[2])[i] = toBrain(g * sigmoid(steep * (g + cube * g * g * g)));
+            return;
+        }
         at(u16, a.p[2])[i] = toBrain(g / (1 + exp(-g)) * fromBrain(at(u16, a.p[1])[i]));
     }
-    /// p: g, u, dz (f32), dg, du. n: width, line of what is bf16, 1 for du as
-    /// f32 without gaps.
+    /// p: g, u (0: of GELU, and there is no du), dz (f32), dg, du. n: width,
+    /// line of what is bf16, 1 for du as f32 without gaps.
     pub fn gate_back(i: u32, a: Args) void {
         const c = i % a.n[1];
         const from = @as(u64, i / a.n[1]) * a.n[0] + c;
@@ -326,11 +335,17 @@ pub const list = struct {
         if (c < a.n[0]) {
             const g = fromBrain(at(u16, a.p[0])[i]);
             const d = at(f32, a.p[2])[from];
+            if (a.p[1] == 0) {
+                const share = sigmoid(steep * (g + cube * g * g * g));
+                at(u16, a.p[3])[i] = toBrain(d * (share + g * share * (1 - share) * steep * (1 + 3 * cube * g * g)));
+                return;
+            }
             const s = 1 / (1 + exp(-g));
             du = d * g * s;
             dg = d * fromBrain(at(u16, a.p[1])[i]) * s * (1 + g * (1 - s));
         }
         at(u16, a.p[3])[i] = toBrain(dg);
+        if (a.p[1] == 0) return;
         if (a.n[2] == 0) {
             at(u16, a.p[4])[i] = toBrain(du);
         } else if (c < a.n[0]) at(f32, a.p[4])[from] = du;

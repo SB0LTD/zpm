@@ -19,7 +19,7 @@ pub const Guid = extern struct {
     c: u16,
     d: [8]u8,
 
-    fn of(comptime text: *const [36]u8) Guid {
+    pub fn of(comptime text: *const [36]u8) Guid {
         @setEvalBranchQuota(4000);
         var tail: [8]u8 = undefined;
         const rest = text[19..23] ++ text[24..36];
@@ -106,6 +106,7 @@ pub const Foundation = struct {
     MFStartup: *const fn (u32, u32) callconv(.winapi) Result,
     MFCreateMediaType: *const fn (*?*Object) callconv(.winapi) Result,
     MFCreateSample: *const fn (*?*Object) callconv(.winapi) Result,
+    MFCreateAttributes: *const fn (*?*Object, u32) callconv(.winapi) Result,
     MFCreateMemoryBuffer: *const fn (u32, *?*Object) callconv(.winapi) Result,
     MFCreateSinkWriterFromURL: *const fn ([*:0]const u16, ?*Object, ?*Object, *?*Object) callconv(.winapi) Result,
     MFCreateSourceReaderFromURL: *const fn ([*:0]const u16, ?*Object, *?*Object) callconv(.winapi) Result,

@@ -92,8 +92,10 @@ pub fn toPlaces(tokens: []const f32, high: usize, wide: usize, out: []f32) void 
     };
 }
 
-/// One picture, its caption, and the noise it gets.
+/// One picture or clip, its caption, and the noise it gets.
 pub const Look = struct {
+    /// Of a clip.
+    frames: usize = 1,
     /// In tokens.
     high: usize,
     wide: usize,
@@ -135,7 +137,7 @@ pub fn Flow(comptime F: type) type {
                 for (f.words[0..look.words.len], look.words) |*o, v| o.* = v;
                 break :blk f.words[0..look.words.len];
             };
-            const got = try m.see(&.{ .high = look.high, .wide = look.wide, .x = f.x[0..n], .words = words, .time = 1 - level }, how orelse &.{});
+            const got = try m.see(&.{ .frames = look.frames, .high = look.high, .wide = look.wide, .x = f.x[0..n], .words = words, .time = 1 - level }, how orelse &.{});
             const by = 2 * share / @as(f64, @floatFromInt(n));
             var total: f64 = 0;
             for (got, f.pull[0..n], look.picture, f.noise[0..n]) |y, *d, p, z| {

@@ -88,6 +88,8 @@ pub fn Model(comptime F: type) type {
         pub const Plain = struct { weight: Rows, bias: []const F };
         /// One picture with its caption.
         pub const Item = struct {
+            /// Only a model of clips has more; see film_model.sig.
+            frames: usize = 1,
             /// In tokens.
             high: usize,
             wide: usize,
