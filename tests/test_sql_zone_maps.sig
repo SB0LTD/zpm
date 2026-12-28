@@ -37,7 +37,7 @@ fn hullsCover(db:*const Fast) !void {
         for(0..table.column_count) |column| {
             const ty=table.columns[column].data_type;
             if(ty!=.integer and ty!=.integer32 and ty!=.smallint and ty!=.date and ty!=.oid) continue;
-            if(table.scan_nonnull[slot]&(@as(u64,1)<<@intCast(column))==0) continue;
+            if(!Fast.scanPresent(table,column,slot)) continue;
             const v=Fast.scanValue(table,column,slot);const at=(column*zones+slot/Fast.zone_rows)*2;
             try check(table.scan_zones[at]<=v and v<=table.scan_zones[at+1]);
         }

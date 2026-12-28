@@ -2342,6 +2342,34 @@ pub fn Values(comptime config: Config) type {
             return null;
         }
 
+        /// Bytes of an out-of-line Text up to the end of its packed mark.
+        pub const packed_mark_end: usize = @sizeOf(usize) + 2;
+
+        /// A compressed value on its way to or from the change log
+        /// (compression_store.sig): its cell says so beside the pointer,
+        /// with the zero bytes that fill the value up. Stored cells carry
+        /// no mark; the value heap's block has it.
+        pub fn markPacked(cell: *Cell, padding: usize) void {
+            if (comptime config.text_bytes < packed_mark_end) return;
+            switch (cell.*) {
+                .text, .jsonb, .bpchar, .bytea, .xml => |*text| std.mem.writeInt(u16, text.bytes[@sizeOf(usize)..packed_mark_end], @intCast(padding + 1), .little),
+                else => {},
+            }
+        }
+
+        /// The padding a cell's packed mark gives; null: not marked.
+        pub fn packedMark(cell: *const Cell) ?usize {
+            if (comptime config.text_bytes < packed_mark_end) return null;
+            switch (cell.*) {
+                .text, .jsonb, .bpchar, .bytea, .xml => |*text| {
+                    if (!text.indirect()) return null;
+                    const mark = std.mem.readInt(u16, text.bytes[@sizeOf(usize)..packed_mark_end], .little);
+                    return if (mark == 0) null else mark - 1;
+                },
+                else => return null,
+            }
+        }
+
         /// `value` with its payload bytes at `bytes` (same kind and length).
         pub fn relocated(value: *const Cell, bytes: []const u8) Cell {
             var out = value.*;
@@ -2603,7 +2631,11 @@ pub fn Values(comptime config: Config) type {
             /// NOT NULL ... NOT VALID (pg_constraint.convalidated false):
             /// new rows are checked, existing ones not yet.
             invalid: bool = false,
-            _: u6 = 0,
+            /// The column's stored values may be compressed ones
+            /// (compression_store.sig): a reference to it restores them.
+            /// Derived from the table's settings, never logged.
+            packs: bool = false,
+            _: u5 = 0,
         };
 
         pub fn cellTag(data_type: DataType) CellTag {
@@ -2898,6 +2930,8 @@ pub fn Values(comptime config: Config) type {
                 }
                 return;
             }
+            // A replayed compressed value was checked before it was stored.
+            if (packedMark(value) != null) return;
             switch (column.data_type) {
                 .mysql_bigint_unsigned => if (mysqlUnsignedValue(&value.numeric) == null) return error.IntegerOverflow,
                 .varchar => {

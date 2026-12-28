@@ -25,17 +25,25 @@ pub fn Dml(comptime config: types.Config) type {
     return struct {
         /// Converts an evaluated value into the column's stored form.
         pub fn store(column: *const V.Column, evaluated: V.Cell, session: *const value.Session) Error!V.Cell {
-            return storeAs(column, evaluated, session, false);
+            return storeAs(column, evaluated, session, false, true);
         }
 
         /// store() for a table row: a value longer than Config.text_bytes
         /// stays out of line, and the Database moves it into its value heap
         /// right before the row version is created (value-heap lane).
         pub fn storeValue(column: *const V.Column, evaluated: V.Cell, session: *const value.Session) Error!V.Cell {
-            return storeAs(column, evaluated, session, true);
+            return storeAs(column, evaluated, session, true, true);
         }
 
-        fn storeAs(column: *const V.Column, evaluated: V.Cell, session: *const value.Session, out_of_line: bool) Error!V.Cell {
+        /// storeValue of a query's output of the column's own type (CREATE
+        /// TABLE AS, a materialized view): a domain's values are taken as
+        /// they are, as PostgreSQL does without a CoerceToDomain (an outer
+        /// join may have made one of a NOT NULL domain null).
+        pub fn storeOutput(column: *const V.Column, evaluated: V.Cell, session: *const value.Session) Error!V.Cell {
+            return storeAs(column, evaluated, session, true, false);
+        }
+
+        fn storeAs(column: *const V.Column, evaluated: V.Cell, session: *const value.Session, out_of_line: bool, constrain: bool) Error!V.Cell {
             var cell = evaluated;
             switch (column.data_type) {
                 .text, .name => if (cell != .null_value and cell != .text) {
@@ -61,7 +69,7 @@ pub fn Dml(comptime config: types.Config) type {
             (if (out_of_line and session.max_value_bytes != 0) V.validateValue(column, &cell) else V.validate(column, &cell)) catch |err| return storeFailure(session, column, err);
             // A domain column's value passes the domain's constraints
             // (CoerceToDomain; domains lane, B11 wave 6).
-            if (column.domain != 0) try value.checkDomain(session, column.domain, &cell);
+            if (constrain and column.domain != 0) try value.checkDomain(session, column.domain, &cell);
             return cell;
         }
 
@@ -260,7 +268,9 @@ pub fn Dml(comptime config: types.Config) type {
         pub fn appendValue(report: *messages.Report, session: *const value.Session, cell: *const V.Cell, limit: usize) void {
             if (cell.* == .null_value) return report.append(.detail, "null");
             if (report.scratch.len < Io.format_bytes) return;
-            const text = Io.format(cell, false, session, report.scratch) catch return;
+            // A compressed column value of a stored row shows as itself.
+            const shown = Io.unpacked(cell.*, session) catch cell.*;
+            const text = Io.format(&shown, false, session, report.scratch) catch return;
             if (limit != 0 and text.len > limit) {
                 report.append(.detail, text[0..messages.utf8Prefix(text, limit)]);
                 return report.append(.detail, "...");

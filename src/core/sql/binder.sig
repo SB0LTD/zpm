@@ -54,6 +54,9 @@ const IC = @import("index_catalog.sig");
 const EX = @import("extensions.sig");
 const join_hash = @import("join_hash.sig");
 const RS = @import("rel_settings.sig");
+const compression = @import("compression.sig");
+const compression_store = @import("compression_store.sig");
+const compression_bind = @import("compression_bind.sig");
 const operator_catalog = @import("operator_catalog.sig");
 const server_sets = @import("server_sets.sig");
 const Error = types.Error;
@@ -1736,6 +1739,7 @@ pub fn Binder(comptime config: types.Config) type {
                 };
                 item = next;
             }
+            try sealCompressed(context);
         }
 
         pub const no_cte: u8 = 0xff;
@@ -11422,6 +11426,7 @@ pub fn Binder(comptime config: types.Config) type {
             try typeExpr(&sub, &scope, id);
             try booleanArgument(&sub, id);
             markStoredSources(&sub, id, -1);
+            try sealCompressed(&sub);
             return id;
         }
 
@@ -11567,6 +11572,7 @@ pub fn Binder(comptime config: types.Config) type {
             for (entry.constraints[0..entry.constraint_count], 0..) |*constraint, position| {
                 if (constraint.kind == .check and flags[position] and !constraint.not_enforced) checks[position] = try bindCheckText(context, constraint.expression.slice(), index);
             }
+            try sealCompressed(context);
         }
 
         /// The flagged generated columns of a table, bound for its rows
@@ -11577,6 +11583,7 @@ pub fn Binder(comptime config: types.Config) type {
             for (entry.columns[0..entry.column_count], 0..) |*column, position| {
                 if (column.default_kind == .generated and flags[position]) generated[position] = try bindExpressionText(context, column, index, storedSource(index, position));
             }
+            try sealCompressed(context);
         }
 
         /// CHECK expressions of a table definition just written to storage
@@ -11849,7 +11856,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// SET STATISTICS / STORAGE / COMPRESSION (ddl-alter): PostgreSQL's
-        /// checks; nothing is stored.
+        /// checks (bindSettings keeps the last two).
         fn checkColumnOption(context: *const Context, table: []const u8, columns: []const V.Column, option: anytype) Error!void {
             // A column by number is an index's (ATExecSetStatistics, 0A000).
             if (option.option == .index_statistics) {
@@ -11865,7 +11872,9 @@ pub fn Binder(comptime config: types.Config) type {
                     .statistics => if (option.value < -1) return error.InvalidParameterValue,
                     // Fixed-length types "can only have storage PLAIN" (42804).
                     .storage_external, .storage_extended, .storage_main => if (!varlenaColumn(column.data_type)) return error.TypeMismatch,
-                    .storage_plain, .storage_default, .compression_pglz, .compression_lz4, .compression_default, .index_statistics => {},
+                    // GetAttributeCompression.
+                    .compression_pglz, .compression_lz4 => try compressible(context, column),
+                    .storage_plain, .storage_default, .compression_default, .index_statistics => {},
                 }
                 return;
             }
@@ -11883,6 +11892,35 @@ pub fn Binder(comptime config: types.Config) type {
                 .storage_default => 0,
                 else => null,
             };
+        }
+
+        /// The attcompression letter SET COMPRESSION gives (0: DEFAULT);
+        /// null for an option other than COMPRESSION.
+        fn compressionLetter(option: Ast.ColumnOption) ?u8 {
+            return switch (option) {
+                .compression_pglz => 'p',
+                .compression_lz4 => 'l',
+                .compression_default => 0,
+                else => null,
+            };
+        }
+
+        /// A fixed-length type has no compression method (0A000).
+        fn compressible(context: *const Context, column: *const V.Column) Error!void {
+            if (varlenaColumn(column.data_type)) return;
+            return fail(context, error.UnsupportedStatement).message("column data type {s} does not support compression", .{typeDisplayName(types.typeOfData(column.data_type))}).raise();
+        }
+
+        /// A column's attcompression setting: p, l, or 0.
+        fn columnCompression(context: *const Context, oid: u32, attnum: usize) u8 {
+            const pool = context.rel_options orelse return 0;
+            const letter = compression_store.setting(pool.find(oid), attnum);
+            return if (letter == compression_store.default_letter) 0 else letter;
+        }
+
+        fn compressionName(letter: u8) []const u8 {
+            const method = compression.Method.fromLetter(letter) orelse return "???";
+            return method.name();
         }
 
         /// A column's attstorage: its stored setting (rel_settings "s"),
@@ -13369,11 +13407,6 @@ pub fn Binder(comptime config: types.Config) type {
             // CoerceToDomain (domains lane): a domain's non-default
             // collation is the result's (implicit) unless the input's is
             // explicit, as parse_collate.c.
-            if (n.kind == .cast and n.domain_cast and n.nominal == 0 and !n.boolean and merged.state != .explicit and collation.collatable(n.ty)) {
-                // information_schema's character_data and yes_or_no.
-                n.collation = collation.c_oid;
-                n.collation_state = .implicit;
-            }
             if (n.kind == .cast and n.domain_cast and n.nominal != 0 and merged.state != .explicit and collation.collatable(n.ty)) {
                 const domain_collation = domainCollation(context, if (n.nominal_array) n.nominal - 1 else n.nominal);
                 if (domain_collation != 0) {
@@ -13385,6 +13418,8 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// A version-2 domain's collation (0: its base type's).
         fn domainCollation(context: *const Context, oid: u32) u32 {
+            // information_schema's character_data and yes_or_no.
+            if (information_schema.domainOf(oid)) |domain| return if (information_schema.domainCollates(domain)) collation.c_oid else 0;
             const objects = compositeCatalog(context) orelse return 0;
             const index = objects.byOid(.domain, oid, context.snapshot) orelse return 0;
             const domain = &objects.items[index].domain;
@@ -15778,7 +15813,9 @@ pub fn Binder(comptime config: types.Config) type {
             const id = try P.parseExpression(text, context.pool);
             const scope = tableScope(&sub, table);
             try typeExpr(&sub, &scope, id);
-            return if (immutableExpression(&sub, id, false)) id else null;
+            if (!immutableExpression(&sub, id, false)) return null;
+            try sealCompressed(&sub);
+            return id;
         }
 
         fn bindIndexText(context: *const Context, text: []const u8, table: usize, predicate: bool) Error!u16 {
@@ -16747,6 +16784,7 @@ pub fn Binder(comptime config: types.Config) type {
                     for (entry.columns[0..entry.column_count], 0..) |*column, position| {
                         if (out.count == config.columns) return over(context, .columns, error.ColumnCapacity);
                         out.targets[out.count] = try context.pool.add(.{ .kind = .column, .relation = relation, .column = @intCast(position), .ty = types.typeOfData(column.data_type), .typmod = column.typmod });
+                        if (column.not_null_state.packs) compression_bind.mark(context.pool, context.node(out.targets[out.count]));
                         out.names[out.count] = column.name;
                         out.types[out.count] = column.data_type;
                         out.typmods[out.count] = if (context.session.tsql == .identity and column.domain != 0) tsqlIdentity(context, column.domain) orelse column.typmod else column.typmod;
@@ -18437,6 +18475,15 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn userColumnType(context: *const Context, definition: *const Ast.ColumnDef, column: *V.Column) Error!void {
             if (definition.typmod >= 0 and (try userTypeLookup(context, definition.user_type, definition.user_type_schema, .base_type, false)) == null) return error.UnsupportedStatement;
+            if (informationDomainNamed(context, definition.user_type, definition.user_type_schema)) |domain| {
+                // One of information_schema's own domains, or an array of it.
+                const base = types.dataTypeOf(information_schema.domainType(domain));
+                column.data_type = if (definition.user_array) types.arrayData(base) orelse return error.UnsupportedStatement else base;
+                column.domain = information_schema.domainOid(domain) + @intFromBool(definition.user_array);
+                column.typmod = information_schema.domainTypmod(domain);
+                if (column.collation == 0 and information_schema.domainCollates(domain)) column.collation = collation.c_oid;
+                return;
+            }
             if (try userTypeLookup(context, definition.user_type, definition.user_type_schema, .domain, true)) |index| {
                 const object = &compositeCatalog(context).?.items[index];
                 const info = object.domain;
@@ -18732,39 +18779,46 @@ pub fn Binder(comptime config: types.Config) type {
             return true;
         }
 
-        /// A cast to one of information_schema's own domains, which are not
-        /// user types: the base type's cast and typmod; those with a CHECK
-        /// or a collation keep CoerceToDomain (`integer` holds the domain,
-        /// `nominal` 0). false for any other name.
-        fn bindInformationDomain(context: *const Context, n: *ast.Node) Error!bool {
-            if (context.dialect != .postgres or n.name.len == 0) return false;
-            const name = toName(context, n.name);
-            const domain = information_schema.domainNamed(name.slice()) orelse return false;
-            if (n.qualifier.len == 0) {
+        /// The one of information_schema's own domains a (qualified) type
+        /// name denotes, or null.
+        fn informationDomainNamed(context: *const Context, name_ident: ast.Ident, qualifier: ast.Ident) ?information_schema.Domain {
+            if (context.dialect != .postgres or name_ident.len == 0) return null;
+            const name = toName(context, name_ident);
+            const domain = information_schema.domainNamed(name.slice()) orelse return null;
+            if (qualifier.len == 0) {
                 // The search path's first schema with a type of that name.
-                if (!context.routine_path_known) return false;
+                if (!context.routine_path_known) return null;
                 const user_types = compositeCatalog(context);
                 for (context.relation_path orelse context.routine_path) |candidate| {
-                    if (candidate == information_schema_namespace) break;
-                    if (user_types) |objects| if (objects.userTypeNameTaken(candidate, name.slice(), context.snapshot)) return false;
-                    if (tableRowTypeIn(context, candidate, name.slice()) != null) return false;
-                } else return false;
-            } else if (!types.same(toName(context, n.qualifier).slice(), "information_schema")) return false;
+                    if (candidate == information_schema.namespace) break;
+                    if (user_types) |objects| if (objects.userTypeNameTaken(candidate, name.slice(), context.snapshot)) return null;
+                    if (tableRowTypeIn(context, candidate, name.slice()) != null) return null;
+                } else return null;
+            } else if (!types.same(toName(context, qualifier).slice(), "information_schema")) return null;
+            return domain;
+        }
+
+        /// A cast to one of information_schema's own domains, which are no
+        /// catalog objects; false for any other name.
+        fn bindInformationDomain(context: *const Context, n: *ast.Node) Error!bool {
+            const domain = informationDomainNamed(context, n.name, n.qualifier) orelse return false;
+            try setInformationDomain(n, domain);
+            return true;
+        }
+
+        /// The base type's cast and typmod; those with a CHECK or a
+        /// collation keep CoerceToDomain. The value's type is the domain,
+        /// or with `star` its array type (`nominal`).
+        fn setInformationDomain(n: *ast.Node, domain: information_schema.Domain) Error!void {
             const base = information_schema.domainType(domain);
             n.cast_type = if (n.star) types.arrayType(base) orelse return error.UnsupportedStatement else base;
             n.typmod = information_schema.domainTypmod(domain);
             n.domain_cast = information_schema.domainChecks(domain);
             n.boolean = false;
-            n.nominal = 0;
-            n.nominal_array = false;
-            n.integer = @intFromEnum(domain);
-            return true;
+            n.nominal = information_schema.domainOid(domain) + @intFromBool(n.star);
+            n.nominal_array = n.star;
+            n.integer = 0;
         }
-
-        const information_schema_namespace = blk: {
-            for (catalog.namespaces) |namespace| if (std.mem.eql(u8, namespace.name, "information_schema")) break :blk namespace.oid;
-            unreachable;
-        };
 
         /// A cast to an enum type (domains lane, B11 wave 6): enum_value with
         /// the type's OID as typmod (`[]`: its array type).
@@ -18852,6 +18906,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// Whether user type OID `oid` is a domain's array type.
         fn domainArrayType(context: *const Context, oid: u32) bool {
+            if (oid < catalog_objects.first_oid) return information_schema.arrayDomainOf(oid) != null;
             const user_types = compositeCatalog(context) orelse return false;
             if (user_types.byOid(.domain, oid, context.snapshot) != null) return false;
             return oid > catalog_objects.first_oid and user_types.byOid(.domain, oid - 1, context.snapshot) != null;
@@ -18891,6 +18946,8 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// The domain (or `domain[]`) a value or column names, else `ty`.
         fn nominalTypeName(context: *const Context, oid: u32, ty: ast.Type, out: *[128]u8) []const u8 {
+            if (information_schema.domainOf(oid) orelse information_schema.arrayDomainOf(oid)) |domain|
+                return std.fmt.bufPrint(out, "information_schema.{s}{s}", .{ information_schema.domainName(domain), if (information_schema.arrayDomainOf(oid) != null) "[]" else "" }) catch typeDisplayName(ty);
             if (oid != 0) if (compositeCatalog(context)) |user_types| {
                 const array = domainArrayType(context, oid);
                 if (user_types.byOid(.domain, if (array) oid - 1 else oid, context.snapshot)) |index|
@@ -19186,6 +19243,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (out.count == config.columns) return over(context, .columns, error.ColumnCapacity);
                         const data_type = projectedDataType(context, column.data_type);
                         const id = try context.pool.add(.{ .kind = .column, .column = @intCast(index), .ty = types.typeOfData(data_type), .typmod = column.typmod, .nominal = column.domain });
+                        if (column.not_null_state.packs) compression_bind.mark(context.pool, context.node(id));
                         if (column.domain != 0 and domainArrayType(context, column.domain)) {
                             context.node(id).nominal_array = true;
                             if (!out.has_nominal_types) @memset(&out.nominal_types, .{});
@@ -19337,7 +19395,10 @@ pub fn Binder(comptime config: types.Config) type {
                 if (stored != 0) return stored;
                 return collation.typeCollation(ty);
             }
-            if (rel.view == null and rel.plan != none) return planColumnCollation(context, &plansOf(context).items[rel.plan], column, ty);
+            if (rel.view) |view| {
+                // information_schema's character_data and yes_or_no.
+                if (catalog.viewColumns(view)[column].domain) |domain| if (information_schema.domainCollates(domain)) return collation.c_oid;
+            } else if (rel.plan != none) return planColumnCollation(context, &plansOf(context).items[rel.plan], column, ty);
             return collation.typeCollation(ty);
         }
 
@@ -19496,6 +19557,26 @@ pub fn Binder(comptime config: types.Config) type {
             return @intCast(typed.typmod);
         }
 
+        /// The information_schema domain a system view's column is of (0:
+        /// none, as in every pg_catalog relation).
+        fn viewColumnDomain(view: catalog.View, column: usize) u32 {
+            const domain = catalog.viewColumns(view)[column].domain orelse return 0;
+            return information_schema.domainOid(domain);
+        }
+
+        /// The domain of a derived column: a FROM subquery's or view's
+        /// output column keeps its expression's (exprType of the Var), a
+        /// routine's result column its declared one. A CTE's columns, which
+        /// may still be binding, and a set operation's (a partitioned
+        /// table is one of all its partitions: too long a walk for every
+        /// column reference) report their base types.
+        fn derivedColumnDomain(context: *const Context, rel: *const Relation, column: usize) u32 {
+            if (rel.plan == none or rel.cte != no_cte) return 0;
+            const plan = &plansOf(context).items[rel.plan];
+            if (plan.series != .none or plan.function != none) return functionColumnDomain(context, rel, column);
+            return if (plan.set_op != .none) 0 else outputDomain(context, plan, column);
+        }
+
         /// The domain of a routine's result column in FROM (domain-routines
         /// lane): its OUT parameter's or result type's; 0 for others.
         fn functionColumnDomain(context: *const Context, rel: *const Relation, column: usize) u32 {
@@ -19570,11 +19651,12 @@ pub fn Binder(comptime config: types.Config) type {
                 n.kind = .column;
                 n.ty = relationColumnType(context, rel, column);
                 n.typmod = relationColumnTypmod(context, rel, column);
+                markCompressed(context, rel, column, n);
                 // A regclass (regtype, ...) column of a table or FROM item
                 // keeps printing names.
                 if (n.ty == .oid and rel.view == null) n.reg = ast.regKind(n.typmod);
                 // A domain column's values are named by the domain.
-                n.nominal = if (rel.view == null) if (rel.table) |index| context.tables[index].columns[column].domain else functionColumnDomain(context, rel, column) else 0;
+                n.nominal = if (rel.view) |view| viewColumnDomain(view, column) else if (rel.table) |index| context.tables[index].columns[column].domain else derivedColumnDomain(context, rel, column);
                 n.nominal_array = n.nominal != 0 and domainArrayType(context, n.nominal);
                 // A secured family's hidden tableoid is no column of the table.
                 const hidden = rel.family_tableoid and column + 1 == plansOf(context).items[rel.plan].count;
@@ -19604,6 +19686,20 @@ pub fn Binder(comptime config: types.Config) type {
                     def.path_used = true;
                 }
             }
+        }
+
+        /// Marks a reference to a table's column that may hold compressed
+        /// values (compression_bind.sig).
+        inline fn markCompressed(context: *const Context, rel: *const Relation, column: usize, n: *ast.Node) void {
+            if (rel.view != null) return;
+            const index = rel.table orelse return;
+            if (context.tables[index].columns[column].not_null_state.packs) compression_bind.mark(context.pool, n);
+        }
+
+        /// The bound references to compressed columns, made ready to run:
+        /// the last step of binding anything that is evaluated.
+        pub inline fn sealCompressed(context: *const Context) Error!void {
+            if (context.pool.compressed) try compression_bind.seal(context.pool, context.plans);
         }
 
         fn columnNode(context: *const Context, scope: *const Scope, relation: usize, column: usize) Error!u16 {
@@ -20083,13 +20179,16 @@ pub fn Binder(comptime config: types.Config) type {
         /// CoerceToDomain of a bound value: a cast to the domain (or domain
         /// array type) `typed.domain` over it.
         fn domainCoercion(context: *const Context, id: u16, typed: *const routine_types.ValueType) Error!u16 {
-            const user_types = compositeCatalog(context) orelse return error.UnsupportedStatement;
             const array = typed.kind == .domain_array;
             const oid = if (array) typed.domain - 1 else typed.domain;
-            const index = user_types.byOid(.domain, oid, context.snapshot) orelse return error.UndefinedObject;
+            const own = information_schema.domainOf(oid);
+            const index = if (own != null) 0 else blk: {
+                const user_types = compositeCatalog(context) orelse return error.UnsupportedStatement;
+                break :blk user_types.byOid(.domain, oid, context.snapshot) orelse return error.UndefinedObject;
+            };
             const cast_id = try context.pool.add(.{ .kind = .cast, .a = id, .star = array });
             const n = context.node(cast_id);
-            try setDomainCast(context, n, index);
+            if (own) |domain| try setInformationDomain(n, domain) else try setDomainCast(context, n, index);
             n.ty = n.cast_type;
             n.constant = false;
             castCollation(context, cast_id, id);
@@ -20671,10 +20770,12 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.kind == .function and n.window != none) return error.WindowingError;
             const column = target orelse {
                 if (n.ty == .unknown) try coerce(context, id, .text);
+                try sealCompressed(context);
                 return id;
             };
             const bound = try assignment(context, id, column);
             if (column.data_type == .boolean and context.node(bound).ty != .boolean) return error.TypeMismatch;
+            try sealCompressed(context);
             return bound;
         }
 
@@ -20690,12 +20791,18 @@ pub fn Binder(comptime config: types.Config) type {
             const n = context.node(id);
             if (n.kind == .aggregate) return error.GroupingError;
             if (n.kind == .function and n.window != none) return error.WindowingError;
-            if (n.ty == .record or n.ty == .unknown) return assignment(context, id, target);
+            if (n.ty == .record or n.ty == .unknown) {
+                const bound = try assignment(context, id, target);
+                try sealCompressed(context);
+                return bound;
+            }
             n.next = none;
             const row = try context.pool.add(.{ .kind = .row_constructor, .b = id, .ty = .record, .typmod = -1 });
             context.node(row).constant = isConstant(context, id);
             try context.pool.raise(row, id);
-            return assignment(context, row, target);
+            const bound = try assignment(context, row, target);
+            try sealCompressed(context);
+            return bound;
         }
 
         /// `schema.table.column` (B11 wave 5): the relation must be an
@@ -24066,6 +24173,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const left = outputDomain(context, &plans.items[p.left], column);
                 return if (left != 0 and left == outputDomain(context, &plans.items[p.right], column)) left else 0;
             }
+            if (p.values != none or p.function != none) return 0;
             if (column >= p.count or column >= p.targets.len or p.targets[column] == none) return 0;
             return context.node(p.targets[column]).nominal;
         }
@@ -28412,6 +28520,7 @@ pub fn Binder(comptime config: types.Config) type {
                 }
             }
             if(context.describe_only) return;
+            try sealCompressed(context);
             try planOutputDemand(context,bound);
             try validatePlannedExpressions(context,bound);
             if(context.plans) |plans| for(plans.items[0..plans.len],0..) |*plan,index| {
@@ -29256,6 +29365,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (create.partition_of) |parent| try bindPartitionOf(context, create, table_name, namespace, parent, bound) else try bindCreateAs(context, create, table_name, namespace, bound);
                         if (bound.* == .create_table) {
                             bound.create_table.extras.on_commit = on_commit;
+                            if (create.partition_of != null) try createCompression(context, create, bound.create_table, &reloptions);
                             bound.create_table.extras.reloptions = reloptions;
                             if (create.partition_of != null) bound.create_table.plain_definition = plain;
                         }
@@ -29405,6 +29515,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     out.extras.on_commit = on_commit;
                     try createStorage(context, create, out, &reloptions);
+                    try createCompression(context, create, out, &reloptions);
                     if (create.foreign) {
                         try foreignTable(context, create, &reloptions);
                         out.extras.relkind = 'f';
@@ -31457,6 +31568,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .replica_identity => true,
                 // The method its later partitions take (no recursion).
                 .set_access_method => true,
+                // So for the compression method.
+                .column_option => |*option| compressionLetter(option.option) != null,
                 .validate_constraint => |ident| blk: {
                     const keyed = &context.tables[index];
                     const name = toName(context, ident);
@@ -31495,9 +31608,12 @@ pub fn Binder(comptime config: types.Config) type {
             var sets_defaults = alter.actions.len != 0;
             var has_legacy_options = false;
             for (context.pool.actionsOf(alter.actions)) |*action| {
-                // SET STATISTICS / COMPRESSION store nothing either; SET
-                // STORAGE of a plain table is kept (attstorage, bindSettings).
-                const kept_storage = action.* == .column_option and kind == 'r' and storageLetter(action.column_option.option) != null;
+                // SET STATISTICS stores nothing either; SET STORAGE of a
+                // plain table is kept (attstorage, bindSettings).
+                // So is a table's compression method; a materialized view's
+                // is only checked (docs/SQL_COMPRESSION.md).
+                const kept_storage = action.* == .column_option and ((kind == 'r' and storageLetter(action.column_option.option) != null) or
+                    ((kind == 'r' or kind == 'p') and compressionLetter(action.column_option.option) != null));
                 const legacy = action.* == .legacy_attribute_options or (action.* == .column_option and !kept_storage) or
                     (action.* == .column_settings and attverOnly(alter, context, &action.column_settings));
                 has_legacy_options = has_legacy_options or legacy;
@@ -32826,7 +32942,8 @@ pub fn Binder(comptime config: types.Config) type {
             var any = current.len != 0;
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
                 .set_persistence, .table_options, .cluster_on, .without_cluster, .set_access_method, .replica_identity, .column_settings, .of_type, .not_of => any = true,
-                .column_option => |*option| any = any or storageLetter(option.option) != null,
+                .column_option => |*option| any = any or storageLetter(option.option) != null or compressionLetter(option.option) != null,
+                .add_column => |*added| any = any or added.column.storage != 0 or added.column.compression != 0,
                 else => {},
             };
             if (!any) return;
@@ -32848,6 +32965,13 @@ pub fn Binder(comptime config: types.Config) type {
                 if (RS.columnSetting(list.slice(), position + 1, 's') == null) continue;
                 var next = Step.swap(&lists, &which, &list);
                 try RS.putColumnSetting(list.slice(), position + 1, 's', null, &next);
+                list = next;
+            }
+            // Its compression method goes when the new type has none.
+            for (out.columns[0..out.count], 0..) |*column, position| {
+                if (varlenaColumn(column.data_type) or compression_store.setting(list.slice(), position + 1) == 0) continue;
+                var next = Step.swap(&lists, &which, &list);
+                try RS.putColumnSetting(list.slice(), position + 1, 'c', null, &next);
                 list = next;
             }
             var method_set = false;
@@ -32877,6 +33001,36 @@ pub fn Binder(comptime config: types.Config) type {
                     var next = Step.swap(&lists, &which, &list);
                     try RS.putColumnSetting(list.slice(), position + 1, 's', if (letter == 0 or letter == own) null else &[_]u8{letter}, &next);
                     list = next;
+                } else if (compressionLetter(option.option)) |letter| {
+                    // ATExecSetCompression, which never recurses.
+                    if (context.family_target != null) continue;
+                    const column_name = toName(context, option.column);
+                    const position = alterColumn(out, column_name.slice()) orelse
+                        return missingAttribute(context, out.name.slice(), column_name.slice());
+                    // DEFAULT leaves a column without a method alone, and
+                    // hands one that has it to default_toast_compression.
+                    const chosen = if (letter != 0) letter else compression_store.default_letter;
+                    if (letter == 0 and compression_store.setting(list.slice(), position + 1) == 0) continue;
+                    var next = Step.swap(&lists, &which, &list);
+                    try RS.putColumnSetting(list.slice(), position + 1, 'c', &[_]u8{chosen}, &next);
+                    list = next;
+                },
+                // ADD COLUMN ... STORAGE s COMPRESSION m.
+                .add_column => |*added| {
+                    if (added.column.storage == 0 and added.column.compression == 0) continue;
+                    const position = alterColumn(out, toName(context, added.column.name).slice()) orelse continue;
+                    const column = &out.columns[position];
+                    if (added.column.storage != 0 and added.column.storage != types.typeStorage(column.data_type)) {
+                        var next = Step.swap(&lists, &which, &list);
+                        try RS.putColumnSetting(list.slice(), position + 1, 's', &[_]u8{added.column.storage}, &next);
+                        list = next;
+                    }
+                    if (added.column.compression != 0) {
+                        try compressible(context, column);
+                        var next = Step.swap(&lists, &which, &list);
+                        try RS.putColumnSetting(list.slice(), position + 1, 'c', &[_]u8{added.column.compression}, &next);
+                        list = next;
+                    }
                 },
                 .set_persistence => |unlogged| {
                     const own = tablePersistence(context, entry);
@@ -33242,6 +33396,60 @@ pub fn Binder(comptime config: types.Config) type {
                 reloptions.bytes[reloptions.len] = 0;
                 reloptions.len += 1;
             }
+        }
+
+        /// attcompression of a new table's columns (MergeAttributes,
+        /// expandTableLikeClause): the parents' and the LIKE INCLUDING
+        /// COMPRESSION sources' methods (which must agree, 42804), then the
+        /// column's own clause.
+        fn createCompression(context: *const Context, create: *const Ast.CreateTable, out: *const Create, reloptions: *S.RelOptions) Error!void {
+            var slots: [3 + ast.inherit_more]usize = undefined;
+            var count: usize = 0;
+            if (create.partition_of) |parent| {
+                slots[0] = try resolveQualified(context, parent.schema, parent.name);
+                count = 1;
+            }
+            if (create.inherits != null) {
+                var parent_slots: [1 + ast.inherit_more]usize = undefined;
+                for (try inheritParents(context, create, out.namespace, &parent_slots)) |slot| {
+                    slots[count] = slot;
+                    count += 1;
+                }
+            }
+            for ([_]?Ast.Like{ create.like, create.like_more }) |maybe| if (maybe) |like| if (like.compression) {
+                slots[count] = (try resolveRelation(context, like.table.schema, like.table.name)).slot;
+                count += 1;
+            };
+            for (out.columns[0..out.count], 0..) |*column, position| {
+                const name = column.name.slice();
+                var letter: u8 = 0;
+                for (slots[0..count]) |slot| {
+                    const source = &context.tables[slot];
+                    const at = definitionColumn(source.columns[0..source.column_count], name) orelse continue;
+                    const own = columnCompression(context, source.oid, @as(usize, at) + 1);
+                    try sameCompression(context, name, letter, own);
+                    if (own != 0) letter = own;
+                }
+                for (context.pool.columnDefsOf(create.columns)) |*definition| {
+                    if (definition.compression == 0 or !types.same(toName(context, definition.name).slice(), name)) continue;
+                    try compressible(context, column);
+                    try sameCompression(context, name, letter, definition.compression);
+                    letter = definition.compression;
+                }
+                if (letter == 0) continue;
+                var bytes: [S.reloptions_capacity]u8 = undefined;
+                var next: RS.Builder = .{ .out = &bytes };
+                RS.putColumnSetting(reloptions.slice(), position + 1, 'c', &[_]u8{letter}, &next) catch
+                    return fail(context, error.ProgramLimitExceeded).message("the storage parameters of one table take more than {d} bytes (a limit of the engine with no option of its own)", .{S.reloptions_capacity}).raise();
+                @memcpy(reloptions.bytes[0..next.len], next.slice());
+                reloptions.len = @intCast(next.len);
+            }
+        }
+
+        fn sameCompression(context: *const Context, name: []const u8, first: u8, second: u8) Error!void {
+            if (first == 0 or second == 0 or first == second) return;
+            return fail(context, error.TypeMismatch).message("column \"{s}\" has a compression method conflict", .{name})
+                .detail("{s} versus {s}", .{ compressionName(first), compressionName(second) }).raise();
         }
 
         fn sourceColumn(context: *const Context, parents: []const usize, source: InheritedSource) *const V.Column {
@@ -36108,6 +36316,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             try typeExpr(context, &scope, id);
             try booleanArgument(context, id);
+            try sealCompressed(context);
             return id;
         }
 
@@ -36183,6 +36392,8 @@ pub fn Binder(comptime config: types.Config) type {
                 // A domain-typed output column needs USAGE on its domain
                 // (BuildDescForRelation; test11a, round 15).
                 const domain = outputDomain(context, plan, index);
+                // The column is of the domain, or its array type.
+                if (context.dialect == .postgres) column.domain = domain;
                 if (domain != 0) if (context.type_usage) |usage| if (context.dialect == .postgres)
                     try usage.check(usage.ptr, domain, plan.tys[index], typmod, false, context.snapshot);
                 if (index < create.as_columns.len) column.name = toName(context, context.pool.namesOf(create.as_columns)[index]);
@@ -36587,6 +36798,7 @@ pub fn Binder(comptime config: types.Config) type {
                             const ty = relationColumnType(context, rel, column);
                             const typmod = relationColumnTypmod(context, rel, column);
                             result.targets[result.count] = try context.pool.add(.{ .kind = .column, .relation = @intCast(relation), .column = @intCast(column), .ty = ty, .typmod = typmod });
+                            markCompressed(context, rel, column, context.node(result.targets[result.count]));
                             result.names[result.count] = literalName(relationColumnName(context, rel, column));
                             result.types[result.count] = types.dataTypeOf(ty);
                             result.typmods[result.count] = typmod;
@@ -37941,6 +38153,7 @@ pub fn Binder(comptime config: types.Config) type {
                 try validatePlannedStored(context,&seen,index,&out.defaults);
                 try validatePlannedStored(context,&seen,index,&out.generated);
             }
+            try sealCompressed(context);
             return out;
         }
     };

@@ -14,7 +14,8 @@
 //!                       (its operator class's option)
 //!   "\x02<n>:<option>"  attoptions item "<option>" of column number n
 //!   "\x03<n>:s=<c>"     attstorage of column n (p, e, m, x)
-//!   "\x03<n>:c=<c>"     attcompression of column n (p pglz, l lz4)
+//!   "\x03<n>:c=<c>"     attcompression of column n (p pglz, l lz4; d: DEFAULT
+//!                       written over a method, compression_store.sig)
 //!   "\x03<n>:t=<v>"     attstattarget of column n
 //!   "\x01f=<oid>"       a foreign table's server
 //!   "\x04<name>=<v>"    an option of a foreign table (ftoptions)

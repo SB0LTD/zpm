@@ -61,6 +61,7 @@ const types = @import("types.sig");
 const value_module = @import("value.sig");
 const privilege_graph = @import("privilege_graph.sig");
 const routine_types = @import("routine_types.sig");
+const information_schema = @import("information_schema.sig");
 const execute_privilege = @import("catalog_objects.sig").priv_execute;
 const storage = @import("storage.sig");
 const polymorphic = @import("polymorphic.sig");
@@ -1508,7 +1509,7 @@ pub fn Catalog(comptime config: types.Config) type {
 
         /// Whether `oid` names no built-in type (a composite type).
         pub fn userTypeOid(oid: u32) bool {
-            return types.typeFromOid(oid) == null and oid >= 16384 and oid != 0xffffffff;
+            return types.typeFromOid(oid) == null and ((oid >= 16384 and oid != 0xffffffff) or information_schema.domainTypeOid(oid));
         }
 
         /// Every user type a routine's signature names is live: a composite

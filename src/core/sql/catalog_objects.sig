@@ -58,6 +58,7 @@
 //! through the database's roleLogin API.
 const types = @import("types.sig");
 const row_types = @import("row_types.sig");
+const information_schema = @import("information_schema.sig");
 const row_versions = @import("row_versions.sig");
 const storage = @import("storage.sig");
 const lexer = @import("lexer.sig");
@@ -4797,7 +4798,8 @@ pub fn Objects(comptime config: types.Config) type {
             for (&self.items) |*o| if (userType(o.kind) and o.target == namespace and visible(o, snap)) {
                 if (types.same(o.name.slice(), name) or types.same(o.arrayName(), name)) return true;
             };
-            return false;
+            // information_schema's own domains are no stored objects.
+            return namespace == information_schema.namespace and information_schema.domainTypeNamed(name) != null;
         }
 
         pub fn pendingUserTypeName(self: *const Self, namespace: u32, name: []const u8, snap: storage.Snapshot) ?u16 {
@@ -5895,7 +5897,7 @@ pub fn Objects(comptime config: types.Config) type {
                 if (fields.bytes[0] == 0) {
                     if (fields.bytes.len < composite_domain_prefix + 1) return error.InvalidChangeRecord;
                     const domain = fieldWord(fields.bytes[1..]);
-                    if (domain < first_oid or domain > 0x7fffffff) return error.InvalidChangeRecord;
+                    if ((domain < first_oid and !information_schema.domainTypeOid(domain)) or domain > 0x7fffffff) return error.InvalidChangeRecord;
                     prefix = composite_domain_prefix;
                 }
                 const name_len: usize = fields.bytes[prefix];
@@ -6105,6 +6107,7 @@ pub fn Objects(comptime config: types.Config) type {
 
             /// A live domain's array type (domain-routines lane: VARIADIC).
             pub fn domainArrayLive(self: *const Overlay, oid: u32) bool {
+                if (information_schema.arrayDomainOf(oid) != null) return true;
                 return oid > first_oid and !self.liveOid(.domain, oid) and self.liveOid(.domain, oid - 1);
             }
 
@@ -6122,6 +6125,8 @@ pub fn Objects(comptime config: types.Config) type {
             /// A live domain, or a live domain's array type (domains lane:
             /// domain table columns).
             pub fn domainTypeLive(self: *const Overlay, oid: u32) bool {
+                // information_schema's own domains always are.
+                if (information_schema.domainTypeOid(oid)) return true;
                 return self.liveOid(.domain, oid) or (oid > first_oid and self.liveOid(.domain, oid - 1));
             }
 

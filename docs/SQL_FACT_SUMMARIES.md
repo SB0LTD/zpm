@@ -238,9 +238,12 @@ sends to MVCC.
 
 Writers never wait. A writer takes an entry with the builder's try-lock and,
 if a reader or builder holds it, leaves it at its old sequence, which no
-reader matches once the table moves. RamSQL publishes under its data gate,
-which no reader holds during publication, so no reader observes a half-applied
-commit, of the projection or of a summary. A builder that races a commit
+reader matches once the table moves. RamSQL publishes while no reader of the
+tables it changes holds its data gate
+([SQL_PUBLISH_BESIDE_READERS.md](SQL_PUBLISH_BESIDE_READERS.md)), so no reader
+observes a half-applied commit, of the projection or of a summary. A reader of
+other tables may be in, and may build or replace an entry at the same time:
+the entry's lock keeps the two apart. A builder that races a commit
 already discards its result (it publishes only if the sequence did not move).
 
 ### Not a read cache

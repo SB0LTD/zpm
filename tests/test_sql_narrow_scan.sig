@@ -215,7 +215,7 @@ fn checkDictionaries() !void {
     const codes = Db.textCodes(customers, 1) orelse return error.NarrowScanContract;
     try check(codes.count == 4);
     for (0..customers.scan_high) |slot| {
-        if (!live(customers, slot) or customers.scan_nonnull[slot] & 2 == 0) continue;
+        if (!live(customers, slot) or !Db.scanPresent(customers, 1, slot)) continue;
         const customer = Db.scanValue(customers, 0, slot);
         try check(std.mem.eql(u8, codes.text(codes.codes[slot]), segments[segmentOf(customer).?]));
     }

@@ -122,6 +122,9 @@ pub const Session = struct {
     /// The longest out-of-line value a statement may build (value-heap
     /// lane, B12 wave 7); 0 leaves Config.max_value_bytes.
     max_value_bytes: usize = 0,
+    /// The heap the statement's stored values lie in: it knows which of
+    /// them are compressed (unpacked). Set with max_value_bytes.
+    packed_values: ?*const @import("value_heap.sig").Heap = null,
     /// SQLite's meaning where it differs from PostgreSQL (an embedder's
     /// libsqlite3, e.g. Galaxy's; docs/sql.md "SQLite semantics"): LIMIT /
     /// OFFSET on a recursive WITH body stop the recursion, a WITH entry
@@ -1350,6 +1353,8 @@ pub fn Io(comptime config: types.Config) type {
         /// The *send functions (binary results, record_send).
         pub const Send = @import("binary_send.sig").Send(@This());
         pub const SessionValues = SessionType;
+        /// Calendar and time zone arithmetic (the MySQL codec's local times).
+        pub const Temporal = temporal;
         pub const typeInfo = types.typeInfo;
         pub const typeFromOid = types.typeFromOid;
         /// Array types (wire codecs): element types and in-cell arrays.
@@ -2103,6 +2108,36 @@ pub fn Io(comptime config: types.Config) type {
             const at = @intFromPtr(bytes.ptr);
             if (region.bytes.len != 0 and at >= base and at - base + bytes.len <= region.used) return V.Text.fromValueBytes(bytes);
             return V.Text.fromValueBytes(try region.copy(bytes));
+        }
+
+        /// `cell`, or the value a compressed one stands for, restored in the
+        /// statement value region (compression_store.sig). Only a reference
+        /// to a column with a compression method comes here.
+        pub fn unpacked(cell: V.Cell, session: *const Session) Error!V.Cell {
+            const heap = session.packed_values orelse return cell;
+            const stored = heap.packedValue(V.outOfLine(&cell) orelse return cell) orelse return cell;
+            return unpack(&cell, stored, session);
+        }
+
+        noinline fn unpack(cell: *const V.Cell, stored: []const u8, session: *const Session) Error!V.Cell {
+            const compression = @import("compression.sig");
+            const head = compression.header(stored) catch return corruptValue(session, null);
+            const region = spillRegion(session) orelse return error.TextCapacity;
+            if (head.raw_len > outOfLineLimit(session)) return error.ProgramLimitExceeded;
+            if (head.raw_len > region.bytes.len - region.used) return error.WorkspaceCapacity;
+            const out = region.available()[0..head.raw_len];
+            compression.unpack(stored, out) catch return corruptValue(session, head.method.name());
+            region.used += out.len;
+            return V.relocated(cell, out);
+        }
+
+        /// PostgreSQL's data_corrupted for a value that does not unpack.
+        fn corruptValue(session: *const Session, method: ?[]const u8) Error {
+            if (session.report) |report| {
+                const builder = report.begin(error.InternalError).state("XX001");
+                _ = if (method) |name| builder.message("compressed {s} data is corrupt", .{name}) else builder.message("invalid compression method id", .{});
+            }
+            return error.InternalError;
         }
 
         /// Working memory taken from the top of the statement value region
