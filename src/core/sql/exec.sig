@@ -6953,7 +6953,7 @@ pub fn Exec(comptime config: types.Config) type {
 
             inline fn compactKeep(table: *const S.Table, slot: usize, predicates: []const CompactPredicate) bool {
                 for (predicates) |predicate| {
-                    if (!predicate.nonnull and table.scan_nonnull[slot] & (S.columnBit(predicate.column)) == 0) return false;
+                    if (!predicate.nonnull and !S.nonnullAt(table, predicate.column, slot)) return false;
                     if (!compactValueKeeps(S.scanValue(table, predicate.column, slot), predicate)) return false;
                 }
                 return true;
@@ -7051,10 +7051,7 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn nonnullMask(table: *const S.Table, start: usize, count: usize, column: usize) u64 {
-                var mask: u64 = 0;
-                const bit = S.columnBit(column);
-                for (0..count) |i| mask |= @as(u64, @intFromBool(table.scan_nonnull[start + i] & bit != 0)) << @intCast(i);
-                return mask;
+                return S.nonnullBlock(table, column, start, count);
             }
 
             fn comparisonMask(comptime op: ast.Op, table: *const S.Table, start: usize, count: usize, predicate: CompactPredicate, rejected: ?*usize) u64 {
@@ -7133,15 +7130,7 @@ pub fn Exec(comptime config: types.Config) type {
                     // its stored offset at the column's width.
                     const column = S.scanColumn(table, predicate.column);
                     var eligible = selected_mask;
-                    if (!predicate.nonnull) {
-                        const bit = S.columnBit(predicate.column);
-                        var remaining = selected_mask;
-                        while (remaining != 0) {
-                            const index = @ctz(remaining);
-                            remaining &= remaining - 1;
-                            if (table.scan_nonnull[start + index] & bit == 0) eligible &= ~(@as(u64, 1) << @intCast(index));
-                        }
-                    }
+                    if (!predicate.nonnull) eligible &= S.nonnullBlock(table, predicate.column, start, @min(64, table.scan_high - start));
                     const t = offsetTest(column, predicate.op, predicate.value);
                     switch (t.outcome) {
                         .none => return 0,
@@ -7207,14 +7196,14 @@ pub fn Exec(comptime config: types.Config) type {
                 presence_count: ?usize,
                 inline fn add(self: *const CompactFold, slot: usize) void {
                     const table = self.table;
-                    const bucket: usize = if (!self.grouped) 0 else if (!self.key_nonnull and table.scan_nonnull[slot] & (S.columnBit(self.domain.column)) == 0) self.domain.span
+                    const bucket: usize = if (!self.grouped) 0 else if (!self.key_nonnull and !S.nonnullAt(table, self.domain.column, slot)) self.domain.span
                         else @intCast(@as(i128,S.scanValue(table,self.domain.column,slot))-self.domain.base);
                     if (self.presence_count == null) self.present[bucket] = true;
                     if (self.fused) {
                         self.counts[self.count_index][bucket] += 1;
                         self.totals[self.sum_index][bucket] += S.scanValue(table,self.transitions[self.sum_index].column,slot);
                     } else for (self.transitions,0..) |item,i| {
-                        if (item.kind != .count_star and !self.nonnull[i] and table.scan_nonnull[slot] & (S.columnBit(item.column)) == 0) continue;
+                        if (item.kind != .count_star and !self.nonnull[i] and !S.nonnullAt(table, item.column, slot)) continue;
                         self.counts[i][bucket] += 1;
                         if (item.kind == .sum_integer or item.kind == .sum_wide) self.totals[i][bucket] += S.scanValue(table,item.column,slot);
                     }
@@ -7551,12 +7540,10 @@ pub fn Exec(comptime config: types.Config) type {
             fn streamFactRow(self:*Query,table:*const S.Table,cursor:*StreamCursor,slot:usize) ?[*]const V.Cell {
                 if(comptime S.compact_enabled) if(cursor.columns) |mask| {
                     if(!cursor.all_live and table.scan_live[slot]==0) return null;
-                    const nonnull=if(cursor.all_nonnull) ~@as(S.ColumnMask,0) else table.scan_nonnull[slot];
                     var columns=mask;
                     while(columns!=0) {
                         const column=@ctz(columns);
-                        const bit=S.columnBit(column);
-                        if(nonnull&bit!=0) {
+                        if(cursor.all_nonnull or S.nonnullAt(table,column,slot)) {
                             const value=S.scanValue(table,column,slot);
                             cursor.row[column]=if(table.columns[column].data_type==.date) .{.date=@intCast(value)} else .{.integer=value};
                         } else cursor.row[column]=.null_value;
@@ -7771,7 +7758,7 @@ pub fn Exec(comptime config: types.Config) type {
                                         ctx.tuple[0] = row_cells;
                                     }
                                     const passes = (try E.truth(&ctx, test_.conjunct)) == true;
-                                    if (table.scan_nonnull[slot] & (S.columnBit(test_.column)) != 0) {
+                                    if (S.nonnullAt(table, test_.column, slot)) {
                                         self.work.refs[test_.memo + test_.codes.codes[slot]] = if (passes) 2 else 1;
                                     }
                                     if (passes) continue;
@@ -8105,14 +8092,14 @@ pub fn Exec(comptime config: types.Config) type {
                 predicate: CompactPredicate, lane_stats: *FactLaneStats) u64 {
                 if (predicate.membership) |bitmap| {
                     const column = S.scanColumn(table, predicate.column);
-                    const bit = S.columnBit(predicate.column);
+                    const plane: S.NullPlane = if (predicate.nonnull) null else S.nonnullPlane(table, predicate.column);
                     var selected = selected_mask;
                     var matches: u64 = 0;
                     while (selected != 0) {
                         const index = @ctz(selected);
                         selected &= selected - 1;
                         const slot = start + index;
-                        if (!predicate.nonnull and table.scan_nonnull[slot] & bit == 0) continue;
+                        if (!S.present(plane, slot)) continue;
                         const offset = @as(u64, @bitCast(column.get(slot))) -% @as(u64, @bitCast(predicate.value));
                         if (offset / 64 >= bitmap.len) continue;
                         if (bitmap[@intCast(offset / 64)] & (@as(u64, 1) << @intCast(offset % 64)) == 0) continue;
@@ -8137,9 +8124,9 @@ pub fn Exec(comptime config: types.Config) type {
                 predicates: []const CompactPredicate,
                 transitions: []const Transition,
                 columns: [config.block_aggregates]S.ScanColumn = undefined,
-                bits: [config.block_aggregates]S.ColumnMask = undefined,
+                planes: [config.block_aggregates]S.NullPlane = undefined,
                 key: S.ScanColumn,
-                key_bit: S.ColumnMask,
+                key_plane: S.NullPlane,
                 key_nonnull: bool,
                 dense: bool,
                 low: u64,
@@ -8172,13 +8159,12 @@ pub fn Exec(comptime config: types.Config) type {
                         while (mask != 0) {
                             const slot = block + @ctz(mask);
                             mask &= mask - 1;
-                            const flags = table.scan_nonnull[slot];
-                            if (!scan.key_nonnull and flags & scan.key_bit == 0) continue;
+                            if (!S.present(scan.key_plane, slot)) continue;
                             const at = states + @as(usize, @intCast(@as(u64, @bitCast(scan.key.get(slot))) -% scan.low)) * scan.stride;
                             factorRows(at).* += 1;
                             lane_stats.selected += 1;
                             for (scan.transitions, factorStates(at, scan.transitions.len), 0..) |transition, *state, channel| {
-                                if (transition.kind != .count_star and flags & scan.bits[channel] == 0) continue;
+                                if (!S.present(scan.planes[channel], slot)) continue;
                                 state.count += 1;
                                 if (transition.kind == .sum_integer or transition.kind == .sum_wide) state.total += scan.columns[channel].get(slot);
                             }
@@ -8212,13 +8198,13 @@ pub fn Exec(comptime config: types.Config) type {
                 transitions: []const Transition,
                 columns: [config.block_aggregates]S.ScanColumn = undefined,
                 /// Nonnull bit to test per channel; 0 when always present.
-                bits: [config.block_aggregates]S.ColumnMask = undefined,
+                planes: [config.block_aggregates]S.NullPlane = undefined,
                 distinct: [config.block_aggregates]bool = undefined,
                 domains: [config.block_aggregates]DistinctDomain = undefined,
                 /// The column's published hull lies inside the DISTINCT domain.
                 inside: [config.block_aggregates]bool = @splat(false),
                 key: S.ScanColumn,
-                key_bit: S.ColumnMask,
+                key_plane: S.NullPlane,
                 key_nonnull: bool,
                 dense: bool,
                 low: u64,
@@ -8604,8 +8590,7 @@ pub fn Exec(comptime config: types.Config) type {
                         while (selected != 0) {
                             const slot = block + @ctz(selected);
                             selected &= selected - 1;
-                            const flags = table.scan_nonnull[slot];
-                            if (!scan.key_nonnull and flags & scan.key_bit == 0) continue;
+                            if (!S.present(scan.key_plane, slot)) continue;
                             const record = scan.mapping[@intCast(@as(u64, @bitCast(scan.key.get(slot))) -% scan.low)];
                             if (record == absent) continue;
                             const base = @as(usize, record) + shift;
@@ -8614,7 +8599,7 @@ pub fn Exec(comptime config: types.Config) type {
                             lane_stats.grouped += 1;
                             const seen: [*]align(@alignOf(V.Cell)) u64 = @ptrCast(&scan.cells[base + scan.seen_offset]);
                             for (scan.transitions, factorStates(bytes, scan.transitions.len), 0..) |item, *channel, channel_index| {
-                                if (flags & scan.bits[channel_index] != scan.bits[channel_index]) continue;
+                                if (!S.present(scan.planes[channel_index], slot)) continue;
                                 if (scan.distinct[channel_index]) {
                                     lane_stats.distinct += 1;
                                     const domain = scan.domains[channel_index];
@@ -8726,12 +8711,12 @@ pub fn Exec(comptime config: types.Config) type {
                 } else if (dense and key_nonnull and try self.foldFactorSummary(table, join_key.column, bounds.low, span,
                     predicates[0..predicate_count], transitions[0..p.agg_count], partial, stride)) {} else {
                     var factor_scan: FactorScan = .{ .table = table, .predicates = predicates[0..predicate_count], .transitions = transitions[0..p.agg_count],
-                        .key = S.scanColumn(table, join_key.column), .key_bit = S.columnBit(join_key.column),
+                        .key = S.scanColumn(table, join_key.column), .key_plane = if (key_nonnull) null else S.nonnullPlane(table, join_key.column),
                         .key_nonnull = key_nonnull, .dense = dense, .low = @bitCast(bounds.low), .stride = stride, .bytes = bytes, .main = partial,
                         .shadow = undefined, .lane_bytes = laneStride(bytes) };
                     for (transitions[0..p.agg_count], 0..) |transition, index| {
                         factor_scan.columns[index] = S.scanColumn(table, transition.column);
-                        factor_scan.bits[index] = if (transition.kind == .count_star) 0 else S.columnBit(transition.column);
+                        factor_scan.planes[index] = if (transition.kind == .count_star or table.summary.columns[transition.column].nonnull == table.summary.rows) null else S.nonnullPlane(table, transition.column);
                     }
                     const helpers = self.laneHelpersFor(table.scan_high, factor_scan.lane_bytes);
                     factor_scan.shadow = try self.laneStates(helpers, factor_scan.lane_bytes);
@@ -9010,11 +8995,11 @@ pub fn Exec(comptime config: types.Config) type {
                             if (!nestedPasses(predicate, nestedValue(predicate.input, key_value, value))) continue :slots_loop;
                         }
                         var group_at: u32 = absent;
-                        const cached = code_groups != 0 and dimension.scan_nonnull[slot] & (S.columnBit(key_columns[0])) != 0;
+                        const cached = code_groups != 0 and S.nonnullAt(dimension, key_columns[0], slot);
                         if (cached) group_at = self.work.refs[code_groups + codes[0].?.codes[slot]];
                         if (group_at == absent) {
                             for (key_columns[0..p.key_count], 0..) |column, index| {
-                                key_cells[index] = if (dimension.scan_nonnull[slot] & (S.columnBit(column)) == 0) .null_value
+                                key_cells[index] = if (!S.nonnullAt(dimension, column, slot)) .null_value
                                     else if (codes[index]) |view| .{ .text = V.Text.fromValueBytes(view.text(view.codes[slot])) }
                                     else slotCell(dimension, column, slot);
                             }
@@ -9351,7 +9336,7 @@ pub fn Exec(comptime config: types.Config) type {
                     values: S.ScanColumn,
                     low: u64,
                     span: usize,
-                    key_bit: S.ColumnMask,
+                    key_plane: S.NullPlane,
                     dense: bool,
                     key_nonnull: bool,
                     main: [*]NarrowBucket,
@@ -9394,7 +9379,7 @@ pub fn Exec(comptime config: types.Config) type {
                                 mask &= mask - 1;
                                 // A NULL producer key cannot pass this integral PK
                                 // equality join. Its SUM is proven non-throwing above.
-                                if (!scan.key_nonnull and scan.table.scan_nonnull[block + i] & scan.key_bit == 0) continue;
+                                if (!S.present(scan.key_plane, block + i)) continue;
                                 const bucket = &buckets_of_lane[@intCast(@as(u64, @bitCast(scan.keys.get(block + i))) -% scan.low)];
                                 bucket.rows += 1;
                                 bucket.total += scan.values.get(block + i);
@@ -9407,7 +9392,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const helpers = self.laneHelpersFor(table.scan_high, lane_bytes);
                 var nested_scan: NestedScan = .{ .table = table, .keys = S.scanColumn(table, key.column),
                     .values = S.scanColumn(table, sum_column), .low = @bitCast(bounds.low), .span = span,
-                    .key_bit = S.columnBit(key.column), .dense = dense, .key_nonnull = key_nonnull,
+                    .key_plane = if (key_nonnull) null else S.nonnullPlane(table, key.column), .dense = dense, .key_nonnull = key_nonnull,
                     .main = partial.ptr, .shadow = try self.laneStates(helpers, lane_bytes), .stride = lane_bytes };
                 var summarized = false;
                 if (dense and key_nonnull and table.summary.columns[sum_column].nonnull == table.summary.rows and sumPrefixesFitI64(table, sum_column)) {
@@ -9588,10 +9573,9 @@ pub fn Exec(comptime config: types.Config) type {
                         var mask=liveMask(table,start,count,dense);visited+=@popCount(mask);
                         while(mask!=0) {
                             const i=@ctz(mask);mask&=mask-1;
-                            const nonnull=table.scan_nonnull[start+i];
-                            const slot:usize=if(!key_nonnull and nonnull&(S.columnBit(key_column))==0) span else @intCast(@as(i128,keys[i])-bounds.low);
+                            const slot:usize=if(!key_nonnull and !S.nonnullAt(table,key_column,start+i)) span else @intCast(@as(i128,keys[i])-bounds.low);
                             const bucket=&buckets[slot];bucket.rows+=1;
-                            if(sum_nonnull or nonnull&(S.columnBit(sum_column))!=0) {
+                            if(sum_nonnull or S.nonnullAt(table,sum_column,start+i)) {
                                 if(comptime !narrow) bucket.nonnull+=1;
                                 bucket.total+=values[i];
                             }
@@ -9829,12 +9813,11 @@ pub fn Exec(comptime config: types.Config) type {
                     var selected=liveMask(table,start,count,dense);self.work.stream_stats.rows+=@popCount(selected);
                     while(selected!=0) {
                         const bit=@ctz(selected);selected&=selected-1;const slot=start+bit;
-                        const flags=table.scan_nonnull[slot];
-                        const bucket:usize=if(!key_nonnull and flags&(S.columnBit(key.column))==0) span
+                        const bucket:usize=if(!key_nonnull and !S.nonnullAt(table,key.column,slot)) span
                             else @intCast(@as(i128,S.scanValue(table,key.column,slot))-bounds.low);
                         const state=partial+bucket*stride;factorRows(state).*+=1;
                         for(transitions[0..p.agg_count],factorStates(state,p.agg_count),0..) |item,*channel,index| {
-                            if(item.kind!=.count_star and !nonnull[index] and flags&(S.columnBit(item.column))==0) continue;
+                            if(item.kind!=.count_star and !nonnull[index] and !S.nonnullAt(table,item.column,slot)) continue;
                             channel.count+=1;
                             if(item.kind==.sum_integer or item.kind==.sum_wide) channel.total+=S.scanValue(table,item.column,slot);
                         }
@@ -9988,8 +9971,7 @@ pub fn Exec(comptime config: types.Config) type {
                             const key_values:[]const i64=if(fold.keyed) S.scanColumn(t,fold.key_column).block(block,keys[0..count]) else keys[0..0];
                             while(mask!=0) {
                                 const bit=@ctz(mask);mask&=mask-1;const slot=block+bit;
-                                const flags=t.scan_nonnull[slot];
-                                const bucket:usize=if(!fold.keyed or (!fold.key_nonnull and flags&(S.columnBit(fold.key_column))==0)) fold.span
+                                const bucket:usize=if(!fold.keyed or (!fold.key_nonnull and !S.nonnullAt(t,fold.key_column,slot))) fold.span
                                     else @intCast(@as(u64,@bitCast(key_values[bit]))-%@as(u64,@bitCast(fold.low)));
                                 const state=buckets+bucket*fold.stride;factorRows(state).*+=1;
                                 for(fold.transitions,factorStates(state,fold.transitions.len),fold.nonnull) |item,*channel,present| {
@@ -9999,7 +9981,7 @@ pub fn Exec(comptime config: types.Config) type {
                                         foldValue(item.kind,channel,values[item.program][bit]);
                                         continue;
                                     }
-                                    if(!present and flags&(S.columnBit(item.column))==0) continue;
+                                    if(!present and !S.nonnullAt(t,item.column,slot)) continue;
                                     foldValue(item.kind,channel,S.scanValue(t,item.column,slot));
                                 }
                             }
@@ -10092,26 +10074,22 @@ pub fn Exec(comptime config: types.Config) type {
                 fn row(programs:*const FoldPrograms,t:*const S.Table,slot:usize,index:u8) ?i64 {
                     const program=&programs.items[index];
                     var inputs:[scan_expr.max_columns]i64=undefined;
-                    var need:S.ColumnMask=0;
                     for(program.columns[0..program.column_count],0..) |column,position| {
-                        need|=S.columnBit(column);
+                        if(!S.nonnullAt(t,column,slot)) return null;
                         inputs[position]=S.scanValue(t,column,slot);
                     }
-                    if(t.scan_nonnull[slot]&need!=need) return null;
                     return program.evalRow(&inputs);
                 }
                 fn evaluate(programs:*const FoldPrograms,t:*const S.Table,start:usize,count:usize,
                     values:*[capacity][scan_expr.block]i64,valid:*[capacity]u64) void {
                     for(programs.items[0..programs.count],0..) |*program,index| {
                         var inputs:[scan_expr.max_columns][scan_expr.block]i64=undefined;
-                        var need:S.ColumnMask=0;
+                        var rows=~@as(u64,0);
                         for(program.columns[0..program.column_count],0..) |column,slot| {
                             S.scanColumn(t,column).decode(start,inputs[slot][0..count]);
-                            need|=S.columnBit(column);
+                            rows&=S.nonnullBlock(t,column,start,count);
                         }
                         program.eval(&inputs,count,&values[index]);
-                        var rows:u64=0;
-                        for(t.scan_nonnull[start..][0..count],0..) |flags,position| rows|=@as(u64,@intFromBool(flags&need==need))<<@intCast(position);
                         valid[index]=rows;
                     }
                 }
@@ -10352,7 +10330,7 @@ pub fn Exec(comptime config: types.Config) type {
                 return .{ .kind = .code, .column = column, .conjunct = id, .memo = memo, .codes = codes };
             }
             fn starPasses(self: *const Query, test_: *const StarTest, t: *const S.Table, slot: usize) ?bool {
-                if (t.scan_nonnull[slot] & (S.columnBit(test_.column)) == 0) return if (test_.kind == .code) null else false;
+                if (!S.nonnullAt(t, test_.column, slot)) return if (test_.kind == .code) null else false;
                 switch (test_.kind) {
                     .compare => {
                         const value = S.scanValue(t, test_.column, slot);
@@ -10427,7 +10405,7 @@ pub fn Exec(comptime config: types.Config) type {
                     rows: while (live != 0) {
                         const slot = block + @ctz(live);
                         live &= live - 1;
-                        if (t.scan_nonnull[slot] & (S.columnBit(dimension.pk)) == 0) continue;
+                        if (!S.nonnullAt(t, dimension.pk, slot)) continue;
                         const offset: usize = @intCast(@as(i128, keys.get(slot)) - dimension.low);
                         var row_cells: ?[*]const V.Cell = null;
                         for (tests[0..test_count]) |*test_| {
@@ -10442,7 +10420,7 @@ pub fn Exec(comptime config: types.Config) type {
                                 ctx.tuple[index] = row_cells;
                             }
                             const passes = (try E.truth(&ctx, test_.conjunct)) == true;
-                            if (t.scan_nonnull[slot] & (S.columnBit(test_.column)) != 0) {
+                            if (S.nonnullAt(t, test_.column, slot)) {
                                 self.work.refs[test_.memo + test_.codes.codes[slot]] = if (passes) 2 else 1;
                             }
                             if (!passes) continue :rows;
@@ -10459,7 +10437,7 @@ pub fn Exec(comptime config: types.Config) type {
                         for (dimension.children[0..dimension.child_count], 0..) |child_index, position| {
                             const child = &dims[child_index];
                             const column = child.parent_column;
-                            if (t.scan_nonnull[slot] & (S.columnBit(column)) == 0) continue :rows;
+                            if (!S.nonnullAt(t, column, slot)) continue :rows;
                             const at = @as(i128, S.scanValue(t, column, slot)) - child.low;
                             if (at < 0 or at >= child.span) continue :rows;
                             const class = self.work.refs[child.map + @as(usize, @intCast(at))];
@@ -10813,13 +10791,12 @@ pub fn Exec(comptime config: types.Config) type {
                             var offsets: [64]u32 = undefined;
                             for (scan.root_columns, scan.maps, scan.root_lows, scan.root_spans, scan.root_classes) |column, map, low, span, classes| {
                                 S.scanColumn(t, column).indexes(block, low, offsets[0..count]);
-                                const bit_column = S.columnBit(column);
                                 var rest = mask;
                                 while (rest != 0) {
                                     const bit = @ctz(rest);
                                     rest &= rest - 1;
                                     const offset = offsets[bit];
-                                    const class = if (offset < span and t.scan_nonnull[block + bit] & bit_column != 0) map[offset] else 0;
+                                    const class = if (offset < span and S.nonnullAt(t, column, block + bit)) map[offset] else 0;
                                     if (class == 0) {
                                         mask &= ~(@as(u64, 1) << @intCast(bit));
                                         continue;
@@ -10860,7 +10837,6 @@ pub fn Exec(comptime config: types.Config) type {
                                 mask &= mask - 1;
                                 const slot = block + bit;
                                 selected += 1;
-                                const flags = t.scan_nonnull[slot];
                                 const state = states + @as(usize, group_of[bit]) * scan.stride;
                                 factorRows(state).* += 1;
                                 for (scan.items, factorStates(state, scan.items.len), scan.nonnull, scan.extras, 0..) |item, *channel, present, extra, position| {
@@ -10877,7 +10853,7 @@ pub fn Exec(comptime config: types.Config) type {
                                         continue;
                                     }
                                     if (extra.distinct) {
-                                        if (!present and flags & (S.columnBit(item.column)) == 0) continue;
+                                        if (!present and !S.nonnullAt(t, item.column, slot)) continue;
                                         const offset: usize = @intCast(@as(i128, S.scanValue(t, item.column, slot)) - extra.low);
                                         const at_bit = @as(usize, group_of[bit]) * extra.words * 64 + offset;
                                         _ = @atomicRmw(u64, &extra.bitmap[at_bit / 64], .Or, @as(u64, 1) << @intCast(at_bit % 64), .monotonic);
@@ -10892,7 +10868,7 @@ pub fn Exec(comptime config: types.Config) type {
                                         foldValue(item.kind, channel, values[item.program][bit]);
                                         continue;
                                     }
-                                    if (!present and flags & (S.columnBit(item.column)) == 0) continue;
+                                    if (!present and !S.nonnullAt(t, item.column, slot)) continue;
                                     foldValue(item.kind, channel, S.scanValue(t, item.column, slot));
                                 }
                             }
@@ -11521,8 +11497,6 @@ pub fn Exec(comptime config: types.Config) type {
                 var group_ids: usize = 0;
                 const key_values = S.scanColumn(first, pk);
                 const dense = first.summary.rows == @as(i64, @intCast(first.scan_high));
-                const label_bit = S.columnBit(label.column);
-                const probe_bit = S.columnBit(second_probe);
                 const tuple_row_rows = try self.work.takeRows(self.tables, 1);
                 defer self.work.giveRows(&tuple_row_rows);
                 const tuple_row = tuple_row_rows.get(0);
@@ -11538,7 +11512,7 @@ pub fn Exec(comptime config: types.Config) type {
                         if (offset < 0 or offset >= key_span) continue;
                         var record: u32 = absent;
                         if (second) |dimension| {
-                            if (first.scan_nonnull[slot] & probe_bit == 0) continue;
+                            if (!S.nonnullAt(first, second_probe, slot)) continue;
                             const at = memo + @as(usize, @intCast(@as(i128, S.scanValue(first, second_probe, slot)) - memo_low));
                             if (self.work.refs[at] == unresolved_label) {
                                 self.work.stream_stats.dimension_probes += 1;
@@ -11553,7 +11527,7 @@ pub fn Exec(comptime config: types.Config) type {
                             if (record == absent) continue;
                         }
                         if (label.relation == 1) {
-                            if (first.scan_nonnull[slot] & label_bit == 0) {
+                            if (!S.nonnullAt(first, label.column, slot)) {
                                 const value: V.Cell = .null_value;
                                 record = try self.internLabel(&value, capacity, record_cells, buckets, slots, dictionary, &group_ids);
                             } else if (codes) |view| {
@@ -11593,7 +11567,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const pk = dimension.primary_column orelse return null;
                 if (!self.currentProjection(dimension) or !keyColumn(dimension, pk) or !self.onIsProbe(p.sources[1], pk, 1)) return null;
 
-                const Column = struct { view: S.TextCodes, bit: S.ColumnMask, stride: usize };
+                const Column = struct { view: S.TextCodes, plane: S.NullPlane, stride: usize };
                 var storage_columns: [config.list_keys]Column = undefined;
                 const columns = storage_columns[0..labels.len];
                 var domain: usize = 1;
@@ -11601,7 +11575,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const label = &self.pool.nodes[id];
                     if (label.kind != .column or label.level != 0 or label.relation != 1) return null;
                     const view = S.textCodes(dimension, label.column) orelse return null;
-                    column.* = .{ .view = view, .bit = S.columnBit(label.column), .stride = domain };
+                    column.* = .{ .view = view, .plane = S.nonnullPlane(dimension, label.column), .stride = domain };
                     const product = @mulWithOverflow(domain, view.count + 1);
                     if (product[1] != 0 or product[0] > @max(key_span, 64)) return null;
                     domain = product[0];
@@ -11623,17 +11597,16 @@ pub fn Exec(comptime config: types.Config) type {
                         visible &= visible - 1;
                         const offset = @as(i128, primary.get(slot)) - keys.low;
                         if (offset < 0 or offset >= key_span) continue;
-                        const flags = dimension.scan_nonnull[slot];
                         var tuple_id: usize = 0;
                         for (columns) |column| {
-                            if (flags & column.bit != 0) tuple_id += (@as(usize, column.view.codes[slot]) + 1) * column.stride;
+                            if (S.present(column.plane, slot)) tuple_id += (@as(usize, column.view.codes[slot]) + 1) * column.stride;
                         }
                         const entry = &by_tuple[tuple_id];
                         if (entry.* == absent) {
                             if (groups == capacity) return error.WorkspaceCapacity;
                             const record = try self.cells(record_cells);
                             for (columns, self.work.cells[record..][0..labels.len]) |column, *cell| {
-                                cell.* = if (flags & column.bit == 0) .null_value else
+                                cell.* = if (!S.present(column.plane, slot)) .null_value else
                                     .{ .text = V.Text.fromValueBytes(column.view.text(column.view.codes[slot])) };
                             }
                             const bytes: [*]u8 = @ptrCast(&self.work.cells[record + labels.len]);
@@ -11989,12 +11962,12 @@ pub fn Exec(comptime config: types.Config) type {
                 var nonnull:[config.block_aggregates]bool=undefined;
                 for(transitions[0..p.agg_count],0..) |item,index| nonnull[index]=item.kind==.count_star or table.summary.columns[item.column].nonnull==table.summary.rows;
                 var distinct_scan: DistinctScan = .{ .table = table, .transitions = transitions[0..p.agg_count], .key = S.scanColumn(table, join_key.column),
-                    .key_bit = S.columnBit(join_key.column), .key_nonnull = key_nonnull, .dense = dense, .low = @bitCast(keys.low),
+                    .key_plane = if (key_nonnull) null else S.nonnullPlane(table, join_key.column), .key_nonnull = key_nonnull, .dense = dense, .low = @bitCast(keys.low),
                     .mapping = self.work.refs[map.mapping..].ptr, .cells = self.cellBase(), .state_offset = state_offset,
                     .seen_offset = record_base, .region_from = map.first_record, .region_cells = records_to - map.first_record, .shadow_from = 0 };
                 for (transitions[0..p.agg_count], p.aggs[0..p.agg_count], 0..) |item, agg, index| {
                     distinct_scan.columns[index] = S.scanColumn(table, item.column);
-                    distinct_scan.bits[index] = if (item.kind == .count_star or nonnull[index]) 0 else S.columnBit(item.column);
+                    distinct_scan.planes[index] = if (item.kind == .count_star or nonnull[index]) null else S.nonnullPlane(table, item.column);
                     distinct_scan.distinct[index] = agg.distinct and !late;
                     distinct_scan.domains[index] = distinct.domains[index];
                     if (agg.distinct and !late) {
@@ -12005,8 +11978,8 @@ pub fn Exec(comptime config: types.Config) type {
                             @as(i128, codec.high) - domain.base < domain.span;
                     }
                 }
-                distinct_scan.all_present = for (distinct_scan.bits[0..p.agg_count]) |bit| {
-                    if (bit != 0) break false;
+                distinct_scan.all_present = for (distinct_scan.planes[0..p.agg_count]) |plane| {
+                    if (plane != null) break false;
                 } else true;
                 var helpers: usize = 0;
                 const summarized = distinct_scan.denseMode() and try self.foldDistinctSummary(p, table, join_key.column, keys.low,
@@ -12178,13 +12151,13 @@ pub fn Exec(comptime config: types.Config) type {
                     table: *const S.Table,
                     channels: []const Transition,
                     columns: [config.block_aggregates]S.ScanColumn = undefined,
-                    /// Nonnull bit to test per channel; 0 when always present.
-                    bits: [config.block_aggregates]S.ColumnMask = undefined,
+                    /// Non-NULL plane to test per channel; null when always present.
+                    planes: [config.block_aggregates]S.NullPlane = undefined,
                     join: S.ScanColumn,
-                    join_bit: S.ColumnMask,
+                    join_plane: S.NullPlane,
                     join_nonnull: bool,
                     fact: S.ScanColumn,
-                    fact_bit: S.ColumnMask,
+                    fact_plane: S.NullPlane,
                     fact_nonnull: bool,
                     dense: bool,
                     join_low: u64,
@@ -12515,11 +12488,10 @@ pub fn Exec(comptime config: types.Config) type {
                             while (selected != 0) {
                                 const slot = block + @ctz(selected);
                                 selected &= selected - 1;
-                                const flags = if (all_nonnull) 0 else table.scan_nonnull[slot];
-                                if (!all_nonnull and !scan.join_nonnull and flags & scan.join_bit == 0) continue;
+                                if (!all_nonnull and !S.present(scan.join_plane, slot)) continue;
                                 const record = scan.mapping[@intCast(@as(u64, @bitCast(scan.join.get(slot))) -% scan.join_low)];
                                 if (record == absent) continue;
-                                const has_key = all_nonnull or scan.fact_nonnull or flags & scan.fact_bit != 0;
+                                const has_key = all_nonnull or S.present(scan.fact_plane, slot);
                                 const fact_index: usize = if (has_key) @intCast(@as(u64, @bitCast(scan.fact.get(slot))) -% scan.fact_low) else scan.fact_span - 1;
                                 const value: usize = if (format_dates) blk: {
                                     const resolved = scan.days[fact_index];
@@ -12531,7 +12503,7 @@ pub fn Exec(comptime config: types.Config) type {
                                 factorRows(state).* += 1;
                                 lane_stats.grouped += 1;
                                 for (scan.channels, factorStatesFor(Aggregate, state, scan.channels.len), 0..) |item, *channel, channel_index| {
-                                    if (!all_nonnull and flags & scan.bits[channel_index] != scan.bits[channel_index]) continue;
+                                    if (!all_nonnull and !S.present(scan.planes[channel_index], slot)) continue;
                                     // Every channel counts exactly the group's rows when its inputs are present.
                                     if (!all_nonnull) channel.count += 1;
                                     if (item.kind == .sum_integer or item.kind == .sum_wide) channel.total += scan.columns[channel_index].get(slot);
@@ -12622,16 +12594,16 @@ pub fn Exec(comptime config: types.Config) type {
                 const join_column = input.join_column;
                 const fact_column = input.fact_key.column;
                 var lanes_scan: Lanes = .{ .table = table, .channels = input.channels,
-                    .join = S.scanColumn(table, join_column), .join_bit = S.columnBit(join_column),
+                    .join = S.scanColumn(table, join_column), .join_plane = if (scan.join_nonnull) null else S.nonnullPlane(table, join_column),
                     .join_nonnull = scan.join_nonnull, .fact = S.scanColumn(table, fact_column),
-                    .fact_bit = S.columnBit(fact_column), .fact_nonnull = scan.fact_nonnull,
+                    .fact_plane = if (scan.fact_nonnull) null else S.nonnullPlane(table, fact_column), .fact_nonnull = scan.fact_nonnull,
                     .dense = table.summary.rows == @as(i64, @intCast(table.scan_high)), .join_low = @bitCast(scan.join_low),
                     .fact_low = @bitCast(scan.fact_low), .fact_span = scan.fact_span, .stride = scan.stride,
                     .mapping = self.work.refs[scan.mapping..].ptr, .days = if (format_dates) self.work.refs[formatted_keys.days..].ptr else self.refBase(),
                     .cells = self.cellBase(), .label_cells = scan.label_cells, .region_from = scan.records_from, .region_cells = scan.records_to - scan.records_from };
                 for (input.channels, 0..) |item, index| {
                     lanes_scan.columns[index] = S.scanColumn(table, item.column);
-                    lanes_scan.bits[index] = if (scan.channel_nonnull[index]) 0 else S.columnBit(item.column);
+                    lanes_scan.planes[index] = if (scan.channel_nonnull[index]) null else S.nonnullPlane(table, item.column);
                 }
                 var helpers: usize = 0;
                 const compact = if (all_nonnull) try self.compactDimension(Lanes, &lanes_scan, scan) else null;
@@ -12761,13 +12733,12 @@ pub fn Exec(comptime config: types.Config) type {
                         const bit = @ctz(selected);
                         selected &= selected - 1;
                         const slot = start + bit;
-                        const flags = if (all_nonnull) 0 else table.scan_nonnull[slot];
-                        if (!all_nonnull and !scan.join_nonnull and flags & (S.columnBit(join_column)) == 0) continue;
+                        if (!all_nonnull and !scan.join_nonnull and !S.nonnullAt(table, join_column, slot)) continue;
                         const key: usize = @intCast(@as(i128, S.scanValue(table, join_column, slot)) - scan.join_low);
                         const record = self.work.refs[scan.mapping + key];
                         if (record == absent) continue;
                         const partial: [*]u8 = @ptrCast(&self.work.cells[record + scan.label_cells]);
-                        const has_key = all_nonnull or scan.fact_nonnull or flags & (S.columnBit(fact_key.column)) != 0;
+                        const has_key = all_nonnull or scan.fact_nonnull or S.nonnullAt(table, fact_key.column, slot);
                         const scalar = if (has_key) S.scanValue(table, fact_key.column, slot) else 0;
                         const fact_index: usize = if (has_key) @intCast(@as(i128, scalar) - scan.fact_low) else scan.fact_span - 1;
                         const value = if (format_dates) blk: {
@@ -12780,7 +12751,7 @@ pub fn Exec(comptime config: types.Config) type {
                         factorRows(state).* += 1;
                         self.work.stream_stats.dimension_group_rows += 1;
                         for (input.channels, factorStatesFor(Aggregate, state, input.channels.len), 0..) |item, *channel, index| {
-                            if (!all_nonnull and !scan.channel_nonnull[index] and flags & (S.columnBit(item.column)) == 0) continue;
+                            if (!all_nonnull and !scan.channel_nonnull[index] and !S.nonnullAt(table, item.column, slot)) continue;
                             // Every channel counts exactly the group's rows when its inputs are present.
                             if (!all_nonnull) channel.count += 1;
                             if (item.kind == .sum_integer or item.kind == .sum_wide) channel.total += S.scanValue(table, item.column, slot);
@@ -20582,8 +20553,8 @@ pub fn Exec(comptime config: types.Config) type {
 
         /// Writes the Cell a version row holds for a projected value in place
         /// (tag and value only; the rest of the cell is never read).
-        inline fn setProjectedCell(cell: *V.Cell, table: *const S.Table, view: S.ScanColumn, date: bool, bit: S.ColumnMask, slot: usize) void {
-            if (table.scan_nonnull[slot] & bit == 0) {
+        inline fn setProjectedCell(cell: *V.Cell, table: *const S.Table, view: S.ScanColumn, date: bool, plane: [*]const u64, slot: usize) void {
+            if (!S.present(plane, slot)) {
                 cell.* = .null_value;
             } else if (date) {
                 cell.* = .{ .date = @intCast(view.get(slot)) };
@@ -21253,19 +21224,19 @@ pub fn Exec(comptime config: types.Config) type {
                 writeHeader(query, result);
                 var views: [config.columns]S.ScanColumn = undefined;
                 var dates: [config.columns]bool = undefined;
-                var bits: [config.columns]S.ColumnMask = undefined;
+                var planes: [config.columns][*]const u64 = undefined;
                 for (query.targets[0..width], 0..) |id, column| {
                     const projected = pool.nodes[id].column;
                     views[column] = S.scanColumn(table, projected);
                     dates[column] = table.columns[projected].data_type == .date;
-                    bits[column] = S.columnBit(projected);
+                    planes[column] = S.nonnullPlane(table, projected);
                     stats.scan_bytes += @as(usize, rows) * views[column].width;
                     stats.result_cell_bytes += @as(usize, rows) * 16;
                 }
                 for (0..rows) |row_index| {
                     const slot = indices[row_index];
                     const cells = result.rowMut(row_index);
-                    for (0..width) |column| setProjectedCell(&cells[column], table, views[column], dates[column], bits[column], slot);
+                    for (0..width) |column| setProjectedCell(&cells[column], table, views[column], dates[column], planes[column], slot);
                 }
                 result.row_count = rows;
                 return;
