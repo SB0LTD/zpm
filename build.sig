@@ -249,6 +249,9 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-btree", "tests/test_sql_btree.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-planner", "tests/test_sql_planner.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-explain-plans", "tests/test_sql_explain_plans.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // 0.5.2 pgdetail lane: query identifiers, information_schema's domains.
+    _ = try addContract(ctx, test_sql, "contract-sql-query-id", "tests/test_sql_query_id.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-information-domains", "tests/test_sql_information_domains.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-routines", "tests/test_sql_routines.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-routines-sig", "tests/test_sql_routines_sig.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-nested-stmts", "tests/test_sql_nested_stmts.sig", &.{importEntry("sql", "src/core/sql.sig")});

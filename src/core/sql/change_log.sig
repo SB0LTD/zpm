@@ -226,6 +226,7 @@ const std = @import("std");
 const types = @import("types.sig");
 const index_catalog = @import("index_catalog.sig");
 const collation_module = @import("collation.sig");
+const information_schema = @import("information_schema.sig");
 const storage = @import("storage.sig");
 const numeric = @import("numeric.sig");
 const temporal = @import("temporal.sig");
@@ -3296,7 +3297,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     }
                     if (flags & 4 != 0) {
                         column.domain = try reader.int(u32);
-                        if (column.domain < first_oid) return error.InvalidChangeRecord;
+                        if (column.domain < first_oid and !information_schema.domainTypeOid(column.domain)) return error.InvalidChangeRecord;
                     }
                 }
                 if (!any and version == column_extension_format_version) return error.InvalidChangeRecord;

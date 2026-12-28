@@ -364,6 +364,17 @@ pub fn Sessions(comptime config: types.Config) type {
                 return if (self.values.authorization == 0) self.session_role else self.values.authorization;
             }
 
+            /// Whether pg_stat_activity shows this session's query_id:
+            /// compute_query_id on or regress (auto computes none, no
+            /// module asks for it) while track_activities is on.
+            pub fn reportsQueryId(self: *const State) bool {
+                const compute = self.values.findCustom(&self.custom_text, "compute_query_id") orelse return false;
+                const mode = self.customValue(&self.values.custom[compute]);
+                if (!types.same(mode, "on") and !types.same(mode, "regress")) return false;
+                const track = self.values.findCustom(&self.custom_text, "track_activities") orelse return true;
+                return types.same(self.customValue(&self.values.custom[track]), "on");
+            }
+
             /// The statement EXECUTE runs (the PREPARE body).
             pub fn preparedSource(self: *const State, entry: *const Prepared) []const u8 {
                 const whole = spanText(&self.prepared_text, entry.text);

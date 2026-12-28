@@ -10,6 +10,7 @@
 const types = @import("types.sig");
 const row_types = @import("row_types.sig");
 const ast = @import("ast.sig");
+const information_schema = @import("information_schema.sig");
 
 pub const Kind = enum { builtin, composite, domain, domain_array, enum_type, enum_array, base_type, base_array, composite_array };
 
@@ -74,9 +75,20 @@ pub fn resolve(items: anytype, oid: u32, typmod: i32) ?ValueType {
         }
         if (row_types.relationOfArrayType(oid)) |relation| return .{ .kind = .composite_array, .ty = types.arrayType(.record).?, .typmod = @intCast(row_types.rowTypeOf(relation)) };
     }
+    if (information_schema.domainTypeOid(oid)) return informationDomain(oid);
     const typed = types.oidType(oid, typmod) orelse return null;
     const user = typed.ty == .record and oid >= first_oid;
     return .{ .kind = if (user) .composite else .builtin, .ty = typed.ty, .typmod = typed.typmod };
+}
+
+/// One of information_schema's own domains, or its array type: they have
+/// fixed OIDs and no catalog object.
+fn informationDomain(oid: u32) ?ValueType {
+    if (information_schema.domainOf(oid)) |domain|
+        return .{ .kind = .domain, .ty = information_schema.domainType(domain), .typmod = information_schema.domainTypmod(domain), .domain = oid };
+    const domain = information_schema.arrayDomainOf(oid) orelse return null;
+    const array = types.arrayType(information_schema.domainType(domain)) orelse return null;
+    return .{ .kind = .domain_array, .ty = array, .typmod = information_schema.domainTypmod(domain), .domain = oid };
 }
 
 /// A reg type OID of a signature (regclass, regprocedure, ...; round 15,

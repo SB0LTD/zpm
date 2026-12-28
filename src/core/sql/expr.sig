@@ -1616,7 +1616,7 @@ pub fn Eval(comptime config: types.Config) type {
         /// which sits under deep wide-cell call chains.
         noinline fn coerceToDomain(ctx: *const Context, n: *const ast.Node, converted: *const V.Cell) Error!void {
             if (ctx.session.domains != null and n.nominal != 0) return value_module.checkDomain(ctx.session, n.nominal, converted);
-            if (!n.boolean) return informationSchemaCheck(ctx, @enumFromInt(n.integer), converted);
+            if (!n.boolean) return informationSchemaCheck(ctx.session, information_schema.domainOf(n.nominal) orelse information_schema.arrayDomainOf(n.nominal) orelse return, converted);
             if (converted.* == .null_value) {
                 if (n.domain_not_null) return error.NotNullViolation;
             } else if (!n.domain_comparison.accepts(converted.integer, n.integer)) return error.CheckViolation;
@@ -1632,15 +1632,17 @@ pub fn Eval(comptime config: types.Config) type {
         }
 
         /// The CHECK of information_schema's own domains (setInformationDomain
-        /// in the binder): cardinal_number's VALUE >= 0 and yes_or_no's
-        /// VALUE IN ('YES', 'NO'); an array checks each element.
-        noinline fn informationSchemaCheck(ctx: *const Context, domain: information_schema.Domain, cell: *const V.Cell) Error!void {
+        /// in the binder, checkDomainValue in the Database): cardinal_number's
+        /// VALUE >= 0 and yes_or_no's VALUE IN ('YES', 'NO'); an array checks
+        /// each element.
+        pub noinline fn informationSchemaCheck(session: *const Session, domain: information_schema.Domain, cell: *const V.Cell) Error!void {
+            if (domain != .number and domain != .yes_no) return;
             const holds = switch (cell.*) {
                 .null_value => true,
                 .array => {
                     var reader = V.Arrays.Reader.init(cell.array.slice());
                     var element: V.Cell = undefined;
-                    while (reader.next(&element)) try informationSchemaCheck(ctx, domain, &element);
+                    while (reader.next(&element)) try informationSchemaCheck(session, domain, &element);
                     return;
                 },
                 .integer => |number| domain != .number or number >= 0,
@@ -1650,7 +1652,7 @@ pub fn Eval(comptime config: types.Config) type {
             if (holds) return;
             const name = information_schema.domainName(domain);
             const constraint = information_schema.domainConstraint(domain);
-            if (ctx.session.report) |report| _ = report.begin(error.CheckViolation)
+            if (session.report) |report| _ = report.begin(error.CheckViolation)
                 .message("value for domain information_schema.{s} violates check constraint \"{s}\"", .{ name, constraint })
                 .schema("information_schema").datatype(name).constraint(constraint);
             return error.CheckViolation;
