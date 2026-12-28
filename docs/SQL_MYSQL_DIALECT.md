@@ -76,14 +76,18 @@ assigns is refused.
 - `_ci` collations ignore case, not accents: `'e' = 'é'` is false.
 - FIRST and AFTER do not move a column; the statement gives a warning.
 - A `BIGINT UNSIGNED` key holds values to 2^63-1. Without a key it holds 64
-  bits, and results describe it as DECIMAL.
+  bits; an expression over it is a DECIMAL.
 - `ORDER BY` without `LIMIT` in UPDATE and DELETE has no effect.
-- A multi-table UPDATE or DELETE reports the affected rows of its last target.
 - `UNION` of `_ci` columns tells values apart that differ in case only.
 - `group_concat_max_len` counts characters.
 - `max_execution_time` bounds every statement, not SELECT alone.
 - `LOCK TABLES` commits and takes no lock; the statement gives a warning.
 - `foreign_key_checks = 0` needs a superuser role.
+- While the table a foreign key references does not exist, rows go into the
+  table that has the key without a check, also with `foreign_key_checks = 1`
+  (MySQL: error 1452).
+- DROP TABLE refuses a table that a view reads (MySQL leaves a broken view).
+  DROP DATABASE drops the views of other databases that read its tables.
 - `SHOW CREATE TABLE` prints defaults and checks as the engine keeps them.
 - `SHOW STATUS` has `Threads_connected` and `Threads_running` only.
 - SHOW and DESCRIBE do not read temporary tables.
@@ -92,10 +96,25 @@ assigns is refused.
 
 The engine's catalog limits apply (`Config.table_indexes` keys on a table). A session
 has 16 user variables of 128 bytes, 12 session variables away from their
-defaults and 8 warnings. A dump loaded with `foreign_key_checks = 0` may have
-32 foreign keys to tables that do not exist yet. These are kept in memory:
-one whose table never comes is gone after a restart. Labels of an ENUM or SET
+defaults and 8 warnings. Labels of an ENUM or SET
 have 920 bytes together, a definition 256 columns.
+
+## Foreign keys that wait for their table
+
+With `foreign_key_checks = 0` a foreign key may name a table that does not
+exist, and a referenced table may be dropped. The key is then stored in the
+catalog as a CHECK constraint that is NOT ENFORCED and says what it waits for
+(`waiting_mark` in `mysql_functions.sig`). So it is logged, in every
+checkpoint, renamed with its columns and dropped with its table like any
+constraint. `SHOW CREATE TABLE` and `information_schema` show it as the foreign
+key it is; a PostgreSQL client sees the CHECK. CREATE TABLE or RENAME TABLE of
+the missing table turns it into the foreign key, in the same transaction.
+Only the MySQL port does that: a table made through PostgreSQL does not.
+Names in such a key may not contain quotes.
+
+Everything else the layer keeps in memory belongs to one connection, as in
+MySQL: user and session variables, warnings, LAST_INSERT_ID, FOUND_ROWS and
+ROW_COUNT, the next transaction's settings and the database of USE.
 
 ## Tests
 

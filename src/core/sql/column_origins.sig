@@ -15,6 +15,7 @@ const lexer = @import("lexer.sig");
 const types = @import("types.sig");
 const binder_module = @import("binder.sig");
 const storage = @import("storage.sig");
+const mysql_functions = @import("mysql_functions.sig");
 
 pub fn Origins(comptime config: types.Config) type {
     const V = types.Values(config);
@@ -161,7 +162,10 @@ pub fn Origins(comptime config: types.Config) type {
                 .unique => keyed(&out, constraint.keyColumns(), number, true),
                 else => {},
             };
-            for (table.indexes[0..table.index_count]) |*index| keyed(&out, index.keyColumns(), number, index.unique);
+            for (table.indexes[0..table.index_count]) |*index| {
+                keyed(&out, index.keyColumns(), number, index.unique);
+                if (comptime config.mysql_dialect) folded(&out, index, column.name.slice());
+            }
             if (out.primary) {
                 out.unique = false;
                 out.multiple = false;
@@ -206,6 +210,19 @@ pub fn Origins(comptime config: types.Config) type {
         fn keyed(out: *Origin, columns: []const S.ColumnNumber, number: usize, unique: bool) void {
             if (columns.len == 0 or columns[0] != number) return;
             if (unique and columns.len == 1) out.unique = true else out.multiple = true;
+        }
+
+        /// A key the MySQL layer made over `lower(column)`, a
+        /// case-insensitive column's, or over a prefix of it.
+        fn folded(out: *Origin, index: *const S.Index, name: []const u8) void {
+            const columns = index.keyColumns();
+            if (columns.len == 0 or columns[0] != S.expression_key) return;
+            const texts = index.expressions.slice();
+            var end: usize = 0;
+            while (end < texts.len and texts[end] != 0) end += 1;
+            const part = mysql_functions.keyPart(texts[0..end]) orelse return;
+            if (!types.same(part.name, name)) return;
+            if (index.unique and columns.len == 1 and part.prefix == 0) out.unique = true else out.multiple = true;
         }
 
         fn decode(source: []const u8, id: ast.Ident, out: *V.Name) void {

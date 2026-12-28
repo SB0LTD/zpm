@@ -19,7 +19,7 @@ const functions = @import("mysql_functions.sig");
 const session_module = @import("mysql_session.sig");
 const model = @import("mysql_types.sig");
 const translate = @import("mysql_translate.sig");
-const ddl = @import("mysql_ddl.sig");
+const codes = @import("mysql_codes.sig");
 const show = @import("mysql_show.sig");
 
 const class_relation = 1259;
@@ -46,7 +46,6 @@ pub fn Layer(comptime Raw: type) type {
         pub const Workspace = struct {
             translator: translate.Translator,
             sessions: []SessionSlot,
-            pending: [ddl.pending_capacity]ddl.Pending,
             adapter: Adapter,
             host: functions.Host,
             hook: value_module.HostFunctionHook,
@@ -63,7 +62,6 @@ pub fn Layer(comptime Raw: type) type {
             pub fn init(self: *Workspace, sessions: []SessionSlot) void {
                 self.sessions = sessions;
                 for (sessions) |*slot| slot.taken = .init(false);
-                for (&self.pending) |*entry| entry.state = .free;
             }
         };
 
@@ -92,6 +90,8 @@ pub fn Layer(comptime Raw: type) type {
                     .column_type = &columnType,
                     .comment = &comment,
                     .key = &key,
+                    .waiting = &waiting,
+                    .referencing = &referencing,
                     .labels = &labels,
                 };
             }
@@ -346,17 +346,74 @@ pub fn Layer(comptime Raw: type) type {
                     at += 1;
                 };
                 for (table.constraints[0..table.constraint_count]) |*constraint| {
-                    if (constraint.kind != .foreign) continue;
-                    if (at == position) return self.constraintKey(table, constraint, .foreign, out);
+                    if (constraint.kind != .foreign and !waitingKey(constraint, out)) continue;
+                    if (at == position) return if (constraint.kind == .foreign) self.constraintKey(table, constraint, .foreign, out) else true;
                     at += 1;
                 }
                 for (table.constraints[0..table.constraint_count]) |*constraint| {
-                    if (constraint.kind != .check) continue;
+                    if (constraint.kind != .check or waitingKey(constraint, out)) continue;
                     if (at == position) {
-                        out.* = .{ .kind = .check, .name = constraint.name.slice(), .expression = constraint.expression.slice() };
+                        out.* = .{ .kind = .check, .name = constraint.name.slice(), .expression = constraint.expression.slice(), .enforced = !constraint.not_enforced };
                         return true;
                     }
                     at += 1;
+                }
+                return false;
+            }
+
+            /// A foreign key that waits for its table (mysql_functions.sig,
+            /// waiting_mark).
+            fn waitingKey(constraint: anytype, out: *model.Key) bool {
+                if (constraint.kind != .check or !constraint.not_enforced or !functions.foreignKey(constraint.expression.slice(), out)) return false;
+                out.name = constraint.name.slice();
+                return out.waiting;
+            }
+
+            /// Whether the statement sees the table of a slot.
+            fn seen(self: *Adapter, slot: usize) bool {
+                const table = &self.raw.tables[slot];
+                const found = self.raw.catalog.findIn(table.namespace, table.name.slice(), self.snap) orelse return false;
+                return found.slot == slot;
+            }
+
+            fn waiting(ptr: *anyopaque, schema_name: []const u8, name: []const u8, position: usize, out: *model.Reference) bool {
+                const self = of(ptr);
+                var at: usize = 0;
+                for (&self.raw.tables, 0..) |*table, slot| {
+                    if (!table.live) continue;
+                    for (table.constraints[0..table.constraint_count]) |*constraint| {
+                        if (!waitingKey(constraint, &out.key)) continue;
+                        if (!std.mem.eql(u8, out.key.other_schema, schema_name) or !std.mem.eql(u8, out.key.other, name)) continue;
+                        if (!self.seen(slot)) break;
+                        if (at == position) {
+                            out.table = @intCast(slot);
+                            return true;
+                        }
+                        at += 1;
+                    }
+                }
+                return false;
+            }
+
+            fn referencing(ptr: *anyopaque, parent: ?u32, schema_name: []const u8, position: usize, out: *model.Reference) bool {
+                const self = of(ptr);
+                var at: usize = 0;
+                for (&self.raw.tables, 0..) |*table, slot| {
+                    if (!table.live) continue;
+                    for (table.constraints[0..table.constraint_count]) |*constraint| {
+                        if (constraint.kind != .foreign) continue;
+                        if (parent) |wanted| {
+                            if (slot == wanted or constraint.ref_oid != self.raw.tables[wanted].oid) continue;
+                        }
+                        _ = self.constraintKey(table, constraint, .foreign, &out.key);
+                        if (parent == null and (!std.mem.eql(u8, out.key.other_schema, schema_name) or std.mem.eql(u8, schema(ptr, @intCast(slot)), schema_name))) continue;
+                        if (!self.seen(slot)) break;
+                        if (at == position) {
+                            out.table = @intCast(slot);
+                            return true;
+                        }
+                        at += 1;
+                    }
                 }
                 return false;
             }
@@ -406,8 +463,6 @@ pub fn Layer(comptime Raw: type) type {
             };
             work.adapter = .{ .raw = raw, .snap = snap };
             const t = &work.translator;
-            t.pending = &work.pending;
-            t.pending_owner = @intFromPtr(raw);
             t.reset(source, session, work.adapter.catalog());
             t.connection_id = conn.id;
             t.user = raw.catalog_objects.roleName(conn.engine_session.sessionUser(), snap) orelse "";
@@ -477,6 +532,7 @@ pub fn Layer(comptime Raw: type) type {
                 session.step_affected = 0;
                 session.step_insert_id = 0;
                 session.step_unchanged = 0;
+                session.step_command = .none;
                 session.step_mode = .single;
                 session.step_split = false;
                 session.step_counted = false;
@@ -484,9 +540,6 @@ pub fn Layer(comptime Raw: type) type {
                 anchor(conn);
             }
             run(work, conn, source, result, stream, resuming) catch |err| {
-                // What the translation added to the foreign keys waiting
-                // for their table is added again when it runs again.
-                ddl.settle(&work.translator, false);
                 if (err == error.WouldBlock) return err;
                 const reported = undo(work, conn, err, result);
                 session.step = 0;
@@ -494,10 +547,9 @@ pub fn Layer(comptime Raw: type) type {
                 conn.mysql_keep_zero = session.mode.no_auto_value_on_zero;
                 const raw: *Raw = &conn.store.database;
                 const message = if (raw.messages.describes(reported)) raw.messages.text(.message) else @errorName(reported);
-                session.failed(code(reported), message);
+                session.failed(code(reported, message), message);
                 return reported;
             };
-            ddl.settle(&work.translator, true);
             session.step = 0;
             conn.mysql_keep_zero = session.mode.no_auto_value_on_zero;
         }
@@ -513,7 +565,6 @@ pub fn Layer(comptime Raw: type) type {
                 // committed.
                 try conn.commitTransaction();
                 anchor(conn);
-                ddl.settle(t, false);
                 prepare(work, conn, source);
                 t.translate() catch |err| return failure(work, conn, err);
             }
@@ -632,6 +683,7 @@ pub fn Layer(comptime Raw: type) type {
                         session.step_affected += result.affected_rows;
                         if (comptime @hasField(Raw.Result, "mysql_unchanged_rows")) session.step_unchanged += result.mysql_unchanged_rows;
                         if (session.step_insert_id == 0) session.step_insert_id = result.mysql_generated_id;
+                        session.step_command = result.command;
                     },
                     .variable => {
                         if (result.row_count == 0 or result.row(0)[0] == .null_value) return raise(conn, error.InvalidSettingValue, "Variable '{s}' can't be set to the value of 'NULL'", .{session_module.variables[t.variable].name});
@@ -700,7 +752,10 @@ pub fn Layer(comptime Raw: type) type {
                 if (conn.resultStreamActive()) return;
                 session.found_rows = session.step_rows;
                 session.row_count = -1;
-            } else session.row_count = @intCast(result.affected_rows -| session.step_unchanged);
+            } else {
+                result.command = session.step_command;
+                session.row_count = @intCast(result.affected_rows -| (if (conn.mysql_found_rows) 0 else session.step_unchanged));
+            }
         }
 
         /// The next rows of an open stream.
@@ -725,10 +780,7 @@ pub fn Layer(comptime Raw: type) type {
         pub fn describe(work: *Workspace, conn: anytype, source: []const u8, result: *Raw.Result) anyerror!void {
             try conn.mysqlAttach();
             work.session = conn.mysql.?.*;
-            defer {
-                conn.mysql.?.* = work.session;
-                ddl.settle(&work.translator, false);
-            }
+            defer conn.mysql.?.* = work.session;
             anchor(conn);
             prepare(work, conn, source);
             const t = &work.translator;
@@ -739,14 +791,30 @@ pub fn Layer(comptime Raw: type) type {
             try conn.mysqlDescribe(stepText(work, t.step_count - 1), result);
         }
 
+        /// Gives a session variable the value the protocol keeps for it.
+        pub fn setVariable(conn: anytype, name: []const u8, value: []const u8) void {
+            conn.mysqlAttach() catch return;
+            const index = session_module.variableIndex(name) orelse return;
+            _ = conn.mysql.?.setVariable(index, value);
+        }
+
+        /// The MySQL type name a column's domain keeps ("" for a type that
+        /// needs none, and for a domain of PostgreSQL's), valid while the
+        /// caller holds the engine.
+        pub fn typeName(conn: anytype, domain: u32) []const u8 {
+            if (domain == 0) return "";
+            const raw: *Raw = &conn.store.database;
+            const layer = raw.catalog.findSchema(model.layer_schema, .{ .csn = raw.csn }) orelse return "";
+            const at = raw.catalog_objects.byOid(.domain, domain, .{ .csn = raw.csn }) orelse return "";
+            const object = &raw.catalog_objects.items[at];
+            return if (object.target == layer.oid) object.name.slice() else "";
+        }
+
         /// The engine's text of a one-step query (null: any other).
         pub fn queryText(work: *Workspace, conn: anytype, source: []const u8) ?[]const u8 {
             conn.mysqlAttach() catch return null;
             work.session = conn.mysql.?.*;
-            defer {
-                conn.mysql.?.* = work.session;
-                ddl.settle(&work.translator, false);
-            }
+            defer conn.mysql.?.* = work.session;
             anchor(conn);
             prepare(work, conn, source);
             const t = &work.translator;
@@ -872,9 +940,11 @@ pub fn Layer(comptime Raw: type) type {
             return raise(conn, error.NumericValueOutOfRange, "Out of range value for a {s} column", .{declared});
         }
 
-        /// The number SHOW WARNINGS lists an error under (the protocol
-        /// sends its own, from the same table: src/db/mysql_errors.sig).
-        fn code(err: anyerror) u16 {
+        /// The number SHOW WARNINGS lists an error under. The protocol puts
+        /// what it sent in its place (Connection.mysqlDiagnostic).
+        fn code(err: anyerror, message: []const u8) u16 {
+            if (codes.number(err, message)) |found| return found.code;
+            if (err == error.ForeignKeyViolation and std.mem.startsWith(u8, message, "update or delete")) return 1451;
             return switch (err) {
                 error.Syntax => 1064,
                 error.UnsupportedStatement => 1235,
@@ -894,6 +964,7 @@ pub fn Layer(comptime Raw: type) type {
                 error.PrimaryKeyViolation => 1062,
                 error.NotNullViolation => 1048,
                 error.ForeignKeyViolation => 1452,
+                error.RestrictViolation => 1451,
                 error.CheckViolation => 3819,
                 error.NumericValueOutOfRange, error.IntegerOverflow, error.TypeMismatch => 1264,
                 error.StringDataRightTruncation => 1406,
@@ -923,6 +994,10 @@ pub fn Layer(comptime Raw: type) type {
                 (!std.mem.eql(u8, name, model.layer_schema) and raw.catalog.findSchema(name, .{ .csn = raw.csn }) != null);
             if (!known or !session.setDatabase(name)) return raise(conn, error.UndefinedSchema, "Unknown database '{s}'", .{name[0..@min(name.len, 64)]});
         }
+
+        /// The number and SQLSTATE of a failure the layer worded.
+        pub const errorNumber = codes.number;
+        pub const Number = codes.Number;
 
         /// COM_RESET_CONNECTION: the session as a login makes it, in the
         /// same database.

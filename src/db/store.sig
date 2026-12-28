@@ -1659,6 +1659,9 @@ pub fn Store(comptime Raw: type) type {
             mysql: if (has_mysql) ?*MysqlLayer.Session else void = if (has_mysql) null else {},
             /// The statement at hand is PostgreSQL text the MySQL layer made.
             mysql_running: bool = false,
+            /// CLIENT_FOUND_ROWS: ROW_COUNT() counts the rows a statement
+            /// found, not only those it changed.
+            mysql_found_rows: bool = false,
             mysql_hook: MysqlHook = if (has_mysql) null else {},
             database_len: u8 = 0,
             /// Lower-cased names the startup packet set, each ended by a
@@ -3303,6 +3306,15 @@ pub fn Store(comptime Raw: type) type {
                 if (comptime !@hasDecl(Raw, "columnOrigins")) return;
                 if (self.id == 0 or self.failed or self.pending.active) return;
                 if (comptime @hasDecl(Raw, "ReadContext")) if (self.read_context != null) return;
+                // MySQL text: the columns are those of the engine's text.
+                if (comptime has_mysql) if (self.mysqlLayer()) |workspace| {
+                    if (MysqlLayer.queryText(workspace, self, source)) |text| {
+                        const previous = self.mysqlEnter();
+                        defer self.mysqlLeave(previous);
+                        self.columnOrigins(text, context, each);
+                    }
+                    return self.clearMessages();
+                };
                 const raw = self.db();
                 raw.columnOrigins(self.tx, source, context, each) catch {};
                 self.clearMessages();
@@ -4336,13 +4348,6 @@ pub fn Store(comptime Raw: type) type {
                 self.store.database.setHostFunctions(previous);
             }
 
-            /// The engine's text of a one-statement MySQL query, for what
-            /// reads a statement without running it (null: not one).
-            pub fn mysqlText(self: *Connection, source: []const u8) ?[]const u8 {
-                if (comptime !has_mysql) return null;
-                return MysqlLayer.queryText(self.mysqlLayer() orelse return null, self, source);
-            }
-
             pub fn mysqlNoBackslashEscapes(self: *const Connection) bool {
                 if (comptime !has_mysql) return false;
                 return if (self.mysql) |session| session.mode.no_backslash_escapes else false;
@@ -4351,6 +4356,34 @@ pub fn Store(comptime Raw: type) type {
             pub fn mysqlWarningCount(self: *const Connection) u16 {
                 if (comptime !has_mysql) return 0;
                 return if (self.mysql) |session| session.warning_len else 0;
+            }
+
+            /// MySQL's number and SQLSTATE of a failure whose message the
+            /// layer wrote (null: the error's general number).
+            pub fn mysqlErrorNumber(err: anyerror, message: []const u8) ?(if (has_mysql) MysqlLayer.Number else void) {
+                return if (comptime has_mysql) MysqlLayer.errorNumber(err, message) else null;
+            }
+
+            /// The protocol's own variables (character sets, set by the
+            /// login and SET NAMES), for the statements that read them
+            /// together with the layer's.
+            pub fn mysqlSessionVariable(self: *Connection, name: []const u8, value: []const u8) void {
+                if (comptime has_mysql) if (self.store.mysql_workspace != null) MysqlLayer.setVariable(self, name, value);
+            }
+
+            /// The MySQL type of a column (columnOrigins) where the engine's
+            /// own does not tell it: `tinyint(1)`, `int unsigned`,
+            /// `enum(...)`; "" elsewhere.
+            pub fn mysqlTypeName(self: *Connection, domain: u32) []const u8 {
+                return if (comptime has_mysql) MysqlLayer.typeName(self, domain) else "";
+            }
+
+            /// SHOW WARNINGS lists a failed statement as the client got it.
+            pub fn mysqlDiagnostic(self: *Connection, code: u16, message: []const u8) void {
+                if (comptime !has_mysql) return;
+                const session = self.mysql orelse return;
+                if (session.warning_len != 0 and session.warnings[session.warning_len - 1].failure) session.warning_len -= 1;
+                session.failed(code, message);
             }
 
             pub fn mysqlUseDatabase(self: *Connection, name: []const u8) anyerror!void {

@@ -77,6 +77,19 @@ pub fn Dml(comptime config: types.Config) type {
         /// a stored value: PostgreSQL's 22001 and 22003 messages.
         noinline fn storeFailure(session: *const value.Session, column: *const V.Column, err: Error) Error {
             const report = session.report orelse return err;
+            // MySQL names the column, which also tells the failure from an
+            // expression's (mysql_codes.sig).
+            if (session.mysql) switch (err) {
+                error.StringDataRightTruncation => {
+                    _ = report.begin(err).message("Data too long for column '{s}'", .{column.name.slice()});
+                    return err;
+                },
+                error.NumericValueOutOfRange, error.IntegerOverflow => {
+                    _ = report.begin(err).message("Out of range value for column '{s}'", .{column.name.slice()});
+                    return err;
+                },
+                else => {},
+            };
             if (report.describes(err)) return err;
             // An array column's typmod is its elements' (varchar(n)[]).
             const element = types.elementData(column.data_type) orelse column.data_type;

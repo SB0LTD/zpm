@@ -7,7 +7,8 @@ const std = @import("std");
 const sql = @import("sql");
 const mysql = @import("mysql");
 const db_store = @import("db_store");
-const Raw = sql.Database(.{ .tables = 6, .columns = 20, .rows_per_table = 64, .name_bytes = 63, .text_bytes = 256, .integer_bits = 32 });
+// As RAMSQL runs MySQL clients: with the dialect layer.
+const Raw = sql.Database(.{ .mysql_dialect = true, .tables = 8, .columns = 24, .rows_per_table = 64, .name_bytes = 63, .text_bytes = 256, .integer_bits = 32, .nulls_first_ascending = false, .expr_nodes = 8192, .relations = 16, .subqueries = 48, .catalog_objects = 64, .object_text_bytes = 1024 });
 const Store = db_store.Store(Raw);
 const DB = Store.Connection;
 const Session = mysql.Session(DB);
@@ -16,6 +17,8 @@ var assertions: usize = 0;
 var output: [Session.responseCapacity()]u8 = undefined;
 var request: [70000]u8 = undefined;
 var store: Store = .{};
+var workspace: Store.MysqlWorkspace = undefined;
+var session_slots: [2]Store.MysqlSessionSlot = @splat(.{});
 var connection: DB = undefined;
 var other: DB = undefined;
 var session: Session = undefined;
@@ -83,9 +86,22 @@ const multi_statements: u32 = 0x10000;
 const session_track: u32 = 0x800000;
 const deprecate_eof: u32 = 0x1000000;
 
+/// 2026-12-28 10:20:30.123456 in PostgreSQL's epoch.
+fn clock() ?i64 {
+    return 851768430123456;
+}
+
+/// An empty database with the MySQL dialect layer bound, as RAMSQL starts.
+fn fresh() void {
+    store = .{};
+    store.wall_clock = &clock;
+    workspace.init(&session_slots);
+    store.bindMysqlWorkspace(&workspace);
+}
+
 /// Logs in with extra capabilities and a collation id.
 fn open(flags: u32, collation: u8) !void {
-    store = .{};
+    fresh();
     connection = .{ .store = &store, .id = 1 };
     session = .{};
     session.id = 7;
@@ -227,8 +243,8 @@ fn rows(reader: *Reader, columns: u8) !void {
 
 fn everyParameterType() !void {
     try open(0, 45);
-    try succeeds("CREATE TABLE kinds (id INT PRIMARY KEY, t SMALLINT, b BIGINT, f FLOAT(24), d DOUBLE PRECISION, n NUMERIC(10,2)," ++
-        " day DATE, at TIMESTAMP(6) WITHOUT TIME ZONE, clock TIME, words TEXT, short VARCHAR(20), raw BYTEA, doc JSON, flag BOOLEAN)");
+    try succeeds("CREATE TABLE kinds (id INT PRIMARY KEY, t SMALLINT, b BIGINT, f FLOAT, d DOUBLE, n DECIMAL(10,2)," ++
+        " day DATE, at DATETIME(6), clock TIME, words TEXT, short VARCHAR(20), raw BLOB, doc JSON, flag BOOLEAN)");
     const insert = try prepare("INSERT INTO kinds VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
     try check(insert.parameters == 14 and insert.columns == 0);
     var p = executing(insert.id, 0);
@@ -435,7 +451,7 @@ fn cursors() !void {
 
 fn columnMetadata() !void {
     try open(0, 45);
-    try succeeds("CREATE TABLE people (id INT AUTO_INCREMENT PRIMARY KEY, email VARCHAR(40) NOT NULL UNIQUE, balance NUMERIC(12,3), born DATE)");
+    try succeeds("CREATE TABLE people (id INT AUTO_INCREMENT PRIMARY KEY, email VARCHAR(40) NOT NULL UNIQUE, balance DECIMAL(12,3), born DATE)");
     try succeeds("INSERT INTO people(email, balance, born) VALUES ('a@b', 1.5, DATE '2001-02-03')");
     var reader = try query("SELECT p.id, p.email AS mail, p.balance, p.born, p.id + 1 AS next FROM people AS p");
     try same(try reader.next(), &.{5});
@@ -466,6 +482,18 @@ fn columnMetadata() !void {
     try check((nullable.flags & 1) == 0 and (nullable.flags & 2) != 0);
     _ = try reader.next();
     try same(try reader.next(), "\xfb");
+
+    // MySQL's own types, which the engine keeps as others with a domain.
+    try succeeds("CREATE TABLE typed (a TINYINT(1), b TINYINT UNSIGNED, c INT UNSIGNED, d BIGINT UNSIGNED, e ENUM('x','y'), f SET('x','y'), g YEAR, h MEDIUMINT)");
+    try succeeds("INSERT INTO typed VALUES (1, 200, 4000000000, 18446744073709551615, 'y', 'x,y', 2026, -5)");
+    reader = try query("SELECT * FROM typed");
+    try same(try reader.next(), &.{8});
+    for ([_][3]u16{ .{ 1, 1, 0 }, .{ 1, 3, 32 }, .{ 3, 10, 32 }, .{ 8, 20, 32 }, .{ 254, 0, 256 }, .{ 254, 0, 2048 }, .{ 13, 4, 32 }, .{ 9, 9, 0 } }) |wanted| {
+        const typed = try Column.read(try reader.next());
+        try check(typed.kind == wanted[0] and (wanted[1] == 0 or typed.length == wanted[1]) and (typed.flags & 0x920) == wanted[2]);
+    }
+    _ = try reader.next();
+    try same(try reader.next(), "\x011\x03200\x0a4000000000\x1418446744073709551615\x01y\x03x,y\x042026\x02-5");
 
     // COM_FIELD_LIST: definitions with a default, filtered by a pattern.
     var p: Packet = .{};
@@ -687,7 +715,7 @@ fn freshNonce(_: *anyopaque, out: *[mysql.nonce_bytes]u8) bool {
 }
 
 fn killAndStatistics() !void {
-    store = .{};
+    fresh();
     connection = .{ .store = &store, .id = 1 };
     session = .{};
     try session.configureConnection(7, .{ .context = &store, .kill = &kill, .statistics = &statistics, .nonce = &freshNonce });

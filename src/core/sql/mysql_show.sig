@@ -39,7 +39,15 @@ const companion = "(NOT i.indisprimary AND x.relname::text LIKE '%.PRIMARY')";
 const constraint_name = "CASE WHEN k.contype = 'p' THEN 'PRIMARY' WHEN k.contype = 'u' AND position('.' in k.conname::text) > 0 THEN substr(k.conname::text, position('.' in k.conname::text) + 1) ELSE k.conname::text END";
 /// Every index element with its column.
 const elements = "SELECT i.indrelid, i.indexrelid, i.indisunique, i.indisprimary, i.indnkeyatts, i.indoption, g.n, pg_get_indexdef(i.indexrelid, g.n, true) AS def FROM pg_catalog.pg_index i, generate_series(1, i.indnkeyatts::int) AS g(n)";
-const action = [_][]const u8{ "CASE k.", " WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' WHEN 'r' THEN 'RESTRICT' ELSE 'NO ACTION' END" };
+/// Whether constraint k is a foreign key that waits for its table
+/// (mysql_functions.sig, waiting_mark).
+const waiting_key = "(k.contype = 'c' AND NOT k.conenforced AND mysql_foreign_part(pg_get_constraintdef(k.oid), 6, 1) IS NOT NULL)";
+/// The foreign keys, those that wait for their table among them: `parts`
+/// (the number of columns) is NULL for a CHECK that is no foreign key.
+const foreign_keys = "SELECT k.conname::text AS name, k.confrelid, k.conindid, " ++ database ++ " AS db, c.relname::text AS tab, pg_get_constraintdef(k.oid) AS def, mysql_foreign_part(pg_get_constraintdef(k.oid), 6, 1)::int AS parts FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid = k.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE (k.contype = 'f' OR (k.contype = 'c' AND NOT k.conenforced)) AND " ++ user_schema;
+/// The database of the table that f references. The definition names its
+/// schema only when a search would not find the table.
+const referenced_database = "coalesce((SELECT " ++ database ++ " FROM pg_catalog.pg_class r JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace WHERE r.oid = f.confrelid), CASE mysql_foreign_part(f.def, 1, 1) WHEN 'public' THEN 'ramsql' ELSE mysql_foreign_part(f.def, 1, 1) END)";
 
 /// Columns of a table that has no rows here.
 fn empty(comptime fields: []const Field) []const u8 {
@@ -124,9 +132,13 @@ const tables = [_]Table{
             .{ "TABLE_SCHEMA", .text },       .{ "TABLE_NAME", .text },        .{ "COLUMN_NAME", .text },      .{ "ORDINAL_POSITION", .integer },
             .{ "POSITION_IN_UNIQUE_CONSTRAINT", .integer }, .{ "REFERENCED_TABLE_SCHEMA", .text }, .{ "REFERENCED_TABLE_NAME", .text }, .{ "REFERENCED_COLUMN_NAME", .text },
         },
-        .sql = "SELECT 'def', " ++ database ++ ", " ++ key_name ++ ", 'def', " ++ database ++ ", c.relname::text, mysql_key_part(i.def, 0), i.n::bigint, NULL::bigint, NULL::text, NULL::text, NULL::text FROM (" ++ elements ++ ") i JOIN pg_catalog.pg_class x ON x.oid = i.indexrelid JOIN pg_catalog.pg_class c ON c.oid = i.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE i.indisunique AND NOT " ++ companion ++ " AND " ++ user_schema ++
-            " UNION ALL SELECT 'def', " ++ database ++ ", k.conname::text, 'def', " ++ database ++ ", c.relname::text, a.attname::text, g.n::bigint, g.n::bigint, CASE rn.nspname::text WHEN 'public' THEN 'ramsql' ELSE rn.nspname::text END, r.relname::text, ra.attname::text FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid = k.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_class r ON r.oid = k.confrelid JOIN pg_catalog.pg_namespace rn ON rn.oid = r.relnamespace CROSS JOIN LATERAL generate_series(1, array_length(k.conkey, 1)) AS g(n) " ++
-            "JOIN pg_catalog.pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = k.conkey[g.n] JOIN pg_catalog.pg_attribute ra ON ra.attrelid = k.confrelid AND ra.attnum = k.confkey[g.n] WHERE k.contype = 'f' AND " ++ user_schema,
+        // Each half narrows its rows before it lists the columns of a key;
+        // a foreign key's columns are read from its definition, not joined
+        // from pg_attribute, which has every catalog's columns.
+        .sql = "SELECT 'def', u.db, CASE WHEN u.indisprimary THEN 'PRIMARY' WHEN position('.' in u.name) > 0 THEN substr(u.name, position('.' in u.name) + 1) ELSE u.name END, 'def', u.db, u.tab, mysql_key_part(pg_get_indexdef(u.indexrelid, g.n, true), 0), g.n::bigint, NULL::bigint, NULL::text, NULL::text, NULL::text FROM (" ++
+            "SELECT i.indexrelid, i.indisprimary, i.indnkeyatts::int AS parts, " ++ database ++ " AS db, c.relname::text AS tab, (SELECT x.relname::text FROM pg_catalog.pg_class x WHERE x.oid = i.indexrelid) AS name FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE i.indisunique AND " ++ user_schema ++
+            ") u CROSS JOIN LATERAL generate_series(1, u.parts) AS g(n) WHERE u.indisprimary OR u.name NOT LIKE '%.PRIMARY'" ++
+            " UNION ALL SELECT 'def', f.db, f.name, 'def', f.db, f.tab, mysql_foreign_part(f.def, 0, g.n), g.n::bigint, g.n::bigint, " ++ referenced_database ++ ", mysql_foreign_part(f.def, 2, 1), mysql_foreign_part(f.def, 3, g.n) FROM (" ++ foreign_keys ++ ") f CROSS JOIN LATERAL generate_series(1, f.parts) AS g(n)",
     },
     .{
         .name = "REFERENTIAL_CONSTRAINTS",
@@ -135,19 +147,18 @@ const tables = [_]Table{
             .{ "UNIQUE_CONSTRAINT_NAME", .text }, .{ "MATCH_OPTION", .text },  .{ "UPDATE_RULE", .text },     .{ "DELETE_RULE", .text },               .{ "TABLE_NAME", .text },
             .{ "REFERENCED_TABLE_NAME", .text },
         },
-        .sql = "SELECT 'def', " ++ database ++ ", k.conname::text, 'def', CASE rn.nspname::text WHEN 'public' THEN 'ramsql' ELSE rn.nspname::text END, (SELECT " ++ key_name ++ " FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class x ON x.oid = i.indexrelid WHERE i.indexrelid = k.conindid), 'NONE', " ++ action[0] ++ "confupdtype" ++ action[1] ++ ", " ++ action[0] ++ "confdeltype" ++ action[1] ++
-            ", c.relname::text, r.relname::text FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid = k.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_class r ON r.oid = k.confrelid JOIN pg_catalog.pg_namespace rn ON rn.oid = r.relnamespace WHERE k.contype = 'f' AND " ++ user_schema,
+        .sql = "SELECT 'def', f.db, f.name, 'def', " ++ referenced_database ++ ", (SELECT " ++ key_name ++ " FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class x ON x.oid = i.indexrelid WHERE i.indexrelid = f.conindid), 'NONE', mysql_foreign_part(f.def, 5, 1), mysql_foreign_part(f.def, 4, 1), f.tab, mysql_foreign_part(f.def, 2, 1) FROM (" ++ foreign_keys ++ ") f WHERE f.parts IS NOT NULL",
     },
     .{
         .name = "TABLE_CONSTRAINTS",
         .fields = &.{ .{ "CONSTRAINT_CATALOG", .text }, .{ "CONSTRAINT_SCHEMA", .text }, .{ "CONSTRAINT_NAME", .text }, .{ "TABLE_SCHEMA", .text }, .{ "TABLE_NAME", .text }, .{ "CONSTRAINT_TYPE", .text }, .{ "ENFORCED", .text } },
         .sql = "SELECT 'def', " ++ database ++ ", " ++ key_name ++ ", " ++ database ++ ", c.relname::text, CASE WHEN i.indisprimary THEN 'PRIMARY KEY' ELSE 'UNIQUE' END, 'YES' FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class x ON x.oid = i.indexrelid JOIN pg_catalog.pg_class c ON c.oid = i.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE i.indisunique AND NOT " ++ companion ++ " AND " ++ user_schema ++
-            " UNION ALL SELECT 'def', " ++ database ++ ", " ++ constraint_name ++ ", " ++ database ++ ", c.relname::text, CASE k.contype WHEN 'f' THEN 'FOREIGN KEY' ELSE 'CHECK' END, CASE WHEN k.conenforced THEN 'YES' ELSE 'NO' END FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid = k.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE k.contype IN ('f', 'c') AND " ++ user_schema,
+            " UNION ALL SELECT 'def', " ++ database ++ ", " ++ constraint_name ++ ", " ++ database ++ ", c.relname::text, CASE WHEN k.contype = 'f' OR " ++ waiting_key ++ " THEN 'FOREIGN KEY' ELSE 'CHECK' END, CASE WHEN k.conenforced OR " ++ waiting_key ++ " THEN 'YES' ELSE 'NO' END FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid = k.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE k.contype IN ('f', 'c') AND " ++ user_schema,
     },
     .{
         .name = "CHECK_CONSTRAINTS",
         .fields = &.{ .{ "CONSTRAINT_CATALOG", .text }, .{ "CONSTRAINT_SCHEMA", .text }, .{ "CONSTRAINT_NAME", .text }, .{ "CHECK_CLAUSE", .text } },
-        .sql = "SELECT 'def', " ++ database ++ ", k.conname::text, pg_get_expr(k.conbin, k.conrelid) FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid = k.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE k.contype = 'c' AND " ++ user_schema,
+        .sql = "SELECT 'def', " ++ database ++ ", k.conname::text, pg_get_expr(k.conbin, k.conrelid) FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid = k.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE k.contype = 'c' AND NOT " ++ waiting_key ++ " AND " ++ user_schema,
     },
     .{
         .name = "VIEWS",
@@ -953,6 +964,7 @@ fn createText(self: *Translator, slot: u32, view: bool) Error!void {
                 out.text(" CHECK (");
                 out.text(key.expression);
                 out.byte(')');
+                if (!key.enforced) out.text(" /*!80016 NOT ENFORCED */");
                 continue;
             },
         }

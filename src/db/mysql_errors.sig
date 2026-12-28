@@ -220,11 +220,13 @@ pub fn describe(out: *Message, err: anyerror, database: []const u8, report: anyt
             out.add(values[at..]);
             out.add("' for key '");
             const table = record.text(.table);
-            if (table.len != 0) {
+            const constraint = record.text(.constraint);
+            // The MySQL layer's keys carry their table's name already.
+            const named = constraint.len > table.len and constraint[table.len] == '.' and std.mem.startsWith(u8, constraint, table);
+            if (table.len != 0 and !named) {
                 out.add(table);
                 out.add(".");
             }
-            const constraint = record.text(.constraint);
             out.add(if (std.mem.endsWith(u8, constraint, "_pkey")) "PRIMARY" else constraint);
             out.add("'");
         },

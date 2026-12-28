@@ -8213,7 +8213,10 @@ pub fn Database(comptime config: Config) type {
                 .create_table => |create| create.plan != ast.none,
                 else => false,
             };
-            self.outcome = .{ .affected = affected, .command = B.command(bound), .create_query_data = create_query_data,
+            // A MySQL UPDATE or DELETE of several tables is one statement of
+            // the last one with the others in its WITH list: all count.
+            const entries = if (self.session.mysql) self.entryRows() else 0;
+            self.outcome = .{ .affected = affected + entries, .command = B.command(bound), .create_query_data = create_query_data,
                 .noop = bound.* == .noop or bound.* == .legacy_attribute_options,
                 .mysql_unchanged_rows = self.outcome.mysql_unchanged_rows };
             switch (bound.*) {
@@ -10299,6 +10302,15 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        /// Rows the statement's data-modifying WITH entries wrote.
+        fn entryRows(self: *const Self) usize {
+            var count: usize = 0;
+            for (self.workspace.plans.dml[0..self.workspace.plans.dml_len], 0..) |*dml, k| {
+                if (!memberEntry(dml)) count += self.workspace.query.dml_rows[k].count;
+            }
+            return count;
+        }
+
         /// The entries modifyingCtes left (lateEntry), once the statement
         /// wrote its rows and before any AFTER trigger fires.
         fn lateCtes(self: *Self, slot: u16, source: []const u8, main_table: usize, main_events: []const u8, snap: Snapshot) Error!void {
@@ -10528,7 +10540,14 @@ pub fn Database(comptime config: Config) type {
                     work.dml_rows[k] = try self.captureMerged(&merged, returning.count);
                     continue;
                 }
-                if (pass == .late) continue;
+                if (pass == .late) {
+                    if (self.session.mysql) {
+                        var count: u32 = 0;
+                        for (tx.writes[state.start[k]..tx.write_len]) |*entry| count += @intFromBool(entry.table == table_index and self.returnedWrite(entry.kind));
+                        work.dml_rows[k] = .{ .count = count };
+                    }
+                    continue;
+                }
                 var after = next;
                 if (pass == .first) while (after < plans.dml_len and (memberEntry(&plans.dml[after]) or self.lateEntry(after, main_table, snap))) {
                     after += 1;
@@ -44860,6 +44879,7 @@ pub fn Database(comptime config: Config) type {
                     position += 1;
                 }
             }
+            if (self.session.mysql and self.nested_depth == 0 and tx.progress != 0) self.outcome.mysql_unchanged_rows = tx.progress_unchanged;
             return tx.progress_affected;
         }
 
@@ -44870,6 +44890,7 @@ pub fn Database(comptime config: Config) type {
             // still fails); nothing of it was written when it fails.
             // OR FAIL: the statement stops there, the rows before it kept
             // (the embedder reads the failure with takeOrFail).
+            const unchanged = self.outcome.mysql_unchanged_rows;
             const affected = if (insert.or_action == .fail and self.or_fail_error != null) 0 else self.insertOne(slot, ctx, insert, values, derived, snap) catch |err| blk: {
                 if (!self.ignorable(err)) return err;
                 switch (insert.or_action) {
@@ -44880,6 +44901,9 @@ pub fn Database(comptime config: Config) type {
                 break :blk 0;
             };
             const tx = &self.txs[slot];
+            // Kept with the progress: a statement that waits and goes on
+            // starts with a new outcome.
+            if (self.session.mysql) tx.progress_unchanged = (if (tx.progress == 0) 0 else tx.progress_unchanged) +| (self.outcome.mysql_unchanged_rows -| unchanged);
             tx.progress = position + 1;
             tx.progress_affected += affected;
             tx.mysql_insert_value = null;
@@ -45419,9 +45443,13 @@ pub fn Database(comptime config: Config) type {
                     .update => {
                         if (self.workspace.plans.dml_len != 0 and self.conflictEntryWrote(insert, table_index, version, snap)) return 0;
                         if (table_index == insert.table) {
+                            const unchanged = self.outcome.mysql_unchanged_rows;
                             const updated = try self.conflictUpdate(slot, ctx, table_index, &conflict.update, version, &cells, snap);
-                            // MySQL counts a row ON DUPLICATE KEY UPDATE changed twice.
-                            return if (self.session.mysql) updated * 2 else updated;
+                            // MySQL counts a row ON DUPLICATE KEY UPDATE changed
+                            // twice. One it left as it was counts once here
+                            // and once as unchanged, so the protocol makes 0
+                            // of it, or 1 for CLIENT_FOUND_ROWS.
+                            return if (self.session.mysql and self.outcome.mysql_unchanged_rows == unchanged) updated * 2 else updated;
                         }
                         return self.routedConflictUpdate(slot, ctx, table_index, &conflict.update, version, &cells, snap);
                     },
@@ -50215,7 +50243,7 @@ pub fn Database(comptime config: Config) type {
             if ((try self.uniqueTaken(slot, update.table, &cells, row, old_cells, snap)) != null) return self.uniqueViolation(update.table, self.unique_hit, &cells);
             try self.exclusionTaken(slot, update.table, &cells, row, old_cells, snap);
             try self.checkReferences(slot, update.table, &cells, old_cells, snap);
-            if (self.dialect == .mysql and self.nested_depth == 0) {
+            if ((self.dialect == .mysql or self.session.mysql) and self.nested_depth == 0) {
                 if (sameCells(old_cells[0..table.column_count], cells[0..table.column_count])) self.outcome.mysql_unchanged_rows +|= 1;
             }
             // A foreign key of the table to itself with an action: the
@@ -68025,6 +68053,7 @@ pub fn Database(comptime config: Config) type {
             stream.value(&self.modifying[slot]);
             stream.value(&tx.progress);
             stream.value(&tx.progress_affected);
+            stream.value(&tx.progress_unchanged);
             stream.value(&tx.mysql_insert_value);
             stream.value(&self.statement_start);
             stream.value(&self.routine_snap);
