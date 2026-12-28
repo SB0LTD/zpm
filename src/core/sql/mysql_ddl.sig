@@ -101,6 +101,8 @@ pub const Definition = struct {
 /// foreign_key_checks is 0 (a dump's order): added when that table comes.
 pub const Pending = struct {
     state: enum(u8) { free, adding, live, using } = .free,
+    /// The database it belongs to (the memory may serve several).
+    owner: usize = 0,
     table: [130]u8 = undefined,
     table_len: u8 = 0,
     text: [512]u8 = undefined,
@@ -1437,6 +1439,7 @@ fn foreign(self: *Translator, table: *const TableName, name: *Name, start: usize
         @memcpy(entry.text[head..][0..body], self.out[start..][0..body]);
         @memcpy(entry.text[size..][0..10], " NOT VALID");
         entry.len = @intCast(size + 10);
+        entry.owner = self.pending_owner;
         entry.state = .adding;
         self.len = start;
         return false;
@@ -1743,7 +1746,7 @@ fn resolvePending(self: *Translator, table: *const TableName) Error!void {
     var buffer: [130]u8 = undefined;
     const key = pendingName(self, table, &buffer);
     for (self.pending) |*entry| {
-        if (entry.state != .live or !eql(entry.table[0..entry.table_len], key)) continue;
+        if (entry.state != .live or entry.owner != self.pending_owner or !eql(entry.table[0..entry.table_len], key)) continue;
         try self.put(entry.text[0..entry.len]);
         try self.endStep(.side);
         entry.state = .using;

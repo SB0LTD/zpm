@@ -45,6 +45,7 @@ pub fn Layer(comptime Raw: type) type {
         /// The memory of the statement at hand.
         pub const Workspace = struct {
             translator: translate.Translator,
+            sessions: []SessionSlot,
             pending: [ddl.pending_capacity]ddl.Pending,
             adapter: Adapter,
             host: functions.Host,
@@ -57,7 +58,11 @@ pub fn Layer(comptime Raw: type) type {
 
             /// Prepares the few fields that outlive a statement. The rest
             /// is written before it is read.
-            pub fn init(self: *Workspace) void {
+            /// `sessions` has one entry for each MySQL connection there can
+            /// be; a connection takes one with its first statement.
+            pub fn init(self: *Workspace, sessions: []SessionSlot) void {
+                self.sessions = sessions;
+                for (sessions) |*slot| slot.taken = .init(false);
                 for (&self.pending) |*entry| entry.state = .free;
             }
         };
@@ -402,6 +407,7 @@ pub fn Layer(comptime Raw: type) type {
             work.adapter = .{ .raw = raw, .snap = snap };
             const t = &work.translator;
             t.pending = &work.pending;
+            t.pending_owner = @intFromPtr(raw);
             t.reset(source, session, work.adapter.catalog());
             t.connection_id = conn.id;
             t.user = raw.catalog_objects.roleName(conn.engine_session.sessionUser(), snap) orelse "";

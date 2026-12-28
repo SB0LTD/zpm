@@ -241,6 +241,7 @@ pub const Translator = struct {
     foreign_count: usize = 0,
     /// Foreign keys that wait for their table; they outlive a statement.
     pending: *[ddl.pending_capacity]ddl.Pending,
+    pending_owner: usize = 0,
     control: Control = .none,
     /// The connection's state, set by the caller after reset.
     autocommit: bool = true,

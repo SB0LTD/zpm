@@ -411,7 +411,8 @@ pub fn main() !void {
     result.bindValueMemory(&values);
     store.wall_clock = &clock;
     store.entropy = &fill;
-    store.bindMysqlWorkspace(&workspace, &sessions);
+    workspace.init(&sessions);
+    store.bindMysqlWorkspace(&workspace);
     first.initInPlace(&store, 1);
     first.dialect = .mysql;
     second.initInPlace(&store, 2);

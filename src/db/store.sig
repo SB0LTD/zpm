@@ -872,15 +872,11 @@ pub fn Store(comptime Raw: type) type {
         pub const MysqlSessionSlot = if (has_mysql) MysqlLayer.SessionSlot else void;
 
         /// Turns the MySQL dialect layer on for this store's MySQL
-        /// connections. `workspace` is one statement's memory: it serves
-        /// one store, under its writer gate, for as long as the store lives.
-        /// `sessions` has one entry for each MySQL connection there can be;
-        /// a connection takes one with its first statement.
-        pub fn bindMysqlWorkspace(self: *Self, workspace: *MysqlWorkspace, sessions: []MysqlSessionSlot) void {
+        /// connections. `workspace` (its init ran) is one statement's
+        /// memory: stores may share it under one writer gate, and it lives
+        /// as long as they do.
+        pub fn bindMysqlWorkspace(self: *Self, workspace: *MysqlWorkspace) void {
             if (comptime !has_mysql) return;
-            workspace.init();
-            for (sessions) |*slot| slot.taken.store(false, .monotonic);
-            self.mysql_sessions = sessions;
             self.mysql_workspace = workspace;
         }
 
@@ -906,7 +902,6 @@ pub fn Store(comptime Raw: type) type {
         /// Memory of the MySQL dialect layer (bindMysqlWorkspace); without
         /// it MySQL connections read the engine's own small subset.
         mysql_workspace: if (has_mysql) ?*MysqlWorkspace else void = if (has_mysql) null else {},
-        mysql_sessions: if (has_mysql) []MysqlSessionSlot else void = if (has_mysql) &.{} else {},
         /// Optional typed cache bound to this database after recovery. Install
         /// before dispatching readers and keep it alive until they have joined.
         read_result_cache: if (has_read_cache) ?*Raw.ReadResultCache else ?*void = null,
@@ -4209,7 +4204,8 @@ pub fn Store(comptime Raw: type) type {
             pub fn mysqlAttach(self: *Connection) error{SessionCapacity}!void {
                 if (comptime !has_mysql) return;
                 if (self.mysql != null) return;
-                for (self.store.mysql_sessions) |*slot| {
+                const workspace = self.store.mysql_workspace orelse return error.SessionCapacity;
+                for (workspace.sessions) |*slot| {
                     if (slot.taken.cmpxchgStrong(false, true, .acq_rel, .monotonic) != null) continue;
                     slot.session = .{};
                     self.mysql = &slot.session;
