@@ -895,7 +895,8 @@ pub fn Store(comptime Raw: type) type {
         /// With stage_fn set, an eligible commit appends its record, keeps
         /// its transaction invisible with its locks held, and returns; the
         /// owner flushes OUTSIDE its writer gate (batching concurrent commits
-        /// into one flush), then calls publishStagedThrough under the gate
+        /// into one flush), then calls publishStagedThrough (or
+        /// publishStagedReady, which waits for no reader) under the gate
         /// before acknowledging (flush-before-publication is kept).
         stage_fn: ?StageFn = null,
         flush_fn: ?FlushFn = null,
@@ -1308,25 +1309,54 @@ pub fn Store(comptime Raw: type) type {
             return self.staged_len;
         }
 
-        /// Publish, in log order, every staged commit whose record is durable
-        /// (sequence <= durable). Caller holds the writer serialization and
-        /// has flushed the log through `durable`. Each publication runs under
-        /// its own connection's session. After a storage failure nothing
-        /// staged may publish: every staged commit is aborted instead.
+        /// Publish every staged commit whose record is durable (sequence <=
+        /// durable). Caller holds the writer serialization and has flushed
+        /// the log through `durable`. Each publication runs under its own
+        /// connection's session. After a storage failure nothing staged may
+        /// publish: every staged commit is aborted instead.
         pub fn publishStagedThrough(self: *Self, durable: u64) void {
             if (comptime staged_capacity == 0) return;
-            if (self.storage_failed) return self.failStaged();
-            while (self.staged_len != 0) {
-                const entry = self.staged[self.staged_head];
-                if (entry.sequence > durable) break;
-                self.staged_head = (self.staged_head + 1) % staged_capacity;
-                self.staged_len -= 1;
+            while (true) {
+                const waiting = self.publishStagedReady(durable);
+                if (waiting == 0) return;
+                self.database.awaitReaders(waiting);
+            }
+        }
+
+        /// publishStagedThrough without waiting for readers: a commit whose
+        /// tables a long read is reading stays staged, and the others
+        /// publish past it. In log order otherwise. Staged commits are
+        /// concurrent (each still holds its row and table locks, and none
+        /// has seen another's rows), so either visibility order is a valid
+        /// serialization and replay in log order reaches the same state.
+        /// Returns the tables whose readers the commits that stay wait for
+        /// (0: none stays), for the owner to wait outside its gate.
+        pub fn publishStagedReady(self: *Self, durable: u64) u64 {
+            if (comptime staged_capacity == 0) return 0;
+            if (self.storage_failed) {
+                self.failStaged();
+                return 0;
+            }
+            var waiting: u64 = 0;
+            var kept: usize = 0;
+            for (0..self.staged_len) |offset| {
+                const entry = self.staged[(self.staged_head + offset) % staged_capacity];
+                // Nothing becomes visible before its record is durable.
+                const blocked: u64 = if (entry.sequence > durable or entry.published) 0 else self.database.publicationBlocked(entry.slot);
+                if (entry.sequence > durable or blocked != 0) {
+                    self.staged[(self.staged_head + kept) % staged_capacity] = entry;
+                    kept += 1;
+                    waiting |= blocked;
+                    continue;
+                }
                 if (!entry.published) {
                     _ = entry.connection.db();
                     self.database.publishStagedCommit(entry.slot);
                 }
-                entry.connection.staged_sequence = 0;
+                entry.connection.settled();
             }
+            self.staged_len = kept;
+            return waiting;
         }
 
         /// The flush of staged records failed (or storage failed before it
@@ -1347,8 +1377,8 @@ pub fn Store(comptime Raw: type) type {
                     _ = entry.connection.db();
                     self.database.abort(entry.slot);
                 }
-                entry.connection.staged_sequence = 0;
                 entry.connection.staged_failed = true;
+                entry.connection.settled();
             }
         }
 
@@ -1706,8 +1736,16 @@ pub fn Store(comptime Raw: type) type {
             pub const Notification = NotificationType;
 
             /// Log sequence of this connection's staged commit (0: none).
+            /// The owner of the connection may look while another thread
+            /// publishes: 0 means that thread is done with the connection.
             pub fn stagedSequence(self: *const Connection) u64 {
-                return self.staged_sequence;
+                return @atomicLoad(u64, &self.staged_sequence, .acquire);
+            }
+
+            /// The staged commit was published or failed. The store does
+            /// not touch the connection for it after this.
+            fn settled(self: *Connection) void {
+                @atomicStore(u64, &self.staged_sequence, 0, .release);
             }
 
             pub fn stagedCommitFailed(self: *const Connection) bool {

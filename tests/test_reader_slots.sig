@@ -150,6 +150,34 @@ pub fn main(init: std.process.Init) !void {
     if (!gate.lockWriteUntil(&clock, clock())) return error.WriterRefusedFreeGate;
     gate.unlockWrite();
 
+    // A long reader that says what it reads is passed by writers of other
+    // parts only, and what it said ends with its stay.
+    const first_part: Gate.Scope = 1;
+    const second_part: Gate.Scope = 2;
+    gate.lockRead(0);
+    if (gate.passed(first_part) or gate.tryLockWriteFor(first_part)) return error.SilentReaderPassed;
+    gate.declare(0, first_part);
+    if (gate.passed(first_part) or !gate.passed(second_part) or gate.passed(first_part | second_part)) return error.DeclaredScope;
+    if (gate.passed(Gate.everything) or gate.tryLockWrite()) return error.WriterOfAllPassedReader;
+    // It cannot take anything back or add to it.
+    gate.declare(0, second_part);
+    if (gate.passed(first_part) or !gate.passed(second_part)) return error.DeclarationChanged;
+    if (gate.holdersOf(first_part)[0] == 0 or gate.holdersOf(second_part)[0] != 0 or gate.holders()[0] == 0) return error.HoldersOfScope;
+    const declared = gate.holders();
+    if (gate.awaitHoldersOf(&declared, 2, first_part) or !gate.awaitHoldersOf(&declared, 0, second_part)) return error.AwaitedWrongScope;
+    if (gate.lockWriteUntilFor(&clock, clock() + 2000000, first_part)) return error.WriterEnteredBesideItsReader;
+    if (!gate.tryLockWriteFor(second_part)) return error.WriterOfOtherPartRefused;
+    if (gate.tryLockRead(1)) return error.ReaderBypassedScopedWriter;
+    // The writer finds it changes more: the gate stays shut meanwhile.
+    if (gate.passed(first_part | second_part)) return error.WidenedPastReader;
+    gate.unlockRead(0);
+    gate.awaitPassed(first_part | second_part);
+    gate.unlockWrite();
+    // The next reader in the slot has said nothing.
+    gate.lockRead(0);
+    if (gate.passed(second_part)) return error.StaleDeclaration;
+    gate.unlockRead(0);
+
     // A paused holder sends away the threads that wait for its mutex, those
     // asleep on it too, and only until it goes on.
     turn.lock();
