@@ -5,7 +5,9 @@
 //!
 //! The transcript: a line per row (`a|b`, NULL as `~`), `(n)` for a DONE
 //! with a count, `ok` for one without, `print: text`, `!number message` for
-//! an error and `return n` for a procedure's status.
+//! an error and `return n` for a procedure's status. `asks b l`: the wire
+//! layer is given the statement's text first; b: browse mode, l: it is the
+//! batch's last.
 const std = @import("std");
 const sql = @import("sql");
 const Raw = sql.Database(.{
@@ -41,12 +43,20 @@ const Session = struct {
     other: Store.Connection = .{ .store = undefined, .id = 2 },
     runner: Runner = .{},
     second: Runner = .{},
+    memory: Runner.Memory = .{},
+    second_memory: Runner.Memory = .{},
     scratch: Runner.Scratch = .{},
     result: Raw.Result = .{},
 };
 const s = &struct {
     var fixture: Session = undefined;
 }.fixture;
+
+/// CREATE PROCEDURE keeps its date (sys.objects), as a server's clock has it.
+fn clock() ?i64 {
+    // 2026-12-28 10:20:30.123456 in PostgreSQL's epoch.
+    return 851768430123456;
+}
 
 fn rows(conn: *Store.Connection) !void {
     var buffer: [8192]u8 = undefined;
@@ -71,6 +81,11 @@ fn drive(runner: *Runner, conn: *Store.Connection) !bool {
         .message => |message| sayPrint("print: {s}\n", .{message.message.slice()}),
         .failure => |failure| sayPrint("!{d} {s}\n", .{ failure.number, failure.message.slice() }),
         .return_status => |status| sayPrint("return {d}\n", .{status}),
+        .statement => |told| {
+            sayPrint("asks {c} {c}\n", .{ @as(u8, if (told.browse) 't' else 'f'), @as(u8, if (told.last) 't' else 'f') });
+            try check(told.text.len != 0);
+        },
+        .unprepare => |handle| runner.known = handle == 3,
         .paused => {},
         .finished => return true,
     }
@@ -90,7 +105,7 @@ fn expectText(source: []const u8, expected: []const u8) !void {
 
 fn case(source: []const u8, expected: []const u8) !void {
     used = 0;
-    s.runner.start(&s.conn, source);
+    s.runner.start(&s.conn, source, .{ .buffers = s.memory.buffers() });
     while (!try drive(&s.runner, &s.conn)) {}
     try expectText(source, expected);
 }
@@ -140,6 +155,10 @@ fn tablesAndData() !void {
     try case("INSERT INTO Orders (Name) VALUES (NULL)", "!515 Cannot insert the value NULL into column 'Name', table 'postgres.dbo.Orders'; column does not allow nulls. INSERT fails.\n");
     try case("INSERT INTO Orders (Id, Name) VALUES (1, 'x')", "!544 Cannot insert explicit value for identity column in table 'Orders' when IDENTITY_INSERT is set to OFF.\n");
     try case("SET IDENTITY_INSERT Orders ON; INSERT INTO Orders (Id, Name) VALUES (100, 'x'); SET IDENTITY_INSERT Orders OFF; INSERT INTO Orders (Name) VALUES ('y'); SELECT SCOPE_IDENTITY()", "(1)\n(1)\n105\n(1)\n");
+    // A lower value does not move the sequence. Its own is not known then:
+    // SCOPE_IDENTITY() is 1 in SQL Server (docs/tsql.md).
+    try case("SET IDENTITY_INSERT Orders ON; INSERT INTO Orders (Id, Name) VALUES (1, 'low'); SET IDENTITY_INSERT Orders OFF; SELECT SCOPE_IDENTITY(); DELETE Orders WHERE Id = 1", "(1)\n~\n(1)\n(1)\n");
+    try case("CREATE TABLE Fresh (Id int IDENTITY(7, 1)); SELECT IDENT_CURRENT('Fresh'); DROP TABLE Fresh", "ok\n7\n(1)\nok\n");
     try case("CREATE UNIQUE INDEX IX_Name ON Orders (Name) INCLUDE (Price)", "ok\n");
     // Unique in any letter case. SQL Server names the value as it was
     // written (ONE); here it is the folded key.
@@ -182,11 +201,43 @@ fn procedures() !void {
     try case("DROP PROCEDURE IF EXISTS AddUp; EXEC sp_rename 'Missing', 'Found'; SELECT COUNT(*) FROM Found", "ok\nreturn 0\n1\n(1)\n");
     // A parameter the wire layer declares, and its value afterwards.
     used = 0;
-    s.runner.start(&s.conn, "SET @p = @p + 1");
+    s.runner.start(&s.conn, "SET @p = @p + 1", .{ .buffers = s.memory.buffers(), .scoped = true });
     try s.runner.declare("@p", "int", "41");
     while (!try drive(&s.runner, &s.conn)) {}
     try expectText("SET @p", "");
     try check(std.mem.eql(u8, s.runner.value("@p").?.text.?, "42"));
+    try check(std.mem.eql(u8, s.runner.parameterAt(0).name, "p") and std.mem.eql(u8, s.runner.parameterAt(0).text.?, "42"));
+}
+
+/// Answers without rows, and what a wire layer is asked or told.
+fn descriptions() !void {
+    try case("SET FMTONLY ON; SELECT Id, Name FROM Orders; SET FMTONLY OFF; SELECT 1", "asks f f\n(0)\n1\n(1)\n");
+    // Both branches, one pass of the loop, and nothing is written.
+    try case("SET FMTONLY ON; INSERT tx VALUES (99); IF 1 = 0 SELECT 1 ELSE SELECT 2; WHILE 1 = 1 SELECT 3; SET FMTONLY OFF; SELECT COUNT(*) FROM tx WHERE id = 99", "ok\nasks f f\n(0)\nasks f f\n(0)\nasks f f\n(0)\n0\n(1)\n");
+    try case("SELECT Id FROM Orders WHERE Id = 10 FOR BROWSE", "asks t t\n10\n(1)\n");
+    try case("SET NO_BROWSETABLE ON; SELECT Id FROM Orders WHERE Id = 10; SET NO_BROWSETABLE OFF", "asks t f\n10\n(1)\n");
+    try case("SET TEXTSIZE 100; SELECT @@TEXTSIZE; SET TEXTSIZE -1", "100\n(1)\n");
+    try case("EXEC sp_unprepare 3; EXEC sp_unprepare 7; SELECT 1", "return 0\n!8179 Could not find prepared statement with handle 7.\n1\n(1)\n");
+    try case("EXEC ..sp_tablecollations_100 N'[dbo].[Orders]'", "1|Id|~|~\n2|Name|\\x0904d00034|SQL_Latin1_General_CP1_CI_AS\n3|Paid|~|~\n4|Price|~|~\n(4)\nreturn 0\n");
+    used = 0;
+    const source = "DECLARE @x int = 10; SET NOCOUNT ON; UPDATE Orders SET Price = 77; SELECT Id FROM Orders WHERE Id = @x";
+    s.runner.start(&s.conn, source, .{ .buffers = s.memory.buffers(), .preview = true });
+    while (!try drive(&s.runner, &s.conn)) {}
+    try expectText(source, "ok\nasks f t\nok\n");
+    // Its SET options end with it.
+    try case("SELECT COUNT(*) FROM Orders WHERE Price = 77", "0\n(1)\n");
+    // Names nobody declared become the engine's parameters.
+    s.runner.start(&s.conn, "SELECT Name FROM Orders WHERE Id = @id AND Name = @n AND Id <> @ID", .{ .buffers = s.memory.buffers(), .undeclared = true });
+    while (true) switch (try s.runner.next(&s.conn, &s.scratch, &s.result)) {
+        .statement => |told| {
+            try check(std.mem.indexOf(u8, told.text, "$1") != null and std.mem.indexOf(u8, told.text, "$2") != null and std.mem.indexOf(u8, told.text, "$3") == null);
+            break;
+        },
+        .failure, .finished => return error.TsqlContractFailed,
+        else => {},
+    };
+    try check(s.runner.undeclared_count == 2 and std.mem.eql(u8, s.runner.undeclaredName(1), "id") and std.mem.eql(u8, s.runner.undeclaredName(2), "n"));
+    s.runner.cancel(&s.conn);
 }
 
 fn transactions() !void {
@@ -206,7 +257,7 @@ fn waiting() !void {
     try case("BEGIN TRAN; UPDATE tx SET id = 50 WHERE id = 5", "(1)\n");
     used = 0;
     const source = "DECLARE @v int = 60; UPDATE tx SET id = @v WHERE id IN (5, 50); SELECT @@ROWCOUNT, @v";
-    s.second.start(&s.other, source);
+    s.second.start(&s.other, source, .{ .buffers = s.second_memory.buffers() });
     var blocked = false;
     while (true) {
         const over = drive(&s.second, &s.other) catch |err| {
@@ -218,7 +269,7 @@ fn waiting() !void {
     }
     try check(blocked);
     const kept = used;
-    s.runner.start(&s.conn, "ROLLBACK");
+    s.runner.start(&s.conn, "ROLLBACK", .{ .buffers = s.memory.buffers() });
     while (!try drive(&s.runner, &s.conn)) {}
     try check(used == kept);
     while (!try drive(&s.second, &s.other)) {}
@@ -238,6 +289,7 @@ pub fn main(init: std.process.Init) !void {
     Raw.mem_init.initInPlaceWith(Session, s, .{});
     s.conn.store = &s.store;
     s.other.store = &s.store;
+    s.store.wall_clock = &clock;
     try values();
     try controlFlow();
     try tablesAndData();
@@ -245,6 +297,7 @@ pub fn main(init: std.process.Init) !void {
     try procedures();
     try transactions();
     try waiting();
+    try descriptions();
     try postgresUnchanged();
     if (differing != 0) return error.TsqlContractFailed;
     var buffer: [128]u8 = undefined;
