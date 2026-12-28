@@ -331,7 +331,7 @@ fn foldableLoad(f: *const Func, x: V, user: V, uses: []const u32) bool {
         if (u == none) return false;
         switch (f.insts[u].op) {
             .store, .call, .memcpy, .memmove, .memset => return false,
-            else => {},
+            else => |op| if (op.isAtomic()) return false,
         }
         u = f.insts[u].next;
     }
