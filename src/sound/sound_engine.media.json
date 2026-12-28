@@ -391,11 +391,11 @@
    "note": "Takes the voice out of a song or a recording and gives both: the voice, and all the rest.",
    "tip": "Singing and speech are both voice to it; choirs behind a singer go with the voice.",
    "path": "C:\\Just-Things\\Projects\\Models\\melband-roformer",
-   "memory_mb": 1000,
+   "memory_mb": 1100,
    "tasks": [
     "separate"
    ],
-   "max_input_s": 600,
+   "max_input_s": 7200,
    "parts": [
     "vocals",
     "rest"
@@ -409,6 +409,27 @@
      "kind": "toggle",
      "usual": 0,
      "times": 3
+    },
+    {
+     "id": "piece",
+     "name": "Length of a piece",
+     "help": "The model looks at the recording in pieces this long. It was taught with 8 seconds. Longer ones show it more of the song, but the result can also be worse, and they need more memory and time.",
+     "kind": "choice",
+     "choices": [
+      "4 s",
+      "6 s",
+      "8 s",
+      "12 s",
+      "16 s"
+     ],
+     "usual": 2,
+     "choice_times": [
+      0.9,
+      0.9,
+      1,
+      1.1,
+      1.3
+     ]
     }
    ]
   },
@@ -423,7 +444,7 @@
    "tasks": [
     "separate"
    ],
-   "max_input_s": 600,
+   "max_input_s": 7200,
    "parts": [
     "vocals",
     "drums",
@@ -439,6 +460,27 @@
      "kind": "toggle",
      "usual": 0,
      "times": 3
+    },
+    {
+     "id": "piece",
+     "name": "Length of a piece",
+     "help": "The model looks at the recording in pieces this long. It was taught with 8 seconds. Longer ones show it more of the song, but the result can also be worse, and they need more memory and time.",
+     "kind": "choice",
+     "choices": [
+      "4 s",
+      "6 s",
+      "8 s",
+      "12 s",
+      "16 s"
+     ],
+     "usual": 2,
+     "choice_times": [
+      0.8,
+      0.9,
+      1,
+      1.2,
+      1.5
+     ]
     }
    ]
   },
@@ -569,6 +611,24 @@
     "sw",
     "tr",
     "zh"
+   ],
+   "language_hints": [
+    {
+     "language": "he",
+     "text": "Write the vowel signs where you can: without them the model guesses the vowels."
+    },
+    {
+     "language": "ja",
+     "text": "Write in hiragana and katakana: the model does not know kanji. Put a blank before a word that begins with は or へ, so that it is not read as the particle."
+    },
+    {
+     "language": "ru",
+     "text": "The model guesses the stress. An acute accent (U+0301) behind a stressed vowel sets it."
+    },
+    {
+     "language": "zh",
+     "text": "Put blanks between the words: the model was taught with them."
+    }
    ],
    "options": [
     {

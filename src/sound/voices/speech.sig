@@ -44,6 +44,8 @@ pub const Files = struct {
     letters: []const u8,
     /// Cangjie5_TC.json; "": none, for English.
     chinese: []const u8 = "",
+    /// `teller` is t3_mtl23ls_v2.safetensors.
+    second: bool = false,
 };
 
 /// Keep it static: about 40 MB.
@@ -69,6 +71,7 @@ pub const Speech = struct {
         try self.impression.open(f.impression);
         self.teller = .{};
         try self.teller.read(f.teller, self.many);
+        self.teller.second = f.second;
         self.maker = .{};
         try self.maker.read(f.painter);
     }
@@ -174,7 +177,8 @@ pub const Speech = struct {
 
     pub const Said = struct {
         sound: []f32,
-        /// No end was found in 40 seconds.
+        /// No end was found in 40 seconds, or the voice did not get on in
+        /// the text.
         endless: bool,
     };
     /// One piece of a text. `language`: "" for the English model.
@@ -183,7 +187,7 @@ pub const Speech = struct {
         const read_ = try self.letters.encode(text, language, &ids);
         var tell: Telling = .{ .watch = watch };
         const got = try self.teller.say(&self.maker.hand, &v.told, read_, a, .{ .context = &tell, .say = &Telling.say }, &self.numbers);
-        const endless = got.len == self.numbers.len;
+        const endless = self.teller.endless;
         // The last number is made just before the end is found, and is often
         // noise: the makers' newer program leaves it out.
         const n = got.len -| 1;

@@ -180,18 +180,19 @@ const Layer = struct {
 };
 
 pub const max_depth = 8;
-/// Tokens of the longest line: moments and what is behind them.
-pub const max_tokens = 820;
+/// Tokens of the longest line: the moments of 16 seconds (1601 in the first
+/// model, 1379 in the second) and what is behind them.
+pub const max_tokens = 1604;
 /// Rows that go through a layer together. More are not faster, and take
 /// more memory.
 const rows_at_once = 8192;
 
-/// Memory for the numbers on the way, beside the weights: two pictures of
-/// all rows (800 moments x 60 bands x 384 numbers, 150 MB) and what a layer
-/// takes for `rows_at_once` of them, 150 MB on the card and 300 on the
-/// processor. stems_check prints how much was in use.
-pub const work_card = 420 << 20;
-pub const work_processor = 640 << 20;
+/// Memory for the numbers on the way, beside the weights and the two pictures
+/// of all rows: what a layer takes for `rows_at_once` of them, 150 MB on the
+/// card and 300 on the processor however long the piece is, and some to
+/// spare. stems_check prints how much was in use.
+const work_card = 280 << 20;
+const work_processor = 500 << 20;
 
 pub const Former = struct {
     c: *const Config = undefined,
@@ -276,6 +277,13 @@ pub const Former = struct {
         }
     }
 
+    /// Memory `think` takes for so many moments: the two pictures grow with
+    /// them (in the first model 18 MB a second), the rest stays the same.
+    pub fn work(self: *const Former, moments: usize, on_card: bool) u64 {
+        const lines = self.bands.n + self.c.extra;
+        const pictures = 2 * lines * (moments + self.c.extra) * self.c.wide * 4;
+        return pictures + @as(u64, if (on_card) work_card else work_processor);
+    }
     /// Values `think` reads and gives for so many moments.
     pub fn reads(self: *const Former, moments: usize) usize {
         return self.bands.wide() * moments;
@@ -486,3 +494,21 @@ pub const Former = struct {
         try h.s.add(x, more, rows * c.wide);
     }
 };
+
+test "stems: memory for eight seconds, and for sixteen" {
+    const t = std.testing;
+    const S = struct {
+        var f: Former = .{};
+    };
+    S.f.c = Config.of(.voice);
+    S.f.bands = waves.overlapping();
+    const eight = S.f.work(801, true);
+    const sixteen = S.f.work(1601, true);
+    // 60 bands x 800 moments x 384 numbers of 4 bytes, twice.
+    try t.expectEqual(@as(u64, 147_456_000), sixteen - eight);
+    try t.expectEqual(@as(u64, 420), eight >> 20);
+    for (std.enums.values(Model)) |m| {
+        const c = Config.of(m);
+        try t.expect(waves.rowsOf(16 * 44_100, c.hop) + c.extra <= max_tokens);
+    }
+}

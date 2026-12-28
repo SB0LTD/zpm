@@ -207,7 +207,9 @@ fn check(m: *separator.Separator, part: Part, on_card: bool) !void {
             const x = try reference("in_sound", &Static.in);
             const n = x.len / 2;
             if (n > Static.parts[0][0].len) return error.BadReference;
-            try m.split(.{ x[0..n], x[n..] }, separator.usual_overlap, null, .{ .context = m, .take = &keep });
+            recorded = n;
+            var held: separator.Held = .{ .sound = .{ x[0..n], x[n..] } };
+            try m.split(held.recording(), separator.usual_overlap, null, .{ .context = m, .take = &keep });
             for (f.c.parts, 0..) |name, i| {
                 @memcpy(got[0..n], Static.parts[i][0][0..n]);
                 @memcpy(got[n .. 2 * n], Static.parts[i][1][0..n]);
@@ -217,7 +219,14 @@ fn check(m: *separator.Separator, part: Part, on_card: bool) !void {
         },
     }
 }
-fn keep(_: *anyopaque, part: usize, from: usize, left: []const f32, right: []const f32) error{Cancelled}!void {
-    @memcpy(Static.parts[part][0][from..][0..left.len], left);
-    @memcpy(Static.parts[part][1][from..][0..right.len], right);
+/// Samples of the recording that `keep` is given parts of.
+var recorded: usize = 0;
+fn keep(_: *anyopaque, part: usize, from: usize, made: [2][]const f32, heard: [2][]const f32) error{Cancelled}!void {
+    for (&Static.parts[part], made) |*to, x| @memcpy(to[from..][0..x.len], x);
+    // The recording comes along, from the same place.
+    const x = &Static.in;
+    for (heard, 0..) |y, ear| if (!std.mem.eql(f32, y, x[ear * recorded + from ..][0..y.len])) {
+        failed = true;
+        std.debug.print("the recording that comes along is not the one that went in: WRONG\n", .{});
+    };
 }

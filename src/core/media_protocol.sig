@@ -283,6 +283,9 @@ pub const Option = struct {
     /// So many times as long takes the work while a toggle is not at its
     /// usual value.
     times: f64 = 1,
+    /// The same for each of `choices`, in their order: 1 for the usual one.
+    /// None: they all take the same time.
+    choice_times: List(f64, 8) = .{},
 
     pub fn fits(o: *const Option, task: Task, flow: Workflow) bool {
         if (o.task) |only| if (only != task) return false;
@@ -291,6 +294,9 @@ pub const Option = struct {
 };
 
 pub const Need = enum { never, may, must };
+
+/// What a text in a language needs so that the model reads it well.
+pub const Hint = struct { language: []const u8 = "", text: []const u8 = "" };
 
 /// A size the model was made for.
 pub const Shape = struct { name: []const u8 = "", width: u32 = 0, height: u32 = 0 };
@@ -338,6 +344,8 @@ pub const Model = struct {
     // Sound.
     voices: List(Voice, 64) = .{},
     languages: List([]const u8, 64) = .{},
+    /// Shown where one of these languages is chosen.
+    language_hints: List(Hint, 8) = .{},
     max_text: u32 = 4000,
     min_speed: f64 = 1,
     max_speed: f64 = 1,
@@ -476,11 +484,14 @@ test "media_protocol: manifests are checked" {
         var buf: [4096]u8 = undefined;
     };
     var room: Room = .{ .buf = &S.buf };
-    try readManifest(&S.m, "{\"protocol\":1,\"id\":\"a\",\"name\":\"A\",\"program\":\"a.exe\",\"models\":[{\"id\":\"m\",\"name\":\"M\",\"tasks\":[\"image\"],\"workflows\":[\"create\",\"edit\"],\"options\":[{\"id\":\"shift\",\"name\":\"Shift\",\"max\":10,\"usual\":3}]}]}", &room);
+    try readManifest(&S.m, "{\"protocol\":1,\"id\":\"a\",\"name\":\"A\",\"program\":\"a.exe\",\"models\":[{\"id\":\"m\",\"name\":\"M\",\"tasks\":[\"image\"],\"workflows\":[\"create\",\"edit\"],\"options\":[{\"id\":\"shift\",\"name\":\"Shift\",\"max\":10,\"usual\":3},{\"id\":\"piece\",\"kind\":\"choice\",\"choices\":[\"4 s\",\"8 s\"],\"choice_times\":[0.9,1]}],\"language_hints\":[{\"language\":\"he\",\"text\":\"Signs help.\"}]}]}", &room);
     try t.expectEqual(null, S.m.problem());
     const m = &S.m.models.items[0];
     try t.expect(m.can(.image) and !m.can(.video) and m.does(.edit) and !m.does(.inpaint) and m.grid == 16);
     try t.expectEqual(3, m.options.items[0].usual);
+    try t.expect(m.options.items[0].choice_times.n == 0 and m.options.items[1].choice_times.n == 2 and m.options.items[1].choice_times.items[0] == 0.9);
+    try t.expect(m.language_hints.n == 1);
+    try t.expectEqualStrings("he", m.language_hints.items[0].language);
     S.m.program = "..\\a.exe";
     try t.expect(S.m.problem() != null);
     S.m.program = "a.exe";

@@ -163,47 +163,68 @@ pub fn raisedLength(frames: usize, from: u32, to: u32) usize {
 /// 4,000 and 384,000; out[0..raisedLength(frames, from, to)] is filled.
 pub fn atRate(source: anytype, frames: usize, from: u32, to: u32, out: []f32) []f32 {
     const Static = struct {
-        var table: [max_phases * max_taps]f32 = undefined;
+        var change: Change = undefined;
     };
     const all = out[0..raisedLength(frames, from, to)];
-    if (from == to) {
-        for (all, 0..) |*x, i| x.* = source.at(@intCast(i));
-        return all;
-    }
-    const common = std.math.gcd(from, to);
-    const phases = to / common;
-    const step = from / common;
-    // Going down, the filter is wider by the same factor.
-    const stretch = @max(1, @as(f64, @floatFromInt(from)) / @as(f64, @floatFromInt(to)));
-    const taps: usize = @min(max_taps, 2 * @as(usize, @intFromFloat(@ceil(reach * stretch))));
-    const kept: u64 = @min(phases, max_phases);
-    const half: f64 = @floatFromInt(taps / 2);
-    const cut = 0.95 / stretch;
-    for (0..kept) |p| {
-        const row = Static.table[p * taps ..][0..taps];
-        var sum: f64 = 0;
-        for (row, 0..) |*w, i| {
-            const x = @as(f64, @floatFromInt(i)) - (half - 1) - @as(f64, @floatFromInt(p)) / @as(f64, @floatFromInt(kept));
-            const angle = std.math.pi * x / half;
-            // A Blackman window.
-            const bend = if (@abs(x) >= half) 0 else 0.42 + 0.5 * @cos(angle) + 0.08 * @cos(2 * angle);
-            const y = std.math.pi * cut * x;
-            const v = bend * (if (@abs(y) < 1e-9) 1 else @sin(y) / y);
-            w.* = @floatCast(v);
-            sum += v;
-        }
-        for (row) |*w| w.* = @floatCast(w.* / sum);
-    }
-    for (all, 0..) |*x, i| {
-        const place = @as(u64, i) * step;
-        const first = @as(i64, @intCast(place / phases)) - @as(i64, @intCast(taps / 2)) + 1;
-        const phase: usize = @intCast((place % phases) * kept / phases);
-        var sum: f32 = 0;
-        for (Static.table[phase * taps ..][0..taps], 0..) |w, k| sum += w * source.at(first + @as(i64, @intCast(k)));
-        x.* = sum;
-    }
+    Static.change.init(from, to);
+    Static.change.fill(source, 0, all);
     return all;
 }
+/// The same for any part of the result, so that a long sound never has to be
+/// in memory as a whole. Keep it static: half a megabyte.
+pub const Change = struct {
+    table: [max_phases * max_taps]f32,
+    taps: usize,
+    /// Rows of the table.
+    kept: u64,
+    phases: u64,
+    step: u64,
+
+    pub fn init(self: *Change, from: u32, to: u32) void {
+        const common = std.math.gcd(from, to);
+        self.phases = to / common;
+        self.step = from / common;
+        if (from == to) return;
+        // Going down, the filter is wider by the same factor.
+        const stretch = @max(1, @as(f64, @floatFromInt(from)) / @as(f64, @floatFromInt(to)));
+        const taps: usize = @min(max_taps, 2 * @as(usize, @intFromFloat(@ceil(reach * stretch))));
+        const kept: usize = @intCast(@min(self.phases, max_phases));
+        self.taps = taps;
+        self.kept = kept;
+        const half: f64 = @floatFromInt(taps / 2);
+        const cut = 0.95 / stretch;
+        for (0..kept) |p| {
+            const row = self.table[p * taps ..][0..taps];
+            var sum: f64 = 0;
+            for (row, 0..) |*w, i| {
+                const x = @as(f64, @floatFromInt(i)) - (half - 1) - @as(f64, @floatFromInt(p)) / @as(f64, @floatFromInt(kept));
+                const angle = std.math.pi * x / half;
+                // A Blackman window.
+                const bend = if (@abs(x) >= half) 0 else 0.42 + 0.5 * @cos(angle) + 0.08 * @cos(2 * angle);
+                const y = std.math.pi * cut * x;
+                const v = bend * (if (@abs(y) < 1e-9) 1 else @sin(y) / y);
+                w.* = @floatCast(v);
+                sum += v;
+            }
+            for (row) |*w| w.* = @floatCast(w.* / sum);
+        }
+    }
+    /// Samples `start` on of the result.
+    pub fn fill(self: *const Change, source: anytype, start: u64, out: []f32) void {
+        if (self.phases == self.step) {
+            for (out, 0..) |*x, i| x.* = source.at(@intCast(start + i));
+            return;
+        }
+        for (out, 0..) |*x, i| {
+            const place = (start + i) * self.step;
+            const first = @as(i64, @intCast(place / self.phases)) - @as(i64, @intCast(self.taps / 2)) + 1;
+            const phase: usize = @intCast((place % self.phases) * self.kept / self.phases);
+            var sum: f32 = 0;
+            for (self.table[phase * self.taps ..][0..self.taps], 0..) |w, k| sum += w * source.at(first + @as(i64, @intCast(k)));
+            x.* = sum;
+        }
+    }
+};
 
 fn tone(out: []f32, hz: f32, rate: f32) void {
     for (out, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)) * hz * std.math.tau / rate);
@@ -258,6 +279,30 @@ test "delivery: another rate keeps a tone where it was" {
         try t.expectEqual(@as(usize, 4800), n);
         const got = atRate(Tone{ .rate = @floatFromInt(rate) }, rate / 10, rate, 48_000, &S.out);
         for (got[200..4000], 200..) |x, i| try t.expectApproxEqAbs(@as(f32, @floatCast(@sin(@as(f64, @floatFromInt(i)) * 440 * std.math.tau / 48_000))), x, 2e-3);
+    }
+}
+
+test "delivery: another rate part by part is the same as at once" {
+    const t = std.testing;
+    const Saw = struct {
+        pub fn at(_: @This(), i: i64) f32 {
+            return if (i < 0 or i >= 3000) 0 else @as(f32, @floatFromInt(@mod(i * 37, 101))) / 101;
+        }
+    };
+    const S = struct {
+        var whole: [4000]f32 = undefined;
+        var part: [4000]f32 = undefined;
+        var change: Change = undefined;
+    };
+    for ([_]u32{ 44_100, 48_000, 96_000 }) |from| {
+        const all = atRate(Saw{}, 3000, from, 44_100, &S.whole);
+        S.change.init(from, 44_100);
+        var at: usize = 0;
+        while (at < all.len) : (at += 701) {
+            const n = @min(@as(usize, 701), all.len - at);
+            S.change.fill(Saw{}, at, S.part[at..][0..n]);
+        }
+        try t.expectEqualSlices(f32, all, S.part[0..all.len]);
     }
 }
 

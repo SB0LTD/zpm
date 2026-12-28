@@ -11,8 +11,14 @@
 //! With guidance two lines are read side by side, the second one without the
 //! text's letters, and the first is moved away from it.
 //!
+//! The numbers are drawn as t3.py's `inference` draws them. For the second
+//! version of the model for 23 languages its makers' program also watched
+//! three heads that look at the letter being said: no end before the text's,
+//! and none too late (`Course`). For the third version it does not.
+//!
 //! After Chatterbox's T3 (MIT License, Copyright (c) 2025 Resemble AI:
-//! models/t3/t3.py, modules/cond_enc.py, modules/perceiver.py). Its layers are
+//! models/t3/t3.py, modules/cond_enc.py, modules/perceiver.py, and
+//! inference/alignment_stream_analyzer.py before their change #516). Its layers are
 //! Llama's (paper 2302.13971; turns by place as in Llama 3.1's description of
 //! "rope_scaling"), the small attention is that of the paper "Perceiver"
 //! (2103.03206). Written anew here.
@@ -69,8 +75,9 @@ pub const Ask = struct {
     intensity: f32 = 0.5,
     guidance: f32 = 0.5,
     temperature: f32 = 0.8,
-    /// What was said before is less likely by this factor.
-    again: f32 = 1.2,
+    /// What was said before is less likely by this factor. Null: as the
+    /// makers have it, 1.2, and 2 for the second version of 23 languages.
+    again: ?f32 = null,
     /// Less likely ones than this part of the likeliest are never taken.
     least: f32 = 0.05,
     seed: u64 = 0,
@@ -78,6 +85,78 @@ pub const Ask = struct {
 pub const Watch = struct {
     context: *anyopaque,
     say: *const fn (*anyopaque, done: u64, total: u64) error{Cancelled}!void,
+};
+
+/// (layer, head) whose looks follow the text: LLAMA_ALIGNED_HEADS.
+const eyes = [_]struct { layer: usize, head: u64 }{ .{ .layer = 12, .head = 15 }, .{ .layer = 13, .head = 11 }, .{ .layer = 9, .head = 2 } };
+
+/// Values of all their looks, at most.
+pub const looks_most = eyes.len * max_text;
+
+/// How far in the text the voice is, by where these heads look, and what
+/// follows from it: the makers' AlignmentStreamAnalyzer.step.
+pub const Course = struct {
+    /// Of the text, with the marks around it.
+    letters: usize,
+    frame: usize = 0,
+    /// The letter being said.
+    at: usize = 0,
+    /// It came to the last ones.
+    over: bool = false,
+    /// Looks at each of the last three letters since then.
+    tail: [3]f32 = @splat(0),
+    /// Looks back into the text since then.
+    back: f32 = 0,
+    number: u16 = numbers,
+    same: usize = 0,
+
+    pub const Advice = enum {
+        /// The network may end or go on.
+        free,
+        /// The text is not over.
+        on,
+        /// It is, or the voice does not get on.
+        end,
+    };
+    /// Before each number but the first, where no end is allowed (nothing but
+    /// the first letter can have been looked at): `looks` has the rows of `eyes`, one
+    /// behind the other, each a share for a letter. `last` was taken before.
+    pub fn next(c: *Course, looks: []const f32, last: u16) Advice {
+        const n = c.letters;
+        std.debug.assert(looks.len == eyes.len * n);
+        c.frame += 1;
+        c.same = if (last == c.number) c.same + 1 else 1;
+        c.number = last;
+        // It can not be further than one letter a number.
+        var here: usize = 0;
+        var most: f32 = 0;
+        var back: f32 = 0;
+        var tail: [3]f32 = @splat(0);
+        for (0..@min(n, c.frame + 1)) |i| {
+            var sum: f32 = 0;
+            for (0..eyes.len) |k| sum += looks[k * n + i];
+            const x = sum / @as(f32, @floatFromInt(eyes.len));
+            if (x > most) {
+                most = x;
+                here = i;
+            }
+            if (i + 5 < n) back = @max(back, x);
+            if (i + 3 >= n) tail[i + 3 - n] = x;
+        }
+        // A look far away is a slip, and no step.
+        if (here + 4 > c.at and here < c.at + 7) c.at = here;
+        if (c.over) {
+            c.back += back;
+            for (&c.tail, tail) |*x, y| x.* += y;
+        }
+        c.over = c.over or c.at + 3 >= n;
+        // A fifth of a second at the last letters, or as much back in the text.
+        if (c.over and (c.back > 5 or @max(c.tail[0], c.tail[1], c.tail[2]) >= 5)) return .end;
+        // The same number twice, wherever in the text.
+        if (c.same >= 2) return .end;
+        if (n > 5 and here + 3 < n) return .on;
+        return .free;
+    }
 };
 
 const Layer = struct {
@@ -92,8 +171,9 @@ const Layer = struct {
 pub const Teller = struct {
     file: network.File = undefined,
     bytes: []const u8 = &.{},
-    /// Reads 23 languages.
-    many: bool = false,
+    /// The second version of the model for 23 languages: with `Course`, and its own `again`.
+    /// The files do not differ in shape, so whoever opened one says it.
+    second: bool = false,
     // Read on this processor, row by row.
     text: Tensor = .{},
     text_places: Tensor = .{},
@@ -110,7 +190,15 @@ pub const Teller = struct {
     values: u64 = 0,
     /// The last place's rows, before the last norm: [line][wide].
     last: u64 = 0,
+    /// What `eyes` looked at last in the first line: [eye][letter], close
+    /// together.
+    looks: u64 = 0,
     used: u64 = 0,
+    /// Letters of the text at work.
+    letters: u64 = 0,
+    /// The last text came to no end of its own: there was no more room, or
+    /// `Course` ended it before its last letters.
+    endless: bool = false,
     /// 2 with guidance.
     lines: u64 = 1,
     logits: [2][numbers]f32 = undefined,
@@ -121,7 +209,6 @@ pub const Teller = struct {
     pub fn read(self: *Teller, bytes: []const u8, many: bool) Error!void {
         gen.weights.file_name = if (many) "t3_mtl23ls" else "t3_cfg.safetensors";
         self.bytes = bytes;
-        self.many = many;
         try self.file.open(bytes);
         const f = &self.file;
         self.text = try f.tensor("text_emb.weight", &.{ @as(u64, if (many) many_letters else few_letters), wide });
@@ -166,6 +253,7 @@ pub const Teller = struct {
         self.keys = try d.take(store);
         self.values = try d.take(store);
         self.last = try d.take(2 * wide * 4);
+        self.looks = try d.take(looks_most * 4);
         self.turns = try d.take(places * lanes / 2 * 8);
         if (!l.count) try self.turn(d);
     }
@@ -318,6 +406,7 @@ pub const Teller = struct {
         std.debug.assert(ids.len != 0 and ids.len <= max_text);
         self.lines = if (guided) 2 else 1;
         self.used = 0;
+        self.letters = ids.len;
         @memset(&self.heard, false);
         self.heard[start] = true;
         const tokens = before + ids.len + 2;
@@ -376,25 +465,58 @@ pub const Teller = struct {
         try self.run(h, self.last, 1);
     }
 
-    /// Says the text. Returns its numbers; as many as `out` has if no end was
-    /// found.
+    /// After `follow`, for the second version: what the eyes looked at.
+    pub fn looked(self: *const Teller, h: *const Hand, out: *[looks_most]f32) Error![]f32 {
+        std.debug.assert(self.second);
+        const all = out[0..@intCast(eyes.len * self.letters)];
+        try h.d.get(std.mem.sliceAsBytes(all), self.looks);
+        return all;
+    }
+
+    /// Says the text. Returns its numbers; `endless` if no end was found.
     pub fn say(self: *Teller, h: *const Hand, v: *const Voice, ids: []const u16, a: *const Ask, watch: ?Watch, out: []u16) Error![]u16 {
         var random = std.Random.DefaultPrng.init(std.hash.Wyhash.hash(a.seed, "teller"));
         const r = random.random();
         const most: usize = @min(out.len, max_said);
         // About two numbers for a letter: only for the bar.
         const about: usize = @min(most, @max(25, 2 * ids.len));
+        const again = a.again orelse @as(f32, if (self.second) 2 else 1.2);
+        self.endless = true;
         try self.begin(h, v, a.intensity, ids, a.guidance != 0);
+        var course: Course = .{ .letters = ids.len };
+        var n: usize = 0;
+        var last: u16 = start;
         for (0..most) |i| {
             try self.ask(h, a.guidance);
-            const number = pick(&self.logits[0], &self.heard, a, r);
-            if (number == stop) return out[0..i];
-            out[i] = number;
+            if (self.second) {
+                var room: [looks_most]f32 = undefined;
+                const advice: Course.Advice = if (i != 0) course.next(try self.looked(h, &room), last) else if (ids.len > 5) .on else .free;
+                switch (advice) {
+                    .free => {},
+                    .on => self.logits[0][stop] = -std.math.inf(f32),
+                    .end => {
+                        self.endless = !course.over;
+                        return out[0..n];
+                    },
+                }
+            }
+            const number = pick(&self.logits[0], &self.heard, a, again, r);
+            if (number == stop) {
+                self.endless = false;
+                return out[0..n];
+            }
+            last = number;
+            // One that is no sound is heard as any other; only the painter,
+            // which does not know it, does not get it.
+            if (number < sounds) {
+                out[n] = number;
+                n += 1;
+            }
             if (watch) |w| try w.say(w.context, @min(i + 1, about), about);
             try h.d.breathe();
             if (i + 1 < most) try self.follow(h, number, i);
         }
-        return out[0..most];
+        return out[0..n];
     }
 
     // ── The layers ──────────────────────────────────────────────────────
@@ -439,6 +561,9 @@ pub const Teller = struct {
                 try sort(h, y, own, 1, lines, 0, q, 1, 0);
                 try s.run(.scores, all * seen, .{ .p = .{ q, keys, scores, 0, 0, 0 }, .n = .{ @intCast(seen), lanes, 1, places, nn.number(d.operand), 0, 0, 0, 0, 0 }, .f = .{ 1 / @sqrt(@as(f32, lanes)), 0 } });
                 try s.run(.shares, all, .{ .p = .{ scores, 0, 0, 0, 0, 0 }, .n = .{ @intCast(seen), 0, 0, 0, 0, 0, 0, 0, 0, 0 } });
+                if (self.second) for (eyes, 0..) |eye, k| if (eye.layer == i) {
+                    try s.copy(scores + (eye.head * seen + before) * 4, self.looks + k * self.letters * 4, self.letters);
+                };
                 try s.run(.mixed, all * lanes, .{ .p = .{ scores, values, mixed, 0, 0, 0 }, .n = .{ @intCast(seen), lanes, 1, places, nn.number(d.operand), 0, 0, 0, 0, 0 } });
                 try s.narrow(mixed, q, rows * line);
             } else {
@@ -496,17 +621,14 @@ fn speed(pair: usize) f64 {
     return (1 - part) * plain / 8 + part * plain;
 }
 
-/// One of the numbers at random. What was heard is less likely, and what is
-/// no sound and no end is never taken.
-fn pick(logits: *[numbers]f32, heard: *const [numbers]bool, a: *const Ask, r: std.Random) u16 {
+/// One of the numbers at random: what was heard is less likely, then the
+/// temperature, then the least part of the likeliest. (The makers' top_p is 1
+/// for these models and takes nothing away.)
+fn pick(logits: *[numbers]f32, heard: *const [numbers]bool, a: *const Ask, again: f32, r: std.Random) u16 {
     var most = -std.math.inf(f32);
     var best: u16 = stop;
     for (logits, heard, 0..) |*x, was, i| {
-        if (i >= sounds and i != stop) {
-            x.* = -std.math.inf(f32);
-            continue;
-        }
-        if (was) x.* = if (x.* > 0) x.* / a.again else x.* * a.again;
+        if (was) x.* = if (x.* > 0) x.* / again else x.* * again;
         if (x.* > most) {
             most = x.*;
             best = @intCast(i);
@@ -539,17 +661,15 @@ test "voices: the teller's turns and choices" {
     var random = std.Random.DefaultPrng.init(3);
     var x: [numbers]f32 = undefined;
     var heard: [numbers]bool = @splat(false);
-    var a: Ask = .{ .temperature = 1, .least = 0.2, .again = 2 };
+    var a: Ask = .{ .temperature = 1, .least = 0.2 };
     var counts: [3]usize = @splat(0);
     for (0..4000) |_| {
         @memset(&x, -20);
         x[7] = 2;
         x[9] = 2 - @log(3.0);
-        // Ten times less likely than the first, and one that is no sound.
+        // Ten times less likely than the first.
         x[11] = 2 - @log(10.0);
-        x[start] = 30;
-        x[numbers - 1] = 30;
-        switch (pick(&x, &heard, &a, random.random())) {
+        switch (pick(&x, &heard, &a, 2, random.random())) {
             7 => counts[0] += 1,
             9 => counts[1] += 1,
             else => counts[2] += 1,
@@ -563,5 +683,46 @@ test "voices: the teller's turns and choices" {
     @memset(&x, -20);
     x[7] = 2;
     x[9] = 1.5;
-    try t.expectEqual(@as(u16, 9), pick(&x, &heard, &a, random.random()));
+    try t.expectEqual(@as(u16, 9), pick(&x, &heard, &a, 2, random.random()));
+}
+
+test "voices: the way through a text" {
+    const t = std.testing;
+    const S = struct {
+        /// All three look at one letter.
+        fn at(place: usize, out: *[30]f32) []const f32 {
+            @memset(out, 0);
+            for (0..3) |k| out[k * 10 + place] = 1;
+            return out;
+        }
+    };
+    var x: [30]f32 = undefined;
+    // Letter by letter to the end, then a fifth of a second there.
+    var c: Course = .{ .letters = 10, .frame = 5 };
+    for (1..7) |i| {
+        try t.expectEqual(Course.Advice.on, c.next(S.at(i, &x), @intCast(i)));
+        try t.expectEqual(i, c.at);
+    }
+    try t.expectEqual(Course.Advice.free, c.next(S.at(8, &x), 7));
+    try t.expect(c.over);
+    for (8..12) |i| try t.expectEqual(Course.Advice.free, c.next(S.at(9, &x), @intCast(i)));
+    try t.expectEqual(Course.Advice.end, c.next(S.at(9, &x), 12));
+    // Not further than its numbers, and no step from a slip far away.
+    c = .{ .letters = 10 };
+    _ = c.next(S.at(9, &x), 1);
+    try t.expect(c.at == 0 and !c.over);
+    for (2..12) |i| _ = c.next(S.at(1, &x), @intCast(i));
+    try t.expectEqual(@as(usize, 1), c.at);
+    try t.expectEqual(Course.Advice.free, c.next(S.at(9, &x), 12));
+    try t.expect(c.at == 1 and !c.over);
+    // Over, and then again from the beginning.
+    c = .{ .letters = 10, .frame = 30, .at = 8, .over = true };
+    for (0..5) |i| try t.expect(c.next(S.at(1, &x), @intCast(i)) == .on);
+    try t.expectEqual(Course.Advice.end, c.next(S.at(1, &x), 5));
+    // One number twice.
+    c = .{ .letters = 10 };
+    try t.expect(c.next(S.at(1, &x), 5) == .on);
+    try t.expect(c.next(S.at(1, &x), 6) == .on);
+    try t.expectEqual(Course.Advice.end, c.next(S.at(1, &x), 6));
+    try t.expect(!c.over);
 }
