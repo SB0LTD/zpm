@@ -654,6 +654,6 @@ fn checkPart(part: Part, on_card: bool, models: []const u8, refs: []const u8) !v
             try vae.encode(&d, pixels, high, wide, out);
             compare("encode", out, want, if (loose) 2e-2 else 1e-4);
         },
-        .walk, .all, .cutout, .mask, .sdxl_walk, .sdxl_text, .sdxl_unet, .sdxl_lora, .sdxl_vae, .sdxl_run, .sdxl_int8, .sdxl_edges, .builds => unreachable,
+        .walk, .all, .cutout, .mask, .sdxl_walk, .sdxl_text, .sdxl_unet, .sdxl_lora, .sdxl_vae, .sdxl_run, .sdxl_int8, .sdxl_edges, .builds, .adapters => unreachable,
     }
 }

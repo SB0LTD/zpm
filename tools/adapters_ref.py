@@ -1,5 +1,5 @@
 # Files for `image_check ANY_FOLDER OUT_FOLDER adapters`: one matrix of 96 outputs and 64 inputs with a change of each kind,
-# and the matrix as the makers' own libraries give it with the change merged in, at strengths of 1 and 0.7.
+# and the matrix with the change of the makers' own libraries in it, at strengths of 1 and 0.7.
 #   python adapters_ref.py OUT_FOLDER          (needs torch, safetensors, peft, lycoris-lora)
 # LyCORIS (Apache-2.0) writes LoRA, LoHa and LoKr, each also with lengths (DoRA) by outputs and by inputs; PEFT
 # (Apache-2.0) writes LoRA with a magnitude vector, whose strength is always 1.
@@ -18,7 +18,7 @@ def layer():
 def shake(m):
     # What begins as zeros would change nothing.
     for n,p in m.named_parameters():
-        if "org_module" not in n and "dora" not in n and "magnitude" not in n: p.data.normal_(std=.4)
+        if "org_module" not in n and "base_layer" not in n and "dora" not in n and "magnitude" not in n: p.data.normal_(std=.4)
 made={"lora":(LoConModule,{}),"loha":(LohaModule,{}),"lokr":(LokrModule,{"factor":8}),"lokr_whole":(LokrModule,{"factor":8,"full_matrix":True})}
 for name,(kind,more) in made.items():
     for end,own in (("",{}),("_rows",{"weight_decompose":True,"wd_on_out":True}),("_columns",{"weight_decompose":True,"wd_on_out":False})):
@@ -27,7 +27,12 @@ for name,(kind,more) in made.items():
         n=name+end
         for k,v in m.state_dict().items():
             if "org_module" not in k: T[n+"."+k]=v.detach().clone().contiguous()
-        for strength in (1.0,.7): put(f"adapters_{n}_{int(strength*10)}",m.get_merged_weight(multiplier=strength)[0].reshape(H,W))
+        # As `forward` has it. (get_merged_weight of 4.1.3 multiplies LoHa and LoKr by alpha/rank twice.) With lengths and a
+        # strength below 1, LyCORIS keeps the whole change even at 0; here the change is times the strength too, so 0 changes nothing.
+        change=(m.get_diff_weight(multiplier=1)[0] if kind is LoConModule else m.get_weight((H,W))).reshape(H,W)
+        for strength in (1.0,.7):
+            x=base+change*strength
+            put(f"adapters_{n}_{int(strength*10)}",m.apply_weight_decompose(x,strength) if hasattr(m,"dora_scale") else x)
 class Net(torch.nn.Module):
     def __init__(s): super().__init__(); s.x=layer()
     def forward(s,x): return s.x(x)
