@@ -62,6 +62,9 @@ pub const Options = struct {
     bearer: []const u8 = "",
     /// What stands before it, for services with a word of their own.
     bearer_word: []const u8 = "Bearer",
+    /// "name=value", for a service that also wants its token as a cookie. It
+    /// goes where `bearer` goes and nowhere else; it needs `bearer`.
+    bearer_cookie: []const u8 = "",
     content_type: []const u8 = "",
     body: []const u8 = "",
     /// Instead of `body`, for what does not fit into memory.
@@ -264,6 +267,7 @@ pub const Exchange = struct {
 
     fn checkHeaders(opts: Options) Error!void {
         for (opts.bearer) |c| if (c <= ' ' or c >= 0x7f) return error.InvalidHeader;
+        for (opts.bearer_cookie) |c| if (c <= ' ' or c >= 0x7f or c == ';' or c == ',') return error.InvalidHeader;
         for (opts.bearer_word) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return error.InvalidHeader;
         if (opts.vetted) return;
         var lines = std.mem.splitSequence(u8, opts.headers, "\r\n");
@@ -339,6 +343,11 @@ pub const Exchange = struct {
             extra.put(" ") catch return error.HeadTooLarge;
             extra.put(opts.bearer) catch return error.HeadTooLarge;
             extra.put("\r\n") catch return error.HeadTooLarge;
+            if (opts.bearer_cookie.len != 0) {
+                extra.put("Cookie: ") catch return error.HeadTooLarge;
+                extra.put(opts.bearer_cookie) catch return error.HeadTooLarge;
+                extra.put("\r\n") catch return error.HeadTooLarge;
+            }
         }
         if (opts.way) |v| if (v.cookies) |f| {
             var jar: [4 << 10]u8 = undefined;
