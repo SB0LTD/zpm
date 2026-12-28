@@ -10,6 +10,8 @@
 //!   slow            steps ten times as long
 //!   note            a note beside the result
 //!   fail            ends with the error "out_of_memory"
+//!   amiss           a note and an error of the studio's own picture engine,
+//!                   with names and numbers in them, for their translations
 //!   refuse          ends with the error "refused"
 //!   damaged         a file of the model is damaged, and which
 //!   unreadable      one of them is, but it is not said which
@@ -168,7 +170,7 @@ fn tone(path: []const u8, ms: u64, text: []const u8, seed: u64) !void {
 
 // ── Runs ────────────────────────────────────────────────────────────────────
 
-const Way = enum { slow, note, fail, refuse, damaged, unreadable, crash, deaf, stray, silence, audible, tell };
+const Way = enum { slow, note, fail, amiss, refuse, damaged, unreadable, crash, deaf, stray, silence, audible, tell };
 fn asked(r: *const media.Run, w: Way) bool {
     const text = if (r.prompt.len != 0) r.prompt else if (std.mem.lastIndexOfAny(u8, r.source, "\\/")) |i| r.source[i + 1 ..] else r.source;
     var it = std.mem.tokenizeAny(u8, text, " .,-_\n");
@@ -238,6 +240,10 @@ fn run(r: *const media.Run) !void {
             try say(.{ .progress = .{ .id = r.id, .phase = "making", .done = step, .total = steps, .item = @intCast(item) } });
             if (step == steps / 2) {
                 if (asked(r, .fail) and !std.mem.eql(u8, option(r, "anyway"), "true")) return refuse(r, .out_of_memory, "The graphics card has too little memory for this size.");
+                if (asked(r, .amiss)) {
+                    try say(.{ .note = .{ .id = r.id, .text = "The LoRA dog.safetensors also changes parts this engine leaves as they are (12 of 240 tensors)." } });
+                    return refuse(r, .input_invalid, "The LoRA cat.safetensors is damaged.");
+                }
                 if (asked(r, .refuse)) return refuse(r, .refused, "");
                 if (asked(r, .damaged)) return refuse(r, .model_invalid, "The model's file vae.safetensors is damaged or of another kind. Download it again.");
                 if (asked(r, .unreadable)) return refuse(r, .model_invalid, "The model's files are damaged or of another kind. Download them again.");
