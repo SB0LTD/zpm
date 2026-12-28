@@ -94,13 +94,13 @@ fn count(v: Json, key: []const u8, usual: usize) usize {
 pub fn plan(text: []const u8, big: Big, why: *[]const u8) Error!Plan {
     const c = Json.parse(text);
     const kind = kindOf(text) orelse {
-        why.* = "it is no head of the kinds EAGLE-3 or DSpark";
+        why.* = "its layers are of a form that is not known here";
         return error.HeadUnsupported;
     };
     const heads = count(c, "num_attention_heads", 0);
     const width = count(c, "hidden_size", 0);
     if (heads == 0 or width != big.width or count(c, "vocab_size", 0) != big.vocab) {
-        why.* = "it was made for another model";
+        why.* = "it is made for another model";
         return error.HeadUnsupported;
     }
     var p: Plan = .{ .shape = .{
@@ -123,11 +123,11 @@ pub fn plan(text: []const u8, big: Big, why: *[]const u8) Error!Plan {
     if (s.groups == 0 or s.heads % s.groups != 0 or s.head == 0 or s.head % 2 != 0 or s.inner == 0 or s.words == 0 or s.words > big.vocab or s.layers == 0 or s.layers > ahead.most_layers) return error.ConfigBroken;
     const odd = c.get("attention_bias").yes(false) or c.get("norm_before_residual").yes(false) or c.get("norm_before_fc").yes(false) or c.get("fc_norm").yes(false) or c.get("eagle_config").get("norm_before_fc").yes(false);
     if (odd or (kind == .eagle3 and s.layers != 1)) {
-        why.* = "it has parts that EAGLE-3 and DSpark have not in their first form";
+        why.* = "its layers are of a form that is not known here";
         return error.HeadUnsupported;
     }
     if (kind == .dspark and (s.rank == 0 or s.block == 0 or s.block > ahead.most_ahead or s.mask == big.vocab or !c.get("enable_confidence_head").yes(true) or !c.get("confidence_head_with_markov").yes(true) or s.words != big.vocab)) {
-        why.* = "it lacks the parts with which DSpark guesses";
+        why.* = "its layers are of a form that is not known here";
         return error.HeadUnsupported;
     }
     const by_input = c.get("eagle_config").get("eagle_aux_hidden_state_layer_ids");

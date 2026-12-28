@@ -57,9 +57,8 @@ pub const Head = struct {
         h.d = d;
         h.begin(m, pool, path, slots, context, rows, why) catch |e| {
             if (why.len == 0) why.* = switch (e) {
-                error.NotEnoughMemory => "there is not enough memory for it",
-                error.FileMissing => "its files are not there",
-                else => "its files are damaged or not complete",
+                error.NotEnoughMemory => "there is not enough memory",
+                else => "it is damaged or not complete",
             };
             h.memory.close();
             return error.HeadFailed;
@@ -70,7 +69,7 @@ pub const Head = struct {
         const text = train.ahead_file.configAt(memory, path) orelse return error.FileMissing;
         h.plan = try train.ahead_file.plan(text, .{ .width = m.width, .vocab = m.vocabulary, .layers = m.layers.len }, why);
         for (h.plan.taps()) |x| if (x >= m.layers.len) {
-            why.* = "it reads what the last layer of the model makes, which this engine does not hand out";
+            why.* = "its layers are of a form that is not known here";
             return error.HeadUnsupported;
         };
         const s = &h.plan.shape;

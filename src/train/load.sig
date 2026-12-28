@@ -189,7 +189,7 @@ pub const Kind = enum {
     }
 };
 
-const other_kind = "this kind of model cannot be trained yet; Llama, Mistral, Mixtral, Qwen2, Qwen3, Qwen3-MoE, Qwen3.5, Granite, Phi-3 and Gemma 2 and 3 can";
+const other_kind = "this kind of model cannot be trained yet; Llama, Mistral, Mixtral, Qwen2, Qwen3, Qwen3-MoE, Qwen3.5, Granite, Phi-3 and Gemma 2/3 can";
 pub const Config = struct {
     shape: model.Shape,
     kind: Kind,
@@ -338,10 +338,10 @@ pub const Config = struct {
         // Models that see keep what is about words in a part of its own.
         const c = if ((kind == .qwen3_5 or kind == .gemma3) and all.get("text_config").isObject()) all.get("text_config") else all;
         const soft_act = kind.isGemma();
-        why.* = if (soft_act) "its activation is not GELU by its tanh form" else "its activation is not SiLU";
+        why.* = if (soft_act) "its layers are of a form that is not known here" else "its activation is not SiLU";
         const act = if (soft_act) c.get("hidden_activation") else c.get("hidden_act");
         if (act.there() and act.word().len > 0 and !act.is(if (soft_act) "gelu_pytorch_tanh" else "silu")) return error.ModelUnsupported;
-        why.* = "it looks at a moving window only in some layers";
+        why.* = "its layers are of a form that is not known here";
         if ((kind == .qwen2 or kind == .qwen3 or kind == .qwen3_moe) and c.get("use_sliding_window").yes(false)) return error.ModelUnsupported;
         why.* = "its weights are already compressed; choose the original model";
         if (c.get("quantization_config").there() or all.get("quantization_config").there()) return error.ModelUnsupported;
@@ -379,7 +379,7 @@ pub const Config = struct {
             out.shape.used = try size(c, "num_experts_per_tok", null);
         }
         if (kind == .qwen3_moe) {
-            why.* = "some of its layers have experts and some have none, or it adds their answers up in another way";
+            why.* = "its layers are of a form that is not known here";
             var plain = c.get("mlp_only_layers").items();
             if (plain.next() != null or try size(c, "decoder_sparse_step", 1) != 1 or !c.get("norm_topk_prob").yes(false)) return error.ModelUnsupported;
         }
@@ -738,8 +738,14 @@ pub const Loaded = struct {
         if (want.adapter) |a| {
             if (a.rank == 0 or (a.modules.count() == 0 and (sight == null or a.parts.count() == 0))) return error.NothingToTrain;
             const alone = l.config.kind == .phi3 or s.experts > 0;
-            if (alone and want.adapters > 1) return l.blame("of this kind of model only one adapter can learn at a time{s}", "", error.ModelUnsupported);
-            if (l.config.kind == .phi3 and (a.kind == .pissa or a.kind == .loftq)) return l.blame("this start of an adapter is not for the joined matrices of Phi-3{s}", "", error.ModelUnsupported);
+            if (alone and want.adapters > 1) {
+                l.why = "of this kind of model only one adapter can learn at a time";
+                return error.ModelUnsupported;
+            }
+            if (l.config.kind == .phi3 and (a.kind == .pissa or a.kind == .loftq)) {
+                l.why = "this start of an adapter is not for this kind of model";
+                return error.ModelUnsupported;
+            }
             if (s.experts > 0 and want.earlier == null and want.lower) {
                 const own = &l.want.adapter.?;
                 for ([_]usize{ a.rank, 8, 4 }) |r| if (r <= a.rank) {

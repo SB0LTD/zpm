@@ -289,7 +289,7 @@ fn with(r: anytype, engine: anytype, want: *const drafter.Want, big: *Host) !voi
         .eagle3 => "EAGLE-3",
         .dspark => "DSpark",
     };
-    r.log("info", "The drafter is a head of the kind {s}: {d} numbers learn from {d} rows on the processor, and it is measured on {d} {s}", .{ name, numbers, given.learn.list.len, given.checks.list.len, if (kind == .mtp) "rows" else "answers" });
+    r.log("info", "The drafter is a head of the kind {s}: {d} numbers learn from {d} rows on the processor, and it is measured on {d} answers", .{ name, numbers, given.learn.list.len, given.checks.list.len });
 
     const at = try rows.Room.init(memory, r.most);
     const flow = try Flow.init(memory, &plan, r.most, ahead_now);

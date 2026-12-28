@@ -36,7 +36,7 @@ pub fn refusal(s: *const model.Shape, most: usize, writes: bool) ?[]const u8 {
     if (state.key > teams.still_keys or state.key % 4 != 0 or state.value > model_side or state.value % 16 != 0) return "its layers with a state have a size that the card's kernels do not take";
     if (s.head > 256 or s.head % 4 != 0 or (s.gated and s.head % 16 != 0)) return "its heads have a size that the card's kernels do not take";
     if (s.width % 8 != 0 or s.inner % 8 != 0) return "its layers have a size that the card's kernels do not take";
-    if (writes and (s.look_cap > 0 or (s.window > 0 and most > s.window))) return "it writes answers with layers that see a window or keep their scores within bounds, which the card's kernels do not take";
+    if (writes and (s.look_cap > 0 or (s.window > 0 and most > s.window))) return "its layers are of a form that is not known here";
     return null;
 }
 

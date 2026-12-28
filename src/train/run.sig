@@ -40,6 +40,8 @@ pub const abilities =
 /// And the kinds of models it teaches, inside the brackets of JSON.
 pub const kinds = blk: {
     var s: []const u8 = "";
+    // (as a GGUF names it)
+    s = s ++ "\"qwen3moe\"";
     for (std.enums.values(load.Kind)) |kind| {
         s = s ++ (if (s.len == 0) "\"" else ",\"") ++ @tagName(kind) ++ "\"";
     }
@@ -383,7 +385,7 @@ pub const Run = struct {
                 .qwen3_5 => if (d.kind != .mtp) return r.refuse("Qwen3.5 guesses with a head of its own: choose the kind MTP for its drafter"),
                 else => return r.refuse("A drafter can be trained for Llama, Mistral, Qwen2, Qwen3, Qwen3.5 and Granite; not for this kind of model"),
             }
-            if (d.kind == .mtp and !own) return r.refuse("This model has no MTP head that could be trained. Choose another kind of drafter");
+            if (d.kind == .mtp and !own) return r.refuse("Only the MTP head of Qwen3.5 can be trained. Choose another kind of drafter");
             if (d.kind == .mtp and kind != .qwen3_5) return r.refuse("Only the MTP head of Qwen3.5 can be trained. Choose another kind of drafter");
             if (d.kind == .mtp and d.generated) return r.refuse("Qwen3.5 cannot write answers during a training: let its drafter learn from the rows");
             if (d.kind == .dspark and kind != .qwen3) return r.refuse("DSpark is made for Qwen3. Choose another kind of drafter");
@@ -560,7 +562,7 @@ pub const Run = struct {
             if (load.Weights.isGguf(s.folder)) return r.refuse("A drafter is cut out of the original model: choose its folder, not a GGUF file");
             const kind: drafter.Kind = if (!t.get("drafter_kind").there()) .auto else for (std.enums.values(drafter.Kind)) |k| {
                 if (t.get("drafter_kind").is(@tagName(k))) break k;
-            } else return r.refuse("There is no such kind of drafter. Choose auto, small, mtp, eagle3 or dspark");
+            } else return r.refuse("This kind of drafter cannot be trained");
             s.draft = .{ .kind = kind, .generated = t.get("drafter_data").is("generated"), .rows = @intCast(@max(1, whole(t, "drafter_rows", 2000))), .epochs = number(t, "drafter_epochs", 1), .rate = number(t, "drafter_rate", 0), .ahead = @intCast(std.math.clamp(whole(t, "drafter_tokens", 3), 1, 16)) };
             if (!(s.draft.?.epochs > 0 and s.draft.?.rate >= 0)) return r.refuse("The drafter needs passes above 0 and a learning rate that is not below 0");
         }

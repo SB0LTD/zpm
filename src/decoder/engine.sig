@@ -287,7 +287,7 @@ pub const Engine = struct {
             if (Head.kindAt(&h.memory, d.path) != null) {
                 var why: []const u8 = "";
                 h.open(&e.decoder, m, e.workers, d.path, plan.slots, plan.context, @max(Decoder.linesOf(plan), @max(plan.batch, decoder.batch)), &why) catch
-                    return m.no("the head that guesses can not be used: {s}", .{why[0..@min(why.len, 180)]});
+                    return m.no("the model that guesses can not be used: {s}", .{why[0..@min(why.len, 180)]});
                 e.ahead = h;
             } else h.close();
         };
