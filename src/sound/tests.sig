@@ -235,8 +235,8 @@ test "sound: a LoRA file is added to a matrix" {
     @memcpy(S.bytes[8 + n ..][0..160], std.mem.asBytes(&numbers));
     const file = S.bytes[0 .. 8 + n + 160];
     S.lora = .{};
-    try t.expectError(error.NotForThis, S.lora.open(file, "", 1, S.other));
-    try S.lora.open(file, "{\"lora_config\":{\"r\":1,\"alpha\":2}}", 0.5, S.known);
+    try t.expectError(error.NotForThis, S.lora.open(file, "", 1, "x", S.other));
+    try S.lora.open(file, "{\"lora_config\":{\"r\":1,\"alpha\":2}}", 0.5, "x", S.known);
     try t.expect(S.lora.changes("a.b") and !S.lora.changes("a.c"));
     const w = try Place.take(f32, 32 * 8);
     @memset(w, 10);
@@ -268,13 +268,19 @@ test "sound: a LoRA file with PEFT's names" {
         }
     };
     S.lora = .{};
-    try S.lora.open(S.file("{" ++ down ++ "," ++ up ++ "}", 64), "", 1, O.small);
+    try S.lora.open(S.file("{" ++ down ++ "," ++ up ++ "}", 64), "", 1, "chatterbox", O.small);
     try t.expect(S.lora.changes("tfmr.layers.3.mlp.down_proj") and !S.lora.changes("tfmr.layers.2.mlp.down_proj"));
     // Of the right names and the wrong sizes, half of a pair, and with DoRA's lengths.
     S.lora = .{};
-    try t.expectError(error.NotForThis, S.lora.open(S.file("{" ++ down ++ "," ++ up ++ "}", 64), "", 1, S.known));
-    try t.expectError(error.Damaged, S.lora.open(S.file("{" ++ down ++ "}", 32), "", 1, O.small));
-    try t.expectError(error.NotForThis, S.lora.open(S.file("{" ++ down ++ "," ++ up ++ "," ++ more ++ "}", 96), "", 1, O.small));
+    try t.expectError(error.NotForThis, S.lora.open(S.file("{" ++ down ++ "," ++ up ++ "}", 64), "", 1, "chatterbox", S.known));
+    try t.expectError(error.Damaged, S.lora.open(S.file("{" ++ down ++ "}", 32), "", 1, "chatterbox", O.small));
+    try t.expectError(error.NotForThis, S.lora.open(S.file("{" ++ down ++ "," ++ up ++ "," ++ more ++ "}", 96), "", 1, "chatterbox", O.small));
+    // One that says what it was taught to: the shapes alone would not tell.
+    const own = "{\"__metadata__\":{\"format\":\"pt\",\"sbai_model\":\"chatterbox\"}," ++ down ++ "," ++ up ++ "}";
+    try t.expectEqualStrings("chatterbox", Lora.taughtTo(S.file(own, 64)).?);
+    try t.expectError(error.TaughtToOther, S.lora.open(S.file(own, 64), "", 1, "chatterbox-multilingual", O.small));
+    try S.lora.open(S.file(own, 64), "", 1, "chatterbox", O.small);
+    try t.expect(S.lora.n == 1 and Lora.taughtTo(S.file("{" ++ down ++ "}", 32)) == null);
     try t.expectEqual([2]u64{ 4096, 1024 }, S.known("tfmr.layers.29.mlp.up_proj").?);
     try t.expectEqual([2]u64{ 1024, 1024 }, S.known("tfmr.layers.0.self_attn.q_proj").?);
     try t.expect(S.known("tfmr.layers.30.self_attn.q_proj") == null and S.known("base_lm.layers.0.self_attn.q_proj") == null);

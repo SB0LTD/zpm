@@ -48,6 +48,13 @@ pub fn isWanted(folder: []const u8) bool {
     return Json.parse(map.bytes).get("dataset").get("form").is(form);
 }
 
+/// What the network is called in the files of an adapter. Both networks have
+/// the same shape, so nothing else tells an adapter's from the other.
+fn familyOf(many: bool) []const u8 {
+    return if (many) "chatterbox-multilingual" else "chatterbox";
+}
+const other_network = "This adapter was taught to the other one of Chatterbox's two networks, English or 23 languages: choose the model it belongs to";
+
 /// As PEFT names it.
 const adapter_file = "adapter_model.safetensors";
 /// The files that a coder reads.
@@ -287,6 +294,7 @@ pub fn Run(comptime Coder: type) type {
             const p = all.get("speech");
             // The file tells; a folder may hold both.
             s.many = if (is_file) std.mem.indexOf(u8, std.fs.path.basename(id), "mtl") != null else p.get("many").yes(before.get("family").is("chatterbox-multilingual"));
+            if (before.get("family").there() and !before.get("family").is(familyOf(s.many))) return r.refuse(other_network);
             f.teller = if (is_file) id else if (s.many) try r.find(.{}, .{}, home, &.{ "t3_mtl23ls_v3.safetensors", "t3_mtl23ls_v2.safetensors" }, "The model's folder holds no t3_mtl23ls_v3.safetensors, the network for 23 languages") else try r.find(.{}, .{}, home, &.{"t3_cfg.safetensors"}, "The model's folder holds no t3_cfg.safetensors");
             f.listener = try r.find(.{}, .{}, home, &.{"s3gen.safetensors"}, "The file s3gen.safetensors is missing beside the model");
             f.impression = try r.find(.{}, .{}, home, &.{"ve.safetensors"}, "The file ve.safetensors is missing beside the model");
@@ -404,6 +412,11 @@ pub fn Run(comptime Coder: type) type {
                 gen.weights.file_name = "The adapter";
                 var map = try files.Map.open(s.adapter);
                 defer map.close();
+                // The file says it too, as about.json may not lie beside it.
+                if (safetensors.SafetensorsFile.init(map.bytes.ptr, map.bytes.len)) |x| {
+                    const own = Json.parse(x.headerJson()).get("__metadata__").get("sbai_model");
+                    if (own.there() and !own.is(familyOf(s.many))) return r.refuse(other_network);
+                }
                 const index = safetensors.Index.parse(map.bytes, try r.memory.take(safetensors.TensorInfo, 1024)) catch |e| return r.trouble(gen.weights.wrong("the header: {t}", .{e}));
                 speech_model.finished(&r.m, &r.memory, &index) catch |e| return r.trouble(e);
                 s.rank = r.m.rank;
@@ -664,7 +677,7 @@ pub fn Run(comptime Coder: type) type {
             var f: files.Folder = .{};
             try f.begin(try r.path(&b, "result"), need);
             errdefer f.drop();
-            try files.writeTensors(&f, adapter_file, list, try r.memory.take(u8, 4096 + params.len * 200));
+            try files.writeTensorsOf(&f, adapter_file, list, familyOf(s.many), try r.memory.take(u8, 4096 + params.len * 200));
             const base = Escaped{ .text = s.files.teller };
             // An earlier adapter may have others than the settings say.
             const forward = for (r.m.layers) |*l| {
@@ -672,7 +685,7 @@ pub fn Run(comptime Coder: type) type {
             } else false;
             const names = if (forward) "\"q_proj\",\"k_proj\",\"v_proj\",\"o_proj\",\"gate_proj\",\"up_proj\",\"down_proj\"" else "\"q_proj\",\"k_proj\",\"v_proj\",\"o_proj\"";
             try f.file("adapter_config.json", std.fmt.bufPrint(&r.text, "{{\"peft_type\":\"LORA\",\"task_type\":null,\"base_model_name_or_path\":\"{f}\",\"r\":{d},\"lora_alpha\":{d},\"lora_dropout\":{d},\"use_rslora\":false,\"use_dora\":false,\"bias\":\"none\",\"fan_in_fan_out\":false,\"inference_mode\":true,\"target_modules\":[{s}],\"modules_to_save\":null}}", .{ base, s.rank, s.alpha, s.dropout, names }) catch return error.PathTooLong);
-            try f.file("about.json", std.fmt.bufPrint(&r.text, "{{\"kind\":\"speech-lora\",\"family\":\"{s}\",\"base\":\"{f}\",\"language\":\"{f}\",\"recordings\":{d},\"rank\":{d},\"alpha\":{d},\"steps\":{d}}}", .{ if (s.many) "chatterbox-multilingual" else "chatterbox", base, Escaped{ .text = s.how.language }, r.prepared.learned, s.rank, s.alpha, r.head.step }) catch return error.PathTooLong);
+            try f.file("about.json", std.fmt.bufPrint(&r.text, "{{\"kind\":\"speech-lora\",\"family\":\"{s}\",\"base\":\"{f}\",\"language\":\"{f}\",\"recordings\":{d},\"rank\":{d},\"alpha\":{d},\"steps\":{d}}}", .{ familyOf(s.many), base, Escaped{ .text = s.how.language }, r.prepared.learned, s.rank, s.alpha, r.head.step }) catch return error.PathTooLong);
             try f.finish();
         }
     };
@@ -750,7 +763,7 @@ test "a run on speech: recordings, checkpoints, going on, the result's names" {
         fn clean() void {
             var b: [200]u8 = undefined;
             for (0..10) |i| files.removeFolder(std.fmt.bufPrint(&b, set ++ "/checkpoints/{d}", .{i}) catch unreachable) catch {};
-            for ([_][]const u8{ "/checkpoints", "/more/checkpoints/1", "/more/checkpoints", "/more/result", "/more/prepared", "/more", "/result", "/prepared", "/model", "" }) |x| files.removeFolder(std.fmt.bufPrint(&b, set ++ "{s}", .{x}) catch unreachable) catch {};
+            for ([_][]const u8{ "/checkpoints", "/more/checkpoints/1", "/more/checkpoints", "/more/result", "/more/prepared", "/more", "/other", "/result", "/prepared", "/model", "" }) |x| files.removeFolder(std.fmt.bufPrint(&b, set ++ "{s}", .{x}) catch unreachable) catch {};
         }
     };
     try S.pool.start(3);
@@ -802,6 +815,7 @@ test "a run on speech: recordings, checkpoints, going on, the result's names" {
         var storage: [64]safetensors.TensorInfo = undefined;
         const index = try safetensors.Index.parse(map.bytes, &storage);
         try t.expectEqual(2 * 7 * 2, index.tensors.len);
+        try t.expect(std.mem.indexOf(u8, index.file.headerJson(), "\"sbai_model\":\"chatterbox\"") != null);
         const up = index.find("base_model.model.tfmr.layers.1.self_attn.o_proj.lora_B.weight").?;
         try t.expect(up.shape[0] == S.Little.width and up.shape[1] == 4);
         var sum: f64 = 0;
@@ -849,4 +863,18 @@ test "a run on speech: recordings, checkpoints, going on, the result's names" {
         defer map.close();
         try t.expectEqualSlices(u8, S.kept[0..len], map.bytes);
     }
+    // For the other network it is refused, before a recording is heard.
+    S.place = S.set ++ "/other";
+    {
+        var f: files.Folder = .{};
+        try f.begin(S.place, 0);
+        try f.file("config.json",
+            \\{"format":"sbai-training","version":1,"model":{"id":"train-speech-run-test/result","adapter":true,"local":true},
+            \\"dataset":{"form":"speech"},"training":{"max_steps":1},"speech":{"folder":"train-speech-run-test","many":true}}
+        );
+        try f.file("rows.jsonl", "{\"audio\":\"b.wav\",\"text\":\"four\"}\n");
+        try f.finish();
+    }
+    try t.expectError(error.Refused, S.go(null));
+    try t.expectEqualStrings(other_network, S.run.why);
 }

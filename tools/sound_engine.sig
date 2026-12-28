@@ -313,7 +313,7 @@ fn ready(job: *Job, which: usize) !void {
     const folder = try folderOf(job, which);
     var bytes: [4][]const u8 = undefined;
     try openFiles(job, folder, &.{ "tokenizer.json", "config.json", "model.safetensors", "audiovae.pth" }, &bytes);
-    try openLoras(job, loras, folder, &Static.speaker.lora, sound.voice.Voice.shapeOf);
+    try openLoras(job, loras, folder, &Static.speaker.lora, Static.manifest.models.items[which].id, sound.voice.Voice.shapeOf);
     try say(.{ .loading = .{ .fraction = 0 } });
 
     // How much it needs is known before a byte is sent.
@@ -371,8 +371,9 @@ fn sayReady() !void {
 
 /// "name 0.8; other 1": files with or without a folder, or folders as the
 /// model's own trainer or sbai's writes them, each with a strength, 1 if none
-/// is said. `known`: the matrices of the model.
-pub fn openLoras(job: *Job, all: []const u8, folder: []const u8, l: *sound.lora.Lora, comptime known: fn ([]const u8) ?[2]u64) !void {
+/// is said. `own`: what this model is called in adapters; `known`: its
+/// matrices.
+pub fn openLoras(job: *Job, all: []const u8, folder: []const u8, l: *sound.lora.Lora, own: []const u8, comptime known: fn ([]const u8) ?[2]u64) !void {
     l.n = 0;
     if (all.len > loaded.lora_text.len) return job.refuse(.unsupported_option, "The names of the LoRA files are too long.");
     var each = std.mem.tokenizeAny(u8, all, ";\r\n");
@@ -395,11 +396,17 @@ pub fn openLoras(job: *Job, all: []const u8, folder: []const u8, l: *sound.lora.
         const map = try openLora(job, base, name);
         loaded.loras[loaded.lora_count] = map;
         loaded.lora_count += 1;
-        l.open(map.memory, settingsOf(base), strength, known) catch |err| return switch (err) {
+        l.open(map.memory, settingsOf(base), strength, own, known) catch |err| return switch (err) {
+            error.TaughtToOther => job.refuse(.unsupported_option, print("The LoRA {s} was taught to {s} and does not suit {s}. Choose that model, or take the LoRA off the list.", .{ tail(name), nameOf(sound.lora.Lora.taughtTo(map.memory).?), nameOf(own) })),
             error.NotForThis => job.refuse(.unsupported_option, print("The LoRA {s} was made for another model.", .{tail(name)})),
             else => job.refuse(.model_invalid, print("The LoRA {s} is damaged.", .{tail(name)})),
         };
     }
+}
+/// What the app calls a model; for one that is not here, what the file says.
+fn nameOf(id: []const u8) []const u8 {
+    for (Static.manifest.models.slice()) |*m| if (std.mem.eql(u8, m.id, id)) return m.name;
+    return id[0..@min(id.len, 60)];
 }
 /// Which of them are in the model that was just loaded.
 pub fn keepLoras(text: []const u8) void {

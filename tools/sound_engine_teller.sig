@@ -202,7 +202,7 @@ fn ready(job: *Job, which: usize) !void {
     }
     try say(.{ .loading = .{ .fraction = 0 } });
     speaker.read(.{ .painter = bytes[1], .impression = bytes[2], .letters = bytes[3], .chinese = bytes[4], .teller = bytes[5], .second = second }) catch |err| return failed(job, err);
-    try engine.openLoras(job, loras, folder, &speaker.lora, speech.teller.Teller.shapeOf);
+    try engine.openLoras(job, loras, folder, &speaker.lora, if (many) "chatterbox-multilingual" else "chatterbox", speech.teller.Teller.shapeOf);
     const need = speaker.need(&engine.pool, !engine.on_processor) catch |err| return failed(job, err);
     speaker.maker.whole = need;
     if (engine.on_processor) {

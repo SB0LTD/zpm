@@ -11,7 +11,9 @@
 //! And names as PEFT writes them (Apache-2.0, huggingface.co/docs/peft, "PEFT
 //! checkpoint format"): "base_model.model." before the matrix's name and
 //! ".weight" at the end, in "adapter_model.safetensors" with
-//! "adapter_config.json" beside it. So are the adapters of src/train.
+//! "adapter_config.json" beside it. So are the adapters of src/train, which
+//! also say in the file which model they were taught to: "sbai_model" in its
+//! "__metadata__". Two models may have matrices of the same names and sizes.
 const std = @import("std");
 const gen = @import("image_gen");
 const safetensors = @import("safetensors");
@@ -26,6 +28,8 @@ const max_side = 6144;
 pub const Error = gen.nn.Error || error{
     /// No LoRA, or its parts fit no matrix of this model.
     NotForThis,
+    /// It says itself that it was taught to another model.
+    TaughtToOther,
     /// Broken, or too large.
     Damaged,
 };
@@ -43,13 +47,15 @@ pub const Lora = struct {
     var line: [max_side * max_rank]f32 = undefined;
 
     /// The bytes stay as long as this is used. `beside`: lora_config.json,
-    /// adapter_config.json or nothing. `known(name)` says whether the model has such a matrix.
-    pub fn open(self: *Lora, bytes: []const u8, beside: []const u8, strength: f32, comptime known: fn ([]const u8) ?[2]u64) Error!void {
+    /// adapter_config.json or nothing. `model`: what this one is called in
+    /// adapters. `known(name)` says whether the model has such a matrix.
+    pub fn open(self: *Lora, bytes: []const u8, beside: []const u8, strength: f32, model: []const u8, comptime known: fn ([]const u8) ?[2]u64) Error!void {
         if (self.n == self.files.len) return error.Damaged;
         const f = &self.files[self.n];
         f.strength = strength;
         f.alpha = alphaOf(beside) orelse usual_alpha;
         f.index = safetensors.Index.parse(bytes, &f.storage) catch return error.Damaged;
+        if (taughtTo(bytes)) |x| if (!std.mem.eql(u8, x, model)) return error.TaughtToOther;
         var pairs: usize = 0;
         for (f.index.tensors) |*t| {
             const name = std.mem.cutSuffix(u8, t.name, ".lora_A") orelse blk: {
@@ -66,6 +72,17 @@ pub const Lora = struct {
         }
         if (pairs == 0) return error.NotForThis;
         self.n += 1;
+    }
+
+    /// The model a file was taught to, as it says itself; most do not.
+    pub fn taughtTo(bytes: []const u8) ?[]const u8 {
+        const file = safetensors.SafetensorsFile.init(bytes.ptr, bytes.len) orelse return null;
+        var r = json.Reader.init(file.headerJson());
+        if (r.next().kind != .begin_object) return null;
+        const about = r.findKey("__metadata__") orelse return null;
+        if (about.kind != .begin_object) return null;
+        const own = r.findKey("sbai_model") orelse return null;
+        return if (own.kind == .string) r.str(own) else null;
     }
 
     fn alphaOf(text: []const u8) ?f32 {

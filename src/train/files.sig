@@ -273,8 +273,15 @@ pub const Tensor = struct {
 };
 /// `header` is room for the names.
 pub fn writeTensors(f: *Folder, name: []const u8, tensors: []const Tensor, header: []u8) Error!void {
+    return writeTensorsOf(f, name, tensors, "", header);
+}
+/// The same, with the model they are for in the file itself. The other half is
+/// in ../sound/lora.sig, which refuses them for another model.
+pub fn writeTensorsOf(f: *Folder, name: []const u8, tensors: []const Tensor, made_for: []const u8, header: []u8) Error!void {
     var w: std.Io.Writer = .fixed(header[8..]);
-    w.writeAll("{\"__metadata__\":{\"format\":\"pt\"}") catch return error.PathTooLong;
+    w.writeAll("{\"__metadata__\":{\"format\":\"pt\"") catch return error.PathTooLong;
+    if (made_for.len > 0) w.print(",\"sbai_model\":\"{s}\"", .{made_for}) catch return error.PathTooLong;
+    w.writeAll("}") catch return error.PathTooLong;
     var at: usize = 0;
     for (tensors) |*t| {
         w.print(",\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d}", .{ t.name, @tagName(t.kind), t.shape[0] }) catch return error.PathTooLong;
