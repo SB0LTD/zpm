@@ -8,7 +8,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const raw = init.args.vector;
     const n = std.unicode.utf16LeToUtf8(&line, raw[0..@min(raw.len, 600)]) catch return 9;
     const kind = line[(std.mem.findScalarLast(u8, line[0..n], ' ') orelse 0) + 1 .. n];
-    if (std.mem.find(u8, line[0..n], " pr ") != null) return pullRequests(line[0..n]);
+    if (std.mem.find(u8, line[0..n], " pr ") != null or std.mem.find(u8, line[0..n], " issue ") != null) return pullRequests(line[0..n]);
     if (is(kind, "chatty")) say("Starting up...\nnot json {\n");
     const s = struct {
         var in: [1 << 20]u8 = undefined;
