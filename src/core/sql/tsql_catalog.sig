@@ -289,7 +289,13 @@ const foreign_body = "SELECT DB_NAME() AS PKTABLE_QUALIFIER, SCHEMA_NAME(p.schem
     "JOIN sys.columns tc ON tc.object_id = t.object_id AND tc.column_id = k.parent_column_id JOIN sys.columns pc ON pc.object_id = p.object_id AND pc.column_id = k.referenced_column_id WHERE (@pktable_name IS NULL OR p.name = @pktable_name) AND (@pktable_owner IS NULL OR SCHEMA_NAME(p.schema_id) = @pktable_owner) " ++
     "AND (@fktable_name IS NULL OR t.name = @fktable_name) AND (@fktable_owner IS NULL OR SCHEMA_NAME(t.schema_id) = @fktable_owner) ORDER BY FKTABLE_OWNER, FKTABLE_NAME, FK_NAME, KEY_SEQ";
 
+/// What SqlBulkCopy asks for: each column's collation in COLMETADATA's bytes
+/// (tds_wire.sig, `collation`), NULL for a column without one.
+const collations_body = "SELECT column_id AS colid, name, CASE WHEN collation_name IS NOT NULL THEN CAST(0x0904D00034 AS binary(5)) END AS tds_collation_100, collation_name AS collation_100 FROM sys.all_columns WHERE object_id = OBJECT_ID(@object) ORDER BY column_id";
+
 pub const procedures_list = [_]Procedure{
+    .{ .name = "sp_tablecollations_100", .parameters = &.{"object"}, .body = collations_body },
+    .{ .name = "sp_tablecollations_90", .parameters = &.{"object"}, .body = collations_body },
     .{ .name = "sp_tables", .parameters = &.{ "table_name", "table_owner", "table_qualifier", "table_type", "fUsePattern" }, .body = "SELECT DB_NAME() AS TABLE_QUALIFIER, SCHEMA_NAME(o.schema_id) AS TABLE_OWNER, o.name AS TABLE_NAME, CASE o.type WHEN 'V' THEN 'VIEW' ELSE 'TABLE' END AS TABLE_TYPE, CAST(NULL AS varchar(254)) AS REMARKS FROM sys.objects o " ++
         "WHERE o.type IN ('U', 'V') AND (@table_name IS NULL OR o.name LIKE @table_name) AND (@table_owner IS NULL OR SCHEMA_NAME(o.schema_id) LIKE @table_owner) AND (@table_type IS NULL OR CHARINDEX(CASE o.type WHEN 'V' THEN '''VIEW''' ELSE '''TABLE''' END, @table_type) > 0) ORDER BY TABLE_TYPE, TABLE_OWNER, TABLE_NAME" },
     .{ .name = "sp_columns", .parameters = columns_parameters, .body = columns_body },

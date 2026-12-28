@@ -465,16 +465,19 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             return null;
         }
 
-        /// sp_reset_connection: the session as it was after its login.
-        pub fn reset(self: *Self, conn: *Connection) void {
+        /// sp_reset_connection: the session as it was after its login, but
+        /// for its transaction when the client keeps that.
+        pub fn reset(self: *Self, conn: *Connection, keep_transaction: bool) void {
             if (conn.resultStreamActive()) conn.closeResultStream();
-            conn.rollbackTransaction() catch {};
             self.phase = .finished;
             self.frame_count = 0;
             self.ready = false;
-            self.trancount = 0;
-            self.tran_name = .{};
-            self.doomed = false;
+            if (!keep_transaction) {
+                conn.rollbackTransaction() catch {};
+                self.trancount = 0;
+                self.tran_name = .{};
+                self.doomed = false;
+            }
             self.rowcount = 0;
             self.error_number = 0;
             self.scoped = false;
