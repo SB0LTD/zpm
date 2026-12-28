@@ -146,6 +146,7 @@ pub const Engine = struct {
     sums: u64 = 0,
     gradients: u64 = 0,
     gradient_bytes: usize = 0,
+    alike_bytes: u64 = 0,
     stage: []u8 = &.{},
     numbers: []u32 = &.{},
     /// Queries and keys in two parts, 16 bits of precision for the scores.

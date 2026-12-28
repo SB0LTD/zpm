@@ -53,17 +53,21 @@ pub const Device = struct {
     /// `work`: products of two numbers in one block. No start of the card
     /// lasts long: Windows ends programs that keep it for two seconds.
     pub fn team(d: *Device, which: Team, blocks: usize, work: usize, args: Args) Error!void {
+        return d.teamFrom(which, 0, blocks, work, args);
+    }
+    /// Only `blocks` blocks from block `begins` on.
+    pub fn teamFrom(d: *Device, which: Team, begins: usize, blocks: usize, work: usize, args: Args) Error!void {
         if (blocks == 0) return;
         const most = 1 << 38;
         switch (d.kind) {
             .counted => unreachable,
-            .played => play.run(which, &args, blocks),
+            .played => play.run(which, &args, begins, blocks),
             .card => |c| {
                 const some = std.math.clamp(most / @max(1, work), 1, blocks);
                 var first: usize = 0;
                 while (first < blocks) : (first += some) {
                     const part = @min(some, blocks - first);
-                    try c.start(@tagName(which), c.teams[@backingInt(which)], @intCast(part), teams.threads, @intCast(first), args);
+                    try c.start(@tagName(which), c.teams[@backingInt(which)], @intCast(part), teams.threads, @intCast(begins + first), args);
                     d.given += part * work;
                     if (d.given > most) try d.wait();
                 }
@@ -127,6 +131,11 @@ pub const Device = struct {
     pub fn end(d: *Device, slot: usize) Error!void {
         if (d.kind == .card) try d.kind.card.check("cuEventRecord", d.kind.card.driver.cuEventRecord(d.kind.card.aside.slots[slot].used, null));
     }
+    /// What this thread does from here on is for this device. Only needed
+    /// where there are several.
+    pub fn use(d: *Device) Error!void {
+        if (d.kind == .card) try d.kind.card.use();
+    }
     pub fn wait(d: *Device) Error!void {
         d.given = 0;
         if (d.kind == .card) try d.kind.card.check("cuCtxSynchronize", d.kind.card.driver.cuCtxSynchronize());
@@ -149,6 +158,7 @@ const Driver = struct {
     cuDeviceGetCount: *const fn (*c_int) callconv(.c) c_int,
     cuDeviceGet: *const fn (*c_int, c_int) callconv(.c) c_int,
     cuDeviceGetName: *const fn ([*]u8, c_int, c_int) callconv(.c) c_int,
+    cuDeviceGetLuid: *const fn (*[8]u8, *c_uint, c_int) callconv(.c) c_int,
     cuDeviceGetPCIBusId: *const fn ([*]u8, c_int, c_int) callconv(.c) c_int,
     cuDeviceGetAttribute: *const fn (*c_int, c_int, c_int) callconv(.c) c_int,
     cuDevicePrimaryCtxRetain: *const fn (*?*anyopaque, c_int) callconv(.c) c_int,
@@ -216,6 +226,8 @@ pub const ptx: [:0]const u8 = @embedFile("card_kernels.ptx");
 pub const Card = struct {
     driver: Driver = undefined,
     device: c_int = 0,
+    /// Its place in the driver's list.
+    place: usize = 0,
     context: ?*anyopaque = null,
     module: ?*anyopaque = null,
     functions: [std.enums.values(Kernel).len]?*anyopaque = undefined,
@@ -239,15 +251,55 @@ pub const Card = struct {
 
     pub const OpenError = error{ NoDriver, NoCard, TooOld } || Error;
 
+    /// Which card: its place in the driver's list, or Windows' number for it.
+    pub const Which = union(enum) {
+        index: usize,
+        luid: u64,
+        /// "1", or "luid:000000000000F2A1".
+        pub fn read(text: []const u8) ?Which {
+            const luid = "luid:";
+            if (std.mem.startsWith(u8, text, luid)) return .{ .luid = std.fmt.parseInt(u64, text[luid.len..], 16) catch return null };
+            return .{ .index = std.fmt.parseInt(u32, text, 10) catch return null };
+        }
+    };
+    /// How many cards there are; 0 without a driver.
+    pub fn number() usize {
+        const S = struct {
+            var driver: Driver = undefined;
+        };
+        const library = LoadLibraryExA("nvcuda.dll", null, system_folder_only) orelse return 0;
+        if (!resolve(library, &S.driver)) return 0;
+        var n: c_int = 0;
+        if (S.driver.cuInit(0) != 0 or S.driver.cuDeviceGetCount(&n) != 0) return 0;
+        return @intCast(@max(0, n));
+    }
+    fn isIt(c: *const Card, device: c_int, which: Which, place: usize) bool {
+        const wanted = switch (which) {
+            .index => |i| return i == place,
+            .luid => |x| x,
+        };
+        var bytes: [8]u8 = undefined;
+        var nodes: c_uint = 0;
+        return c.driver.cuDeviceGetLuid(&bytes, &nodes, device) == 0 and std.mem.readInt(u64, &bytes, .little) == wanted;
+    }
+
     /// The first card. The kernels come with `load`.
     pub fn open(c: *Card) OpenError!void {
+        return c.openAt(.{ .index = 0 });
+    }
+    /// `NoCard` also when there is none of that name.
+    pub fn openAt(c: *Card, which: Which) OpenError!void {
         c.* = .{};
         const library = LoadLibraryExA("nvcuda.dll", null, system_folder_only) orelse return error.NoDriver;
         if (!resolve(library, &c.driver)) return error.NoDriver;
         const d = &c.driver;
         var count: c_int = 0;
         if (d.cuInit(0) != 0 or d.cuDeviceGetCount(&count) != 0 or count < 1) return error.NoCard;
-        try c.check("cuDeviceGet", d.cuDeviceGet(&c.device, 0));
+        const all: usize = @intCast(count);
+        c.place = for (0..all) |i| {
+            try c.check("cuDeviceGet", d.cuDeviceGet(&c.device, @intCast(i)));
+            if (c.isIt(c.device, which, i)) break i;
+        } else return error.NoCard;
         try c.check("cuDeviceGetName", d.cuDeviceGetName(&c.name_room, c.name_room.len, c.device));
         c.name = std.mem.sliceTo(&c.name_room, 0);
         var major: c_int = 0;
@@ -257,7 +309,14 @@ pub const Card = struct {
         _ = d.cuDevicePrimaryCtxSetFlags_v2(c.device, blocking_sync);
         try c.check("cuDevicePrimaryCtxRetain", d.cuDevicePrimaryCtxRetain(&c.context, c.device));
         errdefer c.close();
-        try c.check("cuCtxSetCurrent", d.cuCtxSetCurrent(c.context));
+        try c.use();
+    }
+    /// From here on what this thread does is for this card.
+    pub fn use(c: *Card) Error!void {
+        try c.check("cuCtxSetCurrent", c.driver.cuCtxSetCurrent(c.context));
+    }
+    pub fn is(c: *const Card, which: Which) bool {
+        return c.context != null and c.isIt(c.device, which, c.place);
     }
     /// The kernels, and `bytes` of memory as a device.
     pub fn load(c: *Card, bytes: u64) Error!Device {
@@ -383,6 +442,7 @@ pub const Card = struct {
     }
     pub fn close(c: *Card) void {
         if (c.context == null) return;
+        _ = c.driver.cuCtxSetCurrent(c.context);
         // Copies that still run read from memory that is given back here.
         _ = c.driver.cuCtxSynchronize();
         for (&c.aside.slots) |*x| for ([_]?*anyopaque{ x.ready, x.used }) |event| if (event != null) {

@@ -1234,7 +1234,7 @@ pub fn Model(comptime F: type) type {
             self.lookUpWords(line, x, learn);
             if (line.pictures.len > 0) self.eyes.?.see(self, line, x, learn);
         }
-        fn lookUpWords(self: *Self, line: *const Line, x: []F, learn: ?*const Learn) void {
+        pub fn lookUpWords(self: *Self, line: *const Line, x: []F, learn: ?*const Learn) void {
             const w = self.shape.width;
             if (line.vectors.len > 0) {
                 std.debug.assert(line.vectors.len == line.tokens.len * w and self.table != .param);

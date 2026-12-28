@@ -23,6 +23,8 @@ pub const card_kernels = @import("card_kernels.sig");
 pub const card_teams = @import("card_teams.sig");
 pub const card_model = @import("card_model.sig");
 pub const card_test = @import("card_test.sig");
+pub const cards = @import("cards.sig");
+pub const cards_test = @import("cards_test.sig");
 /// Pictures in rows with words. Its tests are run through picture_root.sig.
 pub const sights = @import("sights.sig");
 /// Pictures instead of texts. Its tests are run through picture_root.sig.
@@ -63,6 +65,8 @@ test {
     _ = optimizer;
     _ = @import("model_test.sig");
     _ = card_test;
+    _ = cards;
+    _ = cards_test;
     _ = speech_model;
     _ = speech_prepare;
     _ = speech_run;

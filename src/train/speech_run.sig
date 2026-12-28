@@ -149,6 +149,7 @@ pub fn Run(comptime Coder: type) type {
         saver: Saver = .{},
         events: Events = .{},
         card: card.Card = .{},
+        which: card.Card.Which = .{ .index = 0 },
         gauge: ?card.Gauge = null,
         gauge_at: u64 = 0,
         on_card: bool = false,
@@ -322,7 +323,8 @@ pub fn Run(comptime Coder: type) type {
             s.beta2 = number(t, "beta2", if (s.kind == .lion) 0.99 else 0.999);
             s.max_gradient = number(t, "max_gradient", 1);
             s.seed = whole(t, "seed", 42);
-            if (t.get("devices").there() and !t.get("devices").is("auto") and !t.get("devices").is("one")) return r.refuse("A run uses one graphics card");
+            if (t.get("devices").there() and !t.get("devices").is("auto") and !t.get("devices").is("one")) return r.refuse("A run for a voice uses one graphics card. Choose one card, or leave the choice to the engine");
+            r.which = run_parts.firstCard(t) orelse return r.refuse("One of the chosen graphics cards has a name that is not known");
             s.save_every = whole(t, "save_every", 0);
             s.aside = t.get("save_aside").yes(false);
             s.keep = @intCast(whole(t, "keep_checkpoints", 2));
@@ -615,7 +617,7 @@ pub fn Run(comptime Coder: type) type {
             const m = &r.m;
             if (r.where == .processor) return "as it was told to";
             if (card_model.refusal(&m.shape)) |why| return r.stay("{s}", .{why});
-            r.card.open() catch |e| return r.stay("{s}", .{switch (e) {
+            r.card.openAt(r.which) catch |e| return r.stay("{s}", .{switch (e) {
                 error.NoDriver, error.NoCard => "there is no NVIDIA card with its driver",
                 error.TooOld => "the NVIDIA card is older than the RTX 30 series",
                 else => r.card.trouble(),

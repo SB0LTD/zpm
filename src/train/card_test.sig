@@ -27,6 +27,8 @@ pub const Bench = struct {
     d: card.Device,
     memory: *Memory,
     pool: *Pool,
+    /// For cards_test.sig: a device for each card. Empty: pieces of `d`.
+    cards: []card.Device = &.{},
     print: bool = false,
     failed: bool = false,
     /// Differences larger than this part of the whole are wrong.

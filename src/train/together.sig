@@ -330,6 +330,7 @@ pub const Together = struct {
         if (b.on_card) {
             const e = &r.engine;
             e.* = b.engine;
+            r.cards.alone(e, &b.card);
             e.m = own;
             e.params = b.engine.params[i * each ..][0..each];
             e.gradients = e.params[0].g;

@@ -68,10 +68,11 @@ pub fn close() void {
     for (fibers) |f| DeleteFiber(f);
     _ = ConvertFiberToThread();
 }
-pub fn run(which: teams.Team, a: *const kernels.Args, groups: usize) void {
+/// `groups` blocks from block `begins` on.
+pub fn run(which: teams.Team, a: *const kernels.Args, begins: usize, groups: usize) void {
     team = which;
     args = a;
-    for (0..groups) |g| {
+    for (begins..begins + groups) |g| {
         group = @intCast(g);
         // Not a number, in both widths: what nobody wrote is seen.
         @memset(&shared, 0x7fc1);

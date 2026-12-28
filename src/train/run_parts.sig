@@ -56,13 +56,10 @@ pub fn Parts(comptime Run: type) type {
             if (r.gauge) |*g| {
                 const now = r.studio.now(r.studio.context);
                 if (now -% r.gauge_at >= 1000) {
-                    if (r.engine.plan.away > 0) sayLayers(r, @floatFromInt(@max(1, now -| r.gauge_at)));
+                    if (awayOf(r) > 0) sayLayers(r, @floatFromInt(@max(1, now -| r.gauge_at)));
                     r.gauge_at = now;
-                    const x = g.read();
-                    say(r, "{{\"type\":\"gpu\",\"index\":0{f}{f}{f}{f}{f}}}", .{
-                        Member{ .name = "use", .x = x.use },         Member{ .name = "memory", .x = x.memory },             Member{ .name = "total", .x = x.total },
-                        Member{ .name = "celsius", .x = x.celsius }, Member{ .name = "watts", .x = null, .real = x.watts },
-                    });
+                    sayCard(r, 0, g.read());
+                    if (comptime several) for (r.cards.others[0..r.cards.count -| 1], 1..) |*o, i| if (o.gauge) |*own| sayCard(r, i, own.read());
                 }
             }
             if (r.wish != .stop) {
@@ -71,6 +68,24 @@ pub fn Parts(comptime Run: type) type {
                 if (w != .go_on) r.wish = w;
             }
             return r.wish;
+        }
+        /// A run on texts can be on several cards.
+        const several = @hasField(Run, "cards");
+        fn awayOf(r: *const Run) usize {
+            return if (comptime several) r.cards.away() else r.engine.plan.away;
+        }
+        fn trouble(r: *Run) []const u8 {
+            return if (comptime several) r.cards.trouble() else r.card.trouble();
+        }
+        fn sayCard(r: *Run, index: usize, x: card.Gauge.Now) void {
+            say(r, "{{\"type\":\"gpu\",\"index\":{d}{f}{f}{f}{f}{f}}}", .{
+                index,
+                Member{ .name = "use", .x = x.use },
+                Member{ .name = "memory", .x = x.memory },
+                Member{ .name = "total", .x = x.total },
+                Member{ .name = "celsius", .x = x.celsius },
+                Member{ .name = "watts", .x = null, .real = x.watts },
+            });
         }
         /// About the layers in RAM, over the last `ms`.
         pub fn sayLayers(r: *Run, ms: f64) void {
@@ -82,7 +97,7 @@ pub fn Parts(comptime Run: type) type {
             r.copying = a.copying;
             r.waiting = a.waiting;
             const all = r.layerCount();
-            say(r, "{{\"type\":\"layers\",\"on_card\":{d},\"in_ram\":{d},\"copying\":{d:.0},\"running\":{d:.0},\"waiting\":{d:.0},\"pinned\":{d},\"ahead\":{d}}}", .{ all - e.plan.away, e.plan.away, copying, 100 - waiting, waiting, r.card.pinned_bytes, e.ahead });
+            say(r, "{{\"type\":\"layers\",\"on_card\":{d},\"in_ram\":{d},\"copying\":{d:.0},\"running\":{d:.0},\"waiting\":{d:.0},\"pinned\":{d},\"ahead\":{d}}}", .{ all - awayOf(r), awayOf(r), copying, 100 - waiting, waiting, r.card.pinned_bytes, e.ahead });
             // The card had to wait: one more is fetched ahead.
             if (r.s.prefetch == 0 and waiting > 5 and e.ahead + 1 < e.slot_count) e.ahead += 1;
         }
@@ -123,7 +138,7 @@ pub fn Parts(comptime Run: type) type {
             }
             if (e == error.NotEnoughMemory) return error.NotEnoughMemory;
             if (e == error.Stopped) return error.Stopped;
-            if (r.why.len == 0) r.why = r.card.trouble();
+            if (r.why.len == 0) r.why = trouble(r);
             return if (e == error.CardFull) error.CardFull else error.CardFailed;
         }
         /// Everything a checkpoint holds, in its order.
@@ -147,7 +162,7 @@ pub fn Parts(comptime Run: type) type {
         pub fn save(r: *Run, aside: bool) Error!void {
             try settle(r);
             if (!aside) phase(r, "saving", "Writing a checkpoint");
-            if (r.on_card) r.engine.pull(r.states) catch |e| return blame(r, e);
+            if (r.on_card) (if (comptime several) r.cards.pull(r.states) else r.engine.pull(r.states)) catch |e| return blame(r, e);
             var b: [4096]u8 = undefined;
             const all = try path(r, &b, "checkpoints");
             if (!files.exists(all) and !files.makeFolder(all)) return error.FolderProblem;
@@ -242,6 +257,14 @@ test "a judge that answers, has no opinion, is silent, and a run that is stopped
     try t.expectEqual(1500, S.clock);
     S.stop_at = 1700;
     try t.expectError(error.Stopped, hear(&studio, 3, 1000, &S.clock, S.enough));
+}
+
+/// The card for a run that takes only one: the first of those that were
+/// chosen, or the first there is. Null: nobody knows its name.
+pub fn firstCard(training: Json) ?card.Card.Which {
+    var it = training.get("cards").items();
+    const x = it.next() orelse return .{ .index = 0 };
+    return card.Card.Which.read(if (x.isString()) x.word() else x.raw);
 }
 
 /// The start of a text, up to a whole letter.
