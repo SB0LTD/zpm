@@ -45,6 +45,8 @@ pub const Case = struct {
     long: bool = false,
     /// Its rows are given, and not looked up in the table.
     given: bool = false,
+    /// Three texts lie side by side, and each sees all of itself.
+    beside: bool = false,
     /// The adapter of the layers; and several beside each other, of which it
     /// is the first.
     mate: Mate = .{},
@@ -236,6 +238,8 @@ const given_rows = blk: {
 };
 /// Its tokens say nothing, as those of a line of sound.
 pub const given_line: model.Line = .{ .tokens = &@as([tokens.len]u32, @splat(0)), .targets = &targets, .segments = line.segments, .vectors = &given_rows };
+/// Three texts of six tokens, side by side.
+pub const beside_line: model.Line = .{ .tokens = given_line.tokens, .targets = &targets, .segments = &.{.{ .start = 0, .end = tokens.len }}, .vectors = &given_rows, .beside = 3 };
 
 const long_tokens = blk: {
     @setEvalBranchQuota(100_000);
@@ -275,7 +279,7 @@ fn check(what: Case) !void {
     try S.b.make(c);
     if (c.follow > 0) c.learn.follow = .{ .share = c.follow, .vectors = try S.b.others(tokens.len) };
     const m = &S.b.m;
-    const text = if (c.long) &long_line else if (c.given) &given_line else if (c.eyes == null) &line else &seen_line;
+    const text = if (c.long) &long_line else if (c.beside) &beside_line else if (c.given) &given_line else if (c.eyes == null) &line else &seen_line;
     _ = try m.train(text, &c.learn);
     const keep = try S.b.memory.take([]f64, m.params.len);
     for (keep, m.params) |*k, *p| {
@@ -352,6 +356,69 @@ test "gradients: words weighed by their losses" {
 }
 test "gradients: rows that are given instead of words" {
     try check(.{ .shape = base, .full = false, .adapter = true, .given = true, .learn = .{ .scale = 0.2, .dropout = 0.2, .key = 7 } });
+}
+test "gradients: texts side by side that see all of themselves" {
+    try check(.{ .shape = base, .full = false, .adapter = true, .beside = true });
+    try check(.{ .shape = base, .full = false, .adapter = true, .beside = true, .recompute = .off, .learn = .{ .scale = 0.2, .dropout = 0.2, .key = 7 } });
+}
+test "a text beside others gives what it gives alone, when it sees all" {
+    const t = std.testing;
+    const S = struct {
+        var b: Build(f64) = undefined;
+        var rows: [6 * base.width]f32 = undefined;
+        var both: [tokens.len * base.width]f64 = undefined;
+        var alone: [6 * base.width]f64 = undefined;
+    };
+    S.b = .{};
+    try S.b.pool.start(3);
+    defer S.b.pool.stop();
+    defer S.b.memory.close();
+    try S.b.make(.{ .shape = base, .full = false, .adapter = true });
+    const all: [tokens.len]i32 = @splat(0);
+    var many = beside_line;
+    many.targets = &all;
+    try S.b.m.vectors(&many, null, &S.both);
+    const w = base.width;
+    for (0..3) |k| {
+        for (0..6) |i| @memcpy(S.rows[i * w ..][0..w], given_rows[(i * 3 + k) * w ..][0..w]);
+        try S.b.m.vectors(&.{ .tokens = tokens[0..6], .targets = all[0..6], .segments = &.{.{ .start = 0, .end = 6 }}, .vectors = &S.rows, .beside = 1 }, null, &S.alone);
+        for (0..6) |i| for (S.alone[i * w ..][0..w], S.both[(i * 3 + k) * w ..][0..w]) |x, y| try t.expectApproxEqAbs(x, y, 1e-12);
+    }
+}
+test "gradients: the pull on rows that are given" {
+    const t = std.testing;
+    const S = struct {
+        var b: Build(f64) = undefined;
+        var rows = given_rows;
+        var pull: [given_rows.len]f64 = undefined;
+    };
+    S.b = .{};
+    try S.b.pool.start(3);
+    defer S.b.pool.stop();
+    defer S.b.memory.close();
+    try S.b.make(.{ .shape = base, .full = false, .adapter = true });
+    const m = &S.b.m;
+    for ([_]usize{ 0, 3 }) |beside| {
+        S.rows = given_rows;
+        var text = if (beside == 0) given_line else beside_line;
+        text.vectors = &S.rows;
+        _ = try m.train(&text, &.{ .scale = 1 });
+        try m.pullIn(&text, &S.pull);
+        for (0..12) |k| {
+            const at: usize = @intCast(random.mix(91, k) % S.rows.len);
+            const old = S.rows[at];
+            // (the rows are f32: what the nudges really are)
+            S.rows[at] = old + 1e-3;
+            const top = S.rows[at];
+            const up = try m.loss(&text);
+            S.rows[at] = old - 1e-3;
+            const low = S.rows[at];
+            const down = try m.loss(&text);
+            S.rows[at] = old;
+            const want = (up - down) / (@as(f64, top) - low);
+            try t.expectApproxEqAbs(want, S.pull[at], 1e-5 + 1e-4 * @abs(want));
+        }
+    }
 }
 test "gradients: adapters beside trained weights" {
     try check(.{ .shape = base, .adapter = true });
