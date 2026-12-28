@@ -44,16 +44,23 @@ standard_conforming_strings and TimeZone at startup, and every changed value
 before ReadyForQuery (`Connection.takeParameterChanges`). The store resolves
 TimeZone through the caller's `zone_provider` (TZif bytes it owns), built-in
 UTC or POSIX TZ strings, and supplies statement/transaction timestamps from
-`wall_clock`. MySQL and TDS sessions return the step 3.2 types as text columns
-(`Result.textify`).
+`wall_clock`. TDS sessions return the step 3.2 types as text columns (`Result.textify`);
+MySQL sessions send every type MySQL has in its own form.
 COPY FROM STDIN / TO STDOUT (text, csv, binary) runs over the simple query
 protocol only (extended-protocol COPY is 0A000): `pg_copy.sig` frames rows,
 CopyData bodies are streamed (not bounded by the packet limit), a row is at
 most `copy_line_bytes`, and a row whose key is held by a live inserter parks
 the COPY like a blocked statement (`Reply.blocked` with the bytes consumed
 through that row). Errors discard the remaining CopyData as PostgreSQL does.
-MySQL supports protocol 10, COM_QUERY, PING, INIT_DB and text results; COM_STMT
-binary preparation is not implemented. TDS 7.2–7.4 supports PRELOGIN/LOGIN7,
+MySQL supports protocol 10 with multi-statements, binary prepared statements
+(all COM_STMT commands, long data, read-only cursors), true column metadata
+(`Connection.columnOrigins`), CLIENT_DEPRECATE_EOF, FOUND_ROWS and SESSION_TRACK,
+CHANGE_USER, RESET_CONNECTION, FIELD_LIST, STATISTICS, SET_OPTION and KILL (through
+`Session.configureConnection`). It has no compression and refuses LOAD DATA LOCAL.
+A reply with `written` bytes and `consumed` 0 is one part of a longer answer: send it
+and deliver the same packet again (`continuingResponse()`). A packet above
+`max_request_bytes` is dropped and answered with error 1153; the connection goes on.
+TDS 7.2–7.4 supports PRELOGIN/LOGIN7,
 SQL_BATCH, typed nullable values, packet fragmentation, transaction-manager
 messages and bounded `sp_executesql` RPC with integer/boolean/NVARCHAR/NULL
 parameters. RPC substitution validates the entire request first and respects

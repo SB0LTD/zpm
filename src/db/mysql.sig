@@ -783,7 +783,7 @@ pub fn Session(comptime DB: type) type {
         fn definition(w: *Writer, column: Definition, with_default: bool) Error!void {
             const start = try w.packet();
             try w.string("def");
-            try w.string(only_database);
+            try w.string(if (column.org_table.len != 0) only_database else "");
             try w.text(column.table);
             try w.text(column.org_table);
             try w.text(column.name);
@@ -1767,7 +1767,7 @@ pub fn Session(comptime DB: type) type {
             if (known) |which| switch (which) {
                 .character_set_client => return .{ .text = self.charsets.client.name() },
                 .character_set_connection => return .{ .text = self.charsets.connection.charset.name() },
-                .character_set_results => return if (self.charsets.results) |results| .{ .text = results.charset.name() } else .null_value,
+                .character_set_results => return if (self.charsets.results) |results| Vars.Value{ .text = results.charset.name() } else @as(Vars.Value, .null_value),
                 .collation_connection => return .{ .text = self.charsets.connection.name },
                 .max_allowed_packet => return .{ .integer = max_request_bytes - 4 },
                 .pseudo_thread_id => return .{ .integer = self.id },

@@ -16,9 +16,9 @@ const std = @import("std");
 const values = @import("mysql_values.sig");
 
 pub const capacity = 256;
-pub const heap_bytes = 256 * 1024;
+pub const heap_bytes = 192 * 1024;
 pub const long_bytes = 64 * 1024;
-pub const rows_bytes = 256 * 1024;
+pub const rows_bytes = 192 * 1024;
 /// The engine's longest statement text.
 pub const sql_bytes = 65536;
 
