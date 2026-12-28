@@ -6473,6 +6473,19 @@ pub fn Database(comptime config: Config) type {
             return M.writeScope(self, slot, 0);
         }
 
+        /// 0 when transaction `slot` can publish now without waiting for a
+        /// reader (those of its tables are out, and stay out); else the
+        /// scope whose readers it has to wait for (awaitReaders).
+        pub fn publicationBlocked(self: *const Self, slot: u16) reader_exclusion.Scope {
+            const scope = self.commitScope(slot);
+            return if (reader_exclusion.tryTables(scope)) 0 else scope;
+        }
+
+        /// Waits until the readers of `scope`'s tables are out.
+        pub fn awaitReaders(_: *const Self, scope: reader_exclusion.Scope) void {
+            reader_exclusion.requireTables(scope);
+        }
+
         /// PERF-05: a READ COMMITTED transaction block that has written
         /// nothing reads through a detached context exactly as an autocommit
         /// statement does (a fresh snapshot per statement; no own versions).
