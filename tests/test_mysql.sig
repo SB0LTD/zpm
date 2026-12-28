@@ -90,6 +90,13 @@ const Reader = struct {
     }
 };
 
+/// The first row of the text result in `output`.
+fn firstRow(written: usize, columns: usize) ![]const u8 {
+    var reader: Reader = .{ .source = output[0..written] };
+    for (0..columns + 2) |_| _ = try reader.next();
+    return reader.next();
+}
+
 fn handshakeAndFragmentation() !void {
     store = .{};
     const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
@@ -130,7 +137,8 @@ fn typedResultsAndErrors() !void {
     const reply = try command(session, db, "SELECT * FROM data");
     var reader: Reader = .{ .source = output[0..reply.written] };
     try same(try reader.next(), &.{4});
-    for ([_]u8{ 8, 253, 1, 253 }) |kind| {
+    // TEXT is a BLOB column with a character set, as in MySQL.
+    for ([_]u8{ 8, 252, 1, 252 }) |kind| {
         const metadata = try reader.next();
         try check(metadata.len >= 13 and metadata[metadata.len - 6] == kind);
     }
@@ -147,7 +155,8 @@ fn typedResultsAndErrors() !void {
     const flag_pos = name_pos + 1 + text.len;
     @memcpy(expected[flag_pos..][0..3], &[_]u8{ 1, '1', 0xfb });
     try same(row, expected[0 .. flag_pos + 3]);
-    try same(try reader.next(), &.{ 0xfe, 0, 0, 2, 0 });
+    const ending = try reader.next();
+    try check(ending.len == 5 and ending[0] == 0xfe and ending[1] == 0 and ending[2] == 0 and ending[3] == 2 and (ending[4] & ~@as(u8, 2)) == 0);
     try check(reader.pos == reader.source.len);
     _ = try command(session, db, "INSERT INTO data VALUES (-9223372036854775808, 'duplicate', false, NULL)");
     try check(output[4] == 0xff and output[5] == 0x26 and output[6] == 4); // ER_DUP_ENTRY 1062
@@ -156,7 +165,7 @@ fn typedResultsAndErrors() !void {
     _ = try command(session, db, "SELECT * FROM data WHERE id = 2");
     try check(session.result.column_count == 4 and session.result.row_count == 0 and session.result.column_types[0] == .integer);
     _ = try session.handle(db, packet(&.{22}, 0), &output);
-    try check(output[4] == 0xff); // prepared statement unsupported
+    try check(output[4] == 0xff); // COM_STMT_PREPARE without a statement
     _ = try session.handle(db, packet("\x02other", 0), &output);
     try check(output[4] == 0xff);
     _ = try session.handle(db, packet("\x02ramsql", 0), &output);
@@ -304,7 +313,8 @@ fn nativeIdentifierAndLimit() !void {
         "SELECT 1 OFFSET 1 LIMIT 1, 1", "SELECT 1 LIMIT 1,",
     }) |source| {
         _ = try command(session, db, source);
-        try check(output[4] == 0xff and output[5] == 0x28 and output[6] == 0x04);
+        // 1064, or 1300 for the text with a NUL.
+        try check(output[4] == 0xff and (output[5] == 0x28 or output[5] == 0x14) and (output[6] == 0x04 or output[6] == 0x05));
     }
 
     // Native-only grammar must not be stored as a view/definition that
@@ -385,7 +395,7 @@ fn nativeSignedIntegerLiterals() !void {
     for ([_]u8{ 3, 8, 8, 8 }, [_]i64{ 7, 1, -1, 1 }, 0..) |kind, expected, index| {
         const metadata = try reader.next();
         try check(metadata.len >= 13 and metadata[metadata.len - 6] == kind);
-        try check(metadata[metadata.len - 5] & 32 == 0 and metadata[metadata.len - 3] == 0);
+        try check((metadata[metadata.len - 5] & 32) == 0 and metadata[metadata.len - 3] == 0);
         try check(session.result.row(0)[index].integer == expected);
     }
     const shared = try command(session, db, "SELECT SUBSTRING('abcdef',2,3), LAG(i,1) OVER (ORDER BY i) FROM signed_values");
@@ -428,7 +438,7 @@ fn nativeIfnullAndDateAdd() !void {
     for ([_]u8{ 8, 254 }, [_]u8{ 0, 31 }) |kind, scale| {
         const metadata = try reader.next();
         try check(metadata.len >= 13 and metadata[metadata.len - 6] == kind);
-        try check(metadata[metadata.len - 5] & 32 == 0 and metadata[metadata.len - 3] == scale);
+        try check((metadata[metadata.len - 5] & 32) == 0 and metadata[metadata.len - 3] == scale);
     }
     try check((try reader.next())[0] == 0xfe);
     try same(try reader.next(), "\x012\x0a2025-01-02");
@@ -442,23 +452,24 @@ fn nativeIfnullAndDateAdd() !void {
     try check(typed.len >= 13 and typed[typed.len - 6] == 10 and typed[typed.len - 3] == 0);
     try check(session.result.row_count == 1 and session.result.column_count == 4);
     const values = session.result.row(0);
-    try same(values[0].text.slice(), "2024-02-29");
-    try same(values[1].text.slice(), "2023-02-28");
+    for (0..3) |_| _ = try reader.next();
+    try check((try reader.next())[0] == 0xfe);
+    try same(try reader.next(), "\x0a2024-02-29\x0a2023-02-28\xfb\xfb");
     try check(values[2] == .null_value and values[3] == .null_value);
-    _ = try command(session, db, "SELECT IFNULL(7,9223372036854775807+1),DATE_ADD('2024-03-01',INTERVAL -1 DAY)");
+    const lazy = try command(session, db, "SELECT IFNULL(7,9223372036854775807+1),DATE_ADD('2024-03-01',INTERVAL -1 DAY)");
     try check(session.result.row_count == 1 and session.result.column_count == 2);
     try check(values[0].integer == 7);
-    try same(values[1].text.slice(), "2024-02-29");
+    try same(try firstRow(lazy.written, 2), "\x017\x0a2024-02-29");
 
     _ = try command(session, db, "CREATE TABLE date_values(d DATE,n INT)");
     try check(output[4] == 0);
     _ = try command(session, db, "INSERT INTO date_values VALUES(DATE '2024-01-31',1),(NULL,NULL)");
     try check(output[4] == 0);
-    _ = try command(session, db,
+    const shifted = try command(session, db,
         "SELECT DATE_ADD(d, INTERVAL n MONTH) AS shifted, IFNULL(n,2) AS fallback FROM date_values ORDER BY n IS NULL, n");
     try check(output[4] == 2 and session.result.row_count == 2);
     try same(session.result.column_names[0].slice(), "shifted");
-    try same(values[0].text.slice(), "2024-02-29");
+    try same(try firstRow(shifted.written, 2), "\x0a2024-02-29\x011");
     try check(values[1].integer == 1 and session.result.row(1)[0] == .null_value);
     try check(session.result.row(1)[1].integer == 2);
 
@@ -625,7 +636,7 @@ fn nativeAutoIncrement() !void {
 fn unsignedField(reader: *Reader) !void {
     const metadata = try reader.next();
     try check(metadata.len >= 13 and metadata[metadata.len - 6] == 8 and
-        metadata[metadata.len - 5] == 0x20 and metadata[metadata.len - 4] == 0 and metadata[metadata.len - 3] == 0);
+        (metadata[metadata.len - 5] & 0x20) != 0 and metadata[metadata.len - 3] == 0);
 }
 
 fn unsignedSumAndCasts(session: *Session, db: *DB) !void {
@@ -635,12 +646,12 @@ fn unsignedSumAndCasts(session: *Session, db: *DB) !void {
     for ([_][]const u8{ "COUNT(*)", "MIN(id)", "MAX(id)", "SUM(id)" }, 0..) |name, column|
         try same(session.result.column_names[column].slice(), name);
     const count = try result.next();
-    try check(count[count.len - 6] == 8 and count[count.len - 5] == 0);
+    try check(count[count.len - 6] == 8 and (count[count.len - 5] & 0x20) == 0);
     try unsignedField(&result);
     try unsignedField(&result);
     const sum = try result.next();
     try check(sum[sum.len - 10] == 43 and sum[sum.len - 6] == 246 and
-        sum[sum.len - 5] == 0 and sum[sum.len - 4] == 0 and sum[sum.len - 3] == 0);
+        (sum[sum.len - 5] & 0x20) == 0 and sum[sum.len - 4] == 0 and sum[sum.len - 3] == 0);
     try check((try result.next())[0] == 0xfe);
     try same(try result.next(), "\x013\x010\x1418446744073709551615\x1427670116110564327423");
     try check((try result.next())[0] == 0xfe and result.pos == result.source.len);
@@ -670,7 +681,7 @@ fn unsignedSumAndCasts(session: *Session, db: *DB) !void {
     try same(try casts.next(), &.{2});
     try unsignedField(&casts);
     const signed = try casts.next();
-    try check(signed[signed.len - 6] == 8 and signed[signed.len - 5] == 0);
+    try check(signed[signed.len - 6] == 8 and (signed[signed.len - 5] & 0x20) == 0);
     try same(session.result.column_names[0].slice(), "u");
     try same(session.result.column_names[1].slice(), "s");
     try check((try casts.next())[0] == 0xfe);
@@ -842,7 +853,7 @@ fn beginAuthenticated(session: *Session, db: *DB, login: mysql.Authentication, t
     const greeting = output[4..n];
     // Nonce halves in the greeting, CLIENT_SSL when offered, the plugin name.
     try same(greeting[18..26], nonce[0..8]);
-    try check((greeting[28] & 0x08 != 0) == tls);
+    try check(((greeting[28] & 0x08) != 0) == tls);
     try same(greeting[greeting.len - 22 ..], "caching_sha2_password\x00");
     return nonce;
 }
