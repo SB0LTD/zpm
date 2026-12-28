@@ -343,6 +343,11 @@ pub const Letters = struct {
         if (language.len != 0) {
             x = try self.apart(x);
             if (std.mem.eql(u8, language, "he")) hebrewSigns(x);
+            // (blanks can come from taking a lone sign apart)
+            if (std.mem.eql(u8, language, "ko")) {
+                while (x.len != 0 and x[0] == ' ') x = x[1..];
+                while (x.len != 0 and x[x.len - 1] == ' ') x.len -= 1;
+            }
             var name: [8]u8 = undefined;
             try w.put(self.find(std.fmt.bufPrint(&name, "[{s}]", .{language}) catch return error.NotText) orelse return error.BadTokenizer);
         }

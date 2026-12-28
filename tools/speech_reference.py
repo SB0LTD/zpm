@@ -90,6 +90,7 @@ def read(text, language):
         text = unicodedata.normalize("NFKD", text.lower())
         if language == "zh": text = typed(text)
         if language == "he": text = signs(text)
+        if language == "ko": text = text.strip()
         text = f"[{language}]" + text
     return [255] + encode(text.replace(" ", "[SPACE]")) + [0]
 # A sentence for each of the 23 languages, and what else its steps can meet.
@@ -133,8 +134,8 @@ class Tensors:
         a, b = t["data_offsets"]
         return np.frombuffer(self.raw[8 + self.size + a:8 + self.size + b], "<f4").reshape(t["shape"])
 V = Tensors("ve.safetensors")
-if many: T = Tensors(next(n for n in ("t3_mtl23ls_v3.safetensors", "t3_mtl23ls_v2.safetensors") if os.path.exists(os.path.join(folder, n))))
-else: T = Tensors("t3_cfg.safetensors")
+second = many and not os.path.exists(os.path.join(folder, "t3_mtl23ls_v3.safetensors"))
+T = Tensors("t3_mtl23ls_v2.safetensors" if second else "t3_mtl23ls_v3.safetensors" if many else "t3_cfg.safetensors")
 
 class Plain(pickle.Unpickler):
     """A PyTorch file's tensors, and nothing else that a pickle can do."""
@@ -239,7 +240,8 @@ part = (8192 / long - 1) / 3
 speed = np.where(long > 8192, speed / 8, np.where(long < 2048, speed, (1 - part) * speed / 8 + part * speed))
 def silu(x): return x / (1 + np.exp(-x))
 def even(x, name): return x / np.sqrt((x ** 2).mean(-1, keepdims=True) + F(1e-5)) * T(name)
-# (layer, head) of the makers' alignment_stream_analyzer.py
+# (layer, head) of the makers' alignment_stream_analyzer.py, which only the
+# second version of the model for 23 languages is watched with
 eyes = [(12, 15), (13, 11), (9, 2)]
 looks = {}
 def run(x, store, first):
@@ -285,7 +287,7 @@ for l, t in texts[:3 if many else 1]:
         a, b = (head(x) for x in lines)
         if i == 0: save(own_ + "line_text", a); save(own_ + "line_none", b)
         # What the heads that follow the text looked at, for each letter.
-        if many and i: save(own_ + f"look_{i}", np.stack([looks[e] for e in eyes])[:, 34:34 + len(ids)])
+        if second and i: save(own_ + f"look_{i}", np.stack([looks[e] for e in eyes])[:, 34:34 + len(ids)])
         save(own_ + f"next_{i}", a + F(guidance) * (a - b))
         if i == len(follows): break
         row = (T("speech_emb.weight")[follows[i]] + T("speech_pos_emb.emb.weight")[i + 1])[None]

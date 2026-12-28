@@ -188,16 +188,19 @@ fn ready(job: *Job, which: usize) !void {
     const folder = try engine.folderOf(job, which);
     const many = Static.manifest.models.items[which].languages.n != 0;
     var bytes: [6][]const u8 = @splat("");
+    var second = false;
     try engine.openFiles(job, folder, &.{ "conds.pt", "s3gen.safetensors", "ve.safetensors" }, bytes[0..3]);
     if (many) {
         try engine.openFiles(job, folder, &.{ "grapheme_mtl_merged_expanded_v1.json", "Cangjie5_TC.json" }, bytes[3..5]);
-        try engine.openFiles(job, folder, &.{newest(folder)}, bytes[5..6]);
+        const name = newest(folder);
+        second = std.mem.eql(u8, name, second_name);
+        try engine.openFiles(job, folder, &.{name}, bytes[5..6]);
     } else {
         try engine.openFiles(job, folder, &.{"tokenizer.json"}, bytes[3..4]);
         try engine.openFiles(job, folder, &.{"t3_cfg.safetensors"}, bytes[5..6]);
     }
     try say(.{ .loading = .{ .fraction = 0 } });
-    speaker.read(.{ .painter = bytes[1], .impression = bytes[2], .letters = bytes[3], .chinese = bytes[4], .teller = bytes[5] }) catch |err| return failed(job, err);
+    speaker.read(.{ .painter = bytes[1], .impression = bytes[2], .letters = bytes[3], .chinese = bytes[4], .teller = bytes[5], .second = second }) catch |err| return failed(job, err);
     const need = speaker.need(&engine.pool, !engine.on_processor) catch |err| return failed(job, err);
     speaker.maker.whole = need;
     if (engine.on_processor) {
@@ -223,9 +226,11 @@ fn ready(job: *Job, which: usize) !void {
     for (list) |x| facts.add(x) catch unreachable;
     try say(.{ .ready = .{ .model = Static.manifest.models.items[which].id, .load_ms = engine.loaded.load_ms, .facts = facts } });
 }
-/// The makers keep two versions of the network for 23 languages.
+const second_name = "t3_mtl23ls_v2.safetensors";
+/// The makers keep two versions of the network for 23 languages, and draw
+/// the numbers of each in another way (teller.sig).
 fn newest(folder: []const u8) []const u8 {
-    const names = [_][]const u8{ "t3_mtl23ls_v3.safetensors", "t3_mtl23ls_v2.safetensors" };
+    const names = [_][]const u8{ "t3_mtl23ls_v3.safetensors", second_name };
     for (names) |name| {
         var room: [4200]u8 = undefined;
         const path = std.fmt.bufPrint(&room, "{s}\\{s}", .{ folder, name }) catch continue;

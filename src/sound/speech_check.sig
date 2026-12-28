@@ -129,10 +129,16 @@ pub fn main(init: std.process.Init) !u8 {
     }
     try Static.pool.start(12);
     defer Static.pool.stop();
+    var second = false;
+    const network = if (many) map(folders[0], "t3_mtl23ls_v3.safetensors") catch again: {
+        second = true;
+        break :again try map(folders[0], "t3_mtl23ls_v2.safetensors");
+    } else try map(folders[0], "t3_cfg.safetensors");
     s.read(.{
         .painter = try map(folders[0], "s3gen.safetensors"),
         .impression = try map(folders[0], "ve.safetensors"),
-        .teller = if (many) map(folders[0], "t3_mtl23ls_v3.safetensors") catch try map(folders[0], "t3_mtl23ls_v2.safetensors") else try map(folders[0], "t3_cfg.safetensors"),
+        .teller = network,
+        .second = second,
         .letters = try map(folders[0], if (many) many_words else few_words),
         .chinese = if (many) try map(folders[0], chinese_keys) else "",
     }) catch |err| return trouble(err);
@@ -312,9 +318,9 @@ fn tellOne(s: *speech.Speech, own: []const u8) !void {
     for (0..after.len + 1) |i| {
         try t.ask(h, guidance);
         try compare(try std.fmt.bufPrint(&name, "{s}next_{d}", .{ own, i }), &t.logits[0], limit);
-        // Where the text's followers looked. Shares answer to the shortened
+        // Where the heads that are watched looked. Shares answer to the shortened
         // weights more than what comes out of 30 layers does.
-        if (many and i != 0) try compare(try std.fmt.bufPrint(&name, "{s}look_{d}", .{ own, i }), try t.looked(h, Static.got[0..teller.looks_most]), 5e-2);
+        if (t.second and i != 0) try compare(try std.fmt.bufPrint(&name, "{s}look_{d}", .{ own, i }), try t.looked(h, Static.got[0..teller.looks_most]), 5e-2);
         if (i < after.len) try t.follow(h, after[i], i);
     }
 }
