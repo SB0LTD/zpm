@@ -21,7 +21,7 @@ bound exactly as before.
 ## Running a batch
 
 ```zig
-const Runner = Raw.tsql.Runner(Store, .{}); // about 260 KiB a session
+const Runner = Store.Connection.TsqlRunner; // about 300 KiB a session
 var runner: Runner = .{};                    // one per session, never moved
 var scratch: Runner.Scratch = .{};           // one per thread is enough
 
@@ -44,7 +44,10 @@ const out = runner.value("@id");             // OUTPUT parameters
 
 `error.WouldBlock` means the running statement waits for a lock. Nothing is
 lost: call `next` again when the connection is ready. `reset` is
-sp_reset_connection, `cancel` an attention. `Options` sets the capacities.
+sp_reset_connection, `cancel` an attention. `Raw.tsql.Runner(Store, options)`
+sets other capacities; an argument of an EXEC holds up to 36864 bytes.
+`Connection.runs_tsql` tells the TDS codec (`src/db/tds.sig`) to run its
+batches, sp_executesql and procedure calls this way.
 
 ## What it keeps where
 

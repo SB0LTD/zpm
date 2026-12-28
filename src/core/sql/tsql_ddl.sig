@@ -21,8 +21,18 @@ const Token = lexer.Token;
 
 /// A column of the table a statement makes.
 pub const Field = struct {
-    name: Token = .{},
-    character: bool = false,
+    kind: @FieldType(Token, "kind"),
+    character: bool,
+    start: u32,
+    end: u32,
+
+    fn of(token: Token, character: bool) Field {
+        return .{ .kind = token.kind, .character = character, .start = @intCast(token.start), .end = @intCast(token.end) };
+    }
+
+    fn name(self: Field) Token {
+        return .{ .kind = self.kind, .start = self.start, .end = self.end };
+    }
 };
 
 pub const max_fields = 1024;
@@ -178,10 +188,10 @@ pub fn Ddl(comptime T: type) type {
                     if (self.field_count == max_fields) return error.TooManyItems;
                     if (try self.peekIs("AS")) {
                         computed += 1;
-                        self.fields[self.field_count] = .{ .name = name };
+                        self.fields[self.field_count] = Field.of(name, false);
                     } else {
                         const spec = try tsql_types.parse(&self.lx);
-                        self.fields[self.field_count] = .{ .name = name, .character = spec.kind.character() };
+                        self.fields[self.field_count] = Field.of(name, spec.kind.character());
                     }
                     self.field_count += 1;
                 }
@@ -331,7 +341,7 @@ pub fn Ddl(comptime T: type) type {
             // Back to the item's start is not needed: NOT NULL before the
             // default was written to the output already.
             const text = self.out.text();
-            var from = if (self.step_count == 0) 0 else self.steps[self.step_count - 1];
+            var from: usize = if (self.step_count == 0) 0 else self.steps[self.step_count - 1];
             if (std.mem.lastIndexOf(u8, text, "ADD COLUMN")) |at| from = @max(from, at);
             if (std.mem.indexOf(u8, text[from..], "NOT NULL") != null) return true;
             var look = self.lx;
@@ -529,7 +539,7 @@ pub fn Ddl(comptime T: type) type {
             var right: [name_bytes]u8 = undefined;
             const wanted = try lexer.nameOf(token, self.lx.source, &left);
             for (self.fields[0..self.field_count]) |field| {
-                const name = try lexer.nameOf(field.name, self.lx.source, &right);
+                const name = try lexer.nameOf(field.name(), self.lx.source, &right);
                 if (std.ascii.eqlIgnoreCase(name, wanted)) return self.out.name(name);
             }
             try self.out.name(wanted);
@@ -545,7 +555,7 @@ pub fn Ddl(comptime T: type) type {
                 return false;
             }
             for (self.fields[0..self.field_count]) |field| {
-                if (std.ascii.eqlIgnoreCase(try lexer.nameOf(field.name, self.lx.source, &right), wanted)) return field.character;
+                if (std.ascii.eqlIgnoreCase(try lexer.nameOf(field.name(), self.lx.source, &right), wanted)) return field.character;
             }
             return false;
         }

@@ -35,7 +35,10 @@ pub const Options = struct {
     source_bytes: usize = 65536,
     /// Names and values of all variables.
     value_bytes: usize = 65536,
-    variables: usize = 512,
+    /// One argument of an EXEC or a built-in procedure.
+    argument_bytes: usize = 36864,
+    /// A request has up to 2100 parameters.
+    variables: usize = 2112,
     /// SQL Server's nesting limit is 32.
     frames: usize = 33,
     blocks: usize = 128,
@@ -153,7 +156,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             details: errors.Details = .{},
             arguments: [max_arguments]Argument = undefined,
             /// A parameter's or message's text.
-            value: [options.value_bytes]u8 = undefined,
+            value: [options.argument_bytes]u8 = undefined,
         };
 
         const Call = struct { conn: *Connection, scratch: *Scratch, result: *Result };
@@ -164,12 +167,12 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             frame: u8 = 0,
             spec: Spec = .{},
             is_null: bool = true,
-            start: usize = 0,
-            name_len: usize = 0,
-            len: usize = 0,
-            room: usize = 0,
+            start: u32 = 0,
+            name_len: u32 = 0,
+            len: u32 = 0,
+            room: u32 = 0,
             /// Where it is declared: a loop may pass there again.
-            declared: usize = 0,
+            declared: u32 = 0,
         };
 
         const FrameKind = enum { batch, dynamic, procedure };
@@ -1260,7 +1263,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
             if (self.variable_count == self.variables.len) return error.TooManyItems;
             try self.reserve(name.len);
             const index = self.variable_count;
-            self.variables[index] = .{ .frame = @intCast(frame), .spec = spec, .start = self.values_len, .name_len = name.len, .room = 0, .declared = at };
+            self.variables[index] = .{ .frame = @intCast(frame), .spec = spec, .start = @intCast(self.values_len), .name_len = @intCast(name.len), .room = 0, .declared = @intCast(@min(at, std.math.maxInt(u32))) };
             @memcpy(self.values[self.values_len..][0..name.len], name);
             self.values_len += name.len;
             self.variable_count += 1;
@@ -1287,7 +1290,7 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                 const length = item.name_len + item.len;
                 floor = item.start + item.name_len + item.room;
                 std.mem.copyForwards(u8, self.values[used..][0..length], self.values[item.start..][0..length]);
-                item.start = used;
+                item.start = @intCast(used);
                 item.room = item.len;
                 used += length;
             }
@@ -1307,12 +1310,12 @@ pub fn Runner(comptime Store: type, comptime options: Options) type {
                 try self.reserve(item.name_len + kept.len);
                 const at = self.values_len;
                 std.mem.copyForwards(u8, self.values[at..][0..item.name_len], self.values[item.start..][0..item.name_len]);
-                item.start = at;
-                item.room = kept.len;
+                item.start = @intCast(at);
+                item.room = @intCast(kept.len);
                 self.values_len = at + item.name_len + kept.len;
             }
             std.mem.copyForwards(u8, self.values[item.start + item.name_len ..][0..kept.len], kept);
-            item.len = kept.len;
+            item.len = @intCast(kept.len);
             item.is_null = false;
         }
 

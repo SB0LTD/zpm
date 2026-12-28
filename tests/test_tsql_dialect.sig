@@ -14,7 +14,11 @@ const Raw = sql.Database(.{
     .catalog_objects = 128, .schemas = 8, .object_text_bytes = 2048, .expansion_bytes = 65536, .subqueries = 128, .ctes = 32, .expr_depth = 128,
 });
 const Store = @import("db_store").Store(Raw);
-const Runner = Raw.tsql.Runner(Store, .{});
+const Runner = Store.Connection.TsqlRunner;
+// The TDS codec keeps it in a session's scratch bytes (tds.sig).
+comptime {
+    std.debug.assert(@sizeOf(Runner.Scratch) <= 131072 and @alignOf(Runner.Scratch) <= 8);
+}
 
 var assertions: usize = 0;
 var transcript: [65536]u8 = undefined;

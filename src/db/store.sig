@@ -1523,6 +1523,9 @@ pub fn Store(comptime Raw: type) type {
 
             /// The T-SQL front end (core/sql/tsql.sig), for a TDS session.
             pub const tsql = if (@hasDecl(Raw, "tsql")) Raw.tsql else void;
+            /// The TDS codec hands its batches to this (src/db/tds.sig).
+            pub const runs_tsql = @hasDecl(Raw, "tsql");
+            pub const TsqlRunner = if (runs_tsql) tsql.Runner(Self, .{}) else void;
 
             pub const mem_init = Self.mem_init;
 

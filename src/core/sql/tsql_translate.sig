@@ -213,7 +213,7 @@ pub fn Translator(comptime Host: type) type {
         /// inserted. and deleted. name the row's images (OUTPUT).
         images: bool = false,
         /// Where each engine statement but the last ends in `out` (step).
-        steps: [max_steps]usize = undefined,
+        steps: [max_steps]u32 = undefined,
         step_count: usize = 0,
         /// The T-SQL statement's first byte.
         statement_start: usize = 0,
@@ -280,7 +280,7 @@ pub fn Translator(comptime Host: type) type {
         /// Ends one engine statement; another follows.
         pub fn step(self: *Self) Error!void {
             if (self.step_count == max_steps) return error.TooManyItems;
-            self.steps[self.step_count] = self.out.len;
+            self.steps[self.step_count] = @intCast(self.out.len);
             self.step_count += 1;
         }
 
