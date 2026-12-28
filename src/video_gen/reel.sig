@@ -130,7 +130,9 @@ pub const Reel = struct {
     /// Goes on to the picture that is seen `at` after the film's start; there
     /// is no way back. False: the film is over by then.
     pub fn seek(r: *Reel, at: i64) Error!bool {
-        const when = r.first_at.? + at;
+        const slack = second / 5000;
+        // (times in files are rounded: a picture may begin a little after its time)
+        const when = r.first_at.? + at + slack;
         while (r.after != null and (r.now == null or r.after_at <= when)) {
             if (r.now) |x| {
                 x.release();

@@ -395,7 +395,9 @@ pub const Thinker = struct {
         for (2..experts) |i| {
             const x = fits[i] - even[i];
             if (x > fits[two[0]] - even[two[0]]) {
-                two = .{ i, two[0] };
+                // (one after the other: a list that is written from itself is written in place)
+                two[1] = two[0];
+                two[0] = i;
             } else if (x > fits[two[1]] - even[two[1]]) two[1] = i;
         }
         return two;

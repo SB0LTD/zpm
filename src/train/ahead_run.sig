@@ -380,7 +380,7 @@ test "the words that a head knows: the common ones, by number" {
         var memory: Memory = .{};
     };
     defer S.memory.close();
-    const some = [_][]const u32{ &.{ 7, 7, 7, 3 | rows.learned }, &.{ 9 | rows.learned, 9 | rows.learned, 12 } };
+    var some = [_][]const u32{ &.{ 7, 7, 7, 3 | rows.learned }, &.{ 9 | rows.learned, 9 | rows.learned, 12 } };
     const list: rows.Rows = .{ .list = &some };
     const got = try commonWords(&S.memory, &.{&list}, &.{2}, 11);
     try t.expectEqual(11, got.len);

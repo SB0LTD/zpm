@@ -150,6 +150,8 @@ pub fn Head(comptime F: type) type {
         d_k0: []F = &.{},
         asks: []Ask = &.{},
         anchors: []u32 = &.{},
+        /// What the certainty learns is no way for a pull: a test that moves the numbers keeps it as it was.
+        held: []F = &.{},
         said: []F = &.{},
         wanted: []F = &.{},
         some: [3][]F = @splat(&.{}),
@@ -881,6 +883,10 @@ pub fn Head(comptime F: type) type {
                     if (self.own_out != no) (M.Product{ .rows = s.words, .cols = w, .depth = part.len, .scale = gain, .a = self.said.ptr, .a_stride = s.words, .a_turned = true, .b = .of(self.some[0].ptr, w), .c = self.params[self.own_out].g.ptr, .c_stride = w }).run(self.isa, self.pool);
                 }
                 if (s.kind == .dspark) {
+                    if (self.held.len != 0) {
+                        const h = self.held[first..][0..part.len];
+                        if (learn) @memcpy(h, taken[0..part.len]) else @memcpy(taken[0..part.len], h);
+                    }
                     const m = self.some_prior[0];
                     const d_m = self.some_prior[1][0 .. part.len * s.rank];
                     @memset(d_m, 0);
@@ -1230,6 +1236,7 @@ const Try = struct {
 };
 test "heads that guess ahead: every gradient against small steps" {
     const S = struct {
+        var held: [512]f64 = undefined;
         var t: Try = undefined;
     };
     const t = &S.t;
@@ -1239,6 +1246,7 @@ test "heads that guess ahead: every gradient against small steps" {
         defer t.end();
         const head = &t.head;
         for (head.params) |*p| @memset(p.g, 0);
+        head.held = &S.held;
         const loss = (try head.lesson(&t.text, 100, 7, true)).?;
         try std.testing.expect(std.math.isFinite(loss) and loss > 0);
         const step = 1e-5;

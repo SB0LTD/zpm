@@ -343,7 +343,8 @@ pub const List = struct {
                 continue;
             }
             c.box.x = wide - c.box.x - c.box.w;
-            c.radii = .{ c.radii[1], c.radii[0], c.radii[3], c.radii[2] };
+            const round = c.radii;
+            c.radii = .{ round[1], round[0], round[3], round[2] };
             switch (c.kind) {
                 .polyline, .triangle => for (l.points[c.first..][0..if (c.kind == .triangle) 3 else c.count]) |*p| {
                     p.x = wide - p.x;

@@ -364,7 +364,8 @@ pub const Pieces = struct {
             @memcpy(whole[gap..long], both[gap + 1 ..]);
             const j: Join = .{ .left = self.find(both[0..gap]).?, .right = self.find(both[gap + 1 ..]).?, .made = self.find(whole[0..long]).?, .rank = @intCast(rank) };
             var at = paired(j.left, j.right) % self.joins.len;
-            while (self.joins[at].left != none) at = (at + 1) % self.joins.len;
+            // (some pairs are listed more than once: the last one counts, as in the makers' reader)
+            while (self.joins[at].left != none and !(self.joins[at].left == j.left and self.joins[at].right == j.right)) at = (at + 1) % self.joins.len;
             self.joins[at] = j;
         }
     }

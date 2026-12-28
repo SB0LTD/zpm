@@ -959,7 +959,7 @@ fn fixed(x: f64, places: usize, to: []u8) ?[]const u8 {
     const bits: u64 = @bitCast(x);
     const high: i32 = @intCast((bits >> 52) & 0x7ff);
     const low = bits & ((1 << 52) - 1);
-    const e = @max(high, 1) - 1075;
+    const e = @as(i32, @max(high, 1)) - 1075;
     if (places > 60) return null;
     var n: u256 = if (high == 0) low else low | (1 << 52);
     for (0..places) |_| n *= 10;

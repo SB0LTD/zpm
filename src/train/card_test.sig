@@ -332,10 +332,10 @@ pub const Bench = struct {
         try d.run(.gate, n * line, args(.{ wide_in[0], 0, narrow_out[0] }, .{}, .{}));
         try d.run(.gate_back, n * line, args(.{ wide_in[0], 0, dy.at, narrow_out[1], 0 }, .{ w, line }, .{}));
         for (g.f, dy.f, z[0 .. n * w], z[n * w ..][0 .. n * w]) |v, pull, *o, *back_| {
-            const u = @sqrt(2 / std.math.pi) * (v + 0.044715 * v * v * v);
+            const u = @sqrt(2.0 / std.math.pi) * (v + 0.044715 * v * v * v);
             const high_ = std.math.tanh(u);
             o.* = 0.5 * v * (1 + high_);
-            back_.* = pull * (0.5 * (1 + high_) + 0.5 * v * (1 - high_ * high_) * @sqrt(2 / std.math.pi) * (1 + 3 * 0.044715 * v * v));
+            back_.* = pull * (0.5 * (1 + high_) + 0.5 * v * (1 - high_ * high_) * @sqrt(2.0 / std.math.pi) * (1 + 3 * 0.044715 * v * v));
         }
         for (narrow_out[0..2], 0..) |from, i| {
             try d.get(std.mem.sliceAsBytes(h), from);

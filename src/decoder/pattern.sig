@@ -799,7 +799,7 @@ pub const Maker = struct {
             }
         }
         for (sets, m.marks[0..t.states]) |*s, x| if (x.least != dead) {
-            for (x.least..@min(511, x.most) + 1) |n| if ((s[n / 64] >> @intCast(n % 64)) & 1 == 0) return true;
+            for (x.least..@as(usize, @min(511, x.most)) + 1) |n| if ((s[n / 64] >> @intCast(n % 64)) & 1 == 0) return true;
         };
         return false;
     }

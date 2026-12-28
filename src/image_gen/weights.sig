@@ -586,7 +586,7 @@ test "4 bits a value, and FP8 with its other scales" {
     const half = [1]f32{0.5};
     try S.open(&.{
         .{ .name = "a.weight_scale_2", .kind = "F32", .shape = "", .data = std.mem.sliceAsBytes(&half) },
-        .{ .name = "a.weight_scale", .kind = "U8", .shape = "2,5", .data = &scales },
+        .{ .name = "a.weight_scale", .kind = "U8", .shape = "128,8", .data = &scales },
         .{ .name = "a.weight", .kind = "U8", .shape = "2,40", .data = &fours },
     });
     const a = try S.file.any("a.weight", &.{ 2, 80 });
@@ -605,7 +605,7 @@ test "4 bits a value, and FP8 with its other scales" {
     var powers: [128 * 4]u8 = @splat(127);
     powers[16] = 129;
     try S.open(&.{
-        .{ .name = "a.weight_scale", .kind = "U8", .shape = "2,1", .data = &powers },
+        .{ .name = "a.weight_scale", .kind = "U8", .shape = "128,4", .data = &powers },
         .{ .name = "a.weight", .kind = "F8_E4M3", .shape = "2,32", .data = &eights },
     });
     (try S.file.any("a.weight", &.{ 2, 32 })).read(31, out[0..2]);

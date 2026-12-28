@@ -730,7 +730,7 @@ pub const Encoder = struct {
             return divided(l, q, &ends, a, b);
         }
         var best: Layout = .{ .bits = std.math.maxInt(u32) };
-        for (1..@min(16, bands) + 1) |a| {
+        for (1..@as(usize, @min(16, bands)) + 1) |a| {
             for (1..9) |b| {
                 if (a + b > 22) break;
                 const now = divided(l, q, &ends, a, b);
