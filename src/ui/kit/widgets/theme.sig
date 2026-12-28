@@ -30,6 +30,8 @@ pub const Options = struct {
     font_size: f32 = 14,
     /// Nothing slides or fades; states change at once.
     reduced_motion: bool = false,
+    /// 0.3 to 1: how solid the whole window is. High contrast is always solid.
+    opacity: f32 = @as(f32, glass.WINDOW_OPACITY) / 255,
     /// 0 (solid) to 1: how much shows through panels and the window.
     translucency: f32 = 0.35,
     /// The user's own colours instead of the mode's. A background is kept
@@ -320,6 +322,7 @@ pub fn make(o_: Options) Theme {
     var o = o_;
     o.font_size = std.math.clamp(o.font_size, 10, 28);
     o.translucency = std.math.clamp(o.translucency, 0, 1);
+    o.opacity = std.math.clamp(o.opacity, 0.3, 1);
     o.contrast = std.math.clamp(o.contrast, 0, 1);
     o.outline = std.math.clamp(o.outline, 0, 1);
     var acc = accentOf(o.accent);
@@ -334,7 +337,7 @@ pub fn make(o_: Options) Theme {
     t.accent2 = acc[1];
     t.motion = !o.reduced_motion;
     t.glow = if (high) 0 else if (light) 0.6 else 1;
-    t.window_opacity = @intFromFloat(255 - @round(see * 54));
+    t.window_opacity = if (high) 255 else @intFromFloat(@round(255 * o.opacity));
     switch (o.mode) {
         .dark => {
             t.page_top = Base.canvas;
@@ -417,6 +420,13 @@ pub fn make(o_: Options) Theme {
     // The lightest (dark modes) and darkest (light mode) grounds text meets.
     var grounds: [GROUNDS]Color = undefined;
     groundsOf(&t, &grounds);
+    // A bright accent of the user's own, with a bright desktop behind the
+    // window: the chosen row gives way to its text, but stays to be seen.
+    for (0..6) |_| {
+        if (@min(canvas.contrast(to, grounds[8]), canvas.contrast(to, grounds[9])) >= AIM * 1.05) break;
+        t.chosen[3] *= 0.9;
+        groundsOf(&t, &grounds);
+    }
     t.text = legible(t.text, to, &grounds, aim);
     t.muted = legible(if (o.contrast < 0.5) mix(t.muted, t.faint, 0.5 - o.contrast) else t.muted, to, &grounds, aim);
     t.on_fill = WHITE;
@@ -541,6 +551,10 @@ test "sizes follow the text size and the density; the default is the glass look"
     try std.testing.expect(b.control > a.control * 1.9);
     try std.testing.expect(make(.{ .density = .compact }).control < a.control and make(.{ .density = .roomy }).control > a.control);
     try std.testing.expectEqual(glass.WINDOW_OPACITY, a.window_opacity);
+    try std.testing.expectEqual(255, make(.{ .opacity = 1 }).window_opacity);
+    try std.testing.expectEqual(255, make(.{ .opacity = 0.5, .mode = .contrast }).window_opacity);
+    // Never so clear that the window is lost.
+    try std.testing.expectEqual(77, make(.{ .opacity = 0 }).window_opacity);
     try std.testing.expectEqual(Base.text, a.text);
     try std.testing.expect(!make(.{ .reduced_motion = true }).motion);
 }

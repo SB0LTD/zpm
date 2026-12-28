@@ -201,6 +201,7 @@ pub const Window = struct {
     ime_rect: x.RECT,
     waking: std.atomic.Value(u32),
     icon: w32.HICON,
+    icon_large: w32.HICON,
     tray: ?[]const MenuItem,
     tray_tip: [128]u16,
     link: ?*Window,
@@ -242,6 +243,7 @@ pub const Window = struct {
             .ime_rect = .{},
             .waking = .init(0),
             .icon = null,
+            .icon_large = null,
             .tray = null,
             .tray_tip = @splat(0),
             .link = null,
@@ -306,8 +308,10 @@ pub const Window = struct {
         if (w.dc) |dc| _ = w32.ReleaseDC(w.hwnd, dc);
         w.dc = null;
         _ = x.DestroyWindow(w.hwnd);
+        if (w.icon_large != null and w.icon_large != w.icon) _ = w32.DestroyIcon(w.icon_large);
         if (w.icon != null) _ = w32.DestroyIcon(w.icon);
         w.icon = null;
+        w.icon_large = null;
     }
 
     fn place(w: *Window, saved: ?Placement) void {
@@ -764,14 +768,40 @@ pub const Window = struct {
         defer _ = w32.DeleteObject(@ptrCast(mask));
         const icon = x.CreateIconIndirect(&.{ .fIcon = 1, .xHotspot = 0, .yHotspot = 0, .hbmMask = mask, .hbmColor = color });
         if (icon == null) return error.BadPicture;
+        w.takeIcons(icon, icon);
+    }
+
+    /// The same from the program's own resources, in the drawings made for
+    /// the sizes that Windows wants here.
+    pub fn setIconResource(w: *Window, id: u16) Error!void {
+        const program = w32.GetModuleHandleW(null);
+        const dpi = x.GetDpiForWindow(w.hwnd);
+        const large = Numbered.LoadImageW(program, id, 1, x.GetSystemMetricsForDpi(11, dpi), x.GetSystemMetricsForDpi(12, dpi), 0) orelse return error.BadPicture;
+        const small = Numbered.LoadImageW(program, id, 1, x.GetSystemMetricsForDpi(49, dpi), x.GetSystemMetricsForDpi(50, dpi), 0) orelse {
+            _ = w32.DestroyIcon(@ptrCast(large));
+            return error.BadPicture;
+        };
+        w.takeIcons(@ptrCast(small), @ptrCast(large));
+    }
+
+    /// The name is a number here, which no pointer to letters can be.
+    const Numbered = struct {
+        extern "user32" fn LoadImageW(?w32.HINSTANCE, usize, u32, i32, i32, u32) callconv(.c) ?*opaque {};
+    };
+
+    /// `icon` is also the tray's.
+    fn takeIcons(w: *Window, icon: w32.HICON, large: w32.HICON) void {
         const old = w.icon;
+        const old_large = w.icon_large;
         w.icon = icon;
+        w.icon_large = large;
         _ = x.SendMessageW(w.hwnd, 0x80, 0, @bitCast(@intFromPtr(icon)));
-        _ = x.SendMessageW(w.hwnd, 0x80, 1, @bitCast(@intFromPtr(icon)));
+        _ = x.SendMessageW(w.hwnd, 0x80, 1, @bitCast(@intFromPtr(large)));
         if (w.tray != null) {
             var d = w.trayData(2);
             _ = x.Shell_NotifyIconW(w32.NIM_MODIFY, &d);
         }
+        if (old_large != null and old_large != old) _ = w32.DestroyIcon(old_large);
         if (old != null) _ = w32.DestroyIcon(old);
     }
 

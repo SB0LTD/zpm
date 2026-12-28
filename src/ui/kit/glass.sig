@@ -17,7 +17,7 @@ const alpha = canvas.withAlpha;
 /// The design's corner radius for panels.
 pub const RADIUS: f32 = 12;
 /// Window opacity (of 255) the look is made for.
-pub const WINDOW_OPACITY: u8 = 236;
+pub const WINDOW_OPACITY: u8 = 204;
 
 /// The page behind everything: night blue with soft violet and cyan light.
 pub fn backdrop(l: *List, r: Rect) Error!void {
