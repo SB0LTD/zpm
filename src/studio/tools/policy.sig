@@ -94,6 +94,7 @@ pub const Why = enum {
     screen_program,
     screen_risky,
     screen_always,
+    open_sandbox,
     nobody_to_ask,
 
     pub fn sentence(self: Why, r: risk.Risk) []const u8 {
@@ -115,6 +116,7 @@ pub const Why = enum {
             .screen_program => "It wants to use a program that you did not allow in this chat yet.",
             .screen_risky => "It wants to press keys that can close or delete something.",
             .screen_always => "It wants to use a terminal, a password manager or a tool of Windows. This is asked every time.",
+            .open_sandbox => "The sandbox is set to Low: code can read your files and use the network.",
             .nobody_to_ask => "It needs an answer and nobody is there to give one.",
         };
     }
@@ -178,6 +180,8 @@ pub fn Policy(comptime config: Config) type {
         paused: bool = false,
         /// Set from sandbox.Status.proven(); false: code tools are refused.
         sandbox_proven: bool = false,
+        /// The sandbox is on the level Low: each run of code asks.
+        code_asks: bool = false,
         rules: [config.rules]RuleEntry = undefined,
         rule_len: usize = 0,
         grants: [config.grants]Grant = undefined,
@@ -289,6 +293,7 @@ pub fn Policy(comptime config: Config) type {
             if (tool.screen == .always) return .{ .answer = .ask, .why = .screen_always };
             if (rule == .ask) return .{ .answer = .ask, .why = .tool_set_to_ask, .risk = found };
             if (level != .full) {
+                if (effects.runs_code and self.code_asks and !self.granted(call)) return .{ .answer = .ask, .why = .open_sandbox, .risk = found };
                 if (found != .none) return .{ .answer = .ask, .why = .risky, .risk = found };
                 if (tool.destructive) return .{ .answer = .ask, .why = .marked_destructive };
                 switch (tool.screen) {
@@ -444,6 +449,7 @@ pub const Request = struct {
 
 fn scopesFor(call: Call, decision: Decision) std.EnumSet(Scope) {
     var set: std.EnumSet(Scope) = .initOne(.once);
+    if (decision.why == .open_sandbox and decision.risk == .none) set.insert(.same_call);
     // Only the level's own question can be answered for next time.
     if (decision.why != .level) return set;
     set.insert(.same_call);
@@ -597,6 +603,18 @@ test "policy: writing, code and network ask by default" {
     try testing.expectEqual(.ask, p.decide(callOf(builtin("read_file"), "{}", .{ .kind = .path, .value = "C:\\w\\.env" })).answer);
     try testing.expectEqual(Level.ask, Level.parse("everything"));
     try testing.expectEqual(Rule.off, Rule.parse("??"));
+}
+
+test "policy: code in the open sandbox asks each time, the same call only once" {
+    var p: TestPolicy = .{ .level = .automatic, .sandbox_proven = true, .code_asks = true };
+    const call = callOf(builtin("run_command"), "{\"command\":\"dir\"}", .{ .kind = .command, .value = "dir" });
+    const d = p.decide(call);
+    try testing.expectEqual(.ask, d.answer);
+    try testing.expectEqual(Why.open_sandbox, d.why);
+    try testing.expect(scopesFor(call, d).contains(.same_call) and !scopesFor(call, d).contains(.tool));
+    try testing.expectEqual(.allow, p.decide(callOf(builtin("read_file"), "{}", .{ .kind = .path, .value = "C:\\w\\a.txt" })).answer);
+    try p.setLevel(.owner, .full);
+    try testing.expectEqual(.allow, p.decide(call).answer);
 }
 
 test "policy: refusing beats every permission" {

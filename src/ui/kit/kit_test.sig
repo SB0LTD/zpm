@@ -371,6 +371,20 @@ test "a chosen family is used for its own text only, and can be taken back" {
     try testing.expect(t.setFamily(.code, &.{ null, inter, null, inter }));
     try testing.expectApproxEqAbs(usual, t.measure(word, .{ .mono = true }), 0.01);
     try testing.expect(t.setFamily(.code, &.{}));
+    // The text of chats by itself.
+    try testing.expect(t.setFamily(.reading, &.{ null, mono, null, null }));
+    try testing.expectApproxEqAbs(usual, t.measure(word, .{}), 0.01);
+    try testing.expectApproxEqAbs(code, t.measure(word, .{ .reading = true }), 0.01);
+    try testing.expect(t.setFamily(.reading, &.{}));
+    try testing.expectApproxEqAbs(usual, t.measure(word, .{ .reading = true }), 0.01);
+}
+
+test "joined signs keep the columns" {
+    const t = try sys(false);
+    defer t.setLigatures(true);
+    const wide = t.measure("a => b != c", .{ .mono = true });
+    t.setLigatures(false);
+    try testing.expectApproxEqAbs(wide, t.measure("a => b != c", .{ .mono = true }), 0.01);
 }
 
 test "without smoothing a glyph has hard edges" {

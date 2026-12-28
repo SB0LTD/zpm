@@ -29,6 +29,7 @@ fn unfit(s: *const runs.Settings) ?[]const u8 {
     if (s.practise != null or s.draft != null) return "one of them practises a small format or has a drafter";
     if (a.kind != .lora or a.table or a.out or a.parts.count() > 0) return "one of them has another kind of adapter than LoRA, or teaches the word table";
     if (s.dropout > 0 or s.noise > 0 or s.smoothing > 0) return "one of them has dropout, noise on words or label smoothing";
+    if (s.max_gradient_value > 0 or s.max_gradient_leaf > 0) return "one of them limits single numbers or matrices of the gradient";
     if (s.evaluate_every > 0 or s.event_files) return "one of them is evaluated or writes event files";
     if (s.states_away == .yes or s.offload == .count) return "one of them keeps parts in RAM";
     return null;
@@ -439,7 +440,7 @@ test "together: which runs go together" {
     b.context = 512;
     b.form = .text;
     try t.expect(unfit(&b) == null and unlike(&a, &b) == null);
-    inline for (.{ .{ "dropout", 0.1 }, .{ "smoothing", 0.1 }, .{ "noise", 5 }, .{ "evaluate_every", 0.5 }, .{ "event_files", true }, .{ "form", .pairs }, .{ "form", .decision }, .{ "adapter", "x" }, .{ "practise", .q4_0 }, .{ "states_away", .yes }, .{ "offload", .count }, .{ "pictures", true } }) |x| {
+    inline for (.{ .{ "dropout", 0.1 }, .{ "smoothing", 0.1 }, .{ "noise", 5 }, .{ "max_gradient_value", 1 }, .{ "max_gradient_leaf", 1 }, .{ "evaluate_every", 0.5 }, .{ "event_files", true }, .{ "form", .pairs }, .{ "form", .decision }, .{ "adapter", "x" }, .{ "practise", .q4_0 }, .{ "states_away", .yes }, .{ "offload", .count }, .{ "pictures", true } }) |x| {
         var c = a;
         @field(c, x[0]) = x[1];
         try t.expect(unfit(&c) != null);

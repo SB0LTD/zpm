@@ -558,6 +558,11 @@ fn messages(w: *json.Writer, list: Value, f: *Faults, whole: bool) void {
             w.key(k);
             w.raw(x.get(k).raw);
         };
+        // 0: the answer is read, but not learned.
+        if (role == .assistant and x.get("weight").kind() == .number) {
+            w.key("weight");
+            w.raw(x.get("weight").raw);
+        }
         w.endObject();
     }
     if (!whole) return;
@@ -607,6 +612,10 @@ test "training: forms are found and rows made" {
     m = detect(&.{ "Question", "Answer", "source" }, "{\"Question\":\"q\",\"Answer\":\"a\",\"source\":\"s\"}");
     try testing.expect(m.form == .instruction);
     try expectMade(&m, "{\"Question\":\"q\",\"Answer\":42}", "{\"instruction\":\"q\",\"input\":\"\",\"output\":\"42\"}", &.{});
+    // An answer that is read and not learned; the weight of others says nothing.
+    const some = "{\"messages\":[{\"role\":\"user\",\"content\":\"q\",\"weight\":1},{\"role\":\"assistant\",\"content\":\"a\",\"weight\":0},{\"role\":\"assistant\",\"content\":\"b\",\"weight\":null}]}";
+    const chats = detect(&.{"messages"}, some);
+    try expectMade(&chats, some, "{\"messages\":[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"a\",\"weight\":0},{\"role\":\"assistant\",\"content\":\"b\"}]}", &.{.repeated_role});
     const c = m.as(.chat);
     try expectMade(&c, "{\"Question\":\"q\",\"Answer\":\"a\"}", "{\"messages\":[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"a\"}]}", &.{});
 

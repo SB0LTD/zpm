@@ -736,6 +736,26 @@ pub const Cards = struct {
         try c.first();
         return total;
     }
+    /// The same of one parameter; after `square`, which brings them together.
+    pub fn squareOne(c: *Cards, param: usize) Error!f64 {
+        if (c.count == 1) return c.engines[0].squareOne(param);
+        const parted = c.cut and param == c.models[0].table.param;
+        var total: f64 = 0;
+        for (0..c.count) |k| {
+            if (c.engines[k].params[param].elsewhere) continue;
+            total += try (try c.here(k)).squareOne(param);
+            if (!parted) break;
+        }
+        try c.first();
+        return total;
+    }
+    /// No number of a parameter's gradient stays further from 0 than this, on
+    /// any card that has it.
+    pub fn clamp(c: *Cards, param: usize, most: f32) Error!void {
+        if (c.count == 1) return c.engines[0].clampGradient(param, most);
+        for (0..c.count) |k| if (!c.engines[k].params[param].elsewhere) try (try c.here(k)).clampGradient(param, most);
+        try c.first();
+    }
     pub fn update(c: *Cards, param: usize, how: *const optimizer.How) Error!void {
         if (c.count == 1) return c.engines[0].update(param, how);
         for (0..c.count) |k| if (c.engines[k].params[param].owned()) try (try c.here(k)).update(param, how);

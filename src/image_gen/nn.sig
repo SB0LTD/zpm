@@ -147,10 +147,50 @@ pub const Matrix = struct {
     }
     /// out = x . matrix, x in the products' kind.
     pub fn apply(self: *const Matrix, d: *Device, x: u64, rows: u64, out: u64, out_line: u64) Error!void {
+        if (self.direct(d)) {
+            const line = if (out_line == 0) self.outputs else out_line;
+            const parts: u64 = if (self.rest == null) 1 else 3;
+            const each = self.outputs / parts;
+            for (0..@intCast(parts)) |i| {
+                const t = self.part(i).?;
+                try d.multiply(.{
+                    .rows = rows,
+                    .inner = self.inputs,
+                    .columns = each,
+                    .x = x,
+                    .w = @intFromPtr(t.bytes.ptr),
+                    .out = out + i * each * 4,
+                    .out_line = line,
+                    .stored = t.kind,
+                    .scales = if (t.scales.len == 0) 0 else @intFromPtr(t.scales.ptr),
+                    .scale_line = t.line,
+                });
+            }
+            return;
+        }
         const mark = d.used;
         defer d.used = mark;
         const w = try self.unpack(d);
         try d.multiply(.{ .rows = rows, .inner = self.inputs, .columns = self.outputs, .x = x, .w = w, .out = out, .out_line = out_line });
+    }
+    /// Whether it is multiplied as the file has it.
+    pub fn direct(self: *const Matrix, d: *const Device) bool {
+        return d.card == null and d.stored and self.added.len == 0;
+    }
+    /// For several products: unfolded once, where it has to be.
+    pub fn ready(self: *const Matrix, d: *Device) Error!Ready {
+        return .{ .matrix = self, .at = if (self.direct(d)) 0 else try self.unpack(d) };
+    }
+};
+pub const Ready = struct {
+    matrix: *const Matrix,
+    /// 0: it is not unfolded.
+    at: u64,
+
+    /// out = x . matrix, x in the products' kind.
+    pub fn times(r: Ready, d: *Device, x: u64, rows: u64, out: u64) Error!void {
+        if (r.at == 0) return r.matrix.apply(d, x, rows, out, 0);
+        try d.multiply(.{ .rows = rows, .inner = r.matrix.inputs, .columns = r.matrix.outputs, .x = x, .w = r.at, .out = out });
     }
 };
 
@@ -304,16 +344,16 @@ pub const Attention = struct {
 };
 
 /// down(silu(gate(x)) * up(x)), x in the products' kind. Matrices are ready.
-pub fn feedForward(d: *Device, x: u64, rows: u64, width: u64, hidden: u64, gate: u64, up: u64, down: u64, out: u64) Error!void {
+pub fn feedForward(d: *Device, x: u64, rows: u64, hidden: u64, gate: Ready, up: Ready, down: Ready, out: u64) Error!void {
     const mark = d.used;
     defer d.used = mark;
     const a = try d.take(rows * hidden * 4);
     const b = try d.take(rows * hidden * 4);
     const both = try d.take(rows * hidden * device.width(d.operand));
-    try d.multiply(.{ .rows = rows, .inner = width, .columns = hidden, .x = x, .w = gate, .out = a });
-    try d.multiply(.{ .rows = rows, .inner = width, .columns = hidden, .x = x, .w = up, .out = b });
+    try gate.times(d, x, rows, a);
+    try up.times(d, x, rows, b);
     try d.run(.gated, rows * hidden, .{ .p = .{ a, b, both, 0, 0, 0 }, .n = .{ number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0, 0 } });
-    try d.multiply(.{ .rows = rows, .inner = hidden, .columns = width, .x = both, .w = down, .out = out });
+    try down.times(d, both, rows, out);
 }
 
 /// Room feedForward needs for a row, its input and output included.

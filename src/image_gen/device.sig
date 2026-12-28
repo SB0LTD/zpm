@@ -2,14 +2,18 @@
 //! its tensor cores, or the processor. Both have the same few calls: memory from
 //! one block, kernels.sig's kernels, a matrix product, attention, copies.
 //!
-//! The processor is there for tests and for comparing with reference numbers;
-//! it is far too slow to make pictures for people.
+//! The processor does it in two ways: over the caller's memory and in f32, for
+//! tests and for comparing with reference numbers; and for people who have no
+//! such card (`reserving`), with matrices multiplied as the file stores them.
+//! That takes minutes for a picture.
 //!
-//! No heap: the block is taken once, from the driver or the system.
+//! No heap: the block is taken once, from the driver or the system; of the
+//! processor's own block only what is in use is backed by memory.
 const std = @import("std");
 const kernels = @import("kernels.sig");
 const tiles = @import("tiles.sig");
 const cpu = @import("tts_kokoro").kernels;
+const whole = @import("whole.sig");
 const Pool = @import("task_pool").Pool;
 
 pub const Type = kernels.Type;
@@ -72,10 +76,37 @@ pub const Device = struct {
     /// If set, waits after each kernel and adds up its time here. Slower.
     spent: ?*Spent = null,
     stop: Stop = .{},
+    /// On the processor: matrices are not unfolded, but multiplied as they lie
+    /// in the file; see whole.sig.
+    stored: bool = false,
+    /// The block is only spoken for, and gets memory as it is taken.
+    grows: bool = false,
+    /// Bytes from the start that have memory.
+    backed: u64 = 0,
 
     /// The processor, over the caller's memory.
     pub fn onProcessor(pool: *Pool, memory: []align(4096) u8) Device {
         return .{ .pool = pool, .isa = cpu.Isa.detect(), .operand = .f32, .base = @intFromPtr(memory.ptr), .size = memory.len };
+    }
+    /// The processor, with memory as it is needed, up to three quarters of
+    /// the computer's: more would only be paged to the disk and back.
+    pub fn reserving(pool: *Pool) Error!Device {
+        const bytes = std.mem.alignBackward(u64, Main.total() / 4 * 3, 4096);
+        const p = Main.VirtualAlloc(null, @intCast(bytes), Main.reserve, Main.writable) orelse return error.OutOfMemory;
+        return .{ .pool = pool, .isa = cpu.Isa.detect(), .operand = .f32, .base = @intFromPtr(p), .size = bytes, .stored = true, .grows = true };
+    }
+    /// Sees to it that a part of the block has memory.
+    pub fn back(self: *Device, from: u64, bytes: u64) Error!void {
+        if (!self.grows or bytes == 0) return;
+        _ = Main.VirtualAlloc(@ptrFromInt(self.base + from), @intCast(bytes), Main.commit, Main.writable) orelse return error.OutOfMemory;
+    }
+    /// Gives the memory back that is not in use now.
+    pub fn rest(self: *Device) void {
+        if (!self.grows) return;
+        const from = std.mem.alignForward(u64, self.used, 4096);
+        if (from >= self.backed) return;
+        _ = Main.VirtualFree(@ptrFromInt(self.base + from), @intCast(self.backed - from), Main.decommit);
+        self.backed = from;
     }
     /// The card, over `bytes` of its memory.
     pub fn onCard(pool: *Pool, card: *Card, bytes: u64) Error!Device {
@@ -84,6 +115,9 @@ pub const Device = struct {
     }
     pub fn close(self: *Device) void {
         if (self.card) |c| if (self.base != 0) c.give(self.base);
+        if (self.grows and self.base != 0) _ = Main.VirtualFree(@ptrFromInt(self.base), 0, Main.release);
+        self.grows = false;
+        self.backed = 0;
         self.base = 0;
         self.size = 0;
         self.used = 0;
@@ -91,10 +125,16 @@ pub const Device = struct {
 
     /// Memory until `used` is set back.
     pub fn take(self: *Device, bytes: u64) Error!u64 {
-        const whole = std.mem.alignForward(u64, bytes, 256);
-        if (whole > self.size - self.used) return error.OutOfMemory;
+        const all = std.mem.alignForward(u64, bytes, 256);
+        if (all > self.size - self.used) return error.OutOfMemory;
+        if (self.grows and self.used + all > self.backed) {
+            // Some more, so that small things do not ask the system each time.
+            const until = @min(std.mem.alignForward(u64, self.used + all, 16 << 20), self.size);
+            try self.back(self.backed, until - self.backed);
+            self.backed = until;
+        }
         defer {
-            self.used += whole;
+            self.used += all;
             self.peak = @max(self.peak, self.used);
         }
         return self.base + self.used;
@@ -165,6 +205,18 @@ pub const Device = struct {
         w_line: u64 = 0,
         out_line: u64 = 0,
         kind: ?Type = null,
+        /// w is as a file stores it, of this kind and without gaps, on the
+        /// processor.
+        stored: ?Type = null,
+        /// f32 for so many numbers of w each; 0: none.
+        scales: u64 = 0,
+        scale_line: u64 = 0,
+
+        fn weight(p: *const Product, kind_: Type, i: usize) f32 {
+            const t = p.stored orelse return read(kind_, p.w, i);
+            const x = kernels.value(@intFromEnum(t), p.w, @intCast(i));
+            return if (p.scales == 0) x else x * floats(p.scales)[i / @as(usize, @intCast(p.scale_line))];
+        }
     };
 
     /// out[row][column] = sum over k of x[row][k] * w[column][k], f32.
@@ -173,6 +225,14 @@ pub const Device = struct {
         const x_line = if (p.x_line == 0) p.inner else p.x_line;
         const w_line = if (p.w_line == 0) p.inner else p.w_line;
         const out_line = if (p.out_line == 0) p.columns else p.out_line;
+        std.debug.assert(p.stored == null or (self.card == null and w_line == p.inner));
+        if (p.stored) |t| if (kind == .f32 and x_line == p.inner) if (whole.wayOf(t, p.inner)) |way| {
+            const mark = self.used;
+            defer self.used = mark;
+            const scratch = try self.take(whole.room(way, p.rows, p.inner));
+            const job: whole.Product = .{ .way = way, .rows = @intCast(p.rows), .inputs = @intCast(p.inner), .outputs = @intCast(p.columns), .x = floats(p.x), .w = @ptrFromInt(p.w), .out = floats(p.out), .line = @intCast(out_line), .scratch = scratch };
+            return job.run(self.pool);
+        };
         if (self.card) |c| {
             if (c.blas) |*b| if (kind != .f32) {
                 const from = now();
@@ -223,7 +283,7 @@ pub const Device = struct {
                     const depth = @min(512, j.p.inner - k);
                     if (wide < 16) @memset(&w, 0);
                     for (0..wide) |o| for (0..depth) |d| {
-                        w[d * 16 + o] = read(j.kind, j.p.w, (column + o) * j.w_line + k + d);
+                        w[d * 16 + o] = j.p.weight(j.kind, (column + o) * j.w_line + k + d);
                     };
                     var r: usize = 0;
                     while (r < rows) : (r += 24) {
@@ -365,6 +425,80 @@ pub const Pages = struct {
         if (bytes.len != 0) _ = VirtualUnlock(bytes.ptr, bytes.len);
     }
 };
+
+/// The computer's main memory.
+const Main = struct {
+    const commit = 0x1000;
+    const reserve = 0x2000;
+    const decommit = 0x4000;
+    const release = 0x8000;
+    const writable = 4;
+    extern "kernel32" fn VirtualAlloc(?*anyopaque, usize, u32, u32) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn VirtualFree(*anyopaque, usize, u32) callconv(.winapi) i32;
+    /// sysinfoapi.h, MEMORYSTATUSEX.
+    const Status = extern struct { length: u32 = @sizeOf(Status), load: u32 = 0, total: u64 = 0, free: u64 = 0, rest: [5]u64 = @splat(0) };
+    extern "kernel32" fn GlobalMemoryStatusEx(*Status) callconv(.winapi) i32;
+    fn total() u64 {
+        var s: Status = .{};
+        return if (GlobalMemoryStatusEx(&s) != 0) s.total else 8 << 30;
+    }
+};
+
+test "a block that grows gives its memory back" {
+    var pool: Pool = .{};
+    var d: Device = try .reserving(&pool);
+    defer d.close();
+    const a = try d.take(100);
+    floats(a)[0] = 3;
+    const b = try d.take(40 << 20);
+    floats(b)[(40 << 20) / 4 - 1] = 4;
+    d.used = 256;
+    d.rest();
+    try std.testing.expect(d.backed == 4096 and floats(a)[0] == 3);
+    // New memory is empty.
+    const c = try d.take(40 << 20);
+    try std.testing.expect(c == b and floats(c)[(40 << 20) / 4 - 1] == 0);
+    try std.testing.expectError(error.OutOfMemory, d.take(d.size));
+}
+
+test "a stored matrix of any kind is multiplied without being unfolded" {
+    const rows = 5;
+    const inputs = 48;
+    const outputs = 20;
+    const S = struct {
+        var pool: Pool = .{};
+        var x: [rows * inputs]f32 = undefined;
+        var w: [outputs * inputs]f32 = undefined;
+        var half: [outputs * inputs]f16 = undefined;
+        var small: [outputs * inputs]i8 = undefined;
+        var scales: [outputs]f32 = undefined;
+        var want: [rows * outputs]f32 = undefined;
+        var got: [rows * outputs]f32 = undefined;
+    };
+    var random: std.Random.DefaultPrng = .init(8);
+    for (&S.x) |*v| v.* = random.random().floatNorm(f32);
+    for (&S.scales, 0..) |*s, i| s.* = 0.5 + @as(f32, @floatFromInt(i));
+    for (&S.half, &S.small) |*h, *s| {
+        h.* = @floatCast(random.random().floatNorm(f32));
+        s.* = random.random().int(i8);
+    }
+    var d: Device = .{ .pool = &S.pool, .operand = .f32 };
+    for ([_]Type{ .f16, .i8 }) |t| {
+        for (&S.w, 0..) |*v, i| v.* = if (t == .f16) S.half[i] else @as(f32, @floatFromInt(S.small[i])) * S.scales[i / inputs];
+        const p: Device.Product = .{ .rows = rows, .inner = inputs, .columns = outputs, .x = @intFromPtr(&S.x), .w = @intFromPtr(&S.w), .out = @intFromPtr(&S.want) };
+        try d.multiply(p);
+        var q = p;
+        q.stored = t;
+        q.w = if (t == .f16) @intFromPtr(&S.half) else @intFromPtr(&S.small);
+        if (t == .i8) {
+            q.scales = @intFromPtr(&S.scales);
+            q.scale_line = inputs;
+        }
+        q.out = @intFromPtr(&S.got);
+        try d.multiply(q);
+        try std.testing.expectEqualSlices(f32, &S.want, &S.got);
+    }
+}
 
 fn floats(address: u64) [*]f32 {
     return @ptrFromInt(address);

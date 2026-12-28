@@ -249,10 +249,10 @@ pub const Encoder = struct {
         const in = try d.take(n * width * wide);
         const y = try d.take(n * width * 4);
         try nn.normed(d, x, n, width, epsilon, forward_norm, 0, in);
-        const gate = try l.gate.unpack(d);
-        const up = try l.up.unpack(d);
-        const down = try l.down.unpack(d);
-        try nn.feedForward(d, in, n, width, hidden, gate, up, down, y);
+        const gate = try l.gate.ready(d);
+        const up = try l.up.ready(d);
+        const down = try l.down.ready(d);
+        try nn.feedForward(d, in, n, hidden, gate, up, down, y);
         try d.run(.add, n * width, .{ .p = .{ x, y, 0, 0, 0, 0 } });
     }
     fn sort(d: *Device, y: u64, n: u64, comptime count: u32, rms: u64, gain: u64, turns: u64, out: u64) Error!void {

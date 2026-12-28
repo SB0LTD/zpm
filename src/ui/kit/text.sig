@@ -61,6 +61,8 @@ pub const Style = struct {
     italic: bool = false,
     /// Titles: the heading family, when one was chosen with `setFamily`.
     heading: bool = false,
+    /// Text of a chat or a document: the reading family, when one was chosen.
+    reading: bool = false,
     /// Extra pixels after every character.
     tracking: f32 = 0,
 };
@@ -134,9 +136,9 @@ const bundled = [_][]const u8{
     @embedFile("assets/fonts/SourceCodePro-BoldIt.ttf"),
 };
 /// Then the user's own families: interface and headings in four weights,
-/// code in two. After them the system's fallback fonts.
+/// code in two (and two free places), reading in four. After them the system's fallback fonts.
 const CHOSEN: usize = bundled.len;
-const SYSTEM: usize = CHOSEN + 10;
+const SYSTEM: usize = CHOSEN + 16;
 const NO_FACE: u8 = 0xFF;
 
 /// The bundled colour emoji (Noto, Apache-2.0), for systems without an
@@ -220,7 +222,7 @@ const pictures = [_]struct { cp: u32, png: []const u8 }{
 };
 const PICTURE = emoji_png.SIDE;
 
-pub const Family = enum(u2) { interface, heading, code };
+pub const Family = enum(u2) { interface, heading, code, reading };
 /// A font file in memory; the bytes must stay in place while it is used.
 /// Where a glyph goes, in logical pixels, for writers of files: they place
 /// letters themselves instead of drawing pixels.
@@ -314,7 +316,10 @@ const MAX_CELL = raster.MAX_W;
 pub const System = struct {
     faces: [SYSTEM]Face,
     /// Which families `setFamily` has replaced.
-    chosen: [3]bool,
+    chosen: [4]bool,
+    /// Signs of code that stand together may be drawn as one, where the code
+    /// font has such forms. They keep their widths.
+    ligatures: bool,
     /// Off: hard edges.
     smooth: bool,
     /// Counts changes of family: widths measured before are out of date.
@@ -378,6 +383,7 @@ pub const System = struct {
         t.sink = null;
         t.marks = null;
         t.chosen = @splat(false);
+        t.ligatures = true;
         t.smooth = true;
         t.fonts = 0;
         t.atlas.mask_pages = @splat(.{});
@@ -446,6 +452,13 @@ pub const System = struct {
         t.forget();
     }
 
+    /// Joined signs of code (the default), or each by itself.
+    pub fn setLigatures(t: *System, on: bool) void {
+        if (t.ligatures == on) return;
+        t.ligatures = on;
+        t.forget();
+    }
+
     /// What was measured and drawn with other faces is of no use any more.
     fn forget(t: *System) void {
         t.fonts +%= 1;
@@ -471,7 +484,7 @@ pub const System = struct {
 
     fn primary(t: *const System, style: Style) u8 {
         if (style.mono) return if (t.chosen[2]) @intCast(CHOSEN + 8 + @as(usize, @intFromBool(style.weight == .bold))) else 7 + @as(u8, @intFromBool(style.weight == .bold)) + 2 * @as(u8, @intFromBool(style.italic));
-        const family: usize = if (style.heading and t.chosen[1]) 4 else if (t.chosen[0]) 0 else return @intFromEnum(style.weight);
+        const family: usize = if (style.heading and t.chosen[1]) 4 else if (style.reading and t.chosen[3]) 12 else if (t.chosen[0]) 0 else return @intFromEnum(style.weight);
         return @intCast(CHOSEN + family + @intFromEnum(style.weight));
     }
 
@@ -516,7 +529,7 @@ pub const System = struct {
 
     /// The face and glyph for `cp`; glyph 0 when no font has it.
     fn pick(t: *System, style: Style, cp: u32) Pick {
-        const key = (@as(u32, @intFromBool(style.heading)) << 26) | (cp << 5) | (@as(u32, @intFromEnum(style.weight)) << 3) | (@as(u32, @intFromBool(style.mono)) << 2) | (@as(u32, @intFromBool(style.italic)) << 1) | 1;
+        const key = (@as(u32, @intFromBool(style.reading)) << 27) | (@as(u32, @intFromBool(style.heading)) << 26) | (cp << 5) | (@as(u32, @intFromEnum(style.weight)) << 3) | (@as(u32, @intFromBool(style.mono)) << 2) | (@as(u32, @intFromBool(style.italic)) << 1) | 1;
         const e = &t.lookups[(key *% 0x9E37_79B1) >> 19];
         if (e.key == key) return .{ .face = e.face, .glyph = e.glyph };
         var found = Pick{ .face = t.primary(style), .glyph = 0 };
@@ -616,6 +629,7 @@ pub const System = struct {
             }
             at = t.shapeCharacter(s, at, one);
         }
+        if (t.ligatures) t.joinSigns();
         // Kerning, in reading order.
         for (1..@max(1, t.n_clusters)) |k| {
             const a = &t.clusters[k - 1];
@@ -625,6 +639,46 @@ pub const System = struct {
             if (units != 0) b.kern = @as(f32, @floatFromInt(units)) * style.size / t.faceOf(a.face).em();
         }
         return at;
+    }
+
+    /// Signs of code next to each other, as the code font joins them. Only
+    /// forms that keep one glyph for every character, as such fonts have
+    /// them, and only of the same width: the columns stay.
+    fn joinSigns(t: *System) void {
+        var k: usize = 0;
+        while (k < t.n_clusters) {
+            const face = t.signAt(k) orelse {
+                k += 1;
+                continue;
+            };
+            var n: usize = 1;
+            while (k + n < t.n_clusters and n < 32) : (n += 1) if (t.signAt(k + n) != face) break;
+            if (n > 1) t.joinRun(k, n, face);
+            k += n;
+        }
+    }
+    /// The code face that draws character `k`, when that is a sign.
+    fn signAt(t: *System, k: usize) ?u8 {
+        const c = &t.clusters[k];
+        if (c.face == NO_FACE or c.n != 1 or c.rtl or c.class != .text or c.first_cp != c.last_cp) return null;
+        const own = c.face >= CHOSEN + 8 and c.face < CHOSEN + 10;
+        if (!own and !(c.face >= 7 and c.face <= 10)) return null;
+        if (c.first_cp > 0x7E or std.mem.findScalar(u8, "!#$%&*+-./:;<=>?@\\^_|~()[]{}", @intCast(c.first_cp)) == null) return null;
+        return if (t.faceOf(c.face).joinsSigns()) c.face else null;
+    }
+    fn joinRun(t: *System, from: usize, n: usize, face: u8) void {
+        const f = t.faceOf(face);
+        t.run.n = 0;
+        for (t.clusters[from..][0..n], 0..) |*c, k| _ = t.run.add(.{ .glyph = c.glyph, .cluster = @intCast(k) });
+        f.signs(&t.run);
+        if (t.run.n != n) return;
+        for (t.run.items[0..n], t.clusters[from..][0..n], 0..) |x, *c, k| {
+            if (x.cluster != k or f.font.advance(x.glyph) != f.font.advance(c.glyph)) return;
+        }
+        for (t.run.items[0..n], t.clusters[from..][0..n]) |x, *c| {
+            c.glyph = x.glyph;
+            t.items[c.first].code = x.glyph;
+        }
     }
 
     fn markAt(t: *const System, str: []const u8, at: usize) ?Mark {

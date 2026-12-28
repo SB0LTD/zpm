@@ -98,9 +98,9 @@ pub const Block = struct {
             try b.out.apply(d, q, n, y, 0);
             try nn.addNormed(d, x, y, n, width, epsilon, b.norm2, gate1);
         }
-        const w1 = try b.w1.unpack(d);
-        const w3 = try b.w3.unpack(d);
-        const w2 = try b.w2.unpack(d);
+        const w1 = try b.w1.ready(d);
+        const w3 = try b.w3.ready(d);
+        const w2 = try b.w2.ready(d);
         const some: u64 = @min(n, forward_rows);
         const in = try d.take(some * width * kind);
         const y = try d.take(some * width * 4);
@@ -109,7 +109,7 @@ pub const Block = struct {
             const rows: u64 = @min(some, n - row);
             const here = x + row * width * 4;
             try nn.normed(d, here, rows, width, epsilon, b.forward1, scale2, in);
-            try nn.feedForward(d, in, rows, width, hidden, w1, w3, w2, y);
+            try nn.feedForward(d, in, rows, hidden, w1, w3, w2, y);
             try nn.addNormed(d, here, y, rows, width, epsilon, b.forward2, gate2);
         }
     }
@@ -386,8 +386,14 @@ pub const Transformer = struct {
             .i8, .f8 => sent = @max(sent, m.mostSent()),
             else => {},
         };
-        const attention = n * width * (3 * kind + 12 + kind) + 3 * width * width * kind + n * heads * 4;
-        const forward = 3 * hidden * width * kind + @min(n, forward_rows) * nn.forwardBytes(d, width, hidden) + n * 4;
+        // Matrices as f32 or in the products' kind; the processor takes them
+        // as they are, and rounds what goes in.
+        const folded = d.card == null and d.stored and self.changes.part_count == 0;
+        const square: u64 = if (folded) n * width * 2 else 3 * width * width * kind;
+        const long: u64 = if (folded) @min(n, forward_rows) * hidden * 2 else 3 * hidden * width * kind;
+        const scores: u64 = if (d.card == null) n * width * 4 + (512 << 20) else 0;
+        const attention = @max(n * width * (3 * kind + 12 + kind) + square + n * heads * 4, n * width * 3 * kind + scores);
+        const forward = long + @min(n, forward_rows) * nn.forwardBytes(d, width, hidden) + n * 4;
         return n * width * 4 + @sizeOf(Turned) + width * 4 + @max(attention, forward) + (4 << 20) +
             @as(u64, if (self.changes.part_count != 0) nn.added_room else 0) + @as(u64, if (self.kept < count) sent else 0);
     }

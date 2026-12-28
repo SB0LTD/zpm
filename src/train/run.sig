@@ -35,7 +35,7 @@ const words = @import("words.sig");
 
 /// What `--hello` says this engine follows.
 pub const abilities =
-    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"next":true,"together":4,"forms":["chat","instruction","text","preference","labelled","pairs","decision"],"parameters":{"method":["qlora","lora","full","pretrain","preference","grpo"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged","muon","muon_8bit"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"practise_format":["off","int4","int8"],"practise_distill":true,"drafter":true,"drafter_kind":["auto"],"drafter_data":["dataset","generated"],"drafter_rows":true,"drafter_epochs":true,"drafter_rate":true,"drafter_tokens":true,"embedding_noise":true,"picture_size":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"generations":true,"answer_tokens":true,"match_case":true,"full_match":true,"answer_tag":true,"temperature":true,"kl":true,"grpo_loss":["default","dapo","grpo","bnpo","dr_grpo"],"fast_sampling":true,"sampling_memory":true,"answer_from":["automatic","whole","xml","boxed","hashes","last_line","last_number"],"rewards":["number","exact","tags","pattern","length","judge"],"system_prompt":true,"similarity_scale":true,"query_prompt":true,"document_prompt":true,"question_type":["choice","score","noul"],"question":true,"options":true,"shuffle_options":true,"devices":["auto","one","layers","copies","sharded","pipeline","custom"],"layout":true,"cards":true,"shard_table":true,"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"lora_groups":["vision","language","attention","mlp"],"log_every":true},"sees":["qwen3_5"]}
+    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"next":true,"together":4,"forms":["chat","instruction","text","preference","labelled","pairs","decision"],"parameters":{"method":["qlora","lora","full","pretrain","preference","grpo"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged","muon","muon_8bit"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"max_gradient_value":true,"max_gradient_leaf":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"practise_format":["off","int4","int8"],"practise_distill":true,"drafter":true,"drafter_kind":["auto"],"drafter_data":["dataset","generated"],"drafter_rows":true,"drafter_epochs":true,"drafter_rate":true,"drafter_tokens":true,"embedding_noise":true,"picture_size":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"generations":true,"answer_tokens":true,"match_case":true,"full_match":true,"answer_tag":true,"temperature":true,"kl":true,"kl_cap":true,"kl_cap_style":["bend","cut"],"prompt_tokens":true,"grpo_loss":["default","dapo","grpo","bnpo","dr_grpo"],"fast_sampling":true,"sampling_memory":true,"answer_from":["automatic","whole","xml","boxed","hashes","last_line","last_number"],"rewards":["number","exact","tags","pattern","length","judge"],"system_prompt":true,"similarity_scale":true,"query_prompt":true,"document_prompt":true,"question_type":["choice","score","noul"],"question":true,"options":true,"shuffle_options":true,"devices":["auto","one","layers","copies","sharded","pipeline","custom"],"layout":true,"cards":true,"shard_table":true,"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"lora_groups":["vision","language","attention","mlp"],"log_every":true},"sees":["qwen3_5"]}
 ;
 
 /// And the kinds of models it teaches, inside the brackets of JSON.
@@ -143,6 +143,10 @@ pub const Settings = struct {
     beta1: f64 = 0.9,
     beta2: f64 = 0.999,
     max_gradient: f64 = 1,
+    /// The furthest from 0 for each number, and the length of each matrix;
+    /// 0: any.
+    max_gradient_value: f64 = 0,
+    max_gradient_leaf: f64 = 0,
     seed: u64 = 3407,
     recompute: model.Recompute = .on,
     packing: bool = true,
@@ -245,6 +249,9 @@ pub const Run = struct {
     row_files: [2]files.Map = @splat(.{}),
     sights: sights.Sights = .{},
     states: []optimizer.State = &.{},
+    /// What each matrix's gradient is multiplied with, when it has a limit of
+    /// its own.
+    leaves: []f64 = &.{},
     muon: optimizer.Muon = .{},
     best: [][]F = &.{},
     /// What the model says without rounding, for the line that is learned.
@@ -491,6 +498,9 @@ pub const Run = struct {
         s.beta1 = number(t, "beta1", 0.9);
         s.beta2 = number(t, "beta2", if (s.kind == .lion) 0.99 else 0.999);
         s.max_gradient = number(t, "max_gradient", 1);
+        s.max_gradient_value = number(t, "max_gradient_value", 0);
+        s.max_gradient_leaf = number(t, "max_gradient_leaf", 0);
+        if (!(s.max_gradient_value >= 0 and s.max_gradient_leaf >= 0)) return r.refuse("The limits of the gradient cannot be below 0");
         s.seed = whole(t, "seed", 3407);
         s.recompute = std.meta.stringToEnum(model.Recompute, t.get("recompute").word()) orelse .on;
         try r.sharing(t);
@@ -674,6 +684,10 @@ pub const Run = struct {
         const kl = number(t, "kl", 0);
         if (kl < 0) return r.refuse("The pull to the start cannot be below 0");
         if (kl > 0) g.kl = kl;
+        g.kl_cap = number(t, "kl_cap", 0);
+        if (!(g.kl_cap >= 0)) return r.refuse("The largest pull of a word cannot be below 0");
+        if (t.get("kl_cap_style").there()) g.kl_cap_style = std.meta.stringToEnum(reinforce.CapStyle, t.get("kl_cap_style").word()) orelse return r.refuse("This way to limit the pull to the start is not known");
+        g.prompt = @intCast(whole(t, "prompt_tokens", 0));
         if (t.get("grpo_loss").there()) g.loss = std.meta.stringToEnum(reinforce.Loss, t.get("grpo_loss").word()) orelse return r.refuse("This loss for learning from rewards is not known");
         if (t.get("fast_sampling").yes(false)) g.share = std.math.clamp(number(t, "sampling_memory", 0.5), 0.1, 0.95);
         const from = given.get("answer_from");
@@ -741,6 +755,9 @@ pub const Run = struct {
             return e;
         };
         var how: rows.How = .{ .form = r.s.form, .ask = r.s.grpo != null, .context = r.s.context - if (r.s.grpo) |g| g.longest else 0, .answers_only = r.s.answers_only, .system = r.s.system, .heads = r.s.heads, .alone = if (r.s.prefer) |p| p.method == .kto else false };
+        if (r.s.grpo) |g| if (g.prompt > 0) {
+            how.context = @min(how.context, g.prompt);
+        };
         if (r.s.pictures) how.sights = try r.looking();
         if (r.s.form == .decision) {
             r.frame = decision.Frame.init(&r.memory, &r.words, &r.template) catch |e| {
@@ -770,7 +787,7 @@ pub const Run = struct {
             if (e == error.NoRows and r.learn.filled > 0) return r.refuse("The pictures leave no room for the answers. Choose a longer context, or smaller pictures");
             if (e == error.NoRows and r.learn.blind > 0) return r.refuse("The rows have pictures, and this run is set up for words alone. Choose a model that sees");
             if (e == error.NoRows and r.s.form == .decision) return r.refuse(if (r.learn.long > 0) "The questions are longer than the context. Choose a longer one" else "None of the rows can be used. Each needs a text, a question (or one for all rows in the settings), at least two options, and an answer that is one of them");
-            if (e == error.NoRows and r.learn.long > 0) return r.refuse("The prompts leave no room for an answer. Choose a longer context, or shorter answers");
+            if (e == error.NoRows and r.learn.long > 0) return r.refuse(if (r.s.grpo != null and r.s.grpo.?.prompt > 0) "All prompts are longer than they may be. Choose a longer limit for prompts, a longer context, or shorter answers" else "The prompts leave no room for an answer. Choose a longer context, or shorter answers");
             r.why = r.learn.why;
             return e;
         };
@@ -796,7 +813,7 @@ pub const Run = struct {
             for (all) |*c| widest = @max(widest, c.options);
             r.log("info", "{d} questions with up to {d} options, {s}", .{ all.len, widest, if (r.learn.one_question) "the same in all rows" else "not the same in all rows" });
             if (r.held.list.len == 0) r.log("info", "No rows are held out: nobody knows how often the answers are right, and the probabilities stay as they come", .{});
-        } else if (r.learn.long > 0) r.log("warning", "{d} prompts are left out: they leave no room for an answer of {d} tokens", .{ r.learn.long, r.s.grpo.?.longest });
+        } else if (r.learn.long > 0) r.log("warning", "{d} prompts are left out: they are longer than {d} tokens", .{ r.learn.long, how.context });
         if (r.s.form == .pairs) {
             var wrong: usize = 0;
             for (r.learn.list, r.learn.cuts[0..r.learn.list.len]) |row, at| wrong += @intFromBool(at[1] < row.len);
@@ -1219,6 +1236,7 @@ pub const Run = struct {
             r.muon = try .init(&r.memory, largest, side);
         }
         r.header = try r.memory.take(u8, 4096 + params.len * 300);
+        r.leaves = try r.memory.take(f64, params.len);
         return numbers;
     }
     /// A line holds so many tokens when rows are joined; 0: they are not.
@@ -1256,7 +1274,9 @@ pub const Run = struct {
         const length = @sqrt(square) * one;
         switch (watch.look(loss, length)) {
             .fine => {
-                const cut = if (s.max_gradient > 0 and length > s.max_gradient) s.max_gradient / length else 1;
+                const clips = s.max_gradient_value > 0 or s.max_gradient_leaf > 0;
+                const left = if (clips) (r.shorten(one) catch |e| return r.blame(e)) else length;
+                const cut = if (s.max_gradient > 0 and left > s.max_gradient) s.max_gradient / left else 1;
                 for (params, r.states, 0..) |*p, *state, i| {
                     if (r.still) |one_still| if (one_still == i) continue;
                     const rate = switch (p.group) {
@@ -1264,7 +1284,7 @@ pub const Run = struct {
                         .second_factor => if (s.plus > 0) s.rate * s.plus else s.rate,
                         .table => if (s.table_rate > 0) s.table_rate else if (s.want.adapter == null) s.rate else s.rate / 10,
                     };
-                    const how: optimizer.How = .{ .step = step, .rate = rate * optimizer.rate(s.schedule, step, x.total, s.warmup), .decay = if (p.decay) s.decay else 0, .beta1 = s.beta1, .beta2 = s.beta2, .scale = one * cut, .seed = s.seed };
+                    const how: optimizer.How = .{ .step = step, .rate = rate * optimizer.rate(s.schedule, step, x.total, s.warmup), .decay = if (p.decay) s.decay else 0, .beta1 = s.beta1, .beta2 = s.beta2, .scale = one * cut * if (clips) r.leaves[i] else 1, .seed = s.seed };
                     if (r.on_card) r.cards.update(i, &how) catch |e| return r.blame(e) else if (state.kind.turns()) state.updateMatrix(&r.muon, r.pool, p.w, p.g, p.rows, p.cols, &how, i) else state.update(r.pool, p.w, p.g, &how, i);
                 }
                 if (r.on_card) r.cards.renew() catch |e| return r.blame(e) else r.loaded.model.renew();
@@ -1287,6 +1307,24 @@ pub const Run = struct {
             try r.events.add("gradient", step, length);
         }
         return speaks;
+    }
+    /// Every number, then every matrix is kept within its limit; `one` is what
+    /// the gradients are multiplied with. The length of all that is left.
+    fn shorten(r: *Run, one: f64) card_model.Error!f64 {
+        const s = &r.s;
+        var rest: f64 = 0;
+        for (r.loaded.model.params, r.leaves, 0..) |*p, *leaf, i| {
+            if (s.max_gradient_value > 0) {
+                const top: f32 = @floatCast(@min(std.math.floatMax(f32), s.max_gradient_value / one));
+                if (r.on_card) try r.cards.clamp(i, top) else for (p.g) |*x| {
+                    x.* = @max(-top, @min(top, x.*));
+                }
+            }
+            const length = @sqrt(if (r.on_card) try r.cards.squareOne(i) else optimizer.square(r.pool, p.g)) * one;
+            leaf.* = if (s.max_gradient_leaf > 0 and length > s.max_gradient_leaf) s.max_gradient_leaf / length else 1;
+            rest += length * leaf.* * length * leaf.*;
+        }
+        return @sqrt(rest);
     }
     /// The run goes to the card when there is one that holds it. Otherwise
     /// the text says why not.

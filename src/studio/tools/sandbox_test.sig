@@ -145,3 +145,38 @@ test "sandbox: every limit holds on this machine, then code runs" {
         try has(r, "{\"x\": 1024}");
     } else try testing.expectError(if (found == .not_installed) error.NotInstalled else error.NotReadable, box.run(&space, .{ .language = .python, .code = "print(1)" }));
 }
+
+test "sandbox: the level Low writes only in its own folder" {
+    var path: [sys.path_max]u8 = undefined;
+    const exe = sys.env("STUDIO_PROBE", &path) orelse return error.SkipZigTest;
+    var tmp: support.Temp = .{};
+    try tmp.init();
+    defer tmp.deinit();
+    const S = struct {
+        var low: sandbox.Sandbox = .{};
+        var place: sandbox.Workspace = .{ .low = true };
+        var closed: sandbox.Workspace = .{};
+    };
+    const status = S.low.proveLow(tmp.path(), exe, probe.flag);
+    for (status.held, status.detail, 0..) |held, detail, i| std.debug.print("  low {s}: {} ({d})\n", .{ @tagName(@as(sandbox.Proof, @fromBackingInt(@intCast(i)))), held, detail });
+    if (status.trouble) |err| std.debug.print("  trouble: {s}\n", .{@errorName(err)});
+    try testing.expect(status.usable() and !status.proven());
+
+    // A folder that a container used before, with a file of its own in it.
+    try S.closed.open(tmp.path(), "chat-2");
+    try S.closed.stage("data.txt", "granted");
+    var work: [sys.path_max]u8 = undefined;
+    var old: [sys.path_max]u8 = undefined;
+    try sys.writeFileAtomic(try sys.join(&old, try S.closed.workPath(&work), "old.txt"), "old");
+    // The levels do not mix.
+    try testing.expectError(error.NotProven, S.low.run(&S.closed, .{ .language = .command, .code = "echo x" }));
+    S.closed.close();
+    try S.place.open(tmp.path(), "chat-2");
+    defer S.place.close();
+    try tmp.write("private.txt", "secret");
+    var r = try S.low.run(&S.place, .{ .language = .command, .code = "echo new>old.txt & type old.txt & type ..\\in\\data.txt & dir /b & echo gone>..\\..\\private.txt & type ..\\..\\private.txt" });
+    for ([_][]const u8{ "new", "granted", "old.txt", "secret" }) |want| try has(r, want);
+    try testing.expect(std.mem.find(u8, r.output, "gone") == null);
+    r = try S.low.run(&S.place, .{ .language = .powershell, .code = "'ok' | Set-Content one.txt; Get-Content one.txt" });
+    try has(r, "ok");
+}
