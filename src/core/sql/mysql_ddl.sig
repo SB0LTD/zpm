@@ -290,7 +290,7 @@ fn drop(self: *Translator) Error!void {
         while (!self.atEnd()) self.at += 1;
         return dropIndex(self, &table, slot, name.slice());
     }
-    _ = self.takeWord("TEMPORARY");
+    if (self.takeWord("TEMPORARY")) self.kind = .statement;
     const view = self.takeWord("VIEW");
     if (!view and !self.takeWord("TABLE") and !self.takeWord("TABLES")) {
         if (self.isWord("USER") or self.isWord("TRIGGER") or self.isWord("PROCEDURE") or self.isWord("FUNCTION") or self.isWord("EVENT")) return self.unsupported("DROP of users and routines");
@@ -439,7 +439,7 @@ fn rename(self: *Translator, from: *const TableName, slot: u32) Error!void {
             if (from.name.len + column.name.len + 5 > 63 or to.name.len + column.name.len + 5 > 63) continue;
             var buffer: [64]u8 = undefined;
             const sequence = std.fmt.bufPrint(&buffer, "{s}_{s}_seq", .{ from.name.slice(), column.name }) catch unreachable;
-            if (self.catalog.find(self.catalog.ptr, new_schema, sequence) == null) continue;
+            if (!self.catalog.sequence_exists(self.catalog.ptr, new_schema, sequence)) continue;
             try self.put("ALTER SEQUENCE ");
             try self.putQualified(schema, sequence);
             try self.put(" RENAME TO ");
@@ -882,7 +882,7 @@ fn lookup(self: *Translator, name: []const u8, out: *model.Column) Error!void {
 }
 
 /// Schema, collation and domain objects a definition needs, once each.
-fn prepare(self: *Translator, definition: *Definition, default_collation: []const u8) Error!void {
+fn prepare(self: *Translator, definition: *Definition, table_collation: []const u8) Error!void {
     if (definition.unsigned_big and !definition.keyed) {
         // All 64 bits: an exact number (a key stays an integer).
         definition.setBase("numeric(20,0)");
@@ -896,9 +896,9 @@ fn prepare(self: *Translator, definition: *Definition, default_collation: []cons
         definition.check = .not_negative;
     }
     if (definition.string and definition.collation_len == 0) {
-        @memcpy(definition.collation[0..default_collation.len], default_collation);
-        definition.collation_len = @intCast(default_collation.len);
-        definition.ty.collation = if (Translator.binaryCollation(default_collation)) .binary else .insensitive;
+        @memcpy(definition.collation[0..table_collation.len], table_collation);
+        definition.collation_len = @intCast(table_collation.len);
+        definition.ty.collation = if (Translator.binaryCollation(table_collation)) .binary else .insensitive;
     }
     if (definition.string) try collation(self, definition.collation[0..definition.collation_len]);
     if (definition.domain_len == 0) return;
@@ -935,7 +935,7 @@ fn prepare(self: *Translator, definition: *Definition, default_collation: []cons
 
 fn made(self: *Translator, name: []const u8) bool {
     const hash = std.hash.Wyhash.hash(1, name);
-    for (self.made[0..self.made_count]) |existing| if (existing == hash) return true;
+    for (self.made[0..self.made_count]) |earlier| if (earlier == hash) return true;
     if (self.made_count < self.made.len) {
         self.made[self.made_count] = hash;
         self.made_count += 1;
@@ -1041,23 +1041,18 @@ fn putDefault(self: *Translator, definition: *const Definition, column: *const m
         if (self.tokens[first].kind == .string) {
             // The domain may be made by this very statement.
             const value = try self.stringAt(first);
+            if (column.ty.class == .set) return self.putString(value);
+            var buffer: [256]u8 = undefined;
+            if (value.len > buffer.len) return self.fail(error.InvalidColumnDefinition, "Invalid default value for '{s}'", .{definition.name.slice()});
+            const wanted = buffer[0..value.len];
+            @memcpy(wanted, value);
             var at: usize = definition.labels;
-            while (column.ty.class == .enumeration) {
-                var label: [256]u8 = undefined;
-                if (value.len > label.len) return self.fail(error.InvalidColumnDefinition, "Invalid default value for '{s}'", .{definition.name.slice()});
-                @memcpy(label[0..value.len], value);
-                const size = value.len;
-                const wanted = label[0..size];
+            while (true) : (at += 2) {
                 const found = std.mem.trimEnd(u8, try self.stringAt(at), " ");
                 if (eql(found, wanted)) return self.putString(found);
-                at += 1;
-                if (!self.symbolAt(at, .comma)) return self.fail(error.InvalidColumnDefinition, "Invalid default value for '{s}'", .{definition.name.slice()});
-                at += 1;
-                const again = try self.stringAt(first);
-                if (!std.mem.eql(u8, again, wanted)) unreachable;
-                continue;
+                if (!self.symbolAt(at + 1, .comma)) break;
             }
-            return self.putString(value);
+            return self.fail(error.InvalidColumnDefinition, "Invalid default value for '{s}'", .{definition.name.slice()});
         }
     }
     try storedExpression(self, first, definition.default_last, column, false);
@@ -1525,7 +1520,8 @@ fn tableOption(self: *Translator, out: *Options) Error!bool {
 const default_collation = "utf8mb4_0900_ai_ci";
 
 fn createTable(self: *Translator, temporary: bool) Error!void {
-    self.kind = .definition;
+    // CREATE TEMPORARY TABLE does not end the transaction.
+    self.kind = if (temporary) .statement else .definition;
     const quiet = try ifNotExists(self);
     var table: TableName = .{};
     try self.takeTable(&table);

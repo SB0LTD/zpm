@@ -148,6 +148,8 @@ const Id = enum(u16) {
     get_decimal,
     get_text,
     column_type,
+    default_text,
+    key_part,
     distinct,
     raise,
 };
@@ -217,6 +219,8 @@ const table = [_]Entry{
     .{ .name = "mysql_get_decimal", .id = .get_decimal, .result = .numeric, .min = 1, .max = 1 },
     .{ .name = "mysql_get_text", .id = .get_text, .result = .text, .min = 1, .max = 1 },
     .{ .name = "mysql_column_type", .id = .column_type, .result = .text, .min = 3, .max = 3 },
+    .{ .name = "mysql_default", .id = .default_text, .result = .text, .min = 2, .max = 2 },
+    .{ .name = "mysql_key_part", .id = .key_part, .result = .text, .min = 2, .max = 2 },
     .{ .name = "mysql_distinct", .id = .distinct, .result = .text, .min = 2, .max = 2 },
     .{ .name = "mysql_raise", .id = .raise, .result = .text, .min = 1, .max = 1 },
 };
@@ -860,6 +864,26 @@ fn call(ptr: *anyopaque, raw_id: u16, args: []const HostValue, out: *HostResult)
             columnType(first, second, textOf(args[2], &third_buffer), &writer);
             try finish(&writer, out);
         },
+        .default_text => {
+            // (stored expression, 0: its MySQL text, 1: '1' for an expression)
+            const expression = defaultText(first, &writer);
+            if (integer(args[1]) != 0) {
+                writer.len = 0;
+                writer.byte(if (expression) '1' else '0');
+            }
+            try finish(&writer, out);
+        },
+        .key_part => {
+            // (an index element's text, 0: its column, 1: its prefix length)
+            const part = keyPart(first) orelse return;
+            if (integer(args[1]) == 0) {
+                writer.text(part.name);
+            } else {
+                if (part.prefix == 0) return;
+                writer.padded(part.prefix, 1);
+            }
+            try finish(&writer, out);
+        },
         .distinct => {
             // (sorted strings separated by a 0x01 byte, separator)
             var parts = std.mem.splitScalar(u8, first, 1);
@@ -1250,6 +1274,98 @@ pub fn columnType(domain: []const u8, base: []const u8, check: []const u8, out: 
         return;
     }
     out.text(base);
+}
+
+/// Drops the casts and parentheses around a stored expression.
+fn bare(text_in: []const u8) []const u8 {
+    var text = std.mem.trim(u8, text_in, " ");
+    while (true) {
+        const before = text.len;
+        // A trailing ::type (its name may have words and a modifier).
+        if (std.mem.lastIndexOf(u8, text, "::")) |mark| {
+            const tail = text[mark + 2 ..];
+            for (tail) |byte| {
+                if (!std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, " _.\"(),#", byte) == null) break;
+            } else {
+                var depth: i32 = 0;
+                var quotes: usize = 0;
+                for (text[0..mark]) |byte| {
+                    if (byte == '\'') quotes += 1;
+                    if (quotes % 2 != 0) continue;
+                    if (byte == '(') depth += 1;
+                    if (byte == ')') depth -= 1;
+                }
+                if (depth == 0 and quotes % 2 == 0) text = std.mem.trimEnd(u8, text[0..mark], " ");
+            }
+        }
+        if (text.len >= 2 and text[0] == '(' and text[text.len - 1] == ')') {
+            var depth: i32 = 0;
+            const whole = for (text, 0..) |byte, index| {
+                if (byte == '(') depth += 1;
+                if (byte == ')') depth -= 1;
+                if (depth == 0) break index == text.len - 1;
+            } else false;
+            if (whole) text = std.mem.trim(u8, text[1 .. text.len - 1], " ");
+        }
+        if (text.len == before) return text;
+    }
+}
+
+/// A column default as MySQL shows it, from the engine's expression; true
+/// for an expression (DEFAULT_GENERATED), false for a plain value.
+pub fn defaultText(stored: []const u8, out: *dates.Writer) bool {
+    const text = bare(stored);
+    if (text.len >= 2 and text[0] == '\'' and text[text.len - 1] == '\'') {
+        const value = text[1 .. text.len - 1];
+        if (std.mem.eql(u8, value, "-infinity")) {
+            out.text(if (std.mem.indexOf(u8, stored, "timestamp") != null) "0000-00-00 00:00:00" else "0000-00-00");
+            return false;
+        }
+        var at: usize = 0;
+        while (at < value.len) : (at += 1) {
+            out.byte(value[at]);
+            if (value[at] == '\'') at += 1;
+        }
+        return false;
+    }
+    if (prefixEnd(text) == text.len and text.len != 0) {
+        out.text(text);
+        return false;
+    }
+    if (std.mem.indexOf(u8, text, "statement_timestamp()") != null and std.mem.indexOf(u8, text, "interval") == null) {
+        const date = std.mem.endsWith(u8, std.mem.trimEnd(u8, stored, ") "), "::date");
+        out.text(if (date) "curdate()" else "CURRENT_TIMESTAMP");
+        if (std.mem.indexOf(u8, text, "millisecond") != null) out.text("(3)");
+        if (std.mem.startsWith(u8, text, "statement_timestamp()")) out.text(if (date) "" else "(6)");
+        return true;
+    }
+    out.text(text);
+    return true;
+}
+
+pub const KeyPart = struct { name: []const u8, prefix: i64 = 0 };
+
+/// The column behind an index element the MySQL layer made: `c`,
+/// `lower(c)`, `substring(c, 1, n)`; null for any other expression.
+pub fn keyPart(element: []const u8) ?KeyPart {
+    var text = bare(element);
+    var out: KeyPart = .{ .name = "" };
+    if (std.mem.startsWith(u8, text, "lower(") and text[text.len - 1] == ')') text = bare(text[6 .. text.len - 1]);
+    for ([_][]const u8{ "\"substring\"(", "substring(", "substr(" }) |name| {
+        if (!std.mem.startsWith(u8, text, name) or text[text.len - 1] != ')') continue;
+        const inner = text[name.len .. text.len - 1];
+        const comma = std.mem.lastIndexOfScalar(u8, inner, ',') orelse return null;
+        const first = std.mem.lastIndexOfScalar(u8, inner[0..comma], ',') orelse return null;
+        out.prefix = std.fmt.parseInt(i64, std.mem.trim(u8, inner[comma + 1 ..], " "), 10) catch return null;
+        text = bare(inner[0..first]);
+        break;
+    }
+    if (text.len >= 2 and text[0] == '"' and text[text.len - 1] == '"') text = text[1 .. text.len - 1] else {
+        for (text) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '$' and byte < 0x80) return null;
+    }
+    if (text.len == 0) return null;
+    out.name = text;
+    return out;
 }
 
 /// The string literals of an ENUM's or SET's CHECK expression, in order

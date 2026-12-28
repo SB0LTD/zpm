@@ -132,6 +132,7 @@ const sort_module = @import("sql/sort.sig");
 const sequence_module = @import("sql/sequence.sig");
 const deparse_module = @import("sql/deparse.sig");
 const range_eval_module = @import("sql/range_eval.sig");
+const mysql_dialect_module = @import("sql/mysql_dialect.sig");
 const ruleutils_module = @import("sql/ruleutils.sig");
 const ruleutils_types = @import("sql/ruleutils_types.sig");
 const index_catalog = @import("sql/index_catalog.sig");
@@ -401,6 +402,9 @@ pub fn Database(comptime config: Config) type {
             return &S.path_stats;
         }
         pub const integer_type: DataType = B.integer_type;
+        /// The MySQL dialect layer (Config.mysql_dialect; the Store runs it).
+        pub const mysql_dialect_enabled = config.mysql_dialect;
+        pub const MysqlLayer = if (config.mysql_dialect) mysql_dialect_module.Layer(Self) else void;
         pub const Name = V.Name;
         pub const DatabaseCommand = P.DatabaseCommand;
         pub const parseDatabaseCommand = P.parseDatabaseCommand;

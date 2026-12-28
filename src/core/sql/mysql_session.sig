@@ -81,6 +81,8 @@ pub const Mode = struct {
 pub const Warning = struct {
     code: u16 = 0,
     note: bool = false,
+    /// The statement's error, which SHOW WARNINGS lists too.
+    failure: bool = false,
     len: u8 = 0,
     text: [160]u8 = @splat(0),
 };
@@ -98,6 +100,10 @@ pub const Override = struct {
 
 pub const Isolation = enum(u8) { read_uncommitted, read_committed, repeatable_read, serializable };
 
+/// What holds the steps of a statement together: nothing (one engine
+/// statement), a transaction of their own, a savepoint in the open one.
+pub const StepMode = enum(u8) { single, transaction, savepoint };
+
 pub const Session = struct {
     mode: Mode = .{},
     state: functions.State = .{},
@@ -106,6 +112,9 @@ pub const Session = struct {
     /// USE ran (or COM_INIT_DB): `database` replaces the login's.
     database_set: bool = false,
     isolation: Isolation = .repeatable_read,
+    /// SET TRANSACTION without SESSION: the next transaction only.
+    next_isolation: ?Isolation = null,
+    next_read_only: ?bool = null,
     found_rows: i64 = 0,
     row_count: i64 = -1,
     last_insert_id: u64 = 0,
@@ -114,8 +123,22 @@ pub const Session = struct {
     overrides: [override_count]Override = @splat(.{}),
     /// The multi-statement translation this connection is inside of (a
     /// parked step is delivered again), and that translation's text.
-    step: u8 = 0,
+    step: u16 = 0,
     step_source: u64 = 0,
+    /// The catalog a parked translation read: the transaction's own
+    /// changes before it (`step_own`) up to this command number.
+    step_own: bool = false,
+    step_cid: u32 = 0,
+    /// Affected rows and the first generated number of its earlier steps.
+    step_affected: usize = 0,
+    step_insert_id: u64 = 0,
+    step_unchanged: usize = 0,
+    /// Rows for FOUND_ROWS(), and whether SQL_CALC_FOUND_ROWS counted them.
+    step_rows: i64 = 0,
+    step_counted: bool = false,
+    /// ON DUPLICATE KEY UPDATE runs its rows one by one.
+    step_split: bool = false,
+    step_mode: StepMode = .single,
 
     pub fn databaseName(self: *const Session) []const u8 {
         return self.database[0..self.database_len];
@@ -164,6 +187,13 @@ pub const Session = struct {
         @memcpy(slot.text[0..slot.len], message[0..slot.len]);
         self.warning_len += 1;
     }
+
+    /// Keeps the statement's error for SHOW WARNINGS and SHOW ERRORS.
+    pub fn failed(self: *Session, code: u16, message: []const u8) void {
+        if (self.warning_len == self.warnings.len) self.warning_len -= 1;
+        self.warn(code, false, message);
+        self.warnings[self.warning_len - 1].failure = true;
+    }
 };
 
 pub const Variable = struct {
@@ -203,12 +233,12 @@ pub const variables = [_]Variable{
     .{ .name = "hostname", .value = "ramsql", .settable = false },
     .{ .name = "init_connect", .value = "", .settable = false },
     .{ .name = "innodb_lock_wait_timeout", .value = "50", .kind = .integer },
-    .{ .name = "innodb_version", .value = "8.0.0", .settable = false },
+    .{ .name = "innodb_version", .value = "8.4.0", .settable = false },
     .{ .name = "interactive_timeout", .value = "28800", .kind = .integer },
     .{ .name = "lock_wait_timeout", .value = "31536000", .kind = .integer },
     .{ .name = "lower_case_file_system", .value = "OFF", .settable = false },
     .{ .name = "lower_case_table_names", .value = "0", .kind = .integer, .settable = false },
-    .{ .name = "max_allowed_packet", .value = "65536", .kind = .integer },
+    .{ .name = "max_allowed_packet", .value = "65532", .kind = .integer },
     .{ .name = "max_connections", .value = "100", .kind = .integer, .settable = false },
     .{ .name = "max_execution_time", .value = "0", .kind = .integer },
     .{ .name = "net_buffer_length", .value = "16384", .kind = .integer },
@@ -242,7 +272,7 @@ pub const variables = [_]Variable{
 };
 
 /// The version the wire handshake (src/db/mysql.sig) announces.
-pub const version = "8.0.0-RAMSQL";
+pub const version = "8.4.0-RAMSQL";
 
 pub fn variableIndex(name: []const u8) ?u16 {
     for (&variables, 0..) |*variable, index| if (std.ascii.eqlIgnoreCase(variable.name, name)) return @intCast(index);

@@ -152,6 +152,8 @@ pub const StepKind = enum(u8) {
     row,
     /// Its one cell is FOUND_ROWS().
     count,
+    /// Its one cell is the new value of the system variable `variable`.
+    variable,
 };
 
 pub const Step = struct { start: usize = 0, len: usize = 0, kind: StepKind = .main };
@@ -163,9 +165,12 @@ pub const Kind = enum {
     definition,
     /// Nothing to run: an OK packet.
     done,
-    /// Runs as written (transaction control the engine reads itself).
+    /// `control` says what the connection does; nothing else runs.
     control,
 };
+
+/// Transaction control, which the connection itself does.
+pub const Control = enum { none, begin, begin_read_only, commit, commit_chain, rollback, rollback_chain, autocommit_on, autocommit_off };
 
 pub const Translator = struct {
     source: []const u8 = "",
@@ -236,6 +241,14 @@ pub const Translator = struct {
     foreign_count: usize = 0,
     /// Foreign keys that wait for their table; they outlive a statement.
     pending: *[ddl.pending_capacity]ddl.Pending,
+    control: Control = .none,
+    /// The connection's state, set by the caller after reset.
+    autocommit: bool = true,
+    in_transaction: bool = false,
+    /// The system variable a `.variable` step's value goes to.
+    variable: u16 = 0,
+    /// A SHOW statement as the query over information_schema it is.
+    rewrite: [16384]u8,
     /// Parameters used (the highest number).
     parameters: u16 = 0,
     message: [256]u8,
@@ -280,6 +293,8 @@ pub const Translator = struct {
         self.definition_at = 0;
         self.made_count = 0;
         self.foreign_count = 0;
+        self.control = .none;
+        self.variable = 0;
         self.parameters = 0;
         self.message_len = 0;
         self.fail_at = 0;
@@ -311,7 +326,7 @@ pub const Translator = struct {
         while (keep > 0 and keep < rest.len and (rest[keep] & 0xc0) == 0x80) keep -= 1;
         var line: usize = 1;
         for (self.source[0..@min(here.start, self.source.len)]) |byte| line += @intFromBool(byte == '\n');
-        return self.fail(error.Syntax, "You have an error in your SQL syntax; check the manual for the right syntax to use near '{s}' at line {d}", .{ rest[0..keep], line });
+        return self.fail(error.Syntax, "near '{s}' at line {d}", .{ rest[0..keep], line });
     }
 
     // ---- tokens ---------------------------------------------------------
@@ -3448,7 +3463,7 @@ pub const Translator = struct {
         self.token_count = lexer.tokenize(self.source, !mode.no_backslash_escapes, mode.ansi_quotes, &self.tokens, &self.fail_at) catch |err| {
             if (err == error.ProgramLimitExceeded) return self.fail(error.ProgramLimitExceeded, "the statement has more than {d} tokens", .{token_capacity});
             const rest = self.source[@min(self.fail_at, self.source.len)..];
-            return self.fail(error.Syntax, "You have an error in your SQL syntax near '{s}'", .{rest[0..@min(rest.len, 80)]});
+            return self.fail(error.Syntax, "near '{s}'", .{rest[0..@min(rest.len, 80)]});
         };
         if (self.token_count == 0 or self.atEnd()) return self.fail(error.Syntax, "Query was empty", .{});
         for (self.tokens[0..self.token_count -| 1]) |found| {

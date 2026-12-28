@@ -1066,7 +1066,7 @@ pub fn clock(self: *Translator, start: usize, which: Clock, digits: u8) Error!Ex
     const source: []const u8 = if (which == .wall) "clock_timestamp()" else "statement_timestamp()";
     // Without a precision the fraction is cut, not rounded.
     var part_buffer: [24]u8 = undefined;
-    if (digits == 0) try self.print("date_trunc('second', {s})", .{source}) else if (digits == 6) try self.put(source) else {
+    if (digits == 0) try self.print("date_trunc('second', {s})", .{source}) else if (digits == 3) try self.print("date_trunc('milliseconds', {s})", .{source}) else if (digits == 6) try self.put(source) else {
         const scale = std.math.powi(u32, 10, 6 - digits) catch unreachable;
         const part = std.fmt.bufPrint(&part_buffer, "{d}", .{scale}) catch unreachable;
         try self.print("({s} - mod(extract(microseconds from {s})::int, {s}) * INTERVAL '1 microsecond')", .{ source, source, part });

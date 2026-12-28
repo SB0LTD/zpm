@@ -145,6 +145,11 @@ pub const Config = struct {
     rows_per_table: usize = 128,
     name_bytes: usize = 32,
     text_bytes: usize = 128,
+    /// The MySQL dialect layer (docs/SQL_MYSQL_DIALECT.md): MySQL
+    /// connections of a Store bound to a MysqlLayer.Workspace are
+    /// translated. Off, a MySQL connection reads the engine's own small
+    /// MySQL subset. PostgreSQL and TDS statements never enter it.
+    mysql_dialect: bool = false,
     /// Maximum boolean leaf predicates (comparison, IS, IN, BETWEEN, LIKE)
     /// in one WHERE clause; more raise PredicateCapacity (54000).
     predicates: usize = 8,

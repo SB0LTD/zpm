@@ -95,6 +95,26 @@ pub const Index = struct {
     constraint: bool = false,
 };
 
+pub const KeyKind = enum(u8) { primary, unique, plain, foreign, check };
+
+/// A key or constraint as SHOW CREATE TABLE prints it.
+pub const Key = struct {
+    kind: KeyKind = .plain,
+    /// The engine's name of it.
+    name: []const u8 = "",
+    /// Element texts: a column's name or an index expression.
+    elements: [32][]const u8 = undefined,
+    plain: [32]bool = @splat(true),
+    count: u8 = 0,
+    /// FOREIGN KEY: the referenced table's schema, name and columns.
+    other_schema: []const u8 = "",
+    other: []const u8 = "",
+    other_elements: [32][]const u8 = undefined,
+    on_delete: []const u8 = "",
+    on_update: []const u8 = "",
+    expression: []const u8 = "",
+};
+
 /// The catalog the translator reads, under the statement's snapshot.
 pub const Catalog = struct {
     ptr: *anyopaque,
@@ -113,6 +133,14 @@ pub const Catalog = struct {
     /// A type or collation of schema `ramsql_mysql`.
     domain_exists: *const fn (ptr: *anyopaque, name: []const u8) bool,
     collation_exists: *const fn (ptr: *anyopaque, name: []const u8) bool,
+    sequence_exists: *const fn (ptr: *anyopaque, schema: []const u8, name: []const u8) bool,
+    /// COLUMN_TYPE of a column, for SHOW CREATE TABLE.
+    column_type: *const fn (ptr: *anyopaque, table: u32, index: usize, out: []u8) []const u8,
+    /// A column's comment, or the table's (index past the columns).
+    comment: *const fn (ptr: *anyopaque, table: u32, index: usize) []const u8,
+    /// The table's `position`-th key or constraint, in SHOW CREATE TABLE's
+    /// order; false past the last.
+    key: *const fn (ptr: *anyopaque, table: u32, position: usize, out: *Key) bool,
     /// The CHECK expression text of a domain (its ENUM / SET labels).
     labels: *const fn (ptr: *anyopaque, domain: u32) []const u8,
 };
