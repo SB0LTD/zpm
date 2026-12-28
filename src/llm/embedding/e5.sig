@@ -12,7 +12,7 @@ const std = @import("std");
 const safetensors = @import("safetensors");
 const dense = @import("dense");
 const Pool = @import("task_pool").Pool;
-pub const unigram = @import("unigram.sig");
+pub const unigram = @import("unigram");
 
 pub const dimension = 384;
 pub const max_tokens = 512;

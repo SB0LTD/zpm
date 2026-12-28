@@ -166,6 +166,8 @@ fn usual(comptime F: type, a: *const F, b: *const F) bool {
     return switch (@typeInfo(F)) {
         .pointer => std.mem.eql(u8, a.*, b.*),
         .@"struct" => false,
+        // (one that is there is told, even if all in it is usual)
+        .optional => |o| if (@typeInfo(o.child) == .@"struct") a.* == null and b.* == null else a.* == b.*,
         else => a.* == b.*,
     };
 }

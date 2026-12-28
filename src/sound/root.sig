@@ -3,7 +3,8 @@
 //! recordings in a voice that was trained with RVC (MIT), on an NVIDIA card: VoxCPM2 (Apache-2.0), ACE-Step 1.5 (MIT), Chatterbox's
 //! speech and converter (MIT), Kim's Mel-Band RoFormer (MIT),
 //! Mini-BS-RoFormer (MIT), Dasheng-AudioGen (Apache-2.0) and SoulX-Singer
-//! (Apache-2.0).
+//! (Apache-2.0). On the processor: ZONOS3-Mini (Apache-2.0), speech with
+//! eight feelings.
 //!
 //!   speaker   all of it together: files, voices, pieces of a text
 //!   voice     the networks that turn text into latents of sound
@@ -23,6 +24,8 @@
 //!   scene/    a scene or a sound from its description: scenes does it all
 //!   singing/  a song sung by another voice: singer does it all
 //!   rvc/      a recording in a voice's file of RVC: changer does it all
+//!   feelings/ a text said with feelings: actor does it all; finder makes
+//!             the directions of the feelings from recordings
 const std = @import("std");
 pub const speaker = @import("speaker.sig");
 pub const musician = @import("music/musician.sig");
@@ -32,6 +35,8 @@ pub const separator = @import("stems/separator.sig");
 pub const scenes = @import("scene/scenes.sig");
 pub const singer = @import("singing/singer.sig");
 pub const changer = @import("rvc/changer.sig");
+pub const actor = @import("feelings/actor.sig");
+pub const finder = @import("feelings/finder.sig");
 pub const words = @import("music/words.sig");
 pub const qwen = @import("music/qwen.sig");
 pub const voice = @import("voice.sig");
@@ -99,4 +104,13 @@ test {
     _ = changer.way;
     _ = changer.throat;
     _ = changer.index;
+    _ = actor;
+    _ = actor.numbers;
+    _ = actor.letters;
+    _ = actor.thinker;
+    _ = actor.chooser;
+    _ = actor.sounder;
+    _ = actor.impression;
+    _ = actor.feelings;
+    _ = finder;
 }

@@ -48,7 +48,8 @@ pub const Words = struct {
     pub fn open(self: *Words, file: []const u8) Error!void {
         return self.read(file, count);
     }
-    fn read(self: *Words, file: []const u8, wanted: usize) Error!void {
+    /// A file of the same kind with `wanted` words.
+    pub fn read(self: *Words, file: []const u8, wanted: usize) Error!void {
         self.used = 0;
         @memset(&self.len, 0);
         @memset(&self.by_text, none);
@@ -173,13 +174,17 @@ pub const Words = struct {
             const end = at + pieceLength(self.text[at..len]);
             while (at < end) {
                 const some = self.text[at..@min(end, at + max_piece)];
-                if (some.len > out.len - n) return error.TooLong;
-                for (some, out[n..][0..some.len]) |b, *id| id.* = self.bytes[b];
-                n += self.joined(out[n..][0..some.len]);
+                n += try self.piece(some, out[n..]);
                 at += some.len;
             }
         }
         return n;
+    }
+    /// The words of one piece of at most 1024 bytes, joined as far as they go.
+    pub fn piece(self: *const Words, some: []const u8, out: []u32) error{TooLong}!usize {
+        if (some.len > out.len or some.len > max_piece) return error.TooLong;
+        for (some, out[0..some.len]) |b, *id| id.* = self.bytes[b];
+        return self.joined(out[0..some.len]);
     }
     /// Always the pair that stands first in the list, and of several the
     /// leftmost.
