@@ -335,6 +335,7 @@ pub const Pipeline = struct {
     }
 
     /// Looks at the files and takes the card's memory; `load` does the rest.
+    /// Without a card and without `memory` the processor takes what it needs.
     pub fn open(self: *Pipeline, files: Files, pool: anytype, card: ?*device.Card, memory: []align(4096) u8, how: Keep) Error!void {
         self.id_count = 0;
         self.left_count = 0;
@@ -368,7 +369,7 @@ pub const Pipeline = struct {
             const got = if (files.beyond) all else @min(free - spare, all);
             errdefer self.needed = got + spare;
             self.d = try .onCard(pool, c, got);
-        } else self.d = .onProcessor(pool, memory);
+        } else self.d = if (memory.len == 0) try .reserving(pool) else .onProcessor(pool, memory);
         errdefer self.d.close();
         self.encoded = try self.d.take(text.max_tokens * text.width * 4);
         self.words = try self.d.take(text.max_tokens * transformer.width * 4);
@@ -416,6 +417,7 @@ pub const Pipeline = struct {
         if (self.d.base + self.whole - self.model.first < bytes + least_work) return error.OutOfMemory;
         // At the end, where matrices give way first.
         self.d.size = std.mem.alignBackward(u64, self.whole - bytes, 256);
+        try self.d.back(self.d.size, self.whole - self.d.size);
         self.settle();
         try set.place(&self.d, self.d.base + self.d.size, bad);
         self.model.changed();

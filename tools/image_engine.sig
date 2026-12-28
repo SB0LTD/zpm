@@ -20,8 +20,9 @@
 //!
 //! --card takes another card than the first, counted from 0.
 //!
-//! --processor works without a card. It is there for tests: a small picture
-//! takes minutes.
+//! --processor works without a card. Z-Image's matrices are multiplied as the
+//! file stores them, and main memory is taken as the size needs it. A picture
+//! takes many times as long as on a card; how long is told after its first step.
 const std = @import("std");
 const process = @import("sig_process");
 const media = @import("media_protocol");
@@ -348,7 +349,6 @@ const Loaded = struct {
     taught_count: usize = 0,
     /// For the text encoders of the second kind.
     words: ?[]align(4096) u8 = null,
-    memory: ?[]align(4096) u8 = null,
     card: bool = false,
     line: bool = false,
     /// The picture model of the second kind comes from a file of its own, the
@@ -372,8 +372,6 @@ const Loaded = struct {
         self.line = false;
         if (self.card) Static.card.close();
         self.card = false;
-        if (self.memory) |m| System.give(m);
-        self.memory = null;
         if (self.words) |m| System.give(m);
         self.words = null;
         self.dropTaught();
@@ -487,9 +485,7 @@ fn ready(job: *Job, which: usize, load: *const Load) !void {
         if (loaded.apart) others = loaded.map(folder, whole_xl) catch |err| return job.refuse(if (err == error.Missing) .model_missing else .model_invalid, std.fmt.bufPrint(&Static.message, "The file {s} has the picture model alone. The text encoders and the picture coder come from {s} in the model's folder, which {s}.", .{ tail(loaded.names.transformer.get()), whole_xl, if (err == error.Missing) "is missing" else "can not be read" }) catch unreachable);
     }
     if (family == .sdxl) loaded.words = System.take(sd.pipeline.text_bytes) catch return job.refuse(.out_of_memory, "There is not enough memory.");
-    if (on_processor) {
-        loaded.memory = System.take(3 << 30) catch return job.refuse(.out_of_memory, "There is not enough memory.");
-    } else {
+    if (!on_processor) {
         Static.card.openOne(card_number) catch |err| {
             if (err == error.Card or err == error.OutOfMemory) trouble();
             return switch (err) {
@@ -504,12 +500,11 @@ fn ready(job: *Job, which: usize, load: *const Load) !void {
         std.debug.print("image_engine: {s}\n", .{Static.card.name});
     }
     const card = if (on_processor) null else &Static.card;
-    const own: []align(4096) u8 = loaded.memory orelse &.{};
     const line = current();
     (switch (line) {
-        .zimage => |p| p.open(files, &pool, card, own, how),
+        .zimage => |p| p.open(files, &pool, card, &.{}, how),
         // (its large tables are those of the other kind, which is not loaded)
-        .sdxl => |p| p.open(.{ .model = files.transformer, .others = others, .merges = files.text, .size = load.size, .beyond = load.beyond }, &pool, card, own, .{ .text = loaded.words.?, .pixels = &Static.line.pixels, .far = &Static.line.far }, how),
+        .sdxl => |p| p.open(.{ .model = files.transformer, .others = others, .merges = files.text, .size = load.size, .beyond = load.beyond }, &pool, card, &.{}, .{ .text = loaded.words.?, .pixels = &Static.line.pixels, .far = &Static.line.far }, how),
     }) catch |err| switch (err) {
         error.OutOfMemory => {
             return tooLittle(job);
@@ -546,7 +541,7 @@ fn tail(path: []const u8) []const u8 {
     return name[from..];
 }
 fn tooLittle(job: *Job) anyerror {
-    if (on_processor) return job.refuse(.out_of_memory, "There is not enough memory for this size.");
+    if (on_processor) return job.refuse(.out_of_memory, "There is not enough main memory for this size. Make the picture smaller, or close what else is open.");
     const have = if (loaded.which == null) (Static.card.memory() catch Static.no_memory).free else current().whole() + limits.spare;
     return job.refuse(.out_of_memory, std.fmt.bufPrint(&Static.message, "This needs {d:.1} GB of the graphics card's memory, and {d:.1} GB can be had. Close what else uses it, make the picture smaller, or let it go on anyway.", .{ gigabytes(current().needed()), gigabytes(have) }) catch unreachable);
 }
@@ -582,7 +577,7 @@ fn sayReady() !void {
             add(&facts, &w, "Picture coder", "from {s}", .{from});
         },
     }
-    if (on_processor) add(&facts, &w, "Runs on", "the processor, for tests", .{}) else {
+    if (on_processor) add(&facts, &w, "Runs on", "the processor, {d} threads", .{pool.helpers + 1}) else {
         add(&facts, &w, "Runs on", "{s}", .{Static.card.name});
         const all, const kept = keptOf(line);
         add(&facts, &w, if (line == .sdxl) "Matrices on the card" else "Layers on the card", "{d} of {d}{s}", .{ kept, all, if (kept == all) "" else if (loaded.how == .none) ", as chosen" else ", as more do not fit: the others are sent for each step" });
@@ -745,7 +740,7 @@ fn changed(job: *Job, m: *const media.Model) !void {
         strengths[i] = l.strength;
     }
     line.change(bytes[0..loras.len], beside[0..loras.len], strengths[0..loras.len], &bad) catch |err| return switch (err) {
-        error.OutOfMemory => job.refuse(.out_of_memory, "There is not enough free memory on the graphics card for these LoRA files."),
+        error.OutOfMemory => job.refuse(.out_of_memory, if (on_processor) "There is not enough main memory for these LoRA files." else "There is not enough free memory on the graphics card for these LoRA files."),
         error.Damaged => about(job, .input_invalid, loras[bad].path, "is damaged"),
         error.NotForThis => about(job, .input_invalid, loras[bad].path, "holds nothing for this model: it is no LoRA, or one for another model"),
         error.OtherKind => about(job, .input_invalid, loras[bad].path, "is of a kind this engine can not use (LoKr, LoHa, DoRA or a very large one)"),
@@ -1646,7 +1641,19 @@ fn readWords(job: *const Job, text: []const u8) !bool {
     };
 }
 
+/// Whether the user knows how long this run takes.
+var told_time = false;
+
 fn make(job: *Job, todo: *const Work) !void {
+    told_time = false;
+    // What the processor needed is given back when the run is over.
+    defer if (on_processor and loaded.line) {
+        const d = current().device();
+        d.used = switch (current()) {
+            inline else => |p| p.work,
+        };
+        d.rest();
+    };
     const r = job.run;
     const line = current();
     line.device().stop = .{ .context = job, .requested = &Job.stop };
@@ -1760,6 +1767,11 @@ fn draw(job: *Job, wish: limits.Wish, drawn: *Drawn) !void {
         const copy_ns = d.copied - before[1];
         std.debug.print("image_engine: step {d}: {d} ms; waited for the card {d}, copied {d}, processor {d}\n", .{ drawn.done, whole / std.time.ns_per_ms, card_ns / std.time.ns_per_ms, copy_ns / std.time.ns_per_ms, (whole -| card_ns -| copy_ns) / std.time.ns_per_ms });
         try job.progress("making", drawn.done, all, item);
+        if (on_processor and !told_time and drawn.done < all) {
+            told_time = true;
+            const left = whole * (all - drawn.done) / std.time.ns_per_s;
+            try say(.{ .note = .{ .id = r.id, .text = if (left < 90) try std.fmt.bufPrint(&Static.message, "The processor takes {d} seconds for a step. The other steps of this picture take about {d} seconds.", .{ whole / std.time.ns_per_s, left }) else try std.fmt.bufPrint(&Static.message, "The processor takes {d} seconds for a step. The other steps of this picture take about {d} minutes.", .{ whole / std.time.ns_per_s, (left + 30) / 60 }) } });
+        }
         if (r.preview and drawn.done < all) {
             const g = line.glance(&Static.rgba);
             const name = std.fmt.bufPrint(&path, "{s}\\preview-{d}-{d:0>2}.png", .{ r.out, item, drawn.done }) catch return job.refuse(.internal, "The folder's name is too long.");
@@ -1877,7 +1889,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     };
     const half = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
-    try pool.start(@min(if (threads == 0) 8 else threads, half, 16));
+    try pool.start(@min(if (threads != 0) threads else if (on_processor) 16 else 8, half, 16));
     defer pool.stop();
     defer loaded.drop();
     serve() catch |err| {

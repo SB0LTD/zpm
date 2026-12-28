@@ -151,7 +151,8 @@ pub const Pipeline = struct {
         return self.d.card == null or self.d.base + self.d.size - self.net.first >= self.workBytes(&self.d, size[0], size[1]);
     }
 
-    /// `memory`: for the processor alone, in place of a card's.
+    /// `memory`: for the processor alone, in place of a card's; without any it
+    /// takes what it needs.
     pub fn open(self: *Pipeline, files: Files, pool: anytype, card: ?*device.Card, memory: []align(4096) u8, room: Room, how: Keep) Error!void {
         self.said = @splat(.{});
         self.how = how;
@@ -179,7 +180,7 @@ pub const Pipeline = struct {
             self.d = try .onCard(pool, c, got);
             // What the model is published in; its heads are too narrow for bf16.
             self.d.operand = .f16;
-        } else self.d = .onProcessor(pool, memory);
+        } else self.d = if (memory.len == 0) try .reserving(pool) else .onProcessor(pool, memory);
         errdefer self.d.close();
         for (&self.said) |*s| s.at = try self.d.take(max_words * text.wide * device.width(self.d.operand));
         try self.net.place(&self.d, &self.parts.unet);

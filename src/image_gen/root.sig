@@ -4,7 +4,8 @@
 //!   transformer  the picture model
 //!   vae          latents to pixels and back
 //!   schedule     steps and noise
-//!   device       the card, or the processor for tests
+//!   device       the card, or the processor
+//!   whole        products in stored numbers, on the processor
 //!   pipeline     all of it together
 //!
 //! Stable Diffusion XL (CreativeML Open RAIL++-M), in sdxl/, on the same card,
@@ -95,6 +96,8 @@ test {
     _ = weights;
     _ = outline;
     _ = step_cache;
+    _ = @import("whole.sig");
+    _ = @import("nn.sig");
     _ = enlarge;
     _ = faces;
     _ = plain;
