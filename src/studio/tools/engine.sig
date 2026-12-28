@@ -314,7 +314,7 @@ fn explain(err: anyerror) []const u8 {
         error.NoSuchSkill => "There is no skill with this name.",
         error.Disabled => "This skill may not be loaded by itself.",
         error.NoGit, error.NotARepository, error.StartsPrograms, error.NotTrusted, error.NoIdentity, error.NothingToCommit, error.Locked, error.WouldLose, error.Diverged, error.NotAsAsked, error.BadRemote, error.NoLogin, error.OwnNetwork => git.explain(err),
-        error.BadUrl, error.BlockedSite, error.PrivateAddress, error.NoSuchHost, error.ConnectFailed, error.TlsFailed, error.CertificateInvalid, error.Timeout, error.Cancelled, error.TooManyRedirects, error.InsecureRedirect, error.Status, error.NotConfigured, error.ProviderFailed, error.BadResponse => web.explain(err),
+        error.BadUrl, error.BlockedSite, error.PrivateAddress, error.NoSuchHost, error.ConnectFailed, error.TlsFailed, error.CertificateInvalid, error.Timeout, error.Cancelled, error.TooManyRedirects, error.InsecureRedirect, error.Status, error.NotConfigured, error.ProviderFailed, error.KeyRefused, error.NoJson, error.UsedUp, error.BadResponse => web.explain(err),
         else => paths.explain(err),
     };
 }
