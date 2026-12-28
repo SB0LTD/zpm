@@ -230,6 +230,45 @@ pub fn Translator(comptime Host: type) type {
 
         // ---- small helpers --------------------------------------------------
 
+        /// A new statement, read from `position` of `text`; the tables keep
+        /// what they held, their counts say it is nothing.
+        pub fn begin(self: *Self, host: *Host, out: *Out, text: []const u8, position: usize) void {
+            self.host = host;
+            self.out = out;
+            self.lx = .{ .source = text, .position = position };
+            self.detail = "";
+            self.depth = 0;
+            self.shape = .other;
+            self.item_count = 0;
+            self.cte_count = 0;
+            self.source_count = 0;
+            self.target_count = 0;
+            self.allow_targets = false;
+            self.need_count = 0;
+            self.key_items = false;
+            self.json_items = false;
+            self.address = false;
+            self.lock = false;
+            self.skip_locked = false;
+            self.no_wait = false;
+            self.aggregated = false;
+            self.xml_type = false;
+            self.last_table = null;
+            self.into = false;
+            self.into_start = 0;
+            self.into_length = 0;
+            self.derived_end = 0;
+            self.joined = false;
+            self.addressed = null;
+            self.images = false;
+            self.step_count = 0;
+            self.statement_start = position;
+            self.field_count = 0;
+            self.computed_count = 0;
+            self.computed_next = 0;
+            self.from_position = 0;
+        }
+
         pub fn source(self: *const Self) []const u8 {
             return self.lx.source;
         }
@@ -1488,20 +1527,7 @@ pub fn Translator(comptime Host: type) type {
 
         /// The identity column's sequence through `call`, as numeric(38, 0).
         pub fn identityOf(self: *Self, table: usize, call: []const u8) Error!void {
-            var index: usize = 0;
-            while (self.host.column(table, index)) |column| : (index += 1) if (column.identity) {
-                try self.put("CAST (");
-                try self.put(call);
-                try self.put("( CAST ( pg_get_serial_sequence (");
-                var quoted: [name_bytes * 2 + 8]u8 = undefined;
-                var text: Out = .{ .bytes = &quoted };
-                try text.name(self.host.tableName(table));
-                try self.out.string(text.text());
-                try self.put(",");
-                try self.out.string(column.name);
-                return self.put(") AS regclass ) ) AS numeric ( 38 , 0 ) )");
-            };
-            try self.put("CAST ( NULL AS numeric )");
+            return writeIdentity(self.host, self.out, table, call);
         }
 
         /// Skips one value, up to a "," or ")" outside parentheses.
@@ -3609,3 +3635,30 @@ const windows_zones = [_][2][]const u8{
     .{ "SA Pacific Standard Time", "America/Bogota" },       .{ "South Africa Standard Time", "Africa/Johannesburg" },
     .{ "Egypt Standard Time", "Africa/Cairo" },
 };
+
+/// The identity column of `table` through its sequence and `call`.
+pub fn writeIdentity(host: anytype, out: *Out, table: usize, call: []const u8) Error!void {
+    var index: usize = 0;
+    while (host.column(table, index)) |column| : (index += 1) if (column.identity) {
+        try out.put("CAST (");
+        try out.put(call);
+        try out.put("( CAST ( pg_get_serial_sequence (");
+        var quoted: [name_bytes * 3 + 8]u8 = undefined;
+        var text: Out = .{ .bytes = &quoted };
+        const schema = host.tableSchema(table);
+        if (schema.len != 0) {
+            try text.name(schema);
+            try text.raw(".");
+        }
+        try text.raw("\"");
+        for (host.tableName(table)) |byte| {
+            if (byte == '"') try text.raw("\"\"") else try text.raw(&.{byte});
+        }
+        try text.raw("\"");
+        try out.string(text.text());
+        try out.put(",");
+        try out.string(column.name);
+        return out.put(") AS regclass ) ) AS numeric ( 38 , 0 ) )");
+    };
+    try out.put("CAST ( NULL AS numeric )");
+}

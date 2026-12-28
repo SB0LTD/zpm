@@ -4965,6 +4965,37 @@ pub fn Database(comptime config: Config) type {
             return self.tables[table].name.slice();
         }
 
+        /// The table's schema, empty for a temporary one.
+        pub fn tsqlTableSchema(self: *const Self, slot: ?u16, table: usize) []const u8 {
+            const name = self.tables[table].name.slice();
+            if (name.len != 0 and name[0] == '#') return "";
+            const snap = self.tsqlSnapshot(slot);
+            if (self.catalog.findIn(catalog_module.public_namespace, name, snap)) |found| if (found.slot == table and tsqlTableKind(found.kind)) return "public";
+            for (&self.schemas) |*schema| {
+                if (!schema.live) continue;
+                const found = self.catalog.findIn(schema.oid, name, snap) orelse continue;
+                if (found.slot == table and tsqlTableKind(found.kind)) return schema.name.slice();
+            }
+            return "";
+        }
+
+        /// Is `name` a domain of schema sys?
+        pub fn tsqlDomain(self: *const Self, slot: ?u16, name: []const u8) bool {
+            const snap = self.tsqlSnapshot(slot);
+            const namespace = self.tsqlNamespace("sys", snap) orelse return false;
+            return self.catalog_objects.byName(.domain, namespace, name, snap) != null;
+        }
+
+        pub const TsqlUnique = enum { index, constraint, primary };
+
+        /// What a violated unique name of `table` is.
+        pub fn tsqlUnique(self: *const Self, table: usize, name: []const u8) TsqlUnique {
+            const entry = &self.tables[table];
+            for (entry.indexes[0..entry.index_count]) |*index| if (types.same(index.name.slice(), name)) return .index;
+            for (entry.constraints[0..entry.constraint_count]) |*item| if (types.same(item.name.slice(), name)) return .constraint;
+            return .primary;
+        }
+
         pub fn tsqlColumn(self: *const Self, slot: ?u16, table: usize, index: usize) ?TsqlColumn {
             const entry = &self.tables[table];
             if (index >= entry.column_count) return null;
