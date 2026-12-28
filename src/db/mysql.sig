@@ -445,6 +445,20 @@ pub fn Session(comptime DB: type) type {
             return writer.pos;
         }
 
+        /// The login did not complete within the server's time limit: the
+        /// error MySQL documents for its connect_timeout ("Bad handshake").
+        /// The session is closed; the owner sends the packet and closes the
+        /// connection. The packet takes the number the client would have
+        /// used next, as a server that stops waiting for it does.
+        pub fn loginTimeout(self: *Self, out: []u8) Error!usize {
+            if (!self.greeted or self.authenticated or self.closed) return error.InvalidState;
+            var writer: Writer = .{ .output = out, .sequence = self.sequence };
+            try writer.failure(1043, "08S01", "Bad handshake");
+            self.closed = true;
+            self.clearSecrets();
+            return writer.pos;
+        }
+
         fn status(_: *const Self, db: *DB) u16 {
             var flags: u16 = 2;
             if (@hasDecl(DB, "isAutocommit")) flags = if (db.isAutocommit()) 2 else 0;

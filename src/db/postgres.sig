@@ -5340,6 +5340,23 @@ pub fn idleTransactionTimeoutError(output: []u8) error{BufferTooSmall}!usize {
     return writer.at;
 }
 
+/// The login did not complete within the server's authentication time limit:
+/// the words and SQLSTATE of PostgreSQL's authentication_timeout. PostgreSQL
+/// writes them to its log only and closes the connection without a message;
+/// a server that sends them tells the client why. FATAL: close afterwards.
+pub fn authenticationTimeoutError(output: []u8) error{BufferTooSmall}!usize {
+    var writer: Writer = .{ .bytes = output };
+    try fatal(&writer, "57014", "canceling authentication due to timeout");
+    return writer.at;
+}
+
+/// PostgreSQL's idle_session_timeout. FATAL: close afterwards.
+pub fn idleSessionTimeoutError(output: []u8) error{BufferTooSmall}!usize {
+    var writer: Writer = .{ .bytes = output };
+    try fatal(&writer, "57P05", "terminating connection due to idle-session timeout");
+    return writer.at;
+}
+
 pub fn transactionTimeoutError(output: []u8) error{BufferTooSmall}!usize {
     var writer: Writer = .{ .bytes = output };
     try transactionTimeoutFatal(&writer);

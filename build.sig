@@ -373,6 +373,12 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("process_lifecycle", "src/platform/process_lifecycle.sig"), importEntry("tcp_server", "src/platform/tcp_server.sig"),
         importEntry("tcp_client", "src/platform/tcp_client.sig"),
     });
+    // The three protocols' own words for a login that took too long.
+    _ = try addContract(ctx, test_db, "contract-login-timeout", "tests/test_login_timeout.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+        importEntry("mysql", "src/db/mysql.sig"),     importEntry("tds", "src/db/tds.sig"),
+    });
     _ = try ctx.addModule("wall_clock", "src/platform/wall_clock.sig");
     inline for (.{ "postgres", "mysql", "tds", "db_store", "tcp_server", "scram", "durable_log", "db_file", "entropy", "db_stream", "pg_stream", "wall_clock", "pg_copy", "pg_explain", "page_region" }) |name| {
         _ = try addContract(ctx, test_db, "contract-" ++ name, "tests/test_" ++ name ++ ".sig", &.{
