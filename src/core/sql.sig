@@ -3968,7 +3968,7 @@ pub fn Database(comptime config: Config) type {
                 try X.selectPrimaryKey(table, &plan.select, plan.projection[0..plan.select.count], key, snapshot, result, &self.session);
                 result.recordIdentities();
                 try db.enumResultAt(result, db.detachedEnumSnapshot(snapshot));
-                if (db.value_heap.enabled()) try VS.ownResult(result);
+                if (db.value_heap.enabled()) try ownValues(&self.workspace.query, result);
             }
 
             pub fn run(self:*Context,result:*Result) Error!void {
@@ -4194,7 +4194,7 @@ pub fn Database(comptime config: Config) type {
                 try db.enumResultAt(result, db.detachedEnumSnapshot(self.snapshot));
                 // Value-heap lane: the result owns its out-of-line values
                 // before the caller releases the read gate.
-                if (db.value_heap.enabled()) try VS.ownResult(result);
+                if (db.value_heap.enabled()) try ownValues(&self.workspace.query, result);
                 if (cache_hash) |hash| {
                     if (projected_cache) |tier| tier.put(self, hash, result)
                     else try cache.?.put(self, general_key, hash, result);
@@ -7048,10 +7048,20 @@ pub fn Database(comptime config: Config) type {
                 };
                 defer self.releaseMovedBanks();
                 self.statementBody(slot, source, result, options) catch |err| return self.limited(err, result.boundRows());
-                return VS.ownResult(result);
+                return ownValues(&self.workspace.query, result) catch |err| self.limited(err, result.boundRows());
             }
             defer self.releaseMovedBanks();
             return self.statementBody(slot, source, result, options) catch |err| self.limited(err, result.boundRows());
+        }
+
+        /// VS.ownResult; a result with no room for its long values says so
+        /// and is left empty.
+        fn ownValues(work: *X.Work, result: *Result) Error!void {
+            VS.ownResult(result) catch |err| {
+                // Its rows may still refer to the heap: none of them stay.
+                result.dropRows();
+                return if (err == error.WorkspaceCapacity) work.shortOf(.result_values, result.values.bytes.len) else err;
+            };
         }
 
         /// A statement parsed by its connection's thread before the writer
@@ -65387,6 +65397,7 @@ pub fn Database(comptime config: Config) type {
                 .work_fit => report.message("{s} did not fit the query workspace of {d} value cells and {d} row references (the work_rows limit, the --work-rows server option)", .{ work.fit, work.cells.len, work.refs.len }),
                 .work_rescans => report.message("a correlated subquery did not fit the query workspace of {d} value cells and {d} row references (the work_rows limit, the --work-rows server option): it read its tables whole for {d} outer rows", .{ work.cells.len, work.refs.len, work.limit_count }),
                 .matched_rows => report.message("a single-table query matched more than {d} rows, which it holds until they are ordered and returned (the work_rows limit, the --work-rows server option)", .{work.limit_count}),
+                .result_values => report.message("the statement returns more than {d} bytes at once in values longer than {d} bytes (the --max-value-bytes server option sizes both this and the longest value)", .{ work.limit_count, config.text_bytes }),
                 .result_rows => report.message("the statement returns more than {d} rows at once (the result_rows limit, the --result-rows server option)", .{result_rows}),
                 .none => switch (err) {
                     error.WorkspaceCapacity => report.message("the statement needs more than the query workspace of {d} value cells and {d} row references{s} (the work_rows limit, the --work-rows server option)", .{ work.cells.len, work.refs.len, held }),

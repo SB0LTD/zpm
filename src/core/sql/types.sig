@@ -3031,6 +3031,10 @@ pub const Limit = enum(u8) {
     /// work_rows: the rows a single-table query matched, all held until
     /// they are ordered and returned (Work.limit_count of them fit).
     matched_rows,
+    /// The result's own region for values longer than text_bytes, which it
+    /// keeps after the statement (Work.limit_count bytes; the server's
+    /// --max-value-bytes sizes it).
+    result_values,
     /// work_rows: something an operator names (Work.fit) fits the
     /// workspace in no form it can take.
     work_fit,

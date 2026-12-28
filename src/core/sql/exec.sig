@@ -596,6 +596,12 @@ pub fn Exec(comptime config: types.Config) type {
                 return self.short(limit);
             }
 
+            /// Copies a result row's cells, its long values into the result's
+            /// own region: one with no room for them says so.
+            fn ownCells(self: *Work, result: anytype, output: anytype, input: anytype) Error!void {
+                result.copyCells(output, input) catch |err| return if (err == error.WorkspaceCapacity) self.shortOf(.result_values, result.values.bytes.len) else err;
+            }
+
             /// A workspace refusal of the single-table path that named no
             /// part is its one list: the rows it matched (selectMode).
             pub fn matched(self: *Work, err: Error) Error {
@@ -19506,7 +19512,7 @@ pub fn Exec(comptime config: types.Config) type {
             for (work.refs[list.start..][0..list.count], 0..) |offset, index| {
                 const output = result.rowMut(index)[0..p.count];
                 const input = work.cells[offset..][0..p.count];
-                if (work.values.used != 0) try result.copyCells(output, input) else @memcpy(output, input);
+                if (work.values.used != 0) try work.ownCells(result, output, input) else @memcpy(output, input);
             }
             result.row_count = list.count;
         }
@@ -21154,7 +21160,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if (produced) {
                         if (result.rowCapacity() == 0) return work.short(.result_rows);
                         const output = result.rowMut(0)[0..query.count];
-                        if (work.values.used != 0) try result.copyCells(output, row[0..query.count]) else @memcpy(output, row[0..query.count]);
+                        if (work.values.used != 0) try work.ownCells(result, output, row[0..query.count]) else @memcpy(output, row[0..query.count]);
                     }
                     result.row_count = @intFromBool(produced);
                 }
