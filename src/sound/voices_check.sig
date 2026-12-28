@@ -235,6 +235,14 @@ fn check(m: *converter.Converter, part: Part, on_card: bool) !void {
                 try m.painter.paint(h, &.{ .rough = rough, .voice = colour[0..flow.pitches], .there = there, .guidance = guidance, .steps = steps }, x);
                 try compare(name, x, limit);
             }
+            // The voice's half of the guidance stronger than the words'.
+            var plain: [flow.pitches]f32 = undefined;
+            const mean: [likeness.values]f32 = @splat(0);
+            m.colour.middle(&mean, &plain);
+            const x = got[0..noise.len];
+            @memcpy(x, noise);
+            try m.painter.paint(h, &.{ .rough = rough, .voice = colour[0..flow.pitches], .there = there, .guidance = 0.7, .similarity = 1.5, .clarity = 0.5, .plain = &plain, .steps = 3 }, x);
+            try compare("painted_apart", x, limit);
         },
         .pitch => {
             const rows = try reference("in_rows", &Static.in[0]);

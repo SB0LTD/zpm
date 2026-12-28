@@ -335,7 +335,7 @@
    "id": "chatterbox-vc",
    "name": "Chatterbox voice changer",
    "license": "MIT",
-   "note": "Says a recording again in another voice, with its words, pauses and tempo. Made for speech, not for singing.",
+   "note": "Says a recording again in another voice, with its words, pauses and tempo. Made for speech, not for singing. A made-up voice hides who speaks, but the words and the way of speaking stay and can still give a person away.",
    "tip": "Ten clear seconds of the voice, without music or other people, work best.",
    "path": "C:\\Just-Things\\Projects\\Models\\chatterbox",
    "memory_mb": 900,
@@ -344,6 +344,13 @@
    ],
    "clone": true,
    "max_input_s": 1800,
+   "voices": [
+    {
+     "id": "nobody",
+     "name": "A made-up voice",
+     "about": "hides who speaks"
+    }
+   ],
    "options": [
     {
      "id": "match",
@@ -373,14 +380,54 @@
      "usual": 0.7
     },
     {
+     "id": "similarity",
+     "name": "Similarity",
+     "help": "1 is usual. More goes further away from an average voice towards the chosen one. It works through the closeness above: at 0 there it does nothing.",
+     "kind": "number",
+     "min": 0,
+     "max": 2,
+     "step": 0.05,
+     "usual": 1
+    },
+    {
+     "id": "clarity",
+     "name": "Clarity",
+     "help": "1 is usual. More keeps sharper to what is said. When it is not the same as the similarity, the work takes half as long again.",
+     "kind": "number",
+     "min": 0,
+     "max": 2,
+     "step": 0.05,
+     "usual": 1
+    },
+    {
+     "id": "length",
+     "name": "Length",
+     "help": "0.5 is half as long and twice as fast, 2 is twice as long. The pitch stays.",
+     "kind": "number",
+     "min": 0.5,
+     "max": 2,
+     "step": 0.05,
+     "usual": 1
+    },
+    {
      "id": "steps",
      "name": "Steps",
      "help": "More steps take longer and are sometimes cleaner.",
      "kind": "number",
      "min": 1,
-     "max": 50,
+     "max": 100,
      "step": 1,
      "usual": 10
+    },
+    {
+     "id": "made_voice",
+     "name": "Number of the made-up voice",
+     "help": "Only for the made-up voice. 0 is another one each time. The same number gives the same voice again, as a rule also for other recordings of the same person.",
+     "kind": "number",
+     "min": 0,
+     "max": 999,
+     "step": 1,
+     "usual": 0
     }
    ]
   },
@@ -493,14 +540,16 @@
    "path": "C:\\Just-Things\\Projects\\Models\\chatterbox",
    "memory_mb": 2600,
    "tasks": [
-    "speech"
+    "speech",
+    "convert"
    ],
    "max_text": 4000,
    "min_speed": 0.5,
    "max_speed": 2,
    "clone": true,
-   "max_input_s": 30,
+   "max_input_s": 300,
    "max_cast": 4,
+   "present_words": true,
    "voices": [
     {
      "id": "own",
@@ -577,14 +626,16 @@
    "path": "C:\\Just-Things\\Projects\\Models\\chatterbox",
    "memory_mb": 2600,
    "tasks": [
-    "speech"
+    "speech",
+    "convert"
    ],
    "max_text": 4000,
    "min_speed": 0.5,
    "max_speed": 2,
    "clone": true,
-   "max_input_s": 30,
+   "max_input_s": 300,
    "max_cast": 4,
+   "present_words": true,
    "voices": [
     {
      "id": "own",

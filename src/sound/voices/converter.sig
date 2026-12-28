@@ -10,6 +10,8 @@
 //! Copyright (c) 2025 Resemble AI). Its own program takes a recording of any
 //! length in one go; here a long one is painted in pieces, each of which
 //! goes on from the last two seconds of the one before.
+//!
+//! Instead of a recording's voice it can take one that nobody has: nobody.sig.
 const std = @import("std");
 const gen = @import("image_gen");
 const sound_in = @import("sound_in");
@@ -19,6 +21,7 @@ pub const listener = @import("listener.sig");
 pub const likeness = @import("likeness.sig");
 pub const flow = @import("flow.sig");
 pub const throat = @import("throat.sig");
+pub const nobody = @import("nobody.sig");
 pub const Hand = hand.Hand;
 const Device = gen.device.Device;
 const Card = gen.device.Card;
@@ -59,7 +62,9 @@ pub const Watch = struct {
     say: *const fn (*anyopaque, Phase, done: u64, total: u64) error{Cancelled}!void,
 };
 
-/// Whose voice the result has.
+/// Whose voice the result has. Without a recording (`n` 0) the painter goes by
+/// the colour alone, as it did in half of its lessons (CosyVoice's flow.py
+/// leaves the rows of the voice out every second time).
 pub const Voice = struct {
     /// Rows of its recording, two for each number.
     rows: [max_voice * flow.rows_each * pitches]f32 = undefined,
@@ -71,9 +76,22 @@ pub const Voice = struct {
 
 pub const Ask = struct {
     guidance: f32 = 0.7,
+    /// See `flow.Painter.Ask`.
+    similarity: f32 = 1,
+    clarity: f32 = 1,
+    /// How long the result is, in lengths of the recording: least_length to
+    /// most_length.
+    length: f64 = 1,
     steps: usize = 10,
     seed: u64 = 0,
 };
+
+pub const least_length = 0.5;
+pub const most_length = 2;
+/// Rows of so many numbers.
+pub fn rowsOf(numbers: usize, length: f64) usize {
+    return @intFromFloat(@round(@as(f64, @floatFromInt(numbers * flow.rows_each)) * length));
+}
 
 pub const Converter = struct {
     file: hand.File = undefined,
@@ -151,15 +169,9 @@ pub const Converter = struct {
     pub fn learn(self: *Converter, high: []const f32, low: []const f32, v: *Voice) Error!void {
         const n = high.len / frame_out;
         std.debug.assert(n >= min_voice and n <= max_voice and high.len == n * frame_out and low.len == n * frame_in);
-        const S = struct {
-            var rows: [likeness.most_rows * pitches]f32 = undefined;
-        };
         v.n = n;
         ears.painterRows(self.device.pool, high, v.rows[0 .. n * flow.rows_each * pitches]);
-        const count = ears.likenessCount(low.len);
-        const rows = S.rows[0 .. count * pitches];
-        ears.likenessRows(self.device.pool, low, rows);
-        try self.likeness.know(&self.hand, rows, &v.likeness);
+        try self.who(low, &v.likeness);
         self.colour.of(&v.likeness, &v.colour);
         const Whole = struct {
             x: []const f32,
@@ -170,6 +182,24 @@ pub const Converter = struct {
         var whole: Whole = .{ .x = low };
         const got = try self.listen(&whole, low.len, null, &v.numbers);
         std.debug.assert(got.len == n);
+    }
+
+    /// Who speaks: up to ten seconds at 16 kHz, at least a fifth of one.
+    pub fn who(self: *Converter, low: []const f32, out: *[likeness.values]f32) Error!void {
+        const S = struct {
+            var rows: [likeness.most_rows * pitches]f32 = undefined;
+        };
+        const rows = S.rows[0 .. ears.likenessCount(low.len) * pitches];
+        ears.likenessRows(self.device.pool, low, rows);
+        try self.likeness.know(&self.hand, rows, out);
+    }
+    /// A voice that nobody has, far from `from`. Draws are counted from
+    /// `first`; returns the one that was taken.
+    pub fn makeUp(self: *const Converter, seed: u64, from: *const [likeness.values]f32, first: usize, v: *Voice) usize {
+        v.n = 0;
+        const taken = nobody.away(seed, from, first, &v.likeness);
+        self.colour.of(&v.likeness, &v.colour);
+        return taken;
     }
 
     /// Numbers a recording of so many samples at 16 kHz gives.
@@ -226,28 +256,40 @@ pub const Converter = struct {
         return out[0..n];
     }
 
-    /// Rows of the voice saying what the numbers say: two for each.
+    /// Rows of the voice saying what the numbers say: two for each, or as many
+    /// as `rowsOf` says for another length.
     pub fn paint(self: *Converter, v: *const Voice, numbers: []const u16, a: *const Ask, watch: ?Watch, out: []f32) Error!void {
         const per = flow.rows_each * pitches;
         const S = struct {
             var read: [flow.most]u16 = undefined;
             var rough: [flow.most_rows * pitches]f32 = undefined;
+            var wide: [flow.most_rows * pitches]f32 = undefined;
             var there: [flow.most_rows * pitches]f32 = undefined;
             var x: [flow.most_rows * pitches]f32 = undefined;
         };
-        std.debug.assert(out.len == numbers.len * per);
+        std.debug.assert(out.len == rowsOf(numbers.len, a.length) * pitches);
+        var plain: [pitches]f32 = undefined;
+        self.colour.middle(&nobody.mean(), &plain);
         const d = &self.device;
-        var tell: Painting = .{ .watch = watch, .steps = a.steps, .total = pieces(v.n, numbers.len) * a.steps };
+        var tell: Painting = .{ .watch = watch, .steps = a.steps, .total = pieces(v.n, numbers.len, a.length) * a.steps };
         @memcpy(S.read[0..v.n], v.numbers[0..v.n]);
         @memcpy(S.there[0 .. v.n * per], v.rows[0 .. v.n * per]);
         var done: usize = 0;
         var number: usize = 0;
         while (done < numbers.len) : (number += 1) {
-            const p = pieceAt(v.n, done, numbers.len);
+            const p = pieceAt(v.n, done, numbers.len, a.length);
             const before = v.n + p.old;
             const n = before + p.new;
+            // The same places in the result, whose rows may lie closer
+            // together or further apart than those of the numbers.
+            const own = v.n * flow.rows_each;
+            const start = rowsOf(done - p.old, a.length);
+            const now = rowsOf(done, a.length);
+            const end_ = rowsOf(done + p.new, a.length);
+            const there = own + now - start;
+            const rows = own + end_ - start;
             @memcpy(S.read[v.n..][0 .. p.old + p.new + p.ahead], numbers[done - p.old ..][0 .. p.old + p.new + p.ahead]);
-            @memcpy(S.there[v.n * per ..][0 .. p.old * per], out[(done - p.old) * per .. done * per]);
+            @memcpy(S.there[own * pitches .. there * pitches], out[start * pitches .. now * pitches]);
             const mark = d.used;
             defer d.used = mark;
             {
@@ -257,19 +299,28 @@ pub const Converter = struct {
                 try self.reader.read(&self.hand, S.read[0 .. n + p.ahead], p.ahead, rough);
                 try d.get(std.mem.sliceAsBytes(S.rough[0 .. n * per]), rough);
             }
-            const x = S.x[0 .. n * per];
+            var basis: []const f32 = S.rough[0 .. n * per];
+            if (a.length != 1) {
+                @memcpy(S.wide[0 .. own * pitches], basis[0 .. own * pitches]);
+                stretch(basis[own * pitches ..], (done - p.old) * flow.rows_each, a.length, start, S.wide[own * pitches .. rows * pitches]);
+                basis = S.wide[0 .. rows * pitches];
+            }
+            const x = S.x[0 .. rows * pitches];
             gen.schedule.noise(a.seed +% number *% 0x9e3779b97f4a7c15, x);
             tell.before = number * a.steps;
             try self.painter.paint(&self.hand, &.{
-                .rough = S.rough[0 .. n * per],
+                .rough = basis,
                 .voice = &v.colour,
-                .there = S.there[0 .. before * per],
+                .there = S.there[0 .. there * pitches],
                 .guidance = a.guidance,
+                .similarity = a.similarity,
+                .clarity = a.clarity,
+                .plain = &plain,
                 .steps = a.steps,
                 .context = &tell,
                 .say = &Painting.say,
             }, x);
-            @memcpy(out[done * per ..][0 .. p.new * per], x[before * per ..]);
+            @memcpy(out[now * pitches .. end_ * pitches], x[there * pitches ..]);
             done += p.new;
         }
     }
@@ -311,35 +362,82 @@ pub const Converter = struct {
 
 const Piece = struct { old: usize, new: usize, ahead: usize };
 /// What is painted next when `done` of `all` numbers are.
-fn pieceAt(voice: usize, done: usize, all: usize) Piece {
-    const old = @min(again, done);
-    const room = flow.most - voice - old;
+fn pieceAt(voice: usize, done: usize, all: usize, length: f64) Piece {
+    const old: usize = @min(again, done);
     const left = all - done;
-    if (left <= room) return .{ .old = old, .new = left, .ahead = 0 };
-    const new = room - flow.ahead;
+    // Room for numbers that are read, and for rows that are painted.
+    const read = flow.most - voice - old;
+    const free: f64 = @floatFromInt(flow.most_rows - voice * flow.rows_each);
+    var painted = @as(usize, @intFromFloat(@floor(free / (flow.rows_each * length)))) - old;
+    while (voice * flow.rows_each + rowsOf(done + painted, length) - rowsOf(done - old, length) > flow.most_rows) painted -= 1;
+    if (left <= @min(read, painted)) return .{ .old = old, .new = left, .ahead = 0 };
+    const new = @min(read - flow.ahead, painted);
     return .{ .old = old, .new = new, .ahead = @min(flow.ahead, left - new) };
 }
-fn pieces(voice: usize, all: usize) usize {
+fn pieces(voice: usize, all: usize, length: f64) usize {
     var n: usize = 0;
     var done: usize = 0;
-    while (done < all) : (n += 1) done += pieceAt(voice, done, all).new;
+    while (done < all) : (n += 1) done += pieceAt(voice, done, all, length).new;
     return n;
+}
+/// Rows closer together or further apart: out begins with row `start` of the
+/// result, in with row `first` of the source. Between two rows a straight
+/// line. The painter makes the sound of it anew, so the pitch stays.
+fn stretch(in: []const f32, first: usize, length: f64, start: usize, out: []f32) void {
+    const last: f64 = @floatFromInt(in.len / pitches - 1);
+    for (0..out.len / pitches) |r| {
+        const place = (@as(f64, @floatFromInt(start + r)) + 0.5) / length - 0.5 - @as(f64, @floatFromInt(first));
+        const near = std.math.clamp(place, 0, last);
+        const low: usize = @intFromFloat(@floor(near));
+        const high = @min(low + 1, in.len / pitches - 1);
+        const k: f32 = @floatCast(near - @floor(near));
+        for (out[r * pitches ..][0..pitches], in[low * pitches ..][0..pitches], in[high * pitches ..][0..pitches]) |*y, a, b| y.* = a + k * (b - a);
+    }
 }
 
 test "voices: pieces take all of a recording, each with a look ahead but the last" {
     const t = std.testing;
-    for ([_]usize{ 1, 400, 518, 519, 520, 1000, max_frames }) |all| for ([_]usize{ min_voice, max_voice }) |voice| {
+    for ([_]usize{ 1, 400, 518, 519, 520, 1000, max_frames }) |all| for ([_]usize{ 0, min_voice, max_voice }) |voice| for ([_]f64{ 1, least_length, 0.77, 1.35, most_length }) |length| {
         var done: usize = 0;
         while (done < all) {
-            const p = pieceAt(voice, done, all);
+            const p = pieceAt(voice, done, all, length);
             try t.expect(p.new > 0 and voice + p.old + p.new + p.ahead <= flow.most);
+            try t.expect(voice * flow.rows_each + rowsOf(done + p.new, length) - rowsOf(done - p.old, length) <= flow.most_rows);
             try t.expect(done + p.new + p.ahead <= all and (done + p.new == all) == (p.ahead == 0));
             done += p.new;
         }
         try t.expectEqual(all, done);
     };
-    try t.expectEqual(@as(usize, 1), pieces(250, 518));
-    try t.expectEqual(@as(usize, 2), pieces(250, 519));
+    try t.expectEqual(@as(usize, 1), pieces(250, 518, 1));
+    try t.expectEqual(@as(usize, 2), pieces(250, 519, 1));
+}
+
+test "voices: another length keeps the order and the ends, and meets where pieces do" {
+    const t = std.testing;
+    const S = struct {
+        var in: [40 * pitches]f32 = undefined;
+        var whole: [80 * pitches]f32 = undefined;
+        var part: [80 * pitches]f32 = undefined;
+    };
+    // Each row holds its own number.
+    for (0..40) |r| @memset(S.in[r * pitches ..][0..pitches], @floatFromInt(r));
+    stretch(&S.in, 0, 1, 0, S.whole[0..S.in.len]);
+    try t.expectEqualSlices(f32, &S.in, S.whole[0..S.in.len]);
+    for ([_]f64{ 0.5, 1.3, 2 }) |length| {
+        const n = rowsOf(20, length);
+        const whole = S.whole[0 .. n * pitches];
+        stretch(&S.in, 0, length, 0, whole);
+        for (0..n) |r| {
+            const want = std.math.clamp((@as(f64, @floatFromInt(r)) + 0.5) / length - 0.5, 0, 39);
+            try t.expectApproxEqAbs(@as(f32, @floatCast(want)), whole[r * pitches + 7], 1e-4);
+        }
+        // From number 10 on alone: the same but for its first rows, which
+        // would look at what lies before.
+        const start = rowsOf(10, length);
+        const part = S.part[0 .. (n - start) * pitches];
+        stretch(S.in[20 * pitches ..], 20, length, start, part);
+        for (part[2 * pitches ..], whole[(start + 2) * pitches ..]) |a, b| try t.expectApproxEqAbs(b, a, 1e-4);
+    }
 }
 
 test "voices: the listener's windows meet without a gap" {

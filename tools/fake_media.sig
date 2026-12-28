@@ -201,6 +201,7 @@ fn tell(r: *const media.Run) !void {
     if (r.seconds) |x| try b.print(", {d} s", .{x});
     if (r.strength) |x| try b.print(", change {d}", .{x});
     if (r.task == .edit_speech) try b.print(", now: {s}", .{r.voice_text});
+    if (r.task == .convert) try b.print(", voice {s}, language {s}, says {s}, options {s}", .{ if (r.voice_file.len != 0) "copied" else r.voice, r.language, r.prompt, r.options.json });
     try say(.{ .note = .{ .id = r.id, .text = b.buffered() } });
 }
 
