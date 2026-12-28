@@ -5087,7 +5087,8 @@ pub fn Storage(comptime config: types.Config) type {
                 arenas.release(arenas.context, memory);
                 return null;
             }
-            return memory[0..words];
+            // Whole: it is returned as it came.
+            return memory;
         }
 
         /// A table's bank block: the arena its plan sized, else pages.
