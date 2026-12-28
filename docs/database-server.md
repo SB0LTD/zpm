@@ -70,7 +70,15 @@ without input. The owner that sees an Attention behind a running request calls
 `noteAttention()` and `Connection.requestCancel()`. RPC values are read
 completely before anything runs; substitution respects quoted strings,
 identifiers and comments. Table-valued parameters, CLR types, MARS and
-distributed transactions return errors.
+distributed transactions return errors. Browse mode, server cursors and
+descriptions name base tables, keys, identity and computed columns from
+`Connection.columnOrigins`; a plain SELECT does not ask for them.
+
+A connection with a T-SQL front end declares `runs_tsql = true` and
+`TsqlRunner`. The session then hands it batches, `sp_executesql` and prepared
+statements and procedure calls (`start`, `declare`), writes its events (`next`,
+`moreRows`) as tokens and returns OUTPUT parameters from its variables
+(`value`). `execute` and `describe` take the engine's SQL either way.
 
 These are bounded compatibility subsets, not complete SQL dialect or catalog
 implementations. PostgreSQL optionally enforces SCRAM-SHA-256: import `scram`,

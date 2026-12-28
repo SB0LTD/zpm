@@ -364,6 +364,85 @@ fn checkpointImage() !void {
     try expectText(&restored, "SELECT pg_column_compression(body) FROM c WHERE id = 2", "pglz", @src());
     try expectText(&restored, "SELECT body = repeat('body 2 ', 1000) FROM c WHERE id = 2", "t", @src());
     try expectText(&restored, "SELECT sum(length(body)) FROM k", "12600", @src());
+    try sameValues(&replica, &.{&restored}, "SELECT string_agg(id || ':' || md5(body), ',' ORDER BY id) FROM c", @src());
+    // Records after the image: rows it holds change again, new rows come,
+    // the method changes, and an index asks for plain values.
+    const copies = [_]*DB{ &replica, &restored };
+    try later(&db, &copies, "UPDATE c SET note = 'after' WHERE id = 2");
+    try later(&db, &copies, "UPDATE c SET body = body || 'x' WHERE id = 4");
+    try later(&db, &copies, "DELETE FROM c WHERE id = 5");
+    try later(&db, &copies, "ALTER TABLE c ALTER COLUMN body SET COMPRESSION lz4");
+    try later(&db, &copies, "INSERT INTO c VALUES (20, repeat('next ', 900), NULL, NULL)");
+    for (copies) |copy| {
+        try expectText(copy, "SELECT pg_column_compression(body) FROM c WHERE id = 2", "pglz", @src());
+        try expectText(copy, "SELECT pg_column_compression(body) FROM c WHERE id = 20", "lz4", @src());
+        try expectText(copy, "SELECT length(body) FROM c WHERE id = 4", "7001", @src());
+    }
+    try sameValues(&db, &copies, "SELECT string_agg(id || ':' || md5(body), ',' ORDER BY id) FROM c", @src());
+    try sameValues(&db, &copies, "SELECT string_agg(id || ':' || md5(data::text), ',' ORDER BY id) FROM c", @src());
+    try later(&db, &copies, "CREATE INDEX c_body ON c (left(body, 10))");
+    for (copies) |copy| try expectText(copy, "SELECT count(pg_column_compression(body)) FROM c", "0", @src());
+    try sameValues(&db, &copies, "SELECT string_agg(id || ':' || md5(body), ',' ORDER BY id) FROM c", @src());
+}
+
+/// Executes on `source` with a change record and applies it to `copies`.
+fn later(source: *DB, copies: []const *DB, text: []const u8) !void {
+    var used: usize = 0;
+    source.executeChanges(text, &result, &record, &used, null, null) catch |err| {
+        std.debug.print("logged statement failed with {s}: {s}\n", .{ @errorName(err), text });
+        return err;
+    };
+    try check(used != 0, @src());
+    for (copies) |copy| copy.applyChangeRecord(record[0..used], &scratch) catch |err| {
+        std.debug.print("replay failed with {s}: {s}\n", .{ @errorName(err), text });
+        return err;
+    };
+}
+
+/// `query`, one text value, gives in every copy what it gives in `source`.
+fn sameValues(source: *DB, copies: []const *DB, query: []const u8, src: std.builtin.SourceLocation) !void {
+    try run(source, query);
+    try check(result.row_count == 1 and result.row(0)[0] != .null_value, src);
+    const shown = try DB.Io.format(&result.row(0)[0], false, &DB.Result.default_session.*, &rendered);
+    const expected = statement[0..shown.len];
+    @memcpy(expected, shown);
+    for (copies) |copy| try expectText(copy, query, expected, src);
+}
+
+var one: DB = .{};
+var one_full: DB = .{};
+var one_compact: DB = .{};
+var one_heaps: [3][4 << 20]u8 align(16) = undefined;
+var one_scratches: [3][1 << 20]u8 align(16) = undefined;
+
+/// A database of one compressed table and nothing else: the smallest image
+/// formats hold no table settings, so it takes the full one. A compact
+/// image with settings, as releases up to 0.5.1 wrote them, opens too.
+fn loneTable() !void {
+    for ([_]*DB{ &one, &one_full, &one_compact }, &one_heaps, &one_scratches) |target, *heap, *values| try target.bindValueMemory(heap, values, 1 << 20);
+    try run(&one, "CREATE TABLE docs (id INT PRIMARY KEY, body TEXT COMPRESSION pglz, data JSONB COMPRESSION lz4)");
+    try run(&one, "INSERT INTO docs SELECT g, repeat('body ' || g || ' ', 1000), ('{\"k\": \"' || repeat('json ', 1000) || '\"}')::jsonb FROM generate_series(1, 4) g");
+    image.used = 0;
+    try DB.BaseSnapshot.write(&one, &image, &record);
+    try check(std.mem.eql(u8, image.bytes[0..8], "RSBASE11"), @src());
+    try DB.BaseSnapshot.restore(&one_full, &image, one.csn, &record, &scratch);
+    // The compact image: the table's slot and row count end its header, and
+    // the definition, rows and counters follow as they are.
+    try check(image.bytes[24] == 0xf0 and std.mem.readInt(u32, image.bytes[25..29], .little) == 8, @src());
+    @memcpy(image.bytes[0..8], "RSBASE01");
+    image.used -= 13;
+    for (16..image.used) |at| image.bytes[at] = image.bytes[at + 13];
+    try DB.BaseSnapshot.restore(&one_compact, &image, one.csn, &record, &scratch);
+    const copies = [_]*DB{ &one_full, &one_compact };
+    for (copies) |copy| {
+        try expectText(copy, "SELECT pg_column_compression(body) FROM docs WHERE id = 1", "pglz", @src());
+        try expectText(copy, "SELECT pg_column_compression(data) FROM docs WHERE id = 1", "lz4", @src());
+    }
+    try later(&one, &copies, "UPDATE docs SET body = body || '!' WHERE id = 3");
+    try later(&one, &copies, "INSERT INTO docs VALUES (5, repeat('later ', 900), NULL)");
+    for (copies) |copy| try expectText(copy, "SELECT pg_column_compression(body) FROM docs WHERE id = 5", "pglz", @src());
+    try sameValues(&one, &copies, "SELECT string_agg(id || ':' || md5(body), ',' ORDER BY id) FROM docs", @src());
+    try sameValues(&one, &copies, "SELECT string_agg(id || ':' || md5(data::text), ',' ORDER BY id) FROM docs", @src());
 }
 
 pub fn main() !void {
@@ -377,6 +456,7 @@ pub fn main() !void {
     try updates();
     try keys();
     try checkpointImage();
+    try loneTable();
     try triggers();
     try definitions();
     std.debug.print("compression contract: {d} assertions passed\n", .{assertions});

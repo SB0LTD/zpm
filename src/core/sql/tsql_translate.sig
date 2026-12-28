@@ -563,7 +563,7 @@ pub fn Translator(comptime Host: type) type {
 
         pub fn caseSensitive(name: []const u8) bool {
             const plain = std.mem.trim(u8, name, "[]\"");
-            return std.ascii.indexOfIgnoreCase(plain, "_CS") != null or std.ascii.indexOfIgnoreCase(plain, "_BIN") != null;
+            return std.ascii.findIgnoreCase(plain, "_CS") != null or std.ascii.findIgnoreCase(plain, "_BIN") != null;
         }
 
         /// A time zone: Windows' names as the IANA zones they stand for.

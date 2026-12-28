@@ -15,6 +15,8 @@ pub const DateOrder = enum { mdy, dmy, ymd };
 pub const Action = union(enum) {
     /// Statements are described, not run.
     format_only: bool,
+    /// Answers name the tables and keys behind their columns.
+    no_browsetable: bool,
     /// RAMSQL already behaves so.
     accepted: void,
     nocount: bool,
@@ -115,6 +117,10 @@ pub fn parseSetting(source: []const u8, start: usize) ?Setting {
     if (wire.equal(name, "fmtonly")) {
         const value = onOff(&words) orelse return null;
         return .{ .action = .{ .format_only = value }, .end = words.position };
+    }
+    if (wire.equal(name, "no_browsetable")) {
+        const value = onOff(&words) orelse return null;
+        return .{ .action = .{ .no_browsetable = value }, .end = words.position };
     }
     if (wire.equal(name, "implicit_transactions")) {
         const value = onOff(&words) orelse return null;
@@ -253,9 +259,10 @@ pub fn statementEnd(source: []const u8, start: usize) usize {
     return position;
 }
 
-/// The end of a statement under SET FMTONLY ON. Bulk-copy clients write
-/// `SELECT * FROM t SET FMTONLY OFF` without a semicolon between them.
-pub fn formatOnlyEnd(source: []const u8, start: usize) usize {
+/// The end of a statement under SET FMTONLY ON or NO_BROWSETABLE ON.
+/// Clients write `SELECT * FROM t SET FMTONLY OFF` without a semicolon
+/// between them (bulk copy, SqlClient's CommandBehavior.KeyInfo).
+pub fn optionEnd(source: []const u8, start: usize) usize {
     const end = statementEnd(source, start);
     var words: Words = .{ .source = source[0..end], .position = start };
     while (true) {
@@ -264,8 +271,29 @@ pub fn formatOnlyEnd(source: []const u8, start: usize) usize {
         if (word.len == 0) return end;
         if (!wire.equal(word, "set")) continue;
         var after = words;
-        if (after.take("fmtonly") and (after.take("on") or after.take("off"))) return at;
+        if ((after.take("fmtonly") or after.take("no_browsetable")) and (after.take("on") or after.take("off"))) return at;
     }
+}
+
+/// `text` without its FOR BROWSE; null: it has none.
+pub fn withoutBrowse(text: []const u8) ?[]const u8 {
+    const last = "browse";
+    if (text.len < last.len + 4 or !wire.equal(text[text.len - last.len ..], last)) return null;
+    const before = wire.trimSpace(text[0 .. text.len - last.len]);
+    // At least one blank between the words, and one before FOR.
+    if (before.len == text.len - last.len or before.len < 4) return null;
+    const word = before.len - 3;
+    if (!wire.equal(before[word..], "for") or wire.nameByte(before[word - 1])) return null;
+    return wire.trimSpace(before[0..word]);
+}
+
+/// `SELECT @@TRANCOUNT` alone: the end of the statement. The session
+/// counts BEGIN TRAN, not the engine.
+pub fn transactionCount(source: []const u8, start: usize) ?usize {
+    var words: Words = .{ .source = source, .position = start };
+    if (!words.take("select") or !words.take("@@trancount")) return null;
+    const word = words.peek();
+    return if (word.len == 0 or word[0] == ';') words.position else null;
 }
 
 /// Past blanks, comments and empty statements.
