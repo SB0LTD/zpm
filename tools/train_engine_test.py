@@ -310,6 +310,11 @@ def events():
     values = [(e[2], fields(fields(e[5])[1])) for e in got[1:]]
     assert [s for s, v in values if v[1] == b"loss"] == [1, 2, 3] and near([float(np.frombuffer(v[2], np.float32)[0]) for s, v in values if v[1] == b"loss"], l, 1e-5)
 def practise():
+    # The model under an adapter in 8 bits: nearer to 16 bits than 4 are, and it learns.
+    near8, near4 = (abs(step_losses(make("eight", dict(method=m, batch_size=4, max_steps=1) | more))[0][0] - step_losses(make("eight", dict(method="lora", batch_size=4, max_steps=1)))[0][0]) for m, more in (("lora", dict(base_precision="8bit")), ("qlora", {})))
+    print(f"   8 bits: {near8:.5f} from 16 bits, 4 bits: {near4:.5f}"); assert near8 < near4
+    l, out = step_losses(make("eight", dict(method="lora", base_precision="8bit", max_steps=12, batch_size=4))); assert l[-1] < l[0]
+    code, out = run(make("eight", dict(method="full", base_precision="8bit"))); assert code == 1 and "All weights learn" in out[-1]["message"]
     # The same steps with and without the rounding; then both as an export would leave them.
     how = dict(method="lora", schedule="constant", warmup_steps=0, batch_size=4, max_steps=24, evaluate_every=1, keep_checkpoints=1)
     def first(folder): return step_losses(make("practise2", dict(method="lora", batch_size=4, max_steps=1, practise_format="int4"), base=folder))[0][0]

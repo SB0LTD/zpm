@@ -93,8 +93,8 @@ pub const Earlier = struct {
 pub const Want = struct {
     /// Null: every weight learns.
     adapter: ?Adapter,
-    /// Frozen matrices are packed to 4 bits.
-    four_bits: bool = false,
+    /// Frozen matrices are packed: q4_0 or q8_0.
+    small: ?quantize.Type = null,
     /// Only its vectors are wanted: the last matrix is left out.
     vectors: bool = false,
     /// The caller can teach Qwen3.5, which not every way of a run can yet.
@@ -535,8 +535,8 @@ pub const Loaded = struct {
         for (l.model.layers) |*x| for (&x.linear) |*o| switch (o.weight) {
             .param => {},
             .packed_rows => |p| if (p.bytes.len == 0) {
-                const to = try l.memory.take(u8, o.out * (o.in / 32 * 18));
-                if (!pack(l.pool, o.source.?, o.out, o.in, to)) {
+                const to = try l.memory.take(u8, o.out * (o.in / 32 * p.type.blockBytes()));
+                if (!pack(l.pool, o.source.?, o.out, o.in, p.type, to)) {
                     l.why = not_numbers;
                     return error.WeightsBroken;
                 }
@@ -587,7 +587,7 @@ pub const Loaded = struct {
                 .param => continue,
             };
             var bad: std.atomic.Value(bool) = .init(false);
-            l.pool.each(o.out, &Row{ .from = from, .cols = o.in, .small = small, .what = a.kind, .to = room, .lengths = if (a.kind == .dora) l.params[o.length].w else &.{}, .bad = &bad });
+            l.pool.each(o.out, &Row{ .from = from, .cols = o.in, .small = if (small) o.weight.packed_rows.type else null, .what = a.kind, .to = room, .lengths = if (a.kind == .dora) l.params[o.length].w else &.{}, .bad = &bad });
             if (bad.load(.acquire)) {
                 l.why = not_numbers;
                 return error.WeightsBroken;
@@ -623,7 +623,7 @@ pub const Loaded = struct {
     const Row = struct {
         from: matrixes.Rows(F),
         cols: usize,
-        small: bool,
+        small: ?quantize.Type,
         what: @FieldType(Adapter, "kind"),
         to: []F,
         lengths: []F,
@@ -637,13 +637,13 @@ pub const Loaded = struct {
                 const n: usize = @min(256, s.cols - at);
                 const got = s.from.part(row, at, x[0..n]);
                 for (x[0..n], got) |*o, y| o.* = y;
-                if (s.small and s.what != .pissa) {
-                    var bytes: [256 / 32 * 18]u8 = undefined;
-                    const part = bytes[0 .. n / 32 * 18];
-                    quantize.encodeRow(.q4_0, x[0..n], part, null, null) catch return s.bad.store(true, .release);
-                    model.unpackRow(.q4_0, part, small[0..n]);
+                if (s.small) |kind| if (s.what != .pissa) {
+                    var bytes: [256 / 32 * 34]u8 = undefined;
+                    const part = bytes[0 .. n / 32 * kind.blockBytes()];
+                    quantize.encodeRow(kind, x[0..n], part, null, null) catch return s.bad.store(true, .release);
+                    model.unpackRow(kind, part, small[0..n]);
                     for (x[0..n], small[0..n]) |*o, y| o.* = if (s.what == .loftq) o.* - y else y;
-                }
+                };
                 for (x[0..n]) |v| total += @as(f64, v) * v;
                 if (s.lengths.len == 0) @memcpy(s.to[row * s.cols + at ..][0..n], x[0..n]);
             }
@@ -677,7 +677,7 @@ pub const Loaded = struct {
             if (size[0] == 0) continue;
             const part = partOf(m);
             o.* = .{ .out = size[0], .in = size[1] };
-            o.weight = try l.matrix(name(&b, "model.layers.{d}.{s}.{t}.weight", .{ i, part, m }), size[0], size[1], l.want.adapter == null, if (l.want.four_bits) &o.source else null);
+            o.weight = try l.matrix(name(&b, "model.layers.{d}.{s}.{t}.weight", .{ i, part, m }), size[0], size[1], l.want.adapter == null, if (l.want.small != null) &o.source else null);
             const bias = name(&b, "model.layers.{d}.{s}.{t}.bias", .{ i, part, m });
             if (l.weights.has(bias)) {
                 const v = try l.vector(bias, size[0]);
@@ -856,8 +856,9 @@ pub const Loaded = struct {
         if (small) |source| if (cols % 32 == 0) {
             source.* = from;
             // Already as it is wanted.
-            if (from.kind == .boxed and from.type == .q4_0 and from.pairs == 0) return .{ .packed_rows = .{ .type = .q4_0, .bytes = @alignCast(from.ptr[0 .. rows * (cols / 32 * 18)]) } };
-            return .{ .packed_rows = .{ .type = .q4_0, .bytes = &.{} } };
+            const kind = l.want.small.?;
+            if (from.kind == .boxed and from.type == kind and from.pairs == 0) return .{ .packed_rows = .{ .type = kind, .bytes = @alignCast(from.ptr[0 .. rows * (cols / 32 * kind.blockBytes())]) } };
+            return .{ .packed_rows = .{ .type = kind, .bytes = &.{} } };
         };
         return .{ .plain = from };
     }
@@ -894,12 +895,12 @@ pub const Loaded = struct {
     const M = matrixes.Matrix(F);
 };
 
-/// Rows to 4 bits; false when there is something that is not a number.
-pub fn pack(pool: *Pool, from: @import("matrix.sig").Rows(F), rows: usize, cols: usize, to: []u8) bool {
+/// Rows to 4 or 8 bits; false when there is something that is not a number.
+pub fn pack(pool: *Pool, from: @import("matrix.sig").Rows(F), rows: usize, cols: usize, kind: quantize.Type, to: []u8) bool {
     const Job = struct {
         from: @TypeOf(from),
         cols: usize,
-        row: usize,
+        kind: quantize.Type,
         to: []u8,
         bad: *std.atomic.Value(bool),
         pub fn run(p: *const @This(), row: usize) void {
@@ -911,12 +912,13 @@ pub fn pack(pool: *Pool, from: @import("matrix.sig").Rows(F), rows: usize, cols:
                 if (p.from.kind == .real) for (x[0..n], got) |*o, y| {
                     o.* = y;
                 };
-                quantize.encodeRow(.q4_0, x[0..n], p.to[row * p.row + at / 32 * 18 ..][0 .. n / 32 * 18], null, null) catch p.bad.store(true, .release);
+                const size = p.kind.blockBytes();
+                quantize.encodeRow(p.kind, x[0..n], p.to[(row * p.cols + at) / 32 * size ..][0 .. n / 32 * size], null, null) catch p.bad.store(true, .release);
             }
         }
     };
     var bad: std.atomic.Value(bool) = .init(false);
-    pool.each(rows, &Job{ .from = from, .cols = cols, .row = cols / 32 * 18, .to = to, .bad = &bad });
+    pool.each(rows, &Job{ .from = from, .cols = cols, .kind = kind, .to = to, .bad = &bad });
     return !bad.load(.acquire);
 }
 
@@ -976,7 +978,7 @@ test "a folder comes in: frozen, packed, learning, and in two files" {
     }
     const config = "{\"model_type\":\"qwen2\",\"hidden_size\":32,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"num_hidden_layers\":1,\"intermediate_size\":64,\"vocab_size\":20,\"tie_word_embeddings\":true}";
     const line: model.Line = .{ .tokens = &.{ 1, 5, 9, 3 }, .segments = &.{.{ .start = 0, .end = 4 }}, .targets = &.{ 5, 9, 3, -1 } };
-    var losses: [4]f64 = undefined;
+    var losses: [5]f64 = undefined;
     const all: Want = .{ .adapter = null };
     const never = struct {
         fn stop(_: *anyopaque, _: usize, _: usize) bool {
@@ -984,8 +986,8 @@ test "a folder comes in: frozen, packed, learning, and in two files" {
         }
     }.stop;
     const lora: Adapter = .{ .rank = 4, .alpha = 8 };
-    for (&losses, [_]Want{ all, .{ .adapter = lora }, .{ .adapter = lora, .four_bits = true }, all }, 0..) |*loss, want, i| {
-        if (i == 0 or i == 3) {
+    for (&losses, [_]Want{ all, .{ .adapter = lora }, .{ .adapter = lora, .small = .q4_0 }, .{ .adapter = lora, .small = .q8_0 }, all }, 0..) |*loss, want, i| {
+        if (i == 0 or i == 4) {
             var f: files.Folder = .{};
             try f.begin(dir, 0);
             try f.file("config.json", config);
@@ -1014,7 +1016,8 @@ test "a folder comes in: frozen, packed, learning, and in two files" {
     try t.expectApproxEqAbs(losses[0], losses[1], 1e-5);
     try t.expect(losses[2] != losses[1]);
     try t.expectApproxEqAbs(losses[1], losses[2], 0.2);
-    try t.expectEqual(losses[0], losses[3]);
+    try t.expect(losses[3] != losses[1] and @abs(losses[3] - losses[1]) < @abs(losses[2] - losses[1]));
+    try t.expectEqual(losses[0], losses[4]);
 
     // The other kinds: DoRA begins as LoRA in 4 bits, the starts mend it.
     for ([_]@FieldType(Adapter, "kind"){ .dora, .loftq, .pissa }) |kind| {
@@ -1023,7 +1026,7 @@ test "a folder comes in: frozen, packed, learning, and in two files" {
         var a = lora;
         a.kind = kind;
         a.rank = 8;
-        try S.one.open(&S.memory, &S.pool, dir, .{ .adapter = a, .four_bits = true });
+        try S.one.open(&S.memory, &S.pool, dir, .{ .adapter = a, .small = .q4_0 });
         try t.expect(try S.one.begin(&S.one, never));
         try S.one.here();
         try S.one.model.prepare(&S.memory, 4, .on, true, false);

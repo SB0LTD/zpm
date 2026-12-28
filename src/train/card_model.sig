@@ -1,6 +1,6 @@
 //! model.sig's Model on the card: the same passes over the same weights, and
 //! the optimizer. What the products read is 16 bit (bf16), what is added up
-//! 32 bit. Frozen weights are bf16 or 4 bits, widened when their turn comes.
+//! 32 bit. Frozen weights are bf16 or 4 or 8 bits, widened when their turn comes.
 //! Everything lies in one block of the card's memory, whose size is known
 //! before a weight is read.
 //!
@@ -337,7 +337,7 @@ pub const Engine = struct {
     fn frozenBytes(w: *const model.Weight(f32), rows: usize, cols: usize) usize {
         return switch (w.*) {
             .plain => matrixBytes(rows, cols),
-            .packed_rows => rows * (cols / 32 * 18),
+            .packed_rows => |p| rows * (cols / 32 * p.type.blockBytes()),
             .param => 0,
         };
     }
@@ -624,19 +624,19 @@ pub const Engine = struct {
         const plain = switch (w.*) {
             .param => return,
             .plain => |r| r,
-            .packed_rows => |p| return if (p.bytes.len > 0) e.store(to, 0, p.bytes) else e.pack(source.?, to, rows, cols),
+            .packed_rows => |p| return if (p.bytes.len > 0) e.store(to, 0, p.bytes) else e.pack(source.?, to, rows, cols, p.type),
         };
         try Common.sendPlain(e, plain, to, rows, cols);
     }
-    fn pack(e: *Engine, from: matrix.Rows(f32), to: To, rows: usize, cols: usize) Error!void {
-        const size = cols / 32 * 18;
+    fn pack(e: *Engine, from: matrix.Rows(f32), to: To, rows: usize, cols: usize, kind: quantize.Type) Error!void {
+        const size = cols / 32 * kind.blockBytes();
         const some = e.stage.len / size;
         var row: usize = 0;
         while (row < rows) : (row += some) {
             const now: usize = @min(some, rows - row);
             var part = from;
             part.above += row;
-            if (!load.pack(e.m.pool, part, now, cols, e.stage)) return error.NotANumber;
+            if (!load.pack(e.m.pool, part, now, cols, kind, e.stage)) return error.NotANumber;
             try e.store(to, row * size, e.stage[0 .. now * size]);
         }
     }
@@ -685,7 +685,10 @@ pub const Engine = struct {
     fn ready(e: *Engine, w: *const model.Weight(f32), stored: u64, rows: usize, cols: usize) Error!u64 {
         switch (w.*) {
             .plain => return stored,
-            .packed_rows => try e.d.run(.widen, rows * cols / 8, args(.{ stored, e.wide }, .{}, .{})),
+            .packed_rows => |p| {
+                const all = args(.{ stored, e.wide }, .{}, .{});
+                if (p.type == .q8_0) try e.d.run(.widen_8, rows * cols / 8, all) else try e.d.run(.widen, rows * cols / 8, all);
+            },
             .param => |p| try e.convert(.f32, e.params[p].w, e.wide, rows, cols, true),
         }
         return e.wide;

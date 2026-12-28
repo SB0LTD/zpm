@@ -34,6 +34,8 @@ pub const Case = struct {
     read: bool = false,
     /// Frozen weights in 4 bits.
     small: bool = false,
+    /// Or in 8.
+    eight: bool = false,
     /// Longest line.
     most: usize = 24,
     /// The layers' matrices are rounded like this in the passes.
@@ -149,14 +151,16 @@ pub fn Build(comptime F: type) type {
                     const name = @tagName(@as(model.Module, @fromBackingInt(@intCast(k))));
                     if (c.full) {
                         x.weight = .{ .param = try b.param(name, size[0], size[1], 0.6, 0) };
-                    } else if (c.small) {
-                        const bytes = try b.memory.take(u8, size[0] * size[1] / 32 * 18);
+                    } else if (c.small or c.eight) {
+                        const kind: quantize.Type = if (c.eight) .q8_0 else .q4_0;
+                        const block = kind.blockBytes();
+                        const bytes = try b.memory.take(u8, size[0] * size[1] / 32 * block);
                         for (0..size[0]) |r| {
                             var row: [256]f32 = undefined;
                             for (row[0..size[1]], 0..) |*v, j| v.* = @floatCast((random.unit(50 + i * 16 + k, r * size[1] + j) - 0.5) * 0.6);
-                            try quantize.encodeRow(.q4_0, row[0..size[1]], bytes[r * size[1] / 32 * 18 ..][0 .. size[1] / 32 * 18], null, null);
+                            try quantize.encodeRow(kind, row[0..size[1]], bytes[r * size[1] / 32 * block ..][0 .. size[1] / 32 * block], null, null);
                         }
-                        x.weight = .{ .packed_rows = .{ .type = .q4_0, .bytes = bytes } };
+                        x.weight = .{ .packed_rows = .{ .type = kind, .bytes = bytes } };
                     } else x.weight = .{ .plain = .of((try b.fill(50 + i * 16 + k, size[0] * size[1], 0.6)).ptr, size[1]) };
                     if (c.bias and k < 3) x.bias_param = try b.param("bias", 1, size[0], 0.2, 0);
                     if (c.adapter and !(i == 1 and k == 4)) {

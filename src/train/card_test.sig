@@ -695,6 +695,7 @@ pub const Bench = struct {
             .{ "Qwen3, smoothing", .{ .shape = qwen, .learn = .{ .scale = 0.2, .smoothing = 0.1 } } },
             .{ "all weights with noise", .{ .shape = model_test.base, .learn = .{ .scale = 1, .noise = 5, .key = 3 } } },
             .{ "adapters, dropout, noise, 4 bits", .{ .shape = qwen, .full = false, .adapter = true, .small = true, .learn = .{ .scale = 0.2, .dropout = 0.3, .noise = 5, .key = 9 } } },
+            .{ "adapters, 8 bits, two layers wait in RAM", .{ .shape = qwen, .full = false, .adapter = true, .eight = true, .away = 2 } },
             .{ "adapters, all layers wait in RAM", .{ .shape = qwen, .full = false, .adapter = true, .small = true, .away = 3 } },
             .{ "adapters, two layers wait in RAM, two kept", .{ .shape = model_test.base, .full = false, .adapter = true, .away = 2, .kept = 2 } },
             .{ "DoRA, dropout, 4 bits, inputs in RAM", .{ .shape = qwen, .full = false, .adapter = true, .dora = true, .small = true, .inputs_away = true, .learn = .{ .scale = 0.2, .dropout = 0.2, .key = 4 } } },
