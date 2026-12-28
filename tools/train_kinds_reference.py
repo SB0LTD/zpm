@@ -14,7 +14,7 @@ transformers 4.57 (from 5 on it joins the experts under other names). qwen3_5 (v
 and the texts that belong to them; adapters only): with transformers from 5.3.
 Needs torch, transformers, safetensors; no card, no network. Ends with PASS or FAIL.
 """
-import json, os, re, shutil, subprocess, sys
+import copy, json, os, re, shutil, subprocess, sys
 import torch
 import torch.nn.functional as F
 import transformers
@@ -86,13 +86,13 @@ def place(weights, module):
     return f"{e[1]}.{way}.weight", (n, slice(None) if e[3] == "down" else slice(0, w.shape[1] // 2) if e[3] == "gate" else slice(w.shape[1] // 2, None))
 
 first = {}
-def follow(m, loss, learned, weights_of):
+def follow(m, loss, learned, weights_of, note=True):
     o = torch.optim.AdamW(learned, lr=RATE, betas=(0.9, 0.999), eps=1e-8, weight_decay=0); got = []
     for _ in range(STEPS):
         o.zero_grad(); l = loss(lambda ids: torch.func.functional_call(m, weights_of(), (torch.tensor([ids]),), dict(use_cache=False, output_hidden_states=True))); l.backward()
         # An expert that no word came to has a gradient of nothing here, not none: what it learned before goes on, as in the engine.
         for x in learned: x.grad = torch.zeros_like(x) if x.grad is None else x.grad
-        if not got: first.update({id(x): x.grad.detach().abs() for x in learned})
+        if note and not got: first.update({id(x): x.grad.detach().abs() for x in learned})
         o.step(); got.append(l.item())
     return got
 
@@ -140,15 +140,26 @@ def check(kind):
             for at, add in list_: t = t.index_put((torch.tensor(at[0]),), F.pad(add, (0, 0, at[1].start or 0, t.shape[1] - (at[1].stop or t.shape[1]))), accumulate=True)
             w[name] = start[name] + t
         return w
+    if card and not vectors:
+        # The card counts in fewer digits, and near a tie a word then goes to another expert. How much that alone changes:
+        # torch learns the same once more with rounded weights.
+        exact, low = pairs, copy.deepcopy(m).to(torch.bfloat16); pairs = {k: {q: v.detach().clone().requires_grad_() for q, v in p.items()} for k, p in exact.items()}
+        def loss_low(read): y = read(ids).logits[0]; return F.cross_entropy(y[:-1].double(), torch.tensor(ids[1:]))
+        follow(low, loss_low, [x for p in pairs.values() for x in p.values()], lambda: {k: v.to(torch.bfloat16) for k, v in changed().items()}, False)
+        rounded, pairs = pairs, exact
     want = follow(m, loss, [x for p in pairs.values() for x in p.values()], changed)
     close("adapters", got, want, 0.02 if card else 5e-4, 0.03 if card else 5e-3)
-    b = load_file(os.path.join(end, "adapter_model.safetensors")); worst = 0
+    b = load_file(os.path.join(end, "adapter_model.safetensors")); off, low_off = [], []
     for module, p in pairs.items():
         x, y = b[f"base_model.model.{module}.lora_B.weight"].double(), p["B"].detach()
         # (AdamW takes a full step along a gradient that is nothing but rounding: those numbers say nothing)
         g = first[id(p["B"])]; firm = g > 1e-4 * g.mean(); x, y = x * firm, y * firm
-        if y.norm() > 0: worst = max(worst, ((x - y).norm() / y.norm()).item())
-    print(f"  what the adapters became differs by {100 * worst:.2f}% at most"); assert worst < (0.25 if card else 0.05)
+        if y.norm() > 0:
+            off.append(((x - y).norm() / y.norm()).item())
+            if card and not vectors: low_off.append(((rounded[module]["B"].detach() * firm - y).norm() / y.norm()).item())
+    worst, middle = max(off), sorted(off)[len(off) // 2]; print(f"  what the adapters became differs by {100 * worst:.2f}% at most, {100 * middle:.2f}% in the middle", end="")
+    if low_off: print(f"; torch with rounded weights: {100 * max(low_off):.2f}%, {100 * sorted(low_off)[len(low_off) // 2]:.2f}%", end="")
+    print(); assert worst < max([0.25 if card else 0.05] + low_off) and middle < (0.15 if card else 0.05)
 
 asked = [x for x in sys.argv[4:] if x[0] != "-"] or [k for k in kinds if (k == "qwen3_5") == new]
 os.makedirs(work, exist_ok=True)
