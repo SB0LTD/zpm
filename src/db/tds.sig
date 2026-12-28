@@ -326,7 +326,7 @@ pub fn Session(comptime DB: type) type {
         /// The answer at hand is not complete: call handle() again as soon
         /// as its output buffer has room, without waiting for input.
         pub fn continuing(self: *const Self) bool {
-            return self.work != .none;
+            return self.work != .none or self.attention;
         }
 
         /// The owner saw an Attention packet behind the request that is
@@ -2031,7 +2031,10 @@ pub fn Session(comptime DB: type) type {
                 return;
             }
             if (bulk.waiting) {
-                try db.copyResume();
+                db.copyResume() catch |err| {
+                    bulk.opened = blockedError(err);
+                    return err;
+                };
                 bulk.waiting = false;
                 return;
             }
@@ -2066,8 +2069,11 @@ pub fn Session(comptime DB: type) type {
                 return;
             }
             bulk.position += cursor.position;
+            // A row that waits for a lock is the engine's already; an error
+            // has rolled the load back.
             db.copyRow(self.ranText(), fields[0..self.bulk_columns.count]) catch |err| {
-                if (blockedError(err)) bulk.waiting = true;
+                bulk.waiting = blockedError(err);
+                bulk.opened = bulk.waiting;
                 return err;
             };
         }
@@ -2210,7 +2216,9 @@ pub fn Session(comptime DB: type) type {
                 // Another text than the parked one: it ends canceled.
                 const copying = if (comptime has_copy) db.copyBlocked() else false;
                 if (copying) {
-                    if (comptime has_copy) db.copyResume() catch {};
+                    if (comptime has_copy) db.copyResume() catch {
+                        self.bulk.opened = false;
+                    };
                 } else {
                     db.execute("SELECT 1", &self.result) catch {};
                 }
@@ -2312,9 +2320,13 @@ pub fn Session(comptime DB: type) type {
             if (self.work != .none) {
                 if (out.len < try self.requiredCapacity()) return error.BufferTooSmall;
                 const attention_length = attentionLength(input);
-                if (attention_length == 0) return self.proceed(db, out, 0);
-                self.abandon(db);
-                return self.acknowledge(out, attention_length);
+                if (attention_length != 0) {
+                    self.abandon(db);
+                    return self.acknowledge(out, attention_length);
+                }
+                const reply = try self.proceed(db, out, 0);
+                if (self.work != .none or reply.written != 0 or reply.blocked) return reply;
+                // The packets read so far are used up: on to the next one.
             }
             if (input.len < 8) return .{};
             const packet_length = be16(input[2..4]);
