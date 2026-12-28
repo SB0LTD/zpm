@@ -77,6 +77,12 @@ assigns is refused.
 - FIRST and AFTER do not move a column; the statement gives a warning.
 - A `BIGINT UNSIGNED` key holds values to 2^63-1. Without a key it holds 64
   bits; an expression over it is a DECIMAL.
+- Outside strict mode a value an integer column cannot hold gives one warning
+  for each column of the statement, not for each row. YEAR and DECIMAL refuse
+  such a value in every mode.
+- A string column's value that is no date is NULL in a date function without a
+  warning (a literal gives one); a bound parameter that is none is an error.
+- A view's text of a time drops the zeros at the end of its fraction.
 - `ORDER BY` without `LIMIT` in UPDATE and DELETE has no effect.
 - `UNION` of `_ci` columns tells values apart that differ in case only.
 - `group_concat_max_len` counts characters.

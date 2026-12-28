@@ -341,7 +341,8 @@ fn insertQuery(self: *Translator, table: u32, targets: *const Targets) Error!voi
     for (targets.indexes[0..made], self.columns[first..][0..made]) |index, *source| {
         const target = column(self, table, index);
         differs = differs or !assignable(source.ty.class, target.ty.class);
-        differs = differs or (!self.session.mode.strict and target.length != 0);
+        differs = differs or (!self.session.mode.strict and (target.length != 0 or target.low != target.high));
+        differs = differs or target.stripped();
     }
     if (!differs) return;
     const end = self.len;
@@ -350,8 +351,12 @@ fn insertQuery(self: *Translator, table: u32, targets: *const Targets) Error!voi
         if (position != 0) try self.put(", ");
         const target = column(self, table, index);
         const at = self.len;
+        const source = self.columns[first + position].ty;
         try self.print("\"${d}\"", .{position + 1});
-        try self.assign(.{ .start = at, .ty = self.columns[first + position].ty }, &target);
+        try self.assign(.{ .start = at, .ty = source }, &target);
+        // A bare NULL or parameter is text in a subquery, which the
+        // column's type may not take.
+        if (source.class == .param or source.class == .null_value) try castTo(self, at, &target);
     }
     try self.put(" FROM (");
     std.mem.rotate(u8, self.out[start..self.len], end - start);

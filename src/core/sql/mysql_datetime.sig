@@ -213,6 +213,18 @@ pub fn parse(raw: []const u8) ?DateTime {
     return out;
 }
 
+/// Digits after the point of a time's seconds (0 to 6).
+pub fn fractionDigits(text: []const u8) i8 {
+    const dot = std.mem.lastIndexOfScalar(u8, text, '.') orelse return 0;
+    if (std.mem.indexOfScalar(u8, text[0..dot], ':') == null) return 0;
+    var count: i8 = 0;
+    for (text[dot + 1 ..]) |byte| {
+        if (!digit(byte) or count == 6) break;
+        count += 1;
+    }
+    return count;
+}
+
 pub fn addSeconds(value: *DateTime, amount: i64) void {
     const total = days(value) * 86400 + daySeconds(value) + amount;
     const micro = value.micro;

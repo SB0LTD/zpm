@@ -192,6 +192,14 @@ pub const Session = struct {
         self.warning_len += 1;
     }
 
+    /// The same, once: an expression may be translated more than once.
+    pub fn warnOnce(self: *Session, code: u16, message: []const u8) void {
+        for (self.warnings[0..self.warning_len]) |*known| {
+            if (known.code == code and std.mem.eql(u8, known.text[0..known.len], message[0..@min(message.len, known.text.len)])) return;
+        }
+        self.warn(code, false, message);
+    }
+
     /// Keeps the statement's error for SHOW WARNINGS and SHOW ERRORS.
     pub fn failed(self: *Session, code: u16, message: []const u8) void {
         if (self.warning_len == self.warnings.len) self.warning_len -= 1;

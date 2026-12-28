@@ -55,7 +55,8 @@ pub const Ty = struct {
     collation: Collation = .weak,
     /// An integer already held in 64 bits.
     wide: bool = false,
-    /// Decimal digits after the point (-1: not known).
+    /// Decimal digits after the point (-1: not known); of a datetime,
+    /// timestamp or time, the fractional digits of its seconds.
     scale: i8 = -1,
     /// OID of the ENUM's or SET's domain.
     domain: u32 = 0,
@@ -85,6 +86,31 @@ pub const Column = struct {
     on_update: bool = false,
     /// Fractional digits of a datetime (0 when none).
     precision: u8 = 0,
+    /// The values an integer type holds (equal: not an integer type, or
+    /// one whose bounds are not kept, as YEAR).
+    low: i128 = 0,
+    high: i128 = 0,
+
+    /// CHAR(n): its values lose their trailing blanks, which MySQL strips
+    /// when it reads them.
+    pub fn stripped(self: *const Column) bool {
+        return self.ty.class == .string and std.mem.startsWith(u8, self.domain, "char(");
+    }
+};
+
+/// The bounds of the integer types kept as domains.
+const Bounds = struct { name: []const u8, low: i128, high: i128 };
+const domain_bounds = [_]Bounds{
+    .{ .name = "tinyint", .low = -128, .high = 127 },
+    .{ .name = "tinyint(1)", .low = -128, .high = 127 },
+    .{ .name = "tinyint unsigned", .low = 0, .high = 255 },
+    .{ .name = "smallint unsigned", .low = 0, .high = 65535 },
+    .{ .name = "mediumint", .low = -8388608, .high = 8388607 },
+    .{ .name = "mediumint unsigned", .low = 0, .high = 16777215 },
+    .{ .name = "int unsigned", .low = 0, .high = 4294967295 },
+    .{ .name = "bigint unsigned", .low = 0, .high = 18446744073709551615 },
+    .{ .name = "bigint unsigned#64", .low = 0, .high = 18446744073709551615 },
+    .{ .name = "year", .low = 0, .high = 0 },
 };
 
 pub const Index = struct {
@@ -174,4 +200,15 @@ pub fn domainType(name: []const u8, oid: u32, out: *Column) void {
         out.big_unsigned = true;
     }
     if (std.mem.endsWith(u8, name, "#u")) out.on_update = true;
+    for (&domain_bounds) |*entry| {
+        if (!std.mem.eql(u8, entry.name, name)) continue;
+        out.low = entry.low;
+        out.high = entry.high;
+        return;
+    }
+    if (starts(u8, name, "bit(") and name[name.len - 1] == ')') {
+        const bits = std.fmt.parseInt(u8, name[4 .. name.len - 1], 10) catch return;
+        out.low = 0;
+        out.high = if (bits < 64) (@as(i128, 1) << @intCast(bits)) - 1 else 18446744073709551615;
+    }
 }

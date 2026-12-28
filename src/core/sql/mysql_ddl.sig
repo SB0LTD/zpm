@@ -92,6 +92,7 @@ pub const Definition = struct {
             .generated = self.generated_first != 0,
             .has_default = self.default_first != 0,
             .length = self.length,
+            .domain = self.domain[0..self.domain_len],
             .precision = self.precision,
             .on_update = self.on_update,
         };
@@ -386,6 +387,18 @@ fn findIndex(self: *Translator, table: []const u8, slot: u32, name: []const u8, 
     return false;
 }
 
+/// The engine's name of a foreign key or CHECK by its MySQL name. A key of
+/// the same table may have the same name: they are told apart by kind.
+fn findConstraint(self: *Translator, slot: u32, name: []const u8, references: bool, checks: bool) ?[]const u8 {
+    var position: usize = 0;
+    while (true) : (position += 1) {
+        var key: model.Key = .{};
+        if (!self.catalog.key(self.catalog.ptr, slot, position, &key)) return null;
+        const wanted = (references and key.kind == .foreign) or (checks and key.kind == .check);
+        if (wanted and eql(key.name, name)) return key.name;
+    }
+}
+
 fn dropIndex(self: *Translator, table: *const TableName, slot: u32, name: []const u8) Error!void {
     var found: model.Index = .{};
     if (eql(name, "PRIMARY")) return dropPrimary(self, table, slot);
@@ -623,7 +636,7 @@ fn typeOf(self: *Translator, out: *Definition) Error!void {
         const digits = try modifier(self, &second) orelse 0;
         if (digits > 6) return self.fail(error.InvalidParameterValue, "Too-big precision {d} specified for '{s}'. Maximum is 6", .{ digits, out.name.slice() });
         out.precision = @intCast(digits);
-        out.ty = .{ .class = if (time) .time else if (stamp) .timestamp else .datetime };
+        out.ty = .{ .class = if (time) .time else if (stamp) .timestamp else .datetime, .scale = @intCast(digits) };
         setFormat(&out.base, &out.base_len, "{s}({d}){s}", .{ if (time) "time" else "timestamp", digits, if (stamp) " with time zone" else "" });
         return;
     }
@@ -2057,14 +2070,21 @@ fn action(self: *Translator, table: *const TableName, slot: u32, emit: bool) Err
             if (emit) try dropIndex(self, table, slot, name.slice());
             return;
         }
-        if (self.takeWords("FOREIGN", "KEY") or self.takeWord("CONSTRAINT") or self.takeWord("CHECK")) {
+        const references = self.takeWords("FOREIGN", "KEY");
+        const checks = !references and self.takeWord("CHECK");
+        if (references or checks or self.takeWord("CONSTRAINT")) {
             var name: Name = .{};
             try self.takeName(&name);
             if (!emit) return;
-            var found: model.Index = .{};
+            const either = !references and !checks;
+            const found = findConstraint(self, slot, name.slice(), references or either, checks or either) orelse {
+                // DROP CONSTRAINT names a primary or unique key too.
+                if (either) return dropIndex(self, table, slot, name.slice());
+                return self.fail(error.UndefinedObject, "Can't DROP '{s}'; check that column/key exists", .{name.slice()});
+            };
             try alterHead(self, table);
             try self.put("DROP CONSTRAINT ");
-            try self.putName(if (try findIndex(self, table.name.slice(), slot, name.slice(), &found)) found.name else name.slice());
+            try self.putName(found);
             return self.endStep(.main);
         }
         if (self.isWord("PARTITION")) return self.unsupported("partitions");

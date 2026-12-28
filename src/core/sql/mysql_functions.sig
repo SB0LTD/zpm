@@ -37,6 +37,22 @@ pub const State = struct {
     variables: [variable_count]Variable = @splat(.{}),
     /// LAST_INSERT_ID(expr) of the statement at hand.
     set_insert_id: ?u64 = null,
+    /// Columns whose value the statement at hand brought into their type's
+    /// range, for its warnings.
+    clamped: [8]ColumnName = @splat(.{}),
+    clamped_count: u8 = 0,
+
+    pub const ColumnName = struct { bytes: [64]u8 = @splat(0), len: u8 = 0 };
+
+    fn noteClamped(self: *State, column: []const u8) void {
+        const name = column[0..@min(column.len, 64)];
+        for (self.clamped[0..self.clamped_count]) |*known| if (std.mem.eql(u8, known.bytes[0..known.len], name)) return;
+        if (self.clamped_count == self.clamped.len) return;
+        const slot = &self.clamped[self.clamped_count];
+        @memcpy(slot.bytes[0..name.len], name);
+        slot.len = @intCast(name.len);
+        self.clamped_count += 1;
+    }
 
     pub fn find(self: *State, name: []const u8) ?*Variable {
         for (&self.variables) |*variable| {
@@ -154,6 +170,9 @@ const Id = enum(u16) {
     foreign_part,
     distinct,
     raise,
+    temporal_text,
+    time_text,
+    clamp,
 };
 
 const Entry = struct { name: []const u8, id: Id, result: Type, min: u8, max: u8 };
@@ -226,6 +245,9 @@ const table = [_]Entry{
     .{ .name = "mysql_foreign_part", .id = .foreign_part, .result = .text, .min = 3, .max = 3 },
     .{ .name = "mysql_distinct", .id = .distinct, .result = .text, .min = 2, .max = 2 },
     .{ .name = "mysql_raise", .id = .raise, .result = .text, .min = 1, .max = 1 },
+    .{ .name = "mysql_temporal_text", .id = .temporal_text, .result = .text, .min = 2, .max = 2 },
+    .{ .name = "mysql_time_text", .id = .time_text, .result = .text, .min = 1, .max = 1 },
+    .{ .name = "mysql_clamp", .id = .clamp, .result = .numeric, .min = 4, .max = 4 },
 };
 
 fn resolve(ptr: *anyopaque, name: []const u8, args: usize) ?HostFunction {
@@ -301,6 +323,32 @@ fn integer(value: HostValue) i64 {
     if (number >= 9.2233720368547e18) return std.math.maxInt(i64);
     if (number <= -9.2233720368547e18) return std.math.minInt(i64);
     return @intFromFloat(number);
+}
+
+/// The whole number a value rounds to (half away from zero); bounded, so
+/// that nothing overflows.
+fn wholeNumber(value: HostValue) i128 {
+    const limit: i128 = 1000000000000000000000000000000;
+    const source: []const u8 = switch (value) {
+        .null_value => return 0,
+        .integer => |number| return number,
+        .float => |number| return wholeFloat(number),
+        .text, .bytes, .numeric => |bytes| std.mem.trim(u8, bytes, " "),
+    };
+    const negative = source.len != 0 and source[0] == '-';
+    var at: usize = @intFromBool(negative);
+    var total: i128 = 0;
+    while (at < source.len and std.ascii.isDigit(source[at])) : (at += 1) {
+        if (total < limit) total = total * 10 + (source[at] - '0');
+    }
+    if (at < source.len and source[at] != '.') return wholeFloat(numeric(value));
+    if (at + 1 < source.len and source[at + 1] >= '5' and source[at + 1] <= '9') total += 1;
+    return if (negative) -total else total;
+}
+
+fn wholeFloat(number: f64) i128 {
+    if (std.math.isNan(number)) return 0;
+    return @intFromFloat(@round(@min(@max(number, -1e30), 1e30)));
 }
 
 fn floatResult(out: *HostResult, value: f64) void {
@@ -836,6 +884,38 @@ fn call(ptr: *anyopaque, raw_id: u16, args: []const HostValue, out: *HostResult)
             }
             writer.text(first);
             try finish(&writer, out);
+        },
+        .temporal_text => {
+            // (a datetime's or time's text, its fractional digits)
+            const wanted: usize = @intCast(@min(@max(integer(args[1]), 0), 6));
+            if (std.mem.eql(u8, first, "-infinity")) {
+                writer.text("0000-00-00 00:00:00");
+                if (wanted != 0) writer.byte('.');
+                for (0..wanted) |_| writer.byte('0');
+                return finish(&writer, out);
+            }
+            const dot = std.mem.indexOfScalar(u8, first, '.') orelse first.len;
+            writer.text(first[0..dot]);
+            if (wanted != 0) {
+                const given = first[@min(dot + 1, first.len)..];
+                writer.byte('.');
+                for (0..wanted) |index| writer.byte(if (index < given.len) given[index] else '0');
+            }
+            try finish(&writer, out);
+        },
+        .time_text => {
+            const micros = dates.parseTime(first) orelse return;
+            dates.writeTime(&writer, micros);
+            try finish(&writer, out);
+        },
+        .clamp => {
+            // (value, lowest, highest, the column's name)
+            const given = wholeNumber(args[0]);
+            const held = @min(@max(given, wholeNumber(args[1])), wholeNumber(args[2]));
+            var name_buffer: [64]u8 = undefined;
+            if (held != given) host.state.noteClamped(textOf(args[3], &name_buffer));
+            const digits = std.fmt.bufPrint(host.scratch, "{d}", .{held}) catch return error.ProgramLimitExceeded;
+            out.value = .{ .numeric = digits };
         },
         .set_variable => {
             try host.state.assign(first, args[1]);

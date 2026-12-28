@@ -188,8 +188,16 @@ pub fn Layer(comptime Raw: type) type {
                 out.not_null = out.not_null or out.primary;
                 const modified = from.typmod >= 4;
                 switch (from.data_type) {
-                    .integer => out.ty = .{ .class = .integer, .wide = true, .scale = 0 },
-                    .integer32, .smallint => out.ty = .{ .class = .integer, .scale = 0 },
+                    .integer => {
+                        out.ty = .{ .class = .integer, .wide = true, .scale = 0 };
+                        out.low = std.math.minInt(i64);
+                        out.high = std.math.maxInt(i64);
+                    },
+                    .integer32, .smallint => {
+                        out.ty = .{ .class = .integer, .scale = 0 };
+                        out.low = if (from.data_type == .smallint) -32768 else -2147483648;
+                        out.high = if (from.data_type == .smallint) 32767 else 2147483647;
+                    },
                     .boolean => out.ty = .{ .class = .boolean },
                     .numeric => out.ty = .{ .class = .decimal, .scale = if (modified) @intCast(@min((from.typmod - 4) & 0x3ff, 127)) else -1 },
                     .real, .double => out.ty = .{ .class = .float },
@@ -208,11 +216,14 @@ pub fn Layer(comptime Raw: type) type {
                     .mysql_bigint_unsigned => {
                         out.ty = .{ .class = .decimal, .scale = 0 };
                         out.big_unsigned = true;
+                        out.high = std.math.maxInt(u64);
                     },
                     else => {},
                 }
-                if (out.ty.class == .datetime or out.ty.class == .timestamp or out.ty.class == .time)
+                if (out.ty.class == .datetime or out.ty.class == .timestamp or out.ty.class == .time) {
                     out.precision = if (from.typmod < 0) 6 else @intCast(@min(from.typmod, 6));
+                    if (from.typmod >= 0) out.ty.scale = @intCast(out.precision);
+                }
                 const objects = &self.raw.catalog_objects;
                 const own = self.layer();
                 if (own == 0) return;
@@ -223,7 +234,10 @@ pub fn Layer(comptime Raw: type) type {
                         model.domainType(name, from.domain, out);
                         const size = modifier(name);
                         if (out.ty.class == .string and std.mem.indexOf(u8, name, "char(") != null) out.length = size;
-                        if (out.ty.class == .datetime or out.ty.class == .timestamp) out.precision = @intCast(@min(size, 6));
+                        if (out.ty.class == .datetime or out.ty.class == .timestamp) {
+                            out.precision = @intCast(@min(size, 6));
+                            out.ty.scale = @intCast(out.precision);
+                        }
                     }
                 };
                 const collation = from.collationOid();
@@ -537,6 +551,7 @@ pub fn Layer(comptime Raw: type) type {
                 session.step_split = false;
                 session.step_counted = false;
                 session.state.set_insert_id = null;
+                session.state.clamped_count = 0;
                 anchor(conn);
             }
             run(work, conn, source, result, stream, resuming) catch |err| {
@@ -733,6 +748,12 @@ pub fn Layer(comptime Raw: type) type {
         fn remember(work: *Workspace, conn: anytype, result: *Raw.Result) void {
             const session: *Session = conn.mysql.?;
             const t = &work.translator;
+            for (session.state.clamped[0..session.state.clamped_count]) |*name| {
+                var warning: [160]u8 = undefined;
+                const told = std.fmt.bufPrint(&warning, "Out of range value for column '{s}' at row 1", .{name.bytes[0..name.len]}) catch continue;
+                session.warnOnce(1264, told);
+            }
+            session.state.clamped_count = 0;
             if (t.step_count > 1 and session.step_affected != 0) result.affected_rows = session.step_affected;
             if (session.step_insert_id != 0) {
                 conn.mysql_last_insert_id = session.step_insert_id;

@@ -226,6 +226,9 @@ pub const Translator = struct {
     cte_names: usize = 0,
     calc_found_rows: bool = false,
     count_only: bool = false,
+    /// The statement stores rows: in strict mode a date argument that is
+    /// none is an error, where a query only warns.
+    writes: bool = false,
     /// An order key wants the grouped column itself.
     raw_keys: bool = false,
     /// Where the aggregate itself ends inside the last call's text (0: at
@@ -285,6 +288,7 @@ pub const Translator = struct {
         self.cte_names = 0;
         self.calc_found_rows = false;
         self.count_only = false;
+        self.writes = false;
         self.raw_keys = false;
         self.call_end = 0;
         self.definition_count = 0;
@@ -798,7 +802,8 @@ pub const Translator = struct {
                 const next = switch (class) {
                     .string => end,
                     .boolean => try self.wrap(start, end, "((", ")::int)::text"),
-                    .timestamp => try self.wrap(start, end, "((", ")::timestamp)::text"),
+                    .timestamp => try self.fixedText(start, try self.wrap(start, end, "((", ")::timestamp)::text"), expr.ty.scale),
+                    .datetime, .time => try self.fixedText(start, try self.wrap(start, end, "(", ")::text"), expr.ty.scale),
                     .json => try self.wrap(start, end, "((", ")::text)"),
                     .binary => if (self.stored) try self.wrap(start, end, "convert_from(", ", 'UTF8')") else try self.wrap(start, end, "mysql_bin_text(", ")"),
                     .row => return self.unsupported("row used as a string"),
@@ -846,6 +851,70 @@ pub const Translator = struct {
             },
             .label => return end,
         }
+    }
+
+    /// The text of a time in out[start..end] with all its `scale`
+    /// fractional digits (the engine's own drops the zeros at the end).
+    fn fixedText(self: *Self, start: usize, end: usize, scale: i8) Error!usize {
+        if (scale <= 0 or self.stored) return end;
+        const suffixes = [_][]const u8{ ", 1)", ", 2)", ", 3)", ", 4)", ", 5)", ", 6)" };
+        return self.wrap(start, end, "mysql_temporal_text(", suffixes[@intCast(@min(scale, 6) - 1)]);
+    }
+
+    /// Converts a function's date or time argument. A string that is none
+    /// is NULL with a warning; a strict statement that stores rows fails.
+    pub fn convertArgument(self: *Self, expr: Expr, end: usize, target: Target) Error!usize {
+        if (expr.literal != .string or self.stored) return self.convertRange(expr, end, target);
+        const value = try self.stringAt(expr.token);
+        const known = if (target == .time) dates.parseTime(value) != null else dates.parse(value) != null;
+        if (known) return self.convertRange(expr, end, target);
+        try self.badMoment(value, target == .time);
+        return self.replace(expr.start, end, switch (target) {
+            .date => "(NULL::date)",
+            .timestamp => "(NULL::timestamptz)",
+            .time => "(NULL::time)",
+            else => "(NULL::timestamp)",
+        });
+    }
+
+    /// Warns of a string argument that is no date (nor, when `hours`, a
+    /// time); the function itself makes it NULL.
+    pub fn checkMoment(self: *Self, expr: Expr, hours: bool) Error!void {
+        if (expr.literal != .string or self.stored) return;
+        const value = try self.stringAt(expr.token);
+        if (dates.parse(value) != null or (hours and dates.parseTime(value) != null)) return;
+        try self.badMoment(value, hours);
+    }
+
+    fn badMoment(self: *Self, value: []const u8, hours: bool) Error!void {
+        const shown = value[0..@min(value.len, 64)];
+        const what: []const u8 = if (hours) "Truncated incorrect time" else "Incorrect datetime";
+        if (self.writes and self.session.mode.strict) return self.fail(error.InvalidDatetimeFormat, "{s} value: '{s}'", .{ what, shown });
+        var buffer: [128]u8 = undefined;
+        const told = std.fmt.bufPrint(&buffer, "{s} value: '{s}'", .{ what, shown }) catch return;
+        self.session.warnOnce(1292, told);
+    }
+
+    /// Whether a value is a day without a time: a DATE, or a literal that
+    /// is written as one.
+    pub fn dateOnly(self: *Self, expr: Expr) Error!bool {
+        if (expr.ty.class == .date) return true;
+        if (expr.literal != .string) return false;
+        const parsed = dates.parse(try self.stringAt(expr.token)) orelse return false;
+        return !parsed.has_time;
+    }
+
+    /// Fractional digits of a date or time (-1: not known).
+    pub fn secondsScale(ty: Ty) i8 {
+        return switch (ty.class) {
+            .date => 0,
+            .datetime, .timestamp, .time => ty.scale,
+            else => -1,
+        };
+    }
+
+    pub fn widerScale(a: i8, b: i8) i8 {
+        return if (a < 0 or b < 0) -1 else @max(a, b);
     }
 
     /// The number a hexadecimal or bit literal is.
@@ -1728,14 +1797,17 @@ pub const Translator = struct {
         if (self.isWord("INTERVAL")) {
             // INTERVAL n UNIT + date
             self.at += 1;
-            _ = try self.intervalValue();
+            const step = try self.intervalValue();
             try self.expectSymbol(.plus);
             const base = try self.multiplicative();
-            try self.convert(base, if (base.ty.class == .date) .date else .datetime);
+            const day = try self.dateOnly(base);
+            const only_date = day and !step.has_time;
+            const scale = widerScale(if (day) 0 else secondsScale(base.ty), step.scale);
+            _ = try self.convertArgument(base, self.len, if (day) .date else .datetime);
             try self.insertAt(base.start, " + ");
             try self.insertAt(start, "(");
-            try self.put(")::timestamp");
-            return .{ .start = start, .ty = .{ .class = .datetime } };
+            try self.put(if (only_date) ")::date" else ")::timestamp");
+            return .{ .start = start, .ty = .{ .class = if (only_date) .date else .datetime, .scale = scale } };
         }
         // Typed literals: DATE '...', TIME '...', TIMESTAMP '...'.
         if (following.kind == .string) {
@@ -1744,7 +1816,8 @@ pub const Translator = struct {
                 self.at += 2;
                 const literal: Expr = .{ .start = start, .ty = .{ .class = .string }, .literal = .string, .token = @intCast(index + 1) };
                 try self.convert(literal, wanted);
-                return .{ .start = start, .ty = .{ .class = if (wanted == .date) .date else if (wanted == .time) .time else .datetime } };
+                const scale = dates.fractionDigits(try self.stringAt(index + 1));
+                return .{ .start = start, .ty = .{ .class = if (wanted == .date) .date else if (wanted == .time) .time else .datetime, .scale = scale } };
             }
         }
         if (try calls.bareWord(self)) |expr| return expr;
@@ -1946,7 +2019,7 @@ pub const Translator = struct {
                     out = .{ .class = .decimal, .scale = scale };
                 }
             } else if (out.class.temporal() and ty.class.temporal()) {
-                out = .{ .class = .datetime };
+                out = .{ .class = .datetime, .scale = widerScale(secondsScale(out), secondsScale(ty)) };
             } else out = .{ .class = .string, .collation = if (out.collation == .binary or ty.collation == .binary) .binary else if (out.collation == .insensitive or ty.collation == .insensitive) .insensitive else .weak };
         }
         if (out.class == .null_value) out.class = .unknown;
@@ -1955,26 +2028,40 @@ pub const Translator = struct {
 
     // ---- intervals ------------------------------------------------------
 
-    /// `n UNIT` after INTERVAL, as PostgreSQL interval text; returns
-    /// whether the unit has a time of day.
-    pub fn intervalValue(self: *Self) Error!bool {
+    pub const IntervalStep = struct {
+        /// The unit has a time of day.
+        has_time: bool,
+        /// Fractional digits of its seconds (-1: not known).
+        scale: i8,
+    };
+
+    /// `n UNIT` after INTERVAL, as PostgreSQL interval text.
+    pub fn intervalValue(self: *Self) Error!IntervalStep {
         const start = self.len;
         const amount = try self.expression();
         const unit_token = self.token();
         const unit = unit_token.text(self.source);
         if (unit_token.kind != .word or !functions.intervalUnit(unit)) return self.syntax();
         self.at += 1;
-        const has_time = std.ascii.findIgnoreCase(unit, "HOUR") != null or std.ascii.findIgnoreCase(unit, "MINUTE") != null or std.ascii.findIgnoreCase(unit, "SECOND") != null;
+        const seconds = std.ascii.findIgnoreCase(unit, "SECOND") != null;
+        const has_time = seconds or std.ascii.findIgnoreCase(unit, "HOUR") != null or std.ascii.findIgnoreCase(unit, "MINUTE") != null;
+        var step: IntervalStep = .{ .has_time = has_time, .scale = if (!seconds) 0 else if (std.ascii.findIgnoreCase(unit, "MICROSECOND") != null) 6 else switch (amount.ty.class) {
+            .integer, .boolean => 0,
+            .decimal => if (amount.ty.scale < 0) -1 else @min(amount.ty.scale, 6),
+            else => -1,
+        } };
         if (amount.literal == .string or amount.literal == .number) {
             // A literal amount is an interval constant.
             var buffer: [160]u8 = undefined;
             var writer: dates.Writer = .{ .buffer = &buffer };
             const value = if (amount.literal == .string) try self.stringAt(amount.token) else self.text(amount.token);
+            // A string's own digits are not counted: any fraction is six.
+            if (amount.literal == .string and step.scale < 0) step.scale = if (std.mem.indexOfScalar(u8, value, '.') != null) 6 else 0;
             functions.intervalText(value, unit, &writer) catch return self.fail(error.InvalidTextRepresentation, "Incorrect INTERVAL value: '{s}'", .{value[0..@min(value.len, 64)]});
             if (writer.full) return self.fail(error.InvalidTextRepresentation, "Incorrect INTERVAL value", .{});
             self.len = start;
             try self.print("INTERVAL '{s}'", .{writer.slice()});
-            return has_time;
+            return step;
         }
         if (self.stored) {
             const single = std.mem.indexOfScalar(u8, unit, '_') == null;
@@ -1983,31 +2070,29 @@ pub const Translator = struct {
             const quarter = std.ascii.eqlIgnoreCase(unit, "QUARTER");
             try self.insertAt(start, "((");
             try self.print(")::float8 * INTERVAL '{s} {s}')", .{ if (quarter) "3" else "1", if (quarter) "month" else unit });
-            return has_time;
+            return step;
         }
         if (amount.ty.class == .param) _ = try self.wrap(start, self.len, "(", ")::text") else try self.convert(amount, .text);
         try self.insertAt(start, "mysql_interval(");
         try self.put(", ");
         try self.putString(unit);
         try self.put(")");
-        return has_time;
+        return step;
     }
 
     /// `left + INTERVAL n UNIT` (INTERVAL already read).
     pub fn addInterval(self: *Self, left: Expr, plus: bool) Error!Expr {
         const middle = self.len;
-        const has_time = try self.intervalValue();
+        const step = try self.intervalValue();
         // A DATE plus days stays a DATE; everything else is a DATETIME.
-        const day = left.literal == .string and blk: {
-            const parsed = dates.parse(try self.stringAt(left.token)) orelse break :blk false;
-            break :blk !parsed.has_time;
-        };
-        const only_date = !has_time and (left.ty.class == .date or day);
-        const end = try self.convertRange(left, middle, if (day) .date else if (left.ty.class == .date) .date else .datetime);
+        const day = try self.dateOnly(left);
+        const only_date = !step.has_time and day;
+        const scale = widerScale(if (day) 0 else secondsScale(left.ty), step.scale);
+        const end = try self.convertArgument(left, middle, if (day) .date else .datetime);
         try self.insertAt(end, if (plus) " + " else " - ");
         try self.insertAt(left.start, "(");
         try self.put(if (only_date) ")::date" else ")");
-        return .{ .start = left.start, .ty = .{ .class = if (only_date) .date else .datetime } };
+        return .{ .start = left.start, .ty = .{ .class = if (only_date) .date else .datetime, .scale = scale } };
     }
 
     // ---- columns --------------------------------------------------------
@@ -2852,7 +2937,10 @@ pub const Translator = struct {
     fn outputValue(self: *Self, value: Expr) Error!void {
         switch (value.ty.class) {
             .boolean => try self.convert(value, .number),
-            .timestamp => _ = try self.wrap(value.start, self.len, "(", ")::timestamp"),
+            .timestamp => {
+                const casts = [_][]const u8{ ")::timestamp", ")::timestamp(1)", ")::timestamp(2)", ")::timestamp(3)", ")::timestamp(4)", ")::timestamp(5)", ")::timestamp" };
+                _ = try self.wrap(value.start, self.len, "(", casts[@intCast(@min(@max(value.ty.scale, 0), 6))]);
+            },
             else => {},
         }
     }
@@ -3330,9 +3418,31 @@ pub const Translator = struct {
     /// UPDATE store it: literals are read here (SQL_MODE decides what a
     /// bad one is), the rest is cast.
     pub fn assign(self: *Self, expr: Expr, column: *const model.Column) Error!void {
+        try self.assignValue(expr, column);
+        if (column.low == column.high or self.session.mode.strict or self.stored or column.auto_increment) return;
+        // Outside strict mode an integer type stores its nearest value.
+        const class = expr.ty.class;
+        if (class == .null_value or class == .boolean or expr.literal == .boolean) return;
+        if (class == .integer and column.low == std.math.minInt(i64) and column.high == std.math.maxInt(i64)) return;
+        if (expr.literal == .number) {
+            const number: ?i128 = std.fmt.parseInt(i128, self.text(expr.token), 10) catch null;
+            if (number != null and number.? >= column.low and number.? <= column.high) return;
+        }
+        if (class == .param or class == .unknown) _ = try self.wrap(expr.start, self.len, "(", ")::numeric");
+        try self.insertAt(expr.start, "mysql_clamp(");
+        try self.print(", {d}, {d}, ", .{ column.low, column.high });
+        try self.putString(column.name);
+        try self.put(")");
+    }
+
+    fn assignValue(self: *Self, expr: Expr, column: *const model.Column) Error!void {
         const start = expr.start;
         const strict = self.session.mode.strict;
         const class = expr.ty.class;
+        if (class == .param and column.stripped()) {
+            _ = try self.wrap(start, self.len, "rtrim((", ")::text)");
+            return;
+        }
         if (class == .null_value or class == .param) return;
         switch (column.ty.class) {
             .integer, .decimal, .float => {
@@ -3367,9 +3477,17 @@ pub const Translator = struct {
                 if (!class.number() and class != .unknown) try self.convert(expr, .number);
             },
             .string => {
+                const char = column.stripped();
                 if (expr.literal == .string) {
+                    if (!char and (strict or column.length == 0)) return;
+                    var value = try self.stringAt(expr.token);
+                    if (char) {
+                        // (stringAt's text is in `temp`, putString writes `out`)
+                        value = std.mem.trimEnd(u8, value, " ");
+                        self.len = start;
+                        try self.putString(value);
+                    }
                     if (strict or column.length == 0) return;
-                    const value = try self.stringAt(expr.token);
                     var count: usize = 0;
                     for (value) |byte| count += @intFromBool((byte & 0xc0) != 0x80);
                     if (count <= column.length) return;
@@ -3377,6 +3495,7 @@ pub const Translator = struct {
                     return self.print("::varchar({d})", .{column.length});
                 }
                 if (class != .string and class != .unknown) try self.convert(expr, .text);
+                if (char) _ = try self.wrap(start, self.len, "rtrim((", ")::text)");
                 if (!strict and column.length != 0) {
                     _ = try self.wrap(start, self.len, "(", ")");
                     try self.print("::varchar({d})", .{column.length});
@@ -3511,6 +3630,7 @@ pub const Translator = struct {
             }
             return self.endStep(if (self.count_only) .count else .main);
         }
+        self.writes = self.isWord("INSERT") or self.isWord("REPLACE") or self.isWord("UPDATE") or self.isWord("DELETE") or self.isWord("CREATE");
         if (self.isWord("INSERT") or self.isWord("REPLACE")) return dml.insert(self);
         if (self.isWord("UPDATE")) return dml.update(self);
         if (self.isWord("DELETE")) return dml.delete(self);

@@ -194,11 +194,37 @@ fn functions() !void {
         .{ "SELECT YEAR('2024-05-06'), MONTH('2024-05-06'), DAYOFWEEK('2024-05-06'), LAST_DAY('2024-02-05'), WEEKDAY('2024-05-06')", "2024|5|2|2024-02-29|0" },
         .{ "SELECT UNIX_TIMESTAMP('1970-01-02 00:00:00'), FROM_UNIXTIME(86400)", "86400|1970-01-02 00:00:00" },
         .{ "SELECT NOW(), CURDATE(), LENGTH(NOW(3))", "2026-12-28 10:20:30|2026-12-28|23" },
+        // A day stays a day, however it is moved by whole days.
+        .{ "SELECT ADDDATE('2024-01-01', 5), SUBDATE('2024-01-01', 1), ADDDATE('2024-01-01 02:03:04', 5)", "2024-01-06|2023-12-31|2024-01-06 02:03:04" },
+        .{ "SELECT TIMESTAMPADD(WEEK, 1, '2024-01-01'), TIMESTAMPADD(HOUR, 1, '2024-01-01'), INTERVAL 1 DAY + '2024-01-01'", "2024-01-08|2024-01-01 01:00:00|2024-01-02" },
+        // A string that is no date is NULL in a query, with a warning.
+        .{ "SELECT DATE_FORMAT('2024-02-30', '%Y'), DATEDIFF('nonsense', '2024-01-01')", "NULL|NULL" },
+        .{ "SELECT YEAR('nonsense'), HOUR('nonsense'), DATE('nonsense'), TIME('nonsense'), TIMESTAMP('nonsense'), LAST_DAY('nonsense')", "NULL|NULL|NULL|NULL|NULL|NULL" },
+        .{ "SELECT DATE_ADD('nonsense', INTERVAL 1 DAY), ADDDATE('nonsense', 1), TIMESTAMPADD(DAY, 1, 'nonsense'), TIMESTAMPDIFF(DAY, 'nonsense', '2024-01-01')", "NULL|NULL|NULL|NULL" },
+        .{ "SELECT CAST('nonsense' AS DATE), CAST('nonsense' AS DATETIME), CONVERT_TZ('nonsense', '+00:00', '+02:00'), UNIX_TIMESTAMP('nonsense')", "NULL|NULL|NULL|0" },
+        .{ "SELECT TIMESTAMP('2024-01-01', 'nonsense'), TIMESTAMP('2024-01-01', '10:00:00'), ADDTIME('nonsense', '01:00:00'), HOUR('10:20:30')", "NULL|2024-01-01 10:00:00|NULL|10" },
+        // Text has every fractional digit of the type.
+        .{ "SELECT LENGTH(CAST('2024-01-02 03:04:05.120' AS DATETIME(3))), CONCAT(CAST('2024-01-02 03:04:05' AS DATETIME(2))), CONCAT(CAST('03:04:05.5' AS TIME(3)))", "23|2024-01-02 03:04:05.00|03:04:05.500" },
+        .{ "SELECT LENGTH(NOW()), LENGTH(NOW(6)), LENGTH(CURTIME(3)), CONCAT(DATE_ADD(CAST('2024-01-02 03:04:05.120' AS DATETIME(3)), INTERVAL 1 DAY))", "19|26|12|2024-01-03 03:04:05.120" },
         .{ "SELECT LENGTH(UUID()), DATABASE(), VERSION()", "36|NULL|8.4.0-RAMSQL" },
         .{ "SELECT JSON_EXTRACT('{\"a\": [1, 2]}', '$.a[1]'), JSON_UNQUOTE(JSON_EXTRACT('{\"a\": \"x\"}', '$.a'))", "2|x" },
         .{ "SELECT JSON_LENGTH('[1,2,3]'), JSON_VALID('{'), JSON_CONTAINS('[1,2]', '2'), JSON_TYPE('[1]')", "3|0|1|ARRAY" },
         .{ "SELECT JSON_OBJECT('k', 1), JSON_ARRAY(1, 'a', NULL), JSON_SET('{\"a\": 1}', '$.b', 2)", "{\"k\": 1}|[1, \"a\", null]|{\"a\": 1, \"b\": 2}" },
     });
+}
+
+fn dateWarnings() !void {
+    try run("SELECT DATE_FORMAT('2024-02-30', '%Y'), DATEDIFF('nonsense', '2024-01-01')");
+    try check(first.mysqlWarningCount() == 2);
+    try expect("SHOW WARNINGS", "Warning|1292|Incorrect datetime value: '2024-02-30';Warning|1292|Incorrect datetime value: 'nonsense'");
+    // A strict statement that stores rows fails; IGNORE stores the NULL.
+    try run("CREATE TABLE moments (d INT, c3 DATETIME(3), s2 TIMESTAMP(2) NULL, t1 TIME(1))");
+    try fails("INSERT INTO moments (d) VALUES (DATEDIFF('nonsense', '2024-01-01'))", error.InvalidDatetimeFormat);
+    try affects("INSERT IGNORE INTO moments (d) VALUES (DATEDIFF('nonsense', '2024-01-01'))", 1);
+    try run("INSERT INTO moments VALUES (1, '2024-01-02 03:04:05.120', '2024-01-02 03:04:05', '03:04:05')");
+    try expect("SELECT CONCAT(c3), CONCAT(s2), CONCAT(t1), LENGTH(MAX(c3)) FROM moments WHERE d = 1 GROUP BY c3, s2, t1", "2024-01-02 03:04:05.120|2024-01-02 03:04:05.00|03:04:05.0|23");
+    try expect("SELECT LENGTH(x) FROM (SELECT c3 AS x FROM moments WHERE d = 1) y", "23");
+    try run("DROP TABLE moments");
 }
 
 fn schemas() !void {
@@ -332,6 +358,54 @@ fn writes() !void {
     try fails("INSERT INTO seq (a) VALUES ('abc')", error.InvalidTextRepresentation);
 }
 
+fn chars() !void {
+    // CHAR has no trailing blanks when it is read, VARCHAR keeps its own.
+    try run("CREATE TABLE padded (id INT PRIMARY KEY, c CHAR(3), v VARCHAR(5))");
+    try run("INSERT INTO padded VALUES (1, 'ab ', 'ab '), (2, 'ab    ', 'x'), (3, CONCAT('a', '  '), 'y')");
+    try expect("SELECT LENGTH(c), LENGTH(v), CONCAT(c, '|') = 'ab|' FROM padded WHERE id < 3 ORDER BY id", "2|3|1;2|1|1");
+    try expect("SELECT LENGTH(c) FROM padded WHERE id = 3", "1");
+    try run("UPDATE padded SET c = 'z ' WHERE id = 1");
+    try run("INSERT INTO padded (id, c) VALUES (2, 'q ') ON DUPLICATE KEY UPDATE c = VALUES(c)");
+    try run("INSERT INTO padded (id, c) SELECT 4, v FROM padded WHERE id = 1");
+    try expect("SELECT id, LENGTH(c) FROM padded ORDER BY id", "1|1;2|1;3|1;4|2");
+    try fails("INSERT INTO padded (id, c) VALUES (5, 'abcd')", error.StringDataRightTruncation);
+    try run("DROP TABLE padded");
+}
+
+fn clamps() !void {
+    try run("CREATE TABLE narrow (id INT PRIMARY KEY, t TINYINT, tu TINYINT UNSIGNED, s SMALLINT, su SMALLINT UNSIGNED, m MEDIUMINT, mu MEDIUMINT UNSIGNED, i INT, iu INT UNSIGNED, b BIGINT, bu BIGINT UNSIGNED)");
+    const high = "127|255|32767|65535|8388607|16777215|2147483647|4294967295|9223372036854775807|18446744073709551615";
+    const low = "-128|0|-32768|0|-8388608|0|-2147483648|0|-9223372036854775808|0";
+    const every = "SELECT t, tu, s, su, m, mu, i, iu, b, bu FROM narrow WHERE id = ";
+    try fails("INSERT INTO narrow (id, t) VALUES (1, 300)", error.NumericValueOutOfRange);
+    try run("SET sql_mode = ''");
+    try affects("INSERT INTO narrow VALUES (1, 99999999999999999999, 99999999999999999999, 99999999999999999999, 99999999999999999999, 99999999999999999999, 99999999999999999999, 99999999999999999999, 99999999999999999999, 99999999999999999999, 99999999999999999999)", 1);
+    try check(first.mysqlWarningCount() == 8);
+    try expect(every ++ "1", high);
+    try affects("INSERT INTO narrow VALUES (2, -99999999999999999999, -99999999999999999999, -99999999999999999999, -99999999999999999999, -99999999999999999999, -99999999999999999999, -99999999999999999999, -99999999999999999999, -99999999999999999999, -99999999999999999999)", 1);
+    try expect(every ++ "2", low);
+    // Expressions, UPDATE, ON DUPLICATE KEY UPDATE and a query's rows.
+    try run("INSERT INTO narrow (id, t, tu) VALUES (3, 100, 5)");
+    try check(first.mysqlWarningCount() == 0);
+    try run("UPDATE narrow SET t = t * 2, tu = 5 - 9 WHERE id = 3");
+    try expect("SHOW WARNINGS", "Warning|1264|Out of range value for column 't' at row 1;Warning|1264|Out of range value for column 'tu' at row 1");
+    try expect("SELECT t, tu FROM narrow WHERE id = 3", "127|0");
+    try run("INSERT INTO narrow (id, t) VALUES (3, 1) ON DUPLICATE KEY UPDATE t = t - 1000, tu = '999'");
+    try expect("SELECT t, tu FROM narrow WHERE id = 3", "-128|255");
+    try run("INSERT INTO narrow (id, t, s) SELECT 4, 1000, NULL");
+    try expect("SELECT t, s FROM narrow WHERE id = 4", "127|NULL");
+    try run("DROP TABLE narrow");
+    try run("CREATE TABLE lax (t TINYINT, v VARCHAR(3), n INT NOT NULL)");
+    try affects("INSERT INTO lax (t, v) VALUES (300, 'abcdef')", 1);
+    try check(first.mysqlWarningCount() == 3);
+    try expect("SELECT t, v, n FROM lax", "127|abc|0");
+    try run("SET sql_mode = DEFAULT");
+    try fails("UPDATE lax SET t = 300", error.NumericValueOutOfRange);
+    try affects("INSERT IGNORE INTO lax VALUES (-300, 'a', 1)", 1);
+    try expect("SELECT t FROM lax WHERE n = 1", "-128");
+    try run("DROP TABLE lax");
+}
+
 fn queries() !void {
     try run("CREATE TABLE sales (region VARCHAR(10), item VARCHAR(10), qty INT)");
     try run("INSERT INTO sales VALUES ('North', 'pen', 1), ('north', 'ink', 2), ('South', 'pen', 4), (NULL, 'pen', 8)");
@@ -341,6 +415,9 @@ fn queries() !void {
         .{ "SELECT item, SUM(qty) FROM sales GROUP BY item WITH ROLLUP", "ink|2;pen|13;NULL|15" },
         .{ "SELECT GROUP_CONCAT(qty ORDER BY qty DESC SEPARATOR '/') FROM sales", "8/4/2/1" },
         .{ "SELECT COUNT(DISTINCT region) FROM sales", "2" },
+        .{ "SELECT COUNT(DISTINCT region), AVG(qty), MIN(item), MAX(qty) FROM sales", "2|3.7500|ink|8" },
+        .{ "SELECT LOWER(MIN(region)), MAX(region), MAX(item) FROM sales", "north|South|pen" },
+        .{ "SELECT item, MIN(region) FROM sales GROUP BY item HAVING MAX(region) = 'SOUTH'", "pen|North" },
         .{ "SELECT qty FROM sales HAVING qty > 3 ORDER BY qty", "4;8" },
         .{ "SELECT region FROM sales ORDER BY region DESC, qty LIMIT 1", "South" },
         .{ "SELECT SQL_CALC_FOUND_ROWS qty FROM sales ORDER BY qty LIMIT 2", "1;2" },
@@ -487,6 +564,19 @@ fn foreignKeys() !void {
     try run("ALTER TABLE child ADD FOREIGN KEY (p) REFERENCES later (id)");
     try expect(waiting_keys, "child|child_ibfk_1|p|ramsql|later|id");
     try run("DROP TABLE child");
+    // An index of the key's own name is not the key.
+    try run("CREATE TABLE child (id INT PRIMARY KEY, p INT, KEY child_p (p), CONSTRAINT child_p FOREIGN KEY (p) REFERENCES parent (id) ON DELETE CASCADE)");
+    try run("CREATE TABLE parent (id INT PRIMARY KEY)");
+    try run("DROP TABLE parent");
+    try run("CREATE TABLE forebear (id INT PRIMARY KEY)");
+    try run("RENAME TABLE forebear TO parent");
+    try expect(waiting_keys, "child|child_p|p|ramsql|parent|id");
+    try run("ALTER TABLE child DROP FOREIGN KEY child_p");
+    try expect(waiting_keys, "");
+    try expect("SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_NAME = 'child' AND INDEX_NAME = 'child_p'", "child_p");
+    try fails("ALTER TABLE child DROP FOREIGN KEY child_p", error.UndefinedObject);
+    try run("DROP TABLE child");
+    try run("DROP TABLE parent");
     try run("CREATE TABLE later (id INT PRIMARY KEY)");
     try run("SET FOREIGN_KEY_CHECKS = 1");
     try fails("CREATE TABLE child (p INT, FOREIGN KEY (p) REFERENCES never (id))", error.TableNotFound);
@@ -539,9 +629,12 @@ pub fn main() !void {
     part("lexing", &lexing);
     part("expressions", &expressions);
     part("functions", &functions);
+    part("dateWarnings", &dateWarnings);
     part("schemas", &schemas);
     part("changes", &changes);
     part("writes", &writes);
+    part("chars", &chars);
+    part("clamps", &clamps);
     part("queries", &queries);
     part("transactions", &transactions);
     part("session", &session);

@@ -31,8 +31,8 @@ const Arguments = struct {
 /// one letter for each argument (the last repeats): r as is, a any (a
 /// parameter is text), n number, N numeric, f float, i integer, t text,
 /// s text or bytes, c case-folded text, b boolean, d date, D datetime,
-/// Z timestamp, e date part source, h HEX source, j JSON document, J JSON
-/// value, x bytes. `$1`..`$9` are the arguments, `$*` all of them.
+/// Z timestamp, e date part source, w the same or a time, h HEX source, j
+/// JSON document, J JSON value, x bytes. `$1`..`$9` are the arguments, `$*` all of them.
 const Rule = struct {
     name: []const u8,
     min: u8,
@@ -133,13 +133,13 @@ const rules = [_]Rule{
     rule("DAYOFWEEK", 1, 1, "e", "mysql_date_part('DAYOFWEEK', $1)", .integer),
     rule("WEEKDAY", 1, 1, "e", "mysql_date_part('WEEKDAY', $1)", .integer),
     rule("DAYOFYEAR", 1, 1, "e", "mysql_date_part('DAYOFYEAR', $1)", .integer),
-    rule("HOUR", 1, 1, "e", "mysql_date_part('HOUR', $1)", .integer),
-    rule("MINUTE", 1, 1, "e", "mysql_date_part('MINUTE', $1)", .integer),
-    rule("SECOND", 1, 1, "e", "mysql_date_part('SECOND', $1)", .integer),
-    rule("MICROSECOND", 1, 1, "e", "mysql_date_part('MICROSECOND', $1)", .integer),
+    rule("HOUR", 1, 1, "w", "mysql_date_part('HOUR', $1)", .integer),
+    rule("MINUTE", 1, 1, "w", "mysql_date_part('MINUTE', $1)", .integer),
+    rule("SECOND", 1, 1, "w", "mysql_date_part('SECOND', $1)", .integer),
+    rule("MICROSECOND", 1, 1, "w", "mysql_date_part('MICROSECOND', $1)", .integer),
     rule("TO_DAYS", 1, 1, "e", "mysql_date_part('TO_DAYS', $1)", .integer),
     rule("TO_SECONDS", 1, 1, "e", "mysql_date_part('TO_SECONDS', $1)", .integer),
-    rule("TIME_TO_SEC", 1, 1, "e", "mysql_date_part('TIME_TO_SEC', $1)", .integer),
+    rule("TIME_TO_SEC", 1, 1, "w", "mysql_date_part('TIME_TO_SEC', $1)", .integer),
     rule("DAYNAME", 1, 1, "e", "mysql_dayname($1)", .string),
     rule("MONTHNAME", 1, 1, "e", "mysql_monthname($1)", .string),
     rule("LAST_DAY", 1, 1, "e", "mysql_last_day($1)", .date),
@@ -148,8 +148,8 @@ const rules = [_]Rule{
     rule("MAKETIME", 3, 3, "iin", "mysql_maketime($1, $2, $3)", .string),
     rule("SEC_TO_TIME", 1, 1, "n", "mysql_sec_to_time($1)", .string),
     rule("DATE_FORMAT", 2, 2, "et", "mysql_date_format($1, $2)", .string),
-    rule("TIME_FORMAT", 2, 2, "et", "mysql_time_format($1, $2)", .string),
-    rule("TIMEDIFF", 2, 2, "ee", "mysql_timediff($1, $2)", .string),
+    rule("TIME_FORMAT", 2, 2, "wt", "mysql_time_format($1, $2)", .string),
+    rule("TIMEDIFF", 2, 2, "ww", "mysql_timediff($1, $2)", .string),
     rule("UNIX_TIMESTAMP", 0, 0, "", "(floor(extract(epoch from statement_timestamp())))::bigint", .integer),
     rule("UNIX_TIMESTAMP", 1, 1, "Z", "(CASE WHEN $1 < TIMESTAMPTZ '1970-01-01 00:00:00+00' THEN 0 ELSE (floor(extract(epoch from $1)))::bigint END)", .integer),
     rule("FROM_UNIXTIME", 1, 1, "f", "(to_timestamp($1))::timestamp", .datetime),
@@ -246,13 +246,20 @@ fn convert(self: *Translator, args: *Arguments, index: usize, letter: u8) Error!
         's' => end = try self.convertRange(expr, end, .string),
         'c' => end = if (class == .param) try self.wrap(start, end, "lower((", ")::text)") else try self.convertRange(expr, end, .folded),
         'b' => end = try self.convertRange(expr, end, .boolean),
-        'd' => end = try self.convertRange(expr, end, .date),
-        'D' => end = try self.convertRange(expr, end, .datetime),
-        'Z' => end = try self.convertRange(expr, end, .timestamp),
-        'e' => end = switch (class) {
-            .date, .datetime, .time => end,
-            .timestamp => try self.wrap(start, end, "(", ")::timestamp"),
-            else => try self.convertRange(expr, end, .text),
+        'd' => end = try self.convertArgument(expr, end, .date),
+        'D' => end = try self.convertArgument(expr, end, .datetime),
+        // UNIX_TIMESTAMP of what is no date is 0, as of one before 1970.
+        'Z' => end = if (expr.literal == .string and !self.stored and dates.parse(try self.stringAt(expr.token)) == null) blk: {
+            try self.checkMoment(expr, false);
+            break :blk try self.replace(start, end, "TIMESTAMPTZ '-infinity'");
+        } else try self.convertRange(expr, end, .timestamp),
+        'e', 'w' => {
+            try self.checkMoment(expr, letter == 'w');
+            end = switch (class) {
+                .date, .datetime, .time => end,
+                .timestamp => try self.wrap(start, end, "(", ")::timestamp"),
+                else => try self.convertRange(expr, end, .text),
+            };
         },
         'h' => end = switch (class) {
             .integer, .decimal, .float, .binary => end,
@@ -314,6 +321,11 @@ fn result(start: usize, class: Class) Expr {
     return .{ .start = start, .ty = .{ .class = class, .wide = true } };
 }
 
+/// A date or time with `scale` fractional digits (-1: not known).
+fn moment(start: usize, class: Class, scale: i8) Expr {
+    return .{ .start = start, .ty = .{ .class = class, .scale = scale } };
+}
+
 /// The collation of a string made from several.
 fn collate(args: *const Arguments) model.Collation {
     var out: model.Collation = .weak;
@@ -373,6 +385,11 @@ pub fn call(self: *Translator) Error!Expr {
         var out = result(start, entry.class);
         out.ty.scale = if (entry.class == .decimal) 0 else -1;
         if (entry.class == .string) out.ty.collation = collate(&args);
+        if (entry.class == .datetime) {
+            // FROM_UNIXTIME(n): as many digits as the number has.
+            const given = args.exprs[0].ty;
+            if (given.class == .integer) out.ty.scale = 0 else if (given.class == .decimal and given.scale >= 0) out.ty.scale = @min(given.scale, 6);
+        }
         return window(self, out);
     }
     if (known) return wrongCount(self, name);
@@ -558,7 +575,8 @@ fn special(self: *Translator, name: []const u8, start: usize) Error!?Expr {
             try self.expectWord("FROM");
             try readOne(self, &args);
             try self.expectSymbol(.rparen);
-            try convert(self, &args, 0, 'e');
+            const hours = std.mem.startsWith(u8, unit, "HOUR") or std.mem.startsWith(u8, unit, "MINUTE") or std.mem.endsWith(u8, unit, "SECOND");
+            try convert(self, &args, 0, if (hours) 'w' else 'e');
             try build(self, start, &args, "mysql_date_part('?', $1)");
             const mark = std.mem.indexOfScalar(u8, self.out[start..self.len], '?').?;
             _ = try self.replace(start + mark, start + mark + 1, unit);
@@ -573,18 +591,19 @@ fn special(self: *Translator, name: []const u8, start: usize) Error!?Expr {
         .TIME => {
             try read(self, &args);
             if (args.count != 1) return wrongCount(self, name);
-            try self.convert(args.exprs[0], .time);
-            return result(start, .time);
+            _ = try self.convertArgument(args.exprs[0], self.len, .time);
+            return moment(start, .time, Translator.secondsScale(args.exprs[0].ty));
         },
         .TIMESTAMP => {
             try read(self, &args);
             if (args.count == 0 or args.count > 2) return wrongCount(self, name);
             try convert(self, &args, 0, 'D');
             if (args.count == 2) {
-                try convert(self, &args, 1, 't');
-                try build(self, start, &args, "($1 + ($2)::interval)");
+                try convert(self, &args, 1, if (self.stored) 't' else 'w');
+                try build(self, start, &args, if (self.stored) "($1 + ($2)::interval)" else "($1 + (mysql_time_text(($2)::text))::interval)");
+                return moment(start, .datetime, -1);
             }
-            return result(start, .datetime);
+            return moment(start, .datetime, Translator.secondsScale(args.exprs[0].ty));
         },
         .NOW, .CURRENT_TIMESTAMP, .LOCALTIME, .LOCALTIMESTAMP, .SYSDATE, .CURTIME, .CURRENT_TIME, .UTC_TIMESTAMP, .UTC_TIME => {
             try self.expectSymbol(.lparen);
@@ -620,11 +639,11 @@ fn special(self: *Translator, name: []const u8, start: usize) Error!?Expr {
             args.count = 1;
             try readOne(self, &args);
             try self.expectSymbol(.rparen);
-            const day = left.ty.class == .date;
+            const day = try self.dateOnly(left);
             try convert(self, &args, 0, if (day) 'd' else 'D');
             try convert(self, &args, 1, 'i');
             try build(self, start, &args, if (day) (if (plus) "($1 + ($2)::int)" else "($1 - ($2)::int)") else (if (plus) "($1 + ($2)::float8 * INTERVAL '1 day')" else "($1 - ($2)::float8 * INTERVAL '1 day')"));
-            return result(start, if (day) .date else .datetime);
+            return moment(start, if (day) .date else .datetime, Translator.secondsScale(left.ty));
         },
         .TIMESTAMPADD => {
             try self.expectSymbol(.lparen);
@@ -635,14 +654,16 @@ fn special(self: *Translator, name: []const u8, start: usize) Error!?Expr {
             try self.expectSymbol(.comma);
             try readOne(self, &args);
             try self.expectSymbol(.rparen);
-            const day = args.exprs[1].ty.class == .date and (std.mem.eql(u8, unit, "DAY") or std.mem.eql(u8, unit, "WEEK") or std.mem.eql(u8, unit, "MONTH") or quarter or std.mem.eql(u8, unit, "YEAR"));
+            const dated = try self.dateOnly(args.exprs[1]);
+            const day = dated and (std.mem.eql(u8, unit, "DAY") or std.mem.eql(u8, unit, "WEEK") or std.mem.eql(u8, unit, "MONTH") or quarter or std.mem.eql(u8, unit, "YEAR"));
             try convert(self, &args, 0, 'f');
             try convert(self, &args, 1, if (day) 'd' else 'D');
             try build(self, start, &args, if (day) "(($2 + $1 * INTERVAL '? #'))::date" else "($2 + $1 * INTERVAL '? #')");
             const mark = start + std.mem.lastIndexOfScalar(u8, self.out[start..self.len], '?').?;
             _ = try self.replace(mark + 2, mark + 3, if (quarter) "MONTH" else unit);
             _ = try self.replace(mark, mark + 1, if (quarter) "3" else "1");
-            return result(start, if (day) .date else .datetime);
+            const step: i8 = if (std.mem.eql(u8, unit, "MICROSECOND")) 6 else if (args.exprs[0].ty.class == .integer) 0 else -1;
+            return moment(start, if (day) .date else .datetime, Translator.widerScale(if (dated) 0 else Translator.secondsScale(args.exprs[1].ty), step));
         },
         .TIMESTAMPDIFF => {
             try self.expectSymbol(.lparen);
@@ -663,18 +684,21 @@ fn special(self: *Translator, name: []const u8, start: usize) Error!?Expr {
             try read(self, &args);
             if (args.count != 2) return wrongCount(self, name);
             const instant = args.exprs[0].ty.class.temporal();
-            try convert(self, &args, 0, if (instant) 'D' else 'e');
-            try convert(self, &args, 1, 't');
+            try convert(self, &args, 0, if (instant) 'D' else 'w');
+            try convert(self, &args, 1, if (self.stored) 't' else 'w');
             const add = which == .ADDTIME;
-            try build(self, start, &args, if (instant) (if (add) "($1 + ($2)::interval)" else "($1 - ($2)::interval)") else (if (add) "mysql_time_add($1, $2, 1)" else "mysql_time_add($1, $2, -1)"));
-            return result(start, if (instant) .datetime else .string);
+            const template: []const u8 = if (!instant) (if (add) "mysql_time_add($1, $2, 1)" else "mysql_time_add($1, $2, -1)") else if (self.stored) (if (add) "($1 + ($2)::interval)" else "($1 - ($2)::interval)") else (if (add) "($1 + (mysql_time_text(($2)::text))::interval)" else "($1 - (mysql_time_text(($2)::text))::interval)");
+            try build(self, start, &args, template);
+            return if (instant) moment(start, .datetime, -1) else result(start, .string);
         },
         .STR_TO_DATE => {
             try read(self, &args);
             if (args.count != 2) return wrongCount(self, name);
             var class: Class = .datetime;
+            var scale: i8 = -1;
             if (args.exprs[1].literal == .string) {
                 const pattern = try self.stringAt(args.exprs[1].token);
+                scale = if (std.mem.indexOf(u8, pattern, "%f") != null) 6 else 0;
                 if (!dates.patternHasTime(pattern)) class = .date else if (!dates.patternHasDate(pattern)) class = .time;
             }
             try convert(self, &args, 0, 't');
@@ -684,7 +708,7 @@ fn special(self: *Translator, name: []const u8, start: usize) Error!?Expr {
                 .time => "mysql_str_to_time($1, $2)",
                 else => "mysql_str_to_date($1, $2)",
             });
-            return result(start, class);
+            return moment(start, class, scale);
         },
         .CONVERT_TZ => {
             try read(self, &args);
@@ -694,6 +718,7 @@ fn special(self: *Translator, name: []const u8, start: usize) Error!?Expr {
             for (&zones, 1..) |*zone, index| try zone.read(self, args.exprs[index].token);
             self.len = args.ends[0];
             args.count = 1;
+            const scale = Translator.secondsScale(args.exprs[0].ty);
             try convert(self, &args, 0, 'D');
             if (zones[0].offset) |minutes| {
                 try self.print(" - INTERVAL '{d} minutes') AT TIME ZONE 'UTC')", .{minutes});
@@ -713,7 +738,7 @@ fn special(self: *Translator, name: []const u8, start: usize) Error!?Expr {
                 try self.put(")");
                 try self.insertAt(start, "(");
             }
-            return result(start, .datetime);
+            return moment(start, .datetime, scale);
         },
         .COUNT => {
             enterAggregate(self);
@@ -1100,10 +1125,20 @@ pub fn clock(self: *Translator, start: usize, which: Clock, digits: u8) Error!Ex
     }
     if (which == .time or which == .utc_time) {
         _ = try self.wrap(start, self.len, "(", ")::time");
-        return result(start, .time);
+        try precisionOf(self, digits);
+        return moment(start, .time, @intCast(digits));
     }
-    if (which != .utc) _ = try self.wrap(start, self.len, "(", ")::timestamp");
-    return result(start, .datetime);
+    if (which != .utc) {
+        _ = try self.wrap(start, self.len, "(", ")::timestamp");
+        try precisionOf(self, digits);
+    }
+    return moment(start, .datetime, @intCast(digits));
+}
+
+/// The type's `(n)` after a clock's cast, so the client is shown n digits.
+/// (A default's text is read back by SHOW CREATE TABLE without it.)
+fn precisionOf(self: *Translator, digits: u8) Error!void {
+    if (digits != 0 and digits < 6 and !self.stored) try self.print("({d})", .{digits});
 }
 
 /// Words that are calls without parentheses.
@@ -1251,22 +1286,22 @@ fn castTo(self: *Translator, value: Expr) Error!Expr {
         return result(start, .float);
     }
     if (self.takeWord("DATE")) {
-        try self.convert(value, .date);
+        _ = try self.convertArgument(value, self.len, .date);
         return result(start, .date);
     }
     if (self.takeWord("DATETIME") or self.takeWord("TIMESTAMP")) {
         const digits = try modifier(self, &scale) orelse 0;
-        try self.convert(value, .datetime);
+        _ = try self.convertArgument(value, self.len, .datetime);
         try self.insertAt(start, "(");
         try self.print(")::timestamp({d})", .{@min(digits, 6)});
-        return result(start, .datetime);
+        return moment(start, .datetime, @intCast(@min(digits, 6)));
     }
     if (self.takeWord("TIME")) {
         const digits = try modifier(self, &scale) orelse 0;
-        try self.convert(value, .time);
+        _ = try self.convertArgument(value, self.len, .time);
         try self.insertAt(start, "(");
         try self.print(")::time({d})", .{@min(digits, 6)});
-        return result(start, .time);
+        return moment(start, .time, @intCast(@min(digits, 6)));
     }
     if (self.takeWord("YEAR")) {
         if (class.temporal()) {
