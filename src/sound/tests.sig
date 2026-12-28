@@ -244,6 +244,42 @@ test "sound: a LoRA file is added to a matrix" {
     for (w, 0..) |x, i| try t.expectApproxEqAbs(10 + @as(f32, @floatFromInt(i / 8)), x, 1e-5);
 }
 
+test "sound: a LoRA file with PEFT's names" {
+    const S = struct {
+        var bytes: [1024]u8 align(8) = undefined;
+        var lora: Lora = .{};
+        const known = @import("voices/teller.sig").Teller.shapeOf;
+        fn file(comptime head: []const u8, size: usize) []const u8 {
+            const n = std.mem.alignForward(usize, head.len, 8);
+            std.mem.writeInt(u64, bytes[0..8], n, .little);
+            @memset(bytes[8..], ' ');
+            @memcpy(bytes[8..][0..head.len], head);
+            @memset(bytes[8 + n ..][0..size], 0);
+            return bytes[0 .. 8 + n + size];
+        }
+    };
+    // (smaller than the model's: only the names count)
+    const down = "\"base_model.model.tfmr.layers.3.mlp.down_proj.lora_A.weight\":{\"dtype\":\"F32\",\"shape\":[1,8],\"data_offsets\":[0,32]}";
+    const up = "\"base_model.model.tfmr.layers.3.mlp.down_proj.lora_B.weight\":{\"dtype\":\"F32\",\"shape\":[8,1],\"data_offsets\":[32,64]}";
+    const more = "\"base_model.model.tfmr.layers.3.mlp.down_proj.lora_magnitude_vector\":{\"dtype\":\"F32\",\"shape\":[8],\"data_offsets\":[64,96]}";
+    const O = struct {
+        fn small(name: []const u8) ?[2]u64 {
+            return if (S.known(name) != null) .{ 8, 8 } else null;
+        }
+    };
+    S.lora = .{};
+    try S.lora.open(S.file("{" ++ down ++ "," ++ up ++ "}", 64), "", 1, O.small);
+    try t.expect(S.lora.changes("tfmr.layers.3.mlp.down_proj") and !S.lora.changes("tfmr.layers.2.mlp.down_proj"));
+    // Of the right names and the wrong sizes, half of a pair, and with DoRA's lengths.
+    S.lora = .{};
+    try t.expectError(error.NotForThis, S.lora.open(S.file("{" ++ down ++ "," ++ up ++ "}", 64), "", 1, S.known));
+    try t.expectError(error.Damaged, S.lora.open(S.file("{" ++ down ++ "}", 32), "", 1, O.small));
+    try t.expectError(error.NotForThis, S.lora.open(S.file("{" ++ down ++ "," ++ up ++ "," ++ more ++ "}", 96), "", 1, O.small));
+    try t.expectEqual([2]u64{ 4096, 1024 }, S.known("tfmr.layers.29.mlp.up_proj").?);
+    try t.expectEqual([2]u64{ 1024, 1024 }, S.known("tfmr.layers.0.self_attn.q_proj").?);
+    try t.expect(S.known("tfmr.layers.30.self_attn.q_proj") == null and S.known("base_lm.layers.0.self_attn.q_proj") == null);
+}
+
 test "sound: the memory that is asked for" {
     const S = struct {
         var speaker: @import("speaker.sig").Speaker = undefined;

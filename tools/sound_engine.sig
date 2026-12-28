@@ -313,7 +313,7 @@ fn ready(job: *Job, which: usize) !void {
     const folder = try folderOf(job, which);
     var bytes: [4][]const u8 = undefined;
     try openFiles(job, folder, &.{ "tokenizer.json", "config.json", "model.safetensors", "audiovae.pth" }, &bytes);
-    try openLoras(job, loras, folder);
+    try openLoras(job, loras, folder, &Static.speaker.lora, sound.voice.Voice.shapeOf);
     try say(.{ .loading = .{ .fraction = 0 } });
 
     // How much it needs is known before a byte is sent.
@@ -332,8 +332,7 @@ fn ready(job: *Job, which: usize) !void {
     s.device.stop = .{ .context = job, .requested = &Job.stop };
     var tell: Tell = .{ .job = job, .loading = true };
     s.load(.{ .context = &tell, .say = &Tell.say }) catch |err| return unloaded(job, err);
-    @memcpy(loaded.lora_text[0..loras.len], loras);
-    loaded.lora_len = loras.len;
+    keepLoras(loras);
     loaded.which = which;
     loaded.load_ms = (now() - from) / std.time.ns_per_ms;
     try sayReady();
@@ -371,9 +370,9 @@ fn sayReady() !void {
 }
 
 /// "name 0.8; other 1": files with or without a folder, or folders as the
-/// model's own trainer writes them, each with a strength, 1 if none is said.
-fn openLoras(job: *Job, all: []const u8, folder: []const u8) !void {
-    const l = &Static.speaker.lora;
+/// model's own trainer or sbai's writes them, each with a strength, 1 if none
+/// is said. `known`: the matrices of the model.
+pub fn openLoras(job: *Job, all: []const u8, folder: []const u8, l: *sound.lora.Lora, comptime known: fn ([]const u8) ?[2]u64) !void {
     l.n = 0;
     if (all.len > loaded.lora_text.len) return job.refuse(.unsupported_option, "The names of the LoRA files are too long.");
     var each = std.mem.tokenizeAny(u8, all, ";\r\n");
@@ -396,29 +395,35 @@ fn openLoras(job: *Job, all: []const u8, folder: []const u8) !void {
         const map = try openLora(job, base, name);
         loaded.loras[loaded.lora_count] = map;
         loaded.lora_count += 1;
-        l.open(map.memory, settingsOf(base), strength, sound.voice.Voice.shapeOf) catch |err| return switch (err) {
+        l.open(map.memory, settingsOf(base), strength, known) catch |err| return switch (err) {
             error.NotForThis => job.refuse(.unsupported_option, print("The LoRA {s} was made for another model.", .{tail(name)})),
             else => job.refuse(.model_invalid, print("The LoRA {s} is damaged.", .{tail(name)})),
         };
     }
 }
-/// NAME.safetensors, or NAME\lora_weights.safetensors.
+/// Which of them are in the model that was just loaded.
+pub fn keepLoras(text: []const u8) void {
+    @memcpy(loaded.lora_text[0..text.len], text);
+    loaded.lora_len = text.len;
+}
+/// NAME.safetensors, or NAME\lora_weights.safetensors, or a folder of PEFT's.
 fn openLora(job: *Job, base: []const u8, name: []const u8) !Map {
-    for ([_][]const u8{ ".safetensors", "\\lora_weights.safetensors" }) |end| {
+    for ([_][]const u8{ ".safetensors", "\\lora_weights.safetensors", "\\adapter_model.safetensors" }) |end| {
         var room: [4400]u8 = undefined;
         return gen.mapFile(io, std.fmt.bufPrint(&room, "{s}{s}", .{ base, end }) catch continue) catch continue;
     }
     return job.refuse(.model_missing, print("The LoRA {s} is not there.", .{tail(name)}));
 }
-/// lora_config.json in the folder of the file, or in the folder of that name.
+/// lora_config.json or adapter_config.json in the folder of the file, or in
+/// the folder of that name.
 fn settingsOf(base: []const u8) []const u8 {
-    for ([_][]const u8{ base, std.fs.path.dirname(base) orelse base }) |folder| {
+    for ([_][]const u8{ base, std.fs.path.dirname(base) orelse base }) |folder| for ([_][]const u8{ "lora_config.json", "adapter_config.json" }) |file| {
         var room: [4400]u8 = undefined;
-        const path = std.fmt.bufPrint(&room, "{s}\\lora_config.json", .{folder}) catch continue;
+        const path = std.fmt.bufPrint(&room, "{s}\\{s}", .{ folder, file }) catch continue;
         const got = std.Io.Dir.cwd().readFile(io, path, &Static.beside) catch continue;
         // Cut off: not all of it was read.
         if (got.len < Static.beside.len) return got;
-    }
+    };
     return "";
 }
 

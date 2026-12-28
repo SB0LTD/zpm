@@ -177,7 +177,8 @@ const own_voice = 0;
 /// Loads the model, if it is not there.
 fn ready(job: *Job, which: usize) !void {
     const stop: @FieldType(gen.device.Device, "stop") = .{ .context = job, .requested = &Job.stop };
-    if (engine.loaded.which == which) {
+    const loras = std.mem.trim(u8, Static.options.loras, " ;\r\n\t");
+    if (engine.loaded.which == which and std.mem.eql(u8, loras, engine.loaded.lora_text[0..engine.loaded.lora_len])) {
         // (each run has its own job)
         speaker.maker.device.stop = stop;
         return;
@@ -198,6 +199,7 @@ fn ready(job: *Job, which: usize) !void {
     }
     try say(.{ .loading = .{ .fraction = 0 } });
     speaker.read(.{ .painter = bytes[1], .impression = bytes[2], .letters = bytes[3], .chinese = bytes[4], .teller = bytes[5] }) catch |err| return failed(job, err);
+    try engine.openLoras(job, loras, folder, &speaker.lora, speech.teller.Teller.shapeOf);
     const need = speaker.need(&engine.pool, !engine.on_processor) catch |err| return failed(job, err);
     speaker.maker.whole = need;
     if (engine.on_processor) {
@@ -212,13 +214,15 @@ fn ready(job: *Job, which: usize) !void {
     var tell: Tell = .{ .job = job };
     speaker.begin(&engine.pool, if (engine.on_processor) null else &Static.card, engine.loaded.memory orelse &.{}, .{ .context = &tell, .say = &Tell.say }, stop) catch |err| return failed(job, err);
     engine.loaded.teller = true;
+    engine.keepLoras(loras);
     engine.loaded.which = which;
     engine.loaded.load_ms = (engine.now() - from) / std.time.ns_per_ms;
     var facts: @FieldType(media.Event.Ready, "facts") = .{};
-    var text: [64]u8 = undefined;
+    var text: [2][64]u8 = undefined;
     const list = [_]media.Event.Fact{
         .{ .name = "Runs on", .value = if (engine.on_processor) "the processor, for tests" else Static.card.name },
-        .{ .name = "Memory set aside", .value = std.fmt.bufPrint(&text, "{d:.1} GB", .{engine.gigabytes(need)}) catch unreachable },
+        .{ .name = "Memory set aside", .value = std.fmt.bufPrint(&text[0], "{d:.1} GB", .{engine.gigabytes(need)}) catch unreachable },
+        .{ .name = "LoRA", .value = if (speaker.lora.n == 0) "none" else std.fmt.bufPrint(&text[1], "{d}, added while loading", .{speaker.lora.n}) catch unreachable },
     };
     for (list) |x| facts.add(x) catch unreachable;
     try say(.{ .ready = .{ .model = Static.manifest.models.items[which].id, .load_ms = engine.loaded.load_ms, .facts = facts } });

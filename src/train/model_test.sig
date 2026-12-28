@@ -43,6 +43,8 @@ pub const Case = struct {
     eyes: ?Sight = null,
     /// 75 tokens instead of the short line.
     long: bool = false,
+    /// Its rows are given, and not looked up in the table.
+    given: bool = false,
     /// The adapter of the layers; and several beside each other, of which it
     /// is the first.
     mate: Mate = .{},
@@ -226,6 +228,15 @@ const seen_axes = [_][3]u32{
 const seen_targets = [_]i32{ -1, -1, -1, -1, -1, -1, -1, 11, 2, 9, -1, -1, -1, -1, 17, 21, 3, -1 };
 pub const seen_line: model.Line = .{ .tokens = &tokens, .targets = &seen_targets, .segments = line.segments, .axes = &seen_axes, .pictures = &pictures };
 
+const given_rows = blk: {
+    @setEvalBranchQuota(100_000);
+    var out: [tokens.len * base.width]f32 = undefined;
+    for (&out, 0..) |*o, i| o.* = @as(f32, @floatFromInt(random.mix(74, i) % 1000)) / 1000 - 0.5;
+    break :blk out;
+};
+/// Its tokens say nothing, as those of a line of sound.
+pub const given_line: model.Line = .{ .tokens = &@as([tokens.len]u32, @splat(0)), .targets = &targets, .segments = line.segments, .vectors = &given_rows };
+
 const long_tokens = blk: {
     @setEvalBranchQuota(100_000);
     var out: [75]u32 = undefined;
@@ -264,7 +275,7 @@ fn check(what: Case) !void {
     try S.b.make(c);
     if (c.follow > 0) c.learn.follow = .{ .share = c.follow, .vectors = try S.b.others(tokens.len) };
     const m = &S.b.m;
-    const text = if (c.long) &long_line else if (c.eyes == null) &line else &seen_line;
+    const text = if (c.long) &long_line else if (c.given) &given_line else if (c.eyes == null) &line else &seen_line;
     _ = try m.train(text, &c.learn);
     const keep = try S.b.memory.take([]f64, m.params.len);
     for (keep, m.params) |*k, *p| {
@@ -338,6 +349,9 @@ test "gradients: a state over more tokens than are kept at once" {
 }
 test "gradients: words weighed by their losses" {
     try check(.{ .shape = base, .judged = true, .learn = .{ .scale = 1 } });
+}
+test "gradients: rows that are given instead of words" {
+    try check(.{ .shape = base, .full = false, .adapter = true, .given = true, .learn = .{ .scale = 0.2, .dropout = 0.2, .key = 7 } });
 }
 test "gradients: adapters beside trained weights" {
     try check(.{ .shape = base, .adapter = true });

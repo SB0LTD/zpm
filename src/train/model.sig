@@ -166,6 +166,10 @@ pub const Line = struct {
     /// are counted from the start of the segment.
     axes: []const [3]u32 = &.{},
     pictures: []const Picture = &.{},
+    /// In the place of words: `width` numbers for each token, whose own
+    /// numbers then say nothing. For models that read more than one table,
+    /// such as those that speak. The table does not learn from such a line.
+    vectors: []const f32 = &.{},
 };
 /// How answers are written: keys and values stay, so that a word costs one
 /// token and not the whole text again.
@@ -1232,15 +1236,20 @@ pub fn Model(comptime F: type) type {
         }
         fn lookUpWords(self: *Self, line: *const Line, x: []F, learn: ?*const Learn) void {
             const w = self.shape.width;
-            const rows: matrix.Rows(F) = switch (self.table) {
-                .plain => |r| r,
-                .param => |p| .of(self.params[p].w.ptr, w),
-                .packed_rows => unreachable,
-            };
-            for (line.tokens, 0..) |token, t| {
-                const to = x[t * w ..][0..w];
-                const from = rows.part(token, 0, to);
-                if (from.ptr != to.ptr) @memcpy(to, from);
+            if (line.vectors.len > 0) {
+                std.debug.assert(line.vectors.len == line.tokens.len * w and self.table != .param);
+                for (x[0..line.vectors.len], line.vectors) |*to, v| to.* = v;
+            } else {
+                const rows: matrix.Rows(F) = switch (self.table) {
+                    .plain => |r| r,
+                    .param => |p| .of(self.params[p].w.ptr, w),
+                    .packed_rows => unreachable,
+                };
+                for (line.tokens, 0..) |token, t| {
+                    const to = x[t * w ..][0..w];
+                    const from = rows.part(token, 0, to);
+                    if (from.ptr != to.ptr) @memcpy(to, from);
+                }
             }
             const k = learn orelse return;
             if (k.noise == 0) return;

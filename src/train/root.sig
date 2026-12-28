@@ -28,6 +28,10 @@ pub const sights = @import("sights.sig");
 /// Pictures instead of texts. Its tests are run through picture_root.sig.
 pub const picture_run = @import("picture_run.sig");
 pub const picture_coder = @import("picture_coder.sig");
+/// Recordings instead of texts, for a voice.
+pub const speech_model = @import("speech_model.sig");
+pub const speech_prepare = @import("speech_prepare.sig");
+pub const speech_run = @import("speech_run.sig");
 
 test {
     _ = matrix;
@@ -59,4 +63,7 @@ test {
     _ = optimizer;
     _ = @import("model_test.sig");
     _ = card_test;
+    _ = speech_model;
+    _ = speech_prepare;
+    _ = speech_run;
 }

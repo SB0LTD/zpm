@@ -143,6 +143,27 @@ pub const Teller = struct {
     pub fn total(self: *const Teller) u64 {
         return self.bytes.len / 4;
     }
+    /// How a matrix is stored that an adapter may change: outputs, inputs.
+    /// Null: no such matrix.
+    pub fn shapeOf(name: []const u8) ?[2]u64 {
+        const rest = std.mem.cutPrefix(u8, name, "tfmr.layers.") orelse return null;
+        const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+        if ((std.fmt.parseInt(u32, rest[0..dot], 10) catch return null) >= layers) return null;
+        const parts = [_]struct { []const u8, u64, u64 }{
+            .{ "self_attn.q_proj", line, wide },
+            .{ "self_attn.k_proj", line, wide },
+            .{ "self_attn.v_proj", line, wide },
+            .{ "self_attn.o_proj", wide, line },
+            .{ "mlp.gate_proj", hidden, wide },
+            .{ "mlp.up_proj", hidden, wide },
+            .{ "mlp.down_proj", wide, hidden },
+        };
+        for (parts) |p| if (std.mem.eql(u8, rest[dot + 1 ..], p[0])) return .{ p[1], p[2] };
+        return null;
+    }
+    /// With adapters (`l.lora`) it needs more only while the matrices come in,
+    /// and then the memory of the keys and values, which `need` counts and
+    /// which is taken after them, is still free.
     pub fn load(self: *Teller, l: *network.Loader) Error!void {
         const d = l.s.d;
         const was = brain(d);
