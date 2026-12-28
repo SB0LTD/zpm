@@ -7,6 +7,11 @@
 //! [rank][inputs] and ".lora_B" [outputs][rank], in "lora_weights.safetensors",
 //! with "lora_config.json" beside it. The strength is not in the file itself:
 //! without the other one it is the trainer's usual one, 16 over the rank.
+//!
+//! And names as PEFT writes them (Apache-2.0, huggingface.co/docs/peft, "PEFT
+//! checkpoint format"): "base_model.model." before the matrix's name and
+//! ".weight" at the end, in "adapter_model.safetensors" with
+//! "adapter_config.json" beside it. So are the adapters of src/train.
 const std = @import("std");
 const gen = @import("image_gen");
 const safetensors = @import("safetensors");
@@ -37,8 +42,8 @@ pub const Lora = struct {
     };
     var line: [max_side * max_rank]f32 = undefined;
 
-    /// The bytes stay as long as this is used. `beside`: lora_config.json or
-    /// nothing. `known(name)` says whether the model has such a matrix.
+    /// The bytes stay as long as this is used. `beside`: lora_config.json,
+    /// adapter_config.json or nothing. `known(name)` says whether the model has such a matrix.
     pub fn open(self: *Lora, bytes: []const u8, beside: []const u8, strength: f32, comptime known: fn ([]const u8) ?[2]u64) Error!void {
         if (self.n == self.files.len) return error.Damaged;
         const f = &self.files[self.n];
@@ -47,7 +52,13 @@ pub const Lora = struct {
         f.index = safetensors.Index.parse(bytes, &f.storage) catch return error.Damaged;
         var pairs: usize = 0;
         for (f.index.tensors) |*t| {
-            const name = std.mem.cutSuffix(u8, t.name, ".lora_A") orelse continue;
+            const name = std.mem.cutSuffix(u8, t.name, ".lora_A") orelse blk: {
+                const inner = std.mem.cutPrefix(u8, t.name, peft) orelse continue;
+                if (std.mem.endsWith(u8, inner, ".lora_B.weight")) continue;
+                // Whole matrices and the lengths of DoRA are not added here,
+                // and without them it would be another adapter.
+                break :blk std.mem.cutSuffix(u8, inner, ".lora_A.weight") orelse return error.NotForThis;
+            };
             const shape = known(name) orelse return error.NotForThis;
             const parts = (try both(f, name)) orelse return error.Damaged;
             if (parts.down.info.shape[1] != shape[1] or parts.up.info.shape[0] != shape[0]) return error.NotForThis;
@@ -61,7 +72,7 @@ pub const Lora = struct {
         if (text.len == 0) return null;
         var r = json.Reader.init(text);
         if (r.next().kind != .begin_object) return null;
-        const own = r.findKey("lora_config") orelse return null;
+        const own = r.findKey("lora_config") orelse return alphaOfPeft(text);
         if (own.kind != .begin_object) return null;
         const alpha = r.findKey("alpha") orelse return null;
         if (alpha.kind != .number) return null;
@@ -69,11 +80,35 @@ pub const Lora = struct {
         return if (std.math.isFinite(x)) x else null;
     }
 
+    fn alphaOfPeft(text: []const u8) ?f32 {
+        const alpha = numberOf(text, "lora_alpha") orelse return null;
+        var r = json.Reader.init(text);
+        _ = r.next();
+        // Then it is over the root of the rank instead of the rank.
+        const rooted = r.findKey("use_rslora") orelse return alpha;
+        if (!std.mem.eql(u8, r.str(rooted), "true")) return alpha;
+        const rank = numberOf(text, "r") orelse return null;
+        return alpha * @sqrt(rank);
+    }
+    fn numberOf(text: []const u8, name: []const u8) ?f32 {
+        var r = json.Reader.init(text);
+        if (r.next().kind != .begin_object) return null;
+        const t = r.findKey(name) orelse return null;
+        if (t.kind != .number) return null;
+        const x = std.fmt.parseFloat(f32, r.str(t)) catch return null;
+        return if (std.math.isFinite(x)) x else null;
+    }
+
+    const peft = "base_model.model.";
+    fn half(f: *const File, name: []const u8, which: []const u8) ?safetensors.TensorView {
+        var buf: [160]u8 = undefined;
+        return f.index.view(std.fmt.bufPrint(&buf, "{s}.lora_{s}", .{ name, which }) catch return null) orelse
+            f.index.view(std.fmt.bufPrint(&buf, peft ++ "{s}.lora_{s}.weight", .{ name, which }) catch return null);
+    }
     const Pair = struct { down: safetensors.TensorView, up: safetensors.TensorView, rank: usize };
     fn both(f: *const File, name: []const u8) Error!?Pair {
-        var buf: [128]u8 = undefined;
-        const a = f.index.view(std.fmt.bufPrint(&buf, "{s}.lora_A", .{name}) catch return null) orelse return null;
-        const b = f.index.view(std.fmt.bufPrint(&buf, "{s}.lora_B", .{name}) catch return null) orelse return error.Damaged;
+        const a = half(f, name, "A") orelse return null;
+        const b = half(f, name, "B") orelse return error.Damaged;
         if (a.info.n_dims != 2 or b.info.n_dims != 2 or a.info.shape[0] != b.info.shape[1]) return error.Damaged;
         const rank = a.info.shape[0];
         if (rank == 0 or rank > max_rank or a.info.shape[1] > max_side or b.info.shape[0] > max_side) return error.Damaged;
@@ -122,4 +157,7 @@ pub const Lora = struct {
 test "lora: the strength beside the file" {
     try std.testing.expectEqual(@as(?f32, 32), Lora.alphaOf("{\"base_model\":\"x\",\"lora_config\":{\"r\":16,\"alpha\":32}}"));
     try std.testing.expectEqual(@as(?f32, null), Lora.alphaOf("[]"));
+    // As PEFT says it.
+    try std.testing.expectEqual(@as(?f32, 8), Lora.alphaOf("{\"peft_type\":\"LORA\",\"r\":4,\"target_modules\":[\"q_proj\"],\"lora_alpha\":8,\"use_rslora\":false}"));
+    try std.testing.expectEqual(@as(?f32, 16), Lora.alphaOf("{\"lora_alpha\":8,\"use_rslora\":true,\"r\":4}"));
 }

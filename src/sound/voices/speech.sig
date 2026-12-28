@@ -13,6 +13,7 @@ const std = @import("std");
 const gen = @import("image_gen");
 const pth = @import("../pth.sig");
 const network = @import("../network.sig");
+const Lora = @import("../lora.sig").Lora;
 pub const converter = @import("converter.sig");
 pub const teller = @import("teller.sig");
 pub const letters = @import("letters.sig");
@@ -54,6 +55,9 @@ pub const Speech = struct {
     teller: teller.Teller,
     impression: impression.Impression,
     letters: letters.Letters,
+    /// Taught voices, added to the teller while it is loaded: opened between
+    /// `read`, which takes them all away, and `begin`.
+    lora: Lora,
     many: bool,
     numbers: [teller.max_said]u16,
     rows: [teller.max_said * flow.rows_each * pitches]f32,
@@ -62,6 +66,7 @@ pub const Speech = struct {
     /// Before all else. The bytes stay where they are while it is used.
     pub fn read(self: *Speech, f: Files) Error!void {
         self.many = f.chinese.len != 0;
+        self.lora.n = 0;
         gen.weights.file_name = if (self.many) "grapheme_mtl_merged_expanded_v1.json" else "tokenizer.json";
         try self.letters.open(f.letters);
         if (self.many) {
@@ -87,7 +92,7 @@ pub const Speech = struct {
         errdefer self.maker.end();
         gen.weights.file_name = if (self.many) "t3_mtl23ls" else "t3_cfg.safetensors";
         var tell: Loading = .{ .watch = watch, .before = self.maker.bytes.len / 4, .total = (self.maker.bytes.len + self.teller.bytes.len) / 4 };
-        var l: network.Loader = .{ .s = &self.maker.hand.s, .file = &self.teller.file, .context = &tell, .say = &Loading.say };
+        var l: network.Loader = .{ .s = &self.maker.hand.s, .file = &self.teller.file, .lora = if (self.lora.n > 0) &self.lora else null, .context = &tell, .say = &Loading.say };
         try self.teller.load(&l);
         try self.maker.device.breathe();
     }
