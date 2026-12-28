@@ -729,17 +729,17 @@ pub fn Session(comptime DB: type) type {
 
         // ---- OK packets and metadata ---------------------------------------
 
-        fn ok(self: *Self, db: *DB, w: *Writer, affected: u64, insert_id: u64, info: []const u8, extra: u16) Error!void {
+        fn ok(self: *Self, db: *DB, w: *Writer, rows: u64, insert_id: u64, info: []const u8, extra: u16) Error!void {
             const start = try w.packet();
             try w.byte(0);
-            try self.okBody(db, w, affected, insert_id, info, extra);
+            try self.okBody(db, w, rows, insert_id, info, extra);
             try w.finish(start);
         }
 
-        fn okBody(self: *Self, db: *DB, w: *Writer, affected: u64, insert_id: u64, info: []const u8, extra: u16) Error!void {
+        fn okBody(self: *Self, db: *DB, w: *Writer, rows: u64, insert_id: u64, info: []const u8, extra: u16) Error!void {
             const tracked = self.tracked[0..self.tracked_len];
             self.tracked_len = 0;
-            try w.length(affected);
+            try w.length(rows);
             try w.length(insert_id);
             try w.number(self.status(db) | extra | (if (tracked.len != 0) P.status_session_state_changed else 0), 2);
             try w.number(self.warningCount(db), 2);
@@ -1772,7 +1772,7 @@ pub fn Session(comptime DB: type) type {
         const Variable = enum { character_set_client, character_set_connection, character_set_results, collation_connection, max_allowed_packet, pseudo_thread_id, warning_count, error_count, version, autocommit, lower_case_table_names, last_insert_id, identity, sql_mode, system_time_zone, time_zone, transaction_isolation, tx_isolation, transaction_read_only, tx_read_only };
 
         fn variableId(name: []const u8) ?Variable {
-            inline for (@typeInfo(Variable).@"enum".fields) |field| if (std.ascii.eqlIgnoreCase(name, field.name)) return @field(Variable, field.name);
+            inline for (@typeInfo(Variable).@"enum".field_names) |field| if (std.ascii.eqlIgnoreCase(name, field)) return @field(Variable, field);
             return null;
         }
 

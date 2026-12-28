@@ -213,7 +213,7 @@ pub const Moment = struct {
     pub fn setTime(self: *Moment, microseconds: u64) void {
         const seconds = microseconds / 1000000;
         self.hour = @intCast(seconds / 3600);
-        self.minute = @intCast(seconds / 60 % 60);
+        self.minute = @intCast((seconds / 60) % 60);
         self.second = @intCast(seconds % 60);
         self.microsecond = @intCast(microseconds % 1000000);
     }
@@ -254,7 +254,7 @@ fn clockText(moment: *const Moment, decimals: u8, out: []u8) usize {
     if (decimals == 0) return 8;
     out[8] = '.';
     digits(out[9..15], moment.microsecond);
-    return 9 + @min(decimals, 6);
+    return @as(usize, 9) + @min(decimals, 6);
 }
 
 /// `YYYY-MM-DD HH:MM:SS[.ffffff]`.

@@ -70509,18 +70509,18 @@ pub fn Database(comptime config: Config) type {
             if (slot) |owner| if (self.active(owner)) {
                 snap = .{ .csn = self.csn, .slot = owner, .epoch = self.txs[owner].epoch, .cid = self.txs[owner].cid +% 1 };
             };
-            var statement: A.Statement = undefined;
-            copyStatement(&statement, &top.command);
-            const expanded = try expandRelations(self, &self.workspace, source, snap, &statement, CO.bootstrap_role, &self.session);
+            var command: A.Statement = undefined;
+            copyStatement(&command, &top.command);
+            const expanded = try expandRelations(self, &self.workspace, source, snap, &command, CO.bootstrap_role, &self.session);
             var binding = self.bindContext(expanded, .standard, snap);
             binding.stored_source_start = source.len;
             binding.describe_only = true;
-            if (statement == .select) binding.user_type_catalog = &self.catalog_objects;
+            if (command == .select) binding.user_type_catalog = &self.catalog_objects;
             const ddl_mark = self.ddl.len;
             defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
-            try B.bindInto(&binding, &statement, &bound);
-            column_origins.Origins(config).report(&self.tables, self.workspace.plans.items[0..self.workspace.plans.len], self.workspace.pool(), &statement, expanded, &bound, context, each);
+            try B.bindInto(&binding, &command, &bound);
+            column_origins.Origins(config).report(&self.tables, self.workspace.plans.items[0..self.workspace.plans.len], self.workspace.pool(), &command, expanded, &bound, context, each);
         }
 
         // ---- replay and introspection -----------------------------------
