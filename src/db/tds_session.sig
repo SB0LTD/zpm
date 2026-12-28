@@ -262,7 +262,9 @@ pub fn formatOnlyEnd(source: []const u8, start: usize) usize {
         const at = words.position;
         const word = words.next();
         if (word.len == 0) return end;
-        if (wire.equal(word, "set") and wire.equal(words.peek(), "fmtonly")) return at;
+        if (!wire.equal(word, "set")) continue;
+        var after = words;
+        if (after.take("fmtonly") and (after.take("on") or after.take("off"))) return at;
     }
 }
 

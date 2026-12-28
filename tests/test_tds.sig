@@ -1039,7 +1039,7 @@ fn malformedAndFuzz() !void {
     for (0..1024) |iteration| {
         session.* = .{};
         var fuzz: [128]u8 = undefined;
-        const len = 1 + iteration % fuzz.len;
+        const len = 1 + (iteration % fuzz.len);
         for (fuzz[0..len]) |*byte| {
             state = state *% 1664525 +% 1013904223;
             byte.* = @truncate(state >> 24);

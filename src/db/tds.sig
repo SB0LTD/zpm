@@ -702,6 +702,7 @@ pub fn Session(comptime DB: type) type {
         }
 
         fn endWork(self: *Self) void {
+            if (self.work == .rpc) self.format_only = self.call.format_only;
             self.work = .none;
             self.message_len = 0;
             self.request_len = 0;

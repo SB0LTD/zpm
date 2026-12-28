@@ -722,12 +722,12 @@ fn appendTime(target: []u8, position: *usize, ticks: u64, scale: u8) Error!void 
     const seconds = ticks / ticks_per_second;
     try wire.appendPadded(target, position, seconds / 3600, 2);
     try wire.append(target, position, ":");
-    try wire.appendPadded(target, position, seconds / 60 % 60, 2);
+    try wire.appendPadded(target, position, (seconds / 60) % 60, 2);
     try wire.append(target, position, ":");
     try wire.appendPadded(target, position, seconds % 60, 2);
     if (scale == 0) return;
     try wire.append(target, position, ".");
-    try wire.appendPadded(target, position, ticks % ticks_per_second / 10, 6);
+    try wire.appendPadded(target, position, (ticks % ticks_per_second) / 10, 6);
 }
 
 /// Microseconds, half up; a DATETIME2(7) at the end of a day moves on.
