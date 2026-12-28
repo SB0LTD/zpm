@@ -661,7 +661,7 @@ pub fn Session(comptime DB: type) type {
         const Front = if (has_front_end) DB.TsqlRunner else struct {};
         const FrontEvent = if (has_front_end) @typeInfo(@typeInfo(@TypeOf(Front.next)).@"fn".return_type.?).error_union.payload else void;
         const literal_names: types.Names = .engine;
-        const scratch_bytes = 131072;
+        const scratch_bytes = if (has_front_end) @max(131072, @sizeOf(Front.Scratch)) else 131072;
 
         const Origins = origin_data.Origins(@typeInfo(@FieldType(DB.Result, "column_types")).array.len);
 
@@ -1349,7 +1349,7 @@ pub fn Session(comptime DB: type) type {
 
         /// The runner's working memory, which no call leaves anything in.
         fn frontScratch(self: *Self) *Front.Scratch {
-            comptime if (@sizeOf(Front.Scratch) > scratch_bytes or @alignOf(Front.Scratch) > 8) @compileError("the T-SQL runner's scratch does not fit in the session's");
+            comptime if (@alignOf(Front.Scratch) > 8) @compileError("the T-SQL runner's scratch needs more than the session's alignment");
             return @ptrCast(@alignCast(&self.scratch));
         }
 
