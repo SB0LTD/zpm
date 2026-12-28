@@ -1060,9 +1060,9 @@ fn account(self: *Translator, start: usize) Error!Expr {
     return result(start, .string);
 }
 
-const Clock = enum { now, wall, time, utc, utc_time };
+pub const Clock = enum { now, wall, time, utc, utc_time };
 
-fn clock(self: *Translator, start: usize, which: Clock, digits: u8) Error!Expr {
+pub fn clock(self: *Translator, start: usize, which: Clock, digits: u8) Error!Expr {
     const source: []const u8 = if (which == .wall) "clock_timestamp()" else "statement_timestamp()";
     // Without a precision the fraction is cut, not rounded.
     var part_buffer: [24]u8 = undefined;

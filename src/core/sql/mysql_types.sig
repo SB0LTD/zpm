@@ -78,6 +78,10 @@ pub const Column = struct {
     length: u32 = 0,
     /// BIGINT UNSIGNED held as numeric(20,0).
     big_unsigned: bool = false,
+    /// Its collation of schema `ramsql_mysql` ("": none).
+    collation: []const u8 = "",
+    /// Part of an index or key.
+    indexed: bool = false,
     on_update: bool = false,
     /// Fractional digits of a datetime (0 when none).
     precision: u8 = 0,
@@ -96,6 +100,9 @@ pub const Catalog = struct {
     ptr: *anyopaque,
     /// A visible relation's slot.
     find: *const fn (ptr: *anyopaque, schema: []const u8, name: []const u8) ?u32,
+    /// Name and schema of a slot.
+    table_name: *const fn (ptr: *anyopaque, table: u32) []const u8,
+    schema: *const fn (ptr: *anyopaque, table: u32) []const u8,
     /// pg_class.relkind of a slot.
     relkind: *const fn (ptr: *anyopaque, table: u32) u8,
     columns: *const fn (ptr: *anyopaque, table: u32) usize,

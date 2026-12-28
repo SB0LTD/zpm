@@ -26,7 +26,7 @@ pub const Session = session_module.Session;
 
 pub const token_capacity = 32768;
 pub const output_bytes = 256 * 1024;
-pub const step_capacity = 48;
+pub const step_capacity = 1024;
 pub const relation_capacity = 128;
 pub const item_capacity = 1024;
 pub const column_capacity = 2048;
@@ -52,7 +52,7 @@ pub const Expr = struct {
 };
 const no_relation: u16 = 0xffff;
 
-const Relation = struct {
+pub const Relation = struct {
     /// Alias or table name.
     name: [64]u8 = undefined,
     len: u8 = 0,
@@ -72,13 +72,13 @@ const Relation = struct {
     }
 };
 
-const PoolColumn = struct {
+pub const PoolColumn = struct {
     name: [64]u8 = undefined,
     len: u8 = 0,
     ty: Ty = .{},
 };
 
-const Item = struct {
+pub const Item = struct {
     /// Its tokens, without the alias.
     first: u32 = 0,
     last: u32 = 0,
@@ -148,6 +148,8 @@ pub const StepKind = enum(u8) {
     main,
     /// Runs first or last; its result is dropped.
     side,
+    /// One of several whose affected rows add up.
+    row,
     /// Its one cell is FOUND_ROWS().
     count,
 };
@@ -207,6 +209,11 @@ pub const Translator = struct {
     /// assignments read them): their new expressions' text.
     assigned: [64]Assigned,
     assigned_count: usize = 0,
+    /// ON DUPLICATE KEY UPDATE of several rows, one engine statement each
+    /// (set by the caller after 21000: a row met another of its own).
+    split_rows: bool = false,
+    /// Rows of that INSERT (0: no such statement).
+    upsert_rows: usize = 0,
     /// The recursive CTE whose first SELECT gives its columns.
     pending_cte: u16 = no_relation,
     unify_items: bool = false,
@@ -219,6 +226,16 @@ pub const Translator = struct {
     /// Where the aggregate itself ends inside the last call's text (0: at
     /// its end): OVER goes there.
     call_end: usize = 0,
+    /// Column definitions of CREATE and ALTER TABLE (mysql_ddl.sig).
+    definitions: [ddl.definition_capacity]ddl.Definition,
+    definition_count: usize = 0,
+    definition_at: usize = 0,
+    /// Hashes of the objects this statement made already.
+    made: [512]u64,
+    made_count: usize = 0,
+    foreign_count: usize = 0,
+    /// Foreign keys that wait for their table; they outlive a statement.
+    pending: *[ddl.pending_capacity]ddl.Pending,
     /// Parameters used (the highest number).
     parameters: u16 = 0,
     message: [256]u8,
@@ -250,6 +267,8 @@ pub const Translator = struct {
         self.row_alias = "";
         self.target = Relation.derived;
         self.assigned_count = 0;
+        self.split_rows = false;
+        self.upsert_rows = 0;
         self.pending_cte = no_relation;
         self.unify_items = false;
         self.cte_names = 0;
@@ -257,6 +276,10 @@ pub const Translator = struct {
         self.count_only = false;
         self.raw_keys = false;
         self.call_end = 0;
+        self.definition_count = 0;
+        self.definition_at = 0;
+        self.made_count = 0;
+        self.foreign_count = 0;
         self.parameters = 0;
         self.message_len = 0;
         self.fail_at = 0;
@@ -625,6 +648,8 @@ pub const Translator = struct {
         name: Name = .{},
         /// Catalog slot, when it exists.
         slot: ?u32 = null,
+        /// A temporary table of the session.
+        temporary: bool = false,
     };
 
     pub fn takeTable(self: *Self, out: *TableName) Error!void {
@@ -635,11 +660,26 @@ pub const Translator = struct {
             out.database = out.name;
             try self.takeName(&out.name);
         }
+        out.temporary = false;
+        // A temporary table hides the permanent one.
+        if (out.database.len == 0) if (self.catalog.find(self.catalog.ptr, "", out.name.slice())) |slot| {
+            out.slot = slot;
+            out.temporary = true;
+            return;
+        };
         out.slot = self.catalog.find(self.catalog.ptr, self.schemaOf(out.database.slice()), out.name.slice());
     }
 
     pub fn putTable(self: *Self, table: *const TableName) Error!void {
-        try self.putQualified(self.schemaOf(table.database.slice()), table.name.slice());
+        // (the catalog's spelling of a name that exists)
+        const name = if (table.slot) |slot| self.catalog.table_name(self.catalog.ptr, slot) else table.name.slice();
+        try self.putQualified(if (table.temporary) "pg_temp" else self.schemaOf(table.database.slice()), name);
+    }
+
+    /// The name of a table that is being made.
+    pub fn putNew(self: *Self, table: *const TableName) Error!void {
+        if (table.temporary) return self.putName(table.name.slice());
+        try self.putTable(table);
     }
 
     pub fn putQualified(self: *Self, schema: []const u8, name: []const u8) Error!void {
@@ -2029,7 +2069,9 @@ pub const Translator = struct {
                 return .{ .start = start, .ty = column.ty };
             }
         }
-        if (!column.ambiguous) {
+        if (self.stored and self.definition_count != 0) {
+            // A generated column or CHECK names its own table's columns.
+        } else if (!column.ambiguous) {
             try self.putName(relation.text());
             try self.put(".");
         } else if (!relation.merged) return self.fail(error.ColumnNotFound, "Column '{s}' in field list is ambiguous", .{name.slice()});
