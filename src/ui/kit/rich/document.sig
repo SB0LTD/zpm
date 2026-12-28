@@ -2250,6 +2250,21 @@ fn marker(doc: md.Doc, leaf: u32, w: *Writer) CopyError!void {
     }
 }
 
+/// A selection without the code blocks it begins or ends in the middle of:
+/// what is spoken of it. One that lies inside a single block stays.
+pub fn outsideCode(doc: md.Doc, a: u32, b: u32) [2]u32 {
+    var out = [2]u32{ a, b };
+    for (doc.blocks, 0..) |x, i| {
+        if (x.kind != .code) continue;
+        const r = contentRange(doc, @intCast(i));
+        if (a >= r[0] and b <= r[1]) return .{ a, b };
+        if (a > r[0] and a < r[1]) out[0] = x.src_end;
+        if (b > r[0] and b < r[1]) out[1] = x.src_start;
+    }
+    if (out[0] >= out[1]) return .{ a, a };
+    return out;
+}
+
 /// The selection as markdown. Blocks inside it come out as they were
 /// written; a paragraph that is cut gets its emphasis marks closed again.
 pub fn copyMarkdown(doc: md.Doc, a: u32, b: u32, out: []u8) CopyError![]const u8 {

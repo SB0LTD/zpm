@@ -483,3 +483,19 @@ test "hostile messages: linear, and a full buffer is an error" {
     try t.expectError(error.ItemsFull, l.update(one.p.doc(), measure, wide));
     try t.expectEqual(error.ItemsFull, l.failed.?);
 }
+
+test "what is spoken of a selection leaves out the code it is cut in" {
+    const src = "Before it.\n\n```sig\nconst a = 1;\nconst b = 2;\n```\n\nAfter it.\n";
+    try one.whole(src, wide);
+    const d = one.p.doc();
+    const code: u32 = @intCast(std.mem.find(u8, src, "const b").?);
+    const all: u32 = @intCast(src.len);
+    try t.expectEqual([2]u32{ 0, all }, dl.outsideCode(d, 0, all));
+    // From the middle of the code to the end, and from the start to it.
+    const late = dl.outsideCode(d, code, all);
+    try t.expectEqualStrings("After it.", std.mem.trim(u8, src[late[0]..late[1]], "`\n"));
+    const early = dl.outsideCode(d, 0, code);
+    try t.expectEqualStrings("Before it.", std.mem.trim(u8, src[early[0]..early[1]], "\n"));
+    // Nothing but code: that is what is wanted.
+    try t.expectEqual([2]u32{ code, code + 5 }, dl.outsideCode(d, code, code + 5));
+}
