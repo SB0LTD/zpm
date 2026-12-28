@@ -541,6 +541,36 @@
      "usual": 0.8
     },
     {
+     "id": "top_p",
+     "name": "Likeliest part",
+     "help": "Only the likeliest sounds that have this part of the chance together are chosen from. 1: all of them.",
+     "kind": "number",
+     "min": 0.05,
+     "max": 1,
+     "step": 0.05,
+     "usual": 1
+    },
+    {
+     "id": "min_p",
+     "name": "Least likeliness",
+     "help": "Sounds that are less likely than this part of the likeliest one are never chosen.",
+     "kind": "number",
+     "min": 0,
+     "max": 0.5,
+     "step": 0.01,
+     "usual": 0.05
+    },
+    {
+     "id": "repetition",
+     "name": "Penalty for repetition",
+     "help": "What was said before is less likely by this factor. High ends stuttering, too high swallows sounds.",
+     "kind": "number",
+     "min": 1,
+     "max": 3,
+     "step": 0.05,
+     "usual": 1.2
+    },
+    {
      "id": "pitch",
      "name": "Pitch in half tones",
      "help": "Moves the finished sound: 12 is an octave higher. Far moves sound made.",
@@ -666,6 +696,36 @@
      "max": 1.5,
      "step": 0.05,
      "usual": 0.8
+    },
+    {
+     "id": "top_p",
+     "name": "Likeliest part",
+     "help": "Only the likeliest sounds that have this part of the chance together are chosen from. 1: all of them.",
+     "kind": "number",
+     "min": 0.05,
+     "max": 1,
+     "step": 0.05,
+     "usual": 1
+    },
+    {
+     "id": "min_p",
+     "name": "Least likeliness",
+     "help": "Sounds that are less likely than this part of the likeliest one are never chosen.",
+     "kind": "number",
+     "min": 0,
+     "max": 0.5,
+     "step": 0.01,
+     "usual": 0.05
+    },
+    {
+     "id": "repetition",
+     "name": "Penalty for repetition",
+     "help": "What was said before is less likely by this factor. High ends stuttering, too high swallows sounds.",
+     "kind": "number",
+     "min": 1,
+     "max": 3,
+     "step": 0.05,
+     "usual": 1.2
     },
     {
      "id": "pitch",

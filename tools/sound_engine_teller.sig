@@ -26,6 +26,7 @@ const say = engine.say;
 const print = engine.print;
 const rate = speech.rate;
 
+const usual_repetition = 1.2;
 const max_cast = sound.script.max_speakers;
 /// Seconds of a voice's recording that are used.
 const voice_seconds = speech.impression.max_seconds;
@@ -92,6 +93,10 @@ pub fn work(job: *Job, which: usize) !void {
         .intensity = @floatCast(o.intensity orelse 0.5),
         .guidance = @floatCast(o.guidance orelse 0.5),
         .temperature = @floatCast(o.temperature orelse 0.8),
+        .least = @floatCast(o.min_p orelse 0.05),
+        .top = @floatCast(o.top_p orelse 1),
+        // (the usual one of a version is its own: teller.sig)
+        .again = if (o.repetition) |x| if (x == usual_repetition) null else @floatCast(x) else null,
         .seed = r.seed,
     };
     const pitch = engine.higher(o.pitch orelse 0);

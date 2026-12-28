@@ -13,6 +13,10 @@ pub const MAX_TOP_K: usize = 50;
 
 pub const Config = struct {
     top_k: u8 = 50,
+    /// Of the likeliest only as many as have this part of the likeliness
+    /// together. 1: all of them.
+    top_p: f32 = 1,
+    /// 0: always the likeliest one.
     temperature: f32 = 0.9,
     repetition_penalty: f32 = 1.05,
     suppress_reserved: bool = false,
@@ -45,7 +49,7 @@ pub const Sampler = struct {
     ) Error!u16 {
         if (logits.len == 0 or logits.len > std.math.maxInt(u16) or config.top_k == 0 or
             config.top_k > MAX_TOP_K or config.top_k > logits.len or
-            !std.math.isFinite(config.temperature) or config.temperature <= 0 or
+            !std.math.isFinite(config.temperature) or config.temperature < 0 or !(config.top_p > 0 and config.top_p <= 1) or
             !std.math.isFinite(config.repetition_penalty) or config.repetition_penalty < 1)
             return error.InvalidConfiguration;
         self.candidates = @splat(.{});
@@ -61,17 +65,29 @@ pub const Sampler = struct {
                 score * config.repetition_penalty
             else
                 score / config.repetition_penalty;
-            score /= config.temperature;
+            if (config.temperature != 0) score /= config.temperature;
             if (!std.math.isFinite(score)) return error.InvalidLogits;
             insert(&self.candidates, &count, wanted, .{ .token = token, .score = score });
         }
         if (count == 0) return error.NoCandidate;
+        if (config.temperature == 0) return self.candidates[0].token;
 
         const maximum = self.candidates[0].score;
         var total: f64 = 0;
         for (self.candidates[0..count]) |candidate|
             total += @exp(@as(f64, candidate.score - maximum));
         if (!std.math.isFinite(total) or total <= 0) return error.InvalidLogits;
+        if (config.top_p < 1) {
+            const enough = total * config.top_p;
+            total = 0;
+            for (self.candidates[0..count], 1..) |candidate, n| {
+                total += @exp(@as(f64, candidate.score - maximum));
+                if (total >= enough) {
+                    count = n;
+                    break;
+                }
+            }
+        }
         const threshold = self.uniform() * total;
         var cumulative: f64 = 0;
         for (self.candidates[0..count]) |candidate| {
@@ -142,4 +158,15 @@ test "positive repetition logits are penalized" {
         .repetition_penalty = 1.1,
     });
     try std.testing.expectEqual(@as(u16, 2), selected);
+}
+
+test "without variation the likeliest, and only the likeliest part" {
+    var logits: [6]f32 = .{ 0, 2, 2.5, 1, -1, 0 };
+    var sampler = Sampler.init(5);
+    for (0..20) |_| try std.testing.expectEqual(@as(u16, 2), try sampler.sample(&logits, &.{}, .{ .top_k = 6, .temperature = 0 }));
+    // Of e^2.5, e^2, e^1 ... the first two have 84 % together.
+    var seen: [6]usize = @splat(0);
+    for (0..400) |_| seen[try sampler.sample(&logits, &.{}, .{ .top_k = 6, .temperature = 1, .top_p = 0.8 })] += 1;
+    try std.testing.expect(seen[2] > 180 and seen[1] > 80 and seen[1] + seen[2] == 400);
+    try std.testing.expectError(error.InvalidConfiguration, sampler.sample(&logits, &.{}, .{ .top_k = 6, .top_p = 0 }));
 }

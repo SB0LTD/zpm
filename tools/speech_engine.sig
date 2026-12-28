@@ -325,7 +325,10 @@ fn work(job: *Job) !void {
         var none: [0]u8 = .{};
         var room: media.Room = .{ .buf = &none };
         media.shape.parse(Options, &o, r.options.json, &room) catch return job.refuse(.unsupported_option, "One of the model's own settings can not be read.");
-        if (!(o.temperature >= 0.05 and o.temperature <= 1.5)) return job.refuse(.unsupported_option, "The temperature lies between 0.05 and 1.5.");
+        if (!(o.temperature >= 0 and o.temperature <= 1.5)) return job.refuse(.unsupported_option, "The temperature lies between 0 and 1.5.");
+        if (!(o.top_k >= 1 and o.top_k <= 50)) return job.refuse(.unsupported_option, "top_k lies between 1 and 50.");
+        if (!(o.top_p >= 0.05 and o.top_p <= 1)) return job.refuse(.unsupported_option, "top_p lies between 0.05 and 1.");
+        if (!(o.repetition >= 1 and o.repetition <= 2)) return job.refuse(.unsupported_option, "The penalty for repetition lies between 1 and 2.");
         if (!(o.most_tokens >= 0 and o.most_tokens <= 8192)) return job.refuse(.unsupported_option, "The most tokens lie between 0 and 8192.");
     }
     if (r.language.len != 0 and !offers(m, r.language)) return job.refuse(.unsupported_option, "This model does not know this language.");
@@ -371,6 +374,9 @@ fn work(job: *Job) !void {
             try ready(job, which);
             if (r.language.len == 0 and heard == null) try say(.{ .note = .{ .id = r.id, .text = "No language was chosen: the text is read as English." } });
             Static.speaker.talking.temperature = @floatCast(o.temperature);
+            Static.speaker.talking.top_k = @intFromFloat(o.top_k);
+            Static.speaker.talking.top_p = @floatCast(o.top_p);
+            Static.speaker.talking.repetition = @floatCast(o.repetition);
             try speak(job, voice, language, @intFromFloat(o.most_tokens));
         },
         else => return job.refuse(.unsupported_option, "This model can not do this."),
@@ -382,6 +388,9 @@ const Options = struct {
     temperature: f64 = tts.usual_temperature,
     /// Of 80 ms each; 0: as many as the text needs.
     most_tokens: f64 = 0,
+    top_k: f64 = 50,
+    top_p: f64 = 1,
+    repetition: f64 = 1.05,
 };
 
 const cannot_translate = "This model writes down what is said in its own language. It does not translate.";

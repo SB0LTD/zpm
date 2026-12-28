@@ -467,6 +467,9 @@ pub const Options = struct {
     piece: []const u8 = "",
     // Speech with intensity.
     intensity: ?f64 = null,
+    top_p: ?f64 = null,
+    min_p: ?f64 = null,
+    repetition: ?f64 = null,
     // Scenes and sounds: what else is heard.
     scene: []const u8 = "",
     speaker: []const u8 = "",
