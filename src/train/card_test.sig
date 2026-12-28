@@ -981,6 +981,27 @@ pub const Bench = struct {
             std.debug.print("  {s}: the gradients are {d:.5} long together, the card's sum says {d:.5}: WRONG\n", .{ name, @sqrt(seen), whole_length });
             b.failed = true;
         }
+        // One matrix alone, before and after its numbers have a limit.
+        for (params, 0..) |*p, i| {
+            const g = try b.memory.take(f32, p.g.len);
+            try engine.gradient(i, g);
+            var top: f32 = 0;
+            var before_it: f64 = 0;
+            for (g) |x| {
+                top = @max(top, @abs(x));
+                before_it += @as(f64, x) * x;
+            }
+            const same = @abs(try engine.squareOf(i) - before_it) <= 1e-6 * before_it;
+            try engine.clampGradient(i, top / 2);
+            var after_it: f64 = 0;
+            for (g) |x| {
+                const y = @max(-top / 2, @min(top / 2, x));
+                after_it += @as(f64, y) * y;
+            }
+            if (same and @abs(try engine.squareOf(i) - after_it) <= 1e-6 * after_it) continue;
+            std.debug.print("  {s}: the gradient of {s} {d} has another length after its numbers were limited: WRONG\n", .{ name, p.name, i });
+            b.failed = true;
+        }
         const good = @sqrt(off) / length < 0.008 + 2 * @sqrt(moved) / length;
         if (b.print or !good or @sqrt(moved) > 0.05 * length) std.debug.print("  {s}: {d} gradients, {d:.5} long here and {d:.5} on the card, off by {e:.1} of that; rounding the weights alone makes {e:.1}{s}\n", .{ name, params.len, length, whole_length, @sqrt(off) / length, @sqrt(moved) / length, if (good) "" else ": WRONG" });
         if (!good) b.failed = true;

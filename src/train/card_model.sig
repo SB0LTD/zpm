@@ -1357,6 +1357,14 @@ pub const Engine = struct {
         try e.gather();
         return Common.square(e);
     }
+    pub fn squareOf(e: *Engine, param: usize) Error!f64 {
+        try e.gather();
+        return Common.squareOf(e, param);
+    }
+    pub fn clampGradient(e: *Engine, param: usize, most: f32) Error!void {
+        try e.gather();
+        return Common.clampGradient(e, param, most);
+    }
     pub fn gradient(e: *Engine, param: usize, out: []f32) Error!void {
         try e.gather();
         return Common.gradient(e, param, out);

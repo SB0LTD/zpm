@@ -115,6 +115,8 @@ pub const Rows = struct {
     messages: [most_messages]jinja.Message = undefined,
     /// The question and the right answer of the last row.
     said: [2][]const u8 = undefined,
+    /// A message of the last row has a weight: only answers are learned.
+    weighed: bool = false,
     /// Of `labelled`: the last row is a good one.
     marked: bool = false,
     room: *jinja.Room = undefined,
@@ -411,9 +413,15 @@ pub const Rows = struct {
         while (it.next()) |m| : (i += 1) {
             if (count.* + 2 > r.messages.len) return error.BadRow;
             const role = m.get("role");
-            r.messages[count.*] = .{ .role = role.word(), .content = try r.string(w, m.get("content")), .mark = if (role.is("assistant") and i >= asked) from_model else from_user };
+            r.messages[count.*] = .{ .role = role.word(), .content = try r.string(w, m.get("content")), .mark = if (role.is("assistant") and i >= asked and !r.silent(m)) from_model else from_user };
             count.* += 1;
         }
+    }
+    /// An answer with the weight 0 is read, but not learned.
+    fn silent(r: *Rows, m: Json) bool {
+        const weight = m.get("weight").float() orelse return false;
+        r.weighed = true;
+        return weight == 0;
     }
     fn string(r: *Rows, w: *const words.Words, v: Json) Bad![]const u8 {
         var s = v.text(r.strings[r.used..]) catch return error.BadRow;
@@ -467,6 +475,7 @@ pub const Rows = struct {
     /// part names none itself, or all before the words of the first user.
     fn conversation(r: *Rows, w: *const words.Words, v: Json, how: *const How) Bad!usize {
         r.now_n = 0;
+        r.weighed = false;
         r.together_n = 0;
         var given = v.get("images").items();
         var left: usize = 0;
@@ -513,7 +522,7 @@ pub const Rows = struct {
                 }
                 text = r.together[from..r.together_n];
             } else text = try r.string(w, own);
-            r.messages[count] = .{ .role = role.word(), .content = text, .mark = if (role.is("assistant")) from_model else from_user };
+            r.messages[count] = .{ .role = role.word(), .content = text, .mark = if (role.is("assistant") and !r.silent(m)) from_model else from_user };
             count += 1;
         }
         return if (count == 0 or before) error.BadRow else count;
@@ -604,7 +613,8 @@ pub const Rows = struct {
         }
         const out = try r.room.render(template, &.{ .messages = r.messages[0..count], .bos = w.bos_text, .eos = w.eos_text });
         n = try r.put(w, out.text, out.marks, 0);
-        if (!how.answers_only) for (r.tokens[0..n]) |*t| {
+        // A row that weighs its answers says itself what is learned.
+        if (!how.answers_only and !(how.form == .chat and r.weighed)) for (r.tokens[0..n]) |*t| {
             t.* |= learned;
         };
         return if (how.sights) |*by| r.spread(n, by.pad) else n;
@@ -827,6 +837,17 @@ test "rows: only answers are learned, long ones are cut, bad ones skipped" {
     @memcpy(last[0..x.tokens.len], x.tokens);
     try t.expectEqualSlices(u32, last[0..x.tokens.len], other.next(&room).?.tokens);
     try t.expect(s.next(&room) == null and other.next(&room) == null);
+
+    // An answer with the weight 0 is read and not learned, even when all else
+    // would be; a row of such answers teaches nothing.
+    const weighed = "{\"messages\":[{\"role\":\"user\",\"content\":\"ab\"},{\"role\":\"assistant\",\"content\":\"b\",\"weight\":0},{\"role\":\"assistant\",\"content\":\"ca\",\"weight\":1}]}\n" ++
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"b\"},{\"role\":\"assistant\",\"content\":\"b\",\"weight\":0}]}\n";
+    for ([_]bool{ true, false }) |only| {
+        S.rows = .{};
+        try S.rows.read(&S.memory, &S.w, &S.template, weighed, .{ .form = .chat, .context = 40, .answers_only = only });
+        try t.expect(S.rows.list.len == 1 and S.rows.skipped == 1);
+        try t.expectEqualSlices(u32, &.{ 6, 3, 5, 0, 1, 5, 7, 5, 6, 0, 5, 1, 5, 7, 5, 6, 0, 5, 2 | l, 0 | l, 5 | l, 7 | l, 5 }, S.rows.list[0]);
+    }
 
     // Only the prompt, for the model to answer.
     S.rows = .{};

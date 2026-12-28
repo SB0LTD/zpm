@@ -13,6 +13,9 @@ const random = @import("random.sig");
 const rewards = @import("rewards.sig");
 const Memory = @import("memory.sig").Memory;
 
+/// What a word does that went further from the start than `kl_cap`: its pull
+/// back grows no more, or it is not pulled at all.
+pub const CapStyle = enum { bend, cut };
 pub const Loss = enum { default, dapo, grpo, bnpo, dr_grpo };
 pub const Way = struct {
     /// Answers to each prompt, and their tokens at most.
@@ -21,6 +24,11 @@ pub const Way = struct {
     temperature: f64 = 1,
     /// Of DeepSeekMath, when nothing is chosen.
     kl: f64 = 0.04,
+    /// The strongest pull of one word, before `kl`; 0: any.
+    kl_cap: f64 = 0,
+    kl_cap_style: CapStyle = .bend,
+    /// Tokens of a prompt at most; 0: what the answer leaves of the context.
+    prompt: usize = 0,
     loss: Loss = .default,
     from: rewards.From = .automatic,
     rules: []rewards.Rule = &.{},
@@ -92,10 +100,19 @@ pub const Judge = struct {
                 // The distance to the model at the start, guessed from this
                 // word: r - log r - 1, r the start's chance over today's.
                 const log = @min(20, losses[at] - j.before[at]);
-                const far = std.math.expm1(log);
+                var far = std.math.expm1(log);
+                var away = far - log;
+                const cap = j.way.kl_cap;
+                if (cap > 0 and far > cap) {
+                    // From here on a straight line, or no slope at all.
+                    const edge = std.math.log1p(cap);
+                    away = cap - edge;
+                    if (j.way.kl_cap_style == .bend) away += cap * (log - edge);
+                    far = if (j.way.kl_cap_style == .bend) cap else 0;
+                }
                 pulls[at] = counts * (better + j.way.kl * far);
-                j.loss += counts * (j.way.kl * (far - log) - better);
-                j.kl += far - log;
+                j.loss += counts * (j.way.kl * away - better);
+                j.kl += away;
                 j.words += 1;
                 at += 1;
             };
@@ -146,5 +163,27 @@ test "learning from rewards: advantages, what a word counts, the slope of the di
             x.* = was;
             try t.expectApproxEqAbs((both[0] - both[1]) / 2e-5 + better * counts[row], pull, 1e-8);
         }
-    }
+        // With a limit the slope is still that of the loss, and no word pulls
+        // more than it may.
+        for ([_]CapStyle{ .bend, .cut }) |style| {
+            j.way.kl_cap = 0.5;
+            j.way.kl_cap_style = style;
+            Judge.weigh(&j, &line, &losses, &pulls);
+            for (&losses, pulls, j.before[0..8], [_]f64{ 0, 0, best, best, best, 0, -best, -best }, [_]usize{ 2, 2, 0, 0, 0, 3, 1, 1 }) |*x, pull, start, better, row| {
+                const was = x.*;
+                const own = pull / counts[row] - better;
+                try t.expect(own <= 0.3 * 0.5 + 1e-12);
+                if (was - start > @log(1.5) + 1e-4) try t.expectApproxEqAbs(@as(f64, if (style == .bend) 0.15 else 0), own, 1e-12);
+                if (@abs(was - start - @log(1.5)) < 1e-4) continue;
+                var both: [2]f64 = undefined;
+                for (&both, [_]f64{ 1e-5, -1e-5 }) |*o, h| {
+                    x.* = was + h;
+                    j.loss = 0;
+                    Judge.weigh(&j, &line, &losses, &room);
+                    o.* = j.loss;
+                }
+                x.* = was;
+                try t.expectApproxEqAbs((both[0] - both[1]) / 2e-5 + better * counts[row], pull, 1e-8);
+            }
+        }
 }

@@ -160,14 +160,32 @@ pub fn Parts(comptime E: type) type {
         }
         /// The sum of the squares of all gradients.
         pub fn square(e: *E) Error!f64 {
-            const count = e.gradient_bytes / 4;
+            return squareAt(e, e.gradients, e.gradient_bytes / 4);
+        }
+        /// The same for one parameter.
+        pub fn squareOf(e: *E, param: usize) Error!f64 {
+            return squareAt(e, e.params[param].g, e.m.params[param].w.len);
+        }
+        fn squareAt(e: *E, from: u64, count: usize) Error!f64 {
             const parts = (count + square_part - 1) / square_part;
-            try e.d.run(.squares, parts, args(.{ e.gradients, e.sums }, .{count}, .{}));
+            try e.d.run(.squares, parts, args(.{ from, e.sums }, .{count}, .{}));
             const sums = @as([*]f64, @ptrCast(@alignCast(e.numbers.ptr)))[0..parts];
             try e.d.get(std.mem.sliceAsBytes(sums), e.sums);
             var total: f64 = 0;
             for (sums) |x| total += x;
             return total;
+        }
+        /// No number of a parameter's gradient stays further from 0 than this.
+        /// The host does it: only runs that ask for it pay the way there.
+        pub fn clampGradient(e: *E, param: usize, most: f32) Error!void {
+            const size = e.m.params[param].w.len * 4;
+            var at: usize = 0;
+            while (at < size) : (at += e.stage.len) {
+                const bytes = e.stage[0..@min(e.stage.len, size - at)];
+                try e.d.get(bytes, e.params[param].g + at);
+                for (@as([*]f32, @ptrCast(@alignCast(bytes.ptr)))[0 .. bytes.len / 4]) |*x| x.* = @max(-most, @min(most, x.*));
+                try e.d.put(e.params[param].g + at, bytes);
+            }
         }
         /// Memories from RAM come sooner when the next one is the next parameter.
         pub fn update(e: *E, param: usize, how: *const optimizer.How) Error!void {
