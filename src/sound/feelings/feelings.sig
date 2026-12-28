@@ -147,27 +147,67 @@ pub fn told(mix: *const Mix, out: []u8) []const u8 {
     return out[0..n];
 }
 
-/// Tells which of `kinds` a row of `size` numbers belongs to, by the means of
-/// examples: how near its angle is, seen from the middle of all. How sure it
-/// may be, it finds from its own examples, each held against the others.
+/// Tells which of `kinds` a row of `size` numbers belongs to, by a rule it
+/// learns from examples, seen from the middle of all. How sure it may be, it
+/// finds from its own examples, each held against the others.
 pub fn Judge(comptime size: usize, comptime kinds: usize, comptime each: usize) type {
     return struct {
         const Self = @This();
+        const n = kinds * each;
         examples: [kinds][each][size]f32,
-        sum: [kinds][size]f32,
+        middle: [size]f32,
+        /// How much a number of a text speaks for each feeling.
+        way: [kinds][size]f32,
         /// Of 1: how much nearer counts how much more.
         warmth: f32,
         /// How many of its examples it finds by the others.
         right: usize,
+        near: [n][n]f64,
 
-        /// After `examples` were filled.
+        /// After `examples` were filled: ridge regression of "is it this
+        /// feeling" on the examples, solved over their products with each
+        /// other. Which examples the others would find follows from the same
+        /// solution (left one out: a residual is weight over own inverse).
+        /// The strength 1 found the most of them; means of the examples find
+        /// 84 of 100, this 88, and of 52 other sentences 44 and 49.
         pub fn learn(self: *Self) void {
-            for (&self.sum, &self.examples) |*s, *many| {
-                @memset(s, 0);
-                for (many) |*x| numbers.addTimes(s, 1, x);
+            @memset(&self.middle, 0);
+            for (&self.examples) |*many| for (many) |*x| numbers.addTimes(&self.middle, 1.0 / @as(f32, n), x);
+            for (&self.examples) |*many| for (many) |*x| self.centre(x);
+            for (0..n) |i| for (0..i + 1) |k| {
+                self.near[i][k] = numbers.dot(self.example(i), self.example(k));
+                if (i == k) self.near[i][k] += 1;
+            };
+            // Its root, then the inverse of that, below the diagonal.
+            for (0..n) |i| for (0..i + 1) |k| {
+                var s = self.near[i][k];
+                for (0..k) |h| s -= self.near[i][h] * self.near[k][h];
+                self.near[i][k] = if (i == k) @sqrt(s) else s / self.near[k][k];
+            };
+            for (0..n) |k| {
+                self.near[k][k] = 1 / self.near[k][k];
+                for (k + 1..n) |i| {
+                    var s: f64 = 0;
+                    for (k..i) |h| s -= self.near[i][h] * self.near[h][k];
+                    self.near[i][k] = s / self.near[i][i];
+                }
             }
-            var fits: [kinds * each][kinds]f32 = undefined;
-            for (0..kinds) |k| for (0..each) |i| self.compare(&self.examples[k][i], k, &fits[k * each + i]);
+            @memset(&self.way, @splat(0));
+            var fits: [n][kinds]f32 = undefined;
+            for (0..n) |i| {
+                var weight: [kinds]f64 = @splat(0);
+                var own: f64 = 0;
+                for (0..n) |k| {
+                    var g: f64 = 0;
+                    for (@max(i, k)..n) |h| g += self.near[h][i] * self.near[h][k];
+                    if (k == i) own = g;
+                    for (&weight, 0..) |*w, c| w.* += g * goal(k, c);
+                }
+                for (&weight, &self.way, &fits[i], 0..) |w, *row, *f, c| {
+                    numbers.addTimes(row, @floatCast(w), self.example(i));
+                    f.* = @floatCast(goal(i, c) - w / own);
+                }
+            }
             self.right = 0;
             for (&fits, 0..) |*f, i| {
                 const own = f[i / each];
@@ -190,25 +230,21 @@ pub fn Judge(comptime size: usize, comptime kinds: usize, comptime each: usize) 
                 }
             }
         }
-        /// `held`: x is one of the examples of that kind, and does not count.
-        fn compare(self: *const Self, x: *const [size]f32, held: ?usize, out: *[kinds]f32) void {
-            var middle: [size]f32 = @splat(0);
-            for (&self.sum) |*s| numbers.addTimes(&middle, 1.0 / @as(f32, kinds * each), s);
-            var from = x.*;
-            numbers.addTimes(&from, -1, &middle);
-            const long = @sqrt(@max(1e-12, numbers.dot(&from, &from)));
-            for (out, &self.sum, 0..) |*y, *s, k| {
-                var mean = s.*;
-                const n: f32 = if (held == k) blk: {
-                    numbers.addTimes(&mean, -1, x);
-                    break :blk each - 1;
-                } else each;
-                for (&mean, middle) |*m, c| m.* = m.* / n - c;
-                y.* = numbers.dot(&from, &mean) / (long * @sqrt(@max(1e-12, numbers.dot(&mean, &mean))));
-            }
+        fn goal(i: usize, kind: usize) f64 {
+            return @as(f64, if (i / each == kind) 1 else 0) - 1.0 / @as(f64, kinds);
+        }
+        fn example(self: *const Self, i: usize) *const [size]f32 {
+            return &self.examples[i / each][i % each];
+        }
+        fn centre(self: *const Self, x: *[size]f32) void {
+            numbers.addTimes(x, -1, &self.middle);
+            const long = @sqrt(@max(1e-12, numbers.dot(x, x)));
+            for (x) |*v| v.* /= long;
         }
         pub fn judge(self: *const Self, x: *const [size]f32, out: *[kinds]f32) void {
-            self.compare(x, null, out);
+            var from = x.*;
+            self.centre(&from);
+            for (out, &self.way) |*y, *w| y.* = numbers.dot(&from, w);
             for (out) |*y| y.* /= self.warmth;
             numbers.softmax(out);
         }

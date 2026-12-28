@@ -990,8 +990,8 @@ const T = struct {
             }
             time += k;
         }
-        // The rate that was asked for, to a frame.
-        const long = @as(f64, @floatFromInt(f.at.len * e.samples())) / @as(f64, @floatFromInt(rate));
+        // The rate that was asked for, to a frame (the first tells of the others and has no sound).
+        const long = @as(f64, @floatFromInt((f.at.len + 1) * e.samples())) / @as(f64, @floatFromInt(rate));
         try testing.expect(@abs(@as(f64, @floatFromInt(at)) * 8 / long / 1000 - @as(f64, @floatFromInt(e.kbps))) < 0.05 * @as(f64, @floatFromInt(e.kbps)));
         return 10 * @log10(sum / err);
     }

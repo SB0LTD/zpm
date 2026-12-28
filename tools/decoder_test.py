@@ -1065,8 +1065,11 @@ def cards(check, engine, model, *more):
 def each_layer(check, engine, model, *more):
     """Every layer split over the card, counted as two and three. The pieces'
     sums are made in another order than one card makes them, so that the last
-    bits differ: single tokens, which stay f32 all the way, must be very near;
-    prompts go through bf16, where a last bit may turn into one of 256."""
+    bits differ, and what is remembered is rounded: to f16, or to q8, where a
+    last bit may turn into one of 256; prompts go through bf16 besides. How
+    much rounding alone does, the same model on the processor tells: single
+    tokens with a memory of f16 were 2.5e-1 and 8.4e-1 of the spread from the
+    card there, and 5e-3 and 2.5e-2 when split."""
     before = os.environ.get("CARD_RUN", "").split()
     g = Gguf(model)
     layers, vocabulary = g.get("block_count"), len(g.keys["tokenizer.ggml.tokens"])
@@ -1084,8 +1087,10 @@ def each_layer(check, engine, model, *more):
             pieces = [[int(x) for x in re.findall(r"\d+", line)] for line in p.stderr.splitlines() if line.startswith("piece:")]
             return np.fromfile(path, "<f4").reshape(-1, vocabulary), pieces, p.stderr
 
-    for base, most in ([], 0.15), (["--step", "1"], 2e-3), (["--layers", str(layers - 2)], 0.15), (["--cache-type", "q8", "--slots", "2", "--step", "1"], 0.05):
+    for base, most in ([], 0.15), (["--step", "1"], 3e-2), (["--layers", str(layers - 2)], 0.15), (["--cache-type", "q8", "--slots", "2", "--step", "1"], 0.05):
         want, pieces, _ = scored(*base)
+        if "q8" in base:
+            most = max(most, 0.7 * np.abs(scored(*base, "--layers", "0")[0] - want).max() / want.std())
         expect("one card is one", not pieces, pieces)
         for way in ["--cards", "0,0"], ["--cards", "0,0", "--card-shares", "70,30"], ["--cards", "0,0,0"]:
             name = " ".join(base + way)
@@ -1097,7 +1102,7 @@ def each_layer(check, engine, model, *more):
             expect(name + ": the pieces", len(pieces) == len(way[1].split(",")) and all(a[k] + a[k + 1] == b[k + 1] for a, b in zip(pieces, pieces[1:]) for k in (0, 2, 4)) and sum(p[4] for p in pieces) == vocabulary, pieces)
             off = np.abs(got - want).max() / want.std()
             same = (got.argmax(-1) == want.argmax(-1)).mean()
-            expect(name + ": the scores", len(got) == len(want) == len(ids) and want.std() > 0 and off < most and same >= (0.999 if most < 0.01 else 0.97), "at most %.1e of the spread apart, the likeliest the same in %.1f %%" % (off, 100 * same))
+            expect(name + ": the scores", len(got) == len(want) == len(ids) and want.std() > 0 and off < most and same >= (0.999 if "1" in base else 0.97), "at most %.1e of the spread apart, the likeliest the same in %.1f %%" % (off, 100 * same))
             other, _, told = scored(*base, *way, "--each-layer", "--meet-in-memory")
             expect(name + ": the same by way of memory", "in system memory" in told and (other == got).all(), "%d differ" % (other != got).sum())
 
