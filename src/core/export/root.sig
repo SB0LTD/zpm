@@ -10,6 +10,7 @@ pub const disk = @import("disk.sig");
 pub const experts = @import("experts.sig");
 pub const imatrix = @import("imatrix.sig");
 pub const small_formats = @import("small_formats.sig");
+pub const q4nx = @import("q4nx.sig");
 pub const json = @import("json_view.sig");
 pub const Storage = @import("storage.sig").Storage;
 pub const partial_file = @import("partial_file.sig");
@@ -42,5 +43,6 @@ test {
     _ = @import("model_map.sig");
     _ = partial_file;
     _ = small_formats;
+    _ = q4nx;
     _ = @import("storage.sig");
 }

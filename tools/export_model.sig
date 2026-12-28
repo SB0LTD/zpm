@@ -26,7 +26,8 @@ const usage =
     \\  --source PATH      folder with config.json and safetensors, or a .gguf file
     \\  --out FOLDER       where the files go
     \\  --name NAME        start of the file names
-    \\  --method M         gguf (default), merged, adapter-gguf, adapter
+    \\  --method M         gguf (default), merged, adapter-gguf, adapter,
+    \\                     npu (model.q4nx from a GGUF, for AMD's neural processor)
     \\  --type LIST        GGUF types, such as Q4_K_M,Q8_0 (adapter-gguf: Q8_0, F16, BF16, F32)
     \\  --weights T        merged: f16, bf16, f32, or keep (default); or 8 and 4
     \\                     bits as compressed-tensors: FP8, FP8-static, INT8,
@@ -242,10 +243,10 @@ fn run(init: std.process.Init) !u8 {
         } else if (std.mem.eql(u8, arg, "--experts")) {
             o.expert_report = value;
         } else if (std.mem.eql(u8, arg, "--method")) {
-            const names = [_]struct { []const u8, job.Method }{ .{ "gguf", .gguf }, .{ "merged", .merged }, .{ "adapter-gguf", .adapter_gguf }, .{ "adapter", .adapter } };
+            const names = [_]struct { []const u8, job.Method }{ .{ "gguf", .gguf }, .{ "merged", .merged }, .{ "adapter-gguf", .adapter_gguf }, .{ "adapter", .adapter }, .{ "npu", .npu } };
             o.method = for (names) |m| {
                 if (std.mem.eql(u8, value, m[0])) break m[1];
-            } else return wrong("Methods are gguf, merged, adapter-gguf and adapter.", value);
+            } else return wrong("Methods are gguf, merged, adapter-gguf, adapter and npu.", value);
         } else if (std.mem.eql(u8, arg, "--type")) {
             var it = std.mem.splitScalar(u8, value, ',');
             while (it.next()) |t| {

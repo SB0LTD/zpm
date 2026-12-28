@@ -982,3 +982,86 @@ test "export: refusals name their reason" {
     o.source = out;
     try testing.expectError(error.NoModelFiles, runJob(o, &seen));
 }
+
+test "export: a GGUF for AMD's neural processor, read back row by row" {
+    const npu = x.q4nx;
+    var p = Place{ .tmp = testing.tmpDir(.{}) };
+    defer p.tmp.cleanup();
+    const source = p.path("small.gguf", .{});
+    const out = p.path("npu", .{});
+    const S = struct {
+        var tiles: [2 * npu.tile_bytes]u8 = undefined;
+        var other: [1 << 20]u8 = undefined;
+    };
+    for ([_][]const u8{ "llama", "qwen2", "lfm2" }) |arch| {
+        const family = npu.Family.of(arch).?;
+        const lfm = family == .lfm2;
+        const tensors = [_]Plain{
+            .{ "token_embd.weight", &.{ 288, 64 }, .q8_0 },
+            .{ if (lfm) "token_embd_norm.weight" else "output_norm.weight", &.{288}, .f32 },
+            .{ "blk.0.attn_norm.weight", &.{288}, .f32 },
+            .{ "blk.0.attn_q.weight", &.{ 288, 64 }, .q4_1 },
+            .{ "blk.0.attn_v.weight", &.{ 288, 32 }, .q4_0 },
+            .{ "blk.0.ffn_up.weight", &.{ 288, 96 }, .bf16 },
+        };
+        {
+            var head: [4096]u8 = undefined;
+            var b = x.gguf.Builder.init(&head);
+            b.string("general.architecture", arch);
+            b.number("llama.embedding_length", u32, 64);
+            b.number("llama.attention.head_count", u32, 2);
+            try savePlain(source, &b, &tensors);
+        }
+        var seen = Seen{};
+        const o = x.job.Options{ .source = source, .output = out, .name = "x", .method = .npu, .replace = true };
+        try runJob(o, &seen);
+        try testing.expect(seen.outputs == 1 and seen.done == seen.total);
+        const planned = seen.total;
+        var again = o;
+        again.plan_only = true;
+        try runJob(again, &seen);
+        try testing.expectEqual(planned, seen.total);
+
+        var space = x.Storage.init(&S.other);
+        var old = x.catalog.Catalog{};
+        defer old.close();
+        try old.openGguf(source, 1 << 16, &space);
+        var new = x.catalog.Catalog{};
+        defer new.close();
+        try new.openList(&.{p.path("npu/model.q4nx", .{})}, &space);
+        try testing.expectEqual(tensors.len + 1, new.tensors.len);
+        const table = new.tensors[new.find(family.table()).?];
+        try testing.expect(std.mem.eql(u8, table.kind, "BF16") and std.mem.eql(u64, table.dims(), &.{ 64, 288 }));
+        for (0..tensors.len + 1) |i| {
+            const tied = i == tensors.len;
+            const from = &old.tensors[if (tied) 0 else i];
+            var room: [96]u8 = undefined;
+            const index = new.find(if (tied) "lm_head.weight" else family.name(from.name, &room).?).?;
+            const to = &new.tensors[index];
+            if (!std.mem.eql(u8, to.kind, "I8")) continue;
+            const signed = family.signed(tied);
+            const shape = family.padded(from.name, .{ from.rows(), from.cols() });
+            try testing.expect(to.shape[1] == 5120 and to.bytes == npu.matrixBytes(shape));
+            const long: usize = @intCast(try from.type.?.rowBytes(288));
+            for (0..@intCast(shape[0])) |r| {
+                try new.read(index, r / 32 * S.tiles.len, &S.tiles);
+                var back: [288]f32 = undefined;
+                const widest = npu.unpackRow(&S.tiles, r % 32, signed, &back);
+                if (r >= from.rows()) {
+                    try testing.expect(std.mem.allEqual(f32, &back, 0));
+                    continue;
+                }
+                var bytes: [288 * 4]u8 = undefined;
+                try old.read(if (tied) 0 else @intCast(i), (if (family.swaps(from.name)) npu.swapped(r, 32) else r) * long, bytes[0..long]);
+                var here: [288]f32 = undefined;
+                try x.quantize.decodeRow(from.type.?, bytes[0..long], &here);
+                try testing.expect(npu.close(&here, &back, widest));
+            }
+        }
+    }
+    // Models that are laid out in another way are refused, and so are folders.
+    var seen = Seen{};
+    try makeExpertsOf(source, "gemma3", &.{.{ "token_embd.weight", &.{ 32, 32 }, .f32 }});
+    try testing.expectError(error.NotForNpu, runJob(.{ .source = source, .output = out, .name = "x", .method = .npu, .replace = true }, &seen));
+    try testing.expectError(error.NpuFromGguf, runJob(.{ .source = out, .output = out, .name = "x", .method = .npu }, &seen));
+}

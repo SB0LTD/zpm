@@ -16,6 +16,7 @@ const mix = @import("mix.sig");
 const partial = @import("partial_file.sig");
 const quantize = @import("quantize.sig");
 const small_formats = @import("small_formats.sig");
+const q4nx = @import("q4nx.sig");
 const storage = @import("storage.sig");
 const db = @import("db_file");
 const pull = @import("json_pull");
@@ -37,6 +38,8 @@ pub const Method = enum {
     adapter_gguf,
     /// Only the adapter: its files copied.
     adapter,
+    /// A GGUF as model.q4nx, for AMD's neural processor.
+    npu,
 };
 
 pub const Options = struct {
@@ -127,6 +130,8 @@ pub const Error = error{
     ImportanceOld,
     MeasureNeeded,
     NothingToPack,
+    NpuFromGguf,
+    NotForNpu,
 } || experts.Error || disk.PathError || catalog.Error || convert.Error || gguf.WriteError || imatrix.Error || keys.Error || lora.Error || map.Error;
 
 pub const Job = struct {
@@ -192,6 +197,7 @@ pub const Job = struct {
             .merged => try j.runMerged(),
             .adapter_gguf => try j.runAdapterGguf(),
             .adapter => try j.runAdapterCopy(),
+            .npu => try j.runNpu(),
         }
         j.event.phase = .complete;
         j.event.stage = "Done";
@@ -1277,7 +1283,7 @@ pub const Job = struct {
         for (files, paths, headers, sections, ends[0..count], 1..) |*f, *path, *header, *sizes, end, no| {
             f.* = .{};
             path.* = if (count == 1) try j.space.print("{s}/model.safetensors", .{o.output}) else try j.space.print("{s}/model-{d:0>5}-of-{d:0>5}.safetensors", .{ o.output, no, count });
-            header.* = try j.tensorHeader(outs[first..end], faces[first..end], bytes[first..end]);
+            header.* = try j.tensorHeader(outs[first..end], faces[first..end], bytes[first..end], true);
             sizes.* = try j.space.take(u64, end - first + 1);
             sizes.*[0] = header.len;
             @memcpy(sizes.*[1..], bytes[first..end]);
@@ -1405,6 +1411,152 @@ pub const Job = struct {
         try j.copyVectorFiles();
     }
 
+    // ---- AMD's neural processor ----
+
+    /// The GGUF as model.q4nx (q4nx.sig). Weights in Q4_0 and Q4_1 are carried
+    /// over, all others are rounded to 4 bits once.
+    fn runNpu(j: *Job) Error!void {
+        const o = &j.options;
+        if (!isGguf(o.source)) return error.NpuFromGguf;
+        if (o.adapter != null) return error.AdapterIntoGguf;
+        try j.base.openGguf(o.source, 256 << 20, j.space);
+        const h = &j.base.gguf.?;
+        const kind = if (h.find("general.architecture")) |k| k.str() orelse "" else "";
+        j.trouble = try j.space.copy(kind);
+        const family = q4nx.Family.of(kind) orelse return error.NotForNpu;
+        const Piece = struct { source: u32, tiles: bool = false, signed: bool = false, head: u64 = 0, shape: [2]u64 = .{ 1, 1 } };
+        const all = j.base.tensors;
+        const pieces = try j.space.take(Piece, all.len + 1);
+        const outs = try j.space.take(Out, all.len + 1);
+        const faces = try j.space.take(Face, all.len + 1);
+        const sizes = try j.space.take(u64, all.len + 2);
+        var n: usize = 0;
+        var widest: u64 = 0;
+        var again = false;
+        const tied = j.base.find("output.weight") == null;
+        // A model without a head of its own gets one, made of its table.
+        for (0..all.len + 1) |i| {
+            const as_head = i == all.len;
+            if (as_head and !tied) break;
+            const at = if (as_head) j.base.find("token_embd.weight") orelse return error.MissingTensor else @as(u32, @intCast(i));
+            const t = &all[at];
+            j.trouble = t.name;
+            var room: [128]u8 = undefined;
+            const new = if (as_head) "lm_head.weight" else family.name(t.name, &room) orelse return error.NotForNpu;
+            var p = Piece{ .source = at };
+            var f = Face{ .dtype = "BF16", .n_dims = 0, .source = at };
+            for (t.dims()) |d| if (d != 1) {
+                if (f.n_dims == 2) return error.NotForNpu;
+                f.shape[f.n_dims] = d;
+                f.n_dims += 1;
+            };
+            f.n_dims = @max(f.n_dims, 1);
+            p.shape = if (f.n_dims == 2) .{ f.shape[0], f.shape[1] } else .{ 1, f.shape[0] };
+            widest = @max(widest, p.shape[1] + 512);
+            const kept = std.mem.eql(u8, t.name, "token_embd.weight") and !as_head;
+            if (f.n_dims == 2 and !kept and !std.mem.endsWith(u8, t.name, "shortconv.conv.weight")) {
+                p.tiles = true;
+                p.signed = family.signed(as_head);
+                p.shape = family.padded(t.name, p.shape);
+                if (p.shape[0] % q4nx.rows != 0 or t.cols() % q4nx.group != 0) return error.NotForNpu;
+                if (family.swaps(t.name)) {
+                    const heads = if (h.find("llama.attention.head_count")) |k| k.unsigned() orelse 0 else 0;
+                    const width = if (h.find("llama.embedding_length")) |k| k.unsigned() orelse 0 else 0;
+                    p.head = if (h.find("llama.rope.dimension_count")) |k| k.unsigned() orelse 0 else if (heads == 0) 0 else width / heads;
+                    if (p.head == 0 or p.head % 2 != 0 or t.rows() % p.head != 0) return error.NotForNpu;
+                }
+                const was = t.type orelse return error.SourceTypeUnreadable;
+                if (was.quantized() and was != .q4_1 and (was != .q4_0)) again = true;
+                f = .{ .dtype = "I8", .n_dims = 2, .source = at };
+                f.shape[1] = q4nx.tile_bytes;
+                f.shape[0] = q4nx.matrixBytes(p.shape) / q4nx.tile_bytes;
+            }
+            pieces[n] = p;
+            faces[n] = f;
+            outs[n] = .{ .name = try j.space.copy(new), .dims = @splat(1), .n_dims = 1 };
+            sizes[n + 1] = if (p.tiles) q4nx.matrixBytes(p.shape) else 2 * t.count();
+            n += 1;
+        }
+        j.trouble = "";
+        const header = try j.tensorHeader(outs[0..n], faces[0..n], sizes[1 .. n + 1], false);
+        sizes[0] = header.len;
+        var total: u64 = 0;
+        for (sizes[0 .. n + 1]) |s| total += s;
+        const path = try j.space.print("{s}/model.q4nx", .{o.output});
+        j.event = .{ .phase = .exporting, .file = 1, .files = 1, .total = total };
+        if (again) try j.note("The weights of this GGUF are rounded already and are rounded to 4 bits once more. Q4_0, Q4_1 and 16 bits lose nothing twice.", .{});
+        try j.note("model.q4nx is for FastFlowLM: put it in a copy of its folder of a model with the same sizes, in place of the file with that name there.", .{});
+        try j.checkTarget(path);
+        if (o.plan_only) return j.watcher.output(j.watcher.context, path, total, true);
+        try j.prepareFolder();
+        try j.checkSpace(total -| leftBehind(path, j.space));
+        var hash = Sha256.init();
+        hash.update(version);
+        hash.update(header);
+        for (0..all.len) |i| try sample(&hash, &j.base, @intCast(i), 0);
+        const key = hash.final();
+        var f = partial.Partial{};
+        errdefer f.discard();
+        const done = try j.open(&f, path, &key, sizes[0 .. n + 1]);
+        if (done == 0) try f.write(header);
+        const wide = std.math.cast(usize, widest) orelse return error.RowTooLong;
+        const row = try j.space.take(f32, wide);
+        const back = try j.space.take(f32, wide);
+        const bytes = try j.space.take(u8, 8 * wide);
+        const strip = try j.space.take(u8, (wide / q4nx.cols + 1) * q4nx.tile_bytes);
+        for (pieces[0..n], outs[0..n], 1..) |*p, *out, section| {
+            if (section < done) continue;
+            const t = &all[p.source];
+            const from = t.type orelse return error.SourceTypeUnreadable;
+            j.trouble = t.name;
+            j.stage(out.name);
+            const w: usize = @intCast(t.cols());
+            const long: usize = @intCast(try from.rowBytes(w));
+            const high = t.rows();
+            if (!p.tiles) {
+                for (0..@intCast(high)) |r| {
+                    try j.base.read(p.source, r * long, bytes[0..long]);
+                    try quantize.decodeRow(from, bytes[0..long], row[0..w]);
+                    try quantize.encodeRow(.bf16, row[0..w], bytes[0 .. 2 * w], null, null);
+                    try f.write(bytes[0 .. 2 * w]);
+                    if (step(j, 2 * w)) return error.Cancelled;
+                }
+                continue;
+            }
+            const tiles = strip[0..@intCast((p.shape[1] + q4nx.cols - 1) / q4nx.cols * q4nx.tile_bytes)];
+            var first: u64 = 0;
+            while (first < p.shape[0]) : (first += q4nx.rows) {
+                @memset(tiles, 0);
+                for (0..q4nx.rows) |k| {
+                    const r = first + k;
+                    if (r >= high) break;
+                    try j.base.read(p.source, (if (p.head == 0) r else q4nx.swapped(r, p.head)) * long, bytes[0..long]);
+                    try quantize.decodeRow(from, bytes[0..long], row[0..w]);
+                    try q4nx.packRow(tiles, k, from, bytes[0..long], row[0..w], p.signed);
+                    const most = q4nx.unpackRow(tiles, k, p.signed, back[0..w]);
+                    if (o.verify and !q4nx.close(row[0..w], back[0..w], most)) return error.VerifyFailed;
+                }
+                try f.write(tiles);
+                if (step(j, tiles.len)) return error.Cancelled;
+            }
+        }
+        if (o.verify) {
+            j.event.phase = .verifying;
+            const room = try j.space.take(u8, 8 << 20);
+            var at: u64 = 0;
+            for (sizes[0 .. n + 1], 0..) |size, i| {
+                j.stage(if (i == 0) path else outs[i - 1].name);
+                try j.verifySection(&f, i, at, size, size, room, null);
+                at += size;
+            }
+        }
+        j.trouble = "";
+        try f.seal();
+        try f.publish();
+        f.name_len = .{ 0, 0 };
+        j.watcher.output(j.watcher.context, path, total, false);
+    }
+
     /// Reads the matrices of a new file as another program would and compares
     /// some rows with those they were made of.
     fn lookAgain(j: *Job, check: *catalog.Catalog, k: small_formats.Kind, outs: []const Out, faces: []const Face, converter: *convert.Converter) Error!void {
@@ -1452,16 +1604,18 @@ pub const Job = struct {
         };
     }
     /// The size field and JSON list at the start of a safetensors file.
-    fn tensorHeader(j: *Job, outs: []const Out, faces: []const Face, bytes: []const u64) Error![]const u8 {
+    fn tensorHeader(j: *Job, outs: []const Out, faces: []const Face, bytes: []const u64, told: bool) Error![]const u8 {
         var need: usize = 256;
         for (outs) |*t| need += t.name.len * 6 + 220;
         const room = try j.space.take(u8, need);
         var w = pull.Writer.init(room[8..]);
         w.beginObject();
-        w.key("__metadata__");
-        w.beginObject();
-        w.field("format", "pt");
-        w.endObject();
+        if (told) {
+            w.key("__metadata__");
+            w.beginObject();
+            w.field("format", "pt");
+            w.endObject();
+        }
         var at: u64 = 0;
         for (outs, faces, bytes) |*t, *face, size| {
             w.key(t.name);
@@ -1698,6 +1852,8 @@ pub fn describe(err: Error) []const u8 {
         error.SourceNotModel, error.NoModelFiles => "No model was found there.",
         error.NoExperts => "Experts can be left out of a Mixtral, Qwen2, Qwen3 or Granite model that is made of them, from GGUF to GGUF or from safetensors to safetensors.",
         error.MeasureNeeded => "This format needs the largest input of every matrix. Make an importance matrix here first: it has them; those of other programs do not.",
+        error.NpuFromGguf => "The file for AMD's neural processor is made from a GGUF: export one first, or choose one.",
+        error.NotForNpu => "This model cannot be written for AMD's neural processor. Its layout is known for text models of the Llama, Qwen2, Qwen3 and LFM2 families.",
         error.NothingToPack => "This model has no matrix that can be written in this format.",
         error.TooFewExperts => "So many experts can not go: a token would no longer find as many as it is sent to.",
         error.SameName => "The file with fewer experts needs another name than the model.",
