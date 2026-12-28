@@ -77,11 +77,15 @@ fn drive(runner: *Runner, conn: *Store.Connection) !bool {
     return false;
 }
 
+/// Batches whose answers differ. All are reported before the suite fails, so
+/// one run shows every difference.
+var differing: usize = 0;
+
 fn expectText(source: []const u8, expected: []const u8) !void {
     assertions += 1;
     if (std.mem.eql(u8, transcript[0..used], expected)) return;
     std.debug.print("T-SQL assertion {d} failed\nbatch: {s}\nexpected:\n{s}got:\n{s}", .{ assertions, source, expected, transcript[0..used] });
-    return error.TsqlContractFailed;
+    differing += 1;
 }
 
 fn case(source: []const u8, expected: []const u8) !void {
@@ -242,6 +246,7 @@ pub fn main(init: std.process.Init) !void {
     try transactions();
     try waiting();
     try postgresUnchanged();
+    if (differing != 0) return error.TsqlContractFailed;
     var buffer: [128]u8 = undefined;
     const report = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"tsql-dialect\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
     try std.Io.File.stdout().writeStreamingAll(init.io, report);

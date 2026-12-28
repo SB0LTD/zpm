@@ -138,6 +138,11 @@ pub const Session = struct {
     /// convert as SQL Server's do. `identity`: result columns also carry
     /// their SQL Server type (tsql_types.sig Marker). Off: PostgreSQL.
     tsql: Tsql = .off,
+    /// The statement is a translated MySQL one (docs/SQL_MYSQL_DIALECT.md):
+    /// INSERT / UPDATE OR IGNORE and REPLACE are read, ON CONFLICT DO
+    /// UPDATE takes every unique key, an identity column given NULL or 0
+    /// is AUTO_INCREMENT. Off for every PostgreSQL statement.
+    mysql: bool = false,
     /// Values of $1..$n while an EXECUTEd SQL prepared statement runs
     /// ([Config.statement_parameters]Cell of the Database; tx-session lane).
     params: ?*const anyopaque = null,
