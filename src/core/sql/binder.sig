@@ -12847,11 +12847,6 @@ pub fn Binder(comptime config: types.Config) type {
             // CoerceToDomain (domains lane): a domain's non-default
             // collation is the result's (implicit) unless the input's is
             // explicit, as parse_collate.c.
-            if (n.kind == .cast and n.domain_cast and n.nominal == 0 and !n.boolean and merged.state != .explicit and collation.collatable(n.ty)) {
-                // information_schema's character_data and yes_or_no.
-                n.collation = collation.c_oid;
-                n.collation_state = .implicit;
-            }
             if (n.kind == .cast and n.domain_cast and n.nominal != 0 and merged.state != .explicit and collation.collatable(n.ty)) {
                 const domain_collation = domainCollation(context, if (n.nominal_array) n.nominal - 1 else n.nominal);
                 if (domain_collation != 0) {
@@ -12863,6 +12858,8 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// A version-2 domain's collation (0: its base type's).
         fn domainCollation(context: *const Context, oid: u32) u32 {
+            // information_schema's character_data and yes_or_no.
+            if (information_schema.domainOf(oid)) |domain| return if (information_schema.domainCollates(domain)) collation.c_oid else 0;
             const objects = compositeCatalog(context) orelse return 0;
             const index = objects.byOid(.domain, oid, context.snapshot) orelse return 0;
             const domain = &objects.items[index].domain;
@@ -17912,6 +17909,15 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn userColumnType(context: *const Context, definition: *const Ast.ColumnDef, column: *V.Column) Error!void {
             if (definition.typmod >= 0 and (try userTypeLookup(context, definition.user_type, definition.user_type_schema, .base_type, false)) == null) return error.UnsupportedStatement;
+            if (informationDomainNamed(context, definition.user_type, definition.user_type_schema)) |domain| {
+                // One of information_schema's own domains, or an array of it.
+                const base = types.dataTypeOf(information_schema.domainType(domain));
+                column.data_type = if (definition.user_array) types.arrayData(base) orelse return error.UnsupportedStatement else base;
+                column.domain = information_schema.domainOid(domain) + @intFromBool(definition.user_array);
+                column.typmod = information_schema.domainTypmod(domain);
+                if (column.collation == 0 and information_schema.domainCollates(domain)) column.collation = collation.c_oid;
+                return;
+            }
             if (try userTypeLookup(context, definition.user_type, definition.user_type_schema, .domain, true)) |index| {
                 const object = &compositeCatalog(context).?.items[index];
                 const info = object.domain;
@@ -18207,39 +18213,46 @@ pub fn Binder(comptime config: types.Config) type {
             return true;
         }
 
-        /// A cast to one of information_schema's own domains, which are not
-        /// user types: the base type's cast and typmod; those with a CHECK
-        /// or a collation keep CoerceToDomain (`integer` holds the domain,
-        /// `nominal` 0). false for any other name.
-        fn bindInformationDomain(context: *const Context, n: *ast.Node) Error!bool {
-            if (context.dialect != .postgres or n.name.len == 0) return false;
-            const name = toName(context, n.name);
-            const domain = information_schema.domainNamed(name.slice()) orelse return false;
-            if (n.qualifier.len == 0) {
+        /// The one of information_schema's own domains a (qualified) type
+        /// name denotes, or null.
+        fn informationDomainNamed(context: *const Context, name_ident: ast.Ident, qualifier: ast.Ident) ?information_schema.Domain {
+            if (context.dialect != .postgres or name_ident.len == 0) return null;
+            const name = toName(context, name_ident);
+            const domain = information_schema.domainNamed(name.slice()) orelse return null;
+            if (qualifier.len == 0) {
                 // The search path's first schema with a type of that name.
-                if (!context.routine_path_known) return false;
+                if (!context.routine_path_known) return null;
                 const user_types = compositeCatalog(context);
                 for (context.relation_path orelse context.routine_path) |candidate| {
-                    if (candidate == information_schema_namespace) break;
-                    if (user_types) |objects| if (objects.userTypeNameTaken(candidate, name.slice(), context.snapshot)) return false;
-                    if (tableRowTypeIn(context, candidate, name.slice()) != null) return false;
-                } else return false;
-            } else if (!types.same(toName(context, n.qualifier).slice(), "information_schema")) return false;
+                    if (candidate == information_schema.namespace) break;
+                    if (user_types) |objects| if (objects.userTypeNameTaken(candidate, name.slice(), context.snapshot)) return null;
+                    if (tableRowTypeIn(context, candidate, name.slice()) != null) return null;
+                } else return null;
+            } else if (!types.same(toName(context, qualifier).slice(), "information_schema")) return null;
+            return domain;
+        }
+
+        /// A cast to one of information_schema's own domains, which are no
+        /// catalog objects; false for any other name.
+        fn bindInformationDomain(context: *const Context, n: *ast.Node) Error!bool {
+            const domain = informationDomainNamed(context, n.name, n.qualifier) orelse return false;
+            try setInformationDomain(n, domain);
+            return true;
+        }
+
+        /// The base type's cast and typmod; those with a CHECK or a
+        /// collation keep CoerceToDomain. The value's type is the domain,
+        /// or with `star` its array type (`nominal`).
+        fn setInformationDomain(n: *ast.Node, domain: information_schema.Domain) Error!void {
             const base = information_schema.domainType(domain);
             n.cast_type = if (n.star) types.arrayType(base) orelse return error.UnsupportedStatement else base;
             n.typmod = information_schema.domainTypmod(domain);
             n.domain_cast = information_schema.domainChecks(domain);
             n.boolean = false;
-            n.nominal = 0;
-            n.nominal_array = false;
-            n.integer = @intFromEnum(domain);
-            return true;
+            n.nominal = information_schema.domainOid(domain) + @intFromBool(n.star);
+            n.nominal_array = n.star;
+            n.integer = 0;
         }
-
-        const information_schema_namespace = blk: {
-            for (catalog.namespaces) |namespace| if (std.mem.eql(u8, namespace.name, "information_schema")) break :blk namespace.oid;
-            unreachable;
-        };
 
         /// A cast to an enum type (domains lane, B11 wave 6): enum_value with
         /// the type's OID as typmod (`[]`: its array type).
@@ -18327,6 +18340,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// Whether user type OID `oid` is a domain's array type.
         fn domainArrayType(context: *const Context, oid: u32) bool {
+            if (oid < catalog_objects.first_oid) return information_schema.arrayDomainOf(oid) != null;
             const user_types = compositeCatalog(context) orelse return false;
             if (user_types.byOid(.domain, oid, context.snapshot) != null) return false;
             return oid > catalog_objects.first_oid and user_types.byOid(.domain, oid - 1, context.snapshot) != null;
@@ -18366,6 +18380,8 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// The domain (or `domain[]`) a value or column names, else `ty`.
         fn nominalTypeName(context: *const Context, oid: u32, ty: ast.Type, out: *[128]u8) []const u8 {
+            if (information_schema.domainOf(oid) orelse information_schema.arrayDomainOf(oid)) |domain|
+                return std.fmt.bufPrint(out, "information_schema.{s}{s}", .{ information_schema.domainName(domain), if (information_schema.arrayDomainOf(oid) != null) "[]" else "" }) catch typeDisplayName(ty);
             if (oid != 0) if (compositeCatalog(context)) |user_types| {
                 const array = domainArrayType(context, oid);
                 if (user_types.byOid(.domain, if (array) oid - 1 else oid, context.snapshot)) |index|
@@ -18812,7 +18828,10 @@ pub fn Binder(comptime config: types.Config) type {
                 if (stored != 0) return stored;
                 return collation.typeCollation(ty);
             }
-            if (rel.view == null and rel.plan != none) return planColumnCollation(context, &plansOf(context).items[rel.plan], column, ty);
+            if (rel.view) |view| {
+                // information_schema's character_data and yes_or_no.
+                if (catalog.viewColumns(view)[column].domain) |domain| if (information_schema.domainCollates(domain)) return collation.c_oid;
+            } else if (rel.plan != none) return planColumnCollation(context, &plansOf(context).items[rel.plan], column, ty);
             return collation.typeCollation(ty);
         }
 
@@ -18971,6 +18990,26 @@ pub fn Binder(comptime config: types.Config) type {
             return @intCast(typed.typmod);
         }
 
+        /// The information_schema domain a system view's column is of (0:
+        /// none, as in every pg_catalog relation).
+        fn viewColumnDomain(view: catalog.View, column: usize) u32 {
+            const domain = catalog.viewColumns(view)[column].domain orelse return 0;
+            return information_schema.domainOid(domain);
+        }
+
+        /// The domain of a derived column: a FROM subquery's or view's
+        /// output column keeps its expression's (exprType of the Var), a
+        /// routine's result column its declared one. A CTE's columns, which
+        /// may still be binding, and a set operation's (a partitioned
+        /// table is one of all its partitions: too long a walk for every
+        /// column reference) report their base types.
+        fn derivedColumnDomain(context: *const Context, rel: *const Relation, column: usize) u32 {
+            if (rel.plan == none or rel.cte != no_cte) return 0;
+            const plan = &plansOf(context).items[rel.plan];
+            if (plan.series != .none or plan.function != none) return functionColumnDomain(context, rel, column);
+            return if (plan.set_op != .none) 0 else outputDomain(context, plan, column);
+        }
+
         /// The domain of a routine's result column in FROM (domain-routines
         /// lane): its OUT parameter's or result type's; 0 for others.
         fn functionColumnDomain(context: *const Context, rel: *const Relation, column: usize) u32 {
@@ -19049,7 +19088,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // keeps printing names.
                 if (n.ty == .oid and rel.view == null) n.reg = ast.regKind(n.typmod);
                 // A domain column's values are named by the domain.
-                n.nominal = if (rel.view == null) if (rel.table) |index| context.tables[index].columns[column].domain else functionColumnDomain(context, rel, column) else 0;
+                n.nominal = if (rel.view) |view| viewColumnDomain(view, column) else if (rel.table) |index| context.tables[index].columns[column].domain else derivedColumnDomain(context, rel, column);
                 n.nominal_array = n.nominal != 0 and domainArrayType(context, n.nominal);
                 // A secured family's hidden tableoid is no column of the table.
                 const hidden = rel.family_tableoid and column + 1 == plansOf(context).items[rel.plan].count;
@@ -19558,13 +19597,16 @@ pub fn Binder(comptime config: types.Config) type {
         /// CoerceToDomain of a bound value: a cast to the domain (or domain
         /// array type) `typed.domain` over it.
         fn domainCoercion(context: *const Context, id: u16, typed: *const routine_types.ValueType) Error!u16 {
-            const user_types = compositeCatalog(context) orelse return error.UnsupportedStatement;
             const array = typed.kind == .domain_array;
             const oid = if (array) typed.domain - 1 else typed.domain;
-            const index = user_types.byOid(.domain, oid, context.snapshot) orelse return error.UndefinedObject;
+            const own = information_schema.domainOf(oid);
+            const index = if (own != null) 0 else blk: {
+                const user_types = compositeCatalog(context) orelse return error.UnsupportedStatement;
+                break :blk user_types.byOid(.domain, oid, context.snapshot) orelse return error.UndefinedObject;
+            };
             const cast_id = try context.pool.add(.{ .kind = .cast, .a = id, .star = array });
             const n = context.node(cast_id);
-            try setDomainCast(context, n, index);
+            if (own) |domain| try setInformationDomain(n, domain) else try setDomainCast(context, n, index);
             n.ty = n.cast_type;
             n.constant = false;
             castCollation(context, cast_id, id);
@@ -23541,6 +23583,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const left = outputDomain(context, &plans.items[p.left], column);
                 return if (left != 0 and left == outputDomain(context, &plans.items[p.right], column)) left else 0;
             }
+            if (p.values != none or p.function != none) return 0;
             if (column >= p.count or column >= p.targets.len or p.targets[column] == none) return 0;
             return context.node(p.targets[column]).nominal;
         }
@@ -35658,6 +35701,8 @@ pub fn Binder(comptime config: types.Config) type {
                 // A domain-typed output column needs USAGE on its domain
                 // (BuildDescForRelation; test11a, round 15).
                 const domain = outputDomain(context, plan, index);
+                // The column is of the domain, or its array type.
+                if (context.dialect == .postgres) column.domain = domain;
                 if (domain != 0) if (context.type_usage) |usage| if (context.dialect == .postgres)
                     try usage.check(usage.ptr, domain, plan.tys[index], typmod, false, context.snapshot);
                 if (index < create.as_columns.len) column.name = toName(context, context.pool.namesOf(create.as_columns)[index]);

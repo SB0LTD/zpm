@@ -18430,6 +18430,7 @@ pub fn Database(comptime config: Config) type {
                         return self.raiseWith(error.DependentObjects).message("cannot drop type {s} because type {s} requires it", .{ wanted.slice(), range_name })
                             .hint("You can drop type {s} instead.", .{range_name}).raise();
                     };
+                    if (namespace == information_schema.namespace and information_schema.domainTypeNamed(wanted.slice()) != null) return self.informationTypeFailure(wanted.slice());
                     if (self.catalog_objects.userTypeNameTaken(namespace, wanted.slice(), snap)) return error.UnsupportedStatement;
                     if (drop.if_exists) {
                         self.notice(.notice).message("type \"{s}\" does not exist, skipping", .{wanted.slice()}).send();
@@ -19264,6 +19265,8 @@ pub fn Database(comptime config: Config) type {
                 }
                 return;
             };
+            // information_schema's own domains (no catalog objects).
+            if (information_schema.domainOf(oid) orelse information_schema.arrayDomainOf(oid)) |domain| return E.informationSchemaCheck(&self.session, domain, cell);
             return error.UndefinedObject;
         }
 
@@ -19381,11 +19384,19 @@ pub fn Database(comptime config: Config) type {
                 out.* = try Io.parse(types.typeOfData(info.repr), -1, text, &self.session);
                 return true;
             }
-            const index = self.catalog_objects.byOid(.domain, oid, snap) orelse return false;
-            const object = &self.catalog_objects.items[index];
-            const text = object.domainDefault();
+            var domain: CO.Domain = .{};
+            var text: []const u8 = "";
+            if (information_schema.domainOf(oid)) |own| {
+                domain.base = information_schema.domainType(own);
+                domain.typmod = information_schema.domainTypmod(own);
+                text = information_schema.domainDefault(own);
+            } else {
+                const index = self.catalog_objects.byOid(.domain, oid, snap) orelse return false;
+                const object = &self.catalog_objects.items[index];
+                text = object.domainDefault();
+                domain = object.domain;
+            }
             if (text.len == 0) return false;
-            const domain = object.domain;
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
@@ -19445,8 +19456,11 @@ pub fn Database(comptime config: Config) type {
                 // A table's row type (or its array type): a domain over a
                 // composite whose layout is the table's columns, as one
                 // over a composite type (typmod: the row type's OID).
-                const table_slot = (try self.rowTypeTableNamed(source, definition.user_type_schema, name.slice(), snap)) orelse
+                const table_slot = (try self.rowTypeTableNamed(source, definition.user_type_schema, name.slice(), snap)) orelse {
+                    if (information_schema.domainTypeNamed(name.slice()) != null and definition.user_type_schema.len != 0 and types.same(identName(source, definition.user_type_schema).slice(), "information_schema"))
+                        return self.raiseWith(error.UnsupportedStatement).message("a domain over information_schema.{s} is not supported", .{name.slice()}).position(definition.type_at).raise();
                     return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{name.slice()}).position(definition.type_at).raise();
+                };
                 // One over a temporary table's row type goes with the table
                 // (temporaryTypeObject).
                 const relation = self.tables[table_slot].oid;
@@ -19720,6 +19734,12 @@ pub fn Database(comptime config: Config) type {
         /// SET / DROP NOT NULL, ADD (validating stored values unless NOT
         /// VALID), DROP, VALIDATE and RENAME CONSTRAINT, RENAME TO, OWNER
         /// TO and SET SCHEMA. Only the owner alters a domain (42501).
+        /// information_schema's own domains are fixed: they are part of the
+        /// engine's catalog, not objects a statement can change or drop.
+        noinline fn informationTypeFailure(self: *Self, name: []const u8) Error {
+            return self.raiseWith(error.UnsupportedStatement).message("type information_schema.{s} is built in and cannot be changed", .{name}).raise();
+        }
+
         noinline fn alterDomain(self: *Self, slot: u16, source: []const u8, change: *const CO.AlterDomain, snap: Snapshot) Error!void {
             if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
             // gram.y's processCASbits (no is_enforced slot for a domain's
@@ -19732,6 +19752,7 @@ pub fn Database(comptime config: Config) type {
             const wanted = objectName(source, change.name.name);
             if (self.catalog_objects.pendingUserTypeName(namespace, wanted.slice(), snap)) |other| return self.objectPark(slot, other);
             var index = self.catalog_objects.byName(.domain, namespace, wanted.slice(), snap) orelse {
+                if (namespace == information_schema.namespace and information_schema.domainNamed(wanted.slice()) != null) return self.informationTypeFailure(wanted.slice());
                 // Another kind of type is 42809; no type at all 42704.
                 if (self.catalog_objects.userTypeNameTaken(namespace, wanted.slice(), snap)) return self.raiseWith(error.WrongObjectType).message("{s} is not a domain", .{wanted.slice()}).raise();
                 return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{wanted.slice()}).raise();
@@ -30089,7 +30110,11 @@ pub fn Database(comptime config: Config) type {
                     current = self.catalog_objects.items[index].domain.baseOid();
                     continue;
                 }
-                if (types.typeFromOid(current) != null) break;
+                if (information_schema.domainOf(current)) |own| {
+                    current = types.typeOid(types.dataTypeOf(information_schema.domainType(own)));
+                    break;
+                }
+                if (types.typeFromOid(current) != null or information_schema.arrayDomainOf(current) != null) break;
                 const user = for (&self.catalog_objects.items) |*o| {
                     if (CO.userType(o.kind) and o.oid == current and O.visible(o, snap)) break true;
                 } else false;
@@ -34527,6 +34552,7 @@ pub fn Database(comptime config: Config) type {
                 for (kinds) |kind| {
                     if (self.catalog_objects.byName(kind, namespace, name.slice(), snap)) |index| return self.catalog_objects.items[index].oid;
                 }
+                if (namespace == information_schema.namespace) if (information_schema.domainTypeNamed(name.slice())) |oid| return oid;
                 if (self.tableRowTypeSlot(namespace, name.slice(), snap)) |slot| return row_types.rowTypeOf(self.tables[slot].oid);
             }
             return null;
@@ -34576,6 +34602,10 @@ pub fn Database(comptime config: Config) type {
                 name = object.name.slice();
                 home = object.target;
                 array = found == null;
+            } else if (information_schema.domainOf(oid) orelse information_schema.arrayDomainOf(oid)) |own| {
+                name = information_schema.domainName(own);
+                home = information_schema.namespace;
+                array = information_schema.arrayDomainOf(oid) != null;
             } else {
                 // A table's row type or its array (B11 wave 6, records lane).
                 const row_oid = if (row_types.relationOfArrayType(oid)) |relation| row_types.rowTypeOf(relation) else oid;
@@ -34785,6 +34815,16 @@ pub fn Database(comptime config: Config) type {
             if (types.typeFromOid(oid) != null or types.regtypeName(oid) != null) return true;
             for (catalog_module.builtin_pseudo_types) |pseudo| if (pseudo.oid == oid) return true;
             for (catalog_module.catalog_types) |info| if (info.oid == oid or info.array == oid) return true;
+            if (information_schema.domainOf(oid) orelse information_schema.arrayDomainOf(oid)) |own| {
+                const name = if (information_schema.domainOf(oid) != null) information_schema.domainName(own) else information_schema.domainArrayName(own);
+                var path: [relation_path_capacity]u32 = undefined;
+                const count = self.relationPath(self.seq_snap, &path);
+                for (path[0..count]) |namespace| {
+                    if (namespace == information_schema.namespace) return true;
+                    if (self.typeNameTaken(namespace, name, self.seq_snap)) return false;
+                }
+                return false;
+            }
             const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type };
             var array = false;
             const found = for (kinds) |kind| {
@@ -37522,6 +37562,7 @@ pub fn Database(comptime config: Config) type {
             // Separate noinline parts: in Debug every row literal has its own
             // wide slot, so only one part's literals sit on the stack.
             try builtinTypeRows(sink);
+            try informationTypeRows(sink);
             try self.userTypeRows(snapshot, pool, sink);
             try self.tableRowTypeRows(snapshot, sink);
         }
@@ -37552,6 +37593,22 @@ pub fn Database(comptime config: Config) type {
                     const array_info = types.typeInfo(array_type);
                     try typeRow(sink, &.{ intCell(array_info.oid), nameCell(array_info.name), intCell(catalog_module.catalog_namespace), intCell(array_info.len), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell(types.typeInputName(array_type)), intCell(0), intCell(info.oid), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), type_collation, .null_value, boolCell(true), .{ .pg_internal_char = types.typeStorage(array_type) }, .null_value });
                 }
+            }
+        }
+
+        /// pg_type rows of information_schema's own domains, each with its
+        /// array type.
+        noinline fn informationTypeRows(sink: *X.RowSink) Error!void {
+            for (information_schema.domains) |domain| {
+                const oid = information_schema.domainOid(domain);
+                const base = types.dataTypeOf(information_schema.domainType(domain));
+                const info = types.typeInfo(base);
+                const type_collation = intCell(collation.typeCollation(types.typeOfData(if (information_schema.domainCollates(domain)) .name else base)));
+                const default_text = information_schema.domainDefault(domain);
+                try typeRow(sink, &.{ intCell(oid), nameCell(information_schema.domainName(domain)), intCell(information_schema.namespace), intCell(info.len), .{ .pg_internal_char = 'd' }, .{ .pg_internal_char = info.category }, intCell(oid + 1), .{ .pg_internal_char = ',' }, nameCell("domain_in"), intCell(types.typeOid(base)), intCell(0), intCell(CO.bootstrap_role), intCell(information_schema.domainTypmod(domain)), boolCell(false), intCell(0), type_collation, .null_value, boolCell(true), .{ .pg_internal_char = types.typeStorage(base) }, if (default_text.len == 0) .null_value else try E.textCell(default_text) });
+                var array_io = catalog_module.array_io;
+                array_io.alignment = if (domain == .stamp) 'd' else 'i';
+                try typeRowIo(sink, &.{ intCell(oid + 1), nameCell(information_schema.domainArrayName(domain)), intCell(information_schema.namespace), intCell(-1), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell("array_in"), intCell(0), intCell(oid), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), type_collation, .null_value, boolCell(true), .{ .pg_internal_char = 'x' }, .null_value }, array_io);
             }
         }
 
@@ -38859,26 +38916,34 @@ pub fn Database(comptime config: Config) type {
         /// pg_constraint rows of domain constraints (domains lane, B11 wave
         /// 6): contypid the domain, conrelid 0.
         noinline fn domainConstraintRows(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            // information_schema's cardinal_number and yes_or_no.
+            for ([_]information_schema.Domain{ .number, .yes_no }) |domain| {
+                const oid = information_schema.domainConstraintOid(domain);
+                try domainConstraintRow(sink, oid, information_schema.domainConstraint(domain), information_schema.namespace, information_schema.domainOid(domain), false, true);
+            }
             for (&self.catalog_objects.items) |*o| {
                 if (o.kind != .domain_constraint or !O.visible(o, snapshot)) continue;
                 const domain = self.catalog_objects.byOid(.domain, o.target, snapshot) orelse continue;
-                const not_null = o.flags & CO.domain_constraint_not_null != 0;
-                var reference: [48]u8 = undefined;
-                // PostgreSQL 18's column order (catalog lane), with native
-                // 18.7's values for domain constraints: local, no keys or
-                // operators, and conbin only for CHECK.
-                try sink.add(&.{
-                    intCell(o.oid), nameCell(o.name.slice()), intCell(self.catalog_objects.items[domain].target),
-                    .{ .pg_internal_char = if (not_null) 'n' else 'c' },
-                    boolCell(false), boolCell(false), boolCell(true), boolCell(o.flags & CO.domain_constraint_not_valid == 0),
-                    intCell(0), intCell(o.target), intCell(0), intCell(0), intCell(0),
-                    .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' },
-                    boolCell(true), intCell(0), boolCell(false), boolCell(false),
-                    .null_value, .null_value,
-                    .null_value, .null_value, .null_value, .null_value, .null_value,
-                    if (not_null) .null_value else try E.textCell(nodeTreeReference(&reference, "CHECK :conoid", o.oid)),
-                });
+                try domainConstraintRow(sink, o.oid, o.name.slice(), self.catalog_objects.items[domain].target, o.target, o.flags & CO.domain_constraint_not_null != 0, o.flags & CO.domain_constraint_not_valid == 0);
             }
+        }
+
+        /// PostgreSQL 18's column order (catalog lane), with native 18.7's
+        /// values for domain constraints: local, no keys or operators, and
+        /// conbin only for CHECK.
+        noinline fn domainConstraintRow(sink: *X.RowSink, oid: u32, name: []const u8, namespace: u32, domain: u32, not_null: bool, validated: bool) Error!void {
+            var reference: [48]u8 = undefined;
+            try sink.add(&.{
+                intCell(oid), nameCell(name), intCell(namespace),
+                .{ .pg_internal_char = if (not_null) 'n' else 'c' },
+                boolCell(false), boolCell(false), boolCell(true), boolCell(validated),
+                intCell(0), intCell(domain), intCell(0), intCell(0), intCell(0),
+                .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' },
+                boolCell(true), intCell(0), boolCell(false), boolCell(false),
+                .null_value, .null_value,
+                .null_value, .null_value, .null_value, .null_value, .null_value,
+                if (not_null) .null_value else try E.textCell(nodeTreeReference(&reference, "CHECK :conoid", oid)),
+            });
         }
 
         /// conislocal of a column's NOT NULL constraint: local unless only
@@ -39200,6 +39265,15 @@ pub fn Database(comptime config: Config) type {
         /// pg_get_constraintdef of a domain constraint: NOT NULL, or its
         /// CHECK (with NOT VALID until validated).
         fn domainConstraintDefinition(self: *const Self, oid: u32, out: []u8) Error!?usize {
+            // information_schema's cardinal_number and yes_or_no.
+            for ([_]information_schema.Domain{ .number, .yes_no }) |domain| if (oid == information_schema.domainConstraintOid(domain)) {
+                var text: CatalogTextWriter = .{ .out = out };
+                text.add("CHECK (");
+                text.add(information_schema.domainCheckClause(domain));
+                text.add(")");
+                if (text.shortened) return error.TextCapacity;
+                return text.len;
+            };
             for (&self.catalog_objects.items) |*o| {
                 if (o.kind != .domain_constraint or o.oid != oid or !O.visible(o, self.seq_snap)) continue;
                 var text: CatalogTextWriter = .{ .out = out };
@@ -39731,6 +39805,11 @@ pub fn Database(comptime config: Config) type {
             const count = self.scopePath(scope, false, &path);
             for (path[0..count]) |namespace| {
                 if (!self.catalog_objects.userTypeNameTaken(namespace, name, scope.snap)) continue;
+                if (namespace == information_schema.namespace) {
+                    const own = information_schema.domainNamed(name) orelse return false;
+                    out.* = .{ .oid = types.typeOid(types.dataTypeOf(information_schema.domainType(own))), .typmod = information_schema.domainTypmod(own) };
+                    return true;
+                }
                 const index = self.catalog_objects.byName(.domain, namespace, name, scope.snap) orelse return false;
                 const info = self.catalog_objects.items[index].domain;
                 if (info.base == .unknown or info.base == .record) return false;
@@ -41781,7 +41860,7 @@ pub fn Database(comptime config: Config) type {
                         const row = X.rowAt(&db.workspace.query, list, position);
                         var cells: E.Row = @splat(.null_value);
                         // Out-of-line values move into the value heap as the row is placed.
-                        for (table.columns[0..table.column_count], 0..) |*column, column_index| cells[column_index] = try D.storeValue(column, row[column_index], &db.session);
+                        for (table.columns[0..table.column_count], 0..) |*column, column_index| cells[column_index] = try D.storeOutput(column, row[column_index], &db.session);
                         try db.appendRow(f.slot, f.index, &cells, f.snap);
                     }
                     f.count += list.count;
@@ -56757,6 +56836,12 @@ pub fn Database(comptime config: Config) type {
             const count = try self.typeSearch(user.has_schema, user.schema, snap, &path);
             for (path[0..count]) |namespace| {
                 if (self.catalog_objects.userTypeNameTaken(namespace, name, snap)) {
+                    // One of information_schema's own domains.
+                    if (namespace == information_schema.namespace) if (information_schema.domainTypeNamed(name)) |own| {
+                        if (!user.array) return own;
+                        if (information_schema.domainOf(own) == null) return error.UnsupportedStatement;
+                        return own + 1;
+                    };
                     for (&self.catalog_objects.items) |*object| {
                         if (object.kind == .composite_type or !CO.userType(object.kind) or object.target != namespace or !O.visible(object, snap)) continue;
                         // `_name` spells the array type.
