@@ -153,7 +153,7 @@
     {
      "id": "loras",
      "name": "LoRA files",
-     "help": "Voices taught to this model: a name from its folder \"loras\" and a strength, such as anna 0.8. The model is loaded again after a change.",
+     "help": "Voices taught to this model on the Train page: the folder of the result, or a name from the model's folder \"loras\", and a strength, such as anna 0.8. The model is loaded again after a change.",
      "kind": "text"
     },
     {
