@@ -44,19 +44,10 @@ pub const Head = struct {
         read: usize = 0,
     };
 
-    /// What it is of, or null: the folder holds a whole model or something
-    /// else.
+    /// What it is of, or null: the folder or GGUF holds a whole model or
+    /// something else.
     pub fn kindAt(memory: *train.memory.Memory, path: []const u8) ?train.ahead.Kind {
-        const text = configOf(memory, path) orelse return null;
-        return train.ahead_file.kindOf(text);
-    }
-    fn configOf(memory: *train.memory.Memory, path: []const u8) ?[]const u8 {
-        var b: [4096]u8 = undefined;
-        var map = train.files.Map.open(train.files.join(&b, path, "config.json") catch return null) catch return null;
-        defer map.close();
-        const text = memory.take(u8, map.bytes.len) catch return null;
-        @memcpy(text, map.bytes);
-        return text;
+        return train.ahead_file.kindOf(train.ahead_file.configAt(memory, path) orelse return null);
     }
 
     /// `d` is open already, or will be before anything is read. `why` says
@@ -76,7 +67,7 @@ pub const Head = struct {
     }
     fn begin(h: *Head, m: *const Model, pool: *Pool, path: []const u8, slots: usize, context: usize, rows: usize, why: *[]const u8) (train.ahead_file.Error || error{FileMissing})!void {
         const memory = &h.memory;
-        const text = configOf(memory, path) orelse return error.FileMissing;
+        const text = train.ahead_file.configAt(memory, path) orelse return error.FileMissing;
         h.plan = try train.ahead_file.plan(text, .{ .width = m.width, .vocab = m.vocabulary, .layers = m.layers.len }, why);
         for (h.plan.taps()) |x| if (x >= m.layers.len) {
             why.* = "it reads what the last layer of the model makes, which this engine does not hand out";

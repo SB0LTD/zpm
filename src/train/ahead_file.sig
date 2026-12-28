@@ -4,6 +4,7 @@
 //! deepseek-ai/dspark_qwen3_4b_block7). The large model's table of words and
 //! last matrix are not in it: the head uses those of the model beside it.
 const std = @import("std");
+const exported = @import("model_export");
 const ahead = @import("ahead.sig");
 const files = @import("files.sig");
 const load = @import("load.sig");
@@ -54,6 +55,27 @@ pub fn chosen(kind: ahead.Kind, layers: usize, out: *[ahead.most_taps]u16) usize
             return 5;
         },
     }
+}
+
+/// In a GGUF made of a head (../core/export/export_job.sig): its config.json,
+/// and which words of the large model it can guess.
+pub const config_key = "sbai.head.config";
+pub const words_key = "sbai.head.words";
+/// The configuration at `path`, a folder or a GGUF; null: there is none.
+pub fn configAt(memory: *Memory, path: []const u8) ?[]const u8 {
+    var b: [4096]u8 = undefined;
+    const boxed = load.Weights.isGguf(path);
+    var map = files.Map.open(if (boxed) path else files.join(&b, path, "config.json") catch return null) catch return null;
+    defer map.close();
+    var text: []const u8 = map.bytes;
+    if (boxed) {
+        var space: exported.Storage = .init(memory.take(u8, 16 << 20) catch return null);
+        const h = exported.gguf.read(map.bytes, map.bytes.len, &space) catch return null;
+        text = (h.find(config_key) orelse return null).str() orelse return null;
+    }
+    const out = memory.take(u8, text.len) catch return null;
+    @memcpy(out, text);
+    return out;
 }
 
 /// What kind of head a configuration is of; null: it is a whole model.
@@ -143,26 +165,46 @@ pub fn fillFrom(head: *Head, memory: *Memory, w: *const load.Weights, why: *[]co
     for (head.params) |*p| {
         var b: [120]u8 = undefined;
         const own = "layers.0.";
-        const view = w.find(p.name) orelse other: {
-            if (!std.mem.startsWith(u8, p.name, own)) break :other null;
-            break :other w.find(std.fmt.bufPrint(&b, "midlayer.{s}", .{p.name[own.len..]}) catch unreachable);
-        } orelse {
-            why.* = p.name;
-            return error.WeightMissing;
-        };
-        if (view.info.size != p.w.len or (view.info.n_dims == 2 and view.info.shape[1] != p.cols)) {
-            why.* = p.name;
-            return error.WeightShape;
-        }
-        const from: matrix.Rows(f32) = .{ .ptr = view.data.ptr, .stride = p.w.len, .kind = switch (view.info.dtype) {
-            .bf16 => .bf16,
-            .f16 => .f16,
-            .f32 => .real,
-            else => {
+        const from: matrix.Rows(f32) = if (w.header) |*h| blk: {
+            const t = w.named(p.name) orelse {
                 why.* = p.name;
-                return error.ModelUnsupported;
-            },
-        } };
+                return error.WeightMissing;
+            };
+            if (t.dims[0] * t.rows() != p.w.len or (t.n_dims == 2 and t.dims[0] != p.cols)) {
+                why.* = p.name;
+                return error.WeightShape;
+            }
+            break :blk .{ .ptr = w.maps[0].bytes.ptr + @as(usize, @intCast(h.data + t.offset)), .stride = p.w.len, .kind = switch (t.type) {
+                .bf16 => .bf16,
+                .f16 => .f16,
+                .f32 => .real,
+                else => {
+                    why.* = p.name;
+                    return error.ModelUnsupported;
+                },
+            } };
+        } else blk: {
+            const view = w.find(p.name) orelse other: {
+                if (!std.mem.startsWith(u8, p.name, own)) break :other null;
+                break :other w.find(std.fmt.bufPrint(&b, "midlayer.{s}", .{p.name[own.len..]}) catch unreachable);
+            } orelse {
+                why.* = p.name;
+                return error.WeightMissing;
+            };
+            if (view.info.size != p.w.len or (view.info.n_dims == 2 and view.info.shape[1] != p.cols)) {
+                why.* = p.name;
+                return error.WeightShape;
+            }
+            break :blk .{ .ptr = view.data.ptr, .stride = p.w.len, .kind = switch (view.info.dtype) {
+                .bf16 => .bf16,
+                .f16 => .f16,
+                .f32 => .real,
+                else => {
+                    why.* = p.name;
+                    return error.ModelUnsupported;
+                },
+            } };
+        };
         const got = from.part(0, 0, p.w);
         if (got.ptr != @as([*]align(1) const f32, @ptrCast(p.w.ptr))) for (p.w, got) |*o, x| {
             o.* = x;
@@ -170,6 +212,19 @@ pub fn fillFrom(head: *Head, memory: *Memory, w: *const load.Weights, why: *[]co
     }
     const s = &head.shape;
     if (s.words == s.vocab) return;
+    if (w.header) |*h| {
+        const ids = try memory.take(u32, s.words);
+        const k = h.find(words_key) orelse return error.WeightsBroken;
+        var it = k.items() orelse return error.WeightsBroken;
+        if (it.count != s.words) return error.WeightsBroken;
+        for (ids) |*o| {
+            const id = it.nextUnsigned() orelse return error.WeightsBroken;
+            if (id >= s.vocab) return error.WeightsBroken;
+            o.* = @intCast(id);
+        }
+        head.ids = ids;
+        return;
+    }
     const far = w.find("d2t") orelse {
         why.* = "d2t";
         return error.WeightMissing;

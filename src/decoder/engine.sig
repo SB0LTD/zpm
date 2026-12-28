@@ -281,7 +281,7 @@ pub const Engine = struct {
             if (e.own_template) e.chat.source = ears.template;
         }
         // The small model comes first: it gains only when it is fast.
-        if (options.draft) |d| if (plan.ahead > 0 and folder.isOne(d.path)) {
+        if (options.draft) |d| if (plan.ahead > 0) {
             const h = &(try e.space.take(Head, 1))[0];
             h.* = .{};
             if (Head.kindAt(&h.memory, d.path) != null) {

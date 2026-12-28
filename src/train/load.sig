@@ -624,7 +624,7 @@ pub const Weights = struct {
         return null;
     }
     /// A tensor of a GGUF by its own name.
-    fn named(w: *const Weights, own: []const u8) ?*const gguf.TensorInfo {
+    pub fn named(w: *const Weights, own: []const u8) ?*const gguf.TensorInfo {
         for ((w.header orelse return null).tensors) |*t| if (std.mem.eql(u8, t.name, own)) return t;
         return null;
     }

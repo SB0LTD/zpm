@@ -294,6 +294,7 @@ pub const Job = struct {
             }
         } else {
             try j.openCheckpoint();
+            if (try j.headConfig()) |text| return j.runHead(text);
             try j.readConfig();
             const c = &j.config.?;
             const m = &j.map_result.?;
@@ -359,6 +360,57 @@ pub const Job = struct {
             j.space.release(mark);
             try j.cutMatrix(path, false);
         };
+    }
+
+    /// The folder holds no model but a head that guesses for one (EAGLE-3 or
+    /// DSpark, ../../train/ahead_file.sig): its configuration.
+    fn headConfig(j: *Job) Error!?[]const u8 {
+        const path = try j.space.print("{s}/config.json", .{j.options.source});
+        const text = catalog.readText(path, j.space) catch return null;
+        const names = (json.Value.parse(text) orelse return null).get("architectures") orelse return null;
+        var it = names.items();
+        const name = (it.next() orelse return null).word() orelse return null;
+        return if (std.mem.indexOf(u8, name, "Eagle3") != null or std.mem.indexOf(u8, name, "DSpark") != null) text else null;
+    }
+    /// One file with all of the head: the tensors under their own names and as
+    /// they are, the configuration, and the words that it knows.
+    fn runHead(j: *Job, text: []const u8) Error!void {
+        const o = &j.options;
+        if (j.adapter != null) return error.AdapterIntoGguf;
+        var b = try j.startPrelude();
+        b.string("general.architecture", "drafter-head");
+        b.string("general.name", o.name);
+        b.string("sbai.head.config", text);
+        const outs = try j.space.take(Out, j.base.tensors.len);
+        var n: usize = 0;
+        for (j.base.tensors, 0..) |*t, i| {
+            if (std.mem.eql(u8, t.name, "t2d")) continue;
+            j.trouble = t.name;
+            if (std.mem.eql(u8, t.name, "d2t")) {
+                // How far each word's number is from its place.
+                if (t.type != .i64) return error.SourceNotModel;
+                const bytes = try j.space.take(u8, std.math.cast(usize, t.bytes) orelse return error.WorkspaceFull);
+                try j.base.read(@intCast(i), 0, bytes);
+                b.array("sbai.head.words", .u32, bytes.len / 8);
+                for (0..bytes.len / 8) |k| b.value(u32, std.math.cast(u32, @as(i64, @intCast(k)) +% std.mem.readInt(i64, bytes[8 * k ..][0..8], .little)) orelse return error.SourceNotModel);
+                continue;
+            }
+            if (t.type == null or t.n_dims == 0 or t.n_dims > 2) return error.SourceNotModel;
+            const piece = try j.space.take(convert.Piece, 1);
+            piece[0] = .{ .tensor = @intCast(i), .rows = t.rows() };
+            outs[n] = .{ .name = t.name, .n_dims = t.n_dims, .pieces = piece };
+            for (0..t.n_dims) |d| outs[n].dims[d] = t.shape[t.n_dims - 1 - d];
+            n += 1;
+        }
+        j.trouble = "";
+        try j.endPrelude(&b);
+        const kinds = try j.space.take(Type, n);
+        for (kinds, outs[0..n]) |*kind, *t| kind.* = j.sourceType(t).?;
+        const types = try j.space.take([]Type, 1);
+        types[0] = kinds;
+        // Whatever type was asked for: there is one file, in the numbers it has.
+        o.qualities = o.qualities[0..1];
+        try j.writeSet(outs[0..n], types, false);
     }
 
     /// The importance matrix without the rows of the experts that went.

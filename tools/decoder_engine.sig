@@ -52,8 +52,9 @@
 //!   --look-up            guesses the next tokens from what stands in the
 //!                        conversation already; the answers stay the same
 //!   --draft PATH         guesses them with a small model that has the same
-//!                        tokens, or with a head made for this one: a
-//!                        folder of the kind EAGLE-3 or DSpark
+//!                        tokens, or with a head made for this one, of
+//!                        the kind EAGLE-3 or DSpark: a folder, or the
+//!                        GGUF that export_model makes of it
 //!   --draft-card-layers N  how many of its layers may go to the card (all)
 //!   --draft-cache-type T   f16, q8 or q4: its memory of what was read (f16)
 //!   --guesses N          tokens guessed at once (8, up to 16); only as many
