@@ -39,6 +39,7 @@ const flat_record = @import("flat_record.sig");
 const record_module = @import("record.sig");
 const row_types = @import("row_types.sig");
 const tsql_types = @import("tsql_types.sig");
+const tsql_functions = @import("tsql_functions.sig");
 const toast = @import("toast.sig");
 const messages = @import("messages.sig");
 const routine_types = @import("routine_types.sig");
@@ -3693,6 +3694,8 @@ pub fn Binder(comptime config: types.Config) type {
             sum, avg,
             /// CONVERT's text, truncated integer, number, bit and bytes.
             str, int, num, bit, bytes, size,
+            /// DATEADD and DATETRUNC, of their date's own type.
+            dateadd, datetrunc,
         };
 
         /// Binds a `tsql_*` form whose arguments are typed. False: not one
@@ -3701,7 +3704,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.kind != .function or n.qualifier.len != 0 or n.name.len == 0 or n.star or n.window != none or n.c != none or n.distinct or n.order != none or n.within_group) return false;
             const wanted = toName(context, n.name);
             if (!std.mem.startsWith(u8, wanted.slice(), "tsql_")) return false;
-            const form = std.meta.stringToEnum(TsqlForm, wanted.slice()[5..]) orelse return false;
+            const form = std.meta.stringToEnum(TsqlForm, wanted.slice()[5..]) orelse return tsqlCall(context, n, wanted.slice());
             const first = n.b;
             if (first == none) return false;
             const second = context.node(first).next;
@@ -3713,7 +3716,13 @@ pub fn Binder(comptime config: types.Config) type {
                 return true;
             }
             const third = if (second == none) none else context.node(second).next;
-            if (third != none and form != .str and form != .size) return false;
+            if (form == .dateadd or form == .datetrunc) {
+                if (second == none) return false;
+                context.node(first).next = none;
+                tsqlReplace(context, n, try tsqlDated(context, form == .dateadd, first, second));
+                return true;
+            }
+            if (third != none) return false;
             context.node(first).next = none;
             if (second != none) context.node(second).next = none;
             const made: u16 = switch (form) {
@@ -3735,7 +3744,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .bit => try tsqlBit(context, first),
                 .bytes => try tsqlBytes(context, first),
                 .size => try tsqlHost(context, "tsql_datalength", first, try tsqlClassNode(context, first), .int4),
-                .in, .notin => unreachable,
+                .in, .notin, .dateadd, .datetrunc => unreachable,
             };
             tsqlReplace(context, n, made);
             return true;
@@ -4085,18 +4094,50 @@ pub fn Binder(comptime config: types.Config) type {
         /// A call of the dialect's own host function `name` over `first`
         /// and the list `rest`.
         fn tsqlHost(context: *const Context, name: []const u8, first: u16, rest: u16, result: ast.Type) Error!u16 {
-            const hook = context.session.host_functions orelse return error.UndefinedFunction;
             if (context.node(first).ty == .unknown) try coerce(context, first, .text);
             context.node(first).next = rest;
             var count: usize = 1;
             var item = rest;
             while (item != none) : (item = context.node(item).next) count += 1;
-            const found = hook.resolve(hook.ptr, name, count) orelse return error.UndefinedFunction;
+            const found = tsql_functions.resolve(name, count) orelse return error.UndefinedFunction;
             const id = try context.pool.add(.{ .kind = .function, .func = .host_function, .integer = found.id, .b = first, .ty = result });
             item = first;
             while (item != none) : (item = context.node(item).next) try context.pool.raise(id, item);
             try deriveCollation(context, id);
             return id;
+        }
+
+        /// A call of tsql_functions.sig as the translator wrote it.
+        fn tsqlCall(context: *const Context, n: *ast.Node, name: []const u8) Error!bool {
+            var count: usize = 0;
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) count += 1;
+            const found = tsql_functions.resolve(name, count) orelse return false;
+            if (context.report) |report| if (report.active) report.reset();
+            var constant = true;
+            item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                if (context.node(item).ty == .unknown) try coerce(context, item, .text);
+                constant = constant and isConstant(context, item);
+            }
+            n.func = .host_function;
+            n.integer = found.id;
+            n.ty = found.result;
+            n.typmod = -1;
+            n.constant = constant;
+            return true;
+        }
+
+        /// DATEADD(part, n, d) (as `d, part, n`) and DATETRUNC(part, d): a
+        /// string is read as a datetime.
+        fn tsqlDated(context: *const Context, add: bool, first: u16, rest: u16) Error!u16 {
+            var date = first;
+            const ty = context.node(date).ty;
+            if (ty == .unknown) try coerce(context, date, .timestamp) else if (value.characterType(ty)) date = try convert(context, date, .timestamp, -1, .explicit);
+            const result = context.node(date).ty;
+            if (result != .timestamp and result != .timestamptz and result != .date and result != .time) return error.UndefinedFunction;
+            if (context.node(rest).ty == .unknown) try coerce(context, rest, .text);
+            return tsqlHost(context, if (add) "tsql_adddate" else "tsql_truncdate", date, rest, result);
         }
 
         /// An assignment T-SQL converts and PostgreSQL does not: any number
@@ -8107,7 +8148,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .routine, .routine_param, .host_function => {},
                 .none => return bindRoutineCall(context, n, count) catch |err| {
-                    if (err == error.UndefinedFunction and context.session.tsql != .off and try tsqlForm(context, n)) return;
+                    if (err == error.UndefinedFunction and try tsqlForm(context, n)) return;
                     if (err == error.UndefinedFunction and try typeNameCallCast(context, n, count)) return;
                     if (err == error.UndefinedFunction and try rangeOperatorFunction(context, n, count)) return;
                     if (err == error.UndefinedFunction and try textSearchIoCall(context, n, count)) return;
@@ -11017,6 +11058,8 @@ pub fn Binder(comptime config: types.Config) type {
                     // A routine parameter is a Param, no function call
                     // (an inlined SQL body's arguments; round 16).
                     .routine_param => {},
+                    // T-SQL's own functions are pure (tsql_functions.sig).
+                    .host_function => if (n.integer < tsql_functions.first_id) return false,
                     // coerce_type runs the input function of a literal at
                     // once: 'name'::regclass is a constant.
                     .regclass_in, .regtype_in, .regnamespace_in, .regprocedure_in, .regrole_in, .regx_in => {

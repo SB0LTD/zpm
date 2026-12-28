@@ -18,6 +18,7 @@ const ast = @import("ast.sig");
 const messages = @import("messages.sig");
 const stack_guard = @import("stack_guard.sig");
 const value_module = @import("value.sig");
+const tsql_functions = @import("tsql_functions.sig");
 const temporal = @import("temporal.sig");
 const time_of_day = @import("time_of_day.sig");
 const formatting = @import("formatting.sig");
@@ -498,6 +499,7 @@ pub fn Eval(comptime config: types.Config) type {
         /// order, handed to the hook, its value converted to the call's type.
         fn hostCall(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             try stack_guard.check();
+            if (n.integer >= tsql_functions.first_id) return tsqlCall(ctx, n);
             const hook = ctx.session.host_functions orelse return error.UndefinedFunction;
             var cells: [value_module.host_function_args]V.Cell = undefined;
             var values: [value_module.host_function_args]HostValue = undefined;
@@ -511,6 +513,25 @@ pub fn Eval(comptime config: types.Config) type {
             for (cells[0..count], values[0..count]) |*cell, *slot| slot.* = try hostArgument(cell, ctx.session);
             var out: value_module.HostResult = .{};
             hook.call(hook.ptr, @intCast(n.integer), values[0..count], &out) catch |err| return hostFailure(ctx.session, err, &out);
+            return hostCell(out.value, n.ty, n.typmod, ctx.session);
+        }
+
+        /// A call of the SQL Server dialect's own function (tsql_functions.sig),
+        /// its result built in this frame.
+        noinline fn tsqlCall(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [8]V.Cell = undefined;
+            var values: [8]HostValue = undefined;
+            var count: usize = 0;
+            var item = n.b;
+            while (item != none) : (item = node(ctx, item).next) {
+                if (count == cells.len) return error.ColumnCapacity;
+                cells[count] = try eval(ctx, item);
+                count += 1;
+            }
+            for (cells[0..count], values[0..count]) |*cell, *slot| slot.* = try hostArgument(cell, ctx.session);
+            var scratch: [tsql_functions.scratch_bytes]u8 = undefined;
+            var out: value_module.HostResult = .{};
+            tsql_functions.call(@intCast(n.integer), values[0..count], &out, &scratch) catch |err| return hostFailure(ctx.session, err, &out);
             return hostCell(out.value, n.ty, n.typmod, ctx.session);
         }
 
