@@ -138,7 +138,7 @@ fn loginExtensionsAndPacketSize() !void {
     }
 }
 
-fn connect(session: *Session, db: *DB) !void {
+fn connect(session: anytype, db: anytype) !void {
     try check(try session.begin(&output) == 0);
     const pre = try session.handle(db, packet(0x12, 1, 0, &prelogin), &output);
     const prebody = try flatten(pre);
@@ -192,8 +192,9 @@ const Reader = struct {
     }
 };
 
+/// `flags`: fNullable; a plain result set adds "updatability unknown" (8).
 fn readColumn(reader: *Reader, flags: u16, kind: u8, size: ?u8, name: []const u8) !void {
-    try check(try reader.numeric(4) == 0 and try reader.numeric(2) == flags);
+    try check(try reader.numeric(4) == 0 and try reader.numeric(2) == (flags | 8));
     try check(try reader.numeric(1) == kind);
     if (size) |length| try check(try reader.numeric(1) == length);
     try check(try reader.numeric(1) == name.len);
@@ -242,7 +243,7 @@ fn typedRowsAndErrors() !void {
     try check(try reader.numeric(1) == 0x81 and try reader.numeric(2) == 4);
     // The primary key is NOT NULL; the other columns are nullable.
     for ([_]u8{ 0x26, 0xe7, 0x68, 0xe7 }, 0..) |kind, index| {
-        try check(try reader.numeric(4) == 0 and try reader.numeric(2) == @intFromBool(index != 0));
+        try check(try reader.numeric(4) == 0 and try reader.numeric(2) == (@as(u64, @intFromBool(index != 0)) | 8));
         try check(try reader.numeric(1) == kind);
         _ = try reader.take(if (kind == 0xe7) 7 else 1);
         const name_len: usize = @intCast(try reader.numeric(1));
@@ -1075,6 +1076,15 @@ const Answer = struct {
     /// The first column of every row that has an integer there.
     integers: [16]?i64 = @splat(null),
     integer_count: usize = 0,
+    /// The last result set's columns: flags, COLINFO's table and status.
+    flags: [16]u16 = @splat(0),
+    origin_tables: [16]u8 = @splat(0),
+    origin_status: [16]u8 = @splat(0),
+    /// TABNAME's tables, COLINFO's columns, ORDER's columns.
+    tables: usize = 0,
+    origins: usize = 0,
+    order: [8]u16 = @splat(0),
+    order_count: usize = 0,
 };
 const Kind = struct { token: u8 = 0, long: bool = false };
 var answer_bytes: [1 << 23]u8 = undefined;
@@ -1138,8 +1148,10 @@ fn readAnswer(source: []const u8, answer: *Answer) !void {
                 if (count == 0xffff) continue;
                 try check(count <= kinds.len);
                 columns = count;
-                for (kinds[0..columns]) |*kind| {
-                    _ = try reader.take(6);
+                for (kinds[0..columns], 0..) |*kind, index| {
+                    _ = try reader.take(4);
+                    const flags: u16 = @intCast(try reader.numeric(2));
+                    if (index < answer.flags.len) answer.flags[index] = flags;
                     kind.* = try typeInfo(&reader);
                     _ = try reader.take(@intCast(try reader.numeric(1) * 2));
                 }
@@ -1156,6 +1168,38 @@ fn readAnswer(source: []const u8, answer: *Answer) !void {
                         answer.integer_count += 1;
                     }
                 }
+            },
+            0xa4 => {
+                const end = @as(usize, @intCast(try reader.numeric(2))) + reader.pos;
+                answer.tables = 0;
+                while (reader.pos < end) : (answer.tables += 1) {
+                    const parts: usize = @intCast(try reader.numeric(1));
+                    try check(parts != 0 and parts <= 4);
+                    for (0..parts) |_| _ = try reader.take(@intCast(try reader.numeric(2) * 2));
+                }
+                try check(reader.pos == end);
+            },
+            0xa5 => {
+                const end = @as(usize, @intCast(try reader.numeric(2))) + reader.pos;
+                for (0..columns) |index| {
+                    try check(try reader.numeric(1) == index + 1);
+                    const table = try reader.numeric(1);
+                    const status: u8 = @intCast(try reader.numeric(1));
+                    try check(table <= answer.tables and (table == 0) == (status & 4 != 0));
+                    if (status & 0x20 != 0) _ = try reader.take(@intCast(try reader.numeric(1) * 2));
+                    if (index < answer.origin_status.len) {
+                        answer.origin_tables[index] = @intCast(table);
+                        answer.origin_status[index] = status;
+                    }
+                }
+                answer.origins = columns;
+                try check(reader.pos == end);
+            },
+            0xa9 => {
+                const count: usize = @intCast(try reader.numeric(2) / 2);
+                try check(count != 0 and count <= answer.order.len);
+                for (answer.order[0..count]) |*column| column.* = @intCast(try reader.numeric(2));
+                answer.order_count = count;
             },
             0xaa, 0xab => {
                 const length: usize = @intCast(try reader.numeric(2));
@@ -1198,11 +1242,11 @@ fn readAnswer(source: []const u8, answer: *Answer) !void {
 
 /// Sends one message (split into packets of the client's size) and reads
 /// the whole answer. A blocked session ends the reading.
-fn exchange(session: *Session, db: *DB, kind: u8, payload: []const u8) !Answer {
+fn exchange(session: anytype, db: anytype, kind: u8, payload: []const u8) !Answer {
     return exchangeStatus(session, db, kind, payload, 1);
 }
 
-fn exchangeStatus(session: *Session, db: *DB, kind: u8, payload: []const u8, status: u8) !Answer {
+fn exchangeStatus(session: anytype, db: anytype, kind: u8, payload: []const u8, status: u8) !Answer {
     var answer: Answer = .{};
     var used: usize = 0;
     var id: u8 = 1;
@@ -1240,7 +1284,7 @@ fn exchangeStatus(session: *Session, db: *DB, kind: u8, payload: []const u8, sta
     return answer;
 }
 
-fn batchText(session: *Session, db: *DB, query: []const u8) !Answer {
+fn batchText(session: anytype, db: anytype, query: []const u8) !Answer {
     headers(&big_request);
     for (query, 0..) |byte, index| number(big_request[22 + index * 2 ..][0..2], byte);
     return exchange(session, db, 1, big_request[0 .. 22 + query.len * 2]);
@@ -1511,6 +1555,9 @@ fn serverCursors() !void {
         try builder.int("", 0, 1);
         const opened = try exchange(session, db, 3, big_request[0..builder.pos]);
         try check(opened.errors == 0 and opened.result_sets == 1 and opened.rows == 0 and opened.output_count == 4);
+        // A read only cursor over c's key; ROWSTAT is a hidden expression.
+        try check(opened.flags[0] & 0x400c == 0x4000 and opened.flags[1] == 0 and opened.tables == 1 and opened.origins == 2);
+        try check(opened.origin_status[0] == 8 and opened.origin_status[1] == 0x14 and opened.order_count == 1 and opened.order[0] == 1);
         const cursor = opened.outputs[0].?;
         try check(cursor != 0 and opened.outputs[1].? == scroll and opened.outputs[2].? == 1);
         try check(opened.outputs[3].? == (if (scroll == 8) @as(i64, 4) else -1));
@@ -1666,6 +1713,8 @@ fn descriptions() !void {
     // SET FMTONLY: columns only, and nothing runs.
     const shape = try batchText(session, db, "SET FMTONLY ON SELECT * FROM d SET FMTONLY OFF");
     try check(shape.errors == 0 and shape.result_sets == 1 and shape.rows == 0);
+    // The columns' flags are known then, without their table.
+    try check(shape.flags[0] == 4 and shape.flags[1] == 5 and shape.tables == 0 and shape.origins == 0);
     _ = try batchText(session, db, "SET FMTONLY ON");
     const unrun = try batchText(session, db, "DELETE FROM d SET FMTONLY OFF");
     try check(unrun.errors == 0 and unrun.last_count == 0);
@@ -1679,6 +1728,239 @@ fn descriptions() !void {
         try builder.text("", text, false);
         const answer = try exchange(session, db, 3, big_request[0..builder.pos]);
         try check(answer.errors == 0 and answer.result_sets == 1 and answer.rows == 2 and answer.last_token == 0xfe);
+    }
+}
+
+/// `text` as UTF-16 in the last answer.
+fn answered(text: []const u8) bool {
+    var units: [256]u8 = undefined;
+    for (text, 0..) |byte, index| number(units[index * 2 ..][0..2], byte);
+    return std.mem.indexOf(u8, &answer_bytes, units[0 .. text.len * 2]) != null;
+}
+
+/// Browse mode: the tables, keys and order behind the columns.
+fn browseMode() !void {
+    store = .{};
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    try open(session, db, 1);
+    _ = try batchText(session, db, "CREATE TABLE b (id INT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, v INT, twice INT GENERATED ALWAYS AS (v * 2) STORED)");
+    _ = try batchText(session, db, "CREATE TABLE two (a INT, b INT, PRIMARY KEY (a, b))");
+    try check((try batchText(session, db, "INSERT INTO b (v) VALUES (5)")).errors == 0);
+    // A plain SELECT does not ask for origins and says so.
+    const plain = try batchText(session, db, "SELECT id FROM b ORDER BY id");
+    try check(plain.rows == 1 and plain.flags[0] == 8 and plain.tables == 0 and plain.origins == 0 and plain.order_count == 0);
+    const all = try batchText(session, db, "SELECT id, v AS other, twice, v + 1 AS more FROM b ORDER BY v DESC, id FOR BROWSE");
+    try check(all.errors == 0 and all.rows == 1 and all.tables == 1 and all.origins == 4);
+    try check(all.flags[0] == 0x4010 and all.flags[1] == 5 and all.flags[2] == 0x21 and all.flags[3] == 1);
+    try check(all.origin_status[0] == 8 and all.origin_status[1] == 0x20 and all.origin_status[2] == 0 and all.origin_status[3] == 4);
+    try check(all.order_count == 2 and all.order[0] == 2 and all.order[1] == 1);
+    // Half a key identifies nothing.
+    const half = try batchText(session, db, "SELECT a FROM two FOR BROWSE");
+    try check(half.errors == 0 and half.flags[0] == 4 and half.origin_status[0] == 0);
+    const whole = try batchText(session, db, "SELECT b, a FROM two FOR BROWSE");
+    try check(whole.flags[0] == 0x4004 and whole.flags[1] == 0x4004 and whole.origin_status[0] == 8 and whole.origin_status[1] == 8);
+    // SqlClient's CommandBehavior.KeyInfo writes no semicolon at the end.
+    const option = try batchText(session, db, "SET NO_BROWSETABLE ON; SELECT v FROM b SET NO_BROWSETABLE OFF");
+    try check(option.errors == 0 and option.rows == 1 and option.tables == 1 and option.flags[0] == 5);
+    try check((try batchText(session, db, "SELECT v FROM b")).tables == 0);
+    // sp_describe_first_result_set: the source only when asked for.
+    for ([_]i64{ 0, 1 }) |mode| {
+        const procedure = "sp_describe_first_result_set";
+        var builder: RpcBuilder = .{ .target = &big_request };
+        headers(&big_request);
+        builder.numeric(procedure.len, 2);
+        _ = try builder.unicode(procedure);
+        builder.numeric(0, 2);
+        try builder.text("", "SELECT id, v AS other FROM b", false);
+        try builder.text("", null, false);
+        try builder.int("", mode, 0);
+        @memset(&answer_bytes, 0);
+        const answer = try exchange(session, db, 3, big_request[0..builder.pos]);
+        try check(answer.errors == 0 and answer.rows == 2 and answered("dbo") == (mode == 1));
+    }
+}
+
+/// The batches SqlBulkCopy sends before a load: old drivers, the newest
+/// without catalog discovery, version 7 and version 8.
+fn bulkCopyBatches() !void {
+    store = .{};
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    try open(session, db, 1);
+    _ = try batchText(session, db, "CREATE TABLE copied (id INT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, name TEXT)");
+    const tail = "SET FMTONLY OFF;\nEXEC ..sp_tablecollations_100 N'[dbo].[copied]';";
+    const forms = [_][]const u8{
+        "select @@trancount; SET FMTONLY ON select * from [dbo].[copied] SET FMTONLY OFF exec ..sp_tablecollations_90 N'[dbo].[copied]'",
+        "SELECT @@TRANCOUNT;\nSET FMTONLY ON;\nSELECT * FROM [dbo].[copied];\n" ++ tail,
+        "SELECT @@TRANCOUNT;\nDECLARE @Column_Names NVARCHAR(MAX) = NULL;\n" ++
+            "IF EXISTS (SELECT TOP 1 * FROM sys.all_columns WHERE [object_id] = OBJECT_ID('sys.all_columns') AND [name] = 'graph_type')\n" ++
+            "BEGIN\n SELECT @Column_Names = COALESCE(@Column_Names + ', ', '') + QUOTENAME([name]) FROM [sys].[all_columns] WHERE [object_id] = OBJECT_ID('[dbo].[copied]');\nEND\n" ++
+            "SELECT @Column_Names = COALESCE(@Column_Names, '*');\nSET FMTONLY ON;\nEXEC(N'SELECT ' + @Column_Names + N' FROM [dbo].[copied]');\n" ++ tail,
+        "SELECT @@TRANCOUNT;\nDECLARE @Object_ID INT = OBJECT_ID('[dbo].[copied]');\nDECLARE @Column_Name_Query NVARCHAR(MAX);\nDECLARE @Column_Names NVARCHAR(MAX) = NULL;\n" ++
+            "SET @Column_Name_Query = 'SELECT 1';\nIF EXISTS (SELECT TOP 1 * FROM [sys].[all_columns])\nBEGIN\n" ++
+            "EXEC sp_executesql @Column_Name_Query, N'@Object_ID INT', @Object_ID = @Object_ID;\nEND\n" ++
+            "SET FMTONLY ON;\nEXEC(N'SELECT ' + @Column_Names + N' FROM [dbo].[copied]');\n" ++ tail,
+    };
+    for (forms) |text| {
+        const answer = try batchText(session, db, text);
+        // The count, the columns (none of their rows) and two collations.
+        try check(answer.errors == 0 and answer.result_sets == 3 and answer.rows == 3 and answer.integers[0].? == 0);
+        try check(answer.integers[1].? == 1 and answer.integers[2].? == 2 and !session.format_only);
+    }
+    // The metadata alone tells the driver which column is the identity.
+    const shape = try batchText(session, db, "SET FMTONLY ON SELECT * FROM copied SET FMTONLY OFF");
+    try check(shape.flags[0] == 0x10 and shape.flags[1] == 5);
+    // @@TRANCOUNT is the session's count.
+    try check((try batchText(session, db, "BEGIN TRAN; BEGIN TRAN; SELECT @@TRANCOUNT")).integers[0].? == 2);
+    try check((try batchText(session, db, "ROLLBACK; SELECT @@TRANCOUNT;")).integers[0].? == 0);
+    // No such table, no rows; and a batch that does more is left alone.
+    try check((try batchText(session, db, "EXEC ..sp_tablecollations_100 N'[missing]'")).rows == 0);
+    const other = "SELECT @@TRANCOUNT; DELETE FROM copied; DECLARE @Column_Names NVARCHAR(MAX); SELECT OBJECT_ID('copied') FROM sys.all_columns; " ++
+        "SET FMTONLY ON; EXEC(N'SELECT ' + @Column_Names + N' FROM copied'); SET FMTONLY OFF; EXEC ..sp_tablecollations_100 N'copied'";
+    try check((try batchText(session, db, other)).errors != 0);
+    session.format_only = false;
+}
+
+/// A connection with a T-SQL front end: a runner that plays a script and
+/// keeps what the session declared.
+const FrontDB = struct {
+    inner: DB,
+    pub const Result = DB.Result;
+    pub const runs_tsql = true;
+    pub const TsqlRunner = ScriptRunner;
+    pub fn execute(self: *FrontDB, source: []const u8, result: *Result) !void {
+        try self.inner.execute(source, result);
+    }
+    pub fn bindAuthenticatedRole(self: *FrontDB, identity: anytype) !void {
+        try self.inner.bindAuthenticatedRole(identity);
+    }
+};
+const FrontSession = tds.Session(FrontDB);
+
+const ScriptRunner = struct {
+    pub const Scratch = struct { bytes: [64]u8 };
+    const Words = struct {
+        bytes: []const u8 = "",
+        pub fn slice(self: *const Words) []const u8 {
+            return self.bytes;
+        }
+    };
+    const Failure = struct { number: i32, severity: u8, state: u8 = 1, line: u32 = 1, message: Words, procedure: Words = .{} };
+    const Event = union(enum) { rows, done: struct { count: ?u64 }, message: *const Failure, failure: *const Failure, return_status: i32, paused, finished };
+    const Kept = struct {
+        bytes: [96]u8 = undefined,
+        len: usize = 0,
+        absent: bool = false,
+        fn keep(self: *Kept, what: ?[]const u8) void {
+            const given = what orelse "";
+            self.absent = what == null;
+            self.len = @min(given.len, self.bytes.len);
+            @memcpy(self.bytes[0..self.len], given[0..self.len]);
+        }
+        fn slice(self: *const Kept) []const u8 {
+            return self.bytes[0..self.len];
+        }
+    };
+    source: Kept = .{},
+    names: [4]Kept = @splat(.{}),
+    kinds: [4]Kept = @splat(.{}),
+    values: [4]Kept = @splat(.{}),
+    count: usize = 0,
+    step: usize = 0,
+    trancount: u32 = 0,
+    failure: Failure = .{ .number = 0, .severity = 0, .message = .{} },
+
+    pub fn start(self: *ScriptRunner, _: *FrontDB, source: []const u8) void {
+        self.source.keep(source);
+        self.count = 0;
+        self.step = 0;
+    }
+    pub fn declare(self: *ScriptRunner, name: []const u8, type_text: []const u8, given: ?[]const u8) error{TooMany}!void {
+        if (self.count == self.names.len) return error.TooMany;
+        self.names[self.count].keep(name);
+        self.kinds[self.count].keep(type_text);
+        self.values[self.count].keep(given);
+        self.count += 1;
+    }
+    pub fn value(self: *const ScriptRunner, name: []const u8) ?struct { text: ?[]const u8 } {
+        for (self.names[0..self.count], self.values[0..self.count]) |*known, *kept| {
+            if (std.mem.eql(u8, known.slice(), name)) return .{ .text = if (kept.absent) null else kept.slice() };
+        }
+        return null;
+    }
+    pub fn next(self: *ScriptRunner, conn: *FrontDB, _: *Scratch, result: *FrontDB.Result) error{WouldBlock}!Event {
+        const calls = std.mem.startsWith(u8, self.source.slice(), "EXEC work");
+        const step = self.step;
+        self.step += 1;
+        if (std.mem.startsWith(u8, self.source.slice(), "EXEC broken")) {
+            if (step != 0) return .finished;
+            self.failure = .{ .number = 50001, .severity = 16, .message = .{ .bytes = "broken" } };
+            return .{ .failure = &self.failure };
+        }
+        switch (step) {
+            0 => {
+                conn.execute("SELECT 7 AS id", result) catch return .finished;
+                return .rows;
+            },
+            1 => return .{ .done = .{ .count = 1 } },
+            2 => {
+                if (!calls) return .finished;
+                self.failure = .{ .number = 0, .severity = 0, .message = .{ .bytes = "said" } };
+                return .{ .message = &self.failure };
+            },
+            3 => return .paused,
+            4 => return .{ .return_status = 5 },
+            else => {
+                if (self.count > 1) self.values[1].keep("12");
+                return .finished;
+            },
+        }
+    }
+    pub fn moreRows(_: *ScriptRunner, _: *FrontDB, _: *Scratch, _: *FrontDB.Result) bool {
+        return false;
+    }
+    pub fn cancel(_: *ScriptRunner, _: *FrontDB) void {}
+    pub fn reset(_: *ScriptRunner, _: *FrontDB) void {}
+};
+
+/// Batches and procedure calls through a T-SQL runner: its events as
+/// tokens, arguments as variables, OUTPUT values as return parameters.
+fn frontEnd() !void {
+    store = .{};
+    const db = &struct { var static_fixture: FrontDB = undefined; }.static_fixture;
+    db.* = .{ .inner = .{ .store = &store, .id = 1 } };
+    const session = &struct { var static_fixture: FrontSession = undefined; }.static_fixture;
+    session.* = .{};
+    try connect(session, db);
+    const plain = try batchText(session, db, "PRINT 'anything'");
+    try same(session.front.source.slice(), "PRINT 'anything'");
+    try check(plain.errors == 0 and plain.rows == 1 and plain.integers[0].? == 7 and plain.dones == 1 and plain.last_count == 1);
+    for ([_][]const u8{ "work", "broken" }) |procedure| {
+        var builder: RpcBuilder = .{ .target = &big_request };
+        headers(&big_request);
+        builder.numeric(procedure.len, 2);
+        _ = try builder.unicode(procedure);
+        builder.numeric(0, 2);
+        try builder.int("", -3, 0);
+        try builder.int("@b", null, 1);
+        try builder.text("@c", "it's", false);
+        const answer = try exchange(session, db, 3, big_request[0..builder.pos]);
+        const front = &session.front;
+        try check(front.count == 3 and answer.last_token == 0xfe);
+        try same(front.source.slice()[5 + procedure.len ..], " @_argument1, @b = @b OUTPUT, @c = @c");
+        try same(front.names[0].slice(), "@_argument1");
+        try same(front.kinds[0].slice(), "INT");
+        try same(front.values[0].slice(), "-3");
+        try same(front.kinds[2].slice(), "NVARCHAR(MAX)");
+        try same(front.values[2].slice(), "it's");
+        if (procedure.len == 4) {
+            try check(answer.errors == 0 and answer.rows == 1 and answer.infos == 1 and answer.status.? == 5);
+            try check(answer.output_count == 1 and answer.outputs[0].? == 12 and answer.last_flags & 2 == 0);
+        } else {
+            try check(answer.first_error == 50001 and answer.errors == 1 and answer.output_count == 0 and answer.last_flags & 2 != 0);
+            try check(front.values[1].absent);
+        }
     }
 }
 
@@ -1914,6 +2196,9 @@ pub fn main(init: std.process.Init) !void {
     try attentionAndSavepoints();
     try answersInParts();
     try descriptions();
+    try browseMode();
+    try bulkCopyBatches();
+    try frontEnd();
     var buffer: [256]u8 = undefined;
     const report = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"tds\",\"pass\":true,\"assertions\":{d},\"fuzz_inputs\":{d}}}\n", .{ assertions, fuzz_inputs });
     try std.Io.File.stdout().writeStreamingAll(init.io, report);
