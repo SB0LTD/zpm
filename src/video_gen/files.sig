@@ -125,6 +125,19 @@ pub const Gguf = struct {
             self.count += 1;
         }
     }
+    /// Some builds put something of their own before every name, such as
+    /// "net.": it is what stands before `known` there, and goes away.
+    pub fn bare(self: *Gguf, known: []const u8) void {
+        if (self.find(known) != null) return;
+        const before = for (self.list[0..self.count]) |*e| {
+            if (!std.mem.endsWith(u8, e.name, known)) continue;
+            const front = e.name[0 .. e.name.len - known.len];
+            if (front[front.len - 1] == '.') break front;
+        } else return;
+        for (self.list[0..self.count]) |*e| if (std.mem.startsWith(u8, e.name, before)) {
+            e.name = e.name[before.len..];
+        };
+    }
     fn find(self: *const Gguf, name: []const u8) ?*const Entry {
         for (self.list[0..self.count]) |*e| if (std.mem.eql(u8, e.name, name)) return e;
         return null;

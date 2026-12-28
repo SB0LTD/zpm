@@ -122,6 +122,7 @@
     {"id": "hold", "name": "How closely it is followed", "help": "The film, or the pictures to go by. 1 is what the model was taught with; lower leaves more to the words, 0 looks at neither.", "kind": "number", "min": 0, "max": 2, "step": 0.05, "usual": 1},
     {"id": "memory", "name": "Memory", "help": "Automatic keeps as many of the model's layers on the graphics card as the size and length of the clip leave room for. Low sends all of them there for each step: it takes less of its memory and more time.", "kind": "choice", "choices": ["Automatic", "Low"]},
     {"id": "anyway", "name": "Go on without enough memory", "help": "Takes more of the graphics card's memory than is free, which Windows then lends from main memory: that can be very slow.", "kind": "toggle"},
+    {"id": "transformer_file", "name": "File of the clip model", "help": "Another build of the same model, as a GGUF file of 6, 8, 16 or 32 bits a weight. Empty: transformer.gguf in the model's folder.", "kind": "text"},
     {"id": "shift", "name": "Shift", "help": "Higher spends more steps on the movement and the layout, lower on the details.", "kind": "number", "min": 1, "max": 20, "step": 0.5, "usual": 16},
     {"id": "step_cache", "name": "Leave out steps", "help": "0 works out every step. Otherwise a step that would change about the same as the last one is left out for the most part: 0.05 is careful, 0.2 is fast and coarser. Takes up to 3 GB of main memory.", "kind": "number", "min": 0, "max": 0.5, "step": 0.01, "usual": 0}
    ]

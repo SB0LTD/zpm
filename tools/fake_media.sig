@@ -21,8 +21,10 @@
 //!   silence         a transcript without a word
 //!
 //! It knows two options of the studio's own picture engine: with "anyway" a
-//! run that would "fail" goes on, and "memory" and "loras" stand in what it
-//! says of the loaded model. "--card N" is the card it names there.
+//! run that would "fail" goes on, and "memory", "loras" and
+//! "transformer_file" stand in what it says of the loaded model. A model with
+//! "universe" in its id begins with a picture and makes the sound along with
+//! it, as the studio's own does. "--card N" is the card it names there.
 const std = @import("std");
 const media = @import("media_protocol");
 const stdio = @import("engine_stdio");
@@ -188,6 +190,10 @@ fn option(r: *const media.Run, comptime id: []const u8) []const u8 {
     return rest[0 .. std.mem.findAny(u8, rest, ",}") orelse rest.len];
 }
 
+/// Whether the model makes sound along with the clip.
+fn hears(r: *const media.Run) bool {
+    return r.task == .video and std.mem.find(u8, r.model, "universe") != null;
+}
 /// What came of the fields that only sound has, in words.
 fn tell(r: *const media.Run) !void {
     const S = struct {
@@ -201,6 +207,7 @@ fn tell(r: *const media.Run) !void {
     if (r.seconds) |x| try b.print(", {d} s", .{x});
     if (r.strength) |x| try b.print(", change {d}", .{x});
     if (r.task == .edit_speech) try b.print(", now: {s}", .{r.voice_text});
+    inline for (.{ "shift", "sound_shift", "sounds", "speech", "speech_language" }) |id| if (option(r, id).len != 0) try b.print(", {s} {s}", .{ id, option(r, id) });
     try say(.{ .note = .{ .id = r.id, .text = b.buffered() } });
 }
 
@@ -222,6 +229,7 @@ fn run(r: *const media.Run) !void {
         var f = files.File.openReadOnly(file) catch return refuse(r, .input_invalid, "An input file can not be read.");
         f.close();
     };
+    if (hears(r) and r.source.len == 0) return refuse(r, .input_invalid, "This model begins with a picture: give the first one.");
     var path: [1200]u8 = undefined;
     if (r.task == .video and r.workflow == .transform) {
         const n = pictures(r.source);
@@ -310,7 +318,7 @@ fn one(r: *const media.Run, item: u32, path: *[1200]u8) !void {
                 try pattern(p, wide, high, r.prompt, seed, 1, @as(f32, @floatFromInt(i)) * 0.12);
             }
             // Some engines make the sound along with the pictures.
-            if (asked(r, .audible)) try tone(try std.fmt.bufPrint(path, "{s}\\audio.wav", .{out}), n * 1000 / @as(u64, @intFromFloat(fps)), r.prompt, seed);
+            if (asked(r, .audible) or hears(r)) try tone(try std.fmt.bufPrint(path, "{s}\\audio.wav", .{out}), n * 1000 / @as(u64, @intFromFloat(fps)), r.prompt, seed);
             try say(.{ .result = .{ .id = r.id, .item = item, .kind = .frames, .path = out, .seed = seed, .fps = fps, .frames = n } });
         },
         .transcribe => {
@@ -364,6 +372,7 @@ fn load(r: *const media.Run) !void {
     facts.add(.{ .name = "Runs on", .value = if (card() == 0) "Test graphics card" else "Best graphics card" }) catch unreachable;
     facts.add(.{ .name = "Memory", .value = memory }) catch unreachable;
     facts.add(.{ .name = "LoRA", .value = loras }) catch unreachable;
+    if (option(r, "transformer_file").len != 0) facts.add(.{ .name = "Model file", .value = option(r, "transformer_file") }) catch unreachable;
     facts.add(.{ .name = "Attention", .value = "asked for a kind that this test engine does not have, so it uses the usual one" }) catch unreachable;
     try say(e);
 }

@@ -358,6 +358,7 @@ pub const Transformer = struct {
             try self.other.open(bytes);
             try f.openOther(&self.other.index, &self.other_names, convert.wanName);
         }
+        f.bare("patch_embedding.weight");
         const in = try f.shape("patch_embedding.weight");
         if (in.len != 5) return weights.wrong("patch_embedding.weight has {d} dimensions", .{in.len});
         self.width = @intCast(in[0]);
