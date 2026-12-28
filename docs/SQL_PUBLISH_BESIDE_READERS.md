@@ -66,6 +66,13 @@ reader of that table is in, and snapshots that outlive a statement are
 registered (`snapshotPoints`). A reader that stays in cannot reach a slot of
 a table it does not read.
 
+So a long read of one table does not fill another. An UPDATE takes no row
+slot, and its commit frees the versions it replaced (64 at most; a bulk
+update's others are freed when the table next runs short). A single-row
+workload holds one version per row and one per update not published yet. A
+registered snapshot keeps the one version of each row it can see, however
+many commits follow.
+
 ## Staged commits
 
 With group commit a record is flushed first and published afterwards.
