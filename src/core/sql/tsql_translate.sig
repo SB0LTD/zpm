@@ -62,8 +62,10 @@ pub const Out = struct {
         self.len += value.len;
     }
 
-    /// The text from `mark` on moves before the text from `at` on.
-    pub fn moveBefore(self: *Out, at: usize, mark: usize) void {
+    /// The text from `mark` on moves before the text from `at` on, a space
+    /// between them.
+    pub fn moveBefore(self: *Out, at: usize, mark: usize) error{OutputFull}!void {
+        if (self.bytes[at] != ' ' and self.bytes[self.len - 1] != ' ') try self.raw(" ");
         std.mem.rotate(u8, self.bytes[at..self.len], mark - at);
     }
 
@@ -227,6 +229,8 @@ pub fn Translator(comptime Host: type) type {
         definition_bytes: [4096]u8 = undefined,
         /// The FROM clause an UPDATE or DELETE reads its rows from.
         from_position: usize = 0,
+        /// FOR BROWSE: the client asks where the columns come from.
+        browse: bool = false,
 
         // ---- small helpers --------------------------------------------------
 
@@ -267,6 +271,7 @@ pub fn Translator(comptime Host: type) type {
             self.computed_count = 0;
             self.computed_next = 0;
             self.from_position = 0;
+            self.browse = false;
         }
 
         pub fn source(self: *const Self) []const u8 {
@@ -351,8 +356,8 @@ pub fn Translator(comptime Host: type) type {
 
         // ---- names ----------------------------------------------------------
 
-        /// Reads `[server.][database.][schema.]name`, `database..name` or
-        /// `@name`.
+        /// Reads `[server.][database.][schema.]name`, `database..name`,
+        /// `..name` or `@name`.
         pub fn object(self: *Self, buffer: *NameBuffer) Error!Object {
             const src = self.lx.source;
             var parts: [4][]const u8 = undefined;
@@ -362,15 +367,16 @@ pub fn Translator(comptime Host: type) type {
             while (true) {
                 if (count == parts.len) return error.Syntax;
                 if (count == 3) return self.unsupported("a linked server name");
+                if (token.symbol(src, ".")) {
+                    // `a..b`, `..b`: the part between is the default one.
+                    parts[count] = "";
+                    count += 1;
+                    token = try self.lx.next();
+                    continue;
+                }
                 parts[count] = try lexer.nameOf(token, src, &buffer[count]);
                 count += 1;
                 if (!try self.lx.takeSymbol(".")) break;
-                if (try self.peekSymbol(".")) {
-                    if (count == parts.len) return error.Syntax;
-                    parts[count] = "";
-                    count += 1;
-                    try self.lx.expectSymbol(".");
-                }
                 token = try self.lx.next();
             }
             return .{
@@ -1505,7 +1511,12 @@ pub fn Translator(comptime Host: type) type {
                         try self.lx.expectSymbol(")");
                         return;
                     };
-                    try self.identityOf(table, "pg_sequence_last_value");
+                    // Before the first row it is the seed.
+                    try self.put("COALESCE (");
+                    try self.identityOf(table, "pg_sequence_last_value", "");
+                    try self.put(",");
+                    try self.identityOf(table, "( pg_sequence_parameters", ").start_value");
+                    try self.put(")");
                 },
                 .session_context => {
                     try self.put("current_setting ( 'tsql_context.' || lower (");
@@ -1525,9 +1536,9 @@ pub fn Translator(comptime Host: type) type {
             self.shape = .other;
         }
 
-        /// The identity column's sequence through `call`, as numeric(38, 0).
-        pub fn identityOf(self: *Self, table: usize, call: []const u8) Error!void {
-            return writeIdentity(self.host, self.out, table, call);
+        /// `call` of the identity column's sequence, as numeric(38, 0).
+        pub fn identityOf(self: *Self, table: usize, call: []const u8, after: []const u8) Error!void {
+            return writeIdentity(self.host, self.out, table, call, after);
         }
 
         /// Skips one value, up to a "," or ")" outside parentheses.
@@ -1921,6 +1932,7 @@ pub fn Translator(comptime Host: type) type {
             if (try self.peekIs("FOR") and (try self.lx.second()).is(self.lx.source, "BROWSE")) {
                 _ = try self.lx.next();
                 _ = try self.lx.next();
+                self.browse = true;
             }
             try self.skipOption();
             self.derived_end = block.item_end;
@@ -1939,9 +1951,11 @@ pub fn Translator(comptime Host: type) type {
                 try self.put("LIMIT ( SELECT CAST ( ceil ( count (*) * (");
                 try self.again(position, topValue);
                 try self.put(") / 100.0 ) AS bigint ) FROM (");
-                const length = body_end - body;
+                // CREATE TABLE ... AS of an INTO is not part of the query.
+                const from = if (self.into) @max(body, self.into_start + self.into_length) else body;
+                const length = body_end - from;
                 if (length > self.out.bytes.len - self.out.len) return error.OutputFull;
-                @memcpy(self.out.bytes[self.out.len..][0..length], self.out.bytes[body..body_end]);
+                @memcpy(self.out.bytes[self.out.len..][0..length], self.out.bytes[from..body_end]);
                 self.out.len += length;
                 return self.put(") AS _all )");
             }
@@ -2012,9 +2026,9 @@ pub fn Translator(comptime Host: type) type {
                 try self.put(if (temporary(name)) "CREATE TEMPORARY TABLE" else "CREATE TABLE");
                 try self.tableName(name);
                 try self.put("AS");
+                try self.out.moveBefore(start, mark);
                 self.into_start = start;
                 self.into_length = self.out.len - mark;
-                self.out.moveBefore(start, mark);
                 self.into = true;
             }
             const sources = self.source_count;
@@ -2038,7 +2052,7 @@ pub fn Translator(comptime Host: type) type {
                 const mark = self.out.len;
                 try self.put(name[0..item.alias_len]);
                 try self.out.raw(".ctid AS _ctid ,");
-                self.out.moveBefore(address_mark, mark);
+                try self.out.moveBefore(address_mark, mark);
             }
             if (try self.lx.take("WHERE")) {
                 try self.put("WHERE");
@@ -2593,7 +2607,7 @@ pub fn Translator(comptime Host: type) type {
                 try self.put(", _u._v AS");
                 try self.columnName(null, value);
                 try self.put("FROM");
-                self.out.moveBefore(start, end);
+                try self.out.moveBefore(start, end);
                 try self.put("AS _p CROSS JOIN LATERAL ( VALUES");
                 var items: Lexer = .{ .source = src, .position = list };
                 try items.expectSymbol("(");
@@ -2652,7 +2666,7 @@ pub fn Translator(comptime Host: type) type {
                     if (!try items.takeSymbol(",")) break;
                 }
                 try self.put("FROM");
-                self.out.moveBefore(start, end);
+                try self.out.moveBefore(start, end);
                 try self.put("AS _p");
                 if (groups != 0) {
                     try self.put("GROUP BY");
@@ -2825,7 +2839,7 @@ pub fn Translator(comptime Host: type) type {
             if (wrapped) try self.put("|| ']'");
             if (rooted) try self.put("|| '}'");
             try self.put("AS \"JSON_F52E2B61-18A1-11d1-B105-00805F49916B\" FROM (");
-            self.out.moveBefore(start, end);
+            try self.out.moveBefore(start, end);
             try self.put(") AS _j");
             if (self.depth == 1) try self.put("HAVING count (*) > 0");
         }
@@ -3325,7 +3339,7 @@ pub fn Translator(comptime Host: type) type {
                 } else try self.assignedSkip(assigned);
                 if (!try self.lx.takeSymbol(",")) break;
             }
-            self.out.moveBefore(address_mark, list_mark);
+            try self.out.moveBefore(address_mark, list_mark);
             if (limit.position != null) try self.limitClause(.{ .limit = limit }, address_mark);
             try self.put(") AS _s WHERE _t.ctid = _s._c");
             // UPDATE t AS _t SET ...
@@ -3348,7 +3362,7 @@ pub fn Translator(comptime Host: type) type {
                 if (!try self.lx.takeSymbol(",")) break;
                 try self.put(",");
             }
-            self.out.moveBefore(head, update_mark);
+            try self.out.moveBefore(head, update_mark);
             self.lx.position = end;
             try self.skipOption();
             return .{ .rows = try self.returning(output, start) };
@@ -3483,14 +3497,14 @@ pub fn Translator(comptime Host: type) type {
             const mark = self.out.len;
             try self.put(qualifier[0..target.alias_len]);
             try self.out.raw(if (target.cte != null) "._ctid" else ".ctid");
-            self.out.moveBefore(list, mark);
+            try self.out.moveBefore(list, mark);
             if (limit.position != null) try self.limitClause(.{ .limit = limit }, list);
             try self.put(")");
             const delete = self.out.len;
             try self.put("DELETE FROM");
             try self.baseName(table, name);
             try self.put("AS _t");
-            self.out.moveBefore(head, delete);
+            try self.out.moveBefore(head, delete);
             try self.skipOption();
             return .{ .rows = try self.returning(output, start) };
         }
@@ -3636,8 +3650,9 @@ const windows_zones = [_][2][]const u8{
     .{ "Egypt Standard Time", "Africa/Cairo" },
 };
 
-/// The identity column of `table` through its sequence and `call`.
-pub fn writeIdentity(host: anytype, out: *Out, table: usize, call: []const u8) Error!void {
+/// The identity column of `table` through its sequence: `call`(sequence)
+/// `after`.
+pub fn writeIdentity(host: anytype, out: *Out, table: usize, call: []const u8, after: []const u8) Error!void {
     var index: usize = 0;
     while (host.column(table, index)) |column| : (index += 1) if (column.identity) {
         try out.put("CAST (");
@@ -3658,7 +3673,9 @@ pub fn writeIdentity(host: anytype, out: *Out, table: usize, call: []const u8) E
         try out.string(text.text());
         try out.put(",");
         try out.string(column.name);
-        return out.put(") AS regclass ) ) AS numeric ( 38 , 0 ) )");
+        try out.put(") AS regclass ) )");
+        try out.put(after);
+        return out.put("AS numeric ( 38 , 0 ) )");
     };
     try out.put("CAST ( NULL AS numeric )");
 }
