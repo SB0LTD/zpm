@@ -382,6 +382,23 @@ pub fn Session(comptime DB: type) type {
             return self.state == .prelogin and self.message_len == 0 and self.encryption == .offered;
         }
 
+        /// PRELOGIN and LOGIN7 did not complete within the server's time
+        /// limit: one ERROR token under the number SQL Server logs for a
+        /// login that timed out (17830). The session is closed; the owner
+        /// sends the packet and closes the connection.
+        pub fn loginTimeout(self: *Self, out: []u8) Error!usize {
+            if (self.state != .prelogin and self.state != .login) return error.InvalidState;
+            var writer: Writer = .{ .out = out, .packet_size = self.packet_size };
+            try writer.open();
+            try writer.failure(17830, "The login did not complete within the server's login time limit; the connection has been closed.");
+            writer.seal(true);
+            self.state = .closed;
+            // A partly received LOGIN7 holds the obfuscated password.
+            std.crypto.secureZero(u8, self.message[0..self.message_len]);
+            self.message_len = 0;
+            return writer.pos;
+        }
+
         fn prelogin(self: *Self, source: []const u8, writer: *Writer, reply: *Reply) Error!bool {
             var position: usize = 0;
             var encryption: u8 = 2;
