@@ -614,8 +614,13 @@ def cards():
     # Other things to learn, with copies.
     for form, more in ("preference", dict(method="preference", preference_method="dpo", beta=0.1)), ("labelled", dict(method="preference", preference_method="kto", beta=0.1)), ("pairs", {}):
         one, l = (go(ways, n, more | dict(batch_size=4, evaluate_every=0.5), form=form, held=True) for ways, n in (({}, 0), (dict(devices="copies"), 2)))
-        print(f"  {form}: {l[0]}, on one card {one[0]}"); assert near(l[0], one[0], 5e-3)
-        e, w = ([x["loss"] for x in only(o[2], "evaluation")] for o in (l, one)); print(f"    held out: {e}, on one card {w}"); assert near(e, w, 5e-3)
+        # Two lines a copy: added up in another order, so the last bits differ, and AdamW makes a whole step of the smallest
+        # gradient. After one step no weight is off by 1e-6 (measured), after three the loss by half a percent.
+        print(f"  {form}: {l[0]}, on one card {one[0]}"); assert near(l[0][:2], one[0][:2], 1e-5) and near(l[0], one[0], 2e-2)
+        # A line for each copy: the same order, the same bytes.
+        each = go(dict(devices="copies"), 4, more | dict(batch_size=4, evaluate_every=0.5), form=form, held=True); print(f"    a line for each copy: {'the same bytes' if each[1] == one[1] else 'other bytes'}")
+        if form != "pairs": assert each[0] == one[0] and each[1] == one[1]
+        e, w = ([x["loss"] for x in only(o[2], "evaluation")] for o in (l, one)); print(f"    held out: {e}, on one card {w}"); assert near(e, w, 2e-2)
     # What cannot be, in words.
     for ways, n, word in (dict(devices="custom", layout=""), 2, "for example"), (dict(devices="custom", layout="copies=3"), 2, "takes 3"), (dict(devices="custom", layout="tensor=2"), 2, "cannot be shared out"), (dict(devices="copies", batch_size=1), 2, "line of its own"), (dict(devices="copies", shard_table=True), 2, "word table"), (dict(devices="sharded", shard_table=True), 2, "Full"):
         code, out = run(make("cards", usual | ways | dict(cards=["0"] * n))); print("  ", out[-1].get("message")); assert code == 1 and word in out[-1]["message"], out[-1]
