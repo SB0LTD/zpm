@@ -141,16 +141,19 @@ fn ready(job: *Job, which: usize, dialect: Dialect) !void {
     errdefer engine.loaded.drop();
     const from = engine.now();
     const folder = try engine.folderOf(job, which);
-    var file: [2][32]u8 = undefined;
+    // (their names are told when something is wrong with them)
+    const Names = struct {
+        var file: [2][32]u8 = undefined;
+    };
     const files = [_][]const u8{
-        std.fmt.bufPrint(&file[0], "{t}.safetensors", .{dialect}) catch unreachable,
-        std.fmt.bufPrint(&file[1], "{t}.txt", .{dialect}) catch unreachable,
+        std.fmt.bufPrint(&Names.file[0], "{t}.safetensors", .{dialect}) catch unreachable,
+        std.fmt.bufPrint(&Names.file[1], "{t}.txt", .{dialect}) catch unreachable,
         dialects.sounder_name,
     };
     var bytes: [3][]const u8 = undefined;
     try engine.openFiles(job, folder, &files, &bytes);
     try say(.{ .loading = .{ .fraction = 0 } });
-    maker.read(.{ .painter = bytes[0], .painter_name = @tagName(dialect), .letters = bytes[1], .letters_name = "the list of letters", .sounder = bytes[2] }) catch |err| return failed(job, err);
+    maker.read(.{ .painter = bytes[0], .painter_name = files[0], .letters = bytes[1], .letters_name = files[1], .sounder = bytes[2] }) catch |err| return failed(job, err);
     const need = maker.need(&engine.pool, !engine.on_processor) catch |err| return failed(job, err);
     maker.whole = need;
     if (engine.on_processor) {
