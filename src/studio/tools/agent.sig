@@ -17,6 +17,11 @@
 //! may start already. Their results may come in any order and still stand in
 //! the order of the calls.
 //!
+//! An answer that reached its longest length is no end. Text goes on where it
+//! stopped (`Ask.on`), as long as every round brings something. A call that
+//! was not finished is not carried out: the model hears so, and writes it in
+//! parts.
+//!
 //! Tool output enters `messages()` as the content of tool messages and
 //! nothing else: it is never parsed for calls and never reaches the policy.
 const std = @import("std");
@@ -93,21 +98,37 @@ pub const Reason = enum {
     out_of_room,
     /// The same call again and again, with nothing changed in between.
     repeating,
+    /// The same call was cut off again and again: it is longer than a reply.
+    cut_call,
+    /// Every reply reached its longest length, and the last ones brought
+    /// nothing new.
+    no_progress,
 
     /// It stopped at a limit and not at an end: the reply can be gone on
     /// with as it is.
     pub fn canGoOn(self: Reason) bool {
         return switch (self) {
-            .call_limit, .turn_limit, .time_limit, .repeating, .cut_off => true,
+            .call_limit, .turn_limit, .time_limit, .repeating, .cut_off, .cut_call, .no_progress => true,
             .answered, .cancelled, .broken_calls, .out_of_room => false,
         };
     }
 };
 
 pub const Run = struct { id: u64, tool: *const Tool, arguments: []const u8, deadline_ms: i64 };
+pub const Ask = struct {
+    /// False: ask for an answer with no tools offered.
+    tools: bool,
+    /// Its answer reached the longest length: ask for more of the same one.
+    /// It is not among `messages()` yet; `modelAnswer` wants the whole of it,
+    /// what came before with what comes now.
+    on: bool = false,
+    /// It only thought: this time it is to answer at once.
+    brisk: bool = false,
+    /// With the longest reply there is room for.
+    wide: bool = false,
+};
 pub const Step = union(enum) {
-    /// `tools` false: ask for an answer with no tools offered.
-    ask_model: struct { tools: bool },
+    ask_model: Ask,
     run: Run,
     /// The question with this id is open in the policy.
     wait: u64,
@@ -122,6 +143,8 @@ pub const Answer = struct {
     text: []const u8,
     reasoning: []const u8 = "",
     stop: enum { stop, length, cancelled } = .stop,
+    /// How long it was, in tokens. 0: not known.
+    tokens: u32 = 0,
 };
 
 pub const Result = struct {
@@ -155,6 +178,10 @@ pub const max_rows = 256;
 const max_messages = 2 * max_rows;
 /// Model turns whose results stay whole while older ones become one line.
 const recent_turns = 4;
+/// So often is the model told that a call was too long, whatever call it is.
+const max_cuts = 6;
+/// Text that a round has to bring at least, in bytes.
+const some_text = 8;
 /// One call that brought nothing new, and how often.
 const Again = struct { key: u64 = 0, count: u32 = 0 };
 
@@ -204,6 +231,26 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
         stuck: bool = false,
         /// Calls of this reply that `rows` no longer has.
         gone: u32 = 0,
+        /// What the last step that asked the model wants.
+        asking: Ask = .{ .tools = true },
+        /// How much text this answer had when it was last gone on with, and
+        /// the rounds since that brought none.
+        went: usize = 0,
+        idle: u8 = 0,
+        /// The call that was cut off last, how often in a row, and all of
+        /// them, less the answers whose calls were whole.
+        cut_key: u64 = 0,
+        cut_same: u8 = 0,
+        cut_name: [128]u8 = undefined,
+        cut_name_n: usize = 0,
+        cuts: u8 = 0,
+        /// What the model has to hear before it is asked again.
+        words: [1400]u8 = undefined,
+        words_n: usize = 0,
+        /// The same for the app, which has not asked for it yet.
+        unheard: usize = 0,
+        /// It was cut too often: the reply ends once the calls before it ran.
+        hopeless: bool = false,
         /// The user's own words about the call they refuse next; set before
         /// `poll`, used once.
         denial: []const u8 = "",
@@ -235,6 +282,16 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
             self.changed();
             self.stuck = false;
             self.gone = 0;
+            self.asking = .{ .tools = true };
+            self.went = 0;
+            self.idle = 0;
+            self.cut_key = 0;
+            self.cut_same = 0;
+            self.cut_name_n = 0;
+            self.cuts = 0;
+            self.words_n = 0;
+            self.unheard = 0;
+            self.hopeless = false;
         }
 
         pub fn begin(self: *Self, chat: u64, now: i64) Step {
@@ -268,20 +325,96 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
                 return self.askModel(now);
             }
             self.broken = 0;
+            if (self.parser.cut) |what| return self.cutCall(what, answer, now);
             if (calls.len == 0) {
+                const why: Reason = if (answer.stop == .length) (self.goOn(answer.text, now) orelse return self.current()) else self.limited orelse .answered;
                 if (!self.say(.{ .role = .assistant, .content = self.parser.content, .reasoning = answer.reasoning })) return self.finish(.out_of_room);
                 // An answer without tools because a limit came is not the end
                 // of the work: the person is told, and can go on.
-                return self.finish(if (answer.stop == .length) .cut_off else self.limited orelse .answered);
+                return self.finish(why);
             }
             if (self.last_turn) {
                 // It was offered no tools; the text before the call stands.
                 if (!self.say(.{ .role = .assistant, .content = self.parser.content, .reasoning = answer.reasoning })) return self.finish(.out_of_room);
                 return self.finish(.call_limit);
             }
+            // (a call of the tool that was too long: it does it in parts now)
+            for (calls) |*c| if (std.mem.eql(u8, c.name, self.cut_name[0..self.cut_name_n])) {
+                self.cut_same = 0;
+            };
+            self.cuts -|= 1;
             if (!self.addCalls(calls, answer.reasoning)) return self.finish(.out_of_room);
             self.phase = .calls;
             return self.next(now);
+        }
+
+        /// The answer has no call and reached its longest length. Null: the
+        /// model is asked to go on in it. Else why it ends here.
+        fn goOn(self: *Self, text: []const u8, now: i64) ?Reason {
+            const limits = self.options.limits;
+            const n = std.mem.trim(u8, text, " \t\r\n").len;
+            const brought = n >= self.went + some_text;
+            if (brought) self.idle = 0 else self.idle += 1;
+            if (self.idle > 2 or (brought and circling(text))) return .no_progress;
+            // Rounds of one answer are one turn, except where nobody watches.
+            const counts = self.options.unattended;
+            if ((counts and self.turns >= limits.turns) or self.spent(now) >= limits.total_ms) return .cut_off;
+            self.went = n;
+            if (counts) self.turns += 1;
+            self.asking = .{ .tools = !self.last_turn, .on = true, .brisk = self.idle != 0, .wide = self.idle > 1 };
+            return null;
+        }
+
+        /// The answer ended inside a call. That one is not carried out; those
+        /// before it are, once.
+        fn cutCall(self: *Self, what: repair.Cut, answer: Answer, now: i64) Step {
+            const calls = self.parser.list();
+            const key = cutKey(what);
+            self.cut_same = if (key == self.cut_key) self.cut_same + 1 else 1;
+            self.cut_key = key;
+            // (`validName` has at most as many)
+            self.cut_name_n = @min(what.name.len, self.cut_name.len);
+            @memcpy(self.cut_name[0..self.cut_name_n], what.name[0..self.cut_name_n]);
+            self.cuts += 1;
+            // (it did a part before this one: it is on its way)
+            for (calls) |*c| if (std.mem.eql(u8, c.name, what.name)) {
+                self.cut_same = 1;
+                self.cuts = 1;
+            };
+            const over = self.cut_same > 2 or self.cuts > max_cuts;
+            self.setWords(what, answer.tokens);
+            if (calls.len == 0 or self.last_turn) {
+                const content = if (self.parser.content.len != 0) self.parser.content else cut_here;
+                if (!self.say(.{ .role = .assistant, .content = content, .reasoning = answer.reasoning })) return self.finish(.out_of_room);
+                if (self.last_turn) return self.finish(self.limited orelse .call_limit);
+                if (over) return self.finish(.cut_call);
+                return self.askModel(now);
+            }
+            self.hopeless = over;
+            if (!self.addCalls(calls, answer.reasoning)) return self.finish(.out_of_room);
+            self.phase = .calls;
+            return self.next(now);
+        }
+        fn setWords(self: *Self, what: repair.Cut, tokens: u32) void {
+            var w: services.text.Builder = .{ .buf = &self.words };
+            // (it holds the longest there can be)
+            putWords(&w, what, tokens) catch {};
+            self.words_n = w.len;
+            self.unheard = w.len;
+        }
+
+        /// What the model was told about a call that was cut off, once: for
+        /// the app's own history. To be asked for after each step.
+        pub fn takeWords(self: *Self) ?[]const u8 {
+            if (self.unheard == 0) return null;
+            defer self.unheard = 0;
+            return self.words[0..self.unheard];
+        }
+        /// The app begins the model's turn anew: nothing is gone on with.
+        pub fn anew(self: *Self) void {
+            self.went = 0;
+            self.idle = 0;
+            self.asking = .{ .tools = !self.last_turn };
         }
 
         /// The app is not content with an answer: it stands, `words` are said
@@ -363,8 +496,8 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
                             self.rules.audit.note(self.callOf(tool, row, now), .{ .answer = .allow, .why = row.decision.?.why, .risk = row.decision.?.risk }, .answered, row.repaired);
                             // The definition may have changed while waiting,
                             // or the tool may have been switched off.
-                            const anew = self.rules.decide(self.callOf(tool, row, now));
-                            if (tool.fingerprint != request.fingerprint or anew.answer == .deny) {
+                            const verdict_now = self.rules.decide(self.callOf(tool, row, now));
+                            if (tool.fingerprint != request.fingerprint or verdict_now.answer == .deny) {
                                 self.rules.done(self.question);
                                 self.question = 0;
                                 if (!self.settle(row, .denied, "The tool changed while it was waiting. It did not run.", now)) return self.finish(.out_of_room);
@@ -543,6 +676,7 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
                 }
             }
             if (self.stuck) return self.finish(.repeating);
+            if (self.hopeless) return self.finish(.cut_call);
             return self.askModel(now);
         }
 
@@ -556,6 +690,11 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
 
         fn askModel(self: *Self, now: i64) Step {
             const limits = self.options.limits;
+            const told = self.words_n;
+            if (told != 0) {
+                self.words_n = 0;
+                if (!self.say(.{ .role = .user, .content = self.words[0..told] })) return self.finish(.out_of_room);
+            }
             if (self.spent(now) >= limits.total_ms and self.turns > 0) {
                 if (self.last_turn) return self.finish(.time_limit);
                 self.last_turn = true;
@@ -568,7 +707,11 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
             }
             self.turns += 1;
             self.phase = .model;
-            return .{ .ask_model = .{ .tools = !self.last_turn } };
+            self.went = 0;
+            self.idle = 0;
+            // (the second time the same call was too long)
+            self.asking = .{ .tools = !self.last_turn, .wide = told != 0 and self.cut_same > 1 };
+            return .{ .ask_model = self.asking };
         }
 
         fn start(self: *Self, row: *Row, tool: *const Tool, arguments: []const u8, now: i64) Step {
@@ -593,7 +736,7 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
         /// What to do now, repeated for a caller that lost track.
         fn current(self: *const Self) Step {
             return switch (self.phase) {
-                .model => .{ .ask_model = .{ .tools = !self.last_turn } },
+                .model => .{ .ask_model = self.asking },
                 .waiting => .{ .wait = self.question },
                 .running, .calls => run: {
                     const row = &self.rows[self.row_at];
@@ -849,7 +992,54 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
     };
 }
 
+/// What an answer says that had nothing but a call that was cut off.
+pub const cut_here = "[A call was cut off here.]";
 const unchanged = "[You made this same call before in this reply, and nothing has changed since. The same result again:]\n";
+
+fn putWords(w: *services.text.Builder, what: repair.Cut, tokens: u32) services.text.Builder.Error!void {
+    try w.put("Your call");
+    if (what.name.len != 0) {
+        try w.put(" of ");
+        try w.put(what.name);
+    }
+    if (what.path.len != 0) {
+        try w.put(" (path ");
+        try w.put(what.path);
+        try w.put(")");
+    }
+    try w.put(" was cut off");
+    if (tokens != 0) {
+        try w.put(" after ");
+        try w.number(tokens);
+        try w.put(" tokens, the longest this reply could be");
+    } else try w.put(", because the reply reached its longest length");
+    try w.put(". It was not carried out, and nothing of it was kept. ");
+    try w.put(if (std.mem.eql(u8, what.name, "write_file"))
+        "Write a long file in parts: first write_file with the first part only, then write_file with the same path and append true for each further part, every part in a call of its own. Keep each part well below the length that was too much."
+    else if (std.mem.eql(u8, what.name, "edit_file"))
+        "Make several smaller edits, each in a call of its own."
+    else
+        "Do not write the same again: make it shorter, or divide it into several calls. A long file is written in parts, first with write_file, then with write_file and append true.");
+}
+
+/// The same call as the one before: its tool and its file.
+fn cutKey(what: repair.Cut) u64 {
+    var key = std.hash.Wyhash.init(3);
+    key.update(what.name);
+    key.update("\x00");
+    key.update(what.path);
+    return key.final();
+}
+
+/// Whether a text ends in the same few words over and over. One more round of
+/// it would bring the same.
+pub fn circling(text: []const u8) bool {
+    const seen = 2400;
+    if (text.len < seen) return false;
+    const end = text[text.len - seen ..];
+    for (1..seen / 5) |by| if (std.mem.eql(u8, end[by..], end[0 .. seen - by])) return true;
+    return false;
+}
 
 /// Tools that are asked again and again because something else goes on.
 fn waits(name: []const u8) bool {
@@ -1270,4 +1460,107 @@ test "agent: asked once more after an answer that is not enough" {
     // (it says that a limit made it the last)
     try testing.expectEqual(Reason.turn_limit, T.say("Done.").finished);
     try testing.expect(T.loop.again(.{ .text = "x" }, "y", 3) == .finished);
+}
+
+fn lengthOf(text: []const u8, tokens: u32) Step {
+    return T.loop.modelAnswer(.{ .text = text, .stop = .length, .tokens = tokens }, 0);
+}
+const cut_write = "<tool_call>\n<function=write_file>\n<parameter=path>\na.txt\n</parameter>\n<parameter=text>\none\ntwo";
+
+test "agent: a text that reached its longest length goes on, as long as it brings something" {
+    _ = T.begin(.{});
+    var step = lengthOf("The first part of a long", 5);
+    try testing.expect(step.ask_model.on and step.ask_model.tools and !step.ask_model.brisk and !step.ask_model.wide);
+    // Nothing is said yet: it is one answer.
+    try testing.expectEqual(@as(usize, 0), T.loop.messages().len);
+    step = lengthOf("The first part of a long answer that has a second part", 5);
+    try testing.expect(step.ask_model.on);
+    // A call may come in what was gone on with, and runs like any other.
+    step = T.say("The first part of a long answer that has a second part.\n" ++ callText("read_file", "path", "a"));
+    try testing.expectEqualStrings("{\"path\":\"a\"}", step.run.arguments);
+    step = T.loop.toolResult(step.run.id, .{ .ok = true, .text = "1" }, 1);
+    try testing.expect(!step.ask_model.on);
+    // The next one counts from the start.
+    step = lengthOf("Now the answer", 5);
+    try testing.expect(step.ask_model.on);
+    try testing.expectEqual(Reason.answered, T.say("Now the answer is whole.").finished);
+    try testing.expectEqualStrings("Now the answer is whole.", T.last());
+}
+
+test "agent: rounds that bring nothing end, thinking alone is asked to answer" {
+    _ = T.begin(.{});
+    var step = T.loop.modelAnswer(.{ .text = "", .reasoning = "Hm.", .stop = .length }, 0);
+    try testing.expect(step.ask_model.on and step.ask_model.brisk and !step.ask_model.wide);
+    step = T.loop.modelAnswer(.{ .text = "", .reasoning = "Hm. Hm.", .stop = .length }, 0);
+    try testing.expect(step.ask_model.brisk and step.ask_model.wide);
+    try testing.expectEqual(Reason.no_progress, T.loop.modelAnswer(.{ .text = "\n", .reasoning = "Hm.", .stop = .length }, 0).finished);
+    try testing.expect(Reason.no_progress.canGoOn());
+    // One that says something in between is not stopped.
+    _ = T.begin(.{});
+    _ = lengthOf("", 1);
+    step = lengthOf("Here is the answer:", 1);
+    try testing.expect(step.ask_model.on and !step.ask_model.brisk);
+    // The same words over and over.
+    _ = T.begin(.{});
+    try testing.expectEqual(Reason.no_progress, lengthOf("I will do it now. " ** 200, 1).finished);
+    // Limits and the person count here as everywhere.
+    _ = T.begin(.{ .limits = .{ .turns = 1, .total_ms = 1000 } });
+    try testing.expect(lengthOf("The first part", 1).ask_model.on);
+    try testing.expectEqual(Reason.cut_off, T.loop.modelAnswer(.{ .text = "The first part and the second", .stop = .length }, 1000).finished);
+    _ = T.begin(.{ .unattended = true, .limits = .{ .turns = 2 } });
+    try testing.expect(lengthOf("The first part", 1).ask_model.on);
+    try testing.expectEqual(Reason.cut_off, lengthOf("The first part and the second", 1).finished);
+    _ = T.begin(.{});
+    try testing.expectEqual(Reason.cancelled, T.loop.modelAnswer(.{ .text = "The first", .stop = .cancelled }, 0).finished);
+}
+
+test "agent: a call cut off is not run, the model hears how to write it in parts" {
+    var step = T.begin(.{});
+    step = lengthOf("I write it.\n" ++ cut_write, 8192);
+    try testing.expect(step.ask_model.tools and !step.ask_model.on and !step.ask_model.wide);
+    const m = T.loop.messages();
+    try testing.expectEqual(@as(usize, 2), m.len);
+    // What was cut does not take room any more.
+    try testing.expectEqualStrings("I write it.", m[0].content);
+    try testing.expect(m[1].role == .user);
+    for ([_][]const u8{ "write_file", "a.txt", "8192 tokens", "not carried out", "append true" }) |part| try testing.expect(std.mem.find(u8, m[1].content, part) != null);
+    try testing.expectEqualStrings(m[1].content, T.loop.takeWords().?);
+    try testing.expect(T.loop.takeWords() == null);
+    // The second time with all the room there is, the third time it ends.
+    step = lengthOf(cut_write, 8192);
+    try testing.expect(step.ask_model.wide);
+    try testing.expectEqualStrings("[A call was cut off here.]", T.loop.messages()[2].content);
+    try testing.expectEqual(Reason.cut_call, lengthOf(cut_write, 20000).finished);
+    try testing.expectEqual(@as(usize, 0), T.loop.shown().len);
+
+    // A whole call of the tool in between: it is on its way.
+    step = T.begin(.{});
+    try T.rules.setLevel(.owner, .full);
+    _ = lengthOf(cut_write, 1);
+    step = T.say("<tool_call>\n<function=write_file>\n<parameter=path>\na.txt\n</parameter>\n<parameter=text>\none\n</parameter>\n</function>\n</tool_call>");
+    step = T.loop.toolResult(step.run.id, .{ .ok = true, .text = "Written." }, 1);
+    try testing.expect(!lengthOf(cut_write, 1).ask_model.wide);
+    // Another call each time: that ends too.
+    _ = T.begin(.{});
+    inline for (0..max_cuts) |i| try testing.expect(lengthOf(comptime "<tool_call>\n<function=write_file>\n<parameter=path>\n" ++ [_]u8{'a' + i} ++ "\n</parameter>\n<parameter=text>\none", 1) == .ask_model);
+    try testing.expectEqual(Reason.cut_call, lengthOf("<tool_call>\n<function=write_f", 1).finished);
+}
+
+test "agent: calls that were whole before the one cut off run once" {
+    var step = T.begin(.{});
+    step = lengthOf(callText("read_file", "path", "a") ++ "\n" ++ cut_write, 100);
+    try testing.expectEqualStrings("{\"path\":\"a\"}", step.run.arguments);
+    step = T.loop.toolResult(step.run.id, .{ .ok = true, .text = "hello" }, 1);
+    try testing.expect(step.ask_model.tools);
+    // A call, its result, and then what the model has to know.
+    const m = T.loop.messages();
+    try testing.expectEqual(@as(usize, 3), m.len);
+    try testing.expect(m[1].role == .tool and m[2].role == .user);
+    try testing.expect(std.mem.find(u8, m[2].content, "write_file") != null);
+    try testing.expectEqual(@as(usize, 1), T.loop.shown().len);
+    try testing.expectEqual(Reason.answered, T.say("Done.").finished);
+    // Without tools to offer the text before the call stands.
+    _ = T.begin(.{ .limits = .{ .calls = 0 } });
+    try testing.expectEqual(Reason.call_limit, lengthOf("So far.\n" ++ cut_write, 1).finished);
+    try testing.expectEqualStrings("So far.", T.last());
 }

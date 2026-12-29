@@ -223,8 +223,8 @@ test "files: reading and searching are bounded" {
     try testing.expectEqualStrings("2\tTODO one\n3\t\n[More from line 4]\n", try f.read(1, "a.md", 2, 2));
     try testing.expectError(error.NotText, f.read(1, "bin.dat", 1, 10));
     const found = try f.search(1, ".", "todo", "", false, .{});
-    try testing.expect(std.mem.find(u8, found, "a.md:2: TODO one\na.md:4: todo two\n") != null);
-    try testing.expect(std.mem.find(u8, found, "sub\\b.txt:1: x todo") != null);
+    try testing.expect(std.mem.find(u8, found, "a.md\n2: TODO one\n4: todo two\n") != null);
+    try testing.expect(std.mem.find(u8, found, "\nsub\\b.txt\n1: x todo\n") != null);
     try testing.expect(std.mem.find(u8, found, "secret") == null and std.mem.find(u8, found, "1 files or folders left out") != null);
     try testing.expect(std.mem.find(u8, try f.search(1, ".", "todo", "*.TXT", false, .{}), "a.md") == null);
     try testing.expect(std.mem.find(u8, try f.search(1, ".", "todo", "", false, .{ .hits = 1 }), "Not complete") != null);
@@ -249,7 +249,7 @@ test "files: ignored and built folders are left out unless asked" {
         }
     }.f;
     const some = try f.search(1, ".", "word", "", true, .{});
-    try testing.expect(has(some, "a.txt:1: word") and has(some, "sub\\keep.log:1:"));
+    try testing.expect(has(some, "a.txt\n1: word") and has(some, "sub\\keep.log\n1:"));
     try testing.expect(!has(some, "b.log") and !has(some, "c.txt") and !has(some, "d.txt") and !has(some, "local.txt"));
     try testing.expect(has(some, "[4 ignored or built"));
     const whole = try f.searchWith(1, ".", "word", "", .{ .all = true });
@@ -257,8 +257,33 @@ test "files: ignored and built folders are left out unless asked" {
     // From a folder below the rules above hold; one that is named is open.
     const below = try f.search(1, "sub", "word", "", true, .{});
     try testing.expect(has(below, "keep.log") and !has(below, "local.txt"));
-    try testing.expectEqualStrings("c.txt:1: word\n", try f.search(1, "gen", "word", "", true, .{}));
+    try testing.expectEqualStrings("c.txt\n1: word\n", try f.search(1, "gen", "word", "", true, .{}));
     try testing.expect(has(try f.findNames(1, "node_modules", "*", false, .{}), "d.txt"));
+}
+
+test "files: a file written in parts" {
+    var temp: support.Temp = .{};
+    try fresh(&temp);
+    defer temp.deinit();
+    // The first part may come so too.
+    var change = try f.prepareAppend(1, "new\\long.txt", "one\ntwo");
+    try testing.expect(change.before == null);
+    _ = try f.commit(change, 1);
+    // Parts do not run into each other, and get no empty line between them.
+    change = try f.prepareAppend(1, "new\\long.txt", "three\n");
+    try testing.expect(change.before != null);
+    const id = try f.commit(change, 2);
+    _ = try f.commit(try f.prepareAppend(1, "new\\long.txt", "four"), 3);
+    try testing.expectEqualStrings("one\ntwo\nthree\nfour", try f.bytes(1, "new\\long.txt"));
+    try testing.expect(id != 0);
+    // The line ends of the file, and only text.
+    try temp.write("work\\w.txt", "a\r\nb");
+    _ = try f.commit(try f.prepareAppend(1, "w.txt", "c\nd"), 4);
+    try testing.expectEqualStrings("a\r\nb\r\nc\r\nd", try f.bytes(1, "w.txt"));
+    try temp.write("work\\b.bin", "\x00\x01");
+    try testing.expectError(error.NotText, f.prepareAppend(1, "b.bin", "c"));
+    try testing.expectError(error.Outside, f.prepareAppend(1, "..\\secret.txt", "c"));
+    try testing.expectError(error.NoChange, f.prepareAppend(1, "w.txt", ""));
 }
 
 test "files: lines around a hit" {
@@ -267,9 +292,109 @@ test "files: lines around a hit" {
     defer temp.deinit();
     try temp.write("work\\a.txt", "1\n  2 hit\n3\n4\n5 hit\n6\n7\n8\n9\n10 hit");
     var r: files.Regex = .{};
-    try testing.expectEqualStrings("a.txt-1- 1\na.txt:2:   2 hit\na.txt-3- 3\na.txt-4- 4\na.txt:5: 5 hit\na.txt-6- 6\n--\na.txt-9- 9\na.txt:10: 10 hit\n", try f.searchWith(1, ".", "hit", "", .{ .around = 1 }));
+    try testing.expectEqualStrings("a.txt\n1- 1\n2:   2 hit\n3- 3\n4- 4\n5: 5 hit\n6- 6\n--\n9- 9\n10: 10 hit\n", try f.searchWith(1, ".", "hit", "", .{ .around = 1 }));
     try r.compile("^\\s*\\d hit$", false);
-    try testing.expectEqualStrings("a.txt:2: 2 hit\na.txt:5: 5 hit\n", try f.searchWith(1, ".", "x", "", .{ .regex = &r }));
+    try testing.expectEqualStrings("a.txt\n2: 2 hit\n5: 5 hit\n", try f.searchWith(1, ".", "x", "", .{ .regex = &r }));
+}
+
+test "files: a search says little and leaves nothing out in silence" {
+    var temp: support.Temp = .{};
+    try fresh(&temp);
+    defer temp.deinit();
+    const has = struct {
+        fn f(all: []const u8, part: []const u8) bool {
+            return std.mem.find(u8, all, part) != null;
+        }
+    }.f;
+    // Equal lines once, the rest of the numbers counted.
+    try temp.write("work\\a.txt", "word\nother word\n  word\r\n" ++ "word\n" ** 7);
+    try testing.expectEqualStrings("a.txt\n1 3 4 5 6 7 and 3 more: word\n2: other word\n", try f.search(1, ".", "word", "", true, .{}));
+    // A long line around its hit, also when a rule found it.
+    try temp.write("work\\a.txt", "x" ** 5000 ++ "Q7" ++ "y" ** 5000);
+    var r: files.Regex = .{};
+    try r.compile("Q\\d", false);
+    for ([_]?*files.Regex{ null, &r }) |rule| {
+        const got = try f.searchWith(1, ".", "Q7", "", .{ .regex = rule });
+        try testing.expect(has(got, "Q7") and got.len < 300);
+    }
+    // The same lines in a copy: only its name.
+    try temp.write("work\\a.txt", "one Word\n");
+    try temp.write("work\\b\\a.txt", "one Word\n");
+    try temp.write("work\\c\\a.txt", "one Word\nmore\n");
+    try temp.write("work\\d\\a.txt", "\none Word\n");
+    try testing.expectEqualStrings("a.txt\n1: one Word\n[The same lines in b\\a.txt, c\\a.txt]\n\nd\\a.txt\n2: one Word\n", try f.search(1, ".", "word", "", false, .{}));
+    // Not UTF-8: said, not shown. A zero byte: not text at all.
+    try temp.write("work\\d\\a.txt", "word \xE9\n");
+    try temp.write("work\\d\\b.dat", "word \x00");
+    const odd = try f.search(1, "d", "word", "", false, .{});
+    try testing.expect(has(odd, "[Nothing found]") and has(odd, "[1 files with a hit are not UTF-8"));
+    // Too large for the limit.
+    try testing.expect(has(try f.search(1, "b", "word", "", false, .{ .file_bytes = 5 }), "[1 files left out: larger"));
+}
+
+test "files: any number of threads gives the same answer" {
+    const S = struct {
+        var first: [512 << 10]u8 = undefined;
+    };
+    var temp: support.Temp = .{};
+    try fresh(&temp);
+    defer temp.deinit();
+    var name: [60]u8 = undefined;
+    var body: [100]u8 = undefined;
+    for (0..150) |i| try temp.write(try std.fmt.bufPrint(&name, "work\\d{d}\\f{d}.txt", .{ i % 7, i }), try std.fmt.bufPrint(&body, "a\nword {d}\nb word\n", .{i / 2}));
+    for ([_]files.SearchLimits{ .{}, .{ .hits = 30 }, .{ .bytes = 900 }, .{ .files = 90 } }) |limits| {
+        const one = try f.searchWith(1, ".", "WORD", "", .{ .limits = limits, .threads = 1 });
+        @memcpy(S.first[0..one.len], one);
+        const text = S.first[0..one.len];
+        try testing.expect(std.mem.find(u8, text, "word 0\n") != null);
+        for (2..5) |n| for (0..3) |_| {
+            try testing.expectEqualStrings(text, try f.searchWith(1, ".", "WORD", "", .{ .limits = limits, .threads = n }));
+        };
+    }
+    // How far it got, what is missing, and what to do about it.
+    const some = try f.search(1, ".", "word", "", false, .{ .files = 30 });
+    try testing.expect(std.mem.startsWith(u8, some, "[Not complete: the limit of files. 30 files were looked at, as far as d"));
+    try testing.expect(std.mem.find(u8, some, " Not looked into yet: d") != null and std.mem.find(u8, some, "give one folder in path") != null);
+}
+
+test "files: a stop and the time limit end a search" {
+    var temp: support.Temp = .{};
+    try fresh(&temp);
+    defer temp.deinit();
+    defer f.cancel = null;
+    try temp.write("work\\a.txt", "word\n");
+    var cancel: services.net_socket.Cancel = .{};
+    cancel.request();
+    f.cancel = &cancel;
+    const got = try f.search(1, ".", "word", "", false, .{});
+    try testing.expect(std.mem.startsWith(u8, got, "[Not complete: stopped by the user."));
+    try testing.expect(std.mem.find(u8, got, "[Nothing found]") == null);
+    try testing.expect(!f.searched.complete);
+}
+
+test "files: copies of a repository and folders with a dot come last" {
+    var temp: support.Temp = .{};
+    try fresh(&temp);
+    defer temp.deinit();
+    try temp.write("work\\.work\\z.txt", "word .work\n");
+    try temp.write("work\\app\\.git\\HEAD", "word secret\n");
+    try temp.write("work\\app\\a.txt", "word\n");
+    var line: [sys.path_max + 100]u8 = undefined;
+    var buf: [sys.path_max]u8 = undefined;
+    const pointer = try std.fmt.bufPrint(&line, "gitdir: {s}/.git/worktrees/x\n", .{temp.sub(&buf, "work\\app")});
+    std.mem.replaceScalar(u8, pointer, '\\', '/');
+    try temp.write("work\\app-new\\.git", pointer);
+    try temp.write("work\\app-new\\a.txt", "word\n");
+    try temp.write("work\\app-new\\n.txt", "word new\n");
+    try temp.write("work\\zoo\\q.txt", "word zoo\n");
+    const whole = try f.search(1, ".", "word", "", false, .{});
+    try testing.expect(std.mem.startsWith(u8, whole, "app\\a.txt\n1: word\n[The same lines in app-new\\a.txt]\n\nzoo\\q.txt\n1: word zoo\n\n.work\\z.txt\n1: word .work\n\napp-new\\n.txt\n1: word new\n"));
+    try testing.expect(std.mem.find(u8, whole, "[Copies of one repository: app, app-new]\n") != null and std.mem.find(u8, whole, "secret") == null);
+    // What was put off is named when the search ends before.
+    const some = try f.search(1, ".", "word", "", false, .{ .files = 2 });
+    try testing.expect(std.mem.find(u8, some, "as far as zoo\\q.txt. Not looked into yet: .work, app-new.") != null);
+    // Asked for itself, a copy is a folder like any other.
+    try testing.expect(std.mem.startsWith(u8, try f.search(1, "app-new", "word", "", false, .{}), "a.txt\n1: word\n\nn.txt\n"));
 }
 
 test "files: names are found, the newest first" {
