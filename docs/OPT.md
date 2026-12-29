@@ -32,6 +32,9 @@ can retry or take another way.
 | `emit.sig` | block layout, parallel moves; x86-64: frame, instructions |
 | `arm64.sig` | ARM64: addresses and constants made to fit, selection, frame, pairs of loads and stores, instructions |
 | `arm64_asm.sig` | ARM64: encoding |
+| `x86_32.sig` | 32-bit x86 with SSE2: selection, what the allocator has to know, frame, instructions; needs `split64.sig` |
+| `x86_32_asm.sig` | 32-bit x86: encoding, short and long jumps, what the linker fills in |
+| `testing_x86_32.sig` | the random functions on a simulated 32-bit x86 |
 
 ## Tests
 
@@ -41,6 +44,6 @@ on memory and on every call. Every program goes through both processors. `sig bu
 
 ## Not there yet
 
-- Other processors than x86-64 and ARM64.
+- Other processors than x86-64, ARM64 and 32-bit x86.
 - Vector shifts, comparisons and minimum/maximum; loops with more than one block.
 - 128-bit values: the front end splits an integer into two halves. There is no 16-byte atomic.
