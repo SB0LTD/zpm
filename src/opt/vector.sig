@@ -29,6 +29,8 @@ pub const Options = struct {
     mul32: bool = false,
     /// Elements under 32 bits can be spread over a register (AVX2).
     small: bool = false,
+    /// The processor jumps through tables (`table`).
+    tables: bool = false,
 };
 
 const max_insts = 48;
@@ -290,7 +292,7 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
     const mark = s.pos;
     defer s.pos = mark;
     const b = l.b;
-    if (f.insts[f.term(l.pre)].op != .br) l.pre = try cfg.splitEdge(f, l.pre, if (f.blocks[l.pre].succ[0] == b) 0 else 1);
+    if (f.insts[f.term(l.pre)].op != .br) l.pre = try cfg.splitEdge(f, l.pre, cfg.edgeTo(f, l.pre, b));
     const pre = l.pre;
     const size: i64 = l.elem.size();
     const lanes: i64 = @divExact(@as(i64, o.bytes), size);

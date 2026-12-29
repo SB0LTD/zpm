@@ -191,7 +191,7 @@ pub const Ra = struct {
 pub fn hasReg(f: *const Func, v: V) bool {
     const i = &f.insts[v];
     return switch (i.op) {
-        .nop, .store, .memcpy, .memmove, .memset, .br, .cbr, .brcc, .ret, .unreach, .trap, .cmpf, .testf, .fcmpf, .spill, .slot => false,
+        .nop, .store, .memcpy, .memmove, .memset, .br, .cbr, .brcc, .table, .ret, .unreach, .trap, .cmpf, .testf, .fcmpf, .spill, .slot => false,
         .call => i.ty != .void,
         else => i.ty != .void,
     };
@@ -384,9 +384,10 @@ pub fn For(comptime T: type) type {
             // Edges that need copies and cannot hold them.
             for (0..f.nr) |ri| {
                 const b = f.rpo[ri];
-                if (f.blocks[b].succ[1] == none) continue;
-                for (0..2) |k| {
-                    const t = f.blocks[b].succ[k];
+                const n = f.nsucc(b);
+                if (n < 2) continue;
+                for (0..n) |k| {
+                    const t = f.succs(b)[k];
                     if (f.blocks[t].npreds > 1) _ = try cfg.splitEdge(f, b, k);
                 }
             }
@@ -542,7 +543,7 @@ pub fn For(comptime T: type) type {
                     }
                     // Read only as a constant, or not at all: no register.
                     if (nt == 1 and last[b] == p0) switch (f.insts[v].op) {
-                        .iconst, .call, .callres, .param, .phi => continue,
+                        .iconst, .sym, .call, .callres, .param, .phi => continue,
                         else => {},
                     };
                     for (touched[0..nt]) |t| try r.addSeg(v, if (t == b) p0 else start[t], last[t]);

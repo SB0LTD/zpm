@@ -850,3 +850,39 @@ test "floats arrive and leave in general registers" {
         try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, -2.75))), got.ret);
     };
 }
+
+test "registers with variable arguments lie below those on the stack" {
+    for ([_]bool{ false, true }) |thumb| {
+        var s: ir.Scratch = .{ .mem = &test_mem };
+        var f: ir.Func = try .init(&s, .{ .insts = 200, .blocks = 2, .extra = 200, .slots = 20 });
+        f.ptr = .i32;
+        const b = try f.newBlock();
+        const at = try f.append(b, .{ .op = .frame, .ty = .i32, .imm = 2 });
+        const x = try f.append(b, .{ .op = .load, .ty = .i32, .a = at, .imm = 4 });
+        const y = try f.append(b, .{ .op = .load, .ty = .i32, .a = at, .imm = 12 });
+        const e = try f.newExtra(5);
+        f.extra[e..][0..5].* = .{ 2, x, Loc.gp(0), y, Loc.gp(1) };
+        _ = try f.append(b, .{ .op = .ret, .aux = e });
+        try opt.cfg.analyze(&f, &s);
+        const conf: arm32.Config = .{ .thumb = thumb, .varargs = true };
+        var p: Program = .{
+            .code = try s.take(as.M, 100),
+            .labels = try s.fill(u32, 8, none),
+            .words = .{
+                .b = try s.take(u8, 1000),
+                .isa = .{ .thumb = thumb },
+                .labels = try s.fill(u32, 8, none),
+                .starts = try s.take(u32, 100),
+                .jumps = try s.take(arm32.Words.Jump, 8),
+                .refs = try s.take(arm32.Words.Ref, 8),
+                .sym_bytes = 8,
+            },
+        };
+        try arm32.generate(&f, &s, conf, &p);
+        try p.words.finish();
+        // The second is in r1, the third in r2 and r3.
+        const in: Inputs = .{ 7, 0x1234, 0x5678_0000_9abc, 0, 0, 0, 0, 0 };
+        const got = try simulate(&p, &s, conf, .soft, in, 100);
+        try std.testing.expectEqual(@as(u64, 0x5678_0000_1234), got.ret);
+    }
+}

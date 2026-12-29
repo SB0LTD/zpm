@@ -25,12 +25,12 @@ can retry or take another way.
 | `inline.sig` | puts a callee's body in place of a call; the front end decides which |
 | `mem2reg.sig` | stack slots, and the fields of structs in them, become values |
 | `simplify.sig` | constants, algebra, divisions by constants as multiplications, repeated work, loads already known (also from before a branch or a loop that does not touch them), copies seen through, branches with known results, small branches to selects, minimum and maximum of floats |
-| `loops.sig` | loop rotation, moving fixed work out of loops |
+| `loops.sig` | loop rotation, moving fixed work out of loops, products of a counter as counters of their own, values that one round leaves in memory for the next kept in registers |
 | `vector.sig` | counting loops over arrays run on 16 or 32 byte vectors, with overlap checked at run time |
 | `select.sig` | x86-64: addressing modes, operations on memory, compare and branch |
 | `regalloc.sig` | registers by weight over live ranges, for both processors; a loop's variable and its next value share one; spilling |
 | `emit.sig` | block layout, parallel moves; x86-64: frame, instructions |
-| `arm64.sig` | ARM64: addresses and constants made to fit, selection, frame, pairs of loads and stores, instructions |
+| `arm64.sig` | ARM64: addresses and constants made to fit, selection (an index may be the lower half of a register), accesses that touch moved together, frame, `ldp`/`stp`, pre- and post-increment, instructions |
 | `arm64_asm.sig` | ARM64: encoding |
 | `riscv64.sig` | RISC-V, 64 bits: selection, atomics, frame, instructions; a sink that shortens and lengthens branches. No vectors |
 | `riscv64_asm.sig` | RISC-V: encoding, 32 and 16 bits (RV64GC, Zba, Zbb, Zbs) |
@@ -38,6 +38,9 @@ can retry or take another way.
 | `softfloat.sig` | ARM without (all) float registers: floats become integers and library calls |
 | `arm32.sig` | 32-bit ARM, as A32 (ARMv6 on) and Thumb-2: selection, frame, instructions |
 | `arm32_asm.sig` | 32-bit ARM: encoding of both |
+| `x86_32.sig` | 32-bit x86 with SSE2: selection, what the allocator has to know, frame, instructions; needs `split64.sig` |
+| `x86_32_asm.sig` | 32-bit x86: encoding, short and long jumps, what the linker fills in |
+| `testing_x86_32.sig` | the random functions on a simulated 32-bit x86 |
 
 ## What the front end does without new operations
 
@@ -98,6 +101,15 @@ nothing else (x28 on ARM64, s11 on RISC-V). One that they do not keep is given b
 `back = true` (r9 on x86-64, as the older backend does). `src/target.sig` lists the backends that
 support traces.
 
+## Branches with many successors
+
+`table` ends a block with an index and a list of entries, each the number of one of its successors;
+an index past the last entry goes to successor 0. Successors of such a block are not in
+`Block.succ`: ask `Func.succs`, which knows every block. A processor file says `Options.tables` when
+it can emit one. For all others `switches.lower` makes comparisons of it before anything else runs,
+so they never see the operation. x86-64 emits `jump_table` and one `jump_entry` per entry, which the
+sink turns into a table of addresses or a row of jumps; ARM64 jumps into a row of `b`.
+
 ## Tests
 
 `testing.sig` writes random programs, runs them in an interpreter as written, again after every
@@ -110,7 +122,7 @@ a simulated ARM in both instruction sets, with 64-bit, 32-bit and no float regis
 ## Not there yet
 
 - 32-bit ARM: Thumb-1 (ARMv6-M, ARMv8-M baseline), big-endian, vectors.
+- Other processors than x86, ARM and RISC-V.
 - Vector shifts by amounts that differ, vector comparisons, minimum/maximum of integers; vector
   loops with more than one block.
-- Jump tables: a block has two successors, so a `switch` is a tree of comparisons.
 - 128-bit values: the front end splits an integer into two halves. There is no 16-byte atomic.

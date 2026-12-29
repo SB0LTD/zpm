@@ -36,6 +36,14 @@
 //!   phi              -         -        -        aux: extra index of the inputs, one per predecessor
 //!   br               -         -        -        successor 0 of the block
 //!   cbr              cond      -        -        successor 0 when cond != 0, else successor 1
+//!   table            index     -        -        a branch with any number of successors, which are not in
+//!                                                `Block.succ` (`Func.succs` has those of every block). ty: the
+//!                                                index's type, i64 or i32, a whole register. aux: extra index:
+//!                                                how many successors, how many entries, the successors, the
+//!                                                entries. An index below the number of entries goes to the
+//!                                                successor its entry numbers, any other one to successor 0.
+//!                                                `optimize` turns it into comparisons (switches.sig) unless
+//!                                                `Options.tables` says that the processor knows it
 //!   ret              -         -        -        aux: extra index: count, then (value, location) pairs
 //!                                                imm != 0: a tail call. After everything a return does the
 //!                                                processor jumps instead: 1: to the symbol `info`, 2: to the
@@ -259,10 +267,12 @@ pub const Op = enum(u8) {
     addf, // add, and the flags
     subf, // sub, and the flags
     sbcf, // the flags of a - b - borrow
+    // control
+    table,
 
     pub fn isTerm(op: Op) bool {
         return switch (op) {
-            .br, .cbr, .ret, .unreach, .trap, .brcc => true,
+            .br, .cbr, .ret, .unreach, .trap, .brcc, .table => true,
             else => false,
         };
     }
@@ -466,9 +476,11 @@ pub const Call = struct {
     ret: [2]u32, // locations; none
     stack_size: u32, // bytes of stack arguments
     noreturn_: u32,
+    /// Bytes of stack arguments that the callee takes off (32-bit x86).
+    pop: u32 = 0,
     nargs: u32,
 
-    pub const words = 7;
+    pub const words = 8;
 };
 
 /// What a 32-bit processor's front end offers for integers of 64 bits (split64.sig).
@@ -700,9 +712,22 @@ pub const Func = struct {
     pub fn term(f: *const Func, b: B) V {
         return f.blocks[b].last;
     }
+    /// The successors of `b`; the same block may be there twice.
+    pub fn succs(f: *const Func, b: B) []B {
+        const blk = &f.blocks[b];
+        if (blk.last != none and f.insts[blk.last].op == .table) {
+            const at = f.insts[blk.last].aux;
+            return f.extra[at + 2 ..][0..f.extra[at]];
+        }
+        return blk.succ[0..if (blk.succ[0] == none) 0 else if (blk.succ[1] == none) 1 else 2];
+    }
+    /// The entries of the `table` `v`: which successor each index goes to.
+    pub fn entries(f: *const Func, v: V) []u32 {
+        const at = f.insts[v].aux;
+        return f.extra[at + 2 + f.extra[at] ..][0..f.extra[at + 1]];
+    }
     pub fn nsucc(f: *const Func, b: B) u32 {
-        const s = &f.blocks[b].succ;
-        return if (s[0] == none) 0 else if (s[1] == none) 1 else 2;
+        return @intCast(f.succs(b).len);
     }
     pub fn dominates(f: *const Func, a: B, b: B) bool {
         var x = b;
