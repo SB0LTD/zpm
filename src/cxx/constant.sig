@@ -140,7 +140,7 @@ const Runner = struct {
                     try layout.layOut(u, class);
                     var a = o.address;
                     if (a.isNull()) return r.fail(i, "a null pointer is followed");
-                    a.offset += @intCast(u.fieldOf(t.b).offset);
+                    a.offset +|= @intCast(u.fieldOf(t.b).offset);
                     return .{ .address = a };
                 }
                 return r.name(i, t.b);
@@ -247,6 +247,7 @@ const Runner = struct {
             if (l.decl != none and u.types.kind(u.decl(l.decl).ty) == .array) return r.fail(i, "local arrays in constants are not supported yet");
             if (a.offset != 0) return r.fail(i, "this is outside of the object");
             if (!l.set) return r.fail(i, "a variable without a value is read");
+            if (l.decl != none and !u.decl(l.decl).ty.sameBare(ty)) return r.fail(i, "the variable is read as another type than its own");
             return l.value;
         }
         const d = u.decl(a.decl);
@@ -274,6 +275,7 @@ const Runner = struct {
             return r.element(i, xs[@intCast(n)], of, @mod(offset, size), ty);
         }
         if (offset != 0) return r.fail(i, "this is outside of the object");
+        if (!object.sameBare(ty)) return r.fail(i, "the variable is read as another type than its own");
         return r.eval(init);
     }
 
@@ -303,12 +305,16 @@ const Runner = struct {
 
     fn stepped(r: *Runner, i: u32, v: Value, ty: Type, up: bool) Error!Value {
         return switch (v) {
-            .int => |x| r.whole(i, ty, if (up) x + 1 else x - 1),
+            .int => |x| blk: {
+                const y, const over = if (up) @addWithOverflow(x, 1) else @subWithOverflow(x, 1);
+                if (over != 0 and !isUnsigned128(r.p, ty)) break :blk r.fail(i, "this overflows");
+                break :blk r.whole(i, ty, y);
+            },
             .real => |x| .{ .real = r.round(ty, if (up) x + 1 else x - 1) },
             .address => |a| blk: {
                 const size: i64 = @intCast((try layout.sizeOf(r.p.u, r.p.u.types.pointee(ty), r.p.u.tree(i).loc)).size);
                 var b = a;
-                b.offset += if (up) size else -size;
+                b.offset +|= if (up) size else -size;
                 break :blk .{ .address = b };
             },
             .nothing => r.fail(i, "this is no constant"),
@@ -483,7 +489,7 @@ const Runner = struct {
                 .greater_equal => return .{ .int = @intFromBool(x.offset >= y.offset) },
                 .minus => {
                     const size: i64 = @intCast((try layout.sizeOf(u, u.types.pointee(ty), where)).size);
-                    return .{ .int = @divTrunc(x.offset - y.offset, @max(size, 1)) };
+                    return .{ .int = @divTrunc(x.offset -| y.offset, @max(size, 1)) };
                 },
                 else => return r.fail(i, "this is no constant"),
             }
@@ -494,7 +500,7 @@ const Runner = struct {
         if (b.int > 1 << 40 or b.int < -(1 << 40) or size > 1 << 20) return r.fail(i, "this is outside of the object");
         var x = a.address;
         const n = @as(i64, @intCast(b.int)) * size;
-        x.offset += if (k == .plus) n else if (k == .minus) -n else return r.fail(i, "this is no constant");
+        x.offset +|= if (k == .plus) n else if (k == .minus) -n else return r.fail(i, "this is no constant");
         return .{ .address = x };
     }
 
@@ -596,6 +602,7 @@ const Runner = struct {
         for (u.stack.from(mark), 0..) |l, k| if (k < params.len) {
             p.locals.at(l).decl = params[k];
         };
+        const given = p.locals.len;
         const frame = r.frame;
         r.frame = start;
         r.depth += 1;
@@ -604,9 +611,13 @@ const Runner = struct {
         r.frame = frame;
         const v = r.result;
         r.result = .nothing;
-        p.locals.len = start;
         if (flow != .returns and u.types.kind(t.ty) != .void) return r.fail(i, "the function ends without a value");
-        if (v == .address and v.address.local != none and v.address.local >= start) return r.fail(i, "the function returns the address of its variable");
+        if (v == .address and v.address.local != none and v.address.local >= start) {
+            // A temporary among the arguments lives on until the caller's expression ends.
+            if (v.address.local >= given or p.locals.at(v.address.local).decl != none) return r.fail(i, "the function returns the address of its variable");
+            for (start..given) |l| p.locals.at(@intCast(l)).decl = none;
+            p.locals.len = given;
+        } else p.locals.len = start;
         return v;
     }
 
@@ -618,7 +629,13 @@ const Runner = struct {
             .__builtin_is_constant_evaluated => return .{ .int = 1 },
             .__builtin_constant_p => {
                 u.log.quiet += 1;
-                defer u.log.quiet -= 1;
+                const saved = .{ r.frame, r.depth, p.locals.len };
+                defer {
+                    u.log.quiet -= 1;
+                    r.frame = saved[0];
+                    r.depth = saved[1];
+                    p.locals.len = saved[2];
+                }
                 const v = r.eval(args[0]) catch |e| return if (e == error.NoSpace) e else .{ .int = 0 };
                 return .{ .int = @intFromBool(v == .int or v == .real) };
             },
@@ -635,6 +652,7 @@ const Runner = struct {
                 while (true) : (n += 1) {
                     try r.step(i);
                     const c = try r.load(i, .{ .address = a }, .basic(.char));
+                    if (c != .int) return r.fail(i, "this is no constant");
                     if (c.int == 0) return .{ .int = n };
                     a.offset += 1;
                 }
