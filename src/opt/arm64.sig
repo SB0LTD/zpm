@@ -1271,7 +1271,11 @@ pub const Words = struct {
     sym_words: u32,
     /// By symbol, where that differs.
     each: []const u8 = &.{},
+    /// Where the source position changes; room for one per word is enough. Empty: not wanted.
+    lines: []Line = &.{},
+    nl: usize = 0,
 
+    pub const Line = struct { at: u32, loc: u32 };
     pub const Jump = struct { at: u32, m: M };
     pub const Ref = struct { at: u32, m: M };
 
@@ -1283,7 +1287,22 @@ pub const Words = struct {
     pub fn label(p: *Words, b: B) Error!void {
         p.labels[b] = p.n;
     }
+    fn line(p: *Words, loc: u32) Error!void {
+        if (p.lines.len == 0 or loc == 0) return;
+        if (p.nl > 0) {
+            const last = &p.lines[p.nl - 1];
+            if (last.loc == loc) return;
+            if (last.at == p.n) {
+                last.loc = loc;
+                return;
+            }
+        }
+        if (p.nl == p.lines.len) return error.NoSpace;
+        p.lines[p.nl] = .{ .at = p.n, .loc = loc };
+        p.nl += 1;
+    }
     pub fn inst(p: *Words, m: M) Error!void {
+        try p.line(m.loc);
         switch (m.op) {
             .b, .bcond, .cbz, .cbnz, .tbz, .tbnz => if (m.aux != none) {
                 if (p.nj == p.jumps.len) return error.NoSpace;
