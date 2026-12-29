@@ -158,7 +158,7 @@
    "end_image": false,
    "preview": true,
    "fps": [16],
-   "min_seconds": 1,
+   "min_seconds": 2,
    "max_seconds": 5,
    "seconds": 5,
    "options": [
