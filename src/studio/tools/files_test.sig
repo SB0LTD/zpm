@@ -261,6 +261,31 @@ test "files: ignored and built folders are left out unless asked" {
     try testing.expect(has(try f.findNames(1, "node_modules", "*", false, .{}), "d.txt"));
 }
 
+test "files: a file written in parts" {
+    var temp: support.Temp = .{};
+    try fresh(&temp);
+    defer temp.deinit();
+    // The first part may come so too.
+    var change = try f.prepareAppend(1, "new\\long.txt", "one\ntwo");
+    try testing.expect(change.before == null);
+    _ = try f.commit(change, 1);
+    // Parts do not run into each other, and get no empty line between them.
+    change = try f.prepareAppend(1, "new\\long.txt", "three\n");
+    try testing.expect(change.before != null);
+    const id = try f.commit(change, 2);
+    _ = try f.commit(try f.prepareAppend(1, "new\\long.txt", "four"), 3);
+    try testing.expectEqualStrings("one\ntwo\nthree\nfour", try f.bytes(1, "new\\long.txt"));
+    try testing.expect(id != 0);
+    // The line ends of the file, and only text.
+    try temp.write("work\\w.txt", "a\r\nb");
+    _ = try f.commit(try f.prepareAppend(1, "w.txt", "c\nd"), 4);
+    try testing.expectEqualStrings("a\r\nb\r\nc\r\nd", try f.bytes(1, "w.txt"));
+    try temp.write("work\\b.bin", "\x00\x01");
+    try testing.expectError(error.NotText, f.prepareAppend(1, "b.bin", "c"));
+    try testing.expectError(error.Outside, f.prepareAppend(1, "..\\secret.txt", "c"));
+    try testing.expectError(error.NoChange, f.prepareAppend(1, "w.txt", ""));
+}
+
 test "files: lines around a hit" {
     var temp: support.Temp = .{};
     try fresh(&temp);
