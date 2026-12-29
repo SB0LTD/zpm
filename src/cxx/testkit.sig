@@ -3,7 +3,6 @@
 const std = @import("std");
 const base = @import("base.sig");
 const pp = @import("pp.sig");
-const features = @import("features.sig");
 
 pub var memory: [96 << 20]u8 align(16) = undefined;
 

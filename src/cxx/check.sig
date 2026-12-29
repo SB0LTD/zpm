@@ -1,0 +1,2051 @@
+//! @zpm/cxx: the types of expressions, and the conversions the language adds. `settle` goes over
+//! the tree of a whole expression once and changes it in place; afterwards
+//!
+//!   * every tree has its type (never a reference: that is the category) and category;
+//!   * values are read from lvalues, and types changed, only by `cast` trees;
+//!   * a call names its function: `call` with `a` a `name` or `member` of one declaration (or a
+//!     pointer's value, or `nothing` with the number of a built-in function), and all arguments,
+//!     default ones too, in the list `b`. Overloaded operators have become calls;
+//!   * objects of classes are made by `construct` with its constructor.
+
+const std = @import("std");
+const base = @import("base.sig");
+const lex = @import("lex.sig");
+const types = @import("types.sig");
+const unit = @import("unit.sig");
+const lookup = @import("lookup.sig");
+const layout = @import("layout.sig");
+const features = @import("features.sig");
+const parser = @import("parser.sig");
+const decls = @import("decl.sig");
+const exprs = @import("expr.sig");
+const stmts = @import("stmt.sig");
+const traits = @import("traits.sig");
+const classes = @import("class.sig");
+const template = @import("template.sig");
+const constant = @import("constant.sig");
+const convert_ = @import("convert.sig");
+
+const none = base.none;
+const Error = base.Error;
+const Sym = base.Sym;
+const Kind = lex.Kind;
+const Parser = parser.Parser;
+const Type = types.Type;
+const Tree = unit.Tree;
+
+/// How a variable is initialized: not at all, `= x`, `(x)` or `{x}`.
+pub const Form = enum { none, copy, direct };
+
+// ---- small questions ----
+
+pub fn sizeType(p: *const Parser) Error!Type {
+    return .basic(if (p.u.target.longSize() == 8) .ulong else .ullong);
+}
+fn differenceType(p: *const Parser) Type {
+    return .basic(if (p.u.target.longSize() == 8) .long else .llong);
+}
+
+/// The integer type of an enumeration; other types are themselves.
+pub fn valueType(p: *const Parser, t: Type) Type {
+    if (p.u.types.kind(t) != .enum_) return t.bare();
+    return .of(p.u.decl(p.u.types.node(t).b).a);
+}
+
+fn isScoped(p: *const Parser, t: Type) bool {
+    return p.u.types.kind(t) == .enum_ and p.u.decl(p.u.types.node(t).b).flags.constexpr;
+}
+
+/// The integral promotions, [conv.prom].
+pub fn promoted(p: *const Parser, t: Type) Error!Type {
+    const u = p.u;
+    switch (u.types.kind(t)) {
+        .enum_ => {
+            if (isScoped(p, t)) return t.bare();
+            return promoted(p, valueType(p, t));
+        },
+        .bool, .char, .schar, .uchar, .char8, .short, .int => return .basic(.int),
+        .ushort, .char16, .char32, .wchar => {
+            const bits = u.types.intBits(t);
+            return .basic(if (bits < 32 or u.types.isSigned(t)) .int else .uint);
+        },
+        else => return t.bare(),
+    }
+}
+
+/// The usual arithmetic conversions.
+fn commonType(p: *Parser, a: Type, b: Type) Error!Type {
+    const t = &p.u.types;
+    if (t.isFloat(a) or t.isFloat(b)) {
+        if (!t.isFloat(a)) return b.bare();
+        if (!t.isFloat(b)) return a.bare();
+        return if (@backingInt(t.kind(a)) >= @backingInt(t.kind(b))) a.bare() else b.bare();
+    }
+    const x = try promoted(p, a);
+    const y = try promoted(p, b);
+    if (x.sameBare(y)) return x;
+    const rx = t.rank(x);
+    const ry = t.rank(y);
+    // _BitInt has no rank here: the wider type wins.
+    if (rx == 0 or ry == 0) return if (t.intBits(x) > t.intBits(y) or (t.intBits(x) == t.intBits(y) and rx != 0)) x else y;
+    if (t.isSigned(x) == t.isSigned(y)) return if (rx >= ry) x else y;
+    const s = if (t.isSigned(x)) x else y;
+    const n = if (t.isSigned(x)) y else x;
+    if (t.rank(n) >= t.rank(s)) return n;
+    if (t.intBits(s) > t.intBits(n)) return s;
+    return t.makeUnsigned(s);
+}
+
+/// The function's code is needed.
+pub fn want(p: *Parser, d: u32) void {
+    const u = p.u;
+    if (u.log.quiet != 0 or u.decl(d).flags.wanted) return;
+    u.decl(d).flags.wanted = true;
+    if (u.decl(d).kind != .function or u.funcOf(d).role != .constructor) return;
+    // An object needs the vtable, and that the virtual functions.
+    const c = u.memberOf(d) orelse return;
+    if (!u.classOf(c).polymorphic) return;
+    var f = u.scope(u.decl(c).inner).first;
+    while (f != none) : (f = u.decl(f).sibling) if (u.decl(f).kind == .function and u.funcOf(f).virtual and !u.funcOf(f).pure) want(p, f);
+    for (u.basesOf(c)) |b| {
+        var k = u.scope(u.decl(b.class).inner).first;
+        while (k != none) : (k = u.decl(k).sibling) if (u.decl(k).kind == .function and u.funcOf(k).role == .constructor) want(p, k);
+    }
+}
+
+pub fn convert(p: *Parser, e: u32, to: Type) Error!u32 {
+    return convert_.into(p, e, to, .{});
+}
+const rvalue = convert_.rvalue;
+
+pub fn nameOf(p: *Parser, d: u32, where: u32) Error!u32 {
+    return p.make(.{ .op = .name, .a = d, .ty = p.u.types.deref(p.u.decl(d).ty), .category = .lvalue, .loc = where, .flags = .{ .checked = true } });
+}
+
+/// Contextually converted to bool.
+pub fn toBool(p: *Parser, e: u32) Error!u32 {
+    if (p.isDependentTree(e)) return e;
+    return convert_.into(p, e, .basic(.bool), .{ .explicit = true });
+}
+
+/// The value of a switch: promoted, or of an enumeration.
+pub fn toSwitch(p: *Parser, e: u32) Error!u32 {
+    const u = p.u;
+    if (p.isDependentTree(e)) return e;
+    var x = e;
+    if (u.classType(u.tree(e).ty) != null) x = try classTo(p, e, .integral) orelse return p.failAt(u.tree(e).loc, "a switch needs an integer", none);
+    const v = try rvalue(p, x);
+    const t = u.tree(v).ty;
+    if (u.types.kind(t) == .enum_) return v;
+    if (!u.types.isInteger(t)) return p.failAt(u.tree(e).loc, "a switch needs an integer", none);
+    return convert(p, v, try promoted(p, t));
+}
+
+const Wanted = enum { integral, arithmetic, pointer };
+
+/// The value a class converts to for a built-in operator; null when there is not exactly one.
+fn classTo(p: *Parser, e: u32, wanted: Wanted) Error!?u32 {
+    const u = p.u;
+    const t = &u.types;
+    const class = try convert_.needClass(p, u.tree(e).ty, u.tree(e).loc) orelse return null;
+    var found: Type = types.no_type;
+    const f = try lookup.inClass(u, class, try u.symbols.intern("operator "), .any);
+    defer u.stack.len = f.mark;
+    for (0..f.items(u).len) |i| {
+        const d = u.stack.items[f.mark + i];
+        if (u.decl(d).kind != .function or u.funcOf(d).explicit) continue;
+        const r = t.deref(t.node(u.decl(d).ty).a).bare();
+        const fits = switch (wanted) {
+            .integral => t.isInteger(r) or t.kind(r) == .enum_,
+            .arithmetic => t.isArithmetic(r) or t.kind(r) == .enum_,
+            .pointer => t.kind(r) == .pointer,
+        };
+        if (!fits) continue;
+        if (found != types.no_type and found != r) return null;
+        found = r;
+    }
+    if (found == types.no_type) return null;
+    return try convert(p, e, found);
+}
+
+// ---- settle ----
+
+pub fn settle(p: *Parser, i: u32) Error!void {
+    const u = p.u;
+    if (i == none) return;
+    const x = u.tree(i).*;
+    if (x.flags.checked or x.flags.dependent) return;
+    try settleKids(p, &x);
+    // The children are ready; a new tree with the same place replaces this one.
+    const y = try typed(p, &x);
+    u.tree(i).* = y;
+    u.tree(i).flags.checked = true;
+}
+
+fn settleKids(p: *Parser, x: *const Tree) Error!void {
+    switch (x.op) {
+        .paren, .unary, .postfix, .cast, .throw, .sizeof_value, .noexcept_value, .delete, .materialize, .va_arg, .member, .pseudo_destroy => try settle(p, x.a),
+        .type_id => if (x.b != none) try settle(p, x.a),
+        .binary, .assign, .index => {
+            try settle(p, x.a);
+            try settle(p, x.b);
+        },
+        .conditional => {
+            try settle(p, x.a);
+            try settle(p, x.b);
+            try settle(p, x.c);
+        },
+        .designated => try settle(p, x.b),
+        .braced, .construct => try settleList(p, x.b),
+        .call => {
+            try settle(p, x.a);
+            try settleList(p, x.b);
+        },
+        .new => {
+            try settle(p, x.a);
+            try settleList(p, x.b);
+            try settle(p, x.c);
+        },
+        else => {},
+    }
+}
+fn settleList(p: *Parser, l: u32) Error!void {
+    for (0..p.u.list(l).len) |i| try settle(p, p.u.list(l)[i]);
+}
+
+fn typed(p: *Parser, x: *const Tree) Error!Tree {
+    const u = p.u;
+    const t = &u.types;
+    var y = x.*;
+    switch (x.op) {
+        .name => return name(p, x),
+        .member => return member(p, x),
+        .this, .throw => {
+            if (x.op == .throw and x.a != none) {
+                if (!u.options.exceptions) return p.failAt(x.loc, "exceptions are switched off", none);
+                const ty = try t.decay(u.tree(x.a).ty);
+                y.a = try convert(p, x.a, ty);
+            }
+            return y;
+        },
+        .overloads => return overloads(p, x),
+        .paren => {
+            const e = u.tree(x.a);
+            y.ty = e.ty;
+            y.category = e.category;
+            return y;
+        },
+        .unary => return unary(p, x),
+        .postfix => {
+            if (try operator(p, x, @fromBackingInt(x.sub), &.{ x.a, try exprs.integer(p, x.loc, 0, .basic(.int)) })) |c| return c;
+            try mustChange(p, x.a);
+            const ty = u.tree(x.a).ty;
+            if (!t.isArithmetic(ty) and t.kind(ty) != .pointer) return p.failAt(x.loc, "this cannot be counted up or down", none);
+            if (t.kind(ty) == .pointer) _ = try layout.sizeOf(u, t.pointee(ty), x.loc);
+            y.ty = ty.bare();
+            return y;
+        },
+        .binary => return binary(p, x),
+        .assign => return assign(p, x),
+        .conditional => return conditional(p, x),
+        .call => return call(p, x),
+        .index => return index(p, x),
+        .cast => return cast(p, x),
+        .construct => return construct(p, x),
+        .braced => {
+            y.ty = .basic(.braced);
+            return y;
+        },
+        .designated => return y,
+        .new => return new(p, x),
+        .delete => return delete(p, x),
+        .type_id => {
+            const s = u.std_scope;
+            const d = if (s == none) none else u.named(s, u.known.type_info);
+            if (d == none or u.decl(d).kind != .class) return p.failAt(x.loc, "typeid needs <typeinfo>", none);
+            y.ty = try t.withCv(u.decl(d).ty, true, false);
+            y.category = .lvalue;
+            if (x.b == none) {
+                y.a = (try t.withoutCv(t.deref(.of(x.a)))).raw();
+            } else if (t.kind(u.tree(x.a).ty) == .overloaded) return p.failAt(x.loc, "it is not clear which function is meant", none);
+            return y;
+        },
+        .sizeof_value, .sizeof_type, .alignof_type => {
+            var ty: Type = if (x.op == .sizeof_value) u.tree(x.a).ty else t.deref(.of(x.a));
+            if (x.op == .sizeof_value and u.tree(x.a).op == .member and !u.tree(x.a).flags.set and u.decl(u.tree(x.a).b).kind == .field and u.fieldOf(u.tree(x.a).b).is_bits) return p.failAt(x.loc, "a bit-field has no size", none);
+            if (x.op == .alignof_type) while (t.kind(ty) == .array) {
+                ty = t.node(ty).a;
+            };
+            if (try convert_.needClass(p, t.cvOf(ty), x.loc)) |c| try template.complete(p, c, x.loc);
+            const z = try layout.sizeOf(u, ty, x.loc);
+            return known(try sizeType(p), if (x.op == .alignof_type) z.alignment else z.size, x.loc);
+        },
+        .noexcept_value => return known(.basic(.bool), @intFromBool(!try mayThrow(p, x.a)), x.loc),
+        .va_arg => {
+            if (t.kind(x.ty) == .record and !u.classOf(u.classType(x.ty).?).trivial_copy) return p.failAt(x.loc, "only trivial objects are taken from '...'", none);
+            return y;
+        },
+        .pseudo_destroy => {
+            y.ty = .basic(.void);
+            return y;
+        },
+        .nothing => return p.failAt(x.loc, "a value is expected here, not a type", none),
+        .int, .real, .string, .null_ptr, .materialize, .default_arg => return y,
+        else => return p.failAt(x.loc, "this expression is not supported yet", none),
+    }
+}
+
+/// A constant as a tree.
+fn known(ty: Type, v: u64, where: u32) Tree {
+    return .{ .op = .int, .value = v, .a = 0, .b = 0, .ty = ty, .loc = where };
+}
+
+fn name(p: *Parser, x: *const Tree) Error!Tree {
+    const u = p.u;
+    var y = x.*;
+    const d = u.decl(x.a);
+    switch (d.kind) {
+        .enumerator => {
+            const v = d.a | (@as(u64, d.b) << 32);
+            var e = known(d.ty, v, x.loc);
+            // Negative values fill the upper half.
+            if (constant.wrap(p, d.ty, v) < 0) {
+                e.a = none;
+                e.b = none;
+            }
+            return e;
+        },
+        .binding => y.category = .lvalue,
+        .variable, .parameter => {
+            if (u.types.kind(d.ty) == .auto) return p.failAt(x.loc, "'{s}' is used in its own initializer", d.name);
+            y.category = .lvalue;
+        },
+        // `&C::f`, or sizeof(C::f).
+        .field => y.category = .lvalue,
+        else => return p.failAt(x.loc, "'{s}' is no value", d.name),
+    }
+    y.ty = u.types.deref(d.ty);
+    return y;
+}
+
+fn overloads(p: *Parser, x: *const Tree) Error!Tree {
+    const u = p.u;
+    var y = x.*;
+    y.ty = .basic(.overloaded);
+    if (x.a == none) return y;
+    const xs = u.list(x.a);
+    // One function is itself, unless its type is still open.
+    if (xs.len != 1) return y;
+    var d = xs[0];
+    if (u.decl(d).kind == .template) {
+        if (x.b == none) return y;
+        d = try template.explicitFunction(p, d, x.b, x.loc) orelse return y;
+    } else if (x.b != none) return p.failAt(x.loc, "'{s}' is no template", u.decl(d).name);
+    // Who calls it may bring in more by the arguments: `call` looks at `a` of the original then.
+    y.value = 1;
+    return y;
+}
+
+/// A single function named by an `overloads` tree, as an lvalue.
+fn single(p: *Parser, i: u32) Error!u32 {
+    const u = p.u;
+    var e = i;
+    while (u.tree(e).op == .paren) e = u.tree(e).a;
+    const x = u.tree(e).*;
+    if (x.op != .overloads or x.value != 1) return i;
+    var d = u.list(x.a)[0];
+    if (u.decl(d).kind == .template) d = (try template.explicitFunction(p, d, x.b, x.loc)).?;
+    if (u.funcOf(d).deleted) return p.failAt(x.loc, "'{s}' is deleted", u.decl(d).name);
+    try needResult(p, d, x.loc);
+    want(p, d);
+    return p.make(.{ .op = .name, .a = d, .ty = u.decl(d).ty, .category = .lvalue, .loc = x.loc, .flags = .{ .checked = true, .qualified = x.flags.qualified } });
+}
+
+/// Knows the result of a function declared with `auto`.
+fn needResult(p: *Parser, d: u32, where: u32) Error!void {
+    if (!p.u.funcOf(d).deduce_result) return;
+    try template.define(p, d, where);
+    if (p.u.funcOf(d).body == none) try stmts.functionBody(p, d);
+    if (p.u.funcOf(d).deduce_result) return p.failAt(where, "the result type of '{s}' is not known yet", p.u.decl(d).name);
+}
+
+fn member(p: *Parser, x: *const Tree) Error!Tree {
+    const u = p.u;
+    const t = &u.types;
+    var y = x.*;
+    if (x.flags.set) {
+        y.ty = .basic(.bound_member);
+        return y;
+    }
+    const d = u.decl(x.b);
+    if (d.kind == .enumerator) return name(p, &.{ .op = .name, .a = x.b, .loc = x.loc });
+    y.ty = t.deref(d.ty);
+    y.category = .lvalue;
+    if (d.kind != .field) return y;
+    const object = u.tree(x.a);
+    if (x.flags.arrow) {
+        y.a = try rvalue(p, x.a);
+    } else if (object.category != .lvalue and !t.isRef(d.ty)) y.category = .xvalue;
+    if (!t.isRef(d.ty)) {
+        const o = if (x.flags.arrow) t.pointee(object.ty) else object.ty;
+        y.ty = try t.withCv(y.ty, o.is_const and !d.flags.mutable, o.is_volatile);
+    }
+    // The way to members of unnamed unions goes through their variable.
+    const own = u.memberOf(x.b).?;
+    if (u.decl(own).flags.anonymous) y.a = try throughUnnamed(p, y.a, &y, own);
+    return y;
+}
+
+/// The object `e` of class `from`, or the unnamed union in it that has the class `own`.
+fn throughUnnamed(p: *Parser, e: u32, y: *Tree, own: u32) Error!u32 {
+    const u = p.u;
+    // The field or variable that is the unnamed one.
+    var i = own + 1;
+    while (i < u.decls.len) : (i += 1) {
+        const d = u.decl(i);
+        if (d.flags.anonymous and d.kind == .field and u.classType(d.ty) == own) break;
+    }
+    if (i >= u.decls.len) return e;
+    const outer = u.memberOf(i).?;
+    var o = e;
+    if (u.decl(outer).flags.anonymous) o = try throughUnnamed(p, e, y, outer);
+    const x = u.tree(o);
+    const c = if (y.flags.arrow) u.types.pointee(x.ty) else x.ty;
+    const m = try p.make(.{ .op = .member, .a = o, .b = i, .ty = try u.types.withCv(u.decl(i).ty, c.is_const, c.is_volatile), .category = if (y.flags.arrow) .lvalue else x.category, .loc = y.loc, .flags = .{ .arrow = y.flags.arrow, .checked = true } });
+    y.flags.arrow = false;
+    return m;
+}
+
+/// `x` of `x->y`: a pointer, after as many `operator->` as there are.
+pub fn arrowOperand(p: *Parser, i: u32) Error!u32 {
+    const u = p.u;
+    var e = i;
+    for (0..32) |_| {
+        const x = u.tree(e).*;
+        if (u.types.kind(x.ty) == .record) {
+            const y = try operator(p, &.{ .op = .unary, .loc = x.loc }, .arrow, &.{e}) orelse return p.failAt(x.loc, "this object has no operator->", none);
+            e = try p.make(y);
+            u.tree(e).flags.checked = true;
+            continue;
+        }
+        const v = try rvalue(p, e);
+        if (u.types.kind(u.tree(v).ty) != .pointer) return p.failAt(x.loc, "'->' needs a pointer", none);
+        return v;
+    }
+    return p.failAt(u.tree(i).loc, "operator-> goes on for too long", none);
+}
+
+fn mustChange(p: *Parser, e: u32) Error!void {
+    const x = p.u.tree(e);
+    if (x.category != .lvalue) return p.failAt(x.loc, "this is no variable that can be changed", none);
+    if (p.u.types.cvOf(x.ty).is_const) return p.failAt(x.loc, "this is const", none);
+    const k = p.u.types.kind(x.ty);
+    if (k == .array or k == .func or k == .overloaded) return p.failAt(x.loc, "this cannot be assigned to", none);
+}
+
+fn unary(p: *Parser, x: *const Tree) Error!Tree {
+    const u = p.u;
+    const t = &u.types;
+    const k: Kind = @fromBackingInt(x.sub);
+    var y = x.*;
+    if (k == .amp) return addressOf(p, x);
+    if (try operator(p, x, k, &.{x.a})) |c| return c;
+    var a = try single(p, x.a);
+    if (t.kind(u.tree(a).ty) == .record) {
+        const w: Wanted = switch (k) {
+            .star => .pointer,
+            .tilde => .integral,
+            else => .arithmetic,
+        };
+        if (k != .bang) a = try classTo(p, a, w) orelse return p.failAt(x.loc, "this operator is not defined for the class", none);
+    }
+    switch (k) {
+        .bang => {
+            y.a = try toBool(p, a);
+            y.ty = .basic(.bool);
+        },
+        .star => {
+            const v = try rvalue(p, a);
+            if (t.kind(u.tree(v).ty) != .pointer) return p.failAt(x.loc, "only a pointer can be followed", none);
+            const to = t.pointee(u.tree(v).ty);
+            if (t.kind(to) == .void) return p.failAt(x.loc, "a void* points to nothing that can be used", none);
+            y.a = v;
+            y.ty = to;
+            y.category = .lvalue;
+        },
+        .plus_plus, .minus_minus => {
+            try mustChange(p, a);
+            const ty = u.tree(a).ty;
+            if ((!t.isArithmetic(ty) and t.kind(ty) != .pointer) or t.kind(ty) == .bool) return p.failAt(x.loc, "this cannot be counted up or down", none);
+            if (t.kind(ty) == .pointer) _ = try layout.sizeOf(u, t.pointee(ty), x.loc);
+            y.a = a;
+            y.ty = ty;
+            y.category = .lvalue;
+        },
+        else => {
+            const v = try rvalue(p, a);
+            const ty = u.tree(v).ty;
+            if (k == .plus and t.kind(ty) == .pointer) {
+                y.a = v;
+                y.ty = ty;
+                return y;
+            }
+            const vector = t.kind(ty) == .vector;
+            if (vector) return p.failAt(x.loc, "operators of vectors are not supported yet", none);
+            if (!t.isArithmetic(ty) and (t.kind(ty) != .enum_ or isScoped(p, ty))) return p.failAt(x.loc, "this operator needs a number", none);
+            if (k == .tilde and t.isFloat(ty)) return p.failAt(x.loc, "this operator needs an integer", none);
+            y.ty = try promoted(p, ty);
+            y.a = try convert(p, v, y.ty);
+        },
+    }
+    return y;
+}
+
+fn addressOf(p: *Parser, x: *const Tree) Error!Tree {
+    const u = p.u;
+    const t = &u.types;
+    var y = x.*;
+    if (try operator(p, x, .amp, &.{x.a})) |c| return c;
+    const a = try single(p, x.a);
+    const e = u.tree(a).*;
+    y.a = a;
+    if (t.kind(e.ty) == .overloaded) {
+        // Which one is decided by what it becomes.
+        y.ty = .basic(.overloaded);
+        return y;
+    }
+    if (e.op == .name and !x.flags.alt) {
+        const d = u.decl(e.a);
+        const is_member = u.memberOf(e.a) != null and !d.flags.static and (d.kind == .field or d.kind == .function);
+        if (is_member) {
+            if (!e.flags.qualified) return p.failAt(x.loc, "a pointer to a member is written &Class::member", none);
+            y.ty = try t.memberPointer(u.decl(u.memberOf(e.a).?).ty, t.deref(d.ty));
+            return y;
+        }
+    }
+    if (t.kind(e.ty) == .bound_member) return p.failAt(x.loc, "a pointer to a member is written &Class::member", none);
+    if (e.category != .lvalue) return p.failAt(x.loc, "this has no address", none);
+    if (e.op == .member and u.decl(e.b).kind == .field and u.fieldOf(e.b).is_bits) return p.failAt(x.loc, "a bit-field has no address", none);
+    y.ty = try t.pointer(e.ty);
+    return y;
+}
+
+// ---- operators ----
+
+/// `operator` functions for operands of which one is a class or enumeration. Null: the operator
+/// is the built-in one (after conversions of the operands that are classes).
+fn operator(p: *Parser, x: *const Tree, k: Kind, args: []const u32) Error!?Tree {
+    const u = p.u;
+    const t = &u.types;
+    var overloadable = false;
+    for (args) |a| {
+        const ty = u.tree(a).ty;
+        overloadable = overloadable or t.kind(ty) == .record or t.kind(ty) == .enum_;
+    }
+    if (!overloadable) return null;
+    var buf: [24]u8 = undefined;
+    const spelled = if (k == .l_paren) "()" else if (k == .l_square) "[]" else k.punct();
+    const full = std.fmt.bufPrint(&buf, "operator{s}", .{spelled}) catch unreachable;
+    const sym = u.symbols.find(full);
+    const mark = u.stack.len;
+    defer u.stack.len = mark;
+    var from_class: u32 = 0;
+    if (sym) |s| {
+        if (try convert_.needClass(p, u.tree(args[0]).ty, x.loc)) |c| if (u.classOf(c).complete or u.classOf(c).being_defined) {
+            _ = try lookup.inClass(u, c, s, .any);
+        };
+        from_class = u.stack.len - mark;
+        // `=`, `()`, `[]` and `->` are only members.
+        if (k != .equal and k != .l_paren and k != .l_square and k != .arrow) {
+            const at = u.stack.len;
+            try freeOperators(p, s);
+            var ts: [3]Type = undefined;
+            for (args, 0..) |a, i| ts[i] = u.tree(a).ty;
+            try lookup.byArguments(u, s, ts[0..args.len], at);
+        }
+    }
+    const all = u.stack.from(mark);
+    if (all.len != 0) {
+        const members = all[0..from_class];
+        const others = all[from_class..];
+        var m: convert_.Result = .none;
+        if (members.len != 0) m = try convert_.choose(p, .{ .candidates = members, .args = args[1..], .object = args[0], .where = x.loc });
+        var o: convert_.Result = .none;
+        if (others.len != 0) o = try convert_.choose(p, .{ .candidates = others, .args = args, .where = x.loc });
+        if (m == .ambiguous or o == .ambiguous) return p.failAt(x.loc, "more than one operator{s} fits", try u.symbols.intern(spelled));
+        if (m == .decl and o == .decl) {
+            // One of each: compared argument by argument.
+            const order = try memberOrFree(p, m.decl, o.decl, args);
+            if (order == 0) return p.failAt(x.loc, "more than one operator{s} fits", try u.symbols.intern(spelled));
+            if (order > 0) o = .none else m = .none;
+        }
+        if (m == .decl) return try takeOperator(p, args[0], m.decl, args[1..], x.loc);
+        if (o == .decl) {
+            // For enumerations the built-in operator may be the better one: only when nothing had to be converted by the program.
+            if (u.funcOf(o.decl).deleted) return p.failAt(x.loc, "operator{s} is deleted", try u.symbols.intern(spelled));
+            return try callFunction(p, o.decl, args, x.loc);
+        }
+    }
+    return rewritten(p, x, k, args);
+}
+
+fn takeOperator(p: *Parser, object: u32, f: u32, args: []const u32, where: u32) Error!Tree {
+    if (p.u.funcOf(f).deleted) return p.failAt(where, "'{s}' is deleted", p.u.decl(f).name);
+    const e = try callMember(p, object, false, f, args, where);
+    return p.u.tree(e).*;
+}
+
+fn freeOperators(p: *Parser, s: Sym) Error!void {
+    // Members of classes around do not hide the operators of the namespaces.
+    const u = p.u;
+    var from = p.scope;
+    while (u.scope(from).kind == .class) from = u.scope(from).parent;
+    const f = try lookup.unqualified(u, from, s, p.limit, .any);
+    // Members found through a class further out.
+    var n = f.mark;
+    for (f.mark..u.stack.len) |i| {
+        const d = u.stack.items[i];
+        if (u.memberOf(d) != null) continue;
+        u.stack.items[n] = d;
+        n += 1;
+    }
+    u.stack.len = n;
+}
+
+fn memberOrFree(p: *Parser, m: u32, o: u32, args: []const u32) Error!i8 {
+    const u = p.u;
+    var total: i8 = 0;
+    const ps = u.types.params_of(u.decl(m).ty);
+    for (args, 0..) |a, i| {
+        const free = try convert_.sequence(p, a, u.types.params_of(u.decl(o).ty)[i], .{});
+        const own: convert_.Conv = if (i == 0) blk: {
+            const cv = u.types.node(u.decl(m).ty).cv;
+            const c = try u.types.withCv(u.decl(u.memberOf(m).?).ty, cv & 1 != 0, cv & 2 != 0);
+            break :blk .{ .rank = .exact, .binds = .lref, .plain_object = true, .to = try u.types.lref(c) };
+        } else if (i - 1 < ps.len) try convert_.sequence(p, a, ps[i - 1], .{}) else .{ .rank = .ellipsis };
+        const order = convert_.compare(p, &own, &free);
+        if (order == 0) continue;
+        if (total != 0 and total != order) return 0;
+        total = order;
+    }
+    if (total != 0) return total;
+    const mt = u.decl(m).from != none and u.decl(u.decl(m).from).kind == .template and u.memberOf(u.decl(m).from) != null;
+    const ot = u.decl(o).from != none and u.decl(u.decl(o).from).kind == .template;
+    if (mt != ot) return if (ot) 1 else -1;
+    return 0;
+}
+
+/// C++20: `a != b` from `==`, and the comparisons from `<=>`.
+fn rewritten(p: *Parser, x: *const Tree, k: Kind, args: []const u32) Error!?Tree {
+    const u = p.u;
+    if (u.options.standard < 20 or args.len != 2 or x.value == 1) return null;
+    const a = u.tree(args[0]).ty;
+    const b = u.tree(args[1]).ty;
+    if (u.types.kind(a) != .record and u.types.kind(b) != .record) return null;
+    // `value` keeps the second try from trying again.
+    var y = x.*;
+    y.value = 1;
+    switch (k) {
+        .equal_equal => {
+            if (a.sameBare(b)) return null;
+            return operator(p, &y, .equal_equal, &.{ args[1], args[0] });
+        },
+        .bang_equal => {
+            const e = try operator(p, &y, .equal_equal, args) orelse try operator(p, &y, .equal_equal, &.{ args[1], args[0] }) orelse return null;
+            const v = try p.make(e);
+            u.tree(v).flags.checked = true;
+            return .{ .op = .unary, .sub = @backingInt(Kind.bang), .a = try toBool(p, v), .ty = .basic(.bool), .loc = x.loc };
+        },
+        .less, .greater, .less_equal, .greater_equal => {
+            const first = try operator(p, &y, .spaceship, args);
+            const e = first orelse try operator(p, &y, .spaceship, &.{ args[1], args[0] }) orelse return null;
+            const v = try p.make(e);
+            u.tree(v).flags.checked = true;
+            const zero = try exprs.integer(p, x.loc, 0, .basic(.int));
+            const sides = if (first != null) [2]u32{ v, zero } else [2]u32{ zero, v };
+            return operator(p, &y, k, &sides);
+        },
+        else => return null,
+    }
+}
+
+fn isPointerLike(p: *const Parser, t: Type) bool {
+    return switch (p.u.types.kind(t)) {
+        .pointer, .nullptr, .member_ptr => true,
+        else => false,
+    };
+}
+
+/// Operands that are classes become what they convert to.
+fn plainOperand(p: *Parser, e: u32, wanted: []const Wanted, where: u32) Error!u32 {
+    const u = p.u;
+    const a = try single(p, e);
+    if (u.types.kind(u.tree(a).ty) != .record) return rvalue(p, a);
+    for (wanted) |w| if (try classTo(p, a, w)) |v| return v;
+    return p.failAt(where, "this operator is not defined for the class", none);
+}
+
+fn binary(p: *Parser, x: *const Tree) Error!Tree {
+    const u = p.u;
+    const t = &u.types;
+    const k: Kind = @fromBackingInt(x.sub);
+    var y = x.*;
+    y.value = 0;
+    if (k != .dot_star) if (try operator(p, x, k, &.{ x.a, x.b })) |c| return c;
+    switch (k) {
+        .comma => {
+            y.b = try single(p, x.b);
+            y.ty = u.tree(y.b).ty;
+            y.category = u.tree(y.b).category;
+            return y;
+        },
+        .amp_amp, .pipe_pipe => {
+            y.a = try toBool(p, x.a);
+            y.b = try toBool(p, x.b);
+            y.ty = .basic(.bool);
+            return y;
+        },
+        .dot_star, .arrow_star => return memberByPointer(p, x, k),
+        .spaceship => return p.failAt(x.loc, "the built-in '<=>' is not supported yet", none),
+        else => {},
+    }
+    const compares = switch (k) {
+        .equal_equal, .bang_equal, .less, .greater, .less_equal, .greater_equal => true,
+        else => false,
+    };
+    const order: []const Wanted = if (k == .plus or k == .minus or compares) &.{ .arithmetic, .pointer } else if (k == .star or k == .slash) &.{.arithmetic} else &.{.integral};
+    var a = try plainOperand(p, x.a, order, x.loc);
+    var b = try plainOperand(p, x.b, order, x.loc);
+    var ta = u.tree(a).ty;
+    var tb = u.tree(b).ty;
+    if (t.kind(ta) == .vector or t.kind(tb) == .vector) return p.failAt(x.loc, "operators of vectors are not supported yet", none);
+    if (isPointerLike(p, ta) or isPointerLike(p, tb)) {
+        if (compares) {
+            const c = try compositePointer(p, a, b, x.loc);
+            y.a = try convert(p, a, c);
+            y.b = try convert(p, b, c);
+            y.ty = .basic(.bool);
+            return y;
+        }
+        if (k == .plus and t.kind(ta) != .pointer) {
+            // The pointer stands on the left.
+            std.mem.swap(u32, &a, &b);
+            std.mem.swap(Type, &ta, &tb);
+        }
+        if ((k != .plus and k != .minus) or t.kind(ta) != .pointer) return p.failAt(x.loc, "pointers do not have this operator", none);
+        _ = try layout.sizeOf(u, t.pointee(ta), x.loc);
+        if (t.kind(tb) == .pointer) {
+            if (k != .minus or (try t.withoutCv(t.pointee(ta))) != (try t.withoutCv(t.pointee(tb)))) return p.failAt(x.loc, "these pointers cannot be subtracted", none);
+            y.a = a;
+            y.b = b;
+            y.ty = differenceType(p);
+            return y;
+        }
+        if (!t.isInteger(tb) and (t.kind(tb) != .enum_ or isScoped(p, tb))) return p.failAt(x.loc, "only an integer can be added to a pointer", none);
+        y.a = a;
+        y.b = try convert(p, b, try promoted(p, tb));
+        y.ty = ta.bare();
+        return y;
+    }
+    const same_enum = t.kind(ta) == .enum_ and ta.sameBare(tb);
+    if (compares and same_enum and isScoped(p, ta)) {
+        y.a = a;
+        y.b = b;
+        y.ty = .basic(.bool);
+        return y;
+    }
+    for ([_]Type{ ta, tb }) |z| if (!t.isArithmetic(z) and (t.kind(z) != .enum_ or isScoped(p, z))) return p.failAt(x.loc, "this operator does not fit these operands", none);
+    const whole = switch (k) {
+        .percent, .amp, .pipe, .caret, .less_less, .greater_greater => true,
+        else => false,
+    };
+    if (whole and (t.isFloat(ta) or t.isFloat(tb))) return p.failAt(x.loc, "this operator needs integers", none);
+    if (k == .less_less or k == .greater_greater) {
+        y.ty = try promoted(p, ta);
+        y.a = try convert(p, a, y.ty);
+        y.b = try convert(p, b, try promoted(p, tb));
+        return y;
+    }
+    const c = try commonType(p, ta, tb);
+    y.a = try convert(p, a, c);
+    y.b = try convert(p, b, c);
+    y.ty = if (compares) .basic(.bool) else c;
+    return y;
+}
+
+/// The type two pointers are compared in, or the two sides of `?:` have.
+fn compositePointer(p: *Parser, a: u32, b: u32, where: u32) Error!Type {
+    const u = p.u;
+    const t = &u.types;
+    const ta = u.tree(a).ty.bare();
+    const tb = u.tree(b).ty.bare();
+    if (ta == tb) return ta;
+    if ((try convert_.sequence(p, a, tb, .{ .user = false })).good()) return tb;
+    if ((try convert_.sequence(p, b, ta, .{ .user = false })).good()) return ta;
+    if (t.kind(ta) == .pointer and t.kind(tb) == .pointer) {
+        // `T const*` and `T volatile*`: both.
+        const x = t.pointee(ta);
+        const y = t.pointee(tb);
+        const c = try t.pointer(try t.withCv(x, y.is_const or x.is_const, y.is_volatile or x.is_volatile));
+        if ((try convert_.sequence(p, b, c, .{ .user = false })).good()) return c;
+        const d = try t.pointer(try t.withCv(y, y.is_const or x.is_const, y.is_volatile or x.is_volatile));
+        if ((try convert_.sequence(p, a, d, .{ .user = false })).good()) return d;
+    }
+    return p.failAt(where, "these pointers have nothing in common", none);
+}
+
+fn memberByPointer(p: *Parser, x: *const Tree, k: Kind) Error!Tree {
+    const u = p.u;
+    const t = &u.types;
+    var y = x.*;
+    const m = try rvalue(p, x.b);
+    const tm = u.tree(m).ty;
+    if (t.kind(tm) != .member_ptr) return p.failAt(x.loc, "a pointer to a member is expected on the right", none);
+    const class = t.memberClass(tm);
+    var object = x.a;
+    var ty = u.tree(object).ty;
+    if (k == .arrow_star) {
+        object = try rvalue(p, object);
+        ty = u.tree(object).ty;
+        if (t.kind(ty) != .pointer) return p.failAt(x.loc, "'->*' needs a pointer", none);
+        object = try convert(p, object, try t.pointer(try t.withCv(class, t.pointee(ty).is_const, t.pointee(ty).is_volatile)));
+        ty = t.pointee(ty);
+    } else {
+        const target = try t.withCv(class, ty.is_const, ty.is_volatile);
+        object = try convert(p, object, if (u.tree(object).category == .lvalue) try t.lref(target) else try t.rref(target));
+    }
+    y.a = object;
+    y.b = m;
+    const to = t.node(tm).a;
+    if (t.kind(to) == .func) {
+        y.ty = .basic(.bound_member);
+        return y;
+    }
+    y.ty = try t.withCv(to, ty.is_const, ty.is_volatile);
+    y.category = if (k == .arrow_star or u.tree(object).category == .lvalue) .lvalue else .xvalue;
+    return y;
+}
+
+fn assign(p: *Parser, x: *const Tree) Error!Tree {
+    const u = p.u;
+    const t = &u.types;
+    const k: Kind = @fromBackingInt(x.sub);
+    var y = x.*;
+    const left = u.tree(x.a).*;
+    if (try operator(p, x, k, &.{ x.a, x.b })) |c| return c;
+    if (t.kind(left.ty) == .record) return p.failAt(x.loc, "the class has no assignment for this", none);
+    try mustChange(p, x.a);
+    y.ty = left.ty;
+    y.category = .lvalue;
+    if (k == .equal) {
+        y.b = try convert(p, x.b, left.ty.bare());
+        return y;
+    }
+    const b = try plainOperand(p, x.b, &.{ .arithmetic, .integral }, x.loc);
+    const tb = u.tree(b).ty;
+    if (t.kind(left.ty) == .pointer) {
+        if ((k != .plus_equal and k != .minus_equal) or !(t.isInteger(tb) or t.kind(tb) == .enum_)) return p.failAt(x.loc, "pointers do not have this operator", none);
+        _ = try layout.sizeOf(u, t.pointee(left.ty), x.loc);
+        y.b = try convert(p, b, try promoted(p, tb));
+        y.c = left.ty.bare().raw();
+        return y;
+    }
+    if (!t.isArithmetic(left.ty)) return p.failAt(x.loc, "this operator needs a number", none);
+    if (!t.isArithmetic(tb) and (t.kind(tb) != .enum_ or isScoped(p, tb))) return p.failAt(x.loc, "this operator needs a number", none);
+    const shift = k == .less_less_equal or k == .greater_greater_equal;
+    const whole = shift or switch (k) {
+        .percent_equal, .amp_equal, .pipe_equal, .caret_equal => true,
+        else => false,
+    };
+    if (whole and (t.isFloat(left.ty) or t.isFloat(tb))) return p.failAt(x.loc, "this operator needs integers", none);
+    // The operation is done in the common type, kept in `c`.
+    const c = if (shift) try promoted(p, left.ty) else try commonType(p, left.ty, tb);
+    y.c = c.raw();
+    y.b = try convert(p, b, if (shift) try promoted(p, tb) else c);
+    return y;
+}
+
+fn conditional(p: *Parser, x: *const Tree) Error!Tree {
+    const u = p.u;
+    const t = &u.types;
+    var y = x.*;
+    y.a = try toBool(p, x.a);
+    const b = try single(p, x.b);
+    const c = try single(p, x.c);
+    const xb = u.tree(b).*;
+    const xc = u.tree(c).*;
+    y.b = b;
+    y.c = c;
+    if (xb.op == .throw or xc.op == .throw) {
+        const e = if (xb.op == .throw) xc else xb;
+        y.ty = e.ty;
+        y.category = e.category;
+        if (e.op == .throw) y.ty = .basic(.void);
+        return y;
+    }
+    if (xb.ty == xc.ty and xb.category == xc.category) {
+        y.ty = xb.ty;
+        y.category = xb.category;
+        return y;
+    }
+    if (t.kind(xb.ty) == .void or t.kind(xc.ty) == .void) return p.failAt(x.loc, "only one side of '?:' has a value", none);
+    const classes_in = t.kind(xb.ty) == .record or t.kind(xc.ty) == .record;
+    if (classes_in or (xb.category != .prvalue and xc.category != .prvalue and xb.ty.sameBare(xc.ty))) {
+        // One side becomes the other: as a reference first, then as a value.
+        const forms = [_]unit.Category{ .lvalue, .xvalue, .prvalue };
+        for (forms) |f| {
+            const to_c = try matching(p, b, &xc, f);
+            const to_b = try matching(p, c, &xb, f);
+            if (to_c == null and to_b == null) continue;
+            if (to_c != null and to_b != null and to_c.? != to_b.?) {
+                if (f != .prvalue) continue;
+                return p.failAt(x.loc, "both sides of '?:' can become the other", none);
+            }
+            const target = to_c orelse to_b.?;
+            y.b = try convert(p, b, target);
+            y.c = try convert(p, c, target);
+            y.ty = t.deref(target);
+            y.category = f;
+            return y;
+        }
+        return p.failAt(x.loc, "the sides of '?:' do not fit together", none);
+    }
+    const vb = try rvalue(p, b);
+    const vc = try rvalue(p, c);
+    const tb = u.tree(vb).ty;
+    const tc = u.tree(vc).ty;
+    if (isPointerLike(p, tb) or isPointerLike(p, tc)) {
+        y.ty = try compositePointer(p, vb, vc, x.loc);
+    } else if (tb.sameBare(tc)) {
+        y.ty = tb.bare();
+    } else {
+        for ([_]Type{ tb, tc }) |z| if (!t.isArithmetic(z) and (t.kind(z) != .enum_ or isScoped(p, z))) return p.failAt(x.loc, "the sides of '?:' do not fit together", none);
+        y.ty = try commonType(p, tb, tc);
+    }
+    y.b = try convert(p, vb, y.ty);
+    y.c = try convert(p, vc, y.ty);
+    y.category = .prvalue;
+    return y;
+}
+
+/// The type `e` can take to match `other` in the given form, or null.
+fn matching(p: *Parser, e: u32, other: *const Tree, form: unit.Category) Error!?Type {
+    const t = &p.u.types;
+    if (form != .prvalue and other.category != form) return null;
+    const target = switch (form) {
+        .lvalue => try t.lref(other.ty),
+        .xvalue => try t.rref(other.ty),
+        .prvalue => other.ty.bare(),
+    };
+    const c = try convert_.sequence(p, e, target, .{});
+    if (!c.good() or (form != .prvalue and c.temporary)) return null;
+    // A class does not lose what makes it derived, nor const.
+    const from = p.u.tree(e).ty;
+    if (form == .prvalue and t.kind(from) == .record and t.kind(target) == .record and c.rank == .exact and from.is_const and !other.ty.is_const) return null;
+    return target;
+}
+
+fn index(p: *Parser, x: *const Tree) Error!Tree {
+    const u = p.u;
+    const t = &u.types;
+    if (try operator(p, x, .l_square, &.{ x.a, x.b })) |c| return c;
+    var a = try plainOperand(p, x.a, &.{ .pointer, .integral }, x.loc);
+    var b = try plainOperand(p, x.b, &.{ .integral, .pointer }, x.loc);
+    // `2[a]`
+    if (t.kind(u.tree(a).ty) != .pointer) std.mem.swap(u32, &a, &b);
+    const ty = u.tree(a).ty;
+    const n = u.tree(b).ty;
+    if (t.kind(ty) != .pointer or !(t.isInteger(n) or (t.kind(n) == .enum_ and !isScoped(p, n)))) return p.failAt(x.loc, "'[]' needs a pointer and an integer", none);
+    _ = try layout.sizeOf(u, t.pointee(ty), x.loc);
+    // *(a + b)
+    const sum = try p.make(.{ .op = .binary, .sub = @backingInt(Kind.plus), .a = a, .b = try convert(p, b, try promoted(p, n)), .ty = ty.bare(), .loc = x.loc, .flags = .{ .checked = true } });
+    return .{ .op = .unary, .sub = @backingInt(Kind.star), .a = sum, .ty = t.pointee(ty), .category = .lvalue, .loc = x.loc };
+}
+
+// ---- calls ----
+
+/// What a call of a function with result `r` is.
+fn asResult(p: *const Parser, y: *Tree, r: Type) void {
+    y.ty = p.u.types.deref(r);
+    y.category = switch (p.u.types.kind(r)) {
+        .lref => .lvalue,
+        // An rvalue reference to a function is an lvalue.
+        .rref => if (p.u.types.kind(y.ty) == .func) .lvalue else .xvalue,
+        else => .prvalue,
+    };
+    if (y.category == .prvalue and p.u.types.kind(y.ty) != .record) y.ty = y.ty.bare();
+}
+
+fn callFunction(p: *Parser, f: u32, args: []const u32, where: u32) Error!Tree {
+    const u = p.u;
+    try needResult(p, f, where);
+    const l = try convert_.arguments(p, f, u.decl(f).ty, args, where);
+    want(p, f);
+    var y: Tree = .{ .op = .call, .a = try p.make(.{ .op = .name, .a = f, .ty = u.decl(f).ty, .category = .lvalue, .loc = where, .flags = .{ .checked = true } }), .b = l, .loc = where };
+    asResult(p, &y, u.types.node(u.decl(f).ty).a);
+    return y;
+}
+
+/// A call of the member function `f` with a settled object.
+pub fn callMember(p: *Parser, object: u32, arrow: bool, f: u32, args: []const u32, where: u32) Error!u32 {
+    const e = try p.make(try memberCall(p, object, arrow, false, f, args, where));
+    p.u.tree(e).flags.checked = true;
+    return e;
+}
+
+fn memberCall(p: *Parser, object: u32, arrow: bool, qualified: bool, f: u32, args: []const u32, where: u32) Error!Tree {
+    const u = p.u;
+    const t = &u.types;
+    try needResult(p, f, where);
+    const l = try convert_.arguments(p, f, u.decl(f).ty, args, where);
+    want(p, f);
+    var o = object;
+    if (!u.decl(f).flags.static) {
+        // Up to the base that has the function.
+        const own = u.decl(u.memberOf(f).?).ty;
+        if (arrow) {
+            o = try rvalue(p, o);
+            const c = t.pointee(u.tree(o).ty);
+            o = try convert(p, o, try t.pointer(try t.withCv(own, c.is_const, c.is_volatile)));
+        } else {
+            const x = u.tree(o).*;
+            const c = try t.withCv(own, x.ty.is_const, x.ty.is_volatile);
+            o = try convert(p, o, if (x.category == .lvalue) try t.lref(c) else try t.rref(c));
+        }
+    }
+    const callee = try p.make(.{ .op = .member, .a = o, .b = f, .ty = u.decl(f).ty, .category = .lvalue, .loc = where, .flags = .{ .arrow = arrow, .qualified = qualified, .checked = true } });
+    var y: Tree = .{ .op = .call, .a = callee, .b = l, .loc = where };
+    asResult(p, &y, t.node(u.decl(f).ty).a);
+    return y;
+}
+
+fn call(p: *Parser, x: *const Tree) Error!Tree {
+    const u = p.u;
+    const t = &u.types;
+    const args = u.list(x.b);
+    var c = x.a;
+    while (u.tree(c).op == .paren) c = u.tree(c).a;
+    const f = u.tree(c).*;
+    if (f.op == .overloads) return callByName(p, x, &f, args, c == x.a);
+    if (f.op == .member and f.flags.set) {
+        const set = u.list(f.b);
+        const d = try convert_.resolve(p, .{ .candidates = set, .explicit_args = f.c, .args = args, .object = f.a, .arrow = f.flags.arrow, .where = x.loc }, u.decl(set[0]).name);
+        return memberCall(p, f.a, f.flags.arrow, f.flags.qualified, d, args, x.loc);
+    }
+    if (f.op == .pseudo_destroy) {
+        if (args.len != 0) return p.failAt(x.loc, "a destructor has no arguments", none);
+        return f;
+    }
+    if (t.kind(f.ty) == .record) {
+        if (try convert_.needClass(p, f.ty, x.loc)) |_| {}
+        const mark = u.stack.len;
+        defer u.stack.len = mark;
+        const s = try u.symbols.intern("operator()");
+        _ = try lookup.inClass(u, u.classType(f.ty).?, s, .any);
+        if (u.stack.len != mark) {
+            const d = try convert_.resolve(p, .{ .candidates = u.stack.from(mark), .args = args, .object = c, .where = x.loc }, s);
+            return memberCall(p, c, false, false, d, args, x.loc);
+        }
+        // A conversion to a pointer to a function.
+        const v = try classTo(p, c, .pointer) orelse return p.failAt(x.loc, "this object cannot be called", none);
+        return callPointer(p, x, v, args);
+    }
+    if (t.kind(f.ty) == .bound_member) {
+        // (x.*f)(...)
+        const m = u.tree(f.b).ty;
+        const ty = t.node(m).a;
+        const l = try convert_.arguments(p, none, ty, args, x.loc);
+        var y: Tree = .{ .op = .call, .a = c, .b = l, .loc = x.loc };
+        asResult(p, &y, t.node(ty).a);
+        return y;
+    }
+    return callPointer(p, x, c, args);
+}
+
+fn callPointer(p: *Parser, x: *const Tree, c: u32, args: []const u32) Error!Tree {
+    const u = p.u;
+    const t = &u.types;
+    var ty = u.tree(c).ty;
+    var v = c;
+    if (t.kind(ty) != .func) {
+        v = try rvalue(p, c);
+        ty = u.tree(v).ty;
+        if (!t.isFuncPointer(ty)) return p.failAt(x.loc, "only a function can be called", none);
+        ty = t.pointee(ty);
+    }
+    const l = try convert_.arguments(p, none, ty, args, x.loc);
+    var y: Tree = .{ .op = .call, .a = v, .b = l, .loc = x.loc };
+    asResult(p, &y, t.node(ty).a);
+    return y;
+}
+
+fn callByName(p: *Parser, x: *const Tree, f: *const Tree, args: []const u32, bare: bool) Error!Tree {
+    const u = p.u;
+    const mark = u.stack.len;
+    defer u.stack.len = mark;
+    for (0..u.list(f.a).len) |i| _ = try u.stack.add(u.list(f.a)[i]);
+    // By the arguments, unless a member was found or the name is qualified or in parentheses.
+    const has_member = u.stack.len != mark and u.memberOf(u.stack.items[mark]) != null;
+    if (bare and !f.flags.qualified and !has_member) {
+        var ts: [64]Type = undefined;
+        if (args.len > ts.len) return error.NoSpace;
+        for (args, ts[0..args.len]) |a, *ty| ty.* = if (u.types.kind(u.tree(a).ty) == .overloaded or u.tree(a).op == .braced) types.no_type else u.tree(a).ty;
+        for (ts[0..args.len]) |ty| if (ty != types.no_type) {
+            _ = try convert_.needClass(p, ty, x.loc);
+        };
+        try lookup.byArguments(u, f.c, ts[0..args.len], mark);
+    }
+    if (u.stack.len == mark) {
+        if (std.meta.stringToEnum(features.Builtin, u.text(f.c))) |b| return builtin(p, x, b, args);
+        return p.failAt(f.loc, "'{s}' is not declared", f.c);
+    }
+    const d = try convert_.resolve(p, .{ .candidates = u.stack.from(mark), .explicit_args = f.b, .args = args, .where = x.loc }, f.c);
+    if (u.memberOf(d) != null and !u.decl(d).flags.static) return p.failAt(x.loc, "'{s}' needs an object", f.c);
+    return callFunction(p, d, args, x.loc);
+}
+
+// ---- built-in functions ----
+
+fn builtin(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32) Error!Tree {
+    const u = p.u;
+    const t = &u.types;
+    const Of = struct {
+        result: Type,
+        params: [3]Type = undefined,
+        n: usize,
+
+        fn make(result: Type, params: []const Type) @This() {
+            var o: @This() = .{ .result = result, .n = params.len };
+            @memcpy(o.params[0..params.len], params);
+            return o;
+        }
+    };
+    const void_ptr = try t.pointer(.basic(.void));
+    const const_void_ptr = try t.pointer(try t.withCv(.basic(.void), true, false));
+    const text = try t.pointer(try t.withCv(.basic(.char), true, false));
+    const size = try sizeType(p);
+    const int = Type.basic(.int);
+    const s: Of = switch (b) {
+        .__builtin_abort, .__builtin_trap, .__builtin_unreachable => Of.make(.basic(.void), &.{}),
+        .__builtin_alloca => Of.make(void_ptr, &.{size}),
+        .__builtin_assume => Of.make(.basic(.void), &.{.basic(.bool)}),
+        .__builtin_bswap16 => Of.make(.basic(.ushort), &.{.basic(.ushort)}),
+        .__builtin_bswap32 => Of.make(.basic(.uint), &.{.basic(.uint)}),
+        .__builtin_bswap64 => Of.make(try t.makeUnsigned(differenceType(p)), &.{size}),
+        .__builtin_clz, .__builtin_ctz, .__builtin_popcount => Of.make(int, &.{.basic(.uint)}),
+        .__builtin_clzl, .__builtin_ctzl, .__builtin_popcountl => Of.make(int, &.{.basic(.ulong)}),
+        .__builtin_clzll, .__builtin_ctzll, .__builtin_popcountll => Of.make(int, &.{.basic(.ullong)}),
+        .__builtin_expect => Of.make(.basic(.long), &.{ .basic(.long), .basic(.long) }),
+        .__builtin_extract_return_addr => Of.make(void_ptr, &.{void_ptr}),
+        .__builtin_frame_address, .__builtin_return_address => Of.make(void_ptr, &.{.basic(.uint)}),
+        .__builtin_huge_val => Of.make(.basic(.double), &.{}),
+        .__builtin_huge_valf => Of.make(.basic(.float), &.{}),
+        .__builtin_huge_vall => Of.make(.basic(.ldouble), &.{}),
+        .__builtin_nan => Of.make(.basic(.double), &.{text}),
+        .__builtin_nanf => Of.make(.basic(.float), &.{text}),
+        .__builtin_nanl => Of.make(.basic(.ldouble), &.{text}),
+        .__builtin_is_constant_evaluated => Of.make(.basic(.bool), &.{}),
+        .__builtin_memchr => Of.make(void_ptr, &.{ const_void_ptr, int, size }),
+        .__builtin_memcmp => Of.make(int, &.{ const_void_ptr, const_void_ptr, size }),
+        .__builtin_memcpy, .__builtin_memmove => Of.make(void_ptr, &.{ void_ptr, const_void_ptr, size }),
+        .__builtin_memset => Of.make(void_ptr, &.{ void_ptr, int, size }),
+        .__builtin_operator_delete => Of.make(.basic(.void), &.{void_ptr}),
+        .__builtin_operator_new => Of.make(void_ptr, &.{size}),
+        .__builtin_strlen => Of.make(size, &.{text}),
+        .__builtin_addressof => {
+            if (args.len != 1) return p.failAt(x.loc, "this built-in function has one argument", none);
+            const a = u.tree(args[0]);
+            if (a.category != .lvalue) return p.failAt(x.loc, "this has no address", none);
+            return .{ .op = .unary, .sub = @backingInt(Kind.amp), .a = args[0], .ty = try t.pointer(a.ty), .loc = x.loc };
+        },
+        .__builtin_launder, .__builtin_constant_p => {
+            if (args.len != 1) return p.failAt(x.loc, "this built-in function has one argument", none);
+            const a = try rvalue(p, args[0]);
+            const ty = u.tree(a).ty;
+            if (b == .__builtin_launder and t.kind(ty) != .pointer) return p.failAt(x.loc, "a pointer is expected here", none);
+            return builtinCall(p, x, b, &.{a}, if (b == .__builtin_launder) ty else int);
+        },
+        else => return p.failAt(x.loc, "this built-in function is not supported yet", none),
+    };
+    if (args.len != s.n) return p.failAt(x.loc, "this built-in function has another number of arguments", none);
+    var out: [4]u32 = undefined;
+    for (args, s.params[0..s.n], 0..) |a, ty, i| out[i] = try convert(p, a, ty);
+    return builtinCall(p, x, b, out[0..args.len], s.result);
+}
+
+/// The callee is a tree `nothing` whose `a` is the number of the function.
+fn builtinCall(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32, result: Type) Error!Tree {
+    const callee = try p.make(.{ .op = .nothing, .a = @backingInt(b), .loc = x.loc, .flags = .{ .checked = true } });
+    return .{ .op = .call, .a = callee, .b = try p.u.makeList(args), .ty = result, .loc = x.loc };
+}
+
+// ---- casts ----
+
+/// The category and type of something cast to `target`.
+fn castTo(p: *const Parser, y: *Tree, target: Type) void {
+    asResult(p, y, target);
+}
+
+fn cast(p: *Parser, x: *const Tree) Error!Tree {
+    const u = p.u;
+    const t = &u.types;
+    const kind: unit.CastKind = @fromBackingInt(x.sub);
+    var y = x.*;
+    const target = x.ty;
+    const e = if (t.isRef(target) or t.kind(target) == .pointer or t.kind(target) == .member_ptr) x.a else try single(p, x.a);
+    y.a = e;
+    castTo(p, &y, target);
+    switch (kind) {
+        .implicit => return y,
+        .bit => {
+            const a = try layout.sizeOf(u, u.tree(e).ty, x.loc);
+            const b = try layout.sizeOf(u, target, x.loc);
+            if (a.size != b.size) return p.failAt(x.loc, "the types of a bit cast have different sizes", none);
+            return y;
+        },
+        .constant => {
+            if (try constCast(p, e, target)) return finishCast(p, y, e, target);
+            return p.failAt(x.loc, "const_cast cannot do this", none);
+        },
+        .reinterpret => {
+            if (try reinterpret(p, e, target)) return finishCast(p, y, e, target);
+            return p.failAt(x.loc, "reinterpret_cast cannot do this", none);
+        },
+        .dynamic => return dynamicCast(p, x, e),
+        .static => return try staticCast(p, &y, e, target) orelse p.failAt(x.loc, "static_cast cannot do this", none),
+        .c_style, .functional => {
+            // [expr.cast]: the first of these that works.
+            if (try constCast(p, e, target)) return finishCast(p, y, e, target);
+            if (try staticCast(p, &y, e, target)) |r| return r;
+            const plain = try withoutInnerCv(p, target);
+            if (plain != target) {
+                var z = y;
+                castTo(p, &z, plain);
+                if (try staticCast(p, &z, e, plain)) |r| {
+                    const inner = try p.make(r);
+                    u.tree(inner).flags.checked = true;
+                    y.a = inner;
+                    return y;
+                }
+            }
+            if (try reinterpret(p, e, target)) return finishCast(p, y, e, target);
+            return p.failAt(x.loc, "this cast is not possible", none);
+        },
+    }
+}
+
+/// The type with const added at the level where a C cast may take it away.
+fn withoutInnerCv(p: *Parser, target: Type) Error!Type {
+    const t = &p.u.types;
+    return switch (t.kind(target)) {
+        .pointer => t.pointer(try t.withCv(t.pointee(target), true, true)),
+        .lref => t.lref(try t.withCv(t.deref(target), true, true)),
+        .rref => t.rref(try t.withCv(t.deref(target), true, true)),
+        else => target,
+    };
+}
+
+/// Reads the operand's value where the result is one.
+fn finishCast(p: *Parser, from: Tree, e: u32, target: Type) Error!Tree {
+    var y = from;
+    if (!p.u.types.isRef(target)) y.a = try rvalue(p, e) else if (p.u.tree(e).category == .prvalue) return p.failAt(from.loc, "a value cannot be cast to a reference", none);
+    return y;
+}
+
+fn sameWithoutCv(p: *const Parser, a: Type, b: Type) bool {
+    const t = &p.u.types;
+    var x = a;
+    var y = b;
+    while (!x.sameBare(y)) {
+        const k = t.kind(x);
+        if (k != t.kind(y) or (k != .pointer and k != .member_ptr and k != .array)) return false;
+        if (k != .pointer and (t.node(x).b != t.node(y).b or t.node(x).hi != t.node(y).hi)) return false;
+        x = t.node(x).a;
+        y = t.node(y).a;
+    }
+    return true;
+}
+
+fn constCast(p: *Parser, e: u32, target: Type) Error!bool {
+    const t = &p.u.types;
+    const x = p.u.tree(e).*;
+    if (t.isRef(target)) {
+        const to = t.deref(target);
+        if (!sameWithoutCv(p, x.ty, to) or t.kind(to) == .func) return false;
+        return if (t.kind(target) == .lref) x.category == .lvalue else x.category != .prvalue or t.kind(to) == .record;
+    }
+    if (t.kind(target) != .pointer and t.kind(target) != .member_ptr) return false;
+    if (t.kind(t.node(target).a) == .func or t.kind(x.ty) == .overloaded) return false;
+    return sameWithoutCv(p, try t.decay(x.ty), target);
+}
+
+fn staticCast(p: *Parser, y: *const Tree, e: u32, target: Type) Error!?Tree {
+    const u = p.u;
+    const t = &u.types;
+    const x = u.tree(e).*;
+    if (t.kind(target) == .void) {
+        var z = y.*;
+        z.a = e;
+        return z;
+    }
+    if (t.kind(target) == .record) {
+        const made = try convert_.construct(p, target, &.{e}, .{ .explicit = true, .converting = true }, x.loc);
+        return u.tree(made).*;
+    }
+    // Down to a derived class, by reference or pointer.
+    const pointers = t.kind(target) == .pointer;
+    if (pointers or t.isRef(target)) {
+        const from = if (pointers) t.pointee(try t.decay(if (t.kind(x.ty) == .overloaded) Type.basic(.int) else x.ty)) else x.ty;
+        const to = t.node(target).a;
+        const f = if (pointers and t.kind(try t.decay(if (t.kind(x.ty) == .overloaded) Type.basic(.int) else x.ty)) != .pointer) null else u.classType(from);
+        if (f != null and u.classType(to) != null and f.? != u.classType(to).?) {
+            _ = try convert_.needClass(p, to, x.loc);
+            if (lookup.derives(u, u.classType(to).?, f.?)) {
+                if (!to.covers(from)) return null;
+                const path = (try layout.findBase(u, u.classType(to).?, f.?)) orelse return null;
+                if (path.ambiguous or path.through != none) return p.failAt(x.loc, "the way down goes through a virtual or doubled base", none);
+                return try finishCast(p, y.*, e, target);
+            }
+        }
+        // An lvalue as an rvalue.
+        if (t.kind(target) == .rref and x.category == .lvalue and x.ty.sameBare(to) and to.covers(x.ty)) return try finishCast(p, y.*, e, target);
+    }
+    const c = try convert_.sequence(p, e, target, .{ .explicit = true });
+    if (c.good()) {
+        const v = try convert_.apply(p, e, &c, target);
+        var z = u.tree(v).*;
+        if (v == e and !t.isRef(target) and z.op != .construct) {
+            z = y.*;
+            z.a = v;
+        }
+        return z;
+    }
+    if (t.isRef(target)) return null;
+    const v = try rvalue(p, e);
+    const from = u.tree(v).ty;
+    var z = y.*;
+    z.a = v;
+    const number = t.isArithmetic(from) or t.kind(from) == .enum_;
+    // Numbers and enumerations, scoped ones too.
+    if (number and (t.isArithmetic(target) or t.kind(target) == .enum_)) return z;
+    if (t.kind(from) == .pointer and t.kind(target) == .pointer and t.kind(t.pointee(from)) == .void and t.pointee(target).covers(t.pointee(from)) and t.kind(t.pointee(target)) != .func) return z;
+    if (t.kind(from) == .member_ptr and t.kind(target) == .member_ptr and t.node(from).a == t.node(target).a) {
+        const a = u.classType(t.memberClass(from));
+        const b = u.classType(t.memberClass(target));
+        if (a != null and b != null and lookup.derives(u, a.?, b.?)) return z;
+    }
+    return null;
+}
+
+fn reinterpret(p: *Parser, e: u32, target: Type) Error!bool {
+    const u = p.u;
+    const t = &u.types;
+    const x = u.tree(e).*;
+    if (t.kind(x.ty) == .overloaded) return false;
+    if (t.isRef(target)) return x.category != .prvalue and (t.kind(target) == .rref or x.category == .lvalue);
+    const from = try t.decay(x.ty);
+    const a = t.kind(from);
+    const b = t.kind(target);
+    if (from.sameBare(target)) return t.isScalar(from);
+    if (a == .pointer and b == .pointer) return true;
+    if (a == .member_ptr and b == .member_ptr) return (t.kind(t.node(from).a) == .func) == (t.kind(t.node(target).a) == .func);
+    if ((a == .pointer or a == .nullptr) and t.isInteger(target)) return t.intBits(target) >= 64;
+    if ((t.isInteger(from) or a == .enum_) and b == .pointer) return true;
+    return false;
+}
+
+fn dynamicCast(p: *Parser, x: *const Tree, e: u32) Error!Tree {
+    const u = p.u;
+    const t = &u.types;
+    const target = x.ty;
+    var y = x.*;
+    castTo(p, &y, target);
+    const pointers = t.kind(target) == .pointer;
+    if (!pointers and !t.isRef(target)) return p.failAt(x.loc, "dynamic_cast makes a pointer or reference to a class", none);
+    const v = if (pointers) try rvalue(p, e) else e;
+    const from = if (pointers) (if (t.kind(u.tree(v).ty) == .pointer) t.pointee(u.tree(v).ty) else return p.failAt(x.loc, "dynamic_cast needs a pointer here", none)) else u.tree(v).ty;
+    const to = t.node(target).a;
+    const f = try convert_.needClass(p, from, x.loc) orelse return p.failAt(x.loc, "dynamic_cast needs a class", none);
+    if (!to.covers(from)) return p.failAt(x.loc, "dynamic_cast cannot take const away", none);
+    const d = u.classType(to);
+    if (d == null and !(pointers and t.kind(to) == .void)) return p.failAt(x.loc, "dynamic_cast makes a pointer or reference to a class", none);
+    if (d) |c| {
+        _ = try convert_.needClass(p, to, x.loc);
+        // Upwards it is an ordinary conversion.
+        if (c == f or lookup.derives(u, f, c)) return u.tree(try convert(p, e, target)).*;
+    }
+    if (!u.classOf(f).polymorphic) return p.failAt(x.loc, "'{s}' has no virtual functions", u.decl(f).name);
+    if (!u.options.rtti) return p.failAt(x.loc, "dynamic_cast needs RTTI, which is switched off", none);
+    y.a = v;
+    return y;
+}
+
+// ---- making objects ----
+
+fn construct(p: *Parser, x: *const Tree) Error!Tree {
+    const u = p.u;
+    const t = &u.types;
+    const args = u.list(x.b);
+    const ty = x.ty;
+    if (t.isRef(ty)) {
+        if (args.len != 1) return p.failAt(x.loc, "a reference is made from one thing", none);
+        return u.tree(try convert_.into(p, args[0], ty, .{ .explicit = true })).*;
+    }
+    if (t.kind(ty) == .record) {
+        const made = try convert_.construct(p, ty, args, .{ .braces = x.flags.braces, .explicit = true }, x.loc);
+        return u.tree(made).*;
+    }
+    if (t.kind(ty) == .auto) return p.unsupported("'auto(x)' is not supported yet");
+    if (t.kind(ty) == .void) {
+        if (args.len != 0) return p.failAt(x.loc, "void has no value", none);
+        var y = x.*;
+        y.b = try u.makeList(&.{});
+        return y;
+    }
+    if (args.len == 0) return u.tree(try convert_.zero(p, ty, x.loc)).*;
+    if (args.len != 1) return p.failAt(x.loc, "one value is expected here", none);
+    const l = if (x.flags.braces) try p.make(.{ .op = .braced, .b = x.b, .ty = .basic(.braced), .loc = x.loc, .flags = .{ .checked = true } }) else args[0];
+    if (x.flags.braces) return u.tree(try convert(p, l, ty)).*;
+    return (try staticCast(p, &.{ .op = .cast, .sub = @backingInt(unit.CastKind.functional), .a = l, .ty = ty.bare(), .loc = x.loc }, l, ty)) orelse p.failAt(x.loc, "this conversion is not possible", none);
+}
+
+/// operator new or delete for class `c` (or none): candidates on the stack.
+fn allocationFunctions(p: *Parser, spelled: []const u8, c: ?u32, is_global: bool) Error!void {
+    const u = p.u;
+    const s = try u.symbols.intern(spelled);
+    const mark = u.stack.len;
+    if (c) |k| if (!is_global) {
+        _ = try lookup.inClass(u, k, s, .any);
+        if (u.stack.len != mark) return;
+    };
+    _ = try lookup.inNamespace(u, unit.Unit.global, s, p.limit, .any);
+}
+
+fn new(p: *Parser, x: *const Tree) Error!Tree {
+    const u = p.u;
+    const t = &u.types;
+    var y = x.*;
+    var ty = t.pointee(x.ty);
+    if (t.kind(ty) == .auto) {
+        const l = if (x.a == none) none else u.tree(x.a).b;
+        if (u.list(l).len != 1) return p.failAt(x.loc, "'new auto' needs one value", none);
+        ty = try t.decay(u.tree(u.list(l)[0]).ty);
+        y.ty = try t.pointer(ty);
+    }
+    const class = try convert_.needClass(p, t.cvOf(ty), x.loc);
+    if (class) |c| try template.complete(p, c, x.loc);
+    const z = try layout.sizeOf(u, ty, x.loc);
+    const array = x.c != none;
+    if (array) y.c = try convert(p, x.c, try sizeType(p));
+    // The function: (size[, alignment], placed arguments).
+    const mark = u.stack.len;
+    defer u.stack.len = mark;
+    try allocationFunctions(p, if (array) "operator new[]" else "operator new", class, x.flags.alt);
+    const n = u.stack.len;
+    if (n == mark) {
+        // Declared by nobody: the plain one is known to the compiler; others need <new>.
+        if (u.list(x.b).len != 0) return p.failAt(x.loc, "placement new needs <new>", none);
+        if (z.alignment > 16) return p.failAt(x.loc, "new for this alignment needs <new>", none);
+        y.b = none;
+    } else {
+        var args: [18]u32 = undefined;
+        const placed = u.list(x.b);
+        if (placed.len + 2 > args.len) return error.NoSpace;
+        args[0] = try exprs.integer(p, x.loc, z.size, try sizeType(p));
+        var k: usize = 1;
+        if (z.alignment > 16) {
+            const d = if (u.std_scope == none) none else u.named(u.std_scope, u.known.align_val_t);
+            if (d == none) return p.failAt(x.loc, "new for this alignment needs <new>", none);
+            args[1] = try exprs.integer(p, x.loc, z.alignment, u.decl(d).ty);
+            k = 2;
+        }
+        for (placed, args[k..][0..placed.len]) |a, *b| b.* = a;
+        const f = try convert_.resolve(p, .{ .candidates = u.stack.from(mark), .args = args[0 .. k + placed.len], .where = x.loc }, u.decl(u.stack.items[mark]).name);
+        // `b` becomes the call; the size of an array is put in by the lowering.
+        const c = try p.make(try callFunction(p, f, args[0 .. k + placed.len], x.loc));
+        u.tree(c).flags.checked = true;
+        y.b = c;
+    }
+    // What is made there.
+    if (x.a == none) {
+        if (class != null) y.a = try defaultObject(p, ty, x.loc);
+    } else {
+        const init = u.tree(x.a).*;
+        const args = u.list(init.b);
+        if (array) {
+            if (args.len != 0) return p.failAt(x.loc, "values for the elements of a new array are not supported yet", none);
+            y.a = if (class != null) try defaultObject(p, ty, x.loc) else try convert_.zero(p, ty, x.loc);
+        } else {
+            const e = try p.make(.{ .op = .construct, .b = init.b, .ty = ty, .loc = x.loc, .flags = .{ .braces = init.op == .braced } });
+            try settle(p, e);
+            y.a = e;
+        }
+    }
+    return y;
+}
+
+fn delete(p: *Parser, x: *const Tree) Error!Tree {
+    const u = p.u;
+    const t = &u.types;
+    var y = x.*;
+    y.a = try plainOperand(p, x.a, &.{.pointer}, x.loc);
+    const ty = u.tree(y.a).ty;
+    if (t.kind(ty) != .pointer or t.kind(t.pointee(ty)) == .func) return p.failAt(x.loc, "only a pointer to an object can be deleted", none);
+    if (t.kind(t.pointee(ty)) == .void) return p.failAt(x.loc, "a void* cannot be deleted", none);
+    if (try convert_.needClass(p, t.pointee(ty), x.loc)) |c| {
+        if (!u.classOf(c).complete) return p.failAt(x.loc, "the class '{s}' is not complete", u.decl(c).name);
+        try needDestructor(p, c, x.loc);
+        const mark = u.stack.len;
+        defer u.stack.len = mark;
+        const own = try u.symbols.intern(if (x.flags.braces) "operator delete[]" else "operator delete");
+        _ = try lookup.inClass(u, c, own, .any);
+        if (u.stack.len - mark > 1) return p.failAt(x.loc, "a class with several operator delete is not supported yet", none);
+        if (u.stack.len != mark and !x.flags.alt) {
+            y.b = u.stack.items[mark];
+            want(p, y.b);
+        }
+    }
+    return y;
+}
+
+/// A class's destructor will be called.
+fn needDestructor(p: *Parser, c: u32, where: u32) Error!void {
+    const d = try classes.special(p, c, .destructor);
+    if (d == none) return;
+    if (p.u.funcOf(d).deleted) return p.failAt(where, "the destructor of '{s}' is deleted", p.u.decl(c).name);
+    want(p, d);
+}
+
+fn defaultObject(p: *Parser, ty: Type, where: u32) Error!u32 {
+    const t = &p.u.types;
+    var of = ty;
+    while (t.kind(of) == .array) of = t.node(of).a;
+    const class = p.u.classType(of) orelse return none;
+    try needDestructor(p, class, where);
+    return convert_.construct(p, of, &.{}, .{ .explicit = true }, where);
+}
+
+// ---- noexcept ----
+
+/// Whether carrying out a settled expression can throw, [except.spec].
+fn mayThrow(p: *Parser, i: u32) Error!bool {
+    const u = p.u;
+    if (i == none) return false;
+    const x = u.tree(i).*;
+    switch (x.op) {
+        .throw => return true,
+        .paren, .unary, .postfix, .materialize => return mayThrow(p, x.a),
+        .cast => return (x.sub == @backingInt(unit.CastKind.dynamic) and x.category != .prvalue) or try mayThrow(p, x.a),
+        .default_arg => return mayThrow(p, u.decl(x.a).init),
+        .binary, .assign => return try mayThrow(p, x.a) or try mayThrow(p, x.b),
+        .conditional => return try mayThrow(p, x.a) or try mayThrow(p, x.b) or try mayThrow(p, x.c),
+        .member => return if (u.decl(x.b).kind == .function) functionThrows(p, x.b) else mayThrow(p, x.a),
+        .name => return false,
+        .braced => {
+            for (0..u.list(x.b).len) |k| if (try mayThrow(p, u.list(x.b)[k])) return true;
+            return false;
+        },
+        .construct => {
+            if (x.a != none and try functionThrows(p, x.a)) return true;
+            if (u.classType(x.ty)) |c| {
+                const d = try classes.special(p, c, .destructor);
+                if (d != none and try functionThrows(p, d)) return true;
+            }
+            for (0..u.list(x.b).len) |k| if (try mayThrow(p, u.list(x.b)[k])) return true;
+            return false;
+        },
+        .call => {
+            const f = u.tree(x.a).*;
+            for (0..u.list(x.b).len) |k| if (try mayThrow(p, u.list(x.b)[k])) return true;
+            if (f.op == .nothing) return f.a == @backingInt(features.Builtin.__builtin_operator_new);
+            if (f.op == .name and u.decl(f.a).kind == .function) return functionThrows(p, f.a);
+            if (f.op == .member and u.decl(f.b).kind == .function) return try mayThrow(p, f.a) or try functionThrows(p, f.b);
+            if (f.ty != types.no_type and u.types.kind(f.ty) == .pointer and u.types.kind(u.types.pointee(f.ty)) == .func) return !u.types.node(u.types.pointee(f.ty)).flags.noexcept or try mayThrow(p, x.a);
+            return true;
+        },
+        .new => {
+            if (x.b == none) return true;
+            return try mayThrow(p, x.b) or try mayThrow(p, x.a);
+        },
+        .delete => {
+            const c = u.classType(u.types.pointee(u.tree(x.a).ty)) orelse return mayThrow(p, x.a);
+            const d = try classes.special(p, c, .destructor);
+            return (d != none and try functionThrows(p, d)) or try mayThrow(p, x.a);
+        },
+        else => return false,
+    }
+}
+
+fn functionThrows(p: *Parser, f: u32) Error!bool {
+    if (!p.u.funcOf(f).noexcept_tokens.empty()) try decls.readNoexcept(p, f);
+    return !p.u.types.node(p.u.decl(f).ty).flags.noexcept;
+}
+
+// ---- declarations ----
+
+pub fn decltypeOf(p: *Parser, i: u32, paren: bool) Error!Type {
+    const u = p.u;
+    const t = &u.types;
+    const x = u.tree(i).*;
+    if (!paren and x.op != .paren) switch (x.op) {
+        .name => return u.decl(x.a).ty,
+        .member => if (!x.flags.set) return u.decl(x.b).ty,
+        else => {},
+    };
+    const e = try single(p, i);
+    const y = u.tree(e).*;
+    if (t.kind(y.ty) == .overloaded or t.kind(y.ty) == .bound_member) return p.failAt(y.loc, "it is not clear which function is meant", none);
+    if (!paren and y.op == .name and u.decl(y.a).kind == .function) return y.ty;
+    return switch (y.category) {
+        .lvalue => t.lref(y.ty),
+        .xvalue => t.rref(y.ty),
+        .prvalue => y.ty,
+    };
+}
+
+/// What `auto` stands for when a variable of type `pattern` is made from `e`, put into the type.
+pub fn deduceAuto(p: *Parser, pattern: Type, e: u32, where: u32) Error!Type {
+    const u = p.u;
+    const t = &u.types;
+    const x = u.tree(e).*;
+    if (t.kind(pattern) == .decltype_auto) return decltypeOf(p, e, x.op == .paren);
+    if (x.op == .braced) return p.failAt(where, "'auto' from a list in braces is not supported yet", none);
+    const f = try single(p, e);
+    const y = u.tree(f).*;
+    if (t.kind(y.ty) == .overloaded or t.kind(y.ty) == .void) return p.failAt(where, "the type of this variable is not clear", none);
+    if (t.kind(pattern) == .auto) return (try t.decay(y.ty)).bare();
+    // `auto&&` keeps lvalues lvalues.
+    if (t.kind(pattern) == .rref and t.kind(t.node(pattern).a) == .auto and !t.node(pattern).a.hasCv() and y.category == .lvalue) return t.lref(y.ty);
+    const r = t.isRef(pattern);
+    const from = if (r) y.ty else try t.decay(y.ty);
+    return try replaceAuto(p, pattern, if (r) t.node(pattern).a else pattern, from) orelse p.failAt(where, "the initializer does not fit the declared type", none);
+}
+
+/// The whole `pattern` with its `auto` replaced so that `part` of it becomes `from`.
+fn replaceAuto(p: *Parser, pattern: Type, part: Type, from: Type) Error!?Type {
+    const t = &p.u.types;
+    var a = part;
+    var b = from;
+    while (t.kind(a) != .auto) {
+        if (t.kind(a) != t.kind(b)) return null;
+        switch (t.kind(a)) {
+            .pointer => {},
+            .member_ptr => if (t.node(a).b != t.node(b).b) return null,
+            else => return null,
+        }
+        a = t.node(a).a;
+        b = t.node(b).a;
+    }
+    // const that the pattern has already is not a part of auto.
+    var found = b;
+    if (a.is_const) found.is_const = false;
+    if (a.is_volatile) found.is_volatile = false;
+    return try putAuto(p, pattern, found);
+}
+fn putAuto(p: *Parser, pattern: Type, found: Type) Error!Type {
+    const t = &p.u.types;
+    var r = switch (t.kind(pattern)) {
+        .auto => return t.withCv(found, pattern.is_const, pattern.is_volatile),
+        .pointer => try t.pointer(try putAuto(p, t.node(pattern).a, found)),
+        .lref => return t.lref(try putAuto(p, t.node(pattern).a, found)),
+        .rref => return t.rref(try putAuto(p, t.node(pattern).a, found)),
+        .member_ptr => try t.memberPointer(t.memberClass(pattern), try putAuto(p, t.node(pattern).a, found)),
+        else => return pattern,
+    };
+    r.is_const = pattern.is_const;
+    r.is_volatile = pattern.is_volatile;
+    r.is_restrict = pattern.is_restrict;
+    return r;
+}
+
+pub fn hasAuto(p: *const Parser, ty: Type) bool {
+    const t = &p.u.types;
+    var x = ty;
+    while (true) switch (t.kind(x)) {
+        .auto, .decltype_auto => return true,
+        .pointer, .lref, .rref, .member_ptr => x = t.node(x).a,
+        else => return false,
+    };
+}
+
+/// Gives variable `v` its initializer: `e` is a list `construct` for `(x, y)`, a `braced` tree, or an expression.
+pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void {
+    const u = p.u;
+    const t = &u.types;
+    var x = e;
+    if (e != none) {
+        const kids = u.tree(e).*;
+        // `(x)`: the list itself is no expression.
+        if (kids.op == .construct and !kids.flags.checked and form == .direct) try settleList(p, kids.b) else try settle(p, e);
+    }
+    const listed = e != none and form == .direct and u.tree(e).op == .construct and !u.tree(e).flags.checked;
+    const args: []const u32 = if (listed) u.list(u.tree(e).b) else &.{};
+    var ty = u.decl(v).ty;
+    if (hasAuto(p, ty)) {
+        if (e == none) return p.failAt(where, "'auto' needs an initializer", none);
+        if (listed and args.len != 1) return p.failAt(where, "'auto' needs one value", none);
+        var from = if (listed) args[0] else e;
+        if (!listed and form == .direct and u.tree(e).op == .braced and u.list(u.tree(e).b).len == 1) {
+            // `auto x{1}`
+            from = u.list(u.tree(e).b)[0];
+            x = from;
+        }
+        ty = try deduceAuto(p, ty, from, where);
+        u.decl(v).ty = ty;
+    }
+    const constexpr = u.decl(v).flags.constexpr;
+    if (try convert_.needClass(p, t.cvOf(ty), where)) |c| {
+        try template.complete(p, c, where);
+        if (!t.isRef(ty)) try needDestructor(p, c, where);
+    }
+    if (e == none) {
+        if (t.isRef(ty)) return p.failAt(where, "the reference '{s}' needs an initializer", u.decl(v).name);
+        if (t.kind(ty) == .array and t.node(ty).flags.unknown) return p.failAt(where, "the length of '{s}' is not known", u.decl(v).name);
+        const made = try defaultObject(p, ty, where);
+        if (made == none and (constexpr or t.cvOf(ty).is_const)) return p.failAt(where, "the constant '{s}' needs a value", u.decl(v).name);
+        if (made == none) _ = try layout.sizeOf(u, ty, where);
+        u.decl(v).init = made;
+        return;
+    }
+    var r: u32 = undefined;
+    if (t.kind(ty) == .record) {
+        const from = u.tree(x).*;
+        if (listed) {
+            r = if (args.len == 1 and u.tree(args[0]).category == .prvalue and u.tree(args[0]).ty.sameBare(ty)) args[0] else try convert_.construct(p, ty, args, .{ .explicit = true }, where);
+        } else if (from.op == .braced) {
+            r = try convert_.construct(p, ty, u.list(from.b), .{ .braces = true, .explicit = form == .direct }, where);
+        } else r = try convert(p, x, ty);
+    } else if (listed) {
+        if (args.len != 1) return p.failAt(where, "one value is expected for '{s}'", u.decl(v).name);
+        r = try convert_.into(p, args[0], ty, .{ .explicit = true });
+    } else r = try fromExpression(p, x, ty, where);
+    // `T a[] = {...}` has as many elements as values.
+    if (t.kind(ty) == .array) {
+        const n = u.tree(r);
+        if (n.op == .string) {
+            const size = (try layout.sizeOf(u, t.node(ty).a, where)).size;
+            const len = n.b / size + 1;
+            if (t.node(ty).flags.unknown) u.decl(v).ty = try t.array(t.node(ty).a, len) else if (t.arrayLen(ty) < len) return p.failAt(where, "the string does not fit '{s}'", u.decl(v).name);
+        } else if (t.node(ty).flags.unknown) u.decl(v).ty = try t.withCv(n.ty, t.cvOf(ty).is_const, t.cvOf(ty).is_volatile);
+    }
+    u.decl(v).init = r;
+    if (constexpr and t.kind(t.cvOf(ty)) != .record and !t.isRef(ty) and t.kind(ty) != .array) {
+        // It must have a value; numbers are kept as such.
+        const n = try constant.value(p, r);
+        if (n == .int) u.decl(v).init = try exprs.integer(p, where, @as(u128, @bitCast(n.int)) & exprs.maskOf(t.intBits(valueType(p, ty))), ty.bare());
+    }
+}
+
+fn fromExpression(p: *Parser, x: u32, ty: Type, where: u32) Error!u32 {
+    const u = p.u;
+    const t = &u.types;
+    if (t.kind(ty) == .array) {
+        const e = u.tree(x).*;
+        if (e.op == .string) {
+            const a = t.node(ty).a.bare();
+            const b = t.node(e.ty).a.bare();
+            const bytes = t.kind(a) == .schar or t.kind(a) == .uchar or t.kind(a) == .char;
+            if (a != b and !(bytes and (t.kind(b) == .char or t.kind(b) == .char8))) return p.failAt(where, "the string has characters of another kind", none);
+            return x;
+        }
+        if (e.op != .braced) return p.failAt(where, "an array is initialized with a list in braces", none);
+    }
+    return convert(p, x, ty);
+}
+
+/// The type of name `i` of `n` in a structured binding.
+pub fn bindingType(p: *Parser, hidden: u32, i: u32, n: u32) Error!Type {
+    const u = p.u;
+    const t = &u.types;
+    const ty = t.deref(u.decl(hidden).ty);
+    const where = u.decl(hidden).loc;
+    if (t.kind(ty) == .array) {
+        if (t.arrayLen(ty) != n) return p.failAt(where, "the array has another number of elements", none);
+        return t.node(ty).a;
+    }
+    const c = u.classType(ty) orelse return p.failAt(where, "this cannot be taken apart", none);
+    // Tuples say so by std::tuple_size.
+    if (u.std_scope != none and u.named(u.std_scope, u.known.tuple_size) != none) {
+        if (try traits.hasTupleSize(p, ty)) return p.failAt(where, "taking tuples apart is not supported yet", none);
+    }
+    var count: u32 = 0;
+    var found: Type = types.no_type;
+    for (u.fieldsOf(c)) |f| {
+        if (u.decl(f).name == none) continue;
+        if (count == i) found = u.decl(f).ty;
+        count += 1;
+    }
+    if (count == 0 and u.classOf(c).nbases != 0) return p.failAt(where, "taking a class apart whose members are in a base is not supported yet", none);
+    if (count != n) return p.failAt(where, "the class has another number of members", none);
+    if (t.isRef(found)) return found;
+    return t.withCv(found, ty.is_const, ty.is_volatile);
+}
+
+// ---- functions ----
+
+/// The result type of the function being read is now known.
+pub fn setResult(p: *Parser, f: u32, r: Type) Error!void {
+    const u = p.u;
+    const x = u.funcOf(f);
+    const ty = u.decl(f).ty;
+    const now = u.types.node(ty).a;
+    if (x.deduce_result) {
+        if (u.types.kind(r) == .void and u.types.kind(now) != .auto and u.types.kind(now) != .decltype_auto) return p.failAt(u.decl(f).loc, "'{s}' returns nothing", u.decl(f).name);
+        x.deduce_result = false;
+        // Remembered for the next `return`: it must give the same.
+        u.decl(f).ty = try u.types.func(r, u.types.params_of(ty), u.types.funcInfo(ty));
+    }
+}
+
+/// The operand of `return`, converted. `e` is none, a list or an expression that is not checked yet.
+pub fn returned(p: *Parser, e: u32, where: u32) Error!u32 {
+    const u = p.u;
+    const t = &u.types;
+    const f = p.function;
+    const role = u.funcOf(f).role;
+    if (e != none) try settle(p, e);
+    if (role == .constructor or role == .destructor) {
+        if (e != none) return p.failAt(where, "a constructor or destructor returns nothing", none);
+        return none;
+    }
+    var r = t.node(u.decl(f).ty).a;
+    if (u.funcOf(f).deduce_result or p.deduced == f) {
+        const pattern = if (p.deduced == f) p.deduced_pattern else r;
+        const found = if (e == none) Type.basic(.void) else if (u.tree(e).op != .braced and t.kind(u.tree(e).ty) == .void) Type.basic(.void) else try deduceAuto(p, pattern, e, where);
+        if (p.deduced == f) {
+            if (found != r) return p.failAt(where, "this returns another type than before", none);
+        } else {
+            p.deduced = f;
+            p.deduced_pattern = r;
+            try setResult(p, f, found);
+            r = found;
+        }
+    }
+    if (t.kind(r) == .void) {
+        if (e != none and t.kind(u.tree(e).ty) != .void) return p.failAt(where, "a function that returns void has no value", none);
+        return e;
+    }
+    if (e == none) return p.failAt(where, "a value must be returned here", none);
+    // A local variable is moved out, if that works.
+    const x = u.tree(e).*;
+    if (x.op == .name and t.kind(r) == .record) {
+        const d = u.decl(x.a);
+        const local = (d.kind == .variable or d.kind == .parameter) and !d.flags.static and !t.isRef(d.ty) and !d.ty.is_volatile and u.namespaceAround(d.scope) != d.scope and u.memberOf(x.a) == null;
+        if (local and t.kind(d.ty) == .record) {
+            const moved = try p.make(.{ .op = .cast, .sub = @backingInt(unit.CastKind.implicit), .a = e, .ty = x.ty, .category = .xvalue, .loc = x.loc, .flags = .{ .checked = true } });
+            const c = try convert_.sequence(p, moved, r, .{});
+            if (c.good()) return convert_.apply(p, moved, &c, r);
+        }
+    }
+    return convert(p, e, r);
+}
+
+pub const RangeVariables = struct { range: u32, begin: u32, end: u32, condition: u32, step: u32 };
+
+fn hiddenVariable(p: *Parser, ty: Type, e: u32, where: u32) Error!u32 {
+    const v = try p.u.declare(.{ .kind = .variable, .loc = where, .scope = p.scope, .ty = ty });
+    try initialize(p, v, .copy, e, where);
+    p.u.decl(v).flags.defined = true;
+    return v;
+}
+
+/// The variables of a loop over a range, [stmt.ranged].
+pub fn rangeVariables(p: *Parser, range: u32, where: u32) Error!RangeVariables {
+    const u = p.u;
+    const t = &u.types;
+    if (u.tree(range).op == .braced) return p.failAt(where, "a loop over a list in braces is not supported yet", none);
+    var r: RangeVariables = undefined;
+    r.range = try hiddenVariable(p, try t.rref(.basic(.auto)), range, where);
+    const ty = t.deref(u.decl(r.range).ty);
+    var first: u32 = undefined;
+    var last: u32 = undefined;
+    if (t.kind(ty) == .array) {
+        if (t.node(ty).flags.unknown) return p.failAt(where, "the length of this array is not known", none);
+        first = try nameOf(p, r.range, where);
+        last = try p.make(.{ .op = .binary, .sub = @backingInt(Kind.plus), .a = try nameOf(p, r.range, where), .b = try exprs.integer(p, where, t.arrayLen(ty), differenceType(p)), .loc = where });
+        try settle(p, last);
+    } else {
+        const c = u.classType(ty) orelse return p.failAt(where, "a loop cannot go over this", none);
+        first = try edge(p, r.range, c, u.known.begin, where);
+        last = try edge(p, r.range, c, u.known.end, where);
+    }
+    r.begin = try hiddenVariable(p, .basic(.auto), first, where);
+    r.end = try hiddenVariable(p, .basic(.auto), last, where);
+    const differ = try p.make(.{ .op = .binary, .sub = @backingInt(Kind.bang_equal), .a = try nameOf(p, r.begin, where), .b = try nameOf(p, r.end, where), .loc = where });
+    try settle(p, differ);
+    r.condition = try toBool(p, differ);
+    r.step = try p.make(.{ .op = .unary, .sub = @backingInt(Kind.plus_plus), .a = try nameOf(p, r.begin, where), .loc = where });
+    try settle(p, r.step);
+    return r;
+}
+
+/// `r.begin()`, or `begin(r)` found by the argument.
+fn edge(p: *Parser, range: u32, class: u32, s: Sym, where: u32) Error!u32 {
+    const u = p.u;
+    const mark = u.stack.len;
+    defer u.stack.len = mark;
+    _ = try lookup.inClass(u, class, s, .any);
+    const n = try nameOf(p, range, where);
+    if (u.stack.len != mark) {
+        const f = try convert_.resolve(p, .{ .candidates = u.stack.from(mark), .args = &.{}, .object = n, .where = where }, s);
+        return callMember(p, n, false, f, &.{}, where);
+    }
+    try lookup.byArguments(u, s, &.{u.tree(n).ty}, mark);
+    if (u.stack.len == mark) return p.failAt(where, "a loop cannot go over this: it has no '{s}'", s);
+    const f = try convert_.resolve(p, .{ .candidates = u.stack.from(mark), .args = &.{n}, .where = where }, s);
+    const e = try p.make(try callFunction(p, f, &.{n}, where));
+    u.tree(e).flags.checked = true;
+    return e;
+}
+
+/// `: a(1), b{2}` up to token `end`, completed with what is not written there. A list in `extra`:
+/// pairs of a base's class or a field, and its tree (none: nothing is done).
+pub fn memberInitializers(p: *Parser, f: u32, end: u32) Error!u32 {
+    const u = p.u;
+    const class = p.class;
+    const where = u.decl(f).loc;
+    var c: Written = .{ .class = class };
+    const mark = u.stack.len;
+    if (p.pos < end) while (true) {
+        try p.element(&c, memberInit, memberInitOpen);
+        if (!p.eat(.comma)) break;
+    };
+    const written = u.stack.len;
+    if (c.delegates) {
+        if (written - mark != 2) return p.failAt(where, "a constructor that calls another initializes nothing itself", none);
+        return u.popList(mark);
+    }
+    // In the order of the class: virtual bases, bases, members.
+    const k = u.classOf(class).*;
+    try layout.collectVirtual(u, class, written);
+    const virtuals = u.stack.len;
+    for (written..virtuals) |i| {
+        const b = u.stack.items[i];
+        try pushInit(p, b, try writtenFor(p, mark, written, b) orelse try defaultObject(p, u.decl(b).ty, where));
+    }
+    for (0..k.nbases) |i| {
+        const b = u.bases.items[k.bases + i];
+        if (b.virtual) continue;
+        try pushInit(p, b.class, try writtenFor(p, mark, written, b.class) orelse try defaultObject(p, b.ty, where));
+    }
+    var given = false;
+    for (0..k.nfields) |i| {
+        const d = u.fieldsOf(class)[i];
+        const e = try writtenFor(p, mark, written, d) orelse blk: {
+            // One member of a union at most.
+            if (k.key == .@"union" and (given or u.decl(d).init_tokens.empty())) break :blk none;
+            break :blk try fieldDefault(p, d, where);
+        };
+        if (e != none) given = true;
+        try pushInit(p, d, e);
+    }
+    const l = try u.makeList(u.stack.items[virtuals..u.stack.len]);
+    u.stack.len = mark;
+    return l;
+}
+
+const Written = struct { class: u32, delegates: bool = false };
+
+fn pushInit(p: *Parser, d: u32, e: u32) Error!void {
+    _ = try p.u.stack.addAll(&.{ d, e });
+}
+fn writtenFor(p: *Parser, from: u32, to: u32, d: u32) Error!?u32 {
+    var i = from;
+    var found: ?u32 = null;
+    while (i < to) : (i += 2) if (p.u.stack.items[i] == d) {
+        if (found != null) return p.failAt(p.u.tree(p.u.stack.items[i + 1]).loc, "this is initialized twice", none);
+        found = p.u.stack.items[i + 1];
+    };
+    return found;
+}
+
+fn memberInitOpen(_: *Written, p: *Parser, _: u32) Error!void {
+    return p.fail("'...' has no parameter pack before it");
+}
+
+fn memberInit(c: *Written, p: *Parser) Error!void {
+    const u = p.u;
+    const where = p.loc();
+    // A member's name is looked up in the class, not among the parameters.
+    var target: u32 = none;
+    if (p.at(.ident) and (p.peek(1) == .l_paren or p.peek(1) == .l_brace)) {
+        const r = try lookup.direct(u, u.decl(c.class).inner, p.token().sym, lookup.no_limit, .any, u.stack.len);
+        if (r) {
+            const d = u.stack.items[u.stack.len - 1];
+            u.stack.len -= 1;
+            if (u.decl(d).kind == .field) target = d;
+        }
+    }
+    var ty: Type = undefined;
+    if (target != none) {
+        ty = u.decl(target).ty;
+        if (u.memberOf(target) != c.class) return p.unsupported("initializing a member of an unnamed union here is not supported yet");
+        p.next();
+    } else {
+        const n = try p.name(.{ .want_type = true, .filter = .types });
+        ty = try decls.typeOfName(p, &n) orelse return p.failAt(where, "'{s}' is no member and no base", n.sym);
+        target = u.classType(ty) orelse return p.failAt(where, "'{s}' is no member and no base", n.sym);
+        if (target == c.class) {
+            c.delegates = true;
+        } else {
+            var direct = false;
+            for (u.basesOf(c.class)) |b| direct = direct or b.class == target;
+            if (!direct) {
+                const mark = u.stack.len;
+                try layout.collectVirtual(u, c.class, mark);
+                direct = std.mem.indexOfScalar(u32, u.stack.from(mark), target) != null;
+                u.stack.len = mark;
+            }
+            if (!direct) return p.failAt(where, "'{s}' is no direct base", n.sym);
+        }
+    }
+    var e: u32 = undefined;
+    if (p.at(.l_brace)) {
+        const l = try exprs.bracedList(p);
+        e = try p.make(.{ .op = .construct, .b = u.tree(l).b, .ty = ty, .loc = where, .flags = .{ .braces = true } });
+    } else {
+        try p.expect(.l_paren);
+        const mark = u.stack.len;
+        try exprs.expressionList(p, .r_paren);
+        try p.expect(.r_paren);
+        e = try p.make(.{ .op = .construct, .b = try u.popList(mark), .ty = ty, .loc = where });
+    }
+    if (u.types.kind(ty) == .array) {
+        if (u.list(u.tree(e).b).len != 0 and !u.tree(e).flags.braces) return p.failAt(where, "an array is initialized with a list in braces", none);
+        u.tree(e).op = .braced;
+        try settle(p, e);
+        e = try convert(p, e, ty);
+    } else try settle(p, e);
+    // Pairs, also when an element is read once for every base of a pack.
+    try pushInit(p, target, e);
+}
+
+/// What a member is without a word in the constructor: its own initializer, or the default of its class.
+pub fn fieldDefault(p: *Parser, d: u32, where: u32) Error!u32 {
+    const u = p.u;
+    const x = u.decl(d).*;
+    if (x.init_tokens.empty()) {
+        if (u.types.isRef(x.ty)) return p.failAt(where, "the reference '{s}' is not initialized", x.name);
+        if (x.flags.anonymous and u.classOf(u.classType(x.ty).?).key == .@"union" and !u.classOf(u.classType(x.ty).?).has_default_init) return none;
+        return defaultObject(p, x.ty, where);
+    }
+    if (x.init != none) return x.init;
+    const saved = .{ p.this_type, p.class };
+    defer {
+        p.this_type = saved[0];
+        p.class = saved[1];
+    }
+    p.class = u.memberOf(d).?;
+    p.this_type = try u.types.pointer(u.decl(p.class).ty);
+    const e = try decls.elsewhere(p, x.init_tokens, x.scope, u32, readFieldDefault);
+    const r = if (u.types.kind(x.ty) == .array) try fromExpression(p, e, x.ty, x.loc) else try convert(p, e, x.ty);
+    u.decl(d).init = r;
+    return r;
+}
+fn readFieldDefault(p: *Parser) Error!u32 {
+    _ = p.eat(.equal);
+    if (!p.at(.l_brace)) return exprs.assignment(p);
+    const l = try exprs.bracedList(p);
+    try settle(p, l);
+    return l;
+}

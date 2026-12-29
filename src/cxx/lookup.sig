@@ -66,10 +66,14 @@ fn push(u: *Unit, mark: u32, d: u32) Error!void {
 /// The members of one scope named `name`, without bases and other namespaces. Says whether there are any.
 pub fn direct(u: *Unit, s: u32, name: Sym, limit: u32, filter: Filter, mark: u32) Error!bool {
     const before = u.stack.len;
+    // Only namespaces grow after a template was written: the scopes inside it, and those that hold
+    // its arguments, are made anew by every instantiation.
+    const k = u.scope(s).kind;
+    const late = limit != no_limit and (k == .global or k == .namespace);
     var d = u.named(s, name);
     while (d != none) : (d = u.decl(d).next) {
         const x = u.decl(d);
-        if (x.flags.hidden or (limit != no_limit and d > limit)) continue;
+        if (x.flags.hidden or (late and d > limit)) continue;
         const t = u.target_of(d);
         if (passes(u, t, filter)) try push(u, mark, t);
     }

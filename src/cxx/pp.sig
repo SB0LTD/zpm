@@ -928,12 +928,12 @@ pub const Preprocessor = struct {
         p.top().lexer.endLine();
     }
 
-    /// The rest of the line, expanded, onto `args`. `condition`: `defined` is replaced by 0 or 1.
-    fn restExpanded(p: *Preprocessor, condition: bool) Error!void {
+    /// The rest of the line, expanded, onto `args`. `in_condition`: `defined` is replaced by 0 or 1.
+    fn restExpanded(p: *Preprocessor, in_condition: bool) Error!void {
         while (true) {
             var t = try p.expanded();
             if (t.kind == .newline or t.kind == .eof) break;
-            if (condition and t.kind == .ident and t.sym == p.y.defined) {
+            if (in_condition and t.kind == .ident and t.sym == p.y.defined) {
                 var x = try p.raw();
                 const paren = x.kind == .l_paren;
                 if (paren) x = try p.raw();

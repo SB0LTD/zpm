@@ -151,6 +151,8 @@ pub const Func = struct {
     synthesized: bool = false,
     /// `this` as an explicit first parameter.
     explicit_this: bool = false,
+    /// Its body is being read.
+    reading: bool = false,
     /// The body's result is not known yet: `auto`.
     deduce_result: bool = false,
     /// Parameters: declarations, `nparams` from `params` in `extra`.
@@ -244,22 +246,38 @@ pub const Class = struct {
     /// Of a lambda: the number in its scope, its call operator, captures.
     number: u32 = 0,
     call: u32 = none,
+    /// Of an instance: the template (or partial specialization) its text is from, the scope with
+    /// its arguments, and the last definition of a member that has been read for it.
+    pattern: u32 = none,
+    last_member: u32 = none,
 };
 
 pub const TemplateParam = struct {
     kind: enum(u8) { type, value, template },
+    /// Of `value`: the tokens of its declaration; the type is read again when arguments are known.
+    declaration: Range = .{},
+    /// The declaration that gives its name.
+    decl: u32 = none,
     pack: bool = false,
     depth: u32,
     index: u32,
     default: Range = .{},
+    /// First parameter of the header the default stands in: its names are those of that header.
+    default_header: u32 = none,
     /// The concept in front of it: tokens of the constraint.
     constraint: Range = .{},
 };
 
 pub const Template = struct {
     decl: u32,
-    /// function, class, alias, variable; or a concept.
+    kind: enum(u8) { function, class, alias, variable, concept } = .function,
     concept: bool = false,
+    /// Its tokens have the definition, not only a declaration.
+    defined: bool = false,
+    /// #pragma pack where it stands.
+    packing: u32 = 0,
+    /// The scope its tokens are read in, below that of the arguments: a friend's is the class around it.
+    lexical: u32 = none,
     guide: bool = false,
     depth: u32 = 0,
     params: u32 = 0,
@@ -277,6 +295,11 @@ pub const Template = struct {
     /// The first partial specialization of this template, the next one.
     first_partial: u32 = none,
     next_partial: u32 = none,
+    /// Of a class template: definitions of members outside of the class, in their order; the next one.
+    /// Each is a Template that no declaration has: `decl` is the class template.
+    first_member: u32 = none,
+    last_member: u32 = none,
+    next_member: u32 = none,
 };
 
 /// A made instance or an explicit specialization: (template, arguments) to its declaration.
@@ -347,7 +370,7 @@ pub const Op = enum(u8) {
     /// `b`: list of arguments placed before the type; `a`: initializer; `ty`: pointer to the type; `c`: array size.
     new,
     delete,
-    /// `a`: operand; the type when `none` is in `b`.
+    /// `a`: operand; the raw type when `b` is none.
     type_id,
     throw,
     sizeof_value,
@@ -387,7 +410,8 @@ pub const Op = enum(u8) {
     do,
     /// `b`: list of init, condition, step, body.
     @"for",
-    /// `b`: list of init, variable, range, body.
+    /// `b`: list of init (or none), the hidden variables of the range, its begin and its end,
+    /// condition, step, the variable, body. The variables are declarations.
     range_for,
     @"switch",
     /// `a`: value, `b`: upper value or none, `c`: statement.
@@ -400,7 +424,7 @@ pub const Op = enum(u8) {
     label,
     /// `a`: block, `b`: list of handlers.
     try_block,
-    /// `a`: variable or none, `b`: block.
+    /// `a`: variable or none (`...`), `b`: block.
     handler,
     asm_stmt,
 };

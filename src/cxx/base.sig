@@ -168,6 +168,12 @@ pub const Log = struct {
     list: List(Message),
     errors: u32 = 0,
     quiet: u32 = 0,
+    /// Quiet messages that name something this compiler does not support yet: then the failure
+    /// says nothing about the program. `blame` makes it an error after all.
+    refused: u32 = 0,
+    refused_text: []const u8 = "",
+    refused_loc: u32 = 0,
+    refused_arg: Sym = none,
 
     pub fn init(a: *Arena, cap: u32) Error!Log {
         return .{ .list = try .init(a, cap) };
@@ -176,8 +182,21 @@ pub const Log = struct {
         if (g.quiet == 0) {
             g.errors += 1;
             _ = g.list.add(.{ .severity = .err, .loc = loc, .text = text, .arg = arg }) catch {};
+        } else if (std.mem.indexOf(u8, text, "not supported") != null) {
+            g.refused += 1;
+            g.refused_text = text;
+            g.refused_loc = loc;
+            g.refused_arg = arg;
         }
         return error.Invalid;
+    }
+    /// A substitution failed quietly, and the program goes another way because of it. If something
+    /// not supported was met since `refused` was `before`, that way may be wrong: an error, however quiet it is.
+    pub fn blame(g: *Log, before: u32) void {
+        if (g.refused == before) return;
+        g.refused = before;
+        g.errors += 1;
+        _ = g.list.add(.{ .severity = .err, .loc = g.refused_loc, .text = g.refused_text, .arg = g.refused_arg }) catch {};
     }
     pub fn note(g: *Log, severity: Severity, loc: u32, text: []const u8, arg: Sym) void {
         if (g.quiet != 0) return;
