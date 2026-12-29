@@ -120,6 +120,9 @@ test "types are kept once and found by index" {
     try t.grow(&more.types, &more.starts[0], &more.hashes[0], &more.slots[0]);
     try expectEqual(pp, try addRecord(&t, cv.pointer, .{ p, 8 }));
     try expectEqual(0x1002, try addRecord(&t, cv.array, .{ p, cv.Basic.u64, 80, "" }));
+    const ref = try addRecord(&t, cv.reference, .{ cv.Basic.u32, 8 });
+    try expect(ref != p);
+    try expectEqual(0x0001_002c, cv.get(u32, t.get(ref).?, 8));
 }
 
 test "a full table says so" {

@@ -821,9 +821,17 @@ pub fn modifier(o: *Out, ty: u32, is_const: bool, is_volatile: bool) Error!void 
 }
 /// A pointer of `size` bytes: 4 or 8.
 pub fn pointer(o: *Out, to: u32, size: u8) Error!void {
+    try pointerTo(o, to, size, 0);
+}
+/// The same for what a debugger should show as the thing it points to: a C++ reference. An
+/// argument that is passed by its address looks like this.
+pub fn reference(o: *Out, to: u32, size: u8) Error!void {
+    try pointerTo(o, to, size, 1);
+}
+fn pointerTo(o: *Out, to: u32, size: u8, mode: u32) Error!void {
     const r = try begin(o, LF.pointer);
     try o.u32_(to);
-    try o.u32_(@as(u32, if (size == 8) 0x0c else 0x0a) | (@as(u32, size) << 13));
+    try o.u32_(@as(u32, if (size == 8) 0x0c else 0x0a) | (mode << 5) | (@as(u32, size) << 13));
     try endType(o, r);
 }
 pub fn array(o: *Out, element: u32, index_type: u32, bytes: u64, name: []const u8) Error!void {
