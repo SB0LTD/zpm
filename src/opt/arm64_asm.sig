@@ -384,8 +384,8 @@ pub fn encode(m: M, to: i64) error{Unsupported}!u32 {
         .tail => 0x14000000,
         .br => 0xd61f0000 | a,
         .adr => blk: {
-            const x = try signed(m.imm, 21);
-            break :blk 0x10000000 | field(x & 3, 29) | field(x >> 2, 5) | d;
+            const far = try signed(m.imm, 21);
+            break :blk 0x10000000 | field(far & 3, 29) | field(far >> 2, 5) | d;
         },
         .blr => 0xd63f0000 | a,
         .ret => 0xd65f03c0,

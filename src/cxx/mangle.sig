@@ -376,7 +376,7 @@ pub const Mangler = struct {
             if (in_std) if (try m.standardInstance(d)) return;
             // The whole is `N <template> <arguments> E` even when the template is a substitution.
             if (wrapped) try m.put("N");
-            if (in_std and m.standardTemplate(x.name)) |short| {
+            if (if (in_std) m.standardTemplate(x.name) else null) |short| {
                 try m.put(short);
             } else if (!try m.substituted(template_key | t)) {
                 if (in_std) try m.put("St") else try m.prefix(outer);

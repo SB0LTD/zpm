@@ -87,7 +87,7 @@ pub fn library(m: *Mem, sym: u32, args: []const u32) testing.Failure!?u64 {
         else => {
             const k = sym - number(.soft);
             if (sym < number(.soft) or k >= Soft.count) return error.Unsupported;
-            return softly(@fromBackingInt(@intCast(k)), args);
+            return try softly(@fromBackingInt(@intCast(k)), args);
         },
     }
 }
@@ -616,7 +616,7 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: arm32.Config, abi: Abi,
                     }
                     r = testing.callee(&c.m, &trace, sum);
                 }
-                for (0..16) |g| if ((0x500f >> @intCast(g)) & 1 != 0) {
+                for (0..16) |g| if ((@as(u32, 0x500f) >> @intCast(g)) & 1 != 0) {
                     c.r[g] = 0xbad0_bad0 +% @as(u32, @intCast(g));
                 };
                 for (c.d[0..8], 0..) |*x, g| x.* = 0xbad1_bad1_bad1_bad1 +% g;
@@ -808,7 +808,7 @@ test "random functions do the same on 32-bit ARM, in both instruction sets" {
     try std.testing.expect(st.unsupported < 40);
 }
 
-/// Floats in general registers (the convention without float registers, on a processor that has them).
+// Floats in general registers (the convention without float registers, on a processor that has them).
 test "floats arrive and leave in general registers" {
     for ([_]arm32.Fpu{ .double, .single, .none }) |fpu| for ([_]bool{ false, true }) |thumb| {
         var s: ir.Scratch = .{ .mem = &test_mem };

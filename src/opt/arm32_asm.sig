@@ -530,12 +530,12 @@ fn thumb32(m: M, to: i64) Error!u32 {
         }) | (try reg(m.d) << 8) | try reg(m.a),
         .ldr, .ldrs, .str => {
             const signed = m.op == .ldrs and m.ty != .i32;
-            const what: u32 = switch (m.ty) {
+            const what: u32 = @as(u32, switch (m.ty) {
                 .i8 => 0x00000000,
                 .i16 => 0x00200000,
                 .i32 => 0x00400000,
                 else => return error.Unsupported,
-            } | @as(u32, if (m.op == .str) 0 else 0x00100000) | @as(u32, if (signed) 0x01000000 else 0);
+            }) | @as(u32, if (m.op == .str) 0 else 0x00100000) | @as(u32, if (signed) 0x01000000 else 0);
             const at = 0xf8000000 | what | (try reg(m.a) << 16) | (try reg(m.d) << 12);
             if (m.b != no) {
                 if (m.shift > 3 or m.sh != .lsl) return error.Unsupported;
