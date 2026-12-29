@@ -1071,6 +1071,8 @@ const Frame = struct {
 const Dry = struct {
     pub fn label(_: *Dry, _: B) Error!void {}
     pub fn inst(_: *Dry, _: M) Error!void {}
+    pub fn guardBegin(_: *Dry) Error!void {}
+    pub fn guardEnd(_: *Dry, _: u32, _: B) Error!void {}
 };
 
 fn E(comptime Sink: type) type {
