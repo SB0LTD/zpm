@@ -34,6 +34,10 @@ can retry or take another way.
 | `arm64_asm.sig` | ARM64: encoding |
 | `riscv64.sig` | RISC-V, 64 bits: selection, atomics, frame, instructions; a sink that shortens and lengthens branches. No vectors |
 | `riscv64_asm.sig` | RISC-V: encoding, 32 and 16 bits (RV64GC, Zba, Zbb, Zbs) |
+| `split64.sig` | for a processor with registers of 32 bits: 64-bit integers become halves |
+| `softfloat.sig` | ARM without (all) float registers: floats become integers and library calls |
+| `arm32.sig` | 32-bit ARM, as A32 (ARMv6 on) and Thumb-2: selection, frame, instructions |
+| `arm32_asm.sig` | 32-bit ARM: encoding of both |
 
 ## What the front end does without new operations
 
@@ -100,10 +104,12 @@ support traces.
 pass, and once more on a simulated processor after code generation. All must agree on the result,
 on memory and on every call. Every program goes through both processors. `sig build test-opt` runs 300 of them.
 `riscv64_testing.sig` does the same, without vectors, on a simulated RISC-V processor.
+`testing32.sig` does the same with addresses of 32 bits: programs before and after `split64`, and on
+a simulated ARM in both instruction sets, with 64-bit, 32-bit and no float registers.
 
 ## Not there yet
 
-- Other processors than x86-64, ARM64 and 64-bit RISC-V.
+- 32-bit ARM: Thumb-1 (ARMv6-M, ARMv8-M baseline), big-endian, vectors.
 - Vector shifts by amounts that differ, vector comparisons, minimum/maximum of integers; vector
   loops with more than one block.
 - Jump tables: a block has two successors, so a `switch` is a tree of comparisons.

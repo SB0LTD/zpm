@@ -109,7 +109,7 @@ fn understand(l: *Loop, o: Options) bool {
     const t = &f.insts[f.term(b)];
     if (t.op != .cbr or !l_in(l, t.a)) return false;
     const c = &f.insts[t.a];
-    if (c.op != .icmp or c.ty != .i64) return false;
+    if (c.op != .icmp or c.ty != f.ptr) return false;
     var cc = c.cc;
     var x = c.a;
     var y = c.b;
@@ -258,7 +258,7 @@ const Out = struct {
         return e.add(.{ .op = op, .ty = ty, .a = a, .b = b });
     }
     fn addrOf(e: *Out, s: u32) Error!V {
-        return e.add(.{ .op = .slot, .ty = .i64, .aux = s });
+        return e.add(.{ .op = .slot, .ty = e.f.ptr, .aux = s });
     }
     fn get(e: *Out, s: u32, ty: Ty) Error!V {
         return e.add(.{ .op = .load, .ty = ty, .a = try e.addrOf(s) });
@@ -314,20 +314,20 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
     f.remove(f.term(pre));
     const at = try f.newSlot(8, 3);
     var sums: [4]u32 = undefined;
-    try e.set(at, .i64, l.start);
+    try e.set(at, f.ptr, l.start);
     for (l.sums[0..l.ns], sums[0..l.ns]) |q, *slot| {
         const ty = f.insts[q.phi].ty;
         slot.* = try f.newSlot(ty.size(), @intCast(@ctz(ty.size())));
         try e.set(slot.*, ty, f.inputs(q.phi)[from_k]);
     }
-    const limit = if (l.limit == none) try e.con(.i64, l.limit_imm) else l.limit;
-    const left = try e.two(.sub, .i64, limit, l.start);
-    var ok = try e.add(.{ .op = .icmp, .ty = .i64, .cc = .ugt, .a = left, .b = try e.con(.i64, step) });
+    const limit = if (l.limit == none) try e.con(f.ptr, l.limit_imm) else l.limit;
+    const left = try e.two(.sub, f.ptr, limit, l.start);
+    var ok = try e.add(.{ .op = .icmp, .ty = f.ptr, .cc = .ugt, .a = left, .b = try e.con(f.ptr, step) });
     if ((f.constOf(l.start) orelse 1) != 0) {
-        const c = try e.add(.{ .op = .icmp, .ty = .i64, .cc = .ult, .a = l.start, .b = limit });
+        const c = try e.add(.{ .op = .icmp, .ty = f.ptr, .cc = .ult, .a = l.start, .b = limit });
         ok = try e.two(.@"and", .i8, ok, c);
     }
-    const sh = try e.con(.i64, @ctz(@as(u64, @intCast(size))));
+    const sh = try e.con(f.ptr, @ctz(@as(u64, @intCast(size))));
     var lo: V = none;
     var hi: V = none;
     for (l.acc[0..l.na], 0..) |x, i| {
@@ -339,13 +339,13 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
             for (l.acc[0..j]) |z| if (z.base == y.base and z.off == y.off and z.write == y.write) continue :other;
             for (l.acc[0..i]) |z| if (z.write and z.base == x.base and z.off == x.off) continue :other;
             if (lo == none) {
-                lo = try e.two(.shl, .i64, l.start, sh);
-                hi = try e.two(.shl, .i64, limit, sh);
+                lo = try e.two(.shl, f.ptr, l.start, sh);
+                hi = try e.two(.shl, f.ptr, limit, sh);
             }
-            const xb = try e.two(.add, .i64, try e.outer(l, x.base), try e.con(.i64, x.off));
-            const yb = try e.two(.add, .i64, try e.outer(l, y.base), try e.con(.i64, y.off));
-            const c1 = try e.add(.{ .op = .icmp, .ty = .i64, .cc = .ule, .a = try e.two(.add, .i64, xb, hi), .b = try e.two(.add, .i64, yb, lo) });
-            const c2 = try e.add(.{ .op = .icmp, .ty = .i64, .cc = .ule, .a = try e.two(.add, .i64, yb, hi), .b = try e.two(.add, .i64, xb, lo) });
+            const xb = try e.two(.add, f.ptr, try e.outer(l, x.base), try e.con(f.ptr, x.off));
+            const yb = try e.two(.add, f.ptr, try e.outer(l, y.base), try e.con(f.ptr, y.off));
+            const c1 = try e.add(.{ .op = .icmp, .ty = f.ptr, .cc = .ule, .a = try e.two(.add, f.ptr, xb, hi), .b = try e.two(.add, f.ptr, yb, lo) });
+            const c2 = try e.add(.{ .op = .icmp, .ty = f.ptr, .cc = .ule, .a = try e.two(.add, f.ptr, yb, hi), .b = try e.two(.add, f.ptr, xb, lo) });
             ok = try e.two(.@"and", .i8, ok, try e.two(.@"or", .i8, c1, c2));
         }
     }
@@ -353,7 +353,7 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
 
     // rest
     e.b = rest;
-    const start = try e.get(at, .i64);
+    const start = try e.get(at, f.ptr);
     f.inputs(l.index)[from_k] = start;
     for (l.sums[0..l.ns], sums[0..l.ns]) |q, slot| f.inputs(q.phi)[from_k] = try e.get(slot, f.insts[q.phi].ty);
     try e.goto(b);
@@ -361,10 +361,10 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
 
     // ready
     e.b = ready;
-    const whole = try e.two(.@"and", .i64, try e.two(.sub, .i64, left, try e.con(.i64, 1)), try e.con(.i64, -step));
-    const stop = try e.two(.add, .i64, l.start, whole);
+    const whole = try e.two(.@"and", f.ptr, try e.two(.sub, f.ptr, left, try e.con(f.ptr, 1)), try e.con(f.ptr, -step));
+    const stop = try e.two(.add, f.ptr, l.start, whole);
     const vat = try f.newSlot(8, 3);
-    try e.set(vat, .i64, l.start);
+    try e.set(vat, f.ptr, l.start);
     var parts: [4][max_unroll]u32 = undefined;
     for (l.sums[0..l.ns], 0..) |q, k| {
         const d = &f.insts[q.op];
@@ -384,7 +384,7 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
 
     // many
     var w: Out = .{ .f = f, .b = many, .loc = loc };
-    const vi = try w.get(vat, .i64);
+    const vi = try w.get(vat, f.ptr);
     const map = try s.take([max_unroll]V, l.n);
     for (l.v[0..l.n], l.kind[0..l.n], map) |v, k, *m| {
         const i = f.insts[v];
@@ -449,13 +449,13 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
     }
     try e.goto(many);
     w.loc = loc;
-    const vn = try w.two(.add, .i64, vi, try w.con(.i64, step));
-    try w.set(vat, .i64, vn);
-    try w.branch(try w.add(.{ .op = .icmp, .ty = .i64, .cc = .ne, .a = vn, .b = stop }), many, total, 2);
+    const vn = try w.two(.add, f.ptr, vi, try w.con(f.ptr, step));
+    try w.set(vat, f.ptr, vn);
+    try w.branch(try w.add(.{ .op = .icmp, .ty = f.ptr, .cc = .ne, .a = vn, .b = stop }), many, total, 2);
 
     // total
     e.b = total;
-    try e.set(at, .i64, stop);
+    try e.set(at, f.ptr, stop);
     for (l.sums[0..l.ns], sums[0..l.ns], 0..) |q, slot, k| {
         const d = f.insts[q.op];
         const ty = Ty.vec(d.ty, o.bytes);

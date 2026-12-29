@@ -174,7 +174,7 @@ pub fn expand(f: *Func, call: V, g: Body, symbols: []const u32) Error!void {
                             convert(&cv, x, from, want[r]);
                             x = try f.before(v, cv);
                         }
-                        const p = try f.before(v, .{ .op = .slot, .ty = .i64, .aux = out[r] });
+                        const p = try f.before(v, .{ .op = .slot, .ty = f.ptr, .aux = out[r] });
                         _ = try f.before(v, .{ .op = .store, .ty = want[r], .a = p, .c = x });
                         break;
                     }
@@ -199,7 +199,7 @@ pub fn expand(f: *Func, call: V, g: Body, symbols: []const u32) Error!void {
         }
         f.insts[v] = .{ .op = .load, .ty = want[r], .loc = loc };
         f.linkFirst(rest, v);
-        const p = try f.before(v, .{ .op = .slot, .ty = .i64, .aux = out[r] });
+        const p = try f.before(v, .{ .op = .slot, .ty = f.ptr, .aux = out[r] });
         f.insts[v].a = p;
     }
     _ = try f.append(b, .{ .op = .br, .loc = loc });

@@ -93,7 +93,7 @@ pub fn laneOp(op: ir.Op, e: Ty, a: u64, b: u64, c: u64) Failure!u64 {
         else => error.Unsupported,
     };
 }
-fn alu(op: ir.Op, ty: Ty, a: Val, b: Val, c: Val) Failure!Val {
+pub fn alu(op: ir.Op, ty: Ty, a: Val, b: Val, c: Val) Failure!Val {
     var r = zero;
     for (0..ty.lanes()) |k| {
         const i: u32 = @intCast(k);
@@ -157,9 +157,17 @@ pub fn callee(m: *Mem, trace: *u64, sum: u64) u64 {
     return trace.* *% 0x9e3779b97f4a7c15;
 }
 
+/// One more argument. On a 32-bit processor eight bytes are two of them.
+pub fn mix(sum: u64, x: u64, halves: bool) u64 {
+    if (!halves) return (sum ^ x) *% 0x100000001b3;
+    return mix(mix(sum, x & 0xffff_ffff, false), x >> 32, false);
+}
+
 pub const Outcome = struct { ret: u64, trace: u64, mem: [globals]u8 };
 
-pub const params = [_]struct { ty: Ty, loc: u32 }{
+/// `soft`: where a processor without float registers finds it.
+pub const Param = struct { ty: Ty, loc: u32, soft: u32 = none };
+pub const params = [_]Param{
     .{ .ty = .i64, .loc = ir.Loc.gp(7) }, // the globals
     .{ .ty = .i32, .loc = ir.Loc.gp(6) },
     .{ .ty = .i64, .loc = ir.Loc.gp(2) },
@@ -169,10 +177,27 @@ pub const params = [_]struct { ty: Ty, loc: u32 }{
     .{ .ty = .i64, .loc = ir.Loc.stack(0) },
     .{ .ty = .i32, .loc = ir.Loc.stack(8) },
 };
+/// The same for a 32-bit processor; an integer of 64 bits takes two places.
+pub const params32 = [params.len]Param{
+    .{ .ty = .i32, .loc = ir.Loc.gp(0) }, // the globals
+    .{ .ty = .i32, .loc = ir.Loc.gp(1) },
+    .{ .ty = .i64, .loc = ir.Loc.gp(2) },
+    .{ .ty = .i8, .loc = ir.Loc.stack(12) },
+    .{ .ty = .f32, .loc = ir.Loc.sse(0), .soft = ir.Loc.stack(16) },
+    .{ .ty = .f64, .loc = ir.Loc.sse(1), .soft = ir.Loc.stack(24) },
+    .{ .ty = .i64, .loc = ir.Loc.stack(0) },
+    .{ .ty = .i32, .loc = ir.Loc.stack(8) },
+};
 pub const Inputs = [params.len]u64;
+/// Library functions of a 32-bit processor (split64.sig, softfloat.sig) as the interpreter knows them.
+pub const Library = *const fn (m: *Mem, sym: u32, args: []const u32) Failure!?u64;
 
 /// Runs the IR.
 pub fn interpret(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32, arm: bool) (Failure || ir.Error)!Outcome {
+    return interpretWith(f, s, in, budget, arm, null);
+}
+pub fn interpretWith(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32, arm: bool, library: ?Library) (Failure || ir.Error)!Outcome {
+    const small = f.ptr == .i32;
     const mark = s.pos;
     defer s.pos = mark;
     const val = try s.fill(Val, f.n, zero);
@@ -212,12 +237,16 @@ pub fn interpret(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32, arm
             var y = if (i.b != none) val[i.b] else zero;
             if (i.b == none) for (0..i.ty.lanes()) |k| put(&y, i.ty.elem(), @intCast(k), @bitCast(i.imm));
             const c = if (i.c != none) val[i.c] else zero;
-            const addr: i64 = @as(i64, @bitCast(a[0])) +% (if (i.b != none) @as(i64, @bitCast(val[i.b][0])) << @intCast(i.scale) else 0) +% i.imm;
+            var addr: i64 = @as(i64, @bitCast(a[0])) +% (if (i.b != none) @as(i64, @bitCast(val[i.b][0])) << @intCast(i.scale) else 0) +% i.imm;
+            if (small and i.op != .lea) addr = ir.zeroExtend(addr, 32);
             var r = zero;
             switch (i.op) {
                 .nop, .phi => continue,
-                .param => for (params, in) |p, x| if (p.loc == i.aux) {
-                    r[0] = x;
+                .param => for (if (small) params32 else params, in) |p, x| {
+                    if (p.loc == i.aux or (p.soft != none and p.soft == i.aux)) r[0] = x;
+                    if (small and p.ty.size() == 8 and i.ty == .i32) for ([_]u32{ p.loc, p.soft }) |l| if (l != none) {
+                        if ((opt.split64.upper(l) catch none) == i.aux) r[0] = x >> 32;
+                    };
                 },
                 .iconst => for (0..i.ty.lanes()) |k| put(&r, i.ty.elem(), @intCast(k), @bitCast(i.imm)),
                 .sym => r[0] = @bitCast(base + i.imm),
@@ -249,12 +278,51 @@ pub fn interpret(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32, arm
                 },
                 .call => {
                     const ar = f.args(v);
+                    if (library) |lib| {
+                        var words: [16]u32 = undefined;
+                        var n: usize = 0;
+                        var k: usize = 0;
+                        while (k < ar.len) : (k += 2) {
+                            const x = mask(val[ar[k]], f.typeOf(ar[k]))[0];
+                            words[n] = @truncate(x);
+                            n += 1;
+                            if (f.typeOf(ar[k]).size() == 8) {
+                                words[n] = @truncate(x >> 32);
+                                n += 1;
+                            }
+                            if (n > words.len - 2) break;
+                        }
+                        if (try lib(m, i.aux, words[0..n])) |x| {
+                            val[v] = mask(.{ x, 0, 0, 0 }, i.ty);
+                            tmp[v][0] = x >> 32;
+                            continue;
+                        }
+                    }
                     var sum: u64 = i.aux;
                     var k: usize = 0;
-                    while (k < ar.len) : (k += 2) sum = (sum ^ mask(val[ar[k]], f.insts[ar[k]].ty)[0]) *% 0x100000001b3;
+                    while (k < ar.len) : (k += 2) sum = mix(sum, mask(val[ar[k]], f.insts[ar[k]].ty)[0], small and f.insts[ar[k]].ty.size() == 8);
                     r[0] = callee(m, &trace, sum);
+                    tmp[v][0] = r[0] >> 32;
                 },
-                .callres => r[0] = ~val[i.a][0],
+                .callres => r[0] = if (small) tmp[i.a][0] else ~val[i.a][0],
+                .adc, .sbb => {
+                    const carry: u64 = c[0] & 0xff;
+                    r[0] = if (i.op == .adc) a[0] +% y[0] +% carry else a[0] -% y[0] -% carry;
+                },
+                .icmpc => {
+                    // The whole numbers' difference, from the halves and the lower ones' borrow.
+                    const bits = i.from.bits();
+                    const w: u64 = if (i.b != none) val[i.b][0] else @bitCast(i.imm);
+                    const x: [2]i64 = if (i.cc.isSigned()) .{ ir.signExtend(@bitCast(a[0]), bits), ir.signExtend(@bitCast(w), bits) } else .{ ir.zeroExtend(@bitCast(a[0]), bits), ir.zeroExtend(@bitCast(w), bits) };
+                    const lt = x[0] - x[1] - @as(i64, @intCast(c[0] & 0xff)) < 0;
+                    r[0] = @intFromBool(switch (i.cc) {
+                        .slt, .ult => lt,
+                        .sge, .uge => !lt,
+                        else => return error.Unsupported,
+                    });
+                },
+                .pack => r[0] = (a[0] & 0xffff_ffff) | (y[0] << 32),
+                .unpack => r[0] = if (i.imm == 0) a[0] else a[0] >> 32,
                 .br => {
                     from = b;
                     b = f.blocks[b].succ[0];
@@ -266,8 +334,11 @@ pub fn interpret(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32, arm
                     break :next;
                 },
                 .ret => {
-                    const x = f.rets(v)[0];
-                    return .{ .ret = mask(val[x], f.insts[x].ty)[0], .trace = trace, .mem = m.b[0..globals].* };
+                    const rs = f.rets(v);
+                    const x = rs[0];
+                    var whole = mask(val[x], f.insts[x].ty)[0];
+                    if (small and rs.len == 4) whole |= val[rs[2]][0] << 32;
+                    return .{ .ret = whole, .trace = trace, .mem = m.b[0..globals].* };
                 },
                 .unreach, .trap => return error.Trap,
                 else => r = alu(i.op, i.ty, a, y, c) catch |e| {
@@ -555,7 +626,24 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: emit.Config, in: Inputs
     }
 }
 
-pub fn argument(k: usize) struct { ty: Ty, loc: u32 } {
+/// Argument `k` of a call on a 32-bit processor.
+pub fn argument32(k: usize) Param {
+    return ([callee_args]Param{
+        .{ .ty = .i64, .loc = ir.Loc.gp(0) },
+        .{ .ty = .i32, .loc = ir.Loc.gp(2) },
+        .{ .ty = .f64, .loc = ir.Loc.sse(0), .soft = ir.Loc.stack(48) },
+        .{ .ty = .i8, .loc = ir.Loc.gp(3) },
+        .{ .ty = .i64, .loc = ir.Loc.stack(0) },
+        .{ .ty = .f32, .loc = ir.Loc.sse(1), .soft = ir.Loc.stack(44) },
+        .{ .ty = .i32, .loc = ir.Loc.stack(8) },
+        .{ .ty = .i64, .loc = ir.Loc.stack(16) },
+        .{ .ty = .i64, .loc = ir.Loc.stack(24) },
+        .{ .ty = .f64, .loc = ir.Loc.stack(32) },
+        .{ .ty = .i16, .loc = ir.Loc.stack(40) },
+    })[k];
+}
+pub const stack_args32 = 56;
+pub fn argument(k: usize) Param {
     const t = [_]Ty{ .i64, .i32, .f64, .i8, .i64, .f32, .i32, .i64, .i64, .f64, .i16 };
     const l = [callee_args]u32{ ir.Loc.gp(7), ir.Loc.gp(6), ir.Loc.sse(0), ir.Loc.gp(2), ir.Loc.gp(1), ir.Loc.sse(1), ir.Loc.gp(8), ir.Loc.gp(9), ir.Loc.stack(0), ir.Loc.stack(8), ir.Loc.stack(16) };
     return .{ .ty = t[k], .loc = l[k] };
@@ -574,12 +662,15 @@ pub const Gen = struct {
     arm: bool = false,
     /// For processors without vectors.
     scalar: bool = false,
+    /// The type of an address; i32: a 32-bit processor, which has no vectors either.
+    ptr: Ty = .i64,
 
     const all_types = [_]Ty{ .i8, .i16, .i32, .i32, .i64, .i64, .f32, .f64, .v4f32, .v4i32, .v8f32 };
     fn anyType(g: *Gen) Ty {
         if (g.scalar) return all_types[g.r.uintLessThan(usize, 8)];
         // ARM64 has no vectors of 32 bytes.
-        return all_types[g.r.uintLessThan(usize, all_types.len - @intFromBool(g.arm))];
+        const vectors: usize = if (g.ptr == .i32) 3 else @intFromBool(g.arm);
+        return all_types[g.r.uintLessThan(usize, all_types.len - vectors)];
     }
 
     fn add(g: *Gen, i: ir.Inst) ir.Error!V {
@@ -595,7 +686,7 @@ pub const Gen = struct {
         return s;
     }
     fn addrOf(g: *Gen, s: u32) ir.Error!V {
-        return g.add(.{ .op = .slot, .ty = .i64, .aux = s });
+        return g.add(.{ .op = .slot, .ty = g.ptr, .aux = s });
     }
     fn get(g: *Gen, s: u32, ty: Ty) ir.Error!V {
         return g.add(.{ .op = .load, .ty = ty, .a = try g.addrOf(s) });
@@ -631,8 +722,8 @@ pub const Gen = struct {
     /// An address inside the globals for `ty`.
     fn place(g: *Gen, ty: Ty) ir.Error!struct { a: V, i: V, s: u8, o: i64 } {
         if (g.r.boolean()) return .{ .a = g.glob, .i = none, .s = 0, .o = g.r.uintLessThan(u32, (globals - 32) / ty.size()) * ty.size() };
-        const x = try g.expr(.i64, 0);
-        const m = try g.add(.{ .op = .@"and", .ty = .i64, .a = x, .b = try g.con(.i64, 15) });
+        const x = try g.expr(g.ptr, 0);
+        const m = try g.add(.{ .op = .@"and", .ty = g.ptr, .a = x, .b = try g.con(g.ptr, 15) });
         const sc: u8 = @intCast(@min(@ctz(ty.size()), 3));
         return .{ .a = g.glob, .i = m, .s = sc, .o = g.r.uintLessThan(u32, 8) * 8 };
     }
@@ -656,7 +747,7 @@ pub const Gen = struct {
             const k = g.r.uintLessThan(usize, g.nl);
             if (g.r.boolean() and k >= g.fixed and g.locals[k].ty == ty) a = try g.addrOf(g.locals[k].slot) else {
                 const p = try g.place(ty);
-                a = try g.add(.{ .op = .lea, .ty = .i64, .a = p.a, .b = p.i, .scale = p.s, .imm = p.o });
+                a = try g.add(.{ .op = .lea, .ty = g.ptr, .a = p.a, .b = p.i, .scale = p.s, .imm = p.o });
             }
             return g.add(.{ .op = op, .ty = ty, .a = a, .b = b, .c = c, .flags = .{ .ordered = g.r.boolean() } });
         }
@@ -682,7 +773,7 @@ pub const Gen = struct {
                     return g.add(.{ .op = if (ty == .f32) .fptrunc else .fpext, .ty = ty, .from = o, .a = try g.expr(o, n) });
                 },
                 6 => return g.add(.{ .op = ([_]ir.Op{ .fneg, .fabs, .fsqrt })[g.r.uintLessThan(usize, 3)], .ty = ty, .a = try g.expr(ty, n) }),
-                7 => if (ty == .f32 and !g.scalar) {
+                7 => if (ty == .f32 and g.ptr == .i64 and !g.scalar) {
                     const vt: Ty = if (g.r.boolean() or g.arm) .v4f32 else .v8f32;
                     return g.add(.{ .op = .extract, .ty = ty, .from = vt, .a = try g.expr(vt, n), .imm = g.r.uintLessThan(u32, vt.lanes()) });
                 },
@@ -768,16 +859,24 @@ pub const Gen = struct {
             },
             6 => {
                 var a: [callee_args]V = undefined;
-                for (&a, 0..) |*x, k| x.* = try g.expr(argument(k).ty, 1);
+                const small = g.ptr == .i32;
+                for (&a, 0..) |*x, k| x.* = try g.expr(if (small) argument32(k).ty else argument(k).ty, 1);
                 const at = try g.f.newExtra(ir.Call.words + 2 * callee_args);
                 const v = try g.add(.{ .op = .call, .ty = .i64, .aux = 5, .info = at });
                 g.f.call(v).* = .{ .gp_clobber = if (g.arm) 0x4007_ffff else 0x07c7, .sse_clobber = if (g.arm) 0xffff_00ff else 0xffff, .ret = .{ ir.Loc.gp(0), ir.Loc.gp(2) }, .stack_size = 24, .noreturn_ = 0, .nargs = callee_args };
+                if (small) {
+                    const c = g.f.call(v);
+                    c.gp_clobber = 0x500f;
+                    c.sse_clobber = 0x00ff;
+                    c.ret = .{ ir.Loc.gp(0), none };
+                    c.stack_size = stack_args32;
+                }
                 for (a, 0..) |x, k| {
                     g.f.args(v)[2 * k] = x;
-                    g.f.args(v)[2 * k + 1] = argument(k).loc;
+                    g.f.args(v)[2 * k + 1] = if (small) argument32(k).loc else argument(k).loc;
                 }
                 var x = v;
-                if (g.r.boolean()) x = try g.add(.{ .op = .callres, .ty = .i64, .a = v });
+                if (g.r.boolean() and !small) x = try g.add(.{ .op = .callres, .ty = .i64, .a = v });
                 for (g.fixed..g.nl) |k| if (g.locals[k].ty == .i64) return g.set(g.locals[k].slot, .i64, x);
             },
             7, 8 => {
@@ -846,27 +945,27 @@ pub const Gen = struct {
         for (&at) |*a| {
             a.* = g.glob;
             if (g.r.boolean()) {
-                const m = try g.add(.{ .op = .@"and", .ty = .i64, .a = try g.expr(.i64, 1), .b = try g.con(.i64, 0x78) });
-                a.* = try g.add(.{ .op = .add, .ty = .i64, .a = g.glob, .b = m });
+                const m = try g.add(.{ .op = .@"and", .ty = g.ptr, .a = try g.expr(g.ptr, 1), .b = try g.con(g.ptr, 0x78) });
+                a.* = try g.add(.{ .op = .add, .ty = g.ptr, .a = g.glob, .b = m });
             }
         }
         // Loop bodies read variables that are written nowhere inside.
         const other = try g.leaf(ty);
         const from = g.r.uintLessThan(u32, 3);
         const most = (globals - 128 - 16) / size;
-        const to = if (g.r.boolean()) try g.con(.i64, from + 1 + g.r.uintLessThan(u32, most - from)) else blk: {
-            const m = try g.add(.{ .op = .@"and", .ty = .i64, .a = try g.expr(.i64, 1), .b = try g.con(.i64, (std.math.floorPowerOfTwo(u32, most) - 1)) });
+        const to = if (g.r.boolean()) try g.con(g.ptr, from + 1 + g.r.uintLessThan(u32, most - from)) else blk: {
+            const m = try g.add(.{ .op = .@"and", .ty = g.ptr, .a = try g.expr(g.ptr, 1), .b = try g.con(g.ptr, (std.math.floorPowerOfTwo(u32, most) - 1)) });
             break :blk m;
         };
         const head = try g.f.newBlock();
         const in = try g.f.newBlock();
         const end = try g.f.newBlock();
-        try g.set(s, .i64, try g.con(.i64, from));
+        try g.set(s, g.ptr, try g.con(g.ptr, from));
         try g.goto(head);
         g.b = head;
-        try g.branch(try g.add(.{ .op = .icmp, .ty = .i64, .cc = .ult, .a = try g.get(s, .i64), .b = to }), in, end);
+        try g.branch(try g.add(.{ .op = .icmp, .ty = g.ptr, .cc = .ult, .a = try g.get(s, g.ptr), .b = to }), in, end);
         g.b = in;
-        const i = try g.get(s, .i64);
+        const i = try g.get(s, g.ptr);
         const sc: u8 = @intCast(@ctz(size));
         const ops: []const ir.Op = if (ty.isInt()) &.{ .add, .sub, .xor, .@"and", .@"or", .mul } else &.{ .fadd, .fsub, .fmul, .fmin, .fmax };
         for (0..1 + g.r.uintLessThan(usize, 2)) |_| {
@@ -889,7 +988,7 @@ pub const Gen = struct {
                 try g.set(sum, ty, try g.add(.{ .op = all[g.r.uintLessThan(usize, 4)], .ty = ty, .a = try g.get(sum, ty), .b = x }));
             }
         }
-        try g.set(s, .i64, try g.add(.{ .op = .add, .ty = .i64, .a = i, .b = try g.con(.i64, 1) }));
+        try g.set(s, g.ptr, try g.add(.{ .op = .add, .ty = g.ptr, .a = i, .b = try g.con(g.ptr, 1) }));
         try g.goto(head);
         g.b = end;
     }
@@ -899,11 +998,12 @@ pub const Gen = struct {
     pub fn run(g: *Gen) ir.Error!void {
         g.b = try g.f.newBlock();
         var ps: [params.len]V = undefined;
-        for (params, &ps) |p, *v| v.* = try g.add(.{ .op = .param, .ty = p.ty, .aux = p.loc });
+        const list = if (g.ptr == .i32) params32 else params;
+        for (list, &ps) |p, *v| v.* = try g.add(.{ .op = .param, .ty = p.ty, .aux = p.loc });
         g.glob = ps[0];
         for ([_]Ty{ .i64, .i32, .i8 }) |ty| try g.set(try g.local(ty), ty, try g.con(ty, 0));
         g.fixed = 0;
-        for (params[1..], ps[1..]) |p, v| try g.set(try g.local(p.ty), p.ty, v);
+        for (list[1..], ps[1..]) |p, v| try g.set(try g.local(p.ty), p.ty, v);
         for (0..if (g.big) 24 else 5) |_| {
             const ty = g.anyType();
             const x = try g.leaf(ty);

@@ -14,13 +14,17 @@ pub const mem2reg = @import("mem2reg.sig");
 pub const simplify = @import("simplify.sig");
 pub const loops = @import("loops.sig");
 pub const vector = @import("vector.sig");
+pub const split64 = @import("split64.sig");
+pub const softfloat = @import("softfloat.sig");
 pub const select = @import("select.sig");
 pub const regalloc = @import("regalloc.sig");
 pub const emit = @import("emit.sig");
 pub const arm64 = @import("arm64.sig");
 pub const riscv64 = @import("riscv64.sig");
+pub const arm32 = @import("arm32.sig");
 pub const print = @import("print.sig");
 pub const testing = @import("testing.sig");
+pub const testing32 = @import("testing32.sig");
 
 pub const Func = ir.Func;
 pub const Scratch = ir.Scratch;
@@ -108,6 +112,10 @@ test {
     _ = simplify;
     _ = loops;
     _ = vector;
+    _ = split64;
+    _ = softfloat;
+    _ = arm32;
+    _ = arm32.as;
     _ = select;
     _ = regalloc;
     _ = emit;
@@ -118,4 +126,5 @@ test {
     _ = @import("riscv64_testing.sig");
     _ = print;
     _ = testing;
+    _ = testing32;
 }
