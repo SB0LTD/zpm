@@ -19,10 +19,11 @@ pub const Arch = enum {
     thumb,
     riscv64,
     riscv32,
+    loongarch64,
 
     pub fn is64(a: Arch) bool {
         return switch (a) {
-            .x86_64, .aarch64, .riscv64 => true,
+            .x86_64, .aarch64, .riscv64, .loongarch64 => true,
             else => false,
         };
     }

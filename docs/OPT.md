@@ -101,7 +101,8 @@ arguments passed by address and structures in several registers need nothing mor
 ### Tail calls
 
 `Ctx.tail` is the register in which a processor takes the target of an indirect tail call; null:
-calls that must be tail calls are refused. In the IR such a call is a `ret` with `imm` 1 or 2 whose
+calls that must be tail calls are refused. (32-bit x86 may have none left: `x86_32.tail` stands for
+one that has no argument, or a place in the frame from which a return goes there.) In the IR such a call is a `ret` with `imm` 1 or 2 whose
 pairs are the arguments (ir.sig). It needs no more room on the stack than this function's own
 arguments took, and no argument in this function's frame; anything else is refused with the reason.
 

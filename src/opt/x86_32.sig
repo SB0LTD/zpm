@@ -37,6 +37,10 @@ pub const top: u32 = ir.Loc.sse(as.st0 - as.vec);
 /// where the value the callee gives back is put.
 pub const top80: u32 = ir.Loc.sse(as.st0 - as.vec + 1);
 
+/// Where a `ret` that jumps to another function has its target's address (`imm` 2): in a register
+/// that is still free then, or in the frame.
+pub const tail: u32 = ir.Loc.stack(0xff_ffff);
+
 pub const Config = struct {
     /// Registers a function must give back as it found them.
     saved_gp: u32 = (1 << as.ebx) | (1 << as.esi) | (1 << as.edi),
@@ -90,6 +94,21 @@ fn isConst(f: *const Func, x: V) bool {
 fn isFixed(f: *const Func, x: V) bool {
     const d = &f.insts[x];
     return d.op == .slot or isConst(f, x) or (d.op == .sym and d.flags.mark);
+}
+/// A jump to another function that has to know where it goes to.
+fn isFar(conf: *const Config, i: *const ir.Inst) bool {
+    return i.op == .ret and (i.imm == 2 or (i.imm == 1 and conf.reach(i.info) == .got));
+}
+/// A register that no function gives back and that has no argument of the `ret`.
+fn free(f: *const Func, v: V) ?u8 {
+    const ar = f.rets(v);
+    for ([_]u8{ as.eax, as.ecx, as.edx }) |g| {
+        var k: usize = 0;
+        while (k < ar.len) : (k += 2) {
+            if (ra.regOf(Target, ar[k + 1]) == g) break;
+        } else return g;
+    }
+    return null;
 }
 /// Atomics on 8 bytes work on slots (see `atomics`).
 fn isEight(i: *const ir.Inst) bool {
@@ -890,7 +909,8 @@ fn E(comptime Sink: type) type {
             }
             if (size != 0) try e.out(.{ .op = .sub, .d = as.esp, .b = .{ .imm = size } });
         }
-        fn leave(e: *Self) !void {
+        /// What was in the registers and the stack when this function began.
+        fn restore(e: *Self) !void {
             const n: i32 = @popCount(e.frame.saved_gp);
             if (e.frame.size != 0 or e.frame.realign != 0) {
                 if (n == 0) {
@@ -903,7 +923,36 @@ fn E(comptime Sink: type) type {
                 if ((e.frame.saved_gp >> @intCast(g)) & 1 != 0) try e.out(.{ .op = .pop, .b = .{ .reg = g } });
             }
             try e.out(.{ .op = .pop, .b = .{ .reg = as.ebp } });
-            try e.out(.{ .op = .ret, .imm = e.conf.pop });
+        }
+        /// Where a jump's target waits if no register is free: under the saved ones.
+        fn waits(e: *Self) emit.Mem {
+            return .{ .base = as.ebp, .disp = -4 * (@as(i32, @popCount(e.frame.saved_gp)) + 1) };
+        }
+        /// The function ends with a jump to another one, whose arguments are in place.
+        fn onward(e: *Self, v: V) !void {
+            const i = &e.f.insts[v];
+            if (!isFar(&e.conf, i)) {
+                try e.restore();
+                return e.out(.{ .op = .jmp_sym, .aux = i.info, .how = e.conf.reach(i.info) });
+            }
+            if (free(e.f, v)) |g| {
+                try e.restore();
+                return e.out(if (i.imm == 2) .{ .op = .jmp_reg, .b = .{ .reg = g } } else .{ .op = .jmp_sym, .d = g, .aux = i.info, .how = .got });
+            }
+            // The target takes the place of the caller's ebp, right under the return address: a
+            // return goes there, and leaves the stack as a call of it would have.
+            const wait = e.waits();
+            try e.out(if (i.imm == 2) .{ .op = .mov, .d = as.ebx, .b = mem(wait) } else .{ .op = .sym, .d = as.ebx, .aux = i.info, .how = .got });
+            try e.out(.{ .op = .xchg_mem, .d = as.ebx, .b = .{ .mem = .{ .base = as.ebp } } });
+            try e.out(.{ .op = .store, .a = as.ebx, .b = mem(wait) });
+            try e.out(.{ .op = .lea, .d = as.esp, .b = mem(wait) });
+            try e.out(.{ .op = .pop, .b = .{ .reg = as.ebp } });
+            var g: u8 = 8;
+            while (g > 0) {
+                g -= 1;
+                if ((e.frame.saved_gp >> @intCast(g)) & 1 != 0) try e.out(.{ .op = .pop, .b = .{ .reg = g } });
+            }
+            try e.out(.{ .op = .ret });
         }
 
         /// d <- a op b, for the machine's d <- d op b.
@@ -1202,16 +1251,28 @@ fn E(comptime Sink: type) type {
                 },
                 .br, .brcc, .unreach => {},
                 .ret => {
-                    const ar = f.rets(v);
-                    var k: usize = 0;
-                    while (k < ar.len) : (k += 2) if (ar[k + 1] == top80)
-                        try e.out(.{ .op = .fld, .ty = .void, .b = mem(try e.home(ar[k])) })
-                    else
-                        try e.move(.{ .reg = ra.regOf(Target, ar[k + 1]) }, ar[k], emit.spillTy(f.insts[ar[k]].ty));
-                    try e.flush();
                     // A naked function leaves by itself.
                     if (e.conf.naked) return error.Unsupported;
-                    try e.leave();
+                    const ar = f.rets(v);
+                    var k: usize = 0;
+                    while (k < ar.len) : (k += 2) {
+                        const loc: ir.Loc = @bitCast(ar[k + 1]);
+                        const ty = f.insts[ar[k]].ty;
+                        if (ar[k + 1] == top80) {
+                            try e.out(.{ .op = .fld, .ty = .void, .b = mem(try e.home(ar[k])) });
+                        } else if (ar[k + 1] == tail) {
+                            if (i.imm != 2) return error.Unsupported;
+                            try e.move(if (free(f, v)) |g| .{ .reg = g } else .{ .mem = e.waits() }, ar[k], .i32);
+                        } else if (loc.kind == .stack) {
+                            // The next function's arguments, in the place of this one's.
+                            if (i.imm == 0) return error.Unsupported;
+                            try e.move(.{ .mem = .{ .base = as.ebp, .disp = 8 + @as(i32, @intCast(loc.n)) } }, ar[k], ty);
+                        } else try e.move(.{ .reg = ra.regOf(Target, ar[k + 1]) }, ar[k], emit.spillTy(ty));
+                    }
+                    try e.flush();
+                    if (i.imm != 0) return e.onward(v);
+                    try e.restore();
+                    try e.out(.{ .op = .ret, .imm = e.conf.pop });
                 },
                 .trap => try e.out(.{ .op = .ud2 }),
                 else => return error.Unsupported,
@@ -1334,22 +1395,31 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     defer s.pos = mark;
     const lay = try emit.layout(f, r);
     if (lay.size > 1 << 30) return error.Unsupported;
+    // A jump to another function may need a place for its target, and a register.
+    var size = lay.size;
+    for (f.rpo[0..f.nr]) |b| {
+        const t = f.term(b);
+        if (!isFar(&conf, &f.insts[t]) or free(f, t) != null) continue;
+        if ((conf.saved_gp >> as.ebx) & 1 == 0) return error.Unsupported;
+        size = lay.size + 4;
+    }
     var need = @max(4, lay.need);
     if (lay.has_call) need = @max(need, conf.call_align);
-    var frame: Frame = .{ .size = lay.size, .realign = 0, .saved_gp = if (conf.naked) 0 else r.used_gp & conf.saved_gp };
-    if (lay.size + 256 >= far) {
+    var frame: Frame = .{ .size = size, .realign = 0, .saved_gp = if (conf.naked) 0 else r.used_gp & conf.saved_gp };
+    if (size != lay.size) frame.saved_gp |= 1 << as.ebx;
+    if (size + 256 >= far) {
         // The loop counts in edi, which has to be this function's own.
         if ((conf.saved_gp >> as.edi) & 1 == 0) return error.Unsupported;
         frame.saved_gp |= 1 << as.edi;
     }
     // Nobody knows how a naked function leaves the stack: its assembly gets no room under it.
-    if (!conf.naked and (lay.size > 0 or lay.has_call)) {
+    if (!conf.naked and (size > 0 or lay.has_call)) {
         if (need > conf.in_align) {
             frame.realign = need;
-            frame.size = std.mem.alignForward(u32, lay.size, need);
+            frame.size = std.mem.alignForward(u32, size, need);
         } else {
             const above = 8 + 4 * @as(u32, @popCount(frame.saved_gp));
-            frame.size = std.mem.alignForward(u32, above + lay.size, need) - above;
+            frame.size = std.mem.alignForward(u32, above + size, need) - above;
         }
     }
     var e: E(@TypeOf(sink)) = .{ .f = f, .r = r, .conf = conf, .sink = sink, .moves = try s.take(emit.Move, lay.max_moves + 1), .frame = frame };

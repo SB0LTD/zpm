@@ -593,7 +593,13 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: arm32.Config, abi: Abi,
             .dmb => {},
             .mcr_dmb => if (try c.get(i.a) != 0) return error.BadRegister,
             .b => pc = if (i.aux != none) p.labels[i.aux] else @intCast(@as(i64, @intCast(here)) + i.imm),
+            // To another function. In the outcome's trace: which, and an argument on the stack.
+            .tail => {
+                if (c.r[14] != entry[14]) return error.BadReturn;
+                return leave(c, conf, &entry, &entry_d, i.aux | ((try c.m.load(@as(i64, entry[13]) + 8, .i32))[0] << 32));
+            },
             .bx => {
+                if (i.a == 12 and c.r[14] == entry[14]) return leave(c, conf, &entry, &entry_d, c.r[12] | ((try c.m.load(@as(i64, entry[13]) + 8, .i32))[0] << 32));
                 if (i.a != 14 or c.r[14] != entry[14]) return error.BadReturn;
                 return leave(c, conf, &entry, &entry_d, trace);
             },
@@ -848,6 +854,50 @@ test "floats arrive and leave in general registers" {
         const in: Inputs = .{ 0, @as(u32, @bitCast(@as(f32, 1.5))), @bitCast(@as(f64, -4.25)), 0, 0, 0, 0, 0 };
         const got = try simulate(&p, &s, conf, .soft, in, 1000);
         try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, -2.75))), got.ret);
+    };
+}
+
+test "a tail call gives its frame back and jumps" {
+    for ([_]bool{ false, true }) |thumb| for ([_]bool{ false, true }) |indirect| for ([_]u32{ 8, 40, 5000 }) |size| for ([_]u8{ 3, 4 }) |log2_align| {
+        var s: ir.Scratch = .{ .mem = &test_mem };
+        var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 2, .extra = 400, .slots = 20 });
+        f.ptr = .i32;
+        f.halves = &halves;
+        const b = try f.newBlock();
+        const p = try f.append(b, .{ .op = .param, .ty = .i32, .aux = Loc.gp(0) });
+        const q = try f.append(b, .{ .op = .param, .ty = .i32, .aux = Loc.gp(1) });
+        const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = Loc.gp(2) });
+        const z = try f.append(b, .{ .op = .param, .ty = .i32, .aux = Loc.stack(8) });
+        const slot = try f.newSlot(size, log2_align);
+        const at = try f.append(b, .{ .op = .slot, .ty = .i32, .aux = slot });
+        _ = try f.append(b, .{ .op = .store, .ty = .i64, .a = at, .c = x, .flags = .{ .@"volatile" = true } });
+        const pairs = [_]u32{ x, Loc.gp(0), q, Loc.stack(8), z, Loc.gp(2), p, Loc.gp(3), p, arm32.tail };
+        const n: usize = if (indirect) 5 else 4;
+        const e = try f.newExtra(@intCast(1 + 2 * n));
+        f.extra[e] = @intCast(n);
+        @memcpy(f.extra[e + 1 ..][0 .. 2 * n], pairs[0 .. 2 * n]);
+        _ = try f.append(b, .{ .op = .ret, .aux = e, .imm = if (indirect) 2 else 1, .info = if (indirect) none else 5 });
+        try opt.cfg.analyze(&f, &s);
+        const conf: arm32.Config = .{ .thumb = thumb };
+        var m: Program = .{
+            .code = try s.take(as.M, 200),
+            .labels = try s.fill(u32, 8, none),
+            .words = .{
+                .b = try s.take(u8, 2000),
+                .isa = .{ .thumb = thumb },
+                .labels = try s.fill(u32, 8, none),
+                .starts = try s.take(u32, 200),
+                .jumps = try s.take(arm32.Words.Jump, 8),
+                .refs = try s.take(arm32.Words.Ref, 8),
+                .sym_bytes = 8,
+            },
+        };
+        try arm32.generate(&f, &s, conf, &m);
+        try m.words.finish();
+        const in: Inputs = .{ 0x4000_0004, 0x1234, 0x8765_4321_9abc_def1, 0, 0, 0, 0, 7 };
+        const got = try simulate(&m, &s, conf, .soft, in, 1000);
+        try std.testing.expectEqual(0x8765_4321_9abc_def1, got.ret);
+        try std.testing.expectEqual(@as(u64, 0x1234_0000_0000) | (if (indirect) @as(u64, 0x4000_0004) else 5), got.trace);
     };
 }
 

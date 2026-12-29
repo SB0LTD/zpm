@@ -81,6 +81,8 @@ pub const Config = struct {
     }
 };
 const Conf = Config;
+/// Where a `ret` that jumps to another function has its target's address (`imm` 2).
+pub const tail: u32 = Loc.gp(t0);
 
 /// Everything after the machine-independent passes. `sink` has label(block) and inst(M).
 pub fn generate(f: *Func, s: *Scratch, conf: Config, sink: anytype) !void {
@@ -300,6 +302,8 @@ pub const Target = struct {
             .swap, .fetchadd, .cas => true,
             .fma => k <= 1,
             .call => k == 0,
+            // The target of a jump to another function, whose arguments are in place by then.
+            .ret => f.insts[v].imm == 2 and k + 1 == f.rets(v).len / 2,
             else => false,
         };
     }
@@ -332,6 +336,7 @@ pub const Target = struct {
                         tie(r, v, i.c, w);
                     },
                     .fma => tie(r, v, i.c, w),
+                    .ret => if (i.imm == 2) for (0..4) |g| r.hold(@intCast(g), .{ .start = r.pos[v] + ra.late, .end = r.pos[v] + ra.late, .next = 0 }),
                     .memcpy, .memmove, .memset => return error.Unsupported,
                     else => {},
                 }
@@ -1178,15 +1183,21 @@ fn E(comptime Sink: type) type {
                 try e.out(.{ .op = .mov, .d = sp, .b = t0 });
             } else if (x.size != 0) try e.addImm(sp, sp, -@as(i64, x.size));
         }
-        fn leave(e: *Self) !void {
+        /// `to`: this instead of a return. Its registers are not touched, r12 among them.
+        fn leave(e: *Self, to: ?M) !void {
             const x = &e.frame;
+            if (to != null and e.conf.varargs) return error.Unsupported;
             const second = e.upperSet();
             const first = x.gp & ~second;
             if (x.realign != 0) {
                 const fp = e.conf.fp();
                 const below = 4 * @as(u32, @popCount(second | (first & ((@as(u32, 1) << @intCast(fp)) - 1)))) + 8 * x.nsse;
-                try e.addImm(t0, fp, -@as(i64, below));
-                try e.out(.{ .op = .mov, .d = sp, .b = t0 });
+                const t: u8 = if (to != null) t1 else t0;
+                try e.addImm(t, fp, -@as(i64, below));
+                try e.out(.{ .op = .mov, .d = sp, .b = t });
+            } else if (to != null and !as.fits(x.size, e.conf.thumb)) {
+                try e.addImm(t1, sp, x.size);
+                try e.out(.{ .op = .mov, .d = sp, .b = t1 });
             } else if (x.size != 0) try e.addImm(sp, sp, x.size);
             if (x.nsse != 0) try e.out(.{ .op = .vpop, .d = vec + 8, .imm = x.nsse });
             if (second != 0) try e.sink.inst(.{ .op = .pop, .imm = second });
@@ -1195,6 +1206,10 @@ fn E(comptime Sink: type) type {
                 try e.sink.inst(.{ .op = .pop, .imm = first });
                 try e.addImm(sp, sp, args_size);
                 return e.sink.inst(.{ .op = .bx, .a = lr });
+            }
+            if (to) |m| {
+                if (first != 0) try e.sink.inst(.{ .op = .pop, .imm = first });
+                return e.sink.inst(m);
             }
             if (first & (1 << lr) != 0) return e.sink.inst(.{ .op = .pop, .imm = (first & ~@as(u32, 1 << lr)) | (1 << pc) });
             if (first != 0) try e.sink.inst(.{ .op = .pop, .imm = first });
@@ -1538,19 +1553,41 @@ fn E(comptime Sink: type) type {
                 else
                     try e.copy(.i32, d, e.conf.fp()),
                 .ret => {
-                    // Not a jump to another function.
-                    if (i.imm != 0) return error.Unsupported;
                     const ar = f.rets(v);
+                    const n = if (i.imm == 2) ar.len - 2 else ar.len;
                     var k: usize = 0;
-                    while (k < ar.len) : (k += 2) try e.move(.{ .reg = ra.regOf(Target, ar[k + 1]) }, ar[k], emit.spillTy(f.insts[ar[k]].ty));
+                    while (k < n) : (k += 2) {
+                        const loc: Loc = @bitCast(ar[k + 1]);
+                        const at = f.insts[ar[k]].ty;
+                        if (loc.kind != .stack) {
+                            try e.move(.{ .reg = ra.regOf(Target, ar[k + 1]) }, ar[k], emit.spillTy(at));
+                            continue;
+                        }
+                        // The next function's arguments, in the place of this one's.
+                        if (i.imm == 0) return error.Unsupported;
+                        var to = e.above();
+                        to.disp += @intCast(loc.n);
+                        try e.move(.{ .mem = to }, ar[k], at);
+                    }
                     try e.flush();
-                    try e.leave();
+                    if (i.imm == 0) return e.leave(null);
+                    if (i.imm == 1) return e.leave(.{ .op = .tail, .aux = i.info });
+                    // The allocator kept it away from the arguments' registers.
+                    if (ar[n + 1] != tail) return error.Unsupported;
+                    try e.move(.{ .reg = t0 }, ar[n], .i32);
+                    try e.flush();
+                    try e.leave(.{ .op = .bx, .a = t0 });
                 },
                 .trap => try e.out(.{ .op = .udf }),
                 else => return error.Unsupported,
             }
         }
 
+        /// The arguments on the stack: above the frame, or above the frame record.
+        fn above(e: *Self) emit.Mem {
+            if (e.frame.record) return .{ .base = e.conf.fp(), .disp = if (e.conf.varargs) 8 + args_size else 8 };
+            return .{ .base = sp, .disp = @intCast(e.frame.size + e.frame.saved()) };
+        }
         fn body(e: *Self, fwd: []const B) !void {
             const f = e.f;
             e.loc = 0;
@@ -1561,16 +1598,14 @@ fn E(comptime Sink: type) type {
                 if (fwd[b] != b) continue;
                 try e.sink.label(b);
                 if (b == 0) {
-                    // Above the frame, or above the frame record.
-                    const base: u8 = if (e.frame.record) e.conf.fp() else sp;
-                    const off: i32 = if (e.frame.record) (if (e.conf.varargs) 8 + args_size else 8) else @intCast(e.frame.size + e.frame.saved());
+                    const args = e.above();
                     var v = f.blocks[0].first;
                     while (v != none and f.insts[v].op == .param) : (v = f.insts[v].next) {
                         const p = e.place(v) orelse continue;
                         const ty = f.insts[v].ty;
                         const loc: Loc = @bitCast(f.insts[v].aux);
                         if (loc.kind == .stack) {
-                            try e.push(p, .{ .mem = .{ .base = base, .disp = off + @as(i32, @intCast(loc.n)) } }, ty);
+                            try e.push(p, .{ .mem = .{ .base = args.base, .disp = args.disp + @as(i32, @intCast(loc.n)) } }, ty);
                         } else try e.push(p, .{ .reg = ra.regOf(Target, f.insts[v].aux) }, emit.spillTy(ty));
                     }
                     try e.flush();
@@ -1719,11 +1754,11 @@ pub const Words = struct {
                 p.nj += 1;
                 return p.put(.{ .n = 4 });
             },
-            .bl, .sym => {
+            .bl, .tail, .sym => {
                 if (p.nr == p.refs.len) return error.NoSpace;
                 p.refs[p.nr] = .{ .at = p.n, .m = m };
                 p.nr += 1;
-                const call = m.op == .bl;
+                const call = m.op != .sym;
                 const each = if (call) p.each_call else p.each;
                 const size: u32 = if (m.aux < each.len) each[m.aux] else if (call) 4 else p.sym_bytes;
                 if (call and size == 4) return p.put(try as.encode(m, 0, p.isa));

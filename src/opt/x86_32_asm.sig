@@ -128,6 +128,9 @@ pub const Op = enum(u8) {
     jcc,
     call_sym, // aux: symbol, how; d: a free register if it is `.got`
     call, // b: reg or mem
+    // the end of a function whose frame is gone, instead of a return
+    jmp_sym, // as `.call_sym`, without thread-local variables
+    jmp_reg, // b: reg or mem
     ret, // imm: bytes of arguments to take off
     ud2,
     /// Touches every page from esp down to d, which is a whole number of them below.
@@ -631,6 +634,28 @@ pub fn encode(m: M) error{Unsupported}!Bytes {
                 try e.ref(.call, m.aux, -4);
             },
         },
+        .jmp_sym => switch (m.how) {
+            .import => {
+                e.byte(0xff);
+                try e.at(4, .import, m.aux, 0);
+            },
+            .got => {
+                const d = try general(m.d, .i32);
+                try e.table(d);
+                e.byte(0xff);
+                try e.far(4, d, .got, m.aux, 0);
+            },
+            .absolute, .relative => {
+                e.byte(0xe9);
+                try e.ref(.call, m.aux, -4);
+            },
+            else => return error.Unsupported,
+        },
+        .jmp_reg => {
+            if (m.b == .imm or !isGeneral(m.b, .i32)) return error.Unsupported;
+            e.byte(0xff);
+            try e.rm(4, m.b);
+        },
         .call => {
             if (m.b == .imm or !isGeneral(m.b, .i32)) return error.Unsupported;
             e.byte(0xff);
@@ -934,10 +959,10 @@ pub const Code = struct {
     }
     pub fn inst(p: *Code, m: M) ir.Error!void {
         try p.position(m.loc);
-        if (m.op == .ret) {
+        if (m.op == .ret or m.op == .jmp_sym or m.op == .jmp_reg) {
             const loc = if (p.nl == 0) 0 else p.lines[p.nl - 1].loc;
             try p.mark(.{ .at = p.n, .loc = loc, .what = .left });
-            try p.bytes((try encode(m)).slice());
+            try p.plain(m);
             return p.mark(.{ .at = p.n, .loc = loc, .what = .again });
         }
         if (m.op == .jmp or m.op == .jcc) {
@@ -946,6 +971,9 @@ pub const Code = struct {
             p.nj += 1;
             return p.bytes(&.{ 0, 0 });
         }
+        return p.plain(m);
+    }
+    fn plain(p: *Code, m: M) ir.Error!void {
         const e = try encode(m);
         if (p.refs.len - p.nr < e.nr) return error.NoSpace;
         for (e.refs[0..e.nr]) |r| {
@@ -1162,6 +1190,13 @@ test "addresses of symbols" {
     try std.testing.expectEqualSlices(u8, &.{ 0x64, 0x8b, 0x15, 0x2c, 0, 0, 0, 0x50, 0x8b, 0x05, 0, 0, 0, 0, 0x8b, 0x14, 0x82, 0x58, 0x8d, 0x92, 0, 0, 0, 0 }, fs.slice());
     try expect(.{ .op = .call_sym, .aux = 1 }, &.{ 0xe8, 0, 0, 0, 0 });
     try expect(.{ .op = .call_sym, .aux = 1, .how = .import }, &.{ 0xff, 0x15, 0, 0, 0, 0 });
+    try expect(.{ .op = .jmp_sym, .aux = 1 }, &.{ 0xe9, 0, 0, 0, 0 });
+    try expect(.{ .op = .jmp_sym, .aux = 1, .how = .import }, &.{ 0xff, 0x25, 0, 0, 0, 0 });
+    try expect(.{ .op = .jmp_reg, .b = .{ .reg = edx } }, &.{ 0xff, 0xe2 });
+    const jump = try encode(.{ .op = .jmp_sym, .aux = 7, .how = .got, .d = edx });
+    try std.testing.expectEqualSlices(u8, &.{ 0xff, 0xa2 }, jump.slice()[12..14]);
+    try std.testing.expectEqual(Ref{ .at = 14, .sym = 7, .kind = .got, .addend = 0 }, jump.refs[1]);
+    try std.testing.expectError(error.Unsupported, encode(.{ .op = .jmp_sym, .aux = 7, .how = .tls_gd }));
 }
 
 test "source positions and returns" {

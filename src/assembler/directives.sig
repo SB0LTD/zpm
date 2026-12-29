@@ -1308,7 +1308,7 @@ fn float(a: *Asm, l: *Lex) Error!f128 {
 }
 
 fn alignment_(a: *Asm, l: *Lex, is_power: bool, width: u8) Error!void {
-    if (l.done()) return a.alignTo(16, null, width, 0);
+    if (l.done()) return a.alignTo(if (a.arch().isArm32()) 4 else 16, null, width, 0);
     var n = if (l.peek() == ',') 0 else try a.absolute(l);
     if (is_power) n = try power(a, n);
     if (n < 0) return a.fail("{d} is no alignment", .{n});

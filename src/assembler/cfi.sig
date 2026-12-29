@@ -8,6 +8,8 @@ const lines = @import("lines.sig");
 const x86 = @import("x86.sig");
 const arm64 = @import("arm64.sig");
 const riscv = @import("riscv.sig");
+const loongarch = @import("loongarch.sig");
+const arm = @import("arm.sig");
 const directives = @import("directives.sig");
 
 const Asm = core.Asm;
@@ -93,7 +95,8 @@ fn register(a: *Asm, l: *Lex) Error!u32 {
         },
         .aarch64 => arm64.dwarf(a, w),
         .riscv64, .riscv32 => riscv.dwarf(w),
-        else => null,
+        .loongarch64 => loongarch.dwarf(w),
+        .arm, .thumb => arm.dwarf(a, w),
     } orelse return a.fail("not a register: '{s}'", .{w});
 }
 
@@ -114,7 +117,7 @@ pub fn directive(a: *Asm, w: []const u8, l: *Lex) Error!void {
                 .x86 => 8,
                 .aarch64 => 30,
                 .arm, .thumb => 14,
-                .riscv64, .riscv32 => 1,
+                .riscv64, .riscv32, .loongarch64 => 1,
             },
             .simple = simple,
             .line = a.line,
@@ -311,6 +314,7 @@ fn table(a: *Asm, eh: bool) Error!void {
                 .x86 => try a.bytes(&.{ 0x0c, 4, 4, 0x88, 1 }),
                 .aarch64 => try a.bytes(&.{ 0x0c, 31, 0 }),
                 .riscv64, .riscv32 => try a.bytes(&.{ 0x0c, 2, 0 }),
+                .loongarch64 => try a.bytes(&.{ 0x0c, 3, 0 }),
                 .arm, .thumb => try a.bytes(&.{ 0x0c, 13, 0 }),
             };
             try a.alignTo(ptr, 0, 1, 0);

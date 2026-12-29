@@ -687,7 +687,6 @@ test "refused" {
         "add x0, w1, w2", "mov x0, #0x12345678", "ldr x0, [x1, #3000001]", "add x0, x1, #5000", "ld1d {z0.d}, p0/z, [x0]", "stp x0, x1, [sp, #12]",
         "and x0, x1, #5", "b.xx f",             "mov x0",                 "adrp x0, #5",       "ldr x0, [w1]",
     }) |x| try refused(x, arm_elf);
-    try refused("mov r0, r1", .{ .arch = .arm, .format = .elf });
 }
 
 test "too little memory" {

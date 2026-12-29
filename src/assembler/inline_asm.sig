@@ -5,6 +5,7 @@
 const std = @import("std");
 const types = @import("types.sig");
 const core = @import("core.sig");
+const arm32 = @import("arm.sig");
 
 const Error = types.Error;
 const Diag = types.Diag;
@@ -186,7 +187,8 @@ const Expander = struct {
                 .x86_64, .x86 => try x.x86Operand(q, m),
                 .aarch64 => try x.armOperand(q, m),
                 .riscv64, .riscv32 => try x.riscvOperand(q, m),
-                else => return x.fail("inline assembly for this processor is not supported", .{}),
+                .loongarch64 => try x.loongarchOperand(q, m),
+                .arm, .thumb => try x.arm32Operand(q, m),
             }
         }
         if (part != null) return x.fail("missing '}}' in the assembly", .{});
@@ -386,6 +388,83 @@ const Expander = struct {
         }
     }
 
+    // ---------------------------------------------------------------- 32-bit ARM
+
+    fn arm32Operand(x: *Expander, q: *const Operand, m: u8) Error!void {
+        switch (q.value) {
+            .label => |name| try x.put(name),
+            .imm => |v| switch (m) {
+                0 => try x.print("#{d}", .{v}),
+                'c' => try x.print("{d}", .{v}),
+                'n' => try x.print("{d}", .{0 -% v}),
+                'B' => try x.print("{d}", .{~v}),
+                'L' => try x.print("{d}", .{v & 0xffff}),
+                else => return x.fail("a number has no modifier '{c}'", .{m}),
+            },
+            .symbol => |s| switch (m) {
+                0, 'c', 'a' => try x.symbol(s.name, s.addend),
+                else => return x.fail("an address has no modifier '{c}'", .{m}),
+            },
+            .reg => |name| {
+                const r = arm32.plain(name);
+                const letter: u8 = if (name.len > 0) name[0] else 0;
+                if (r != null and r.? < 16) switch (m) {
+                    0, 'Q' => return x.put(name),
+                    'a' => return x.print("[{s}]", .{name}),
+                    // The second of two registers.
+                    'R', 'H' => {
+                        if (r.? > 11) return x.fail("no register follows '{s}'", .{name});
+                        return x.print("r{d}", .{r.? + 1});
+                    },
+                    else => return x.fail("'{s}' has no modifier '{c}'", .{ name, m }),
+                };
+                if (letter == 'q') {
+                    const n = std.fmt.parseInt(u8, name[1..], 10) catch return x.fail("'{s}' is not a register", .{name});
+                    if (n > 15) return x.fail("'{s}' is not a register", .{name});
+                    return switch (m) {
+                        0, 'q' => x.put(name),
+                        'e' => x.print("d{d}", .{@as(u32, n) * 2}),
+                        'f' => x.print("d{d}", .{(@as(u32, n) * 2) + 1}),
+                        else => x.fail("'{s}' has no modifier '{c}'", .{ name, m }),
+                    };
+                }
+                const n = (r orelse return x.fail("'{s}' is not a register", .{name})) - 256;
+                switch (m) {
+                    // A float of 32 bits is in the first half of a double.
+                    0 => if (letter == 'd' and q.size == 4) {
+                        if (n > 15) return x.fail("'{s}' has no part of this size", .{name});
+                        try x.print("s{d}", .{n * 2});
+                    } else try x.put(name),
+                    'P' => try x.print("d{d}", .{n}),
+                    'q' => {
+                        if (n & 1 != 0) return x.fail("'{s}' does not begin a register of 16 bytes", .{name});
+                        try x.print("q{d}", .{n / 2});
+                    },
+                    else => return x.fail("'{s}' has no modifier '{c}'", .{ name, m }),
+                }
+            },
+            .mem => |mem| {
+                if (mem.base.len == 0) return x.fail("an address needs a register", .{});
+                if (mem.symbol.len > 0) return x.fail("an address with a symbol is not supported here", .{});
+                switch (m) {
+                    0, 'a' => {},
+                    'm' => {
+                        if (mem.disp != 0 or mem.index.len > 0) return x.fail("this address is more than a register", .{});
+                        return x.put(mem.base);
+                    },
+                    else => return x.fail("an address has no modifier '{c}'", .{m}),
+                }
+                try x.print("[{s}", .{mem.base});
+                if (mem.index.len > 0) {
+                    if (mem.disp != 0) return x.fail("an address cannot have an index and a distance", .{});
+                    try x.print(", {s}", .{mem.index});
+                    if (mem.scale > 1) try x.print(", lsl #{d}", .{std.math.log2_int(u8, mem.scale)});
+                } else if (mem.disp != 0) try x.print(", #{d}", .{mem.disp});
+                try x.put("]");
+            },
+        }
+    }
+
     // ---------------------------------------------------------------- RISC-V
 
     fn riscvOperand(x: *Expander, q: *const Operand, m: u8) Error!void {
@@ -406,6 +485,30 @@ const Expander = struct {
             .mem => |mem| {
                 if (m != 0 or mem.index.len > 0 or mem.base.len == 0 or mem.symbol.len > 0) return x.fail("this address is not supported", .{});
                 try x.print("{d}({s})", .{ mem.disp, mem.base });
+            },
+        }
+    }
+
+    // ---------------------------------------------------------------- LoongArch
+
+    fn loongarchOperand(x: *Expander, q: *const Operand, m: u8) Error!void {
+        switch (q.value) {
+            .label => |name| try x.put(name),
+            .imm => |v| switch (m) {
+                0 => try x.print("{d}", .{v}),
+                'z' => if (v == 0) try x.put("$zero") else return x.fail("the modifier 'z' needs a register or 0", .{}),
+                'i' => try x.put("i"),
+                else => return x.fail("a number has no modifier '{c}'", .{m}),
+            },
+            .symbol => |s| try x.symbol(s.name, s.addend),
+            .reg => |name| switch (m) {
+                0, 'z' => try x.put(name),
+                'i' => {},
+                else => return x.fail("a register has no modifier '{c}'", .{m}),
+            },
+            .mem => |mem| {
+                if (m != 0 or mem.index.len > 0 or mem.base.len == 0 or mem.symbol.len > 0) return x.fail("this address is not supported", .{});
+                try x.print("{s}, {d}", .{ mem.base, mem.disp });
             },
         }
     }

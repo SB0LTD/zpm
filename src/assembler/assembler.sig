@@ -1,6 +1,6 @@
-//! An assembler: GNU syntax for x86-64 and x86 (AT&T and Intel), ARM64 and RISC-V, for ELF, COFF
-//! and Mach-O. No allocator, no state outside of the memory the caller gives, no panics on bad
-//! input.
+//! An assembler: GNU syntax for x86-64 and x86 (AT&T and Intel), ARM64, 32-bit ARM (A32 and
+//! Thumb), RISC-V and LoongArch, for ELF, COFF and Mach-O. No allocator, no state outside of the
+//! memory the caller gives, no panics on bad input.
 //!
 //!     var diag: Diag = .{};
 //!     const out = try assemble(source, .{ .target = .{ .arch = .x86_64, .format = .elf } }, mem, &diag);
@@ -58,7 +58,9 @@ test {
     _ = @import("x86.sig");
     _ = @import("arm64.sig");
     _ = @import("arm64_simd.sig");
+    _ = @import("arm.sig");
     _ = @import("riscv.sig");
+    _ = @import("loongarch.sig");
     _ = object;
     _ = inline_asm;
     _ = constraints;

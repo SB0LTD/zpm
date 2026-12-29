@@ -75,6 +75,7 @@ pub const Op = enum(u8) {
     mrc_tp, // the thread pointer
     b,
     bl, // aux: symbol
+    tail, // jump to symbol aux
     blx,
     bx,
     udf,
@@ -414,6 +415,7 @@ fn arm(m: M, to: i64) Error!u32 {
             return c | 0x0a000000 | (@as(u32, @truncate(@as(u64, @bitCast(x >> 2)))) & 0xff_ffff);
         },
         .bl => return c | 0x0b000000 | 0xfffffe,
+        .tail => return c | 0x0a000000 | 0xfffffe,
         .blx => return c | 0x012fff30 | try reg(m.a),
         .bx => return c | 0x012fff10 | try reg(m.a),
         .udf => return if (m.cc == .al) 0xe7f000f0 else error.Unsupported,
@@ -576,6 +578,7 @@ fn thumb32(m: M, to: i64) Error!u32 {
                 (((y >> 17) & 1) << 13) | (((y >> 18) & 1) << 11);
         },
         .bl => return 0xf7fffffe,
+        .tail => return if (m.cc == .al) 0xf7ffbffe else error.Unsupported,
         else => return error.Unsupported,
     }
 }
@@ -681,6 +684,7 @@ test "ARM words" {
         .{ .{ .op = .blx, .a = 3 }, 0xe12fff33 },
         .{ .{ .op = .bx, .a = lr }, 0xe12fff1e },
         .{ .{ .op = .bl }, 0xebfffffe },
+        .{ .{ .op = .tail }, 0xeafffffe },
         .{ .{ .op = .vadd, .ty = .f64, .d = vec, .a = vec, .b = vec + 1 }, 0xee300b01 },
         .{ .{ .op = .vadd, .ty = .f32, .d = vec, .a = vec, .b = vec + 1 }, 0xee300a01 }, // s0, s0, s2
         .{ .{ .op = .vsub, .ty = .f64, .d = vec, .a = vec, .b = vec + 1 }, 0xee300b41 },
@@ -764,6 +768,7 @@ test "Thumb halves" {
         .{ .{ .op = .strex, .ty = .i16, .b = 2, .d = 0, .a = 1 }, 0xe8c10f52 },
         .{ .{ .op = .dmb }, 0xf3bf8f5b },
         .{ .{ .op = .bl }, 0xf7fffffe },
+        .{ .{ .op = .tail }, 0xf7ffbffe },
         .{ .{ .op = .vadd, .ty = .f32, .d = vec, .a = vec, .b = vec + 1 }, 0xee300a01 },
         .{ .{ .op = .mrc_tp, .d = 0 }, 0xee1d0f70 },
     };
