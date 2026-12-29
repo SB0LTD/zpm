@@ -1784,9 +1784,9 @@ fn E(comptime Sink: type) type {
                 var v = f.blocks[b].first;
                 while (v != none) : (v = f.insts[v].next) {
                     if (f.insts[v].loc != 0) e.loc = f.insts[v].loc;
-                    if (v == guarded) try emit.guardBegin(sink);
+                    if (v == guarded) try emit.guardBegin(e.sink);
                     try e.inst(v);
-                    if (v == guarded) try emit.guardEnd(sink, f.insts[f.term(b)].aux, f.blocks[b].succ[1]);
+                    if (v == guarded) try emit.guardEnd(e.sink, f.insts[f.term(b)].aux, f.blocks[b].succ[1]);
                 }
                 const t = &f.insts[f.term(b)];
                 if (t.op == .invoke) {

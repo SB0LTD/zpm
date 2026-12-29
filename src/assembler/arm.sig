@@ -548,13 +548,13 @@ fn rowOf(name: []const u8) ?Row {
         .{ "sh", 0x0630_0000, 0x20 }, .{ "uq", 0x0660_0000, 0x50 }, .{ "uh", 0x0670_0000, 0x60 },
         .{ "s", 0x0610_0000, 0x00 },  .{ "q", 0x0620_0000, 0x10 },  .{ "u", 0x0650_0000, 0x40 },
     };
-    const operations = [_]struct { []const u8, u32, u32 }{
+    const forms_ = [_]struct { []const u8, u32, u32 }{
         .{ "add16", 0xf10, 0xfa90_f000 }, .{ "asx", 0xf30, 0xfaa0_f000 },  .{ "sax", 0xf50, 0xfae0_f000 },
         .{ "sub16", 0xf70, 0xfad0_f000 }, .{ "add8", 0xf90, 0xfa80_f000 }, .{ "sub8", 0xff0, 0xfac0_f000 },
     };
     for (sets) |x| {
         if (!std.mem.startsWith(u8, name, x[0])) continue;
-        for (operations) |y| if (eql(u8, name[x[0].len..], y[0])) return .{ name, .parallel, x[1] | y[1], x[2] | y[2], 0 };
+        for (forms_) |y| if (eql(u8, name[x[0].len..], y[0])) return .{ name, .parallel, x[1] | y[1], x[2] | y[2], 0 };
     }
     return null;
 }
