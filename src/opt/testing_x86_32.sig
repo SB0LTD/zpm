@@ -752,12 +752,21 @@ test "a naked function has nothing around its body" {
         fn body(f: *ir.Func, b: B) anyerror!void {
             _ = try f.append(b, .{ .op = .trap });
         }
+        fn calls(f: *ir.Func, b: B) anyerror!void {
+            const at = try f.newExtra(ir.Call.words);
+            const v = try f.append(b, .{ .op = .call, .ty = .void, .aux = float_callee, .info = at });
+            f.call(v).* = .{ .gp_clobber = clobber, .sse_clobber = 0xff, .ret = .{ none, none }, .stack_size = 0, .noreturn_ = 0, .nargs = 0 };
+            f.has_call = true;
+            _ = try f.append(b, .{ .op = .trap });
+        }
         fn leaves(f: *ir.Func, b: B) anyerror!void {
             try give(f, b, try f.append(b, .{ .op = .iconst, .ty = .i32, .imm = 1 }), Loc.gp(as.eax));
         }
     };
     const in: testing.Inputs = @splat(0);
     try std.testing.expectError(error.Trap, runOne(T.body, .{ .naked = true }, in));
+    // What it calls, which is inline assembly, finds the stack as it was: not aligned for a call.
+    try std.testing.expectError(error.BadStack, runOne(T.calls, .{ .naked = true }, in));
     try std.testing.expectError(error.Unsupported, runOne(T.leaves, .{ .naked = true }, in));
 }
 

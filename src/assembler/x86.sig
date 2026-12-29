@@ -517,6 +517,8 @@ fn hintFits(a: *Asm, row: *const table.Row, h: Hint) bool {
     var any = false;
     for (row.ops) |k| {
         if (k == .m or k == .moffs) return true;
+        // movl %eax, %gs: the register is named whole, memory is 2 bytes.
+        if ((k == .r32_m16 and h.size == 4) or (k == .r64_m16 and h.size == 8)) return true;
         const s = plainSize(k);
         if (s == h.size) return true;
         if (s != 0) any = true;
