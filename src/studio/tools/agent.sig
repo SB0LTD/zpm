@@ -164,6 +164,8 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
         result_bytes: usize = 0,
         /// The next model turn is the last, without tools.
         last_turn: bool = false,
+        /// The limit that made it the last turn.
+        limited: ?Reason = null,
         question: u64 = 0,
 
         rows: [max_rows]Row = undefined,
@@ -204,6 +206,7 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
             self.broken = 0;
             self.result_bytes = 0;
             self.last_turn = false;
+            self.limited = null;
             self.question = 0;
             self.row_count = 0;
             self.row_at = 0;
@@ -248,7 +251,9 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
             self.broken = 0;
             if (calls.len == 0) {
                 if (!self.say(.{ .role = .assistant, .content = self.parser.content, .reasoning = answer.reasoning })) return self.finish(.out_of_room);
-                return self.finish(if (answer.stop == .length) .cut_off else .answered);
+                // An answer without tools because a limit came is not the end
+                // of the work: the person is told, and can go on.
+                return self.finish(if (answer.stop == .length) .cut_off else self.limited orelse .answered);
             }
             if (self.last_turn) {
                 // It was offered no tools; the text before the call stands.
@@ -397,6 +402,7 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
                 const over = self.calls >= limits.calls or self.spent(now) >= limits.total_ms;
                 if (over) {
                     self.last_turn = true;
+                    if (self.limited == null) self.limited = if (self.calls >= limits.calls) .call_limit else .time_limit;
                     if (!self.settle(row, .denied, "The limit for tools in this reply is reached. Answer with what you have.", now)) return self.finish(.out_of_room);
                     continue;
                 }
@@ -458,10 +464,12 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
             if (self.spent(now) >= limits.total_ms and self.turns > 0) {
                 if (self.last_turn) return self.finish(.time_limit);
                 self.last_turn = true;
+                self.limited = .time_limit;
             }
             if (self.turns >= limits.turns) {
                 if (self.last_turn) return self.finish(.turn_limit);
                 self.last_turn = true;
+                self.limited = .turn_limit;
             }
             self.turns += 1;
             self.phase = .model;
@@ -886,6 +894,11 @@ test "agent: limits end in an answer, not a loop" {
     try testing.expect(!step.ask_model.tools);
     try testing.expect(std.mem.find(u8, T.last(), "limit") != null);
     try testing.expectEqual(Reason.call_limit, T.say(callText("read_file", "path", "c")).finished);
+    // The same when it says what it has so far: there was more to do.
+    step = T.begin(.{ .limits = .{ .calls = 1 } });
+    step = T.say(callText("read_file", "path", "a") ++ "\n" ++ callText("read_file", "path", "b"));
+    step = T.loop.toolResult(step.run.id, .{ .ok = true, .text = "1" }, 1);
+    try testing.expectEqual(Reason.call_limit, T.say("One of two is read.").finished);
 
     step = T.begin(.{ .limits = .{ .calls = 0 } });
     try testing.expect(!step.ask_model.tools);
