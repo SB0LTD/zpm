@@ -199,8 +199,8 @@ pub const Reader = struct {
 };
 
 /// A blank field is 0.
-fn number(comptime T: type, field: []const u8, base: u8) Error!T {
-    const digits = std.mem.trim(u8, field, " ");
+fn number(comptime T: type, text: []const u8, base: u8) Error!T {
+    const digits = std.mem.trim(u8, text, " ");
     if (digits.len == 0) return 0;
     var x: T = 0;
     for (digits) |c| {

@@ -649,13 +649,13 @@ fn operands(f: *Func, v: V) Error!void {
         if (x == none) continue;
         const slot = f.insts[x].op == .slot;
         if (!slot and !isConst(f, x)) continue;
-        const i0 = &f.insts[v];
-        const direct = if (!slot) Target.isDirect(f, v, k) else switch (i0.op) {
+        const it = &f.insts[v];
+        const direct = if (!slot) Target.isDirect(f, v, k) else switch (it.op) {
             .phi => false,
             .ret => f.rets(v)[2 * k + 1] == top80,
             .call => k > 0,
             .load, .lea, .store => k == 0,
-            else => (i0.flags.mem and k == 1) or (isEight(i0) and k > 0),
+            else => (it.flags.mem and k == 1) or (isEight(it) and k > 0),
         };
         if (direct) continue;
         var i = f.insts[x];

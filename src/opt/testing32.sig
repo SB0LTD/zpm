@@ -33,7 +33,7 @@ fn number(s: Sym) u32 {
     return @backingInt(s);
 }
 fn wide(args: []const u32, k: usize) u64 {
-    return args[k] | @as(u64, args[k + 1]) << 32;
+    return args[k] | (@as(u64, args[k + 1]) << 32);
 }
 fn eight(x: u64) testing.Val {
     return .{ x, 0, 0, 0 };
@@ -182,7 +182,7 @@ test "random functions do the same with 64-bit integers in halves" {
     try std.testing.expect(st.ran > 200);
 }
 
-/// Every operation on two integers of 64 bits, for values where halves go wrong.
+// Every operation on two integers of 64 bits, for values where halves go wrong.
 test "each operation on halves" {
     const xs = [_]u64{ 0, 1, 2, 31, 32, 33, 63, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x1_0000_0000, 0x1_ffff_ffff, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, 0xffff_ffff_0000_0000, 0xffff_ffff_8000_0000, 0xffff_ffff_ffff_ffff, 0x20_0000_0000_0001, 0x1234_5678_9abc_def0 };
     const ops = [_]ir.Op{ .add, .sub, .mul, .@"and", .@"or", .xor, .shl, .shr, .sar, .mulhu, .mulhs, .udiv, .urem, .sdiv, .srem, .neg, .not, .clz, .ctz, .popcnt, .bswap, .icmp, .sitofp };
