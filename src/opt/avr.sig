@@ -2093,6 +2093,8 @@ fn E(comptime Sink: type) type {
         }
         fn enter(e: *Self) !void {
             const kind = e.l.conf.kind;
+            // Two bytes of the return address are what everybody expects.
+            if (e.l.conf.long_pc) try e.sink.frame(.{ .cfa = .{ .reg = Unwind.sp, .off = e.returnSize() } });
             if (kind == .interrupt) try e.two(.bset, 0, as.flag.i);
             if (kind == .signal or kind == .interrupt) {
                 try e.push(zero_reg);
