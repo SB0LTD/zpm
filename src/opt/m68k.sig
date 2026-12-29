@@ -1003,6 +1003,11 @@ fn E(comptime Sink: type) type {
 
         // Parallel copies.
         fn move(e: *Self, d: Place, v: V, ty: Ty) Error!void {
+            return e.moveAs(d, v, emit.spillTy(ty));
+        }
+        /// `ty` as it is: an argument on the stack has only its own bytes where a struct goes there
+        /// in parts.
+        fn moveAs(e: *Self, d: Place, v: V, ty: Ty) Error!void {
             const i = &e.f.insts[v];
             var s: Place = undefined;
             if (i.op == .slot) {
@@ -1014,7 +1019,7 @@ fn E(comptime Sink: type) type {
             } else if (e.r.slot[v] != none) {
                 s = .{ .mem = e.slotMem(e.r.slot[v], 0) };
             } else return error.Unsupported;
-            try e.push_(d, s, emit.spillTy(ty));
+            try e.push_(d, s, ty);
         }
         fn push_(e: *Self, d: Place, s: Place, ty: Ty) Error!void {
             if (std.meta.eql(d, s)) return;
@@ -1024,6 +1029,23 @@ fn E(comptime Sink: type) type {
         }
         pub fn one(e: *Self, m: emit.Move) !void {
             const size = try sizeOf(m.ty);
+            if (m.ty == .i8 or m.ty == .i16) if (m.d == .mem) {
+                const d = m.d.mem;
+                switch (m.s) {
+                    .reg => |s| {
+                        // No byte of an address register can be stored.
+                        const other = m.ty == .i8 and !isData(s);
+                        if (other) try e.op2(.exg, .l, reg_(0), reg_(s));
+                        try e.op2(.move, size, reg_(if (other) 0 else s), mem(d));
+                        if (other) try e.op2(.exg, .l, reg_(0), reg_(s));
+                    },
+                    .imm => |x| try e.op2(.move, size, .{ .imm = ir.signExtend(x, m.ty.bits()) }, mem(d)),
+                    // A value in memory has a word, and it is at the end of it.
+                    .mem => |x| try e.op2(.move, size, .{ .mem = .{ .base = x.base, .disp = x.disp + 4 - @as(i32, @intCast(m.ty.size())) } }, mem(d)),
+                    else => return error.Unsupported,
+                }
+                return;
+            };
             switch (m.d) {
                 .reg => |d| switch (m.s) {
                     .reg => |s| try e.copy(m.ty, d, s),
@@ -1553,7 +1575,7 @@ fn E(comptime Sink: type) type {
                         if (loc.kind == .stack) {
                             // The next function's arguments, in the place of this one's.
                             if (i.imm == 0) return error.Unsupported;
-                            try e.move(.{ .mem = .{ .base = fp, .disp = 8 + @as(i32, @intCast(loc.n)) } }, ar[k], ty);
+                            try e.moveAs(.{ .mem = .{ .base = fp, .disp = 8 + @as(i32, @intCast(loc.n)) } }, ar[k], ty);
                         } else try e.move(.{ .reg = ra.regOf(Target, ar[k + 1]) }, ar[k], ty);
                     }
                     try e.flush();
@@ -1588,7 +1610,7 @@ fn E(comptime Sink: type) type {
                 const loc: ir.Loc = @bitCast(ar[k + 1]);
                 const to: Place = if (loc.kind == .stack) .{ .mem = .{ .base = sp, .disp = @intCast(loc.n) } } else .{ .reg = ra.regOf(Target, ar[k + 1]) };
                 if (to == .reg and to.reg == a1) t = d1;
-                try e.move(to, ar[k], f.typeOf(ar[k]));
+                if (loc.kind == .stack) try e.moveAs(to, ar[k], f.typeOf(ar[k])) else try e.move(to, ar[k], f.typeOf(ar[k]));
             }
             if (i.a != none) try e.push_(.{ .reg = t }, .{ .reg = try e.reg(i.a) }, .i32);
             try e.flush();
@@ -1658,8 +1680,10 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
                 const p = e.place(v) orelse continue;
                 const ty = emit.spillTy(f.insts[v].ty);
                 const loc: ir.Loc = @bitCast(f.insts[v].aux);
+                // Of what is smaller than a word: the word that ends with it.
+                const before = 4 - @as(i32, @intCast(f.insts[v].ty.size()));
                 try e.push_(p, if (loc.kind == .stack)
-                    .{ .mem = .{ .base = fp, .disp = 8 + @as(i32, @intCast(loc.n)) } }
+                    .{ .mem = .{ .base = fp, .disp = 8 + @as(i32, @intCast(loc.n)) - @max(before, 0) } }
                 else
                     .{ .reg = ra.regOf(Target, f.insts[v].aux) }, ty);
             }
