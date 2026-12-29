@@ -1,6 +1,6 @@
 //! The part of the assembler that knows no processor: statements, macros, expressions, symbols,
-//! sections, layout and relocations. directives.sig has the directives, x86.sig, arm64.sig,
-//! arm.sig and riscv.sig the instructions.
+//! sections, layout and relocations. directives.sig has the directives; x86.sig, arm64.sig,
+//! arm.sig, riscv.sig, loongarch.sig, mips.sig, powerpc.sig and s390x.sig the instructions.
 //!
 //! A section is a chain of fragments. Most hold bytes; the others have a size that is only known
 //! once the addresses are (alignment, `.org`, jumps with a short and a long form, LEB128). What an
@@ -17,6 +17,7 @@ const riscv = @import("riscv.sig");
 const s390x = @import("s390x.sig");
 const mips = @import("mips.sig");
 const loongarch = @import("loongarch.sig");
+const powerpc = @import("powerpc.sig");
 const cfi = @import("cfi.sig");
 const lines = @import("lines.sig");
 
@@ -167,6 +168,55 @@ pub const Mod = enum(u8) {
     sbrel,
     lower16, // :lower16:
     upper16,
+    // PowerPC, `powerpc.operators`
+    p_l,
+    p_h,
+    p_ha,
+    p_high,
+    p_higha,
+    p_higher,
+    p_highera,
+    p_highest,
+    p_highesta,
+    p_toc,
+    p_toc_l,
+    p_toc_h,
+    p_toc_ha,
+    p_got,
+    p_got_l,
+    p_got_h,
+    p_got_ha,
+    p_tprel,
+    p_tprel_l,
+    p_tprel_h,
+    p_tprel_ha,
+    p_tprel_higher,
+    p_tprel_highera,
+    p_tprel_highest,
+    p_tprel_highesta,
+    p_dtprel,
+    p_dtprel_l,
+    p_dtprel_h,
+    p_dtprel_ha,
+    p_got_tprel,
+    p_got_tprel_l,
+    p_got_tprel_h,
+    p_got_tprel_ha,
+    p_got_tlsgd,
+    p_got_tlsgd_l,
+    p_got_tlsgd_h,
+    p_got_tlsgd_ha,
+    p_got_tlsld,
+    p_got_tlsld_l,
+    p_got_tlsld_h,
+    p_got_tlsld_ha,
+    p_tls,
+    p_tlsgd,
+    p_tlsld,
+    p_local,
+    p_notoc,
+    p_dtpmod,
+    p_tocbase,
 };
 
 const mod_names = [_]struct { []const u8, Mod }{
@@ -325,6 +375,14 @@ pub const Fix = enum(u8) {
     t_movt,
     t_movw_rel,
     t_movt_rel,
+    // PowerPC: jumps, half an instruction, one that is a multiple of 4, one relative to its place,
+    // and what the instruction is for
+    p_b24,
+    p_b14,
+    p_d16,
+    p_ds16,
+    p_r16,
+    p_mark,
 
     pub fn relative(f: Fix) bool {
         return switch (f) {
@@ -337,16 +395,17 @@ pub const Fix = enum(u8) {
             .l_b16, .l_b21, .l_b26, .l_call36 => true,
             .m_b24, .m_ldr12, .m_ldr8, .m_vldr, .m_adr, .m_movw_rel, .m_movt_rel, .m_prel31 => true,
             .t_b24, .t_b20, .t_b11, .t_b8, .t_cbz, .t_ldr12, .t_ldr8, .t_ldrd8, .t_adr12, .t_adr8, .t_movw_rel, .t_movt_rel => true,
+            .p_b24, .p_b14, .p_r16 => true,
             else => false,
         };
     }
     pub fn size(f: Fix) u32 {
         return switch (f) {
             .d8, .p8, .x_abs8, .x_rel8 => 1,
-            .d16, .p16, .secidx, .x_abs16, .x_rel16, .z_pc16dbl, .z_disp12, .z_imm16 => 2,
+            .d16, .p16, .secidx, .x_abs16, .x_rel16, .z_pc16dbl, .z_disp12, .z_imm16, .p_d16, .p_ds16, .p_r16 => 2,
             .t_b11, .t_b8, .t_cbz, .t_ldr8, .t_adr8 => 2,
             .d64, .p64, .x_abs64, .r_call, .l_call36 => 8,
-            .raw, .x_tlscall => 0,
+            .raw, .x_tlscall, .p_mark => 0,
             else => 4,
         };
     }
@@ -813,6 +872,7 @@ pub const Asm = struct {
                 if (a.arch().isRiscv() and try riscv.directive(a, w, &l)) return;
                 if (a.arch() == .s390x and try s390x.directive(a, w, &l)) return;
                 if (a.arch().isArm32() and try arm.directive(a, w, &l)) return;
+                if (a.arch().isPpc() and try powerpc.directive(a, w, &l)) return;
                 return a.unsupported("unknown directive '{s}'", .{w});
             }
             // Name .req register
@@ -847,6 +907,7 @@ pub const Asm = struct {
             .mips, .mipsel, .mips64, .mips64el => try mips.instruction(a, w, l),
             .loongarch64 => try loongarch.instruction(a, w, l),
             .arm, .thumb => try arm.instruction(a, w, l),
+            .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.instruction(a, w, l),
         }
         if (!l.done()) return a.fail("unexpected '{s}' after the instruction", .{l.rest()});
     }
@@ -1389,7 +1450,8 @@ pub const Asm = struct {
             if (arm.operator(l)) |m| a.nodes.at(x).mod = m else if (eql(u8, nm, "_GLOBAL_OFFSET_TABLE_")) a.nodes.at(x).mod = .gotpc;
             return x;
         }
-        if (l.at(0) == '@') {
+        // PowerPC's operators belong to the whole expression.
+        if (l.at(0) == '@' and !a.arch().isPpc()) {
             const save = l.i;
             l.i += 1;
             const w = l.word();
@@ -2158,8 +2220,10 @@ pub const Asm = struct {
                         .aarch64 => arm64.nops(b),
                         .riscv64, .riscv32 => riscv.nops(b, a.rv_compressed),
                         .s390x => s390x.nops(b),
+                        .mips, .mipsel, .mips64, .mips64el => @memset(b, 0),
                         .loongarch64 => loongarch.nops(b),
                         .arm, .thumb => arm.nops(b, f.cc != 0),
+                        .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.nops(b, a.arch().isBig()),
                     } else {
                         const v: u64 = if (f.expr == none) 0 else @bitCast(a.constOf(f.expr) orelse 0);
                         repeat(b, v, f.width, a.arch().isBig());
@@ -2270,6 +2334,7 @@ pub const Asm = struct {
                 .m_movt => .m_movt_rel,
                 .t_movw => .t_movw_rel,
                 .t_movt => .t_movt_rel,
+                .p_d16 => .p_r16,
                 else => null,
             };
             if (relative != null and m != null and a.sectionOfFrag(m.?.frag) == sec and !(a.macho() and a.arch() != .x86)) {
@@ -2313,7 +2378,8 @@ pub const Asm = struct {
                     a.sameAtom(x, a.placeAt(x.frag, place))
                 else
                     s.binding == .local or (a.macho() and s.binding != .weak);
-                if (near and s.kind != .ifunc) return .{ .number = a.addressOf(x) +% v.off -% @as(i64, @bitCast(place)) };
+                // A function with a second entry: the linker knows which one is meant.
+                if (near and s.kind != .ifunc and !(a.arch().isPpc() and s.other != 0)) return .{ .number = a.addressOf(x) +% v.off -% @as(i64, @bitCast(place)) };
             };
         }
         switch (kind) {
@@ -2346,6 +2412,7 @@ pub const Asm = struct {
             .mips, .mipsel, .mips64, .mips64el => try mips.relocation(a, kind, v.mod),
             .loongarch64 => try loongarch.relocation(a, kind, v.mod),
             .arm, .thumb => try arm.relocation(a, kind, v.mod, a.aux_now),
+            .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.relocation(a, kind, v.mod),
         } };
     }
 
@@ -2358,6 +2425,7 @@ pub const Asm = struct {
             .mips, .mipsel, .mips64, .mips64el => mips.dataReloc(a, kind, mod),
             .loongarch64 => loongarch.dataReloc(a, kind, mod),
             .arm, .thumb => arm.dataReloc(a, kind, mod),
+            .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.dataReloc(a, kind, mod),
         };
     }
 
@@ -2484,6 +2552,7 @@ pub const Asm = struct {
                 .mips, .mipsel, .mips64, .mips64el => try mips.patch(a, f, b, x, mod),
                 .loongarch64 => try loongarch.patch(a, f, b, x, mod),
                 .arm, .thumb => try arm.patch(a, f, b, x, mod),
+                .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.patch(a, f, b, x, mod),
                 else => return a.fail("the value cannot be put here", .{}),
             },
         }
@@ -2633,7 +2702,8 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
         .arena = .{ .buf = mem },
         .diag = diag,
         .comment = switch (t.arch) {
-            .x86_64, .x86, .riscv64, .riscv32, .loongarch64, .s390x, .mips, .mipsel, .mips64, .mips64el => '#',
+            .x86_64, .x86, .riscv64, .riscv32, .loongarch64, .s390x => '#',
+            .mips, .mipsel, .mips64, .mips64el, .powerpc64, .powerpc64le, .powerpc, .powerpcle => '#',
             .aarch64 => if (t.format == .macho) ';' else 0,
             .arm, .thumb => '@',
         },
@@ -2651,6 +2721,7 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
     }
     if (t.format != .elf and (t.arch.isRiscv() or t.arch == .loongarch64)) return a.unsupported("this processor has only ELF", .{});
     if (t.format != .elf and t.arch.isArm32()) return a.unsupported("32-bit ARM has only ELF", .{});
+    if (t.format != .elf and t.arch.isPpc()) return a.unsupported("PowerPC has only ELF", .{});
     try directives.start(&a);
     return a;
 }

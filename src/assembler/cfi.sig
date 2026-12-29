@@ -12,6 +12,7 @@ const s390x = @import("s390x.sig");
 const mips = @import("mips.sig");
 const loongarch = @import("loongarch.sig");
 const arm = @import("arm.sig");
+const powerpc = @import("powerpc.sig");
 const directives = @import("directives.sig");
 
 const Asm = core.Asm;
@@ -101,6 +102,7 @@ fn register(a: *Asm, l: *Lex) Error!u32 {
         .mips, .mipsel, .mips64, .mips64el => mips.dwarf(w, a.arch().is64()),
         .loongarch64 => loongarch.dwarf(w),
         .arm, .thumb => arm.dwarf(a, w),
+        .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.dwarf(w),
     } orelse return a.fail("not a register: '{s}'", .{w});
 }
 
@@ -124,6 +126,7 @@ pub fn directive(a: *Asm, w: []const u8, l: *Lex) Error!void {
                 .riscv64, .riscv32, .loongarch64 => 1,
                 .s390x => 14,
                 .mips, .mipsel, .mips64, .mips64el => 31,
+                .powerpc64, .powerpc64le, .powerpc, .powerpcle => 65,
             },
             .simple = simple,
             .line = a.line,
@@ -323,6 +326,7 @@ fn table(a: *Asm, eh: bool) Error!void {
                 .s390x => try a.bytes(&.{ 0x0c, 15, 0xa0, 1 }), // CFA = r15 + 160
                 .mips, .mipsel, .mips64, .mips64el => try a.bytes(&.{ 0x0c, 29, 0 }),
                 .loongarch64 => try a.bytes(&.{ 0x0c, 3, 0 }),
+                .powerpc64, .powerpc64le, .powerpc, .powerpcle => try a.bytes(&.{ 0x0c, 1, 0 }),
                 .arm, .thumb => try a.bytes(&.{ 0x0c, 13, 0 }),
             };
             try a.alignTo(ptr, 0, 1, 0);

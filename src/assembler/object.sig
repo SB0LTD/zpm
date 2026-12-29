@@ -165,6 +165,8 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
         .s390x => 22,
         .mips, .mipsel, .mips64, .mips64el => 8,
         .loongarch64 => 258,
+        .powerpc64, .powerpc64le => 21,
+        .powerpc, .powerpcle => 20,
     };
     const word: usize = if (wide) 8 else 4;
     const n = out.sections.len;
@@ -444,7 +446,13 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
     var at = header + 24 + word * 2;
     if (wide) w.set(u64, at, headers) else w.set(u32, at, try w.small(headers));
     at += word;
-    w.set(u32, at, if ((target.arch == .arm or target.arch == .thumb) and out.flags == 0) 0x0500_0000 else out.flags);
+    const flags: u32 = switch (target.arch) {
+        .arm, .thumb => 0x0500_0000,
+        // The second version of the convention, the only one.
+        .powerpc64, .powerpc64le => 2,
+        else => 0,
+    };
+    w.set(u32, at, if (out.flags == 0) flags else out.flags);
     w.set(u16, at + 4, if (wide) 64 else 52);
     w.set(u16, at + 10, if (wide) 64 else 40);
     w.set(u16, at + 12, @intCast(total));

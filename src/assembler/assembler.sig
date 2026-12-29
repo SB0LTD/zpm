@@ -66,6 +66,7 @@ test {
     _ = @import("s390x.sig");
     _ = @import("mips.sig");
     _ = @import("loongarch.sig");
+    _ = @import("powerpc.sig");
     _ = object;
     _ = inline_asm;
     _ = constraints;
