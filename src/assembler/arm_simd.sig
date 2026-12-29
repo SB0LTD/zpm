@@ -618,12 +618,12 @@ fn convert(i: *Inst, r: Row, ops: []const Operand, d: u32, q: u32) ?u32 {
     }
     if (eql(u8, w, "f16.f32")) return if (ops.len == 2 and q == 0 and ops[1] == .q) 0xf3b6_0600 | inD(d) | inM(m) else null;
     if (eql(u8, w, "f32.f16")) return if (ops.len == 2 and q != 0 and ops[1] == .d) 0xf3b6_0700 | inD(d) | inM(m) else null;
-    const list = [_]struct { []const u8, u32, u32 }{
+    const kinds = [_]struct { []const u8, u32, u32 }{
         .{ "f32.s32", 0xf3bb_0600, 0xf280_0e10 }, .{ "f32.u32", 0xf3bb_0680, 0xf380_0e10 },
         .{ "s32.f32", 0xf3bb_0700, 0xf280_0f10 }, .{ "u32.f32", 0xf3bb_0780, 0xf380_0f10 },
     };
     if (!same) return null;
-    for (list) |x| if (eql(u8, x[0], w)) {
+    for (kinds) |x| if (eql(u8, x[0], w)) {
         if (ops.len == 2) return x[1] | q | inD(d) | inM(m);
         // Of numbers with so many bits behind the point.
         if (ops.len != 3 or ops[2] != .number or ops[2].number < 1 or ops[2].number > 32) return null;
