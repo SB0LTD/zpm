@@ -7,9 +7,9 @@ const std = @import("std");
 const services = @import("studio_services");
 const paths = @import("paths.sig");
 const json = @import("json.sig");
-const risk = @import("risk.sig");
 const Differ = @import("diff.sig").Differ;
 const ignore = @import("ignore.sig");
+const finder = @import("search.sig");
 pub const Regex = @import("regex.sig").Regex;
 const sys = services.sys;
 const text = services.text;
@@ -45,7 +45,17 @@ pub const Change = struct {
 };
 pub const Snapshot = struct { id: u64, chat: u64, at_ms: i64, path: []const u8, created: bool };
 
-pub const SearchLimits = struct { hits: usize = 200, files: usize = 50_000, file_bytes: usize = 4 << 20, ms: u64 = 20_000 };
+pub const SearchLimits = struct {
+    /// Lines shown, or names.
+    hits: usize = 200,
+    /// Of the text with the hits, so that the notes still fit into the
+    /// 16,000 that a chat keeps of a result when nothing else is set.
+    bytes: usize = 13_000,
+    files: usize = 1_000_000,
+    /// Larger ones are left out; at most 4 MB.
+    file_bytes: usize = 4 << 20,
+    ms: u64 = 20_000,
+};
 /// How `searchWith` looks.
 pub const Search = struct {
     match_case: bool = false,
@@ -56,11 +66,17 @@ pub const Search = struct {
     /// Also what a .gitignore names, and folders that programs fill.
     all: bool = false,
     limits: SearchLimits = .{},
+    /// 0: as many as fit the computer, at most `most_threads` of search.sig.
+    /// The answer is the same with any number.
+    threads: usize = 0,
 };
+/// What the last search did, for measuring.
+pub const Searched = struct { files: usize = 0, bytes: u64 = 0, ms: u64 = 0, threads: usize = 0, complete: bool = true };
 pub const max_around = 10;
 
-/// Working storage of about 71 MB, one call at a time: static storage. A
-/// result points into it and is good until the next call.
+/// Working storage of about 71 MB and 20 MB for searching, one call at a
+/// time: static storage. A result points into it and is good until the next
+/// call.
 pub const Files = struct {
     shares: paths.Shares = .{},
     /// The app's folder for undo copies; add it with `shares.protect`.
@@ -75,6 +91,8 @@ pub const Files = struct {
     a: services.big.Big([max_file + 1]u8) = .{},
     b: services.big.Big([max_file + 1]u8) = .{},
     c: services.big.Big([max_file + 8 * sys.path_max]u8) = .{},
+    work: services.big.Big(finder.Work) = .{},
+    searched: Searched = .{},
     strings: [4 * max_arguments]u8 = undefined,
     out: [512 << 10]u8 = undefined,
     full: [sys.path_max]u8 = undefined,
@@ -145,7 +163,7 @@ pub const Files = struct {
         const h = try self.shares.open(place, .folder);
         defer paths.close(h);
         var w: Out = .{ .buf = &self.out };
-        var dir: Folder = .{ .handle = h };
+        var dir: @import("walk.sig").Folder = .{ .handle = h };
         var n: usize = 0;
         while (try dir.next()) |e| : (n += 1) {
             if (n < offset) continue;
@@ -160,80 +178,36 @@ pub const Files = struct {
         return w.done();
     }
 
-    /// Text in files below a folder. Places where keys are kept, links and
-    /// .git are left out and counted; so is what a .gitignore names.
+    /// Text in files below a folder, hits grouped by file (search.sig). Places
+    /// where keys are kept, links and .git are left out and counted; so is
+    /// what a .gitignore names.
     pub fn search(self: *Files, chat: u64, path: []const u8, needle: []const u8, pattern: []const u8, match_case: bool, limits: SearchLimits) Error![]const u8 {
         return self.searchWith(chat, path, needle, pattern, .{ .match_case = match_case, .limits = limits });
     }
     pub fn searchWith(self: *Files, chat: u64, path: []const u8, needle: []const u8, pattern: []const u8, how: Search) Error![]const u8 {
-        if (needle.len == 0) return error.BadArguments;
-        const limits = how.limits;
-        const around: usize = @min(how.around, max_around);
-        var walk: Walk = undefined;
-        try walk.start(self, chat, path, how.all, limits);
-        defer walk.end();
-        var w: Out = .{ .buf = &self.out };
-        var hits: usize = 0;
-        files: while (try walk.next()) |e| {
-            if (pattern.len > 0 and !like(e.name, pattern)) continue;
-            if (!walk.counted()) break;
-            if (e.size > limits.file_bytes) {
-                walk.skipped += 1;
-                continue;
-            }
-            const h = paths.openBelow(walk.folder(), e.name, .file, .existing) catch {
-                walk.skipped += 1;
-                continue;
-            };
-            defer paths.close(h);
-            const body = textOf(load(h, self.a.get()) catch {
-                walk.skipped += 1;
-                continue;
-            }) catch continue;
-            var near: Near = .{ .out = &w, .name = walk.below(), .body = body, .around = around, .first = hits == 0 };
-            var budget: u64 = 400_000_000;
-            var at: usize = 0;
-            var line: usize = 1;
-            while (true) {
-                const found = (if (how.regex) |r| findLine(r, body, at, &budget) catch {
-                    walk.why = "the regular expression takes too long in a large file";
-                    break :files;
-                } else find(body, at, needle, how.match_case)) orelse break;
-                line += std.mem.count(u8, body[at..found], "\n");
-                const start = if (std.mem.findScalarLast(u8, body[0..found], '\n')) |p| p + 1 else 0;
-                const end = std.mem.findScalarPos(u8, body, found, '\n') orelse body.len;
-                if (hits == limits.hits or !w.fits(1600 * (2 * around + 1))) {
-                    walk.why = "the limit of results";
-                    break :files;
-                }
-                hits += 1;
-                near.before(line);
-                near.show(line, start, end, ':');
-                near.until = line + around;
-                if (end == body.len) break;
-                at = end + 1;
-                line += 1;
-            }
-            near.after();
-        }
-        if (hits == 0) w.put("[Nothing found]\n");
-        walk.report(&w);
-        return w.done();
+        return finder.run(self, chat, path, needle, pattern, how);
     }
 
     /// Files whose name or path fits a pattern, the newest first.
     pub fn findNames(self: *Files, chat: u64, path: []const u8, pattern: []const u8, all: bool, limits: SearchLimits) Error![]const u8 {
         self.glob.init(pattern) catch return error.BadPattern;
-        var walk: Walk = undefined;
-        try walk.start(self, chat, path, all, limits);
-        defer walk.end();
+        const walk = &self.work.get().walk;
         const most: usize = @min(limits.hits, self.newest.len);
         if (most == 0) return error.BadArguments;
+        try walk.start(self, chat, path, all, limits);
+        // (what the walk writes next goes over the name)
+        var last: [sys.path_max]u8 = undefined;
+        var last_len: usize = 0;
         var n: usize = 0;
         var total: usize = 0;
-        while (try walk.next()) |e| {
+        while (walk.next() catch |err| {
+            walk.end();
+            return err;
+        }) |e| {
             if (!walk.counted()) break;
             const rest = walk.below();
+            @memcpy(last[0..rest.len], rest);
+            last_len = rest.len;
             if (!self.glob.matches(rest)) continue;
             total += 1;
             // Sorted from the newest on, by what is where: the names stay.
@@ -248,18 +222,23 @@ pub const Files = struct {
             to.len = rest.len;
             @memcpy(to.name[0..rest.len], rest);
         }
+        const at = walk.point();
+        const cut_by = walk.why;
+        walk.end();
         var w: Out = .{ .buf = &self.out };
+        // First: the end of a long result may be cut off.
+        if (cut_by) |why| walk.unfinished(&w, chat, path, why, walk.seen, last[0..last_len], at);
         var shown: usize = 0;
         for (self.order[0..n]) |slot| {
             const one = &self.newest[slot];
-            if (!w.fits(one.len + 700)) break;
+            if (!w.fits(one.len + 700) or (shown > 0 and w.len + one.len > limits.bytes)) break;
             w.put(one.name[0..one.len]);
             w.put("\n");
             shown += 1;
         }
-        if (total == 0) w.put("[No file fits]\n");
+        if (total == 0) w.put(if (cut_by == null) "[No file fits]\n" else "[No file fits among those]\n");
         if (total > shown) w.print("[{d} files fit; these are the newest {d}]\n", .{ total, shown });
-        walk.report(&w);
+        walk.report(&w, at.counts);
         return w.done();
     }
 
@@ -714,257 +693,6 @@ fn deleteHandle(h: Handle) Error!void {
     try paths.check(NtSetInformationFile(h, &io, &yes, 1, 13));
 }
 
-/// Walks an open folder by its handle.
-const Folder = struct {
-    handle: Handle,
-    buf: [16 << 10]u8 align(8) = undefined,
-    at: ?usize = null,
-    started: bool = false,
-    name: [1024]u8 = undefined,
-
-    const Entry = struct { name: []const u8, folder: bool, link: bool, size: u64, written: i64 };
-
-    fn next(self: *Folder) Error!?Entry {
-        while (true) {
-            const at = self.at orelse {
-                if (GetFileInformationByHandleEx(self.handle, if (self.started) 10 else 11, &self.buf, self.buf.len) == 0)
-                    return if (GetLastError() == 18) null else error.IoFailed;
-                self.started = true;
-                self.at = 0;
-                continue;
-            };
-            // FILE_ID_BOTH_DIR_INFO
-            const step = std.mem.readInt(u32, self.buf[at..][0..4], .little);
-            const written = std.mem.readInt(i64, self.buf[at + 24 ..][0..8], .little);
-            const size = std.mem.readInt(u64, self.buf[at + 40 ..][0..8], .little);
-            const attr = std.mem.readInt(u32, self.buf[at + 56 ..][0..4], .little);
-            const len = std.mem.readInt(u32, self.buf[at + 60 ..][0..4], .little);
-            const wide: []align(1) const u16 = @ptrCast(self.buf[at + 104 ..][0..len]);
-            self.at = if (step == 0) null else at + step;
-            var copy: [256]u16 = undefined;
-            if (wide.len > copy.len) continue;
-            @memcpy(copy[0..wide.len], wide);
-            // A name that is not valid Unicode cannot be asked for either.
-            const n = std.unicode.utf16LeToUtf8(&self.name, copy[0..wide.len]) catch continue;
-            const name = self.name[0..n];
-            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-            return .{ .name = name, .folder = attr & 0x10 != 0, .link = attr & 0x400 != 0 and isLink(std.mem.readInt(u32, self.buf[at + 64 ..][0..4], .little)), .size = size, .written = written };
-        }
-    }
-    /// The tag is in the EaSize field. Name surrogates point elsewhere;
-    /// others (cloud files, compression) are the file itself.
-    fn isLink(tag: u32) bool {
-        return tag & 0x2000_0000 != 0 or tag == 0;
-    }
-};
-
-/// All files below a folder, one after the other. Links, .git and places for
-/// keys are left out and counted, ignored and built folders too unless they
-/// are asked for; a folder that is named itself is always looked into.
-const Walk = struct {
-    files: *Files,
-    stack: [24]struct { dir: Folder, len: usize },
-    depth: usize,
-    /// Lengths of the shared folder's path and of the start's.
-    share: usize,
-    base: usize,
-    len: usize,
-    until: u64,
-    limits: SearchLimits,
-    all: bool,
-    seen: usize,
-    skipped: usize,
-    ignored: usize,
-    why: ?[]const u8,
-
-    fn start(self: *Walk, f: *Files, chat: u64, path: []const u8, all: bool, limits: SearchLimits) Error!void {
-        const place = try f.shares.locate(chat, path, .read, &f.full);
-        const base = try f.shares.real(place, &f.real);
-        self.files = f;
-        self.depth = 0;
-        self.share = place.share.len;
-        self.base = base.len;
-        self.len = base.len;
-        self.until = sys.monotonicMs() + limits.ms;
-        self.limits = limits;
-        self.all = all;
-        self.seen = 0;
-        self.skipped = 0;
-        self.ignored = 0;
-        self.why = null;
-        f.rules.reset();
-        if (!all) {
-            // The rules of the folders above, from the shared one down.
-            const root = try paths.Shares.openShare(place);
-            defer paths.close(root);
-            const rest = base[@min(self.share + 1, base.len)..];
-            var at: usize = 0;
-            while (at < rest.len) {
-                self.readRules(root, rest[0..at], if (at == 0) 0 else at + 1);
-                at = std.mem.findScalarPos(u8, rest, at + 1, '\\') orelse rest.len;
-            }
-        }
-        self.stack[0] = .{ .dir = .{ .handle = try f.shares.open(place, .folder) }, .len = base.len };
-        self.depth = 1;
-        if (!all) self.readRules(self.stack[0].dir.handle, "", self.base - self.share);
-    }
-    fn end(self: *Walk) void {
-        for (self.stack[0..self.depth]) |*s| paths.close(s.dir.handle);
-        self.depth = 0;
-    }
-    /// `at`: where paths in this folder begin, below the shared one.
-    fn readRules(self: *Walk, root: Handle, below_root: []const u8, at: usize) void {
-        const rules = &self.files.rules;
-        var name: [sys.path_max]u8 = undefined;
-        const p = std.fmt.bufPrint(&name, "{s}{s}.gitignore", .{ below_root, if (below_root.len == 0) "" else "\\" }) catch return rules.enter(at, 0);
-        const h = paths.openBelow(root, p, .file, .existing) catch return rules.enter(at, 0);
-        defer paths.close(h);
-        const body = loadInto(h, rules.room()) catch {
-            rules.missed = true;
-            return rules.enter(at, 0);
-        };
-        rules.enter(at, body.len);
-    }
-    /// The folder the last file is in.
-    fn folder(self: *const Walk) Handle {
-        return self.stack[self.depth - 1].dir.handle;
-    }
-    /// The last file's path below the start.
-    fn below(self: *const Walk) []const u8 {
-        return self.files.real[@min(self.base + 1, self.len)..self.len];
-    }
-    /// One more file is looked at; false at the limit.
-    fn counted(self: *Walk) bool {
-        self.seen += 1;
-        if (self.seen > self.limits.files) self.why = "the limit of files";
-        return self.why == null;
-    }
-
-    fn next(self: *Walk) Error!?Folder.Entry {
-        const f = self.files;
-        while (self.depth > 0) {
-            const top = &self.stack[self.depth - 1];
-            const e = (try top.dir.next()) orelse {
-                paths.close(top.dir.handle);
-                self.depth -= 1;
-                if (!self.all) f.rules.leave();
-                continue;
-            };
-            if (f.cancel) |c| if (c.requested()) {
-                self.why = "stopped";
-                return null;
-            };
-            if (sys.monotonicMs() > self.until) {
-                self.why = "the time limit";
-                return null;
-            }
-            const len = top.len + 1 + e.name.len;
-            if (len > f.real.len) {
-                self.skipped += 1;
-                continue;
-            }
-            f.real[top.len] = '\\';
-            @memcpy(f.real[top.len + 1 .. len], e.name);
-            const full = f.real[0..len];
-            if (e.link or text.eqlFold(e.name, ".git") or risk.ofPath(full) != .none or std.meta.isError(f.shares.notGuarded(full))) {
-                self.skipped += 1;
-                continue;
-            }
-            if (!self.all and ((e.folder and ignore.isBuilt(e.name)) or f.rules.ignored(full[self.share + 1 ..], e.folder))) {
-                self.ignored += 1;
-                continue;
-            }
-            if (!e.folder) {
-                self.len = len;
-                return e;
-            }
-            if (self.depth == self.stack.len) {
-                self.skipped += 1;
-                continue;
-            }
-            const h = paths.openBelow(top.dir.handle, e.name, .folder, .existing) catch {
-                self.skipped += 1;
-                continue;
-            };
-            self.stack[self.depth] = .{ .dir = .{ .handle = h }, .len = len };
-            self.depth += 1;
-            if (!self.all) self.readRules(h, "", len - self.share);
-        }
-        return null;
-    }
-
-    /// What was not looked at.
-    fn report(self: *const Walk, w: *Out) void {
-        if (self.why) |reason| w.print("[Not complete: {s}]\n", .{reason});
-        if (self.skipped > 0) w.print("[{d} files or folders left out: links, .git, places for keys, or not readable]\n", .{self.skipped});
-        if (self.ignored > 0) w.print("[{d} ignored or built files or folders left out; all looks into them too]\n", .{self.ignored});
-        if (self.files.rules.missed and !self.all) w.put("[A .gitignore has more rules than are followed here]\n");
-    }
-};
-
-/// The lines around the hits of one file. No line is shown twice, and `--`
-/// stands where some were passed over.
-const Near = struct {
-    out: *Out,
-    name: []const u8,
-    body: []const u8,
-    around: usize,
-    first: bool,
-    /// The next line that was not shown.
-    at: usize = 0,
-    line: usize = 1,
-    /// The last line to show after the hit before.
-    until: usize = 0,
-
-    fn show(self: *Near, line: usize, from: usize, to: usize, mark: u8) void {
-        self.out.print("{s}{c}{d}{c} ", .{ self.name, mark, line, mark });
-        const raw = std.mem.trimEnd(u8, self.body[from..to], " \t\r");
-        // With lines around it, how far in a line begins says something.
-        self.out.put(text.utf8Prefix(if (self.around > 0) raw else std.mem.trimStart(u8, raw, " \t"), 300));
-        self.out.put("\n");
-        self.at = @min(to + 1, self.body.len);
-        self.line = line + 1;
-    }
-    fn step(self: *Near, visible: bool) bool {
-        if (self.at >= self.body.len) return false;
-        const to = std.mem.findScalarPos(u8, self.body, self.at, '\n') orelse self.body.len;
-        if (visible) self.show(self.line, self.at, to, '-') else {
-            self.at = @min(to + 1, self.body.len);
-            self.line += 1;
-        }
-        return true;
-    }
-    fn after(self: *Near) void {
-        while (self.line <= self.until and self.step(true)) {}
-    }
-    /// Up to the hit in `line`.
-    fn before(self: *Near, line: usize) void {
-        if (self.around == 0) return;
-        while (self.line <= self.until and self.line < line and self.step(true)) {}
-        const from = line -| self.around;
-        const gap = self.line < from or self.until == 0;
-        while (self.line < from and self.step(false)) {}
-        if (gap and !self.first) self.out.put("--\n");
-        self.first = false;
-        while (self.line < line and self.step(true)) {}
-    }
-};
-
-/// The start of the next line that holds a match.
-fn findLine(r: *Regex, body: []const u8, from: usize, budget: *u64) error{TooMuch}!?usize {
-    var at = from;
-    while (at < body.len) {
-        const to = std.mem.findScalarPos(u8, body, at, '\n') orelse body.len;
-        if (try r.matches(std.mem.trimEnd(u8, body[at..to], "\r"), budget)) return at;
-        at = to + 1;
-    }
-    return null;
-}
-fn find(body: []const u8, from: usize, needle: []const u8, match_case: bool) ?usize {
-    if (match_case) return std.mem.findPos(u8, body, from, needle);
-    return if (text.findFold(body[from..], needle)) |at| from + at else null;
-}
-
 /// * and ?, any case.
 pub fn like(name: []const u8, pattern: []const u8) bool {
     var n: usize = 0;
@@ -989,15 +717,17 @@ pub fn like(name: []const u8, pattern: []const u8) bool {
     return p == pattern.len;
 }
 
-const Out = struct {
+/// Text put together in a buffer. `over`: something did not fit and is not
+/// there.
+pub const Out = struct {
     buf: []u8,
     len: usize = 0,
     over: bool = false,
 
-    fn fits(self: *const Out, n: usize) bool {
+    pub fn fits(self: *const Out, n: usize) bool {
         return n + 400 <= self.buf.len - self.len;
     }
-    fn put(self: *Out, data: []const u8) void {
+    pub fn put(self: *Out, data: []const u8) void {
         if (data.len > self.buf.len - self.len) {
             self.over = true;
             return;
@@ -1005,14 +735,14 @@ const Out = struct {
         @memcpy(self.buf[self.len..][0..data.len], data);
         self.len += data.len;
     }
-    fn print(self: *Out, comptime fmt: []const u8, args: anytype) void {
+    pub fn print(self: *Out, comptime fmt: []const u8, args: anytype) void {
         const t = std.fmt.bufPrint(self.buf[self.len..], fmt, args) catch {
             self.over = true;
             return;
         };
         self.len += t.len;
     }
-    fn done(self: *const Out) Error![]const u8 {
+    pub fn done(self: *const Out) Error![]const u8 {
         return if (self.over) error.Full else self.buf[0..self.len];
     }
 };

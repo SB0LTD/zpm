@@ -411,12 +411,21 @@ pub const Rules = struct {
                 const hit = switch (r.kind) {
                     .same => same(subject, pattern),
                     .ends => std.ascii.endsWithIgnoreCase(subject, pattern),
-                    .glob => if (self.glob.line(pattern)) |_| self.glob.run(subject) else |_| false,
+                    .glob => if (cannot(pattern, subject)) false else if (self.glob.line(pattern)) |_| self.glob.run(subject) else |_| false,
                 };
                 if (hit) return !r.keep;
             }
         }
         return false;
+    }
+    /// Told by the first or the last letter alone, for most names: making
+    /// the steps of every pattern for every file took longer than the rest.
+    fn cannot(pattern: []const u8, subject: []const u8) bool {
+        if (subject.len == 0) return false;
+        const first = pattern[0];
+        if (std.mem.findScalar(u8, "*?[\\/", first) == null and !same(subject[0..1], pattern[0..1])) return true;
+        const last = pattern[pattern.len - 1];
+        return std.mem.findScalar(u8, "*?]\\/", last) == null and !same(subject[subject.len - 1 ..], pattern[pattern.len - 1 ..]);
     }
     fn same(path: []const u8, pattern: []const u8) bool {
         if (path.len != pattern.len) return false;
