@@ -7,7 +7,7 @@
 const std = @import("std");
 const types = @import("types.sig");
 const core = @import("core.sig");
-const words = @import("../opt/avr_asm.sig");
+const words = @import("opt").avr_asm;
 
 const Asm = core.Asm;
 const Lex = core.Lex;
@@ -140,7 +140,7 @@ pub fn pointer(w: []const u8) ?u8 {
 pub fn dwarf(w: []const u8) ?u32 {
     if (std.ascii.eqlIgnoreCase(w, "sp")) return 32;
     if (std.ascii.eqlIgnoreCase(w, "pc")) return 36;
-    return register(w) orelse pointer(w);
+    return if (register(w) orelse pointer(w)) |n| n else null;
 }
 const places = [_]struct { []const u8, u8 }{
     .{ "__SREG__", words.io.sreg },   .{ "__SP_H__", words.io.sph },   .{ "__SP_L__", words.io.spl },
@@ -305,7 +305,8 @@ const Inst = struct {
 pub fn instruction(a: *Asm, name: []const u8, l: *Lex) Error!void {
     var buf: [8]u8 = undefined;
     if (name.len > buf.len) return a.unsupported("unknown instruction '{s}'", .{name});
-    const w = std.ascii.lowerString(&buf, name);
+    std.ascii.lowerString(buf[0..name.len], name);
+    const w = buf[0..name.len];
     var i: Inst = .{ .a = a, .l = l };
     for (&table) |*t| if (eql(u8, t[0], w)) return one(&i, t[1], t[2]);
     for (&jumps) |*j| if (eql(u8, j[0], w)) return i.target(.{ .op = if (j[2]) .brbs else .brbc, .r = j[1] }, .b_7);

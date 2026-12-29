@@ -8,7 +8,7 @@
 const std = @import("std");
 const types = @import("types.sig");
 const core = @import("core.sig");
-const words = @import("../opt/m68k_asm.sig");
+const words = @import("opt").m68k_asm;
 
 const Asm = core.Asm;
 const Lex = core.Lex;
@@ -37,7 +37,8 @@ const Reg = union(enum) {
 pub fn register(w: []const u8) ?u8 {
     var buf: [4]u8 = undefined;
     if (w.len < 2 or w.len > 3) return null;
-    const s = std.ascii.lowerString(&buf, w);
+    std.ascii.lowerString(buf[0..w.len], w);
+    const s = buf[0..w.len];
     if (eql(u8, s, "sp")) return words.sp;
     if (eql(u8, s, "fp")) return words.fp;
     const n = s[s.len - 1] -% '0';
@@ -62,7 +63,7 @@ fn special(w: []const u8) ?Reg {
 /// The number DWARF has for it.
 pub fn dwarf(w: []const u8) ?u32 {
     if (std.ascii.eqlIgnoreCase(w, "pc")) return return_column;
-    return register(w);
+    return if (register(w)) |n| n else null;
 }
 pub const return_column = 24;
 
@@ -583,7 +584,8 @@ fn find(w: []const u8) ?*const Entry {
 pub fn instruction(a: *Asm, name: []const u8, l: *Lex) Error!void {
     var buf: [12]u8 = undefined;
     if (name.len > buf.len) return a.unsupported("unknown instruction '{s}'", .{name});
-    const all = std.ascii.lowerString(&buf, name);
+    std.ascii.lowerString(buf[0..name.len], name);
+    const all = buf[0..name.len];
     var i: Inst = .{ .a = a, .l = l };
     // `move.l` or `movel`
     if (std.mem.indexOfScalar(u8, all, '.')) |dot| {

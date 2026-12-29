@@ -241,16 +241,31 @@ const Cpu = struct {
     }
 
     // Floats.
+    /// What a NaN carries stays in it. The 68881 also makes a signalling one quiet, which code that
+    /// moves such a value through its registers cannot help; not here, where it would be a difference.
     fn wide(ty: Ty, x: u64) f80 {
-        return t.toF(ty, x);
+        if (ty == .f32) {
+            const y: f32 = @bitCast(@as(u32, @truncate(x)));
+            if (y != y) return nanOf((x >> 31) & 1 != 0, @as(u63, @truncate(x & 0x7f_ffff)) << 40);
+            return y;
+        }
+        const y: f64 = @bitCast(x);
+        if (y != y) return nanOf(x >> 63 != 0, @as(u63, @truncate(x & 0xf_ffff_ffff_ffff)) << 11);
+        return y;
+    }
+    fn nanOf(minus: bool, fraction: u63) f80 {
+        return @bitCast((@as(u80, @intFromBool(minus)) << 79) | (@as(u80, 0xffff) << 63) | fraction);
     }
     fn slim(ty: Ty, x: f80) u64 {
+        const bits: u80 = @bitCast(x);
+        const minus: u64 = @intCast(bits >> 79);
+        const fraction: u63 = @truncate(bits);
         if (ty == .f32) {
-            const y: f32 = @floatCast(x);
-            return @as(u32, @bitCast(if (y != y) std.math.nan(f32) else y));
+            if (x != x) return (minus << 31) | 0x7f80_0000 | @max(1, fraction >> 40);
+            return @as(u32, @bitCast(@as(f32, @floatCast(x))));
         }
-        const y: f64 = @floatCast(x);
-        return @bitCast(if (y != y) std.math.nan(f64) else y);
+        if (x != x) return (minus << 63) | (0x7ff << 52) | @max(1, fraction >> 11);
+        return @bitCast(@as(f64, @floatCast(x)));
     }
     fn float(c: *Cpu, e: as.Ea, z: as.Size) Failure!f80 {
         if (e == .reg and e.reg >= as.vec) return if (z == .x) c.f[e.reg - as.vec] else error.BadRegister;

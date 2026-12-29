@@ -1170,7 +1170,8 @@ fn E(comptime Sink: type) type {
                 try e.op2(.@"and", .l, .{ .imm = i.imm }, reg_(d1));
                 return as.cond(i.cc);
             }
-            if (i.b != none) {
+            // `b` of a choice is a value to choose, not one to compare with.
+            if (i.b != none and i.op != .selcc) {
                 const b = try e.reg(i.b);
                 if (size == .b and !isData(b)) return error.Unsupported;
                 try e.op2(.cmp, size, reg_(b), reg_(a));

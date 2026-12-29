@@ -763,8 +763,9 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try ctx.addModule("pdb", "src/pdb/pdb.sig");
     _ = try addTest(ctx, test_all, "test-pdb", "src/pdb/pdb.sig", &.{});
     // The assembler of the Sig compiler: x86, ARM64 and RISC-V to ELF, COFF and Mach-O.
-    _ = try ctx.addModule("assembler", "src/assembler/assembler.sig");
-    _ = try addTest(ctx, test_all, "test-assembler", "src/assembler/assembler.sig", &.{});
+    const assembler_module = try ctx.addModule("assembler", "src/assembler/assembler.sig");
+    try wire(ctx, assembler_module, "opt", "src/opt/opt.sig");
+    _ = try addTest(ctx, test_all, "test-assembler", "src/assembler/assembler.sig", &.{importEntry("opt", "src/opt/opt.sig")});
     // The C++ front end (docs/CXX.md).
     const cxx_module = try ctx.addModule("cxx", "src/cxx/cxx.sig");
     try wire(ctx, cxx_module, "opt", "src/opt/opt.sig");
