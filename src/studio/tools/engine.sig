@@ -295,9 +295,9 @@ pub const Engine = struct {
             var name: [1300]u8 = undefined;
             var from: [1300]u8 = undefined;
             const n = json.getString(a, "name", &name) orelse return error.BadArguments;
-            const start = json.getString(a, "from", &from) orelse "";
-            const went = g.branchTo(n, start, json.getBool(a, "switch") orelse true, o) catch |err| return if (err == error.Exists)
-                .{ .ok = false, .text = if (start.len != 0) "There is a branch with this name already. Call it without \"from\" to go there, or choose another name." else "There is a branch with this name already." }
+            const base = json.getString(a, "from", &from) orelse "";
+            const went = g.branchTo(n, base, json.getBool(a, "switch") orelse true, o) catch |err| return if (err == error.Exists)
+                .{ .ok = false, .text = if (base.len != 0) "There is a branch with this name already. Call it without \"from\" to go there, or choose another name." else "There is a branch with this name already." }
             else
                 commitError(err);
             switch (went) {

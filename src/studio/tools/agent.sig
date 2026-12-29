@@ -1256,6 +1256,7 @@ test "agent: asked once more after an answer that is not enough" {
     try testing.expectEqualStrings("Then look.", m[1].content);
     // It counts as a turn like any other.
     try testing.expect(!T.loop.again(.{ .text = "Hm." }, "Look!", 2).ask_model.tools);
-    try testing.expectEqual(Reason.answered, T.say("Done.").finished);
+    // (it says that a limit made it the last)
+    try testing.expectEqual(Reason.turn_limit, T.say("Done.").finished);
     try testing.expect(T.loop.again(.{ .text = "x" }, "y", 3) == .finished);
 }
