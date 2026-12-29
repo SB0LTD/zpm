@@ -257,6 +257,8 @@ pub const Proc = struct {
     /// Where `offset` and `segment` are in the record, for relocations.
     pub const offset_at = 32;
     pub const segment_at = 36;
+    /// Where `type` is.
+    pub const type_at = 28;
 
     pub const has_frame_pointer = 0x01;
     pub const no_return = 0x08;
@@ -452,6 +454,8 @@ pub fn defrangeFramePointerRelFullScope(o: *Out, offset: i32) Error!void {
     try endSymbol(o, r);
 }
 
+/// Where the inlinee's id is in the record.
+pub const inlinee_at = 12;
 pub fn inlinesite(o: *Out, inlinee: u32, annotations: []const u8) Error!void {
     const r = try begin(o, S.inlinesite);
     try o.zeros(8);
