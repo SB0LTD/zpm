@@ -28,6 +28,9 @@
 //!   cas              address   new      expected writes `new` if `expected` is there; what was there
 //!   fence            -         -        -        no memory access moves across; imm != 0: in the processor too
 //!   frame            -         -        -        imm 0: the return address, 1: the frame's own
+//!                                                2: the array of argument registers that a function with
+//!                                                variable arguments has stored right below those on the
+//!                                                stack (where the processor's `Config.varargs` asks for it)
 //!   call             target    -        -        extra (see Call); aux: symbol when target is none
 //!   callres          call      -        -        the call's second result
 //!   phi              -         -        -        aux: extra index of the inputs, one per predecessor

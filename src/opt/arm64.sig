@@ -41,6 +41,9 @@ pub const Config = struct {
     frame: bool = false,
     /// Touch every page of a large frame, in order: Windows grows the stack only that way.
     probe: bool = false,
+    /// The function takes a variable number of arguments: it stores x0-x7 right below the
+    /// arguments on the stack, and `frame` with imm 2 is where that array begins.
+    varargs: bool = false,
 };
 
 /// Everything after the machine-independent passes. `sink` has label(block) and inst(M).
@@ -771,7 +774,12 @@ fn E(comptime Sink: type) type {
             }
         }
 
+        const args_size = 64;
         fn enter(e: *Self) !void {
+            if (e.conf.varargs) {
+                try e.put(.{ .op = .sub_imm, .d = sp, .a = sp, .imm = args_size });
+                for (0..4) |k| try e.put(.{ .op = .stp, .ty = .i64, .d = @intCast(2 * k), .c = @intCast(2 * k + 1), .a = sp, .imm = @intCast(16 * k) });
+            }
             if (e.record) {
                 try e.put(.{ .op = .stp_pre, .d = fp, .c = lr, .a = sp, .imm = -16 });
                 try e.put(.{ .op = .add_imm, .d = fp, .a = sp });
@@ -793,6 +801,7 @@ fn E(comptime Sink: type) type {
             } else if (e.size != 0) try e.addImm(.i64, sp, sp, e.size);
             try e.saves(false);
             if (e.record) try e.put(.{ .op = .ldp_post, .d = fp, .c = lr, .a = sp, .imm = 16 });
+            if (e.conf.varargs) try e.put(.{ .op = .add_imm, .d = sp, .a = sp, .imm = args_size });
             try e.put(.{ .op = .ret });
         }
         /// Saves or restores in pairs of one kind.
@@ -1148,10 +1157,12 @@ fn E(comptime Sink: type) type {
                 },
                 .swap, .fetchadd, .cas => try e.exclusive(i, d),
                 .fence => if (i.imm != 0) try e.out(.{ .op = .dmb, .imm = i.imm }),
-                .frame => if (i.imm == 0)
-                    try e.out(.{ .op = .ldr, .d = d, .a = fp, .imm = 8 })
-                else
-                    try e.copy(.i64, d, fp),
+                .frame => switch (i.imm) {
+                    0 => try e.out(.{ .op = .ldr, .d = d, .a = fp, .imm = 8 }),
+                    1 => try e.copy(.i64, d, fp),
+                    2 => try e.out(.{ .op = .add_imm, .d = d, .a = fp, .imm = 16 }),
+                    else => return error.Unsupported,
+                },
                 .ret => {
                     const ar = f.rets(v);
                     var k: usize = 0;
@@ -1182,7 +1193,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         buf[n] = @intCast(vec + g);
         n += 1;
     };
-    var record = conf.frame or lay.has_call or lay.need > 16;
+    var record = conf.frame or conf.varargs or lay.has_call or lay.need > 16;
     var count: usize = 0;
     for (f.rpo[0..f.nr]) |b| {
         var v = f.blocks[b].first;
@@ -1190,6 +1201,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             const i = &f.insts[v];
             count += if (i.op == .call or i.op == .ret) 24 else 1;
             if (i.op == .frame or (i.op == .param and @as(ir.Loc, @bitCast(i.aux)).kind == .stack)) record = true;
+            if (i.op == .frame and i.imm == 2 and !conf.varargs) return error.Unsupported;
         }
     }
     var e: E(@TypeOf(sink)) = .{
@@ -1219,7 +1231,8 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
                 const ty = f.insts[v].ty;
                 const loc: ir.Loc = @bitCast(f.insts[v].aux);
                 if (loc.kind == .stack) {
-                    try e.push(p, .{ .mem = .{ .base = fp, .disp = 16 + @as(i32, @intCast(loc.n)) } }, ty);
+                    const args: i32 = if (conf.varargs) 64 else 0;
+                    try e.push(p, .{ .mem = .{ .base = fp, .disp = 16 + args + @as(i32, @intCast(loc.n)) } }, ty);
                 } else try e.push(p, .{ .reg = ra.regOf(Target, f.insts[v].aux) }, emit.spillTy(ty));
             }
             try e.flush();

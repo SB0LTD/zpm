@@ -189,8 +189,14 @@ fn understand(l: *Loop, o: Options) bool {
                 if (!l.sized(i.ty) or !(i.ty == .i16 or (i.ty == .i32 and o.mul32))) return false;
                 k.* = .op;
             },
-            .fadd, .fsub, .fmul, .fdiv, .fma => {
+            .fadd, .fsub, .fmul, .fdiv, .fma, .fmin, .fmax => {
                 if (!l.sized(i.ty)) return false;
+                k.* = .op;
+            },
+            .shl, .shr, .sar => {
+                // By the same constant everywhere. x86-64 has none for bytes, nor sar for 64 bits.
+                if (!l.sized(i.ty) or i.b != none or i.imm < 0 or i.imm >= i.ty.bits()) return false;
+                if (i.ty == .i8 or (i.op == .sar and i.ty == .i64)) return false;
                 k.* = .op;
             },
             else => return false,
@@ -418,7 +424,10 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
                             continue;
                         }
                     }
-                    const y = if (i.b == none)
+                    const shift = i.op == .shl or i.op == .shr or i.op == .sar;
+                    const y = if (shift)
+                        none
+                    else if (i.b == none)
                         try e.add(.{ .op = .splat, .ty = ty, .from = i.ty, .a = try e.con(i.ty, i.imm) })
                     else
                         try operand(l, &e, map, i.b, u, i.ty, o);
@@ -428,6 +437,7 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
                         .flags = i.flags,
                         .a = try operand(l, &e, map, i.a, u, i.ty, o),
                         .b = y,
+                        .imm = if (shift) i.imm else 0,
                         .c = if (i.op == .fma) try operand(l, &e, map, i.c, u, i.ty, o) else none,
                     });
                 }
