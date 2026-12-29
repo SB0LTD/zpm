@@ -539,7 +539,7 @@ pub fn For(comptime T: type) type {
                     }
                     // Read only as a constant, or not at all: no register.
                     if (nt == 1 and last[b] == p0) switch (f.insts[v].op) {
-                        .iconst, .call, .callres, .param, .phi => continue,
+                        .iconst, .sym, .call, .callres, .param, .phi => continue,
                         else => {},
                     };
                     for (touched[0..nt]) |t| try r.addSeg(v, if (t == b) p0 else start[t], last[t]);

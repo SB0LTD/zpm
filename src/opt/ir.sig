@@ -432,9 +432,11 @@ pub const Call = struct {
     ret: [2]u32, // locations; none
     stack_size: u32, // bytes of stack arguments
     noreturn_: u32,
+    /// Bytes of stack arguments that the callee takes off (32-bit x86).
+    pop: u32 = 0,
     nargs: u32,
 
-    pub const words = 7;
+    pub const words = 8;
 };
 
 /// Memory carved front to back; `mark` and `reset` give it back.
