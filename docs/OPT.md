@@ -73,6 +73,14 @@ A processor describes them in two places of the front end:
 `@cVaArg` asks the same `convention` where a lone variable argument of the type would be, so
 arguments passed by address and structures in several registers need nothing more.
 
+### Error return traces
+
+`Ctx.trace` names the register that the address of the trace travels in, between functions with the
+compiler's own convention: one that no argument of theirs uses. A register that calls keep needs
+nothing else (x28 on ARM64). One that they do not keep is given back on every return, with
+`back = true` (r9 on x86-64, as the older backend does). `src/target.sig` lists the backends that
+support traces.
+
 ## Tests
 
 `testing.sig` writes random programs, runs them in an interpreter as written, again after every
