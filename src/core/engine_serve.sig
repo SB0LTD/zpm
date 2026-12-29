@@ -194,7 +194,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
                 .load_ms = self.info.load_ms,
                 .checkpoints = @intCast(self.mark_room),
                 .checkpoint_mb = if (@hasDecl(Backend, "markBytes")) @intCast(self.backend.markBytes() >> 20) else 0,
-                .features = .{ .cancel = true, .sampling = true, .thinking = self.info.thinking, .tools = self.info.tools, .vision = self.sees(), .hearing = self.hears(), .thinking_budget = ends_thinking and self.info.thinking, .presence_penalty = true, .forms = @hasDecl(Backend, "holdsForms") and self.backend.holdsForms() },
+                .features = .{ .cancel = true, .sampling = true, .thinking = self.info.thinking, .tools = self.info.tools, .vision = self.sees(), .hearing = self.hears(), .thinking_budget = ends_thinking and self.info.thinking, .presence_penalty = true, .forms = @hasDecl(Backend, "holdsForms") and self.backend.holdsForms(), .direct = self.info.thinking },
             };
             if (@hasDecl(Backend, "describe")) self.backend.describe(&ready);
             try self.emit(.{ .ready = ready });
@@ -397,7 +397,8 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
             try finder.init(request.stop);
             const room = self.info.context - count;
             const limit = if (request.max_tokens == 0) room else @min(request.max_tokens, room);
-            const budget = if (request.thinking) thinkingBudget(request.thinking_budget, limit, self.closing_len) else null;
+            const thinks = request.thinking and !request.direct;
+            const budget = if (thinks) thinkingBudget(request.thinking_budget, limit, self.closing_len) else null;
 
             const next = self.next_tokens[0..count];
             self.reused = 0;
@@ -448,7 +449,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
             self.reasoning_len = 0;
             self.answer_len = 0;
             self.answer_whole = true;
-            var writer: Writer = .{ .splitter = .init(request.thinking), .finder = &finder };
+            var writer: Writer = .{ .splitter = .init(thinks), .finder = &finder };
             var emitted: usize = 0;
             var cut = false;
             const reason: protocol.Reason = writing: while (true) {
@@ -511,7 +512,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
             // After a stop string the model has read text the app never saw:
             // then this answer is not one to continue from.
             if (!cut) try self.flush(&writer);
-            if (!cut) self.remember(count, emitted, request.thinking);
+            if (!cut) self.remember(count, emitted, thinks);
             return self.done(reason, start, decode_start, emitted);
         }
 
@@ -591,7 +592,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
             self.next_span_count = 0;
             const Sink = chat.TokenSink(Codec, Own);
             var sink: Sink = .{ .codec = self.codec, .own = .{ .server = self, .messages = request.messages }, .out = &self.next_tokens, .text = &self.text };
-            try chat.render(.{ .dialect = self.info.dialect, .messages = request.messages, .tools = request.tools, .thinking = request.thinking, .scratch = &self.scratch }, &sink);
+            try chat.render(.{ .dialect = self.info.dialect, .messages = request.messages, .tools = request.tools, .thinking = request.thinking, .direct = request.direct, .scratch = &self.scratch }, &sink);
             try sink.flush();
             return sink.count;
         }

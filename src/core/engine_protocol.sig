@@ -107,6 +107,12 @@ pub const Generate = struct {
     /// and goes on with the answer. Null: the engine chooses. Either way an
     /// engine whose features name "thinking_budget" keeps room for an answer.
     thinking_budget: ?u32 = null,
+    /// With `thinking`: the prompt is that of a model that thinks, but this
+    /// one answer begins at once. For a request in the middle of a chat: some
+    /// templates say at their very beginning whether the model thinks, and
+    /// without it an engine would have to read everything anew. Only for
+    /// engines whose features name "direct".
+    direct: bool = false,
     stop: []const []const u8 = &.{},
     /// Raw JSON array of tool definitions, or empty.
     tools: []const u8 = "",
@@ -215,7 +221,7 @@ pub fn decodeRequest(line: []const u8, store: *RequestStore) RequestError!Reques
 }
 
 fn readField(store: *RequestStore, reader: *json.Reader, name: []const u8, value: json.Token, out: *Generate, has_messages: *bool) RequestError!void {
-    const Field = enum { messages, max_tokens, temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, seed, thinking, thinking_budget, stop, tools, adapters, shorten, guess, form, tool_forms };
+    const Field = enum { messages, max_tokens, temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, seed, thinking, thinking_budget, direct, stop, tools, adapters, shorten, guess, form, tool_forms };
     switch (std.meta.stringToEnum(Field, name) orelse return) {
         .messages => {
             out.messages = try readMessages(store, reader, value);
@@ -231,6 +237,7 @@ fn readField(store: *RequestStore, reader: *json.Reader, name: []const u8, value
         .seed => out.sampling.seed = try integer(u64, reader, value),
         .thinking => out.thinking = try yes(value),
         .shorten => out.shorten = try yes(value),
+        .direct => out.direct = try yes(value),
         .guess => out.guess = try yes(value),
         .tool_forms => out.tool_forms = try yes(value),
         .form => {
@@ -487,6 +494,10 @@ pub fn writeRequest(out: []u8, request: Request) WriteError![]const u8 {
                 if (!validObject(g.form)) return error.BadJson;
                 try rawValue(&w, "form", g.form);
             }
+            if (g.direct) {
+                w.key("direct");
+                w.boolean(true);
+            }
             if (g.tool_forms) {
                 w.key("tool_forms");
                 w.boolean(true);
@@ -572,7 +583,7 @@ fn float(w: *json.Writer, name: []const u8, value: f32) void {
 
 pub const Channel = enum { text, reasoning };
 pub const Reason = enum { stop, length, cancelled };
-pub const Features = struct { cancel: bool = false, sampling: bool = false, thinking: bool = false, tools: bool = false, vision: bool = false, thinking_budget: bool = false, presence_penalty: bool = false, forms: bool = false, hearing: bool = false };
+pub const Features = struct { cancel: bool = false, sampling: bool = false, thinking: bool = false, tools: bool = false, vision: bool = false, thinking_budget: bool = false, presence_penalty: bool = false, forms: bool = false, hearing: bool = false, direct: bool = false };
 /// How a load went, beside the first four fields. 0, "" and null: the engine
 /// does not say.
 pub const Ready = struct {
@@ -734,6 +745,7 @@ pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
             if (ready.features.presence_penalty) w.string("presence_penalty");
             if (ready.features.forms) w.string("forms");
             if (ready.features.hearing) w.string("hearing");
+            if (ready.features.direct) w.string("direct");
             w.endArray();
             try writeLoad(&w, &ready);
         },
@@ -989,7 +1001,7 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
                     const item = reader.next();
                     if (item.kind == .end_array) break;
                     if (item.kind != .string) return error.BadField;
-                    switch (std.meta.stringToEnum(enum { cancel, sampling, thinking, tools, vision, thinking_budget, presence_penalty, forms, hearing }, reader.str(item)) orelse continue) {
+                    switch (std.meta.stringToEnum(enum { cancel, sampling, thinking, tools, vision, thinking_budget, presence_penalty, forms, hearing, direct }, reader.str(item)) orelse continue) {
                         .cancel => out.cancel = true,
                         .sampling => out.sampling = true,
                         .thinking => out.thinking = true,
@@ -999,6 +1011,7 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
                         .presence_penalty => out.presence_penalty = true,
                         .forms => out.forms = true,
                         .hearing => out.hearing = true,
+                        .direct => out.direct = true,
                     }
                 }
                 break :features out;

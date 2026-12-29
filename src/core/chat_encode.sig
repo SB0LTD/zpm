@@ -120,6 +120,8 @@ pub const Chat = struct {
     /// Raw JSON array of tool definitions, or empty.
     tools: []const u8 = "",
     thinking: bool = false,
+    /// This one answer begins without thinking; the rest is as `thinking` says.
+    direct: bool = false,
     /// Room for one tool call's arguments when they came as a JSON string.
     scratch: []u8 = &.{},
 };
@@ -173,7 +175,7 @@ pub fn render(chat: Chat, sink: anytype) !void {
         .qwen4 => try renderQwen4(chat, sink),
     }
     try sink.literal("<|im_start|>assistant\n");
-    try sink.literal(answerStart(chat.dialect, chat.thinking));
+    try sink.literal(answerStart(chat.dialect, chat.thinking and !chat.direct));
 }
 
 /// A message's text with its pictures in their places. The templates join

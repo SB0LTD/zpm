@@ -248,3 +248,17 @@ test "pictures stand in the text as the model's template puts them" {
     var room: [256]u8 = undefined;
     try t.expectError(error.NoVision, chat.encode(.{ .dialect = .qwen35, .messages = &two }, &codec, &room, &tokens));
 }
+
+test "one answer at once: the prompt of a chat that thinks stays the same up to its end" {
+    const said = [_]chat.Message{.{ .role = .user, .content = "hi" }};
+    for ([_]chat.Dialect{ .qwen35, .qwen4 }) |dialect| {
+        var thinks: chat.TextSink = .{ .out = &text };
+        try chat.render(.{ .dialect = dialect, .messages = &said, .thinking = true }, &thinks);
+        var other: [4096]u8 = undefined;
+        var direct: chat.TextSink = .{ .out = &other };
+        try chat.render(.{ .dialect = dialect, .messages = &said, .thinking = true, .direct = true }, &direct);
+        const same = thinks.len - chat.answerStart(dialect, true).len;
+        try t.expectEqualStrings(text[0..same], other[0..same]);
+        try t.expectEqualStrings(chat.answerStart(dialect, false), other[same..direct.len]);
+    }
+}
