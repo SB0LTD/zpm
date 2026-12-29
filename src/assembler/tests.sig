@@ -112,6 +112,14 @@ test "x86-64 encodings" {
     try expectBytes("\x55\x89\xe5\x8b\x45\x08\xcd\x80\x40", "pushl %ebp; movl %esp, %ebp; movl 8(%ebp), %eax; int $0x80; incl %eax", elf32);
 }
 
+test "differences" {
+    // Known at once, over a jump whose length comes later, backwards, negated, through a name.
+    const out = try run("a: jmp c; .zero 128; b: nop; c: .byte b-a, a-b+134, -(a-b)-1, c-b; .set d, c-a; .long d; .if .-c == 8; .byte 7; .endif", elf64);
+    const b = out.sections[0].bytes;
+    try testing.expectEqualSlices(u8, "\x85\x01\x84\x01\x86\x00\x00\x00\x07", b[b.len - 9 ..]);
+    try testing.expectEqual(@as(usize, 0), out.relocs.len);
+}
+
 test "long and short jumps" {
     // 127 bytes away and one more.
     const near = try run("jmp 1f; .zero 127; 1:", elf64);
@@ -243,6 +251,8 @@ test "relocations" {
         .{ ".quad x+3", 1, 3 },
         .{ ".long x", 10, 0 },
         .{ ".long x-.", 2, 0 },
+        .{ ".quad x-.", 24, 0 },
+        .{ "nop; 1: nop; .long x+2-1b", 2, 3 },
         .{ "movabsq $x, %rax", 1, 0 },
     }, elf64);
     try expectKinds(&.{
@@ -655,6 +665,12 @@ test "C for the Mac" {
         try testing.expectEqual(@as(u32, 1), out.flags & 1);
         try testing.expectEqual(@as(u32, 1), out.platform);
     }
+    // The linker may move _b away from _a, but not the end of _a.
+    const atoms = try whole("_a: .long 0\nLend:\n_b: .long Lend-_a\n.long _b-_a\n.subsections_via_symbols\n", macho64);
+    try testing.expectEqualSlices(u8, "\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00", atoms.sections[0].bytes);
+    try testing.expectEqual(@as(usize, 1), atoms.relocs.len);
+    try testing.expectEqual(@as(u64, 8), atoms.relocs[0].offset);
+    try testing.expectEqualStrings("_a", atoms.symbols[atoms.relocs[0].minus.?].name);
     _ = try whole("_f: bl _g\nadrp x0, _x@PAGE+8\nadd x0, x0, _x@PAGEOFF+8\nldr x0, [x0, _y@GOTPAGEOFF]\n", arm_macho);
     _ = try whole("_f: call _g\nmovq _y@GOTPCREL(%rip), %rax\nleaq _x+8(%rip), %rax\nmovl $1, _x(%rip)\n", macho64);
 }

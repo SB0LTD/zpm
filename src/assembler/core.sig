@@ -326,6 +326,9 @@ pub const Sym = struct {
     kind: types.Kind = .none,
     frag: u32 = none,
     off: u32 = 0,
+    /// Labels are numbered as they are defined: of two at one address the first can be the end of
+    /// what is before it, the second the start of what follows.
+    seq: u32 = 0,
     expr: u32 = none,
     size: u64 = 0,
     size_expr: u32 = none,
@@ -355,7 +358,12 @@ pub const Sym = struct {
     out: u32 = none,
     next: u32 = none,
 };
-pub const Loc = struct { frag: u32, off: i64 };
+pub const Loc = struct {
+    frag: u32,
+    off: i64,
+    /// `Sym.seq` of the label it comes from; a place in the bytes is after all labels there.
+    seq: u32 = none,
+};
 
 const Local = struct { number: u32, last: u32 = none, next: u32 = none };
 pub const Param = struct { name: []const u8, default: []const u8 = "", required: bool = false, rest: bool = false };
@@ -506,6 +514,8 @@ pub const Asm = struct {
     settled: bool = false,
     /// Mach-O: the names that begin a piece the linker may move, by address.
     atom_list: []Atom = &.{},
+    /// How many labels there are.
+    labels: u32 = 0,
     /// Of the fixup in work.
     aux_now: u8 = 0,
 
@@ -1030,6 +1040,8 @@ pub const Asm = struct {
         s.state = .label;
         s.frag = frag;
         s.off = off;
+        s.seq = a.labels;
+        a.labels += 1;
         s.line = a.line;
         s.known = true;
         const sec = &a.sections.at(a.chains.at(a.frags.at(frag).chain).section).out;
@@ -1401,7 +1413,7 @@ pub const Asm = struct {
     pub fn locate(a: *Asm, i: u32) ?Loc {
         const s = a.symbols.at(i);
         switch (s.state) {
-            .label => return .{ .frag = s.frag, .off = s.off },
+            .label => return .{ .frag = s.frag, .off = s.off, .seq = s.seq },
             .value => {
                 if (s.busy) return null;
                 s.busy = true;
@@ -1413,7 +1425,7 @@ pub const Asm = struct {
                 };
                 if (v.plus == none or v.minus != none or v.mod != .none) return null;
                 const x = a.locate(v.plus) orelse return null;
-                return .{ .frag = x.frag, .off = x.off +% v.off };
+                return .{ .frag = x.frag, .off = x.off +% v.off, .seq = x.seq };
             },
             else => return null,
         }
@@ -1430,10 +1442,11 @@ pub const Asm = struct {
         if (p == m) return 0;
         const x = a.locate(p) orelse return null;
         const y = a.locate(m) orelse return null;
-        if (x.frag == y.frag) return x.off -% y.off;
         if (a.sectionOfFrag(x.frag) != a.sectionOfFrag(y.frag)) return null;
+        // Also within one fragment: it can hold several atoms.
+        if (a.laid_out and a.atoms and !a.sameAtom(x, y)) return null;
+        if (x.frag == y.frag) return x.off -% y.off;
         if (a.laid_out) {
-            if (a.atoms and !a.sameAtom(x, y)) return null;
             return a.addressOf(x) -% a.addressOf(y);
         }
         if (a.frags.at(x.frag).chain != a.frags.at(y.frag).chain) return null;
@@ -1462,25 +1475,37 @@ pub const Asm = struct {
     /// Mach-O: whether the linker keeps both places together. An atom begins at each name that
     /// is not temporary.
     fn sameAtom(a: *Asm, x: Loc, y: Loc) bool {
-        const p = a.addressOf(x);
-        const q = a.addressOf(y);
-        const s = a.sectionOfFrag(x.frag);
-        return a.atomAt(s, p) == a.atomAt(s, q);
+        const p = a.atomOf(x);
+        const q = a.atomOf(y);
+        if (p == none or q == none) return p == q;
+        // Two names for one address are one atom.
+        return a.atom_list[p].section == a.atom_list[q].section and a.atom_list[p].address == a.atom_list[q].address;
     }
-    fn atomAt(a: *Asm, sec: u32, address: i64) u32 {
+    /// The name that begins the atom of `x`, or none.
+    fn atomName(a: *Asm, x: Loc) u32 {
+        const i = a.atomOf(x);
+        return if (i == none) none else a.atom_list[i].symbol;
+    }
+    /// The place at an address, in the section of the fragment `f`.
+    fn placeAt(a: *Asm, f: u32, address: u64) Loc {
+        return .{ .frag = f, .off = @bitCast(address -% a.frags.at(f).addr) };
+    }
+    fn atomOf(a: *Asm, x: Loc) u32 {
         const list = a.atom_list;
-        // The last atom of the section that is not after `address`.
+        const sec = a.sectionOfFrag(x.frag);
+        const address = a.addressOf(x);
+        // The last atom of the section that is not after `x`.
         var lo: usize = 0;
         var hi: usize = list.len;
         while (lo < hi) {
             const mid = (lo + hi) / 2;
             const e = list[mid];
-            if (e.section < sec or (e.section == sec and e.address <= address)) lo = mid + 1 else hi = mid;
+            if (e.section < sec or (e.section == sec and (e.address < address or (e.address == address and e.seq <= x.seq)))) lo = mid + 1 else hi = mid;
         }
         if (lo == 0 or list[lo - 1].section != sec) return none;
-        return list[lo - 1].symbol;
+        return @intCast(lo - 1);
     }
-    pub const Atom = struct { section: u32, address: i64, symbol: u32 };
+    pub const Atom = struct { section: u32, address: i64, seq: u32, symbol: u32 };
 
     fn listAtoms(a: *Asm) Error!void {
         var n: usize = 0;
@@ -1492,6 +1517,7 @@ pub const Asm = struct {
                 if (pass == 1) a.atom_list[n] = .{
                     .section = a.sectionOfFrag(s.frag),
                     .address = a.addressOf(.{ .frag = s.frag, .off = s.off }),
+                    .seq = s.seq,
                     .symbol = @intCast(i),
                 };
                 n += 1;
@@ -1502,7 +1528,7 @@ pub const Asm = struct {
             fn less(_: void, x: Atom, y: Atom) bool {
                 if (x.section != y.section) return x.section < y.section;
                 if (x.address != y.address) return x.address < y.address;
-                return x.symbol < y.symbol;
+                return x.seq < y.seq;
             }
         }.less);
     }
@@ -1815,7 +1841,7 @@ pub const Asm = struct {
         if (a.macho()) {
             if (!a.atoms) return s.binding != .weak and s.desc & 0x80 == 0;
             const x = a.locate(sym) orelse return false;
-            return a.atomAt(a.chains.at(f.chain).section, a.addressOf(x)) == a.atomAt(a.chains.at(f.chain).section, @bitCast(f.addr));
+            return a.sameAtom(x, a.placeAt(a.chains.at(f.chain).first, f.addr));
         }
         return s.binding == .local;
     }
@@ -2122,7 +2148,7 @@ pub const Asm = struct {
                 const at = a.symbols.at(v.minus);
                 if (at.temporary) {
                     const x = m orelse return a.fail("'{s}' is not defined", .{at.name});
-                    const atom = a.atomAt(a.sectionOfFrag(x.frag), a.addressOf(x));
+                    const atom = a.atomName(x);
                     if (atom == none) return a.fail("a difference needs a symbol before its second label", .{});
                     const t = a.symbols.at(atom);
                     v.off -%= a.addressOf(x) -% a.addressOf(.{ .frag = t.frag, .off = t.off });
@@ -2144,7 +2170,7 @@ pub const Asm = struct {
             if (a.locate(v.plus)) |x| if (a.sectionOfFrag(x.frag) == sec) {
                 const s = a.symbols.at(v.plus);
                 const near = if (a.macho() and a.atoms)
-                    a.atomAt(sec, a.addressOf(x)) == a.atomAt(sec, @bitCast(place))
+                    a.sameAtom(x, a.placeAt(x.frag, place))
                 else
                     s.binding == .local or (a.macho() and s.binding != .weak);
                 if (near and s.kind != .ifunc) return .{ .number = a.addressOf(x) +% v.off -% @as(i64, @bitCast(place)) };
@@ -2207,7 +2233,7 @@ pub const Asm = struct {
             s = a.symbols.at(i);
         }
         if (!by_symbol and s.state == .label) {
-            const x = Loc{ .frag = s.frag, .off = s.off };
+            const x = Loc{ .frag = s.frag, .off = s.off, .seq = s.seq };
             const home = a.sectionOfFrag(s.frag);
             const o = &a.sections.at(home).out;
             switch (a.target.format) {
@@ -2223,7 +2249,7 @@ pub const Asm = struct {
                 .macho => if (s.temporary) {
                     // The atom it is in, and the way from there.
                     const address = a.addressOf(x);
-                    const atom = a.atomAt(home, address);
+                    const atom = a.atomName(x);
                     if (atom == none) return .{ .target = .{ .section = home }, .addend = off +% address };
                     const t = a.symbols.at(atom);
                     t.needed = true;

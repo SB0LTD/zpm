@@ -1048,7 +1048,7 @@ fn coffSection(a: *Asm, l: *Lex) Error!void {
         };
         if (l.i >= l.s.len) return a.fail("missing '\"'", .{});
         l.i += 1;
-        if (!x and !bss) init_ = true;
+        if (!x and !bss and !remove) init_ = true;
         if (x) more |= 0x2000_0020;
         if (init_ and !x) more |= 0x40;
         if (bss) more |= 0x80;

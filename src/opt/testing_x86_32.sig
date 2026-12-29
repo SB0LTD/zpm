@@ -522,7 +522,10 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: x86.Config, conv: Conve
                 if (i.ty != .v4i32) return error.Unsupported;
                 const d = try c.vec(i.d);
                 const y = try c.vector(i.b, i.ty);
-                d.* = .{ (d[0] & 0xffff_ffff) | (y[0] << 32), (d[0] >> 32) | ((y[0] >> 32) << 32), 0, 0 };
+                {
+                const x = d[0];
+                d.* = .{ (x & 0xffff_ffff) | (y[0] << 32), (x >> 32) | ((y[0] >> 32) << 32), 0, 0 };
+            }
             },
             .shuffle => {
                 const y = try c.vector(i.b, i.ty);
