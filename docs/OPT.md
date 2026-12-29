@@ -40,8 +40,8 @@ the call and the function). `inline.sig` adds those of a body it copies when `Bo
 | `emit.sig` | block layout, parallel moves; x86-64: frame, instructions |
 | `arm64.sig` | ARM64: addresses and constants made to fit, selection (an index may be the lower half of a register), accesses that touch moved together, frame, `ldp`/`stp`, pre- and post-increment, instructions |
 | `arm64_asm.sig` | ARM64: encoding |
-| `riscv64.sig` | RISC-V, 64 bits: selection, atomics, frame, instructions; a sink that shortens and lengthens branches. No vectors |
-| `riscv64_asm.sig` | RISC-V: encoding, 32 and 16 bits (RV64GC, Zba, Zbb, Zbs) |
+| `riscv64.sig` | RISC-V, 64 and 32 bits (`Config.rv32`), also with 16 registers and without M: selection, atomics, frame, instructions; a sink that shortens and lengthens branches. No vectors |
+| `riscv64_asm.sig` | RISC-V: encoding, 32 and 16 bits (RV64GC, RV32GC, Zba, Zbb, Zbs) |
 | `split64.sig` | for a processor with registers of 32 bits: 64-bit integers become halves |
 | `softfloat32.sig` | ARM without (all) float registers: floats become integers and library calls |
 | `arm32.sig` | 32-bit ARM, as A32 (ARMv6 on) and Thumb-2: selection, frame, instructions |
@@ -49,6 +49,8 @@ the call and the function). `inline.sig` adds those of a body it copies when `Bo
 | `x86_32.sig` | 32-bit x86 with SSE2: selection, what the allocator has to know, frame, instructions; needs `split64.sig` |
 | `x86_32_asm.sig` | 32-bit x86: encoding, short and long jumps, what the linker fills in |
 | `testing_x86_32.sig` | the random functions on a simulated 32-bit x86 |
+| `bpf.sig`, `bpf_asm.sig` | BPF (Solana's sBPF version 3 and the Linux kernel's eBPF): selection for ten registers and two operands, output, encoding, decoding |
+| `softfloat.sig` | processors without floating point: f32 and f64 become integers, their operations calls of compiler_rt |
 
 ## What the front end does without new operations
 
@@ -108,11 +110,6 @@ compiler's own convention: one that no argument of theirs uses. A register that 
 nothing else (x28 on ARM64, s11 on RISC-V). One that they do not keep is given back on every return, with
 `back = true` (r9 on x86-64, as the older backend does). `src/target.sig` lists the backends that
 support traces.
-| `x86_32.sig` | 32-bit x86 with SSE2: selection, what the allocator has to know, frame, instructions; needs `split64.sig` |
-| `x86_32_asm.sig` | 32-bit x86: encoding, short and long jumps, what the linker fills in |
-| `testing_x86_32.sig` | the random functions on a simulated 32-bit x86 |
-| `bpf.sig`, `bpf_asm.sig` | BPF (Solana's sBPF version 3 and the Linux kernel's eBPF): selection for ten registers and two operands, output, encoding, decoding |
-| `softfloat.sig` | processors without floating point: f32 and f64 become integers, their operations calls of compiler_rt |
 
 ## Branches with many successors
 
@@ -128,15 +125,15 @@ sink turns into a table of addresses or a row of jumps; ARM64 jumps into a row o
 `testing.sig` writes random programs, runs them in an interpreter as written, again after every
 pass, and once more on a simulated processor after code generation. All must agree on the result,
 on memory and on every call. Every program goes through both processors. `sig build test-opt` runs 300 of them.
-`riscv64_testing.sig` does the same, without vectors, on a simulated RISC-V processor.
-`bpf_testing.sig` does the same for BPF, on the bytes, after the checks of Solana's loader.
+`riscv64_testing.sig` does the same, without vectors, on a simulated RISC-V processor of 64 and of 32 bits.
 `testing32.sig` does the same with addresses of 32 bits: programs before and after `split64`, and on
 a simulated ARM in both instruction sets, with 64-bit, 32-bit and no float registers.
+`bpf_testing.sig` does the same for BPF, on the bytes, after the checks of Solana's loader.
 
 ## Not there yet
 
 - 32-bit ARM: Thumb-1 (ARMv6-M, ARMv8-M baseline), big-endian, vectors.
-- Other processors than x86, ARM and RISC-V, of 64 and 32 bits, and BPF.
+- Other processors than x86, ARM, RISC-V and BPF.
 - Vector shifts by amounts that differ; comparisons in vector loops of elements of another size
   than the values they choose; vector loops with more than one block.
 - 128-bit values in the IR: the front end splits an integer into two halves. A 16-byte atomic is a call

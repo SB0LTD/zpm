@@ -1,5 +1,6 @@
 //! RISC-V instructions: a readable form (`M`) and its machine words, 32 bits wide or, where
-//! the C extension has one, 16. The names of `Op` are the assembler's with `_` for `.`.
+//! the C extension has one, 16. The names of `Op` are the assembler's with `_` for `.`. What the
+//! 32-bit processors have is `narrow`.
 
 const std = @import("std");
 const ir = @import("ir.sig");
@@ -223,9 +224,13 @@ pub const Op = enum(u8) {
     bexti,
     binvi,
     bseti,
+    // As a processor of 32 bits has them
+    zext_h32,
+    rev8_32,
     // Not instructions: the sink fills in what the caller's symbol needs.
     sym, // d <- the address of `aux` + imm
     call, // aux
+    tail, // aux: a call that does not come back here, by way of t1
 };
 
 /// Rounding, as instructions encode it.
@@ -481,7 +486,52 @@ pub fn info(op: Op) Enc {
         .bexti => e(.sh6, .zbs, 0x13, 5, 0x24, 0),
         .binvi => e(.sh6, .zbs, 0x13, 1, 0x34, 0),
         .bseti => e(.sh6, .zbs, 0x13, 1, 0x14, 0),
-        .sym, .call => .{ .f = .pseudo, .w = 0, .x = .i },
+        .zext_h32 => e(.r1, .zbb, 0x33, 4, 0x04, 0),
+        .rev8_32 => e(.r1, .zbb, 0x13, 5, 0x34, 0x18),
+        .sym, .call, .tail => .{ .f = .pseudo, .w = 0, .x = .i },
+    };
+}
+
+/// The instruction of a 32-bit processor that does to its registers what `op` does to the lower
+/// half of 64-bit ones; null: there is none.
+pub fn narrow(op: Op) ?Op {
+    return switch (op) {
+        .addiw => .addi,
+        .slliw => .slli,
+        .srliw => .srli,
+        .sraiw => .srai,
+        .addw => .add,
+        .subw => .sub,
+        .sllw => .sll,
+        .srlw => .srl,
+        .sraw => .sra,
+        .mulw => .mul,
+        .divw => .div,
+        .divuw => .divu,
+        .remw => .rem,
+        .remuw => .remu,
+        .clzw => .clz,
+        .ctzw => .ctz,
+        .cpopw => .cpop,
+        .rolw => .rol,
+        .rorw => .ror,
+        .roriw => .rori,
+        .lwu => .lw,
+        .zext_h => .zext_h32,
+        .rev8 => .rev8_32,
+        else => if (only64(op)) null else op,
+    };
+}
+/// Not an instruction of a 32-bit processor (`zext_h` and `rev8` are, in other words).
+pub fn only64(op: Op) bool {
+    return switch (op) {
+        .addiw, .slliw, .srliw, .sraiw, .addw, .subw, .sllw, .srlw, .sraw => true,
+        .mulw, .divw, .divuw, .remw, .remuw => true,
+        .clzw, .ctzw, .cpopw, .rolw, .rorw, .roriw, .lwu, .ld, .sd => true,
+        .lr_d, .sc_d, .amoswap_d, .amoadd_d, .amoxor_d, .amoand_d, .amoor_d, .amomin_d, .amomax_d, .amominu_d, .amomaxu_d => true,
+        .fcvt_l_s, .fcvt_lu_s, .fcvt_s_l, .fcvt_s_lu, .fcvt_l_d, .fcvt_lu_d, .fcvt_d_l, .fcvt_d_lu, .fmv_x_d, .fmv_d_x => true,
+        .add_uw, .sh1add_uw, .sh2add_uw, .sh3add_uw, .slli_uw => true,
+        else => false,
     };
 }
 
@@ -760,6 +810,9 @@ test "words" {
         .{ .{ .op = .sh2add, .d = 10, .a = 11, .b = 12 }, 0x20c5c533 },
         .{ .{ .op = .rev8, .d = 10, .a = 10 }, 0x6b855513 },
         .{ .{ .op = .rori, .d = 10, .a = 10, .imm = 8 }, 0x60855513 },
+        // As a processor of 32 bits has them.
+        .{ .{ .op = .zext_h32, .d = 10, .a = 10 }, 0x08054533 },
+        .{ .{ .op = .rev8_32, .d = 10, .a = 10 }, 0x69855513 },
         .{ .{ .op = .bseti, .d = 10, .a = 10, .imm = 40 }, 0x2a851513 },
         .{ .{ .op = .fence, .imm = 0x33 }, 0x0330000f },
         .{ .{ .op = .fence, .imm = 0x23 }, 0x0230000f },

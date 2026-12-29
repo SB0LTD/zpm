@@ -211,7 +211,7 @@ const Case = struct {
 };
 
 /// One seed: a function, what it does, and the machine-independent passes.
-fn make(f: *ir.Func, s: *ir.Scratch, seed: u64, stats: *testing.Stats, w: ?*std.Io.Writer) !?Case {
+pub fn make(f: *ir.Func, s: *ir.Scratch, seed: u64, stats: *testing.Stats, w: ?*std.Io.Writer) !?Case {
     var prng: std.Random.DefaultPrng = .init(seed);
     const r = prng.random();
     f.* = try .init(s, .{ .insts = 200000, .blocks = 2000, .extra = 200000, .slots = 8000 });
