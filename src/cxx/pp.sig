@@ -98,6 +98,7 @@ const Special = enum(u8) {
     has_declspec_attribute,
     has_warning,
     is_identifier,
+    building_module,
 };
 
 const special_names = [_]struct { []const u8, Special }{
@@ -121,6 +122,7 @@ const special_names = [_]struct { []const u8, Special }{
     .{ "__has_declspec_attribute", .has_declspec_attribute },
     .{ "__has_warning", .has_warning },
     .{ "__is_identifier", .is_identifier },
+    .{ "__building_module", .building_module },
 };
 
 const Macro = struct {
@@ -784,6 +786,8 @@ pub const Preprocessor = struct {
                 const n = try p.collect(name, 1, false, &argv);
                 const x = p.args.items[argv[0].start..argv[0].end];
                 if (n != 1 or x.len == 0) return p.log.fail(name.loc, "'{s}' takes one name", name.sym);
+                // There are no modules of headers.
+                if (s == .building_module) return try p.numberToken(name, 0);
                 if (s == .has_warning) {
                     if (x[0].kind != .string_lit) return p.log.fail(name.loc, "'{s}' takes one string", name.sym);
                     // Every warning can be named in a pragma: none is an error.

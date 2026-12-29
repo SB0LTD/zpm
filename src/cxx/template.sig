@@ -15,6 +15,7 @@ const types = @import("types.sig");
 const unit = @import("unit.sig");
 const lookup = @import("lookup.sig");
 const parser = @import("parser.sig");
+const mangle = @import("mangle.sig");
 const decls = @import("decl.sig");
 const lambdas = @import("lambda.sig");
 const exprs = @import("expr.sig");
@@ -534,9 +535,14 @@ fn existing(p: *const Parser, scope: u32, name: Sym) u32 {
 }
 
 /// A template declared again: the newest header counts, defaults given before stay.
-fn merge(p: *Parser, d: u32, h: Header, lexical: u32, tokens: Range, defined: bool, where: u32) Error!void {
+/// `outer` is where the declaration stands.
+fn merge(p: *Parser, d: u32, h: Header, outer: u32, lexical: u32, tokens: Range, defined: bool, where: u32) Error!void {
     const u = p.u;
     const t = u.templateOf(d);
+    const instead = isMemberSpecialization(p, outer);
+    if (instead) for (u.instances.slice()) |x| {
+        if (x.template == d) return p.failAt(where, "'{s}' was used before this specialization", u.decl(d).name);
+    };
     if (t.nparams != h.count) return p.failAt(where, "'{s}' was declared with other template parameters", u.decl(d).name);
     for (0..h.count) |k| {
         const i: u32 = @intCast(k);
@@ -553,12 +559,19 @@ fn merge(p: *Parser, d: u32, h: Header, lexical: u32, tokens: Range, defined: bo
     }
     if (defined and t.defined) return p.failAt(where, "the template '{s}' is defined twice", u.decl(d).name);
     // A declaration after the definition changes nothing but the defaults.
-    if (t.defined) return;
+    if (t.defined and !instead) return;
     t.params = h.params;
     t.lexical = lexical;
     t.requires = h.requires;
     t.tokens = tokens;
     t.defined = defined;
+}
+
+/// Whether the declaration in `outer` stands behind `template <>` and has a header of its own: it says
+/// what a member template is in one instance of its class. explicitSpecialization makes that scope.
+fn isMemberSpecialization(p: *const Parser, outer: u32) bool {
+    const s = p.u.scope(outer);
+    return s.kind == .template and s.first == none and s.decl == none;
 }
 
 fn concept(p: *Parser, h: Header, outer: u32) Error!void {
@@ -589,7 +602,7 @@ fn alias(p: *Parser, h: Header, outer: u32, access: unit.Access) Error!void {
     p.next();
     var given: unit.Range = .{ .start = p.pos, .end = p.pos };
     const a = try decls.aliasAttributes(p);
-    if (a.vector != .none) given.end = p.pos;
+    if (a.vector != .none or a.mode != none) given.end = p.pos;
     try p.expect(.equal);
     const start = p.pos;
     while (!p.at(.semi)) switch (p.kind()) {
@@ -598,7 +611,14 @@ fn alias(p: *Parser, h: Header, outer: u32, access: unit.Access) Error!void {
         else => p.next(),
     };
     const old = existing(p, outer, name);
-    if (old != none) return p.failAt(where, "'{s}' is declared twice", name);
+    if (old != none) {
+        // The same once more.
+        const x = u.templateOf(old).*;
+        const same = x.kind == .alias and sameTokens(p, x.tokens, .{ .start = start, .end = p.pos }) and sameTokens(p, x.attributes, given) and sameTokens(p, x.requires, h.requires) and x.nparams == h.count and sameConstraints(p, x.params, h.params, h.count);
+        if (!same) return p.failAt(where, "'{s}' is declared twice", name);
+        try merge(p, old, h, outer, x.lexical, x.tokens, false, where);
+        return p.next();
+    }
     const d = try newTemplate(p, h, outer, outer, name, where, access, .{ .decl = 0, .kind = .alias, .defined = true, .attributes = given, .tokens = .{ .start = start, .end = p.pos } });
     u.templateOf(d).seen_until = u.decls.len;
     p.next();
@@ -626,7 +646,14 @@ fn class(p: *Parser, h: Header, outer: u32, access: unit.Access, name_at: u32) E
     while (!p.at(.l_brace) and !p.at(.semi)) switch (p.kind()) {
         .l_paren => try p.skipBalanced(),
         .eof => return p.fail("';' is expected here"),
-        // Base lists have commas and `<`.
+        // Base lists have commas and `<`, and arguments can have braces: `A<requires { ... }>`.
+        .less => {
+            const m = p.mark();
+            if (!try p.skipAngles()) {
+                p.back(m);
+                p.next();
+            }
+        },
         else => p.next(),
     };
     const defined = p.at(.l_brace);
@@ -637,14 +664,17 @@ fn class(p: *Parser, h: Header, outer: u32, access: unit.Access, name_at: u32) E
     const tokens: Range = .{ .start = start, .end = p.pos };
     if (!p.at(.semi)) return p.unsupported("variables declared together with a class template are not possible");
     p.next();
+    // What is said about a template can stand outside of the inline namespace it is in.
+    if (args != none or scope != outer) scope = u.home(scope, name);
+    if (scope == outer and isMemberSpecialization(p, outer)) return p.failAt(where, "'{s}' is no member of a class template", name);
     const old = existing(p, scope, name);
     var d: u32 = undefined;
     if (args != none) {
         if (old == none or u.templateOf(old).kind != .class) return p.failAt(where, "the template '{s}' is not declared", name);
-        d = try addPartial(p, h, lexical, old, args, tokens, defined, where);
+        d = try addPartial(p, h, outer, lexical, old, args, tokens, defined, where);
     } else if (old != none) {
         if (u.templateOf(old).kind != .class) return p.failAt(where, "'{s}' was declared as something else", name);
-        try merge(p, old, h, lexical, tokens, defined, where);
+        try merge(p, old, h, outer, lexical, tokens, defined, where);
         d = old;
     } else {
         d = try newTemplate(p, h, scope, lexical, name, where, access, .{ .decl = 0, .kind = .class, .defined = defined, .tokens = tokens });
@@ -654,7 +684,7 @@ fn class(p: *Parser, h: Header, outer: u32, access: unit.Access, name_at: u32) E
 }
 
 /// `args` as written: the pattern of a partial specialization of template `of`.
-fn addPartial(p: *Parser, h: Header, lexical: u32, of: u32, args: types.Args, tokens: Range, defined: bool, where: u32) Error!u32 {
+fn addPartial(p: *Parser, h: Header, outer: u32, lexical: u32, of: u32, args: types.Args, tokens: Range, defined: bool, where: u32) Error!u32 {
     const u = p.u;
     const pattern = try normalize(p, of, args, where) orelse return p.failAt(where, "these arguments do not fit the template '{s}'", u.decl(of).name);
     var x = u.templateOf(of).first_partial;
@@ -662,7 +692,7 @@ fn addPartial(p: *Parser, h: Header, lexical: u32, of: u32, args: types.Args, to
         const t = u.templateOf(x);
         // One declared before; those with other constraints are others.
         if (t.args == pattern and t.requires.empty() and h.requires.empty() and !t.defined) {
-            try merge(p, x, h, lexical, tokens, defined, where);
+            try merge(p, x, h, outer, lexical, tokens, defined, where);
             return x;
         }
     }
@@ -683,7 +713,8 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
     const scope = if (s.flags.friend and d.name.scope == none) u.namespaceAround(outer) else if (d.name.scope != none) d.name.scope else outer;
     // A friend sees what is around it, a name with `::` what is in its scope.
     const lexical = if (scope == outer or d.name.scope == none) outer else try decls.inside(p, outer, scope);
-    if (u.types.kind(d.ty) != .func) return variable(p, h, scope, lexical, access, start, &d);
+    if (scope == outer and isMemberSpecialization(p, outer)) return p.failAt(d.loc, "'{s}' is no member of a class template", d.name.sym);
+    if (u.types.kind(d.ty) != .func) return variable(p, h, outer, scope, lexical, access, start, &d);
     // To the end of the declaration.
     var a: decls.Attributes = .{};
     try decls.attributes(p, &a);
@@ -718,7 +749,7 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
     const tokens: Range = .{ .start = start, .end = p.pos };
     const name = u.decl(f).name;
     // Declared before with the same signature?
-    var x = u.named(scope, name);
+    var x = u.named(if (d.name.scope != none) u.home(scope, name) else scope, name);
     while (x != none) : (x = u.decl(x).next) {
         if (u.decl(x).kind != .template) continue;
         const o = u.templateOf(x);
@@ -732,8 +763,8 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
             // They were written with other names of the parameters.
             if (z.init_tokens.empty() and !y.init_tokens.empty() and defined) return p.failAt(d.loc, "default arguments of a function template that is defined later are not supported yet", none);
         }
-        const before = o.defined;
-        try merge(p, x, h, lexical, tokens, defined, d.loc);
+        const before = o.defined and !isMemberSpecialization(p, outer);
+        try merge(p, x, h, outer, lexical, tokens, defined, d.loc);
         if (!before) {
             u.templateOf(x).pattern = f;
             u.templateOf(x).seen_until = u.decls.len;
@@ -758,7 +789,7 @@ fn sameTemplateSignature(p: *const Parser, a: u32, b: u32) bool {
     const t = &p.u.types;
     const x = p.u.decl(a).ty;
     const y = p.u.decl(b).ty;
-    return decls.sameSignature(p, x, y) and t.node(x).a == t.node(y).a;
+    return decls.sameSignature(p, x, y) and mangle.sameSpelling(p.u, t.node(x).a, t.node(y).a);
 }
 
 /// `integral T` and `class T` are different parameters, and so are constants of different types:
@@ -771,19 +802,19 @@ fn sameConstraints(p: *const Parser, a: u32, b: u32, n: u32) bool {
         const y = u.template_params.at(b + k);
         if (x.kind != y.kind or x.pack != y.pack or !sameTokens(p, x.constraint, y.constraint)) return false;
         // Types with expressions in them are never equal: then the spelling decides.
-        if (x.kind == .value and u.decl(x.decl).ty != u.decl(y.decl).ty and !sameTokens(p, x.declaration, y.declaration)) return false;
+        if (x.kind == .value and !mangle.sameSpelling(u, u.decl(x.decl).ty, u.decl(y.decl).ty) and !sameTokens(p, x.declaration, y.declaration)) return false;
     }
     return true;
 }
 
 /// Constraints are the same when they are spelled the same.
-fn sameTokens(p: *const Parser, a: Range, b: Range) bool {
+pub fn sameTokens(p: *const Parser, a: Range, b: Range) bool {
     if (a.end - a.start != b.end - b.start) return false;
     for (p.u.tokens[a.start..a.end], p.u.tokens[b.start..b.end]) |x, y| if (x.kind != y.kind or x.sym != y.sym) return false;
     return true;
 }
 
-fn variable(p: *Parser, h: Header, scope: u32, lexical: u32, access: unit.Access, start: u32, d: *const decls.Declarator) Error!void {
+fn variable(p: *Parser, h: Header, outer: u32, scope: u32, lexical: u32, access: unit.Access, start: u32, d: *const decls.Declarator) Error!void {
     const u = p.u;
     var defined = false;
     switch (p.kind()) {
@@ -806,13 +837,13 @@ fn variable(p: *Parser, h: Header, scope: u32, lexical: u32, access: unit.Access
     const tokens: Range = .{ .start = start, .end = p.pos };
     try p.expect(.semi);
     const name = d.name.sym;
-    const old = existing(p, scope, name);
+    const old = existing(p, if (d.name.args != none or d.name.scope != none) u.home(scope, name) else scope, name);
     var t: u32 = undefined;
     if (d.name.args != none) {
         if (old == none or u.templateOf(old).kind != .variable) return p.failAt(d.loc, "the template '{s}' is not declared", name);
-        t = try addPartial(p, h, lexical, old, d.name.args, tokens, defined, d.loc);
+        t = try addPartial(p, h, outer, lexical, old, d.name.args, tokens, defined, d.loc);
     } else if (old != none) {
-        try merge(p, old, h, lexical, tokens, defined, d.loc);
+        try merge(p, old, h, outer, lexical, tokens, defined, d.loc);
         t = old;
     } else t = try newTemplate(p, h, scope, lexical, name, d.loc, access, .{ .decl = 0, .kind = .variable, .defined = defined, .tokens = tokens });
     u.templateOf(t).seen_until = u.decls.len;
@@ -1123,8 +1154,7 @@ pub fn normalize(p: *Parser, t: u32, written: types.Args, where: u32) Error!?typ
     const given = u.types.argsOf(written);
     // A pack that is not expanded yet has an unknown number of arguments: they stay as written.
     for (given, 0..) |a, i| {
-        const open = (a.kind == .type and u.types.kind(a.ty) == .expansion) or (a.kind == .expr and a.x != none and u.tree(a.x).op == .expansion) or (a.kind == .template and a.lo == 2);
-        if (!open) continue;
+        if (!parser.isExpansion(u, a)) continue;
         const to_pack = i < x.nparams and u.template_params.at(x.params + @as(u32, @intCast(i))).pack;
         const beyond = x.nparams > 0 and i >= x.nparams and u.template_params.at(x.params + x.nparams - 1).pack;
         if (!to_pack and !beyond) return written;
@@ -1254,7 +1284,11 @@ pub fn typeFor(p: *Parser, t: u32, written: types.Args, where: u32) Error!?Type 
     const kind = u.templateOf(t).kind;
     if (kind != .class and kind != .alias) return null;
     const args = try normalize(p, t, written, where) orelse return p.failAt(where, "these arguments do not fit the template '{s}'", u.decl(t).name);
-    if (kind == .alias) return try aliasFor(p, t, args, where);
+    if (kind == .alias) {
+        // Which parameter gets what is not known before the pack is.
+        if (args == written) for (u.types.argsOf(args)) |a| if (parser.isExpansion(u, a)) return try u.types.templateId(t, args);
+        return try aliasFor(p, t, args, where);
+    }
     if (u.types.argsDependent(args)) return try u.types.templateId(t, args);
     return u.decl(try classFor(p, t, args, where)).ty;
 }
@@ -1629,7 +1663,19 @@ fn functionOfTemplate(p: *Parser, d: *const decls.Declarator, ty: Type) Error!?u
 /// After `template <>`.
 fn explicitSpecialization(p: *Parser) Error!void {
     const u = p.u;
-    if (p.at(.kw_template)) return p.unsupported("explicit specializations of member templates outside of their class are not supported yet");
+    // `template <> template <class U> void A<int>::f(U)`: every header counts for one class around.
+    const outer = p.scope;
+    defer p.scope = outer;
+    while (p.at(.kw_template)) {
+        if (p.peek(1) != .less) return p.fail("'<' is expected here");
+        p.scope = try u.newScope(.template, p.scope, none);
+        if (p.peek(2) != .greater) return declaration(p, .public);
+        p.next();
+        p.next();
+        p.next();
+    }
+    // `template <> template <> void A<int>::f(char)`: a member like any other of that class.
+    p.scope = outer;
     if (classAhead(p)) |at| {
         const start = p.pos;
         p.next();

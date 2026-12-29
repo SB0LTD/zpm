@@ -321,6 +321,9 @@ pub const Template = struct {
     guide: bool = false,
     /// Of such a guide: the class template.
     guides: u32 = none,
+    /// Of a class template whose guides are made: it has no constructors. Of a guide: it is that of
+    /// an aggregate, with the types of the first members.
+    aggregate: bool = false,
     /// Of a constructor that `using Base::Base;` brought: the template in the base.
     inherits: u32 = none,
     depth: u32 = 0,
@@ -750,6 +753,21 @@ pub const Unit = struct {
     /// The newest declaration of `name` that is a member of scope `s`; the others follow by `next`.
     pub fn named(u: *const Unit, s: u32, name: Sym) u32 {
         return u.slotOf(s, name).decl;
+    }
+
+    /// Where a name of the namespace `s` was declared: there or in one of its inline namespaces.
+    /// `s` when it is in none of them.
+    pub fn home(u: *const Unit, s: u32, name: Sym) u32 {
+        return u.homeOf(s, name) orelse s;
+    }
+    fn homeOf(u: *const Unit, s: u32, name: Sym) ?u32 {
+        if (u.named(s, name) != none) return s;
+        if (u.scope(s).kind != .namespace) return null;
+        var l = u.scope(s).links;
+        while (l != none) : (l = u.links.at(l).next) {
+            if (u.links.at(l).inline_child) if (u.homeOf(u.links.at(l).scope, name)) |h| return h;
+        }
+        return null;
     }
 
     /// Adds a declaration as a member of its scope, findable by its name if it has one.

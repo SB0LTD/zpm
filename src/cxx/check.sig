@@ -28,6 +28,7 @@ const variadic = @import("variadic.sig");
 const vectors = @import("vectors.sig");
 const atomics = @import("atomics.sig");
 const builtins = @import("builtins.sig");
+const overflow = @import("overflow.sig");
 const guides = @import("guides.sig");
 const comparisons = @import("compare.sig");
 
@@ -1242,6 +1243,7 @@ fn builtin(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32) E
             return builtinCall(p, x, b, &.{a}, if (b == .__builtin_launder) ty else int);
         },
         .__builtin_va_start, .__builtin_va_end, .__builtin_va_copy => return variadic.check(p, x, b, args),
+        .__builtin_add_overflow, .__builtin_sub_overflow, .__builtin_mul_overflow => return overflow.check(p, x, b, args),
         .__builtin_complex, .__builtin_shufflevector, .__builtin_reduce_add, .__builtin_reduce_mul, .__builtin_reduce_and, .__builtin_reduce_or, .__builtin_reduce_xor, .__builtin_reduce_max, .__builtin_reduce_min => return vectors.builtin(p, x, b, args),
         else => return if (builtins.has(b)) builtins.check(p, x, b, args) else try atomics.check(p, x, b, args) orelse p.failAt(x.loc, "this built-in function is not supported yet", none),
     };

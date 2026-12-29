@@ -610,7 +610,12 @@ pub const Mangler = struct {
         const n = u.types.node(t).*;
         switch (k) {
             .record, .enum_ => return m.classOrSpace(n.b, false),
-            .bitint => return m.print("D{s}{d}_", .{ if (n.flags.unsigned) "U" else "B", n.b }),
+            .bitint => {
+                if (!n.flags.by_expr) return m.print("D{s}{d}_", .{ if (n.flags.unsigned) "U" else "B", n.b });
+                try m.put(if (n.flags.unsigned) "DU" else "DB");
+                try m.expression(n.b);
+                return m.put("_");
+            },
             .trait => {
                 // A vendor's type with arguments.
                 try m.put("u");
@@ -900,6 +905,8 @@ pub const Mangler = struct {
                         // An unqualified name in a call may find more later.
                         return m.unresolved(none, d.name, e.b);
                     },
+                    // A variable template or a concept with arguments that are not known.
+                    .template => return m.unresolved(none, d.name, e.b),
                     else => {},
                 }
                 if (e.c != none) return m.unresolved(e.c, d.name, e.b);
@@ -1043,6 +1050,29 @@ pub const Mangler = struct {
         }
     }
 };
+
+/// Whether two dependent types are spelled the same, whatever their parameters are called: they are
+/// equal in the declarations of a template ([temp.over.link]).
+pub fn sameSpelling(u: *Unit, a: Type, b: Type) bool {
+    if (a == b) return true;
+    if (!u.types.isDependent(a) or !u.types.isDependent(b)) return false;
+    if (u.types.kind(a) != u.types.kind(b) or a.is_const != b.is_const or a.is_volatile != b.is_volatile) return false;
+    // What has no name is not equal to anything; nobody needs to hear of it.
+    const log = u.log;
+    const refused = .{ log.refused, log.refused_text, log.refused_loc, log.refused_arg };
+    log.quiet += 1;
+    defer {
+        log.quiet -= 1;
+        log.refused, log.refused_text, log.refused_loc, log.refused_arg = refused;
+    }
+    var x: [4096]u8 = undefined;
+    var y: [4096]u8 = undefined;
+    var m: Mangler = .init(u, &x);
+    m.typeName(a) catch return false;
+    var n: Mangler = .init(u, &y);
+    n.typeName(b) catch return false;
+    return std.mem.eql(u8, x[0..m.len], y[0..n.len]);
+}
 
 /// The two letters of an operator; `one`: it has one operand.
 fn operatorName(k: lex.Kind, one: bool, array: bool) ?[]const u8 {

@@ -799,6 +799,15 @@ const Asm = struct {
         }
         if (n != 2) return error.Unsupported;
         if (std.mem.eql(u8, word, "movups") or std.mem.eql(u8, word, "movaps")) return x.write(ops[1], 16, try x.read(ops[0], 16));
+        for ([_][]const u8{ "bsr", "bsf" }) |name| {
+            const rest = std.mem.cutPrefix(u8, word, name) orelse continue;
+            const size: u8 = if (std.mem.eql(u8, rest, "l")) 4 else if (std.mem.eql(u8, rest, "q")) 8 else return error.Unsupported;
+            const a = (try x.read(ops[0], size))[0];
+            // Of 0 the result is what the register had, which no code may want.
+            if (a == 0) return error.Unsupported;
+            const bit: u64 = if (name[2] == 'r') 63 - @as(u64, @clz(a)) else @ctz(a);
+            return x.write(ops[1], size, .{ bit, 0, 0, 0 });
+        }
         for ([_][]const u8{ "mov", "add", "sub", "and", "xor", "xchg", "or" }) |name| {
             const rest = std.mem.cutPrefix(u8, word, name) orelse continue;
             const size: u8 = if (ops[1] == .reg) ops[1].reg.size else if (ops[0] == .reg) ops[0].reg.size else if (rest.len == 0) return error.Unsupported else switch (rest[0]) {
@@ -959,7 +968,7 @@ var outcome: Outcome = undefined;
 var outcome_text: ?*std.Io.Writer = null;
 
 /// `main` returns 0, all memory was given back, and these are the notes.
-fn runs(src: []const u8, notes: []const i32) !void {
+pub fn runs(src: []const u8, notes: []const i32) !void {
     return runsOn(src, notes, null);
 }
 /// `arch`: only there.
@@ -997,7 +1006,7 @@ fn terminates(src: []const u8, notes: []const i32) !void {
 }
 
 /// The program is right, but this part of it has no code yet.
-fn refused(src: []const u8, part: []const u8) !void {
+pub fn refused(src: []const u8, part: []const u8) !void {
     errdefer std.debug.print("the source:\n{s}\n", .{src});
     const x = &outcome;
     if (!try x.compile(src, settings[0])) for (x.bench.log.list.slice()) |e| {
@@ -2412,7 +2421,10 @@ test "attributes for the linker" {
             return error.TestExpectedEqual;
         }
     }
-    try refused("extern \"C\" int f() __attribute__((alias(\"g\"))); int main() { return f(); }", "names nothing");
+    // What an alias stands for is known at the end of the text.
+    try std.testing.expect(try x.compile("extern \"C\" int f() __attribute__((alias(\"g\"))); int main() { return f(); }", settings[0]));
+    try std.testing.expectError(error.Invalid, x.m.finishText());
+    try std.testing.expectEqual(1, x.bench.log.errors);
 }
 
 test "templates of the compiler" {
@@ -2717,7 +2729,7 @@ test "constructor templates of the base" {
         \\  template <class... A> constexpr Base(tag, A &&...a) : t(static_cast<A &&>(a)...), how(2) {}
         \\};
         \\template <class T> struct Mid : Base<T> { using Base<T>::Base; int more = 7; };
-        \\template <class T> struct Top : Mid<T> { using Mid<T>::Mid; template <class U> constexpr Top(U *) : Mid<T>(3) {} };
+        \\template <class T> struct Top : Mid<T> { using Mid<T>::Mid; template <class U> constexpr Top(U *) : Mid<T>(3) {} Top() = default; };
         \\constexpr Mid<int> a(2.5), b(tag{}, 9), c;
         \\static_assert(a.t == 2 && a.how == 1 && b.t == 9 && b.how == 2 && c.how == 0 && b.more == 7);
         \\struct P { int x, y; constexpr P(int x, int &&y) : x(x), y(y) {} };

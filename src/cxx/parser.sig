@@ -71,6 +71,16 @@ pub const no_limit = lookup.no_limit;
 /// Where to come back to.
 pub const Mark = struct { pos: u32, stack: u32, scope: u32, half: bool };
 
+/// Whether an argument stands for any number of them: `T...` of a pack that is not known.
+pub fn isExpansion(u: *const Unit, a: types.Arg) bool {
+    return switch (a.kind) {
+        .type => u.types.kind(a.ty) == .expansion,
+        .expr => a.x != none and u.tree(a.x).op == .expansion,
+        .template => a.lo == 2,
+        else => false,
+    };
+}
+
 pub const Parser = struct {
     u: *Unit,
     pos: u32 = 0,
@@ -131,6 +141,9 @@ pub const Parser = struct {
         bound: u32 = 0,
         /// Only the packs are looked for; what is read is thrown away.
         counting: bool = false,
+        /// The element meant is itself an expansion, of a pack that is not known yet: what is made
+        /// of it is one too.
+        again: bool = false,
     };
 
     /// Something of a class that is read when the class is complete.
@@ -365,6 +378,18 @@ pub const Parser = struct {
         return null;
     }
 
+    /// Element `a` of a bound pack; the pattern when it is an expansion.
+    pub fn elementOf(p: *Parser, a: types.Arg) types.Arg {
+        const u = p.u;
+        if (!isExpansion(u, a)) return a;
+        p.pack.again = true;
+        return switch (a.kind) {
+            .type => .{ .kind = .type, .ty = u.types.node(a.ty).a },
+            .expr => .{ .kind = .expr, .x = u.tree(a.x).a, .ty = a.ty, .lo = 1 },
+            else => .{ .kind = .template, .x = a.x, .lo = 1 },
+        };
+    }
+
     /// Reads one element of a list with `item(context, p)`, which pushes its results on `Unit.stack`
     /// itself. When `...` follows and the element names bound packs, it is read again for each
     /// of their elements. `open(context, p, from)` is called instead when the packs are unbound.
@@ -424,7 +449,9 @@ pub const Parser = struct {
             // `back` also drops what earlier elements pushed: keep it.
             p.u.stack.len = m.stack + kept;
             p.pack.index = @intCast(i);
+            p.pack.again = false;
             try item(context, p);
+            if (p.pack.again) try open(context, p, m.stack + kept);
             kept = p.u.stack.len - m.stack;
         }
         p.back(m);
@@ -585,7 +612,7 @@ pub const Parser = struct {
                 if (!x.flags.pack) return x.ty;
                 const as = u.types.argsOf(x.args);
                 const i = p.packElement(@intCast(as.len)) orelse return Type.basic(.dependent);
-                return as[i].ty;
+                return p.elementOf(as[i]).ty;
             },
             .class, .enumeration => return x.ty,
             .template_param => return if (u.template_params.at(x.x).kind == .type) x.ty else null,
@@ -743,7 +770,7 @@ pub const Parser = struct {
                         if (y.kind == .using_shadow and y.flags.pack) {
                             const as = u.types.argsOf(y.args);
                             const i = p.packElement(@intCast(as.len)) orelse return p.pushArg(.{ .kind = .type, .ty = .basic(.dependent) });
-                            return p.pushArg(as[i]);
+                            return p.pushArg(p.elementOf(as[i]));
                         }
                     }
                 }

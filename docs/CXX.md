@@ -72,6 +72,7 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `compare.sig` | `<=>` of numbers and pointers, comparisons by `= default`, `a ?: b` |
 | `bindings.sig` | structured bindings: arrays, classes, tuples |
 | `builtins.sig` | the built-in functions that C has too, `__builtin_offsetof`, bits of integers |
+| `overflow.sig` | `__builtin_add_overflow` and its two siblings |
 | `lambda.sig` | lambdas and their captures |
 | `vtable.sig` | what is in vtables and VTTs, thunks, key functions |
 | `module.sig` | what one file defines: names, linkage, sections, data, the queue of functions |
@@ -158,12 +159,12 @@ and the function has one step that reads and writes these registers. Without ope
 
 ## What is an error, and what is not right yet
 
-Errors that say "not supported": coroutines, modules, explicit object parameters, class template arguments found for an
-aggregate without a guide or through an alias template, class objects and functions with several overloads as template
+Errors that say "not supported": coroutines, modules, explicit object parameters, class template arguments found through an
+alias template, class objects and functions with several overloads as template
 arguments, atomic arithmetic by built-in functions on more than 8 bytes, `?:` with a vector as its condition, `++` of vectors,
 elements named `.x`, `vector_size` that depends on a template parameter, division of complex integers, `__builtin_reduce_` of
 floats, the `__builtin_ia32_` functions, `asm goto`, operands of `asm` on the x87 stack or in two registers, flags as outputs,
-defaults given to a function template before its definition, explicit specializations of member templates, explicit
+defaults given to a function template before its definition, explicit
 instantiations of variables, computed goto, classes with several `operator delete`, thunks of variadic functions, lists for
 classes with virtual bases, arithmetic on `_Float16`. In constants: `new` and `delete`, `__builtin_bit_cast`, virtual bases,
 vectors and `_Complex`.

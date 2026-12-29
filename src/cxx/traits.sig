@@ -105,9 +105,7 @@ pub fn traitValue(p: *Parser, t: Trait) Error!u32 {
     const ty = if (number) try check.sizeType(p) else Type.basic(.bool);
     if (u.types.argsDependent(args)) {
         const e = try p.make(.{ .op = .trait, .sub = @backingInt(t), .b = args, .ty = ty, .flags = .{ .dependent = true }, .loc = where });
-        for (u.types.argsOf(args)) |a| if (a.kind == .type and u.types.node(a.ty).open_pack) {
-            u.tree(e).flags.open_pack = true;
-        };
+        u.tree(e).flags.open_pack = u.types.argsOpen(args);
         return e;
     }
     const as = u.types.argsOf(args);
@@ -656,9 +654,7 @@ pub fn conceptValue(p: *Parser, c: u32, args: types.Args, where: u32) Error!u32 
     const u = p.u;
     if (u.types.argsDependent(args)) {
         const e = try p.make(.{ .op = .name, .a = c, .b = args, .ty = .basic(.bool), .flags = .{ .dependent = true }, .loc = where });
-        for (u.types.argsOf(args)) |a| if (a.kind == .type and u.types.node(a.ty).open_pack) {
-            u.tree(e).flags.open_pack = true;
-        };
+        u.tree(e).flags.open_pack = u.types.argsOpen(args);
         return e;
     }
     return exprs.integer(p, where, @intFromBool(try conceptHolds(p, c, args, where)), .basic(.bool));

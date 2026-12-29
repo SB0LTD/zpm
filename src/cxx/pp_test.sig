@@ -104,6 +104,7 @@ test "built-in macros and pragmas" {
     try expectMacro("#pragma pack(push, 1)\nint", "pack(push, 1) int");
     try expectMacro("#if __has_builtin(__is_same) && __has_cpp_attribute(nodiscard) >= 201603L && !__has_feature(objc_arc)\nok\n#endif", "ok");
     try expectMacro("#if __is_identifier(foo) && !__is_identifier(class)\nok\n#endif", "ok");
+    try expectMacro("#if !__building_module(_Builtin_stddef) && defined(__building_module)\nok\n#endif", "ok");
 }
 
 test "errors" {

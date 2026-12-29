@@ -224,6 +224,8 @@ pub fn sequence(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
     if (x.op == .braced) return fromBraces(p, e, to, how);
     if (t.kind(x.ty) == .overloaded) {
         if (try pickByType(p, e, to)) |_| return .{ .rank = .exact, .to = to, .binds = if (t.kind(to) == .lref) .lref else if (t.kind(to) == .rref) .rref else .no };
+        // `if (weak_function)`
+        if (t.kind(to) == .bool and isOneFunction(p, e)) return .{ .rank = .conversion, .to = to };
         return .{};
     }
     if (readsAtomic(p, &x, to)) return sequence(p, try rvalue(p, e), to, how);
@@ -341,7 +343,25 @@ fn fromBraces(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
         c.by = f;
         return c;
     }
-    if (t.kind(r) == .array or (vectors.isWide(t, r) and xs.len != 0)) {
+    if (t.kind(r) == .array and !t.node(r).flags.by_expr) {
+        const inner = t.kind(t.node(r).a) == .array or t.kind(t.node(r).a) == .record;
+        if (!t.node(r).flags.unknown and xs.len > t.arrayLen(r) and !inner) return .{};
+        c.rank = .exact;
+        if (xs.len == 1 and u.tree(xs[0]).op == .string and isCharacter(p, t.node(r).a)) return c;
+        // As bad as its worst element.
+        for (xs) |x| {
+            if (inner and u.tree(x).op != .braced) {
+                // It may be the first of several that make one element.
+                c.rank = .conversion;
+                continue;
+            }
+            const one = try sequence(p, x, t.node(r).a, .{ .user = how.user });
+            if (@backingInt(one.rank) > @backingInt(c.rank)) c.rank = one.rank;
+            if (!one.good()) return .{};
+        }
+        return c;
+    }
+    if (vectors.isWide(t, r) and xs.len != 0) {
         c.rank = .conversion;
         return c;
     }
@@ -1008,6 +1028,15 @@ pub fn implicit(p: *Parser, e: u32, ty: Type) Error!u32 {
     return p.make(.{ .op = .cast, .sub = @backingInt(unit.CastKind.implicit), .a = e, .ty = ty, .loc = p.u.tree(e).loc, .flags = .{ .checked = true } });
 }
 
+/// Whether the name `e` of functions means one, that is no member with an object.
+fn isOneFunction(p: *const Parser, e: u32) bool {
+    var x = p.u.tree(e);
+    while (x.op == .paren) x = p.u.tree(x.a);
+    if (x.op != .overloads or x.value != 1) return false;
+    const d = p.u.list(x.a)[0];
+    return p.u.memberOf(d) == null or p.u.decl(d).flags.static;
+}
+
 /// Of the function names in `e` the one with the type wanted; null if none or several.
 fn pickByType(p: *Parser, e: u32, target: Type) Error!?u32 {
     const u = p.u;
@@ -1109,6 +1138,7 @@ pub fn apply(p: *Parser, e: u32, c: *const Conv, target: Type) Error!u32 {
     const t = &u.types;
     const x = u.tree(e).*;
     if (t.kind(x.ty) == .overloaded) {
+        if (t.kind(target) == .bool and isOneFunction(p, e)) return implicit(p, try rvalue(p, try check.single(p, e)), target.bare());
         const d = try pickByType(p, e, target) orelse return p.failAt(x.loc, "it is not clear which function is meant", none);
         check.want(p, d);
         const n = try p.make(.{ .op = .name, .a = d, .ty = u.decl(d).ty, .category = .lvalue, .loc = x.loc, .flags = .{ .checked = true } });

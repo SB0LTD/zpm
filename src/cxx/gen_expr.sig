@@ -25,6 +25,7 @@ const vtable = @import("vtable.sig");
 const variadic = @import("variadic.sig");
 const atomics = @import("atomics.sig");
 const builtins = @import("builtins.sig");
+const overflow = @import("overflow.sig");
 const vectors = @import("vectors.sig");
 const gen_stmt = @import("gen_stmt.sig");
 const bindings = @import("bindings.sig");
@@ -949,6 +950,7 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) E
             return .{ .v = if (ty == .i64) try l.conv(.trunc, .i32, .i64, r) else r };
         },
         .__builtin_va_start, .__builtin_va_end, .__builtin_va_copy => return variadic.code(l, i, x, b),
+        .__builtin_add_overflow, .__builtin_sub_overflow, .__builtin_mul_overflow => return overflow.code(l, i, x, b),
         .__builtin_shufflevector, .__builtin_reduce_add, .__builtin_reduce_mul, .__builtin_reduce_and, .__builtin_reduce_or, .__builtin_reduce_xor, .__builtin_reduce_max, .__builtin_reduce_min => return vectors.builtinCode(l, x, b),
         else => return if (builtins.has(b)) builtins.code(l, i, x, b) else try atomics.code(l, i, x, b, into) orelse l.no(i, "code for this built-in function is not supported yet"),
     }

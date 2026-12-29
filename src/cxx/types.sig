@@ -14,7 +14,7 @@
 //!   vector        element         count          flag unsigned: one of `ext_vector_type`; by_expr (b: node)
 //!   complex       element
 //!   atomic        value
-//!   bitint        -               bits           flag unsigned
+//!   bitint        -               bits           flag unsigned; by_expr (b: node)
 //!   param         -               depth << 16 | index    flag pack
 //!   template_id   -               template       hi: arguments
 //!   member_of     qualifier       name           hi: arguments or none
@@ -319,6 +319,10 @@ pub const Types = struct {
     pub fn bitInt(s: *Types, bits: u32, unsigned: bool) Error!Type {
         return s.intern(.{ .kind = .bitint, .flags = .{ .unsigned = unsigned }, .b = bits });
     }
+    /// A _BitInt whose width depends on a template parameter.
+    pub fn bitIntByExpr(s: *Types, expr: u32, unsigned: bool, open_pack: bool) Error!Type {
+        return s.intern(.{ .kind = .bitint, .flags = .{ .unsigned = unsigned, .by_expr = true }, .b = expr, .dependent = true, .open_pack = open_pack });
+    }
     pub fn record(s: *Types, decl: u32) Error!Type {
         return s.intern(.{ .kind = .record, .b = decl });
     }
@@ -473,7 +477,7 @@ pub const Types = struct {
             else => false,
         };
     }
-    fn argsOpen(s: *const Types, l: Args) bool {
+    pub fn argsOpen(s: *const Types, l: Args) bool {
         for (s.argsOf(l)) |x| switch (x.kind) {
             .type => if (s.node(x.ty).open_pack) return true,
             .pack => if (s.argsOpen(x.x)) return true,

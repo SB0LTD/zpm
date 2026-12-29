@@ -9,6 +9,7 @@ const unit = @import("unit.sig");
 const features = @import("features.sig");
 const layout = @import("layout.sig");
 const parser = @import("parser.sig");
+const mangle = @import("mangle.sig");
 const exprs = @import("expr.sig");
 const inline_asm = @import("inline_asm.sig");
 const stmts = @import("stmt.sig");
@@ -47,6 +48,8 @@ pub const Attributes = struct {
     /// there are. `vectorType` carries it out where `takes_vector` is set.
     vector: enum { none, bytes, elements, dependent } = .none,
     vector_n: u32 = 0,
+    /// Of `mode`: the name of the machine's type.
+    mode: Sym = none,
     takes_vector: bool = false,
     visibility: unit.Visibility = .none,
     linkage: unit.Linkage = .{},
@@ -225,6 +228,14 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         }
         return p.expect(.r_paren);
     }
+    if (open and eql(u8, n, "mode")) {
+        if (!a.takes_vector) return p.failAt(where, "the attribute '{s}' is not supported here", word);
+        p.next();
+        if (!p.at(.ident)) return p.fail("the name of a mode is expected here");
+        a.mode = p.token().sym;
+        p.next();
+        return p.expect(.r_paren);
+    }
     if (open and eql(u8, n, "abi_tag")) {
         p.next();
         var buf: [256]u8 = undefined;
@@ -267,7 +278,7 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         return;
     }
     // Those that change what the program does, and are not carried out.
-    for ([_][]const u8{ "ifunc", "mode", "cleanup", "address_space", "naked", "weakref", "overloadable", "enable_if", "selectany" }) |x| {
+    for ([_][]const u8{ "ifunc", "cleanup", "address_space", "naked", "weakref", "overloadable", "enable_if", "selectany" }) |x| {
         if (eql(u8, n, x)) return p.failAt(where, "the attribute '{s}' is not supported yet", word);
     }
     // The others only advise.
@@ -347,9 +358,34 @@ pub fn aliasAttributes(p: *Parser) Error!Attributes {
     return a;
 }
 
-/// `ty` as an element of the vector that an attribute asked for, or `ty` itself.
-pub fn vectorType(p: *Parser, a: *Attributes, ty: Type, where: u32) Error!Type {
+/// `ty` in the size that `mode` asks for: `__attribute__((mode(DI)))`.
+fn modeType(p: *Parser, mode: Sym, ty: Type, where: u32) Error!Type {
     const t = &p.u.types;
+    var n = p.u.text(mode);
+    if (n.len > 4 and std.mem.startsWith(u8, n, "__") and std.mem.endsWith(u8, n, "__")) n = n[2 .. n.len - 2];
+    const Machine = enum { QI, byte, HI, SI, DI, word, pointer, unwind_word, TI, SF, DF };
+    const m = std.meta.stringToEnum(Machine, n) orelse return p.failAt(where, "the mode '{s}' is not supported", mode);
+    const real = m == .SF or m == .DF;
+    if (t.isDependent(ty) or !(if (real) t.isFloat(ty) else t.isInteger(ty))) return p.failAt(where, "the mode '{s}' does not fit this type", mode);
+    const long = p.u.target.longSize() == 8;
+    const k: types.Kind = switch (m) {
+        .QI, .byte => .schar,
+        .HI => .short,
+        .SI => .int,
+        .DI, .word, .pointer, .unwind_word => if (long) .long else .llong,
+        .TI => .int128,
+        .SF => .float,
+        .DF => .double,
+    };
+    const r: Type = if (real or t.isSigned(ty)) .basic(k) else try t.makeUnsigned(.basic(k));
+    return t.withCv(r, ty.is_const, ty.is_volatile);
+}
+
+/// `ty` as an element of the vector that an attribute asked for, or `ty` itself.
+pub fn vectorType(p: *Parser, a: *Attributes, given: Type, where: u32) Error!Type {
+    const t = &p.u.types;
+    const ty = if (a.mode != none) try modeType(p, a.mode, given, where) else given;
+    a.mode = none;
     const how = a.vector;
     if (how == .none) return ty;
     a.vector = .none;
@@ -458,15 +494,6 @@ pub fn conceptOf(p: *Parser, n: *const Name) u32 {
     return if (p.u.templateOf(n.decl).concept) n.decl else none;
 }
 
-fn needInt(p: *Parser) Error!u32 {
-    try p.expect(.l_paren);
-    const e = try exprs.constantExpression(p);
-    const n = try constant.unsigned(p, e);
-    try p.expect(.r_paren);
-    if (n == 0 or n > 1 << 16) return p.fail("this number is out of range");
-    return @intCast(n);
-}
-
 /// decl-specifier-seq. `member`: directly inside a class, where its name begins a constructor.
 pub fn specifiers(p: *Parser, member: bool) Error!Spec {
     const u = p.u;
@@ -542,10 +569,18 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
             },
             .kw__BitInt => {
                 p.next();
-                const n = try needInt(p);
-                if (n > 128) return p.fail("_BitInt of more than 128 bits is not supported");
-                if (has_type and s.ty != types.no_type) return p.fail("two types in one declaration");
-                s.ty = try u.types.bitInt(n, b.unsigned);
+                if (s.ty != types.no_type) return p.fail("two types in one declaration");
+                try p.expect(.l_paren);
+                const e = try exprs.constantExpression(p);
+                if (p.isDependentTree(e)) {
+                    s.ty = try u.types.bitIntByExpr(e, b.unsigned, p.isOpen(e));
+                } else {
+                    const n = try constant.unsigned(p, e);
+                    if (n == 0 or (n == 1 and !b.unsigned)) return p.fail("this number is out of range");
+                    if (n > 128) return p.fail("_BitInt of more than 128 bits is not supported");
+                    s.ty = try u.types.bitInt(@intCast(n), b.unsigned);
+                }
+                try p.expect(.r_paren);
                 b = .{};
                 continue;
             },
@@ -648,6 +683,7 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
         p.next();
     }
     if (b.any()) {
+        if (s.ty != types.no_type) return p.failAt(s.loc, "these words make no type", none);
         const k = b.resolve() orelse return p.failAt(s.loc, "these words make no type", none);
         s.ty = .basic(k);
         if (b.complex) s.ty = try u.types.complex(s.ty);
@@ -1261,7 +1297,8 @@ fn enumerators(p: *Parser, d: u32, scoped: bool) Error!void {
             .name = name,
             .loc = where,
             .scope = x.inner,
-            .ty = if (fixed != null) x.ty else ty,
+            // Behind the closing brace they get the type of the enumeration.
+            .ty = fixed orelse ty,
             .a = @truncate(bits),
             .b = @truncate(bits >> 32),
         });
@@ -1299,6 +1336,11 @@ fn inBlock(p: *const Parser) bool {
 /// Everything up to the end of the file.
 pub fn translationUnit(p: *Parser) Error!void {
     try variadic.declare(p);
+    // Clang knows these two without a header.
+    for ([_][]const u8{ "__int128_t", "__uint128_t" }, [_]types.Kind{ .int128, .uint128 }) |text, k| {
+        const name = p.u.symbols.find(text) orelse continue;
+        _ = try p.u.declare(.{ .kind = .alias, .name = name, .loc = 0, .scope = unit.Unit.global, .ty = .basic(k) });
+    }
     while (!p.at(.eof)) {
         const start = p.pos;
         declaration(p) catch |e| {
@@ -1764,8 +1806,15 @@ pub fn sameSignature(p: *const Parser, a: Type, b: Type) bool {
     const t = &p.u.types;
     const x = t.node(a);
     const y = t.node(b);
+    if (x.cv != y.cv or x.flags.ref != y.flags.ref or x.flags.variadic != y.flags.variadic) return false;
     // Equal parameter lists have one place.
-    return x.b == y.b and x.cv == y.cv and x.flags.ref == y.flags.ref and x.flags.variadic == y.flags.variadic;
+    if (x.b == y.b) return true;
+    const xs = t.params_of(a);
+    const ys = t.params_of(b);
+    if (xs.len != ys.len) return false;
+    // Expressions in types are equal when they are written alike.
+    for (xs, ys) |c, d| if (!mangle.sameSpelling(p.u, c, d)) return false;
+    return true;
 }
 
 /// The parameters, without names, of a function that is declared with the name of its type.
@@ -1823,16 +1872,30 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
 
     const detached = p.detached;
     p.detached = none;
+    if (n.qualified and detached == none) scope = u.home(scope, name);
     // Declared before?
     var old = if (detached != none) none else u.named(scope, name);
+    // With the same parameters, but constraints that are spelled in another way.
+    var similar: u32 = none;
+    var several = false;
     while (old != none) : (old = u.decl(old).next) {
         const x = u.decl(old);
         if (x.kind != .function or x.from != none) continue;
         const both_c = p.c_linkage and x.flags.c_linkage;
         if (!sameSignature(p, x.ty, ty) and !both_c) continue;
         if (role == .conversion and u.types.node(x.ty).a != u.types.node(ty).a) continue;
+        const constraint = u.funcOf(old).requires_tokens;
+        if (!template.sameTokens(p, constraint, part.requires_tokens)) {
+            if (!constraint.empty() and !part.requires_tokens.empty()) {
+                several = similar != none;
+                similar = old;
+            }
+            continue;
+        }
         break;
     }
+    // The header of a definition outside of the class can name the parameters otherwise.
+    if (old == none and n.qualified and !several) old = similar;
     if (old != none) {
         const x = u.decl(old);
         if (in_class) return p.failAt(d.loc, "'{s}' is declared twice in the class", name);
@@ -2012,7 +2075,7 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
         _ = try u.declare(.{ .kind = .using_shadow, .name = n.sym, .loc = d.loc, .scope = inner, .a = v });
         return v;
     }
-    const scope = if (n.scope != none) n.scope else if (detached != none) u.decl(detached).scope else p.scope;
+    const scope = if (n.scope != none) u.home(n.scope, n.sym) else if (detached != none) u.decl(detached).scope else p.scope;
     var old = if (detached != none) none else u.named(scope, n.sym);
     while (old != none and u.decl(old).kind != .variable) old = u.decl(old).next;
     const local = inBlock(p) and !n.qualified;

@@ -66,7 +66,7 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
         return none;
     }
     if (d != none and u.decl(d).kind != .class) return p.failAt(n.loc, "'{s}' is no class", n.sym);
-    const here = if (n.scope != none) n.scope else p.scope;
+    const here = if (n.scope != none) u.home(n.scope, n.sym) else p.scope;
     const declares = defines or (p.at(.semi) and !n.qualified and !s.flags.friend);
     if (d != none and declares and u.decl(d).scope != here) {
         // A new class with the name of an outer one.
@@ -438,7 +438,7 @@ pub fn inheritConstructors(p: *Parser, b: u32, where: u32) Error!void {
         if (ps.len == 1 and u.types.deref(ps[0]).sameBare(u.decl(b).ty)) continue;
         // One of the class's own with the same parameters hides it.
         var mine = u.named(p.scope, own);
-        while (mine != none and !(u.decl(mine).kind == .function and decls.sameSignature(p, u.decl(mine).ty, x.ty))) mine = u.decl(mine).next;
+        while (mine != none and !(u.decl(mine).kind == .function and decls.sameSignature(p, u.decl(mine).ty, x.ty) and template.sameTokens(p, u.funcOf(mine).requires_tokens, u.funcOf(d).requires_tokens))) mine = u.decl(mine).next;
         if (mine != none) continue;
         const f = inheritedFunction(u, d, own, p.scope, where);
         _ = try u.newFunction(f.decl, f.func);

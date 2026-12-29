@@ -10,8 +10,11 @@
 //! and the constructor, wherever arguments are bound (`scoped`). A constructor that needs other
 //! members for its parameters gives no guide.
 //!
-//! Not done, with an error at its place: guides for aggregates without one, and names of alias
-//! templates.
+//! A class without constructors has guides for aggregates: one for each number of values, made when
+//! it is asked for, with the types of the first bases and members. Members whose types are classes
+//! declared inside of the class give none, and neither do inner braces that are left out.
+//!
+//! Not done, with an error at its place: names of alias templates.
 
 const std = @import("std");
 const base = @import("base.sig");
@@ -64,6 +67,8 @@ pub fn find(p: *Parser, ty: Type, args: []const u32, how: How, where: u32) Error
     defer u.stack.len = mark;
     var d = u.named(u.decl(t).scope, try symbol(p, u.decl(t).name));
     while (d != none) : (d = u.decl(d).next) _ = try u.stack.add(d);
+    const more = try ofAggregate(p, t, args);
+    if (more != none) _ = try u.stack.add(more);
     var c: convert.Call = .{ .candidates = u.stack.from(mark), .args = args, .where = where, .no_explicit = !how.explicit };
     var r: convert.Result = .none;
     if (how.braces and args.len != 0) {
@@ -97,6 +102,7 @@ pub fn find(p: *Parser, ty: Type, args: []const u32, how: How, where: u32) Error
 /// Whether the first parameter of a guide is a std::initializer_list.
 fn takesList(p: *const Parser, d: u32) bool {
     const u = p.u;
+    if (u.decl(d).kind == .template and u.templateOf(d).aggregate) return false;
     const f = if (u.decl(d).kind == .template) u.templateOf(d).pattern else d;
     if (f == none or u.decl(f).kind != .function) return false;
     const ps = u.types.params_of(u.decl(f).ty);
@@ -104,6 +110,202 @@ fn takesList(p: *const Parser, d: u32) bool {
     const q = u.types.deref(ps[0]);
     if (u.classType(q)) |c| return traits.initializerListOf(p, c) != null;
     return u.types.kind(q) == .template_id and traits.isInitializerListTemplate(p, u.types.node(q).b);
+}
+
+// ---- guides of aggregates ----
+
+const Elements = struct {
+    class: bool,
+    /// It is no aggregate, or not understood.
+    bad: bool = false,
+
+    fn superclass(e: *Elements, p: *Parser) Error!void {
+        var a: decls.Attributes = .{};
+        try decls.attributes(p, &a);
+        var open = !e.class;
+        while (true) : (p.next()) switch (p.kind()) {
+            .kw_virtual => e.bad = true,
+            .kw_public => open = true,
+            .kw_private, .kw_protected => open = false,
+            else => break,
+        };
+        e.bad = e.bad or !open;
+        const n = try p.name(.{ .want_type = true, .filter = .types });
+        const ty = try decls.typeOfName(p, &n) orelse return p.failAt(n.loc, "'{s}' is no class", n.sym);
+        _ = try p.u.stack.add(ty.raw());
+    }
+    fn superclasses(_: *Elements, p: *Parser, from: u32) Error!void {
+        const list = p.u.stack.items[from..p.u.stack.len];
+        for (list) |*x| x.* = (try p.u.types.expansion(.of(x.*))).raw();
+    }
+};
+
+/// Pushes the types of the bases and members that the values in braces are for, as they are with
+/// what is bound in `scope`. False: this class is none that can be made from such values.
+fn elements(p: *Parser, t: u32, scope: u32) Error!bool {
+    const u = p.u;
+    const x = u.templateOf(t).*;
+    const body = try bodyOf(p, x.tokens) orelse return false;
+    var e: Elements = .{ .class = u.tokens[x.tokens.start].kind == .kw_class };
+    if (u.tokens[x.tokens.start].kind == .kw_union) return false;
+    p.scope = scope;
+    p.greater_closes = false;
+    // The bases stand between a `:` and the body.
+    p.pos = x.tokens.start;
+    while (p.pos + 1 < body and !p.at(.colon)) {
+        if (p.at(.l_paren) or p.at(.l_square)) try p.skipBalanced() else p.next();
+    }
+    if (p.at(.colon)) {
+        p.next();
+        while (true) {
+            try p.element(&e, Elements.superclass, Elements.superclasses);
+            if (!p.eat(.comma)) break;
+        }
+    }
+    var open = !e.class;
+    var i = body;
+    while (!e.bad and !ends(p, i)) {
+        const after = try behind(p, i);
+        defer i = after;
+        p.pos = i;
+        p.scope = scope;
+        p.greater_closes = false;
+        switch (p.kind()) {
+            .kw_public => open = true,
+            .kw_private, .kw_protected => open = false,
+            .semi, .kw_using, .kw_typedef, .kw_friend, .kw_static_assert, .kw_template, .kw_static, .tilde, .kw_operator, .pragma => {},
+            .kw_virtual => return false,
+            .kw_struct, .kw_class, .kw_union, .kw_enum => {
+                const named = p.peek(1) == .ident or p.peek(1) == .kw_class or p.peek(1) == .kw_struct;
+                while (!p.at(.l_brace) and !p.at(.semi)) p.next();
+                // A type declared here; an unnamed one is a member, and one with a member behind it has a type nobody knows here.
+                if (p.at(.l_brace)) {
+                    try p.skipBalanced();
+                    if (!p.at(.semi) or !named) return false;
+                    continue;
+                }
+                p.pos = i;
+                if (!try membersAt(p, open)) return false;
+            },
+            else => if (!try membersAt(p, open)) return false,
+        }
+    }
+    return !e.bad;
+}
+
+/// At a declaration in the class: pushes the types of the data members it declares.
+fn membersAt(p: *Parser, open: bool) Error!bool {
+    const u = p.u;
+    const s = try decls.specifiers(p, true);
+    if (s.flags.static or s.typedef or s.flags.friend or p.at(.semi)) return true;
+    if (s.virtual) return false;
+    // `operator bool()`
+    if (s.ty == types.no_type) return p.at(.kw_operator) or p.at(.tilde);
+    while (true) {
+        if (p.at(.colon)) {
+            // A bit-field without a name is no element.
+            return true;
+        }
+        const d = try decls.declarator(p, s.ty, .named);
+        if (u.types.kind(d.ty) == .func) return true;
+        if (!open) return false;
+        _ = try u.stack.add(d.ty.raw());
+        var a: decls.Attributes = .{};
+        try decls.attributes(p, &a);
+        if (p.eat(.colon) or p.eat(.equal)) _ = try p.skipInitializer();
+        if (p.at(.l_brace)) try p.skipBalanced();
+        if (!p.eat(.comma)) return p.at(.semi);
+    }
+}
+
+/// [over.match.class.deduct]: the guide of the aggregate `t` for these values, or none.
+fn ofAggregate(p: *Parser, t: u32, args: []const u32) Error!u32 {
+    const u = p.u;
+    const x = u.templateOf(t).*;
+    if (!x.aggregate or args.len == 0 or args.len > 256) return none;
+    for (args) |a| if (u.tree(a).op == .designated) return none;
+    if (p.depth >= Parser.max_depth) return p.failAt(u.decl(t).loc, "templates need each other too deeply", none);
+    const saved = p.*;
+    const late = p.late.len;
+    const mark = u.stack.len;
+    const refused = u.log.refused;
+    u.log.quiet += 1;
+    defer {
+        p.* = saved;
+        p.late.len = late;
+        u.stack.len = mark;
+        u.log.quiet -= 1;
+        u.log.refused = refused;
+    }
+    const outer = try u.newScope(.template, x.lexical, none);
+    const h = try sameParameters(p, x.params, x.nparams, outer);
+    var own = h;
+    own.requires = x.requires;
+    template.clean(p, outer);
+    p.unbound = 1;
+    p.depth += 1;
+    const self = try u.types.templateId(t, try template.identity(p, t));
+    const inner = try members(p, t, self, outer);
+    const good = elements(p, t, inner) catch |e| if (e == error.NoSpace) return e else false;
+    if (!good) return none;
+    var n = u.stack.len - mark;
+    const open = n != 0 and u.types.kind(.of(u.stack.items[u.stack.len - 1])) == .expansion;
+    if (!open) {
+        if (n < args.len) return none;
+        n = @intCast(args.len);
+    }
+    for (0..n) |i| {
+        const ty: Type = .of(u.stack.items[mark + i]);
+        if (u.types.kind(ty) != .array or i >= args.len) continue;
+        // An array by its reference, so that its length can be found.
+        const a = u.tree(args[i]);
+        if (a.op == .braced) {
+            u.stack.items[mark + i] = (try u.types.rref(ty)).raw();
+        } else if (a.op == .string) {
+            u.stack.items[mark + i] = (try u.types.lref(try u.types.withCv(ty, true, false))).raw();
+        } else return none;
+    }
+    const f = try newAggregate(p, t, inner, self, u.stack.items[mark..][0..n]);
+    const o = u.decl(t).*;
+    const g = try template.newTemplate(p, own, o.scope, x.lexical, none, o.loc, .public, .{ .decl = 0, .kind = .function, .defined = true, .pattern = f, .guides = t, .aggregate = true });
+    u.templateOf(g).seen_until = u.decls.len;
+    return g;
+}
+
+/// A guide with parameters of the types `list` (as numbers).
+fn newAggregate(p: *Parser, t: u32, scope: u32, self: Type, list: []const u32) Error!u32 {
+    const u = p.u;
+    var buf: [256]Type = undefined;
+    if (list.len > buf.len) return error.NoSpace;
+    for (list, 0..) |x, i| buf[i] = .of(x);
+    const inner = try u.newScope(.function, scope, none);
+    var ids: [256]u32 = undefined;
+    for (buf[0..list.len], 0..) |ty, i| ids[i] = try u.declare(.{ .kind = .parameter, .loc = u.decl(t).loc, .scope = inner, .ty = ty, .a = @intCast(i), .flags = .{ .pack = u.types.kind(ty) == .expansion } });
+    const l = u.extra.len;
+    _ = try u.extra.addAll(ids[0..list.len]);
+    return newGuide(p, t, inner, try u.types.func(self, buf[0..list.len], .{}), .{ .role = .guide, .params = l, .nparams = @intCast(list.len) });
+}
+
+/// The same for all arguments: `scope` has the names of the class as they are with them.
+fn aggregateFor(p: *Parser, g: u32, self: Type, scope: u32, where: u32) Error!u32 {
+    const u = p.u;
+    const x = u.templateOf(g).*;
+    const mark = u.stack.len;
+    defer u.stack.len = mark;
+    template.clean(p, scope);
+    p.depth += 1;
+    if (!try elements(p, x.guides, scope)) return p.failAt(where, "the members of this class are not understood", none);
+    const list = u.types.params_of(u.decl(x.pattern).ty);
+    var n = u.stack.len - mark;
+    if (list.len == 0 or u.types.kind(list[list.len - 1]) != .expansion) n = @intCast(@min(n, list.len));
+    for (0..@min(n, list.len)) |i| {
+        const ty: Type = .of(u.stack.items[mark + i]);
+        if (u.types.kind(ty) != .array) continue;
+        const k = u.types.kind(u.types.params_of(u.decl(x.pattern).ty)[i]);
+        if (k == .rref) u.stack.items[mark + i] = (try u.types.rref(ty)).raw();
+        if (k == .lref) u.stack.items[mark + i] = (try u.types.lref(try u.types.withCv(ty, true, false))).raw();
+    }
+    return newAggregate(p, x.guides, scope, self, u.stack.items[mark..][0..n]);
 }
 
 // ---- guides from constructors ----
@@ -156,6 +358,7 @@ fn makeAll(p: *Parser, t: u32) Error!void {
     }
     // Without a constructor there is the one without arguments.
     if (!some) {
+        u.templateOf(t).aggregate = true;
         const scope = try u.newScope(.function, outer, none);
         const f = try newGuide(p, t, scope, try u.types.func(self, &.{}, .{}), .{ .role = .guide, .params = u.extra.len, .nparams = 0 });
         try declare(p, t, h, f, .{});
@@ -280,7 +483,9 @@ pub fn instance(p: *Parser, g: u32, args: Args, where: u32) Error!u32 {
     const self = u.decl(try template.classFor(p, t, try classArgs(p, g, args), where)).ty;
     const scope = try template.bind(p, g, x.params, args);
     var f: u32 = undefined;
-    if (x.tokens.empty()) {
+    if (x.aggregate) {
+        f = try aggregateFor(p, g, self, scope, where);
+    } else if (x.tokens.empty()) {
         const inner = try u.newScope(.function, scope, none);
         const l = u.extra.len;
         const copies = u.funcOf(x.pattern).nparams != 0;
@@ -313,7 +518,7 @@ pub fn scoped(p: *Parser, g: u32, args: []const types.Arg, scope: u32) Error!u32
     const u = p.u;
     const x = u.templateOf(g).*;
     const n = u.templateOf(x.guides).nparams;
-    if (x.tokens.empty() or args.len < n) return scope;
+    if ((x.tokens.empty() and !x.aggregate) or args.len < n) return scope;
     const own = try u.types.list(args[0..n]);
     var self: Type = .basic(.dependent);
     if (u.types.argsDependent(own)) {
@@ -398,11 +603,17 @@ fn typedefs(p: *Parser, scope: u32) Error!void {
 fn bodyOf(p: *Parser, r: unit.Range) Error!?u32 {
     const ts = p.u.tokens;
     var depth: u32 = 0;
+    // Of `<`: braces can stand in template arguments of a base.
+    var angles: u32 = 0;
     var i = r.start;
     while (i < r.end) : (i += 1) switch (ts[i].kind) {
         .l_paren, .l_square => depth += 1,
-        .r_paren, .r_square => depth -|= 1,
-        .l_brace => if (depth == 0) return i + 1,
+        .r_paren, .r_square, .r_brace => depth -|= 1,
+        .less => angles += @intFromBool(depth == 0),
+        .greater => angles -|= @intFromBool(depth == 0),
+        .l_brace => if (depth == 0 and angles == 0) return i + 1 else {
+            depth += 1;
+        },
         .semi => if (depth == 0) return null,
         else => {},
     };

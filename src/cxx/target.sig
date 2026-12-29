@@ -125,6 +125,9 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         \\#define __REGISTER_PREFIX__
         \\#define __GCC_ATOMIC_TEST_AND_SET_TRUEVAL 1
         \\#define __GCC_HAVE_DWARF2_CFI_ASM 1
+        \\#define __GCC_DESTRUCTIVE_SIZE 64
+        \\#define __GCC_CONSTRUCTIVE_SIZE 64
+        \\#define __llvm__ 1
         \\#define __ATOMIC_RELAXED 0
         \\#define __ATOMIC_CONSUME 1
         \\#define __ATOMIC_ACQUIRE 2
@@ -238,7 +241,8 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
             try w.writeAll("#define _WIN32 1\n#define __WIN32 1\n#define __WIN32__ 1\n#define WIN32 1\n#define _WIN64 1\n#define __WIN64 1\n#define __WIN64__ 1\n#define WIN64 1\n#define __MINGW32__ 1\n#define __MINGW64__ 1\n#define __MSVCRT__ 1\n#define WINNT 1\n#define __WINNT 1\n#define __WINNT__ 1\n#define _GNU_SOURCE 1\n#define __SEH__ 1\n#define __declspec(a) __attribute__((a))\n#define _cdecl\n#define __cdecl\n#define _stdcall\n#define __stdcall\n#define _fastcall\n#define __fastcall\n#define _thiscall\n#define __thiscall\n");
         },
     }
-    if (!win) try w.writeAll("#define __pic__ 2\n#define __PIC__ 2\n");
+    if (!win) try w.writeAll("#define __pic__ 2\n#define __PIC__ 2\n#define _LP64 1\n#define __LP64__ 1\n");
+    try define(w, "__clang_wide_literal_encoding__", if (win) "\"UTF-16\"" else "\"UTF-32\"");
 
     if (o.exceptions) try w.writeAll("#define __EXCEPTIONS 1\n#define __cpp_exceptions 199711L\n");
     if (o.rtti) try w.writeAll("#define __GXX_RTTI 1\n#define __cpp_rtti 199711L\n");

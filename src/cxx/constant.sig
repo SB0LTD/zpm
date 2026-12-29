@@ -11,6 +11,7 @@ const unit = @import("unit.sig");
 const layout = @import("layout.sig");
 const vectors = @import("vectors.sig");
 const builtins = @import("builtins.sig");
+const overflow = @import("overflow.sig");
 const features = @import("features.sig");
 const parser = @import("parser.sig");
 const exprs = @import("expr.sig");
@@ -19,6 +20,7 @@ const classes = @import("class.sig");
 const traits = @import("traits.sig");
 const template = @import("template.sig");
 const check = @import("check.sig");
+const convert_ = @import("convert.sig");
 const bindings = @import("bindings.sig");
 
 const none = base.none;
@@ -132,7 +134,9 @@ pub fn object(p: *Parser, d: u32) Error!u32 {
 
 pub fn integer(p: *Parser, e: u32) Error!i128 {
     const where = p.u.tree(e).loc;
-    const v = try value(p, e);
+    // A variable stands for its value here, and a class for the integer it converts to.
+    const c = if (p.u.types.kind(p.u.tree(e).ty) == .record) try check.toSwitch(p, e) else try convert_.rvalue(p, e);
+    const v = try value(p, c);
     if (v != .int) return p.failAt(where, "an integer is expected here", none);
     return v.int;
 }
@@ -382,7 +386,7 @@ pub const Runner = struct {
         return v;
     }
 
-    fn store(r: *Runner, i: u32, at: Value, ty: Type, v: Value) Error!void {
+    pub fn store(r: *Runner, i: u32, at: Value, ty: Type, v: Value) Error!void {
         if (at != .address or at.address.base == .string) return r.fail(i, "a constant changes something outside of itself");
         const cells = try r.cellsOf(i, at.address, true);
         const c = try r.find(i, cells, at.address, ty);
@@ -1397,6 +1401,7 @@ pub const Runner = struct {
         const u = p.u;
         const args = u.list(t.b);
         if (builtins.has(b)) return builtins.value(r, i, t, b);
+        if (b == .__builtin_add_overflow or b == .__builtin_sub_overflow or b == .__builtin_mul_overflow) return overflow.value(r, i, t, b);
         switch (b) {
             .__builtin_is_constant_evaluated => return .{ .int = 1 },
             .__builtin_constant_p => {

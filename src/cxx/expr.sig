@@ -361,6 +361,10 @@ fn sizeofPack(p: *Parser, where: u32) Error!u32 {
     if (!x.flags.pack) return p.failAt(where, "'{s}' is no parameter pack", x.name);
     // One of a template that is not instantiated.
     if (x.kind == .parameter and x.b == none) return p.make(.{ .op = .sizeof_pack, .a = d, .ty = try check.sizeType(p), .flags = .{ .dependent = true }, .loc = where });
+    // One that holds the elements of a pack that is not known yet.
+    if (x.kind != .parameter) for (u.types.argsOf(x.args)) |a| if (parser.isExpansion(u, a)) {
+        return p.make(.{ .op = .sizeof_pack, .a = d, .ty = try check.sizeType(p), .flags = .{ .dependent = true }, .loc = where });
+    };
     const count: usize = if (x.kind == .parameter) u.list(x.b).len else u.types.argsOf(x.args).len;
     return integer(p, where, count, try check.sizeType(p));
 }
@@ -582,8 +586,17 @@ fn memberTree(p: *Parser, object: u32, n: *const parser.Name, arrow: bool, where
         else => return p.failAt(n.loc, "'{s}' is no member with a value", n.sym),
     }
     const e = try p.over(.member, where, &.{object}, x);
-    if (n.args != none and u.types.argsDependent(n.args)) u.tree(e).flags.dependent = true;
+    givenArgs(p, e, n.args);
     return e;
+}
+
+/// Tree `e` is a name with template arguments `args`, or none: it depends on what they depend on.
+fn givenArgs(p: *Parser, e: u32, args: types.Args) void {
+    const u = p.u;
+    if (args == none) return;
+    const f = &u.tree(e).flags;
+    f.dependent = f.dependent or u.types.argsDependent(args);
+    f.open_pack = f.open_pack or u.types.argsOpen(args);
 }
 
 // ---- primary expressions ----
@@ -771,7 +784,7 @@ fn construct(p: *Parser, t: Type, where: u32) Error!u32 {
     const l = try u.popList(mark);
     const xs = u.list(l);
     // With one argument it is a cast.
-    if (xs.len == 1 and u.tree(xs[0]).op != .braced and u.tree(xs[0]).op != .expansion and u.types.kind(t) != .record and !u.types.isDependent(t)) {
+    if (xs.len == 1 and u.tree(xs[0]).op != .braced and u.tree(xs[0]).op != .expansion and u.types.kind(t) != .record and u.types.kind(t) != .auto and !u.types.isDependent(t)) {
         return p.over(.cast, where, xs, .{ .op = .cast, .sub = @backingInt(unit.CastKind.functional), .a = xs[0], .ty = t });
     }
     return p.over(.construct, where, xs, .{ .op = .construct, .b = l, .ty = t });
@@ -790,7 +803,7 @@ fn nameTree(p: *Parser, n: *const parser.Name, address: bool) Error!u32 {
     const where = n.loc;
     if (n.dependent(u)) {
         const e = try p.make(.{ .op = .dependent_name, .a = n.qualifier.raw(), .b = n.sym, .c = n.args, .ty = .basic(.dependent), .flags = .{ .dependent = true }, .loc = where });
-        u.tree(e).flags.open_pack = u.types.node(n.qualifier).open_pack;
+        u.tree(e).flags.open_pack = u.types.node(n.qualifier).open_pack or (n.args != none and u.types.argsOpen(n.args));
         return e;
     }
     if (n.ambiguous) return p.failAt(where, "'{s}' could mean several things", n.sym);
@@ -814,12 +827,13 @@ fn nameTree(p: *Parser, n: *const parser.Name, address: bool) Error!u32 {
             return memberTree(p, try thisTree(p, where), n, true, where);
         }
         const e = try p.make(.{ .op = .overloads, .a = l, .b = n.args, .c = n.sym, .ty = .basic(.overloaded), .loc = where, .flags = .{ .qualified = n.qualified } });
-        if (n.args != none and u.types.argsDependent(n.args)) u.tree(e).flags.dependent = true;
+        givenArgs(p, e, n.args);
         return e;
     }
     var d = n.decl;
     switch (u.decl(d).kind) {
-        .field => if (!address and p.this_type != types.no_type) {
+        // Only `&C::m` is a pointer to a member: `&m` is where the member of this object is.
+        .field => if (!(address and n.qualified) and p.this_type != types.no_type) {
             return memberTree(p, try thisTree(p, where), n, true, where);
         },
         .template => {
@@ -828,7 +842,7 @@ fn nameTree(p: *Parser, n: *const parser.Name, address: bool) Error!u32 {
             // A variable template; without arguments it means nothing.
             if (n.args == none) return p.failAt(where, "the template '{s}' needs arguments", n.sym);
             if (u.types.argsDependent(n.args)) {
-                return p.make(.{ .op = .name, .a = d, .b = n.args, .ty = .basic(.dependent), .flags = .{ .dependent = true }, .loc = where });
+                return p.make(.{ .op = .name, .a = d, .b = n.args, .ty = .basic(.dependent), .flags = .{ .dependent = true, .open_pack = u.types.argsOpen(n.args) }, .loc = where });
             }
             d = try template.variableFor(p, d, n.args, where);
         },
@@ -839,7 +853,7 @@ fn nameTree(p: *Parser, n: *const parser.Name, address: bool) Error!u32 {
             // A bound pack of constants.
             const as = u.types.argsOf(u.decl(d).args);
             const i = p.packElement(@intCast(as.len)) orelse return p.placeholder(where);
-            return template.valueOfArg(p, as[i], where);
+            return template.valueOfArg(p, p.elementOf(as[i]), where);
         },
         .parameter => if (u.decl(d).flags.pack) {
             if (u.decl(d).b == none) return p.make(.{ .op = .name, .a = d, .ty = .basic(.dependent), .flags = .{ .dependent = true, .open_pack = true }, .loc = where });

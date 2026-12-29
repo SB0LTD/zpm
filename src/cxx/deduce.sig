@@ -32,6 +32,9 @@ const Deduced = struct {
     packs: u64 = 0,
     /// Parameters, not packs, whose arguments the program wrote.
     written: u64 = 0,
+    /// Of a guide made from a constructor: so many of the parameters are those of the class. `T &&` of
+    /// one of them takes no lvalues.
+    of_class: u32 = 0,
     /// Inside an expansion: elements are added, not compared.
     expanding: bool = false,
     /// Packs may differ from what they were given explicitly only by getting longer.
@@ -110,6 +113,7 @@ fn packsIn(d: *const Deduced, ty: Type) u64 {
         .member_ptr => packsIn(d, n.a) | packsIn(d, .of(n.b)),
         .member_of => packsIn(d, n.a) | (if (n.hi != none) packsInArgs(d, n.hi) else 0),
         .array, .vector => packsIn(d, n.a) | (if (n.flags.by_expr) packsInTree(d, n.b) else 0),
+        .bitint => packsInTree(d, n.b),
         .decltype_ => 0,
         .trait => packsInArgs(d, n.b),
         else => packsIn(d, n.a),
@@ -195,6 +199,12 @@ fn unify(d: *Deduced, pattern: Type, given: Type, more: bool) Error!bool {
             if (g.flags.by_expr) return d.put(q.index, q.pack, .{ .kind = .expr, .x = g.b, .ty = .basic(.dependent) });
             return d.put(q.index, q.pack, .{ .kind = .value, .ty = .basic(if (u.target.longSize() == 8) .ulong else .ullong), .lo = g.b });
         },
+        .bitint => {
+            if (n.flags.unsigned != g.flags.unsigned or !n.flags.by_expr) return false;
+            const q = valueParam(d, n.b) orelse return true;
+            if (g.flags.by_expr) return d.put(q.index, q.pack, .{ .kind = .expr, .x = g.b, .ty = .basic(.dependent) });
+            return d.put(q.index, q.pack, .{ .kind = .value, .ty = .basic(if (u.target.longSize() == 8) .ulong else .ullong), .lo = g.b });
+        },
         .func => {
             if (n.cv != g.cv or n.flags.ref != g.flags.ref or n.flags.variadic != g.flags.variadic) return false;
             if (n.flags.noexcept and !g.flags.noexcept) return false;
@@ -237,6 +247,8 @@ fn expand(d: *Deduced, pattern: Type, gs: []const Type) Error!bool {
 fn unifyTemplate(d: *Deduced, n: *const types.Node, given: Type) Error!bool {
     const u = d.p.u;
     const t = &u.types;
+    // An alias that waits for the elements of a pack: nothing is deduced from it.
+    if (u.decl(n.b).kind == .template and u.templateOf(n.b).kind == .alias) return true;
     var from: u32 = none;
     var args: types.Args = 0;
     switch (t.kind(given)) {
@@ -540,6 +552,7 @@ fn isSettled(d: *const Deduced, ty: Type) bool {
         },
         .member_ptr => isSettled(d, n.a) and isSettled(d, .of(n.b)),
         .array, .vector => isSettled(d, n.a) and (!n.flags.by_expr or isTreeSettled(d, n.b)),
+        .bitint => isTreeSettled(d, n.b),
         .expansion => false,
         // Nothing is deduced from these in any case.
         .member_of, .decltype_, .trait, .dependent => true,
@@ -579,7 +592,7 @@ pub fn deduceCall(p: *Parser, t: u32, written: types.Args, args: []const u32, wh
     const x = u.templateOf(t).*;
     if (x.kind != .function or x.pattern == none) return null;
     const ty = u.decl(x.pattern).ty;
-    var d: Deduced = .{ .p = p, .depth = x.depth };
+    var d: Deduced = .{ .p = p, .depth = x.depth, .of_class = if (x.guides != none) u.templateOf(x.guides).nparams else 0 };
     if (!try explicit(&d, t, written)) return null;
     const n = u.types.params_of(ty).len;
     var i: usize = 0;
@@ -641,6 +654,14 @@ fn fromArgument(d: *Deduced, parameter: Type, e: u32) Error!bool {
     if (x.op == .braced) {
         // std::initializer_list<T> or T[N] from the elements; otherwise nothing.
         const r = t.deref(pattern);
+        if (t.kind(r) == .array) {
+            const n = t.node(r).*;
+            const count = u.list(x.b).len;
+            for (0..count) |i| if (!try fromArgument(d, n.a, u.list(x.b)[i])) return false;
+            if (n.flags.unknown or !n.flags.by_expr) return true;
+            const q = valueParam(d, n.b) orelse return true;
+            return d.put(q.index, q.pack, .{ .kind = .value, .ty = .basic(if (u.target.longSize() == 8) .ulong else .ullong), .lo = count });
+        }
         if (t.kind(r) != .template_id or !traits.isInitializerListTemplate(p, t.node(r).b)) return true;
         const as = t.argsOf(t.node(r).hi);
         if (as.len != 1 or as[0].kind != .type) return true;
@@ -667,7 +688,7 @@ fn fromArgument(d: *Deduced, parameter: Type, e: u32) Error!bool {
     if (t.isRef(pattern)) {
         const r = t.node(pattern).a;
         // T&& of a template parameter: lvalues give a reference.
-        const forwarding = t.kind(pattern) == .rref and t.kind(r) == .param and !r.hasCv() and t.node(r).b >> 16 == d.depth;
+        const forwarding = t.kind(pattern) == .rref and t.kind(r) == .param and !r.hasCv() and t.node(r).b >> 16 == d.depth and (t.node(r).b & 0xffff) >= d.of_class;
         if (forwarding and x.category == .lvalue) {
             given = try t.lref(given);
         }
