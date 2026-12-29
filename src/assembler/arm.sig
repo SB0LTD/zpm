@@ -40,6 +40,11 @@ pub const State = struct {
     // The function between .fnstart and .fnend.
     start: u32 = none,
     cantunwind: bool = false,
+    /// Of `.personality`: the function that reads what follows `.handlerdata`. `extab`: the entry
+    /// that `.handlerdata` has begun; `back`: the sections to return to behind it.
+    personality: u32 = none,
+    extab: u32 = none,
+    back: [2]u32 = .{ none, none },
     /// What undoes each of the directives, in their order.
     ops: [128]u8 = @splat(0),
     ops_len: u32 = 0,
@@ -2712,6 +2717,8 @@ fn unwind(a: *Asm, w: []const u8, l: *Lex) Error!bool {
         if (!a.elf()) return a.unsupported("{s} is for ELF", .{w});
         s.start = try a.here();
         s.cantunwind = false;
+        s.personality = none;
+        s.extab = none;
         s.ops_len = 0;
         s.groups_len = 0;
         return true;
@@ -2779,8 +2786,17 @@ fn unwind(a: *Asm, w: []const u8, l: *Lex) Error!bool {
                 try o.move(a, 0 -% try a.absolute(l));
             }
         },
+        6 => {
+            s.personality = try a.symbol(try a.name(l));
+            return true;
+        },
+        8 => {
+            try handlerData(a);
+            return true;
+        },
         else => return a.unsupported("{s} is not supported", .{w}),
     }
+    if (s.extab != none) return a.fail("{s} behind .handlerdata", .{w});
     if (s.groups_len == s.groups.len or o.n > s.ops.len - s.ops_len) return a.fail("the unwind table of this function is too long", .{});
     s.groups[s.groups_len] = s.ops_len;
     s.groups_len += 1;
@@ -2809,12 +2825,10 @@ fn enterTable(a: *Asm, start: []const u8, kind: u32, flags: u64) Error!u32 {
     try a.alignTo(4, 0, 1, 0);
     return i;
 }
-fn writeUnwind(a: *Asm) Error!void {
+/// The operations, the last directive first, filled up with "finish"; how many there are.
+fn operations(a: *const Asm, ops: *[132]u8) usize {
     const s = &a.arm;
-    const cur = a.cur;
-    const previous = a.previous;
-    // The operations, the last directive first, filled up with "finish".
-    var ops: [132]u8 = @splat(0xb0);
+    ops.* = @splat(0xb0);
     var n: usize = 0;
     var g = s.groups_len;
     var end = s.ops_len;
@@ -2825,10 +2839,37 @@ fn writeUnwind(a: *Asm) Error!void {
         n += end - from;
         end = from;
     }
+    return n;
+}
+/// The entry for a function with a personality function of its own. What the source writes next
+/// belongs to it, up to `.fnend`.
+fn handlerData(a: *Asm) Error!void {
+    const s = &a.arm;
+    if (s.personality == none) return a.unsupported(".handlerdata is supported behind .personality only", .{});
+    if (s.extab != none or s.cantunwind) return a.fail(".handlerdata is not expected here", .{});
+    var ops: [132]u8 = undefined;
+    const n = operations(a, &ops);
+    s.back = .{ a.cur, a.previous };
+    _ = try enterTable(a, ".ARM.extab", 1, 2);
+    s.extab = try a.here();
+    try prel31(a, s.personality);
+    // The number of further words, and then the operations.
+    const words = n / 4;
+    try a.int((@as(u32, @intCast(words)) << 24) | (@as(u32, ops[0]) << 16) | (@as(u32, ops[1]) << 8) | ops[2], 4);
+    for (0..words) |k| try a.int(std.mem.readInt(u32, ops[3 + (4 * k) ..][0..4], .big), 4);
+}
+fn writeUnwind(a: *Asm) Error!void {
+    const s = &a.arm;
+    if (s.personality != none and s.extab == none) try handlerData(a);
+    const own = s.extab != none;
+    const cur = if (own) s.back[0] else a.cur;
+    const previous = if (own) s.back[1] else a.previous;
+    var ops: [132]u8 = undefined;
+    const n = operations(a, &ops);
     if (s.cantunwind and n != 0) return a.fail(".cantunwind with .save, .pad or .setfp", .{});
-    const long = n > 3;
-    var table: u32 = none;
-    if (long) {
+    const long = n > 3 or own;
+    var table: u32 = s.extab;
+    if (long and !own) {
         _ = try enterTable(a, ".ARM.extab", 1, 2);
         table = try a.here();
         const words = (n - 2 + 3) / 4;
@@ -2841,7 +2882,7 @@ fn writeUnwind(a: *Asm) Error!void {
     const x = a.sections.at(i);
     if (x.link_symbol == none) x.link_symbol = s.start;
     try prel31(a, s.start);
-    if (!s.cantunwind) {
+    if (!s.cantunwind and !own) {
         // Keeps the function that reads this entry in the program: R_ARM_NONE.
         const y = try a.symbol(if (long) "__aeabi_unwind_cpp_pr1" else "__aeabi_unwind_cpp_pr0");
         try a.fixup(.raw, 4, try a.refer(y), 0, 0);
@@ -3241,6 +3282,46 @@ test "unwind tables" {
     // sp = r11 (9b), sp -= 4 (40), sp += 8 (01), pop {r0} (b1 01), pop {r4, r6} (80 05).
     // The table begins with 81 and the number of words after the first.
     try testing.expectEqualSlices(u8, "\x40\x9b\x02\x81" ++ "\x80\x01\xb1\x01" ++ "\xb0\xb0\xb0\x05" ++ "\x00\x00\x00\x00", extab.bytes);
+}
+
+test "unwind table with a personality function" {
+    const source =
+        \\f:
+        \\  .fnstart
+        \\  .save {r4, r11, lr}
+        \\  .pad #4
+        \\  bx lr
+        \\  .personality __gxx_personality_v0
+        \\  .handlerdata
+        \\  .byte 255
+        \\  .p2align 2
+        \\  .long _ZTIi(TARGET2)
+        \\  .fnend
+        \\  bx lr
+    ;
+    const x = try assembled(source, a32_elf);
+    // Behind the table the code goes on where it was.
+    try testing.expectEqual(@as(usize, 8), x.sections[0].bytes.len);
+    var found: u32 = 0;
+    for (x.sections, 0..) |*s, k| {
+        const list = x.relocsOf(@intCast(k));
+        if (eql(u8, s.name, ".ARM.extab")) {
+            found |= 1;
+            // sp += 4 (00), pop {r4, r11, r14} (84 81), and no more words; then the data.
+            try testing.expectEqualSlices(u8, "\x00\x00\x00\x00" ++ "\x81\x84\x00\x00" ++ "\xff\x00\x00\x00" ++ "\x00\x00\x00\x00", s.bytes);
+            try testing.expectEqual(@as(usize, 2), list.len);
+            try testing.expectEqual(@as(u32, 42), list[0].kind);
+            try testing.expectEqual(@as(u32, 41), list[1].kind);
+        }
+        if (eql(u8, s.name, ".ARM.exidx")) {
+            found |= 2;
+            // Both words are addresses: the function and its entry.
+            try testing.expectEqual(@as(usize, 2), list.len);
+            for (list) |r| try testing.expectEqual(@as(u32, 42), r.kind);
+        }
+    }
+    try testing.expectEqual(@as(u32, 3), found);
+    try testing.expect(x.find("__aeabi_unwind_cpp_pr0") == null);
 }
 
 test "directives and what musl and libunwind write" {
