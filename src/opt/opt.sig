@@ -18,6 +18,8 @@ pub const select = @import("select.sig");
 pub const regalloc = @import("regalloc.sig");
 pub const emit = @import("emit.sig");
 pub const arm64 = @import("arm64.sig");
+pub const bpf = @import("bpf.sig");
+pub const softfloat = @import("softfloat.sig");
 pub const print = @import("print.sig");
 pub const testing = @import("testing.sig");
 
@@ -112,6 +114,10 @@ test {
     _ = emit;
     _ = arm64;
     _ = arm64.as;
+    _ = bpf;
+    _ = bpf.as;
+    _ = softfloat;
+    _ = @import("bpf_testing.sig");
     _ = print;
     _ = testing;
 }

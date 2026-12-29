@@ -617,6 +617,7 @@ fn step(p: *Pass, v: V) Error!bool {
                             i.imm = n;
                             return true;
                         }
+                        if (f.cheap_div) return false;
                         return divByConst(p, v, @bitCast(ir.zeroExtend(y, bits)));
                     },
                     .urem => {
@@ -628,7 +629,7 @@ fn step(p: *Pass, v: V) Error!bool {
                                 i.imm = m;
                                 return true;
                             }
-                        } else if (y != 0) {
+                        } else if (y != 0 and !f.cheap_div) {
                             // x - x / y * y
                             const q = try f.before(v, .{ .op = .udiv, .ty = i.ty, .a = i.a, .imm = y });
                             _ = try step(p, q);

@@ -474,6 +474,8 @@ pub const Func = struct {
     /// Bytes at the bottom of the frame for stack arguments of calls.
     out_args: u32 = 0,
     has_call: bool = false,
+    /// A division costs what a multiplication costs: leave it one.
+    cheap_div: bool = false,
 
     pub fn init(s: *Scratch, caps: Caps) Error!Func {
         return .{

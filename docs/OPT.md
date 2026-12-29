@@ -32,15 +32,18 @@ can retry or take another way.
 | `emit.sig` | block layout, parallel moves; x86-64: frame, instructions |
 | `arm64.sig` | ARM64: addresses and constants made to fit, selection, frame, pairs of loads and stores, instructions |
 | `arm64_asm.sig` | ARM64: encoding |
+| `bpf.sig`, `bpf_asm.sig` | BPF (Solana's sBPF version 3 and the Linux kernel's eBPF): selection for ten registers and two operands, output, encoding, decoding |
+| `softfloat.sig` | processors without floating point: f32 and f64 become integers, their operations calls of compiler_rt |
 
 ## Tests
 
 `testing.sig` writes random programs, runs them in an interpreter as written, again after every
 pass, and once more on a simulated processor after code generation. All must agree on the result,
 on memory and on every call. Every program goes through both processors. `sig build test-opt` runs 300 of them.
+`bpf_testing.sig` does the same for BPF, on the bytes, after the checks of Solana's loader.
 
 ## Not there yet
 
-- Other processors than x86-64 and ARM64.
+- Other processors than x86-64, ARM64 and BPF.
 - Vector shifts, comparisons and minimum/maximum; loops with more than one block.
 - 128-bit values: the front end splits an integer into two halves. There is no 16-byte atomic.
