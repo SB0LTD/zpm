@@ -1329,13 +1329,21 @@ fn E(comptime Sink: type) type {
                     const c = f.call(v);
                     const ar = f.args(v);
                     var k: usize = 0;
+                    // Inline assembly may want something in r1, which far places take on the way.
+                    var late = false;
                     while (k < ar.len) : (k += 2) {
                         const loc: ir.Loc = @bitCast(ar[k + 1]);
                         const at = f.typeOf(ar[k]);
+                        if (loc.kind == .gp and loc.n == t1 and i.a == none and e.size >= 1 << 18) {
+                            late = true;
+                            try e.move(.{ .reg = lr }, ar[k], at);
+                            continue;
+                        }
                         try e.move(if (loc.kind == .stack) argument(sp, loc.n, at) else .{ .reg = ra.regOf(Target, ar[k + 1]) }, ar[k], at);
                     }
                     if (i.a != none) try e.move(.{ .reg = lr }, i.a, .i64);
                     try e.flush();
+                    if (late) try e.two(.lgr, t1, lr);
                     if (i.a != none) try e.two(.basr, lr, lr) else try e.out(.{ .op = .call, .aux = i.aux });
                     if (e.place(v)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[0]) }, whole64(ty));
                     if (i.next != none and f.insts[i.next].op == .callres) {
