@@ -129,6 +129,8 @@ pub const Op = enum(u8) {
     cmpldi,
     cror, // d <- a | b, bits of the conditions
     crnor,
+    crxor, // the bit is 0 when a is b
+    creqv, // the bit is 1 when a is b
     mfocrf, // cr0 into its place in d
     mfcr,
     mtcrf, // all of them from a
@@ -378,6 +380,8 @@ pub fn info(op: Op) Enc {
         .cmpldi => e(.cmpli, .x64, p(10, 0) | (1 << 21)),
         .cror => e(.cr, .i, p(19, 449)),
         .crnor => e(.cr, .i, p(19, 33)),
+        .crxor => e(.cr, .i, p(19, 193)),
+        .creqv => e(.cr, .i, p(19, 289)),
         // Older processors read the bit that says "one field" as nothing and give all of them.
         .mfocrf => e(.to, .i, p(31, 19) | (1 << 20) | (0x80 << 12)),
         .mfcr => e(.to, .i, p(31, 19)),
@@ -741,6 +745,8 @@ const f0 = vec;
 test "words" {
     const t = [_]struct { M, u32 }{
         .{ .{ .op = .mflr, .d = 0 }, 0x7c0802a6 },
+        .{ .{ .op = .crxor, .d = 6, .a = 6, .b = 6 }, 0x4cc63182 },
+        .{ .{ .op = .creqv, .d = 6, .a = 6, .b = 6 }, 0x4cc63242 },
         .{ .{ .op = .mtlr, .a = 0 }, 0x7c0803a6 },
         .{ .{ .op = .mtctr, .a = 12 }, 0x7d8903a6 },
         .{ .{ .op = .blr }, 0x4e800020 },

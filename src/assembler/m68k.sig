@@ -205,7 +205,12 @@ const Inst = struct {
                 try i.index(p, g);
             },
             .pc => {
-                if (p.m.base != words.no_reg or p.m.pc) return i.a.fail("an address has only one base", .{});
+                if (p.m.pc or (p.m.base != words.no_reg and p.m.index != words.no_reg)) return i.a.fail("an address has only one base", .{});
+                // `(%a0,%pc)`: what stands in front was the index.
+                if (p.m.base != words.no_reg) {
+                    p.m.index = p.m.base;
+                    p.m.base = words.no_reg;
+                }
                 p.m.pc = true;
             },
             else => return i.a.fail("this register cannot be part of an address", .{}),
@@ -347,7 +352,10 @@ const Inst = struct {
     /// Where the expression that begins at `from` ends.
     fn stop(s: []const u8, from: usize) usize {
         var depth: u32 = 0;
-        const end = for (s[from..], from..) |c, k| switch (c) {
+        var quoted = false;
+        const end = for (s[from..], from..) |c, k| if (quoted or c == '"') {
+            if (c == '"') quoted = !quoted;
+        } else switch (c) {
             '(' => {
                 if (depth == 0 and k > from and (core.isIdent(s[k - 1]) or s[k - 1] == ')')) break k;
                 depth += 1;
@@ -688,7 +696,7 @@ fn one(i: *Inst, op: words.Op, f: F, size: ?Size, rest: bool) Error!void {
         },
         .one => return i.put(.{ .op = op, .size = z, .d = try simple(i) }),
         .two, .lea => {
-            const s = try simple(i);
+            const s = if (op == .lea) try addressed(i) else try simple(i);
             try i.comma();
             const d = try simple(i);
             return i.put(.{ .op = op, .size = if (f == .lea) .l else z, .s = s, .d = d });
@@ -700,7 +708,7 @@ fn one(i: *Inst, op: words.Op, f: F, size: ?Size, rest: bool) Error!void {
             try i.comma();
             return i.put(.{ .op = op, .s = .{ .imm = @as(i8, @truncate(v)) }, .d = .{ .reg = try i.data(&try i.operand()) } });
         },
-        .pea => return i.put(.{ .op = op, .s = try simple(i) }),
+        .pea => return i.put(.{ .op = op, .s = try addressed(i) }),
         .long => return i.put(.{ .op = op, .d = try simple(i) }),
         .ext => {
             const o: words.Op = if (op == .extbl) (if (size == null or z == .l) .extbl else return a.fail("this instruction has 32 bits", .{})) else switch (z) {
@@ -761,7 +769,7 @@ fn one(i: *Inst, op: words.Op, f: F, size: ?Size, rest: bool) Error!void {
         },
         .jump => {
             if (size != null) return a.fail("this instruction has no size", .{});
-            return i.put(.{ .op = op, .d = try simple(i) });
+            return i.put(.{ .op = op, .d = try addressed(i) });
         },
         .link => {
             const g = try simple(i);
@@ -855,6 +863,11 @@ fn simple(i: *Inst) Error!Ea {
     const o = try i.operand();
     if (o.list != 0 or o.low != null or o.special != null or o.field != null) return i.a.fail("the instruction cannot have this operand", .{});
     return o.ea;
+}
+/// An operand whose address is meant. A symbol that inline assembly puts here has a `#` in front.
+fn addressed(i: *Inst) Error!Ea {
+    const o = try simple(i);
+    return if (o == .name) .{ .mem = .{ .sym = o.name.sym, .how = o.name.how } } else o;
 }
 
 fn floatOperandOf(i: *Inst, size: ?Size) Error!Operand {

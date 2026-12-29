@@ -347,6 +347,10 @@ pub const Out = struct {
                 try o.word(@as(u16, @bitCast(@as(i16, @intCast(m.disp)))));
                 return 0o72;
             }
+            if (!symbolic and m.index != no_reg and fits8(m.disp)) {
+                try o.word(try indexOf(m) | @as(u8, @bitCast(@as(i8, @intCast(m.disp)))));
+                return 0o73;
+            }
             var x: u32 = 0x0130;
             if (m.index == no_reg) x |= 0x40 else x |= try indexOf(m);
             try o.word(x);

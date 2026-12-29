@@ -1027,6 +1027,10 @@ test "68020" {
         .{ "bne.l 1f; 1:", "\x66\xff\x00\x00\x00\x04" },        .{ "fbeq 1f; nop; 1:", "\xf2\x81\x00\x04\x4e\x71" },
         .{ "1: dbra %d0,1b", "\x51\xc8\xff\xfe" },              .{ "fbne.l 1f; 1:", "\xf2\xce\x00\x00\x00\x04" },
         .{ "move.b 0x10.w,%d0", "\x10\x38\x00\x10" },           .{ "move.b (0x10).w,%d0", "\x10\x38\x00\x10" },
+        .{ "jsr (%pc, %a0)", "\x4e\xbb\x88\x00" },              .{ "lea (%a0, %pc), %a0", "\x41\xfb\x88\x00" },
+        .{ "lea.l (%pc), %a1", "\x43\xfa\x00\x00" },            .{ "move.l %a1, (%a0, 64)", "\x21\x49\x00\x40" },
+        .{ "movem.l %d0 - %a7, (%a0)", "\x48\xd0\xff\xff" },    .{ "movem.l %d2-%d5, -(%sp) // sp -= 16", "\x48\xe7\x3c\x00" },
+        .{ "move.l 16+4(%sp), %a0", "\x20\x6f\x00\x14" },
     };
     for (all) |x| try expectBytes(x[1], x[0], m68k_elf);
     try expectKinds(&.{
@@ -1055,6 +1059,13 @@ test "68020" {
         .{ ".long x", 1, 0 },
         .{ ".word x", 2, 0 },
         .{ ".long x-.", 4, 0 },
+        // How a program without a table finds its own functions.
+        .{ "lea x - . - 8, %a0", 4, -6 },
+        .{ "lea #x - . - 8, %a0", 4, -6 },
+        .{ "pea x-.", 4, 2 },
+        .{ "move.l #x-.,%d0", 4, 2 },
+        .{ "move.l x-.,%d0", 4, 2 },
+        .{ "lea (x-.,%a1),%a0", 4, 4 },
     }, m68k_elf);
     _ = try whole("f: .cfi_startproc; link.w %fp,#0; .cfi_def_cfa 14,8; .cfi_offset 14,-8; jsr g; unlk %fp; .cfi_def_cfa %sp,4; rts; .cfi_endproc; .even; .align 4; .globl f; .type f,@function", m68k_elf);
     for ([_][]const u8{ "move.b %a0,%d0", "movem.b %d0,(%a0)", "lea %d0,%a0", "asl.l #9,%d0", "bra.s 1f; 1:", "bra 4", "move.l ([4,%a0]),%d0", "moveq #300,%d0", "fmove.d #1,%fp0", "fsin.x %fp0", "vadd %d0", "add.l (%a0,%d0*3),%d1", "mulu.l %d1,%d0:%d0", "cas.l %a0,%d0,(%a1)", ".cpu 68000" }) |x| try refused(x, m68k_elf);
