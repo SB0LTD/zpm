@@ -31,12 +31,18 @@ pub const Options = struct {
     small: bool = false,
     /// The processor jumps through tables (`table`).
     tables: bool = false,
+    /// The processor has `mask` and `blend`, and `smin` to `umax` for elements under 32 bits, and
+    /// with `mul32` for those of 32 bits.
+    masks: bool = false,
+    /// `mask` for integers of 64 bits (SSE4.2).
+    cmp64: bool = false,
 };
 
 const max_insts = 48;
 const max_unroll = 4;
 
-const Kind = enum { index, next, cond, end, sum, load, store, op };
+/// `ask`: a comparison that says which of two values an element gets.
+const Kind = enum { index, next, cond, end, sum, load, store, ask, op };
 const Access = struct { v: V, base: V, off: i64, write: bool };
 
 const Loop = struct {
@@ -54,7 +60,7 @@ const Loop = struct {
     elem: Ty = .void, // an integer of the elements' size
     acc: [16]Access = undefined,
     na: usize = 0,
-    sums: [4]struct { phi: V, op: V } = undefined,
+    sums: [4]struct { phi: V, op: V, ask: V } = undefined,
     ns: usize = 0,
 
     fn at(l: *const Loop, x: V) ?usize {
@@ -159,11 +165,13 @@ fn understand(l: *Loop, o: Options) bool {
                 switch (d.op) {
                     .add, .@"or", .xor, .@"and" => if (!i.ty.isInt()) return false,
                     .fadd, .fmul => if (!d.flags.fast) return false,
+                    .select => if (extreme(f, r) == null or d.c == none) return false,
                     else => return false,
                 }
+                const pick = d.op == .select;
                 if (i.ty.size() < 4 or d.b == none or d.ty != i.ty) return false;
-                if ((d.a == w) == (d.b == w)) return false;
-                l.sums[l.ns] = .{ .phi = w, .op = r };
+                if (if (pick) (d.b == w) == (d.c == w) else (d.a == w) == (d.b == w)) return false;
+                l.sums[l.ns] = .{ .phi = w, .op = r, .ask = if (pick) d.a else none };
                 l.ns += 1;
                 k.* = .sum;
             },
@@ -191,6 +199,18 @@ fn understand(l: *Loop, o: Options) bool {
                 if (!l.sized(i.ty) or !(i.ty == .i16 or (i.ty == .i32 and o.mul32))) return false;
                 k.* = .op;
             },
+            .icmp, .fcmp => {
+                if (!o.masks or !l.sized(i.ty) or (i.op == .fcmp and i.b == none)) return false;
+                if (i.ty == .i64 and !o.cmp64) return false;
+                k.* = .ask;
+            },
+            .select, .zext => {
+                // By a comparison of elements of the same size; the end of the loop is none.
+                if (!o.masks or !l.sized(i.ty) or i.a == t.a or !l_in(l, i.a)) return false;
+                const d = f.insts[i.a].op;
+                if (d != .icmp and d != .fcmp) return false;
+                k.* = .op;
+            },
             .fadd, .fsub, .fmul, .fdiv, .fma, .fmin, .fmax => {
                 if (!l.sized(i.ty)) return false;
                 k.* = .op;
@@ -212,8 +232,11 @@ fn understand(l: *Loop, o: Options) bool {
             if (p.* == none) continue;
             if (p.* == l.index and k != .next and !(k == .load and n < 2) and !(k == .store and n < 2)) return false;
             if (p.* == l.next and k != .cond and k != .index) return false;
+            const op = f.insts[w].op;
+            if (l.at(p.*)) |q| if (l.kind[q] == .ask and (n != 0 or (op != .select and op != .zext))) return false;
             for (l.sums[0..l.ns]) |q| {
-                if (p.* == q.phi and w != q.op) return false;
+                if (p.* == q.phi and w != q.op and w != q.ask) return false;
+                if (p.* == q.ask and w != q.op) return false;
                 if (p.* == q.op and w != q.phi) return false;
             }
         }
@@ -224,6 +247,28 @@ fn understand(l: *Loop, o: Options) bool {
         if (sameBase(f, x1.base, x2.base)) |d| if (x1.off +% d != x2.off) return false;
     };
     return true;
+}
+/// Which of `smin` to `umax` the select `v` of two integers is.
+fn extreme(f: *const Func, v: V) ?ir.Op {
+    const i = &f.insts[v];
+    const c = &f.insts[i.a];
+    if (c.op != .icmp or c.ty != i.ty) return null;
+    const second = struct {
+        fn is(g: *const Func, t: *const Inst, x: V) bool {
+            if (t.b != none) return t.b == x;
+            const n = g.constOf(x) orelse return false;
+            return n == t.imm;
+        }
+    };
+    const straight = c.a == i.b and second.is(f, c, i.c);
+    if (!straight and !(c.a == i.c and second.is(f, c, i.b))) return null;
+    return switch (if (straight) c.cc else c.cc.invert()) {
+        .slt, .sle => .smin,
+        .sgt, .sge => .smax,
+        .ult, .ule => .umin,
+        .ugt, .uge => .umax,
+        .eq, .ne => null,
+    };
 }
 fn l_in(l: *const Loop, x: V) bool {
     return x != none and l.f.insts[x].block == l.b;
@@ -297,7 +342,7 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
     const size: i64 = l.elem.size();
     const lanes: i64 = @divExact(@as(i64, o.bytes), size);
     var work: usize = 0;
-    for (l.kind[0..l.n]) |k| work += @intFromBool(k == .load or k == .op);
+    for (l.kind[0..l.n]) |k| work += @intFromBool(k == .load or k == .op or k == .ask);
     const unroll: usize = if (work <= 5) 4 else if (work <= 10) 2 else 1;
     const step = lanes * @as(i64, @intCast(unroll));
 
@@ -377,7 +422,8 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
             // -0 changes nothing, but 0 may turn -0 into 0: allowed where order is free.
             else => 0,
         };
-        const id = if (idle == 0) try e.con(ty, 0) else try e.add(.{ .op = .splat, .ty = ty, .from = d.ty, .a = try e.con(d.ty, idle) });
+        // What the loop begins with is never better than the result.
+        const id = if (d.op == .select) try e.add(.{ .op = .splat, .ty = ty, .from = d.ty, .a = try e.get(sums[k], d.ty) }) else if (idle == 0) try e.con(ty, 0) else try e.add(.{ .op = .splat, .ty = ty, .from = d.ty, .a = try e.con(d.ty, idle) });
         for (0..unroll) |u| {
             parts[k][u] = try f.newSlot(o.bytes, @intCast(@ctz(o.bytes)));
             try e.set(parts[k][u], ty, id);
@@ -393,7 +439,8 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
         w.loc = i.loc;
         const ty = if (i.ty == .void or i.ty.isVec()) Ty.void else Ty.vec(i.ty, o.bytes);
         switch (k) {
-            .index, .next, .cond, .end => {},
+            // Asked where it is used.
+            .index, .next, .cond, .end, .ask => {},
             .sum => for (l.sums[0..l.ns], 0..) |q, n| if (q.phi == v) {
                 for (0..unroll) |u| m[u] = try w.get(parts[n][u], ty);
             },
@@ -417,6 +464,23 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
             .op => {
                 if (i.op == .iconst or i.op == .slot) continue;
                 for (0..unroll) |u| {
+                    if (i.op == .select or i.op == .zext) {
+                        if (i.op == .select) if (extreme(f, v)) |op| if (i.ty.size() < 4 or (i.ty == .i32 and o.mul32)) {
+                            m[u] = try w.two(op, ty, try operand(l, &e, map, i.b, u, i.ty, o), try operand(l, &e, map, i.c, u, i.ty, o));
+                            continue;
+                        };
+                        const c = f.insts[i.a];
+                        const x = try operand(l, &e, map, c.a, u, c.ty, o);
+                        const y = if (c.b == none)
+                            try e.add(.{ .op = .splat, .ty = Ty.vec(c.ty, o.bytes), .from = c.ty, .a = try e.con(c.ty, c.imm) })
+                        else
+                            try operand(l, &e, map, c.b, u, c.ty, o);
+                        const q = try ask(&w, &e, c.cc, c.ty, o.bytes, x, y);
+                        const yes = if (i.op == .zext) try splatOf(&e, i.ty, o.bytes, 1) else try operand(l, &e, map, i.b, u, i.ty, o);
+                        const no = if (i.op == .zext) try e.con(ty, 0) else try operand(l, &e, map, i.c, u, i.ty, o);
+                        m[u] = try w.add(.{ .op = .blend, .ty = ty, .a = q.mask, .b = if (q.not) no else yes, .c = if (q.not) yes else no });
+                        continue;
+                    }
                     if (i.op == .mul and i.b == none and i.imm > 1) {
                         // By 2^n + 1 or 2^n: cheaper than a multiplication.
                         const x = try operand(l, &e, map, i.a, u, i.ty, o);
@@ -462,11 +526,18 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
         const d = f.insts[q.op];
         const ty = Ty.vec(d.ty, o.bytes);
         var x = try e.get(parts[k][0], ty);
-        for (1..unroll) |u| x = try e.add(.{ .op = d.op, .ty = ty, .flags = d.flags, .a = x, .b = try e.get(parts[k][u], ty) });
+        const best = if (d.op == .select) extreme(f, q.op) else null;
+        for (1..unroll) |u| {
+            const y = try e.get(parts[k][u], ty);
+            x = if (best) |op| try better(&e, op, d.ty, ty, x, y, o) else try e.add(.{ .op = d.op, .ty = ty, .flags = d.flags, .a = x, .b = y });
+        }
         var r = try e.get(slot, d.ty);
         for (0..@intCast(lanes)) |n| {
             const y = try e.add(.{ .op = .extract, .ty = d.ty, .from = ty, .a = x, .imm = @intCast(n) });
-            r = try e.add(.{ .op = d.op, .ty = d.ty, .flags = d.flags, .a = r, .b = y });
+            r = if (best) |op|
+                try e.add(.{ .op = .select, .ty = d.ty, .a = try e.add(.{ .op = .icmp, .ty = d.ty, .cc = sense(op), .a = r, .b = y }), .b = r, .c = y })
+            else
+                try e.add(.{ .op = d.op, .ty = d.ty, .flags = d.flags, .a = r, .b = y });
         }
         try e.set(slot, d.ty, r);
     }
@@ -476,4 +547,68 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
 fn operand(l: *const Loop, e: *Out, map: []const [max_unroll]V, x: V, u: usize, ty: Ty, o: Options) Error!V {
     if (l.at(x)) |k| if (l.f.insts[x].op != .iconst and l.f.insts[x].op != .slot) return map[k][u];
     return e.add(.{ .op = .splat, .ty = Ty.vec(ty, o.bytes), .from = ty, .a = try e.outer(l, x) });
+}
+
+fn splatOf(e: *Out, ty: Ty, bytes: u8, x: i64) Error!V {
+    return e.add(.{ .op = .splat, .ty = Ty.vec(ty, bytes), .from = ty, .a = try e.con(ty, ir.signExtend(x, ty.bits())) });
+}
+/// The comparison that `op`'s first operand wins.
+fn sense(op: ir.Op) ir.Cc {
+    return switch (op) {
+        .smin => .slt,
+        .smax => .sgt,
+        .umin => .ult,
+        else => .ugt,
+    };
+}
+/// The better lanes of two vectors, for any size of element.
+fn better(e: *Out, op: ir.Op, elem: Ty, ty: Ty, x: V, y: V, o: Options) Error!V {
+    if (elem.size() < 4 or (elem == .i32 and o.mul32)) return e.two(op, ty, x, y);
+    const q = try ask(e, e, sense(op), elem, o.bytes, x, y);
+    return e.add(.{ .op = .blend, .ty = ty, .a = q.mask, .b = if (q.not) y else x, .c = if (q.not) x else y });
+}
+/// A mask for `x cc y`, or for its opposite (`not`). Constants go to `e`.
+fn ask(w: *Out, e: *Out, cc: ir.Cc, elem: Ty, bytes: u8, x0: V, y0: V) Error!struct { mask: V, not: bool } {
+    const ty = Ty.vec(elem, bytes);
+    var x = x0;
+    var y = y0;
+    var to = cc;
+    var not = false;
+    if (elem.isInt()) {
+        if (cc != .eq and cc != .ne and !cc.isSigned()) {
+            // The same order with the upper half below zero.
+            const top = try splatOf(e, elem, bytes, @as(i64, 1) << @intCast(elem.bits() - 1));
+            x = try w.two(.xor, ty, x, top);
+            y = try w.two(.xor, ty, y, top);
+        }
+        switch (cc) {
+            .eq => {},
+            .ne => {
+                to = .eq;
+                not = true;
+            },
+            .sgt, .ugt => to = .sgt,
+            .sle, .ule => {
+                to = .sgt;
+                not = true;
+            },
+            .slt, .sge, .ult, .uge => {
+                std.mem.swap(V, &x, &y);
+                to = .sgt;
+                not = cc == .sge or cc == .uge;
+            },
+        }
+    } else switch (cc) {
+        .eq, .ult, .ule => {},
+        .ne => {
+            to = .eq;
+            not = true;
+        },
+        .ugt, .uge => {
+            std.mem.swap(V, &x, &y);
+            to = cc.swap();
+        },
+        else => return error.Unsupported,
+    }
+    return .{ .mask = try w.add(.{ .op = .mask, .ty = ty, .cc = to, .a = x, .b = y }), .not = not };
 }

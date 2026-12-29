@@ -422,7 +422,7 @@ fn visitMemory(p: *Pass, v: V) Error!bool {
 }
 
 /// How far `r` begins behind `w`, when both are the same address but for a constant.
-fn behind(f: *const Func, w: Range, r: Range) ?i64 {
+pub fn behind(f: *const Func, w: Range, r: Range) ?i64 {
     if (w.index != r.index or w.scale != r.scale) return null;
     const x = &f.insts[w.base];
     const y = &f.insts[r.base];
