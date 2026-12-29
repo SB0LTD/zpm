@@ -45,8 +45,6 @@ pub const Options = struct {
     style: Style = .gcc,
     /// x86: the intel half of `{att|intel}`, and operands in that syntax.
     intel: bool = false,
-    /// MIPS: release 6.
-    release6: bool = false,
     /// Instead of `%=`: another number for each expansion.
     unique: u32 = 0,
 };
@@ -65,7 +63,7 @@ pub fn assembleInline(template: []const u8, operands: []const Operand, o: Option
     const text = try expand(template, operands, o, mem, diag);
     const rest = std.mem.alignForward(usize, text.len, 16);
     if (rest >= mem.len) return error.NoSpace;
-    var a = try core.init(.{ .target = o.target, .intel = o.intel, .release6 = o.release6 }, @alignCast(mem[rest..]), diag);
+    var a = try core.init(.{ .target = o.target, .intel = o.intel }, @alignCast(mem[rest..]), diag);
     a.loose = true;
     try a.run(text, true);
     return a.finish();

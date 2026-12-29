@@ -1729,6 +1729,9 @@ pub const Code = struct {
     /// By symbol instead, for as many as there are; a tail call is a call. A multiple of 4, 0 too.
     each_sym: []const u16 = &.{},
     each_call: []const u16 = &.{},
+    /// The addresses of these symbols come from a table: `more` bytes behind the others add the
+    /// distance.
+    behind: []const bool = &.{},
     /// Calls of these symbols are no jumps: their bytes stand for something else.
     inlined: []const bool = &.{},
 
@@ -1738,6 +1741,11 @@ pub const Code = struct {
 
     /// `filled`: of a call, the four bytes behind the jump are there already, and not in `size`.
     pub const Ref = struct { at: u32, size: u16, m: M, filled: bool = false };
+
+    /// What it takes to add `imm`: `addiu`, or a number in $at first.
+    pub fn more(imm: i64) u16 {
+        return if (imm == 0) 0 else if (as.fits16(imm)) 4 else 12;
+    }
 
     pub fn frame(p: *Code, op: Unwind.Op) Error!void {
         if (p.unwind.len == 0) return;
@@ -1814,7 +1822,10 @@ pub const Code = struct {
         }
         for (list, p.size[0..p.n]) |*m, *size| {
             switch (m.op) {
-                .sym => size.* = if (m.aux < p.each_sym.len) p.each_sym[m.aux] else p.sym_size,
+                .sym => {
+                    size.* = if (m.aux < p.each_sym.len) p.each_sym[m.aux] else p.sym_size;
+                    if (m.aux < p.behind.len and p.behind[m.aux]) size.* += more(m.imm);
+                },
                 .gp => size.* = p.gp_size,
                 .call, .tail => {
                     size.* = if (m.aux < p.each_call.len) p.each_call[m.aux] else p.call_size;

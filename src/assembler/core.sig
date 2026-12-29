@@ -2548,8 +2548,8 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
     if (t.format != .elf and t.arch == .s390x) return a.unsupported("s390x has only ELF", .{});
     if (t.arch.isMips()) {
         if (t.format != .elf) return a.unsupported("MIPS has only ELF", .{});
-        a.flags = mips.flags(t.arch, o.release6);
-        a.mips.now.six = o.release6;
+        a.flags = mips.flags(t.arch, t.release6);
+        a.mips.now.six = t.release6;
     }
     if (t.format != .elf and t.arch.isRiscv()) return a.unsupported("RISC-V has only ELF", .{});
     try directives.start(&a);

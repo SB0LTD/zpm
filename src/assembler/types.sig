@@ -52,7 +52,12 @@ pub const Arch = enum {
     }
 };
 pub const Format = enum { elf, coff, macho };
-pub const Target = struct { arch: Arch, format: Format };
+pub const Target = struct {
+    arch: Arch,
+    format: Format,
+    /// MIPS: release 6, whose words are other ones.
+    release6: bool = false,
+};
 
 pub const Diag = struct {
     /// Line of the source, from 1; 0: none.
@@ -84,8 +89,6 @@ pub const Options = struct {
     target: Target,
     /// x86: start as after `.intel_syntax noprefix`.
     intel: bool = false,
-    /// MIPS: release 6, whose words are other ones.
-    release6: bool = false,
     include: ?Include = null,
 };
 
