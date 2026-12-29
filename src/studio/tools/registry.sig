@@ -5,7 +5,7 @@ const std = @import("std");
 const services = @import("studio_services");
 const json = @import("json.sig");
 
-pub const Effects = packed struct {
+pub const Effects = bitpack struct {
     /// Reads files in granted folders.
     reads: bool = false,
     writes: bool = false,
@@ -325,14 +325,20 @@ pub const builtin_tools = [_]Tool{
     .{ .name = "git_status", .title = "Git status", .description = "Show the branch and the changed files of the project's repository.", .effects = .{ .reads = true }, .parameters =
     \\{"type":"object","properties":{},"additionalProperties":false}
     },
-    .{ .name = "git_diff", .title = "Git differences", .description = "Show the changes in one file, or in all without path.", .effects = .{ .reads = true }, .target = .path, .target_key = "path", .parameters =
-    \\{"type":"object","properties":{"path":{"type":"string","minLength":1},"staged":{"type":"boolean"}},"additionalProperties":false}
+    .{ .name = "git_diff", .title = "Git differences", .description = "Show the changes in one file, or in all without path. With from: since that commit; with from and to: between the two.", .effects = .{ .reads = true }, .target = .path, .target_key = "path", .parameters =
+    \\{"type":"object","properties":{"path":{"type":"string","minLength":1},"staged":{"type":"boolean"},"from":{"type":"string","minLength":1,"maxLength":200,"description":"A commit number, branch or tag, or HEAD~1."},"to":{"type":"string","minLength":1,"maxLength":200}},"additionalProperties":false}
     },
     .{ .name = "git_log", .title = "Git history", .description = "List the newest commits.", .effects = .{ .reads = true }, .parameters =
     \\{"type":"object","properties":{"count":{"type":"integer","minimum":1,"maximum":200},"skip":{"type":"integer","minimum":0}},"additionalProperties":false}
     },
     .{ .name = "git_commit", .title = "Git commit", .description = "Commit the named files as they are now. Never push.", .effects = .{ .writes = true }, .parameters =
     \\{"type":"object","properties":{"message":{"type":"string","minLength":1,"maxLength":20000},"paths":{"type":"array","minItems":1,"maxItems":200,"items":{"type":"string","minLength":1}}},"required":["message","paths"],"additionalProperties":false}
+    },
+    .{ .name = "git_branch", .title = "Git branch", .description = "Make a branch and go to it, or go to one that exists. Changes that are not committed come along.", .effects = .{ .writes = true }, .parameters =
+    \\{"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":200},"from":{"type":"string","minLength":1,"maxLength":200,"description":"The commit or branch a new one begins at; without it, here."},"switch":{"type":"boolean","description":"False: only make it."}},"required":["name"],"additionalProperties":false}
+    },
+    .{ .name = "git_restore", .title = "Git restore", .description = "Put files back as they are in the last commit. What was changed in them since goes away; the user can undo it.", .effects = .{ .writes = true }, .destructive = true, .parameters =
+    \\{"type":"object","properties":{"paths":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","minLength":1}}},"required":["paths"],"additionalProperties":false}
     },
     .{ .name = "git_push", .title = "Git push", .description = "Send the commits of the present branch to its remote. The user is asked each time. Only when the user asked for a push.", .effects = .{ .writes = true, .network = true }, .always_ask = true, .parameters =
     \\{"type":"object","properties":{"remote":{"type":"string","minLength":1,"maxLength":200},"branch":{"type":"string","minLength":1,"maxLength":200}},"required":["remote","branch"],"additionalProperties":false}

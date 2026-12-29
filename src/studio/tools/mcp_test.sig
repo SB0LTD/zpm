@@ -183,7 +183,7 @@ const Web = struct {
         const s = struct {
             var url: [100]u8 = undefined;
         };
-        client.init(.{ .id = 5, .name = "web", .transport = .{ .http = .{ .url = server.url(&s.url, "/mcp"), .token = &token } } });
+        client.init(.{ .id = 5, .name = "web", .transport = .{ .http = .{ .url = server.url(&s.url, "/mcp"), .token = &token, .headers = &.{ .{ .name = "X-Team", .value = "a b" }, .{ .name = "Authorization", .value = "other" }, .{ .name = "X-Bad", .value = "1\r\nEvil: 1" } } } } });
         tools.len = 0;
         tools.used = 0;
     }
@@ -202,10 +202,11 @@ test "mcp: over http" {
     const r = try client.callTool(tool, "{\"text\":\"\u{5d0} b\"}", quick);
     try testing.expect(std.mem.startsWith(u8, r.text, "you said \u{5d0} b"));
     const head = Web.last[0..Web.last_len];
-    for ([_][]const u8{ "MCP-Protocol-Version: 2026-07-28\r\n", "Mcp-Method: tools/call\r\n", "Mcp-Name: echo\r\n", "Mcp-Param-Text: =?base64?15AgYg==?=\r\n", "Authorization: Bearer tok-1\r\n", "Accept: application/json, text/event-stream\r\n" }) |line| {
+    for ([_][]const u8{ "MCP-Protocol-Version: 2026-07-28\r\n", "Mcp-Method: tools/call\r\n", "Mcp-Name: echo\r\n", "Mcp-Param-Text: =?base64?15AgYg==?=\r\n", "Authorization: Bearer tok-1\r\n", "X-Team: a b\r\n", "Accept: application/json, text/event-stream\r\n" }) |line| {
         errdefer std.debug.print("{s}\n{s}\n", .{ line, head });
         try testing.expect(std.mem.find(u8, head, line) != null);
     }
+    try testing.expect(std.mem.find(u8, head, "Evil") == null and std.mem.find(u8, head, "other") == null);
     // The stream for changes, on its own thread.
     const L = struct {
         var listener: mcp.Listener(Client) = .{};
@@ -271,6 +272,7 @@ test "mcp: names and headers" {
         "{\"properties\":{\"a\":{\"type\":\"string\",\"x-mcp-header\":\"A\"},\"b\":{\"type\":\"string\",\"x-mcp-header\":\"a\"}}}",
         "{\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"x-mcp-header\":\"A\"}}}}",
     }) |schema| try testing.expect(!mcp.headersValid(schema));
+    try testing.expect(mcp.validHeader("X-Api-Key", "abc 1") and !mcp.validHeader("Cookie", "a=1") and !mcp.validHeader("X Y", "1") and !mcp.validHeader("MCP-Session-Id", "1"));
     var out: [400]u8 = undefined;
     try testing.expectEqualStrings("Mcp-Param-T: =?base64?bGluZTEKbGluZTI=?=\r\nMcp-Param-N: -7\r\n", mcp.parameterHeaders("{\"properties\":{\"t\":{\"x-mcp-header\":\"T\"},\"n\":{\"x-mcp-header\":\"N\"},\"u\":{\"x-mcp-header\":\"U\"}}}", "{\"t\":\"line1\\nline2\",\"n\":-7,\"u\":null}", &out).?);
 }

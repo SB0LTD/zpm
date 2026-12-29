@@ -30,6 +30,9 @@ pub const Remember = struct {
     save: *const fn (ctx: *anyopaque, chat: u64, key: []const u8, value: []const u8) ?[]const u8,
 };
 
+/// Files one `git_restore` puts back, as its schema says.
+pub const max_restore = 8;
+
 /// About 4 MB besides the parts it points to: static storage. One call at a
 /// time.
 pub const Engine = struct {
@@ -67,6 +70,8 @@ pub const Engine = struct {
 
     /// The last change to a file, for the row's "Undo".
     undo_id: u64 = 0,
+    /// Of a call that changed several files: those after the first.
+    undo_more: [max_restore - 1]u64 = @splat(0),
     scratch: [2 << 20]u8 = undefined,
     out: [1 << 20]u8 = undefined,
     /// For `locate`, which may be asked while a call runs elsewhere.
@@ -229,6 +234,7 @@ pub const Engine = struct {
         if (is(tool, "update_plan")) return good("The user sees the plan.");
         // The app takes this call itself when somebody is there.
         if (is(tool, "ask_user")) return .{ .ok = false, .text = "Nobody can answer now. Go on with a careful assumption and say so." };
+        if (is(tool, "git_restore")) return self.restore(chat, a, now_ms, left_ms, cancel);
         if (std.mem.startsWith(u8, tool.name, "git_")) return self.repository(tool, a, left_ms, cancel);
         return .{ .ok = false, .text = "This tool is not available." };
     }
@@ -275,8 +281,30 @@ pub const Engine = struct {
             if (s.changes.len == 0) try w.writeAll("Nothing changed.\n");
             if (!s.complete) try w.writeAll("[There are more changes]\n");
         } else if (is(tool, "git_diff")) {
-            const d = try g.diff(if (json.get(a, "path") != null) try self.get(a, "path") else "", json.getBool(a, "staged") orelse false, o);
+            const path = if (json.get(a, "path") != null) try self.get(a, "path") else "";
+            const staged = json.getBool(a, "staged") orelse false;
+            var from: [1300]u8 = undefined;
+            var to: [1300]u8 = undefined;
+            const first = json.getString(a, "from", &from) orelse "";
+            const second = json.getString(a, "to", &to) orelse "";
+            if (first.len == 0 and second.len != 0) return .{ .ok = false, .text = "Say with \"from\" which commit to begin at." };
+            if (staged and second.len != 0) return .{ .ok = false, .text = "What is staged can only be compared with \"from\". Leave \"to\" out." };
+            const d = if (first.len == 0) try g.diff(path, staged, o) else g.diffBetween(first, second, path, staged, o) catch |err| return commitError(err);
             return good(if (d.len == 0) "No differences." else d);
+        } else if (is(tool, "git_branch")) {
+            var name: [1300]u8 = undefined;
+            var from: [1300]u8 = undefined;
+            const n = json.getString(a, "name", &name) orelse return error.BadArguments;
+            const start = json.getString(a, "from", &from) orelse "";
+            const went = g.branchTo(n, start, json.getBool(a, "switch") orelse true, o) catch |err| return if (err == error.Exists)
+                .{ .ok = false, .text = if (start.len != 0) "There is a branch with this name already. Call it without \"from\" to go there, or choose another name." else "There is a branch with this name already." }
+            else
+                commitError(err);
+            switch (went) {
+                .made => try w.print("Made the branch {s}. You are still on the one before.\n", .{n}),
+                .made_and_there => try w.print("Made the branch {s} and went to it.\n", .{n}),
+                .there => try w.print("On branch {s} now.\n", .{n}),
+            }
         } else if (is(tool, "git_log")) {
             for (try g.log(index(a, "skip"), if (json.getInt(a, "count")) |n| @intCast(n) else 20, o)) |c| try w.print("{s} {s}: {s}\n", .{ c.id[0..@min(12, c.id.len)], c.author, c.subject });
         } else if (is(tool, "git_push")) {
@@ -308,11 +336,72 @@ pub const Engine = struct {
     fn start(self: *Engine, a: []const u8) error{BadArguments}![]const u8 {
         return if (json.get(a, "path") == null) "." else self.get(a, "path");
     }
+    /// Files as they are in the last commit, each with an undo copy. All of
+    /// them can be put back, or none is touched.
+    fn restore(self: *Engine, chat: u64, a: []const u8, now_ms: i64, left_ms: u32, cancel: ?*const Cancel) anyerror!agent.Result {
+        const g = self.git.?;
+        const o: git.Options = .{ .timeout_ms = @min(left_ms, 60_000), .cancel = cancel };
+        self.undo_id = 0;
+        self.undo_more = @splat(0);
+        var list: [max_restore][]const u8 = undefined;
+        var n: usize = 0;
+        var used: usize = 0;
+        var it: json.Items = .init(json.get(a, "paths") orelse return error.BadArguments);
+        while (it.next()) |raw| : (n += 1) {
+            if (n == list.len) return error.TooBig;
+            const own = copy(self.scratch[used..], json.string(raw, self.out[0..]) orelse return error.BadArguments) orelse return error.TooBig;
+            std.mem.replaceScalar(u8, self.scratch[used..][0..own.len], '\\', '/');
+            list[n] = own;
+            used += own.len;
+        }
+        if (n == 0) return error.BadArguments;
+        for (list[0..n]) |path| _ = self.asCommitted(chat, path, o) catch |err| return .{ .ok = false, .text = try std.fmt.bufPrint(&self.out, "Nothing was changed. {s}: {s}", .{ path, if (err == error.NotFound) "it is not in the last commit, so there is nothing to put back." else explain(err) }) };
+        var w: std.Io.Writer = .fixed(&self.out);
+        var done: usize = 0;
+        for (list[0..n]) |path| {
+            const id = self.putBack(chat, path, now_ms, o) catch |err| {
+                try w.print("{s} was left as it is: {s}\n", .{ path, explain(err) });
+                continue;
+            };
+            if (id) |x| {
+                try w.print("Put back {s}.\n", .{path});
+                if (done == 0) self.undo_id = x else self.undo_more[done - 1] = x;
+                done += 1;
+            } else try w.print("{s} is as in the last commit.\n", .{path});
+            // (staged changes of it go as well)
+            g.unstage(&.{path}, o) catch {};
+        }
+        return good(w.buffered());
+    }
+    /// The number of its undo copy; null: there was nothing to do.
+    fn putBack(self: *Engine, chat: u64, path: []const u8, now_ms: i64, o: git.Options) anyerror!?u64 {
+        const change = (try self.asCommitted(chat, path, o)) orelse return null;
+        return try self.files.commit(change, now_ms);
+    }
+    /// Ready to be written; null: the file is so already.
+    fn asCommitted(self: *Engine, chat: u64, path: []const u8, o: git.Options) anyerror!?files.Change {
+        const g = self.git.?;
+        const text = try g.committed(path, o);
+        var full: [sys.path_max]u8 = undefined;
+        const p = std.fmt.bufPrint(&full, "{s}\\{s}", .{ g.root[0..g.root_len], path }) catch return error.PathTooLong;
+        std.mem.replaceScalar(u8, p, '/', '\\');
+        return self.files.prepareWrite(chat, p, text) catch |err| if (err == error.NoChange) null else err;
+    }
+
     /// A string argument, in `scratch` until the next one is read.
     fn get(self: *Engine, a: []const u8, key: []const u8) error{BadArguments}![]const u8 {
         return json.getString(a, key, &self.scratch) orelse error.BadArguments;
     }
 };
+
+/// Of a name for a commit: `paths` would speak of files.
+fn commitError(err: anyerror) agent.Result {
+    return .{ .ok = false, .text = switch (err) {
+        error.NotFound => "There is no commit, branch or tag of this name.",
+        error.BadName => "This is not a name git accepts here. Use a commit number, a branch, a tag, or HEAD~1.",
+        else => explain(err),
+    } };
+}
 
 /// For `expected`: a file's place on the approval card.
 pub fn placeOf(path: []const u8) u64 {
@@ -454,6 +543,55 @@ test "engine: files are found by name and by rule" {
     try testing.expect(!located.outside and std.mem.endsWith(u8, located.target.value, "\\work"));
     Engine.locate(&S.engine, 2, tool, "{\"pattern\":\"*\"}", &located);
     try testing.expect(located.outside);
+}
+
+test "engine: git restore puts files back, all or none, and each can be undone" {
+    const quick: git.Options = .{ .timeout_ms = 20_000 };
+    const G = struct {
+        var g: git.Git = .{ .isolated = true };
+    };
+    var temp: support.Temp = .{};
+    try temp.init();
+    defer temp.deinit();
+    G.g.find() catch return error.SkipZigTest;
+    try temp.folder("repo");
+    var buf: [sys.path_max]u8 = undefined;
+    const top = temp.sub(&buf, "repo");
+    try G.g.create(top, quick);
+    try temp.write("repo\\a.txt", "one\n");
+    try temp.write("repo\\sub\\b.txt", "two\n");
+    _ = try G.g.commit("First", &.{ "a.txt", "sub/b.txt" }, .{ .name = "T", .email = "t@example.invalid" }, quick);
+    try temp.write("repo\\a.txt", "changed\n");
+    try sys.removeFile(temp.sub(&buf, "repo\\sub\\b.txt"));
+    try temp.write("repo\\new.txt", "new\n");
+
+    S.f = .{};
+    try S.f.shares.add(1, temp.sub(&buf, "repo"), true);
+    try S.f.setUndoFolder(temp.sub(&buf, "app\\undo"));
+    S.engine = .{ .files = &S.f, .git = &G.g };
+    const tool = for (&registry.builtin_tools) |*t| {
+        if (std.mem.eql(u8, t.name, "git_restore")) break t;
+    } else unreachable;
+    var small: [100]u8 = undefined;
+    // One that git does not know: nothing at all happens.
+    var got = S.engine.run(1, .{ .id = 1, .tool = tool, .arguments = "{\"paths\":[\"a.txt\",\"new.txt\"]}", .deadline_ms = 60_000 }, 0, null);
+    try testing.expect(!got.ok and std.mem.find(u8, got.text, "Nothing was changed. new.txt") != null);
+    try testing.expectEqualStrings("changed\n", try temp.read("repo\\a.txt", &small));
+    try testing.expect(!S.engine.run(1, .{ .id = 1, .tool = tool, .arguments = "{\"paths\":[\"../x\"]}", .deadline_ms = 60_000 }, 0, null).ok);
+
+    got = S.engine.run(1, .{ .id = 2, .tool = tool, .arguments = "{\"paths\":[\"a.txt\",\"sub\\\\b.txt\"]}", .deadline_ms = 60_000 }, 0, null);
+    try testing.expect(got.ok);
+    try testing.expectEqualStrings("one\n", try temp.read("repo\\a.txt", &small));
+    try testing.expectEqualStrings("two\n", try temp.read("repo\\sub\\b.txt", &small));
+    try testing.expect(S.engine.undo_id != 0 and S.engine.undo_more[0] != 0 and S.engine.undo_more[1] == 0);
+    try S.f.undo(S.engine.undo_id);
+    try S.f.undo(S.engine.undo_more[0]);
+    try testing.expectEqualStrings("changed\n", try temp.read("repo\\a.txt", &small));
+    try testing.expect(!sys.exists(temp.sub(&buf, "repo\\sub\\b.txt")));
+    // It asks, also where changes run by themselves.
+    try S.rules.setLevel(.owner, .automatic);
+    try testing.expect(S.rules.decide(.{ .chat = 1, .tool = tool, .arguments = "{}", .now_ms = 0 }).answer == .ask);
+    try S.rules.setLevel(.owner, .default);
 }
 
 test "engine: a name that leads elsewhere than the card said writes nothing" {

@@ -103,15 +103,16 @@ const places = [_][]const u8{
     "\\.ssh",                   "\\.aws",               "\\.azure",           "\\.gnupg",   "\\.kube",        "\\.docker\\config", "\\.git-credentials", "\\.netrc",
     "\\_netrc",                 "\\.npmrc",             "\\.pypirc",          "id_rsa",     "id_ed25519",     "id_ecdsa",          "\\credentials",      "\\.env",
     "\\microsoft\\credentials", "\\microsoft\\protect", "\\microsoft\\vault", "login data", "cookies.sqlite", "logins.json",       "key4.db",            "\\system32\\config",
-    "\\user data\\",            "wallet.dat",           ".pfx",               ".p12",       ".kdbx",          ".ppk",              "\\.config\\gh",      "\\gcloud\\", "\\.gitconfig", "\\.config\\git",
+    "\\user data\\",            "wallet.dat",           ".pfx",               ".p12",       ".kdbx",          ".ppk",              "\\.config\\gh",      "\\gcloud\\",
+    "\\.gitconfig",             "\\.config\\git",
 };
 
 /// Written there, a file is run or obeyed later by something that is not in
 /// the sandbox: git, an editor, a shell, a package manager, Windows.
 const later = [_][]const u8{
-    "\\.git\\",      "\\.githooks\\", "\\.husky\\",  "\\.vscode\\",        "\\.idea\\",          "\\.vs\\",         "\\.github\\",       "\\.devcontainer\\", "\\autorun.inf",
-    "\\desktop.ini", "\\startup\\",   "profile.ps1", "\\.bashrc",          "\\.bash_profile",    "\\.profile",      "\\.zshrc",          "\\.envrc",          "\\.gitattributes",
-    "\\.gitmodules", "\\.lnk",        "\\.claude\\", "\\.cursor\\",        "\\.mcp.json",        "\\.pre-commit-config.yaml",
+    "\\.git\\",      "\\.githooks\\", "\\.husky\\",  "\\.vscode\\", "\\.idea\\",       "\\.vs\\",                   "\\.github\\", "\\.devcontainer\\", "\\autorun.inf",
+    "\\desktop.ini", "\\startup\\",   "profile.ps1", "\\.bashrc",   "\\.bash_profile", "\\.profile",                "\\.zshrc",    "\\.envrc",          "\\.gitattributes",
+    "\\.gitmodules", "\\.lnk",        "\\.claude\\", "\\.cursor\\", "\\.mcp.json",     "\\.pre-commit-config.yaml",
 };
 const program_ends = [_][]const u8{ ".exe", ".com", ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".scr", ".msi", ".dll", ".cpl", ".lnk", ".pif", ".reg", ".url" };
 
@@ -147,9 +148,9 @@ pub fn ofWrite(path: []const u8) Risk {
 pub fn ofSent(arguments: []const u8, web: bool) Risk {
     if (web and arguments.len > 700) return .carries;
     for ([_]struct { []const u8, usize }{
-        .{ "-----begin", 0 },  .{ "sk-", 20 },   .{ "ghp_", 30 },  .{ "gho_", 30 },         .{ "github_pat_", 20 }, .{ "glpat-", 16 }, .{ "akia", 16 }, .{ "asia", 16 },
-        .{ "aiza", 30 },       .{ "xoxb-", 16 }, .{ "xoxp-", 16 }, .{ "hf_", 28 },          .{ "eyj", 60 },         .{ "ya29.", 20 },  .{ "npm_", 30 }, .{ "rk_live_", 16 },
-        .{ "sk_live_", 16 },   .{ "sk%2d", 20 }, .{ "ghp%5f", 30 },
+        .{ "-----begin", 0 }, .{ "sk-", 20 },   .{ "ghp_", 30 },   .{ "gho_", 30 }, .{ "github_pat_", 20 }, .{ "glpat-", 16 }, .{ "akia", 16 }, .{ "asia", 16 },
+        .{ "aiza", 30 },      .{ "xoxb-", 16 }, .{ "xoxp-", 16 },  .{ "hf_", 28 },  .{ "eyj", 60 },         .{ "ya29.", 20 },  .{ "npm_", 30 }, .{ "rk_live_", 16 },
+        .{ "sk_live_", 16 },  .{ "sk%2d", 20 }, .{ "ghp%5f", 30 },
     }) |mark| {
         var from: usize = 0;
         while (from + mark[0].len <= arguments.len) : (from += 1) {
@@ -550,7 +551,7 @@ const Judge = struct {
         const rest = s[i.*..];
         const same = [_]struct { []const u8, u8 }{
             .{ "\u{2018}", '\'' }, .{ "\u{2019}", '\'' }, .{ "\u{201a}", '\'' }, .{ "\u{201b}", '\'' }, .{ "\u{201c}", '"' }, .{ "\u{201d}", '"' }, .{ "\u{201e}", '"' },
-            .{ "\u{2013}", '-' },  .{ "\u{2014}", '-' },  .{ "\u{2015}", '-' },  .{ "\u{a0}", ' ' },    .{ "\u{85}", ' ' },   .{ "\u{2003}", ' ' },  .{ "\u{3000}", ' ' },
+            .{ "\u{2013}", '-' },  .{ "\u{2014}", '-' },  .{ "\u{2015}", '-' },  .{ "\u{a0}", ' ' },    .{ "\u{85}", ' ' },   .{ "\u{2003}", ' ' }, .{ "\u{3000}", ' ' },
         };
         if (rest[0] >= 0x80) for (same) |x| if (std.mem.startsWith(u8, rest, x[0])) {
             i.* += x[0].len;

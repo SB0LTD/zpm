@@ -289,8 +289,8 @@ fn nameOf(path: []const u8) []const u8 {
 /// Folders that programs fill by themselves. Only names that mean nothing
 /// else: `build`, `dist` and `target` are left to the .gitignore.
 const built = [_][]const u8{
-    "node_modules", "bower_components", "__pycache__", ".venv",      "venv",      ".tox",     ".mypy_cache", ".pytest_cache", ".ruff_cache",
-    "zig-out",      "zig-cache",        ".zig-cache",  "sig-out",    "sig-cache", ".sig-cache", ".gradle",   ".next",         "$recycle.bin",
+    "node_modules", "bower_components", "__pycache__", ".venv",   "venv",      ".tox",       ".mypy_cache", ".pytest_cache", ".ruff_cache",
+    "zig-out",      "zig-cache",        ".zig-cache",  "sig-out", "sig-cache", ".sig-cache", ".gradle",     ".next",         "$recycle.bin",
 };
 pub fn isBuilt(name: []const u8) bool {
     for (built) |b| if (eql(b, name)) return true;
@@ -515,8 +515,7 @@ const R = struct {
 test "ignore: a file of rules" {
     const r = &R.rules;
     r.reset();
-    R.enter("",
-        "\xEF\xBB\xBF# a comment\r\n\r\n*.o\r\nbuild/\r\n/root.txt\r\ndocs/*.html\n!keep.o\n\\#odd\n\\!odd\ntrail   \nspace\\ \n" ++
+    R.enter("", "\xEF\xBB\xBF# a comment\r\n\r\n*.o\r\nbuild/\r\n/root.txt\r\ndocs/*.html\n!keep.o\n\\#odd\n\\!odd\ntrail   \nspace\\ \n" ++
         "foo/**/bar\nlogs/**\n**/deep/x\n*~\ntemp[0-9]\n!/a/b/again.o\n");
     try testing.expect(r.ignored("a.o", false) and r.ignored("x\\y\\a.O", false));
     try testing.expect(!r.ignored("keep.o", false) and !r.ignored("x\\keep.o", false));

@@ -84,6 +84,8 @@ pub const Config = struct {
             url: []const u8,
             /// Sent to this address only, never along a redirect.
             token: ?*const services.secrets.Secret = null,
+            /// Sent with every request; one `validHeader` refuses is not.
+            headers: []const child_mod.Var = &.{},
         },
     },
     roots_fn: @FieldType(http_stream.Options, "roots_fn") = null,
@@ -112,11 +114,28 @@ pub const Config = struct {
             .http => |s| {
                 h.update("http");
                 h.update(s.url);
+                // (their values may be keys that change)
+                for (s.headers) |v| {
+                    h.update("\x00");
+                    h.update(v.name);
+                }
             },
         }
         return h.final();
     }
 };
+
+/// Whether a header a person wrote may go along: one line of visible letters
+/// under a name that the protocol and the connection do not use themselves.
+/// The login goes as `token` and not here.
+pub fn validHeader(name: []const u8, value: []const u8) bool {
+    if (name.len == 0 or name.len > 100 or value.len > 4000) return false;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return false;
+    for (value) |c| if (c < 0x20 or c > 0x7e) return false;
+    if (std.ascii.startsWithIgnoreCase(name, "mcp-") or std.ascii.startsWithIgnoreCase(name, "proxy-") or std.ascii.startsWithIgnoreCase(name, "sec-")) return false;
+    for ([_][]const u8{ "accept", "authorization", "connection", "content-length", "content-type", "cookie", "host", "te", "trailer", "transfer-encoding", "accept-encoding", "upgrade", "expect", "origin", "user-agent" }) |own| if (text.eqlFold(name, own)) return false;
+    return true;
+}
 
 pub const Progress = struct {
     ctx: *anyopaque,
@@ -856,6 +875,7 @@ pub fn Client(comptime max_message: usize) type {
 
         fn writeHeaders(self: *Self, w: *std.Io.Writer, method: []const u8, name: []const u8, headers: []const u8) !void {
             try w.writeAll("Accept: application/json, text/event-stream\r\n");
+            for (self.config.transport.http.headers) |v| if (validHeader(v.name, v.value)) try w.print("{s}: {s}\r\n", .{ v.name, v.value });
             if (!std.mem.eql(u8, method, "initialize")) try w.print("MCP-Protocol-Version: {s}\r\n", .{self.versionText()});
             if (self.era == .modern) {
                 try w.print("Mcp-Method: {s}\r\n", .{method});
