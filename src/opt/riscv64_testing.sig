@@ -253,6 +253,7 @@ pub fn simulate(p: *const riscv.Code, s: *ir.Scratch, conf: riscv.Config, locs: 
     var left = budget;
     // What a reservation was made for, while nothing has disturbed it.
     var mine: ?i64 = null;
+    var tries: u32 = 0;
     while (true) {
         if (left == 0) return error.TooLong;
         left -= 1;
@@ -355,7 +356,8 @@ pub fn simulate(p: *const riscv.Code, s: *ir.Scratch, conf: riscv.Config, locs: 
             },
             .sc_w, .sc_d => {
                 // Now and then somebody was in between.
-                const ok = mine != null and mine.? == sa and left % 7 != 0;
+                tries +%= 1;
+                const ok = mine != null and mine.? == sa and tries % 7 != 0;
                 if (ok) try c.m.store(sa, if (i.op == .sc_w) .i32 else .i64, .{ b, 0, 0, 0 });
                 try c.set(i.d, @intFromBool(!ok));
                 mine = null;

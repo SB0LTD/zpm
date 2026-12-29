@@ -469,6 +469,7 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: arm32.Config, abi: Abi,
     var left = budget;
     // An exclusive read that nothing has disturbed.
     var mine: ?u32 = null;
+    var tries: u32 = 0;
     while (true) {
         if (left == 0) return error.TooLong;
         left -= 1;
@@ -583,7 +584,8 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: arm32.Config, abi: Abi,
             .strex => {
                 if (i.b == i.d or i.b == i.a) return error.BadRegister;
                 // Now and then somebody was in between.
-                const ok = mine != null and mine.? == try c.get(i.a) and left % 7 != 0;
+                tries +%= 1;
+                const ok = mine != null and mine.? == try c.get(i.a) and tries % 7 != 0;
                 if (ok) try c.m.store(try c.get(i.a), ty, eight(try c.get(i.d)));
                 try c.set(i.b, @intFromBool(!ok));
                 mine = null;

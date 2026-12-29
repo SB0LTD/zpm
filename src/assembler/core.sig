@@ -1359,7 +1359,10 @@ pub const Asm = struct {
                 var y = try a.eval(n.b);
                 if (n.op == .sub) {
                     if (y.mod != .none) return a.fail("the expression is too complex", .{});
-                    y = .{ .off = 0 -% y.off, .plus = y.minus, .minus = y.plus };
+                    y.off = 0 -% y.off;
+                    // One by one: a struct literal that reads `y` while it is written into `y`
+                    // would lose one of the two.
+                    std.mem.swap(u32, &y.plus, &y.minus);
                 }
                 if (x.mod != .none and y.mod != .none) return a.fail("two operators in one expression", .{});
                 var r: Value = .{ .off = x.off +% y.off, .mod = if (x.mod != .none) x.mod else y.mod };

@@ -99,6 +99,14 @@ pub fn laneOp(op: ir.Op, e: Ty, a: u64, b: u64, c: u64) Failure!u64 {
 }
 pub fn alu(op: ir.Op, ty: Ty, a: Val, b: Val, c: Val) Failure!Val {
     var r = zero;
+    switch (op) {
+        // On floats these work on the bits too.
+        .@"and", .@"or", .xor => {
+            for (&r, a, b) |*o, x, y| o.* = if (op == .@"and") x & y else if (op == .@"or") x | y else x ^ y;
+            return mask(r, ty);
+        },
+        else => {},
+    }
     for (0..ty.lanes()) |k| {
         const i: u32 = @intCast(k);
         put(&r, ty.elem(), i, try laneOp(op, ty.elem(), lane(a, ty.elem(), i), lane(b, ty.elem(), i), lane(c, ty.elem(), i)));
@@ -1363,6 +1371,7 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
     var left = budget;
     // An exclusive read that nothing has disturbed.
     var mine: ?i64 = null;
+    var tries: u32 = 0;
     while (true) {
         if (left == 0) return error.TooLong;
         left -= 1;
@@ -1485,7 +1494,8 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
             .stlxr => {
                 if (i.b == i.d or i.b == i.a) return error.BadRegister;
                 // Now and then somebody was in between.
-                const ok = mine != null and mine.? == c.at(i.a) and left % 7 != 0;
+                tries +%= 1;
+                const ok = mine != null and mine.? == c.at(i.a) and tries % 7 != 0;
                 if (ok) try c.m.store(c.at(i.a), ty, if (i.d == 31) zero else c.r[i.d]);
                 try c.set(i.b, .i32, @intFromBool(!ok));
                 mine = null;
