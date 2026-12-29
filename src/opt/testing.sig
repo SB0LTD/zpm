@@ -1550,3 +1550,59 @@ fn onlyStores(f: *const ir.Func, want: u32) !void {
     }
     try std.testing.expectEqual(want, stores);
 }
+
+/// Quotient and remainder of a number in memory by the constant `d`, as written and simplified.
+fn checkDivision(ty: Ty, d: i64) !void {
+    for ([_]ir.Op{ .udiv, .urem, .sdiv, .srem }) |op| {
+        if (d == -1 and (op == .sdiv or op == .srem)) continue;
+        var s: ir.Scratch = .{ .mem = test_mem[0 .. 1 << 20] };
+        var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
+        const b = try f.newBlock();
+        const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = params[2].loc });
+        const y = if (ty == .i64) x else try f.append(b, .{ .op = .trunc, .ty = ty, .from = .i64, .a = x });
+        const k = try f.append(b, .{ .op = .iconst, .ty = ty, .imm = d });
+        const q = try f.append(b, .{ .op = op, .ty = ty, .a = y, .b = k });
+        const n = try f.newExtra(3);
+        f.extra[n..][0..3].* = .{ 1, q, ir.Loc.gp(0) };
+        _ = try f.append(b, .{ .op = .ret, .aux = n });
+        try opt.optimize(&f, &s, .{});
+        var v = f.blocks[f.rpo[0]].first;
+        while (v != none) : (v = f.insts[v].next) try std.testing.expect(f.insts[v].op != op);
+
+        const bits = ty.bits();
+        const top = @as(u64, 1) << @intCast(bits - 1);
+        const ud: u64 = @bitCast(ir.zeroExtend(d, bits));
+        const ad: u64 = @abs(d);
+        const near = [_]u64{ 0, top, 0 -% @as(u64, 1), (top / ad) *% ad, ((top - 1) / ad) *% ad, 0 -% (top / ad) *% ad, (((top - 1) *% 2 + 1) / ud) *% ud, ud, 0 -% ad };
+        var prng: std.Random.DefaultPrng = .init(ud);
+        for (0..near.len * 3 + 20) |j| {
+            const a = if (j < near.len * 3) near[j / 3] +% (j % 3) -% 1 else prng.random().int(u64);
+            var in: Inputs = @splat(0);
+            in[0] = @bitCast(base);
+            in[2] = a;
+            const m = if (bits == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(bits)) - 1;
+            const want = try laneOp(op, ty, a & m, ud, 0) & m;
+            try std.testing.expectEqual(want, (try interpret(&f, &s, in, 1000, false)).ret);
+        }
+    }
+}
+test "division by a constant" {
+    for ([_]Ty{ .i8, .i16, .i32, .i64 }) |ty| {
+        const bits = ty.bits();
+        const least = ir.signExtend(@as(i64, 1) << @intCast(bits - 1), bits);
+        const most = ~least;
+        for (1..40) |d| {
+            const x: i64 = @intCast(d);
+            if (x <= most) try checkDivision(ty, x);
+            if (-x >= least) try checkDivision(ty, -x);
+            if (ty == .i8) continue;
+            try checkDivision(ty, least + x - 1);
+            try checkDivision(ty, most - x + 1);
+        }
+        var prng: std.Random.DefaultPrng = .init(bits);
+        for (0..200) |_| {
+            const d = ir.signExtend(prng.random().int(i64) >> prng.random().int(u6), bits);
+            if (d != 0) try checkDivision(ty, d);
+        }
+    }
+}

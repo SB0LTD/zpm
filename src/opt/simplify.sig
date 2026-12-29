@@ -537,6 +537,10 @@ fn step(p: *Pass, v: V) Error!bool {
             if (rhs(f, i)) |y0| {
                 const y = ir.signExtend(y0, bits);
                 if (f.constOf(i.a)) |x| if (foldInt(i.op, x, y, bits)) |r| return becomeConst(p, v, r);
+                switch (i.op) {
+                    .udiv, .urem, .sdiv, .srem => return divByConst(p, v, y),
+                    else => {},
+                }
                 // Constants that fit an instruction live in it.
                 if (i.b != none and y >= std.math.minInt(i32) and y <= std.math.maxInt(i32)) {
                     i.b = none;
@@ -610,49 +614,6 @@ fn step(p: *Pass, v: V) Error!bool {
                             return true;
                         }
                     },
-                    .udiv => {
-                        if (y == 1) return become(p, v, i.a);
-                        if (isPow2(ir.zeroExtend(y, bits))) |n| {
-                            i.op = .shr;
-                            i.imm = n;
-                            return true;
-                        }
-                        return divByConst(p, v, @bitCast(ir.zeroExtend(y, bits)));
-                    },
-                    .urem => {
-                        if (y == 1) return becomeConst(p, v, 0);
-                        if (isPow2(ir.zeroExtend(y, bits)) != null and (y > 0 or bits < 64)) {
-                            const m = ir.zeroExtend(y, bits) - 1;
-                            if (m <= std.math.maxInt(i32)) {
-                                i.op = .@"and";
-                                i.imm = m;
-                                return true;
-                            }
-                        } else if (y != 0) {
-                            // x - x / y * y
-                            const q = try f.before(v, .{ .op = .udiv, .ty = i.ty, .a = i.a, .imm = y });
-                            _ = try step(p, q);
-                            const m = try f.before(v, .{ .op = .mul, .ty = i.ty, .a = p.find(q), .imm = y });
-                            i.op = .sub;
-                            i.b = m;
-                            i.imm = 0;
-                            return true;
-                        }
-                    },
-                    .sdiv => {
-                        if (y == 1) return become(p, v, i.a);
-                        if (isPow2(y)) |n| if (y > 0) {
-                            // Rounds toward zero: add 2^n - 1 to negative numbers first.
-                            const sign = try f.before(v, .{ .op = .sar, .ty = i.ty, .a = i.a, .imm = bits - 1 });
-                            const bias = try f.before(v, .{ .op = .shr, .ty = i.ty, .a = sign, .imm = bits - @as(u32, n) });
-                            const sum = try f.before(v, .{ .op = .add, .ty = i.ty, .a = i.a, .b = bias });
-                            i.op = .sar;
-                            i.a = sum;
-                            i.imm = n;
-                            return true;
-                        };
-                    },
-                    .srem => if (y == 1) return becomeConst(p, v, 0),
                     else => {},
                 };
             } else if (i.a == i.b) switch (i.op) {
@@ -915,33 +876,126 @@ pub fn knownZero(f: *const Func, v: V, depth: u32) u64 {
     };
 }
 
-/// x / d by a multiplication with the reciprocal (Granlund and Montgomery).
-fn divByConst(p: *Pass, v: V, d: u64) Error!bool {
-    const f = p.f;
-    const i = &f.insts[v];
-    if (i.ty != .i32 or d < 3) return false;
-    // 32 bits: floor(2^(32+s) / d) + 1 has at most 33 bits; in 64-bit arithmetic it fits when
-    // the error stays under 2^s.
-    const l: u6 = @intCast(32 - @clz(@as(u32, @intCast(d - 1))));
-    var s: u6 = 0;
-    while (s <= l) : (s += 1) {
-        const pw = @as(u128, 1) << (@as(u7, 32) + s);
+/// 2^(high + s) / d, rounded up: x * m >> (high + s) is x / d, rounded down, for every x of at
+/// most `width` bits (Granlund and Montgomery).
+const Reciprocal = struct { m: u128, s: u6 };
+/// Needs 2 < d <= 2^63, high <= 64 and width <= high.
+fn reciprocal(d: u64, high: u7, width: u7, least: u6) Reciprocal {
+    var s = least;
+    while (true) : (s += 1) {
+        const pw = @as(u128, 1) << (high + s);
         const m = pw / d + 1;
-        if (m < @as(u128, 1) << 32 and m * d - pw <= @as(u128, 1) << s) {
-            const w = try f.before(v, .{ .op = .zext, .ty = .i64, .from = .i32, .a = i.a });
-            const k = try f.before(v, .{ .op = .iconst, .ty = .i64, .imm = @intCast(m) });
-            const t = try f.before(v, .{ .op = .mul, .ty = .i64, .a = w, .b = k });
-            const h = try f.before(v, .{ .op = .shr, .ty = .i64, .a = t, .imm = @as(i64, 32) + s });
-            const j = &f.insts[v];
-            j.op = .trunc;
-            j.from = .i64;
-            j.a = h;
-            j.imm = 0;
-            return true;
-        }
+        // The error has to stay under 2^(high + s - width). It is at most d, so s stays below 64.
+        if (m * d - pw <= @as(u128, 1) << (high + s - width)) return .{ .m = m, .s = s };
     }
-    return false;
 }
+
+/// Divisions and remainders by the constant `y0`. False: the instruction stays.
+fn divByConst(p: *Pass, v: V, y0: i64) Error!bool {
+    const f = p.f;
+    const ty = f.insts[v].ty;
+    const op = f.insts[v].op;
+    const x = f.insts[v].a;
+    const bits = ty.bits();
+    const y = ir.signExtend(y0, bits);
+    if (y == 0) return false;
+    const signed = op == .sdiv or op == .srem;
+    const rest = op == .urem or op == .srem;
+    // -1: one dividend has no quotient.
+    if (signed and y == -1) return false;
+    if (y == 1) return if (rest) becomeConst(p, v, 0) else become(p, v, x);
+    const d: u64 = @bitCast(ir.zeroExtend(if (signed and y < 0) 0 -% y else y, bits));
+    const w: Emit = .{ .f = f, .at = v, .ty = ty };
+    if (isPow2(@bitCast(d))) |n| {
+        if (!signed) return become(p, v, if (rest) try w.imm(.@"and", x, @bitCast(d - 1)) else try w.imm(.shr, x, n));
+        // Rounds toward zero: add 2^n - 1 to negative numbers first.
+        const bias = try w.imm(.shr, try w.imm(.sar, x, bits - 1), bits - @as(u32, n));
+        const sum = try w.two(.add, x, bias);
+        if (rest) return become(p, v, try w.two(.sub, try w.imm(.@"and", sum, @bitCast(d - 1)), bias));
+        const q = try w.imm(.sar, sum, n);
+        return become(p, v, if (y < 0) try w.one(.neg, q) else q);
+    }
+    const q = if (signed) try signedQuotient(w, x, d, y < 0) else try quotient(w, x, d);
+    if (!rest) return become(p, v, q);
+    return become(p, v, try w.two(.sub, x, try w.imm(.mul, q, y)));
+}
+/// x / d for unsigned numbers; d is no power of two.
+fn quotient(w: Emit, x0: V, d0: u64) Error!V {
+    const bits: u7 = @intCast(w.ty.bits());
+    var x = x0;
+    var d = d0;
+    if (d >> @intCast(bits - 1) != 0) {
+        // 0 or 1
+        const one = try w.f.before(w.at, .{ .op = .icmp, .ty = w.ty, .cc = .uge, .a = x, .b = try w.con(w.ty, @bitCast(d)) });
+        return if (w.ty == .i8) one else w.f.before(w.at, .{ .op = .zext, .ty = w.ty, .from = .i8, .a = one });
+    }
+    var r = reciprocal(d, bits, bits, 0);
+    if (r.m >> bits != 0 and d & 1 == 0) {
+        // One bit too long: an even divisor leaves a shorter dividend.
+        const n = @ctz(d);
+        x = try w.imm(.shr, x, n);
+        d >>= @intCast(n);
+        r = reciprocal(d, bits, bits - @as(u7, @intCast(n)), 0);
+    }
+    const long = r.m >> bits != 0;
+    if (bits == 64) {
+        const h = try w.two(.mulhu, x, try w.con(.i64, @bitCast(@as(u64, @truncate(r.m)))));
+        if (!long) return w.imm(.shr, h, r.s);
+        // x * 2^64 is missing: ((x - h) / 2 + h) does not overflow.
+        return w.imm(.shr, try w.two(.add, try w.imm(.shr, try w.two(.sub, x, h), 1), h), r.s - 1);
+    }
+    const u: Emit = .{ .f = w.f, .at = w.at, .ty = .i64 };
+    const wide = try w.f.before(w.at, .{ .op = .zext, .ty = .i64, .from = w.ty, .a = x });
+    if (!long or bits < 32) {
+        const t = try u.two(.mul, wide, try w.con(.i64, @intCast(r.m)));
+        return w.narrow(try u.imm(.shr, t, @as(i64, bits) + r.s));
+    }
+    const h = try u.imm(.shr, try u.two(.mul, wide, try w.con(.i64, @intCast(r.m - (1 << 32)))), 32);
+    return w.narrow(try u.imm(.shr, try u.two(.add, try u.imm(.shr, try u.two(.sub, wide, h), 1), h), r.s - 1));
+}
+/// x / d, or its opposite, toward zero; 2 < d, no power of two.
+fn signedQuotient(w: Emit, x: V, d: u64, opposite: bool) Error!V {
+    const bits: u7 = @intCast(w.ty.bits());
+    const r = reciprocal(d, bits - 1, bits - 1, 1);
+    // Rounded down, one less than the quotient for a negative x.
+    const down = if (bits == 64) blk: {
+        const h = try w.two(.mulhs, x, try w.con(.i64, @bitCast(@as(u64, @truncate(r.m)))));
+        // As a signed number the factor may be 2^64 too small.
+        break :blk try w.imm(.sar, if (r.m >> 63 != 0) try w.two(.add, h, x) else h, r.s - 1);
+    } else blk: {
+        const u: Emit = .{ .f = w.f, .at = w.at, .ty = .i64 };
+        const wide = try w.f.before(w.at, .{ .op = .sext, .ty = .i64, .from = w.ty, .a = x });
+        const t = try u.two(.mul, wide, try w.con(.i64, @intCast(r.m)));
+        break :blk try w.narrow(try u.imm(.sar, t, @as(i64, bits - 1) + r.s));
+    };
+    const sign = try w.imm(.sar, x, bits - 1);
+    return if (opposite) w.two(.sub, sign, down) else w.two(.sub, down, sign);
+}
+/// Writes instructions of one type in front of another one.
+const Emit = struct {
+    f: *Func,
+    at: V,
+    ty: ir.Ty,
+
+    fn con(w: Emit, ty: ir.Ty, x: i64) Error!V {
+        return w.f.before(w.at, .{ .op = .iconst, .ty = ty, .imm = ir.signExtend(x, ty.bits()) });
+    }
+    fn one(w: Emit, op: Op, x: V) Error!V {
+        return w.f.before(w.at, .{ .op = op, .ty = w.ty, .a = x });
+    }
+    fn two(w: Emit, op: Op, x: V, y: V) Error!V {
+        return w.f.before(w.at, .{ .op = op, .ty = w.ty, .a = x, .b = y });
+    }
+    fn imm(w: Emit, op: Op, x: V, y0: i64) Error!V {
+        const y = ir.signExtend(y0, w.ty.bits());
+        if ((op == .shr or op == .sar) and y == 0) return x;
+        if (!fits(y)) return w.two(op, x, try w.con(w.ty, y));
+        return w.f.before(w.at, .{ .op = op, .ty = w.ty, .a = x, .imm = y });
+    }
+    fn narrow(w: Emit, x: V) Error!V {
+        return w.f.before(w.at, .{ .op = .trunc, .ty = w.ty, .from = .i64, .a = x });
+    }
+};
 
 fn visitInst(p: *Pass, v: V) Error!bool {
     const f = p.f;
