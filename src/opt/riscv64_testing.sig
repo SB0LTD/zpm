@@ -563,3 +563,31 @@ test "the arguments of a variadic function lie in a row" {
     };
     try std.testing.expectEqual(99, try small(.{ .varargs = true }, &.{ .i64, .i64, .i64 }, &.{ 5, 6, 99 }, .i64, F.third));
 }
+test "a naked function is its body" {
+    for ([_]bool{ true, false }) |good| {
+        var s: ir.Scratch = .{ .mem = &test_mem };
+        var f: ir.Func = try .init(&s, .{ .insts = 2000, .blocks = 40, .extra = 200, .slots = 40 });
+        const b = try f.newBlock();
+        if (good) {
+            const at = try f.newExtra(ir.Call.words);
+            const v = try f.append(b, .{ .op = .call, .aux = 3, .info = at });
+            // It writes to s1, and still nothing is saved.
+            f.call(v).* = .{ .gp_clobber = 1 << 9, .sse_clobber = 0, .ret = .{ none, none }, .stack_size = 0, .noreturn_ = 0, .nargs = 0 };
+            f.has_call = true;
+        } else {
+            const v = try f.append(b, .{ .op = .frame, .ty = .i64, .imm = 1 });
+            _ = try f.append(b, .{ .op = .store, .ty = .i64, .a = v, .c = v });
+        }
+        _ = try f.append(b, .{ .op = .unreach });
+        try opt.optimize(&f, &s, .{});
+        var p = try code(&s, true);
+        const r = riscv.generate(&f, &s, .{ .naked = true }, &p);
+        if (!good) {
+            try std.testing.expectError(error.Unsupported, r);
+            continue;
+        }
+        try r;
+        try std.testing.expectEqual(1, p.n);
+        try std.testing.expectEqual(as.Op.call, p.m[0].op);
+    }
+}

@@ -60,6 +60,9 @@ pub const Config = struct {
     /// The function takes a variable number of arguments: it stores a0-a7 right below the
     /// arguments on the stack, and `frame` with imm 2 is where that array begins.
     varargs: bool = false,
+    /// Nothing but the body: no frame, no return, every register as it comes. A body that needs
+    /// more is `error.Unsupported`.
+    naked: bool = false,
 
     fn has(c: Config, x: as.Ext) bool {
         return switch (x) {
@@ -1443,7 +1446,13 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             const i = &f.insts[v];
             if (i.op == .frame or (i.op == .param and @as(ir.Loc, @bitCast(i.aux)).kind == .stack)) record = true;
             if (i.op == .frame and i.imm == 2 and !conf.varargs) return error.Unsupported;
+            if (conf.naked and (i.op == .frame or i.op == .param or i.op == .ret)) return error.Unsupported;
         }
+    }
+    if (conf.naked) {
+        if (lay.size != 0 or lay.need > 16) return error.Unsupported;
+        n = 0;
+        record = false;
     }
     var top: i64 = std.mem.alignForward(i64, 8 * @as(i64, @intCast(n)) + @as(i64, if (record) 16 else 0), 16);
     var size: i64 = std.mem.alignForward(i64, lay.size, @max(16, lay.need));
