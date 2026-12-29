@@ -36,6 +36,9 @@ pub const Launch = struct {
     /// The whole environment.
     environment: []const Var = &.{},
     limits: Limits = .{},
+    /// What it writes to its error stream comes in `output` too, in the
+    /// order it was written; `errors` is closed from the start.
+    joined: bool = false,
     /// Primary token to run with, such as a container's; null: as this user.
     token: ?*anyopaque = null,
 };
@@ -101,8 +104,10 @@ pub const Child = struct {
         };
         if (Win.CreatePipe(&ends[0], &self.input, null, 1 << 16) == 0) return error.StartFailed;
         if (Win.CreatePipe(&self.output, &ends[1], null, 1 << 16) == 0) return error.StartFailed;
-        if (Win.CreatePipe(&self.errors, &ends[2], null, 1 << 16) == 0) return error.StartFailed;
-        for (ends) |end| if (Win.SetHandleInformation(end.?, 1, 1) == 0) return error.StartFailed;
+        if (!launch.joined and Win.CreatePipe(&self.errors, &ends[2], null, 1 << 16) == 0) return error.StartFailed;
+        // No handle may stand in the list twice.
+        const given: []const ?Handle = ends[0..if (launch.joined) 2 else 3];
+        for (given) |end| if (Win.SetHandleInformation(end.?, 1, 1) == 0) return error.StartFailed;
         var no_wait: u32 = 1;
         if (Win.SetNamedPipeHandleState(self.input.?, &no_wait, null, null) == 0) return error.StartFailed;
 
@@ -111,13 +116,13 @@ pub const Child = struct {
         if (Win.InitializeProcThreadAttributeList(&attributes, 2, 0, &size) == 0) return error.StartFailed;
         defer Win.DeleteProcThreadAttributeList(&attributes);
         var jobs = [1]Handle{job};
-        if (Win.UpdateProcThreadAttribute(&attributes, 0, 0x00020002, &ends, @sizeOf(@TypeOf(ends)), null, null) == 0) return error.StartFailed;
+        if (Win.UpdateProcThreadAttribute(&attributes, 0, 0x00020002, given.ptr, given.len * @sizeOf(?Handle), null, null) == 0) return error.StartFailed;
         // In the job from its first instruction.
         if (Win.UpdateProcThreadAttribute(&attributes, 0, 0x0002000D, &jobs, @sizeOf(@TypeOf(jobs)), null, null) == 0) return error.StartFailed;
         var info: StartupInfo = std.mem.zeroes(StartupInfo);
         info.size = @sizeOf(StartupInfo);
         info.flags = 0x100;
-        info.handles = ends;
+        info.handles = .{ ends[0], ends[1], if (launch.joined) ends[1] else ends[2] };
         info.attributes = &attributes;
         var made: ProcessInformation = undefined;
         // No window, Unicode environment, extended startup information.

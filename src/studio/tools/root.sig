@@ -20,6 +20,7 @@ pub const schedule = @import("schedule.sig");
 pub const git = @import("git.sig");
 pub const engine = @import("engine.sig");
 pub const child = @import("child.sig");
+pub const shell = @import("shell.sig");
 pub const sandbox = @import("sandbox.sig");
 pub const sandbox_probe = @import("sandbox_probe.sig");
 pub const sandbox_delete = @import("sandbox_delete.sig");
@@ -27,6 +28,7 @@ test {
     _ = json;
     _ = registry;
     _ = risk;
+    _ = risk.real_commands;
     _ = policy;
     _ = repair;
     _ = agent;
@@ -43,6 +45,7 @@ test {
     _ = git;
     _ = engine;
     _ = child;
+    _ = shell;
     _ = sandbox;
     _ = @import("listing.sig");
     _ = sandbox_delete;
