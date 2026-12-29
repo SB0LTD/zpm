@@ -1,7 +1,7 @@
 //! Finding the tool calls in a finished answer.
 //!
-//! A call is taken only where a model puts one: starting on its own line,
-//! outside code blocks, with nothing but further calls after it. The same
+//! A call is taken only where a model puts one: starting on its own line, or
+//! right behind a finished sentence ("I fix both:<tool_call>"), outside code, with nothing but further calls after it. The same
 //! characters quoted, indented as code, inside a fence, or followed by more
 //! prose are text and stay text. When a call is broken, nothing inside it is
 //! looked at either: a file being written may itself contain an example.
@@ -297,11 +297,35 @@ const Lines = struct {
             // Four blanks or a tab make a line code.
             if (self.fence != 0 or indent > 3) continue;
             if (std.mem.startsWith(u8, body, "<tool_call>")) return start + indent;
+            if (behind(body)) |at| return start + indent + at;
             if (!repair) continue;
             if (std.mem.startsWith(u8, body, "[TOOL_CALLS]")) return start + indent;
             // Behind a <tool_call> that was itself only quoted, this is the
             // rest of the quotation.
             if (std.mem.startsWith(u8, body, "<function=") and !std.mem.endsWith(u8, trimEnd(self.text[0..start]), "<tool_call>")) return start + indent;
+        }
+        return null;
+    }
+    /// A call that goes on behind the words of a line. It has to begin like
+    /// one; quoted, in code, or as a word of a sentence it is text.
+    fn behind(line: []const u8) ?usize {
+        if (line[0] == '>') return null;
+        var from: usize = 0;
+        while (std.mem.findPos(u8, line, from, "<tool_call>")) |at| : (from = at + 1) {
+            const before = line[0..at];
+            if (std.mem.countScalar(u8, before, '`') % 2 != 0) continue;
+            // (at the end of the line its form follows on the next one)
+            const inner = trimStart(line[at + "<tool_call>".len ..]);
+            if (inner.len != 0 and inner[0] != '{' and !std.mem.startsWith(u8, inner, "<function=")) continue;
+            const words = trimEnd(before);
+            if (words.len == 0) continue;
+            const last = words[words.len - 1];
+            const opens = std.mem.findScalar(u8, "([{<\"'`=|", last) != null or for ([_][]const u8{ "\u{201c}", "\u{2018}", "\u{ab}", "\u{201e}" }) |q| {
+                if (std.mem.endsWith(u8, words, q)) break true;
+            } else false;
+            if (opens) continue;
+            const ended = std.mem.findScalar(u8, ".:!?;)*", last) != null or std.mem.endsWith(u8, words, "\u{2026}") or std.mem.endsWith(u8, words, "\u{3002}") or std.mem.endsWith(u8, words, "\u{ff1a}");
+            if (ended or words.len == before.len) return at;
         }
         return null;
     }
@@ -420,6 +444,26 @@ test "repair: prose and quoted code never run" {
     try nothing("{\"name\":\"read_file\",\"arguments\":{\"path\":\"a\"},\"note\":\"example\"}");
     // An example first, the real call last.
     try one(call ++ "\nThat was the form. Now:\n<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>", "read_file", "{\"path\":\"a\"}");
+}
+
+test "repair: a call right behind a sentence" {
+    const call = "<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>";
+    // As Qwen4 wrote it.
+    try one("Two bugs.\n\nI'll fix both:" ++ call, "read_file", "{\"path\":\"a\"}");
+    try testing.expectEqualStrings("Two bugs.\n\nI'll fix both:", parser.content);
+    try testing.expectEqual(@as(usize, 2), calls_of("I'll fix **both**: " ++ call ++ call).len);
+    try one("Let me look" ++ call, "read_file", "{\"path\":\"a\"}");
+    try one("In `a` it is wrong. <tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a\"}}</tool_call>", "read_file", "{\"path\":\"a\"}");
+    // Quoted, in code, or with more behind it: text.
+    try nothing("The form is `" ++ call);
+    try nothing("The form is (" ++ call);
+    try nothing("It says \"" ++ call);
+    try nothing("> He wrote:" ++ call);
+    try nothing("    He wrote:" ++ call);
+    try nothing("```\nHe wrote:" ++ call);
+    try nothing("The form is:" ++ call ++ "\nNever use it.");
+    try nothing("A call begins so:<tool_call> and then comes the function.");
+    try testing.expectEqualStrings("I'll fix both:", visible("I'll fix both:<tool_call>\n<func", true));
 }
 
 test "repair: a broken call runs nothing, not even what is inside it" {
