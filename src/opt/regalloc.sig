@@ -191,7 +191,7 @@ pub const Ra = struct {
 pub fn hasReg(f: *const Func, v: V) bool {
     const i = &f.insts[v];
     return switch (i.op) {
-        .nop, .store, .memcpy, .memmove, .memset, .br, .cbr, .brcc, .ret, .unreach, .trap, .cmpf, .testf, .fcmpf, .spill, .slot => false,
+        .nop, .store, .memcpy, .memmove, .memset, .br, .cbr, .brcc, .table, .ret, .unreach, .trap, .cmpf, .testf, .fcmpf, .spill, .slot => false,
         .call => i.ty != .void,
         else => i.ty != .void,
     };
@@ -354,7 +354,10 @@ fn conventions(comptime T: type, r: *Ra) void {
                 .ret => {
                     const ar = f.rets(v);
                     var k: usize = 0;
-                    while (k < ar.len) : (k += 2) if (ar[k] != none) r.addTie(ar[k], none, regOf(T, ar[k + 1]), w);
+                    while (k < ar.len) : (k += 2) {
+                        const loc: ir.Loc = @bitCast(ar[k + 1]);
+                        if (loc.kind != .stack and ar[k] != none) r.addTie(ar[k], none, regOf(T, ar[k + 1]), w);
+                    }
                 },
                 else => {},
             }
@@ -381,9 +384,10 @@ pub fn For(comptime T: type) type {
             // Edges that need copies and cannot hold them.
             for (0..f.nr) |ri| {
                 const b = f.rpo[ri];
-                if (f.blocks[b].succ[1] == none) continue;
-                for (0..2) |k| {
-                    const t = f.blocks[b].succ[k];
+                const n = f.nsucc(b);
+                if (n < 2) continue;
+                for (0..n) |k| {
+                    const t = f.succs(b)[k];
                     if (f.blocks[t].npreds > 1) _ = try cfg.splitEdge(f, b, k);
                 }
             }
