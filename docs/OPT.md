@@ -77,6 +77,13 @@ A processor describes them in two places of the front end:
 `@cVaArg` asks the same `convention` where a lone variable argument of the type would be, so
 arguments passed by address and structures in several registers need nothing more.
 
+### Tail calls
+
+`Ctx.tail` is the register in which a processor takes the target of an indirect tail call; null:
+calls that must be tail calls are refused. In the IR such a call is a `ret` with `imm` 1 or 2 whose
+pairs are the arguments (ir.sig). It needs no more room on the stack than this function's own
+arguments took, and no argument in this function's frame; anything else is refused with the reason.
+
 ### Error return traces
 
 `Ctx.trace` names the register that the address of the trace travels in, between functions with the

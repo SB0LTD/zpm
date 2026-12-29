@@ -60,7 +60,7 @@ pub const Op = enum(u8) {
     jcc,
     call_sym,
     call_reg,
-    ret, // the epilogue
+    ret, // the epilogue; imm 1: then a jump to the symbol aux, 2: to the address in a
     ud2,
     // vector registers; ty is the shape
     fmov, // reg <- reg
@@ -263,6 +263,24 @@ fn E(comptime Sink: type) type {
             if (e.r.reg[v] != ra.no_reg) return .{ .reg = e.r.reg[v] };
             if (e.r.slot[v] != none) return .{ .mem = e.slotMem(e.r.slot[v], 0) };
             return null;
+        }
+
+        /// Brings (value, location) pairs to their places; the last step is left to `flush`. Those
+        /// in memory first: a copy to memory may need the register of an indirect call's target.
+        fn places(e: *Self, pairs: []const u32, base: u8, off: i32) !void {
+            for (0..2) |regs| {
+                var k: usize = 0;
+                while (k < pairs.len) : (k += 2) {
+                    const loc: ir.Loc = @bitCast(pairs[k + 1]);
+                    if ((loc.kind == .stack) != (regs == 0)) continue;
+                    const ty = e.f.insts[pairs[k]].ty;
+                    if (regs == 0)
+                        try e.move(.{ .mem = .{ .base = base, .disp = off + @as(i32, @intCast(loc.n)) } }, pairs[k], ty)
+                    else
+                        try e.move(.{ .reg = ra.locReg(pairs[k + 1]) }, pairs[k], spillTy(ty));
+                }
+                if (regs == 0) try e.flush();
+            }
         }
 
         /// The copies that phis of `t` want on the edge from `b`.
@@ -536,14 +554,7 @@ fn E(comptime Sink: type) type {
                 .spill => try e.one(.{ .d = .{ .mem = e.slotMem(e.r.slot[i.aux], 0) }, .s = .{ .reg = try e.reg(i.a) }, .ty = spillTy(i.ty) }),
                 .call => {
                     const c = f.call(v);
-                    const ar = f.args(v);
-                    var k: usize = 0;
-                    while (k < ar.len) : (k += 2) {
-                        const loc: ir.Loc = @bitCast(ar[k + 1]);
-                        const ty = f.insts[ar[k]].ty;
-                        const to: Place = if (loc.kind == .stack) .{ .mem = .{ .base = ra.rsp, .disp = @intCast(loc.n) } } else .{ .reg = ra.locReg(ar[k + 1]) };
-                        try e.move(to, ar[k], if (loc.kind == .stack) ty else spillTy(ty));
-                    }
+                    try e.places(f.args(v), ra.rsp, 0);
                     if (i.a != none) try e.move(.{ .reg = ra.scratch_gp }, i.a, .i64);
                     try e.flush();
                     if (i.a != none) try e.out(.{ .op = .call_reg, .a = ra.scratch_gp }) else try e.out(.{ .op = .call_sym, .aux = i.aux });
@@ -573,11 +584,10 @@ fn E(comptime Sink: type) type {
                 },
                 .br => {},
                 .ret => {
-                    const ar = f.rets(v);
-                    var k: usize = 0;
-                    while (k < ar.len) : (k += 2) try e.move(.{ .reg = ra.locReg(ar[k + 1]) }, ar[k], spillTy(f.insts[ar[k]].ty));
+                    // The results, or the arguments of a tail call: on the stack, where ours came.
+                    try e.places(f.rets(v), ra.rbp, 16);
                     try e.flush();
-                    try e.out(.{ .op = .ret });
+                    try e.out(.{ .op = .ret, .imm = i.imm, .aux = if (i.imm == 1) i.info else none, .a = if (i.imm == 2) ra.scratch_gp else ra.no_reg });
                 },
                 .unreach => {},
                 .trap => try e.out(.{ .op = .ud2 }),

@@ -58,6 +58,7 @@ pub fn possible(f: *const Func, call: V, g: Body) bool {
             if (!fits(f.typeOf(x), i.ty)) return false;
         },
         .ret => {
+            if (i.imm != 0) return false;
             const n = g.extra[i.aux];
             for (c.ret, 0..) |loc, r| {
                 if (loc == none) continue;

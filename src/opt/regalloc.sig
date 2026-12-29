@@ -354,7 +354,10 @@ fn conventions(comptime T: type, r: *Ra) void {
                 .ret => {
                     const ar = f.rets(v);
                     var k: usize = 0;
-                    while (k < ar.len) : (k += 2) if (ar[k] != none) r.addTie(ar[k], none, regOf(T, ar[k + 1]), w);
+                    while (k < ar.len) : (k += 2) {
+                        const loc: ir.Loc = @bitCast(ar[k + 1]);
+                        if (loc.kind != .stack and ar[k] != none) r.addTie(ar[k], none, regOf(T, ar[k + 1]), w);
+                    }
                 },
                 else => {},
             }
