@@ -122,7 +122,7 @@ pub const State = struct {
             .win64 => {
                 if (!t.aggregate) {
                     const l = t.leaves[0];
-                    if (l.kind == .float and t.size <= 8 or l.kind == .vector and t.size == 16) return .one(.parts, t.size, Loc.sse(0));
+                    if ((l.kind == .float and t.size <= 8) or (l.kind == .vector and t.size == 16)) return .one(.parts, t.size, Loc.sse(0));
                     // A 128-bit integer comes back in xmm0.
                     if (l.kind == .int and t.size == 16) return .one(.parts, 16, Loc.sse(0));
                 }
