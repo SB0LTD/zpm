@@ -60,6 +60,7 @@ test {
     _ = @import("arm64_simd.sig");
     _ = @import("riscv.sig");
     _ = @import("s390x.sig");
+    _ = @import("powerpc.sig");
     _ = object;
     _ = inline_asm;
     _ = constraints;

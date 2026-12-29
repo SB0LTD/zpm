@@ -187,6 +187,7 @@ const Expander = struct {
                 .aarch64 => try x.armOperand(q, m),
                 .riscv64, .riscv32 => try x.riscvOperand(q, m),
                 .s390x => try x.zOperand(q, m),
+                .powerpc64, .powerpc64le, .powerpc, .powerpcle => try x.ppcOperand(q, m),
                 else => return x.fail("inline assembly for this processor is not supported", .{}),
             }
         }
@@ -441,6 +442,44 @@ const Expander = struct {
                     'O' => try x.print("{d}", .{mem.disp}),
                     'R' => try x.print("%{s}", .{mem.base}),
                     'S' => try x.print("{d}(%{s})", .{ mem.disp, mem.base }),
+                    else => return x.fail("a place in memory has no modifier '{c}'", .{m}),
+                }
+            },
+        }
+    }
+
+    // --------------------------------------------------------------- PowerPC
+
+    fn ppcOperand(x: *Expander, q: *const Operand, m: u8) Error!void {
+        switch (q.value) {
+            .label => |name| try x.put(name),
+            .imm => |v| switch (m) {
+                0 => try x.print("{d}", .{v}),
+                // `add%I2`: with a constant.
+                'I' => try x.put("i"),
+                'n' => try x.print("{d}", .{0 -% v}),
+                else => return x.fail("a number has no modifier '{c}'", .{m}),
+            },
+            .symbol => |s| try x.symbol(s.name, s.addend),
+            .reg => |name| switch (m) {
+                0 => try x.put(name),
+                'I' => {},
+                // The second one of a pair.
+                'L' => {
+                    const n = @import("powerpc.sig").register(name) orelse return x.fail("the modifier 'L' needs a register", .{});
+                    if (n >= 31) return x.fail("the modifier 'L' needs a register", .{});
+                    try x.print("{d}", .{n + 1});
+                },
+                else => return x.fail("a register has no modifier '{c}'", .{m}),
+            },
+            .mem => |mem| {
+                if (mem.base.len == 0 or mem.symbol.len > 0) return x.fail("this address is not supported", .{});
+                switch (m) {
+                    0 => if (mem.index.len > 0) return x.fail("an index needs an instruction of its own", .{}) else try x.print("{d}({s})", .{ mem.disp, mem.base }),
+                    'y' => if (mem.index.len > 0) try x.print("{s},{s}", .{ mem.base, mem.index }) else if (mem.disp == 0) try x.print("0,{s}", .{mem.base}) else return x.fail("this address is not supported", .{}),
+                    // `lwz%U1%X1`: with update, with an index.
+                    'U' => {},
+                    'X' => if (mem.index.len > 0) try x.put("x"),
                     else => return x.fail("a place in memory has no modifier '{c}'", .{m}),
                 }
             },

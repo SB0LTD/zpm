@@ -152,6 +152,7 @@ pub fn parse(text: []const u8, arch: Arch, diag: *Diag) Error!Constraint {
                 .aarch64 => armLetter(a, text[i..]),
                 .riscv64, .riscv32 => riscvLetter(a, text[i..]),
                 .s390x => zLetter(a, text[i..]),
+                .powerpc64, .powerpc64le, .powerpc, .powerpcle => ppcLetter(a, text[i..]),
                 else => 0,
             };
             if (used == 0) return fail(diag, "unknown constraint '{s}'", .{text});
@@ -185,6 +186,8 @@ fn allGeneral(arch: Arch) u32 {
         .riscv64, .riscv32 => 0xffff_ffe2,
         // r0 is no base of an address, r15 the stack pointer.
         .s390x => 0x7ffe,
+        // r1, r2 and r13 have a purpose of their own.
+        .powerpc64, .powerpc64le, .powerpc, .powerpcle => 0xffff_dff9,
         else => 0,
     };
 }
@@ -312,6 +315,23 @@ fn zLetter(a: *Alternative, t: []const u8) usize {
     return 1;
 }
 
+fn ppcLetter(a: *Alternative, t: []const u8) usize {
+    switch (t[0]) {
+        // As a base register 0 means nothing.
+        'b' => a.registers.general |= 0xffff_dff8,
+        'f', 'd' => a.registers.vector |= 0xffff_ffff,
+        'Q' => a.memory = true,
+        'Z' => a.memory = true,
+        'I' => a.immediate = range(-0x8000, 0x7fff),
+        'K' => a.immediate = range(0, 0xffff),
+        'M' => a.immediate = range(32, 63),
+        'O' => a.immediate = range(0, 0),
+        'P' => a.immediate = range(-0x7fff, 0x8000),
+        else => return 0,
+    }
+    return 1;
+}
+
 /// The bit of a register, or null when it is not one that holds operands.
 pub fn byName(name: []const u8, arch: Arch) ?Registers {
     switch (arch) {
@@ -344,6 +364,11 @@ pub fn byName(name: []const u8, arch: Arch) ?Registers {
         },
         .riscv64, .riscv32 => {
             const n = @import("riscv.sig").dwarf(name) orelse return null;
+            const bit = @as(u32, 1) << @intCast(n & 31);
+            return if (n < 32) .{ .general = bit } else .{ .vector = bit };
+        },
+        .powerpc64, .powerpc64le, .powerpc, .powerpcle => {
+            const n = @import("powerpc.sig").register(name) orelse return null;
             const bit = @as(u32, 1) << @intCast(n & 31);
             return if (n < 32) .{ .general = bit } else .{ .vector = bit };
         },

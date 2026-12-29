@@ -7,6 +7,7 @@ const core = @import("core.sig");
 const cfi = @import("cfi.sig");
 const lines = @import("lines.sig");
 const x86 = @import("x86.sig");
+const powerpc = @import("powerpc.sig");
 
 const Asm = core.Asm;
 const Lex = core.Lex;
@@ -545,7 +546,7 @@ pub fn run(a: *Asm, s: *Source, w: []const u8, l: *Lex) Error!bool {
 
         .byte => try numbers(a, l, 1),
         .short => try numbers(a, l, 2),
-        .word => try numbers(a, l, if (a.arch().isX86() or a.arch() == .s390x) 2 else 4),
+        .word => try numbers(a, l, if (a.arch().isX86() or a.arch() == .s390x or a.arch().isPpc()) 2 else 4),
         .long => try numbers(a, l, 4),
         .quad => try numbers(a, l, 8),
         .octa => while (!l.done()) {
@@ -1229,7 +1230,8 @@ fn numbers(a: *Asm, l: *Lex, size: u8) Error!void {
     while (true) {
         // .word %pltpcrel(f)
         if (!a.arch().isX86() and l.peek() == '%') return a.unsupported("relocation operators with '%' are not supported in data", .{});
-        try a.data(try a.expr(l), size);
+        const e = try a.expr(l);
+        try a.data(if (a.arch().isPpc()) try powerpc.suffix(a, l, e) else e, size);
         if (!l.eat(',')) break;
     }
 }

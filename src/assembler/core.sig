@@ -1,6 +1,6 @@
 //! The part of the assembler that knows no processor: statements, macros, expressions, symbols,
-//! sections, layout and relocations. directives.sig has the directives, x86.sig, arm64.sig and
-//! riscv.sig the instructions.
+//! sections, layout and relocations. directives.sig has the directives, x86.sig, arm64.sig,
+//! riscv.sig, s390x.sig and powerpc.sig the instructions.
 //!
 //! A section is a chain of fragments. Most hold bytes; the others have a size that is only known
 //! once the addresses are (alignment, `.org`, jumps with a short and a long form, LEB128). What an
@@ -14,6 +14,7 @@ const x86 = @import("x86.sig");
 const arm64 = @import("arm64.sig");
 const riscv = @import("riscv.sig");
 const s390x = @import("s390x.sig");
+const powerpc = @import("powerpc.sig");
 const cfi = @import("cfi.sig");
 const lines = @import("lines.sig");
 
@@ -125,6 +126,55 @@ pub const Mod = enum(u8) {
     tls_gd_pcrel_hi,
     // s390x
     gotent,
+    // PowerPC, `powerpc.operators`
+    p_l,
+    p_h,
+    p_ha,
+    p_high,
+    p_higha,
+    p_higher,
+    p_highera,
+    p_highest,
+    p_highesta,
+    p_toc,
+    p_toc_l,
+    p_toc_h,
+    p_toc_ha,
+    p_got,
+    p_got_l,
+    p_got_h,
+    p_got_ha,
+    p_tprel,
+    p_tprel_l,
+    p_tprel_h,
+    p_tprel_ha,
+    p_tprel_higher,
+    p_tprel_highera,
+    p_tprel_highest,
+    p_tprel_highesta,
+    p_dtprel,
+    p_dtprel_l,
+    p_dtprel_h,
+    p_dtprel_ha,
+    p_got_tprel,
+    p_got_tprel_l,
+    p_got_tprel_h,
+    p_got_tprel_ha,
+    p_got_tlsgd,
+    p_got_tlsgd_l,
+    p_got_tlsgd_h,
+    p_got_tlsgd_ha,
+    p_got_tlsld,
+    p_got_tlsld_l,
+    p_got_tlsld_h,
+    p_got_tlsld_ha,
+    p_tls,
+    p_tlsgd,
+    p_tlsld,
+    p_local,
+    p_notoc,
+    p_dtpmod,
+    p_tocbase,
 };
 
 const mod_names = [_]struct { []const u8, Mod }{
@@ -245,6 +295,14 @@ pub const Fix = enum(u8) {
     z_disp20,
     z_imm16,
     z_imm32,
+    // PowerPC: jumps, half an instruction, one that is a multiple of 4, one relative to its place,
+    // and what the instruction is for
+    p_b24,
+    p_b14,
+    p_d16,
+    p_ds16,
+    p_r16,
+    p_mark,
 
     pub fn relative(f: Fix) bool {
         return switch (f) {
@@ -253,15 +311,16 @@ pub const Fix = enum(u8) {
             .a_adrp, .a_adr, .a_b26, .a_bl26, .a_b19, .a_b14, .a_ldr19 => true,
             .r_branch, .r_jal, .r_call, .r_pcrel_hi20 => true,
             .z_pc16dbl, .z_pc32dbl => true,
+            .p_b24, .p_b14, .p_r16 => true,
             else => false,
         };
     }
     pub fn size(f: Fix) u32 {
         return switch (f) {
             .d8, .p8, .x_abs8, .x_rel8 => 1,
-            .d16, .p16, .secidx, .x_abs16, .x_rel16, .z_pc16dbl, .z_disp12, .z_imm16 => 2,
+            .d16, .p16, .secidx, .x_abs16, .x_rel16, .z_pc16dbl, .z_disp12, .z_imm16, .p_d16, .p_ds16, .p_r16 => 2,
             .d64, .p64, .x_abs64, .r_call => 8,
-            .raw, .x_tlscall => 0,
+            .raw, .x_tlscall, .p_mark => 0,
             else => 4,
         };
     }
@@ -721,6 +780,7 @@ pub const Asm = struct {
                 if (a.arch() == .aarch64 and try arm64.directive(a, w, &l)) return;
                 if (a.arch().isRiscv() and try riscv.directive(a, w, &l)) return;
                 if (a.arch() == .s390x and try s390x.directive(a, w, &l)) return;
+                if (a.arch().isPpc() and try powerpc.directive(a, w, &l)) return;
                 return a.unsupported("unknown directive '{s}'", .{w});
             }
             // Name .req register
@@ -752,6 +812,7 @@ pub const Asm = struct {
             .aarch64 => try arm64.instruction(a, w, l),
             .riscv64, .riscv32 => try riscv.instruction(a, w, l),
             .s390x => try s390x.instruction(a, w, l),
+            .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.instruction(a, w, l),
             .arm, .thumb => return a.unsupported("32-bit ARM instructions are not supported by this assembler yet", .{}),
         }
         if (!l.done()) return a.fail("unexpected '{s}' after the instruction", .{l.rest()});
@@ -1290,7 +1351,8 @@ pub const Asm = struct {
             s = a.symbols.at(i);
         }
         const x = try a.refer(i);
-        if (l.at(0) == '@') {
+        // PowerPC's operators belong to the whole expression.
+        if (l.at(0) == '@' and !a.arch().isPpc()) {
             const save = l.i;
             l.i += 1;
             const w = l.word();
@@ -2049,6 +2111,7 @@ pub const Asm = struct {
                         .aarch64 => arm64.nops(b),
                         .riscv64, .riscv32 => riscv.nops(b, a.rv_compressed),
                         .s390x => s390x.nops(b),
+                        .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.nops(b, a.arch().isBig()),
                         else => @memset(b, 0),
                     } else {
                         const v: u64 = if (f.expr == none) 0 else @bitCast(a.constOf(f.expr) orelse 0);
@@ -2156,6 +2219,7 @@ pub const Asm = struct {
                 .d16, .x_abs16 => .p16,
                 .d32, .x_abs32, .x_abs32s => .p32,
                 .d64, .x_abs64 => .p64,
+                .p_d16 => .p_r16,
                 else => null,
             };
             if (relative != null and m != null and a.sectionOfFrag(m.?.frag) == sec and !(a.macho() and a.arch() != .x86)) {
@@ -2194,7 +2258,8 @@ pub const Asm = struct {
                     a.sameAtom(x, a.placeAt(x.frag, place))
                 else
                     s.binding == .local or (a.macho() and s.binding != .weak);
-                if (near and s.kind != .ifunc) return .{ .number = a.addressOf(x) +% v.off -% @as(i64, @bitCast(place)) };
+                // A function with a second entry: the linker knows which one is meant.
+                if (near and s.kind != .ifunc and !(a.arch().isPpc() and s.other != 0)) return .{ .number = a.addressOf(x) +% v.off -% @as(i64, @bitCast(place)) };
             };
         }
         switch (kind) {
@@ -2224,6 +2289,7 @@ pub const Asm = struct {
             .aarch64 => try arm64.relocation(a, kind, v.mod, a.aux_now),
             .riscv64, .riscv32 => try riscv.relocation(a, kind, v.mod),
             .s390x => try s390x.relocation(a, kind, v.mod),
+            .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.relocation(a, kind, v.mod),
             else => return a.unsupported("no relocations for this processor", .{}),
         } };
     }
@@ -2234,6 +2300,7 @@ pub const Asm = struct {
             .aarch64 => arm64.dataReloc(a, kind, mod),
             .riscv64, .riscv32 => riscv.dataReloc(a, kind, mod),
             .s390x => s390x.dataReloc(a, kind, mod),
+            .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.dataReloc(a, kind, mod),
             else => a.unsupported("no relocations for this processor", .{}),
         };
     }
@@ -2356,6 +2423,7 @@ pub const Asm = struct {
                 .aarch64 => try arm64.patch(a, f, b, x, mod),
                 .riscv64, .riscv32 => try riscv.patch(a, f, b, x, mod),
                 .s390x => try s390x.patch(a, f, b, x, mod),
+                .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.patch(a, f, b, x, mod),
                 else => return a.fail("the value cannot be put here", .{}),
             },
         }
@@ -2505,7 +2573,7 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
         .arena = .{ .buf = mem },
         .diag = diag,
         .comment = switch (t.arch) {
-            .x86_64, .x86, .riscv64, .riscv32, .s390x => '#',
+            .x86_64, .x86, .riscv64, .riscv32, .s390x, .powerpc64, .powerpc64le, .powerpc, .powerpcle => '#',
             .aarch64 => if (t.format == .macho) ';' else 0,
             .arm, .thumb => '@',
         },
@@ -2515,6 +2583,7 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
     };
     if (t.format == .macho and (t.arch == .x86)) return a.unsupported("32-bit Mach-O is not supported", .{});
     if (t.format != .elf and t.arch == .s390x) return a.unsupported("s390x has only ELF", .{});
+    if (t.format != .elf and t.arch.isPpc()) return a.unsupported("PowerPC has only ELF", .{});
     if (t.format != .elf and t.arch.isRiscv()) return a.unsupported("RISC-V has only ELF", .{});
     try directives.start(&a);
     return a;
