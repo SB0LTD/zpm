@@ -143,16 +143,18 @@ const Cpu = struct {
             .muldi => out[0] = .{ .g = 18, .n = 8, .x = c.get(18, 8) *% c.get(10, 8) },
             .umulh, .smulh => out[0] = .{ .g = 18, .n = 8, .x = try t.laneOp(if (s == .umulh) .mulhu else .mulhs, .i64, c.get(18, 8), c.get(10, 8), 0) },
             .udivmodqi, .divmodqi, .udivmodhi, .divmodhi, .udivmodsi, .divmodsi => {
-                const n: u32, const a: u8, const b: u8, const q: u8, const rest: u8 = switch (s) {
+                // How many bytes, the two operands, the quotient and the rest.
+                const u: [5]u8 = switch (s) {
                     .udivmodqi, .divmodqi => .{ 1, 24, 22, 24, 25 },
                     .udivmodhi, .divmodhi => .{ 2, 24, 22, 22, 24 },
                     else => .{ 4, 22, 18, 18, 22 },
                 };
+                const n: u32 = u[0];
                 const signed = s == .divmodqi or s == .divmodhi or s == .divmodsi;
-                const x = c.get(a, n);
-                const y = c.get(b, n);
-                out[0] = .{ .g = q, .n = n, .x = try t.laneOp(if (signed) .sdiv else .udiv, Ty.int(n), x, y, 0) };
-                out[1] = .{ .g = rest, .n = n, .x = try t.laneOp(if (signed) .srem else .urem, Ty.int(n), x, y, 0) };
+                const x = c.get(u[1], n);
+                const y = c.get(u[2], n);
+                out[0] = .{ .g = u[3], .n = n, .x = try t.laneOp(if (signed) .sdiv else .udiv, Ty.int(n), x, y, 0) };
+                out[1] = .{ .g = u[4], .n = n, .x = try t.laneOp(if (signed) .srem else .urem, Ty.int(n), x, y, 0) };
             },
             .udivdi, .umoddi, .divdi, .moddi => out[0] = .{ .g = 18, .n = 8, .x = try t.laneOp(switch (s) {
                 .udivdi => .udiv,

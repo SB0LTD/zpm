@@ -412,24 +412,25 @@ fn nine(w: []const u16, d: u8) ?M {
     switch ((a >> 8) & 15) {
         0...3 => {
             const store = a & 0x200 != 0;
-            const op: Op, const r: u8 = switch (a & 15) {
+            const op: Op = switch (a & 15) {
                 0 => {
                     if (w.len < 2) return null;
                     return .{ .op = if (store) .sts else .lds, .d = d, .k = w[1] };
                 },
-                1 => .{ if (store) .st_inc else .ld_inc, z },
-                2 => .{ if (store) .st_dec else .ld_dec, z },
+                1, 9, 13 => if (store) .st_inc else .ld_inc,
+                2, 10, 14 => if (store) .st_dec else .ld_dec,
+                12 => if (store) .st_x else .ld_x,
                 4 => return .{ .op = if (store) .xch else .lpm, .d = d },
                 5 => return .{ .op = if (store) .las else .lpm_inc, .d = d },
                 6 => return .{ .op = if (store) .lac else .elpm, .d = d },
                 7 => return .{ .op = if (store) .lat else .elpm_inc, .d = d },
-                9 => .{ if (store) .st_inc else .ld_inc, y },
-                10 => .{ if (store) .st_dec else .ld_dec, y },
-                12 => .{ if (store) .st_x else .ld_x, x },
-                13 => .{ if (store) .st_inc else .ld_inc, x },
-                14 => .{ if (store) .st_dec else .ld_dec, x },
                 15 => return .{ .op = if (store) .push else .pop, .d = d },
                 else => return null,
+            };
+            const r: u8 = switch (a & 12) {
+                0 => z,
+                8 => y,
+                else => x,
             };
             return .{ .op = op, .d = d, .r = r };
         },

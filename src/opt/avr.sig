@@ -2151,7 +2151,8 @@ fn E(comptime Sink: type) type {
         }
         /// An operation with a constant, on any register. Keeps the flags that it does not make itself.
         fn small(e: *Self, op: X, d: u32, k: i32) !void {
-            const plain: as.Op, const with: as.Op = switch (op) {
+            // With the constant, and with a register.
+            const both: [2]as.Op = switch (op) {
                 .ldi => .{ .ldi, .mov },
                 .subi => .{ .subi, .sub },
                 .sbci => .{ .sbci, .sbc },
@@ -2159,12 +2160,12 @@ fn E(comptime Sink: type) type {
                 .ori => .{ .ori, .@"or" },
                 else => .{ .cpi, .cp },
             };
-            if (d >= 16) return e.imm(plain, d, k & 0xff);
-            if (k & 0xff == 0) return e.two(with, d, zero_reg);
+            if (d >= 16) return e.imm(both[0], d, k & 0xff);
+            if (k & 0xff == 0) return e.two(both[1], d, zero_reg);
             const other = 31;
             try e.two(.mov, 0, other);
             try e.imm(.ldi, other, k & 0xff);
-            try e.two(with, d, other);
+            try e.two(both[1], d, other);
             try e.two(.mov, other, 0);
         }
 
