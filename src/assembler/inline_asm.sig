@@ -689,7 +689,8 @@ const Expander = struct {
                 'I' => {},
                 // The second one of a pair.
                 'L' => {
-                    const n = @import("powerpc.sig").register(name) orelse return x.fail("the modifier 'L' needs a register", .{});
+                    // A name, or a number alone.
+                    const n = @import("powerpc.sig").register(name) orelse std.fmt.parseInt(u32, name, 10) catch return x.fail("the modifier 'L' needs a register", .{});
                     if (n >= 31) return x.fail("the modifier 'L' needs a register", .{});
                     try x.print("{d}", .{n + 1});
                 },
