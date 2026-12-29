@@ -463,8 +463,10 @@ pub fn simulate(p: *const z.Code, s: *ir.Scratch, conf: z.Config, locs: []const 
                 c.fcc_at = c.steps;
             },
             .movcc, .fmovcc, .bpcc, .fbcc => {
-                if (i.cc == .xcc and c.model == .v8) return error.Unsupported;
-                const yes = if (i.cc == .xcc) try (c.xcc orelse return error.BadFlags).holds(i.c) else try c.holds(f.f == .fbcc or i.cc == .fcc, i.c);
+                // `fbcc` has no `cc`.
+                const all = f.f != .fbcc and i.cc == .xcc;
+                if (all and c.model == .v8) return error.Unsupported;
+                const yes = if (all) try (c.xcc orelse return error.BadFlags).holds(i.c) else try c.holds(f.f == .fbcc or i.cc == .fcc, i.c);
                 switch (f.f) {
                     .movcc => if (yes) try c.set(i.d, try c.second(i)),
                     .fmovcc => if (yes) try c.setFloat(i.d, ty, try c.float(i.a, ty)),
