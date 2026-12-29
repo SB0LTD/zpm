@@ -222,6 +222,7 @@ pub fn simulate(p: *const z.Code, s: *ir.Scratch, conf: z.Config, locs: []const 
                     .add => try c.calc(.add, i.d, a, b),
                     // With the carry of 32 bits, which is the borrow of the last comparison.
                     .addx => try c.set(i.d, a +% b +% @intFromBool((c.icc orelse return error.BadFlags).ltu)),
+                    .subx => try c.set(i.d, a -% b -% @intFromBool((c.icc orelse return error.BadFlags).ltu)),
                     .sub => try c.calc(.sub, i.d, a, b),
                     .@"and" => try c.set(i.d, a & b),
                     .andn => try c.set(i.d, a & ~b),
