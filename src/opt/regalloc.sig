@@ -494,7 +494,11 @@ pub fn For(comptime T: type) type {
             const live_in = try s.fill(u32, f.nb, none);
             const touched = try s.take(B, f.nb);
             const work = try s.take(B, f.nb);
-            r.segs = try s.take(Seg, 6 * @as(usize, f.n) + 16 * @as(usize, f.nb));
+            // How many there are is known afterwards: a value of a loop with many blocks is in all of
+            // them, and where constants need registers there are many such values.
+            const from = std.mem.alignForward(usize, s.pos, @alignOf(Seg));
+            if (from > s.mem.len) return error.NoSpace;
+            r.segs = try s.take(Seg, @min((s.mem.len - from) / @sizeOf(Seg), none));
             for (f.rpo[0..f.nr]) |b| {
                 var v = f.blocks[b].first;
                 while (v != none) : (v = f.insts[v].next) {
@@ -559,6 +563,8 @@ pub fn For(comptime T: type) type {
                     if (short[v]) r.weight[v] = std.math.floatMax(f32) / @as(f32, @floatFromInt(r.len[v]));
                 }
             }
+            r.segs = r.segs[0..r.nsegs];
+            s.pos = from + r.segs.len * @sizeOf(Seg);
             conventions(T, &r);
             try T.constraints(&r, conf);
 

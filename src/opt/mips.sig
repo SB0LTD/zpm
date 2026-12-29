@@ -1652,6 +1652,13 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             }
             try e.flush();
         }
+        // The unwinder comes from a call that may have changed $gp, as every call of o32 may.
+        if (e.gp and e.conf.gp == .lost) for (f.preds(b)) |q| {
+            const x = f.term(q);
+            if (x == none or f.insts[x].op != .invoke or f.blocks[q].succ[1] != b) continue;
+            try e.access(try loadOp(conf.word(), true), as.gp, sp, e.gp_at);
+            break;
+        };
         const guarded = f.guarded(b);
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
