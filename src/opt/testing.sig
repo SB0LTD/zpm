@@ -278,7 +278,8 @@ pub fn interpretWith(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32,
                 .param => for (if (small) params32 else params, in) |p, x| {
                     if (p.loc == i.aux or (p.soft != none and p.soft == i.aux)) r[0] = x;
                     if (small and p.ty.size() == 8 and i.ty == .i32) for ([_]u32{ p.loc, p.soft }) |l| if (l != none) {
-                        if ((opt.split64.upper(l) catch none) == i.aux) r[0] = x >> 32;
+                        if ((if (f.big) l else opt.split64.upper(l) catch none) == i.aux) r[0] = x >> 32;
+                        if (f.big and (opt.split64.upper(l) catch none) == i.aux) r[0] = x;
                     };
                 },
                 .iconst => for (0..i.ty.lanes()) |k| put(&r, i.ty.elem(), @intCast(k), @bitCast(i.imm)),
