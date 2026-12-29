@@ -148,6 +148,25 @@ pub const Device = struct {
         return self.base + self.used;
     }
 
+    pub const Free = struct { low: u64, high: u64 };
+    /// Where the free memory begins and ends, for who writes at both ends of
+    /// it. A block that grows gives `bytes`, with memory behind all of them;
+    /// others give what they have.
+    pub fn free(self: *Device, bytes: u64) Error!Free {
+        const from = std.mem.alignForward(u64, self.used, 256);
+        var until = std.mem.alignBackward(u64, self.size, 256);
+        if (from > until) return error.OutOfMemory;
+        if (self.grows) {
+            if (bytes > until - from) return error.OutOfMemory;
+            until = @min(until, std.mem.alignForward(u64, from + bytes, 4096));
+            if (until > self.backed) {
+                try self.back(self.backed, until - self.backed);
+                self.backed = until;
+            }
+        }
+        return .{ .low = self.base + from, .high = self.base + until };
+    }
+
     pub const Spent = struct {
         kernels: [kernel_count]u64 = @splat(0),
         tiles: [tile_count]u64 = @splat(0),
@@ -780,3 +799,23 @@ pub const Blas = struct {
         return if (code == 3) error.OutOfMemory else error.Card;
     }
 };
+
+test "both ends of a block that grows can be written" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    var pool: Pool = .{};
+    var d = try Device.reserving(&pool);
+    defer d.close();
+    _ = try d.take(1000);
+    const used = d.used;
+    const bytes = 40 << 20;
+    const f = try d.free(bytes);
+    try std.testing.expect(f.high - f.low >= bytes and f.high <= d.base + d.size);
+    for ([_]u64{ f.low, f.high - 4 }) |at| floats(at)[0] = 1;
+    try std.testing.expectEqual(used, d.used);
+    // What was not taken goes back, and can be had again.
+    d.rest();
+    try std.testing.expect(d.backed < f.high - d.base);
+    const again = try d.free(bytes);
+    floats(again.high - 4)[0] = 2;
+    try std.testing.expectError(error.OutOfMemory, d.free(d.size));
+}

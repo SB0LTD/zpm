@@ -39,21 +39,24 @@ pub const Language = struct {
     signs: ?[7][]const u8 = null,
     /// It has to be written in Latin letters.
     spelled: bool = false,
+    /// Words that nearly every sentence has, to tell the languages with
+    /// Latin letters apart.
+    common: []const u8 = "",
 };
 pub const languages = [_]Language{
-    .{ .code = "en", .name = "English", .id = 259, .short = &.{ .{ "mrs", "misess" }, .{ "mr", "mister" }, .{ "dr", "doctor" }, .{ "st", "saint" }, .{ "co", "company" }, .{ "jr", "junior" }, .{ "maj", "major" }, .{ "gen", "general" }, .{ "drs", "doctors" }, .{ "rev", "reverend" }, .{ "lt", "lieutenant" }, .{ "hon", "honorable" }, .{ "sgt", "sergeant" }, .{ "capt", "captain" }, .{ "esq", "esquire" }, .{ "ltd", "limited" }, .{ "col", "colonel" }, .{ "ft", "fort" } }, .signs = .{ "and", "at", "percent", "hash", "dollar", "pound", "degree" } },
-    .{ .code = "de", .name = "German", .id = 260, .short = &.{ .{ "fr", "frau" }, .{ "dr", "doktor" }, .{ "st", "sankt" }, .{ "co", "firma" }, .{ "jr", "junior" } }, .signs = .{ "und", "at", "prozent", "raute", "dollar", "pfund", "grad" } },
-    .{ .code = "fr", .name = "French", .id = 262, .short = &.{ .{ "mme", "madame" }, .{ "mr", "monsieur" }, .{ "dr", "docteur" }, .{ "st", "saint" }, .{ "co", "compagnie" }, .{ "jr", "junior" }, .{ "ltd", "limitée" } }, .signs = .{ "et", "arobase", "pour cent", "dièse", "dollar", "livre", "degrés" } },
-    .{ .code = "es", .name = "Spanish", .id = 284, .short = &.{ .{ "sra", "señora" }, .{ "sr", "señor" }, .{ "dr", "doctor" }, .{ "dra", "doctora" }, .{ "st", "santo" }, .{ "co", "compañía" }, .{ "jr", "junior" }, .{ "ltd", "limitada" } }, .signs = .{ "y", "arroba", "por ciento", "numeral", "dolar", "libra", "grados" } },
-    .{ .code = "it", .name = "Italian", .id = 285, .short = &.{ .{ "sig", "signore" }, .{ "dr", "dottore" }, .{ "st", "santo" }, .{ "co", "compagnia" }, .{ "jr", "junior" }, .{ "ltd", "limitata" } }, .signs = .{ "e", "chiocciola", "per cento", "cancelletto", "dollaro", "sterlina", "gradi" } },
-    .{ .code = "pt", .name = "Portuguese", .id = 286, .short = &.{ .{ "sra", "senhora" }, .{ "sr", "senhor" }, .{ "dr", "doutor" }, .{ "dra", "doutora" }, .{ "st", "santo" }, .{ "co", "companhia" }, .{ "jr", "júnior" }, .{ "ltd", "limitada" } }, .signs = .{ "e", "arroba", "por cento", "cardinal", "dólar", "libra", "graus" } },
-    .{ .code = "pl", .name = "Polish", .id = 294, .short = &.{ .{ "p", "pani" }, .{ "m", "pan" }, .{ "dr", "doktor" }, .{ "sw", "święty" }, .{ "jr", "junior" } }, .signs = .{ "i", "małpa", "procent", "krzyżyk", "dolar", "funt", "stopnie" } },
-    .{ .code = "tr", .name = "Turkish", .id = 295, .short = &.{ .{ "b", "bay" }, .{ "byk", "büyük" }, .{ "dr", "doktor" } }, .signs = .{ "ve", "at", "yüzde", "diyez", "dolar", "sterlin", "derece" } },
+    .{ .code = "en", .name = "English", .id = 259, .short = &.{ .{ "mrs", "misess" }, .{ "mr", "mister" }, .{ "dr", "doctor" }, .{ "st", "saint" }, .{ "co", "company" }, .{ "jr", "junior" }, .{ "maj", "major" }, .{ "gen", "general" }, .{ "drs", "doctors" }, .{ "rev", "reverend" }, .{ "lt", "lieutenant" }, .{ "hon", "honorable" }, .{ "sgt", "sergeant" }, .{ "capt", "captain" }, .{ "esq", "esquire" }, .{ "ltd", "limited" }, .{ "col", "colonel" }, .{ "ft", "fort" } }, .signs = .{ "and", "at", "percent", "hash", "dollar", "pound", "degree" }, .common = "the and a you is are of to in my that it this with for we i have good not so what" },
+    .{ .code = "de", .name = "German", .id = 260, .short = &.{ .{ "fr", "frau" }, .{ "dr", "doktor" }, .{ "st", "sankt" }, .{ "co", "firma" }, .{ "jr", "junior" } }, .signs = .{ "und", "at", "prozent", "raute", "dollar", "pfund", "grad" }, .common = "der die das und ist ich nicht ein eine einen wir sie es mein meine guten auf mit zu den im für wie war" },
+    .{ .code = "fr", .name = "French", .id = 262, .short = &.{ .{ "mme", "madame" }, .{ "mr", "monsieur" }, .{ "dr", "docteur" }, .{ "st", "saint" }, .{ "co", "compagnie" }, .{ "jr", "junior" }, .{ "ltd", "limitée" } }, .signs = .{ "et", "arobase", "pour cent", "dièse", "dollar", "livre", "degrés" }, .common = "le la les et est je vous nous un une des du pas mon que dans pour il elle ce au bonjour" },
+    .{ .code = "es", .name = "Spanish", .id = 284, .short = &.{ .{ "sra", "señora" }, .{ "sr", "señor" }, .{ "dr", "doctor" }, .{ "dra", "doctora" }, .{ "st", "santo" }, .{ "co", "compañía" }, .{ "jr", "junior" }, .{ "ltd", "limitada" } }, .signs = .{ "y", "arroba", "por ciento", "numeral", "dolar", "libra", "grados" }, .common = "el la los las y es que no un una en mi con por para del está yo buenos muy estoy" },
+    .{ .code = "it", .name = "Italian", .id = 285, .short = &.{ .{ "sig", "signore" }, .{ "dr", "dottore" }, .{ "st", "santo" }, .{ "co", "compagnia" }, .{ "jr", "junior" }, .{ "ltd", "limitata" } }, .signs = .{ "e", "chiocciola", "per cento", "cancelletto", "dollaro", "sterlina", "gradi" }, .common = "il la lo che e è non un una di del per con mio buona sono ciao gli della questo mi ti" },
+    .{ .code = "pt", .name = "Portuguese", .id = 286, .short = &.{ .{ "sra", "senhora" }, .{ "sr", "senhor" }, .{ "dr", "doutor" }, .{ "dra", "doutora" }, .{ "st", "santo" }, .{ "co", "companhia" }, .{ "jr", "júnior" }, .{ "ltd", "limitada" } }, .signs = .{ "e", "arroba", "por cento", "cardinal", "dólar", "libra", "graus" }, .common = "o a os as e é que não um uma de do da em meu com para bom está eu você muito" },
+    .{ .code = "pl", .name = "Polish", .id = 294, .short = &.{ .{ "p", "pani" }, .{ "m", "pan" }, .{ "dr", "doktor" }, .{ "sw", "święty" }, .{ "jr", "junior" } }, .signs = .{ "i", "małpa", "procent", "krzyżyk", "dolar", "funt", "stopnie" }, .common = "i w nie jest to się na z że jestem jak dzień moi dobry my ty co tak" },
+    .{ .code = "tr", .name = "Turkish", .id = 295, .short = &.{ .{ "b", "bay" }, .{ "byk", "büyük" }, .{ "dr", "doktor" } }, .signs = .{ "ve", "at", "yüzde", "diyez", "dolar", "sterlin", "derece" }, .common = "ve bir bu ben sen çok için iyi ne değil var benim merhaba günaydın gün" },
     .{ .code = "ru", .name = "Russian", .id = 267, .short = &.{ .{ "г-жа", "госпожа" }, .{ "г-н", "господин" }, .{ "д-р", "доктор" } }, .signs = .{ "и", "собака", "процентов", "номер", "доллар", "фунт", "градус" } },
-    .{ .code = "cs", .name = "Czech", .id = 293, .short = &.{ .{ "dr", "doktor" }, .{ "ing", "inženýr" }, .{ "p", "pan" } }, .signs = .{ "a", "na", "procento", "křížek", "dolar", "libra", "stupně" } },
-    .{ .code = "nl", .name = "Dutch", .id = 297, .short = &.{ .{ "dhr", "de heer" }, .{ "mevr", "mevrouw" }, .{ "dr", "dokter" }, .{ "jhr", "jonkheer" } }, .signs = .{ "en", "bij", "procent", "hekje", "dollar", "pond", "graden" } },
+    .{ .code = "cs", .name = "Czech", .id = 293, .short = &.{ .{ "dr", "doktor" }, .{ "ing", "inženýr" }, .{ "p", "pan" } }, .signs = .{ "a", "na", "procento", "křížek", "dolar", "libra", "stupně" }, .common = "a je to se na v jsem dobrý že já ty jak ale den není moji můj si" },
+    .{ .code = "nl", .name = "Dutch", .id = 297, .short = &.{ .{ "dhr", "de heer" }, .{ "mevr", "mevrouw" }, .{ "dr", "dokter" }, .{ "jhr", "jonkheer" } }, .signs = .{ "en", "bij", "procent", "hekje", "dollar", "pond", "graden" }, .common = "de het een en is ik niet van mijn wij we je dat goede op met voor zijn" },
     .{ .code = "ar", .name = "Arabic", .id = 5022, .short = &.{}, .signs = .{ "و", "على", "في المئة", "رقم", "دولار", "جنيه", "درجة" } },
-    .{ .code = "hu", .name = "Hungarian", .id = 5753, .short = &.{ .{ "dr", "doktor" }, .{ "b", "bácsi" }, .{ "nőv", "nővér" } }, .signs = .{ "és", "kukac", "százalék", "kettőskereszt", "dollár", "font", "fok" } },
+    .{ .code = "hu", .name = "Hungarian", .id = 5753, .short = &.{ .{ "dr", "doktor" }, .{ "b", "bácsi" }, .{ "nőv", "nővér" } }, .signs = .{ "és", "kukac", "százalék", "kettőskereszt", "dollár", "font", "fok" }, .common = "a az és egy nem van hogy én jó ez te mi vagyok napot" },
     .{ .code = "hi", .name = "Hindi", .id = 6680, .short = &.{}, .signs = null },
     // Only in Latin letters: pinyin with the number of the tone behind each
     // syllable, romaji, and Hangul as it is usually written over.
@@ -63,25 +66,52 @@ pub const languages = [_]Language{
 };
 const signs = [_][]const u8{ "&", "@", "%", "#", "$", "£", "°" };
 
-/// The language of a word for it; "auto" looks at the letters.
+/// The language of a word for it; "auto" looks at the letters, and among Latin
+/// ones at the common words. Nothing to go by is English.
 pub fn language(code: []const u8, text: []const u8) ?*const Language {
-    var wanted = code;
-    if (std.mem.eql(u8, code, "auto")) {
-        wanted = "en";
-        var at: usize = 0;
-        while (at < text.len) {
-            wanted = switch (unicode.decode(text, &at)) {
-                0x400...0x4ff => "ru",
-                0x600...0x6ff => "ar",
-                0x900...0x97f => "hi",
-                else => continue,
-            };
-            break;
+    if (!std.mem.eql(u8, code, "auto")) return named(code);
+    var at: usize = 0;
+    while (at < text.len) return named(switch (unicode.decode(text, &at)) {
+        0x400...0x4ff => "ru",
+        0x600...0x6ff => "ar",
+        0x900...0x97f => "hi",
+        else => continue,
+    });
+    // English stands first and keeps what is even.
+    var best: *const Language = &languages[0];
+    var most: usize = 0;
+    for (&languages) |*l| {
+        const n = commonIn(l, text);
+        if (n > most) {
+            most = n;
+            best = l;
         }
     }
+    return best;
+}
+fn named(code: []const u8) ?*const Language {
     return for (&languages) |*l| {
-        if (std.mem.eql(u8, l.code, wanted)) break l;
+        if (std.mem.eql(u8, l.code, code)) break l;
     } else null;
+}
+/// How many words of a text are common ones of a language.
+fn commonIn(l: *const Language, text: []const u8) usize {
+    var n: usize = 0;
+    var at: usize = 0;
+    while (at < text.len) {
+        const from = at;
+        while (at < text.len and isWordAt(text, at)) _ = unicode.decode(text, &at);
+        if (at == from) {
+            _ = unicode.decode(text, &at);
+            continue;
+        }
+        var room: [64]u8 = undefined;
+        if (at - from > room.len / 2) continue;
+        const word = room[0 .. unicode.mapCase(text[from..at], .lower, &room) orelse continue];
+        var list = std.mem.tokenizeScalar(u8, l.common, ' ');
+        while (list.next()) |c| n += @intFromBool(std.mem.eql(u8, c, word));
+    }
+    return n;
 }
 
 pub const Trouble = enum {
@@ -664,6 +694,25 @@ test "what can not be read" {
     try testing.expectEqual(.long, Bench.of("en", "a b " ** 60).trouble);
     try testing.expectEqual(null, language("xx", ""));
     try testing.expectEqualStrings("ru", language("auto", "да").?.code);
+}
+
+test "the language of a sentence" {
+    for ([_][2][]const u8{
+        .{ "en", "Good evening, my friends. It is so good to see you." },
+        .{ "en", "Hello" },
+        .{ "en", "" },
+        .{ "de", "Guten Abend, meine Freunde. Es ist schön, euch zu sehen." },
+        .{ "fr", "Bonjour mes amis, je suis content de vous voir." },
+        .{ "es", "Buenos días, amigos, hoy es un día muy bonito." },
+        .{ "it", "Ciao a tutti, questo è il mio gatto e non mangia." },
+        .{ "pt", "Bom dia, eu não sei o que você quer." },
+        .{ "pl", "Dzień dobry, jestem tutaj i nie wiem co to jest." },
+        .{ "tr", "Merhaba, bu benim evim ve çok güzel." },
+        .{ "cs", "Dobrý den, já jsem Petr a to je můj dům." },
+        .{ "nl", "Goede avond, ik ben blij dat het niet regent." },
+        .{ "hu", "Jó napot, én vagyok az orvos és ez a házam." },
+        .{ "ru", "Добрый вечер" },
+    }) |c| try testing.expectEqualStrings(c[0], language("auto", c[1]).?.code);
 }
 
 test "figures, short words and signs" {

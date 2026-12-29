@@ -382,7 +382,8 @@ pub const Vae = struct {
                 try self.small("post_quant_conv", 4, &was, latents[i..][0..4]);
             }
         }
-        var room: Room = .{ .low = d.base + std.mem.alignForward(u64, d.used, 256), .high = d.base + std.mem.alignBackward(u64, d.size, 256) };
+        const ends = try d.free(decodeBytes(d, high, wide));
+        var room: Room = .{ .low = ends.low, .high = ends.high };
         var name: weights.Name = .{};
         var x = try start(d, &room, latents, high, wide, deep_in);
         x = try self.alone(d, &room, "decoder.conv_in", x, 512, .{});
@@ -401,7 +402,8 @@ pub const Vae = struct {
     /// middle of what the encoder thinks possible.
     pub fn encode(self: *Vae, d: *Device, pixels: []const f32, high: u64, wide: u64, out: []f32) Error!void {
         self.kept = self.make.keptBy(.in);
-        var room: Room = .{ .low = d.base + std.mem.alignForward(u64, d.used, 256), .high = d.base + std.mem.alignBackward(u64, d.size, 256) };
+        const ends = try d.free(encodeBytes(d, high, wide));
+        var room: Room = .{ .low = ends.low, .high = ends.high };
         var name: weights.Name = .{};
         var x = try start(d, &room, pixels, high * factor, wide * factor, 3);
         x = try self.alone(d, &room, "encoder.conv_in", x, 128, .{});
