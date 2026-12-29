@@ -40,7 +40,7 @@ pub fn write(out: *const Output, target: Target, buffer: []u8) Error![]const u8 
         if (!std.math.isPowerOfTwo(@max(s.alignment, 1))) return error.Invalid;
         if (s.link) |i| if (i >= out.sections.len) return error.Invalid;
     }
-    var w: Writer = .{ .buf = buffer, .top = buffer.len };
+    var w: Writer = .{ .buf = buffer, .top = buffer.len, .order = if (target.arch.isBig()) .big else .little };
     switch (target.format) {
         .elf => try elf(out, target, &w),
         .coff => try coff(out, target, &w),
@@ -55,6 +55,7 @@ const Writer = struct {
     pos: usize = 0,
     /// From here on the tables for the time of writing.
     top: usize,
+    order: std.lang.Endian,
 
     fn skip(w: *Writer, n: usize) Error!usize {
         if (n > w.top - w.pos) return error.NoSpace;
@@ -76,10 +77,10 @@ const Writer = struct {
         w.set(T, at, v);
     }
     fn set(w: *Writer, comptime T: type, at: usize, v: T) void {
-        std.mem.writeInt(T, w.buf[at..][0..@sizeOf(T)], v, .little);
+        std.mem.writeInt(T, w.buf[at..][0..@sizeOf(T)], v, w.order);
     }
     fn get(w: *Writer, comptime T: type, at: usize) T {
-        return std.mem.readInt(T, w.buf[at..][0..@sizeOf(T)], .little);
+        return std.mem.readInt(T, w.buf[at..][0..@sizeOf(T)], w.order);
     }
     fn alignTo(w: *Writer, n: usize) Error!void {
         _ = try w.zeros(std.mem.alignForward(usize, w.pos, @max(n, 1)) - w.pos);
@@ -160,6 +161,7 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
         .aarch64 => 183,
         .arm, .thumb => 40,
         .riscv64, .riscv32 => 243,
+        .s390x => 22,
     };
     const word: usize = if (wide) 8 else 4;
     const n = out.sections.len;
@@ -427,7 +429,7 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
     try elfSection(w, wide, .{ .name = at_shstrtab, .kind = 3, .offset = section_names, .size = section_names_size, .alignment = 1 });
 
     // The header.
-    @memcpy(w.buf[header..][0..7], &[7]u8{ 0x7f, 'E', 'L', 'F', if (wide) 2 else 1, 1, 1 });
+    @memcpy(w.buf[header..][0..7], &[7]u8{ 0x7f, 'E', 'L', 'F', if (wide) 2 else 1, if (target.arch.isBig()) 2 else 1, 1 });
     w.set(u16, header + 16, 1);
     w.set(u16, header + 18, machine);
     w.set(u32, header + 20, 1);

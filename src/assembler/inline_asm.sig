@@ -186,6 +186,7 @@ const Expander = struct {
                 .x86_64, .x86 => try x.x86Operand(q, m),
                 .aarch64 => try x.armOperand(q, m),
                 .riscv64, .riscv32 => try x.riscvOperand(q, m),
+                .s390x => try x.zOperand(q, m),
                 else => return x.fail("inline assembly for this processor is not supported", .{}),
             }
         }
@@ -406,6 +407,42 @@ const Expander = struct {
             .mem => |mem| {
                 if (m != 0 or mem.index.len > 0 or mem.base.len == 0 or mem.symbol.len > 0) return x.fail("this address is not supported", .{});
                 try x.print("{d}({s})", .{ mem.disp, mem.base });
+            },
+        }
+    }
+
+    // ----------------------------------------------------------------- s390x
+
+    fn zOperand(x: *Expander, q: *const Operand, m: u8) Error!void {
+        switch (q.value) {
+            .label => |name| try x.put(name),
+            .imm => |v| switch (m) {
+                0 => try x.print("{d}", .{v}),
+                'b' => try x.print("{d}", .{v & 0xff}),
+                'x' => try x.print("{d}", .{v & 0xffff}),
+                'h' => try x.print("{d}", .{@as(i16, @truncate(v))}),
+                else => return x.fail("a number has no modifier '{c}'", .{m}),
+            },
+            .symbol => |s| try x.symbol(s.name, s.addend),
+            .reg => |name| switch (m) {
+                0 => try x.print("%{s}", .{name}),
+                // The second one of a pair.
+                'N' => {
+                    const n = @import("s390x.sig").register(name) orelse return x.fail("the modifier 'N' needs a register", .{});
+                    try x.print("%{c}{d}", .{ name[0], n + 1 });
+                },
+                else => return x.fail("a register has no modifier '{c}'", .{m}),
+            },
+            .mem => |mem| {
+                if (mem.base.len == 0 or mem.symbol.len > 0) return x.fail("this address is not supported", .{});
+                switch (m) {
+                    0 => if (mem.index.len > 0) try x.print("{d}(%{s},%{s})", .{ mem.disp, mem.index, mem.base }) else try x.print("{d}(%{s})", .{ mem.disp, mem.base }),
+                    // The parts of an address, for an instruction with a length.
+                    'O' => try x.print("{d}", .{mem.disp}),
+                    'R' => try x.print("%{s}", .{mem.base}),
+                    'S' => try x.print("{d}(%{s})", .{ mem.disp, mem.base }),
+                    else => return x.fail("a place in memory has no modifier '{c}'", .{m}),
+                }
             },
         }
     }

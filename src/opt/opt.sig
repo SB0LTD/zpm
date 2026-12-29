@@ -23,6 +23,7 @@ pub const emit = @import("emit.sig");
 pub const arm64 = @import("arm64.sig");
 pub const loongarch64 = @import("loongarch64.sig");
 pub const ppc64 = @import("ppc64.sig");
+pub const s390x = @import("s390x.sig");
 pub const riscv64 = @import("riscv64.sig");
 pub const mips = @import("mips.sig");
 pub const arm32 = @import("arm32.sig");
@@ -148,6 +149,9 @@ test {
     _ = ppc64;
     _ = ppc64.as;
     _ = @import("ppc64_testing.sig");
+    _ = s390x;
+    _ = s390x.as;
+    _ = @import("s390x_testing.sig");
     _ = riscv64;
     _ = riscv64.as;
     _ = @import("riscv64_testing.sig");
