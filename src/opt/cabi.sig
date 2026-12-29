@@ -270,7 +270,7 @@ pub const State = struct {
         return switch (abi) {
             .o32 => if (t.aggregate) 0 else w - t.size,
             // Floats begin their word.
-            .n64 => if (t.aggregate or t.leaves[0].kind == .float) 0 else w - t.size,
+            .n64 => if (t.aggregate or (t.leaves[0].kind == .float and t.size >= 4)) 0 else w - t.size,
             else => w - t.size,
         };
     }
