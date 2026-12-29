@@ -74,6 +74,7 @@ pub const Target = struct {
         return switch (i.op) {
             .swap, .fetchadd, .cas => true,
             .fma, .fmin, .fmax => i.ty.isVec() and k <= 1,
+            .blend => k >= 1,
             else => false,
         };
     }
@@ -98,7 +99,7 @@ pub const Target = struct {
             while (v != none) : (v = f.insts[v].next) {
                 const i = &f.insts[v];
                 const x = switch (i.op) {
-                    .copy, .trunc, .zext, .bitcast => i.a,
+                    .copy, .trunc, .zext, .bitcast, .blend => i.a,
                     .cas => i.c,
                     .fma => if (i.ty.isVec()) i.c else continue,
                     .memcpy, .memmove, .memset => return error.Unsupported,
@@ -1165,6 +1166,28 @@ fn E(comptime Sink: type) type {
                     }
                     try e.out(.{ .op = .fcmp, .ty = ty, .a = a, .b = b });
                     try e.out(.{ .op = .fcsel, .ty = ty, .from = ty, .d = d, .a = a, .b = b, .cc = if (i.op == .fmin) .mi else .gt });
+                },
+                .smin => try e.three(.vsmin, i, d),
+                .smax => try e.three(.vsmax, i, d),
+                .umin => try e.three(.vumin, i, d),
+                .umax => try e.three(.vumax, i, d),
+                .mask => {
+                    if (!ty.isFloat()) return e.three(switch (i.cc) {
+                        .eq => .vcmeq,
+                        .sgt => .vcmgt,
+                        else => return error.Unsupported,
+                    }, i, d);
+                    if (i.cc == .eq) return e.three(.fcmeq, i, d);
+                    if (i.cc != .ult and i.cc != .ule) return error.Unsupported;
+                    // There is only "greater".
+                    try e.out(.{ .op = if (i.cc == .ult) .fcmgt else .fcmge, .ty = ty, .d = d, .a = try e.reg(i.b), .b = try e.reg(i.a) });
+                },
+                .blend => {
+                    const b = try e.reg(i.b);
+                    const c = try e.reg(i.c);
+                    if (b == d or c == d) return error.Unsupported;
+                    try e.copy(ty, d, try e.reg(i.a));
+                    try e.out(.{ .op = .bsl, .ty = ty, .d = d, .a = b, .b = c });
                 },
                 .fma => {
                     const a = try e.reg(i.a);

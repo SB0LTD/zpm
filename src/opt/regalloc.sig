@@ -216,6 +216,8 @@ pub const X86 = struct {
         const i = &f.insts[v];
         return switch (i.op) {
             // dst = a op b: a moves into dst first.
+            .blend => k == 0 and !cfg_.avx,
+            .mask => k == 1 and !cfg_.avx,
             .sub, .fsub, .fdiv, .fmin, .fmax => if (i.flags.mem) k >= 1 else k == 1 and !(i.ty.isSse() and cfg_.avx),
             .add, .mul, .@"and", .@"or", .xor, .fadd, .fmul => i.flags.mem and k >= 1,
             .udiv, .sdiv, .urem, .srem => k == 1,
@@ -289,7 +291,7 @@ pub const X86 = struct {
                         r.addTie(v, i.c, 0, w);
                         r.addTie(i.c, v, 0, w);
                     },
-                    .add, .sub, .mul, .@"and", .@"or", .xor, .neg, .not, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .copy, .trunc, .zext, .sext, .bswap, .bitcast, .fma => {
+                    .add, .sub, .mul, .@"and", .@"or", .xor, .neg, .not, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .smin, .smax, .umin, .umax, .mask, .copy, .trunc, .zext, .sext, .bswap, .bitcast, .fma => {
                         if (i.ty.isSse() and conf.avx and i.op != .copy and i.op != .fma) continue;
                         if (i.a != none) {
                             r.addTie(v, i.a, 0, w);

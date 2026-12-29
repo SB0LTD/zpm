@@ -96,6 +96,15 @@ pub const Op = enum(u8) {
     vshl,
     vshr,
     vsar,
+    vmins,
+    vmaxs,
+    vminu,
+    vmaxu,
+    vcmpeq, // d <- all bits of each lane where a op b, else none
+    vcmpgt,
+    vcmp, // the same for floats; imm: 0 equal, 1 less, 2 less or equal
+    vandn, // d <- ~a & b
+    vblend, // d <- b where the register imm is set, else a (AVX)
     splat, // d <- lowest lane of a
     extract_half, // d <- upper 16 bytes of a
     shuffle, // d <- a shuffled by imm (pshufd)
@@ -456,6 +465,42 @@ fn E(comptime Sink: type) type {
                 .fdiv => try e.fbinary(.fdiv, i, d),
                 .fmin => try e.fbinary(.fmin, i, d),
                 .fmax => try e.fbinary(.fmax, i, d),
+                .smin => try e.fbinary(.vmins, i, d),
+                .smax => try e.fbinary(.vmaxs, i, d),
+                .umin => try e.fbinary(.vminu, i, d),
+                .umax => try e.fbinary(.vmaxu, i, d),
+                .mask => {
+                    const float = i.ty.isFloat();
+                    const op: Op = if (float) .vcmp else if (i.cc == .eq) .vcmpeq else .vcmpgt;
+                    const k: i64 = switch (i.cc) {
+                        .eq => 0,
+                        .ult => if (float) 1 else return error.Unsupported,
+                        .ule => if (float) 2 else return error.Unsupported,
+                        .sgt => if (float) return error.Unsupported else 0,
+                        else => return error.Unsupported,
+                    };
+                    var a = try e.reg(i.a);
+                    const b = try e.reg(i.b);
+                    if (!e.conf.feat.avx) {
+                        if (b == d and d != a) return error.Unsupported;
+                        try e.copy(i.ty, d, a);
+                        a = d;
+                    }
+                    try e.out(.{ .op = op, .ty = i.ty, .d = d, .a = a, .b = .{ .reg = b }, .imm = k });
+                },
+                .blend => {
+                    const m = try e.reg(i.a);
+                    const b = try e.reg(i.b);
+                    const c = try e.reg(i.c);
+                    if (e.conf.feat.avx) return e.out(.{ .op = .vblend, .ty = i.ty, .d = d, .a = c, .b = .{ .reg = b }, .imm = m });
+                    if (d == m) return error.Unsupported;
+                    const t = ra.scratch_mem;
+                    try e.copy(i.ty, t, m);
+                    try e.out(.{ .op = .vandn, .ty = i.ty, .d = t, .a = t, .b = .{ .reg = c } });
+                    try e.copy(i.ty, d, b);
+                    try e.out(.{ .op = .vand, .ty = i.ty, .d = d, .a = d, .b = .{ .reg = m } });
+                    try e.out(.{ .op = .vor, .ty = i.ty, .d = d, .a = d, .b = .{ .reg = t } });
+                },
                 .fma => {
                     try e.copy(i.ty, d, try e.reg(i.a));
                     try e.out(.{ .op = .fma213, .ty = i.ty, .d = d, .a = try e.reg(i.b), .b = .{ .reg = try e.reg(i.c) } });

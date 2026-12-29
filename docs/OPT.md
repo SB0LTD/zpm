@@ -26,7 +26,7 @@ can retry or take another way.
 | `mem2reg.sig` | stack slots, and the fields of structs in them, become values |
 | `simplify.sig` | constants, algebra, divisions by constants as multiplications, repeated work, loads already known (also from before a branch or a loop that does not touch them), copies seen through, branches with known results, small branches to selects, minimum and maximum of floats |
 | `loops.sig` | loop rotation, moving fixed work out of loops, products of a counter as counters of their own, values that one round leaves in memory for the next kept in registers |
-| `vector.sig` | counting loops over arrays run on 16 or 32 byte vectors, with overlap checked at run time |
+| `vector.sig` | counting loops over arrays run on 16 or 32 byte vectors, with overlap checked at run time; choices between two values become masks (`Options.masks`), sums, minima and maxima are gathered per lane |
 | `select.sig` | x86-64: addressing modes, operations on memory, compare and branch |
 | `regalloc.sig` | registers by weight over live ranges, for both processors; a loop's variable and its next value share one; spilling |
 | `emit.sig` | block layout, parallel moves; x86-64: frame, instructions |
@@ -123,6 +123,7 @@ a simulated ARM in both instruction sets, with 64-bit, 32-bit and no float regis
 
 - 32-bit ARM: Thumb-1 (ARMv6-M, ARMv8-M baseline), big-endian, vectors.
 - Other processors than x86, ARM and RISC-V.
-- Vector shifts by amounts that differ, vector comparisons, minimum/maximum of integers; vector
-  loops with more than one block.
-- 128-bit values: the front end splits an integer into two halves. There is no 16-byte atomic.
+- Vector shifts by amounts that differ; comparisons in vector loops of elements of another size
+  than the values they choose; vector loops with more than one block.
+- 128-bit values in the IR: the front end splits an integer into two halves. A 16-byte atomic is a call
+  (`Sym.cas16` or compiler_rt).
