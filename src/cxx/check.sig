@@ -1471,7 +1471,7 @@ fn reinterpret(p: *Parser, e: u32, target: Type) Error!bool {
     if (a == .vector or b == .vector) return a != .complex and b != .complex and try vectors.casts(p, from, target);
     if (a == .pointer and b == .pointer) return true;
     if (a == .member_ptr and b == .member_ptr) return (t.kind(t.node(from).a) == .func) == (t.kind(t.node(target).a) == .func);
-    if ((a == .pointer or a == .nullptr) and t.isInteger(target)) return t.intBits(target) >= 64;
+    if ((a == .pointer or a == .nullptr) and t.isInteger(target)) return t.intBits(target) >= t.intBits(t.sizeType());
     if ((t.isInteger(from) or a == .enum_) and b == .pointer) return true;
     return false;
 }
