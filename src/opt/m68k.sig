@@ -1034,10 +1034,10 @@ fn E(comptime Sink: type) type {
                 switch (m.s) {
                     .reg => |s| {
                         // No byte of an address register can be stored.
-                        const other = m.ty == .i8 and !isData(s);
-                        if (other) try e.op2(.exg, .l, reg_(0), reg_(s));
-                        try e.op2(.move, size, reg_(if (other) 0 else s), mem(d));
-                        if (other) try e.op2(.exg, .l, reg_(0), reg_(s));
+                        const low_ = m.ty == .i8 and !isData(s);
+                        if (low_) try e.op2(.exg, .l, reg_(0), reg_(s));
+                        try e.op2(.move, size, reg_(if (low_) 0 else s), mem(d));
+                        if (low_) try e.op2(.exg, .l, reg_(0), reg_(s));
                     },
                     .imm => |x| try e.op2(.move, size, .{ .imm = ir.signExtend(x, m.ty.bits()) }, mem(d)),
                     // A value in memory has a word, and it is at the end of it.
