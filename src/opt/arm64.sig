@@ -41,6 +41,9 @@ pub const Config = struct {
     frame: bool = false,
     /// Touch every page of a large frame, in order: Windows grows the stack only that way.
     probe: bool = false,
+    /// Save and restore two registers at once only if their numbers follow each other: the unwind
+    /// information of Windows has no code for others.
+    adjacent: bool = false,
 };
 
 /// Everything after the machine-independent passes. `sink` has label(block) and inst(M).
@@ -805,7 +808,9 @@ fn E(comptime Sink: type) type {
                 const g = e.saved[k];
                 const ty: Ty = if (g >= vec) .f64 else .i64;
                 const off: i64 = @intCast(8 * k);
-                if (k + 1 < e.saved.len and (e.saved[k + 1] >= vec) == (g >= vec)) {
+                if (k + 1 < e.saved.len and (e.saved[k + 1] >= vec) == (g >= vec) and
+                    (!e.conf.adjacent or e.saved[k + 1] == g + 1))
+                {
                     try e.put(.{ .op = if (save) .stp else .ldp, .ty = ty, .d = g, .c = e.saved[k + 1], .a = sp, .imm = off });
                     k += 2;
                 } else {
