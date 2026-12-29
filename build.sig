@@ -755,6 +755,9 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // The optimizing code generator of the Sig compiler (docs/OPT.md).
     _ = try ctx.addModule("opt", "src/opt/opt.sig");
     _ = try addTest(ctx, test_all, "test-opt", "src/opt/opt.sig", &.{});
+    // Static libraries and stub shared objects, also for the Sig compiler.
+    _ = try ctx.addModule("archive", "src/archive/archive.sig");
+    _ = try addTest(ctx, test_all, "test-archive", "src/archive/archive.sig", &.{});
 
     // compress.sig is the root; lzfse.sig imports lzvn.sig by relative path.
     _ = try ctx.addModule("compress", "src/compress/compress.sig");
