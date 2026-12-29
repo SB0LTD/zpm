@@ -91,6 +91,7 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
         if (cfg.tidy(f)) try cfg.analyze(f, s);
         try watch.after("simplify after vector");
     }
+    if (try loops.reduce(f, s)) try watch.after("reduce");
     _ = try simplify.dce(f, s);
     try watch.after("dce");
 }

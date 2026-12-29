@@ -928,6 +928,11 @@ const Gen = struct {
                 try g.set(sum, ty, try g.add(.{ .op = all[g.r.uintLessThan(usize, 4)], .ty = ty, .a = try g.get(sum, ty), .b = x }));
             }
         }
+        if (ty == .i64 and sum != none and g.r.boolean()) {
+            const m = try g.add(.{ .op = .add, .ty = .i64, .a = i, .b = try g.con(.i64, g.r.uintLessThan(u32, 3)) });
+            const w = try g.add(.{ .op = .mul, .ty = .i64, .a = m, .b = try g.con(.i64, ([_]i64{ 6, 7, 24, -40 })[g.r.uintLessThan(usize, 4)]) });
+            try g.set(sum, .i64, try g.add(.{ .op = .xor, .ty = .i64, .a = try g.get(sum, .i64), .b = w }));
+        }
         try g.set(s, .i64, try g.add(.{ .op = .add, .ty = .i64, .a = i, .b = try g.con(.i64, 1) }));
         try g.goto(head);
         g.b = end;
@@ -1687,6 +1692,47 @@ test "a slot read whole and in halves becomes values" {
     _ = try f.append(b, .{ .op = .ret, .aux = n });
     try opt.optimize(&f, &s, .{});
     try onlyStores(&f, 1);
+}
+test "a product of the counter becomes a counter" {
+    var s: ir.Scratch = .{ .mem = &test_mem };
+    var f: ir.Func = try .init(&s, .{ .insts = 2000, .blocks = 60, .extra = 2000, .slots = 40 });
+    var prng: std.Random.DefaultPrng = .init(1);
+    var g: Gen = .{ .f = &f, .r = prng.random(), .big = false };
+    g.b = try f.newBlock();
+    const p = try g.add(.{ .op = .param, .ty = .i64, .aux = params[0].loc });
+    const i = try f.newSlot(8, 3);
+    const sum = try f.newSlot(8, 3);
+    try g.set(i, .i64, try g.con(.i64, 0));
+    try g.set(sum, .i64, try g.con(.i64, 0));
+    const head = try f.newBlock();
+    const in = try f.newBlock();
+    const end = try f.newBlock();
+    try g.goto(head);
+    g.b = head;
+    try g.branch(try g.add(.{ .op = .icmp, .ty = .i64, .cc = .ult, .a = try g.get(i, .i64), .b = try g.con(.i64, 10) }), in, end);
+    g.b = in;
+    // x[i].a + x[i].b, of 24 bytes each
+    const at = try g.add(.{ .op = .add, .ty = .i64, .a = p, .b = try g.add(.{ .op = .mul, .ty = .i64, .a = try g.get(i, .i64), .b = try g.con(.i64, 24) }) });
+    const x = try g.add(.{ .op = .load, .ty = .i64, .a = at });
+    const y = try g.add(.{ .op = .load, .ty = .i64, .a = at, .imm = 8 });
+    const both = try g.add(.{ .op = .add, .ty = .i64, .a = x, .b = y });
+    try g.set(sum, .i64, try g.add(.{ .op = .add, .ty = .i64, .a = try g.get(sum, .i64), .b = both }));
+    try g.set(i, .i64, try g.add(.{ .op = .add, .ty = .i64, .a = try g.get(i, .i64), .b = try g.con(.i64, 1) }));
+    try g.goto(head);
+    g.b = end;
+    const n = try f.newExtra(3);
+    f.extra[n..][0..3].* = .{ 1, try g.get(sum, .i64), ir.Loc.gp(0) };
+    _ = try g.add(.{ .op = .ret, .aux = n });
+    try opt.cfg.analyze(&f, &s);
+    var values: Inputs = @splat(0);
+    values[0] = @bitCast(base);
+    const want = try interpret(&f, &s, values, 1000, false);
+    try opt.optimize(&f, &s, .{});
+    try std.testing.expectEqual(want, try interpret(&f, &s, values, 1000, false));
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) try std.testing.expect(f.insts[v].op != .mul);
+    }
 }
 test "lanes read from a vector in a slot" {
     var s: ir.Scratch = .{ .mem = &test_mem };

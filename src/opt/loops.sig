@@ -1,5 +1,6 @@
 //! Loops: rotation (the test moves to the bottom, with one copy in front) and moving work
-//! that is the same in every round in front of the loop.
+//! that is the same in every round in front of the loop, and products of a loop's counter that
+//! become counters themselves.
 
 const std = @import("std");
 const ir = @import("ir.sig");
@@ -190,4 +191,109 @@ pub fn hoist(f: *Func, s: *Scratch) Error!bool {
         }
     }
     return added;
+}
+
+/// Counters that a loop may get: each holds a register.
+const max_new = 4;
+
+/// `i * c` in every round of a loop where `i` grows by a constant: a second counter that grows by
+/// a multiple of it. Needs cfg.analyze and leaves it right.
+pub fn reduce(f: *Func, s: *Scratch) Error!bool {
+    const mark = s.pos;
+    defer s.pos = mark;
+    const New = struct { phi: V, c: i64, v: V };
+    var news: [max_new]New = undefined;
+    const map = try s.fill(V, f.insts.len, none);
+    var any = false;
+    for (0..f.nr) |hk| {
+        const h = f.rpo[hk];
+        if (f.blocks[h].header != h or h == 0) continue;
+        var n: usize = 0;
+        for (f.rpo[hk..f.nr]) |b| {
+            if (!cfg.inLoop(f, h, b)) continue;
+            // Not worth an addition per round where it is not computed in every one.
+            var always = true;
+            for (f.preds(h)) |p| if (f.dominates(h, p) and !f.dominates(b, p)) {
+                always = false;
+            };
+            if (!always) continue;
+            var v = f.blocks[b].first;
+            while (v != none) : (v = f.insts[v].next) {
+                const i = f.insts[v];
+                if (i.op != .mul or i.b != none or !i.ty.isInt() or map[v] != none) continue;
+                // One shift and addition do these.
+                if (i.imm == 3 or i.imm == 5 or i.imm == 9) continue;
+                // (i + k) * c is i * c + k * c.
+                var x = i.a;
+                var k: i64 = 0;
+                if (f.insts[x].op == .add and f.insts[x].b == none) {
+                    k = f.insts[x].imm;
+                    x = f.insts[x].a;
+                }
+                if (f.insts[x].op != .phi or f.insts[x].block != h or !counts(f, h, x)) continue;
+                var j: V = none;
+                for (news[0..n]) |w| if (w.phi == x and w.c == i.imm) {
+                    j = w.v;
+                };
+                if (j == none) {
+                    if (n == max_new) continue;
+                    j = try multiple(f, h, x, i.imm);
+                    news[n] = .{ .phi = x, .c = i.imm, .v = j };
+                    n += 1;
+                }
+                any = true;
+                if (k == 0) {
+                    map[v] = j;
+                    continue;
+                }
+                const m = &f.insts[v];
+                m.op = .add;
+                m.a = j;
+                m.imm = ir.signExtend(k *% i.imm, i.ty.bits());
+                m.flags = .{};
+            }
+        }
+    }
+    if (!any) return false;
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) {
+            var k: u32 = 0;
+            while (f.operand(v, k)) |x| : (k += 1) if (x.* < map.len and map[x.*] != none) {
+                x.* = map[x.*];
+            };
+        }
+    }
+    return true;
+}
+/// The phi `x` of the header `h` grows by a constant on every way back.
+fn counts(f: *const Func, h: B, x: V) bool {
+    for (f.preds(h), f.inputs(x)) |p, y| {
+        if (!f.dominates(h, p)) continue;
+        const i = &f.insts[y];
+        if (i.op != .add or i.a != x or i.b != none) return false;
+    }
+    return true;
+}
+/// A phi that is always `x * c`.
+fn multiple(f: *Func, h: B, x: V, c: i64) Error!V {
+    const ty = f.insts[x].ty;
+    const n = f.blocks[h].npreds;
+    const at = try f.newExtra(n);
+    const j = try f.make(.{ .op = .phi, .ty = ty, .aux = at, .loc = f.insts[x].loc });
+    for (0..n) |k| {
+        const p = f.preds(h)[k];
+        const y = f.inputs(x)[k];
+        const last = f.term(p);
+        const loc = f.insts[last].loc;
+        const by = f.insts[y].imm *% c;
+        f.extra[at + k] = if (f.dominates(h, p))
+            try f.before(last, .{ .op = .add, .ty = ty, .a = j, .imm = ir.signExtend(by, ty.bits()), .loc = loc })
+        else if (f.constOf(y) != null)
+            try f.before(last, .{ .op = .iconst, .ty = ty, .imm = ir.signExtend(by, ty.bits()), .loc = loc })
+        else
+            try f.before(last, .{ .op = .mul, .ty = ty, .a = y, .imm = c, .loc = loc });
+    }
+    f.linkFirst(h, j);
+    return j;
 }
