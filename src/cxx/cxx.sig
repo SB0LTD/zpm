@@ -35,6 +35,8 @@ pub const gen_expr = @import("gen_expr.sig");
 pub const gen_object = @import("gen_object.sig");
 pub const gen_stmt = @import("gen_stmt.sig");
 pub const gen_virtual = @import("gen_virtual.sig");
+pub const gen_unwind = @import("gen_unwind.sig");
+pub const landing = @import("landing.sig");
 
 test {
     _ = base;
@@ -69,6 +71,8 @@ test {
     _ = gen_object;
     _ = gen_stmt;
     _ = gen_virtual;
+    _ = gen_unwind;
+    _ = landing;
     _ = @import("pp_test.sig");
     _ = @import("parse_test.sig");
     _ = @import("run_test.sig");

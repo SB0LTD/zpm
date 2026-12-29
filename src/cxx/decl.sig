@@ -1537,7 +1537,7 @@ pub fn functionEnd(p: *Parser, f: u32) Error!bool {
     }
     if (!p.at(.l_brace) and !p.at(.colon) and !p.at(.kw_try)) return false;
     if (u.decl(f).flags.defined) return p.failAt(p.loc(), "the function '{s}' is defined twice", u.decl(f).name);
-    if (p.at(.kw_try)) return p.unsupported("a function whose body is a try block is not supported yet");
+    if (p.at(.kw_try) and (x.role == .constructor or x.role == .destructor)) return p.unsupported("a constructor or destructor whose body is a try block is not supported yet");
     if (p.at(.colon)) {
         const start = p.pos + 1;
         p.next();
@@ -1557,7 +1557,18 @@ pub fn functionEnd(p: *Parser, f: u32) Error!bool {
         if (!p.at(.l_brace)) return p.fail("the body of the constructor is expected here");
     }
     const start = p.pos;
-    try p.skipBalanced();
+    if (p.eat(.kw_try)) {
+        // The handlers belong to it.
+        if (!p.at(.l_brace)) return p.fail("'{' is expected here");
+        try p.skipBalanced();
+        if (!p.at(.kw_catch)) return p.fail("'catch' is expected here");
+        while (p.eat(.kw_catch)) {
+            if (!p.at(.l_paren)) return p.fail("'(' is expected here");
+            try p.skipBalanced();
+            if (!p.at(.l_brace)) return p.fail("'{' is expected here");
+            try p.skipBalanced();
+        }
+    } else try p.skipBalanced();
     x.body_tokens = .{ .start = start, .end = p.pos };
     u.decl(f).flags.defined = true;
     // Inside a class bodies wait until it is complete.

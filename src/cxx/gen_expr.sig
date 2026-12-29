@@ -21,6 +21,7 @@ const constant = @import("constant.sig");
 const lower = @import("lower.sig");
 const gen_object = @import("gen_object.sig");
 const gen_virtual = @import("gen_virtual.sig");
+const gen_unwind = @import("gen_unwind.sig");
 const vtable = @import("vtable.sig");
 
 const ir = opt.ir;
@@ -85,7 +86,10 @@ pub fn expr(l: *Lower, i: u32) Error!Value {
             try l.discard(x.a);
             return .none;
         },
-        .throw => return l.no(i, "'throw' is not supported yet"),
+        .throw => {
+            try gen_unwind.throw(l, &x);
+            return .none;
+        },
         .va_arg => return l.no(i, "va_arg is not supported yet"),
         .statement_expr => return l.no(i, "a statement as an expression is not supported yet"),
         else => return l.no(i, "code for this expression is not supported yet"),
@@ -265,7 +269,6 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
         // A reference is a pointer.
         .call => return .{ .ref = .{ .p = (try call(l, i, &x, null)).v }, .ty = x.ty },
         .type_id => return .{ .ref = try gen_virtual.typeId(l, &x), .ty = x.ty },
-        .throw => return l.no(i, "'throw' is not supported yet"),
         else => {},
     }
     return l.no(i, "code for this expression is not supported yet");
@@ -778,6 +781,7 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     if (self) |o| args[0] = .{ .x = .{ .v = o }, .t = try l.abiRep(u64_rep, 0) };
     if (x.loc != 0) l.loc = x.loc;
     const r = try l.resultOf(u.types.node(fty).a);
+    l.nothrow = try gen_unwind.isQuiet(l, f, fty);
     return l.call(target, u.types.node(fty).flags.variadic, r.rep, r.t, args, noreturn_, into);
 }
 
@@ -853,6 +857,7 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin) Error!Value {
             return .none;
         },
         .__builtin_abort => {
+            l.nothrow = true;
             _ = try l.call(.{ .sym = try l.m.library("abort") }, false, .none, try l.abiRep(.none, 0), &.{}, true, null);
             return .none;
         },

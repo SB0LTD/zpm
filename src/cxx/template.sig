@@ -703,7 +703,6 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
         p.next();
     } else {
         defined = true;
-        if (p.at(.kw_try)) return p.unsupported("a function whose body is a try block is not supported yet");
         // Member initializers and the body: as functionEnd reads them.
         _ = try decls.functionEnd(p, f);
         _ = p.eat(.semi);

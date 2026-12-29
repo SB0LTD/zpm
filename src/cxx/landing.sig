@@ -76,12 +76,9 @@ pub fn write(l: *Lower, label: []const u8, calls: []const [2]u32, number: u32, f
             try m.print("\t.byte 0\n\t.byte 0\n", .{});
         }
         if (c[0] >= places.len) return error.Unsupported;
-        try m.print("\t.uleb128 {s}GB{d}_{d}-{s}\n\t.uleb128 {s}GE{d}_{d}-{s}GB{d}_{d}\n\t.uleb128 {s}BB{d}_{d}-{s}\n\t.uleb128 {d}\n", .{
-            local, number, k,    first, //
-            local, number, k,    local,
-            number, k,      local, number,
-            c[1],  first,  places[c[0]],
-        });
+        try m.print("\t.uleb128 {s}GB{d}_{d}-{s}\n", .{ local, number, k, first });
+        try m.print("\t.uleb128 {s}GE{d}_{d}-{s}GB{d}_{d}\n", .{ local, number, k, local, number, k });
+        try m.print("\t.uleb128 {s}BB{d}_{d}-{s}\n\t.uleb128 {d}\n", .{ local, number, c[1], first, places[c[0]] });
     }
     if (!l.quiet) {
         if (calls.len == 0) {
@@ -115,7 +112,7 @@ pub fn write(l: *Lower, label: []const u8, calls: []const [2]u32, number: u32, f
                 try m.print("\t.long 0\n", .{});
             } else if (m.arch == .x86_64) {
                 try m.print("\t.long {s}@GOTPCREL+4\n", .{try m.quoted(link)});
-            } else try m.print("{s}{d}y:\n\t.long {s}@GOT-{s}{d}y\n", .{ label, k, try m.quoted(link), label, k }),
+            } else try m.print("{s}_{d}y:\n\t.long {s}@GOT-{s}_{d}y\n", .{ label, k, try m.quoted(link), label, k }),
             .coff => if (all) try m.print("\t.quad 0\n", .{}) else try m.print("\t.quad {s}\n", .{try m.quoted(link)}),
         }
     }

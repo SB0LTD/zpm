@@ -564,7 +564,9 @@ const Inst = struct {
         const save = i.l.i;
         const first = i.first;
         try i.comma();
-        if (general(i.l.word(), i.wide())) |n| return n;
+        const w = i.l.word();
+        if (general(w, i.wide())) |n| return n;
+        if (w.len > 1 and w[0] == '$' and w[1] >= '0' and w[1] <= '9') return i.a.fail("not a register: '{s}'", .{w});
         i.l.i = save;
         i.first = first;
         return null;

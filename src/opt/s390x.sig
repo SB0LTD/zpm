@@ -1256,7 +1256,7 @@ fn E(comptime Sink: type) type {
                     try e.two(.ldr, v0, a);
                     try e.skip(if (i.op == .fmin) 4 else 2, 2);
                     try e.two(.ldr, v0, b);
-                    try e.out(.{ .op = .ldr, .d = d, .a = v0, .from = ty });
+                    try e.out(.{ .op = .ldr, .d = d, .a = v0 });
                 },
                 .fma => {
                     try e.copy(.f64, d, try e.reg(i.c));

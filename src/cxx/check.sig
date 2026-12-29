@@ -232,7 +232,8 @@ fn typed(p: *Parser, x: *const Tree) Error!Tree {
             if (x.op == .throw and x.a != none) {
                 if (!u.options.exceptions) return p.failAt(x.loc, "exceptions are switched off", none);
                 const ty = try t.decay(u.tree(x.a).ty);
-                y.a = try convert(p, x.a, ty);
+                if (t.kind(ty) == .void) return p.failAt(x.loc, "void cannot be thrown", none);
+                y.a = try convert(p, x.a, ty.bare());
             }
             return y;
         },

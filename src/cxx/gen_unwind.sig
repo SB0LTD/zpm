@@ -24,7 +24,6 @@ const unit = @import("unit.sig");
 const mangle = @import("mangle.sig");
 const traits = @import("traits.sig");
 const tables = @import("tables.sig");
-const module = @import("module.sig");
 const lower = @import("lower.sig");
 const gen_object = @import("gen_object.sig");
 const gen_virtual = @import("gen_virtual.sig");
@@ -92,13 +91,11 @@ pub fn guard(l: *Lower) Error!?Guard {
     var cleanup = false;
     var some = false;
     var ended = false;
-    const top = @min(m.cleanups.len, l.limit);
-    var i = top;
-    while (i > 0 and !ended) {
-        i -= 1;
-        const c = m.cleanups.at(i);
+    const top = m.cleanups.len;
+    var i = under(l, top);
+    while (i > 0 and !ended) : (i = under(l, i - 1)) {
+        const c = m.cleanups.at(i - 1);
         switch (c.kind) {
-            .dead => {},
             .try_ => {
                 some = true;
                 const t = m.tries.at(c.n).*;
@@ -120,6 +117,16 @@ pub fn guard(l: *Lower) Error!?Guard {
         if (!some) return .{ .action = try actionOf(l, first, false), .pad = try landing(l, try stopBlock(l)) };
     } else if (!some and !cleanup) return null;
     return .{ .action = try actionOf(l, first, cleanup), .pad = try landing(l, try way(l, top)) };
+}
+
+/// How many of the first `n` entries matter here: those above are being undone, or no longer needed.
+fn under(l: *const Lower, n: u32) u32 {
+    var k = n;
+    while (true) {
+        if (k == l.hole[1]) k = l.hole[0];
+        if (k == 0 or l.m.cleanups.at(k - 1).kind != .dead) return k;
+        k -= 1;
+    }
 }
 
 /// The number of the action with the filters from `first` on in `Module.chain`.
@@ -185,8 +192,7 @@ fn landing(l: *Lower, to: B) Error!B {
 /// The code that undoes the first `n` entries of the stack, the last first, and goes on outside.
 fn way(l: *Lower, n: u32) Error!B {
     const list = &l.m.cleanups;
-    var k = n;
-    while (k > 0 and list.at(k - 1).kind == .dead) k -= 1;
+    var k = under(l, n);
     if (k == 0) return if (l.quiet) stopBlock(l) else resumeBlock(l);
     k -= 1;
     const c = list.at(k).*;
@@ -205,6 +211,7 @@ fn way(l: *Lower, n: u32) Error!B {
     l.unwinding = true;
     if (c.kind == .try_) {
         const t = l.m.tries.at(c.n).*;
+        try slots(l);
         const s = try l.load(.i32, try l.slotRef(l.selector_slot), false);
         for (0..t.n) |i| {
             const h = l.m.catches.at(t.first + @as(u32, @intCast(i))).*;
@@ -232,7 +239,7 @@ fn undo(l: *Lower, c: *const Cleanup) Error!void {
             if (c.variant == .complete) try l.destroy(r, c.ty) else try gen_object.destroyAs(l, r, c.ty, c.variant);
         },
         .range => try gen_object.destroyRange(l, c.p, try l.load(.i64, try l.slotRef(c.slot), false), c.ty),
-        .memory => try gen_object.release(l, c.n, c.p, c.bytes, c.array, c.alignment),
+        .memory => if (c.n == none) try gen_object.release(l, none, c.p, c.bytes, c.array, c.alignment) else try gen_object.giveBack(l, c.n, c.p, c.bytes),
         .guard => _ = try l.callNamed("__cxa_guard_abort", .none, &.{.{ .v = c.p }}, &.{u64_rep}),
         .exception => _ = try l.callNamed("__cxa_free_exception", .none, &.{.{ .v = c.p }}, &.{u64_rep}),
         .try_, .dead => {},
@@ -287,7 +294,8 @@ pub fn keepRange(l: *Lower, first: V, slot: u32, of: Type) Error!void {
     if (!on(l) or l.unwinding or !lower.needsDestroying(l.u, of)) return;
     return push(l, .{ .kind = .range, .p = first, .slot = slot, .ty = of });
 }
-/// Memory that `f`, an operator delete, gives back; none: the global one.
+/// Memory that `f`, an operator delete, gives back; none: the global one. `bytes`: how many, or
+/// what else `f` wants behind the address.
 pub fn keepMemory(l: *Lower, f: u32, p: V, bytes: V, array: bool, alignment: u32) Error!void {
     if (!on(l) or l.unwinding) return;
     return push(l, .{ .kind = .memory, .n = f, .p = p, .bytes = bytes, .array = array, .alignment = alignment });
@@ -338,7 +346,11 @@ pub fn throw(l: *Lower, x: *const Tree) Error!void {
     try l.initialize(x.a, .{ .ref = .{ .p = p }, .ty = ty });
     finish(l, mark);
     const info = try gen_virtual.infoOf(l, ty);
-    const end = if (l.u.classType(ty)) |c| (if (lower.needsDestroying(l.u, ty)) try l.addr(try l.global(try m.functionOf(try m.special(c, .destructor, l.loc), .complete))) else try l.con(.i64, 0)) else try l.con(.i64, 0);
+    var end: V = none;
+    if (lower.needsDestroying(l.u, ty)) {
+        const f = try m.special(l.u.classType(ty).?, .destructor, l.loc);
+        end = try l.addr(try l.global(try m.functionOf(f, .complete)));
+    } else end = try l.con(.i64, 0);
     return raise(l, "__cxa_throw", &.{ p, info, end });
 }
 

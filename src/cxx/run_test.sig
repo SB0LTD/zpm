@@ -2,7 +2,8 @@
 //! IR, and a small machine runs that from `main` on. Each one runs for System V x86-64, plain and
 //! optimized, and for ARM64 of Linux and of Apple: they differ in how things are passed.
 //!
-//! The library is in the machine: memory, guards of static variables, destructors at the end, and
+//! The library is in the machine: memory, guards of static variables, destructors at the end,
+//! exceptions with what the unwinder and the personality function do, and
 //! `extern "C" void note(int)`, which writes numbers down. What `main` returns has to be 0.
 
 const std = @import("std");
@@ -15,6 +16,7 @@ const decls = @import("decl.sig");
 const target = @import("target.sig");
 const module = @import("module.sig");
 const lower = @import("lower.sig");
+const gen_unwind = @import("gen_unwind.sig");
 const testkit = @import("testkit.sig");
 
 const ir = opt.ir;
@@ -23,7 +25,14 @@ const Val = kit.Val;
 const Loc = ir.Loc;
 const none = base.none;
 
-const Failure = kit.Failure || base.Error || error{ NoFunction, Aborted };
+const Failure = kit.Failure || base.Error || error{
+    NoFunction,
+    Aborted,
+    /// An exception is on its way (`Machine.flying`).
+    Thrown,
+    /// std::terminate was called.
+    Terminated,
+};
 
 const mem_base: u64 = 0x10000;
 const code_base: u64 = 0x4000_0000;
@@ -48,14 +57,32 @@ const Library = enum(u8) {
     abort,
     __cxa_guard_acquire,
     __cxa_guard_release,
+    __cxa_guard_abort,
     __cxa_atexit,
+    __cxa_allocate_exception,
+    __cxa_free_exception,
+    __cxa_throw,
+    __cxa_rethrow,
+    __cxa_begin_catch,
+    __cxa_end_catch,
+    __cxa_get_exception_ptr,
+    _Unwind_Resume,
+    _ZSt9terminatev,
     __dynamic_cast,
     __cxa_pure_virtual,
     __cxa_bad_cast,
     __cxa_bad_typeid,
 };
 
-const Function = struct { link: []const u8, f: ir.Func };
+const Function = struct {
+    link: []const u8,
+    f: ir.Func,
+    quiet: bool,
+    // What gen_unwind.sig noted.
+    actions: []const gen_unwind.Action,
+    chain: []const u32,
+    filters: []const gen_unwind.Filter,
+};
 const Data = struct { link: []const u8, at: u64 };
 const Fix = struct { at: u64, link: []const u8, add: i64 };
 /// A register or place on the stack with what is in it.
@@ -81,6 +108,12 @@ const Machine = struct {
     blocks: i64 = 0,
     steps: u64 = 20_000_000,
     depth: u32 = 0,
+    /// An exception: where its type, its destructor, how many handlers have it (less than 0: it was
+    /// thrown again) and the address the handler gets are, in front of the object.
+    flying: u64 = 0,
+    selector: u32 = 0,
+    /// Those that handlers have now.
+    caught: base.List(u64),
 
     fn init(a: *base.Arena, t: target.Target) !Machine {
         const mem = try a.take(u8, 4 << 20);
@@ -97,6 +130,7 @@ const Machine = struct {
             .starts = try .init(a, 8),
             .ends = try .init(a, 100),
             .notes = try .init(a, 1000),
+            .caught = try .init(a, 20),
         };
     }
 
@@ -114,7 +148,14 @@ const Machine = struct {
             const s = l.m.syms.at(i.aux);
             if (s.kind == .blob) s.text = try m.kept(u8, s.text);
         };
-        _ = try m.functions.add(.{ .link = l.g.link, .f = f });
+        _ = try m.functions.add(.{
+            .link = l.g.link,
+            .f = f,
+            .quiet = l.quiet,
+            .actions = try m.kept(gen_unwind.Action, l.m.actions.slice()),
+            .chain = try m.kept(u32, l.m.chain.slice()),
+            .filters = try m.kept(gen_unwind.Filter, l.m.filters.slice()),
+        });
     }
     pub fn object(m: *Machine, _: *module.Module, x: *const module.Object) module.Error!void {
         const at = try m.room(@max(1, x.size), x.alignment);
@@ -174,6 +215,9 @@ const Machine = struct {
 
     /// Links, starts and runs the program.
     fn main(m: *Machine) Failure!i32 {
+        return m.program() catch |e| return if (e == error.Thrown) error.Terminated else e;
+    }
+    fn program(m: *Machine) Failure!i32 {
         for (m.fixes.slice()) |x| try m.store(x.at, .i64, .{ try m.address(x.link) +% @as(u64, @bitCast(x.add)), 0, 0, 0 });
         for (m.starts.slice()) |x| _ = try m.call((try m.load(x, .i64))[0], &.{});
         const r = try m.call(try m.address(if (m.apple) "_main" else "main"), &.{});
@@ -236,6 +280,54 @@ const Machine = struct {
             .__dynamic_cast => r = try m.dynamicCast(a[0], a[1], a[2], @bitCast(a[3])),
             .__cxa_guard_acquire => r = @intFromBool((try m.bytes(a[0], 1))[0] == 0),
             .__cxa_guard_release => (try m.bytes(a[0], 1))[0] = 1,
+            .__cxa_guard_abort => {},
+            .__cxa_allocate_exception => {
+                m.blocks += 1;
+                const e = try m.room(32 + a[0], 16);
+                @memset(try m.bytes(e, 32), 0);
+                r = e + 32;
+            },
+            .__cxa_free_exception => m.blocks -= 1,
+            .__cxa_throw => {
+                m.flying = a[0] - 32;
+                try m.store(m.flying, .i64, .{ a[1], 0, 0, 0 });
+                try m.store(m.flying + 8, .i64, .{ a[2], 0, 0, 0 });
+                return error.Thrown;
+            },
+            .__cxa_rethrow => {
+                if (m.caught.len == 0) return error.Terminated;
+                m.flying = m.caught.items[m.caught.len - 1];
+                try m.count(m.flying, -try m.handlers(m.flying));
+                return error.Thrown;
+            },
+            .__cxa_begin_catch => {
+                const n = try m.handlers(a[0]);
+                try m.count(a[0], if (n < 0) 1 - n else n + 1);
+                if (m.caught.len == 0 or m.caught.items[m.caught.len - 1] != a[0]) _ = try m.caught.add(a[0]);
+                r = try m.word(a[0] + 24);
+            },
+            .__cxa_end_catch => {
+                if (m.caught.len == 0) return error.BadReturn;
+                const e = m.caught.items[m.caught.len - 1];
+                const n = try m.handlers(e);
+                const left = if (n < 0) n + 1 else n - 1;
+                try m.count(e, left);
+                if (left == 0) {
+                    m.caught.len -= 1;
+                    // One that was thrown again lives on.
+                    if (n > 0) {
+                        const end = try m.word(e + 8);
+                        if (end != 0) _ = try m.call(end, &.{.{ .loc = m.place(0), .v = .{ e + 32, 0, 0, 0 } }});
+                        m.blocks -= 1;
+                    }
+                }
+            },
+            .__cxa_get_exception_ptr => r = try m.word(a[0] + 24),
+            ._Unwind_Resume => {
+                m.flying = a[0];
+                return error.Thrown;
+            },
+            ._ZSt9terminatev => return error.Terminated,
             .__cxa_atexit => {
                 _ = try m.ends.add(.{ a[0], a[1] });
                 r = 0;
@@ -247,6 +339,65 @@ const Machine = struct {
 
     fn word(m: *Machine, at: u64) Failure!u64 {
         return (try m.load(at, .i64))[0];
+    }
+
+    // ---- exceptions ----
+
+    fn handlers(m: *Machine, e: u64) Failure!i64 {
+        return @bitCast(try m.word(e + 16));
+    }
+    fn count(m: *Machine, e: u64, n: i64) Failure!void {
+        return m.store(e + 16, .i64, .{ @bitCast(n), 0, 0, 0 });
+    }
+    /// What the personality function says about the exception and action `k` of `x`: whether it
+    /// goes to the landing pad, with `selector` set.
+    fn lands(m: *Machine, x: *const Function, k: u32) Failure!bool {
+        const y = x.actions[k];
+        for (x.chain[y.first..][0..y.n]) |f| {
+            const link = x.filters[f - 1].link;
+            if (link.len != 0 and !try m.matches(try m.address(link))) continue;
+            if (link.len == 0) try m.store(m.flying + 24, .i64, .{ m.flying + 32, 0, 0, 0 });
+            m.selector = f;
+            return true;
+        }
+        m.selector = 0;
+        return y.cleanup;
+    }
+    fn linkAt(m: *Machine, at: u64) []const u8 {
+        for (m.data.slice()) |x| if (x.at == at) return if (m.apple) x.link[1..] else x.link;
+        return "";
+    }
+    /// Whether a handler for type `want` gets the exception; then its address is noted.
+    fn matches(m: *Machine, want: u64) Failure!bool {
+        const have = try m.word(m.flying);
+        const h = m.linkAt(want);
+        const t = m.linkAt(have);
+        var p = m.flying + 32;
+        const pointers = std.mem.startsWith(u8, h, "_ZTIP") and std.mem.startsWith(u8, t, "_ZTIP");
+        if (pointers) p = try m.word(p);
+        if (want == have or (pointers and (std.mem.eql(u8, h, "_ZTIPv") or (std.mem.startsWith(u8, h, "_ZTIPK") and std.mem.eql(u8, h[6..], t[5..]))))) {
+            try m.store(m.flying + 24, .i64, .{ p, 0, 0, 0 });
+            return true;
+        }
+        var to = want;
+        var from = have;
+        if (pointers) {
+            if (!m.isClass(want, "__pointer_type") or !m.isClass(have, "__pointer_type")) return false;
+            if (try m.word(have + 16) & ~try m.word(want + 16) & 7 != 0) return false;
+            to = try m.word(want + 24);
+            from = try m.word(have + 24);
+        }
+        if (!m.isClass(from, "class_type") or !m.isClass(to, "class_type")) return false;
+        var all: Objects = .{ .want = to };
+        try all.walk(m, from, p, true);
+        if (all.n != 1 or !all.items[0].public) return false;
+        try m.store(m.flying + 24, .i64, .{ all.items[0].at, 0, 0, 0 });
+        return true;
+    }
+    /// Whether the type information at `info` is of a class with this in its name.
+    fn isClass(m: *Machine, info: u64, name: []const u8) bool {
+        const table = m.word(info) catch return false;
+        return std.mem.indexOf(u8, m.linkAt(table -% 16), name) != null;
     }
 
     /// The objects of one class inside another: where, and whether all bases on the way are public.
@@ -306,6 +457,8 @@ const Machine = struct {
 
     /// A call as text, after which floats are joined (`Lower.callManyFloats`).
     fn joined(m: *Machine, text: []const u8, args: []const Held) Failure![4]Held {
+        // The start of a landing pad.
+        if (text.len == 0) return .{ .{ .loc = Loc.gp(0), .v = .{ m.flying, 0, 0, 0 } }, .{ .loc = Loc.gp(if (m.arm) 1 else 2), .v = .{ m.selector, 0, 0, 0 } }, empty, empty };
         var lines = std.mem.splitScalar(u8, text, '\n');
         const first = lines.next().?;
         var to: u64 = 0;
@@ -367,13 +520,20 @@ const Machine = struct {
         if (m.high < m.low + (1 << 16)) return error.NoSpace;
         // What nobody wrote is not zero.
         @memset(m.mem[@intCast(m.high)..@intCast(fp - mem_base)], 0xaa);
-        return m.steps_of(f, args, val, tmp, at, fp) catch |e| {
-            std.debug.print("  in {s}\n", .{fun.link});
+        return m.steps_of(fun, args, val, tmp, at, fp) catch |e| {
+            if (e != error.Thrown and e != error.Terminated) std.debug.print("  in {s}\n", .{fun.link});
             return e;
         };
     }
 
-    fn steps_of(m: *Machine, f: *const ir.Func, args: []const Held, val: []Val, tmp: []Val, at: []const u64, fp: u64) Failure![4]Held {
+    fn reach(m: *Machine, i: *const ir.Inst, to: u64, args: []const Held) Failure![4]Held {
+        if (i.a != none) return m.call(to, args);
+        const s = m.syms[i.aux];
+        return if (s.kind == .blob) m.joined(s.text, args) else m.call(try m.address(s.link), args);
+    }
+
+    fn steps_of(m: *Machine, fun: *const Function, args: []const Held, val: []Val, tmp: []Val, at: []const u64, fp: u64) Failure![4]Held {
+        const f = &fun.f;
         var b: u32 = 0;
         var from: u32 = none;
         while (true) {
@@ -445,19 +605,20 @@ const Machine = struct {
                         if (list.len / 2 > held.len) return error.NoSpace;
                         for (0..list.len / 2) |k| held[k] = .{ .loc = list[2 * k + 1], .v = kit.mask(val[list[2 * k]], f.typeOf(list[2 * k])) };
                         const given = held[0 .. list.len / 2];
-                        const x = if (i.a != none)
-                            try m.call(a[0], given)
-                        else if (m.syms[i.aux].kind == .blob)
-                            try m.joined(m.syms[i.aux].text, given)
-                        else
-                            try m.call(try m.address(m.syms[i.aux].link), given);
+                        const x = m.reach(i, a[0], given) catch |e| {
+                            if (e != error.Thrown) return e;
+                            if (f.guarded(b) != v) return if (fun.quiet) error.Terminated else e;
+                            if (!try m.lands(fun, f.insts[f.term(b)].aux)) return e;
+                            b = f.blocks[b].succ[1];
+                            break :next;
+                        };
                         for (f.call(v).ret, [_]*Val{ &r, &tmp[v] }) |loc, p| if (loc != none) for (x) |h| {
                             if (h.loc == loc) p.* = h.v;
                         };
                         if (i.ty == .void) continue;
                     },
                     .callres => r = tmp[i.a],
-                    .br => {
+                    .br, .invoke => {
                         b = f.blocks[b].succ[0];
                         break :next;
                     },
@@ -545,6 +706,20 @@ fn runs(src: []const u8, notes: []const i32) !void {
         try std.testing.expectEqual(0, try x.machine.main());
         try std.testing.expectEqualSlices(i32, notes, x.machine.notes.slice());
         try std.testing.expectEqual(0, x.machine.blocks);
+    }
+}
+
+/// The program ends by std::terminate, after these notes.
+fn terminates(src: []const u8, notes: []const i32) !void {
+    for (settings) |s| {
+        errdefer std.debug.print("for {s} {s}{s}, the source:\n{s}\n", .{ @tagName(s.t.arch), @tagName(s.t.os), if (s.optimize) ", optimized" else "", src });
+        const x = &outcome;
+        if (!try x.compile(src, s)) {
+            x.print();
+            return error.TestUnexpectedResult;
+        }
+        try std.testing.expectError(error.Terminated, x.machine.main());
+        try std.testing.expectEqualSlices(i32, notes, x.machine.notes.slice());
     }
 }
 
@@ -1089,9 +1264,179 @@ test "dynamic_cast and typeid" {
     , &.{});
 }
 
-test "what has no code yet is said" {
-    try refused("int main() { throw 1; }", "'throw'");
-    try refused("int main() { try { return 1; } catch (...) { } return 0; }", "'try'");
+const throwing =
+    \\extern "C" void note(int);
+    \\struct G { int n; G(int n) : n(n) { note(n); } G(const G &o) : n(o.n + 1) { note(n); } ~G() { note(-n); } };
+    \\struct T { int n; T(int n) : n(n) { if (n < 0) throw n; note(n); } ~T() { note(-n); } };
+    \\void fail(int n) { throw n; }
+    \\
+;
+
+test "throw and catch" {
+    try runs(
+        \\struct A { int a; }; struct B { virtual ~B() {} int b = 7; }; struct C : A, B { int c = 9; };
+        \\int f(int k) {
+        \\  try {
+        \\    switch (k) {
+        \\      case 0: throw 5;
+        \\      case 1: throw 2.5;
+        \\      case 2: throw A{4};
+        \\      case 3: throw C{};
+        \\      case 4: { static int x = 3; throw &x; }
+        \\      case 5: throw "abc";
+        \\      case 6: { static C c; throw &c; }
+        \\      case 7: throw 'c';
+        \\      case 8: throw nullptr;
+        \\    }
+        \\  } catch (int i) { return i; }
+        \\  catch (const double &d) { return d * 4; }
+        \\  catch (B &b) { return b.b; }
+        \\  catch (A a) { return a.a * 10; }
+        \\  catch (int *p) { return *p + 100; }
+        \\  catch (const char *s) { return s[2]; }
+        \\  catch (B *b) { return b->b + 200; }
+        \\  catch (...) { return 77; }
+        \\  return -1;
+        \\}
+        \\int main() {
+        \\  const int want[] = {5, 10, 40, 7, 103, 'c', 207, 77};
+        \\  for (int i = 0; i < 8; i++) if (f(i) != want[i]) return i + 1;
+        \\  return f(9) == -1 ? 0 : 20;
+        \\}
+    , &.{});
+    try runs(throwing ++
+        \\int g(int n) { try { G a(1); fail(n); } catch (long) { return 1; } catch (char) { return 2; } return 3; }
+        \\int main() { try { G b(2); return g(8); } catch (int n) { return n - 8; } }
+    , &.{ 2, 1, -1, -2 });
+}
+
+test "exception objects live as long as their handlers" {
+    try runs(throwing ++
+        \\int main() {
+        \\  try { throw G(1); } catch (G &g) { note(100 + g.n); }
+        \\  note(0);
+        \\  try { throw G(5); } catch (G g) { note(100 + g.n); }
+        \\  note(0);
+        \\  try { try { throw G(9); } catch (G &g) { g.n = 20; throw; } } catch (const G &g) { note(g.n + 1); }
+        \\  try { try { fail(3); } catch (int n) { throw G(n * 10); } } catch (G &) { return 0; }
+        \\  return 1;
+        \\}
+    , &.{ 1, 101, -1, 0, 5, 6, 106, -6, -5, 0, 9, 21, -20, 30, -30 });
+}
+
+test "what an exception destroys" {
+    // Members, bases, elements, temporaries, memory: only what is there.
+    try runs(throwing ++
+        \\struct M { T a, b, c; M(int n) : a(1), b(2), c(n) { note(50); } };
+        \\struct D : T { T m; D(int n) : T(4), m(5) { note(6); fail(n); } ~D() { note(99); } };
+        \\struct L : T { T m; L() : L(1) { fail(3); } L(int n) : T(n), m(7) {} ~L() { note(98); } };
+        \\template <class F> int in(F f) { try { f(); } catch (int n) { note(1000 + n); return 0; } return 1; }
+        \\int sum(const T &a, const T &b, int c) { return c; }
+        \\int main() {
+        \\  int bad = 0;
+        \\  bad += in([] { M m(-1); });
+        \\  bad += in([] { D d(2); });
+        \\  bad += in([] { L l; });
+        \\  bad += in([] { T a[3] = {11, 12, -13}; });
+        \\  bad += in([] { sum(T(14), T(15), (fail(4), 1)); });
+        \\  bad += in([] { new M(-2); });
+        \\  bad += in([] { T *p = new T[3]{16, 17, -18}; });
+        \\  bad += in([] { T a(19); { T b(20); } T c(-21); });
+        \\  return bad;
+        \\}
+    , &.{ 1, 2, -2, -1, 999, 4, 5, 6, -5, -4, 1002, 1, 7, 98, -7, -1, 1003, 11, 12, -12, -11, 987, 14, 15, -15, -14, 1004, 1, 2, -2, -1, 998, 16, 17, -17, -16, 982, 19, 20, -20, -19, 979 });
+    try runs(throwing ++
+        \\int made = 0;
+        \\struct N { int n; N() : n(++made) { if (n == 7) throw n; note(n); } ~N() { note(-n); } };
+        \\int main() { try { N *p = new N[9]; return 1; } catch (int n) { return n - 7; } }
+    , &.{ 1, 2, 3, 4, 5, 6, -6, -5, -4, -3, -2, -1 });
+}
+
+test "ways out of try and handlers" {
+    try runs(throwing ++
+        \\int f(int k) {
+        \\  for (int i = 0; i < 4; i++) {
+        \\    try { G g(i + 1); if (i == k) break; if (i == 1) continue; fail(i); }
+        \\    catch (int n) { G h(10 + n); if (n == 0) continue; if (k == 9) goto out; return n; }
+        \\  }
+        \\  return 50;
+        \\out:
+        \\  return 60;
+        \\}
+        \\int main() { return f(0) == 50 && f(9) == 60 && f(5) == 2 ? 0 : 1; }
+    , &.{ 1, -1, 1, -1, 10, -10, 2, -2, 3, -3, 12, -12, 1, -1, 10, -10, 2, -2, 3, -3, 12, -12 });
+    try runs(throwing ++
+        \\int once(int n) { static T t(n); return t.n; }
+        \\int whole(int n) try { T t(n); return n; } catch (int k) { return k * 2; }
+        \\int main() {
+        \\  try { once(-3); return 1; } catch (int n) { if (n != -3) return 2; }
+        \\  if (once(4) != 4 || once(-5) != 4) return 3;
+        \\  return whole(6) == 6 && whole(-6) == -12 ? 0 : 4;
+        \\}
+    , &.{ 4, 6, -6, -4 });
+}
+
+test "variables changed before an exception" {
+    try runs(throwing ++
+        \\int main() {
+        \\  int a = 1, s = 0;
+        \\  for (int i = 0; i < 5; i++) try { a += i; if (i & 1) fail(a); a *= 2; } catch (int n) { s += n + a; a++; }
+        \\  return s == 36 && a == 40 ? 0 : 1;
+        \\}
+    , &.{});
+}
+
+test "operator delete of the class, and with the arguments of new" {
+    try runs(throwing ++
+        \\using size_t = decltype(sizeof 0);
+        \\void *operator new(size_t); void operator delete(void *) noexcept;
+        \\struct Pool { char mem[64]; };
+        \\void *operator new(size_t n, Pool &p) { note(1); return p.mem; }
+        \\void operator delete(void *q, Pool &p) { note(q == p.mem ? 2 : 3); }
+        \\struct A { A(int n) { fail(n); } static void *operator new(size_t n) { note(n); return ::operator new(n); } static void operator delete(void *p) { note(5); ::operator delete(p); } long a; };
+        \\int main() {
+        \\  Pool p;
+        \\  try { new (p) T(-1); return 1; } catch (int) {}
+        \\  try { new A(1); return 2; } catch (int) {}
+        \\  return 0;
+        \\}
+    , &.{ 1, 2, 8, 5 });
+}
+
+test "destructors that throw" {
+    try runs(throwing ++
+        \\struct X { T a, b; X() : a(1), b(2) {} ~X() noexcept(false) { fail(3); } };
+        \\int main() { try { X x; } catch (int n) { return n - 3; } return 1; }
+    , &.{ 1, 2, -2, -1 });
+    try terminates(throwing ++
+        \\struct X { ~X() noexcept(false) { fail(3); } };
+        \\int main() { try { X x; fail(1); } catch (int n) { note(n); } return 1; }
+    , &.{});
+}
+
+test "functions that must not throw" {
+    try terminates(throwing ++
+        \\void f() noexcept { note(1); fail(2); }
+        \\int main() { try { f(); } catch (int) { note(3); } return 1; }
+    , &.{1});
+    try runs(throwing ++
+        \\int f(int n) noexcept { try { fail(n); } catch (int k) { return k; } return 0; }
+        \\int main() { return f(4) - 4; }
+    , &.{});
+    try terminates(throwing ++
+        \\void f() noexcept { try { fail(2); } catch (char) { note(1); } }
+        \\int main() { try { f(); } catch (int) { note(3); } return 1; }
+    , &.{});
+    try terminates("struct D { ~D() { throw 1; } }; int main() { try { D d; } catch (int) { return 1; } return 2; }", &.{});
+    try terminates("int main() { throw 1; }", &.{});
+}
+
+test "what is wrong or has no code yet is said" {
+    try refused("struct A { int n; A() try : n(1) {} catch (...) {} }; int main() { A a; return a.n; }", "try block");
+    try refused("int main() { try { } catch (int &&x) { } return 0; }", "rvalue");
+    try refused("struct A; int main() { try { } catch (A &) { } return 0; }", "not complete");
+    try refused("void f(); int main() { throw f(); }", "void");
+    try refused("void f(); int main() { goto in; try { f(); in:; } catch (...) { } return 0; }", "a jump into");
 }
 
 test "static data as text" {

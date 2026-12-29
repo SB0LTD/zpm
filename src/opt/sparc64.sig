@@ -1233,9 +1233,9 @@ fn E(comptime Sink: type) type {
                     const c: u8 = if (i.op == .fmin) as.cond.flt else as.cond.fgt;
                     const op: as.Op = if (dbl) .fmovdcc else .fmovscc;
                     try e.three(if (dbl) .fcmpd else .fcmps, 0, a, b);
-                    if (d == a) return e.out(.{ .op = op, .d = d, .a = b, .c = c ^ 8, .cc = .fcc, .from = ty });
+                    if (d == a) return e.out(.{ .op = op, .d = d, .a = b, .c = c ^ 8, .cc = .fcc });
                     try e.copy(ty, d, b);
-                    try e.out(.{ .op = op, .d = d, .a = a, .c = c, .cc = .fcc, .from = ty });
+                    try e.out(.{ .op = op, .d = d, .a = a, .c = c, .cc = .fcc });
                 },
                 .fneg => try e.two(if (dbl) .fnegd else .fnegs, d, try e.reg(i.a)),
                 .fabs => try e.two(if (dbl) .fabsd else .fabss, d, try e.reg(i.a)),
@@ -1342,7 +1342,7 @@ fn E(comptime Sink: type) type {
                         }
                         if (loc.kind == .gp and (loc.n == t0 or loc.n == t1) and !e.conf.naked) {
                             if (i.a != none or last != null) return error.Unsupported;
-                            last = loc.n;
+                            last = @intCast(loc.n);
                             try e.move(.{ .reg = t2 }, ar[k], at);
                             continue;
                         }

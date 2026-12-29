@@ -2376,6 +2376,7 @@ pub const Asm = struct {
         }
         // `.long _GLOBAL_OFFSET_TABLE_-.` has a relocation of its own.
         if (a.arch() == .x86 and kind == .p32 and v.mod == .none and v.plus != none and eql(u8, a.symbols.at(v.plus).name, "_GLOBAL_OFFSET_TABLE_")) v.mod = .gotpc;
+        if (kind == .z_pc32dbl and v.mod == .none and v.plus != none and eql(u8, a.symbols.at(v.plus).name, "_GLOBAL_OFFSET_TABLE_")) v.mod = .gotpc;
         const whole = v.mod == .none or v.mod == .lower16 or v.mod == .upper16;
         if (kind.relative() and v.plus != none and whole and kind != .a_adrp) {
             if (a.locate(v.plus)) |x| if (a.sectionOfFrag(x.frag) == sec) {
@@ -2722,7 +2723,7 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
         .separator = if (t.arch == .aarch64 and t.format == .macho) 0 else ';',
         .intel = o.intel,
         .code32 = t.arch == .x86,
-        .arm = .{ .thumb = t.arch == .thumb },
+        .arm = .{ .thumb = t.arch == .thumb, .thumb1 = t.thumb != .all, .base8 = t.thumb == .v8m_base },
     };
     if (t.format == .macho and (t.arch == .x86)) return a.unsupported("32-bit Mach-O is not supported", .{});
     if (t.format != .elf and t.arch == .s390x) return a.unsupported("s390x has only ELF", .{});

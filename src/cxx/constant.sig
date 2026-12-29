@@ -1603,6 +1603,8 @@ const Runner = struct {
                 return r.run(t.c);
             },
             .label => return r.run(t.c),
+            // What throws is no constant.
+            .try_block => return r.run(t.a),
             .@"break" => return .breaks,
             .@"continue" => return .continues,
             else => return r.fail(s, "this statement in a constant is not supported yet"),

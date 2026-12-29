@@ -2,7 +2,7 @@
 //! delete, and the functions nobody wrote (copying ones, destructors, initializers of static
 //! variables). constant.sig does the same for constants; the two follow each other.
 //!
-//! When an element of an array or a member throws, those before it are not destroyed.
+//! What an exception has to destroy of an object that is not complete is told to gen_unwind.sig.
 
 const std = @import("std");
 const opt = @import("opt");
@@ -19,6 +19,7 @@ const module = @import("module.sig");
 const lower = @import("lower.sig");
 const gen_expr = @import("gen_expr.sig");
 const gen_virtual = @import("gen_virtual.sig");
+const gen_unwind = @import("gen_unwind.sig");
 const layout = @import("layout.sig");
 
 const ir = opt.ir;
@@ -180,9 +181,14 @@ fn makeAs(l: *Lower, e: u32, to: Ref, ty: Type, v: mangle.Variant) Error!void {
             if (from.category != .prvalue or !from.ty.sameBare(ty)) return l.no(e, "this cast is not supported yet");
             return makeAs(l, x.a, to, ty, v);
         },
-        .lambda => for (u.list(x.b), 0..) |k, i| {
-            const f = u.fieldsOf(x.a)[i];
-            try l.initialize(k, try l.field(to, f));
+        .lambda => {
+            const mark = l.m.cleanups.len;
+            for (u.list(x.b), 0..) |k, i| {
+                const p = try l.field(to, u.fieldsOf(x.a)[i]);
+                try l.initialize(k, p);
+                try gen_unwind.keepPlace(l, p.ref, p.ty, .complete, 0);
+            }
+            gen_unwind.finish(l, mark);
         },
         .braced => return makeList(l, e, &x, to, ty),
         .construct => {
@@ -231,6 +237,29 @@ fn elements(l: *const Lower, ty: Type) struct { of: Type, n: u64 } {
     return .{ .of = of, .n = n };
 }
 
+/// The elements of an array while they are made: an exception destroys those that are there.
+const Made = struct {
+    slot: u32 = none,
+    mark: u32,
+
+    fn start(l: *Lower, to: Ref, of: Type) Error!Made {
+        const mark = l.m.cleanups.len;
+        if (!gen_unwind.on(l) or l.unwinding or !lower.needsDestroying(l.u, of)) return .{ .mark = mark };
+        const x: Made = .{ .slot = try l.newSlot(8, 8), .mark = mark };
+        const first = try l.addr(to);
+        try l.store(.i64, try l.slotRef(x.slot), first, false);
+        try gen_unwind.keepRange(l, first, x.slot, elements(l, of).of);
+        return x;
+    }
+    /// They are there up to `r`.
+    fn upTo(x: *const Made, l: *Lower, r: Ref) Error!void {
+        if (x.slot != none) try l.store(.i64, try l.slotRef(x.slot), try l.addr(r), false);
+    }
+    fn end(x: *const Made, l: *Lower) void {
+        gen_unwind.finish(l, x.mark);
+    }
+};
+
 /// Goes over the elements from `first` to before `last`, or backwards.
 const Loop = struct {
     slot: u32,
@@ -242,7 +271,9 @@ const Loop = struct {
     /// The element.
     p: V,
 };
-fn begin(l: *Lower, first: V, last: V, size: u64, back: bool) Error!Loop {
+/// `owns`: the type of the elements, when an exception has to destroy those from `first` up to the
+/// one at hand.
+fn begin(l: *Lower, first: V, last: V, size: u64, back: bool, owns: ?Type) Error!Loop {
     const slot = try l.newSlot(8, 8);
     try l.store(.i64, try l.slotRef(slot), if (back) last else first, false);
     const head = try l.newBlock();
@@ -259,6 +290,7 @@ fn begin(l: *Lower, first: V, last: V, size: u64, back: bool) Error!Loop {
     }
     // Temporaries are over before the next element.
     x.old = l.beginFull();
+    if (owns) |of| try gen_unwind.keepRange(l, first, slot, of);
     return x;
 }
 fn finish(l: *Lower, x: *const Loop) Error!void {
@@ -273,15 +305,17 @@ fn repeat(l: *Lower, e: u32, to: Ref, ty: Type, n: u64) Error!void {
     if (n == 0 or isNothing(l, e)) return;
     const size = try l.sizeOf(ty);
     if (n <= 4) {
+        const done = try Made.start(l, to, ty);
         for (0..@intCast(n)) |k| {
             const old = l.beginFull();
             try l.initialize(e, .{ .ref = at(to, @intCast(k * size)), .ty = ty });
             try l.endFull(old);
+            try done.upTo(l, at(to, @intCast((k + 1) * size)));
         }
-        return;
+        return done.end(l);
     }
     const first = try l.addr(to);
-    const x = try begin(l, first, try l.binc(.add, .i64, first, @intCast(n * size)), size, false);
+    const x = try begin(l, first, try l.binc(.add, .i64, first, @intCast(n * size)), size, false, elements(l, ty).of);
     try l.initialize(e, .{ .ref = .{ .p = x.p }, .ty = ty });
     try finish(l, &x);
 }
@@ -300,7 +334,12 @@ fn makeArray(l: *Lower, e: u32, x: *const Tree, to: Ref, ty: Type) Error!void {
         },
         .braced => {
             const xs = u.list(x.b);
-            for (xs, 0..) |k, i| try l.initialize(k, .{ .ref = at(to, @intCast(i * size)), .ty = of });
+            const done = try Made.start(l, to, of);
+            defer done.end(l);
+            for (xs, 0..) |k, i| {
+                try l.initialize(k, .{ .ref = at(to, @intCast(i * size)), .ty = of });
+                try done.upTo(l, at(to, @intCast((i + 1) * size)));
+            }
             if (xs.len >= len) return;
             const rest = at(to, @intCast(xs.len * size));
             if (x.c == none) return clear(l, rest, try u.types.array(of, len - xs.len), false);
@@ -328,7 +367,12 @@ fn makeList(l: *Lower, e: u32, x: *const Tree, to: Ref, ty: Type) Error!void {
     const xs = u.list(x.b);
     const r = try room(l, e, try u.types.array(of, xs.len));
     const size = try l.sizeOf(of);
-    for (xs, 0..) |k, i| try l.initialize(k, .{ .ref = at(r.ref, @intCast(i * size)), .ty = of });
+    const done = try Made.start(l, r.ref, of);
+    for (xs, 0..) |k, i| {
+        try l.initialize(k, .{ .ref = at(r.ref, @intCast(i * size)), .ty = of });
+        try done.upTo(l, at(r.ref, @intCast((i + 1) * size)));
+    }
+    done.end(l);
     if (xs.len != 0) try made(l, r);
     const fs = u.fieldsOf(class);
     if (fs.len != 2 or u.types.kind(u.decl(fs[0]).ty) != .pointer) return l.no(e, "std::initializer_list has other members than known here");
@@ -344,10 +388,13 @@ fn makeAggregate(l: *Lower, e: u32, x: *const Tree, to: Ref, ty: Type) Error!voi
     _ = try l.measure(ty);
     const c = u.classOf(class).*;
     const xs = u.list(x.b);
+    const mark = l.m.cleanups.len;
     for (0..c.nbases) |k| {
         const b = u.basesOf(class)[k];
         if (b.virtual or c.nvbases != 0) return l.no(e, "a list for a class with virtual bases is not supported yet");
-        if (xs[k] != none) try makeAs(l, xs[k], at(to, @intCast(b.offset)), b.ty.bare(), .base);
+        if (xs[k] == none) continue;
+        try makeAs(l, xs[k], at(to, @intCast(b.offset)), b.ty.bare(), .base);
+        try gen_unwind.keepPlace(l, at(to, @intCast(b.offset)), b.ty, .base, 0);
     }
     if (c.key == .@"union") {
         for (0..c.nfields) |k| if (xs[c.nbases + k] != none) return l.initialize(xs[c.nbases + k], try l.field(to, u.fieldsOf(class)[k]));
@@ -365,8 +412,13 @@ fn makeAggregate(l: *Lower, e: u32, x: *const Tree, to: Ref, ty: Type) Error!voi
             try l.initialize(v, try l.field(to, d));
         } else if (!u.decl(d).init_tokens.empty()) {
             try memberDefault(l, e, d, to);
-        } else try clearPlace(l, try l.field(to, d));
+        } else {
+            try clearPlace(l, try l.field(to, d));
+            continue;
+        }
+        if (k + 1 < c.nfields) try gen_unwind.keepPlace(l, (try l.field(to, d)).ref, u.decl(d).ty, .complete, 0);
     }
+    gen_unwind.finish(l, mark);
 }
 
 /// `int a = 3;` in the class of the object at `to`.
@@ -473,8 +525,10 @@ pub fn copier(l: *Lower, d: u32, v: mangle.Variant) Error!void {
                 const b = u.stack.items[k];
                 const off = layout.virtualBase(u, class, b).?;
                 const bt = u.decl(b).ty;
-                l.part = try gen_virtual.partOf(l, class, b, off);
+                const part = try gen_virtual.partOf(l, class, b, off);
+                l.part = part;
                 try copyPart(l, false, moves, .{ .ref = at(to, @intCast(off)), .ty = bt }, .{ .ref = try gen_virtual.virtualBase(l, from, class, b), .ty = bt }, .base);
+                try gen_unwind.keepPlace(l, at(to, @intCast(off)), bt, .base, part);
             }
         }
         for (0..c.nbases) |k| {
@@ -483,19 +537,24 @@ pub fn copier(l: *Lower, d: u32, v: mangle.Variant) Error!void {
                 if (assigns) try copyPart(l, true, moves, .{ .ref = try gen_virtual.virtualBase(l, to, class, b.class), .ty = b.ty }, .{ .ref = try gen_virtual.virtualBase(l, from, class, b.class), .ty = b.ty }, .base);
                 continue;
             }
-            if (!assigns) l.part = try gen_virtual.partOf(l, class, b.class, b.offset);
+            const part = if (assigns) 0 else try gen_virtual.partOf(l, class, b.class, b.offset);
+            l.part = part;
             try copyPart(l, assigns, moves, .{ .ref = at(to, @intCast(b.offset)), .ty = b.ty }, .{ .ref = at(from, @intCast(b.offset)), .ty = b.ty }, .base);
+            if (!assigns) try gen_unwind.keepPlace(l, at(to, @intCast(b.offset)), b.ty, .base, part);
         }
         if (!assigns) try gen_virtual.setPointers(l, class, v);
         for (0..c.nfields) |k| {
             const f = u.fieldsOf(class)[k];
-            if (lower.isMember(u, f)) try copyPart(l, assigns, moves, try l.field(to, f), try l.field(from, f), .complete);
+            if (!lower.isMember(u, f)) continue;
+            const p = try l.field(to, f);
+            try copyPart(l, assigns, moves, p, try l.field(from, f), .complete);
+            if (!assigns) try gen_unwind.keepPlace(l, p.ref, u.decl(f).ty, .complete, 0);
         }
     }
     if (assigns) return l.returnValue(.{ .v = try l.this() });
 }
 
-fn copyPart(l: *Lower, assigns: bool, moves: bool, to: LVal, from: LVal, v: mangle.Variant) Error!void {
+pub fn copyPart(l: *Lower, assigns: bool, moves: bool, to: LVal, from: LVal, v: mangle.Variant) Error!void {
     const u = l.u;
     const ty = to.ty;
     if (u.types.isRef(ty)) return l.copy(to.ref, from.ref, 8);
@@ -506,7 +565,7 @@ fn copyPart(l: *Lower, assigns: bool, moves: bool, to: LVal, from: LVal, v: mang
             const size = try l.sizeOf(y.of);
             const a = try l.addr(to.ref);
             const far = try l.bin(.sub, .i64, try l.addr(from.ref), a);
-            const x = try begin(l, a, try l.binc(.add, .i64, a, @intCast(y.n * size)), size, false);
+            const x = try begin(l, a, try l.binc(.add, .i64, a, @intCast(y.n * size)), size, false, if (assigns) null else y.of);
             try copyPart(l, assigns, moves, .{ .ref = .{ .p = x.p }, .ty = y.of }, .{ .ref = .{ .p = try l.bin(.add, .i64, x.p, far) }, .ty = y.of }, .complete);
             return finish(l, &x);
         },
@@ -525,6 +584,7 @@ fn copyPart(l: *Lower, assigns: bool, moves: bool, to: LVal, from: LVal, v: mang
             const r = try l.resultOf(u.types.node(fty).a);
             if (lower.needsDestroying(u, u.types.node(fty).a)) return l.fail("an assignment that returns an object to be destroyed is not supported here yet");
             const g = try l.m.functionOf(f, .plain);
+            l.nothrow = try gen_unwind.isQuiet(l, f, fty);
             _ = try l.call(.{ .sym = try l.m.calleeOf(g) }, false, r.rep, r.t, &.{ self, arg }, g.noreturn_, null);
         },
         else => {
@@ -547,12 +607,12 @@ pub fn destroy(l: *Lower, r: Ref, ty: Type) Error!void {
     const first = try l.addr(r);
     return destroyRange(l, first, try l.binc(.add, .i64, first, @intCast(y.n * try l.sizeOf(y.of))), y.of);
 }
-fn destroyRange(l: *Lower, first: V, last: V, of: Type) Error!void {
-    const x = try begin(l, first, last, try l.sizeOf(of), true);
+pub fn destroyRange(l: *Lower, first: V, last: V, of: Type) Error!void {
+    const x = try begin(l, first, last, try l.sizeOf(of), true, of);
     try destroyAs(l, .{ .p = x.p }, of, .complete);
     return finish(l, &x);
 }
-fn destroyAs(l: *Lower, r: Ref, ty: Type, v: mangle.Variant) Error!void {
+pub fn destroyAs(l: *Lower, r: Ref, ty: Type, v: mangle.Variant) Error!void {
     if (!lower.needsDestroying(l.u, ty)) return;
     const f = try l.m.special(l.u.classType(ty).?, .destructor, l.loc);
     return l.callMember(f, v, try l.addr(r), &.{});
@@ -566,37 +626,55 @@ pub fn destructor(l: *Lower, d: u32, v: mangle.Variant, written: bool) Error!voi
     if (v == .complete and u.classOf(class).nvbases != 0) {
         // The object without its virtual bases, then those, the last first.
         const r: Ref = .{ .p = try l.this() };
-        l.part = 0;
-        try l.callMember(d, .base, r.p, &.{});
         const mark = u.stack.len;
         defer u.stack.len = mark;
         try layout.makeOrder(u, class, mark);
         var k = u.stack.len;
+        for (mark..k) |i| {
+            const b = u.stack.items[i];
+            const off = layout.virtualBase(u, class, b).?;
+            try gen_unwind.keepPart(l, at(r, @intCast(off)), u.decl(b).ty, .base, try gen_virtual.partOf(l, class, b, off));
+        }
+        l.part = 0;
+        try l.callMember(d, .base, r.p, &.{});
         while (k > mark) {
             k -= 1;
             const b = u.stack.items[k];
             const off = layout.virtualBase(u, class, b).?;
             l.part = try gen_virtual.partOf(l, class, b, off);
+            gen_unwind.forget(l, u.decl(b).ty);
             try destroyAs(l, at(r, @intCast(off)), u.decl(b).ty, .base);
         }
         return l.returnValue(if (l.returnsThis(d)) .{ .v = try l.this() } else .none);
     }
     // The body calls the virtual functions of this class: what was made from it is gone.
     try gen_virtual.setPointers(l, class, v);
+    const c = u.classOf(class).*;
+    const r: Ref = .{ .p = try l.this() };
+    if (c.key != .@"union") {
+        for (0..c.nbases) |i| {
+            const b = u.basesOf(class)[i];
+            if (!b.virtual) try gen_unwind.keepPart(l, at(r, @intCast(b.offset)), b.ty, .base, try gen_virtual.partOf(l, class, b.class, b.offset));
+        }
+        for (0..c.nfields) |i| {
+            const f = u.fieldsOf(class)[i];
+            if (lower.isMember(u, f)) try gen_unwind.keepPart(l, (try l.field(r, f)).ref, u.decl(f).ty, .complete, 0);
+        }
+    }
     if (written) {
         l.epilogue = try l.newBlock();
         try l.stmt(u.funcOf(d).body);
         try l.enter(l.epilogue);
         l.epilogue = none;
     }
-    const c = u.classOf(class).*;
     if (c.key != .@"union") {
-        const r: Ref = .{ .p = try l.this() };
         var k = c.nfields;
         while (k != 0) {
             k -= 1;
             const f = u.fieldsOf(class)[k];
-            if (lower.isMember(u, f) and !u.types.isRef(u.decl(f).ty)) try destroy(l, (try l.field(r, f)).ref, u.decl(f).ty);
+            if (!lower.isMember(u, f) or u.types.isRef(u.decl(f).ty)) continue;
+            gen_unwind.forget(l, u.decl(f).ty);
+            try destroy(l, (try l.field(r, f)).ref, u.decl(f).ty);
         }
         k = c.nbases;
         while (k != 0) {
@@ -604,6 +682,7 @@ pub fn destructor(l: *Lower, d: u32, v: mangle.Variant, written: bool) Error!voi
             const b = u.basesOf(class)[k];
             if (b.virtual) continue;
             l.part = try gen_virtual.partOf(l, class, b.class, b.offset);
+            gen_unwind.forget(l, b.ty);
             try destroyAs(l, at(r, @intCast(b.offset)), b.ty, .base);
         }
     }
@@ -615,14 +694,18 @@ pub fn deleting(l: *Lower, d: u32) Error!void {
     const u = l.u;
     const class = u.memberOf(d).?;
     const z = try l.measure(u.decl(class).ty);
-    try l.callMember(d, .complete, try l.this(), &.{});
     const mark = u.stack.len;
     _ = try lookup.inClass(u, class, try u.symbols.intern("operator delete"), .any);
     const n = u.stack.len - mark;
     const f = if (n == 0) none else u.stack.items[mark];
     u.stack.len = mark;
     if (n > 1) return l.fail("a class with several operator delete is not supported yet");
-    try release(l, f, try l.this(), try l.con(.i64, @intCast(z.size)), false, z.alignment);
+    const p = try l.this();
+    const bytes = try l.con(.i64, @intCast(z.size));
+    try gen_unwind.keepMemory(l, f, p, bytes, false, z.alignment);
+    try l.callMember(d, .complete, p, &.{});
+    gen_unwind.finish(l, 0);
+    try release(l, f, p, bytes, false, z.alignment);
     return l.returnValue(if (l.returnsThis(d)) .{ .v = try l.this() } else .none);
 }
 
@@ -651,14 +734,19 @@ pub fn constructor(l: *Lower, d: u32, v: mangle.Variant) Error!void {
         // Virtual bases are made by the whole object's constructor.
         if (is_virtual and v == .base) continue;
         const old = l.beginFull();
+        // What is destroyed again if something behind it throws.
+        var place: Ref = r;
+        var ty = u.decl(what).ty;
+        var how: mangle.Variant = .base;
+        l.part = 0;
         if (what == class) {
             // Another constructor of the class does it.
-            l.part = 0;
+            how = v;
             try makeAs(l, e, r, u.decl(class).ty, v);
         } else if (is_virtual) {
             const off = layout.virtualBase(u, class, what).?;
             l.part = try gen_virtual.partOf(l, class, what, off);
-            try makeAs(l, e, at(r, @intCast(off)), u.decl(what).ty.bare(), .base);
+            place = at(r, @intCast(off));
         } else if (u.decl(what).kind == .class) {
             const b = for (u.basesOf(class)) |q| {
                 if (q.class == what and !q.virtual) break q;
@@ -666,9 +754,18 @@ pub fn constructor(l: *Lower, d: u32, v: mangle.Variant) Error!void {
             // What is computed for it may ask where the virtual bases are.
             if (c.nvbases != 0 and !pointed and !(u.tree(e).op == .construct and u.list(u.tree(e).b).len == 0)) try gen_virtual.setPointers(l, class, v);
             l.part = try gen_virtual.partOf(l, class, what, b.offset);
-            try makeAs(l, e, at(r, @intCast(b.offset)), b.ty.bare(), .base);
-        } else try l.initialize(e, try l.field(r, what));
+            place = at(r, @intCast(b.offset));
+            ty = b.ty;
+        } else {
+            how = .complete;
+            const p = try l.field(r, what);
+            place = p.ref;
+            try l.initialize(e, p);
+        }
+        const part = l.part;
+        if (u.decl(what).kind == .class and what != class) try makeAs(l, e, place, ty.bare(), .base);
         try l.endFull(old);
+        try gen_unwind.keepPlace(l, place, ty, how, part);
     }
     if (!pointed) try gen_virtual.setPointers(l, class, v);
     return l.stmt(u.funcOf(d).body);
@@ -743,6 +840,7 @@ pub fn new(l: *Lower, i: u32, x: *const Tree) Error!Value {
     }
     var raw: V = undefined;
     var may_fail = false;
+    var extra: V = none;
     if (f == none) {
         raw = (try l.callNamed(newName(l, array), u64_rep, &.{.{ .v = bytes }}, &.{u64_rep})).v;
     } else {
@@ -754,17 +852,27 @@ pub fn new(l: *Lower, i: u32, x: *const Tree) Error!Value {
             raw = args[1].x.v;
         } else {
             args[0].x = .{ .v = bytes };
+            if (args.len == 2 and args[1].x == .v) extra = args[1].x.v;
             const g = try l.m.functionOf(f, .plain);
             const r = try l.resultOf(u.types.node(fty).a);
+            l.nothrow = try gen_unwind.isQuiet(l, f, fty);
             raw = (try l.call(.{ .sym = try l.m.calleeOf(g) }, u.types.node(fty).flags.variadic, r.rep, r.t, args, g.noreturn_, null)).v;
             may_fail = u.types.node(fty).flags.noexcept;
         }
     }
     const nothing = x.a == none or isNothing(l, x.a);
     if (nothing and cookie == 0) return .{ .v = raw };
+    // If the object cannot be made, the memory goes back.
+    const owned: ?u32 = if (placed or !gen_unwind.on(l)) null else try matching(l, i, f, y.of, array);
+    // An operator delete with an argument more than the address gets that of operator new.
+    const with = if (extra != none) extra else bytes;
+    const alignment = (try l.measure(y.of)).alignment;
     if (!may_fail) {
         const p = try l.binc(.add, .i64, raw, @intCast(cookie));
+        const mark = l.m.cleanups.len;
+        if (owned) |g| try gen_unwind.keepMemory(l, g, raw, with, array, alignment);
         try fill(l, x, .{ .p = p }, ty, n, cookie);
+        gen_unwind.finish(l, mark);
         return .{ .v = p };
     }
     // Null from an operator new that does not throw is the result.
@@ -777,10 +885,48 @@ pub fn new(l: *Lower, i: u32, x: *const Tree) Error!Value {
     const p = try l.binc(.add, .i64, raw, @intCast(cookie));
     try l.store(.i64, try l.slotRef(slot), p, false);
     l.full.conditional += 1;
+    const mark = l.m.cleanups.len;
+    if (owned) |g| try gen_unwind.keepMemory(l, g, raw, with, array, alignment);
     try fill(l, x, .{ .p = p }, ty, n, cookie);
+    gen_unwind.finish(l, mark);
     l.full.conditional -= 1;
     try l.enter(end);
     return .{ .v = try l.load(.i64, try l.slotRef(slot), false) };
+}
+
+/// The operator delete that takes back the memory of operator new `f` (none: the global one of the
+/// library) when an object of class `of` cannot be made; none: the global one. Null: there is none.
+fn matching(l: *Lower, i: u32, f: u32, of: Type, array: bool) Error!?u32 {
+    const u = l.u;
+    if (f == none) return none;
+    const ps = u.types.params_of(u.decl(f).ty);
+    const class = u.memberOf(f);
+    if (class == null and ps.len == 1) return none;
+    const mark = u.stack.len;
+    defer u.stack.len = mark;
+    const name = try u.symbols.intern(if (array) "operator delete[]" else "operator delete");
+    if (class) |c| {
+        _ = try lookup.inClass(u, u.classType(of) orelse c, name, .any);
+    } else _ = try lookup.direct(u, u.decl(f).scope, name, lookup.no_limit, .any, mark);
+    var sized: ?u32 = null;
+    for (u.stack.from(mark)) |d| {
+        if (u.decl(d).kind != .function) continue;
+        const qs = u.types.params_of(u.decl(d).ty);
+        if (ps.len == 1) {
+            if (qs.len == 1) return d;
+            if (qs.len == 2 and u.types.isInteger(qs[1])) sized = d;
+            continue;
+        }
+        if (qs.len != ps.len) continue;
+        for (ps[1..], qs[1..]) |a, b| {
+            if (!a.sameBare(b)) break;
+        } else {
+            if (ps.len != 2 or l.repOf(ps[1]) != .int or l.repOf(ps[1]).int.ty != .i64) return l.no(i, "an operator delete with these arguments, for when the object cannot be made, is not supported yet");
+            return d;
+        }
+    }
+    // A class that has none leaves it to the global one.
+    return if (ps.len != 1) null else sized orelse none;
 }
 
 /// Makes what `new` gives its memory to: one object, or `n` of them.
@@ -803,7 +949,7 @@ fn fill(l: *Lower, x: *const Tree, to: Ref, ty: Type, n: V, cookie: u64) Error!v
         return;
     }
     const first = try l.addr(to);
-    const loop = try begin(l, first, try l.bin(.add, .i64, first, bytes), size, false);
+    const loop = try begin(l, first, try l.bin(.add, .i64, first, bytes), size, false, y.of);
     if (u.classType(y.of) == null) try clear(l, .{ .p = loop.p }, y.of, false) else try l.initialize(x.a, .{ .ref = .{ .p = loop.p }, .ty = y.of });
     return finish(l, &loop);
 }
@@ -837,20 +983,27 @@ pub fn delete(l: *Lower, x: *const Tree) Error!void {
     }
     const cookie: u64 = if (array) try cookieSize(l, y.of) else 0;
     var bytes = try l.con(.i64, @intCast(try l.sizeOf(ty)));
+    const raw = try l.binc(.add, .i64, p, -@as(i64, @intCast(cookie)));
+    const alignment = (try l.measure(y.of)).alignment;
+    const mark = l.m.cleanups.len;
     if (array) {
         if (cookie != 0) {
             const n = try l.load(.i64, .{ .p = p, .off = countPlace(l, cookie) }, false);
             const all = try gen_expr.times(l, n, try l.sizeOf(y.of));
             bytes = try l.binc(.add, .i64, all, @intCast(cookie));
+            try gen_unwind.keepMemory(l, x.b, raw, bytes, array, alignment);
             if (lower.needsDestroying(u, y.of)) try destroyRange(l, p, try l.bin(.add, .i64, p, all), y.of);
         }
-    } else try destroy(l, .{ .p = p }, ty);
-    const raw = try l.binc(.add, .i64, p, -@as(i64, @intCast(cookie)));
-    try release(l, x.b, raw, bytes, array, (try l.measure(y.of)).alignment);
+    } else {
+        try gen_unwind.keepMemory(l, x.b, raw, bytes, array, alignment);
+        try destroy(l, .{ .p = p }, ty);
+    }
+    gen_unwind.finish(l, mark);
+    try release(l, x.b, raw, bytes, array, alignment);
     return l.enter(end);
 }
 /// Gives the memory back with the class's operator `f`; none: the global one.
-fn release(l: *Lower, f: u32, p: V, bytes: V, array: bool, alignment: u32) Error!void {
+pub fn release(l: *Lower, f: u32, p: V, bytes: V, array: bool, alignment: u32) Error!void {
     const u = l.u;
     if (f == none) {
         if (alignment <= 16) {
@@ -865,9 +1018,15 @@ fn release(l: *Lower, f: u32, p: V, bytes: V, array: bool, alignment: u32) Error
     const sized = ps.len == 2 and u.types.isInteger(ps[1]);
     if (ps.len != 1 and !sized) return l.fail("this operator delete is not supported yet");
     if (u.types.kind(ps[0]) != .pointer or u.types.kind(u.types.pointee(ps[0])) != .void) return l.fail("a destroying operator delete is not supported yet");
+    return giveBack(l, f, p, bytes);
+}
+/// Calls operator delete `f`, which takes an address and perhaps `second`.
+pub fn giveBack(l: *Lower, f: u32, p: V, second: V) Error!void {
+    const ps = l.u.types.params_of(l.u.decl(f).ty);
     const t = try l.abiRep(u64_rep, 0);
-    const args = [_]Arg{ .{ .x = .{ .v = p }, .t = t }, .{ .x = .{ .v = bytes }, .t = t } };
+    const args = [_]Arg{ .{ .x = .{ .v = p }, .t = t }, .{ .x = .{ .v = second }, .t = t } };
     const g = try l.m.functionOf(f, .plain);
+    l.nothrow = true;
     _ = try l.call(.{ .sym = try l.m.calleeOf(g) }, false, .none, try l.abiRep(.none, 0), args[0..ps.len], g.noreturn_, null);
 }
 
@@ -958,7 +1117,10 @@ pub fn localStatic(l: *Lower, d: u32) Error!void {
     const mine = (try l.callNamed("__cxa_guard_acquire", i32_rep, &.{p}, &.{u64_rep})).v;
     try l.branch(try l.cmpc(.ne, .i32, mine, 0), first, end, 0);
     l.cur = first;
+    const mark = l.m.cleanups.len;
+    try gen_unwind.keepGuard(l, p.v);
     try startVariable(l, d);
+    gen_unwind.finish(l, mark);
     _ = try l.callNamed("__cxa_guard_release", .none, &.{p}, &.{u64_rep});
     return l.enter(end);
 }

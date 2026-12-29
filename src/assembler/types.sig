@@ -69,6 +69,9 @@ pub const Target = struct {
     format: Format,
     /// MIPS: release 6, whose words are other ones.
     release6: bool = false,
+    /// 32-bit ARM: Thumb has only its short instructions (ARMv6 and ARMv6-M), or those and the
+    /// few long ones of ARMv8-M baseline. `.cpu` and `.arch` in the source decide anew.
+    thumb: enum { all, v6, v8m_base } = .all,
 };
 
 pub const Diag = struct {

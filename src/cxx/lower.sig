@@ -406,8 +406,9 @@ pub const Lower = struct {
     nothrow: bool = false,
     /// An exception passes while this code runs: another one ends the program.
     unwinding: bool = false,
-    /// Entries of `Module.cleanups` from here on are being undone.
-    limit: u32 = std.math.maxInt(u32),
+    /// Entries of `Module.cleanups`, from the first of these to before the second, that are being
+    /// undone on an ordinary way: an exception finds only what is below, and what was added since.
+    hole: [2]u32 = .{ 0, 0 },
     /// Calls with a landing pad.
     guards: u32 = 0,
     exception_slot: u32 = none,
@@ -595,6 +596,7 @@ pub const Lower = struct {
         return l.f.newSlot(n, std.math.log2_int(u32, @min(alignment, 128)));
     }
     pub fn slotRef(l: *Lower, slot: u32) Error!Ref {
+        std.debug.assert(slot != none);
         return .{ .p = try l.add(.{ .op = .slot, .ty = .i64, .aux = slot }) };
     }
     pub fn temp(l: *Lower, size: u64, alignment: u32) Error!Ref {
@@ -1133,7 +1135,7 @@ pub const Lower = struct {
             l.cur = next;
         }
         // Windows finds a function by the address behind the call: that has to be in it.
-        if (o.noreturn_) try l.stop(if (o.throws and l.m.format == .coff) .trap else .unreach);
+        if (o.noreturn_) try l.stop(if (l.m.format == .coff and gen_unwind.on(l)) .trap else .unreach);
         return r;
     }
 
@@ -1436,14 +1438,15 @@ pub const Lower = struct {
     pub fn endFull(l: *Lower, old: Full) Error!void {
         const list = &l.m.cleanups;
         const mark = l.full.mark;
-        const limit = l.limit;
-        var i = list.len;
+        const hole = l.hole;
+        const end = list.len;
+        var i = end;
         while (i > mark) {
             i -= 1;
-            l.limit = i;
+            l.hole = .{ i, end };
             if (!list.at(i).extended) try l.clean(list.at(i));
         }
-        l.limit = limit;
+        l.hole = hole;
         l.keepExtended(mark);
         l.full = old;
     }
@@ -1516,12 +1519,13 @@ pub const Lower = struct {
     }
     /// Destroys what was made since `depth`, on a way that leaves; the others still have it.
     pub fn unwind(l: *Lower, depth: u32) Error!void {
-        const limit = l.limit;
-        defer l.limit = limit;
-        var i = l.m.cleanups.len;
+        const hole = l.hole;
+        defer l.hole = hole;
+        const end = l.m.cleanups.len;
+        var i = end;
         while (i > depth) {
             i -= 1;
-            l.limit = i;
+            l.hole = .{ i, end };
             try l.clean(l.m.cleanups.at(i));
         }
     }
