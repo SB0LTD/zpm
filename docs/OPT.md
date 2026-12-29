@@ -49,8 +49,12 @@ for into calls, driven by what the processor says it can do (`Ctx.Can`):
   `Air.Legalize`.
 - Inline assembly is a `.call` whose symbol is `Sym.assembly`: arguments and results in the
   registers that the constraints name, or free ones of `AsmRegisters`, and the clobbers of the
-  text as the call's. The processor writes the text where the call would be. Up to two outputs,
-  each in a register.
+  text as the call's. The processor writes the text where the call would be. A processor
+  that sets `AsmRegisters.memory` gets operands in memory as `reg.mem`: the register holds their
+  address. One that sets `saves` gets more than two outputs: after the text it stores those with
+  `reg.save` that far behind the address in the register `Assembly.save_at`.
+- Atomics of 16 bytes are `Sym.cas16` on x86-64 (`lock cmpxchg16b`) and calls of compiler_rt
+  (`__atomic_*_16`) elsewhere, the same as the older ARM64 backend makes.
 - `@breakpoint` is a call of `Sym.breakpoint` that changes no register.
 - A thread-local variable is the address of `Sym.tls`; the processor adds what its system needs.
 - In a function with the calling convention `naked` the processor writes no prologue.
