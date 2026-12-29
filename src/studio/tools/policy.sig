@@ -79,6 +79,9 @@ pub const Call = struct {
     project: u64 = 0,
     root: []const u8 = "",
     inside: bool = true,
+    /// Nobody chose a level for this chat or for all, and it works in a
+    /// project of the person: looking there does not wait for an answer.
+    looks_freely: bool = false,
     now_ms: i64,
 };
 
@@ -225,6 +228,11 @@ pub fn Policy(comptime config: Config) type {
             if (level == .ask) self.forgetChat(chat);
         }
 
+        /// Whether this chat has a level of its own.
+        pub fn hasLevel(self: *const Self, chat: u64) bool {
+            for (self.chat_levels) |slot| if (chat != 0 and slot.chat == chat) return true;
+            return false;
+        }
         pub fn levelOf(self: *const Self, chat: u64) Level {
             for (self.chat_levels) |slot| if (chat != 0 and slot.chat == chat) return slot.level;
             return self.level;
@@ -322,7 +330,7 @@ pub fn Policy(comptime config: Config) type {
             if (effects.none()) return .{ .answer = .allow, .why = .harmless };
             if (rule == .allow) return .{ .answer = .allow, .why = .allowed_by_rule };
             const runs = switch (level) {
-                .ask => false,
+                .ask => call.looks_freely and effects.harmless(),
                 .ask_before_changes => effects.harmless(),
                 .automatic, .full => true,
             };
@@ -728,6 +736,22 @@ test "policy: only the owner changes or answers" {
     var c = callOf(builtin("write_file"), "{}", .{});
     c.unattended = true;
     try testing.expectEqual(Why.nobody_to_ask, p.decide(c).why);
+}
+
+test "policy: looking freely in a project frees nothing else" {
+    var p: TestPolicy = .{ .sandbox_proven = true };
+    try p.setLevel(.owner, .ask);
+    inline for ([_][]const u8{ "read_file", "git_status", "write_file", "run_python", "fetch_page" }, 0..) |name, i| {
+        var c = callOf(builtin(name), "{}", .{});
+        try testing.expect(p.decide(c).answer == .ask);
+        c.looks_freely = true;
+        try testing.expectEqual(i < 2, p.decide(c).answer == .allow);
+        c.outside_grants = true;
+        try testing.expect(p.decide(c).answer == .deny);
+    }
+    try testing.expect(!p.hasLevel(7));
+    try p.setChatLevel(.owner, 7, .ask);
+    try testing.expect(p.hasLevel(7));
 }
 
 test "policy: what was shown is what is handed out" {

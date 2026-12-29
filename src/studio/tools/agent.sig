@@ -72,6 +72,7 @@ pub const Located = struct {
     project: u64 = 0,
     root: []const u8 = "",
     inside: bool = true,
+    looks_freely: bool = false,
     root_buf: [1024]u8 = undefined,
 };
 pub const Locator = struct {
@@ -540,6 +541,7 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
         fn place(self: *Self, tool: *const Tool, row: *const Row) void {
             self.located.target = .{};
             self.located.outside = false;
+            self.located.looks_freely = false;
             self.locator.locate(self.locator.ctx, self.chat, tool, row.arguments, &self.located);
         }
 
@@ -607,7 +609,7 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
         }
 
         fn callOf(self: *const Self, tool: *const Tool, row: *const Row, now: i64) policy.Call {
-            return .{ .chat = self.chat, .tool = tool, .arguments = row.arguments, .target = self.located.target, .outside_grants = self.located.outside, .project = self.located.project, .root = self.located.root, .inside = self.located.inside, .unattended = self.options.unattended, .now_ms = now };
+            return .{ .chat = self.chat, .tool = tool, .arguments = row.arguments, .target = self.located.target, .outside_grants = self.located.outside, .project = self.located.project, .root = self.located.root, .inside = self.located.inside, .looks_freely = self.located.looks_freely, .unattended = self.options.unattended, .now_ms = now };
         }
 
         /// The same call earlier in this reply, with nothing in between
