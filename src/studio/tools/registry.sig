@@ -282,14 +282,17 @@ pub const builtin_tools = [_]Tool{
     .{ .name = "read_file", .title = "Read a file", .description = "Read a text file, with line numbers. Long files are read in parts with first_line.", .effects = .{ .reads = true }, .target = .path, .target_key = "path", .parameters =
     \\{"type":"object","properties":{"path":{"type":"string"},"first_line":{"type":"integer","minimum":1},"lines":{"type":"integer","minimum":1,"maximum":5000}},"required":["path"],"additionalProperties":false}
     },
-    .{ .name = "search_files", .title = "Search in files", .description = "Find a text in the files below a folder. name limits the search to matching file names, such as *.md.", .effects = .{ .reads = true }, .target = .path, .target_key = "path", .parameters =
-    \\{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string","minLength":1,"maxLength":400},"name":{"type":"string"},"match_case":{"type":"boolean"}},"required":["path","text"],"additionalProperties":false}
+    .{ .name = "search_files", .title = "Search in files", .description = "Find a text in the files below a folder. name limits the search to matching file names, such as *.md. regex makes the text a regular expression, compared line by line. around shows that many lines before and after. Files that .gitignore names and built folders such as node_modules are left out unless all is true.", .effects = .{ .reads = true }, .target = .path, .target_key = "path", .parameters =
+    \\{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string","minLength":1,"maxLength":400},"name":{"type":"string"},"match_case":{"type":"boolean"},"regex":{"type":"boolean"},"around":{"type":"integer","minimum":0,"maximum":10},"all":{"type":"boolean"}},"required":["text"],"additionalProperties":false}
     },
     .{ .name = "write_file", .title = "Write a file", .description = "Create a file or replace all of its text.", .effects = .{ .reads = true, .writes = true }, .target = .path, .target_key = "path", .parameters =
     \\{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string"}},"required":["path","text"],"additionalProperties":false}
     },
     .{ .name = "edit_file", .title = "Edit a file", .description = "Replace exact pieces of text in a file. Each old text must occur exactly once unless all is true. Either every edit is made or none.", .effects = .{ .reads = true, .writes = true }, .target = .path, .target_key = "path", .parameters =
     \\{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{"old":{"type":"string","minLength":1},"new":{"type":"string"},"all":{"type":"boolean"}},"required":["old","new"],"additionalProperties":false}}},"required":["path","edits"],"additionalProperties":false}
+    },
+    .{ .name = "find_files", .title = "Find files", .description = "Find files by name below a folder, the newest first. In pattern * and ? stay within a name, ** goes through folders, {a,b} is one of several: *.ts, src/**/*.{c,h}, **/test/*. Without path the working folder. Files that .gitignore names and built folders are left out unless all is true.", .effects = .{ .reads = true }, .target = .path, .target_key = "path", .parameters =
+    \\{"type":"object","properties":{"pattern":{"type":"string","minLength":1,"maxLength":400},"path":{"type":"string","minLength":1},"all":{"type":"boolean"}},"required":["pattern"],"additionalProperties":false}
     },
     .{ .name = "run_python", .title = "Run Python", .description = "Run a Python script in the chat's private folder. No network. Files the user shared are in ../in.", .effects = .{ .runs_code = true, .writes = true }, .target = .command, .target_key = "code", .parameters =
     \\{"type":"object","properties":{"code":{"type":"string","minLength":1}},"required":["code"],"additionalProperties":false}
@@ -366,6 +369,8 @@ test "registry: built-in definitions are valid and unique" {
     // Everything that writes, runs or connects says so.
     for ([_][]const u8{ "write_file", "edit_file", "run_python", "run_command", "run_powershell", "fetch_page", "web_search", "remember" }) |name|
         try testing.expect(!s.r.find(name).?.effects.harmless());
+    for ([_][]const u8{ "read_file", "search_files", "find_files", "git_status" }) |name|
+        try testing.expect(s.r.find(name).?.effects.harmless());
 }
 
 test "registry: a changed definition is another tool" {

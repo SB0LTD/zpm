@@ -14,6 +14,7 @@ const sandbox = @import("sandbox.sig");
 const web = @import("web.sig");
 const skills = @import("skills.sig");
 const git = @import("git.sig");
+const regex = @import("regex.sig");
 const sys = services.sys;
 const Tool = registry.Tool;
 const Cancel = services.net_socket.Cancel;
@@ -71,6 +72,7 @@ pub const Engine = struct {
     /// For `locate`, which may be asked while a call runs elsewhere.
     host: [services.http_stream.url_max]u8 = undefined,
     command: [1 << 20]u8 = undefined,
+    regex: regex.Regex = .{},
 
     pub fn locator(self: *Engine) agent.Locator {
         return .{ .ctx = self, .locate = locate };
@@ -96,7 +98,7 @@ pub const Engine = struct {
         const self: *Engine = @ptrCast(@alignCast(ctx));
         if (is(tool, "git_push")) return self.pushPlace(arguments, out);
         if (tool.server != 0 or tool.target == .none) return;
-        const raw = json.get(arguments, tool.target_key) orelse return;
+        const raw = json.get(arguments, tool.target_key) orelse (if (is(tool, "find_files") or is(tool, "search_files")) "\".\"" else return);
         switch (tool.target) {
             .none => {},
             .path => {
@@ -173,9 +175,26 @@ pub const Engine = struct {
         if (is(tool, "search_files")) {
             var path: [sys.path_max]u8 = undefined;
             var name: [300]u8 = undefined;
-            const p = copy(&path, try self.get(a, "path")) orelse return error.PathTooLong;
+            const p = copy(&path, try self.start(a)) orelse return error.PathTooLong;
             const n = if (json.get(a, "name") != null) copy(&name, try self.get(a, "name")) orelse return error.BadName else "";
-            return good(try f.search(chat, p, try self.get(a, "text"), n, json.getBool(a, "match_case") orelse false, .{ .ms = @min(left_ms, 20_000) }));
+            const match_case = json.getBool(a, "match_case") orelse false;
+            const words = try self.get(a, "text");
+            const by_rule = json.getBool(a, "regex") orelse false;
+            if (by_rule) self.regex.compile(words, !match_case) catch |err| return .{ .ok = false, .text = regex.explain(err) };
+            return good(try f.searchWith(chat, p, words, n, .{
+                .match_case = match_case,
+                .regex = if (by_rule) &self.regex else null,
+                .around = index(a, "around"),
+                .all = json.getBool(a, "all") orelse false,
+                .limits = .{ .ms = @min(left_ms, 20_000) },
+            }));
+        }
+        if (is(tool, "find_files")) {
+            var path: [sys.path_max]u8 = undefined;
+            const p = copy(&path, try self.start(a)) orelse return error.PathTooLong;
+            const pattern = try self.get(a, "pattern");
+            if ((pattern.len > 1 and pattern[1] == ':') or std.mem.startsWith(u8, pattern, "..")) return .{ .ok = false, .text = "Give the folder in path, and in pattern only what is below it." };
+            return good(try f.findNames(chat, p, pattern, json.getBool(a, "all") orelse false, .{ .files = 200_000, .ms = @min(left_ms, 20_000) }));
         }
         if (is(tool, "write_file") or is(tool, "edit_file")) {
             var path: [sys.path_max]u8 = undefined;
@@ -285,6 +304,10 @@ pub const Engine = struct {
         return good(w.buffered());
     }
 
+    /// The folder a search begins in: the working one when none is named.
+    fn start(self: *Engine, a: []const u8) error{BadArguments}![]const u8 {
+        return if (json.get(a, "path") == null) "." else self.get(a, "path");
+    }
     /// A string argument, in `scratch` until the next one is read.
     fn get(self: *Engine, a: []const u8, key: []const u8) error{BadArguments}![]const u8 {
         return json.getString(a, key, &self.scratch) orelse error.BadArguments;
@@ -395,6 +418,42 @@ test "engine: a whole reply, with the user's answers" {
     step = S.loop.toolResult(step.run.id, S.engine.run(1, step.run, 7, null), 7);
     try testing.expect(S.saved);
     try testing.expect(S.loop.modelAnswer(.{ .text = "Done." }, 8).finished == .answered);
+}
+
+test "engine: files are found by name and by rule" {
+    var temp: support.Temp = .{};
+    try temp.init();
+    defer temp.deinit();
+    try temp.write("work\\src\\a.zig", "fn one() void {}\nconst x = 1;\n");
+    try temp.write("private.zig", "fn no() void {}\n");
+    var buf: [sys.path_max]u8 = undefined;
+    S.f = .{};
+    try S.f.shares.add(1, temp.sub(&buf, "work"), true);
+    S.engine = .{ .files = &S.f };
+    const A = struct {
+        fn run(name: []const u8, arguments: []const u8) agent.Result {
+            for (&registry.builtin_tools) |*t| if (std.mem.eql(u8, t.name, name))
+                return S.engine.run(1, .{ .id = 1, .tool = t, .arguments = arguments, .deadline_ms = 10_000 }, 0, null);
+            unreachable;
+        }
+    };
+    try testing.expectEqualStrings("src\\a.zig\n", A.run("find_files", "{\"pattern\":\"**/*.{zig,sig}\"}").text);
+    try testing.expectEqualStrings("a.zig\n", A.run("find_files", "{\"path\":\"src\",\"pattern\":\"*\"}").text);
+    try testing.expect(!A.run("find_files", "{\"pattern\":\"../*.zig\"}").ok);
+    try testing.expect(!A.run("find_files", "{\"path\":\"..\",\"pattern\":\"*.zig\"}").ok);
+    try testing.expect(!A.run("find_files", "{\"pattern\":\"/\"}").ok);
+    try testing.expectEqualStrings("src\\a.zig:1: fn one() void {}\n", A.run("search_files", "{\"regex\":true,\"text\":\"^FN \\\\w+\\\\(\"}").text);
+    try testing.expectEqualStrings("[Nothing found]\n", A.run("search_files", "{\"match_case\":true,\"path\":\".\",\"regex\":true,\"text\":\"^FN\"}").text);
+    try testing.expect(!A.run("search_files", "{\"regex\":true,\"text\":\"(\"}").ok);
+    // The policy sees the folder also when none is named.
+    var located: agent.Located = .{};
+    const tool = for (&registry.builtin_tools) |*t| {
+        if (std.mem.eql(u8, t.name, "find_files")) break t;
+    } else unreachable;
+    Engine.locate(&S.engine, 1, tool, "{\"pattern\":\"*\"}", &located);
+    try testing.expect(!located.outside and std.mem.endsWith(u8, located.target.value, "\\work"));
+    Engine.locate(&S.engine, 2, tool, "{\"pattern\":\"*\"}", &located);
+    try testing.expect(located.outside);
 }
 
 test "engine: a name that leads elsewhere than the card said writes nothing" {

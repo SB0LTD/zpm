@@ -9,6 +9,8 @@ pub const agent = @import("agent.sig");
 pub const paths = @import("paths.sig");
 pub const diff = @import("diff.sig");
 pub const files = @import("files.sig");
+pub const ignore = @import("ignore.sig");
+pub const regex = @import("regex.sig");
 pub const html_text = @import("html_text.sig");
 pub const web = @import("web.sig");
 pub const web_load = @import("web_load.sig");
@@ -32,6 +34,8 @@ test {
     _ = agent;
     _ = diff;
     _ = @import("files_test.sig");
+    _ = ignore;
+    _ = regex;
     _ = html_text;
     _ = web;
     _ = web_load;
