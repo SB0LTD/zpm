@@ -35,7 +35,9 @@ pub fn explain(err: Error) []const u8 {
 
 pub const Observer = struct {
     ctx: *anyopaque,
-    /// New output as it comes: whole characters, lines ended by \n.
+    /// New output as it comes: whole characters, lines ended by \n. An
+    /// empty piece now and then while nothing comes: a chance to show what
+    /// was held back.
     on_output: *const fn (ctx: *anyopaque, bytes: []const u8) void,
 };
 
@@ -161,6 +163,7 @@ pub const Shell = struct {
                 break;
             }
             if (n == 0) {
+                if (r.observer) |o| o.on_output(o.ctx, "");
                 child.sleepMs(wait);
                 wait = @min(wait * 2, 16);
             }
@@ -472,8 +475,8 @@ const T = struct {
         @memcpy(seen[seen_len..][0..n], bytes[0..n]);
         seen_len += n;
     }
-    fn stop(_: *anyopaque, _: []const u8) void {
-        cancel.request();
+    fn stop(_: *anyopaque, bytes: []const u8) void {
+        if (bytes.len > 0) cancel.request();
     }
 };
 
