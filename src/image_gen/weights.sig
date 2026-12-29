@@ -106,8 +106,9 @@ pub const Tensor = struct {
             line: usize,
             factor: ?usize,
             broken: *std.atomic.Value(bool),
-            /// Words that were never learned are rows of nothing.
-            words: bool,
+            /// Words that were never learned are rows of nothing, and so is
+            /// what lies outside the bands of a filter for sound.
+            sparse: bool,
             const each = 4096;
             pub fn run(j: *const @This(), part: usize) void {
                 const all = j.t.bytes.len / j.line;
@@ -128,7 +129,7 @@ pub const Tensor = struct {
                         nothing = nothing and x == 0;
                     }
                     empty = if (nothing) empty + 1 else 0;
-                    if (empty == 64 and !j.words) return j.broken.store(true, .monotonic);
+                    if (empty == 64 and !j.sparse) return j.broken.store(true, .monotonic);
                 }
             }
         };
@@ -136,7 +137,7 @@ pub const Tensor = struct {
         const job: Job = .{
             .t = self,
             .broken = &broken,
-            .words = std.mem.endsWith(u8, name, "token_embedding.weight"),
+            .sparse = std.mem.endsWith(u8, name, "token_embedding.weight") or std.mem.endsWith(u8, name, ".mel_scale.fb"),
             .line = switch (self.kind) {
                 .q8_0 => 34,
                 .q6_k => 210,
