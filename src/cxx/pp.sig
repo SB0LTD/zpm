@@ -762,7 +762,9 @@ pub const Preprocessor = struct {
                 const at = p.args.len;
                 defer p.args.len = at;
                 const n = try p.collect(name, 1, false, &argv);
-                const x = p.args.items[argv[0].start..argv[0].end];
+                // The string may be what a macro makes.
+                try p.expandArg(&argv[0]);
+                const x = p.args.items[argv[0].ex_start..argv[0].ex_end];
                 if (n != 1 or x.len != 1 or x[0].kind != .string_lit) return p.log.fail(name.loc, "_Pragma takes one string", none);
                 const t = literal.split(p.symbols.text(x[0].sym)) catch return p.log.fail(name.loc, "_Pragma takes one string", none);
                 var i: usize = 0;
