@@ -27,13 +27,21 @@ pub const Sym = enum(u32) {
     swap,
     fetchadd,
     cas,
+    // of 32 bits, for a processor that does not divide
+    udiv32 = 150,
+    sdiv32,
+    udivmod32,
+    sdivmod32,
+    // from here on softfloat.sig's `Fn`
+    soft = 200,
     _,
 };
+const Soft = opt.softfloat.Fn;
 fn number(s: Sym) u32 {
     return @backingInt(s);
 }
 fn wide(args: []const u32, k: usize) u64 {
-    return args[k] | @as(u64, args[k + 1]) << 32;
+    return args[k] | (@as(u64, args[k + 1]) << 32);
 }
 fn eight(x: u64) testing.Val {
     return .{ x, 0, 0, 0 };
@@ -69,8 +77,78 @@ pub fn library(m: *Mem, sym: u32, args: []const u32) testing.Failure!?u64 {
             if (same) try m.store(at, .i64, eight(wide(args, 2))) else try m.store(args[1], .i64, eight(old));
             return @intFromBool(same);
         },
-        _ => return error.Unsupported,
+        // The remainder comes in the second register.
+        .udiv32, .sdiv32, .udivmod32, .sdivmod32 => |op| {
+            const signed = op == .sdiv32 or op == .sdivmod32;
+            const q = try testing.laneOp(if (signed) .sdiv else .udiv, .i32, args[0], args[1], 0);
+            const r = try testing.laneOp(if (signed) .srem else .urem, .i32, args[0], args[1], 0);
+            return (q & 0xffff_ffff) | (r << 32);
+        },
+        else => {
+            const k = sym - number(.soft);
+            if (sym < number(.soft) or k >= Soft.count) return error.Unsupported;
+            return softly(@fromBackingInt(@intCast(k)), args);
+        },
     }
+}
+fn softly(what: Soft, args: []const u32) testing.Failure!u64 {
+    const S = struct {
+        fn alu(op: ir.Op, ty: Ty, a: []const u32) testing.Failure!u64 {
+            const two = op != .fneg and op != .fabs and op != .fsqrt;
+            const x = if (ty == .f32) a[0] else wide(a, 0);
+            const y = if (!two) 0 else if (ty == .f32) a[1] else wide(a, 2);
+            return (try testing.alu(op, ty, eight(x), eight(y), testing.zero))[0];
+        }
+        fn compare(cc: ir.Cc, ty: Ty, a: []const u32) u64 {
+            const x = if (ty == .f32) a[0] else wide(a, 0);
+            const y = if (ty == .f32) a[1] else wide(a, 2);
+            return @intFromBool(testing.fcompare(cc, testing.toF(ty, x), testing.toF(ty, y)));
+        }
+        fn from(ty: Ty, x: i64) u64 {
+            return if (ty == .f32) @as(u32, @bitCast(@as(f32, @floatFromInt(x)))) else @bitCast(@as(f64, @floatFromInt(x)));
+        }
+    };
+    const a32: i64 = ir.signExtend(args[0], 32);
+    return switch (what) {
+        .fadd => S.alu(.fadd, .f32, args),
+        .fsub => S.alu(.fsub, .f32, args),
+        .fmul => S.alu(.fmul, .f32, args),
+        .fdiv => S.alu(.fdiv, .f32, args),
+        .fsqrt => S.alu(.fsqrt, .f32, args),
+        .fneg => S.alu(.fneg, .f32, args),
+        .fabs => S.alu(.fabs, .f32, args),
+        .fmin => S.alu(.fmin, .f32, args),
+        .fmax => S.alu(.fmax, .f32, args),
+        .dadd => S.alu(.fadd, .f64, args),
+        .dsub => S.alu(.fsub, .f64, args),
+        .dmul => S.alu(.fmul, .f64, args),
+        .ddiv => S.alu(.fdiv, .f64, args),
+        .dsqrt => S.alu(.fsqrt, .f64, args),
+        .dneg => S.alu(.fneg, .f64, args),
+        .dabs => S.alu(.fabs, .f64, args),
+        .dmin => S.alu(.fmin, .f64, args),
+        .dmax => S.alu(.fmax, .f64, args),
+        .fcmpeq => S.compare(.eq, .f32, args),
+        .fcmplt => S.compare(.ult, .f32, args),
+        .fcmple => S.compare(.ule, .f32, args),
+        .fcmpgt => S.compare(.ugt, .f32, args),
+        .fcmpge => S.compare(.uge, .f32, args),
+        .dcmpeq => S.compare(.eq, .f64, args),
+        .dcmplt => S.compare(.ult, .f64, args),
+        .dcmple => S.compare(.ule, .f64, args),
+        .dcmpgt => S.compare(.ugt, .f64, args),
+        .dcmpge => S.compare(.uge, .f64, args),
+        .f2iz => testing.toInt(.i32, testing.toF(.f32, args[0]), true),
+        .f2lz => testing.toInt(.i64, testing.toF(.f32, args[0]), true),
+        .d2iz => testing.toInt(.i32, testing.toF(.f64, wide(args, 0)), true),
+        .d2lz => testing.toInt(.i64, testing.toF(.f64, wide(args, 0)), true),
+        .f2d => testing.fromF(.f64, testing.toF(.f32, args[0])),
+        .d2f => testing.fromF(.f32, testing.toF(.f64, wide(args, 0))),
+        .i2f => S.from(.f32, a32),
+        .i2d => S.from(.f64, a32),
+        .l2f => S.from(.f32, @bitCast(wide(args, 0))),
+        .l2d => S.from(.f64, @bitCast(wide(args, 0))),
+    };
 }
 
 const back = [2]u32{ Loc.gp(0), Loc.gp(1) };
@@ -237,5 +315,538 @@ test "each operation on halves" {
             };
             if (round == 0) try opt.split64.simple(&f, &s);
         }
+    };
+}
+
+// ARM.
+
+const arm32 = opt.arm32;
+const as = arm32.as;
+
+/// Where the tests' floats travel.
+const Abi = enum {
+    /// Whole d registers.
+    whole,
+    /// A 32-bit float in the lower, or the upper, half of one.
+    lower,
+    upper,
+    /// No float registers.
+    soft,
+
+    fn loc(abi: Abi, p: testing.Param) u32 {
+        if (abi == .soft and p.soft != none) return p.soft;
+        const l: Loc = @bitCast(p.loc);
+        if (p.ty != .f32 or l.kind != .sse or abi == .whole) return p.loc;
+        return Loc.sse(32 + 2 * @as(u32, l.n) + @intFromBool(abi == .upper));
+    }
+};
+
+/// Collects ARM instructions, and their bytes.
+pub const Program = struct {
+    code: []as.M,
+    n: usize = 0,
+    labels: []u32,
+    words: arm32.Words,
+
+    pub fn label(p: *Program, b: ir.B) ir.Error!void {
+        p.labels[b] = @intCast(p.n);
+        try p.words.label(b);
+    }
+    pub fn inst(p: *Program, m: as.M) ir.Error!void {
+        if (p.n == p.code.len) return error.NoSpace;
+        p.code[p.n] = m;
+        p.n += 1;
+        try p.words.inst(m);
+    }
+};
+
+const Cpu = struct {
+    r: [16]u32 = undefined,
+    d: [16]u64 = undefined,
+    m: Mem = .{},
+    /// negative, zero, carry, overflow; null: nobody has set them
+    f: ?[4]bool = null,
+
+    fn get(c: *const Cpu, g: u8) testing.Failure!u32 {
+        return if (g < 15) c.r[g] else error.BadRegister;
+    }
+    fn set(c: *Cpu, g: u8, v: u32) testing.Failure!void {
+        if (g >= 15) return error.BadRegister;
+        c.r[g] = v;
+    }
+    fn fl(g: u8) testing.Failure!usize {
+        return if (g >= 32 and g < 48) g - 32 else error.BadRegister;
+    }
+    fn float(c: *const Cpu, g: u8, ty: Ty) testing.Failure!u64 {
+        const x = c.d[try fl(g)];
+        return if (ty == .f64) x else x & 0xffff_ffff;
+    }
+    fn setFloat(c: *Cpu, g: u8, ty: Ty, v: u64) testing.Failure!void {
+        const k = try fl(g);
+        c.d[k] = if (ty == .f64) v else (c.d[k] & ~@as(u64, 0xffff_ffff)) | (v & 0xffff_ffff);
+    }
+    fn is(c: *const Cpu, cc: as.Cond) testing.Failure!bool {
+        if (cc == .al) return true;
+        const n, const z, const cy, const v = c.f orelse return error.BadFlags;
+        return switch (cc) {
+            .eq => z,
+            .ne => !z,
+            .cs => cy,
+            .cc => !cy,
+            .mi => n,
+            .pl => !n,
+            .vs => v,
+            .vc => !v,
+            .hi => cy and !z,
+            .ls => !cy or z,
+            .ge => n == v,
+            .lt => n != v,
+            .gt => !z and n == v,
+            .le => z or n != v,
+            .al => true,
+        };
+    }
+    /// a + b + carry, and its flags.
+    const Sum = struct { r: u32, f: ?[4]bool };
+    fn sum(a: u32, b: u32, carry: bool) Sum {
+        const s = @as(u64, a) + b + @intFromBool(carry);
+        const r: u32 = @truncate(s);
+        return .{ .r = r, .f = .{ r >> 31 != 0, r == 0, s >> 32 != 0, ((a ^ r) & (b ^ r)) >> 31 != 0 } };
+    }
+    fn shifted(x: u32, sh: as.Shift, n: u32) u32 {
+        if (n == 0) return x;
+        return switch (sh) {
+            .lsl => if (n < 32) x << @intCast(n) else 0,
+            .lsr => if (n < 32) x >> @intCast(n) else 0,
+            .asr => @bitCast(@as(i32, @bitCast(x)) >> @intCast(@min(n, 31))),
+            .ror => std.math.rotr(u32, x, n % 32),
+        };
+    }
+    /// Argument at `loc`, of a function called now.
+    fn argument(c: *Cpu, loc: u32, ty: Ty) testing.Failure!u64 {
+        const l: Loc = @bitCast(loc);
+        return switch (l.kind) {
+            .gp => if (ty.size() == 8) c.r[l.n] | (@as(u64, c.r[l.n + 1]) << 32) else c.r[l.n],
+            .sse => if (l.n < 32) c.d[l.n] else (c.d[(l.n - 32) / 2] >> if ((l.n & 1) != 0) 32 else 0),
+            .stack => (try c.m.load(@as(i64, c.r[13]) + l.n, ty))[0],
+        };
+    }
+};
+
+/// Whether this constant is one the instruction can hold is the encoder's business: every
+/// instruction goes through it as well.
+pub fn simulate(p: *const Program, s: *ir.Scratch, conf: arm32.Config, abi: Abi, in: Inputs, budget: u32) (testing.Failure || ir.Error)!Outcome {
+    const mark = s.pos;
+    defer s.pos = mark;
+    const c = &(try s.take(Cpu, 1))[0];
+    c.* = .{};
+    for (&c.r, 0..) |*x, i| x.* = 0xbeef_0001 *% (@as(u32, @intCast(i)) + 3);
+    for (&c.d, 0..) |*x, i| x.* = 0xdead_0000_beef_0001 *% (i + 3);
+    for (c.m.b[0..testing.globals], 0..) |*x, i| x.* = @truncate(i *% 37 +% 11);
+    @memset(c.m.b[testing.globals..], 0x55);
+    c.r[13] = @intCast(testing.base + testing.mem_size - 1024);
+    for (testing.params32, in) |q, x| {
+        const l: Loc = @bitCast(abi.loc(q));
+        switch (l.kind) {
+            .gp => {
+                c.r[l.n] = @truncate(x);
+                if (q.ty.size() == 8) c.r[l.n + 1] = @truncate(x >> 32);
+            },
+            .sse => if (l.n < 32) {
+                c.d[l.n] = x;
+            } else {
+                const half = (l.n - 32) / 2;
+                const by: u6 = if ((l.n & 1) != 0) 32 else 0;
+                c.d[half] = (c.d[half] & ~(@as(u64, 0xffff_ffff) << by)) | ((x & 0xffff_ffff) << by);
+            },
+            .stack => try c.m.store(@as(i64, c.r[13]) + l.n, q.ty, eight(x)),
+        }
+    }
+    const entry = c.r;
+    const entry_d = c.d;
+    var trace: u64 = 1;
+    var pc: usize = 0;
+    var left = budget;
+    // An exclusive read that nothing has disturbed.
+    var mine: ?u32 = null;
+    while (true) {
+        if (left == 0) return error.TooLong;
+        left -= 1;
+        const i = &p.code[pc];
+        const here = pc;
+        pc += 1;
+        const ty = i.ty;
+        const imm: u32 = @truncate(@as(u64, @bitCast(i.imm)));
+        if (!try c.is(i.cc)) continue;
+        switch (i.op) {
+            .@"and", .eor, .sub, .rsb, .add, .adc, .sbc, .tst, .teq, .cmp, .cmn, .orr, .mov, .bic, .mvn, .orn => {
+                const a = if (i.op == .mov or i.op == .mvn) 0 else try c.get(i.a);
+                const b = if (i.b == as.no) imm else Cpu.shifted(try c.get(i.b), i.sh, i.shift);
+                const sets = i.s or i.op == .tst or i.op == .teq or i.op == .cmp or i.op == .cmn;
+                const y: Cpu.Sum = switch (i.op) {
+                    .sub, .cmp => Cpu.sum(a, ~b, true),
+                    .rsb => Cpu.sum(b, ~a, true),
+                    .add, .cmn => Cpu.sum(a, b, false),
+                    .adc, .sbc => blk: {
+                        const old = c.f orelse return error.BadFlags;
+                        break :blk Cpu.sum(a, if (i.op == .adc) b else ~b, old[2]);
+                    },
+                    else => .{ .f = null, .r = switch (i.op) {
+                        .@"and", .tst => a & b,
+                        .eor, .teq => a ^ b,
+                        .orr => a | b,
+                        .orn => a | ~b,
+                        .bic => a & ~b,
+                        .mov => b,
+                        else => ~b,
+                    } },
+                };
+                const r = y.r;
+                switch (i.op) {
+                    .tst, .teq, .cmp, .cmn => {},
+                    else => try c.set(i.d, r),
+                }
+                // The carry of a logical operation is nothing to count on, nor its overflow.
+                if (sets) c.f = y.f orelse .{ r >> 31 != 0, r == 0, left % 2 == 0, left % 3 == 0 };
+            },
+            .addw => try c.set(i.d, try c.get(i.a) +% imm),
+            .movw => try c.set(i.d, imm),
+            .movt => try c.set(i.d, (try c.get(i.d) & 0xffff) | (imm << 16)),
+            .shift => try c.set(i.d, Cpu.shifted(try c.get(i.a), i.sh, try c.get(i.b) & 0xff)),
+            .mul => try c.set(i.d, try c.get(i.a) *% try c.get(i.b)),
+            .mla => try c.set(i.d, try c.get(i.c) +% try c.get(i.a) *% try c.get(i.b)),
+            .mls => try c.set(i.d, try c.get(i.c) -% try c.get(i.a) *% try c.get(i.b)),
+            .umull, .smull => {
+                if (i.d == i.c) return error.BadRegister;
+                const a = try c.get(i.a);
+                const b = try c.get(i.b);
+                const r: u64 = if (i.op == .umull) @as(u64, a) * b else @bitCast(@as(i64, @as(i32, @bitCast(a))) * @as(i32, @bitCast(b)));
+                try c.set(i.d, @truncate(r));
+                try c.set(i.c, @truncate(r >> 32));
+            },
+            .udiv, .sdiv => {
+                if (!conf.hdiv) return error.Unsupported;
+                try c.set(i.d, @truncate(try testing.laneOp(if (i.op == .udiv) .udiv else .sdiv, .i32, try c.get(i.a), try c.get(i.b), 0)));
+            },
+            .clz => try c.set(i.d, @clz(try c.get(i.a))),
+            .rbit => try c.set(i.d, @bitReverse(try c.get(i.a))),
+            .rev => try c.set(i.d, @byteSwap(try c.get(i.a))),
+            .uxtb => try c.set(i.d, try c.get(i.a) & 0xff),
+            .uxth => try c.set(i.d, try c.get(i.a) & 0xffff),
+            .sxtb => try c.set(i.d, @bitCast(@as(i32, @as(i8, @bitCast(@as(u8, @truncate(try c.get(i.a)))))))),
+            .sxth => try c.set(i.d, @bitCast(@as(i32, @as(i16, @bitCast(@as(u16, @truncate(try c.get(i.a)))))))),
+            .ldr, .ldrs, .str => {
+                const at = try c.get(i.a) +% if (i.b == as.no) imm else (try c.get(i.b) << @intCast(i.shift));
+                if (ty.isSse() and at % 4 != 0) return error.BadAddress;
+                if (i.op == .str) {
+                    const x: u64 = if (ty.isSse()) try c.float(i.d, ty) else try c.get(i.d);
+                    try c.m.store(at, ty, eight(x));
+                } else {
+                    const x = (try c.m.load(at, ty))[0];
+                    if (ty.isSse()) try c.setFloat(i.d, ty, x) else try c.set(i.d, @truncate(if (i.op == .ldrs) @as(u64, @bitCast(ir.signExtend(@bitCast(x), ty.bits()))) else x));
+                }
+            },
+            .push => {
+                c.r[13] -= 4 * @as(u32, @popCount(imm));
+                var at: i64 = c.r[13];
+                for (0..15) |g| if ((imm >> @intCast(g)) & 1 != 0) {
+                    try c.m.store(at, .i32, eight(c.r[g]));
+                    at += 4;
+                };
+            },
+            .pop => {
+                var at: i64 = c.r[13];
+                c.r[13] += 4 * @as(u32, @popCount(imm));
+                for (0..16) |g| if ((imm >> @intCast(g)) & 1 != 0) {
+                    c.r[g] = @truncate((try c.m.load(at, .i32))[0]);
+                    at += 4;
+                };
+                if ((imm >> 15) & 1 != 0) {
+                    if (c.r[15] != entry[14]) return error.BadReturn;
+                    return leave(c, conf, &entry, &entry_d, trace);
+                }
+            },
+            .vpush, .vpop => {
+                const n = 8 * imm;
+                if (i.op == .vpush) c.r[13] -= n;
+                for (0..imm) |k| {
+                    const at = @as(i64, c.r[13]) + @as(i64, @intCast(8 * k));
+                    const g = try Cpu.fl(i.d) + k;
+                    if (i.op == .vpush) try c.m.store(at, .f64, eight(c.d[g])) else c.d[g] = (try c.m.load(at, .f64))[0];
+                }
+                if (i.op == .vpop) c.r[13] += n;
+            },
+            .ldrex => {
+                mine = try c.get(i.a);
+                try c.set(i.d, @truncate((try c.m.load(mine.?, ty))[0]));
+            },
+            .strex => {
+                if (i.b == i.d or i.b == i.a) return error.BadRegister;
+                // Now and then somebody was in between.
+                const ok = mine != null and mine.? == try c.get(i.a) and left % 7 != 0;
+                if (ok) try c.m.store(try c.get(i.a), ty, eight(try c.get(i.d)));
+                try c.set(i.b, @intFromBool(!ok));
+                mine = null;
+            },
+            .dmb => {},
+            .mcr_dmb => if (try c.get(i.a) != 0) return error.BadRegister,
+            .b => pc = if (i.aux != none) p.labels[i.aux] else @intCast(@as(i64, @intCast(here)) + i.imm),
+            .bx => {
+                if (i.a != 14 or c.r[14] != entry[14]) return error.BadReturn;
+                return leave(c, conf, &entry, &entry_d, trace);
+            },
+            .bl, .blx => {
+                if (c.r[13] % 8 != 0) return error.BadStack;
+                var r: u64 = undefined;
+                if (i.op == .bl and i.aux >= number(.udiv)) {
+                    var words: [6]u32 = undefined;
+                    const locs = libraryArgs(i.aux);
+                    for (&words, locs) |*w, l| w.* = if (l == none) 0 else @truncate(try c.argument(l, .i32));
+                    if (locs[0] == Loc.sse(0) or hardSoft(i.aux, abi)) {
+                        words[0] = @truncate(c.d[0]);
+                        words[1] = @truncate(c.d[0] >> 32);
+                    }
+                    r = (try library(&c.m, i.aux, &words)).?;
+                } else {
+                    var sum: u64 = if (i.op == .bl) i.aux else none;
+                    for (0..testing.callee_args) |k| {
+                        const q = testing.argument32(k);
+                        const x = testing.mask(eight(try c.argument(abi.loc(q), q.ty)), q.ty)[0];
+                        sum = testing.mix(sum, x, q.ty.size() == 8);
+                    }
+                    r = testing.callee(&c.m, &trace, sum);
+                }
+                for (0..16) |g| if ((0x500f >> @intCast(g)) & 1 != 0) {
+                    c.r[g] = 0xbad0_bad0 +% @as(u32, @intCast(g));
+                };
+                for (c.d[0..8], 0..) |*x, g| x.* = 0xbad1_bad1_bad1_bad1 +% g;
+                const hi = i.op == .bl and (i.aux == number(.urem) or i.aux == number(.srem));
+                c.r[if (hi) 2 else 0] = @truncate(r);
+                c.r[if (hi) 3 else 1] = @truncate(r >> 32);
+                if (i.op == .bl and hardSoft(i.aux, abi)) c.d[0] = r;
+                c.f = null;
+                mine = null;
+            },
+            .udf => return error.Trap,
+            .sym => try c.set(i.d, @as(u32, @intCast(testing.base)) +% imm),
+            .vadd, .vsub, .vmul, .vdiv, .vneg, .vabs, .vsqrt, .vfma => {
+                if (conf.fpu == .none or (conf.fpu == .single and ty == .f64)) return error.Unsupported;
+                const one = i.op == .vneg or i.op == .vabs or i.op == .vsqrt;
+                const r = try testing.alu(switch (i.op) {
+                    .vadd => .fadd,
+                    .vsub => .fsub,
+                    .vmul => .fmul,
+                    .vdiv => .fdiv,
+                    .vneg => .fneg,
+                    .vabs => .fabs,
+                    .vsqrt => .fsqrt,
+                    else => .fma,
+                }, ty, eight(try c.float(i.a, ty)), eight(if (one) 0 else try c.float(i.b, ty)), eight(if (i.op == .vfma) try c.float(i.d, ty) else 0));
+                try c.setFloat(i.d, ty, r[0]);
+            },
+            .vmov => {
+                if (conf.fpu == .none or (conf.fpu == .single and ty == .f64)) return error.Unsupported;
+                try c.setFloat(i.d, ty, try c.float(i.a, ty));
+            },
+            .vmov_imm => {
+                if (!conf.vfp3) return error.Unsupported;
+                try c.setFloat(i.d, ty, floatOf(@intCast(i.imm), ty));
+            },
+            .vcmp, .vcmp_zero => {
+                if (conf.fpu == .single and ty == .f64) return error.Unsupported;
+                const a = testing.toF(ty, try c.float(i.a, ty));
+                const b = if (i.op == .vcmp_zero) 0 else testing.toF(ty, try c.float(i.b, ty));
+                // Kept until `vmrs`, which has to come next.
+                if (p.code[pc].op != .vmrs) return error.BadFlags;
+                c.f = if (a != a or b != b) .{ false, false, true, true } else .{ a < b, a == b, a >= b, false };
+            },
+            .vmrs => {},
+            .vcvt_from_int => try c.setFloat(i.d, ty, if (ty == .f32) @as(u32, @bitCast(@as(f32, @floatFromInt(@as(i32, @bitCast(@as(u32, @truncate(try c.float(i.a, .f32))))))))) else @bitCast(@as(f64, @floatFromInt(@as(i32, @bitCast(@as(u32, @truncate(try c.float(i.a, .f32))))))))),
+            .vcvt_to_int => try c.setFloat(i.d, .f32, testing.toInt(.i32, testing.toF(i.from, try c.float(i.a, i.from)), true)),
+            .vcvt => try c.setFloat(i.d, ty, testing.fromF(ty, testing.toF(i.from, try c.float(i.a, i.from)))),
+            .vmov_to => try c.setFloat(i.d, .f32, try c.get(i.a)),
+            .vmov_from => try c.set(i.d, @truncate(try c.float(i.a, .f32))),
+            .vmov2_to => try c.setFloat(i.d, .f64, try c.get(i.a) | (@as(u64, try c.get(i.b)) << 32)),
+            .vmov2_from => {
+                if (i.d == i.c) return error.BadRegister;
+                const x = try c.float(i.a, .f64);
+                try c.set(i.d, @truncate(x));
+                try c.set(i.c, @truncate(x >> 32));
+            },
+            .vhalf => {
+                const x = (try c.float(i.a, .f64) >> if (i.imm & 2 != 0) 32 else 0) & 0xffff_ffff;
+                const by: u6 = if (i.imm & 1 != 0) 32 else 0;
+                try c.setFloat(i.d, .f64, (try c.float(i.d, .f64) & ~(@as(u64, 0xffff_ffff) << by)) | (x << by));
+            },
+            .vrint, .mrc_tp, .tpoff => return error.Unsupported,
+        }
+    }
+}
+fn leave(c: *const Cpu, conf: arm32.Config, entry: *const [16]u32, entry_d: *const [16]u64, trace: u64) testing.Failure!Outcome {
+    if (c.r[13] != entry[13]) return error.BadReturn;
+    for (0..12) |g| if ((conf.saved_gp >> @intCast(g)) & 1 != 0 and c.r[g] != entry[g]) return error.BadReturn;
+    for (8..16) |g| if (c.d[g] != entry_d[g]) return error.BadReturn;
+    return .{ .ret = c.r[0] | (@as(u64, c.r[1]) << 32), .trace = trace, .mem = c.m.b[0..testing.globals].* };
+}
+/// The number that the 8 bits of a `vmov` stand for.
+fn floatOf(k: u8, ty: Ty) u64 {
+    // sign, then 2^-3 to 2^4, then four bits of the fraction
+    const e: i32 = @as(i32, (k >> 4) & 7) ^ 4;
+    const x = std.math.ldexp(1 + @as(f64, @floatFromInt(k & 15)) / 16, e - 3);
+    return testing.fromF(ty, if (k & 0x80 != 0) -x else x);
+}
+/// A C function with a 64-bit float in a register.
+fn hardSoft(sym: u32, abi: Abi) bool {
+    return abi != .soft and sym == number(.soft) + @backingInt(Soft.dsqrt);
+}
+fn libraryArgs(sym: u32) [6]u32 {
+    return switch (@as(Sym, @fromBackingInt(sym))) {
+        .from_f32 => halves.from_f32.args,
+        .from_f64 => halves.from_f64.args,
+        .store => halves.store.args,
+        .swap => halves.swap.args,
+        .fetchadd => halves.fetchadd.args,
+        .cas => halves.cas.args,
+        else => four,
+    };
+}
+
+/// The machine's half of one seed.
+pub fn checkMachine(mem: []align(16) u8, seed: u64, stats: *testing.Stats, w: ?*std.Io.Writer) !void {
+    var s: ir.Scratch = .{ .mem = mem };
+    var f: ir.Func = undefined;
+    const c = try make(&f, &s, seed, stats, w) orelse return;
+    var prng: std.Random.DefaultPrng = .init(seed ^ 0x5eed);
+    const r = prng.random();
+    f.halves = &halves;
+
+    const thumb = r.boolean();
+    const v7 = thumb or r.boolean();
+    const fpu: arm32.Fpu = switch (r.uintLessThan(u32, 4)) {
+        0 => .none,
+        1 => .single,
+        else => .double,
+    };
+    const abi: Abi = if (fpu == .none) .soft else ([_]Abi{ .whole, .lower, .upper, .soft })[r.uintLessThan(usize, 4)];
+    var lib: opt.softfloat.Lib = .{ .gp_clobber = 0x500f, .sse_clobber = 0x00ff, .single = fpu == .single, .hard = fpu != .none and abi != .soft };
+    for (&lib.syms, 0..) |*x, k| x.* = number(.soft) + @as(u32, @intCast(k));
+    if (r.boolean()) for ([_]Soft{ .fmin, .fmax, .dmin, .dmax }) |k| {
+        lib.syms[@backingInt(k)] = none;
+    };
+    const conf: arm32.Config = .{
+        .thumb = thumb,
+        .v7 = v7,
+        .hdiv = v7 and r.boolean(),
+        .vfp3 = r.boolean(),
+        .fma = true,
+        .fpu = fpu,
+        .frame = r.uintLessThan(u32, 4) == 0,
+        .udiv = number(.udiv32),
+        .sdiv = number(.sdiv32),
+        .udivmod = number(.udivmod32),
+        .sdivmod = number(.sdivmod32),
+        .soft = &lib,
+    };
+    // The floats where this convention has them.
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) switch (f.insts[v].op) {
+            .param => for (testing.params32) |q| if (q.loc == f.insts[v].aux) {
+                f.insts[v].aux = abi.loc(q);
+                break;
+            },
+            .call => if (f.insts[v].aux < number(.udiv)) for (0..f.args(v).len / 2) |k| {
+                f.args(v)[2 * k + 1] = abi.loc(testing.argument32(k));
+            },
+            else => {},
+        };
+    }
+    stats.pass = "arm32";
+    var p: Program = .{
+        .code = try s.take(as.M, 200000),
+        .labels = try s.fill(u32, 4000, none),
+        .words = .{
+            .b = try s.take(u8, 800000),
+            .isa = .{ .thumb = thumb },
+            .labels = try s.fill(u32, 4000, none),
+            .starts = try s.take(u32, 200000),
+            .jumps = try s.take(arm32.Words.Jump, 16000),
+            .refs = try s.take(arm32.Words.Ref, 16000),
+            .sym_bytes = 8,
+        },
+    };
+    arm32.generate(&f, &s, conf, &p) catch |e| {
+        if (e == error.Unsupported) stats.unsupported += 1;
+        return if (e == error.Unsupported and w == null) {} else e;
+    };
+    try p.words.finish();
+    if (w) |out| {
+        try out.print("== {s}, {s}, {s}\n", .{ if (thumb) "Thumb" else if (v7) "ARM" else "ARMv6", @tagName(fpu), @tagName(abi) });
+        try opt.print.write(&f, out);
+        for (p.code[0..p.n], 0..) |m, k| {
+            for (p.labels, 0..) |l, b| if (l == k) try out.print("b{d}:\n", .{b});
+            try out.print("  {d}: {s}.{s} {s}{s} d={d} a={d} b={d} c={d} {s} {d} imm={d} aux={d}\n", .{ k, @tagName(m.op), @tagName(m.ty), @tagName(m.cc), if (m.s) " s" else "", m.d, m.a, m.b, m.c, @tagName(m.sh), m.shift, m.imm, @as(i32, @bitCast(m.aux)) });
+        }
+        try out.flush();
+    }
+    for (c.in, c.want) |x, o| {
+        const got = try simulate(&p, &s, conf, abi, x, 16_000_000);
+        if (!std.meta.eql(got, o)) {
+            if (w != null) std.debug.print("want {x} {x} got {x} {x} mem {}\n", .{ o.ret, o.trace, got.ret, got.trace, std.mem.eql(u8, &o.mem, &got.mem) });
+            return error.WrongMachineCode;
+        }
+    }
+    stats.ran += 1;
+}
+
+test "random functions do the same on 32-bit ARM, in both instruction sets" {
+    var st: testing.Stats = .{};
+    for (0..400) |seed| checkMachine(&test_mem, seed, &st, null) catch |e| {
+        std.debug.print("seed {d}: {s} after {s}\n", .{ seed, @errorName(e), st.pass });
+        return e;
+    };
+    // What is refused is rare: a function too large for its registers after many rounds.
+    try std.testing.expect(st.ran > 250);
+    try std.testing.expect(st.unsupported < 40);
+}
+
+/// Floats in general registers (the convention without float registers, on a processor that has them).
+test "floats arrive and leave in general registers" {
+    for ([_]arm32.Fpu{ .double, .single, .none }) |fpu| for ([_]bool{ false, true }) |thumb| {
+        var s: ir.Scratch = .{ .mem = &test_mem };
+        var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 2, .extra = 400, .slots = 20 });
+        f.ptr = .i32;
+        f.halves = &halves;
+        const b = try f.newBlock();
+        // As `params32` has them: an f32 in r1, an f64 in r2 and r3.
+        const x = try f.append(b, .{ .op = .param, .ty = .f32, .aux = Loc.gp(1) });
+        const y = try f.append(b, .{ .op = .param, .ty = .f64, .aux = Loc.gp(2) });
+        const z = try f.append(b, .{ .op = .fpext, .ty = .f64, .from = .f32, .a = x });
+        const sum = try f.append(b, .{ .op = .fadd, .ty = .f64, .a = y, .b = z });
+        const at = try f.newExtra(3);
+        f.extra[at..][0..3].* = .{ 1, sum, Loc.gp(0) };
+        _ = try f.append(b, .{ .op = .ret, .aux = at });
+        try opt.cfg.analyze(&f, &s);
+        var lib: opt.softfloat.Lib = .{ .gp_clobber = 0x500f, .single = fpu == .single };
+        for (&lib.syms, 0..) |*l, k| l.* = number(.soft) + @as(u32, @intCast(k));
+        const conf: arm32.Config = .{ .thumb = thumb, .fpu = fpu, .soft = &lib };
+        var p: Program = .{
+            .code = try s.take(as.M, 200),
+            .labels = try s.fill(u32, 8, none),
+            .words = .{
+                .b = try s.take(u8, 2000),
+                .isa = .{ .thumb = thumb },
+                .labels = try s.fill(u32, 8, none),
+                .starts = try s.take(u32, 200),
+                .jumps = try s.take(arm32.Words.Jump, 8),
+                .refs = try s.take(arm32.Words.Ref, 8),
+                .sym_bytes = 8,
+            },
+        };
+        try arm32.generate(&f, &s, conf, &p);
+        try p.words.finish();
+        const in: Inputs = .{ 0, @as(u32, @bitCast(@as(f32, 1.5))), @bitCast(@as(f64, -4.25)), 0, 0, 0, 0, 0 };
+        const got = try simulate(&p, &s, conf, .soft, in, 1000);
+        try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, -2.75))), got.ret);
     };
 }

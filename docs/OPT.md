@@ -32,15 +32,21 @@ can retry or take another way.
 | `emit.sig` | block layout, parallel moves; x86-64: frame, instructions |
 | `arm64.sig` | ARM64: addresses and constants made to fit, selection, frame, pairs of loads and stores, instructions |
 | `arm64_asm.sig` | ARM64: encoding |
+| `split64.sig` | for a processor with registers of 32 bits: 64-bit integers become halves |
+| `softfloat.sig` | ARM without (all) float registers: floats become integers and library calls |
+| `arm32.sig` | 32-bit ARM, as A32 (ARMv6 on) and Thumb-2: selection, frame, instructions |
+| `arm32_asm.sig` | 32-bit ARM: encoding of both |
 
 ## Tests
 
 `testing.sig` writes random programs, runs them in an interpreter as written, again after every
 pass, and once more on a simulated processor after code generation. All must agree on the result,
 on memory and on every call. Every program goes through both processors. `sig build test-opt` runs 300 of them.
+`testing32.sig` does the same with addresses of 32 bits: programs before and after `split64`, and on
+a simulated ARM in both instruction sets, with 64-bit, 32-bit and no float registers.
 
 ## Not there yet
 
-- Other processors than x86-64 and ARM64.
+- 32-bit ARM: Thumb-1 (ARMv6-M, ARMv8-M baseline), big-endian, vectors.
 - Vector shifts, comparisons and minimum/maximum; loops with more than one block.
 - 128-bit values: the front end splits an integer into two halves. There is no 16-byte atomic.

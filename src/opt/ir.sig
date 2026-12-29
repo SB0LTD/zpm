@@ -246,6 +246,10 @@ pub const Op = enum(u8) {
     madd, // c + a * b (ARM64)
     extr, // the bits of a:b from imm up (ARM64)
     msub, // c - a * b
+    // carries between halves (ARM32): the next adc or sbb without operand c takes the flags
+    addf, // add, and the flags
+    subf, // sub, and the flags
+    sbcf, // the flags of a - b - borrow
 
     pub fn isTerm(op: Op) bool {
         return switch (op) {
@@ -266,12 +270,14 @@ pub const Op = enum(u8) {
             .swap, .fetchadd, .cas, .fence => false,
             .udiv, .sdiv, .urem, .srem => false, // may trap; see Func.isSafe
             .cmpf, .testf, .fcmpf, .setcc, .selcc, .reload, .spill, .copy => false,
+            .addf, .subf, .sbcf => false,
             else => !op.isTerm(),
         };
     }
     pub fn hasEffect(op: Op) bool {
         return switch (op) {
             .store, .memcpy, .memmove, .memset, .call, .spill, .cmpf, .testf, .fcmpf => true,
+            .addf, .subf, .sbcf => true,
             else => op.isTerm() or op.isAtomic(),
         };
     }
