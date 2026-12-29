@@ -193,6 +193,149 @@ pub fn hoist(f: *Func, s: *Scratch) Error!bool {
     return added;
 }
 
+const Range = simplify.Range;
+
+/// What one round of a loop loads or stores last is what the next one loads first: it stays in a
+/// register, and only the first round's is loaded, in front of the loop. Insertion sort is such a
+/// loop: without this every step waits for the store of the step before.
+/// Needs cfg.analyze; stale afterwards if anything changed (the result).
+pub fn carry(f: *Func, s: *Scratch) Error!bool {
+    const mark = s.pos;
+    defer s.pos = mark;
+    const escaped = try s.fill(bool, f.ns + 1, false);
+    simplify.escapes(f, escaped);
+    var any = false;
+    for (0..f.nr) |hk| {
+        const h = f.rpo[hk];
+        if (f.blocks[h].header != h or h == 0 or f.blocks[h].npreds != 2) continue;
+        // From outside, and back.
+        const in: usize = if (f.dominates(h, f.preds(h)[0])) 1 else 0;
+        const last = f.preds(h)[1 - in];
+        if (f.dominates(h, f.preds(h)[in]) or !f.dominates(h, last)) continue;
+        var stores: [8]V = undefined;
+        var ns: usize = 0;
+        var done: u32 = 0;
+        var v = f.blocks[h].first;
+        next: while (v != none and done < max_new) {
+            const l = v;
+            const i = f.insts[l];
+            v = i.next;
+            switch (i.op) {
+                .load => if (i.flags.ordered) break,
+                .store, .memcpy, .memmove, .memset => {
+                    if (ns == stores.len or i.flags.ordered) break;
+                    stores[ns] = l;
+                    ns += 1;
+                    continue;
+                },
+                else => {
+                    // It may not come back.
+                    if (i.op.hasEffect()) break;
+                    continue;
+                },
+            }
+            if (i.flags.@"volatile") continue;
+            const r = settle(f, simplify.range(f, l));
+            if (r.off != @as(i32, @truncate(r.off))) continue;
+            for (stores[0..ns]) |m| if (simplify.clobbers(f, escaped, m, r) != .no) continue :next;
+            const base = through(f, h, r.base, 1 - in) orelse continue;
+            const x = through(f, h, r.index, 1 - in) orelse continue;
+            const w = settle(f, .{ .base = base, .index = x, .scale = r.scale, .off = r.off, .size = r.size });
+            const y = lastValue(f, escaped, h, last, l, w, i.ty);
+            if (y == none) continue;
+
+            var pre = f.preds(h)[in];
+            if (f.insts[f.term(pre)].op != .br) {
+                const outside = pre;
+                pre = try cfg.splitEdge(f, outside, cfg.edgeTo(f, outside, h));
+                f.blocks[pre].depth = f.blocks[outside].depth;
+                f.blocks[pre].order = f.blocks[outside].order;
+                f.blocks[pre].idom = outside;
+                f.blocks[pre].header = f.blocks[h].parent;
+                f.blocks[h].idom = pre;
+            }
+            const at = f.term(pre);
+            var flags = i.flags;
+            flags.mark = false;
+            const a = try outsideOf(f, h, at, through(f, h, r.base, in).?);
+            const b = try outsideOf(f, h, at, through(f, h, r.index, in).?);
+            const first = try f.before(at, .{ .op = .load, .ty = i.ty, .a = a, .b = b, .scale = r.scale, .imm = r.off, .flags = flags });
+            const both = try f.newExtra(2);
+            f.extra[both + in] = first;
+            f.extra[both + 1 - in] = y;
+            f.unlink(l);
+            f.insts[l] = .{ .op = .phi, .ty = i.ty, .aux = both, .loc = i.loc };
+            f.linkFirst(h, l);
+            done += 1;
+            any = true;
+        }
+    }
+    return any;
+}
+/// With the constants of the base and of the index in `off`.
+fn settle(f: *const Func, r0: Range) Range {
+    var r = r0;
+    while (true) {
+        const d = &f.insts[r.base];
+        if ((d.op != .add and d.op != .lea) or d.b != none or d.ty != .i64) break;
+        r.off +%= d.imm;
+        r.base = d.a;
+    }
+    while (r.index != none) {
+        const d = &f.insts[r.index];
+        if (d.op != .add or d.b != none or d.ty != .i64) break;
+        r.off +%= d.imm << @intCast(r.scale);
+        r.index = d.a;
+    }
+    return r;
+}
+/// `x`, of the loop `h`, as it is on the edge from predecessor `k`; null when that is not known.
+fn through(f: *const Func, h: B, x: V, k: usize) ?V {
+    if (x == none) return none;
+    const i = &f.insts[x];
+    if (i.op == .phi and i.block == h) return f.inputs(x)[k];
+    if (i.op == .slot or i.op == .sym or i.op == .iconst) return x;
+    return if (cfg.inLoop(f, h, i.block)) null else x;
+}
+/// `x` for use at `at` in front of the loop `h`: what costs nothing may be named inside only.
+fn outsideOf(f: *Func, h: B, at: V, x: V) Error!V {
+    if (x == none or !cfg.inLoop(f, h, f.insts[x].block)) return x;
+    var i = f.insts[x];
+    i.prev = none;
+    i.next = none;
+    return f.before(at, i);
+}
+/// What the memory `r` holds at the end of the block `last` of the loop `h`, if a load or store
+/// on the way there says so.
+fn lastValue(f: *const Func, escaped: []const bool, h: B, last: B, l: V, r: Range, ty: ir.Ty) V {
+    var b = last;
+    var u = f.term(b);
+    for (0..100) |_| {
+        while (u == none) {
+            if (b == h or f.blocks[b].npreds != 1) return none;
+            b = f.preds(b)[0];
+            u = f.term(b);
+        }
+        if (u == l) return none;
+        const i = &f.insts[u];
+        switch (i.op) {
+            .load, .store => {
+                const w = settle(f, simplify.range(f, u));
+                if (!i.flags.@"volatile" and i.ty == ty and w.size == r.size) if (simplify.behind(f, w, r)) |n| if (n == 0) {
+                    if (i.op == .load) return u;
+                    return if (f.typeOf(i.c) == ty) i.c else none;
+                };
+                if (i.op == .store and simplify.alias(f, escaped, w, r) != .no) return none;
+            },
+            .call, .memcpy, .memmove, .memset => if (simplify.clobbers(f, escaped, u, r) != .no) return none,
+            else => |op| if (op.isAtomic()) return none,
+        }
+        if (i.flags.ordered) return none;
+        u = i.prev;
+    }
+    return none;
+}
+
 /// Counters that a loop may get: each holds a register.
 const max_new = 4;
 

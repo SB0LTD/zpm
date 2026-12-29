@@ -25,7 +25,7 @@ can retry or take another way.
 | `inline.sig` | puts a callee's body in place of a call; the front end decides which |
 | `mem2reg.sig` | stack slots, and the fields of structs in them, become values |
 | `simplify.sig` | constants, algebra, divisions by constants as multiplications, repeated work, loads already known (also from before a branch or a loop that does not touch them), copies seen through, branches with known results, small branches to selects, minimum and maximum of floats |
-| `loops.sig` | loop rotation, moving fixed work out of loops, products of a counter as counters of their own |
+| `loops.sig` | loop rotation, moving fixed work out of loops, products of a counter as counters of their own, values that one round leaves in memory for the next kept in registers |
 | `vector.sig` | counting loops over arrays run on 16 or 32 byte vectors, with overlap checked at run time |
 | `select.sig` | x86-64: addressing modes, operations on memory, compare and branch |
 | `regalloc.sig` | registers by weight over live ranges, for both processors; a loop's variable and its next value share one; spilling |

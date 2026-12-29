@@ -1734,6 +1734,56 @@ test "a product of the counter becomes a counter" {
         while (v != none) : (v = f.insts[v].next) try std.testing.expect(f.insts[v].op != .mul);
     }
 }
+test "a step of insertion sort loads one element" {
+    var s: ir.Scratch = .{ .mem = &test_mem };
+    var f: ir.Func = try .init(&s, .{ .insts = 2000, .blocks = 60, .extra = 2000, .slots = 40 });
+    var prng: std.Random.DefaultPrng = .init(1);
+    var g: Gen = .{ .f = &f, .r = prng.random(), .big = false };
+    g.b = try f.newBlock();
+    const p = try g.add(.{ .op = .param, .ty = .i64, .aux = params[0].loc });
+    const j = try f.newSlot(8, 3);
+    try g.set(j, .i64, try g.con(.i64, 20));
+    const head = try f.newBlock();
+    const less = try f.newBlock();
+    const in = try f.newBlock();
+    const end = try f.newBlock();
+    try g.goto(head);
+    g.b = head;
+    try g.branch(try g.add(.{ .op = .icmp, .ty = .i64, .cc = .ugt, .a = try g.get(j, .i64), .b = try g.con(.i64, 0) }), less, end);
+    // The bytes of the globals grow, so that the greatest of them goes all the way down.
+    for ([_]B{ less, in }) |b| {
+        g.b = b;
+        const k = try g.get(j, .i64);
+        const x = try g.add(.{ .op = .load, .ty = .i64, .a = p, .b = k, .scale = 3 });
+        const y = try g.add(.{ .op = .load, .ty = .i64, .a = p, .b = k, .scale = 3, .imm = -8 });
+        if (b == less) {
+            try g.branch(try g.add(.{ .op = .icmp, .ty = .i64, .cc = .ne, .a = x, .b = y }), in, end);
+            continue;
+        }
+        _ = try g.add(.{ .op = .store, .ty = .i64, .a = p, .b = k, .scale = 3, .c = y });
+        _ = try g.add(.{ .op = .store, .ty = .i64, .a = p, .b = k, .scale = 3, .imm = -8, .c = x });
+        try g.set(j, .i64, try g.add(.{ .op = .add, .ty = .i64, .a = k, .b = try g.con(.i64, -1) }));
+        try g.goto(head);
+    }
+    g.b = end;
+    const n = try f.newExtra(3);
+    f.extra[n..][0..3].* = .{ 1, try g.get(j, .i64), ir.Loc.gp(0) };
+    _ = try g.add(.{ .op = .ret, .aux = n });
+    try opt.cfg.analyze(&f, &s);
+    var values: Inputs = @splat(0);
+    values[0] = @bitCast(base);
+    const want = try interpret(&f, &s, values, 1000, false);
+    try std.testing.expectEqual(0, want.ret);
+    try opt.optimize(&f, &s, .{});
+    try std.testing.expectEqual(want, try interpret(&f, &s, values, 1000, false));
+    var loads: u32 = 0;
+    for (f.rpo[0..f.nr]) |b| {
+        if (f.blocks[b].depth == 0) continue;
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) loads += @intFromBool(f.insts[v].op == .load);
+    }
+    try std.testing.expectEqual(1, loads);
+}
 test "lanes read from a vector in a slot" {
     var s: ir.Scratch = .{ .mem = &test_mem };
     var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
