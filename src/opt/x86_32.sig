@@ -32,6 +32,10 @@ const x7 = vec + 7;
 
 /// The location of a float a convention returns on the x87 stack.
 pub const top: u32 = ir.Loc.sse(as.st0 - as.vec);
+/// The same for 80 bits, which no register here holds: what goes there is the address of the
+/// value, a slot. As a `ret` operand it is where the value lies; as an argument of a call it is
+/// where the value the callee gives back is put.
+pub const top80: u32 = ir.Loc.sse(as.st0 - as.vec + 1);
 
 pub const Config = struct {
     /// Registers a function must give back as it found them.
@@ -46,6 +50,8 @@ pub const Config = struct {
     call_align: u32 = 16,
     /// Bytes of its own arguments that this function takes off the stack when it returns.
     pop: u32 = 0,
+    /// Nothing is put around the body, which then may not need a frame.
+    naked: bool = false,
     /// How each symbol is reached; those past the end are absolute.
     how: []const as.How = &.{},
 
@@ -86,9 +92,9 @@ fn isEight(i: *const ir.Inst) bool {
 /// What the allocator asks.
 pub const Target = struct {
     pub const Config = Conf;
-    pub const regs = as.st0 + 1;
+    pub const regs = as.st0 + 2;
     pub const vec = as.vec;
-    pub const fixed = [_]u8{ as.esp, as.ebp, x6, x7, as.st0 };
+    pub const fixed = [_]u8{ as.esp, as.ebp, x6, x7, as.st0, as.st0 + 1 };
 
     pub fn allowed(g: u32, ty: Ty) bool {
         return ty != .i8 or g < 4;
@@ -277,6 +283,12 @@ fn atomics(f: *Func) Error!void {
             const i = f.insts[v];
             if (i.ty != .i64) continue;
             switch (i.op) {
+                // Where the second half comes back; the front end may name only the first.
+                .call => {
+                    const c = f.call(v);
+                    const h = f.halves orelse return error.Unsupported;
+                    if (c.ret[1] == none) c.ret[1] = h.ret_hi;
+                },
                 .load => if (i.flags.ordered) {
                     var x = i;
                     x.ty = .f64;
@@ -624,7 +636,8 @@ fn operands(f: *Func, v: V) Error!void {
         if (!slot and !isConst(f, x)) continue;
         const i0 = &f.insts[v];
         const direct = if (!slot) Target.isDirect(f, v, k) else switch (i0.op) {
-            .phi, .ret => false,
+            .phi => false,
+            .ret => f.rets(v)[2 * k + 1] == top80,
             .call => k > 0,
             .load, .lea, .store => k == 0,
             else => (i0.flags.mem and k == 1) or (isEight(i0) and k > 0),
@@ -1174,8 +1187,13 @@ fn E(comptime Sink: type) type {
                 .ret => {
                     const ar = f.rets(v);
                     var k: usize = 0;
-                    while (k < ar.len) : (k += 2) try e.move(.{ .reg = ra.regOf(Target, ar[k + 1]) }, ar[k], emit.spillTy(f.insts[ar[k]].ty));
+                    while (k < ar.len) : (k += 2) if (ar[k + 1] == top80)
+                        try e.out(.{ .op = .fld, .ty = .void, .b = mem(try e.home(ar[k])) })
+                    else
+                        try e.move(.{ .reg = ra.regOf(Target, ar[k + 1]) }, ar[k], emit.spillTy(f.insts[ar[k]].ty));
                     try e.flush();
+                    // A naked function leaves by itself.
+                    if (e.conf.naked) return error.Unsupported;
                     try e.leave();
                 },
                 .trap => try e.out(.{ .op = .ud2 }),
@@ -1206,6 +1224,12 @@ fn E(comptime Sink: type) type {
             was.disp += 4;
             try e.out(.{ .op = .store, .a = as.edx, .b = .{ .mem = was } });
         }
+        /// The slot whose address is `v`.
+        fn home(e: *Self, v: V) Error!emit.Mem {
+            const d = &e.f.insts[v];
+            if (d.op != .slot) return error.Unsupported;
+            return e.slotMem(d.aux, d.imm);
+        }
         fn call(e: *Self, v: V) !void {
             const f = e.f;
             const i = &f.insts[v];
@@ -1214,6 +1238,7 @@ fn E(comptime Sink: type) type {
             var fast = false;
             var k: usize = 0;
             while (k < ar.len) : (k += 2) {
+                if (ar[k + 1] == top80) continue;
                 const loc: ir.Loc = @bitCast(ar[k + 1]);
                 const ty = f.insts[ar[k]].ty;
                 const stack = loc.kind == .stack;
@@ -1236,6 +1261,9 @@ fn E(comptime Sink: type) type {
             }
             // The callee took its arguments off; this frame keeps the room.
             if (c.pop != 0) try e.grow(-@as(i32, @intCast(c.pop)));
+            k = 0;
+            while (k < ar.len) : (k += 2) if (ar[k + 1] == top80)
+                try e.out(.{ .op = .fstp, .ty = .void, .b = mem(try e.home(ar[k])) });
             const to = e.place(v);
             if (to) |p| {
                 try e.push(p, .{ .reg = ra.regOf(Target, c.ret[0]) }, emit.spillTy(i.ty));
@@ -1296,7 +1324,8 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     }
     var e: E(@TypeOf(sink)) = .{ .f = f, .r = r, .conf = conf, .sink = sink, .moves = try s.take(emit.Move, lay.max_moves + 1), .frame = frame };
     const fwd = try emit.forward(f, s, &e);
-    try e.enter();
+    if (conf.naked and (frame.size != 0 or frame.realign != 0 or frame.saved_gp != 0)) return error.Unsupported;
+    if (!conf.naked) try e.enter();
     for (f.rpo[0..f.nr], 0..) |b, n| {
         if (fwd[b] != b) continue;
         try sink.label(b);

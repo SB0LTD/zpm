@@ -548,13 +548,25 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: x86.Config, conv: Conve
                 if (c.ns == c.st.len) return error.BadStack;
                 // Only the top is ever used.
                 if (c.ns != 0) return error.BadStack;
-                c.st[0] = testing.toF(i.ty, (try c.m.load(c.addr(i.b.mem), i.ty))[0]);
+                const at = c.addr(i.b.mem);
+                c.st[0] = if (i.ty == .void) blk: {
+                    // 80 bits; a double is enough for the tests.
+                    const x: u80 = (try c.m.load(at, .i64))[0];
+                    const y: u80 = (try c.m.load(at + 8, .i16))[0] & 0xffff;
+                    break :blk @floatCast(@as(f80, @bitCast(x | (y << 64))));
+                } else testing.toF(i.ty, (try c.m.load(at, i.ty))[0]);
                 c.ns = 1;
             },
             .fstp => {
                 if (c.ns == 0) return error.BadStack;
                 c.ns -= 1;
-                if (i.b != .none) try c.m.store(c.addr(i.b.mem), i.ty, .{ testing.fromF(i.ty, c.st[0]), 0, 0, 0 });
+                if (i.b == .none) continue;
+                const at = c.addr(i.b.mem);
+                if (i.ty == .void) {
+                    const x: u80 = @bitCast(@as(f80, c.st[0]));
+                    try c.m.store(at, .i64, .{ @truncate(x), 0, 0, 0 });
+                    try c.m.store(at + 8, .i16, .{ @intCast(x >> 64), 0, 0, 0 });
+                } else try c.m.store(at, i.ty, .{ testing.fromF(i.ty, c.st[0]), 0, 0, 0 });
             },
             else => return error.Unsupported,
         }
@@ -694,6 +706,56 @@ test "floats go back on the x87 stack" {
     };
     const end = try runOne(T.body, .{}, .{ @bitCast(base), 0, 0, 0, 0, @bitCast(@as(f64, 1.25)), 0, 0 });
     try std.testing.expectEqual(@as(?f64, 2.5), end.top);
+}
+
+test "80 bits go through the x87 stack from slot to slot" {
+    const T = struct {
+        fn body(f: *ir.Func, b: B) anyerror!void {
+            const x = try f.append(b, .{ .op = .param, .ty = .f64, .aux = Loc.stack(24) });
+            const slot = try f.newSlot(16, 2);
+            const to = try f.append(b, .{ .op = .slot, .ty = .i32, .aux = slot });
+            const at = try f.newExtra(ir.Call.words + 4);
+            const v = try f.append(b, .{ .op = .call, .ty = .void, .aux = float_callee, .info = at });
+            f.call(v).* = .{ .gp_clobber = clobber, .sse_clobber = 0xff, .ret = .{ none, none }, .stack_size = 8, .noreturn_ = 0, .nargs = 2 };
+            f.args(v)[0..4].* = .{ x, Loc.stack(0), to, x86.top80 };
+            f.has_call = true;
+            try give(f, b, to, x86.top80);
+        }
+    };
+    const end = try runOne(T.body, .{}, .{ @bitCast(base), 0, 0, 0, 0, @bitCast(@as(f64, -1.25)), 0, 0 });
+    try std.testing.expectEqual(@as(?f64, -1.25), end.top);
+}
+
+test "the second half of a result has a place of its own" {
+    const T = struct {
+        fn body(f: *ir.Func, b: B) anyerror!void {
+            const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = Loc.stack(8) });
+            const one = try f.append(b, .{ .op = .iconst, .ty = .i64, .imm = 1 });
+            const at = try f.newExtra(ir.Call.words + 4);
+            const v = try f.append(b, .{ .op = .call, .ty = .i64, .aux = sym(.udiv), .info = at });
+            f.call(v).* = .{ .gp_clobber = clobber, .sse_clobber = 0xff, .ret = .{ Loc.gp(as.eax), none }, .stack_size = 16, .noreturn_ = 0, .nargs = 2 };
+            f.args(v)[0..4].* = .{ x, Loc.stack(0), one, Loc.stack(8) };
+            f.has_call = true;
+            try give(f, b, v, Loc.gp(as.eax));
+        }
+    };
+    const x: u64 = 0x8765_4321_9abc_def1;
+    const end = try runOne(T.body, .{}, .{ @bitCast(base), 0, x, 0, 0, 0, 0, 0 });
+    try std.testing.expectEqual(x, end.out.ret);
+}
+
+test "a naked function has nothing around its body" {
+    const T = struct {
+        fn body(f: *ir.Func, b: B) anyerror!void {
+            _ = try f.append(b, .{ .op = .trap });
+        }
+        fn leaves(f: *ir.Func, b: B) anyerror!void {
+            try give(f, b, try f.append(b, .{ .op = .iconst, .ty = .i32, .imm = 1 }), Loc.gp(as.eax));
+        }
+    };
+    const in: testing.Inputs = @splat(0);
+    try std.testing.expectError(error.Trap, runOne(T.body, .{ .naked = true }, in));
+    try std.testing.expectError(error.Unsupported, runOne(T.leaves, .{ .naked = true }, in));
 }
 
 test "atomics on 8 bytes" {
