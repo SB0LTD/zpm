@@ -226,6 +226,7 @@ pub const Op = enum(u8) {
     // Not instructions: the sink fills in what the caller's symbol needs.
     sym, // d <- the address of `aux` + imm
     call, // aux
+    tail, // aux: a call that does not come back here, by way of t1
 };
 
 /// Rounding, as instructions encode it.
@@ -481,7 +482,7 @@ pub fn info(op: Op) Enc {
         .bexti => e(.sh6, .zbs, 0x13, 5, 0x24, 0),
         .binvi => e(.sh6, .zbs, 0x13, 1, 0x34, 0),
         .bseti => e(.sh6, .zbs, 0x13, 1, 0x14, 0),
-        .sym, .call => .{ .f = .pseudo, .w = 0, .x = .i },
+        .sym, .call, .tail => .{ .f = .pseudo, .w = 0, .x = .i },
     };
 }
 

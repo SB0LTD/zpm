@@ -563,6 +563,37 @@ test "the arguments of a variadic function lie in a row" {
     };
     try std.testing.expectEqual(99, try small(.{ .varargs = true }, &.{ .i64, .i64, .i64 }, &.{ 5, 6, 99 }, .i64, F.third));
 }
+test "a tail call gives its frame back and jumps" {
+    for ([_]bool{ false, true }) |indirect| {
+        var s: ir.Scratch = .{ .mem = &test_mem };
+        var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
+        const b = try f.newBlock();
+        const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.gp(10) });
+        const y = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.gp(11) });
+        const z = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.stack(0) });
+        // The two registers and the place on the stack change places in a circle.
+        const pairs: []const u32 = if (indirect)
+            &.{ 4, x, ir.Loc.gp(11), y, ir.Loc.stack(0), z, ir.Loc.gp(10), z, ir.Loc.gp(1) }
+        else
+            &.{ 3, x, ir.Loc.gp(11), y, ir.Loc.stack(0), z, ir.Loc.gp(10) };
+        const n = try f.newExtra(@intCast(pairs.len));
+        @memcpy(f.extra[n..][0..pairs.len], pairs);
+        _ = try f.append(b, .{ .op = .ret, .aux = n, .imm = if (indirect) 2 else 1, .info = if (indirect) none else 5 });
+        try opt.optimize(&f, &s, .{});
+        var p = try code(&s, false);
+        try riscv.generate(&f, &s, .{ .c = false }, &p);
+        try p.finish();
+        const last = p.m[p.n - 1];
+        try std.testing.expectEqual(if (indirect) as.Op.jalr else as.Op.tail, last.op);
+        if (indirect) try std.testing.expectEqual(7, last.a) else try std.testing.expectEqual(5, p.refs[0].m.aux);
+        // Before it the stack pointer goes back.
+        const back = p.m[p.n - 2];
+        try std.testing.expect(back.op == .addi and back.d == as.sp and back.a == as.sp and back.imm > 0);
+        var stores: u32 = 0;
+        for (p.m[0..p.n]) |m| stores += @intFromBool(m.op == .sd and m.a == 8 and m.imm == 0);
+        try std.testing.expectEqual(1, stores);
+    }
+}
 test "a naked function is its body" {
     for ([_]bool{ true, false }) |good| {
         var s: ir.Scratch = .{ .mem = &test_mem };

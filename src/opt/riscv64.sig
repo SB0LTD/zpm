@@ -954,14 +954,15 @@ fn E(comptime Sink: type) type {
             if (e.size != 0) try e.addImm(.addi, sp, sp, -e.size);
             if (e.realign != 0) try e.imm(.andi, sp, sp, -@as(i64, e.realign));
         }
-        fn leave(e: *Self) !void {
+        /// `last`: the return, or the jump of a tail call.
+        fn leave(e: *Self, last: M) !void {
             if (e.realign != 0) {
                 try e.addImm(.addi, sp, fp, -e.top);
             } else if (e.size != 0) try e.addImm(.addi, sp, sp, e.size);
             try e.saves(false);
             const back = e.top + @as(i64, if (e.conf.varargs) args_size else 0);
             if (back != 0) try e.addImm(.addi, sp, sp, back);
-            try e.out(.{ .op = .jalr, .a = lr });
+            try e.out(last);
         }
 
         /// A comparison of `a` with `b`, or with x where `b` is null, as 0 or 1 in `d`.
@@ -1398,9 +1399,23 @@ fn E(comptime Sink: type) type {
                 .ret => {
                     const ar = f.rets(v);
                     var k: usize = 0;
-                    while (k < ar.len) : (k += 2) try e.move(.{ .reg = ra.regOf(Target, ar[k + 1]) }, ar[k], f.typeOf(ar[k]));
+                    while (k < ar.len) : (k += 2) {
+                        const loc: ir.Loc = @bitCast(ar[k + 1]);
+                        if (loc.kind == .stack) {
+                            // Of a tail call: where this function's own arguments came.
+                            if (e.conf.varargs) return error.Unsupported;
+                            try e.move(.{ .mem = .{ .base = fp, .disp = @intCast(loc.n) } }, ar[k], f.typeOf(ar[k]));
+                        } else try e.move(.{ .reg = ra.regOf(Target, ar[k + 1]) }, ar[k], f.typeOf(ar[k]));
+                    }
                     try e.flush();
-                    try e.leave();
+                    // The target came in the return address, which gets its old value back now.
+                    // Nothing in `leave` is so far away that it needs t2.
+                    if (i.imm == 2) try e.copy(.i64, t2, lr);
+                    try e.leave(switch (i.imm) {
+                        0 => .{ .op = .jalr, .a = lr },
+                        1 => .{ .op = .tail, .aux = i.info },
+                        else => .{ .op = .jalr, .a = t2 },
+                    });
                 },
                 .trap => try e.out(.{ .op = .unimp }),
                 else => return error.Unsupported,
@@ -1446,6 +1461,14 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             const i = &f.insts[v];
             if (i.op == .frame or (i.op == .param and @as(ir.Loc, @bitCast(i.aux)).kind == .stack)) record = true;
             if (i.op == .frame and i.imm == 2 and !conf.varargs) return error.Unsupported;
+            if (i.op == .ret and i.imm != 0) {
+                if (i.imm == 2) record = true;
+                const ar = f.rets(v);
+                var k: usize = 0;
+                while (k < ar.len) : (k += 2) if (@as(ir.Loc, @bitCast(ar[k + 1])).kind == .stack) {
+                    record = true;
+                };
+            }
             if (conf.naked and (i.op == .frame or i.op == .param or i.op == .ret)) return error.Unsupported;
         }
     }
@@ -1544,7 +1567,7 @@ pub const Code = struct {
     short: bool,
     sym_size: u16 = 8,
     call_size: u16 = 8,
-    /// By symbol instead, for as many as there are. A call may be of any even size, none too.
+    /// By symbol instead, for as many as there are; a tail call is a call. A call may be of any even size, none too.
     each_sym: []const u16 = &.{},
     each_call: []const u16 = &.{},
 
@@ -1572,7 +1595,7 @@ pub const Code = struct {
         const list = p.m[0..p.n];
         if (p.at.len <= list.len or p.size.len < list.len) return error.NoSpace;
         for (list, p.size[0..p.n]) |*m, *size| {
-            if (m.op == .sym or m.op == .call) {
+            if (m.op == .sym or m.op == .call or m.op == .tail) {
                 const each = if (m.op == .sym) p.each_sym else p.each_call;
                 size.* = if (m.op == .sym) p.sym_size else p.call_size;
                 if (m.aux < each.len) size.* = each[m.aux];
@@ -1611,7 +1634,7 @@ pub const Code = struct {
         p.len = 0;
         for (list, 0..) |*m, k| {
             const size = p.size[k];
-            if (m.op == .sym or m.op == .call) {
+            if (m.op == .sym or m.op == .call or m.op == .tail) {
                 if (p.nr == p.refs.len) return error.NoSpace;
                 p.refs[p.nr] = .{ .at = p.at[k], .size = size, .m = m.* };
                 p.nr += 1;
