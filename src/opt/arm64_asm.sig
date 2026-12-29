@@ -82,6 +82,7 @@ pub const Op = enum(u8) {
     /// A jump to the symbol aux, which the caller writes as it writes `bl`.
     tail,
     br,
+    adr, // d <- the address of this instruction, plus imm
     brk,
     /// d <- the address of symbol aux, plus imm. The caller of this library writes it.
     sym,
@@ -352,6 +353,10 @@ pub fn encode(m: M, to: i64) error{Unsupported}!u32 {
         .bl => 0x94000000,
         .tail => 0x14000000,
         .br => 0xd61f0000 | a,
+        .adr => blk: {
+            const x = try signed(m.imm, 21);
+            break :blk 0x10000000 | field(x & 3, 29) | field(x >> 2, 5) | d;
+        },
         .blr => 0xd63f0000 | a,
         .ret => 0xd65f03c0,
         .brk => 0xd4200000 | field(imm & 0xffff, 5),
@@ -435,6 +440,7 @@ test "words" {
         .{ .{ .op = .ret }, 0xd65f03c0 },
         .{ .{ .op = .br, .a = 16 }, 0xd61f0200 },
         .{ .{ .op = .tail }, 0x14000000 },
+        .{ .{ .op = .adr, .d = 16, .imm = 12 }, 0x10000070 },
     };
     for (t) |x| try std.testing.expectEqual(x[1], try encode(x[0], 0));
 }

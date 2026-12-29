@@ -923,7 +923,7 @@ fn E(comptime Sink: type) type {
             const d = e.r.reg[v];
             const ty = i.ty;
             switch (i.op) {
-                .nop, .phi, .param, .callres, .slot, .br, .brcc, .unreach => {},
+                .nop, .phi, .param, .callres, .slot, .br, .brcc, .table, .unreach => {},
                 .iconst => {
                     if (d == ra.no_reg) return;
                     if (!ty.isSse()) return e.movImm(d, ty, i.imm);
@@ -1210,7 +1210,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
             const i = &f.insts[v];
-            count += if (i.op == .call or i.op == .ret) 24 else 1;
+            count += if (i.op == .call or i.op == .ret) 24 else if (i.op == .table) f.entries(v).len + 8 else 1;
             if (i.op == .frame or (i.op == .param and @as(ir.Loc, @bitCast(i.aux)).kind == .stack)) record = true;
             if (i.op == .ret and i.imm != 0) {
                 // An indirect target passes through the link register.
@@ -1263,6 +1263,24 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             try e.inst(v);
         }
         const t = &f.insts[f.term(b)];
+        if (t.op == .table) {
+            const to = f.succs(b);
+            for (to) |q| {
+                const p = f.blocks[q].first;
+                if (p != none and f.insts[p].op == .phi) return error.Unsupported;
+            }
+            const list = f.entries(f.term(b));
+            if (t.ty != .i64 or list.len > 4095) return error.Unsupported;
+            const a = try e.reg(t.a);
+            // The entries are jumps themselves: no data among the code, and nothing to load.
+            try e.out(.{ .op = .cmp_imm, .ty = .i64, .a = a, .imm = @intCast(list.len) });
+            try e.out(.{ .op = .bcond, .cc = as.cond(.uge, false), .aux = fwd[to[0]] });
+            try e.out(.{ .op = .adr, .d = t0, .imm = 12 });
+            try e.out(.{ .op = .add, .ty = .i64, .d = t0, .a = t0, .b = a, .shift = 2 });
+            try e.out(.{ .op = .br, .a = t0 });
+            for (list) |x| try e.out(.{ .op = .b, .aux = fwd[to[x]] });
+            continue;
+        }
         if (t.op != .br and t.op != .brcc) continue;
         var next: B = none;
         for (f.rpo[k + 1 .. f.nr]) |q| if (fwd[q] == q) {

@@ -62,6 +62,10 @@ pub const Op = enum(u8) {
     call_reg,
     ret, // the epilogue; imm 1: then a jump to the symbol aux, 2: to the address in a
     ud2,
+    /// A jump to the instruction `jump_entry` number a (all 64 bits) of those that follow, imm in
+    /// all. They are in no other's way: control never runs into one.
+    jump_table,
+    jump_entry, // aux: block
     // vector registers; ty is the shape
     fmov, // reg <- reg
     fload,
@@ -591,7 +595,7 @@ fn E(comptime Sink: type) type {
                 },
                 .unreach => {},
                 .trap => try e.out(.{ .op = .ud2 }),
-                .brcc => {},
+                .brcc, .table => {},
                 else => return error.Unsupported,
             }
         }
@@ -778,6 +782,21 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             try e.inst(v);
         }
         const t = &f.insts[f.term(b)];
+        if (t.op == .table) {
+            const to = f.succs(b);
+            for (to) |q| {
+                const p = f.blocks[q].first;
+                if (p != none and f.insts[p].op == .phi) return error.Unsupported;
+            }
+            if (t.ty != .i64) return error.Unsupported;
+            const list = f.entries(f.term(b));
+            const a = try e.reg(t.a);
+            try e.out(.{ .op = .cmp, .ty = .i64, .a = a, .b = .{ .imm = @intCast(list.len) } });
+            try e.out(.{ .op = .jcc, .cc = .uge, .aux = fwd[to[0]] });
+            try e.out(.{ .op = .jump_table, .a = a, .imm = @intCast(list.len) });
+            for (list) |x| try e.out(.{ .op = .jump_entry, .aux = fwd[to[x]] });
+            continue;
+        }
         if (t.op != .br and t.op != .brcc) continue;
         var next: B = none;
         for (f.rpo[i + 1 .. f.nr]) |n| if (fwd[n] == n) {

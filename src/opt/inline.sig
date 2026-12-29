@@ -144,6 +144,10 @@ pub fn expand(f: *Func, call: V, g: Body, symbols: []const u32) Error!void {
         i.loc = loc;
         switch (i.op) {
             .slot => i.aux += ss,
+            .table => {
+                i.aux += es;
+                for (f.extra[i.aux + 2 ..][0..f.extra[i.aux]]) |*q| q.* += bs;
+            },
             .sym => i.aux = symbols[i.aux],
             .call => {
                 if (i.aux != none) i.aux = symbols[i.aux];

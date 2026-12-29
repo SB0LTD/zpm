@@ -92,6 +92,15 @@ nothing else (x28 on ARM64). One that they do not keep is given back on every re
 `back = true` (r9 on x86-64, as the older backend does). `src/target.sig` lists the backends that
 support traces.
 
+## Branches with many successors
+
+`table` ends a block with an index and a list of entries, each the number of one of its successors;
+an index past the last entry goes to successor 0. Successors of such a block are not in
+`Block.succ`: ask `Func.succs`, which knows every block. A processor file says `Options.tables` when
+it can emit one. For all others `switches.lower` makes comparisons of it before anything else runs,
+so they never see the operation. x86-64 emits `jump_table` and one `jump_entry` per entry, which the
+sink turns into a table of addresses or a row of jumps; ARM64 jumps into a row of `b`.
+
 ## Tests
 
 `testing.sig` writes random programs, runs them in an interpreter as written, again after every
@@ -103,5 +112,4 @@ on memory and on every call. Every program goes through both processors. `sig bu
 - Other processors than x86-64 and ARM64.
 - Vector shifts by amounts that differ, vector comparisons, minimum/maximum of integers; vector
   loops with more than one block.
-- Jump tables: a block has two successors, so a `switch` is a tree of comparisons.
 - 128-bit values: the front end splits an integer into two halves. There is no 16-byte atomic.
