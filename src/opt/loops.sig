@@ -52,7 +52,7 @@ pub fn rotate(f: *Func, s: *Scratch) Error!bool {
                     const x = p.*;
                     const ty = f.typeOf(x);
                     if (map[x] == none) map[x] = try f.newSlot(ty.size(), @intCast(@ctz(ty.size())));
-                    const a = try f.before(u, .{ .op = .slot, .ty = .i64, .aux = map[x] });
+                    const a = try f.before(u, .{ .op = .slot, .ty = f.ptr, .aux = map[x] });
                     p.* = try f.before(u, .{ .op = .load, .ty = ty, .a = a });
                 }
             }
@@ -61,7 +61,7 @@ pub fn rotate(f: *Func, s: *Scratch) Error!bool {
         while (v != none) {
             const nx = f.insts[v].next;
             if (map[v] != none) {
-                const a = try f.make(.{ .op = .slot, .ty = .i64, .aux = map[v] });
+                const a = try f.make(.{ .op = .slot, .ty = f.ptr, .aux = map[v] });
                 f.linkAfter(v, a);
                 const st = try f.make(.{ .op = .store, .ty = f.typeOf(v), .a = a, .c = v });
                 f.linkAfter(a, st);

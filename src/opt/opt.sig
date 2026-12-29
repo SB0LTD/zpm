@@ -15,13 +15,18 @@ pub const simplify = @import("simplify.sig");
 pub const loops = @import("loops.sig");
 pub const switches = @import("switches.sig");
 pub const vector = @import("vector.sig");
+pub const split64 = @import("split64.sig");
+pub const softfloat = @import("softfloat.sig");
 pub const select = @import("select.sig");
 pub const regalloc = @import("regalloc.sig");
 pub const emit = @import("emit.sig");
 pub const arm64 = @import("arm64.sig");
 pub const loongarch64 = @import("loongarch64.sig");
+pub const riscv64 = @import("riscv64.sig");
+pub const arm32 = @import("arm32.sig");
 pub const print = @import("print.sig");
 pub const testing = @import("testing.sig");
+pub const testing32 = @import("testing32.sig");
 
 pub const Func = ir.Func;
 pub const Scratch = ir.Scratch;
@@ -96,7 +101,7 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
     try watch.after("dce");
 }
 
-/// The x86-64 part (`arm64.generate` is the other one). `sink` has begin(Frame), label(block) and inst(emit.M).
+/// The x86-64 part (the other processors have their own `generate`). `sink` has begin(Frame), label(block) and inst(emit.M).
 pub fn generate(f: *Func, s: *Scratch, conf: emit.Config, sink: anytype) !emit.Frame {
     try select.run(f, s, conf.feat);
     const r = try regalloc.run(f, s, conf.regs);
@@ -112,6 +117,10 @@ test {
     _ = loops;
     _ = switches;
     _ = vector;
+    _ = split64;
+    _ = softfloat;
+    _ = arm32;
+    _ = arm32.as;
     _ = select;
     _ = regalloc;
     _ = emit;
@@ -120,6 +129,10 @@ test {
     _ = loongarch64;
     _ = loongarch64.as;
     _ = @import("loongarch64_testing.sig");
+    _ = riscv64;
+    _ = riscv64.as;
+    _ = @import("riscv64_testing.sig");
     _ = print;
     _ = testing;
+    _ = testing32;
 }

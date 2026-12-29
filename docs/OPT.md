@@ -34,6 +34,12 @@ can retry or take another way.
 | `arm64_asm.sig` | ARM64: encoding |
 | `loongarch64.sig` | LoongArch, 64 bits: selection, atomics, frame, instructions, tail calls; a sink that lengthens branches. No vectors |
 | `loongarch64_asm.sig` | LoongArch: encoding and decoding |
+| `riscv64.sig` | RISC-V, 64 bits: selection, atomics, frame, instructions; a sink that shortens and lengthens branches. No vectors |
+| `riscv64_asm.sig` | RISC-V: encoding, 32 and 16 bits (RV64GC, Zba, Zbb, Zbs) |
+| `split64.sig` | for a processor with registers of 32 bits: 64-bit integers become halves |
+| `softfloat.sig` | ARM without (all) float registers: floats become integers and library calls |
+| `arm32.sig` | 32-bit ARM, as A32 (ARMv6 on) and Thumb-2: selection, frame, instructions |
+| `arm32_asm.sig` | 32-bit ARM: encoding of both |
 
 ## What the front end does without new operations
 
@@ -90,7 +96,7 @@ arguments took, and no argument in this function's frame; anything else is refus
 
 `Ctx.trace` names the register that the address of the trace travels in, between functions with the
 compiler's own convention: one that no argument of theirs uses. A register that calls keep needs
-nothing else (x28 on ARM64, s8 on LoongArch). One that they do not keep is given back on every return, with
+nothing else (x28 on ARM64, s11 on RISC-V, s8 on LoongArch). One that they do not keep is given back on every return, with
 `back = true` (r9 on x86-64, as the older backend does). `src/target.sig` lists the backends that
 support traces.
 
@@ -110,10 +116,14 @@ pass, and once more on a simulated processor after code generation. All must agr
 on memory and on every call. Every program goes through both processors. `sig build test-opt` runs 300 of them.
 `loongarch64_testing.sig` does the same, without vectors, on a simulated LoongArch processor, and decodes
 every word of every program again.
+`riscv64_testing.sig` does the same, without vectors, on a simulated RISC-V processor.
+`testing32.sig` does the same with addresses of 32 bits: programs before and after `split64`, and on
+a simulated ARM in both instruction sets, with 64-bit, 32-bit and no float registers.
 
 ## Not there yet
 
 - LoongArch: vectors (LSX, LASX), 32 bits.
+- 32-bit ARM: Thumb-1 (ARMv6-M, ARMv8-M baseline), big-endian, vectors.
 - Vector shifts by amounts that differ, vector comparisons, minimum/maximum of integers; vector
   loops with more than one block.
 - 128-bit values: the front end splits an integer into two halves. There is no 16-byte atomic.
