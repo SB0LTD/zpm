@@ -1,0 +1,324 @@
+//! @zpm/cxx: arguments behind `...` for the function that has them: the type `va_list`,
+//! `va_start`, `va_arg`, `va_end` and `va_copy`, from the checks to the IR.
+//!
+//! `va_list` is what the system's C library has in its functions: on x86-64 (not Windows) an
+//! array of one structure, on ARM64 Linux the structure std::__va_list, elsewhere a pointer to
+//! the next argument. The function saves the registers that may have arguments when it begins.
+
+const std = @import("std");
+const opt = @import("opt");
+const base = @import("base.sig");
+const types = @import("types.sig");
+const unit = @import("unit.sig");
+const features = @import("features.sig");
+const parser = @import("parser.sig");
+const classes = @import("class.sig");
+const convert_ = @import("convert.sig");
+const checks = @import("check.sig");
+const lower = @import("lower.sig");
+const Target = @import("target.sig").Target;
+
+const cabi = opt.cabi;
+const V = opt.ir.V;
+const Ty = opt.ir.Ty;
+const Loc = opt.ir.Loc;
+const none = base.none;
+const Type = types.Type;
+const Tree = unit.Tree;
+const Parser = parser.Parser;
+const Lower = lower.Lower;
+const Ref = lower.Ref;
+const Value = lower.Value;
+const at = lower.at;
+
+const Kind = enum { pointer, sysv, aapcs };
+
+fn kindOf(t: Target) Kind {
+    if (t.os == .windows) return .pointer;
+    if (t.arch == .x86_64) return .sysv;
+    return if (t.os == .macos) .pointer else .aapcs;
+}
+
+// ---- the type ----
+
+/// Declares `__builtin_va_list` where the program names it.
+pub fn declare(p: *Parser) base.Error!void {
+    const u = p.u;
+    const name = u.symbols.find("__builtin_va_list") orelse return;
+    const t = &u.types;
+    const global = unit.Unit.global;
+    const any = try t.pointer(.basic(.void));
+    const int = Type.basic(.int);
+    const uint = Type.basic(.uint);
+    u.va_list = switch (kindOf(u.target)) {
+        .pointer => try t.pointer(.basic(.char)),
+        .sysv => try t.array(try record(p, global, "__va_list_tag", &.{ "gp_offset", "fp_offset", "overflow_arg_area", "reg_save_area" }, &.{ uint, uint, any, any }), 1),
+        .aapcs => blk: {
+            if (u.std_scope == none) _ = try u.newNamespace(global, u.known.std, false, 0);
+            break :blk try record(p, u.std_scope, "__va_list", &.{ "__stack", "__gr_top", "__vr_top", "__gr_offs", "__vr_offs" }, &.{ any, any, any, int, int });
+        },
+    };
+    _ = try u.declare(.{ .kind = .alias, .name = name, .loc = 0, .scope = global, .ty = u.va_list });
+}
+
+fn record(p: *Parser, scope: u32, name: []const u8, names: []const []const u8, tys: []const Type) base.Error!Type {
+    const u = p.u;
+    const d = try u.newClass(scope, try u.symbols.intern(name), .@"struct", 0);
+    u.classOf(d).being_defined = true;
+    const mark = u.stack.len;
+    for (names, tys, 0..) |n, t, i| {
+        const x = try u.fields.add(.{ .index = @intCast(i) });
+        const f = try u.declare(.{ .kind = .field, .name = try u.symbols.intern(n), .loc = 0, .scope = u.decl(d).inner, .ty = t, .x = x });
+        _ = try u.stack.add(f);
+    }
+    try classes.finishKnown(p, d, mark, true);
+    return u.decl(d).ty;
+}
+
+// ---- checks ----
+
+/// The tree that names a list, as the code wants it: the address of the structure on x86-64, where
+/// a parameter of that type is a pointer already; elsewhere the variable.
+pub fn list(p: *Parser, e: u32, where: u32) base.Error!u32 {
+    const u = p.u;
+    const t = &u.types;
+    const wrong = "a va_list is expected here";
+    if (u.va_list == types.no_type) return p.failAt(where, wrong, none);
+    if (kindOf(u.target) == .sysv) {
+        const v = try convert_.rvalue(p, e);
+        const ty = u.tree(v).ty;
+        if (t.kind(ty) != .pointer or !t.pointee(ty).sameBare(t.node(u.va_list).a)) return p.failAt(where, wrong, none);
+        return v;
+    }
+    const x = u.tree(e);
+    if (x.category == .prvalue or !x.ty.sameBare(u.va_list)) return p.failAt(where, wrong, none);
+    return e;
+}
+
+pub fn check(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32) base.Error!Tree {
+    const few = "this built-in function has another number of arguments";
+    var out: [2]u32 = undefined;
+    const n: usize = if (b == .__builtin_va_copy) 2 else 1;
+    // The parameter before `...` says nothing; since C++26 it may be left out.
+    if (args.len != n and !(b == .__builtin_va_start and args.len == 2)) return p.failAt(x.loc, few, none);
+    for (args[0..n], out[0..n]) |a, *o| o.* = try list(p, a, x.loc);
+    return checks.builtinCall(p, x, b, out[0..n], .basic(.void));
+}
+
+// ---- code ----
+
+/// Bytes from `frame` with imm 1 to the arguments on the stack.
+pub fn stackArguments(l: *const Lower, variadic: bool) i64 {
+    // The registers of a variadic function are saved right below them.
+    return if (l.abi == .win_arm64 and variadic) 16 + 64 else 16;
+}
+
+/// Everything `va_arg` may ask for goes to memory at once. `s`: behind the parameters with a name.
+pub fn save(l: *Lower, s: *const cabi.State) lower.Error!void {
+    l.va = .{ .on = true, .gp = s.gp, .sse = s.sse, .stack = s.stack };
+    switch (l.abi) {
+        .win64, .win_arm64 => {
+            const regs: []const u8 = if (l.abi == .win64) &.{ 1, 2, 8, 9 } else &.{ 0, 1, 2, 3, 4, 5, 6, 7 };
+            const home: Ref = .{ .p = try l.add(.{ .op = .frame, .ty = .i64, .imm = 1 }), .off = 16 };
+            for (regs, 0..) |r, i| if (i >= s.gp) {
+                const v = try l.add(.{ .op = .param, .ty = .i64, .aux = Loc.gp(r) });
+                try l.store(.i64, at(home, @intCast(8 * i)), v, true);
+            };
+            // On x86-64 their places are the first 32 bytes of the arguments.
+            if (s.gp < regs.len) l.va.stack = 8 * @as(i64, s.gp) - @as(i64, if (l.abi == .win64) 0 else 64);
+        },
+        .apple_arm64 => l.va.stack = std.mem.alignForward(u32, s.stack, 8),
+        else => {
+            const x86 = l.abi == .sysv;
+            const regs: []const u8 = if (x86) &.{ 7, 6, 2, 1, 8, 9 } else &.{ 0, 1, 2, 3, 4, 5, 6, 7 };
+            const floats: u32 = @intCast(8 * regs.len);
+            l.va.area = try l.newSlot(floats + 128, 16);
+            for (regs, 0..) |r, i| if (i >= s.gp) {
+                const v = try l.add(.{ .op = .param, .ty = .i64, .aux = Loc.gp(r) });
+                try l.store(.i64, at(try l.slotRef(l.va.area), @intCast(8 * i)), v, true);
+            };
+            for (0..8) |i| if (i >= s.sse) {
+                const v = try l.add(.{ .op = .param, .ty = .v2i64, .aux = Loc.sse(@intCast(i)) });
+                try l.store(.v2i64, at(try l.slotRef(l.va.area), floats + @as(i64, @intCast(16 * i))), v, true);
+            };
+        },
+    }
+}
+
+fn listOf(l: *Lower, e: u32) lower.Error!Ref {
+    if (kindOf(l.u.target) == .sysv) return .{ .p = (try l.expr(e)).v };
+    return (try l.place(e)).ref;
+}
+
+pub fn code(l: *Lower, i: u32, x: *const Tree, b: features.Builtin) lower.Error!Value {
+    const args = l.u.list(x.b);
+    switch (b) {
+        .__builtin_va_start => try start(l, i, args[0]),
+        .__builtin_va_copy => {
+            const to = try listOf(l, args[0]);
+            const size: u64 = switch (kindOf(l.u.target)) {
+                .pointer => 8,
+                .sysv => 24,
+                .aapcs => 32,
+            };
+            try l.copy(to, try listOf(l, args[1]), size);
+        },
+        else => try l.discard(args[0]),
+    }
+    return .none;
+}
+
+fn start(l: *Lower, i: u32, e: u32) lower.Error!void {
+    const va = l.va;
+    if (!va.on) return l.no(i, "va_start in a function without variable arguments");
+    const p = try listOf(l, e);
+    const fp = try l.add(.{ .op = .frame, .ty = .i64, .imm = 1 });
+    const stack = try l.binc(.add, .i64, fp, stackArguments(l, true) + va.stack);
+    switch (l.abi) {
+        .sysv => {
+            try l.store(.i32, p, try l.con(.i32, 8 * @as(i64, va.gp)), false);
+            try l.store(.i32, at(p, 4), try l.con(.i32, 48 + 16 * @as(i64, va.sse)), false);
+            try l.store(.i64, at(p, 8), stack, false);
+            try l.store(.i64, at(p, 16), (try l.slotRef(va.area)).p, false);
+        },
+        .aapcs64 => {
+            // Offsets count up to 0, where the registers end.
+            const area = (try l.slotRef(va.area)).p;
+            try l.store(.i64, p, stack, false);
+            try l.store(.i64, at(p, 8), try l.binc(.add, .i64, area, 64), false);
+            try l.store(.i64, at(p, 16), try l.binc(.add, .i64, area, 64 + 128), false);
+            try l.store(.i32, at(p, 24), try l.con(.i32, -8 * (8 - @as(i64, @min(8, va.gp)))), false);
+            try l.store(.i32, at(p, 28), try l.con(.i32, -16 * (8 - @as(i64, @min(8, va.sse)))), false);
+        },
+        else => try l.store(.i64, p, stack, false),
+    }
+}
+
+/// `va_arg`. An object stays where the argument is: whoever wants it copies it at once.
+pub fn next(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
+    const ty = x.ty.bare();
+    const mark = l.m.work.pos;
+    defer l.m.work.pos = mark;
+    const t = try l.abiType(ty, false);
+    const p = try listOf(l, x.a);
+    if (t.size == 0) return if (l.repOf(ty) == .mem) .{ .at = try l.temp(1, 1) } else .none;
+    const kind = kindOf(l.u.target);
+    var s: cabi.State = .init(l.m.abi, kind == .pointer);
+    const pass = s.arg(t, l.m.abi != .apple_arm64);
+    switch (kind) {
+        .pointer => {
+            const win = l.m.abi == .win64;
+            var cur = try l.load(.i64, p, false);
+            const by_ref = pass.kind == .pointer;
+            if (!by_ref and t.alignment > 8 and !win) cur = try l.binc(.@"and", .i64, try l.binc(.add, .i64, cur, 15), -16);
+            const size = if (by_ref or win) 8 else std.mem.alignForward(u32, t.size, 8);
+            try l.store(.i64, p, try l.binc(.add, .i64, cur, size), false);
+            if (by_ref) cur = try l.load(.i64, .{ .p = cur }, false);
+            return own(l, ty, .{ .p = cur });
+        },
+        .sysv => {
+            if (pass.kind != .parts) return own(l, ty, .{ .p = try onStack(l, at(p, 8), t.size, t.alignment) });
+            return inRegisters(l, ty, p, &pass, t);
+        },
+        .aapcs => {},
+    }
+    const by_ref = pass.kind == .pointer;
+    if (pass.kind != .parts and !by_ref) return l.no(i, "va_arg for this type is not supported yet");
+    const sse = @as(Loc, @bitCast(pass.parts[0].loc)).kind == .sse;
+    const found = try l.newSlot(8, 8);
+    const joined = try l.newSlot(@max(16, t.size), 16);
+    const offs = at(p, if (sse) 28 else 24);
+    const maybe = try l.newBlock();
+    const regs = try l.newBlock();
+    const mem = try l.newBlock();
+    const end = try l.newBlock();
+    var off = try l.load(.i32, offs, false);
+    try l.branch(try l.cmpc(.sge, .i32, off, 0), mem, maybe, 0);
+    l.cur = maybe;
+    if (!sse and !by_ref and t.alignment >= 16) off = try l.binc(.@"and", .i32, try l.binc(.add, .i32, off, 15), -16);
+    const after = try l.binc(.add, .i32, off, if (sse) 16 * @as(i64, pass.n) else 8 * @as(i64, pass.n));
+    try l.store(.i32, offs, after, false);
+    try l.branch(try l.cmpc(.sgt, .i32, after, 0), mem, regs, 0);
+    l.cur = regs;
+    const top = try l.load(.i64, at(p, if (sse) 16 else 8), false);
+    const here = try l.bin(.add, .i64, top, try l.conv(.sext, .i64, .i32, off));
+    if (sse and pass.n > 1) {
+        // Each in a register of its own.
+        for (pass.slice(), 0..) |part, k| {
+            const w: Ty = if (part.size == 16) .v2i64 else .int(part.size);
+            try l.store(w, at(try l.slotRef(joined), part.off), try l.load(w, .{ .p = here, .off = 16 * @as(i64, @intCast(k)) }, false), false);
+        }
+        try l.store(.i64, try l.slotRef(found), (try l.slotRef(joined)).p, false);
+    } else try l.store(.i64, try l.slotRef(found), here, false);
+    try l.enter(end);
+    l.cur = mem;
+    const stack = try onStack(l, p, if (by_ref) 8 else t.size, if (by_ref) 8 else t.alignment);
+    try l.store(.i64, try l.slotRef(found), stack, false);
+    try l.enter(end);
+    var from = try l.load(.i64, try l.slotRef(found), false);
+    if (by_ref) from = try l.load(.i64, .{ .p = from }, false);
+    return own(l, ty, .{ .p = from });
+}
+
+/// x86-64: all parts are in registers, or all of it is on the stack.
+fn inRegisters(l: *Lower, ty: Type, p: Ref, pass: *const cabi.Pass, t: cabi.Type) lower.Error!Value {
+    var ng: i64 = 0;
+    var nx: i64 = 0;
+    for (pass.slice()) |part| {
+        if (@as(Loc, @bitCast(part.loc)).kind == .gp) ng += 1 else nx += 1;
+    }
+    const joined = try l.newSlot(16, 16);
+    const regs = try l.newBlock();
+    const mem = try l.newBlock();
+    const end = try l.newBlock();
+    const gp = try l.load(.i32, p, false);
+    const fp = try l.load(.i32, at(p, 4), false);
+    var ok: V = none;
+    if (ng != 0) ok = try l.cmpc(.ule, .i32, gp, 48 - 8 * ng);
+    if (nx != 0) {
+        const c = try l.cmpc(.ule, .i32, fp, 176 - 16 * nx);
+        ok = if (ng != 0) try l.bin(.@"and", .i8, ok, c) else c;
+    }
+    try l.branch(ok, regs, mem, 0);
+    l.cur = regs;
+    const area = try l.load(.i64, at(p, 16), false);
+    const g = try l.bin(.add, .i64, area, try l.conv(.zext, .i64, .i32, gp));
+    const f = try l.bin(.add, .i64, area, try l.conv(.zext, .i64, .i32, fp));
+    var ig: i64 = 0;
+    var ix: i64 = 0;
+    for (pass.slice()) |part| {
+        const to = at(try l.slotRef(joined), part.off);
+        if (@as(Loc, @bitCast(part.loc)).kind == .gp) {
+            try l.store(.i64, to, try l.load(.i64, .{ .p = g, .off = 8 * ig }, false), false);
+            ig += 1;
+        } else {
+            const w: Ty = if (part.size == 16) .v2i64 else .i64;
+            try l.store(w, to, try l.load(w, .{ .p = f, .off = 16 * ix }, false), false);
+            ix += 1;
+        }
+    }
+    if (ng != 0) try l.store(.i32, p, try l.binc(.add, .i32, gp, 8 * ig), false);
+    if (nx != 0) try l.store(.i32, at(p, 4), try l.binc(.add, .i32, fp, 16 * ix), false);
+    try l.enter(end);
+    l.cur = mem;
+    const from = try onStack(l, at(p, 8), t.size, t.alignment);
+    try l.copy(try l.slotRef(joined), .{ .p = from }, t.size);
+    try l.enter(end);
+    return l.read(ty, try l.slotRef(joined));
+}
+
+/// The next argument on the stack, by the pointer at `p`, which moves on.
+fn onStack(l: *Lower, p: Ref, size: u32, alignment: u32) lower.Error!V {
+    var cur = try l.load(.i64, p, false);
+    if (alignment > 8) cur = try l.binc(.@"and", .i64, try l.binc(.add, .i64, cur, 15), -16);
+    try l.store(.i64, p, try l.binc(.add, .i64, cur, std.mem.alignForward(u32, size, 8)), false);
+    return cur;
+}
+/// A long double is copied: what comes after it in the expression may write there.
+fn own(l: *Lower, ty: Type, r: Ref) lower.Error!Value {
+    const rep = l.repOf(ty);
+    if (rep == .mem or !rep.isMem()) return l.read(ty, r);
+    const t = try l.tempFor(ty);
+    try l.copy(t, r, try l.sizeOf(ty));
+    return .{ .at = t };
+}

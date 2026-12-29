@@ -4,8 +4,8 @@
 Clang. It allocates nothing: the caller gives one block of memory (`base.Arena`), lists have a fixed
 capacity, things refer to each other by index, and `error.NoSpace` says that more memory is needed.
 
-**State:** the front end, constants of classes, and code for functions, objects, virtual functions and type
-information and exceptions are there. What the table at the end lists is not.
+**State:** the front end, constants of classes, and code for functions, objects, virtual functions, type
+information, exceptions, thread_local variables, arguments behind `...` and atomic operations are there. What the table at the end lists is not.
 
 ## What it must be able to do
 
@@ -78,6 +78,8 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `gen_virtual.sig` | virtual calls and bases, thunks, `typeid`, `dynamic_cast` |
 | `gen_unwind.sig` | `throw`, `try`, landing pads, what an exception destroys |
 | `landing.sig` | the tables of the personality function, as text |
+| `variadic.sig` | `va_list`, `va_start`, `va_arg`, `va_copy`: checks and code |
+| `atomics.sig` | `_Atomic(T)` and the built-in functions `__c11_atomic_`, `__atomic_`, `__sync_`: checks and code |
 
 Use: `pp.Preprocessor.run`, `unit.Unit.init` with its tokens, `parser.Parser.init`,
 `decl.translationUnit`. The program is good when `log.errors` is 0; `parse_test.sig` shows it. Then
@@ -127,13 +129,24 @@ the entry below. The backend puts labels around those calls and has `landing.wri
 personality functions are those of the C++ library: `__gxx_personality_v0`, and `__gxx_personality_seh0` on
 Windows. Functions that must not throw leave calls out of the table, which ends the program.
 
+**thread_local variables** that need code are reached through a function that has them begin (`_ZTW...`), as the ABI
+says; `_ZTH...` exists where a file has something to do for them. All of a file begin when a thread first uses one of
+them, those of templates and inline ones each alone, those of functions at their declaration. `constinit` and `__thread`
+promise that there is no code. More at the top of `module.sig`.
+
+**Atomic operations** on 1, 2, 4 and 8 bytes are instructions, all others calls of `__atomic_load`, `__atomic_store`,
+`__atomic_exchange` and `__atomic_compare_exchange`; `__atomic_always_lock_free` says the same. All are sequentially
+consistent, except relaxed and release stores. An `_Atomic` class of at most 16 bytes is as large as a power of two, and
+the bytes behind its value are zero.
+
 ## What is an error, and what is not right yet
 
 Errors that say "not supported": constructors and destructors whose body is a `try` block, coroutines, inline
-assembly, modules, `if consteval`, `va_arg`, thread_local variables that need code, the built-in `<=>`, class
+assembly, modules, `if consteval`, the built-in `<=>`, class
 template argument deduction, tuples in structured bindings, lists as ranges and for `auto`, explicit object
 parameters, class objects and functions with several overloads as template arguments, inherited constructor
-templates, `offsetof`, values for `new T[n]`, operators of vectors, `_Complex` parts, statement expressions, a
+templates, `offsetof`, `++` and compound assignment of `_Atomic` objects, atomic arithmetic on more than 8 bytes, floating
+`max` and `min`, operators of vectors, `_Complex` parts, statement expressions, a
 pragma inside of a class, `__has_unique_object_representations`, defaults given to a function template before
 its definition, explicit specializations of member templates, explicit instantiations of variables, computed
 goto, classes with several `operator delete`, thunks of variadic functions, lists for classes with virtual
@@ -159,6 +172,8 @@ Differences without an error at the place:
   of the class later in the file still counts.
 - `::operator delete(p)` needs `<new>` or a declaration.
 - There is no debug information.
+- macOS: the function of a thread_local variable keeps no more registers than others. Clang's callers in other files
+  expect that it does (`cxx_fast_tlscc`), so a thread_local variable with code cannot be shared with their objects.
 - Instances nest 400 deep, which needs a thread with a large stack.
 
 ## What is left
@@ -168,7 +183,7 @@ Lines are estimates.
 | Work | Lines |
 |---|---|
 | `try` around the bodies of constructors and destructors | 150 |
-| `va_arg`, atomics, vectors, `_Complex`, inline assembly, `thread_local` | 2000 |
+| Vectors, `_Complex`, inline assembly | 1000 |
 | Debug lines, then types and variables | 1200 |
 | Argument deduction for classes, deduction guides | 600 |
 | Order of constraints, `<=>`, tuple bindings, `auto` from lists, explicit object parameters, other refusals above | 2500 |
@@ -176,7 +191,7 @@ Lines are estimates.
 | Reading all of libc++ and its tests | 3000 changed |
 | Later: Microsoft ABI | 5000 |
 
-Next are `va_arg` and what stands with it; then libunwind can be the first library.
+Next is inline assembly and what stands with it; then libunwind can be the first library.
 
 ## Tests
 

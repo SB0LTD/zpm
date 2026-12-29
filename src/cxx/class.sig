@@ -194,6 +194,16 @@ pub fn define(p: *Parser, d: u32, a: decls.Attributes) Error!void {
 /// was captured, so it can be made without a value and assigned.
 pub fn finishClosure(p: *Parser, d: u32, mark: u32, plain: bool) Error!void {
     const u = p.u;
+    try finishKnown(p, d, mark, false);
+    if (plain and u.options.standard >= 20) return;
+    for ([_]Which{ .default_constructor, .copy_assignment, .move_assignment }) |w| {
+        const f = try special(p, d, w);
+        if (f != none) u.funcOf(f).deleted = true;
+    }
+}
+/// The same for a class that the compiler makes without any text.
+pub fn finishKnown(p: *Parser, d: u32, mark: u32, aggregate: bool) Error!void {
+    const u = p.u;
     const c = u.classOf(d);
     const fields = u.stack.from(mark);
     c.fields = u.extra.len;
@@ -201,15 +211,10 @@ pub fn finishClosure(p: *Parser, d: u32, mark: u32, plain: bool) Error!void {
     _ = try u.extra.addAll(fields);
     u.stack.len = mark;
     try complete(p, d);
-    c.aggregate = false;
+    c.aggregate = aggregate;
     c.being_defined = false;
     c.complete = true;
     try implicitMembers(p, d);
-    if (plain and u.options.standard >= 20) return;
-    for ([_]Which{ .default_constructor, .copy_assignment, .move_assignment }) |w| {
-        const f = try special(p, d, w);
-        if (f != none) u.funcOf(f).deleted = true;
-    }
 }
 
 const BaseContext = struct { class: u32, key: unit.ClassKey };

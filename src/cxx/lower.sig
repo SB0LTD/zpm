@@ -31,6 +31,8 @@ const gen_object = @import("gen_object.sig");
 const gen_stmt = @import("gen_stmt.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
+const variadic_ = @import("variadic.sig");
+const atomics = @import("atomics.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -330,6 +332,9 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         .start => try gen_object.start(&l),
         .invoker => try gen_object.invoker(&l, g.decl),
         .thunk => try gen_virtual.thunk(&l),
+        .thread_wrapper => try gen_object.threadWrapper(&l, g.decl),
+        .thread_init => try gen_object.threadInit(&l, g.decl),
+        .thread_start => try gen_object.threadStart(&l),
         else => return error.Unsupported,
     }
     _ = try l.add(.{ .op = .unreach });
@@ -388,8 +393,8 @@ pub const Lower = struct {
     full: Full = .{},
     extended: Extended = .{},
 
-    /// Of a variadic function; nothing reads them yet.
-    va: struct { on: bool = false, gp: u32 = 0, sse: u32 = 0, stack: u32 = 0, area: u32 = none } = .{},
+    /// Of a variadic function: what its named parameters use, and where the registers are saved.
+    va: struct { on: bool = false, gp: u32 = 0, sse: u32 = 0, stack: i64 = 0, area: u32 = none } = .{},
     volatile_locals: bool = false,
     dynamic: bool = false,
     /// Registers that blobs and calls with another convention write.
@@ -668,6 +673,7 @@ pub const Lower = struct {
                 else => .quad,
             },
             .float128 => .quad,
+            .atomic => l.repOf(t.node(ty).a),
             else => blk: {
                 const bits = t.intBits(ty);
                 if (!t.isInteger(ty) or bits == 0 or bits > 128) break :blk .mem;
@@ -686,6 +692,7 @@ pub const Lower = struct {
     pub fn isObject(l: *const Lower, ty: Type) bool {
         return switch (l.u.types.kind(ty)) {
             .record, .array => true,
+            .atomic => l.isObject(l.u.types.node(ty).a),
             else => false,
         };
     }
@@ -742,6 +749,7 @@ pub const Lower = struct {
     }
 
     pub fn get(l: *Lower, x: LVal) Error!Value {
+        if (l.u.types.kind(x.ty) == .atomic) return atomics.read(l, x.ref, x.ty, null);
         const rep = l.repOf(x.ty);
         const b = x.bits orelse return l.read(x.ty, x.ref);
         const vol = x.ty.is_volatile;
@@ -770,6 +778,10 @@ pub const Lower = struct {
 
     /// Stores; the result is the value the object has then.
     pub fn set(l: *Lower, x: LVal, v: Value) Error!Value {
+        if (l.u.types.kind(x.ty) == .atomic) {
+            try atomics.write(l, x.ref, x.ty, v);
+            return v;
+        }
         const rep = l.repOf(x.ty);
         const b = x.bits orelse {
             try l.write(x.ty, x.ref, v);
@@ -889,6 +901,7 @@ pub const Lower = struct {
                     try l.leaves(list, unaligned, o, u.decl(d).ty);
                 }
             },
+            .atomic => return l.leaves(list, unaligned, off, u.types.node(ty).a),
             .member_ptr => {
                 try addLeaf(list, .{ .off = off, .size = 8, .kind = .int });
                 if (l.repOf(ty) == .mem) try addLeaf(list, .{ .off = off + 8, .size = 8, .kind = .int });
@@ -969,6 +982,13 @@ pub const Lower = struct {
             }
         }
         for (u.paramsOf(d)) |x| try l.parameter(&s, x);
+        if (variadic) try variadic_.save(l, &s);
+    }
+    /// Where a parameter is, for `param`: Windows on ARM64 saves the registers of a variadic function
+    /// below those on the stack.
+    fn placeOf(s: *const cabi.State, loc: u32) u32 {
+        const x: Loc = @bitCast(loc);
+        return if (x.kind == .stack and s.abi == .win_arm64 and s.variadic) Loc.stack(x.n + 64) else loc;
     }
     pub fn takeResult(l: *Lower, s: *cabi.State) Error!void {
         l.ret = s.ret(l.result.t);
@@ -988,12 +1008,12 @@ pub const Lower = struct {
             .ignore, .x87 => .{ .slot = try l.newSlot(1, 1) },
             .pointer => blk: {
                 const slot = try l.newSlot(8, 8);
-                const v = try l.add(.{ .op = .param, .ty = .i64, .aux = pass.parts[0].loc });
+                const v = try l.add(.{ .op = .param, .ty = .i64, .aux = placeOf(s, pass.parts[0].loc) });
                 try l.store(.i64, try l.slotRef(slot), v, false);
                 break :blk .{ .pointer = slot };
             },
             .stack => blk: {
-                const off = 16 + @as(i64, @as(Loc, @bitCast(pass.parts[0].loc)).n);
+                const off = variadic_.stackArguments(l, s.variadic) + @as(i64, @as(Loc, @bitCast(pass.parts[0].loc)).n);
                 if (!by_address) break :blk .{ .caller = off };
                 const slot = try l.newSlot(8, 8);
                 const fp = try l.add(.{ .op = .frame, .ty = .i64, .imm = 1 });
@@ -1001,11 +1021,20 @@ pub const Lower = struct {
                 break :blk .{ .pointer = slot };
             },
             .parts => blk: {
-                const slot = try l.newSlot(@max(16, t.size), @max(8, t.alignment));
+                const slot = try l.newSlot(@max(16, t.size + 7), @max(8, t.alignment));
                 for (pass.slice()) |part| {
                     const x: Loc = @bitCast(part.loc);
+                    if (x.kind == .stack and part.size > 8) {
+                        // The rest of an object that began in registers.
+                        var o: u32 = 0;
+                        while (o < part.size) : (o += 8) {
+                            const v = try l.add(.{ .op = .param, .ty = .i64, .aux = placeOf(s, Loc.stack(x.n + o)) });
+                            try l.store(.i64, at(try l.slotRef(slot), part.off + o), v, false);
+                        }
+                        continue;
+                    }
                     const w = partType(part.size, x.kind == .sse);
-                    const v = try l.add(.{ .op = .param, .ty = w, .aux = part.loc });
+                    const v = try l.add(.{ .op = .param, .ty = w, .aux = placeOf(s, part.loc) });
                     // A few bytes too many of an odd size stay inside the slot.
                     try l.store(w, at(try l.slotRef(slot), part.off), v, false);
                 }
@@ -1349,6 +1378,15 @@ pub const Lower = struct {
     pub fn global(l: *Lower, g: *Global) Error!Ref {
         if (g.thread_local) return .{ .p = try l.threadLocal(g) };
         return .{ .p = try l.add(.{ .op = .sym, .ty = .i64, .aux = try l.m.symOf(g) }) };
+    }
+    /// Static variable `d` as the program sees it: it has begun, and a reference is what it refers to.
+    pub fn variable(l: *Lower, d: u32) Error!Ref {
+        if (try l.m.wrapperOf(d)) |w| {
+            const r = try l.call(.{ .sym = try l.m.calleeOf(w) }, false, u64_rep, try l.abiRep(u64_rep, 0), &.{}, false, null);
+            return .{ .p = r.v };
+        }
+        const r = try l.global(try l.m.variableOf(d));
+        return if (l.u.types.isRef(l.u.decl(d).ty)) .{ .p = try l.load(.i64, r, false) } else r;
     }
     /// The address of a variable of the running thread.
     pub fn threadLocal(l: *Lower, g: *module.Global) Error!V {

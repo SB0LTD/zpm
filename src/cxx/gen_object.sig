@@ -21,8 +21,11 @@ const gen_expr = @import("gen_expr.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const layout = @import("layout.sig");
+const variadic = @import("variadic.sig");
+const atomics = @import("atomics.sig");
 
 const ir = opt.ir;
+const cabi = opt.cabi;
 const V = ir.V;
 const B = ir.B;
 const none = base.none;
@@ -130,7 +133,8 @@ pub fn initialize(l: *Lower, e: u32, p: LVal) Error!void {
     if (l.isObject(p.ty)) return l.make(e, p.ref, p.ty.bare());
     // A constant may have its first value.
     var to = p;
-    to.ty = p.ty.bare();
+    // Nobody else knows it yet: also an atomic object is only written.
+    to.ty = l.u.types.unatomic(p.ty).bare();
     if (l.u.types.kind(to.ty) == .void) return l.discard(e);
     _ = try l.set(to, try l.expr(e));
 }
@@ -164,6 +168,13 @@ fn makeAs(l: *Lower, e: u32, to: Ref, ty: Type, v: mangle.Variant) Error!void {
         },
         else => {},
     }
+    if (u.types.kind(ty) == .atomic) {
+        // Bytes behind the value are compared with it.
+        const size = try l.sizeOf(ty);
+        const of = u.types.unatomic(ty).bare();
+        if (size != try l.sizeOf(of)) try l.clear(to, size);
+        return makeAs(l, e, to, of, v);
+    }
     if (u.types.kind(ty) == .array) return makeArray(l, e, &x, to, ty);
     switch (x.op) {
         .binary => {
@@ -172,13 +183,21 @@ fn makeAs(l: *Lower, e: u32, to: Ref, ty: Type, v: mangle.Variant) Error!void {
             return makeAs(l, x.b, to, ty, v);
         },
         .call => _ = try gen_expr.call(l, e, &x, to),
+        .va_arg => {
+            const from = try variadic.next(l, e, &x);
+            return l.copy(to, from.at, try l.sizeOf(ty));
+        },
         .cast => {
             const from = u.tree(x.a).*;
             if (x.sub == @backingInt(unit.CastKind.bit)) {
                 const r = if (l.isObject(from.ty) or from.category != .prvalue) (try l.place(x.a)).ref else try l.inMemory(from.ty, try l.expr(x.a));
                 return l.copy(to, r, try l.sizeOf(ty));
             }
-            if (from.category != .prvalue or !from.ty.sameBare(ty)) return l.no(e, "this cast is not supported yet");
+            if (from.category != .prvalue and u.types.kind(from.ty) == .atomic and u.types.unatomic(from.ty).sameBare(ty)) {
+                _ = try atomics.read(l, (try l.place(x.a)).ref, from.ty, to);
+                return;
+            }
+            if (from.category != .prvalue or !u.types.unatomic(from.ty).sameBare(ty)) return l.no(e, "this cast is not supported yet");
             return makeAs(l, x.a, to, ty, v);
         },
         .lambda => {
@@ -831,12 +850,25 @@ pub fn new(l: *Lower, i: u32, x: *const Tree) Error!Value {
     var n: V = none;
     if (array) {
         n = (try l.expr(x.c)).v;
-        // A length that does not fit asks for more than there is.
-        const all = try l.binc(.add, .i64, try gen_expr.times(l, n, size), @intCast(cookie));
-        if (size > 1 or cookie != 0) {
-            const most = (std.math.maxInt(u64) - cookie) / @max(1, size);
-            bytes = try l.sel(.i64, try l.cmp(.ugt, .i64, n, try l.con(.i64, @bitCast(most))), try l.con(.i64, -1), all);
-        } else bytes = all;
+        bytes = try l.binc(.add, .i64, try gen_expr.times(l, n, size), @intCast(cookie));
+        // Not more than there can be, nor fewer than there are values.
+        const given: u64 = if (hasValues(l, x.a)) u.types.arrayLen(u.tree(x.a).ty) else 0;
+        const most = (@as(u64, std.math.maxInt(i64)) - cookie) / @max(1, size);
+        const fits = if (constantOf(l, n)) |k| k >= given and k <= most else placed and given == 0;
+        if (!fits) {
+            const wrong = try l.cmp(.ugt, .i64, try l.binc(.sub, .i64, n, @intCast(given)), try l.con(.i64, @intCast(most -| given)));
+            if (f != none and !placed and u.types.node(u.decl(f).ty).flags.noexcept) {
+                // This one says that there is no memory.
+                bytes = try l.sel(.i64, wrong, try l.con(.i64, -1), bytes);
+            } else {
+                const refuse = try l.newBlock();
+                const good = try l.newBlock();
+                try l.branch(wrong, refuse, good, 1);
+                l.cur = refuse;
+                try gen_unwind.raise(l, "__cxa_throw_bad_array_new_length", &.{});
+                l.cur = good;
+            }
+        }
     }
     var raw: V = undefined;
     var may_fail = false;
@@ -929,6 +961,47 @@ fn matching(l: *Lower, i: u32, f: u32, of: Type, array: bool) Error!?u32 {
     return if (ps.len != 1) null else sized orelse none;
 }
 
+/// Whether an array from `new` gets values for its first elements.
+fn hasValues(l: *const Lower, e: u32) bool {
+    return e != none and l.u.types.kind(l.u.tree(e).ty) == .array;
+}
+fn constantOf(l: *const Lower, v: V) ?u64 {
+    const i = l.f.insts[v];
+    return if (i.op == .iconst) @bitCast(i.imm) else null;
+}
+
+/// Gives the first of the `n` elements at `to` their values, and the others that of an empty list.
+fn fillValues(l: *Lower, e: u32, to: Ref, ty: Type, n: V) Error!void {
+    const u = l.u;
+    const x = u.tree(e).*;
+    const size = try l.sizeOf(ty);
+    const count = u.types.arrayLen(x.ty);
+    const y = elements(l, ty);
+    var done: Made = .{ .mark = l.m.cleanups.len };
+    if (x.op == .string) {
+        try l.make(e, to, x.ty.bare());
+    } else {
+        done = try Made.start(l, to, ty);
+        for (0..u.list(x.b).len) |i| {
+            try l.initialize(u.list(x.b)[i], .{ .ref = at(to, @intCast(i * size)), .ty = ty });
+            try done.upTo(l, at(to, @intCast((i + 1) * size)));
+        }
+    }
+    defer done.end(l);
+    if (constantOf(l, n)) |k| if (k == count) return;
+    const rest = try l.addr(at(to, @intCast(count * size)));
+    const left = try gen_expr.times(l, try l.binc(.sub, .i64, n, @intCast(count)), size);
+    if (x.c == none) {
+        if (!hasMemberPointer(l, y.of)) {
+            _ = try l.callNamed("memset", .none, &.{ .{ .v = rest }, .{ .v = try l.con(.i32, 0) }, .{ .v = left } }, &.{ u64_rep, i32_rep, u64_rep });
+            return;
+        }
+    } else if (isNothing(l, x.c)) return;
+    const loop = try begin(l, rest, try l.bin(.add, .i64, rest, left), try l.sizeOf(y.of), false, y.of);
+    if (x.c == none) try clear(l, .{ .p = loop.p }, y.of, false) else try l.initialize(x.c, .{ .ref = .{ .p = loop.p }, .ty = y.of });
+    return finish(l, &loop);
+}
+
 /// Makes what `new` gives its memory to: one object, or `n` of them.
 fn fill(l: *Lower, x: *const Tree, to: Ref, ty: Type, n: V, cookie: u64) Error!void {
     const u = l.u;
@@ -942,6 +1015,7 @@ fn fill(l: *Lower, x: *const Tree, to: Ref, ty: Type, n: V, cookie: u64) Error!v
         if (l.abi == .apple_arm64) try l.store(.i64, at(to, -@as(i64, @intCast(cookie))), try l.con(.i64, @intCast(size)), false);
     }
     if (x.a == none or isNothing(l, x.a)) return;
+    if (hasValues(l, x.a)) return fillValues(l, x.a, to, ty, n);
     const bytes = try gen_expr.times(l, total, size);
     if (u.classType(y.of) == null and !hasMemberPointer(l, y.of)) {
         // The only initializer of such an array is `()`.
@@ -1032,19 +1106,24 @@ pub fn giveBack(l: *Lower, f: u32, p: V, second: V) Error!void {
 
 // ---- static variables ----
 
-/// Has the object at `r` destroyed when the program ends: that of variable `d`, or its temporary `n`.
+/// Has the object at `r` destroyed when the program, or its thread, ends: that of variable `d`, or its temporary `n`.
 fn atExit(l: *Lower, d: u32, n: u32, ty: Type, r: Ref) Error!void {
     const m = l.m;
-    const whole = l.u.types.kind(ty) == .array or m.format == .coff;
+    const in_thread = l.u.decl(d).flags.thread_local;
+    const whole = l.u.types.kind(ty) == .array or (m.format == .coff and !in_thread);
     const g = if (whole) try m.destroyerOf(d, n, ty) else try m.functionOf(try m.special(l.u.classType(ty).?, .destructor, l.loc), .complete);
     const f = try l.addr(try l.global(g));
-    if (m.format == .coff) {
+    if (in_thread and m.format == .macho) {
+        _ = try l.callNamed("_tlv_atexit", .none, &.{ .{ .v = f }, .{ .v = try l.addr(r) } }, &.{ u64_rep, u64_rep });
+        return;
+    }
+    if (m.format == .coff and !in_thread) {
         _ = try l.callNamed("atexit", i32_rep, &.{.{ .v = f }}, &.{u64_rep});
         return;
     }
     const link = m.u.text(try m.u.symbols.intern(try m.linkName("__dso_handle")));
     const file = try l.add(.{ .op = .sym, .ty = .i64, .aux = try m.symNamed(link, false) });
-    _ = try l.callNamed("__cxa_atexit", i32_rep, &.{ .{ .v = f }, .{ .v = try l.addr(r) }, .{ .v = file } }, &.{ u64_rep, u64_rep, u64_rep });
+    _ = try l.callNamed(if (in_thread) "__cxa_thread_atexit" else "__cxa_atexit", i32_rep, &.{ .{ .v = f }, .{ .v = try l.addr(r) }, .{ .v = file } }, &.{ u64_rep, u64_rep, u64_rep });
 }
 /// The function `atExit` names where a destructor alone does not do.
 pub fn destroyer(l: *Lower, d: u32, n: u32, ty: Type) Error!void {
@@ -1072,12 +1151,67 @@ fn startVariable(l: *Lower, d: u32) Error!void {
     if (!u.types.isRef(x.ty) and lower.needsDestroying(u, x.ty)) try atExit(l, d, 0, x.ty, r);
 }
 
-/// The function that starts variable `d` before `main`.
+// thread_local ones; module.sig says how they work together.
+
+/// The function that gives the address of `d`.
+pub fn threadWrapper(l: *Lower, d: u32) Error!void {
+    const u = l.u;
+    l.result = .{ .rep = u64_rep, .t = try l.abiRep(u64_rep, 0) };
+    var s: cabi.State = .init(l.abi, false);
+    try l.takeResult(&s);
+    const v = try l.m.variableOf(d);
+    if (!v.defined) {
+        // The file that has it may have nothing to do for it.
+        const g = try l.m.threadInit(d);
+        try l.m.need(g);
+        const f = if (l.m.format == .coff)
+            // No distance reaches 0 there.
+            try l.load(.i64, .{ .p = try l.add(.{ .op = .sym, .ty = .i64, .aux = try l.m.symNamed(try l.m.wordFor(g.link), false) }) }, false)
+        else
+            try l.addr(try l.global(g));
+        const some = try l.newBlock();
+        const go = try l.newBlock();
+        try l.branch(try l.cmpc(.ne, .i64, f, 0), some, go, 0);
+        l.cur = some;
+        _ = try l.call(.{ .ptr = f }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);
+        try l.enter(go);
+    } else if (try l.m.isLively(d)) try beginThread(l, d);
+    const r = try l.global(v);
+    return l.returnValue(.{ .v = if (u.types.isRef(u.decl(d).ty)) try l.load(.i64, r, false) else try l.addr(r) });
+}
+fn beginThread(l: *Lower, d: u32) Error!void {
+    const m = l.m;
+    const g = if ((try m.variableOf(d)).binding == .once) try m.initializerOf(d) else try m.threadStart();
+    _ = try l.call(.{ .sym = try m.calleeOf(g) }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);
+}
+/// The function by which other files have `d` begin.
+pub fn threadInit(l: *Lower, d: u32) Error!void {
+    try beginThread(l, d);
+    return l.returnValue(.none);
+}
+/// The function that has those of this file begin, once in every thread.
+pub fn threadStart(l: *Lower) Error!void {
+    const guard = try l.global(try l.m.threadGuard());
+    const first = try l.newBlock();
+    const done = try l.newBlock();
+    try l.branch(try l.cmpc(.eq, .i8, try l.load(.i8, guard, false), 0), first, done, 1);
+    l.cur = first;
+    try l.store(.i8, guard, try l.con(.i8, 1), false);
+    for (l.m.threads.slice()) |d| {
+        const g = try l.m.initializerOf(d);
+        _ = try l.call(.{ .sym = try l.m.calleeOf(g) }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);
+    }
+    try l.enter(done);
+    return l.returnValue(.none);
+}
+
+/// The function that starts variable `d` before `main`, or in its thread.
 pub fn initializer(l: *Lower, d: u32) Error!void {
     const g = try l.m.variableOf(d);
     const done = try l.newBlock();
     if (g.binding == .once) {
-        // Every file that has it wants to do it. Before `main` there is one thread.
+        // Every file that has it wants to do it. Before `main` there is one thread, and the guard
+        // of a thread_local variable is one too.
         const guard = try l.global(try l.m.guardOf(d));
         const yes = try l.newBlock();
         try l.branch(try l.cmpc(.eq, .i8, try l.load(.i8, guard, false), 0), yes, done, 0);
@@ -1103,8 +1237,17 @@ pub fn localStatic(l: *Lower, d: u32) Error!void {
     const x = u.decl(d).*;
     const ends = !u.types.isRef(x.ty) and lower.needsDestroying(u, x.ty);
     if (try l.m.startOf(d) != .dynamic and !ends) return;
-    if (x.flags.thread_local) return l.fail("a thread_local variable that needs code to begin or end is not supported yet");
     const guard = try l.global(try l.m.guardOf(d));
+    if (x.flags.thread_local) {
+        // Nobody else is here. If it throws, the next one tries again.
+        const make_it = try l.newBlock();
+        const go = try l.newBlock();
+        try l.branch(try l.cmpc(.ne, .i8, try l.load(.i8, guard, false), 0), go, make_it, 2);
+        l.cur = make_it;
+        try startVariable(l, d);
+        try l.store(.i8, guard, try l.con(.i8, 1), false);
+        return l.enter(go);
+    }
     const slow = try l.newBlock();
     const first = try l.newBlock();
     const end = try l.newBlock();

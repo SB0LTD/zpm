@@ -392,6 +392,7 @@ fn readNew(p: *Parser, is_global: bool) Error!u32 {
     }
     const placed = try u.popList(mark);
     var size: u32 = none;
+    var open = false;
     var t: Type = undefined;
     if (paren_type orelse try typeInParens(p)) |x| {
         t = x;
@@ -420,8 +421,9 @@ fn readNew(p: *Parser, is_global: bool) Error!u32 {
             else => break,
         };
         if (p.eat(.l_square)) {
-            if (p.at(.r_square)) return p.unsupported("'new T[]' without a length is not supported yet");
-            size = try inBrackets(p);
+            // `new T[]{...}` has as many as there are values.
+            open = p.at(.r_square);
+            if (!open) size = try inBrackets(p);
             try p.expect(.r_square);
             // More bounds are constants and a part of the type.
             var bounds: [8]u64 = undefined;
@@ -451,7 +453,8 @@ fn readNew(p: *Parser, is_global: bool) Error!u32 {
         init = try p.over(.construct, where, u.list(l), .{ .op = .construct, .b = l });
         u.tree(init).ty = t;
     }
-    const e = try p.over(.new, where, u.list(placed), .{ .op = .new, .a = init, .b = placed, .c = size, .ty = try u.types.pointer(t), .flags = .{ .alt = is_global } });
+    if (open and init == none) return p.failAt(where, "the length of the new array is not known", none);
+    const e = try p.over(.new, where, u.list(placed), .{ .op = .new, .a = init, .b = placed, .c = size, .ty = try u.types.pointer(t), .flags = .{ .alt = is_global, .braces = open } });
     const x = u.tree(e);
     x.flags.dependent = x.flags.dependent or p.isDependentTree(init) or p.isDependentTree(size);
     x.flags.open_pack = x.flags.open_pack or p.isOpen(init) or p.isOpen(size);

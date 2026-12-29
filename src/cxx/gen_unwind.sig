@@ -67,7 +67,7 @@ pub fn on(l: *const Lower) bool {
 /// Functions of the library that throw. The others are asked for without looking.
 pub fn libraryThrows(name: []const u8) bool {
     if (std.mem.startsWith(u8, name, "_Znw") or std.mem.startsWith(u8, name, "_Zna")) return true;
-    for ([_][]const u8{ "__cxa_throw", "__cxa_rethrow", "__cxa_bad_cast", "__cxa_bad_typeid" }) |x| if (std.mem.eql(u8, x, name)) return true;
+    for ([_][]const u8{ "__cxa_throw", "__cxa_rethrow", "__cxa_bad_cast", "__cxa_bad_typeid", "__cxa_throw_bad_array_new_length" }) |x| if (std.mem.eql(u8, x, name)) return true;
     return false;
 }
 
@@ -273,7 +273,7 @@ fn last(l: *Lower, name: []const u8, xs: []const V) Error!void {
     return raise(l, name, xs);
 }
 /// Calls a function of the library that does not come back.
-fn raise(l: *Lower, name: []const u8, xs: []const V) Error!void {
+pub fn raise(l: *Lower, name: []const u8, xs: []const V) Error!void {
     var args: [3]Arg = undefined;
     for (xs, args[0..xs.len]) |x, *a| a.* = .{ .x = .{ .v = x }, .t = try l.abiRep(u64_rep, 0) };
     _ = try l.call(.{ .sym = try l.m.library(name) }, false, .none, try l.abiRep(.none, 0), args[0..xs.len], true, null);

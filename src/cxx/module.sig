@@ -14,8 +14,15 @@
 //! (cfront/Module.sig in Sig), so that one writer serves both.
 //!
 //! Dynamic initialization: one function for every variable, called in the order of their
-//! definitions by one that the C library runs before `main`. Not done: `thread_local` variables
-//! that need code, lines for debuggers.
+//! definitions by one that the C library runs before `main`. Not done: lines for debuggers.
+//!
+//! `thread_local` variables that need code begin in every thread when it first uses one of them.
+//! A program reaches them through a function that begins them first and gives back the address
+//! (`_ZTW...`, `thread_wrapper`); every file that names such a variable has that function, except
+//! on macOS, where only the file with the variable has it. It calls `_ZTH...` (`thread_init`),
+//! which only exists where there is something to do: it begins all such variables of its file
+//! (`thread_start`), or its own one if that is a member of a template or inline. Those of functions
+//! begin at their declaration.
 
 const std = @import("std");
 const opt = @import("opt");
@@ -98,6 +105,14 @@ pub const What = enum(u8) {
     start,
     /// The function a lambda without captures is as a pointer: calls `decl`.
     invoker,
+    // Of thread_local variables.
+    /// Gives the address of `decl`, which has begun then.
+    thread_wrapper,
+    /// Has `decl` begin if it has not.
+    thread_init,
+    /// Has all of this file begin, and says whether they have.
+    thread_start,
+    thread_guard,
     // Of class `decl`; tables.sig.
     vtable,
     vtt,
@@ -134,6 +149,8 @@ pub const Global = struct {
     alignment: u32 = 0,
     sub: u32 = none,
     at: u64 = 0,
+    /// Of a thread_local variable: whether it takes code to begin or end it, when that is known.
+    lively: ?bool = null,
     is_virtual: bool = false,
     this: mangle.Mangler.Adjust = .{},
     result: ?mangle.Mangler.Adjust = null,
@@ -297,6 +314,10 @@ pub const Module = struct {
     /// Variables with code to run before `main`, and that function.
     starting: base.List(u32),
     start: u32 = none,
+    /// thread_local ones that begin together, in the order of their definitions, and their function.
+    threads: base.List(u32),
+    thread_start: u32 = none,
+    thread_made: bool = false,
     text_mem: base.Arena,
     name_buf: []u8,
     number: u32 = 0,
@@ -355,6 +376,7 @@ pub const Module = struct {
             .words = try .init(a, k.constants / 4),
             .word_index = try .init(a, k.constants / 4),
             .starting = try .init(a, k.globals),
+            .threads = try .init(a, k.globals / 8),
             .text_mem = .{ .mem = std.mem.sliceAsBytes(try a.take(u128, k.text / 16)) },
             .name_buf = try a.take(u8, max_name),
             .blobs = try .init(a, k.blobs),
@@ -579,7 +601,7 @@ pub const Module = struct {
         const key = keyOf(.guard, d, 0);
         if (m.known.get(key)) |g| return m.globals.at(g);
         const v = (try m.variableOf(d)).*;
-        var g: Global = .{ .link = undefined, .name = "", .kind = .variable, .what = .guard, .decl = d, .ty = .basic(.ullong), .binding = v.binding, .defined = true };
+        var g: Global = .{ .link = undefined, .name = "", .kind = .variable, .what = .guard, .decl = d, .ty = .basic(.ullong), .binding = v.binding, .defined = true, .thread_local = v.thread_local };
         if (g.binding == .external or g.binding == .weak) g.binding = .local;
         if (g.binding == .local) {
             g.link = try m.own("guard");
@@ -595,8 +617,7 @@ pub const Module = struct {
         const key = keyOf(.temporary, d, n);
         if (m.known.get(key)) |g| return m.globals.at(g);
         const v = (try m.variableOf(d)).*;
-        if (v.thread_local) return m.fail(m.u.decl(d).loc, "a temporary object of a thread_local variable is not supported yet", none);
-        var g: Global = .{ .link = undefined, .name = "", .kind = .variable, .what = .temporary, .decl = d, .n = n, .ty = ty, .binding = v.binding, .defined = true };
+        var g: Global = .{ .link = undefined, .name = "", .kind = .variable, .what = .temporary, .decl = d, .n = n, .ty = ty, .binding = v.binding, .defined = true, .thread_local = v.thread_local };
         if (g.binding == .external or g.binding == .weak) g.binding = .local;
         if (g.binding == .local) {
             g.link = try m.own("temporary");
@@ -626,6 +647,77 @@ pub const Module = struct {
         const key = keyOf(.initializer, d, 0);
         if (m.known.get(key)) |g| return m.globals.at(g);
         return m.add(key, .{ .link = try m.own("initialize"), .name = "", .kind = .function, .what = .initializer, .decl = d, .defined = true });
+    }
+
+    /// Whether `d` belongs to a function.
+    fn isOfFunction(m: *const Module, d: u32) bool {
+        const u = m.u;
+        const s = u.decl(d).scope;
+        if (s == none) return false;
+        return switch (u.scope(s).kind) {
+            .block, .function, .params => true,
+            else => false,
+        };
+    }
+    /// Whether thread_local variable `d`, which is defined here, takes code to begin or end.
+    pub fn isLively(m: *Module, d: u32) Error!bool {
+        const g = try m.variableOf(d);
+        if (g.lively == null) g.lively = lower.needsDestroying(m.u, m.u.decl(d).ty) or try m.startOf(d) == .dynamic;
+        return g.lively.?;
+    }
+    /// The function that gives the address of variable `d`; null: the variable can be taken as it is.
+    pub fn wrapperOf(m: *Module, d: u32) Error!?*Global {
+        const x = m.u.decl(d).*;
+        if (!x.flags.thread_local or m.isOfFunction(d)) return null;
+        const v = try m.variableOf(d);
+        if (v.defined) {
+            if (!try m.isLively(d)) return null;
+        } else if (x.flags.constinit) return null;
+        return try m.threadWrapper(d);
+    }
+    fn threadWrapper(m: *Module, d: u32) Error!*Global {
+        const key = keyOf(.thread_wrapper, d, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        const v = (try m.variableOf(d)).*;
+        const mac = m.format == .macho;
+        var w: mangle.Mangler = .init(m.u, m.name_buf);
+        return m.add(key, .{
+            .link = if (v.binding == .local) try m.own("wrapper") else try m.kept(try w.ofVariable(.tls_wrapper, d)),
+            .name = "",
+            .kind = .function,
+            .what = .thread_wrapper,
+            .decl = d,
+            .binding = if (v.binding == .local) .local else if (mac and v.binding != .once) .external else .once,
+            .defined = v.defined or !mac,
+        });
+    }
+    /// The function that has variable `d` begin. Of one of another file: perhaps there is none.
+    pub fn threadInit(m: *Module, d: u32) Error!*Global {
+        const key = keyOf(.thread_init, d, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        const v = (try m.variableOf(d)).*;
+        var w: mangle.Mangler = .init(m.u, m.name_buf);
+        return m.add(key, .{
+            .link = if (v.binding == .local) try m.own("begin") else try m.kept(try w.ofVariable(.tls_init, d)),
+            .name = "",
+            .kind = .function,
+            .what = .thread_init,
+            .decl = d,
+            .binding = if (v.defined) v.binding else .weak,
+            .defined = v.defined,
+        });
+    }
+    /// The function that has all of them begin. It is made at the end, when all are known.
+    pub fn threadStart(m: *Module) Error!*Global {
+        if (m.thread_start != none) return m.globals.at(m.thread_start);
+        const g = try m.add(keyOf(.thread_start, 0, 0), .{ .link = try m.own("__tls_init"), .name = "", .kind = .function, .what = .thread_start, .needed = true, .defined = true });
+        m.thread_start = m.indexOf(g);
+        return g;
+    }
+    pub fn threadGuard(m: *Module) Error!*Global {
+        const key = keyOf(.thread_guard, 0, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        return m.add(key, .{ .link = try m.own("__tls_guard"), .name = "", .kind = .variable, .what = .thread_guard, .ty = .basic(.uchar), .defined = true, .thread_local = true });
     }
 
     pub fn invokerOf(m: *Module, d: u32) Error!*Global {
@@ -749,6 +841,12 @@ pub const Module = struct {
                     if (e != error.Invalid) return e;
                     m.failed = true;
                 };
+            }
+            if (m.thread_start != none and !m.thread_made) {
+                m.thread_made = true;
+                std.mem.sort(u32, m.threads.slice(), {}, std.sort.asc(u32));
+                _ = try m.queue.add(m.thread_start);
+                continue;
             }
             if (m.starting.len == 0 or m.start != none) break;
             const file = if (std.mem.lastIndexOfAny(u8, m.path, "/\\")) |k| m.path[k + 1 ..] else m.path;
@@ -888,11 +986,22 @@ pub const Module = struct {
         switch (g.what) {
             .variable => {
                 from = try m.startOf(g.decl);
-                const k = u.scope(u.decl(g.decl).scope).kind;
-                const local = k == .block or k == .function or k == .params;
+                const local = m.isOfFunction(g.decl);
                 const ends = lower.needsDestroying(u, g.ty);
-                if ((from == .dynamic or ends) and !local) {
-                    if (g.thread_local) return m.fail(loc, "a thread_local variable that needs code to begin or end is not supported yet", none);
+                const lively = (from == .dynamic or ends) and !local;
+                if (g.thread_local) {
+                    if (g.binding == .external or g.binding == .weak) {
+                        // Other files use these.
+                        if (m.format == .macho) {
+                            if (!local and !u.decl(g.decl).flags.constinit) try m.need(try m.threadWrapper(g.decl));
+                        } else if (lively) try m.need(try m.threadInit(g.decl));
+                    }
+                    // Those that every file may have begin on their own.
+                    if (lively and g.binding != .once) {
+                        _ = try m.threads.add(g.decl);
+                        try m.need(try m.initializerOf(g.decl));
+                    }
+                } else if (lively) {
                     _ = try m.starting.add(g.decl);
                     // Now, not when the list is made: it may need more variables that start.
                     try m.need(try m.initializerOf(g.decl));
@@ -973,14 +1082,15 @@ pub const Module = struct {
     fn writeCell(m: *Module, bytes: []u8, relocs: *base.List(Reloc), c: *const constant_.Cell, loc: u32) Error!void {
         const u = m.u;
         const first: usize = @intCast(c.at / 8);
+        const ty = u.types.unatomic(c.ty);
         switch (c.value) {
             .nothing => {},
             .int => |v| writeBits(bytes, c.at, c.bits, @bitCast(v)),
-            .real => |v| m.realBytes(bytes[first..][0..@min(16, c.bits / 8)], c.ty, v),
+            .real => |v| m.realBytes(bytes[first..][0..@min(16, c.bits / 8)], ty, v),
             .address => |a| {
                 const to = bytes[first..];
-                if (u.types.kind(c.ty) == .member_ptr) {
-                    const w = try m.memberPointer(c.ty, if (a.isNull()) none else a.x, loc);
+                if (u.types.kind(ty) == .member_ptr) {
+                    const w = try m.memberPointer(ty, if (a.isNull()) none else a.x, loc);
                     if (w.sym) |g| {
                         _ = try relocs.add(.{ .at = first, .link = g.link, .add = 0 });
                         std.mem.writeInt(i64, to[8..16], w.offset, .little);
@@ -1031,6 +1141,7 @@ pub const Module = struct {
         switch (a.base) {
             .decl => {
                 const g = if (u.decl(a.x).kind == .function) (if (m.isLambdaCall(a.x)) try m.invokerOf(a.x) else try m.functionOf(a.x, .plain)) else try m.staticOf(a.x);
+                if (g.thread_local) return m.fail(loc, "the address of a thread_local variable is no constant", none);
                 try m.need(g);
                 return g.link;
             },
