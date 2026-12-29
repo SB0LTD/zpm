@@ -90,6 +90,10 @@ fn laneOp(op: ir.Op, e: Ty, a: u64, b: u64, c: u64) Failure!u64 {
         .ctz => if (n == 64) @ctz(a) else @ctz(a | (@as(u64, 1) << @intCast(n))),
         .popcnt => @popCount(a),
         .bswap => @byteSwap(a) >> @intCast(64 - n),
+        .smin => if (sa < sb) a else b,
+        .smax => if (sa > sb) a else b,
+        .umin => @min(a, b),
+        .umax => @max(a, b),
         else => error.Unsupported,
     };
 }
@@ -99,6 +103,23 @@ fn alu(op: ir.Op, ty: Ty, a: Val, b: Val, c: Val) Failure!Val {
         const i: u32 = @intCast(k);
         put(&r, ty.elem(), i, try laneOp(op, ty.elem(), lane(a, ty.elem(), i), lane(b, ty.elem(), i), lane(c, ty.elem(), i)));
     }
+    return r;
+}
+/// All bits of each lane where `a cc b` holds.
+fn maskOf(cc: ir.Cc, ty: Ty, a: Val, b: Val) Val {
+    const e = ty.elem();
+    var r = zero;
+    for (0..ty.lanes()) |k| {
+        const x = lane(a, e, @intCast(k));
+        const y = lane(b, e, @intCast(k));
+        const yes = if (e.isInt()) cc.eval(@bitCast(x), @bitCast(y), e.bits()) else fcompare(cc, toF(e, x), toF(e, y));
+        put(&r, e, @intCast(k), if (yes) ~@as(u64, 0) else 0);
+    }
+    return r;
+}
+fn blend(m: Val, a: Val, b: Val) Val {
+    var r = zero;
+    for (&r, m, a, b) |*o, k, x, y| o.* = (k & x) | (~k & y);
     return r;
 }
 fn toF(ty: Ty, x: u64) f64 {
@@ -225,6 +246,8 @@ pub fn interpret(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32, arm
                 .icmp => r[0] = @intFromBool(i.cc.eval(@bitCast(a[0]), @bitCast(y[0]), i.ty.bits())),
                 .fcmp => r[0] = @intFromBool(fcompare(i.cc, toF(i.ty, a[0]), toF(i.ty, y[0]))),
                 .select => r = if (@as(u8, @truncate(a[0])) != 0) y else c,
+                .mask => r = maskOf(i.cc, i.ty, a, y),
+                .blend => r = blend(a, y, c),
                 .zext => r = mask(a, i.from),
                 .sext => r[0] = @bitCast(ir.signExtend(@bitCast(a[0]), i.from.bits())),
                 .trunc, .bitcast, .copy => r = a,
@@ -534,8 +557,27 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: emit.Config, in: Inputs
                 for (0..4) |k| put(&y, .i32, @intCast(k), lane(x, .i32, @intCast((@as(u64, @bitCast(i.imm)) >> @intCast(2 * k)) & 3)));
                 c.r[i.d] = y;
             },
+            .vcmpeq, .vcmpgt, .vcmp, .vandn => {
+                if (!conf.feat.avx and i.a != i.d) return error.BadRegister;
+                const x = c.r[i.a];
+                const y = c.r[i.b.reg];
+                c.r[i.d] = switch (i.op) {
+                    .vcmpeq => maskOf(.eq, i.ty, x, y),
+                    .vcmpgt => maskOf(.sgt, i.ty, x, y),
+                    .vcmp => maskOf(if (i.imm == 0) .eq else if (i.imm == 1) .ult else .ule, i.ty, x, y),
+                    else => blend(x, zero, y),
+                };
+            },
+            .vblend => {
+                if (!conf.feat.avx) return error.BadRegister;
+                c.r[i.d] = blend(c.r[@intCast(i.imm)], c.r[i.b.reg], c.r[i.a]);
+            },
             else => {
                 const op: ir.Op = switch (i.op) {
+                    .vmins => .smin,
+                    .vmaxs => .smax,
+                    .vminu => .umin,
+                    .vmaxu => .umax,
                     .fadd => .fadd,
                     .fsub => .fsub,
                     .fmul => .fmul,
@@ -871,6 +913,11 @@ const Gen = struct {
             },
         }
     }
+    fn compared(g: *Gen, ty: Ty, x: V, y: V) ir.Error!V {
+        if (ty.isInt()) return g.add(.{ .op = .icmp, .ty = ty, .cc = g.r.enumValue(ir.Cc), .a = x, .b = y });
+        const cs = [_]ir.Cc{ .eq, .ne, .ult, .ule, .ugt, .uge };
+        return g.add(.{ .op = .fcmp, .ty = ty, .cc = cs[g.r.uintLessThan(usize, 6)], .a = x, .b = y });
+    }
     /// for (from..to) |i| x[i] = ... y[i] ..., over arrays that may overlap; sums on the side.
     fn array(g: *Gen) ir.Error!void {
         if (g.fixed == 3) return;
@@ -919,11 +966,29 @@ const Gen = struct {
                     0 => try g.con(ty, g.number(ty)),
                     else => try g.add(.{ .op = .load, .ty = ty, .a = at[g.r.uintLessThan(usize, 3)], .b = i, .scale = sc, .imm = if (g.r.boolean()) 0 else g.r.uintLessThan(u32, 16 / size) * size }),
                 };
+                const old = x;
                 x = try g.add(.{ .op = ops[g.r.uintLessThan(usize, ops.len)], .ty = ty, .a = x, .b = y });
+                if (g.r.uintLessThan(u32, 4) == 0) {
+                    // One of two by a comparison: the greater or smaller one, or any.
+                    const c = try g.compared(ty, x, y);
+                    x = switch (g.r.uintLessThan(u32, 4)) {
+                        0 => try g.add(.{ .op = .select, .ty = ty, .a = c, .b = x, .c = y }),
+                        1 => try g.add(.{ .op = .select, .ty = ty, .a = c, .b = y, .c = x }),
+                        2 => try g.add(.{ .op = .select, .ty = ty, .a = c, .b = old, .c = x }),
+                        else => if (ty == .i8) c else if (ty.isInt()) try g.add(.{ .op = .zext, .ty = ty, .from = .i8, .a = c }) else x,
+                    };
+                }
             }
             if (g.r.uintLessThan(u32, 3) != 0) {
                 _ = try g.add(.{ .op = .store, .ty = ty, .a = at[g.r.uintLessThan(usize, 3)], .b = i, .scale = sc, .imm = if (g.r.boolean()) 0 else g.r.uintLessThan(u32, 16 / size) * size, .c = x });
             } else if (sum != none and ty.isInt()) {
+                if (g.r.uintLessThan(u32, 3) == 0) {
+                    const so = try g.get(sum, ty);
+                    const c = try g.compared(ty, so, x);
+                    const swap = g.r.boolean();
+                    try g.set(sum, ty, try g.add(.{ .op = .select, .ty = ty, .a = c, .b = if (swap) x else so, .c = if (swap) so else x }));
+                    continue;
+                }
                 const all = [_]ir.Op{ .add, .xor, .@"or", .@"and" };
                 try g.set(sum, ty, try g.add(.{ .op = all[g.r.uintLessThan(usize, 4)], .ty = ty, .a = try g.get(sum, ty), .b = x }));
             }
@@ -1027,7 +1092,7 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *Stats, verbose: ?*std.Io.Wr
         }
     };
     const avx = !arm and r.boolean();
-    try opt.optimizeWith(&f, &s, .{ .bytes = if (avx) 32 else 16, .mul32 = true, .small = avx, .tables = seed % 4 != 0 }, Watch{ .f = &f, .s = &s, .in = &in, .want = &want, .w = verbose, .stats = stats, .arm = arm });
+    try opt.optimizeWith(&f, &s, .{ .bytes = if (avx) 32 else 16, .mul32 = true, .small = avx, .tables = seed % 4 != 0, .masks = true, .cmp64 = avx or arm }, Watch{ .f = &f, .s = &s, .in = &in, .want = &want, .w = verbose, .stats = stats, .arm = arm });
     stats.pass = "code generation";
     for (f.insts[0..f.n]) |*i| if (i.op == .load and i.ty.isVec() and i.b != none and i.block != none) {
         stats.vectors += 1;
@@ -1401,6 +1466,9 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
             .fcsel => {
                 try c.setV(i.d, ty, c.r[if (try c.is(i.cc)) i.a else i.b]);
             },
+            .vcmeq, .fcmeq => try c.setV(i.d, ty, maskOf(.eq, ty, c.r[i.a], c.r[i.b])),
+            .vcmgt => try c.setV(i.d, ty, maskOf(.sgt, ty, c.r[i.a], c.r[i.b])),
+            .fcmge => try c.setV(i.d, ty, maskOf(.uge, ty, c.r[i.a], c.r[i.b])),
             .fcmgt => {
                 var r = zero;
                 for (0..ty.lanes()) |k| {
@@ -1441,7 +1509,7 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
             },
             .fmadd => try c.setV(i.d, ty, try alu(.fma, ty, c.r[i.a], c.r[i.b], c.r[i.c])),
             .fmla => try c.setV(i.d, ty, try alu(.fma, ty, c.r[i.a], c.r[i.b], c.r[i.d])),
-            .fneg, .fabs, .fsqrt, .fadd, .fsub, .fmul, .fdiv, .vadd, .vsub, .vmul, .vand, .vorr, .veor, .vshl, .vshr, .vsar => {
+            .fneg, .fabs, .fsqrt, .fadd, .fsub, .fmul, .fdiv, .vadd, .vsub, .vmul, .vand, .vorr, .veor, .vshl, .vshr, .vsar, .vsmin, .vsmax, .vumin, .vumax => {
                 const y: Val = switch (i.op) {
                     .vshl, .vshr, .vsar => blk: {
                         var r = zero;
@@ -1465,6 +1533,10 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
                     .vand => .@"and",
                     .vorr => .@"or",
                     .veor => .xor,
+                    .vsmin => .smin,
+                    .vsmax => .smax,
+                    .vumin => .umin,
+                    .vumax => .umax,
                     .vshl => .shl,
                     .vshr => .shr,
                     else => .sar,

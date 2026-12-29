@@ -44,6 +44,14 @@
 //!                                                successor its entry numbers, any other one to successor 0.
 //!                                                `optimize` turns it into comparisons (switches.sig) unless
 //!                                                `Options.tables` says that the processor knows it
+//!   smin..umax       x         y        -        the smaller or greater of each pair of lanes
+//!   mask             x         y        -        in each lane all bits, or none, as `x cc y` holds. ty: the
+//!                                                operands' vector type. cc: .eq and .sgt for integers; .eq, .ult
+//!                                                and .ule for floats, none of which holds for a NaN
+//!   blend            mask      x        y        in each lane x where the mask is set, else y. The mask may
+//!                                                come from lanes of another type of the same size
+//!                                                These six are for vectors only, and only `vector.run` makes
+//!                                                them, for processors with `Options.masks`
 //!   ret              -         -        -        aux: extra index: count, then (value, location) pairs
 //!                                                imm != 0: a tail call. After everything a return does the
 //!                                                processor jumps instead: 1: to the symbol `info`, 2: to the
@@ -248,6 +256,13 @@ pub const Op = enum(u8) {
     msub, // c - a * b
     // control
     table,
+    // vectors, per lane
+    smin,
+    smax,
+    umin,
+    umax,
+    mask,
+    blend,
 
     pub fn isTerm(op: Op) bool {
         return switch (op) {
@@ -257,7 +272,7 @@ pub const Op = enum(u8) {
     }
     pub fn commutes(op: Op) bool {
         return switch (op) {
-            .add, .mul, .@"and", .@"or", .xor, .mulhu, .mulhs, .fadd, .fmul => true,
+            .add, .mul, .@"and", .@"or", .xor, .mulhu, .mulhs, .fadd, .fmul, .smin, .smax, .umin, .umax => true,
             else => false,
         };
     }
