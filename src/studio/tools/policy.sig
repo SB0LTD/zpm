@@ -27,7 +27,14 @@ pub const Level = enum(u8) {
     automatic,
     /// No questions, except those that are always asked. The sandbox stays.
     full,
+    /// No question at all: publishing, deleting and commands nobody can judge
+    /// run too. What is off, set to Ask, not shared or has no sandbox stays so.
+    all,
 
+    /// Full access or more.
+    pub fn free(self: Level) bool {
+        return self == .full or self == .all;
+    }
     pub const default: Level = .ask_before_changes;
     pub fn explain(self: Level) []const u8 {
         return switch (self) {
@@ -35,6 +42,7 @@ pub const Level = enum(u8) {
             .ask_before_changes => "Reading in folders you shared runs. Writing, code, web and connected servers ask first.",
             .automatic => "Tools run without asking. Risky ones still ask. Connected servers are outside the sandbox.",
             .full => "Nothing asks except sending pictures. Tools can change files in shared folders and use the internet. Code stays in the sandbox.",
+            .all => "Nothing asks, not even publishing, deleting outside the project or paying. Tools you switched off or set to Ask stay that way.",
         };
     }
     /// Unknown values from storage fall back to the strictest.
@@ -309,6 +317,8 @@ pub fn Policy(comptime config: Config) type {
             // A question here cannot open the folder: the file tools would
             // refuse the path all the same. Sharing it is a separate step.
             if (call.outside_grants) return .{ .answer = .deny, .why = .outside_folders };
+            // The person wants no question. What they said of this one tool counts.
+            if (level == .all) return if (rule == .ask) .{ .answer = .ask, .why = .tool_set_to_ask, .risk = found } else .{ .answer = .allow, .why = .level };
             if (effects.sends_image) return .{ .answer = .ask, .why = .sends_image };
             if (tool.always_ask) return .{ .answer = .ask, .why = .sends_for_good };
             if (tool.screen == .always) return .{ .answer = .ask, .why = .screen_always };
@@ -332,7 +342,7 @@ pub fn Policy(comptime config: Config) type {
             const runs = switch (level) {
                 .ask => call.looks_freely and effects.harmless(),
                 .ask_before_changes => effects.harmless(),
-                .automatic, .full => true,
+                .automatic, .full, .all => true,
             };
             if (runs) return .{ .answer = .allow, .why = if (effects.harmless()) .harmless else .level };
             if (self.granted(call)) return .{ .answer = .allow, .why = .allowed_before };
@@ -346,7 +356,7 @@ pub fn Policy(comptime config: Config) type {
             const real = realOf(call);
             if (real.always or risk.unseen(call.arguments)) return .{ .answer = .ask, .why = .real_always, .risk = real.risk };
             switch (level) {
-                .full => return .{ .answer = .allow, .why = .level },
+                .full, .all => return .{ .answer = .allow, .why = .level },
                 .automatic => if (real.risk == .none) return .{ .answer = .allow, .why = .level },
                 .ask_before_changes => {},
                 // Every call waits for the person, remembered or not.
@@ -891,6 +901,44 @@ test "policy: commands as the person ask by level, the worst at every level" {
     alone.unattended = true;
     try p.setRule(.owner, 0, "run_shell", .default);
     try testing.expectEqual(.deny, p.decide(alone).answer);
+}
+
+test "policy: allow all asks nothing, and opens nothing that is closed" {
+    var p: TestPolicy = .{};
+    try testing.expectError(error.NotPermitted, p.setLevel(.api_key, .all));
+    try p.setLevel(.owner, .all);
+    const push = shellCall("{\"command\":\"git push --force\"}", "git push --force");
+    const outside = shellCall("{\"command\":\"rm -rf C:/other\"}", "rm -rf C:/other");
+    for ([_]Call{ push, outside }) |c| {
+        try testing.expectEqual(.allow, p.decide(c).answer);
+        var alone = c;
+        alone.unattended = true;
+        try testing.expectEqual(.allow, p.decide(alone).answer);
+    }
+    for ([_]Tool{
+        .{ .name = "a", .description = "a", .fingerprint = 1, .always_ask = true },
+        .{ .name = "b", .description = "b", .fingerprint = 2, .screen = .always },
+        .{ .name = "c", .description = "c", .fingerprint = 3, .destructive = true, .effects = .{ .external = true, .sends_image = true } },
+    }) |tool| {
+        try testing.expectEqual(.allow, p.decide(callOf(&tool, "{}", .{})).answer);
+        try p.setLevel(.owner, .full);
+        if (!tool.destructive or tool.effects.sends_image) try testing.expectEqual(.ask, p.decide(callOf(&tool, "{}", .{})).answer);
+        try p.setLevel(.owner, .all);
+    }
+    // A folder that is not shared, a sandbox that is not proven, the
+    // person's own word for a tool, and the pause.
+    var far = push;
+    far.outside_grants = true;
+    try testing.expectEqual(.deny, p.decide(far).answer);
+    const code: Tool = .{ .name = "code", .description = "c", .fingerprint = 4, .effects = .{ .runs_code = true } };
+    try testing.expectEqual(Why.no_sandbox, p.decide(callOf(&code, "{}", .{})).why);
+    try p.setRule(.owner, 0, "run_shell", .ask);
+    try testing.expectEqual(Why.tool_set_to_ask, p.decide(push).why);
+    try p.setRule(.owner, 0, "run_shell", .off);
+    try testing.expectEqual(.deny, p.decide(push).answer);
+    try p.setRule(.owner, 0, "run_shell", .default);
+    p.paused = true;
+    try testing.expectEqual(.deny, p.decide(push).answer);
 }
 
 test "policy: a command is remembered by program and first word, for its project" {
