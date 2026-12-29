@@ -795,7 +795,9 @@ test "a function that needs more than SSE2 is refused" {
         }
     };
     const in: testing.Inputs = @splat(0);
-    try std.testing.expectError(error.Unsupported, runOne(T.body, .{}, in));
+    var what: ir.Op = .nop;
+    try std.testing.expectError(error.Unsupported, runOne(T.body, .{ .refused = &what }, in));
+    try std.testing.expectEqual(ir.Op.fround, what);
     var some = in;
     some[5] = @bitCast(@as(f64, 1.5));
     // The simulated processor has no roundsd: that it was asked for is enough.

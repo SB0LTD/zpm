@@ -54,7 +54,14 @@ pub const Config = struct {
     naked: bool = false,
     /// How each symbol is reached; those past the end are absolute.
     how: []const as.How = &.{},
+    /// Receives the operation there is no code for when the function is refused because of one.
+    refused: ?*ir.Op = null,
 
+    fn refuse(c: *const Config, op: ir.Op, e: anyerror) void {
+        if (e == error.Unsupported) if (c.refused) |p| {
+            p.* = op;
+        };
+    }
     fn reach(c: *const Config, sym: u32) as.How {
         return if (sym < c.how.len) c.how[sym] else .absolute;
     }
@@ -200,7 +207,11 @@ pub fn select(f: *Func, s: *Scratch, conf: *const Config) Error!void {
         var v = f.blocks[b].first;
         while (v != none) {
             const nx = f.insts[v].next;
-            try legal(f, v, conf);
+            const op = f.insts[v].op;
+            legal(f, v, conf) catch |e| {
+                conf.refuse(op, e);
+                return e;
+            };
             v = nx;
         }
     }
@@ -209,7 +220,11 @@ pub fn select(f: *Func, s: *Scratch, conf: *const Config) Error!void {
     for (f.rpo[0..f.nr]) |b| {
         var v = f.blocks[b].last;
         while (v != none) {
-            try lower(f, v, uses);
+            const op = f.insts[v].op;
+            lower(f, v, uses) catch |e| {
+                conf.refuse(op, e);
+                return e;
+            };
             // Read now: folding may have removed the instruction in front.
             v = f.insts[v].prev;
         }
@@ -1345,7 +1360,10 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
             if (f.insts[v].loc != 0) e.loc = f.insts[v].loc;
-            try e.inst(v);
+            e.inst(v) catch |x| {
+                conf.refuse(f.insts[v].op, x);
+                return x;
+            };
         }
         const t = &f.insts[f.term(b)];
         if (t.op != .br and t.op != .brcc) continue;
