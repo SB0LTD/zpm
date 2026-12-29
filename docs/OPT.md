@@ -49,8 +49,12 @@ for into calls, driven by what the processor says it can do (`Ctx.Can`):
   `Air.Legalize`.
 - Inline assembly is a `.call` whose symbol is `Sym.assembly`: arguments and results in the
   registers that the constraints name, or free ones of `AsmRegisters`, and the clobbers of the
-  text as the call's. The processor writes the text where the call would be. Up to two outputs,
-  each in a register.
+  text as the call's. The processor writes the text where the call would be. A processor
+  that sets `AsmRegisters.memory` gets operands in memory as `reg.mem`: the register holds their
+  address. One that sets `saves` gets more than two outputs: after the text it stores those with
+  `reg.save` that far behind the address in the register `Assembly.save_at`.
+- Atomics of 16 bytes are `Sym.cas16` on x86-64 (`lock cmpxchg16b`) and calls of compiler_rt
+  (`__atomic_*_16`) elsewhere, the same as the older ARM64 backend makes.
 - `@breakpoint` is a call of `Sym.breakpoint` that changes no register.
 - A thread-local variable is the address of `Sym.tls`; the processor adds what its system needs.
 - In a function with the calling convention `naked` the processor writes no prologue.
@@ -73,6 +77,13 @@ A processor describes them in two places of the front end:
 `@cVaArg` asks the same `convention` where a lone variable argument of the type would be, so
 arguments passed by address and structures in several registers need nothing more.
 
+### Tail calls
+
+`Ctx.tail` is the register in which a processor takes the target of an indirect tail call; null:
+calls that must be tail calls are refused. In the IR such a call is a `ret` with `imm` 1 or 2 whose
+pairs are the arguments (ir.sig). It needs no more room on the stack than this function's own
+arguments took, and no argument in this function's frame; anything else is refused with the reason.
+
 ### Error return traces
 
 `Ctx.trace` names the register that the address of the trace travels in, between functions with the
@@ -80,6 +91,15 @@ compiler's own convention: one that no argument of theirs uses. A register that 
 nothing else (x28 on ARM64). One that they do not keep is given back on every return, with
 `back = true` (r9 on x86-64, as the older backend does). `src/target.sig` lists the backends that
 support traces.
+
+## Branches with many successors
+
+`table` ends a block with an index and a list of entries, each the number of one of its successors;
+an index past the last entry goes to successor 0. Successors of such a block are not in
+`Block.succ`: ask `Func.succs`, which knows every block. A processor file says `Options.tables` when
+it can emit one. For all others `switches.lower` makes comparisons of it before anything else runs,
+so they never see the operation. x86-64 emits `jump_table` and one `jump_entry` per entry, which the
+sink turns into a table of addresses or a row of jumps; ARM64 jumps into a row of `b`.
 
 ## Tests
 
@@ -92,5 +112,4 @@ on memory and on every call. Every program goes through both processors. `sig bu
 - Other processors than x86-64 and ARM64.
 - Vector shifts by amounts that differ, vector comparisons, minimum/maximum of integers; vector
   loops with more than one block.
-- Jump tables: a block has two successors, so a `switch` is a tree of comparisons.
 - 128-bit values: the front end splits an integer into two halves. There is no 16-byte atomic.

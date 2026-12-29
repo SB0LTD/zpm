@@ -25,6 +25,6 @@ pub fn write(f: *const ir.Func, w: *std.Io.Writer) std.Io.Writer.Error!void {
             if (i.flags.@"volatile") try w.writeAll(" volatile");
             try w.writeAll("\n");
         }
-        for (blk.succ) |t| if (t != none) try w.print("  -> b{d}\n", .{t});
+        for (f.succs(b)) |t| try w.print("  -> b{d}\n", .{t});
     }
 }

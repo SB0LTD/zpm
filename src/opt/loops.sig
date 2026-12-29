@@ -85,7 +85,7 @@ pub fn rotate(f: *Func, s: *Scratch) Error!bool {
         f.blocks[c].hint = f.blocks[h].hint;
         for (f.preds(h)) |p| {
             if (f.dominates(h, p)) continue;
-            for (&f.blocks[p].succ) |*q| if (q.* == h) {
+            for (f.succs(p)) |*q| if (q.* == h) {
                 q.* = c;
             };
         }
@@ -135,7 +135,7 @@ pub fn hoist(f: *Func, s: *Scratch) Error!bool {
             };
         }
         var pre = outside;
-        const split = f.blocks[outside].succ[1] != none;
+        const split = f.nsucc(outside) > 1;
         for (f.rpo[hi..f.nr]) |b| {
             if (!cfg.inLoop(f, h, b)) continue;
             var always = true;
@@ -166,7 +166,7 @@ pub fn hoist(f: *Func, s: *Scratch) Error!bool {
                     continue :next;
                 }
                 if (split and pre == outside) {
-                    pre = try cfg.splitEdge(f, outside, if (f.blocks[outside].succ[0] == h) 0 else 1);
+                    pre = try cfg.splitEdge(f, outside, cfg.edgeTo(f, outside, h));
                     added = true;
                     // It stands where the edge was.
                     f.blocks[pre].depth = f.blocks[outside].depth;

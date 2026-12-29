@@ -795,14 +795,15 @@ fn E(comptime Sink: type) type {
                 try e.put(.{ .op = .and_imm, .d = sp, .a = t0, .imm = -@as(i64, e.realign) });
             } else if (size != 0) try e.addImm(.i64, sp, sp, -size);
         }
-        fn leave(e: *Self) !void {
+        /// `last`: the return, or the jump of a tail call.
+        fn leave(e: *Self, last: M) !void {
             if (e.realign != 0) {
                 try e.addImm(.i64, sp, fp, -@as(i64, e.saved_size));
             } else if (e.size != 0) try e.addImm(.i64, sp, sp, e.size);
             try e.saves(false);
             if (e.record) try e.put(.{ .op = .ldp_post, .d = fp, .c = lr, .a = sp, .imm = 16 });
             if (e.conf.varargs) try e.put(.{ .op = .add_imm, .d = sp, .a = sp, .imm = args_size });
-            try e.put(.{ .op = .ret });
+            try e.put(last);
         }
         /// Saves or restores in pairs of one kind.
         fn saves(e: *Self, save: bool) !void {
@@ -922,7 +923,7 @@ fn E(comptime Sink: type) type {
             const d = e.r.reg[v];
             const ty = i.ty;
             switch (i.op) {
-                .nop, .phi, .param, .callres, .slot, .br, .brcc, .unreach => {},
+                .nop, .phi, .param, .callres, .slot, .br, .brcc, .table, .unreach => {},
                 .iconst => {
                     if (d == ra.no_reg) return;
                     if (!ty.isSse()) return e.movImm(d, ty, i.imm);
@@ -1166,10 +1167,20 @@ fn E(comptime Sink: type) type {
                 .ret => {
                     const ar = f.rets(v);
                     var k: usize = 0;
-                    while (k < ar.len) : (k += 2) try e.move(.{ .reg = ra.regOf(Target, ar[k + 1]) }, ar[k], emit.spillTy(f.insts[ar[k]].ty));
+                    while (k < ar.len) : (k += 2) {
+                        const loc: ir.Loc = @bitCast(ar[k + 1]);
+                        const at = f.insts[ar[k]].ty;
+                        if (loc.kind == .stack) {
+                            // Of a tail call: where this function's own arguments came.
+                            if (e.conf.varargs) return error.Unsupported;
+                            try e.move(.{ .mem = .{ .base = fp, .disp = 16 + @as(i32, @intCast(loc.n)) } }, ar[k], at);
+                        } else try e.move(.{ .reg = ra.regOf(Target, ar[k + 1]) }, ar[k], emit.spillTy(at));
+                    }
                     try e.flush();
+                    // The target came in the link register, which gets its old value back now.
+                    if (i.imm == 2) try e.copy(.i64, t0, lr);
                     try e.rest();
-                    try e.leave();
+                    try e.leave(if (i.imm == 1) .{ .op = .tail, .aux = i.info } else if (i.imm == 2) .{ .op = .br, .a = t0 } else .{ .op = .ret });
                 },
                 .trap => try e.out(.{ .op = .brk, .imm = 0xf000 }),
                 else => return error.Unsupported,
@@ -1199,8 +1210,17 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
             const i = &f.insts[v];
-            count += if (i.op == .call or i.op == .ret) 24 else 1;
+            count += if (i.op == .call or i.op == .ret) 24 else if (i.op == .table) f.entries(v).len + 8 else 1;
             if (i.op == .frame or (i.op == .param and @as(ir.Loc, @bitCast(i.aux)).kind == .stack)) record = true;
+            if (i.op == .ret and i.imm != 0) {
+                // An indirect target passes through the link register.
+                if (i.imm == 2) record = true;
+                const ar = f.rets(v);
+                var j: usize = 0;
+                while (j < ar.len) : (j += 2) if (@as(ir.Loc, @bitCast(ar[j + 1])).kind == .stack) {
+                    record = true;
+                };
+            }
             if (i.op == .frame and i.imm == 2 and !conf.varargs) return error.Unsupported;
         }
     }
@@ -1243,6 +1263,24 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             try e.inst(v);
         }
         const t = &f.insts[f.term(b)];
+        if (t.op == .table) {
+            const to = f.succs(b);
+            for (to) |q| {
+                const p = f.blocks[q].first;
+                if (p != none and f.insts[p].op == .phi) return error.Unsupported;
+            }
+            const list = f.entries(f.term(b));
+            if (t.ty != .i64 or list.len > 4095) return error.Unsupported;
+            const a = try e.reg(t.a);
+            // The entries are jumps themselves: no data among the code, and nothing to load.
+            try e.out(.{ .op = .cmp_imm, .ty = .i64, .a = a, .imm = @intCast(list.len) });
+            try e.out(.{ .op = .bcond, .cc = as.cond(.uge, false), .aux = fwd[to[0]] });
+            try e.out(.{ .op = .adr, .d = t0, .imm = 12 });
+            try e.out(.{ .op = .add, .ty = .i64, .d = t0, .a = t0, .b = a, .shift = 2 });
+            try e.out(.{ .op = .br, .a = t0 });
+            for (list) |x| try e.out(.{ .op = .b, .aux = fwd[to[x]] });
+            continue;
+        }
         if (t.op != .br and t.op != .brcc) continue;
         var next: B = none;
         for (f.rpo[k + 1 .. f.nr]) |q| if (fwd[q] == q) {
@@ -1304,11 +1342,11 @@ pub const Words = struct {
                 p.nj += 1;
                 return p.word(0);
             },
-            .bl, .sym => {
+            .bl, .tail, .sym => {
                 if (p.nr == p.refs.len) return error.NoSpace;
                 p.refs[p.nr] = .{ .at = p.n, .m = m };
                 p.nr += 1;
-                for (0..if (m.op == .bl) 1 else if (m.aux < p.each.len) p.each[m.aux] else p.sym_words) |_| try p.word(0xd503201f);
+                for (0..if (m.op != .sym) 1 else if (m.aux < p.each.len) p.each[m.aux] else p.sym_words) |_| try p.word(0xd503201f);
                 return;
             },
             else => {},

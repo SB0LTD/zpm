@@ -265,6 +265,13 @@ pub fn interpret(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32, arm
                     b = f.blocks[b].succ[if (@as(u8, @truncate(a[0])) != 0) 0 else 1];
                     break :next;
                 },
+                .table => {
+                    const list = f.entries(v);
+                    const at = mask(a, i.ty)[0];
+                    from = b;
+                    b = f.succs(b)[if (at < list.len) list[@intCast(at)] else 0];
+                    break :next;
+                },
                 .ret => {
                     const x = f.rets(v)[0];
                     return .{ .ret = mask(val[x], f.insts[x].ty)[0], .trace = trace, .mem = m.b[0..globals].* };
@@ -465,6 +472,12 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: emit.Config, in: Inputs
             },
             .mfence => {},
             .jmp => pc = p.labels[i.aux],
+            .jump_table => {
+                const at = c.r[i.a][0];
+                if (at >= @as(u64, @intCast(i.imm)) or p.code[pc + at].op != .jump_entry) return error.BadRegister;
+                pc = p.labels[p.code[pc + at].aux];
+            },
+            .jump_entry => return error.Trap,
             .jcc => if (try c.test_(i.cc, i.float)) {
                 pc = p.labels[i.aux];
             },
@@ -754,8 +767,28 @@ const Gen = struct {
         try g.set(l.slot, l.ty, try g.expr(l.ty, d));
     }
     fn stmt(g: *Gen, depth: u32) ir.Error!void {
-        switch (g.r.uintLessThan(u32, if (depth == 0) 7 else 13)) {
+        switch (g.r.uintLessThan(u32, if (depth == 0) 7 else 14)) {
             11, 12 => try g.array(),
+            13 => {
+                // Successor 0 for what is outside, and up to five others.
+                const n = 1 + g.r.uintLessThan(u32, 6);
+                const list = 1 + g.r.uintLessThan(u32, 20);
+                const small = try g.add(.{ .op = .@"and", .ty = .i64, .a = try g.expr(.i64, 2), .b = try g.con(.i64, 31) });
+                const at = try g.f.newExtra(2 + n + list);
+                g.f.extra[at] = n;
+                g.f.extra[at + 1] = list;
+                const first = g.f.nb;
+                for (0..n) |k| g.f.extra[at + 2 + k] = try g.f.newBlock();
+                for (0..list) |k| g.f.extra[at + 2 + n + k] = g.r.uintLessThan(u32, n);
+                const end = try g.f.newBlock();
+                _ = try g.add(.{ .op = .table, .ty = .i64, .a = small, .aux = at });
+                for (0..n) |k| {
+                    g.b = @intCast(first + k);
+                    if (g.r.uintLessThan(u32, 4) != 0) try g.assign(2);
+                    try g.goto(end);
+                }
+                g.b = end;
+            },
             0...3 => try g.assign(3),
             4, 5 => {
                 const ty = g.anyType();
@@ -980,7 +1013,7 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *Stats, verbose: ?*std.Io.Wr
         }
     };
     const avx = !arm and r.boolean();
-    try opt.optimizeWith(&f, &s, .{ .bytes = if (avx) 32 else 16, .mul32 = true, .small = avx }, Watch{ .f = &f, .s = &s, .in = &in, .want = &want, .w = verbose, .stats = stats, .arm = arm });
+    try opt.optimizeWith(&f, &s, .{ .bytes = if (avx) 32 else 16, .mul32 = true, .small = avx, .tables = seed % 4 != 0 }, Watch{ .f = &f, .s = &s, .in = &in, .want = &want, .w = verbose, .stats = stats, .arm = arm });
     stats.pass = "code generation";
     for (f.insts[0..f.n]) |*i| if (i.op == .load and i.ty.isVec() and i.b != none and i.block != none) {
         stats.vectors += 1;
@@ -1265,6 +1298,13 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
             },
             .dmb => {},
             .b => pc = jump,
+            // By instructions, not words: only the entries of a table are counted this way.
+            .adr => try c.set(i.d, .i64, 4 * here + imm),
+            .br => {
+                pc = c.r[i.a][0] / 4;
+                if (pc >= p.n or p.code[pc].op != .b) return error.BadRegister;
+            },
+            .tail => return error.Unsupported,
             .bcond => if (try c.is(i.cc)) {
                 pc = jump;
             },
@@ -1560,6 +1600,46 @@ test "the arguments of a variadic function lie in a row on ARM64" {
             9 => try std.testing.expectEqual(99, @as(u32, @truncate(got))),
             else => try std.testing.expectEqual(@as(u64, 0xdead_0000_beef_0001) *% (k + 3), got),
         }
+    }
+}
+test "a tail call gives its frame back and jumps on ARM64" {
+    for ([_]bool{ false, true }) |indirect| {
+        var s: ir.Scratch = .{ .mem = &test_mem };
+        var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
+        const b = try f.newBlock();
+        const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.gp(0) });
+        const y = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.gp(1) });
+        const z = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.stack(0) });
+        // The two registers and the place on the stack change places in a circle.
+        const pairs: []const u32 = if (indirect)
+            &.{ 4, x, ir.Loc.gp(1), y, ir.Loc.stack(0), z, ir.Loc.gp(0), z, ir.Loc.gp(30) }
+        else
+            &.{ 3, x, ir.Loc.gp(1), y, ir.Loc.stack(0), z, ir.Loc.gp(0) };
+        const n = try f.newExtra(@intCast(pairs.len));
+        @memcpy(f.extra[n..][0..pairs.len], pairs);
+        _ = try f.append(b, .{ .op = .ret, .aux = n, .imm = if (indirect) 2 else 1, .info = if (indirect) none else 5 });
+        try opt.optimize(&f, &s, .{});
+        var w: opt.arm64.Words = .{
+            .w = try s.take(u32, 200),
+            .labels = try s.fill(u32, 40, none),
+            .jumps = try s.take(opt.arm64.Words.Jump, 10),
+            .refs = try s.take(opt.arm64.Words.Ref, 10),
+            .sym_words = 2,
+        };
+        try opt.arm64.generate(&f, &s, .{}, &w);
+        try w.finish();
+        // ldp x29, x30, [sp], #16 is the end of the epilogue.
+        try std.testing.expectEqual(0xa8c17bfd, w.w[w.n - 2]);
+        if (indirect) {
+            try std.testing.expectEqual(0xd61f0200, w.w[w.n - 1]);
+        } else {
+            try std.testing.expectEqual(1, w.nr);
+            try std.testing.expectEqual(w.n - 1, w.refs[0].at);
+            try std.testing.expectEqual(5, w.refs[0].m.aux);
+        }
+        var stores: u32 = 0;
+        for (w.w[0..w.n]) |o| stores += @intFromBool(o & 0xffff_ffe0 == 0xf900_0ba0); // str x?, [x29, #16]
+        try std.testing.expectEqual(1, stores);
     }
 }
 test "a slot read whole and in halves becomes values" {
