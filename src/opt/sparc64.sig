@@ -1580,8 +1580,9 @@ pub const Code = struct {
             else => as.fits(by, 21),
         };
     }
-    /// Instructions that can wait until after the jump behind them.
-    fn fill(p: *Code) Error!void {
+    /// Instructions that can wait until after the jump behind them. Needs `m`, `labels` and, as
+    /// room, `size`; for those who write the text themselves.
+    pub fn fill(p: *Code) Error!void {
         const list = p.m[0..p.n];
         // Where a jump lands nothing may be missing.
         const landing = p.size[0..p.n];
