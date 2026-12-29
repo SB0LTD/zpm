@@ -13,8 +13,10 @@ const base = @import("base.sig");
 const lex = @import("lex.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const lookup = @import("lookup.sig");
 const parser = @import("parser.sig");
 const decls = @import("decl.sig");
+const lambdas = @import("lambda.sig");
 const exprs = @import("expr.sig");
 const stmts = @import("stmt.sig");
 const classes = @import("class.sig");
@@ -41,7 +43,7 @@ pub const max_params = 64;
 
 // ---- headers ----
 
-const Header = struct { params: u32, count: u32, scope: u32, requires: Range = .{} };
+pub const Header = struct { params: u32, count: u32, scope: u32, requires: Range = .{} };
 
 fn depthAround(p: *const Parser) u32 {
     // Bound headers count too: a member template's parameters are one level deeper.
@@ -53,7 +55,7 @@ fn depthAround(p: *const Parser) u32 {
 
 /// `<class T, int N = 3, class... Ts>` and a requires-clause; the names are declared in a new
 /// scope, which becomes the parser's.
-fn header(p: *Parser) Error!Header {
+pub fn header(p: *Parser) Error!Header {
     const u = p.u;
     const depth = depthAround(p);
     try p.expect(.less);
@@ -228,9 +230,173 @@ pub fn declaration(p: *Parser, access: unit.Access) Error!void {
         }
         return p.next();
     }
-    if (outsideName(p)) return outside(p, h, start);
+    var autos: [max_params]u32 = undefined;
+    if (outsideName(p)) {
+        if (try autosAhead(p, &autos) != 0) return p.unsupported("'auto' parameters of a member defined outside of its class template are not supported yet");
+        return outside(p, h, start);
+    }
     if (classAhead(p)) |at| return class(p, h, outer, access, at);
-    return functionOrVariable(p, h, outer, access);
+    return functionOrVariable(p, (try invent(p, h)).?, outer, access);
+}
+
+// ---- `auto` parameters ----
+
+/// `void f(auto x)`: a function template whose header is not written. False, and nothing read, when no
+/// parameter is `auto`.
+pub fn abbreviated(p: *Parser, access: unit.Access) Error!bool {
+    var autos: [max_params]u32 = undefined;
+    if (try autosAhead(p, &autos) == 0) return false;
+    const outer = p.scope;
+    const late = p.late.len;
+    const unbound = p.unbound;
+    defer {
+        p.scope = outer;
+        p.unbound = unbound;
+        p.late.len = late;
+    }
+    p.unbound += 1;
+    const h = (try invent(p, null)).?;
+    if (outsideName(p)) return p.unsupported("'auto' parameters of a member defined outside of its class template are not supported yet");
+    try functionOrVariable(p, h, outer, access);
+    return true;
+}
+
+/// Finds the `auto` of the parameters of the function declared here, inside the first brackets. Those of a parameter that is itself a function are not among them.
+fn autosAhead(p: *const Parser, out: *[max_params]u32) Error!usize {
+    const ts = p.u.tokens;
+    var n: usize = 0;
+    var depth: u32 = 0;
+    // Parentheses that belong to a word: `decltype(...)`.
+    var skipped: u32 = none;
+    // In a default argument.
+    var given = false;
+    var i = p.pos;
+    while (i < ts.len) : (i += 1) switch (ts[i].kind) {
+        .l_paren => {
+            const word = i > 0 and switch (ts[i - 1].kind) {
+                .kw_decltype, .kw_noexcept, .kw_explicit, .kw_alignas, .kw___attribute__, .kw_requires, .kw___typeof__ => true,
+                else => false,
+            };
+            if (word and skipped == none) skipped = depth;
+            depth += 1;
+        },
+        .l_square => {
+            // `T x([](auto y) {})`: an argument, no parameter.
+            if (depth != 0 and !given and skipped == none and (ts[i - 1].kind == .l_paren or ts[i - 1].kind == .comma) and i + 1 < ts.len and ts[i + 1].kind != .l_square) return 0;
+            depth += 1;
+        },
+        .l_brace => {
+            if (depth == 0) return n;
+            depth += 1;
+        },
+        .r_paren, .r_square, .r_brace => {
+            if (depth == 0) return n;
+            depth -= 1;
+            if (skipped == depth) skipped = none;
+            if (depth == 0) given = false;
+        },
+        .equal => if (depth == 0) return n else if (depth == 1) {
+            given = true;
+        },
+        .comma => if (depth == 1) {
+            given = false;
+        },
+        .semi, .eof => return n,
+        .arrow, .colon => if (depth == 0) return n,
+        .kw_auto => if (depth == 1 and !given and skipped == none) {
+            if (n == out.len) return error.NoSpace;
+            out[n] = i;
+            n += 1;
+        },
+        else => {},
+    };
+    return n;
+}
+
+/// The name of the parameter made for the `auto` at token `i`: no name of a program.
+fn autoName(p: *Parser, i: u32) Error!base.Sym {
+    var buf: [32]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "auto@{d}", .{i}) catch return error.NoSpace;
+    return p.u.symbols.intern(s);
+}
+
+/// Header `old`, or a new one, with a type parameter more for every `auto` parameter of the
+/// function that is declared next. Null when there is neither.
+pub fn invent(p: *Parser, old: ?Header) Error!?Header {
+    const u = p.u;
+    var autos: [max_params]u32 = undefined;
+    const n = try autosAhead(p, &autos);
+    if (n == 0) return old;
+    const depth = if (old != null and old.?.count != 0) u.template_params.at(old.?.params).depth else depthAround(p);
+    var h: Header = old orelse .{ .params = 0, .count = 0, .scope = try u.newScope(.template, p.scope, none) };
+    p.scope = h.scope;
+    var buf: [max_params]unit.TemplateParam = undefined;
+    var count: u32 = h.count;
+    if (count + n > buf.len) return error.NoSpace;
+    for (0..count) |i| buf[i] = u.template_params.at(h.params + @as(u32, @intCast(i))).*;
+    for (autos[0..n]) |at| {
+        var after = at + 1;
+        while (true) : (after += 1) switch (u.tokens[after].kind) {
+            .amp, .amp_amp, .star, .kw_const, .kw_volatile => {},
+            else => break,
+        };
+        const pack = u.tokens[after].kind == .ellipsis;
+        const d = try u.declare(.{
+            .kind = .template_param,
+            .name = try autoName(p, at),
+            .loc = u.tokens[at].loc,
+            .scope = h.scope,
+            .ty = try u.types.param(depth, count, pack),
+        });
+        buf[count] = .{ .kind = .type, .depth = depth, .index = count, .pack = pack, .decl = d, .constraint = conceptBefore(p, at) };
+        count += 1;
+    }
+    const first = try u.template_params.addAll(buf[0..count]);
+    for (0..count) |k| {
+        const i = first + @as(u32, @intCast(k));
+        const x = u.template_params.at(i);
+        u.decl(x.decl).x = i;
+        if (!x.default.empty()) x.default_header = first;
+    }
+    h.params = first;
+    h.count = count;
+    return h;
+}
+
+/// `C<int>` of `C<int> auto x`: its tokens, or none.
+fn conceptBefore(p: *const Parser, at: u32) Range {
+    const ts = p.u.tokens;
+    var i = at;
+    if (ts[i - 1].kind == .greater) {
+        var depth: u32 = 0;
+        while (i > p.pos) {
+            i -= 1;
+            if (ts[i].kind == .greater) depth += 1;
+            if (ts[i].kind == .less) {
+                depth -= 1;
+                if (depth == 0) break;
+            }
+        }
+    }
+    if (ts[i - 1].kind != .ident) return .{};
+    i -= 1;
+    while (ts[i - 1].kind == .colon_colon) {
+        i -= 1;
+        if (ts[i - 1].kind == .ident) i -= 1;
+    }
+    return .{ .start = i, .end = at };
+}
+
+/// What the `auto` between token `from` and here stands for.
+pub fn autoParameter(p: *Parser, from: u32) Error!Type {
+    const u = p.u;
+    var i = from;
+    while (i < p.pos and u.tokens[i].kind != .kw_auto) i += 1;
+    const f = try lookup.unqualified(u, p.scope, try autoName(p, i), lookup.no_limit, .any);
+    const d = f.one(u);
+    u.stack.len = f.mark;
+    if (d == none) return p.failAt(u.tokens[i].loc, "an 'auto' parameter here is not supported yet", none);
+    return (try p.typeOfDecl(d)).?;
 }
 
 /// At a class-key: whether a class template is declared here (and not a function that returns
@@ -326,7 +492,7 @@ fn isOutside(p: *Parser, start: u32) bool {
     return false;
 }
 
-fn newTemplate(p: *Parser, h: Header, scope: u32, lexical: u32, name: Sym, where: u32, access: unit.Access, t: unit.Template) Error!u32 {
+pub fn newTemplate(p: *Parser, h: Header, scope: u32, lexical: u32, name: Sym, where: u32, access: unit.Access, t: unit.Template) Error!u32 {
     const u = p.u;
     var x = t;
     x.params = h.params;
@@ -549,6 +715,7 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
         const o = u.templateOf(x);
         if (o.pattern == none or o.nparams != h.count or u.decl(o.pattern).kind != .function) continue;
         if (!sameTemplateSignature(p, o.pattern, f) or !sameTokens(p, o.requires, h.requires) or !sameTokens(p, u.funcOf(o.pattern).requires_tokens, own.requires_tokens)) continue;
+        if (!sameConstraints(p, o.params, h.params, h.count)) continue;
         // Default arguments given before.
         for (u.paramsOf(o.pattern), u.paramsOf(f)) |a1, b1| {
             const y = u.decl(a1);
@@ -586,6 +753,15 @@ fn sameTemplateSignature(p: *const Parser, a: u32, b: u32) bool {
 }
 
 /// Constraints are the same when they are spelled the same.
+/// `integral T` and `class T` are different parameters.
+fn sameConstraints(p: *const Parser, a: u32, b: u32, n: u32) bool {
+    for (0..n) |i| {
+        const k: u32 = @intCast(i);
+        if (!sameTokens(p, p.u.template_params.at(a + k).constraint, p.u.template_params.at(b + k).constraint)) return false;
+    }
+    return true;
+}
+
 fn sameTokens(p: *const Parser, a: Range, b: Range) bool {
     if (a.end - a.start != b.end - b.start) return false;
     for (p.u.tokens[a.start..a.end], p.u.tokens[b.start..b.end]) |x, y| if (x.kind != y.kind or x.sym != y.sym) return false;
@@ -1138,6 +1314,7 @@ fn clean(p: *Parser, scope: u32) void {
     p.enterScope(scope);
     p.unbound = 0;
     p.unevaluated = 0;
+    p.lambda = none;
     p.class = none;
     p.function = none;
     p.this_type = types.no_type;
@@ -1201,10 +1378,15 @@ pub fn functionFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!u32 {
     clean(p, scope);
     p.depth += 1;
     p.pos = x.tokens.start;
-    const s = try decls.specifiers(p, p.class != none);
-    const ty = if (s.ty == types.no_type) Type.basic(.void) else s.ty;
-    const d = try decls.declarator(p, ty, .named);
-    var spec = s;
+    var spec: decls.Spec = .{};
+    var d: decls.Declarator = .{ .ty = .basic(.void) };
+    const k = u.memberOf(t);
+    if (k != null and u.classOf(k.?).lambda) {
+        try lambdas.head(p, &spec, &d);
+    } else {
+        spec = try decls.specifiers(p, p.class != none);
+        d = try decls.declarator(p, if (spec.ty == types.no_type) .basic(.void) else spec.ty, .named);
+    }
     try decls.attributes(p, &spec.attributes);
     while (p.at(.ident)) p.next();
     if (u.types.kind(d.ty) != .func) return p.failAt(where, "with these arguments '{s}' is no function", u.decl(t).name);

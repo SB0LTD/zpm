@@ -13,6 +13,7 @@ const lookup = @import("lookup.sig");
 const parser = @import("parser.sig");
 const decls = @import("decl.sig");
 const template = @import("template.sig");
+const lambdas = @import("lambda.sig");
 const traits = @import("traits.sig");
 const check = @import("check.sig");
 const constant = @import("constant.sig");
@@ -584,7 +585,7 @@ fn readPrimary(p: *Parser) Error!u32 {
             return thisTree(p, where);
         },
         .l_paren => return readParen(p),
-        .l_square => return p.unsupported("lambdas are not supported yet"),
+        .l_square => return lambdas.expression(p),
         .kw_requires => return traits.requiresExpression(p),
         .kw_typeid => {
             p.next();
@@ -715,6 +716,7 @@ fn simpleType(p: *Parser, k: Kind) Error!?Type {
 }
 
 pub fn thisTree(p: *Parser, where: u32) Error!u32 {
+    if (try lambdas.this(p, where)) |e| return e;
     return p.over(.this, where, &.{}, .{ .op = .this, .ty = p.this_type });
 }
 
@@ -812,6 +814,7 @@ fn nameTree(p: *Parser, n: *const parser.Name, address: bool) Error!u32 {
     const x = u.decl(d);
     // A constant template argument stands for its value.
     if (x.kind == .variable and x.a == template.bound_value) return copyOf(p, x.init, where);
+    if (try lambdas.variable(p, d, where)) |e| return e;
     return p.over(.name, where, &.{}, .{ .op = .name, .a = d, .ty = u.types.deref(x.ty), .category = .lvalue, .flags = .{ .qualified = n.qualified } });
 }
 
@@ -892,7 +895,7 @@ fn foldOperand(p: *Parser) Error!?u32 {
     const u = p.u;
     const m = p.mark();
     const outer = p.pack;
-    p.pack = .{ .bound = outer.bound };
+    p.pack = .{ .bound = outer.bound, .counting = true };
     u.log.quiet += 1;
     const counting = readCast(p);
     u.log.quiet -= 1;

@@ -53,6 +53,15 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
         const cv = u.types.node(u.decl(f).ty).cv;
         p.this_type = try u.types.pointer(try u.types.withCv(u.decl(p.class).ty, cv & 1 != 0, cv & 2 != 0));
     }
+    p.lambda = none;
+    if (p.class != none and u.classOf(p.class).lambda) {
+        // Names and `this` are those of the text around it.
+        const k = u.classOf(p.class);
+        p.lambda = p.class;
+        p.class = k.outer_class;
+        p.this_type = k.outer_this;
+        if (u.decl(f).from == none) p.pack.index = k.at_index;
+    }
     p.loops = 0;
     p.switches = 0;
     for (u.paramsOf(f)) |d| {

@@ -101,6 +101,8 @@ pub fn want(p: *Parser, d: u32) void {
     const u = p.u;
     if (u.log.quiet != 0 or p.unevaluated != 0 or u.decl(d).flags.wanted) return;
     u.decl(d).flags.wanted = true;
+    // A lambda as a pointer to a function: that calls the lambda.
+    if (u.decl(d).kind == .function and u.funcOf(d).role == .conversion and u.decl(d).a != none) want(p, u.decl(d).a);
     if (u.decl(d).kind != .function or u.funcOf(d).role != .constructor) return;
     // An object needs the vtable, and that the virtual functions.
     const c = u.memberOf(d) orelse return;

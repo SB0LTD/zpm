@@ -90,6 +90,8 @@ pub const Parser = struct {
     pack: Pack = .{},
     /// Inside sizeof, decltype, noexcept: the functions named there are not called.
     unevaluated: u32 = 0,
+    /// The lambda whose body is being read, or none.
+    lambda: u32 = none,
     /// #pragma pack: the alignment now, and those pushed.
     packing: u32 = 0,
     packing_stack: [32]u32 = undefined,
@@ -124,6 +126,8 @@ pub const Parser = struct {
         differ: bool = false,
         /// Bound packs exist in the scopes around.
         bound: u32 = 0,
+        /// Only the packs are looked for; what is read is thrown away.
+        counting: bool = false,
     };
 
     /// Something of a class that is read when the class is complete.
@@ -372,6 +376,7 @@ pub const Parser = struct {
         if (!p.dotsAhead()) return item(context, p);
         const outer = p.pack;
         // Quiet: an element of a pack that does not exist can make nonsense of the text.
+        p.pack.counting = true;
         p.u.log.quiet += 1;
         const first = item(context, p);
         p.u.log.quiet -= 1;
@@ -389,7 +394,7 @@ pub const Parser = struct {
         }
         // Count, then read once for each.
         p.back(m);
-        p.pack = .{ .bound = outer.bound };
+        p.pack = .{ .bound = outer.bound, .counting = true };
         p.u.log.quiet += 1;
         const counting = item(context, p);
         p.u.log.quiet -= 1;

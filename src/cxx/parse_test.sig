@@ -409,6 +409,70 @@ test "concepts" {
     try bad("template<class T> concept I = __is_integral(T); template<I T> struct S {}; S<double> s;", "");
 }
 
+test "lambdas" {
+    try good(
+        \\constexpr auto twice = [](int x) { return 2 * x; };
+        \\static_assert(twice(4) == 8 && [](int a, int b) { return a - b; }(5, 3) == 2);
+        \\int (*fp)(int) = twice;
+        \\int (*gp)(int) = +[](int x) { return x; };
+        \\struct Big { long a, b; int m; int get() const; };
+        \\int f(int n, Big big) {
+        \\    const int k = 7;
+        \\    auto none = [] { return k; };
+        \\    static_assert(sizeof(none) == 1);
+        \\    auto copy = [n, big] { return n + big.m + big.get(); };
+        \\    static_assert(sizeof(copy) == 32);
+        \\    auto ref = [&n] { n += 1; };
+        \\    static_assert(sizeof(ref) == sizeof(int *));
+        \\    auto all = [=]() mutable -> int { ++n; auto in = [&] { return n + big.m; }; return in(); };
+        \\    static_assert(sizeof(all) == 32);
+        \\    auto made = [x = n + 1, &y = big] { y.m = x; return x; };
+        \\    ref();
+        \\    return copy() + all() + made() + none();
+        \\}
+        \\struct S {
+        \\    int v;
+        \\    int by_this() { auto l = [this] { return ++v; }; return l(); }
+        \\    int by_default() { return [&] { return v + own(); }(); }
+        \\    int by_copy() const { return [*this] { return v; }(); }
+        \\    int own() { return 1; }
+        \\};
+        \\template<class T> T sum(T a, T b) { auto l = [&](T c) { return a + b + c; }; return l(1); }
+        \\int g() { return sum(1, 2) + static_cast<int>(sum(1.0, 2.0)); }
+        \\template<class... T> int each(T... x) { int n = 0; ([&] { n += x; }(), ...); auto l = [=] { return (0 + ... + x); }; return n + l(); }
+        \\int h() { return each(1, 'c', 2L); }
+    );
+    try bad("int f(int n) { return [] { return n; }(); }", "not captured");
+    try bad("int f(int n) { return [n] { return ++n; }(); }", "const");
+    try bad("int f(int n) { return [n, n] { return n; }(); }", "twice");
+    try bad("struct S { int v; int f() { return [] { return v; }(); } };", "not captured");
+    try symbol("inline int f() { return [](int x) { return x; }(1); } int g() { return f(); }", "operator()", "_ZZ1fvENKUliE_clEi");
+}
+
+test "auto parameters" {
+    try good(
+        \\constexpr auto less = [](const auto &a, const auto &b) { return a < b; };
+        \\static_assert(less(1, 2.5) && !less(3, 2));
+        \\auto rest = [](auto... x) { return sizeof...(x); };
+        \\auto n = rest(1, 'c', 2.0);
+        \\constexpr auto size = []<class T, int N>(const T (&)[N]) { return N; };
+        \\static_assert(size("abc") == 4);
+        \\constexpr int kind(auto x) { return sizeof(x); }
+        \\static_assert(kind('c') == 1 && kind(1) == 4);
+        \\template<class T> concept integral = __is_integral(T);
+        \\constexpr int which(auto) { return 1; }
+        \\constexpr int which(integral auto) { return 2; }
+        \\static_assert(which(1.0) == 1 && which(1) == 2);
+        \\int f(int k) { int unused = 0; auto add = [=](auto x) { return x + k; }; return add(1) + static_cast<int>(add(2.0)); }
+        \\struct S { int v; int all() { return [&](auto x) { return v + x; }(2); } bool same(const auto &o) const { return v == o.v; } };
+        \\bool g(S s) { return s.same(s); }
+        \\template<class T> constexpr int two(T, auto y) { return sizeof(T) + sizeof(y); }
+        \\static_assert(two('c', 1) == 5);
+    );
+    try symbol("void f(auto x) {} void g() { f(1); }", "f", "_Z1fIiEvT_");
+    try bad("int f(int n) { return [](auto x) { return x + n; }(1); }", "not captured");
+}
+
 test "statements" {
     try good(
         \\struct E { int code; };
@@ -445,7 +509,8 @@ test "names in the object file" {
 test "what is not supported is said" {
     try bad("int main() { __asm__(\"nop\"); }", "not supported");
     try bad("int f() { co_return 1; }", "not supported");
-    try bad("void f(auto x) {}", "not supported");
+    try bad("int g[2]; auto f() { return [g] { return 1; }; }", "");
+    try bad("void f() { int g[2]; auto h = [g] { return g[0]; }; }", "not supported");
     try bad("struct P { int a; constexpr P(int x) : a(x) {} }; constexpr P p(3); static_assert(p.a == 3);", "not supported");
     // Not taken for a failed substitution.
     try bad(

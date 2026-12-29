@@ -24,6 +24,7 @@ pub const constant = @import("constant.sig");
 pub const template = @import("template.sig");
 pub const deduce = @import("deduce.sig");
 pub const traits = @import("traits.sig");
+pub const lambda = @import("lambda.sig");
 
 test {
     _ = base;
@@ -48,6 +49,7 @@ test {
     _ = template;
     _ = deduce;
     _ = traits;
+    _ = lambda;
     _ = @import("pp_test.sig");
     _ = @import("parse_test.sig");
 }

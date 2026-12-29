@@ -102,6 +102,7 @@ pub const Decl = struct {
     /// Next with the same name in the same scope; next member of the scope.
     next: u32 = none,
     sibling: u32 = none,
+    /// Of a lambda's field `a` is what it captures (lambda.sig).
     a: u32 = none,
     b: u32 = none,
     /// Index in the list of its kind.
@@ -246,6 +247,16 @@ pub const Class = struct {
     /// Of a lambda: the number in its scope, its call operator, captures.
     number: u32 = 0,
     call: u32 = none,
+    default_capture: enum(u8) { none, copy, ref } = .none,
+    /// Where it stands: its tokens, scope and element of a pack; what was around its text.
+    at: u32 = none,
+    end: u32 = none,
+    at_scope: u32 = none,
+    at_index: u32 = none,
+    outer_lambda: u32 = none,
+    outer_function: u32 = none,
+    outer_class: u32 = none,
+    outer_this: Type = types.no_type,
     /// Of an instance: the template (or partial specialization) its text is from, the scope with
     /// its arguments, and the last definition of a member that has been read for it.
     pattern: u32 = none,
@@ -378,7 +389,7 @@ pub const Op = enum(u8) {
     alignof_type,
     sizeof_pack,
     noexcept_value,
-    /// `a`: the class.
+    /// `a`: the class; `b`: list of the values of its fields.
     lambda,
     /// `a` op ... op `b`; one of the two may be none; `sub`: operator.
     fold,

@@ -703,6 +703,10 @@ pub fn defaultArgument(p: *Parser, f: u32, x: u32, where: u32) Error!void {
     p.class = u.memberOf(f) orelse none;
     p.this_type = types.no_type;
     p.pack = .{ .bound = saved[3].bound };
+    // It is read once for everybody, whoever asks first.
+    const quiet = u.log.quiet;
+    u.log.quiet = 0;
+    defer u.log.quiet = quiet;
     const e = try decls.elsewhere(p, range, scope, u32, readDefault);
     u.decl(x).init = try into(p, e, u.decl(x).ty, .{});
 }

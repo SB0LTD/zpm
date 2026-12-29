@@ -76,6 +76,10 @@ pub const Declarator = struct {
     loc: u32 = 0,
     /// The parameter list next to the name: the declarator is a function's.
     func: ?FuncPart = null,
+    /// Of a lambda's call operator: the parameters can be missing, and other words follow them.
+    closure: ?Closure = null,
+
+    pub const Closure = struct { is_static: bool = false, is_consteval: bool = false };
 };
 
 pub const Mode = enum { named, abstract, either };
@@ -741,7 +745,6 @@ fn atParameters(p: *Parser) Error!bool {
     p.next();
     if (p.at(.r_paren) or p.at(.ellipsis)) return true;
     if (p.at(.kw_this) or (p.at(.l_square) and p.peek(1) == .l_square)) return true;
-    // A parameter that is refused later.
     if (p.at(.kw_auto)) return true;
     if (!try atType(p)) return false;
     // `T x(U(y))` and `T x(U())` are functions, `T x(U(1))` and `T x(U{})` are not.
@@ -774,10 +777,11 @@ fn parameter(c: *ParamContext, p: *Parser) Error!void {
         p.next();
         c.explicit_this = true;
     }
+    const start = p.pos;
     const s = try specifiers(p, false);
     if (s.ty == types.no_type) return p.fail("the type of a parameter is expected here");
-    if (u.types.kind(s.ty) == .auto) return p.failAt(s.loc, "functions with 'auto' parameters are not supported yet", none);
-    const d = try declarator(p, s.ty, .either);
+    const from = if (u.types.kind(s.ty) != .auto) s.ty else try u.types.withCv(try template.autoParameter(p, start), s.ty.is_const, s.ty.is_volatile);
+    const d = try declarator(p, from, .either);
     var a = s.attributes;
     try attributes(p, &a);
     var t = d.ty;
@@ -819,7 +823,7 @@ pub fn inside(p: *Parser, from: u32, scope: u32) Error!u32 {
 }
 
 /// `( parameters ) const & noexcept -> T requires ...`
-fn functionSuffix(p: *Parser, d: *Declarator) Error!void {
+pub fn functionSuffix(p: *Parser, d: *Declarator) Error!void {
     const u = p.u;
     const mark = u.stack.len;
     defer u.stack.len = mark;
@@ -831,10 +835,11 @@ fn functionSuffix(p: *Parser, d: *Declarator) Error!void {
     const around = if (d.name.scope != none) try inside(p, p.scope, d.name.scope) else p.scope;
     const scope = try u.newScope(.params, around, none);
     p.scope = scope;
-    try p.expect(.l_paren);
+    const missing = d.closure != null and !p.at(.l_paren);
+    if (!missing) try p.expect(.l_paren);
     var c: ParamContext = .{};
     var f: types.Types.Func = .{};
-    while (!p.at(.r_paren)) {
+    while (!missing and !p.at(.r_paren)) {
         if (p.eat(.ellipsis)) {
             f.variadic = true;
             break;
@@ -854,7 +859,7 @@ fn functionSuffix(p: *Parser, d: *Declarator) Error!void {
         }
         if (!p.eat(.comma)) break;
     }
-    try p.expect(.r_paren);
+    if (!missing) try p.expect(.r_paren);
     p.greater_closes = saved_greater;
     // `(void)`
     const all = u.stack.from(mark);
@@ -863,7 +868,20 @@ fn functionSuffix(p: *Parser, d: *Declarator) Error!void {
     var part: FuncPart = .{ .params = none, .scope = scope, .explicit_this = c.explicit_this };
     const this = p.this_type;
     defer p.this_type = this;
-    while (true) switch (p.kind()) {
+    if (d.closure) |*k| {
+        // Its object is const unless `mutable` says otherwise.
+        f.cv = 1;
+        while (true) : (p.next()) switch (p.kind()) {
+            .kw_mutable => f.cv = 0,
+            .kw_static => {
+                f.cv = 0;
+                k.is_static = true;
+            },
+            .kw_consteval => k.is_consteval = true,
+            .kw_constexpr => {},
+            else => break,
+        };
+    } else while (true) switch (p.kind()) {
         .kw_const => {
             f.cv |= 1;
             p.next();
@@ -885,7 +903,7 @@ fn functionSuffix(p: *Parser, d: *Declarator) Error!void {
     };
     // In what follows `this` can be used.
     const class = if (d.name.scope != none and u.scope(d.name.scope).kind == .class) u.scope(d.name.scope).decl else p.class;
-    if (class != none) p.this_type = try u.types.pointer(try u.types.withCv(u.decl(class).ty, f.cv & 1 != 0, f.cv & 2 != 0));
+    if (class != none and d.closure == null) p.this_type = try u.types.pointer(try u.types.withCv(u.decl(class).ty, f.cv & 1 != 0, f.cv & 2 != 0));
     if (p.eat(.kw_noexcept)) {
         f.noexcept = true;
         if (p.at(.l_paren)) {
@@ -1209,6 +1227,8 @@ pub fn declaration(p: *Parser) Error!void {
         },
         else => {},
     }
+    // A function in a block cannot be a template.
+    if (p.scope == u.namespaceAround(p.scope) and try template.abbreviated(p, .public)) return;
     return simpleDeclaration(p, false);
 }
 
@@ -1694,6 +1714,7 @@ pub fn elsewhere(p: *Parser, r: Range, scope: u32, comptime T: type, comptime f:
     p.enterScope(scope);
     p.pos = r.start;
     p.unbound = 0;
+    p.unevaluated = 0;
     p.detached = none;
     p.making = none;
     const x = f(p);

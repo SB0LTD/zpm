@@ -124,13 +124,14 @@ pub fn define(p: *Parser, d: u32, a: decls.Attributes) Error!void {
     c.is_packed = a.is_packed;
     c.alignment = a.alignment;
     c.pack = p.packing;
-    const saved = .{ p.scope, p.class, p.this_type, p.greater_closes, p.function };
+    const saved = .{ p.scope, p.class, p.this_type, p.greater_closes, p.function, p.lambda };
     defer {
         p.scope = saved[0];
         p.class = saved[1];
         p.this_type = saved[2];
         p.greater_closes = saved[3];
         p.function = saved[4];
+        p.lambda = saved[5];
     }
     p.greater_closes = false;
     errdefer c.being_defined = false;
@@ -156,6 +157,7 @@ pub fn define(p: *Parser, d: u32, a: decls.Attributes) Error!void {
     try p.expect(.l_brace);
     p.scope = u.decl(d).inner;
     p.class = d;
+    p.lambda = none;
     p.this_type = try u.types.pointer(u.decl(d).ty);
     p.open_classes += 1;
     errdefer p.open_classes -|= 1;
@@ -184,6 +186,28 @@ pub fn define(p: *Parser, d: u32, a: decls.Attributes) Error!void {
 
     p.open_classes -= 1;
     if (p.open_classes == 0) try readLate(p, late);
+}
+
+/// The class of a lambda has all it gets: its fields are on the stack from `mark`. `plain`: nothing
+/// was captured, so it can be made without a value and assigned.
+pub fn finishClosure(p: *Parser, d: u32, mark: u32, plain: bool) Error!void {
+    const u = p.u;
+    const c = u.classOf(d);
+    const fields = u.stack.from(mark);
+    c.fields = u.extra.len;
+    c.nfields = @intCast(fields.len);
+    _ = try u.extra.addAll(fields);
+    u.stack.len = mark;
+    try complete(p, d);
+    c.aggregate = false;
+    c.being_defined = false;
+    c.complete = true;
+    try implicitMembers(p, d);
+    if (plain and u.options.standard >= 20) return;
+    for ([_]Which{ .default_constructor, .copy_assignment, .move_assignment }) |w| {
+        const f = try special(p, d, w);
+        if (f != none) u.funcOf(f).deleted = true;
+    }
 }
 
 const BaseContext = struct { class: u32, key: unit.ClassKey };
@@ -244,6 +268,7 @@ fn member(p: *Parser, m: *Members) Error!void {
         .kw___extension__ => p.next(),
         else => {},
     }
+    if (try template.abbreviated(p, m.access)) return;
     var s = try decls.specifiers(p, true);
     if (p.at(.semi)) {
         p.next();

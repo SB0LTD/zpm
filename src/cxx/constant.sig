@@ -94,6 +94,12 @@ fn isUnsigned128(p: *const Parser, t: Type) bool {
     return p.u.types.intBits(v) == 128 and !p.u.types.isSigned(v);
 }
 
+/// The call operator of a lambda without captures.
+fn isPlainLambda(u: *const unit.Unit, f: u32) bool {
+    const c = u.memberOf(f) orelse return false;
+    return u.classOf(c).lambda and u.classOf(c).nfields == 0 and u.funcOf(f).role == .operator;
+}
+
 const Flow = enum { next, breaks, continues, returns };
 
 const Runner = struct {
@@ -574,6 +580,9 @@ const Runner = struct {
         if (callee.op == .name and u.decl(callee.a).kind == .function) {
             f = callee.a;
         } else if (callee.op == .member and u.decl(callee.b).flags.static) {
+            f = callee.b;
+        } else if (callee.op == .member and isPlainLambda(u, callee.b)) {
+            // Without captures the object says nothing.
             f = callee.b;
         } else {
             if (callee.op == .member) return r.fail(i, "calls of member functions in constants are not supported yet");
