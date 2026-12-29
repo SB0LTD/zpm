@@ -18,6 +18,8 @@ const traits = @import("traits.sig");
 const check = @import("check.sig");
 const constant = @import("constant.sig");
 const variadic = @import("variadic.sig");
+const guides = @import("guides.sig");
+const bindings = @import("bindings.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -46,6 +48,31 @@ pub const Attributes = struct {
     vector: enum { none, bytes, elements, dependent } = .none,
     vector_n: u32 = 0,
     takes_vector: bool = false,
+    visibility: unit.Visibility = .none,
+    linkage: unit.Linkage = .{},
+    /// Something in `linkage` was given.
+    links: bool = false,
+
+    /// Adds those of `b`, which stand further behind.
+    pub fn join(a: *Attributes, b: *const Attributes) void {
+        inline for (.{ "noreturn", "weak", "used", "deprecated", "always_inline", "no_inline", "no_unique_address", "is_packed" }) |f| {
+            @field(a, f) = @field(a, f) or @field(b, f);
+        }
+        a.alignment = @max(a.alignment, b.alignment);
+        if (b.abi_tag != none) a.abi_tag = b.abi_tag;
+        if (b.asm_name != none) a.asm_name = b.asm_name;
+        if (b.visibility != .none) a.visibility = b.visibility;
+        if (!b.links) return;
+        a.links = true;
+        const x = &a.linkage;
+        const y = &b.linkage;
+        if (y.alias != none) x.alias = y.alias;
+        if (y.section != none) x.section = y.section;
+        x.constructor = y.constructor orelse x.constructor;
+        x.destructor = y.destructor orelse x.destructor;
+        x.init_priority = @min(x.init_priority, y.init_priority);
+        x.dllexport = x.dllexport or y.dllexport;
+    }
 };
 
 pub const Spec = struct {
@@ -83,6 +110,8 @@ pub const Declarator = struct {
     loc: u32 = 0,
     /// The parameter list next to the name: the declarator is a function's.
     func: ?FuncPart = null,
+    /// Behind the parameters.
+    attributes: Attributes = .{},
     /// Of a lambda's call operator: the parameters can be missing, and other words follow them.
     closure: ?Closure = null,
 
@@ -125,7 +154,16 @@ pub fn attributes(p: *Parser, a: *Attributes) Error!void {
             p.next();
             try p.expect(.r_paren);
         },
-        .kw___declspec => return p.unsupported("__declspec is not supported"),
+        .kw___declspec => {
+            p.next();
+            try p.expect(.l_paren);
+            while (!p.at(.r_paren)) {
+                if (p.at(.eof)) return p.fail("')' is expected here");
+                if (p.eat(.comma)) continue;
+                try attribute(p, a, try p.u.symbols.intern("gnu"));
+            }
+            p.next();
+        },
         .kw_alignas => {
             p.next();
             try p.expect(.l_paren);
@@ -208,6 +246,7 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         a.abi_tag = try u.symbols.intern(buf[0..len]);
         return;
     }
+    if (try linking(p, a, n, open, where)) return;
     if (open) try p.skipBalanced();
     const Flag = struct { []const u8, []const u8 };
     inline for ([_]Flag{
@@ -228,10 +267,77 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         return;
     }
     // Those that change what the program does, and are not carried out.
-    for ([_][]const u8{ "alias", "ifunc", "mode", "constructor", "destructor", "section", "cleanup", "address_space", "naked", "weakref", "overloadable", "enable_if" }) |x| {
+    for ([_][]const u8{ "ifunc", "mode", "cleanup", "address_space", "naked", "weakref", "overloadable", "enable_if", "selectany" }) |x| {
         if (eql(u8, n, x)) return p.failAt(where, "the attribute '{s}' is not supported yet", word);
     }
     // The others only advise.
+}
+
+/// Attributes for the linker, with their arguments. False when `n` is none of them.
+fn linking(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Error!bool {
+    const Which = enum { alias, section, visibility, type_visibility, constructor, destructor, init_priority, dllexport };
+    const x = &a.linkage;
+    const which = std.meta.stringToEnum(Which, n) orelse return false;
+    switch (which) {
+        .alias, .section, .visibility, .type_visibility => {
+            try p.expect(.l_paren);
+            const s = p.u.text(p.token().sym);
+            if (!p.at(.string_lit) or s.len < 3 or s[0] != '"') return p.fail("a name in quotes is expected here");
+            const text = s[1 .. s.len - 1];
+            switch (which) {
+                .alias => x.alias = try p.u.symbols.intern(text),
+                .section => x.section = try p.u.symbols.intern(text),
+                else => {
+                    // What only this program sees is hidden everywhere.
+                    const how: unit.Visibility = if (std.mem.eql(u8, text, "internal")) .hidden else std.meta.stringToEnum(unit.Visibility, text) orelse .none;
+                    if (how == .none) return p.fail("this is no visibility");
+                    // That of the type information alone gives way.
+                    if (which == .visibility or a.visibility == .none) a.visibility = how;
+                },
+            }
+            p.next();
+            try p.expect(.r_paren);
+            a.links = a.links or which == .alias or which == .section;
+            return true;
+        },
+        .constructor, .destructor, .init_priority => {
+            var order: u16 = 65535;
+            if (open) {
+                p.next();
+                const v = try constant.unsigned(p, try exprs.constantExpression(p));
+                if (v > 65535) return p.failAt(where, "a priority is at most 65535", none);
+                order = @intCast(v);
+                try p.expect(.r_paren);
+            } else if (which == .init_priority) return p.fail("'(' is expected here");
+            switch (which) {
+                .constructor => x.constructor = order,
+                .destructor => x.destructor = order,
+                else => x.init_priority = order,
+            }
+        },
+        .dllexport => x.dllexport = true,
+    }
+    a.links = true;
+    return true;
+}
+
+/// Remembers what the attributes say to the linker about `d`.
+pub fn setLinkage(p: *Parser, d: u32, a: *const Attributes) Error!void {
+    const u = p.u;
+    const x = u.decl(d);
+    if (a.visibility != .none) x.flags.visibility = a.visibility;
+    if (!a.links) return;
+    if (u.linkageOf(d)) |old| {
+        var both: Attributes = .{ .linkage = old.*, .links = true };
+        both.join(a);
+        old.* = both.linkage;
+        old.decl = d;
+        return;
+    }
+    var y = a.linkage;
+    y.decl = d;
+    _ = try u.linkages.add(y);
+    x.flags.linkage = true;
 }
 
 /// The attributes in front of the `=` of an alias.
@@ -318,8 +424,9 @@ fn isSpecifier(k: Kind) bool {
 pub fn traitAt(p: *const Parser) ?features.Trait {
     if (!p.at(.ident)) return null;
     const s = p.u.text(p.token().sym);
-    if (s.len < 6 or s[0] != '_' or s[1] != '_' or p.peek(1) != .l_paren) return null;
-    return std.meta.stringToEnum(features.Trait, s);
+    if (s.len < 6 or s[0] != '_' or s[1] != '_' or (p.peek(1) != .l_paren and p.peek(1) != .less)) return null;
+    const t = std.meta.stringToEnum(features.Trait, s) orelse return null;
+    return if (t.takesAngles() == (p.peek(1) == .less)) t else null;
 }
 
 /// Whether a type specifier starts here.
@@ -334,6 +441,8 @@ pub fn atType(p: *Parser) Error!bool {
     p.u.log.quiet += 1;
     defer p.u.log.quiet -= 1;
     const n = p.name(.{}) catch |e| return if (e == error.NoSpace) e else false;
+    // `pair p(1, 2);`: guides.sig finds the arguments.
+    if (n.args == none and guides.canFind(p, n.decl) and p.at(.ident)) return true;
     return try typeOfName(p, &n) != null or conceptOf(p, &n) != none;
 }
 
@@ -469,9 +578,9 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                 if (try tryTypeId(p, .paren)) |t| {
                     s.ty = t;
                 } else {
-                    const e = try exprs.expression(p);
-                    if (p.isDependentTree(e)) return p.unsupported("typeof of a dependent expression is not supported");
-                    s.ty = u.types.deref(u.tree(e).ty);
+                    const e = try exprs.unevaluated(p);
+                    // As of a template's parameter: it is read again when that is known.
+                    s.ty = if (p.isDependentTree(e)) try u.types.decltypeOf(e, p.isOpen(e)) else u.types.deref(try check.decltypeOf(p, e, true));
                 }
                 try p.expect(.r_paren);
                 continue;
@@ -511,6 +620,10 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                     continue;
                 }
                 const t = try typeOfName(p, &n) orelse {
+                    if (n.args == none and n.special == .plain and guides.canFind(p, n.decl) and p.at(.ident)) {
+                        s.ty = try u.types.classOf(n.decl);
+                        continue;
+                    }
                     // A constructor's template or a deduction guide: a class template's name and `(`.
                     if (p.at(.l_paren) and n.decl != none and u.decl(n.decl).kind == .template) s.no_type = true;
                     p.back(m);
@@ -796,7 +909,8 @@ fn atParameters(p: *Parser) Error!bool {
     p.next();
     if (p.at(.r_paren) or p.at(.ellipsis)) return true;
     if (p.at(.kw_this) or (p.at(.l_square) and p.peek(1) == .l_square)) return true;
-    if (p.at(.kw_auto)) return true;
+    // No expression begins with an attribute of GCC.
+    if (p.at(.kw_auto) or p.at(.kw___attribute__)) return true;
     if (!try atType(p)) return false;
     // `T x(U(y))` and `T x(U())` are functions, `T x(U(1))` and `T x(U{})` are not.
     p.u.log.quiet += 1;
@@ -831,6 +945,7 @@ fn parameter(c: *ParamContext, p: *Parser) Error!void {
     const start = p.pos;
     const s = try specifiers(p, false);
     if (s.ty == types.no_type) return p.fail("the type of a parameter is expected here");
+    if (u.types.classToFind(s.ty)) |t| return p.failAt(s.loc, "the type of a parameter needs the arguments of the template '{s}'", u.decl(t).name);
     const from = if (u.types.kind(s.ty) != .auto) s.ty else try u.types.withCv(try template.autoParameter(p, start), s.ty.is_const, s.ty.is_volatile);
     const d = try declarator(p, from, .either);
     var a = s.attributes;
@@ -971,8 +1086,7 @@ pub fn functionSuffix(p: *Parser, d: *Declarator) Error!void {
         p.next();
         f.noexcept = true;
     }
-    var a: Attributes = .{};
-    try attributes(p, &a);
+    try attributes(p, &d.attributes);
     var result = d.ty;
     if (p.eat(.arrow)) {
         // void: a deduction guide.
@@ -1285,7 +1399,7 @@ pub fn declaration(p: *Parser) Error!void {
     return simpleDeclaration(p, false);
 }
 
-fn pragma(p: *Parser) Error!void {
+pub fn pragma(p: *Parser) Error!void {
     const text = p.u.text(p.token().sym);
     if (!std.mem.startsWith(u8, text, "pack")) {
         // Visibility and the like say nothing about what the program does.
@@ -1339,6 +1453,7 @@ fn namespace(p: *Parser, is_inline: bool) Error!void {
         }
         try attributes(p, &a);
         p.scope = try openNamespace(p, name, inl, where);
+        if (a.visibility != .none) u.decl(u.scope(p.scope).decl).flags.visibility = a.visibility;
         if (name == none or !p.eat(.colon_colon)) break;
         inl = p.eat(.kw_inline);
     }
@@ -1544,7 +1659,6 @@ fn declareOne(p: *Parser, s: *const Spec, from: Declarator) Error!bool {
         try declareAlias(p, d.name.sym, d.ty, d.loc, .public);
         return false;
     }
-    if (isGuide(p, s, &d)) return false;
     if (u.types.kind(d.ty) == .func) {
         const f = try declareFunction(p, &spec, d, .public);
         return functionEnd(p, f);
@@ -1575,6 +1689,12 @@ pub fn functionEnd(p: *Parser, f: u32) Error!bool {
         if (p.eat(.kw_default)) {
             x.defaulted = true;
             u.decl(f).flags.defined = true;
+            if (x.role == .operator and x.op != .equal) {
+                // A comparison: compare.sig makes its body when somebody needs it.
+                u.decl(f).flags.constexpr = true;
+                u.decl(f).flags.@"inline" = true;
+                if (x.op == .spaceship and p.open_classes != 0) u.classOf(p.class).ordered = true;
+            }
             if (p.open_classes != 0) u.decl(f).flags.@"inline" = true;
         } else if (p.eat(.kw_delete)) {
             x.deleted = true;
@@ -1590,7 +1710,8 @@ pub fn functionEnd(p: *Parser, f: u32) Error!bool {
     }
     if (!p.at(.l_brace) and !p.at(.colon) and !p.at(.kw_try)) return false;
     if (u.decl(f).flags.defined) return p.failAt(p.loc(), "the function '{s}' is defined twice", u.decl(f).name);
-    if (p.at(.kw_try) and (x.role == .constructor or x.role == .destructor)) return p.unsupported("a constructor or destructor whose body is a try block is not supported yet");
+    const first = p.pos;
+    const guarded = p.eat(.kw_try);
     if (p.at(.colon)) {
         const start = p.pos + 1;
         p.next();
@@ -1609,8 +1730,8 @@ pub fn functionEnd(p: *Parser, f: u32) Error!bool {
         x.init_tokens = .{ .start = start, .end = p.pos };
         if (!p.at(.l_brace)) return p.fail("the body of the constructor is expected here");
     }
-    const start = p.pos;
-    if (p.eat(.kw_try)) {
+    const start = if (guarded) first else p.pos;
+    if (guarded) {
         // The handlers belong to it.
         if (!p.at(.l_brace)) return p.fail("'{' is expected here");
         try p.skipBalanced();
@@ -1647,10 +1768,25 @@ pub fn sameSignature(p: *const Parser, a: Type, b: Type) bool {
     return x.b == y.b and x.cv == y.cv and x.flags.ref == y.flags.ref and x.flags.variadic == y.flags.variadic;
 }
 
-/// Declares a function, or finds the declaration it repeats.
-pub fn declareFunction(p: *Parser, s: *const Spec, d: Declarator, access: unit.Access) Error!u32 {
+/// The parameters, without names, of a function that is declared with the name of its type.
+fn partOf(p: *Parser, ty: Type, where: u32) Error!FuncPart {
     const u = p.u;
-    const part = d.func orelse return p.failAt(d.loc, "a function cannot be declared by a typedef here", none);
+    const scope = try u.newScope(.params, p.scope, none);
+    const mark = u.stack.len;
+    for (0..u.types.params_of(ty).len) |i| {
+        const x = try u.declare(.{ .kind = .parameter, .loc = where, .scope = scope, .ty = u.types.params_of(ty)[i], .a = @intCast(i) });
+        _ = try u.stack.add(x);
+    }
+    return .{ .params = try u.popList(mark), .scope = scope };
+}
+
+/// Declares a function, or finds the declaration it repeats.
+pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: unit.Access) Error!u32 {
+    const u = p.u;
+    const part = d.func orelse try partOf(p, d.ty, d.loc);
+    var whole = spec.*;
+    whole.attributes.join(&d.attributes);
+    const s = &whole;
     const n = &d.name;
     var name = n.sym;
     var role: unit.Role = switch (n.special) {
@@ -1666,10 +1802,15 @@ pub fn declareFunction(p: *Parser, s: *const Spec, d: Declarator, access: unit.A
     const class: u32 = if (u.scope(scope).kind == .class) u.scope(scope).decl else none;
     var ty = d.ty;
     if (s.no_type and role == .plain) {
-        if (class == none or name != u.decl(class).name) return p.failAt(d.loc, "deduction guides are not supported yet", none);
-        role = .constructor;
+        if (class != none and name == u.decl(class).name) {
+            role = .constructor;
+        } else if (isGuide(p, s, &d)) {
+            role = .guide;
+            name = try guides.symbol(p, name);
+            if (u.types.kind(u.types.node(ty).a) == .void) return p.failAt(d.loc, "a deduction guide needs '->' and a class", none);
+        } else return p.failAt(d.loc, "'{s}' is declared without a type", name);
     }
-    if (s.ty == types.no_type and role != .constructor and role != .destructor and role != .conversion) return p.failAt(d.loc, "the function '{s}' is declared without a result type", name);
+    if (s.ty == types.no_type and role != .constructor and role != .guide and role != .destructor and role != .conversion) return p.failAt(d.loc, "the function '{s}' is declared without a result type", name);
     if (role == .constructor) name = try constructorName(p);
     if (role == .conversion) ty = try u.types.func(n.ty, u.types.params_of(ty), u.types.funcInfo(ty));
     // Destructors do not throw unless they say so.
@@ -1705,7 +1846,10 @@ pub fn declareFunction(p: *Parser, s: *const Spec, d: Declarator, access: unit.A
         x.flags.noreturn = x.flags.noreturn or s.attributes.noreturn;
         x.flags.used = x.flags.used or s.attributes.used;
         if (!s.flags.friend or n.qualified) x.flags.hidden = false;
+        x.flags.always_inline = x.flags.always_inline or s.attributes.always_inline;
+        x.flags.no_inline = x.flags.no_inline or s.attributes.no_inline;
         if (s.attributes.asm_name != none) x.asm_name = s.attributes.asm_name;
+        try setLinkage(p, old, &s.attributes);
         try adoptParameters(p, old, part, true);
         return old;
     }
@@ -1753,6 +1897,7 @@ pub fn declareFunction(p: *Parser, s: *const Spec, d: Declarator, access: unit.A
     const f = if (detached != none) try newDetached(u, own, how) else try u.newFunction(own, how);
     if (!s.explicit_condition.empty()) u.funcOf(f).explicit = try readCondition(p, s.explicit_condition);
     u.decl(f).inner = part.scope;
+    try setLinkage(p, f, &s.attributes);
     try adoptParameters(p, f, part, false);
     if (!part.noexcept_tokens.empty() and p.unbound == 0) {
         if (p.open_classes != 0) {
@@ -1858,6 +2003,15 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
     if (u.types.kind(d.ty) == .void) return p.failAt(d.loc, "the variable '{s}' cannot be void", n.sym);
     const detached = p.detached;
     p.detached = none;
+    if (s.flags.@"extern" and !n.qualified and inBlock(p)) {
+        // One of the namespace around, known here.
+        const inner = p.scope;
+        p.scope = u.namespaceAround(inner);
+        defer p.scope = inner;
+        const v = try declareVariable(p, s, d);
+        _ = try u.declare(.{ .kind = .using_shadow, .name = n.sym, .loc = d.loc, .scope = inner, .a = v });
+        return v;
+    }
     const scope = if (n.scope != none) n.scope else if (detached != none) u.decl(detached).scope else p.scope;
     var old = if (detached != none) none else u.named(scope, n.sym);
     while (old != none and u.decl(old).kind != .variable) old = u.decl(old).next;
@@ -1865,14 +2019,20 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
     if (old != none and !(local and !s.flags.@"extern")) {
         const x = u.decl(old);
         const grows = u.types.kind(x.ty) == .array and u.types.kind(d.ty) == .array and u.types.node(x.ty).flags.unknown and u.types.node(x.ty).a == u.types.node(d.ty).a;
-        if (x.ty != d.ty and !grows and !(u.types.kind(d.ty) == .array and u.types.node(d.ty).flags.unknown) and u.types.kind(d.ty) != .auto) return p.failAt(d.loc, "'{s}' was declared with another type", n.sym);
+        const again = if (s.flags.constexpr and u.types.kind(d.ty) != .auto) try u.types.withCv(d.ty, true, false) else d.ty;
+        if (x.ty != again and !grows and !(u.types.kind(d.ty) == .array and u.types.node(d.ty).flags.unknown) and u.types.kind(d.ty) != .auto) return p.failAt(d.loc, "'{s}' was declared with another type", n.sym);
         if (grows) x.ty = d.ty;
         x.loc = d.loc;
         // The definition of a static member, or of what `extern` announced.
         if (!s.flags.@"extern") x.flags.@"extern" = false;
         x.flags.@"inline" = x.flags.@"inline" or s.flags.@"inline";
         x.flags.constinit = x.flags.constinit or s.flags.constinit;
+        // `static const T x;` in the class of T, a constant when it is defined behind it.
+        x.flags.constexpr = x.flags.constexpr or s.flags.constexpr;
         x.alignment = @max(x.alignment, s.attributes.alignment);
+        x.flags.weak = x.flags.weak or s.attributes.weak;
+        x.flags.used = x.flags.used or s.attributes.used;
+        try setLinkage(p, old, &s.attributes);
         return old;
     }
     if (old != none) return p.failAt(d.loc, "'{s}' is declared twice", n.sym);
@@ -1901,7 +2061,9 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
     if (s.register and x.asm_name != none and (!local or flags.static)) return p.failAt(d.loc, "a variable in a register outside of functions is not supported yet", none);
     if (local and flags.static) x.b = try localNumber(p, n.sym);
     x.from = detached;
-    return if (detached != none) u.declareUnnamed(x) else u.declare(x);
+    const v = if (detached != none) try u.declareUnnamed(x) else try u.declare(x);
+    try setLinkage(p, v, &s.attributes);
+    return v;
 }
 
 /// How many static variables named `name` the function has already: their names in the object file differ.
@@ -1995,9 +2157,6 @@ pub fn bindingFrom(p: *Parser, s: *const Spec, from: u32) Error!u32 {
         if (!p.at(.equal) and !p.at(.l_brace) and !p.at(.l_paren)) return p.fail("a structured binding needs an initializer");
         try initializer(p, hidden);
     }
-    for (0..n) |i| {
-        const w = u.stack.items[mark + 2 * i ..][0..2].*;
-        _ = try u.declare(.{ .kind = .binding, .name = w[0], .loc = w[1], .scope = p.scope, .a = hidden, .b = @intCast(i), .ty = try check.bindingType(p, hidden, @intCast(i), n) });
-    }
+    try bindings.declare(p, hidden, mark, n);
     return hidden;
 }

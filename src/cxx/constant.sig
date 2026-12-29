@@ -10,6 +10,7 @@ const types = @import("types.sig");
 const unit = @import("unit.sig");
 const layout = @import("layout.sig");
 const vectors = @import("vectors.sig");
+const builtins = @import("builtins.sig");
 const features = @import("features.sig");
 const parser = @import("parser.sig");
 const exprs = @import("expr.sig");
@@ -18,6 +19,7 @@ const classes = @import("class.sig");
 const traits = @import("traits.sig");
 const template = @import("template.sig");
 const check = @import("check.sig");
+const bindings = @import("bindings.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -52,7 +54,7 @@ pub const Address = struct {
     pub fn isNull(a: Address) bool {
         return a.base == .nothing;
     }
-    fn plus(a: Address, bytes: u64) Address {
+    pub fn plus(a: Address, bytes: u64) Address {
         var b = a;
         b.offset +|= @intCast(@min(bytes, std.math.maxInt(i64)));
         return b;
@@ -175,7 +177,8 @@ fn isMember(u: *const unit.Unit, d: u32) bool {
 
 const Flow = enum { next, breaks, continues, returns };
 
-const Runner = struct {
+/// Computes one constant.
+pub const Runner = struct {
     p: *Parser,
     /// The variables of the function being run begin here in `Parser.locals`.
     frame: u32,
@@ -191,10 +194,10 @@ const Runner = struct {
     /// The label a switch goes to; until it is reached nothing is done.
     seek: u32 = none,
 
-    fn fail(r: *Runner, e: u32, message: []const u8) error{Invalid} {
+    pub fn fail(r: *Runner, e: u32, message: []const u8) error{Invalid} {
         return r.p.failAt(r.p.u.tree(e).loc, message, none);
     }
-    fn step(r: *Runner, e: u32) Error!void {
+    pub fn step(r: *Runner, e: u32) Error!void {
         r.steps += 1;
         if (r.steps > max_steps) return r.fail(e, "this constant takes too long to compute");
     }
@@ -335,7 +338,7 @@ const Runner = struct {
     }
 
     /// The value of type `ty` at `v`; of a reference: what it refers to.
-    fn load(r: *Runner, i: u32, v: Value, ty: Type) Error!Value {
+    pub fn load(r: *Runner, i: u32, v: Value, ty: Type) Error!Value {
         const p = r.p;
         const u = p.u;
         if (v != .address) return r.fail(i, "this is no constant");
@@ -506,6 +509,12 @@ const Runner = struct {
                 return r.make(x.b, at, ty);
             },
             .call => _ = try r.call(e, &x, at),
+            .statement_expr => {
+                const mark = p.locals.len;
+                try r.statements(e, &x);
+                try r.make(x.a, at, ty);
+                try r.end(e, mark);
+            },
             .cast => {
                 const from = u.tree(x.a);
                 if (from.category != .prvalue or !from.ty.sameBare(ty)) return r.fail(e, "this cast in a constant is not supported yet");
@@ -771,7 +780,7 @@ const Runner = struct {
 
     /// The value, or for an lvalue where it is. A prvalue of class or array type is made as a
     /// temporary: then where that is.
-    fn eval(r: *Runner, i: u32) Error!Value {
+    pub fn eval(r: *Runner, i: u32) Error!Value {
         const p = r.p;
         const u = p.u;
         try r.step(i);
@@ -849,7 +858,13 @@ const Runner = struct {
             .throw => return r.fail(i, "an exception is thrown while a constant is computed"),
             .this => return if (r.self) |a| .{ .address = a } else r.fail(i, "'this' is no constant"),
             .new, .delete => return r.fail(i, "new and delete in a constant are not supported yet"),
-            .statement_expr => return r.fail(i, "a statement as an expression in a constant is not supported yet"),
+            .statement_expr => {
+                const mark = p.locals.len;
+                try r.statements(i, &t);
+                const v: Value = if (t.a == none) .nothing else try r.eval(t.a);
+                try r.end(i, mark);
+                return v;
+            },
             else => return r.fail(i, "this is no constant"),
         }
     }
@@ -893,6 +908,7 @@ const Runner = struct {
             },
             .binding => {
                 const o = try r.name(i, x.a);
+                if (x.b == bindings.by_reference) return o;
                 if (o != .address) return r.fail(i, "this is no constant");
                 const ty = u.types.deref(u.decl(x.a).ty);
                 if (u.types.kind(ty) == .array) {
@@ -900,13 +916,11 @@ const Runner = struct {
                     return .{ .address = o.address.plus(x.b * size) };
                 }
                 const class = u.classType(ty) orelse return r.fail(i, "this is no constant");
-                var k: u32 = 0;
-                for (u.fieldsOf(class)) |f| {
-                    if (u.decl(f).name == none) continue;
-                    if (k == x.b) return r.fieldOf(i, o.address, f);
-                    k += 1;
-                }
-                return r.fail(i, "this is no constant");
+                const from = bindings.holder(u, class);
+                const f = bindings.memberOf(u, from, x.b) orelse return r.fail(i, "this is no constant");
+                var a = o.address;
+                a.offset +|= try r.baseOffset(i, class, from);
+                return r.fieldOf(i, a, f);
             },
             else => return r.fail(i, "this is no constant"),
         }
@@ -954,7 +968,7 @@ const Runner = struct {
         return .{ .int = y };
     }
 
-    fn round(r: *const Runner, ty: Type, x: f128) f128 {
+    pub fn round(r: *const Runner, ty: Type, x: f128) f128 {
         return switch (r.p.u.types.kind(ty)) {
             .float16 => @floatCast(@as(f16, @floatCast(x))),
             .float => @floatCast(@as(f32, @floatCast(x))),
@@ -1382,6 +1396,7 @@ const Runner = struct {
         const p = r.p;
         const u = p.u;
         const args = u.list(t.b);
+        if (builtins.has(b)) return builtins.value(r, i, t, b);
         switch (b) {
             .__builtin_is_constant_evaluated => return .{ .int = 1 },
             .__builtin_constant_p => {
@@ -1671,6 +1686,14 @@ const Runner = struct {
     }
 
     fn variable(r: *Runner, d: u32, reached: bool) Error!void {
+        try r.oneVariable(d, reached);
+        for (bindings.others(r.p.u, d)) |k| try r.oneVariable(k, reached);
+    }
+    /// Those in front of the value of `({ ... })`.
+    fn statements(r: *Runner, i: u32, t: *const unit.Tree) Error!void {
+        for (r.p.u.list(t.b)) |s| if (try r.run(s) != .next) return r.fail(i, "a way out of an expression in a constant is not supported yet");
+    }
+    fn oneVariable(r: *Runner, d: u32, reached: bool) Error!void {
         const p = r.p;
         const u = p.u;
         const x = u.decl(d).*;

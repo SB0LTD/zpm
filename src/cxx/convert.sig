@@ -16,6 +16,7 @@ const exprs = @import("expr.sig");
 const classes = @import("class.sig");
 const template = @import("template.sig");
 const traits = @import("traits.sig");
+const constraints = @import("constraints.sig");
 const vectors = @import("vectors.sig");
 const deduce = @import("deduce.sig");
 const constant = @import("constant.sig");
@@ -647,13 +648,12 @@ fn better(p: *Parser, a: *const Candidate, b: *const Candidate, width: u32) Erro
     if (a.from != none) {
         const order = try deduce.moreSpecialized(p, a.from, b.from);
         if (order != 0) return order > 0;
-        return false;
     }
     // A constructor of the class hides the inherited one.
     const x = u.funcOf(a.decl);
     const y = u.funcOf(b.decl);
     if (x.role == .constructor and y.role == .constructor and (u.decl(a.decl).a == none) != (u.decl(b.decl).a == none)) return u.decl(a.decl).a == none;
-    return false;
+    return a.from == none and try constraints.compareFunctions(p, a.decl, b.decl) > 0;
 }
 
 /// The function of a call, or an error that names it.

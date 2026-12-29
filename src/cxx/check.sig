@@ -20,7 +20,6 @@ const parser = @import("parser.sig");
 const decls = @import("decl.sig");
 const exprs = @import("expr.sig");
 const stmts = @import("stmt.sig");
-const traits = @import("traits.sig");
 const classes = @import("class.sig");
 const template = @import("template.sig");
 const constant = @import("constant.sig");
@@ -28,6 +27,9 @@ const convert_ = @import("convert.sig");
 const variadic = @import("variadic.sig");
 const vectors = @import("vectors.sig");
 const atomics = @import("atomics.sig");
+const builtins = @import("builtins.sig");
+const guides = @import("guides.sig");
+const comparisons = @import("compare.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -306,6 +308,13 @@ fn typed(p: *Parser, x: *const Tree) Error!Tree {
         },
         .nothing => return p.failAt(x.loc, "a value is expected here, not a type", none),
         .int, .real, .string, .null_ptr, .materialize, .default_arg => return y,
+        .statement_expr => {
+            y.ty = .basic(.void);
+            if (x.a == none or t.kind(u.tree(x.a).ty) == .void) return y;
+            y.a = try comparisons.value(p, x.a);
+            y.ty = u.tree(y.a).ty.bare();
+            return y;
+        },
         else => return p.failAt(x.loc, "this expression is not supported yet", none),
     }
 }
@@ -378,6 +387,8 @@ pub fn single(p: *Parser, i: u32) Error!u32 {
 
 /// Knows the result of a function declared with `auto`.
 fn needResult(p: *Parser, d: u32, where: u32) Error!void {
+    try comparisons.ready(p, d);
+    if (p.u.funcOf(d).deleted and p.u.funcOf(d).defaulted) return p.failAt(where, "'{s}' is deleted", p.u.decl(d).name);
     if (!p.u.funcOf(d).deduce_result) return;
     try template.define(p, d, where);
     if (p.u.funcOf(d).body == none) try stmts.functionBody(p, d);
@@ -432,16 +443,20 @@ fn toOwner(p: *Parser, e: u32, arrow: bool, own: u32, where: u32) Error!u32 {
     });
 }
 
-/// The object `e` of class `from`, or the unnamed union in it that has the class `own`.
-fn throughUnnamed(p: *Parser, e: u32, y: *Tree, own: u32) Error!u32 {
-    const u = p.u;
-    // The field or variable that is the unnamed one.
+/// The field without a name that has the class `own`.
+fn unnamedField(u: *const unit.Unit, own: u32) ?u32 {
     var i = own + 1;
     while (i < u.decls.len) : (i += 1) {
         const d = u.decl(i);
-        if (d.flags.anonymous and d.kind == .field and u.classType(d.ty) == own) break;
+        if (d.flags.anonymous and d.kind == .field and u.classType(d.ty) == own) return i;
     }
-    if (i >= u.decls.len) return e;
+    return null;
+}
+
+/// The object `e` of class `from`, or the unnamed union in it that has the class `own`.
+fn throughUnnamed(p: *Parser, e: u32, y: *Tree, own: u32) Error!u32 {
+    const u = p.u;
+    const i = unnamedField(u, own) orelse return e;
     const outer = u.memberOf(i).?;
     const o = if (u.decl(outer).flags.anonymous) try throughUnnamed(p, e, y, outer) else try toOwner(p, e, y.flags.arrow, outer, y.loc);
     const x = u.tree(o);
@@ -621,7 +636,7 @@ fn operator(p: *Parser, x: *const Tree, k: Kind, args: []const u32) Error!?Tree 
         }
         if (m == .decl) return try takeOperator(p, args[0], m.decl, args[1..], x.loc);
         if (o == .decl) {
-            // For enumerations the built-in operator may be the better one: only when nothing had to be converted by the program.
+            try comparisons.ready(p, o.decl);
             if (u.funcOf(o.decl).deleted) return p.failAt(x.loc, "operator{s} is deleted", try u.symbols.intern(spelled));
             return try callFunction(p, o.decl, args, x.loc);
         }
@@ -630,6 +645,7 @@ fn operator(p: *Parser, x: *const Tree, k: Kind, args: []const u32) Error!?Tree 
 }
 
 fn takeOperator(p: *Parser, object: u32, f: u32, args: []const u32, where: u32) Error!Tree {
+    try comparisons.ready(p, f);
     if (p.u.funcOf(f).deleted) return p.failAt(where, "'{s}' is deleted", p.u.decl(f).name);
     const e = try callMember(p, object, false, f, args, where);
     return p.u.tree(e).*;
@@ -676,7 +692,7 @@ fn memberOrFree(p: *Parser, m: u32, o: u32, args: []const u32) Error!i8 {
 }
 
 /// C++20: `a != b` from `==`, and the comparisons from `<=>`.
-fn rewritten(p: *Parser, x: *const Tree, k: Kind, args: []const u32) Error!?Tree {
+pub fn rewritten(p: *Parser, x: *const Tree, k: Kind, args: []const u32) Error!?Tree {
     const u = p.u;
     if (u.options.standard < 20 or args.len != 2 or x.value == 1) return null;
     const a = u.tree(args[0]).ty;
@@ -704,6 +720,13 @@ fn rewritten(p: *Parser, x: *const Tree, k: Kind, args: []const u32) Error!?Tree
             const zero = try exprs.integer(p, x.loc, 0, .basic(.int));
             const sides = if (first != null) [2]u32{ v, zero } else [2]u32{ zero, v };
             return operator(p, &y, k, &sides);
+        },
+        .spaceship => {
+            if (a.sameBare(b)) return null;
+            const e = try operator(p, &y, .spaceship, &.{ args[1], args[0] }) orelse return null;
+            const v = try p.make(e);
+            u.tree(v).flags.checked = true;
+            return operator(p, &y, .spaceship, &.{ try exprs.integer(p, x.loc, 0, .basic(.int)), v });
         },
         else => return null,
     }
@@ -746,16 +769,16 @@ fn binary(p: *Parser, x: *const Tree) Error!Tree {
             return y;
         },
         .dot_star, .arrow_star => return memberByPointer(p, x, k),
-        .spaceship => return p.failAt(x.loc, "the built-in '<=>' is not supported yet", none),
         else => {},
     }
     const compares = switch (k) {
         .equal_equal, .bang_equal, .less, .greater, .less_equal, .greater_equal => true,
         else => false,
     };
-    const order: []const Wanted = if (k == .plus or k == .minus or compares) &.{ .arithmetic, .pointer } else if (k == .star or k == .slash) &.{.arithmetic} else &.{.integral};
+    const order: []const Wanted = if (k == .plus or k == .minus or compares or k == .spaceship) &.{ .arithmetic, .pointer } else if (k == .star or k == .slash) &.{.arithmetic} else &.{.integral};
     var a = try plainOperand(p, x.a, order, x.loc);
     var b = try plainOperand(p, x.b, order, x.loc);
+    if (k == .spaceship) return comparisons.values(p, a, b, x.loc);
     var ta = u.tree(a).ty;
     var tb = u.tree(b).ty;
     if (vectors.isWide(t, ta) or vectors.isWide(t, tb)) return vectors.binary(p, x, k, a, b);
@@ -917,6 +940,7 @@ fn conditional(p: *Parser, x: *const Tree) Error!Tree {
     const u = p.u;
     const t = &u.types;
     var y = x.*;
+    if (x.b == none) return comparisons.orElse(p, x);
     y.a = try toBool(p, x.a);
     const b = try single(p, x.b);
     const c = try single(p, x.c);
@@ -1148,6 +1172,7 @@ fn callByName(p: *Parser, x: *const Tree, f: *const Tree, args: []const u32, bar
     }
     if (u.stack.len == mark) {
         if (std.meta.stringToEnum(features.Builtin, u.text(f.c))) |b| return builtin(p, x, b, args);
+        if (try builtins.libraryCall(p, x, f.c, args)) |y| return y;
         return p.failAt(f.loc, "'{s}' is not declared", f.c);
     }
     const d = try convert_.resolve(p, .{ .candidates = u.stack.from(mark), .explicit_args = f.b, .args = args, .where = x.loc }, f.c);
@@ -1218,7 +1243,7 @@ fn builtin(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32) E
         },
         .__builtin_va_start, .__builtin_va_end, .__builtin_va_copy => return variadic.check(p, x, b, args),
         .__builtin_complex, .__builtin_shufflevector, .__builtin_reduce_add, .__builtin_reduce_mul, .__builtin_reduce_and, .__builtin_reduce_or, .__builtin_reduce_xor, .__builtin_reduce_max, .__builtin_reduce_min => return vectors.builtin(p, x, b, args),
-        else => return try atomics.check(p, x, b, args) orelse p.failAt(x.loc, "this built-in function is not supported yet", none),
+        else => return if (builtins.has(b)) builtins.check(p, x, b, args) else try atomics.check(p, x, b, args) orelse p.failAt(x.loc, "this built-in function is not supported yet", none),
     };
     if (args.len != s.n) return p.failAt(x.loc, "this built-in function has another number of arguments", none);
     var out: [4]u32 = undefined;
@@ -1442,7 +1467,8 @@ fn construct(p: *Parser, x: *const Tree) Error!Tree {
     const u = p.u;
     const t = &u.types;
     const args = u.list(x.b);
-    const ty = x.ty;
+    var ty = x.ty;
+    if (t.classToFind(ty) != null) ty = try guides.find(p, ty, args, .{ .braces = x.flags.braces, .explicit = true }, x.loc);
     if (t.isRef(ty)) {
         if (args.len != 1) return p.failAt(x.loc, "a reference is made from one thing", none);
         return u.tree(try convert_.into(p, args[0], ty, .{ .explicit = true })).*;
@@ -1451,7 +1477,15 @@ fn construct(p: *Parser, x: *const Tree) Error!Tree {
         const made = try convert_.construct(p, ty, args, .{ .braces = x.flags.braces, .explicit = true, .value = args.len == 0 }, x.loc);
         return u.tree(made).*;
     }
-    if (t.kind(ty) == .auto) return p.unsupported("'auto(x)' is not supported yet");
+    if (t.kind(ty) == .auto) {
+        // A copy.
+        if (args.len != 1) return p.failAt(x.loc, "'auto' needs one value", none);
+        if (u.tree(args[0]).op == .braced) return p.failAt(x.loc, "the type of this is not clear", none);
+        const e = try single(p, args[0]);
+        const k = t.kind(u.tree(e).ty);
+        if (k == .overloaded or k == .bound_member or k == .void) return p.failAt(x.loc, "the type of this is not clear", none);
+        return u.tree(try convert(p, e, (try t.decay(u.tree(e).ty)).bare())).*;
+    }
     if (t.kind(ty) == .void) {
         if (args.len != 0) return p.failAt(x.loc, "void has no value", none);
         var y = x.*;
@@ -1482,7 +1516,11 @@ fn new(p: *Parser, x: *const Tree) Error!Tree {
     const t = &u.types;
     var y = x.*;
     var ty = t.pointee(x.ty);
-    if (t.kind(ty) == .auto) {
+    if (t.classToFind(ty) != null) {
+        const l: []const u32 = if (x.a == none) &.{} else u.list(u.tree(x.a).b);
+        ty = try guides.find(p, ty, l, .{ .braces = x.a != none and u.tree(x.a).op == .braced, .explicit = true }, x.loc);
+        y.ty = try t.pointer(ty);
+    } else if (t.kind(ty) == .auto) {
         const l = if (x.a == none) none else u.tree(x.a).b;
         if (u.list(l).len != 1) return p.failAt(x.loc, "'new auto' needs one value", none);
         ty = try t.decay(u.tree(u.list(l)[0]).ty);
@@ -1649,13 +1687,20 @@ fn defaultPart(p: *Parser, ty: Type, is_base: bool, where: u32) Error!u32 {
 // ---- noexcept ----
 
 /// Whether carrying out a settled expression can throw, [except.spec].
-fn mayThrow(p: *Parser, i: u32) Error!bool {
+pub fn mayThrow(p: *Parser, i: u32) Error!bool {
     const u = p.u;
     if (i == none) return false;
     const x = u.tree(i).*;
     switch (x.op) {
         .throw => return true,
         .paren, .unary, .postfix, .materialize => return mayThrow(p, x.a),
+        .statement_expr => {
+            // Only what compare.sig made is known to have nothing else.
+            if (!x.flags.alt) return true;
+            const s = u.tree(u.list(x.b)[0]).b;
+            for (0..u.list(s).len) |k| if (try mayThrow(p, u.decl(u.list(s)[k]).init)) return true;
+            return mayThrow(p, x.a);
+        },
         .cast => return (x.sub == @backingInt(unit.CastKind.dynamic) and x.category != .prvalue) or try mayThrow(p, x.a),
         .default_arg => return mayThrow(p, u.decl(x.a).init),
         .binary, .assign, .index => return try mayThrow(p, x.a) or try mayThrow(p, x.b),
@@ -1729,8 +1774,20 @@ pub fn deduceAuto(p: *Parser, pattern: Type, e: u32, where: u32) Error!Type {
     const u = p.u;
     const t = &u.types;
     const x = u.tree(e).*;
+    if (t.classToFind(pattern) != null) {
+        const one: []const u32 = &.{e};
+        return guides.find(p, pattern, if (x.op == .braced) u.list(x.b) else one, .{ .braces = x.op == .braced }, where);
+    }
     if (t.kind(pattern) == .decltype_auto) return decltypeOf(p, e, x.op == .paren);
-    if (x.op == .braced) return p.failAt(where, "'auto' from a list in braces is not supported yet", none);
+    if (x.op == .braced) {
+        // A std::initializer_list of what all elements are.
+        const r = t.isRef(pattern);
+        const plain = if (r) t.node(pattern).a else pattern;
+        if (t.kind(plain) != .auto) return p.failAt(where, "a list in braces does not fit the declared type", none);
+        const l = try t.withCv(try listType(p, u.list(x.b), where), plain.is_const, plain.is_volatile);
+        if (!r) return l;
+        return if (t.kind(pattern) == .lref) t.lref(l) else t.rref(l);
+    }
     const f = try single(p, e);
     const y = u.tree(f).*;
     if (t.kind(y.ty) == .overloaded or t.kind(y.ty) == .void) return p.failAt(where, "the type of this variable is not clear", none);
@@ -1740,6 +1797,28 @@ pub fn deduceAuto(p: *Parser, pattern: Type, e: u32, where: u32) Error!Type {
     const r = t.isRef(pattern);
     const from = if (r) y.ty else try t.decay(y.ty);
     return try replaceAuto(p, pattern, if (r) t.node(pattern).a else pattern, from) orelse p.failAt(where, "the initializer does not fit the declared type", none);
+}
+
+/// std::initializer_list<T>, where T is the type of every element.
+fn listType(p: *Parser, xs: []const u32, where: u32) Error!Type {
+    const u = p.u;
+    const t = &u.types;
+    var of: Type = types.no_type;
+    for (0..xs.len) |i| {
+        const e = try single(p, xs[i]);
+        const x = u.tree(e).*;
+        if (x.op == .braced or t.kind(x.ty) == .overloaded or t.kind(x.ty) == .void) return p.failAt(where, "the type of this list is not clear", none);
+        const one = (try t.decay(x.ty)).bare();
+        if (of != types.no_type and of != one) return p.failAt(where, "the elements of this list have several types", none);
+        of = one;
+    }
+    if (of == types.no_type) return p.failAt(where, "the type of an empty list is not known", none);
+    if (u.std_scope == none) return p.failAt(where, "a list in braces needs <initializer_list>", none);
+    const f = try lookup.inNamespace(u, u.std_scope, u.known.initializer_list, lookup.no_limit, .any);
+    const d = f.one(u);
+    u.stack.len = f.mark;
+    if (d == none or u.decl(d).kind != .template) return p.failAt(where, "a list in braces needs <initializer_list>", none);
+    return (try template.typeFor(p, d, try t.list(&.{.{ .kind = .type, .ty = of }}), where)) orelse p.failAt(where, "a list in braces needs <initializer_list>", none);
 }
 
 /// The whole `pattern` with its `auto` replaced so that `part` of it becomes `from`.
@@ -1802,7 +1881,13 @@ pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void
     const listed = e != none and form == .direct and u.tree(e).op == .construct and !u.tree(e).flags.checked;
     const args: []const u32 = if (listed) u.list(u.tree(e).b) else &.{};
     var ty = u.decl(v).ty;
-    if (hasAuto(p, ty)) {
+    if (t.classToFind(ty) != null) {
+        const in_braces = e != none and !listed and u.tree(e).op == .braced;
+        const one: []const u32 = if (e == none) &.{} else &.{e};
+        const values = if (listed) args else if (in_braces) u.list(u.tree(e).b) else one;
+        ty = try guides.find(p, ty, values, .{ .braces = in_braces, .explicit = form == .direct or e == none }, where);
+        u.decl(v).ty = ty;
+    } else if (hasAuto(p, ty)) {
         if (e == none) return p.failAt(where, "'auto' needs an initializer", none);
         if (listed and args.len != 1) return p.failAt(where, "'auto' needs one value", none);
         var from = if (listed) args[0] else e;
@@ -1891,34 +1976,6 @@ fn fromExpression(p: *Parser, x: u32, ty: Type, where: u32) Error!u32 {
     return convert(p, x, ty);
 }
 
-/// The type of name `i` of `n` in a structured binding.
-pub fn bindingType(p: *Parser, hidden: u32, i: u32, n: u32) Error!Type {
-    const u = p.u;
-    const t = &u.types;
-    const ty = t.deref(u.decl(hidden).ty);
-    const where = u.decl(hidden).loc;
-    if (t.kind(ty) == .array) {
-        if (t.arrayLen(ty) != n) return p.failAt(where, "the array has another number of elements", none);
-        return t.node(ty).a;
-    }
-    const c = u.classType(ty) orelse return p.failAt(where, "this cannot be taken apart", none);
-    // Tuples say so by std::tuple_size.
-    if (u.std_scope != none and u.named(u.std_scope, u.known.tuple_size) != none) {
-        if (try traits.hasTupleSize(p, ty)) return p.failAt(where, "taking tuples apart is not supported yet", none);
-    }
-    var count: u32 = 0;
-    var found: Type = types.no_type;
-    for (u.fieldsOf(c)) |f| {
-        if (u.decl(f).name == none) continue;
-        if (count == i) found = u.decl(f).ty;
-        count += 1;
-    }
-    if (count == 0 and u.classOf(c).nbases != 0) return p.failAt(where, "taking a class apart whose members are in a base is not supported yet", none);
-    if (count != n) return p.failAt(where, "the class has another number of members", none);
-    if (t.isRef(found)) return found;
-    return t.withCv(found, ty.is_const, ty.is_volatile);
-}
-
 // ---- functions ----
 
 /// The result type of the function being read is now known.
@@ -1991,9 +2048,10 @@ fn hiddenVariable(p: *Parser, ty: Type, e: u32, where: u32) Error!u32 {
 pub fn rangeVariables(p: *Parser, range: u32, where: u32) Error!RangeVariables {
     const u = p.u;
     const t = &u.types;
-    if (u.tree(range).op == .braced) return p.failAt(where, "a loop over a list in braces is not supported yet", none);
     var r: RangeVariables = undefined;
-    r.range = try hiddenVariable(p, try t.rref(.basic(.auto)), range, where);
+    // A list lives in the variable itself.
+    const pattern: Type = if (u.tree(range).op == .braced) .basic(.auto) else try t.rref(.basic(.auto));
+    r.range = try hiddenVariable(p, pattern, range, where);
     const ty = t.deref(u.decl(r.range).ty);
     var first: u32 = undefined;
     var last: u32 = undefined;
@@ -2042,8 +2100,8 @@ pub fn memberInitializers(p: *Parser, f: u32, end: u32) Error!u32 {
     const u = p.u;
     const class = p.class;
     const where = u.decl(f).loc;
-    var c: Written = .{ .class = class };
     const mark = u.stack.len;
+    var c: Written = .{ .class = class, .mark = mark };
     if (u.funcOf(f).synthesized and u.decl(f).a != none) try pushInit(p, u.memberOf(u.decl(f).a).?, try inheritedCall(p, f, where));
     if (p.pos < end) while (true) {
         try p.element(&c, memberInit, memberInitOpen);
@@ -2101,7 +2159,7 @@ fn inheritedCall(p: *Parser, f: u32, where: u32) Error!u32 {
     return p.make(.{ .op = .construct, .a = to, .b = l, .ty = u.decl(u.memberOf(to).?).ty, .loc = where, .flags = .{ .checked = true } });
 }
 
-const Written = struct { class: u32, delegates: bool = false };
+const Written = struct { class: u32, mark: u32, delegates: bool = false };
 
 fn pushInit(p: *Parser, d: u32, e: u32) Error!void {
     _ = try p.u.stack.addAll(&.{ d, e });
@@ -2114,6 +2172,28 @@ fn writtenFor(p: *Parser, from: u32, to: u32, d: u32) Error!?u32 {
         found = p.u.stack.items[i + 1];
     };
     return found;
+}
+
+/// Puts the values of `more` into the list `all`, both for the unnamed field `d`.
+fn join(p: *Parser, all: u32, more: u32, d: u32, where: u32) Error!void {
+    const u = p.u;
+    const class = u.classType(u.decl(d).ty).?;
+    const l = u.tree(all).b;
+    const from = u.tree(more).b;
+    const one = u.classOf(class).key == .@"union";
+    for (0..u.classOf(class).nfields) |k| {
+        const e = u.list(from)[k];
+        const old = u.list(l)[k];
+        if (e == none) {
+            if (one and old != none) return p.failAt(where, "another member of the union is initialized already", none);
+        } else if (old == none) {
+            u.list(l)[k] = e;
+        } else {
+            const f = u.fieldsOf(class)[k];
+            if (!u.decl(f).flags.anonymous) return p.failAt(where, "this is initialized twice", none);
+            try join(p, old, e, f, where);
+        }
+    }
 }
 
 fn memberInitOpen(_: *Written, p: *Parser, _: u32) Error!void {
@@ -2136,7 +2216,6 @@ fn memberInit(c: *Written, p: *Parser) Error!void {
     var ty: Type = undefined;
     if (target != none) {
         ty = u.decl(target).ty;
-        if (u.memberOf(target) != c.class) return p.unsupported("initializing a member of an unnamed union here is not supported yet");
         p.next();
     } else {
         const n = try p.name(.{ .want_type = true, .filter = .types });
@@ -2178,6 +2257,18 @@ fn memberInit(c: *Written, p: *Parser) Error!void {
         const args = u.list(x.b);
         e = try convert_.construct(p, ty.bare(), args, .{ .braces = x.flags.braces, .explicit = true, .value = args.len == 0, .base = target != c.class }, where);
     } else try settle(p, e);
+    if (u.decl(target).kind == .field) while (u.memberOf(target).? != c.class) {
+        // A member of an unnamed union or class: a list for that with only this value.
+        const own = u.memberOf(target).?;
+        const outer = unnamedField(u, own) orelse return p.failAt(where, "this member has no place in the class", none);
+        const mark = u.stack.len;
+        for (0..u.classOf(own).nfields) |i| _ = try u.stack.add(if (u.fieldsOf(own)[i] == target) e else none);
+        e = try p.make(.{ .op = .construct, .b = try u.popList(mark), .ty = u.decl(outer).ty.bare(), .loc = where, .flags = .{ .braces = true, .checked = true } });
+        target = outer;
+        // Another member of the same unnamed one may have been before.
+        var i = c.mark;
+        while (i < u.stack.len) : (i += 2) if (u.stack.items[i] == target) return join(p, u.stack.items[i + 1], e, target, where);
+    };
     // Pairs, also when an element is read once for every base of a pack.
     try pushInit(p, target, e);
 }

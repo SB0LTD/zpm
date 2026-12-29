@@ -14,6 +14,7 @@ const lower = @import("lower.sig");
 const inline_asm = @import("inline_asm.sig");
 const gen_object = @import("gen_object.sig");
 const gen_unwind = @import("gen_unwind.sig");
+const bindings = @import("bindings.sig");
 
 const ir = opt.ir;
 const V = ir.V;
@@ -201,6 +202,26 @@ pub fn stmt(l: *Lower, i: u32) Error!void {
     }
 }
 
+/// What is to be put back after the statements inside of an expression.
+pub const Inside = struct { depth: u32, scope: u32, child: u32, full: lower.Full };
+
+/// The statements of `({ ... })`; its value is computed next, and then `exit` follows.
+pub fn enter(l: *Lower, i: u32, x: *const Tree) Error!Inside {
+    const depth = l.m.cleanups.len;
+    const scope = l.scope;
+    const child = l.child;
+    l.scope = i;
+    l.child = 0;
+    for (l.u.list(x.b)) |s| try l.stmt(s);
+    return .{ .depth = depth, .scope = scope, .child = child, .full = l.beginFull() };
+}
+pub fn exit(l: *Lower, w: *const Inside) Error!void {
+    try l.endFull(w.full);
+    try l.leave(w.depth);
+    l.scope = w.scope;
+    l.child = w.child;
+}
+
 /// The value of a `case`, as the type of the switch has it.
 fn number(t: *const Tree, i: Int) i64 {
     const v: i64 = @bitCast(@as(u64, @truncate(exprs.integerOf(t))));
@@ -352,6 +373,11 @@ fn dispatch(l: *Lower, v: V, i: Int, s: []const Case, default: B) Error!void {
 // ---- variables ----
 
 fn variable(l: *Lower, d: u32) Error!void {
+    try oneVariable(l, d);
+    // References to the parts of a tuple.
+    for (bindings.others(l.u, d)) |k| try oneVariable(l, k);
+}
+fn oneVariable(l: *Lower, d: u32) Error!void {
     const u = l.u;
     const x = u.decl(d).*;
     if (x.kind != .variable or x.flags.@"extern") return;
@@ -408,6 +434,7 @@ fn returnStatement(l: *Lower, x: *const Tree) Error!void {
     }
     try l.endFull(old);
     try l.unwind(0);
+    if (l.in_handler) return l.fail("a constructor cannot return from a handler of its own 'try'");
     if (l.epilogue != none) return l.goto(l.epilogue);
     if (l.g.what == .function and l.returnsThis(l.g.decl)) v = .{ .v = try l.this() };
     return l.returnValue(v);

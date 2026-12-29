@@ -14,7 +14,7 @@
 //! (cfront/Module.sig in Sig), so that one writer serves both.
 //!
 //! Dynamic initialization: one function for every variable, called in the order of their
-//! definitions by one that the C library runs before `main`. Not done: lines for debuggers.
+//! definitions by one that the C library runs before `main`. debug.sig writes what debuggers read.
 //!
 //! `thread_local` variables that need code begin in every thread when it first uses one of them.
 //! A program reaches them through a function that begins them first and gives back the address
@@ -43,6 +43,7 @@ const tables = @import("tables.sig");
 const lower = @import("lower.sig");
 const vectors = @import("vectors.sig");
 const gen_unwind = @import("gen_unwind.sig");
+const debug_ = @import("debug.sig");
 
 const none = base.none;
 const Type = types.Type;
@@ -62,7 +63,7 @@ pub const Options = struct {
     data_sections: bool = false,
     omit_frame_pointer: bool = true,
     unwind_tables: bool = true,
-    /// Not made yet.
+    /// Without `optimize`, variables stay where a debugger finds them.
     debug_lines: bool = false,
     /// -fsanitize=undefined with traps.
     trap_undefined: bool = false,
@@ -147,6 +148,9 @@ pub const Global = struct {
     selectany: bool = false,
     dllexport: bool = false,
     section: ?[]const u8 = null,
+    visibility: unit.Visibility = .default,
+    /// Another name of this one: nothing is made for it.
+    alias: ?[]const u8 = null,
     alignment: u32 = 0,
     sub: u32 = none,
     at: u64 = 0,
@@ -189,6 +193,8 @@ pub const Object = struct {
     bytes: []const u8 = &.{},
     /// Addresses of 8 bytes, in the order of their places.
     relocs: []const Reloc = &.{},
+    /// Of `init` and `fini`: 65535 for those without one.
+    priority: u16 = 65535,
 
     pub const Kind = enum {
         data,
@@ -196,8 +202,9 @@ pub const Object = struct {
         /// Never changes, but has addresses.
         relro,
         bss,
-        /// The address of a function to be run before `main`.
+        /// The address of a function to be run before `main`, and after it.
         init,
+        fini,
     };
 };
 
@@ -278,6 +285,8 @@ pub const Config = struct {
     mem: []align(16) u8,
     /// Only for the name of the function that starts the file.
     path: []const u8 = "",
+    /// What a debugger wants to know is written too.
+    debug: ?debug_.Config = null,
     caps: Caps = .{},
 };
 
@@ -298,6 +307,7 @@ pub const Module = struct {
     out: ?*std.Io.Writer,
     mem: []align(16) u8,
     path: []const u8,
+    debug: ?debug_.Debug = null,
 
     globals: base.List(Global),
     /// (what, declaration, ...) to the global; its name to the global; a symbol's name to the symbol.
@@ -312,9 +322,11 @@ pub const Module = struct {
     /// Words with the address of something, where code and tables cannot name it themselves.
     words: base.List(Word),
     word_index: Table,
-    /// Variables with code to run before `main`, and that function.
+    /// Variables with code to run before `main`, and the functions that do so: `starts` from `start`
+    /// on, one for each priority.
     starting: base.List(u32),
     start: u32 = none,
+    starts: u32 = 0,
     /// thread_local ones that begin together, in the order of their definitions, and their function.
     threads: base.List(u32),
     thread_start: u32 = none,
@@ -366,6 +378,7 @@ pub const Module = struct {
             .out = c.out,
             .mem = c.mem,
             .path = c.path,
+            .debug = if (c.debug) |x| try .init(a, x, k) else null,
             .globals = try .init(a, k.globals),
             .known = try .init(a, k.globals),
             .links = try .init(a, k.globals),
@@ -456,10 +469,10 @@ pub const Module = struct {
             .coff => return false,
             .macho => return !g.defined or g.binding == .once or g.binding == .weak,
             .elf => {
-                if (g.defined) return m.o.pic and !m.o.pie and !m.o.hidden;
+                if (g.defined) return m.o.pic and !m.o.pie and g.visibility == .default;
                 // A weak symbol without a definition is 0, which no distance reaches.
                 if (g.binding == .weak) return true;
-                return m.o.pic or m.o.pie;
+                return (m.o.pic or m.o.pie) and g.visibility != .hidden;
             },
         }
     }
@@ -475,7 +488,7 @@ pub const Module = struct {
     pub fn need(m: *Module, g: *Global) Error!void {
         if (g.needed) return;
         g.needed = true;
-        if (g.defined) _ = try m.queue.add(m.indexOf(g));
+        if (g.defined and g.alias == null) _ = try m.queue.add(m.indexOf(g));
     }
     fn indexOf(m: *const Module, g: *const Global) u32 {
         return @intCast((@intFromPtr(g) - @intFromPtr(m.globals.items.ptr)) / @sizeOf(Global));
@@ -488,10 +501,45 @@ pub const Module = struct {
         const x = m.globals.at(i);
         if (x.name.len == 0) x.name = x.link;
         x.selectany = x.binding == .once;
+        x.visibility = m.visibilityOf(x);
+        if (x.what == .function or x.what == .variable) if (m.u.linkageOf(x.decl)) |k| {
+            if (k.section != none) x.section = m.u.text(k.section);
+            x.dllexport = k.dllexport and m.format == .coff and x.defined;
+        };
         try m.known.put(key, i);
         try m.links.put(try m.u.symbols.intern(x.link), i);
         return x;
     }
+    /// What the program says of `g` or of what it is in, or the options say of all that is defined.
+    fn visibilityOf(m: *const Module, g: *const Global) unit.Visibility {
+        const u = m.u;
+        var d = if (g.what == .type_info or g.what == .type_name) u.types.declOf(g.ty) orelse none else g.decl;
+        while (d != none) {
+            const x = u.decl(d);
+            if (x.flags.visibility != .none) return x.flags.visibility;
+            var s = x.scope;
+            while (s != none and switch (u.scope(s).kind) {
+                .class, .function, .namespace => u.scope(s).decl == none,
+                else => true,
+            }) s = u.scope(s).parent;
+            d = if (s == none) none else u.scope(s).decl;
+        }
+        return if (g.defined and m.o.hidden) .hidden else .default;
+    }
+    fn aliasOf(m: *const Module, d: u32) ?[]const u8 {
+        const k = m.u.linkageOf(d) orelse return null;
+        return if (k.alias == none) null else m.u.text(k.alias);
+    }
+    /// Lower numbers begin earlier.
+    pub fn priorityOf(m: *const Module, d: u32) u16 {
+        return if (m.u.linkageOf(d)) |k| k.init_priority else 65535;
+    }
+    fn beginsBefore(m: *Module, a: u32, b: u32) bool {
+        const x = m.priorityOf(a);
+        const y = m.priorityOf(b);
+        return if (x != y) x < y else a < b;
+    }
+
     pub fn keyOf(what: What, d: u32, more: u32) u64 {
         return (@as(u64, @backingInt(what)) << 56) | (@as(u64, more & 0xff_ffff) << 32) | d;
     }
@@ -514,9 +562,11 @@ pub const Module = struct {
         if (m.known.get(key)) |g| return m.globals.at(g);
         const x = m.u.decl(d).*;
         if (m.u.funcOf(d).deleted) return m.fail(x.loc, "the deleted function '{s}' is needed", x.name);
-        const has = try m.hasBody(d);
+        const alias = m.aliasOf(d);
+        const has = alias != null or try m.hasBody(d);
         const binding = try m.bindingOf(d);
         var g: Global = .{
+            .alias = alias,
             .link = undefined,
             .name = m.u.text(x.name),
             .kind = .function,
@@ -564,10 +614,12 @@ pub const Module = struct {
         const u = m.u;
         if (!u.decl(d).flags.defined) if (u.memberOf(d)) |c| try template.defineMembers(m.p, c);
         const x = u.decl(d).*;
-        const defined = x.flags.defined and !x.flags.@"extern";
+        const alias = m.aliasOf(d);
+        const defined = alias != null or (x.flags.defined and !x.flags.@"extern");
         const k = u.scope(x.scope).kind;
         if (!defined and (k == .block or k == .function)) return m.fail(x.loc, "a declaration inside a function of a variable outside is not supported yet", none);
         var g: Global = .{
+            .alias = alias,
             .link = undefined,
             .name = u.text(x.name),
             .kind = .variable,
@@ -844,6 +896,7 @@ pub const Module = struct {
                 m.now = g;
                 defer m.now = null;
                 const r = if (g.kind == .function) lower.compile(m, g, backend) else m.data(g, backend);
+                if (g.what == .variable) if (m.debug) |*x| try x.variable(g);
                 r catch |e| {
                     // The others may have something to say too.
                     if (e != error.Invalid) return e;
@@ -858,11 +911,18 @@ pub const Module = struct {
             }
             if (m.starting.len == 0 or m.start != none) break;
             const file = if (std.mem.lastIndexOfAny(u8, m.path, "/\\")) |k| m.path[k + 1 ..] else m.path;
-            const g = try m.add(keyOf(.start, 0, 0), .{ .link = try m.own(try m.fmtText("_GLOBAL__sub_I_{s}", .{file})), .name = "", .kind = .function, .what = .start, .defined = true });
-            m.start = m.indexOf(g);
-            // In the order of the definitions.
-            std.mem.sort(u32, m.starting.slice(), {}, std.sort.asc(u32));
-            try m.need(g);
+            // In the order of the definitions, where nothing else is said.
+            std.mem.sort(u32, m.starting.slice(), m, beginsBefore);
+            var last: ?u16 = null;
+            for (m.starting.slice()) |d| {
+                const n = m.priorityOf(d);
+                if (last == n) continue;
+                last = n;
+                const g = try m.add(keyOf(.start, 0, n), .{ .link = try m.own(try m.fmtText("_GLOBAL__sub_I_{s}", .{file})), .name = "", .kind = .function, .what = .start, .n = n, .defined = true });
+                if (m.start == none) m.start = m.indexOf(g);
+                m.starts += 1;
+                try m.need(g);
+            }
         }
         if (m.failed or m.u.log.errors != 0) return error.Invalid;
         for (m.pool.slice()) |*c| {
@@ -872,10 +932,18 @@ pub const Module = struct {
         for (m.words.slice()) |*w| {
             try backend.object(m, &Object{ .g = null, .link = w.label, .size = 8, .kind = .relro, .alignment = 8, .bytes = &zero, .relocs = &.{.{ .at = 0, .link = w.link, .add = 0 }} });
         }
-        if (m.start != none) {
-            const f = m.globals.at(m.start);
-            try backend.object(m, &Object{ .g = null, .link = "", .size = 8, .kind = .init, .alignment = 8, .bytes = &zero, .relocs = &.{.{ .at = 0, .link = f.link, .add = 0 }} });
+        for (0..m.starts) |k| {
+            const f = m.globals.at(m.start + @as(u32, @intCast(k)));
+            try backend.object(m, &Object{ .g = null, .link = "", .size = 8, .kind = .init, .alignment = 8, .bytes = &zero, .relocs = &.{.{ .at = 0, .link = f.link, .add = 0 }}, .priority = @intCast(f.n) });
         }
+        for (m.u.linkages.slice()) |k| inline for (.{ "constructor", "destructor" }) |which| if (@field(k, which)) |order| {
+            const d = k.decl;
+            if (m.u.decl(d).kind != .function) return m.fail(m.u.decl(d).loc, "only a function can run before or after 'main'", none);
+            if (m.known.get(keyOf(.function, d, @backingInt(mangle.Variant.plain)))) |g| {
+                const f = m.globals.at(g);
+                if (f.defined) try backend.object(m, &Object{ .g = null, .link = "", .size = 8, .kind = if (which[0] == 'c') .init else .fini, .alignment = 8, .bytes = &zero, .relocs = &.{.{ .at = 0, .link = f.link, .add = 0 }}, .priority = order });
+            }
+        };
     }
 
     /// What has to be there though nobody here may use it.
@@ -891,15 +959,28 @@ pub const Module = struct {
                 bad = true;
             };
         }
+        // What has a second name may be known in this file only.
+        for (u.linkages.slice()) |k| if (k.alias != none) for (0..n) |i| {
+            const d: u32 = @intCast(i);
+            const x = u.decl(d);
+            if (x.name != k.alias or d == k.decl or u.memberOf(d) != null) continue;
+            if (x.kind == .function and x.flags.c_linkage and x.flags.defined) try m.need(try m.functionOf(d, .plain));
+            if (x.kind == .variable and x.flags.defined and u.scope(x.scope).kind == .global) try m.need(try m.variableOf(d));
+        };
         if (bad) return error.Invalid;
     }
     fn root(m: *Module, d: u32) Error!void {
         const u = m.u;
         const x = u.decl(d).*;
         if (x.flags.invalid or u.types.isDependent(x.ty)) return;
+        if (u.linkageOf(d)) |k| if (k.alias != none) {
+            return m.need(if (x.kind == .function) try m.functionOf(d, .plain) else if (x.kind == .variable) try m.variableOf(d) else return);
+        };
         switch (x.kind) {
             .function => {
                 const f = u.funcOf(d).*;
+                const runs = if (u.linkageOf(d)) |k| (k.constructor != null or k.destructor != null) and x.flags.defined else false;
+                if (runs) return m.need(try m.functionOf(d, .plain));
                 const written = f.body != none or (f.synthesized and !f.implicit and x.flags.defined);
                 if (!(written or x.flags.used) or f.deleted) return;
                 const b = try m.bindingOf(d);
@@ -1215,15 +1296,18 @@ pub const Module = struct {
         switch (m.format) {
             .elf => {
                 try m.print("\t.{s} {s}\n", .{ if (weak) "weak" else "globl", name });
-                if (m.o.hidden) try m.print("\t.hidden {s}\n", .{name});
+                if (g.visibility != .default) try m.print("\t.{s} {s}\n", .{ @tagName(g.visibility), name });
             },
             .macho => {
                 try m.print("\t.globl {s}\n", .{name});
                 if (weak) try m.print("\t.weak_definition {s}\n", .{name});
-                if (m.o.hidden) try m.print("\t.private_extern {s}\n", .{name});
+                if (g.visibility == .hidden) try m.print("\t.private_extern {s}\n", .{name});
                 if (g.used) try m.print("\t.no_dead_strip {s}\n", .{name});
             },
-            .coff => try m.print("\t.{s} {s}\n", .{ if (g.binding == .weak) "weak" else "globl", name }),
+            .coff => {
+                try m.print("\t.{s} {s}\n", .{ if (g.binding == .weak) "weak" else "globl", name });
+                if (g.dllexport) try m.print("\t.section .drectve,\"yn\"\n\t.ascii \" -export:{s}{s}\"\n", .{ g.link, if (g.kind == .variable) ",data" else "" });
+            },
         }
     }
 
@@ -1295,12 +1379,25 @@ pub const Module = struct {
 
     /// Static data as text.
     pub fn writeObject(m: *Module, x: *const Object) Error!void {
-        if (x.kind == .init) {
-            try m.print("\t.section {s}\n\t.p2align 3\n", .{switch (m.format) {
-                .elf => ".init_array,\"aw\",@init_array",
-                .macho => "__DATA,__mod_init_func,mod_init_funcs",
-                .coff => ".ctors,\"dw\"",
-            }});
+        if (x.kind == .init or x.kind == .fini) {
+            const first = x.kind == .init;
+            const plain = x.priority == 65535;
+            switch (m.format) {
+                .elf => {
+                    const name = if (first) "init_array" else "fini_array";
+                    if (plain) try m.print("\t.section .{s},\"aw\",@{s}\n", .{ name, name }) else try m.print("\t.section .{s}.{d:0>5},\"aw\",@{s}\n", .{ name, x.priority, name });
+                },
+                .macho => {
+                    if (!first) return m.fail(0, "a function to be run after 'main' is not supported for macOS yet", none);
+                    try m.print("\t.section __DATA,__mod_init_func,mod_init_funcs\n", .{});
+                },
+                .coff => {
+                    const name = if (first) ".ctors" else ".dtors";
+                    // These are walked from the end.
+                    if (plain) try m.print("\t.section {s},\"dw\"\n", .{name}) else try m.print("\t.section {s}.{d:0>5},\"dw\"\n", .{ name, 65535 - x.priority });
+                },
+            }
+            try m.print("\t.p2align 3\n", .{});
             return m.writeData(x);
         }
         const name = try m.quoted(x.link);
@@ -1317,8 +1414,8 @@ pub const Module = struct {
             return m.print("\t.p2align 3\n{s}:\n\t.quad __tlv_bootstrap\n\t.quad 0\n\t.quad {s}\n", .{ name, from });
         }
         if (x.g) |g| try m.linkage(g, name);
-        try m.section("", if (x.thread_local) (if (zero and m.format != .coff) .tbss else .tdata) else switch (x.kind) {
-            .data, .init => .data,
+        try m.section(if (x.g) |g| g.section orelse "" else "", if (x.thread_local) (if (zero and m.format != .coff) .tbss else .tdata) else switch (x.kind) {
+            .data, .init, .fini => .data,
             .rodata => .rodata,
             .relro => .relro,
             .bss => .bss,
@@ -1364,9 +1461,23 @@ pub const Module = struct {
 
     /// The end of the text.
     pub fn finishText(m: *Module) Error!void {
-        for (m.globals.slice()) |*g| if (g.needed and !g.defined and g.binding == .weak) {
-            try m.print("\t{s} {s}\n", .{ if (m.format == .macho) ".weak_reference" else ".weak", try m.quoted(g.link) });
-        };
+        if (m.debug) |*x| try x.write(m);
+        for (m.globals.slice()) |*g| {
+            if (!g.needed) continue;
+            const name = try m.quoted(g.link);
+            if (g.alias) |to| {
+                const loc = m.u.decl(g.decl).loc;
+                if (m.format == .macho) return m.fail(loc, "there are no aliases on macOS", none);
+                const target = m.links.get(try m.u.symbols.intern(try m.kept(to)));
+                if (target == null or !m.globals.at(target.?).defined) return m.fail(loc, "the alias '{s}' names nothing that is defined here", m.u.decl(g.decl).name);
+                try m.linkage(g, name);
+                if (m.format == .elf) try m.print("\t.type {s},@{s}\n", .{ name, if (g.kind == .function) "function" else if (g.thread_local) "tls_object" else "object" });
+                try m.print("\t.set {s}, {s}\n", .{ name, try m.quoted(m.globals.at(target.?).link) });
+            } else if (!g.defined) {
+                if (g.binding == .weak) try m.print("\t{s} {s}\n", .{ if (m.format == .macho) ".weak_reference" else ".weak", name });
+                if (g.visibility != .default and m.format == .elf) try m.print("\t.{s} {s}\n", .{ @tagName(g.visibility), name });
+            }
+        }
         switch (m.format) {
             .elf => try m.print("\t.section .note.GNU-stack,\"\",@progbits\n", .{}),
             .macho => try m.print("\t.subsections_via_symbols\n", .{}),

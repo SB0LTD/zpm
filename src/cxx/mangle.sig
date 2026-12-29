@@ -235,11 +235,42 @@ pub const Mangler = struct {
         if (m.templateFor(d)) |t| {
             const p = u.templateOf(t).pattern;
             if (p == none) return m.refuse("this template's signature is not known");
-            if (!u.templateOf(t).requires.empty() or !u.funcOf(p).requires_tokens.empty()) return m.refuse("naming a function template with a requires clause is not supported yet");
             ty = u.decl(p).ty;
             if (f.role != .constructor and f.role != .destructor and f.role != .conversion) try m.typeName(u.types.node(ty).a);
         }
         try m.parameters(ty);
+        try m.constraint(d);
+    }
+
+    /// Functions that differ in their constraints only have different names. The ABI spells the
+    /// expression; here `Q` is followed by a vendor's expression, `u <name> E`, whose name is a hash of the
+    /// tokens: every file that sees the same text gets the same name, but another compiler does not.
+    fn constraint(m: *Mangler, d: u32) Error!void {
+        const u = m.u;
+        var h: std.hash.Fnv1a_64 = .init();
+        var some = false;
+        if (m.templateFor(d)) |t| {
+            const x = u.templateOf(t);
+            for (0..x.nparams) |i| {
+                const c = u.template_params.at(x.params + @as(u32, @intCast(i))).constraint;
+                if (c.empty()) continue;
+                h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, @intCast(i))));
+                m.spelled(&h, c, &some);
+            }
+            m.spelled(&h, x.requires, &some);
+        }
+        m.spelled(&h, u.funcOf(d).requires_tokens, &some);
+        if (some) try m.print("Qu18requires{x:0>10}E", .{h.final() & 0xff_ffff_ffff});
+    }
+    fn spelled(m: *Mangler, h: *std.hash.Fnv1a_64, r: unit.Range, some: *bool) void {
+        if (r.empty()) return;
+        some.* = true;
+        for (m.u.tokens[r.start..r.end]) |t| {
+            h.update(@tagName(t.kind));
+            if (t.sym != none) h.update(m.u.text(t.sym));
+            h.update(" ");
+        }
+        h.update(";");
     }
 
     fn parameters(m: *Mangler, ty: Type) Error!void {
@@ -907,6 +938,7 @@ pub const Mangler = struct {
                 return m.expression(e.b);
             },
             .conditional => {
+                if (e.b == none) return m.refuse("this expression in a signature is not supported");
                 try m.put("qu");
                 try m.expression(e.a);
                 try m.expression(e.b);
