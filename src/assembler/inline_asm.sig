@@ -194,6 +194,7 @@ const Expander = struct {
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => try x.ppcOperand(q, m),
                 .sparc64 => try x.sparcOperand(q, m),
                 .avr => try x.avrOperand(q, m),
+                .m68k => try x.m68kOperand(q, m),
             }
         }
         if (part != null) return x.fail("missing '}}' in the assembly", .{});
@@ -617,6 +618,50 @@ const Expander = struct {
             .mem => |mem| {
                 if (m != 0 or mem.index.len > 0 or mem.base.len == 0 or mem.symbol.len > 0) return x.fail("this address is not supported", .{});
                 try x.print("{s}, {d}", .{ mem.base, mem.disp });
+            },
+        }
+    }
+
+    // ------------------------------------------------------------------ 68020
+
+    /// c: a number or an address without `#`. R: the register after this one, or the place
+    /// four bytes on.
+    fn m68kOperand(x: *Expander, q: *const Operand, m: u8) Error!void {
+        switch (q.value) {
+            .label => |name| try x.put(name),
+            .imm => |v| switch (m) {
+                0 => try x.print("#{d}", .{v}),
+                'c' => try x.print("{d}", .{v}),
+                else => return x.fail("a number has no modifier '{c}'", .{m}),
+            },
+            .symbol => |s| switch (m) {
+                0, 'c', 'a' => {
+                    if (m == 0) try x.put("#");
+                    try x.symbol(s.name, s.addend);
+                },
+                else => return x.fail("an address has no modifier '{c}'", .{m}),
+            },
+            .reg => |name| {
+                const n = @import("m68k.sig").register(name) orelse return x.fail("'{s}' is not a register", .{name});
+                switch (m) {
+                    0 => try x.print("%{s}", .{name}),
+                    'R' => {
+                        if (n & 7 == 7) return x.fail("there is no register after '{s}'", .{name});
+                        try x.print("%{s}{d}", .{ @as([]const u8, if (n < 8) "d" else if (n < 16) "a" else "fp"), (n & 7) + 1 });
+                    },
+                    // The address that is in it.
+                    'a' => try x.print("(%{s})", .{name}),
+                    else => return x.fail("a register has no modifier '{c}'", .{m}),
+                }
+            },
+            .mem => |mem| {
+                if (m != 0 and m != 'R') return x.fail("a place in memory has no modifier '{c}'", .{m});
+                const disp = mem.disp + @as(i64, if (m == 'R') 4 else 0);
+                try x.put("(");
+                if (mem.symbol.len > 0) try x.symbol(mem.symbol, disp) else try x.print("{d}", .{disp});
+                if (mem.base.len > 0) try x.print(",%{s}", .{mem.base});
+                if (mem.index.len > 0) try x.print(",%{s}.l*{d}", .{ mem.index, mem.scale });
+                try x.put(")");
             },
         }
     }

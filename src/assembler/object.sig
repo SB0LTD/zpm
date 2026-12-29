@@ -169,6 +169,7 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
         .powerpc, .powerpcle => 20,
         .sparc64 => 43,
         .avr => 83,
+        .m68k => 4,
     };
     const word: usize = if (wide) 8 else 4;
     const n = out.sections.len;

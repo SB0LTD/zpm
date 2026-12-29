@@ -1,5 +1,5 @@
 //! An assembler: GNU syntax for x86-64 and x86 (AT&T and Intel), ARM64, 32-bit ARM (A32 and
-//! Thumb), RISC-V, LoongArch, MIPS, PowerPC, SPARC V9, s390x and AVR, for ELF, COFF and Mach-O. No
+//! Thumb), RISC-V, LoongArch, MIPS, PowerPC, SPARC V9, s390x, AVR and 68020, for ELF, COFF and Mach-O. No
 //! allocator, no state outside of the memory the caller gives, no panics on bad input.
 //!
 //!     var diag: Diag = .{};
@@ -70,6 +70,7 @@ test {
     _ = @import("powerpc.sig");
     _ = @import("sparc64.sig");
     _ = @import("avr.sig");
+    _ = @import("m68k.sig");
     _ = object;
     _ = inline_asm;
     _ = constraints;

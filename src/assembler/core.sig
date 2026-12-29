@@ -1,7 +1,7 @@
 //! The part of the assembler that knows no processor: statements, macros, expressions, symbols,
 //! sections, layout and relocations. directives.sig has the directives; x86.sig, arm64.sig,
-//! arm.sig, riscv.sig, loongarch.sig, mips.sig, powerpc.sig, s390x.sig and
-//! avr.sig the instructions.
+//! arm.sig, riscv.sig, loongarch.sig, mips.sig, powerpc.sig, s390x.sig,
+//! avr.sig and m68k.sig the instructions.
 //!
 //! A section is a chain of fragments. Most hold bytes; the others have a size that is only known
 //! once the addresses are (alignment, `.org`, jumps with a short and a long form, LEB128). What an
@@ -17,6 +17,7 @@ const arm = @import("arm.sig");
 const riscv = @import("riscv.sig");
 const s390x = @import("s390x.sig");
 const avr = @import("avr.sig");
+const m68k = @import("m68k.sig");
 const mips = @import("mips.sig");
 const loongarch = @import("loongarch.sig");
 const powerpc = @import("powerpc.sig");
@@ -470,7 +471,8 @@ pub const FragKind = enum(u8) {
     fill,
     /// Up to offset `expr` of the section.
     org,
-    /// x86 jump: `cc` (0xff: always) to `expr`. Thumb: see `relaxedKind` in arm.sig.
+    /// x86 jump: `cc` (0xff: always) to `expr`. Thumb: see `relaxedKind` in arm.sig. 68020:
+    /// `value` is the first word.
     jump,
     uleb,
     sleb,
@@ -915,6 +917,7 @@ pub const Asm = struct {
                 if (a.arch().isPpc() and try powerpc.directive(a, w, &l)) return;
                 if (a.arch() == .sparc64 and try sparc64.directive(a, w, &l)) return;
                 if (a.arch() == .avr and try avr.directive(a, w, &l)) return;
+                if (a.arch() == .m68k and try m68k.directive(a, w, &l)) return;
                 return a.unsupported("unknown directive '{s}'", .{w});
             }
             // Name .req register
@@ -952,6 +955,7 @@ pub const Asm = struct {
             .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.instruction(a, w, l),
             .sparc64 => try sparc64.instruction(a, w, l),
             .avr => try avr.instruction(a, w, l),
+            .m68k => try m68k.instruction(a, w, l),
         }
         if (!l.done()) return a.fail("unexpected '{s}' after the instruction", .{l.rest()});
     }
@@ -1500,6 +1504,10 @@ pub const Asm = struct {
             const save = l.i;
             l.i += 1;
             const w = l.word();
+            if (a.arch() == .m68k) if (m68k.operator(w)) |m| {
+                a.nodes.at(x).mod = m;
+                return x;
+            };
             for (mod_names) |m| if (std.ascii.eqlIgnoreCase(m[0], w)) {
                 a.nodes.at(x).mod = m[1];
                 return x;
@@ -2036,6 +2044,7 @@ pub const Asm = struct {
             },
             .jump => {
                 if (a.arch().isArm32()) return arm.measure(a, f);
+                if (a.arch() == .m68k) return m68k.measure(a, f);
                 if (f.flag) return x86.longJump(a, f.cc);
                 const v = try a.eval(f.expr);
                 if (v.plus != none and v.minus == none and v.mod == .none) if (a.locate(v.plus)) |x| {
@@ -2271,12 +2280,13 @@ pub const Asm = struct {
                         .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.nops(b, a.arch().isBig()),
                         .sparc64 => sparc64.nops(b),
                         .avr => @memset(b, 0),
+                        .m68k => m68k.nops(b),
                     } else {
                         const v: u64 = if (f.expr == none) 0 else @bitCast(a.constOf(f.expr) orelse 0);
                         repeat(b, v, f.width, a.arch().isBig());
                     },
                     .fill, .org => repeat(b, f.value, f.width, a.arch().isBig()),
-                    .jump => if (a.arch().isArm32()) arm.putJump(b, f) else x86.putJump(b, f.cc, f.flag),
+                    .jump => if (a.arch().isArm32()) arm.putJump(b, f) else if (a.arch() == .m68k) m68k.putJump(b, f) else x86.putJump(b, f.cc, f.flag),
                     .uleb, .sleb => {
                         const v = (try a.eval(f.expr)).off;
                         var u: u64 = @bitCast(v);
@@ -2463,6 +2473,7 @@ pub const Asm = struct {
             .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.relocation(a, kind, v.mod),
             .sparc64 => try sparc64.relocation(a, kind, v.mod, a.aux_now),
             .avr => try avr.relocation(a, kind, v.mod),
+            .m68k => try m68k.relocation(a, kind, v.mod),
         } };
     }
 
@@ -2478,6 +2489,7 @@ pub const Asm = struct {
             .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.dataReloc(a, kind, mod),
             .sparc64 => sparc64.dataReloc(a, kind, mod),
             .avr => avr.dataReloc(a, kind, mod),
+            .m68k => m68k.dataReloc(a, kind, mod),
         };
     }
 
@@ -2541,11 +2553,13 @@ pub const Asm = struct {
                 a.line = f.line;
                 const sec = a.chains.at(f.chain).section;
                 const is_arm = a.arch().isArm32();
-                const width: u32 = if (is_arm) @intCast(f.size) else if (!f.flag) 1 else if (a.x86Code16()) 2 else 4;
+                const is_m68k = a.arch() == .m68k;
+                const width: u32 = if (is_arm) @intCast(f.size) else if (is_m68k) m68k.jumpWidth(f) else if (!f.flag) 1 else if (a.x86Code16()) 2 else 4;
                 const place = f.addr + f.size - width;
                 var v = try a.eval(f.expr);
-                v.off -%= if (is_arm) 4 else width;
-                const kind: Fix = if (is_arm) arm.jumpFix(f) else if (f.flag) .x_jmp32 else .x_rel8;
+                // The 68020 counts from behind the first word.
+                v.off -%= if (is_arm) 4 else if (is_m68k) @intFromBool(width == 1) else width;
+                const kind: Fix = if (is_arm) arm.jumpFix(f) else if (is_m68k) m68k.jumpFix(f) else if (f.flag) .x_jmp32 else .x_rel8;
                 a.aux_now = 0;
                 switch (try a.settle(&v, kind, sec, place)) {
                     .number => |x| if (pass == 1) {
@@ -2575,6 +2589,7 @@ pub const Asm = struct {
     fn patch(a: *Asm, f: *const Fixup, b: []u8, number_: i64, mod: Mod) Error!void {
         const x = if (a.arch() == .avr) avr.piece(mod, number_) else number_;
         const order: std.lang.Endian = if (a.arch().isBig()) .big else .little;
+        if (a.arch() == .m68k) try m68k.check(a, f, x);
         switch (f.kind) {
             .d8, .p8, .x_abs8 => {
                 if (x < -128 or x > 255) return a.fail("{d} does not fit in a byte", .{x});
@@ -2761,6 +2776,7 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
             .mips, .mipsel, .mips64, .mips64el, .powerpc64, .powerpc64le, .powerpc, .powerpcle => '#',
             .sparc64 => '!',
             .avr => ';',
+            .m68k => '|',
             .aarch64 => if (t.format == .macho) ';' else 0,
             .arm, .thumb => '@',
         },
@@ -2780,6 +2796,7 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
     if (t.format != .elf and t.arch.isArm32()) return a.unsupported("32-bit ARM has only ELF", .{});
     if (t.format != .elf and t.arch.isPpc()) return a.unsupported("PowerPC has only ELF", .{});
     if (t.format != .elf and t.arch == .sparc64) return a.unsupported("SPARC has only ELF", .{});
+    if (t.format != .elf and t.arch == .m68k) return a.unsupported("68020 has only ELF", .{});
     if (t.arch == .avr) {
         if (t.format != .elf) return a.unsupported("AVR has only ELF", .{});
         a.flags = 2;
