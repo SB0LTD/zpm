@@ -889,11 +889,21 @@ pub const Code = struct {
     nj: usize = 0,
     refs: []Ref,
     nr: usize = 0,
-    /// Where the source position changes; may be empty.
+    /// Where the source position changes and where functions leave their frame; may be empty.
     lines: []Line = &.{},
     nl: usize = 0,
 
-    pub const Line = struct { at: u32, loc: u32 };
+    pub const Line = struct {
+        at: u32,
+        loc: u32,
+        what: enum {
+            position,
+            /// The frame is gone; a return comes next.
+            left,
+            /// Behind a return: other code of the function, with its frame.
+            again,
+        } = .position,
+    };
     pub const Jump = struct {
         at: u32,
         to: B,
@@ -911,10 +921,24 @@ pub const Code = struct {
     pub fn label(p: *Code, b: B) ir.Error!void {
         p.labels[b] = p.n;
     }
+    /// What comes next is from there.
+    pub fn position(p: *Code, loc: u32) ir.Error!void {
+        const last = if (p.nl == 0) 0 else p.lines[p.nl - 1].loc;
+        if (loc != 0 and loc != last) try p.mark(.{ .at = p.n, .loc = loc });
+    }
+    fn mark(p: *Code, x: Line) ir.Error!void {
+        if (p.lines.len == 0) return;
+        if (p.nl == p.lines.len) return error.NoSpace;
+        p.lines[p.nl] = x;
+        p.nl += 1;
+    }
     pub fn inst(p: *Code, m: M) ir.Error!void {
-        if (m.loc != 0 and p.nl < p.lines.len and (p.nl == 0 or p.lines[p.nl - 1].loc != m.loc)) {
-            p.lines[p.nl] = .{ .at = p.n, .loc = m.loc };
-            p.nl += 1;
+        try p.position(m.loc);
+        if (m.op == .ret) {
+            const loc = if (p.nl == 0) 0 else p.lines[p.nl - 1].loc;
+            try p.mark(.{ .at = p.n, .loc = loc, .what = .left });
+            try p.bytes((try encode(m)).slice());
+            return p.mark(.{ .at = p.n, .loc = loc, .what = .again });
         }
         if (m.op == .jmp or m.op == .jcc) {
             if (p.nj == p.jumps.len) return error.NoSpace;
@@ -1138,6 +1162,25 @@ test "addresses of symbols" {
     try std.testing.expectEqualSlices(u8, &.{ 0x64, 0x8b, 0x15, 0x2c, 0, 0, 0, 0x50, 0x8b, 0x05, 0, 0, 0, 0, 0x8b, 0x14, 0x82, 0x58, 0x8d, 0x92, 0, 0, 0, 0 }, fs.slice());
     try expect(.{ .op = .call_sym, .aux = 1 }, &.{ 0xe8, 0, 0, 0, 0 });
     try expect(.{ .op = .call_sym, .aux = 1, .how = .import }, &.{ 0xff, 0x15, 0, 0, 0, 0 });
+}
+
+test "source positions and returns" {
+    var b: [64]u8 = undefined;
+    var lines: [8]Code.Line = undefined;
+    var p: Code = .{ .b = &b, .labels = &.{}, .jumps = &.{}, .refs = &.{}, .lines = &lines };
+    try p.inst(.{ .op = .cdq, .loc = 5 });
+    try p.inst(.{ .op = .cdq, .loc = 5 });
+    try p.inst(.{ .op = .ret, .imm = 4, .loc = 7 });
+    try p.inst(.{ .op = .cdq, .loc = 7 });
+    try p.finish();
+    try std.testing.expectEqualSlices(Code.Line, &.{
+        .{ .at = 0, .loc = 5 },
+        .{ .at = 2, .loc = 7 },
+        .{ .at = 2, .loc = 7, .what = .left },
+        .{ .at = 5, .loc = 7, .what = .again },
+    }, lines[0..p.nl]);
+    p.lines = lines[0..p.nl];
+    try std.testing.expectError(error.NoSpace, p.inst(.{ .op = .cdq, .loc = 9 }));
 }
 
 test "jumps as short as they can be" {
