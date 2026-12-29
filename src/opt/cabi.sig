@@ -1,7 +1,8 @@
 //! How C functions pass arguments and results: System V x86-64, Windows x64, AAPCS64,
 //! Apple's ARM64 and Windows on ARM64; the conventions of 32-bit x86, AAPCS for ARM of 32 bits,
 //! those of RISC-V and LoongArch, of MIPS (o32, n64), of PowerPC (System V for 32 bits, ELFv2), of
-//! z/Architecture and of SPARC V9.
+//! z/Architecture and of SPARC V9, of the 68000's family (System V, as Linux has it) and of AVR
+//! (avr-gcc's).
 //!
 //! A front end describes a type by its size, its alignment and its scalar parts (`Type`),
 //! and gets back where the bytes go. No allocator, no dependency on a front end's types.
@@ -13,7 +14,7 @@
 //!     s.pops()                                 // how many of them the callee takes off
 //!
 //! With words of 4 bytes, a part of 8 in a general register is in that and the next one (on x86
-//! in eax and edx).
+//! in eax and edx). AVR's registers are bytes: a part is in as many of them, the lowest one first.
 //!
 //! Where memory has the high byte first, a part that does not fill its register is its lower end,
 //! or, if it says so (`Part.image`), its upper end. A scalar that is narrower than its word on the
@@ -67,6 +68,11 @@ pub const Abi = enum {
     // bits else in its second one.
     s390x,
     sparcv9,
+    // The 68000's family with float registers: every argument is on the stack.
+    m68k,
+    // AVR: a word has 2 bytes, and `Loc.stack` counts bytes. A part in registers may be a byte
+    // larger than what is left of the value.
+    avr,
 
     /// ARM64.
     pub fn isArm(a: Abi) bool {
@@ -85,12 +91,13 @@ pub const Abi = enum {
     pub fn word(a: Abi) u32 {
         return switch (a) {
             .sysv, .win64, .aapcs64, .apple_arm64, .win_arm64, .lp64, .lp64f, .lp64d, .n64, .elfv2, .s390x, .sparcv9 => 8,
+            .avr => 2,
             else => 4,
         };
     }
     /// What the stack pointer is a multiple of at a call.
     pub fn stackAlign(a: Abi) u32 {
-        return if (a.isArm32() or a == .o32 or a == .s390x) 8 else 16;
+        return if (a == .avr) 1 else if (a == .m68k) 4 else if (a.isArm32() or a == .o32 or a == .s390x) 8 else 16;
     }
 
     pub const X86 = struct {
@@ -343,6 +350,19 @@ pub const State = struct {
                 if (isFloat(t) and t.size <= 4) return .one(.parts, t.size, Loc.sse(16));
                 return sparcWords(t, 0, true);
             },
+            .m68k => return retM68k(t),
+            .avr => {
+                if (t.size > 8) {
+                    // The first argument.
+                    var pointer: Type = t;
+                    pointer.size = 2;
+                    var p = s.argAvr(pointer);
+                    p.kind = .pointer;
+                    return p;
+                }
+                const n = std.math.ceilPowerOfTwoAssert(u32, t.size);
+                return .one(.parts, t.size, Loc.gp(if (n <= 2) 24 else if (n == 4) 22 else 18));
+            },
             .aapcs64, .apple_arm64, .win_arm64 => {
                 // Results are never treated as those of variadic functions.
                 if (hfa(t)) |size| {
@@ -376,8 +396,41 @@ pub const State = struct {
             .elfv2 => s.argElfv2(t, named),
             .s390x => s.argS390(t),
             .sparcv9 => s.argSparc(t, named),
+            .m68k => s.onStack(t, 4, 4),
+            .avr => s.argAvr(t),
             else => s.argX86(t),
         };
+    }
+
+    /// In a data register what has the size of a number and its alignment, in fp0 a float, also one
+    /// that is all of a struct; else a1 has the address, which comes back in d0 and a0.
+    fn retM68k(t: Type) Pass {
+        const l: Leaf = if (t.leaves.len != 0) t.leaves[0] else .{ .off = 0, .size = 0, .kind = .int };
+        const float = l.kind == .float and l.off == 0 and l.size == t.size and t.leaves.len == 1 and !t.has_union;
+        if (float and (t.size == 4 or t.size == 8) and t.alignment >= 2) return .one(.parts, t.size, Loc.sse(0));
+        if (t.size > 8 or !std.math.isPowerOfTwo(t.size) or t.alignment < @min(2, t.size)) return .one(.pointer, 4, Loc.gp(9));
+        return .one(.parts, t.size, Loc.gp(0));
+    }
+    /// Downwards from r25, each at an even register and none below r8; behind the first one that
+    /// does not fit all are on the stack, and there are all of a variadic function. `gp` counts
+    /// the registers that are gone.
+    fn argAvr(s: *State, t: Type) Pass {
+        const even = std.mem.alignForward(u32, t.size, 2);
+        if (s.variadic or s.gp + even > 18) {
+            s.gp = 18;
+            return s.onStack(t, 1, 1);
+        }
+        s.gp += even;
+        var p: Pass = .{ .kind = .parts };
+        var off: u32 = 0;
+        while (off < t.size) {
+            // As many bytes as one number can have there.
+            var n: u32 = @min(8, t.size - off);
+            if (std.math.ceilPowerOfTwoAssert(u32, n) > even - off) n = std.math.floorPowerOfTwo(u32, n);
+            p.add(off, n, Loc.gp(26 - s.gp + off));
+            off += n;
+        }
+        return p;
     }
 
     fn argSysV(s: *State, t: Type) Pass {
@@ -1338,4 +1391,59 @@ test "SPARC V9" {
     try testing.expectEqual(Loc.gp(8), d.parts[0].loc);
     try testing.expectEqual(Loc.sse(0), d.parts[1].loc);
     try testing.expectEqual(@as(u32, 4), d.parts[1].off);
+}
+
+test "68000 family" {
+    // struct { double a; int b; } f(char, double, struct { char a, b, c; }, ...)
+    var s: State = .init(.m68k, true);
+    const r = s.ret(mixed);
+    try testing.expectEqual(Pass.Kind.pointer, r.kind);
+    try testing.expectEqual(Loc.gp(9), r.parts[0].loc);
+    const a = s.arg(int(1), true);
+    try testing.expectEqual(Pass.Kind.stack, a.kind);
+    try testing.expectEqual(Loc.stack(0), a.parts[0].loc);
+    try testing.expectEqual(@as(u32, 3), State.inset(.m68k, int(1)));
+    try testing.expectEqual(Loc.stack(4), s.arg(f64_, true).parts[0].loc);
+    const bytes: Type = .{ .size = 3, .alignment = 1, .aggregate = true, .leaves = &.{.{ .off = 0, .size = 1, .kind = .int }} };
+    try testing.expectEqual(Loc.stack(12), s.arg(bytes, true).parts[0].loc);
+    try testing.expectEqual(@as(u32, 1), State.inset(.m68k, bytes));
+    try testing.expectEqual(@as(u32, 16), s.stack);
+    var q: State = .init(.m68k, false);
+    try testing.expectEqual(Loc.sse(0), q.ret(f64_).parts[0].loc);
+    try testing.expectEqual(Loc.gp(0), q.ret(int(8)).parts[0].loc);
+    try testing.expectEqual(Pass.Kind.pointer, q.ret(bytes).kind);
+}
+
+test "AVR" {
+    // long long f(char, long, struct { char a, b, c; }, long long, char)
+    var s: State = .init(.avr, false);
+    try testing.expectEqual(Loc.gp(18), s.ret(int(8)).parts[0].loc);
+    try testing.expectEqual(Loc.gp(24), s.arg(int(1), true).parts[0].loc);
+    try testing.expectEqual(Loc.gp(20), s.arg(int(4), true).parts[0].loc);
+    const bytes: Type = .{ .size = 3, .alignment = 1, .aggregate = true, .leaves = &.{.{ .off = 0, .size = 1, .kind = .int }} };
+    const a = s.arg(bytes, true);
+    try testing.expectEqual(@as(u8, 1), a.n);
+    try testing.expectEqual(@as(u32, 3), a.parts[0].size);
+    try testing.expectEqual(Loc.gp(16), a.parts[0].loc);
+    try testing.expectEqual(Loc.gp(8), s.arg(int(8), true).parts[0].loc);
+    // No register is left, and a byte takes one on the stack.
+    try testing.expectEqual(Loc.stack(0), s.arg(int(1), true).parts[0].loc);
+    try testing.expectEqual(Loc.stack(1), s.arg(int(2), true).parts[0].loc);
+    try testing.expectEqual(@as(u32, 3), s.stack);
+    // What does not fit ends the registers, also for those behind it.
+    var q: State = .init(.avr, false);
+    const r = q.ret(int(16));
+    try testing.expectEqual(Pass.Kind.pointer, r.kind);
+    try testing.expectEqual(Loc.gp(24), r.parts[0].loc);
+    _ = q.arg(int(8), true);
+    try testing.expectEqual(Pass.Kind.stack, q.arg(int(16), true).kind);
+    try testing.expectEqual(Loc.stack(16), q.arg(int(1), true).parts[0].loc);
+    // Five bytes: four of them and one.
+    var o: State = .init(.avr, false);
+    const five: Type = .{ .size = 5, .alignment = 1, .aggregate = true, .leaves = &.{.{ .off = 0, .size = 1, .kind = .int }} };
+    const b = o.arg(five, true);
+    try testing.expectEqual(@as(u8, 2), b.n);
+    try testing.expectEqual(Loc.gp(24), b.parts[1].loc);
+    var v: State = .init(.avr, true);
+    try testing.expectEqual(Loc.stack(0), v.arg(int(2), true).parts[0].loc);
 }
