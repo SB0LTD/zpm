@@ -73,6 +73,8 @@ pub const Located = struct {
     root: []const u8 = "",
     inside: bool = true,
     looks_freely: bool = false,
+    /// It can not work as written: this for the model, and nobody is asked.
+    useless: ?[]const u8 = null,
     root_buf: [1024]u8 = undefined,
 };
 pub const Locator = struct {
@@ -415,6 +417,7 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
                 var why: [512]u8 = undefined;
                 if (registry.mismatch(tool.parameters, row.arguments, &why) != null) return null;
                 self.place(tool, row);
+                if (self.located.useless != null) return null;
                 const call = self.callOf(tool, row, now);
                 const decision = self.rules.decide(call);
                 if (decision.answer != .allow) return null;
@@ -510,6 +513,11 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
                     continue;
                 }
                 self.place(tool, row);
+                if (self.located.useless) |sentence| {
+                    self.calls += 1;
+                    if (!self.settle(row, .failed, sentence, now)) return self.finish(.out_of_room);
+                    continue;
+                }
                 const call = self.callOf(tool, row, now);
                 const decision = self.rules.decide(call);
                 row.decision = decision;
@@ -542,6 +550,7 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
             self.located.target = .{};
             self.located.outside = false;
             self.located.looks_freely = false;
+            self.located.useless = null;
             self.locator.locate(self.locator.ctx, self.chat, tool, row.arguments, &self.located);
         }
 
