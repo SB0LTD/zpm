@@ -357,7 +357,7 @@ pub fn statement(p: *Parser) Error!u32 {
         },
         .ident => if (p.peek(1) == .colon) {
             const l = try label(p, p.token().sym);
-            if (u.decl(l).flags.defined) return p.fail("the label '{s}' stands twice in the function");
+            if (u.decl(l).flags.defined) return p.failAt(where, "the label '{s}' stands twice in the function", p.token().sym);
             u.decl(l).flags.defined = true;
             p.next();
             p.next();

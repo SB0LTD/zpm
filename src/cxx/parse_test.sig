@@ -39,7 +39,13 @@ const Program = struct {
     }
 };
 
+/// Says which source it was: a test has many.
+fn failed(src: []const u8) void {
+    std.debug.print("in the source:\n{s}\n", .{src});
+}
+
 fn good(src: []const u8) !void {
+    errdefer failed(src);
     var x: Program = undefined;
     try x.read(src);
     if (x.bench.log.errors == 0) return;
@@ -49,6 +55,7 @@ fn good(src: []const u8) !void {
 
 /// The first error has `part` in it.
 fn bad(src: []const u8, part: []const u8) !void {
+    errdefer failed(src);
     var x: Program = undefined;
     try x.read(src);
     if (x.bench.log.errors != 0) for (x.bench.log.list.slice()) |m| if (m.severity == .err) {
@@ -65,6 +72,7 @@ fn bad(src: []const u8, part: []const u8) !void {
 
 /// One of the functions called `name` that are needed has this symbol.
 fn symbol(src: []const u8, name: []const u8, want: []const u8) !void {
+    errdefer failed(src);
     var x: Program = undefined;
     try x.read(src);
     if (x.bench.log.errors != 0) {

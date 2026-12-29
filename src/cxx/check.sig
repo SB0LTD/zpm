@@ -209,7 +209,8 @@ fn settleKids(p: *Parser, x: *const Tree) Error!void {
             try settleList(p, x.b);
         },
         .new => {
-            try settle(p, x.a);
+            // Only the values: `new` itself makes the object from them.
+            if (x.a != none) try settleList(p, p.u.tree(x.a).b);
             try settleList(p, x.b);
             try settle(p, x.c);
         },
@@ -464,7 +465,10 @@ fn unary(p: *Parser, x: *const Tree) Error!Tree {
             .tilde => .integral,
             else => .arithmetic,
         };
-        if (k != .bang) a = try classTo(p, a, w) orelse return p.failAt(x.loc, "this operator is not defined for the class", none);
+        // `+x` also gives a pointer: that is how a lambda becomes one.
+        if (k == .plus) {
+            a = try classTo(p, a, .arithmetic) orelse try classTo(p, a, .pointer) orelse return p.failAt(x.loc, "this operator is not defined for the class", none);
+        } else if (k != .bang) a = try classTo(p, a, w) orelse return p.failAt(x.loc, "this operator is not defined for the class", none);
     }
     switch (k) {
         .bang => {
@@ -1449,7 +1453,7 @@ fn new(p: *Parser, x: *const Tree) Error!Tree {
     defer u.stack.len = mark;
     try allocationFunctions(p, if (array) "operator new[]" else "operator new", class, x.flags.alt);
     const n = u.stack.len;
-    if (n == mark) {
+    if (n == mark or (u.list(x.b).len == 0 and z.alignment <= 16 and onlyPlacement(u, u.stack.from(mark)))) {
         // Declared by nobody: the plain one is known to the compiler; others need <new>.
         if (u.list(x.b).len != 0) return p.failAt(x.loc, "placement new needs <new>", none);
         if (z.alignment > 16) return p.failAt(x.loc, "new for this alignment needs <new>", none);
@@ -1489,6 +1493,18 @@ fn new(p: *Parser, x: *const Tree) Error!Tree {
         }
     }
     return y;
+}
+
+/// Whether none of these functions of the global namespace takes a size alone: the one that does
+/// is there without being declared.
+fn onlyPlacement(u: *const unit.Unit, xs: []const u32) bool {
+    for (xs) |f| {
+        if (u.decl(f).kind != .function or u.memberOf(f) != null) return false;
+        if (u.types.params_of(u.decl(f).ty).len < 2) return false;
+        const second = u.decl(u.paramsOf(f)[1]);
+        if (!second.init_tokens.empty() or second.init != none) return false;
+    }
+    return true;
 }
 
 fn delete(p: *Parser, x: *const Tree) Error!Tree {

@@ -30,6 +30,8 @@ const Deduced = struct {
     nitems: usize = 0,
     /// Packs whose length is known: every parameter in an expansion that has been compared.
     packs: u64 = 0,
+    /// Parameters, not packs, whose arguments the program wrote.
+    written: u64 = 0,
     /// Inside an expansion: elements are added, not compared.
     expanding: bool = false,
     /// Packs may differ from what they were given explicitly only by getting longer.
@@ -500,9 +502,68 @@ fn explicit(d: *Deduced, t: u32, written: types.Args) Error!bool {
             d.items[d.nitems] = .{ .param = k, .arg = a };
             d.nitems += 1;
             d.explicit_items = d.nitems;
-        } else d.known[k] = a;
+        } else {
+            d.known[k] = a;
+            d.written |= @as(u64, 1) << @intCast(k);
+        }
     }
     return true;
+}
+
+/// Whether nothing is left to deduce from a parameter of this type, as all it names was written:
+/// then the argument is converted to it, [temp.arg.explicit].
+fn isSettled(d: *const Deduced, ty: Type) bool {
+    const u = d.p.u;
+    const t = &u.types;
+    const n = t.node(ty).*;
+    if (!n.dependent) return true;
+    return switch (n.kind) {
+        .param => n.b >> 16 == d.depth and !n.flags.pack and isWritten(d, n.b & 0xffff),
+        .func => {
+            if (!isSettled(d, n.a)) return false;
+            for (t.params_of(ty)) |x| if (!isSettled(d, x)) return false;
+            return true;
+        },
+        .template_id => {
+            if (u.decl(n.b).kind == .template_param) {
+                const q = u.paramOf(n.b).*;
+                if (q.depth != d.depth or q.pack or !isWritten(d, q.index)) return false;
+            }
+            return areSettled(d, n.hi);
+        },
+        .member_ptr => isSettled(d, n.a) and isSettled(d, .of(n.b)),
+        .array => isSettled(d, n.a) and (!n.flags.by_expr or isTreeSettled(d, n.b)),
+        .expansion => false,
+        // Nothing is deduced from these in any case.
+        .member_of, .decltype_, .trait, .dependent => true,
+        else => isSettled(d, n.a),
+    };
+}
+fn areSettled(d: *const Deduced, l: types.Args) bool {
+    const u = d.p.u;
+    for (u.types.argsOf(l)) |a| {
+        if (expansionOf(d, a) != null) return false;
+        const good = switch (a.kind) {
+            .type => isSettled(d, a.ty),
+            .pack => areSettled(d, a.x),
+            .expr => isTreeSettled(d, a.x),
+            .template => blk: {
+                if (u.decl(a.x).kind != .template_param) break :blk true;
+                const q = u.paramOf(a.x).*;
+                break :blk q.depth == d.depth and !q.pack and isWritten(d, q.index);
+            },
+            else => true,
+        };
+        if (!good) return false;
+    }
+    return true;
+}
+fn isTreeSettled(d: *const Deduced, i: u32) bool {
+    const q = valueParam(d, i) orelse return true;
+    return !q.pack and isWritten(d, q.index);
+}
+fn isWritten(d: *const Deduced, i: u32) bool {
+    return i < template.max_params and (d.written >> @intCast(i)) & 1 != 0;
 }
 
 /// The function `t` makes for a call, or null when it cannot be called like this.
@@ -545,7 +606,7 @@ pub fn deduceCall(p: *Parser, t: u32, written: types.Args, args: []const u32, wh
             if (own.init_tokens.empty() and own.init == none) return null;
             continue;
         }
-        if (!try fromArgument(&d, q, args[i])) return null;
+        if (!isSettled(&d, q) and !try fromArgument(&d, q, args[i])) return null;
         i += 1;
     }
     if (i < args.len and !u.types.node(ty).flags.variadic) return null;

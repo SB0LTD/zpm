@@ -655,6 +655,8 @@ fn dependentAround(p: *const Parser) bool {
 fn requirements(p: *Parser, end: u32) Error!bool {
     const u = p.u;
     p.greater_closes = false;
+    // Nothing in it is carried out. The caller puts the parser back as it was.
+    p.unevaluated += 1;
     p.scope = try u.newScope(.block, p.scope, none);
     if (p.at(.l_paren)) {
         const d = try decls.parameters(p);

@@ -794,7 +794,8 @@ fn parameter(c: *ParamContext, p: *Parser) Error!void {
     var x: unit.Decl = .{ .kind = .parameter, .name = d.name.sym, .loc = d.loc, .scope = p.scope, .ty = t, .a = c.count };
     if (p.eat(.equal)) x.init_tokens = try p.skipInitializer();
     c.count += 1;
-    _ = try u.stack.add(try u.declare(x));
+    // A list with `...` in it is read more than once: only the last time the name is declared.
+    _ = try u.stack.add(if (p.pack.counting) try u.declareUnnamed(x) else try u.declare(x));
 }
 
 fn parameterOpen(c: *ParamContext, p: *Parser, from: u32) Error!void {
@@ -1375,7 +1376,7 @@ fn usingItem(c: *UsingContext, p: *Parser) Error!void {
     const n = try p.name(.{});
     if (!n.qualified) return p.failAt(n.loc, "a using-declaration needs a name with '::'", none);
     // While packs are being counted there may be nothing to find yet.
-    if (n.dependent(u)) return;
+    if (n.dependent(u) or p.pack.counting) return;
     const flags: unit.DeclFlags = .{ .access = c.access };
     // The constructors of a base.
     if (n.scope != none and u.scope(n.scope).kind == .class and n.decl != none and u.classType(n.qualifier) != null and n.decl == u.scope(n.scope).decl) {

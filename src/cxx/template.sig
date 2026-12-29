@@ -69,6 +69,8 @@ pub fn header(p: *Parser) Error!Header {
     while (!p.at(.greater)) {
         if (n == buf.len) return error.NoSpace;
         buf[n] = try headerParam(p, scope, depth, n);
+        // The parameters behind it can name it already; its place in the whole list follows below.
+        u.decl(buf[n].decl).x = try u.template_params.add(buf[n]);
         n += 1;
         if (!p.eat(.comma)) break;
     }
@@ -752,11 +754,17 @@ fn sameTemplateSignature(p: *const Parser, a: u32, b: u32) bool {
     return decls.sameSignature(p, x, y) and t.node(x).a == t.node(y).a;
 }
 
-/// `integral T` and `class T` are different parameters.
+/// `integral T` and `class T` are different parameters, and so are constants of different types:
+/// `enable_if<A, int>::type = 0` and `enable_if<!A, int>::type = 0`.
 fn sameConstraints(p: *const Parser, a: u32, b: u32, n: u32) bool {
+    const u = p.u;
     for (0..n) |i| {
         const k: u32 = @intCast(i);
-        if (!sameTokens(p, p.u.template_params.at(a + k).constraint, p.u.template_params.at(b + k).constraint)) return false;
+        const x = u.template_params.at(a + k);
+        const y = u.template_params.at(b + k);
+        if (x.kind != y.kind or x.pack != y.pack or !sameTokens(p, x.constraint, y.constraint)) return false;
+        // Types with expressions in them are never equal: then the spelling decides.
+        if (x.kind == .value and u.decl(x.decl).ty != u.decl(y.decl).ty and !sameTokens(p, x.declaration, y.declaration)) return false;
     }
     return true;
 }
