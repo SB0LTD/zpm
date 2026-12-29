@@ -6,6 +6,7 @@ pub const risk = @import("risk.sig");
 pub const policy = @import("policy.sig");
 pub const repair = @import("repair.sig");
 pub const agent = @import("agent.sig");
+pub const brief = @import("brief.sig");
 pub const paths = @import("paths.sig");
 pub const diff = @import("diff.sig");
 pub const files = @import("files.sig");
@@ -30,6 +31,7 @@ test {
     _ = policy;
     _ = repair;
     _ = agent;
+    _ = brief;
     _ = diff;
     _ = @import("files_test.sig");
     _ = html_text;
