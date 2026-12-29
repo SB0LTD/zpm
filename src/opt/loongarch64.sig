@@ -1352,8 +1352,20 @@ fn E(comptime Sink: type) type {
                 .lea => {
                     const s = &f.insts[i.a];
                     if (s.op == .slot) {
-                        if (i.b != none) return error.Unsupported;
-                        return e.addImm(.addi_d, d, sp, e.slotMem(s.aux, s.imm + i.imm).disp);
+                        const off = e.slotMem(s.aux, s.imm + i.imm).disp;
+                        if (i.b == none) return e.addImm(.addi_d, d, sp, off);
+                        // The index first: `d` may be its register.
+                        const b = try e.reg(i.b);
+                        if (i.scale != 0 and i.scale <= 4) {
+                            try e.out(.{ .op = if (i.from == .i32) .sladd_wu else .sladd_d, .d = t1, .a = b, .b = sp, .imm = i.scale });
+                        } else {
+                            if (i.from == .i32) return error.Unsupported;
+                            if (i.scale != 0) try e.imm(.slli_d, t1, b, i.scale);
+                            try e.three(.add_d, t1, if (i.scale != 0) t1 else b, sp);
+                        }
+                        if (as.fits12(off)) return e.imm(.addi_d, d, t1, off);
+                        try e.movImm(t2, off);
+                        return e.three(.add_d, d, t1, t2);
                     }
                     const a = try e.reg(i.a);
                     if (i.b == none) return e.addImm(if (w) .addi_w else .addi_d, d, a, i.imm);
