@@ -131,8 +131,8 @@ pub const Config = struct {
     call_align: u32,
 };
 
-const Place = union(enum) { reg: u8, mem: Mem, imm: i64, addr: Mem };
-const Move = struct { d: Place, s: Place, ty: Ty, done: bool = false };
+pub const Place = union(enum) { reg: u8, mem: Mem, imm: i64, addr: Mem };
+pub const Move = struct { d: Place, s: Place, ty: Ty, done: bool = false };
 
 fn E(comptime Sink: type) type {
     return struct {
@@ -250,49 +250,14 @@ fn E(comptime Sink: type) type {
             }
         }
         fn flush(e: *Self) !void {
-            const list = e.moves[0..e.nm];
-            e.nm = 0;
-            var left = list.len;
-            while (left > 0) {
-                var progress = false;
-                next: for (list) |*m| {
-                    if (m.done) continue;
-                    for (list) |*o| if (!o.done and o != m and std.meta.eql(o.s, m.d)) continue :next;
-                    try e.one(m.*);
-                    m.done = true;
-                    left -= 1;
-                    progress = true;
-                }
-                if (progress) continue;
-                // Cycles only.
-                for (list) |*m| {
-                    if (m.done) continue;
-                    if (m.d == .reg and m.s == .reg and m.d.reg < 16) {
-                        // After the exchange, whoever read m.d finds it in m.s.
-                        try e.out(.{ .op = .xchg, .ty = .i64, .d = m.d.reg, .a = m.s.reg });
-                        const d = m.d;
-                        const s = m.s;
-                        m.done = true;
-                        left -= 1;
-                        for (list) |*o| if (!o.done) {
-                            if (std.meta.eql(o.s, d)) o.s = s else if (std.meta.eql(o.s, s)) o.s = d;
-                            if (std.meta.eql(o.s, o.d)) {
-                                o.done = true;
-                                left -= 1;
-                            }
-                        };
-                    } else {
-                        const sse = (m.s == .reg and m.s.reg >= 16) or (m.s == .mem and m.ty.isSse());
-                        const t: Place = .{ .reg = if (sse) ra.scratch_sse else ra.scratch_gp };
-                        try e.one(.{ .d = t, .s = m.s, .ty = m.ty });
-                        const s = m.s;
-                        for (list) |*o| if (!o.done and std.meta.eql(o.s, s)) {
-                            o.s = t;
-                        };
-                    }
-                    break;
-                }
-            }
+            return parallel(e, 16);
+        }
+        fn temp(_: *Self, sse: bool) u8 {
+            return if (sse) ra.scratch_sse else ra.scratch_gp;
+        }
+        fn exchange(e: *Self, x: u8, y: u8) !bool {
+            try e.out(.{ .op = .xchg, .ty = .i64, .d = x, .a = y });
+            return true;
         }
         fn place(e: *Self, v: V) ?Place {
             if (e.r.reg[v] != ra.no_reg) return .{ .reg = e.r.reg[v] };
@@ -621,8 +586,54 @@ fn E(comptime Sink: type) type {
         }
     };
 }
+/// Makes the copies of `e.moves` as if all at once. `vec`: the first vector register.
+pub fn parallel(e: anytype, comptime vec: u8) !void {
+    const list = e.moves[0..e.nm];
+    e.nm = 0;
+    var left = list.len;
+    while (left > 0) {
+        var progress = false;
+        next: for (list) |*m| {
+            if (m.done) continue;
+            for (list) |*o| if (!o.done and o != m and std.meta.eql(o.s, m.d)) continue :next;
+            try e.one(m.*);
+            m.done = true;
+            left -= 1;
+            progress = true;
+        }
+        if (progress) continue;
+        // Cycles only.
+        for (list) |*m| {
+            if (m.done) continue;
+            if (m.d == .reg and m.s == .reg and m.d.reg < vec and try e.exchange(m.d.reg, m.s.reg)) {
+                // After the exchange, whoever read m.d finds it in m.s.
+                const d = m.d;
+                const s = m.s;
+                m.done = true;
+                left -= 1;
+                for (list) |*o| if (!o.done) {
+                    if (std.meta.eql(o.s, d)) o.s = s else if (std.meta.eql(o.s, s)) o.s = d;
+                    if (std.meta.eql(o.s, o.d)) {
+                        o.done = true;
+                        left -= 1;
+                    }
+                };
+            } else {
+                const sse = (m.s == .reg and m.s.reg >= vec) or (m.s == .mem and m.ty.isSse());
+                const t: Place = .{ .reg = e.temp(sse) };
+                try e.one(.{ .d = t, .s = m.s, .ty = m.ty });
+                const s = m.s;
+                for (list) |*o| if (!o.done and std.meta.eql(o.s, s)) {
+                    o.s = t;
+                };
+            }
+            break;
+        }
+    }
+}
+
 /// The instruction behind `v` writes a 32-bit register, which clears the upper half.
-fn clearsTop(f: *const Func, v: V) bool {
+pub fn clearsTop(f: *const Func, v: V) bool {
     const i = &f.insts[v];
     if (i.ty != .i32) return false;
     return switch (i.op) {
@@ -632,15 +643,20 @@ fn clearsTop(f: *const Func, v: V) bool {
     };
 }
 /// Narrow integers travel in whole registers.
-fn spillTy(ty: Ty) Ty {
+pub fn spillTy(ty: Ty) Ty {
     return if (ty == .i8 or ty == .i16) .i32 else ty;
 }
 
-pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anytype) !Frame {
-    const mark = s.pos;
-    defer s.pos = mark;
-    // The frame: outgoing arguments, then the slots in use.
-    var need: u32 = 8;
+pub const Layout = struct {
+    /// Bytes from the stack pointer up: outgoing arguments, then the slots in use.
+    size: u32,
+    /// Alignment the slots want.
+    need: u32,
+    has_call: bool,
+    max_moves: usize,
+};
+pub fn layout(f: *Func, r: *const ra.Result) Error!Layout {
+    var need: u32 = 1;
     var has_call = false;
     var max_moves: usize = 4;
     for (f.rpo[0..f.nr]) |b| {
@@ -666,7 +682,6 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         }
         max_moves = @max(max_moves, np);
     }
-    if (has_call) need = @max(need, conf.call_align);
     var size: u32 = std.mem.alignForward(u32, f.out_args, 8);
     var lg: u8 = 8;
     while (lg > 0) {
@@ -680,21 +695,12 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             size += x.size;
         };
     }
-    const saved = r.used_gp & conf.regs.saved_gp;
-    var frame: Frame = .{ .size = size, .realign = 0, .saved_gp = saved };
-    if (size > 0 or has_call) {
-        if (need > conf.in_align) {
-            frame.realign = need;
-            frame.size = std.mem.alignForward(u32, size, need);
-        } else {
-            const above = 16 + 8 * @as(u32, @popCount(saved));
-            frame.size = std.mem.alignForward(u32, above + size, need) - above;
-        }
-    }
-    try sink.begin(frame);
+    return .{ .size = size, .need = need, .has_call = has_call, .max_moves = max_moves };
+}
 
-    var e: E(@TypeOf(sink)) = .{ .f = f, .r = r, .conf = conf, .sink = sink, .moves = try s.take(Move, max_moves), .frame = frame };
-    // Blocks that turned out empty.
+/// Where a jump to each block really goes: past blocks that turned out empty.
+/// `e.edge` collects the copies of an edge, `e.nm` counts them.
+pub fn forward(f: *const Func, s: *Scratch, e: anytype) Error![]B {
     const fwd = try s.take(B, f.nb);
     var ri = f.nr;
     while (ri > 0) {
@@ -714,6 +720,32 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         // Still moving: a round of empty blocks, which must stay somewhere.
         fwd[b] = if (fwd[t] == t) t else b;
     }
+    return fwd;
+}
+
+pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anytype) !Frame {
+    const mark = s.pos;
+    defer s.pos = mark;
+    const lay = try layout(f, r);
+    const size = lay.size;
+    const has_call = lay.has_call;
+    var need = @max(8, lay.need);
+    if (has_call) need = @max(need, conf.call_align);
+    const saved = r.used_gp & conf.regs.saved_gp;
+    var frame: Frame = .{ .size = size, .realign = 0, .saved_gp = saved };
+    if (size > 0 or has_call) {
+        if (need > conf.in_align) {
+            frame.realign = need;
+            frame.size = std.mem.alignForward(u32, size, need);
+        } else {
+            const above = 16 + 8 * @as(u32, @popCount(saved));
+            frame.size = std.mem.alignForward(u32, above + size, need) - above;
+        }
+    }
+    try sink.begin(frame);
+
+    var e: E(@TypeOf(sink)) = .{ .f = f, .r = r, .conf = conf, .sink = sink, .moves = try s.take(Move, lay.max_moves), .frame = frame };
+    const fwd = try forward(f, s, &e);
     for (f.rpo[0..f.nr], 0..) |b, i| {
         if (fwd[b] != b) continue;
         try sink.label(b);

@@ -190,8 +190,8 @@ fn relation(c: Cc) u3 {
 }
 
 fn hash(i: *const Inst) u64 {
-    var h: u64 = @as(u64, @intFromEnum(i.op)) | (@as(u64, @intFromEnum(i.ty)) << 8) |
-        (@as(u64, @intFromEnum(i.cc)) << 16) | (@as(u64, i.scale) << 24) | (@as(u64, @intFromEnum(i.from)) << 32);
+    var h: u64 = @as(u64, @backingInt(i.op)) | (@as(u64, @backingInt(i.ty)) << 8) |
+        (@as(u64, @backingInt(i.cc)) << 16) | (@as(u64, i.scale) << 24) | (@as(u64, @backingInt(i.from)) << 32);
     inline for (.{ @as(u64, i.a), @as(u64, i.b), @as(u64, i.c), @as(u64, i.aux), @as(u64, @bitCast(i.imm)) }) |x| {
         h = (h ^ x) *% 0x9e3779b97f4a7c15;
         h ^= h >> 29;

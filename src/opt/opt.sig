@@ -17,6 +17,7 @@ pub const vector = @import("vector.sig");
 pub const select = @import("select.sig");
 pub const regalloc = @import("regalloc.sig");
 pub const emit = @import("emit.sig");
+pub const arm64 = @import("arm64.sig");
 pub const print = @import("print.sig");
 pub const testing = @import("testing.sig");
 
@@ -70,6 +71,8 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
     }
     if (try loops.hoist(f, s)) try cfg.analyze(f, s);
     try watch.after("hoist");
+    _ = try mem2reg.halves(f, s);
+    try watch.after("halves");
     _ = try simplify.run(f, s);
     try cfg.analyze(f, s);
     try watch.after("last simplify");
@@ -89,7 +92,7 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
     try watch.after("dce");
 }
 
-/// The x86-64 part. `sink` has begin(Frame), label(block) and inst(emit.M).
+/// The x86-64 part (`arm64.generate` is the other one). `sink` has begin(Frame), label(block) and inst(emit.M).
 pub fn generate(f: *Func, s: *Scratch, conf: emit.Config, sink: anytype) !emit.Frame {
     try select.run(f, s, conf.feat);
     const r = try regalloc.run(f, s, conf.regs);
@@ -107,6 +110,8 @@ test {
     _ = select;
     _ = regalloc;
     _ = emit;
+    _ = arm64;
+    _ = arm64.as;
     _ = print;
     _ = testing;
 }

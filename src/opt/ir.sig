@@ -226,6 +226,9 @@ pub const Op = enum(u8) {
     reload, // aux: the spilled value
     spill, // a: the value, aux: the spilled value
     copy,
+    madd, // c + a * b (ARM64)
+    extr, // the bits of a:b from imm up (ARM64)
+    msub, // c - a * b
 
     pub fn isTerm(op: Op) bool {
         return switch (op) {
@@ -354,7 +357,10 @@ pub const Flags = packed struct(u8) {
     /// The memory read never changes while the function runs.
     constant: bool = false,
     mark: bool = false,
-    _: u1 = 0,
+    /// Other threads see a load before everything after it, a store after everything before it.
+    /// (x86-64 does so anyway; the front end puts a fence of 0 there for the passes.)
+    /// swap, fetchadd and cas do both. Without the flag only their own memory is in step.
+    ordered: bool = false,
 };
 
 pub const Inst = struct {

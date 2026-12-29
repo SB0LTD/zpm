@@ -100,6 +100,15 @@ fn alu(op: ir.Op, ty: Ty, a: Val, b: Val, c: Val) Failure!Val {
     }
     return r;
 }
+/// Every NaN as the same one.
+fn plain(ty: Ty, a: Val) Val {
+    var r = a;
+    for (0..ty.lanes()) |k| {
+        const x = lane(a, ty.elem(), @intCast(k));
+        if (toF(ty.elem(), x) != toF(ty.elem(), x)) put(&r, ty.elem(), @intCast(k), fromF(ty.elem(), std.math.nan(f64)));
+    }
+    return r;
+}
 fn toF(ty: Ty, x: u64) f64 {
     return if (ty == .f32) @as(f32, @bitCast(@as(u32, @truncate(x)))) else @bitCast(x);
 }
@@ -121,8 +130,11 @@ fn fcompare(cc: ir.Cc, x: f64, y: f64) bool {
         else => false,
     };
 }
-fn toInt(ty: Ty, x: f64) u64 {
+fn toInt(ty: Ty, x: f64, arm: bool) u64 {
     const lim: f64 = if (ty == .i64) 0x1p63 else 0x1p31;
+    // Too large: ARM64 gives the nearest, x86-64 always the least.
+    if (arm and x != x) return 0;
+    if (arm and x >= lim) return (@as(u64, 1) << @intCast(ty.bits() - 1)) - 1;
     if (!(x > -lim and x < lim)) return @as(u64, 1) << @intCast(ty.bits() - 1);
     return @bitCast(@as(i64, @trunc(x)));
 }
@@ -168,7 +180,7 @@ pub const params = [_]struct { ty: Ty, loc: u32 }{
 pub const Inputs = [params.len]u64;
 
 /// Runs the IR.
-pub fn interpret(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32) (Failure || ir.Error)!Outcome {
+pub fn interpret(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32, arm: bool) (Failure || ir.Error)!Outcome {
     const mark = s.pos;
     defer s.pos = mark;
     const val = try s.fill(Val, f.n, zero);
@@ -225,7 +237,7 @@ pub fn interpret(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32) (Fa
                 .sext => r[0] = @bitCast(ir.signExtend(@bitCast(a[0]), i.from.bits())),
                 .trunc, .bitcast, .copy => r = a,
                 .sitofp => r[0] = if (i.ty == .f32) @as(u32, @bitCast(@as(f32, @floatFromInt(ir.signExtend(@bitCast(a[0]), i.from.bits()))))) else @bitCast(@as(f64, @floatFromInt(ir.signExtend(@bitCast(a[0]), i.from.bits())))),
-                .fptosi => r[0] = toInt(i.ty, toF(i.from, a[0])),
+                .fptosi => r[0] = toInt(i.ty, toF(i.from, a[0]), arm),
                 .fpext, .fptrunc => r[0] = fromF(i.ty, toF(i.from, a[0])),
                 .splat => for (0..i.ty.lanes()) |k| put(&r, i.ty.elem(), @intCast(k), a[0]),
                 .extract => r[0] = lane(a, i.from.elem(), @intCast(i.imm)),
@@ -503,7 +515,7 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: emit.Config, in: Inputs
             .fma213 => c.r[i.d] = try alu(.fma, i.ty, c.r[i.d], c.r[i.a], c.r[i.b.reg]),
             .fcmp => c.flags = .{ .float = .{ .a = toF(i.ty, c.r[i.a][0]), .b = toF(i.ty, (try c.arg(i.b, i.ty))[0]) } },
             .cvt_int_float => c.r[i.d][0] = if (i.ty == .f32) @as(u32, @bitCast(@as(f32, @floatFromInt(ir.signExtend(@bitCast(c.r[i.b.reg][0]), i.from.bits()))))) else @bitCast(@as(f64, @floatFromInt(ir.signExtend(@bitCast(c.r[i.b.reg][0]), i.from.bits())))),
-            .cvt_float_int => try c.gp(i.d, i.ty, toInt(i.ty, toF(i.from, c.r[i.b.reg][0]))),
+            .cvt_float_int => try c.gp(i.d, i.ty, toInt(i.ty, toF(i.from, c.r[i.b.reg][0]), false)),
             .cvt_float => c.r[i.d][0] = fromF(i.ty, toF(i.from, c.r[i.b.reg][0])),
             .splat => {
                 const x = c.r[i.b.reg][0];
@@ -562,8 +574,13 @@ const Gen = struct {
     glob: V = none,
     fixed: usize = 0, // locals that only loops write
     big: bool,
+    arm: bool = false,
 
-    const types = [_]Ty{ .i8, .i16, .i32, .i32, .i64, .i64, .f32, .f64, .v4f32, .v4i32, .v8f32 };
+    const all_types = [_]Ty{ .i8, .i16, .i32, .i32, .i64, .i64, .f32, .f64, .v4f32, .v4i32, .v8f32 };
+    fn anyType(g: *Gen) Ty {
+        // ARM64 has no vectors of 32 bytes.
+        return all_types[g.r.uintLessThan(usize, all_types.len - @intFromBool(g.arm))];
+    }
 
     fn add(g: *Gen, i: ir.Inst) ir.Error!V {
         return g.f.append(g.b, i);
@@ -641,7 +658,7 @@ const Gen = struct {
                 const p = try g.place(ty);
                 a = try g.add(.{ .op = .lea, .ty = .i64, .a = p.a, .b = p.i, .scale = p.s, .imm = p.o });
             }
-            return g.add(.{ .op = op, .ty = ty, .a = a, .b = b, .c = c });
+            return g.add(.{ .op = op, .ty = ty, .a = a, .b = b, .c = c, .flags = .{ .ordered = g.r.boolean() } });
         }
         const pick = g.r.uintLessThan(u32, 16);
         if (pick < 2) return g.leaf(ty);
@@ -666,7 +683,7 @@ const Gen = struct {
                 },
                 6 => return g.add(.{ .op = ([_]ir.Op{ .fneg, .fabs, .fsqrt })[g.r.uintLessThan(usize, 3)], .ty = ty, .a = try g.expr(ty, n) }),
                 7 => if (ty == .f32) {
-                    const vt: Ty = if (g.r.boolean()) .v4f32 else .v8f32;
+                    const vt: Ty = if (g.r.boolean() or g.arm) .v4f32 else .v8f32;
                     return g.add(.{ .op = .extract, .ty = ty, .from = vt, .a = try g.expr(vt, n), .imm = g.r.uintLessThan(u32, vt.lanes()) });
                 },
                 else => {},
@@ -737,7 +754,7 @@ const Gen = struct {
             11, 12 => try g.array(),
             0...3 => try g.assign(3),
             4, 5 => {
-                const ty = types[g.r.uintLessThan(usize, types.len)];
+                const ty = g.anyType();
                 const v = try g.expr(ty, 2);
                 const p = try g.place(ty);
                 _ = try g.add(.{ .op = .store, .ty = ty, .a = p.a, .b = p.i, .scale = p.s, .imm = p.o, .c = v });
@@ -747,7 +764,7 @@ const Gen = struct {
                 for (&a, 0..) |*x, k| x.* = try g.expr(argument(k).ty, 1);
                 const at = try g.f.newExtra(ir.Call.words + 2 * callee_args);
                 const v = try g.add(.{ .op = .call, .ty = .i64, .aux = 5, .info = at });
-                g.f.call(v).* = .{ .gp_clobber = 0x07c7, .sse_clobber = 0xffff, .ret = .{ ir.Loc.gp(0), ir.Loc.gp(2) }, .stack_size = 24, .noreturn_ = 0, .nargs = callee_args };
+                g.f.call(v).* = .{ .gp_clobber = if (g.arm) 0x4007_ffff else 0x07c7, .sse_clobber = if (g.arm) 0xffff_00ff else 0xffff, .ret = .{ ir.Loc.gp(0), ir.Loc.gp(2) }, .stack_size = 24, .noreturn_ = 0, .nargs = callee_args };
                 for (a, 0..) |x, k| {
                     g.f.args(v)[2 * k] = x;
                     g.f.args(v)[2 * k + 1] = argument(k).loc;
@@ -864,7 +881,7 @@ const Gen = struct {
         g.fixed = 0;
         for (params[1..], ps[1..]) |p, v| try g.set(try g.local(p.ty), p.ty, v);
         for (0..if (g.big) 24 else 5) |_| {
-            const ty = types[g.r.uintLessThan(usize, types.len)];
+            const ty = g.anyType();
             const x = try g.leaf(ty);
             try g.set(try g.local(ty), ty, x);
         }
@@ -895,12 +912,12 @@ const Gen = struct {
 pub const Stats = struct { ran: u32 = 0, vectors: u32 = 0, skipped: u32 = 0, unsupported: u32 = 0, before: u64 = 0, after: u64 = 0, pass: []const u8 = "" };
 
 /// One seed; false when it says nothing (ran too long, or trapped as written).
-pub fn check(mem: []align(16) u8, seed: u64, stats: *Stats, verbose: ?*std.Io.Writer) !void {
+pub fn check(mem: []align(16) u8, seed: u64, stats: *Stats, verbose: ?*std.Io.Writer, arm: bool) !void {
     var prng: std.Random.DefaultPrng = .init(seed);
     const r = prng.random();
     var s: ir.Scratch = .{ .mem = mem };
     var f: ir.Func = try .init(&s, .{ .insts = 60000, .blocks = 2000, .extra = 60000, .slots = 4000 });
-    var g: Gen = .{ .f = &f, .r = r, .big = seed % 3 == 0 };
+    var g: Gen = .{ .f = &f, .r = r, .big = seed % 3 == 0, .arm = arm };
     try g.run();
     try opt.cfg.analyze(&f, &s);
     if (verbose) |w| {
@@ -912,7 +929,7 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *Stats, verbose: ?*std.Io.Wr
     for (&in, &want, 0..) |*x, *o, k| {
         x.* = .{ @bitCast(base), r.int(u32), r.int(u64), r.int(u8), @as(u32, @bitCast(@as(f32, @floatFromInt(r.int(i8))))), @bitCast(@as(f64, @floatFromInt(r.int(i16))) / 3), r.int(u64), r.int(u32) };
         if (k == 1) x[1] = 3;
-        o.* = interpret(&f, &s, x.*, 400_000) catch |e| switch (e) {
+        o.* = interpret(&f, &s, x.*, 400_000, arm) catch |e| switch (e) {
             error.TooLong, error.Trap => {
                 stats.skipped += 1;
                 return;
@@ -927,6 +944,7 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *Stats, verbose: ?*std.Io.Wr
         want: []const Outcome,
         w: ?*std.Io.Writer,
         stats: *Stats,
+        arm: bool,
         pub fn after(t: @This(), name: []const u8) !void {
             t.stats.pass = name;
             if (t.w) |w| {
@@ -935,18 +953,19 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *Stats, verbose: ?*std.Io.Wr
                 try w.flush();
             }
             for (t.in, t.want) |x, o| {
-                const got = try interpret(t.f, t.s, x, 2_000_000);
+                const got = try interpret(t.f, t.s, x, 2_000_000, t.arm);
                 if (!std.meta.eql(got, o)) return error.WrongAfterPass;
             }
         }
     };
-    const avx = r.boolean();
-    try opt.optimizeWith(&f, &s, .{ .bytes = if (avx) 32 else 16, .mul32 = true, .small = avx }, Watch{ .f = &f, .s = &s, .in = &in, .want = &want, .w = verbose, .stats = stats });
+    const avx = !arm and r.boolean();
+    try opt.optimizeWith(&f, &s, .{ .bytes = if (avx) 32 else 16, .mul32 = true, .small = avx }, Watch{ .f = &f, .s = &s, .in = &in, .want = &want, .w = verbose, .stats = stats, .arm = arm });
     stats.pass = "code generation";
     for (f.insts[0..f.n]) |*i| if (i.op == .load and i.ty.isVec() and i.b != none and i.block != none) {
         stats.vectors += 1;
         break;
     };
+    if (arm) return checkArm(&f, &s, &in, &want, stats, verbose, r);
     const conf: emit.Config = .{
         .regs = .{ .saved_gp = 0xf808, .avx = avx, .bmi2 = avx },
         .feat = .{ .avx = avx, .avx2 = avx, .fma = avx, .bmi2 = avx, .sse41 = true, .popcnt = true, .lzcnt = true, .bmi = true },
@@ -984,11 +1003,447 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *Stats, verbose: ?*std.Io.Wr
     stats.ran += 1;
 }
 
+// ARM64.
+
+const as = opt.arm64.as;
+/// Collects ARM64 instructions, and their words.
+pub const Program64 = struct {
+    code: []as.M,
+    n: usize = 0,
+    labels: []u32,
+    words: opt.arm64.Words,
+
+    pub fn label(p: *Program64, b: B) ir.Error!void {
+        p.labels[b] = @intCast(p.n);
+        try p.words.label(b);
+    }
+    pub fn inst(p: *Program64, m: as.M) ir.Error!void {
+        if (p.n == p.code.len) return error.NoSpace;
+        p.code[p.n] = m;
+        p.n += 1;
+        try p.words.inst(m);
+    }
+};
+
+const Cpu64 = struct {
+    r: [64]Val = undefined,
+    sp: i64 = 0,
+    m: Mem = .{},
+    /// negative, zero, carry, overflow; null: nobody has set them
+    f: ?[4]bool = null,
+
+    fn x(c: *const Cpu64, g: u8, ty: Ty) Val {
+        if (g == 31) return zero;
+        return mask(c.r[g], if (ty == .i64 or ty.isSse()) ty else .i32);
+    }
+    fn at(c: *const Cpu64, g: u8) i64 {
+        return if (g == 31) c.sp else @bitCast(c.r[g][0]);
+    }
+    fn set(c: *Cpu64, g: u8, ty: Ty, v: u64) Failure!void {
+        if (g == 18 or g > 31) return error.BadRegister;
+        if (g != 31) c.r[g][0] = if (ty == .i64) v else v & 0xffff_ffff;
+    }
+    fn setV(c: *Cpu64, g: u8, ty: Ty, v: Val) Failure!void {
+        if (g < 32) return error.BadRegister;
+        c.r[g] = mask(v, ty);
+    }
+    fn setSp(c: *Cpu64, g: u8, ty: Ty, v: u64) Failure!void {
+        if (g != 31) return c.set(g, ty, v);
+        if (ty != .i64 or v % 16 != 0) return error.BadStack;
+        c.sp = @bitCast(v);
+    }
+    fn is(c: *const Cpu64, cc: as.Cond) Failure!bool {
+        const n, const z, const cy, const v = c.f orelse return error.BadFlags;
+        return switch (cc) {
+            .eq => z,
+            .ne => !z,
+            .cs => cy,
+            .cc => !cy,
+            .mi => n,
+            .pl => !n,
+            .vs => v,
+            .vc => !v,
+            .hi => cy and !z,
+            .ls => !cy or z,
+            .ge => n == v,
+            .lt => n != v,
+            .gt => !z and n == v,
+            .le => z or n != v,
+            .al, .nv => true,
+        };
+    }
+    fn compare(c: *Cpu64, ty: Ty, a: u64, b: u64, plus: bool) void {
+        const bits = ty.bits();
+        const all: u64 = if (bits == 64) ~@as(u64, 0) else 0xffff_ffff;
+        const y = if (plus) b else ~b & all;
+        const sum = @as(u128, a) + y + @intFromBool(!plus);
+        const r: u64 = @as(u64, @truncate(sum)) & all;
+        const top: u6 = @intCast(bits - 1);
+        c.f = .{ (r >> top) & 1 != 0, r == 0, (sum >> @intCast(bits)) & 1 != 0, (((a ^ r) & (y ^ r)) >> top) & 1 != 0 };
+    }
+    fn fcompare_(c: *Cpu64, a: f64, b: f64) void {
+        c.f = if (a != a or b != b) .{ false, false, true, true } else .{ a < b, a == b, a >= b, false };
+    }
+    fn address(c: *const Cpu64, m: *const as.M) i64 {
+        return c.at(m.a) +% m.imm +% (if (m.b == 31) 0 else @as(i64, @bitCast(c.r[m.b][0])) << @intCast(m.shift));
+    }
+};
+
+pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, in: Inputs, budget: u32) (Failure || ir.Error)!Outcome {
+    const mark = s.pos;
+    defer s.pos = mark;
+    const c = &(try s.take(Cpu64, 1))[0];
+    c.* = .{};
+    for (&c.r, 0..) |*x, i| x.* = @splat(0xdead_0000_beef_0001 *% (i + 3));
+    for (c.m.b[0..globals], 0..) |*x, i| x.* = @truncate(i *% 37 +% 11);
+    @memset(c.m.b[globals..], 0x55);
+    c.sp = base + mem_size - 1024;
+    for (params, in) |q, x| {
+        const l: ir.Loc = @bitCast(q.loc);
+        switch (l.kind) {
+            .gp => c.r[l.n][0] = if (q.ty.size() == 8) x else x | 0x7777_7777_0000_0000,
+            .sse => c.r[32 + l.n][0] = x,
+            .stack => try c.m.store(c.sp + l.n, q.ty, .{ x, 0, 0, 0 }),
+        }
+        if (l.kind == .gp and q.ty == .i8) c.r[l.n][0] |= 0x5500;
+    }
+    const entry = c.r;
+    const entry_sp = c.sp;
+    var trace: u64 = 1;
+    var pc: usize = 0;
+    var left = budget;
+    // An exclusive read that nothing has disturbed.
+    var mine: ?i64 = null;
+    while (true) {
+        if (left == 0) return error.TooLong;
+        left -= 1;
+        const i = &p.code[pc];
+        const here = pc;
+        pc += 1;
+        const ty = i.ty;
+        const w = if (ty.isSse()) ty else if (ty == .i64) ty else .i32;
+        const imm: u64 = @bitCast(i.imm);
+        const jump: usize = if (i.aux != none) (if (i.aux < p.labels.len) p.labels[i.aux] else 0) else @intCast(@max(0, @as(i64, @intCast(here)) +% i.imm));
+        switch (i.op) {
+            .movz => try c.set(i.d, ty, imm << @intCast(i.shift)),
+            .movn => try c.set(i.d, ty, ~(imm << @intCast(i.shift))),
+            .movk => try c.set(i.d, ty, (c.r[i.d][0] & ~(@as(u64, 0xffff) << @intCast(i.shift))) | (imm << @intCast(i.shift))),
+            .add_imm, .sub_imm => {
+                if (i.imm < 0 or i.imm > 4095) return error.BadRegister;
+                const y = imm << @intCast(i.shift);
+                const a: u64 = @bitCast(c.at(i.a));
+                try c.setSp(i.d, ty, if (i.op == .add_imm) a +% y else a -% y);
+            },
+            .cmp_imm, .cmn_imm => c.compare(w, c.x(i.a, w)[0], imm << @intCast(i.shift), i.op == .cmn_imm),
+            .and_imm, .orr_imm, .eor_imm, .tst_imm => {
+                const y = as.unmask(as.bitmask(i.imm, w == .i64) orelse return error.BadRegister);
+                const a = c.x(i.a, w)[0];
+                const r = switch (i.op) {
+                    .orr_imm => a | y,
+                    .eor_imm => a ^ y,
+                    else => a & y,
+                };
+                if (i.op == .tst_imm) c.compare(w, mask(.{ r, 0, 0, 0 }, w)[0], 0, false) else try c.setSp(i.d, w, r);
+            },
+            .add, .sub, .@"and", .orr, .orn, .eor, .cmp, .tst => {
+                const a = c.x(i.a, w)[0];
+                const y = (try laneOp(switch (i.sh) {
+                    .lsl => .shl,
+                    .lsr => .shr,
+                    .asr => .sar,
+                    .ror => return error.Unsupported,
+                }, w, c.x(i.b, w)[0], i.shift, 0));
+                switch (i.op) {
+                    .add => try c.set(i.d, w, a +% y),
+                    .sub => try c.set(i.d, w, a -% y),
+                    .@"and" => try c.set(i.d, w, a & y),
+                    .orr => try c.set(i.d, w, a | y),
+                    .orn => try c.set(i.d, w, a | ~y),
+                    .eor => try c.set(i.d, w, a ^ y),
+                    .cmp => c.compare(w, a, mask(.{ y, 0, 0, 0 }, w)[0], false),
+                    else => c.compare(w, mask(.{ a & y, 0, 0, 0 }, w)[0], 0, false),
+                }
+            },
+            .add_ext => try c.setSp(i.d, .i64, @as(u64, @bitCast(c.at(i.a))) +% c.x(i.b, .i64)[0]),
+            .madd => try c.set(i.d, w, c.x(i.c, w)[0] +% c.x(i.a, w)[0] *% c.x(i.b, w)[0]),
+            .msub => try c.set(i.d, w, c.x(i.c, w)[0] -% c.x(i.a, w)[0] *% c.x(i.b, w)[0]),
+            .umull => try c.set(i.d, .i64, c.x(i.a, .i32)[0] * c.x(i.b, .i32)[0]),
+            .smull => try c.set(i.d, .i64, @bitCast(ir.signExtend(@bitCast(c.x(i.a, .i32)[0]), 32) * ir.signExtend(@bitCast(c.x(i.b, .i32)[0]), 32))),
+            .umulh, .smulh => try c.set(i.d, .i64, try laneOp(if (i.op == .umulh) .mulhu else .mulhs, .i64, c.x(i.a, .i64)[0], c.x(i.b, .i64)[0], 0)),
+            .udiv, .sdiv, .lslv, .lsrv, .asrv => try c.set(i.d, w, try laneOp(switch (i.op) {
+                .udiv => .udiv,
+                .sdiv => .sdiv,
+                .lslv => .shl,
+                .lsrv => .shr,
+                else => .sar,
+            }, w, c.x(i.a, w)[0], c.x(i.b, w)[0], 0)),
+            .ubfm, .sbfm => {
+                const n = w.bits();
+                const immr: u32 = @intCast(i.imm);
+                const a = c.x(i.a, w)[0];
+                const top: u32 = i.shift;
+                if (immr >= n or top >= n) return error.BadRegister;
+                // A field from immr up, or one from 0 put at n - immr.
+                const len = if (top >= immr) top - immr + 1 else top + 1;
+                const f = if (top >= immr) a >> @intCast(immr) else a;
+                const g: i64 = if (i.op == .sbfm) ir.signExtend(@bitCast(f), len) else ir.zeroExtend(@bitCast(f), len);
+                try c.set(i.d, w, @as(u64, @bitCast(g)) << @intCast(if (top >= immr) 0 else n - immr));
+            },
+            .extr => {
+                const n = w.bits();
+                const both = (@as(u128, c.x(i.a, w)[0]) << @intCast(n)) | c.x(i.b, w)[0];
+                try c.set(i.d, w, @truncate(both >> @intCast(i.imm)));
+            },
+            .clz => try c.set(i.d, w, try laneOp(.clz, w, c.x(i.a, w)[0], 0, 0)),
+            .rbit => try c.set(i.d, w, @bitReverse(c.x(i.a, w)[0]) >> @intCast(64 - w.bits())),
+            .rev => try c.set(i.d, w, try laneOp(.bswap, w, c.x(i.a, w)[0], 0, 0)),
+            .csel => try c.set(i.d, w, c.x(if (try c.is(i.cc)) i.a else i.b, w)[0]),
+            .csinc => try c.set(i.d, w, if (try c.is(i.cc)) c.x(i.a, w)[0] else c.x(i.b, w)[0] +% 1),
+            .ldr => {
+                const v = try c.m.load(c.address(i), ty);
+                if (ty.isSse()) try c.setV(i.d, ty, v) else try c.set(i.d, .i64, v[0]);
+            },
+            .ldrs => try c.set(i.d, i.from, @bitCast(ir.signExtend(@bitCast((try c.m.load(c.address(i), ty))[0]), ty.bits()))),
+            .str => try c.m.store(c.address(i), ty, if (i.d == 31) zero else c.r[i.d]),
+            .ldp, .stp, .stp_pre, .ldp_post => {
+                if (i.op == .stp_pre) try c.setSp(i.a, .i64, @bitCast(c.at(i.a) + i.imm));
+                const at = c.at(i.a) + if (i.op == .ldp or i.op == .stp) i.imm else 0;
+                for ([_]u8{ i.d, i.c }, 0..) |g, k| {
+                    const o = at + @as(i64, @intCast(k * ty.size()));
+                    if (i.op == .stp or i.op == .stp_pre) try c.m.store(o, ty, if (g == 31) zero else c.r[g]) else {
+                        const v = try c.m.load(o, ty);
+                        if (ty.isSse()) try c.setV(g, ty, v) else try c.set(g, .i64, v[0]);
+                    }
+                }
+                if (i.op == .ldp_post) try c.setSp(i.a, .i64, @bitCast(at + i.imm));
+            },
+            .ldar, .ldaxr => {
+                const at = c.at(i.a);
+                try c.set(i.d, .i64, (try c.m.load(at, ty))[0]);
+                if (i.op == .ldaxr) mine = at;
+            },
+            .stlr => try c.m.store(c.at(i.a), ty, if (i.d == 31) zero else c.r[i.d]),
+            .stlxr => {
+                if (i.b == i.d or i.b == i.a) return error.BadRegister;
+                // Now and then somebody was in between.
+                const ok = mine != null and mine.? == c.at(i.a) and left % 7 != 0;
+                if (ok) try c.m.store(c.at(i.a), ty, if (i.d == 31) zero else c.r[i.d]);
+                try c.set(i.b, .i32, @intFromBool(!ok));
+                mine = null;
+            },
+            .swpal, .ldaddal, .casal => {
+                const at = c.at(i.a);
+                const old = try c.m.load(at, ty);
+                const new: Val = if (i.c == 31) zero else c.r[i.c];
+                switch (i.op) {
+                    .swpal => try c.m.store(at, ty, new),
+                    .ldaddal => try c.m.store(at, ty, .{ old[0] +% new[0], 0, 0, 0 }),
+                    else => if (mask(c.r[i.d], ty)[0] == old[0]) try c.m.store(at, ty, new),
+                }
+                try c.set(i.d, .i64, old[0]);
+            },
+            .dmb => {},
+            .b => pc = jump,
+            .bcond => if (try c.is(i.cc)) {
+                pc = jump;
+            },
+            .cbz, .cbnz => if ((c.x(i.a, w)[0] == 0) == (i.op == .cbz)) {
+                pc = jump;
+            },
+            .tbz, .tbnz => if (((c.r[i.a][0] >> @intCast(i.imm)) & 1 == 0) == (i.op == .tbz)) {
+                pc = jump;
+            },
+            .bl, .blr => {
+                var sum: u64 = if (i.op == .bl) i.aux else none;
+                for (0..callee_args) |k| {
+                    const q = argument(k);
+                    const l: ir.Loc = @bitCast(q.loc);
+                    const v = switch (l.kind) {
+                        .gp => c.r[l.n],
+                        .sse => c.r[32 + l.n],
+                        .stack => try c.m.load(c.sp + l.n, q.ty),
+                    };
+                    sum = (sum ^ mask(v, q.ty)[0]) *% 0x100000001b3;
+                }
+                const r = callee(&c.m, &trace, sum);
+                for (0..64) |g| {
+                    const n: u5 = @intCast(g & 31);
+                    if (g < 32) {
+                        if ((conf.saved_gp >> n) & 1 == 0 and g != 29 and g != 31) c.r[g] = @splat(0xbad0_bad0_bad0_bad0 +% g);
+                    } else {
+                        if ((conf.saved_sse >> n) & 1 == 0) c.r[g][0] = 0xbad0_bad0_bad0_bad0 +% g;
+                        c.r[g][1] = 0xbad1_bad1_bad1_bad1;
+                    }
+                }
+                c.r[0][0] = r;
+                c.r[2][0] = ~r;
+                c.f = null;
+                mine = null;
+            },
+            .ret => {
+                if (c.sp != entry_sp or c.r[30][0] != entry[30][0] or c.r[29][0] != entry[29][0]) return error.BadReturn;
+                for (0..64) |g| {
+                    const m = if (g < 32) conf.saved_gp else conf.saved_sse;
+                    if ((m >> @intCast(g & 31)) & 1 != 0 and c.r[g][0] != entry[g][0]) return error.BadReturn;
+                }
+                return .{ .ret = c.r[0][0], .trace = trace, .mem = c.m.b[0..globals].* };
+            },
+            .brk => return error.Trap,
+            .sym => try c.set(i.d, .i64, @bitCast(base + i.imm)),
+            .fmov => try c.setV(i.d, ty, c.r[i.a]),
+            .fmov_imm => {
+                // As the manual spells it out.
+                const k: u64 = imm;
+                const b6 = (k >> 6) & 1;
+                const v = if (ty == .f64)
+                    ((k >> 7) << 63) | ((b6 ^ 1) << 62) | ((if (b6 == 1) @as(u64, 0xff) else 0) << 54) | ((k & 0x3f) << 48)
+                else
+                    ((k >> 7) << 31) | ((b6 ^ 1) << 30) | ((if (b6 == 1) @as(u64, 0x1f) else 0) << 25) | ((k & 0x3f) << 19);
+                try c.setV(i.d, ty, .{ v, 0, 0, 0 });
+            },
+            .fmov_to => try c.setV(i.d, if (ty == .i64) .f64 else .f32, c.x(i.a, w)),
+            .fmov_from => try c.set(i.d, w, c.r[i.a][0]),
+            .fcmp => c.fcompare_(toF(ty, c.r[i.a][0]), toF(ty, c.r[i.b][0])),
+            .fcmp_zero => c.fcompare_(toF(ty, c.r[i.a][0]), 0),
+            .fcsel => {
+                const v = c.r[if (try c.is(i.cc)) i.a else i.b];
+                // As a minimum or maximum, not a choice.
+                try c.setV(i.d, ty, if (i.from == .void) v else plain(ty, v));
+            },
+            .fcmgt => {
+                var r = zero;
+                for (0..ty.lanes()) |k| {
+                    const e = ty.elem();
+                    put(&r, e, @intCast(k), if (toF(e, lane(c.r[i.a], e, @intCast(k))) > toF(e, lane(c.r[i.b], e, @intCast(k)))) ~@as(u64, 0) else 0);
+                }
+                try c.setV(i.d, ty, r);
+            },
+            .bsl => {
+                var r = zero;
+                for (&r, c.r[i.d], c.r[i.a], c.r[i.b]) |*o, m, a, b| o.* = (m & a) | (~m & b);
+                try c.setV(i.d, ty, plain(ty, r));
+            },
+            .scvtf => {
+                const x = ir.signExtend(@bitCast(c.x(i.a, i.from)[0]), i.from.bits());
+                try c.setV(i.d, ty, .{ if (ty == .f32) @as(u32, @bitCast(@as(f32, @floatFromInt(x)))) else @bitCast(@as(f64, @floatFromInt(x))), 0, 0, 0 });
+            },
+            .fcvtzs => try c.set(i.d, w, toInt(w, toF(i.from, c.r[i.a][0]), true)),
+            .fcvt => try c.setV(i.d, ty, .{ fromF(ty, toF(i.from, c.r[i.a][0])), 0, 0, 0 }),
+            .dup, .dup_lane => {
+                const x = if (i.op == .dup) c.r[i.a][0] else lane(c.r[i.a], ty.elem(), @intCast(i.imm));
+                var r = zero;
+                for (0..ty.lanes()) |k| put(&r, ty.elem(), @intCast(k), if (i.op == .dup and i.a == 31) 0 else x);
+                try c.setV(i.d, ty, r);
+            },
+            .lane => try c.setV(i.d, ty.elem(), .{ lane(c.r[i.a], ty.elem(), @intCast(i.imm)), 0, 0, 0 }),
+            .umov => try c.set(i.d, .i64, lane(c.r[i.a], ty.elem(), @intCast(i.imm))),
+            .zero => c.r[i.d] = zero,
+            .cnt => {
+                var r = zero;
+                for (0..8) |k| put(&r, .i8, @intCast(k), @popCount(lane(c.r[i.a], .i8, @intCast(k))));
+                try c.setV(i.d, .f64, r);
+            },
+            .addv => {
+                var n: u64 = 0;
+                for (0..8) |k| n += lane(c.r[i.a], .i8, @intCast(k));
+                try c.setV(i.d, .f64, .{ n & 0xff, 0, 0, 0 });
+            },
+            .fmadd => try c.setV(i.d, ty, try alu(.fma, ty, c.r[i.a], c.r[i.b], c.r[i.c])),
+            .fmla => try c.setV(i.d, ty, try alu(.fma, ty, c.r[i.a], c.r[i.b], c.r[i.d])),
+            .fneg, .fabs, .fsqrt, .fadd, .fsub, .fmul, .fdiv, .vadd, .vsub, .vmul, .vand, .vorr, .veor, .vshl, .vshr, .vsar => {
+                const y: Val = switch (i.op) {
+                    .vshl, .vshr, .vsar => blk: {
+                        var r = zero;
+                        for (0..ty.lanes()) |k| put(&r, ty.elem(), @intCast(k), imm);
+                        break :blk r;
+                    },
+                    .fneg, .fabs, .fsqrt => zero,
+                    else => c.r[i.b],
+                };
+                try c.setV(i.d, ty, try alu(switch (i.op) {
+                    .fneg => .fneg,
+                    .fabs => .fabs,
+                    .fsqrt => .fsqrt,
+                    .fadd => .fadd,
+                    .fsub => .fsub,
+                    .fmul => .fmul,
+                    .fdiv => .fdiv,
+                    .vadd => .add,
+                    .vsub => .sub,
+                    .vmul => .mul,
+                    .vand => .@"and",
+                    .vorr => .@"or",
+                    .veor => .xor,
+                    .vshl => .shl,
+                    .vshr => .shr,
+                    else => .sar,
+                }, ty, c.r[i.a], y, zero));
+            },
+            .frint => return error.Unsupported,
+        }
+    }
+}
+
+/// The rest of `check` for ARM64.
+fn checkArm(f: *ir.Func, s: *ir.Scratch, in: []const Inputs, want: []const Outcome, stats: *Stats, verbose: ?*std.Io.Writer, r: std.Random) !void {
+    const conf: opt.arm64.Config = .{ .lse = r.boolean() };
+    var p: Program64 = .{
+        .code = try s.take(as.M, 100000),
+        .labels = try s.fill(u32, 4000, none),
+        .words = .{
+            .w = try s.take(u32, 100000),
+            .labels = try s.fill(u32, 4000, none),
+            .jumps = try s.take(opt.arm64.Words.Jump, 8000),
+            .refs = try s.take(opt.arm64.Words.Ref, 8000),
+            .sym_words = 2,
+        },
+    };
+    opt.arm64.select(f, s) catch |e| {
+        if (e == error.Unsupported) stats.unsupported += 1;
+        return if (e == error.Unsupported and verbose == null) {} else e;
+    };
+    if (verbose) |w| {
+        try w.writeAll("== selected\n");
+        try opt.print.write(f, w);
+    }
+    const ra = opt.regalloc.For(opt.arm64.Target).run(f, s, conf) catch |e| {
+        if (e == error.Unsupported) stats.unsupported += 1;
+        return if (e == error.Unsupported and verbose == null) {} else e;
+    };
+    try opt.arm64.run(f, s, conf, &ra, &p);
+    try p.words.finish();
+    if (verbose) |w| {
+        try w.writeAll("== allocated\n");
+        try opt.print.write(f, w);
+        for (ra.reg[0..f.n], ra.slot[0..f.n], 0..) |g, sl, v| if (g != 0xff or sl != none) try w.print("%{d}: r{d} slot {d}\n", .{ v, g, @as(i32, @bitCast(sl)) });
+        for (p.code[0..p.n], 0..) |m, k| {
+            for (p.labels, 0..) |l, b| if (l == k) try w.print("b{d}:\n", .{b});
+            try w.print("  {d}: {s}.{s} {s} d={d} a={d} b={d} c={d} {s} {d} imm={d} aux={d}\n", .{ k, @tagName(m.op), @tagName(m.ty), @tagName(m.cc), m.d, m.a, m.b, m.c, @tagName(m.sh), m.shift, m.imm, @as(i32, @bitCast(m.aux)) });
+        }
+        try w.flush();
+    }
+    for (in, want) |x, o| {
+        const got = try simulate64(&p, s, conf, x, 4_000_000);
+        if (!std.meta.eql(got, o)) {
+            if (verbose != null) std.debug.print("want {x} {x} got {x} {x} mem {}\n", .{ o.ret, o.trace, got.ret, got.trace, std.mem.eql(u8, &o.mem, &got.mem) });
+            if (verbose != null) for (o.mem, got.mem, 0..) |a, b, k| if (a != b) std.debug.print("byte {d}: want {x} got {x}\n", .{ k, a, b });
+            return error.WrongMachineCode;
+        }
+    }
+    stats.ran += 1;
+}
+
 var test_mem: [96 << 20]u8 align(16) = undefined;
 
 test "random functions do the same after every stage" {
+    try many(false);
+}
+test "random functions do the same on ARM64" {
+    try many(true);
+}
+fn many(arm: bool) !void {
     var st: Stats = .{};
-    for (0..300) |seed| check(&test_mem, seed, &st, null) catch |e| {
+    for (0..300) |seed| check(&test_mem, seed, &st, null, arm) catch |e| {
         std.debug.print("seed {d}: {s}\n", .{ seed, @errorName(e) });
         return e;
     };
@@ -1027,14 +1482,14 @@ fn checkInline(mem: []align(16) u8, seed: u64) !bool {
 
     const in: Inputs = .{ @bitCast(base), r.int(u32), r.int(u64), r.int(u8), @as(u32, @bitCast(@as(f32, 2.5))), @bitCast(@as(f64, -7)), r.int(u64), r.int(u32) };
     try opt.cfg.analyze(&g, &s);
-    const want = interpret(&g, &s, in, 400_000) catch |e| switch (e) {
+    const want = interpret(&g, &s, in, 400_000, false) catch |e| switch (e) {
         error.TooLong, error.Trap => return false,
         else => return e,
     };
     try opt.cfg.analyze(&f, &s);
-    try std.testing.expectEqual(want, try interpret(&f, &s, in, 2_000_000));
+    try std.testing.expectEqual(want, try interpret(&f, &s, in, 2_000_000, false));
     try opt.optimize(&f, &s, .{});
-    try std.testing.expectEqual(want, try interpret(&f, &s, in, 2_000_000));
+    try std.testing.expectEqual(want, try interpret(&f, &s, in, 2_000_000, false));
     return true;
 }
 
@@ -1045,4 +1500,53 @@ test "an inlined function does what the call did" {
         return e;
     });
     try std.testing.expect(ran > 150);
+}
+
+test "a slot read whole and in halves becomes values" {
+    var s: ir.Scratch = .{ .mem = &test_mem };
+    var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
+    const b = try f.newBlock();
+    const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = @bitCast(ir.Loc{ .kind = .gp, .n = 0 }) });
+    const slot = try f.append(b, .{ .op = .slot, .ty = .i64, .aux = try f.newSlot(8, 3) });
+    _ = try f.append(b, .{ .op = .store, .ty = .i64, .a = slot, .c = x });
+    const lo = try f.append(b, .{ .op = .load, .ty = .i32, .a = slot });
+    const hi = try f.append(b, .{ .op = .load, .ty = .i32, .a = slot, .imm = 4 });
+    const sum = try f.append(b, .{ .op = .add, .ty = .i32, .a = lo, .b = hi });
+    _ = try f.append(b, .{ .op = .store, .ty = .i32, .a = slot, .c = sum });
+    const whole = try f.append(b, .{ .op = .load, .ty = .i64, .a = slot });
+    _ = try f.append(b, .{ .op = .store, .ty = .i64, .a = x, .c = whole });
+    const n = try f.newExtra(1);
+    f.extra[n] = 0;
+    _ = try f.append(b, .{ .op = .ret, .aux = n });
+    try opt.optimize(&f, &s, .{});
+    try onlyStores(&f, 1);
+}
+test "lanes read from a vector in a slot" {
+    var s: ir.Scratch = .{ .mem = &test_mem };
+    var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
+    const b = try f.newBlock();
+    const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = @bitCast(ir.Loc{ .kind = .gp, .n = 0 }) });
+    const y = try f.append(b, .{ .op = .load, .ty = .v4f32, .a = x });
+    const slot = try f.append(b, .{ .op = .slot, .ty = .i64, .aux = try f.newSlot(16, 4) });
+    _ = try f.append(b, .{ .op = .store, .ty = .v4f32, .a = slot, .c = y });
+    const p = try f.append(b, .{ .op = .load, .ty = .f32, .a = slot, .imm = 4 });
+    const q = try f.append(b, .{ .op = .load, .ty = .f32, .a = slot, .imm = 12 });
+    const sum = try f.append(b, .{ .op = .fadd, .ty = .f32, .a = p, .b = q });
+    _ = try f.append(b, .{ .op = .store, .ty = .f32, .a = x, .c = sum });
+    const n = try f.newExtra(1);
+    f.extra[n] = 0;
+    _ = try f.append(b, .{ .op = .ret, .aux = n });
+    try opt.cfg.analyze(&f, &s);
+    try opt.mem2reg.run(&f, &s);
+    try onlyStores(&f, 1);
+}
+fn onlyStores(f: *const ir.Func, want: u32) !void {
+    var stores: u32 = 0;
+    var v = f.blocks[f.rpo[0]].first;
+    while (v != none) : (v = f.insts[v].next) {
+        const i = &f.insts[v];
+        if (i.op == .load or i.op == .store) try std.testing.expect(f.insts[i.a].op != .slot);
+        if (i.op == .store) stores += 1;
+    }
+    try std.testing.expectEqual(want, stores);
 }

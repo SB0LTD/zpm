@@ -149,7 +149,7 @@ pub fn hoist(f: *Func, s: *Scratch) Error!bool {
                 const i = &f.insts[v];
                 switch (i.op) {
                     .slot => continue,
-                    .iconst => if (i.ty.isInt() and i.imm >= std.math.minInt(i32) and i.imm <= std.math.maxInt(i32)) continue,
+                    .iconst => if (!i.flags.mark and i.ty.isInt() and i.imm >= std.math.minInt(i32) and i.imm <= std.math.maxInt(i32)) continue,
                     .load => {
                         if (i.flags.@"volatile" or !always or wild) continue;
                         const r = simplify.range(f, v);
