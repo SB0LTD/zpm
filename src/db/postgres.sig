@@ -4746,7 +4746,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             };
             shiftDown(w, body[0..at]);
             while (at < body.len) {
-                const length = std.mem.indexOfScalar(u8, body[at..], 0) orelse body.len - at;
+                const length = std.mem.indexOfScalar(u8, body[at..], 0) orelse (body.len - at);
                 const text = body[at..][0..length];
                 if (kind == .description) {
                     switch (sql.encoding.convert(utf8_encoding, target, text, w.bytes[w.at..])) {
@@ -5337,6 +5337,23 @@ pub fn memoryLimitError(output: []u8) error{BufferTooSmall}!usize {
 pub fn idleTransactionTimeoutError(output: []u8) error{BufferTooSmall}!usize {
     var writer: Writer = .{ .bytes = output };
     try fatal(&writer, "25P03", "terminating connection due to idle-in-transaction timeout");
+    return writer.at;
+}
+
+/// The login did not complete within the server's authentication time limit:
+/// the words and SQLSTATE of PostgreSQL's authentication_timeout. PostgreSQL
+/// writes them to its log only and closes the connection without a message;
+/// a server that sends them tells the client why. FATAL: close afterwards.
+pub fn authenticationTimeoutError(output: []u8) error{BufferTooSmall}!usize {
+    var writer: Writer = .{ .bytes = output };
+    try fatal(&writer, "57014", "canceling authentication due to timeout");
+    return writer.at;
+}
+
+/// PostgreSQL's idle_session_timeout. FATAL: close afterwards.
+pub fn idleSessionTimeoutError(output: []u8) error{BufferTooSmall}!usize {
+    var writer: Writer = .{ .bytes = output };
+    try fatal(&writer, "57P05", "terminating connection due to idle-session timeout");
     return writer.at;
 }
 

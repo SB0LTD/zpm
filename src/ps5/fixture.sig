@@ -73,12 +73,12 @@ pub const Builder = struct {
     }
 
     fn name(b: *Builder, tag: u64, text: []const u8, id: u16, version: u16) void {
-        b.names[b.name_count] = .{ .tag = tag, .val = @as(u64, id) << 48 | @as(u64, version) << 32 | b.string(text) };
+        b.names[b.name_count] = .{ .tag = tag, .val = (@as(u64, id) << 48) | (@as(u64, version) << 32) | b.string(text) };
         b.name_count += 1;
     }
 
     fn attr(b: *Builder, tag: u64, id: u16, flags: u32) void {
-        b.names[b.name_count] = .{ .tag = tag, .val = @as(u64, id) << 48 | flags };
+        b.names[b.name_count] = .{ .tag = tag, .val = (@as(u64, id) << 48) | flags };
         b.name_count += 1;
     }
 
@@ -116,7 +116,7 @@ pub const Builder = struct {
             len += 1 + d.len;
         }
         const i = b.sym_count;
-        b.syms[i] = .{ .name = b.string(text[0..len]), .info = bind << 4 | kind, .other = 0, .shndx = shndx, .value = value, .size = 0 };
+        b.syms[i] = .{ .name = b.string(text[0..len]), .info = (bind << 4) | kind, .other = 0, .shndx = shndx, .value = value, .size = 0 };
         b.sym_count += 1;
         return i;
     }
@@ -137,7 +137,7 @@ pub const Builder = struct {
     }
 
     fn rela(b: *Builder, at: u64, sym: u32, kind: u32, addend: i64) void {
-        b.relas[b.rela_count] = .{ .offset = at, .info = @as(u64, sym) << 32 | kind, .addend = addend };
+        b.relas[b.rela_count] = .{ .offset = at, .info = (@as(u64, sym) << 32) | kind, .addend = addend };
         b.rela_count += 1;
     }
 
@@ -170,7 +170,7 @@ pub const Builder = struct {
 
     /// An imported function's slot (the PLT's relocations).
     pub fn jumpSlot(b: *Builder, at: u64, sym: u32) void {
-        b.plts[b.plt_count] = .{ .offset = at, .info = @as(u64, sym) << 32 | elf.R.JUMP_SLOT, .addend = 0 };
+        b.plts[b.plt_count] = .{ .offset = at, .info = (@as(u64, sym) << 32) | elf.R.JUMP_SLOT, .addend = 0 };
         b.plt_count += 1;
     }
 

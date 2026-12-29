@@ -97,7 +97,7 @@ pub const Chip = struct {
         if (c.tlv and !asked_tlv) return c.complete(op, &.{0x12});
         var b: [64]u8 = undefined;
         var w = std.Io.Writer.fixed(&b);
-        const bt = if (c.tlv) c.cnvi_bt else 0x00003700 | @as(u32, c.hw[0]) << 16;
+        const bt = if (c.tlv) c.cnvi_bt else 0x00003700 | (@as(u32, c.hw[0]) << 16);
         w.writeAll(&.{ 0, 0x10, 4 }) catch unreachable;
         w.writeInt(u32, 0x01000900, .little) catch unreachable;
         w.writeAll(&.{ 0x11, 4 }) catch unreachable;

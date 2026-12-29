@@ -99,7 +99,7 @@ pub const Shuffled = struct {
 pub fn samples(bytes: []const u8, output: []f32) []f32 {
     const n = bytes.len / 2;
     for (output[0..n], 0..) |*to, i| {
-        const x: i16 = @bitCast(@as(u16, bytes[2 * i]) | @as(u16, bytes[2 * i + 1]) << 8);
+        const x: i16 = @bitCast(@as(u16, bytes[2 * i]) | (@as(u16, bytes[2 * i + 1]) << 8));
         to.* = @as(f32, @floatFromInt(x)) / 32768;
     }
     return output[0..n];

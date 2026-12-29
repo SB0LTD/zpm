@@ -861,6 +861,23 @@ fn foreignTables() !void {
     try both("SELECT (SELECT count(*) FROM pg_class WHERE relkind = 'f') + (SELECT count(*) FROM pg_foreign_server)", "0", @src());
 }
 
+/// A result with no room for its long values names the limit and its option.
+fn fullResult() !void {
+    result.bindValueMemory(result_values[0..4096]);
+    defer result.bindValueMemory(&result_values);
+    const wanted = "the statement returns more than 4096 bytes at once in values longer than 32 bytes (the --max-value-bytes server option sizes both this and the longest value)";
+    const source = "SELECT v.w FROM (VALUES (repeat('r', 100))) v(w), generate_series(1, 60) g";
+    try refusedSaying(source, error.WorkspaceCapacity, wanted, @src());
+    // Stored values are references until the result takes them.
+    try run(&db, "CREATE TABLE fr (id INT PRIMARY KEY, w TEXT)");
+    try run(&db, "INSERT INTO fr SELECT g, repeat('s', 100) FROM generate_series(1, 60) g");
+    try refusedSaying("SELECT w FROM fr", error.WorkspaceCapacity, wanted, @src());
+    try refusedSaying("SELECT a.w FROM fr a JOIN fr b ON b.id = a.id", error.WorkspaceCapacity, wanted, @src());
+    try run(&db, "DROP TABLE fr");
+    try run(&db, "SELECT v.w FROM (VALUES (repeat('r', 100))) v(w), generate_series(1, 30) g");
+    try check(result.row_count == 30, @src());
+}
+
 pub fn main() !void {
     try heapUnits();
     try unboundDatabase();
@@ -877,6 +894,7 @@ pub fn main() !void {
     try copiesAndResults();
     try checkpointImage();
     try detachedReads();
+    try fullResult();
     try storedRanges();
     try longNumbers();
     try compositeValues();

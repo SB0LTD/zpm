@@ -53,10 +53,10 @@ pub fn bridge(config: anytype) Evidence {
         if (at < 0x40) return e;
         const head = config.read32(at);
         if (head & 0xff == 0x10) break at;
-        at = head >> 8 & 0xfc;
+        at = (head >> 8) & 0xfc;
     } else return e;
     // (Slot Implemented: else the slot's registers mean nothing)
-    if (config.read32(express) & 1 << 24 != 0) {
+    if (config.read32(express) & (1 << 24) != 0) {
         const slot = config.read32(express + 0x14);
         if (slot & 0x40 != 0) e.maybe = true;
         if (slot >> 19 != 0 and slot != 0xffff_ffff) e.slot = @intCast(slot >> 19);
@@ -71,7 +71,7 @@ pub fn bridge(config: anytype) Evidence {
             e.external = true;
             return e;
         }
-        far = head >> 20 & 0xffc;
+        far = (head >> 20) & 0xffc;
         if (far < 0x100) return e;
     }
     return e;
@@ -101,7 +101,7 @@ const Fake = struct {
 test "an ordinary slot, a hot-plug one, none" {
     const t = std.testing;
     try t.expectEqual(Evidence{ .slot = 3 }, bridge(&Fake.port(0xa33c_8086, 3 << 19)));
-    try t.expectEqual(Evidence{ .slot = 9, .maybe = true }, bridge(&Fake.port(0xa33c_8086, 9 << 19 | 0x60)));
+    try t.expectEqual(Evidence{ .slot = 9, .maybe = true }, bridge(&Fake.port(0xa33c_8086, (9 << 19) | 0x60)));
     try t.expectEqual(Evidence{}, bridge(&Fake.port(0xa33c_8086, null)));
 }
 

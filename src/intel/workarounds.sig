@@ -55,12 +55,12 @@ const gt9_skl = [_]Setting{
     .{ .reg = 0x9424, .clear = 1 << 0, .value = 0 }, // WaDisableDopClockGating:skl
 };
 const gt11 = [_]Setting{
-    .{ .reg = 0x4b80, .clear = 3 << 12 | 0xf, .value = 1 << 12 | 1 }, // WaModifyGamTlbPartitioning:icl
+    .{ .reg = 0x4b80, .clear = (3 << 12) | 0xf, .value = (1 << 12) | 1 }, // WaModifyGamTlbPartitioning:icl
     or_(0x4080, 1 << 7), // Wa_220166154:icl
     or_(0x4ab8, 1 << 31), // Wa_1406463099:icl
     or_(0x9524, 1 << 16), // Wa_1406680159:icl
-    or_(0x94d4, 1 << 16 | 1 << 17), // Wa_1607087056:icl
-    .{ .reg = 0xb004, .clear = 0x7f, .value = 0x3f << 22 | 1 }, // Wa_1405543622, Wa_1604223664:icl
+    or_(0x94d4, (1 << 16) | (1 << 17)), // Wa_1607087056:icl
+    .{ .reg = 0xb004, .clear = 0x7f, .value = (0x3f << 22) | 1 }, // Wa_1405543622, Wa_1604223664:icl
     .{ .reg = 0xb404, .clear = 0x7f << 5, .value = 1 << 5 }, // Wa_1604223664:icl
     or_(L3SQCREG4, 1 << 6), // Wa_1405733216:icl
     .{ .reg = 0xb140, .clear = 1 << 19, .value = 0 }, // Wa_1409178092:icl
@@ -71,12 +71,12 @@ const gt12 = [_]Setting{
     or_(0x9550, 1 << 9), // Wa_14011059788:tgl,rkl,adl
     .{ .reg = 0x9424, .clear = 1 << 1, .value = 0 }, // Wa_14015795083 (some firmware locks it)
     on(0x20ec, 1 << 1), // Wa_1606700617, Wa_22010271021, Wa_14010826681
-    on(0xe4f4, 1 << 14 | 1 << 8), // Wa_1606931601, Wa_1409804808
+    on(0xe4f4, (1 << 14) | (1 << 8)), // Wa_1606931601, Wa_1409804808
     on(0xe48c, 1 << 9), // Wa_14010229206
     on(0x20e0, 1 << 14),
 };
 const gt12_psmi = [_]Setting{
-    on(regs.RCS + regs.ring.PSMI_CTL, 1 << 7 | 1 << 12), // Wa_1607297627:tgl,rkl,adl-p
+    on(regs.RCS + regs.ring.PSMI_CTL, (1 << 7) | (1 << 12)), // Wa_1607297627:tgl,rkl,adl-p
 };
 
 /// Registers of the GT and the render engine: written from the processor,
@@ -102,10 +102,10 @@ pub fn gt(p: ids.Platform) [2][]const Setting {
 pub fn context(p: ids.Platform) []const [2]u32 {
     const S = struct {
         const m = regs.maskedOn;
-        const hdc8: u32 = 1 << 11 | 1 << 4 | 1 << 5;
+        const hdc8: u32 = (1 << 11) | (1 << 4) | (1 << 5);
         const c8 = [_][2]u32{
             .{ 0x20c0, m(1 << 7) }, // stores to memory stay in order
-            .{ 0xe4f0, m(1 << 8 | 1 << 5) }, // WaDisablePartialInstShootdown, WaDisableThreadStallDopClockGating
+            .{ 0xe4f0, m((1 << 8) | (1 << 5)) }, // WaDisablePartialInstShootdown, WaDisableThreadStallDopClockGating
             .{ 0xe4f4, m(1 << 0) }, // WaDisableDopClockGating
             // WaHdcDisableFetchWhenMasked, WaForceEnableNonCoherent,
             // WaForceContextSaveRestoreNonCoherent
@@ -113,14 +113,14 @@ pub fn context(p: ids.Platform) []const [2]u32 {
             .{ 0x7034, l3(8) },
         };
         const c8gt3 = c8[0..3].* ++ [_][2]u32{
-            .{ 0x7300, m(hdc8 | 1 << 14) }, // (and WaDisableFenceDestinationToSLM on GT3)
+            .{ 0x7300, m(hdc8 | (1 << 14)) }, // (and WaDisableFenceDestinationToSLM on GT3)
             c8[4],
         };
         const c9 = [_][2]u32{
-            .{ 0xe4f0, m(1 << 15 | 1 << 8) }, // WaClearFlowControlGpgpuContextSave, WaDisablePartialInstShootdown
+            .{ 0xe4f0, m((1 << 15) | (1 << 8)) }, // WaClearFlowControlGpgpuContextSave, WaDisablePartialInstShootdown
             .{ 0xe194, m(1 << 2) }, // WaEnableSamplerGPGPUPreemptionSupport
             .{ 0xe188, regs.maskedOff(1 << 3) }, // WaCcsTlbPrefetchDisable
-            .{ 0x7300, m(1 << 5 | 1 << 15 | 1 << 4) }, // WaForceContextSaveRestoreNonCoherent, WaForceEnableNonCoherent
+            .{ 0x7300, m((1 << 5) | (1 << 15) | (1 << 4)) }, // WaForceContextSaveRestoreNonCoherent, WaForceEnableNonCoherent
             .{ CS_CHICKEN1, regs.maskedField(PREEMPT_MASK, 1 << 2) }, // WaDisableGPGPUMidCmdPreemption
             .{ 0x7034, l3(9) },
         };
@@ -149,8 +149,8 @@ pub fn context(p: ids.Platform) []const [2]u32 {
 /// else on Gen8/9; 32 and 64 on Gen11; 32 and 88 on Gen12.
 pub fn l3(ver: u8) u32 {
     return switch (ver) {
-        8, 9 => 48 << 25 | 16 << 1 | 1,
-        11 => 64 << 25 | 32 << 1 | 1 << 9 | 1 << 10,
-        else => 88 << 25 | 32 << 1,
+        8, 9 => (48 << 25) | (16 << 1) | 1,
+        11 => (64 << 25) | (32 << 1) | (1 << 9) | (1 << 10),
+        else => (88 << 25) | (32 << 1),
     };
 }

@@ -31,6 +31,7 @@
 const std = @import("std");
 const types = @import("types.sig");
 const ast = @import("ast.sig");
+const compression_bind = @import("compression_bind.sig");
 const storage = @import("storage.sig");
 const binder_module = @import("binder.sig");
 const lexer = @import("lexer.sig");
@@ -2333,7 +2334,7 @@ pub fn Explain(comptime config: types.Config) type {
                     var min_rhs = clause_rels & right;
                     for (js.planner.specials[0..js.planner.special_count]) |*other| {
                         if (planner.overlap(left, other.syn_rhs)) {
-                            if (planner.overlap(clause_rels, other.syn_rhs) and (!planner.overlap(strict, other.min_rhs)) or other.kind == .full)
+                            if ((planner.overlap(clause_rels, other.syn_rhs) and (!planner.overlap(strict, other.min_rhs))) or other.kind == .full)
                                 min_lhs |= other.syn_lhs | other.syn_rhs;
                         }
                         if (planner.overlap(right, other.syn_rhs)) {
@@ -4752,6 +4753,8 @@ pub fn Explain(comptime config: types.Config) type {
                     w.add(typeName(n.ty));
                 },
                 .function => {
+                    // A compressed column shows as the column it is.
+                    if (compression_bind.isCall(n)) return self.deparse(n.b, plan_id, prefix, top_key, w);
                     w.add(self.functionName(root));
                     w.add("(");
                     // Calls list their arguments from b (callNode).

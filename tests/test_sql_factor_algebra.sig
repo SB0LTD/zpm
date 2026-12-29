@@ -39,7 +39,7 @@ fn contracted(facts:[]const Fact,dims:[]const Dim,categories:[]const Category,
     // Nested loops here deliberately keep the proof independent of an index.
     for(dims) |dim| if(dim.key) |key| {if(key<keys) for(categories) |category| {
         if(equal(dim.category,category.key)) {
-            const group=category.group orelse groups-1;
+            const group=category.group orelse (groups-1);
             const index=@as(usize,key)*groups+group;
             links[index]=try add(links[index],unit);
         }
@@ -56,7 +56,7 @@ fn flattened(facts:[]const Fact,dims:[]const Dim,categories:[]const Category,out
     out.*=@splat(.{});var matches:usize=0;
     for(facts) |fact| if(fact.selected) {for(dims) |dim| if(equal(fact.key,dim.key)) {
         for(categories) |category| if(equal(dim.category,category.key)) {
-            const g=category.group orelse groups-1;matches+=1;
+            const g=category.group orelse (groups-1);matches+=1;
             out[g].rows+=1;if(fact.value) |value| {out[g].nonnull+=1;out[g].sum+=value;}
         };
     };};

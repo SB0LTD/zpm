@@ -258,7 +258,7 @@ pub fn Types(comptime Result: type) type {
                         2 => 10,
                         else => 1,
                     };
-                    out[at] = '0' + @as(u8, @intCast(group / divisor % 10));
+                    out[at] = '0' + @as(u8, @intCast((group / divisor) % 10));
                     at += 1;
                 }
             }

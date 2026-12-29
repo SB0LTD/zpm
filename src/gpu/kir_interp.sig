@@ -288,7 +288,7 @@ const Fp = struct {
         var res = fp.out(v);
         if (fp.jitter != 0 and !isNan32(res) and res & 0x7f80_0000 != 0x7f80_0000 and res & 0x7f80_0000 != 0) {
             // a fixed perturbation per input, as hardware's is
-            var h: u32 = a *% 0x9e37_79b9 ^ @as(u32, @intFromEnum(op)) *% 0x85eb_ca6b;
+            var h: u32 = (a *% 0x9e37_79b9) ^ (@as(u32, @intFromEnum(op)) *% 0x85eb_ca6b);
             h ^= h >> 15;
             h *%= 0x2c1b_3c6d;
             h ^= h >> 13;

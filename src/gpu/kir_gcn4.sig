@@ -93,7 +93,7 @@ pub const Info = struct {
         e[0] = i.instructions;
         e[1] = i.vgprs;
         e[2] = i.sgprs;
-        e[3] = @as(u32, @intFromBool(i.group_id[0])) | @as(u32, @intFromBool(i.group_id[1])) << 1 | @as(u32, @intFromBool(i.group_id[2])) << 2 | @as(u32, i.workitem) << 3 | @as(u32, @intFromBool(i.flush)) << 5;
+        e[3] = @as(u32, @intFromBool(i.group_id[0])) | (@as(u32, @intFromBool(i.group_id[1])) << 1) | (@as(u32, @intFromBool(i.group_id[2])) << 2) | (@as(u32, i.workitem) << 3) | (@as(u32, @intFromBool(i.flush)) << 5);
         e[4] = i.kernarg_dwords;
         e[5] = i.gsize_at;
         e[6] = i.shared_bytes;
@@ -109,7 +109,7 @@ pub const Info = struct {
             .vgprs = @intCast(e[1]),
             .sgprs = @intCast(e[2]),
             .group_id = .{ e[3] & 1 != 0, e[3] & 2 != 0, e[3] & 4 != 0 },
-            .workitem = @intCast(e[3] >> 3 & 3),
+            .workitem = @intCast((e[3] >> 3) & 3),
             .flush = e[3] & 32 != 0,
             .kernarg_dwords = @intCast(e[4]),
             .gsize_at = @intCast(e[5]),
@@ -1338,7 +1338,7 @@ fn lowerDot4(w: *Work, in: Inst) Error!void {
     // sum them (a fourth adds c): 7 or 8 instructions.
     const d = try dstV(w, in.dst);
     const mode: kir.Dot4 = @enumFromInt(in.aux);
-    const sx: u2 = @as(u2, @intFromBool(mode != .u8u8)) | @as(u2, @intFromBool(mode == .s8s8)) << 1;
+    const sx: u2 = @as(u2, @intFromBool(mode != .u8u8)) | (@as(u2, @intFromBool(mode == .s8s8)) << 1);
     const mul = if (mode == .u8u8) op("v_mul_u32_u24") else op("v_mul_i32_i24");
     // (SDWA sources are VGPRs)
     const a = try toV(w, try src(w, in.a));
@@ -1572,7 +1572,7 @@ fn lowerShfl(w: *Work, in: Inst) Error!void {
         if (x == 0) return valu(w, op("v_mov_b32"), d, &.{a}, .{});
         if (x < 32) {
             // within 32 lanes: a swizzle (and 0x1f, xor x), no address
-            return emit(w, .{ .op = op("ds_swizzle_b32"), .dst = d, .src = .{ a.code, 0, 0 }, .imm = 0x1f | x << 10 });
+            return emit(w, .{ .op = op("ds_swizzle_b32"), .dst = d, .src = .{ a.code, 0, 0 }, .imm = 0x1f | (x << 10) });
         }
     }
     const addr = try tmpV(w);
@@ -1980,7 +1980,7 @@ fn waits(w: *Work) Error!void {
         if (in.op == op("s_waitcnt")) {
             // an explicit wait (the barrier's): merge with what is needed
             const vm: u8 = @intCast(in.imm & 15);
-            const lg: u8 = @intCast(in.imm >> 8 & 15);
+            const lg: u8 = @intCast((in.imm >> 8) & 15);
             need_vm = @min(need_vm, vm);
             need_lg = @min(need_lg, lg);
             try waitFor(w, &t, need_vm, need_lg, true);
@@ -2077,7 +2077,7 @@ fn waitFor(w: *Work, t: *Track, vm: u8, lg: u8, always: bool) Error!void {
     const v: u8 = @min(vm, 15);
     const l: u8 = @min(lg, 15);
     if (!always and v == 15 and l == 15) return;
-    try emitOut(w, .{ .in = .{ .op = op("s_waitcnt"), .imm = @as(u32, v) | 7 << 4 | @as(u32, l) << 8 } });
+    try emitOut(w, .{ .in = .{ .op = op("s_waitcnt"), .imm = @as(u32, v) | (7 << 4) | (@as(u32, l) << 8) } });
     t.ws += 1;
     w.stats.waits += 1;
     retire(&t.st.vm, &t.st.nvm, v);

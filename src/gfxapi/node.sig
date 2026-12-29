@@ -404,7 +404,7 @@ pub fn Node(comptime Sys: type) type {
         /// Entry idx's handle: its index + 1, and the entry's generation
         /// above (15 bits: a handle stays a positive 32-bit number).
         fn handleOf(g: *const Self, idx: usize) u32 {
-            return @as(u32, @intCast(idx + 1)) | @as(u32, g.buffers[idx].gen & 0x7fff) << 16;
+            return @as(u32, @intCast(idx + 1)) | (@as(u32, g.buffers[idx].gen & 0x7fff) << 16);
         }
 
         fn freeEntry(g: *Self) ?usize {

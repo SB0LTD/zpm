@@ -1193,12 +1193,12 @@ pub fn headerWordsFor(sm: Sm, t: Texture) [8]u32 {
     };
     const components: u32 = if (t.format == .r8) 0x1d else 0x08;
     // (R, G, B and A UNORM: 2 in each type's three bits from bit 7)
-    const unorm: u32 = 2 << 7 | 2 << 10 | 2 << 13 | 2 << 16;
+    const unorm: u32 = (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16);
     const w_src: u32 = if (t.no_alpha and t.format != .r8) 7 else src[3];
     return .{
-        components | unorm | src[0] << 19 | src[1] << 22 | src[2] << 25 | w_src << 28,
+        components | unorm | (src[0] << 19) | (src[1] << 22) | (src[2] << 25) | (w_src << 28),
         @truncate(t.va & 0xffff_ffe0),
-        @as(u32, @truncate((t.va >> 32) & 0xffff)) | 2 << 21,
+        @as(u32, @truncate((t.va >> 32) & 0xffff)) | (2 << 21),
         (t.pitch >> 5) | 0x0007_0000,
         (t.width - 1) | 0xe380_0000,
         (t.height - 1) | 0x8000_0000,
@@ -1361,7 +1361,7 @@ pub fn target(p: *Push, t: Target) void {
 
 /// Draw only inside [x0, x1) x [y0, y1) from here on.
 pub fn setScissor(p: *Push, x0: u32, y0: u32, x1: u32, y1: u32) void {
-    many(p, SET_SCISSOR_ENABLE, &.{ 1, (x0 & 0xffff) | (x1 & 0xffff) << 16, (y0 & 0xffff) | (y1 & 0xffff) << 16 });
+    many(p, SET_SCISSOR_ENABLE, &.{ 1, (x0 & 0xffff) | ((x1 & 0xffff) << 16), (y0 & 0xffff) | ((y1 & 0xffff) << 16) });
 }
 
 pub fn setBlend(p: *Push, b: Blend) void {
@@ -1371,7 +1371,7 @@ pub fn setBlend(p: *Push, b: Blend) void {
 /// A stage's program: its type, its header's address and how much to
 /// prefetch, its registers and the group its constant buffers bind to.
 fn stage(p: *Push, sm: Sm, j: u32, group: u32, g: Prog) void {
-    one(p, SET_PIPELINE_SHADER + 64 * j, 1 | j << 4);
+    one(p, SET_PIPELINE_SHADER + 64 * j, 1 | (j << 4));
     programAddress(p, sm, j, g.va, g.blocks);
     many(p, SET_PIPELINE_REGISTER_COUNT + 64 * j, &.{ g.registers, group });
 }
@@ -1879,7 +1879,7 @@ test "a texture's header on Turing: Maxwell's TEXHEAD_PITCH as NIL fills it, fie
     const h = headerWordsFor(.sm_75, t);
     // word 0: A8B8G8R8 (8), four UNORM types (2 at 7, 10, 13, 16), x from
     // B (4 at 19), y from G (3 at 22), z from R (2 at 25), w from A (5 at 28)
-    try testing.expectEqual(@as(u32, 8 | 2 << 7 | 2 << 10 | 2 << 13 | 2 << 16 | 4 << 19 | 3 << 22 | 2 << 25 | 5 << 28), h[0]);
+    try testing.expectEqual(@as(u32, 8 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16) | (4 << 19) | (3 << 22) | (2 << 25) | (5 << 28)), h[0]);
     try testing.expectEqual([8]u32{ 0x54e2_4908, 0x3456_7000, 0x0040_0012, 0x0007_0050, 0xe380_027f, 0x8000_01df, 0x0300_0000, 0 }, h);
     var o = t;
     o.no_alpha = true;
@@ -2098,7 +2098,7 @@ fn caseImageMask() !void {
     const tb = try d.alloc(4096);
     // a 4 x 2 picture in rows of 32 bytes, and a 4 x 1 mask after it
     for (0..2) |y| for (0..4) |x| {
-        std.mem.writeInt(u32, tb.cpu[y * 32 + x * 4 ..][0..4], 0xff00_0000 | @as(u32, @intCast(x * 64 << 16 | y * 128 << 8 | 0x33)), .little);
+        std.mem.writeInt(u32, tb.cpu[y * 32 + x * 4 ..][0..4], 0xff00_0000 | @as(u32, @intCast(((x * 64) << 16) | ((y * 128) << 8) | 0x33)), .little);
     };
     tb.cpu[64..68].* = .{ 0, 85, 170, 255 };
     d.toDevice(tb, 0, 4096);
@@ -2183,7 +2183,7 @@ fn testPicture(x: u32, y: u32) u32 {
     const r: u32 = (x * 37 + y * 11) % 256;
     const g: u32 = if ((x / 3) % 2 == 0) 230 else 20;
     const b: u32 = (y * 29 + x * 3) % 256;
-    return 0xff00_0000 | r << 16 | g << 8 | b;
+    return 0xff00_0000 | (r << 16) | (g << 8) | b;
 }
 
 test "a box blur on the emulated RTX: gfx's mean, the edge's texels past the ends" {

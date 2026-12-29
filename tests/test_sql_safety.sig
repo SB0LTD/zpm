@@ -17,6 +17,7 @@
 //! Every write runs autocommit on the primary; its change record (if any) is
 //! applied to a replica, and probes must answer identically on both.
 const std = @import("std");
+const builtin = @import("builtin");
 const sql = @import("sql");
 const workers = @import("worker_thread");
 const pg_types = @import("pg_types");
@@ -219,6 +220,50 @@ fn stackDepth() !void {
         try check(std.mem.eql(u8, outcome, "1") or std.mem.eql(u8, outcome, "StackDepthExceeded"));
     }
     try rows("SELECT nest(1)", "0");
+}
+
+const mib = 1024 * 1024;
+
+/// A 70-deep JSON value is refused by the JSON depth limit (54001 with the
+/// JSON text), not by the stack, and a deep routine runs or is refused by the
+/// stack guard: under whatever RLIMIT_STACK the main thread has now.
+fn usableStack(least_kib: usize) !void {
+    sql.stack_guard.forgetThreadStack();
+    const depth = sql.stack_guard.depthKib();
+    std.debug.print("RB-01: main thread usable depth {d} KiB\n", .{depth});
+    try check(depth >= least_kib and depth <= 64 * 1024);
+    try rejects("SELECT '" ++ @as([70]u8, @splat('[')) ++ @as([70]u8, @splat(']')) ++ "'::json", "StatementTooComplex");
+    try rows("SELECT walk(3)", "X");
+    try deepest("SELECT nest(63)", "0");
+}
+
+/// `ulimit -s unlimited` used to give the main thread less room than the
+/// default limit does: valid statements failed with 54001.
+fn stackLimits() !void {
+    const size = sql.stack_guard.mainStackSize;
+    try check(size(8 * mib, 0) == 8 * mib and size(16 * mib, 5000) == 16 * mib);
+    try check(size(64 * mib, 0) == 64 * mib and size(64 * mib + 1, 0) == 64 * mib);
+    try check(size(std.math.maxInt(u64) - 1, 0) == 64 * mib);
+    try check(size(null, 0) == 16 * mib and size(null, 3 * mib) == 19 * mib);
+    try check(size(null, 60 * mib) == 64 * mib and size(null, std.math.maxInt(usize)) == 64 * mib);
+    if (comptime builtin.os.tag != .linux) return;
+    const linux = std.os.linux;
+    const before = sql.stack_guard.depthKib();
+    var original: linux.rlimit = undefined;
+    try check(linux.errno(linux.getrlimit(.STACK, &original)) == .SUCCESS);
+    if (original.max == linux.RLIM.INFINITY) {
+        // The soft limit alone changes, so it can be put back.
+        for ([_]linux.rlim_t{ linux.RLIM.INFINITY, 1 << 40, 256 * mib }) |cur| {
+            const changed: linux.rlimit = .{ .cur = cur, .max = original.max };
+            try check(linux.errno(linux.setrlimit(.STACK, &changed)) == .SUCCESS);
+            defer _ = linux.setrlimit(.STACK, &original);
+            try usableStack(14 * 1024);
+        }
+    } else std.debug.print("RB-01: the hard stack limit is finite; the unlimited case is checked by its rule only\n", .{});
+    sql.stack_guard.forgetThreadStack();
+    const after = sql.stack_guard.depthKib();
+    try check(after != 0);
+    if (original.cur != linux.RLIM.INFINITY) try check(after == before);
 }
 
 var worker_outcome: [64]u8 = undefined;
@@ -704,6 +749,7 @@ fn catalogWidths() !void {
 
 pub fn main() !void {
     try stackDepth();
+    try stackLimits();
     try replayableValues();
     try singleEvaluation();
     try sequences();

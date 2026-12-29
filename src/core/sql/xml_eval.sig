@@ -612,7 +612,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
                     length = if (c >= 0xf0) 4 else if (c >= 0xe0) 3 else 2;
                     if (index + length > identifier_text.len) length = identifier_text.len - index;
                     code = c & (@as(u8, 0xff) >> @intCast(length + 1));
-                    for (identifier_text[index + 1 .. index + length]) |next| code = code << 6 | (next & 0x3f);
+                    for (identifier_text[index + 1 .. index + length]) |next| code = (code << 6) | (next & 0x3f);
                 }
                 if (c == ':' and (index == 0 or fully)) {
                     try out.add("_x003A_");
@@ -697,7 +697,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
                             line = 0;
                         }
                         const rest = data.len - index;
-                        const word: u32 = @as(u32, data[index]) << 16 | (if (rest > 1) @as(u32, data[index + 1]) << 8 else 0) | (if (rest > 2) @as(u32, data[index + 2]) else 0);
+                        const word: u32 = (@as(u32, data[index]) << 16) | (if (rest > 1) @as(u32, data[index + 1]) << 8 else 0) | (if (rest > 2) @as(u32, data[index + 2]) else 0);
                         try w.add(&.{
                             base64_alphabet[word >> 18],
                             base64_alphabet[(word >> 12) & 63],

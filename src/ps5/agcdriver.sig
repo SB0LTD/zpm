@@ -435,7 +435,7 @@ fn execute(s: *State, commands: []const u32, looked: usize) u32 {
                 const b = p.body;
                 const promised = own and depth == 0 and p.at < looked;
                 if (promised) kept += 1;
-                flipNow(@bitCast(b[0]), @bitCast(b[1]), @intCast(b[2] & 0xFF), @bitCast(@as(u64, b[4]) << 32 | b[3]), promised);
+                flipNow(@bitCast(b[0]), @bitCast(b[1]), @intCast(b[2] & 0xFF), @bitCast((@as(u64, b[4]) << 32) | b[3]), promised);
             } else packet(s, p),
             OP.INDIRECT_BUFFER => {
                 if (p.body.len != 3) {
@@ -556,7 +556,7 @@ fn packet(s: *State, p: pm4.Packet) void {
             const table = p.pair(0);
             if (table == 0 or table & 15 != 0) return refuse();
             const rec: [*]align(1) const u32 = @ptrFromInt(table + 16 * @as(u64, b[2] & 0xFFFF));
-            s.index_base = @as(u64, rec[1]) << 32 | rec[0];
+            s.index_base = (@as(u64, rec[1]) << 32) | rec[0];
             s.index_limit = rec[2];
             setRegisters(s, .uc, UC.INDEX_TYPE, &.{rec[3]});
         },
@@ -665,7 +665,7 @@ fn indirectDraw(s: *State, indexed: bool, at: u64, vertex_register: u32, instanc
 fn condWrite(p: pm4.Packet) void {
     const b = p.body;
     if (b.len != 8) return skip(p);
-    if (b[0] & (1 << 4) == 0 or b[0] >> 8 & 3 != 1) return skip(p);
+    if (b[0] & (1 << 4) == 0 or (b[0] >> 8) & 3 != 1) return skip(p);
     const look = p.pair(1) & ~@as(u64, 3);
     const to = p.pair(5);
     if (look == 0 or to == 0 or to & 3 != 0) return refuse();
@@ -752,7 +752,7 @@ fn flipNow(handle: i32, buffer: i32, mode: i32, arg: i64, promised: bool) void {
 fn writeData(s: *State, p: pm4.Packet) void {
     const b = p.body;
     if (b.len < 4) return skip(p);
-    const destination = b[0] >> 8 & 0xF;
+    const destination = (b[0] >> 8) & 0xF;
     const one_address = b[0] & (1 << 16) != 0;
     const data = b[3..];
     if (destination == 0) {
@@ -782,7 +782,7 @@ fn releaseMem(p: pm4.Packet) void {
     const b = p.body;
     if (b.len != 7) return skip(p);
     const data_sel = b[1] >> 29;
-    const int_sel = b[1] >> 24 & 7;
+    const int_sel = (b[1] >> 24) & 7;
     const address = p.pair(2);
     sync();
     switch (data_sel) {
@@ -816,7 +816,7 @@ fn interrupt(from: u32, context: u32) void {
         if (!w.used or w.ident != from) continue;
         // (a queue the game deleted, or another now at its address that
         // never asked, gives its place in the list back)
-        if (equeue.post(w.queue, equeue.FILTER.GRAPHICS_CORE, w.ident, interruptData, (from & 0xFF) | @as(u64, context) << 16, null) != 0) w.* = .{};
+        if (equeue.post(w.queue, equeue.FILTER.GRAPHICS_CORE, w.ident, interruptData, (from & 0xFF) | (@as(u64, context) << 16), null) != 0) w.* = .{};
     }
 }
 
@@ -856,7 +856,7 @@ fn copyData(s: *State, p: pm4.Packet) void {
     const b = p.body;
     if (b.len != 5) return skip(p);
     const source = b[0] & 0xF;
-    const destination = b[0] >> 8 & 0xF;
+    const destination = (b[0] >> 8) & 0xF;
     const wide = b[0] & (1 << 16) != 0;
     const to = p.pair(3);
     if (destination != 1 and destination != 2 and destination != 5) return skip(p);
@@ -886,8 +886,8 @@ fn copyData(s: *State, p: pm4.Packet) void {
 fn dmaData(p: pm4.Packet) void {
     const b = p.body;
     if (b.len != 6) return skip(p);
-    const source = b[0] >> 29 & 3;
-    const destination = b[0] >> 20 & 3;
+    const source = (b[0] >> 29) & 3;
+    const destination = (b[0] >> 20) & 3;
     const bytes: usize = b[5] & 0x3FF_FFFF;
     // (nowhere: the GPU is only asked to bring the bytes near)
     if (destination == 2) return;
@@ -895,7 +895,7 @@ fn dmaData(p: pm4.Packet) void {
     // (bits 26 and 27: the source or the destination is the GPU's
     // registers, and its "address" a register's; 28 and 29: an address
     // that does not move on. None of the four is carried out)
-    if (b[5] >> 26 & 0xF != 0) return skip(p);
+    if ((b[5] >> 26) & 0xF != 0) return skip(p);
     const to = p.pair(3);
     if (to == 0) return refuse();
     sync();
@@ -918,12 +918,12 @@ fn predication(s: *State, p: pm4.Packet) void {
     if (b.len != 3) return skip(p);
     const when_set = b[0] & (1 << 8) != 0;
     const address = p.pair(1);
-    switch (b[0] >> 16 & 7) {
+    switch ((b[0] >> 16) & 7) {
         0 => s.predicate = true,
         3, 4 => {
             if (address == 0) return refuse();
             sync();
-            const value: u64 = if (b[0] >> 16 & 7 == 3) word64(address).* else word(address).*;
+            const value: u64 = if ((b[0] >> 16) & 7 == 3) word64(address).* else word(address).*;
             s.predicate = (value != 0) == when_set;
         },
         else => {
@@ -1220,14 +1220,14 @@ test "labels and interrupts come after what was drawn before them, in order" {
     var w = pm4.Writer{ .words = &words };
     _ = w.put(OP.DRAW_INDEX_AUTO, 0, &.{ 3, 2 });
     // A 32-bit label with an interrupt (the game's number for it: 0x123).
-    _ = w.put(OP.RELEASE_MEM, 0, &.{ 0x2F, 1 << 29 | 2 << 24, lo(&label), hi(&label), 0xABCD, 0, 0x123 });
+    _ = w.put(OP.RELEASE_MEM, 0, &.{ 0x2F, (1 << 29) | (2 << 24), lo(&label), hi(&label), 0xABCD, 0, 0x123 });
     // A 64-bit label, and the GPU's clock, with no interrupt.
     _ = w.put(OP.RELEASE_MEM, 0, &.{ 0x2F, 2 << 29, lo(&wide), hi(&wide), 0x1111_2222, 0x3333_4444, 0 });
     _ = w.put(OP.RELEASE_MEM, 0, &.{ 0x2F, 3 << 29, lo(&clock), hi(&clock), 0, 0, 0 });
     // Words of a packet to memory: in a row, and all to one address.
     _ = w.put(OP.WRITE_DATA, 0, &.{ 5 << 8, lo(&row), hi(&row), 1, 2, 3 });
-    _ = w.put(OP.WRITE_DATA, 0, &.{ 5 << 8 | 1 << 16, lo(&row[3]), hi(&row[3]), 7, 8, 9 });
-    _ = w.put(OP.COPY_DATA, 0, &.{ 2 | 5 << 8, lo(&label), hi(&label), lo(&copy), hi(&copy) });
+    _ = w.put(OP.WRITE_DATA, 0, &.{ (5 << 8) | (1 << 16), lo(&row[3]), hi(&row[3]), 7, 8, 9 });
+    _ = w.put(OP.COPY_DATA, 0, &.{ 2 | (5 << 8), lo(&label), hi(&label), lo(&copy), hi(&copy) });
     _ = w.put(OP.DMA_DATA, 0, &.{ 2 << 29, 0x4433_2211, 0, lo(&bytes), hi(&bytes), 6 });
     try std.testing.expect(!w.full);
     Testing.probe = &label;
@@ -1310,7 +1310,7 @@ test "the queue stands still at a wait, skips what a condition says, calls other
     gate = 0;
     gate_naps = 0;
     Testing.on_nap = openGate;
-    _ = w.put(OP.WAIT_REG_MEM, 0, &.{ 3 | 1 << 4, lo(&gate), hi(&gate), 0x50, 0xF0, 10 });
+    _ = w.put(OP.WAIT_REG_MEM, 0, &.{ 3 | (1 << 4), lo(&gate), hi(&gate), 0x50, 0xF0, 10 });
     _ = w.put(OP.WRITE_DATA, 0, &.{ 5 << 8, lo(&label), hi(&label), 1 });
     // A word that is 0: the next packet (3 words) is skipped.
     _ = w.put(OP.COND_EXEC, 0, &.{ lo(&zero_word), hi(&zero_word), 0, 3 });
@@ -1322,7 +1322,7 @@ test "the queue stands still at a wait, skips what a condition says, calls other
     _ = w.put(OP.INDIRECT_BUFFER, 0, &.{ lo(&inner), hi(&inner), @intCast(wi.len) });
     _ = w.put(OP.DRAW_INDEX_AUTO, 0, &.{ 4, 2 });
     // Packets marked for it run only while the predicate holds.
-    _ = w.put(OP.SET_PREDICATION, 0, &.{ 4 << 16 | 1 << 8, lo(&zero_word), hi(&zero_word) });
+    _ = w.put(OP.SET_PREDICATION, 0, &.{ (4 << 16) | (1 << 8), lo(&zero_word), hi(&zero_word) });
     _ = w.put(OP.DRAW_INDEX_AUTO, pm4.FLAG.PREDICATE, &.{ 200, 2 });
     _ = w.put(OP.DRAW_INDEX_AUTO, 0, &.{ 6, 2 });
     _ = w.put(OP.SET_PREDICATION, 0, &.{ 0, 0, 0 });
@@ -1340,7 +1340,7 @@ test "the queue stands still at a wait, skips what a condition says, calls other
     // follows the call in the first buffer is not run.
     Testing.reset();
     w = pm4.Writer{ .words = &words };
-    _ = w.put(OP.INDIRECT_BUFFER, 0, &.{ lo(&inner), hi(&inner), @as(u32, @intCast(wi.len)) | 1 << 20 });
+    _ = w.put(OP.INDIRECT_BUFFER, 0, &.{ lo(&inner), hi(&inner), @as(u32, @intCast(wi.len)) | (1 << 20) });
     _ = w.put(OP.DRAW_INDEX_AUTO, 0, &.{ 9, 2 });
     try Testing.run(w.written());
     try std.testing.expectEqual(@as(usize, 1), Testing.draws);
@@ -1364,7 +1364,7 @@ test "the queue stands still at a wait, skips what a condition says, calls other
     var ring: [8]u32 = undefined;
     var wr = pm4.Writer{ .words = &ring };
     _ = wr.put(OP.DRAW_INDEX_AUTO, 0, &.{ 1, 2 });
-    _ = wr.put(OP.INDIRECT_BUFFER, 0, &.{ lo(&ring), hi(&ring), 7 | 1 << 20 });
+    _ = wr.put(OP.INDIRECT_BUFFER, 0, &.{ lo(&ring), hi(&ring), 7 | (1 << 20) });
     try Testing.run(wr.written());
     try std.testing.expectEqual(@as(u64, 1), stats.refused);
     try std.testing.expect(Testing.draws > 100);
@@ -1404,16 +1404,16 @@ test "indirect draws: the record read after the renderer finished, its numbers g
     // byte 8 (of which memory says only two), each draw's number given to
     // shader register 0x8E.
     var only: u32 = 2;
-    _ = w.put(OP.DRAW_INDIRECT_MULTI, 0, &.{ 8, 0x8C, 0x8D, 0x8E | 1 << 30 | 1 << 31, 3, lo(&only), hi(&only), 16, 2 });
+    _ = w.put(OP.DRAW_INDIRECT_MULTI, 0, &.{ 8, 0x8C, 0x8D, 0x8E | (1 << 30) | (1 << 31), 3, lo(&only), hi(&only), 16, 2 });
     // What is not carried out is said, not misread: a copy from the GPU's
     // registers, words for the GDS.
     var sink = [_]u32{0} ** 2;
-    _ = w.put(OP.DMA_DATA, 0, &.{ 0, 0xC148, 0, lo(&sink), hi(&sink), 4 | 1 << 26 });
+    _ = w.put(OP.DMA_DATA, 0, &.{ 0, 0xC148, 0, lo(&sink), hi(&sink), 4 | (1 << 26) });
     _ = w.put(OP.WRITE_DATA, 0, &.{ 3 << 8, 0x40, 0, 7 });
     // A word written when another compares as asked, and not otherwise.
     var flag: u32 = 0x10;
-    _ = w.put(OP.COND_WRITE, 0, &.{ 3 | 1 << 4 | 1 << 8, lo(&flag), hi(&flag), 0x10, 0xF0, lo(&sink[0]), hi(&sink[0]), 0xAA });
-    _ = w.put(OP.COND_WRITE, 0, &.{ 3 | 1 << 4 | 1 << 8, lo(&flag), hi(&flag), 0x20, 0xF0, lo(&sink[1]), hi(&sink[1]), 0xBB });
+    _ = w.put(OP.COND_WRITE, 0, &.{ 3 | (1 << 4) | (1 << 8), lo(&flag), hi(&flag), 0x10, 0xF0, lo(&sink[0]), hi(&sink[0]), 0xAA });
+    _ = w.put(OP.COND_WRITE, 0, &.{ 3 | (1 << 4) | (1 << 8), lo(&flag), hi(&flag), 0x20, 0xF0, lo(&sink[1]), hi(&sink[1]), 0xBB });
     try std.testing.expect(!w.full);
     try Testing.run(w.written());
 

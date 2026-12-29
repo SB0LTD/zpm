@@ -119,13 +119,13 @@ pub const Fake = struct {
             0x706 => s.stream = arg,
             0x707 => s.control = arg,
             0x70C => {
-                if (w.pin & 1 << 16 == 0) f.wrong += 1;
+                if (w.pin & (1 << 16) == 0) f.wrong += 1;
                 s.eapd = arg;
             },
             else => switch (verb >> 16) {
                 0x2 => s.format = @truncate(verb),
                 0x3 => {
-                    const i: usize = verb >> 8 & 0xF;
+                    const i: usize = (verb >> 8) & 0xF;
                     if (verb & 0x3000 != 0x3000) f.wrong += 1;
                     if (verb & 0x4000 != 0) {
                         if (w.caps & 2 == 0) f.wrong += 1;
@@ -164,7 +164,7 @@ pub const Fake = struct {
     fn carries(f: *const Fake, nid: u32, source: u32, depth: u32) bool {
         const w = f.find(nid) orelse return false;
         const s = &f.s[nid];
-        if (depth == 0 or (w.caps & 1 << 10 != 0 and s.power != 0)) return false;
+        if (depth == 0 or (w.caps & (1 << 10) != 0 and s.power != 0)) return false;
         if (nid == source) return true;
         const kind = w.caps >> 20;
         for (w.conns, 0..) |c, i| {
@@ -186,7 +186,7 @@ pub const Fake = struct {
         const w = f.find(nid).?;
         const s = &f.s[nid];
         if (f.s[1].power != 0 or s.control & 0x40 == 0 or !f.zeroDb(w, false, 0)) return false;
-        if (w.pin & 1 << 16 != 0 and s.eapd & 2 == 0) return false;
+        if (w.pin & (1 << 16) != 0 and s.eapd & 2 == 0) return false;
         for (f.widgets) |*d| {
             if (d.caps >> 20 == 0 and f.dacPlays(d.nid) and f.carries(nid, d.nid, 8)) return true;
         }

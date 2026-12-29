@@ -594,6 +594,21 @@ fn supported() !void {
     try expect("SELECT obj_description('my_int_eq'::regproc, 'pg_proc')", "kept");
     try refuses("ALTER FUNCTION my_int_eq(int, int) SUPPORT nothere", error.UndefinedFunction, "function nothere(internal) does not exist", "");
     try refuses("ALTER FUNCTION my_int_eq(int, int) SUPPORT not_sup", error.InvalidObjectDefinition, "support function not_sup must return type internal", "");
+    // The dependency pg_dump orders by, one row per supported function.
+    const depends = "SELECT objid::regprocedure::text, refobjid::regprocedure::text, deptype FROM pg_depend WHERE classid = 'pg_proc'::regclass AND refclassid = 'pg_proc'::regclass AND refobjid = 'sup'::regproc ORDER BY 1";
+    try expect(depends, "my_gen_series(integer,integer)|sup(internal)|n;my_int_eq(integer,integer)|sup(internal)|n");
+    try sameState(&.{depends});
+    // Only a superuser names one.
+    try run("CREATE ROLE support_user");
+    try run("SET ROLE support_user");
+    try refuses("ALTER FUNCTION my_int_eq(int, int) SUPPORT sup", error.InsufficientPrivilege, "must be owner of function my_int_eq", "");
+    try run("RESET ROLE");
+    try run("ALTER FUNCTION my_int_eq(int, int) OWNER TO support_user");
+    try run("SET ROLE support_user");
+    try refuses("ALTER FUNCTION my_int_eq(int, int) SUPPORT sup", error.InsufficientPrivilege, "must be superuser to specify a support function", "");
+    try run("RESET ROLE");
+    try run("ALTER FUNCTION my_int_eq(int, int) OWNER TO CURRENT_USER");
+    try run("DROP ROLE support_user");
     try refuses("DROP FUNCTION sup(internal)", error.DependentObjects, "cannot drop function sup(internal) because other objects depend on it", "function my_int_eq(integer,integer) depends on function sup(internal)\nfunction my_gen_series(integer,integer) depends on function sup(internal)");
     // CREATE OR REPLACE without the clauses takes both defaults.
     try run("CREATE OR REPLACE FUNCTION my_int_eq(int, int) RETURNS bool LANGUAGE internal STRICT IMMUTABLE AS $$int4eq$$");

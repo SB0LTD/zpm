@@ -65,7 +65,7 @@ pub const Config = struct {
     priority: u2 = 0,
 
     pub fn has(c: *const Config, u: UserSgpr) bool {
-        return c.user_sgprs >> @intFromEnum(u) & 1 != 0;
+        return (c.user_sgprs >> @intFromEnum(u)) & 1 != 0;
     }
 
     pub fn userSgprCount(c: *const Config) u8 {
@@ -120,26 +120,26 @@ pub const Config = struct {
         const vgpr_blocks = (alignUp(@max(c.vgprs(), 1), 4) / 4) - 1;
         const sgpr_blocks = (alignUp(@max(c.sgprs(), 1), 8) / 8) - 1;
         return @as(u32, vgpr_blocks) |
-            @as(u32, sgpr_blocks) << 6 |
-            @as(u32, c.priority) << 10 |
-            @as(u32, c.float_round_mode_32) << 12 |
-            @as(u32, c.float_round_mode_16_64) << 14 |
-            @as(u32, c.float_denorm_mode_32) << 16 |
-            @as(u32, c.float_denorm_mode_16_64) << 18 |
-            @as(u32, @intFromBool(c.dx10_clamp)) << 21 |
-            @as(u32, @intFromBool(c.ieee_mode)) << 23;
+            (@as(u32, sgpr_blocks) << 6) |
+            (@as(u32, c.priority) << 10) |
+            (@as(u32, c.float_round_mode_32) << 12) |
+            (@as(u32, c.float_round_mode_16_64) << 14) |
+            (@as(u32, c.float_denorm_mode_32) << 16) |
+            (@as(u32, c.float_denorm_mode_16_64) << 18) |
+            (@as(u32, @intFromBool(c.dx10_clamp)) << 21) |
+            (@as(u32, @intFromBool(c.ieee_mode)) << 23);
     }
 
     /// RSRC2 as the descriptor holds it (LDS_SIZE 0: the dispatch fills it
     /// in, see rsrc2Dispatch).
     pub fn rsrc2(c: *const Config) u32 {
         return @as(u32, @intFromBool(c.private_segment_wave_offset)) |
-            @as(u32, c.userSgprCount()) << 1 |
-            @as(u32, @intFromBool(c.workgroup_id[0])) << 7 |
-            @as(u32, @intFromBool(c.workgroup_id[1])) << 8 |
-            @as(u32, @intFromBool(c.workgroup_id[2])) << 9 |
-            @as(u32, @intFromBool(c.workgroup_info)) << 10 |
-            @as(u32, c.workitem_id) << 11;
+            (@as(u32, c.userSgprCount()) << 1) |
+            (@as(u32, @intFromBool(c.workgroup_id[0])) << 7) |
+            (@as(u32, @intFromBool(c.workgroup_id[1])) << 8) |
+            (@as(u32, @intFromBool(c.workgroup_id[2])) << 9) |
+            (@as(u32, @intFromBool(c.workgroup_info)) << 10) |
+            (@as(u32, c.workitem_id) << 11);
     }
 
     /// RSRC2 for COMPUTE_PGM_RSRC2 at dispatch: LDS_SIZE (bits 23:15) in
@@ -147,7 +147,7 @@ pub const Config = struct {
     pub fn rsrc2Dispatch(c: *const Config, dynamic_lds_bytes: u32) u32 {
         const lds = c.group_segment_bytes + dynamic_lds_bytes;
         const blocks = (lds + 511) / 512;
-        return c.rsrc2() | (blocks & 0x1ff) << 15;
+        return c.rsrc2() | ((blocks & 0x1ff) << 15);
     }
 
     pub fn kernelCodeProperties(c: *const Config) u16 {
@@ -230,7 +230,7 @@ pub const SH_REG_BASE: u32 = 0xB000;
 
 /// DISPATCH_INITIATOR: COMPUTE_SHADER_EN | FORCE_START_AT_000 | ORDER_MODE
 /// (what Mesa's radeonsi sets on gfx7 and gfx8).
-pub const DISPATCH_INITIATOR: u32 = 1 << 0 | 1 << 2 | 1 << 6;
+pub const DISPATCH_INITIATOR: u32 = (1 << 0) | (1 << 2) | (1 << 6);
 
 pub fn shRegOffset(addr: u32) u32 {
     return (addr - SH_REG_BASE) / 4;
@@ -274,13 +274,13 @@ pub fn shRegs(c: *const Config, code_va: u64, workgroup: [3]u16, user_data: []co
     s.put(COMPUTE_NUM_THREAD_Y, workgroup[1]);
     s.put(COMPUTE_NUM_THREAD_Z, workgroup[2]);
     s.put(COMPUTE_PGM_LO, @truncate(code_va >> 8));
-    s.put(COMPUTE_PGM_HI, @truncate(code_va >> 40 & 0xff));
+    s.put(COMPUTE_PGM_HI, @truncate((code_va >> 40) & 0xff));
     s.put(COMPUTE_PGM_RSRC1, c.rsrc1());
     s.put(COMPUTE_PGM_RSRC2, c.rsrc2Dispatch(dynamic_lds_bytes));
     s.put(COMPUTE_RESOURCE_LIMITS, 0);
     // WAVES (11:0) and WAVESIZE (24:12, in 256-dword units per wave).
     const per_wave = (c.private_segment_bytes * 64 + 1023) / 1024;
-    s.put(COMPUTE_TMPRING_SIZE, if (c.private_segment_bytes == 0) 0 else (scratch_waves & 0xfff) | (per_wave & 0x1fff) << 12);
+    s.put(COMPUTE_TMPRING_SIZE, if (c.private_segment_bytes == 0) 0 else (scratch_waves & 0xfff) | ((per_wave & 0x1fff) << 12));
     for (user_data, 0..) |x, i| s.put(COMPUTE_USER_DATA_0 + 4 * @as(u32, @intCast(i)), x);
     return s;
 }
@@ -294,12 +294,12 @@ pub const BufferResource = struct {
     stride: u16 = 0,
     num_records: u32,
     /// DST_SEL_XYZW = XYZW, NUM_FORMAT = FLOAT, DATA_FORMAT = 32.
-    word3: u32 = 4 | 5 << 3 | 6 << 6 | 7 << 9 | 7 << 12 | 4 << 15,
+    word3: u32 = 4 | (5 << 3) | (6 << 6) | (7 << 9) | (7 << 12) | (4 << 15),
 
     pub fn words(r: BufferResource) [4]u32 {
         return .{
             @truncate(r.base),
-            @as(u32, @truncate(r.base >> 32 & 0xffff)) | @as(u32, r.stride & 0x3fff) << 16,
+            @as(u32, @truncate((r.base >> 32) & 0xffff)) | (@as(u32, r.stride & 0x3fff) << 16),
             r.num_records,
             r.word3,
         };
@@ -307,8 +307,8 @@ pub const BufferResource = struct {
 
     pub fn fromWords(w: [4]u32) BufferResource {
         return .{
-            .base = @as(u64, w[0]) | @as(u64, w[1] & 0xffff) << 32,
-            .stride = @intCast(w[1] >> 16 & 0x3fff),
+            .base = @as(u64, w[0]) | (@as(u64, w[1] & 0xffff) << 32),
+            .stride = @intCast((w[1] >> 16) & 0x3fff),
             .num_records = w[2],
             .word3 = w[3],
         };
@@ -322,9 +322,9 @@ test "the descriptor: LLVM's layout and RSRC fields for a kernarg kernel" {
     try std.testing.expectEqual(@as(u8, 2), c.workgroupIdSgpr(0).?);
     try std.testing.expectEqual(@as(u8, 3), c.workgroupIdSgpr(1).?);
     // 11 SGPRs + VCC = 13 -> 2 granules of 8 -> 1; 9 VGPRs -> 3 granules of 4 -> 2
-    try std.testing.expectEqual(@as(u32, 2 | 1 << 6 | 3 << 18 | 1 << 21 | 1 << 23), c.rsrc1());
-    try std.testing.expectEqual(@as(u32, 2 << 1 | 1 << 7 | 1 << 8 | 1 << 11), c.rsrc2());
-    try std.testing.expectEqual(c.rsrc2() | 4 << 15, c.rsrc2Dispatch(0));
+    try std.testing.expectEqual(@as(u32, 2 | (1 << 6) | (3 << 18) | (1 << 21) | (1 << 23)), c.rsrc1());
+    try std.testing.expectEqual(@as(u32, (2 << 1) | (1 << 7) | (1 << 8) | (1 << 11)), c.rsrc2());
+    try std.testing.expectEqual(c.rsrc2() | (4 << 15), c.rsrc2Dispatch(0));
     const d = Descriptor.from(&c, -0x100);
     const b = d.bytes();
     const back = Descriptor.parse(&b);
@@ -347,6 +347,6 @@ test "a buffer resource packs base, stride and records" {
     const r = BufferResource{ .base = 0x1234_5678_9abc, .stride = 16, .num_records = 100 };
     const w = r.words();
     try std.testing.expectEqual(@as(u32, 0x5678_9abc), w[0]);
-    try std.testing.expectEqual(@as(u32, 0x1234 | 16 << 16), w[1]);
+    try std.testing.expectEqual(@as(u32, 0x1234 | (16 << 16)), w[1]);
     try std.testing.expectEqual(r, BufferResource.fromWords(w));
 }

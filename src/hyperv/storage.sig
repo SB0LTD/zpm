@@ -236,8 +236,8 @@ const FakeDisk = struct {
                 put32(r, 24, 8);
             },
             0x28, 0x2A => { // READ (10), WRITE (10)
-                const lba = @as(u32, cdb[2]) << 24 | @as(u32, cdb[3]) << 16 | @as(u32, cdb[4]) << 8 | cdb[5];
-                const blocks = @as(u32, cdb[7]) << 8 | cdb[8];
+                const lba = (@as(u32, cdb[2]) << 24) | (@as(u32, cdb[3]) << 16) | (@as(u32, cdb[4]) << 8) | cdb[5];
+                const blocks = (@as(u32, cdb[7]) << 8) | cdb[8];
                 if (!direct or lba + blocks > 64) {
                     r[14] = 0x04 | SRB_STATUS_AUTOSENSE_VALID; // (error, with sense)
                     r[15] = SCSI_CHECK_CONDITION;

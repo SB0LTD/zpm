@@ -84,8 +84,8 @@ pub const Host = struct {
 /// segment, bus, device, function and register in the u64 Host gets for
 /// Space.pci.
 pub fn pciAddress(segment: u16, bus: u8, device: u8, function: u8, register: u16) u64 {
-    return @as(u64, segment) << 32 | @as(u64, bus) << 24 | @as(u64, device & 31) << 19 |
-        @as(u64, function & 7) << 16 | register;
+    return (@as(u64, segment) << 32) | (@as(u64, bus) << 24) | (@as(u64, device & 31) << 19) |
+        (@as(u64, function & 7) << 16) | register;
 }
 
 /// A node of the namespace. The root is 0.
@@ -296,13 +296,13 @@ pub const Vm = struct {
     }
 
     fn halfLen(vm: *const Vm) usize {
-        return vm.heap.len / 2 & ~@as(usize, 15);
+        return (vm.heap.len / 2) & ~@as(usize, 15);
     }
 
     // ── The namespace ───────────────────────────────────────────────────
 
     fn hash(vm: *const Vm, parent: Id, name: u32) usize {
-        const h = (@as(u64, parent) << 32 | name) *% 0x9e37_79b9_7f4a_7c15;
+        const h = ((@as(u64, parent) << 32) | name) *% 0x9e37_79b9_7f4a_7c15;
         return @intCast((h >> 32) & (vm.buckets.len - 1));
     }
 
@@ -444,7 +444,7 @@ pub const Vm = struct {
 
     fn newObject(vm: *Vm, len: usize, size: usize) Error!u32 {
         const at = vm.half + vm.used;
-        const need = @sizeOf(Obj) + (std.math.add(usize, size, 15) catch return error.Memory) & ~@as(usize, 7);
+        const need = (@sizeOf(Obj) + (std.math.add(usize, size, 15) catch return error.Memory)) & ~@as(usize, 7);
         if (need > vm.halfLen() - vm.used) return error.Memory;
         vm.used += need;
         vm.peak_heap = @max(vm.peak_heap, vm.used);
@@ -1701,7 +1701,7 @@ pub const Vm = struct {
             0x30 => return .integer(2),
             0x31 => return .{},
             0x32 => return error.Fatal,
-            0x33 => return .integer(vm.host.now(vm.host.ctx) *% 10 & vm.mask()),
+            0x33 => return .integer((vm.host.now(vm.host.ctx) *% 10) & vm.mask()),
             else => return error.Bad,
         }
     }
@@ -2128,7 +2128,7 @@ fn getBits(b: []const u8, at: u32, n: u32) u64 {
     for (0..n) |k| {
         const i = at + k;
         if (i / 8 >= b.len) break;
-        v |= @as(u64, b[i / 8] >> @intCast(i % 8) & 1) << @intCast(k);
+        v |= @as(u64, (b[i / 8] >> @intCast(i % 8)) & 1) << @intCast(k);
     }
     return v;
 }
@@ -2138,7 +2138,7 @@ fn putBits(b: []u8, at: u32, n: u32, v: u64) void {
         const i = at + k;
         if (i / 8 >= b.len) return;
         const bit = @as(u8, 1) << @intCast(i % 8);
-        if (v >> @intCast(k) & 1 != 0) b[i / 8] |= bit else b[i / 8] &= ~bit;
+        if ((v >> @intCast(k)) & 1 != 0) b[i / 8] |= bit else b[i / 8] &= ~bit;
     }
 }
 
@@ -2195,12 +2195,12 @@ pub fn eisaId(v: u32) [7]u8 {
     const b = @byteSwap(v);
     const hex = "0123456789ABCDEF";
     return .{
-        '@' + @as(u8, @intCast(b >> 26 & 31)),
-        '@' + @as(u8, @intCast(b >> 21 & 31)),
-        '@' + @as(u8, @intCast(b >> 16 & 31)),
-        hex[b >> 12 & 15],
-        hex[b >> 8 & 15],
-        hex[b >> 4 & 15],
+        '@' + @as(u8, @intCast((b >> 26) & 31)),
+        '@' + @as(u8, @intCast((b >> 21) & 31)),
+        '@' + @as(u8, @intCast((b >> 16) & 31)),
+        hex[(b >> 12) & 15],
+        hex[(b >> 8) & 15],
+        hex[(b >> 4) & 15],
         hex[b & 15],
     };
 }

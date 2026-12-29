@@ -91,9 +91,9 @@ pub const Volume = struct {
                     if ((e[11] & 0x10 != 0) != folder) continue;
                     if (!std.mem.eql(u8, e[0..11], name)) continue;
                     return .{
-                        .cluster = @as(u32, rd16(e, 20)) << 16 | rd16(e, 26),
+                        .cluster = (@as(u32, rd16(e, 20)) << 16) | rd16(e, 26),
                         .size = rd32(e, 28),
-                        .modified = @as(u32, rd16(e, 24)) << 16 | rd16(e, 22),
+                        .modified = (@as(u32, rd16(e, 24)) << 16) | rd16(e, 22),
                     };
                 }
             }
@@ -151,7 +151,7 @@ pub fn tailFree(v: *const Volume, last: u64, n: u64) Error!bool {
 pub fn seconds(modified: u32) ?i64 {
     const date = modified >> 16;
     const time = modified & 0xffff;
-    return civil(1980 + (date >> 9), date >> 5 & 15, date & 31, time >> 11, time >> 5 & 63, (time & 31) * 2);
+    return civil(1980 + (date >> 9), (date >> 5) & 15, date & 31, time >> 11, (time >> 5) & 63, (time & 31) * 2);
 }
 
 /// The same for a clock's fields.

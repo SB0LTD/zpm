@@ -2676,8 +2676,8 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         /// SET STATISTICS n | SET STORAGE {PLAIN | EXTERNAL | EXTENDED |
-        /// MAIN | DEFAULT} | SET COMPRESSION method (ddl-alter): accepted
-        /// with PostgreSQL's checks; this engine stores none of them.
+        /// MAIN | DEFAULT} | SET COMPRESSION method (ddl-alter), with
+        /// PostgreSQL's checks.
         fn columnOption(self: *Self, column: ast.Ident) Error!Ast.AlterAction {
             if (try self.takeRaw("statistics")) {
                 // SET STATISTICS DEFAULT (PostgreSQL 17+) resets to -1.
@@ -4904,9 +4904,8 @@ pub fn Parser(comptime config: types.Config) type {
                     column.typmod = spec.typmod;
                 }
                 // opt_column_storage / opt_column_compression (PostgreSQL
-                // 16+): checked as ALTER COLUMN SET STORAGE / COMPRESSION
-                // are, nothing stored; the binder refuses a non-PLAIN
-                // storage of a fixed-length type.
+                // 16+), kept as ALTER COLUMN SET STORAGE / COMPRESSION
+                // keep them; the binder checks the column's type.
                 if (self.mode == .standard and self.tokens.dialect == .postgres) {
                     if (try self.takeRaw("storage")) {
                         if (!try self.takeWord("DEFAULT")) {
@@ -4924,7 +4923,7 @@ pub fn Parser(comptime config: types.Config) type {
                         if (!try self.takeWord("DEFAULT")) {
                             var buffer: [64]u8 = undefined;
                             const word = identText(self.source, try self.identifier(), &buffer) orelse return error.InvalidParameterValue;
-                            if (!types.same(word, "pglz") and !types.same(word, "lz4")) return error.InvalidParameterValue;
+                            column.compression = if (types.same(word, "pglz")) 'p' else if (types.same(word, "lz4")) 'l' else return error.InvalidParameterValue;
                         }
                     }
                 }
@@ -5199,6 +5198,7 @@ pub fn Parser(comptime config: types.Config) type {
                         var generated = all;
                         var comments = all;
                         var storage = all;
+                        var compression = all;
                         var statistics = all;
                         if (!all) {
                             if (try self.takeWord("DEFAULT") or try self.takeRaw("defaults")) defaults = true
@@ -5209,7 +5209,8 @@ pub fn Parser(comptime config: types.Config) type {
                             else if (try self.takeRaw("comments")) comments = true
                             else if (try self.takeRaw("storage")) storage = true
                             else if (try self.takeRaw("statistics")) statistics = true
-                            else if (!try self.takeRaw("compression")) return error.Syntax;
+                            else if (try self.takeRaw("compression")) compression = true
+                            else return error.Syntax;
                         }
                         if (defaults) like.defaults = including;
                         if (constraints) like.constraints = including;
@@ -5218,6 +5219,7 @@ pub fn Parser(comptime config: types.Config) type {
                         if (generated) like.generated = including;
                         if (comments) like.comments = including;
                         if (storage) like.storage = including;
+                        if (compression) like.compression = including;
                         if (statistics) like.statistics = including;
                     }
                     // transformTableLikeClause and expandTableLikeClause
@@ -5226,6 +5228,7 @@ pub fn Parser(comptime config: types.Config) type {
                         like.indexes = false;
                         like.identity = false;
                         like.storage = false;
+                        like.compression = false;
                     }
                     if (out.like != null) out.like_more = like else out.like = like;
                     if (!try self.takeSymbol(.comma)) break;
@@ -8817,7 +8820,8 @@ pub fn Parser(comptime config: types.Config) type {
                     const raw = self.current.raw(self.source);
                     var lowered: [64]u8 = undefined;
                     if (raw.len > lowered.len) return error.Syntax;
-                    const option = std.ascii.lowerString(&lowered, raw);
+                    const option = lowered[0..raw.len];
+                    _ = std.ascii.lowerString(option, raw);
                     try self.advance();
                     _ = try self.comparison();
                     if (std.mem.eql(u8, option, "__pg__is_not_null")) return self.syntaxMessage(at, "option name \"{s}\" cannot be used in XMLTABLE", .{option});

@@ -40,7 +40,7 @@ const Win = struct {
         high: u32,
 
         fn unixUs(self: FileTime) i64 {
-            const ticks = @as(u64, self.high) << 32 | self.low;
+            const ticks = (@as(u64, self.high) << 32) | self.low;
             return @as(i64, @intCast(ticks / 10)) - 11644473600 * 1000000;
         }
     };
@@ -668,7 +668,7 @@ pub fn pathStatus(path: []const u8) Error!Status {
         const directory = data.attributes & 0x10 != 0;
         return .{
             .directory = directory, .regular = !directory,
-            .size = @as(u64, data.size_high) << 32 | data.size_low,
+            .size = (@as(u64, data.size_high) << 32) | data.size_low,
             .accessed_us = data.accessed.unixUs(), .modified_us = data.modified.unixUs(), .created_us = data.created.unixUs(),
         };
     } else if (builtin.os.tag == .linux) {

@@ -44,6 +44,8 @@ const catalog = @import("catalog.sig");
 const catalog_ids = @import("catalog_ids.sig");
 const guc_flags = @import("guc_flags.sig");
 const functions_types = @import("functions_types.sig");
+const compression = @import("compression.sig");
+const compression_bind = @import("compression_bind.sig");
 const server_sets = @import("server_sets.sig");
 const Error = types.Error;
 const none = ast.none;
@@ -68,11 +70,16 @@ pub const Fn = enum(u8) {
     // pg_get_sequence_data(regclass) -> record (PostgreSQL 18; pg_dump 18
     // reads sequence state with it; sequence_data.sig).
     pg_get_sequence_data,
+    // pg_sequence_last_value(regclass) -> bigint (sequence_data.sig).
+    pg_sequence_last_value,
     // pg_input_is_valid(text, text) -> boolean and pg_input_error_info(text,
     // text) -> record (PostgreSQL 16 soft-error input; expr.sig inputCheck).
     pg_input_is_valid, pg_input_error_info,
     // A view's reference to a column gone without it (ruleutils' Lost).
     lost_column,
+    // A reference to a compressed column (compression_bind.sig); no name
+    // calls it.
+    compressed_value,
     // tsquery operators and dictionaries (text_search.sig): && || !! @>
     // <@ and tsquery_phrase([distance]), ts_lexize(regdictionary, text).
     tsquery_and, tsquery_or, tsquery_not, tsquery_phrase, tsq_mcontains, tsq_mcontained, ts_lexize,
@@ -213,6 +220,7 @@ const entries = [_]Entry{
     .{ .name = "ts_rank", .f = .ts_rank },                 .{ .name = "ts_rank_cd", .f = .ts_rank_cd },
     .{ .name = "websearch_to_tsquery", .f = .websearch_to_tsquery },
     .{ .name = "pg_get_sequence_data", .f = .pg_get_sequence_data },
+    .{ .name = "pg_sequence_last_value", .f = .pg_sequence_last_value },
     .{ .name = "pg_input_is_valid", .f = .pg_input_is_valid },
     .{ .name = "pg_input_error_info", .f = .pg_input_error_info },
     .{ .name = "?dropped?column?", .f = .lost_column },
@@ -343,7 +351,7 @@ pub fn volatility(f: Fn) u8 {
         // not evaluated, and never folded.
         .lost_column => 's',
         .show_limit, .similarity_op => 's',
-        .pg_get_sequence_data => 'v',
+        .pg_get_sequence_data, .pg_sequence_last_value => 'v',
         .pg_input_is_valid, .pg_input_error_info, .getdatabaseencoding, .pg_column_size, .pg_column_compression, .record_send => 's',
         .ts_rewrite => 'v',
         .pg_notification_queue_usage, .pg_listening_channels, .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => 'v',
@@ -1472,6 +1480,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             if (cell == .null_value) return .null_value;
             const info = types.typeInfo(types.dataTypeOf(arg.ty));
             if (info.len > 0) return .{ .integer = info.len };
+            if (storedValue(ctx, &cell)) |stored| return .{ .integer = @intCast(stored.len + 4) };
             var payload: usize = 0;
             switch (cell) {
                 .text => |*v| payload = v.slice().len,
@@ -1542,6 +1551,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .pg_sleep, .pg_sleep_for, .pg_sleep_until => return sleepCall(ctx, n, f),
                 .timeofday => return timeOfDay(ctx),
                 .lost_column => return lostColumn(ctx, n),
+                .compressed_value => return compressedValue(ctx, n),
                 .txid_current, .txid_current_if_assigned, .pg_current_xact_id, .pg_current_xact_id_if_assigned => return xactCall(ctx, n, f),
                 .array_to_json => return arrayToJson(ctx, n),
                 .json_object, .jsonb_object => return jsonObject(ctx, n, f == .jsonb_object),
@@ -1589,8 +1599,10 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .json_strip_nulls => return stripNulls(ctx, n),
                 .pg_column_size => return columnSize(ctx, n),
                 .pg_column_compression => {
-                    _ = try E.eval(ctx, n.b);
-                    return .null_value;
+                    const cell = try E.eval(ctx, n.b);
+                    const stored = storedValue(ctx, &cell) orelse return .null_value;
+                    const head = compression.header(stored) catch return error.InternalError;
+                    return E.textCell(head.method.name());
                 },
                 .record_send => return recordSend(ctx, n),
                 .ts_headline => return headlineCall(ctx, n),
@@ -1603,6 +1615,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .websearch_to_tsquery => return webSearchCall(ctx, n),
                 .tsquery_and, .tsquery_or, .tsquery_not, .tsquery_phrase, .tsq_mcontains, .tsq_mcontained, .ts_lexize => return tsqueryCall(ctx, n, f),
                 .pg_get_sequence_data => return sequence_data.Eval(config, E).call(ctx, n),
+                .pg_sequence_last_value => return sequence_data.Eval(config, E).lastValue(ctx, n),
                 .pg_input_is_valid, .pg_input_error_info => return E.inputCheck(ctx, n, f == .pg_input_error_info),
                 .pg_snapshot_xmin, .pg_snapshot_xmax, .pg_snapshot_xip, .pg_visible_in_snapshot, .pg_current_snapshot, .txid_snapshot_xmin, .txid_snapshot_xmax,
                 .txid_snapshot_xip, .txid_visible_in_snapshot, .txid_current_snapshot, .pg_xact_status, .txid_status, .xid8cmp => return snapshotCall(ctx, n, f),
@@ -2381,6 +2394,24 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
 
         /// CheckVarSlotCompatibility: the column a view reads was dropped
         /// or changed its type without the view knowing.
+        /// A compressed column's value restored in the statement's value
+        /// memory, or (scope_flag) a by-value result computed from such
+        /// values, whose memory is given back.
+        noinline fn compressedValue(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            if (n.integer & compression_bind.scope_flag == 0) return Io.unpacked(try E.eval(ctx, n.b), ctx.session);
+            const region = Io.spillRegion(ctx.session) orelse return E.eval(ctx, n.b);
+            const mark = region.used;
+            const out = try E.eval(ctx, n.b);
+            region.used = mark;
+            return out;
+        }
+
+        /// The compressed value `cell` is as it is stored; null: a plain one.
+        fn storedValue(ctx: *const E.Context, cell: *const V.Cell) ?[]const u8 {
+            const heap = ctx.session.packed_values orelse return null;
+            return heap.packedValue(V.outOfLine(cell) orelse return null);
+        }
+
         noinline fn lostColumn(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
             var parts: [6]V.Cell = undefined;
             var item = n.b;

@@ -83,9 +83,9 @@ fn utf8ToWide(utf8: []const u8, out: []u16) ?usize {
         var cp: u32 = undefined;
         var seq: usize = undefined;
         if (byte < 0x80) { cp = byte; seq = 1; }
-        else if (byte & 0xE0 == 0xC0) { if (i + 1 >= utf8.len) return null; cp = @as(u32, byte & 0x1F) << 6 | @as(u32, utf8[i+1] & 0x3F); seq = 2; }
-        else if (byte & 0xF0 == 0xE0) { if (i + 2 >= utf8.len) return null; cp = @as(u32, byte & 0x0F) << 12 | @as(u32, utf8[i+1] & 0x3F) << 6 | @as(u32, utf8[i+2] & 0x3F); seq = 3; }
-        else if (byte & 0xF8 == 0xF0) { if (i + 3 >= utf8.len) return null; cp = @as(u32, byte & 0x07) << 18 | @as(u32, utf8[i+1] & 0x3F) << 12 | @as(u32, utf8[i+2] & 0x3F) << 6 | @as(u32, utf8[i+3] & 0x3F); seq = 4; }
+        else if (byte & 0xE0 == 0xC0) { if (i + 1 >= utf8.len) return null; cp = (@as(u32, byte & 0x1F) << 6) | @as(u32, utf8[i+1] & 0x3F); seq = 2; }
+        else if (byte & 0xF0 == 0xE0) { if (i + 2 >= utf8.len) return null; cp = (@as(u32, byte & 0x0F) << 12) | (@as(u32, utf8[i+1] & 0x3F) << 6) | @as(u32, utf8[i+2] & 0x3F); seq = 3; }
+        else if (byte & 0xF8 == 0xF0) { if (i + 3 >= utf8.len) return null; cp = (@as(u32, byte & 0x07) << 18) | (@as(u32, utf8[i+1] & 0x3F) << 12) | (@as(u32, utf8[i+2] & 0x3F) << 6) | @as(u32, utf8[i+3] & 0x3F); seq = 4; }
         else return null;
         i += seq;
         if (cp == '/') cp = '\\';
@@ -195,7 +195,7 @@ pub const GgufFile = struct {
         // Get file size
         var size_high: win32.DWORD = 0;
         const size_low = win32.GetFileSize(handle, &size_high);
-        const file_size: u64 = @as(u64, size_high) << 32 | @as(u64, size_low);
+        const file_size: u64 = (@as(u64, size_high) << 32) | @as(u64, size_low);
 
         // Memory-map the file for zero-copy access
         var mmap_base: ?[*]const u8 = null;

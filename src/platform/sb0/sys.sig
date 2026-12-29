@@ -467,7 +467,7 @@ fn tcpResult(r: DeviceQueue.Completion) TcpResult {
 
 /// Port must be 1-65535 (the ABI has no ephemeral listen).
 pub fn tcpListen(address: [4]u8, port: u16, backlog: u32) TcpResult {
-    const local: u32 = @as(u32, address[0]) | @as(u32, address[1]) << 8 | @as(u32, address[2]) << 16 | @as(u32, address[3]) << 24;
+    const local: u32 = @as(u32, address[0]) | (@as(u32, address[1]) << 8) | (@as(u32, address[2]) << 16) | (@as(u32, address[3]) << 24);
     return tcpResult(tcpSubmit(device(.tcp_listen), .{ port, @min(backlog, abi.TCP_MAX_BACKLOG), local, 0, 0 }));
 }
 pub fn tcpAccept(listener: i32) TcpResult {

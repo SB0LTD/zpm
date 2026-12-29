@@ -153,7 +153,7 @@ pub fn get(q: *const [QMD_WORDS]u32, hi: u32, lo: u32) u64 {
     var bit = hi + 1;
     while (bit > lo) {
         bit -= 1;
-        v = v << 1 | ((q[bit / 32] >> @intCast(bit % 32)) & 1);
+        v = (v << 1) | ((q[bit / 32] >> @intCast(bit % 32)) & 1);
     }
     return v;
 }

@@ -398,6 +398,10 @@ fn nearLane() !void {
     try failsAt("SELECT string_agg(x COLLATE \"C\", y COLLATE \"POSIX\") FROM (VALUES ('a', 'b')) v(x, y)", error.CollationMismatch,
         "collation mismatch between explicit collations \"C\" and \"POSIX\"", 36);
     try expect("SELECT array_agg(x COLLATE \"C\" ORDER BY y COLLATE \"POSIX\") FROM (VALUES ('a', 'b')) v(x, y)", "{a}");
+    // A subscript is no second call of its base's aggregate or window name.
+    try expect("SELECT (array_agg(x ORDER BY x DESC))[1] || max(x) FROM (VALUES ('3'), ('4')) v(x)", "44");
+    try expect("SELECT (array_agg(x ORDER BY x))[1:2] FROM (VALUES (3), (4), (5)) v(x)", "{3,4}");
+    try expect("SELECT rank[1] + count[2] + mode[1] FROM (SELECT ARRAY[1], ARRAY[2, 3], ARRAY[5]) v(rank, count, mode)", "9");
     try failsAt("CREATE COLLATION case_coll (\"Lc_Collate\" = \"POSIX\", \"Lc_Ctype\" = \"POSIX\")", error.Syntax,
         "collation attribute \"Lc_Collate\" not recognized", 29);
     // A CollateExpr operand is never a simple node (ruleutils isSimpleNode):

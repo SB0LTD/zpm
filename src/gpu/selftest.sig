@@ -1366,7 +1366,7 @@ fn fillCvt(s: *Suite) void {
             else => (g.next() >> 7) | 1,
         };
         // f16 patterns through the whole space, garbage above half the time
-        const h: u32 = if (l < hsp.len) hsp[l] else @as(u32, @intCast(l)) *% 16 +% @as(u32, @intCast(l % 16)) & 0xffff;
+        const h: u32 = if (l < hsp.len) hsp[l] else (@as(u32, @intCast(l)) *% 16 +% @as(u32, @intCast(l % 16))) & 0xffff;
         in[2][l] = h | (if (l & 1 == 1) g.next() & 0xffff_0000 else 0);
     }
 }

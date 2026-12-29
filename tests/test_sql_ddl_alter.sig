@@ -1015,7 +1015,10 @@ fn columnOptionsAndTiming() !void {
     // checks require (42703, 22023, 42804).
     try quiet("ALTER TABLE u ALTER COLUMN b SET STATISTICS 100");
     try quiet("ALTER TABLE u ALTER COLUMN b SET STATISTICS 20000");
-    try quiet("ALTER TABLE u ALTER COLUMN b SET COMPRESSION pglz, ALTER COLUMN b SET COMPRESSION default");
+    try run("ALTER TABLE u ALTER COLUMN b SET COMPRESSION pglz");
+    try expect("SELECT attcompression FROM pg_attribute WHERE attrelid = 'u'::regclass AND attname = 'b'", "p");
+    try run("ALTER TABLE u ALTER COLUMN b SET COMPRESSION lz4, ALTER COLUMN b SET COMPRESSION default");
+    try expect("SELECT attcompression = '' FROM pg_attribute WHERE attrelid = 'u'::regclass AND attname = 'b'", "t");
     // SET STORAGE is kept (attstorage; DEFAULT is the type's own), and
     // an index column shows its table column's.
     const storage = "SELECT attname, attstorage FROM pg_attribute WHERE attrelid = 'u'::regclass AND attnum > 0 ORDER BY attnum";
@@ -2373,7 +2376,7 @@ fn round20Attach() !void {
 /// (DetachAddConstraintIfNeeded; alter_table.sql, round 23).
 fn detachedChecks() !void {
     reset();
-    const checks = "SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid, true), convalidated FROM pg_constraint WHERE contype = 'c' ORDER BY 1, 2";
+    const checks = "SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid, true), convalidated FROM pg_constraint WHERE contype = 'c' AND conrelid <> 0 ORDER BY 1, 2";
     try run("CREATE TABLE dr (a int) PARTITION BY RANGE (a)");
     try run("CREATE TABLE dr1 PARTITION OF dr FOR VALUES FROM (0) TO (100)");
     try run("INSERT INTO dr VALUES (5)");

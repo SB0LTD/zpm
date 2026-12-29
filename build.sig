@@ -227,6 +227,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-runtime-schema", "tests/test_sql_runtime_schema.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-runtime-storage", "tests/test_sql_runtime_storage.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-bank-lean-growth", "tests/test_sql_bank_lean_growth.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-bank-pages", "tests/test_sql_bank_pages.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-core", "tests/test_sql_ddl_core.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-schema-objects", "tests/test_sql_schema_objects.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-dml", "tests/test_sql_ddl_dml.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -234,6 +235,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-column-numbers", "tests/test_sql_column_numbers.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-expressions", "tests/test_sql_ddl_expressions.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-value-heap", "tests/test_sql_value_heap.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-compression", "tests/test_sql_compression.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-jsonpath-long", "tests/test_sql_jsonpath_long.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-compat", "tests/test_sql_ddl_compat.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // Regression round 2 (viewsdml lane): SELECT INTO, PREPARE, rules, cursors.
@@ -247,6 +249,9 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-btree", "tests/test_sql_btree.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-planner", "tests/test_sql_planner.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-explain-plans", "tests/test_sql_explain_plans.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // 0.5.2 pgdetail lane: query identifiers, information_schema's domains.
+    _ = try addContract(ctx, test_sql, "contract-sql-query-id", "tests/test_sql_query_id.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-information-domains", "tests/test_sql_information_domains.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-routines", "tests/test_sql_routines.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-routines-sig", "tests/test_sql_routines_sig.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-nested-stmts", "tests/test_sql_nested_stmts.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -259,6 +264,8 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-regress-helpers", "tests/test_sql_regress_helpers.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // Functions the embedding program defines (docs/SQL_HOST_FUNCTIONS.md).
     _ = try addContract(ctx, test_sql, "contract-sql-host-functions", "tests/test_sql_host_functions.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // MySQL's dialect over a Store (docs/SQL_MYSQL_DIALECT.md).
+    _ = try addContract(ctx, test_sql, "contract-mysql-dialect", "tests/test_mysql_dialect.sig", &.{ importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig") });
     // WITH under PostgreSQL's and SQLite's rules (docs/sql.md "SQLite
     // semantics"), and host functions in SQLite's statement shapes.
     _ = try addContract(ctx, test_sql, "contract-sql-cte", "tests/test_sql_cte.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -330,6 +337,8 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("sql", "src/core/sql.sig"), importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
     _ = try addContract(ctx, test_parallel, "contract-sql-star-groups", "tests/test_sql_star_groups.sig", &.{
         importEntry("sql", "src/core/sql.sig"), importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
+    _ = try addContract(ctx, test_parallel, "contract-sql-scan-batch", "tests/test_sql_scan_batch.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
     // Integration (bench/integration): the planner lane's stored-order filter
     // scan keeps its order when the scan lane splits it across lanes.
     _ = try addContract(ctx, test_parallel, "contract-sql-integration-order", "tests/test_sql_integration_order.sig", &.{
@@ -349,6 +358,10 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
     });
     _ = try addContract(ctx, test_db, "contract-pg-settings", "tests/test_db_pg_settings.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
+    });
+    // SQL Server's dialect as batches (docs/tsql.md).
+    _ = try addContract(ctx, test_db, "contract-tsql-dialect", "tests/test_tsql_dialect.sig", &.{
         importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
     });
     _ = try addContract(ctx, test_db, "contract-snapshot-envelope", "tests/test_snapshot_envelope.sig", &.{
@@ -373,8 +386,14 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("process_lifecycle", "src/platform/process_lifecycle.sig"), importEntry("tcp_server", "src/platform/tcp_server.sig"),
         importEntry("tcp_client", "src/platform/tcp_client.sig"),
     });
+    // The three protocols' own words for a login that took too long.
+    _ = try addContract(ctx, test_db, "contract-login-timeout", "tests/test_login_timeout.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+        importEntry("mysql", "src/db/mysql.sig"),     importEntry("tds", "src/db/tds.sig"),
+    });
     _ = try ctx.addModule("wall_clock", "src/platform/wall_clock.sig");
-    inline for (.{ "postgres", "mysql", "tds", "db_store", "tcp_server", "scram", "durable_log", "db_file", "entropy", "db_stream", "pg_stream", "wall_clock", "pg_copy", "pg_explain", "page_region" }) |name| {
+    inline for (.{ "postgres", "mysql", "mysql_statements", "tds", "db_store", "tcp_server", "scram", "durable_log", "db_file", "entropy", "db_stream", "pg_stream", "wall_clock", "pg_copy", "pg_explain", "page_region" }) |name| {
         _ = try addContract(ctx, test_db, "contract-" ++ name, "tests/test_" ++ name ++ ".sig", &.{
             importEntry("sql", "src/core/sql.sig"),                   importEntry("db_store", "src/db/store.sig"),
             importEntry("scram", "src/db/scram.sig"),                 importEntry("durable_log", "src/db/durable_log.sig"),
@@ -390,6 +409,11 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_db, "contract-sql-server", "tests/test_sql_server.sig", &.{
         importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
         importEntry("durable_log", "src/db/durable_log.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig"),
+    });
+    // Commits beside running readers of other tables, staged commits past a
+    // long read, and updates published by their changed columns.
+    _ = try addContract(ctx, test_sql, "contract-sql-publish-beside-readers", "tests/test_sql_publish_beside_readers.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig"),
     });
     _ = try addContract(ctx, test_sql, "contract-sql-tx-session", "tests/test_sql_tx_session.sig", &.{
         importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),

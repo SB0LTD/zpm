@@ -58,7 +58,7 @@ pub fn boardRf(physical: []const u8) ?BoardRf {
             if (pos == physical.len) return null;
             const ext = physical[pos];
             pos += 1;
-            section = @as(usize, ext & 0xf0) >> 1 | (header >> 5);
+            section = (@as(usize, ext & 0xf0) >> 1) | (header >> 5);
             disabled = ext & 15;
         }
         for (0..4) |word_index| {
@@ -413,7 +413,7 @@ pub fn ccmp(key: Block, hdr: []const u8, pn: u48, data: []u8, tag: *[8]u8, decry
 pub const Replay = struct {
     last: [17]u48 = @splat(0),
     pub fn open(self: *Replay, key: Block, id: u2, hdr: []const u8, body: []u8) ?[]u8 {
-        if (body.len < 16 or (hdr.len != 24 and hdr.len != 26) or body[2] != 0 or body[3] != (@as(u8, id) << 6 | 0x20)) return null;
+        if (body.len < 16 or (hdr.len != 24 and hdr.len != 26) or body[2] != 0 or body[3] != ((@as(u8, id) << 6) | 0x20)) return null;
         const tid = if (hdr.len == 26) hdr[24] & 15 else 16;
         const pn = std.mem.readInt(u16, body[0..2], .little) | (@as(u48, std.mem.readInt(u32, body[4..8], .little)) << 16);
         const payload_bytes = body[8 .. body.len - 8];

@@ -253,7 +253,7 @@ pub const Usage = struct {
                 u.id,
                 asked,
                 span / 1_000_000,
-                span / 100_000 % 10,
+                (span / 100_000) % 10,
                 if (on != null) "the GPU (" else "the CPU",
                 on orelse "",
                 if (on != null) ")" else "",

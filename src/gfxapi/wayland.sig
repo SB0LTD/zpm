@@ -390,7 +390,7 @@ fn onDmabuf(impl: ?*const anyopaque, target: ?*anyopaque, opcode: u32, msg: ?*co
     const format = args[0].u;
     const linear = switch (opcode) {
         0 => true, // format (versions 1, 2)
-        1 => (@as(u64, args[1].u) << 32 | args[2].u) == MOD_LINEAR, // modifier
+        1 => ((@as(u64, args[1].u) << 32) | args[2].u) == MOD_LINEAR, // modifier
         else => false,
     };
     if (!linear) return 0;

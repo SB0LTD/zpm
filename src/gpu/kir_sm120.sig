@@ -581,7 +581,7 @@ pub fn compileIn(k: *const kir.Kernel, caps: device.Caps, st: anytype, out: []u8
     bin.extra[EXTRA_BARRIERS] = 1;
     bin.extra[EXTRA_PARAM_BYTES] = ak.params;
     bin.extra[EXTRA_KIR] = st.n_kir;
-    bin.extra[EXTRA_MI_VREGS] = @as(u32, @intCast(st.n_mi)) << 16 | (st.nv >> 1);
+    bin.extra[EXTRA_MI_VREGS] = (@as(u32, @intCast(st.n_mi)) << 16) | (st.nv >> 1);
     bin.extra[EXTRA_BANK1] = st.bank1;
     return bin;
 }
@@ -4202,7 +4202,7 @@ fn lutSwapAB(lut: u32) u32 {
         const a = (i >> 2) & 1;
         const b = (i >> 1) & 1;
         const cc = i & 1;
-        if ((lut >> @intCast(i)) & 1 == 1) out |= @as(u32, 1) << @intCast(b << 2 | a << 1 | cc);
+        if ((lut >> @intCast(i)) & 1 == 1) out |= @as(u32, 1) << @intCast((b << 2) | (a << 1) | cc);
     }
     return out;
 }
@@ -4249,7 +4249,7 @@ fn permuteLut(lut: u8, i: u8, j: u8) u8 {
         const tmp = x[i];
         x[i] = x[j];
         x[j] = tmp;
-        const src_bit = @as(u8, x[0]) << 2 | @as(u8, x[1]) << 1 | x[2];
+        const src_bit = (@as(u8, x[0]) << 2) | (@as(u8, x[1]) << 1) | x[2];
         if ((lut >> @intCast(src_bit)) & 1 != 0) out |= @as(u8, 1) << @intCast(bit);
     }
     return out;

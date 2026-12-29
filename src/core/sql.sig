@@ -109,10 +109,13 @@ pub const reader_exclusion = @import("sql/exclusive.sig");
 const locks_module = @import("sql/locks.sig");
 const activity = @import("sql/activity.sig");
 const column_statistics = @import("sql/column_statistics.sig");
+const column_origins = @import("sql/column_origins.sig");
 const explain_plan_module = @import("sql/explain_plan.sig");
 const planner_module = @import("sql/planner.sig");
 const network = @import("sql/network.sig");
 const catalog_module = @import("sql/catalog.sig");
+const tsql_module = @import("sql/tsql.sig");
+const join_hash = @import("sql/join_hash.sig");
 const information_schema = @import("sql/information_schema.sig");
 const information_schema_rows = @import("sql/information_schema_rows.sig");
 const system_views = @import("sql/system_views.sig");
@@ -132,12 +135,14 @@ const sort_module = @import("sql/sort.sig");
 const sequence_module = @import("sql/sequence.sig");
 const deparse_module = @import("sql/deparse.sig");
 const range_eval_module = @import("sql/range_eval.sig");
+const mysql_dialect_module = @import("sql/mysql_dialect.sig");
 const ruleutils_module = @import("sql/ruleutils.sig");
 const ruleutils_types = @import("sql/ruleutils_types.sig");
 const index_catalog = @import("sql/index_catalog.sig");
 const extensions_module = @import("sql/extensions.sig");
 const session_module = @import("sql/session.sig");
 const guc_catalog = @import("sql/guc_catalog.sig");
+const query_id_module = @import("sql/query_id.sig");
 const guc_flags = @import("sql/guc_flags.sig");
 const ssi_module = @import("sql/ssi.sig");
 const routine_catalog = @import("sql/routine_catalog.sig");
@@ -148,6 +153,8 @@ const routine_module = @import("sql/routine.sig");
 const nested_module = @import("sql/nested.sig");
 const xml_eval_module = @import("sql/xml_eval.sig");
 const value_store_module = @import("sql/value_store.sig");
+const compression_store_module = @import("sql/compression_store.sig");
+pub const compression = @import("sql/compression.sig");
 const CO = @import("sql/catalog_objects.sig");
 const ET = @import("sql/event_trigger.sig");
 const role_password = @import("sql/role_password.sig");
@@ -392,6 +399,7 @@ pub fn Database(comptime config: Config) type {
     const R = routine_module.Routines(config);
     const O = CO.Objects(config);
     const VS = value_store_module.Store(config);
+    const Packing = compression_store_module.Store(config);
 
     return struct {
         const Self = @This();
@@ -401,6 +409,9 @@ pub fn Database(comptime config: Config) type {
             return &S.path_stats;
         }
         pub const integer_type: DataType = B.integer_type;
+        /// The MySQL dialect layer (Config.mysql_dialect; the Store runs it).
+        pub const mysql_dialect_enabled = config.mysql_dialect;
+        pub const MysqlLayer = if (config.mysql_dialect) mysql_dialect_module.Layer(Self) else void;
         pub const Name = V.Name;
         pub const DatabaseCommand = P.DatabaseCommand;
         pub const parseDatabaseCommand = P.parseDatabaseCommand;
@@ -441,6 +452,10 @@ pub fn Database(comptime config: Config) type {
         pub const ScanColumn = S.ScanColumn;
         pub const scanColumn = S.scanColumn;
         pub const scanValue = S.scanValue;
+        /// Whether the projection holds a value (not NULL) at a slot.
+        pub const scanPresent = S.nonnullAt;
+        /// The same for up to 64 slots: bit i is slot start + i.
+        pub const scanPresentBlock = S.nonnullBlock;
         pub const zoneWords = S.zoneWords;
         pub const zone_rows = S.zone_rows;
         pub const zoneDecided = S.zoneDecided;
@@ -590,6 +605,9 @@ pub fn Database(comptime config: Config) type {
             affected_rows: usize = 0,
             mysql_insert_id: u64 = 0,
             mysql_generated_id: u64 = 0,
+            /// Rows an UPDATE in the MySQL dialect matched and left as they
+            /// were: its affected rows are the changed ones.
+            mysql_unchanged_rows: u32 = 0,
             command: CommandTag = .none,
             /// CREATE AS ran its source query, even if it produced zero rows.
             create_query_data: bool = false,
@@ -814,6 +832,17 @@ pub fn Database(comptime config: Config) type {
                     }
                     const mysql_date = mode == .mysql and (self.column_types[column] == .date or
                         (self.column_types[column] == .bpchar and self.column_typmods[column] == ast.mysql_date_text_typmod));
+                    // MySQL's zero date is stored as -infinity.
+                    if (mode == .mysql) for (0..self.row_count) |index| {
+                        const cell = &self.rowMut(index)[column];
+                        if (cell.* != .text or !types.same(cell.text.slice(), "-infinity")) continue;
+                        const kind = self.column_types[column];
+                        const zero: []const u8 = if (kind == .date) "0000-00-00" else if (kind == .timestamp or kind == .timestamptz) "0000-00-00 00:00:00" else continue;
+                        var text: Text = .{};
+                        text.len = @intCast(zero.len);
+                        @memcpy(text.bytes[0..zero.len], zero);
+                        cell.* = .{ .text = text };
+                    };
                     if (!mysql_date) {
                         self.column_types[column] = .text;
                         self.column_typmods[column] = -1;
@@ -851,6 +880,7 @@ pub fn Database(comptime config: Config) type {
                 self.affected_rows = affected;
                 self.mysql_insert_id = 0;
                 self.mysql_generated_id = 0;
+                self.mysql_unchanged_rows = 0;
                 self.command = .none;
                 self.create_query_data = false;
                 self.rule_rows = false;
@@ -1013,6 +1043,7 @@ pub fn Database(comptime config: Config) type {
                 self.affected_rows = source.affected_rows;
                 self.mysql_insert_id = source.mysql_insert_id;
                 self.mysql_generated_id = source.mysql_generated_id;
+                self.mysql_unchanged_rows = source.mysql_unchanged_rows;
                 self.command = source.command;
                 self.create_query_data = source.create_query_data;
                 self.rule_rows = source.rule_rows;
@@ -1534,7 +1565,7 @@ pub fn Database(comptime config: Config) type {
                     if (cache.sameKey(index, context, key_material, hash, result)) return;
                     if (!cache.entries[index].valid or cache.entries[index].csn != csn) reusable = index;
                 }
-                const index = reusable orelse first + cache.victim % (end - first);
+                const index = reusable orelse (first + cache.victim % (end - first));
                 cache.victim +%= 1;
                 const entry = &cache.entries[index];
                 entry.valid = false;
@@ -1586,6 +1617,8 @@ pub fn Database(comptime config: Config) type {
             command: CommandTag = .none,
             mysql_insert_id: u64 = 0,
             mysql_generated_id: u64 = 0,
+            /// Result.mysql_unchanged_rows, counted by updateOneWith.
+            mysql_unchanged_rows: u32 = 0,
             create_query_data: bool = false,
             returning: Returned = .{},
             noop: bool = false,
@@ -1600,6 +1633,7 @@ pub fn Database(comptime config: Config) type {
                 self.command = .none;
                 self.mysql_insert_id = 0;
                 self.mysql_generated_id = 0;
+                self.mysql_unchanged_rows = 0;
                 self.create_query_data = false;
                 self.returning.count = 0;
                 self.returning.rows = 0;
@@ -3094,6 +3128,7 @@ pub fn Database(comptime config: Config) type {
             fn valueLimit(self: *Context, db: *const Self) usize {
                 const limit = if (self.max_value_bytes != 0) self.max_value_bytes else db.session.max_value_bytes;
                 self.session.max_value_bytes = limit;
+                self.session.packed_values = &db.value_heap;
                 return limit;
             }
 
@@ -3933,7 +3968,7 @@ pub fn Database(comptime config: Config) type {
                 try X.selectPrimaryKey(table, &plan.select, plan.projection[0..plan.select.count], key, snapshot, result, &self.session);
                 result.recordIdentities();
                 try db.enumResultAt(result, db.detachedEnumSnapshot(snapshot));
-                if (db.value_heap.enabled()) try VS.ownResult(result);
+                if (db.value_heap.enabled()) try ownValues(&self.workspace.query, result);
             }
 
             pub fn run(self:*Context,result:*Result) Error!void {
@@ -4159,7 +4194,7 @@ pub fn Database(comptime config: Config) type {
                 try db.enumResultAt(result, db.detachedEnumSnapshot(self.snapshot));
                 // Value-heap lane: the result owns its out-of-line values
                 // before the caller releases the read gate.
-                if (db.value_heap.enabled()) try VS.ownResult(result);
+                if (db.value_heap.enabled()) try ownValues(&self.workspace.query, result);
                 if (cache_hash) |hash| {
                     if (projected_cache) |tier| tier.put(self, hash, result)
                     else try cache.?.put(self, general_key, hash, result);
@@ -4339,6 +4374,40 @@ pub fn Database(comptime config: Config) type {
                     for(block.sources[0..block.source_count]) |*item| if(item.table) |table| locks.markShadowShare(table,slot);
                     if(heapTable(self.workspace.pool(),block)) |table| locks.markShadowShare(table,slot);
                 }
+            }
+
+            /// The tables whose rows the bound statement can read, as a
+            /// writer's exclusion scope (docs/SQL_PUBLISH_BESIDE_READERS.md),
+            /// or null when it may read more than the rows of tables its
+            /// plans name: views and catalog relations, sequences, kept
+            /// key plans and results. A long read states it once, from its
+            /// execution poll. It holds until this context's request ends:
+            /// a request has one text and one snapshot, and what binding it
+            /// again would resolve only DDL changes, which waits for every
+            /// reader. What a plan is run with beside these (definitions,
+            /// enum labels, locks) only such writers change as well.
+            pub fn readScope(self:*const Context) ?reader_exclusion.Scope {
+                const db=self.database orelse return null;
+                if(self.preparation_error!=null or self.snapshot.epoch!=0) return null;
+                var scope:reader_exclusion.Scope=0;
+                const plan=if(self.prepared) |*bound| bound else return null;
+                switch(plan.*) {
+                    .simple=>|*select| if(select.table) |table| {scope|=S.scopeOf(&db.tables[table]);},
+                    .general=>{},
+                    .primary_key,.cached=>return null,
+                }
+                for(self.workspace.plans.items[0..self.workspace.plans.len]) |*block| {
+                    if(block.dml!=B.no_dml) return null;
+                    if(block.function!=ast.none) switch(block.series) {
+                        .none,.integer,.numeric,.timestamp,.unnest,.subscripts,.json_table,.json_set,.set_function,.keywords=>{},
+                        else=>return null,
+                    };
+                    for(block.sources[0..block.source_count]) |*item| {
+                        if(item.view!=null or item.sequence!=null) return null;
+                        if(item.table) |table| scope|=S.scopeOf(&db.tables[table]);
+                    }
+                }
+                return scope & ~reader_exclusion.unstated;
             }
 
             /// Typed datetime conversions use the frozen zone. Named-zone
@@ -4545,6 +4614,8 @@ pub fn Database(comptime config: Config) type {
         host_functions: ?*const value_module.HostFunctionHook = null,
         /// Copied into each session (value.Session.sqlite_semantics).
         sqlite_semantics: bool = false,
+        /// Copied into each session (value.Session.tsql).
+        tsql_mode: value_module.Tsql = .off,
         /// Domain coercion (domains lane, B11 wave 6) and how deeply domain
         /// checks nest (54001 beyond Config.routine_depth).
         domain_hook: value_module.DomainHook = undefined,
@@ -4905,6 +4976,128 @@ pub fn Database(comptime config: Config) type {
             self.session.host_functions = hook;
         }
 
+        /// The SQL Server dialect's functions and forms for the statements
+        /// that follow (tsql_runner.sig; docs/tsql.md).
+        pub fn setTsql(self: *Self, mode: value_module.Tsql) void {
+            self.tsql_mode = mode;
+            self.session.tsql = mode;
+        }
+
+        /// The T-SQL front end over this engine (sql/tsql.sig).
+        pub const tsql = tsql_module;
+
+        /// A column as the T-SQL translator needs it.
+        pub const TsqlColumn = struct {
+            name: []const u8,
+            identity: bool = false,
+            /// Computed, or a rowversion: never assigned.
+            computed: bool = false,
+            not_null: bool = false,
+            character: bool = false,
+            boolean: bool = false,
+        };
+
+        fn tsqlSnapshot(self: *const Self, slot: ?u16) Snapshot {
+            const index = slot orelse return .{ .csn = self.csn };
+            const tx = &self.txs[index];
+            return .{ .csn = self.csn, .slot = index, .epoch = tx.epoch, .cid = tx.cid };
+        }
+
+        /// The table `name` names for a T-SQL statement of transaction
+        /// `slot`: as written, else in any letter case. A `#name` is the
+        /// session's temporary table. Null: no such table.
+        pub fn tsqlTable(self: *const Self, slot: ?u16, schema: ?[]const u8, name: []const u8) ?usize {
+            const snap = self.tsqlSnapshot(slot);
+            const namespace = if (name.len != 0 and name[0] == '#') self.ownTempNamespace() else self.tsqlNamespace(schema, snap) orelse return null;
+            if (namespace == 0) return null;
+            if (self.catalog.findIn(namespace, name, snap)) |found| if (tsqlTableKind(found.kind)) return found.slot;
+            for (&self.tables, 0..) |*table, index| {
+                if (!types.keyword(table.name.slice(), name)) continue;
+                const found = self.catalog.findIn(namespace, table.name.slice(), snap) orelse continue;
+                if (found.slot == index and tsqlTableKind(found.kind)) return index;
+            }
+            return null;
+        }
+
+        fn tsqlTableKind(kind: u8) bool {
+            return kind == 'r' or kind == 'v' or kind == 'm' or kind == 'p' or kind == 'f';
+        }
+
+        fn tsqlNamespace(self: *const Self, schema: ?[]const u8, snap: Snapshot) ?u32 {
+            const wanted = schema orelse return catalog_module.public_namespace;
+            if (types.keyword(wanted, "dbo")) return catalog_module.public_namespace;
+            return namespaceFor(&self.catalog, wanted, snap);
+        }
+
+        pub fn tsqlTableName(self: *const Self, table: usize) []const u8 {
+            return self.tables[table].name.slice();
+        }
+
+        pub fn tsqlTableOid(self: *const Self, table: usize) u32 {
+            return self.tables[table].oid;
+        }
+
+        /// The table's schema, empty for a temporary one.
+        pub fn tsqlTableSchema(self: *const Self, slot: ?u16, table: usize) []const u8 {
+            const name = self.tables[table].name.slice();
+            if (name.len != 0 and name[0] == '#') return "";
+            const snap = self.tsqlSnapshot(slot);
+            if (self.catalog.findIn(catalog_module.public_namespace, name, snap)) |found| if (found.slot == table and tsqlTableKind(found.kind)) return "public";
+            for (&self.schemas) |*schema| {
+                if (!schema.live) continue;
+                const found = self.catalog.findIn(schema.oid, name, snap) orelse continue;
+                if (found.slot == table and tsqlTableKind(found.kind)) return schema.name.slice();
+            }
+            return "";
+        }
+
+        /// Is `name` a domain of schema sys?
+        pub fn tsqlDomain(self: *const Self, slot: ?u16, name: []const u8) bool {
+            const snap = self.tsqlSnapshot(slot);
+            const namespace = self.tsqlNamespace("sys", snap) orelse return false;
+            return self.catalog_objects.byName(.domain, namespace, name, snap) != null;
+        }
+
+        pub const TsqlUnique = enum { index, constraint, primary };
+
+        /// What a violated unique name of `table` is.
+        pub fn tsqlUnique(self: *const Self, table: usize, name: []const u8) TsqlUnique {
+            const entry = &self.tables[table];
+            for (entry.indexes[0..entry.index_count]) |*index| if (types.same(index.name.slice(), name)) return .index;
+            for (entry.constraints[0..entry.constraint_count]) |*item| if (types.same(item.name.slice(), name)) return .constraint;
+            return .primary;
+        }
+
+        pub fn tsqlColumn(self: *const Self, slot: ?u16, table: usize, index: usize) ?TsqlColumn {
+            const entry = &self.tables[table];
+            if (index >= entry.column_count) return null;
+            const column = &entry.columns[index];
+            var computed = column.default_kind == .generated;
+            if (column.domain != 0) if (self.catalog_objects.byOid(.domain, column.domain, self.tsqlSnapshot(slot))) |at| {
+                if (types.same(self.catalog_objects.items[at].name.slice(), "rowversion")) computed = true;
+            };
+            return .{
+                .name = column.name.slice(),
+                .identity = column.default_kind == .identity_always or column.default_kind == .identity_by_default,
+                .computed = computed,
+                .not_null = column.not_null,
+                .character = value_module.characterType(types.typeOfData(column.data_type)),
+                .boolean = types.typeOfData(column.data_type) == .boolean,
+            };
+        }
+
+        /// The sequence `name` names, in the letters it was made with.
+        pub fn tsqlSequence(self: *const Self, slot: ?u16, schema: []const u8, name: []const u8) ?[]const u8 {
+            const snap = self.tsqlSnapshot(slot);
+            const namespace = self.tsqlNamespace(if (schema.len == 0) null else schema, snap) orelse return null;
+            for (&self.seqs) |*seq| {
+                if (!seq.live or seq.namespace != namespace or !types.keyword(seq.name.slice(), name)) continue;
+                const found = self.catalog.findIn(namespace, seq.name.slice(), snap) orelse continue;
+                if (found.kind == 'S') return seq.name.slice();
+            }
+            return null;
+        }
+
         /// SQLite's meaning where it differs (libsqlite3 embedders).
         pub fn setSqliteSemantics(self: *Self, on: bool) void {
             self.sqlite_semantics = on;
@@ -4999,7 +5192,7 @@ pub fn Database(comptime config: Config) type {
                 const scan_cells = @mulWithOverflow(lane_rows, config.columns);
                 if (scan_cells[1] != 0) return error.InvalidParameterValue;
                 offsets[4] = try appendLayout(&cursor, i64, scan_cells[0]);
-                offsets[5] = try appendLayout(&cursor, S.ColumnMask, scan_rows);
+                offsets[5] = try appendLayout(&cursor, u64, try S.nonnullWordsFor(lane_rows, config.columns));
                 offsets[6] = try appendLayout(&cursor, u8, scan_rows);
                 offsets[7] = if (S.presence_enabled) try appendLayout(&cursor, u64, try S.presenceWords(lane_rows)) else cursor;
                 const hashes = budget.secondary_hashes orelse S.bound_indexes;
@@ -5473,7 +5666,7 @@ pub fn Database(comptime config: Config) type {
                     .hash_load = budget.hash_load,
                     .scan_values = try storageView(i64, bytes, offsets[4], lane_rows * config.columns),
                     .scan_columns = if (budget.typed_rows) 0 else config.columns,
-                    .scan_nonnull = try storageView(S.ColumnMask, bytes, offsets[5], scan_rows),
+                    .scan_nonnull = try storageView(u64, bytes, offsets[5], try S.nonnullWordsFor(lane_rows, config.columns)),
                     .scan_live = try storageView(u8, bytes, offsets[6], scan_rows),
                     .scan_presence = if (S.presence_enabled) try storageView(u64, bytes, offsets[7], try S.presenceWords(lane_rows)) else &.{},
                     .scan_zones = if (S.zones_enabled) try storageView(i64, bytes, offsets[9], try S.zoneWords(lane_rows)) else &.{},
@@ -5788,6 +5981,7 @@ pub fn Database(comptime config: Config) type {
             self.epoch = source.epoch;
             self.catalog.copyFrom(&source.catalog);
             self.catalog_objects = source.catalog_objects;
+            self.rel_options = source.rel_options;
             self.seqs = source.seqs;
             self.schemas = source.schemas;
             self.copyTempSpaces(source);
@@ -6061,6 +6255,7 @@ pub fn Database(comptime config: Config) type {
             result.clear(self.outcome.affected);
             result.mysql_insert_id = self.outcome.mysql_insert_id;
             result.mysql_generated_id = self.outcome.mysql_generated_id;
+            result.mysql_unchanged_rows = self.outcome.mysql_unchanged_rows;
             result.command = self.outcome.command;
             result.create_query_data = self.outcome.create_query_data;
             result.rule_rows = self.outcome.rule_rows;
@@ -6233,9 +6428,11 @@ pub fn Database(comptime config: Config) type {
                 if (!S.committedTable(table) or table.relkind != 'r') return error.UnsupportedStatement;
                 const version = &table.versions[if (tag == .delete) entry.old else entry.new];
                 var old_scratch: S.VersionRowScratch = undefined;
-                const old = if (tag == .insert) &.{} else S.versionValues(table, entry.old, &old_scratch);
+                var old_marked: E.Row = undefined;
+                const old = if (tag == .insert) &.{} else Packing.markedRow(self, table, S.versionValues(table, entry.old, &old_scratch), &old_marked);
                 var new_scratch: S.VersionRowScratch = undefined;
-                const new = if (tag == .delete) &.{} else S.versionValues(table, entry.new, &new_scratch);
+                var new_marked: E.Row = undefined;
+                const new = if (tag == .delete) &.{} else Packing.markedRow(self, table, S.versionValues(table, entry.new, &new_scratch), &new_marked);
                 try C.encodePreparedRow(&writer, tag, table.oid, table.rows[version.rowSlot()].rowid, old, new);
             }
             return envelope.finish(try writer.finish());
@@ -6379,7 +6576,7 @@ pub fn Database(comptime config: Config) type {
                 for (0..table.column_count) |column| {
                     const actual = &prior[column];
                     const before = &old_image[column];
-                    if (@as(V.CellTag, actual.*) != @as(V.CellTag, before.*) or V.compare(actual, before) != 0) return error.ChangeRecordConflict;
+                    if (!Packing.sameStored(self, actual, before)) return error.ChangeRecordConflict;
                 }
                 previous = current;
             }
@@ -6403,16 +6600,24 @@ pub fn Database(comptime config: Config) type {
 
         /// Infallible publication: stamps every write, advances csn, releases
         /// every lock and frees the slot.
+        /// The commit's record is durable by now (early_publication: its
+        /// readers' replies wait for it). The readers of the tables it wrote
+        /// are out while the stamps, the tables' single-version state and
+        /// the csn move; readers of other tables stay in
+        /// (docs/SQL_PUBLISH_BESIDE_READERS.md).
         pub fn publishCommit(self: *Self, slot: u16) void {
             // Stamps, the csn advance, lock release and reclamation.
-            reader_exclusion.require();
+            const outer = reader_exclusion.enter(self.commitScope(slot));
+            defer reader_exclusion.leave(outer);
             const tx = &self.txs[slot];
             const wrote = tx.write_len != 0;
             self.database_stats.xact_commit +%= 1;
             if (tx.xid_assigned or wrote) self.recordFinishedXid(tx.epoch, false);
             if (tx.structural) self.catalog_epoch +%= 1;
             if (wrote) {
-                self.csn = M.stamp(self, slot, self.csn + 1);
+                // The one store that makes the commit visible, after every
+                // stamp: a snapshot that has this csn finds them all.
+                @atomicStore(u64, &self.csn, M.stamp(self, slot, self.csn + 1), .release);
             }
             self.endSessionTransaction(slot, true);
             M.releaseLocks(self, slot, 0);
@@ -6423,6 +6628,25 @@ pub fn Database(comptime config: Config) type {
             // The record (if any) carried every pending log-ahead value.
             tx.seq_dirty = .{};
             self.seq_carried = .{};
+        }
+
+        /// The tables whose readers have to be out while transaction `slot`
+        /// publishes (or is undone).
+        pub fn commitScope(self: *const Self, slot: u16) reader_exclusion.Scope {
+            return M.writeScope(self, slot, 0);
+        }
+
+        /// 0 when transaction `slot` can publish now without waiting for a
+        /// reader (those of its tables are out, and stay out); else the
+        /// scope whose readers it has to wait for (awaitReaders).
+        pub fn publicationBlocked(self: *const Self, slot: u16) reader_exclusion.Scope {
+            const scope = self.commitScope(slot);
+            return if (reader_exclusion.tryTables(scope)) 0 else scope;
+        }
+
+        /// Waits until the readers of `scope`'s tables are out.
+        pub fn awaitReaders(_: *const Self, scope: reader_exclusion.Scope) void {
+            reader_exclusion.requireTables(scope);
         }
 
         /// PERF-05: a READ COMMITTED transaction block that has written
@@ -6473,6 +6697,8 @@ pub fn Database(comptime config: Config) type {
         /// Sequence log-ahead values are not rolled back: they are carried.
         pub fn abort(self: *Self, slot: u16) void {
             if (!self.active(slot)) return;
+            const outer = reader_exclusion.enter(self.commitScope(slot));
+            defer reader_exclusion.leave(outer);
             self.database_stats.xact_rollback +%= 1;
             const tx = &self.txs[slot];
             if (tx.xid_assigned or tx.write_len != 0) self.recordFinishedXid(tx.epoch, true);
@@ -6822,10 +7048,20 @@ pub fn Database(comptime config: Config) type {
                 };
                 defer self.releaseMovedBanks();
                 self.statementBody(slot, source, result, options) catch |err| return self.limited(err, result.boundRows());
-                return VS.ownResult(result);
+                return ownValues(&self.workspace.query, result) catch |err| self.limited(err, result.boundRows());
             }
             defer self.releaseMovedBanks();
             return self.statementBody(slot, source, result, options) catch |err| self.limited(err, result.boundRows());
+        }
+
+        /// VS.ownResult; a result with no room for its long values says so
+        /// and is left empty.
+        fn ownValues(work: *X.Work, result: *Result) Error!void {
+            VS.ownResult(result) catch |err| {
+                // Its rows may still refer to the heap: none of them stay.
+                result.dropRows();
+                return if (err == error.WorkspaceCapacity) work.shortOf(.result_values, result.values.bytes.len) else err;
+            };
         }
 
         /// A statement parsed by its connection's thread before the writer
@@ -7385,7 +7621,7 @@ pub fn Database(comptime config: Config) type {
                         all_triggers = all_triggers and self.insteadTriggers(view, action_event, snap);
                     }
                     if (!any_action) {
-                        if (explain) |options| return self.explainViewTarget(slot, view, parsed, result, options);
+                        if (explain) |options| return self.explainViewTarget(slot, original, view, parsed, snap, result, options);
                         try self.lockTable(slot, view, .row_exclusive);
                         self.outcome = .{ .affected = 0, .command = .merge };
                         return;
@@ -7393,7 +7629,7 @@ pub fn Database(comptime config: Config) type {
                     // view_has_instead_trigger: the view's INSTEAD OF
                     // triggers carry out every action.
                     if (all_triggers) {
-                        if (explain) |options| return self.explainViewTarget(slot, view, parsed, result, options);
+                        if (explain) |options| return self.explainViewTarget(slot, original, view, parsed, snap, result, options);
                         return self.viewMerge(slot, original, parsed, snap, mode, view, null);
                     }
                 } else {
@@ -7419,7 +7655,7 @@ pub fn Database(comptime config: Config) type {
                         // itself. INSTEAD rules replace it with their
                         // actions.
                         if (instead_rules) return self.explainViewRules(slot, original, original, &statement_copy, view, null, snap, result, mode, options);
-                        if (triggers) return self.explainViewTarget(slot, view, parsed, result, options);
+                        if (triggers) return self.explainViewTarget(slot, original, view, parsed, snap, result, options);
                     } else if (triggers or instead_rules) return self.viewModify(slot, original, parsed, snap, mode, view, false);
                     // Only ALSO rules: the view is still updated automatically
                     // and the rule actions run beside it (before an UPDATE /
@@ -7454,7 +7690,7 @@ pub fn Database(comptime config: Config) type {
                         // INSTEAD rules replace it with their actions.
                         if (parsed.* != .merge and self.ruleKind(inner, ruleEventOf(eventOf(parsed)), snap) != .none)
                             return self.explainViewRules(slot, original, text, &statement_copy, inner, view_owner, snap, result, mode, options);
-                        return self.explainViewTarget(slot, inner, &statement_copy, result, options);
+                        return self.explainViewTarget(slot, original, inner, &statement_copy, snap, result, options);
                     }
                     try self.viewModifyBelow(slot, original, parsed, snap, mode, .{ .view = view, .inner = inner, .role = view_owner.? });
                     if (also_below) try self.alsoInsertsBelow(slot, original, parsed, snap, mode, view, &walk);
@@ -7574,7 +7810,7 @@ pub fn Database(comptime config: Config) type {
                     .create_view => |*view| view.query,
                     else => ast.none,
                 };
-                return self.runExplain(slot, source, &bound, snap, result, options, create_block);
+                return self.runExplain(slot, original, source, &bound, snap, result, options, create_block);
             }
             switch (bound) {
                 .control => return error.UnsupportedStatement,
@@ -7988,8 +8224,12 @@ pub fn Database(comptime config: Config) type {
                 .create_table => |create| create.plan != ast.none,
                 else => false,
             };
-            self.outcome = .{ .affected = affected, .command = B.command(bound), .create_query_data = create_query_data,
-                .noop = bound.* == .noop or bound.* == .legacy_attribute_options };
+            // A MySQL UPDATE or DELETE of several tables is one statement of
+            // the last one with the others in its WITH list: all count.
+            const entries = if (self.session.mysql) self.entryRows() else 0;
+            self.outcome = .{ .affected = affected + entries, .command = B.command(bound), .create_query_data = create_query_data,
+                .noop = bound.* == .noop or bound.* == .legacy_attribute_options,
+                .mysql_unchanged_rows = self.outcome.mysql_unchanged_rows };
             switch (bound.*) {
                 .insert => |*insert| self.countTuples(insert.table, affected, 0, 0),
                 .update => |*update| self.countTuples(update.table, 0, affected, 0),
@@ -8027,8 +8267,8 @@ pub fn Database(comptime config: Config) type {
             }
             switch (bound.*) {
                 .insert => |*insert| if (insert.returning.count != 0) try self.returnRows(slot, source, &insert.returning, insert.table, insert.plan == ast.none, result.cells.len, snap, null, if (insert.conflict.action == .update) .upsert else .insert),
-                .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.cells.len, ran_snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where, .quals = &update.quals }, .any),
-                .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.cells.len, ran_snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where, .quals = &delete.quals }, .delete),
+                .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.cells.len, ran_snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where, .quals = &update.quals, .system = update.system_row }, .any),
+                .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.cells.len, ran_snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where, .quals = &delete.quals, .system = delete.system_row }, .delete),
                 .merge => |*merge| if (merge.returning.count != 0) {
                     var returned: Returned = .{ .count = merge.returning.count, .rows = self.merge_rows, .base = self.merge_base };
                     @memcpy(returned.names[0..returned.count], merge.returning.names[0..returned.count]);
@@ -8472,8 +8712,8 @@ pub fn Database(comptime config: Config) type {
             self.family_returning = command;
             defer self.family_returning = .none;
             switch (bound) {
-                .update => |*update| try self.returnRows(slot, source, &update.returning, root, true, result.cells.len, snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where, .quals = &update.quals }, .any),
-                .delete => |*delete| try self.returnRows(slot, source, &delete.returning, root, true, result.cells.len, snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where, .quals = &delete.quals }, .delete),
+                .update => |*update| try self.returnRows(slot, source, &update.returning, root, true, result.cells.len, snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where, .quals = &update.quals, .system = update.system_row }, .any),
+                .delete => |*delete| try self.returnRows(slot, source, &delete.returning, root, true, result.cells.len, snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where, .quals = &delete.quals, .system = delete.system_row }, .delete),
                 else => return error.UnsupportedStatement,
             }
         }
@@ -8500,10 +8740,12 @@ pub fn Database(comptime config: Config) type {
             }
             self.workspace.security_check = ast.none;
             try self.lockTable(slot, root, .row_exclusive);
+            const identifier = self.explainedIdentifier(original, options, snap);
             explainHeader(result);
             result.column_types[0] = .text;
-            var lines: ExplainLines = .{ .result = result, .costs = options.costs };
+            var lines: ExplainLines = .{ .result = result, .costs = options.costs, .query_id = identifier };
             try self.explainModify(&bound, false, snap, &lines);
+            try explainIdentifier(&lines);
             if (options.summary orelse false) try explainPlanning(&lines);
             try self.explainDocument(result, options);
             self.outcome = .{ .command = .explain, .noop = true };
@@ -8519,6 +8761,8 @@ pub fn Database(comptime config: Config) type {
         /// delete and the insert, as PostgreSQL's do.
         noinline fn moveRow(self: *Self, slot: u16, ctx: *E.Context, update: *const B.Update, old: u32, old_cells: *const E.Row, cells: *E.Row, snap: Snapshot) Error!bool {
             const root = self.family_root orelse return error.CheckViolation;
+            // The other partition may keep its values uncompressed.
+            try Packing.restoreRow(Io, &self.session, &self.tables[update.table], cells);
             // Routed in the root's numbering, written in the destination's.
             const member_layout = sameLayout(&self.tables[update.table], &self.tables[root]);
             var root_cells: E.Row = undefined;
@@ -8963,9 +9207,10 @@ pub fn Database(comptime config: Config) type {
             result.column_typmods[0] = -1;
         }
 
-        fn runExplain(self: *Self, slot: u16, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result, options: P.Explain, create_block: u16) Error!void {
+        fn runExplain(self: *Self, slot: u16, original: []const u8, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result, options: P.Explain, create_block: u16) Error!void {
             if (self.dialect != .postgres) return error.UnsupportedStatement;
-            if (!self.explainSingle(bound, options)) return self.explainText(slot, source, bound, snap, result, options, create_block);
+            if (!self.explainSingle(bound, options)) return self.explainText(slot, original, source, bound, snap, result, options, create_block);
+            const identifier = self.explainedIdentifier(original, options, snap);
             const prefix = "[{\"Plan\":{\"Node Type\":\"";
             const actual_rows = ",\"Actual Rows\":";
             const actual_loops = ",\"Actual Loops\":1";
@@ -9005,13 +9250,19 @@ pub fn Database(comptime config: Config) type {
             text.add(prefix);
             text.add(observation.operation.name());
             text.add("\"");
+            var identifier_digits: [20]u8 = undefined;
             if (options.analyze) {
                 var digits: [max_digits]u8 = undefined;
                 text.add(actual_rows);
                 text.add(formatUnsigned(observation.rows, &digits));
                 text.add(actual_loops);
             }
-            text.add(suffix);
+            if (identifier) |value| {
+                text.add("},\"Query Identifier\":");
+                text.add(std.fmt.bufPrint(&identifier_digits, "{d}", .{value}) catch unreachable);
+                text.add("}]");
+                if (text.slice().len > config.text_bytes) return error.TextCapacity;
+            } else text.add(suffix);
             explainHeader(result);
             result.rowMut(0)[0] = nameCell(text.slice());
             result.row_count = 1;
@@ -9026,6 +9277,8 @@ pub fn Database(comptime config: Config) type {
         const ExplainLines = struct {
             result: *Result,
             costs: bool,
+            /// VERBOSE's "Query Identifier" of the statement.
+            query_id: ?i64 = null,
             fn line(self: *ExplainLines, depth: usize, child: bool, text: []const u8, rows: ?usize, width: usize) Error!void {
                 const result = self.result;
                 if (result.row_count == result.rowCapacity()) return error.RowCapacity;
@@ -9063,9 +9316,10 @@ pub fn Database(comptime config: Config) type {
         /// has no cost model: costs read 0.00 with the table's row count as
         /// the estimate. ANALYZE runs the statement and reports the rows it
         /// returned on the top node, then Planning / Execution Time.
-        noinline fn explainText(self: *Self, slot: u16, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result, options: P.Explain, create_block: u16) Error!void {
+        noinline fn explainText(self: *Self, slot: u16, original: []const u8, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result, options: P.Explain, create_block: u16) Error!void {
             if (self.dialect != .postgres) return error.UnsupportedStatement;
             if (result.cells.len == 0) return error.RowCapacity;
+            const identifier = self.explainedIdentifier(original, options, snap);
             const started = if (self.session.clock) |clock| clock() else null;
             var observation: X.SelectObservation = .{ .operation = .select_plan };
             // CREATE TABLE AS / MATERIALIZED VIEW: the plan of its query (a
@@ -9121,7 +9375,7 @@ pub fn Database(comptime config: Config) type {
             const finished = if (self.session.clock) |clock| clock() else null;
             explainHeader(result);
             result.column_types[0] = .text;
-            var lines: ExplainLines = .{ .result = result, .costs = options.costs };
+            var lines: ExplainLines = .{ .result = result, .costs = options.costs, .query_id = identifier };
             switch (bound.*) {
                 .select => |*select| try self.explainSelect(select, &lines),
                 .insert, .update, .delete, .merge => try self.explainModify(bound, true, snap, &lines),
@@ -9160,6 +9414,7 @@ pub fn Database(comptime config: Config) type {
                 writer.add(std.fmt.bufPrint(&digits, " (actual time=0.000..{d}.{d:0>3} rows={d}.00 loops=1)", .{ @divTrunc(elapsed, 1000), @rem(elapsed, 1000), observation.rows }) catch "");
                 result.rowMut(0)[0] = nameCell(writer.slice());
             }
+            try explainIdentifier(&lines);
             if (options.summary orelse options.analyze) {
                 try explainPlanning(&lines);
                 if (options.analyze) {
@@ -9204,6 +9459,33 @@ pub fn Database(comptime config: Config) type {
                 return self.raiseWith(error.UnsupportedStatement).message("INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules", .{}).raise();
             _ = try self.insteadNothing(table_index, ruleEventOf(event), returning, snap);
             try self.explainWrites(table_index, event, only, conflict, snap, lines);
+        }
+
+        /// The identifier EXPLAIN prints of the statement it explains in
+        /// `original`: under VERBOSE while compute_query_id is on. `auto`
+        /// computes one for a module that asks, and there is none; under
+        /// `regress` PostgreSQL computes it and prints nothing.
+        fn explainedIdentifier(self: *Self, original: []const u8, options: P.Explain, snap: Snapshot) ?i64 {
+            if (!options.verbose) return null;
+            const state = self.sessionState();
+            const index = state.values.findCustom(&state.custom_text, "compute_query_id") orelse return null;
+            if (!types.same(state.customValue(&state.values.custom[index]), "on")) return null;
+            return self.queryIdentifier(original[query_id_module.explained(original)..], snap);
+        }
+
+        /// A plan's "Query Identifier" line, at the margin: one per query a
+        /// rule makes of the statement (QueryRewrite gives each its
+        /// identifier), none for what is no query.
+        fn explainIdentifier(lines: *ExplainLines) Error!void {
+            const identifier = lines.query_id orelse return;
+            const result = lines.result;
+            if (result.row_count == 0) return;
+            const last = result.row(result.row_count - 1)[0].text.slice();
+            if (std.mem.eql(u8, last, "NOTIFY") or std.mem.eql(u8, last, "Query rewrites to nothing")) return;
+            var buffer: [48]u8 = undefined;
+            const text = std.fmt.bufPrint(&buffer, "Query Identifier: {d}", .{identifier}) catch unreachable;
+            try lines.property(0, "");
+            result.rowMut(result.row_count - 1)[0] = nameCell(text);
         }
 
         /// SUMMARY's planning line, at the margin.
@@ -9583,6 +9865,7 @@ pub fn Database(comptime config: Config) type {
 
         fn separatePlans(lines: *ExplainLines) Error!void {
             if (lines.result.row_count == 0) return;
+            try explainIdentifier(lines);
             if (lines.result.row_count == lines.result.rowCapacity()) return error.RowCapacity;
             lines.result.rowMut(lines.result.row_count)[0] = nameCell("");
             lines.result.row_count += 1;
@@ -9675,10 +9958,12 @@ pub fn Database(comptime config: Config) type {
                 if (role) |owner| self.session.role = owner;
                 try self.checkPrivileges(&bound, snap);
             }
+            const identifier = self.explainedIdentifier(original, options, snap);
             explainHeader(result);
             result.column_types[0] = .text;
-            var lines: ExplainLines = .{ .result = result, .costs = options.costs };
+            var lines: ExplainLines = .{ .result = result, .costs = options.costs, .query_id = identifier };
             try self.explainWrites(view, event, true, .none, snap, &lines);
+            try explainIdentifier(&lines);
             if (options.summary orelse false) try explainPlanning(&lines);
             try self.explainDocument(result, options);
             self.outcome = .{ .command = .explain, .noop = true };
@@ -9687,7 +9972,7 @@ pub fn Database(comptime config: Config) type {
         /// EXPLAIN of a write a view's INSTEAD OF triggers carry out (or a
         /// MERGE that only does nothing): one ModifyTable node on the view
         /// itself, under the view's RowExclusiveLock; nothing runs.
-        fn explainViewTarget(self: *Self, slot: u16, view: usize, parsed: *const A.Statement, result: *Result, options: P.Explain) Error!void {
+        fn explainViewTarget(self: *Self, slot: u16, original: []const u8, view: usize, parsed: *const A.Statement, snap: Snapshot, result: *Result, options: P.Explain) Error!void {
             if (result.cells.len == 0) return error.RowCapacity;
             try self.lockTable(slot, view, .row_exclusive);
             const verb = switch (parsed.*) {
@@ -9696,14 +9981,16 @@ pub fn Database(comptime config: Config) type {
                 .delete => "Delete on ",
                 else => "Merge on ",
             };
+            const identifier = self.explainedIdentifier(original, options, snap);
             explainHeader(result);
             result.column_types[0] = .text;
-            var lines: ExplainLines = .{ .result = result, .costs = options.costs };
+            var lines: ExplainLines = .{ .result = result, .costs = options.costs, .query_id = identifier };
             var buffer: [16 + config.name_bytes]u8 = undefined;
             var writer: CatalogTextWriter = .{ .out = &buffer };
             writer.add(verb);
             writer.add(self.tables[view].name.slice());
             try lines.line(0, false, writer.slice(), 0, 0);
+            try explainIdentifier(&lines);
             if (options.summary orelse false) try explainPlanning(&lines);
             try self.explainDocument(result, options);
             self.outcome = .{ .command = .explain, .noop = true };
@@ -10026,6 +10313,15 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        /// Rows the statement's data-modifying WITH entries wrote.
+        fn entryRows(self: *const Self) usize {
+            var count: usize = 0;
+            for (self.workspace.plans.dml[0..self.workspace.plans.dml_len], 0..) |*dml, k| {
+                if (!memberEntry(dml)) count += self.workspace.query.dml_rows[k].count;
+            }
+            return count;
+        }
+
         /// The entries modifyingCtes left (lateEntry), once the statement
         /// wrote its rows and before any AFTER trigger fires.
         fn lateCtes(self: *Self, slot: u16, source: []const u8, main_table: usize, main_events: []const u8, snap: Snapshot) Error!void {
@@ -10243,7 +10539,7 @@ pub fn Database(comptime config: Config) type {
                 const enclosing = self.merge_returned;
                 self.merge_returned = &merged;
                 defer self.merge_returned = enclosing;
-                const family = next != k + 1 or self.tables[table_index].relkind == 'p' and dml.* != .insert and dml.* != .merge;
+                const family = next != k + 1 or ((self.tables[table_index].relkind == 'p' and dml.* != .insert) and dml.* != .merge);
                 (if (family) self.runFamilyEntry(slot, source, k, next, table_index, snap) else self.runModifying(slot, source, dml, snap)) catch |err| {
                     state.progress[k] = tx.progress;
                     state.affected[k] = tx.progress_affected;
@@ -10255,7 +10551,14 @@ pub fn Database(comptime config: Config) type {
                     work.dml_rows[k] = try self.captureMerged(&merged, returning.count);
                     continue;
                 }
-                if (pass == .late) continue;
+                if (pass == .late) {
+                    if (self.session.mysql) {
+                        var count: u32 = 0;
+                        for (tx.writes[state.start[k]..tx.write_len]) |*entry| count += @intFromBool(entry.table == table_index and self.returnedWrite(entry.kind));
+                        work.dml_rows[k] = .{ .count = count };
+                    }
+                    continue;
+                }
                 var after = next;
                 if (pass == .first) while (after < plans.dml_len and (memberEntry(&plans.dml[after]) or self.lateEntry(after, main_table, snap))) {
                     after += 1;
@@ -10266,7 +10569,12 @@ pub fn Database(comptime config: Config) type {
                 const outer_returning = self.family_returning;
                 defer self.family_returning = outer_returning;
                 if (family) self.family_returning = if (dml.* == .update) .update else .delete;
-                work.dml_rows[k] = try self.captureReturning(source, returning, table_index, state.start[k], last, slot, snap.cid);
+                const sources: ?ReturningSources = switch (dml.*) {
+                    .update => |*update| .{ .root = update.from, .offsets = &update.offsets, .where = update.where, .system = update.system_row },
+                    .delete => |*delete| .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where, .system = delete.system_row },
+                    else => null,
+                };
+                work.dml_rows[k] = try self.captureReturning(source, returning, table_index, state.start[k], last, slot, snap, sources);
             }
             if (state.main == std.math.maxInt(u32)) state.main = @intCast(tx.write_len);
             tx.progress = 0;
@@ -10353,14 +10661,15 @@ pub fn Database(comptime config: Config) type {
 
         /// RETURNING of the rows `table_index` got from writes first..last,
         /// in write order, into the pinned top of the query workspace.
-        fn captureReturning(self: *Self, source: []const u8, list: *const B.Returning, table_index: usize, first: usize, last: usize, slot: u16, cid: u32) Error!X.List {
+        fn captureReturning(self: *Self, source: []const u8, list: *const B.Returning, table_index: usize, first: usize, last: usize, slot: u16, snap: Snapshot, sources: ?ReturningSources) Error!X.List {
+            const cid = snap.cid;
             const tx = &self.txs[slot];
             const writes = tx.writes[first..last];
             var count: usize = 0;
             // Through a partitioned table the rows land in its partitions.
             // So does an UPDATE / DELETE of an inheritance parent's family.
             const routed = self.tables[table_index].relkind == 'p' or self.family_returning != .none;
-            for (writes) |entry| if (self.returnedWrite(entry.kind) and (entry.table == table_index or routed and self.descends(entry.table, table_index)) and self.writeCid(entry) == cid) {
+            for (writes) |entry| if (self.returnedWrite(entry.kind) and (entry.table == table_index or (routed and self.descends(entry.table, table_index))) and self.writeCid(entry) == cid) {
                 count += 1;
             };
             const work = &self.workspace.query;
@@ -10369,7 +10678,19 @@ pub fn Database(comptime config: Config) type {
             work.cell_high -= count * width;
             work.ref_high -= count;
             const out: X.List = .{ .start = @intCast(work.ref_high), .count = @intCast(count) };
+            const base = work.cell_high;
+            // Pinned before the source is joined again below them.
+            work.pinned_cells = work.cells.len - work.top_cells - work.cell_high;
+            work.pinned_refs = work.refs.len - work.top_refs - work.ref_high;
+            const bounds = .{ work.cell_low, work.cell_high, work.ref_low, work.ref_high };
+            defer { work.cell_low, work.cell_high, work.ref_low, work.ref_high = bounds; }
+            // FROM / USING items the list reads: as in returnRows.
+            var joined: ?Joined = null;
+            if (comptime config.relations >= B.returning_sources) if (sources) |items| if (count != 0 and list.reads_sources) {
+                joined = try self.joinedRows(source, items.root, items.offsets, snap);
+            };
             var ctx = self.evalContext(source);
+            if (joined) |*join| join.hash = try self.hashJoined(&ctx, join, sources.?.where);
             var row_scratch: [3]S.VersionRowScratch = undefined;
             const bound_table = &self.tables[table_index];
             var mapped: [3]E.Row = undefined;
@@ -10386,23 +10707,30 @@ pub fn Database(comptime config: Config) type {
                 ctx.old_tableoid = 0;
                 if (list.system_columns) systemImages(&ctx, table, bound_table, entry, &system_rows);
                 if (list.transaction_columns) try self.routedImage(table_index, entry, if (write_index > 0) writes[write_index - 1].table else entry.table);
+                var before = entry;
                 if (comptime config.relations >= 3) if (entry.kind == .insert and self.family_returning == .update and write_index > 0) {
                     const moved = writes[write_index - 1];
-                    if (moved.kind == .delete and self.writeCid(moved) == cid and (moved.table == table_index or self.descends(moved.table, table_index)))
+                    if (moved.kind == .delete and self.writeCid(moved) == cid and (moved.table == table_index or self.descends(moved.table, table_index))) {
                         self.movedImage(&ctx, moved, bound_table, list.system_columns, &row_scratch[1], &mapped[1], &system_rows[1]);
+                        before = moved;
+                    }
                 };
-                const at = work.cell_high + row * width;
+                if (joined) |join| {
+                    const old: ?OldVersion = if (sources.?.system) .{ .table = &self.tables[before.table], .version = before.old, .base = bound_table.column_count } else null;
+                    try self.returningSourceRow(&ctx, join, sources.?.where, null, self.joinKey(table_index, join.list.count, snap), old);
+                }
+                const at = base + row * width;
                 for (list.targets[0..width], 0..) |id, column| work.cells[at + column] = try E.eval(&ctx, id);
                 work.refs[out.start + row] = @intCast(at);
                 row += 1;
             }
-            work.pinned_cells = work.cells.len - work.top_cells - work.cell_high;
-            work.pinned_refs = work.refs.len - work.top_refs - work.ref_high;
             return out;
         }
 
         /// UPDATE FROM / DELETE USING items RETURNING reads (B.returning_sources).
-        const ReturningSources = struct { root: u16, offsets: *const [config.relations]u16, where: u16, quals: ?*const B.JoinQuals = null };
+        const ReturningSources = struct { root: u16, offsets: *const [config.relations]u16, where: u16, quals: ?*const B.JoinQuals = null,
+            /// WHERE reads the target's ctid or xmin (Update.system_row).
+            system: bool = false };
 
         /// RETURNING: one row per write (new for INSERT/UPDATE, old for
         /// DELETE). T-SQL OUTPUT carries an image selector per result column.
@@ -10453,10 +10781,11 @@ pub fn Database(comptime config: Config) type {
             // its snapshot (its own writes stay invisible), to find each
             // written row's matching source row as WHERE chose it.
             var joined: ?Joined = null;
-            if (comptime config.relations >= B.returning_sources) if (sources) |items| if (!list.output and items.root != ast.none) {
+            if (comptime config.relations >= B.returning_sources) if (sources) |items| if (!list.output and items.root != ast.none and list.reads_sources) {
                 if (fresh) X.resetWork(work);
                 joined = try self.joinedRows(source, items.root, items.offsets, snap);
                 self.statementQueries(&queries, source, snap, false, &ctx);
+                if (items.quals == null or !items.quals.?.on) joined.?.hash = try self.hashJoined(&ctx, &joined.?, items.where);
             };
             if (joined != null) {} else if (!list.output and self.returningQueries(list)) {
                 self.statementQueries(&queries, source, snap, fresh, &ctx);
@@ -10488,7 +10817,9 @@ pub fn Database(comptime config: Config) type {
                         const version = if (list.deleted_columns.isSet(column)) entry.old else entry.new;
                         const bound_column = self.workspace.pool().nodes[id].column;
                         const source_column = if (layout_same) bound_column else columnIn(bound_table, bound_column, table) orelse return error.UnsupportedStatement;
-                        work.cells[base + row * width + column] = S.borrowVersionCell(table, version, source_column, &cell_scratch).*;
+                        const stored = S.borrowVersionCell(table, version, source_column, &cell_scratch).*;
+                        // A reference to a compressed column is no bare one.
+                        work.cells[base + row * width + column] = if (self.workspace.pool().nodes[id].kind == .column) stored else try Io.unpacked(stored, &self.session);
                     }
                 } else {
                     returningImages(&ctx, table, entry, &row_scratch);
@@ -10507,12 +10838,18 @@ pub fn Database(comptime config: Config) type {
                             if (comptime config.relations >= 3) system_rows[2][at + 3] = system_rows[2][at + 1];
                         }
                     }
+                    var before = entry;
                     if (comptime config.relations >= 3) if (entry.kind == .insert and self.family_returning == .update and write_index > 0) {
                         const moved = writes[write_index - 1];
-                        if (moved.kind == .delete and self.writeCid(moved) == cid and (moved.table == table_index or self.descends(moved.table, table_index)))
+                        if (moved.kind == .delete and self.writeCid(moved) == cid and (moved.table == table_index or self.descends(moved.table, table_index))) {
                             self.movedImage(&ctx, moved, bound_table, list.system_columns, &row_scratch[1], &mapped[1], &system_rows[1]);
+                            before = moved;
+                        }
                     };
-                    if (joined) |join| try self.returningSourceRow(&ctx, join, sources.?.where, sources.?.quals, self.joinKey(table_index, join.list.count, snap));
+                    if (joined) |join| {
+                        const old: ?OldVersion = if (sources.?.system) .{ .table = &self.tables[before.table], .version = before.old, .base = bound_table.column_count } else null;
+                        try self.returningSourceRow(&ctx, join, sources.?.where, sources.?.quals, self.joinKey(table_index, join.list.count, snap), old);
+                    }
                     for (list.targets[0..width], 0..) |id, column| work.cells[base + row * width + column] = try E.eval(&ctx, id);
                     if (comptime config.relations >= 3) if (self.rule_old_returning) |old| if (!old.filled and old.depth == self.routine_depth) {
                         // The rule action's RETURNING once more with its
@@ -10535,9 +10872,13 @@ pub fn Database(comptime config: Config) type {
             self.outcome.returning = returned;
         }
 
+        /// The version a write replaced, and where its system columns go.
+        const OldVersion = struct { table: *const S.Table, version: u32, base: usize };
+
         /// RETURNING's FROM / USING items: the first joined row WHERE keeps
         /// for the write's old row (keepJoined's choice), else NULLs.
-        fn returningSourceRow(self: *Self, ctx: *E.Context, join: Joined, whole: u16, quals: ?*const B.JoinQuals, key: JoinKey) Error!void {
+        /// `version`: WHERE reads that version's ctid or xmin.
+        noinline fn returningSourceRow(self: *Self, ctx: *E.Context, join: Joined, whole: u16, quals: ?*const B.JoinQuals, key: JoinKey, version: ?OldVersion) Error!void {
             // The functions the statement's own filters called do not run
             // again: the source rows they kept are known.
             const memo: ?*const SourceMemo = if (quals != null and quals.?.on) if (self.source_memo) |held| if (held.holds(key)) held else null else null else null;
@@ -10547,9 +10888,17 @@ pub fn Database(comptime config: Config) type {
             const image = ctx.row;
             var images: [first - 1]?[*]const Cell = undefined;
             @memcpy(&images, ctx.tuple[1..first]);
-            const old = images[0] orelse image;
+            var old = images[0] orelse image;
+            var with_system: E.Row = undefined;
+            if (version) |of| if (old) |cells| {
+                @memcpy(with_system[0..of.base], cells[0..of.base]);
+                S.systemValues(of.table, of.version, with_system[of.base..][0..B.system_column_count]);
+                old = &with_system;
+            };
             var found: ?[*]const Cell = null;
-            for (0..join.list.count) |index| {
+            if (join.hash) |*hash| {
+                found = try self.hashedRow(ctx, &join, hash, where, old);
+            } else for (0..join.list.count) |index| {
                 if (memo) |held| if (!held.kept.isSet(index)) continue;
                 const row = X.rowAt(&self.workspace.query, join.list, index);
                 for (1..items + 1) |relation| ctx.tuple[relation] = row + join.offsets[relation];
@@ -10738,7 +11087,9 @@ pub fn Database(comptime config: Config) type {
         /// held snapshot must be added here: horizon() derives from it.
         fn snapshotPoints(self: *const Self, points: *SnapshotPoints) void {
             // Every horizon is computed with readers drained and their lazy
-            // snapshots registered: reclamation follows.
+            // snapshots registered: reclamation follows. In a section of
+            // some tables the readers still in read others: what they may
+            // see of those stays, and the section reclaims its own only.
             reader_exclusion.require();
             points.len = 0;
             points.add(self.csn);
@@ -10773,7 +11124,9 @@ pub fn Database(comptime config: Config) type {
             var points: SnapshotPoints = undefined;
             self.snapshotPoints(&points);
             M.reclaim(self, slot, points.horizon());
-            self.reclaimTables(points.csns[0]);
+            // What DDL dropped is freed with every reader out: they are most
+            // of the time, and a later commit does it otherwise.
+            if (reader_exclusion.holds(reader_exclusion.everything)) self.reclaimTables(points.csns[0]);
         }
 
         /// `count` new versions fit in a user table, reclaiming versions
@@ -10784,6 +11137,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         noinline fn reclaimForVersions(self: *const Self, table: *S.Table, count: usize) Error!void {
+            const outer = reader_exclusion.enter(S.scopeOf(table));
+            defer reader_exclusion.leave(outer);
             var points: SnapshotPoints = undefined;
             self.snapshotPoints(&points);
             S.ensureVersionsAt(table, count, points.horizon()) catch |err| {
@@ -10815,6 +11170,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         noinline fn reclaimForRowSlot(self: *const Self, table: *S.Table) Error!void {
+            const outer = reader_exclusion.enter(S.scopeOf(table));
+            defer reader_exclusion.leave(outer);
             var points: SnapshotPoints = undefined;
             self.snapshotPoints(&points);
             S.ensureRowSlotAt(table, points.horizon()) catch |err| {
@@ -18430,6 +18787,7 @@ pub fn Database(comptime config: Config) type {
                         return self.raiseWith(error.DependentObjects).message("cannot drop type {s} because type {s} requires it", .{ wanted.slice(), range_name })
                             .hint("You can drop type {s} instead.", .{range_name}).raise();
                     };
+                    if (namespace == information_schema.namespace and information_schema.domainTypeNamed(wanted.slice()) != null) return self.informationTypeFailure(wanted.slice());
                     if (self.catalog_objects.userTypeNameTaken(namespace, wanted.slice(), snap)) return error.UnsupportedStatement;
                     if (drop.if_exists) {
                         self.notice(.notice).message("type \"{s}\" does not exist, skipping", .{wanted.slice()}).send();
@@ -19264,6 +19622,8 @@ pub fn Database(comptime config: Config) type {
                 }
                 return;
             };
+            // information_schema's own domains (no catalog objects).
+            if (information_schema.domainOf(oid) orelse information_schema.arrayDomainOf(oid)) |domain| return E.informationSchemaCheck(&self.session, domain, cell);
             return error.UndefinedObject;
         }
 
@@ -19381,11 +19741,19 @@ pub fn Database(comptime config: Config) type {
                 out.* = try Io.parse(types.typeOfData(info.repr), -1, text, &self.session);
                 return true;
             }
-            const index = self.catalog_objects.byOid(.domain, oid, snap) orelse return false;
-            const object = &self.catalog_objects.items[index];
-            const text = object.domainDefault();
+            var domain: CO.Domain = .{};
+            var text: []const u8 = "";
+            if (information_schema.domainOf(oid)) |own| {
+                domain.base = information_schema.domainType(own);
+                domain.typmod = information_schema.domainTypmod(own);
+                text = information_schema.domainDefault(own);
+            } else {
+                const index = self.catalog_objects.byOid(.domain, oid, snap) orelse return false;
+                const object = &self.catalog_objects.items[index];
+                text = object.domainDefault();
+                domain = object.domain;
+            }
             if (text.len == 0) return false;
-            const domain = object.domain;
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
@@ -19445,8 +19813,11 @@ pub fn Database(comptime config: Config) type {
                 // A table's row type (or its array type): a domain over a
                 // composite whose layout is the table's columns, as one
                 // over a composite type (typmod: the row type's OID).
-                const table_slot = (try self.rowTypeTableNamed(source, definition.user_type_schema, name.slice(), snap)) orelse
+                const table_slot = (try self.rowTypeTableNamed(source, definition.user_type_schema, name.slice(), snap)) orelse {
+                    if (information_schema.domainTypeNamed(name.slice()) != null and definition.user_type_schema.len != 0 and types.same(identName(source, definition.user_type_schema).slice(), "information_schema"))
+                        return self.raiseWith(error.UnsupportedStatement).message("a domain over information_schema.{s} is not supported", .{name.slice()}).position(definition.type_at).raise();
                     return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{name.slice()}).position(definition.type_at).raise();
+                };
                 // One over a temporary table's row type goes with the table
                 // (temporaryTypeObject).
                 const relation = self.tables[table_slot].oid;
@@ -19669,7 +20040,9 @@ pub fn Database(comptime config: Config) type {
                         const version = S.visibleAt(table, row, latest) orelse continue;
                         try self.session.checkpoint();
                         const cells = S.borrowVersionRow(table, version, &row_scratch);
-                        const cell = cells[position];
+                        const mark = self.valueMark();
+                        defer self.valueRewind(mark);
+                        const cell = if (column.not_null_state.packs) try Io.unpacked(cells[position], &self.session) else cells[position];
                         if (array) {
                             if (cell != .array) continue;
                             var reader = V.Arrays.Reader.init(cell.array.slice());
@@ -19720,6 +20093,12 @@ pub fn Database(comptime config: Config) type {
         /// SET / DROP NOT NULL, ADD (validating stored values unless NOT
         /// VALID), DROP, VALIDATE and RENAME CONSTRAINT, RENAME TO, OWNER
         /// TO and SET SCHEMA. Only the owner alters a domain (42501).
+        /// information_schema's own domains are fixed: they are part of the
+        /// engine's catalog, not objects a statement can change or drop.
+        noinline fn informationTypeFailure(self: *Self, name: []const u8) Error {
+            return self.raiseWith(error.UnsupportedStatement).message("type information_schema.{s} is built in and cannot be changed", .{name}).raise();
+        }
+
         noinline fn alterDomain(self: *Self, slot: u16, source: []const u8, change: *const CO.AlterDomain, snap: Snapshot) Error!void {
             if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
             // gram.y's processCASbits (no is_enforced slot for a domain's
@@ -19732,6 +20111,7 @@ pub fn Database(comptime config: Config) type {
             const wanted = objectName(source, change.name.name);
             if (self.catalog_objects.pendingUserTypeName(namespace, wanted.slice(), snap)) |other| return self.objectPark(slot, other);
             var index = self.catalog_objects.byName(.domain, namespace, wanted.slice(), snap) orelse {
+                if (namespace == information_schema.namespace and information_schema.domainNamed(wanted.slice()) != null) return self.informationTypeFailure(wanted.slice());
                 // Another kind of type is 42809; no type at all 42704.
                 if (self.catalog_objects.userTypeNameTaken(namespace, wanted.slice(), snap)) return self.raiseWith(error.WrongObjectType).message("{s} is not a domain", .{wanted.slice()}).raise();
                 return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{wanted.slice()}).raise();
@@ -20888,13 +21268,13 @@ pub fn Database(comptime config: Config) type {
             var found: [CO.list_capacity]usize = undefined;
             var count: usize = 0;
             for (drop.names[0..drop.count]) |name| {
-                const named = self.findCollation(source, name, snap) catch |err| {
+                const named = (self.findCollation(source, name, snap) catch |err| {
                     if (err == error.UndefinedSchema and drop.if_exists) {
                         self.collationNotice("00000", "schema \"{s}\" does not exist, skipping", .{objectName(source, name.schema).slice()});
                         continue;
                     }
                     return err;
-                } orelse {
+                }) orelse {
                     if (!drop.if_exists) return error.UndefinedObject;
                     self.collationNotice("00000", "collation \"{s}\" does not exist, skipping", .{objectName(source, name.name).slice()});
                     continue;
@@ -21478,7 +21858,8 @@ pub fn Database(comptime config: Config) type {
                     var type_buffer: [64]u8 = undefined;
                     const raw = source[create.for_type.start..][0..create.for_type.len];
                     if (raw.len > type_buffer.len) return error.NameCapacity;
-                    const lowered = std.ascii.lowerString(&type_buffer, raw);
+                    const lowered = type_buffer[0..raw.len];
+                    _ = std.ascii.lowerString(lowered, raw);
                     // A built-in type, else a user type (round 4: base types).
                     // FOR TYPE takes a Typename: SQL aliases (int) too.
                     object.flags = if (types.typeByCatalogName(lowered) orelse types.typeByName(raw)) |data_type| types.typeOid(data_type) else (try self.namedTypeOid(raw)) orelse
@@ -22742,11 +23123,11 @@ pub fn Database(comptime config: Config) type {
                     if (owned_before) return self.roleDependents(oid, snap);
                 }
                 for (&self.catalog_objects.items) |*o| {
-                    const affected = (CO.userType(o.kind) or o.kind == .statistics or o.kind == .relation or o.kind == .large_object) and o.owner == oid or
-                        (o.kind == .schema_acl or o.kind == .large_object_acl or CO.defaultAcl(o.kind) or o.kind == .builtin_routine_acl or
+                    const affected = ((CO.userType(o.kind) or o.kind == .statistics or o.kind == .relation or o.kind == .large_object) and o.owner == oid) or
+                        ((o.kind == .schema_acl or o.kind == .large_object_acl or CO.defaultAcl(o.kind) or o.kind == .builtin_routine_acl or
                             o.kind == .column_acl or o.kind == .type_acl or o.kind == .sequence_acl or o.kind == .database_acl or o.kind == .peer_database_acl or o.kind == .default_acl) and
-                            (o.owner == oid or o.grantee == oid) or
-                        o.kind == .role_settings and o.target == oid;
+                            (o.owner == oid or o.grantee == oid)) or
+                        (o.kind == .role_settings and o.target == oid);
                     if (affected and O.visible(o, latest) != O.visible(o, snap)) return error.SerializationFailure;
                     if (!O.visible(o, snap)) continue;
                     switch (o.kind) {
@@ -27146,7 +27527,10 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// interpret_func_support: the function of one internal argument
-        /// SUPPORT names.
+        /// SUPPORT names. It is recorded (prosupport, pg_get_functiondef,
+        /// the dependency) and never called: a support function answers
+        /// PostgreSQL's planner in its own node structures, which RamSQL's
+        /// planner does not have; a plan does not change with it.
         noinline fn supportFunction(self: *Self, wanted: *const R.OperatorName, snap: Snapshot) Error!u32 {
             var path: [routine_path_capacity]u32 = undefined;
             const path_len = try self.routineSearch(wanted.has_schema, wanted.schema, snap, &path);
@@ -30088,7 +30472,11 @@ pub fn Database(comptime config: Config) type {
                     current = self.catalog_objects.items[index].domain.baseOid();
                     continue;
                 }
-                if (types.typeFromOid(current) != null) break;
+                if (information_schema.domainOf(current)) |own| {
+                    current = types.typeOid(types.dataTypeOf(information_schema.domainType(own)));
+                    break;
+                }
+                if (types.typeFromOid(current) != null or information_schema.arrayDomainOf(current) != null) break;
                 const user = for (&self.catalog_objects.items) |*o| {
                     if (CO.userType(o.kind) and o.oid == current and O.visible(o, snap)) break true;
                 } else false;
@@ -33155,7 +33543,7 @@ pub fn Database(comptime config: Config) type {
             const index = destination orelse return self.sequencesFull();
             if (reserved == null and self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
             const seq = &self.seqs[index];
-            Q.init(seq, reserved orelse change_log.first_oid + self.oid_counter, name, spec, owner, owner_column);
+            Q.init(seq, reserved orelse (change_log.first_oid + self.oid_counter), name, spec, owner, owner_column);
             seq.namespace = namespace;
             seq.pending_create = true;
             seq.creator = slot;
@@ -34526,6 +34914,7 @@ pub fn Database(comptime config: Config) type {
                 for (kinds) |kind| {
                     if (self.catalog_objects.byName(kind, namespace, name.slice(), snap)) |index| return self.catalog_objects.items[index].oid;
                 }
+                if (namespace == information_schema.namespace) if (information_schema.domainTypeNamed(name.slice())) |oid| return oid;
                 if (self.tableRowTypeSlot(namespace, name.slice(), snap)) |slot| return row_types.rowTypeOf(self.tables[slot].oid);
             }
             return null;
@@ -34575,6 +34964,10 @@ pub fn Database(comptime config: Config) type {
                 name = object.name.slice();
                 home = object.target;
                 array = found == null;
+            } else if (information_schema.domainOf(oid) orelse information_schema.arrayDomainOf(oid)) |own| {
+                name = information_schema.domainName(own);
+                home = information_schema.namespace;
+                array = information_schema.arrayDomainOf(oid) != null;
             } else {
                 // A table's row type or its array (B11 wave 6, records lane).
                 const row_oid = if (row_types.relationOfArrayType(oid)) |relation| row_types.rowTypeOf(relation) else oid;
@@ -34784,6 +35177,16 @@ pub fn Database(comptime config: Config) type {
             if (types.typeFromOid(oid) != null or types.regtypeName(oid) != null) return true;
             for (catalog_module.builtin_pseudo_types) |pseudo| if (pseudo.oid == oid) return true;
             for (catalog_module.catalog_types) |info| if (info.oid == oid or info.array == oid) return true;
+            if (information_schema.domainOf(oid) orelse information_schema.arrayDomainOf(oid)) |own| {
+                const name = if (information_schema.domainOf(oid) != null) information_schema.domainName(own) else information_schema.domainArrayName(own);
+                var path: [relation_path_capacity]u32 = undefined;
+                const count = self.relationPath(self.seq_snap, &path);
+                for (path[0..count]) |namespace| {
+                    if (namespace == information_schema.namespace) return true;
+                    if (self.typeNameTaken(namespace, name, self.seq_snap)) return false;
+                }
+                return false;
+            }
             const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type };
             var array = false;
             const found = for (kinds) |kind| {
@@ -34926,7 +35329,8 @@ pub fn Database(comptime config: Config) type {
                     const cell = S.borrowVersionCell(table, version, position, &scratch);
                     if (cell.* == .null_value) continue;
                     const letter = if (plain) 0 else self.columnStorageSetting(table.oid, position + 1);
-                    if (toastBytes(cell, column.data_type, letter, limit)) |bytes| {
+                    if (toastBytes(cell, column.data_type, letter, limit)) |kept| {
+                        const bytes = self.storedValue(kept);
                         width += 18;
                         const chunks = (bytes.len + toast.chunk_bytes - 1) / toast.chunk_bytes;
                         out.chunks += chunks;
@@ -34935,7 +35339,7 @@ pub fn Database(comptime config: Config) type {
                         out.toast += bytes.len + chunks * (28 + 12);
                         continue;
                     }
-                    const payload = storedBytes(cell);
+                    const payload = if (V.outOfLine(cell)) |bytes| self.storedValue(bytes).len else storedBytes(cell);
                     width += payload + @as(u64, if (payload < 127) 1 else 4);
                 }
                 out.heap += (width + 7) & ~@as(u64, 7);
@@ -34966,6 +35370,36 @@ pub fn Database(comptime config: Config) type {
             const kept = if (letter != 0) letter else types.typeStorage(data_type);
             if (kept == 'p') return null;
             return if (24 + 4 + bytes.len > (if (kept == 'm') @max(limit, toast.main_target) else limit)) bytes else null;
+        }
+
+        /// `bytes`, a stored value, without the bytes that fill up a
+        /// compressed one.
+        fn storedValue(self: *const Self, bytes: []const u8) []const u8 {
+            return self.value_heap.packedValue(bytes) orelse bytes;
+        }
+
+        /// A column's compression method: pg_attribute.attcompression
+        /// ('p', 'l'; 0: none, or whatever default_toast_compression says).
+        fn columnCompression(self: *const Self, oid: anytype, attnum: anytype) u8 {
+            const letter = compression_store_module.setting(self.rel_options.find(@intCast(oid)), @intCast(attnum));
+            return if (letter == compression_store_module.default_letter) 0 else letter;
+        }
+
+        /// default_toast_compression of the session writing a value.
+        pub fn defaultCompression(self: *Self) compression.Method {
+            const state = self.sessionState();
+            const index = state.values.findCustom(&state.custom_text, "default_toast_compression") orelse return .pglz;
+            return compression.Method.parse(state.customValue(&state.values.custom[index])) orelse .pglz;
+        }
+
+        /// The place in the statement value region that valueRewind gives
+        /// back what was taken after it.
+        fn valueMark(self: *const Self) usize {
+            return if (self.session.value_bytes) |region| region.used else 0;
+        }
+
+        fn valueRewind(self: *const Self, mark: usize) void {
+            if (self.session.value_bytes) |region| region.used = @min(region.used, mark);
         }
 
         /// information_schema._pg_index_position (value.sig
@@ -35018,8 +35452,9 @@ pub fn Database(comptime config: Config) type {
                 for (table.columns[0..table.column_count], 0..) |*column, position| {
                     if (types.typeInfo(column.data_type).len > 0) continue;
                     const cell = S.borrowVersionCell(table, version, position, &scratch);
-                    const bytes = toastBytes(cell, column.data_type, self.columnStorageSetting(table.oid, position + 1), limit) orelse continue;
-                    const id = self.value_heap.identity(bytes) orelse continue;
+                    const kept = toastBytes(cell, column.data_type, self.columnStorageSetting(table.oid, position + 1), limit) orelse continue;
+                    const id = self.value_heap.identity(kept) orelse continue;
+                    const bytes = self.storedValue(kept);
                     var at: usize = 0;
                     var seq: i64 = 0;
                     while (at < bytes.len) : (seq += 1) {
@@ -35372,7 +35807,7 @@ pub fn Database(comptime config: Config) type {
                 const tx = &self.txs[self.seq_slot];
                 var combos: M.Combos = .{};
                 combos.collect(self, tx);
-                return combos.find(@as(u64, @intCast(amount)) << 32 | oid) orelse oid -| 1;
+                return combos.find((@as(u64, @intCast(amount)) << 32) | oid) orelse (oid -| 1);
             }
             const session = self.sequence_session orelse &self.default_sequences;
             if (kind == .lastval) {
@@ -35488,7 +35923,7 @@ pub fn Database(comptime config: Config) type {
                 const held = self.sequencePrivileges(slot, self.session.role, self.seq_snap);
                 const spec = seq.spec;
                 return .{ .last_value = seq.last_value, .is_called = seq.is_called, .readable = held & CO.priv_select != 0,
-                    .usable = held & (CO.priv_select | CO.priv_update | CO.priv_usage) != 0, .name = seq.name.slice(),
+                    .observable = held & (CO.priv_select | CO.priv_usage) != 0, .usable = held & (CO.priv_select | CO.priv_update | CO.priv_usage) != 0, .name = seq.name.slice(),
                     .start = spec.start, .min = spec.min, .max = spec.max, .increment = spec.increment, .cycle = spec.cycle,
                     .cache = spec.cache, .type_oid = if (spec.type_oid == 0) 20 else spec.type_oid };
 
@@ -35865,6 +36300,8 @@ pub fn Database(comptime config: Config) type {
             options: Cell = .null_value,
             /// attstorage set by SET STORAGE / STORAGE / LIKE (0: the type's).
             storage: u8 = 0,
+            /// attcompression (columnCompression; 0: none).
+            compression: u8 = 0,
             /// attstattarget (null: the default).
             target: ?u32 = null,
             /// A user base type column's atttypmod (Column.userTypmod).
@@ -35901,7 +36338,7 @@ pub fn Database(comptime config: Config) type {
                 .{ .pg_internal_char = metadata.generated }, boolCell(metadata.has_expression),
                 intCell(if (metadata.no_collation) 0 else if (metadata.collation != 0) metadata.collation else collation.typeCollation(types.typeOfData(data_type))), intCell(info.len),
                 .{ .pg_internal_char = info.alignment }, if (metadata.target) |statistics| intCell(statistics) else .null_value, .{ .pg_internal_char = if (metadata.storage != 0) metadata.storage else types.typeStorage(data_type) },
-                boolCell(metadata.local), intCell(metadata.inherited_count), metadata.options, .null_value, .{ .pg_internal_char = 0 }, boolCell(false), .null_value, metadata.acl,
+                boolCell(metadata.local), intCell(metadata.inherited_count), metadata.options, .null_value, .{ .pg_internal_char = metadata.compression }, boolCell(false), .null_value, metadata.acl,
             });
         }
 
@@ -36385,6 +36822,11 @@ pub fn Database(comptime config: Config) type {
                     }
                 }
             }
+            // ProcedureCreate: a function depends on its SUPPORT function.
+            for (&self.catalog_objects.items) |*object| {
+                if (object.kind != .routine_support or !O.visible(object, snapshot) or object.grantee < first_unpinned_oid) continue;
+                try dependencyRow(sink, CO.class_proc, object.target, CO.class_proc, object.grantee, 0, 'n');
+            }
             // CreatePolicy: the policy goes with its table ('a'); the
             // relations its expressions read are normal dependencies
             // (recordDependencyOnExpr, one row per relation).
@@ -36806,6 +37248,19 @@ pub fn Database(comptime config: Config) type {
                 sample.nulls += 1;
                 return;
             }
+            // A compressed value counts with the bytes it takes, and is too
+            // wide by the ones it stands for (toast_raw_datum_size).
+            if (sink.query.session.packed_values) |heap| if (V.outOfLine(cell)) |bytes| if (heap.packedValue(bytes)) |stored| {
+                sample.total_width += @floatFromInt(stored.len + 4);
+                const head = compression.header(stored) catch return error.InternalError;
+                if (head.raw_len + 4 > column_statistics.width_threshold) {
+                    sample.too_wide += 1;
+                    return;
+                }
+                values[kept.*] = try Io.unpacked(cell.*, sink.query.session);
+                kept.* += 1;
+                return;
+            };
             const width = try storedWidth(cell, sink.query.session);
             sample.total_width += @floatFromInt(width);
             if (width > column_statistics.width_threshold) {
@@ -37521,6 +37976,7 @@ pub fn Database(comptime config: Config) type {
             // Separate noinline parts: in Debug every row literal has its own
             // wide slot, so only one part's literals sit on the stack.
             try builtinTypeRows(sink);
+            try informationTypeRows(sink);
             try self.userTypeRows(snapshot, pool, sink);
             try self.tableRowTypeRows(snapshot, sink);
         }
@@ -37551,6 +38007,22 @@ pub fn Database(comptime config: Config) type {
                     const array_info = types.typeInfo(array_type);
                     try typeRow(sink, &.{ intCell(array_info.oid), nameCell(array_info.name), intCell(catalog_module.catalog_namespace), intCell(array_info.len), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell(types.typeInputName(array_type)), intCell(0), intCell(info.oid), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), type_collation, .null_value, boolCell(true), .{ .pg_internal_char = types.typeStorage(array_type) }, .null_value });
                 }
+            }
+        }
+
+        /// pg_type rows of information_schema's own domains, each with its
+        /// array type.
+        noinline fn informationTypeRows(sink: *X.RowSink) Error!void {
+            for (information_schema.domains) |domain| {
+                const oid = information_schema.domainOid(domain);
+                const base = types.dataTypeOf(information_schema.domainType(domain));
+                const info = types.typeInfo(base);
+                const type_collation = intCell(collation.typeCollation(types.typeOfData(if (information_schema.domainCollates(domain)) .name else base)));
+                const default_text = information_schema.domainDefault(domain);
+                try typeRow(sink, &.{ intCell(oid), nameCell(information_schema.domainName(domain)), intCell(information_schema.namespace), intCell(info.len), .{ .pg_internal_char = 'd' }, .{ .pg_internal_char = info.category }, intCell(oid + 1), .{ .pg_internal_char = ',' }, nameCell("domain_in"), intCell(types.typeOid(base)), intCell(0), intCell(CO.bootstrap_role), intCell(information_schema.domainTypmod(domain)), boolCell(false), intCell(0), type_collation, .null_value, boolCell(true), .{ .pg_internal_char = types.typeStorage(base) }, if (default_text.len == 0) .null_value else try E.textCell(default_text) });
+                var array_io = catalog_module.array_io;
+                array_io.alignment = if (domain == .stamp) 'd' else 'i';
+                try typeRowIo(sink, &.{ intCell(oid + 1), nameCell(information_schema.domainArrayName(domain)), intCell(information_schema.namespace), intCell(-1), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell("array_in"), intCell(0), intCell(oid), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), type_collation, .null_value, boolCell(true), .{ .pg_internal_char = 'x' }, .null_value }, array_io);
             }
         }
 
@@ -37880,6 +38352,7 @@ pub fn Database(comptime config: Config) type {
                                     .domain = column.domain,
                                     .options = try self.columnOptionsCell(oid, position),
                                     .storage = self.columnStorageSetting(oid, position),
+                                    .compression = self.columnCompression(oid, position),
                                 });
                             },
                             .pg_attrdef => if (has_expression) {
@@ -38858,26 +39331,34 @@ pub fn Database(comptime config: Config) type {
         /// pg_constraint rows of domain constraints (domains lane, B11 wave
         /// 6): contypid the domain, conrelid 0.
         noinline fn domainConstraintRows(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            // information_schema's cardinal_number and yes_or_no.
+            for ([_]information_schema.Domain{ .number, .yes_no }) |domain| {
+                const oid = information_schema.domainConstraintOid(domain);
+                try domainConstraintRow(sink, oid, information_schema.domainConstraint(domain), information_schema.namespace, information_schema.domainOid(domain), false, true);
+            }
             for (&self.catalog_objects.items) |*o| {
                 if (o.kind != .domain_constraint or !O.visible(o, snapshot)) continue;
                 const domain = self.catalog_objects.byOid(.domain, o.target, snapshot) orelse continue;
-                const not_null = o.flags & CO.domain_constraint_not_null != 0;
-                var reference: [48]u8 = undefined;
-                // PostgreSQL 18's column order (catalog lane), with native
-                // 18.7's values for domain constraints: local, no keys or
-                // operators, and conbin only for CHECK.
-                try sink.add(&.{
-                    intCell(o.oid), nameCell(o.name.slice()), intCell(self.catalog_objects.items[domain].target),
-                    .{ .pg_internal_char = if (not_null) 'n' else 'c' },
-                    boolCell(false), boolCell(false), boolCell(true), boolCell(o.flags & CO.domain_constraint_not_valid == 0),
-                    intCell(0), intCell(o.target), intCell(0), intCell(0), intCell(0),
-                    .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' },
-                    boolCell(true), intCell(0), boolCell(false), boolCell(false),
-                    .null_value, .null_value,
-                    .null_value, .null_value, .null_value, .null_value, .null_value,
-                    if (not_null) .null_value else try E.textCell(nodeTreeReference(&reference, "CHECK :conoid", o.oid)),
-                });
+                try domainConstraintRow(sink, o.oid, o.name.slice(), self.catalog_objects.items[domain].target, o.target, o.flags & CO.domain_constraint_not_null != 0, o.flags & CO.domain_constraint_not_valid == 0);
             }
+        }
+
+        /// PostgreSQL 18's column order (catalog lane), with native 18.7's
+        /// values for domain constraints: local, no keys or operators, and
+        /// conbin only for CHECK.
+        noinline fn domainConstraintRow(sink: *X.RowSink, oid: u32, name: []const u8, namespace: u32, domain: u32, not_null: bool, validated: bool) Error!void {
+            var reference: [48]u8 = undefined;
+            try sink.add(&.{
+                intCell(oid), nameCell(name), intCell(namespace),
+                .{ .pg_internal_char = if (not_null) 'n' else 'c' },
+                boolCell(false), boolCell(false), boolCell(true), boolCell(validated),
+                intCell(0), intCell(domain), intCell(0), intCell(0), intCell(0),
+                .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' },
+                boolCell(true), intCell(0), boolCell(false), boolCell(false),
+                .null_value, .null_value,
+                .null_value, .null_value, .null_value, .null_value, .null_value,
+                if (not_null) .null_value else try E.textCell(nodeTreeReference(&reference, "CHECK :conoid", oid)),
+            });
         }
 
         /// conislocal of a column's NOT NULL constraint: local unless only
@@ -39199,6 +39680,15 @@ pub fn Database(comptime config: Config) type {
         /// pg_get_constraintdef of a domain constraint: NOT NULL, or its
         /// CHECK (with NOT VALID until validated).
         fn domainConstraintDefinition(self: *const Self, oid: u32, out: []u8) Error!?usize {
+            // information_schema's cardinal_number and yes_or_no.
+            for ([_]information_schema.Domain{ .number, .yes_no }) |domain| if (oid == information_schema.domainConstraintOid(domain)) {
+                var text: CatalogTextWriter = .{ .out = out };
+                text.add("CHECK (");
+                text.add(information_schema.domainCheckClause(domain));
+                text.add(")");
+                if (text.shortened) return error.TextCapacity;
+                return text.len;
+            };
             for (&self.catalog_objects.items) |*o| {
                 if (o.kind != .domain_constraint or o.oid != oid or !O.visible(o, self.seq_snap)) continue;
                 var text: CatalogTextWriter = .{ .out = out };
@@ -39730,6 +40220,11 @@ pub fn Database(comptime config: Config) type {
             const count = self.scopePath(scope, false, &path);
             for (path[0..count]) |namespace| {
                 if (!self.catalog_objects.userTypeNameTaken(namespace, name, scope.snap)) continue;
+                if (namespace == information_schema.namespace) {
+                    const own = information_schema.domainNamed(name) orelse return false;
+                    out.* = .{ .oid = types.typeOid(types.dataTypeOf(information_schema.domainType(own))), .typmod = information_schema.domainTypmod(own) };
+                    return true;
+                }
                 const index = self.catalog_objects.byName(.domain, namespace, name, scope.snap) orelse return false;
                 const info = self.catalog_objects.items[index].domain;
                 if (info.base == .unknown or info.base == .record) return false;
@@ -40050,7 +40545,7 @@ pub fn Database(comptime config: Config) type {
                     if (edit.start == edit.end) text.add(" AS ");
                     text.ident(view.columns[edit.column].name.slice());
                     if (edit.start == edit.end and edit.end < source.len and
-                        (types.digit(source[edit.end]) or types.lower(source[edit.end]) >= 'a' and types.lower(source[edit.end]) <= 'z'))
+                        (types.digit(source[edit.end]) or (types.lower(source[edit.end]) >= 'a' and types.lower(source[edit.end]) <= 'z')))
                         text.add(" ");
                     start = edit.end;
                     alias_index += 1;
@@ -41622,6 +42117,7 @@ pub fn Database(comptime config: Config) type {
             S.setConstraints(table, create.constraints[0..create.constraint_count]);
             S.setExtras(table, &create.extras);
             try VS.ownTexts(self, table);
+            Packing.forget(table);
             try self.rel_options.set(table.oid, create.extras.reloptions.slice(), self.liveTables());
             self.syncHeapLayout(table.oid);
             _ = try self.compileKeyPrograms(index, snap, .{ .partition = .without });
@@ -41780,7 +42276,7 @@ pub fn Database(comptime config: Config) type {
                         const row = X.rowAt(&db.workspace.query, list, position);
                         var cells: E.Row = @splat(.null_value);
                         // Out-of-line values move into the value heap as the row is placed.
-                        for (table.columns[0..table.column_count], 0..) |*column, column_index| cells[column_index] = try D.storeValue(column, row[column_index], &db.session);
+                        for (table.columns[0..table.column_count], 0..) |*column, column_index| cells[column_index] = try D.storeOutput(column, row[column_index], &db.session);
                         try db.appendRow(f.slot, f.index, &cells, f.snap);
                     }
                     f.count += list.count;
@@ -41972,7 +42468,14 @@ pub fn Database(comptime config: Config) type {
                             const other_version = S.visibleAt(table, other_row, after) orelse continue;
                             const other = S.borrowVersionRow(table, other_version, &other_scratch);
                             var equal = true;
-                            for (0..table.column_count) |column| equal = equal and V.compare(&cells[column], &other[column]) == 0;
+                            const mark = self.valueMark();
+                            defer self.valueRewind(mark);
+                            for (0..table.column_count) |column| {
+                                if (!equal) break;
+                                const left = if (table.columns[column].not_null_state.packs) try Io.unpacked(cells[column], &self.session) else cells[column];
+                                const right = if (table.columns[column].not_null_state.packs) try Io.unpacked(other[column], &self.session) else other[column];
+                                equal = V.compare(&left, &right) == 0;
+                            }
                             if (equal) return self.refreshDuplicateRows(table, cells);
                         }
                     }
@@ -41996,7 +42499,8 @@ pub fn Database(comptime config: Config) type {
                     text[used] = ',';
                     used += 1;
                 }
-                const formatted = Io.format(cell, false, &self.session, &buffer) catch break false;
+                const plain = Io.unpacked(cell.*, &self.session) catch break false;
+                const formatted = Io.format(&plain, false, &self.session, &buffer) catch break false;
                 record_text.appendQuoted(&text, &used, formatted) catch break false;
             } else true;
             if (complete and used < text.len) {
@@ -42578,6 +43082,8 @@ pub fn Database(comptime config: Config) type {
                 if (constraint.ref_oid == 0) table.constraints[position].ref_oid = table.oid;
                 self.txs[slot].push(.{ .kind = .add_constraint, .table = @intCast(alter.table), .old = @intCast(position), .new = snap.cid }) catch unreachable;
             }
+            // Its columns hold plain values from here on.
+            try Packing.settleKeys(self, table);
             // Rows committed after an older snapshot are checked too.
             var latest = snap;
             latest.csn = self.csn;
@@ -42902,6 +43408,8 @@ pub fn Database(comptime config: Config) type {
                 if (value != .null_value or (column.domain != 0 and self.tableHasRows(source, snap))) fills[position] = try D.storeValue(column, value, &self.session);
             }
             if (!S.indexFits(copy, alter.extras.index_count, source.version_used)) return error.IndexCapacity;
+            // Columns the new definition's keys read hold plain values.
+            try Packing.restoreKeys(self, source, alter.columns[0..alter.count], &alter.sources, alter.constraints[0..alter.constraint_count], &alter.extras);
             // CREATE INDEX over existing rows: every entry within
             // index_key_bytes (PostgreSQL's index row size limit, 54000).
             if ((alter.command == .create_index or alter.built != 0) and alter.extras.index_count != 0) for (alter.extras.indexes[alter.extras.index_count - @max(1, alter.built) .. alter.extras.index_count]) |*created| {
@@ -42910,6 +43418,7 @@ pub fn Database(comptime config: Config) type {
             S.planBank(copy, .{ .rows = source.rows.len, .versions = source.versions.len, .runs = alter.extras.index_count });
             try S.prepareTypedRows(copy, alter.columns[0..alter.count], .{ .columns = alter.count, .text = alter.extras.query.len, .constraints = alter.constraint_count, .indexes = alter.extras.index_count });
             S.reset(copy, source.oid, alter.name, alter.columns[0..alter.count]);
+            Packing.carry(copy.columns[0..copy.column_count], source, &alter.sources);
             errdefer if (!copy.live) S.forgetDefinition(copy);
             copy.namespace = alter.namespace orelse source.namespace;
             if (copy.namespace != source.namespace) try self.requalifySerialDefaults(copy, source.namespace);
@@ -42999,6 +43508,7 @@ pub fn Database(comptime config: Config) type {
             try self.alterRowHistory(slot, source, alter, snap);
             copy.heap_layout = (copy.heap_layout & 0x80) | (source.heap_layout & 0x7f);
             if (alter.settings.recorded) try self.recordSettings(index, source.oid, alter.extras.reloptions.slice());
+            Packing.refresh(self);
             if (rewriting) self.moveHeapLayout(index);
             var changes: [K.max_changes]K.Change = undefined;
             var count = self.catalog.drop(alter.table, source.column_count, snap, tx.ref(slot), snap.cid, 0, &changes);
@@ -43144,7 +43654,7 @@ pub fn Database(comptime config: Config) type {
                 if (index.oid == 0) continue;
                 var reads = readsRetyped(&retyped, index.keyColumns()) or readsRetyped(&retyped, index.includes[0..index.include_count]);
                 if (!reads) for (copy.columns[0..copy.column_count], retyped[0..copy.column_count]) |*column, changed| {
-                    reads = reads or changed and (mentionsWord(index.expressions.slice(), column.name.slice()) or mentionsWord(index.predicate.slice(), column.name.slice()));
+                    reads = reads or (changed and (mentionsWord(index.expressions.slice(), column.name.slice()) or mentionsWord(index.predicate.slice(), column.name.slice())));
                 };
                 if (!reads) continue;
                 index.oid = 0;
@@ -43222,6 +43732,8 @@ pub fn Database(comptime config: Config) type {
         pub fn syncHeapLayout(self: *Self, oid: u32) void {
             if (oid == 0) return;
             for (self.tables[0..], 0..) |*table, index| if (table.oid == oid and withoutRows(table)) self.moveHeapLayout(index);
+            // The same settings say which columns are compressed.
+            Packing.refresh(self);
         }
 
         /// Whether every version left in the table is a deleted one.
@@ -44422,6 +44934,7 @@ pub fn Database(comptime config: Config) type {
                     position += 1;
                 }
             }
+            if (self.session.mysql and self.nested_depth == 0 and tx.progress != 0) self.outcome.mysql_unchanged_rows = tx.progress_unchanged;
             return tx.progress_affected;
         }
 
@@ -44432,8 +44945,9 @@ pub fn Database(comptime config: Config) type {
             // still fails); nothing of it was written when it fails.
             // OR FAIL: the statement stops there, the rows before it kept
             // (the embedder reads the failure with takeOrFail).
+            const unchanged = self.outcome.mysql_unchanged_rows;
             const affected = if (insert.or_action == .fail and self.or_fail_error != null) 0 else self.insertOne(slot, ctx, insert, values, derived, snap) catch |err| blk: {
-                if (!ignorable(err)) return err;
+                if (!self.ignorable(err)) return err;
                 switch (insert.or_action) {
                     .ignore => self.messages.reset(),
                     .fail => self.or_fail_error = err,
@@ -44442,6 +44956,9 @@ pub fn Database(comptime config: Config) type {
                 break :blk 0;
             };
             const tx = &self.txs[slot];
+            // Kept with the progress: a statement that waits and goes on
+            // starts with a new outcome.
+            if (self.session.mysql) tx.progress_unchanged = (if (tx.progress == 0) 0 else tx.progress_unchanged) +| (self.outcome.mysql_unchanged_rows -| unchanged);
             tx.progress = position + 1;
             tx.progress_affected += affected;
             tx.mysql_insert_value = null;
@@ -44450,6 +44967,17 @@ pub fn Database(comptime config: Config) type {
         fn mysqlAutoColumn(table: *const S.Table) ?usize {
             const index = table.primary_column orelse return null;
             return if (table.columns[index].default_kind == .mysql_auto_increment) index else null;
+        }
+
+        /// The column a translated MySQL INSERT generates: AUTO_INCREMENT is
+        /// a plain identity column there (Session.mysql).
+        fn autoColumn(self: *const Self, table: *const S.Table) ?usize {
+            if (mysqlAutoColumn(table)) |column| return column;
+            if (!self.session.mysql) return null;
+            for (table.columns[0..table.column_count], 0..) |*column, index| {
+                if (column.default_kind == .identity_by_default) return index;
+            }
+            return null;
         }
 
         fn mysqlSetCounter(self: *Self, slot: u16, sequence_index: usize, value: i64) Error!void {
@@ -44750,8 +45278,10 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// The constraint failures SQLite's IGNORE skips a row for.
-        fn ignorable(err: Error) bool {
-            return err == error.NotNullViolation or err == error.CheckViolation or err == error.PrimaryKeyViolation;
+        /// (MySQL's INSERT IGNORE skips it for a foreign key too.)
+        fn ignorable(self: *const Self, err: Error) bool {
+            return err == error.NotNullViolation or err == error.CheckViolation or err == error.PrimaryKeyViolation or
+                (self.session.mysql and err == error.ForeignKeyViolation);
         }
 
         /// SQLite's REPLACE (lang_conflict.html): every existing row the new
@@ -44759,8 +45289,9 @@ pub fn Database(comptime config: Config) type {
         /// on its PRIMARY KEY, a UNIQUE constraint or a unique index is
         /// deleted first, whichever key it shares. No delete trigger runs
         /// (SQLite fires them only under recursive_triggers, off here) and
-        /// the deletions do not count as changes.
-        fn replaceSqliteConflicts(self: *Self, slot: u16, table_index: usize, cells: *const E.Row, own: u32, old: ?*const E.Row, snap: Snapshot) Error!void {
+        /// the deletions do not count as changes (MySQL's REPLACE counts
+        /// them: their number is returned).
+        fn replaceSqliteConflicts(self: *Self, slot: u16, table_index: usize, cells: *const E.Row, own: u32, old: ?*const E.Row, snap: Snapshot) Error!usize {
             const table = &self.tables[table_index];
             // (each pass deletes one conflicting row; a row can conflict
             // with as many rows as the table has keys)
@@ -44777,7 +45308,7 @@ pub fn Database(comptime config: Config) type {
                     },
                 };
                 if (conflict == null) conflict = try self.uniqueTaken(slot, table_index, cells, own, old, snap);
-                const version = conflict orelse return;
+                const version = conflict orelse return passes;
                 var waits: L.Set = .{};
                 const latest = switch (try self.target(slot, table_index, version, snap, .write, &waits)) {
                     .ready => |newest| newest,
@@ -44897,7 +45428,7 @@ pub fn Database(comptime config: Config) type {
             // NOT NULL, generated columns and CHECKs (B11 wave 3).
             const hooked = self.insertHooks(insert.table, snap);
             const target_table = &self.tables[insert.table];
-            const auto = mysqlAutoColumn(target_table);
+            const auto = self.autoColumn(target_table);
             // Row security checks the new row before NOT NULL and CHECK
             // constraints (ddl-dml, wave 4).
             const secured_row = self.securedTarget(insert.table);
@@ -44955,7 +45486,7 @@ pub fn Database(comptime config: Config) type {
                 cells = leaf_cells;
             }
             const table = &self.tables[table_index];
-            const replaced = insert.replace and try self.replaceMysqlConflict(slot, table_index, &cells, snap);
+            var replaced: usize = @intFromBool(insert.replace and try self.replaceMysqlConflict(slot, table_index, &cells, snap));
             // ON CONFLICT: the arbiter is checked first (PostgreSQL's
             // speculative pre-check); other unique indexes still raise 23505.
             const conflict = &insert.conflict;
@@ -44966,7 +45497,15 @@ pub fn Database(comptime config: Config) type {
                     .nothing, .none => return 0,
                     .update => {
                         if (self.workspace.plans.dml_len != 0 and self.conflictEntryWrote(insert, table_index, version, snap)) return 0;
-                        if (table_index == insert.table) return self.conflictUpdate(slot, ctx, table_index, &conflict.update, version, &cells, snap);
+                        if (table_index == insert.table) {
+                            const unchanged = self.outcome.mysql_unchanged_rows;
+                            const updated = try self.conflictUpdate(slot, ctx, table_index, &conflict.update, version, &cells, snap);
+                            // MySQL counts a row ON DUPLICATE KEY UPDATE changed
+                            // twice. One it left as it was counts once here
+                            // and once as unchanged, so the protocol makes 0
+                            // of it, or 1 for CLIENT_FOUND_ROWS.
+                            return if (self.session.mysql and self.outcome.mysql_unchanged_rows == unchanged) updated * 2 else updated;
+                        }
                         return self.routedConflictUpdate(slot, ctx, table_index, &conflict.update, version, &cells, snap);
                     },
                 };
@@ -44975,7 +45514,10 @@ pub fn Database(comptime config: Config) type {
             // target was handled above): REPLACE deletes the rows in the
             // way, IGNORE skips this one.
             switch (insert.or_action) {
-                .replace => try self.replaceSqliteConflicts(slot, table_index, &cells, 0xffffffff, null, snap),
+                .replace => {
+                    const deleted = try self.replaceSqliteConflicts(slot, table_index, &cells, 0xffffffff, null, snap);
+                    if (self.session.mysql) replaced += deleted;
+                },
                 .ignore => if (try self.arbiterTaken(slot, table_index, .any, &cells, snap)) |_| return 0,
                 else => {},
             }
@@ -45003,7 +45545,7 @@ pub fn Database(comptime config: Config) type {
                     tx.mysql_explicit_insert_id = @bitCast(allocated.value);
                 }
             }
-            return 1 + @as(usize, @intFromBool(replaced));
+            return 1 + replaced;
         }
 
         // ---- constraint messages (B11 wave 6, messages lane) ---------------
@@ -47025,7 +47567,7 @@ pub fn Database(comptime config: Config) type {
             try self.reserveWrites(slot, 1);
             try self.ensureTableVersions(table, 1);
             try self.admitVersion(table, cells[0..]);
-            const stored = try VS.ownedRow(self, cells);
+            const stored = try VS.ownedRow(self, table, cells);
             const version = S.createVersion(table, .{ .row = row, .xmin = tx.ref(slot), .cid = snap.cid, .older = old + 1 }, stored);
             table.versions[old].markDeletion(tx.ref(slot), snap.cid);
             S.indexKey(table, version);
@@ -47715,7 +48257,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 if (self.cursorStreamOn(table_index, null)) return error.RowCapacity;
             }
-            const stored = try VS.ownedRow(self, cells);
+            const stored = try VS.ownedRow(self, table, cells);
             try self.ensureTableRowSlot(table);
             const row = S.allocRow(table, rowid);
             table.next_rowid = @max(table.next_rowid, rowid + 1);
@@ -48420,6 +48962,7 @@ pub fn Database(comptime config: Config) type {
         fn statementHooks(self: *Self, slot: u16, snap: Snapshot) void {
             self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_function = &largeObjectFunctionCall, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .object_visible = &objectVisible, .relation_size = &relationSize, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_constraint_definition = &postgresPartitionConstraint, .partition_tree = &postgresPartitionTree, .partition_ancestors = &postgresPartitionAncestors, .hash_partition_satisfies = &postgresHashPartitionSatisfies, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .reg_lookup = &postgresRegLookup, .reg_name = &postgresRegName, .sequence_data = &sequenceData };
             self.session.sequences = &self.seq_hook;
+            self.session.packed_values = &self.value_heap;
             // Evaluation describes its errors here (messages lane).
             self.messageStorage();
             self.session.report = &self.messages;
@@ -48443,6 +48986,7 @@ pub fn Database(comptime config: Config) type {
             self.session.routines = &self.routine_hook;
             self.session.host_functions = self.host_functions;
             self.session.sqlite_semantics = self.sqlite_semantics;
+            self.session.tsql = self.tsql_mode;
             self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_keys = &enumKeysHook, .enum_oid = &enumOidHook, .base_input = &baseInputHook };
             self.session.domains = &self.domain_hook;
             self.domain_depth = 0;
@@ -49280,7 +49824,76 @@ pub fn Database(comptime config: Config) type {
 
         /// UPDATE FROM / DELETE USING source rows, materialized once per
         /// statement execution under the statement snapshot.
-        const Joined = struct { list: X.List, offsets: *const [config.relations]u16, split: ?*Split = null };
+        const Joined = struct { list: X.List, offsets: *const [config.relations]u16, split: ?*Split = null, hash: ?JoinHash = null };
+
+        /// The source rows hashed by the columns WHERE equates with the
+        /// target's (join_hash.sig): a target row meets only the source rows
+        /// of its key, in list order, and WHERE still judges each.
+        const JoinHash = struct { keys: join_hash.Keys, table: join_hash.Table };
+        const JoinProbes = join_hash.Probes(config);
+
+        /// Hashes `join`'s rows for `where`; without an equality to hash by,
+        /// with a conjunct that could fail, or without room, every pair is
+        /// judged as before. The table stays until the statement ends.
+        noinline fn hashJoined(self: *Self, ctx: *E.Context, join: *const Joined, where: u16) Error!?JoinHash {
+            const rows: usize = join.list.count;
+            if (where == ast.none or join.split != null or rows < 16) return null;
+            const work = &self.workspace.query;
+            if (join_hash.Table.refsNeeded(rows) > (work.ref_high - work.ref_low) / 2) return null;
+            const pool = self.workspace.pool();
+            var keys: join_hash.Keys = .{};
+            const found = for (1..config.relations) |relation| {
+                var all: join_hash.Keys = .{};
+                if (!JoinProbes.collect(pool, where, relation, &all)) continue;
+                for (all.probe[0..all.count], all.build[0..all.count]) |probe, build| {
+                    // Only the target's own columns: another source item's
+                    // belong to the same joined row.
+                    if (pool.nodes[probe].level != 0 or pool.nodes[probe].relation != 0) continue;
+                    keys.probe[keys.count] = probe;
+                    keys.build[keys.count] = build;
+                    keys.count += 1;
+                }
+                if (keys.count != 0) break true;
+            } else false;
+            if (!found) return null;
+            const at = work.ref_low;
+            work.ref_low += join_hash.Table.refsNeeded(rows);
+            const table = join_hash.Table.init(work.refs[0..], at, rows);
+            var position = rows;
+            while (position != 0) {
+                position -= 1;
+                try self.session.checkpoint();
+                const row = X.rowAt(work, join.list, position);
+                for (1..config.relations) |relation| ctx.tuple[relation] = row + join.offsets[relation];
+                if (try joinCode(ctx, keys.build[0..keys.count])) |code| table.insert(work.refs[0..], @intCast(position), code) else table.skip(work.refs[0..], @intCast(position));
+            }
+            return .{ .keys = keys, .table = table };
+        }
+
+        /// The hash of a row's key columns, null when one is NULL.
+        fn joinCode(ctx: *const E.Context, ids: []const u16) Error!?u64 {
+            var code = join_hash.seed;
+            for (ids) |id| {
+                var scratch: Cell = undefined;
+                code = JoinProbes.cellCode(code, try E.evalRef(ctx, id, &scratch)) orelse return null;
+            }
+            return code;
+        }
+
+        /// The first joined row of `cells`' key that WHERE keeps, installed
+        /// in `ctx`.
+        fn hashedRow(self: *Self, ctx: *E.Context, join: *const Joined, hash: *const JoinHash, where: u16, cells: ?[*]const Cell) Error!?[*]const Cell {
+            const work = &self.workspace.query;
+            ctx.row = cells;
+            const code = (try joinCode(ctx, hash.keys.probe[0..hash.keys.count])) orelse return null;
+            var position = hash.table.head(work.refs[0..], code);
+            while (position != join_hash.absent) : (position = hash.table.next(work.refs[0..], position, code)) {
+                const row = X.rowAt(work, join.list, position);
+                for (1..config.relations) |relation| ctx.tuple[relation] = row + join.offsets[relation];
+                if (try X.keep(ctx, where, cells)) return row;
+            }
+            return null;
+        }
 
         /// The state of a WHERE taken apart (B.JoinQuals): `count` source
         /// rows are left once the source's own filter ran.
@@ -49441,7 +50054,7 @@ pub fn Database(comptime config: Config) type {
                 const table_index: usize = @intCast(version >> 32);
                 const table = &self.tables[table_index];
                 const rowid = table.rows[table.versions[@as(u32, @truncate(version))].rowSlot()].rowid;
-                code.* = if (rowid >> 48 != 0) 0 else @as(u64, table_index) << 48 | rowid;
+                code.* = if (rowid >> 48 != 0) 0 else (@as(u64, table_index) << 48) | rowid;
             }
             return @intCast(carry.width);
         }
@@ -49475,6 +50088,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 return false;
             }
+            if (join.hash) |*hash| return (try self.hashedRow(ctx, &join, hash, where, cells)) != null;
             for (0..join.list.count) |index| {
                 const row = X.rowAt(&self.workspace.query, join.list, index);
                 for (1..config.relations) |relation| ctx.tuple[relation] = row + join.offsets[relation];
@@ -49510,6 +50124,7 @@ pub fn Database(comptime config: Config) type {
                 const row = (try self.currentOfRow(source, cursor, update.table)) orelse return 0;
                 return self.updateSlot(slot, &ctx, &row_scratch, update, row, snap, joined, place);
             }
+            if (joined) |*join| join.hash = try self.hashJoined(&ctx, join, update.where);
             switch (try X.candidates(&ctx, table, update.key, snap)) {
                 .empty => {},
                 .slot => |hit| affected += try self.updateSlot(slot, &ctx, &row_scratch, update, hit.row, snap, joined, place),
@@ -49595,7 +50210,11 @@ pub fn Database(comptime config: Config) type {
             if (work.cell_high - work.cell_low < config.columns) return work.short(.work_cells);
             const at = work.cell_low;
             work.cell_low += config.columns;
-            return @ptrCast(work.cells[at..][0..config.columns]);
+            const place: *E.Row = @ptrCast(work.cells[at..][0..config.columns]);
+            // updatedRow copies the whole row and placeUpdate looks at every
+            // cell of it: none may be what the workspace held before.
+            @memset(place, .null_value);
+            return place;
         }
 
         /// The row of `version` with its system columns after the table's
@@ -49641,7 +50260,7 @@ pub fn Database(comptime config: Config) type {
             // statement stops at it, the rows changed before it kept.
             if (update.or_action == .fail and self.or_fail_error != null) return 0;
             const changed = self.updateOne(slot, ctx, update, row, goal, old_cells, snap) catch |err| blk: {
-                if (!ignorable(err)) return err;
+                if (!self.ignorable(err)) return err;
                 switch (update.or_action) {
                     .ignore => self.messages.reset(),
                     .fail => self.or_fail_error = err,
@@ -49725,7 +50344,7 @@ pub fn Database(comptime config: Config) type {
             // SQLite's UPDATE OR REPLACE / OR IGNORE: the other rows holding
             // a key the new row takes are deleted first, or this row is left.
             switch (update.or_action) {
-                .replace => try self.replaceSqliteConflicts(slot, update.table, &cells, row, old_cells, snap),
+                .replace => _ = try self.replaceSqliteConflicts(slot, update.table, &cells, row, old_cells, snap),
                 .ignore => {
                     if (table.primary_column) |column| if (update.values[column] != ast.none) switch (S.primaryKeyCheck(table, &cells[column], row, snap)) {
                         .free => {},
@@ -49754,6 +50373,9 @@ pub fn Database(comptime config: Config) type {
             if ((try self.uniqueTaken(slot, update.table, &cells, row, old_cells, snap)) != null) return self.uniqueViolation(update.table, self.unique_hit, &cells);
             try self.exclusionTaken(slot, update.table, &cells, row, old_cells, snap);
             try self.checkReferences(slot, update.table, &cells, old_cells, snap);
+            if ((self.dialect == .mysql or self.session.mysql) and self.nested_depth == 0) {
+                if (sameCells(old_cells[0..table.column_count], cells[0..table.column_count])) self.outcome.mysql_unchanged_rows +|= 1;
+            }
             // A foreign key of the table to itself with an action: the
             // RI trigger runs after the row is updated (an AFTER trigger),
             // so its action finds the new version (bug #6268).
@@ -49811,6 +50433,7 @@ pub fn Database(comptime config: Config) type {
                 const row = (try self.currentOfRow(source, cursor, delete.table)) orelse return 0;
                 return self.deleteSlot(slot, &ctx, &row_scratch, delete, row, snap, joined, place);
             }
+            if (joined) |*join| join.hash = try self.hashJoined(&ctx, join, delete.where);
             switch (try X.candidates(&ctx, table, delete.key, snap)) {
                 .empty => {},
                 .slot => |hit| affected += try self.deleteSlot(slot, &ctx, &row_scratch, delete, hit.row, snap, joined, place),
@@ -49921,9 +50544,10 @@ pub fn Database(comptime config: Config) type {
             }
             try C.encodeAlterRewrite(writer, table, alter.sources[0..table.column_count], alter.fills[0..table.column_count], alter.rewritten[0..table.column_count], rows);
             var row_scratch: S.VersionRowScratch = undefined;
+            var marked: E.Row = undefined;
             for (0..table.row_high) |row| {
                 const version = rewriteVersion(table, row, slot, epoch, cid) orelse continue;
-                try C.encodeRewriteRow(writer, table.rows[row].rowid, S.versionValues(table, version, &row_scratch));
+                try C.encodeRewriteRow(writer, table.rows[row].rowid, Packing.markedRow(self, table, S.versionValues(table, version, &row_scratch), &marked));
             }
         }
 
@@ -49937,6 +50561,7 @@ pub fn Database(comptime config: Config) type {
         fn encodeWrites(self: *const Self, writer: *change_log.Writer, slot: u16) Error!void {
             const tx = &self.txs[slot];
             var row_scratch: S.VersionRowScratch = undefined;
+            var marked: E.Row = undefined;
             for (tx.writes[0..tx.write_len]) |entry| {
                 // Temporary objects are never durable (F531, B11 wave 5).
                 if (self.temporaryWrite(entry)) continue;
@@ -49945,7 +50570,7 @@ pub fn Database(comptime config: Config) type {
                         const table = &self.tables[entry.table];
                         const version = &table.versions[entry.new];
                         const tag: change_log.Op = if (entry.kind == .insert) .insert else .update;
-                        try C.encodeRow(writer, tag, table.oid, table.rows[version.rowSlot()].rowid, S.versionValues(table, entry.new, &row_scratch));
+                        try C.encodeRow(writer, tag, table.oid, table.rows[version.rowSlot()].rowid, Packing.markedRow(self, table, S.versionValues(table, entry.new, &row_scratch), &marked));
                     },
                     .delete => {
                         const table = &self.tables[entry.table];
@@ -52628,6 +53253,9 @@ pub fn Database(comptime config: Config) type {
             var roots: [config.columns]u16 = undefined;
             const count = B.bindKeyExpressions(&context, bound, index, &sources, &roots) catch |err| return if (options.created) err else {};
             const predicate: u16 = if (index.predicate.len == 0) ast.none else B.bindKeyPredicate(&context, bound, index) catch |err| return if (options.created) err else {};
+            // Its columns may be compressed: a gin or brin index has no keys
+            // that would keep them plain.
+            B.sealCompressed(&context) catch |err| return if (options.created) err else {};
             if (!options.created) {
                 var calls = false;
                 for (pool.nodes[first..pool.len]) |*n| {
@@ -52655,6 +53283,8 @@ pub fn Database(comptime config: Config) type {
                 if (table.rows[row].newest == 0) continue;
                 try self.session.checkpoint();
                 const version = S.visibleAt(table, row, snap) orelse continue;
+                const mark_values = self.valueMark();
+                defer self.valueRewind(mark_values);
                 var ctx = self.evalContext(index.predicate.slice());
                 ctx.row = S.borrowVersionRow(table, version, &scratch);
                 if (predicate != ast.none) {
@@ -53609,7 +54239,7 @@ pub fn Database(comptime config: Config) type {
             while (!c.atEnd()) {
                 const operator = c.symbol(.cast);
                 const named = operator or (parens & 1 != 0 and c.is("as"));
-                if (c.symbol(.lparen)) parens = parens << 1 | @intFromBool(cast_word) else if (c.symbol(.rparen)) parens >>= 1;
+                if (c.symbol(.lparen)) parens = (parens << 1) | @intFromBool(cast_word) else if (c.symbol(.rparen)) parens >>= 1;
                 cast_word = c.is("cast");
                 c.advance() catch return;
                 if (!named or (c.current.kind != .word and c.current.kind != .quoted_word)) continue;
@@ -54240,7 +54870,8 @@ pub fn Database(comptime config: Config) type {
                 var lowered: [64]u8 = undefined;
                 const raw = source[at..end];
                 if (raw.len > lowered.len) return error.UnsupportedStatement;
-                const name = std.ascii.lowerString(lowered[0..raw.len], raw);
+                const name = lowered[0..raw.len];
+                _ = std.ascii.lowerString(name, raw);
                 // A user type or a table's row type, by its value type. A
                 // domain's constraints have no place in a parameter here.
                 if (try self.namedTypeOid(raw)) |oid| {
@@ -56272,7 +56903,8 @@ pub fn Database(comptime config: Config) type {
                         var length: usize = 0;
                         while (length < word.len and std.ascii.isAlphabetic(word[length])) length += 1;
                         var upper: [16]u8 = undefined;
-                        const tag: []const u8 = if (length == 0 or length > upper.len) "" else if (types.same(word[0..length], "select")) "SELECT INTO" else std.ascii.upperString(&upper, word[0..length]);
+                        if (length <= upper.len) _ = std.ascii.upperString(upper[0..length], word[0..length]);
+                        const tag: []const u8 = if (length == 0 or length > upper.len) "" else if (types.same(word[0..length], "select")) "SELECT INTO" else upper[0..length];
                         if (tag.len == 0) return error.UnsupportedStatement;
                         return self.raiseWith(error.Syntax).message("{s} query does not return tuples", .{tag}).raise();
                     }
@@ -56754,6 +57386,12 @@ pub fn Database(comptime config: Config) type {
             const count = try self.typeSearch(user.has_schema, user.schema, snap, &path);
             for (path[0..count]) |namespace| {
                 if (self.catalog_objects.userTypeNameTaken(namespace, name, snap)) {
+                    // One of information_schema's own domains.
+                    if (namespace == information_schema.namespace) if (information_schema.domainTypeNamed(name)) |own| {
+                        if (!user.array) return own;
+                        if (information_schema.domainOf(own) == null) return error.UnsupportedStatement;
+                        return own + 1;
+                    };
                     for (&self.catalog_objects.items) |*object| {
                         if (object.kind == .composite_type or !CO.userType(object.kind) or object.target != namespace or !O.visible(object, snap)) continue;
                         // `_name` spells the array type.
@@ -57517,7 +58155,7 @@ pub fn Database(comptime config: Config) type {
             if (scope.kept_set == 0) return;
             const provider = self.settings_provider orelse return;
             for (caller_settings, &scope.kept, 0..) |name, *kept, index| {
-                if (scope.kept_set & @as(u8, 1) << @intCast(index) == 0) continue;
+                if (scope.kept_set & (@as(u8, 1) << @intCast(index)) == 0) continue;
                 _ = provider.set(provider.context, name, kept.bytes[0..kept.len], kept.local, false) catch {};
             }
         }
@@ -59510,7 +60148,7 @@ pub fn Database(comptime config: Config) type {
             /// Evaluates every argument left, in order: the body is not
             /// inlined.
             fn all(inputs: *LazyInputs, count: usize) Error!void {
-                for (0..count) |input| if (inputs.lazy.pending >> @intCast(input) & 1 != 0) try value(inputs, input);
+                for (0..count) |input| if ((inputs.lazy.pending >> @intCast(input)) & 1 != 0) try value(inputs, input);
             }
         };
 
@@ -61212,6 +61850,12 @@ pub fn Database(comptime config: Config) type {
             return V.compare(a, b) == 0;
         }
 
+        /// Whether an UPDATE left the row as it was (MySQL's changed rows).
+        fn sameCells(old: []const V.Cell, new: []const V.Cell) bool {
+            for (old, new) |*a, *b| if (!sameCell(a, b)) return false;
+            return true;
+        }
+
         /// UPDATE OF columns: one of them is a SET target (or, without the
         /// statement's SET list, changed its value).
         /// The trigger's columns are numbered as its own table; `assigned`
@@ -61511,6 +62155,7 @@ pub fn Database(comptime config: Config) type {
                 try self.session.checkpoint();
                 const table = &self.tables[entry.table];
                 S.copyVersionRow(table, if (old) entry.old else entry.new, &row);
+                try Packing.restoreRow(Io, &self.session, table, &row);
                 if (entry.table == window.table) {
                     for (0..owner.column_count) |column| cells[column] = row[column];
                 } else for (owner.columns[0..owner.column_count], 0..) |*column, at| {
@@ -61547,6 +62192,9 @@ pub fn Database(comptime config: Config) type {
                 if (!self.updateOfFires(trigger, event, assigned, table_index, new, old, table_index, snap)) continue;
                 var old_copy: E.Row = undefined;
                 if (old) |row| old_copy = row.*;
+                // The trigger sees the values, not their compressed form.
+                if (new) |row| try Packing.restoreRow(Io, &self.session, &self.tables[table_index], row);
+                if (old != null) try Packing.restoreRow(Io, &self.session, &self.tables[table_index], &old_copy);
                 const old_row: ?*E.Row = if (old != null) &old_copy else null;
                 if (!try self.triggerWhen(trigger, table_index, new, old_row)) continue;
                 switch (try self.callTrigger(trigger, table_index, tg.tg_before, true, event, new, old_row, snap)) {
@@ -61875,6 +62523,10 @@ pub fn Database(comptime config: Config) type {
                 if (entry.kind != .insert) S.copyVersionRow(table, entry.old, &old_row);
                 const new: ?*E.Row = if (entry.kind != .delete) &new_row else null;
                 const old: ?*E.Row = if (entry.kind != .insert) &old_row else null;
+                const value_mark = self.valueMark();
+                defer self.valueRewind(value_mark);
+                if (new) |cells| try Packing.restoreRow(Io, &self.session, table, cells);
+                if (old) |cells| try Packing.restoreRow(Io, &self.session, table, cells);
                 for (list[0..count]) |position| {
                     try self.session.checkpoint();
                     const trigger = &self.objects.triggers[position];
@@ -61975,6 +62627,10 @@ pub fn Database(comptime config: Config) type {
                     if (entry.kind != .insert) S.copyVersionRow(table, entry.old, &old_row);
                     const new: ?*E.Row = if (entry.kind != .delete) &new_row else null;
                     const old: ?*E.Row = if (entry.kind != .insert) &old_row else null;
+                    const value_mark = self.valueMark();
+                    defer self.valueRewind(value_mark);
+                    if (new) |cells| try Packing.restoreRow(Io, &self.session, table, cells);
+                    if (old) |cells| try Packing.restoreRow(Io, &self.session, table, cells);
                     const fires = self.updateOfFires(trigger, event, assigned, scope.assigned_table orelse entry.table, new, old, entry.table, snap) and
                         try self.triggerWhen(trigger, entry.table, new, old);
                     try self.reserveWrites(slot, 1);
@@ -62191,6 +62847,8 @@ pub fn Database(comptime config: Config) type {
                         if (!loaded) {
                             if (entry.kind != .delete) S.copyVersionRow(table, entry.new, &new_row);
                             if (entry.kind != .insert) S.copyVersionRow(table, entry.old, &old_row);
+                            if (entry.kind != .delete) try Packing.restoreRow(Io, &self.session, table, &new_row);
+                            if (entry.kind != .insert) try Packing.restoreRow(Io, &self.session, table, &old_row);
                             loaded = true;
                         }
                         const new: ?*E.Row = if (entry.kind != .delete) &new_row else null;
@@ -62721,6 +63379,8 @@ pub fn Database(comptime config: Config) type {
                     new_copy = row.*;
                     if (derived) |expressions| try D.generatedRow(ctx.?, &self.tables[table_index], expressions, &new_copy);
                 }
+                if (old != null) try Packing.restoreRow(Io, &self.session, &self.tables[table_index], &old_copy);
+                if (new != null) try Packing.restoreRow(Io, &self.session, &self.tables[table_index], &new_copy);
                 frame.variables.record_table = &self.tables[table_index];
                 frame.new = if (new != null) &new_copy else null;
                 frame.old = if (old != null) &old_copy else null;
@@ -63757,6 +64417,7 @@ pub fn Database(comptime config: Config) type {
                 const version = S.visibleAt(table, row, snap) orelse continue;
                 var old: E.Row = undefined;
                 S.copyVersionRow(table, version, &old);
+                try Packing.restoreRow(Io, &self.session, table, &old);
                 if (!try self.keepJoined(&ctx, where, joined, &old)) continue;
                 if (values) |assigned| {
                     const bound = update.?;
@@ -64736,6 +65397,7 @@ pub fn Database(comptime config: Config) type {
                 .work_fit => report.message("{s} did not fit the query workspace of {d} value cells and {d} row references (the work_rows limit, the --work-rows server option)", .{ work.fit, work.cells.len, work.refs.len }),
                 .work_rescans => report.message("a correlated subquery did not fit the query workspace of {d} value cells and {d} row references (the work_rows limit, the --work-rows server option): it read its tables whole for {d} outer rows", .{ work.cells.len, work.refs.len, work.limit_count }),
                 .matched_rows => report.message("a single-table query matched more than {d} rows, which it holds until they are ordered and returned (the work_rows limit, the --work-rows server option)", .{work.limit_count}),
+                .result_values => report.message("the statement returns more than {d} bytes at once in values longer than {d} bytes (the --max-value-bytes server option sizes both this and the longest value)", .{ work.limit_count, config.text_bytes }),
                 .result_rows => report.message("the statement returns more than {d} rows at once (the result_rows limit, the --result-rows server option)", .{result_rows}),
                 .none => switch (err) {
                     error.WorkspaceCapacity => report.message("the statement needs more than the query workspace of {d} value cells and {d} row references{s} (the work_rows limit, the --work-rows server option)", .{ work.cells.len, work.refs.len, held }),
@@ -65577,7 +66239,7 @@ pub fn Database(comptime config: Config) type {
             for (q.targets[0..q.count]) |item_target| {
                 if (!item_target.star and containsSetCall(pool, text.bytes[0..text.len], item_target.expr)) return self.viewError(view_details.set_returning);
             }
-            if (q.item_count != 1 or q.from == null and q.item_count == 0) return self.viewError(view_details.single);
+            if (q.item_count != 1 or (q.from == null and q.item_count == 0)) return self.viewError(view_details.single);
             const item = q.items[0];
             if (item.query != ast.none or item.function != ast.none or item.join != .first or item.column_aliases != ast.none)
                 return self.viewError(view_details.single);
@@ -67523,6 +68185,7 @@ pub fn Database(comptime config: Config) type {
             stream.value(&self.modifying[slot]);
             stream.value(&tx.progress);
             stream.value(&tx.progress_affected);
+            stream.value(&tx.progress_unchanged);
             stream.value(&tx.mysql_insert_value);
             stream.value(&self.statement_start);
             stream.value(&self.routine_snap);
@@ -68228,6 +68891,7 @@ pub fn Database(comptime config: Config) type {
                 .state_change_us = self.session.statement_us,
                 .state = .active,
                 .query = activity.clipQuery(self.activity_query),
+                .query_id = state.reportsQueryId(),
                 .slot = self.seq_slot,
                 .copy = self.copyProgress(self.seq_slot),
             };
@@ -68410,23 +69074,71 @@ pub fn Database(comptime config: Config) type {
                 self.catalog_objects.memberOf(viewer, role, true, snap);
         }
 
-        /// pg_stat_activity.query_id: the running session's own statement
-        /// identifier while compute_query_id is on (or regress) and
-        /// track_activities reports it (pgstat_report_query_id); NULL for
-        /// other sessions, whose settings this engine does not see. The
-        /// identifier is a 64-bit FNV-1a hash of the statement text (this
-        /// engine keeps no jumbled parse tree; PostgreSQL's values differ).
+        /// pg_stat_activity.query_id: the identifier of the session's running
+        /// or last statement (query_id.sig), computed here, when the view is
+        /// read, for a session that has compute_query_id on or regress. Its
+        /// names are looked up in this database on the reader's search path;
+        /// a session of another database, or a statement longer than the
+        /// text the view keeps of it, shows NULL.
         fn activityQueryId(self: *Self, session: *const activity.Session) Cell {
-            if (session.pid != self.sessionState().pid or session.query.len == 0) return .null_value;
-            var buffer: [16]u8 = undefined;
-            const compute_length = self.settingText(self.seq_slot, "compute_query_id", &buffer) catch return .null_value;
-            const compute = buffer[0..compute_length];
-            if (!types.same(compute, "on") and !types.same(compute, "regress")) return .null_value;
-            const track_length = self.settingText(self.seq_slot, "track_activities", &buffer) catch return .null_value;
-            if (!types.same(buffer[0..track_length], "on")) return .null_value;
-            var hash: u64 = 0xcbf29ce484222325;
-            for (session.query) |byte| hash = (hash ^ byte) *% 0x100000001b3;
-            return intCell(@as(i64, @bitCast(hash)));
+            if (!session.query_id or session.query.len == 0) return .null_value;
+            if (session.database_oid != self.currentDatabaseOid()) return .null_value;
+            var text = session.query;
+            if (session.pid == @as(i32, @bitCast(self.sessionState().pid)) and self.activity_query.len != 0) {
+                text = self.activity_query;
+            } else if (text.len + 4 > activity.query_bytes) return .null_value;
+            return if (self.queryIdentifier(text, self.seq_snap)) |value| intCell(value) else .null_value;
+        }
+
+        const QueryId = query_id_module.QueryId(config);
+
+        /// The relations a query identifier's names stand for.
+        const QueryNames = struct {
+            db: *const Self,
+            snap: Snapshot,
+
+            fn relation(names: *const QueryNames, schema: []const u8, name: []const u8) ?*const S.Table {
+                const db = names.db;
+                const found: ?K.Found = if (schema.len != 0) blk: {
+                    const temporary = db.tempQualifier(schema) catch return null;
+                    const namespace = temporary orelse namespaceFor(&db.catalog, schema, names.snap) orelse return null;
+                    break :blk db.catalog.findIn(namespace, name, names.snap);
+                } else blk: {
+                    var path: [relation_path_capacity]u32 = undefined;
+                    const count = db.relationPath(names.snap, &path);
+                    for (path[0..count]) |namespace| if (db.catalog.findIn(namespace, name, names.snap)) |listed| break :blk listed;
+                    break :blk null;
+                };
+                const hit = found orelse return null;
+                return if (hit.kind == 'S') null else &db.tables[hit.slot];
+            }
+
+            fn column(ptr: *const anyopaque, schema: []const u8, name: []const u8, wanted: []const u8) ?query_id_module.Catalog.Position {
+                const names: *const QueryNames = @ptrCast(@alignCast(ptr));
+                const table = names.relation(schema, name) orelse return null;
+                for (table.columns[0..table.column_count], 0..) |*definition, index| {
+                    if (types.same(definition.name.slice(), wanted)) return .{ .at = index };
+                }
+                return query_id_module.Catalog.Position{ .absent = {} };
+            }
+
+            fn width(ptr: *const anyopaque, schema: []const u8, name: []const u8) ?usize {
+                const names: *const QueryNames = @ptrCast(@alignCast(ptr));
+                const table = names.relation(schema, name) orelse return null;
+                return table.column_count;
+            }
+        };
+
+        /// The identifier of the statement `text` (query_id.sig). It is
+        /// parsed above the running statement's pool entries, which stay.
+        noinline fn queryIdentifier(self: *Self, text: []const u8, snap: Snapshot) ?i64 {
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            const collations = pool.collation_name_len;
+            defer pool.collation_name_len = collations;
+            const names: QueryNames = .{ .db = self, .snap = snap };
+            return QueryId.identify(text, pool, .{ .ptr = &names, .column = &QueryNames.column, .width = &QueryNames.width });
         }
 
         noinline fn activityRow(self: *Self, session: *const activity.Session, sink: *X.RowSink) Error!void {
@@ -69951,6 +70663,8 @@ pub fn Database(comptime config: Config) type {
 
         fn describeBody(self: *Self, slot: ?u16, source: []const u8, result: *Result) Error!void {
             self.installRole();
+            // As a run does: the connection brought its own session.
+            self.session.tsql = self.tsql_mode;
             // Enum labels and domains resolve while binding (domains lane).
             self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_keys = &enumKeysHook, .enum_oid = &enumOidHook, .base_input = &baseInputHook };
             self.session.domains = &self.domain_hook;
@@ -70103,6 +70817,42 @@ pub fn Database(comptime config: Config) type {
             }
             // Enum columns report their enum types (domains lane).
             try self.enumResult(result);
+        }
+
+        /// Calls `each(context, column, origin)` with the table column that
+        /// every output column of the SELECT `source` is, or null
+        /// (column_origins.sig). Parses and binds as describeIn does; any
+        /// other statement calls nothing. Only the MySQL and TDS codecs ask.
+        pub fn columnOrigins(self: *Self, slot: ?u16, source: []const u8, context: anytype, comptime each: anytype) Error!void {
+            if (R.classify(source) != null) return;
+            self.installRole();
+            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_keys = &enumKeysHook, .enum_oid = &enumOidHook, .base_input = &baseInputHook };
+            self.session.domains = &self.domain_hook;
+            var top: P.Parsed = undefined;
+            try P.parseTopInto(source, self.workspace.pool(), .{ .dialect = self.dialect, .literal_limit = self.literalLimit() }, &top);
+            if (top.explain != null or (top.command != .select and top.command != .query)) return;
+            var snap: Snapshot = .{ .csn = self.csn };
+            if (slot) |owner| if (self.active(owner)) {
+                snap = .{ .csn = self.csn, .slot = owner, .epoch = self.txs[owner].epoch, .cid = self.txs[owner].cid +% 1 };
+            };
+            var command: A.Statement = undefined;
+            copyStatement(&command, &top.command);
+            const expanded = try expandRelations(self, &self.workspace, source, snap, &command, CO.bootstrap_role, &self.session);
+            var binding = self.bindContext(expanded, .standard, snap);
+            binding.stored_source_start = source.len;
+            binding.describe_only = true;
+            if (command == .select) binding.user_type_catalog = &self.catalog_objects;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
+            var bound: B.Bound = undefined;
+            try B.bindInto(&binding, &command, &bound);
+            column_origins.Origins(config).report(&self.tables, self.workspace.plans.items[0..self.workspace.plans.len], self.workspace.pool(), &command, expanded, &bound, context, each);
+        }
+
+        /// The name of an origin's schema (Origin.namespace); empty when it
+        /// is gone.
+        pub fn originSchema(self: *const Self, namespace: u32) []const u8 {
+            return self.namespaceNameOrTemp(namespace);
         }
 
         // ---- replay and introspection -----------------------------------

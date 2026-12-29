@@ -1,9 +1,13 @@
-//! Bounded allocation-free TDS 7.2–7.4 SQL batch endpoint.
+//! Bounded allocation-free TDS 7.2-7.4 and TDS 8.0 (strict) endpoint.
 //!
-//! Implements PRELOGIN, LOGIN7, SQL_BATCH, sp_executesql RPC with native integer,
-//! boolean, NVARCHAR and NULL bindings, transaction manager requests and typed
-//! COLMETADATA/ROW/DONE responses. Other RPC/prepared statements, bulk copy,
-//! MARS and integrated/federated authentication are explicitly unsupported.
+//! PRELOGIN, LOGIN7, SQL batches, RPCs (sp_executesql, the sp_prepare and
+//! sp_cursor families, the two describe procedures), transaction manager
+//! requests, bulk load, attention and connection reset. Wire values, types,
+//! error numbers, session statements, RPC arguments, prepared handles, bulk
+//! rows, column origins and descriptions are in tds_*.sig; this file is the
+//! session that runs them. MARS, integrated and federated authentication, table-valued
+//! parameters, CLR types and Always Encrypted are refused.
+//!
 //! Without configureAuthentication, login is empty-password local trust; the
 //! server owner must restrict access. With it, LOGIN7 passwords are checked
 //! against SCRAM-SHA-256 verifiers (scram.Source) and are accepted only on an
@@ -16,11 +20,29 @@
 //! Source: Microsoft [MS-TDS], sections 2.2.4–2.2.7.
 const std = @import("std");
 const scram = @import("scram");
+const wire = @import("tds_wire.sig");
+const errors = @import("tds_errors.sig");
+const types = @import("tds_types.sig");
+const results = @import("tds_result.sig");
+const settings = @import("tds_session.sig");
+const calls = @import("tds_rpc.sig");
+const prepared = @import("tds_prepared.sig");
+const bulk_load = @import("tds_bulk.sig");
+const description = @import("tds_describe.sig");
+const origin_data = @import("tds_origins.sig");
+const bulk_copy = @import("tds_bulkcopy.sig");
 
-pub const max_request_bytes: usize = 65536;
-pub const max_parameters: usize = 32;
+/// The largest request (all packets of one message), its text as UTF-8 and
+/// one engine statement. A bulk load has no limit but one row's size.
+pub const max_request_bytes: usize = 262144;
+pub const max_batch_bytes: usize = 131072;
+pub const max_statement_bytes: usize = 65536;
+pub const max_parameters: usize = calls.max_parameters;
 /// `blocked`: the statement is parked on a lock (consumed = written = 0);
-/// re-deliver the same packet when the store reports progress.
+/// call again when the store reports progress.
+/// An answer larger than the output buffer comes in parts: while
+/// `Session.continuing()`, call handle() again (with the input that is
+/// there, maybe none) after `written` has room again.
 /// `start_tls`: send the `written` plaintext PRELOGIN response, then run the
 /// TLS handshake inside PRELOGIN packets before delivering further input.
 pub const Reply = struct { consumed: usize = 0, written: usize = 0, close: bool = false, blocked: bool = false, start_tls: bool = false };
@@ -47,266 +69,156 @@ pub fn deobfuscate(source: []const u8, target: []u8) void {
     }
 }
 /// WouldBlock never leaves handle(); it becomes Reply.blocked.
-pub const Error = error{ BufferTooSmall, MalformedPacket, RequestTooLarge, InvalidSequence, InvalidState, InvalidUnicode, UnsupportedValue, UnsupportedRpc, WouldBlock };
+pub const Error = wire.Error;
 const DeclarationError = Error || error{ DuplicateVariable, DeclarationCapacity, IntegerOverflow, BadDeclaration };
+const le = wire.le;
+const be16 = wire.be16;
+const fromUtf16 = wire.fromUtf16;
+const unicodeEqual = wire.unicodeEqual;
+const equal = wire.equal;
+const nameByte = wire.nameByte;
+const joins = wire.joins;
+const whitespace = wire.whitespace;
+const trimSpace = wire.trimSpace;
+const takeBatchWord = wire.takeBatchWord;
+const append = wire.append;
+const Writer = wire.Writer;
+const Parameter = calls.Parameter;
 
-fn le(source: []const u8) u64 {
-    var value: u64 = 0;
-    for (source, 0..) |byte, index| value |= @as(u64, byte) << @intCast(index * 8);
-    return value;
-}
+/// The one database of a server (USE and LOGIN7 accept no other).
+const database_name = "ramsql";
+/// Free output a step wants before it takes the engine's queued notices
+/// (they cannot be put back).
+const notice_room: usize = 32768;
 
-fn be16(source: []const u8) usize {
-    return @as(usize, source[0]) * 256 + source[1];
-}
+/// What the session is answering.
+const Work = enum { none, batch, rpc, bulk };
+/// The next step of that answer. Every step either writes a whole number of
+/// tokens and moves on, or changes nothing (its output is taken back), so
+/// an answer can stop anywhere between two steps and go on in a later
+/// handle() call.
+const Phase = enum {
+    /// Read the next RPC of the request.
+    call,
+    /// DONE tokens of the batch's leading DECLAREs.
+    declared,
+    /// Run the next statement of the text.
+    statement,
+    /// Run the next command of an API server cursor.
+    cursor,
+    /// Answer from the statement's description, without running it.
+    describe,
+    /// Transaction change, messages, COLMETADATA or the DONE of a
+    /// statement without rows.
+    result,
+    rows,
+    problem,
+    /// Evaluate the output parameters.
+    outputs,
+    /// Return status, output parameters and DONEPROC; a batch's last DONE.
+    finish,
+    /// A transaction ended and the next one begins at once.
+    restart,
+    /// Rows of a bulk load.
+    bulk,
+    /// Take the T-SQL runner's next event, and tell it.
+    front,
+    event,
+};
 
-fn utf8Next(source: []const u8, position: *usize) Error!u21 {
-    if (position.* >= source.len) return error.InvalidUnicode;
-    const first = source[position.*];
-    position.* += 1;
-    if (first < 0x80) return first;
-    const count: usize = if (first >= 0xc2 and first <= 0xdf) 1 else if (first >= 0xe0 and first <= 0xef) 2 else if (first >= 0xf0 and first <= 0xf4) 3 else return error.InvalidUnicode;
-    if (count > source.len - position.*) return error.InvalidUnicode;
-    var point: u21 = first & (if (count == 1) @as(u8, 0x1f) else if (count == 2) @as(u8, 0x0f) else @as(u8, 7));
-    for (0..count) |_| {
-        const byte = source[position.*];
-        position.* += 1;
-        if (byte & 0xc0 != 0x80) return error.InvalidUnicode;
-        point = (point << 6) | (byte & 0x3f);
+const Problem = struct {
+    number: u32 = 0,
+    class: u8 = 16,
+    state: u8 = 1,
+    line: u32 = 1,
+    length: usize = 0,
+    /// The statements after the failed one do not run.
+    ends: bool = true,
+};
+
+/// An argument's name as the caller wrote it (at most 128 UTF-16 units).
+const ReturnedName = struct {
+    bytes: [128 * 4]u8 = undefined,
+    len: usize = 0,
+
+    fn set(self: *ReturnedName, name: []const u8) void {
+        self.len = @min(name.len, self.bytes.len);
+        @memcpy(self.bytes[0..self.len], name[0..self.len]);
     }
-    if ((count == 1 and point < 0x80) or (count == 2 and point < 0x800) or
-        (count == 3 and point < 0x10000) or (point >= 0xd800 and point <= 0xdfff) or point > 0x10ffff)
-        return error.InvalidUnicode;
-    return point;
-}
 
-fn utf16Length(source: []const u8) Error!usize {
-    var position: usize = 0;
-    var count: usize = 0;
-    while (position < source.len) {
-        const point = try utf8Next(source, &position);
-        count += if (point < 0x10000) @as(usize, 1) else 2;
+    fn slice(self: *const ReturnedName) []const u8 {
+        return self.bytes[0..self.len];
     }
-    return count;
-}
+};
 
-fn fromUtf16(source: []const u8, target: []u8) Error![]const u8 {
-    if (source.len % 2 != 0) return error.InvalidUnicode;
-    var position: usize = 0;
-    var written: usize = 0;
-    while (position < source.len) {
-        var point: u21 = @intCast(le(source[position..][0..2]));
-        position += 2;
-        if (point >= 0xd800 and point <= 0xdbff) {
-            if (position == source.len) return error.InvalidUnicode;
-            const low: u21 = @intCast(le(source[position..][0..2]));
-            position += 2;
-            if (low < 0xdc00 or low > 0xdfff) return error.InvalidUnicode;
-            point = 0x10000 + ((point - 0xd800) << 10) + low - 0xdc00;
-        } else if (point >= 0xdc00 and point <= 0xdfff) return error.InvalidUnicode;
-        const count: usize = if (point < 0x80) 1 else if (point < 0x800) 2 else if (point < 0x10000) 3 else 4;
-        if (count > target.len - written) return error.RequestTooLarge;
-        switch (count) {
-            1 => target[written] = @intCast(point),
-            2 => {
-                target[written] = 0xc0 | @as(u8, @intCast(point >> 6));
-                target[written + 1] = 0x80 | @as(u8, @intCast(point & 0x3f));
-            },
-            3 => {
-                target[written] = 0xe0 | @as(u8, @intCast(point >> 12));
-                target[written + 1] = 0x80 | @as(u8, @intCast((point >> 6) & 0x3f));
-                target[written + 2] = 0x80 | @as(u8, @intCast(point & 0x3f));
-            },
-            else => {
-                target[written] = 0xf0 | @as(u8, @intCast(point >> 18));
-                target[written + 1] = 0x80 | @as(u8, @intCast((point >> 12) & 0x3f));
-                target[written + 2] = 0x80 | @as(u8, @intCast((point >> 6) & 0x3f));
-                target[written + 3] = 0x80 | @as(u8, @intCast(point & 0x3f));
-            },
-        }
-        written += count;
-    }
-    return target[0..written];
-}
+/// The RPC at hand.
+const Call = struct {
+    procedure: calls.Procedure = .user,
+    /// Arguments of the procedure itself (calls.Role).
+    handle: ?i64 = null,
+    cursor: ?i64 = null,
+    scroll: i64 = 0,
+    concurrency: i64 = 0,
+    options: i64 = 0,
+    fetch: i64 = 0,
+    row: i64 = 0,
+    count: i64 = 0,
+    returned: [calls.role_count]bool = @splat(false),
+    /// The names the caller gave those: tedious looks for its own.
+    returned_names: [calls.role_count]ReturnedName = @splat(.{}),
+    has_statement: bool = false,
+    /// Bytes of parameter text (names and literals) in rpc_values, and of
+    /// the declarations at its start.
+    values_len: usize = 0,
+    declared_len: usize = 0,
+    supplied: usize = 0,
+    /// Cursor commands done.
+    stage: u8 = 0,
+    /// SET FMTONLY and SET NO_BROWSETABLE inside a call end with it.
+    format_only: bool = false,
+    browse: bool = false,
+    window: prepared.Window = .{ .first = 0, .count = 0 },
+    /// What the T-SQL runner told of the text without running it, and where
+    /// the engine's statement stands in rpc_expanded.
+    preview: enum { none, reading, found, empty } = .none,
+    preview_start: usize = 0,
+    preview_len: usize = 0,
+    /// It is the only statement of the text.
+    alone: bool = false,
+    status: i32 = 0,
+    failed: bool = false,
+    no_metadata: bool = false,
+};
 
-fn unicodeEqual(source: []const u8, text: []const u8) bool {
-    if (source.len != text.len * 2) return false;
-    for (text, 0..) |byte, index| if (source[index * 2] != byte or source[index * 2 + 1] != 0) return false;
-    return true;
-}
-
-fn lower(value: u8) u8 {
-    return if (value >= 'A' and value <= 'Z') value + 32 else value;
-}
-
-fn equal(a: []const u8, b: []const u8) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |x, y| if (lower(x) != lower(y)) return false;
-    return true;
-}
-
-fn nameByte(value: u8) bool {
-    return (value >= 'a' and value <= 'z') or (value >= 'A' and value <= 'Z') or (value >= '0' and value <= '9') or value == '_';
-}
-
-/// A byte that can continue a word, number, string or quoted identifier.
-fn tokenByte(value: u8) bool {
-    return nameByte(value) or value == '$' or value == '.' or value == '\'' or value == '"' or value >= 0x80;
-}
-
-/// Whether `a` directly followed by `b` could lex as one token (a word, a
-/// number, `''` or `""`) or open a comment (`--`, `/*`).
-fn joins(a: u8, b: u8) bool {
-    return (tokenByte(a) and tokenByte(b)) or (a == '-' and b == '-') or (a == '/' and b == '*');
-}
-
-fn whitespace(value: u8) bool {
-    return value == ' ' or value == '\t' or value == '\r' or value == '\n';
-}
-
-fn trimSpace(source: []const u8) []const u8 {
-    var first: usize = 0;
-    while (first < source.len and whitespace(source[first])) first += 1;
-    var last = source.len;
-    while (last > first and whitespace(source[last - 1])) last -= 1;
-    return source[first..last];
-}
-
-fn takeBatchWord(source: []const u8, word: []const u8) ?[]const u8 {
-    if (source.len < word.len or !equal(source[0..word.len], word)) return null;
-    if (source.len > word.len and nameByte(source[word.len])) return null;
-    return trimSpace(source[word.len..]);
-}
-
-const Cursor = struct {
-    source: []const u8,
+const Bulk = struct {
+    /// INSERT BULK ran; its rows come in BulkLoad packets.
+    expected: bool = false,
+    opened: bool = false,
+    described: bool = false,
+    /// A row waits for a lock in the engine.
+    waiting: bool = false,
+    failed: bool = false,
+    /// The last packet of the stream is in `message`.
+    final: bool = false,
+    ended: bool = false,
+    /// Read bytes of `message`.
     position: usize = 0,
-    fn take(self: *Cursor, count: usize) Error![]const u8 {
-        if (count > self.source.len - self.position) return error.MalformedPacket;
-        const result = self.source[self.position..][0..count];
-        self.position += count;
-        return result;
-    }
-    fn number(self: *Cursor, count: usize) Error!u64 {
-        return le(try self.take(count));
-    }
 };
 
-const Family = enum { integer, boolean, text };
-const Parameter = struct {
-    name: [128]u8 = undefined,
-    name_len: usize = 0,
-    family: Family = .integer,
-    literal_offset: usize = 0,
-    literal_len: usize = 0,
-    supplied: bool = false,
-};
-const RpcValue = union(enum) { null_value: void, integer: i64, boolean: bool, text: []const u8 };
+/// What the columns' origins are for: only COLMETADATA's flags, or TABNAME
+/// and COLINFO as well.
+const OriginUse = enum { none, flags, tables };
 
-const Writer = struct {
-    out: []u8,
-    packet_size: usize = 4096,
-    pos: usize = 0,
-    start: usize = 0,
-    packet_id: u8 = 1,
+/// A DONE of the T-SQL runner's statement: whether more follows is known
+/// with the next event only.
+const Held = struct { token: u8, flags: u16 = 0, command: u16 = 0, count: u64 = 0 };
 
-    fn open(self: *Writer) Error!void {
-        if (self.out.len - self.pos < 8) return error.BufferTooSmall;
-        self.start = self.pos;
-        @memset(self.out[self.pos..][0..8], 0);
-        self.out[self.pos] = 4; // server reply
-        self.out[self.pos + 6] = self.packet_id;
-        self.packet_id +%= 1;
-        self.pos += 8;
-    }
-
-    fn seal(self: *Writer, final: bool) void {
-        const count = self.pos - self.start;
-        self.out[self.start + 1] = if (final) 1 else 0;
-        self.out[self.start + 2] = @intCast(count >> 8);
-        self.out[self.start + 3] = @truncate(count);
-    }
-
-    fn byte(self: *Writer, value: u8) Error!void {
-        if (self.pos - self.start == self.packet_size) {
-            self.seal(false);
-            try self.open();
-        }
-        if (self.pos == self.out.len) return error.BufferTooSmall;
-        self.out[self.pos] = value;
-        self.pos += 1;
-    }
-
-    fn bytes(self: *Writer, value: []const u8) Error!void {
-        for (value) |item| try self.byte(item);
-    }
-
-    fn number(self: *Writer, value: u64, comptime count: usize) Error!void {
-        for (0..count) |index| try self.byte(@truncate(value >> @intCast(index * 8)));
-    }
-
-    fn big(self: *Writer, value: u32) Error!void {
-        for (0..4) |index| try self.byte(@truncate(value >> @intCast((3 - index) * 8)));
-    }
-
-    fn unicode(self: *Writer, value: []const u8) Error!void {
-        var position: usize = 0;
-        while (position < value.len) {
-            const point = try utf8Next(value, &position);
-            if (point < 0x10000) {
-                try self.number(point, 2);
-            } else {
-                try self.number(0xd800 + ((point - 0x10000) >> 10), 2);
-                try self.number(0xdc00 + ((point - 0x10000) & 0x3ff), 2);
-            }
-        }
-    }
-
-    fn doneToken(self: *Writer, token: u8, flags: u16, count: usize) Error!void {
-        try self.byte(token);
-        try self.number(flags, 2);
-        try self.number(0, 2);
-        try self.number(count, 8);
-    }
-
-    fn done(self: *Writer, flags: u16, count: usize) Error!void {
-        return self.doneToken(0xfd, flags, count);
-    }
-
-    fn failureToken(self: *Writer, code: u32, message: []const u8, completion: u8) Error!void {
-        const units = try utf16Length(message);
-        if (units > 32767) return error.UnsupportedValue;
-        try self.byte(0xaa);
-        try self.number(4 + 1 + 1 + 2 + units * 2 + 1 + 1 + 4, 2);
-        try self.number(code, 4);
-        try self.byte(1); // state
-        try self.byte(16); // user error severity
-        try self.number(units, 2);
-        try self.unicode(message);
-        try self.byte(0); // server
-        try self.byte(0); // procedure
-        try self.number(1, 4); // line
-        try self.doneToken(completion, 2, 0);
-    }
-
-    fn failure(self: *Writer, code: u32, message: []const u8) Error!void {
-        return self.failureToken(code, message, 0xfd);
-    }
-
-    fn transaction(self: *Writer, kind: u8) Error!void {
-        try self.byte(0xe3); // ENVCHANGE
-        try self.number(11, 2);
-        try self.byte(kind);
-        if (kind == 8) {
-            try self.byte(8);
-            try self.number(1, 8);
-            try self.byte(0);
-        } else {
-            try self.byte(0);
-            try self.byte(8);
-            try self.number(1, 8);
-        }
-    }
+/// Parameters a `SELECT @a = ..., @b = ...` assigns, in column order.
+const Targets = struct { items: [64]u16 = undefined, count: usize = 0 };
+/// Variables of a statement that nobody declared, in order of appearance.
+const Undeclared = struct {
+    names: [max_parameters]struct { start: u32, len: u16 } = undefined,
+    count: usize = 0,
 };
 
 pub fn Session(comptime DB: type) type {
@@ -323,12 +235,113 @@ pub fn Session(comptime DB: type) type {
         message: [max_request_bytes]u8 = undefined,
         message_len: usize = 0,
         message_type: u8 = 0,
-        next_packet_id: u8 = 0,
-        query: [max_request_bytes]u8 = undefined,
-        rpc_values: [max_request_bytes]u8 = undefined,
-        rpc_expanded: [max_request_bytes]u8 = undefined,
+        /// The message outgrew `message`: its rest is dropped and refused.
+        message_dropped: bool = false,
+        /// The text of the batch or of the RPC's statement.
+        query: [max_batch_bytes]u8 = undefined,
+        /// Parameter names (their declarations), then their literals.
+        ///
+        /// While a T-SQL runner has a text at hand it keeps its variables and
+        /// the texts of procedures here, and the engine's statement in
+        /// rpc_expanded (frontBuffers). The two uses never meet: the codec
+        /// reads names and literals before the runner's first step only
+        /// (startFront copies them to `scratch`), and between that step and
+        /// the runner's end it writes neither. Afterwards names and values of
+        /// output parameters are read from the runner (`front_ran`), before
+        /// the next call or batch begins.
+        rpc_values: [max_batch_bytes]u8 = undefined,
+        /// The statement at hand with its parameters' values.
+        rpc_expanded: [max_statement_bytes]u8 = undefined,
         rpc_parameters: [max_parameters]Parameter = undefined,
+        /// Values that came in chunks, cursor commands, value formatting,
+        /// column origins, the T-SQL runner's working memory: one at a time.
+        scratch: [scratch_bytes]u8 align(8) = undefined,
+        prepared: prepared.Store = .{},
         result: DB.Result = .{},
+        columns: results.Columns(DB) = .{},
+        /// Whether `scratch` holds the origins of the columns at hand.
+        origin_use: OriginUse = .none,
+
+        front: Front = .{},
+        front_event: FrontEvent = if (has_front_end) undefined else {},
+        front_held: ?Held = null,
+        /// The rows at hand are the runner's.
+        front_rows: bool = false,
+        /// The runner has the parameters of the request at hand.
+        front_ran: bool = false,
+        /// A transaction ended and SET CURSOR_CLOSE_ON_COMMIT is ON.
+        cursors_due: bool = false,
+        /// The line of the request the runner's text begins on.
+        front_line: u32 = 1,
+        /// The runner lets other sessions run before it goes on.
+        pausing: bool = false,
+
+        // The request at hand.
+        work: Work = .none,
+        phase: Phase = .statement,
+        /// This step ended the work without an answer (more packets, or
+        /// the client's Attention, follow).
+        quiet: bool = false,
+        /// Packet id of the answer's next packet.
+        response_id: u8 = 1,
+        /// `query[0..body_len]` and the byte its next statement starts at.
+        body_len: usize = 0,
+        position: usize = 0,
+        /// The whole text is one unit for the engine (settings.procedural).
+        whole: bool = false,
+        parameter_count: usize = 0,
+        /// The parameters are the batch's DECLAREd variables: their names
+        /// are in `query`, not in `rpc_values`.
+        declared_in_query: bool = false,
+        declared_done: usize = 0,
+        /// The statement text the engine ran: rpc_expanded[0..text_len], or
+        /// query[text_start..][0..text_len].
+        text_expanded: bool = false,
+        text_start: usize = 0,
+        text_len: usize = 0,
+        targets: Targets = .{},
+        /// The RPC request: bytes of `message` and the next RPC in them.
+        request_len: usize = 0,
+        rpc_position: usize = 0,
+        call: Call = .{},
+        /// The rows are a server cursor's: each ends with ROWSTAT.
+        cursor_rows: bool = false,
+        streaming: bool = false,
+        last_batch: bool = true,
+        row: usize = 0,
+        sent: u64 = 0,
+        notices_due: bool = false,
+        /// The last DONE promised more, or none was sent yet.
+        open_done: bool = true,
+        problem: Problem = .{},
+        problem_text: [2048]u8 = undefined,
+        bulk: Bulk = .{},
+        bulk_columns: bulk_load.Columns = .{},
+
+        // The session.
+        /// The client knows of an open transaction, under `descriptor`.
+        transaction_told: bool = false,
+        descriptor: u64 = 0,
+        /// The open transaction's end is a rollback, not a commit.
+        rolled_back: bool = false,
+        /// BEGIN TRAN inside a transaction only counts (@@TRANCOUNT - 1).
+        nesting: u32 = 0,
+        nocount: bool = false,
+        /// SET FMTONLY ON: statements answer with their columns only.
+        format_only: bool = false,
+        /// SET NO_BROWSETABLE ON: answers name tables and keys.
+        browse: bool = false,
+        text_size: usize = 0x7fffffff,
+        close_cursors: bool = false,
+        /// The client reads VARCHAR as UTF-8 (UTF8_SUPPORT).
+        utf8: bool = false,
+        /// The client asked for the running statement's cancellation; its
+        /// Attention packet is still in the input.
+        attention: bool = false,
+        /// A request ended for its Attention packet, which is still to be
+        /// read: its message was not ended.
+        unfinished: bool = false,
+        reset_done: bool = false,
 
         /// `self.* = .{}` without embedding the session's default image
         /// (DB.mem_init, the engine's sql.mem_init; doubles assign `.{}`).
@@ -382,6 +395,36 @@ pub fn Session(comptime DB: type) type {
             return self.state == .prelogin and self.message_len == 0 and self.encryption == .offered;
         }
 
+        /// PRELOGIN and LOGIN7 did not complete within the server's time
+        /// limit: one ERROR token under the number SQL Server logs for a
+        /// login that timed out (17830). The session is closed; the owner
+        /// sends the packet and closes the connection.
+        pub fn loginTimeout(self: *Self, out: []u8) Error!usize {
+            if (self.state != .prelogin and self.state != .login) return error.InvalidState;
+            var writer: Writer = .{ .out = out, .packet_size = self.packet_size };
+            try writer.open();
+            try writer.failure(17830, "The login did not complete within the server's login time limit; the connection has been closed.");
+            writer.seal(true);
+            self.state = .closed;
+            // A partly received LOGIN7 holds the obfuscated password.
+            std.crypto.secureZero(u8, self.message[0..self.message_len]);
+            self.message_len = 0;
+            return writer.pos;
+        }
+
+        /// The answer at hand is not complete: call handle() again as soon
+        /// as its output buffer has room, without waiting for input.
+        pub fn continuing(self: *const Self) bool {
+            return self.work != .none or self.attention;
+        }
+
+        /// The owner saw an Attention packet behind the request that is
+        /// running or parked and cancels it (Connection.requestCancel).
+        /// The packet itself still goes through handle().
+        pub fn noteAttention(self: *Self) void {
+            if (self.work != .none) self.attention = true;
+        }
+
         fn prelogin(self: *Self, source: []const u8, writer: *Writer, reply: *Reply) Error!bool {
             var position: usize = 0;
             var encryption: u8 = 2;
@@ -433,11 +476,15 @@ pub fn Session(comptime DB: type) type {
             return close;
         }
 
+        const Features = struct { federated: bool = false, utf8: bool = false };
+
         /// Walk LOGIN7's FeatureExt block (MS-TDS 2.2.6.4): ibExtension points
         /// to a DWORD offset of FEATUREEXT entries (id, DWORD length, data)
-        /// ending in 0xFF. Report whether FEDAUTH (0x02) is among them; other
-        /// features go unacknowledged, which tells the client they are off.
-        fn requestsFedAuth(source: []const u8) Error!bool {
+        /// ending in 0xFF. Report FEDAUTH (0x02) and UTF8_SUPPORT (0x0A);
+        /// other features go unacknowledged, which tells the client they
+        /// are off.
+        fn loginFeatures(source: []const u8) Error!Features {
+            var found: Features = .{};
             const pointer: usize = @intCast(le(source[56..58]));
             if (@as(usize, @intCast(le(source[58..60]))) < 4 or pointer < 94 or pointer > source.len - 4) return error.MalformedPacket;
             var at: usize = @intCast(le(source[pointer..][0..4]));
@@ -445,11 +492,12 @@ pub fn Session(comptime DB: type) type {
             while (true) {
                 if (at >= source.len) return error.MalformedPacket;
                 const feature = source[at];
-                if (feature == 0xff) return false;
+                if (feature == 0xff) return found;
                 if (source.len - at < 5) return error.MalformedPacket;
                 const length: usize = @intCast(le(source[at + 1 ..][0..4]));
                 if (length > source.len - at - 5) return error.MalformedPacket;
-                if (feature == 0x02) return true;
+                if (feature == 0x02) found.federated = true;
+                if (feature == 0x0a) found.utf8 = true;
                 at += 5 + length;
             }
         }
@@ -498,10 +546,13 @@ pub fn Session(comptime DB: type) type {
         fn login(self: *Self, db: *DB, source: []const u8, writer: *Writer) Error!bool {
             if (source.len < 94 or le(source[0..4]) != source.len) return error.MalformedPacket;
             const version: u32 = @intCast(le(source[4..8]));
+            // A strict (TDS 8.0) login names version 8.0 and is 7.4 in all
+            // that follows.
+            const strict = version == 0x08000000 and self.encryption == .strict;
             switch (version) {
                 0x72090002, 0x730a0003, 0x730b0003, 0x74000004 => {},
-                else => {
-                    try writer.failure(18456, "RAMSQL supports TDS 7.2 through 7.4");
+                else => if (!strict) {
+                    try writer.failure(18456, "RAMSQL supports TDS 7.2 through 7.4, and 8.0 on a strict connection");
                     return true;
                 },
             }
@@ -511,8 +562,9 @@ pub fn Session(comptime DB: type) type {
             // password change; OptionFlags3 0x10 (fExtension) only announces a
             // FeatureExt block, where FEDAUTH is the federated login.
             const extension = source[27] & 0x10 != 0;
+            const features: Features = if (extension) try loginFeatures(source) else .{};
             const integrated = source[25] & 0x80 != 0 or source[27] & 0x01 != 0 or le(source[80..82]) != 0 or le(source[90..94]) != 0 or
-                (try loginField(source, 86)).len != 0 or (extension and try requestsFedAuth(source));
+                (try loginField(source, 86)).len != 0 or features.federated;
             const password = try loginField(source, 44);
             if (self.auth == null and (integrated or password.len != 0)) {
                 try writer.failure(18456, "RAMSQL local trust requires empty password; integrated and federated authentication are unavailable");
@@ -553,16 +605,25 @@ pub fn Session(comptime DB: type) type {
                     },
                 }
             }
-            if (database.len != 0 and !unicodeEqual(database, "ramsql")) {
-                try writer.failure(4060, "Unknown database; use ramsql");
+            if (database.len != 0 and !unicodeEqual(database, database_name)) {
+                try writer.failure(4060, "Unknown database; use " ++ database_name);
                 return true;
             }
             // As SQL Server: 0 asks for the server default; other sizes are
             // clamped to 512..32767 and the chosen size is reported below.
             const requested: u64 = le(source[8..12]);
             const packet_size: usize = if (requested == 0) 4096 else @intCast(std.math.clamp(requested, 512, 32767));
-            self.version = version;
+            self.version = if (strict) 0x74000004 else version;
             self.packet_size = packet_size;
+            self.utf8 = features.utf8;
+            // DB_NAME() and USE know the database by its name here.
+            if (comptime @hasDecl(DB, "startupParameter")) db.startupParameter("database", database_name) catch {};
+            // HOST_NAME() and APP_NAME().
+            if (comptime has_front_end) inline for (.{ .{ 36, "workstation" }, .{ 48, "application" } }) |item| {
+                var buffer: [512]u8 = undefined;
+                const field = try loginField(source, item[0]);
+                if (fromUtf16(field[0..@min(field.len, 256)], &buffer)) |text| @field(self.front, item[1]).set(text) else |_| {}
+            };
             // Keep this login response within the original 4096-byte packet.
             try writer.byte(0xad);
             try writer.number(22, 2); // fixed 10 + 6 UTF-16 product characters
@@ -571,29 +632,27 @@ pub fn Session(comptime DB: type) type {
             try writer.byte(6);
             try writer.unicode("RAMSQL");
             try writer.bytes(&.{ 16, 0, 0, 0 });
-            // Database ENVCHANGE, with both lengths in Unicode characters.
-            try writer.byte(0xe3);
-            try writer.number(15, 2);
-            try writer.byte(1);
-            try writer.byte(6);
-            try writer.unicode("ramsql");
+            try writer.change(1, database_name, "");
+            try writer.message(0xab, 5701, 2, 0, "Changed database context to '" ++ database_name ++ "'.", 1);
+            try writer.change(2, "us_english", "");
+            try writer.message(0xab, 5703, 1, 0, "Changed language setting to us_english.", 1);
+            // The server's collation (ENVCHANGE 7), as bytes.
+            try writer.bytes(&.{ 0xe3, 8, 0, 7, 5 });
+            try writer.bytes(&wire.collation);
             try writer.byte(0);
             // Packet-size ENVCHANGE (type 4), new then old size in characters.
-            {
-                var new_text: [10]u8 = undefined;
-                var old_text: [10]u8 = undefined;
-                const new_size = std.fmt.bufPrint(&new_text, "{d}", .{packet_size}) catch unreachable;
-                const old_size = std.fmt.bufPrint(&old_text, "{d}", .{requested}) catch unreachable;
-                try writer.byte(0xe3);
-                try writer.number(3 + 2 * (new_size.len + old_size.len), 2);
-                try writer.byte(4);
-                try writer.byte(@intCast(new_size.len));
-                try writer.unicode(new_size);
-                try writer.byte(@intCast(old_size.len));
-                try writer.unicode(old_size);
+            var new_text: [10]u8 = undefined;
+            var old_text: [10]u8 = undefined;
+            const new_size = std.fmt.bufPrint(&new_text, "{d}", .{packet_size}) catch unreachable;
+            const old_size = std.fmt.bufPrint(&old_text, "{d}", .{requested}) catch unreachable;
+            try writer.change(4, new_size, old_size);
+            // FEATUREEXTACK: UTF8_SUPPORT is on; every other requested
+            // extension is off.
+            if (extension) {
+                try writer.byte(0xae);
+                if (features.utf8) try writer.bytes(&.{ 0x0a, 1, 0, 0, 0, 1 });
+                try writer.byte(0xff);
             }
-            // FEATUREEXTACK with no features: every requested extension is off.
-            if (extension) try writer.bytes(&.{ 0xae, 0xff });
             try writer.done(0, 0);
             self.state = .ready;
             return false;
@@ -626,172 +685,1157 @@ pub fn Session(comptime DB: type) type {
             return if (@hasDecl(DB, "transactionStatus")) db.transactionStatus() else 'I';
         }
 
-        fn notifyTransaction(writer: *Writer, before: u8, after: u8, rollback: bool) Error!void {
-            if (before == 'I' and after != 'I') try writer.transaction(8) else if (before != 'I' and after == 'I') try writer.transaction(if (rollback) 10 else 9);
+        fn blockedError(err: anyerror) bool {
+            return err == error.WouldBlock;
         }
 
-        fn isRollback(source: []const u8) bool {
-            var position: usize = 0;
-            while (position < source.len and (source[position] == ' ' or source[position] == '\t' or source[position] == '\r' or source[position] == '\n')) position += 1;
-            const word = "rollback";
-            if (source.len - position < word.len) return false;
-            for (word, 0..) |byte, index| {
-                const actual = source[position + index];
-                if (actual != byte and actual != byte - 32) return false;
+        // ---- what the engine offers ---------------------------------------
+
+        const has_streams = @hasDecl(DB, "executeStreaming") and @hasDecl(DB, "nextResultBatchFor") and @hasDecl(DB, "finishResultStream");
+        const has_transactions = @hasDecl(DB, "beginTransaction") and @hasDecl(DB, "commitTransaction") and @hasDecl(DB, "rollbackTransaction");
+        const has_reports = @hasDecl(DB, "errorReport") and @hasDecl(DB, "ErrorReport") and DB.ErrorReport != void;
+        const has_notices = @hasDecl(DB, "takeNotice");
+        const has_copy = @hasDecl(DB, "copyBeginWith") and @hasDecl(DB, "copyRow") and @hasDecl(DB, "copyEnd");
+        const has_cursors = @hasDecl(DB, "describeCursor");
+        /// The connection has a T-SQL front end (DB.runs_tsql): a runner,
+        /// DB.TsqlRunner, that takes batches, sp_executesql's statements
+        /// and procedure calls and tells what they do event by event
+        /// (core/sql/tsql_runner.sig). It owns variables, BEGIN/COMMIT TRAN
+        /// nesting, SET options and stored procedures. Without it the text
+        /// is the engine's own SQL with its SQL Server additions.
+        /// `execute` takes the engine's SQL either way.
+        const has_front_end = @hasDecl(DB, "runs_tsql") and DB.runs_tsql;
+        const Front = if (has_front_end) DB.TsqlRunner else struct {};
+        const FrontEvent = if (has_front_end) @typeInfo(@typeInfo(@TypeOf(Front.next)).@"fn".return_type.?).error_union.payload else void;
+        const literal_names: types.Names = .engine;
+        const scratch_bytes = if (has_front_end) @max(131072, @sizeOf(Front.Scratch)) else 131072;
+
+        const Origins = origin_data.Origins(@typeInfo(@FieldType(DB.Result, "column_types")).array.len);
+
+        fn originStore(self: *Self) *Origins {
+            comptime if (@sizeOf(Origins) > scratch_bytes or @alignOf(Origins) > 8) @compileError("the column origins do not fit in the session's scratch");
+            return @ptrCast(@alignCast(&self.scratch));
+        }
+
+        /// Asks the engine where the columns of `text` come from. It binds
+        /// the statement for that, so only answers that say it ask; see
+        /// tds_origins.sig. The answer stays in `scratch` until the
+        /// metadata is written.
+        fn originate(self: *Self, db: *DB, text: []const u8, use: OriginUse) void {
+            self.origin_use = .none;
+            if (comptime !@hasDecl(DB, "columnOrigins")) return;
+            const store = self.originStore();
+            store.clear();
+            db.columnOrigins(text, store, Origins.take);
+            self.origin_use = use;
+        }
+
+        /// The origins of the result at hand, when the engine named them.
+        fn knownOrigins(self: *Self) ?*const Origins {
+            if (self.origin_use == .none) return null;
+            const store = self.originStore();
+            return if (store.known(self.columns.count)) store else null;
+        }
+
+        /// Puts the origins into the planned columns' flags.
+        fn flagColumns(self: *Self) void {
+            const known = self.knownOrigins();
+            for (self.columns.items[0..self.columns.count], 0..) |*column, index| {
+                if (known) |store| column.flags = store.flags(index, self.origin_use == .tables);
+                // RAMSQL's server cursors are read only.
+                if (self.cursor_rows) column.flags &= ~(origin_data.Flag.read_write | origin_data.Flag.unknown);
             }
+        }
+
+        fn parked(db: *DB) bool {
+            return if (comptime @hasDecl(DB, "blocked")) db.blocked() else false;
+        }
+
+        fn valueSession(db: *DB) @TypeOf(DB.Result.default_session) {
+            return if (comptime @hasDecl(DB, "valueSession")) db.valueSession() else DB.Result.default_session;
+        }
+
+        /// Runs a command of the codec's own, written in PostgreSQL's SQL.
+        fn internal(self: *Self, db: *DB, text: []const u8) anyerror!void {
+            if (comptime !@hasField(DB, "dialect")) return db.execute(text, &self.result);
+            const dialect = db.dialect;
+            db.dialect = .postgres;
+            defer db.dialect = dialect;
+            try db.execute(text, &self.result);
+        }
+
+        fn streamActive(db: *DB) bool {
+            return if (comptime has_streams) db.resultStreamActive() else false;
+        }
+
+        fn closeStream(self: *Self, db: *DB) void {
+            if (comptime has_streams) db.closeResultStream();
+            self.streaming = false;
+        }
+
+        fn wireOptions(self: *const Self) results.Options {
+            const text_size: usize = if (comptime has_front_end) @intCast(@max(0, self.front.text_size)) else self.text_size;
+            return .{ .version = self.version, .utf8 = self.utf8, .text_size = text_size };
+        }
+
+        fn quietCounts(self: *const Self) bool {
+            return if (comptime has_front_end) self.front.nocount else self.nocount;
+        }
+
+        fn closesCursors(self: *const Self) bool {
+            return if (comptime has_front_end) self.front.close_cursors else self.close_cursors;
+        }
+
+        // ---- failures -----------------------------------------------------
+
+        /// Takes down an error of the codec's own under a SQL Server number.
+        fn note(self: *Self, number: u32, class: u8, state: u8, comptime format: []const u8, arguments: anytype) void {
+            const text = std.fmt.bufPrint(&self.problem_text, format, arguments) catch blk: {
+                const short = "The request is not supported.";
+                @memcpy(self.problem_text[0..short.len], short);
+                break :blk self.problem_text[0..short.len];
+            };
+            self.problem = .{ .number = number, .class = class, .state = state, .length = text.len };
+        }
+
+        fn refuse(self: *Self, number: u32, class: u8, state: u8, comptime format: []const u8, arguments: anytype) error{Refused} {
+            self.note(number, class, state, format, arguments);
+            return error.Refused;
+        }
+
+        /// Whether SQL Server goes on with the batch after this error (it
+        /// ends the statement only). Inside a transaction the engine's
+        /// failed scope refuses the rest anyway, so the batch ends there.
+        fn statementOnly(number: u32) bool {
+            return switch (number) {
+                515, 547, 2627, 2628, 8115, 8134 => true,
+                else => false,
+            };
+        }
+
+        /// Takes down `err` of the statement `text`, whose first line is
+        /// line `line` of the request; the next step reports it. The text
+        /// is copied: another session may run before it is written.
+        fn fail(self: *Self, db: *DB, err: anyerror, text: []const u8, line: u32) void {
+            self.stopFront(db);
+            self.closeStream(db);
+            if (err == error.QueryCanceled and self.attention) {
+                // The client asked for this; its Attention packet is next
+                // in the input and gets the answer.
+                self.endWork();
+                self.quiet = true;
+                self.unfinished = true;
+                return;
+            }
+            if (err != error.Refused) {
+                const entry = errors.lookup(err);
+                var message: []const u8 = "";
+                var detail: []const u8 = "";
+                var position: usize = 0;
+                if (comptime has_reports) if (db.errorReport(err)) |report| {
+                    message = report.text(.message);
+                    detail = report.text(.detail);
+                    position = report.position;
+                };
+                const described = errors.describe(entry, err, message, detail, &self.problem_text);
+                self.problem = .{
+                    .number = entry.number,
+                    .class = entry.class,
+                    .state = entry.state,
+                    .length = described.len,
+                    .line = line + errors.lineOf(text, position) - 1,
+                };
+            } else self.problem.line = line;
+            const in_text = !self.cursor_rows and (self.phase == .statement or self.phase == .result or self.phase == .rows);
+            self.problem.ends = !(in_text and statementOnly(self.problem.number) and txStatus(db) == 'I');
+            self.notices_due = has_notices;
+            self.phase = .problem;
+        }
+
+        fn endWork(self: *Self) void {
+            if (self.work == .rpc) {
+                self.format_only = self.call.format_only;
+                self.browse = self.call.browse;
+            }
+            self.work = .none;
+            self.message_len = 0;
+            self.request_len = 0;
+            self.parameter_count = 0;
+        }
+
+        // ---- the parts of an answer ---------------------------------------
+
+        fn doneKind(self: *const Self) u8 {
+            return if (self.work == .rpc) 0xff else 0xfd;
+        }
+
+        fn moreText(self: *const Self) bool {
+            return settings.skipEmpty(self.query[0..self.body_len], self.position) != self.body_len;
+        }
+
+        /// A statement's DONE. The change of state comes last: a step whose
+        /// output does not fit runs again.
+        fn statementDone(self: *Self, writer: *Writer, flags: u16, command: u16, count: u64) Error!void {
+            const more = self.work == .rpc or self.moreText();
+            try writer.doneCommand(self.doneKind(), flags | (if (more) wire.done_more else 0), command, count);
+            self.open_done = more;
+        }
+
+        /// Tells the client about a transaction that began or ended. True:
+        /// something was written (one step of its own).
+        fn tellTransaction(self: *Self, db: *DB, writer: *Writer) Error!bool {
+            const open = txStatus(db) != 'I';
+            if (open == self.transaction_told) {
+                if (!open) self.rolled_back = false;
+                return false;
+            }
+            if (open) {
+                try writer.transaction(8, self.descriptor + 1);
+                self.descriptor += 1;
+            } else {
+                try writer.transaction(if (self.rolled_back) 10 else 9, self.descriptor);
+                self.nesting = 0;
+                self.rolled_back = false;
+            }
+            self.transaction_told = open;
             return true;
         }
 
-
-        fn textify(self: *const Self, db: *DB, result: *DB.Result) anyerror!void {
-            if (!@hasDecl(DB.Result, "textify")) return;
-            const session = if (@hasDecl(DB, "valueSession")) db.valueSession() else DB.Result.default_session;
-            if (@hasDecl(DB.Result, "textifyWithDate")) {
-                if (self.version >= 0x730a0003) return result.textifyWithDate(session);
-            }
-            try result.textify(session);
-        }
-
-        /// MS-TDS DATE uses Gregorian days after 0001-01-01. SQL's DATE
-        /// field uses signed days after 2000-01-01 and includes infinities.
-        fn dateDays(days: i32) Error!u32 {
-            const ordinal = @as(i64, days) + 730119;
-            if (ordinal < 0 or ordinal > 3652058) return error.UnsupportedValue;
-            return @intCast(ordinal);
-        }
-
-        fn fixedInt4(self: *const Self, column: usize) bool {
-            if (!@hasField(DB.Result, "non_null_columns")) return false;
-            return self.result.column_types[column] == .integer32 and self.result.non_null_columns.isSet(column);
-        }
-
-        fn results(self: *Self, writer: *Writer, completion: u8) Error!void {
-            // Validate all text before writing COLMETADATA, so encoding errors
-            // produce a complete ERROR/DONE response instead of partial rows.
-            for (0..self.result.column_count) |column| {
-                if (try utf16Length(self.result.column_names[column].slice()) > 255) return error.UnsupportedValue;
-            }
-            for (0..self.result.row_count) |row_index| {
-                for (self.result.row(row_index)[0..self.result.column_count], 0..) |*cell, column| {
-                    if (self.fixedInt4(column) and
-                        (cell.* != .integer or cell.integer < -2147483648 or cell.integer > 2147483647))
-                        return error.UnsupportedValue;
-                    switch (cell.*) {
-                        .text => |*value| if (try utf16Length(value.slice()) > 32767) return error.UnsupportedValue,
-                        .date => |value| { _ = try dateDays(value); },
-                        else => {},
-                    }
-                }
-            }
-            if (self.result.column_count != 0) {
-                try writer.byte(0x81);
-                try writer.number(self.result.column_count, 2);
-                for (0..self.result.column_count) |column| {
-                    const fixed_int4 = self.fixedInt4(column);
-                    try writer.number(0, 4); // usertype (TDS 7.2+)
-                    try writer.number(if (fixed_int4) 0 else 1, 2); // fNullable
-                    switch (self.result.column_types[column]) {
-                        .integer => {
-                            try writer.byte(0x26);
-                            try writer.byte(8);
-                        }, // INTN/BIGINT
-                        .integer32 => {
-                            if (fixed_int4) {
-                                try writer.byte(0x38); // INT4
-                            } else {
-                                try writer.byte(0x26); // INTN
-                                try writer.byte(4);
-                            }
-                        },
-                        .boolean => {
-                            try writer.byte(0x68);
-                            try writer.byte(1);
-                        }, // BITN
-                        .date => try writer.byte(0x28), // DATENTYPE has no metadata length
-                        else => {
-                            try writer.byte(0xe7); // NVARCHAR
-                            try writer.number(65534, 2);
-                            try writer.bytes(&.{ 9, 4, 0xd0, 0, 0x34 }); // SQL_Latin1_General_CP1_CI_AS
-                        },
-                    }
-                    const name = self.result.column_names[column].slice();
-                    try writer.byte(@intCast(try utf16Length(name)));
-                    try writer.unicode(name);
-                }
-                for (0..self.result.row_count) |row_index| {
-                    try writer.byte(0xd1);
-                    for (self.result.row(row_index)[0..self.result.column_count], 0..) |*cell, column| switch (cell.*) {
-                        .null_value => switch (self.result.column_types[column]) {
-                            .integer, .integer32, .boolean, .date => try writer.byte(0),
-                            else => try writer.number(0xffff, 2),
-                        },
-                        .integer => |value| {
-                            if (self.result.column_types[column] == .integer32) {
-                                if (!self.fixedInt4(column)) try writer.byte(4);
-                                try writer.number(@bitCast(value), 4);
-                            } else {
-                                try writer.byte(8);
-                                try writer.number(@bitCast(value), 8);
-                            }
-                        },
-                        .boolean => |value| {
-                            try writer.byte(1);
-                            try writer.byte(if (value) 1 else 0);
-                        },
-                        .date => |value| {
-                            try writer.byte(3);
-                            try writer.number(try dateDays(value), 3);
-                        },
-                        .text => |*value| {
-                            try writer.number((try utf16Length(value.slice())) * 2, 2);
-                            try writer.unicode(value.slice());
-                        },
-                        // textify() rendered every other type as text; a cell
-                        // that disagrees with its column is an engine bug,
-                        // not UB (B12 wave 7, RB-10).
-                        else => return error.UnsupportedValue,
-                    };
-                }
-            }
-            const create_table = if (@hasField(DB.Result, "command")) self.result.command == .create_table else false;
-            const count_flag: u16 = if (self.result.column_count == 0 and create_table) 0 else 0x10;
-            const rows = if (self.result.column_count == 0) self.result.affected_rows else self.result.row_count;
-            try writer.doneToken(completion, count_flag | (if (completion == 0xff) @as(u16, 1) else 0), rows);
-        }
-
-        fn batch(self: *Self, db: *DB, source: []const u8, writer: *Writer) Error!void {
-            const text = try allHeaders(source);
-            const query = fromUtf16(text, &self.query) catch |err| {
-                return writer.failure(102, @errorName(err));
-            };
-            if (query.len == 0) return writer.done(0, 0);
-            if (takeBatchWord(trimSpace(query), "DECLARE") != null) return self.variableBatch(db, query, writer);
-            return self.batchQuery(db, query, writer);
-        }
-
-        fn batchQuery(self: *Self, db: *DB, query: []const u8, writer: *Writer) Error!void {
-            const before = txStatus(db);
-            if (db.execute(query, &self.result)) |_| {
-                try notifyTransaction(writer, before, txStatus(db), isRollback(query));
-                self.textify(db, &self.result) catch |err| return writer.failure(245, @errorName(err));
-                self.results(writer, 0xfd) catch |err| {
+        /// The engine's notices as INFO tokens. True: written.
+        fn tellNotices(self: *Self, db: *DB, writer: *Writer) Error!bool {
+            if (comptime !has_notices) return false;
+            if (!self.notices_due) return false;
+            if (writer.pos > 8 and writer.out.len - writer.pos < notice_room) return error.BufferTooSmall;
+            while (db.takeNotice()) |notice| {
+                // PRINT and informational messages have number 0.
+                writer.message(0xab, 0, 1, if (notice.level == .warning) 10 else 0, notice.message, 1) catch |err| {
                     if (err == error.BufferTooSmall) return err;
-                    try writer.failure(245, @errorName(err));
                 };
-            } else |err| if (blockedError(err)) return error.WouldBlock else try writer.failure(switch (err) {
-                error.TableNotFound => 208,
-                error.ColumnNotFound => 207,
-                error.PrimaryKeyViolation => 2627,
-                error.NotNullViolation => 515,
-                error.DatabaseBusy => 1222,
-                error.InvalidRowCountInLimit => 1014,
-                error.IntegerOverflow => 8115,
-                error.DatetimeFieldOverflow => 517,
-                else => 102,
-            }, @errorName(err));
+            }
+            self.notices_due = false;
+            return true;
         }
 
-        fn intInitializer(token: []const u8) DeclarationError!RpcValue {
+        const Completion = struct { command: u16, counted: bool };
+
+        /// The statement's token number (CurCmd) and whether it counts rows.
+        fn completion(self: *const Self) Completion {
+            if (comptime !@hasField(DB.Result, "command")) return .{ .command = 0, .counted = true };
+            return switch (self.result.command) {
+                .select, .fetch => .{ .command = 0xc1, .counted = true },
+                .create_table_as => .{ .command = 0xc2, .counted = true },
+                .insert => .{ .command = 0xc3, .counted = true },
+                .delete => .{ .command = 0xc4, .counted = true },
+                .update => .{ .command = 0xc5, .counted = true },
+                .merge => .{ .command = 0x117, .counted = true },
+                .copy => .{ .command = 0xf0, .counted = true },
+                .create_table => .{ .command = 0xc6, .counted = false },
+                .drop_table => .{ .command = 0xc7, .counted = false },
+                .begin => .{ .command = 0xd4, .counted = false },
+                .commit => .{ .command = 0xd5, .counted = false },
+                .rollback => .{ .command = 0xd2, .counted = false },
+                else => .{ .command = 0, .counted = false },
+            };
+        }
+
+        fn finishStatement(self: *Self, writer: *Writer) Error!void {
+            const with_rows = self.columns.count != 0;
+            const what = self.completion();
+            const count: u64 = if (with_rows) self.sent else self.result.affected_rows;
+            const counted = (with_rows or what.counted) and !self.quietCounts();
+            try self.statementDone(writer, if (counted) wire.done_count else 0, what.command, if (counted) count else 0);
+            if (self.cursor_rows) {
+                // A cursor read tells where the engine's cursor stands.
+                if (self.call.procedure == .cursorfetch) if (self.prepared.findCursor(self.call.cursor orelse 0)) |cursor| {
+                    const asked = self.call.window.count;
+                    cursor.at = if (asked != 0 and self.sent == @as(u64, @intCast(asked))) self.call.window.first + asked - 1 else null;
+                };
+                self.cursor_rows = false;
+                self.phase = .finish;
+            } else self.phase = .statement;
+        }
+
+        fn writeResult(self: *Self, db: *DB, writer: *Writer) Error!void {
+            if (try self.tellTransaction(db, writer)) return;
+            if (try self.tellNotices(db, writer)) return;
+            self.columns.plan(&self.result, self.wireOptions());
+            if (self.columns.count == 0) return self.finishStatement(writer);
+            self.flagColumns();
+            if (self.cursor_rows and self.call.no_metadata) {
+                try writer.bytes(&.{ 0x81, 0xff, 0xff });
+            } else if (self.cursor_rows) {
+                try writer.byte(0x81);
+                try writer.number(self.columns.count + 1, 2);
+                for (self.columns.items[0..self.columns.count], 0..) |column, index| try results.writeColumn(writer, column, self.result.column_names[index].slice());
+                try results.writeColumn(writer, rowstat, "ROWSTAT");
+            } else try self.columns.writeMetadata(writer, &self.result);
+            if (self.knownOrigins()) |store| if (!self.cursor_rows or !self.call.no_metadata) {
+                if (self.origin_use == .tables) try store.writeTables(writer, db, &self.result, self.cursor_rows);
+                try store.writeOrder(writer);
+            };
+            self.origin_use = .none;
+            self.phase = .rows;
+        }
+
+        const rowstat: results.Column = .{ .kind = .int4, .nullable = false, .size = 4 };
+
+        fn writeNextRow(self: *Self, db: *DB, writer: *Writer) Error!void {
+            if (self.row < self.result.row_count) {
+                const mark = writer.*;
+                var options = self.wireOptions();
+                // ROWSTAT is not in NBCROW's bitmap: plain rows only.
+                if (self.cursor_rows) options.version = @min(options.version, results.version_7_3a);
+                self.columns.writeRow(writer, &self.result, self.row, valueSession(db), &self.scratch, options) catch |err| {
+                    if (err == error.BufferTooSmall) return error.BufferTooSmall;
+                    writer.* = mark;
+                    return self.fail(db, err, "", 1);
+                };
+                if (self.cursor_rows) try results.writeInteger(writer, rowstat, 1);
+                self.row += 1;
+                self.sent += 1;
+                return;
+            }
+            if (comptime has_front_end) if (self.front_rows) {
+                if (self.front.moreRows(db, self.frontScratch(), &self.result)) {
+                    self.row = 0;
+                    return;
+                }
+                self.front_rows = false;
+                self.phase = .front;
+                return;
+            };
+            if (self.streaming) {
+                if (!self.last_batch) return self.nextBatch(db) catch |err| self.fail(db, err, "", 1);
+                if (comptime has_streams) {
+                    self.streaming = false;
+                    const saved = self.openFront(db);
+                    const ended = db.finishResultStream(&self.result);
+                    closeFront(db, saved);
+                    ended catch |err| return self.fail(db, err, "", 1);
+                }
+            }
+            return self.finishStatement(writer);
+        }
+
+        fn nextBatch(self: *Self, db: *DB) anyerror!void {
+            if (comptime !has_streams) return error.UnsupportedStatement;
+            self.row = 0;
+            const saved = self.openFront(db);
+            defer closeFront(db, saved);
+            self.last_batch = try db.nextResultBatchFor(self.ranText(), &self.result, self.result.rowCapacity());
+        }
+
+        fn writeProblem(self: *Self, db: *DB, writer: *Writer) Error!void {
+            if (try self.tellTransaction(db, writer)) return;
+            if (try self.tellNotices(db, writer)) return;
+            const problem = self.problem;
+            try writer.message(0xaa, problem.number, problem.state, problem.class, self.problem_text[0..problem.length], problem.line);
+            if (self.work == .rpc) {
+                if (!problem.ends) {
+                    try writer.doneToken(0xff, wire.done_error | wire.done_more, 0);
+                    self.phase = .statement;
+                } else self.phase = .finish;
+                self.call.failed = true;
+                self.call.status = @intCast(@min(problem.number, 0x7fffffff));
+                self.cursor_rows = false;
+                return;
+            }
+            const more = self.work == .batch and !problem.ends and self.moreText();
+            try writer.done(wire.done_error | (if (more) wire.done_more else 0), 0);
+            self.open_done = false;
+            if (more) self.phase = .statement else self.endWork();
+        }
+
+        // ---- running statements -------------------------------------------
+
+        fn ranText(self: *const Self) []const u8 {
+            return if (self.text_expanded) self.rpc_expanded[0..self.text_len] else self.query[self.text_start..][0..self.text_len];
+        }
+
+        fn statementLine(self: *const Self, start: usize) u32 {
+            return errors.lineOf(self.query[0..self.body_len], start + 1);
+        }
+
+        /// Runs ranText() and prepares its result for the wire.
+        fn run(self: *Self, db: *DB, stream: bool) anyerror!void {
+            self.streaming = false;
+            self.last_batch = true;
+            self.row = 0;
+            self.sent = 0;
+            self.notices_due = has_notices;
+            if (comptime has_streams) {
+                if (stream) try db.executeStreaming(self.ranText(), &self.result) else try db.execute(self.ranText(), &self.result);
+            } else try db.execute(self.ranText(), &self.result);
+            if (comptime @hasField(DB.Result, "command")) {
+                if (self.result.command == .rollback) self.rolled_back = true;
+            }
+            if (streamActive(db)) {
+                self.streaming = true;
+                try self.nextBatch(db);
+            }
+        }
+
+        const Command = enum { begin, commit, rollback, select };
+
+        /// The result of a statement the codec ran itself.
+        fn commandDone(self: *Self, command: Command) void {
+            self.result.clear(0);
+            if (comptime @hasField(DB.Result, "command")) self.result.command = switch (command) {
+                .begin => .begin,
+                .commit => .commit,
+                .rollback => .rollback,
+                .select => .select,
+            };
+            self.phase = .result;
+        }
+
+        fn beginTransaction(self: *Self, db: *DB) anyerror!void {
+            if (comptime !has_transactions) return error.UnsupportedStatement;
+            if (comptime has_front_end) {
+                // The runner counts, and knows the isolation level.
+                const open = txStatus(db) != 'I';
+                if (!open) try self.internal(db, self.front.isolation.begin());
+                self.front.trancount = if (open) @max(1, self.front.trancount) + 1 else 1;
+                return;
+            }
+            if (txStatus(db) == 'I') {
+                try db.beginTransaction();
+                self.nesting = 0;
+            } else self.nesting += 1;
+        }
+
+        /// COMMIT TRAN. `outermost`: whatever the nesting count (transaction
+        /// manager requests of a driver).
+        fn commitTransaction(self: *Self, db: *DB) anyerror!void {
+            if (comptime !has_transactions) return error.UnsupportedStatement;
+            switch (txStatus(db)) {
+                'I' => return self.refuse(3902, 16, 1, "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.", .{}),
+                'E' => {
+                    // Never a commit that did not happen.
+                    self.rolled_back = true;
+                    try db.rollbackTransaction();
+                    return self.refuse(3930, 16, 1, "The current transaction cannot be committed: a statement of it failed. It was rolled back.", .{});
+                },
+                else => {},
+            }
+            if (comptime has_front_end) {
+                if (self.front.trancount > 1) {
+                    self.front.trancount -= 1;
+                    return;
+                }
+            } else if (self.nesting != 0) {
+                self.nesting -= 1;
+                return;
+            }
+            db.commitTransaction() catch |err| {
+                self.rolled_back = true;
+                return err;
+            };
+            if (self.closesCursors()) self.closeCursors(db);
+        }
+
+        fn rollbackTransaction(self: *Self, db: *DB) anyerror!void {
+            if (comptime !has_transactions) return error.UnsupportedStatement;
+            if (txStatus(db) == 'I') return self.refuse(3903, 16, 1, "The ROLLBACK TRANSACTION request has no corresponding BEGIN TRANSACTION.", .{});
+            self.rolled_back = true;
+            try db.rollbackTransaction();
+            if (self.closesCursors()) self.closeCursors(db);
+        }
+
+        fn closeCursors(self: *Self, db: *DB) void {
+            while (self.prepared.cursor_count != 0) self.closeCursor(db, self.prepared.cursors[0].handle);
+        }
+
+        fn closeCursor(self: *Self, db: *DB, number: i32) void {
+            var buffer: [64]u8 = undefined;
+            var used: usize = 0;
+            append(&buffer, &used, "CLOSE ") catch unreachable;
+            prepared.appendCursorName(&buffer, &used, number) catch unreachable;
+            // One a rollback already closed is gone.
+            self.internal(db, buffer[0..used]) catch {};
+            self.prepared.removeCursor(number);
+        }
+
+        fn setIsolation(self: *Self, db: *DB, level: settings.Isolation) anyerror!void {
+            try self.internal(db, switch (level) {
+                .read_uncommitted => "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+                .read_committed => "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                .repeatable_read, .snapshot => "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+                .serializable => "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            });
+        }
+
+        fn applySetting(self: *Self, db: *DB, action: settings.Action) anyerror!void {
+            switch (action) {
+                .accepted => {},
+                .nocount => |on| self.nocount = on,
+                .format_only => |on| self.format_only = on,
+                .no_browsetable => |on| self.browse = on,
+                .cursor_close_on_commit => |on| self.close_cursors = on,
+                .text_size => |bytes| self.text_size = bytes,
+                .refused => |reason| return self.refuse(40510, 16, 1, "{s}.", .{reason}),
+                .isolation => |level| try self.setIsolation(db, level),
+                .implicit_transactions => |on| {
+                    if (comptime !@hasDecl(DB, "setAutocommit") or !@hasField(DB, "autocommit")) return error.UnsupportedStatement;
+                    // Turning it off leaves an open transaction open.
+                    if (txStatus(db) == 'I') try db.setAutocommit(!on) else db.autocommit = !on;
+                },
+                .lock_timeout => |milliseconds| {
+                    // The engine's 0 waits for ever; SQL Server's does not wait.
+                    var buffer: [48]u8 = undefined;
+                    const value = if (milliseconds) |time| @max(time, 1) else 0;
+                    try self.internal(db, std.fmt.bufPrint(&buffer, "SET lock_timeout = {d}", .{value}) catch unreachable);
+                },
+                .date_order => |order| try self.internal(db, switch (order) {
+                    .mdy => "SET datestyle = 'ISO, MDY'",
+                    .dmy => "SET datestyle = 'ISO, DMY'",
+                    .ymd => "SET datestyle = 'ISO, YMD'",
+                }),
+            }
+        }
+
+        fn nextStatement(self: *Self, db: *DB) Error!void {
+            const source = self.query[0..self.body_len];
+            const start = settings.skipEmpty(source, self.position);
+            self.position = start;
+            if (start == source.len) {
+                self.phase = if (self.work == .rpc and !self.call.failed and self.wantsOutputs()) .outputs else .finish;
+                return;
+            }
+            self.nextStatementAt(db, source, start) catch |err| {
+                if (blockedError(err)) return error.WouldBlock;
+                self.fail(db, err, if (self.phase == .statement) self.ranText() else "", self.statementLine(start));
+            };
+        }
+
+        /// Moves `position` past the statement as soon as nothing can make
+        /// it run again (a lock wait runs the same text once more).
+        fn nextStatementAt(self: *Self, db: *DB, source: []const u8, start: usize) anyerror!void {
+            self.text_expanded = false;
+            self.text_start = start;
+            self.text_len = 0;
+            if (!parked(db)) self.origin_use = .none;
+            if (comptime has_front_end) {
+                // INSERT BULK is the wire's; all other T-SQL is the runner's.
+                if (bulk_load.isInsertBulk(source[start..])) return self.insertBulk(db, source, start);
+                self.position = source.len;
+                self.front_line = self.statementLine(start);
+                return self.startFront(db, source[start..], .run);
+            }
+            if (settings.parseSetting(source, start)) |setting| {
+                self.position = setting.end;
+                return self.applySetting(db, setting.action);
+            }
+            if (settings.useDatabase(source, start)) |use| {
+                self.position = use.end;
+                if (!equal(use.name, database_name)) return self.refuse(911, 16, 1, "Database '{s}' does not exist. Make sure that the name is entered correctly.", .{use.name});
+                return;
+            }
+            if (settings.unprepareCall(source, start)) |release| {
+                self.position = release.end;
+                if (!self.prepared.remove(release.handle)) return self.refuse(8179, 16, 2, "Could not find prepared statement with handle {d}.", .{release.handle});
+                return;
+            }
+            if (settings.transactionCount(source, start)) |end| {
+                self.position = end;
+                return self.countTransactions(db);
+            }
+            if (bulk_copy.collationsCall(source, start)) |call| {
+                self.position = call.end;
+                return self.tableCollations(db, call.name);
+            }
+            if (settings.conditionalControl(source, start)) |control| {
+                self.position = control.end;
+                if (txStatus(db) == 'I') return;
+                if (control.verb == .commit) try self.commitTransaction(db) else try self.rollbackTransaction(db);
+                return if (control.verb == .commit) self.commandDone(.commit) else self.commandDone(.rollback);
+            }
+            if (settings.plainControl(source, start)) |control| {
+                self.position = control.end;
+                switch (control.verb) {
+                    .begin => {
+                        try self.beginTransaction(db);
+                        self.commandDone(.begin);
+                    },
+                    .commit => {
+                        try self.commitTransaction(db);
+                        self.commandDone(.commit);
+                    },
+                    .rollback => {
+                        try self.rollbackTransaction(db);
+                        self.commandDone(.rollback);
+                    },
+                }
+                return;
+            }
+            if (self.format_only) return self.describeOnly(db, source, start);
+            if (bulk_load.isInsertBulk(source[start..])) return self.insertBulk(db, source, start);
+            const end = if (self.whole) source.len else if (self.browse) settings.optionEnd(source, start) else settings.statementEnd(source, start);
+            const text = trimSpace(source[start..end]);
+            self.runStatement(db, source, start, end, text) catch |err| {
+                if (!blockedError(err)) self.position = end;
+                return err;
+            };
+        }
+
+        /// The statement `text` at `start` of the batch, which ends at `end`.
+        fn runStatement(self: *Self, db: *DB, source: []const u8, start: usize, end: usize, text: []const u8) anyerror!void {
+            // FOR BROWSE is about the answer, not about the rows.
+            const statement = settings.withoutBrowse(text) orelse text;
+            if (self.parameter_count != 0) {
+                if (settings.assignment(source, start)) |verb| {
+                    if (self.whole) return self.refuse(40510, 16, 1, "Assigning a parameter inside a procedural batch is not supported.", .{});
+                    try self.assign(db, text, verb);
+                    self.position = end;
+                    return;
+                }
+                self.text_len = (try self.expand(statement, null, null)).len;
+                self.text_expanded = true;
+            } else {
+                if (statement.len > max_statement_bytes) return error.RequestTooLarge;
+                self.text_len = statement.len;
+            }
+            if ((self.browse or statement.len != text.len) and !parked(db)) self.originate(db, self.ranText(), .tables);
+            try self.run(db, true);
+            self.position = end;
+            self.phase = .result;
+        }
+
+        /// A statement under SET FMTONLY ON: its columns and no rows.
+        fn describeOnly(self: *Self, db: *DB, source: []const u8, start: usize) anyerror!void {
+            if (comptime !@hasDecl(DB, "describe")) return error.UnsupportedStatement;
+            self.position = settings.optionEnd(source, start);
+            const written = trimSpace(source[start..self.position]);
+            const statement = settings.withoutBrowse(written) orelse written;
+            const text = try self.expand(statement, null, null);
+            self.text_len = text.len;
+            self.text_expanded = true;
+            try db.describe(text, &self.result);
+            self.originate(db, text, if (self.browse or statement.len != written.len) .tables else .flags);
+            self.streaming = false;
+            self.last_batch = true;
+            self.row = self.result.row_count;
+            self.result.affected_rows = 0;
+            self.sent = 0;
+            self.notices_due = has_notices;
+            self.phase = .result;
+        }
+
+        /// The result of a statement the codec answers with a query of its
+        /// own becomes the statement's.
+        fn ownRows(self: *Self) void {
+            self.streaming = false;
+            self.last_batch = true;
+            self.row = if (self.format_only) self.result.row_count else 0;
+            self.sent = 0;
+            self.notices_due = has_notices;
+            self.phase = .result;
+        }
+
+        /// SELECT @@TRANCOUNT.
+        fn countTransactions(self: *Self, db: *DB) anyerror!void {
+            var count: u32 = 0;
+            if (txStatus(db) != 'I') count = self.nesting + 1;
+            var buffer: [48]u8 = undefined;
+            const text = std.fmt.bufPrint(&buffer, "SELECT CAST({d} AS INTEGER)", .{count}) catch unreachable;
+            try db.execute(text, &self.result);
+            self.ownRows();
+        }
+
+        /// sp_tablecollations_100: every column's number, name and
+        /// collation; no rows when there is no such table. `literal` is the
+        /// table's name as a string literal spells it.
+        fn tableCollations(self: *Self, db: *DB, literal: []const u8) anyerror!void {
+            var spelled: [1200]u8 = undefined;
+            var length: usize = 0;
+            var at: usize = 0;
+            while (at < literal.len) : (at += 1) {
+                try append(&spelled, &length, literal[at..][0..1]);
+                if (literal[at] == '\'') at += 1;
+            }
+            const target = &self.rpc_expanded;
+            var used: usize = 0;
+            // The columns' collation is the one COLMETADATA and LOGIN name.
+            try append(target, &used, "SELECT CAST(a.attnum AS INTEGER) AS colid, a.attname AS name, " ++
+                "CASE WHEN a.attcollation <> 0 THEN CAST('\\x" ++ collation_hex ++ "' AS BYTEA) END AS tds_collation_100, " ++
+                "CAST(CASE WHEN a.attcollation <> 0 THEN 'SQL_Latin1_General_CP1_CI_AS' END AS VARCHAR(128)) AS collation_100 " ++
+                "FROM pg_catalog.pg_attribute a WHERE a.attrelid = CAST(COALESCE(");
+            // As for INSERT BULK: the quoted spelling, then the folded one.
+            for ([_]bool{ false, true }) |fold| {
+                var names_buffer: [2600]u8 = undefined;
+                var names_len: usize = 0;
+                var position: usize = 0;
+                const table = try bulk_load.tableName(spelled[0..length], &position, fold, &names_buffer, &names_len);
+                if (position != length) return error.Syntax;
+                try append(target, &used, if (fold) ", to_regclass('" else "to_regclass('");
+                for (table) |byte| {
+                    if (byte == '\'') try append(target, &used, "'");
+                    try append(target, &used, &.{byte});
+                }
+                try append(target, &used, "')");
+            }
+            try append(target, &used, ") AS OID) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum");
+            try self.internal(db, target[0..used]);
+            self.ownRows();
+        }
+
+        const collation_hex = blk: {
+            const digits = "0123456789abcdef";
+            var text: [wire.collation.len * 2]u8 = undefined;
+            for (wire.collation, 0..) |byte, index| {
+                text[index * 2] = digits[byte >> 4];
+                text[index * 2 + 1] = digits[byte & 15];
+            }
+            const fixed = text;
+            break :blk &fixed;
+        };
+
+        // ---- the T-SQL runner ---------------------------------------------
+
+        const FrontSaved = if (has_front_end) Front.Saved else void;
+
+        /// The engine reads what the runner translated until closeFront.
+        fn openFront(self: *Self, db: *DB) FrontSaved {
+            return if (comptime has_front_end) self.front.open(db) else {};
+        }
+
+        fn closeFront(db: *DB, saved: FrontSaved) void {
+            if (comptime has_front_end) Front.close(db, saved);
+        }
+
+        fn frontBuffers(self: *Self) Front.Buffers {
+            const half = max_batch_bytes / 2;
+            return .{ .text = &self.rpc_expanded, .values = self.rpc_values[0..half], .sources = self.rpc_values[half..max_batch_bytes] };
+        }
+
+        fn stopFront(self: *Self, db: *DB) void {
+            if (comptime has_front_end) self.front.cancel(db);
+            self.front_held = null;
+            self.front_rows = false;
+        }
+
+        /// The runner's working memory, which no call leaves anything in.
+        fn frontScratch(self: *Self) *Front.Scratch {
+            comptime if (@alignOf(Front.Scratch) > 8) @compileError("the T-SQL runner's scratch needs more than the session's alignment");
+            return @ptrCast(@alignCast(&self.scratch));
+        }
+
+        const FrontUse = enum { run, preview, undeclared };
+
+        /// Hands `text` and the request's parameters to the runner.
+        fn startFront(self: *Self, db: *DB, text: []const u8, use: FrontUse) anyerror!void {
+            // The runner takes over rpc_values: names and literals are read
+            // from a copy.
+            const length = if (self.parameter_count == 0) 0 else self.call.values_len;
+            const kept = self.scratch[0..length];
+            @memcpy(kept, self.rpc_values[0..kept.len]);
+            self.front_ran = true;
+            self.front.start(db, text, .{
+                .buffers = self.frontBuffers(),
+                .scoped = self.work == .rpc,
+                .preview = use == .preview,
+                .undeclared = use == .undeclared,
+            });
+            for (self.rpc_parameters[0..self.parameter_count]) |*parameter| {
+                var used: usize = 0;
+                try types.appendTypeName(&self.rpc_expanded, &used, parameter.declared, .tsql);
+                const given = kept[parameter.literal_start..][0..parameter.literal_len];
+                try self.front.declare(kept[parameter.name_start..][0..parameter.name_len], self.rpc_expanded[0..used], try literalText(given, self.rpc_expanded[used..]));
+            }
+            self.front_held = null;
+            self.front_rows = false;
+            self.phase = .front;
+        }
+
+        /// The value of a parameter's literal (types.appendLiteral, or a
+        /// declared default as T-SQL writes it): null for NULL.
+        fn literalText(source: []const u8, target: []u8) anyerror!?[]const u8 {
+            var text = trimSpace(source);
+            while (text.len > 1 and text[0] == '(' and text[text.len - 1] == ')') text = trimSpace(text[1 .. text.len - 1]);
+            const cast = "CAST(";
+            if (text.len > cast.len and equal(text[0..cast.len], cast)) {
+                text = trimSpace(text[cast.len..]);
+                if (takeBatchWord(text, "NULL") != null) return null;
+                text = text[0..(wire.skipQuoted(text, 0) orelse return error.Syntax)];
+                if (text.len == 0) return error.Syntax;
+            }
+            if (equal(text, "NULL")) return null;
+            if (text.len > 2 and (text[0] == 'N' or text[0] == 'n') and text[1] == '\'') text = text[1..];
+            if (text.len < 2 or text[0] != '\'') return text;
+            var used: usize = 0;
+            var at: usize = 1;
+            while (at < text.len - 1) : (at += 1) {
+                try append(target, &used, text[at..][0..1]);
+                if (text[at] == '\'') at += 1;
+            }
+            return target[0..used];
+        }
+
+        /// Asks the runner what the call's text answers, without running it.
+        /// True: `result` has the columns of the first answer and ranText()
+        /// is its statement as the engine reads it (between openFront and
+        /// closeFront), whose origins `use` asked for. `undeclared`: up to
+        /// the first statement, whose unknown variables are $n; `result` is
+        /// not set. A lock wait calls this again.
+        fn previewText(self: *Self, db: *DB, undeclared: bool, use: OriginUse) anyerror!bool {
+            if (comptime !has_front_end) return error.UnsupportedStatement;
+            const call = &self.call;
+            if (call.preview == .none) {
+                const phase = self.phase;
+                try self.startFront(db, self.query[self.position..self.body_len], if (undeclared) .undeclared else .preview);
+                self.phase = phase;
+                self.front_line = self.statementLine(self.position);
+                call.preview = .reading;
+            }
+            while (call.preview == .reading) switch (try self.front.next(db, self.frontScratch(), &self.result)) {
+                .statement => |told| {
+                    call.preview_start = @intFromPtr(told.text.ptr) - @intFromPtr(&self.rpc_expanded);
+                    call.preview_len = told.text.len;
+                    call.alone = told.last;
+                    if (undeclared) {
+                        self.takePreview(db);
+                    } else if (use != .none) {
+                        const saved = self.openFront(db);
+                        defer closeFront(db, saved);
+                        self.originate(db, told.text, use);
+                    }
+                },
+                .rows => self.takePreview(db),
+                .failure => |said| {
+                    const number: u32 = if (said.number > 0) @intCast(said.number) else 0;
+                    return self.refuse(number, said.severity, said.state, "{s}", .{said.message.slice()});
+                },
+                .finished => call.preview = .empty,
+                else => {},
+            };
+            return call.preview == .found;
+        }
+
+        fn takePreview(self: *Self, db: *DB) void {
+            const call = &self.call;
+            self.front.cancel(db);
+            const text = self.rpc_expanded[call.preview_start..][0..call.preview_len];
+            std.mem.copyForwards(u8, self.rpc_expanded[0..text.len], text);
+            self.text_expanded = true;
+            self.text_len = text.len;
+            call.preview = .found;
+        }
+
+        fn frontStep(self: *Self, db: *DB) Error!void {
+            if (comptime !has_front_end) return error.InvalidState;
+            self.front_event = try self.front.next(db, self.frontScratch(), &self.result);
+            self.rolled_back = switch (self.front_event) {
+                .transaction => |undone| undone,
+                // It ended unasked: an error undid it.
+                else => self.transaction_told and txStatus(db) == 'I',
+            };
+            self.phase = .event;
+        }
+
+        fn eventStep(self: *Self, db: *DB, writer: *Writer) Error!void {
+            if (comptime !has_front_end) return error.InvalidState;
+            if (try self.tellTransaction(db, writer)) {
+                if (!self.transaction_told and self.closesCursors()) self.cursors_due = true;
+                return;
+            }
+            const ended = self.front_event == .finished;
+            if (self.front_held) |held| {
+                // DONEPROC follows whatever a call did.
+                const more = self.work == .rpc or !ended or self.moreText();
+                try writer.doneCommand(held.token, held.flags | (if (more) wire.done_more else 0), held.command, held.count);
+                self.open_done = more;
+                self.front_held = null;
+                // An error that ended the call is the call's.
+                if (ended and held.flags & wire.done_error != 0) self.call.failed = true;
+                return;
+            }
+            switch (self.front_event) {
+                .rows => {
+                    self.columns.plan(&self.result, self.wireOptions());
+                    self.flagColumns();
+                    try self.columns.writeMetadata(writer, &self.result);
+                    if (self.knownOrigins()) |store| {
+                        if (self.origin_use == .tables) try store.writeTables(writer, db, &self.result, false);
+                        try store.writeOrder(writer);
+                    }
+                    self.origin_use = .none;
+                    self.row = 0;
+                    self.sent = 0;
+                    self.front_rows = true;
+                    self.phase = .rows;
+                    return;
+                },
+                .done => |done| self.front_held = .{
+                    .token = self.doneKind(),
+                    .flags = if (done.count != null) wire.done_count else 0,
+                    .command = self.completion().command,
+                    .count = done.count orelse 0,
+                },
+                .message => |said| try self.writeSaid(writer, 0xab, said),
+                .failure => |said| {
+                    try self.writeSaid(writer, 0xaa, said);
+                    self.front_held = .{ .token = self.doneKind(), .flags = wire.done_error };
+                },
+                .return_status => |status| if (self.work == .rpc) {
+                    self.call.status = status;
+                } else {
+                    try writer.byte(0x79);
+                    try writer.number(@as(u32, @bitCast(status)), 4);
+                    self.front_held = .{ .token = 0xfe };
+                },
+                .paused => self.pausing = true,
+                .statement => |told| {
+                    // The runner leaves `scratch` alone until the answer's
+                    // columns are here, so the origins can wait in it.
+                    const saved = self.openFront(db);
+                    defer closeFront(db, saved);
+                    self.originate(db, told.text, if (told.browse) .tables else .flags);
+                    self.phase = .front;
+                    return;
+                },
+                .transaction => {},
+                .unprepare => |id| self.front.known = self.prepared.remove(id),
+                .finished => {
+                    if (self.cursors_due) self.closeCursors(db);
+                    self.cursors_due = false;
+                    self.phase = if (self.moreText()) .statement else if (self.work == .rpc and !self.call.failed and self.wantsOutputs()) .outputs else .finish;
+                    return;
+                },
+            }
+            self.origin_use = .none;
+            self.phase = .front;
+        }
+
+        /// A message or error of the runner (tsql_errors.sig, Failure).
+        fn writeSaid(self: *const Self, writer: *Writer, token: u8, said: anytype) Error!void {
+            const number: u32 = if (said.number > 0) @intCast(said.number) else 0;
+            // A procedure's lines are its own.
+            const line = if (said.procedure.slice().len == 0) said.line + self.front_line - 1 else said.line;
+            try writer.message(token, number, said.state, said.severity, said.message.slice(), line);
+        }
+
+        /// The value parameter `index` has now, as a literal.
+        fn appendCurrent(self: *Self, used: *usize, index: usize) anyerror!void {
+            if (comptime has_front_end) if (self.front_ran) {
+                const text = self.front.parameterAt(index).text orelse return append(&self.rpc_expanded, used, "NULL");
+                try append(&self.rpc_expanded, used, "'");
+                try types.appendText(&self.rpc_expanded, used, .{ .utf8 = text }, true);
+                return append(&self.rpc_expanded, used, "'");
+            };
+            const parameter = &self.rpc_parameters[index];
+            try append(&self.rpc_expanded, used, self.rpc_values[parameter.literal_start..][0..parameter.literal_len]);
+        }
+
+        /// The name parameter `index` was declared with.
+        fn returnedName(self: *const Self, index: usize, buffer: []u8) []const u8 {
+            if (comptime has_front_end) if (self.front_ran) {
+                const name = self.front.parameterAt(index).name;
+                return std.fmt.bufPrint(buffer, "@{s}", .{name}) catch name;
+            };
+            return self.parameterName(index);
+        }
+
+        /// `SET @x = ...` and `SELECT @x = ...` over the request's
+        /// parameters: the statement runs as a SELECT of the values and
+        /// its last row becomes the parameters' new values.
+        fn assign(self: *Self, db: *DB, text: []const u8, verb: settings.Assignment) anyerror!void {
+            self.targets.count = 0;
+            self.text_len = (try self.expand(text, &self.targets, null)).len;
+            self.text_expanded = true;
+            try self.run(db, false);
+            if (self.result.column_count != self.targets.count)
+                return self.refuse(141, 15, 1, "A SELECT statement that assigns a value to a variable must not be combined with data-retrieval operations.", .{});
+            const rows = self.result.row_count;
+            if (rows != 0) for (self.targets.items[0..self.targets.count], 0..) |target, column| {
+                try self.setParameter(db, target, &self.result.row(rows - 1)[column], column);
+            };
+            if (verb == .set) return;
+            self.commandDone(.select);
+            self.result.affected_rows = rows;
+        }
+
+        fn setParameter(self: *Self, db: *DB, index: usize, cell: anytype, column: usize) anyerror!void {
+            const value: types.Value = switch (cell.*) {
+                .null_value => .{ .null_value = {} },
+                .integer => |integer| .{ .integer = integer },
+                .boolean => |flag| .{ .boolean = flag },
+                .bytea => |*bytes| .{ .binary = bytes.slice() },
+                .text => |*text| .{ .utf8 = text.slice() },
+                else => blk: {
+                    const session = valueSession(db);
+                    if (try self.result.formatNominalTextIn(column, cell, session, &self.scratch)) |length| break :blk .{ .utf8 = self.scratch[0..length] };
+                    break :blk .{ .utf8 = try DB.Result.ValueIo.format(cell, false, session, &self.scratch) };
+                },
+            };
+            try self.bind(index, value);
+        }
+
+        /// Appends the parameter's literal; an earlier one stays unused.
+        fn bind(self: *Self, index: usize, value: types.Value) anyerror!void {
+            const parameter = &self.rpc_parameters[index];
+            const start = self.call.values_len;
+            try types.appendLiteral(&self.rpc_values, &self.call.values_len, value, parameter.declared, literal_names);
+            parameter.literal_start = @intCast(start);
+            parameter.literal_len = @intCast(self.call.values_len - start);
+        }
+
+        // ---- parameters ---------------------------------------------------
+
+        fn names(self: *const Self) []const u8 {
+            return if (self.declared_in_query) self.query[0..self.body_len] else &self.rpc_values;
+        }
+
+        /// Appends a parameter literal as a self-contained token sequence
+        /// (NET-01): a space separates it from the preceding output or the
+        /// following `rest` only where they would otherwise merge.
+        fn splice(target: []u8, position: *usize, value: []const u8, rest: []const u8) Error!void {
+            if (value.len == 0) return;
+            // An exponent sign on the left: `1e-@p` must not lex as the number 1e-5.
+            const sign = position.* >= 2 and (target[position.* - 1] == '-' or target[position.* - 1] == '+') and (target[position.* - 2] | 0x20) == 'e';
+            if (position.* != 0 and (sign or joins(target[position.* - 1], value[0]))) try append(target, position, " ");
+            try append(target, position, value);
+            if (rest.len != 0 and joins(value[value.len - 1], rest[0])) try append(target, position, " ");
+        }
+
+        fn undeclaredIndex(source: []const u8, undeclared: *Undeclared, start: usize, length: usize) Error!usize {
+            const name = source[start..][0..length];
+            for (undeclared.names[0..undeclared.count], 0..) |known, index| {
+                if (equal(source[known.start..][0..known.len], name)) return index;
+            }
+            if (undeclared.count == undeclared.names.len) return error.RequestTooLarge;
+            undeclared.names[undeclared.count] = .{ .start = @intCast(start), .len = @intCast(length) };
+            undeclared.count += 1;
+            return undeclared.count - 1;
+        }
+
+        /// `source` with its parameters' values, in rpc_expanded. Strings,
+        /// quoted names, comments and @@functions stay as they are.
+        /// `targets`: the statement assigns; `@x =` at the start of an item
+        /// is dropped and noted. `undeclared`: a variable without a
+        /// declaration becomes $n instead of an error.
+        fn expand(self: *Self, source: []const u8, targets: ?*Targets, undeclared: ?*Undeclared) anyerror![]const u8 {
+            const target: []u8 = &self.rpc_expanded;
+            const parameters = self.rpc_parameters[0..self.parameter_count];
+            var written: usize = 0;
+            var position: usize = 0;
+            var copied: usize = 0;
+            var hint: usize = 0;
+            var depth: usize = 0;
+            var item = false;
+            if (targets != null) {
+                // SET and SELECT both become SELECT.
+                var words: settings.Words = .{ .source = source };
+                _ = words.next();
+                try append(target, &written, "SELECT");
+                position = words.position;
+                copied = position;
+                item = true;
+            }
+            while (position < source.len) {
+                const byte = source[position];
+                if (whitespace(byte)) {
+                    position += 1;
+                    continue;
+                }
+                const quoted_end = wire.skipQuoted(source, position) orelse return error.Syntax;
+                if (quoted_end != position) {
+                    if (byte != '-' and byte != '/') item = false;
+                    position = quoted_end;
+                    continue;
+                }
+                if (byte != '@') {
+                    if (byte == '(') depth += 1;
+                    if (byte == ')' and depth != 0) depth -= 1;
+                    item = byte == ',' and depth == 0 and targets != null;
+                    position += 1;
+                    continue;
+                }
+                if (position != 0 and nameByte(source[position - 1])) return error.Syntax;
+                const start = position;
+                position += 1;
+                const function = position < source.len and source[position] == '@';
+                if (function) position += 1;
+                while (position < source.len and (nameByte(source[position]) or source[position] == '#' or source[position] == '$' or source[position] >= 0x80)) position += 1;
+                const starts_item = item;
+                item = false;
+                if (function) continue;
+                const name = source[start..position];
+                const index = calls.nameIndex(self.names(), parameters, name, hint);
+                if (starts_item) if (targets) |list| {
+                    const after = wire.skipBlank(source, position);
+                    if (after < source.len and source[after] == '=') {
+                        const found = index orelse return self.undeclaredName(name);
+                        if (list.count == list.items.len) return error.RequestTooLarge;
+                        list.items[list.count] = @intCast(found);
+                        list.count += 1;
+                        try append(target, &written, source[copied..start]);
+                        position = after + 1;
+                        copied = position;
+                        continue;
+                    }
+                };
+                try append(target, &written, source[copied..start]);
+                if (index) |found| {
+                    hint = found + 1;
+                    const parameter = &parameters[found];
+                    try splice(target, &written, self.rpc_values[parameter.literal_start..][0..parameter.literal_len], source[position..]);
+                } else if (undeclared) |list| {
+                    const number = try undeclaredIndex(source, list, start, name.len);
+                    try append(target, &written, " $");
+                    try wire.appendNumber(target, &written, number + 1);
+                } else return self.undeclaredName(name);
+                copied = position;
+            }
+            try append(target, &written, source[copied..]);
+            return target[0..written];
+        }
+
+        fn undeclaredName(self: *Self, name: []const u8) error{Refused} {
+            return self.refuse(137, 15, 2, "Must declare the scalar variable \"{s}\".", .{name});
+        }
+
+        // ---- batches ------------------------------------------------------
+
+        fn startBatch(self: *Self, db: *DB, source: []const u8) Error!void {
+            const text = try allHeaders(source);
+            self.work = .batch;
+            self.phase = .statement;
+            self.position = 0;
+            self.body_len = 0;
+            self.parameter_count = 0;
+            self.declared_in_query = false;
+            self.open_done = true;
+            self.whole = false;
+            self.front_ran = false;
+            const query = fromUtf16(text, &self.query) catch |err| return self.fail(db, err, "", 1);
+            self.body_len = query.len;
+            if (bulk_copy.begin(&self.query, &self.body_len)) return;
+            if (has_front_end) return;
+            if (takeBatchWord(trimSpace(query), "DECLARE") != null) {
+                self.variableBatch() catch |err| switch (err) {
+                    // Not a list of INT locals before a SELECT: the engine's.
+                    error.BadDeclaration => {
+                        self.parameter_count = 0;
+                        self.declared_in_query = false;
+                        self.position = 0;
+                    },
+                    else => {
+                        // Nothing of the batch runs.
+                        self.parameter_count = 0;
+                        self.declared_in_query = false;
+                        self.position = self.body_len;
+                        return self.fail(db, err, "", 1);
+                    },
+                };
+                if (self.parameter_count != 0) {
+                    self.phase = .declared;
+                    return;
+                }
+            }
+            self.whole = settings.procedural(query, true);
+        }
+
+        fn intInitializer(token: []const u8) DeclarationError!types.Value {
             if (equal(token, "NULL")) return .{ .null_value = {} };
             if (token.len == 0) return error.BadDeclaration;
             const has_sign = token[0] == '+' or token[0] == '-';
@@ -808,537 +1852,1287 @@ pub fn Session(comptime DB: type) type {
             return .{ .integer = if (token[0] == '-') -@as(i64, magnitude) else magnitude };
         }
 
-        /// Collect typed INT locals in reusable per-batch scratch.
-        /// The bounded literal transport used by RPC can carry the typed value
-        /// without changing quoted strings, bracket names or comments. Only
-        /// one engine statement follows these declarations, so a lock retry
-        /// can reconstruct all locals without running an earlier SQL action.
-        fn parseVariableBatch(self: *Self, input: []const u8, count: *usize) DeclarationError![]const u8 {
-            var source = trimSpace(input);
-            var values_len: usize = 0;
+        /// Leading `DECLARE @x INT [= n];` of a batch that goes on with
+        /// SELECT statements: typed INT locals whose values are spliced as
+        /// an RPC's parameters are. Everything else is the engine's.
+        fn variableBatch(self: *Self) anyerror!void {
+            const query = self.query[0..self.body_len];
+            var source = trimSpace(query);
+            self.parameter_count = 0;
+            self.declared_in_query = true;
+            self.declared_done = 0;
+            self.call = .{};
             while (takeBatchWord(source, "DECLARE")) |declaration| {
-                if (count.* == self.rpc_parameters.len) return error.DeclarationCapacity;
+                const index = self.parameter_count;
+                if (index == self.rpc_parameters.len) return self.refuse(8623, 16, 1, "Too many variables are declared in this batch (at most {d}).", .{max_parameters});
                 if (declaration.len < 2 or declaration[0] != '@' or !nameByte(declaration[1]) or
                     (declaration[1] >= '0' and declaration[1] <= '9')) return error.BadDeclaration;
                 var name_end: usize = 2;
                 while (name_end < declaration.len and nameByte(declaration[name_end])) name_end += 1;
                 if (name_end > 128 or name_end == declaration.len or !whitespace(declaration[name_end])) return error.BadDeclaration;
                 const name = declaration[0..name_end];
-                for (self.rpc_parameters[0..count.*]) |*previous| {
-                    if (equal(name, previous.name[0..previous.name_len])) return error.DuplicateVariable;
-                }
+                if (calls.nameIndex(query, self.rpc_parameters[0..index], name, index) != null)
+                    return self.refuse(134, 15, 2, "The variable name '{s}' has already been declared. Variable names must be unique within a query batch or stored procedure.", .{name});
                 const data_type = trimSpace(declaration[name_end..]);
                 const assignment = takeBatchWord(data_type, "INT") orelse takeBatchWord(data_type, "INTEGER") orelse return error.BadDeclaration;
                 const initialized = assignment.len != 0 and assignment[0] == '=';
                 if (!initialized and assignment.len != 0 and assignment[0] != ';') return error.BadDeclaration;
                 var end: usize = @intFromBool(initialized);
                 while (end < assignment.len and assignment[end] != ';') end += 1;
-                const value: RpcValue = if (initialized) try intInitializer(trimSpace(assignment[1..end])) else .{ .null_value = {} };
-                var parameter: Parameter = .{ .name_len = name.len };
-                @memcpy(parameter.name[0..name.len], name);
-                const literal_start = values_len;
-                try append(&self.rpc_values, &values_len, "(CAST(");
-                try self.literal(value, &parameter, &values_len);
-                try append(&self.rpc_values, &values_len, " AS INTEGER))");
-                parameter.literal_offset = literal_start;
-                parameter.literal_len = values_len - literal_start;
-                parameter.supplied = initialized;
-                self.rpc_parameters[count.*] = parameter;
-                count.* += 1;
+                const value: types.Value = if (initialized) try intInitializer(trimSpace(assignment[1..end])) else .{ .null_value = {} };
+                self.rpc_parameters[index] = .{
+                    .name_start = @intCast(@intFromPtr(name.ptr) - @intFromPtr(query.ptr)),
+                    .name_len = @intCast(name.len),
+                    .declared = .{ .family = .integer, .size = 4 },
+                    .supplied = initialized,
+                };
+                // (CAST(n AS INTEGER)): the variable is INT and may be NULL.
+                const start = self.call.values_len;
+                try append(&self.rpc_values, &self.call.values_len, "(CAST(");
+                try types.appendLiteral(&self.rpc_values, &self.call.values_len, value, .{ .family = .integer, .size = 4 }, literal_names);
+                try append(&self.rpc_values, &self.call.values_len, " AS INTEGER))");
+                self.rpc_parameters[index].literal_start = @intCast(start);
+                self.rpc_parameters[index].literal_len = @intCast(self.call.values_len - start);
+                self.parameter_count = index + 1;
                 source = if (end < assignment.len) trimSpace(assignment[end + 1 ..]) else "";
             }
-            if (source.len == 0) return source;
-            if (takeBatchWord(source, "SELECT") == null) return error.BadDeclaration;
-            return self.expand(source, count.*);
+            if (source.len != 0 and (takeBatchWord(source, "SELECT") == null or settings.procedural(source, false))) return error.BadDeclaration;
+            // An undeclared variable fails the batch before it starts.
+            _ = try self.expand(source, null, null);
+            self.position = if (source.len == 0) query.len else @intFromPtr(source.ptr) - @intFromPtr(query.ptr);
         }
 
-        fn variableBatch(self: *Self, db: *DB, source: []const u8, writer: *Writer) Error!void {
-            var count: usize = 0;
-            const query = self.parseVariableBatch(source, &count) catch |err| return writer.failure(switch (err) {
-                error.DuplicateVariable => 134,
-                error.UnsupportedRpc => 137,
-                error.IntegerOverflow => 8115,
-                error.DeclarationCapacity => 54000,
-                else => 102,
-            }, @errorName(err));
-            for (0..count) |index| {
-                const more = query.len != 0 or index + 1 < count;
-                const initialized = self.rpc_parameters[index].supplied;
-                const flags: u16 = (if (initialized) @as(u16, 0x10) else 0) | (if (more) @as(u16, 1) else 0);
-                try writer.done(flags, @intFromBool(initialized));
+        fn writeDeclared(self: *Self, writer: *Writer) Error!void {
+            const index = self.declared_done;
+            if (index == self.parameter_count) {
+                self.phase = .statement;
+                return;
             }
-            if (query.len != 0) try self.batchQuery(db, query, writer);
+            const initialized = self.rpc_parameters[index].supplied;
+            const more = index + 1 < self.parameter_count or self.moreText();
+            try writer.done((if (initialized) wire.done_count else 0) | (if (more) wire.done_more else 0), @intFromBool(initialized));
+            self.open_done = more;
+            self.declared_done = index + 1;
         }
 
-        /// Decode a bounded native RPC parameter. NVARCHAR(max) PLP chunks are
-        /// reassembled into caller-owned session scratch before UTF-16 decode;
-        /// a chunk boundary is allowed in the middle of a surrogate pair.
-        fn rpcValue(self: *Self, cursor: *Cursor) Error!RpcValue {
-            const kind = try cursor.number(1);
-            switch (kind) {
-                0x1f => return .null_value,
-                0x26, 0x30, 0x34, 0x38, 0x7f => {
-                    const size: usize = if (kind == 0x26) @intCast(try cursor.number(1)) else switch (kind) {
-                        0x30 => 1,
-                        0x34 => 2,
-                        0x38 => 4,
-                        else => 8,
-                    };
-                    if (size != 1 and size != 2 and size != 4 and size != 8) return error.MalformedPacket;
-                    if (kind == 0x26) {
-                        const count = try cursor.number(1);
-                        if (count == 0) return .null_value;
-                        if (count != size) return error.MalformedPacket;
-                    }
-                    const raw = try cursor.number(size);
-                    const signed: i64 = switch (size) {
-                        1 => @intCast(raw), // SQL TINYINT is unsigned
-                        2 => @as(i16, @bitCast(@as(u16, @intCast(raw)))),
-                        4 => @as(i32, @bitCast(@as(u32, @intCast(raw)))),
-                        else => @bitCast(raw),
-                    };
-                    return .{ .integer = signed };
-                },
-                0x68, 0x32 => {
-                    if (kind == 0x68) {
-                        if (try cursor.number(1) != 1) return error.MalformedPacket;
-                        const count = try cursor.number(1);
-                        if (count == 0) return .null_value;
-                        if (count != 1) return error.MalformedPacket;
-                    }
-                    const value = try cursor.number(1);
-                    if (value > 1) return error.MalformedPacket;
-                    return .{ .boolean = value == 1 };
-                },
-                0xe7, 0xef => {
-                    const maximum = try cursor.number(2);
-                    _ = try cursor.take(5); // collation; NVARCHAR always UTF-16
-                    if (maximum != 0xffff) {
-                        if (maximum > 8000 or maximum % 2 != 0) return error.MalformedPacket;
-                        const count: usize = @intCast(try cursor.number(2));
-                        if (count == 0xffff) return .null_value;
-                        if (count > maximum or count % 2 != 0) return error.MalformedPacket;
-                        return .{ .text = try cursor.take(count) };
-                    }
-                    if (kind != 0xe7) return error.MalformedPacket;
-                    const total = try cursor.number(8);
-                    if (total == 0xffffffffffffffff) return .null_value;
-                    if (total != 0xfffffffffffffffe and total > max_request_bytes) return error.RequestTooLarge;
-                    var written: usize = 0;
-                    while (true) {
-                        const count: usize = @intCast(try cursor.number(4));
-                        if (count == 0) break;
-                        if (count > self.rpc_expanded.len - written) return error.RequestTooLarge;
-                        @memcpy(self.rpc_expanded[written..][0..count], try cursor.take(count));
-                        written += count;
-                    }
-                    if ((total != 0xfffffffffffffffe and total != written) or written % 2 != 0) return error.MalformedPacket;
-                    return .{ .text = self.rpc_expanded[0..written] };
-                },
-                else => return error.UnsupportedRpc,
-            }
+        // ---- RPC ----------------------------------------------------------
+
+        fn startRpc(self: *Self, db: *DB, source: []const u8) Error!void {
+            self.work = .rpc;
+            self.phase = .call;
+            self.call = .{ .format_only = self.format_only, .browse = self.browse };
+            self.body_len = 0;
+            self.position = 0;
+            self.parameter_count = 0;
+            self.request_len = 0;
+            self.rpc_position = 0;
+            const requests = allHeaders(source) catch |err| return self.fail(db, err, "", 1);
+            if (requests.len == 0) return self.fail(db, error.MalformedPacket, "", 1);
+            if (@intFromPtr(source.ptr) != @intFromPtr(&self.message)) @memcpy(self.message[0..source.len], source);
+            self.request_len = source.len;
+            self.rpc_position = source.len - requests.len;
         }
 
-        fn declarations(self: *Self, source: []const u8) Error!usize {
-            var count: usize = 0;
-            var position: usize = 0;
-            while (position < source.len) {
-                while (position < source.len and whitespace(source[position])) position += 1;
-                if (position == source.len) break;
-                if (count == self.rpc_parameters.len or source[position] != '@') return error.UnsupportedRpc;
-                const start = position;
-                position += 1;
-                while (position < source.len and nameByte(source[position])) position += 1;
-                if (position == start + 1 or position - start > 128 or position == source.len or !whitespace(source[position])) return error.MalformedPacket;
-                const name = source[start..position];
-                for (self.rpc_parameters[0..count]) |*previous| if (equal(name, previous.name[0..previous.name_len])) return error.MalformedPacket;
-                var parameter: Parameter = .{};
-                @memcpy(parameter.name[0..name.len], name);
-                parameter.name_len = name.len;
-                while (position < source.len and whitespace(source[position])) position += 1;
-                const type_start = position;
-                while (position < source.len and nameByte(source[position])) position += 1;
-                const type_name = source[type_start..position];
-                if (equal(type_name, "int") or equal(type_name, "integer") or equal(type_name, "bigint") or equal(type_name, "smallint") or equal(type_name, "tinyint")) {
-                    parameter.family = .integer;
-                } else if (equal(type_name, "bit") or equal(type_name, "boolean")) {
-                    parameter.family = .boolean;
-                } else if (equal(type_name, "nvarchar") or equal(type_name, "nchar")) {
-                    parameter.family = .text;
-                    while (position < source.len and whitespace(source[position])) position += 1;
-                    if (position == source.len or source[position] != '(') return error.MalformedPacket;
-                    position += 1;
-                    while (position < source.len and whitespace(source[position])) position += 1;
-                    const length_start = position;
-                    while (position < source.len and nameByte(source[position])) position += 1;
-                    const length = source[length_start..position];
-                    if (!equal(length, "max")) {
-                        if (length.len == 0) return error.MalformedPacket;
-                        var units: usize = 0;
-                        for (length) |byte| {
-                            if (byte < '0' or byte > '9' or units > 4000) return error.MalformedPacket;
-                            units = units * 10 + byte - '0';
-                        }
-                        if (units == 0 or units > 4000) return error.UnsupportedRpc;
-                    }
-                    while (position < source.len and whitespace(source[position])) position += 1;
-                    if (position == source.len or source[position] != ')') return error.MalformedPacket;
-                    position += 1;
-                } else return error.UnsupportedRpc;
-                self.rpc_parameters[count] = parameter;
-                count += 1;
-                while (position < source.len and whitespace(source[position])) position += 1;
-                if (position == source.len) break;
-                if (source[position] != ',') return error.UnsupportedRpc;
-                position += 1;
-                if (position == source.len) return error.MalformedPacket;
-            }
-            return count;
+        /// Reads one RPC and decides how it runs. Nothing is executed
+        /// before all of its arguments are read.
+        fn nextCall(self: *Self, db: *DB) Error!void {
+            self.call = .{ .format_only = self.format_only, .browse = self.browse };
+            self.body_len = 0;
+            self.position = 0;
+            self.parameter_count = 0;
+            self.declared_in_query = false;
+            self.whole = false;
+            self.front_ran = false;
+            self.cursor_rows = false;
+            self.columns.count = 0;
+            var reader: calls.Reader = .{
+                .cursor = .{ .source = self.message[0..self.request_len], .position = self.rpc_position },
+                .scratch = &self.scratch,
+            };
+            var readable = false;
+            self.readCall(&reader, &readable) catch |err| {
+                // After an argument that cannot be read, neither can the
+                // rest of the request: no later RPC of it runs.
+                self.rpc_position = if (readable and reader.skip()) reader.cursor.position else self.request_len;
+                return self.fail(db, err, "", 1);
+            };
+            self.rpc_position = reader.cursor.position;
+            self.startCall(db) catch |err| {
+                if (blockedError(err)) return error.WouldBlock;
+                self.fail(db, err, "", 1);
+            };
         }
 
-        fn append(target: []u8, position: *usize, text: []const u8) Error!void {
-            if (text.len > target.len - position.*) return error.RequestTooLarge;
-            @memcpy(target[position.*..][0..text.len], text);
-            position.* += text.len;
-        }
-
-        /// Appends a parameter literal as a self-contained token sequence
-        /// (NET-01): a space separates it from the preceding output or the
-        /// following `rest` only where they would otherwise merge.
-        fn splice(target: []u8, position: *usize, value: []const u8, rest: []const u8) Error!void {
-            if (value.len == 0) return;
-            // An exponent sign on the left: `1e-@p` must not lex as the number 1e-5.
-            const sign = position.* >= 2 and (target[position.* - 1] == '-' or target[position.* - 1] == '+') and (target[position.* - 2] | 0x20) == 'e';
-            if (position.* != 0 and (sign or joins(target[position.* - 1], value[0]))) try append(target, position, " ");
-            try append(target, position, value);
-            if (rest.len != 0 and joins(value[value.len - 1], rest[0])) try append(target, position, " ");
-        }
-
-        fn literal(self: *Self, value: RpcValue, parameter: *Parameter, position: *usize) Error!void {
-            parameter.literal_offset = position.*;
-            switch (value) {
-                .null_value => try append(&self.rpc_values, position, "NULL"),
-                .boolean => |flag| {
-                    if (parameter.family != .boolean) return error.UnsupportedRpc;
-                    try append(&self.rpc_values, position, if (flag) "TRUE" else "FALSE");
-                },
-                .integer => |integer| {
-                    if (parameter.family != .integer) return error.UnsupportedRpc;
-                    var scratch: [21]u8 = undefined;
-                    var start = scratch.len;
-                    var magnitude: u64 = if (integer < 0) @as(u64, @intCast(-(integer + 1))) + 1 else @intCast(integer);
-                    while (true) {
-                        start -= 1;
-                        scratch[start] = '0' + @as(u8, @intCast(magnitude % 10));
-                        magnitude /= 10;
-                        if (magnitude == 0) break;
-                    }
-                    if (integer < 0) {
-                        start -= 1;
-                        scratch[start] = '-';
-                    }
-                    // NET-01: a negative is `(-5)`, so `x-@p` never becomes
-                    // `x--5` (a comment). Non-negative values stay bare.
-                    if (integer < 0) try append(&self.rpc_values, position, "(");
-                    try append(&self.rpc_values, position, scratch[start..]);
-                    if (integer < 0) try append(&self.rpc_values, position, ")");
-                },
-                .text => |utf16| {
-                    if (parameter.family != .text or position.* == self.rpc_values.len) return error.UnsupportedRpc;
-                    const start = position.*;
-                    const decoded = try fromUtf16(utf16, self.rpc_values[start + 1 ..]);
-                    var quotes: usize = 0;
-                    for (decoded) |byte| if (byte == '\'') {
-                        quotes += 1;
-                    };
-                    if (decoded.len + quotes + 2 > self.rpc_values.len - start) return error.RequestTooLarge;
-                    var source = start + 1 + decoded.len;
-                    var destination = source + quotes;
-                    self.rpc_values[destination] = '\'';
-                    while (source > start + 1) {
-                        source -= 1;
-                        const byte = self.rpc_values[source];
-                        destination -= 1;
-                        self.rpc_values[destination] = byte;
-                        if (byte == '\'') {
-                            destination -= 1;
-                            self.rpc_values[destination] = byte;
-                        }
-                    }
-                    self.rpc_values[start] = '\'';
-                    position.* = start + decoded.len + quotes + 2;
-                },
-            }
-            parameter.literal_len = position.* - parameter.literal_offset;
-            parameter.supplied = true;
-        }
-
-        fn expand(self: *Self, source: []const u8, count: usize) Error![]const u8 {
-            var position: usize = 0;
-            var written: usize = 0;
-            while (position < source.len) {
-                const start = position;
-                if (source[position] == '\'' or source[position] == '"' or source[position] == '[') {
-                    const quote = if (source[position] == '[') @as(u8, ']') else source[position];
-                    position += 1;
-                    var closed = false;
-                    while (position < source.len) {
-                        const byte = source[position];
-                        position += 1;
-                        if (byte == quote) {
-                            if (position < source.len and source[position] == quote) {
-                                position += 1;
-                                continue;
-                            }
-                            closed = true;
-                            break;
-                        }
-                    }
-                    if (!closed) return error.MalformedPacket;
-                    try append(&self.rpc_expanded, &written, source[start..position]);
-                } else if (source[position] == '-' and position + 1 < source.len and source[position + 1] == '-') {
-                    while (position < source.len and source[position] != '\n') position += 1;
-                    try append(&self.rpc_expanded, &written, source[start..position]);
-                } else if (source[position] == '/' and position + 1 < source.len and source[position + 1] == '*') {
-                    position += 2;
-                    var depth: usize = 1;
-                    while (position + 1 < source.len and depth != 0) {
-                        if (source[position] == '/' and source[position + 1] == '*') {
-                            depth += 1;
-                            position += 2;
-                        } else if (source[position] == '*' and source[position + 1] == '/') {
-                            depth -= 1;
-                            position += 2;
-                        } else position += 1;
-                    }
-                    if (depth != 0) return error.MalformedPacket;
-                    try append(&self.rpc_expanded, &written, source[start..position]);
-                } else if (source[position] == '@') {
-                    if (position != 0 and nameByte(source[position - 1])) return error.MalformedPacket;
-                    position += 1;
-                    while (position < source.len and nameByte(source[position])) position += 1;
-                    const name = source[start..position];
-                    var found = false;
-                    for (self.rpc_parameters[0..count]) |*parameter| {
-                        if (equal(name, parameter.name[0..parameter.name_len])) {
-                            try splice(&self.rpc_expanded, &written, self.rpc_values[parameter.literal_offset..][0..parameter.literal_len], source[position..]);
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found) return error.UnsupportedRpc;
-                } else {
-                    position += 1;
-                    try append(&self.rpc_expanded, &written, source[start..position]);
-                }
-            }
-            return self.rpc_expanded[0..written];
-        }
-
-        fn parseRpc(self: *Self, source: []const u8) Error![]const u8 {
-            var cursor: Cursor = .{ .source = try allHeaders(source) };
-            const procedure = try cursor.number(2);
-            if (procedure == 0xffff) {
-                if (try cursor.number(2) != 10) return error.UnsupportedRpc;
-            } else {
-                if (procedure > 128 or !unicodeEqual(try cursor.take(@intCast(procedure * 2)), "sp_executesql")) return error.UnsupportedRpc;
-            }
-            if (try cursor.number(2) != 0) return error.UnsupportedRpc; // metadata/recompile flags
-            var count: usize = 0;
-            var query_len: usize = 0;
-            var values_len: usize = 0;
-            var supplied: usize = 0;
+        fn readCall(self: *Self, reader: *calls.Reader, readable: *bool) anyerror!void {
+            try reader.begin();
+            const own = calls.slots(reader.procedure);
+            self.call.procedure = reader.procedure;
+            self.call.no_metadata = reader.no_metadata;
+            readable.* = true;
+            if (reader.procedure == .user) try self.beginUserCall(reader.procedureName());
             var ordinal: usize = 0;
-            while (cursor.position < cursor.source.len) : (ordinal += 1) {
-                const name_units = try cursor.number(1);
-                if (name_units > 128) return error.UnsupportedRpc;
-                var name_buffer: [128]u8 = undefined;
-                const name = try fromUtf16(try cursor.take(@intCast(name_units * 2)), &name_buffer);
-                if (try cursor.number(1) != 0) return error.UnsupportedRpc; // output/default/encrypted parameters
-                const value = try self.rpcValue(&cursor);
-                if (ordinal == 0) {
-                    if (name.len != 0 and !equal(name, "@stmt")) return error.UnsupportedRpc;
-                    switch (value) {
-                        .text => |text| query_len = (try fromUtf16(text, &self.query)).len,
-                        else => return error.UnsupportedRpc,
+            while (true) : (ordinal += 1) {
+                readable.* = false;
+                const argument = (try reader.next()) orelse break;
+                readable.* = true;
+                if (ordinalRole(own, &argument, ordinal)) |role| {
+                    try self.takeOwn(role, &argument);
+                } else try self.takeValue(&argument, ordinal);
+            }
+            // The separator was read: from here the next RPC can be.
+            readable.* = true;
+            try self.loadPrepared();
+            if (self.call.procedure == .user) return;
+            for (self.rpc_parameters[0..self.parameter_count], 0..) |*parameter, index| {
+                if (parameter.supplied) continue;
+                const describing = switch (self.call.procedure) {
+                    .prepare, .cursorprepare, .describe_first_result_set, .describe_undeclared_parameters => true,
+                    else => false,
+                };
+                if (describing) {
+                    // Only its type matters.
+                    const start = self.call.values_len;
+                    try append(&self.rpc_values, &self.call.values_len, "CAST(NULL AS ");
+                    try types.appendTypeName(&self.rpc_values, &self.call.values_len, parameter.declared, literal_names);
+                    try append(&self.rpc_values, &self.call.values_len, ")");
+                    parameter.literal_start = @intCast(start);
+                    parameter.literal_len = @intCast(self.call.values_len - start);
+                } else if (parameter.default_len != 0) {
+                    parameter.literal_start = parameter.default_start;
+                    parameter.literal_len = parameter.default_len;
+                } else return self.refuse(8178, 16, 1, "The parameterized query expects the parameter '{s}', which was not supplied.", .{self.parameterName(index)});
+            }
+            if (!self.call.has_statement and needsStatement(self.call.procedure))
+                return self.refuse(214, 16, 3, "Procedure expects parameter '@statement' of type 'ntext/nchar/nvarchar'.", .{});
+        }
+
+        fn ordinalRole(own: anytype, argument: *const calls.Argument, ordinal: usize) ?calls.Role {
+            if (ordinal >= own.len) return null;
+            if (argument.name.len == 0) return own[ordinal].role;
+            for (own) |slot| if (equal(slot.name, argument.name)) return slot.role;
+            // Another name for the argument at this place: tedious calls
+            // sp_executesql's @statement and @params. SQL Server goes by
+            // the place alone here.
+            return own[ordinal].role;
+        }
+
+        fn needsStatement(procedure: calls.Procedure) bool {
+            return switch (procedure) {
+                .executesql, .prepare, .prepexec, .cursoropen, .cursorprepare, .cursorprepexec, .execute, .cursorexecute, .describe_first_result_set, .describe_undeclared_parameters => true,
+                else => false,
+            };
+        }
+
+        fn parameterName(self: *const Self, index: usize) []const u8 {
+            const parameter = &self.rpc_parameters[index];
+            return self.names()[parameter.name_start..][0..parameter.name_len];
+        }
+
+        /// An argument of the procedure itself.
+        fn takeOwn(self: *Self, role: calls.Role, argument: *const calls.Argument) anyerror!void {
+            const call = &self.call;
+            if (argument.by_reference) {
+                call.returned[@intFromEnum(role)] = true;
+                call.returned_names[@intFromEnum(role)].set(argument.name);
+            }
+            switch (role) {
+                .statement => {
+                    if (argument.value == .null_value) return;
+                    if (!isText(argument.value)) return error.UnsupportedValue;
+                    var used: usize = 0;
+                    try types.appendText(&self.query, &used, argument.value, false);
+                    self.body_len = used;
+                    call.has_statement = true;
+                },
+                .parameters => {
+                    if (argument.value == .null_value) return;
+                    if (!isText(argument.value) or call.values_len != 0) return error.UnsupportedValue;
+                    var used: usize = 0;
+                    try types.appendText(&self.rpc_values, &used, argument.value, false);
+                    call.values_len = used;
+                    call.declared_len = used;
+                    self.parameter_count = try calls.declarations(self.rpc_values[0..used], &self.rpc_parameters);
+                },
+                else => {
+                    const number: ?i64 = switch (argument.value) {
+                        .null_value => null,
+                        .integer => |integer| integer,
+                        .boolean => |flag| @intFromBool(flag),
+                        else => return error.UnsupportedValue,
+                    };
+                    switch (role) {
+                        .handle => call.handle = number,
+                        .cursor => call.cursor = number,
+                        .scroll => call.scroll = number orelse 0,
+                        .concurrency => call.concurrency = number orelse 0,
+                        .options => call.options = number orelse 0,
+                        .fetch => call.fetch = number orelse prepared.Fetch.next,
+                        .row => call.row = number orelse 0,
+                        .count => call.count = number orelse 0,
+                        // The row count of an open is output only; the
+                        // cursor options are refused as a whole.
+                        .rows, .code, .value => {},
+                        .statement, .parameters => unreachable,
                     }
-                } else if (ordinal == 1) {
-                    if (name.len != 0 and !equal(name, "@params")) return error.UnsupportedRpc;
-                    switch (value) {
-                        .text => |text| count = try self.declarations(try fromUtf16(text, &self.rpc_values)),
-                        .null_value => count = 0,
-                        else => return error.UnsupportedRpc,
+                },
+            }
+        }
+
+        fn isText(value: types.Value) bool {
+            return value == .utf16 or value == .utf8 or value == .narrow;
+        }
+
+        /// A value of the statement's parameters.
+        fn takeValue(self: *Self, argument: *const calls.Argument, ordinal: usize) anyerror!void {
+            if (self.call.procedure == .user) return self.takeUserValue(argument, ordinal);
+            if (!calls.takesValues(self.call.procedure)) return self.refuse(8144, 16, 2, "Procedure or function has too many arguments specified.", .{});
+            try self.loadPrepared();
+            const call = &self.call;
+            const parameters = self.rpc_parameters[0..self.parameter_count];
+            const index = if (argument.name.len == 0) call.supplied else calls.nameIndex(self.names(), parameters, argument.name, call.supplied) orelse
+                return self.refuse(8145, 16, 1, "{s} is not a parameter for the statement.", .{argument.name});
+            if (index >= parameters.len) return self.refuse(8144, 16, 2, "Procedure or function has too many arguments specified.", .{});
+            const parameter = &parameters[index];
+            if (parameter.supplied) return self.refuse(8143, 16, 1, "Parameter '{s}' was supplied multiple times.", .{self.parameterName(index)});
+            if (argument.use_default) {
+                if (parameter.default_len == 0) return;
+                parameter.literal_start = parameter.default_start;
+                parameter.literal_len = parameter.default_len;
+            } else try self.bind(index, argument.value);
+            parameter.supplied = true;
+            parameter.returned = argument.by_reference;
+            parameter.ordinal = @intCast(ordinal);
+            call.supplied += 1;
+        }
+
+        /// The text and declarations of a handle sp_execute names; needed
+        /// before the first value, which is converted to its declared type.
+        fn loadPrepared(self: *Self) anyerror!void {
+            const call = &self.call;
+            if (call.has_statement or (call.procedure != .execute and call.procedure != .cursorexecute)) return;
+            const statement = self.prepared.find(call.handle orelse 0) orelse
+                return self.refuse(8179, 16, 2, "Could not find prepared statement with handle {d}.", .{call.handle orelse 0});
+            var used: usize = 0;
+            try append(&self.query, &used, self.prepared.statementText(statement));
+            self.body_len = used;
+            used = 0;
+            try append(&self.rpc_values, &used, self.prepared.declarationText(statement));
+            call.values_len = used;
+            self.parameter_count = try calls.declarations(self.rpc_values[0..used], &self.rpc_parameters);
+            call.has_statement = true;
+        }
+
+        /// A stored procedure: `EXEC name @a = @a OUTPUT, ...` for the
+        /// runner, over variables that hold the arguments.
+        fn beginUserCall(self: *Self, name: []const u8) anyerror!void {
+            if (comptime !has_front_end) return self.refuse(2812, 16, 62, "Could not find stored procedure '{s}'.", .{name});
+            try append(&self.query, &self.body_len, "EXEC ");
+            try append(&self.query, &self.body_len, name);
+        }
+
+        fn takeUserValue(self: *Self, argument: *const calls.Argument, ordinal: usize) anyerror!void {
+            const index = self.parameter_count;
+            if (index == self.rpc_parameters.len) return self.refuse(8144, 16, 2, "Procedure or function has too many arguments specified.", .{});
+            const used = &self.body_len;
+            try append(&self.query, used, if (self.call.supplied == 0) " " else ", ");
+            self.call.supplied += 1;
+            if (argument.name.len != 0) {
+                try append(&self.query, used, argument.name);
+                try append(&self.query, used, " = ");
+            }
+            if (argument.use_default) return append(&self.query, used, "DEFAULT");
+            const start = self.call.values_len;
+            if (argument.name.len != 0) {
+                try append(&self.rpc_values, &self.call.values_len, argument.name);
+            } else {
+                try append(&self.rpc_values, &self.call.values_len, "@_argument");
+                try wire.appendNumber(&self.rpc_values, &self.call.values_len, ordinal + 1);
+            }
+            self.rpc_parameters[index] = .{
+                .name_start = @intCast(start),
+                .name_len = @intCast(self.call.values_len - start),
+                .declared = types.declaredOf(&argument.kind),
+                .supplied = true,
+                .unnamed = argument.name.len == 0,
+                .returned = argument.by_reference,
+                .ordinal = @intCast(ordinal),
+            };
+            self.parameter_count = index + 1;
+            try append(&self.query, used, self.parameterName(index));
+            if (argument.by_reference) try append(&self.query, used, " OUTPUT");
+            try self.bind(index, argument.value);
+        }
+
+        fn startCall(self: *Self, db: *DB) anyerror!void {
+            const call = &self.call;
+            self.origin_use = .none;
+            switch (call.procedure) {
+                .executesql, .execute, .user => self.startStatements(),
+                .prepexec => {
+                    try self.keepStatement();
+                    self.startStatements();
+                },
+                .prepare => {
+                    try self.keepStatement();
+                    // Option 1: the metadata of the result comes back.
+                    const single = settings.statementEnd(self.query[0..self.body_len], 0);
+                    const describes = call.options & 1 != 0 and settings.skipEmpty(self.query[0..self.body_len], single) == self.body_len;
+                    self.phase = if (describes) .describe else .finish;
+                },
+                .cursorprepare => {
+                    try self.keepStatement();
+                    self.phase = .finish;
+                },
+                .unprepare, .cursorunprepare => {
+                    const number = call.handle orelse 0;
+                    if (!self.prepared.remove(number)) return self.refuse(8179, 16, 2, "Could not find prepared statement with handle {d}.", .{number});
+                    self.phase = .finish;
+                },
+                .cursoropen, .cursorexecute => try self.openCursor(),
+                .cursorprepexec => {
+                    try self.keepStatement();
+                    try self.openCursor();
+                },
+                .cursorfetch, .cursorclose => {
+                    const number = call.cursor orelse 0;
+                    const cursor = self.prepared.findCursor(number) orelse
+                        return self.refuse(16916, 16, 1, "A cursor with the handle {d} does not exist.", .{number});
+                    if (call.procedure == .cursorclose) {
+                        self.closeCursor(db, cursor.handle);
+                        self.phase = .finish;
+                        return;
                     }
-                } else {
-                    if (supplied == count) return error.UnsupportedRpc;
-                    var matched: ?usize = null;
-                    if (name.len == 0) matched = supplied else for (self.rpc_parameters[0..count], 0..) |*parameter, index| {
-                        if (equal(name, parameter.name[0..parameter.name_len])) {
-                            matched = index;
-                            break;
-                        }
+                    if (call.fetch == prepared.Fetch.info) {
+                        self.phase = .finish;
+                        return;
                     }
-                    const index = matched orelse return error.UnsupportedRpc;
-                    if (self.rpc_parameters[index].supplied) return error.MalformedPacket;
-                    try self.literal(value, &self.rpc_parameters[index], &values_len);
-                    supplied += 1;
+                    if (call.count < 0) return self.refuse(16914, 16, 1, "The number of rows to fetch must not be negative.", .{});
+                    call.window = prepared.window(cursor, call.fetch, call.row, call.count) orelse
+                        return self.refuse(16911, 16, 1, "The fetch type {d} is not supported by RAMSQL's server cursors.", .{call.fetch});
+                    if (!cursor.scrollable and call.fetch != prepared.Fetch.next and !(call.fetch == prepared.Fetch.first and cursor.first == 0))
+                        return self.refuse(16911, 16, 1, "This fetch type cannot be used with forward only cursors.", .{});
+                    self.phase = .cursor;
+                },
+                .cursoroption => return self.refuse(40510, 16, 1, "RAMSQL's server cursors are read only and take no sp_cursoroption.", .{}),
+                .reset_connection => {
+                    self.resetConnection(db, true);
+                    self.phase = .finish;
+                },
+                .describe_first_result_set, .describe_undeclared_parameters => self.phase = .describe,
+            }
+        }
+
+        fn startStatements(self: *Self) void {
+            self.whole = self.whole or settings.procedural(self.query[0..self.body_len], false);
+            self.phase = .statement;
+        }
+
+        fn keepStatement(self: *Self) anyerror!void {
+            const call = &self.call;
+            // The declarations are still at the start of rpc_values.
+            call.handle = self.prepared.add(self.rpc_values[0..call.declared_len], self.query[0..self.body_len]) catch
+                return self.refuse(701, 17, 123, "There is no room for another prepared statement in this session (at most {d}, {d} bytes of text); unprepare some.", .{ prepared.max_statements, prepared.text_bytes });
+        }
+
+        /// Whether the request waits for output parameter values.
+        fn wantsOutputs(self: *const Self) bool {
+            for (self.rpc_parameters[0..self.parameter_count]) |*parameter| if (parameter.returned) return true;
+            return false;
+        }
+
+        /// The returned parameters' current values as typed columns of one
+        /// row, for writeFinish.
+        fn evaluateOutputs(self: *Self, db: *DB) Error!void {
+            self.evaluate(db) catch |err| {
+                if (blockedError(err)) return error.WouldBlock;
+                return self.fail(db, err, "", 1);
+            };
+            self.columns.plan(&self.result, self.wireOptions());
+            self.phase = .finish;
+        }
+
+        fn evaluate(self: *Self, db: *DB) anyerror!void {
+            var used: usize = 0;
+            try append(&self.rpc_expanded, &used, "SELECT ");
+            var first = true;
+            for (self.rpc_parameters[0..self.parameter_count], 0..) |*parameter, index| {
+                if (!parameter.returned) continue;
+                if (!first) try append(&self.rpc_expanded, &used, ", ");
+                first = false;
+                // The declared type, whatever the literal's own.
+                try append(&self.rpc_expanded, &used, "CAST(");
+                try self.appendCurrent(&used, index);
+                try append(&self.rpc_expanded, &used, " AS ");
+                try types.appendTypeName(&self.rpc_expanded, &used, parameter.declared, literal_names);
+                try append(&self.rpc_expanded, &used, ")");
+            }
+            self.text_expanded = true;
+            self.text_len = used;
+            try self.run(db, false);
+        }
+
+        fn writeReturned(writer: *Writer, ordinal: usize, name: []const u8) Error!void {
+            try writer.byte(0xac); // RETURNVALUE
+            try writer.number(ordinal, 2);
+            try writer.byte(@intCast(@min(try wire.utf16Length(name), 255)));
+            try writer.unicode(name);
+            try writer.byte(1); // an output parameter
+            try writer.number(0, 4); // user type
+            try writer.number(1, 2); // nullable
+        }
+
+        fn writeFinish(self: *Self, db: *DB, writer: *Writer) Error!void {
+            if (self.work != .rpc) {
+                // A batch whose last statement had no DONE of its own (SET,
+                // an empty batch) still ends with one.
+                if (self.open_done) try writer.done(0, 0);
+                return self.endWork();
+            }
+            const call = &self.call;
+            try writer.byte(0x79); // RETURNSTATUS
+            try writer.number(@as(u32, @bitCast(call.status)), 4);
+            for (calls.slots(call.procedure), 0..) |slot, ordinal| {
+                if (!call.returned[@intFromEnum(slot.role)]) continue;
+                try writeReturned(writer, ordinal, call.returned_names[@intFromEnum(slot.role)].slice());
+                try writer.bytes(&.{ types.Token.intn, 4 });
+                if (self.returnedNumber(slot.role)) |number| {
+                    try writer.byte(4);
+                    try writer.number(@as(u32, @bitCast(@as(i32, @truncate(number)))), 4);
+                } else try writer.byte(0);
+            }
+            if (!call.failed and self.wantsOutputs()) {
+                var column: usize = 0;
+                for (self.rpc_parameters[0..self.parameter_count], 0..) |*parameter, index| {
+                    if (!parameter.returned) continue;
+                    var name_buffer: [1040]u8 = undefined;
+                    try writeReturned(writer, parameter.ordinal, if (parameter.unnamed) "" else self.returnedName(index, &name_buffer));
+                    self.columns.writeOutput(writer, &self.result, column, valueSession(db), &self.scratch, self.wireOptions()) catch |err| {
+                        if (err == error.BufferTooSmall) return error.BufferTooSmall;
+                        // proceed() takes this step's output back.
+                        self.fail(db, err, "", 1);
+                        return error.InvalidState;
+                    };
+                    column += 1;
                 }
             }
-            if (ordinal == 0 or supplied != count) return error.MalformedPacket;
-            return self.expand(self.query[0..query_len], count);
+            self.format_only = call.format_only;
+            self.browse = call.browse;
+            const more = self.rpc_position < self.request_len;
+            try writer.doneToken(0xfe, (if (call.failed) wire.done_error else 0) | (if (more) wire.done_more else 0), 0);
+            if (more) self.phase = .call else self.endWork();
         }
 
-        fn rpc(self: *Self, db: *DB, source: []const u8, writer: *Writer) Error!void {
-            const query = self.parseRpc(source) catch |err| return writer.failureToken(2812, @errorName(err), 0xfe);
-            const before = txStatus(db);
-            if (db.execute(query, &self.result)) |_| {
-                try notifyTransaction(writer, before, txStatus(db), isRollback(query));
-                self.textify(db, &self.result) catch |err| return writer.failureToken(245, @errorName(err), 0xfe);
-                self.results(writer, 0xff) catch |err| return writer.failureToken(245, @errorName(err), 0xfe);
-                try writer.byte(0x79); // RETURNSTATUS
-                try writer.number(0, 4);
-                try writer.doneToken(0xfe, 0, 0); // DONEPROC
-            } else |err| if (blockedError(err)) return error.WouldBlock else try writer.failureToken(switch (err) {
-                error.TableNotFound => 208,
-                error.ColumnNotFound => 207,
-                error.PrimaryKeyViolation => 2627,
-                error.NotNullViolation => 515,
-                error.DatabaseBusy => 1222,
-                error.InvalidRowCountInLimit => 1014,
-                error.IntegerOverflow => 8115,
-                error.DatetimeFieldOverflow => 517,
-                else => 102,
-            }, @errorName(err), 0xfe);
+        fn returnedNumber(self: *Self, role: calls.Role) ?i64 {
+            const call = &self.call;
+            const cursor = if (call.cursor) |number| self.prepared.findCursor(number) else null;
+            return switch (role) {
+                .handle => call.handle,
+                .cursor => call.cursor,
+                // What the cursor is, whatever was asked for: static, or
+                // (fast) forward only, and read only.
+                .scroll => if (cursor) |open| (if (open.scrollable) 8 else call.scroll & 0x14) else 0,
+                .concurrency => 1,
+                .rows => if (cursor) |open| (if (open.rows == prepared.unknown_rows) -1 else open.rows) else 0,
+                .row => if (cursor) |open| open.first else null,
+                .count => if (cursor) |open| (if (open.rows == prepared.unknown_rows) -1 else open.rows) else null,
+                .options => call.options,
+                .fetch => call.fetch,
+                .statement, .parameters, .code, .value => null,
+            };
         }
 
-        fn blockedError(err: anytype) bool {
-            const any: anyerror = err;
-            return any == error.WouldBlock;
+        // ---- server cursors -----------------------------------------------
+
+        fn openCursor(self: *Self) anyerror!void {
+            const call = &self.call;
+            const text = self.query[0..self.body_len];
+            const start = settings.skipEmpty(text, 0);
+            const words: settings.Words = .{ .source = text, .position = start };
+            const verb = words.peek();
+            const single = settings.skipEmpty(text, settings.statementEnd(text, start)) == text.len;
+            if (!has_cursors or !single or !(equal(verb, "select") or equal(verb, "with"))) {
+                // SQL Server runs what cannot be a cursor and returns no
+                // cursor handle: its rows come at once.
+                call.cursor = 0;
+                return self.startStatements();
+            }
+            const cursor = self.prepared.addCursor() catch
+                return self.refuse(16914, 16, 1, "This session has {d} server cursors open already; close some.", .{prepared.max_cursors});
+            cursor.scrollable = call.scroll & 0x0b != 0 or call.scroll & 0x14 == 0;
+            call.cursor = cursor.handle;
+            call.stage = 0;
+            self.position = start;
+            self.phase = .cursor;
         }
 
-        fn transactionRequest(db: *DB, source: []const u8, writer: *Writer) Error!void {
+        fn cursorStep(self: *Self, db: *DB) Error!void {
+            const saved = self.openFront(db);
+            const outcome = self.runCursor(db);
+            closeFront(db, saved);
+            outcome catch |err| {
+                if (blockedError(err)) return error.WouldBlock;
+                self.fail(db, err, "", 1);
+                if (self.call.procedure != .cursorfetch) {
+                    self.closeCursor(db, @intCast(self.call.cursor orelse 0));
+                    self.call.cursor = 0;
+                }
+            };
+        }
+
+        /// The next engine command of an open or a fetch. A lock wait runs
+        /// the same command again.
+        fn runCursor(self: *Self, db: *DB) anyerror!void {
+            if (comptime !has_cursors) return error.UnsupportedStatement;
+            const call = &self.call;
+            const cursor = self.prepared.findCursor(call.cursor orelse 0) orelse return error.InvalidState;
+            var name_buffer: [32]u8 = undefined;
+            var name_len: usize = 0;
+            try prepared.appendCursorName(&name_buffer, &name_len, cursor.handle);
+            const name = name_buffer[0..name_len];
+            if (call.procedure == .cursorfetch) return self.fetchCursor(db, cursor, name);
+            var used: usize = 0;
+            switch (call.stage) {
+                0 => {
+                    if (comptime has_front_end) {
+                        if (call.preview != .found) {
+                            // The translated text; the next step declares it.
+                            if (!try self.previewText(db, false, .none) or !call.alone)
+                                return self.refuse(16937, 16, 1, "A server cursor cannot be opened on the given statement or statements. Use a default result set or client cursor.", .{});
+                            return;
+                        }
+                    } else {
+                        const source = self.query[self.position..self.body_len];
+                        const written = trimSpace(source[0..settings.statementEnd(source, 0)]);
+                        const text = try self.expand(settings.withoutBrowse(written) orelse written, null, null);
+                        self.text_expanded = true;
+                        self.text_len = text.len;
+                    }
+                    try append(&self.scratch, &used, "DECLARE ");
+                    try append(&self.scratch, &used, name);
+                    try append(&self.scratch, &used, if (cursor.scrollable) " SCROLL CURSOR WITH HOLD FOR " else " CURSOR WITH HOLD FOR ");
+                    try append(&self.scratch, &used, self.ranText());
+                    try db.execute(self.scratch[0..used], &self.result);
+                    // Only a static cursor is counted (SQL Server fills it
+                    // when it opens); a forward one reports -1 rows.
+                    call.stage = if (cursor.scrollable) 1 else 3;
+                },
+                1 => {
+                    try append(&self.scratch, &used, "MOVE FORWARD ALL IN ");
+                    try append(&self.scratch, &used, name);
+                    try self.internal(db, self.scratch[0..used]);
+                    cursor.rows = @intCast(self.result.affected_rows);
+                    call.stage = 2;
+                },
+                2 => {
+                    try append(&self.scratch, &used, "MOVE ABSOLUTE 0 IN ");
+                    try append(&self.scratch, &used, name);
+                    try self.internal(db, self.scratch[0..used]);
+                    call.stage = 3;
+                },
+                else => {
+                    // rpc_expanded still holds the cursor's statement.
+                    self.originate(db, self.ranText(), .tables);
+                    try self.cursorShape(db, name);
+                },
+            }
+        }
+
+        /// The cursor's columns and no rows.
+        fn cursorShape(self: *Self, db: *DB, name: []const u8) anyerror!void {
+            if (comptime !has_cursors) return error.UnsupportedStatement;
+            if (!try db.describeCursor(name, &self.result)) return error.ObjectNotInPrerequisiteState;
+            if (comptime has_front_end) Front.clean(&self.result);
+            self.streaming = false;
+            self.last_batch = true;
+            self.row = 0;
+            self.sent = 0;
+            self.cursor_rows = true;
+            self.phase = .result;
+        }
+
+        fn fetchCursor(self: *Self, db: *DB, cursor: *prepared.Cursor, name: []const u8) anyerror!void {
+            const call = &self.call;
+            const window = call.window;
+            if (window.first <= 0 or window.count == 0 or window.first > cursor.rows) {
+                // Before the first row or past the last one: no rows.
+                try self.cursorShape(db, name);
+                cursor.first = if (window.first <= 0) 0 else window.first;
+                cursor.fetched = 0;
+                call.window.count = 0;
+                return;
+            }
+            var used: usize = 0;
+            if (cursor.scrollable and call.stage == 0 and cursor.at != window.first - 1) {
+                try append(&self.scratch, &used, "MOVE ABSOLUTE ");
+                try wire.appendNumber(&self.scratch, &used, @intCast(window.first - 1));
+                try append(&self.scratch, &used, " IN ");
+                try append(&self.scratch, &used, name);
+                try self.internal(db, self.scratch[0..used]);
+                call.stage = 1;
+                return;
+            }
+            try append(&self.rpc_expanded, &used, "FETCH FORWARD ");
+            try wire.appendNumber(&self.rpc_expanded, &used, @intCast(window.count));
+            try append(&self.rpc_expanded, &used, " FROM ");
+            try append(&self.rpc_expanded, &used, name);
+            self.text_expanded = true;
+            self.text_len = used;
+            cursor.at = null;
+            try self.run(db, true);
+            if (comptime has_front_end) Front.clean(&self.result);
+            cursor.first = window.first;
+            cursor.fetched = window.count;
+            self.cursor_rows = true;
+            self.phase = .result;
+        }
+
+        // ---- descriptions -------------------------------------------------
+
+        fn describeStep(self: *Self, db: *DB, writer: *Writer) Error!void {
+            self.writeDescription(db, writer) catch |err| {
+                if (err == error.BufferTooSmall) return error.BufferTooSmall;
+                if (blockedError(err)) return error.WouldBlock;
+                // proceed() takes this step's output back.
+                self.fail(db, err, "", 1);
+                return error.InvalidState;
+            };
+            self.phase = .finish;
+        }
+
+        /// writeDescription over the T-SQL runner. All that it asks stays as
+        /// it is until the last byte is written: a full buffer runs it again.
+        fn writePreview(self: *Self, db: *DB, writer: *Writer) anyerror!void {
+            var count: usize = 0;
+            if (self.call.procedure == .describe_undeclared_parameters) {
+                if (comptime !@hasDecl(DB, "describeParameters")) return error.UnsupportedStatement;
+                var oids: [max_parameters]u32 = @splat(0);
+                if (try self.previewText(db, true, .none)) {
+                    count = self.front.undeclared_count;
+                    if (count > oids.len) return error.RequestTooLarge;
+                    const saved = self.openFront(db);
+                    defer closeFront(db, saved);
+                    try db.describeParameters(self.ranText(), oids[0..count], self.scratch[0..count], &self.result);
+                }
+                try description.metadata(writer, &description.undeclared_parameters);
+                for (oids[0..count], 1..) |oid, ordinal| {
+                    var name: [1040]u8 = undefined;
+                    try description.row(writer, &description.undeclared_parameters, .{
+                        .ordinal = ordinal,
+                        .name = std.fmt.bufPrint(&name, "@{s}", .{self.front.undeclaredName(ordinal)}) catch return error.UnsupportedValue,
+                        .column = description.columnOfOid(oid),
+                    });
+                }
+            } else {
+                // @browse_information_mode: 1 as FOR BROWSE, 2 as a cursor;
+                // both name the tables.
+                const preparing = self.call.procedure == .prepare;
+                const tables = !preparing and self.call.options != 0;
+                const found = try self.previewText(db, false, if (tables) .tables else .flags);
+                if (preparing and !found) return;
+                if (found) self.columns.plan(&self.result, self.wireOptions()) else self.columns.count = 0;
+                if (preparing) {
+                    self.flagColumns();
+                    try self.columns.writeMetadata(writer, &self.result);
+                } else {
+                    count = self.columns.count;
+                    const known = if (found) self.knownOrigins() else null;
+                    try description.metadata(writer, &description.first_result_set);
+                    for (self.columns.items[0..count], 0..) |column, index| {
+                        try description.row(writer, &description.first_result_set, .{ .ordinal = index + 1, .name = self.result.column_names[index].slice(), .column = column, .origin = if (known) |store| description.originOf(store, db, index, tables) else null });
+                    }
+                }
+            }
+            try writer.doneCommand(0xff, wire.done_count | wire.done_more, 0xc1, count);
+            self.origin_use = .none;
+        }
+
+        fn writeDescription(self: *Self, db: *DB, writer: *Writer) anyerror!void {
+            if (comptime has_front_end) return self.writePreview(db, writer);
+            const written = trimSpace(self.query[0..self.body_len]);
+            const source = settings.withoutBrowse(written) orelse written;
+            var count: usize = 0;
+            if (self.call.procedure == .describe_undeclared_parameters) {
+                if (comptime !@hasDecl(DB, "describeParameters")) return error.UnsupportedStatement;
+                var undeclared: Undeclared = .{};
+                const text = try self.expand(source, null, &undeclared);
+                var oids: [max_parameters]u32 = @splat(0);
+                count = undeclared.count;
+                try db.describeParameters(text, oids[0..count], self.scratch[0..count], &self.result);
+                try description.metadata(writer, &description.undeclared_parameters);
+                for (undeclared.names[0..count], oids[0..count], 1..) |name, oid, ordinal| {
+                    try description.row(writer, &description.undeclared_parameters, .{
+                        .ordinal = ordinal,
+                        .name = source[name.start..][0..name.len],
+                        .column = description.columnOfOid(oid),
+                    });
+                }
+            } else {
+                if (comptime !@hasDecl(DB, "describe")) return error.UnsupportedStatement;
+                const text = try self.expand(source, null, null);
+                try db.describe(text, &self.result);
+                self.columns.plan(&self.result, self.wireOptions());
+                if (self.call.procedure == .prepare) {
+                    if (self.columns.count == 0) return;
+                    self.originate(db, text, .flags);
+                    self.flagColumns();
+                    self.origin_use = .none;
+                    try self.columns.writeMetadata(writer, &self.result);
+                } else {
+                    count = self.columns.count;
+                    // @browse_information_mode: 1 as FOR BROWSE, 2 as a
+                    // cursor; both name the tables.
+                    const tables = self.call.options != 0;
+                    self.originate(db, text, if (tables) .tables else .flags);
+                    const known = self.knownOrigins();
+                    self.origin_use = .none;
+                    try description.metadata(writer, &description.first_result_set);
+                    for (self.columns.items[0..count], 0..) |column, index| {
+                        try description.row(writer, &description.first_result_set, .{ .ordinal = index + 1, .name = self.result.column_names[index].slice(), .column = column, .origin = if (known) |store| description.originOf(store, db, index, tables) else null });
+                    }
+                }
+            }
+            try writer.doneCommand(0xff, wire.done_count | wire.done_more, 0xc1, count);
+        }
+
+        // ---- bulk load ----------------------------------------------------
+
+        /// INSERT BULK: checks the target now, so a wrong name is this
+        /// batch's error, and expects the rows in the next message.
+        fn insertBulk(self: *Self, db: *DB, source: []const u8, start: usize) anyerror!void {
+            if (comptime !has_copy or !@hasDecl(DB, "copyDescribe")) return error.UnsupportedStatement;
+            self.position = source.len;
+            const dialect = db.dialect;
+            db.dialect = .postgres;
+            defer db.dialect = dialect;
+            // Drivers quote every name. One created without quotes was
+            // folded to lower case, so that spelling is tried second.
+            for ([_]bool{ false, true }) |fold| {
+                var buffer: [16384]u8 = undefined;
+                const target = try bulk_load.parse(source[start..], fold, &buffer);
+                var used: usize = 0;
+                try append(&self.rpc_expanded, &used, "COPY ");
+                try append(&self.rpc_expanded, &used, target.table);
+                try append(&self.rpc_expanded, &used, " (");
+                try append(&self.rpc_expanded, &used, target.columns);
+                try append(&self.rpc_expanded, &used, ") FROM STDIN");
+                self.text_expanded = true;
+                self.text_len = used;
+                if (db.copyDescribe(self.rpc_expanded[0..used], &self.scratch)) |_| {
+                    self.bulk = .{ .expected = true };
+                    return;
+                } else |err| {
+                    const any: anyerror = err;
+                    if (fold or (any != error.TableNotFound and any != error.ColumnNotFound)) return any;
+                }
+            }
+        }
+
+        /// One packet of a BulkLoad message. Its rows are inserted as they
+        /// come: only a row cut by the packet's end stays in `message`.
+        fn bulkPacket(self: *Self, db: *DB, payload: []const u8, final: bool) void {
+            const bulk = &self.bulk;
+            if (!bulk.expected and !bulk.failed) {
+                self.bulk = .{ .failed = true };
+                self.message_len = 0;
+                self.note(4002, 16, 1, "The incoming tabular data stream (TDS) protocol stream is incorrect: bulk load data without an INSERT BULK statement.", .{});
+            }
+            bulk.final = final;
+            if (!bulk.failed) {
+                if (bulk.position != 0) {
+                    std.mem.copyForwards(u8, self.message[0 .. self.message_len - bulk.position], self.message[bulk.position..self.message_len]);
+                    self.message_len -= bulk.position;
+                    bulk.position = 0;
+                }
+                if (payload.len > self.message.len - self.message_len) {
+                    self.fail(db, error.RequestTooLarge, "", 1);
+                    self.dropBulk(db);
+                } else {
+                    @memcpy(self.message[self.message_len..][0..payload.len], payload);
+                    self.message_len += payload.len;
+                }
+            }
+            self.work = .bulk;
+            self.phase = .bulk;
+        }
+
+        fn dropBulk(self: *Self, db: *DB) void {
+            if (comptime has_copy) if (self.bulk.opened) db.copyFail();
+            self.bulk.opened = false;
+            self.bulk.failed = true;
+            self.phase = .bulk;
+        }
+
+        /// The packets read so far are used up; the next ones follow.
+        fn awaitPackets(self: *Self) void {
+            self.work = .none;
+            self.quiet = true;
+        }
+
+        fn bulkStep(self: *Self, db: *DB) Error!void {
+            if (self.bulk.failed) {
+                self.message_len = 0;
+                if (!self.bulk.final) return self.awaitPackets();
+                self.bulk = .{};
+                self.phase = .problem;
+                return;
+            }
+            self.bulkRow(db) catch |err| {
+                if (blockedError(err)) return error.WouldBlock;
+                if (err == error.MalformedPacket and !self.bulk.final) return self.awaitPackets();
+                self.fail(db, err, "", 1);
+                self.dropBulk(db);
+                // The client's Attention ended it: nothing is reported.
+                if (self.work == .none) self.bulk = .{};
+            };
+        }
+
+        fn bulkRow(self: *Self, db: *DB) anyerror!void {
+            if (comptime !has_copy) return error.UnsupportedStatement;
+            const bulk = &self.bulk;
+            const dialect = db.dialect;
+            db.dialect = .postgres;
+            defer db.dialect = dialect;
+            if (!bulk.opened) {
+                _ = try db.copyBeginWith(self.ranText(), &self.result);
+                bulk.opened = true;
+                return;
+            }
+            if (bulk.waiting) {
+                db.copyResume() catch |err| {
+                    bulk.opened = blockedError(err);
+                    return err;
+                };
+                bulk.waiting = false;
+                return;
+            }
+            var cursor: wire.Cursor = .{ .source = self.message[bulk.position..self.message_len] };
+            if (!bulk.described) {
+                try self.bulk_columns.read(&cursor);
+                bulk.position += cursor.position;
+                bulk.described = true;
+                return;
+            }
+            if (bulk.ended or cursor.source.len == 0) {
+                if (!bulk.final) return self.awaitPackets();
+                bulk.opened = false;
+                const rows = db.copyEnd() catch |err| {
+                    self.rolled_back = true;
+                    return err;
+                };
+                self.bulk = .{};
+                self.result.clear(rows);
+                if (comptime @hasField(DB.Result, "command")) self.result.command = .copy;
+                self.work = .batch;
+                self.body_len = 0;
+                self.position = 0;
+                self.notices_due = has_notices;
+                self.phase = .result;
+                return;
+            }
+            var fields: [bulk_load.max_columns]?[]const u8 = undefined;
+            if (try bulk_load.next(&self.bulk_columns, &cursor, &fields, &self.rpc_values, &self.scratch) == .done) {
+                bulk.position += cursor.position;
+                bulk.ended = true;
+                return;
+            }
+            bulk.position += cursor.position;
+            // A row that waits for a lock is the engine's already; an error
+            // has rolled the load back.
+            db.copyRow(self.ranText(), fields[0..self.bulk_columns.count]) catch |err| {
+                bulk.waiting = blockedError(err);
+                bulk.opened = bulk.waiting;
+                return err;
+            };
+        }
+
+        // ---- transaction manager ------------------------------------------
+
+        fn startTransactionRequest(self: *Self, db: *DB, source: []const u8) Error!void {
             const payload = try allHeaders(source);
             if (payload.len < 4) return error.MalformedPacket;
-            const operation = le(payload[0..2]);
-            if (!@hasDecl(DB, "beginTransaction")) return writer.failure(40510, "Transactions are unavailable for this database adapter");
-            if (operation == 5) {
-                const name_bytes: usize = @as(usize, payload[3]) * 2;
-                if (payload.len != 4 + name_bytes or payload[2] > 4) return error.MalformedPacket;
-                if (db.beginTransaction()) |_| {
-                    try writer.transaction(8);
-                    try writer.done(0, 0);
-                } else |err| try writer.failure(1222, @errorName(err));
-            } else if (operation == 7 or operation == 8) {
-                const name_bytes: usize = @as(usize, payload[2]) * 2;
-                if (name_bytes > payload.len - 4) return error.MalformedPacket;
-                const flags = payload[3 + name_bytes];
-                const continuation = flags & 1 != 0;
-                if (flags & 0xfe != 0 or payload.len != 4 + name_bytes + (if (continuation) @as(usize, 2) else 0)) return error.MalformedPacket;
-                if (continuation and (payload[4 + name_bytes] > 4 or payload[5 + name_bytes] != 0)) return error.MalformedPacket;
-                const before = txStatus(db);
-                const outcome = if (operation == 7) db.commitTransaction() else db.rollbackTransaction();
-                if (outcome) |_| {
-                    if (before != 'I') try writer.transaction(if (operation == 7) 9 else 10);
-                    if (continuation) {
-                        if (db.beginTransaction()) |_| {
-                            try writer.transaction(8);
-                        } else |err| return writer.failure(1222, @errorName(err));
-                    }
-                    try writer.done(0, 0);
-                } else |err| try writer.failure(1222, @errorName(err));
-            } else try writer.failure(40510, "Unsupported TDS transaction manager operation");
+            self.work = .batch;
+            self.phase = .result;
+            self.body_len = 0;
+            self.position = 0;
+            self.parameter_count = 0;
+            self.open_done = true;
+            self.transactionRequest(db, payload) catch |err| {
+                if (err == error.MalformedPacket) {
+                    self.work = .none;
+                    return error.MalformedPacket;
+                }
+                self.fail(db, err, "", 1);
+            };
         }
+
+        fn transactionRequest(self: *Self, db: *DB, payload: []const u8) anyerror!void {
+            const operation = le(payload[0..2]);
+            if (comptime !has_transactions) return self.refuse(40510, 16, 1, "Transactions are unavailable for this database adapter.", .{});
+            switch (operation) {
+                5 => { // TM_BEGIN_XACT
+                    const name_bytes: usize = @as(usize, payload[3]) * 2;
+                    if (payload.len != 4 + name_bytes) return error.MalformedPacket;
+                    try self.isolate(db, payload[2]);
+                    try self.beginTransaction(db);
+                    self.commandDone(.begin);
+                },
+                7, 8 => { // TM_COMMIT_XACT, TM_ROLLBACK_XACT
+                    const name_bytes: usize = @as(usize, payload[2]) * 2;
+                    if (name_bytes > payload.len - 4) return error.MalformedPacket;
+                    const flags = payload[3 + name_bytes];
+                    const continuation = flags & 1 != 0;
+                    if (flags & 0xfe != 0) return error.MalformedPacket;
+                    if (continuation) {
+                        const rest = payload[4 + name_bytes ..];
+                        if (rest.len < 2 or rest.len != 2 + @as(usize, rest[1]) * 2) return error.MalformedPacket;
+                    } else if (payload.len != 4 + name_bytes) return error.MalformedPacket;
+                    if (operation == 8 and name_bytes != 0) {
+                        try self.savepoint(db, "ROLLBACK TO SAVEPOINT ", payload[3..][0..name_bytes]);
+                        return self.commandDone(.rollback);
+                    }
+                    if (operation == 7) try self.commitTransaction(db) else try self.rollbackTransaction(db);
+                    if (continuation) {
+                        try self.isolate(db, payload[4 + name_bytes]);
+                        // The end is told before the next one begins.
+                        self.phase = .restart;
+                    } else if (operation == 7) self.commandDone(.commit) else self.commandDone(.rollback);
+                },
+                9 => { // TM_SAVE_XACT
+                    const name_bytes: usize = @as(usize, payload[2]) * 2;
+                    if (name_bytes == 0 or payload.len < 3 + name_bytes) return error.MalformedPacket;
+                    if (txStatus(db) == 'I') return self.refuse(628, 16, 0, "Cannot issue SAVE TRANSACTION when there is no active transaction.", .{});
+                    try self.savepoint(db, "SAVEPOINT ", payload[3..][0..name_bytes]);
+                    self.commandDone(.begin);
+                },
+                else => return self.refuse(40510, 16, 1, "Distributed transactions are not supported (transaction manager request {d}).", .{operation}),
+            }
+        }
+
+        fn isolate(self: *Self, db: *DB, level: u8) anyerror!void {
+            if (comptime has_front_end) {
+                self.front.isolation = switch (level) {
+                    0 => return, // as it is
+                    1, 2 => .read_committed,
+                    3, 5 => .repeatable_read,
+                    4 => .serializable,
+                    else => return error.MalformedPacket,
+                };
+                return;
+            }
+            try self.setIsolation(db, switch (level) {
+                0 => return, // as it is
+                1 => .read_uncommitted,
+                2 => .read_committed,
+                3 => .repeatable_read,
+                4 => .serializable,
+                5 => .snapshot,
+                else => return error.MalformedPacket,
+            });
+        }
+
+        fn savepoint(self: *Self, db: *DB, comptime command: []const u8, name: []const u8) anyerror!void {
+            var decoded: [256]u8 = undefined;
+            const text = try fromUtf16(name, &decoded);
+            var buffer: [600]u8 = undefined;
+            var used: usize = 0;
+            try append(&buffer, &used, command ++ "\"");
+            for (text) |byte| {
+                if (byte == '"') try append(&buffer, &used, "\"");
+                try append(&buffer, &used, &.{byte});
+            }
+            try append(&buffer, &used, "\"");
+            self.internal(db, buffer[0..used]) catch |err| {
+                if (blockedError(err)) return error.UnsupportedStatement;
+                return err;
+            };
+        }
+
+        /// The second half of a commit or rollback that begins a new
+        /// transaction.
+        fn restartTransaction(self: *Self, db: *DB, writer: *Writer) Error!void {
+            if (try self.tellTransaction(db, writer)) return;
+            self.beginTransaction(db) catch |err| return self.fail(db, err, "", 1);
+            self.commandDone(.begin);
+        }
+
+        // ---- the session --------------------------------------------------
 
         /// sp_reset_connection: DISCARD ALL's session reset (cursors,
         /// prepared statements, settings, temporary objects, locks), after
         /// a rollback unless the client keeps its transaction.
         fn resetConnection(self: *Self, db: *DB, end_transaction: bool) void {
+            if (comptime has_front_end) self.front.reset(db, !end_transaction);
+            self.cursors_due = false;
+            if (comptime @hasDecl(DB, "setAutocommit") and @hasField(DB, "autocommit")) db.autocommit = true;
             if (end_transaction) {
                 if (comptime @hasDecl(DB, "rollbackTransaction")) db.rollbackTransaction() catch {};
+                self.rolled_back = true;
             }
+            self.prepared.clear();
+            self.bulk = .{};
+            self.nocount = false;
+            self.format_only = false;
+            self.browse = false;
+            self.text_size = 0x7fffffff;
+            self.close_cursors = false;
+            self.reset_done = true;
             if (comptime @hasDecl(DB, "transactionStatus")) {
                 if (db.transactionStatus() != 'I') return;
             }
-            db.execute("DISCARD ALL", &self.result) catch {};
+            self.internal(db, "DISCARD ALL") catch {};
+        }
+
+        /// Whether the input begins with a whole Attention packet.
+        fn attentionLength(input: []const u8) usize {
+            if (input.len < 8 or input[0] != 6) return 0;
+            const length = be16(input[2..4]);
+            return if (length >= 8 and length <= input.len) length else 0;
+        }
+
+        /// The client gave up on the answer at hand: whatever runs, waits
+        /// or streams ends here.
+        fn abandon(self: *Self, db: *DB) void {
+            if (comptime @hasDecl(DB, "requestCancel") and @hasDecl(DB, "blocked")) if (db.blocked()) {
+                db.requestCancel();
+                // Another text than the parked one: it ends canceled.
+                const copying = if (comptime has_copy) db.copyBlocked() else false;
+                if (copying) {
+                    if (comptime has_copy) db.copyResume() catch {
+                        self.bulk.opened = false;
+                    };
+                } else {
+                    db.execute("SELECT 1", &self.result) catch {};
+                }
+            };
+            self.stopFront(db);
+            self.closeStream(db);
+            if (self.bulk.opened) self.dropBulk(db);
+            self.bulk = .{};
+            self.endWork();
+            self.attention = false;
+        }
+
+        fn step(self: *Self, db: *DB, writer: *Writer) Error!void {
+            if (self.reset_done) {
+                // ENVCHANGE 18: the reset the request asked for is done.
+                try writer.bytes(&.{ 0xe3, 3, 0, 18, 0, 0 });
+                self.reset_done = false;
+                return;
+            }
+            return switch (self.phase) {
+                .call => self.nextCall(db),
+                .declared => self.writeDeclared(writer),
+                .statement => self.nextStatement(db),
+                .cursor => self.cursorStep(db),
+                .describe => self.describeStep(db, writer),
+                .result => self.writeResult(db, writer),
+                .rows => self.writeNextRow(db, writer),
+                .problem => self.writeProblem(db, writer),
+                .outputs => self.evaluateOutputs(db),
+                .finish => self.writeFinish(db, writer),
+                .restart => self.restartTransaction(db, writer),
+                .bulk => self.bulkStep(db),
+                .front => self.frontStep(db),
+                .event => self.eventStep(db, writer),
+            };
+        }
+
+        /// Takes the work's steps until it ends, waits for a lock or more
+        /// packets, or the output is full. `consumed`: input this call read.
+        fn proceed(self: *Self, db: *DB, out: []u8, consumed: usize) Error!Reply {
+            var writer: Writer = .{ .out = out, .packet_size = self.packet_size, .packet_id = self.response_id };
+            try writer.open();
+            var progressed = consumed != 0;
+            var waiting = false;
+            self.quiet = false;
+            self.pausing = false;
+            while (self.work != .none and !self.pausing) {
+                const mark = writer;
+                const phase = self.phase;
+                self.step(db, &writer) catch |err| {
+                    writer = mark;
+                    switch (err) {
+                        error.WouldBlock => {
+                            waiting = true;
+                            break;
+                        },
+                        error.BufferTooSmall => {
+                            if (mark.pos != 8) break; // go on in the next buffer
+                            // One token run larger than the whole buffer.
+                            if (phase == .problem) return err;
+                            self.note(701, 17, 123, "A row or its metadata is larger than the server's response buffer.", .{});
+                            self.fail(db, error.Refused, "", 1);
+                        },
+                        else => {
+                            if (phase == .problem) {
+                                // Its text cannot be sent as UTF-16.
+                                if (self.problem.length == 0) return err;
+                                self.problem.length = 0;
+                            } else if (self.work != .none and self.phase == phase) self.fail(db, err, "", 1);
+                        },
+                    }
+                };
+                progressed = true;
+            }
+            var reply: Reply = .{ .consumed = consumed };
+            const ended = self.work == .none and !self.quiet;
+            if (!ended and writer.pos == writer.start + 8) {
+                // Nothing in the last packet: it is not sent.
+                writer.pos = writer.start;
+                writer.packet_id -%= 1;
+            } else writer.seal(ended);
+            reply.written = writer.pos;
+            self.response_id = if (ended) 1 else writer.packet_id;
+            reply.blocked = waiting and !progressed;
+            return reply;
+        }
+
+        /// The answer to an Attention packet of `length` bytes. As from SQL
+        /// Server, the message of a request it `interrupted` ends first and
+        /// the acknowledgement is a message of its own: JDBC and tedious
+        /// wait for both.
+        fn acknowledge(self: *Self, out: []u8, length: usize, interrupted: bool) Error!Reply {
+            var used: usize = 0;
+            if (interrupted or self.unfinished) {
+                var ending: Writer = .{ .out = out, .packet_size = self.packet_size, .packet_id = self.response_id };
+                try ending.open();
+                try ending.done(wire.done_error, 0);
+                ending.seal(true);
+                used = ending.pos;
+                self.response_id = 1;
+                self.unfinished = false;
+            }
+            var writer: Writer = .{ .out = out[used..], .packet_size = self.packet_size, .packet_id = self.response_id };
+            try writer.open();
+            try writer.done(wire.done_attention, 0);
+            writer.seal(true);
+            self.response_id = 1;
+            self.attention = false;
+            return .{ .consumed = length, .written = used + writer.pos };
         }
 
         pub fn handle(self: *Self, db: *DB, input: []const u8, out: []u8) Error!Reply {
             // TDS BIT parameters arrive as integer 0/1 (design §4.2).
             if (@hasField(DB, "dialect")) db.dialect = .tds;
             if (self.state == .closed) return error.InvalidState;
+            if (self.work != .none) {
+                if (out.len < try self.requiredCapacity()) return error.BufferTooSmall;
+                const attention_length = attentionLength(input);
+                if (attention_length != 0) {
+                    self.abandon(db);
+                    return self.acknowledge(out, attention_length, true);
+                }
+                const reply = try self.proceed(db, out, 0);
+                if (self.work != .none or reply.written != 0 or reply.blocked) return reply;
+                // The packets read so far are used up: on to the next one.
+            }
             if (input.len < 8) return .{};
             const packet_length = be16(input[2..4]);
             // Status: EOM 0x01, IGNORE 0x02, RESETCONNECTION 0x08,
-            // RESETCONNECTIONSKIPTRAN 0x10 (MS-TDS 2.2.3.1.2).
+            // RESETCONNECTIONSKIPTRAN 0x10 (MS-TDS 2.2.3.1.2). The other bits
+            // are ignored, as it says: SqlClient sets 0x04 in every packet
+            // of a message but the last.
             const status = input[1];
-            if (packet_length < 8 or input[7] != 0 or status & ~@as(u8, 0x1b) != 0) return error.MalformedPacket;
+            if (packet_length < 8 or input[7] != 0) return error.MalformedPacket;
             if (input.len < packet_length) return .{};
             if (out.len < try self.requiredCapacity()) return error.BufferTooSmall;
             const payload = input[8..packet_length];
-            if (payload.len > self.message.len - self.message_len) return error.RequestTooLarge;
-            if (self.message_len != 0 and (input[0] != self.message_type or input[6] != self.next_packet_id)) return error.InvalidSequence;
             const final = status & 1 != 0;
+            if (self.state == .ready and input[0] == 6) {
+                // Nothing runs any more: only a load or a message in parts
+                // is given up.
+                self.abandon(db);
+                self.message_dropped = false;
+                return self.acknowledge(out, packet_length, false);
+            }
+            if (self.state == .ready and input[0] == 7) {
+                if (self.message_len != 0 and !self.bulk.expected) return error.InvalidSequence;
+                if (final and status & 0x02 != 0) {
+                    self.abandon(db);
+                    return .{ .consumed = packet_length };
+                }
+                self.bulkPacket(db, payload, final);
+                return self.proceed(db, out, packet_length);
+            }
+            // Any other request ends a load that got no rows.
+            if (self.bulk.opened or self.bulk.position != 0) return error.InvalidSequence;
+            const continued = self.message_len != 0 or self.message_dropped;
+            // The PacketID is ignored, as MS-TDS 2.2.3.1.5 says: FreeTDS
+            // (pymssql, PHP, Ruby) numbers every packet 1.
+            if (continued and input[0] != self.message_type) return error.InvalidSequence;
             if (!final and payload.len == 0) return error.MalformedPacket;
             // A pooled connection is reset before its next request (RB-23):
             // the transaction ends unless SKIPTRAN, then the session's state.
-            if (self.message_len == 0 and self.state == .ready and status & 0x18 != 0) self.resetConnection(db, status & 0x08 != 0);
+            if (!continued and self.state == .ready and status & 0x18 != 0) self.resetConnection(db, status & 0x08 != 0);
             // IGNORE with EOM: the client abandoned the message.
             if (final and status & 0x02 != 0) {
                 self.message_len = 0;
+                self.message_dropped = false;
                 return .{ .consumed = packet_length };
             }
-            const saved_len = self.message_len;
-            const saved_id = self.next_packet_id;
-            if (!final or self.message_len != 0) {
-                if (self.message_len == 0) self.message_type = input[0];
-                @memcpy(self.message[self.message_len..][0..payload.len], payload);
-                self.message_len += payload.len;
-                self.next_packet_id = input[6] +% 1;
+            if (!final or continued) {
+                self.message_type = input[0];
+                if (self.message_dropped or payload.len > self.message.len - self.message_len) {
+                    if (self.state != .ready) return error.RequestTooLarge;
+                    self.message_dropped = true;
+                    self.message_len = 0;
+                } else {
+                    @memcpy(self.message[self.message_len..][0..payload.len], payload);
+                    self.message_len += payload.len;
+                }
                 if (!final) return .{ .consumed = packet_length };
             }
-            const source = if (self.message_len == 0) payload else self.message[0..self.message_len];
-            var keep_message = false;
-            defer {
-                if (!keep_message) self.message_len = 0;
+            if (self.state == .ready) {
+                self.bulk = .{};
+                try self.startRequest(db, input[0], if (continued) self.message[0..self.message_len] else payload);
+                // Batches are decoded and RPCs copied by now.
+                self.message_len = 0;
+                return self.proceed(db, out, packet_length);
             }
+            const source = if (continued) self.message[0..self.message_len] else payload;
+            defer self.message_len = 0;
             var writer: Writer = .{ .out = out, .packet_size = self.packet_size };
             try writer.open();
             var reply: Reply = .{ .consumed = packet_length };
-            const outcome: Error!void = switch (self.state) {
-                .prelogin => blk: {
-                    if (input[0] != 0x12) return error.InvalidState;
-                    reply.close = try self.prelogin(source, &writer, &reply);
-                    break :blk {};
-                },
-                .login => blk: {
-                    if (input[0] != 0x10) return error.InvalidState;
-                    reply.close = try self.login(db, source, &writer);
-                    // A reassembled LOGIN7 held the obfuscated password.
-                    if (self.message_len != 0) std.crypto.secureZero(u8, self.message[0..self.message_len]);
-                    break :blk {};
-                },
-                .ready => switch (input[0]) {
-                    1 => self.batch(db, source, &writer),
-                    3 => self.rpc(db, source, &writer),
-                    6 => writer.done(0x20, 0), // ATTENTION acknowledgement
-                    0x0e => transactionRequest(db, source, &writer),
-                    else => writer.failure(40510, "Unsupported TDS packet type"),
-                },
-                .closed => return error.InvalidState,
-            };
-            outcome catch |err| {
-                if (err != error.WouldBlock) return err;
-                // Parked: the final packet is re-delivered, so drop it from
-                // the reassembly buffer and keep the earlier packets.
-                keep_message = saved_len != 0;
-                self.message_len = saved_len;
-                self.next_packet_id = saved_id;
-                return .{ .blocked = true };
-            };
+            if (self.state == .prelogin) {
+                if (input[0] != 0x12) return error.InvalidState;
+                reply.close = try self.prelogin(source, &writer, &reply);
+            } else {
+                if (input[0] != 0x10) return error.InvalidState;
+                // A reassembled LOGIN7 holds the obfuscated password.
+                defer if (continued) std.crypto.secureZero(u8, self.message[0..self.message_len]);
+                reply.close = try self.login(db, source, &writer);
+            }
             writer.seal(true);
             reply.written = writer.pos;
             if (reply.close) self.state = .closed;
             return reply;
+        }
+
+        /// A complete request of a logged-in client becomes the work.
+        fn startRequest(self: *Self, db: *DB, kind: u8, source: []const u8) Error!void {
+            self.attention = false;
+            self.unfinished = false;
+            self.response_id = 1;
+            const known = kind == 1 or kind == 3 or kind == 0x0e;
+            if (self.message_dropped or !known) {
+                self.work = .batch;
+                self.phase = .statement;
+                self.body_len = 0;
+                self.position = 0;
+                self.parameter_count = 0;
+                const dropped = self.message_dropped;
+                self.message_dropped = false;
+                if (dropped) {
+                    self.note(8623, 16, 1, "The request is larger than {d} bytes, the server's limit for one request.", .{max_request_bytes});
+                } else self.note(40510, 16, 1, "The TDS packet type {d} is not supported.", .{kind});
+                return self.fail(db, error.Refused, "", 1);
+            }
+            switch (kind) {
+                1 => try self.startBatch(db, source),
+                3 => try self.startRpc(db, source),
+                else => try self.startTransactionRequest(db, source),
+            }
         }
     };
 }

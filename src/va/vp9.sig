@@ -1169,8 +1169,8 @@ pub fn tileSizes(out: []u8, width: u32, height: u32, log2_cols: u3, log2_rows: u
     for (0..rows) |i| for (0..cols) |j| {
         const ii: u32 = @intCast(i);
         const jj: u32 = @intCast(j);
-        const w = (sb_cols * (jj + 1) >> log2_cols) - (sb_cols * jj >> log2_cols);
-        const h = (sb_rows * (ii + 1) >> log2_rows) - (sb_rows * ii >> log2_rows);
+        const w = ((sb_cols * (jj + 1)) >> log2_cols) - ((sb_cols * jj) >> log2_cols);
+        const h = ((sb_rows * (ii + 1)) >> log2_rows) - ((sb_rows * ii) >> log2_rows);
         std.mem.writeInt(u16, out[n * 4 ..][0..2], @intCast(w), .little);
         std.mem.writeInt(u16, out[n * 4 + 2 ..][0..2], @intCast(h), .little);
         n += 1;

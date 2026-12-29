@@ -378,7 +378,7 @@ fn setTimes(lease_time: u32, t1_opt: ?u32, t2_opt: ?u32) void {
     const lt = @max(lease_time, 1);
     var t2 = t2_opt orelse @as(u32, @intCast(@as(u64, lt) * 7 / 8));
     if (t2 > lt) t2 = @intCast(@as(u64, lt) * 7 / 8);
-    var t1 = t1_opt orelse lt / 2;
+    var t1 = t1_opt orelse (lt / 2);
     if (t1 > t2) t1 = @min(lt / 2, t2);
     lease.lease_time = lt;
     lease.t1_time = t1;
@@ -544,9 +544,9 @@ fn buildFrame(
 // ══════════════════════════════════════════════════════════════════════════════
 
 fn readBe32(data: []const u8, offset: usize) u32 {
-    return @as(u32, data[offset]) << 24 |
-        @as(u32, data[offset + 1]) << 16 |
-        @as(u32, data[offset + 2]) << 8 |
+    return (@as(u32, data[offset]) << 24) |
+        (@as(u32, data[offset + 1]) << 16) |
+        (@as(u32, data[offset + 2]) << 8) |
         data[offset + 3];
 }
 

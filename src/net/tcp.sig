@@ -1335,7 +1335,7 @@ fn receive(c: *Connection, seg: *const Segment, payload_in: []const u8) void {
             }
         } else if (take > 0 and !c.ack_now) {
             c.segs_unacked += 1;
-            if (c.segs_unacked >= 2 or seg.flags & FLAG_PSH != 0 and take < c.mss) {
+            if (c.segs_unacked >= 2 or (seg.flags & FLAG_PSH != 0 and take < c.mss)) {
                 c.ack_now = true;
             } else if (c.delack_deadline == 0) {
                 c.delack_deadline = now + DELAYED_ACK_US;
@@ -1581,13 +1581,13 @@ fn parseHeader(data: []const u8) ?Segment {
     const data_offset: usize = @as(usize, data[12] >> 4) * 4;
     if (data_offset < HEADER_MIN or data_offset > data.len) return null;
     return .{
-        .src_port = @as(u16, data[0]) << 8 | data[1],
-        .dst_port = @as(u16, data[2]) << 8 | data[3],
+        .src_port = (@as(u16, data[0]) << 8) | data[1],
+        .dst_port = (@as(u16, data[2]) << 8) | data[3],
         .seq = readBe32(data, 4),
         .ack = readBe32(data, 8),
         .data_offset = data_offset,
         .flags = data[13],
-        .window = @as(u16, data[14]) << 8 | data[15],
+        .window = (@as(u16, data[14]) << 8) | data[15],
     };
 }
 
@@ -1609,7 +1609,7 @@ fn parseSynOptions(tcp_data: []const u8, data_offset: usize) SynOptions {
         if (len < 2 or i + len > opts.len) break;
         switch (kind) {
             OPT_MSS => if (len == 4) {
-                out.mss = @max(@as(u16, opts[i + 2]) << 8 | opts[i + 3], 536);
+                out.mss = @max((@as(u16, opts[i + 2]) << 8) | opts[i + 3], 536);
             },
             OPT_WINDOW_SCALE => if (len == 3) {
                 out.wscale = @min(opts[i + 2], 14);
@@ -1687,8 +1687,8 @@ pub fn seqBetween(low: u32, seq: u32, high: u32) bool {
 }
 
 fn readBe32(data: []const u8, offset: usize) u32 {
-    return @as(u32, data[offset]) << 24 | @as(u32, data[offset + 1]) << 16 |
-        @as(u32, data[offset + 2]) << 8 | data[offset + 3];
+    return (@as(u32, data[offset]) << 24) | (@as(u32, data[offset + 1]) << 16) |
+        (@as(u32, data[offset + 2]) << 8) | data[offset + 3];
 }
 
 fn writeBe32(buf: []u8, offset: usize, val: u32) void {

@@ -36,7 +36,7 @@ pub fn name(identifier: []const u8, out: *Out) Error!void {
             length = if (c >= 0xf0) 4 else if (c >= 0xe0) 3 else 2;
             if (index + length > identifier.len) length = identifier.len - index;
             code = c & (@as(u8, 0xff) >> @intCast(length + 1));
-            for (identifier[index + 1 .. index + length]) |next| code = code << 6 | (next & 0x3f);
+            for (identifier[index + 1 .. index + length]) |next| code = (code << 6) | (next & 0x3f);
         }
         const escape_x = c == '_' and index + 1 < identifier.len and identifier[index + 1] == 'x';
         const legal = if (index == 0) nameStart(c) else nameChar(c);

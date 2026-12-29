@@ -43,7 +43,7 @@ const magic_v2: u32 = 0x32787662; // "bvx2"
 const magic_lzvn: u32 = 0x6e787662; // "bvxn"
 
 fn le32(b: []const u8, off: usize) u32 {
-    return @as(u32, b[off]) | @as(u32, b[off + 1]) << 8 | @as(u32, b[off + 2]) << 16 | @as(u32, b[off + 3]) << 24;
+    return @as(u32, b[off]) | (@as(u32, b[off + 1]) << 8) | (@as(u32, b[off + 2]) << 16) | (@as(u32, b[off + 3]) << 24);
 }
 
 /// True when `src` starts with an LZFSE block magic.
@@ -110,7 +110,7 @@ pub fn lzfseDecodedSize(src: []const u8) ?usize {
 }
 
 fn le64(b: []const u8, off: usize) u64 {
-    return @as(u64, le32(b, off)) | @as(u64, le32(b, off + 4)) << 32;
+    return @as(u64, le32(b, off)) | (@as(u64, le32(b, off + 4)) << 32);
 }
 
 /// Decodes an LZFSE stream with the caller's codec, or alone when the
@@ -158,14 +158,14 @@ pub fn inflateAny(state: *inflate.Inflate, src: []const u8, dst: []u8) Error!usi
         var p: usize = 10;
         if (flg & 4 != 0) { // FEXTRA
             if (src.len - p < 2) return error.Corrupt;
-            p += 2 + (@as(usize, src[p]) | @as(usize, src[p + 1]) << 8);
+            p += 2 + (@as(usize, src[p]) | (@as(usize, src[p + 1]) << 8));
         }
         if (flg & 8 != 0) p = skipCString(src, p) orelse return error.Corrupt; // FNAME
         if (flg & 16 != 0) p = skipCString(src, p) orelse return error.Corrupt; // FCOMMENT
         if (flg & 2 != 0) p += 2; // FHCRC
         if (p >= src.len) return error.Corrupt;
         body = src[p..];
-    } else if (src.len >= 2 and src[0] & 0x0f == 8 and (@as(u16, src[0]) << 8 | src[1]) % 31 == 0) {
+    } else if (src.len >= 2 and src[0] & 0x0f == 8 and ((@as(u16, src[0]) << 8) | src[1]) % 31 == 0) {
         if (src[1] & 0x20 != 0) return error.Corrupt; // preset dictionary
         body = src[2..];
     }

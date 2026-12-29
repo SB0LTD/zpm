@@ -65,7 +65,7 @@ pub fn deleteTempFiles(slot_id: u8, count: usize) void {
 pub fn currentTimeMs() i64 {
     var ft: w32.FILETIME = .{};
     w32.GetSystemTimeAsFileTime(&ft);
-    const ft64: u64 = @as(u64, ft.dwHighDateTime) << 32 | @as(u64, ft.dwLowDateTime);
+    const ft64: u64 = (@as(u64, ft.dwHighDateTime) << 32) | @as(u64, ft.dwLowDateTime);
     const unix_100ns = ft64 -% 116444736000000000;
     return @intCast(unix_100ns / 10000);
 }
@@ -74,7 +74,7 @@ pub fn currentTimeMs() i64 {
 pub fn currentTimeSec() i64 {
     var ft: w32.FILETIME = .{};
     w32.GetSystemTimeAsFileTime(&ft);
-    const ft64: u64 = @as(u64, ft.dwHighDateTime) << 32 | @as(u64, ft.dwLowDateTime);
+    const ft64: u64 = (@as(u64, ft.dwHighDateTime) << 32) | @as(u64, ft.dwLowDateTime);
     const unix_100ns = ft64 -% 116444736000000000;
     return @intCast(unix_100ns / 10000000);
 }

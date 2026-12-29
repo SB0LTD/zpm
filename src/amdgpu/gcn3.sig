@@ -1117,9 +1117,9 @@ fn sdwaWord(in: *const Instr) Error!u32 {
     const ns = sdwaSrcs(df);
     if (in.neg >> 2 != 0 or in.abs >> 2 != 0) return error.NoForm;
     for (0..2) |i| {
-        const neg = in.neg >> @intCast(i) & 1 != 0;
-        const abs = in.abs >> @intCast(i) & 1 != 0;
-        const sx = in.sext >> @intCast(i) & 1 != 0;
+        const neg = (in.neg >> @intCast(i)) & 1 != 0;
+        const abs = (in.abs >> @intCast(i)) & 1 != 0;
+        const sx = (in.sext >> @intCast(i)) & 1 != 0;
         if (i >= ns) {
             if (neg or abs or sx or in.sel[i] != 6) return error.NoForm;
             continue;
@@ -1130,9 +1130,9 @@ fn sdwaWord(in: *const Instr) Error!u32 {
     }
     if (df.shape == .vopc and (in.dst_sel != 6 or in.dst_unused != 0)) return error.NoForm;
     if (std.mem.eql(u8, df.name, "v_mac_f32") and (in.dst_sel != 6 or in.dst_unused != 0)) return error.NoForm;
-    var w = try vIdx(in.src[0]) | @as(u32, @intFromBool(in.clamp)) << 13 | @as(u32, in.sel[0]) << 16 | @as(u32, in.sext & 1) << 19 | @as(u32, in.neg & 1) << 20 | @as(u32, in.abs & 1) << 21;
-    if (df.shape != .vopc) w |= @as(u32, in.dst_sel) << 8 | @as(u32, in.dst_unused) << 11;
-    if (ns == 2) w |= @as(u32, in.sel[1]) << 24 | @as(u32, in.sext >> 1) << 27 | @as(u32, in.neg >> 1 & 1) << 28 | @as(u32, in.abs >> 1 & 1) << 29;
+    var w = try vIdx(in.src[0]) | (@as(u32, @intFromBool(in.clamp)) << 13) | (@as(u32, in.sel[0]) << 16) | (@as(u32, in.sext & 1) << 19) | (@as(u32, in.neg & 1) << 20) | (@as(u32, in.abs & 1) << 21);
+    if (df.shape != .vopc) w |= (@as(u32, in.dst_sel) << 8) | (@as(u32, in.dst_unused) << 11);
+    if (ns == 2) w |= (@as(u32, in.sel[1]) << 24) | (@as(u32, in.sext >> 1) << 27) | (@as(u32, (in.neg >> 1) & 1) << 28) | (@as(u32, (in.abs >> 1) & 1) << 29);
     return w;
 }
 
@@ -1151,7 +1151,7 @@ fn vop1Word(in: *const Instr, df: *const Def) Error!u32 {
             s0 = try src9(in.src[0]);
         },
     }
-    return 0b0111111 << 25 | dst << 17 | @as(u32, df.code) << 9 | s0;
+    return (0b0111111 << 25) | (dst << 17) | (@as(u32, df.code) << 9) | s0;
 }
 
 pub fn encode(in: *const Instr, out: []u32) Error!usize {
@@ -1162,20 +1162,20 @@ pub fn encode(in: *const Instr, out: []u32) Error!usize {
     var w0: u32 = 0;
     var w1: u32 = 0;
     switch (in.enc()) {
-        .sop2 => w0 = 0b10 << 30 | @as(u32, df.code) << 23 | try sReg(in.dst) << 16 | try ssrc(in.src[1]) << 8 | try ssrc(in.src[0]),
+        .sop2 => w0 = (0b10 << 30) | (@as(u32, df.code) << 23) | (try sReg(in.dst) << 16) | (try ssrc(in.src[1]) << 8) | try ssrc(in.src[0]),
         .sop1 => {
             const dst = if (df.shape == .sop1_src) 0 else try sReg(in.dst);
             const s0 = if (df.shape == .sop1_dst) 0 else try ssrc(in.src[0]);
-            w0 = 0b101111101 << 23 | dst << 16 | @as(u32, df.code) << 8 | s0;
+            w0 = (0b101111101 << 23) | (dst << 16) | (@as(u32, df.code) << 8) | s0;
         },
-        .sopc => w0 = 0b101111110 << 23 | @as(u32, df.code) << 16 | try ssrc(in.src[1]) << 8 | try ssrc(in.src[0]),
+        .sopc => w0 = (0b101111110 << 23) | (@as(u32, df.code) << 16) | (try ssrc(in.src[1]) << 8) | try ssrc(in.src[0]),
         .sopk => {
             const dst = if (df.shape == .sopk_setreg_imm) 0 else try sReg(in.dst);
-            w0 = 0b1011 << 28 | @as(u32, df.code) << 23 | dst << 16 | try fits(in.imm, 16);
+            w0 = (0b1011 << 28) | (@as(u32, df.code) << 23) | (dst << 16) | try fits(in.imm, 16);
         },
         .sopp => {
             const imm: u32 = if (df.shape == .sopp) 0 else try fits(in.imm, 16);
-            w0 = 0b101111111 << 23 | @as(u32, df.code) << 16 | imm;
+            w0 = (0b101111111 << 23) | (@as(u32, df.code) << 16) | imm;
         },
         .smem => {
             var sdata: u32 = 0;
@@ -1192,7 +1192,7 @@ pub fn encode(in: *const Instr, out: []u32) Error!usize {
                 .smem_time => sdata = try sReg(in.dst),
                 else => {},
             }
-            w0 = 0b110000 << 26 | @as(u32, df.code) << 18 | @as(u32, @intFromBool(imm)) << 17 | @as(u32, @intFromBool(in.glc)) << 16 | try fits(sdata, 7) << 6 | sbase >> 1;
+            w0 = (0b110000 << 26) | (@as(u32, df.code) << 18) | (@as(u32, @intFromBool(imm)) << 17) | (@as(u32, @intFromBool(in.glc)) << 16) | (try fits(sdata, 7) << 6) | (sbase >> 1);
         },
         .vop2 => {
             switch (df.shape) {
@@ -1203,27 +1203,27 @@ pub fn encode(in: *const Instr, out: []u32) Error!usize {
                 else => {},
             }
             if (in.sdwa) {
-                w0 = @as(u32, df.code) << 25 | try vIdx(in.dst) << 17 | try vIdx(in.src[1]) << 9 | SDWA;
+                w0 = (@as(u32, df.code) << 25) | (try vIdx(in.dst) << 17) | (try vIdx(in.src[1]) << 9) | SDWA;
                 w1 = try sdwaWord(in);
             } else {
                 if (in.neg != 0 or in.abs != 0 or in.clamp or in.omod != 0) return error.NoForm;
-                w0 = @as(u32, df.code) << 25 | try vIdx(in.dst) << 17 | try vIdx(in.src[1]) << 9 | try src9(in.src[0]);
+                w0 = (@as(u32, df.code) << 25) | (try vIdx(in.dst) << 17) | (try vIdx(in.src[1]) << 9) | try src9(in.src[0]);
             }
         },
         .vop1 => {
             if (in.sdwa) {
-                w0 = 0b0111111 << 25 | try vIdx(in.dst) << 17 | @as(u32, df.code) << 9 | SDWA;
+                w0 = (0b0111111 << 25) | (try vIdx(in.dst) << 17) | (@as(u32, df.code) << 9) | SDWA;
                 w1 = try sdwaWord(in);
             } else w0 = try vop1Word(in, df);
         },
         .vopc => {
             if (in.sdst != VCC_LO) return error.NoForm;
             if (in.sdwa) {
-                w0 = 0b0111110 << 25 | @as(u32, df.code) << 17 | try vIdx(in.src[1]) << 9 | SDWA;
+                w0 = (0b0111110 << 25) | (@as(u32, df.code) << 17) | (try vIdx(in.src[1]) << 9) | SDWA;
                 w1 = try sdwaWord(in);
             } else {
                 if (in.neg != 0 or in.abs != 0 or in.clamp or in.omod != 0) return error.NoForm;
-                w0 = 0b0111110 << 25 | @as(u32, df.code) << 17 | try vIdx(in.src[1]) << 9 | try src9(in.src[0]);
+                w0 = (0b0111110 << 25) | (@as(u32, df.code) << 17) | (try vIdx(in.src[1]) << 9) | try src9(in.src[0]);
             }
         },
         .vop3 => {
@@ -1263,8 +1263,8 @@ pub fn encode(in: *const Instr, out: []u32) Error!usize {
             }
             const used: u3 = @intCast((@as(u4, 1) << @intCast(nsrc)) - 1);
             if (in.neg & ~used != 0 or in.abs & ~used != 0) return error.NoForm;
-            w0 = 0b110100 << 26 | @as(u32, code) << 16 | @as(u32, @intFromBool(in.clamp)) << 15 | mid << 8 | dst;
-            w1 = @as(u32, in.neg) << 29 | @as(u32, in.omod) << 27 | srcs[2] << 18 | srcs[1] << 9 | srcs[0];
+            w0 = (0b110100 << 26) | (@as(u32, code) << 16) | (@as(u32, @intFromBool(in.clamp)) << 15) | (mid << 8) | dst;
+            w1 = (@as(u32, in.neg) << 29) | (@as(u32, in.omod) << 27) | (srcs[2] << 18) | (srcs[1] << 9) | srcs[0];
         },
         .ds => {
             var addr: u32 = 0;
@@ -1285,8 +1285,8 @@ pub fn encode(in: *const Instr, out: []u32) Error!usize {
                 .ds_read, .ds_read2, .ds_rtn, .ds_rtn2, .ds_rtn_write2, .ds_swizzle, .ds_vdst => vdst = try vIdx(in.dst),
                 else => {},
             }
-            w0 = 0b110110 << 26 | @as(u32, df.code) << 17 | @as(u32, @intFromBool(in.gds)) << 16 | try fits(in.imm, 16);
-            w1 = vdst << 24 | d1 << 16 | d0 << 8 | addr;
+            w0 = (0b110110 << 26) | (@as(u32, df.code) << 17) | (@as(u32, @intFromBool(in.gds)) << 16) | try fits(in.imm, 16);
+            w1 = (vdst << 24) | (d1 << 16) | (d0 << 8) | addr;
         },
         .mubuf, .mtbuf => {
             var vdata: u32 = 0;
@@ -1301,14 +1301,14 @@ pub fn encode(in: *const Instr, out: []u32) Error!usize {
                 if (in.src[2] == LITERAL) return error.NoForm;
                 soff = try ssrc(in.src[2]);
             }
-            const flags = @as(u32, @intFromBool(in.glc)) << 14 | @as(u32, @intFromBool(in.idxen)) << 13 | @as(u32, @intFromBool(in.offen)) << 12 | try fits(in.imm, 12);
+            const flags = (@as(u32, @intFromBool(in.glc)) << 14) | (@as(u32, @intFromBool(in.idxen)) << 13) | (@as(u32, @intFromBool(in.offen)) << 12) | try fits(in.imm, 12);
             if (df.enc == .mubuf) {
-                w0 = 0b111000 << 26 | @as(u32, df.code) << 18 | @as(u32, @intFromBool(in.slc)) << 17 | flags;
-                w1 = soff << 24 | @as(u32, @intFromBool(in.tfe)) << 23 | srsrc >> 2 << 16 | vdata << 8 | vaddr;
+                w0 = (0b111000 << 26) | (@as(u32, df.code) << 18) | (@as(u32, @intFromBool(in.slc)) << 17) | flags;
+                w1 = (soff << 24) | (@as(u32, @intFromBool(in.tfe)) << 23) | ((srsrc >> 2) << 16) | (vdata << 8) | vaddr;
             } else {
-                w0 = 0b111010 << 26 | @as(u32, in.fmt >> 4 & 7) << 23 | @as(u32, in.fmt & 15) << 19 | @as(u32, df.code) << 15 | flags;
+                w0 = (0b111010 << 26) | (@as(u32, (in.fmt >> 4) & 7) << 23) | (@as(u32, in.fmt & 15) << 19) | (@as(u32, df.code) << 15) | flags;
                 if (in.fmt >> 7 != 0) return error.OutOfRange;
-                w1 = soff << 24 | @as(u32, @intFromBool(in.tfe)) << 23 | @as(u32, @intFromBool(in.slc)) << 22 | srsrc >> 2 << 16 | vdata << 8 | vaddr;
+                w1 = (soff << 24) | (@as(u32, @intFromBool(in.tfe)) << 23) | (@as(u32, @intFromBool(in.slc)) << 22) | ((srsrc >> 2) << 16) | (vdata << 8) | vaddr;
             }
         },
         .flat => {
@@ -1323,8 +1323,8 @@ pub fn encode(in: *const Instr, out: []u32) Error!usize {
                     if (in.glc) vdst = try vIdx(in.dst);
                 },
             }
-            w0 = 0b110111 << 26 | @as(u32, df.code) << 18 | @as(u32, @intFromBool(in.slc)) << 17 | @as(u32, @intFromBool(in.glc)) << 16;
-            w1 = vdst << 24 | data << 8 | addr;
+            w0 = (0b110111 << 26) | (@as(u32, df.code) << 18) | (@as(u32, @intFromBool(in.slc)) << 17) | (@as(u32, @intFromBool(in.glc)) << 16);
+            w1 = (vdst << 24) | (data << 8) | addr;
         },
     }
     out[0] = w0;
@@ -1697,7 +1697,7 @@ fn decodeBuf(w0: u32, w1: u32, in: *Instr) Error!void {
     const mt = w0 >> 26 == 0b111010;
     if (mt) {
         in.op = try lookupCode(.mtbuf, bits(w0, 15, 4));
-        in.fmt = @intCast(bits(w0, 19, 4) | bits(w0, 23, 3) << 4);
+        in.fmt = @intCast(bits(w0, 19, 4) | (bits(w0, 23, 3) << 4));
         in.slc = bits(w1, 22, 1) != 0;
         if (bits(w1, 21, 1) != 0) return error.NoMatch;
     } else {
@@ -1831,11 +1831,11 @@ pub fn putOperand(t: *Text, code: u16, ty: Ty, lit: u32) void {
 }
 
 fn putSrc(t: *Text, in: *const Instr, i: usize, ty: Ty) void {
-    const sx = in.sdwa and i < 2 and in.sext >> @intCast(i) & 1 != 0;
+    const sx = in.sdwa and i < 2 and (in.sext >> @intCast(i)) & 1 != 0;
     if (sx) t.str("sext(");
     defer if (sx) t.str(")");
-    const neg = in.neg >> @intCast(i) & 1 != 0;
-    const abs = in.abs >> @intCast(i) & 1 != 0;
+    const neg = (in.neg >> @intCast(i)) & 1 != 0;
+    const abs = (in.abs >> @intCast(i)) & 1 != 0;
     // LLVM writes a negated constant neg(...): -1.0 is a constant of its own.
     const neg_call = neg and !abs and in.src[i] >= 128 and in.src[i] < VGPR0 and in.src[i] != LDS_DIRECT and (in.src[i] < VCCZ or in.src[i] > SCC);
     if (neg_call) t.str("neg(") else if (neg) t.str("-");
@@ -1849,8 +1849,8 @@ const hwreg_names = [_][]const u8{ "", "HW_REG_MODE", "HW_REG_STATUS", "HW_REG_T
 
 fn putHwreg(t: *Text, imm: u32) void {
     const id = imm & 63;
-    const off = imm >> 6 & 31;
-    const size = (imm >> 11 & 31) + 1;
+    const off = (imm >> 6) & 31;
+    const size = ((imm >> 11) & 31) + 1;
     t.str("hwreg(");
     if (id < hwreg_names.len and id != 0) t.str(hwreg_names[id]) else t.print("{d}", .{id});
     if (off != 0 or size != 32) t.print(", {d}, {d}", .{ off, size });
@@ -1862,8 +1862,8 @@ pub const nfmt_names = [8][]const u8{ "BUF_NUM_FORMAT_UNORM", "BUF_NUM_FORMAT_SN
 
 fn putWaitcnt(t: *Text, imm: u32) void {
     const vm = imm & 15;
-    const exp = imm >> 4 & 7;
-    const lgkm = imm >> 8 & 15;
+    const exp = (imm >> 4) & 7;
+    const lgkm = (imm >> 8) & 15;
     const all = vm == 15 and exp == 7 and lgkm == 15;
     var first = true;
     if (vm != 15 or all) {
@@ -1879,13 +1879,13 @@ fn putWaitcnt(t: *Text, imm: u32) void {
 
 fn putSwizzle(t: *Text, off: u32) void {
     if (off & 0xff00 == 0x8000) {
-        t.print(" offset:swizzle(QUAD_PERM,{d},{d},{d},{d})", .{ off & 3, off >> 2 & 3, off >> 4 & 3, off >> 6 & 3 });
+        t.print(" offset:swizzle(QUAD_PERM,{d},{d},{d},{d})", .{ off & 3, (off >> 2) & 3, (off >> 4) & 3, (off >> 6) & 3 });
         return;
     }
     if (off & 0x8000 == 0) {
         const and_m = off & 31;
-        const or_m = off >> 5 & 31;
-        const xor_m = off >> 10 & 31;
+        const or_m = (off >> 5) & 31;
+        const xor_m = (off >> 10) & 31;
         if (and_m == 31 and or_m == 0 and @popCount(xor_m) == 1) {
             t.print(" offset:swizzle(SWAP,{d})", .{xor_m});
             return;
@@ -1902,8 +1902,8 @@ fn putSwizzle(t: *Text, off: u32) void {
         // LLVM prints what lane bit each of the five becomes for an input
         // bit of 0 and of 1: 0, 1, p (kept) or i (inverted). Several masks
         // print alike; only the one that parses back is printed so.
-        const probe0 = (0 & and_m | or_m) ^ xor_m;
-        const probe1 = (31 & and_m | or_m) ^ xor_m;
+        const probe0 = ((0 & and_m) | or_m) ^ xor_m;
+        const probe1 = ((31 & and_m) | or_m) ^ xor_m;
         var mask: [5]u8 = undefined;
         var re_and: u32 = 0;
         var re_or: u32 = 0;
@@ -2211,7 +2211,7 @@ fn formatBuf(t: *Text, in: *const Instr) void {
     putOperand(t, in.src[2], .b32, 0);
     if (df.enc == .mtbuf and in.fmt != 1) {
         const dfmt = in.fmt & 15;
-        const nfmt = in.fmt >> 4 & 7;
+        const nfmt = (in.fmt >> 4) & 7;
         t.str(" format:[");
         if (dfmt != 1) t.str(dfmt_names[dfmt]);
         if (dfmt != 1 and nfmt != 0) t.str(",");
@@ -2614,7 +2614,7 @@ fn parseHwreg(tok: []const u8) Error!u32 {
         size = try parseU(parts[2]);
     }
     if (id > 63 or off > 31 or size < 1 or size > 32) return error.OutOfRange;
-    return id | off << 6 | (size - 1) << 11;
+    return id | (off << 6) | ((size - 1) << 11);
 }
 
 fn parseWaitcnt(words: []const []const u8) Error!u32 {
@@ -2638,7 +2638,7 @@ fn parseWaitcnt(words: []const []const u8) Error!u32 {
         }
     }
     if (vm > 15 or exp > 7 or lgkm > 15) return error.OutOfRange;
-    return vm | exp << 4 | lgkm << 8;
+    return vm | (exp << 4) | (lgkm << 8);
 }
 
 fn parseSwizzle(arg: []const u8) Error!u32 {
@@ -2660,18 +2660,18 @@ fn parseSwizzle(arg: []const u8) Error!u32 {
     }
     if (std.mem.eql(u8, mode, "SWAP")) {
         if (np != 2) return error.Syntax;
-        return 31 | (try parseU(parts[1])) << 10;
+        return 31 | ((try parseU(parts[1])) << 10);
     }
     if (std.mem.eql(u8, mode, "REVERSE")) {
         if (np != 2) return error.Syntax;
-        return 31 | (try parseU(parts[1]) - 1) << 10;
+        return 31 | ((try parseU(parts[1]) - 1) << 10);
     }
     if (std.mem.eql(u8, mode, "BROADCAST")) {
         if (np != 3) return error.Syntax;
         const g = try parseU(parts[1]);
         const l = try parseU(parts[2]);
         if (g < 2 or g > 32 or !std.math.isPowerOfTwo(g) or l >= g) return error.OutOfRange;
-        return (32 - g) | l << 5;
+        return (32 - g) | (l << 5);
     }
     if (std.mem.eql(u8, mode, "BITMASK_PERM")) {
         if (np != 2) return error.Syntax;
@@ -2693,7 +2693,7 @@ fn parseSwizzle(arg: []const u8) Error!u32 {
                 else => return error.Syntax,
             }
         }
-        return and_m | or_m << 5 | xor_m << 10;
+        return and_m | (or_m << 5) | (xor_m << 10);
     }
     return error.Syntax;
 }
@@ -2725,7 +2725,7 @@ fn parseFormat(arg: []const u8) Error!u8 {
         }
         if (!hit) return error.Syntax;
     }
-    return dfmt | nfmt << 4;
+    return dfmt | (nfmt << 4);
 }
 
 /// Parse one line of LLVM AMDGPU syntax. A branch target that is a label is
@@ -3087,7 +3087,7 @@ fn parseMods(p: *Parser, df: *const Def, mods: []const []const u8) Error!void {
         } else if (std.mem.startsWith(u8, m, "offset1:")) {
             const x = try parseU(m[8..]);
             if (x > 255) return error.OutOfRange;
-            in.imm = (in.imm & 0xff) | x << 8;
+            in.imm = (in.imm & 0xff) | (x << 8);
         } else if (std.mem.startsWith(u8, m, "offset:")) {
             in.imm = if (df.shape == .ds_swizzle) try parseSwizzle(m[7..]) else try parseU(m[7..]);
         } else if (std.mem.startsWith(u8, m, "format:")) {

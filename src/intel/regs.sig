@@ -6,14 +6,14 @@
 //! registers take the bits to change in the upper half of the word.
 
 pub fn maskedOn(bits: u32) u32 {
-    return bits << 16 | bits;
+    return (bits << 16) | bits;
 }
 pub fn maskedOff(bits: u32) u32 {
     return bits << 16;
 }
 /// Sets the masked field `mask` to `value`.
 pub fn maskedField(mask: u32, value: u32) u32 {
-    return mask << 16 | value;
+    return (mask << 16) | value;
 }
 
 /// The GGTT's entries in the register BAR (16 MiB, the second half).
@@ -64,7 +64,7 @@ pub const RESET_CAT_ERROR: u32 = 1 << 2;
 /// EXECLIST_STATUS, low word. Gen8/9: either execlist valid (4:3), queue
 /// full (2), an element active (15:14). Gen11+: bit 0, nothing to run.
 pub fn execlistsIdle(ver: u8, status: u32) bool {
-    return if (ver >= 11) status & 1 != 0 else status & (3 << 14 | 7 << 2) == 0;
+    return if (ver >= 11) status & 1 != 0 else status & ((3 << 14) | (7 << 2)) == 0;
 }
 
 pub const GDRST = 0x941c;

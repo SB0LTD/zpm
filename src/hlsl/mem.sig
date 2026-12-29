@@ -89,7 +89,7 @@ pub fn objRet(g: *const Gen, t: ast.Type) u32 {
 /// The return type token (a nibble per component) of a texture or typed UAV.
 pub fn objRetToken(g: *const Gen, t: ast.Type) u16 {
     const rt = objRet(g, t);
-    return @intCast(rt | rt << 4 | rt << 8 | rt << 12);
+    return @intCast(rt | (rt << 4) | (rt << 8) | (rt << 12));
 }
 
 /// A resource variable's object type (an array's element).

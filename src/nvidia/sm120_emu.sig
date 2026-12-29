@@ -1442,7 +1442,7 @@ fn halves(op: *Op, in: *const Instr, name: []const u8, o: []const Operand) Error
         if (pair and j == srcs - 1) {
             const h = try numValue(o[1 + j], .f16);
             const l = try numValue(o[2 + j], .f16);
-            op.s[j] = .{ .kind = .imm, .imm = (h & 0xffff) << 16 | (l & 0xffff) };
+            op.s[j] = .{ .kind = .imm, .imm = ((h & 0xffff) << 16) | (l & 0xffff) };
         } else op.s[j] = try srcOf(o[1 + j], .f16);
     }
 }
@@ -2671,8 +2671,8 @@ fn raw32(c: *const Ctx, wi: u32, t: u32, s: Src) u32 {
 
 fn raw64(c: *const Ctx, wi: u32, t: u32, s: Src) u64 {
     return switch (s.kind) {
-        .gpr => if (s.n == RZ) 0 else @as(u64, c.w.regs[t][s.n + 1]) << 32 | c.w.regs[t][s.n],
-        .ugpr => if (s.n == RZ) 0 else @as(u64, c.w.uregs[wi][s.n + 1]) << 32 | c.w.uregs[wi][s.n],
+        .gpr => if (s.n == RZ) 0 else (@as(u64, c.w.regs[t][s.n + 1]) << 32) | c.w.regs[t][s.n],
+        .ugpr => if (s.n == RZ) 0 else (@as(u64, c.w.uregs[wi][s.n + 1]) << 32) | c.w.uregs[wi][s.n],
         .imm => s.imm,
         .cbuf => cbufRead(c, s.bank, s.imm, 8),
         else => 0,
@@ -2976,7 +2976,7 @@ fn fminmax(a: f32, b: f32, min: bool) f32 {
 fn shf(op: *const Op, lo: u32, s: u32, hi: u32) u32 {
     const bits: u32 = if (tyBits(op.ty[0]) == 64) 64 else 32;
     const sh: u32 = if (op.wrap) s & (bits - 1) else @min(s, bits);
-    const v: u64 = @as(u64, hi) << 32 | lo;
+    const v: u64 = (@as(u64, hi) << 32) | lo;
     const r: u64 = if (op.left)
         (if (sh >= 64) 0 else v << @intCast(sh))
     else if (isSigned(op.ty[0]))
@@ -2987,7 +2987,7 @@ fn shf(op: *const Op, lo: u32, s: u32, hi: u32) u32 {
 }
 
 fn prmt(a: u32, sel: u32, b: u32) u32 {
-    const bytes: u64 = @as(u64, b) << 32 | a;
+    const bytes: u64 = (@as(u64, b) << 32) | a;
     var r: u32 = 0;
     for (0..4) |i| {
         const s: u32 = (sel >> @intCast(4 * i)) & 0xf;
@@ -3141,7 +3141,7 @@ fn lane(c: *Ctx, wi: u32, t: u32, op: *const Op) Error!void {
         .lea_hi => {
             const a = int(c, wi, t, s[0]);
             const ahi: u32 = if (op.wrap) (if (@as(i32, @bitCast(a)) < 0) 0xffff_ffff else 0) else int(c, wi, t, s[2]);
-            const a64: u64 = @as(u64, ahi) << 32 | a;
+            const a64: u64 = (@as(u64, ahi) << 32) | a;
             const top: u32 = @truncate((a64 << @intCast(op.sub)) >> 32);
             const carry: u64 = if (op.x and predOn(c, wi, t, op.p)) 1 else 0;
             const sum = @as(u64, top) + int(c, wi, t, s[1]) + carry;
@@ -3259,7 +3259,7 @@ fn lane(c: *Ctx, wi: u32, t: u32, op: *const Op) Error!void {
             const a = flt(c, wi, t, s[0], false);
             const b = flt(c, wi, t, s[1], false);
             const pack: [2]u16 = if (op.ty[0] == .bf16) .{ toBf16(a, op.rnd), toBf16(b, op.rnd) } else .{ toF16(a, op.rnd), toF16(b, op.rnd) };
-            put(c, wi, t, d, @as(u32, pack[0]) << 16 | pack[1]);
+            put(c, wi, t, d, (@as(u32, pack[0]) << 16) | pack[1]);
         },
         .frnd => {
             const x = flt(c, wi, t, s[0], op.ftz);
@@ -3274,7 +3274,7 @@ fn lane(c: *Ctx, wi: u32, t: u32, op: *const Op) Error!void {
         .cs2r => {
             const v: u64 = if (op.sub == 0xff) 0 else blk: {
                 const lo = try sreg(c, wi, t, op.sub);
-                break :blk if (op.size == 8) @as(u64, try sreg(c, wi, t, op.sub + 1)) << 32 | lo else lo;
+                break :blk if (op.size == 8) (@as(u64, try sreg(c, wi, t, op.sub + 1)) << 32) | lo else lo;
             };
             if (op.size == 8) put64(c, wi, t, d, v) else put(c, wi, t, d, @truncate(v));
         },

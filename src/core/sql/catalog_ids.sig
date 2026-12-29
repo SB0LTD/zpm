@@ -29,7 +29,7 @@ pub fn parseLsn(input: []const u8) Error!u64 {
     var high: u64 = 0;
     while (at < input.len and at < 9) : (at += 1) {
         const digit = hexDigit(input[at]) orelse break;
-        high = high << 4 | digit;
+        high = (high << 4) | digit;
     }
     const high_len = at;
     if (high_len < 1 or high_len > 8 or at == input.len or input[at] != '/') return error.InvalidTextRepresentation;
@@ -38,11 +38,11 @@ pub fn parseLsn(input: []const u8) Error!u64 {
     var low: u64 = 0;
     while (at < input.len and at - start < 9) : (at += 1) {
         const digit = hexDigit(input[at]) orelse break;
-        low = low << 4 | digit;
+        low = (low << 4) | digit;
     }
     const low_len = at - start;
     if (low_len < 1 or low_len > 8 or at != input.len) return error.InvalidTextRepresentation;
-    return high << 32 | low;
+    return (high << 32) | low;
 }
 
 fn hexText(value: u32, buffer: []u8) usize {
@@ -322,7 +322,7 @@ pub fn parseTid(input: []const u8) Error!u64 {
     const offset_text = input[coord[1]..];
     const offset = strtoul10(offset_text, &end, &overflow);
     if (overflow or end >= offset_text.len or offset_text[end] != ')' or offset > 0xffff) return error.InvalidTextRepresentation;
-    return @as(u64, truncated) << 16 | offset;
+    return (@as(u64, truncated) << 16) | offset;
 }
 
 /// tidout: `(%u,%u)` (at most 18 bytes).

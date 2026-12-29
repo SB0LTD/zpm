@@ -102,7 +102,10 @@ parser and the PL/pgSQL interpreter); the Database executes them in
   (Windows: GetCurrentThreadStackLimits; Linux main thread: the stack top
   and RLIMIT_STACK; other Linux threads: /proc/self/maps; macOS libc:
   pthread_get_stackaddr_np and pthread_get_stacksize_np), so RAMSQL's
-  main thread, reactors and workers need no hook; `stack_guard.
+  main thread, reactors and workers need no hook. A Linux main thread
+  without a stack limit (`ulimit -s unlimited`) is given 16 MiB, Sig's own
+  main stack size, and one with a very large limit at most 64 MiB: the
+  kernel keeps that much free below the stack, not more. `stack_guard.
   setThreadStack` sets them for a stack of the embedder's own. The floor
   keeps a margin of 256 KiB (96 KiB in Debug, inside the 4 MiB gate's
   headroom) for the frames between two checks.
