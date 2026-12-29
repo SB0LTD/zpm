@@ -353,7 +353,6 @@ pub fn simulate(p: *const loong.Code, s: *ir.Scratch, conf: loong.Config, locs: 
                 const x = if (try c.flag(i.c)) i.b else i.a;
                 if (i.d < 32 or x < 32) return error.BadRegister;
                 c.r[i.d] = c.r[x];
-                try c.plain(i.d, i.from);
             },
             .movgr2fcc => {
                 if (i.d > 7) return error.BadRegister;
