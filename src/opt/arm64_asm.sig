@@ -262,12 +262,15 @@ pub fn encode(m: M, to: i64) error{Unsupported}!u32 {
             .movn => 0x12800000,
             else => 0x72800000,
         }) | field(m.shift / 16, 21) | field(imm & 0xffff, 5) | d,
-        .add_imm, .sub_imm, .cmp_imm, .cmn_imm => sf | @as(u32, switch (m.op) {
-            .add_imm => 0x11000000,
-            .sub_imm => 0x51000000,
-            .cmp_imm => 0x71000000,
-            else => 0x31000000,
-        }) | field(m.shift / 12, 22) | field(imm & 0xfff, 10) | a | d,
+        .add_imm, .sub_imm, .cmp_imm, .cmn_imm => blk: {
+            if (m.imm < 0 or m.imm > 0xfff) return error.Unsupported;
+            break :blk sf | @as(u32, switch (m.op) {
+                .add_imm => 0x11000000,
+                .sub_imm => 0x51000000,
+                .cmp_imm => 0x71000000,
+                else => 0x31000000,
+            }) | field(m.shift / 12, 22) | field(imm, 10) | a | d;
+        },
         .and_imm, .orr_imm, .eor_imm, .tst_imm => blk: {
             const k = bitmask(m.imm, x) orelse return error.Unsupported;
             break :blk sf | @as(u32, switch (m.op) {

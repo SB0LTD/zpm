@@ -779,7 +779,7 @@ fn E(comptime Sink: type) type {
             try e.saves(true);
             var size: i64 = e.size;
             if (e.conf.probe) while (size >= 4096) : (size -= 4096) {
-                try e.put(.{ .op = .sub_imm, .d = sp, .a = sp, .imm = 4096 });
+                try e.put(.{ .op = .sub_imm, .d = sp, .a = sp, .imm = 1, .shift = 12 });
                 try e.put(.{ .op = .ldr, .ty = .i64, .d = 31, .a = sp }); // to the zero register
             };
             if (e.realign != 0) {
