@@ -527,7 +527,9 @@ pub const Call = struct {
     ret: [2]u32, // locations; none
     stack_size: u32, // bytes of stack arguments
     noreturn_: u32,
-    /// Bytes of stack arguments that the callee takes off (32-bit x86).
+    /// Bytes of stack arguments that the callee takes off (32-bit x86). PowerPC of 32 bits:
+    /// what a function with variable arguments is told, 1: no float is in a register, 2: some are.
+    /// SPARC of 32 bits: the size of the result in memory, which stands behind the call.
     pop: u32 = 0,
     nargs: u32,
 

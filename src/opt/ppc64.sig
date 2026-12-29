@@ -1668,6 +1668,12 @@ fn E(comptime Sink: type) type {
                     if (i.a != none) try e.move(.{ .reg = t1 }, i.a, f.ptr);
                     try e.flush();
                     e.low = false;
+                    if (e.conf.ppc32) switch (c.pop) {
+                        0 => {},
+                        1 => try e.three(.crxor, 6, 6, 6),
+                        2 => try e.three(.creqv, 6, 6, 6),
+                        else => return error.Unsupported,
+                    };
                     if (i.a == none) {
                         try e.out(.{ .op = .call, .aux = i.aux });
                     } else {

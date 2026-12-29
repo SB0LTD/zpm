@@ -60,6 +60,9 @@ pub const Config = struct {
     pop: u32 = 0,
     /// A frame record even where nothing needs it.
     frame: bool = false,
+    /// Text in the function moves the stack pointer: variables are found from the frame pointer.
+    /// Not with one that has to be at a multiple of more than `in_align`.
+    dynamic: bool = false,
     /// Nothing but the body: no frame, no return, every register as it comes.
     naked: bool = false,
     /// How each symbol is reached; those past the end are absolute.
@@ -690,7 +693,15 @@ fn E(comptime Sink: type) type {
             return g;
         }
         fn slotMem(e: *Self, slot: u32, off: i64) emit.Mem {
-            return .{ .base = sp, .disp = @intCast(@as(i64, e.f.slots[slot].off) + off) };
+            return .{ .base = e.variables(), .disp = @intCast(e.where(slot) + off) };
+        }
+        fn variables(e: *const Self) u8 {
+            return if (e.conf.dynamic) fp else sp;
+        }
+        /// The slot's place from `variables`.
+        fn where(e: *Self, slot: u32) i64 {
+            const off: i64 = e.f.slots[slot].off;
+            return if (e.conf.dynamic) off + e.savedPlaces()[1] - e.size else off;
         }
         fn mem(m: emit.Mem) Ea {
             return .{ .mem = .{ .base = m.base, .disp = m.disp } };
@@ -731,8 +742,8 @@ fn E(comptime Sink: type) type {
             const d = &e.f.insts[a];
             var m: as.Mem = .{ .disp = @truncate(imm) };
             if (d.op == .slot) {
-                m.base = sp;
-                m.disp = @truncate(@as(i64, e.f.slots[d.aux].off) + d.imm + imm);
+                m.base = e.variables();
+                m.disp = @truncate(e.where(d.aux) + d.imm + imm);
             } else if (isConst(e.f, a)) {
                 m.disp = @truncate(imm +% d.imm);
             } else if (isFixed(e.f, a)) {
@@ -1605,7 +1616,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     if (lay.size > 1 << 30) return error.Unsupported;
     const saved_gp = if (conf.naked) 0 else r.used_gp & conf.saved_gp;
     const saved_sse = if (conf.naked) 0 else r.used_sse & conf.saved_sse;
-    var record = conf.frame or lay.has_call or lay.size != 0 or saved_gp != 0 or saved_sse != 0;
+    var record = conf.frame or conf.dynamic or lay.has_call or lay.size != 0 or saved_gp != 0 or saved_sse != 0;
     for (f.rpo[0..f.nr]) |b| {
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
@@ -1616,11 +1627,12 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         }
     }
     if (conf.naked) {
-        if (lay.size != 0) return error.Unsupported;
+        if (lay.size != 0 or conf.dynamic) return error.Unsupported;
         record = false;
     }
     const above = 4 * @as(u32, @popCount(saved_gp)) + 12 * @as(u32, @popCount(saved_sse));
     const realign = lay.need > conf.in_align;
+    if (realign and conf.dynamic) return error.Unsupported;
     // As many bytes as keep the stack pointer at a multiple of 4 where it is one already.
     const size = if (realign) std.mem.alignForward(u32, lay.size, lay.need) else std.mem.alignForward(u32, above + lay.size, 4) - above;
     var e: E(@TypeOf(sink)) = .{

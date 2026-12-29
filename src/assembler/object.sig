@@ -168,6 +168,8 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
         .powerpc64, .powerpc64le => 21,
         .powerpc, .powerpcle => 20,
         .sparc64 => 43,
+        // The other number says that it needs a V9 processor.
+        .sparc => if (out.flags & 0x100 != 0) 18 else 2,
         .avr => 83,
         .m68k => 4,
     };

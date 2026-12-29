@@ -1,6 +1,9 @@
 //! Instructions of SPARC V9: all of a problem program, with the older names, and of the visual
 //! extensions what compilers use. No privileged instructions but the ones that end a trap.
 //!
+//! For 32 bits (`.sparc`) they are the same words: whether the processor is a V8, which knows only
+//! the older ones, is not looked at.
+//!
 //! `table` lists them by the shape of their operands, each as name:opcode.
 
 const std = @import("std");
@@ -1011,7 +1014,7 @@ pub fn directive(a: *Asm, w: []const u8, l: *Lex) Error!bool {
         return true;
     };
     // Numbers that may stand anywhere, and those with an operator.
-    const size: u8 = if (eql(u8, w, ".uahalf")) 2 else if (eql(u8, w, ".uaword")) 4 else if (eql(u8, w, ".uaxword") or eql(u8, w, ".xword") or eql(u8, w, ".nword")) 8 else return false;
+    const size: u8 = if (eql(u8, w, ".uahalf")) 2 else if (eql(u8, w, ".uaword")) 4 else if (eql(u8, w, ".uaxword") or eql(u8, w, ".xword")) 8 else if (eql(u8, w, ".nword")) (if (a.arch().is64()) 8 else 4) else return false;
     while (true) {
         if (l.eat('%')) {
             const x = l.word();

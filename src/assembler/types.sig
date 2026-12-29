@@ -30,6 +30,8 @@ pub const Arch = enum {
     powerpc,
     powerpcle,
     sparc64,
+    /// SPARC of 32 bits, V8 and V8+.
+    sparc,
     avr,
     m68k,
 
@@ -41,7 +43,10 @@ pub const Arch = enum {
     }
     /// The most significant byte of a number comes first.
     pub fn isBig(a: Arch) bool {
-        return a == .s390x or a == .mips or a == .mips64 or a == .powerpc64 or a == .powerpc or a == .sparc64 or a == .m68k;
+        return a == .s390x or a == .mips or a == .mips64 or a == .powerpc64 or a == .powerpc or a.isSparc() or a == .m68k;
+    }
+    pub fn isSparc(a: Arch) bool {
+        return a == .sparc64 or a == .sparc;
     }
     pub fn isPpc(a: Arch) bool {
         return switch (a) {
@@ -74,6 +79,8 @@ pub const Target = struct {
     /// 32-bit ARM: Thumb has only its short instructions (ARMv6 and ARMv6-M), or those and the
     /// few long ones of ARMv8-M baseline. `.cpu` and `.arch` in the source decide anew.
     thumb: enum { all, v6, v8m_base } = .all,
+    /// SPARC of 32 bits: the object needs a V9 processor.
+    v8plus: bool = false,
 };
 
 pub const Diag = struct {

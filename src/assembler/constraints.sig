@@ -176,7 +176,7 @@ pub fn parse(text: []const u8, arch: Arch, diag: *Diag) Error!Constraint {
                 .loongarch64 => loongarchLetter(a, text[i..]),
                 .arm, .thumb => arm32Letter(a, text[i..], arch == .thumb),
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => ppcLetter(a, text[i..]),
-                .sparc64 => sparcLetter(a, text[i..]),
+                .sparc64, .sparc => sparcLetter(a, text[i..]),
                 .avr => avrLetter(a, text[i..]),
                 .m68k => m68kLetter(a, text[i..]),
             };
@@ -221,7 +221,7 @@ fn allGeneral(arch: Arch) u32 {
         .powerpc64, .powerpc64le, .powerpc, .powerpcle => 0xffff_dff9,
         // Not %g0, what an address takes on the way (%g1, %g5), what the system has, the
         // stack, frames and ways back.
-        .sparc64 => sparc_general,
+        .sparc64, .sparc => sparc_general,
         // r0 and r1 are the compiler's own, r28 and r29 may be the frame.
         .avr => 0xcfff_fffc,
         // Not d1 and a1, which the compiler needs on the way, the frame and the stack.
@@ -575,7 +575,7 @@ pub fn byName(name: []const u8, arch: Arch) ?Registers {
             const bit = @as(u32, 1) << @intCast(n & 15);
             return if (n < 16) .{ .general = bit } else .{ .vector = bit };
         },
-        .sparc64 => {
+        .sparc64, .sparc => {
             const s = @import("sparc64.sig");
             if (s.general(name)) |n| return .{ .general = @as(u32, 1) << @intCast(n) };
             return .{ .vector = @as(u32, 1) << @intCast((s.float(name) orelse return null) / 2) };

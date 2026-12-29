@@ -915,7 +915,7 @@ pub const Asm = struct {
                 if (a.arch() == .s390x and try s390x.directive(a, w, &l)) return;
                 if (a.arch().isArm32() and try arm.directive(a, w, &l)) return;
                 if (a.arch().isPpc() and try powerpc.directive(a, w, &l)) return;
-                if (a.arch() == .sparc64 and try sparc64.directive(a, w, &l)) return;
+                if (a.arch().isSparc() and try sparc64.directive(a, w, &l)) return;
                 if (a.arch() == .avr and try avr.directive(a, w, &l)) return;
                 if (a.arch() == .m68k and try m68k.directive(a, w, &l)) return;
                 return a.unsupported("unknown directive '{s}'", .{w});
@@ -953,7 +953,7 @@ pub const Asm = struct {
             .loongarch64 => try loongarch.instruction(a, w, l),
             .arm, .thumb => try arm.instruction(a, w, l),
             .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.instruction(a, w, l),
-            .sparc64 => try sparc64.instruction(a, w, l),
+            .sparc64, .sparc => try sparc64.instruction(a, w, l),
             .avr => try avr.instruction(a, w, l),
             .m68k => try m68k.instruction(a, w, l),
         }
@@ -2278,7 +2278,7 @@ pub const Asm = struct {
                         .loongarch64 => loongarch.nops(b),
                         .arm, .thumb => arm.nops(b, f.cc != 0),
                         .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.nops(b, a.arch().isBig()),
-                        .sparc64 => sparc64.nops(b),
+                        .sparc64, .sparc => sparc64.nops(b),
                         .avr => @memset(b, 0),
                         .m68k => m68k.nops(b),
                     } else {
@@ -2471,7 +2471,7 @@ pub const Asm = struct {
             .loongarch64 => try loongarch.relocation(a, kind, v.mod),
             .arm, .thumb => try arm.relocation(a, kind, v.mod, a.aux_now),
             .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.relocation(a, kind, v.mod),
-            .sparc64 => try sparc64.relocation(a, kind, v.mod, a.aux_now),
+            .sparc64, .sparc => try sparc64.relocation(a, kind, v.mod, a.aux_now),
             .avr => try avr.relocation(a, kind, v.mod),
             .m68k => try m68k.relocation(a, kind, v.mod),
         } };
@@ -2487,7 +2487,7 @@ pub const Asm = struct {
             .loongarch64 => loongarch.dataReloc(a, kind, mod),
             .arm, .thumb => arm.dataReloc(a, kind, mod),
             .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.dataReloc(a, kind, mod),
-            .sparc64 => sparc64.dataReloc(a, kind, mod),
+            .sparc64, .sparc => sparc64.dataReloc(a, kind, mod),
             .avr => avr.dataReloc(a, kind, mod),
             .m68k => m68k.dataReloc(a, kind, mod),
         };
@@ -2621,7 +2621,7 @@ pub const Asm = struct {
                 .loongarch64 => try loongarch.patch(a, f, b, x, mod),
                 .arm, .thumb => try arm.patch(a, f, b, x, mod),
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.patch(a, f, b, x, mod),
-                .sparc64 => try sparc64.patch(a, f, b, x, mod),
+                .sparc64, .sparc => try sparc64.patch(a, f, b, x, mod),
                 .avr => try avr.patch(a, f, b, x, mod),
                 else => return a.fail("the value cannot be put here", .{}),
             },
@@ -2774,7 +2774,7 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
         .comment = switch (t.arch) {
             .x86_64, .x86, .riscv64, .riscv32, .loongarch64, .s390x => '#',
             .mips, .mipsel, .mips64, .mips64el, .powerpc64, .powerpc64le, .powerpc, .powerpcle => '#',
-            .sparc64 => '!',
+            .sparc64, .sparc => '!',
             .avr => ';',
             .m68k => '|',
             .aarch64 => if (t.format == .macho) ';' else 0,
@@ -2795,7 +2795,8 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
     if (t.format != .elf and (t.arch.isRiscv() or t.arch == .loongarch64)) return a.unsupported("this processor has only ELF", .{});
     if (t.format != .elf and t.arch.isArm32()) return a.unsupported("32-bit ARM has only ELF", .{});
     if (t.format != .elf and t.arch.isPpc()) return a.unsupported("PowerPC has only ELF", .{});
-    if (t.format != .elf and t.arch == .sparc64) return a.unsupported("SPARC has only ELF", .{});
+    if (t.format != .elf and t.arch.isSparc()) return a.unsupported("SPARC has only ELF", .{});
+    if (t.arch == .sparc and t.v8plus) a.flags = 0x100;
     if (t.format != .elf and t.arch == .m68k) return a.unsupported("68020 has only ELF", .{});
     if (t.arch == .avr) {
         if (t.format != .elf) return a.unsupported("AVR has only ELF", .{});

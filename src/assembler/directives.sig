@@ -598,7 +598,7 @@ pub fn run(a: *Asm, s: *Source, w: []const u8, l: *Lex) Error!bool {
             try a.bytes(b);
         },
 
-        .@"align" => try alignment_(a, l, a.macho() or !(a.arch().isX86() or a.arch() == .s390x or a.arch() == .sparc64 or a.arch() == .m68k), 1),
+        .@"align" => try alignment_(a, l, a.macho() or !(a.arch().isX86() or a.arch() == .s390x or a.arch().isSparc() or a.arch() == .m68k), 1),
         .balign => try alignment_(a, l, false, 1),
         .balignw => try alignment_(a, l, false, 2),
         .balignl => try alignment_(a, l, false, 4),

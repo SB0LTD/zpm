@@ -106,7 +106,7 @@ fn register(a: *Asm, l: *Lex) Error!u32 {
         .loongarch64 => loongarch.dwarf(w),
         .arm, .thumb => arm.dwarf(a, w),
         .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.dwarf(w),
-        .sparc64 => sparc64.dwarf(w),
+        .sparc64, .sparc => sparc64.dwarf(w),
         .avr => avr.dwarf(w),
         .m68k => m68k.dwarf(w),
     } orelse return a.fail("not a register: '{s}'", .{w});
@@ -133,7 +133,7 @@ pub fn directive(a: *Asm, w: []const u8, l: *Lex) Error!void {
                 .s390x => 14,
                 .mips, .mipsel, .mips64, .mips64el => 31,
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => 65,
-                .sparc64 => 15,
+                .sparc64, .sparc => 15,
                 .avr => 36,
                 .m68k => m68k.return_column,
             },
@@ -337,6 +337,7 @@ fn table(a: *Asm, eh: bool) Error!void {
                 .loongarch64 => try a.bytes(&.{ 0x0c, 3, 0 }),
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => try a.bytes(&.{ 0x0c, 1, 0 }),
                 .sparc64 => try a.bytes(&.{ 0x0c, 14, 0xff, 0x0f }), // CFA = %sp + 2047
+                .sparc => try a.bytes(&.{ 0x0c, 14, 0 }),
                 .arm, .thumb => try a.bytes(&.{ 0x0c, 13, 0 }),
                 // The stack pointer is below the last byte: CFA = SP + 3, the return address at CFA - 2.
                 .avr => try a.bytes(&.{ 0x0c, 32, 3, 0x80 | 36, 2 }),

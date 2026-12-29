@@ -696,9 +696,13 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *t.Stats, verbose: ?*std.Io.
     var how: [64]as.How = undefined;
     for (&how) |*x| x.* = ([_]as.How{ .absolute, .relative, .got })[r.uintLessThan(usize, 3)];
     var what: ir.Op = .nop;
+    const dynamic = r.uintLessThan(u32, 4) == 0;
     const conf: m68k.Config = .{
         .round = r.boolean(),
         .frame = r.uintLessThan(u32, 4) == 0,
+        .dynamic = dynamic,
+        // No variable here has to be where its alignment says, only to be there.
+        .in_align = if (dynamic) 16 else 2,
         .how = &how,
         .refused = &what,
     };

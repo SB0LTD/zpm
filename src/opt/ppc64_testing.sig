@@ -877,6 +877,28 @@ test "a naked function is its body" {
     }
 }
 
+test "a function with variable arguments hears about floats" {
+    for ([_]?as.Op{ null, .crxor, .creqv }, 0..) |want, pop| {
+        var s: ir.Scratch = .{ .mem = &test_mem };
+        var f: ir.Func = try .init(&s, .{ .insts = 2000, .blocks = 40, .extra = 200, .slots = 40 });
+        f.ptr = .i32;
+        const b = try f.newBlock();
+        const at = try f.newExtra(ir.Call.words);
+        const v = try f.append(b, .{ .op = .call, .aux = 3, .info = at });
+        f.call(v).* = .{ .gp_clobber = 0, .sse_clobber = 0, .ret = .{ none, none }, .stack_size = 0, .noreturn_ = 0, .nargs = 0, .pop = @intCast(pop) };
+        f.has_call = true;
+        _ = try f.append(b, .{ .op = .unreach });
+        try opt.optimize(&f, &s, .{ .bytes = 0 });
+        var p = try code(&s, true);
+        try ppc.generate(&f, &s, .{ .ppc32 = true, .naked = true }, &p);
+        if (want) |op| {
+            try std.testing.expectEqual(2, p.n);
+            try std.testing.expectEqual(op, p.m[0].op);
+            try std.testing.expectEqual(6, p.m[0].d);
+        } else try std.testing.expectEqual(1, p.n);
+    }
+}
+
 const Body = *const fn (f: *ir.Func, b: B, x: []const ir.V) ir.Error!ir.V;
 
 test "atomic operations of every size" {

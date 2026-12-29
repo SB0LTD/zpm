@@ -126,6 +126,26 @@ pub const Op = enum(u8) {
     bpr, // on a against 0
     ba,
     ba_a,
+    // Those of V8, which the later ones still have: on the codes of 32 bits and of floats. With `_a`
+    // what stands behind it is done only if it jumps.
+    bicc,
+    bicc_a,
+    fbfcc,
+    fbfcc_a,
+    // Of V8 and later. The upper half of a product and of what is divided is in %y, which has a new
+    // value only after three more instructions.
+    umul,
+    smul,
+    udiv,
+    sdiv,
+    rdy,
+    wry, // %y <- a xor b
+    addx, // d <- a + b + 1 if the last comparison borrowed
+    subx,
+    ldstub, // d <- the byte at [a + b], which is all ones then
+    swapw, // d <-> the word at [a + b]
+    casa_leon, // `cas` of LEON processors
+    unimp, // imm: 22 bits
     ta, // a trap: imm
     membar, // imm
     flushw,
@@ -208,6 +228,8 @@ pub const Fmt = enum {
     fbcc,
     bpr,
     ba,
+    bicc,
+    unimp,
     ta,
     fixed,
     pseudo,
@@ -333,6 +355,22 @@ pub fn info(op: Op) Enc {
         .bpr => .{ .f = .bpr },
         .ba => .{ .f = .ba, .x = 0 },
         .ba_a => .{ .f = .ba, .x = 1 },
+        .bicc => .{ .f = .bicc, .w = 2, .x = 0 },
+        .bicc_a => .{ .f = .bicc, .w = 2, .x = 1 },
+        .fbfcc => .{ .f = .bicc, .w = 6, .x = 0 },
+        .fbfcc_a => .{ .f = .bicc, .w = 6, .x = 1 },
+        .umul => r(0x0a),
+        .smul => r(0x0b),
+        .udiv => r(0x0e),
+        .sdiv => r(0x0f),
+        .rdy => .{ .f = .fixed, .w = 0x8140_0000 },
+        .wry => r(0x30),
+        .addx => r(0x08),
+        .subx => r(0x0c),
+        .ldstub => mem(0x0d, .g),
+        .swapw => mem(0x0f, .g),
+        .casa_leon => alt(0x3c, 0x0a),
+        .unimp => .{ .f = .unimp },
         .ta => .{ .f = .ta },
         .membar => .{ .f = .fixed, .w = 0x8143_e000, .x = 0x7f },
         .flushw => .{ .f = .fixed, .w = 0x8158_0000 },
@@ -344,15 +382,28 @@ pub fn info(op: Op) Enc {
 
 pub fn isJump(op: Op) bool {
     return switch (op) {
-        .bpcc, .fbcc, .bpr, .ba, .ba_a => true,
+        .bpcc, .fbcc, .bpr, .ba, .ba_a, .bicc, .bicc_a, .fbfcc, .fbfcc_a => true,
         else => false,
     };
 }
 /// What stands behind it comes first.
 pub fn waits(op: Op) bool {
     return switch (op) {
-        .bpcc, .fbcc, .bpr, .ba, .jmpl, .call, .tail => true,
+        .bpcc, .fbcc, .bpr, .ba, .bicc, .fbfcc, .jmpl, .call, .tail => true,
         else => false,
+    };
+}
+/// Whether a processor before V9 has it.
+pub fn isV8(op: Op) bool {
+    return switch (op) {
+        .mulx, .udivx, .sdivx, .sllx, .srlx, .srax, .popc => false,
+        .ldsw, .ldx, .stx => false,
+        .lduha_le, .lduwa_le, .ldxa_le, .stha_le, .stwa_le, .stxa_le, .cas, .casx => false,
+        .fmovd, .fnegd, .fabsd, .fstox, .fdtox, .fxtos, .fxtod, .fmadds, .fmaddd => false,
+        .umulxhi, .lzcnt, .movdtox, .movstouw, .movxtod, .movwtos => false,
+        .movcc, .fmovscc, .fmovdcc, .bpcc, .fbcc, .bpr => false,
+        .membar, .flushw, .rdpc => false,
+        else => true,
     };
 }
 pub fn invert(m: M) M {
@@ -441,10 +492,15 @@ pub fn encode(m: M) error{Unsupported}!u32 {
             return 0x00c8_0000 | (@as(u32, m.c) << 25) | ((try field(.g, m.a)) << 14) | ((w >> 14) << 20) | (w & 0x3fff);
         },
         .ba => 0x1080_0000 | (e.x << 29) | (try away(m.to, 22)),
+        .bicc => {
+            if (m.c > 15 or m.c == 0) return error.Unsupported;
+            return (e.x << 29) | (@as(u32, m.c) << 25) | (e.w << 22) | (try away(m.to, 22));
+        },
+        .unimp => if (fitsU(m.imm, 22)) low(m.imm, 22) else error.Unsupported,
         .ta => if (fitsU(m.imm, 7)) 0x91d0_2000 | low(m.imm, 7) else error.Unsupported,
         .fixed => {
             if (m.imm < 0 or m.imm > e.x) return error.Unsupported;
-            return e.w | low(m.imm, 7) | (@as(u32, if (m.op == .rdpc) try field(.g, m.d) else 0) << 25);
+            return e.w | low(m.imm, 7) | (@as(u32, if (m.op == .rdpc or m.op == .rdy) try field(.g, m.d) else 0) << 25);
         },
         .pseudo => error.Unsupported,
     };
@@ -468,8 +524,10 @@ fn mask(op: Op) u32 {
         .bpcc, .fbcc => 0xe1d8_0000,
         .bpr => 0xf1c8_0000,
         .ba => 0xffc0_0000,
+        .bicc => 0xe1c0_0000,
+        .unimp => 0xffc0_0000,
         .ta => 0xffff_ff80,
-        .fixed => ~(e.x | @as(u32, if (op == .rdpc) 31 << 25 else 0)),
+        .fixed => ~(e.x | @as(u32, if (op == .rdpc or op == .rdy) 31 << 25 else 0)),
         .pseudo => 0,
     };
 }
@@ -500,7 +558,7 @@ pub fn decode(w: u32) ?M {
                 break :blk .{ .op = op, .d = z, .a = z, .b = z, .c = z };
             },
             .mem => .{ .op = op, .d = if (e.d == .g) 0 else if (e.d == .d) vec else vec + 16 },
-            .bpr => .{ .op = op, .c = 1 },
+            .bpr, .bicc => .{ .op = op, .c = 1 },
             else => .{ .op = op },
         };
         const k = mask(op);
@@ -565,8 +623,14 @@ pub fn decode(w: u32) ?M {
                 m.to = @intCast(signed(((w >> 6) & 0xc000) | (w & 0x3fff), 16) * 4);
             },
             .ba => m.to = @intCast(signed(w & 0x3f_ffff, 22) * 4),
+            .bicc => {
+                m.c = @intCast((w >> 25) & 15);
+                if (m.c == 0) continue;
+                m.to = @intCast(signed(w & 0x3f_ffff, 22) * 4);
+            },
+            .unimp => m.imm = w & 0x3f_ffff,
             .ta => m.imm = w & 0x7f,
-            .fixed => if (op == .rdpc) {
+            .fixed => if (op == .rdpc or op == .rdy) {
                 m.d = number(.g, rd).?;
             } else {
                 m.imm = w & e.x;
@@ -650,6 +714,18 @@ test "words" {
         .{ .{ .op = .srax, .d = o0, .a = o0, .imm = 63 }, 0x913a_303f },
         .{ .{ .op = .sra, .d = o0, .a = o0, .imm = 0 }, 0x913a_2000 },
         .{ .{ .op = .flushw }, 0x8158_0000 },
+        .{ .{ .op = .bicc, .c = cond.ne, .to = 8 }, 0x1280_0002 },
+        .{ .{ .op = .bicc_a, .c = cond.e, .to = -8 }, 0x22bf_fffe },
+        .{ .{ .op = .fbfcc, .c = cond.flt, .to = 8 }, 0x0980_0002 },
+        .{ .{ .op = .umul, .d = o0, .a = o0, .b = 9 }, 0x9052_0009 },
+        .{ .{ .op = .udiv, .d = o0, .a = o0, .b = 9 }, 0x9072_0009 },
+        .{ .{ .op = .rdy, .d = 9 }, 0x9340_0000 },
+        .{ .{ .op = .wry, .a = 1, .b = 0 }, 0x8180_4000 },
+        .{ .{ .op = .addx, .d = o0, .a = 0, .imm = 0 }, 0x9040_2000 },
+        .{ .{ .op = .ldstub, .d = 0, .a = sp, .imm = -1 }, 0xc06b_bfff },
+        .{ .{ .op = .swapw, .d = 9, .a = o0, .imm = 0 }, 0xd27a_2000 },
+        .{ .{ .op = .casa_leon, .d = 10, .a = 8, .b = 9 }, 0xd5e2_0149 },
+        .{ .{ .op = .unimp, .imm = 12 }, 12 },
     };
     for (t) |x| {
         try std.testing.expectEqual(x[1], try encode(x[0]));
@@ -689,8 +765,9 @@ test "every instruction is read back" {
                 .fbcc => m = .{ .op = op, .c = 5, .to = std.math.cast(i32, imm * 4) orelse continue },
                 .bpr => m = .{ .op = op, .c = 5, .a = a, .to = std.math.cast(i32, imm * 4) orelse continue },
                 .ba => m = .{ .op = op, .to = std.math.cast(i32, imm * 4) orelse continue },
-                .ta => m = .{ .op = op, .imm = imm },
-                .fixed => if (op == .rdpc) {
+                .bicc => m = .{ .op = op, .c = 5, .to = std.math.cast(i32, imm * 4) orelse continue },
+                .ta, .unimp => m = .{ .op = op, .imm = imm },
+                .fixed => if (op == .rdpc or op == .rdy) {
                     m.d = d;
                 } else {
                     m.imm = imm;

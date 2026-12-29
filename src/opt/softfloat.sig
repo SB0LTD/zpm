@@ -73,6 +73,11 @@ pub const Conv = struct {
     args: [3]u32,
     ret: u32,
     gp_clobber: u32,
+    /// Where registers are bytes, a number of 64 bits is elsewhere: the operand of a conversion, and
+    /// the result of one.
+    wide: ?struct { arg: u32, ret: u32 } = null,
+    /// What a comparison gives back; its place is `ret` if this has none.
+    order: struct { ty: Ty = .i32, ret: u32 = none } = .{},
 };
 
 /// `libs.symbol(Lib)` gives the number of the function's symbol, or an error.
@@ -111,10 +116,11 @@ fn call(f: *Func, v: V, conv: Conv, sym: u32, ty: Ty, args: []const V) Error!voi
     const at = try f.newExtra(ir.Call.words + 2 * n);
     const old = f.insts[v];
     f.insts[v] = .{ .op = .call, .ty = ty, .aux = sym, .info = at, .loc = old.loc, .block = old.block, .prev = old.prev, .next = old.next };
-    f.call(v).* = .{ .gp_clobber = conv.gp_clobber, .sse_clobber = 0, .ret = .{ conv.ret, none }, .stack_size = 0, .noreturn_ = 0, .nargs = n };
+    const ret = if (ty == .i64 and conv.wide != null) conv.wide.?.ret else conv.ret;
+    f.call(v).* = .{ .gp_clobber = conv.gp_clobber, .sse_clobber = 0, .ret = .{ ret, none }, .stack_size = 0, .noreturn_ = 0, .nargs = n };
     for (args, 0..) |x, k| {
         f.args(v)[2 * k] = x;
-        f.args(v)[2 * k + 1] = conv.args[k];
+        f.args(v)[2 * k + 1] = if (conv.wide != null and f.typeOf(x) == .i64) conv.wide.?.arg else conv.args[k];
     }
     f.has_call = true;
 }
@@ -127,7 +133,8 @@ fn second(f: *Func, v: V) Error!V {
 /// The call that compares `a` with `b`, in front of `v`; its result against 0 is `cc`.
 fn compare(f: *Func, v: V, conv: Conv, libs: anytype, ty: Ty, l: Lib, a: V, b: V) !V {
     const c = try f.before(v, .{});
-    try call(f, c, conv, try libs.symbol(try l.of(ty)), .i32, &.{ a, b });
+    try call(f, c, conv, try libs.symbol(try l.of(ty)), conv.order.ty, &.{ a, b });
+    if (conv.order.ret != none) f.call(c).ret[0] = conv.order.ret;
     return c;
 }
 
@@ -158,7 +165,7 @@ fn one(f: *Func, v: V, conv: Conv, libs: anytype) !void {
             // The second operand when either is not a number, as the IR says.
             const b = try second(f, v);
             const c = try compare(f, v, conv, libs, i.ty, if (i.op == .fmin) .__ltsf2 else .__gtsf2, i.a, b);
-            const t = try f.before(v, .{ .op = .icmp, .ty = .i32, .cc = if (i.op == .fmin) .slt else .sgt, .a = c });
+            const t = try f.before(v, .{ .op = .icmp, .ty = conv.order.ty, .cc = if (i.op == .fmin) .slt else .sgt, .a = c });
             const j = &f.insts[v];
             j.op = .select;
             j.a = t;
@@ -181,7 +188,7 @@ fn one(f: *Func, v: V, conv: Conv, libs: anytype) !void {
             const c = try compare(f, v, conv, libs, i.ty, l, i.a, b);
             const j = &f.insts[v];
             j.op = .icmp;
-            j.ty = .i32;
+            j.ty = conv.order.ty;
             j.cc = cc;
             j.a = c;
             j.b = none;
@@ -215,4 +222,46 @@ fn one(f: *Func, v: V, conv: Conv, libs: anytype) !void {
         .splat, .extract, .hadd => return error.Unsupported,
         else => {},
     }
+}
+
+test "registers of one byte" {
+    // int f(long long x, float y) { return (float)x < y; }, as avr-gcc calls the library.
+    const Loc = ir.Loc;
+    const Libs = struct {
+        pub fn symbol(_: @This(), l: Lib) Error!u32 {
+            return @backingInt(l);
+        }
+    };
+    var mem: [1 << 16]u8 align(16) = undefined;
+    var s: ir.Scratch = .{ .mem = &mem };
+    var f: Func = try .init(&s, .{ .insts = 100, .blocks = 4, .extra = 100, .slots = 4 });
+    f.ptr = .i16;
+    const b = try f.newBlock();
+    const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = Loc.gp(18) });
+    const y = try f.append(b, .{ .op = .param, .ty = .f32, .aux = Loc.gp(14) });
+    const z = try f.append(b, .{ .op = .sitofp, .ty = .f32, .from = .i64, .a = x });
+    const less = try f.append(b, .{ .op = .fcmp, .ty = .f32, .cc = .ult, .a = z, .b = y });
+    const at = try f.newExtra(3);
+    f.extra[at..][0..3].* = .{ 1, less, Loc.gp(24) };
+    _ = try f.append(b, .{ .op = .ret, .aux = at });
+    try @import("cfg.sig").analyze(&f, &s);
+    try run(&f, .{
+        .args = .{ Loc.gp(22), Loc.gp(18), Loc.gp(14) },
+        .ret = Loc.gp(22),
+        .gp_clobber = 0xcffc_0001,
+        .wide = .{ .arg = Loc.gp(18), .ret = Loc.gp(18) },
+        .order = .{ .ty = .i8, .ret = Loc.gp(24) },
+    }, Libs{});
+    const testing = std.testing;
+    try testing.expectEqual(ir.Op.call, f.insts[z].op);
+    try testing.expectEqual(@as(u32, @backingInt(Lib.__floatdisf)), f.insts[z].aux);
+    try testing.expectEqual(Loc.gp(18), f.args(z)[1]);
+    try testing.expectEqual(Loc.gp(22), f.call(z).ret[0]);
+    const c = f.insts[less].a;
+    try testing.expectEqual(ir.Op.icmp, f.insts[less].op);
+    try testing.expectEqual(Ty.i8, f.insts[less].ty);
+    try testing.expectEqual(ir.Cc.slt, f.insts[less].cc);
+    try testing.expectEqual(@as(u32, @backingInt(Lib.__ltsf2)), f.insts[c].aux);
+    try testing.expectEqual(Loc.gp(24), f.call(c).ret[0]);
+    try testing.expectEqual(Loc.gp(18), f.args(c)[3]);
 }
