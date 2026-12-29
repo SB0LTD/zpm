@@ -1566,7 +1566,10 @@ pub const Job = struct {
         var f = partial.Partial{};
         errdefer f.discard();
         const done = try j.open(&f, path, &key, sizes[0 .. n + 1]);
-        if (done == 0) try f.write(header);
+        if (done == 0) {
+            try f.write(header);
+            j.event.done += header.len;
+        }
         const wide = std.math.cast(usize, widest) orelse return error.RowTooLong;
         const row = try j.space.take(f32, wide);
         const back = try j.space.take(f32, wide);
