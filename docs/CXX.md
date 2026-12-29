@@ -1,0 +1,159 @@
+# cxx: a C++ front end
+
+`src/cxx/` reads C++ and makes a checked tree of it, so that the Sig compiler can compile C++ without
+Clang. It allocates nothing: the caller gives one block of memory (`base.Arena`), lists have a fixed
+capacity, things refer to each other by index, and `error.NoSpace` says that more memory is needed.
+
+**State:** written and read twice, not compiled or run yet. Code is not made from the tree yet.
+
+## What it must be able to do
+
+The C++ that Sig ships (`lib/libcxx`, `lib/libcxxabi`, `lib/libunwind`, `lib/libtsan`: 1690 files,
+391,000 lines) and ordinary C++17/20 programs, with exceptions and RTTI, first for the Itanium ABI
+(Linux, macOS, MinGW). libc++ is built as C++26 and asks for a compiler that says it is Clang 21.
+
+How often these libraries use a feature (matching lines; include, src of libc++, then the others):
+
+| Feature | libcxx include | libcxx src | libcxxabi | libunwind | libtsan |
+|---|---|---|---|---|---|
+| `template` | 14884 | 202 | 190 | 125 | 279 |
+| `constexpr` | 12390 | 170 | 40 | 36 | 199 |
+| `noexcept` | 4520 | 373 | 67 | 0 | 3 |
+| alias declarations | 2685 | 55 | 17 | 0 | 62 |
+| specializations | 2124 | 76 | 5 | 0 | 23 |
+| `requires` / `concept` | 2015 / 445 | 15 | 14 | 7 | 24 |
+| `enable_if`, `void_t` | 1540 | | | | |
+| `friend` | 1212 | 1 | 3 | 0 | 14 |
+| `#pragma`, `_Pragma` | 1098 | 21 | 26 | 8 | 58 |
+| `__has_*` | 791 | 27 | 41 | 30 | 42 |
+| `if constexpr` | 713 | 38 | | | |
+| `decltype` | 668 | 15 | 15 | 3 | 31 |
+| lambdas | 432 | 40 | 16 | 1 | 45 |
+| `virtual` | 304 | 19 | 70 | 53 | 88 |
+| `<=>` | 243 | 5 | 1 | 0 | 2 |
+| fold expressions | 217 | 8 | 4 | 10 | 135 |
+| `explicit(bool)` | 177 | 2 | | | |
+| deduction guides | 158 | | | | |
+| `throw` / `try` | 109 / 91 | 20 / 19 | 48 / 16 | 6 / 1 | 2 / 34 |
+| pointers to members | 75 | 0 | 5 | 0 | 18 |
+| explicit object parameter | 53 | 4 | 5 | 2 | 3 |
+| structured bindings | 38 | 1 | 0 | 0 | 2 |
+| `typeid` / `dynamic_cast` | 27 / 6 | 5 / 3 | 12 / 73 | | |
+| coroutines | 13 | 0 | 1 | | |
+| inline assembly | 3 | 5 | 1 | 21 | 326 |
+| `if consteval` | 2 | | | | |
+| modules | 0 | | | | |
+
+So templates, constant evaluation and constraints come before everything else. The easiest library to
+finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/src, libtsan.
+
+## Files, from the bottom up
+
+| File | What it does |
+|---|---|
+| `base.sig` | arena, lists, symbols, messages |
+| `lex.sig`, `literal.sig` | tokens; values of numbers, characters and strings |
+| `features.sig`, `target.sig` | answers for `__has_*`, traits, built-in functions; sizes and predefined macros of a machine |
+| `pp.sig` | the preprocessor: macros, includes, conditions, pragmas |
+| `types.sig` | types, each stored once, so equal types have equal numbers |
+| `unit.sig` | declarations, scopes, trees and the table of template instances |
+| `layout.sig` | sizes, offsets, bases, vtable pointers (Itanium ABI) |
+| `mangle.sig` | names in object files (Itanium ABI) |
+| `lookup.sig` | names in scopes, classes, by using-directives and by arguments |
+| `parser.sig` | place in the tokens, going back, names, template argument lists, packs |
+| `decl.sig`, `class.sig`, `stmt.sig`, `expr.sig` | the grammar, by its chapters |
+| `check.sig` | types and conversions of a tree once it is read; initialization, returns, loops over ranges |
+| `convert.sig` | conversion sequences, overload resolution, constructors, aggregates |
+| `constant.sig` | values of constant expressions |
+| `template.sig`, `deduce.sig`, `traits.sig` | instances; deduction and partial order; traits, constraints, concepts |
+| `lambda.sig` | lambdas and their captures |
+
+Use: `pp.Preprocessor.run`, `unit.Unit.init` with its tokens, `parser.Parser.init`,
+`decl.translationUnit`. The program is good when `log.errors` is 0. `parse_test.sig` shows it.
+
+## Decisions
+
+**An own preprocessor.** The C lane keeps Aro. Aro's preprocessor allocates everywhere and has no C++ mode:
+no raw strings, literal suffixes of the program, `<=>`, `->*`, `::`, alternative words. To change that means
+most of its 6600 lines. `pp.sig` and `lex.sig` are 2100, and give the parser a plain array of tokens, which
+going back and templates need. Macros, `__has_*`, `_Pragma`, `push_macro`, `#pragma pack` and
+`system_header` are there; diagnostics pragmas are skipped.
+
+**Going back.** Where C++ is ambiguous the parser reads one way with messages off, looks at what it got, and
+returns to a saved place (`Parser.mark`, `back`). What can be a declaration is one, what can be a function
+is one.
+
+**Templates are text.** A template is kept as a range of tokens. An instance is made by reading them again in
+a scope where the parameters are aliases, constants or packs that are known. So there is one parser and one
+checker, not a second pass over dependent trees. What follows from that:
+
+- Dependent types exist only where something must be compared or deduced: signatures of function
+  templates and arguments of partial specializations.
+- Names of a template's own surroundings are looked up again for an instance. `Template.seen_until` hides
+  what was declared later in namespaces; lookup by arguments sees everything, as it must.
+- An expansion reads its pattern once for every element.
+- Substitution that fails is a read with messages off. Errors in the body of a class or function are errors.
+- Mistakes in a template that is never used are not reported.
+
+**Nothing unsupported passes.** A message with "not supported" that comes up in a quiet read is counted. If the
+program then goes another way because of it (another overload, a trait that says no), `Log.blame` makes it a
+real error at its place.
+
+**The tree after checking** (more at the top of `check.sig`): the type of an expression is never a reference,
+its category says that; every read of a value and every conversion is a `cast`; overloaded operators are
+calls; calls have all arguments, default ones included; objects are made by `construct` with their
+constructor, or with one value for every base and field; temporaries are `materialize`; a lambda is its
+class and the values of its fields.
+
+## What is an error, and what is not right yet
+
+Errors that say "not supported": coroutines, inline assembly, modules, `if consteval`, function-try-blocks,
+the built-in `<=>`, class template argument deduction, tuples in structured bindings, lists as ranges and
+for `auto`, explicit object parameters in calls, class objects and functions with several overloads as
+template arguments, inherited constructor templates, `offsetof`, values for `new T[n]`, operators of vectors,
+statement expressions, a pragma inside of a class, `__has_unique_object_representations`, defaults given to a
+function template before its definition, explicit specializations of member templates and explicit
+instantiations of variables. In constants: class objects, member functions, `switch`, local arrays,
+bit-fields, `__builtin_bit_cast`.
+
+Differences without an error at the place:
+
+- Access (`private`, `protected`) is not checked.
+- Conversion function templates are not candidates.
+- Of two constrained templates neither is better, even if one constraint contains the other (ambiguous).
+- Signatures of redeclared templates with long dependent expressions may not be seen to be the same.
+- `decltype((x))` in a lambda that copies `x` lacks a const.
+- `__PRETTY_FUNCTION__` is only the name.
+- Friend class templates are skipped; a friend with a qualified name does not see the class's parameters.
+- Static data members of a class template are read with the class, not when they are used.
+- Two empty classes of one type can get the same address when one is in a virtual base.
+- Instances nest 400 deep, which needs a thread with a large stack.
+
+## What is left
+
+Lines are estimates.
+
+| Work | Lines |
+|---|---|
+| Making it compile, and the errors the tests find | 1000 to 2000 changed |
+| Constant evaluation of class objects, arrays, `switch`, bit casts | 2000 |
+| Argument deduction for classes, deduction guides | 600 |
+| Order of constraints, `<=>`, tuple bindings, `auto` from lists, explicit object parameters, other refusals above | 2000 |
+| Inline assembly (with the lane `asm`) | 600 |
+| Tree to `ir.sig`: expressions, statements, calls by the ABI, bit-fields, atomics | 5000 |
+| Constructors, destructors, cleanups, temporaries, guards of static variables | 1500 |
+| Vtables, VTTs, thunks, type information, `dynamic_cast`, pointers to members | 1500 |
+| Exceptions: landing pads and tables (needs calls that can unwind in `ir.sig`) | 1500 |
+| Driver in Sig: flags, header paths, dependency files, linkage (comdat, weak) | 1500 |
+| Debug information | 1000 |
+| Coroutines | 1500 |
+| Reading all of libc++ and its tests | 3000 changed |
+| Later: Microsoft ABI | 5000 |
+
+Next is the evaluation of class objects in constants: libc++'s headers need it before anything of them
+passes. Then libunwind can be the first library through the lowering.
+
+## Tests
+
+`sig build test-cxx`. The lower files test themselves; `pp_test.sig` tests the preprocessor with the examples of
+the standard, and `parse_test.sig` whole programs that ask with `static_assert` what they mean.

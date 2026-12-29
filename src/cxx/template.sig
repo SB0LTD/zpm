@@ -752,7 +752,6 @@ fn sameTemplateSignature(p: *const Parser, a: u32, b: u32) bool {
     return decls.sameSignature(p, x, y) and t.node(x).a == t.node(y).a;
 }
 
-/// Constraints are the same when they are spelled the same.
 /// `integral T` and `class T` are different parameters.
 fn sameConstraints(p: *const Parser, a: u32, b: u32, n: u32) bool {
     for (0..n) |i| {
@@ -762,6 +761,7 @@ fn sameConstraints(p: *const Parser, a: u32, b: u32, n: u32) bool {
     return true;
 }
 
+/// Constraints are the same when they are spelled the same.
 fn sameTokens(p: *const Parser, a: Range, b: Range) bool {
     if (a.end - a.start != b.end - b.start) return false;
     for (p.u.tokens[a.start..a.end], p.u.tokens[b.start..b.end]) |x, y| if (x.kind != y.kind or x.sym != y.sym) return false;
