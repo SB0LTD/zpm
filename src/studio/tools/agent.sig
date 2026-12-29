@@ -8,8 +8,14 @@
 //!         .run => |r| loop.toolResult(r.id, <run r.tool with r.arguments>, now),
 //!         .wait => <show the card; the user answers policy; then> loop.poll(now),
 //!         .stop => |id| <end that tool, then toolResult>,
+//!         .busy => <a call that was started still runs; its toolResult goes on>,
 //!         .finished => |why| break,
 //!     };
+//!
+//! Calls run one after another, except those of a tool with `beside`: after a
+//! `.run` or `.busy` of such a one, `loop.beside(now)` gives the next one that
+//! may start already. Their results may come in any order and still stand in
+//! the order of the calls.
 //!
 //! Tool output enters `messages()` as the content of tool messages and
 //! nothing else: it is never parsed for calls and never reaches the policy.
@@ -70,6 +76,8 @@ pub const Step = union(enum) {
     wait: u64,
     /// This call is over its time: end it and report the result.
     stop: u64,
+    /// Calls that were given out before still run: nothing to do until then.
+    busy,
     finished: Reason,
 };
 
@@ -97,6 +105,9 @@ pub const Row = struct {
     started_ms: i64 = 0,
     ended_ms: i64 = 0,
     decision: ?policy.Decision = null,
+    /// A result that came before that of an earlier call: it waits here, so
+    /// that the model reads them in the order of its calls.
+    early: ?struct { ok: bool, content: []const u8, ms: i64 } = null,
 };
 
 pub const max_rows = 256;
@@ -307,7 +318,8 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
         /// The result of the call `id`. One that is no longer wanted (the
         /// reply was stopped) is ignored.
         pub fn toolResult(self: *Self, id: u64, result: Result, now: i64) Step {
-            if (self.phase != .running or self.rows[self.row_at].id != id) return self.current();
+            if (self.phase != .running) return self.current();
+            if (self.rows[self.row_at].id != id) return self.hold(id, result, now);
             const row = &self.rows[self.row_at];
             if (self.question != 0) self.rules.done(self.question);
             self.question = 0;
@@ -318,6 +330,46 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
             return self.next(now);
         }
 
+        /// The next call of this turn that may start beside those that run,
+        /// or null. One that has to ask, and one that is refused, waits for
+        /// its turn.
+        pub fn beside(self: *Self, now: i64) ?Run {
+            const limits = self.options.limits;
+            if (self.phase != .running) return null;
+            for (self.rows[self.row_at..self.row_count]) |*row| {
+                const tool = self.find(row.name) orelse return null;
+                if (!tool.beside) return null;
+                if (row.state == .running) continue;
+                if (self.calls >= limits.calls or self.spent(now) >= limits.total_ms or row.arguments.len == 0) return null;
+                var why: [512]u8 = undefined;
+                if (registry.mismatch(tool.parameters, row.arguments, &why) != null) return null;
+                self.place(tool, row);
+                const call = self.callOf(tool, row, now);
+                const decision = self.rules.decide(call);
+                if (decision.answer != .allow) return null;
+                row.decision = decision;
+                self.rules.audit.note(call, decision, .decided, row.repaired);
+                self.calls += 1;
+                row.state = .running;
+                row.started_ms = now;
+                return .{ .id = row.id, .tool = tool, .arguments = row.arguments, .deadline_ms = self.deadline(row) };
+            }
+            return null;
+        }
+
+        /// A result that comes before its turn.
+        fn hold(self: *Self, id: u64, result: Result, now: i64) Step {
+            for (self.rows[self.row_at + 1 .. self.row_count]) |*row| {
+                if (row.id != id or row.state != .running or row.early != null) continue;
+                const tool = self.find(row.name).?;
+                self.rules.audit.note(self.callOf(tool, row, now), row.decision.?, if (result.ok) .ran else .failed, row.repaired);
+                const content = self.wrap(tool, result) orelse return self.finish(.out_of_room);
+                row.early = .{ .ok = result.ok, .content = content, .ms = now };
+                break;
+            }
+            return self.current();
+        }
+
         /// Stop now. The app ends a running tool itself; its result, and a
         /// late answer to an open question, have no effect any more.
         pub fn cancel(self: *Self, now: i64) Step {
@@ -326,6 +378,10 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
             self.question = 0;
             // Every call needs a result for the next turn's history.
             for (self.rows[@min(self.row_at, self.row_count)..self.row_count]) |*row| if (row.ended_ms == 0 and row.message == 0) {
+                if (row.early) |e| {
+                    _ = self.settle(row, if (e.ok) .done else .failed, e.content, e.ms);
+                    continue;
+                }
                 if (self.find(row.name)) |tool| self.rules.audit.note(self.callOf(tool, row, now), row.decision orelse .{ .answer = .deny, .why = .level }, .stopped, row.repaired);
                 _ = self.settle(row, .stopped, "Stopped by the user.", now);
             };
@@ -340,6 +396,13 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
                 const row = &self.rows[self.row_at];
                 if (row.message != 0) {
                     self.row_at += 1;
+                    continue;
+                }
+                if (row.state == .running) {
+                    // It was started beside the ones before it.
+                    self.phase = .running;
+                    const e = row.early orelse return .busy;
+                    if (!self.settle(row, if (e.ok) .done else .failed, e.content, e.ms)) return self.finish(.out_of_room);
                     continue;
                 }
                 const over = self.calls >= limits.calls or self.spent(now) >= limits.total_ms;
@@ -368,9 +431,7 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
                     if (!self.settle(row, .reused, self.list[same.message].content, now)) return self.finish(.out_of_room);
                     continue;
                 }
-                self.located.target = .{};
-                self.located.outside = false;
-                self.locator.locate(self.locator.ctx, self.chat, tool, row.arguments, &self.located);
+                self.place(tool, row);
                 const call = self.callOf(tool, row, now);
                 const decision = self.rules.decide(call);
                 row.decision = decision;
@@ -398,6 +459,12 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
             return self.askModel(now);
         }
 
+        fn place(self: *Self, tool: *const Tool, row: *const Row) void {
+            self.located.target = .{};
+            self.located.outside = false;
+            self.locator.locate(self.locator.ctx, self.chat, tool, row.arguments, &self.located);
+        }
+
         fn askModel(self: *Self, now: i64) Step {
             const limits = self.options.limits;
             if (self.spent(now) >= limits.total_ms and self.turns > 0) {
@@ -421,12 +488,14 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
         }
 
         fn deadline(self: *const Self, row: *const Row) i64 {
+            if (self.find(row.name)) |tool| if (tool.beside) return std.math.maxInt(i64);
             const own = row.started_ms +| std.math.lossyCast(i64, self.options.limits.call_ms);
             const whole = self.began_ms + self.waited_ms +| std.math.lossyCast(i64, self.options.limits.total_ms);
             return @min(own, whole);
         }
 
-        fn spent(self: *const Self, now: i64) u64 {
+        /// Time of this reply, without what a question was open.
+        pub fn spent(self: *const Self, now: i64) u64 {
             return @intCast(@max(0, now - self.began_ms - self.waited_ms));
         }
 
@@ -437,6 +506,7 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
                 .waiting => .{ .wait = self.question },
                 .running, .calls => run: {
                     const row = &self.rows[self.row_at];
+                    if (self.find(row.name).?.beside) break :run .busy;
                     break :run .{ .run = .{ .id = row.id, .tool = self.find(row.name).?, .arguments = row.arguments, .deadline_ms = self.deadline(row) } };
                 },
                 .idle, .finished => .{ .finished = self.reason },
@@ -464,13 +534,13 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
         /// that could have changed its answer.
         fn earlier(self: *const Self, row: *const Row, tool: *const Tool) ?*const Row {
             const e = tool.effects;
-            if (!self.options.reuse or tool.screen != .no or e.writes or e.runs_code or e.external or e.sends_image or std.mem.startsWith(u8, tool.name, "task_") or (tool.server == 0 and (std.mem.startsWith(u8, tool.name, "browser_") or std.mem.eql(u8, tool.name, "panel_page")))) return null;
+            if (!self.options.reuse or tool.beside or tool.screen != .no or e.writes or e.runs_code or e.external or e.sends_image or std.mem.startsWith(u8, tool.name, "task_") or (tool.server == 0 and (std.mem.startsWith(u8, tool.name, "browser_") or std.mem.eql(u8, tool.name, "panel_page")))) return null;
             var i = self.row_at;
             while (i > 0) {
                 i -= 1;
                 const old = &self.rows[i];
                 if (old.state == .done and std.mem.eql(u8, old.name, row.name) and std.mem.eql(u8, old.arguments, row.arguments)) return old;
-                if (self.find(old.name)) |t| if (!e.network and !t.effects.harmless() and old.started_ms != 0) return null;
+                if (self.find(old.name)) |t| if (!e.network and (t.beside or !t.effects.harmless()) and old.started_ms != 0) return null;
             }
             return null;
         }
@@ -724,4 +794,96 @@ test "agent: a tool switched off while its question is open does not run" {
     try T.rules.setRule(.owner, 0, "run_command", .off);
     try testing.expect(T.loop.poll(1) == .ask_model);
     try testing.expect(T.rules.waiting(0) == null);
+}
+
+// A tool that asks for each thing it does itself, as an agent.
+const beside_tools = [_]Tool{
+    .{ .name = "helper", .beside = true, .parameters = "{\"type\":\"object\",\"properties\":{\"job\":{\"type\":\"string\"}},\"required\":[\"job\"]}" },
+    registry.builtin_tools[1], // read_file
+};
+fn beginBeside(options: Options) void {
+    T.rules = .{ .sandbox_proven = true };
+    T.loop.init(&T.rules, &beside_tools, .{ .ctx = &T.nowhere, .locate = T.locate }, options);
+    _ = T.loop.begin(1, 0);
+}
+const three_helpers = callText("helper", "job", "a") ++ "\n" ++ callText("helper", "job", "b") ++ "\n" ++ callText("helper", "job", "c");
+
+test "agent: calls that may run beside each other keep their order" {
+    try testing.expectEqualStrings("read_file", beside_tools[1].name);
+    beginBeside(.{ .limits = .{ .call_ms = 10 } });
+    const a = T.say(three_helpers).run;
+    const b = T.loop.beside(0).?;
+    const c = T.loop.beside(0).?;
+    try testing.expect(T.loop.beside(0) == null);
+    try testing.expectEqualStrings("{\"job\":\"c\"}", c.arguments);
+    // They have limits of their own: this loop's time for a call is not theirs.
+    try testing.expect(T.loop.poll(5000) == .busy);
+    try testing.expect(T.loop.toolResult(c.id, .{ .ok = true, .text = "three" }, 7) == .busy);
+    // Twice, or of a call that is not there: nothing.
+    try testing.expect(T.loop.toolResult(c.id, .{ .ok = false, .text = "again" }, 8) == .busy);
+    try testing.expect(T.loop.toolResult(99, .{ .ok = true, .text = "none" }, 8) == .busy);
+    try testing.expectEqual(@as(usize, 1), T.loop.messages().len);
+    try testing.expect(T.loop.toolResult(a.id, .{ .ok = true, .text = "one" }, 9) == .busy);
+    try testing.expect(T.loop.toolResult(b.id, .{ .ok = false, .text = "two" }, 10) == .ask_model);
+    const m = T.loop.messages();
+    try testing.expectEqual(@as(usize, 4), m.len);
+    for (m[1..], [_][]const u8{ "one", "two", "three" }, [_][]const u8{ "call_1", "call_2", "call_3" }) |x, text, id| {
+        try testing.expectEqualStrings(text, x.content);
+        try testing.expectEqualStrings(id, x.tool_call_id);
+    }
+    try testing.expect(T.loop.shown()[1].state == .failed and T.loop.shown()[2].state == .done);
+    try testing.expectEqual(@as(i64, 7), T.loop.shown()[2].ended_ms);
+}
+
+test "agent: what stands between or has to ask is not overtaken" {
+    // Another tool in between: only what stands before it starts.
+    beginBeside(.{});
+    var step = T.say(callText("helper", "job", "a") ++ "\n" ++ callText("read_file", "path", "x") ++ "\n" ++ callText("helper", "job", "b"));
+    try testing.expect(T.loop.beside(0) == null);
+    step = T.loop.toolResult(step.run.id, .{ .ok = true, .text = "1" }, 1);
+    try testing.expectEqualStrings("read_file", step.run.tool.name);
+    try testing.expect(T.loop.beside(1) == null);
+    step = T.loop.toolResult(step.run.id, .{ .ok = true, .text = "2" }, 2);
+    try testing.expectEqualStrings("helper", step.run.tool.name);
+    step = T.loop.toolResult(step.run.id, .{ .ok = true, .text = "3" }, 3);
+    // A helper may have changed the file, and is never answered from before.
+    step = T.say(callText("read_file", "path", "x") ++ "\n" ++ callText("helper", "job", "a"));
+    step = T.loop.toolResult(step.run.id, .{ .ok = true, .text = "4" }, 4);
+    try testing.expectEqualStrings("helper", step.run.tool.name);
+
+    // The limit counts for each of them.
+    beginBeside(.{ .limits = .{ .calls = 2 } });
+    step = T.say(three_helpers);
+    const second = T.loop.beside(0).?;
+    try testing.expect(T.loop.beside(0) == null);
+    _ = T.loop.toolResult(second.id, .{ .ok = true, .text = "2" }, 1);
+    step = T.loop.toolResult(step.run.id, .{ .ok = true, .text = "1" }, 1);
+    try testing.expect(!step.ask_model.tools and std.mem.find(u8, T.last(), "limit") != null);
+
+    // Set to Ask: one question at a time, and nothing starts before it.
+    beginBeside(.{});
+    try T.rules.setRule(.owner, 0, "helper", .ask);
+    step = T.say(three_helpers);
+    try testing.expect(step == .wait and T.loop.beside(0) == null);
+    try T.rules.answer(.owner, step.wait, true, .once);
+    step = T.loop.poll(1);
+    try testing.expect(step == .run and T.loop.beside(1) == null);
+    step = T.loop.toolResult(step.run.id, .{ .ok = true, .text = "1" }, 2);
+    try testing.expect(step == .wait);
+}
+
+test "agent: stopping ends all that run beside each other" {
+    beginBeside(.{});
+    const a = T.say(three_helpers).run;
+    const b = T.loop.beside(0).?;
+    _ = T.loop.beside(0).?;
+    _ = T.loop.toolResult(b.id, .{ .ok = true, .text = "early" }, 3);
+    try testing.expectEqual(Reason.cancelled, T.loop.cancel(9).finished);
+    const m = T.loop.messages();
+    try testing.expectEqual(@as(usize, 4), m.len);
+    try testing.expectEqualStrings("Stopped by the user.", m[1].content);
+    try testing.expectEqualStrings("early", m[2].content);
+    try testing.expectEqualStrings("Stopped by the user.", m[3].content);
+    try testing.expect(T.loop.toolResult(a.id, .{ .ok = true, .text = "late" }, 10) == .finished);
+    try testing.expect(T.loop.beside(10) == null);
 }
