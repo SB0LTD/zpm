@@ -27,6 +27,7 @@ pub const arm32 = @import("arm32.sig");
 pub const x86_32 = @import("x86_32.sig");
 pub const bpf = @import("bpf.sig");
 pub const softfloat = @import("softfloat.sig");
+pub const cabi = @import("cabi.sig");
 pub const print = @import("print.sig");
 pub const testing = @import("testing.sig");
 pub const testing_x86_32 = @import("testing_x86_32.sig");
@@ -149,6 +150,7 @@ test {
     _ = bpf.as;
     _ = softfloat;
     _ = @import("bpf_testing.sig");
+    _ = cabi;
     _ = print;
     _ = testing;
     _ = x86_32;

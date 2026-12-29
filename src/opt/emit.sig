@@ -142,6 +142,11 @@ pub const Config = struct {
     /// Alignment of the stack pointer where this function is called, and what its calls need.
     in_align: u32,
     call_align: u32,
+    /// The function moves the stack pointer itself (alloca, arrays of variable length): its slots
+    /// are found from the frame pointer. No slot may ask for more than `in_align`.
+    dynamic: bool = false,
+    /// Bytes the sink reserves between the saved registers and the frame, a multiple of 16.
+    extra: u32 = 0,
 };
 
 pub const Place = union(enum) { reg: u8, mem: Mem, imm: i64, addr: Mem };
@@ -171,6 +176,10 @@ fn E(comptime Sink: type) type {
             return g;
         }
         fn slotMem(e: *Self, slot: u32, off: i64) Mem {
+            if (e.conf.dynamic) {
+                const below = @as(i64, e.frame.size) + e.conf.extra + 8 * @as(i64, @popCount(e.frame.saved_gp));
+                return .{ .base = ra.rbp, .disp = @intCast(@as(i64, e.f.slots[slot].off) + off - below) };
+            }
             return .{ .base = ra.rsp, .disp = @intCast(@as(i64, e.f.slots[slot].off) + off) };
         }
         /// [a + (b << scale) + imm]
@@ -795,6 +804,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     var frame: Frame = .{ .size = size, .realign = 0, .saved_gp = saved };
     if (size > 0 or has_call) {
         if (need > conf.in_align) {
+            if (conf.dynamic) return error.Unsupported;
             frame.realign = need;
             frame.size = std.mem.alignForward(u32, size, need);
         } else {
