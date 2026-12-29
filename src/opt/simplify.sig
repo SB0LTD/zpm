@@ -285,7 +285,7 @@ pub fn range(f: *const Func, v: V) Range {
     var r: Range = .{ .base = i.a, .index = i.b, .scale = i.scale, .off = i.imm, .size = i.ty.size() };
     while (true) {
         const d = &f.insts[r.base];
-        if (d.op == .add and d.b == none and d.ty == .i64) {
+        if (d.op == .add and d.b == none and d.ty == f.ptr) {
             r.off +%= d.imm;
             r.base = d.a;
         } else if (d.op == .lea and d.b == none) {
@@ -641,7 +641,7 @@ fn step(p: *Pass, v: V) Error!bool {
                                 return true;
                             }
                         }
-                        if (d.op == .slot and i.ty == .i64) {
+                        if (d.op == .slot and i.ty == f.ptr) {
                             const im = d.imm +% y;
                             const slot = d.aux;
                             i.op = .slot;
@@ -876,7 +876,7 @@ fn step(p: *Pass, v: V) Error!bool {
             var changed = false;
             while (i.a != none) {
                 const d = &f.insts[i.a];
-                if (d.op == .add and d.b == none and d.ty == .i64 and fits(i.imm +% d.imm)) {
+                if (d.op == .add and d.b == none and d.ty == f.ptr and fits(i.imm +% d.imm)) {
                     i.imm += d.imm;
                     i.a = d.a;
                     changed = true;
@@ -889,7 +889,7 @@ fn step(p: *Pass, v: V) Error!bool {
                     continue;
                 }
                 // base + index
-                if (i.b == none and ((d.op == .add and d.b != none and d.ty == .i64) or d.op == .lea) and fits(i.imm +% d.imm)) {
+                if (i.b == none and ((d.op == .add and d.b != none and d.ty == f.ptr) or d.op == .lea) and fits(i.imm +% d.imm)) {
                     i.scale = if (d.op == .lea) d.scale else 0;
                     i.imm += if (d.op == .lea) d.imm else 0;
                     i.b = d.b;
@@ -910,13 +910,13 @@ fn step(p: *Pass, v: V) Error!bool {
                     break;
                 }
                 const d = &f.insts[i.b];
-                if (d.op == .shl and d.b == none and d.ty == .i64 and d.imm + i.scale <= 3) {
+                if (d.op == .shl and d.b == none and d.ty == f.ptr and d.imm + i.scale <= 3) {
                     i.scale += @intCast(d.imm);
                     i.b = d.a;
                     changed = true;
                     continue;
                 }
-                if (d.op == .add and d.b == none and d.ty == .i64 and fits(i.imm +% (d.imm << @intCast(i.scale)))) {
+                if (d.op == .add and d.b == none and d.ty == f.ptr and fits(i.imm +% (d.imm << @intCast(i.scale)))) {
                     i.imm += d.imm << @intCast(i.scale);
                     i.b = d.a;
                     changed = true;
@@ -926,7 +926,7 @@ fn step(p: *Pass, v: V) Error!bool {
             }
             if (i.op == .lea and i.b == none and i.scale == 0) {
                 i.op = .add;
-                i.ty = .i64;
+                i.ty = f.ptr;
                 _ = try step(p, v);
                 return true;
             }

@@ -539,7 +539,7 @@ pub fn For(comptime T: type) type {
                     }
                     // Read only as a constant, or not at all: no register.
                     if (nt == 1 and last[b] == p0) switch (f.insts[v].op) {
-                        .iconst, .call, .callres, .param, .phi => continue,
+                        .iconst, .sym, .call, .callres, .param, .phi => continue,
                         else => {},
                     };
                     for (touched[0..nt]) |t| try r.addSeg(v, if (t == b) p0 else start[t], last[t]);
@@ -635,7 +635,7 @@ pub fn For(comptime T: type) type {
             const ty = f.insts[v].ty;
             const again = f.insts[v].op == .iconst or f.insts[v].op == .sym;
             if (!again) {
-                const size = @max(ty.size(), 8);
+                const size = @max(ty.size(), f.ptr.size());
                 slot[v] = try f.newSlot(size, @intCast(@ctz(size)));
             }
             var prev: V = none;

@@ -82,6 +82,9 @@ compiler's own convention: one that no argument of theirs uses. A register that 
 nothing else (x28 on ARM64, s11 on RISC-V). One that they do not keep is given back on every return, with
 `back = true` (r9 on x86-64, as the older backend does). `src/target.sig` lists the backends that
 support traces.
+| `x86_32.sig` | 32-bit x86 with SSE2: selection, what the allocator has to know, frame, instructions; needs `split64.sig` |
+| `x86_32_asm.sig` | 32-bit x86: encoding, short and long jumps, what the linker fills in |
+| `testing_x86_32.sig` | the random functions on a simulated 32-bit x86 |
 
 ## Tests
 
