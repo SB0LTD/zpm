@@ -535,6 +535,9 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: emit.Config, in: Inputs
                     .vand => .@"and",
                     .vor => .@"or",
                     .vxor => .xor,
+                    .vshl => .shl,
+                    .vshr => .shr,
+                    .vsar => .sar,
                     .fand, .fxor => {
                         for (&c.r[i.d], c.r[i.a], c.r[i.b.reg]) |*d, x, y| d.* = if (i.op == .fand) x & y else x ^ y;
                         const z = toF(i.ty, c.r[i.d][0]);
@@ -544,7 +547,9 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: emit.Config, in: Inputs
                     else => return error.Unsupported,
                 };
                 if (!conf.feat.avx and i.a != i.d) return error.BadRegister;
-                c.r[i.d] = try alu(op, i.ty, c.r[i.a], try c.arg(i.b, i.ty), zero);
+                var y = try c.arg(i.b, i.ty);
+                if (i.b == .imm) for (0..i.ty.lanes()) |k| put(&y, i.ty.elem(), @intCast(k), @bitCast(i.b.imm));
+                c.r[i.d] = try alu(op, i.ty, c.r[i.a], y, zero);
             },
         }
     }
@@ -860,10 +865,14 @@ const Gen = struct {
         g.b = in;
         const i = try g.get(s, .i64);
         const sc: u8 = @intCast(@ctz(size));
-        const ops: []const ir.Op = if (ty.isInt()) &.{ .add, .sub, .xor, .@"and", .@"or", .mul } else &.{ .fadd, .fsub, .fmul };
+        const ops: []const ir.Op = if (ty.isInt()) &.{ .add, .sub, .xor, .@"and", .@"or", .mul } else &.{ .fadd, .fsub, .fmul, .fmin, .fmax };
         for (0..1 + g.r.uintLessThan(usize, 2)) |_| {
             var x = other;
             for (0..1 + g.r.uintLessThan(usize, 3)) |_| {
+                if (ty.isInt() and g.r.uintLessThan(u32, 5) == 0) {
+                    const op = ([_]ir.Op{ .shl, .shr, .sar })[g.r.uintLessThan(usize, 3)];
+                    x = try g.add(.{ .op = op, .ty = ty, .a = x, .b = try g.con(ty, g.r.uintLessThan(u32, ty.bits())) });
+                }
                 const y = switch (g.r.uintLessThan(u32, 4)) {
                     0 => try g.con(ty, g.number(ty)),
                     else => try g.add(.{ .op = .load, .ty = ty, .a = at[g.r.uintLessThan(usize, 3)], .b = i, .scale = sc, .imm = if (g.r.boolean()) 0 else g.r.uintLessThan(u32, 16 / size) * size }),
