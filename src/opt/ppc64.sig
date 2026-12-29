@@ -910,6 +910,8 @@ fn E(comptime Sink: type) type {
         /// The frame is aligned, or too large for a constant: r31 has the caller's stack pointer.
         far: bool,
         realign: u32,
+        /// The copies being made give t0 a value: inline assembly has an operand there.
+        low: bool = false,
 
         fn out(e: *Self, m0: M) !void {
             if (!e.conf.has(as.info(m0.op).x)) return error.Unsupported;
@@ -1009,8 +1011,8 @@ fn E(comptime Sink: type) type {
         }
 
         // Parallel copies.
-        pub fn temp(_: *Self, sse: bool) u8 {
-            return if (sse) v0 else t0;
+        pub fn temp(e: *Self, sse: bool) u8 {
+            return if (sse) v0 else if (e.low) t1 else t0;
         }
         pub fn exchange(_: *Self, _: u8, _: u8) !bool {
             return false;
@@ -1659,9 +1661,13 @@ fn E(comptime Sink: type) type {
                 .spill => try e.one(.{ .d = .{ .mem = e.slotMem(e.r.slot[i.aux], 0) }, .s = .{ .reg = try e.reg(i.a) }, .ty = e.whole(ty) }),
                 .call => {
                     const c = f.call(v);
+                    for (0..f.args(v).len / 2) |k| if (f.args(v)[2 * k + 1] == ir.Loc.gp(t0)) {
+                        e.low = true;
+                    };
                     try e.places(f.args(v), .{ .base = sp, .disp = @intCast(e.conf.header()) });
                     if (i.a != none) try e.move(.{ .reg = t1 }, i.a, f.ptr);
                     try e.flush();
+                    e.low = false;
                     if (i.a == none) {
                         try e.out(.{ .op = .call, .aux = i.aux });
                     } else {
@@ -1843,11 +1849,21 @@ pub const Code = struct {
     /// By symbol instead, for as many as there are; multiples of 4. A tail call is a call.
     each_sym: []const u16 = &.{},
     each_call: []const u16 = &.{},
+    /// By symbol: what is behind it (`M.imm`) is not in the code of `each_sym`; `more` bytes follow.
+    behind: []const bool = &.{},
     /// Room for what `Unwind` says, no more than there are instructions; empty: nobody asks.
     unwind: []Unwind = &.{},
     nu: usize = 0,
 
     pub const Ref = struct { at: u32, size: u16, m: M };
+
+    /// The bytes that add a distance to an address: `addi`, `addis` or both. Null: too far.
+    pub fn more(x: i64) ?u16 {
+        if (x == 0) return 0;
+        if (as.fits16(x)) return 4;
+        if (!as.fits16(as.upper(x))) return null;
+        return if (x & 0xffff == 0) 4 else 8;
+    }
 
     pub fn frame(p: *Code, op: Unwind.Op) Error!void {
         if (p.unwind.len == 0) return;
@@ -1879,6 +1895,7 @@ pub const Code = struct {
             const each = if (m.op == .sym) p.each_sym else p.each_call;
             size.* = if (m.op == .sym) p.sym_size else p.call_size;
             if (m.aux < each.len) size.* = each[m.aux];
+            if (m.op == .sym and m.aux < p.behind.len and p.behind[m.aux]) size.* += more(m.imm) orelse return error.Unsupported;
         }
         // Jumps only grow, so this ends.
         var again = true;
