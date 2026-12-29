@@ -15,13 +15,16 @@ pub const Effects = packed struct {
     external: bool = false,
     /// Sends a picture of the user's to somebody else.
     sends_image: bool = false,
+    /// Starts programs as the person, with all the rights they have: not in
+    /// the sandbox.
+    real_shell: bool = false,
 
     pub fn none(self: Effects) bool {
-        return @as(u6, @bitCast(self)) == 0;
+        return @as(u7, @bitCast(self)) == 0;
     }
     /// Reads at most: nothing changes and nothing leaves.
     pub fn harmless(self: Effects) bool {
-        return !self.writes and !self.runs_code and !self.network and !self.external and !self.sends_image;
+        return !self.writes and !self.runs_code and !self.network and !self.external and !self.sends_image and !self.real_shell;
     }
 };
 
@@ -105,7 +108,7 @@ pub fn Registry(comptime capacity: usize, comptime text_bytes: usize) type {
                 hash.update(std.mem.asBytes(&part.len));
                 hash.update(part);
             }
-            hash.update(&.{ @as(u6, @bitCast(own.effects)), @intFromBool(own.destructive) });
+            hash.update(&.{ @as(u7, @bitCast(own.effects)), @intFromBool(own.destructive) });
             own.fingerprint = hash.final();
             self.tools[self.len] = own;
             self.len += 1;
@@ -300,6 +303,9 @@ pub const builtin_tools = [_]Tool{
     .{ .name = "run_command", .title = "Run a command", .description = "Run one Windows cmd.exe command line in the chat's private folder. No network. dir lists a folder of it with /b, /s, /ad and /a-d; other switches do nothing. del deletes files.", .effects = .{ .runs_code = true, .writes = true }, .target = .command, .target_key = "command", .parameters =
     \\{"type":"object","properties":{"command":{"type":"string","minLength":1,"maxLength":8000}},"required":["command"],"additionalProperties":false}
     },
+    .{ .name = "run_shell", .title = "Run a command in the project", .description = "Run a command line on the user's computer, as the user, in the project's folder: builds, tests, git. Not in the sandbox. PowerShell unless shell says otherwise. There is no input. folder is another shared folder to start in. A server or a long build: background true, then task_output.", .effects = .{ .writes = true, .real_shell = true }, .target = .command, .target_key = "command", .parameters =
+    \\{"type":"object","properties":{"command":{"type":"string","minLength":1,"maxLength":8000},"shell":{"type":"string","enum":["powershell","bash","cmd"]},"folder":{"type":"string","minLength":1,"maxLength":1000},"seconds":{"type":"integer","minimum":1,"maximum":3600},"background":{"type":"boolean"}},"required":["command"],"additionalProperties":false}
+    },
     .{ .name = "fetch_page", .title = "Read a web page", .description = "Read one public web page as text. Long pages continue from offset.", .effects = .{ .network = true }, .target = .url, .target_key = "url", .parameters =
     \\{"type":"object","properties":{"url":{"type":"string","minLength":8,"maxLength":2000},"offset":{"type":"integer","minimum":0}},"required":["url"],"additionalProperties":false}
     },
@@ -364,7 +370,7 @@ test "registry: built-in definitions are valid and unique" {
     s.r.dropServers();
     try testing.expect(s.r.find("mcp__a__b") == null and s.r.len == builtin_tools.len);
     // Everything that writes, runs or connects says so.
-    for ([_][]const u8{ "write_file", "edit_file", "run_python", "run_command", "run_powershell", "fetch_page", "web_search", "remember" }) |name|
+    for ([_][]const u8{ "write_file", "edit_file", "run_python", "run_command", "run_powershell", "run_shell", "fetch_page", "web_search", "remember" }) |name|
         try testing.expect(!s.r.find(name).?.effects.harmless());
 }
 

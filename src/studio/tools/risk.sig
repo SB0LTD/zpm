@@ -52,6 +52,8 @@ pub const Risk = enum {
 };
 
 pub const Shell = enum { command, powershell, python };
+/// The stricter look at a command that runs outside the sandbox.
+pub const real_commands = @import("risk_real.sig");
 
 fn set(comptime names: []const u8, comptime risk: Risk) [std.mem.count(u8, names, " ") + 1]struct { []const u8, Risk } {
     @setEvalBranchQuota(40_000);
@@ -62,7 +64,7 @@ fn set(comptime names: []const u8, comptime risk: Risk) [std.mem.count(u8, names
     return out;
 }
 /// Programs and commands, without folder and extension, in any shell.
-const programs = set("sudo su doas pkexec runas psexec psexec64 gsudo elevate", .privileges) ++
+pub const programs = set("sudo su doas pkexec runas psexec psexec64 gsudo elevate", .privileges) ++
     set("format diskpart mkfs dd rm rmdir rd del erase cipher vssadmin wbadmin fsutil sdelete shred unlink robocopy truncate", .destructive) ++
     set("shutdown reboot restart logoff taskkill tskill kill pkill killall takeown icacls cacls attrib chmod chown reg regedit sc net net1 netsh schtasks at bcdedit bcdboot mount umount mountvol wmic mklink setx assoc ftype dism sfc powercfg pnputil systemctl service crontab subst wevtutil auditpol secedit gpupdate", .system) ++
     set("ssh scp sftp rsync telnet ftp tftp nc ncat netcat curl wget bitsadmin certutil mstsc ping nslookup tracert finger pathping winrs hh explorer start-bitstransfer", .remote) ++
@@ -70,16 +72,16 @@ const programs = set("sudo su doas pkexec runas psexec psexec64 gsudo elevate", 
     set("mshta rundll32 regsvr32 regasm regsvcs installutil msbuild csc vbc cscript wscript powershell pwsh powershell_ise wsl bash sh zsh dash ksh eval exec source forfiles pcalua conhost msiexec odbcconf cmstp msxsl presentationhost scriptrunner xargs env nohup busybox perl ruby php node deno bun osascript awk gawk sed", .disguised);
 /// cmd's own words and small programs that show or arrange things in the
 /// working folder. Their paths are looked at all the same.
-const tame = "dir type copy xcopy move ren rename md mkdir cd chdir pushd popd findstr find sort more fc comp tree where whoami hostname ver vol date time cls exit break path verify setlocal endlocal shift goto pause color prompt timeout tasklist systeminfo ls cat pwd head tail wc grep cp mv touch cut tr uniq tar";
+pub const tame = "dir type copy xcopy move ren rename md mkdir cd chdir pushd popd findstr find sort more fc comp tree where whoami hostname ver vol date time cls exit break path verify setlocal endlocal shift goto pause color prompt timeout tasklist systeminfo ls cat pwd head tail wc grep cp mv touch cut tr uniq tar";
 /// These only write what stands behind them.
 const speakers = "echo rem title set";
 
-const cmdlets = set("remove-item ri rm del erase rd rmdir clear-content clc clear-item cli clear-itemproperty remove-itemproperty rp clear-recyclebin format-volume clear-disk initialize-disk remove-partition", .destructive) ++
+pub const cmdlets = set("remove-item ri rm del erase rd rmdir clear-content clc clear-item cli clear-itemproperty remove-itemproperty rp clear-recyclebin format-volume clear-disk initialize-disk remove-partition", .destructive) ++
     set("restart-computer stop-computer stop-process spps kill set-acl set-executionpolicy new-service set-service start-service stop-service restart-service remove-service new-itemproperty set-itemproperty sp register-scheduledtask new-scheduledtask set-mppreference add-mppreference disable-computerrestore suspend-service set-wmiinstance invoke-wmimethod invoke-cimmethod iwmi new-localuser add-localgroupmember enable-psremoting unblock-file set-date", .system) ++
     set("invoke-webrequest iwr curl wget invoke-restmethod irm enter-pssession etsn new-pssession nsn invoke-command icm start-bitstransfer send-mailmessage test-netconnection test-connection resolve-dnsname connect-wsman new-psdrive", .remote) ++
     set("get-credential convertto-securestring convertfrom-securestring export-clixml import-pfxcertificate export-pfxcertificate", .credentials) ++
     set("invoke-expression iex add-type set-alias sal new-alias nal import-alias start-process saps start invoke-item ii start-job sajb start-threadjob register-objectevent register-engineevent register-wmievent import-module ipmo set-item si set-psbreakpoint sbp invoke-history ihy r update-typedata update-formatdata invoke-script", .disguised);
-const tame_cmdlets = "get-childitem gci ls dir get-content gc cat type get-item gi get-location gl pwd set-location sl cd chdir push-location pushd pop-location popd get-date get-process gps ps get-service gsv get-random get-unique gu get-member gm get-command gcm get-help help man get-variable gv get-host get-culture get-uiculture get-timezone get-filehash get-itemproperty gp get-itempropertyvalue get-computerinfo get-psdrive gdr get-history h history get-alias gal test-path resolve-path rvpa join-path split-path convert-path cvpa set-content sc add-content ac out-file tee-object tee new-item ni md mkdir copy-item copy cp cpi move-item move mv mi rename-item ren rni export-csv epcsv import-csv ipcsv select-object select select-string sls sort-object sort where-object where ? foreach-object % foreach group-object group measure-object measure measure-command compare-object compare diff format-table ft format-list fl format-wide fw format-custom fc out-string out-null out-default oss convertto-json convertfrom-json convertto-csv convertfrom-csv convertfrom-stringdata convertto-html convertto-xml start-sleep sleep set-strictmode new-timespan new-guid set-variable sv set new-variable nv clear-variable clv remove-variable rv clear-host cls clear findstr where.exe tree more hostname whoami tar";
+pub const tame_cmdlets = "get-childitem gci ls dir get-content gc cat type get-item gi get-location gl pwd set-location sl cd chdir push-location pushd pop-location popd get-date get-process gps ps get-service gsv get-random get-unique gu get-member gm get-command gcm get-help help man get-variable gv get-host get-culture get-uiculture get-timezone get-filehash get-itemproperty gp get-itempropertyvalue get-computerinfo get-psdrive gdr get-history h history get-alias gal test-path resolve-path rvpa join-path split-path convert-path cvpa set-content sc add-content ac out-file tee-object tee new-item ni md mkdir copy-item copy cp cpi move-item move mv mi rename-item ren rni export-csv epcsv import-csv ipcsv select-object select select-string sls sort-object sort where-object where ? foreach-object % foreach group-object group measure-object measure measure-command compare-object compare diff format-table ft format-list fl format-wide fw format-custom fc out-string out-null out-default oss convertto-json convertfrom-json convertto-csv convertfrom-csv convertfrom-stringdata convertto-html convertto-xml start-sleep sleep set-strictmode new-timespan new-guid set-variable sv set new-variable nv clear-variable clv remove-variable rv clear-host cls clear findstr where.exe tree more hostname whoami tar";
 const speaking_cmdlets = "write-output write echo write-host write-warning write-error write-verbose write-debug write-information write-progress";
 
 const python_words = set("rmtree removedirs rmdir unlink", .destructive) ++
@@ -177,19 +179,19 @@ pub fn unseen(text: []const u8) bool {
     return false;
 }
 
-fn sensitivePlace(text: []const u8) bool {
+pub fn sensitivePlace(text: []const u8) bool {
     for (places) |place| if (holds(text, place)) return true;
     return false;
 }
 /// Any case, either slash; a place that begins with a slash may also be the
 /// first thing in the text.
-fn holds(text: []const u8, place: []const u8) bool {
+pub fn holds(text: []const u8, place: []const u8) bool {
     if (place[0] == '\\' and startsWith(text, place[1..])) return true;
     if (place.len > text.len) return false;
     for (0..text.len - place.len + 1) |at| if (startsWith(text[at..], place)) return true;
     return false;
 }
-fn startsWith(text: []const u8, place: []const u8) bool {
+pub fn startsWith(text: []const u8, place: []const u8) bool {
     if (text.len < place.len) return false;
     for (place, text[0..place.len]) |p, c| {
         if (p == '\\' and (c == '\\' or c == '/')) continue;
@@ -203,21 +205,21 @@ fn endsWith(text: []const u8, end: []const u8) bool {
 fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
-fn among(comptime list: []const u8, word: []const u8) bool {
+pub fn among(comptime list: []const u8, word: []const u8) bool {
     if (word.len == 0) return false;
     var it = std.mem.splitScalar(u8, list, ' ');
     while (it.next()) |x| if (eql(x, word)) return true;
     return false;
 }
-fn lookup(table: anytype, word: []const u8) ?Risk {
+pub fn lookup(table: anytype, word: []const u8) ?Risk {
     for (table) |x| if (eql(x[0], word)) return x[1];
     return null;
 }
-fn worst(a: Risk, b: Risk) Risk {
+pub fn worst(a: Risk, b: Risk) Risk {
     const order = [_]Risk{ .none, .unknown, .carries, .runs_later, .outside, .remote, .system, .destructive, .disguised, .credentials, .privileges };
     return if (std.mem.findScalar(Risk, &order, a).? >= std.mem.findScalar(Risk, &order, b).?) a else b;
 }
-fn isWord(c: u8) bool {
+pub fn isWord(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c >= 0x80;
 }
 

@@ -12,6 +12,7 @@
 const std = @import("std");
 const registry = @import("registry.sig");
 const risk = @import("risk.sig");
+const json = @import("json.sig");
 const services = @import("studio_services");
 
 const Tool = registry.Tool;
@@ -73,6 +74,11 @@ pub const Call = struct {
     outside_grants: bool = false,
     /// Nobody is there to answer: a scheduled task, a chat run by API.
     unattended: bool = false,
+    /// For a tool that runs commands as the person: the project it works
+    /// for, that project's folder, and whether the command starts in it.
+    project: u64 = 0,
+    root: []const u8 = "",
+    inside: bool = true,
     now_ms: i64,
 };
 
@@ -95,6 +101,8 @@ pub const Why = enum {
     screen_risky,
     screen_always,
     open_sandbox,
+    real_command,
+    real_always,
     nobody_to_ask,
 
     pub fn sentence(self: Why, r: risk.Risk) []const u8 {
@@ -117,6 +125,8 @@ pub const Why = enum {
             .screen_risky => "It wants to press keys that can close or delete something.",
             .screen_always => "It wants to use a terminal, a password manager or a tool of Windows. This is asked every time.",
             .open_sandbox => "The sandbox is set to Low: code can read your files and use the network.",
+            .real_command => if (r == .none) "It runs on your computer as you, outside the sandbox." else r.reason(),
+            .real_always => "It publishes, rewrites history, changes the system, deletes outside the project, or hides what it does. This is asked every time.",
             .nobody_to_ask => "It needs an answer and nobody is there to give one.",
         };
     }
@@ -133,7 +143,7 @@ pub const Decision = struct {
 };
 
 /// How much a remembered approval covers. Always this tool as defined now,
-/// always this chat.
+/// and this chat; only `command` is for a project.
 pub const Scope = enum(u8) {
     once,
     /// The same arguments again.
@@ -144,6 +154,8 @@ pub const Scope = enum(u8) {
     host,
     /// Any call of the tool; risky ones still ask.
     tool,
+    /// A program with this first word, in all chats of the project.
+    command,
 };
 
 pub const Error = error{ NotPermitted, TableFull, Gone, ScopeNotOffered, TooLarge };
@@ -163,13 +175,14 @@ pub fn Policy(comptime config: Config) type {
     return struct {
         const Self = @This();
         const RuleEntry = struct { server: u32, name: [128]u8, name_len: u8, rule: Rule };
-        const Grant = struct { chat: u64, tool: u64, scope: Scope, digest: [32]u8, target: [512]u8, target_len: u16 };
+        const Grant = struct { chat: u64, project: u64 = 0, tool: u64, scope: Scope, digest: [32]u8, target: [512]u8, target_len: u16 };
         const Pending = struct {
             state: enum { free, waiting, allowed, denied } = .free,
             request: Request = undefined,
             digest: [32]u8 = undefined,
             tool_name: [128]u8 = undefined,
             target: [1024]u8 = undefined,
+            command: [command_max]u8 = undefined,
             arguments: [config.arguments]u8 = undefined,
         };
 
@@ -292,6 +305,7 @@ pub fn Policy(comptime config: Config) type {
             if (tool.always_ask) return .{ .answer = .ask, .why = .sends_for_good };
             if (tool.screen == .always) return .{ .answer = .ask, .why = .screen_always };
             if (rule == .ask) return .{ .answer = .ask, .why = .tool_set_to_ask, .risk = found };
+            if (effects.real_shell) return self.weighReal(call, level);
             if (level != .full) {
                 if (effects.runs_code and self.code_asks and !self.granted(call)) return .{ .answer = .ask, .why = .open_sandbox, .risk = found };
                 if (found != .none) return .{ .answer = .ask, .why = .risky, .risk = found };
@@ -317,13 +331,34 @@ pub fn Policy(comptime config: Config) type {
             return .{ .answer = .ask, .why = .level };
         }
 
+        /// A command that runs as the person. Nothing confines it, so the
+        /// list of what runs unasked is short, and Allow for the tool does
+        /// not make it longer.
+        fn weighReal(self: *const Self, call: Call, level: Level) Decision {
+            const real = realOf(call);
+            if (real.always or risk.unseen(call.arguments)) return .{ .answer = .ask, .why = .real_always, .risk = real.risk };
+            switch (level) {
+                .full => return .{ .answer = .allow, .why = .level },
+                .automatic => if (real.risk == .none) return .{ .answer = .allow, .why = .level },
+                .ask_before_changes => {},
+                // Every call waits for the person, remembered or not.
+                .ask => return .{ .answer = .ask, .why = .level, .risk = real.risk },
+            }
+            var buf: [command_max]u8 = undefined;
+            const command = commandOf(call, &real, &buf);
+            if (command.len > 0 and call.project != 0) for (self.grants[0..self.grant_len]) |*g| {
+                if (g.scope == .command and g.project == call.project and g.tool == call.tool.fingerprint and std.mem.eql(u8, g.target[0..g.target_len], command)) return .{ .answer = .allow, .why = .allowed_before };
+            };
+            return .{ .answer = .ask, .why = .real_command, .risk = real.risk };
+        }
+
         fn granted(self: *const Self, call: Call) bool {
             const digest = digestOf(call);
             for (self.grants[0..self.grant_len]) |*g| {
-                if (g.chat != call.chat or g.tool != call.tool.fingerprint) continue;
+                if (g.scope == .command or g.chat != call.chat or g.tool != call.tool.fingerprint) continue;
                 const target = g.target[0..g.target_len];
                 if (switch (g.scope) {
-                    .once => false,
+                    .once, .command => false,
                     .same_call => std.mem.eql(u8, &g.digest, &digest),
                     .folder => call.target.kind == .path and below(call.target.value, target),
                     .host => call.target.kind == .host and text.eqlFold(call.target.value, target),
@@ -349,6 +384,11 @@ pub fn Policy(comptime config: Config) type {
             @memcpy(slot.arguments[0..call.arguments.len], call.arguments);
             @memcpy(slot.tool_name[0..call.tool.name.len], call.tool.name);
             @memcpy(slot.target[0..target.len], target);
+            var command: []const u8 = "";
+            if (call.tool.effects.real_shell) {
+                const real = realOf(call);
+                command = commandOf(call, &real, &slot.command);
+            }
             slot.digest = digestOf(call);
             slot.state = .waiting;
             slot.request = .{
@@ -361,6 +401,8 @@ pub fn Policy(comptime config: Config) type {
                 .target = .{ .kind = call.target.kind, .value = slot.target[0..target.len] },
                 .decision = decision,
                 .asked_ms = call.now_ms,
+                .project = call.project,
+                .command = command,
                 .scopes = scopesFor(call, decision),
             };
             self.next_id += 1;
@@ -392,11 +434,13 @@ pub fn Policy(comptime config: Config) type {
                 const target = switch (scope) {
                     .folder => services.sys.dirName(slot.request.target.value),
                     .host => slot.request.target.value,
+                    .command => slot.request.command,
                     else => "",
                 };
                 if (target.len > 512) return error.TooLarge;
                 const g = &self.grants[self.grant_len];
-                g.* = .{ .chat = slot.request.chat, .tool = slot.request.fingerprint, .scope = scope, .digest = slot.digest, .target = undefined, .target_len = @intCast(target.len) };
+                const shared = scope == .command;
+                g.* = .{ .chat = if (shared) 0 else slot.request.chat, .project = if (shared) slot.request.project else 0, .tool = slot.request.fingerprint, .scope = scope, .digest = slot.digest, .target = undefined, .target_len = @intCast(target.len) };
                 @memcpy(g.target[0..target.len], target);
                 self.grant_len += 1;
             }
@@ -443,12 +487,23 @@ pub const Request = struct {
     target: Target,
     decision: Decision,
     asked_ms: i64,
+    /// The project, and what `Scope.command` would remember: the shell, the
+    /// program and its first word. Empty when the line can not be judged.
+    project: u64 = 0,
+    command: []const u8 = "",
     /// The buttons that may be offered.
     scopes: std.EnumSet(Scope),
 };
 
 fn scopesFor(call: Call, decision: Decision) std.EnumSet(Scope) {
     var set: std.EnumSet(Scope) = .initOne(.once);
+    if (call.tool.effects.real_shell) {
+        if (decision.why != .real_command or call.project == 0) return set;
+        const real = realOf(call);
+        var buf: [command_max]u8 = undefined;
+        if (commandOf(call, &real, &buf).len > 0) set.insert(.command);
+        return set;
+    }
     if (decision.why == .open_sandbox and decision.risk == .none) set.insert(.same_call);
     // Only the level's own question can be answered for next time.
     if (decision.why != .level) return set;
@@ -462,7 +517,25 @@ fn scopesFor(call: Call, decision: Decision) std.EnumSet(Scope) {
     return set;
 }
 
+/// The shell's name, a blank, and the program with its first word.
+const command_max = risk.real_commands.key_max + 16;
+
+/// PowerShell unless the arguments say otherwise, as the tool tells.
+pub fn shellOf(arguments: []const u8) risk.real_commands.Shell {
+    var buf: [16]u8 = undefined;
+    const name = json.getString(arguments, "shell", &buf) orelse return .powershell;
+    return std.meta.stringToEnum(risk.real_commands.Shell, name) orelse .powershell;
+}
+fn realOf(call: Call) risk.real_commands.Real {
+    return risk.real_commands.ofReal(shellOf(call.arguments), call.target.value, .{ .root = call.root, .inside = call.inside });
+}
+fn commandOf(call: Call, real: *const risk.real_commands.Real, out: *[command_max]u8) []const u8 {
+    if (real.key().len == 0) return "";
+    return std.fmt.bufPrint(out, "{s} {s}", .{ @tagName(shellOf(call.arguments)), real.key() }) catch "";
+}
+
 fn riskOf(call: Call) risk.Risk {
+    if (call.tool.effects.real_shell) return realOf(call).risk;
     if (risk.unseen(call.target.value) or (call.target.kind != .none and risk.unseen(call.arguments))) return .disguised;
     if (call.tool.effects.network or call.tool.effects.external) {
         const sent = risk.ofSent(call.arguments, call.tool.effects.network and call.tool.server == 0);
@@ -761,4 +834,70 @@ test "the person's screen: asked per chat and program, some things at every leve
     try testing.expect(p.decide(callOf(&tool, "{}", .{})).answer == .allow);
     tool.screen = .always;
     try testing.expectEqual(Why.screen_always, p.decide(callOf(&tool, "{}", .{})).why);
+}
+
+fn shellCall(args: []const u8, command: []const u8) Call {
+    var c = callOf(builtin("run_shell"), args, .{ .kind = .command, .value = command });
+    c.project = 7;
+    c.root = "C:\\work\\app";
+    return c;
+}
+
+test "policy: commands as the person ask by level, the worst at every level" {
+    // No sandbox is needed: they do not run in it.
+    var p: TestPolicy = .{};
+    const status = shellCall("{\"command\":\"git status\"}", "git status");
+    const strange = shellCall("{\"command\":\"frob it\"}", "frob it");
+    const push = shellCall("{\"command\":\"git push --force\"}", "git push --force");
+    const inside = shellCall("{\"command\":\"rm -rf build\"}", "rm -rf build");
+    const outside = shellCall("{\"command\":\"rm -rf C:/other\"}", "rm -rf C:/other");
+    for ([_]Level{ .ask, .ask_before_changes, .automatic, .full }, 0..) |level, i| {
+        try p.setLevel(.owner, level);
+        try testing.expectEqual(i >= 2, p.decide(status).answer == .allow);
+        for ([_]Call{ strange, inside }) |c| try testing.expectEqual(i == 3, p.decide(c).answer == .allow);
+        for ([_]Call{ push, outside }) |c| try testing.expectEqual(Why.real_always, p.decide(c).why);
+    }
+    // Allow for the tool is not Allow for any command; Off is Off.
+    try p.setLevel(.owner, .ask_before_changes);
+    try p.setRule(.owner, 0, "run_shell", .allow);
+    try testing.expectEqual(.ask, p.decide(status).answer);
+    try p.setRule(.owner, 0, "run_shell", .off);
+    try testing.expectEqual(.deny, p.decide(status).answer);
+    var alone = push;
+    alone.unattended = true;
+    try p.setRule(.owner, 0, "run_shell", .default);
+    try testing.expectEqual(.deny, p.decide(alone).answer);
+}
+
+test "policy: a command is remembered by program and first word, for its project" {
+    var p: TestPolicy = .{};
+    const first = shellCall("{\"command\":\"sig build\"}", "sig build");
+    const q = try p.ask(first, p.decide(first));
+    try testing.expectEqualStrings("powershell sig build", q.command);
+    try testing.expect(q.scopes.contains(.command) and !q.scopes.contains(.tool) and !q.scopes.contains(.same_call));
+    try p.answer(.owner, q.id, true, .command);
+    p.done(q.id);
+    var more = shellCall("{\"command\":\"sig build test\"}", "sig build test");
+    more.chat = 99;
+    try testing.expectEqual(Why.allowed_before, p.decide(more).why);
+    more.project = 8;
+    try testing.expectEqual(.ask, p.decide(more).answer);
+    // Another word, another shell, or more on the line.
+    for ([_]Call{
+        shellCall("{\"command\":\"sig run\"}", "sig run"),
+        shellCall("{\"command\":\"sig build\",\"shell\":\"bash\"}", "sig build"),
+        shellCall("{\"command\":\"sig build; git status\"}", "sig build; git status"),
+        shellCall("{\"command\":\"sig build > ../x\"}", "sig build > ../x"),
+    }) |c| try testing.expectEqual(.ask, p.decide(c).answer);
+    // Not offered where the line can not be judged, or is always asked.
+    for ([_][]const u8{ "sig build | sort", "sig build $x", "git push", "iex $x" }) |line| {
+        const c = shellCall("{}", line);
+        const r = try p.ask(c, p.decide(c));
+        try testing.expectEqual(@as(usize, 1), r.scopes.count());
+        try testing.expectError(error.ScopeNotOffered, p.answer(.owner, r.id, true, .command));
+        p.done(r.id);
+    }
+    // The level Ask asks for everything.
+    try p.setLevel(.owner, .ask);
+    try testing.expectEqual(.ask, p.decide(first).answer);
 }
