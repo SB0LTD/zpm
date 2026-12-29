@@ -46,6 +46,8 @@ the call and the function). `inline.sig` adds those of a body it copies when `Bo
 | `ppc64_asm.sig` | PowerPC: encoding and decoding |
 | `s390x.sig` | z/Architecture, from the z10 on: the same steps, with condition codes. No vectors |
 | `s390x_asm.sig` | z/Architecture: encoding and decoding |
+| `sparc64.sig` | SPARC V9: register windows, leaves without one, what waits behind jumps. No vectors |
+| `sparc64_asm.sig` | SPARC V9: encoding and decoding |
 | `riscv64.sig` | RISC-V, 64 and 32 bits (`Config.rv32`), also with 16 registers and without M: selection, atomics, frame, instructions; a sink that shortens and lengthens branches. No vectors |
 | `riscv64_asm.sig` | RISC-V: encoding, 32 and 16 bits (RV64GC, RV32GC, Zba, Zbb, Zbs) |
 | `split64.sig` | for a processor with registers of 32 bits: 64-bit integers become halves |
@@ -132,7 +134,7 @@ sink turns into a table of addresses or a row of jumps; ARM64 jumps into a row o
 pass, and once more on a simulated processor after code generation. All must agree on the result,
 on memory and on every call. Every program goes through both processors. `sig build test-opt` runs 300 of them.
 `loongarch64_testing.sig` does the same, without vectors, on a simulated LoongArch processor, and decodes
-every word of every program again. `s390x_testing.sig` is the same for z/Architecture, with the most significant byte of memory first.
+every word of every program again. `s390x_testing.sig` is the same for z/Architecture, with the most significant byte of memory first. `sparc64_testing.sig` is the same for SPARC V9.
 `ppc64_testing.sig` does the same, without vectors, on a simulated PowerPC of 64 and of 32 bits, little-endian and
 big-endian.
 `riscv64_testing.sig` does the same, without vectors, on a simulated RISC-V processor of 64 and of 32 bits.
