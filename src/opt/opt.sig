@@ -167,6 +167,7 @@ test {
     _ = sparc64;
     _ = sparc64.as;
     _ = @import("sparc64_testing.sig");
+    _ = @import("sparc32_testing.sig");
     _ = riscv64;
     _ = riscv64.as;
     _ = @import("riscv64_testing.sig");

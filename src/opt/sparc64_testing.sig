@@ -380,6 +380,7 @@ pub fn simulate(p: *const z.Code, s: *ir.Scratch, conf: z.Config, locs: []const 
                 };
                 pending = .{ .go = if (y != (i.c >= 4)) to else pc + 1 };
             },
+            .bicc, .unimp => return error.Unsupported,
             .ba => if (i.op == .ba_a) {
                 pc = to;
             } else {

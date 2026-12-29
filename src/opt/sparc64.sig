@@ -432,10 +432,46 @@ fn legal(f: *Func, conf: Config) Error!void {
                     if (i.ty == .i8) return error.Unsupported;
                     if (conf.model == .v8) try reversed(f, v);
                 },
+                .call => if (conf.small()) try doubles(f, v),
                 else => {},
             }
         }
     }
+}
+/// With 32 bits, C takes an f64 in two general registers: the halves become arguments of their own.
+fn doubles(f: *Func, v: V) Error!void {
+    const old = f.args(v);
+    var more: u32 = 0;
+    for (0..old.len / 2) |k| more += @intFromBool(inTwo(f, old[2 * k], old[2 * k + 1]));
+    if (more == 0) return;
+    const count = @as(u32, @intCast(old.len / 2)) + more;
+    const at = try f.newExtra(ir.Call.words + 2 * count);
+    const head = f.call(v).*;
+    f.insts[v].info = at;
+    f.call(v).* = head;
+    f.call(v).nargs = count;
+    const new = f.args(v);
+    var n: usize = 0;
+    for (0..old.len / 2) |k| {
+        const x = old[2 * k];
+        const loc = old[2 * k + 1];
+        if (!inTwo(f, x, loc)) {
+            new[n] = x;
+            new[n + 1] = loc;
+            n += 2;
+            continue;
+        }
+        const g = @as(ir.Loc, @bitCast(loc)).n;
+        if (g >= as.o0 + 5) return error.Unsupported;
+        for (0..2) |half| {
+            new[n] = try f.before(v, .{ .op = .unpack, .ty = .i32, .from = .f64, .a = x, .imm = @intCast(1 - half) });
+            new[n + 1] = ir.Loc.gp(@intCast(g + half));
+            n += 2;
+        }
+    }
+}
+fn inTwo(f: *const Func, x: V, loc: u32) bool {
+    return f.typeOf(x) == .f64 and @as(ir.Loc, @bitCast(loc)).kind == .gp;
 }
 /// The bytes of `v` the other way around, with shifts.
 fn reversed(f: *Func, v: V) Error!void {
