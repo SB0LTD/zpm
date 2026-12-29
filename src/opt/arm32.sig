@@ -1619,6 +1619,13 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         while (v != none) : (v = f.insts[v].next) switch (f.insts[v].op) {
             .frame => if (conf.naked or (f.insts[v].imm == 2 and !conf.varargs)) return error.Unsupported,
             .param, .ret => if (conf.naked) return error.Unsupported,
+            .call => if (rec) {
+                // Inline assembly may want the frame pointer's register for itself.
+                const c = f.call(v);
+                const fp: u32 = conf.fp();
+                if ((c.gp_clobber >> @intCast(fp)) & 1 != 0) return error.Unsupported;
+                for (0..f.args(v).len / 2) |k| if (f.args(v)[2 * k + 1] == Loc.gp(fp)) return error.Unsupported;
+            },
             else => {},
         };
     }
