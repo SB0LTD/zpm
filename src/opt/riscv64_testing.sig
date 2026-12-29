@@ -85,7 +85,7 @@ const Cpu = struct {
         if (g < 32) return error.BadRegister;
         c.r[g] = if (ty == .f64) v else v | box;
     }
-    /// Every NaN as the same one, where the interpreter does that to a choice.
+    /// Every NaN as the same one, as the interpreter computes.
     fn plain(c: *Cpu, g: u8, ty: Ty) Failure!void {
         if (ty == .void) return;
         try c.setFloat(g, ty, t.fromF(ty, t.toF(ty, try c.float(g, ty))));
@@ -306,8 +306,8 @@ pub fn simulate(p: *const riscv.Code, s: *ir.Scratch, conf: riscv.Config, locs: 
                     else => (x ^ y) & top,
                 };
                 try c.setFloat(i.d, ty, (x & ~top) | sign);
-                const move = i.op == .fsgnj_s or i.op == .fsgnj_d;
-                try c.plain(i.d, if (move) i.from else ty);
+                // A copy is one bit for bit.
+                if (i.op != .fsgnj_s and i.op != .fsgnj_d) try c.plain(i.d, ty);
             },
             .feq_s, .flt_s, .fle_s, .feq_d, .flt_d, .fle_d => {
                 const ty: Ty = switch (i.op) {

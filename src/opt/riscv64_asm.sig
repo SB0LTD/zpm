@@ -243,7 +243,7 @@ pub const M = struct {
     rl: bool = false,
     /// Never two bytes.
     wide: bool = false,
-    /// The value moved is one of a comparison's choice of this type (for testing.sig).
+    /// The result of a computation of this type that a branch here leaves as it is (for testing.sig).
     from: Ty = .void,
     imm: i64 = 0,
     /// Jumps: the block; `none`: imm is how many instructions of the list to go.

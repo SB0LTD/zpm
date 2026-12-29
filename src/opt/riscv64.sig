@@ -1213,12 +1213,12 @@ fn E(comptime Sink: type) type {
                     try e.three(if (dbl) .flt_d else .flt_s, t1, if (min) a else b, if (min) b else a);
                     const mv: as.Op = if (dbl) .fsgnj_d else .fsgnj_s;
                     if (d == b) {
-                        try e.out(.{ .op = .beq, .a = t1, .imm = 2, .d = d, .from = ty });
-                        return e.out(.{ .op = mv, .d = d, .a = a, .b = a, .from = ty });
+                        try e.out(.{ .op = .beq, .a = t1, .imm = 2, .d = d });
+                        return e.out(.{ .op = mv, .d = d, .a = a, .b = a });
                     }
-                    if (d != a) try e.out(.{ .op = mv, .d = d, .a = a, .b = a, .from = ty });
-                    try e.out(.{ .op = .bne, .a = t1, .imm = 2, .d = d, .from = ty });
-                    try e.out(.{ .op = mv, .d = d, .a = b, .b = b, .from = ty });
+                    if (d != a) try e.out(.{ .op = mv, .d = d, .a = a, .b = a });
+                    try e.out(.{ .op = .bne, .a = t1, .imm = 2, .d = d });
+                    try e.out(.{ .op = mv, .d = d, .a = b, .b = b });
                 },
                 .fma => try e.out(.{ .op = if (dbl) .fmadd_d else .fmadd_s, .d = d, .a = try e.reg(i.a), .b = try e.reg(i.b), .c = try e.reg(i.c) }),
                 .fneg, .fabs => {

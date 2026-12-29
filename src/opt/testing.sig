@@ -48,8 +48,9 @@ fn floatOp(comptime F: type, op: ir.Op, a: F, b: F, c: F) ?F {
         .fsub => a - b,
         .fmul => a * b,
         .fdiv => a / b,
-        .fmin => if (a < b) a else b,
-        .fmax => if (a > b) a else b,
+        // One of the two as it is.
+        .fmin => return if (a < b) a else b,
+        .fmax => return if (a > b) a else b,
         .fma => @mulAdd(F, a, b, c),
         .fneg => -a,
         .fabs => @abs(a),
@@ -97,15 +98,6 @@ fn alu(op: ir.Op, ty: Ty, a: Val, b: Val, c: Val) Failure!Val {
     for (0..ty.lanes()) |k| {
         const i: u32 = @intCast(k);
         put(&r, ty.elem(), i, try laneOp(op, ty.elem(), lane(a, ty.elem(), i), lane(b, ty.elem(), i), lane(c, ty.elem(), i)));
-    }
-    return r;
-}
-/// Every NaN as the same one.
-fn plain(ty: Ty, a: Val) Val {
-    var r = a;
-    for (0..ty.lanes()) |k| {
-        const x = lane(a, ty.elem(), @intCast(k));
-        if (toF(ty.elem(), x) != toF(ty.elem(), x)) put(&r, ty.elem(), @intCast(k), fromF(ty.elem(), std.math.nan(f64)));
     }
     return r;
 }
@@ -543,6 +535,9 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: emit.Config, in: Inputs
                     .vand => .@"and",
                     .vor => .@"or",
                     .vxor => .xor,
+                    .vshl => .shl,
+                    .vshr => .shr,
+                    .vsar => .sar,
                     .fand, .fxor => {
                         for (&c.r[i.d], c.r[i.a], c.r[i.b.reg]) |*d, x, y| d.* = if (i.op == .fand) x & y else x ^ y;
                         const z = toF(i.ty, c.r[i.d][0]);
@@ -552,7 +547,9 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: emit.Config, in: Inputs
                     else => return error.Unsupported,
                 };
                 if (!conf.feat.avx and i.a != i.d) return error.BadRegister;
-                c.r[i.d] = try alu(op, i.ty, c.r[i.a], try c.arg(i.b, i.ty), zero);
+                var y = try c.arg(i.b, i.ty);
+                if (i.b == .imm) for (0..i.ty.lanes()) |k| put(&y, i.ty.elem(), @intCast(k), @bitCast(i.b.imm));
+                c.r[i.d] = try alu(op, i.ty, c.r[i.a], y, zero);
             },
         }
     }
@@ -689,6 +686,13 @@ pub const Gen = struct {
                     const vt: Ty = if (g.r.boolean() or g.arm) .v4f32 else .v8f32;
                     return g.add(.{ .op = .extract, .ty = ty, .from = vt, .a = try g.expr(vt, n), .imm = g.r.uintLessThan(u32, vt.lanes()) });
                 },
+                8 => { // the greater or the smaller one
+                    const x = try g.expr(ty, n);
+                    const y = try g.expr(ty, n);
+                    const c = try g.add(.{ .op = .fcmp, .ty = ty, .cc = if (g.r.boolean()) .ult else .ugt, .a = x, .b = y });
+                    const turn = g.r.boolean();
+                    return g.add(.{ .op = .select, .ty = ty, .a = c, .b = if (turn) y else x, .c = if (turn) x else y });
+                },
                 else => {},
             }
             const ops = [_]ir.Op{ .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax };
@@ -777,6 +781,19 @@ pub const Gen = struct {
                 for (g.fixed..g.nl) |k| if (g.locals[k].ty == .i64) return g.set(g.locals[k].slot, .i64, x);
             },
             7, 8 => {
+                const k = g.fixed + g.r.uintLessThan(usize, g.nl - g.fixed);
+                const l = g.locals[k];
+                if (l.ty == .f32 or l.ty == .f64) { // if (x > l) l = x
+                    const in = try g.f.newBlock();
+                    const end = try g.f.newBlock();
+                    const x = try g.expr(l.ty, 2);
+                    try g.branch(try g.add(.{ .op = .fcmp, .ty = l.ty, .cc = if (g.r.boolean()) .ult else .ugt, .a = x, .b = try g.get(l.slot, l.ty) }), in, end);
+                    g.b = in;
+                    try g.set(l.slot, l.ty, x);
+                    try g.goto(end);
+                    g.b = end;
+                    return;
+                }
                 const t = try g.f.newBlock();
                 const e = try g.f.newBlock();
                 const end = try g.f.newBlock();
@@ -851,10 +868,14 @@ pub const Gen = struct {
         g.b = in;
         const i = try g.get(s, .i64);
         const sc: u8 = @intCast(@ctz(size));
-        const ops: []const ir.Op = if (ty.isInt()) &.{ .add, .sub, .xor, .@"and", .@"or", .mul } else &.{ .fadd, .fsub, .fmul };
+        const ops: []const ir.Op = if (ty.isInt()) &.{ .add, .sub, .xor, .@"and", .@"or", .mul } else &.{ .fadd, .fsub, .fmul, .fmin, .fmax };
         for (0..1 + g.r.uintLessThan(usize, 2)) |_| {
             var x = other;
             for (0..1 + g.r.uintLessThan(usize, 3)) |_| {
+                if (ty.isInt() and g.r.uintLessThan(u32, 5) == 0) {
+                    const op = ([_]ir.Op{ .shl, .shr, .sar })[g.r.uintLessThan(usize, 3)];
+                    x = try g.add(.{ .op = op, .ty = ty, .a = x, .b = try g.con(ty, g.r.uintLessThan(u32, ty.bits())) });
+                }
                 const y = switch (g.r.uintLessThan(u32, 4)) {
                     0 => try g.con(ty, g.number(ty)),
                     else => try g.add(.{ .op = .load, .ty = ty, .a = at[g.r.uintLessThan(usize, 3)], .b = i, .scale = sc, .imm = if (g.r.boolean()) 0 else g.r.uintLessThan(u32, 16 / size) * size }),
@@ -1309,9 +1330,7 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
             .fcmp => c.fcompare_(toF(ty, c.r[i.a][0]), toF(ty, c.r[i.b][0])),
             .fcmp_zero => c.fcompare_(toF(ty, c.r[i.a][0]), 0),
             .fcsel => {
-                const v = c.r[if (try c.is(i.cc)) i.a else i.b];
-                // As a minimum or maximum, not a choice.
-                try c.setV(i.d, ty, if (i.from == .void) v else plain(ty, v));
+                try c.setV(i.d, ty, c.r[if (try c.is(i.cc)) i.a else i.b]);
             },
             .fcmgt => {
                 var r = zero;
@@ -1324,7 +1343,7 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
             .bsl => {
                 var r = zero;
                 for (&r, c.r[i.d], c.r[i.a], c.r[i.b]) |*o, m, a, b| o.* = (m & a) | (~m & b);
-                try c.setV(i.d, ty, plain(ty, r));
+                try c.setV(i.d, ty, r);
             },
             .scvtf => {
                 const x = ir.signExtend(@bitCast(c.x(i.a, i.from)[0]), i.from.bits());
@@ -1389,7 +1408,7 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
 
 /// The rest of `check` for ARM64.
 fn checkArm(f: *ir.Func, s: *ir.Scratch, in: []const Inputs, want: []const Outcome, stats: *Stats, verbose: ?*std.Io.Writer, r: std.Random) !void {
-    const conf: opt.arm64.Config = .{ .lse = r.boolean() };
+    const conf: opt.arm64.Config = .{ .lse = r.boolean(), .varargs = r.uintLessThan(u32, 4) == 0 };
     var p: Program64 = .{
         .code = try s.take(as.M, 100000),
         .labels = try s.fill(u32, 4000, none),
@@ -1505,6 +1524,47 @@ test "an inlined function does what the call did" {
     try std.testing.expect(ran > 150);
 }
 
+test "the arguments of a variadic function lie in a row on ARM64" {
+    for (0..10) |k| {
+        var s: ir.Scratch = .{ .mem = &test_mem };
+        var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
+        const b = try f.newBlock();
+        const a = try f.append(b, .{ .op = .frame, .ty = .i64, .imm = 2 });
+        const v = try f.append(b, .{ .op = .load, .ty = .i64, .a = a, .imm = @intCast(8 * k) });
+        const n = try f.newExtra(3);
+        f.extra[n..][0..3].* = .{ 1, v, ir.Loc.gp(0) };
+        _ = try f.append(b, .{ .op = .ret, .aux = n });
+        try opt.optimize(&f, &s, .{});
+        var p: Program64 = .{
+            .code = try s.take(as.M, 1000),
+            .labels = try s.fill(u32, 100, none),
+            .words = .{
+                .w = try s.take(u32, 1000),
+                .labels = try s.fill(u32, 100, none),
+                .jumps = try s.take(opt.arm64.Words.Jump, 100),
+                .refs = try s.take(opt.arm64.Words.Ref, 100),
+                .sym_words = 2,
+            },
+        };
+        const conf: opt.arm64.Config = .{ .varargs = true };
+        try opt.arm64.generate(&f, &s, conf, &p);
+        // x1 has the i8 of `params`: only its low byte is known. x8 and x9: the first two on the stack.
+        var in: Inputs = @splat(0);
+        in[0] = 0x1234_5678_9abc_def0;
+        in[2] = 77;
+        in[6] = 88;
+        in[7] = 99;
+        const got = (try simulate64(&p, &s, conf, in, 1000)).ret;
+        switch (k) {
+            1, 6 => {},
+            2 => try std.testing.expectEqual(77, got),
+            7 => try std.testing.expectEqual(0x1234_5678_9abc_def0, got),
+            8 => try std.testing.expectEqual(88, got),
+            9 => try std.testing.expectEqual(99, @as(u32, @truncate(got))),
+            else => try std.testing.expectEqual(@as(u64, 0xdead_0000_beef_0001) *% (k + 3), got),
+        }
+    }
+}
 test "a slot read whole and in halves becomes values" {
     var s: ir.Scratch = .{ .mem = &test_mem };
     var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
@@ -1552,4 +1612,60 @@ fn onlyStores(f: *const ir.Func, want: u32) !void {
         if (i.op == .store) stores += 1;
     }
     try std.testing.expectEqual(want, stores);
+}
+
+/// Quotient and remainder of a number in memory by the constant `d`, as written and simplified.
+fn checkDivision(ty: Ty, d: i64) !void {
+    for ([_]ir.Op{ .udiv, .urem, .sdiv, .srem }) |op| {
+        if (d == -1 and (op == .sdiv or op == .srem)) continue;
+        var s: ir.Scratch = .{ .mem = test_mem[0 .. 1 << 20] };
+        var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
+        const b = try f.newBlock();
+        const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = params[2].loc });
+        const y = if (ty == .i64) x else try f.append(b, .{ .op = .trunc, .ty = ty, .from = .i64, .a = x });
+        const k = try f.append(b, .{ .op = .iconst, .ty = ty, .imm = d });
+        const q = try f.append(b, .{ .op = op, .ty = ty, .a = y, .b = k });
+        const n = try f.newExtra(3);
+        f.extra[n..][0..3].* = .{ 1, q, ir.Loc.gp(0) };
+        _ = try f.append(b, .{ .op = .ret, .aux = n });
+        try opt.optimize(&f, &s, .{});
+        var v = f.blocks[f.rpo[0]].first;
+        while (v != none) : (v = f.insts[v].next) try std.testing.expect(f.insts[v].op != op);
+
+        const bits = ty.bits();
+        const top = @as(u64, 1) << @intCast(bits - 1);
+        const ud: u64 = @bitCast(ir.zeroExtend(d, bits));
+        const ad: u64 = @abs(d);
+        const near = [_]u64{ 0, top, 0 -% @as(u64, 1), (top / ad) *% ad, ((top - 1) / ad) *% ad, 0 -% (top / ad) *% ad, (((top - 1) *% 2 + 1) / ud) *% ud, ud, 0 -% ad };
+        var prng: std.Random.DefaultPrng = .init(ud);
+        for (0..near.len * 3 + 20) |j| {
+            const a = if (j < near.len * 3) near[j / 3] +% (j % 3) -% 1 else prng.random().int(u64);
+            var in: Inputs = @splat(0);
+            in[0] = @bitCast(base);
+            in[2] = a;
+            const m = if (bits == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(bits)) - 1;
+            const want = try laneOp(op, ty, a & m, ud, 0) & m;
+            try std.testing.expectEqual(want, (try interpret(&f, &s, in, 1000, false)).ret);
+        }
+    }
+}
+test "division by a constant" {
+    for ([_]Ty{ .i8, .i16, .i32, .i64 }) |ty| {
+        const bits = ty.bits();
+        const least = ir.signExtend(@as(i64, 1) << @intCast(bits - 1), bits);
+        const most = ~least;
+        for (1..40) |d| {
+            const x: i64 = @intCast(d);
+            if (x <= most) try checkDivision(ty, x);
+            if (-x >= least) try checkDivision(ty, -x);
+            if (ty == .i8) continue;
+            try checkDivision(ty, least + x - 1);
+            try checkDivision(ty, most - x + 1);
+        }
+        var prng: std.Random.DefaultPrng = .init(bits);
+        for (0..200) |_| {
+            const d = ir.signExtend(prng.random().int(i64) >> prng.random().int(u6), bits);
+            if (d != 0) try checkDivision(ty, d);
+        }
+    }
 }

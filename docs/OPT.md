@@ -24,7 +24,7 @@ can retry or take another way.
 | `cfg.sig` | block order, predecessors, dominators, loops, merging of blocks |
 | `inline.sig` | puts a callee's body in place of a call; the front end decides which |
 | `mem2reg.sig` | stack slots, and the fields of structs in them, become values |
-| `simplify.sig` | constants, algebra, repeated work, loads already known, copies seen through, branches with known results, small branches to selects |
+| `simplify.sig` | constants, algebra, divisions by constants as multiplications, repeated work, loads already known (also from before a branch or a loop that does not touch them), copies seen through, branches with known results, small branches to selects, minimum and maximum of floats |
 | `loops.sig` | loop rotation, moving fixed work out of loops |
 | `vector.sig` | counting loops over arrays run on 16 or 32 byte vectors, with overlap checked at run time |
 | `select.sig` | x86-64: addressing modes, operations on memory, compare and branch |
@@ -34,6 +34,54 @@ can retry or take another way.
 | `arm64_asm.sig` | ARM64: encoding |
 | `riscv64.sig` | RISC-V, 64 bits: selection, atomics, frame, instructions; a sink that shortens and lengthens branches. No vectors |
 | `riscv64_asm.sig` | RISC-V: encoding, 32 and 16 bits (RV64GC, Zba, Zbb, Zbs) |
+
+## What the front end does without new operations
+
+The Sig compiler's front end (`src/codegen/opt.sig` there) turns everything the IR has no operation
+for into calls, driven by what the processor says it can do (`Ctx.Can`):
+
+- f16, f80 and f128 are integers of their bits; compiler_rt computes with them. Without `float`,
+  so are f32 and f64. `round`, `sqrt`, `fma`, and functions like `@sin` are calls where there is no
+  instruction.
+- Integers of 65 to 128 bits are two values, longer ones live in memory and compiler_rt's
+  functions for limbs compute with them. Bit counts and byte swaps without an instruction are
+  written out.
+- `Ctx.Can.half = true` leaves functions with f16 to an older backend; a processor without one
+  keeps `false`, and passes `legalize` (vectors in loops over elements, checks written out) to
+  `Air.Legalize`.
+- Inline assembly is a `.call` whose symbol is `Sym.assembly`: arguments and results in the
+  registers that the constraints name, or free ones of `AsmRegisters`, and the clobbers of the
+  text as the call's. The processor writes the text where the call would be. Up to two outputs,
+  each in a register.
+- `@breakpoint` is a call of `Sym.breakpoint` that changes no register.
+- A thread-local variable is the address of `Sym.tls`; the processor adds what its system needs.
+- In a function with the calling convention `naked` the processor writes no prologue.
+
+### Variable arguments
+
+A processor describes them in two places of the front end:
+
+- `Ctx.va_list`: what `std.lang.VaList` is. `pointer`: the address of the next argument, in memory
+  that has a whole register's width for each (32-bit x86 with `max_align = 4`, ARM, RISC-V, Windows,
+  Apple's ARM64). `x86_64_sysv` and `aapcs64`: the structures those two ABIs define. Null: refused.
+- `Conv.va`, which `convention` fills in for a function with variable arguments (`info.is_var_args`):
+  `stack`, from the frame's address (`frame` with imm 1) to the first argument on the stack;
+  `named`, the bytes there that the named arguments take; the registers arguments come in, and how
+  many of them the named ones used; and where the others go (`home`): `none`, there are none;
+  `stack`, the caller left room for them in front of the arguments on the stack; `prologue`, the
+  processor stores all of them right below the arguments on the stack and answers `frame` with
+  imm 2 with the address of the first (`Config.varargs`, as on ARM64 and RISC-V).
+
+`@cVaArg` asks the same `convention` where a lone variable argument of the type would be, so
+arguments passed by address and structures in several registers need nothing more.
+
+### Error return traces
+
+`Ctx.trace` names the register that the address of the trace travels in, between functions with the
+compiler's own convention: one that no argument of theirs uses. A register that calls keep needs
+nothing else (x28 on ARM64, s11 on RISC-V). One that they do not keep is given back on every return, with
+`back = true` (r9 on x86-64, as the older backend does). `src/target.sig` lists the backends that
+support traces.
 
 ## Tests
 
@@ -45,5 +93,7 @@ on memory and on every call. Every program goes through both processors. `sig bu
 ## Not there yet
 
 - Other processors than x86-64, ARM64 and 64-bit RISC-V.
-- Vector shifts, comparisons and minimum/maximum; loops with more than one block.
+- Vector shifts by amounts that differ, vector comparisons, minimum/maximum of integers; vector
+  loops with more than one block.
+- Jump tables: a block has two successors, so a `switch` is a tree of comparisons.
 - 128-bit values: the front end splits an integer into two halves. There is no 16-byte atomic.
