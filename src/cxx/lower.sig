@@ -13,7 +13,7 @@
 //!
 //! What a statement leaves to be destroyed is on one stack, `Module.cleanups`: variables until
 //! their block ends, temporaries until the whole expression ends. What is made only on some ways
-//! through an expression has a flag. Exceptions are not done: nothing is destroyed when one passes.
+//! through an expression has a flag. What an exception does with that stack is in gen_unwind.sig.
 
 const std = @import("std");
 const opt = @import("opt");
@@ -30,6 +30,7 @@ const gen_expr = @import("gen_expr.sig");
 const gen_object = @import("gen_object.sig");
 const gen_stmt = @import("gen_stmt.sig");
 const gen_virtual = @import("gen_virtual.sig");
+const gen_unwind = @import("gen_unwind.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -102,10 +103,11 @@ pub const Local = struct {
     };
 };
 
-/// An object to be destroyed.
+/// An object to be destroyed, or something else to be done when control leaves.
 pub const Cleanup = struct {
-    slot: u32,
-    ty: Type,
+    kind: Kind = .object,
+    slot: u32 = none,
+    ty: Type = .basic(.void),
     /// A slot that says whether it was made; none: it was.
     flag: u32 = none,
     /// A temporary that lives as long as the variable it is bound to.
@@ -114,6 +116,47 @@ pub const Cleanup = struct {
     decl: u32 = none,
     scope: u32 = none,
     child: u32 = 0,
+    /// Where it is: a value, and so many bytes behind it.
+    p: V = none,
+    off: i64 = 0,
+    /// Of `place`: which destructor, and `Lower.part` for it. Of `try_` and `memory`: the number in
+    /// `Module.tries`, the operator delete.
+    variant: mangle.Variant = .complete,
+    n: u32 = 0,
+    /// Of `memory`.
+    bytes: V = none,
+    array: bool = false,
+    alignment: u32 = 0,
+    /// Of `end_catch`: destroying the exception may throw.
+    noisy: bool = false,
+    /// The code that undoes this and all below it when an exception passes.
+    way: B = none,
+
+    pub const Kind = enum {
+        object,
+        /// A handler ends.
+        end_catch,
+        // The others do nothing on ordinary ways.
+        try_,
+        /// Part of an object that is not complete yet.
+        place,
+        /// Elements of an array that is not.
+        range,
+        /// Memory of `new` whose object is being made.
+        memory,
+        /// A static variable that is being made.
+        guard,
+        /// An exception object that is being made.
+        exception,
+        dead,
+
+        pub fn isExceptional(k: Kind) bool {
+            return switch (k) {
+                .place, .range, .memory, .guard, .exception => true,
+                else => false,
+            };
+        }
+    };
 };
 
 pub const Case = struct { lo: i64, hi: i64, block: B };
@@ -144,7 +187,8 @@ pub const Extended = struct {
     }
 };
 
-pub const Blob = struct { gp: u32 = 0, sse: u32 = 0, ret: [2]Out = .{ .{}, .{} }, noreturn_: bool = false, stack: u32 = 0 };
+/// `throws`: an exception may leave it.
+pub const Blob = struct { gp: u32 = 0, sse: u32 = 0, ret: [2]Out = .{ .{}, .{} }, noreturn_: bool = false, throws: bool = false, stack: u32 = 0 };
 pub const Out = struct { ty: Ty = .void, loc: u32 = none };
 pub const Target = union(enum) { sym: u32, ptr: V };
 /// `ty`: for the sign of what is widened; null: signed.
@@ -254,6 +298,11 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
     m.work.pos = 0;
     m.cleanups.len = 0;
     m.cases.len = 0;
+    m.tries.len = 0;
+    m.catches.len = 0;
+    m.filters.len = 0;
+    m.actions.len = 0;
+    m.chain.len = 0;
     // The newest first: then the places of the older ones are as they were.
     while (m.local_list.len != 0) {
         m.local_list.len -= 1;
@@ -272,7 +321,10 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
     };
     l.cur = try f.newBlock();
     switch (g.what) {
-        .function => try l.wholeFunction(g.decl, g.variant),
+        .function => {
+            l.quiet = gen_unwind.on(&l) and try gen_unwind.isQuiet(&l, g.decl, .basic(.void));
+            try l.wholeFunction(g.decl, g.variant);
+        },
         .initializer => try gen_object.initializer(&l, g.decl),
         .destroyer => try gen_object.destroyer(&l, g.decl, g.n, g.ty),
         .start => try gen_object.start(&l),
@@ -344,6 +396,25 @@ pub const Lower = struct {
     touched_gp: u32 = 0,
     touched_sse: u32 = 0,
     trap_block: B = none,
+
+    // gen_unwind.sig
+    /// This function must not throw.
+    quiet: bool = false,
+    /// It may end the program by not saying what an exception does in it.
+    strict: bool = false,
+    /// The next call does not throw.
+    nothrow: bool = false,
+    /// An exception passes while this code runs: another one ends the program.
+    unwinding: bool = false,
+    /// Entries of `Module.cleanups` from here on are being undone.
+    limit: u32 = std.math.maxInt(u32),
+    /// Calls with a landing pad.
+    guards: u32 = 0,
+    exception_slot: u32 = none,
+    selector_slot: u32 = none,
+    pad_symbol: u32 = none,
+    resume_block: B = none,
+    stop_block: B = none,
 
     // arith.sig
     pub const toInt = numbers.toInt;
@@ -1039,6 +1110,7 @@ pub const Lower = struct {
         }
     }
     pub fn rawCall(l: *Lower, sym: u32, target: V, args: []const [2]u32, o: Blob) Error![2]V {
+        const guard = if (o.throws) try gen_unwind.guard(l) else null;
         const n: u32 = @intCast(args.len);
         const info = try l.f.newExtra(ir.Call.words + 2 * n);
         var gp = o.gp;
@@ -1048,18 +1120,27 @@ pub const Lower = struct {
             const x: Loc = @bitCast(r.loc);
             if (x.kind == .gp) gp |= @as(u32, 1) << @intCast(x.n) else sse |= @as(u32, 1) << @intCast(x.n);
         };
-        l.f.extra[info..][0..ir.Call.words].* = .{ gp, sse, o.ret[0].loc, o.ret[1].loc, o.stack, @intFromBool(o.noreturn_), 0, n };
+        l.f.extra[info..][0..ir.Call.words].* = .{ gp, sse, o.ret[0].loc, o.ret[1].loc, o.stack, @intFromBool(o.noreturn_ and guard == null), 0, n };
         for (args, 0..) |a, i| l.f.extra[info + ir.Call.words + 2 * i ..][0..2].* = a;
         l.f.has_call = true;
         const v = try l.add(.{ .op = .call, .ty = o.ret[0].ty, .a = target, .aux = sym, .info = info });
         var r: [2]V = .{ v, none };
         if (o.ret[1].loc != none) r[1] = try l.add(.{ .op = .callres, .ty = o.ret[1].ty, .a = v });
-        if (o.noreturn_) try l.stop(.unreach);
+        if (guard) |x| {
+            _ = try l.add(.{ .op = .invoke, .aux = x.action });
+            const next = try l.newBlock();
+            l.f.blocks[l.cur].succ = .{ next, x.pad };
+            l.cur = next;
+        }
+        // Windows finds a function by the address behind the call: that has to be in it.
+        if (o.noreturn_) try l.stop(if (o.throws and l.m.format == .coff) .trap else .unreach);
         return r;
     }
 
     /// `vararg`: of a variadic function. `into`: where a result in memory goes; else a temporary.
     pub fn call(l: *Lower, target: Target, vararg: bool, rep: Rep, rt: cabi.Type, args: []const Arg, noreturn_: bool, into: ?Ref) Error!Value {
+        const throws = !l.nothrow and gen_unwind.on(l);
+        l.nothrow = false;
         var s: cabi.State = .init(l.abi, vararg);
         const r = s.ret(rt);
         // Two registers for each part at most, and a word for each eight bytes on the stack.
@@ -1131,7 +1212,7 @@ pub const Lower = struct {
         if (l.abi == .sysv and vararg) _ = try list.add(.{ try l.con(.i32, s.sse), Loc.gp(0) });
 
         const c = clobbers(l.abi);
-        var o: Blob = .{ .gp = c.gp, .sse = c.sse, .stack = std.mem.alignForward(u32, s.stack, 16) };
+        var o: Blob = .{ .gp = c.gp, .sse = c.sse, .throws = throws, .stack = std.mem.alignForward(u32, s.stack, 16) };
         l.touched_gp |= c.gp;
         l.touched_sse |= c.sse;
         var tgt: V = none;
@@ -1219,6 +1300,7 @@ pub const Lower = struct {
     pub fn callNamed(l: *Lower, name: []const u8, rep: Rep, xs: []const Value, reps: []const Rep) Error!Value {
         var args: [6]Arg = undefined;
         for (xs, reps, 0..) |x, r, i| args[i] = .{ .x = x, .ty = null, .t = try l.abiRep(r, 0) };
+        l.nothrow = !gen_unwind.libraryThrows(name);
         return l.call(.{ .sym = try l.m.library(name) }, false, rep, try l.abiRep(rep, 0), args[0..xs.len], false, null);
     }
     /// Calls constructor or destructor `f` on the object at `this_`; more arguments follow it.
@@ -1232,6 +1314,7 @@ pub const Lower = struct {
         @memcpy(args[first..], rest);
         const gives = l.returnsThis(f);
         const rep: Rep = if (gives) u64_rep else .none;
+        l.nothrow = try gen_unwind.isQuiet(l, f, .basic(.void));
         _ = try l.call(.{ .sym = try l.m.calleeOf(g) }, l.u.types.node(l.u.decl(f).ty).flags.variadic, rep, try l.abiRep(rep, 0), args, g.noreturn_, null);
     }
 
@@ -1353,11 +1436,14 @@ pub const Lower = struct {
     pub fn endFull(l: *Lower, old: Full) Error!void {
         const list = &l.m.cleanups;
         const mark = l.full.mark;
+        const limit = l.limit;
         var i = list.len;
         while (i > mark) {
             i -= 1;
-            if (!list.at(i).extended) try l.clean(list.at(i).*);
+            l.limit = i;
+            if (!list.at(i).extended) try l.clean(list.at(i));
         }
+        l.limit = limit;
         l.keepExtended(mark);
         l.full = old;
     }
@@ -1371,6 +1457,8 @@ pub const Lower = struct {
             c.extended = false;
             c.scope = l.scope;
             c.child = l.child;
+            // The code for it may undo others that are over now.
+            c.way = none;
             list.items[n] = c;
             n += 1;
         }
@@ -1406,7 +1494,17 @@ pub const Lower = struct {
         return v;
     }
 
-    fn clean(l: *Lower, c: Cleanup) Error!void {
+    /// What an ordinary way has to do for `c`.
+    pub fn clean(l: *Lower, c: *const Cleanup) Error!void {
+        switch (c.kind) {
+            .object => {},
+            .end_catch => {
+                l.nothrow = !c.noisy;
+                _ = try l.call(.{ .sym = try l.m.library("__cxa_end_catch") }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);
+                return;
+            },
+            else => return,
+        }
         if (c.flag == none) return l.destroy(try l.slotRef(c.slot), c.ty);
         const yes = try l.newBlock();
         const end = try l.newBlock();
@@ -1418,10 +1516,13 @@ pub const Lower = struct {
     }
     /// Destroys what was made since `depth`, on a way that leaves; the others still have it.
     pub fn unwind(l: *Lower, depth: u32) Error!void {
+        const limit = l.limit;
+        defer l.limit = limit;
         var i = l.m.cleanups.len;
         while (i > depth) {
             i -= 1;
-            try l.clean(l.m.cleanups.at(i).*);
+            l.limit = i;
+            try l.clean(l.m.cleanups.at(i));
         }
     }
     /// The end of a block.

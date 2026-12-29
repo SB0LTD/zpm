@@ -34,6 +34,7 @@ const check = @import("check.sig");
 const vtable = @import("vtable.sig");
 const tables = @import("tables.sig");
 const lower = @import("lower.sig");
+const gen_unwind = @import("gen_unwind.sig");
 
 const none = base.none;
 const Type = types.Type;
@@ -263,6 +264,7 @@ pub const Config = struct {
 };
 
 pub const Constant = struct { link: []const u8, bytes: []const u8, alignment: u32 };
+pub const Word = struct { label: []const u8, link: []const u8 };
 
 const max_name = 1 << 16;
 
@@ -289,6 +291,9 @@ pub const Module = struct {
     queue: base.List(u32),
     pool: base.List(Constant),
     constants: Table,
+    /// Words with the address of something, where code and tables cannot name it themselves.
+    words: base.List(Word),
+    word_index: Table,
     /// Variables with code to run before `main`, and that function.
     starting: base.List(u32),
     start: u32 = none,
@@ -306,6 +311,12 @@ pub const Module = struct {
     local_list: base.List(lower.Local),
     cleanups: base.List(lower.Cleanup),
     cases: base.List(lower.Case),
+    // gen_unwind.sig
+    tries: base.List(gen_unwind.Try),
+    catches: base.List(gen_unwind.Catch),
+    filters: base.List(gen_unwind.Filter),
+    actions: base.List(gen_unwind.Action),
+    chain: base.List(u32),
     work: base.Arena,
 
     pub fn init(a: *base.Arena, p: *parser.Parser, c: Config) Error!Module {
@@ -341,6 +352,8 @@ pub const Module = struct {
             .queue = try .init(a, k.globals),
             .pool = try .init(a, k.constants),
             .constants = try .init(a, k.constants),
+            .words = try .init(a, k.constants / 4),
+            .word_index = try .init(a, k.constants / 4),
             .starting = try .init(a, k.globals),
             .text_mem = .{ .mem = std.mem.sliceAsBytes(try a.take(u128, k.text / 16)) },
             .name_buf = try a.take(u8, max_name),
@@ -349,6 +362,11 @@ pub const Module = struct {
             .local_list = try .init(a, k.locals),
             .cleanups = try .init(a, k.locals),
             .cases = try .init(a, k.locals),
+            .tries = try .init(a, k.locals / 8),
+            .catches = try .init(a, k.locals / 4),
+            .filters = try .init(a, k.locals / 8),
+            .actions = try .init(a, k.locals),
+            .chain = try .init(a, k.locals * 2),
             .work = .{ .mem = std.mem.sliceAsBytes(try a.take(u128, k.work / 16)) },
         };
     }
@@ -744,9 +762,12 @@ pub const Module = struct {
         for (m.pool.slice()) |*c| {
             try backend.object(m, &Object{ .g = null, .link = c.link, .size = c.bytes.len, .kind = .rodata, .alignment = c.alignment, .bytes = c.bytes });
         }
+        const zero: [8]u8 = @splat(0);
+        for (m.words.slice()) |*w| {
+            try backend.object(m, &Object{ .g = null, .link = w.label, .size = 8, .kind = .relro, .alignment = 8, .bytes = &zero, .relocs = &.{.{ .at = 0, .link = w.link, .add = 0 }} });
+        }
         if (m.start != none) {
             const f = m.globals.at(m.start);
-            const zero: [8]u8 = @splat(0);
             try backend.object(m, &Object{ .g = null, .link = "", .size = 8, .kind = .init, .alignment = 8, .bytes = &zero, .relocs = &.{.{ .at = 0, .link = f.link, .add = 0 }} });
         }
     }
@@ -1042,6 +1063,14 @@ pub const Module = struct {
         const s = try m.symNamed(link, false);
         try m.constants.put(key, s);
         return s;
+    }
+    /// The label of a word with the address of `link`. It is written at the end of the file.
+    pub fn wordFor(m: *Module, link: []const u8) Error![]const u8 {
+        const y = try m.u.symbols.intern(link);
+        if (m.word_index.get(y)) |i| return m.words.at(i).label;
+        const label = try m.localLabel("W");
+        try m.word_index.put(y, try m.words.add(.{ .label = label, .link = m.u.text(y) }));
+        return label;
     }
     /// The symbol of the string literal `e`, with its zero.
     pub fn string(m: *Module, e: u32) Error!u32 {

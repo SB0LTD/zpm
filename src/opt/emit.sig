@@ -640,7 +640,7 @@ fn E(comptime Sink: type) type {
                     1 => try e.copy(.i64, d, ra.rbp),
                     else => return error.Unsupported,
                 },
-                .br => {},
+                .br, .invoke => {},
                 .ret => {
                     // The results, or the arguments of a tail call: on the stack, where ours came.
                     try e.places(f.rets(v), ra.rbp, 16);
@@ -769,6 +769,24 @@ pub fn layout(f: *Func, r: *const ra.Result) Error!Layout {
     return .{ .size = size, .need = need, .has_call = has_call, .max_moves = max_moves };
 }
 
+/// Tells the sink that a call begins which an exception may leave: only sinks that write the tables
+/// for the unwinder know that.
+pub fn guardBegin(sink: anytype) !void {
+    if (comptime knowsGuards(@TypeOf(sink))) return sink.guardBegin();
+    return error.Unsupported;
+}
+/// The call has been written. `action` and `pad`: `aux` and successor 1 of the `invoke`.
+pub fn guardEnd(sink: anytype, action: u32, pad: B) !void {
+    if (comptime knowsGuards(@TypeOf(sink))) return sink.guardEnd(action, pad);
+    return error.Unsupported;
+}
+fn knowsGuards(comptime S: type) bool {
+    return @hasDecl(switch (@typeInfo(S)) {
+        .pointer => |p| p.child,
+        else => S,
+    }, "guardBegin");
+}
+
 /// Where a jump to each block really goes: past blocks that turned out empty.
 /// `e.edge` collects the copies of an edge, `e.nm` counts them.
 pub fn forward(f: *const Func, s: *Scratch, e: anytype) Error![]B {
@@ -833,10 +851,13 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             }
             try e.flush();
         }
+        const guarded = f.guarded(b);
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
             if (f.insts[v].loc != 0) e.loc = f.insts[v].loc;
+            if (v == guarded) try guardBegin(sink);
             try e.inst(v);
+            if (v == guarded) try guardEnd(sink, f.insts[f.term(b)].aux, f.blocks[b].succ[1]);
         }
         const t = &f.insts[f.term(b)];
         if (t.op == .table) {
@@ -854,14 +875,17 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             for (list) |x| try e.out(.{ .op = .jump_entry, .aux = fwd[to[x]] });
             continue;
         }
-        if (t.op != .br and t.op != .brcc) continue;
+        if (t.op == .invoke) {
+            const p = f.blocks[f.blocks[b].succ[1]].first;
+            if (guarded == none or (p != none and f.insts[p].op == .phi)) return error.Unsupported;
+        } else if (t.op != .br and t.op != .brcc) continue;
         var next: B = none;
         for (f.rpo[i + 1 .. f.nr]) |n| if (fwd[n] == n) {
             next = n;
             break;
         };
         const s0 = fwd[f.blocks[b].succ[0]];
-        if (t.op == .br) {
+        if (t.op == .br or t.op == .invoke) {
             try e.edge(b, f.blocks[b].succ[0]);
             try e.flush();
             if (s0 != next) try e.out(.{ .op = .jmp, .aux = s0 });
