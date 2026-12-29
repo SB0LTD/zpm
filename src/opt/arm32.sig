@@ -60,6 +60,11 @@ pub const Config = struct {
     fpu: Fpu = .double,
     /// A frame record even where nothing needs it.
     frame: bool = false,
+    /// The function has variable arguments: the prologue stores r0 to r3 right below the arguments
+    /// on the stack, and `frame` with imm 2 is where they begin.
+    varargs: bool = false,
+    /// Nothing but inline assembly: no frame, and no return either.
+    naked: bool = false,
     /// Without udiv and sdiv: the library's functions. The remainder comes in r1.
     udiv: u32 = none, // __aeabi_uidiv
     sdiv: u32 = none, // __aeabi_idiv
@@ -334,7 +339,8 @@ pub const Target = struct {
 
 /// The function has a frame pointer.
 fn record(f: *const Func, conf: Conf) bool {
-    if (conf.frame) return true;
+    if (conf.naked) return false;
+    if (conf.frame or conf.varargs) return true;
     for (f.slots[0..f.ns]) |x| if (x.log2_align > 3) return true;
     for (f.rpo[0..f.nr]) |b| {
         var v = f.blocks[b].first;
@@ -1139,12 +1145,16 @@ fn E(comptime Sink: type) type {
             }
         }
 
+        /// Where `varargs` stores the registers that arguments come in.
+        const args_size = 16;
         /// The registers that Thumb saves second, so that a frame record is where it should be.
         fn upperSet(e: *Self) u32 {
             return if (e.conf.thumb and e.frame.record) e.frame.gp & 0x0f00 else 0;
         }
         fn enter(e: *Self) !void {
+            if (e.conf.naked) return;
             const x = &e.frame;
+            if (e.conf.varargs) try e.sink.inst(.{ .op = .push, .imm = 0x000f });
             const second = e.upperSet();
             const first = x.gp & ~second;
             if (first != 0) try e.sink.inst(.{ .op = .push, .imm = first });
@@ -1173,6 +1183,12 @@ fn E(comptime Sink: type) type {
             } else if (x.size != 0) try e.addImm(sp, sp, x.size);
             if (x.nsse != 0) try e.out(.{ .op = .vpop, .d = vec + 8, .imm = x.nsse });
             if (second != 0) try e.sink.inst(.{ .op = .pop, .imm = second });
+            if (e.conf.varargs) {
+                // Its frame record has the return address.
+                try e.sink.inst(.{ .op = .pop, .imm = first });
+                try e.addImm(sp, sp, args_size);
+                return e.sink.inst(.{ .op = .bx, .a = lr });
+            }
             if (first & (1 << lr) != 0) return e.sink.inst(.{ .op = .pop, .imm = (first & ~@as(u32, 1 << lr)) | (1 << pc) });
             if (first != 0) try e.sink.inst(.{ .op = .pop, .imm = first });
             try e.sink.inst(.{ .op = .bx, .a = lr });
@@ -1508,11 +1524,15 @@ fn E(comptime Sink: type) type {
                 },
                 .swap, .fetchadd, .cas => try e.exclusive(i, d),
                 .fence => if (i.imm != 0) try e.barrier(),
-                .frame => if (i.imm == 0)
+                .frame => if (i.imm == 2)
+                    try e.addImm(d, e.conf.fp(), 8)
+                else if (i.imm == 0)
                     try e.out(.{ .op = .ldr, .d = d, .a = e.conf.fp(), .imm = 4 })
                 else
                     try e.copy(.i32, d, e.conf.fp()),
                 .ret => {
+                    // Not a jump to another function.
+                    if (i.imm != 0) return error.Unsupported;
                     const ar = f.rets(v);
                     var k: usize = 0;
                     while (k < ar.len) : (k += 2) try e.move(.{ .reg = ra.regOf(Target, ar[k + 1]) }, ar[k], emit.spillTy(f.insts[ar[k]].ty));
@@ -1536,7 +1556,7 @@ fn E(comptime Sink: type) type {
                 if (b == 0) {
                     // Above the frame, or above the frame record.
                     const base: u8 = if (e.frame.record) e.conf.fp() else sp;
-                    const off: i32 = if (e.frame.record) 8 else @intCast(e.frame.size + e.frame.saved());
+                    const off: i32 = if (e.frame.record) (if (e.conf.varargs) 8 + args_size else 8) else @intCast(e.frame.size + e.frame.saved());
                     var v = f.blocks[0].first;
                     while (v != none and f.insts[v].op == .param) : (v = f.insts[v].next) {
                         const p = e.place(v) orelse continue;
@@ -1587,7 +1607,16 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     const mark = s.pos;
     defer s.pos = mark;
     const rec = record(f, conf);
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) switch (f.insts[v].op) {
+            .frame => if (conf.naked or (f.insts[v].imm == 2 and !conf.varargs)) return error.Unsupported,
+            .param, .ret => if (conf.naked) return error.Unsupported,
+            else => {},
+        };
+    }
     var lay = try emit.layout(f, r);
+    if (conf.naked and lay.size != 0) return error.Unsupported;
     if (lay.size >= 1 << 28) return error.Unsupported;
     var save_lr = true;
     var nothing: Dry = .{};
@@ -1632,7 +1661,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         .spare = dry.spare,
     };
     try e.body(fwd);
-    if (e.used_lr and !save_lr) return error.Unsupported;
+    if (e.used_lr and !save_lr and !conf.naked) return error.Unsupported;
 }
 
 /// A sink that makes machine code. Symbols are left to the caller: `sym` takes `sym_bytes`
@@ -1650,6 +1679,9 @@ pub const Words = struct {
     refs: []Ref,
     nr: usize = 0,
     sym_bytes: u32,
+    /// By symbol, where it is not `sym_bytes`, or not 4 for a call.
+    each: []const u16 = &.{},
+    each_call: []const u16 = &.{},
 
     pub const Jump = struct { at: u32, nr: u32, m: M };
     pub const Ref = struct { at: u32, m: M };
@@ -1677,10 +1709,13 @@ pub const Words = struct {
                 if (p.nr == p.refs.len) return error.NoSpace;
                 p.refs[p.nr] = .{ .at = p.n, .m = m };
                 p.nr += 1;
-                if (m.op == .bl) return p.put(try as.encode(m, 0, p.isa));
-                if (p.b.len - p.n < p.sym_bytes) return error.NoSpace;
-                @memset(p.b[p.n..][0..p.sym_bytes], 0);
-                p.n += p.sym_bytes;
+                const call = m.op == .bl;
+                const each = if (call) p.each_call else p.each;
+                const size: u32 = if (m.aux < each.len) each[m.aux] else if (call) 4 else p.sym_bytes;
+                if (call and size == 4) return p.put(try as.encode(m, 0, p.isa));
+                if (p.b.len - p.n < size) return error.NoSpace;
+                @memset(p.b[p.n..][0..size], 0);
+                p.n += size;
                 return;
             },
             else => {},
