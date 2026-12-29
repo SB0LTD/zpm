@@ -681,11 +681,12 @@ test "too little memory" {
             continue;
         };
         var room: usize = 64;
-        while (root.object.write(&out, elf64, Room.file[0..room])) |_| {
+        while (true) : (room *= 2) {
+            _ = root.object.write(&out, elf64, Room.file[0..room]) catch |err| {
+                try testing.expectEqual(error.NoSpace, err);
+                continue;
+            };
             break;
-        } else |err| {
-            try testing.expectEqual(error.NoSpace, err);
-            room *= 2;
         }
         break;
     }
