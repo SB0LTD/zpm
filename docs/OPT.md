@@ -24,7 +24,7 @@ can retry or take another way.
 | `cfg.sig` | block order, predecessors, dominators, loops, merging of blocks |
 | `inline.sig` | puts a callee's body in place of a call; the front end decides which |
 | `mem2reg.sig` | stack slots, and the fields of structs in them, become values |
-| `simplify.sig` | constants, algebra, repeated work, loads already known, copies seen through, branches with known results, small branches to selects |
+| `simplify.sig` | constants, algebra, divisions by constants as multiplications, repeated work, loads already known (also from before a branch or a loop that does not touch them), copies seen through, branches with known results, small branches to selects, minimum and maximum of floats |
 | `loops.sig` | loop rotation, moving fixed work out of loops |
 | `vector.sig` | counting loops over arrays run on 16 or 32 byte vectors, with overlap checked at run time |
 | `select.sig` | x86-64: addressing modes, operations on memory, compare and branch |
@@ -32,6 +32,28 @@ can retry or take another way.
 | `emit.sig` | block layout, parallel moves; x86-64: frame, instructions |
 | `arm64.sig` | ARM64: addresses and constants made to fit, selection, frame, pairs of loads and stores, instructions |
 | `arm64_asm.sig` | ARM64: encoding |
+
+## What the front end does without new operations
+
+The Sig compiler's front end (`src/codegen/opt.sig` there) turns everything the IR has no operation
+for into calls, driven by what the processor says it can do (`Ctx.Can`):
+
+- f16, f80 and f128 are integers of their bits; compiler_rt computes with them. Without `float`,
+  so are f32 and f64. `round`, `sqrt`, `fma`, and functions like `@sin` are calls where there is no
+  instruction.
+- Integers of 65 to 128 bits are two values, longer ones live in memory and compiler_rt's
+  functions for limbs compute with them. Bit counts and byte swaps without an instruction are
+  written out.
+- `Ctx.Can.half = true` leaves functions with f16 to an older backend; a processor without one
+  keeps `false`, and passes `legalize` (vectors in loops over elements, checks written out) to
+  `Air.Legalize`.
+- Inline assembly is a `.call` whose symbol is `Sym.assembly`: arguments and results in the
+  registers that the constraints name, or free ones of `AsmRegisters`, and the clobbers of the
+  text as the call's. The processor writes the text where the call would be. Up to two outputs,
+  each in a register.
+- `@breakpoint` is a call of `Sym.breakpoint` that changes no register.
+- A thread-local variable is the address of `Sym.tls`; the processor adds what its system needs.
+- In a function with the calling convention `naked` the processor writes no prologue.
 
 ## Tests
 
@@ -42,5 +64,7 @@ on memory and on every call. Every program goes through both processors. `sig bu
 ## Not there yet
 
 - Other processors than x86-64 and ARM64.
-- Vector shifts, comparisons and minimum/maximum; loops with more than one block.
+- Vector shifts by amounts that differ, vector comparisons, minimum/maximum of integers; vector
+  loops with more than one block.
+- Jump tables: a block has two successors, so a `switch` is a tree of comparisons.
 - 128-bit values: the front end splits an integer into two halves. There is no 16-byte atomic.
