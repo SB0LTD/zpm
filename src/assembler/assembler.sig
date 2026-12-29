@@ -59,6 +59,7 @@ test {
     _ = @import("arm64.sig");
     _ = @import("arm64_simd.sig");
     _ = @import("riscv.sig");
+    _ = @import("s390x.sig");
     _ = object;
     _ = inline_asm;
     _ = constraints;

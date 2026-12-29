@@ -19,12 +19,17 @@ pub const Arch = enum {
     thumb,
     riscv64,
     riscv32,
+    s390x,
 
     pub fn is64(a: Arch) bool {
         return switch (a) {
-            .x86_64, .aarch64, .riscv64 => true,
+            .x86_64, .aarch64, .riscv64, .s390x => true,
             else => false,
         };
+    }
+    /// The most significant byte of a number comes first.
+    pub fn isBig(a: Arch) bool {
+        return a == .s390x;
     }
     pub fn isX86(a: Arch) bool {
         return a == .x86_64 or a == .x86;

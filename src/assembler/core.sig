@@ -13,6 +13,7 @@ const directives = @import("directives.sig");
 const x86 = @import("x86.sig");
 const arm64 = @import("arm64.sig");
 const riscv = @import("riscv.sig");
+const s390x = @import("s390x.sig");
 const cfi = @import("cfi.sig");
 const lines = @import("lines.sig");
 
@@ -122,6 +123,8 @@ pub const Mod = enum(u8) {
     tprel_add,
     tls_ie_pcrel_hi,
     tls_gd_pcrel_hi,
+    // s390x
+    gotent,
 };
 
 const mod_names = [_]struct { []const u8, Mod }{
@@ -139,7 +142,7 @@ const mod_names = [_]struct { []const u8, Mod }{
     .{ "TLVP", .tlvp },               .{ "PAGE", .page },
     .{ "PAGEOFF", .pageoff },         .{ "GOTPAGE", .gotpage },
     .{ "GOTPAGEOFF", .gotpageoff },   .{ "TLVPPAGE", .tlvppage },
-    .{ "TLVPPAGEOFF", .tlvppageoff },
+    .{ "TLVPPAGEOFF", .tlvppageoff }, .{ "GOTENT", .gotent },
 };
 
 pub const Op = enum(u8) {
@@ -235,6 +238,13 @@ pub const Fix = enum(u8) {
     r_lo12s,
     r_pcrel_hi20,
     r_tprel_add,
+    // s390x: distances in halves, displacements, numbers
+    z_pc16dbl,
+    z_pc32dbl,
+    z_disp12,
+    z_disp20,
+    z_imm16,
+    z_imm32,
 
     pub fn relative(f: Fix) bool {
         return switch (f) {
@@ -242,13 +252,14 @@ pub const Fix = enum(u8) {
             .x_rip32, .x_rip32_relax, .x_rip32_rex_relax, .x_call32, .x_jmp32, .x_rel8, .x_rel16 => true,
             .a_adrp, .a_adr, .a_b26, .a_bl26, .a_b19, .a_b14, .a_ldr19 => true,
             .r_branch, .r_jal, .r_call, .r_pcrel_hi20 => true,
+            .z_pc16dbl, .z_pc32dbl => true,
             else => false,
         };
     }
     pub fn size(f: Fix) u32 {
         return switch (f) {
             .d8, .p8, .x_abs8, .x_rel8 => 1,
-            .d16, .p16, .secidx, .x_abs16, .x_rel16 => 2,
+            .d16, .p16, .secidx, .x_abs16, .x_rel16, .z_pc16dbl, .z_disp12, .z_imm16 => 2,
             .d64, .p64, .x_abs64, .r_call => 8,
             .raw, .x_tlscall => 0,
             else => 4,
@@ -709,6 +720,7 @@ pub const Asm = struct {
                 if (try directives.run(a, s, w, &l)) return;
                 if (a.arch() == .aarch64 and try arm64.directive(a, w, &l)) return;
                 if (a.arch().isRiscv() and try riscv.directive(a, w, &l)) return;
+                if (a.arch() == .s390x and try s390x.directive(a, w, &l)) return;
                 return a.unsupported("unknown directive '{s}'", .{w});
             }
             // Name .req register
@@ -739,6 +751,7 @@ pub const Asm = struct {
             .x86_64, .x86 => try x86.instruction(a, w, l),
             .aarch64 => try arm64.instruction(a, w, l),
             .riscv64, .riscv32 => try riscv.instruction(a, w, l),
+            .s390x => try s390x.instruction(a, w, l),
             .arm, .thumb => return a.unsupported("32-bit ARM instructions are not supported by this assembler yet", .{}),
         }
         if (!l.done()) return a.fail("unexpected '{s}' after the instruction", .{l.rest()});
@@ -1628,6 +1641,10 @@ pub const Asm = struct {
     }
     pub fn int(a: *Asm, v: u64, size: u32) Error!void {
         var b: [8]u8 = undefined;
+        if (a.arch().isBig()) {
+            std.mem.writeInt(u64, &b, v, .big);
+            return a.bytes(b[8 - size ..]);
+        }
         std.mem.writeInt(u64, &b, v, .little);
         try a.bytes(b[0..size]);
     }
@@ -2031,12 +2048,13 @@ pub const Asm = struct {
                         .x86_64, .x86 => x86.nops(b),
                         .aarch64 => arm64.nops(b),
                         .riscv64, .riscv32 => riscv.nops(b, a.rv_compressed),
+                        .s390x => s390x.nops(b),
                         else => @memset(b, 0),
                     } else {
                         const v: u64 = if (f.expr == none) 0 else @bitCast(a.constOf(f.expr) orelse 0);
-                        repeat(b, v, f.width);
+                        repeat(b, v, f.width, a.arch().isBig());
                     },
-                    .fill, .org => repeat(b, f.value, f.width),
+                    .fill, .org => repeat(b, f.value, f.width, a.arch().isBig()),
                     .jump => x86.putJump(b, f.cc, f.flag),
                     .uleb, .sleb => {
                         const v = (try a.eval(f.expr)).off;
@@ -2053,14 +2071,17 @@ pub const Asm = struct {
             }
         }
     }
-    fn repeat(b: []u8, v: u64, width: u8) void {
+    fn repeat(b: []u8, v: u64, width: u8, big: bool) void {
         var x: [8]u8 = undefined;
         std.mem.writeInt(u64, &x, v, .little);
         // A rest that is no whole element comes first, as zeros.
         const w: usize = @max(width, 1);
         const lead = b.len % w;
         @memset(b[0..lead], 0);
-        for (b[lead..], 0..) |*p, i| p.* = if (i % w < 8) x[i % w] else 0;
+        for (b[lead..], 0..) |*p, i| {
+            const k = if (big) w - 1 - (i % w) else i % w;
+            p.* = if (k < 8) x[k] else 0;
+        }
     }
     fn checkEmpty(a: *Asm, s: *Section) Error!void {
         var c = s.chain;
@@ -2202,6 +2223,7 @@ pub const Asm = struct {
             .x86_64, .x86 => try x86.relocation(a, kind, v.mod),
             .aarch64 => try arm64.relocation(a, kind, v.mod, a.aux_now),
             .riscv64, .riscv32 => try riscv.relocation(a, kind, v.mod),
+            .s390x => try s390x.relocation(a, kind, v.mod),
             else => return a.unsupported("no relocations for this processor", .{}),
         } };
     }
@@ -2211,6 +2233,7 @@ pub const Asm = struct {
             .x86_64, .x86 => x86.dataReloc(a, kind, mod),
             .aarch64 => arm64.dataReloc(a, kind, mod),
             .riscv64, .riscv32 => riscv.dataReloc(a, kind, mod),
+            .s390x => s390x.dataReloc(a, kind, mod),
             else => a.unsupported("no relocations for this processor", .{}),
         };
     }
@@ -2305,6 +2328,7 @@ pub const Asm = struct {
 
     /// Puts a number into the bytes of a fixup.
     fn patch(a: *Asm, f: *const Fixup, b: []u8, x: i64, mod: Mod) Error!void {
+        const order: std.lang.Endian = if (a.arch().isBig()) .big else .little;
         switch (f.kind) {
             .d8, .p8, .x_abs8 => {
                 if (x < -128 or x > 255) return a.fail("{d} does not fit in a byte", .{x});
@@ -2316,21 +2340,22 @@ pub const Asm = struct {
             },
             .d16, .p16, .x_abs16, .x_rel16 => {
                 if (x < -0x8000 or x > 0xffff) return a.fail("{d} does not fit in 2 bytes", .{x});
-                std.mem.writeInt(u16, b[0..2], @truncate(@as(u64, @bitCast(x))), .little);
+                std.mem.writeInt(u16, b[0..2], @truncate(@as(u64, @bitCast(x))), order);
             },
             .d32, .p32, .x_abs32 => {
                 if (x < -0x8000_0000 or x > 0xffff_ffff) return a.fail("{d} does not fit in 4 bytes", .{x});
-                std.mem.writeInt(u32, b[0..4], @truncate(@as(u64, @bitCast(x))), .little);
+                std.mem.writeInt(u32, b[0..4], @truncate(@as(u64, @bitCast(x))), order);
             },
             .x_abs32s, .x_rip32, .x_rip32_relax, .x_rip32_rex_relax, .x_call32, .x_jmp32 => {
-                if (b.len == 2) return std.mem.writeInt(u16, b[0..2], @truncate(@as(u64, @bitCast(x))), .little);
+                if (b.len == 2) return std.mem.writeInt(u16, b[0..2], @truncate(@as(u64, @bitCast(x))), order);
                 if (x < -0x8000_0000 or x > 0x7fff_ffff) return a.fail("{d} does not fit in 4 bytes with a sign", .{x});
-                std.mem.writeInt(u32, b[0..4], @truncate(@as(u64, @bitCast(x))), .little);
+                std.mem.writeInt(u32, b[0..4], @truncate(@as(u64, @bitCast(x))), order);
             },
-            .d64, .p64, .x_abs64 => std.mem.writeInt(u64, b[0..8], @bitCast(x), .little),
+            .d64, .p64, .x_abs64 => std.mem.writeInt(u64, b[0..8], @bitCast(x), order),
             else => switch (a.arch()) {
                 .aarch64 => try arm64.patch(a, f, b, x, mod),
                 .riscv64, .riscv32 => try riscv.patch(a, f, b, x, mod),
+                .s390x => try s390x.patch(a, f, b, x, mod),
                 else => return a.fail("the value cannot be put here", .{}),
             },
         }
@@ -2480,7 +2505,7 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
         .arena = .{ .buf = mem },
         .diag = diag,
         .comment = switch (t.arch) {
-            .x86_64, .x86, .riscv64, .riscv32 => '#',
+            .x86_64, .x86, .riscv64, .riscv32, .s390x => '#',
             .aarch64 => if (t.format == .macho) ';' else 0,
             .arm, .thumb => '@',
         },
@@ -2489,6 +2514,7 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
         .code32 = t.arch == .x86,
     };
     if (t.format == .macho and (t.arch == .x86)) return a.unsupported("32-bit Mach-O is not supported", .{});
+    if (t.format != .elf and t.arch == .s390x) return a.unsupported("s390x has only ELF", .{});
     if (t.format != .elf and t.arch.isRiscv()) return a.unsupported("RISC-V has only ELF", .{});
     try directives.start(&a);
     return a;

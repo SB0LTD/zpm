@@ -151,6 +151,7 @@ pub fn parse(text: []const u8, arch: Arch, diag: *Diag) Error!Constraint {
                 .x86_64, .x86 => x86(a, text[i..], arch == .x86_64),
                 .aarch64 => armLetter(a, text[i..]),
                 .riscv64, .riscv32 => riscvLetter(a, text[i..]),
+                .s390x => zLetter(a, text[i..]),
                 else => 0,
             };
             if (used == 0) return fail(diag, "unknown constraint '{s}'", .{text});
@@ -182,6 +183,8 @@ fn allGeneral(arch: Arch) u32 {
         .aarch64 => 0x7fff_ffff,
         // zero, sp, gp and tp
         .riscv64, .riscv32 => 0xffff_ffe2,
+        // r0 is no base of an address, r15 the stack pointer.
+        .s390x => 0x7ffe,
         else => 0,
     };
 }
@@ -293,6 +296,22 @@ fn riscvLetter(a: *Alternative, t: []const u8) usize {
     return 1;
 }
 
+fn zLetter(a: *Alternative, t: []const u8) usize {
+    switch (t[0]) {
+        'a' => a.registers.general |= 0x7ffe,
+        'd' => a.registers.general |= 0x7fff,
+        'f' => a.registers.vector |= 0xffff,
+        'Q', 'R', 'S', 'T' => a.memory = true,
+        'I' => a.immediate = range(0, 255),
+        'J' => a.immediate = range(0, 4095),
+        'K' => a.immediate = range(-0x8000, 0x7fff),
+        'L' => a.immediate = range(-0x8_0000, 0x7_ffff),
+        'M' => a.immediate = range(0x7fff_ffff, 0x7fff_ffff),
+        else => return 0,
+    }
+    return 1;
+}
+
 /// The bit of a register, or null when it is not one that holds operands.
 pub fn byName(name: []const u8, arch: Arch) ?Registers {
     switch (arch) {
@@ -327,6 +346,15 @@ pub fn byName(name: []const u8, arch: Arch) ?Registers {
             const n = @import("riscv.sig").dwarf(name) orelse return null;
             const bit = @as(u32, 1) << @intCast(n & 31);
             return if (n < 32) .{ .general = bit } else .{ .vector = bit };
+        },
+        .s390x => {
+            const n = @import("s390x.sig").register(name) orelse return null;
+            const bit = @as(u32, 1) << @intCast(n);
+            return switch (name[0]) {
+                'r' => .{ .general = bit },
+                'f' => .{ .vector = bit },
+                else => null,
+            };
         },
         else => return null,
     }

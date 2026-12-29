@@ -709,3 +709,53 @@ test "too little memory" {
         break;
     }
 }
+
+const z64: Target = .{ .arch = .s390x, .format = .elf };
+
+test "s390x" {
+    const all = [_]struct { []const u8, []const u8 }{
+        .{ "lgr %r11,%r15", "\xb9\x04\x00\xbf" },
+        .{ "aghi %r15,-160", "\xa7\xfb\xff\x60" },
+        .{ "stmg %r6,%r15,48(%r15)", "\xeb\x6f\xf0\x30\x00\x24" },
+        .{ "lmg %r11,%r15,248(%r11)", "\xeb\xbf\xb0\xf8\x00\x04" },
+        .{ "br %r14", "\x07\xfe" },
+        .{ "lg %r1,0(%r1)", "\xe3\x10\x10\x00\x00\x04" },
+        .{ "la %r2,8(%r3)", "\x41\x20\x30\x08" },
+        .{ "la %r1,0(%r2,%r3)", "\x41\x12\x30\x00" },
+        .{ "lay %r1,-8(%r15)", "\xe3\x10\xff\xf8\xff\x71" },
+        .{ "svc 1", "\x0a\x01" },
+        .{ "ear %r1,%a0", "\xb2\x4f\x00\x10" },
+        .{ "sllg %r1,%r1,32", "\xeb\x11\x00\x20\x00\x0d" },
+        .{ "larl %r1,.", "\xc0\x10\x00\x00\x00\x00" },
+        .{ "j .+4", "\xa7\xf4\x00\x02" },
+        .{ "jgne .-2", "\xc0\x74\xff\xff\xff\xff" },
+        .{ "cs %r1,%r2,0(%r3)", "\xba\x12\x30\x00" },
+        .{ "mvc 0(8,%r1),4(%r2)", "\xd2\x07\x10\x00\x20\x04" },
+        .{ "xc 160(8,%r15),160(%r15)", "\xd7\x07\xf0\xa0\xf0\xa0" },
+        .{ "lghi %r2,0", "\xa7\x29\x00\x00" },
+        .{ "cgrjne %r1,%r2,.+8", "\xec\x12\x00\x04\x70\x64" },
+        .{ "cghi %r2,-4095", "\xa7\x2f\xf0\x01" },
+        .{ "risbg %r1,%r2,32,191,0", "\xec\x12\x20\xbf\x00\x55" },
+        .{ "adbr %f0,%f2", "\xb3\x1a\x00\x02" },
+        .{ "cgdbr %r2,5,%f0", "\xb3\xa9\x50\x20" },
+        .{ "madbr %f0,%f2,%f4", "\xb3\x1e\x00\x24" },
+        .{ "locgrne %r1,%r2", "\xb9\xe2\x70\x12" },
+        .{ "tm 7(%r2),128", "\x91\x80\x20\x07" },
+        .{ "llilh %r1,0x1234", "\xa5\x1e\x12\x34" },
+        .{ "iilf %r1,0x12345678", "\xc0\x19\x12\x34\x56\x78" },
+        .{ ".long 1; .short 2; .byte 3; .quad 4", "\x00\x00\x00\x01\x00\x02\x03\x00\x00\x00\x00\x00\x00\x00\x04" },
+    };
+    for (all) |x| try expectBytes(x[1], x[0], z64);
+    try expectKinds(&.{
+        .{ "brasl %r14,f@PLT", 20, 2 },
+        .{ "larl %r1,x+4", 19, 6 },
+        .{ "lgrl %r1,x@GOTENT", 26, 2 },
+        .{ "larl %r12,_GLOBAL_OFFSET_TABLE_", 21, 2 },
+        .{ "lg %r1,x@GOT(%r12)", 58, 0 },
+        .{ ".quad x@NTPOFF", 51, 0 },
+        .{ ".quad x", 22, 0 },
+        .{ ".long x-.", 5, 0 },
+    }, z64);
+    _ = try whole("f: .cfi_startproc; stmg %r11,%r15,88(%r15); .cfi_offset %r14,-48; aghi %r15,-160; .cfi_def_cfa_offset 320; jne f; brasl %r14,g@PLT; br %r14; .cfi_endproc; .align 8; x: .quad f", z64);
+    for ([_][]const u8{ "lgr %r1", "lgr %r16,%r1", "la %r1,4096(%r2)", "aghi %r1,40000", "j .+1", "mvc 0(257,%r1),0(%r2)", "vl %v0,0(%r1)" }) |x| try refused(x, z64);
+}
