@@ -69,6 +69,7 @@ pub fn possible(f: *const Func, call: V, g: Body) bool {
             if (!fits(f.typeOf(x), i.ty)) return false;
         },
         .ret => {
+            if (i.imm != 0) return false;
             const n = g.extra[i.aux];
             for (c.ret, 0..) |loc, r| {
                 if (loc == none) continue;
@@ -167,6 +168,10 @@ pub fn expand(f: *Func, call: V, g: Body, symbols: []const u32) Error!void {
         i.loc = if (i.loc == 0) loc else if (places) |first| i.loc + first else loc;
         switch (i.op) {
             .slot => i.aux += ss,
+            .table => {
+                i.aux += es;
+                for (f.extra[i.aux + 2 ..][0..f.extra[i.aux]]) |*q| q.* += bs;
+            },
             .sym => i.aux = symbols[i.aux],
             .call => {
                 if (i.aux != none) i.aux = symbols[i.aux];

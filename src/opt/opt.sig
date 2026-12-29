@@ -13,6 +13,7 @@ pub const inliner = @import("inline.sig");
 pub const mem2reg = @import("mem2reg.sig");
 pub const simplify = @import("simplify.sig");
 pub const loops = @import("loops.sig");
+pub const switches = @import("switches.sig");
 pub const vector = @import("vector.sig");
 pub const split64 = @import("split64.sig");
 pub const select = @import("select.sig");
@@ -41,7 +42,9 @@ pub fn optimize(f: *Func, s: *Scratch, o: vector.Options) Error!void {
 
 /// The same, telling `watch` after every pass.
 pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !void {
+    if (!o.tables) _ = try switches.lower(f, s);
     try cfg.analyze(f, s);
+    try watch.after("switches");
     for (0..4) |_| {
         if (!cfg.tidy(f)) break;
         try cfg.analyze(f, s);
@@ -95,6 +98,15 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
         if (cfg.tidy(f)) try cfg.analyze(f, s);
         try watch.after("simplify after vector");
     }
+    if (try loops.carry(f, s)) {
+        try cfg.analyze(f, s);
+        try watch.after("carry");
+        _ = try simplify.run(f, s);
+        try cfg.analyze(f, s);
+        if (cfg.tidy(f)) try cfg.analyze(f, s);
+        try watch.after("simplify after carry");
+    }
+    if (try loops.reduce(f, s)) try watch.after("reduce");
     _ = try simplify.dce(f, s);
     try watch.after("dce");
 }
@@ -113,6 +125,7 @@ test {
     _ = mem2reg;
     _ = simplify;
     _ = loops;
+    _ = switches;
     _ = vector;
     _ = split64;
     _ = select;

@@ -165,6 +165,13 @@ pub fn run(f: *Func, s: *Scratch) Error!bool {
     }
     for (f.rpo[0..f.nr]) |b| {
         const t = f.term(b);
+        if (f.insts[t].op == .table) if (f.constOf(f.insts[t].a)) |x| {
+            const list = f.entries(t);
+            const at: u64 = @bitCast(ir.zeroExtend(x, f.insts[t].ty.bits()));
+            cfg.choose(f, b, if (at < list.len) list[@intCast(at)] else 0);
+            changed = true;
+            continue;
+        };
         if (f.insts[t].op != .cbr) continue;
         if (decided(f, b)) |k| {
             cfg.decide(f, b, k);
@@ -415,7 +422,7 @@ fn visitMemory(p: *Pass, v: V) Error!bool {
 }
 
 /// How far `r` begins behind `w`, when both are the same address but for a constant.
-fn behind(f: *const Func, w: Range, r: Range) ?i64 {
+pub fn behind(f: *const Func, w: Range, r: Range) ?i64 {
     if (w.index != r.index or w.scale != r.scale) return null;
     const x = &f.insts[w.base];
     const y = &f.insts[r.base];
@@ -1235,7 +1242,9 @@ pub fn thread(f: *Func, s: *Scratch) Error!bool {
             };
             const p = f.preds(b)[k];
             // One edge from p only, and not one that carries the loop around.
-            if ((f.blocks[p].succ[0] == b and f.blocks[p].succ[1] == b) or f.dominates(b, p)) {
+            var edges: u32 = 0;
+            for (f.succs(p)) |q| edges += @intFromBool(q == b);
+            if (edges > 1 or f.dominates(b, p)) {
                 k += 1;
                 continue;
             }
@@ -1265,7 +1274,7 @@ pub fn thread(f: *Func, s: *Scratch) Error!bool {
             }
             f.blocks[to].preds = at;
             f.blocks[to].npreds = n + 1;
-            for (&f.blocks[p].succ) |*q| if (q.* == b) {
+            for (f.succs(p)) |*q| if (q.* == b) {
                 q.* = to;
             };
             cfg.dropEdge(f, p, b);

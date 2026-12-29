@@ -60,8 +60,12 @@ pub const Op = enum(u8) {
     jcc,
     call_sym,
     call_reg,
-    ret, // the epilogue
+    ret, // the epilogue; imm 1: then a jump to the symbol aux, 2: to the address in a
     ud2,
+    /// A jump to the instruction `jump_entry` number a (all 64 bits) of those that follow, imm in
+    /// all. They are in no other's way: control never runs into one.
+    jump_table,
+    jump_entry, // aux: block
     // vector registers; ty is the shape
     fmov, // reg <- reg
     fload,
@@ -92,6 +96,15 @@ pub const Op = enum(u8) {
     vshl,
     vshr,
     vsar,
+    vmins,
+    vmaxs,
+    vminu,
+    vmaxu,
+    vcmpeq, // d <- all bits of each lane where a op b, else none
+    vcmpgt,
+    vcmp, // the same for floats; imm: 0 equal, 1 less, 2 less or equal
+    vandn, // d <- ~a & b
+    vblend, // d <- b where the register imm is set, else a (AVX)
     splat, // d <- lowest lane of a
     extract_half, // d <- upper 16 bytes of a
     shuffle, // d <- a shuffled by imm (pshufd)
@@ -265,6 +278,24 @@ fn E(comptime Sink: type) type {
             return null;
         }
 
+        /// Brings (value, location) pairs to their places; the last step is left to `flush`. Those
+        /// in memory first: a copy to memory may need the register of an indirect call's target.
+        fn places(e: *Self, pairs: []const u32, base: u8, off: i32) !void {
+            for (0..2) |regs| {
+                var k: usize = 0;
+                while (k < pairs.len) : (k += 2) {
+                    const loc: ir.Loc = @bitCast(pairs[k + 1]);
+                    if ((loc.kind == .stack) != (regs == 0)) continue;
+                    const ty = e.f.insts[pairs[k]].ty;
+                    if (regs == 0)
+                        try e.move(.{ .mem = .{ .base = base, .disp = off + @as(i32, @intCast(loc.n)) } }, pairs[k], ty)
+                    else
+                        try e.move(.{ .reg = ra.locReg(pairs[k + 1]) }, pairs[k], spillTy(ty));
+                }
+                if (regs == 0) try e.flush();
+            }
+        }
+
         /// The copies that phis of `t` want on the edge from `b`.
         fn edge(e: *Self, b: B, t: B) Error!void {
             const f = e.f;
@@ -434,6 +465,42 @@ fn E(comptime Sink: type) type {
                 .fdiv => try e.fbinary(.fdiv, i, d),
                 .fmin => try e.fbinary(.fmin, i, d),
                 .fmax => try e.fbinary(.fmax, i, d),
+                .smin => try e.fbinary(.vmins, i, d),
+                .smax => try e.fbinary(.vmaxs, i, d),
+                .umin => try e.fbinary(.vminu, i, d),
+                .umax => try e.fbinary(.vmaxu, i, d),
+                .mask => {
+                    const float = i.ty.isFloat();
+                    const op: Op = if (float) .vcmp else if (i.cc == .eq) .vcmpeq else .vcmpgt;
+                    const k: i64 = switch (i.cc) {
+                        .eq => 0,
+                        .ult => if (float) 1 else return error.Unsupported,
+                        .ule => if (float) 2 else return error.Unsupported,
+                        .sgt => if (float) return error.Unsupported else 0,
+                        else => return error.Unsupported,
+                    };
+                    var a = try e.reg(i.a);
+                    const b = try e.reg(i.b);
+                    if (!e.conf.feat.avx) {
+                        if (b == d and d != a) return error.Unsupported;
+                        try e.copy(i.ty, d, a);
+                        a = d;
+                    }
+                    try e.out(.{ .op = op, .ty = i.ty, .d = d, .a = a, .b = .{ .reg = b }, .imm = k });
+                },
+                .blend => {
+                    const m = try e.reg(i.a);
+                    const b = try e.reg(i.b);
+                    const c = try e.reg(i.c);
+                    if (e.conf.feat.avx) return e.out(.{ .op = .vblend, .ty = i.ty, .d = d, .a = c, .b = .{ .reg = b }, .imm = m });
+                    if (d == m) return error.Unsupported;
+                    const t = ra.scratch_mem;
+                    try e.copy(i.ty, t, m);
+                    try e.out(.{ .op = .vandn, .ty = i.ty, .d = t, .a = t, .b = .{ .reg = c } });
+                    try e.copy(i.ty, d, b);
+                    try e.out(.{ .op = .vand, .ty = i.ty, .d = d, .a = d, .b = .{ .reg = m } });
+                    try e.out(.{ .op = .vor, .ty = i.ty, .d = d, .a = d, .b = .{ .reg = t } });
+                },
                 .fma => {
                     try e.copy(i.ty, d, try e.reg(i.a));
                     try e.out(.{ .op = .fma213, .ty = i.ty, .d = d, .a = try e.reg(i.b), .b = .{ .reg = try e.reg(i.c) } });
@@ -536,14 +603,7 @@ fn E(comptime Sink: type) type {
                 .spill => try e.one(.{ .d = .{ .mem = e.slotMem(e.r.slot[i.aux], 0) }, .s = .{ .reg = try e.reg(i.a) }, .ty = spillTy(i.ty) }),
                 .call => {
                     const c = f.call(v);
-                    const ar = f.args(v);
-                    var k: usize = 0;
-                    while (k < ar.len) : (k += 2) {
-                        const loc: ir.Loc = @bitCast(ar[k + 1]);
-                        const ty = f.insts[ar[k]].ty;
-                        const to: Place = if (loc.kind == .stack) .{ .mem = .{ .base = ra.rsp, .disp = @intCast(loc.n) } } else .{ .reg = ra.locReg(ar[k + 1]) };
-                        try e.move(to, ar[k], if (loc.kind == .stack) ty else spillTy(ty));
-                    }
+                    try e.places(f.args(v), ra.rsp, 0);
                     if (i.a != none) try e.move(.{ .reg = ra.scratch_gp }, i.a, .i64);
                     try e.flush();
                     if (i.a != none) try e.out(.{ .op = .call_reg, .a = ra.scratch_gp }) else try e.out(.{ .op = .call_sym, .aux = i.aux });
@@ -573,15 +633,14 @@ fn E(comptime Sink: type) type {
                 },
                 .br => {},
                 .ret => {
-                    const ar = f.rets(v);
-                    var k: usize = 0;
-                    while (k < ar.len) : (k += 2) try e.move(.{ .reg = ra.locReg(ar[k + 1]) }, ar[k], spillTy(f.insts[ar[k]].ty));
+                    // The results, or the arguments of a tail call: on the stack, where ours came.
+                    try e.places(f.rets(v), ra.rbp, 16);
                     try e.flush();
-                    try e.out(.{ .op = .ret });
+                    try e.out(.{ .op = .ret, .imm = i.imm, .aux = if (i.imm == 1) i.info else none, .a = if (i.imm == 2) ra.scratch_gp else ra.no_reg });
                 },
                 .unreach => {},
                 .trap => try e.out(.{ .op = .ud2 }),
-                .brcc => {},
+                .brcc, .table => {},
                 else => return error.Unsupported,
             }
         }
@@ -768,6 +827,21 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             try e.inst(v);
         }
         const t = &f.insts[f.term(b)];
+        if (t.op == .table) {
+            const to = f.succs(b);
+            for (to) |q| {
+                const p = f.blocks[q].first;
+                if (p != none and f.insts[p].op == .phi) return error.Unsupported;
+            }
+            if (t.ty != .i64) return error.Unsupported;
+            const list = f.entries(f.term(b));
+            const a = try e.reg(t.a);
+            try e.out(.{ .op = .cmp, .ty = .i64, .a = a, .b = .{ .imm = @intCast(list.len) } });
+            try e.out(.{ .op = .jcc, .cc = .uge, .aux = fwd[to[0]] });
+            try e.out(.{ .op = .jump_table, .a = a, .imm = @intCast(list.len) });
+            for (list) |x| try e.out(.{ .op = .jump_entry, .aux = fwd[to[x]] });
+            continue;
+        }
         if (t.op != .br and t.op != .brcc) continue;
         var next: B = none;
         for (f.rpo[i + 1 .. f.nr]) |n| if (fwd[n] == n) {

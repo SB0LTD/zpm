@@ -33,12 +33,12 @@ the call and the function). `inline.sig` adds those of a body it copies when `Bo
 | `inline.sig` | puts a callee's body in place of a call; the front end decides which |
 | `mem2reg.sig` | stack slots, and the fields of structs in them, become values |
 | `simplify.sig` | constants, algebra, divisions by constants as multiplications, repeated work, loads already known (also from before a branch or a loop that does not touch them), copies seen through, branches with known results, small branches to selects, minimum and maximum of floats |
-| `loops.sig` | loop rotation, moving fixed work out of loops |
-| `vector.sig` | counting loops over arrays run on 16 or 32 byte vectors, with overlap checked at run time |
+| `loops.sig` | loop rotation, moving fixed work out of loops, products of a counter as counters of their own, values that one round leaves in memory for the next kept in registers |
+| `vector.sig` | counting loops over arrays run on 16 or 32 byte vectors, with overlap checked at run time; choices between two values become masks (`Options.masks`), sums, minima and maxima are gathered per lane |
 | `select.sig` | x86-64: addressing modes, operations on memory, compare and branch |
 | `regalloc.sig` | registers by weight over live ranges, for both processors; a loop's variable and its next value share one; spilling |
 | `emit.sig` | block layout, parallel moves; x86-64: frame, instructions |
-| `arm64.sig` | ARM64: addresses and constants made to fit, selection, frame, pairs of loads and stores, instructions |
+| `arm64.sig` | ARM64: addresses and constants made to fit, selection (an index may be the lower half of a register), accesses that touch moved together, frame, `ldp`/`stp`, pre- and post-increment, instructions |
 | `arm64_asm.sig` | ARM64: encoding |
 | `riscv64.sig` | RISC-V, 64 bits: selection, atomics, frame, instructions; a sink that shortens and lengthens branches. No vectors |
 | `riscv64_asm.sig` | RISC-V: encoding, 32 and 16 bits (RV64GC, Zba, Zbb, Zbs) |
@@ -59,8 +59,12 @@ for into calls, driven by what the processor says it can do (`Ctx.Can`):
   `Air.Legalize`.
 - Inline assembly is a `.call` whose symbol is `Sym.assembly`: arguments and results in the
   registers that the constraints name, or free ones of `AsmRegisters`, and the clobbers of the
-  text as the call's. The processor writes the text where the call would be. Up to two outputs,
-  each in a register.
+  text as the call's. The processor writes the text where the call would be. A processor
+  that sets `AsmRegisters.memory` gets operands in memory as `reg.mem`: the register holds their
+  address. One that sets `saves` gets more than two outputs: after the text it stores those with
+  `reg.save` that far behind the address in the register `Assembly.save_at`.
+- Atomics of 16 bytes are `Sym.cas16` on x86-64 (`lock cmpxchg16b`) and calls of compiler_rt
+  (`__atomic_*_16`) elsewhere, the same as the older ARM64 backend makes.
 - `@breakpoint` is a call of `Sym.breakpoint` that changes no register.
 - A thread-local variable is the address of `Sym.tls`; the processor adds what its system needs.
 - In a function with the calling convention `naked` the processor writes no prologue.
@@ -83,6 +87,13 @@ A processor describes them in two places of the front end:
 `@cVaArg` asks the same `convention` where a lone variable argument of the type would be, so
 arguments passed by address and structures in several registers need nothing more.
 
+### Tail calls
+
+`Ctx.tail` is the register in which a processor takes the target of an indirect tail call; null:
+calls that must be tail calls are refused. In the IR such a call is a `ret` with `imm` 1 or 2 whose
+pairs are the arguments (ir.sig). It needs no more room on the stack than this function's own
+arguments took, and no argument in this function's frame; anything else is refused with the reason.
+
 ### Error return traces
 
 `Ctx.trace` names the register that the address of the trace travels in, between functions with the
@@ -96,6 +107,15 @@ support traces.
 | `bpf.sig`, `bpf_asm.sig` | BPF (Solana's sBPF version 3 and the Linux kernel's eBPF): selection for ten registers and two operands, output, encoding, decoding |
 | `softfloat.sig` | processors without floating point: f32 and f64 become integers, their operations calls of compiler_rt |
 
+## Branches with many successors
+
+`table` ends a block with an index and a list of entries, each the number of one of its successors;
+an index past the last entry goes to successor 0. Successors of such a block are not in
+`Block.succ`: ask `Func.succs`, which knows every block. A processor file says `Options.tables` when
+it can emit one. For all others `switches.lower` makes comparisons of it before anything else runs,
+so they never see the operation. x86-64 emits `jump_table` and one `jump_entry` per entry, which the
+sink turns into a table of addresses or a row of jumps; ARM64 jumps into a row of `b`.
+
 ## Tests
 
 `testing.sig` writes random programs, runs them in an interpreter as written, again after every
@@ -107,7 +127,7 @@ on memory and on every call. Every program goes through both processors. `sig bu
 ## Not there yet
 
 - Other processors than x86-64, ARM64 and 64-bit RISC-V.
-- Vector shifts by amounts that differ, vector comparisons, minimum/maximum of integers; vector
-  loops with more than one block.
-- Jump tables: a block has two successors, so a `switch` is a tree of comparisons.
-- 128-bit values: the front end splits an integer into two halves. There is no 16-byte atomic.
+- Vector shifts by amounts that differ; comparisons in vector loops of elements of another size
+  than the values they choose; vector loops with more than one block.
+- 128-bit values in the IR: the front end splits an integer into two halves. A 16-byte atomic is a call
+  (`Sym.cas16` or compiler_rt).
