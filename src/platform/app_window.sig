@@ -1357,7 +1357,12 @@ fn cursorHandle(c: Cursor) w32.HCURSOR {
         .wait => 32650,
         .none => return null,
     };
-    return w32.LoadCursorW(null, @ptrFromInt(id));
+    // A number in the place of a name (MAKEINTRESOURCE). It is no address:
+    // the odd ones, such as the hand's, can not be a pointer to UTF-16.
+    const by_number = struct {
+        extern "user32" fn LoadCursorW(?w32.HINSTANCE, usize) callconv(.c) w32.HCURSOR;
+    };
+    return by_number.LoadCursorW(null, id);
 }
 
 fn keyOf(vk: u8, scan: u8, extended: bool) input.Key {
@@ -1802,6 +1807,10 @@ test "a window: size, resize edges, areas, minimum size, placement" {
     try testing.expect(w32.GetSystemMetrics(0) > 0);
     // It never took the keyboard.
     try testing.expect(!w.focused and !T.second.focused);
+}
+
+test "Windows has every shape of the pointer" {
+    for (std.enums.values(Cursor)) |c| try std.testing.expect((cursorHandle(c) != null) == (c != .none));
 }
 
 test "a letter is the one that is typed, wherever its key lies" {
