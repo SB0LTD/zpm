@@ -642,9 +642,18 @@ const Gen = struct {
     fn place(g: *Gen, ty: Ty) ir.Error!struct { a: V, i: V, s: u8, o: i64 } {
         if (g.r.boolean()) return .{ .a = g.glob, .i = none, .s = 0, .o = g.r.uintLessThan(u32, (globals - 32) / ty.size()) * ty.size() };
         const x = try g.expr(.i64, 0);
-        const m = try g.add(.{ .op = .@"and", .ty = .i64, .a = x, .b = try g.con(.i64, 15) });
+        var m = try g.add(.{ .op = .@"and", .ty = .i64, .a = x, .b = try g.con(.i64, 15) });
+        var from: i64 = 0;
+        if (g.r.uintLessThan(u32, 3) == 0) {
+            // An index of 32 bits, below zero now and then.
+            const k = try g.add(.{ .op = .@"and", .ty = .i32, .a = try g.expr(.i32, 0), .b = try g.con(.i32, 15) });
+            const y = try g.add(.{ .op = .sub, .ty = .i32, .a = k, .b = try g.con(.i32, 2) });
+            const signed = g.r.boolean();
+            if (signed) from = 16;
+            m = try g.add(.{ .op = if (signed) .sext else .zext, .ty = .i64, .from = .i32, .a = if (signed) y else k });
+        }
         const sc: u8 = @intCast(@min(@ctz(ty.size()), 3));
-        return .{ .a = g.glob, .i = m, .s = sc, .o = g.r.uintLessThan(u32, 8) * 8 };
+        return .{ .a = g.glob, .i = m, .s = sc, .o = from + g.r.uintLessThan(u32, 8) * 8 };
     }
     fn cond(g: *Gen, d: u32) ir.Error!V {
         const ty = ([_]Ty{ .i8, .i16, .i32, .i64, .f32, .f64 })[g.r.uintLessThan(usize, 6)];
@@ -1139,7 +1148,15 @@ const Cpu64 = struct {
         c.f = if (a != a or b != b) .{ false, false, true, true } else .{ a < b, a == b, a >= b, false };
     }
     fn address(c: *const Cpu64, m: *const as.M) i64 {
-        return c.at(m.a) +% m.imm +% (if (m.b == 31) 0 else @as(i64, @bitCast(c.r[m.b][0])) << @intCast(m.shift));
+        return c.at(m.a) +% m.imm +% (if (m.b == 31) 0 else c.extended(m));
+    }
+    fn extended(c: *const Cpu64, m: *const as.M) i64 {
+        const x: i64 = @bitCast(c.r[m.b][0]);
+        return switch (m.ext) {
+            .none => x,
+            .uxtw => ir.zeroExtend(x, 32),
+            .sxtw => ir.signExtend(x, 32),
+        } << @intCast(m.shift);
     }
 };
 
@@ -1218,7 +1235,7 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
                     else => c.compare(w, mask(.{ a & y, 0, 0, 0 }, w)[0], 0, false),
                 }
             },
-            .add_ext => try c.setSp(i.d, .i64, @as(u64, @bitCast(c.at(i.a))) +% c.x(i.b, .i64)[0]),
+            .add_ext => try c.setSp(i.d, .i64, @bitCast(c.at(i.a) +% (if (i.b == 31) 0 else c.extended(i)))),
             .madd => try c.set(i.d, w, c.x(i.c, w)[0] +% c.x(i.a, w)[0] *% c.x(i.b, w)[0]),
             .msub => try c.set(i.d, w, c.x(i.c, w)[0] -% c.x(i.a, w)[0] *% c.x(i.b, w)[0]),
             .umull => try c.set(i.d, .i64, c.x(i.a, .i32)[0] * c.x(i.b, .i32)[0]),
@@ -1259,6 +1276,16 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
             },
             .ldrs => try c.set(i.d, i.from, @bitCast(ir.signExtend(@bitCast((try c.m.load(c.address(i), ty))[0]), ty.bits()))),
             .str => try c.m.store(c.address(i), ty, if (i.d == 31) zero else c.r[i.d]),
+            .ldr_pre, .str_pre, .ldr_post, .str_post => {
+                if (i.d == i.a or i.a == 31) return error.BadRegister;
+                const to = c.at(i.a) +% i.imm;
+                const o = if (i.op == .ldr_pre or i.op == .str_pre) to else c.at(i.a);
+                if (i.op == .str_pre or i.op == .str_post) try c.m.store(o, ty, if (i.d == 31) zero else c.r[i.d]) else {
+                    const v = try c.m.load(o, ty);
+                    if (ty.isSse()) try c.setV(i.d, ty, v) else try c.set(i.d, .i64, v[0]);
+                }
+                try c.set(i.a, .i64, @bitCast(to));
+            },
             .ldp, .stp, .stp_pre, .ldp_post => {
                 if (i.op == .stp_pre) try c.setSp(i.a, .i64, @bitCast(c.at(i.a) + i.imm));
                 const at = c.at(i.a) + if (i.op == .ldp or i.op == .stp) i.imm else 0;

@@ -30,7 +30,7 @@ can retry or take another way.
 | `select.sig` | x86-64: addressing modes, operations on memory, compare and branch |
 | `regalloc.sig` | registers by weight over live ranges, for both processors; a loop's variable and its next value share one; spilling |
 | `emit.sig` | block layout, parallel moves; x86-64: frame, instructions |
-| `arm64.sig` | ARM64: addresses and constants made to fit, selection, frame, pairs of loads and stores, instructions |
+| `arm64.sig` | ARM64: addresses and constants made to fit, selection (an index may be the lower half of a register), accesses that touch moved together, frame, `ldp`/`stp`, pre- and post-increment, instructions |
 | `arm64_asm.sig` | ARM64: encoding |
 
 ## What the front end does without new operations
