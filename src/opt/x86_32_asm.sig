@@ -63,6 +63,13 @@ pub const How = enum(u8) {
     import,
     /// A thread-local variable at a fixed distance from gs:0.
     tls_gs,
+    /// The same, but the dynamic loader knows the distance: from the global offset table, which is at
+    /// a constant address (`tls_ie`) or found from the code (`tls_ie_pic`).
+    tls_ie,
+    tls_ie_pic,
+    /// A thread-local variable of any module, by a call of C's `___tls_get_addr`: only for
+    /// `.call_sym`. The address is in eax then, and ecx, edx and the vector registers are lost.
+    tls_gd,
     /// A thread-local variable of a Windows program: fs:[2Ch], `_tls_index`, its place in .tls.
     tls_fs,
 };
@@ -119,7 +126,7 @@ pub const Op = enum(u8) {
     // control
     jmp, // aux: block
     jcc,
-    call_sym, // aux: symbol, how
+    call_sym, // aux: symbol, how; d: a free register if it is `.got`
     call, // b: reg or mem
     ret, // imm: bytes of arguments to take off
     ud2,
@@ -207,6 +214,14 @@ pub const Ref = struct {
         gotpc,
         /// S + A - the thread pointer
         tls_gs,
+        /// the address of the table's entry with that distance
+        tls_ie,
+        /// the distance of that entry from the table, + A
+        tls_got,
+        /// the distance from the table of the two entries that `___tls_get_addr` reads, + A
+        tls_gd,
+        /// like `got`, of the function `___tls_get_addr`
+        tls_call,
         /// the address of the pointer to the DLL's symbol
         import,
         /// the address of the variable `_tls_index`
@@ -219,7 +234,7 @@ pub const Ref = struct {
 pub const Bytes = struct {
     b: [48]u8 = undefined,
     n: usize = 0,
-    refs: [2]Ref = undefined,
+    refs: [3]Ref = undefined,
     nr: usize = 0,
 
     pub fn slice(e: *const Bytes) []const u8 {
@@ -281,6 +296,16 @@ pub const Bytes = struct {
     fn far(e: *Bytes, d: u32, base: u32, kind: Ref.Kind, sym: u32, addend: i64) error{Unsupported}!void {
         e.byte(0x80 | (d << 3) | base);
         try e.ref(kind, sym, addend);
+    }
+    /// The register becomes the address of the global offset table.
+    fn table(e: *Bytes, d: u32) error{Unsupported}!void {
+        // call to the next instruction; pop: where that is.
+        e.byte(0xe8);
+        e.word(0);
+        e.byte(0x58 + d);
+        // The field is 3 bytes behind the address that was popped.
+        e.byte(0x8d);
+        try e.far(d, d, .gotpc, none, 3);
     }
     /// [a place the linker knows]
     fn at(e: *Bytes, d: u32, kind: Ref.Kind, sym: u32, addend: i64) error{Unsupported}!void {
@@ -586,6 +611,21 @@ pub fn encode(m: M) error{Unsupported}!Bytes {
                 e.byte(0xff);
                 try e.at(2, .import, m.aux, 0);
             },
+            // The stubs of position-independent code want the table's address in ebx: without them.
+            .got => {
+                const d = try general(m.d, .i32);
+                try e.table(d);
+                e.byte(0xff);
+                try e.far(2, d, .got, m.aux, 0);
+            },
+            .tls_gd => {
+                try e.table(ecx);
+                // In this form linkers know the sequence.
+                e.byte(0x8d);
+                try e.far(eax, ecx, .tls_gd, m.aux, 0);
+                e.byte(0xff);
+                try e.far(2, ecx, .tls_call, none, 0);
+            },
             else => {
                 e.byte(0xe8);
                 try e.ref(.call, m.aux, -4);
@@ -606,24 +646,37 @@ pub fn encode(m: M) error{Unsupported}!Bytes {
         .probe => e.code(&.{ 0x81, 0xec, 0x00, 0x10, 0x00, 0x00, 0x85, 0x24, 0x24, 0x3b, @intCast(0xe0 | try general(m.d, .i32)), 0x75, 0xf3 }),
         .sym => {
             const d = try general(m.d, .i32);
-            // call to the next instruction; pop: where that is.
-            if (m.how == .relative or m.how == .got) {
-                e.byte(0xe8);
-                e.word(0);
-                e.byte(0x58 + d);
-                e.byte(0x8d);
-            }
             switch (m.how) {
                 .absolute => {
                     e.byte(0xb8 + d);
                     try e.ref(.abs, m.aux, m.imm);
                 },
-                // The field is 3 bytes behind the address that was popped.
-                .relative => try e.far(d, d, .rel, m.aux, m.imm + 3),
+                .relative => {
+                    // As in `Bytes.table`.
+                    e.byte(0xe8);
+                    e.word(0);
+                    e.byte(0x58 + d);
+                    e.byte(0x8d);
+                    try e.far(d, d, .rel, m.aux, m.imm + 3);
+                },
                 .got => {
-                    try e.far(d, d, .gotpc, none, 3);
+                    try e.table(d);
                     e.byte(0x8b);
                     try e.far(d, d, .got, m.aux, 0);
+                },
+                .tls_gd => return error.Unsupported,
+                .tls_ie, .tls_ie_pic => {
+                    if (m.how == .tls_ie_pic) try e.table(d);
+                    e.byte(0x8b);
+                    if (m.how == .tls_ie_pic) try e.far(d, d, .tls_got, m.aux, 0) else try e.at(d, .tls_ie, m.aux, 0);
+                    // The flags stay as they are, so there is no addition from memory.
+                    const t: u32 = if (d == eax) ecx else eax;
+                    e.byte(0x50 + t);
+                    e.code(&.{ 0x65, 0x8b });
+                    try e.rm(t, .{ .mem = .{} });
+                    e.byte(0x8d);
+                    try e.rm(d, .{ .mem = .{ .base = @intCast(d), .index = @intCast(t), .disp = std.math.cast(i32, m.imm) orelse return error.Unsupported } });
+                    e.byte(0x58 + t);
                 },
                 .import => {
                     e.byte(0x8b);
@@ -1064,6 +1117,22 @@ test "addresses of symbols" {
     // mov eax, gs:[0]; lea eax, [eax + distance]
     const gs = try encode(.{ .op = .sym, .d = eax, .aux = 7, .how = .tls_gs });
     try std.testing.expectEqualSlices(u8, &.{ 0x65, 0x8b, 0x05, 0, 0, 0, 0, 0x8d, 0x80, 0, 0, 0, 0 }, gs.slice());
+    // mov ecx, [entry]; push eax; mov eax, gs:[0]; lea ecx, [ecx + eax + 4]; pop eax
+    const ie = try encode(.{ .op = .sym, .d = ecx, .aux = 7, .how = .tls_ie, .imm = 4 });
+    try std.testing.expectEqualSlices(u8, &.{ 0x8b, 0x0d, 0, 0, 0, 0, 0x50, 0x65, 0x8b, 0x05, 0, 0, 0, 0, 0x8d, 0x4c, 0x01, 0x04, 0x58 }, ie.slice());
+    try std.testing.expectEqual(Ref{ .at = 2, .sym = 7, .kind = .tls_ie, .addend = 0 }, ie.refs[0]);
+    const pie = try encode(.{ .op = .sym, .d = eax, .aux = 7, .how = .tls_ie_pic });
+    try std.testing.expectEqualSlices(u8, &.{ 0xe8, 0, 0, 0, 0, 0x58, 0x8d, 0x80, 0, 0, 0, 0, 0x8b, 0x80, 0, 0, 0, 0, 0x51, 0x65, 0x8b, 0x0d, 0, 0, 0, 0, 0x8d, 0x04, 0x08, 0x59 }, pie.slice());
+    try std.testing.expectEqual(Ref{ .at = 14, .sym = 7, .kind = .tls_got, .addend = 0 }, pie.refs[1]);
+    // call +0; pop ecx; lea ecx, [ecx + table]; lea eax, [ecx + entries]; call [ecx + function]
+    const gd = try encode(.{ .op = .call_sym, .aux = 7, .how = .tls_gd });
+    try std.testing.expectEqualSlices(u8, &.{ 0xe8, 0, 0, 0, 0, 0x59, 0x8d, 0x89, 0, 0, 0, 0, 0x8d, 0x81, 0, 0, 0, 0, 0xff, 0x91, 0, 0, 0, 0 }, gd.slice());
+    try std.testing.expectEqual(3, gd.nr);
+    try std.testing.expectEqual(Ref{ .at = 20, .sym = none, .kind = .tls_call, .addend = 0 }, gd.refs[2]);
+    const through = try encode(.{ .op = .call_sym, .aux = 7, .how = .got, .d = edx });
+    try std.testing.expectEqualSlices(u8, &.{ 0xe8, 0, 0, 0, 0, 0x5a, 0x8d, 0x92, 0, 0, 0, 0, 0xff, 0x92, 0, 0, 0, 0 }, through.slice());
+    try std.testing.expectEqual(Ref{ .at = 14, .sym = 7, .kind = .got, .addend = 0 }, through.refs[1]);
+    try std.testing.expectError(error.Unsupported, encode(.{ .op = .call_sym, .aux = 7, .how = .got }));
     // mov edx, fs:[2Ch]; push eax; mov eax, [_tls_index]; mov edx, [edx + 4 * eax]; pop eax; lea edx, [edx + place]
     const fs = try encode(.{ .op = .sym, .d = edx, .aux = 7, .how = .tls_fs });
     try std.testing.expectEqualSlices(u8, &.{ 0x64, 0x8b, 0x15, 0x2c, 0, 0, 0, 0x50, 0x8b, 0x05, 0, 0, 0, 0, 0x8b, 0x14, 0x82, 0x58, 0x8d, 0x92, 0, 0, 0, 0 }, fs.slice());
