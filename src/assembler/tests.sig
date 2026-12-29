@@ -945,6 +945,41 @@ test "SPARC" {
     for ([_][]const u8{ "add %o0,%o1", "add %o0,4096,%o0", "mov %q1,%o0", "faddd %f0,%f1,%f2", "ldd [%o0],%o1", "sll %o0,32,%o0", "b .+2", "bne %fcc0,.", "vis %o0", "cas [%o0+8],%o1,%o2" }) |x| try refused(x, sparc);
 }
 
+const sparc32: Target = .{ .arch = .sparc, .format = .elf };
+
+test "SPARC of 32 bits" {
+    const all = [_]struct { []const u8, []const u8 }{
+        .{ "save %sp,-96,%sp", "\x9d\xe3\xbf\xa0" },
+        .{ "bne .+8", "\x12\x80\x00\x02" },
+        .{ "bleu,a .+8", "\x28\x80\x00\x02" },
+        .{ "fbue .+8", "\x15\x80\x00\x02" },
+        .{ "unimp 12", "\x00\x00\x00\x0c" },
+        .{ "jmp %i7+12", "\x81\xc7\xe0\x0c" },
+        .{ "umul %o0,%o1,%o0", "\x90\x52\x00\x09" },
+        .{ "udiv %o0,%o1,%o0", "\x90\x72\x00\x09" },
+        .{ "rd %y,%o1", "\x93\x40\x00\x00" },
+        .{ "wr %g0,%o0,%y", "\x81\x80\x00\x08" },
+        .{ "ldstub [%sp-1],%g0", "\xc0\x6b\xbf\xff" },
+        .{ "swap [%o0],%o1", "\xd2\x7a\x00\x00" },
+        .{ "casa [%o0] 10,%o1,%o2", "\xd5\xe2\x01\x49" },
+        .{ "ldd [%fp-8],%o0", "\xd0\x1f\xbf\xf8" },
+        .{ "std %f0,[%sp+72]", "\xc1\x3b\xa0\x48" },
+        .{ "ta 0x10", "\x91\xd0\x20\x10" },
+        .{ ".word 1; .nword 2; .half 3", "\x00\x00\x00\x01\x00\x00\x00\x02\x00\x03" },
+    };
+    for (all) |x| try expectBytes(x[1], x[0], sparc32);
+    try expectKinds(&.{
+        .{ "ba,a x", 8, 0 },
+        .{ "call x", 7, 0 },
+        .{ "ld [%o0+%lo(x)],%o0", 12, 0 },
+        .{ ".word x", 3, 0 },
+        .{ ".word x-.", 6, 0 },
+        .{ "sethi %tie_hi22(x),%o0", 67, 0 },
+        .{ "ld [%o0+%o1],%o0,%tie_ld(x)", 69, 0 },
+    }, sparc32);
+    _ = try whole("f: .cfi_startproc; save %sp,-96,%sp; .cfi_window_save; .cfi_register 15,31; .cfi_def_cfa_register 30; call g; nop; unimp 8; jmp %i7+12; restore; .cfi_endproc; .word f", .{ .arch = .sparc, .format = .elf, .v8plus = true });
+}
+
 const avr_elf: Target = .{ .arch = .avr, .format = .elf };
 
 test "AVR" {

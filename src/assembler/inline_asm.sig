@@ -192,7 +192,7 @@ const Expander = struct {
                 .loongarch64 => try x.loongarchOperand(q, m),
                 .arm, .thumb => try x.arm32Operand(q, m),
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => try x.ppcOperand(q, m),
-                .sparc64 => try x.sparcOperand(q, m),
+                .sparc64, .sparc => try x.sparcOperand(q, m),
                 .avr => try x.avrOperand(q, m),
                 .m68k => try x.m68kOperand(q, m),
             }
