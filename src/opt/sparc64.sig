@@ -344,6 +344,7 @@ fn adds(x: i64) bool {
 /// Every address and constant becomes one an instruction can hold, and what the processor
 /// does not have becomes what it has.
 fn legal(f: *Func, conf: Config) Error!void {
+    if (conf.small()) try halves(f);
     for (f.rpo[0..f.nr]) |b| {
         var known: Known = .{};
         var v = f.blocks[b].first;
@@ -468,6 +469,33 @@ fn doubles(f: *Func, v: V) Error!void {
             new[n + 1] = ir.Loc.gp(@intCast(g + half));
             n += 2;
         }
+    }
+}
+/// The same for this function's own parameters: two of 32 bits each, and behind all of them the f64.
+fn halves(f: *Func) Error!void {
+    if (f.nr == 0) return;
+    var last: V = none;
+    var v = f.blocks[f.rpo[0]].first;
+    while (v != none and f.insts[v].op == .param) : (v = f.insts[v].next) last = v;
+    if (last == none) return;
+    const end = f.insts[last].next;
+    v = f.blocks[f.rpo[0]].first;
+    while (v != end) {
+        const next = f.insts[v].next;
+        defer v = next;
+        if (!inTwo(f, v, f.insts[v].aux)) continue;
+        const g = @as(ir.Loc, @bitCast(f.insts[v].aux)).n;
+        if (g >= as.o0 + 5) return error.Unsupported;
+        const high = try f.before(v, .{ .op = .param, .ty = .i32, .aux = ir.Loc.gp(@intCast(g)) });
+        const low = try f.before(v, .{ .op = .param, .ty = .i32, .aux = ir.Loc.gp(@intCast(g + 1)) });
+        f.unlink(v);
+        const i = &f.insts[v];
+        i.op = .pack;
+        i.from = .i32;
+        i.a = low;
+        i.b = high;
+        i.aux = 0;
+        if (end == none) f.linkLast(f.rpo[0], v) else f.linkBefore(end, v);
     }
 }
 fn inTwo(f: *const Func, x: V, loc: u32) bool {
