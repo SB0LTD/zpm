@@ -162,6 +162,7 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
         .arm, .thumb => 40,
         .riscv64, .riscv32 => 243,
         .s390x => 22,
+        .sparc64 => 43,
     };
     const word: usize = if (wide) 8 else 4;
     const n = out.sections.len;

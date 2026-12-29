@@ -759,3 +759,76 @@ test "s390x" {
     _ = try whole("f: .cfi_startproc; stmg %r11,%r15,88(%r15); .cfi_offset %r14,-48; aghi %r15,-160; .cfi_def_cfa_offset 320; jne f; brasl %r14,g@PLT; br %r14; .cfi_endproc; .align 8; x: .quad f", z64);
     for ([_][]const u8{ "lgr %r1", "lgr %r16,%r1", "la %r1,4096(%r2)", "aghi %r1,40000", "j .+1", "mvc 0(257,%r1),0(%r2)", "vl %v0,0(%r1)" }) |x| try refused(x, z64);
 }
+
+const sparc: Target = .{ .arch = .sparc64, .format = .elf };
+
+test "SPARC" {
+    const all = [_]struct { []const u8, []const u8 }{
+        .{ "save %sp,-176,%sp", "\x9d\xe3\xbf\x50" },
+        .{ "ret", "\x81\xc7\xe0\x08" },
+        .{ "retl", "\x81\xc3\xe0\x08" },
+        .{ "restore", "\x81\xe8\x00\x00" },
+        .{ "nop", "\x01\x00\x00\x00" },
+        .{ "mov %i0,%o0", "\x90\x10\x00\x18" },
+        .{ "mov 1, %g1 ! exit", "\x82\x10\x20\x01" },
+        .{ "add %o0,%o1,%o0", "\x90\x02\x00\x09" },
+        .{ "sub %i1, 192 + 2047, %o1", "\x92\x26\x68\xbf" },
+        .{ "sethi %hi(0x12345678),%g1", "\x03\x04\x8d\x15" },
+        .{ "or %g1,%lo(0x12345678),%o0", "\x90\x10\x62\x78" },
+        .{ "set 0x12345678,%g1", "\x03\x04\x8d\x15\x82\x10\x62\x78" },
+        .{ "cmp %o0,0", "\x80\xa2\x20\x00" },
+        .{ "bne,pt %xcc,.+8", "\x12\x68\x00\x02" },
+        .{ "bcs,pn %xcc, 1f; 1:", "\x0a\x60\x00\x01" },
+        .{ "brz,pt %o0,.+8", "\x02\xca\x00\x02" },
+        .{ "brnz %o1, .+8", "\x0a\xca\x40\x02" },
+        .{ "ba,a .-4", "\x30\xbf\xff\xff" },
+        .{ "fbe,a,pt %fcc1,.+8", "\x33\x58\x00\x02" },
+        .{ "cas [%o0],%o1,%o2", "\xd5\xe2\x10\x09" },
+        .{ "casa [%o0] #ASI_P,%o1,%o2", "\xd5\xe2\x10\x09" },
+        .{ "ldxa [%g1] 0x88,%o0", "\xd0\xd8\x51\x00" },
+        .{ "ldd [%sp+2175],%f0", "\xc1\x1b\xa8\x7f" },
+        .{ "ldx [%fp + 176 + 2047], %o4", "\xd8\x5f\xa8\xaf" },
+        .{ "stx %o0,[%g3-8]", "\xd0\x70\xff\xf8" },
+        .{ "clr [%o0+%o1]", "\xc0\x22\x00\x09" },
+        .{ "clr %o0", "\x90\x10\x00\x00" },
+        .{ "dec %o1", "\x92\x22\x60\x01" },
+        .{ "neg %o0", "\x90\x20\x00\x08" },
+        .{ "faddd %f0,%f2,%f4", "\x89\xa0\x08\x42" },
+        .{ "fmovd %f32,%f2", "\x85\xa0\x00\x41" },
+        .{ "fcmpd %fcc0,%f0,%f2", "\x81\xa8\x0a\x42" },
+        .{ "fmovdl %fcc0,%f2,%f0", "\x81\xa9\x00\x42" },
+        .{ "move %icc,1,%o0", "\x91\x64\x60\x01" },
+        .{ "movrz %o0,1,%o1", "\x93\x7a\x24\x01" },
+        .{ "srax %o0,63,%o0", "\x91\x3a\x30\x3f" },
+        .{ "t 0x6d", "\x91\xd0\x20\x6d" },
+        .{ "ta 5", "\x91\xd0\x20\x05" },
+        .{ "tne %xcc,6", "\x93\xd0\x30\x06" },
+        .{ "rd %pc,%g5", "\x8b\x41\x40\x00" },
+        .{ "rd %ccr,%g0", "\x81\x40\x80\x00" },
+        .{ "membar #StoreLoad", "\x81\x43\xe0\x02" },
+        .{ "membar #StoreLoad|#StoreStore", "\x81\x43\xe0\x0a" },
+        .{ "flushw", "\x81\x58\x00\x00" },
+        .{ "jmp %g4", "\x81\xc1\x00\x00" },
+        .{ "call %g2", "\x9f\xc0\x80\x00" },
+        .{ "illtrap 0", "\x00\x00\x00\x00" },
+        .{ ".word 1; .half 2; .byte 3; .xword 4; .uaxword 5", "\x00\x00\x00\x01\x00\x02\x03\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x05" },
+    };
+    for (all) |x| try expectBytes(x[1], x[0], sparc);
+    try expectKinds(&.{
+        .{ "call f", 7, 0 },
+        .{ "call f@PLT", 18, 0 },
+        .{ "sethi %hi(x),%o0", 9, 0 },
+        .{ "or %o0,%lo(x+4),%o0", 12, 4 },
+        .{ "sethi %pc22(_DYNAMIC-4),%o0", 17, -4 },
+        .{ "add %o0,%pc10(_DYNAMIC+4),%o0", 16, 4 },
+        .{ "sethi %got22(x),%o0", 15, 0 },
+        .{ "sethi %tle_hix22(x),%o0", 72, 0 },
+        .{ "xor %o0,%tle_lox10(x),%o0", 73, 0 },
+        .{ "bne %xcc,x", 41, 0 },
+        .{ "brz %o0,x", 40, 0 },
+        .{ ".xword x", 32, 0 },
+        .{ ".word x-.", 6, 0 },
+    }, sparc);
+    _ = try whole("f: .cfi_startproc; save %sp,-176,%sp; .cfi_window_save; .cfi_register 15,31; .cfi_def_cfa_register 30; bne f; nop; ldx [%l7+%o0],%o0,%gdop(main); ret; restore; .cfi_endproc; .align 8; x: .xword f; .type f,#function", sparc);
+    for ([_][]const u8{ "add %o0,%o1", "add %o0,4096,%o0", "mov %q1,%o0", "faddd %f0,%f1,%f2", "ldd [%o0],%o1", "sll %o0,32,%o0", "b .+2", "bne %fcc0,.", "vis %o0", "cas [%o0+8],%o1,%o2" }) |x| try refused(x, sparc);
+}

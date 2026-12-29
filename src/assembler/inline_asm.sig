@@ -187,6 +187,7 @@ const Expander = struct {
                 .aarch64 => try x.armOperand(q, m),
                 .riscv64, .riscv32 => try x.riscvOperand(q, m),
                 .s390x => try x.zOperand(q, m),
+                .sparc64 => try x.sparcOperand(q, m),
                 else => return x.fail("inline assembly for this processor is not supported", .{}),
             }
         }
@@ -407,6 +408,32 @@ const Expander = struct {
             .mem => |mem| {
                 if (m != 0 or mem.index.len > 0 or mem.base.len == 0 or mem.symbol.len > 0) return x.fail("this address is not supported", .{});
                 try x.print("{d}({s})", .{ mem.disp, mem.base });
+            },
+        }
+    }
+
+    // ----------------------------------------------------------------- SPARC
+
+    fn sparcOperand(x: *Expander, q: *const Operand, m: u8) Error!void {
+        switch (q.value) {
+            .label => |name| try x.put(name),
+            .imm => |v| switch (m) {
+                // A register or 0.
+                'r' => if (v == 0) try x.put("%g0") else return x.fail("the modifier 'r' needs a register or 0", .{}),
+                0 => try x.print("{d}", .{v}),
+                else => return x.fail("a number has no modifier '{c}'", .{m}),
+            },
+            .symbol => |s| try x.symbol(s.name, s.addend),
+            .reg => |name| switch (m) {
+                0, 'r' => try x.print("%{s}", .{name}),
+                else => return x.fail("a register has no modifier '{c}'", .{m}),
+            },
+            .mem => |mem| {
+                if (mem.base.len == 0 or mem.symbol.len > 0 or (mem.index.len > 0 and mem.disp != 0)) return x.fail("this address is not supported", .{});
+                if (m != 0) return x.fail("a place in memory has no modifier '{c}'", .{m});
+                if (mem.index.len > 0) {
+                    try x.print("[%{s}+%{s}]", .{ mem.base, mem.index });
+                } else try x.print("[%{s}+{d}]", .{ mem.base, mem.disp });
             },
         }
     }

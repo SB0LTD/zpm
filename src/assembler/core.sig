@@ -14,6 +14,7 @@ const x86 = @import("x86.sig");
 const arm64 = @import("arm64.sig");
 const riscv = @import("riscv.sig");
 const s390x = @import("s390x.sig");
+const sparc64 = @import("sparc64.sig");
 const cfi = @import("cfi.sig");
 const lines = @import("lines.sig");
 
@@ -245,6 +246,9 @@ pub const Fix = enum(u8) {
     z_disp20,
     z_imm16,
     z_imm32,
+    // SPARC; aux: the relocation, which says what field it is
+    v_abs,
+    v_pc,
 
     pub fn relative(f: Fix) bool {
         return switch (f) {
@@ -252,7 +256,7 @@ pub const Fix = enum(u8) {
             .x_rip32, .x_rip32_relax, .x_rip32_rex_relax, .x_call32, .x_jmp32, .x_rel8, .x_rel16 => true,
             .a_adrp, .a_adr, .a_b26, .a_bl26, .a_b19, .a_b14, .a_ldr19 => true,
             .r_branch, .r_jal, .r_call, .r_pcrel_hi20 => true,
-            .z_pc16dbl, .z_pc32dbl => true,
+            .z_pc16dbl, .z_pc32dbl, .v_pc => true,
             else => false,
         };
     }
@@ -721,6 +725,7 @@ pub const Asm = struct {
                 if (a.arch() == .aarch64 and try arm64.directive(a, w, &l)) return;
                 if (a.arch().isRiscv() and try riscv.directive(a, w, &l)) return;
                 if (a.arch() == .s390x and try s390x.directive(a, w, &l)) return;
+                if (a.arch() == .sparc64 and try sparc64.directive(a, w, &l)) return;
                 return a.unsupported("unknown directive '{s}'", .{w});
             }
             // Name .req register
@@ -752,6 +757,7 @@ pub const Asm = struct {
             .aarch64 => try arm64.instruction(a, w, l),
             .riscv64, .riscv32 => try riscv.instruction(a, w, l),
             .s390x => try s390x.instruction(a, w, l),
+            .sparc64 => try sparc64.instruction(a, w, l),
             .arm, .thumb => return a.unsupported("32-bit ARM instructions are not supported by this assembler yet", .{}),
         }
         if (!l.done()) return a.fail("unexpected '{s}' after the instruction", .{l.rest()});
@@ -2049,6 +2055,7 @@ pub const Asm = struct {
                         .aarch64 => arm64.nops(b),
                         .riscv64, .riscv32 => riscv.nops(b, a.rv_compressed),
                         .s390x => s390x.nops(b),
+                        .sparc64 => sparc64.nops(b),
                         else => @memset(b, 0),
                     } else {
                         const v: u64 = if (f.expr == none) 0 else @bitCast(a.constOf(f.expr) orelse 0);
@@ -2224,6 +2231,7 @@ pub const Asm = struct {
             .aarch64 => try arm64.relocation(a, kind, v.mod, a.aux_now),
             .riscv64, .riscv32 => try riscv.relocation(a, kind, v.mod),
             .s390x => try s390x.relocation(a, kind, v.mod),
+            .sparc64 => try sparc64.relocation(a, kind, v.mod, a.aux_now),
             else => return a.unsupported("no relocations for this processor", .{}),
         } };
     }
@@ -2234,6 +2242,7 @@ pub const Asm = struct {
             .aarch64 => arm64.dataReloc(a, kind, mod),
             .riscv64, .riscv32 => riscv.dataReloc(a, kind, mod),
             .s390x => s390x.dataReloc(a, kind, mod),
+            .sparc64 => sparc64.dataReloc(a, kind, mod),
             else => a.unsupported("no relocations for this processor", .{}),
         };
     }
@@ -2356,6 +2365,7 @@ pub const Asm = struct {
                 .aarch64 => try arm64.patch(a, f, b, x, mod),
                 .riscv64, .riscv32 => try riscv.patch(a, f, b, x, mod),
                 .s390x => try s390x.patch(a, f, b, x, mod),
+                .sparc64 => try sparc64.patch(a, f, b, x, mod),
                 else => return a.fail("the value cannot be put here", .{}),
             },
         }
@@ -2506,6 +2516,7 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
         .diag = diag,
         .comment = switch (t.arch) {
             .x86_64, .x86, .riscv64, .riscv32, .s390x => '#',
+            .sparc64 => '!',
             .aarch64 => if (t.format == .macho) ';' else 0,
             .arm, .thumb => '@',
         },
@@ -2515,6 +2526,7 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
     };
     if (t.format == .macho and (t.arch == .x86)) return a.unsupported("32-bit Mach-O is not supported", .{});
     if (t.format != .elf and t.arch == .s390x) return a.unsupported("s390x has only ELF", .{});
+    if (t.format != .elf and t.arch == .sparc64) return a.unsupported("SPARC has only ELF", .{});
     if (t.format != .elf and t.arch.isRiscv()) return a.unsupported("RISC-V has only ELF", .{});
     try directives.start(&a);
     return a;
