@@ -81,6 +81,9 @@ pub fn mapFile(io: std.Io, path: []const u8) !std.Io.File.MemoryMap {
 }
 
 test {
+    _ = device;
+    _ = @import("look.sig");
+    _ = @import("lora_part.sig");
     _ = sdxl.files;
     _ = sdxl.words;
     _ = sdxl.text;
