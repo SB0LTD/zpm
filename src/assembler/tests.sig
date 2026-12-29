@@ -110,6 +110,8 @@ test "x86-64 encodings" {
     };
     for (all) |x| try expectBytes(x[1], x[0], elf64);
     try expectBytes("\x55\x89\xe5\x8b\x45\x08\xcd\x80\x40", "pushl %ebp; movl %esp, %ebp; movl 8(%ebp), %eax; int $0x80; incl %eax", elf32);
+    // A segment's register with the whole of a general one, or 16 bits.
+    try expectBytes("\x8e\xe8\x8c\xe8\x66\x8c\xe8\x8e\x28", "movl %eax, %gs; movl %gs, %eax; movw %gs, %ax; movw (%eax), %gs", elf32);
 }
 
 test "differences" {

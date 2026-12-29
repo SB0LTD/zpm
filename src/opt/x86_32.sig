@@ -1336,13 +1336,14 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     if (lay.size > 1 << 30) return error.Unsupported;
     var need = @max(4, lay.need);
     if (lay.has_call) need = @max(need, conf.call_align);
-    var frame: Frame = .{ .size = lay.size, .realign = 0, .saved_gp = r.used_gp & conf.saved_gp };
+    var frame: Frame = .{ .size = lay.size, .realign = 0, .saved_gp = if (conf.naked) 0 else r.used_gp & conf.saved_gp };
     if (lay.size + 256 >= far) {
         // The loop counts in edi, which has to be this function's own.
         if ((conf.saved_gp >> as.edi) & 1 == 0) return error.Unsupported;
         frame.saved_gp |= 1 << as.edi;
     }
-    if (lay.size > 0 or lay.has_call) {
+    // Nobody knows how a naked function leaves the stack: its assembly gets no room under it.
+    if (!conf.naked and (lay.size > 0 or lay.has_call)) {
         if (need > conf.in_align) {
             frame.realign = need;
             frame.size = std.mem.alignForward(u32, lay.size, need);
