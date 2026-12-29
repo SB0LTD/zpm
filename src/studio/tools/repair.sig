@@ -519,6 +519,30 @@ pub fn visible(text: []const u8, repair: bool) []const u8 {
     return text;
 }
 
+/// Where the calls begin that a model wrote at the very end of its thinking,
+/// which it forgot to close (Qwen does so at times). Only for a turn that
+/// stopped by itself and has no answer. Null: it ends with no call.
+pub fn inThinking(thinking: []const u8) ?usize {
+    const opens = "<tool_call>";
+    var at: ?usize = null;
+    var rest = trimEnd(thinking);
+    while (std.mem.endsWith(u8, rest, "</tool_call>")) {
+        const from = std.mem.findLast(u8, rest, opens) orelse break;
+        at = from;
+        rest = trimEnd(rest[0..from]);
+    }
+    return at;
+}
+
+test "repair: calls at the end of thinking that was not closed" {
+    const call = "<tool_call>\n<function=read_file>\n<parameter=path>\nb\n</parameter>\n</function>\n</tool_call>";
+    try testing.expectEqual(@as(?usize, 14), inThinking("It needs this:" ++ call ++ "\n"));
+    try testing.expectEqual(@as(?usize, 0), inThinking(call ++ "\n" ++ call));
+    // Thought about, and then on: no call.
+    try testing.expect(inThinking("Should I? " ++ call ++ " No.") == null);
+    try testing.expect(inThinking("") == null and inThinking("</tool_call>") == null);
+}
+
 /// Whether JSON that begins here ends before it is closed.
 fn open(text: []const u8) bool {
     var depth: usize = 0;
