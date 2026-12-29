@@ -11,6 +11,8 @@ pub const paths = @import("paths.sig");
 pub const diff = @import("diff.sig");
 pub const files = @import("files.sig");
 pub const ignore = @import("ignore.sig");
+pub const walk = @import("walk.sig");
+pub const search = @import("search.sig");
 pub const regex = @import("regex.sig");
 pub const html_text = @import("html_text.sig");
 pub const web = @import("web.sig");
@@ -39,6 +41,8 @@ test {
     _ = diff;
     _ = @import("files_test.sig");
     _ = ignore;
+    _ = walk;
+    _ = search;
     _ = regex;
     _ = html_text;
     _ = web;

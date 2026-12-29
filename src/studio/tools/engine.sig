@@ -199,7 +199,7 @@ pub const Engine = struct {
             const p = copy(&path, try self.start(a)) orelse return error.PathTooLong;
             const pattern = try self.get(a, "pattern");
             if ((pattern.len > 1 and pattern[1] == ':') or std.mem.startsWith(u8, pattern, "..")) return .{ .ok = false, .text = "Give the folder in path, and in pattern only what is below it." };
-            return good(try f.findNames(chat, p, pattern, json.getBool(a, "all") orelse false, .{ .files = 200_000, .ms = @min(left_ms, 20_000) }));
+            return good(try f.findNames(chat, p, pattern, json.getBool(a, "all") orelse false, .{ .ms = @min(left_ms, 20_000) }));
         }
         if (is(tool, "write_file") or is(tool, "edit_file")) {
             var path: [sys.path_max]u8 = undefined;
@@ -531,7 +531,7 @@ test "engine: files are found by name and by rule" {
     try testing.expect(!A.run("find_files", "{\"pattern\":\"../*.zig\"}").ok);
     try testing.expect(!A.run("find_files", "{\"path\":\"..\",\"pattern\":\"*.zig\"}").ok);
     try testing.expect(!A.run("find_files", "{\"pattern\":\"/\"}").ok);
-    try testing.expectEqualStrings("src\\a.zig:1: fn one() void {}\n", A.run("search_files", "{\"regex\":true,\"text\":\"^FN \\\\w+\\\\(\"}").text);
+    try testing.expectEqualStrings("src\\a.zig\n1: fn one() void {}\n", A.run("search_files", "{\"regex\":true,\"text\":\"^FN \\\\w+\\\\(\"}").text);
     try testing.expectEqualStrings("[Nothing found]\n", A.run("search_files", "{\"match_case\":true,\"path\":\".\",\"regex\":true,\"text\":\"^FN\"}").text);
     try testing.expect(!A.run("search_files", "{\"regex\":true,\"text\":\"(\"}").ok);
     // The policy sees the folder also when none is named.
