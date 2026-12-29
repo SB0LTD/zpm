@@ -592,6 +592,8 @@ pub const Func = struct {
     has_call: bool = false,
     /// The type of an address: i32 on a 32-bit processor.
     ptr: Ty = .i64,
+    /// The most significant byte of a value in memory has the lowest address.
+    big: bool = false,
     /// For split64.sig.
     halves: ?*const Halves = null,
     /// A division costs what a multiplication costs: leave it one.

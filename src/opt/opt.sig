@@ -22,6 +22,7 @@ pub const regalloc = @import("regalloc.sig");
 pub const emit = @import("emit.sig");
 pub const arm64 = @import("arm64.sig");
 pub const loongarch64 = @import("loongarch64.sig");
+pub const s390x = @import("s390x.sig");
 pub const riscv64 = @import("riscv64.sig");
 pub const arm32 = @import("arm32.sig");
 pub const x86_32 = @import("x86_32.sig");
@@ -143,6 +144,9 @@ test {
     _ = loongarch64;
     _ = loongarch64.as;
     _ = @import("loongarch64_testing.sig");
+    _ = s390x;
+    _ = s390x.as;
+    _ = @import("s390x_testing.sig");
     _ = riscv64;
     _ = riscv64.as;
     _ = @import("riscv64_testing.sig");
