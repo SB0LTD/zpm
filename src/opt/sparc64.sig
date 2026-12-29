@@ -1329,14 +1329,20 @@ fn E(comptime Sink: type) type {
                     const c = f.call(v);
                     const ar = f.args(v);
                     var k: usize = 0;
-                    // Inline assembly may want something in %g5, which far places take on the way.
-                    var last = false;
+                    // Inline assembly may want something in %g5, which far places take on the way,
+                    // or in %g1, which a cycle of moves does (the number of a system call is there).
+                    var last: ?u8 = null;
+                    var known: ?i64 = null;
                     while (k < ar.len) : (k += 2) {
                         const loc: ir.Loc = @bitCast(ar[k + 1]);
                         const at = f.typeOf(ar[k]);
-                        if (loc.kind == .gp and loc.n == t1 and !e.conf.naked) {
-                            if (i.a != none) return error.Unsupported;
-                            last = true;
+                        if (loc.kind == .gp and loc.n == t0 and f.insts[ar[k]].op == .iconst) {
+                            known = f.insts[ar[k]].imm;
+                            continue;
+                        }
+                        if (loc.kind == .gp and (loc.n == t0 or loc.n == t1) and !e.conf.naked) {
+                            if (i.a != none or last != null) return error.Unsupported;
+                            last = loc.n;
                             try e.move(.{ .reg = t2 }, ar[k], at);
                             continue;
                         }
@@ -1345,7 +1351,8 @@ fn E(comptime Sink: type) type {
                     if (i.a != none) try e.move(.{ .reg = t2 }, i.a, .i64);
                     try e.flush();
                     try e.leaves(ar);
-                    if (last) try e.mov(t1, t2);
+                    if (last) |g| try e.mov(g, t2);
+                    if (known) |x| try e.movImm(t0, x);
                     try e.jump(if (i.a != none) .{ .op = .jmpl, .d = as.o7, .a = t2, .imm = 0 } else .{ .op = .call, .aux = i.aux });
                     if (e.place(v)) |p| try e.push(p, .{ .reg = try e.arrives(c.ret[0]) }, whole64(ty));
                     if (i.next != none and f.insts[i.next].op == .callres) {
