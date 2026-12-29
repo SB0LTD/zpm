@@ -20,7 +20,7 @@ const Int = lower.Int;
 const Ref = lower.Ref;
 const Value = lower.Value;
 const at = lower.at;
-const ptr_int = lower.ptr_int;
+const u64_int = lower.u64_int;
 const i32_rep = lower.i32_rep;
 const i64_rep = lower.i64_rep;
 
@@ -30,7 +30,7 @@ const i64_rep = lower.i64_rep;
 pub fn toInt(l: *Lower, x: Value, from: Rep, to: Int) Error!V {
     switch (from) {
         .int => |i| return l.wrap(try l.resize(x.v, i, to.ty), to, i),
-        .wide => return l.wrap(try l.resize(x.pair[0], ptr_int, to.ty), to, null),
+        .wide => return l.wrap(try l.resize(x.pair[0], u64_int, to.ty), to, null),
         .flt => |t| {
             if (to.ty.size() == 8 and !to.signed) return l.floatToU64(x.v, t);
             if (to.ty.size() == 4 and !to.signed) return l.conv(.trunc, .i32, .i64, try l.conv(.fptosi, .i64, t, x.v));
@@ -166,8 +166,8 @@ pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
                     try l.store(.i64, s, try l.resize(x.v, i, .i64), false);
                     if (i.ty == .i64 and !i.signed) {
                         // The top bit was taken for a sign: add 2^64.
-                        const c = try l.add(.{ .op = .sym, .ty = .i64, .aux = try l.m.constant(&.{ 0, 0, 0, 0, 0, 0, 0x80, 0x5f }, 8) });
-                        try l.x87("\tfildll (%rcx)\n\tcmpq $0, (%rcx)\n\tjns 1f\n\tfadds 4(%rdx)\n1:\tfstpt (%rax)\n", d, s, .{ .p = c });
+                        const c = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(&.{ 0, 0, 0, 0, 0, 0, 0x80, 0x5f }, 8) });
+                        try l.x87("\tfildll (%rcx)\n\tcmpl $0, 4(%rcx)\n\tjns 1f\n\tfadds 4(%rdx)\n1:\tfstpt (%rax)\n", d, s, .{ .p = c });
                     } else try l.x87("\tfildll (%rcx)\n\tfstpt (%rax)\n", d, s, null);
                 },
                 .wide => |i| return l.callNamed(if (i.signed) "__floattixf" else "__floatuntixf", to, &.{x}, &.{from}),
@@ -211,10 +211,10 @@ pub fn x87ToInt(l: *Lower, x: Ref, to: Int) Error!V {
         return if (to.ty == .i64) v else l.conv(.trunc, to.ty, .i64, v);
     }
     // From 2^63 up: without that bit, which comes back afterwards.
-    const c = try l.add(.{ .op = .sym, .ty = .i64, .aux = try l.m.constant(&.{ 0, 0, 0, 0x5f }, 4) });
-    const text = "\tfldt (%rcx)\n\tflds (%rsi)\n\txorl %esi, %esi\n\tfucomi %st(1), %st\n\tja 1f\n\tfsubr %st(1), %st\n\tfxch %st(1)\n\tmovl $1, %esi\n1:\tfstp %st(0)\n" ++
-        "\tfnstcw 8(%rax)\n\tmovzwl 8(%rax), %edx\n\torl $0xc00, %edx\n\tmovw %dx, 10(%rax)\n\tfldcw 10(%rax)\n\tfistpll (%rax)\n\tfldcw 8(%rax)\n\tshlq $63, %rsi\n\txorq %rsi, (%rax)\n";
-    _ = try l.blob(text, &.{ args[0], args[1], .{ c, Loc.gp(6) } }, .{ .gp = (1 << 2) | (1 << 6) });
+    const c = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(&.{ 0, 0, 0, 0x5f }, 4) });
+    const text = "\tfldt (%rcx)\n\tflds (%rdx)\n\txorl %ecx, %ecx\n\tfucomi %st(1), %st\n\tja 1f\n\tfsubr %st(1), %st\n\tfxch %st(1)\n\tmovl $0x80000000, %ecx\n1:\tfstp %st(0)\n" ++
+        "\tfnstcw 8(%rax)\n\tmovzwl 8(%rax), %edx\n\torl $0xc00, %edx\n\tmovw %dx, 10(%rax)\n\tfldcw 10(%rax)\n\tfistpll (%rax)\n\tfldcw 8(%rax)\n\txorl %ecx, 4(%rax)\n";
+    _ = try l.blob(text, &.{ args[0], args[1], .{ c, Loc.gp(2) } }, .{ .gp = (1 << 1) | (1 << 2) });
     return l.load(.i64, d, false);
 }
 
@@ -467,7 +467,7 @@ pub fn negate(l: *Lower, rep: Rep, x: Value) Error!Value {
         },
         .x87, .quad => {
             const d = try l.temp(16, 16);
-            try l.copy(d, x.at, 16);
+            try l.copy(d, x.at, if (rep == .x87 and l.ptr == .i32) 12 else 16);
             const top: i64 = if (rep == .x87) 9 else 15;
             const b = try l.load(.i8, at(d, top), false);
             try l.store(.i8, at(d, top), try l.binc(.xor, .i8, b, 0x80), false);

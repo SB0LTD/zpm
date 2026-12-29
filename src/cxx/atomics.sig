@@ -30,7 +30,6 @@ const Lower = lower.Lower;
 const Rep = lower.Rep;
 const Ref = lower.Ref;
 const Value = lower.Value;
-const u64_rep = lower.u64_rep;
 const i32_rep = lower.i32_rep;
 
 // ---- the names ----
@@ -243,7 +242,7 @@ pub fn code(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) 
         },
         .lock_free => {
             const n = try l.m.tryValue(args[0]) orelse return l.no(i, "this size must be a constant");
-            const free = n == .int and n.int >= 0 and n.int <= 8 and wordOf(@intCast(n.int)) != null;
+            const free = n == .int and n.int >= 0 and n.int <= (if (l.ptr == .i64 or l.m.arch == .x86) @as(i128, 8) else 4) and wordOf(@intCast(n.int)) != null;
             return .{ .v = try l.con(.i8, @intFromBool(free)) };
         },
         .test_and_set, .clear => {
@@ -374,7 +373,7 @@ fn bitsAt(l: *Lower, r: Ref, size: u64, word: Ty) lower.Error!V {
     if (size == word.size()) return l.load(word, r, false);
     const t = try l.temp(8, 8);
     try l.store(.i64, t, try l.con(.i64, 0), false);
-    try l.copy(t, r, size);
+    try l.copy(l.placed(t, 1), l.placed(r, 1), size);
     return l.load(word, t, false);
 }
 fn put(l: *Lower, to: Ref, v: Type, word: Ty, bits: V) lower.Error!void {
@@ -382,7 +381,7 @@ fn put(l: *Lower, to: Ref, v: Type, word: Ty, bits: V) lower.Error!void {
     if (size == word.size()) return l.store(word, to, bits, false);
     const t = try l.temp(8, 8);
     try l.store(word, t, bits, false);
-    return l.copy(to, t, size);
+    return l.copy(l.placed(to, 1), l.placed(t, 1), size);
 }
 fn fromBits(l: *Lower, v: Type, word: Ty, bits: V, into: ?Ref) lower.Error!Value {
     switch (l.repOf(v)) {
@@ -406,7 +405,7 @@ fn loadBits(l: *Lower, word: Ty, p: V) lower.Error!V {
     return v;
 }
 fn storeBits(l: *Lower, word: Ty, p: V, v: V, strict: bool) lower.Error!void {
-    if (strict and l.m.arch == .x86_64) {
+    if (strict and (l.m.arch == .x86_64 or l.m.arch == .x86)) {
         _ = try exchange(l, word, p, v);
         return;
     }
@@ -488,7 +487,7 @@ fn byLibrary(l: *Lower, f: *const Form, args: []const u32, p: V, ty: Type, into:
             const to: ?V = if (f.by_address) (try l.expr(args[2])).v else null;
             if (args.len > 2) _ = try order(l, args[@as(usize, if (f.by_address) 3 else 2)..]);
             const old = try room(l, ty);
-            _ = try l.callNamed("__atomic_exchange", .none, &.{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(r) }, .{ .v = try l.addr(old) }, try strictest(l) }, &.{ u64_rep, u64_rep, u64_rep, u64_rep, i32_rep });
+            _ = try l.callNamed("__atomic_exchange", .none, &.{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(r) }, .{ .v = try l.addr(old) }, try strictest(l) }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), l.ptrRep(), i32_rep });
             if (to == null) return handOver(l, v, old, into);
             try l.copy(.{ .p = to.? }, old, try l.sizeOf(v));
             return .none;
@@ -503,7 +502,7 @@ fn byLibrary(l: *Lower, f: *const Form, args: []const u32, p: V, ty: Type, into:
             const new = try inMemory(l, f, args[2], ty);
             if (!sync) _ = try order(l, args[3..]);
             const all = [_]Value{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(want) }, .{ .v = try l.addr(new) }, try strictest(l), try strictest(l) };
-            const r = (try l.callNamed("__atomic_compare_exchange", i32_rep, &all, &.{ u64_rep, u64_rep, u64_rep, u64_rep, i32_rep, i32_rep })).v;
+            const r = (try l.callNamed("__atomic_compare_exchange", i32_rep, &all, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), l.ptrRep(), i32_rep, i32_rep })).v;
             // Without success `want` is what was there; with it, nothing has changed.
             if (f.gives_value) return handOver(l, v, want, into);
             const same = try l.cmpc(.ne, .i32, r, 0);
@@ -525,7 +524,7 @@ fn byLibrary(l: *Lower, f: *const Form, args: []const u32, p: V, ty: Type, into:
     }
 }
 fn bytes(l: *Lower, ty: Type) lower.Error!Value {
-    return .{ .v = try l.con(.i64, @intCast(try l.sizeOf(ty))) };
+    return .{ .v = try l.con(l.ptr, @intCast(try l.sizeOf(ty))) };
 }
 fn strictest(l: *Lower) lower.Error!Value {
     return .{ .v = try l.con(.i32, 5) };
@@ -551,11 +550,11 @@ fn handOver(l: *Lower, v: Type, r: Ref, into: ?Ref) lower.Error!Value {
 }
 fn loadLarge(l: *Lower, p: V, ty: Type) lower.Error!Ref {
     const t = try room(l, ty);
-    _ = try l.callNamed("__atomic_load", .none, &.{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(t) }, try strictest(l) }, &.{ u64_rep, u64_rep, u64_rep, i32_rep });
+    _ = try l.callNamed("__atomic_load", .none, &.{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(t) }, try strictest(l) }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), i32_rep });
     return t;
 }
 fn storeLarge(l: *Lower, p: V, from: Ref, ty: Type) lower.Error!void {
-    _ = try l.callNamed("__atomic_store", .none, &.{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(from) }, try strictest(l) }, &.{ u64_rep, u64_rep, u64_rep, i32_rep });
+    _ = try l.callNamed("__atomic_store", .none, &.{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(from) }, try strictest(l) }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), i32_rep });
 }
 
 // ---- _Atomic(T) without a function ----
@@ -578,7 +577,7 @@ pub fn change(l: *Lower, r: Ref, ty: Type, c: Change) lower.Error![2]Value {
         const y = try changed(l, v, &c, try l.read(v, want));
         try l.write(v, new, y);
         const all = [_]Value{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(want) }, .{ .v = try l.addr(new) }, try strictest(l), try strictest(l) };
-        const done = (try l.callNamed("__atomic_compare_exchange", i32_rep, &all, &.{ u64_rep, u64_rep, u64_rep, u64_rep, i32_rep, i32_rep })).v;
+        const done = (try l.callNamed("__atomic_compare_exchange", i32_rep, &all, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), l.ptrRep(), i32_rep, i32_rep })).v;
         try l.branch(try l.cmpc(.ne, .i32, done, 0), end, head, 1);
         l.cur = end;
         return .{ try l.read(v, want), try l.read(v, new) };

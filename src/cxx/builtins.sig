@@ -506,7 +506,7 @@ fn signaling(l: *Lower, ty: Type) lower.Error!Value {
         .quad => b[13] |= 0x40,
         else => return error.Unsupported,
     }
-    return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = .i64, .aux = try l.m.constant(&b, 16) }) } };
+    return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(&b, 16) }) } };
 }
 
 fn libraryCode(l: *Lower, x: *const Tree, args: []const u32) lower.Error!Value {

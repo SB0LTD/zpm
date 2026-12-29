@@ -10,7 +10,8 @@
 //!
 //! Types are named so that the code needs no change when it is loaded: by a word near by that has
 //! the address (ELF), by the entry in the global offset table (Mach-O). On Windows the table has
-//! the address itself, and follows the unwind information in `.xdata`.
+//! the address itself, and follows the unwind information in `.xdata`. On ARM (EHABI) it follows
+//! `.handlerdata`, and the linker decides how a word names a type (R_ARM_TARGET2).
 
 const std = @import("std");
 const lower = @import("lower.sig");
@@ -32,7 +33,8 @@ pub fn labelFor(l: *Lower) Error![]const u8 {
 /// The lines that tell the unwinder of the personality function and of the table `label`.
 pub fn head(l: *Lower, label: []const u8) Error![]const u8 {
     return switch (l.m.format) {
-        .elf => l.format("\t.cfi_personality 155, {s}\n\t.cfi_lsda 27, {s}\n", .{ try l.m.wordFor("__gxx_personality_v0"), label }),
+        // ARM's own tables: the backend says so where the function ends.
+        .elf => if (l.m.arch.isArm()) "" else l.format("\t.cfi_personality 155, {s}\n\t.cfi_lsda 27, {s}\n", .{ try l.m.wordFor("__gxx_personality_v0"), label }),
         .macho => l.format("\t.cfi_personality 155, ___gxx_personality_v0\n\t.cfi_lsda 16, {s}\n", .{label}),
         .coff => "\t.seh_handler __gxx_personality_seh0, @unwind, @except\n",
     };
@@ -52,7 +54,7 @@ pub fn write(l: *Lower, label: []const u8, calls: []const [2]u32, number: u32, f
     if (filters.len == 0) {
         try m.print("\t.byte 255\n", .{});
     } else {
-        try m.print("\t.byte {d}\n\t.uleb128 {s}t-{s}s\n{s}s:\n", .{ @as(u32, if (m.format == .coff) 0 else 155), label, label, label });
+        try m.print("\t.byte {d}\n\t.uleb128 {s}t-{s}s\n{s}s:\n", .{ @as(u32, if (m.format == .coff or m.arch.isArm()) 0 else 155), label, label, label });
     }
 
     // Where the records of each action begin, counted from 1.
@@ -107,7 +109,11 @@ pub fn write(l: *Lower, label: []const u8, calls: []const [2]u32, number: u32, f
         const link = filters[k].link;
         const all = link.len == 0;
         switch (m.format) {
-            .elf => if (all) try m.print("\t.long 0\n", .{}) else try m.print("\t.long {s}-.\n", .{try m.wordFor(link)}),
+            .elf => if (all) {
+                try m.print("\t.long 0\n", .{});
+            } else if (m.arch.isArm()) {
+                try m.print("\t.long {s}(TARGET2)\n", .{try m.quoted(link)});
+            } else try m.print("\t.long {s}-.\n", .{try m.wordFor(link)}),
             .macho => if (all) {
                 try m.print("\t.long 0\n", .{});
             } else if (m.arch == .x86_64) {
@@ -123,12 +129,14 @@ fn enterSection(l: *Lower) Error!void {
     const m = l.m;
     switch (m.format) {
         .elf => {
+            // `.handlerdata` is the section already.
+            if (m.arch.isArm()) return m.alignTo(4);
             const g = m.now orelse return error.Unsupported;
             const name = if (g.selectany or m.o.function_sections) try m.quoted(try l.format(".gcc_except_table.{s}", .{g.link})) else ".gcc_except_table";
             if (g.selectany) {
                 // It goes when the function goes.
-                try m.print("\t.section {s},\"aG\",@progbits,{s},comdat\n", .{ name, try m.quoted(g.link) });
-            } else try m.print("\t.section {s},\"a\",@progbits\n", .{name});
+                try m.print("\t.section {s},\"aG\",{c}progbits,{s},comdat\n", .{ name, m.sigil(), try m.quoted(g.link) });
+            } else try m.print("\t.section {s},\"a\",{c}progbits\n", .{ name, m.sigil() });
             try m.alignTo(4);
         },
         .macho => {

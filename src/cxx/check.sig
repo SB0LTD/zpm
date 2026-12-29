@@ -15,6 +15,7 @@ const types = @import("types.sig");
 const unit = @import("unit.sig");
 const lookup = @import("lookup.sig");
 const layout = @import("layout.sig");
+const target_more = @import("target_more.sig");
 const features = @import("features.sig");
 const parser = @import("parser.sig");
 const decls = @import("decl.sig");
@@ -46,10 +47,10 @@ pub const Form = enum { none, copy, direct };
 // ---- small questions ----
 
 pub fn sizeType(p: *const Parser) Error!Type {
-    return .basic(if (p.u.target.longSize() == 8) .ulong else .ullong);
+    return p.u.types.sizeType();
 }
 pub fn differenceType(p: *const Parser) Type {
-    return .basic(if (p.u.target.longSize() == 8) .long else .llong);
+    return p.u.types.differenceType();
 }
 
 /// The integer type of an enumeration; other types are themselves.
@@ -1547,10 +1548,12 @@ fn new(p: *Parser, x: *const Tree) Error!Tree {
     defer u.stack.len = mark;
     try allocationFunctions(p, if (array) "operator new[]" else "operator new", class, x.flags.alt);
     const n = u.stack.len;
-    if (n == mark or (u.list(x.b).len == 0 and z.alignment <= 16 and onlyPlacement(u, u.stack.from(mark)))) {
+    // What the plain ones promise.
+    const most = target_more.newAlign(u.target);
+    if (n == mark or (u.list(x.b).len == 0 and z.alignment <= most and onlyPlacement(u, u.stack.from(mark)))) {
         // Declared by nobody: the plain one is known to the compiler; others need <new>.
         if (u.list(x.b).len != 0) return p.failAt(x.loc, "placement new needs <new>", none);
-        if (z.alignment > 16) return p.failAt(x.loc, "new for this alignment needs <new>", none);
+        if (z.alignment > most) return p.failAt(x.loc, "new for this alignment needs <new>", none);
         y.b = none;
     } else {
         var args: [18]u32 = undefined;
@@ -1558,7 +1561,7 @@ fn new(p: *Parser, x: *const Tree) Error!Tree {
         if (placed.len + 2 > args.len) return error.NoSpace;
         args[0] = try exprs.integer(p, x.loc, z.size, try sizeType(p));
         var k: usize = 1;
-        if (z.alignment > 16) {
+        if (z.alignment > most) {
             const d = if (u.std_scope == none) none else u.named(u.std_scope, u.known.align_val_t);
             if (d == none) return p.failAt(x.loc, "new for this alignment needs <new>", none);
             args[1] = try exprs.integer(p, x.loc, z.alignment, u.decl(d).ty);

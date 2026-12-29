@@ -49,8 +49,6 @@ const Value = lower.Value;
 const LVal = lower.LVal;
 const Arg = lower.Arg;
 const at = lower.at;
-const u64_rep = lower.u64_rep;
-const i64_rep = lower.i64_rep;
 const i32_rep = lower.i32_rep;
 
 fn enterTree(l: *Lower, i: u32) Error!Tree {
@@ -71,7 +69,7 @@ pub fn expr(l: *Lower, i: u32) Error!Value {
     switch (x.op) {
         .int => return integer(l, x.ty, exprs.integerOf(&x)),
         .real => return real(l, x.ty, u.reals.at(x.a).*),
-        .null_ptr => return .{ .v = try l.con(.i64, 0) },
+        .null_ptr => return .{ .v = try l.con(l.ptr, 0) },
         .this => return .{ .v = try l.this() },
         .paren => return l.expr(x.a),
         .default_arg => return l.expr(u.decl(x.a).init),
@@ -134,7 +132,7 @@ pub fn real(l: *Lower, ty: Type, v: f128) Error!Value {
     switch (l.repOf(ty)) {
         .flt => |t| return .{ .v = try l.floatCon(t, if (t == .f32) std.mem.readInt(u32, b[0..4], .little) else std.mem.readInt(u64, b[0..8], .little)) },
         .half => return .{ .v = try l.con(.i16, std.mem.readInt(i16, b[0..2], .little)) },
-        .x87, .quad => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = .i64, .aux = try l.m.constant(&b, 16) }) } },
+        .x87, .quad => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(&b, 16) }) } },
         else => return error.Unsupported,
     }
 }
@@ -146,7 +144,7 @@ fn known(l: *Lower, v: constant.Value, ty: Type) Error!?Value {
         .real => |n| return try real(l, ty, n),
         .address => |a| {
             if (l.u.types.kind(ty) == .member_ptr) return null;
-            if (a.isNull()) return .{ .v = try l.con(.i64, a.offset) };
+            if (a.isNull()) return .{ .v = try l.con(l.ptr, a.offset) };
             const g = switch (a.base) {
                 .decl => if (l.u.decl(a.x).kind == .variable and !lower.isAutomatic(l.u, a.x)) try l.m.variableOf(a.x) else return null,
                 .object => try l.m.objectOf(a.x),
@@ -222,7 +220,7 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
         return .{ .ref = r.ref, .ty = x.ty };
     }
     switch (x.op) {
-        .string => return .{ .ref = .{ .p = try l.add(.{ .op = .sym, .ty = .i64, .aux = try l.m.string(i) }) }, .ty = x.ty },
+        .string => return .{ .ref = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.string(i) }) }, .ty = x.ty },
         .name => return named(l, i, x.a, x.ty),
         .member => {
             if (u.decl(x.b).kind != .field) {
@@ -272,11 +270,11 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
                 l.cur = b;
                 if (u.tree(e).op == .throw) {
                     try l.discard(e);
-                } else try l.store(.i64, try l.slotRef(slot), try l.address(e), false);
+                } else try l.store(l.ptr, try l.slotRef(slot), try l.address(e), false);
                 try l.enter(end);
             }
             l.full.conditional -= 1;
-            return .{ .ref = .{ .p = try l.load(.i64, try l.slotRef(slot), false) }, .ty = x.ty };
+            return .{ .ref = .{ .p = try l.load(l.ptr, try l.slotRef(slot), false) }, .ty = x.ty };
         },
         .binary => switch (@as(Kind, @fromBackingInt(x.sub))) {
             .comma => {
@@ -286,7 +284,7 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
             .dot_star, .arrow_star => {
                 const o: Ref = if (x.sub == @backingInt(Kind.arrow_star)) .{ .p = (try l.expr(x.a)).v } else (try l.place(x.a)).ref;
                 const m = (try l.expr(x.b)).v;
-                return .{ .ref = .{ .p = try l.bin(.add, .i64, try l.addr(o), m) }, .ty = x.ty };
+                return .{ .ref = .{ .p = try l.bin(.add, l.ptr, try l.addr(o), m) }, .ty = x.ty };
             },
             else => {},
         },
@@ -300,7 +298,7 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
 
 /// A field that is a reference is what it refers to.
 fn through(l: *Lower, x: LVal, ty: Type) Error!LVal {
-    if (l.u.types.isRef(x.ty)) return .{ .ref = .{ .p = try l.load(.i64, x.ref, false) }, .ty = ty };
+    if (l.u.types.isRef(x.ty)) return .{ .ref = .{ .p = try l.load(l.ptr, x.ref, false) }, .ty = ty };
     var y = x;
     y.ty = ty;
     return y;
@@ -344,7 +342,8 @@ pub fn field(l: *Lower, r: Ref, d: u32) Error!LVal {
     const c = u.classOf(class);
     const f = u.fieldOf(d).*;
     const ty = u.decl(d).ty;
-    if (!f.is_bits) return .{ .ref = at(r, @intCast(f.offset)), .ty = ty };
+    const packed_ = c.is_packed or c.pack != 0;
+    if (!f.is_bits) return .{ .ref = inPacked(l, packed_, c.full_align, at(r, @intCast(f.offset)), f.offset), .ty = ty };
     if (f.bits == 0) return error.Unsupported;
     const size = if (c.data_size != 0) c.data_size else c.size;
     const first = 8 * f.offset + f.bit;
@@ -352,10 +351,18 @@ pub fn field(l: *Lower, r: Ref, d: u32) Error!LVal {
     for ([_]u32{ 1, 2, 4, 8 }) |n| {
         const start = first / (8 * n) * n;
         if (first + f.bits <= (start + n) * 8 and start + n <= size) {
-            return .{ .ref = at(r, @intCast(start)), .ty = ty, .bits = .{ .shift = @intCast(first - start * 8), .width = f.bits, .unit = .int(n) } };
+            return .{ .ref = inPacked(l, packed_, c.full_align, at(r, @intCast(start)), start), .ty = ty, .bits = .{ .shift = @intCast(first - start * 8), .width = f.bits, .unit = .int(n) } };
         }
     }
     return .{ .ref = at(r, @intCast(first / 8)), .ty = ty, .bits = .{ .shift = @intCast(first % 8), .width = f.bits, .unit = .void } };
+}
+
+/// `r`, `off` behind the beginning of an object of a packed class with this alignment: some
+/// processors have to be told that less than they want is certain there.
+fn inPacked(l: *const Lower, packed_: bool, alignment: u32, r: Ref, off: u64) Ref {
+    if (!packed_) return r;
+    const there: u32 = if (off == 0) 8 else @as(u32, 1) << @intCast(@min(3, @ctz(off)));
+    return l.placed(r, @min(there, alignment));
 }
 
 // ---- operators ----
@@ -402,7 +409,7 @@ fn step(l: *Lower, p: LVal, up: bool) Error!Step {
     var y: Value = undefined;
     if (l.u.types.kind(p.ty) == .pointer) {
         const size: i64 = @intCast(try l.sizeOf(l.u.types.pointee(p.ty)));
-        y = .{ .v = try l.binc(.add, .i64, old.v, if (up) size else -size) };
+        y = .{ .v = try l.binc(.add, l.ptr, old.v, if (up) size else -size) };
     } else if (l.u.types.kind(p.ty) == .bool) {
         y = .{ .v = try l.con(.i8, @intFromBool(up)) };
     } else {
@@ -422,7 +429,7 @@ fn atomicStep(l: *Lower, p: LVal, up: bool) Error!Step {
     var c: atomics.Change = .{ .op = if (up) .plus else .minus, .rep = if (rep == .int and rep.int.ty.size() < 4) i32_rep else rep };
     if (t.kind(ty) == .pointer) {
         const size: i64 = @intCast(try l.sizeOf(t.pointee(ty)));
-        c.delta = try l.con(.i64, if (up) size else -size);
+        c.delta = try l.con(l.ptr, if (up) size else -size);
     } else c.right = try l.convert(.{ .v = try l.con(.i32, 1) }, i32_rep, c.rep);
     const r = try atomics.change(l, p.ref, p.ty, c);
     return .{ .old = r[0], .new = r[1] };
@@ -436,8 +443,8 @@ fn atomicAssign(l: *Lower, i: u32, x: *const Tree) Error!Value {
     const from = l.u.tree(x.b).ty;
     const ty = t.unatomic(p.ty).bare();
     if (t.kind(ty) == .pointer) {
-        const n = try times(l, try l.toInt(v, l.repOf(from), i64_rep.int), try l.sizeOf(t.pointee(ty)));
-        return (try atomics.change(l, p.ref, p.ty, .{ .op = op, .rep = i64_rep, .delta = if (op == .minus) try l.un(.neg, .i64, n) else n }))[1];
+        const n = try times(l, try l.toInt(v, l.repOf(from), l.ptrDiff()), try l.sizeOf(t.pointee(ty)));
+        return (try atomics.change(l, p.ref, p.ty, .{ .op = op, .rep = .{ .int = l.ptrDiff() }, .delta = if (op == .minus) try l.un(.neg, l.ptr, n) else n }))[1];
     }
     const rep = l.repOf(.of(x.c));
     return (try atomics.change(l, p.ref, p.ty, .{ .op = op, .rep = rep, .right = try l.convert(v, l.repOf(from), rep) }))[1];
@@ -475,15 +482,15 @@ fn assign(l: *Lower, i: u32, x: *const Tree) Error!LVal {
 
 /// `p` plus or minus `n` (of type `from`) elements of type `of`.
 fn pointerAdd(l: *Lower, p: V, n: Value, from: Type, of: Type, minus: bool) Error!V {
-    const k = try l.toInt(n, l.repOf(from), i64_rep.int);
+    const k = try l.toInt(n, l.repOf(from), l.ptrDiff());
     const size = try l.sizeOf(of);
-    return l.bin(if (minus) .sub else .add, .i64, p, try times(l, k, size));
+    return l.bin(if (minus) .sub else .add, l.ptr, p, try times(l, k, size));
 }
 pub fn times(l: *Lower, k: V, size: u64) Error!V {
     if (size == 1) return k;
-    if (size != 0 and std.math.isPowerOfTwo(size)) return l.binc(.shl, .i64, k, std.math.log2_int(u64, size));
-    if (size <= std.math.maxInt(i32)) return l.binc(.mul, .i64, k, @intCast(size));
-    return l.bin(.mul, .i64, k, try l.con(.i64, @intCast(size)));
+    if (size != 0 and std.math.isPowerOfTwo(size)) return l.binc(.shl, l.ptr, k, std.math.log2_int(u64, size));
+    if (size <= std.math.maxInt(i32)) return l.binc(.mul, l.ptr, k, @intCast(size));
+    return l.bin(.mul, l.ptr, k, try l.con(l.ptr, @intCast(size)));
 }
 
 fn binary(l: *Lower, i: u32, x: *const Tree) Error!Value {
@@ -529,9 +536,9 @@ fn binary(l: *Lower, i: u32, x: *const Tree) Error!Value {
         const of = t.pointee(ta);
         if (t.kind(tb) != .pointer) return .{ .v = try pointerAdd(l, a.v, b, tb, of, k == .minus) };
         const size = try l.sizeOf(of);
-        const d = try l.bin(.sub, .i64, a.v, b.v);
-        const n = if (size <= 1) d else if (std.math.isPowerOfTwo(size)) try l.binc(.sar, .i64, d, std.math.log2_int(u64, size)) else try l.bin(.sdiv, .i64, d, try l.con(.i64, @intCast(size)));
-        return l.convert(.{ .v = n }, i64_rep, l.repOf(x.ty));
+        const d = try l.bin(.sub, l.ptr, a.v, b.v);
+        const n = if (size <= 1) d else if (std.math.isPowerOfTwo(size)) try l.binc(.sar, l.ptr, d, std.math.log2_int(u64, size)) else try l.bin(.sdiv, l.ptr, d, try l.con(l.ptr, @intCast(size)));
+        return l.convert(.{ .v = n }, .{ .int = l.ptrDiff() }, l.repOf(x.ty));
     }
     // Shifts have sides of different types.
     return l.arith(k, rep, a, try l.convert(b, l.repOf(tb), rep));
@@ -604,29 +611,29 @@ pub fn cond(l: *Lower, i: u32, t: B, e: B) Error!void {
 
 fn nullFunction(l: *Lower) Error!Ref {
     const r = try l.temp(16, 8);
-    try l.clear(r, 16);
+    try l.clear(r, 2 * l.word());
     return r;
 }
 fn memberPointer(l: *Lower, ty: Type, d: u32) Error!Value {
     const w = try l.m.memberPointer(ty, d, l.loc);
-    if (l.repOf(ty) != .mem) return .{ .v = try l.con(.i64, w.offset) };
+    if (l.repOf(ty) != .mem) return .{ .v = try l.con(l.ptr, w.offset) };
     const r = try l.temp(16, 8);
-    const p = if (w.sym) |g| try l.addr(try l.global(g)) else try l.con(.i64, w.slot orelse 0);
-    try l.store(.i64, r, p, false);
-    try l.store(.i64, at(r, 8), try l.con(.i64, w.offset), false);
+    const p = if (w.sym) |g| try l.addr(try l.global(g)) else try l.con(l.ptr, w.slot orelse 0);
+    try l.store(l.ptr, r, p, false);
+    try l.store(l.ptr, l.wordAt(r, 1), try l.con(l.ptr, w.offset), false);
     return .{ .at = r };
 }
 /// Whether two pointers to member functions are the same, or are not.
 fn sameFunction(l: *Lower, a: Ref, b: Ref, equal: bool) Error!V {
-    const pa = try l.load(.i64, a, false);
-    const pb = try l.load(.i64, b, false);
-    const xa = try l.load(.i64, at(a, 8), false);
-    const xb = try l.load(.i64, at(b, 8), false);
-    var nothing = try l.cmpc(.eq, .i64, pa, 0);
+    const pa = try l.load(l.ptr, a, false);
+    const pb = try l.load(l.ptr, b, false);
+    const xa = try l.load(l.ptr, l.wordAt(a, 1), false);
+    const xb = try l.load(l.ptr, l.wordAt(b, 1), false);
+    var nothing = try l.cmpc(.eq, l.ptr, pa, 0);
     // ARM: 0 is also the first virtual function; a bit of the other half says which.
-    if (l.m.arch == .aarch64) nothing = try l.bin(.@"and", .i8, nothing, try l.cmpc(.eq, .i64, try l.binc(.@"and", .i64, try l.bin(.@"or", .i64, xa, xb), 1), 0));
-    const rest = try l.bin(.@"or", .i8, nothing, try l.cmp(.eq, .i64, xa, xb));
-    const same = try l.bin(.@"and", .i8, try l.cmp(.eq, .i64, pa, pb), rest);
+    if (l.u.target.armMembers()) nothing = try l.bin(.@"and", .i8, nothing, try l.cmpc(.eq, l.ptr, try l.binc(.@"and", l.ptr, try l.bin(.@"or", l.ptr, xa, xb), 1), 0));
+    const rest = try l.bin(.@"or", .i8, nothing, try l.cmp(.eq, l.ptr, xa, xb));
+    const same = try l.bin(.@"and", .i8, try l.cmp(.eq, l.ptr, pa, pb), rest);
     return if (equal) same else l.cmpc(.eq, .i8, same, 0);
 }
 
@@ -656,7 +663,7 @@ fn cast(l: *Lower, i: u32, x: *const Tree) Error!Value {
         .bit => {
             const r: Ref = if (l.isObject(from) or u.tree(x.a).category != .prvalue) (try l.place(x.a)).ref else try l.inMemory(from, try l.expr(x.a));
             const to = try l.tempFor(x.ty);
-            try l.copy(to, r, try l.sizeOf(x.ty));
+            try l.copy(try l.objectAt(x.ty, to), try l.objectAt(from, r), try l.sizeOf(x.ty));
             return l.read(x.ty.bare(), to);
         },
         else => {},
@@ -673,7 +680,7 @@ fn cast(l: *Lower, i: u32, x: *const Tree) Error!Value {
         // The variable may change before the value is used.
         if (v == .at) {
             const own = try l.tempFor(from);
-            try l.copy(own, v.at, try l.sizeOf(from));
+            try l.copy(try l.objectAt(from, own), try l.objectAt(from, v.at), try l.sizeOf(from));
             v = .{ .at = own };
         }
         return convertTo(l, i, v, from, x.ty, kind);
@@ -712,21 +719,21 @@ fn convertTo(l: *Lower, i: u32, x: Value, from: Type, to: Type, kind: unit.CastK
     if (a == .atomic or b == .atomic) return convertTo(l, i, x, t.unatomic(from), t.unatomic(to), kind);
     if (vectors.isWide(t, from) or vectors.isWide(t, to)) return vectors.convert(l, x, from, to, kind);
     if (b == .member_ptr) {
-        if (a != .member_ptr) return if (l.repOf(to) == .mem) .{ .at = try nullFunction(l) } else .{ .v = try l.con(.i64, -1) };
+        if (a != .member_ptr) return if (l.repOf(to) == .mem) .{ .at = try nullFunction(l) } else .{ .v = try l.con(l.ptr, -1) };
         if (kind == .reinterpret) return x;
         const off = try related(l, t.memberClass(to), t.memberClass(from));
         if (off == 0) return x;
-        if (l.repOf(to) != .mem) return .{ .v = try l.sel(.i64, try l.cmpc(.eq, .i64, x.v, -1), x.v, try l.binc(.add, .i64, x.v, off)) };
+        if (l.repOf(to) != .mem) return .{ .v = try l.sel(l.ptr, try l.cmpc(.eq, l.ptr, x.v, -1), x.v, try l.binc(.add, l.ptr, x.v, off)) };
         const r = try l.temp(16, 8);
-        try l.store(.i64, r, try l.load(.i64, x.at, false), false);
-        const old = try l.load(.i64, at(x.at, 8), false);
+        try l.store(l.ptr, r, try l.load(l.ptr, x.at, false), false);
+        const old = try l.load(l.ptr, l.wordAt(x.at, 1), false);
         // Of the null pointer only the first half counts.
-        try l.store(.i64, at(r, 8), try l.binc(.add, .i64, old, if (l.m.arch == .aarch64) 2 * off else off), false);
+        try l.store(l.ptr, l.wordAt(r, 1), try l.binc(.add, l.ptr, old, if (l.u.target.armMembers()) 2 * off else off), false);
         return .{ .at = r };
     }
     if (b == .bool and a != .bool) {
         if (a == .member_ptr) {
-            if (l.repOf(from) != .mem) return .{ .v = try l.cmpc(.ne, .i64, x.v, -1) };
+            if (l.repOf(from) != .mem) return .{ .v = try l.cmpc(.ne, l.ptr, x.v, -1) };
             const zero = try nullFunction(l);
             return .{ .v = try sameFunction(l, x.at, zero, false) };
         }
@@ -759,7 +766,7 @@ pub fn arguments(l: *Lower, fty: Type, list: u32, first: usize) Error![]Arg {
 }
 
 fn argument(l: *Lower, e: u32, ty: Type) Error!Arg {
-    if (l.u.types.isRef(ty)) return .{ .x = .{ .v = try l.address(e) }, .t = try l.abiRep(u64_rep, 0) };
+    if (l.u.types.isRef(ty)) return .{ .x = .{ .v = try l.address(e) }, .t = try l.abiRep(l.ptrRep(), 0) };
     if (l.u.types.kind(ty) == .record) {
         const z = try l.measure(ty);
         const slot = try l.newSlot(z.size, @max(8, z.alignment));
@@ -772,7 +779,7 @@ fn argument(l: *Lower, e: u32, ty: Type) Error!Arg {
 }
 /// The object, reference or value of type `ty` at `r` as an argument.
 pub fn passed(l: *Lower, ty: Type, r: Ref) Error!Arg {
-    if (l.u.types.isRef(ty) or try l.byAddress(ty)) return .{ .x = .{ .v = try l.addr(r) }, .t = try l.abiRep(u64_rep, 0) };
+    if (l.u.types.isRef(ty) or try l.byAddress(ty)) return .{ .x = .{ .v = try l.addr(r) }, .t = try l.abiRep(l.ptrRep(), 0) };
     const t = try l.abiType(ty, false);
     if (t.size == 0) return .{ .x = .none, .t = t };
     // An empty class that takes a register is a byte of any value.
@@ -825,7 +832,7 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
         }
     }
     const args = try arguments(l, fty, x.b, if (self != null) 1 else 0);
-    if (self) |o| args[0] = .{ .x = .{ .v = o }, .t = try l.abiRep(u64_rep, 0) };
+    if (self) |o| args[0] = .{ .x = .{ .v = o }, .t = try l.abiRep(l.ptrRep(), 0) };
     if (x.loc != 0) l.loc = x.loc;
     const r = try l.resultOf(u.types.node(fty).a);
     l.nothrow = try gen_unwind.isQuiet(l, f, fty);
@@ -861,22 +868,22 @@ fn special(l: *Lower, f: u32, o: V, args: u32, qualified: bool) Error!?Value {
 
 /// The object and the address of the function for `(o.*m)(...)`.
 fn boundFunction(l: *Lower, o: V, m: Ref) Error![2]V {
-    const p = try l.load(.i64, m, false);
-    const adj = try l.load(.i64, at(m, 8), false);
-    const arm = l.m.arch == .aarch64;
-    const self = try l.bin(.add, .i64, o, if (arm) try l.binc(.sar, .i64, adj, 1) else adj);
+    const p = try l.load(l.ptr, m, false);
+    const adj = try l.load(l.ptr, l.wordAt(m, 1), false);
+    const arm = l.u.target.armMembers();
+    const self = try l.bin(.add, l.ptr, o, if (arm) try l.binc(.sar, l.ptr, adj, 1) else adj);
     const slot = try l.newSlot(8, 8);
-    try l.store(.i64, try l.slotRef(slot), p, false);
+    try l.store(l.ptr, try l.slotRef(slot), p, false);
     const virtual_ = try l.newBlock();
     const end = try l.newBlock();
-    try l.branch(try l.cmpc(.ne, .i64, try l.binc(.@"and", .i64, if (arm) adj else p, 1), 0), virtual_, end, 0);
+    try l.branch(try l.cmpc(.ne, l.ptr, try l.binc(.@"and", l.ptr, if (arm) adj else p, 1), 0), virtual_, end, 0);
     l.cur = virtual_;
     // Then it is a place in the table of virtual functions.
-    const table = try l.load(.i64, .{ .p = self }, false);
-    const entry = try l.bin(.add, .i64, table, p);
-    try l.store(.i64, try l.slotRef(slot), try l.load(.i64, .{ .p = entry, .off = if (arm) 0 else -1 }, false), false);
+    const table = try l.load(l.ptr, .{ .p = self }, false);
+    const entry = try l.bin(.add, l.ptr, table, p);
+    try l.store(l.ptr, try l.slotRef(slot), try l.load(l.ptr, .{ .p = entry, .off = if (arm) 0 else -1 }, false), false);
     try l.enter(end);
-    return .{ self, try l.load(.i64, try l.slotRef(slot), false) };
+    return .{ self, try l.load(l.ptr, try l.slotRef(slot), false) };
 }
 
 // ---- built-in functions ----
@@ -927,7 +934,7 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) E
         .__builtin_frame_address, .__builtin_return_address => {
             const level = try l.m.tryValue(args[0]) orelse return l.no(i, "the level must be a constant");
             if (level != .int or level.int != 0) return l.no(i, "only the function itself is supported here");
-            return .{ .v = try l.add(.{ .op = .frame, .ty = .i64, .imm = @intFromBool(b == .__builtin_frame_address) }) };
+            return .{ .v = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = @intFromBool(b == .__builtin_frame_address) }) };
         },
         .__builtin_alloca => return .{ .v = try l.allocate((try l.expr(args[0])).v, 16) },
         .__builtin_memcpy, .__builtin_memmove, .__builtin_memset, .__builtin_memcmp, .__builtin_memchr, .__builtin_strlen => return library(l, x, @tagName(b)["__builtin_".len..], args),
@@ -968,13 +975,13 @@ pub fn library(l: *Lower, x: *const Tree, name: []const u8, args: []const u32) E
 }
 
 pub fn leadingZeros(l: *Lower, ty: Ty, v: V) Error!V {
-    if (l.m.arch == .aarch64 or l.m.features.lzcnt) return l.un(.clz, ty, v);
+    if (l.m.arch != .x86_64 or l.m.features.lzcnt) return l.un(.clz, ty, v);
     const text = if (ty == .i64) "\tbsrq %rax, %rax\n" else "\tbsrl %eax, %eax\n";
     const r = (try l.blob(text, &.{.{ v, Loc.gp(0) }}, .{ .ret = .{ .{ .ty = ty, .loc = Loc.gp(0) }, .{} } }))[0];
     return l.binc(.xor, ty, r, ty.bits() - 1);
 }
 pub fn bitCount(l: *Lower, ty: Ty, v: V) Error!V {
-    if (l.m.arch == .aarch64 or l.m.features.popcnt) return l.un(.popcnt, ty, v);
+    if (l.m.arch != .x86_64 or l.m.features.popcnt) return l.un(.popcnt, ty, v);
     // Sums of pairs, of fours, of bytes, then all bytes at once.
     const fives: i64 = 0x5555_5555_5555_5555;
     const threes: i64 = 0x3333_3333_3333_3333;

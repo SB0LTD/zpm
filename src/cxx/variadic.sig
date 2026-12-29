@@ -2,8 +2,8 @@
 //! `va_start`, `va_arg`, `va_end` and `va_copy`, from the checks to the IR.
 //!
 //! `va_list` is what the system's C library has in its functions: on x86-64 (not Windows) an
-//! array of one structure, on ARM64 Linux the structure std::__va_list, elsewhere a pointer to
-//! the next argument. The function saves the registers that may have arguments when it begins.
+//! array of one structure, on ARM64 Linux the structure std::__va_list, on ARM a structure of that
+//! name around a pointer, elsewhere a pointer to the next argument. The function saves the registers that may have arguments when it begins.
 
 const std = @import("std");
 const opt = @import("opt");
@@ -31,12 +31,22 @@ const Ref = lower.Ref;
 const Value = lower.Value;
 const at = lower.at;
 
-const Kind = enum { pointer, sysv, aapcs };
+const Kind = enum { pointer, sysv, aapcs, arm };
 
 fn kindOf(t: Target) Kind {
     if (t.os == .windows) return .pointer;
     if (t.arch == .x86_64) return .sysv;
-    return if (t.os == .macos) .pointer else .aapcs;
+    if (t.arch.isArm()) return .arm;
+    // PowerPC 32 and s390x have arrays of a structure; there is no C++ for them yet.
+    return if (t.os == .macos or t.arch != .aarch64) .pointer else .aapcs;
+}
+/// What the pointer points at, which says how functions with one are named.
+fn pointee(t: Target) Type {
+    if (t.os != .linux) return .basic(.char);
+    return switch (t.arch) {
+        .x86, .powerpc64, .powerpc64le => .basic(.char),
+        else => .basic(.void),
+    };
 }
 
 // ---- the type ----
@@ -51,11 +61,15 @@ pub fn declare(p: *Parser) base.Error!void {
     const int = Type.basic(.int);
     const uint = Type.basic(.uint);
     u.va_list = switch (kindOf(u.target)) {
-        .pointer => try t.pointer(.basic(.char)),
+        .pointer => try t.pointer(pointee(u.target)),
         .sysv => try t.array(try record(p, global, "__va_list_tag", &.{ "gp_offset", "fp_offset", "overflow_arg_area", "reg_save_area" }, &.{ uint, uint, any, any }), 1),
         .aapcs => blk: {
             if (u.std_scope == none) _ = try u.newNamespace(global, u.known.std, false, 0);
             break :blk try record(p, u.std_scope, "__va_list", &.{ "__stack", "__gr_top", "__vr_top", "__gr_offs", "__vr_offs" }, &.{ any, any, any, int, int });
+        },
+        .arm => blk: {
+            if (u.std_scope == none) _ = try u.newNamespace(global, u.known.std, false, 0);
+            break :blk try record(p, u.std_scope, "__va_list", &.{"__ap"}, &.{any});
         },
     };
     _ = try u.declare(.{ .kind = .alias, .name = name, .loc = 0, .scope = global, .ty = u.va_list });
@@ -110,12 +124,60 @@ pub fn check(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32)
 /// Bytes from `frame` with imm 1 to the arguments on the stack.
 pub fn stackArguments(l: *const Lower, variadic: bool) i64 {
     // The registers of a variadic function are saved right below them.
-    return if (l.abi == .win_arm64 and variadic) 16 + 64 else 16;
+    return switch (l.m.arch) {
+        .x86_64, .aarch64 => if (l.abi == .win_arm64 and variadic) 16 + 64 else 16,
+        .x86, .m68k => 8,
+        .arm, .thumb => if (variadic) 8 + 16 else 8,
+        .riscv64, .loongarch64, .mips64, .mips64el => if (variadic) 64 else 0,
+        .riscv32 => if (variadic) 32 else 0,
+        .mips, .mipsel, .wasm32 => 0,
+        // Behind the caller's own words.
+        .powerpc => 8,
+        .powerpc64, .powerpc64le => 32,
+        .s390x => 160,
+        // Without the 2047 bytes that its stack pointer is away.
+        .sparc64 => 176,
+        // Behind the saved registers, the address of a result and the words of six arguments.
+        .sparc => 92,
+    };
 }
 
 /// Everything `va_arg` may ask for goes to memory at once. `s`: behind the parameters with a name.
 pub fn save(l: *Lower, s: *const cabi.State) lower.Error!void {
     l.va = .{ .on = true, .gp = s.gp, .sse = s.sse, .stack = s.stack };
+    switch (l.m.arch) {
+        .x86_64, .aarch64 => {},
+        // The prologue stores all of them.
+        .riscv64, .riscv32, .loongarch64 => {
+            if (s.gp < 8) l.va.stack = -@as(i64, (8 - s.gp) * l.word());
+            return;
+        },
+        .arm, .thumb => {
+            if (s.gp < 4) l.va.stack = -@as(i64, (4 - s.gp) * 4);
+            return;
+        },
+        // Where the words of the first arguments would be.
+        .mips, .mipsel => {
+            l.va.stack = 4 * @as(i64, s.gp);
+            return;
+        },
+        .mips64, .mips64el => {
+            l.va.stack = 8 * @as(i64, s.gp) - 64;
+            return;
+        },
+        .powerpc64, .powerpc64le => {
+            const home: Ref = .{ .p = try l.incoming(), .off = 32 };
+            for (@min(8, s.gp)..8) |k| {
+                const v = try l.add(.{ .op = .param, .ty = .i64, .aux = Loc.gp(@intCast(3 + k)) });
+                try l.store(.i64, at(home, @intCast(8 * k)), v, true);
+            }
+            l.va.stack = 8 * @as(i64, s.gp);
+            return;
+        },
+        // No argument is in a register.
+        .x86, .m68k => return,
+        else => return error.Unsupported,
+    }
     switch (l.abi) {
         .win64, .win_arm64 => {
             const regs: []const u8 = if (l.abi == .win64) &.{ 1, 2, 8, 9 } else &.{ 0, 1, 2, 3, 4, 5, 6, 7 };
@@ -157,7 +219,7 @@ pub fn code(l: *Lower, i: u32, x: *const Tree, b: features.Builtin) lower.Error!
         .__builtin_va_copy => {
             const to = try listOf(l, args[0]);
             const size: u64 = switch (kindOf(l.u.target)) {
-                .pointer => 8,
+                .pointer, .arm => l.word(),
                 .sysv => 24,
                 .aapcs => 32,
             };
@@ -172,8 +234,7 @@ fn start(l: *Lower, i: u32, e: u32) lower.Error!void {
     const va = l.va;
     if (!va.on) return l.no(i, "va_start in a function without variable arguments");
     const p = try listOf(l, e);
-    const fp = try l.add(.{ .op = .frame, .ty = .i64, .imm = 1 });
-    const stack = try l.binc(.add, .i64, fp, stackArguments(l, true) + va.stack);
+    const stack = try l.binc(.add, l.ptr, try l.incoming(), stackArguments(l, true) + va.stack);
     switch (l.abi) {
         .sysv => {
             try l.store(.i32, p, try l.con(.i32, 8 * @as(i64, va.gp)), false);
@@ -190,7 +251,7 @@ fn start(l: *Lower, i: u32, e: u32) lower.Error!void {
             try l.store(.i32, at(p, 24), try l.con(.i32, -8 * (8 - @as(i64, @min(8, va.gp)))), false);
             try l.store(.i32, at(p, 28), try l.con(.i32, -16 * (8 - @as(i64, @min(8, va.sse)))), false);
         },
-        else => try l.store(.i64, p, stack, false),
+        else => try l.store(l.ptr, p, stack, false),
     }
 }
 
@@ -203,8 +264,26 @@ pub fn next(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
     const p = try listOf(l, x.a);
     if (t.size == 0) return if (l.repOf(ty) == .mem) .{ .at = try l.temp(1, 1) } else .none;
     const kind = kindOf(l.u.target);
-    var s: cabi.State = .init(l.m.abi, kind == .pointer);
+    var s = l.newState(kind == .pointer or kind == .arm);
     const pass = s.arg(t, l.m.abi != .apple_arm64);
+    if (l.m.cpu != null) {
+        // One pointer over words, the first of which came in registers.
+        const w = l.word();
+        const by_ref = pass.kind == .pointer;
+        var alignment = w;
+        if (l.m.arch == .x86) {
+            for (t.leaves) |y| if (y.size == 16 and y.kind != .int) {
+                alignment = 16;
+            };
+        } else if (!by_ref and l.m.arch != .m68k and t.alignment >= 2 * w and (l.abi != .elfv2 or t.aggregate)) alignment = 2 * w;
+        var cur = try l.load(l.ptr, p, false);
+        if (alignment > w) cur = try l.binc(.@"and", l.ptr, try l.binc(.add, l.ptr, cur, alignment - 1), -@as(i64, alignment));
+        const size = if (by_ref) w else std.mem.alignForward(u32, t.size, w);
+        try l.store(l.ptr, p, try l.binc(.add, l.ptr, cur, size), false);
+        if (by_ref) cur = try l.load(l.ptr, .{ .p = cur }, false);
+        const inset: i64 = if (l.isBig() and !by_ref) cabi.State.inset(l.abi, t) else 0;
+        return own(l, ty, l.placed(.{ .p = cur, .off = inset }, if (by_ref) @max(1, t.alignment) else w));
+    }
     switch (kind) {
         .pointer => {
             const win = l.m.abi == .win64;
@@ -221,6 +300,8 @@ pub fn next(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
             return inRegisters(l, ty, p, &pass, t);
         },
         .aapcs => {},
+        // Not without a `cpu`.
+        .arm => return error.Unsupported,
     }
     const by_ref = pass.kind == .pointer;
     if (pass.kind != .parts and !by_ref) return l.no(i, "va_arg for this type is not supported yet");
