@@ -1,26 +1,32 @@
 //! The global symbols an object file defines, for the index of a static library. ELF, COFF (also
-//! "big" objects and short import objects), Mach-O and WebAssembly objects; other files have none.
+//! "big" objects and short import objects), Mach-O (also for several processors) and WebAssembly
+//! objects; other files have none.
 
 const std = @import("std");
+const universal = @import("universal.sig");
 
 pub const Error = error{
     /// The object file points outside of itself.
     InvalidObject,
     /// LLVM bitcode, for which there is no reader here.
     UnsupportedBitcode,
-    /// A Mach-O file for several processors as a member of an archive.
-    UnsupportedUniversal,
-    /// ARM64EC objects need an index of their own.
-    UnsupportedArm64Ec,
 };
 
-/// A name in two parts: import objects define `__imp_NAME`, which no file spells out.
+/// A name in parts: import objects define `__imp_NAME` and, for ARM64EC, other forms of the name,
+/// which no file spells out.
 pub const Name = struct {
     prefix: []const u8 = "",
     name: []const u8,
+    /// Between `name` and `rest`.
+    middle: []const u8 = "",
+    rest: []const u8 = "",
 
     pub fn len(n: Name) usize {
-        return n.prefix.len + n.name.len;
+        return n.prefix.len + n.name.len + n.middle.len + n.rest.len;
+    }
+
+    pub fn write(n: Name, out: *std.Io.Writer) std.Io.Writer.Error!void {
+        for ([_][]const u8{ n.prefix, n.name, n.middle, n.rest }) |s| try out.writeAll(s);
     }
 
     pub fn order(a: Name, b: Name) std.math.Order {
@@ -34,11 +40,16 @@ pub const Name = struct {
     }
 
     fn at(n: Name, i: usize) u8 {
-        return if (i < n.prefix.len) n.prefix[i] else n.name[i - n.prefix.len];
+        var left = i;
+        for ([_][]const u8{ n.prefix, n.name, n.middle }) |s| {
+            if (left < s.len) return s[left];
+            left -= s.len;
+        }
+        return n.rest[left];
     }
 };
 
-pub const Kind = enum { elf, coff, coff_import, macho, wasm, other };
+pub const Kind = enum { elf, coff, coff_import, macho, macho_universal, wasm, other };
 
 /// What a file is, by its first bytes.
 pub fn kindOf(data: []const u8) Error!Kind {
@@ -48,11 +59,7 @@ pub fn kindOf(data: []const u8) Error!Kind {
         return error.UnsupportedBitcode;
     if (data.len >= 8) switch (std.mem.readInt(u32, data[0..4], .little)) {
         0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe => return .macho,
-        0xbebafeca, 0xbfbafeca => {
-            // Java classes start with the same four bytes; their next number is 43 at least.
-            if (std.mem.readInt(u32, data[4..8], .big) < 43) return error.UnsupportedUniversal;
-            return .other;
-        },
+        0xbebafeca, 0xbfbafeca => return if (universal.is(data)) .macho_universal else .other,
         else => {},
     };
     if (data.len >= 20) {
@@ -60,12 +67,11 @@ pub fn kindOf(data: []const u8) Error!Kind {
         const second = std.mem.readInt(u16, data[2..4], .little);
         if (machine == 0 and second == 0xffff) {
             const version = std.mem.readInt(u16, data[4..6], .little);
-            if (std.mem.readInt(u16, data[6..8], .little) == machine_arm64ec) return error.UnsupportedArm64Ec;
             if (version == 0) return .coff_import;
             return if (isBigObject(data)) .coff else .other;
         }
         switch (machine) {
-            machine_arm64ec, machine_arm64x => return error.UnsupportedArm64Ec,
+            machine_arm64ec, machine_arm64x => return .coff,
             // x86, x86-64, ARM64, ARM, Thumb, ARM (Windows CE)
             0x014c, 0x8664, 0xaa64, 0x01c4, 0x01c2, 0x01c0 => return .coff,
             // RISC-V and LoongArch, 32 and 64 bits
@@ -76,8 +82,32 @@ pub fn kindOf(data: []const u8) Error!Kind {
     return .other;
 }
 
+const machine_arm64 = 0xaa64;
 const machine_arm64ec = 0xa641;
 const machine_arm64x = 0xa64e;
+
+/// The processor of a COFF or import object (`IMAGE_FILE_MACHINE_*`).
+pub fn coffMachine(data: []const u8) ?u16 {
+    const at: usize = switch (kindOf(data) catch return null) {
+        .coff_import => 6,
+        // "Big" objects start with 0 and 0xffff, too.
+        .coff => if (data[2] == 0xff and data[3] == 0xff and data[0] == 0) 6 else 0,
+        else => return null,
+    };
+    return std.mem.readInt(u16, data[at..][0..2], .little);
+}
+
+/// ARM64EC: ARM64 code that calls and is called like x86-64 code. An archive with such an object
+/// has two indexes, one for native ARM64 programs and one for the others.
+pub fn isArm64Ec(data: []const u8) bool {
+    const machine = coffMachine(data) orelse return false;
+    return machine == machine_arm64ec or machine == machine_arm64x;
+}
+
+/// Whether the symbols of an object belong into the second index of such an archive.
+pub fn isForEcIndex(data: []const u8) bool {
+    return (coffMachine(data) orelse return false) != machine_arm64;
+}
 
 fn isBigObject(data: []const u8) bool {
     const class_id = "\xc7\xa1\xba\xd1\xee\xba\xa9\x4b\xaf\x20\xfa\xf6\x6a\xa4\xdc\xb8";
@@ -96,21 +126,40 @@ pub const Iterator = struct {
     table: usize = 0,
     strings: []const u8 = "",
     pos: usize = 0,
+    ec: bool = false,
+    slices: ?universal.Iterator = null,
 
     pub fn init(data: []const u8) Error!Iterator {
         var it: Iterator = .{ .data = data, .kind = try kindOf(data) };
         switch (it.kind) {
             .elf => try it.initElf(),
             .coff => try it.initCoff(),
-            .coff_import => it.count = 2,
+            .coff_import => {
+                it.ec = isArm64Ec(data);
+                it.count = if (it.ec) 4 else 2;
+            },
             .macho => try it.initMacho(),
+            .macho_universal => it.slices = universal.Iterator.init(data) catch return error.InvalidObject,
             .wasm => try it.initWasm(),
             .other => {},
         }
         return it;
     }
 
+    /// The files for the processors one after the other; a name that several define comes again.
     pub fn next(it: *Iterator) Error!?Name {
+        if (it.slices == null) return it.nextHere();
+        while (true) {
+            if (it.kind != .macho_universal) if (try it.nextHere()) |name| return name;
+            var slices = it.slices.?;
+            const slice = (slices.next() catch return error.InvalidObject) orelse return null;
+            if (try kindOf(slice.data) == .macho_universal) return error.InvalidObject;
+            it.* = try .init(slice.data);
+            it.slices = slices;
+        }
+    }
+
+    fn nextHere(it: *Iterator) Error!?Name {
         while (it.index < it.count) {
             const found = switch (it.kind) {
                 .elf => try it.nextElf(),
@@ -118,7 +167,7 @@ pub const Iterator = struct {
                 .coff_import => try it.nextImport(),
                 .macho => try it.nextMacho(),
                 .wasm => try it.nextWasm(),
-                .other => unreachable,
+                .macho_universal, .other => unreachable,
             };
             if (found) |name| if (name.len() != 0) return name;
         }
@@ -243,10 +292,49 @@ pub const Iterator = struct {
         const strings = try part(it.data, 20, len);
         const name = untilZero(strings);
         if (name.len == strings.len) return error.InvalidObject;
-        defer it.index += 1;
-        if (it.index == 0) return .{ .prefix = "__imp_", .name = name };
+        const i = it.index;
+        it.index += 1;
         const is_data = try it.int(u16, 18) & 3 == 1;
-        return if (is_data) null else .{ .name = name };
+        if (!it.ec) {
+            if (i == 0) return .{ .prefix = "__imp_", .name = name };
+            return if (is_data) null else .{ .name = name };
+        }
+        if (is_data and i != 0) return null;
+        const names = ecNames(name);
+        return switch (i) {
+            0 => withPrefix("__imp_", names.x86),
+            1 => names.x86,
+            2 => withPrefix("__imp_aux_", names.x86),
+            else => names.ec,
+        };
+    }
+
+    fn withPrefix(prefix: []const u8, name: Name) Name {
+        var n = name;
+        n.prefix = prefix;
+        return n;
+    }
+
+    /// The name of a function as x86-64 code and as ARM64EC code knows it: `f` and `#f`, or for C++
+    /// `?f@@YAXXZ` and `?f@@$$hYAXXZ`. The import object has either.
+    fn ecNames(name: []const u8) struct { x86: Name, ec: Name } {
+        const mark = "$$h";
+        if (name.len != 0 and name[0] == '#') return .{ .x86 = .{ .name = name[1..] }, .ec = .{ .name = name } };
+        if (name.len == 0 or name[0] != '?') return .{ .x86 = .{ .name = name }, .ec = .{ .prefix = "#", .name = name } };
+        if (std.mem.indexOf(u8, name, mark)) |at| return .{
+            .x86 = .{ .name = name[0..at], .rest = name[at + mark.len ..] },
+            .ec = .{ .name = name },
+        };
+        // The mark stands behind the qualified name, which ends in two `@`; of three the first
+        // belongs to an operator or a template.
+        const two = std.mem.indexOf(u8, name, "@@");
+        const at = if (two != null and !std.mem.startsWith(u8, name[two.?..], "@@@"))
+            two.? + 2
+        else if (std.mem.indexOfScalar(u8, name, '@')) |one| one + 1 else name.len;
+        return .{
+            .x86 = .{ .name = name },
+            .ec = .{ .name = name[0..at], .middle = mark, .rest = name[at..] },
+        };
     }
 
     fn initMacho(it: *Iterator) Error!void {
@@ -383,9 +471,10 @@ fn expectNames(data: []const u8, names: []const []const u8) !void {
     var buf: [64]u8 = undefined;
     for (names) |expected| {
         const name = (try it.next()) orelse return error.TestExpectedEqual;
-        @memcpy(buf[0..name.prefix.len], name.prefix);
-        @memcpy(buf[name.prefix.len..name.len()], name.name);
-        try std.testing.expect(std.mem.eql(u8, expected, buf[0..name.len()]));
+        var out: std.Io.Writer = .fixed(&buf);
+        try name.write(&out);
+        try std.testing.expect(std.mem.eql(u8, expected, out.buffered()));
+        try std.testing.expectEqual(expected.len, name.len());
     }
     try std.testing.expect(try it.next() == null);
     // No file cut short is read past its end.
@@ -460,7 +549,20 @@ test "import objects" {
     putInts(&f, 18, u16, &.{(1 << 2) | 1});
     try expectNames(&f, &.{"__imp_Sleep"});
     putInts(&f, 6, u16, &.{0xa641});
-    try std.testing.expectError(error.UnsupportedArm64Ec, Iterator.init(&f));
+    try expectNames(&f, &.{"__imp_Sleep"});
+    putInts(&f, 18, u16, &.{1 << 2});
+    try expectNames(&f, &.{ "__imp_Sleep", "Sleep", "__imp_aux_Sleep", "#Sleep" });
+    try std.testing.expect(isArm64Ec(&f) and isForEcIndex(&f));
+}
+
+test "ARM64EC names of C++" {
+    const names = "?f@@YAXXZ\x00a.dll\x00";
+    var f: [20 + names.len]u8 = @splat(0);
+    putInts(&f, 0, u16, &.{ 0, 0xffff, 0, 0xa641 });
+    putInts(&f, 12, u32, &.{names.len});
+    putInts(&f, 18, u16, &.{1 << 2});
+    @memcpy(f[20..], names);
+    try expectNames(&f, &.{ "__imp_?f@@YAXXZ", "?f@@YAXXZ", "__imp_aux_?f@@YAXXZ", "?f@@$$hYAXXZ" });
 }
 
 test "Mach-O symbols" {
@@ -473,6 +575,13 @@ test "Mach-O symbols" {
         f[56 + i * 16 + 4] = s[1];
     }
     try expectNames(&f, &.{"_main"});
+
+    // The same file twice, for two processors.
+    var fat: [8 + 2 * 20 + f.len]u8 = @splat(0);
+    for ([_]u32{ 0xcafebabe, 2, 7, 3, 48, f.len, 0, 12, 0, 48, f.len, 0 }, 0..) |x, i|
+        std.mem.writeInt(u32, fat[4 * i ..][0..4], x, .big);
+    @memcpy(fat[48..], &f);
+    try expectNames(&fat, &.{ "_main", "_main" });
 }
 
 test "WebAssembly symbols" {

@@ -1,7 +1,7 @@
 //! Static libraries: reading and writing `ar` archives without an allocator.
 //!
 //! Formats: GNU (`/`, `//`, and `/SYM64/` above 4 GiB), GNU thin, BSD and Darwin (`#1/N` names and
-//! `__.SYMDEF`), and COFF with both linker members. `Reader` goes over the members of any of them;
+//! `__.SYMDEF`), and COFF with both linker members, and a third for ARM64EC. `Reader` goes over the members of any of them;
 //! `Writer` writes one, given the members and the symbols each one defines (see `symbols`).
 //!
 //! Also here: `elf_stub`, shared objects that only have symbols, to link against a C library.
@@ -10,6 +10,7 @@ const std = @import("std");
 
 pub const symbols = @import("symbols.sig");
 pub const elf_stub = @import("elf_stub.sig");
+pub const universal = @import("universal.sig");
 
 pub const magic = "!<arch>\n";
 pub const magic_thin = "!<thin>\n";
@@ -48,6 +49,8 @@ pub const Reader = struct {
     long_names: []const u8,
     /// The first index, if there is one.
     index: ?Index,
+    /// The symbols for ARM64EC programs, if the archive keeps them apart.
+    ec_index: ?Index,
 
     pub fn init(bytes: []const u8) Error!Reader {
         const thin = std.mem.startsWith(u8, bytes, magic_thin);
@@ -59,20 +62,24 @@ pub const Reader = struct {
             .format = .gnu,
             .long_names = "",
             .index = null,
+            .ec_index = null,
         };
         var probe = r;
         r.format = try probe.detect();
         r.index = probe.index;
+        r.ec_index = probe.ec_index;
         r.long_names = probe.long_names;
         return r;
     }
 
     fn detect(r: *Reader) Error!Format {
         var linker_members: usize = 0;
+        var second: []const u8 = "";
         while (try r.entry()) |e| switch (e.kind) {
             .index => {
                 if (r.index == null) r.index = .{ .table = e.data, .kind = .gnu };
                 linker_members += 1;
+                if (linker_members == 2) second = e.data;
             },
             .index64 => if (r.index == null) {
                 r.index = .{ .table = e.data, .kind = .gnu64 };
@@ -83,6 +90,12 @@ pub const Reader = struct {
                 return .darwin;
             },
             .names => r.long_names = e.data,
+            .ec_index => {
+                if (second.len < 4) return error.InvalidArchive;
+                const n = std.mem.readInt(u32, second[0..4], .little);
+                if (n > (second.len - 4) / 4) return error.InvalidArchive;
+                r.ec_index = .{ .table = e.data, .kind = .ec, .members = second[4..][0 .. 4 * n] };
+            },
             .other_index => {},
             .member => {
                 if (linker_members > 1) return .coff;
@@ -113,7 +126,7 @@ pub const Reader = struct {
     }
 
     const Entry = struct {
-        kind: enum { index, index64, symdef, symdef64, other_index, names, member },
+        kind: enum { index, index64, symdef, symdef64, ec_index, other_index, names, member },
         bsd_name: bool = false,
         name: []const u8 = "",
         date: u64,
@@ -150,8 +163,10 @@ pub const Reader = struct {
             e.kind = .names;
         } else if (std.mem.eql(u8, raw, "/SYM64/")) {
             e.kind = .index64;
+        } else if (std.mem.eql(u8, raw, ec_symbols)) {
+            e.kind = .ec_index;
         } else if (raw.len > 2 and raw[0] == '/' and raw[1] == '<') {
-            e.kind = .other_index; // /<ECSYMBOLS>/, /<HYBRIDMAP>/
+            e.kind = .other_index; // /<HYBRIDMAP>/, /<XFGHASHMAP>/
         }
         const start = r.pos + header_len;
         if (e.kind == .member and r.thin) {
@@ -211,10 +226,14 @@ fn number(comptime T: type, field: []const u8, base: u8) Error!T {
     return x;
 }
 
+const ec_symbols = "/<ECSYMBOLS>/";
+
 /// The symbols of an archive and the members that define them.
 pub const Index = struct {
     table: []const u8,
-    kind: enum { gnu, gnu64, bsd, bsd64 },
+    kind: enum { gnu, gnu64, bsd, bsd64, ec },
+    /// `ec`: the offsets of the members, which the table refers to by number.
+    members: []const u8 = "",
     i: usize = 0,
     strings_pos: usize = 0,
 
@@ -249,6 +268,20 @@ pub const Index = struct {
                 const name = try stringAt(x.table, strings + @as(usize, @intCast(name_off)));
                 x.i += 1;
                 return .{ .name = name, .offset = try x.int(at + word) };
+            },
+            .ec => {
+                if (x.i >= n) return null;
+                if (n > (x.table.len - 4) / 2) return error.InvalidArchive;
+                if (x.i == 0) x.strings_pos = @intCast(4 + 2 * n);
+                const number_of = std.mem.readInt(u16, x.table[4 + 2 * x.i ..][0..2], .little);
+                if (number_of == 0 or number_of > x.members.len / 4) return error.InvalidArchive;
+                const name = try stringAt(x.table, x.strings_pos);
+                x.strings_pos += name.len + 1;
+                x.i += 1;
+                return .{
+                    .name = name,
+                    .offset = std.mem.readInt(u32, x.members[4 * (@as(usize, number_of) - 1) ..][0..4], .little),
+                };
             },
         }
     }
@@ -287,6 +320,9 @@ pub const Input = struct {
 pub const Symbol = struct {
     name: symbols.Name,
     member: u32,
+    /// For the index of ARM64EC programs (only COFF): `symbols.isForEcIndex`, in an archive with a
+    /// member for which `symbols.isArm64Ec` holds.
+    ec: bool = false,
 };
 
 pub const Options = struct {
@@ -318,9 +354,12 @@ pub const Writer = struct {
     offsets: []const u64,
     /// The symbols the index has, in its order.
     order: []const u32,
+    /// The same for ARM64EC programs.
+    ec_order: []const u32,
     wide: bool,
     first_size: u64,
     second_size: u64,
+    ec_size: u64,
     names_size: u64,
     total: u64,
 
@@ -343,20 +382,25 @@ pub const Writer = struct {
             if (m.data.len > 9_999_999_000) return error.TooLarge;
         }
 
-        var used: usize = 0;
+        var used: []const u32 = &.{};
+        var used_ec: []const u32 = &.{};
         if (options.index) {
-            for (0..defined.len) |i| order[i] = @intCast(i);
-            used = defined.len;
-            if (coff) {
-                // The second linker member is sorted, for binary search; a name has one entry,
-                // of the first member that defines it.
-                std.mem.sortUnstable(u32, order[0..used], defined, lessThan);
-                used = 0;
-                for (0..defined.len) |i| {
-                    if (used != 0 and defined[order[i]].name.order(defined[order[used - 1]].name) == .eq) continue;
-                    order[used] = order[i];
-                    used += 1;
+            // From the front, and those for ARM64EC from the back.
+            var n: usize = 0;
+            var ec_start = defined.len;
+            for (defined, 0..) |s, i| {
+                if (s.ec and coff) {
+                    ec_start -= 1;
+                    order[ec_start] = @intCast(i);
+                } else {
+                    order[n] = @intCast(i);
+                    n += 1;
                 }
+            }
+            used = order[0..n];
+            if (coff) {
+                used = sorted(order[0..n], defined);
+                used_ec = sorted(order[ec_start..defined.len], defined);
             }
         }
 
@@ -365,10 +409,12 @@ pub const Writer = struct {
             .members = members,
             .symbols = defined,
             .offsets = offsets[0..members.len],
-            .order = order[0..used],
+            .order = used,
+            .ec_order = used_ec,
             .wide = false,
             .first_size = 0,
             .second_size = 0,
+            .ec_size = 0,
             .names_size = 0,
             .total = 0,
         };
@@ -381,6 +427,19 @@ pub const Writer = struct {
             },
         };
         return w;
+    }
+
+    /// COFF's second linker member is sorted, for binary search; a name has one entry, of the first
+    /// member that defines it.
+    fn sorted(order: []u32, defined: []const Symbol) []const u32 {
+        std.mem.sortUnstable(u32, order, defined, lessThan);
+        var n: usize = 0;
+        for (0..order.len) |i| {
+            if (n != 0 and defined[order[i]].name.order(defined[order[n - 1]].name) == .eq) continue;
+            order[n] = order[i];
+            n += 1;
+        }
+        return order[0..n];
     }
 
     fn lessThan(defined: []const Symbol, a: u32, b: u32) bool {
@@ -420,6 +479,12 @@ pub const Writer = struct {
         }
         w.names_size = std.mem.alignForward(u64, w.names_size, 2);
         if (w.names_size != 0) pos += header_len + w.names_size;
+        if (w.ec_order.len != 0) {
+            w.ec_size = 4 + 2 * @as(u64, w.ec_order.len);
+            for (w.ec_order) |i| w.ec_size += w.symbols[i].name.len() + 1;
+            w.ec_size = std.mem.alignForward(u64, w.ec_size, 2);
+            pos += header_len + w.ec_size;
+        }
         for (w.members, offsets[0..w.members.len]) |m, *offset| {
             offset.* = pos;
             pos += header_len;
@@ -476,7 +541,7 @@ pub const Writer = struct {
                 at += w.symbols[i].name.len() + 1;
             }
             try w.wordLittle(out, strings);
-            try w.names(out);
+            try w.names(out, w.order);
             try out.splatByteAll(0, @intCast(w.first_size - (2 * word + 2 * n * word + strings)));
         } else {
             var written = word + n * word;
@@ -486,7 +551,7 @@ pub const Writer = struct {
                 try w.wordBig(out, w.offsets[w.symbols[i].member]);
                 written += w.symbols[i].name.len() + 1;
             }
-            try w.names(out);
+            try w.names(out, w.order);
             try out.splatByteAll(0, @intCast(w.first_size - written));
             if (coff) {
                 written = written - 4 * n - 4 + 8 + 4 * @as(u64, w.members.len) + 2 * n;
@@ -495,7 +560,7 @@ pub const Writer = struct {
                 for (w.offsets) |offset| try out.writeInt(u32, @intCast(offset), .little);
                 try out.writeInt(u32, @intCast(n), .little);
                 for (w.order) |i| try out.writeInt(u16, @intCast(w.symbols[i].member + 1), .little);
-                try w.names(out);
+                try w.names(out, w.order);
                 try out.splatByteAll(0, @intCast(w.second_size - written));
             }
         };
@@ -511,6 +576,17 @@ pub const Writer = struct {
                 written += w.longLen(m.name);
             }
             try out.splatByteAll('\n', @intCast(w.names_size - written));
+        }
+        if (w.ec_order.len != 0) {
+            try header(out, ec_symbols, 0, 0, 0, 0, w.ec_size);
+            try out.writeInt(u32, @intCast(w.ec_order.len), .little);
+            var written: u64 = 4 + 2 * @as(u64, w.ec_order.len);
+            for (w.ec_order) |i| {
+                try out.writeInt(u16, @intCast(w.symbols[i].member + 1), .little);
+                written += w.symbols[i].name.len() + 1;
+            }
+            try w.names(out, w.ec_order);
+            try out.splatByteAll(0, @intCast(w.ec_size - written));
         }
         var long: u64 = 0;
         for (w.members, w.offsets) |m, offset| {
@@ -540,10 +616,9 @@ pub const Writer = struct {
         }
     }
 
-    fn names(w: *const Writer, out: *std.Io.Writer) std.Io.Writer.Error!void {
-        for (w.order) |i| {
-            try out.writeAll(w.symbols[i].name.prefix);
-            try out.writeAll(w.symbols[i].name.name);
+    fn names(w: *const Writer, out: *std.Io.Writer, order: []const u32) std.Io.Writer.Error!void {
+        for (order) |i| {
+            try w.symbols[i].name.write(out);
             try out.writeByte(0);
         }
     }
@@ -616,6 +691,7 @@ fn digits10(x: u64, buf: []u8) []const u8 {
 test {
     _ = symbols;
     _ = elf_stub;
+    _ = universal;
 }
 
 const test_members = [_]Input{
@@ -723,6 +799,34 @@ test "the second linker member of COFF" {
     for ([_]u16{ 2, 2, 1, 4 }, 0..) |member, i|
         try std.testing.expectEqual(member, std.mem.readInt(u16, file[symbols_at + 4 + 2 * i ..][0..2], .little));
     try std.testing.expect(std.mem.startsWith(u8, file[symbols_at + 12 ..], "__imp_f\x00f\x00main\x00z\x00"));
+}
+
+test "an archive for ARM64 and ARM64EC" {
+    const members = [_]Input{ .{ .name = "a.o", .data = "native" }, .{ .name = "b.o", .data = "ec" } };
+    const defined = [_]Symbol{
+        .{ .name = .{ .name = "f" }, .member = 0 },
+        .{ .name = .{ .name = "f" }, .member = 1, .ec = true },
+        .{ .name = .{ .prefix = "#", .name = "f" }, .member = 1, .ec = true },
+    };
+    var offsets: [2]u64 = undefined;
+    var order: [3]u32 = undefined;
+    const w: Writer = try .init(.{ .format = .coff }, &members, &defined, &offsets, &order);
+    var buf: [1024]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    try w.write(&out);
+    try std.testing.expectEqual(w.total, out.buffered().len);
+    var r: Reader = try .init(out.buffered());
+    var index = r.index.?;
+    try std.testing.expectEqual(offsets[0], (try index.next()).?.offset);
+    try std.testing.expect(try index.next() == null);
+    var ec = r.ec_index.?;
+    for ([_][]const u8{ "#f", "f" }) |name| {
+        const e = (try ec.next()).?;
+        try std.testing.expect(std.mem.eql(u8, name, e.name));
+        try std.testing.expectEqual(offsets[1], e.offset);
+    }
+    try std.testing.expect(try ec.next() == null);
+    try std.testing.expect(std.mem.eql(u8, "native", (try r.next()).?.data));
 }
 
 test "archives that are none" {
