@@ -7,7 +7,7 @@
 const std = @import("std");
 const cv = @import("cv.sig");
 
-pub const Error = error{ NoSpace, TooLarge, Internal };
+pub const Error = error{ NoSpace, TooLarge, Internal, WriteFailed };
 
 pub const block_size = 4096;
 pub const magic = "Microsoft C/C++ MSF 7.00\r\n\x1aDS\x00\x00\x00";
@@ -66,24 +66,113 @@ pub fn plan(sizes: []const u32, firsts: []u32) Error!Layout {
     };
 }
 
-/// Writes one stream from the front.
+/// Writes a file from its first byte to its last: nothing of it is kept in memory. The streams go
+/// in the order of their numbers.
+pub const File = struct {
+    l: *const Layout,
+    w: *std.Io.Writer,
+    /// Bytes written.
+    pos: usize = 0,
+    /// How many streams have begun.
+    begun: usize = 0,
+
+    /// Writes what is before the streams.
+    pub fn init(l: *const Layout, w: *std.Io.Writer) Error!File {
+        var f: File = .{ .l = l, .w = w };
+        var head: [56]u8 = @splat(0);
+        head[0..magic.len].* = magic.*;
+        cv.put(u32, &head, 32, block_size);
+        cv.put(u32, &head, 36, 1); // the map in use
+        cv.put(u32, &head, 40, l.num_blocks);
+        cv.put(u32, &head, 44, l.directory_bytes);
+        cv.put(u32, &head, 48, 0);
+        cv.put(u32, &head, 52, usable(1));
+        try f.put(&head);
+        try f.endBlock();
+
+        const directory_blocks = blocks(l.directory_bytes);
+        for (0..directory_blocks) |i| try f.number(usable(Layout.directory_first + @as(u32, @intCast(i))));
+        try f.endBlock();
+
+        try f.number(@intCast(l.sizes.len));
+        for (l.sizes) |x| try f.number(x);
+        for (l.sizes, l.firsts) |x, first| {
+            for (0..blocks(x)) |i| try f.number(usable(first + @as(u32, @intCast(i))));
+        }
+        try f.endBlock();
+        return f;
+    }
+
+    /// Starts stream `i`. All before it have to be `done`.
+    pub fn stream(f: *File, i: usize) Error!Stream {
+        if (i != f.begun or i >= f.l.sizes.len) return error.Internal;
+        f.begun += 1;
+        if (f.l.sizes[i] > 0) {
+            try f.skipMaps();
+            if (f.pos != @as(usize, usable(f.l.firsts[i])) * block_size) return error.Internal;
+        }
+        return .{ .f = f, .size = f.l.sizes[i] };
+    }
+
+    /// After the last stream.
+    pub fn finish(f: *File) Error!void {
+        // An interval that is begun has its maps.
+        try f.skipMaps();
+        if (f.begun != f.l.sizes.len or f.pos != f.l.fileSize()) return error.Internal;
+    }
+
+    fn number(f: *File, x: u32) Error!void {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, x, .little);
+        try f.put(&b);
+    }
+    fn put(f: *File, all: []const u8) Error!void {
+        var left = all;
+        while (left.len > 0) {
+            try f.skipMaps();
+            // Up to the next maps.
+            const interval = block_size * block_size;
+            const at = f.pos % interval;
+            const len = @min(left.len, if (at < block_size) block_size - at else interval + block_size - at);
+            try f.w.writeAll(left[0..len]);
+            f.pos += len;
+            left = left[len..];
+        }
+    }
+    fn endBlock(f: *File) Error!void {
+        const len = (block_size - f.pos % block_size) % block_size;
+        try f.w.splatByteAll(0, len);
+        f.pos += len;
+    }
+
+    /// Writes the maps of free blocks if this is where they are. A set bit is a free block. The
+    /// maps' blocks, one per interval, are one long map; the second map is not in use.
+    fn skipMaps(f: *File) Error!void {
+        if (f.pos % (block_size * block_size) != block_size) return;
+        const interval = f.pos / (block_size * block_size);
+        var map: [block_size]u8 = @splat(0xff);
+        const first_bit = @as(u64, interval) * block_size * 8;
+        if (first_bit < f.l.num_blocks) {
+            const n: usize = @intCast(@min(f.l.num_blocks - first_bit, block_size * 8));
+            @memset(map[0 .. n / 8], 0);
+            if (n % 8 != 0) map[n / 8] = @as(u8, 0xff) << @intCast(n % 8);
+        }
+        try f.w.writeAll(&map);
+        try f.w.splatByteAll(0xff, block_size);
+        f.pos += 2 * block_size;
+    }
+};
+
+/// One stream, from the front.
 pub const Stream = struct {
-    file: []u8,
-    first: u32,
+    f: *File,
     size: u32,
     n: u32 = 0,
 
     pub fn bytes(s: *Stream, all: []const u8) Error!void {
         if (all.len > s.size - s.n) return error.Internal;
-        var left = all;
-        while (left.len > 0) {
-            const in_block = s.n % block_size;
-            const len: u32 = @intCast(@min(left.len, block_size - in_block));
-            const at = @as(usize, usable(s.first + s.n / block_size)) * block_size + in_block;
-            @memcpy(s.file[at..][0..len], left[0..len]);
-            left = left[len..];
-            s.n += len;
-        }
+        try s.f.put(all);
+        s.n += @intCast(all.len);
     }
     pub fn int(s: *Stream, comptime Int: type, x: Int) Error!void {
         var b: [@sizeOf(Int)]u8 = undefined;
@@ -115,62 +204,7 @@ pub const Stream = struct {
     /// Every byte of the stream has to be written: its size was promised to the directory.
     pub fn done(s: *const Stream) Error!void {
         if (s.n != s.size) return error.Internal;
-    }
-};
-
-pub const File = struct {
-    l: *const Layout,
-    buf: []u8,
-
-    /// `buf`: `fileSize` bytes. Writes everything but the streams.
-    pub fn init(l: *const Layout, buf: []u8) Error!File {
-        if (buf.len < l.fileSize()) return error.NoSpace;
-        const f: File = .{ .l = l, .buf = buf[0..l.fileSize()] };
-        @memset(f.buf, 0);
-        @memcpy(f.buf[0..magic.len], magic);
-        cv.put(u32, f.buf, 32, block_size);
-        cv.put(u32, f.buf, 36, 1); // the map in use
-        cv.put(u32, f.buf, 40, l.num_blocks);
-        cv.put(u32, f.buf, 44, l.directory_bytes);
-        cv.put(u32, f.buf, 48, 0);
-        cv.put(u32, f.buf, 52, usable(1));
-
-        f.freeMaps();
-
-        const map = f.buf[@as(usize, usable(1)) * block_size ..][0..block_size];
-        const directory_blocks = blocks(l.directory_bytes);
-        for (0..directory_blocks) |i| {
-            cv.put(u32, map, 4 * i, usable(Layout.directory_first + @as(u32, @intCast(i))));
-        }
-
-        var d: Stream = .{ .file = f.buf, .first = Layout.directory_first, .size = l.directory_bytes };
-        try d.u32_(@intCast(l.sizes.len));
-        for (l.sizes) |x| try d.u32_(x);
-        for (l.sizes, l.firsts) |x, first| {
-            for (0..blocks(x)) |i| try d.u32_(usable(first + @as(u32, @intCast(i))));
-        }
-        try d.done();
-        return f;
-    }
-
-    pub fn stream(f: *const File, i: usize) Stream {
-        return .{ .file = f.buf, .first = f.l.firsts[i], .size = f.l.sizes[i] };
-    }
-
-    /// A set bit is a free block. The maps' blocks, one per interval, are one long map.
-    fn freeMaps(f: *const File) void {
-        const used = f.l.num_blocks;
-        var interval: u32 = 0;
-        while (interval * block_size + 2 < used) : (interval += 1) {
-            const base = @as(usize, interval) * block_size;
-            @memset(f.buf[(base + 1) * block_size ..][0 .. 2 * block_size], 0xff);
-            const now = f.buf[(base + 1) * block_size ..][0..block_size];
-            const first_bit = @as(u64, interval) * block_size * 8;
-            if (first_bit >= used) continue;
-            const n: usize = @intCast(@min(used - first_bit, block_size * 8));
-            @memset(now[0 .. n / 8], 0);
-            if (n % 8 != 0) now[n / 8] = @as(u8, 0xff) << @intCast(n % 8);
-        }
+        try s.f.endBlock();
     }
 };
 

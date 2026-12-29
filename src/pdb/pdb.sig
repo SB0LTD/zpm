@@ -2,8 +2,8 @@
 //!
 //! `cv` writes the records about symbols, types and lines. `Table` keeps types and `Names` paths,
 //! each once. `merge` takes the records of object files that other compilers made. When everything
-//! is there, `Program.layout` says how large the file is and `Program.write` writes it into memory
-//! of that size.
+//! is there, `Program.layout` says how large the file is and `Program.write` writes it, from
+//! front to back.
 //!
 //! All memory is the caller's. A table that is full answers `error.NoSpace`; `fits` says so before,
 //! and `grow` moves the table to larger memory.
@@ -144,42 +144,49 @@ pub const Program = struct {
         return msf.plan(sizes[0..n], firsts);
     }
 
-    /// `buf`: `l.fileSize()` bytes. `scratch`: one number per entry of `publics`.
-    pub fn write(p: *const Program, l: *const msf.Layout, buf: []u8, scratch: []u32) Error!void {
-        const f: msf.File = try .init(l, buf);
-        var w = f.stream(S.info);
+    /// Writes `l.fileSize()` bytes, from the first to the last. `scratch`: one number per entry of
+    /// `publics`, and at least one per module.
+    pub fn write(p: *const Program, l: *const msf.Layout, to: *std.Io.Writer, scratch: []u32) Error!void {
+        if (scratch.len < p.modules.len) return error.NoSpace;
+        var f: msf.File = try .init(l, to);
+        var w = try f.stream(S.old_directory);
+        try w.done();
+        w = try f.stream(S.info);
         try p.writeInfo(&w);
-        w = f.stream(S.tpi);
+        w = try f.stream(S.tpi);
         try p.types.write(&w, S.tpi_hash);
-        w = f.stream(S.dbi);
-        try p.writeDbi(&w);
-        w = f.stream(S.ipi);
+        w = try f.stream(S.dbi);
+        try p.writeDbi(&w, scratch[0..p.modules.len]);
+        w = try f.stream(S.ipi);
         try p.ids.write(&w, S.ipi_hash);
-        w = f.stream(S.names);
+        w = try f.stream(S.names);
         try p.names.write(&w);
-        w = f.stream(S.tpi_hash);
+        w = try f.stream(S.tpi_hash);
         try p.types.writeHashes(&w);
-        w = f.stream(S.ipi_hash);
+        w = try f.stream(S.ipi_hash);
         try p.ids.writeHashes(&w);
-        w = f.stream(S.globals);
+        w = try f.stream(S.globals);
         try p.globals.write(&w);
         try w.done();
-        w = f.stream(S.publics);
+        w = try f.stream(S.publics);
         try gsi.writePublics(&p.publics, p.symbols, @intCast(p.section_headers.len), scratch, &w);
-        w = f.stream(S.symbols);
+        w = try f.stream(S.symbols);
         try w.bytes(p.symbols);
         try w.done();
-        w = f.stream(S.sections);
+        w = try f.stream(S.sections);
         for (p.section_headers) |*h| try w.bytes(h);
         try w.done();
+        w = try f.stream(S.link_info);
+        try w.done();
         for (p.modules, 0..) |m, i| {
-            w = f.stream(S.first_module + i);
+            w = try f.stream(S.first_module + i);
             try w.u32_(4); // the kind of symbols
             try w.bytes(m.symbols);
             try w.bytes(m.lines);
             try w.u32_(0); // references to globals
             try w.done();
         }
+        try f.finish();
     }
 
     // ── The info stream: the PDB's identity and the streams with names ──
@@ -254,7 +261,7 @@ pub const Program = struct {
         return x[x.len - @min(x.len, 1000) ..];
     }
 
-    fn writeDbi(p: *const Program, w: *msf.Stream) Error!void {
+    fn writeDbi(p: *const Program, w: *msf.Stream, firsts: []u32) Error!void {
         const d = p.dbi();
         try w.u32_(0xffff_ffff);
         try w.u32_(19990903);
@@ -277,13 +284,15 @@ pub const Program = struct {
         try w.u16_(p.cpu.machine());
         try w.u32_(0);
 
+        // The first contribution of each module.
+        const nothing = 0xffff_ffff;
+        @memset(firsts, nothing);
+        for (p.contributions, 0..) |c, i| {
+            if (c.module < firsts.len and firsts[c.module] == nothing) firsts[c.module] = @intCast(i);
+        }
         for (p.modules, 0..) |m, i| {
             try w.u32_(0);
-            var first: Contribution = .none;
-            for (p.contributions) |c| if (c.module == i) {
-                first = c;
-                break;
-            };
+            var first: Contribution = if (firsts[i] == nothing) .none else p.contributions[firsts[i]];
             first.module = @intCast(i);
             try first.write(w);
             try w.u16_(0);

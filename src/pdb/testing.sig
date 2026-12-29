@@ -328,16 +328,23 @@ test "streams go around the maps of free blocks" {
     const sizes = [_]u32{ 0, State.data.len, 5 };
     var firsts: [3]u32 = undefined;
     const l = try msf.plan(&sizes, &firsts);
-    const f: msf.File = try .init(&l, &State.file);
-    var w = f.stream(1);
+    var out: std.Io.Writer = .fixed(&State.file);
+    var f: msf.File = try .init(&l, &out);
+    try std.testing.expectError(error.Internal, f.stream(1));
+    var w = try f.stream(0);
+    try w.done();
+    w = try f.stream(1);
     try w.bytes(State.data[0..1000]);
     try w.bytes(State.data[1000..]);
     try w.done();
     try std.testing.expectError(error.Internal, w.bytes("x"));
-    w = f.stream(2);
+    w = try f.stream(2);
     try w.bytes("hello");
+    try w.done();
+    try f.finish();
 
-    const r: Reader = try .open(State.file[0..l.fileSize()]);
+    try expectEqual(l.fileSize(), out.buffered().len);
+    const r: Reader = try .open(out.buffered());
     try expectEqual(3, r.count);
     try expect(std.mem.eql(u8, &State.data, try r.stream(1, &State.back)));
     try expectEqualStrings("hello", try r.stream(2, &State.back));
@@ -530,10 +537,12 @@ test "a program with one module of ours and one of an object file" {
         var output: [64 * 4096]u8 = undefined;
     };
     var by_address: [16]u32 = undefined;
-    try program.write(&l, &State.output, &by_address);
+    var out: std.Io.Writer = .fixed(&State.output);
+    try program.write(&l, &out, &by_address);
+    try expectEqual(l.fileSize(), out.buffered().len);
 
     // Read all of it back.
-    const r: Reader = try .open(State.output[0..l.fileSize()]);
+    const r: Reader = try .open(out.buffered());
     try expectEqual(15, r.count);
     var buf: [8][8192]u8 = undefined;
 

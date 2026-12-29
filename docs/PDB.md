@@ -26,7 +26,8 @@ table that is full answers `error.NoSpace`.
 4. `cv.linkScopes` on the symbols of every module.
 5. Write what debuggers look up by name into one more `Out`: `procref`, `data32`, `udt`,
    `constant`, then `pub32`. `gsi.Index.init` sorts each part.
-6. `Program.layout` gives the size, `Program.write` fills the file.
+6. `Program.layout` gives the size, `Program.write` writes the file from front to back. Only what
+   goes into it is in memory, never the file.
 7. The image gets a debug directory entry of type 2 with `rsds(guid, age)`, the path of the PDB and
    a zero. GUID and age have to be those of the PDB.
 
