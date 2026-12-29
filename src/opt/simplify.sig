@@ -1137,6 +1137,7 @@ pub fn dce(f: *Func, s: *Scratch) Error!bool {
     var n: usize = 0;
     // Slots that are only written hold nothing anybody reads.
     const read = try s.fill(bool, f.ns + 1, false);
+    for (read[0..f.ns], f.slots[0..f.ns]) |*x, *slot| x.* = slot.keep;
     for (f.rpo[0..f.nr]) |b| {
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {

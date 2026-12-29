@@ -594,6 +594,45 @@ test "a tail call gives its frame back and jumps" {
         try std.testing.expectEqual(1, stores);
     }
 }
+test "how to undo the frame" {
+    var s: ir.Scratch = .{ .mem = &test_mem };
+    var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
+    const b = try f.newBlock();
+    const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.gp(10) });
+    // Nobody reads it, but it stays.
+    const slot = try f.newSlot(8, 3);
+    f.slots[slot].keep = true;
+    const p = try f.append(b, .{ .op = .slot, .ty = .i64, .aux = slot });
+    _ = try f.append(b, .{ .op = .store, .ty = .i64, .a = p, .c = x });
+    const n = try f.newExtra(3);
+    f.extra[n..][0..3].* = .{ 1, x, ir.Loc.gp(10) };
+    _ = try f.append(b, .{ .op = .ret, .aux = n });
+    try opt.optimize(&f, &s, .{});
+    var c = try code(&s, false);
+    c.unwind = try s.take(riscv.Unwind, 100);
+    try riscv.generate(&f, &s, .{ .c = false, .frame = true }, &c);
+    try c.finish();
+    const Op = riscv.Unwind.Op;
+    try std.testing.expect(f.slots[slot].used);
+    const want = [_]Op{
+        .{ .cfa = .{ .reg = 2, .off = 32 } },
+        .{ .saved = .{ .reg = 1, .off = -8 } },
+        .{ .saved = .{ .reg = 8, .off = -16 } },
+        .{ .cfa = .{ .reg = 8, .off = 0 } },
+        .remember,
+        .{ .cfa = .{ .reg = 2, .off = 32 } },
+        .{ .restored = 1 },
+        .{ .restored = 8 },
+        .{ .cfa = .{ .reg = 2, .off = 0 } },
+        .recall,
+    };
+    try std.testing.expectEqual(want.len, c.nu);
+    for (want, c.unwind[0..c.nu]) |w, u| try std.testing.expectEqualDeep(w, u.op);
+    // addi sp; sd ra; sd s0; addi s0; sd; ld ra; ld s0; addi sp; ret
+    try std.testing.expectEqual(1, c.unwind[0].at);
+    try std.testing.expectEqual(4, c.unwind[3].at);
+    try std.testing.expectEqual(c.n, c.unwind[9].at);
+}
 test "a naked function is its body" {
     for ([_]bool{ true, false }) |good| {
         var s: ir.Scratch = .{ .mem = &test_mem };

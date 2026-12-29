@@ -438,6 +438,8 @@ pub const Slot = struct {
     /// regalloc.sig, frame layout: offset from the stack pointer.
     off: u32 = 0,
     used: bool = false,
+    /// Someone else looks at it (a debugger): it stays in memory, with everything stored there.
+    keep: bool = false,
 };
 
 /// Where a parameter, argument or result lives, as `u32`.

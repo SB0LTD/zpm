@@ -28,6 +28,7 @@ fn round(f: *Func, s: *Scratch) Error!bool {
 
     // Slots whose address is used in any other way stay in memory.
     const fixed = try s.fill(bool, f.ns, false);
+    for (fixed, f.slots[0..f.ns]) |*x, *slot| x.* = slot.keep;
     var count: usize = 0;
     for (f.rpo[0..f.nr]) |b| {
         var v = f.blocks[b].first;
