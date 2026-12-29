@@ -162,7 +162,7 @@ pub fn toInt(ty: Ty, x: f64, arm: bool) u64 {
 
 pub const Mem = struct {
     b: [mem_size]u8 = @splat(0),
-    /// The upper bytes of a number come first.
+    /// Of a processor whose most significant byte comes first (no vectors then).
     big: bool = false,
 
     pub fn at(m: *Mem, a: i64, n: u32) Failure![]u8 {
@@ -173,13 +173,12 @@ pub const Mem = struct {
     pub fn load(m: *Mem, a: i64, ty: Ty) Failure!Val {
         var r = zero;
         @memcpy(std.mem.asBytes(&r)[0..ty.size()], try m.at(a, ty.size()));
-        if (m.big) std.mem.reverse(u8, std.mem.asBytes(&r)[0..ty.size()]);
+        if (m.big) r[0] = @byteSwap(r[0]) >> @intCast(64 - ty.bits());
         return r;
     }
     pub fn store(m: *Mem, a: i64, ty: Ty, v: Val) Failure!void {
-        const to = try m.at(a, ty.size());
-        @memcpy(to, std.mem.asBytes(&v)[0..ty.size()]);
-        if (m.big) std.mem.reverse(u8, to);
+        const x: Val = if (m.big) .{ @byteSwap(v[0]) >> @intCast(64 - ty.bits()), 0, 0, 0 } else v;
+        @memcpy(try m.at(a, ty.size()), std.mem.asBytes(&x)[0..ty.size()]);
     }
 };
 
