@@ -244,7 +244,30 @@ fn library(c: *Cpu, s: u32) Failure!u64 {
     return try testing32.library(&c.m, s, &w) orelse error.Unsupported;
 }
 
-pub const End = struct { out: testing.Outcome, top: ?f64 };
+pub const End = struct {
+    out: testing.Outcome,
+    top: ?f64,
+    /// The function that it jumped to instead of returning, and what that one finds.
+    to: ?u32 = null,
+    entry: [8]u32 = @splat(0),
+    r: [8]u32 = @splat(0),
+    args: [4]u32 = @splat(0),
+};
+/// A jump out of the function whose return address is at `sp`.
+fn jumped(c: *Cpu, to: u32, sp: u32, entry: *const [8]u32, trace: u64) Failure!End {
+    if (to < code_base) return error.BadRegister;
+    if (c.r[as.esp] != sp or c.ns != 0) return error.BadStack;
+    for ([_]u8{ as.ebx, as.esi, as.edi, as.ebp }) |g| if (c.r[g] != entry[g]) return error.BadReturn;
+    var end: End = .{
+        .out = .{ .ret = 0, .trace = trace, .mem = c.m.b[0..testing.globals].* },
+        .top = null,
+        .to = to - code_base,
+        .entry = entry.*,
+        .r = c.r,
+    };
+    for (&end.args, 1..) |*x, k| x.* = @truncate((try c.m.load(sp + 4 * @as(i64, @intCast(k)), .i32))[0]);
+    return end;
+}
 
 /// Runs the machine instructions.
 pub fn simulate(p: *const Program, s: *ir.Scratch, conf: x86.Config, conv: Convention, in: testing.Inputs, budget: u32) (Failure || ir.Error)!End {
@@ -454,7 +477,11 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: x86.Config, conv: Conve
                 c.r[as.esp] = at + gone;
                 c.flags = null;
             },
+            .jmp_sym => return jumped(c, code_base + i.aux, sp, &entry, trace),
+            .jmp_reg => return jumped(c, try c.arg(i.b, .i32), sp, &entry, trace),
             .ret => {
+                // With the address of another function right under its own return address.
+                if (c.r[as.esp] == sp - 4 and i.imm == 0) return jumped(c, try c.pop(), sp, &entry, trace);
                 if (c.r[as.esp] != sp or try c.pop() != home) return error.BadReturn;
                 for ([_]u8{ as.ebx, as.esi, as.edi, as.ebp }) |g| if (c.r[g] != entry[g]) return error.BadReturn;
                 if (i.imm != @as(i64, if (conv.pops) Convention.param_size else 0)) return error.BadReturn;
@@ -745,6 +772,48 @@ test "the second half of a result has a place of its own" {
     const x: u64 = 0x8765_4321_9abc_def1;
     const end = try runOne(T.body, .{}, .{ @bitCast(base), 0, x, 0, 0, 0, 0, 0 });
     try std.testing.expectEqual(x, end.out.ret);
+}
+
+test "a tail call gives its frame back and jumps" {
+    const T = struct {
+        fn Of(comptime target: enum { known, table, value }, comptime registers: usize) type {
+            return struct {
+                fn body(f: *ir.Func, b: B) anyerror!void {
+                    const p = try f.append(b, .{ .op = .param, .ty = .i32, .aux = Loc.stack(0) });
+                    const q = try f.append(b, .{ .op = .param, .ty = .i32, .aux = Loc.stack(4) });
+                    const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = Loc.stack(8) });
+                    const y = try f.append(b, .{ .op = .param, .ty = .i32, .aux = Loc.gp(as.eax) });
+                    const z = try f.append(b, .{ .op = .param, .ty = .i32, .aux = Loc.gp(as.edx) });
+                    // Something in the frame.
+                    const slot = try f.newSlot(8, 3);
+                    f.slots[slot].keep = true;
+                    const at = try f.append(b, .{ .op = .slot, .ty = .i32, .aux = slot });
+                    _ = try f.append(b, .{ .op = .store, .ty = .i64, .a = at, .c = x, .flags = .{ .@"volatile" = true } });
+                    // The halves of x go one place down, and what was there above them.
+                    const all = [_]u32{ x, Loc.stack(4), q, Loc.stack(12), z, Loc.gp(as.eax), y, Loc.gp(as.edx), q, Loc.gp(as.ecx) };
+                    const n = 2 + registers;
+                    const more = @intFromBool(target == .value);
+                    const e = try f.newExtra(@intCast(1 + 2 * (n + more)));
+                    f.extra[e] = @intCast(n + more);
+                    @memcpy(f.extra[e + 1 ..][0 .. 2 * n], all[0 .. 2 * n]);
+                    if (target == .value) f.extra[e + 1 + 2 * n ..][0..2].* = .{ p, x86.tail };
+                    _ = try f.append(b, .{ .op = .ret, .aux = e, .imm = if (target == .value) 2 else 1, .info = if (target == .value) none else 5 });
+                }
+            };
+        }
+    };
+    const x: u64 = 0x8765_4321_9abc_def1;
+    const in: testing.Inputs = .{ code_base + 5, 77, x, 0, 0, 0, 0, 0 };
+    const how: [6]as.How = @splat(.got);
+    inline for (.{ .known, .table, .value }) |target| inline for (.{ 2, 3 }) |registers| for ([_]u32{ 16, 4 }) |in_align| {
+        const conf: x86.Config = .{ .in_align = in_align, .how = if (target == .table) &how else &.{} };
+        const end = try runOne(T.Of(target, registers).body, conf, in);
+        try std.testing.expectEqual(5, end.to.?);
+        try std.testing.expectEqual(end.entry[as.edx], end.r[as.eax]);
+        try std.testing.expectEqual(end.entry[as.eax], end.r[as.edx]);
+        if (registers == 3) try std.testing.expectEqual(77, end.r[as.ecx]);
+        try std.testing.expectEqual([4]u32{ code_base + 5, 0x9abc_def1, 0x8765_4321, 77 }, end.args);
+    };
 }
 
 test "a naked function has nothing around its body" {

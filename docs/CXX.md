@@ -1,10 +1,11 @@
 # cxx: a C++ front end
 
-`src/cxx/` reads C++ and makes a checked tree of it, so that the Sig compiler can compile C++ without
+`src/cxx/` reads C++, checks it and makes functions of the optimizer (`src/opt/ir.sig`), so that the Sig compiler can compile C++ without
 Clang. It allocates nothing: the caller gives one block of memory (`base.Arena`), lists have a fixed
 capacity, things refer to each other by index, and `error.NoSpace` says that more memory is needed.
 
-**State:** written and read twice, not compiled or run yet. Code is not made from the tree yet.
+**State:** the front end, constants of classes, and code for functions, objects, virtual functions and type
+information are there. Exceptions and what the table at the end lists are not.
 
 ## What it must be able to do
 
@@ -67,9 +68,20 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `constant.sig` | values of constant expressions |
 | `template.sig`, `deduce.sig`, `traits.sig` | instances; deduction and partial order; traits, constraints, concepts |
 | `lambda.sig` | lambdas and their captures |
+| `vtable.sig` | what is in vtables and VTTs, thunks, key functions |
+| `module.sig` | what one file defines: names, linkage, sections, data, the queue of functions |
+| `tables.sig` | data of vtables, VTTs and type information |
+| `lower.sig` | one function: types of the machine, calls by the ABI, variables, cleanups |
+| `arith.sig` | arithmetic and conversions |
+| `gen_expr.sig`, `gen_stmt.sig` | code for expressions and statements |
+| `gen_object.sig` | constructors, destructors, copies, `new`, `delete`, static variables |
+| `gen_virtual.sig` | virtual calls and bases, thunks, `typeid`, `dynamic_cast` |
 
 Use: `pp.Preprocessor.run`, `unit.Unit.init` with its tokens, `parser.Parser.init`,
-`decl.translationUnit`. The program is good when `log.errors` is 0. `parse_test.sig` shows it.
+`decl.translationUnit`. The program is good when `log.errors` is 0; `parse_test.sig` shows it. Then
+`module.Module.init` and `run(backend)`: the backend gets every function (`function`) and piece of data
+(`object`), and prints or keeps it. `run_test.sig` has one that runs the code; the compiler's is
+`src/cfront/cpp.sig` in the Sig repository.
 
 ## Decisions
 
@@ -107,14 +119,15 @@ class and the values of its fields.
 
 ## What is an error, and what is not right yet
 
-Errors that say "not supported": coroutines, inline assembly, modules, `if consteval`, function-try-blocks,
-the built-in `<=>`, class template argument deduction, tuples in structured bindings, lists as ranges and
-for `auto`, explicit object parameters in calls, class objects and functions with several overloads as
-template arguments, inherited constructor templates, `offsetof`, values for `new T[n]`, operators of vectors,
-statement expressions, a pragma inside of a class, `__has_unique_object_representations`, defaults given to a
-function template before its definition, explicit specializations of member templates and explicit
-instantiations of variables. In constants: class objects, member functions, `switch`, local arrays,
-bit-fields, `__builtin_bit_cast`.
+Errors that say "not supported": exceptions (`throw`, `try`, function-try-blocks), coroutines, inline
+assembly, modules, `if consteval`, `va_arg`, thread_local variables that need code, the built-in `<=>`, class
+template argument deduction, tuples in structured bindings, lists as ranges and for `auto`, explicit object
+parameters, class objects and functions with several overloads as template arguments, inherited constructor
+templates, `offsetof`, values for `new T[n]`, operators of vectors, `_Complex` parts, statement expressions, a
+pragma inside of a class, `__has_unique_object_representations`, defaults given to a function template before
+its definition, explicit specializations of member templates, explicit instantiations of variables, computed
+goto, classes with several `operator delete`, thunks of variadic functions, lists for classes with virtual
+bases. In constants: `new` and `delete`, `__builtin_bit_cast`, virtual bases.
 
 Differences without an error at the place:
 
@@ -127,6 +140,13 @@ Differences without an error at the place:
 - Friend class templates are skipped; a friend with a qualified name does not see the class's parameters.
 - Static data members of a class template are read with the class, not when they are used.
 - Two empty classes of one type can get the same address when one is in a virtual base.
+- An exception that passes through a function does not run its destructors.
+- Operands of an overloaded `=` are not evaluated from right to left.
+- A returned variable is moved, not made in its last place.
+- The key function of a class is chosen when its vtable is needed: a function that is declared inline outside
+  of the class later in the file still counts.
+- `::operator delete(p)` needs `<new>` or a declaration.
+- There is no debug information.
 - Instances nest 400 deep, which needs a thread with a large stack.
 
 ## What is left
@@ -135,25 +155,19 @@ Lines are estimates.
 
 | Work | Lines |
 |---|---|
-| Making it compile, and the errors the tests find | 1000 to 2000 changed |
-| Constant evaluation of class objects, arrays, `switch`, bit casts | 2000 |
+| Exceptions: calls that can unwind in `ir.sig`, landing pads, tables, Windows | 1800 |
+| `va_arg`, atomics, vectors, `_Complex`, inline assembly, `thread_local` | 2000 |
+| Debug lines, then types and variables | 1200 |
 | Argument deduction for classes, deduction guides | 600 |
-| Order of constraints, `<=>`, tuple bindings, `auto` from lists, explicit object parameters, other refusals above | 2000 |
-| Inline assembly (with the lane `asm`) | 600 |
-| Tree to `ir.sig`: expressions, statements, calls by the ABI, bit-fields, atomics | 5000 |
-| Constructors, destructors, cleanups, temporaries, guards of static variables | 1500 |
-| Vtables, VTTs, thunks, type information, `dynamic_cast`, pointers to members | 1500 |
-| Exceptions: landing pads and tables (needs calls that can unwind in `ir.sig`) | 1500 |
-| Driver in Sig: flags, header paths, dependency files, linkage (comdat, weak) | 1500 |
-| Debug information | 1000 |
+| Order of constraints, `<=>`, tuple bindings, `auto` from lists, explicit object parameters, other refusals above | 2500 |
 | Coroutines | 1500 |
 | Reading all of libc++ and its tests | 3000 changed |
 | Later: Microsoft ABI | 5000 |
 
-Next is the evaluation of class objects in constants: libc++'s headers need it before anything of them
-passes. Then libunwind can be the first library through the lowering.
+Next are exceptions; then libunwind can be the first library.
 
 ## Tests
 
 `sig build test-cxx`. The lower files test themselves; `pp_test.sig` tests the preprocessor with the examples of
-the standard, and `parse_test.sig` whole programs that ask with `static_assert` what they mean.
+the standard, and `parse_test.sig` whole programs that ask with `static_assert` what they mean. `run_test.sig` compiles
+programs, runs their functions (as `ir.Func`) in a small machine, and looks at the static data.

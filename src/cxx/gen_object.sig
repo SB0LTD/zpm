@@ -1,0 +1,984 @@
+//! @zpm/cxx: objects of classes and arrays as IR: how they are made, copied and destroyed, new and
+//! delete, and the functions nobody wrote (copying ones, destructors, initializers of static
+//! variables). constant.sig does the same for constants; the two follow each other.
+//!
+//! When an element of an array or a member throws, those before it are not destroyed.
+
+const std = @import("std");
+const opt = @import("opt");
+const base = @import("base.sig");
+const lex = @import("lex.sig");
+const types = @import("types.sig");
+const unit = @import("unit.sig");
+const lookup = @import("lookup.sig");
+const classes = @import("class.sig");
+const traits = @import("traits.sig");
+const check = @import("check.sig");
+const mangle = @import("mangle.sig");
+const module = @import("module.sig");
+const lower = @import("lower.sig");
+const gen_expr = @import("gen_expr.sig");
+const gen_virtual = @import("gen_virtual.sig");
+const layout = @import("layout.sig");
+
+const ir = opt.ir;
+const V = ir.V;
+const B = ir.B;
+const none = base.none;
+const Type = types.Type;
+const Tree = unit.Tree;
+const Kind = lex.Kind;
+const Lower = lower.Lower;
+const Error = lower.Error;
+const Ref = lower.Ref;
+const LVal = lower.LVal;
+const Value = lower.Value;
+const Arg = lower.Arg;
+const Global = module.Global;
+const at = lower.at;
+const u64_rep = lower.u64_rep;
+const i32_rep = lower.i32_rep;
+
+// ---- temporaries ----
+
+/// Memory for an object that an expression makes.
+pub const Room = struct {
+    ref: Ref,
+    slot: u32 = none,
+    ty: Type,
+    extended: bool = false,
+    /// Of a static variable: the `n`th one.
+    n: u32 = none,
+};
+
+/// Room for the object of tree `i`. `made` has to follow when it is there.
+pub fn room(l: *Lower, i: u32, ty: Type) Error!Room {
+    const k = l.extended.find(i);
+    if (k != null and l.extended.static != none) {
+        const g = try l.m.temporaryOf(l.extended.static, k.?, ty.bare());
+        return .{ .ref = try l.global(g), .ty = ty, .n = k.? };
+    }
+    const z = try l.measure(ty);
+    const slot = try l.newSlot(z.size, @max(8, z.alignment));
+    return .{ .ref = try l.slotRef(slot), .slot = slot, .ty = ty, .extended = k != null };
+}
+pub fn made(l: *Lower, r: Room) Error!void {
+    if (r.slot != none) return l.later(r.slot, r.ty, r.extended);
+    if (lower.needsDestroying(l.u, r.ty)) try atExit(l, l.extended.static, r.n + 1, r.ty, r.ref);
+}
+
+/// Finds the temporaries in the initializer `e` that live as long as what it initializes.
+/// `bound`: a reference is bound to `e` itself.
+pub fn extend(l: *Lower, e: u32, bound: bool) Error!void {
+    const u = l.u;
+    if (e == none) return;
+    const x = u.tree(e).*;
+    switch (x.op) {
+        .paren => return extend(l, x.a, bound),
+        .materialize => {
+            if (!bound) return;
+            try keep(l, e);
+            return extend(l, x.a, false);
+        },
+        .cast => {
+            if (bound and x.category != .prvalue) return extend(l, x.a, true);
+            if (!bound and l.isObject(x.ty)) return extend(l, x.a, false);
+        },
+        .member => if (bound and !x.flags.arrow and u.decl(x.b).kind == .field and !u.types.isRef(u.decl(x.b).ty)) return extend(l, x.a, true),
+        .binary => if (x.sub == @backingInt(Kind.comma)) return extend(l, x.b, bound),
+        .conditional => {
+            try extend(l, x.b, bound);
+            return extend(l, x.c, bound);
+        },
+        .construct => {
+            if (bound and x.category == .prvalue) try keep(l, e);
+            if (x.a != none) return;
+            const class = u.classType(x.ty) orelse return;
+            const c = u.classOf(class).*;
+            for (u.list(x.b), 0..) |v, k| {
+                if (v == none) continue;
+                const ref = k >= c.nbases and u.types.isRef(u.decl(u.fieldsOf(class)[k - c.nbases]).ty);
+                try extend(l, v, ref);
+            }
+        },
+        .braced => {
+            if (u.types.kind(x.ty) == .record) {
+                // The array behind a std::initializer_list.
+                if (bound) return;
+                try keep(l, e);
+            }
+            for (u.list(x.b)) |v| try extend(l, v, false);
+        },
+        else => if (bound and x.category == .prvalue and l.isObject(x.ty)) try keep(l, e),
+    }
+}
+fn keep(l: *Lower, e: u32) Error!void {
+    const x = &l.extended;
+    if (x.find(e) != null) return;
+    if (x.len == x.items.len) return l.no(e, "too many temporary objects live as long as this variable");
+    x.items[x.len] = e;
+    x.len += 1;
+}
+
+// ---- making ----
+
+/// Gives what is at `p` its first value.
+pub fn initialize(l: *Lower, e: u32, p: LVal) Error!void {
+    if (e == none) return;
+    if (l.u.types.isRef(p.ty)) return l.store(.i64, p.ref, try l.address(e), false);
+    if (l.isObject(p.ty)) return l.make(e, p.ref, p.ty.bare());
+    // A constant may have its first value.
+    var to = p;
+    to.ty = p.ty.bare();
+    if (l.u.types.kind(to.ty) == .void) return l.discard(e);
+    _ = try l.set(to, try l.expr(e));
+}
+
+/// Makes the object of tree `e` at `to`.
+pub fn make(l: *Lower, e: u32, to: Ref, ty: Type) Error!void {
+    return makeAs(l, e, to, ty, .complete);
+}
+/// `v`: .base for a base in another object.
+fn makeAs(l: *Lower, e: u32, to: Ref, ty: Type, v: mangle.Variant) Error!void {
+    const u = l.u;
+    const x = u.tree(e).*;
+    if (x.loc != 0) l.loc = x.loc;
+    if (x.flags.dependent) return l.no(e, "this depends on a template parameter");
+    switch (x.op) {
+        .paren => return makeAs(l, x.a, to, ty, v),
+        .default_arg => return makeAs(l, u.decl(x.a).init, to, ty, v),
+        .conditional => {
+            const yes = try l.newBlock();
+            const other = try l.newBlock();
+            const end = try l.newBlock();
+            try l.cond(x.a, yes, other);
+            l.full.conditional += 1;
+            for ([_]u32{ x.b, x.c }, [_]B{ yes, other }) |k, b| {
+                l.cur = b;
+                if (u.tree(k).op == .throw) try l.discard(k) else try makeAs(l, k, to, ty, v);
+                try l.enter(end);
+            }
+            l.full.conditional -= 1;
+            return;
+        },
+        else => {},
+    }
+    if (u.types.kind(ty) == .array) return makeArray(l, e, &x, to, ty);
+    switch (x.op) {
+        .binary => {
+            if (x.sub != @backingInt(Kind.comma)) return l.no(e, "an object made this way is not supported yet");
+            try l.discard(x.a);
+            return makeAs(l, x.b, to, ty, v);
+        },
+        .call => _ = try gen_expr.call(l, e, &x, to),
+        .cast => {
+            const from = u.tree(x.a).*;
+            if (x.sub == @backingInt(unit.CastKind.bit)) {
+                const r = if (l.isObject(from.ty) or from.category != .prvalue) (try l.place(x.a)).ref else try l.inMemory(from.ty, try l.expr(x.a));
+                return l.copy(to, r, try l.sizeOf(ty));
+            }
+            if (from.category != .prvalue or !from.ty.sameBare(ty)) return l.no(e, "this cast is not supported yet");
+            return makeAs(l, x.a, to, ty, v);
+        },
+        .lambda => for (u.list(x.b), 0..) |k, i| {
+            const f = u.fieldsOf(x.a)[i];
+            try l.initialize(k, try l.field(to, f));
+        },
+        .braced => return makeList(l, e, &x, to, ty),
+        .construct => {
+            if (x.a == none) return makeAggregate(l, e, &x, to, ty);
+            if (x.flags.alt) try clear(l, to, ty, v == .base);
+            return construct(l, x.a, to, x.b, v);
+        },
+        .throw => try l.discard(e),
+        else => return l.no(e, "an object made this way is not supported yet"),
+    }
+}
+
+/// Calls constructor `f` for the object at `to`.
+fn construct(l: *Lower, f: u32, to: Ref, list: u32, v: mangle.Variant) Error!void {
+    const u = l.u;
+    const x = u.funcOf(f).*;
+    if (x.synthesized and x.trivial and u.decl(f).a == none) {
+        // Copies bytes, or does nothing.
+        if (!classes.isCopyLike(u, f)) return;
+        const from = try l.address(u.list(list)[0]);
+        return copyObject(l, to, .{ .p = from }, u.decl(u.memberOf(f).?).ty, v == .base);
+    }
+    const mark = l.m.work.pos;
+    defer l.m.work.pos = mark;
+    const args = try gen_expr.arguments(l, u.decl(f).ty, list, 0);
+    return l.callMember(f, v, try l.addr(to), args);
+}
+/// Whether making an object this way does nothing at all.
+fn isNothing(l: *const Lower, e: u32) bool {
+    const u = l.u;
+    const x = u.tree(e);
+    if (x.op != .construct or x.a == none or x.flags.alt) return false;
+    const f = u.funcOf(x.a);
+    return f.synthesized and f.trivial and u.decl(x.a).a == none and !classes.isCopyLike(u, x.a);
+}
+
+/// The type of the elements behind all dimensions, and how many there are.
+fn elements(l: *const Lower, ty: Type) struct { of: Type, n: u64 } {
+    const t = &l.u.types;
+    var n: u64 = 1;
+    var of = ty;
+    while (t.kind(of) == .array) {
+        n *|= t.arrayLen(of);
+        of = t.node(of).a;
+    }
+    return .{ .of = of, .n = n };
+}
+
+/// Goes over the elements from `first` to before `last`, or backwards.
+const Loop = struct {
+    slot: u32,
+    head: B,
+    end: B,
+    size: i64,
+    back: bool,
+    old: lower.Full,
+    /// The element.
+    p: V,
+};
+fn begin(l: *Lower, first: V, last: V, size: u64, back: bool) Error!Loop {
+    const slot = try l.newSlot(8, 8);
+    try l.store(.i64, try l.slotRef(slot), if (back) last else first, false);
+    const head = try l.newBlock();
+    const body = try l.newBlock();
+    const end = try l.newBlock();
+    try l.enter(head);
+    const p = try l.load(.i64, try l.slotRef(slot), false);
+    try l.branch(try l.cmp(.ne, .i64, p, if (back) first else last), body, end, 0);
+    l.cur = body;
+    var x: Loop = .{ .slot = slot, .head = head, .end = end, .size = @intCast(size), .back = back, .old = undefined, .p = p };
+    if (back) {
+        x.p = try l.binc(.add, .i64, p, -x.size);
+        try l.store(.i64, try l.slotRef(slot), x.p, false);
+    }
+    // Temporaries are over before the next element.
+    x.old = l.beginFull();
+    return x;
+}
+fn finish(l: *Lower, x: *const Loop) Error!void {
+    try l.endFull(x.old);
+    if (!x.back) try l.store(.i64, try l.slotRef(x.slot), try l.binc(.add, .i64, x.p, x.size), false);
+    try l.enter(x.head);
+    l.cur = x.end;
+}
+
+/// Makes `n` objects of type `ty` from the same tree.
+fn repeat(l: *Lower, e: u32, to: Ref, ty: Type, n: u64) Error!void {
+    if (n == 0 or isNothing(l, e)) return;
+    const size = try l.sizeOf(ty);
+    if (n <= 4) {
+        for (0..@intCast(n)) |k| {
+            const old = l.beginFull();
+            try l.initialize(e, .{ .ref = at(to, @intCast(k * size)), .ty = ty });
+            try l.endFull(old);
+        }
+        return;
+    }
+    const first = try l.addr(to);
+    const x = try begin(l, first, try l.binc(.add, .i64, first, @intCast(n * size)), size, false);
+    try l.initialize(e, .{ .ref = .{ .p = x.p }, .ty = ty });
+    try finish(l, &x);
+}
+
+fn makeArray(l: *Lower, e: u32, x: *const Tree, to: Ref, ty: Type) Error!void {
+    const u = l.u;
+    const of = u.types.node(ty).a;
+    const size = try l.sizeOf(of);
+    const len = u.types.arrayLen(ty);
+    switch (x.op) {
+        .string => {
+            const n = @min(len * size, x.b + size);
+            const from = try l.add(.{ .op = .sym, .ty = .i64, .aux = try l.m.string(e) });
+            try l.copy(to, .{ .p = from }, n);
+            return l.clear(at(to, @intCast(n)), len * size - n);
+        },
+        .braced => {
+            const xs = u.list(x.b);
+            for (xs, 0..) |k, i| try l.initialize(k, .{ .ref = at(to, @intCast(i * size)), .ty = of });
+            if (xs.len >= len) return;
+            const rest = at(to, @intCast(xs.len * size));
+            if (x.c == none) return clear(l, rest, try u.types.array(of, len - xs.len), false);
+            // Of an array of arrays it makes the innermost elements, or one row.
+            if (l.isObject(of) and u.types.kind(of) == .array and u.tree(x.c).op == .construct) {
+                const y = elements(l, of);
+                return repeat(l, x.c, rest, y.of, (len - xs.len) * y.n);
+            }
+            return repeat(l, x.c, rest, of, len - xs.len);
+        },
+        .construct => {
+            const y = elements(l, ty);
+            if (u.classType(y.of) == null) return l.no(e, "an array made this way is not supported yet");
+            return repeat(l, e, to, y.of, y.n);
+        },
+        else => return l.no(e, "an array made this way is not supported yet"),
+    }
+}
+
+/// A std::initializer_list: a pointer to an array, and its length or its end.
+fn makeList(l: *Lower, e: u32, x: *const Tree, to: Ref, ty: Type) Error!void {
+    const u = l.u;
+    const class = u.classType(ty) orelse return l.no(e, "an object made this way is not supported yet");
+    const of = (traits.initializerListOf(l.p, class) orelse return l.no(e, "an object made this way is not supported yet")).bare();
+    const xs = u.list(x.b);
+    const r = try room(l, e, try u.types.array(of, xs.len));
+    const size = try l.sizeOf(of);
+    for (xs, 0..) |k, i| try l.initialize(k, .{ .ref = at(r.ref, @intCast(i * size)), .ty = of });
+    if (xs.len != 0) try made(l, r);
+    const fs = u.fieldsOf(class);
+    if (fs.len != 2 or u.types.kind(u.decl(fs[0]).ty) != .pointer) return l.no(e, "std::initializer_list has other members than known here");
+    const first = try l.addr(r.ref);
+    try l.store(.i64, (try l.field(to, fs[0])).ref, first, false);
+    const last = if (u.types.kind(u.decl(fs[1]).ty) == .pointer) try l.binc(.add, .i64, first, @intCast(xs.len * size)) else try l.con(.i64, @intCast(xs.len));
+    try l.store(.i64, (try l.field(to, fs[1])).ref, last, false);
+}
+
+fn makeAggregate(l: *Lower, e: u32, x: *const Tree, to: Ref, ty: Type) Error!void {
+    const u = l.u;
+    const class = u.classType(ty) orelse return l.no(e, "an object made this way is not supported yet");
+    _ = try l.measure(ty);
+    const c = u.classOf(class).*;
+    const xs = u.list(x.b);
+    for (0..c.nbases) |k| {
+        const b = u.basesOf(class)[k];
+        if (b.virtual or c.nvbases != 0) return l.no(e, "a list for a class with virtual bases is not supported yet");
+        if (xs[k] != none) try makeAs(l, xs[k], at(to, @intCast(b.offset)), b.ty.bare(), .base);
+    }
+    if (c.key == .@"union") {
+        for (0..c.nfields) |k| if (xs[c.nbases + k] != none) return l.initialize(xs[c.nbases + k], try l.field(to, u.fieldsOf(class)[k]));
+        for (0..c.nfields) |k| {
+            const d = u.fieldsOf(class)[k];
+            if (!u.decl(d).init_tokens.empty()) return memberDefault(l, e, d, to);
+        }
+        return clear(l, to, ty, false);
+    }
+    for (0..c.nfields) |k| {
+        const d = u.fieldsOf(class)[k];
+        if (!lower.isMember(u, d)) continue;
+        const v = xs[c.nbases + k];
+        if (v != none) {
+            try l.initialize(v, try l.field(to, d));
+        } else if (!u.decl(d).init_tokens.empty()) {
+            try memberDefault(l, e, d, to);
+        } else try clearPlace(l, try l.field(to, d));
+    }
+}
+
+/// `int a = 3;` in the class of the object at `to`.
+fn memberDefault(l: *Lower, e: u32, d: u32, to: Ref) Error!void {
+    const v = try check.fieldDefault(l.p, d, l.u.tree(e).loc);
+    // `this` is the object here.
+    const saved = l.this_slot;
+    defer l.this_slot = saved;
+    l.this_slot = try l.newSlot(8, 8);
+    try l.store(.i64, try l.slotRef(l.this_slot), try l.addr(to), false);
+    return l.initialize(v, try l.field(to, d));
+}
+
+// ---- zero ----
+
+fn clearPlace(l: *Lower, p: LVal) Error!void {
+    if (p.bits == null) return clear(l, p.ref, p.ty, false);
+    var to = p;
+    to.ty = p.ty.bare();
+    const rep = l.repOf(to.ty);
+    if (rep != .int) return error.Unsupported;
+    _ = try l.set(to, .{ .v = try l.con(rep.int.ty, 0) });
+}
+/// Makes everything zero. `part`: of a base, whose padding may be somebody else's.
+fn clear(l: *Lower, to: Ref, ty: Type, part: bool) Error!void {
+    try l.clear(to, try extent(l, ty, part));
+    if (hasMemberPointer(l, ty)) try markNull(l, to, ty);
+}
+/// How many bytes of an object say something.
+fn extent(l: *Lower, ty: Type, part: bool) Error!u64 {
+    const z = try l.measure(ty);
+    const class = l.u.classType(ty) orelse return z.size;
+    const c = l.u.classOf(class);
+    if (c.empty) return 0;
+    if (part) return if (c.nvbases != 0) c.nv_size else c.data_size;
+    return z.size;
+}
+/// Null of a pointer to a data member is -1.
+fn hasMemberPointer(l: *const Lower, ty: Type) bool {
+    const u = l.u;
+    const t = u.types.cvOf(ty);
+    if (u.types.kind(t) == .member_ptr) return l.repOf(t) != .mem;
+    const class = u.classType(t) orelse return false;
+    for (u.basesOf(class)) |b| if (hasMemberPointer(l, b.ty)) return true;
+    for (u.fieldsOf(class)) |d| if (hasMemberPointer(l, u.decl(d).ty)) return true;
+    return false;
+}
+fn markNull(l: *Lower, to: Ref, ty: Type) Error!void {
+    const u = l.u;
+    if (!hasMemberPointer(l, ty)) return;
+    switch (u.types.kind(ty)) {
+        .member_ptr => try l.store(.i64, to, try l.con(.i64, -1), false),
+        .array => {
+            const of = u.types.node(ty).a;
+            const size = try l.sizeOf(of);
+            for (0..@intCast(u.types.arrayLen(ty))) |k| try markNull(l, at(to, @intCast(k * size)), of);
+        },
+        .record => {
+            const class = u.classType(ty).?;
+            if (u.classOf(class).nvbases != 0) return l.fail("a class with virtual bases and pointers to members cannot be zeroed yet");
+            for (u.basesOf(class)) |b| try markNull(l, at(to, @intCast(b.offset)), b.ty);
+            for (u.fieldsOf(class)) |d| {
+                if (hasMemberPointer(l, u.decl(d).ty)) try markNull(l, (try l.field(to, d)).ref, u.decl(d).ty);
+                // Of a union the first member.
+                if (u.classOf(class).key == .@"union") break;
+            }
+        },
+        else => {},
+    }
+}
+
+// ---- copying ----
+
+/// Copies the bytes of a class. `part`: the object may be a base, with others in its padding.
+pub fn copyObject(l: *Lower, to: Ref, from: Ref, ty: Type, part: bool) Error!void {
+    return l.copy(to, from, try extent(l, ty, part));
+}
+
+/// The rest of a function that copies or moves an object, or gives a lambda as a pointer.
+pub fn copier(l: *Lower, d: u32, v: mangle.Variant) Error!void {
+    const u = l.u;
+    const x = u.funcOf(d).*;
+    if (x.role == .conversion) return l.returnValue(.{ .v = try l.addr(try l.global(try l.m.invokerOf(u.decl(d).a))) });
+    if (!classes.isCopyLike(u, d)) return l.fail("this function made by the compiler is not supported yet");
+    const class = u.memberOf(d).?;
+    const ty = u.decl(class).ty;
+    _ = try l.measure(ty);
+    const c = u.classOf(class).*;
+    const param = u.paramsOf(d)[0];
+    const moves = u.types.kind(u.decl(param).ty) == .rref;
+    const assigns = x.role != .constructor;
+    const from = try l.localRef(param) orelse return error.Unsupported;
+    const to: Ref = .{ .p = try l.this() };
+    if (x.trivial or c.key == .@"union") {
+        try copyObject(l, to, from, ty, true);
+    } else {
+        // Virtual bases: a copy has them once; an assignment assigns those of the class itself.
+        if (!assigns and v != .base and c.nvbases != 0) {
+            const mark = u.stack.len;
+            defer u.stack.len = mark;
+            try layout.makeOrder(u, class, mark);
+            const end = u.stack.len;
+            for (mark..end) |k| {
+                const b = u.stack.items[k];
+                const off = layout.virtualBase(u, class, b).?;
+                const bt = u.decl(b).ty;
+                l.part = try gen_virtual.partOf(l, class, b, off);
+                try copyPart(l, false, moves, .{ .ref = at(to, @intCast(off)), .ty = bt }, .{ .ref = try gen_virtual.virtualBase(l, from, class, b), .ty = bt }, .base);
+            }
+        }
+        for (0..c.nbases) |k| {
+            const b = u.basesOf(class)[k];
+            if (b.virtual) {
+                if (assigns) try copyPart(l, true, moves, .{ .ref = try gen_virtual.virtualBase(l, to, class, b.class), .ty = b.ty }, .{ .ref = try gen_virtual.virtualBase(l, from, class, b.class), .ty = b.ty }, .base);
+                continue;
+            }
+            if (!assigns) l.part = try gen_virtual.partOf(l, class, b.class, b.offset);
+            try copyPart(l, assigns, moves, .{ .ref = at(to, @intCast(b.offset)), .ty = b.ty }, .{ .ref = at(from, @intCast(b.offset)), .ty = b.ty }, .base);
+        }
+        if (!assigns) try gen_virtual.setPointers(l, class, v);
+        for (0..c.nfields) |k| {
+            const f = u.fieldsOf(class)[k];
+            if (lower.isMember(u, f)) try copyPart(l, assigns, moves, try l.field(to, f), try l.field(from, f), .complete);
+        }
+    }
+    if (assigns) return l.returnValue(.{ .v = try l.this() });
+}
+
+fn copyPart(l: *Lower, assigns: bool, moves: bool, to: LVal, from: LVal, v: mangle.Variant) Error!void {
+    const u = l.u;
+    const ty = to.ty;
+    if (u.types.isRef(ty)) return l.copy(to.ref, from.ref, 8);
+    switch (u.types.kind(ty)) {
+        .array => {
+            const y = elements(l, ty);
+            if (u.classType(y.of) == null) return l.copy(to.ref, from.ref, try l.sizeOf(ty));
+            const size = try l.sizeOf(y.of);
+            const a = try l.addr(to.ref);
+            const far = try l.bin(.sub, .i64, try l.addr(from.ref), a);
+            const x = try begin(l, a, try l.binc(.add, .i64, a, @intCast(y.n * size)), size, false);
+            try copyPart(l, assigns, moves, .{ .ref = .{ .p = x.p }, .ty = y.of }, .{ .ref = .{ .p = try l.bin(.add, .i64, x.p, far) }, .ty = y.of }, .complete);
+            return finish(l, &x);
+        },
+        .record => {
+            const class = u.classType(ty).?;
+            const m = moves and !ty.is_const;
+            const f = try l.m.special(class, if (assigns) (if (m) .move_assignment else .copy_assignment) else if (m) .move_constructor else .copy_constructor, l.loc);
+            const x = u.funcOf(f).*;
+            if (x.synthesized and x.trivial) return copyObject(l, to.ref, from.ref, u.decl(class).ty, assigns or v == .base);
+            const fty = u.decl(f).ty;
+            const params = u.types.params_of(fty);
+            if (params.len != 1 or !u.types.isRef(params[0])) return l.fail("a member whose copying takes a value or more arguments is not supported here yet");
+            const arg: Arg = .{ .x = .{ .v = try l.addr(from.ref) }, .t = try l.abiRep(u64_rep, 0) };
+            if (!assigns) return l.callMember(f, v, try l.addr(to.ref), &.{arg});
+            const self: Arg = .{ .x = .{ .v = try l.addr(to.ref) }, .t = try l.abiRep(u64_rep, 0) };
+            const r = try l.resultOf(u.types.node(fty).a);
+            if (lower.needsDestroying(u, u.types.node(fty).a)) return l.fail("an assignment that returns an object to be destroyed is not supported here yet");
+            const g = try l.m.functionOf(f, .plain);
+            _ = try l.call(.{ .sym = try l.m.calleeOf(g) }, false, r.rep, r.t, &.{ self, arg }, g.noreturn_, null);
+        },
+        else => {
+            var a = to;
+            var b = from;
+            a.ty = ty.bare();
+            b.ty = from.ty.bare();
+            _ = try l.set(a, try l.get(b));
+        },
+    }
+}
+
+// ---- destroying ----
+
+/// Ends the life of the object at `r`.
+pub fn destroy(l: *Lower, r: Ref, ty: Type) Error!void {
+    if (!lower.needsDestroying(l.u, ty)) return;
+    if (l.u.types.kind(ty) != .array) return destroyAs(l, r, ty, .complete);
+    const y = elements(l, ty);
+    const first = try l.addr(r);
+    return destroyRange(l, first, try l.binc(.add, .i64, first, @intCast(y.n * try l.sizeOf(y.of))), y.of);
+}
+fn destroyRange(l: *Lower, first: V, last: V, of: Type) Error!void {
+    const x = try begin(l, first, last, try l.sizeOf(of), true);
+    try destroyAs(l, .{ .p = x.p }, of, .complete);
+    return finish(l, &x);
+}
+fn destroyAs(l: *Lower, r: Ref, ty: Type, v: mangle.Variant) Error!void {
+    if (!lower.needsDestroying(l.u, ty)) return;
+    const f = try l.m.special(l.u.classType(ty).?, .destructor, l.loc);
+    return l.callMember(f, v, try l.addr(r), &.{});
+}
+
+/// A whole destructor: its body, then the members and bases, the last first.
+pub fn destructor(l: *Lower, d: u32, v: mangle.Variant, written: bool) Error!void {
+    const u = l.u;
+    const class = u.memberOf(d).?;
+    _ = try l.measure(u.decl(class).ty);
+    if (v == .complete and u.classOf(class).nvbases != 0) {
+        // The object without its virtual bases, then those, the last first.
+        const r: Ref = .{ .p = try l.this() };
+        l.part = 0;
+        try l.callMember(d, .base, r.p, &.{});
+        const mark = u.stack.len;
+        defer u.stack.len = mark;
+        try layout.makeOrder(u, class, mark);
+        var k = u.stack.len;
+        while (k > mark) {
+            k -= 1;
+            const b = u.stack.items[k];
+            const off = layout.virtualBase(u, class, b).?;
+            l.part = try gen_virtual.partOf(l, class, b, off);
+            try destroyAs(l, at(r, @intCast(off)), u.decl(b).ty, .base);
+        }
+        return l.returnValue(if (l.returnsThis(d)) .{ .v = try l.this() } else .none);
+    }
+    // The body calls the virtual functions of this class: what was made from it is gone.
+    try gen_virtual.setPointers(l, class, v);
+    if (written) {
+        l.epilogue = try l.newBlock();
+        try l.stmt(u.funcOf(d).body);
+        try l.enter(l.epilogue);
+        l.epilogue = none;
+    }
+    const c = u.classOf(class).*;
+    if (c.key != .@"union") {
+        const r: Ref = .{ .p = try l.this() };
+        var k = c.nfields;
+        while (k != 0) {
+            k -= 1;
+            const f = u.fieldsOf(class)[k];
+            if (lower.isMember(u, f) and !u.types.isRef(u.decl(f).ty)) try destroy(l, (try l.field(r, f)).ref, u.decl(f).ty);
+        }
+        k = c.nbases;
+        while (k != 0) {
+            k -= 1;
+            const b = u.basesOf(class)[k];
+            if (b.virtual) continue;
+            l.part = try gen_virtual.partOf(l, class, b.class, b.offset);
+            try destroyAs(l, at(r, @intCast(b.offset)), b.ty, .base);
+        }
+    }
+    return l.returnValue(if (l.returnsThis(d)) .{ .v = try l.this() } else .none);
+}
+
+/// The destructor that `delete` finds in the vtable: it also frees the memory, as the class wants it.
+pub fn deleting(l: *Lower, d: u32) Error!void {
+    const u = l.u;
+    const class = u.memberOf(d).?;
+    const z = try l.measure(u.decl(class).ty);
+    try l.callMember(d, .complete, try l.this(), &.{});
+    const mark = u.stack.len;
+    _ = try lookup.inClass(u, class, try u.symbols.intern("operator delete"), .any);
+    const n = u.stack.len - mark;
+    const f = if (n == 0) none else u.stack.items[mark];
+    u.stack.len = mark;
+    if (n > 1) return l.fail("a class with several operator delete is not supported yet");
+    try release(l, f, try l.this(), try l.con(.i64, @intCast(z.size)), false, z.alignment);
+    return l.returnValue(if (l.returnsThis(d)) .{ .v = try l.this() } else .none);
+}
+
+/// A constructor up to its end: bases and members, then the body.
+pub fn constructor(l: *Lower, d: u32, v: mangle.Variant) Error!void {
+    const u = l.u;
+    const class = u.memberOf(d).?;
+    _ = try l.measure(u.decl(class).ty);
+    const r: Ref = .{ .p = try l.this() };
+    const c = u.classOf(class).*;
+    const xs = u.list(u.funcOf(d).inits);
+    // The vtable pointers follow the bases: those have set them to their own tables.
+    var pointed = false;
+    var k: usize = 0;
+    while (k + 1 < xs.len) : (k += 2) {
+        const what = xs[k];
+        const e = xs[k + 1];
+        if (what == class) {
+            pointed = true;
+        } else if (u.decl(what).kind != .class and !pointed) {
+            pointed = true;
+            try gen_virtual.setPointers(l, class, v);
+        }
+        if (e == none or isNothing(l, e)) continue;
+        const is_virtual = u.decl(what).kind == .class and what != class and layout.virtualBase(u, class, what) != null;
+        // Virtual bases are made by the whole object's constructor.
+        if (is_virtual and v == .base) continue;
+        const old = l.beginFull();
+        if (what == class) {
+            // Another constructor of the class does it.
+            l.part = 0;
+            try makeAs(l, e, r, u.decl(class).ty, v);
+        } else if (is_virtual) {
+            const off = layout.virtualBase(u, class, what).?;
+            l.part = try gen_virtual.partOf(l, class, what, off);
+            try makeAs(l, e, at(r, @intCast(off)), u.decl(what).ty.bare(), .base);
+        } else if (u.decl(what).kind == .class) {
+            const b = for (u.basesOf(class)) |q| {
+                if (q.class == what and !q.virtual) break q;
+            } else return l.fail("this base cannot be made here");
+            // What is computed for it may ask where the virtual bases are.
+            if (c.nvbases != 0 and !pointed and !(u.tree(e).op == .construct and u.list(u.tree(e).b).len == 0)) try gen_virtual.setPointers(l, class, v);
+            l.part = try gen_virtual.partOf(l, class, what, b.offset);
+            try makeAs(l, e, at(r, @intCast(b.offset)), b.ty.bare(), .base);
+        } else try l.initialize(e, try l.field(r, what));
+        try l.endFull(old);
+    }
+    if (!pointed) try gen_virtual.setPointers(l, class, v);
+    return l.stmt(u.funcOf(d).body);
+}
+
+// ---- new and delete ----
+
+/// The function of the library that `new` calls without a declaration.
+pub fn newName(l: *const Lower, array: bool) []const u8 {
+    // The letter is that of size_t.
+    if (l.m.format == .coff) return if (array) "_Znay" else "_Znwy";
+    return if (array) "_Znam" else "_Znwm";
+}
+
+/// Whether the class has an operator delete[] that wants to know the size.
+fn sizedDelete(l: *Lower, class: u32) Error!bool {
+    const u = l.u;
+    const mark = u.stack.len;
+    defer u.stack.len = mark;
+    _ = try lookup.inClass(u, class, try u.symbols.intern("operator delete[]"), .any);
+    for (u.stack.from(mark)) |f| {
+        if (u.decl(f).kind != .function) continue;
+        const ps = u.types.params_of(u.decl(f).ty);
+        if (ps.len == 1) return false;
+        if (ps.len == 2 and u.types.isInteger(ps[1])) return true;
+    }
+    return false;
+}
+/// Bytes in front of an array from `new[]` that remember how many elements it has.
+fn cookieSize(l: *Lower, of: Type) Error!u64 {
+    const u = l.u;
+    const class = u.classType(of) orelse return 0;
+    if (!lower.needsDestroying(u, of) and !try sizedDelete(l, class)) return 0;
+    const z = try l.measure(of);
+    return @max(if (l.abi == .apple_arm64) @as(u64, 16) else 8, z.alignment);
+}
+/// Where the number of elements is, from the first element.
+fn countPlace(l: *const Lower, cookie: u64) i64 {
+    return if (l.abi == .apple_arm64) 8 - @as(i64, @intCast(cookie)) else -8;
+}
+/// `operator new(size_t, void*)`: gives back its argument.
+fn isPlacement(l: *const Lower, f: u32) bool {
+    const u = l.u;
+    if (u.memberOf(f) != null) return false;
+    const ps = u.types.params_of(u.decl(f).ty);
+    return ps.len == 2 and u.types.kind(ps[1]) == .pointer and u.types.kind(u.types.pointee(ps[1])) == .void;
+}
+
+pub fn new(l: *Lower, i: u32, x: *const Tree) Error!Value {
+    const u = l.u;
+    const ty = u.types.pointee(x.ty);
+    const array = x.c != none;
+    const y = elements(l, ty);
+    const size = try l.sizeOf(ty);
+    var f: u32 = none;
+    if (x.b != none) {
+        const c = u.tree(u.tree(x.b).a);
+        f = if (c.op == .name) c.a else if (c.op == .member) c.b else return l.no(i, "this operator new is not supported yet");
+    }
+    const placed = f != none and isPlacement(l, f);
+    const cookie: u64 = if (array and !placed) try cookieSize(l, y.of) else 0;
+    var bytes = try l.con(.i64, @intCast(size));
+    var n: V = none;
+    if (array) {
+        n = (try l.expr(x.c)).v;
+        // A length that does not fit asks for more than there is.
+        const all = try l.binc(.add, .i64, try gen_expr.times(l, n, size), @intCast(cookie));
+        if (size > 1 or cookie != 0) {
+            const most = (std.math.maxInt(u64) - cookie) / @max(1, size);
+            bytes = try l.sel(.i64, try l.cmp(.ugt, .i64, n, try l.con(.i64, @bitCast(most))), try l.con(.i64, -1), all);
+        } else bytes = all;
+    }
+    var raw: V = undefined;
+    var may_fail = false;
+    if (f == none) {
+        raw = (try l.callNamed(newName(l, array), u64_rep, &.{.{ .v = bytes }}, &.{u64_rep})).v;
+    } else {
+        const c = u.tree(x.b).*;
+        const fty = u.decl(f).ty;
+        const args = try gen_expr.arguments(l, fty, c.b, 0);
+        if (placed) {
+            // The function does nothing else.
+            raw = args[1].x.v;
+        } else {
+            args[0].x = .{ .v = bytes };
+            const g = try l.m.functionOf(f, .plain);
+            const r = try l.resultOf(u.types.node(fty).a);
+            raw = (try l.call(.{ .sym = try l.m.calleeOf(g) }, u.types.node(fty).flags.variadic, r.rep, r.t, args, g.noreturn_, null)).v;
+            may_fail = u.types.node(fty).flags.noexcept;
+        }
+    }
+    const nothing = x.a == none or isNothing(l, x.a);
+    if (nothing and cookie == 0) return .{ .v = raw };
+    if (!may_fail) {
+        const p = try l.binc(.add, .i64, raw, @intCast(cookie));
+        try fill(l, x, .{ .p = p }, ty, n, cookie);
+        return .{ .v = p };
+    }
+    // Null from an operator new that does not throw is the result.
+    const slot = try l.newSlot(8, 8);
+    try l.store(.i64, try l.slotRef(slot), raw, false);
+    const yes = try l.newBlock();
+    const end = try l.newBlock();
+    try l.branch(try l.cmpc(.ne, .i64, raw, 0), yes, end, 2);
+    l.cur = yes;
+    const p = try l.binc(.add, .i64, raw, @intCast(cookie));
+    try l.store(.i64, try l.slotRef(slot), p, false);
+    l.full.conditional += 1;
+    try fill(l, x, .{ .p = p }, ty, n, cookie);
+    l.full.conditional -= 1;
+    try l.enter(end);
+    return .{ .v = try l.load(.i64, try l.slotRef(slot), false) };
+}
+
+/// Makes what `new` gives its memory to: one object, or `n` of them.
+fn fill(l: *Lower, x: *const Tree, to: Ref, ty: Type, n: V, cookie: u64) Error!void {
+    const u = l.u;
+    const y = elements(l, ty);
+    if (n == none) return l.initialize(x.a, .{ .ref = to, .ty = ty });
+    const total = try gen_expr.times(l, n, y.n);
+    const size = try l.sizeOf(y.of);
+    if (cookie != 0) {
+        try l.store(.i64, at(to, countPlace(l, cookie)), total, false);
+        // The size of an element stands before it.
+        if (l.abi == .apple_arm64) try l.store(.i64, at(to, -@as(i64, @intCast(cookie))), try l.con(.i64, @intCast(size)), false);
+    }
+    if (x.a == none or isNothing(l, x.a)) return;
+    const bytes = try gen_expr.times(l, total, size);
+    if (u.classType(y.of) == null and !hasMemberPointer(l, y.of)) {
+        // The only initializer of such an array is `()`.
+        _ = try l.callNamed("memset", .none, &.{ .{ .v = try l.addr(to) }, .{ .v = try l.con(.i32, 0) }, .{ .v = bytes } }, &.{ u64_rep, i32_rep, u64_rep });
+        return;
+    }
+    const first = try l.addr(to);
+    const loop = try begin(l, first, try l.bin(.add, .i64, first, bytes), size, false);
+    if (u.classType(y.of) == null) try clear(l, .{ .p = loop.p }, y.of, false) else try l.initialize(x.a, .{ .ref = .{ .p = loop.p }, .ty = y.of });
+    return finish(l, &loop);
+}
+
+pub fn delete(l: *Lower, x: *const Tree) Error!void {
+    const u = l.u;
+    const ty = u.types.pointee(u.tree(x.a).ty);
+    const array = x.flags.braces;
+    const y = elements(l, ty);
+    var open: u32 = none;
+    if (!array) if (u.classType(ty)) |c| {
+        const f = try l.m.special(c, .destructor, l.loc);
+        if (gen_virtual.isOpen(u, f)) open = f;
+    };
+    const p = (try l.expr(x.a)).v;
+    const yes = try l.newBlock();
+    const end = try l.newBlock();
+    try l.branch(try l.cmpc(.ne, .i64, p, 0), yes, end, 0);
+    l.cur = yes;
+    if (open != none) {
+        if (!x.flags.alt) {
+            try gen_virtual.destroy(l, open, p, true);
+            return l.enter(end);
+        }
+        // `::delete p`: the memory begins where the whole object does.
+        const t = try l.load(.i64, .{ .p = p }, false);
+        const whole = try l.bin(.add, .i64, p, try l.load(.i64, .{ .p = t, .off = -16 }, false));
+        try gen_virtual.destroy(l, open, p, false);
+        try release(l, none, whole, try l.con(.i64, 0), false, 1);
+        return l.enter(end);
+    }
+    const cookie: u64 = if (array) try cookieSize(l, y.of) else 0;
+    var bytes = try l.con(.i64, @intCast(try l.sizeOf(ty)));
+    if (array) {
+        if (cookie != 0) {
+            const n = try l.load(.i64, .{ .p = p, .off = countPlace(l, cookie) }, false);
+            const all = try gen_expr.times(l, n, try l.sizeOf(y.of));
+            bytes = try l.binc(.add, .i64, all, @intCast(cookie));
+            if (lower.needsDestroying(u, y.of)) try destroyRange(l, p, try l.bin(.add, .i64, p, all), y.of);
+        }
+    } else try destroy(l, .{ .p = p }, ty);
+    const raw = try l.binc(.add, .i64, p, -@as(i64, @intCast(cookie)));
+    try release(l, x.b, raw, bytes, array, (try l.measure(y.of)).alignment);
+    return l.enter(end);
+}
+/// Gives the memory back with the class's operator `f`; none: the global one.
+fn release(l: *Lower, f: u32, p: V, bytes: V, array: bool, alignment: u32) Error!void {
+    const u = l.u;
+    if (f == none) {
+        if (alignment <= 16) {
+            _ = try l.callNamed(if (array) "_ZdaPv" else "_ZdlPv", .none, &.{.{ .v = p }}, &.{u64_rep});
+        } else {
+            const a = try l.con(.i64, alignment);
+            _ = try l.callNamed(if (array) "_ZdaPvSt11align_val_t" else "_ZdlPvSt11align_val_t", .none, &.{ .{ .v = p }, .{ .v = a } }, &.{ u64_rep, u64_rep });
+        }
+        return;
+    }
+    const ps = u.types.params_of(u.decl(f).ty);
+    const sized = ps.len == 2 and u.types.isInteger(ps[1]);
+    if (ps.len != 1 and !sized) return l.fail("this operator delete is not supported yet");
+    if (u.types.kind(ps[0]) != .pointer or u.types.kind(u.types.pointee(ps[0])) != .void) return l.fail("a destroying operator delete is not supported yet");
+    const t = try l.abiRep(u64_rep, 0);
+    const args = [_]Arg{ .{ .x = .{ .v = p }, .t = t }, .{ .x = .{ .v = bytes }, .t = t } };
+    const g = try l.m.functionOf(f, .plain);
+    _ = try l.call(.{ .sym = try l.m.calleeOf(g) }, false, .none, try l.abiRep(.none, 0), args[0..ps.len], g.noreturn_, null);
+}
+
+// ---- static variables ----
+
+/// Has the object at `r` destroyed when the program ends: that of variable `d`, or its temporary `n`.
+fn atExit(l: *Lower, d: u32, n: u32, ty: Type, r: Ref) Error!void {
+    const m = l.m;
+    const whole = l.u.types.kind(ty) == .array or m.format == .coff;
+    const g = if (whole) try m.destroyerOf(d, n, ty) else try m.functionOf(try m.special(l.u.classType(ty).?, .destructor, l.loc), .complete);
+    const f = try l.addr(try l.global(g));
+    if (m.format == .coff) {
+        _ = try l.callNamed("atexit", i32_rep, &.{.{ .v = f }}, &.{u64_rep});
+        return;
+    }
+    const link = m.u.text(try m.u.symbols.intern(try m.linkName("__dso_handle")));
+    const file = try l.add(.{ .op = .sym, .ty = .i64, .aux = try m.symNamed(link, false) });
+    _ = try l.callNamed("__cxa_atexit", i32_rep, &.{ .{ .v = f }, .{ .v = try l.addr(r) }, .{ .v = file } }, &.{ u64_rep, u64_rep, u64_rep });
+}
+/// The function `atExit` names where a destructor alone does not do.
+pub fn destroyer(l: *Lower, d: u32, n: u32, ty: Type) Error!void {
+    const g = if (n == 0) try l.m.variableOf(d) else try l.m.temporaryOf(d, n - 1, ty);
+    try destroy(l, try l.global(g), ty);
+    return l.returnValue(.none);
+}
+
+/// Gives static variable `d` its value, where that takes code, and has it destroyed.
+fn startVariable(l: *Lower, d: u32) Error!void {
+    const u = l.u;
+    const from = try l.m.startOf(d);
+    const x = u.decl(d).*;
+    if (x.loc != 0) l.loc = x.loc;
+    const r = try l.global(try l.m.variableOf(d));
+    if (from == .dynamic) {
+        const saved = l.extended;
+        defer l.extended = saved;
+        l.extended = .{ .static = d };
+        try extend(l, x.init, u.types.isRef(x.ty));
+        const old = l.beginFull();
+        try l.initialize(x.init, .{ .ref = r, .ty = x.ty });
+        try l.endFull(old);
+    }
+    if (!u.types.isRef(x.ty) and lower.needsDestroying(u, x.ty)) try atExit(l, d, 0, x.ty, r);
+}
+
+/// The function that starts variable `d` before `main`.
+pub fn initializer(l: *Lower, d: u32) Error!void {
+    const g = try l.m.variableOf(d);
+    const done = try l.newBlock();
+    if (g.binding == .once) {
+        // Every file that has it wants to do it. Before `main` there is one thread.
+        const guard = try l.global(try l.m.guardOf(d));
+        const yes = try l.newBlock();
+        try l.branch(try l.cmpc(.eq, .i8, try l.load(.i8, guard, false), 0), yes, done, 0);
+        l.cur = yes;
+        try l.store(.i8, guard, try l.con(.i8, 1), false);
+    }
+    try startVariable(l, d);
+    try l.enter(done);
+    return l.returnValue(.none);
+}
+/// The function that the C library calls before `main`.
+pub fn start(l: *Lower) Error!void {
+    for (l.m.starting.slice()) |d| {
+        const g = try l.m.initializerOf(d);
+        _ = try l.call(.{ .sym = try l.m.calleeOf(g) }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);
+    }
+    return l.returnValue(.none);
+}
+
+/// A static variable of a function begins when its declaration is reached for the first time.
+pub fn localStatic(l: *Lower, d: u32) Error!void {
+    const u = l.u;
+    const x = u.decl(d).*;
+    const ends = !u.types.isRef(x.ty) and lower.needsDestroying(u, x.ty);
+    if (try l.m.startOf(d) != .dynamic and !ends) return;
+    if (x.flags.thread_local) return l.fail("a thread_local variable that needs code to begin or end is not supported yet");
+    const guard = try l.global(try l.m.guardOf(d));
+    const slow = try l.newBlock();
+    const first = try l.newBlock();
+    const end = try l.newBlock();
+    // What the thread that made it wrote has to be seen as well.
+    const seen = try l.add(.{ .op = .load, .ty = .i8, .a = try l.addr(guard), .flags = .{ .@"volatile" = true, .ordered = true } });
+    _ = try l.add(.{ .op = .fence });
+    try l.branch(try l.cmpc(.ne, .i8, seen, 0), end, slow, 2);
+    l.cur = slow;
+    const p: Value = .{ .v = try l.addr(guard) };
+    const mine = (try l.callNamed("__cxa_guard_acquire", i32_rep, &.{p}, &.{u64_rep})).v;
+    try l.branch(try l.cmpc(.ne, .i32, mine, 0), first, end, 0);
+    l.cur = first;
+    try startVariable(l, d);
+    _ = try l.callNamed("__cxa_guard_release", .none, &.{p}, &.{u64_rep});
+    return l.enter(end);
+}
+
+// ---- lambdas as pointers ----
+
+/// A function like the call operator `d` of a lambda without captures, but without an object.
+pub fn invoker(l: *Lower, d: u32) Error!void {
+    const u = l.u;
+    try l.parametersOf(d, false);
+    const g = try l.m.functionOf(d, .plain);
+    const params = u.paramsOf(d);
+    const args = try l.m.work.take(Arg, params.len + 1);
+    const self = try l.temp(1, 1);
+    args[0] = .{ .x = .{ .v = try l.addr(self) }, .t = try l.abiRep(u64_rep, 0) };
+    for (params, args[1..]) |p, *a| {
+        const r = try l.localRef(p) orelse return error.Unsupported;
+        a.* = try gen_expr.passed(l, u.decl(p).ty, r);
+    }
+    const into: ?Ref = if (l.ret.kind == .pointer) .{ .p = try l.load(.i64, try l.slotRef(l.ret_slot), false) } else null;
+    const x = try l.call(.{ .sym = try l.m.calleeOf(g) }, u.types.node(u.decl(d).ty).flags.variadic, l.result.rep, l.result.t, args, g.noreturn_, into);
+    return l.returnValue(if (into != null) .none else x);
+}

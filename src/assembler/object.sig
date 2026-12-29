@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const types = @import("types.sig");
+const arm32 = @import("arm.sig");
 
 const Error = types.Error;
 const Output = types.Output;
@@ -163,6 +164,7 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
         .riscv64, .riscv32 => 243,
         .s390x => 22,
         .mips, .mipsel, .mips64, .mips64el => 8,
+        .loongarch64 => 258,
     };
     const word: usize = if (wide) 8 else 4;
     const n = out.sections.len;
@@ -343,9 +345,10 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
                     try w.int(i32, std.math.cast(i32, r.addend) orelse return error.Unsupported);
                 } else if (r.addend != 0) {
                     // It stands where the number will be.
-                    if (target.arch != .x86) return error.Unsupported;
                     const place = offsets[i] + at;
-                    switch (r.kind) {
+                    if (target.arch.isArm32()) {
+                        try arm32.putAddend(r.kind, w.buf[place..][0..@intCast(s.size - r.offset)], r.addend);
+                    } else if (target.arch != .x86) return error.Unsupported else switch (r.kind) {
                         20, 21 => {
                             _ = try offsetOk(s, r, 2);
                             try w.addTo(u16, place, r.addend);

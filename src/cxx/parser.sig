@@ -112,8 +112,11 @@ pub const Parser = struct {
     /// The next function or variable declared is the instance of this template: nobody finds it by its name.
     detached: u32 = none,
     late: base.List(Late),
-    /// constant.sig: the variables of the constexpr functions being run.
+    /// constant.sig: the variables of the constexpr functions being run, what is in them, and how
+    /// many there have been.
     locals: base.List(constant.Local),
+    cells: base.List(constant.Cell),
+    serial: u32 = 0,
     /// convert.sig: the conversions of the candidates of the calls being resolved.
     convs: base.List(convert.Conv),
 
@@ -139,7 +142,7 @@ pub const Parser = struct {
     pub const max_depth = 400;
 
     pub fn init(a: *base.Arena, u: *Unit) Error!Parser {
-        return .{ .u = u, .late = try .init(a, 50_000), .locals = try .init(a, 100_000), .convs = try .init(a, 100_000) };
+        return .{ .u = u, .late = try .init(a, 50_000), .locals = try .init(a, 100_000), .cells = try .init(a, 300_000), .convs = try .init(a, 100_000) };
     }
 
     // ---- tokens ----

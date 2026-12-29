@@ -983,9 +983,9 @@ fn argFromValue(p: *Parser, v: constant.Value, ty: Type, where: u32) Error!Arg {
         },
         .address => |a| {
             if (a.isNull()) return .{ .kind = .value, .ty = ty.bare() };
-            if (a.string != none or a.local != none) return p.failAt(where, "this address cannot be a template argument", none);
+            if (a.base != .decl) return p.failAt(where, "this address cannot be a template argument", none);
             if (a.offset != 0) return p.failAt(where, "a template argument that points into an object is not supported", none);
-            return .{ .kind = .address, .ty = ty.bare(), .x = a.decl };
+            return .{ .kind = .address, .ty = ty.bare(), .x = a.x };
         },
         .nothing => return p.failAt(where, "this is no constant", none),
     }
@@ -1338,6 +1338,11 @@ fn clean(p: *Parser, scope: u32) void {
     };
 }
 
+/// The definitions of members of class `c` outside of it, if it is an instance: `T A<T>::x = 1;`.
+pub fn defineMembers(p: *Parser, c: u32) Error!void {
+    if (p.u.classOf(c).pattern != none and !p.u.classOf(c).being_defined) try membersOutside(p, c);
+}
+
 /// Reads the definitions of members outside of the class that have not been read for `c` yet.
 fn membersOutside(p: *Parser, c: u32) Error!void {
     const u = p.u;
@@ -1469,7 +1474,7 @@ pub fn define(p: *Parser, f: u32, where: u32) Error!void {
     const u = p.u;
     const x = u.funcOf(f);
     if (x.body != none or !x.body_tokens.empty() or x.reading or x.synthesized or x.deleted or x.defaulted) return;
-    if (u.memberOf(f)) |c| if (u.classOf(c).pattern != none and !u.classOf(c).being_defined) try membersOutside(p, c);
+    if (u.memberOf(f)) |c| try defineMembers(p, c);
     if (!u.funcOf(f).body_tokens.empty()) return;
     const t = u.decl(f).from;
     if (t == none or u.decl(t).kind != .template or u.templateOf(t).kind != .function) return;
@@ -1516,7 +1521,7 @@ pub fn finish(p: *Parser) Error!void {
                 u.decl(i).flags.invalid = true;
                 continue;
             };
-            if (u.funcOf(i).body_tokens.empty()) continue;
+            if (u.funcOf(i).body_tokens.empty() and !stmts.isMade(u, i)) continue;
             again = true;
             stmts.functionBody(p, i) catch |e| {
                 if (e == error.NoSpace) return e;

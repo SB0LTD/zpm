@@ -24,10 +24,11 @@ pub const Arch = enum {
     mipsel,
     mips64,
     mips64el,
+    loongarch64,
 
     pub fn is64(a: Arch) bool {
         return switch (a) {
-            .x86_64, .aarch64, .riscv64, .s390x, .mips64, .mips64el => true,
+            .x86_64, .aarch64, .riscv64, .loongarch64, .s390x, .mips64, .mips64el => true,
             else => false,
         };
     }

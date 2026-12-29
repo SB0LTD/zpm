@@ -290,6 +290,129 @@ test "constants" {
     try bad("constexpr const int *f() { int x = 1; return &x; } static_assert(*f() == 1);", "");
 }
 
+test "objects in constants" {
+    try good(
+        \\struct P { int a; constexpr P(int x) : a(x) {} constexpr int twice() const { return 2 * a; } };
+        \\constexpr P p(3);
+        \\static_assert(p.a == 3 && p.twice() == 6 && P(4).a == 4);
+        \\constexpr P list[] = {1, P(2), 3};
+        \\static_assert(list[1].a + list[2].twice() == 8);
+        \\struct Q { int x, y = 7; P z{x + 1}; char s[4]; };
+        \\constexpr Q q{5, 6, 2, "ab"};
+        \\static_assert(q.x == 5 && q.y == 6 && q.z.a == 2 && q.s[1] == 'b' && q.s[3] == 0);
+        \\constexpr Q r{1};
+        \\static_assert(r.y == 7 && r.z.a == 2 && r.s[0] == 0);
+        \\constexpr Q many[2] = {{4}};
+        \\static_assert(many[0].x == 4 && many[1].y == 7 && many[1].z.a == 1);
+        \\constexpr const Q *at = &many[1];
+        \\static_assert(at->y == 7 && at - many == 1 && &many[0].x != &many[1].x);
+        \\struct Zero { int n; double d; int *p; };
+        \\constexpr Zero zero = Zero();
+        \\static_assert(zero.n == 0 && zero.d == 0 && zero.p == nullptr);
+    );
+    // Bases, copies, assignment, members that are changed.
+    try good(
+        \\struct A { int a = 1; constexpr int get() const { return a; } };
+        \\struct B { int b; constexpr B(int n) : b(n) {} };
+        \\struct C : A, B { int c; constexpr C(int n) : B(n + 1), c(n) {} constexpr C() : C(9) {} };
+        \\constexpr C c(5);
+        \\static_assert(c.a == 1 && c.b == 6 && c.c == 5 && c.get() == 1);
+        \\constexpr const B &as_b = c;
+        \\constexpr const B *to_b = &c;
+        \\static_assert(as_b.b == 6 && to_b->b == 6 && static_cast<const C *>(to_b)->c == 5 && C().b == 10);
+        \\constexpr int change() { C x(1), y = x; y.b += 10; x = y; x.a++; return x.a * 100 + x.b; }
+        \\static_assert(change() == 212);
+        \\struct D { int n; constexpr D(int x) : n(x) {} constexpr D(const D &o) : n(o.n + 1) {} constexpr D &operator=(const D &o) { n = o.n * 2; return *this; } };
+        \\struct Holds { D d; int m; };
+        \\constexpr int copies() { Holds a{D(1), 5}, b = a; a = b; return a.d.n * 10 + b.d.n + a.m; }
+        \\static_assert(copies() == 47);
+        \\constexpr D made(int n) { D d(n); return d.n > 3 ? D(d.n) : D(0); }
+        \\static_assert(made(4).n == 4 && made(2).n == 0);
+        \\constexpr int by_value(D d, D e) { return d.n * 10 + e.n; }
+        \\constexpr D one(1);
+        \\static_assert(by_value(one, 5) == 25);
+        \\struct Same : B { using B::B; int more = 3; };
+        \\constexpr Same same(8);
+        \\static_assert(same.b == 8 && same.more == 3);
+    );
+    // Arrays of functions, loops over ranges, structured bindings.
+    try good(
+        \\constexpr int sieve(int n) { bool no[50] = {}; int count = 0; for (int i = 2; i < n; i++) { if (no[i]) continue; ++count; for (int k = i * i; k < n; k += i) no[k] = true; } return count; }
+        \\static_assert(sieve(50) == 15);
+        \\constexpr int total() { int xs[] = {1, 2, 3}; for (int &x : xs) x *= 2; int s = 0; for (int x : xs) s += x; return s; }
+        \\static_assert(total() == 12);
+        \\template<class T, int N> struct array { T items[N]; constexpr const T *begin() const { return items; } constexpr const T *end() const { return items + N; } constexpr T &operator[](int i) { return items[i]; } constexpr const T &operator[](int i) const { return items[i]; } };
+        \\constexpr array<int, 4> squares() { array<int, 4> r{}; for (int i = 0; i < 4; ++i) r[i] = i * i; return r; }
+        \\constexpr auto sq = squares();
+        \\static_assert(sq[3] == 9);
+        \\constexpr int sum(const array<int, 4> &a) { int s = 0; for (auto x : a) s += x; return s; }
+        \\static_assert(sum(sq) == 14);
+        \\struct Pair { int a; char b; };
+        \\constexpr int apart(Pair p) { auto [x, y] = p; auto &[z, w] = p; z = 4; return x * 100 + p.a * 10 + (y == w); }
+        \\static_assert(apart({2, 'c'}) == 241);
+        \\constexpr int grid() { int g[2][3] = {{1, 2, 3}, {4}}; g[1][2] = 9; return g[0][2] * 100 + g[1][0] * 10 + g[1][1] + g[1][2]; }
+        \\static_assert(grid() == 349);
+        \\constexpr int through(int Pair::*m, const Pair &p) { return p.*m; }
+        \\static_assert(through(&Pair::a, Pair{6, 'x'}) == 6);
+    );
+    try good(
+        \\constexpr int kind(int n) { int r = 0; switch (n) { case 1: r = 10; break; case 2 ... 4: r = 20; case 9: r += 1; break; default: r = -1; } return r; }
+        \\static_assert(kind(1) == 10 && kind(3) == 21 && kind(9) == 1 && kind(7) == -1);
+        \\enum class E { a, b };
+        \\constexpr const char *text(E e) { switch (e) { case E::a: return "a"; case E::b: return "b"; } return ""; }
+        \\static_assert(text(E::b)[0] == 'b');
+        \\constexpr int loop() { int s = 0; for (int i = 0; i < 6; ++i) switch (i) { case 1: case 2: continue; case 4: return s; default: s += i; } return -1; }
+        \\static_assert(loop() == 3);
+        \\constexpr int none(int n) { switch (int k = n; k) { case 1: return 1; } return 2; }
+        \\static_assert(none(1) == 1 && none(5) == 2);
+    );
+    // Unions, bit-fields, lambdas with captures, destructors, virtual functions.
+    try good(
+        \\union U { int i; float f; constexpr U(int n) : i(n) {} constexpr U(float x) : f(x) {} };
+        \\constexpr U u(3), v(1.5f);
+        \\static_assert(u.i == 3 && v.f == 1.5f);
+        \\constexpr int swap() { U x(1); x.f = 2.5f; return static_cast<int>(x.f * 2); }
+        \\static_assert(swap() == 5);
+        \\struct Bits { unsigned a : 3, b : 5; int c : 4; };
+        \\constexpr int bits() { Bits b{1, 2, -3}; b.a += 9; ++b.b; return b.a * 100 + b.b * 10 + b.c; }
+        \\static_assert(bits() == 227);
+        \\constexpr int captured(int n) { int m = 2; auto l = [n, &m](int k) { m += k; return n * m; }; return l(1) + m; }
+        \\static_assert(captured(5) == 18);
+        \\constexpr auto adds = [n = 4](int k) { return n + k; };
+        \\static_assert(adds(3) == 7);
+        \\struct Guard { int &n; constexpr Guard(int &x) : n(x) { n += 1; } constexpr ~Guard() { n *= 10; } };
+        \\constexpr int guards() { int n = 0; { Guard a(n); Guard b(n); } Guard{n}, n += 5; return n; }
+        \\static_assert(guards() == 2060);
+        \\struct Base { constexpr virtual int f() const { return 1; } }; struct Derived : Base { int k = 6; constexpr int f() const override { return k; } };
+        \\constexpr Derived derived;
+        \\constexpr int ask(const Base &b) { return b.f(); }
+        \\static_assert(ask(derived) == 6 && derived.Base::f() == 1);
+        \\struct Shape { virtual int area() const = 0; }; struct Box : Shape { int s; constexpr Box(int n) : s(n) {} constexpr int area() const override { return s * s; } };
+        \\constexpr Box box(3);
+        \\static_assert(box.area() == 9);
+    );
+    try good(
+        \\namespace std { template<class T> class initializer_list { const T *p; unsigned long n; public: constexpr const T *begin() const { return p; } constexpr const T *end() const { return p + n; } constexpr unsigned long size() const { return n; } }; }
+        \\constexpr int most(std::initializer_list<int> xs) { int m = 0; for (int x : xs) if (x > m) m = x; return m; }
+        \\static_assert(most({3, 8, 5}) == 8 && most({}) == 0);
+        \\constexpr std::initializer_list<int> kept = {4, 5};
+        \\static_assert(kept.size() == 2 && kept.begin()[1] == 5);
+        \\struct Node { const Node *next; int v; };
+        \\constexpr Node first{nullptr, 1}, second{&first, 2};
+        \\static_assert(second.next->v == 1 && second.next == &first);
+        \\struct Ref { const int &r; }; constexpr Ref ref{42};
+        \\static_assert(ref.r == 42);
+    );
+    try bad("struct P { int a; }; constexpr int f() { P p; return p.a; } static_assert(f() == 0);", "without a value");
+    try bad("constexpr int f() { int a[3] = {1, 2, 3}; return a[3]; } static_assert(f());", "outside");
+    try bad("union U { int i; float f; }; constexpr U u{1}; static_assert(u.f == 1);", "");
+    try bad("struct P { int a; }; int n; constexpr P p{n};", "no constant");
+    try bad("struct P { int a; P(int n) : a(n) {} }; constexpr P p(1);", "not constexpr");
+    try bad("struct P { int a; }; P p{1}; static_assert(p.a == 1);", "no constant");
+    try bad("struct S { const int *p; }; constexpr S f() { int n = 1; return {&n}; } constexpr S s = f();", "over");
+    try bad("constexpr int f(int n) { switch (n) { default: if (n) { case 1: return 1; } } return 0; } static_assert(f(1));", "not supported");
+}
+
 test "class templates" {
     try good(
         \\template<class T, class U> struct same { static constexpr bool value = false; };
@@ -519,12 +642,12 @@ test "what is not supported is said" {
     try bad("int f() { co_return 1; }", "not supported");
     try bad("int g[2]; auto f() { return [g] { return 1; }; }", "");
     try bad("void f() { int g[2]; auto h = [g] { return g[0]; }; }", "not supported");
-    try bad("struct P { int a; constexpr P(int x) : a(x) {} }; constexpr P p(3); static_assert(p.a == 3);", "not supported");
+    try bad("constexpr int f() { int *p = new int(3); int n = *p; delete p; return n; } static_assert(f() == 3);", "not supported");
     // Not taken for a failed substitution.
     try bad(
-        \\struct P { int a; };
+        \\constexpr int n() { int *p = new int(3); return *p; }
         \\template<int N> struct A {};
-        \\template<class T> A<P{3}.a> f(T); int f(...);
+        \\template<class T> A<n() + sizeof(T)> f(T); int f(...);
         \\int x = f(1);
     , "not supported");
 }

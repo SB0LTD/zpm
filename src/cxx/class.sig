@@ -183,6 +183,8 @@ pub fn define(p: *Parser, d: u32, a: decls.Attributes) Error!void {
     c.being_defined = false;
     c.complete = true;
     try implicitMembers(p, d);
+    // The destructor may override a pure one.
+    if (c.abstract) c.abstract = hasPure(p, d, d);
 
     p.open_classes -= 1;
     if (p.open_classes == 0) try readLate(p, late);
@@ -435,7 +437,7 @@ pub fn inheritConstructors(p: *Parser, b: u32, where: u32) Error!void {
 // ---- virtual functions ----
 
 /// The function in `class` itself that has the name and parameters of `f`, or none.
-fn sameIn(p: *const Parser, class: u32, f: u32) u32 {
+pub fn sameIn(p: *const Parser, class: u32, f: u32) u32 {
     const u = p.u;
     const x = u.decl(f);
     var d = u.named(u.decl(class).inner, x.name);

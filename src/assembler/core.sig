@@ -1,6 +1,6 @@
 //! The part of the assembler that knows no processor: statements, macros, expressions, symbols,
-//! sections, layout and relocations. directives.sig has the directives, x86.sig, arm64.sig and
-//! riscv.sig the instructions.
+//! sections, layout and relocations. directives.sig has the directives, x86.sig, arm64.sig,
+//! arm.sig and riscv.sig the instructions.
 //!
 //! A section is a chain of fragments. Most hold bytes; the others have a size that is only known
 //! once the addresses are (alignment, `.org`, jumps with a short and a long form, LEB128). What an
@@ -12,9 +12,11 @@ const types = @import("types.sig");
 const directives = @import("directives.sig");
 const x86 = @import("x86.sig");
 const arm64 = @import("arm64.sig");
+const arm = @import("arm.sig");
 const riscv = @import("riscv.sig");
 const s390x = @import("s390x.sig");
 const mips = @import("mips.sig");
+const loongarch = @import("loongarch.sig");
 const cfi = @import("cfi.sig");
 const lines = @import("lines.sig");
 
@@ -143,6 +145,28 @@ pub const Mod = enum(u8) {
     gp_neg_lo,
     dtprel_hi,
     dtprel_lo,
+    // LoongArch
+    la_pc_hi,
+    la_pc_lo,
+    la_got_hi,
+    la_got_lo,
+    la_ie_hi,
+    la_ie_lo,
+    la_le_hi,
+    la_le_lo,
+    la_gd_hi,
+    la_ld_hi,
+    la_abs_hi,
+    la_abs_lo,
+    // 32-bit ARM
+    got_prel,
+    tlsldo,
+    target1,
+    target2,
+    prel31,
+    sbrel,
+    lower16, // :lower16:
+    upper16,
 };
 
 const mod_names = [_]struct { []const u8, Mod }{
@@ -268,6 +292,39 @@ pub const Fix = enum(u8) {
     m_pc26,
     m_26,
     m_16,
+    // LoongArch
+    l_b16,
+    l_b21,
+    l_b26,
+    l_call36,
+    l_hi20,
+    l_lo12,
+    // ARM; aux of the jumps: 1 for bl, 2 for blx
+    m_b24,
+    m_ldr12,
+    m_ldr8,
+    m_vldr,
+    m_adr,
+    m_movw,
+    m_movt,
+    m_movw_rel,
+    m_movt_rel,
+    m_prel31,
+    // Thumb
+    t_b24,
+    t_b20,
+    t_b11,
+    t_b8,
+    t_cbz,
+    t_ldr12,
+    t_ldr8,
+    t_ldrd8,
+    t_adr12,
+    t_adr8,
+    t_movw,
+    t_movt,
+    t_movw_rel,
+    t_movt_rel,
 
     pub fn relative(f: Fix) bool {
         return switch (f) {
@@ -277,6 +334,9 @@ pub const Fix = enum(u8) {
             .r_branch, .r_jal, .r_call, .r_pcrel_hi20 => true,
             .z_pc16dbl, .z_pc32dbl => true,
             .m_pc16, .m_pc26 => true,
+            .l_b16, .l_b21, .l_b26, .l_call36 => true,
+            .m_b24, .m_ldr12, .m_ldr8, .m_vldr, .m_adr, .m_movw_rel, .m_movt_rel, .m_prel31 => true,
+            .t_b24, .t_b20, .t_b11, .t_b8, .t_cbz, .t_ldr12, .t_ldr8, .t_ldrd8, .t_adr12, .t_adr8, .t_movw_rel, .t_movt_rel => true,
             else => false,
         };
     }
@@ -284,7 +344,8 @@ pub const Fix = enum(u8) {
         return switch (f) {
             .d8, .p8, .x_abs8, .x_rel8 => 1,
             .d16, .p16, .secidx, .x_abs16, .x_rel16, .z_pc16dbl, .z_disp12, .z_imm16 => 2,
-            .d64, .p64, .x_abs64, .r_call => 8,
+            .t_b11, .t_b8, .t_cbz, .t_ldr8, .t_adr8 => 2,
+            .d64, .p64, .x_abs64, .r_call, .l_call36 => 8,
             .raw, .x_tlscall => 0,
             else => 4,
         };
@@ -311,7 +372,7 @@ pub const FragKind = enum(u8) {
     fill,
     /// Up to offset `expr` of the section.
     org,
-    /// x86 jump: `cc` (0xff: always) to `expr`.
+    /// x86 jump: `cc` (0xff: always) to `expr`. Thumb: see `relaxedKind` in arm.sig.
     jump,
     uleb,
     sleb,
@@ -335,7 +396,7 @@ pub const Frag = struct {
     line: u32 = 0,
 };
 
-pub const Chain = struct { section: u32, number: i64, first: u32 = none, last: u32 = none, next: u32 = none, cap: u32 = 32 };
+pub const Chain = struct { section: u32, number: i64, first: u32 = none, last: u32 = none, next: u32 = none, cap: u32 = 32, map: u8 = 0 };
 
 pub const Section = struct {
     out: types.Section,
@@ -379,6 +440,8 @@ pub const Sym = struct {
     busy: bool = false,
     dropped: bool = false,
     thumb: bool = false,
+    /// ARM: a label in Thumb code.
+    in_thumb: bool = false,
     /// `.symver` with `local` or `hidden`: what the name itself becomes.
     version_local: bool = false,
     version_hidden: bool = false,
@@ -566,6 +629,7 @@ pub const Asm = struct {
     loose: bool = false,
     /// After `.option pic`: `la` goes through the GOT.
     rv_pic: bool = false,
+    arm: arm.State = .{},
 
     pub fn fail(a: *Asm, comptime fmt: []const u8, args: anytype) Error {
         @branchHint(.cold);
@@ -748,6 +812,7 @@ pub const Asm = struct {
                 if (a.arch() == .aarch64 and try arm64.directive(a, w, &l)) return;
                 if (a.arch().isRiscv() and try riscv.directive(a, w, &l)) return;
                 if (a.arch() == .s390x and try s390x.directive(a, w, &l)) return;
+                if (a.arch().isArm32() and try arm.directive(a, w, &l)) return;
                 return a.unsupported("unknown directive '{s}'", .{w});
             }
             // Name .req register
@@ -780,7 +845,8 @@ pub const Asm = struct {
             .riscv64, .riscv32 => try riscv.instruction(a, w, l),
             .s390x => try s390x.instruction(a, w, l),
             .mips, .mipsel, .mips64, .mips64el => try mips.instruction(a, w, l),
-            .arm, .thumb => return a.unsupported("32-bit ARM instructions are not supported by this assembler yet", .{}),
+            .loongarch64 => try loongarch.instruction(a, w, l),
+            .arm, .thumb => try arm.instruction(a, w, l),
         }
         if (!l.done()) return a.fail("unexpected '{s}' after the instruction", .{l.rest()});
     }
@@ -1092,6 +1158,7 @@ pub const Asm = struct {
     pub fn defineHere(a: *Asm, i: u32) Error!void {
         const f = try a.dataFrag();
         try a.defineAt(i, f, a.frags.at(f).len);
+        if (a.arch().isArm32()) arm.label(a, i);
     }
     pub fn defineLabel(a: *Asm, nm: []const u8) Error!void {
         try a.defineHere(try a.symbol(nm));
@@ -1318,6 +1385,10 @@ pub const Asm = struct {
             s = a.symbols.at(i);
         }
         const x = try a.refer(i);
+        if (a.arch().isArm32()) {
+            if (arm.operator(l)) |m| a.nodes.at(x).mod = m else if (eql(u8, nm, "_GLOBAL_OFFSET_TABLE_")) a.nodes.at(x).mod = .gotpc;
+            return x;
+        }
         if (l.at(0) == '@') {
             const save = l.i;
             l.i += 1;
@@ -1474,7 +1545,7 @@ pub const Asm = struct {
     pub fn sectionOfFrag(a: *Asm, f: u32) u32 {
         return a.chains.at(a.frags.at(f).chain).section;
     }
-    fn addressOf(a: *Asm, x: Loc) i64 {
+    pub fn addressOf(a: *Asm, x: Loc) i64 {
         return @as(i64, @bitCast(a.frags.at(x.frag).addr)) +% x.off;
     }
 
@@ -1659,6 +1730,7 @@ pub const Asm = struct {
         a.frags.at(a.chains.at(a.cur).last).len += n;
     }
     pub fn bytes(a: *Asm, b: []const u8) Error!void {
+        if (a.arch().isArm32() and b.len > 0) try arm.mark(a);
         var left = b;
         while (left.len > 0) {
             const n: u32 = @intCast(@min(left.len, 4096));
@@ -1749,6 +1821,7 @@ pub const Asm = struct {
             .width = width,
             .max = max,
             .flag = fill == null and a.isCode(s),
+            .cc = @intFromBool(a.arm.thumb),
         });
     }
     pub fn isCode(a: *Asm, s: *const Section) bool {
@@ -1774,6 +1847,12 @@ pub const Asm = struct {
     /// A jump whose length the layout decides.
     pub fn jump(a: *Asm, cc: u8, e: u32) Error!void {
         _ = try a.addFrag(.{ .kind = .jump, .chain = a.cur, .expr = e, .cc = cc, .size = 2 });
+    }
+
+    /// Thumb: a jump, or an instruction that makes or reads an address, whose length the layout
+    /// decides.
+    pub fn relaxed(a: *Asm, cc: u8, value: u64, e: u32) Error!void {
+        _ = try a.addFrag(.{ .kind = .jump, .chain = a.cur, .expr = e, .cc = cc, .value = value, .size = 2 });
     }
 
     // literal pools of `ldr reg, =value`
@@ -1849,6 +1928,7 @@ pub const Asm = struct {
                 return @intCast(to - from);
             },
             .jump => {
+                if (a.arch().isArm32()) return arm.measure(a, f);
                 if (f.flag) return x86.longJump(a, f.cc);
                 const v = try a.eval(f.expr);
                 if (v.plus != none and v.minus == none and v.mod == .none) if (a.locate(v.plus)) |x| {
@@ -1963,6 +2043,7 @@ pub const Asm = struct {
             a.cur = x.chain;
             try a.flushLiterals();
         }
+        if (a.arch().isArm32()) try arm.settle(a);
         if (a.frame != none) return a.fail("a .cfi_startproc has no .cfi_endproc", .{});
         if (a.seh != none) return a.fail("a .seh_proc has no .seh_endproc", .{});
         for (0..a.versions.len) |i| {
@@ -2077,13 +2158,14 @@ pub const Asm = struct {
                         .aarch64 => arm64.nops(b),
                         .riscv64, .riscv32 => riscv.nops(b, a.rv_compressed),
                         .s390x => s390x.nops(b),
-                        else => @memset(b, 0),
+                        .loongarch64 => loongarch.nops(b),
+                        .arm, .thumb => arm.nops(b, f.cc != 0),
                     } else {
                         const v: u64 = if (f.expr == none) 0 else @bitCast(a.constOf(f.expr) orelse 0);
                         repeat(b, v, f.width, a.arch().isBig());
                     },
                     .fill, .org => repeat(b, f.value, f.width, a.arch().isBig()),
-                    .jump => x86.putJump(b, f.cc, f.flag),
+                    .jump => if (a.arch().isArm32()) arm.putJump(b, f) else x86.putJump(b, f.cc, f.flag),
                     .uleb, .sleb => {
                         const v = (try a.eval(f.expr)).off;
                         var u: u64 = @bitCast(v);
@@ -2184,6 +2266,10 @@ pub const Asm = struct {
                 .d16, .x_abs16 => .p16,
                 .d32, .x_abs32, .x_abs32s => .p32,
                 .d64, .x_abs64 => .p64,
+                .m_movw => .m_movw_rel,
+                .m_movt => .m_movt_rel,
+                .t_movw => .t_movw_rel,
+                .t_movt => .t_movt_rel,
                 else => null,
             };
             if (relative != null and m != null and a.sectionOfFrag(m.?.frag) == sec and !(a.macho() and a.arch() != .x86)) {
@@ -2215,10 +2301,15 @@ pub const Asm = struct {
                 else => return .{ .number = v.off },
             }
         }
-        if (kind.relative() and v.plus != none and v.mod == .none and kind != .a_adrp) {
+        // `.long _GLOBAL_OFFSET_TABLE_-.` has a relocation of its own.
+        if (a.arch() == .x86 and kind == .p32 and v.mod == .none and v.plus != none and eql(u8, a.symbols.at(v.plus).name, "_GLOBAL_OFFSET_TABLE_")) v.mod = .gotpc;
+        const whole = v.mod == .none or v.mod == .lower16 or v.mod == .upper16;
+        if (kind.relative() and v.plus != none and whole and kind != .a_adrp) {
             if (a.locate(v.plus)) |x| if (a.sectionOfFrag(x.frag) == sec) {
                 const s = a.symbols.at(v.plus);
-                const near = if (a.macho() and a.atoms)
+                const near = if (a.arch().isArm32())
+                    arm.known(a, kind, s)
+                else if (a.macho() and a.atoms)
                     a.sameAtom(x, a.placeAt(x.frag, place))
                 else
                     s.binding == .local or (a.macho() and s.binding != .weak);
@@ -2253,7 +2344,8 @@ pub const Asm = struct {
             .riscv64, .riscv32 => try riscv.relocation(a, kind, v.mod),
             .s390x => try s390x.relocation(a, kind, v.mod),
             .mips, .mipsel, .mips64, .mips64el => try mips.relocation(a, kind, v.mod),
-            else => return a.unsupported("no relocations for this processor", .{}),
+            .loongarch64 => try loongarch.relocation(a, kind, v.mod),
+            .arm, .thumb => try arm.relocation(a, kind, v.mod, a.aux_now),
         } };
     }
 
@@ -2264,7 +2356,8 @@ pub const Asm = struct {
             .riscv64, .riscv32 => riscv.dataReloc(a, kind, mod),
             .s390x => s390x.dataReloc(a, kind, mod),
             .mips, .mipsel, .mips64, .mips64el => mips.dataReloc(a, kind, mod),
-            else => a.unsupported("no relocations for this processor", .{}),
+            .loongarch64 => loongarch.dataReloc(a, kind, mod),
+            .arm, .thumb => arm.dataReloc(a, kind, mod),
         };
     }
 
@@ -2327,15 +2420,17 @@ pub const Asm = struct {
                 if (f.kind != .jump) continue;
                 a.line = f.line;
                 const sec = a.chains.at(f.chain).section;
-                const width: u32 = if (!f.flag) 1 else if (a.x86Code16()) 2 else 4;
+                const is_arm = a.arch().isArm32();
+                const width: u32 = if (is_arm) @intCast(f.size) else if (!f.flag) 1 else if (a.x86Code16()) 2 else 4;
                 const place = f.addr + f.size - width;
                 var v = try a.eval(f.expr);
-                v.off -%= width;
-                const kind: Fix = if (f.flag) .x_jmp32 else .x_rel8;
+                v.off -%= if (is_arm) 4 else width;
+                const kind: Fix = if (is_arm) arm.jumpFix(f) else if (f.flag) .x_jmp32 else .x_rel8;
+                a.aux_now = 0;
                 switch (try a.settle(&v, kind, sec, place)) {
                     .number => |x| if (pass == 1) {
                         const b = @constCast(sections[sec].bytes)[@intCast(place)..][0..width];
-                        const fx: Fixup = .{ .frag = 0, .at = 0, .kind = kind, .expr = f.expr, .line = f.line };
+                        const fx: Fixup = .{ .frag = @intCast(i), .at = 0, .kind = kind, .expr = f.expr, .line = f.line };
                         try a.patch(&fx, b, x, v.mod);
                     },
                     .reloc => |k| {
@@ -2387,6 +2482,8 @@ pub const Asm = struct {
                 .riscv64, .riscv32 => try riscv.patch(a, f, b, x, mod),
                 .s390x => try s390x.patch(a, f, b, x, mod),
                 .mips, .mipsel, .mips64, .mips64el => try mips.patch(a, f, b, x, mod),
+                .loongarch64 => try loongarch.patch(a, f, b, x, mod),
+                .arm, .thumb => try arm.patch(a, f, b, x, mod),
                 else => return a.fail("the value cannot be put here", .{}),
             },
         }
@@ -2536,13 +2633,14 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
         .arena = .{ .buf = mem },
         .diag = diag,
         .comment = switch (t.arch) {
-            .x86_64, .x86, .riscv64, .riscv32, .s390x, .mips, .mipsel, .mips64, .mips64el => '#',
+            .x86_64, .x86, .riscv64, .riscv32, .loongarch64, .s390x, .mips, .mipsel, .mips64, .mips64el => '#',
             .aarch64 => if (t.format == .macho) ';' else 0,
             .arm, .thumb => '@',
         },
         .separator = if (t.arch == .aarch64 and t.format == .macho) 0 else ';',
         .intel = o.intel,
         .code32 = t.arch == .x86,
+        .arm = .{ .thumb = t.arch == .thumb },
     };
     if (t.format == .macho and (t.arch == .x86)) return a.unsupported("32-bit Mach-O is not supported", .{});
     if (t.format != .elf and t.arch == .s390x) return a.unsupported("s390x has only ELF", .{});
@@ -2551,7 +2649,8 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
         a.flags = mips.flags(t.arch, t.release6);
         a.mips.now.six = t.release6;
     }
-    if (t.format != .elf and t.arch.isRiscv()) return a.unsupported("RISC-V has only ELF", .{});
+    if (t.format != .elf and (t.arch.isRiscv() or t.arch == .loongarch64)) return a.unsupported("this processor has only ELF", .{});
+    if (t.format != .elf and t.arch.isArm32()) return a.unsupported("32-bit ARM has only ELF", .{});
     try directives.start(&a);
     return a;
 }

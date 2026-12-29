@@ -67,6 +67,7 @@ const D = enum {
     byte,
     short,
     word,
+    address,
     long,
     quad,
     octa,
@@ -202,6 +203,7 @@ const table = std.StaticStringMap(D).initComptime(.{
     .{ ".2byte", .short },
     .{ ".dc.w", .short },
     .{ ".word", .word },
+    .{ ".dc.a", .address },
     .{ ".long", .long },
     .{ ".int", .long },
     .{ ".4byte", .long },
@@ -548,6 +550,8 @@ pub fn run(a: *Asm, s: *Source, w: []const u8, l: *Lex) Error!bool {
         .word => try numbers(a, l, if (a.arch().isX86() or a.arch() == .s390x) 2 else 4),
         .long => try numbers(a, l, 4),
         .quad => try numbers(a, l, 8),
+        // As wide as an address.
+        .address => try numbers(a, l, if (a.arch().is64()) 8 else 4),
         .octa => while (!l.done()) {
             const neg = l.eat('-');
             const x = l.word();
@@ -1308,7 +1312,7 @@ fn float(a: *Asm, l: *Lex) Error!f128 {
 }
 
 fn alignment_(a: *Asm, l: *Lex, is_power: bool, width: u8) Error!void {
-    if (l.done()) return a.alignTo(16, null, width, 0);
+    if (l.done()) return a.alignTo(if (a.arch().isArm32()) 4 else 16, null, width, 0);
     var n = if (l.peek() == ',') 0 else try a.absolute(l);
     if (is_power) n = try power(a, n);
     if (n < 0) return a.fail("{d} is no alignment", .{n});

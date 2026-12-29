@@ -1416,8 +1416,14 @@ pub fn dataReloc(a: *Asm, fix: Fix, mod: Mod) Error!u32 {
             .indntpoff => 15,
             .gotntpoff => 16,
             .size => 38,
+            .tlsgd => 18,
+            .tlsldm => 19,
             else => null,
-        } else if (fix == .p32 and mod == .plt) 4 else null;
+        } else if (fix == .p32) switch (mod) {
+            .plt => 4,
+            .gotpc => 10,
+            else => null,
+        } else null;
         return kind orelse return unknown(a, mod);
     }
     if (mod == .none) return switch (fix) {

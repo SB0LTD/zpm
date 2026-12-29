@@ -927,7 +927,15 @@ fn E(comptime Sink: type) type {
             }
             try e.saves(true);
             var size: i64 = e.size;
-            if (e.conf.probe) while (size >= 4096) : (size -= 4096) {
+            if (e.conf.probe and !e.conf.adjacent and size >= 3 * 4096) {
+                // Windows, which has to be told how to undo it, does not come here.
+                try e.movImm(t0, .i64, size >> 12);
+                try e.put(.{ .op = .sub_imm, .d = sp, .a = sp, .imm = 1, .shift = 12 });
+                try e.put(.{ .op = .ldr, .ty = .i64, .d = 31, .a = sp });
+                try e.put(.{ .op = .sub_imm, .d = t0, .a = t0, .imm = 1 });
+                try e.put(.{ .op = .cbnz, .ty = .i64, .a = t0, .imm = -3 });
+                size &= 4095;
+            } else if (e.conf.probe) while (size >= 4096) : (size -= 4096) {
                 try e.put(.{ .op = .sub_imm, .d = sp, .a = sp, .imm = 1, .shift = 12 });
                 try e.put(.{ .op = .ldr, .ty = .i64, .d = 31, .a = sp }); // to the zero register
             };
@@ -1405,7 +1413,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         .realign = if (lay.need > 16) lay.need else 0,
         .small = count < 1500,
     };
-    if (e.size >= @as(u32, if (conf.probe) 1 << 16 else 1 << 24)) return error.Unsupported;
+    if (e.size >= @as(u32, if (conf.probe and conf.adjacent) 1 << 16 else 1 << 24)) return error.Unsupported;
     const fwd = try emit.forward(f, s, &e);
     try e.enter();
     for (f.rpo[0..f.nr], 0..) |b, k| {
@@ -1490,6 +1498,8 @@ pub const Words = struct {
     sym_words: u32,
     /// By symbol, where that differs.
     each: []const u8 = &.{},
+    /// By symbol, of a call that is not one instruction.
+    each_call: []const u8 = &.{},
     /// Where the source position changes; room for one per word is enough. Empty: not wanted.
     lines: []Line = &.{},
     nl: usize = 0,
@@ -1533,7 +1543,8 @@ pub const Words = struct {
                 if (p.nr == p.refs.len) return error.NoSpace;
                 p.refs[p.nr] = .{ .at = p.n, .m = m };
                 p.nr += 1;
-                for (0..if (m.op != .sym) 1 else if (m.aux < p.each.len) p.each[m.aux] else p.sym_words) |_| try p.word(0xd503201f);
+                const call: u8 = if (m.op == .bl and m.aux < p.each_call.len) p.each_call[m.aux] else 1;
+                for (0..if (m.op != .sym) call else if (m.aux < p.each.len) p.each[m.aux] else p.sym_words) |_| try p.word(0xd503201f);
                 return;
             },
             else => {},

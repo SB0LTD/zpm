@@ -1,6 +1,7 @@
 //! @zpm/cxx: the values of constant expressions: checked trees are carried out, constexpr
-//! functions included. Numbers, addresses and arrays of numbers are supported; objects of
-//! classes are not yet, and are an error where a constant is needed.
+//! functions included. Objects are kept as cells, one for every number, pointer and reference in
+//! them, found by their place; so members, bases and elements are read and written like variables.
+//! Not supported yet, and an error where a constant is needed: `new`, virtual bases, vectors.
 
 const std = @import("std");
 const base = @import("base.sig");
@@ -12,6 +13,8 @@ const features = @import("features.sig");
 const parser = @import("parser.sig");
 const exprs = @import("expr.sig");
 const stmts = @import("stmt.sig");
+const classes = @import("class.sig");
+const traits = @import("traits.sig");
 const template = @import("template.sig");
 const check = @import("check.sig");
 
@@ -22,19 +25,36 @@ const Parser = parser.Parser;
 const Type = types.Type;
 
 pub const Address = struct {
-    /// Of a declaration, or of a string's tree; none: null.
-    decl: u32 = none,
-    string: u32 = none,
-    /// Which call's variable, by its place in `Parser.locals`; none: not a local one.
-    local: u32 = none,
-    /// Bytes from its start.
+    base: enum(u8) {
+        /// The null pointer.
+        nothing,
+        /// `x`: a declaration: a variable, a function; a data member when it is a pointer to one.
+        decl,
+        /// `x`: the tree of the string.
+        string,
+        /// `x`: the place in `Parser.locals`.
+        local,
+        /// `x`: in `Unit.objects`: a temporary that lives as long as the program.
+        object,
+    } = .nothing,
+    x: u32 = none,
+    /// Of a local one: which it was. Its place is used again after its end.
+    serial: u32 = 0,
+    /// Of a bit-field: its first bit, counted from `offset`.
+    bit: u16 = 0,
+    /// Bytes from the start of the object.
     offset: i64 = 0,
 
     fn sameObject(a: Address, b: Address) bool {
-        return a.decl == b.decl and a.string == b.string and a.local == b.local;
+        return a.base == b.base and a.x == b.x and a.serial == b.serial;
     }
     pub fn isNull(a: Address) bool {
-        return a.decl == none and a.string == none and a.offset == 0;
+        return a.base == .nothing;
+    }
+    fn plus(a: Address, bytes: u64) Address {
+        var b = a;
+        b.offset +|= @intCast(@min(bytes, std.math.maxInt(i64)));
+        return b;
     }
 };
 
@@ -47,17 +67,64 @@ pub const Value = union(enum) {
     nothing,
 };
 
-pub const Local = struct { decl: u32, value: Value, set: bool };
+/// One number, pointer or reference in an object.
+pub const Cell = struct {
+    value: Value = .nothing,
+    /// Bits from the start of the object; its width.
+    at: u64,
+    bits: u32,
+    ty: Type,
+    /// In a union: writing it ends the others that lie there.
+    shared: bool = false,
+    is_bits: bool = false,
+    set: bool = false,
+};
+
+/// A variable, a parameter or a temporary (then `decl` is none) of the functions being run.
+pub const Local = struct {
+    decl: u32,
+    ty: Type,
+    /// 0: it is over.
+    serial: u32,
+    /// Its cells in `Parser.cells`, in the order of their places.
+    first: u32,
+    n: u32,
+    /// In `Unit.objects`, once it was kept.
+    object: u32 = none,
+};
+
+/// A constexpr variable that is a class or an array, or a temporary it points to. Its cells are
+/// in `Unit.constants`. `Decl.x` of the variable is its number.
+pub const Object = struct { decl: u32, ty: Type, first: u32, n: u32 };
 
 /// What a computation may cost before it is an error.
 const max_steps = 4_000_000;
+const max_depth = 200;
 
 // ---- asking ----
 
+/// The value of an expression; for one of class type only that it has one.
 pub fn value(p: *Parser, e: u32) Error!Value {
-    var r: Runner = .{ .p = p, .frame = p.locals.len };
-    defer p.locals.len = r.frame;
+    const locals = p.locals.len;
+    const cells = p.cells.len;
+    defer {
+        p.locals.len = locals;
+        p.cells.len = cells;
+    }
+    var r: Runner = .{ .p = p, .frame = locals };
     return r.eval(e);
+}
+
+/// The object in `Unit.objects` that the initializer of variable `d` makes.
+pub fn object(p: *Parser, d: u32) Error!u32 {
+    const locals = p.locals.len;
+    const cells = p.cells.len;
+    defer {
+        p.locals.len = locals;
+        p.cells.len = cells;
+    }
+    var r: Runner = .{ .p = p, .frame = locals };
+    return r.objectOf(p.u.decl(d).init, d);
 }
 
 pub fn integer(p: *Parser, e: u32) Error!i128 {
@@ -100,6 +167,11 @@ fn isPlainLambda(u: *const unit.Unit, f: u32) bool {
     return u.classOf(c).lambda and u.classOf(c).nfields == 0 and u.funcOf(f).role == .operator;
 }
 
+/// Not a bit-field without a name, which only takes room.
+fn isMember(u: *const unit.Unit, d: u32) bool {
+    return !(u.fieldOf(d).is_bits and u.decl(d).name == none);
+}
+
 const Flow = enum { next, breaks, continues, returns };
 
 const Runner = struct {
@@ -108,7 +180,15 @@ const Runner = struct {
     frame: u32,
     steps: u32 = 0,
     depth: u32 = 0,
+    /// Constructors around: the class of the object is not yet its last one.
+    building: u32 = 0,
     result: Value = .nothing,
+    /// Where the function being run puts its result, if that is an object.
+    dest: ?Address = null,
+    /// `*this`
+    self: ?Address = null,
+    /// The label a switch goes to; until it is reached nothing is done.
+    seek: u32 = none,
 
     fn fail(r: *Runner, e: u32, message: []const u8) error{Invalid} {
         return r.p.failAt(r.p.u.tree(e).loc, message, none);
@@ -117,129 +197,146 @@ const Runner = struct {
         r.steps += 1;
         if (r.steps > max_steps) return r.fail(e, "this constant takes too long to compute");
     }
+    /// Back to the state `saved`; the work done counts on.
+    fn restore(r: *Runner, saved: Runner) void {
+        const steps = r.steps;
+        r.* = saved;
+        r.steps = steps;
+    }
 
-    // ---- expressions ----
+    // ---- objects ----
 
-    /// The value, or for an lvalue where it is.
-    fn eval(r: *Runner, i: u32) Error!Value {
+    fn cell(r: *Runner, where: u32, ty: Type, at: u64, bits: u64, shared: bool, is_bits: bool) Error!void {
+        _ = r.p.cells.add(.{ .at = at, .bits = @intCast(bits), .ty = ty.bare(), .shared = shared, .is_bits = is_bits }) catch return r.p.failAt(where, "this object is too large for a constant", none);
+    }
+
+    /// Adds the cells of an object of type `ty` that lies `at` bits from the start of its whole.
+    fn shape(r: *Runner, where: u32, ty: Type, at: u64, shared: bool) Error!void {
         const p = r.p;
         const u = p.u;
-        try r.step(i);
-        const t = u.tree(i).*;
-        if (t.flags.dependent) return r.fail(i, "this value depends on a template parameter");
-        switch (t.op) {
-            .int => return .{ .int = wrap(p, t.ty, @bitCast(exprs.integerOf(&t))) },
-            .real => return .{ .real = u.reals.at(t.a).* },
-            .null_ptr => return .{ .address = .{} },
-            .string => return .{ .address = .{ .string = i } },
-            .paren => return r.eval(t.a),
-            .name => return r.name(i, t.a),
-            .member => {
-                // A static member; the object is only evaluated.
-                if (t.flags.set) return r.fail(i, "this is no constant");
-                if (u.decl(t.b).kind == .field) {
-                    const o = try r.eval(t.a);
-                    if (o != .address) return r.fail(i, "objects of classes in constants are not supported yet");
-                    const f = u.fieldOf(t.b);
-                    if (f.is_bits) return r.fail(i, "a bit-field in a constant is not supported yet");
-                    const class = u.memberOf(t.b).?;
-                    try layout.layOut(u, class);
-                    var a = o.address;
-                    if (a.isNull()) return r.fail(i, "a null pointer is followed");
-                    a.offset +|= @intCast(u.fieldOf(t.b).offset);
-                    return .{ .address = a };
+        const t = &u.types;
+        switch (t.kind(ty)) {
+            .array => {
+                const of = t.node(ty).a;
+                if (t.node(ty).flags.unknown) return p.failAt(where, "an array of unknown length in a constant", none);
+                const len = t.arrayLen(ty);
+                const size = (try layout.sizeOf(u, of, where)).size;
+                if (len > 1 << 24) return p.failAt(where, "this object is too large for a constant", none);
+                for (0..@intCast(len)) |k| try r.shape(where, of, at + k * size * 8, shared);
+            },
+            .record => {
+                const class = t.node(ty).b;
+                _ = try layout.sizeOf(u, ty, where);
+                const c = u.classOf(class).*;
+                if (c.nvbases != 0) return p.failAt(where, "a class with virtual bases in a constant is not supported yet", none);
+                for (0..c.nbases) |k| {
+                    const b = u.basesOf(class)[k];
+                    try r.shape(where, b.ty, at + b.offset * 8, shared);
                 }
-                return r.name(i, t.b);
-            },
-            .unary => return r.unary(i, &t),
-            .postfix => {
-                const at = try r.eval(t.a);
-                const old = try r.load(t.a, at, u.tree(t.a).ty);
-                try r.store(i, at, try r.stepped(i, old, u.tree(t.a).ty, t.sub == @backingInt(Kind.plus_plus)));
-                return old;
-            },
-            .binary => return r.binary(i, &t),
-            .assign => {
-                const v = try r.eval(t.b);
-                const at = try r.eval(t.a);
-                const k: Kind = @fromBackingInt(t.sub);
-                if (k == .equal) {
-                    try r.store(i, at, v);
-                    return at;
+                const inside = shared or c.key == .@"union";
+                for (0..c.nfields) |k| {
+                    const d = u.fieldsOf(class)[k];
+                    const f = u.fieldOf(d).*;
+                    if (!isMember(u, d)) continue;
+                    if (f.is_bits) try r.cell(where, u.decl(d).ty, at + f.offset * 8 + f.bit, f.bits, inside, true) else try r.shape(where, u.decl(d).ty, at + f.offset * 8, inside);
                 }
-                // check.sig left the common type in `c`.
-                const ty = u.tree(t.a).ty;
-                const old = try r.load(t.a, at, ty);
-                const common: Type = .of(t.c);
-                const x = if (u.types.kind(ty) == .pointer) old else try r.convert(i, old, ty, common);
-                const y = try r.arithmetic(i, compound(k), x, v, common, common);
-                try r.store(i, at, if (u.types.kind(ty) == .pointer) y else try r.convert(i, y, common, ty));
-                return at;
             },
-            .conditional => return r.eval(if (try r.truthOf(t.a)) t.b else t.c),
-            .cast => return r.cast(i, &t),
-            .index => return r.fail(i, "this is no constant"),
-            .materialize => {
-                const v = try r.eval(t.a);
-                const l = try p.locals.add(.{ .decl = none, .value = v, .set = true });
-                return .{ .address = .{ .decl = i, .local = l } };
-            },
-            .default_arg => return r.eval(u.decl(t.a).init),
-            .call => return r.call(i, &t),
-            .construct => {
-                if (u.types.kind(t.ty) == .void) return .nothing;
-                return r.fail(i, "objects of classes in constants are not supported yet");
-            },
-            .noexcept_value, .sizeof_type, .sizeof_value, .sizeof_pack, .alignof_type, .trait, .fold => return r.fail(i, "this is no constant"),
-            .throw => return r.fail(i, "an exception is thrown while a constant is computed"),
-            .this => return r.fail(i, "'this' is no constant"),
-            else => return r.fail(i, "this is no constant"),
+            .vector, .complex, .atomic => return p.failAt(where, "this type in a constant is not supported yet", none),
+            else => try r.cell(where, ty, at, (try layout.sizeOf(u, ty, where)).size * 8, shared, false),
         }
     }
 
-    fn name(r: *Runner, i: u32, d: u32) Error!Value {
+    /// A new object whose cells have no values yet.
+    fn newLocal(r: *Runner, where: u32, d: u32, ty: Type) Error!Address {
+        const p = r.p;
+        if (p.u.classType(ty)) |c| try template.complete(p, c, where);
+        const first = p.cells.len;
+        try r.shape(where, ty, 0, false);
+        const cells = p.cells.from(first);
+        for (1..@max(cells.len, 1)) |k| if (cells[k].at < cells[k - 1].at) {
+            std.mem.sort(Cell, cells, {}, before);
+            break;
+        };
+        p.serial += 1;
+        const l = p.locals.add(.{ .decl = d, .ty = ty, .serial = p.serial, .first = first, .n = @intCast(cells.len) }) catch return p.failAt(where, "this constant needs too many variables", none);
+        return .{ .base = .local, .x = l, .serial = p.serial };
+    }
+    fn before(_: void, a: Cell, b: Cell) bool {
+        return a.at < b.at;
+    }
+
+    /// Ends the variables and temporaries from `mark` on, the last first.
+    fn end(r: *Runner, i: u32, mark: u32) Error!void {
+        const p = r.p;
+        var k = p.locals.len;
+        while (k > mark) {
+            k -= 1;
+            try r.finish(i, k);
+        }
+        r.drop(mark);
+    }
+    /// Ends one; its place is kept.
+    fn finish(r: *Runner, i: u32, k: u32) Error!void {
+        const l = r.p.locals.at(k).*;
+        if (l.serial == 0) return;
+        if (r.hasDestructor(l.ty)) try r.destroy(i, .{ .base = .local, .x = k, .serial = l.serial }, l.ty);
+        r.p.locals.at(k).serial = 0;
+        r.p.locals.at(k).decl = none;
+    }
+    fn drop(r: *Runner, mark: u32) void {
+        const p = r.p;
+        if (mark >= p.locals.len) return;
+        p.cells.len = p.locals.at(mark).first;
+        p.locals.len = mark;
+    }
+
+    /// The cells of the object `a` points into.
+    fn cellsOf(r: *Runner, i: u32, a: Address, writes: bool) Error![]Cell {
         const p = r.p;
         const u = p.u;
-        const x = u.decl(d);
-        switch (x.kind) {
-            .enumerator => {
-                const bits: u128 = x.a | (@as(u64, x.b) << 32);
-                return .{ .int = wrap(p, x.ty, @bitCast(bits)) };
+        if (writes and (a.base == .decl or a.base == .object)) return r.fail(i, "a constant changes something outside of itself");
+        switch (a.base) {
+            .nothing => return r.fail(i, "a null pointer is followed"),
+            .string => return r.fail(i, "a string is no object that can be used here"),
+            .local => {
+                if (a.x >= p.locals.len or p.locals.at(a.x).serial != a.serial) return r.fail(i, "an object is used after its end");
+                const l = p.locals.at(a.x);
+                return p.cells.items[l.first..][0..l.n];
             },
-            .function => return .{ .address = .{ .decl = d } },
-            .variable, .parameter => {
-                // Of the function being run.
-                var k = p.locals.len;
-                while (k > r.frame) {
-                    k -= 1;
-                    const l = p.locals.at(k);
-                    if (l.decl != d) continue;
-                    // A reference is what it refers to.
-                    if (u.types.isRef(x.ty)) return l.value;
-                    return .{ .address = .{ .decl = d, .local = k } };
+            .object, .decl => {
+                if (a.base == .decl) {
+                    if (u.decl(a.x).kind != .variable) return r.fail(i, "this is no constant");
+                    if (!u.decl(a.x).flags.constexpr) return r.fail(i, "this variable is no constant");
                 }
-                if (x.kind == .parameter) return r.fail(i, "a parameter is no constant");
-                if (u.types.isRef(x.ty)) {
-                    if (x.init == none) return r.fail(i, "this reference is no constant");
-                    return r.eval(x.init);
-                }
-                return .{ .address = .{ .decl = d } };
+                const o = u.objects.at(if (a.base == .object) a.x else try r.objectOf(i, a.x)).*;
+                return u.constants.items[o.first..][0..o.n];
             },
-            .binding => return r.fail(i, "a structured binding in a constant is not supported yet"),
-            else => return r.fail(i, "this is no constant"),
         }
     }
 
-    /// The value of type `ty` at `v`.
+    /// The cell of type `ty` at `a`.
+    fn find(r: *Runner, i: u32, cells: []Cell, a: Address, ty: Type) Error!*Cell {
+        if (a.offset < 0 or a.offset >= 1 << 60) return r.fail(i, "this is outside of the object");
+        const at = @as(u64, @intCast(a.offset)) * 8 + a.bit;
+        var low: usize = 0;
+        var high = cells.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (cells[middle].at < at) low = middle + 1 else high = middle;
+        }
+        if (low == cells.len or cells[low].at != at) return r.fail(i, "this is outside of the object");
+        while (low < cells.len and cells[low].at == at) : (low += 1) if (cells[low].ty.sameBare(ty)) return &cells[low];
+        return r.fail(i, "the variable is read as another type than its own");
+    }
+
+    /// The value of type `ty` at `v`; of a reference: what it refers to.
     fn load(r: *Runner, i: u32, v: Value, ty: Type) Error!Value {
         const p = r.p;
         const u = p.u;
         if (v != .address) return r.fail(i, "this is no constant");
         const a = v.address;
-        if (a.isNull()) return r.fail(i, "a null pointer is followed");
-        if (u.classType(ty) != null) return r.fail(i, "objects of classes in constants are not supported yet");
-        if (a.string != none) {
-            const s = u.tree(a.string).*;
+        if (a.base == .string) {
+            const s = u.tree(a.x).*;
             const size: i64 = @intCast((try layout.sizeOf(u, ty, s.loc)).size);
             if (a.offset < 0 or a.offset > s.b or @mod(a.offset, size) != 0) return r.fail(i, "this is outside of the string");
             // The zero at the end is not stored.
@@ -248,57 +345,571 @@ const Runner = struct {
             for (0..@intCast(size)) |k| x |= @as(u128, u.strings.items[s.a + @as(usize, @intCast(a.offset)) + k]) << @intCast(8 * k);
             return .{ .int = wrap(p, ty, @bitCast(x)) };
         }
-        if (a.local != none) {
-            const l = p.locals.at(a.local);
-            if (l.decl != none and u.types.kind(u.decl(l.decl).ty) == .array) return r.fail(i, "local arrays in constants are not supported yet");
-            if (a.offset != 0) return r.fail(i, "this is outside of the object");
-            if (!l.set) return r.fail(i, "a variable without a value is read");
-            if (l.decl != none and !u.decl(l.decl).ty.sameBare(ty)) return r.fail(i, "the variable is read as another type than its own");
-            return l.value;
+        if (a.base == .decl) {
+            const d = u.decl(a.x).*;
+            const k = u.types.kind(d.ty);
+            if (d.kind == .variable and k != .record and k != .array) {
+                const plain = d.ty.is_const and !d.ty.is_volatile and (u.types.isInteger(d.ty) or k == .enum_);
+                if (!d.flags.constexpr and !plain) return r.fail(i, "this variable is no constant");
+                if (d.init == none) return r.fail(i, "the value of this variable is not known here");
+                if (a.offset != 0) return r.fail(i, "this is outside of the object");
+                if (!d.ty.sameBare(ty)) return r.fail(i, "the variable is read as another type than its own");
+                return r.outside(i, d.init);
+            }
         }
-        const d = u.decl(a.decl);
-        if (d.kind != .variable) return r.fail(i, "this is no constant");
-        const cv = u.types.cvOf(d.ty);
-        if (!d.flags.constexpr and !(cv.is_const and !cv.is_volatile and (u.types.isInteger(ty) or u.types.kind(ty) == .enum_))) return r.fail(i, "this variable is no constant");
-        if (d.init == none) return r.fail(i, "the value of this variable is not known here");
-        return r.element(i, d.init, d.ty, a.offset, ty);
+        const c = try r.find(i, try r.cellsOf(i, a, false), a, ty);
+        if (!c.set) return r.fail(i, "a variable without a value is read");
+        return c.value;
     }
 
-    /// The value at `offset` in an object of type `object` initialized by `init`.
-    fn element(r: *Runner, i: u32, init: u32, object: Type, offset: i64, ty: Type) Error!Value {
-        const u = r.p.u;
-        if (u.types.kind(object) == .array) {
-            const of = u.types.node(object).a;
-            const size: i64 = @intCast((try layout.sizeOf(u, of, u.tree(i).loc)).size);
-            const n = @divFloor(offset, size);
-            if (offset < 0 or n >= u.types.arrayLen(object)) return r.fail(i, "this is outside of the array");
-            const t = u.tree(init).*;
-            if (t.op == .string) return r.load(i, .{ .address = .{ .string = init, .offset = offset } }, ty);
-            if (t.op != .braced) return r.fail(i, "the elements of this array are not known here");
-            const xs = u.list(t.b);
-            // What is not given is zero.
-            if (n >= xs.len) return r.zero(i, ty);
-            return r.element(i, xs[@intCast(n)], of, @mod(offset, size), ty);
+    /// The value of an expression that belongs to no function being run.
+    fn outside(r: *Runner, i: u32, e: u32) Error!Value {
+        if (r.depth >= max_depth) return r.fail(i, "this constant needs itself");
+        const saved = r.*;
+        r.frame = r.p.locals.len;
+        r.self = null;
+        r.depth += 1;
+        const v = try r.eval(e);
+        r.restore(saved);
+        return v;
+    }
+
+    fn store(r: *Runner, i: u32, at: Value, ty: Type, v: Value) Error!void {
+        if (at != .address or at.address.base == .string) return r.fail(i, "a constant changes something outside of itself");
+        const cells = try r.cellsOf(i, at.address, true);
+        const c = try r.find(i, cells, at.address, ty);
+        c.value = v;
+        if (c.is_bits and v == .int and c.bits < 128) {
+            const n: u7 = @intCast(128 - c.bits);
+            const shifted: u128 = @as(u128, @bitCast(v.int)) << n;
+            c.value = .{ .int = if (r.p.u.types.isSigned(check.valueType(r.p, ty))) @as(i128, @bitCast(shifted)) >> n else @bitCast(shifted >> n) };
         }
-        if (offset != 0) return r.fail(i, "this is outside of the object");
-        if (!object.sameBare(ty)) return r.fail(i, "the variable is read as another type than its own");
-        return r.eval(init);
+        c.set = true;
+        if (!c.shared) return;
+        for (cells) |*o| {
+            if (o != c and o.shared and o.at < c.at + c.bits and c.at < o.at + o.bits) o.set = false;
+        }
+    }
+
+    /// Where member `d` of the object at `a` is.
+    fn fieldAt(r: *Runner, a: Address, d: u32) Error!Address {
+        const u = r.p.u;
+        try layout.layOut(u, u.memberOf(d).?);
+        const f = u.fieldOf(d);
+        var b = a.plus(f.offset);
+        if (f.is_bits) b.bit = @intCast(f.bit);
+        return b;
+    }
+
+    /// How far a `to` is from the start of a `from` that has it as a base, or the other way round.
+    fn baseOffset(r: *Runner, i: u32, from: u32, to: u32) Error!i64 {
+        const u = r.p.u;
+        if (from == to) return 0;
+        if (try layout.findBase(u, from, to)) |q| {
+            if (q.through != none or q.ambiguous) return r.fail(i, "a virtual base in a constant is not supported yet");
+            return @intCast(q.offset);
+        }
+        if (try layout.findBase(u, to, from)) |q| {
+            if (q.through != none or q.ambiguous) return r.fail(i, "a virtual base in a constant is not supported yet");
+            return -@as(i64, @intCast(q.offset));
+        }
+        return r.fail(i, "this cast is not allowed in a constant");
+    }
+
+    /// The variable's object, kept for the rest of the program.
+    fn objectOf(r: *Runner, i: u32, d: u32) Error!u32 {
+        const p = r.p;
+        const u = p.u;
+        const x = u.decl(d).*;
+        if (x.x != none) return x.x;
+        if (x.init == none) return r.fail(i, "the value of this variable is not known here");
+        if (r.depth >= max_depth) return r.fail(i, "this constant needs itself");
+        const saved = r.*;
+        const mark = p.locals.len;
+        r.frame = mark;
+        r.self = null;
+        r.dest = null;
+        r.seek = none;
+        r.building = 0;
+        r.depth += 1;
+        const at = try r.newLocal(x.loc, d, x.ty);
+        try r.init(x.init, at, x.ty);
+        const o = try r.keep(i, at.x);
+        r.drop(mark);
+        r.restore(saved);
+        u.decl(d).x = o;
+        return o;
+    }
+
+    /// Copies local `l`, and the temporaries it points to, to where they stay.
+    fn keep(r: *Runner, i: u32, l: u32) Error!u32 {
+        const p = r.p;
+        const u = p.u;
+        const x = p.locals.at(l).*;
+        if (x.object != none) return x.object;
+        const first = try u.constants.addAll(p.cells.items[x.first..][0..x.n]);
+        const o = try u.objects.add(.{ .decl = x.decl, .ty = x.ty, .first = first, .n = x.n });
+        p.locals.at(l).object = o;
+        for (0..x.n) |k| {
+            const c = u.constants.at(first + @as(u32, @intCast(k)));
+            if (!c.set or c.value != .address or c.value.address.base != .local) continue;
+            var a = c.value.address;
+            if (a.x >= p.locals.len or p.locals.at(a.x).serial != a.serial) return r.fail(i, "this constant points to an object that is over");
+            const d = p.locals.at(a.x).decl;
+            const to = try r.keep(i, a.x);
+            a.base = if (d == none) .object else .decl;
+            a.x = if (d == none) to else d;
+            a.serial = 0;
+            c.value = .{ .address = a };
+        }
+        return o;
+    }
+
+    // ---- making objects ----
+
+    /// Gives the object, number or reference of type `ty` at `at` the value of tree `e`; none: it keeps none.
+    fn init(r: *Runner, e: u32, at: Address, ty: Type) Error!void {
+        if (e == none) return;
+        const t = &r.p.u.types;
+        switch (t.kind(ty)) {
+            .record, .array => return r.make(e, at, ty),
+            else => {
+                const v = try r.eval(e);
+                if (t.isRef(ty) and v != .address) return r.fail(e, "this is no constant");
+                return r.store(e, .{ .address = at }, ty, v);
+            },
+        }
+    }
+
+    fn make(r: *Runner, e: u32, at: Address, ty: Type) Error!void {
+        const p = r.p;
+        const u = p.u;
+        try r.step(e);
+        const x = u.tree(e).*;
+        if (x.flags.dependent) return r.fail(e, "this value depends on a template parameter");
+        switch (x.op) {
+            .paren => return r.make(x.a, at, ty),
+            .default_arg => return r.make(u.decl(x.a).init, at, ty),
+            .conditional => return r.make(if (try r.truthOf(x.a)) x.b else x.c, at, ty),
+            else => {},
+        }
+        if (u.types.kind(ty) == .array) return r.makeArray(e, &x, at, ty);
+        switch (x.op) {
+            .binary => {
+                if (x.sub != @backingInt(Kind.comma)) return r.fail(e, "this is no constant");
+                _ = try r.eval(x.a);
+                return r.make(x.b, at, ty);
+            },
+            .call => _ = try r.call(e, &x, at),
+            .cast => {
+                const from = u.tree(x.a);
+                if (from.category != .prvalue or !from.ty.sameBare(ty)) return r.fail(e, "this cast in a constant is not supported yet");
+                return r.make(x.a, at, ty);
+            },
+            .lambda => for (u.list(x.b), 0..) |v, k| {
+                const f = u.fieldsOf(x.a)[k];
+                try r.init(v, try r.fieldAt(at, f), u.decl(f).ty);
+            },
+            .braced => return r.makeList(e, &x, at, ty),
+            .construct => {
+                if (x.a == none) return r.makeAggregate(e, &x, at, ty);
+                if (x.flags.alt) try r.clear(e, at, ty);
+                _ = try r.callWith(e, x.a, at, null, x.b);
+            },
+            .throw => _ = try r.eval(e),
+            else => return r.fail(e, "an object made this way in a constant is not supported yet"),
+        }
+    }
+
+    fn makeArray(r: *Runner, e: u32, x: *const unit.Tree, at: Address, ty: Type) Error!void {
+        const u = r.p.u;
+        const of = u.types.node(ty).a;
+        const size = (try layout.sizeOf(u, of, x.loc)).size;
+        const len: usize = @intCast(u.types.arrayLen(ty));
+        switch (x.op) {
+            .string => for (0..len) |k| {
+                const v: Value = if (k * size < x.b) try r.load(e, .{ .address = .{ .base = .string, .x = e, .offset = @intCast(k * size) } }, of) else .{ .int = 0 };
+                try r.store(e, .{ .address = at.plus(k * size) }, of, v);
+            },
+            .braced => {
+                const xs = u.list(x.b);
+                for (0..len) |k| {
+                    const to = at.plus(k * size);
+                    if (k < xs.len) try r.init(xs[k], to, of) else if (x.c != none) try r.init(x.c, to, of) else try r.clear(e, to, of);
+                }
+            },
+            else => {
+                // One constructor for every element.
+                if (u.classType(x.ty) == null) return r.fail(e, "an array made this way in a constant is not supported yet");
+                for (0..len) |k| try r.make(e, at.plus(k * size), of);
+            },
+        }
+    }
+
+    /// A std::initializer_list: a pointer to an array, and its length or its end.
+    fn makeList(r: *Runner, e: u32, x: *const unit.Tree, at: Address, ty: Type) Error!void {
+        const p = r.p;
+        const u = p.u;
+        const class = u.classType(ty).?;
+        const of = traits.initializerListOf(p, class) orelse return r.fail(e, "this is no constant");
+        const n = u.list(x.b).len;
+        const array = try u.types.array(of, n);
+        const items = try r.newLocal(x.loc, none, array);
+        const size = (try layout.sizeOf(u, of, x.loc)).size;
+        for (0..n) |k| try r.init(u.list(x.b)[k], items.plus(k * size), of);
+        const fs = u.fieldsOf(class);
+        if (fs.len != 2 or u.types.kind(u.decl(fs[0]).ty) != .pointer) return r.fail(e, "std::initializer_list has other members than known here");
+        try r.store(e, .{ .address = try r.fieldAt(at, fs[0]) }, u.decl(fs[0]).ty, .{ .address = items });
+        const last: Value = if (u.types.kind(u.decl(fs[1]).ty) == .pointer) .{ .address = items.plus(n * size) } else .{ .int = @intCast(n) };
+        try r.store(e, .{ .address = try r.fieldAt(at, fs[1]) }, u.decl(fs[1]).ty, last);
+    }
+
+    fn makeAggregate(r: *Runner, e: u32, x: *const unit.Tree, at: Address, ty: Type) Error!void {
+        const p = r.p;
+        const u = p.u;
+        const class = u.classType(ty).?;
+        const c = u.classOf(class).*;
+        const xs = u.list(x.b);
+        for (0..c.nbases) |k| {
+            const b = u.basesOf(class)[k];
+            try r.init(xs[k], at.plus(b.offset), b.ty);
+        }
+        var given = false;
+        for (0..c.nfields) |k| {
+            const d = u.fieldsOf(class)[k];
+            const v = xs[c.nbases + k];
+            if (v == none) continue;
+            given = true;
+            // A union has one member; the others of a class come in their order below.
+            if (c.key == .@"union") try r.init(v, try r.fieldAt(at, d), u.decl(d).ty);
+        }
+        if (c.key == .@"union") {
+            if (given) return;
+            for (0..c.nfields) |k| {
+                const d = u.fieldsOf(class)[k];
+                if (!u.decl(d).init_tokens.empty()) return r.memberDefault(e, d, at);
+            }
+            return r.clear(e, at, ty);
+        }
+        for (0..c.nfields) |k| {
+            const d = u.fieldsOf(class)[k];
+            const v = xs[c.nbases + k];
+            if (!isMember(u, d)) continue;
+            if (v != none) {
+                try r.init(v, try r.fieldAt(at, d), u.decl(d).ty);
+            } else if (!u.decl(d).init_tokens.empty()) {
+                try r.memberDefault(e, d, at);
+            } else try r.clear(e, try r.fieldAt(at, d), u.decl(d).ty);
+        }
+    }
+
+    /// `int a = 3;` in the class of the object at `at`.
+    fn memberDefault(r: *Runner, e: u32, d: u32, at: Address) Error!void {
+        const v = try check.fieldDefault(r.p, d, r.p.u.tree(e).loc);
+        const saved = r.*;
+        r.self = at;
+        r.frame = r.p.locals.len;
+        try r.init(v, try r.fieldAt(at, d), r.p.u.decl(d).ty);
+        r.restore(saved);
+    }
+
+    /// Makes everything zero; of a union the first member.
+    fn clear(r: *Runner, i: u32, at: Address, ty: Type) Error!void {
+        const u = r.p.u;
+        switch (u.types.kind(ty)) {
+            .array => {
+                const of = u.types.node(ty).a;
+                const size = (try layout.sizeOf(u, of, u.tree(i).loc)).size;
+                for (0..@intCast(u.types.arrayLen(ty))) |k| try r.clear(i, at.plus(k * size), of);
+            },
+            .record => {
+                const class = u.types.node(ty).b;
+                const c = u.classOf(class).*;
+                for (0..c.nbases) |k| try r.clear(i, at.plus(u.basesOf(class)[k].offset), u.basesOf(class)[k].ty);
+                for (0..c.nfields) |k| {
+                    const d = u.fieldsOf(class)[k];
+                    if (!isMember(u, d)) continue;
+                    try r.clear(i, try r.fieldAt(at, d), u.decl(d).ty);
+                    if (c.key == .@"union") break;
+                }
+            },
+            // Its constructor will say what it refers to.
+            .lref, .rref => {},
+            else => try r.store(i, .{ .address = at }, ty, try r.zero(i, ty)),
+        }
+    }
+
+    // ---- copying and destroying ----
+
+    fn copyCell(r: *Runner, i: u32, to: Address, from: Address, ty: Type) Error!void {
+        const a = (try r.find(i, try r.cellsOf(i, from, false), from, ty)).*;
+        if (!a.set) return;
+        return r.store(i, .{ .address = to }, ty, a.value);
+    }
+
+    /// Copies all cells of an object of type `ty`, also those without a value.
+    fn copyCells(r: *Runner, i: u32, to: Address, from: Address, ty: Type) Error!void {
+        const p = r.p;
+        const source = try r.cellsOf(i, from, false);
+        const target = try r.cellsOf(i, to, true);
+        const mark = p.cells.len;
+        try r.shape(p.u.tree(i).loc, ty, 0, false);
+        const n = p.cells.len - mark;
+        for (0..n) |k| {
+            const c = p.cells.items[mark + k];
+            var a = from.plus(c.at / 8);
+            var b = to.plus(c.at / 8);
+            a.bit = @intCast(c.at % 8);
+            b.bit = a.bit;
+            const x = try r.find(i, source, a, c.ty);
+            const y = try r.find(i, target, b, c.ty);
+            y.value = x.value;
+            y.set = x.set;
+        }
+        p.cells.len = mark;
+    }
+
+    /// The copying or moving constructor or assignment `f`, from an object that is there.
+    fn copyWith(r: *Runner, i: u32, f: u32, to: Address, from: Address) Error!void {
+        const p = r.p;
+        const u = p.u;
+        const x = u.funcOf(f).*;
+        const class = u.memberOf(f).?;
+        const c = u.classOf(class).*;
+        if (x.deleted) return r.fail(i, "an object is copied whose copying is deleted");
+        const first = u.types.params_of(u.decl(f).ty)[0];
+        if (!x.synthesized) {
+            if (x.nparams != 1) return r.fail(i, "a copy constructor with more parameters in a constant is not supported yet");
+            const start = p.locals.len;
+            const l = try r.newLocal(u.tree(i).loc, none, first);
+            if (u.types.isRef(first)) {
+                try r.store(i, .{ .address = l }, first, .{ .address = from });
+            } else return r.fail(i, "an assignment by value of a member in a constant is not supported yet");
+            _ = try r.invoke(i, f, to, null, start, &.{l.x});
+            return;
+        }
+        if (x.trivial or c.key == .@"union") return r.copyCells(i, to, from, u.decl(class).ty);
+        if (!u.decl(f).flags.constexpr) return p.failAt(u.tree(i).loc, "copying a '{s}' is not constexpr", u.decl(class).name);
+        const moves = u.types.kind(first) == .rref;
+        const assigns = x.role != .constructor;
+        for (0..c.nbases) |k| {
+            const b = u.basesOf(class)[k];
+            try r.copyPart(i, assigns, moves, to.plus(b.offset), from.plus(b.offset), b.ty);
+        }
+        for (0..c.nfields) |k| {
+            const d = u.fieldsOf(class)[k];
+            if (isMember(u, d)) try r.copyPart(i, assigns, moves, try r.fieldAt(to, d), try r.fieldAt(from, d), u.decl(d).ty);
+        }
+    }
+    fn copyPart(r: *Runner, i: u32, assigns: bool, moves: bool, to: Address, from: Address, ty: Type) Error!void {
+        const u = r.p.u;
+        switch (u.types.kind(ty)) {
+            .array => {
+                const of = u.types.node(ty).a;
+                if (u.classType(u.types.cvOf(ty)) == null) return r.copyCells(i, to, from, ty);
+                const size = (try layout.sizeOf(u, of, u.tree(i).loc)).size;
+                for (0..@intCast(u.types.arrayLen(ty))) |k| try r.copyPart(i, assigns, moves, to.plus(k * size), from.plus(k * size), of);
+            },
+            .record => {
+                const m = moves and !ty.is_const;
+                const which: classes.Which = if (assigns) (if (m) .move_assignment else .copy_assignment) else if (m) .move_constructor else .copy_constructor;
+                const f = try classes.special(r.p, u.types.node(ty).b, which);
+                if (f == none) return r.fail(i, "a part of this object cannot be copied");
+                return r.copyWith(i, f, to, from);
+            },
+            else => return r.copyCell(i, to, from, ty),
+        }
+    }
+
+    fn hasDestructor(r: *const Runner, ty: Type) bool {
+        const u = r.p.u;
+        const c = u.classType(u.types.cvOf(ty)) orelse return false;
+        return u.classOf(c).complete and !u.classOf(c).trivial_destructor;
+    }
+
+    fn destroy(r: *Runner, i: u32, at: Address, ty: Type) Error!void {
+        const p = r.p;
+        const u = p.u;
+        if (!r.hasDestructor(ty)) return;
+        if (u.types.kind(ty) == .array) {
+            const of = u.types.node(ty).a;
+            const size = (try layout.sizeOf(u, of, u.tree(i).loc)).size;
+            var k: usize = @intCast(u.types.arrayLen(ty));
+            while (k != 0) {
+                k -= 1;
+                try r.destroy(i, at.plus(k * size), of);
+            }
+            return;
+        }
+        const class = u.classType(ty).?;
+        const c = u.classOf(class).*;
+        const f = try classes.special(p, class, .destructor);
+        if (f == none) return;
+        if (!u.decl(f).flags.constexpr) return p.failAt(u.tree(i).loc, "the destructor of '{s}' is not constexpr", u.decl(class).name);
+        if (!u.funcOf(f).synthesized) _ = try r.invoke(i, f, at, null, p.locals.len, &.{});
+        if (c.key == .@"union") return;
+        var k = c.nfields;
+        while (k != 0) {
+            k -= 1;
+            const d = u.fieldsOf(class)[k];
+            if (isMember(u, d)) try r.destroy(i, try r.fieldAt(at, d), u.decl(d).ty);
+        }
+        k = c.nbases;
+        while (k != 0) {
+            k -= 1;
+            const b = u.basesOf(class)[k];
+            try r.destroy(i, at.plus(b.offset), b.ty);
+        }
+    }
+
+    // ---- expressions ----
+
+    /// The value, or for an lvalue where it is. A prvalue of class or array type is made as a
+    /// temporary: then where that is.
+    fn eval(r: *Runner, i: u32) Error!Value {
+        const p = r.p;
+        const u = p.u;
+        try r.step(i);
+        const t = u.tree(i).*;
+        if (t.flags.dependent) return r.fail(i, "this value depends on a template parameter");
+        const is_object = u.types.kind(t.ty) == .record or u.types.kind(t.ty) == .array;
+        if (is_object and t.category == .prvalue and t.op != .paren and t.op != .throw) {
+            const at = try r.newLocal(t.loc, none, t.ty);
+            try r.make(i, at, t.ty);
+            return .{ .address = at };
+        }
+        switch (t.op) {
+            .int => return .{ .int = wrap(p, t.ty, @bitCast(exprs.integerOf(&t))) },
+            .real => return .{ .real = u.reals.at(t.a).* },
+            .null_ptr => return .{ .address = .{} },
+            .string => return .{ .address = .{ .base = .string, .x = i } },
+            .paren => return r.eval(t.a),
+            .name => return r.name(i, t.a),
+            .member => {
+                if (t.flags.set) return r.fail(i, "this is no constant");
+                // Of a static member the object says nothing.
+                if (u.decl(t.b).kind != .field) return r.name(i, t.b);
+                const o = try r.eval(t.a);
+                if (o != .address) return r.fail(i, "this is no constant");
+                if (o.address.isNull()) return r.fail(i, "a null pointer is followed");
+                return r.fieldOf(i, o.address, t.b);
+            },
+            .unary => return r.unary(i, &t),
+            .postfix => {
+                const ty = u.tree(t.a).ty;
+                const at = try r.eval(t.a);
+                const old = try r.load(t.a, at, ty);
+                try r.store(i, at, ty, try r.stepped(i, old, ty, t.sub == @backingInt(Kind.plus_plus)));
+                return old;
+            },
+            .binary => return r.binary(i, &t),
+            .assign => {
+                const v = try r.eval(t.b);
+                const at = try r.eval(t.a);
+                const k: Kind = @fromBackingInt(t.sub);
+                const ty = u.tree(t.a).ty;
+                if (k == .equal) {
+                    try r.store(i, at, ty, v);
+                    return at;
+                }
+                // check.sig left the common type in `c`.
+                const old = try r.load(t.a, at, ty);
+                const common: Type = .of(t.c);
+                const x = if (u.types.kind(ty) == .pointer) old else try r.convert(i, old, ty, common);
+                const y = try r.arithmetic(i, compound(k), x, v, common, common);
+                try r.store(i, at, ty, if (u.types.kind(ty) == .pointer) y else try r.convert(i, y, common, ty));
+                return at;
+            },
+            .conditional => return r.eval(if (try r.truthOf(t.a)) t.b else t.c),
+            .cast => return r.cast(i, &t),
+            .materialize => {
+                const v = try r.eval(t.a);
+                const ty = u.tree(t.a).ty;
+                // Classes and arrays are somewhere already.
+                if (u.types.kind(ty) == .record or u.types.kind(ty) == .array) return v;
+                const at = try r.newLocal(t.loc, none, ty);
+                try r.store(i, .{ .address = at }, ty, v);
+                return .{ .address = at };
+            },
+            .default_arg => return r.eval(u.decl(t.a).init),
+            .call => return r.call(i, &t, null),
+            // Of type void: an empty pack over a comma.
+            .construct => return .nothing,
+            .pseudo_destroy => {
+                _ = try r.eval(t.a);
+                return .nothing;
+            },
+            .throw => return r.fail(i, "an exception is thrown while a constant is computed"),
+            .this => return if (r.self) |a| .{ .address = a } else r.fail(i, "'this' is no constant"),
+            .new, .delete => return r.fail(i, "new and delete in a constant are not supported yet"),
+            .statement_expr => return r.fail(i, "a statement as an expression in a constant is not supported yet"),
+            else => return r.fail(i, "this is no constant"),
+        }
+    }
+
+    /// Member `d` of the object at `a`, or what it refers to.
+    fn fieldOf(r: *Runner, i: u32, a: Address, d: u32) Error!Value {
+        const at: Value = .{ .address = try r.fieldAt(a, d) };
+        const ty = r.p.u.decl(d).ty;
+        return if (r.p.u.types.isRef(ty)) r.load(i, at, ty) else at;
+    }
+
+    fn name(r: *Runner, i: u32, d: u32) Error!Value {
+        const p = r.p;
+        const u = p.u;
+        const x = u.decl(d).*;
+        switch (x.kind) {
+            .enumerator => {
+                const bits: u128 = x.a | (@as(u64, x.b) << 32);
+                return .{ .int = wrap(p, x.ty, @bitCast(bits)) };
+            },
+            // A field alone: for a pointer to it.
+            .function, .field => return .{ .address = .{ .base = .decl, .x = d } },
+            .variable, .parameter => {
+                // Of the function being run.
+                var k = p.locals.len;
+                while (k > r.frame) {
+                    k -= 1;
+                    const l = p.locals.at(k);
+                    if (l.decl != d) continue;
+                    const at: Value = .{ .address = .{ .base = .local, .x = k, .serial = l.serial } };
+                    // A reference is what it refers to.
+                    return if (u.types.isRef(x.ty)) r.load(i, at, x.ty) else at;
+                }
+                if (x.kind == .parameter) return r.fail(i, "a parameter is no constant");
+                if (u.types.isRef(x.ty)) {
+                    if (x.init == none) return r.fail(i, "this reference is no constant");
+                    return r.outside(i, x.init);
+                }
+                return .{ .address = .{ .base = .decl, .x = d } };
+            },
+            .binding => {
+                const o = try r.name(i, x.a);
+                if (o != .address) return r.fail(i, "this is no constant");
+                const ty = u.types.deref(u.decl(x.a).ty);
+                if (u.types.kind(ty) == .array) {
+                    const size = (try layout.sizeOf(u, u.types.node(ty).a, x.loc)).size;
+                    return .{ .address = o.address.plus(x.b * size) };
+                }
+                const class = u.classType(ty) orelse return r.fail(i, "this is no constant");
+                var k: u32 = 0;
+                for (u.fieldsOf(class)) |f| {
+                    if (u.decl(f).name == none) continue;
+                    if (k == x.b) return r.fieldOf(i, o.address, f);
+                    k += 1;
+                }
+                return r.fail(i, "this is no constant");
+            },
+            else => return r.fail(i, "this is no constant"),
+        }
     }
 
     fn zero(r: *Runner, i: u32, ty: Type) Error!Value {
         const t = &r.p.u.types;
         if (t.isFloat(ty)) return .{ .real = 0 };
         if (t.isInteger(ty) or t.kind(ty) == .enum_) return .{ .int = 0 };
-        if (t.kind(ty) == .pointer or t.kind(ty) == .nullptr) return .{ .address = .{} };
+        if (t.kind(ty) == .pointer or t.kind(ty) == .nullptr or t.kind(ty) == .member_ptr) return .{ .address = .{} };
         return r.fail(i, "this type in a constant is not supported yet");
-    }
-
-    fn store(r: *Runner, i: u32, at: Value, v: Value) Error!void {
-        if (at != .address or at.address.local == none) return r.fail(i, "a constant changes something outside of itself");
-        const l = r.p.locals.at(at.address.local);
-        if (at.address.offset != 0) return r.fail(i, "this is outside of the object");
-        l.value = v;
-        l.set = true;
     }
 
     fn truthOf(r: *Runner, i: u32) Error!bool {
@@ -367,7 +978,7 @@ const Runner = struct {
             .plus_plus, .minus_minus => {
                 const ty = u.tree(t.a).ty;
                 const old = try r.load(t.a, v, ty);
-                try r.store(i, v, try r.stepped(i, old, ty, k == .plus_plus));
+                try r.store(i, v, ty, try r.stepped(i, old, ty, k == .plus_plus));
                 return v;
             },
             else => return r.fail(i, "this is no constant"),
@@ -399,6 +1010,17 @@ const Runner = struct {
             },
             .amp_amp => return .{ .int = @intFromBool(try r.truthOf(t.a) and try r.truthOf(t.b)) },
             .pipe_pipe => return .{ .int = @intFromBool(try r.truthOf(t.a) or try r.truthOf(t.b)) },
+            .dot_star, .arrow_star => {
+                const o = try r.eval(t.a);
+                const m = try r.eval(t.b);
+                if (o != .address or m != .address or o.address.isNull() or m.address.isNull()) return r.fail(i, "a null pointer is followed");
+                const d = m.address.x;
+                if (u.decl(d).kind != .field) return r.fail(i, "this is no constant");
+                // The object has been brought to the class of the pointer; the member may be in a base of it.
+                var a = o.address;
+                a.offset += try r.baseOffset(i, u.classType(u.types.memberClass(u.tree(t.b).ty)).?, u.memberOf(d).?);
+                return r.fieldOf(i, a, d);
+            },
             else => {},
         }
         const a = try r.eval(t.a);
@@ -539,7 +1161,7 @@ const Runner = struct {
             },
             .address => |a| {
                 if (t.kind(to) == .bool) return .{ .int = @intFromBool(!a.isNull()) };
-                if (t.kind(to) == .pointer or t.kind(to) == .nullptr) return v;
+                if (t.kind(to) == .pointer or t.kind(to) == .nullptr or t.kind(to) == .member_ptr) return v;
             },
             .nothing => {},
         }
@@ -553,81 +1175,196 @@ const Runner = struct {
         if (t.sub == @backingInt(unit.CastKind.reinterpret) or t.sub == @backingInt(unit.CastKind.dynamic)) return r.fail(i, "this cast is not allowed in a constant");
         if (t.sub == @backingInt(unit.CastKind.bit)) return r.fail(i, "__builtin_bit_cast in a constant is not supported yet");
         if (u.types.kind(t.ty) == .void) return .nothing;
-        if (from.category == .prvalue) {
-            const both = u.types.kind(from.ty) == .pointer and u.types.kind(t.ty) == .pointer;
-            if (both and u.classType(u.types.pointee(from.ty)) != null and u.types.kind(u.types.pointee(t.ty)) != .void and !u.types.pointee(from.ty).sameBare(u.types.pointee(t.ty))) return r.fail(i, "pointers to bases in constants are not supported yet");
+        // Arrays and functions become pointers.
+        const k = u.types.kind(from.ty);
+        if (t.category == .prvalue and (k == .array or k == .func)) return v;
+        if (from.category == .prvalue and t.category == .prvalue) {
+            if (k == .pointer and u.types.kind(t.ty) == .pointer) return r.moved(i, v, u.types.pointee(from.ty), u.types.pointee(t.ty));
             return r.convert(i, v, from.ty, t.ty);
         }
-        // Arrays and functions become pointers; lvalues stay where they are, or give their value.
-        const k = u.types.kind(from.ty);
-        if (k == .array and t.category == .prvalue) return v;
-        if (k == .func) return v;
-        if (t.category != .prvalue) {
-            if (!from.ty.sameBare(t.ty)) return r.fail(i, "this cast in a constant is not supported yet");
-            return v;
-        }
+        // Lvalues stay where they are, or give their value.
+        if (t.category != .prvalue) return r.moved(i, v, from.ty, t.ty);
         return r.convert(i, try r.load(t.a, v, from.ty), from.ty, t.ty);
+    }
+
+    /// An address of a `from`, now of a `to`: a base, a class made from it, or the same with other qualifiers.
+    fn moved(r: *Runner, i: u32, v: Value, from: Type, to: Type) Error!Value {
+        if (v != .address) return r.fail(i, "this is no constant");
+        const a = r.p.u.classType(from) orelse return v;
+        const b = r.p.u.classType(to) orelse return v;
+        if (v.address.isNull() or from.sameBare(to)) return v;
+        var x = v.address;
+        x.offset +|= try r.baseOffset(i, a, b);
+        return .{ .address = x };
     }
 
     // ---- calls ----
 
-    fn call(r: *Runner, i: u32, t: *const unit.Tree) Error!Value {
+    /// `dest`: where the object goes that the function returns.
+    fn call(r: *Runner, i: u32, t: *const unit.Tree, dest: ?Address) Error!Value {
         const p = r.p;
         const u = p.u;
         const callee = u.tree(t.a).*;
         if (callee.op == .nothing) return r.builtin(i, t, @fromBackingInt(@as(u8, @intCast(callee.a))));
         var f: u32 = none;
+        var self: ?Address = null;
         if (callee.op == .name and u.decl(callee.a).kind == .function) {
             f = callee.a;
-        } else if (callee.op == .member and u.decl(callee.b).flags.static) {
+        } else if (callee.op == .member and u.decl(callee.b).kind == .function) {
             f = callee.b;
-        } else if (callee.op == .member and isPlainLambda(u, callee.b)) {
-            // Without captures the object says nothing.
-            f = callee.b;
+            // Without captures the object of a lambda says nothing: it may be no constant.
+            const plain = isPlainLambda(u, f) and u.tree(callee.a).op == .name;
+            if (!u.decl(f).flags.static and !plain) {
+                const o = try r.eval(callee.a);
+                if (o != .address) return r.fail(i, "this is no constant");
+                if (o.address.isNull()) return r.fail(i, "a null pointer is followed");
+                self = o.address;
+                if (u.funcOf(f).virtual and !callee.flags.qualified) try r.overrider(i, &f, &self.?);
+            }
+        } else if (callee.op == .binary and u.types.kind(callee.ty) == .bound_member) {
+            const o = try r.eval(callee.a);
+            const m = try r.eval(callee.b);
+            if (o != .address or m != .address or o.address.isNull() or m.address.isNull()) return r.fail(i, "a null pointer is followed");
+            f = m.address.x;
+            if (u.decl(f).kind != .function) return r.fail(i, "this function is not known");
+            var a = o.address;
+            a.offset += try r.baseOffset(i, u.classType(u.types.memberClass(u.tree(callee.b).ty)).?, u.memberOf(f).?);
+            self = a;
+            if (u.funcOf(f).virtual) try r.overrider(i, &f, &self.?);
         } else {
-            if (callee.op == .member) return r.fail(i, "calls of member functions in constants are not supported yet");
             const v = try r.eval(t.a);
-            if (v != .address or v.address.decl == none or v.address.local != none or u.decl(v.address.decl).kind != .function) return r.fail(i, "this function is not known");
-            f = v.address.decl;
+            if (v != .address or v.address.base != .decl or u.decl(v.address.x).kind != .function) return r.fail(i, "this function is not known");
+            f = v.address.x;
         }
-        if (!u.decl(f).flags.constexpr) return p.failAt(u.tree(i).loc, "'{s}' is not constexpr", u.decl(f).name);
-        if (r.depth >= 200) return r.fail(i, "functions call each other too deeply in this constant");
-        try template.define(p, f, u.tree(i).loc);
-        if (u.funcOf(f).body == none) try stmts.functionBody(p, f);
-        const body = u.funcOf(f).body;
-        if (body == none) return p.failAt(u.tree(i).loc, "'{s}' has no body here", u.decl(f).name);
+        if (u.funcOf(f).role == .destructor) {
+            try r.destroy(i, self orelse return r.fail(i, "this is no constant"), u.decl(u.memberOf(f).?).ty);
+            return .nothing;
+        }
+        return r.callWith(i, f, self, dest, t.b);
+    }
+
+    /// The function a virtual call of `f` on the object at `self` ends in.
+    fn overrider(r: *Runner, i: u32, f: *u32, self: *Address) Error!void {
+        const p = r.p;
+        const u = p.u;
+        const late = "this virtual call in a constant is not supported yet";
+        // Only of a whole variable is it known what it is.
+        const ty = switch (self.base) {
+            .local => p.locals.at(self.x).ty,
+            .object => u.objects.at(self.x).ty,
+            .decl => u.decl(self.x).ty,
+            else => return r.fail(i, late),
+        };
+        const most = u.classType(ty) orelse return r.fail(i, late);
+        const own = u.memberOf(f.*).?;
+        if (r.building != 0) return r.fail(i, late);
+        if (most != own) {
+            const q = try layout.findBase(u, most, own) orelse return r.fail(i, late);
+            if (q.through != none or q.ambiguous or self.offset != q.offset) return r.fail(i, late);
+        } else if (self.offset != 0) return r.fail(i, late);
+        f.* = classes.finalOverrider(p, most, f.*);
+        if (u.funcOf(f.*).pure) return r.fail(i, "a pure virtual function is called");
+        self.offset = try r.baseOffset(i, most, u.memberOf(f.*).?);
+    }
+
+    /// Calls `f` with the arguments in list `l` of trees.
+    fn callWith(r: *Runner, i: u32, f: u32, self: ?Address, dest: ?Address, l: u32) Error!Value {
+        const p = r.p;
+        const u = p.u;
+        const x = u.funcOf(f).*;
+        const args = u.list(l);
+        if (x.deleted) return r.fail(i, "a deleted function is called");
+        // A lambda as a pointer to a function.
+        if (x.synthesized and x.role == .conversion) return .{ .address = .{ .base = .decl, .x = u.decl(f).a } };
+        const inherited = u.decl(f).a != none;
+        if (x.synthesized and !inherited and classes.isCopyLike(u, f)) {
+            const from = try r.eval(args[0]);
+            if (from != .address or self == null) return r.fail(i, "this is no constant");
+            try r.copyWith(i, f, self.?, from.address);
+            return .{ .address = self.? };
+        }
+        if (x.synthesized and x.trivial) return .nothing;
         // The arguments belong to the caller's variables, so they are computed first.
         const start = p.locals.len;
-        const args = u.list(t.b);
-        const params = u.paramsOf(f);
         const mark = u.stack.len;
         defer u.stack.len = mark;
-        for (args) |a| {
-            const v = try r.eval(a);
+        const params = u.types.params_of(u.decl(f).ty);
+        for (args, 0..) |a, k| {
+            const ty = if (k < params.len) params[k] else u.tree(a).ty.bare();
+            const at = try r.newLocal(u.tree(a).loc, none, ty);
+            try r.init(a, at, ty);
             // Temporaries of the arguments stand between.
-            _ = try u.stack.add(try p.locals.add(.{ .decl = none, .value = v, .set = true }));
+            _ = try u.stack.add(at.x);
         }
+        return r.invoke(i, f, self, dest, start, u.stack.from(mark));
+    }
+
+    /// Runs `f`. Its arguments are the variables `args`; they and their temporaries begin at `start`.
+    fn invoke(r: *Runner, i: u32, f: u32, self: ?Address, dest: ?Address, start: u32, args: []const u32) Error!Value {
+        const p = r.p;
+        const u = p.u;
+        const where = u.tree(i).loc;
+        if (!u.decl(f).flags.constexpr) return p.failAt(where, "'{s}' is not constexpr", u.decl(f).name);
+        if (r.depth >= max_depth) return r.fail(i, "functions call each other too deeply in this constant");
+        try template.define(p, f, where);
+        if (u.funcOf(f).body == none) try stmts.functionBody(p, f);
+        const x = u.funcOf(f).*;
+        if (x.body == none) return p.failAt(where, "'{s}' has no body here", u.decl(f).name);
         // Only now they have names: in a recursion the caller's parameters have the same.
-        for (u.stack.from(mark), 0..) |l, k| if (k < params.len) {
+        const params = u.paramsOf(f);
+        for (args, 0..) |l, k| if (k < params.len) {
             p.locals.at(l).decl = params[k];
         };
-        const given = p.locals.len;
-        const frame = r.frame;
+        const saved = r.*;
         r.frame = start;
         r.depth += 1;
-        const flow = try r.run(body);
-        r.depth -= 1;
-        r.frame = frame;
-        const v = r.result;
+        r.self = self;
+        r.dest = dest;
+        r.seek = none;
         r.result = .nothing;
-        if (flow != .returns and u.types.kind(t.ty) != .void) return r.fail(i, "the function ends without a value");
-        if (v == .address and v.address.local != none and v.address.local >= start) {
-            // A temporary among the arguments lives on until the caller's expression ends.
-            if (v.address.local >= given or p.locals.at(v.address.local).decl != none) return r.fail(i, "the function returns the address of its variable");
-            for (start..given) |l| p.locals.at(@intCast(l)).decl = none;
-            p.locals.len = given;
-        } else p.locals.len = start;
+        if (x.role == .constructor or x.role == .destructor) r.building += 1;
+        if (x.role == .constructor) try r.members(i, f, self orelse return r.fail(i, "this is no constant"));
+        const flow = try r.run(x.body);
+        const v = r.result;
+        r.restore(saved);
+        const gives = x.role != .constructor and x.role != .destructor and u.types.kind(u.types.node(u.decl(f).ty).a) != .void;
+        if (gives and flow != .returns) return r.fail(i, "the function ends without a value");
+        // The parameters are over.
+        var k = args.len;
+        while (k != 0) {
+            k -= 1;
+            try r.finish(i, args[k]);
+        }
+        // What the result may point to, a temporary among the arguments, lives on until the
+        // caller's expression ends.
+        if (v != .address and dest == null and x.role != .constructor) try r.end(i, start);
         return v;
+    }
+
+    /// Makes the bases and members, in the way the constructor `f` says.
+    fn members(r: *Runner, i: u32, f: u32, self: Address) Error!void {
+        const p = r.p;
+        const u = p.u;
+        const class = u.memberOf(f).?;
+        const l = u.list(u.funcOf(f).inits);
+        var k: usize = 0;
+        while (k < l.len) : (k += 2) {
+            const d = l[k];
+            const e = l[k + 1];
+            if (e == none) continue;
+            const mark = p.locals.len;
+            if (d == class) {
+                // Another constructor of the class does it.
+                try r.make(e, self, u.decl(d).ty);
+            } else if (u.decl(d).kind == .class) {
+                const b = for (u.basesOf(class)) |q| {
+                    if (q.class == d and !q.virtual) break q;
+                } else return r.fail(i, "a virtual base in a constant is not supported yet");
+                _ = try layout.sizeOf(u, u.decl(class).ty, u.tree(i).loc);
+                try r.make(e, self.plus(b.offset), b.ty);
+            } else try r.init(e, try r.fieldAt(self, d), u.decl(d).ty);
+            try r.end(e, mark);
+        }
     }
 
     fn builtin(r: *Runner, i: u32, t: *const unit.Tree, b: features.Builtin) Error!Value {
@@ -638,12 +1375,13 @@ const Runner = struct {
             .__builtin_is_constant_evaluated => return .{ .int = 1 },
             .__builtin_constant_p => {
                 u.log.quiet += 1;
-                const saved = .{ r.frame, r.depth, p.locals.len };
+                const saved = r.*;
+                const mark = .{ p.locals.len, p.cells.len };
                 defer {
                     u.log.quiet -= 1;
-                    r.frame = saved[0];
-                    r.depth = saved[1];
-                    p.locals.len = saved[2];
+                    r.restore(saved);
+                    p.locals.len = mark[0];
+                    p.cells.len = mark[1];
                 }
                 const v = r.eval(args[0]) catch |e| return if (e == error.NoSpace) e else .{ .int = 0 };
                 return .{ .int = @intFromBool(v == .int or v == .real) };
@@ -665,6 +1403,30 @@ const Runner = struct {
                     if (c.int == 0) return .{ .int = n };
                     a.offset += 1;
                 }
+            },
+            .__builtin_memcmp => {
+                const a = try r.eval(args[0]);
+                const other = try r.eval(args[1]);
+                const n = try r.eval(args[2]);
+                if (a != .address or other != .address or n != .int) return r.fail(i, "this is no constant");
+                for (0..@intCast(std.math.clamp(n.int, 0, max_steps))) |k| {
+                    try r.step(i);
+                    const x = try r.byte(i, a.address.plus(k));
+                    const y = try r.byte(i, other.address.plus(k));
+                    if (x != y) return .{ .int = @as(i128, if (x < y) -1 else 1) };
+                }
+                return .{ .int = 0 };
+            },
+            .__builtin_memchr => {
+                const a = try r.eval(args[0]);
+                const c = try r.eval(args[1]);
+                const n = try r.eval(args[2]);
+                if (a != .address or c != .int or n != .int) return r.fail(i, "this is no constant");
+                for (0..@intCast(std.math.clamp(n.int, 0, max_steps))) |k| {
+                    try r.step(i);
+                    if (try r.byte(i, a.address.plus(k)) == @as(u8, @truncate(@as(u128, @bitCast(c.int))))) return .{ .address = a.address.plus(k) };
+                }
+                return .{ .address = .{} };
             },
             else => {},
         }
@@ -691,6 +1453,21 @@ const Runner = struct {
         }
     }
 
+    /// The byte at `a`, of a string or an array of characters.
+    fn byte(r: *Runner, i: u32, a: Address) Error!u8 {
+        if (a.base == .string) return @intCast((try r.load(i, .{ .address = a }, .basic(.uchar))).int);
+        const cells = try r.cellsOf(i, a, false);
+        for ([_]types.Kind{ .char, .uchar, .schar, .char8 }) |k| {
+            r.p.u.log.quiet += 1;
+            const c = r.find(i, cells, a, .basic(k));
+            r.p.u.log.quiet -= 1;
+            const x = c catch continue;
+            if (!x.set or x.value != .int) return r.fail(i, "a variable without a value is read");
+            return @truncate(@as(u128, @bitCast(x.value.int)));
+        }
+        return r.fail(i, "memory of this type in a constant is not supported yet");
+    }
+
     // ---- statements ----
 
     fn run(r: *Runner, s: u32) Error!Flow {
@@ -699,92 +1476,197 @@ const Runner = struct {
         if (s == none) return .next;
         try r.step(s);
         const t = u.tree(s).*;
+        if (r.seek != none) switch (t.op) {
+            .compound, .case, .default, .label => {},
+            .decl_stmt => {
+                // The variable is there behind the label, without a value.
+                for (u.list(t.b)) |d| try r.variable(d, false);
+                return .next;
+            },
+            else => return .next,
+        };
         switch (t.op) {
             .empty => return .next,
             .compound => {
                 const mark = p.locals.len;
-                defer p.locals.len = mark;
+                var f: Flow = .next;
                 for (u.list(t.b)) |x| {
-                    const f = try r.run(x);
-                    if (f != .next) return f;
+                    f = try r.run(x);
+                    if (f != .next) break;
                 }
-                return .next;
+                try r.end(s, mark);
+                return f;
             },
             .expr_stmt => {
                 const mark = p.locals.len;
-                defer p.locals.len = mark;
                 _ = try r.eval(t.a);
+                try r.end(s, mark);
                 return .next;
             },
             .decl_stmt => {
-                try r.variables(t.b);
+                for (u.list(t.b)) |d| try r.variable(d, true);
                 return .next;
             },
             .@"return" => {
-                r.result = if (t.a == none) .nothing else try r.eval(t.a);
+                if (t.a == none) return .returns;
+                if (r.dest) |to| {
+                    try r.init(t.a, to, u.tree(t.a).ty);
+                } else r.result = try r.eval(t.a);
                 return .returns;
             },
             .@"if" => {
                 const mark = p.locals.len;
-                defer p.locals.len = mark;
-                return r.run(if (try r.condition(t.a)) t.b else t.c);
+                const f = try r.run(if (try r.condition(t.a)) t.b else t.c);
+                try r.end(s, mark);
+                return f;
             },
             .@"while", .do => {
                 var first = t.op == .do;
                 while (true) {
                     try r.step(s);
                     const mark = p.locals.len;
-                    defer p.locals.len = mark;
-                    if (!first and !try r.condition(t.a)) return .next;
+                    if (!first and !try r.condition(t.a)) {
+                        try r.end(s, mark);
+                        return .next;
+                    }
                     first = false;
                     const f = try r.run(t.b);
+                    try r.end(s, mark);
                     if (f == .returns) return f;
                     if (f == .breaks) return .next;
                 }
             },
             .@"for" => {
                 const mark = p.locals.len;
-                defer p.locals.len = mark;
                 const xs = u.list(t.b);
                 _ = try r.run(xs[0]);
                 while (true) {
                     try r.step(s);
-                    const inner = p.locals.len;
-                    defer p.locals.len = inner;
-                    if (xs[1] != none and !try r.condition(xs[1])) return .next;
-                    const f = try r.run(xs[3]);
-                    if (f == .returns) return f;
-                    if (f == .breaks) return .next;
-                    if (xs[2] != none) _ = try r.eval(xs[2]);
+                    const inside = p.locals.len;
+                    var f: Flow = .breaks;
+                    if (xs[1] == none or try r.condition(xs[1])) {
+                        f = try r.run(xs[3]);
+                        if (f == .next or f == .continues) {
+                            if (xs[2] != none) _ = try r.eval(xs[2]);
+                        }
+                    }
+                    try r.end(s, inside);
+                    if (f == .next or f == .continues) continue;
+                    try r.end(s, mark);
+                    return if (f == .returns) f else .next;
                 }
             },
-            .@"switch" => return r.fail(s, "'switch' in a constant is not supported yet"),
+            .range_for => {
+                const mark = p.locals.len;
+                const xs = u.list(t.b);
+                _ = try r.run(xs[0]);
+                for (xs[1..4]) |d| try r.variable(d, true);
+                while (true) {
+                    try r.step(s);
+                    const inside = p.locals.len;
+                    var f: Flow = .breaks;
+                    if (try r.truthOf(xs[4])) {
+                        try r.variable(xs[6], true);
+                        f = try r.run(xs[7]);
+                        if (f == .next or f == .continues) _ = try r.eval(xs[5]);
+                    }
+                    try r.end(s, inside);
+                    if (f == .next or f == .continues) continue;
+                    try r.end(s, mark);
+                    return if (f == .returns) f else .next;
+                }
+            },
+            .@"switch" => {
+                const mark = p.locals.len;
+                _ = try r.run(t.c);
+                var e = t.a;
+                if (u.tree(e).op == .decl_stmt) {
+                    for (u.list(u.tree(e).b)) |d| try r.variable(d, true);
+                    e = u.tree(e).a;
+                }
+                const v = try r.eval(e);
+                if (v != .int) return r.fail(s, "this is no constant");
+                var other: u32 = none;
+                var to = try r.labelFor(t.b, v.int, &other);
+                if (to == none) to = other;
+                var f: Flow = .next;
+                if (to != none) {
+                    r.seek = to;
+                    f = try r.run(t.b);
+                    if (r.seek != none) return r.fail(to, "a label inside of another statement of the switch is not supported yet in a constant");
+                }
+                try r.end(s, mark);
+                return if (f == .breaks) .next else f;
+            },
+            .case, .default => {
+                if (r.seek == s) r.seek = none;
+                return r.run(t.c);
+            },
+            .label => return r.run(t.c),
             .@"break" => return .breaks,
             .@"continue" => return .continues,
             else => return r.fail(s, "this statement in a constant is not supported yet"),
         }
     }
 
+    /// The `case` in statement `s` for value `v`, or none; `other` becomes the `default`.
+    fn labelFor(r: *Runner, s: u32, v: i128, other: *u32) Error!u32 {
+        if (s == none) return none;
+        const u = r.p.u;
+        const t = u.tree(s).*;
+        switch (t.op) {
+            .compound => for (u.list(t.b)) |x| {
+                const c = try r.labelFor(x, v, other);
+                if (c != none) return c;
+            },
+            .case => {
+                const low = try r.eval(t.a);
+                const high = if (t.b == none) low else try r.eval(t.b);
+                if (low != .int or high != .int) return r.fail(s, "this is no constant");
+                if (v >= low.int and v <= high.int) return s;
+                return r.labelFor(t.c, v, other);
+            },
+            .default => {
+                other.* = s;
+                return r.labelFor(t.c, v, other);
+            },
+            .label => return r.labelFor(t.c, v, other),
+            .@"if" => {
+                const c = try r.labelFor(t.b, v, other);
+                return if (c != none) c else r.labelFor(t.c, v, other);
+            },
+            .@"while", .do => return r.labelFor(t.b, v, other),
+            .@"for" => return r.labelFor(u.list(t.b)[3], v, other),
+            .range_for => return r.labelFor(u.list(t.b)[7], v, other),
+            .try_block => return r.labelFor(t.a, v, other),
+            else => {},
+        }
+        return none;
+    }
+
     fn condition(r: *Runner, e: u32) Error!bool {
         const t = r.p.u.tree(e).*;
         if (t.op != .decl_stmt) return r.truthOf(e);
-        try r.variables(t.b);
+        for (r.p.u.list(t.b)) |d| try r.variable(d, true);
         return r.truthOf(t.a);
     }
 
-    fn variables(r: *Runner, l: u32) Error!void {
+    fn variable(r: *Runner, d: u32, reached: bool) Error!void {
         const p = r.p;
         const u = p.u;
-        for (u.list(l)) |d| {
-            const x = u.decl(d);
-            if (x.flags.static or x.flags.thread_local) return p.failAt(x.loc, "a static variable in a constant", none);
-            if (x.init == none) {
-                _ = try p.locals.add(.{ .decl = d, .value = .nothing, .set = false });
-                continue;
-            }
-            if (u.types.kind(x.ty) == .array) return p.failAt(x.loc, "local arrays in constants are not supported yet", none);
-            const v = try r.eval(x.init);
-            _ = try p.locals.add(.{ .decl = d, .value = v, .set = true });
+        const x = u.decl(d).*;
+        if (x.flags.static or x.flags.thread_local) {
+            // A constexpr one has its value everywhere.
+            if (x.flags.constexpr) return;
+            return p.failAt(x.loc, "a static variable in a constant", none);
         }
+        const at = try r.newLocal(x.loc, d, x.ty);
+        if (!reached or x.init == none) return;
+        const mark = p.locals.len;
+        try r.init(x.init, at, x.ty);
+        // What a reference or a std::initializer_list is bound to lives as long as it does.
+        if (u.types.isRef(x.ty)) return;
+        if (u.classType(x.ty)) |c| if (traits.initializerListOf(p, c) != null) return;
+        try r.end(x.init, mark);
     }
 };

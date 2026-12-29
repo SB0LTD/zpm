@@ -29,13 +29,13 @@ pub fn mask(x: Val, ty: Ty) Val {
     }
     return r;
 }
-fn lane(x: Val, e: Ty, k: u32) u64 {
+pub fn lane(x: Val, e: Ty, k: u32) u64 {
     const bits = e.bits();
     const at = k * bits;
     const w = x[at / 64] >> @intCast(at % 64);
     return if (bits == 64) w else w & ((@as(u64, 1) << @intCast(bits)) - 1);
 }
-fn put(x: *Val, e: Ty, k: u32, v: u64) void {
+pub fn put(x: *Val, e: Ty, k: u32, v: u64) void {
     const bits = e.bits();
     const at = k * bits;
     const m: u64 = if (bits == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(bits)) - 1;
@@ -114,7 +114,7 @@ pub fn alu(op: ir.Op, ty: Ty, a: Val, b: Val, c: Val) Failure!Val {
     return r;
 }
 /// All bits of each lane where `a cc b` holds.
-fn maskOf(cc: ir.Cc, ty: Ty, a: Val, b: Val) Val {
+pub fn maskOf(cc: ir.Cc, ty: Ty, a: Val, b: Val) Val {
     const e = ty.elem();
     var r = zero;
     for (0..ty.lanes()) |k| {
@@ -125,7 +125,7 @@ fn maskOf(cc: ir.Cc, ty: Ty, a: Val, b: Val) Val {
     }
     return r;
 }
-fn blend(m: Val, a: Val, b: Val) Val {
+pub fn blend(m: Val, a: Val, b: Val) Val {
     var r = zero;
     for (&r, m, a, b) |*o, k, x, y| o.* = (k & x) | (~k & y);
     return r;
@@ -1828,6 +1828,44 @@ test "the arguments of a variadic function lie in a row on ARM64" {
             else => try std.testing.expectEqual(@as(u64, 0xdead_0000_beef_0001) *% (k + 3), got),
         }
     }
+}
+test "a large frame touches its pages on ARM64, and its top slot is the highest" {
+    for ([_]bool{ false, true }) |adjacent| for ([_]u32{ 2000, 5000, 9000, 12288, 14000 }) |size| {
+        var s: ir.Scratch = .{ .mem = &test_mem };
+        var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
+        const b = try f.newBlock();
+        const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = params[2].loc });
+        const high = try f.newSlot(8, 3);
+        f.slots[high].top = true;
+        const low = try f.newSlot(size, 4);
+        for ([_]u32{ high, low }) |slot| {
+            const a = try f.append(b, .{ .op = .slot, .ty = .i64, .aux = slot });
+            _ = try f.append(b, .{ .op = .store, .ty = .i64, .a = a, .c = x, .flags = .{ .@"volatile" = true } });
+        }
+        const at = try f.append(b, .{ .op = .slot, .ty = .i64, .aux = high });
+        const v = try f.append(b, .{ .op = .load, .ty = .i64, .a = at, .flags = .{ .@"volatile" = true } });
+        const n = try f.newExtra(3);
+        f.extra[n..][0..3].* = .{ 1, v, ir.Loc.gp(0) };
+        _ = try f.append(b, .{ .op = .ret, .aux = n });
+        try opt.optimize(&f, &s, .{});
+        var p: Program64 = .{
+            .code = try s.take(as.M, 1000),
+            .labels = try s.fill(u32, 100, none),
+            .words = .{
+                .w = try s.take(u32, 1000),
+                .labels = try s.fill(u32, 100, none),
+                .jumps = try s.take(opt.arm64.Words.Jump, 100),
+                .refs = try s.take(opt.arm64.Words.Ref, 100),
+                .sym_words = 2,
+            },
+        };
+        const conf: opt.arm64.Config = .{ .probe = true, .adjacent = adjacent };
+        try opt.arm64.generate(&f, &s, conf, &p);
+        try std.testing.expect(f.slots[high].off >= f.slots[low].off + size);
+        var in: Inputs = @splat(0);
+        in[2] = 0x1234_5678_9abc_def0;
+        try std.testing.expectEqual(0x1234_5678_9abc_def0, (try simulate64(&p, &s, conf, in, 1000)).ret);
+    };
 }
 /// A function without arguments that stores twice, at two places, and returns 7.
 fn placed(s: *ir.Scratch) !ir.Func {

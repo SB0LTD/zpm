@@ -41,6 +41,8 @@ const fp = 22;
 const t0 = 18;
 const t1 = 19;
 const t2 = 20;
+/// The smallest one there is.
+const page: i64 = 4096;
 const v0 = vec + 22;
 const v1 = vec + 23;
 const fcc0 = 0;
@@ -68,6 +70,8 @@ pub const Config = struct {
     /// Nothing but the body: no frame, no return, every register as it comes. A body that needs
     /// more is `error.Unsupported`.
     naked: bool = false,
+    /// A large frame touches each of its pages in turn, so that a full stack is noticed.
+    probe: bool = false,
 
     fn has(c: Config, x: as.Ext) bool {
         return switch (x) {
@@ -942,6 +946,27 @@ fn E(comptime Sink: type) type {
             }
         }
         const args_size = 64;
+        /// Makes room for the slots.
+        fn down(e: *Self) !void {
+            var size = e.size;
+            if (e.conf.probe and size >= page) {
+                try e.movImm(t1, page);
+                if (size < 3 * page) {
+                    while (size >= page) : (size -= page) try e.touch();
+                } else {
+                    try e.movImm(t0, size & -page);
+                    try e.three(.sub_d, t0, sp, t0);
+                    try e.touch();
+                    try e.out(.{ .op = .bne, .a = sp, .b = t0, .imm = -2 });
+                    size &= page - 1;
+                }
+            }
+            if (size != 0) try e.addImm(.addi_d, sp, sp, -size);
+        }
+        fn touch(e: *Self) !void {
+            try e.three(.sub_d, sp, sp, t1);
+            try e.access(.st_b, as.zero, sp, 0);
+        }
         fn enter(e: *Self) !void {
             if (e.conf.varargs) {
                 try e.addImm(.addi_d, sp, sp, -args_size);
@@ -950,7 +975,7 @@ fn E(comptime Sink: type) type {
             if (e.top != 0) try e.addImm(.addi_d, sp, sp, -e.top);
             try e.saves(true);
             if (e.record) try e.addImm(.addi_d, fp, sp, e.top);
-            if (e.size != 0) try e.addImm(.addi_d, sp, sp, -e.size);
+            if (e.size != 0) try e.down();
             // Zeros into its lowest bits.
             if (e.realign != 0) try e.imm(.bstrins_d, sp, as.zero, as.field(0, @ctz(e.realign)));
         }
@@ -1352,8 +1377,20 @@ fn E(comptime Sink: type) type {
                 .lea => {
                     const s = &f.insts[i.a];
                     if (s.op == .slot) {
-                        if (i.b != none) return error.Unsupported;
-                        return e.addImm(.addi_d, d, sp, e.slotMem(s.aux, s.imm + i.imm).disp);
+                        const off = e.slotMem(s.aux, s.imm + i.imm).disp;
+                        if (i.b == none) return e.addImm(.addi_d, d, sp, off);
+                        // The index first: `d` may be its register.
+                        const b = try e.reg(i.b);
+                        if (i.scale != 0 and i.scale <= 4) {
+                            try e.out(.{ .op = if (i.from == .i32) .sladd_wu else .sladd_d, .d = t1, .a = b, .b = sp, .imm = i.scale });
+                        } else {
+                            if (i.from == .i32) return error.Unsupported;
+                            if (i.scale != 0) try e.imm(.slli_d, t1, b, i.scale);
+                            try e.three(.add_d, t1, if (i.scale != 0) t1 else b, sp);
+                        }
+                        if (as.fits12(off)) return e.imm(.addi_d, d, t1, off);
+                        try e.movImm(t2, off);
+                        return e.three(.add_d, d, t1, t2);
                     }
                     const a = try e.reg(i.a);
                     if (i.b == none) return e.addImm(if (w) .addi_w else .addi_d, d, a, i.imm);
@@ -1385,6 +1422,11 @@ fn E(comptime Sink: type) type {
                     if (i.a != none) try e.move(.{ .reg = lr }, i.a, .i64);
                     try e.flush();
                     if (i.a != none) try e.out(.{ .op = .jirl, .d = lr, .a = lr }) else try e.out(.{ .op = .call, .aux = i.aux });
+                    // Only assembly does that. It has to leave the stack pointer as it was.
+                    if (e.record and c.gp_clobber & (1 << fp) != 0) {
+                        if (e.realign != 0) return error.Unsupported;
+                        try e.addImm(.addi_d, fp, sp, e.size + e.top);
+                    }
                     if (e.place(v)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[0]) }, whole64(ty));
                     if (i.next != none and f.insts[i.next].op == .callres) {
                         if (e.place(i.next)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[1]) }, whole64(f.insts[i.next].ty));

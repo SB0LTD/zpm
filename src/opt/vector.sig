@@ -36,6 +36,13 @@ pub const Options = struct {
     masks: bool = false,
     /// `mask` for integers of 64 bits (SSE4.2).
     cmp64: bool = false,
+    /// Arithmetic on f64, and its comparisons (NEON of 32-bit ARM has none).
+    double: bool = true,
+    /// Division of floats (nor that).
+    divide: bool = true,
+    /// Vectors take floats next to 0 for 0, which other instructions do not: only for operations
+    /// marked `fast`.
+    flush: bool = false,
 };
 
 const max_insts = 48;
@@ -202,6 +209,7 @@ fn understand(l: *Loop, o: Options) bool {
             .icmp, .fcmp => {
                 if (!o.masks or !l.sized(i.ty) or (i.op == .fcmp and i.b == none)) return false;
                 if (i.ty == .i64 and !o.cmp64) return false;
+                if (i.op == .fcmp and (o.flush or (i.ty == .f64 and !o.double))) return false;
                 k.* = .ask;
             },
             .select, .zext => {
@@ -212,7 +220,8 @@ fn understand(l: *Loop, o: Options) bool {
                 k.* = .op;
             },
             .fadd, .fsub, .fmul, .fdiv, .fma, .fmin, .fmax => {
-                if (!l.sized(i.ty)) return false;
+                if (!l.sized(i.ty) or (i.ty == .f64 and !o.double) or (i.op == .fdiv and !o.divide)) return false;
+                if (o.flush and !i.flags.fast) return false;
                 k.* = .op;
             },
             .shl, .shr, .sar => {

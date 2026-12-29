@@ -298,13 +298,27 @@ fn collectIndirect(u: *Unit, d: u32, mark: u32) Error!void {
 
 fn nearlyEmpty(u: *Unit, d: u32) bool {
     const c = u.classOf(d);
-    return c.polymorphic and c.nv_size == 8;
+    return (c.polymorphic or c.nvbases != 0) and c.nv_size == 8;
 }
 
 fn vbaseOffset(list: []const u32, d: u32) ?u64 {
     var i: usize = 0;
     while (i + 2 < list.len) : (i += 3) if (list[i] == d) return list[i + 1] | (@as(u64, list[i + 2]) << 32);
     return null;
+}
+
+/// Where virtual base `v` is in a whole object of `class`, which is laid out; null: it is none.
+pub fn virtualBase(u: *const Unit, class: u32, v: u32) ?u64 {
+    const c = u.classOf(class);
+    return vbaseOffset(u.extra.items[c.vbases..][0 .. 3 * c.nvbases], v);
+}
+
+/// The virtual bases in the order they are made, onto `Unit.stack`: each after its own.
+pub fn makeOrder(u: *Unit, d: u32, mark: u32) Error!void {
+    for (u.basesOf(d)) |b| {
+        try makeOrder(u, b.class, mark);
+        if (b.virtual and !contains(u.stack.from(mark), b.class)) _ = try u.stack.add(b.class);
+    }
 }
 
 /// A subobject of class `d` is at `at`: the virtual base it shares its vtable pointer with is there too.

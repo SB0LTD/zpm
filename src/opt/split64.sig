@@ -488,7 +488,8 @@ const Split = struct {
                 if (n != 0) {
                     const at = try f.newExtra(1 + @as(u32, @intCast(old.len)) + 2 * n);
                     f.extra[at] = @as(u32, @intCast(old.len / 2)) + n;
-                    try p.pairs(old, f.extra[at + 1 ..], p.h.ret_hi);
+                    // A jump to another function has arguments there, not results.
+                    try p.pairs(old, f.extra[at + 1 ..], if (i.imm == 0) p.h.ret_hi else none);
                     f.insts[v].aux = at;
                     return;
                 }

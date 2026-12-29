@@ -485,6 +485,9 @@ pub const Slot = struct {
     used: bool = false,
     /// Someone else looks at it (a debugger): it stays in memory, with everything stored there.
     keep: bool = false,
+    /// It lies above the slots without this, next to the saved registers: what runs over the end
+    /// of another one reaches it first.
+    top: bool = false,
 };
 
 /// Where a parameter, argument or result lives, as `u32`.
@@ -553,6 +556,26 @@ pub const Halves = struct {
     };
 };
 
+/// What ThreadSanitizer's library offers (sanitize.sig): the caller's symbols.
+pub const Threads = struct {
+    /// For 1, 2, 4, 8 and 16 bytes, at any address: the address.
+    read: [5]u32,
+    write: [5]u32,
+    /// The address, how many bytes.
+    read_range: u32,
+    write_range: u32,
+    /// Where the function was called from.
+    entry: u32,
+    exit: u32,
+    /// Where the two arguments go.
+    args: [2]u32,
+    /// Registers these functions may change.
+    gp_clobber: u32,
+    sse_clobber: u32,
+    /// Bytes of stack they want.
+    stack: u32 = 0,
+};
+
 /// Memory carved front to back; `mark` and `reset` give it back.
 pub const Scratch = struct {
     mem: []align(16) u8,
@@ -600,6 +623,8 @@ pub const Func = struct {
     strict: bool = false,
     /// For split64.sig.
     halves: ?*const Halves = null,
+    /// Every access to memory is announced to this library.
+    threads: ?*const Threads = null,
     /// A division costs what a multiplication costs: leave it one.
     cheap_div: bool = false,
     /// For the lines of debug information; both may stay empty. When they are full, code just

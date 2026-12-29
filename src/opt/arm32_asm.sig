@@ -3,7 +3,8 @@
 //!
 //! Registers: 0-15 general (r11 or r7 frame, r12 scratch, r13 stack, r14 return address, r15
 //! the program itself), 32-47 the floating-point registers d0-d15. A 32-bit float lives in the
-//! lower half of one, so `s2n` and `dn` have the same number here.
+//! lower half of one, so `s2n` and `dn` have the same number here. With NEON (Advanced SIMD)
+//! 48-55 are q8-q15, which are d16-d31 and belong to vectors of 16 bytes alone.
 
 const std = @import("std");
 const ir = @import("ir.sig");
@@ -16,6 +17,8 @@ pub const sp = 13;
 pub const lr = 14;
 pub const pc = 15;
 pub const vec = 32;
+/// The first register for vectors.
+pub const quad = vec + 16;
 /// No register: the operand is `imm`, or there is none.
 pub const no: u8 = 0xff;
 
@@ -75,12 +78,14 @@ pub const Op = enum(u8) {
     mrc_tp, // the thread pointer
     b,
     bl, // aux: symbol
+    tail, // jump to symbol aux
     blx,
     bx,
     udf,
     sym, // the address of symbol aux + imm
     tpoff, // the offset of thread-local aux + imm from the thread pointer
-    // floats; ty: f32 or f64
+    // floats; ty: f32 or f64, or (NEON) a vector type for vadd, vsub, vmul, vfma, vneg and vabs,
+    // of integers as well for the first three
     vadd,
     vsub,
     vmul,
@@ -104,6 +109,29 @@ pub const Op = enum(u8) {
     vmov2_from, // d, c <- a
     /// Half of a register to half of another: imm bit 0 the upper one of d, bit 1 of a.
     vhalf,
+    // NEON; ty: the vector type. Memory is ldr and str, at a and nothing added.
+    vand,
+    vorr,
+    veor,
+    vbsl, // d <- a where d is set, else b
+    vshl, // by imm
+    vshr,
+    vsar,
+    vsmin,
+    vsmax,
+    vumin,
+    vumax,
+    vceq, // all bits of each lane where it holds
+    vcgt, // signed
+    vcge,
+    vzero,
+    vdup, // each lane of d <- a, a general register
+    /// Each lane of d, a vector or a float register, <- the 32-bit lane imm of a, either as well.
+    vdup_lane,
+    vget, // general d <- lane imm of a; from: its vector type
+    /// 8 bytes of a register to 8 bytes of another, of either file: imm bit 0 the upper ones of d,
+    /// bit 1 of a.
+    vword,
 };
 
 pub const Cond = enum(u4) { eq, ne, cs, cc, mi, pl, vs, vc, hi, ls, ge, lt, gt, le, al };
@@ -197,6 +225,7 @@ pub fn addFits(x: i64, thumb: bool) bool {
 }
 /// The distance a load or store of `ty` can hold.
 pub fn offsetFits(x: i64, ty: Ty, signed: bool, thumb: bool) bool {
+    if (ty.isVec()) return x == 0;
     if (ty.isSse()) return x >= -1020 and x <= 1020 and x & 3 == 0;
     if (thumb) return x > -256 and x < 4096;
     if (ty == .i16 or (ty == .i8 and signed)) return x > -256 and x < 256;
@@ -233,6 +262,24 @@ fn reg(g: u8) Error!u32 {
 fn fl(g: u8) Error!u32 {
     return if (g >= vec and g < vec + 16) g - vec else error.Unsupported;
 }
+/// The number, of 32, of the lower or upper d register of `g`.
+fn dreg(g: u8, upper: bool) Error!u32 {
+    if (g >= quad and g < quad + 8) return 16 + 2 * @as(u32, g - quad) + @intFromBool(upper);
+    return if (upper) error.Unsupported else fl(g);
+}
+/// It in the three fields for registers.
+fn atD(n: u32) u32 {
+    return ((n & 15) << 12) | ((n >> 4) << 22);
+}
+fn atN(n: u32) u32 {
+    return ((n & 15) << 16) | ((n >> 4) << 7);
+}
+fn atM(n: u32) u32 {
+    return (n & 15) | ((n >> 4) << 5);
+}
+fn quadOf(g: u8) Error!u32 {
+    return if (g < quad) error.Unsupported else dreg(g, false);
+}
 fn pick(comptime T: type, x: ?T) Error!T {
     return x orelse error.Unsupported;
 }
@@ -256,6 +303,98 @@ pub fn encode(m: M, to: i64, isa: Isa) Error!Code {
     c.half(x & 0xffff);
     c.half(x >> 16);
     return c;
+}
+
+/// Vectors, as the ARM encoding has them; null: not one of these.
+fn neon(m: M) Error!?u32 {
+    const all = 1 << 6; // 16 bytes, not 8
+    const x: u32 = switch (m.op) {
+        .vadd, .vsub, .vmul, .vfma, .vneg, .vabs, .ldr, .str => if (m.ty.isVec()) try vector(m) else return null,
+        .vand, .vorr, .veor, .vbsl, .vshl, .vshr, .vsar, .vsmin, .vsmax, .vumin, .vumax, .vceq, .vcgt, .vcge => try vector(m),
+        .vzero => 0xf2800010 | all | atD(try quadOf(m.d)),
+        .vdup_lane => blk: {
+            const q: u32 = if (m.d >= quad) all else 0;
+            const lane: u32 = @intCast(m.imm & 3);
+            break :blk 0xf3b40c00 | q | ((lane & 1) << 19) | atD(try dreg(m.d, false)) | atM(try dreg(m.a, lane >= 2));
+        },
+        .vword => blk: {
+            const a = try dreg(m.a, m.imm & 2 != 0);
+            break :blk 0xf2200110 | atD(try dreg(m.d, m.imm & 1 != 0)) | atN(a) | atM(a);
+        },
+        else => return null,
+    };
+    // None of these knows a condition.
+    return if (m.cc == .al) x else error.Unsupported;
+}
+fn vector(m: M) Error!u32 {
+    if (m.ty.size() != 16) return error.Unsupported;
+    const d = atD(try quadOf(m.d));
+    if (m.op == .ldr or m.op == .str) {
+        if (m.b != no or m.imm != 0) return error.Unsupported;
+        // vld1.8, vst1.8: the bytes in their order, wherever they are.
+        return @as(u32, if (m.op == .ldr) 0xf4200a0f else 0xf4000a0f) | d | (try reg(m.a) << 16);
+    }
+    const all = 1 << 6;
+    const e = m.ty.elem();
+    const real = m.ty.isFloat();
+    const log: u32 = @ctz(e.size());
+    const size = log << 20;
+    // Bits have no type; everything else has, and f64 is none of them.
+    switch (m.op) {
+        .vand, .vorr, .veor, .vbsl => {
+            const x: u32 = switch (m.op) {
+                .vand => 0xf2000110,
+                .vorr => 0xf2200110,
+                .veor => 0xf3000110,
+                else => 0xf3100110,
+            };
+            return x | all | d | atN(try quadOf(m.a)) | atM(try quadOf(m.b));
+        },
+        .vshl, .vshr, .vsar => {
+            if (real or m.imm < 0 or m.imm >= e.bits()) return error.Unsupported;
+            const left = m.op == .vshl;
+            if (!left and m.imm == 0) return error.Unsupported;
+            const n: u32 = @intCast(m.imm);
+            // The element's size is the highest bit set.
+            const field = if (left) e.bits() + n else 2 * e.bits() - n;
+            const x: u32 = if (left) 0xf2800510 else if (m.op == .vshr) 0xf3800010 else 0xf2800010;
+            return x | all | d | ((field & 63) << 16) | ((field >> 6) << 7) | atM(try quadOf(m.a));
+        },
+        .vneg, .vabs => {
+            if (e != .f32) return error.Unsupported;
+            return @as(u32, if (m.op == .vneg) 0xf3b90780 else 0xf3b90700) | all | d | atM(try quadOf(m.a));
+        },
+        else => {},
+    }
+    const x: u32 = if (real) switch (m.op) {
+        .vadd => 0xf2000d00,
+        .vsub => 0xf2200d00,
+        .vmul => 0xf3000d10,
+        .vfma => 0xf2000c10,
+        .vceq => 0xf2000e00,
+        .vcgt => 0xf3200e00,
+        .vcge => 0xf3000e00,
+        else => return error.Unsupported,
+    } else switch (m.op) {
+        .vadd => 0xf2000800 | size,
+        .vsub => 0xf3000800 | size,
+        .vmul => 0xf2000910 | size,
+        .vceq => 0xf3000810 | size,
+        .vcgt => 0xf2000300 | size,
+        .vcge => 0xf2000310 | size,
+        .vsmax => 0xf2000600 | size,
+        .vumax => 0xf3000600 | size,
+        .vsmin => 0xf2000610 | size,
+        .vumin => 0xf3000610 | size,
+        else => return error.Unsupported,
+    };
+    if (e == .f64 or (e == .i64 and m.op != .vadd and m.op != .vsub)) return error.Unsupported;
+    return x | all | d | atN(try quadOf(m.a)) | atM(try quadOf(m.b));
+}
+/// The same instruction in Thumb.
+fn neonThumb(x: u32) u32 {
+    if (x >> 24 == 0xf4) return 0xf9000000 | (x & 0xffffff);
+    return 0xef000000 | (((x >> 24) & 1) << 28) | (x & 0xffffff);
 }
 
 /// The coprocessor's instructions are the same words in both; the condition is not in them.
@@ -293,6 +432,29 @@ fn float(m: M) Error!?u32 {
         .vmov2_to => 0x0c400b10 | (try reg(m.b) << 16) | (try reg(m.a) << 12) | try fl(m.d),
         .vmov2_from => 0x0c500b10 | (try reg(m.c) << 16) | (try reg(m.d) << 12) | try fl(m.a),
         .vhalf => 0x0eb00a40 | (try fl(m.d) << 12) | try fl(m.a) | (@as(u32, @intCast(m.imm & 1)) << 22) | (@as(u32, @intCast((m.imm >> 1) & 1)) << 5),
+        .vdup => blk: {
+            const size: u32 = switch (m.ty) {
+                .v16i8 => 1 << 22,
+                .v8i16 => 1 << 5,
+                .v4i32 => 0,
+                else => return error.Unsupported,
+            };
+            break :blk 0x0ea00b10 | size | atN(try quadOf(m.d)) | (try reg(m.a) << 12);
+        },
+        .vget => blk: {
+            if (m.imm < 0 or m.imm >= m.from.lanes() or m.from.size() != 16) return error.Unsupported;
+            const half = m.from.lanes() / 2;
+            const n: u32 = @intCast(m.imm);
+            const k = n % half;
+            // Bits 21, 6 and 5: the lane, and under it the size.
+            const lane: u32 = switch (m.from) {
+                .v16i8 => (1 << 23) | (1 << 22) | ((k >> 2) << 21) | ((k & 3) << 5),
+                .v8i16 => (1 << 23) | ((k >> 1) << 21) | ((k & 1) << 6) | (1 << 5),
+                .v4i32 => k << 21,
+                else => return error.Unsupported,
+            };
+            break :blk 0x0e100b10 | lane | atN(try quadOf(m.a) + @intFromBool(n >= half)) | (try reg(m.d) << 12);
+        },
         .vpush => 0x0d2d0b00 | (try fl(m.d) << 12) | @as(u32, @intCast(2 * m.imm)),
         .vpop => 0x0cbd0b00 | (try fl(m.d) << 12) | @as(u32, @intCast(2 * m.imm)),
         .mrc_tp => 0x0e1d0f70 | (try reg(m.d) << 12),
@@ -343,6 +505,7 @@ fn arm(m: M, to: i64) Error!u32 {
     const c = @as(u32, @backingInt(m.cc)) << 28;
     if (m.op == .dmb) return if (m.cc == .al) 0xf57ff05b else error.Unsupported;
     if (m.op == .vrint and m.imm != 3) return rounding(m);
+    if (try neon(m)) |x| return x;
     if (try float(m)) |x| return c | x;
     const s: u32 = if (m.s) 1 << 20 else 0;
     if (kind(m.op)) |k| {
@@ -414,6 +577,7 @@ fn arm(m: M, to: i64) Error!u32 {
             return c | 0x0a000000 | (@as(u32, @truncate(@as(u64, @bitCast(x >> 2)))) & 0xff_ffff);
         },
         .bl => return c | 0x0b000000 | 0xfffffe,
+        .tail => return c | 0x0a000000 | 0xfffffe,
         .blx => return c | 0x012fff30 | try reg(m.a),
         .bx => return c | 0x012fff10 | try reg(m.a),
         .udf => return if (m.cc == .al) 0xe7f000f0 else error.Unsupported,
@@ -489,6 +653,7 @@ fn narrow(m: M) Error!?u32 {
 fn thumb32(m: M, to: i64) Error!u32 {
     if (m.op == .dmb) return if (m.cc == .al) 0xf3bf8f5b else error.Unsupported;
     if (m.op == .vrint and m.imm != 3) return rounding(m);
+    if (try neon(m)) |x| return neonThumb(x);
     if (try float(m)) |x| return 0xe0000000 | x;
     const s: u32 = if (m.s) 1 << 20 else 0;
     if (kind(m.op)) |k| {
@@ -576,6 +741,7 @@ fn thumb32(m: M, to: i64) Error!u32 {
                 (((y >> 17) & 1) << 13) | (((y >> 18) & 1) << 11);
         },
         .bl => return 0xf7fffffe,
+        .tail => return if (m.cc == .al) 0xf7ffbffe else error.Unsupported,
         else => return error.Unsupported,
     }
 }
@@ -681,6 +847,7 @@ test "ARM words" {
         .{ .{ .op = .blx, .a = 3 }, 0xe12fff33 },
         .{ .{ .op = .bx, .a = lr }, 0xe12fff1e },
         .{ .{ .op = .bl }, 0xebfffffe },
+        .{ .{ .op = .tail }, 0xeafffffe },
         .{ .{ .op = .vadd, .ty = .f64, .d = vec, .a = vec, .b = vec + 1 }, 0xee300b01 },
         .{ .{ .op = .vadd, .ty = .f32, .d = vec, .a = vec, .b = vec + 1 }, 0xee300a01 }, // s0, s0, s2
         .{ .{ .op = .vsub, .ty = .f64, .d = vec, .a = vec, .b = vec + 1 }, 0xee300b41 },
@@ -716,6 +883,68 @@ test "ARM words" {
     try expectTo(.{ .op = .b, .cc = .ne }, -8, .{}, &word(0x1afffffc));
     try std.testing.expectError(error.Unsupported, encode(.{ .op = .add, .d = 0, .a = 0, .imm = 0x101 }, 0, .{}));
     try std.testing.expectError(error.Unsupported, encode(.{ .op = .ldr, .ty = .i16, .d = 0, .a = 0, .imm = 256 }, 0, .{}));
+}
+
+test "NEON words" {
+    // Each in both sets, except where the words are the same: then the second is 0.
+    const a = quad; // q8
+    const b = quad + 1;
+    const c = quad + 2;
+    const t = [_]struct { M, u32, u32 }{
+        .{ .{ .op = .vadd, .ty = .v4i32, .d = a, .a = a, .b = b }, 0xf26008e2, 0xef6008e2 },
+        .{ .{ .op = .vadd, .ty = .v2i64, .d = a, .a = a, .b = b }, 0xf27008e2, 0xef7008e2 },
+        .{ .{ .op = .vsub, .ty = .v16i8, .d = a, .a = a, .b = b }, 0xf34008e2, 0xff4008e2 },
+        .{ .{ .op = .vmul, .ty = .v8i16, .d = a, .a = a, .b = b }, 0xf25009f2, 0xef5009f2 },
+        .{ .{ .op = .vadd, .ty = .v4f32, .d = a, .a = a, .b = b }, 0xf2400de2, 0xef400de2 },
+        .{ .{ .op = .vsub, .ty = .v4f32, .d = a, .a = a, .b = b }, 0xf2600de2, 0xef600de2 },
+        .{ .{ .op = .vmul, .ty = .v4f32, .d = a, .a = a, .b = b }, 0xf3400df2, 0xff400df2 },
+        .{ .{ .op = .vfma, .ty = .v4f32, .d = a, .a = b, .b = c }, 0xf2420cf4, 0xef420cf4 },
+        .{ .{ .op = .vneg, .ty = .v4f32, .d = a, .a = b }, 0xf3f907e2, 0xfff907e2 },
+        .{ .{ .op = .vabs, .ty = .v4f32, .d = a, .a = b }, 0xf3f90762, 0xfff90762 },
+        .{ .{ .op = .veor, .ty = .v4i32, .d = a, .a = a, .b = b }, 0xf34001f2, 0xff4001f2 },
+        .{ .{ .op = .vand, .ty = .v4i32, .d = a, .a = a, .b = b }, 0xf24001f2, 0xef4001f2 },
+        .{ .{ .op = .vorr, .ty = .v2f64, .d = a, .a = b, .b = b }, 0xf26201f2, 0xef6201f2 },
+        .{ .{ .op = .vbsl, .ty = .v4i32, .d = a, .a = b, .b = c }, 0xf35201f4, 0xff5201f4 },
+        .{ .{ .op = .vshl, .ty = .v4i32, .d = a, .a = a, .imm = 3 }, 0xf2e30570, 0xefe30570 },
+        .{ .{ .op = .vshl, .ty = .v2i64, .d = a, .a = a, .imm = 1 }, 0xf2c105f0, 0xefc105f0 },
+        .{ .{ .op = .vshr, .ty = .v4i32, .d = a, .a = a, .imm = 3 }, 0xf3fd0070, 0xfffd0070 },
+        .{ .{ .op = .vshr, .ty = .v2i64, .d = a, .a = a, .imm = 1 }, 0xf3ff00f0, 0xffff00f0 },
+        .{ .{ .op = .vsar, .ty = .v8i16, .d = a, .a = a, .imm = 1 }, 0xf2df0070, 0xefdf0070 },
+        .{ .{ .op = .vceq, .ty = .v4i32, .d = a, .a = a, .b = b }, 0xf36008f2, 0xff6008f2 },
+        .{ .{ .op = .vcgt, .ty = .v4i32, .d = a, .a = a, .b = b }, 0xf26003e2, 0xef6003e2 },
+        .{ .{ .op = .vceq, .ty = .v4f32, .d = a, .a = a, .b = b }, 0xf2400ee2, 0xef400ee2 },
+        .{ .{ .op = .vcgt, .ty = .v4f32, .d = a, .a = a, .b = b }, 0xf3600ee2, 0xff600ee2 },
+        .{ .{ .op = .vcge, .ty = .v4f32, .d = a, .a = a, .b = b }, 0xf3400ee2, 0xff400ee2 },
+        .{ .{ .op = .vsmax, .ty = .v4i32, .d = a, .a = a, .b = b }, 0xf26006e2, 0xef6006e2 },
+        .{ .{ .op = .vumin, .ty = .v16i8, .d = a, .a = a, .b = b }, 0xf34006f2, 0xff4006f2 },
+        .{ .{ .op = .vzero, .ty = .v4i32, .d = a }, 0xf2c00050, 0xefc00050 },
+        .{ .{ .op = .vdup_lane, .ty = .v4f32, .d = a, .a = vec }, 0xf3f40c40, 0xfff40c40 },
+        .{ .{ .op = .vdup_lane, .ty = .f32, .d = vec, .a = a, .imm = 3 }, 0xf3bc0c21, 0xffbc0c21 }, // vdup.32 d0, d17[1]
+        .{ .{ .op = .vword, .d = vec, .a = a, .imm = 2 }, 0xf22101b1, 0xef2101b1 }, // vorr d0, d17, d17
+        .{ .{ .op = .ldr, .ty = .v4i32, .d = a, .a = 0 }, 0xf4600a0f, 0xf9600a0f },
+        .{ .{ .op = .str, .ty = .v4i32, .d = a, .a = 1 }, 0xf4410a0f, 0xf9410a0f },
+        .{ .{ .op = .vdup, .ty = .v4i32, .d = a, .a = 0 }, 0xeea00b90, 0 },
+        .{ .{ .op = .vdup, .ty = .v16i8, .d = a, .a = 1 }, 0xeee01b90, 0 },
+        .{ .{ .op = .vdup, .ty = .v8i16, .d = b, .a = 2 }, 0xeea22bb0, 0 },
+        .{ .{ .op = .vget, .from = .v4i32, .d = 0, .a = a }, 0xee100b90, 0 },
+        .{ .{ .op = .vget, .from = .v4i32, .d = 1, .a = a, .imm = 3 }, 0xee311b90, 0 },
+        .{ .{ .op = .vget, .from = .v16i8, .d = 0, .a = a, .imm = 3 }, 0xeed00bf0, 0 },
+        .{ .{ .op = .vget, .from = .v8i16, .d = 0, .a = a, .imm = 1 }, 0xee900bf0, 0 },
+    };
+    for (t) |x| {
+        try expect(x[0], .{}, &word(x[1]));
+        try expect(x[0], .{ .thumb = true }, &halves(if (x[2] == 0) x[1] else x[2]));
+    }
+    // What there is not.
+    for ([_]M{
+        .{ .op = .vadd, .ty = .v2f64, .d = a, .a = a, .b = b },
+        .{ .op = .vmul, .ty = .v2i64, .d = a, .a = a, .b = b },
+        .{ .op = .vcgt, .ty = .v2i64, .d = a, .a = a, .b = b },
+        .{ .op = .vadd, .ty = .v4i32, .d = vec, .a = a, .b = b },
+        .{ .op = .vadd, .ty = .v4i32, .cc = .eq, .d = a, .a = a, .b = b },
+        .{ .op = .vadd, .ty = .f64, .d = a, .a = a, .b = b },
+        .{ .op = .ldr, .ty = .v4i32, .d = a, .a = 0, .imm = 16 },
+    }) |m| for ([_]bool{ false, true }) |thumb| try std.testing.expectError(error.Unsupported, encode(m, 0, .{ .thumb = thumb }));
 }
 
 test "Thumb halves" {
@@ -764,6 +993,7 @@ test "Thumb halves" {
         .{ .{ .op = .strex, .ty = .i16, .b = 2, .d = 0, .a = 1 }, 0xe8c10f52 },
         .{ .{ .op = .dmb }, 0xf3bf8f5b },
         .{ .{ .op = .bl }, 0xf7fffffe },
+        .{ .{ .op = .tail }, 0xf7ffbffe },
         .{ .{ .op = .vadd, .ty = .f32, .d = vec, .a = vec, .b = vec + 1 }, 0xee300a01 },
         .{ .{ .op = .mrc_tp, .d = 0 }, 0xee1d0f70 },
     };

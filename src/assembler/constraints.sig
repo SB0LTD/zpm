@@ -5,6 +5,7 @@
 const std = @import("std");
 const types = @import("types.sig");
 const arm64 = @import("arm64.sig");
+const arm32 = @import("arm.sig");
 const inline_asm = @import("inline_asm.sig");
 
 const Error = types.Error;
@@ -39,6 +40,13 @@ pub const Immediate = union(enum) {
     bitmask64,
     mov32,
     mov64,
+    /// ARM: the number, its complement or its negative is a constant of A32, or of T32.
+    turned,
+    turned_not,
+    turned_negative,
+    pattern,
+    pattern_not,
+    pattern_negative,
 
     pub fn fits(i: Immediate, v: i64) bool {
         return switch (i) {
@@ -47,6 +55,18 @@ pub const Immediate = union(enum) {
             .zero_extension => v == 0xff or v == 0xffff or v == 0xffff_ffff,
             .add => v >= 0 and (v <= 0xfff or (v & 0xfff == 0 and v <= 0xfff000)),
             .add_negative => v <= 0 and v > std.math.minInt(i64) and (Immediate{ .add = {} }).fits(-v),
+            .turned, .turned_not, .turned_negative, .pattern, .pattern_not, .pattern_negative => {
+                if (v < -0x8000_0000 or v > 0xffff_ffff) return false;
+                const w: u32 = @truncate(@as(u64, @bitCast(v)));
+                return switch (i) {
+                    .turned => arm32.turned(w) != null,
+                    .turned_not => arm32.turned(~w) != null,
+                    .turned_negative => arm32.turned(0 -% w) != null,
+                    .pattern => arm32.pattern(w) != null,
+                    .pattern_not => arm32.pattern(~w) != null,
+                    else => arm32.pattern(0 -% w) != null,
+                };
+            },
             .bitmask32 => v >= -0x8000_0000 and v <= 0xffff_ffff and arm64.bitmask(@bitCast(v), false) != null,
             .bitmask64 => arm64.bitmask(@bitCast(v), true) != null,
             .mov32 => (Immediate{ .bitmask32 = {} }).fits(v) or (v >= -0x8000_0000 and v <= 0xffff_ffff and sixteen(@as(u32, @truncate(@as(u64, @bitCast(v)))), 0xffff_ffff)),
@@ -153,7 +173,8 @@ pub fn parse(text: []const u8, arch: Arch, diag: *Diag) Error!Constraint {
                 .riscv64, .riscv32 => riscvLetter(a, text[i..]),
                 .s390x => zLetter(a, text[i..]),
                 .mips, .mipsel, .mips64, .mips64el => mipsLetter(a, text[i..]),
-                else => 0,
+                .loongarch64 => loongarchLetter(a, text[i..]),
+                .arm, .thumb => arm32Letter(a, text[i..], arch == .thumb),
             };
             if (used == 0) return fail(diag, "unknown constraint '{s}'", .{text});
             i += used - 1;
@@ -188,7 +209,10 @@ fn allGeneral(arch: Arch) u32 {
         .s390x => 0x7ffe,
         // $0, $at, $26 to $29 have their uses.
         .mips, .mipsel, .mips64, .mips64el => 0xc3ff_fffc,
-        else => 0,
+        // zero, tp, sp and r21
+        .loongarch64 => 0xffdf_fff2,
+        // Without sp and pc.
+        .arm, .thumb => 0x5fff,
     };
 }
 
@@ -286,6 +310,34 @@ fn armLetter(a: *Alternative, t: []const u8) usize {
     }
     return 1;
 }
+fn arm32Letter(a: *Alternative, t: []const u8, thumb: bool) usize {
+    switch (t[0]) {
+        'l' => a.registers.general |= if (thumb) 0xff else 0x5fff,
+        'h' => a.registers.general |= 0x5f00,
+        'k' => a.registers.general |= 0x2000,
+        'w' => a.registers.vector |= 0xffff_ffff,
+        't' => a.registers.vector |= 0xffff,
+        'x' => a.registers.vector |= 0xff,
+        'Q' => a.memory = true,
+        'S' => a.symbol = true,
+        'I' => a.immediate = if (thumb) .pattern else .turned,
+        'J' => a.immediate = if (thumb) range(-255, 255) else range(-4095, 4095),
+        'K' => a.immediate = if (thumb) .pattern_not else .turned_not,
+        'L' => a.immediate = if (thumb) .pattern_negative else .turned_negative,
+        'M' => a.immediate = range(0, 32),
+        'N' => a.immediate = range(0, 31),
+        'j' => a.immediate = range(0, 65535),
+        'G' => a.immediate = null,
+        'U' => {
+            // Addresses of a certain form: Uv, Uy, Uq, Ut, Un, Um, Us
+            if (t.len < 2 or std.mem.indexOfScalar(u8, "vyqtnms", t[1]) == null) return 0;
+            a.memory = true;
+            return 2;
+        },
+        else => return 0,
+    }
+    return 1;
+}
 fn riscvLetter(a: *Alternative, t: []const u8) usize {
     switch (t[0]) {
         'f' => a.registers.vector |= 0xffff_ffff,
@@ -294,6 +346,24 @@ fn riscvLetter(a: *Alternative, t: []const u8) usize {
         'I' => a.immediate = range(-2048, 2047),
         'J' => a.immediate = range(0, 0),
         'K' => a.immediate = range(0, 31),
+        else => return 0,
+    }
+    return 1;
+}
+fn loongarchLetter(a: *Alternative, t: []const u8) usize {
+    switch (t[0]) {
+        'f' => a.registers.vector |= 0xffff_ffff,
+        'I' => a.immediate = range(-2048, 2047),
+        'J' => a.immediate = range(0, 0),
+        'K' => a.immediate = range(0, 4095),
+        'l' => a.immediate = range(-32768, 32767),
+        'k' => a.memory = true,
+        'Z' => {
+            // An address with an offset of 16 bits, or without one.
+            if (t.len < 2 or (t[1] != 'C' and t[1] != 'B')) return 0;
+            a.memory = true;
+            return 2;
+        },
         else => return 0,
     }
     return 1;
@@ -385,10 +455,18 @@ pub fn byName(name: []const u8, arch: Arch) ?Registers {
             return switch (name[0]) {
                 'r' => .{ .general = bit },
                 'f' => .{ .vector = bit },
-                else => null,
             };
         },
-        else => return null,
+        .loongarch64 => {
+            const n = @import("loongarch.sig").dwarf(name) orelse return null;
+            const bit = @as(u32, 1) << @intCast(n & 31);
+            return if (n < 32) .{ .general = bit } else .{ .vector = bit };
+        },
+        .arm, .thumb => {
+            const n = arm32.plain(name) orelse return null;
+            const bit = @as(u32, 1) << @intCast(n & 31);
+            return if (n < 16) .{ .general = bit } else .{ .vector = bit };
+        },
     }
 }
 
@@ -530,6 +608,12 @@ test "letters" {
     const e = try parse("L", .aarch64, &diag);
     try testing.expect(e.buffer[0].immediate.?.fits(0xff00) and !e.buffer[0].immediate.?.fits(0x1234_5678));
     try testing.expect((try parse("Ump", .aarch64, &diag)).buffer[0].memory);
+    const f = try parse("rI", .arm, &diag);
+    try testing.expectEqual(@as(u32, 0x5fff), f.buffer[0].registers.general);
+    try testing.expect(f.buffer[0].immediate.?.fits(0xff00_0000) and !f.buffer[0].immediate.?.fits(0xff00ff));
+    try testing.expect((try parse("I", .thumb, &diag)).buffer[0].immediate.?.fits(0xff00ff));
+    try testing.expectEqual(@as(u32, 1 << 7), (try parse("{r7}", .thumb, &diag)).buffer[0].registers.general);
+    try testing.expectEqual(@as(u32, 1 << 9), (try parse("{d9}", .arm, &diag)).buffer[0].registers.vector);
     try testing.expectError(error.Invalid, parse("h", .x86_64, &diag));
     try testing.expectError(error.Invalid, parse("{rax", .x86_64, &diag));
 }

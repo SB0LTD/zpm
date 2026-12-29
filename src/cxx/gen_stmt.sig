@@ -1,0 +1,499 @@
+//! @zpm/cxx: statements as IR, and what is destroyed on the ways out of them.
+//!
+//! A block destroys its variables at its end. `return`, `break`, `continue` and `goto` leave blocks:
+//! they destroy what those have made so far, and the entries stay for the other ways.
+//!
+//! Not done, with an error at its place: try, throw, jumps past declarations with destructors.
+
+const std = @import("std");
+const opt = @import("opt");
+const base = @import("base.sig");
+const unit = @import("unit.sig");
+const exprs = @import("expr.sig");
+const lower = @import("lower.sig");
+const gen_object = @import("gen_object.sig");
+
+const ir = opt.ir;
+const V = ir.V;
+const B = ir.B;
+const none = base.none;
+const Tree = unit.Tree;
+const Lower = lower.Lower;
+const Error = lower.Error;
+const Int = lower.Int;
+const Value = lower.Value;
+const Case = lower.Case;
+const Switch = lower.Switch;
+
+const jumps_past = "a jump past the declaration of an object with a destructor is not supported";
+
+pub fn stmt(l: *Lower, i: u32) Error!void {
+    if (i == none) return;
+    const u = l.u;
+    const x = u.tree(i).*;
+    if (x.loc != 0) l.loc = x.loc;
+    const work = l.m.work.pos;
+    const scope = l.scope;
+    const child = l.child;
+    defer {
+        l.m.work.pos = work;
+        l.scope = scope;
+        l.child = child;
+    }
+    switch (x.op) {
+        .empty => {},
+        .compound => {
+            const depth = l.m.cleanups.len;
+            for (u.list(x.b), 0..) |s, k| {
+                l.scope = i;
+                l.child = @intCast(k);
+                try l.stmt(s);
+            }
+            try l.leave(depth);
+        },
+        .expr_stmt => {
+            const old = l.beginFull();
+            try l.discard(x.a);
+            try l.endFull(old);
+        },
+        .decl_stmt => for (u.list(x.b)) |d| try variable(l, d),
+        .@"if" => try ifStatement(l, i, &x),
+        .@"while" => {
+            const cont = try l.newBlock();
+            const end = try l.newBlock();
+            const head = try l.newBlock();
+            try l.enter(head);
+            const depth = l.m.cleanups.len;
+            l.scope = i;
+            l.child = 0;
+            const yes = try l.newBlock();
+            const no = try l.newBlock();
+            try condition(l, x.a, yes, no);
+            l.cur = yes;
+            l.child = 1;
+            try loopBody(l, x.b, .{ .block = end, .depth = depth }, .{ .block = cont, .depth = l.m.cleanups.len });
+            try l.enter(cont);
+            // The variable of the condition is made anew each time.
+            try l.unwind(depth);
+            try l.enter(head);
+            l.cur = no;
+            try l.leave(depth);
+            try l.enter(end);
+        },
+        .do => {
+            const head = try l.newBlock();
+            const cont = try l.newBlock();
+            const end = try l.newBlock();
+            const depth = l.m.cleanups.len;
+            try l.enter(head);
+            l.scope = i;
+            l.child = 0;
+            try loopBody(l, x.b, .{ .block = end, .depth = depth }, .{ .block = cont, .depth = depth });
+            try l.enter(cont);
+            try condition(l, x.a, head, end);
+            l.cur = end;
+        },
+        .@"for" => {
+            const xs = u.list(x.b);
+            const outer = l.m.cleanups.len;
+            l.scope = i;
+            l.child = 0;
+            try l.stmt(xs[0]);
+            const head = try l.newBlock();
+            const cont = try l.newBlock();
+            const end = try l.newBlock();
+            const no = try l.newBlock();
+            try l.enter(head);
+            const depth = l.m.cleanups.len;
+            l.child = 1;
+            if (xs[1] != none) {
+                const yes = try l.newBlock();
+                try condition(l, xs[1], yes, no);
+                l.cur = yes;
+            }
+            l.child = 3;
+            try loopBody(l, xs[3], .{ .block = end, .depth = depth }, .{ .block = cont, .depth = l.m.cleanups.len });
+            try l.enter(cont);
+            l.child = 2;
+            if (xs[2] != none) {
+                const old = l.beginFull();
+                try l.discard(xs[2]);
+                try l.endFull(old);
+            }
+            try l.unwind(depth);
+            try l.enter(head);
+            l.cur = no;
+            try l.leave(depth);
+            try l.enter(end);
+            try l.leave(outer);
+        },
+        .range_for => {
+            const xs = u.list(x.b);
+            const outer = l.m.cleanups.len;
+            l.scope = i;
+            l.child = 0;
+            try l.stmt(xs[0]);
+            for (xs[1..4]) |d| try variable(l, d);
+            const head = try l.newBlock();
+            const cont = try l.newBlock();
+            const end = try l.newBlock();
+            const yes = try l.newBlock();
+            try l.enter(head);
+            const depth = l.m.cleanups.len;
+            try condition(l, xs[4], yes, end);
+            l.cur = yes;
+            l.child = 1;
+            try variable(l, xs[6]);
+            l.child = 2;
+            try loopBody(l, xs[7], .{ .block = end, .depth = depth }, .{ .block = cont, .depth = l.m.cleanups.len });
+            try l.enter(cont);
+            try l.leave(depth);
+            l.child = 1;
+            const old = l.beginFull();
+            try l.discard(xs[5]);
+            try l.endFull(old);
+            try l.enter(head);
+            l.cur = end;
+            try l.leave(outer);
+        },
+        .@"switch" => try switchStatement(l, i, &x),
+        .case, .default => {
+            const s = l.switch_ orelse return l.no(i, "this stands outside of a switch");
+            if (l.m.cleanups.len > s.depth) return l.no(i, jumps_past);
+            const b = try l.newBlock();
+            try l.enter(b);
+            if (x.op == .default) {
+                if (s.default != none) return l.no(i, "a switch has one 'default' only");
+                s.default = b;
+            } else {
+                const lo = number(u.tree(x.a), s.int);
+                const hi = if (x.b == none) lo else number(u.tree(x.b), s.int);
+                const empty = if (s.int.signed) lo > hi else @as(u64, @bitCast(lo)) > @as(u64, @bitCast(hi));
+                if (!empty) _ = try l.m.cases.add(.{ .lo = lo, .hi = hi, .block = b });
+            }
+            try l.stmt(x.c);
+        },
+        .@"break" => {
+            const e = l.break_ orelse return l.no(i, "this stands outside of a loop");
+            try l.unwind(e.depth);
+            try l.goto(e.block);
+        },
+        .@"continue" => {
+            const e = l.continue_ orelse return l.no(i, "this stands outside of a loop");
+            try l.unwind(e.depth);
+            try l.goto(e.block);
+        },
+        .@"return" => try returnStatement(l, &x),
+        .goto => try gotoStatement(l, i, x.a),
+        .label => {
+            try l.enter(try labelBlock(l, x.a));
+            try l.stmt(x.c);
+        },
+        .try_block, .handler => return l.no(i, "'try' is not supported yet"),
+        else => return l.no(i, "code for this statement is not supported yet"),
+    }
+}
+
+/// The value of a `case`, as the type of the switch has it.
+fn number(t: *const Tree, i: Int) i64 {
+    const v: i64 = @bitCast(@as(u64, @truncate(exprs.integerOf(t))));
+    return if (i.signed) ir.signExtend(v, i.bits) else ir.zeroExtend(v, i.bits);
+}
+
+fn loopBody(l: *Lower, s: u32, break_: lower.Exit, continue_: lower.Exit) Error!void {
+    const saved = .{ l.break_, l.continue_ };
+    l.break_ = break_;
+    l.continue_ = continue_;
+    defer {
+        l.break_ = saved[0];
+        l.continue_ = saved[1];
+    }
+    return l.stmt(s);
+}
+
+/// A condition, which may declare a variable: that lives on in both.
+fn condition(l: *Lower, i: u32, yes: B, no: B) Error!void {
+    const u = l.u;
+    var e = i;
+    if (u.tree(i).op == .decl_stmt) {
+        for (u.list(u.tree(i).b)) |d| try variable(l, d);
+        e = u.tree(i).a;
+    }
+    // Temporaries are over on both ways.
+    const t = try l.newBlock();
+    const f = try l.newBlock();
+    const old = l.beginFull();
+    try l.cond(e, t, f);
+    const list = &l.m.cleanups;
+    const mark = l.full.mark;
+    for ([_]B{ t, f }, [_]B{ yes, no }) |a, b| {
+        l.cur = a;
+        try l.unwind(mark);
+        try l.enter(b);
+    }
+    list.len = mark;
+    l.full = old;
+}
+
+fn ifStatement(l: *Lower, i: u32, x: *const Tree) Error!void {
+    const u = l.u;
+    const depth = l.m.cleanups.len;
+    l.scope = i;
+    l.child = 0;
+    if (x.flags.alt) {
+        // `if constexpr`: only one of the two is code.
+        var e = x.a;
+        if (u.tree(e).op == .decl_stmt) {
+            for (u.list(u.tree(e).b)) |d| try variable(l, d);
+            e = u.tree(e).a;
+        }
+        const v = try l.m.tryValue(e) orelse return l.no(e, "this condition is not constant");
+        const yes = v == .int and v.int != 0;
+        l.child = if (yes) 1 else 2;
+        try l.stmt(if (yes) x.b else x.c);
+        return l.leave(depth);
+    }
+    const yes = try l.newBlock();
+    const no = try l.newBlock();
+    const end = try l.newBlock();
+    try condition(l, x.a, yes, no);
+    l.cur = yes;
+    l.child = 1;
+    try l.stmt(x.b);
+    try l.enter(end);
+    l.cur = no;
+    l.child = 2;
+    try l.stmt(x.c);
+    try l.enter(end);
+    return l.leave(depth);
+}
+
+fn before(signed: bool, a: Case, b: Case) bool {
+    return if (signed) a.lo < b.lo else @as(u64, @bitCast(a.lo)) < @as(u64, @bitCast(b.lo));
+}
+
+fn switchStatement(l: *Lower, i: u32, x: *const Tree) Error!void {
+    const u = l.u;
+    const outer = l.m.cleanups.len;
+    l.scope = i;
+    l.child = 0;
+    try l.stmt(x.c);
+    var e = x.a;
+    if (u.tree(e).op == .decl_stmt) {
+        for (u.list(u.tree(e).b)) |d| try variable(l, d);
+        e = u.tree(e).a;
+    }
+    const old = l.beginFull();
+    const v = try l.expr(e);
+    try l.endFull(old);
+    const rep = l.repOf(u.tree(e).ty);
+    if (rep != .int) return l.no(e, "a switch over this type is not supported yet");
+    const from = l.cur;
+    const end = try l.newBlock();
+    var s: Switch = .{ .int = rep.int, .first = l.m.cases.len, .depth = l.m.cleanups.len };
+    defer l.m.cases.len = s.first;
+    const saved = .{ l.switch_, l.break_ };
+    l.switch_ = &s;
+    l.break_ = .{ .block = end, .depth = s.depth };
+    l.cur = try l.newBlock();
+    l.child = 1;
+    try l.stmt(x.b);
+    try l.enter(end);
+    l.switch_ = saved[0];
+    l.break_ = saved[1];
+    // Now all cases are known.
+    const list = l.m.cases.from(s.first);
+    std.mem.sort(Case, list, rep.int.signed, before);
+    for (list, 0..) |c, k| {
+        if (k == 0) continue;
+        const last = list[k - 1].hi;
+        const apart = if (rep.int.signed) last < c.lo else @as(u64, @bitCast(last)) < @as(u64, @bitCast(c.lo));
+        if (!apart) return l.no(i, "two cases of this switch have the same value");
+    }
+    l.cur = from;
+    try dispatch(l, v.v, rep.int, list, if (s.default == none) end else s.default);
+    l.cur = end;
+    return l.leave(outer);
+}
+
+/// Finds the case by halves; `s` is sorted and has no overlaps.
+fn dispatch(l: *Lower, v: V, i: Int, s: []const Case, default: B) Error!void {
+    if (s.len == 0) return l.branch(v, default, default, 0);
+    if (s.len <= 3) {
+        for (s, 0..) |c, k| {
+            const next = if (k + 1 == s.len) default else try l.newBlock();
+            const t = if (c.lo == c.hi) try l.cmp(.eq, i.ty, v, try l.con(i.ty, c.lo)) else blk: {
+                // One comparison for a range.
+                const d = try l.bin(.sub, i.ty, v, try l.con(i.ty, c.lo));
+                break :blk try l.cmp(.ule, i.ty, d, try l.con(i.ty, c.hi -% c.lo));
+            };
+            try l.branch(t, c.block, next, 0);
+            l.cur = next;
+        }
+        return;
+    }
+    const mid = s.len / 2;
+    const lo = try l.newBlock();
+    const hi = try l.newBlock();
+    try l.branch(try l.cmp(if (i.signed) .slt else .ult, i.ty, v, try l.con(i.ty, s[mid].lo)), lo, hi, 0);
+    l.cur = lo;
+    try dispatch(l, v, i, s[0..mid], default);
+    l.cur = hi;
+    try dispatch(l, v, i, s[mid..], default);
+}
+
+// ---- variables ----
+
+fn variable(l: *Lower, d: u32) Error!void {
+    const u = l.u;
+    const x = u.decl(d).*;
+    if (x.kind != .variable or x.flags.@"extern") return;
+    if (x.loc != 0) l.loc = x.loc;
+    if (x.flags.static or x.flags.thread_local) return gen_object.localStatic(l, d);
+    if (u.types.isRef(x.ty)) {
+        const slot = try l.newSlot(8, 8);
+        try l.setLocal(d, .{ .pointer = slot });
+        return begin(l, d, slot);
+    }
+    const z = try l.measure(x.ty);
+    const slot = try l.newSlot(z.size, @max(x.alignment, z.alignment));
+    try l.setLocal(d, .{ .slot = slot });
+    if (x.flags.constexpr and x.x != none and u.types.kind(x.ty) == .array and !lower.needsDestroying(u, x.ty)) {
+        // Its value is known as bytes.
+        const from = try l.global(try l.m.objectOf(x.x));
+        return l.copy(try l.slotRef(slot), from, z.size);
+    }
+    if (x.init != none) try begin(l, d, slot);
+    return l.atEnd(slot, x.ty, d);
+}
+/// Gives variable `d` in `slot` its value. What it refers to lives as long as it does.
+fn begin(l: *Lower, d: u32, slot: u32) Error!void {
+    const x = l.u.decl(d).*;
+    const saved = l.extended;
+    defer l.extended = saved;
+    l.extended = .{};
+    try gen_object.extend(l, x.init, l.u.types.isRef(x.ty));
+    const old = l.beginFull();
+    try l.initialize(x.init, .{ .ref = try l.slotRef(slot), .ty = x.ty });
+    return l.endFull(old);
+}
+
+fn returnStatement(l: *Lower, x: *const Tree) Error!void {
+    const u = l.u;
+    const old = l.beginFull();
+    var v: Value = .none;
+    if (x.a != none) {
+        if (u.types.isRef(l.ret_ty)) {
+            v = .{ .v = try l.address(x.a) };
+        } else if (u.types.kind(l.ret_ty) == .void) {
+            try l.discard(x.a);
+        } else if (l.isObject(l.ret_ty)) {
+            if (l.ret.kind == .pointer) {
+                // It is made where the caller wants it.
+                const to = try l.load(.i64, try l.slotRef(l.ret_slot), false);
+                try l.make(x.a, .{ .p = to }, l.ret_ty.bare());
+            } else {
+                const to = try l.tempFor(l.ret_ty);
+                try l.make(x.a, to, l.ret_ty.bare());
+                if (l.ret.kind != .ignore) v = .{ .at = to };
+            }
+        } else v = try l.expr(x.a);
+    }
+    try l.endFull(old);
+    try l.unwind(0);
+    if (l.epilogue != none) return l.goto(l.epilogue);
+    if (l.g.what == .function and l.returnsThis(l.g.decl)) v = .{ .v = try l.this() };
+    return l.returnValue(v);
+}
+
+// ---- goto ----
+
+fn labelBlock(l: *Lower, d: u32) Error!B {
+    for (l.labels[0..l.nlabels]) |x| if (x.decl == d) return x.block;
+    if (l.nlabels == l.labels.len) return l.fail("a function with so many labels is not supported");
+    const b = try l.newBlock();
+    l.labels[l.nlabels] = .{ .decl = d, .block = b };
+    l.nlabels += 1;
+    return b;
+}
+
+/// The statements around a label, from the body of the function inwards.
+const Path = struct {
+    items: [100]struct { tree: u32, child: u32 } = undefined,
+    len: u32 = 0,
+
+    fn find(w: *Path, u: *unit.Unit, i: u32, label: u32) Error!bool {
+        if (i == none) return false;
+        const x = u.tree(i).*;
+        switch (x.op) {
+            .compound => for (u.list(x.b), 0..) |s, k| if (try w.inside(u, i, @intCast(k), s, label)) return true,
+            .@"if" => return try w.inside(u, i, 1, x.b, label) or try w.inside(u, i, 2, x.c, label),
+            .@"while" => return w.inside(u, i, 1, x.b, label),
+            .do => return w.inside(u, i, 0, x.b, label),
+            .@"for" => return w.inside(u, i, 3, u.list(x.b)[3], label),
+            .range_for => return w.inside(u, i, 2, u.list(x.b)[7], label),
+            .@"switch" => return w.inside(u, i, 1, x.b, label),
+            .case, .default => return w.find(u, x.c, label),
+            .label => return x.a == label or try w.find(u, x.c, label),
+            else => {},
+        }
+        return false;
+    }
+    fn inside(w: *Path, u: *unit.Unit, tree: u32, child: u32, s: u32, label: u32) Error!bool {
+        if (w.len == w.items.len) return u.fail(u.tree(tree).loc, "statements inside of each other this deep are not supported with goto", none);
+        w.items[w.len] = .{ .tree = tree, .child = child };
+        w.len += 1;
+        if (try w.find(u, s, label)) return true;
+        w.len -= 1;
+        return false;
+    }
+};
+
+fn gotoStatement(l: *Lower, i: u32, d: u32) Error!void {
+    const u = l.u;
+    var w: Path = .{};
+    if (!try w.find(u, l.body, d)) return l.no(i, "the label is not in the body of this function");
+    // What was made in blocks around both, before the label, lives on.
+    var depth: u32 = 0;
+    const list = l.m.cleanups.slice();
+    while (depth < list.len) : (depth += 1) {
+        const c = list[depth];
+        const stays = for (w.items[0..w.len]) |p| {
+            if (p.tree == c.scope and c.child < p.child) break true;
+        } else false;
+        if (!stays) break;
+    }
+    for (w.items[0..w.len]) |p| {
+        const x = u.tree(p.tree).*;
+        switch (x.op) {
+            .compound => for (u.list(x.b)[0..p.child]) |s| try passes(l, i, s, depth),
+            .@"if", .@"while" => try passes(l, i, x.a, depth),
+            .@"for" => for (u.list(x.b)[0..2]) |s| try passes(l, i, s, depth),
+            .range_for => {
+                const xs = u.list(x.b);
+                try passes(l, i, xs[0], depth);
+                for ([_]u32{ xs[1], xs[2], xs[3], xs[6] }) |v| try alive(l, i, v, depth);
+            },
+            .@"switch" => for ([_]u32{ x.a, x.c }) |s| try passes(l, i, s, depth),
+            else => {},
+        }
+    }
+    try l.unwind(depth);
+    return l.goto(try labelBlock(l, d));
+}
+/// The variables of statement `i` must be there when a jump lands behind it.
+fn passes(l: *Lower, jump: u32, i: u32, depth: u32) Error!void {
+    if (i == none) return;
+    const u = l.u;
+    var e = i;
+    while (u.tree(e).op == .label) e = u.tree(e).c;
+    if (u.tree(e).op != .decl_stmt) return;
+    for (u.list(u.tree(e).b)) |d| try alive(l, jump, d, depth);
+}
+fn alive(l: *Lower, jump: u32, d: u32, depth: u32) Error!void {
+    const u = l.u;
+    const x = u.decl(d);
+    if (x.kind != .variable or x.flags.static or x.flags.thread_local or u.types.isRef(x.ty) or !lower.needsDestroying(u, x.ty)) return;
+    for (l.m.cleanups.items[0..depth]) |c| if (c.decl == d) return;
+    return l.no(jump, jumps_past);
+}

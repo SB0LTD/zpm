@@ -18,6 +18,7 @@ const template = @import("template.sig");
 const traits = @import("traits.sig");
 const deduce = @import("deduce.sig");
 const constant = @import("constant.sig");
+const layout = @import("layout.sig");
 const check = @import("check.sig");
 
 const none = base.none;
@@ -723,6 +724,10 @@ pub const Constructing = struct {
     nested: bool = false,
     /// `T x = y`: conversion functions of y have been looked at.
     converting: bool = false,
+    /// `T()`: without a constructor of the program's the object is zero.
+    value: bool = false,
+    /// It is a base: its class may be abstract.
+    base: bool = false,
 };
 
 /// The constructor of `class` for these arguments, or none (also when it is ambiguous).
@@ -769,7 +774,10 @@ pub fn construct(p: *Parser, ty: Type, args: []const u32, how: Constructing, whe
     const class = u.classType(ty).?;
     const c = u.classOf(class);
     if (!c.complete) try template.complete(p, class, where);
-    if (c.abstract) return p.failAt(where, "'{s}' has pure virtual functions: there are no objects of it", u.decl(class).name);
+    if (c.abstract and !how.base) return p.failAt(where, "'{s}' has pure virtual functions: there are no objects of it", u.decl(class).name);
+    if (how.braces and traits.initializerListOf(p, class) != null and !(args.len == 1 and u.tree(args[0]).ty.sameBare(ty))) {
+        return listTo(p, try p.make(.{ .op = .braced, .b = try u.makeList(args), .loc = where, .ty = .basic(.braced) }), ty.bare());
+    }
     if (how.braces and c.aggregate) {
         const same = args.len == 1 and u.tree(args[0]).op != .braced and u.tree(args[0]).op != .designated and (try sequence(p, args[0], ty.bare(), .{ .user = false })).good();
         if (!same) return aggregate(p, ty, args, where);
@@ -777,13 +785,13 @@ pub fn construct(p: *Parser, ty: Type, args: []const u32, how: Constructing, whe
     if (how.braces and args.len == 0) {
         // `T{}` calls the default constructor even when a list constructor exists.
         const f = try classes.special(p, class, .default_constructor);
-        if (f != none and !u.funcOf(f).deleted) return constructed(p, f, ty, &.{}, where, true);
+        if (f != none and !u.funcOf(f).deleted) return constructed(p, f, ty, &.{}, where, how);
     }
     const r = try chooseConstructor(p, class, args, how, where);
     switch (r) {
         .decl => |f| {
             if (u.funcOf(f).deleted) return p.failAt(where, "this constructor of '{s}' is deleted", u.decl(class).name);
-            return constructed(p, f, ty, args, where, how.braces);
+            return constructed(p, f, ty, args, where, how);
         },
         .ambiguous => return p.failAt(where, "more than one constructor of '{s}' fits", u.decl(class).name),
         else => {},
@@ -793,8 +801,9 @@ pub fn construct(p: *Parser, ty: Type, args: []const u32, how: Constructing, whe
     return p.failAt(where, "no constructor of '{s}' takes these arguments", u.decl(class).name);
 }
 
-fn constructed(p: *Parser, f: u32, ty: Type, args: []const u32, where: u32, braces: bool) Error!u32 {
+fn constructed(p: *Parser, f: u32, ty: Type, args: []const u32, where: u32, how: Constructing) Error!u32 {
     const u = p.u;
+    const braces = how.braces;
     // The list constructor gets the whole list.
     const ps = u.types.params_of(u.decl(f).ty);
     if (braces and ps.len != 0 and args.len != 0) if (u.classType(u.types.deref(ps[0]))) |k| if (traits.initializerListOf(p, k) != null) {
@@ -802,15 +811,17 @@ fn constructed(p: *Parser, f: u32, ty: Type, args: []const u32, where: u32, brac
         if (!direct) {
             const whole = try p.make(.{ .op = .braced, .b = try u.makeList(args), .loc = where, .ty = .basic(.braced) });
             const l = try arguments(p, f, u.decl(f).ty, &.{whole}, where);
-            return finish(p, f, ty, l, where);
+            return finish(p, f, ty, l, where, false);
         }
     };
     if (braces) for (args, 0..) |a, i| if (i < ps.len) try refuseNarrowing(p, a, u.types.params_of(u.decl(f).ty)[i]);
-    return finish(p, f, ty, try arguments(p, f, u.decl(f).ty, args, where), where);
+    // [dcl.init.general]: zero first, unless the program wrote the constructor.
+    const zeroed = args.len == 0 and (braces or how.value) and u.funcOf(f).synthesized and u.funcOf(f).defaulted;
+    return finish(p, f, ty, try arguments(p, f, u.decl(f).ty, args, where), where, zeroed);
 }
-fn finish(p: *Parser, f: u32, ty: Type, args: u32, where: u32) Error!u32 {
+fn finish(p: *Parser, f: u32, ty: Type, args: u32, where: u32, zeroed: bool) Error!u32 {
     check.want(p, f);
-    return p.make(.{ .op = .construct, .a = f, .b = args, .ty = ty.bare(), .loc = where, .flags = .{ .checked = true } });
+    return p.make(.{ .op = .construct, .a = f, .b = args, .ty = ty.bare(), .loc = where, .flags = .{ .checked = true, .alt = zeroed } });
 }
 
 // ---- aggregates ----
@@ -835,14 +846,21 @@ fn fill(p: *Parser, ty: Type, c: *Cursor, where: u32) Error!u32 {
         var n: u64 = 0;
         while (n < len and c.i < c.items.len) : (n += 1) _ = try u.stack.add(try next(p, of, c, where));
         const whole = if (u.types.node(ty).flags.unknown) try u.types.array(of, n) else ty;
-        return p.make(.{ .op = .braced, .b = try u.popList(mark), .ty = whole, .loc = where, .flags = .{ .checked = true } });
+        const l = try u.popList(mark);
+        // The elements that are not given are made from `{}`.
+        var rest: u32 = none;
+        if (n < len and !u.types.node(ty).flags.unknown and u.classType(u.types.cvOf(of)) != null) {
+            var nothing: Cursor = .{ .items = &.{} };
+            rest = if (u.classType(of) != null) try construct(p, of, &.{}, .{ .braces = true }, where) else try fill(p, of, &nothing, where);
+        }
+        return p.make(.{ .op = .braced, .b = l, .c = rest, .ty = whole, .loc = where, .flags = .{ .checked = true } });
     }
     const class = u.classType(ty).?;
     const k = u.classOf(class).*;
     const designated = c.i < c.items.len and u.tree(c.items[c.i]).op == .designated;
     for (0..k.nbases) |i| {
         const b = u.bases.items[k.bases + i];
-        const e = if (c.i < c.items.len and !designated) try next(p, b.ty, c, where) else none;
+        const e = if (c.i < c.items.len and !designated) try next(p, b.ty, c, where) else try construct(p, b.ty, &.{}, .{ .braces = true }, where);
         _ = try u.stack.add(e);
     }
     var used: u32 = 0;
@@ -887,8 +905,22 @@ fn next(p: *Parser, ty: Type, c: *Cursor, where: u32) Error!u32 {
         if (!whole) return fill(p, ty, c, where);
     }
     c.i += 1;
+    if (k == .array and x.op == .string) return string(p, e, ty, where);
     if (x.op != .braced and k != .array) try refuseNarrowing(p, e, ty);
     return into(p, e, ty, .{});
+}
+
+/// A string as the initializer of an array of characters: the tree of the string itself.
+pub fn string(p: *Parser, e: u32, ty: Type, where: u32) Error!u32 {
+    const u = p.u;
+    const t = &u.types;
+    const x = u.tree(e);
+    const a = t.node(ty).a.bare();
+    const b = t.node(x.ty).a.bare();
+    const bytes = t.kind(a) == .schar or t.kind(a) == .uchar or t.kind(a) == .char;
+    if (a != b and !(bytes and (t.kind(b) == .char or t.kind(b) == .char8))) return p.failAt(where, "the string has characters of another kind", none);
+    if (!t.node(ty).flags.unknown and t.arrayLen(ty) < x.b / (try layout.sizeOf(u, a, where)).size + 1) return p.failAt(where, "the string does not fit the array", none);
+    return e;
 }
 
 fn isCharacter(p: *const Parser, t: Type) bool {
@@ -1013,7 +1045,7 @@ fn listTo(p: *Parser, e: u32, target: Type) Error!u32 {
     }
     if (t.kind(r) == .array) {
         // `{"text"}`
-        if (xs.len == 1 and u.tree(xs[0]).op == .string and isCharacter(p, t.node(r).a)) return into(p, xs[0], target, .{});
+        if (xs.len == 1 and u.tree(xs[0]).op == .string and isCharacter(p, t.node(r).a)) return string(p, xs[0], r, x.loc);
         return aggregate(p, r, xs, x.loc);
     }
     if (xs.len == 0) return zero(p, r, x.loc);
@@ -1028,7 +1060,7 @@ pub fn zero(p: *Parser, ty: Type, where: u32) Error!u32 {
     const v = ty.bare();
     if (t.isInteger(v) or t.kind(v) == .enum_) return exprs.integer(p, where, 0, v);
     if (t.isFloat(v)) return p.make(.{ .op = .real, .a = try p.u.reals.add(0), .ty = v, .loc = where, .flags = .{ .checked = true } });
-    if (t.kind(v) == .array) return p.make(.{ .op = .braced, .b = try p.u.makeList(&.{}), .ty = v, .loc = where, .flags = .{ .checked = true } });
+    if (t.kind(v) == .array) return aggregate(p, v, &.{}, where);
     if (t.kind(v) == .void) return p.failAt(where, "a value of type void is needed", none);
     const e = try p.make(.{ .op = .null_ptr, .ty = .basic(.nullptr), .loc = where, .flags = .{ .checked = true } });
     return if (t.kind(v) == .nullptr) e else implicit(p, e, v);
