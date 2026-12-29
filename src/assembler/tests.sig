@@ -759,3 +759,67 @@ test "s390x" {
     _ = try whole("f: .cfi_startproc; stmg %r11,%r15,88(%r15); .cfi_offset %r14,-48; aghi %r15,-160; .cfi_def_cfa_offset 320; jne f; brasl %r14,g@PLT; br %r14; .cfi_endproc; .align 8; x: .quad f", z64);
     for ([_][]const u8{ "lgr %r1", "lgr %r16,%r1", "la %r1,4096(%r2)", "aghi %r1,40000", "j .+1", "mvc 0(257,%r1),0(%r2)", "vl %v0,0(%r1)" }) |x| try refused(x, z64);
 }
+
+const mips32: Target = .{ .arch = .mips, .format = .elf };
+const mips32el: Target = .{ .arch = .mipsel, .format = .elf };
+const mips64: Target = .{ .arch = .mips64, .format = .elf };
+
+test "MIPS" {
+    const all = [_]struct { []const u8, []const u8 }{
+        .{ "addiu $sp,$sp,-32", "\x27\xbd\xff\xe0" },
+        .{ "move $fp,$zero", "\x00\x00\xf0\x25" },
+        .{ "jr $ra", "\x03\xe0\x00\x08\x00\x00\x00\x00" },
+        .{ ".set noreorder; jr $31", "\x03\xe0\x00\x08" },
+        .{ ".set mips32r6; jr $ra", "\x03\xe0\x00\x09\x00\x00\x00\x00" },
+        .{ "and $sp,-8", "\x24\x01\xff\xf8\x03\xa1\xe8\x24" },
+        .{ "subu $sp,$sp,16", "\x27\xbd\xff\xf0" },
+        .{ "lw $t9,0($sp)", "\x8f\xb9\x00\x00" },
+        .{ "jalr $t9", "\x03\x20\xf8\x09\x00\x00\x00\x00" },
+        .{ "beq $a3,$zero,.+8", "\x10\xe0\x00\x01\x00\x00\x00\x00" },
+        .{ "bal .+12", "\x04\x11\x00\x02\x00\x00\x00\x00" },
+        .{ "li $v0,4120", "\x24\x02\x10\x18" },
+        .{ "li $2,0x12345678", "\x3c\x02\x12\x34\x34\x42\x56\x78" },
+        .{ "syscall", "\x00\x00\x00\x0c" },
+        .{ "break", "\x00\x00\x00\x0d" },
+        .{ "ll $2,0($4)", "\xc0\x82\x00\x00" },
+        .{ "sc $2,($4)", "\xe0\x82\x00\x00" },
+        .{ "sync", "\x00\x00\x00\x0f" },
+        .{ "mul $2,$4,$5", "\x70\x85\x10\x02" },
+        .{ "add.d $f0,$f12,$f14", "\x46\x2e\x60\x00" },
+        .{ "c.olt.d $f12,$f14", "\x46\x2e\x60\x34" },
+        .{ "rdhwr $3,$29", "\x7c\x03\xe8\x3b" },
+        .{ "sw $4,0x12344($5)", "\x3c\x01\x00\x01\x00\x25\x08\x21\xac\x24\x23\x44" },
+        .{ "div $2,$4,$5", "\x00\x05\x01\xf4\x00\x85\x00\x1a\x00\x00\x10\x12" },
+        .{ ".word 1; .half 2; .byte 3", "\x00\x00\x00\x01\x00\x02\x03" },
+    };
+    for (all) |x| try expectBytes(x[1], x[0], mips32);
+    try expectBytes("\xe0\xff\xbd\x27", "addiu $sp,$sp,-32", mips32el);
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "daddiu $sp,$sp,-16", "\x67\xbd\xff\xf0" },
+        .{ "sd $gp,0($sp)", "\xff\xbc\x00\x00" },
+        .{ "dli $2,0x123456789", "\x3c\x02\x00\x01\x34\x42\x23\x45\x00\x02\x14\x38\x34\x42\x67\x89" },
+        .{ "dext $2,$3,0,32", "\x7c\x62\xf8\x03" },
+        .{ "dsll $2,$2,40", "\x00\x02\x12\x3c" },
+        .{ "move $t0,$a4", "\x01\x00\x60\x25" },
+    }) |x| try expectBytes(x[1], x[0], mips64);
+    try expectKinds(&.{
+        .{ "lui $2,%hi(x)", 5, 0 },
+        .{ "lw $2,%lo(x+4)($2)", 6, 4 },
+        .{ "jal x", 4, 0 },
+        .{ "b x", 10, -4 },
+        .{ ".word x", 2, 0 },
+        .{ ".gpword x", 12, 0 },
+        .{ "lw $25,%call16(x)($gp)", 11, 0 },
+        .{ ".set noreorder; .abicalls; jal x", 19, 0 },
+        .{ ".word x-.", 248, 0 },
+    }, mips32);
+    try expectKinds(&.{
+        .{ "lui $28,%hi(%neg(%gp_rel(f)))", 0x05_18_07, 0 },
+        .{ "daddiu $28,$28,%lo(%neg(%gp_rel(f)))", 0x06_18_07, 0 },
+        .{ ".gpdword x", 0x12_0c, 0 },
+        .{ "ld $2,%got_page(x)($gp)", 20, 0 },
+        .{ ".dword x", 18, 0 },
+    }, mips64);
+    _ = try whole(".set noreorder; .ent f; f: .frame $sp,0,$ra; .cfi_startproc; .cpload $25; addiu $sp,$sp,-32; .cfi_def_cfa_offset 32; sw $31,28($sp); .cfi_offset $31,-4; .set reorder; bnez $4,f; blt $4,$5,f; jr $31; .cfi_endproc; .end f; .set pic,1; .align 3; x: .dword 1", mips32);
+    for ([_][]const u8{ "addu $1", "addu $2,$3,$32", "addiu $2,$3,40000", "daddu $2,$2,$2", ".set noat; blt $2,$3,.", "seleqz $2,$3,$4", "ll $2,x-y($2)", "lw $2,%hi(%lo(x))($2)" }) |x| try refused(x, mips32);
+}

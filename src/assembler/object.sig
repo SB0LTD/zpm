@@ -162,6 +162,7 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
         .arm, .thumb => 40,
         .riscv64, .riscv32 => 243,
         .s390x => 22,
+        .mips, .mipsel, .mips64, .mips64el => 8,
     };
     const word: usize = if (wide) 8 else 4;
     const n = out.sections.len;
@@ -328,7 +329,11 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
             };
             if (wide) {
                 try w.int(u64, r.offset);
-                try w.int(u64, (@as(u64, symbol) << 32) | r.kind);
+                if (target.arch == .mips64el) {
+                    // The number of the symbol, one more, and three kinds, the first one last.
+                    try w.int(u32, symbol);
+                    try w.int(u32, @byteSwap(r.kind));
+                } else try w.int(u64, (@as(u64, symbol) << 32) | r.kind);
                 try w.int(i64, r.addend);
             } else {
                 if (symbol >= (1 << 24) or r.kind > 255) return error.Unsupported;

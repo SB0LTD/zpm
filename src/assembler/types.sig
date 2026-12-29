@@ -20,22 +20,32 @@ pub const Arch = enum {
     riscv64,
     riscv32,
     s390x,
+    mips,
+    mipsel,
+    mips64,
+    mips64el,
 
     pub fn is64(a: Arch) bool {
         return switch (a) {
-            .x86_64, .aarch64, .riscv64, .s390x => true,
+            .x86_64, .aarch64, .riscv64, .s390x, .mips64, .mips64el => true,
             else => false,
         };
     }
     /// The most significant byte of a number comes first.
     pub fn isBig(a: Arch) bool {
-        return a == .s390x;
+        return a == .s390x or a == .mips or a == .mips64;
     }
     pub fn isX86(a: Arch) bool {
         return a == .x86_64 or a == .x86;
     }
     pub fn isArm32(a: Arch) bool {
         return a == .arm or a == .thumb;
+    }
+    pub fn isMips(a: Arch) bool {
+        return switch (a) {
+            .mips, .mipsel, .mips64, .mips64el => true,
+            else => false,
+        };
     }
     pub fn isRiscv(a: Arch) bool {
         return a == .riscv64 or a == .riscv32;
@@ -74,6 +84,8 @@ pub const Options = struct {
     target: Target,
     /// x86: start as after `.intel_syntax noprefix`.
     intel: bool = false,
+    /// MIPS: release 6, whose words are other ones.
+    release6: bool = false,
     include: ?Include = null,
 };
 

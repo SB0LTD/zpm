@@ -152,6 +152,7 @@ pub fn parse(text: []const u8, arch: Arch, diag: *Diag) Error!Constraint {
                 .aarch64 => armLetter(a, text[i..]),
                 .riscv64, .riscv32 => riscvLetter(a, text[i..]),
                 .s390x => zLetter(a, text[i..]),
+                .mips, .mipsel, .mips64, .mips64el => mipsLetter(a, text[i..]),
                 else => 0,
             };
             if (used == 0) return fail(diag, "unknown constraint '{s}'", .{text});
@@ -185,6 +186,8 @@ fn allGeneral(arch: Arch) u32 {
         .riscv64, .riscv32 => 0xffff_ffe2,
         // r0 is no base of an address, r15 the stack pointer.
         .s390x => 0x7ffe,
+        // $0, $at, $26 to $29 have their uses.
+        .mips, .mipsel, .mips64, .mips64el => 0xc3ff_fffc,
         else => 0,
     };
 }
@@ -296,6 +299,30 @@ fn riscvLetter(a: *Alternative, t: []const u8) usize {
     return 1;
 }
 
+fn mipsLetter(a: *Alternative, t: []const u8) usize {
+    switch (t[0]) {
+        'd', 'y' => a.registers.general |= 0xc3ff_fffc,
+        'c' => a.registers.general |= 1 << 25,
+        'v' => a.registers.general |= 1 << 3,
+        'f' => a.registers.vector |= 0xffff_ffff,
+        'R' => a.memory = true,
+        'I' => a.immediate = range(-0x8000, 0x7fff),
+        'J' => a.immediate = range(0, 0),
+        'K' => a.immediate = range(0, 0xffff),
+        'N' => a.immediate = range(-0xffff, -1),
+        'O' => a.immediate = range(-0x4000, 0x3fff),
+        'P' => a.immediate = range(1, 0xffff),
+        'Z' => {
+            // ZC: an address for `ll` and `sc`.
+            if (t.len < 2 or t[1] != 'C') return 0;
+            a.memory = true;
+            return 2;
+        },
+        else => return 0,
+    }
+    return 1;
+}
+
 fn zLetter(a: *Alternative, t: []const u8) usize {
     switch (t[0]) {
         'a' => a.registers.general |= 0x7ffe,
@@ -344,6 +371,11 @@ pub fn byName(name: []const u8, arch: Arch) ?Registers {
         },
         .riscv64, .riscv32 => {
             const n = @import("riscv.sig").dwarf(name) orelse return null;
+            const bit = @as(u32, 1) << @intCast(n & 31);
+            return if (n < 32) .{ .general = bit } else .{ .vector = bit };
+        },
+        .mips, .mipsel, .mips64, .mips64el => {
+            const n = @import("mips.sig").register(name, arch.is64()) orelse return null;
             const bit = @as(u32, 1) << @intCast(n & 31);
             return if (n < 32) .{ .general = bit } else .{ .vector = bit };
         },

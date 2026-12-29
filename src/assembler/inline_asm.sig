@@ -45,6 +45,8 @@ pub const Options = struct {
     style: Style = .gcc,
     /// x86: the intel half of `{att|intel}`, and operands in that syntax.
     intel: bool = false,
+    /// MIPS: release 6.
+    release6: bool = false,
     /// Instead of `%=`: another number for each expansion.
     unique: u32 = 0,
 };
@@ -63,7 +65,7 @@ pub fn assembleInline(template: []const u8, operands: []const Operand, o: Option
     const text = try expand(template, operands, o, mem, diag);
     const rest = std.mem.alignForward(usize, text.len, 16);
     if (rest >= mem.len) return error.NoSpace;
-    var a = try core.init(.{ .target = o.target, .intel = o.intel }, @alignCast(mem[rest..]), diag);
+    var a = try core.init(.{ .target = o.target, .intel = o.intel, .release6 = o.release6 }, @alignCast(mem[rest..]), diag);
     a.loose = true;
     try a.run(text, true);
     return a.finish();
@@ -187,6 +189,7 @@ const Expander = struct {
                 .aarch64 => try x.armOperand(q, m),
                 .riscv64, .riscv32 => try x.riscvOperand(q, m),
                 .s390x => try x.zOperand(q, m),
+                .mips, .mipsel, .mips64, .mips64el => try x.mipsOperand(q, m),
                 else => return x.fail("inline assembly for this processor is not supported", .{}),
             }
         }
@@ -407,6 +410,47 @@ const Expander = struct {
             .mem => |mem| {
                 if (m != 0 or mem.index.len > 0 or mem.base.len == 0 or mem.symbol.len > 0) return x.fail("this address is not supported", .{});
                 try x.print("{d}({s})", .{ mem.disp, mem.base });
+            },
+        }
+    }
+
+    // ----------------------------------------------------------------- MIPS
+
+    fn mipsOperand(x: *Expander, q: *const Operand, m: u8) Error!void {
+        switch (q.value) {
+            .label => |name| try x.put(name),
+            .imm => |v| switch (m) {
+                0 => try x.print("{d}", .{v}),
+                'z' => if (v == 0) try x.put("$0") else try x.print("{d}", .{v}),
+                'x' => try x.print("{d}", .{v & 0xffff}),
+                'd' => try x.print("{d}", .{v}),
+                'm' => try x.print("{d}", .{v -% 1}),
+                else => return x.fail("a number has no modifier '{c}'", .{m}),
+            },
+            .symbol => |s| try x.symbol(s.name, s.addend),
+            .reg => |name| {
+                const wide = x.o.target.arch.is64();
+                const n = @import("mips.sig").register(name, wide) orelse return x.fail("'{s}' is not a register", .{name});
+                switch (m) {
+                    0, 'z' => try x.put(name),
+                    // The parts of a number in two registers.
+                    'D' => try x.print("${d}", .{n + 1}),
+                    'L' => try x.print("${d}", .{n + @intFromBool(x.o.target.arch.isBig())}),
+                    'M' => try x.print("${d}", .{n + @intFromBool(!x.o.target.arch.isBig())}),
+                    else => return x.fail("a register has no modifier '{c}'", .{m}),
+                }
+            },
+            .mem => |mem| {
+                if (mem.index.len > 0 or mem.base.len == 0 or mem.symbol.len > 0) return x.fail("this address is not supported", .{});
+                const big = x.o.target.arch.isBig();
+                const more: i64 = switch (m) {
+                    0 => 0,
+                    'D' => 4,
+                    'L' => if (big) 4 else 0,
+                    'M' => if (big) 0 else 4,
+                    else => return x.fail("a place in memory has no modifier '{c}'", .{m}),
+                };
+                try x.print("{d}({s})", .{ mem.disp + more, mem.base });
             },
         }
     }

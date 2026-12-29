@@ -14,6 +14,7 @@ const x86 = @import("x86.sig");
 const arm64 = @import("arm64.sig");
 const riscv = @import("riscv.sig");
 const s390x = @import("s390x.sig");
+const mips = @import("mips.sig");
 const cfi = @import("cfi.sig");
 const lines = @import("lines.sig");
 
@@ -125,6 +126,23 @@ pub const Mod = enum(u8) {
     tls_gd_pcrel_hi,
     // s390x
     gotent,
+    // MIPS, with `hi`, `lo` and others from above
+    higher,
+    highest,
+    call16,
+    got_disp,
+    got_page16,
+    got_ofst,
+    got_hi,
+    got_lo,
+    call_hi,
+    call_lo,
+    gp_rel,
+    /// %hi(%neg(%gp_rel(x)))
+    gp_neg_hi,
+    gp_neg_lo,
+    dtprel_hi,
+    dtprel_lo,
 };
 
 const mod_names = [_]struct { []const u8, Mod }{
@@ -245,6 +263,11 @@ pub const Fix = enum(u8) {
     z_disp20,
     z_imm16,
     z_imm32,
+    // MIPS; aux of m_16: the number has no sign
+    m_pc16,
+    m_pc26,
+    m_26,
+    m_16,
 
     pub fn relative(f: Fix) bool {
         return switch (f) {
@@ -253,6 +276,7 @@ pub const Fix = enum(u8) {
             .a_adrp, .a_adr, .a_b26, .a_bl26, .a_b19, .a_b14, .a_ldr19 => true,
             .r_branch, .r_jal, .r_call, .r_pcrel_hi20 => true,
             .z_pc16dbl, .z_pc32dbl => true,
+            .m_pc16, .m_pc26 => true,
             else => false,
         };
     }
@@ -537,6 +561,7 @@ pub const Asm = struct {
     code32: bool,
     x86_prefix: x86.Prefixes = .{},
     rv_compressed: bool = false,
+    mips: mips.State = .{},
     /// `.L` labels that are not defined stay undefined symbols: the text of one inline `asm`.
     loose: bool = false,
     /// After `.option pic`: `la` goes through the GOT.
@@ -717,6 +742,8 @@ pub const Asm = struct {
             if (a.findMacro(w)) |m| return a.expandMacro(m, &l);
             if (w[0] == '.' and w.len > 1) {
                 if (isConditional(w)) return directives.condition(a, w, &l, true);
+                // Its `.set` and `.end` are others.
+                if (a.arch().isMips() and try mips.directive(a, w, &l)) return;
                 if (try directives.run(a, s, w, &l)) return;
                 if (a.arch() == .aarch64 and try arm64.directive(a, w, &l)) return;
                 if (a.arch().isRiscv() and try riscv.directive(a, w, &l)) return;
@@ -752,6 +779,7 @@ pub const Asm = struct {
             .aarch64 => try arm64.instruction(a, w, l),
             .riscv64, .riscv32 => try riscv.instruction(a, w, l),
             .s390x => try s390x.instruction(a, w, l),
+            .mips, .mipsel, .mips64, .mips64el => try mips.instruction(a, w, l),
             .arm, .thumb => return a.unsupported("32-bit ARM instructions are not supported by this assembler yet", .{}),
         }
         if (!l.done()) return a.fail("unexpected '{s}' after the instruction", .{l.rest()});
@@ -2224,6 +2252,7 @@ pub const Asm = struct {
             .aarch64 => try arm64.relocation(a, kind, v.mod, a.aux_now),
             .riscv64, .riscv32 => try riscv.relocation(a, kind, v.mod),
             .s390x => try s390x.relocation(a, kind, v.mod),
+            .mips, .mipsel, .mips64, .mips64el => try mips.relocation(a, kind, v.mod),
             else => return a.unsupported("no relocations for this processor", .{}),
         } };
     }
@@ -2234,6 +2263,7 @@ pub const Asm = struct {
             .aarch64 => arm64.dataReloc(a, kind, mod),
             .riscv64, .riscv32 => riscv.dataReloc(a, kind, mod),
             .s390x => s390x.dataReloc(a, kind, mod),
+            .mips, .mipsel, .mips64, .mips64el => mips.dataReloc(a, kind, mod),
             else => a.unsupported("no relocations for this processor", .{}),
         };
     }
@@ -2356,6 +2386,7 @@ pub const Asm = struct {
                 .aarch64 => try arm64.patch(a, f, b, x, mod),
                 .riscv64, .riscv32 => try riscv.patch(a, f, b, x, mod),
                 .s390x => try s390x.patch(a, f, b, x, mod),
+                .mips, .mipsel, .mips64, .mips64el => try mips.patch(a, f, b, x, mod),
                 else => return a.fail("the value cannot be put here", .{}),
             },
         }
@@ -2505,7 +2536,7 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
         .arena = .{ .buf = mem },
         .diag = diag,
         .comment = switch (t.arch) {
-            .x86_64, .x86, .riscv64, .riscv32, .s390x => '#',
+            .x86_64, .x86, .riscv64, .riscv32, .s390x, .mips, .mipsel, .mips64, .mips64el => '#',
             .aarch64 => if (t.format == .macho) ';' else 0,
             .arm, .thumb => '@',
         },
@@ -2515,6 +2546,11 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
     };
     if (t.format == .macho and (t.arch == .x86)) return a.unsupported("32-bit Mach-O is not supported", .{});
     if (t.format != .elf and t.arch == .s390x) return a.unsupported("s390x has only ELF", .{});
+    if (t.arch.isMips()) {
+        if (t.format != .elf) return a.unsupported("MIPS has only ELF", .{});
+        a.flags = mips.flags(t.arch, o.release6);
+        a.mips.now.six = o.release6;
+    }
     if (t.format != .elf and t.arch.isRiscv()) return a.unsupported("RISC-V has only ELF", .{});
     try directives.start(&a);
     return a;
