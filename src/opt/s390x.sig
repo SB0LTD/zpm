@@ -79,7 +79,8 @@ pub const Config = struct {
 };
 const Conf = Config;
 
-/// Everything after the machine-independent passes. `sink` has label(block) and inst(M).
+/// Everything after the machine-independent passes. `sink` has label(block) and inst(M), and may
+/// have frame(Unwind.Op).
 pub fn generate(f: *Func, s: *Scratch, conf: Config, sink: anytype) !void {
     try select(f, s, conf);
     const r = try ra.For(Target).run(f, s, conf);
@@ -841,18 +842,35 @@ fn E(comptime Sink: type) type {
             return .{ .mem = .{ .base = base, .disp = @intCast(area + n + @as(u32, if (ty == .f32) 4 else 0)) } };
         }
 
+        /// For whoever finds the way back up the stack: `Code.unwind`. A sink need not listen.
+        fn frame(e: *Self, op: Unwind.Op) !void {
+            const S = switch (@typeInfo(Sink)) {
+                .pointer => |p| p.child,
+                else => Sink,
+            };
+            if (@hasDecl(S, "frame")) if (!e.conf.naked) try e.sink.frame(op);
+        }
         fn enter(e: *Self) !void {
             const lo: u8 = if (e.conf.varargs) a0 else e.first;
             if (lo < 16) try e.out(.{ .op = .stmg, .d = lo, .c = sp, .a = sp, .imm = 8 * @as(i64, lo) });
+            for (e.first..16) |g| try e.frame(.{ .saved = .{ .reg = @intCast(g), .off = 8 * @as(i64, @intCast(g)) - area } });
             if (e.conf.varargs and e.conf.floats) for (0..4) |k| {
                 try e.access(.std, @intCast(vec + 2 * k), sp, 0, @intCast(128 + 8 * k));
             };
-            if (e.record) try e.two(.lgr, fp, sp);
+            if (e.record) {
+                try e.two(.lgr, fp, sp);
+                try e.frame(.{ .cfa = .{ .reg = fp, .off = area } });
+            }
             if (e.size != 0) try e.addImm(sp, sp, -e.size);
+            if (e.size != 0 and !e.record) {
+                try e.frame(.{ .cfa = .{ .reg = sp, .off = area + e.size } });
+                if (e.first == 16) try e.frame(.sp);
+            }
             // Zeros into its lowest bits.
             if (e.realign != 0) try e.imm(.nill, sp, 0x1_0000 - @as(i64, e.realign));
             if (e.conf.frame and e.record and e.slots >= area) try e.access(.stg, fp, sp, 0, 0);
             try e.floats(true);
+            for (e.saved, 1..) |g, k| try e.frame(.{ .saved = .{ .reg = g, .off = -8 * @as(i64, @intCast(k)) - area } });
         }
         /// Those a function gives back, at the top of the frame.
         fn floats(e: *Self, save: bool) !void {
@@ -863,7 +881,10 @@ fn E(comptime Sink: type) type {
         }
         /// `last`: the return, or the jump of a tail call.
         fn leave(e: *Self, last: M) !void {
+            const moved = e.record or e.size != 0;
+            if (moved) try e.frame(.remember);
             try e.floats(false);
+            for (e.saved) |g| try e.frame(.{ .restored = g });
             if (e.first < 16) {
                 const at = 8 * @as(i64, e.first);
                 if (e.record) {
@@ -873,7 +894,10 @@ fn E(comptime Sink: type) type {
                     try e.out(.{ .op = .lmg, .d = e.first, .c = sp, .a = sp, .imm = e.size + at });
                 }
             } else if (e.size != 0) try e.addImm(sp, sp, e.size);
+            // The others are still where they were saved: the caller's part of the stack.
+            if (moved) try e.frame(.{ .cfa = .{ .reg = sp, .off = area } });
             try e.out(last);
+            if (moved) try e.frame(.recall);
         }
 
         /// 1 in `d` where the condition code is in `mask`, else 0.
@@ -1495,10 +1519,41 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     }
 }
 
+/// How to undo the frame, from an instruction on. At first the "CFA" is 160 behind r15, and every
+/// register is what the caller left in it.
+pub const Unwind = struct {
+    /// The index of the instruction; `Code.at` has its place.
+    at: u32,
+    op: Op,
+
+    pub const Op = union(enum) {
+        /// The CFA is this register plus `off`.
+        cfa: struct { reg: u8, off: i64 },
+        /// The caller's `reg` is in memory, `off` behind the CFA.
+        saved: struct { reg: u8, off: i64 },
+        /// The caller's r15 is 160 below the CFA. (Otherwise it is saved.)
+        sp,
+        restored: u8,
+        /// Keep all this, and go back to it: behind a return that is not the end.
+        remember,
+        recall,
+    };
+    /// The number of a register in debug information.
+    pub fn dwarf(reg: u8) u8 {
+        if (reg < vec) return reg;
+        const n = reg - vec;
+        // f0, f2, f4, f6, f1, f3, f5, f7, and the same from f8 on.
+        return 16 + (n & 8) + ((n & 7) >> 1) + ((n & 1) << 2);
+    }
+};
+
 /// A sink that makes machine code: a jump that does not reach becomes a long one, a comparison
 /// with a jump the opposite one over a long one. Symbols are left to the caller: `sym` takes
 /// `sym_size` bytes, a call `call_size`, and `refs` says where they are.
 pub const Code = struct {
+    /// Room for what `Unwind` says, no more than there are instructions; empty: nobody asks.
+    unwind: []Unwind = &.{},
+    nu: usize = 0,
     m: []M,
     n: u32 = 0,
     /// Where each instruction begins, and the end; as long as `m` and one more.
@@ -1537,6 +1592,12 @@ pub const Code = struct {
 
     pub const Ref = struct { at: u32, size: u16, m: M };
 
+    pub fn frame(p: *Code, op: Unwind.Op) Error!void {
+        if (p.unwind.len == 0) return;
+        if (p.nu == p.unwind.len) return error.NoSpace;
+        p.unwind[p.nu] = .{ .at = p.n, .op = op };
+        p.nu += 1;
+    }
     pub fn label(p: *Code, b: B) Error!void {
         p.labels[b] = p.n;
     }
