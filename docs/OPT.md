@@ -112,4 +112,5 @@ on memory and on every call. Every program goes through both processors. `sig bu
 - Other processors than x86-64 and ARM64.
 - Vector shifts by amounts that differ; comparisons in vector loops of elements of another size
   than the values they choose; vector loops with more than one block.
-- 128-bit values: the front end splits an integer into two halves. There is no 16-byte atomic.
+- 128-bit values in the IR: the front end splits an integer into two halves. A 16-byte atomic is a call
+  (`Sym.cas16` or compiler_rt).
