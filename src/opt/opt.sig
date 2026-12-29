@@ -16,7 +16,7 @@ pub const loops = @import("loops.sig");
 pub const switches = @import("switches.sig");
 pub const vector = @import("vector.sig");
 pub const split64 = @import("split64.sig");
-pub const softfloat = @import("softfloat.sig");
+pub const softfloat32 = @import("softfloat32.sig");
 pub const select = @import("select.sig");
 pub const regalloc = @import("regalloc.sig");
 pub const emit = @import("emit.sig");
@@ -128,7 +128,7 @@ test {
     _ = switches;
     _ = vector;
     _ = split64;
-    _ = softfloat;
+    _ = softfloat32;
     _ = arm32;
     _ = arm32.as;
     _ = select;

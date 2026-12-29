@@ -32,11 +32,11 @@ pub const Sym = enum(u32) {
     sdiv32,
     udivmod32,
     sdivmod32,
-    // from here on softfloat.sig's `Fn`
+    // from here on softfloat32.sig's `Fn`
     soft = 200,
     _,
 };
-const Soft = opt.softfloat.Fn;
+const Soft = opt.softfloat32.Fn;
 fn number(s: Sym) u32 {
     return @backingInt(s);
 }
@@ -163,8 +163,8 @@ pub const halves: ir.Halves = .{
     .sdiv = .{ .sym = number(.sdiv), .args = four, .ret = back },
     .urem = .{ .sym = number(.urem), .args = four, .ret = .{ Loc.gp(2), Loc.gp(3) } },
     .srem = .{ .sym = number(.srem), .args = four, .ret = .{ Loc.gp(2), Loc.gp(3) } },
-    .from_f32 = .{ .sym = number(.from_f32), .args = .{ Loc.sse(0), none, none, none, none, none }, .ret = back },
-    .from_f64 = .{ .sym = number(.from_f64), .args = .{ Loc.sse(0), none, none, none, none, none }, .ret = back },
+    .from_f32 = .{ .sym = number(.from_f32), .args = four, .ret = back },
+    .from_f64 = .{ .sym = number(.from_f64), .args = four, .ret = back },
     .load = .{ .sym = number(.load), .args = four, .ret = back },
     .store = .{ .sym = number(.store), .args = value, .stack = 8 },
     .swap = .{ .sym = number(.swap), .args = value, .ret = back, .stack = 8 },
@@ -602,7 +602,7 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: arm32.Config, abi: Abi,
                     var words: [6]u32 = undefined;
                     const locs = libraryArgs(i.aux);
                     for (&words, locs) |*w, l| w.* = if (l == none) 0 else @truncate(try c.argument(l, .i32));
-                    if (locs[0] == Loc.sse(0) or hardSoft(i.aux, abi)) {
+                    if (hardSoft(i.aux, abi)) {
                         words[0] = @truncate(c.d[0]);
                         words[1] = @truncate(c.d[0] >> 32);
                     }
@@ -701,8 +701,6 @@ fn hardSoft(sym: u32, abi: Abi) bool {
 }
 fn libraryArgs(sym: u32) [6]u32 {
     return switch (@as(Sym, @fromBackingInt(sym))) {
-        .from_f32 => halves.from_f32.args,
-        .from_f64 => halves.from_f64.args,
         .store => halves.store.args,
         .swap => halves.swap.args,
         .fetchadd => halves.fetchadd.args,
@@ -728,7 +726,7 @@ pub fn checkMachine(mem: []align(16) u8, seed: u64, stats: *testing.Stats, w: ?*
         else => .double,
     };
     const abi: Abi = if (fpu == .none) .soft else ([_]Abi{ .whole, .lower, .upper, .soft })[r.uintLessThan(usize, 4)];
-    var lib: opt.softfloat.Lib = .{ .gp_clobber = 0x500f, .sse_clobber = 0x00ff, .single = fpu == .single, .hard = fpu != .none and abi != .soft };
+    var lib: opt.softfloat32.Lib = .{ .gp_clobber = 0x500f, .sse_clobber = 0x00ff, .single = fpu == .single, .hard = fpu != .none and abi != .soft };
     for (&lib.syms, 0..) |*x, k| x.* = number(.soft) + @as(u32, @intCast(k));
     if (r.boolean()) for ([_]Soft{ .fmin, .fmax, .dmin, .dmax }) |k| {
         lib.syms[@backingInt(k)] = none;
@@ -827,7 +825,7 @@ test "floats arrive and leave in general registers" {
         f.extra[at..][0..3].* = .{ 1, sum, Loc.gp(0) };
         _ = try f.append(b, .{ .op = .ret, .aux = at });
         try opt.cfg.analyze(&f, &s);
-        var lib: opt.softfloat.Lib = .{ .gp_clobber = 0x500f, .single = fpu == .single };
+        var lib: opt.softfloat32.Lib = .{ .gp_clobber = 0x500f, .single = fpu == .single };
         for (&lib.syms, 0..) |*l, k| l.* = number(.soft) + @as(u32, @intCast(k));
         const conf: arm32.Config = .{ .thumb = thumb, .fpu = fpu, .soft = &lib };
         var p: Program = .{

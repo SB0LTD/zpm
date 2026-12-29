@@ -35,7 +35,7 @@ can retry or take another way.
 | `riscv64.sig` | RISC-V, 64 and 32 bits (`Config.rv32`), also with 16 registers and without M: selection, atomics, frame, instructions; a sink that shortens and lengthens branches. No vectors |
 | `riscv64_asm.sig` | RISC-V: encoding, 32 and 16 bits (RV64GC, RV32GC, Zba, Zbb, Zbs) |
 | `split64.sig` | for a processor with registers of 32 bits: 64-bit integers become halves |
-| `softfloat.sig` | ARM without (all) float registers: floats become integers and library calls |
+| `softfloat32.sig` | ARM without (all) float registers: floats become integers and library calls |
 | `arm32.sig` | 32-bit ARM, as A32 (ARMv6 on) and Thumb-2: selection, frame, instructions |
 | `arm32_asm.sig` | 32-bit ARM: encoding of both |
 | `x86_32.sig` | 32-bit x86 with SSE2: selection, what the allocator has to know, frame, instructions; needs `split64.sig` |

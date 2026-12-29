@@ -132,7 +132,7 @@ pub const M = struct {
 pub fn invert(c: Cond) Cond {
     return @fromBackingInt(@intCast(@backingInt(c) ^ 1));
 }
-pub fn cond(cc: ir.Cc, float: bool) Cond {
+pub fn cond(cc: ir.Cc, ordered: bool) Cond {
     // Unordered floats set carry and overflow: `lt` and `le` are "not (greater or equal)" then.
     return switch (cc) {
         .eq => .eq,
@@ -141,10 +141,10 @@ pub fn cond(cc: ir.Cc, float: bool) Cond {
         .sle => .le,
         .sgt => .gt,
         .sge => .ge,
-        .ult => if (float) .lt else .cc,
-        .ule => if (float) .le else .ls,
-        .ugt => if (float) .gt else .hi,
-        .uge => if (float) .ge else .cs,
+        .ult => if (ordered) .lt else .cc,
+        .ule => if (ordered) .le else .ls,
+        .ugt => if (ordered) .gt else .hi,
+        .uge => if (ordered) .ge else .cs,
     };
 }
 
