@@ -185,7 +185,7 @@ pub const Parser = struct {
         const e = for (tools) |*tool| {
             if (eql(tool.name, self.calls[0].name)) break tool.effects;
         } else registry.Effects{ .external = true };
-        if (e.writes or e.runs_code or e.external or e.sends_image) {
+        if (e.writes or e.runs_code or e.external or e.sends_image or e.real_shell) {
             self.count = 0;
             return;
         }

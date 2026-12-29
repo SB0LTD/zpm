@@ -59,6 +59,11 @@ pub const Located = struct {
     target: policy.Target = .{},
     outside: bool = false,
     buf: [1024]u8 = undefined,
+    /// For a command that runs as the person: see `policy.Call`.
+    project: u64 = 0,
+    root: []const u8 = "",
+    inside: bool = true,
+    root_buf: [1024]u8 = undefined,
 };
 pub const Locator = struct {
     ctx: *anyopaque,
@@ -535,14 +540,14 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
         }
 
         fn callOf(self: *const Self, tool: *const Tool, row: *const Row, now: i64) policy.Call {
-            return .{ .chat = self.chat, .tool = tool, .arguments = row.arguments, .target = self.located.target, .outside_grants = self.located.outside, .unattended = self.options.unattended, .now_ms = now };
+            return .{ .chat = self.chat, .tool = tool, .arguments = row.arguments, .target = self.located.target, .outside_grants = self.located.outside, .project = self.located.project, .root = self.located.root, .inside = self.located.inside, .unattended = self.options.unattended, .now_ms = now };
         }
 
         /// The same call earlier in this reply, with nothing in between
         /// that could have changed its answer.
         fn earlier(self: *const Self, row: *const Row, tool: *const Tool) ?*const Row {
             const e = tool.effects;
-            if (!self.options.reuse or tool.beside or tool.screen != .no or e.writes or e.runs_code or e.external or e.sends_image or std.mem.startsWith(u8, tool.name, "task_") or (tool.server == 0 and (std.mem.startsWith(u8, tool.name, "browser_") or std.mem.eql(u8, tool.name, "panel_page")))) return null;
+            if (!self.options.reuse or tool.beside or tool.screen != .no or e.writes or e.runs_code or e.external or e.sends_image or e.real_shell or std.mem.startsWith(u8, tool.name, "task_") or (tool.server == 0 and (std.mem.startsWith(u8, tool.name, "browser_") or std.mem.eql(u8, tool.name, "panel_page")))) return null;
             var i = self.row_at;
             while (i > 0) {
                 i -= 1;
