@@ -28,6 +28,9 @@
 //!   cas              address   new      expected writes `new` if `expected` is there; what was there
 //!   fence            -         -        -        no memory access moves across; imm != 0: in the processor too
 //!   frame            -         -        -        imm 0: the return address, 1: the frame's own
+//!                                                2: the array of argument registers that a function with
+//!                                                variable arguments has stored right below those on the
+//!                                                stack (where the processor's `Config.varargs` asks for it)
 //!   call             target    -        -        extra (see Call); aux: symbol when target is none
 //!   callres          call      -        -        the call's second result
 //!   phi              -         -        -        aux: extra index of the inputs, one per predecessor
@@ -455,9 +458,11 @@ pub const Call = struct {
     ret: [2]u32, // locations; none
     stack_size: u32, // bytes of stack arguments
     noreturn_: u32,
+    /// Bytes of stack arguments that the callee takes off (32-bit x86).
+    pop: u32 = 0,
     nargs: u32,
 
-    pub const words = 7;
+    pub const words = 8;
 };
 
 /// What a 32-bit processor's front end offers for integers of 64 bits (split64.sig).

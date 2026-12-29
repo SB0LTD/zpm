@@ -21,8 +21,10 @@ pub const regalloc = @import("regalloc.sig");
 pub const emit = @import("emit.sig");
 pub const arm64 = @import("arm64.sig");
 pub const arm32 = @import("arm32.sig");
+pub const x86_32 = @import("x86_32.sig");
 pub const print = @import("print.sig");
 pub const testing = @import("testing.sig");
+pub const testing_x86_32 = @import("testing_x86_32.sig");
 pub const testing32 = @import("testing32.sig");
 
 pub const Func = ir.Func;
@@ -122,5 +124,8 @@ test {
     _ = arm64.as;
     _ = print;
     _ = testing;
+    _ = x86_32;
+    _ = x86_32.as;
+    _ = testing_x86_32;
     _ = testing32;
 }
