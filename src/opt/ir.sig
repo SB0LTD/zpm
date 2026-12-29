@@ -535,6 +535,8 @@ pub const Func = struct {
     ptr: Ty = .i64,
     /// For split64.sig.
     halves: ?*const Halves = null,
+    /// A division costs what a multiplication costs: leave it one.
+    cheap_div: bool = false,
 
     pub fn init(s: *Scratch, caps: Caps) Error!Func {
         return .{

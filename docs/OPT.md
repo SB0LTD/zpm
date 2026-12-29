@@ -85,6 +85,8 @@ support traces.
 | `x86_32.sig` | 32-bit x86 with SSE2: selection, what the allocator has to know, frame, instructions; needs `split64.sig` |
 | `x86_32_asm.sig` | 32-bit x86: encoding, short and long jumps, what the linker fills in |
 | `testing_x86_32.sig` | the random functions on a simulated 32-bit x86 |
+| `bpf.sig`, `bpf_asm.sig` | BPF (Solana's sBPF version 3 and the Linux kernel's eBPF): selection for ten registers and two operands, output, encoding, decoding |
+| `softfloat.sig` | processors without floating point: f32 and f64 become integers, their operations calls of compiler_rt |
 
 ## Tests
 
@@ -92,6 +94,7 @@ support traces.
 pass, and once more on a simulated processor after code generation. All must agree on the result,
 on memory and on every call. Every program goes through both processors. `sig build test-opt` runs 300 of them.
 `riscv64_testing.sig` does the same, without vectors, on a simulated RISC-V processor.
+`bpf_testing.sig` does the same for BPF, on the bytes, after the checks of Solana's loader.
 
 ## Not there yet
 

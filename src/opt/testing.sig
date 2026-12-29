@@ -42,7 +42,7 @@ fn put(x: *Val, e: Ty, k: u32, v: u64) void {
     const sh: u6 = @intCast(at % 64);
     x[at / 64] = (x[at / 64] & ~(m << sh)) | ((v & m) << sh);
 }
-fn floatOp(comptime F: type, op: ir.Op, a: F, b: F, c: F) ?F {
+pub fn floatOp(comptime F: type, op: ir.Op, a: F, b: F, c: F) ?F {
     const r = switch (op) {
         .fadd => a + b,
         .fsub => a - b,
@@ -772,7 +772,7 @@ pub const Gen = struct {
                     const o: Ty = if (ty == .f32) .f64 else .f32;
                     return g.add(.{ .op = if (ty == .f32) .fptrunc else .fpext, .ty = ty, .from = o, .a = try g.expr(o, n) });
                 },
-                6 => return g.add(.{ .op = ([_]ir.Op{ .fneg, .fabs, .fsqrt })[g.r.uintLessThan(usize, 3)], .ty = ty, .a = try g.expr(ty, n) }),
+                6 => return g.same(try g.add(.{ .op = ([_]ir.Op{ .fneg, .fabs, .fsqrt })[g.r.uintLessThan(usize, 3)], .ty = ty, .a = try g.expr(ty, n) })),
                 7 => if (ty == .f32 and !g.scalar and g.ptr == .i64) {
                     const vt: Ty = if (g.r.boolean() or g.arm) .v4f32 else .v8f32;
                     return g.add(.{ .op = .extract, .ty = ty, .from = vt, .a = try g.expr(vt, n), .imm = g.r.uintLessThan(u32, vt.lanes()) });
@@ -787,7 +787,7 @@ pub const Gen = struct {
                 else => {},
             }
             const ops = [_]ir.Op{ .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax };
-            return g.add(.{ .op = ops[g.r.uintLessThan(usize, 6)], .ty = ty, .a = try g.expr(ty, n), .b = try g.expr(ty, n) });
+            return g.same(try g.add(.{ .op = ops[g.r.uintLessThan(usize, 6)], .ty = ty, .a = try g.expr(ty, n), .b = try g.expr(ty, n) }));
         }
         switch (pick) {
             4 => { // width change
@@ -833,6 +833,11 @@ pub const Gen = struct {
         }
         const ops = [_]ir.Op{ .add, .add, .sub, .mul, .@"and", .@"or", .xor };
         return g.add(.{ .op = ops[g.r.uintLessThan(usize, ops.len)], .ty = ty, .a = try g.expr(ty, n), .b = try g.expr(ty, n) });
+    }
+    fn same(g: *Gen, x: V) ir.Error!V {
+        if (!g.scalar) return x;
+        const ty = g.f.insts[x].ty;
+        return g.add(.{ .op = .fadd, .ty = ty, .a = x, .b = try g.leaf(ty) });
     }
     fn goto(g: *Gen, t: B) ir.Error!void {
         _ = try g.add(.{ .op = .br });

@@ -1013,7 +1013,7 @@ fn divByConst(p: *Pass, v: V, y0: i64) Error!bool {
         return become(p, v, if (y < 0) try w.one(.neg, q) else q);
     }
     // Where a division costs no more than a multiplication (a field of some processors' branches).
-    if (@hasField(Func, "cheap_div") and @field(f, "cheap_div")) return false;
+    if (f.cheap_div) return false;
     const q = if (signed) try signedQuotient(w, x, d, y < 0) else try quotient(w, x, d);
     if (!rest) return become(p, v, q);
     return become(p, v, try w.two(.sub, x, try w.imm(.mul, q, y)));
