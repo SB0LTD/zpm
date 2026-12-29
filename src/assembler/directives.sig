@@ -548,7 +548,7 @@ pub fn run(a: *Asm, s: *Source, w: []const u8, l: *Lex) Error!bool {
 
         .byte => try numbers(a, l, 1),
         .short => try numbers(a, l, 2),
-        .word => try numbers(a, l, if (a.arch().isX86() or a.arch() == .s390x or a.arch().isPpc()) 2 else 4),
+        .word => try numbers(a, l, if (a.arch().isX86() or a.arch() == .s390x or a.arch() == .avr or a.arch().isPpc()) 2 else 4),
         .long => try numbers(a, l, 4),
         .quad => try numbers(a, l, 8),
         // As wide as an address.

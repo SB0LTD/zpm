@@ -193,6 +193,7 @@ const Expander = struct {
                 .arm, .thumb => try x.arm32Operand(q, m),
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => try x.ppcOperand(q, m),
                 .sparc64 => try x.sparcOperand(q, m),
+                .avr => try x.avrOperand(q, m),
             }
         }
         if (part != null) return x.fail("missing '}}' in the assembly", .{});
@@ -616,6 +617,56 @@ const Expander = struct {
             .mem => |mem| {
                 if (m != 0 or mem.index.len > 0 or mem.base.len == 0 or mem.symbol.len > 0) return x.fail("this address is not supported", .{});
                 try x.print("{s}, {d}", .{ mem.base, mem.disp });
+            },
+        }
+    }
+
+    // ------------------------------------------------------------------- AVR
+
+    /// A, B, C, D and so on: a byte of the operand, the first one the lowest. a: as X, Y or Z.
+    /// r: only the number.
+    fn avrOperand(x: *Expander, q: *const Operand, m: u8) Error!void {
+        const reg_ = @import("avr.sig").register;
+        const at: ?u8 = if (m == 0) 0 else if (m >= 'A' and m <= 'H') m - 'A' else null;
+        switch (q.value) {
+            .label => |name| try x.put(name),
+            .imm => |v| if (m == 0) try x.print("{d}", .{v}) else return x.fail("a number has no modifier '{c}'", .{m}),
+            .symbol => |s| switch (m) {
+                0, 'x' => try x.symbol(s.name, s.addend),
+                else => return x.fail("an address has no modifier '{c}'", .{m}),
+            },
+            .reg => |name| {
+                const n = reg_(name) orelse @import("avr.sig").pointer(name) orelse return x.fail("'{s}' is not a register", .{name});
+                if (at) |k| {
+                    if (@as(u32, n) + k > 31) return x.fail("the register has no byte '{c}'", .{m});
+                    return x.print("r{d}", .{n + k});
+                }
+                switch (m) {
+                    'a' => try x.put(switch (n) {
+                        26 => "X",
+                        28 => "Y",
+                        30 => "Z",
+                        else => return x.fail("'{s}' is no pointer", .{name}),
+                    }),
+                    'r' => try x.print("{d}", .{n}),
+                    else => return x.fail("a register has no modifier '{c}'", .{m}),
+                }
+            },
+            .mem => |mem| {
+                const k = at orelse return x.fail("a place in memory has no modifier '{c}'", .{m});
+                if (mem.index.len > 0) return x.fail("this address is not supported", .{});
+                if (mem.base.len == 0) return if (mem.symbol.len > 0) x.symbol(mem.symbol, mem.disp + k) else x.print("{d}", .{mem.disp + k});
+                if (mem.symbol.len > 0) return x.fail("this address is not supported", .{});
+                const n = reg_(mem.base) orelse @import("avr.sig").pointer(mem.base) orelse 0;
+                const d = mem.disp + k;
+                switch (n) {
+                    26 => if (d == 0) try x.put("X") else return x.fail("X has no distance", .{}),
+                    28, 30 => {
+                        try x.put(if (n == 28) "Y" else "Z");
+                        if (d != 0) try x.print("+{d}", .{d});
+                    },
+                    else => return x.fail("'{s}' is no pointer", .{mem.base}),
+                }
             },
         }
     }

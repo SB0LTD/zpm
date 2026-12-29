@@ -1,6 +1,7 @@
 //! The part of the assembler that knows no processor: statements, macros, expressions, symbols,
 //! sections, layout and relocations. directives.sig has the directives; x86.sig, arm64.sig,
-//! arm.sig, riscv.sig, loongarch.sig, mips.sig, powerpc.sig and s390x.sig the instructions.
+//! arm.sig, riscv.sig, loongarch.sig, mips.sig, powerpc.sig, s390x.sig and
+//! avr.sig the instructions.
 //!
 //! A section is a chain of fragments. Most hold bytes; the others have a size that is only known
 //! once the addresses are (alignment, `.org`, jumps with a short and a long form, LEB128). What an
@@ -15,6 +16,7 @@ const arm64 = @import("arm64.sig");
 const arm = @import("arm.sig");
 const riscv = @import("riscv.sig");
 const s390x = @import("s390x.sig");
+const avr = @import("avr.sig");
 const mips = @import("mips.sig");
 const loongarch = @import("loongarch.sig");
 const powerpc = @import("powerpc.sig");
@@ -218,6 +220,25 @@ pub const Mod = enum(u8) {
     p_notoc,
     p_dtpmod,
     p_tocbase,
+    // AVR, `avr.operators`; n: of the negative
+    b_lo8,
+    b_hi8,
+    b_hh8,
+    b_hhi8,
+    b_lo8n,
+    b_hi8n,
+    b_hh8n,
+    b_hhi8n,
+    b_pm_lo8,
+    b_pm_hi8,
+    b_pm_hh8,
+    b_pm_lo8n,
+    b_pm_hi8n,
+    b_pm_hh8n,
+    b_gs_lo8,
+    b_gs_hi8,
+    b_pm,
+    b_gs,
 };
 
 const mod_names = [_]struct { []const u8, Mod }{
@@ -387,6 +408,17 @@ pub const Fix = enum(u8) {
     // SPARC; aux: the relocation, which says what field it is
     v_abs,
     v_pc,
+    // AVR: short jumps, an address in the second word, one of an instruction, distances, places
+    // of `in` and `sbi`, a byte
+    b_7,
+    b_13,
+    b_16,
+    b_call,
+    b_6,
+    b_adiw,
+    b_port5,
+    b_port6,
+    b_ldi,
 
     pub fn relative(f: Fix) bool {
         return switch (f) {
@@ -401,6 +433,7 @@ pub const Fix = enum(u8) {
             .t_b24, .t_b20, .t_b11, .t_b8, .t_cbz, .t_ldr12, .t_ldr8, .t_ldrd8, .t_adr12, .t_adr8, .t_movw_rel, .t_movt_rel => true,
             .p_b24, .p_b14, .p_r16 => true,
             .v_pc => true,
+            .b_7, .b_13 => true,
             else => false,
         };
     }
@@ -409,6 +442,7 @@ pub const Fix = enum(u8) {
             .d8, .p8, .x_abs8, .x_rel8 => 1,
             .d16, .p16, .secidx, .x_abs16, .x_rel16, .z_pc16dbl, .z_disp12, .z_imm16, .p_d16, .p_ds16, .p_r16 => 2,
             .t_b11, .t_b8, .t_cbz, .t_ldr8, .t_adr8 => 2,
+            .b_7, .b_13, .b_16, .b_6, .b_adiw, .b_port5, .b_port6, .b_ldi => 2,
             .d64, .p64, .x_abs64, .r_call, .l_call36 => 8,
             .raw, .x_tlscall, .p_mark => 0,
             else => 4,
@@ -718,6 +752,7 @@ pub const Asm = struct {
         return a.target.format == .macho;
     }
     pub fn pointerSize(a: *const Asm) u8 {
+        // Four for AVR too: RAM is at 0x80_0000 in its files.
         return if (a.target.arch.is64()) 8 else 4;
     }
 
@@ -879,6 +914,7 @@ pub const Asm = struct {
                 if (a.arch().isArm32() and try arm.directive(a, w, &l)) return;
                 if (a.arch().isPpc() and try powerpc.directive(a, w, &l)) return;
                 if (a.arch() == .sparc64 and try sparc64.directive(a, w, &l)) return;
+                if (a.arch() == .avr and try avr.directive(a, w, &l)) return;
                 return a.unsupported("unknown directive '{s}'", .{w});
             }
             // Name .req register
@@ -915,6 +951,7 @@ pub const Asm = struct {
             .arm, .thumb => try arm.instruction(a, w, l),
             .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.instruction(a, w, l),
             .sparc64 => try sparc64.instruction(a, w, l),
+            .avr => try avr.instruction(a, w, l),
         }
         if (!l.done()) return a.fail("unexpected '{s}' after the instruction", .{l.rest()});
     }
@@ -1435,6 +1472,7 @@ pub const Asm = struct {
             return a.refer(try a.here());
         }
         const nm = try a.name(l);
+        if (a.arch() == .avr) if (try avr.operator(a, l, nm)) |x| return x;
         return a.named(l, nm);
     }
     /// A symbol whose name has been read, with its `@` operator.
@@ -2232,6 +2270,7 @@ pub const Asm = struct {
                         .arm, .thumb => arm.nops(b, f.cc != 0),
                         .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.nops(b, a.arch().isBig()),
                         .sparc64 => sparc64.nops(b),
+                        .avr => @memset(b, 0),
                     } else {
                         const v: u64 = if (f.expr == none) 0 else @bitCast(a.constOf(f.expr) orelse 0);
                         repeat(b, v, f.width, a.arch().isBig());
@@ -2422,6 +2461,7 @@ pub const Asm = struct {
             .arm, .thumb => try arm.relocation(a, kind, v.mod, a.aux_now),
             .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.relocation(a, kind, v.mod),
             .sparc64 => try sparc64.relocation(a, kind, v.mod, a.aux_now),
+            .avr => try avr.relocation(a, kind, v.mod),
         } };
     }
 
@@ -2436,6 +2476,7 @@ pub const Asm = struct {
             .arm, .thumb => arm.dataReloc(a, kind, mod),
             .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.dataReloc(a, kind, mod),
             .sparc64 => sparc64.dataReloc(a, kind, mod),
+            .avr => avr.dataReloc(a, kind, mod),
         };
     }
 
@@ -2530,7 +2571,8 @@ pub const Asm = struct {
     }
 
     /// Puts a number into the bytes of a fixup.
-    fn patch(a: *Asm, f: *const Fixup, b: []u8, x: i64, mod: Mod) Error!void {
+    fn patch(a: *Asm, f: *const Fixup, b: []u8, number_: i64, mod: Mod) Error!void {
+        const x = if (a.arch() == .avr) avr.piece(mod, number_) else number_;
         const order: std.lang.Endian = if (a.arch().isBig()) .big else .little;
         switch (f.kind) {
             .d8, .p8, .x_abs8 => {
@@ -2564,6 +2606,7 @@ pub const Asm = struct {
                 .arm, .thumb => try arm.patch(a, f, b, x, mod),
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.patch(a, f, b, x, mod),
                 .sparc64 => try sparc64.patch(a, f, b, x, mod),
+                .avr => try avr.patch(a, f, b, x, mod),
                 else => return a.fail("the value cannot be put here", .{}),
             },
         }
@@ -2716,10 +2759,11 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
             .x86_64, .x86, .riscv64, .riscv32, .loongarch64, .s390x => '#',
             .mips, .mipsel, .mips64, .mips64el, .powerpc64, .powerpc64le, .powerpc, .powerpcle => '#',
             .sparc64 => '!',
+            .avr => ';',
             .aarch64 => if (t.format == .macho) ';' else 0,
             .arm, .thumb => '@',
         },
-        .separator = if (t.arch == .aarch64 and t.format == .macho) 0 else ';',
+        .separator = if (t.arch == .aarch64 and t.format == .macho) 0 else if (t.arch == .avr) '$' else ';',
         .intel = o.intel,
         .code32 = t.arch == .x86,
         .arm = .{ .thumb = t.arch == .thumb },
@@ -2735,6 +2779,10 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
     if (t.format != .elf and t.arch.isArm32()) return a.unsupported("32-bit ARM has only ELF", .{});
     if (t.format != .elf and t.arch.isPpc()) return a.unsupported("PowerPC has only ELF", .{});
     if (t.format != .elf and t.arch == .sparc64) return a.unsupported("SPARC has only ELF", .{});
+    if (t.arch == .avr) {
+        if (t.format != .elf) return a.unsupported("AVR has only ELF", .{});
+        a.flags = 2;
+    }
     try directives.start(&a);
     return a;
 }

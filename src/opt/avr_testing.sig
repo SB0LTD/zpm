@@ -592,8 +592,7 @@ test "AVR: a frame that no distance reaches across" {
     try std.testing.expectEqual(@as(u64, 0x1234_5678_9abc_def0 + 0x4321), try small(.{}, &.{ .i64, .i16 }, &.{ 0x1234_5678_9abc_def0, 0x4321 }, .i64, F.body));
 }
 test "AVR: an interrupt leaves everything as it was" {
-    for ([_]@FieldType(avr.Config, "kind"){ .signal, .interrupt }) |kind| {
-        const conf: avr.Config = .{ .kind = kind, .lib = library };
+    for ([_]avr.Config{ .{ .kind = .signal, .lib = library }, .{ .kind = .interrupt, .lib = library } }) |conf| {
         var s: ir.Scratch = .{ .mem = &test_mem };
         var f: ir.Func = try .init(&s, .{ .insts = 4000, .blocks = 40, .extra = 2000, .slots = 400 });
         f.ptr = .i16;

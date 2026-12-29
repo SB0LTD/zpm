@@ -944,3 +944,48 @@ test "SPARC" {
     _ = try whole("f: .cfi_startproc; save %sp,-176,%sp; .cfi_window_save; .cfi_register 15,31; .cfi_def_cfa_register 30; bne f; nop; ldx [%l7+%o0],%o0,%gdop(main); ret; restore; .cfi_endproc; .align 8; x: .xword f; .type f,#function", sparc);
     for ([_][]const u8{ "add %o0,%o1", "add %o0,4096,%o0", "mov %q1,%o0", "faddd %f0,%f1,%f2", "ldd [%o0],%o1", "sll %o0,32,%o0", "b .+2", "bne %fcc0,.", "vis %o0", "cas [%o0+8],%o1,%o2" }) |x| try refused(x, sparc);
 }
+
+const avr_elf: Target = .{ .arch = .avr, .format = .elf };
+
+test "AVR" {
+    const all = [_]struct { []const u8, []const u8 }{
+        .{ "ldi r24,0x10", "\x80\xe1" },         .{ "rjmp .", "\x00\xc0" },               .{ "rjmp .-2", "\xff\xcf" },
+        .{ "brne .-4", "\xf1\xf7" },              .{ "push r28", "\xcf\x93" },             .{ "in r28,0x3d", "\xcd\xb7" },
+        .{ "in r28,__SP_L__", "\xcd\xb7" },       .{ "out 0x3e,r29", "\xde\xbf" },         .{ "movw r30,r24", "\xfc\x01" },
+        .{ "movw r31:r30,r25:r24", "\xfc\x01" },  .{ "adiw r24,1", "\x01\x96" },           .{ "adiw Z,1", "\x31\x96" },
+        .{ "lds r24,0x100", "\x80\x91\x00\x01" }, .{ "sts 0x100,r24", "\x80\x93\x00\x01" }, .{ "ldd r24,Y+1", "\x89\x81" },
+        .{ "std Y+1,r24", "\x89\x83" },           .{ "ld r24,X+", "\x8d\x91" },            .{ "st -Y,r24", "\x8a\x93" },
+        .{ "ld r24,Z", "\x80\x81" },              .{ "cli", "\xf8\x94" },                  .{ "sei", "\x78\x94" },
+        .{ "ret", "\x08\x95" },                   .{ "lpm r24,Z+", "\x85\x91" },           .{ "lpm", "\xc8\x95" },
+        .{ "clr r1", "\x11\x24" },                .{ "clr __zero_reg__", "\x11\x24" },     .{ "sbi 5,5", "\x2d\x9a" },
+        .{ "call 0x100", "\x0e\x94\x80\x00" },  .{ "sbiw r28,16", "\x60\x97" },          .{ "ser r16", "\x0f\xef" },
+        .{ "ldi r24,lo8(0x1234)", "\x84\xe3" },   .{ "subi r24,lo8(-(1))", "\x8f\x5f" },   .{ "icall", "\x09\x95" },
+        .{ ".word 1 $ .long 2", "\x01\x00\x02\x00\x00\x00" }, .{ "breq 1f $ nop $ 1:", "\x09\xf0\x00\x00" },
+        .{ "ldi r24,lo8(b-a) $ a: nop $ b:", "\x82\xe0\x00\x00" }, .{ "nop ; what stands here", "\x00\x00" },
+    };
+    for (all) |x| try expectBytes(x[1], x[0], avr_elf);
+    try expectKinds(&.{
+        .{ "ldi r24,lo8(x)", 6, 0 },
+        .{ "ldi r25,hi8(x+2)", 7, 2 },
+        .{ "subi r24,lo8(-(x))", 9, 0 },
+        .{ "sbci r25,hi8(-(x+1))", 10, 1 },
+        .{ "ldi r30,lo8(gs(f))", 24, 0 },
+        .{ "ldi r30,pm_lo8(f)", 12, 0 },
+        .{ "ldi r31,hi8(pm(f))", 13, 0 },
+        .{ "ldi r24,hhi8(x)", 22, 0 },
+        .{ "call f", 18, 0 },
+        .{ "rcall f", 3, 0 },
+        .{ "brne f", 2, 0 },
+        .{ "lds r24,x", 4, 0 },
+        .{ "in r24,x", 34, 0 },
+        .{ "sbi x,1", 35, 0 },
+        .{ "ldd r24,Y+x", 20, 0 },
+        .{ "adiw r24,x", 21, 0 },
+        .{ ".word gs(f)", 5, 0 },
+        .{ ".word x", 4, 0 },
+        .{ ".long x", 1, 0 },
+        .{ ".byte lo8(x)", 27, 0 },
+    }, avr_elf);
+    _ = try whole("f: .cfi_startproc $ push r28 $ .cfi_def_cfa_offset 4 $ .cfi_offset 28,-3 $ rcall f $ pop r28 $ ret $ .cfi_endproc $ .arch avr5", avr_elf);
+    for ([_][]const u8{ "ldi r15,1", "adiw r23,1", "ldd r24,X+1", "in r1,64", "rjmp .+1", "movw r1,r2", "ld r26,X+", "mov r32,r0", "vadd r1,r2", "lpm r1,X" }) |x| try refused(x, avr_elf);
+}

@@ -30,6 +30,7 @@ pub const Arch = enum {
     powerpc,
     powerpcle,
     sparc64,
+    avr,
 
     pub fn is64(a: Arch) bool {
         return switch (a) {
