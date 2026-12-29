@@ -80,6 +80,8 @@ pub const Config = struct {
     io: u8 = 0x20,
     /// The lower half of a peripheral's 16 bits is written first (XMEGA), not last.
     low_first: bool = false,
+    /// RAMPZ says which 64 KB elpm reads: an interrupt gives it back.
+    rampz: bool = false,
     kind: enum {
         normal,
         /// Called by an interrupt: gives every register back.
@@ -2099,6 +2101,11 @@ fn E(comptime Sink: type) type {
                 // The status, under the name of no register.
                 try e.one(.push, 0);
                 e.pushed += 1;
+                if (e.l.conf.rampz) {
+                    try e.imm(.in, 0, as.io.rampz);
+                    try e.one(.push, 0);
+                    e.pushed += 1;
+                }
                 try e.sink.frame(.{ .cfa = .{ .reg = Unwind.sp, .off = e.returnSize() + e.pushed } });
                 try e.two(.eor, zero_reg, zero_reg);
             }
@@ -2132,6 +2139,10 @@ fn E(comptime Sink: type) type {
                 if ((e.saved >> @intCast(g)) & 1 != 0) try e.one(.pop, g);
             }
             if (kind == .signal or kind == .interrupt) {
+                if (e.l.conf.rampz) {
+                    try e.one(.pop, 0);
+                    try e.imm(.out, 0, as.io.rampz);
+                }
                 try e.one(.pop, 0);
                 try e.imm(.out, 0, as.io.sreg);
                 try e.one(.pop, 0);
