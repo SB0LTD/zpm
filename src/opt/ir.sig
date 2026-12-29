@@ -34,6 +34,17 @@
 //!   br               -         -        -        successor 0 of the block
 //!   cbr              cond      -        -        successor 0 when cond != 0, else successor 1
 //!   ret              -         -        -        aux: extra index: count, then (value, location) pairs
+//!
+//! Processors of 32 bits: `Func.ptr` is `.i32`. Then `sym`, `slot`, `frame`, `lea`, the bases,
+//! indexes and lengths of memory operations and all arithmetic on addresses are `.i32`, and an
+//! address is taken modulo 2^32. Integers of 64 bits stay ordinary values through every pass;
+//! split64.sig then makes two halves of each, with these, where `b` may be `imm` as above:
+//!
+//!   adc sbb          x         y        carry    x + y + carry, x - y - borrow; the third is i8 0 or 1
+//!   icmpc            x         y        borrow   the upper halves' comparison: slt, sge, ult or uge;
+//!                                                the result is i8 (`ty`), from: the operands' type
+//!   pack             low       high     -        an f64 from two halves; from: i32 or f32
+//!   unpack           f64       -        -        imm: 0 the lower half, 1 the upper one; ty: i32 or f32
 
 const std = @import("std");
 
@@ -194,6 +205,12 @@ pub const Op = enum(u8) {
     splat,
     extract, // imm: lane
     hadd, // the sum of all lanes, in lane order for integers; pairwise halves for floats
+    // halves of 64-bit integers, and of an f64 (split64.sig)
+    adc,
+    sbb,
+    icmpc,
+    pack,
+    unpack,
     // memory
     load,
     store,
@@ -439,6 +456,41 @@ pub const Call = struct {
     pub const words = 8;
 };
 
+/// What a 32-bit processor's front end offers for integers of 64 bits (split64.sig).
+pub const Halves = struct {
+    /// The processor moves between an f64 and two halves; else that goes through the stack.
+    pack: bool = false,
+    /// Where the upper half of a result returned in the first general register goes; none: the next one.
+    ret_hi: u32 = none,
+    /// Registers a library function may change.
+    gp_clobber: u32 = 0,
+    sse_clobber: u32 = 0,
+    // x.lo, x.hi, y.lo, y.hi
+    udiv: Helper = .{},
+    sdiv: Helper = .{},
+    urem: Helper = .{},
+    srem: Helper = .{},
+    /// A float to an i64: the float.
+    from_f32: Helper = .{},
+    from_f64: Helper = .{},
+    // In one step for all threads. `order` is the C number, always 5.
+    load: Helper = .{}, // address, order
+    store: Helper = .{}, // address, lo, hi, order
+    swap: Helper = .{}, // address, lo, hi, order
+    fetchadd: Helper = .{}, // address, lo, hi, order
+    /// address, address of what is expected (what was there is written to it), new lo, new hi, order, order
+    cas: Helper = .{},
+
+    pub const Helper = struct {
+        /// The caller's symbol; none: there is no such function.
+        sym: u32 = none,
+        args: [6]u32 = @splat(none), // locations
+        ret: [2]u32 = @splat(none), // of the halves
+        /// Bytes of stack arguments.
+        stack: u32 = 0,
+    };
+};
+
 /// Memory carved front to back; `mark` and `reset` give it back.
 pub const Scratch = struct {
     mem: []align(16) u8,
@@ -476,6 +528,10 @@ pub const Func = struct {
     /// Bytes at the bottom of the frame for stack arguments of calls.
     out_args: u32 = 0,
     has_call: bool = false,
+    /// The type of an address: i32 on a 32-bit processor.
+    ptr: Ty = .i64,
+    /// For split64.sig.
+    halves: ?*const Halves = null,
 
     pub fn init(s: *Scratch, caps: Caps) Error!Func {
         return .{
