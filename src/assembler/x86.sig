@@ -780,7 +780,7 @@ fn address(a: *Asm, c: *Code, m: *const Mem, reg: u8, row: *const table.Row, opc
         if (m.base == no_reg or m.index != no_reg) return a.fail("@tlscall needs one register", .{});
         c.fix[c.fixes] = .{ .at = 0, .kind = .x_tlscall, .expr = m.disp };
         c.fixes += 1;
-        c.put(r | m.base, 1);
+        c.put(r | (m.base & 7), 1);
         return;
     }
     if (m.rip) {
@@ -875,8 +875,7 @@ const aliases = [_]Alias{
     .{ "movsw", "movsx", 2 },    .{ "movzb", "movzx", 1 },    .{ "movzw", "movzx", 2 },
     .{ "movsl", "movsxd", 4 },   .{ "loopz", "loope", 0 },    .{ "loopnz", "loopne", 0 },
     .{ "fxsaveq", "fxsave64", 0 }, .{ "fxrstorq", "fxrstor64", 0 }, .{ "xsaveq", "xsave64", 0 },
-    .{ "xrstorq", "xrstor64", 0 }, .{ "retw", "retw", 0 },    .{ "lretl", "lret", 0 },
-    .{ "fstenv", "fstenv", 0 },  .{ "repz_ret", "repz_ret", 0 },
+    .{ "xrstorq", "xrstor64", 0 }, .{ "lretl", "lret", 0 },
     .{ "pclmullqlqdq", "pclmulqdq", 0x00 }, .{ "pclmulhqlqdq", "pclmulqdq", 0x01 },
     .{ "pclmullqhqdq", "pclmulqdq", 0x10 }, .{ "pclmulhqhqdq", "pclmulqdq", 0x11 },
     .{ "vpclmullqlqdq", "vpclmulqdq", 0x00 }, .{ "vpclmulhqlqdq", "vpclmulqdq", 0x01 },
@@ -888,6 +887,12 @@ const compares = [_][]const u8{
     "eq_uq", "nge",   "ngt",   "false",   "neq_oq", "ge",     "gt",     "true",
     "eq_os", "lt_oq", "le_oq", "unord_s", "neq_us", "nlt_uq", "nle_uq", "ord_s",
     "eq_us", "nge_uq", "ngt_uq", "false_os", "neq_os", "ge_oq", "gt_oq", "true_us",
+};
+
+/// The first ones with everything said.
+const compares_long = [_][]const u8{
+    "eq_oq", "lt_os",  "le_os",  "unord_q",  "neq_uq", "nlt_us", "nle_us", "ord_q",
+    "eq_uq", "nge_us", "ngt_us", "false_oq", "neq_oq", "ge_os",  "gt_os",  "true_uq",
 };
 
 const strings = [_]struct { []const u8, u8 }{
@@ -1032,12 +1037,14 @@ fn choose(a: *Asm, name: []const u8, s: *State) Error!?Code {
         const kind = t[t.len - 2 ..];
         const p = for (compares[0..if (vex) 32 else 8], 0..) |x, i| {
             if (eql(u8, x, t[3 .. t.len - 2])) break i;
+        } else for (compares_long, 0..) |x, i| {
+            if (vex and eql(u8, x, t[3 .. t.len - 2])) break i;
         } else return null;
         var full: [6]u8 = "vcmp??".*;
         full[4] = kind[0];
         full[5] = kind[1];
         s.add(.{ .v = .{ .imm = .{ .expr = none, .val = @intCast(p) } } });
-        return try_(a, if (vex) &full else full[1..], s.slice(), .{});
+        return try_(a, full[@intFromBool(!vex)..], s.slice(), .{});
     }
     return null;
 }
@@ -1080,8 +1087,11 @@ fn complete(a: *Asm, name: []const u8, s: *State) Error!void {
     for (arithmetic) |x| if (startsWith(u8, name, x)) {
         const pops = name.len == x.len + 1 and name[x.len] == 'p';
         if (name.len != x.len and !pops) continue;
-        if (s.n == 0) s.add(regOperand(.{ .class = .st, .num = 1, .size = 10 })) else if (s.n != 1 or !s.ops[0].isReg(.st)) return;
-        if (pops or eql(u8, name, x) and s.n == 0) return s.add(top);
+        if (s.n == 0) {
+            if (!pops) return;
+            s.add(regOperand(.{ .class = .st, .num = 1, .size = 10 }));
+        } else if (s.n != 1 or !s.ops[0].isReg(.st)) return;
+        if (pops) return s.add(top);
         s.add(s.ops[0]);
         s.ops[0] = top;
         return;

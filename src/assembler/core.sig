@@ -874,9 +874,9 @@ pub const Asm = struct {
                 // name=value may still set one.
                 const save = l.i;
                 const w = l.word();
-                const named = w.len > 0 and l.peek() == '=';
+                const keyed = w.len > 0 and l.peek() == '=';
                 l.i = save;
-                if (!named) return a.fail("too many arguments for macro '{s}'", .{m.name});
+                if (!keyed) return a.fail("too many arguments for macro '{s}'", .{m.name});
             }
             const save = l.i;
             const w = l.word();
@@ -926,12 +926,12 @@ pub const Asm = struct {
             var i: usize = 0;
             while (i < text.len) {
                 var part: []const u8 = text[i..][0..1];
-                var number: [12]u8 = undefined;
+                var digits: [12]u8 = undefined;
                 var skip: usize = 1;
                 if (text[i] == '\\' and i + 1 < text.len) {
                     const c = text[i + 1];
                     if (c == '@') {
-                        part = std.fmt.bufPrint(&number, "{d}", .{a.macro_count}) catch unreachable;
+                        part = std.fmt.bufPrint(&digits, "{d}", .{a.macro_count}) catch unreachable;
                         skip = 2;
                     } else if (c == '(' and i + 2 < text.len and text[i + 2] == ')') {
                         part = "";
@@ -957,7 +957,7 @@ pub const Asm = struct {
                         part = if (c - '0' < count) values[c - '0'] else "";
                         skip = 2;
                     } else if (c == 'n') {
-                        part = std.fmt.bufPrint(&number, "{d}", .{count}) catch unreachable;
+                        part = std.fmt.bufPrint(&digits, "{d}", .{count}) catch unreachable;
                         skip = 2;
                     } else if (c == '$') skip = 2;
                 };

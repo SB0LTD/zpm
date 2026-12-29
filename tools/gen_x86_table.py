@@ -100,7 +100,7 @@ for n,o in(('lds','c5'),('les','c4')): add(n,'rm','r32,m',o,0,'none','32')
 add('ljmp','m','m','ff',5); add('lcall','m','m','ff',3); add('ljmpq','m','m','ff',5,'long','64'); add('lcallq','m','m','ff',3,'long','64')
 add('ffreep','o','st','dfc0'); add('fucomi','o','st','dbe8'); add('fucomip','o','st','dfe8'); add('fcomi','o','st','dbf0'); add('fcomip','o','st','dff0')
 z('fucomip','dfe9'); z('fucomi','dbe9'); z('fcomi','dbf1'); z('fcomip','dff1')
-z('ud2a','0f0b'); z('ud2b','0fb9'); z('repz_ret','f3c3')
+z('ud2a','0f0b'); z('ud2b','0fb9'); z('retw','c3','short'); add('retw','i','imm16','c2',0,'short')
 # MMX and SSE that the table lacks
 def ssei(n,op,mmx=True,avx=True,m38=False):
     o=('0f38' if m38 else '0f')+op
