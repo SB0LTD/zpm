@@ -1,0 +1,693 @@
+//! Tests of the whole assembler: known encodings, everything the assembly files of Sig's lib/
+//! directory use (musl, mingw, glibc and BSD start files, libunwind, libtsan, compiler_rt and the
+//! inline assembly of std), everything Sig's C compiler writes, and what must be refused.
+
+const std = @import("std");
+const types = @import("types.sig");
+const root = @import("assembler.sig");
+
+const testing = std.testing;
+const Target = types.Target;
+
+const elf64: Target = .{ .arch = .x86_64, .format = .elf };
+const elf32: Target = .{ .arch = .x86, .format = .elf };
+const coff64: Target = .{ .arch = .x86_64, .format = .coff };
+const macho64: Target = .{ .arch = .x86_64, .format = .macho };
+const arm_elf: Target = .{ .arch = .aarch64, .format = .elf };
+const arm_coff: Target = .{ .arch = .aarch64, .format = .coff };
+const arm_macho: Target = .{ .arch = .aarch64, .format = .macho };
+const rv64: Target = .{ .arch = .riscv64, .format = .elf };
+
+/// Large enough for each of the tests.
+const Room = struct {
+    var mem: [4 << 20]u8 align(16) = undefined;
+    var file: [1 << 20]u8 = undefined;
+};
+
+fn run(source: []const u8, target: Target) !types.Output {
+    var diag: types.Diag = .{};
+    return root.assemble(source, .{ .target = target }, &Room.mem, &diag) catch |err| {
+        std.debug.print("{t}, {t}, line {d}: {s}\n", .{ target.arch, target.format, diag.line, diag.message() });
+        return err;
+    };
+}
+/// Assembles and writes the object file too.
+fn whole(source: []const u8, target: Target) !types.Output {
+    const out = try run(source, target);
+    const file = root.object.write(&out, target, &Room.file) catch |err| {
+        std.debug.print("{t}, {t}: the object file\n", .{ target.arch, target.format });
+        return err;
+    };
+    const magic: []const u8 = switch (target.format) {
+        .elf => "\x7fELF",
+        .macho => "\xcf\xfa\xed\xfe",
+        .coff => if (target.arch == .aarch64) "\x64\xaa" else "\x64\x86",
+    };
+    try testing.expect(std.mem.startsWith(u8, file, magic));
+    return out;
+}
+fn refused(source: []const u8, target: Target) !void {
+    var diag: types.Diag = .{};
+    if (root.assemble(source, .{ .target = target }, &Room.mem, &diag)) |_| {
+        std.debug.print("not refused: {s}\n", .{source});
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try testing.expect(err != error.NoSpace);
+        try testing.expect(diag.message().len > 0 and diag.line > 0);
+    }
+}
+fn expectBytes(want: []const u8, source: []const u8, target: Target) !void {
+    const out = try run(source, target);
+    testing.expectEqualSlices(u8, want, out.sections[0].bytes) catch |err| {
+        std.debug.print("{s}\n", .{source});
+        return err;
+    };
+}
+
+test "x86-64 encodings" {
+    const all = [_]struct { []const u8, []const u8 }{
+        .{ "ret", "\xc3" },
+        .{ "endbr64", "\xf3\x0f\x1e\xfa" },
+        .{ "pushq %rbp", "\x55" },
+        .{ "push %r12", "\x41\x54" },
+        .{ "movq %rsp, %rbp", "\x48\x89\xe5" },
+        .{ "xorl %eax, %eax", "\x31\xc0" },
+        .{ "syscall", "\x0f\x05" },
+        .{ "movl $1, %eax", "\xb8\x01\x00\x00\x00" },
+        .{ "movq $-1, %rax", "\x48\xc7\xc0\xff\xff\xff\xff" },
+        .{ "addq $8, %rsp", "\x48\x83\xc4\x08" },
+        .{ "leaq 8(%rsp), %rsi", "\x48\x8d\x74\x24\x08" },
+        .{ "movq %fs:0, %rax", "\x64\x48\x8b\x04\x25\x00\x00\x00\x00" },
+        .{ "testb $1, %al", "\xa8\x01" },
+        .{ "shlq $3, %rdx", "\x48\xc1\xe2\x03" },
+        .{ "rep movsq", "\xf3\x48\xa5" },
+        .{ "lock cmpxchgl %ecx, (%rdi)", "\xf0\x0f\xb1\x0f" },
+        .{ "movzbl %al, %eax", "\x0f\xb6\xc0" },
+        .{ "movslq %edi, %rax", "\x48\x63\xc7" },
+        .{ "imulq %rsi, %rdi", "\x48\x0f\xaf\xfe" },
+        .{ "sarq %rax", "\x48\xd1\xf8" },
+        .{ "jmp *%rax", "\xff\xe0" },
+        .{ "call *8(%rax)", "\xff\x50\x08" },
+        .{ "movaps %xmm0, (%rsp)", "\x0f\x29\x04\x24" },
+        .{ "movq %xmm0, %rax", "\x66\x48\x0f\x7e\xc0" },
+        .{ "fldt 8(%rsp)", "\xdb\x6c\x24\x08" },
+        .{ "fstpt (%rsp)", "\xdb\x3c\x24" },
+        .{ "cpuid", "\x0f\xa2" },
+        .{ "ud2", "\x0f\x0b" },
+        .{ "int3", "\xcc" },
+        .{ "int $0x80", "\xcd\x80" },
+        .{ "movabsq $0x1122334455667788, %rax", "\x48\xb8\x88\x77\x66\x55\x44\x33\x22\x11" },
+        .{ "pause", "\xf3\x90" },
+        .{ "mfence", "\x0f\xae\xf0" },
+        .{ "sete %al", "\x0f\x94\xc0" },
+        .{ "bswapq %rax", "\x48\x0f\xc8" },
+        .{ "vaddps %ymm2, %ymm1, %ymm0", "\xc5\xf4\x58\xc2" },
+        .{ "divq %rcx", "\x48\xf7\xf1" },
+        .{ "1: jmp 1b", "\xeb\xfe" },
+        .{ "jz 1f; nop; 1:", "\x74\x01\x90" },
+        .{ ".intel_syntax noprefix; mov eax, dword ptr [rdi+4]; xor ecx, ecx; .att_syntax; ret", "\x8b\x47\x04\x31\xc9\xc3" },
+        .{ ".byte 1, 'a', 0x10; .short 2; .ascii \"x\\n\"; .asciz \"\"; .quad -1", "\x01a\x10\x02\x00x\n\x00\xff\xff\xff\xff\xff\xff\xff\xff" },
+    };
+    for (all) |x| try expectBytes(x[1], x[0], elf64);
+    try expectBytes("\x55\x89\xe5\x8b\x45\x08\xcd\x80\x40", "pushl %ebp; movl %esp, %ebp; movl 8(%ebp), %eax; int $0x80; incl %eax", elf32);
+}
+
+test "long and short jumps" {
+    // 127 bytes away and one more.
+    const near = try run("jmp 1f; .zero 127; 1:", elf64);
+    try testing.expectEqual(@as(u64, 129), near.sections[0].size);
+    const far = try run("jmp 1f; .zero 128; 1:", elf64);
+    try testing.expectEqual(@as(u64, 133), far.sections[0].size);
+    try testing.expectEqualSlices(u8, "\xe9\x80\x00\x00\x00", far.sections[0].bytes[0..5]);
+    const cond = try run("jne 1f; .zero 128; 1:", elf64);
+    try testing.expectEqual(@as(u64, 134), cond.sections[0].size);
+}
+
+test "ARM64 encodings" {
+    const all = [_]struct { []const u8, u32 }{
+        .{ "ret", 0xd65f03c0 },
+        .{ "nop", 0xd503201f },
+        .{ "mov x0, x1", 0xaa0103e0 },
+        .{ "mov w0, #1", 0x52800020 },
+        .{ "mov x0, #-1", 0x92800000 },
+        .{ "mov x29, sp", 0x910003fd },
+        .{ "movk x0, #1, lsl #16", 0xf2a00020 },
+        .{ "add x0, x1, #1", 0x91000420 },
+        .{ "add sp, sp, #16", 0x910043ff },
+        .{ "sub sp, sp, #16", 0xd10043ff },
+        .{ "stp x29, x30, [sp, #-16]!", 0xa9bf7bfd },
+        .{ "ldp x29, x30, [sp], #16", 0xa8c17bfd },
+        .{ "ldr x0, [x1]", 0xf9400020 },
+        .{ "ldr x0, [x1, #8]", 0xf9400420 },
+        .{ "ldr x0, [x1, #-8]", 0xf85f8020 },
+        .{ "ldr x0, [x1, x2, lsl #3]", 0xf8627820 },
+        .{ "str w0, [sp, #4]", 0xb90007e0 },
+        .{ "ldr q0, [x0]", 0x3dc00000 },
+        .{ "cmp x0, #0", 0xf100001f },
+        .{ "cmp x0, x1", 0xeb01001f },
+        .{ "svc #0", 0xd4000001 },
+        .{ "mrs x0, tpidr_el0", 0xd53bd040 },
+        .{ "msr tpidr_el0, x0", 0xd51bd040 },
+        .{ "mrs x0, s3_3_c13_c0_2", 0xd53bd040 },
+        .{ "mul x0, x1, x2", 0x9b027c20 },
+        .{ "lsl x0, x1, #3", 0xd37df020 },
+        .{ "lsr x0, x1, #3", 0xd343fc20 },
+        .{ "ubfx x0, x1, #4, #8", 0xd3442c20 },
+        .{ "uxtb w0, w1", 0x53001c20 },
+        .{ "sxtw x0, w1", 0x93407c20 },
+        .{ "and x0, x0, #0xff", 0x92401c00 },
+        .{ "br x16", 0xd61f0200 },
+        .{ "blr x8", 0xd63f0100 },
+        .{ "b #8", 0x14000002 },
+        .{ "cbz x0, #8", 0xb4000040 },
+        .{ "tbz w0, #3, #8", 0x36180040 },
+        .{ "b.ne #-4", 0x54ffffe1 },
+        .{ "cset w0, eq", 0x1a9f17e0 },
+        .{ "csel x0, x1, x2, ne", 0x9a821020 },
+        .{ "dmb ish", 0xd5033bbf },
+        .{ "isb", 0xd5033fdf },
+        .{ "ldaxr x0, [x1]", 0xc85ffc20 },
+        .{ "stlxr w2, x0, [x1]", 0xc802fc20 },
+        .{ "ldadd x0, x1, [x2]", 0xf8200041 },
+        .{ "cas x0, x1, [x2]", 0xc8a07c41 },
+        .{ "casal x0, x1, [x2]", 0xc8e0fc41 },
+        .{ "fmov d0, x0", 0x9e670000 },
+        .{ "fmov d0, #1.0", 0x1e6e1000 },
+        .{ "fadd d0, d1, d2", 0x1e622820 },
+        .{ "add v0.4s, v1.4s, v2.4s", 0x4ea28420 },
+        .{ "add.4s v0, v1, v2", 0x4ea28420 },
+        .{ "movi v0.16b, #0", 0x4f00e400 },
+        .{ "dup v0.16b, w1", 0x4e010c20 },
+        .{ "umov w0, v1.b[3]", 0x0e073c20 },
+        .{ "ld1 {v0.16b}, [x0]", 0x4c407000 },
+        .{ "ld1 {v0.16b-v3.16b}, [x0], #64", 0x4cdf2000 },
+        .{ "aese v0.16b, v1.16b", 0x4e284820 },
+        .{ "sha256h q0, q1, v2.4s", 0x5e024020 },
+        .{ "pmull v0.1q, v1.1d, v2.1d", 0x0ee2e020 },
+        .{ "bti c", 0xd503245f },
+        .{ "hint #34", 0xd503245f },
+        .{ "paciasp", 0xd503233f },
+        .{ "chkfeat x16", 0xd503251f },
+        .{ "gcspushm x0", 0xd50b7700 },
+        .{ ".inst 0xd503201f", 0xd503201f },
+    };
+    for (all) |x| {
+        var want: [4]u8 = undefined;
+        std.mem.writeInt(u32, &want, x[1], .little);
+        try expectBytes(&want, x[0], arm_elf);
+    }
+}
+
+test "RISC-V" {
+    const all = [_]struct { []const u8, u32 }{
+        .{ "ret", 0x00008067 },         .{ "ecall", 0x00000073 },         .{ "addi sp, sp, -16", 0xff010113 },
+        .{ "sd ra, 8(sp)", 0x00113423 }, .{ "ld a0, (a1)", 0x0005b503 },   .{ "mv a0, a1", 0x00058513 },
+        .{ "add a0, a0, a1", 0x00b50533 }, .{ "li a7, 93", 0x05d00893 }, .{ "lr.w.aq a0, (a1)", 0x1405a52f },
+    };
+    for (all) |x| {
+        var want: [4]u8 = undefined;
+        std.mem.writeInt(u32, &want, x[1], .little);
+        try expectBytes(&want, x[0], rv64);
+    }
+    const out = try whole("f: la a0, x; call g; beqz a0, f; tail f; li a1, 0x123456789abc", rv64);
+    try testing.expect(out.relocs.len >= 3);
+}
+
+const Kinds = []const struct { []const u8, u32, i64 };
+fn expectKinds(all: Kinds, target: Target) !void {
+    for (all) |x| {
+        const out = try run(x[0], target);
+        testing.expectEqual(@as(usize, 1), out.relocs.len) catch |err| {
+            std.debug.print("{s}\n", .{x[0]});
+            return err;
+        };
+        const r = &out.relocs[0];
+        testing.expect(r.kind == x[1] and r.addend == x[2]) catch |err| {
+            std.debug.print("{s}: {d} {d}\n", .{ x[0], r.kind, r.addend });
+            return err;
+        };
+    }
+}
+test "relocations" {
+    try expectKinds(&.{
+        .{ "call f", 4, -4 },
+        .{ "call f@PLT", 4, -4 },
+        .{ "jmp f", 4, -4 },
+        .{ "leaq x(%rip), %rax", 2, -4 },
+        .{ "leaq x+8(%rip), %rax", 2, 4 },
+        .{ "cmpl $1, x(%rip)", 2, -5 },
+        .{ "movq x@GOTPCREL(%rip), %rax", 42, -4 },
+        .{ "movq x@GOTTPOFF(%rip), %rax", 22, -4 },
+        .{ "leaq x@TPOFF(%rax), %rax", 23, 0 },
+        .{ "leaq x@TLSGD(%rip), %rdi", 19, -4 },
+        .{ ".quad x+3", 1, 3 },
+        .{ ".long x", 10, 0 },
+        .{ ".long x-.", 2, 0 },
+        .{ "movabsq $x, %rax", 1, 0 },
+    }, elf64);
+    try expectKinds(&.{
+        .{ "bl f", 283, 0 },
+        .{ "b f", 282, 0 },
+        .{ "b.eq f", 280, 0 },
+        .{ "tbz x0, #1, f", 279, 0 },
+        .{ "adrp x0, x", 275, 0 },
+        .{ "adrp x0, x+16", 275, 16 },
+        .{ "add x0, x0, :lo12:x+16", 277, 16 },
+        .{ "ldrb w0, [x0, :lo12:x]", 278, 0 },
+        .{ "ldr x0, [x0, :lo12:x]", 286, 0 },
+        .{ "adrp x0, :got:x", 311, 0 },
+        .{ "ldr x0, [x0, :got_lo12:x]", 312, 0 },
+        .{ "add x0, x0, :tprel_hi12:x", 549, 0 },
+        .{ "add x0, x0, :tprel_lo12_nc:x", 551, 0 },
+        .{ "adrp x0, :gottprel:x", 541, 0 },
+        .{ "ldr x0, [x0, :gottprel_lo12:x]", 542, 0 },
+        .{ "adrp x0, :tlsdesc:x", 562, 0 },
+        .{ "ldr x1, [x0, :tlsdesc_lo12:x]", 563, 0 },
+        .{ "add x0, x0, :tlsdesc_lo12:x", 564, 0 },
+        .{ "movz x0, #:abs_g3:x", 269, 0 },
+        .{ ".xword x", 257, 0 },
+        .{ ".word x-.", 261, 0 },
+    }, arm_elf);
+    try expectKinds(&.{
+        .{ "adrp x0, _x@PAGE", 275, 0 },
+        .{ "add x0, x0, _x@PAGEOFF", 277, 0 },
+        .{ "adrp x0, _x@GOTPAGE", 311, 0 },
+        .{ "ldr x0, [x0, _x@GOTPAGEOFF]", 312, 0 },
+    }, arm_macho);
+}
+test "relocations only some formats have" {
+    const all = [_]struct { []const u8, Target, types.Special }{
+        .{ ".secrel32 x", coff64, .secrel32 },
+        .{ ".secidx x", coff64, .secidx },
+        .{ ".rva x", coff64, .imgrel32 },
+        .{ "leaq x@SECREL32(%rax), %rax", coff64, .secrel32 },
+        .{ "add x0, x0, :secrel_hi12:x", arm_coff, .secrel_hi12 },
+        .{ "add x0, x0, :secrel_lo12:x", arm_coff, .secrel_lo12 },
+        .{ "movq _x@TLVP(%rip), %rdi", macho64, .tlv },
+        .{ "adrp x0, _x@TLVPPAGE", arm_macho, .tlv_page },
+        .{ "ldr x0, [x0, _x@TLVPPAGEOFF]", arm_macho, .tlv_pageoff },
+    };
+    for (all) |x| {
+        const out = try whole(x[0], x[1]);
+        try testing.expectEqual(@as(usize, 1), out.relocs.len);
+        try testing.expectEqual(x[2], out.relocs[0].special);
+    }
+}
+
+// -------------------------------------------------------------------- what lib/ uses
+
+/// Every instruction of the .s and .S files and of the inline assembly for x86-64.
+const lib_x86_64 =
+    \\.text
+    \\.globl f
+    \\.type f,@function
+    \\f:
+    \\adc %rax, %rbx; add %rax, %rbx; addl $1, %eax; addq $1, %rax; and $-16, %rsp; andb $1, %al; andl $1, %eax; andq $-16, %rsp
+    \\call g; callq g; call *%rax; cmp %rax, %rbx; cmpb $0, (%rsi); cmpl $1, %eax; endbr64
+    \\f2xm1; fabs; fadd %st(1); fadd %st, %st(1); faddp; fchs; fdiv %st(1), %st; fildl (%rsp); fistl (%rsp); fld %st(1); fld1; fldcw (%rsp); fldenv (%rsp)
+    \\fldl 8(%rsp); fldl2e; fldln2; flds 8(%rsp); fldt 8(%rsp); fldz; fmulp; fnclex; fnstcw (%rsp); fnstenv (%rsp); fnstsw %ax
+    \\fpatan; fprem; fprem1; frndint; fscale; fsqrt; fstp %st(1); fstpl (%rsp); fstps (%rsp); fstpt (%rsp); fsts (%rsp); fstsw %ax; fsub %st(1); fsubr %st(1); fsubrp
+    \\fucomi %st(1); fucomip; fxam; fxch; fxch %st(1); fyl2x; fyl2xp1; fistpll (%rsp); fildll (%rsp)
+    \\hlt; inc %rax; int3
+    \\1: ja 1b; jae 1b; jb 1b; je 1b; jmp 1b; jmpq *%rax; jnz 1b; jz 1b; jnc 1b; jc 1b; jns 1b; js 1b; jp 1b; jnp 1b; jbe 1b; jge 1b; jg 1b; jl 1b; jle 1b; jne 1b
+    \\ldmxcsr (%rsp); lea 8(%rsp), %rax; leaq 8(%rsp), %rax; mov %rax, %rbx; mov $1, %eax; mov (%rsp), %rdi; movabsq $0x123456789a, %rax; movb $1, (%rax)
+    \\movd %xmm0, %eax; movdqa %xmm0, %xmm1; movdqu (%rax), %xmm0; movl $1, %eax; movq %rax, %rbx; movq %xmm0, %rax; movslq %eax, %rax; movw %ax, (%rax); movzwl %ax, %eax
+    \\movaps %xmm0, 16(%rsp); movups %xmm0, 16(%rsp)
+    \\nop; not %rax; or %rax, %rbx; orb $1, %al; pop %rax; popq %rax; push %rax; pushq %rax; pushq $0; ret; retq; shl $1, %rax; shl $4, %rax; shr $3, %rcx; stmxcsr (%rsp)
+    \\sub $8, %rsp; subq $8, %rsp; syscall; test %rax, %rax; testl %eax, %eax; testb $1, %al; xor %eax, %eax; xorl %eax, %eax; xorq %rax, %rax
+    \\cld; std; rep; movsq; rep movsb; rep stosb; rep stosq; repz cmpsb
+    \\addss %xmm0, %xmm1; cvtsd2si %xmm0, %rax; cvtss2si %xmm0, %eax; sqrtsd %xmm0, %xmm0; sqrtss %xmm0, %xmm0
+    \\cpuid; xgetbv; pause; rdtsc; rdtscp; crc32b %al, %ecx; crc32q %rax, %rcx; divq %rcx; negq %rax; rcr $1, %rax; rcrq $1, %rax; sbb %rax, %rbx; sar $1, %rax; setb %al; setc %al; sete %al
+    \\pushfq; popfq; xchg %rax, (%rcx); lock xaddq %rax, (%rcx); lock cmpxchg16b (%rdi); lock cmpxchgq %rcx, (%rdi); lock; orl $0, (%rsp); mfence; lfence; sfence
+    \\bswap %eax; bsfq %rax, %rcx; bsrl %eax, %ecx; bt $3, %eax; btsl $3, (%rdi); mulq %rcx; imul $3, %rax, %rcx; cmovne %rax, %rcx; prefetchw (%rax); prefetcht0 (%rax)
+    \\aesenc %xmm0, %xmm1; aesenclast %xmm0, %xmm1; aesdec %xmm0, %xmm1; aesdeclast %xmm0, %xmm1; aesimc %xmm0, %xmm1; aeskeygenassist $1, %xmm0, %xmm1
+    \\vaesenc %xmm0, %xmm1, %xmm2; vaesenclast %xmm0, %xmm1, %xmm2; vaesdec %xmm0, %xmm1, %xmm2; vaesdeclast %xmm0, %xmm1, %xmm2; vaesimc %xmm0, %xmm2; vaeskeygenassist $1, %xmm0, %xmm2
+    \\pclmulqdq $0, %xmm0, %xmm1; vpclmulqdq $0x11, %xmm0, %xmm1, %xmm2; vpshufd $0x1b, %xmm0, %xmm1; vpslldq $4, %xmm0, %xmm1; vpxor %xmm0, %xmm1, %xmm2; vpalignr $8, %xmm0, %xmm1, %xmm2
+    \\sha256rnds2 %xmm2, %xmm1; sha256rnds2 %xmm0, %xmm2, %xmm1; sha256msg1 %xmm2, %xmm1; sha256msg2 %xmm2, %xmm1; paddd %xmm0, %xmm1; palignr $4, %xmm0, %xmm1; pshufd $0xb1, %xmm0, %xmm1; punpcklqdq %xmm0, %xmm1
+    \\fxsave (%rdi); fxrstor (%rdi); xsave (%rdi); xsavec (%rdi); xrstor (%rdi); wrfsbase %rax; rdfsbase %rax; swapgs; iretq; sysretq; lgdt (%rax); lidt (%rax); invlpg (%rax); wrmsr; rdmsr; cli; sti
+    \\mov %cr3, %rax; mov %rax, %cr3; mov %ax, %ds; mov %fs:0, %rax; movq %gs:0x30, %rax; in %dx, %al; out %al, %dx; inb %dx, %al; outb %al, %dx; ud2
+    \\.size f, .-f
+    \\.weak g
+    \\.hidden g
+    \\.section .note.GNU-stack,"",@progbits
+;
+const lib_x86 =
+    \\.text
+    \\.globl f
+    \\f: calll g; call g; cmpl $1, %eax; fclex; fcompl (%esp); fcompp; fdiv %st(1), %st; fldl 4(%esp); fmul %st(1), %st; fstpl (%esp); fsubl (%esp); fucom; fucomp; fwait; fxtract
+    \\int $128; int $0x80; 1: jc 1b; jecxz 1b; jnc 1b; jns 1b; jp 1b; leal 4(%esp), %eax; movsbl %al, %eax; neg %eax; negl %eax; orl $1, %eax; popl %eax; pushl %eax; pushl $1; pushl 4(%esp); sahf; sar $1, %eax
+    \\shll $2, %eax; shrl $2, %eax; subl $4, %esp; xorl %eax, %eax; sbbl %eax, %eax; adcl $0, %eax; mull %ecx; mov %gs:0, %eax; movw %ax, %gs; pusha; popa; pushal; popal; ret $4; retl; lret; iret; fstcw (%esp)
+    \\call *%gs:16; jmp *%eax; pushf; popf; setc %al; movzbl %al, %eax; rep movsl; ljmp *(%eax); xchgl %ebx, %edi; aaa; hlt
+    \\leal x@TLSGD(,%ebx,1), %eax; movl x@GOTOFF(%ebx), %eax; movl x@GOT(%ebx), %eax; addl $_GLOBAL_OFFSET_TABLE_, %ebx; movl x@NTPOFF, %eax; movl x@INDNTPOFF, %eax
+    \\.data
+    \\.long f, f-., 1, x
+;
+const lib_arm64 =
+    \\.arch armv8-a+crc
+    \\.arch_extension memtag
+    \\.text
+    \\.balign 4
+    \\.global f
+    \\.type f,%function
+    \\.variant_pcs f
+    \\f:
+    \\add x0, x1, x2; add x0, x1, w2, uxtw; add x0, x1, w2, uxtw #3; add x0, x1, :lo12:g; adrp x0, g; adr x0, f; and x0, x0, #-16; and sp, x0, #-16; autib x30, x16; autibsp
+    \\b f; b.eq f; b.ne f; beq f; bne f; bcs f; bcc f; bhs f; blo f; bmi f; bpl f; bvs f; bvc f; bhi f; bls f; bge f; blt f; bgt f; ble f; bic x0, x1, x2; bl f; blr x1; br x1; bti c; bti j; bti jc
+    \\cbnz x0, f; cbz w0, f; chkfeat x16; cmn w0, #1; cmp x0, #1; csinc w0, w1, w2, eq; gcspushm x1; gcspopm x1; gcsss1 x1; gcsss2 x1; hint #8; mrs x1, gcspr_el0
+    \\ldp x0, x1, [sp]; ldp d8, d9, [x0, #64]; ldp q0, q1, [sp, #32]; ldr x0, [x1], #8; ldr w0, [x1, #4]!; ldr x0, [x0, #:lo12:g]; ldr x0, =g; ldr x0, =0x123456789abcdef; ldr w0, =1; ldrh w0, [x1]
+    \\mov x0, x1; mov x0, #0; mov x8, #139; mov x0, #0xffff0000; movk x0, #1, lsl #16; movz x0, #1; mrs x0, tpidr_el0; mrs x0, fpcr; mrs x0, fpsr; msr fpcr, x0; msr nzcv, x0; mrs x0, nzcv; msr daifset, #2; mrs x0, daif; orr x0, x1, x2, lsl #3
+    \\pacib x30, x16; pacibsp; ret; ret x1; retab; retaa; stp x0, x1, [sp, #-16]!; str x0, [x1, #8]; sub x0, x1, #1; subs x0, x0, #1; svc #0; svc 0; uxtw x0, w0; nop
+    \\ccmp x0, x1, #0, eq; ccmp w0, #1, #4, ne; dc civac, x0; dc zva, x0; dc cvau, x0; ic ivau, x0; dsb ish; dsb ishst; dmb ishld; isb; isb sy
+    \\ldaxp x0, x1, [x2]; ldaxr w0, [x1]; ldaxrb w0, [x1]; ldaxrh w0, [x1]; ldxp w0, w1, [x2]; ldxr x0, [x1]; ldxrb w0, [x1]; ldxrh w0, [x1]; ldrb w0, [x1, x2]; ldrsb x0, [x1]; ldrsw x0, [x1, #4]
+    \\stlxp w0, x1, x2, [x3]; stlxr w0, x1, [x2]; stlxrb w0, w1, [x2]; stlxrh w0, w1, [x2]; stxp w0, x1, x2, [x3]; stxr w0, w1, [x2]; stxrb w0, w1, [x2]; stxrh w0, w1, [x2]; ldar x0, [x1]; stlr w0, [x1]
+    \\mul x0, x1, x2; umulh x0, x1, x2; mvn x0, x1; neg x0, x1; eor x0, x1, x2; ror x0, x1, #7; lsl x0, x1, x2; asr w0, w1, #3; uxtb w0, w1; uxth w0, w1; clz x0, x1; rbit x0, x1; rev x0, x1; udiv x0, x1, x2; msub x0, x1, x2, x3
+    \\aesd v0.16b, v1.16b; aese v0.16b, v1.16b; aesimc v0.16b, v1.16b; aesmc v0.16b, v1.16b; sha256h.4s q0, q1, v2; sha256h2.4s q0, q1, v2; sha256su0.4s v0, v1; sha256su1.4s v0, v1, v2; mov.4s v0, v1
+    \\sha256h q0, q1, v2.4s; sha256h2 q0, q1, v2.4s; sha256su0 v0.4s, v1.4s; sha256su1 v0.4s, v1.4s, v2.4s; sha512h q0, q1, v2.2d; sha512su0 v0.2d, v1.2d
+    \\pmull v0.1q, v1.1d, v2.1d; pmull2 v0.1q, v1.2d, v2.2d; pmull2.1q v0, v1, v2; mov v0.16b, v1.16b; mov v0.d[1], x1; mov x0, v0.d[1]; fmov x0, d0; eor v0.16b, v1.16b, v2.16b; ext v0.16b, v1.16b, v2.16b, #8
+    \\yield; wfe; brk #0xf000; hlt #1; cas w0, w1, [x2]; casp x0, x1, x2, x3, [x4]; swpal x0, x1, [x2]; ldclrh w0, w1, [x2]; stadd x0, [x1]; crc32cx w0, w1, x2; prfm pldl1keep, [x0]; prfm pstl1strm, [x0, #64]
+    \\fcvtzs x0, d0; scvtf d0, x0; fmadd d0, d1, d2, d3; fsqrt s0, s1; frintx d0, d1; fcmp d0, #0.0; fcsel d0, d1, d2, gt; fabs v0.4s, v1.4s; fmla v0.4s, v1.4s, v2.s[1]; addv b0, v1.8b; cnt v0.8b, v1.8b; cmeq v0.16b, v1.16b, #0; shrn v0.8b, v1.8h, #4
+    \\tbl v0.16b, {v1.16b, v2.16b}, v3.16b; st1 {v0.4s, v1.4s}, [x0], #32; ld1r {v0.2d}, [x0]; st4 {v0.b, v1.b, v2.b, v3.b}[3], [x0]; ushll v0.8h, v1.8b, #0; zip1 v0.4s, v1.4s, v2.4s; ins v0.s[1], w1; smov x0, v1.h[2]
+    \\.word 1; .4byte 2; .xword f; .hword 3; .dword 4
+    \\.size f, .-f
+    \\.data
+    \\.quad f
+    \\.section .note.GNU-stack,"",%progbits
+;
+
+test "the instructions of lib/" {
+    _ = try whole(lib_x86_64, elf64);
+    _ = try whole(lib_x86, elf32);
+    _ = try whole(lib_arm64, arm_elf);
+}
+
+test "the directives of lib/" {
+    const both =
+        \\# 1 "file.S"
+        \\.file "file.S"
+        \\.macro ENTRY name, bias=4
+        \\.global \name
+        \\.hidden \name
+        \\.p2align \bias
+        \\\name:
+        \\.endm
+        \\ENTRY one
+        \\ENTRY two, 3
+        \\.cfi_startproc
+        \\.cfi_undefined 30
+        \\nop
+        \\.cfi_adjust_cfa_offset 16
+        \\.cfi_rel_offset 3, 0
+        \\.cfi_def_cfa 3, 16
+        \\.cfi_def_cfa_offset 32
+        \\.cfi_def_cfa_register 6
+        \\.cfi_offset 6, -16
+        \\nop
+        \\.cfi_restore 6
+        \\.cfi_endproc
+        \\.set alias, one
+        \\.protected two
+        \\.irp n,1,2,3
+        \\.byte \n
+        \\.endr
+        \\.rept 3
+        \\.byte 0
+        \\.endr
+        \\.align 8
+        \\.pushsection .data
+        \\.balign 8
+        \\.long 1
+        \\.4byte 2
+        \\.quad one
+        \\.double 1.5
+        \\.ascii "a\0"
+        \\.popsection
+        \\.section .rodata
+        \\.asciz "text"
+        \\.previous
+        \\.bss
+        \\.comm buffer,16,8
+        \\.lcomm local,4
+        \\.section .init,"ax",%progbits
+        \\nop
+        \\.section .tdata,"awT",@progbits
+        \\.long 5
+        \\.section .init_array,"aw",@init_array
+        \\.quad one
+        \\.weak nothing
+        \\.type nothing, @function
+        \\.size one, 4
+        \\.symver one, one@@V_1
+        \\.if 1 == 2
+        \\.error "no"
+        \\.elseif 0
+        \\.else
+        \\.byte 1
+        \\.endif
+        \\.ifdef one
+        \\.byte 2
+        \\.endif
+    ;
+    const x = try whole(both, elf64);
+    try testing.expect(x.find("one@@V_1") != null);
+    _ = try whole(both, arm_elf);
+    _ = try whole(".def _f; .scl 2; .type 32; .endef\n.globl _f\n_f: ret\n.weak_anti_dep h\n.set h, _f\n.section .drectve\n.ascii \" -export:f\"\n.section .xdata$x,\"dr\"\n.symidx _f\n", coff64);
+}
+
+// -------------------------------------------------------------------- what Sig's C compiler writes
+
+const c_elf =
+    \\.text
+    \\.section .text.f,"axG",@progbits,f,comdat
+    \\.weak f
+    \\.hidden f
+    \\.type f,@function
+    \\.p2align 4
+    \\f:
+    \\.cfi_startproc
+    \\.file 1 "a.c"
+    \\.loc 1 3 0
+    \\nop
+    \\.cfi_def_cfa_offset 16
+    \\.cfi_remember_state
+    \\nop
+    \\.loc 1 4 0
+    \\.cfi_restore_state
+    \\nop
+    \\.cfi_endproc
+    \\.size f, .-f
+    \\.type v,@object
+    \\.section .data.rel.ro.v,"aw",@progbits
+    \\.globl v
+    \\v: .quad f+8
+    \\.byte 1
+    \\.short 2
+    \\.zero 5
+    \\.size v, .-v
+    \\.section .rodata.str1.1,"aMS",@progbits,1
+    \\.LC0: .asciz "text"
+    \\.section .tbss,"awT",@nobits
+    \\.type t,@tls_object
+    \\t: .zero 8
+    \\.comm c,8,8
+    \\.local l
+    \\.comm l,4,4
+    \\.type i,@gnu_indirect_function
+    \\.set i, f
+    \\.internal n
+;
+test "C for ELF" {
+    for ([_]Target{ elf64, arm_elf }) |t| {
+        const out = try whole(c_elf, t);
+        const f = out.find("f").?;
+        try testing.expectEqual(types.Binding.weak, f.binding);
+        try testing.expectEqual(types.Visibility.hidden, f.visibility);
+        try testing.expectEqual(@as(u8, 1), out.sections[f.section].selection);
+        try testing.expectEqual(types.Kind.tls, out.find("t").?.kind);
+        try testing.expectEqual(types.Kind.ifunc, out.find("i").?.kind);
+        try testing.expectEqual(types.Place.common, out.find("c").?.place);
+        var tables: u32 = 0;
+        for (out.sections) |*s| {
+            if (std.mem.eql(u8, s.name, ".eh_frame") or std.mem.eql(u8, s.name, ".debug_line")) tables += 1;
+        }
+        try testing.expectEqual(@as(u32, 2), tables);
+    }
+}
+
+test "C for Windows" {
+    const x86_64 =
+        \\.section .text$f,"xr",discard,f
+        \\.globl f
+        \\.def f
+        \\.scl 2
+        \\.type 32
+        \\.endef
+        \\.p2align 4
+        \\f:
+        \\.seh_proc f
+        \\pushq %rbp
+        \\.seh_pushreg %rbp
+        \\subq $48, %rsp
+        \\.seh_stackalloc 48
+        \\leaq 32(%rsp), %rbp
+        \\.seh_setframe %rbp, 32
+        \\movaps %xmm6, 16(%rsp)
+        \\.seh_savexmm %xmm6, 16
+        \\movq %rsi, 8(%rsp)
+        \\.seh_savereg %rsi, 8
+        \\.seh_endprologue
+        \\call g
+        \\addq $48, %rsp
+        \\popq %rbp
+        \\ret
+        \\.seh_endproc
+        \\.section .drectve,"yni"
+        \\.ascii " /EXPORT:f"
+        \\.section .tls$,"dw"
+        \\t: .long 0
+        \\.section .rdata$r,"dr",discard,r
+        \\.globl r
+        \\r: .quad f
+        \\.weak w
+        \\w: .long 4
+    ;
+    const out = try whole(x86_64, coff64);
+    try testing.expectEqual(@as(u8, 2), out.sections[out.find("f").?.section].selection);
+    var unwind: u32 = 0;
+    for (out.sections) |*s| {
+        if (std.mem.startsWith(u8, s.name, ".pdata")) {
+            try testing.expectEqual(@as(u64, 12), s.size);
+            try testing.expectEqual(@as(u32, 3), s.reloc_count);
+            unwind += 1;
+        }
+        if (std.mem.startsWith(u8, s.name, ".xdata")) unwind += 1;
+    }
+    try testing.expectEqual(@as(u32, 2), unwind);
+
+    _ = try whole(
+        \\.globl f
+        \\.def f
+        \\.scl 2
+        \\.type 32
+        \\.endef
+        \\f:
+        \\.seh_proc f
+        \\sub sp, sp, #64
+        \\.seh_stackalloc 64
+        \\stp x29, x30, [sp, #-16]!
+        \\.seh_save_fplr_x 16
+        \\mov x29, sp
+        \\.seh_set_fp
+        \\sub sp, sp, #32
+        \\.seh_stackalloc 32
+        \\stp x19, x20, [sp, #0]
+        \\.seh_save_regp x19, 0
+        \\str x21, [sp, #16]
+        \\.seh_save_reg x21, 16
+        \\str d8, [sp, #24]
+        \\.seh_save_freg d8, 24
+        \\add x29, sp, #32
+        \\.seh_add_fp 32
+        \\nop
+        \\.seh_nop
+        \\.seh_endprologue
+        \\bl g
+        \\.seh_startepilogue
+        \\sub sp, x29, #32
+        \\.seh_add_fp 32
+        \\ldp x19, x20, [sp, #0]
+        \\.seh_save_regp x19, 0
+        \\ldp x29, x30, [sp], #16
+        \\.seh_save_fplr_x 16
+        \\add sp, sp, #64
+        \\.seh_stackalloc 64
+        \\.seh_endepilogue
+        \\ret
+        \\.seh_endproc
+        \\adrp x0, x+4
+        \\add x0, x0, :lo12:x+4
+        \\ldr x1, [x0, :lo12:y]
+    , arm_coff);
+}
+
+test "C for the Mac" {
+    const data =
+        \\.section __TEXT,__text,regular,pure_instructions
+        \\.build_version macos, 14, 0 sdk_version 14, 2
+        \\.globl _f
+        \\.weak_definition _f
+        \\.private_extern _f
+        \\.p2align 2
+        \\_f:
+        \\.cfi_startproc
+        \\nop
+        \\.cfi_def_cfa_offset 16
+        \\nop
+        \\.cfi_endproc
+        \\Ltemp: nop
+        \\.section __TEXT,__cstring,cstring_literals
+        \\L_.str: .asciz "text"
+        \\.section __DATA,__thread_vars,thread_local_variables
+        \\.globl _t
+        \\.p2align 3
+        \\_t: .quad __tlv_bootstrap
+        \\.quad 0
+        \\.quad _t$tlv$init
+        \\.tbss _t$tlv$init, 4, 2
+        \\.section __DATA,__mod_init_func,mod_init_funcs
+        \\.p2align 3
+        \\.quad _f
+        \\.section __DATA,__data
+        \\_d: .quad L_.str
+        \\.long _f-_d
+        \\.no_dead_strip _d
+        \\.zerofill __DATA,__bss,_z,16,3
+        \\.comm _c,8,3
+        \\.weak_reference _w
+        \\.quad _w
+        \\.section __DWARF,__debug_info,regular,debug
+        \\.long Lend-Lstart
+        \\Lstart: .quad _f
+        \\Lend:
+        \\.subsections_via_symbols
+    ;
+    for ([_]Target{ macho64, arm_macho }) |t| {
+        const out = try whole(data, t);
+        try testing.expectEqual(@as(u32, 1), out.flags & 1);
+        try testing.expectEqual(@as(u32, 1), out.platform);
+    }
+    _ = try whole("_f: bl _g\nadrp x0, _x@PAGE+8\nadd x0, x0, _x@PAGEOFF+8\nldr x0, [x0, _y@GOTPAGEOFF]\n", arm_macho);
+    _ = try whole("_f: call _g\nmovq _y@GOTPCREL(%rip), %rax\nleaq _x+8(%rip), %rax\nmovl $1, _x(%rip)\n", macho64);
+}
+
+test "refused" {
+    for ([_][]const u8{
+        "movq %rax, %eax",       "frobnicate %rax", "movb $1, %rax",       "jmp .Lnowhere", ".unknown 1", ".include \"x\"", "mov %rax",
+        "leaq (%rax,%rsp), %rcx", "1f:",             ".macro m\nnop",       ".if 1",         ".byte 300",  ".quad a-b",      "x: nop\nx: nop",
+        ".section .bss\n.long 1", ".cfi_startproc",  "vgatherdps %xmm0, (%rax), %xmm1",
+    }) |x| try refused(x, elf64);
+    for ([_][]const u8{
+        "add x0, w1, w2", "mov x0, #0x12345678", "ldr x0, [x1, #3000001]", "add x0, x1, #5000", "ld1d {z0.d}, p0/z, [x0]", "stp x0, x1, [sp, #12]",
+        "and x0, x1, #5", "b.xx f",             "mov x0",                 "adrp x0, #5",       "ldr x0, [w1]",
+    }) |x| try refused(x, arm_elf);
+    try refused("mov r0, r1", .{ .arch = .arm, .format = .elf });
+}
+
+test "too little memory" {
+    var diag: types.Diag = .{};
+    var k: usize = 256;
+    while (true) : (k *= 2) {
+        const out = root.assemble(lib_x86_64, .{ .target = elf64 }, Room.mem[0..k], &diag) catch |err| {
+            try testing.expectEqual(error.NoSpace, err);
+            continue;
+        };
+        var room: usize = 64;
+        while (true) : (room *= 2) {
+            _ = root.object.write(&out, elf64, Room.file[0..room]) catch |err| {
+                try testing.expectEqual(error.NoSpace, err);
+                continue;
+            };
+            break;
+        }
+        break;
+    }
+}

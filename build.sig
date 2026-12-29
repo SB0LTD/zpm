@@ -762,6 +762,9 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // PDB files, for the Windows programs of the Sig compiler (docs/PDB.md).
     _ = try ctx.addModule("pdb", "src/pdb/pdb.sig");
     _ = try addTest(ctx, test_all, "test-pdb", "src/pdb/pdb.sig", &.{});
+    // The assembler of the Sig compiler: x86, ARM64 and RISC-V to ELF, COFF and Mach-O.
+    _ = try ctx.addModule("assembler", "src/assembler/assembler.sig");
+    _ = try addTest(ctx, test_all, "test-assembler", "src/assembler/assembler.sig", &.{});
 
     // compress.sig is the root; lzfse.sig imports lzvn.sig by relative path.
     _ = try ctx.addModule("compress", "src/compress/compress.sig");
