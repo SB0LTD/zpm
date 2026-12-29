@@ -496,8 +496,8 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
                             self.rules.audit.note(self.callOf(tool, row, now), .{ .answer = .allow, .why = row.decision.?.why, .risk = row.decision.?.risk }, .answered, row.repaired);
                             // The definition may have changed while waiting,
                             // or the tool may have been switched off.
-                            const anew = self.rules.decide(self.callOf(tool, row, now));
-                            if (tool.fingerprint != request.fingerprint or anew.answer == .deny) {
+                            const verdict_now = self.rules.decide(self.callOf(tool, row, now));
+                            if (tool.fingerprint != request.fingerprint or verdict_now.answer == .deny) {
                                 self.rules.done(self.question);
                                 self.question = 0;
                                 if (!self.settle(row, .denied, "The tool changed while it was waiting. It did not run.", now)) return self.finish(.out_of_room);

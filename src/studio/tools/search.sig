@@ -34,7 +34,7 @@ const Regex = files.Regex;
 extern "kernel32" fn ReadFile(paths.Handle, [*]u8, u32, *u32, ?*anyopaque) callconv(.winapi) c_int;
 extern "kernel32" fn GetActiveProcessorCount(u16) callconv(.winapi) u32;
 
-pub const most_threads = 4;
+pub const most_threads = 8;
 /// Files on their way; a power of two.
 const slots = 64;
 const most_text = 4 << 20;
