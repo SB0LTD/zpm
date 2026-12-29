@@ -9,6 +9,8 @@ const x86 = @import("x86.sig");
 const arm64 = @import("arm64.sig");
 const riscv = @import("riscv.sig");
 const s390x = @import("s390x.sig");
+const avr = @import("avr.sig");
+const m68k = @import("m68k.sig");
 const mips = @import("mips.sig");
 const loongarch = @import("loongarch.sig");
 const arm = @import("arm.sig");
@@ -105,6 +107,8 @@ fn register(a: *Asm, l: *Lex) Error!u32 {
         .arm, .thumb => arm.dwarf(a, w),
         .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.dwarf(w),
         .sparc64 => sparc64.dwarf(w),
+        .avr => avr.dwarf(w),
+        .m68k => m68k.dwarf(w),
     } orelse return a.fail("not a register: '{s}'", .{w});
 }
 
@@ -130,6 +134,8 @@ pub fn directive(a: *Asm, w: []const u8, l: *Lex) Error!void {
                 .mips, .mipsel, .mips64, .mips64el => 31,
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => 65,
                 .sparc64 => 15,
+                .avr => 36,
+                .m68k => m68k.return_column,
             },
             .simple = simple,
             .line = a.line,
@@ -275,7 +281,7 @@ fn table(a: *Asm, eh: bool) Error!void {
     const ptr = a.pointerSize();
     try a.alignTo(ptr, 0, 1, 0);
     const code_align: u64 = if (a.arch() == .aarch64) 4 else 1;
-    const data_align: i64 = -@as(i64, ptr);
+    const data_align: i64 = if (a.arch() == .avr) -1 else -@as(i64, ptr);
     const macho = a.macho();
     var leaders: [32]u32 = undefined;
     var leaders_len: usize = 0;
@@ -332,6 +338,10 @@ fn table(a: *Asm, eh: bool) Error!void {
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => try a.bytes(&.{ 0x0c, 1, 0 }),
                 .sparc64 => try a.bytes(&.{ 0x0c, 14, 0xff, 0x0f }), // CFA = %sp + 2047
                 .arm, .thumb => try a.bytes(&.{ 0x0c, 13, 0 }),
+                // The stack pointer is below the last byte: CFA = SP + 3, the return address at CFA - 2.
+                .avr => try a.bytes(&.{ 0x0c, 32, 3, 0x80 | 36, 2 }),
+                // The return address is on top of the stack: CFA = %sp + 4.
+                .m68k => try a.bytes(&.{ 0x0c, 15, 4, 0x80 | m68k.return_column, 1 }),
             };
             try a.alignTo(ptr, 0, 1, 0);
             try a.defineHere(stop);
@@ -365,6 +375,8 @@ fn table(a: *Asm, eh: bool) Error!void {
             .x86 => 4,
             .s390x => 160,
             .sparc64 => 2047,
+            .avr => 3,
+            .m68k => 4,
             else => 0,
         };
         if (f.simple) cfa = 0;

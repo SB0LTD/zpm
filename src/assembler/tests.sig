@@ -944,3 +944,118 @@ test "SPARC" {
     _ = try whole("f: .cfi_startproc; save %sp,-176,%sp; .cfi_window_save; .cfi_register 15,31; .cfi_def_cfa_register 30; bne f; nop; ldx [%l7+%o0],%o0,%gdop(main); ret; restore; .cfi_endproc; .align 8; x: .xword f; .type f,#function", sparc);
     for ([_][]const u8{ "add %o0,%o1", "add %o0,4096,%o0", "mov %q1,%o0", "faddd %f0,%f1,%f2", "ldd [%o0],%o1", "sll %o0,32,%o0", "b .+2", "bne %fcc0,.", "vis %o0", "cas [%o0+8],%o1,%o2" }) |x| try refused(x, sparc);
 }
+
+const avr_elf: Target = .{ .arch = .avr, .format = .elf };
+
+test "AVR" {
+    const all = [_]struct { []const u8, []const u8 }{
+        .{ "ldi r24,0x10", "\x80\xe1" },         .{ "rjmp .", "\x00\xc0" },               .{ "rjmp .-2", "\xff\xcf" },
+        .{ "brne .-4", "\xf1\xf7" },              .{ "push r28", "\xcf\x93" },             .{ "in r28,0x3d", "\xcd\xb7" },
+        .{ "in r28,__SP_L__", "\xcd\xb7" },       .{ "out 0x3e,r29", "\xde\xbf" },         .{ "movw r30,r24", "\xfc\x01" },
+        .{ "movw r31:r30,r25:r24", "\xfc\x01" },  .{ "adiw r24,1", "\x01\x96" },           .{ "adiw Z,1", "\x31\x96" },
+        .{ "lds r24,0x100", "\x80\x91\x00\x01" }, .{ "sts 0x100,r24", "\x80\x93\x00\x01" }, .{ "ldd r24,Y+1", "\x89\x81" },
+        .{ "std Y+1,r24", "\x89\x83" },           .{ "ld r24,X+", "\x8d\x91" },            .{ "st -Y,r24", "\x8a\x93" },
+        .{ "ld r24,Z", "\x80\x81" },              .{ "cli", "\xf8\x94" },                  .{ "sei", "\x78\x94" },
+        .{ "ret", "\x08\x95" },                   .{ "lpm r24,Z+", "\x85\x91" },           .{ "lpm", "\xc8\x95" },
+        .{ "clr r1", "\x11\x24" },                .{ "clr __zero_reg__", "\x11\x24" },     .{ "sbi 5,5", "\x2d\x9a" },
+        .{ "call 0x100", "\x0e\x94\x80\x00" },  .{ "sbiw r28,16", "\x60\x97" },          .{ "ser r16", "\x0f\xef" },
+        .{ "ldi r24,lo8(0x1234)", "\x84\xe3" },   .{ "subi r24,lo8(-(1))", "\x8f\x5f" },   .{ "icall", "\x09\x95" },
+        .{ ".word 1 $ .long 2", "\x01\x00\x02\x00\x00\x00" }, .{ "breq 1f $ nop $ 1:", "\x09\xf0\x00\x00" },
+        .{ "ldi r24,lo8(b-a) $ a: nop $ b:", "\x82\xe0\x00\x00" }, .{ "nop ; what stands here", "\x00\x00" },
+    };
+    for (all) |x| try expectBytes(x[1], x[0], avr_elf);
+    try expectKinds(&.{
+        .{ "ldi r24,lo8(x)", 6, 0 },
+        .{ "ldi r25,hi8(x+2)", 7, 2 },
+        .{ "subi r24,lo8(-(x))", 9, 0 },
+        .{ "sbci r25,hi8(-(x+1))", 10, 1 },
+        .{ "ldi r30,lo8(gs(f))", 24, 0 },
+        .{ "ldi r30,pm_lo8(f)", 12, 0 },
+        .{ "ldi r31,hi8(pm(f))", 13, 0 },
+        .{ "ldi r24,hhi8(x)", 22, 0 },
+        .{ "call f", 18, 0 },
+        .{ "rcall f", 3, 0 },
+        .{ "brne f", 2, 0 },
+        .{ "lds r24,x", 4, 0 },
+        .{ "in r24,x", 34, 0 },
+        .{ "sbi x,1", 35, 0 },
+        .{ "ldd r24,Y+x", 20, 0 },
+        .{ "adiw r24,x", 21, 0 },
+        .{ ".word gs(f)", 5, 0 },
+        .{ ".word x", 4, 0 },
+        .{ ".long x", 1, 0 },
+        .{ ".byte lo8(x)", 27, 0 },
+    }, avr_elf);
+    _ = try whole("f: .cfi_startproc $ push r28 $ .cfi_def_cfa_offset 4 $ .cfi_offset 28,-3 $ rcall f $ pop r28 $ ret $ .cfi_endproc $ .arch avr5", avr_elf);
+    for ([_][]const u8{ "ldi r15,1", "adiw r23,1", "ldd r24,X+1", "in r1,64", "rjmp .+1", "movw r1,r2", "ld r26,X+", "mov r32,r0", "vadd r1,r2", "lpm r1,X" }) |x| try refused(x, avr_elf);
+}
+
+const m68k_elf: Target = .{ .arch = .m68k, .format = .elf };
+
+test "68020" {
+    const all = [_]struct { []const u8, []const u8 }{
+        .{ "nop", "\x4e\x71" },                                 .{ "rts", "\x4e\x75" },
+        .{ "move.l 8(%a0),%d0", "\x20\x28\x00\x08" },           .{ "move.l (8,%a0),%d0", "\x20\x28\x00\x08" },
+        .{ "movel %a0@(8),%d0", "\x20\x28\x00\x08" },           .{ "MOVE.L (8,A0),D0", "\x20\x28\x00\x08" },
+        .{ "move.l %d0,-(%sp)", "\x2f\x00" },                   .{ "movel %d0,%sp@-", "\x2f\x00" },
+        .{ "move.l (%sp)+,%d2", "\x24\x1f" },                   .{ "movel %sp@+,%d2", "\x24\x1f" },
+        .{ "move.b %d0,-5(%fp)", "\x1d\x40\xff\xfb" },          .{ "moveq #-1,%d0", "\x70\xff" },
+        .{ "move.w (4,%a0,%d1.l*4),%d0", "\x30\x30\x1c\x04" },  .{ "movew %a0@(4,%d1:l:4),%d0", "\x30\x30\x1c\x04" },
+        .{ "lea 4(%sp),%sp", "\x4f\xef\x00\x04" },              .{ "link.w %fp,#-8", "\x4e\x56\xff\xf8" },
+        .{ "unlk %fp", "\x4e\x5e" },                            .{ "addq.l #1,%d0", "\x52\x80" },
+        .{ "add.l %d1,%d0", "\xd0\x81" },                       .{ "add.l #1000,%d0", "\x06\x80\x00\x00\x03\xe8" },
+        .{ "cmp.l %d1,%d0", "\xb0\x81" },                       .{ "tst.l %d0", "\x4a\x80" },
+        .{ "ext.l %d0", "\x48\xc0" },                           .{ "extb.l %d0", "\x49\xc0" },
+        .{ "swap %d0", "\x48\x40" },                            .{ "lsl.l #2,%d0", "\xe5\x88" },
+        .{ "asr.l %d1,%d0", "\xe2\xa0" },                       .{ "mulu.w %d1,%d0", "\xc0\xc1" },
+        .{ "mulu.l %d1,%d0", "\x4c\x01\x00\x00" },              .{ "mulu.l %d1,%d2:%d0", "\x4c\x01\x04\x02" },
+        .{ "divul.l %d1,%d2:%d0", "\x4c\x41\x00\x02" },         .{ "divu.l %d1,%d2:%d0", "\x4c\x41\x04\x02" },
+        .{ "divsl %d1,%d0", "\x4c\x41\x08\x00" },               .{ "seq %d0", "\x57\xc0" },
+        .{ "movem.l %d2-%d3/%a2,-(%sp)", "\x48\xe7\x30\x20" },  .{ "movem.l (%sp)+,%d2-%d3/%a2", "\x4c\xdf\x04\x0c" },
+        .{ "bfextu %d0{#8:#4},%d1", "\xe9\xc0\x12\x04" },       .{ "bfffo %d0{#0:#32},%d1", "\xed\xc0\x10\x00" },
+        .{ "btst #3,%d0", "\x08\x00\x00\x03" },                 .{ "cas.l %d0,%d1,(%a0)", "\x0e\xd0\x00\x40" },
+        .{ "trap #0", "\x4e\x40" },                             .{ "jsr (%a0)", "\x4e\x90" },
+        .{ "jmp %a0@", "\x4e\xd0" },                            .{ "move.w %sr,%d0", "\x40\xc0" },
+        .{ "move.w #0x2700,%sr", "\x46\xfc\x27\x00" },          .{ "ori.w #0x700,%sr", "\x00\x7c\x07\x00" },
+        .{ "move.l %usp,%a0", "\x4e\x68" },                     .{ "fmove.x %fp0,%fp1", "\xf2\x00\x00\x80" },
+        .{ "fmove.d 8(%fp),%fp0", "\xf2\x2e\x54\x00\x00\x08" }, .{ "fadd.x %fp1,%fp0", "\xf2\x00\x04\x22" },
+        .{ "fmove.l #0,%fpcr", "\xf2\x3c\x90\x00\x00\x00\x00\x00" }, .{ "fmove.l %fpsr,%d0", "\xf2\x00\xa8\x00" },
+        .{ "fnop", "\xf2\x80\x00\x00" },                        .{ "nop | what stands here", "\x4e\x71" },
+        .{ ".word 1; .long 2", "\x00\x01\x00\x00\x00\x02" },    .{ "1: bra 1b", "\x60\xfe" },
+        .{ "bra 1f; 1: nop", "\x60\x00\x00\x02\x4e\x71" },      .{ "beq.s 1f; nop; 1:", "\x67\x02\x4e\x71" },
+        .{ "jne 1f; .space 200; 1:", "\x66\x00\x00\xca" ++ "\x00" ** 200 }, .{ "bsr.w 1f; 1:", "\x61\x00\x00\x02" },
+        .{ "bne.l 1f; 1:", "\x66\xff\x00\x00\x00\x04" },        .{ "fbeq 1f; nop; 1:", "\xf2\x81\x00\x04\x4e\x71" },
+        .{ "1: dbra %d0,1b", "\x51\xc8\xff\xfe" },              .{ "fbne.l 1f; 1:", "\xf2\xce\x00\x00\x00\x04" },
+        .{ "move.b 0x10.w,%d0", "\x10\x38\x00\x10" },           .{ "move.b (0x10).w,%d0", "\x10\x38\x00\x10" },
+    };
+    for (all) |x| try expectBytes(x[1], x[0], m68k_elf);
+    try expectKinds(&.{
+        .{ "move.l x,%d0", 1, 0 },
+        .{ "move.l #x+4,%d0", 1, 4 },
+        .{ "move.l x.w,%d0", 2, 0 },
+        .{ "lea (x,%pc),%a0", 4, 2 },
+        .{ "lea %pc@(x+4),%a0", 4, 6 },
+        .{ "lea (x.w,%pc),%a0", 5, 0 },
+        .{ "jsr f", 1, 0 },
+        .{ "bsr.l f", 4, 0 },
+        .{ "jbsr f", 4, 0 },
+        .{ "bra.w f", 5, 0 },
+        .{ "bne.s f", 6, -1 },
+        .{ "bsr.l f@PLTPC", 13, 0 },
+        .{ "bsr.l f@PLT", 13, 0 },
+        .{ "lea (_GLOBAL_OFFSET_TABLE_@GOTPC,%pc),%a5", 7, 2 },
+        .{ "move.l (x@GOTPCREL,%pc),%a0", 7, 2 },
+        .{ "move.l x@GOT(%a5),%a0", 10, 0 },
+        .{ "move.l x@GOT.w(%a5),%a0", 11, 0 },
+        .{ "lea (x@TLSGD,%a5),%a0", 25, 0 },
+        .{ "lea (x@TLSLDM,%a5),%a0", 28, 0 },
+        .{ "lea (x@TLSLDO,%a5),%a0", 31, 0 },
+        .{ "move.l (x@TLSIE,%a5),%a0", 34, 0 },
+        .{ "add.l #x@TLSLE,%a0", 37, 0 },
+        .{ ".long x", 1, 0 },
+        .{ ".word x", 2, 0 },
+        .{ ".long x-.", 4, 0 },
+    }, m68k_elf);
+    _ = try whole("f: .cfi_startproc; link.w %fp,#0; .cfi_def_cfa 14,8; .cfi_offset 14,-8; jsr g; unlk %fp; .cfi_def_cfa %sp,4; rts; .cfi_endproc; .even; .align 4; .globl f; .type f,@function", m68k_elf);
+    for ([_][]const u8{ "move.b %a0,%d0", "movem.b %d0,(%a0)", "lea %d0,%a0", "asl.l #9,%d0", "bra.s 1f; 1:", "bra 4", "move.l ([4,%a0]),%d0", "moveq #300,%d0", "fmove.d #1,%fp0", "fsin.x %fp0", "vadd %d0", "add.l (%a0,%d0*3),%d1", "mulu.l %d1,%d0:%d0", "cas.l %a0,%d0,(%a1)", ".cpu 68000" }) |x| try refused(x, m68k_elf);
+}

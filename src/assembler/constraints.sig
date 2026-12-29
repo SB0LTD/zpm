@@ -177,6 +177,8 @@ pub fn parse(text: []const u8, arch: Arch, diag: *Diag) Error!Constraint {
                 .arm, .thumb => arm32Letter(a, text[i..], arch == .thumb),
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => ppcLetter(a, text[i..]),
                 .sparc64 => sparcLetter(a, text[i..]),
+                .avr => avrLetter(a, text[i..]),
+                .m68k => m68kLetter(a, text[i..]),
             };
             if (used == 0) return fail(diag, "unknown constraint '{s}'", .{text});
             i += used - 1;
@@ -220,6 +222,10 @@ fn allGeneral(arch: Arch) u32 {
         // Not %g0, what an address takes on the way (%g1, %g5), what the system has, the
         // stack, frames and ways back.
         .sparc64 => sparc_general,
+        // r0 and r1 are the compiler's own, r28 and r29 may be the frame.
+        .avr => 0xcfff_fffc,
+        // Not d1 and a1, which the compiler needs on the way, the frame and the stack.
+        .m68k => m68k_general,
     };
 }
 
@@ -417,6 +423,51 @@ fn sparcLetter(a: *Alternative, t: []const u8) usize {
     }
     return 1;
 }
+fn avrLetter(a: *Alternative, t: []const u8) usize {
+    const r = &a.registers.general;
+    switch (t[0]) {
+        'l' => r.* |= 0x0000_fffc,
+        'd' => r.* |= 0xcfff_0000,
+        'a' => r.* |= 0x00ff_0000,
+        // Pointers: the lower register of each pair stands for it.
+        'e' => r.* |= 0x5400_0000,
+        'b' => r.* |= 0x5000_0000,
+        'x' => r.* |= 0x0400_0000,
+        'y' => r.* |= 0x1000_0000,
+        'z' => r.* |= 0x4000_0000,
+        'w' => r.* |= 0x4500_0000,
+        't' => r.* |= 1,
+        'Q' => a.memory = true,
+        'I' => a.immediate = range(0, 63),
+        'J' => a.immediate = range(-63, 0),
+        'K' => a.immediate = range(2, 2),
+        'L' => a.immediate = range(0, 0),
+        'M' => a.immediate = range(0, 255),
+        'N' => a.immediate = range(-1, -1),
+        'P' => a.immediate = range(1, 1),
+        'R' => a.immediate = range(-6, 5),
+        else => return 0,
+    }
+    return 1;
+}
+const m68k_general = 0x3dfd;
+fn m68kLetter(a: *Alternative, t: []const u8) usize {
+    switch (t[0]) {
+        'd' => a.registers.general |= m68k_general & 0xff,
+        'a' => a.registers.general |= m68k_general & 0xff00,
+        // Not fp1, as above.
+        'f' => a.registers.vector |= 0xfd,
+        'Q', 'U' => a.memory = true,
+        'I' => a.immediate = range(1, 8),
+        'J' => a.immediate = range(-0x8000, 0x7fff),
+        'L' => a.immediate = range(-8, -1),
+        'N' => a.immediate = range(24, 31),
+        'O' => a.immediate = range(16, 16),
+        'P' => a.immediate = range(8, 15),
+        else => return 0,
+    }
+    return 1;
+}
 fn zLetter(a: *Alternative, t: []const u8) usize {
     switch (t[0]) {
         'a' => a.registers.general |= 0x7ffe,
@@ -512,6 +563,16 @@ pub fn byName(name: []const u8, arch: Arch) ?Registers {
         .arm, .thumb => {
             const n = arm32.plain(name) orelse return null;
             const bit = @as(u32, 1) << @intCast(n & 31);
+            return if (n < 16) .{ .general = bit } else .{ .vector = bit };
+        },
+        .avr => {
+            const s = @import("avr.sig");
+            const n = s.register(name) orelse s.pointer(name) orelse return null;
+            return .{ .general = @as(u32, 1) << @intCast(n) };
+        },
+        .m68k => {
+            const n = @import("m68k.sig").register(name) orelse return null;
+            const bit = @as(u32, 1) << @intCast(n & 15);
             return if (n < 16) .{ .general = bit } else .{ .vector = bit };
         },
         .sparc64 => {
