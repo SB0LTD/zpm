@@ -14,7 +14,7 @@ const sel = @import("select.sig");
 const ra = @import("regalloc.sig");
 const emit = @import("emit.sig");
 const split64 = @import("split64.sig");
-pub const softfloat = @import("softfloat.sig");
+pub const softfloat = @import("softfloat32.sig");
 pub const as = @import("arm32_asm.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
@@ -97,6 +97,8 @@ pub fn narrow(f: *Func, s: *Scratch, conf: Config) Error!void {
     if (conf.fpu != .double) try softfloat.run(f, conf.soft orelse return error.Unsupported);
     try places(f);
     try split64.run(f, s);
+    // Library functions for halves take floats in general registers too.
+    try places(f);
 }
 
 // Floats at the places a convention gives them.
@@ -217,6 +219,11 @@ fn sent(f: *Func, v: V, old: []const u32, new: []u32) Error!u32 {
 fn got(f: *Func, v: V) Error!void {
     const c = f.call(v);
     const ty = f.insts[v].ty;
+    if (single(c.ret[0]) == null) if (single(c.ret[1])) |r| {
+        // Behind another whole register: only its own lower half can be meant.
+        if (r & 1 != 0) return error.Unsupported;
+        c.ret[1] = Loc.sse(r >> 1);
+    };
     if (!ty.isSse()) return;
     const nx = f.insts[v].next;
     const second: V = if (nx != none and f.insts[nx].op == .callres) nx else none;

@@ -189,7 +189,7 @@ pub const params32 = [params.len]Param{
     .{ .ty = .i32, .loc = ir.Loc.stack(8) },
 };
 pub const Inputs = [params.len]u64;
-/// Library functions of a 32-bit processor (split64.sig, softfloat.sig) as the interpreter knows them.
+/// Library functions of a 32-bit processor (split64.sig, softfloat32.sig) as the interpreter knows them.
 pub const Library = *const fn (m: *Mem, sym: u32, args: []const u32) Failure!?u64;
 
 /// Runs the IR.
@@ -300,7 +300,7 @@ pub fn interpretWith(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32,
                     }
                     var sum: u64 = i.aux;
                     var k: usize = 0;
-                    while (k < ar.len) : (k += 2) sum = mix(sum, mask(val[ar[k]], f.insts[ar[k]].ty)[0], small and f.insts[ar[k]].ty.size() == 8);
+                    while (k < ar.len) : (k += 2) sum = mix(sum, mask(val[ar[k]], f.typeOf(ar[k]))[0], small and f.typeOf(ar[k]).size() == 8);
                     r[0] = callee(m, &trace, sum);
                     tmp[v][0] = r[0] >> 32;
                 },

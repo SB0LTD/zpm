@@ -33,7 +33,7 @@ can retry or take another way.
 | `arm64.sig` | ARM64: addresses and constants made to fit, selection (an index may be the lower half of a register), accesses that touch moved together, frame, `ldp`/`stp`, pre- and post-increment, instructions |
 | `arm64_asm.sig` | ARM64: encoding |
 | `split64.sig` | for a processor with registers of 32 bits: 64-bit integers become halves |
-| `softfloat.sig` | ARM without (all) float registers: floats become integers and library calls |
+| `softfloat32.sig` | ARM without (all) float registers: floats become integers and library calls |
 | `arm32.sig` | 32-bit ARM, as A32 (ARMv6 on) and Thumb-2: selection, frame, instructions |
 | `arm32_asm.sig` | 32-bit ARM: encoding of both |
 | `x86_32.sig` | 32-bit x86 with SSE2: selection, what the allocator has to know, frame, instructions; needs `split64.sig` |
