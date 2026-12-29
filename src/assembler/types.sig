@@ -122,7 +122,8 @@ pub const Symbol = struct {
     temporary: bool = false,
     /// Of a common symbol.
     alignment: u32 = 1,
-    /// ELF st_other beyond the visibility (STO_AARCH64_VARIANT_PCS, ...).
+    /// ELF st_other beyond the visibility (STO_AARCH64_VARIANT_PCS, ...). COFF: 1 for a weak
+    /// symbol that only prevents a dependency.
     other: u8 = 0,
     /// Mach-O n_desc bits (N_WEAK_DEF, N_NO_DEAD_STRIP, ...).
     desc: u16 = 0,
@@ -147,7 +148,7 @@ pub const Special = enum {
     /// COFF: index in the symbol table, 32 bits.
     symidx,
     /// Mach-O unwind tables: target - place, which is written into the bytes once the sections
-    /// have addresses. Not a relocation in the file.
+    /// have addresses. Not a relocation in the file. `kind` is the number of bytes, 4 or 8.
     in_place,
     /// COFF ARM64: offset in the section, for `add` and for loads.
     secrel_lo12,

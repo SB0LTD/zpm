@@ -1,0 +1,491 @@
+//! What an `asm` says about its operands: GCC's letters, which Sig uses as well, with LLVM's
+//! `{register}` form. `parse` reads one text; `place` gives registers to all operands of an `asm`
+//! for a compiler that has no better way to choose.
+
+const std = @import("std");
+const types = @import("types.sig");
+const arm64 = @import("arm64.sig");
+const inline_asm = @import("inline_asm.sig");
+
+const Error = types.Error;
+const Diag = types.Diag;
+const Arch = types.Arch;
+const eql = std.mem.eql;
+
+/// Bit n: register n of its kind.
+pub const Registers = struct {
+    general: u32 = 0,
+    /// SSE and AVX, or the vectors of ARM64, or the floating-point registers of RISC-V.
+    vector: u32 = 0,
+    x87: u8 = 0,
+    mmx: u8 = 0,
+    /// AVX-512.
+    mask: u8 = 0,
+
+    pub fn any(r: Registers) bool {
+        return r.general != 0 or r.vector != 0 or r.x87 != 0 or r.mmx != 0 or r.mask != 0;
+    }
+};
+/// Which numbers may stand in the instruction.
+pub const Immediate = union(enum) {
+    any,
+    range: struct { min: i64, max: i64 },
+    /// 0xff, 0xffff, 0xffffffff
+    zero_extension,
+    /// ARM64
+    add,
+    add_negative,
+    bitmask32,
+    bitmask64,
+    mov32,
+    mov64,
+
+    pub fn fits(i: Immediate, v: i64) bool {
+        return switch (i) {
+            .any => true,
+            .range => |r| v >= r.min and v <= r.max,
+            .zero_extension => v == 0xff or v == 0xffff or v == 0xffff_ffff,
+            .add => v >= 0 and (v <= 0xfff or (v & 0xfff == 0 and v <= 0xfff000)),
+            .add_negative => v <= 0 and v > std.math.minInt(i64) and (Immediate{ .add = {} }).fits(-v),
+            .bitmask32 => v >= -0x8000_0000 and v <= 0xffff_ffff and arm64.bitmask(@bitCast(v), false) != null,
+            .bitmask64 => arm64.bitmask(@bitCast(v), true) != null,
+            .mov32 => (Immediate{ .bitmask32 = {} }).fits(v) or (v >= -0x8000_0000 and v <= 0xffff_ffff and sixteen(@as(u32, @truncate(@as(u64, @bitCast(v)))), 0xffff_ffff)),
+            .mov64 => (Immediate{ .bitmask64 = {} }).fits(v) or sixteen(@bitCast(v), ~@as(u64, 0)),
+        };
+    }
+    fn sixteen(v: u64, all: u64) bool {
+        for ([2]u64{ v, ~v & all }) |x| for (0..4) |k| {
+            if (x & ~(@as(u64, 0xffff) << @intCast(k * 16)) == 0) return true;
+        };
+        return false;
+    }
+};
+pub const Alternative = struct {
+    registers: Registers = .{},
+    memory: bool = false,
+    immediate: ?Immediate = null,
+    /// A constant address.
+    symbol: bool = false,
+    /// `?` and `!`: better not.
+    cost: u8 = 0,
+};
+pub const Constraint = struct {
+    output: bool = false,
+    inout: bool = false,
+    early_clobber: bool = false,
+    commutative: bool = false,
+    /// The same place as this operand.
+    tied: ?u8 = null,
+    /// `=@ccz`: the condition; the output is 0 or 1.
+    flag: []const u8 = "",
+    /// `{cr3}`: a register that has no bit in `Registers`.
+    named: []const u8 = "",
+    buffer: [8]Alternative = @splat(.{}),
+    count: u8 = 1,
+
+    pub fn alternatives(c: *const Constraint) []const Alternative {
+        return c.buffer[0..c.count];
+    }
+};
+
+pub fn parse(text: []const u8, arch: Arch, diag: *Diag) Error!Constraint {
+    var c: Constraint = .{};
+    var i: usize = 0;
+    var a = &c.buffer[0];
+    while (i < text.len) : (i += 1) switch (text[i]) {
+        ' ', '\t' => {},
+        '=' => c.output = true,
+        '+' => {
+            c.output = true;
+            c.inout = true;
+        },
+        '&' => c.early_clobber = true,
+        '%' => c.commutative = true,
+        '*' => i += 1, // The next letter counts only for a choice of register.
+        '?' => a.cost +|= 1,
+        '!' => a.cost +|= 100,
+        '^', '$' => a.cost +|= 1,
+        '#' => while (i + 1 < text.len and text[i + 1] != ',') {
+            i += 1;
+        },
+        ',' => {
+            if (c.count == c.buffer.len) return fail(diag, "too many alternatives in '{s}'", .{text});
+            a = &c.buffer[c.count];
+            c.count += 1;
+        },
+        '0'...'9' => {
+            var n: u32 = 0;
+            while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) n = n * 10 + (text[i] - '0');
+            i -= 1;
+            if (n > 99) return fail(diag, "'{s}' names no operand", .{text});
+            c.tied = @intCast(n);
+        },
+        '{' => {
+            const end = std.mem.indexOfScalarPos(u8, text, i, '}') orelse return fail(diag, "missing '}}' in '{s}'", .{text});
+            const name = text[i + 1 .. end];
+            i = end;
+            if (std.mem.startsWith(u8, name, "@cc")) c.flag = name[3..] else if (byName(name, arch)) |r| merge(&a.registers, r) else c.named = name;
+        },
+        '@' => {
+            if (!std.mem.startsWith(u8, text[i..], "@cc") or text.len == i + 3) return fail(diag, "unknown constraint '{s}'", .{text});
+            c.flag = text[i + 3 ..];
+            i = text.len;
+        },
+        'm', 'o', 'V', '<', '>' => a.memory = true,
+        'i' => {
+            a.immediate = .any;
+            a.symbol = true;
+        },
+        's' => a.symbol = true,
+        'n', 'E', 'F' => a.immediate = .any,
+        'g', 'X' => {
+            merge(&a.registers, .{ .general = allGeneral(arch) });
+            a.memory = true;
+            a.immediate = .any;
+            a.symbol = true;
+        },
+        'r' => merge(&a.registers, .{ .general = allGeneral(arch) }),
+        'p' => merge(&a.registers, .{ .general = allGeneral(arch) }),
+        else => {
+            const used = switch (arch) {
+                .x86_64, .x86 => x86(a, text[i..], arch == .x86_64),
+                .aarch64 => armLetter(a, text[i..]),
+                .riscv64, .riscv32 => riscvLetter(a, text[i..]),
+                else => 0,
+            };
+            if (used == 0) return fail(diag, "unknown constraint '{s}'", .{text});
+            i += used - 1;
+        },
+    };
+    return c;
+}
+fn fail(diag: *Diag, comptime fmt: []const u8, args: anytype) Error {
+    diag.set(1, fmt, args);
+    return error.Invalid;
+}
+fn merge(to: *Registers, r: Registers) void {
+    to.general |= r.general;
+    to.vector |= r.vector;
+    to.x87 |= r.x87;
+    to.mmx |= r.mmx;
+    to.mask |= r.mask;
+}
+fn range(min: i64, max: i64) Immediate {
+    return .{ .range = .{ .min = min, .max = max } };
+}
+
+/// Without the stack pointer, and without what the system keeps for itself.
+fn allGeneral(arch: Arch) u32 {
+    return switch (arch) {
+        .x86_64 => 0xffef,
+        .x86 => 0xef,
+        .aarch64 => 0x7fff_ffff,
+        // zero, sp, gp and tp
+        .riscv64, .riscv32 => 0xffff_ffe2,
+        else => 0,
+    };
+}
+
+/// How many letters were read; 0: unknown.
+fn x86(a: *Alternative, t: []const u8, long: bool) usize {
+    const r = &a.registers;
+    switch (t[0]) {
+        'q', 'R', 'l' => r.general |= if (t[0] == 'q' and !long) 0x0f else if (t[0] == 'R') 0xef else allGeneral(if (long) .x86_64 else .x86),
+        'Q' => r.general |= 0x0f,
+        'a' => r.general |= 1,
+        'c' => r.general |= 2,
+        'd' => r.general |= 4,
+        'b' => r.general |= 8,
+        'S' => r.general |= 0x40,
+        'D' => r.general |= 0x80,
+        // Two registers when the value needs them.
+        'A' => r.general |= 5,
+        'U' => r.general |= if (long) 0x0fc7 else 0x07,
+        'x' => r.vector |= if (long) 0xffff else 0xff,
+        'v' => r.vector |= if (long) 0xffff_ffff else 0xff,
+        'y' => r.mmx |= 0xff,
+        'f' => r.x87 |= 0xff,
+        't' => r.x87 |= 1,
+        'u' => r.x87 |= 2,
+        'k' => r.mask |= 0xff,
+        'I' => a.immediate = range(0, 31),
+        'J' => a.immediate = range(0, 63),
+        'K' => a.immediate = range(-128, 127),
+        'L' => a.immediate = .zero_extension,
+        'M' => a.immediate = range(0, 3),
+        'N' => a.immediate = range(0, 255),
+        'O' => a.immediate = range(0, 127),
+        'G', 'C' => a.immediate = null,
+        'e' => {
+            a.immediate = range(-0x8000_0000, 0x7fff_ffff);
+            a.symbol = true;
+        },
+        'Z' => {
+            a.immediate = range(0, 0xffff_ffff);
+            a.symbol = true;
+        },
+        'Y' => {
+            if (t.len < 2) return 0;
+            switch (t[1]) {
+                'k' => r.mask |= 0xfe,
+                'z' => r.vector |= 1,
+                'm' => r.mmx |= 0xff,
+                'i', '2', 't' => r.vector |= if (long) 0xffff else 0xff,
+                else => return 0,
+            }
+            return 2;
+        },
+        'W' => {
+            if (t.len < 2) return 0;
+            switch (t[1]) {
+                's' => a.symbol = true,
+                'z' => a.immediate = range(0, 0xffff_ffff),
+                else => return 0,
+            }
+            return 2;
+        },
+        else => return 0,
+    }
+    return 1;
+}
+fn armLetter(a: *Alternative, t: []const u8) usize {
+    switch (t[0]) {
+        'k' => a.registers.general |= 0x8000_0000,
+        'w' => a.registers.vector |= 0xffff_ffff,
+        'x' => a.registers.vector |= 0xffff,
+        'y' => a.registers.vector |= 0xff,
+        'Q' => a.memory = true,
+        'S' => a.symbol = true,
+        'I' => a.immediate = .add,
+        'J' => a.immediate = .add_negative,
+        'K' => a.immediate = .bitmask32,
+        'L' => a.immediate = .bitmask64,
+        'M' => a.immediate = .mov32,
+        'N' => a.immediate = .mov64,
+        'Y', 'Z', 'z' => a.immediate = range(0, 0),
+        'U' => {
+            // Addresses of a certain form, and pieces of addresses.
+            if (std.mem.startsWith(u8, t, "Ush")) {
+                a.symbol = true;
+                return 3;
+            }
+            const memories = [_][]const u8{ "Ump", "Uml", "Uma", "Umn", "Utf", "Utv", "Uty", "Utr" };
+            for (memories) |m| if (std.mem.startsWith(u8, t, m)) {
+                a.memory = true;
+                return 3;
+            };
+            return 0;
+        },
+        else => return 0,
+    }
+    return 1;
+}
+fn riscvLetter(a: *Alternative, t: []const u8) usize {
+    switch (t[0]) {
+        'f' => a.registers.vector |= 0xffff_ffff,
+        'A' => a.memory = true,
+        'S' => a.symbol = true,
+        'I' => a.immediate = range(-2048, 2047),
+        'J' => a.immediate = range(0, 0),
+        'K' => a.immediate = range(0, 31),
+        else => return 0,
+    }
+    return 1;
+}
+
+/// The bit of a register, or null when it is not one that holds operands.
+pub fn byName(name: []const u8, arch: Arch) ?Registers {
+    switch (arch) {
+        .x86_64, .x86 => {
+            if (inline_asm.x86Reg(name)) |r| switch (r.family) {
+                .general => return .{ .general = @as(u32, 1) << @intCast(r.num & 31) },
+                .vector => return .{ .vector = @as(u32, 1) << @intCast(r.num & 31) },
+                .other => {},
+            };
+            if (eql(u8, name, "st")) return .{ .x87 = 1 };
+            if (name.len == 5 and std.mem.startsWith(u8, name, "st(") and name[3] >= '0' and name[3] <= '7') return .{ .x87 = @as(u8, 1) << @intCast(name[3] - '0') };
+            if (name.len == 3 and std.mem.startsWith(u8, name, "mm") and name[2] >= '0' and name[2] <= '7') return .{ .mmx = @as(u8, 1) << @intCast(name[2] - '0') };
+            if (name.len == 2 and name[0] == 'k' and name[1] >= '0' and name[1] <= '7') return .{ .mask = @as(u8, 1) << @intCast(name[1] - '0') };
+            // The upper byte belongs to its register.
+            const upper = [_][]const u8{ "ah", "ch", "dh", "bh" };
+            for (upper, 0..) |u, i| if (eql(u8, u, name)) return .{ .general = @as(u32, 1) << @intCast(i) };
+            return null;
+        },
+        .aarch64 => {
+            if (eql(u8, name, "lr")) return .{ .general = 1 << 30 };
+            if (eql(u8, name, "fp")) return .{ .general = 1 << 29 };
+            if (eql(u8, name, "sp") or eql(u8, name, "wsp")) return .{ .general = 1 << 31 };
+            if (name.len < 2 or name.len > 3) return null;
+            const n = std.fmt.parseInt(u5, name[1..], 10) catch return null;
+            return switch (name[0]) {
+                'x', 'w', 'r' => if (n == 31) null else .{ .general = @as(u32, 1) << n },
+                'v', 'q', 'd', 's', 'h', 'b' => .{ .vector = @as(u32, 1) << n },
+                else => null,
+            };
+        },
+        .riscv64, .riscv32 => {
+            const n = @import("riscv.sig").dwarf(name) orelse return null;
+            const bit = @as(u32, 1) << @intCast(n & 31);
+            return if (n < 32) .{ .general = bit } else .{ .vector = bit };
+        },
+        else => return null,
+    }
+}
+
+// -------------------------------------------------------------------- places
+
+pub const Request = struct {
+    constraint: *const Constraint,
+    /// A number that is known.
+    imm: ?i64 = null,
+    /// A constant address.
+    symbol: bool = false,
+    /// It has an address already, so `m` costs nothing.
+    in_memory: bool = false,
+};
+pub const Choice = union(enum) {
+    /// `kind` and number.
+    register: struct { kind: enum { general, vector, x87, mmx, mask }, num: u8 },
+    /// Its address, for which the compiler needs a register of its own.
+    memory,
+    immediate,
+    symbol,
+    /// The condition of `constraint.flag`.
+    flag,
+    /// The register of `constraint.named`.
+    named,
+};
+
+/// Gives every operand its place, in `out`; outputs come first. `reserved` and `clobbers` stay
+/// free. An input may have the register of an output that is not marked as early clobber.
+pub fn place(requests: []const Request, clobbers: []const []const u8, reserved: Registers, arch: Arch, out: []Choice, diag: *Diag) Error!void {
+    if (out.len < requests.len) return error.NoSpace;
+    var in = reserved;
+    for (clobbers) |c| if (byName(c, arch)) |r| merge(&in, r);
+    var written = in;
+    // Those with one possible register first, so that no other takes it; those that share a
+    // place before the ones that may choose.
+    for (0..4) |round| for (requests, 0..) |*q, i| {
+        const c = q.constraint;
+        const turn: usize = if (c.tied != null) 2 else if (single(c)) 0 else if (c.output) 1 else 3;
+        if (turn != round) continue;
+        if (c.flag.len > 0) {
+            out[i] = .flag;
+            continue;
+        }
+        if (c.named.len > 0) {
+            out[i] = .named;
+            continue;
+        }
+        if (c.tied) |t| {
+            if (t >= requests.len or !requests[t].constraint.output or requests[t].constraint.tied != null) return fail(diag, "operand {d} cannot share the place of operand {d}", .{ i, t });
+            out[i] = out[t];
+            if (bitOf(out[t])) |r| {
+                if (overlap(in, r)) return fail(diag, "operand {d} needs a register that another operand has", .{i});
+                merge(&in, r);
+            }
+            continue;
+        }
+        const input = !c.output or c.inout or c.early_clobber;
+        out[i] = try choose(q, c, i, input, &in, &written, diag);
+    };
+}
+fn single(c: *const Constraint) bool {
+    const r = c.buffer[0].registers;
+    return c.count == 1 and @as(u32, @popCount(r.general)) + @popCount(r.vector) + @popCount(r.x87) + @popCount(r.mmx) + @popCount(r.mask) == 1;
+}
+fn overlap(a: Registers, b: Registers) bool {
+    return (a.general & b.general) | (a.vector & b.vector) != 0 or (a.x87 & b.x87) | (a.mmx & b.mmx) | (a.mask & b.mask) != 0;
+}
+fn bitOf(c: Choice) ?Registers {
+    const r = switch (c) {
+        .register => |r| r,
+        else => return null,
+    };
+    const bit = @as(u32, 1) << @intCast(r.num);
+    return switch (r.kind) {
+        .general => .{ .general = bit },
+        .vector => .{ .vector = bit },
+        .x87 => .{ .x87 = @truncate(bit) },
+        .mmx => .{ .mmx = @truncate(bit) },
+        .mask => .{ .mask = @truncate(bit) },
+    };
+}
+fn choose(q: *const Request, c: *const Constraint, i: usize, input: bool, in: *Registers, written: *Registers, diag: *Diag) Error!Choice {
+    // A number, memory that is there already, a register, memory; the cheapest alternative first.
+    for (0..4) |step| for (0..3) |cost| for (c.alternatives()) |*a| {
+        if (@as(usize, if (a.cost == 0) 0 else if (a.cost < 100) 1 else 2) != cost) continue;
+        switch (step) {
+            0 => {
+                if (c.output) continue;
+                if (q.imm) |v| if (a.immediate) |x| if (x.fits(v)) return .immediate;
+                if (q.symbol and a.symbol) return .symbol;
+            },
+            1 => if (a.memory and q.in_memory) return .memory,
+            2 => {
+                var busy: Registers = .{};
+                if (input) busy = in.*;
+                if (c.output) merge(&busy, written.*);
+                const r = a.registers;
+                const found: Choice = if (r.general & ~busy.general != 0)
+                    .{ .register = .{ .kind = .general, .num = @ctz(r.general & ~busy.general) } }
+                else if (r.vector & ~busy.vector != 0)
+                    .{ .register = .{ .kind = .vector, .num = @ctz(r.vector & ~busy.vector) } }
+                else if (r.x87 & ~busy.x87 != 0)
+                    .{ .register = .{ .kind = .x87, .num = @ctz(r.x87 & ~busy.x87) } }
+                else if (r.mmx & ~busy.mmx != 0)
+                    .{ .register = .{ .kind = .mmx, .num = @ctz(r.mmx & ~busy.mmx) } }
+                else if (r.mask & ~busy.mask != 0)
+                    .{ .register = .{ .kind = .mask, .num = @ctz(r.mask & ~busy.mask) } }
+                else
+                    continue;
+                const bit = bitOf(found).?;
+                if (input) merge(in, bit);
+                if (c.output) merge(written, bit);
+                return found;
+            },
+            else => if (a.memory) return .memory,
+        }
+    };
+    return fail(diag, "no place is left for operand {d}", .{i});
+}
+
+const testing = std.testing;
+
+test "letters" {
+    var diag: Diag = .{};
+    const a = try parse("=&r,m", .x86_64, &diag);
+    try testing.expect(a.output and !a.inout and a.early_clobber);
+    try testing.expectEqual(@as(u8, 2), a.count);
+    try testing.expectEqual(@as(u32, 0xffef), a.buffer[0].registers.general);
+    try testing.expect(a.buffer[1].memory and !a.buffer[0].memory);
+    const b = try parse("0", .x86_64, &diag);
+    try testing.expectEqual(@as(?u8, 0), b.tied);
+    const c = try parse("{rdi}", .x86_64, &diag);
+    try testing.expectEqual(@as(u32, 0x80), c.buffer[0].registers.general);
+    const d = try parse("+Ir", .x86_64, &diag);
+    try testing.expect(d.inout and d.buffer[0].immediate.?.fits(31) and !d.buffer[0].immediate.?.fits(32));
+    try testing.expectEqualStrings("nz", (try parse("=@ccnz", .x86_64, &diag)).flag);
+    try testing.expectEqualStrings("cr3", (try parse("={cr3}", .x86_64, &diag)).named);
+    const e = try parse("L", .aarch64, &diag);
+    try testing.expect(e.buffer[0].immediate.?.fits(0xff00) and !e.buffer[0].immediate.?.fits(0x1234_5678));
+    try testing.expect((try parse("Ump", .aarch64, &diag)).buffer[0].memory);
+    try testing.expectError(error.Invalid, parse("h", .x86_64, &diag));
+    try testing.expectError(error.Invalid, parse("{rax", .x86_64, &diag));
+}
+
+test "places" {
+    var diag: Diag = .{};
+    const out = try parse("=a", .x86_64, &diag);
+    const any = try parse("=&r", .x86_64, &diag);
+    const same = try parse("0", .x86_64, &diag);
+    const r = try parse("ri", .x86_64, &diag);
+    var got: [5]Choice = undefined;
+    try place(&.{ .{ .constraint = &out }, .{ .constraint = &any }, .{ .constraint = &same }, .{ .constraint = &r }, .{ .constraint = &r, .imm = 7 } }, &.{ "rcx", "memory", "cc" }, .{ .general = 1 << 4 }, .x86_64, &got, &diag);
+    try testing.expectEqual(@as(u8, 0), got[0].register.num);
+    try testing.expectEqual(@as(u8, 2), got[1].register.num);
+    try testing.expectEqual(@as(u8, 0), got[2].register.num);
+    try testing.expect(got[3].register.num != 0 or got[2].register.num != 0);
+    try testing.expect(got[3].register.num != 2 and got[3].register.num != 1);
+    try testing.expectEqual(Choice.immediate, got[4]);
+}

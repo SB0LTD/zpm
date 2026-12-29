@@ -384,6 +384,7 @@ pub fn run(a: *Asm, s: *Source, w: []const u8, l: *Lex) Error!bool {
                     y.binding = .weak;
                     y.binding_set = true;
                     if (a.macho()) y.desc |= if (y.state == .undefined) 0x40 else 0x80;
+                    if (a.coff()) y.other = @intFromBool(d == .weak_anti_dep);
                 },
                 .local => {
                     y.binding = .local;

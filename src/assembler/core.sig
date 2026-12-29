@@ -516,6 +516,10 @@ pub const Asm = struct {
     code32: bool,
     x86_prefix: x86.Prefixes = .{},
     rv_compressed: bool = false,
+    /// `.L` labels that are not defined stay undefined symbols: the text of one inline `asm`.
+    loose: bool = false,
+    /// After `.option pic`: `la` goes through the GOT.
+    rv_pic: bool = false,
 
     pub fn fail(a: *Asm, comptime fmt: []const u8, args: anytype) Error {
         @branchHint(.cold);
@@ -2153,12 +2157,14 @@ pub const Asm = struct {
                     else => {},
                 }
                 if (a.macho() and a.sections.at(sec).synthetic and kind.relative() and v.mod == .none and v.plus != none and a.locate(v.plus) != null)
-                    return .{ .reloc = .{ .kind = 0, .special = .in_place } };
+                    return .{ .reloc = .{ .kind = if (kind == .p64) 8 else 4, .special = .in_place } };
                 if (a.coff()) {
                     if (v.mod == .imgrel and kind == .d32) return .{ .reloc = .{ .kind = 0, .special = .imgrel32 } };
                     if (v.mod == .secrel32 and kind == .d32) return .{ .reloc = .{ .kind = 0, .special = .secrel32 } };
                 }
                 const by_symbol = v.mod != .none;
+                // Mach-O counts from the end of the four bytes here: `x@GOTPCREL+4` is the distance itself.
+                if (a.macho() and v.mod == .gotpcrel and kind == .d32) v.off -%= 4;
                 return .{ .reloc = .{ .kind = try a.dataReloc(kind, v.mod, by_symbol), .by_symbol = by_symbol } };
             },
             else => {},
@@ -2383,7 +2389,7 @@ pub const Asm = struct {
         switch (s.state) {
             .undefined => {
                 if (o.binding == .local) {
-                    if (s.temporary) return a.fail("'{s}' is not defined", .{s.name});
+                    if (s.temporary and !a.loose) return a.fail("'{s}' is not defined", .{s.name});
                     o.binding = .global;
                 }
             },
