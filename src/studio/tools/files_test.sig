@@ -231,6 +231,64 @@ test "files: reading and searching are bounded" {
     try testing.expect(files.like("report.final.md", "*.f*.MD") and !files.like("a.md", "?.txt"));
 }
 
+test "files: ignored and built folders are left out unless asked" {
+    var temp: support.Temp = .{};
+    try fresh(&temp);
+    defer temp.deinit();
+    try temp.write("work\\.gitignore", "*.log\n/gen/\n");
+    try temp.write("work\\a.txt", "word\n");
+    try temp.write("work\\b.log", "word\n");
+    try temp.write("work\\gen\\c.txt", "word\n");
+    try temp.write("work\\node_modules\\d.txt", "word\n");
+    try temp.write("work\\sub\\.gitignore", "!keep.log\nlocal.txt\n");
+    try temp.write("work\\sub\\keep.log", "word\n");
+    try temp.write("work\\sub\\local.txt", "word\n");
+    const has = struct {
+        fn f(all: []const u8, part: []const u8) bool {
+            return std.mem.find(u8, all, part) != null;
+        }
+    }.f;
+    const some = try f.search(1, ".", "word", "", true, .{});
+    try testing.expect(has(some, "a.txt:1: word") and has(some, "sub\\keep.log:1:"));
+    try testing.expect(!has(some, "b.log") and !has(some, "c.txt") and !has(some, "d.txt") and !has(some, "local.txt"));
+    try testing.expect(has(some, "[4 ignored or built"));
+    const whole = try f.searchWith(1, ".", "word", "", .{ .all = true });
+    try testing.expect(has(whole, "b.log") and has(whole, "c.txt") and has(whole, "d.txt") and has(whole, "local.txt") and !has(whole, "ignored"));
+    // From a folder below the rules above hold; one that is named is open.
+    const below = try f.search(1, "sub", "word", "", true, .{});
+    try testing.expect(has(below, "keep.log") and !has(below, "local.txt"));
+    try testing.expectEqualStrings("c.txt:1: word\n", try f.search(1, "gen", "word", "", true, .{}));
+    try testing.expect(has(try f.findNames(1, "node_modules", "*", false, .{}), "d.txt"));
+}
+
+test "files: lines around a hit" {
+    var temp: support.Temp = .{};
+    try fresh(&temp);
+    defer temp.deinit();
+    try temp.write("work\\a.txt", "1\n  2 hit\n3\n4\n5 hit\n6\n7\n8\n9\n10 hit");
+    var r: files.Regex = .{};
+    try testing.expectEqualStrings("a.txt-1- 1\na.txt:2:   2 hit\na.txt-3- 3\na.txt-4- 4\na.txt:5: 5 hit\na.txt-6- 6\n--\na.txt-9- 9\na.txt:10: 10 hit\n", try f.searchWith(1, ".", "hit", "", .{ .around = 1 }));
+    try r.compile("^\\s*\\d hit$", false);
+    try testing.expectEqualStrings("a.txt:2: 2 hit\na.txt:5: 5 hit\n", try f.searchWith(1, ".", "x", "", .{ .regex = &r }));
+}
+
+test "files: names are found, the newest first" {
+    var temp: support.Temp = .{};
+    try fresh(&temp);
+    defer temp.deinit();
+    // (the file system's clock is finer than this)
+    for ([_][]const u8{ "work\\old.c", "work\\x\\mid.c", "work\\x\\other.h", "work\\new.c" }) |name| {
+        try temp.write(name, "x");
+        child.sleepMs(30);
+    }
+    try testing.expectEqualStrings("new.c\nx\\mid.c\nold.c\n", try f.findNames(1, ".", "*.c", false, .{}));
+    try testing.expectEqualStrings("x\\other.h\nx\\mid.c\n", try f.findNames(1, ".", "x/**", false, .{}));
+    try testing.expectEqualStrings("new.c\n[3 files fit; these are the newest 1]\n", try f.findNames(1, ".", "**/*.c", false, .{ .hits = 1 }));
+    try testing.expectEqualStrings("[No file fits]\n", try f.findNames(1, ".", "*.py", false, .{}));
+    try testing.expectError(error.BadPattern, f.findNames(1, ".", "/", false, .{}));
+    try testing.expectError(error.Outside, f.findNames(1, "..", "*", false, .{}));
+}
+
 test "files: undo belongs to the chat and folder of the change" {
     var temp: support.Temp = .{};
     try fresh(&temp);

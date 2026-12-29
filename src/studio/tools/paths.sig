@@ -65,6 +65,7 @@ pub fn explain(err: anyerror) []const u8 {
         error.NoMatch => "The old text is not in the file. Read the file again.",
         error.NoChange => "The edit changes nothing.",
         error.BadArguments => "The arguments do not fit.",
+        error.BadPattern => "This is not a usable pattern for names.",
         error.OtherChat => "This change was made in another chat. Undo it there.",
         error.OtherFolder => "The folder this change was made in is no longer shared here.",
         error.NoSnapshot => "The text from before this change is not kept any more.",
