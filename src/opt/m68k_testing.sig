@@ -552,7 +552,7 @@ const Cpu = struct {
         return switch (l.kind) {
             .gp => if (ty.size() == 8) both(c.r[l.n], c.r[l.n + 1]) else c.r[l.n],
             .sse => slim(ty, c.f[l.n]),
-            .stack => (try c.m.load(@as(i64, c.r[as.sp]) + l.n, if (ty.size() < 4) .i32 else ty))[0],
+            .stack => (try c.m.load(@as(i64, c.r[as.sp]) + l.n, ty))[0],
         };
     }
 };
@@ -604,7 +604,7 @@ pub fn simulate(p: *const m68k.Code, s: *ir.Scratch, conf: m68k.Config, locs: []
                 c.r[l.n] = @truncate(y);
             },
             .sse => c.f[l.n] = Cpu.wide(ty, y),
-            .stack => try c.m.store(entry_sp + 4 + l.n, if (ty.size() < 4) .i32 else ty, .{ y, 0, 0, 0 }),
+            .stack => try c.m.store(entry_sp + 4 + l.n, ty, .{ y, 0, 0, 0 }),
         }
     }
     const entry = c.*;

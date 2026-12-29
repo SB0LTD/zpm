@@ -81,7 +81,7 @@ const halves: ir.Halves = blk: {
     };
 };
 
-/// What the last comparison of 32 bits has said.
+/// What the last comparison has said, of 32 bits or of all 64.
 const Order = struct {
     eq: bool,
     lt: bool,
@@ -90,6 +90,9 @@ const Order = struct {
 
     fn of(a: u32, b: u32) Order {
         return .{ .eq = a == b, .lt = @as(i32, @bitCast(a)) < @as(i32, @bitCast(b)), .ltu = a < b };
+    }
+    fn ofAll(a: u64, b: u64) Order {
+        return .{ .eq = a == b, .lt = @as(i64, @bitCast(a)) < @as(i64, @bitCast(b)), .ltu = a < b };
     }
     fn holds(o: Order, c: u8) Failure!bool {
         const y = switch (c & 7) {
@@ -113,6 +116,7 @@ const Cpu = struct {
     f: [32]u32 = undefined,
     outer: ?[16]u64 = null,
     icc: ?Order = null,
+    xcc: ?Order = null,
     /// 0 equal, 1 less, 2 greater, 3 not a number.
     fcc: ?u2 = null,
     /// How many instructions were done when it was made.
@@ -321,11 +325,13 @@ pub fn simulate(p: *const z.Code, s: *ir.Scratch, conf: z.Config, locs: []const 
                     },
                     .subcc => {
                         c.icc = .of(x, y);
+                        c.xcc = .ofAll(a, b);
                         try c.set(i.d, a -% b);
                     },
                     .andcc => {
                         // It never borrows.
                         c.icc = .of(x & y, 0);
+                        c.xcc = .ofAll(a & b, 0);
                         try c.set(i.d, a & b);
                     },
                     .save => {
@@ -456,10 +462,9 @@ pub fn simulate(p: *const z.Code, s: *ir.Scratch, conf: z.Config, locs: []const 
                 c.fcc = if (x == y) 0 else if (x < y) 1 else if (x > y) 2 else 3;
                 c.fcc_at = c.steps;
             },
-            // Of 64 bits nobody asks here.
             .movcc, .fmovcc, .bpcc, .fbcc => {
-                if (i.cc == .xcc) return error.Unsupported;
-                const yes = try c.holds(f.f == .fbcc or i.cc == .fcc, i.c);
+                if (i.cc == .xcc and c.model == .v8) return error.Unsupported;
+                const yes = if (i.cc == .xcc) try (c.xcc orelse return error.BadFlags).holds(i.c) else try c.holds(f.f == .fbcc or i.cc == .fcc, i.c);
                 switch (f.f) {
                     .movcc => if (yes) try c.set(i.d, try c.second(i)),
                     .fmovcc => if (yes) try c.setFloat(i.d, ty, try c.float(i.a, ty)),
@@ -521,6 +526,7 @@ pub fn simulate(p: *const z.Code, s: *ir.Scratch, conf: z.Config, locs: []const 
                 };
                 for (&c.f, 0..) |*x, g| x.* = 0xbad0_bad0 +% @as(u32, @intCast(g));
                 c.icc = null;
+                c.xcc = null;
                 c.fcc = null;
                 c.y = null;
                 c.spill();
