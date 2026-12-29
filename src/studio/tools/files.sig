@@ -252,6 +252,25 @@ pub const Files = struct {
         return self.ready(old, self.c.get()[0..new.len]);
     }
 
+    /// Get a text ready that is added at the end of a file, on a line of its
+    /// own. Without the file it is a new one.
+    pub fn prepareAppend(self: *Files, chat: u64, path: []const u8, more: []const u8) Error!Change {
+        const found = try self.current(chat, path);
+        const old = found orelse "";
+        _ = try textOf(old);
+        const crlf = std.mem.find(u8, old, "\r\n") != null and std.mem.findScalar(u8, more, '\r') == null;
+        // The end of a text is often lost on the way here.
+        const gap: []const u8 = if (old.len == 0 or old[old.len - 1] == '\n' or more.len == 0 or more[0] == '\n' or more[0] == '\r') "" else if (std.mem.find(u8, old, "\r\n") != null) "\r\n" else "\n";
+        const n = more.len + if (crlf) std.mem.count(u8, more, "\n") else 0;
+        if (old.len + gap.len + n > max_file) return error.TooBig;
+        const room: []u8 = self.c.get();
+        @memcpy(room[0..old.len], old);
+        @memcpy(room[old.len..][0..gap.len], gap);
+        const rest = room[old.len + gap.len ..][0..n];
+        if (crlf) _ = std.mem.replace(u8, more, "\n", "\r\n", rest) else @memcpy(rest, more);
+        return self.ready(found, room[0 .. old.len + gap.len + n]);
+    }
+
     /// Get edits ready: a JSON array of {old, new, all}. They apply one after
     /// the other; if one does not fit, none is made.
     pub fn prepareEdit(self: *Files, chat: u64, path: []const u8, edits: []const u8) Error!Change {

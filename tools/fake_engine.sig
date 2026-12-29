@@ -18,6 +18,8 @@
 //!   /long N         N tokens of text
 //!   /think N        with thinking on, N tokens of it before the answer
 //!   /say TEXT       TEXT as the model's raw output, markers included
+//!   /whole TEXT     the same; asked to go on in it ("Continue your last reply"),
+//!                   it goes on where the answer before stopped
 //!   /blocks TEXT    the same, as a diffusion model that fills in some words
 //!                   at a time over 4 steps
 //!   /tool           a call of the first tool offered; as Qwen3.5 writes it,
@@ -442,10 +444,11 @@ pub const Backend = struct {
                 self.say("</think>\n\n");
             } else self.say("Let me think: \u{e9}\u{1F600}.</think>\n\n");
         }
+        if (std.mem.startsWith(u8, message, "Continue your last reply")) if (goneOn(seen)) |text| return self.say(text);
         if (toolStep(seen)) |text| return self.say(text);
         if (std.mem.startsWith(u8, message, "/long")) {
             self.long = self.script_len + count;
-        } else if (std.mem.startsWith(u8, message, "/say ")) {
+        } else if (std.mem.startsWith(u8, message, "/say ") or std.mem.startsWith(u8, message, "/whole ")) {
             self.say(argument);
         } else if (std.mem.startsWith(u8, message, "/blocks ")) {
             self.blocks_from = self.script_len;
@@ -552,6 +555,24 @@ pub const Backend = struct {
             .integer, .number => self.say(get(schema, "minimum") orelse "1"),
             .boolean => self.say("true"),
         }
+    }
+
+    /// What is missing of the newest /whole, when nothing was scripted since.
+    fn goneOn(seen: []const u8) ?[]const u8 {
+        const from = (std.mem.lastIndexOf(u8, seen, "\xf8user\n/whole ") orelse return null) + "\xf8user\n/whole ".len;
+        if (std.mem.lastIndexOf(u8, seen, "\xf8user\n/steps ")) |at| if (at > from) return null;
+        const to = std.mem.indexOfScalarPos(u8, seen, from, 0xf9) orelse return null;
+        const open = "\xf8assistant\n";
+        const answer = (std.mem.indexOfPos(u8, seen, to, open) orelse return null) + open.len;
+        var said = seen[answer .. std.mem.indexOfScalarPos(u8, seen, answer, 0xf9) orelse return null];
+        if (std.mem.lastIndexOf(u8, said, "\xfb")) |at| said = said[at + 1 ..];
+        // (blanks at the end of an answer may be lost on the way)
+        var n: usize = 0;
+        for (said) |byte| n += @intFromBool(byte > ' ');
+        const text = seen[from..to];
+        var at: usize = 0;
+        while (n > 0 and at < text.len) : (at += 1) n -= @intFromBool(text[at] > ' ');
+        return text[at..];
     }
 
     /// The piece of the newest /steps whose turn it is.

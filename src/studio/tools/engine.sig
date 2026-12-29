@@ -204,7 +204,7 @@ pub const Engine = struct {
         if (is(tool, "write_file") or is(tool, "edit_file")) {
             var path: [sys.path_max]u8 = undefined;
             const p = copy(&path, try self.get(a, "path")) orelse return error.PathTooLong;
-            const change = if (is(tool, "write_file")) try f.prepareWrite(chat, p, try self.get(a, "text")) else try f.prepareEdit(chat, p, json.get(a, "edits") orelse return error.BadArguments);
+            const change = if (is(tool, "write_file")) try (if (json.getBool(a, "append") orelse false) f.prepareAppend(chat, p, try self.get(a, "text")) else f.prepareWrite(chat, p, try self.get(a, "text"))) else try f.prepareEdit(chat, p, json.get(a, "edits") orelse return error.BadArguments);
             if (self.expected) |e| {
                 self.expected = null;
                 if (e.place != 0 and e.place != placeOf(change.path)) return error.Changed;

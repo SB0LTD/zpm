@@ -8,7 +8,9 @@
 //!
 //! Repair accepts other known spellings and a missing end tag after a
 //! complete argument. It never completes an argument that was cut off: half
-//! a path or half a command can mean something else.
+//! a path or half a command can mean something else. When the answer reached
+//! its longest length inside a call, the calls before that one stand, and
+//! `Parser.cut` says which one was not finished.
 //!
 //! Whatever is found here still goes through the policy.
 const std = @import("std");
@@ -34,6 +36,14 @@ pub const Answer = struct {
     complete: bool = true,
 };
 
+/// The call an answer ended in.
+pub const Cut = struct {
+    /// Empty when it ended before the name.
+    name: []const u8 = "",
+    /// Its argument `path`, if that one was whole.
+    path: []const u8 = "",
+};
+
 /// About 14 KB, plus `scratch` of the caller.
 pub const Parser = struct {
     native: chat_encode.ToolCalls = .{},
@@ -44,6 +54,9 @@ pub const Parser = struct {
     /// Set when the answer tried to call a tool and it could not be read:
     /// a sentence for the model.
     problem: ?[]const u8 = null,
+    /// The answer was cut off inside this call. `list` has the whole ones
+    /// before it.
+    cut: ?Cut = null,
     scratch: []u8 = &.{},
     used: usize = 0,
 
@@ -55,6 +68,7 @@ pub const Parser = struct {
     pub fn parse(self: *Parser, answer: Answer, tools: []const Tool, repair: bool, scratch: []u8) void {
         self.count = 0;
         self.problem = null;
+        self.cut = null;
         self.scratch = scratch;
         self.used = 0;
         self.content = trim(answer.text);
@@ -72,12 +86,27 @@ pub const Parser = struct {
                 .broken => |why| {
                     self.count = 0;
                     self.content = trim(answer.text[0..at]);
-                    self.problem = if (answer.complete) why else "The call was cut off before its end. Nothing was run. Write it again, shorter.";
+                    self.problem = why;
+                    return;
+                },
+                .unfinished => |what| {
+                    self.content = trim(answer.text[0..at]);
+                    self.cut = what;
                     return;
                 },
             }
         }
         self.count = 0;
+        if (!answer.complete) {
+            // Not even the opening is whole. (A shorter piece may be text.)
+            const start = if (std.mem.findScalarLast(u8, answer.text, '\n')) |at| at + 1 else 0;
+            const line = trimStart(answer.text[start..]);
+            if (lines.fence == 0 and line.len >= 5 and opening(line) and (repair or std.mem.startsWith(u8, line, "<tool"))) {
+                self.content = trim(answer.text[0..start]);
+                self.cut = .{};
+            }
+            return;
+        }
         if (repair and answer.complete) self.bare(answer.text, tools);
     }
 
@@ -86,6 +115,8 @@ pub const Parser = struct {
         /// Bytes left after the last good call.
         prose: usize,
         broken: []const u8,
+        /// The answer ends inside this one; those before it are whole.
+        unfinished: Cut,
     };
 
     fn series(self: *Parser, text: []const u8, complete: bool, tools: []const Tool, repair: bool) Series {
@@ -94,14 +125,16 @@ pub const Parser = struct {
             if (cut(rest, "<tool_call>")) |after| {
                 const inner = trimStart(after);
                 if (inner.len > 0 and inner[0] == '{') {
-                    const end = valueLength(inner) orelse return .{ .broken = bad_json };
-                    if (!self.object(inner[0..end], !std.mem.startsWith(u8, inner, "{\"name\""))) return .{ .broken = bad_json };
+                    const end = valueLength(inner) orelse return if (!complete and open(inner)) .{ .unfinished = self.partOf(inner) } else .{ .broken = bad_json };
+                    if (!self.object(inner[0..end], !std.mem.startsWith(u8, inner, "{\"name\""))) return if (complete) .{ .broken = bad_json } else if (self.halfObject(inner[0..end])) |what| .{ .unfinished = what } else .{ .broken = bad_json };
                     const tail = trimStart(inner[end..]);
-                    rest = cut(tail, "</tool_call>") orelse if (tail.len == 0 and complete and repair) tail else return .{ .broken = bad_end };
+                    // (its arguments are whole, whatever is missing behind them)
+                    rest = cut(tail, "</tool_call>") orelse if ((tail.len == 0 and repair) or (!complete and std.mem.startsWith(u8, "</tool_call>", tail))) "" else return .{ .broken = bad_end };
                     rest = trimStart(rest);
                     continue;
                 }
                 self.native.parse(rest) catch |err| {
+                    if (err == error.Unfinished and !complete) return self.unfinished(rest, tools);
                     if (err != error.Unfinished or !repair or !complete) return .{ .broken = if (err == error.TooManyCalls or err == error.TooManyParameters) "Too many calls or arguments at once." else bad_form };
                     // Only the end tags are missing?
                     const closed = self.close(trimEnd(rest)) orelse return .{ .broken = bad_end };
@@ -113,10 +146,14 @@ pub const Parser = struct {
                 if (!self.takeNative(tools, false)) return .{ .broken = too_long };
                 rest = self.native.tail;
             } else if (repair and std.mem.startsWith(u8, rest, "<function=")) {
-                rest = trimStart(self.unwrapped(rest, tools) orelse return .{ .broken = bad_form });
-                rest = trimStart(cut(rest, "</tool_call>") orelse rest);
+                rest = trimStart(self.unwrapped(rest, tools) orelse return if (complete) .{ .broken = bad_form } else self.half(rest));
+                rest = trimStart(cut(rest, "</tool_call>") orelse if (!complete and std.mem.startsWith(u8, "</tool_call>", rest)) "" else rest);
             } else if (repair and std.mem.startsWith(u8, rest, "[TOOL_CALLS]")) {
-                rest = trimStart(self.bracket(trimStart(rest["[TOOL_CALLS]".len..])) orelse return .{ .broken = bad_json });
+                const inner = trimStart(rest["[TOOL_CALLS]".len..]);
+                if (!complete) if (self.halfBracket(inner)) |what| return .{ .unfinished = what };
+                rest = trimStart(self.bracket(inner) orelse return .{ .broken = bad_json });
+            } else if (!complete and opening(rest)) {
+                return .{ .unfinished = .{} };
             } else return if (self.count > 0) .{ .prose = rest.len } else .{ .broken = bad_form };
         }
         return .calls;
@@ -126,6 +163,140 @@ pub const Parser = struct {
     const bad_json = "The tool call is not valid JSON with a name and arguments. Nothing was run.";
     const bad_end = "The tool call has no end. Nothing was run. Write the whole call again.";
     const too_long = "The tool call is too long. Nothing was run.";
+
+    /// The answer ended inside one of these calls, in tags: the whole ones
+    /// are taken, and of the last one what is known.
+    fn unfinished(self: *Parser, text: []const u8, tools: []const Tool) Series {
+        // All that is missing is the very end: its arguments are whole.
+        var whole = trimEnd(text);
+        const tag = "</tool_call>";
+        var n: usize = tag.len - 1;
+        while (n > 0) : (n -= 1) if (std.mem.endsWith(u8, whole, tag[0..n])) {
+            whole = trimEnd(whole[0 .. whole.len - n]);
+            break;
+        };
+        if (std.mem.endsWith(u8, whole, "</function>")) {
+            const mark = self.used;
+            if (self.keep(&.{ whole, tag })) |closed| {
+                if (self.native.parse(closed)) |_| {
+                    return if (self.takeNative(tools, true)) .calls else .{ .broken = too_long };
+                } else |_| self.used = mark;
+            }
+            self.native.parse(text) catch {};
+        }
+        if (!self.takeNative(tools, false)) return .{ .broken = too_long };
+        // Behind the last whole one.
+        var from: usize = 0;
+        for (self.native.list()) |call| {
+            from = @max(from, endIn(text, call.name));
+            if (call.json.len != 0) from = @max(from, endIn(text, call.json));
+            for (self.native.of(call)) |p| from = @max(from, endIn(text, p.value));
+        }
+        const at = std.mem.findPos(u8, text, from, "<tool_call>") orelse return .{ .unfinished = .{} };
+        return .{ .unfinished = self.partOf(text[at + "<tool_call>".len ..]) };
+    }
+    fn endIn(text: []const u8, piece: []const u8) usize {
+        const start = @intFromPtr(piece.ptr) -| @intFromPtr(text.ptr);
+        return if (start + piece.len > text.len) 0 else start + piece.len;
+    }
+
+    /// <function=name>... without its wrapper, in an answer that was cut.
+    fn half(self: *Parser, text: []const u8) Series {
+        const name_end = std.mem.findScalar(u8, text, '>') orelse return .{ .unfinished = .{} };
+        const inner = trimStart(text[name_end + 1 ..]);
+        if (inner.len > 0 and inner[0] == '{') {
+            const end = valueLength(inner) orelse return if (open(inner)) .{ .unfinished = self.partOf(text) } else .{ .broken = bad_json };
+            if (!std.mem.startsWith(u8, "</function>", trimStart(inner[end..])) or !self.push(trim(text["<function=".len..name_end]), inner[0..end], true)) return .{ .broken = bad_form };
+            return .calls;
+        }
+        const mark = self.used;
+        defer self.used = mark;
+        const whole = self.keep(&.{ "<tool_call>", text }) orelse return .{ .broken = too_long };
+        self.native.parse(whole) catch |err| if (err == error.Unfinished) return .{ .unfinished = self.partOf(text) };
+        return .{ .broken = bad_form };
+    }
+
+    /// The last call behind [TOOL_CALLS] in an answer that was cut; null when
+    /// it is whole, or no call at all.
+    fn halfBracket(self: *Parser, text: []const u8) ?Cut {
+        if (text.len == 0) return .{};
+        if (text[0] != '[') {
+            const at = std.mem.findScalar(u8, text, '{') orelse return if (registry.validName(trim(text))) .{ .name = trim(text) } else null;
+            if (!open(text[at..]) or !registry.validName(trim(text[0..at]))) return null;
+            var what = self.partOf(text[at..]);
+            what.name = trim(text[0..at]);
+            return what;
+        }
+        if (!open(text)) return null;
+        var rest = trimStart(text[1..]);
+        while (rest.len > 0 and rest[0] == '{') {
+            const end = valueLength(rest) orelse break;
+            if (!self.object(rest[0..end], true)) return null;
+            rest = trimStart(rest[end..]);
+            rest = trimStart(cut(rest, ",") orelse rest);
+        }
+        return self.partOf(rest);
+    }
+
+    /// A whole object whose arguments are a text that stops in the middle: so
+    /// the answers of outside services come.
+    fn halfObject(self: *Parser, raw: []const u8) ?Cut {
+        const arguments = json.get(raw, "arguments") orelse return null;
+        if (arguments[0] != '"') return null;
+        const text = json.string(arguments, self.scratch[self.used..]) orelse return null;
+        self.used += text.len;
+        if (!open(trimStart(text)) and trim(text).len != 0) return null;
+        var what = self.partOf(text);
+        var name: []const u8 = json.get(raw, "name") orelse return null;
+        name = std.mem.trim(u8, name, "\"");
+        what.name = if (registry.validName(name)) name else "";
+        return what;
+    }
+
+    /// What can be known of a call that was not finished.
+    fn partOf(self: *Parser, text: []const u8) Cut {
+        var what: Cut = .{};
+        const start = trimStart(text);
+        if (cut(start, "<function=")) |after| {
+            const end = std.mem.findScalar(u8, after, '>') orelse return .{};
+            if (!registry.validName(trim(after[0..end]))) return .{};
+            what.name = trim(after[0..end]);
+            const mark = "<parameter=path>";
+            // (the first arguments: what a file has in it is none)
+            if (std.mem.find(u8, after, mark)) |at| {
+                const value = after[at + mark.len ..];
+                if (std.mem.find(u8, value, "</parameter>")) |n| what.path = short(value[0..n]);
+            }
+            const inner = trimStart(after[end + 1 ..]);
+            if (inner.len > 0 and inner[0] == '{') what.path = self.member(inner, "path");
+            return what;
+        }
+        const name = self.member(start, "name");
+        if (registry.validName(name)) what.name = name;
+        what.path = self.member(start, "path");
+        return what;
+    }
+    /// The text of a member in an object that is not whole; empty when it is
+    /// not there, or not whole itself.
+    fn member(self: *Parser, text: []const u8, comptime key: []const u8) []const u8 {
+        const at = std.mem.find(u8, text, "\"" ++ key ++ "\"") orelse return "";
+        const colon = trimStart(text[at + key.len + 2 ..]);
+        const value = trimStart(cut(colon, ":") orelse return "");
+        if (value.len == 0 or value[0] != '"') return "";
+        var i: usize = 1;
+        while (i < value.len and value[i] != '"') : (i += 1) if (value[i] == '\\') {
+            i += 1;
+        };
+        if (i >= value.len) return "";
+        const said = json.string(value[0 .. i + 1], self.scratch[self.used..]) orelse return "";
+        self.used += said.len;
+        return short(said);
+    }
+    /// A name for one line, or none.
+    fn short(text: []const u8) []const u8 {
+        const said = trim(text);
+        return if (said.len > 260 or std.mem.findScalar(u8, said, '\n') != null) "" else said;
+    }
 
     /// Append the missing end tags, provided the last argument is whole.
     fn close(self: *Parser, text: []const u8) ?[]const u8 {
@@ -167,11 +338,11 @@ pub const Parser = struct {
             while (it.next()) |item| if (!self.object(item, true)) return null;
             return text[end..];
         }
-        const open = std.mem.findScalar(u8, text, '{') orelse return null;
-        const end = valueLength(text[open..]) orelse return null;
-        const name = trim(text[0..open]);
-        if (!registry.validName(name) or !self.push(name, text[open..][0..end], true)) return null;
-        return text[open + end ..];
+        const at = std.mem.findScalar(u8, text, '{') orelse return null;
+        const end = valueLength(text[at..]) orelse return null;
+        const name = trim(text[0..at]);
+        if (!registry.validName(name) or !self.push(name, text[at..][0..end], true)) return null;
+        return text[at + end ..];
     }
 
     /// The whole answer is one JSON call with no wrapper at all. Taken only
@@ -348,6 +519,33 @@ pub fn visible(text: []const u8, repair: bool) []const u8 {
     return text;
 }
 
+/// Whether JSON that begins here ends before it is closed.
+fn open(text: []const u8) bool {
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) switch (text[i]) {
+        '"' => {
+            i += 1;
+            while (i < text.len and text[i] != '"') : (i += 1) if (text[i] == '\\') {
+                i += 1;
+            };
+            if (i >= text.len) return true;
+        },
+        '{', '[' => depth += 1,
+        '}', ']' => {
+            depth -|= 1;
+            if (depth == 0) return false;
+        },
+        else => {},
+    };
+    return depth != 0;
+}
+/// Whether a cut answer ends in the first letters of a call.
+fn opening(text: []const u8) bool {
+    for ([_][]const u8{ "<tool_call>", "<function=", "[TOOL_CALLS]" }) |mark| if (std.mem.startsWith(u8, mark, text)) return true;
+    return false;
+}
+
 /// Length of the one JSON value `text` begins with; null when it is not one.
 fn valueLength(text: []const u8) ?usize {
     var r = pull.Reader.init(text);
@@ -477,7 +675,8 @@ test "repair: a broken call runs nothing, not even what is inside it" {
     try broken("<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"del C:\\\\\"");
     try broken("<tool_call>{'name':'read_file'}</tool_call>");
     parser.parse(.{ .text = "<tool_call>\n<function=run_command>\n<parameter=command>\ndir\n</parameter>\n", .complete = false }, &registry.builtin_tools, true, &test_room);
-    try testing.expect(parser.count == 0 and parser.problem != null);
+    try testing.expect(parser.count == 0 and parser.problem == null);
+    try testing.expectEqualStrings("run_command", parser.cut.?.name);
     // The tag form cannot carry its own tags as a value: nothing runs.
     try testing.expectEqual(@as(usize, 0), calls_of("<tool_call>\n<function=write_file>\n<parameter=path>\na.md\n</parameter>\n<parameter=text>\n```\n" ++ inner ++ "\n```\n</parameter>\n</function>\n</tool_call>").len);
     // JSON can, and there it stays a value.
@@ -494,4 +693,53 @@ test "repair: markup never shows while streaming" {
     for (0..text.len) |n| try testing.expect(std.mem.find(u8, visible(text[0..n], true), "<") == null);
     try testing.expectEqualStrings("a <b", visible("a <b", true));
     try testing.expectEqualStrings("```\n<tool_call>", visible("```\n<tool_call>", true));
+}
+
+fn halved(text: []const u8, whole: usize, name: []const u8, path: []const u8) !void {
+    errdefer std.debug.print("{s}\n{s}\n", .{ text, parser.problem orelse "no problem" });
+    parser.parse(.{ .text = text, .complete = false }, &registry.builtin_tools, true, &test_room);
+    try testing.expect(parser.problem == null);
+    try testing.expectEqual(whole, parser.count);
+    try testing.expectEqualStrings(name, parser.cut.?.name);
+    try testing.expectEqualStrings(path, parser.cut.?.path);
+}
+
+test "repair: a call that the longest length cut says which one it was" {
+    const read = "<tool_call>\n<function=read_file>\n<parameter=path>\nb\n</parameter>\n</function>\n</tool_call>\n";
+    const write = "<tool_call>\n<function=write_file>\n<parameter=path>\nsrc/a.txt\n</parameter>\n<parameter=text>\none\ntw";
+    try halved("I write it.\n" ++ write, 0, "write_file", "src/a.txt");
+    try testing.expectEqualStrings("I write it.", parser.content);
+    // The whole ones before it stand.
+    try halved(read ++ write, 1, "write_file", "src/a.txt");
+    try testing.expectEqualStrings("{\"path\":\"b\"}", parser.list()[0].arguments);
+    try halved(read ++ "<tool_call>\n<func", 1, "", "");
+    try halved(read ++ "<tool_", 1, "", "");
+    try halved("So:\n<tool_ca", 0, "", "");
+    try testing.expectEqualStrings("So:", parser.content);
+    try halved("<tool_call>\n<function=write_file>\n<parameter=path>\nsrc/a", 0, "write_file", "");
+    // Every other form.
+    try halved("<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"a\\\\b.txt\",\"text\":\"on", 0, "write_file", "a\\b.txt");
+    try halved("<tool_call>{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"text\\\":\\\"on\"}</tool_call>", 0, "write_file", "a.txt");
+    try halved("<function=write_file>\n<parameter=path>\na.txt\n</parameter>\n<parameter=text>\non", 0, "write_file", "a.txt");
+    try halved("[TOOL_CALLS][{\"name\":\"read_file\",\"arguments\":{\"path\":\"a\"}},{\"name\":\"write_file\",\"arguments\":{\"path\":\"b", 1, "write_file", "");
+    try halved("[TOOL_CALLS]write_file{\"path\":\"a.txt\",\"text\":\"o", 0, "write_file", "a.txt");
+}
+
+test "repair: a call whose arguments were whole when the length came is a call" {
+    const call = "<tool_call>\n<function=read_file>\n<parameter=path>\nb\n</parameter>\n</function>";
+    for ([_][]const u8{ call, call ++ "\n", call ++ "\n</tool", call ++ "\n</tool_call>", call ++ "\n</tool_call>\n" ++ call, "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"b\"}}", "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"b\"}}</tool_c" }, 0..) |text, i| {
+        errdefer std.debug.print("{s}\n", .{text});
+        parser.parse(.{ .text = text, .complete = false }, &registry.builtin_tools, true, &test_room);
+        try testing.expect(parser.problem == null and parser.cut == null);
+        try testing.expectEqual(@as(usize, if (i == 4) 2 else 1), parser.count);
+        try testing.expectEqualStrings("{\"path\":\"b\"}", parser.list()[0].arguments);
+    }
+    // Quoted, in code or as prose it is text however it ends.
+    for ([_][]const u8{ "```\n" ++ call, "Write `<tool_ca", "He said:\n<", "[" }) |text| {
+        parser.parse(.{ .text = text, .complete = false }, &registry.builtin_tools, true, &test_room);
+        try testing.expect(parser.problem == null and parser.cut == null and parser.count == 0);
+    }
+    // One that is wrong and not cut is told as before.
+    parser.parse(.{ .text = "<tool_call>\n<function read_file>\n", .complete = false }, &registry.builtin_tools, true, &test_room);
+    try testing.expect(parser.problem != null and parser.cut == null);
 }
