@@ -566,10 +566,11 @@ fn E(comptime Sink: type) type {
                     try e.copy(i.ty, d, ra.rax);
                 },
                 .fence => if (i.imm != 0) try e.out(.{ .op = .mfence }),
-                .frame => if (i.imm == 0)
-                    try e.out(.{ .op = .mov, .ty = .i64, .d = d, .b = .{ .mem = .{ .base = ra.rbp, .disp = 8 } } })
-                else
-                    try e.copy(.i64, d, ra.rbp),
+                .frame => switch (i.imm) {
+                    0 => try e.out(.{ .op = .mov, .ty = .i64, .d = d, .b = .{ .mem = .{ .base = ra.rbp, .disp = 8 } } }),
+                    1 => try e.copy(.i64, d, ra.rbp),
+                    else => return error.Unsupported,
+                },
                 .br => {},
                 .ret => {
                     const ar = f.rets(v);

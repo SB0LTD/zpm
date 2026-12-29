@@ -55,6 +55,24 @@ for into calls, driven by what the processor says it can do (`Ctx.Can`):
 - A thread-local variable is the address of `Sym.tls`; the processor adds what its system needs.
 - In a function with the calling convention `naked` the processor writes no prologue.
 
+### Variable arguments
+
+A processor describes them in two places of the front end:
+
+- `Ctx.va_list`: what `std.lang.VaList` is. `pointer`: the address of the next argument, in memory
+  that has a whole register's width for each (32-bit x86 with `max_align = 4`, ARM, RISC-V, Windows,
+  Apple's ARM64). `x86_64_sysv` and `aapcs64`: the structures those two ABIs define. Null: refused.
+- `Conv.va`, which `convention` fills in for a function with variable arguments (`info.is_var_args`):
+  `stack`, from the frame's address (`frame` with imm 1) to the first argument on the stack;
+  `named`, the bytes there that the named arguments take; the registers arguments come in, and how
+  many of them the named ones used; and where the others go (`home`): `none`, there are none;
+  `stack`, the caller left room for them in front of the arguments on the stack; `prologue`, the
+  processor stores all of them right below the arguments on the stack and answers `frame` with
+  imm 2 with the address of the first (`Config.varargs`, as on ARM64 and RISC-V).
+
+`@cVaArg` asks the same `convention` where a lone variable argument of the type would be, so
+arguments passed by address and structures in several registers need nothing more.
+
 ## Tests
 
 `testing.sig` writes random programs, runs them in an interpreter as written, again after every

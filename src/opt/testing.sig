@@ -1405,7 +1405,7 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
 
 /// The rest of `check` for ARM64.
 fn checkArm(f: *ir.Func, s: *ir.Scratch, in: []const Inputs, want: []const Outcome, stats: *Stats, verbose: ?*std.Io.Writer, r: std.Random) !void {
-    const conf: opt.arm64.Config = .{ .lse = r.boolean() };
+    const conf: opt.arm64.Config = .{ .lse = r.boolean(), .varargs = r.uintLessThan(u32, 4) == 0 };
     var p: Program64 = .{
         .code = try s.take(as.M, 100000),
         .labels = try s.fill(u32, 4000, none),
@@ -1521,6 +1521,47 @@ test "an inlined function does what the call did" {
     try std.testing.expect(ran > 150);
 }
 
+test "the arguments of a variadic function lie in a row on ARM64" {
+    for (0..10) |k| {
+        var s: ir.Scratch = .{ .mem = &test_mem };
+        var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
+        const b = try f.newBlock();
+        const a = try f.append(b, .{ .op = .frame, .ty = .i64, .imm = 2 });
+        const v = try f.append(b, .{ .op = .load, .ty = .i64, .a = a, .imm = @intCast(8 * k) });
+        const n = try f.newExtra(3);
+        f.extra[n..][0..3].* = .{ 1, v, ir.Loc.gp(0) };
+        _ = try f.append(b, .{ .op = .ret, .aux = n });
+        try opt.optimize(&f, &s, .{});
+        var p: Program64 = .{
+            .code = try s.take(as.M, 1000),
+            .labels = try s.fill(u32, 100, none),
+            .words = .{
+                .w = try s.take(u32, 1000),
+                .labels = try s.fill(u32, 100, none),
+                .jumps = try s.take(opt.arm64.Words.Jump, 100),
+                .refs = try s.take(opt.arm64.Words.Ref, 100),
+                .sym_words = 2,
+            },
+        };
+        const conf: opt.arm64.Config = .{ .varargs = true };
+        try opt.arm64.generate(&f, &s, conf, &p);
+        // x1 has the i8 of `params`: only its low byte is known. x8 and x9: the first two on the stack.
+        var in: Inputs = @splat(0);
+        in[0] = 0x1234_5678_9abc_def0;
+        in[2] = 77;
+        in[6] = 88;
+        in[7] = 99;
+        const got = (try simulate64(&p, &s, conf, in, 1000)).ret;
+        switch (k) {
+            1, 6 => {},
+            2 => try std.testing.expectEqual(77, got),
+            7 => try std.testing.expectEqual(0x1234_5678_9abc_def0, got),
+            8 => try std.testing.expectEqual(88, got),
+            9 => try std.testing.expectEqual(99, @as(u32, @truncate(got))),
+            else => try std.testing.expectEqual(@as(u64, 0xdead_0000_beef_0001) *% (k + 3), got),
+        }
+    }
+}
 test "a slot read whole and in halves becomes values" {
     var s: ir.Scratch = .{ .mem = &test_mem };
     var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
