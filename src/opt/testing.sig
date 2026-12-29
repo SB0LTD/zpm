@@ -1565,6 +1565,46 @@ test "the arguments of a variadic function lie in a row on ARM64" {
         }
     }
 }
+test "a tail call gives its frame back and jumps on ARM64" {
+    for ([_]bool{ false, true }) |indirect| {
+        var s: ir.Scratch = .{ .mem = &test_mem };
+        var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
+        const b = try f.newBlock();
+        const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.gp(0) });
+        const y = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.gp(1) });
+        const z = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.stack(0) });
+        // The two registers and the place on the stack change places in a circle.
+        const pairs: []const u32 = if (indirect)
+            &.{ 4, x, ir.Loc.gp(1), y, ir.Loc.stack(0), z, ir.Loc.gp(0), z, ir.Loc.gp(30) }
+        else
+            &.{ 3, x, ir.Loc.gp(1), y, ir.Loc.stack(0), z, ir.Loc.gp(0) };
+        const n = try f.newExtra(@intCast(pairs.len));
+        @memcpy(f.extra[n..][0..pairs.len], pairs);
+        _ = try f.append(b, .{ .op = .ret, .aux = n, .imm = if (indirect) 2 else 1, .info = if (indirect) none else 5 });
+        try opt.optimize(&f, &s, .{});
+        var w: opt.arm64.Words = .{
+            .w = try s.take(u32, 200),
+            .labels = try s.fill(u32, 40, none),
+            .jumps = try s.take(opt.arm64.Words.Jump, 10),
+            .refs = try s.take(opt.arm64.Words.Ref, 10),
+            .sym_words = 2,
+        };
+        try opt.arm64.generate(&f, &s, .{}, &w);
+        try w.finish();
+        // ldp x29, x30, [sp], #16 is the end of the epilogue.
+        try std.testing.expectEqual(0xa8c17bfd, w.w[w.n - 2]);
+        if (indirect) {
+            try std.testing.expectEqual(0xd61f0200, w.w[w.n - 1]);
+        } else {
+            try std.testing.expectEqual(1, w.nr);
+            try std.testing.expectEqual(w.n - 1, w.refs[0].at);
+            try std.testing.expectEqual(5, w.refs[0].m.aux);
+        }
+        var stores: u32 = 0;
+        for (w.w[0..w.n]) |o| stores += @intFromBool(o & 0xffff_ffe0 == 0xf900_0ba0); // str x?, [x29, #16]
+        try std.testing.expectEqual(1, stores);
+    }
+}
 test "a slot read whole and in halves becomes values" {
     var s: ir.Scratch = .{ .mem = &test_mem };
     var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });

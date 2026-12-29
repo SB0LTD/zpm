@@ -37,6 +37,12 @@
 //!   br               -         -        -        successor 0 of the block
 //!   cbr              cond      -        -        successor 0 when cond != 0, else successor 1
 //!   ret              -         -        -        aux: extra index: count, then (value, location) pairs
+//!                                                imm != 0: a tail call. After everything a return does the
+//!                                                processor jumps instead: 1: to the symbol `info`, 2: to the
+//!                                                address in the last pair, whose register is the one the
+//!                                                processor keeps for that. The pairs are the arguments; those
+//!                                                on the stack go where this function's own ones came. Only
+//!                                                for processors that say they know it (docs/OPT.md)
 
 const std = @import("std");
 
