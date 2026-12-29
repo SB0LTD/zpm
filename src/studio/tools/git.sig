@@ -52,6 +52,7 @@ pub fn explain(err: anyerror) []const u8 {
         error.NoIdentity => "Git does not know your name and e-mail. Set them for this repository.",
         error.NothingToCommit => "There is nothing to commit in the chosen files.",
         error.Locked => "Another git program is working in this repository.",
+        error.NotFound => "There is no such commit or branch, or git does not know the file.",
         error.Timeout => "Git took too long.",
         error.TooBig => "Git's answer is too big.",
         error.Failed => "Git reported an error.",
@@ -172,6 +173,20 @@ pub const Git = struct {
         try self.checkConfig(opts);
     }
 
+    /// A new, empty repository in `folder`, which has none, and open it.
+    /// Nothing of the user's template folder goes into it.
+    pub fn create(self: *Git, folder: []const u8, opts: Options) Error!void {
+        if (self.program_len == 0) try self.find();
+        if (folder.len > self.root.len) return error.PathTooLong;
+        var dot: [sys.path_max]u8 = undefined;
+        if (sys.exists(sys.join(&dot, folder, ".git") catch return error.PathTooLong)) return error.Exists;
+        @memcpy(self.root[0..folder.len], folder);
+        self.root_len = folder.len;
+        errdefer self.root_len = 0;
+        try self.run(&.{ "init", "--quiet", "--initial-branch=main", "--template=" }, "", opts);
+        try self.open(folder, opts);
+    }
+
     /// Reading the settings starts nothing.
     fn checkConfig(self: *Git, opts: Options) Error!void {
         try self.run(&.{ "config", "--list", "--show-scope", "--includes", "-z" }, "", opts);
@@ -241,6 +256,37 @@ pub const Git = struct {
         const args = [_][]const u8{ "--no-optional-locks", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=dirty", if (staged) "--cached" else "--no-relative", "--", path };
         try self.run(args[0 .. args.len - @intFromBool(path.len == 0)], "", opts);
         return self.out[0..self.out_len];
+    }
+
+    /// The differences between two commits, or from one to the files as they
+    /// are now when `to` is empty (`staged`: to what is staged).
+    pub fn diffBetween(self: *Git, from: []const u8, to: []const u8, path: []const u8, staged: bool, opts: Options) Error![]const u8 {
+        if (path.len > 0) try vet(path);
+        if (staged and to.len != 0) return error.BadArguments;
+        try self.checkConfig(opts);
+        var a: [64]u8 = undefined;
+        var b: [64]u8 = undefined;
+        // Git itself only ever gets the full numbers.
+        const first = try self.commitOf(from, &a, opts);
+        const second: []const u8 = if (to.len != 0) try self.commitOf(to, &b, opts) else if (staged) "--cached" else "--no-relative";
+        // (an option goes before the commit, a second commit after it)
+        const args = [_][]const u8{ "--no-optional-locks", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=dirty", if (to.len != 0) first else second, if (to.len != 0) second else first, "--", path };
+        try self.run(args[0 .. args.len - @intFromBool(path.len == 0)], "", opts);
+        return self.out[0..self.out_len];
+    }
+
+    /// The full number of the commit that a name stands for: a branch, a
+    /// tag, a number, HEAD, each with ~2 or ^ behind it. `error.NotFound`:
+    /// there is none.
+    pub fn commitOf(self: *Git, name: []const u8, out: *[64]u8, opts: Options) Error![]const u8 {
+        if (!validCommit(name)) return error.BadName;
+        var b: [260]u8 = undefined;
+        self.run(&.{ "rev-parse", "--verify", "--quiet", std.fmt.bufPrint(&b, "{s}^{{commit}}", .{name}) catch return error.BadName }, "", opts) catch |err| return if (err == error.Failed) error.NotFound else err;
+        const id = self.firstLine();
+        if (id.len != 40 and id.len != 64) return error.Failed;
+        for (id) |c| if (!std.ascii.isHex(c)) return error.Failed;
+        @memcpy(out[0..id.len], id);
+        return out[0..id.len];
     }
 
     pub fn log(self: *Git, skip: usize, count: usize, opts: Options) Error![]const Commit {
@@ -346,6 +392,35 @@ pub const Git = struct {
             if (std.mem.find(u8, self.trouble(), "would be overwritten") != null) return error.WouldLose;
             return err;
         };
+    }
+
+    pub const Went = enum { made, made_and_there, there };
+    /// A branch for the work: made when there is none of this name, at
+    /// `from` (a commit, or a branch) or here, and switched to when `go`.
+    /// Nothing of the files is lost; where that can not be, nothing happens.
+    pub fn branchTo(self: *Git, name: []const u8, from: []const u8, go: bool, opts: Options) Error!Went {
+        if (!validBranch(name)) return error.BadName;
+        try self.checkConfig(opts);
+        var b: [260]u8 = undefined;
+        const there = if (self.run(&.{ "rev-parse", "--verify", "--quiet", std.fmt.bufPrint(&b, "refs/heads/{s}", .{name}) catch return error.BadName }, "", opts)) true else |err| if (err == error.Failed) false else return err;
+        if (there) {
+            if (from.len != 0 or !go) return error.Exists;
+            try self.switchTo(name, false, opts);
+            return .there;
+        }
+        var id: [64]u8 = undefined;
+        const start = if (from.len != 0) try self.commitOf(from, &id, opts) else "";
+        if (!go) {
+            const args = [_][]const u8{ "branch", "--quiet", "--no-track", name, start };
+            try self.run(args[0 .. args.len - @intFromBool(start.len == 0)], "", opts);
+            return .made;
+        }
+        const args = [_][]const u8{ "switch", "--quiet", "--no-guess", "--no-recurse-submodules", "--no-track", "--create", name, start };
+        self.run(args[0 .. args.len - @intFromBool(start.len == 0)], "", opts) catch |err| {
+            if (std.mem.find(u8, self.trouble(), "would be overwritten") != null) return error.WouldLose;
+            return err;
+        };
+        return .made_and_there;
     }
 
     /// A second folder of this repository on a branch of its own (what git
@@ -667,6 +742,23 @@ pub fn validBranch(name: []const u8) bool {
     return true;
 }
 
+/// A name of a commit that can not be an option, a range, a search or a
+/// path: a branch, tag or number, or HEAD, with ~N and ^ behind it.
+pub fn validCommit(name: []const u8) bool {
+    var base = name;
+    while (base.len > 1) {
+        const last = base[base.len - 1];
+        if (last == '^' or last == '~') {
+            base = base[0 .. base.len - 1];
+            continue;
+        }
+        const digits = std.mem.trimEnd(u8, base, "0123456789");
+        if (digits.len == base.len or digits.len < 2 or digits[digits.len - 1] != '~' or base.len - digits.len > 6) break;
+        base = digits[0 .. digits.len - 1];
+    }
+    return std.mem.eql(u8, base, "HEAD") or validBranch(base);
+}
+
 /// An address to show: https without a name or password in it, ssh, or a
 /// folder. Null: a kind that is not used, such as one that starts a program.
 fn cleanAddress(raw: []const u8) ?[]const u8 {
@@ -862,6 +954,56 @@ test "git: branches, and changes that a switch would lose" {
     for (list) |b| try testing.expectEqual(std.mem.eql(u8, b.name, "main"), b.current);
     try testing.expectError(error.NotFound, git.committed("none.txt", quick));
     for ([_][]const u8{ "", "-f", "--discard-changes", "a..b", "a b", "HEAD", "x/-y", "a~1", "@{-1}", "x.lock", ".x", "a:b", "a\\b" }) |bad| try testing.expectError(error.BadName, git.switchTo(bad, false, quick));
+}
+
+test "git: a branch from somewhere, and what lies between commits" {
+    var temp: support.Temp = .{};
+    try begin(&temp);
+    defer temp.deinit();
+    try temp.write("repo\\a.txt", "one\n");
+    _ = try git.commit("First", &.{"a.txt"}, me, quick);
+    var first: [40]u8 = undefined;
+    @memcpy(&first, (try git.log(0, 1, quick))[0].id);
+    try temp.write("repo\\a.txt", "two\n");
+    try temp.write("repo\\b.txt", "b\n");
+    _ = try git.commit("Second", &.{ "a.txt", "b.txt" }, me, quick);
+
+    try testing.expect(std.mem.find(u8, try git.diffBetween("HEAD~1", "HEAD", "", false, quick), "+two") != null);
+    try testing.expect(std.mem.find(u8, try git.diffBetween(first[0..10], "main", "b.txt", false, quick), "+two") == null);
+    try testing.expect(std.mem.find(u8, try git.diffBetween("HEAD", "HEAD^", "a.txt", false, quick), "+one") != null);
+    try temp.write("repo\\a.txt", "three\n");
+    try testing.expect(std.mem.find(u8, try git.diffBetween(&first, "", "", false, quick), "+three") != null);
+    try testing.expect(std.mem.find(u8, try git.diffBetween(&first, "", "", true, quick), "+three") == null);
+    try testing.expectError(error.NotFound, git.diffBetween("nothing", "", "", false, quick));
+    try testing.expectError(error.BadArguments, git.diffBetween("HEAD", "main", "", true, quick));
+    for ([_][]const u8{ "", "--output=x", "-p", "HEAD..main", "main:a.txt", ":/First", "HEAD@{1}", "a b", "^", "~1", "HEAD^{tree}", "HEAD^!", "*" }) |bad| try testing.expectError(error.BadName, git.diffBetween(bad, "", "", false, quick));
+
+    // Only made; then gone to, with the change that is not committed.
+    try testing.expectEqual(Git.Went.made, try git.branchTo("later", "", false, quick));
+    try testing.expectEqualStrings("main", (try git.status(quick)).branch);
+    try testing.expectError(error.Exists, git.branchTo("later", "HEAD", true, quick));
+    try testing.expectEqual(Git.Went.there, try git.branchTo("later", "", true, quick));
+    var s = try git.status(quick);
+    try testing.expect(std.mem.eql(u8, s.branch, "later") and s.changes.len == 1);
+    // From an older commit it would write over that change: nothing happens.
+    try testing.expectError(error.WouldLose, git.branchTo("old", &first, true, quick));
+    s = try git.status(quick);
+    try testing.expectEqualStrings("later", s.branch);
+    try testing.expectEqual(@as(usize, 2), (try git.branches(quick)).len);
+    try temp.write("repo\\a.txt", "two\n");
+    try testing.expectEqual(Git.Went.made_and_there, try git.branchTo("old", "HEAD~1", true, quick));
+    try testing.expectEqualStrings("one\n", try git.committed("a.txt", quick));
+    for ([_][]const u8{ "", "-D", "--force", "HEAD", "a..b" }) |bad| try testing.expectError(error.BadName, git.branchTo(bad, "", true, quick));
+    try testing.expectError(error.BadName, git.branchTo("fine", "--orphan", true, quick));
+
+    // No hook of the repository runs on the way.
+    for ([_][]const u8{ "post-checkout", "reference-transaction", "post-index-change" }) |hook| {
+        var name: [100]u8 = undefined;
+        try temp.write(try std.fmt.bufPrint(&name, "repo\\.git\\hooks\\{s}", .{hook}), "#!/bin/sh\necho ran >> \"$(git rev-parse --show-toplevel)/ran.txt\"\n");
+    }
+    _ = try git.branchTo("third", "main", true, quick);
+    var buf: [sys.path_max]u8 = undefined;
+    try testing.expect(!sys.exists(temp.sub(&buf, "repo\\ran.txt")));
 }
 
 test "git: push goes only where the user was told, runs no hook, and never by force" {
