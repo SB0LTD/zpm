@@ -4,10 +4,12 @@ const std = @import("std");
 const base = @import("base.sig");
 const lex = @import("lex.sig");
 const types = @import("types.sig");
+const unit = @import("unit.sig");
 const parser = @import("parser.sig");
 const decls = @import("decl.sig");
 const exprs = @import("expr.sig");
 const template = @import("template.sig");
+const classes = @import("class.sig");
 const check = @import("check.sig");
 const constant = @import("constant.sig");
 
@@ -18,11 +20,20 @@ const Kind = lex.Kind;
 const Parser = parser.Parser;
 const Type = types.Type;
 
+/// A constructor without arguments, or an inherited one, that the program did not write: what it
+/// does stands in `Func.inits` all the same.
+pub fn isMade(u: *const unit.Unit, f: u32) bool {
+    const x = u.funcOf(f);
+    if (!x.synthesized or x.deleted or x.role != .constructor or x.reading) return false;
+    return u.decl(f).a != none or !classes.isCopyLike(u, f);
+}
+
 /// Reads the body of `f`, whose tokens were put aside. The parser's place does not change.
 pub fn functionBody(p: *Parser, f: u32) Error!void {
     const u = p.u;
     const x = u.funcOf(f);
-    if (x.body != none or x.body_tokens.empty()) return;
+    const made = x.body_tokens.empty() and isMade(u, f);
+    if (x.body != none or (x.body_tokens.empty() and !made)) return;
     const range = x.body_tokens;
     const inits = x.init_tokens;
     if (p.depth >= Parser.max_depth) return p.failAt(u.decl(f).loc, "functions need each other too deeply", none);
@@ -74,7 +85,7 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
         u.funcOf(f).inits = l;
     }
     p.pos = range.start;
-    const body = try compound(p, false);
+    const body = if (made) try p.make(.{ .op = .compound, .b = try u.makeList(&.{}), .loc = u.decl(f).loc }) else try compound(p, false);
     // Labels that were only gone to.
     var d = u.scope(u.decl(f).inner).first;
     while (d != none) : (d = u.decl(d).sibling) {
@@ -175,11 +186,23 @@ pub fn atDeclaration(p: *Parser) Error!bool {
 }
 
 /// At `(` after a type: whether what is inside has the form of a declarator, `(x)`, `(*x)[2]`.
-fn declaratorInside(p: *const Parser) bool {
+fn declaratorInside(p: *Parser) bool {
     var n: u32 = 1;
     while (true) : (n += 1) switch (p.peek(n)) {
         .star, .amp, .amp_amp, .kw_const, .kw_volatile, .l_paren => {},
-        .ident => break,
+        .ident, .colon_colon => {
+            // `(C::*f)()`: nothing else has `::*`.
+            if (p.peek(n + 1) == .colon_colon or p.peek(n + 1) == .less or p.peek(n) == .colon_colon) {
+                const m = p.mark();
+                defer p.back(m);
+                p.u.log.quiet += 1;
+                defer p.u.log.quiet -= 1;
+                for (0..n) |_| p.next();
+                if (decls.memberPointerClass(p) catch null) |_| return true;
+            }
+            if (p.peek(n) == .colon_colon) return false;
+            break;
+        },
         else => return false,
     };
     switch (p.peek(n + 1)) {

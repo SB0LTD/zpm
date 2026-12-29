@@ -131,7 +131,7 @@ pub const Mangler = struct {
         };
     }
 
-    const Special = enum { vtable, vtt, typeinfo, typeinfo_name };
+    pub const Special = enum { vtable, vtt, typeinfo, typeinfo_name };
 
     /// `_ZTV`, `_ZTT`, `_ZTI` or `_ZTS` of a type.
     pub fn ofType(m: *Mangler, what: Special, t: Type) Error![]const u8 {
@@ -142,6 +142,15 @@ pub const Mangler = struct {
             .typeinfo_name => "_ZTS",
         });
         try m.typeName(t);
+        return m.out[0..m.len];
+    }
+
+    /// `_ZTC`: the vtables of base `b` at `at` of `whole` while that is made or destroyed.
+    pub fn ofConstruction(m: *Mangler, whole: Type, at: u64, b: Type) Error![]const u8 {
+        try m.put("_ZTC");
+        try m.typeName(whole);
+        try m.print("{d}_", .{at});
+        try m.typeName(b);
         return m.out[0..m.len];
     }
 

@@ -752,17 +752,19 @@ pub fn layout(f: *Func, r: *const ra.Result) Error!Layout {
         max_moves = @max(max_moves, np);
     }
     var size: u32 = std.mem.alignForward(u32, f.out_args, 8);
-    var lg: u8 = 8;
-    while (lg > 0) {
-        lg -= 1;
-        for (f.slots[0..f.ns]) |*x| if (x.used and (x.log2_align == lg or (lg == 7 and x.log2_align > 7))) {
-            if (x.log2_align > 7) return error.Unsupported;
-            const al = @as(u32, 1) << @intCast(lg);
-            need = @max(need, al);
-            size = std.mem.alignForward(u32, size, al);
-            x.off = size;
-            size += x.size;
-        };
+    for ([_]bool{ false, true }) |top| {
+        var lg: u8 = 8;
+        while (lg > 0) {
+            lg -= 1;
+            for (f.slots[0..f.ns]) |*x| if (x.used and x.top == top and (x.log2_align == lg or (lg == 7 and x.log2_align > 7))) {
+                if (x.log2_align > 7) return error.Unsupported;
+                const al = @as(u32, 1) << @intCast(lg);
+                need = @max(need, al);
+                size = std.mem.alignForward(u32, size, al);
+                x.off = size;
+                size += x.size;
+            };
+        }
     }
     return .{ .size = size, .need = need, .has_call = has_call, .max_moves = max_moves };
 }

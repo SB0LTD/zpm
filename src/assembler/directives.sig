@@ -67,6 +67,7 @@ const D = enum {
     byte,
     short,
     word,
+    address,
     long,
     quad,
     octa,
@@ -202,6 +203,7 @@ const table = std.StaticStringMap(D).initComptime(.{
     .{ ".2byte", .short },
     .{ ".dc.w", .short },
     .{ ".word", .word },
+    .{ ".dc.a", .address },
     .{ ".long", .long },
     .{ ".int", .long },
     .{ ".4byte", .long },
@@ -548,6 +550,8 @@ pub fn run(a: *Asm, s: *Source, w: []const u8, l: *Lex) Error!bool {
         .word => try numbers(a, l, if (a.arch().isX86()) 2 else 4),
         .long => try numbers(a, l, 4),
         .quad => try numbers(a, l, 8),
+        // As wide as an address.
+        .address => try numbers(a, l, if (a.arch().is64()) 8 else 4),
         .octa => while (!l.done()) {
             const neg = l.eat('-');
             const x = l.word();

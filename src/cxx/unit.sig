@@ -9,6 +9,7 @@ const pp = @import("pp.sig");
 const types = @import("types.sig");
 const features = @import("features.sig");
 const Target = @import("target.sig").Target;
+const constant = @import("constant.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -105,7 +106,8 @@ pub const Decl = struct {
     /// Of a lambda's field `a` is what it captures (lambda.sig).
     a: u32 = none,
     b: u32 = none,
-    /// Index in the list of its kind.
+    /// Index in the list of its kind; of a constexpr variable that is a class or an array: in
+    /// `Unit.objects`, once its value was needed.
     x: u32 = none,
     /// Initializer: tokens (until it is read) or an expression.
     init: u32 = none,
@@ -372,9 +374,11 @@ pub const Op = enum(u8) {
     index,
     /// `a`: operand, `ty`: the target; `sub`: CastKind.
     cast,
-    /// `T(args)` or `T{args}`: `b`: list; `flags.braces`; `a`: constructor once chosen.
+    /// `T(args)` or `T{args}`: `b`: list; `flags.braces`; `a`: constructor once chosen. Then
+    /// `flags.alt`: the object is zeroed first. Without a constructor (an aggregate) `b` has a tree
+    /// for every base and field, none for a field where nothing was given.
     construct,
-    /// `b`: list.
+    /// `b`: list. Of an array: its elements; `c`: what makes each of those not given, none: zero.
     braced,
     /// `.name = value`: `a`: name, `b`: value.
     designated,
@@ -486,6 +490,8 @@ pub const Caps = struct {
     extra: u32 = 6_000_000,
     strings: u32 = 4_000_000,
     reals: u32 = 50_000,
+    objects: u32 = 200_000,
+    constants: u32 = 1_000_000,
     stack: u32 = 100_000,
 
     pub const small: Caps = .{
@@ -503,6 +509,8 @@ pub const Caps = struct {
         .extra = 80_000,
         .strings = 40_000,
         .reals = 500,
+        .objects = 1000,
+        .constants = 20_000,
         .stack = 4000,
     };
 };
@@ -529,6 +537,9 @@ pub const Unit = struct {
     extra: List(u32),
     strings: List(u8),
     reals: List(f128),
+    /// The values of constexpr objects.
+    objects: List(constant.Object),
+    constants: List(constant.Cell),
     /// Working room of one step: candidates, lists being built. Who takes from it gives it back.
     stack: List(u32),
     /// (scope, name) to the newest declaration.
@@ -597,6 +608,8 @@ pub const Unit = struct {
             .extra = try .init(a, caps.extra),
             .strings = try .init(a, caps.strings),
             .reals = try .init(a, caps.reals),
+            .objects = try .init(a, caps.objects),
+            .constants = try .init(a, caps.constants),
             .stack = try .init(a, caps.stack),
             .name_table = try a.fill(NameSlot, size, .{ .scope = none, .name = none, .decl = none }),
             .known = known,

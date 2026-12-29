@@ -159,7 +159,7 @@ fn sixteen(v: u32, thumb: bool) u32 {
     return if (thumb) top | spread(v & 0xfff) else top | (v & 0xfff);
 }
 /// The eight bits of a floating-point constant.
-fn floatBits(v: f64) ?u32 {
+pub fn floatBits(v: f64) ?u32 {
     for (0..256) |k| {
         const x: u32 = @intCast(k);
         const e: i32 = @as(i32, @intCast((x >> 4) & 3)) + (if (x & 0x40 != 0) @as(i32, -3) else 1);
@@ -592,7 +592,7 @@ const Address = struct {
 };
 const Shift = enum(u32) { lsl, lsr, asr, ror, rrx };
 
-const Inst = struct {
+pub const Inst = struct {
     a: *Asm,
     l: *Lex,
     thumb: bool,
@@ -605,13 +605,13 @@ const Inst = struct {
 
     // operands
 
-    fn comma(i: *Inst) Error!void {
+    pub fn comma(i: *Inst) Error!void {
         if (!i.l.eat(',')) return i.a.fail("an operand is missing", .{});
     }
-    fn more(i: *Inst) bool {
+    pub fn more(i: *Inst) bool {
         return i.l.peek() == ',';
     }
-    fn tryAny(i: *Inst) ?Reg {
+    pub fn tryAny(i: *Inst) ?Reg {
         i.l.skip();
         const save = i.l.i;
         if (register(i.a, i.l.word())) |r| return r;
@@ -625,7 +625,7 @@ const Inst = struct {
         i.l.i = save;
         return null;
     }
-    fn kind(i: *Inst, want: RegKind) Error!u32 {
+    pub fn kind(i: *Inst, want: RegKind) Error!u32 {
         i.l.skip();
         const save = i.l.i;
         if (register(i.a, i.l.word())) |r| if (r.kind == want) return r.n;
@@ -640,13 +640,13 @@ const Inst = struct {
         };
         return i.a.fail("not {s}: '{s}'", .{ what, i.l.rest() });
     }
-    fn reg(i: *Inst) Error!u32 {
+    pub fn reg(i: *Inst) Error!u32 {
         return i.kind(.r);
     }
-    fn hash(i: *Inst) void {
+    pub fn hash(i: *Inst) void {
         while (i.l.eat('#')) {}
     }
-    fn number(i: *Inst, min: i64, max: i64) Error!u32 {
+    pub fn number(i: *Inst, min: i64, max: i64) Error!u32 {
         i.hash();
         const v = try i.a.absolute(i.l);
         if (v < min or v > max) return i.a.fail("{d} is not between {d} and {d}", .{ v, min, max });
@@ -805,7 +805,7 @@ const Inst = struct {
         if (i.size == .wide) return i.a.fail("'{s}' has no long form", .{i.name});
         try i.a.int(w, 2);
     }
-    fn t32(i: *Inst, w: u32) Error!void {
+    pub fn t32(i: *Inst, w: u32) Error!void {
         if (i.a.arm.thumb1) return i.a.fail("this processor has no short form of this '{s}'", .{i.name});
         try i.t32Any(w);
     }
@@ -831,7 +831,7 @@ const Inst = struct {
         return @as(u32, @intFromBool(i.s)) << 20;
     }
     /// A coprocessor instruction, which both have alike.
-    fn co(i: *Inst, w: u32, two: bool) Error!void {
+    pub fn co(i: *Inst, w: u32, two: bool) Error!void {
         const top: u32 = if (two) 0xf000_0000 else 0xe000_0000;
         if (i.thumb) return i.t32(top | w);
         if (!two) return i.a32(w);
@@ -1484,19 +1484,19 @@ const Inst = struct {
     fn freg(i: *Inst, double: bool) Error!u32 {
         return i.kind(if (double) .d else .s);
     }
-    fn inD(n: u32, double: bool) u32 {
+    pub fn inD(n: u32, double: bool) u32 {
         return if (double) ((n & 15) << 12) | ((n >> 4) << 22) else ((n >> 1) << 12) | ((n & 1) << 22);
     }
-    fn inN(n: u32, double: bool) u32 {
+    pub fn inN(n: u32, double: bool) u32 {
         return if (double) ((n & 15) << 16) | ((n >> 4) << 7) else ((n >> 1) << 16) | ((n & 1) << 7);
     }
-    fn inM(n: u32, double: bool) u32 {
+    pub fn inM(n: u32, double: bool) u32 {
         return if (double) (n & 15) | ((n >> 4) << 5) else (n >> 1) | ((n & 1) << 5);
     }
     fn wide(double: bool) u32 {
         return if (double) 0x100 else 0;
     }
-    fn floatNumber(i: *Inst) Error!f64 {
+    pub fn floatNumber(i: *Inst) Error!f64 {
         i.hash();
         i.l.skip();
         const from = i.l.i;
@@ -2124,6 +2124,7 @@ pub fn instruction(a: *Asm, w: []const u8, l: *Lex) Error!void {
     var buf: [32]u8 = undefined;
     const all = lower(w, &buf);
     if (isIt(all)) return itBlock(a, all, l);
+    if (try simd.instruction(a, all, l)) return;
 
     const dot = std.mem.indexOfScalar(u8, all, '.') orelse all.len;
     const p = parse(all[0..dot]) orelse return a.unsupported("unknown instruction '{s}'", .{w});
@@ -2785,8 +2786,8 @@ const Room = struct {
     var mem: [2 << 20]u8 align(16) = undefined;
     var file: [256 << 10]u8 = undefined;
 };
-const a32_elf: types.Target = .{ .arch = .arm, .format = .elf };
-const t32_elf: types.Target = .{ .arch = .thumb, .format = .elf };
+pub const a32_elf: types.Target = .{ .arch = .arm, .format = .elf };
+pub const t32_elf: types.Target = .{ .arch = .thumb, .format = .elf };
 
 fn assembled(source: []const u8, target: types.Target) !types.Output {
     var diag: types.Diag = .{};
@@ -2796,7 +2797,7 @@ fn assembled(source: []const u8, target: types.Target) !types.Output {
     };
 }
 /// `unit` 4: words of A32. 2: the halves of Thumb, each 32-bit instruction as two.
-fn expectCode(source: []const u8, target: types.Target, want: []const u32, unit: usize) !void {
+pub fn expectCode(source: []const u8, target: types.Target, want: []const u32, unit: usize) !void {
     const out = try assembled(source, target);
     const got = out.sections[0].bytes;
     var buf: [256]u8 = undefined;
@@ -2808,7 +2809,7 @@ fn expectCode(source: []const u8, target: types.Target, want: []const u32, unit:
         return err;
     };
 }
-fn expectRefused(source: []const u8, target: types.Target) !void {
+pub fn expectRefused(source: []const u8, target: types.Target) !void {
     var diag: types.Diag = .{};
     if (entry.assemble(source, .{ .target = target }, &Room.mem, &diag)) |_| {
         std.debug.print("not refused: {s}\n", .{source});
@@ -3243,7 +3244,7 @@ test "inline assembly" {
 
 test "what must be refused" {
     for ([_][]const u8{
-        "mov r0, #0x12345", "add r0, r1, #0x101", "ldrd r1, r2, [r0]", "ldr r0, [r1, #4096]", "vadd.i32 d0, d1, d2",
+        "mov r0, #0x12345", "add r0, r1, #0x101", "ldrd r1, r2, [r0]", "ldr r0, [r1, #4096]", "vaddeq.i32 d0, d1, d2",
         "frob r0",          "mov r16, #1",        "bl",                "push {r4",            "tbb [pc, r0]",
         "it",               ".save {r4}",         ".fnstart",          ".syntax divided",     "adr r0, x",
         "ldrh pc, [r0]",    "ldr r0, [r1, r2",    "movw r0, #65536",   "movw r0, #x",         "adds.n r0, r1, r2",

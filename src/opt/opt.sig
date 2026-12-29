@@ -12,6 +12,7 @@ pub const cfg = @import("cfg.sig");
 pub const inliner = @import("inline.sig");
 pub const mem2reg = @import("mem2reg.sig");
 pub const simplify = @import("simplify.sig");
+pub const sanitize = @import("sanitize.sig");
 pub const loops = @import("loops.sig");
 pub const switches = @import("switches.sig");
 pub const vector = @import("vector.sig");
@@ -83,6 +84,10 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
         }
         if (!changed) break;
     }
+    if (f.threads) |t| {
+        _ = try sanitize.run(f, s, t);
+        try watch.after("sanitize");
+    }
     if (try loops.hoist(f, s)) try cfg.analyze(f, s);
     try watch.after("hoist");
     _ = try mem2reg.halves(f, s);
@@ -128,6 +133,7 @@ test {
     _ = inliner;
     _ = mem2reg;
     _ = simplify;
+    _ = sanitize;
     _ = loops;
     _ = switches;
     _ = vector;

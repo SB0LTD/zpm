@@ -547,7 +547,7 @@ pub const State = struct {
     }
     fn retX86(s: *State, t: Type) Pass {
         const x = s.abi.x86().?;
-        const kind = t.leaves[0].kind;
+        const kind = if (t.leaves.len == 0) Leaf.Kind.int else t.leaves[0].kind;
         if (kind == .x87 and !t.aggregate) return .{ .kind = .x87, .n = 1 };
         if (!t.aggregate) switch (kind) {
             .float => {

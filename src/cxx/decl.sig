@@ -614,7 +614,7 @@ fn qualified(p: *Parser, from: Type) Error!Type {
 }
 
 /// The class of `C::*`; null, and nothing read, when this is something else.
-fn memberPointerClass(p: *Parser) Error!?Type {
+pub fn memberPointerClass(p: *Parser) Error!?Type {
     // Only tokens first: names, `::`, `<...>` up to `::*`.
     const m = p.mark();
     var last: u32 = none;
@@ -1522,6 +1522,7 @@ pub fn functionEnd(p: *Parser, f: u32) Error!bool {
         if (p.eat(.kw_default)) {
             x.defaulted = true;
             u.decl(f).flags.defined = true;
+            if (p.open_classes != 0) u.decl(f).flags.@"inline" = true;
         } else if (p.eat(.kw_delete)) {
             x.deleted = true;
             u.decl(f).flags.defined = true;
@@ -1561,6 +1562,7 @@ pub fn functionEnd(p: *Parser, f: u32) Error!bool {
     u.decl(f).flags.defined = true;
     // Inside a class bodies wait until it is complete.
     if (p.open_classes != 0) {
+        u.decl(f).flags.@"inline" = true;
         _ = try p.late.add(.{ .kind = .body, .decl = f });
         return true;
     }
@@ -1816,7 +1818,8 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
     // const at namespace scope is static, unless it says otherwise.
     const cv = u.types.cvOf(ty);
     if (!local and cv.is_const and !cv.is_volatile and !flags.@"extern" and !flags.@"inline" and u.scope(scope).kind != .class) flags.static = true;
-    if (!local and flags.static) flags.internal = true;
+    // A static member is as visible as its class.
+    if (!local and flags.static and u.scope(scope).kind != .class) flags.internal = true;
     if (local) flags.c_linkage = false;
     var x: unit.Decl = .{
         .kind = .variable,

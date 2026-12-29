@@ -1,0 +1,1117 @@
+//! Tests of the code that programs become: a program is read, every function it needs is made as
+//! IR, and a small machine runs that from `main` on. Each one runs for System V x86-64, plain and
+//! optimized, and for ARM64 of Linux and of Apple: they differ in how things are passed.
+//!
+//! The library is in the machine: memory, guards of static variables, destructors at the end, and
+//! `extern "C" void note(int)`, which writes numbers down. What `main` returns has to be 0.
+
+const std = @import("std");
+const opt = @import("opt");
+const base = @import("base.sig");
+const pp = @import("pp.sig");
+const unit = @import("unit.sig");
+const parser = @import("parser.sig");
+const decls = @import("decl.sig");
+const target = @import("target.sig");
+const module = @import("module.sig");
+const lower = @import("lower.sig");
+const testkit = @import("testkit.sig");
+
+const ir = opt.ir;
+const kit = opt.testing;
+const Val = kit.Val;
+const Loc = ir.Loc;
+const none = base.none;
+
+const Failure = kit.Failure || base.Error || error{ NoFunction, Aborted };
+
+const mem_base: u64 = 0x10000;
+const code_base: u64 = 0x4000_0000;
+const library_base: u64 = 0x5000_0000;
+
+/// What the machine has instead of a C and C++ library.
+const Library = enum(u8) {
+    note,
+    _Znwm,
+    _Znam,
+    _ZdlPv,
+    _ZdaPv,
+    _ZnwmSt11align_val_t,
+    _ZnamSt11align_val_t,
+    _ZdlPvSt11align_val_t,
+    _ZdaPvSt11align_val_t,
+    memcpy,
+    memmove,
+    memset,
+    memcmp,
+    strlen,
+    abort,
+    __cxa_guard_acquire,
+    __cxa_guard_release,
+    __cxa_atexit,
+    __dynamic_cast,
+    __cxa_pure_virtual,
+    __cxa_bad_cast,
+    __cxa_bad_typeid,
+};
+
+const Function = struct { link: []const u8, f: ir.Func };
+const Data = struct { link: []const u8, at: u64 };
+const Fix = struct { at: u64, link: []const u8, add: i64 };
+/// A register or place on the stack with what is in it.
+const Held = struct { loc: u32, v: Val };
+
+const Machine = struct {
+    a: *base.Arena,
+    mem: []u8,
+    /// Up from the start: static data, then what `new` gave.
+    low: u64 = 16,
+    /// Down from the end.
+    high: u64,
+    arm: bool,
+    apple: bool,
+    syms: []const module.Sym = &.{},
+    functions: base.List(Function),
+    data: base.List(Data),
+    fixes: base.List(Fix),
+    starts: base.List(u64),
+    ends: base.List([2]u64),
+    notes: base.List(i32),
+    /// Blocks from `new` that are still there.
+    blocks: i64 = 0,
+    steps: u64 = 20_000_000,
+    depth: u32 = 0,
+
+    fn init(a: *base.Arena, t: target.Target) !Machine {
+        const mem = try a.take(u8, 4 << 20);
+        @memset(mem, 0xaa);
+        return .{
+            .a = a,
+            .mem = mem,
+            .high = mem.len,
+            .arm = t.arch == .aarch64,
+            .apple = t.os == .macos,
+            .functions = try .init(a, 1000),
+            .data = try .init(a, 1000),
+            .fixes = try .init(a, 1000),
+            .starts = try .init(a, 8),
+            .ends = try .init(a, 100),
+            .notes = try .init(a, 1000),
+        };
+    }
+
+    // ---- the backend ----
+
+    pub fn function(m: *Machine, l: *lower.Lower, _: *ir.Scratch) module.Error!void {
+        // The memory of the function is used again for the next one.
+        var f = l.f.*;
+        f.insts = try m.kept(ir.Inst, f.insts[0..f.n]);
+        f.blocks = try m.kept(ir.Block, f.blocks[0..f.nb]);
+        f.extra = try m.kept(u32, f.extra[0..f.ne]);
+        f.slots = try m.kept(ir.Slot, f.slots[0..f.ns]);
+        // So is the text of its blobs.
+        for (f.insts) |*i| if (i.op == .call and i.a == none) {
+            const s = l.m.syms.at(i.aux);
+            if (s.kind == .blob) s.text = try m.kept(u8, s.text);
+        };
+        _ = try m.functions.add(.{ .link = l.g.link, .f = f });
+    }
+    pub fn object(m: *Machine, _: *module.Module, x: *const module.Object) module.Error!void {
+        const at = try m.room(@max(1, x.size), x.alignment);
+        const to = m.mem[@intCast(at - mem_base)..][0..@intCast(x.size)];
+        if (x.bytes.len == 0) @memset(to, 0) else @memcpy(to, x.bytes);
+        for (x.relocs) |r| _ = try m.fixes.add(.{ .at = at + r.at, .link = r.link, .add = r.add });
+        if (x.kind == .init) {
+            _ = try m.starts.add(at);
+        } else _ = try m.data.add(.{ .link = x.link, .at = at });
+    }
+    fn kept(m: *Machine, comptime T: type, xs: []const T) base.Error![]T {
+        const r = try m.a.take(T, xs.len);
+        @memcpy(r, xs);
+        return r;
+    }
+
+    // ---- memory ----
+
+    fn room(m: *Machine, size: u64, alignment: u64) base.Error!u64 {
+        m.low = std.mem.alignForward(u64, m.low, @max(1, alignment));
+        const at = m.low;
+        m.low += size;
+        if (m.low + (1 << 20) > m.high) return error.NoSpace;
+        return mem_base + at;
+    }
+    fn bytes(m: *Machine, at: u64, n: u64) Failure![]u8 {
+        const o = at -% mem_base;
+        if (o > m.mem.len or n > m.mem.len - o) return error.BadAddress;
+        return m.mem[@intCast(o)..][0..@intCast(n)];
+    }
+    fn load(m: *Machine, at: u64, ty: ir.Ty) Failure!Val {
+        var r = kit.zero;
+        @memcpy(std.mem.asBytes(&r)[0..ty.size()], try m.bytes(at, ty.size()));
+        return r;
+    }
+    fn store(m: *Machine, at: u64, ty: ir.Ty, v: Val) Failure!void {
+        @memcpy(try m.bytes(at, ty.size()), std.mem.asBytes(&v)[0..ty.size()]);
+    }
+
+    fn address(m: *Machine, link: []const u8) Failure!u64 {
+        for (m.functions.slice(), 0..) |x, i| if (std.mem.eql(u8, x.link, link)) return code_base + 16 * i;
+        for (m.data.slice()) |x| if (std.mem.eql(u8, x.link, link)) return x.at;
+        const name = if (m.apple and link.len != 0) link[1..] else link;
+        if (std.mem.eql(u8, name, "__dso_handle")) return mem_base;
+        if (std.meta.stringToEnum(Library, name)) |x| return library_base + 16 * @as(u64, @backingInt(x));
+        // Of these only the address matters.
+        if (std.mem.startsWith(u8, name, "_ZTVN10__cxxabiv1") or std.mem.startsWith(u8, name, "_ZTI")) {
+            const at = try m.room(64, 16);
+            _ = try m.data.add(.{ .link = link, .at = at });
+            return at;
+        }
+        std.debug.print("nobody has '{s}'\n", .{link});
+        return error.NoFunction;
+    }
+
+    // ---- running ----
+
+    /// Links, starts and runs the program.
+    fn main(m: *Machine) Failure!i32 {
+        for (m.fixes.slice()) |x| try m.store(x.at, .i64, .{ try m.address(x.link) +% @as(u64, @bitCast(x.add)), 0, 0, 0 });
+        for (m.starts.slice()) |x| _ = try m.call((try m.load(x, .i64))[0], &.{});
+        const r = try m.call(try m.address(if (m.apple) "_main" else "main"), &.{});
+        while (m.ends.len != 0) {
+            m.ends.len -= 1;
+            const x = m.ends.items[m.ends.len];
+            _ = try m.call(x[0], &.{.{ .loc = m.place(0), .v = .{ x[1], 0, 0, 0 } }});
+        }
+        return @bitCast(@as(u32, @truncate(r[0].v[0])));
+    }
+
+    /// Where argument `k` of a simple function is.
+    fn place(m: *const Machine, k: u32) u32 {
+        return Loc.gp(if (m.arm) k else ([_]u32{ 7, 6, 2, 1 })[k]);
+    }
+
+    fn call(m: *Machine, to: u64, args: []const Held) Failure![4]Held {
+        if (to >= library_base and to < library_base + 16 * std.enums.values(Library).len) return m.library(@fromBackingInt(@as(u8, @intCast((to - library_base) / 16))), args);
+        if (to < code_base or ((to - code_base) / 16) >= m.functions.len or ((to - code_base) % 16) != 0) return error.NoFunction;
+        if (m.depth == 400) return error.TooLong;
+        m.depth += 1;
+        defer m.depth -= 1;
+        return m.run(m.functions.at(@intCast((to - code_base) / 16)), args);
+    }
+
+    fn library(m: *Machine, x: Library, args: []const Held) Failure![4]Held {
+        var a: [4]u64 = @splat(0);
+        for (&a, 0..) |*v, k| for (args) |h| {
+            if (h.loc == m.place(@intCast(k))) v.* = h.v[0];
+        };
+        var r: u64 = a[0];
+        switch (x) {
+            .note => _ = try m.notes.add(@bitCast(@as(u32, @truncate(a[0])))),
+            ._Znwm, ._Znam, ._ZnwmSt11align_val_t, ._ZnamSt11align_val_t => {
+                if (a[0] > 1 << 20) return error.NoSpace;
+                m.blocks += 1;
+                r = try m.room(@max(1, a[0]), if (x == ._Znwm or x == ._Znam) 16 else a[1]);
+            },
+            ._ZdlPv, ._ZdaPv, ._ZdlPvSt11align_val_t, ._ZdaPvSt11align_val_t => if (a[0] != 0) {
+                _ = try m.bytes(a[0], 1);
+                m.blocks -= 1;
+            },
+            .memcpy, .memmove => @memmove(try m.bytes(a[0], a[2]), try m.bytes(a[1], a[2])),
+            .memset => @memset(try m.bytes(a[0], a[2]), @truncate(a[1])),
+            .memcmp => {
+                r = 0;
+                for (try m.bytes(a[0], a[2]), try m.bytes(a[1], a[2])) |p, q| if (p != q) {
+                    r = if (p < q) ~@as(u64, 0) else 1;
+                    break;
+                };
+            },
+            .strlen => {
+                r = 0;
+                while ((try m.bytes(a[0] + r, 1))[0] != 0) r += 1;
+            },
+            .abort, .__cxa_pure_virtual, .__cxa_bad_cast, .__cxa_bad_typeid => {
+                std.debug.print("{s} was called\n", .{@tagName(x)});
+                return error.Aborted;
+            },
+            .__dynamic_cast => r = try m.dynamicCast(a[0], a[1], a[2], @bitCast(a[3])),
+            .__cxa_guard_acquire => r = @intFromBool((try m.bytes(a[0], 1))[0] == 0),
+            .__cxa_guard_release => (try m.bytes(a[0], 1))[0] = 1,
+            .__cxa_atexit => {
+                _ = try m.ends.add(.{ a[0], a[1] });
+                r = 0;
+            },
+        }
+        return .{ .{ .loc = Loc.gp(0), .v = .{ r, 0, 0, 0 } }, empty, empty, empty };
+    }
+    const empty: Held = .{ .loc = none, .v = kit.zero };
+
+    fn word(m: *Machine, at: u64) Failure!u64 {
+        return (try m.load(at, .i64))[0];
+    }
+
+    /// The objects of one class inside another: where, and whether all bases on the way are public.
+    const Objects = struct {
+        want: u64,
+        items: [16]struct { at: u64, public: bool } = undefined,
+        n: usize = 0,
+
+        fn walk(o: *Objects, m: *Machine, info: u64, at: u64, public: bool) Failure!void {
+            if (info == o.want) {
+                for (o.items[0..o.n]) |*x| if (x.at == at) {
+                    x.public = x.public or public;
+                    return;
+                };
+                if (o.n == o.items.len) return error.NoSpace;
+                o.items[o.n] = .{ .at = at, .public = public };
+                o.n += 1;
+                return;
+            }
+            const table = try m.word(info) - 16;
+            const kind = for (m.data.slice()) |x| {
+                if (x.at == table) break x.link;
+            } else return error.BadAddress;
+            if (std.mem.indexOf(u8, kind, "__si_class") != null) return o.walk(m, try m.word(info + 16), at, public);
+            if (std.mem.indexOf(u8, kind, "__vmi_class") == null) return;
+            const n = try m.word(info + 16) >> 32;
+            for (0..@intCast(n)) |k| {
+                const flags: i64 = @bitCast(try m.word(info + 32 + 16 * k));
+                var off: u64 = @bitCast(flags >> 8);
+                if (flags & 1 != 0) off = try m.word(try m.word(at) +% off);
+                try o.walk(m, try m.word(info + 24 + 16 * k), at +% off, public and flags & 2 != 0);
+            }
+        }
+    };
+    fn dynamicCast(m: *Machine, p: u64, from: u64, to: u64, hint: i64) Failure!u64 {
+        const table = try m.word(p);
+        const whole = p +% try m.word(table - 16);
+        const info = try m.word(table - 8);
+        var all: Objects = .{ .want = to };
+        try all.walk(m, info, whole, true);
+        // Down: an object of class `to` around this one.
+        for (all.items[0..all.n]) |x| {
+            var inside: Objects = .{ .want = from };
+            try inside.walk(m, to, x.at, true);
+            for (inside.items[0..inside.n]) |y| if (y.at == p and y.public) {
+                if (hint >= 0 and x.at +% @as(u64, @bitCast(hint)) != p) return error.BadReturn;
+                if (hint == -2) return error.BadReturn;
+                return x.at;
+            };
+        }
+        // Across: the only one, when both are public in the whole object.
+        var own: Objects = .{ .want = from };
+        try own.walk(m, info, whole, true);
+        for (own.items[0..own.n]) |y| if (y.at == p and y.public) return if (all.n == 1 and all.items[0].public) all.items[0].at else 0;
+        return 0;
+    }
+
+    /// A call as text, after which floats are joined (`Lower.callManyFloats`).
+    fn joined(m: *Machine, text: []const u8, args: []const Held) Failure![4]Held {
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        const first = lines.next().?;
+        var to: u64 = 0;
+        if (std.mem.startsWith(u8, first, "\tbl ")) {
+            to = try m.address(first[4..]);
+        } else if (std.mem.eql(u8, first, "\tblr x15")) {
+            for (args) |h| if (h.loc == Loc.gp(15)) {
+                to = h.v[0];
+            };
+        } else {
+            std.debug.print("the machine does not know: {s}\n", .{text});
+            return error.Unsupported;
+        }
+        const xs = try m.call(to, args);
+        var v: [4]Val = @splat(kit.zero);
+        for (xs) |h| for (&v, 0..) |*x, k| {
+            if (h.loc == Loc.sse(@intCast(k))) x.* = h.v;
+        };
+        while (lines.next()) |s| {
+            // `ins v0.s[1], v1.s[0]`
+            if (s.len == 21 and std.mem.startsWith(u8, s, "\tins v")) {
+                const size: usize = if (s[8] == 's') 4 else 8;
+                const from = v[s[15] - '0'];
+                @memcpy(std.mem.asBytes(&v[s[6] - '0'])[size * (s[10] - '0') ..][0..size], std.mem.asBytes(&from)[0..size]);
+            } else if (std.mem.eql(u8, s, "\tmov v1.16b, v2.16b")) {
+                v[1] = v[2];
+            } else if (s.len != 0) return error.Unsupported;
+        }
+        return .{ .{ .loc = Loc.sse(0), .v = v[0] }, .{ .loc = Loc.sse(1), .v = v[1] }, empty, empty };
+    }
+
+    fn run(m: *Machine, fun: *const Function, args: []const Held) Failure![4]Held {
+        const f = &fun.f;
+        const mark = m.a.pos;
+        const high = m.high;
+        defer {
+            m.a.pos = mark;
+            m.high = high;
+        }
+        const val = try m.a.fill(Val, f.n, kit.zero);
+        const tmp = try m.a.fill(Val, f.n, kit.zero);
+        // The caller's words above the frame pointer, then the slots.
+        var stack: u64 = 0;
+        for (args) |h| {
+            const loc: Loc = @bitCast(h.loc);
+            if (loc.kind == .stack) stack = @max(stack, @as(u64, loc.n) + 16);
+        }
+        m.high = std.mem.alignBackward(u64, m.high - stack - 32, 128);
+        const fp = mem_base + m.high;
+        for (args) |h| {
+            const loc: Loc = @bitCast(h.loc);
+            if (loc.kind == .stack) try m.store(fp + 16 + loc.n, .i64, h.v);
+        }
+        const at = try m.a.take(u64, f.ns);
+        for (f.slots[0..f.ns], at) |x, *o| {
+            m.high = std.mem.alignBackward(u64, m.high - x.size, @as(u64, 1) << @intCast(x.log2_align));
+            o.* = mem_base + m.high;
+        }
+        if (m.high < m.low + (1 << 16)) return error.NoSpace;
+        // What nobody wrote is not zero.
+        @memset(m.mem[@intCast(m.high)..@intCast(fp - mem_base)], 0xaa);
+        return m.steps_of(f, args, val, tmp, at, fp) catch |e| {
+            std.debug.print("  in {s}\n", .{fun.link});
+            return e;
+        };
+    }
+
+    fn steps_of(m: *Machine, f: *const ir.Func, args: []const Held, val: []Val, tmp: []Val, at: []const u64, fp: u64) Failure![4]Held {
+        var b: u32 = 0;
+        var from: u32 = none;
+        while (true) {
+            var v = f.blocks[b].first;
+            if (from != none) {
+                // All phis at once.
+                var k: usize = 0;
+                for (f.preds(b), 0..) |p, i| if (p == from) {
+                    k = i;
+                };
+                while (v != none and f.insts[v].op == .phi) : (v = f.insts[v].next) tmp[v] = val[f.inputs(v)[k]];
+                v = f.blocks[b].first;
+                while (v != none and f.insts[v].op == .phi) : (v = f.insts[v].next) val[v] = tmp[v];
+            }
+            from = b;
+            next: while (true) : (v = f.insts[v].next) {
+                if (v == none) return error.BadReturn;
+                if (m.steps == 0) return error.TooLong;
+                m.steps -= 1;
+                const i = &f.insts[v];
+                const a = if (i.a != none) val[i.a] else kit.zero;
+                const y: Val = if (i.b != none) val[i.b] else if (i.ty == .void) kit.zero else kit.mask(.{ @bitCast(i.imm), @bitCast(i.imm), 0, 0 }, i.ty);
+                const c = if (i.c != none) val[i.c] else kit.zero;
+                const where = a[0] +% (if (i.b != none) val[i.b][0] << @intCast(i.scale) else 0) +% @as(u64, @bitCast(i.imm));
+                var r = kit.zero;
+                switch (i.op) {
+                    .nop, .phi, .fence => continue,
+                    .param => {
+                        const loc: Loc = @bitCast(i.aux);
+                        if (loc.kind == .stack) r = try m.load(fp + 16 + loc.n, i.ty) else for (args) |h| if (h.loc == i.aux) {
+                            r = h.v;
+                        };
+                    },
+                    .iconst => r = y,
+                    .sym => {
+                        const s = m.syms[i.aux];
+                        if (s.kind == .blob) return error.Unsupported;
+                        r[0] = try m.address(s.link) +% @as(u64, @bitCast(i.imm));
+                    },
+                    .slot => r[0] = at[i.aux] +% @as(u64, @bitCast(i.imm)),
+                    .frame => r[0] = if (i.imm == 1) fp else 0,
+                    .icmp => r[0] = @intFromBool(i.cc.eval(@bitCast(a[0]), @bitCast(y[0]), i.ty.bits())),
+                    .fcmp => r[0] = @intFromBool(kit.fcompare(i.cc, kit.toF(i.ty, a[0]), kit.toF(i.ty, y[0]))),
+                    .select => r = if (@as(u8, @truncate(a[0])) != 0) y else c,
+                    .zext => r = kit.mask(a, i.from),
+                    .sext => r[0] = @bitCast(ir.signExtend(@bitCast(a[0]), i.from.bits())),
+                    .trunc, .bitcast, .copy => r = a,
+                    .sitofp => {
+                        const n = ir.signExtend(@bitCast(a[0]), i.from.bits());
+                        r[0] = if (i.ty == .f32) @as(u32, @bitCast(@as(f32, @floatFromInt(n)))) else @bitCast(@as(f64, @floatFromInt(n)));
+                    },
+                    .fptosi => r[0] = kit.toInt(i.ty, kit.toF(i.from, a[0]), m.arm),
+                    .fpext, .fptrunc => r[0] = kit.fromF(i.ty, kit.toF(i.from, a[0])),
+                    .load => r = try m.load(where, i.ty),
+                    .lea => r[0] = where,
+                    .store => {
+                        try m.store(where, i.ty, c);
+                        continue;
+                    },
+                    .memcpy, .memmove, .memset => {
+                        const n: u64 = if (i.c != none) c[0] else @bitCast(i.imm);
+                        const to = try m.bytes(a[0], n);
+                        if (i.op == .memset) @memset(to, @truncate(val[i.b][0])) else @memmove(to, try m.bytes(val[i.b][0], n));
+                        continue;
+                    },
+                    .call => {
+                        const list = f.args(v);
+                        var held: [40]Held = undefined;
+                        if (list.len / 2 > held.len) return error.NoSpace;
+                        for (0..list.len / 2) |k| held[k] = .{ .loc = list[2 * k + 1], .v = kit.mask(val[list[2 * k]], f.typeOf(list[2 * k])) };
+                        const given = held[0 .. list.len / 2];
+                        const x = if (i.a != none)
+                            try m.call(a[0], given)
+                        else if (m.syms[i.aux].kind == .blob)
+                            try m.joined(m.syms[i.aux].text, given)
+                        else
+                            try m.call(try m.address(m.syms[i.aux].link), given);
+                        for (f.call(v).ret, [_]*Val{ &r, &tmp[v] }) |loc, p| if (loc != none) for (x) |h| {
+                            if (h.loc == loc) p.* = h.v;
+                        };
+                        if (i.ty == .void) continue;
+                    },
+                    .callres => r = tmp[i.a],
+                    .br => {
+                        b = f.blocks[b].succ[0];
+                        break :next;
+                    },
+                    .cbr => {
+                        b = f.blocks[b].succ[if (@as(u8, @truncate(a[0])) != 0) 0 else 1];
+                        break :next;
+                    },
+                    .ret => {
+                        const rs = f.rets(v);
+                        var out: [4]Held = @splat(empty);
+                        for (0..rs.len / 2) |k| out[k] = .{ .loc = rs[2 * k + 1], .v = kit.mask(val[rs[2 * k]], f.typeOf(rs[2 * k])) };
+                        return out;
+                    },
+                    .unreach, .trap => return error.Trap,
+                    else => r = kit.alu(i.op, i.ty, a, y, c) catch |e| {
+                        if (e == error.Unsupported) std.debug.print("the machine has no {s}\n", .{@tagName(i.op)});
+                        return e;
+                    },
+                }
+                val[v] = if (i.op == .icmp or i.op == .fcmp) r else kit.mask(r, i.ty);
+            }
+        }
+    }
+};
+
+const Setting = struct { t: target.Target, optimize: bool };
+const settings = [_]Setting{
+    .{ .t = .{}, .optimize = false },
+    .{ .t = .{}, .optimize = true },
+    .{ .t = .{ .arch = .aarch64 }, .optimize = false },
+    .{ .t = .{ .arch = .aarch64, .os = .macos }, .optimize = false },
+};
+
+const Outcome = struct {
+    arena: base.Arena,
+    bench: testkit.Bench,
+    u: unit.Unit,
+    p: parser.Parser,
+    m: module.Module,
+    machine: Machine,
+
+    /// Reads the program and makes its code. False: it has errors.
+    fn compile(x: *Outcome, src: []const u8, s: Setting) !bool {
+        x.arena = .{ .mem = &testkit.memory };
+        const options: pp.Options = .{};
+        try x.bench.setup(&x.arena, &.{.{ "main.cc", src }}, options);
+        try x.bench.p.run("main.cc");
+        x.u = try .init(&x.arena, &x.bench.symbols, &x.bench.log, s.t, options.features, x.bench.p.out.slice(), .small);
+        x.p = try .init(&x.arena, &x.u);
+        try decls.translationUnit(&x.p);
+        if (x.bench.log.errors != 0) return false;
+        x.machine = try .init(&x.arena, s.t);
+        // `small`: no vectors, which the machine does not have.
+        const mem = try x.arena.take(u128, (12 << 20) / 16);
+        x.m = try .init(&x.arena, &x.p, .{ .o = .{ .optimize = s.optimize, .small = true }, .mem = std.mem.sliceAsBytes(mem), .path = "main.cc", .caps = .small });
+        x.m.run(&x.machine) catch |e| {
+            if (e != error.Invalid) return e;
+            return false;
+        };
+        x.machine.syms = x.m.syms.slice();
+        return true;
+    }
+    fn print(x: *Outcome) void {
+        for (x.bench.log.list.slice()) |e| {
+            var buf: [512]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            base.Log.write(e, &x.bench.symbols, &w) catch {};
+            std.debug.print("line {d}: {s}\n", .{ x.bench.p.where(e.loc).line, w.buffered() });
+        }
+    }
+};
+
+/// Too large for the stack of a test.
+var outcome: Outcome = undefined;
+
+/// `main` returns 0, all memory was given back, and these are the notes.
+fn runs(src: []const u8, notes: []const i32) !void {
+    for (settings) |s| {
+        errdefer std.debug.print("for {s} {s}{s}, the source:\n{s}\n", .{ @tagName(s.t.arch), @tagName(s.t.os), if (s.optimize) ", optimized" else "", src });
+        const x = &outcome;
+        if (!try x.compile(src, s)) {
+            x.print();
+            return error.TestUnexpectedResult;
+        }
+        try std.testing.expectEqual(0, try x.machine.main());
+        try std.testing.expectEqualSlices(i32, notes, x.machine.notes.slice());
+        try std.testing.expectEqual(0, x.machine.blocks);
+    }
+}
+
+/// The program is right, but this part of it has no code yet.
+fn refused(src: []const u8, part: []const u8) !void {
+    errdefer std.debug.print("the source:\n{s}\n", .{src});
+    const x = &outcome;
+    if (!try x.compile(src, settings[0])) for (x.bench.log.list.slice()) |e| {
+        var buf: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try base.Log.write(e, &x.bench.symbols, &w);
+        if (std.mem.indexOf(u8, w.buffered(), part) != null) return;
+    };
+    x.print();
+    return error.TestUnexpectedResult;
+}
+
+test "numbers, loops and calls" {
+    try runs("int main() { return 0; }", &.{});
+    try runs(
+        \\int fib(int n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+        \\long sum(int n) { long s = 0; for (int i = 0; i < n; i++) s += i; return s; }
+        \\int main() { return !(fib(12) == 144 && sum(100) == 4950); }
+    , &.{});
+    try runs(
+        \\unsigned mix(unsigned char a, signed char b, short c, unsigned long long d) {
+        \\  a += 200; b -= 100; c *= 3;
+        \\  return a + (unsigned)b + c + (unsigned)(d >> 40);
+        \\}
+        \\int main() {
+        \\  if (mix(100, -100, 10000, 0x12345600000000ull) != (300u & 255) + 56 + 30000 + 0x1234) return 1;
+        \\  int k = 0;
+        \\  do { if (k == 3) { k += 10; continue; } if (k > 20) break; k++; } while (k < 100);
+        \\  if (k != 21) return 2;
+        \\  int m = 7; m <<= 3; m |= 1; m ^= 0x10; m %= 40;
+        \\  return m == 1 || m == 33 ? 0 : 3;
+        \\}
+    , &.{});
+    try runs(
+        \\double half(float x) { return x / 2; }
+        \\int main() {
+        \\  double d = half(5.0f); float f = 1.5f; f += d;
+        \\  return !(d == 2.5 && f == 4.0f && (int)-d == -2 && (unsigned)d == 2 && !(d != d));
+        \\}
+    , &.{});
+    try runs(
+        \\__int128 wide(__int128 a, long b) { return a * b + 1; }
+        \\int main() { __int128 x = wide((__int128)1 << 90, 6); return !((long)(x >> 90) == 6 && (long)x == 1); }
+    , &.{});
+}
+
+test "switch and goto" {
+    try runs(
+        \\int f(int x) {
+        \\  switch (x) {
+        \\    case 1: return 10;
+        \\    case 2: x += 5;
+        \\    case 3: x++; break;
+        \\    case -7: case 100: return 3;
+        \\    case 40 ... 50: return 4;
+        \\    default: return 99;
+        \\  }
+        \\  return x;
+        \\}
+        \\int main() {
+        \\  if (f(1) != 10 || f(2) != 8 || f(3) != 4 || f(-7) != 3 || f(100) != 3) return 1;
+        \\  if (f(40) != 4 || f(50) != 4 || f(51) != 99 || f(39) != 99) return 2;
+        \\  int n = 0;
+        \\again:
+        \\  if (++n < 5) goto again;
+        \\  return n - 5;
+        \\}
+    , &.{});
+}
+
+test "pointers, arrays and references" {
+    try runs(
+        \\void swap(int &a, int &b) { int t = a; a = b; b = t; }
+        \\int &pick(int *p, int i) { return p[i]; }
+        \\const char *text = "hello";
+        \\int table[4] = {1, 2, 3};
+        \\int *second = &table[1];
+        \\int main() {
+        \\  int a[5] = {5, 6};
+        \\  swap(a[0], a[1]);
+        \\  pick(a, 4) = 9;
+        \\  if (a[0] != 6 || a[1] != 5 || a[2] != 0 || a[4] != 9) return 1;
+        \\  if (text[4] != 'o' || text[5] != 0) return 2;
+        \\  if (*second != 2 || second - table != 1 || table[3] != 0) return 3;
+        \\  const int &r = 7 + a[0];
+        \\  int m[2][3] = {{1, 2, 3}, {4, 5, 6}};
+        \\  int s = 0;
+        \\  for (auto &row : m) for (int x : row) s += x;
+        \\  char c[8] = "abc";
+        \\  return !(r == 13 && s == 21 && c[2] == 'c' && c[7] == 0);
+        \\}
+    , &.{});
+}
+
+test "overloads and defaults" {
+    try runs(
+        \\int f(int) { return 1; }
+        \\int f(double) { return 2; }
+        \\int f(const char *) { return 3; }
+        \\int g(int a, int b = 20, int c = f(1.0)) { return a + b + c; }
+        \\namespace n { struct T { int v; }; int operator+(T a, T b) { return a.v * b.v; } }
+        \\int main() {
+        \\  n::T a{6}, b{7};
+        \\  return !(f(1) == 1 && f(1.0) == 2 && f("") == 3 && g(1) == 23 && g(1, 2, 3) == 6 && a + b == 42);
+        \\}
+    , &.{});
+}
+
+test "classes are passed as the ABI says" {
+    try runs(
+        \\struct A { int x, y; };
+        \\struct B { double a; int b; };
+        \\struct C { long v[5]; };
+        \\struct D { float x, y, z; };
+        \\struct E {};
+        \\struct F { char c[3]; };
+        \\A twice(A a) { return {a.x * 2, a.y * 2}; }
+        \\B half(B b) { b.a /= 2; b.b /= 2; return b; }
+        \\C more(C c, int n) { for (long &x : c.v) x += n; return c; }
+        \\D turn(D d) { return {d.y, d.z, d.x}; }
+        \\int none(E, int x, E) { return x; }
+        \\F up(F f) { for (char &c : f.c) c++; return f; }
+        \\long many(int a, int b, int c, int d, int e, int f, int g, A h, int i, B j) { return a + b + c + d + e + f + g + h.x + h.y + i + j.b + (long)j.a; }
+        \\int main() {
+        \\  A a = twice({3, 4});
+        \\  B b = half({5, 6});
+        \\  C c = more({{1, 2, 3, 4, 5}}, 10);
+        \\  D d = turn({1, 2, 3});
+        \\  F f = up({{1, 2, 3}});
+        \\  if (a.x != 6 || a.y != 8 || b.a != 2.5 || b.b != 3) return 1;
+        \\  if (c.v[0] != 11 || c.v[4] != 15) return 2;
+        \\  if (d.x != 2 || d.y != 3 || d.z != 1) return 3;
+        \\  if (none({}, 8, {}) != 8) return 4;
+        \\  if (f.c[0] != 2 || f.c[2] != 4) return 5;
+        \\  return many(1, 2, 3, 4, 5, 6, 7, {8, 9}, 10, {11, 12}) == 78 ? 0 : 6;
+        \\}
+    , &.{});
+}
+
+const counted =
+    \\extern "C" void note(int);
+    \\struct T {
+    \\  int n;
+    \\  T(int n) : n(n) { note(n); }
+    \\  T(const T &o) : n(o.n + 100) { note(n); }
+    \\  T(T &&o) : n(o.n + 200) { o.n = 0; note(n); }
+    \\  T &operator=(const T &o) { n = o.n; note(1000 + n); return *this; }
+    \\  ~T() { note(-n); }
+    \\};
+    \\
+;
+
+test "constructors and destructors" {
+    try runs(counted ++
+        \\int main() { T a(1); { T b(2); } T c(3); return 0; }
+    , &.{ 1, 2, -2, 3, -3, -1 });
+    try runs(counted ++
+        \\int main() { for (int i = 1; i < 4; i++) { T a(i); if (i == 2) continue; T b(i * 10); if (i == 3) break; } return 0; }
+    , &.{ 1, 10, -10, -1, 2, -2, 3, 30, -30, -3 });
+    try runs(counted ++
+        \\int f(int k) { T a(1); { T b(2); if (k) return a.n + b.n; } T c(3); return 0; }
+        \\int main() { return f(1) - 3; }
+    , &.{ 1, 2, -2, -1 });
+    try runs(counted ++
+        \\T make(int n) { return T(n); }
+        \\int look(const T &t) { return t.n; }
+        \\int take(T t) { return t.n; }
+        \\int main() {
+        \\  T a = make(5);
+        \\  if (look(T(6)) != 6) return 1;
+        \\  if (take(a) != 105) return 2;
+        \\  T b = static_cast<T &&>(a);
+        \\  b = make(7);
+        \\  return b.n - 7;
+        \\}
+    , &.{ 5, 6, -6, 105, -105, 205, 7, 1007, -7, -7, 0 });
+}
+
+test "temporaries on some ways only" {
+    try runs(counted ++
+        \\int main() {
+        \\  for (int i = 0; i < 2; i++) {
+        \\    if (i && T(1).n == 1) note(50);
+        \\    int k = i ? T(2).n : 9;
+        \\    note(k + 60);
+        \\  }
+        \\  return 0;
+        \\}
+    , &.{ 69, 1, -1, 50, 2, -2, 62 });
+    try runs(counted ++
+        \\int main() {
+        \\  const T &r = T(1);
+        \\  struct P { const T &a; T b; };
+        \\  P p{T(2), T(3)};
+        \\  note(40);
+        \\  return r.n + p.a.n + p.b.n - 6;
+        \\}
+    , &.{ 1, 2, 3, 40, -3, -2, -1 });
+}
+
+test "goto out of blocks" {
+    try runs(counted ++
+        \\int main() {
+        \\  T a(1);
+        \\  int n = 0;
+        \\again: {
+        \\    T b(2);
+        \\    if (n++ == 0) goto again;
+        \\  }
+        \\  return 0;
+        \\}
+    , &.{ 1, 2, -2, 2, -2, -1 });
+    try refused("struct T { ~T() {} }; int main(int c, char **) { if (c) goto end; { T t; end:; } return 0; }", "a jump past");
+}
+
+test "bases and members" {
+    try runs(counted ++
+        \\struct B : T { T m; int k = 9; B(int n) : T(n), m(n + 1) { note(n + 2); } ~B() { note(-99); } };
+        \\struct C : B { using B::B; T l{30}; };
+        \\int main() { C c(10); return c.k - 9 + c.n - 10 + c.m.n - 11; }
+    , &.{ 10, 11, 12, 30, -30, -99, -11, -10 });
+    try runs(counted ++
+        \\struct B { T a, b[2]; int k; };
+        \\int main() { B x{1, {2, 3}, 7}; B y = x; note(50); y = x; return y.k - 7 + y.b[1].n - 3; }
+    , &.{ 1, 2, 3, 101, 102, 103, 50, 1001, 1002, 1003, -3, -2, -1, -3, -2, -1 });
+    try runs(
+        \\struct A { int a; int get() const { return a; } };
+        \\struct B { int b; int two() { return b * 2; } };
+        \\struct C : A, B { int c; };
+        \\int main() {
+        \\  C c; c.a = 1; c.b = 2; c.c = 3;
+        \\  B *b = &c; A &a = c;
+        \\  C *back = static_cast<C *>(b);
+        \\  B *null = static_cast<C *>(nullptr);
+        \\  int C::*p = &C::b;
+        \\  int (C::*f)() = &C::two;
+        \\  int (C::*g)() const = &C::get;
+        \\  if (null) return 1;
+        \\  if (b->b != 2 || a.get() != 1 || back != &c) return 2;
+        \\  return !(c.*p == 2 && (c.*f)() == 4 && (back->*g)() == 1 && f && c.two() == 4);
+        \\}
+    , &.{});
+}
+
+test "bit-fields and unions" {
+    try runs(
+        \\struct S { unsigned a : 3; int b : 5; unsigned long long c : 40; bool d : 1; };
+        \\union U { int i; unsigned char c[4]; };
+        \\int main() {
+        \\  S s{}; s.a = 9; s.b = -3; s.c = 0x123456789aull; s.d = true; s.b--;
+        \\  if (s.a != 1 || s.b != -4 || s.c != 0x123456789aull || !s.d) return 1;
+        \\  U u; u.i = 0x01020304;
+        \\  return u.c[0] - 4 + u.c[3] - 1;
+        \\}
+    , &.{});
+}
+
+test "templates" {
+    try runs(
+        \\template <class T> T biggest(T a, T b) { return a < b ? b : a; }
+        \\template <class T, int N> struct Array {
+        \\  T v[N];
+        \\  static int made;
+        \\  constexpr int size() const { return N; }
+        \\  T &operator[](int i) { return v[i]; }
+        \\  T sum() const { T s{}; for (const T &x : v) s += x; return s; }
+        \\};
+        \\template <class T, int N> int Array<T, N>::made = N * 2;
+        \\template <class... Ts> int count(Ts... xs) { return (xs + ... + 0); }
+        \\template <class T> int kind(T) { if constexpr (sizeof(T) == 1) return 1; else return 2; }
+        \\int main() {
+        \\  Array<int, 3> a{{1, 2, 3}};
+        \\  a[1] = 10;
+        \\  Array<double, 2> d{{0.5, 1.5}};
+        \\  if (a.sum() != 14 || d.sum() != 2.0 || a.size() != 3) return 1;
+        \\  if (Array<int, 3>::made != 6) return 2;
+        \\  return !(biggest(3, 4) == 4 && biggest(2.5, 1.0) == 2.5 && count(1, 2, 3) == 6 && kind('a') == 1 && kind(1) == 2);
+        \\}
+    , &.{});
+}
+
+test "lambdas" {
+    try runs(
+        \\template <class F> int apply(F f, int x) { return f(x); }
+        \\int call(int (*f)(int), int x) { return f(x); }
+        \\int main() {
+        \\  int k = 3;
+        \\  auto add = [k](int x) { return x + k; };
+        \\  auto count = [&](int x) { k += x; return k; };
+        \\  if (apply(add, 4) != 7 || apply(count, 10) != 13 || k != 13) return 1;
+        \\  if (call([](int x) { return x * x; }, 9) != 81) return 2;
+        \\  auto twice = [](auto x) { return x + x; };
+        \\  return twice(2.5) == 5.0 && twice(3) == 6 ? 0 : 3;
+        \\}
+    , &.{});
+}
+
+test "new and delete" {
+    try runs(counted ++
+        \\int main() {
+        \\  T *p = new T(1); int n = p->n; delete p;
+        \\  int *q = new int[10](); for (int i = 0; i < 10; i++) n += q[i]; delete[] q;
+        \\  int *z = nullptr; delete z;
+        \\  return n - 1;
+        \\}
+    , &.{ 1, -1 });
+    try runs(
+        \\extern "C" void note(int);
+        \\int made;
+        \\struct E { int k; E() : k(++made) { note(k); } ~E() { note(-k); } };
+        \\int main(int c, char **) { int n = 5; E *e = new E[n]; int k = e[4].k; delete[] e; E a[2]; return k - 5; }
+    , &.{ 1, 2, 3, 4, 5, -5, -4, -3, -2, -1, 6, 7, -7, -6 });
+    try runs(
+        \\using size_t = decltype(sizeof 0);
+        \\inline void *operator new(size_t, void *p) noexcept { return p; }
+        \\struct S { int a; S(int a) : a(a) {} };
+        \\int main() { alignas(S) unsigned char b[sizeof(S)]; S *s = new (b) S(4); return s->a - 4 + ((void *)s != (void *)b); }
+    , &.{});
+}
+
+test "static variables" {
+    try runs(counted ++
+        \\T first(1);
+        \\int compute() { return 41; }
+        \\int number = compute() + 1;
+        \\const T &bound = T(2);
+        \\T &once() { static T t(3); static int calls = 10; calls++; note(calls); return t; }
+        \\int main() { once(); once(); note(50); return number - 42 + bound.n - 2 + once().n - 3; }
+    , &.{ 1, 2, 3, 11, 12, 50, 13, -3, -2, -1 });
+    try runs(
+        \\struct P { int x, y; constexpr P(int a) : x(a), y(a * 2) {} };
+        \\constexpr P p(4);
+        \\const P *where = &p;
+        \\inline int shared = 5;
+        \\struct S { static const int n = 3; static inline int m = 4; int S::*f = &S::a; int a = 2; };
+        \\S s;
+        \\int main() { return where->y - 8 + shared - 5 + S::n - 3 + S::m - 4 + s.*s.f - 2; }
+    , &.{});
+}
+
+test "built-in functions" {
+    try runs(
+        \\int main() {
+        \\  char a[4] = "abc", b[4];
+        \\  __builtin_memcpy(b, a, 4);
+        \\  if (__builtin_memcmp(a, b, 4) || __builtin_strlen(b) != 3) return 1;
+        \\  if (__builtin_ctz(40) != 3 || __builtin_popcountll(0xff00ff) != 16) return 2;
+        \\  if (__builtin_bswap32(0x01020304) != 0x04030201) return 3;
+        \\  if (__builtin_is_constant_evaluated()) return 4;
+        \\  int n = 3;
+        \\  return __builtin_expect(n == 3, 1) ? 0 : 5;
+        \\}
+    , &.{});
+}
+
+test "a list class" {
+    try runs(
+        \\template <class T> class List {
+        \\  struct Node { T value; Node *next; };
+        \\  Node *head = nullptr;
+        \\  int n = 0;
+        \\public:
+        \\  List() = default;
+        \\  List(const List &) = delete;
+        \\  ~List() { while (head) { Node *x = head; head = x->next; delete x; } }
+        \\  void push(const T &v) { head = new Node{v, head}; n++; }
+        \\  struct Iterator {
+        \\    Node *at;
+        \\    T &operator*() const { return at->value; }
+        \\    Iterator &operator++() { at = at->next; return *this; }
+        \\    bool operator!=(const Iterator &o) const { return at != o.at; }
+        \\  };
+        \\  Iterator begin() { return {head}; }
+        \\  Iterator end() { return {nullptr}; }
+        \\  int size() const { return n; }
+        \\};
+        \\int main() {
+        \\  List<long> l;
+        \\  for (int i = 1; i <= 10; i++) l.push(i * i);
+        \\  long s = 0;
+        \\  for (long &x : l) { x++; s += x; }
+        \\  return !(s == 395 && l.size() == 10);
+        \\}
+    , &.{});
+}
+
+test "virtual functions" {
+    try runs(
+        \\struct A { int k = 1; virtual int f() { return k; } virtual int g(int x) { return x + f(); } virtual ~A() {} };
+        \\struct B : A { int m = 20; int f() override { return m; } };
+        \\struct C final : B { int g(int x) override { return B::g(x) * 2; } };
+        \\int call(A &a) { return a.g(3); }
+        \\int main() {
+        \\  A a; B b; C c;
+        \\  if (call(a) != 4 || call(b) != 23 || call(c) != 46) return 1;
+        \\  A copy = b;
+        \\  if (call(copy) != 4) return 2;
+        \\  copy = c;
+        \\  A *p = &c;
+        \\  return !(call(copy) == 4 && p->g(1) == 42 && p->A::f() == 1 && c.g(0) == 40 && sizeof(B) == 16);
+        \\}
+    , &.{});
+    // The table is where the key function is; a function with several floats goes through it too.
+    try runs(
+        \\struct V { float x, y, z; };
+        \\struct Shape { virtual V corner(V by) const = 0; virtual int sides() const; int n; Shape(int n) : n(n) {} };
+        \\int Shape::sides() const { return n; }
+        \\struct Box : Shape { V at; Box(V at) : Shape(4), at(at) {} V corner(V by) const override { return {at.x + by.x, at.y + by.y, at.z + by.z}; } };
+        \\int main() { Box b({1, 2, 3}); const Shape &s = b; V v = s.corner({10, 20, 30}); return !(v.x == 11 && v.y == 22 && v.z == 33 && s.sides() == 4); }
+    , &.{});
+    // A constant object has its table as well.
+    try runs(
+        \\struct A { int n; constexpr A(int n) : n(n) {} virtual int f() const { return n; } };
+        \\struct B : A { constexpr B() : A(7) {} int f() const override { return n + 1; } };
+        \\B one; const B many[2]; constexpr B fixed;
+        \\int main() { const A *p[4] = {&one, &many[0], &many[1], &fixed}; int s = 0; for (const A *a : p) s += a->f(); return s - 32; }
+    , &.{});
+}
+
+const talking =
+    \\extern "C" void note(int);
+    \\
+;
+
+test "virtual functions while an object is made and destroyed" {
+    try runs(talking ++
+        \\struct A { A() { say(); } virtual ~A() { say(); } void say() { note(id()); } virtual int id() { return 1; } };
+        \\struct M { int n; M(int n) : n(n) { note(n); } ~M() { note(-n); } };
+        \\struct B : A { M m; B() : m(50) { say(); } ~B() override { say(); } int id() override { return 2; } };
+        \\struct C : B { C() { say(); } ~C() { say(); } int id() override { return 3; } };
+        \\int main() { A *p = new C; note(100); delete p; A *q = new A; delete q; delete (A *)nullptr; return 0; }
+    , &.{ 1, 50, 2, 3, 100, 3, 2, -50, 1, 1, 1 });
+    try runs(talking ++
+        \\using size_t = decltype(sizeof 0);
+        \\void operator delete(void *) noexcept;
+        \\struct A { virtual ~A() {} static void operator delete(void *p, size_t n) { note(n); ::operator delete(p); } long a; };
+        \\struct B : A { long b[3]; };
+        \\int main() { A *p = new B; delete p; B *q = new B; q->~B(); A::operator delete(q, 5); return 0; }
+    , &.{ 40, 5 });
+}
+
+test "several bases, thunks and covariant results" {
+    try runs(talking ++
+        \\struct A { long a = 1; virtual int f() { return 1; } virtual ~A() { note(1); } };
+        \\struct B { long b = 2; virtual int g(int x) { return x; } virtual B *self() { return this; } virtual ~B() { note(2); } };
+        \\struct C : A, B { long c = 3; int f() override { return 10 + c; } int g(int x) override { return x * c; } C *self() override { return this; } ~C() { note(3); } };
+        \\struct D : C { D *self() override { return this; } int g(int x) override { return x - 1; } };
+        \\int main() {
+        \\  C c; D d;
+        \\  B *b = &c, *e = &d; A *a = &c;
+        \\  if ((void *)b == (void *)&c || a->f() != 13 || b->g(5) != 15 || e->g(5) != 4) return 1;
+        \\  if (b->self() != b || c.self() != &c || e->self() != e || d.self() != &d) return 2;
+        \\  B *h = new D; delete h;
+        \\  return b->b - 2 + ((C *)b)->c - 3;
+        \\}
+    , &.{ 3, 2, 1, 3, 2, 1, 3, 2, 1 });
+}
+
+test "virtual bases" {
+    try runs(talking ++
+        \\struct V { int v; V(int v) : v(v) { note(v); } ~V() { note(-v); } };
+        \\struct L : virtual V { int l; L() : V(100), l(2) { note(l + v); } ~L() { note(-2); } };
+        \\struct R : virtual V { int r; R() : V(200), r(3) { note(r + v); } ~R() { note(-3); } };
+        \\struct D : L, R { int d; D() : V(1), d(4) { note(d + v); } ~D() { note(-4); } };
+        \\int get(V &v) { return v.v; }
+        \\int left(L *l) { return l->v + l->l; }
+        \\int main() {
+        \\  { D d; d.v = 7; if (get(d) != 7 || left(&d) != 9 || (V *)(L *)&d != (V *)(R *)&d) return 1; D e = d; e.v = 8; d = e; if (d.v != 8) return 2; }
+        \\  L l; V *n = (L *)nullptr;
+        \\  return left(&l) - 102 + (n != nullptr);
+        \\}
+    , &.{ 1, 3, 4, 5, -4, -3, -2, -8, -4, -3, -2, -8, 100, 102, -2, -100 });
+    // Which function is called while a base with virtual bases is made: that of the base.
+    try runs(talking ++
+        \\struct I { virtual int id() = 0; virtual ~I() {} void say() { note(id()); } };
+        \\struct V : virtual I { int x = 5; int id() override { return 1; } V() { say(); } ~V() { say(); } };
+        \\struct W : virtual V { int y = 6; int id() override { return y; } W() { say(); } ~W() { say(); } };
+        \\struct X : virtual V { int z = 7; X() { V::say(); } virtual int more() { return z + x; } };
+        \\struct Z : W, X { int w = 8; int id() override { return w; } int more() override { return w * 10; } Z() { say(); } ~Z() { say(); } };
+        \\int main() {
+        \\  I *p = new Z; p->say();
+        \\  X *x = static_cast<Z *>(dynamic_cast<W *>(p));
+        \\  note(x->more()); x->say(); V &v = *x; v.say();
+        \\  delete p; X only; note(only.more());
+        \\  return 0;
+        \\}
+    , &.{ 1, 6, 1, 8, 8, 80, 8, 8, 8, 6, 1, 1, 1, 12, 1 });
+    try runs(
+        \\struct A { int a = 1; virtual A *self() { return this; } };
+        \\struct B : virtual A { int b = 2; B *self() override { return this; } };
+        \\struct C : B { long c = 3; C *self() override { return this; } };
+        \\int main() { C c; A &a = c; B &b = c; B plain; A &p = plain; return !(a.self() == &a && b.self() == &b && c.self() == &c && p.self() == &p && b.self()->a == 1); }
+    , &.{});
+}
+
+test "pointers to virtual functions" {
+    try runs(
+        \\struct A { int k = 3; virtual int f(int x) { return x; } virtual int g(int x) { return x + k; } int h(int x) { return x - k; } };
+        \\struct P { long p = 9; virtual int o() { return 1; } };
+        \\struct B : P, A { int g(int x) override { return x * k; } };
+        \\int (A::*const table[3])(int) = {&A::f, &A::g, &A::h};
+        \\int main() {
+        \\  B b; A a; A *p = &b; int s = 0;
+        \\  for (auto m : table) s = s * 100 + (p->*m)(10) + (a.*m)(1);
+        \\  int (B::*n)(int) = &A::g; int (A::*first)(int) = &A::f, (A::*null)(int) = nullptr;
+        \\  if (s != 113405 || (b.*n)(5) != 15 || !first || null || first == null || first == &A::g) return 1;
+        \\  return first == table[0] ? 0 : 2;
+        \\}
+    , &.{});
+}
+
+const typeinfo =
+    \\namespace std { class type_info { public: virtual ~type_info(); const char *name() const { return __name; } bool operator==(const type_info &o) const { return __name == o.__name; } protected: const char *__name; }; }
+    \\
+;
+
+test "dynamic_cast and typeid" {
+    try runs(typeinfo ++
+        \\struct A { long a; virtual ~A() {} };
+        \\struct B { long b; virtual ~B() {} };
+        \\struct C : A, B { long c; };
+        \\struct D : C { };
+        \\struct E : private A { virtual void e() {} };
+        \\struct V : virtual A { }; struct W : virtual A { }; struct X : V, W, B { };
+        \\int main() {
+        \\  C c; D d; A a; X x; E e;
+        \\  A *p = &c; B *q = &d; A *none = nullptr; A *y = &x;
+        \\  if (dynamic_cast<C *>(p) != &c || dynamic_cast<D *>(p) || dynamic_cast<D *>(q) != &d) return 1;
+        \\  if (dynamic_cast<A *>(q) != (A *)&d || dynamic_cast<B *>(&a) || dynamic_cast<C *>(none)) return 2;
+        \\  if (dynamic_cast<void *>(q) != (void *)&d || &dynamic_cast<const C &>(*q) != &d) return 3;
+        \\  if (dynamic_cast<X *>(y) != &x || dynamic_cast<W *>(y) != (W *)&x || dynamic_cast<B *>(y) != (B *)&x) return 4;
+        \\  if (dynamic_cast<B *>(&e)) return 5;
+        \\  if (!(typeid(*p) == typeid(C)) || typeid(*q) == typeid(C) || !(typeid(a) == typeid(const A &)) || &typeid(int) != &typeid(const int)) return 6;
+        \\  const char *n = typeid(*q).name(), *m = typeid(C *const *).name();
+        \\  return n[0] == '1' && n[1] == 'D' && n[2] == 0 && m[0] == 'P' && m[1] == 'K' && m[2] == 'P' && m[3] == '1' && m[4] == 'C' ? 0 : 7;
+        \\}
+    , &.{});
+}
+
+test "what has no code yet is said" {
+    try refused("int main() { throw 1; }", "'throw'");
+    try refused("int main() { try { return 1; } catch (...) { } return 0; }", "'try'");
+}
+
+test "static data as text" {
+    const x = &outcome;
+    try std.testing.expect(try x.compile("int a = 5; const char *s = \"hi\"; template <class T> struct Q { static int v; }; template <class T> int Q<T>::v = 3; int main() { return Q<int>::v; }", settings[0]));
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    x.m.out = &w;
+    const g = x.m.globals.at(x.m.links.get(try x.bench.symbols.intern("_ZN1QIiE1vE")).?);
+    x.m.now = g;
+    try x.m.writeObject(&.{ .g = g, .link = g.link, .size = 4, .kind = .data, .alignment = 4, .bytes = &.{ 3, 0, 0, 0 } });
+    try std.testing.expectEqualStrings(
+        "\t.weak _ZN1QIiE1vE\n" ++
+        "\t.section .data._ZN1QIiE1vE,\"awG\",@progbits,_ZN1QIiE1vE,comdat\n" ++
+        "\t.p2align 2\n" ++
+        "\t.type _ZN1QIiE1vE,@object\n" ++
+        "\t.size _ZN1QIiE1vE, 4\n" ++
+        "_ZN1QIiE1vE:\n" ++
+        "\t.byte 0x3\n" ++
+        "\t.zero 3\n" ++
+        ""
+    , w.buffered());
+}

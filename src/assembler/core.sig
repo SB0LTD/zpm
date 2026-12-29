@@ -2252,6 +2252,8 @@ pub const Asm = struct {
                 else => return .{ .number = v.off },
             }
         }
+        // `.long _GLOBAL_OFFSET_TABLE_-.` has a relocation of its own.
+        if (a.arch() == .x86 and kind == .p32 and v.mod == .none and v.plus != none and eql(u8, a.symbols.at(v.plus).name, "_GLOBAL_OFFSET_TABLE_")) v.mod = .gotpc;
         const whole = v.mod == .none or v.mod == .lower16 or v.mod == .upper16;
         if (kind.relative() and v.plus != none and whole and kind != .a_adrp) {
             if (a.locate(v.plus)) |x| if (a.sectionOfFrag(x.frag) == sec) {

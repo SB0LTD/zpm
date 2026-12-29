@@ -851,7 +851,9 @@ fn findDots(p: *const Parser) ?Dots {
             const after = p.u.tokens[i + 1].kind;
             if ((i == p.pos and foldOperator(after)) or (foldOperator(before) and before != .greater) or (before == .greater and p.u.tokens[i - 1].flags.space and foldOperator(after))) at = i;
         },
-        .semi, .eof => return null,
+        // The body of a lambda has some of its own.
+        .semi => if (depth == 0) return null,
+        .eof => return null,
         else => {},
     };
     return null;

@@ -42,6 +42,8 @@ const fp = 8;
 const t0 = 5;
 const t1 = 6;
 const t2 = 7;
+/// The smallest one there is.
+const page: i64 = 4096;
 const v0 = vec + 30;
 const v1 = vec + 31;
 
@@ -76,6 +78,8 @@ pub const Config = struct {
     /// Nothing but the body: no frame, no return, every register as it comes. A body that needs
     /// more is `error.Unsupported`.
     naked: bool = false,
+    /// A large frame touches each of its pages in turn, so that a full stack is noticed.
+    probe: bool = false,
 
     fn word(c: Config) Ty {
         return if (c.rv32) .i32 else .i64;
@@ -1112,6 +1116,27 @@ fn E(comptime Sink: type) type {
                 try e.frame(if (save) .{ .saved = .{ .reg = g, .off = off - above } } else .{ .restored = g });
             }
         }
+        /// Makes room for the slots.
+        fn down(e: *Self) !void {
+            var size = e.size;
+            if (e.conf.probe and size >= page) {
+                try e.movImm(t1, page);
+                if (size < 3 * page) {
+                    while (size >= page) : (size -= page) try e.touch();
+                } else {
+                    try e.movImm(t0, size & -page);
+                    try e.three(.sub, t0, sp, t0);
+                    try e.touch();
+                    try e.out(.{ .op = .bne, .a = sp, .b = t0, .imm = -2 });
+                    size &= page - 1;
+                }
+            }
+            if (size != 0) try e.addImm(.addi, sp, sp, -size);
+        }
+        fn touch(e: *Self) !void {
+            try e.three(.sub, sp, sp, t1);
+            try e.access(.sb, 0, sp, 0);
+        }
         fn enter(e: *Self) !void {
             const above = e.conf.above();
             if (above != 0) {
@@ -1128,10 +1153,10 @@ fn E(comptime Sink: type) type {
                 try e.frame(.{ .cfa = .{ .reg = fp, .off = above } });
             } else if (e.size != 0) {
                 // No saved register is read before the stack pointer is back.
-                try e.addImm(.addi, sp, sp, -e.size);
+                try e.down();
                 return e.frame(.{ .cfa = .{ .reg = sp, .off = e.top + e.size + above } });
             }
-            if (e.size != 0) try e.addImm(.addi, sp, sp, -e.size);
+            if (e.size != 0) try e.down();
             if (e.realign != 0) try e.imm(.andi, sp, sp, -@as(i64, e.realign));
         }
         /// `last`: the return, or the jump of a tail call.
@@ -1601,6 +1626,11 @@ fn E(comptime Sink: type) type {
                     if (i.a != none) try e.move(.{ .reg = lr }, i.a, f.ptr);
                     try e.flush();
                     if (i.a != none) try e.out(.{ .op = .jalr, .d = lr, .a = lr }) else try e.out(.{ .op = .call, .aux = i.aux });
+                    // Only assembly does that. It has to leave the stack pointer as it was.
+                    if (e.record and c.gp_clobber & (1 << fp) != 0) {
+                        if (e.realign != 0) return error.Unsupported;
+                        try e.addImm(.addi, fp, sp, e.size + e.top);
+                    }
                     if (e.place(v)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[0]) }, full(f, ty));
                     if (i.next != none and f.insts[i.next].op == .callres) {
                         if (e.place(i.next)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[1]) }, full(f, f.insts[i.next].ty));
@@ -1684,7 +1714,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         buf[n] = @intCast(vec + g);
         n += 1;
     };
-    var record = conf.frame or conf.varargs or lay.has_call or lay.need > conf.stack_align;
+    var record = conf.frame or conf.varargs or lay.has_call or lay.need > conf.stack_align or (conf.probe and lay.size >= page);
     for (f.rpo[0..f.nr]) |b| {
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {

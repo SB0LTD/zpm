@@ -1,6 +1,7 @@
 //! @zpm/cxx: a C++ front end without an allocator (docs/CXX.md). Preprocessor, parser, names,
-//! classes, overloads, constants, templates, and the names of the Itanium ABI. It makes a checked
-//! tree of the program; code is not made from it yet.
+//! classes, overloads, constants, templates, and the names of the Itanium ABI. They make a checked
+//! tree of the program; module.sig and lower.sig make the optimizer's IR (src/opt) from it.
+//! Exceptions have no code yet.
 
 pub const base = @import("base.sig");
 pub const lex = @import("lex.sig");
@@ -25,6 +26,15 @@ pub const template = @import("template.sig");
 pub const deduce = @import("deduce.sig");
 pub const traits = @import("traits.sig");
 pub const lambda = @import("lambda.sig");
+pub const module = @import("module.sig");
+pub const vtable = @import("vtable.sig");
+pub const tables = @import("tables.sig");
+pub const lower = @import("lower.sig");
+pub const arith = @import("arith.sig");
+pub const gen_expr = @import("gen_expr.sig");
+pub const gen_object = @import("gen_object.sig");
+pub const gen_stmt = @import("gen_stmt.sig");
+pub const gen_virtual = @import("gen_virtual.sig");
 
 test {
     _ = base;
@@ -50,6 +60,16 @@ test {
     _ = deduce;
     _ = traits;
     _ = lambda;
+    _ = module;
+    _ = vtable;
+    _ = tables;
+    _ = lower;
+    _ = arith;
+    _ = gen_expr;
+    _ = gen_object;
+    _ = gen_stmt;
+    _ = gen_virtual;
     _ = @import("pp_test.sig");
     _ = @import("parse_test.sig");
+    _ = @import("run_test.sig");
 }
