@@ -163,19 +163,20 @@ fn lanes(f: *const Func, list: []const Access) ?ir.Ty {
 }
 fn halve(f: *Func, v: V) Error!void {
     const i = f.insts[v];
+    const first: i64 = if (f.big) 4 else 0;
     if (i.op == .store) {
         for (0..2) |k| {
             var x = i.c;
             if (k == 1) x = try f.before(v, .{ .op = .shr, .ty = .i64, .a = x, .imm = 32 });
             x = try f.before(v, .{ .op = .trunc, .ty = .i32, .from = .i64, .a = x });
-            _ = try f.before(v, .{ .op = .store, .ty = .i32, .a = i.a, .c = x, .imm = i.imm + 4 * @as(i64, @intCast(k)) });
+            _ = try f.before(v, .{ .op = .store, .ty = .i32, .a = i.a, .c = x, .imm = i.imm + (first ^ (4 * @as(i64, @intCast(k)))) });
         }
         f.remove(v);
         return;
     }
     var x: [2]V = undefined;
     for (&x, 0..) |*y, k| {
-        y.* = try f.before(v, .{ .op = .load, .ty = .i32, .a = i.a, .imm = i.imm + 4 * @as(i64, @intCast(k)) });
+        y.* = try f.before(v, .{ .op = .load, .ty = .i32, .a = i.a, .imm = i.imm + (first ^ (4 * @as(i64, @intCast(k)))) });
         y.* = try f.before(v, .{ .op = .zext, .ty = .i64, .from = .i32, .a = y.* });
     }
     const hi = try f.before(v, .{ .op = .shl, .ty = .i64, .a = x[1], .imm = 32 });
@@ -232,7 +233,7 @@ pub fn halves(f: *Func, s: *Scratch) Error!bool {
             if (y.* == none) {
                 var n = d;
                 n.ty = .i32;
-                if (hi) n.imm += 4;
+                if (hi != f.big) n.imm += 4;
                 n.prev = none;
                 n.next = none;
                 y.* = try f.before(l, n);
