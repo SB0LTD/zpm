@@ -32,15 +32,18 @@ can retry or take another way.
 | `emit.sig` | block layout, parallel moves; x86-64: frame, instructions |
 | `arm64.sig` | ARM64: addresses and constants made to fit, selection, frame, pairs of loads and stores, instructions |
 | `arm64_asm.sig` | ARM64: encoding |
+| `riscv64.sig` | RISC-V, 64 bits: selection, atomics, frame, instructions; a sink that shortens and lengthens branches. No vectors |
+| `riscv64_asm.sig` | RISC-V: encoding, 32 and 16 bits (RV64GC, Zba, Zbb, Zbs) |
 
 ## Tests
 
 `testing.sig` writes random programs, runs them in an interpreter as written, again after every
 pass, and once more on a simulated processor after code generation. All must agree on the result,
 on memory and on every call. Every program goes through both processors. `sig build test-opt` runs 300 of them.
+`riscv64_testing.sig` does the same, without vectors, on a simulated RISC-V processor.
 
 ## Not there yet
 
-- Other processors than x86-64 and ARM64.
+- Other processors than x86-64, ARM64 and 64-bit RISC-V.
 - Vector shifts, comparisons and minimum/maximum; loops with more than one block.
 - 128-bit values: the front end splits an integer into two halves. There is no 16-byte atomic.
