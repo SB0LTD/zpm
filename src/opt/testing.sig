@@ -48,8 +48,9 @@ fn floatOp(comptime F: type, op: ir.Op, a: F, b: F, c: F) ?F {
         .fsub => a - b,
         .fmul => a * b,
         .fdiv => a / b,
-        .fmin => if (a < b) a else b,
-        .fmax => if (a > b) a else b,
+        // One of the two as it is.
+        .fmin => return if (a < b) a else b,
+        .fmax => return if (a > b) a else b,
         .fma => @mulAdd(F, a, b, c),
         .fneg => -a,
         .fabs => @abs(a),
@@ -97,15 +98,6 @@ fn alu(op: ir.Op, ty: Ty, a: Val, b: Val, c: Val) Failure!Val {
     for (0..ty.lanes()) |k| {
         const i: u32 = @intCast(k);
         put(&r, ty.elem(), i, try laneOp(op, ty.elem(), lane(a, ty.elem(), i), lane(b, ty.elem(), i), lane(c, ty.elem(), i)));
-    }
-    return r;
-}
-/// Every NaN as the same one.
-fn plain(ty: Ty, a: Val) Val {
-    var r = a;
-    for (0..ty.lanes()) |k| {
-        const x = lane(a, ty.elem(), @intCast(k));
-        if (toF(ty.elem(), x) != toF(ty.elem(), x)) put(&r, ty.elem(), @intCast(k), fromF(ty.elem(), std.math.nan(f64)));
     }
     return r;
 }
@@ -686,6 +678,13 @@ const Gen = struct {
                     const vt: Ty = if (g.r.boolean() or g.arm) .v4f32 else .v8f32;
                     return g.add(.{ .op = .extract, .ty = ty, .from = vt, .a = try g.expr(vt, n), .imm = g.r.uintLessThan(u32, vt.lanes()) });
                 },
+                8 => { // the greater or the smaller one
+                    const x = try g.expr(ty, n);
+                    const y = try g.expr(ty, n);
+                    const c = try g.add(.{ .op = .fcmp, .ty = ty, .cc = if (g.r.boolean()) .ult else .ugt, .a = x, .b = y });
+                    const turn = g.r.boolean();
+                    return g.add(.{ .op = .select, .ty = ty, .a = c, .b = if (turn) y else x, .c = if (turn) x else y });
+                },
                 else => {},
             }
             const ops = [_]ir.Op{ .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax };
@@ -774,6 +773,19 @@ const Gen = struct {
                 for (g.fixed..g.nl) |k| if (g.locals[k].ty == .i64) return g.set(g.locals[k].slot, .i64, x);
             },
             7, 8 => {
+                const k = g.fixed + g.r.uintLessThan(usize, g.nl - g.fixed);
+                const l = g.locals[k];
+                if (l.ty == .f32 or l.ty == .f64) { // if (x > l) l = x
+                    const in = try g.f.newBlock();
+                    const end = try g.f.newBlock();
+                    const x = try g.expr(l.ty, 2);
+                    try g.branch(try g.add(.{ .op = .fcmp, .ty = l.ty, .cc = if (g.r.boolean()) .ult else .ugt, .a = x, .b = try g.get(l.slot, l.ty) }), in, end);
+                    g.b = in;
+                    try g.set(l.slot, l.ty, x);
+                    try g.goto(end);
+                    g.b = end;
+                    return;
+                }
                 const t = try g.f.newBlock();
                 const e = try g.f.newBlock();
                 const end = try g.f.newBlock();
@@ -1306,9 +1318,7 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
             .fcmp => c.fcompare_(toF(ty, c.r[i.a][0]), toF(ty, c.r[i.b][0])),
             .fcmp_zero => c.fcompare_(toF(ty, c.r[i.a][0]), 0),
             .fcsel => {
-                const v = c.r[if (try c.is(i.cc)) i.a else i.b];
-                // As a minimum or maximum, not a choice.
-                try c.setV(i.d, ty, if (i.from == .void) v else plain(ty, v));
+                try c.setV(i.d, ty, c.r[if (try c.is(i.cc)) i.a else i.b]);
             },
             .fcmgt => {
                 var r = zero;
@@ -1321,7 +1331,7 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
             .bsl => {
                 var r = zero;
                 for (&r, c.r[i.d], c.r[i.a], c.r[i.b]) |*o, m, a, b| o.* = (m & a) | (~m & b);
-                try c.setV(i.d, ty, plain(ty, r));
+                try c.setV(i.d, ty, r);
             },
             .scvtf => {
                 const x = ir.signExtend(@bitCast(c.x(i.a, i.from)[0]), i.from.bits());

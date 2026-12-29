@@ -847,6 +847,14 @@ fn step(p: *Pass, v: V) Error!bool {
         .select => {
             if (i.b == i.c) return become(p, v, i.b);
             if (f.constOf(i.a)) |x| return become(p, v, if (x & 0xff != 0) i.b else i.c);
+            if (extreme(f, i.a, i.b, i.c)) |op| {
+                i.op = op;
+                i.a = i.b;
+                i.b = i.c;
+                i.c = none;
+                i.flags = .{};
+                return true;
+            }
             if (i.ty == .i8) {
                 const x = f.constOf(i.b);
                 const y = f.constOf(i.c);
@@ -932,6 +940,16 @@ fn step(p: *Pass, v: V) Error!bool {
         else => {},
     }
     return false;
+}
+
+/// Whether `cond ? x : y` is the greater or the smaller one of two floats. When either is not a
+/// number both forms give `y`.
+fn extreme(f: *const Func, cond: V, x: V, y: V) ?Op {
+    const c = &f.insts[cond];
+    if (c.op != .fcmp or c.ty.isVec() or c.b == none or (c.cc != .ugt and c.cc != .ult)) return null;
+    if (x == c.a and y == c.b) return if (c.cc == .ugt) .fmax else .fmin;
+    if (x == c.b and y == c.a) return if (c.cc == .ugt) .fmin else .fmax;
+    return null;
 }
 
 fn fits(x: i64) bool {
@@ -1270,17 +1288,20 @@ pub fn ifConvert(f: *Func, s: *Scratch) Error!bool {
         const sy = side(f, y);
         const join: B = if (sx != none and sx == sy) sx else if (sx == y) y else if (sy == x) x else continue;
         if (join == b or f.blocks[join].npreds != 2) continue;
-        // The join's phis, all in general registers and few.
+        const from_x: B = if (join == x) b else x;
+        const cond = f.insts[t].a;
+        const first_x = f.preds(join)[0] == from_x;
+        // The join's phis, few and in general registers, or the greater or smaller of two floats.
         var n: u32 = 0;
         var v = f.blocks[join].first;
         var ok = true;
         while (v != none and f.insts[v].op == .phi) : (v = f.insts[v].next) {
             n += 1;
-            if (!f.insts[v].ty.isInt() or f.insts[v].ty == .void) ok = false;
+            if (f.insts[v].ty.isInt()) continue;
+            const in = f.inputs(v);
+            if (extreme(f, cond, in[if (first_x) 0 else 1], in[if (first_x) 1 else 0]) == null) ok = false;
         }
         if (!ok or n == 0 or n > 2) continue;
-        const from_x: B = if (join == x) b else x;
-        const cond = f.insts[t].a;
         for ([_]B{ x, y }) |m| if (m != join) {
             var u = f.blocks[m].first;
             while (u != none and !f.insts[u].op.isTerm()) {
@@ -1291,7 +1312,6 @@ pub fn ifConvert(f: *Func, s: *Scratch) Error!bool {
             }
         };
         v = f.blocks[join].first;
-        const first_x = f.preds(join)[0] == from_x;
         while (v != none and f.insts[v].op == .phi) {
             const nx = f.insts[v].next;
             const in = f.inputs(v);
