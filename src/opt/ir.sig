@@ -28,12 +28,26 @@
 //!   cas              address   new      expected writes `new` if `expected` is there; what was there
 //!   fence            -         -        -        no memory access moves across; imm != 0: in the processor too
 //!   frame            -         -        -        imm 0: the return address, 1: the frame's own
+//!                                                2: the array of argument registers that a function with
+//!                                                variable arguments has stored right below those on the
+//!                                                stack (where the processor's `Config.varargs` asks for it)
 //!   call             target    -        -        extra (see Call); aux: symbol when target is none
 //!   callres          call      -        -        the call's second result
 //!   phi              -         -        -        aux: extra index of the inputs, one per predecessor
 //!   br               -         -        -        successor 0 of the block
 //!   cbr              cond      -        -        successor 0 when cond != 0, else successor 1
 //!   ret              -         -        -        aux: extra index: count, then (value, location) pairs
+//!
+//! Processors of 32 bits: `Func.ptr` is `.i32`. Then `sym`, `slot`, `frame`, `lea`, the bases,
+//! indexes and lengths of memory operations and all arithmetic on addresses are `.i32`, and an
+//! address is taken modulo 2^32. Integers of 64 bits stay ordinary values through every pass;
+//! split64.sig then makes two halves of each, with these, where `b` may be `imm` as above:
+//!
+//!   adc sbb          x         y        carry    x + y + carry, x - y - borrow; the third is i8 0 or 1
+//!   icmpc            x         y        borrow   the upper halves' comparison: slt, sge, ult or uge;
+//!                                                the result is i8 (`ty`), from: the operands' type
+//!   pack             low       high     -        an f64 from two halves; from: i32 or f32
+//!   unpack           f64       -        -        imm: 0 the lower half, 1 the upper one; ty: i32 or f32
 
 const std = @import("std");
 
@@ -194,6 +208,12 @@ pub const Op = enum(u8) {
     splat,
     extract, // imm: lane
     hadd, // the sum of all lanes, in lane order for integers; pairwise halves for floats
+    // halves of 64-bit integers, and of an f64 (split64.sig)
+    adc,
+    sbb,
+    icmpc,
+    pack,
+    unpack,
     // memory
     load,
     store,
@@ -378,10 +398,30 @@ pub const Inst = struct {
     /// call: extra index of the description.
     info: u32 = none,
     imm: i64 = 0,
+    /// Where it is from: a number for the front end that the passes only carry along, 0 for none.
+    /// A front end that inlines makes it one more than an index into `Func.places`.
     loc: u32 = 0,
     block: B = none,
     prev: V = none,
     next: V = none,
+};
+
+/// A place in the source.
+pub const Place = struct {
+    line: u32,
+    column: u32,
+    /// The copy of a function it is in: one more than an index into `Func.scopes`; 0: the
+    /// function itself.
+    scope: u32 = 0,
+};
+/// A copy of a function that was put in place of a call. It comes after the one around it.
+pub const Scope = struct {
+    /// The scope the call is in.
+    parent: u32,
+    /// The place of the call.
+    loc: u32,
+    /// The front end's name for the function.
+    func: u32,
 };
 
 pub const Block = struct {
@@ -432,9 +472,46 @@ pub const Call = struct {
     ret: [2]u32, // locations; none
     stack_size: u32, // bytes of stack arguments
     noreturn_: u32,
+    /// Bytes of stack arguments that the callee takes off (32-bit x86).
+    pop: u32 = 0,
     nargs: u32,
 
-    pub const words = 7;
+    pub const words = 8;
+};
+
+/// What a 32-bit processor's front end offers for integers of 64 bits (split64.sig).
+pub const Halves = struct {
+    /// The processor moves between an f64 and two halves; else that goes through the stack.
+    pack: bool = false,
+    /// Where the upper half of a result returned in the first general register goes; none: the next one.
+    ret_hi: u32 = none,
+    /// Registers a library function may change.
+    gp_clobber: u32 = 0,
+    sse_clobber: u32 = 0,
+    // x.lo, x.hi, y.lo, y.hi
+    udiv: Helper = .{},
+    sdiv: Helper = .{},
+    urem: Helper = .{},
+    srem: Helper = .{},
+    /// A float to an i64: the float.
+    from_f32: Helper = .{},
+    from_f64: Helper = .{},
+    // In one step for all threads. `order` is the C number, always 5.
+    load: Helper = .{}, // address, order
+    store: Helper = .{}, // address, lo, hi, order
+    swap: Helper = .{}, // address, lo, hi, order
+    fetchadd: Helper = .{}, // address, lo, hi, order
+    /// address, address of what is expected (what was there is written to it), new lo, new hi, order, order
+    cas: Helper = .{},
+
+    pub const Helper = struct {
+        /// The caller's symbol; none: there is no such function.
+        sym: u32 = none,
+        args: [6]u32 = @splat(none), // locations
+        ret: [2]u32 = @splat(none), // of the halves
+        /// Bytes of stack arguments.
+        stack: u32 = 0,
+    };
 };
 
 /// Memory carved front to back; `mark` and `reset` give it back.
@@ -474,6 +551,18 @@ pub const Func = struct {
     /// Bytes at the bottom of the frame for stack arguments of calls.
     out_args: u32 = 0,
     has_call: bool = false,
+    /// The type of an address: i32 on a 32-bit processor.
+    ptr: Ty = .i64,
+    /// For split64.sig.
+    halves: ?*const Halves = null,
+    /// A division costs what a multiplication costs: leave it one.
+    cheap_div: bool = false,
+    /// For the lines of debug information; both may stay empty. When they are full, code just
+    /// looks as if it stood at the call around it.
+    places: []Place = &.{},
+    np: u32 = 0,
+    scopes: []Scope = &.{},
+    nsc: u32 = 0,
 
     pub fn init(s: *Scratch, caps: Caps) Error!Func {
         return .{
@@ -502,6 +591,30 @@ pub const Func = struct {
         const at = f.ne;
         f.ne += n;
         return at;
+    }
+    /// A value for `Inst.loc`. null: no room.
+    pub fn newPlace(f: *Func, p: Place) ?u32 {
+        if (f.np == f.places.len) return null;
+        f.places[f.np] = p;
+        f.np += 1;
+        return f.np;
+    }
+    pub fn newScope(f: *Func, x: Scope) ?u32 {
+        if (x.loc == 0 or f.nsc == f.scopes.len) return null;
+        f.scopes[f.nsc] = x;
+        f.nsc += 1;
+        return f.nsc;
+    }
+    /// The next scope on the way from `at` to `to`, which differ: one inside `at` (a greater
+    /// number), or the one around it.
+    pub fn nextScope(f: *const Func, at: u32, to: u32) u32 {
+        var x = to;
+        while (x > at) {
+            const up = f.scopes[x - 1].parent;
+            if (up == at) return x;
+            x = up;
+        }
+        return f.scopes[at - 1].parent;
     }
     /// An instruction in no block yet.
     pub fn make(f: *Func, i: Inst) Error!V {
