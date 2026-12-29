@@ -88,6 +88,8 @@ pub const Parser = struct {
     /// Type of `*this`, or no_type.
     this_type: Type = types.no_type,
     pack: Pack = .{},
+    /// Inside sizeof, decltype, noexcept: the functions named there are not called.
+    unevaluated: u32 = 0,
     /// #pragma pack: the alignment now, and those pushed.
     packing: u32 = 0,
     packing_stack: [32]u32 = undefined,
@@ -366,6 +368,8 @@ pub const Parser = struct {
             if (p.eat(.ellipsis)) try open(context, p, m.stack);
             return;
         }
+        // Nothing is expanded in the rest of the list: the usual case.
+        if (!p.dotsAhead()) return item(context, p);
         const outer = p.pack;
         // Quiet: an element of a pack that does not exist can make nonsense of the text.
         p.u.log.quiet += 1;
@@ -373,7 +377,12 @@ pub const Parser = struct {
         p.u.log.quiet -= 1;
         var good = true;
         if (first) |_| {
-            if (!p.at(.ellipsis)) return;
+            if (!p.at(.ellipsis)) {
+                // Again, as what was read quietly has not asked for the functions it needs.
+                p.back(m);
+                p.pack = outer;
+                return item(context, p);
+            }
         } else |e| {
             if (e == error.NoSpace) return e;
             good = false;
@@ -415,6 +424,23 @@ pub const Parser = struct {
         p.pack = outer;
         p.pos = end;
         try p.expect(.ellipsis);
+    }
+
+    /// Whether `...` stands between here and the end of the list, outside of inner brackets.
+    fn dotsAhead(p: *const Parser) bool {
+        var depth: u32 = 0;
+        for (p.u.tokens[p.pos..]) |t| switch (t.kind) {
+            .l_paren, .l_brace, .l_square => depth += 1,
+            .r_paren, .r_brace, .r_square => {
+                if (depth == 0) return false;
+                depth -= 1;
+            },
+            .ellipsis => if (depth == 0) return true,
+            .semi => if (depth == 0) return false,
+            .eof => return false,
+            else => {},
+        };
+        return false;
     }
 
     // ---- names ----

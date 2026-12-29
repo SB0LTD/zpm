@@ -1137,6 +1137,7 @@ pub fn tryComplete(p: *Parser, c: u32, where: u32) Error!void {
 fn clean(p: *Parser, scope: u32) void {
     p.enterScope(scope);
     p.unbound = 0;
+    p.unevaluated = 0;
     p.class = none;
     p.function = none;
     p.this_type = types.no_type;

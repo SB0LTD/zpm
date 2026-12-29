@@ -54,6 +54,8 @@ pub fn constantBeforeInitializer(p: *Parser) Error!u32 {
 }
 /// The operand of decltype, sizeof, noexcept.
 pub fn unevaluated(p: *Parser) Error!u32 {
+    p.unevaluated += 1;
+    defer p.unevaluated -= 1;
     return expression(p);
 }
 

@@ -99,7 +99,7 @@ fn commonType(p: *Parser, a: Type, b: Type) Error!Type {
 /// The function's code is needed.
 pub fn want(p: *Parser, d: u32) void {
     const u = p.u;
-    if (u.log.quiet != 0 or u.decl(d).flags.wanted) return;
+    if (u.log.quiet != 0 or p.unevaluated != 0 or u.decl(d).flags.wanted) return;
     u.decl(d).flags.wanted = true;
     if (u.decl(d).kind != .function or u.funcOf(d).role != .constructor) return;
     // An object needs the vtable, and that the virtual functions.
@@ -184,7 +184,12 @@ pub fn settle(p: *Parser, i: u32) Error!void {
 
 fn settleKids(p: *Parser, x: *const Tree) Error!void {
     switch (x.op) {
-        .paren, .unary, .postfix, .cast, .throw, .sizeof_value, .noexcept_value, .delete, .materialize, .va_arg, .member, .pseudo_destroy => try settle(p, x.a),
+        .paren, .unary, .postfix, .cast, .throw, .delete, .materialize, .va_arg, .member, .pseudo_destroy => try settle(p, x.a),
+        .sizeof_value, .noexcept_value => {
+            p.unevaluated += 1;
+            defer p.unevaluated -= 1;
+            try settle(p, x.a);
+        },
         .type_id => if (x.b != none) try settle(p, x.a),
         .binary, .assign, .index => {
             try settle(p, x.a);
