@@ -604,9 +604,7 @@ fn lower(f: *Func, v: V, uses: []u32) Error!void {
                 f.remove(p[0]);
                 break;
             }
-            unsigned(f, v, uses);
         },
-        .lea => unsigned(f, v, uses),
         .@"and", .@"or", .xor => {
             if (i.op == .@"or" and turn(f, v, uses)) return;
             if (i.op == .@"and" and i.b == none) return part(f, v, uses);
@@ -673,17 +671,6 @@ fn whole(f: *Func, v: V, uses: []u32) Error!void {
     uses[c] = 1;
     f.insts[v].b = c;
     f.insts[v].imm = 0;
-}
-/// A scaled index of 32 unsigned bits needs no extension of its own (`from`: .i32).
-fn unsigned(f: *Func, v: V, uses: []u32) void {
-    const i = &f.insts[v];
-    if (i.op != .lea or i.b == none or i.ty != .i64 or i.scale == 0 or i.scale > 4 or i.a == i.b) return;
-    const x = i.b;
-    const d = f.insts[x];
-    if (d.op != .zext or d.from != .i32 or d.ty != .i64 or uses[x] != 1) return;
-    i.b = d.a;
-    i.from = .i32;
-    f.remove(x);
 }
 /// (x << n) | (x >> (bits - n)) turns the bits around.
 fn turn(f: *Func, v: V, uses: []u32) bool {
@@ -1382,9 +1369,8 @@ fn E(comptime Sink: type) type {
                         // The index first: `d` may be its register.
                         const b = try e.reg(i.b);
                         if (i.scale != 0 and i.scale <= 4) {
-                            try e.out(.{ .op = if (i.from == .i32) .sladd_wu else .sladd_d, .d = t1, .a = b, .b = sp, .imm = i.scale });
+                            try e.out(.{ .op = .sladd_d, .d = t1, .a = b, .b = sp, .imm = i.scale });
                         } else {
-                            if (i.from == .i32) return error.Unsupported;
                             if (i.scale != 0) try e.imm(.slli_d, t1, b, i.scale);
                             try e.three(.add_d, t1, if (i.scale != 0) t1 else b, sp);
                         }
@@ -1396,12 +1382,10 @@ fn E(comptime Sink: type) type {
                     if (i.b == none) return e.addImm(if (w) .addi_w else .addi_d, d, a, i.imm);
                     const b = try e.reg(i.b);
                     if (i.scale == 0) {
-                        if (i.from == .i32) return error.Unsupported;
                         try e.three(if (w) .add_w else .add_d, d, a, b);
                     } else if (i.scale <= 4) {
-                        try e.out(.{ .op = if (w) .sladd_w else if (i.from == .i32) .sladd_wu else .sladd_d, .d = d, .a = b, .b = a, .imm = i.scale });
+                        try e.out(.{ .op = if (w) .sladd_w else .sladd_d, .d = d, .a = b, .b = a, .imm = i.scale });
                     } else {
-                        if (i.from == .i32) return error.Unsupported;
                         try e.imm(.slli_d, t1, b, i.scale);
                         try e.three(if (w) .add_w else .add_d, d, a, t1);
                     }

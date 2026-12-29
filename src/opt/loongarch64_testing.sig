@@ -234,7 +234,7 @@ pub fn simulate(p: *const loong.Code, s: *ir.Scratch, conf: loong.Config, locs: 
             .mod_wu => try c.divide32(.urem, i),
             .sladd_d => try c.set(i.d, (a << @intCast(i.imm)) +% b),
             .sladd_w => try c.set32(i.d, (a << @intCast(i.imm)) +% b),
-            .sladd_wu => try c.set(i.d, ((a & 0xffff_ffff) << @intCast(i.imm)) +% b),
+            .sladd_wu => try c.set(i.d, ((a << @intCast(i.imm)) +% b) & 0xffff_ffff),
             .clz_d => try c.calc(.clz, i, 0),
             .ctz_d => try c.calc(.ctz, i, 0),
             .clz_w => try c.calc32(.clz, i, 0),
