@@ -765,6 +765,9 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // The assembler of the Sig compiler: x86, ARM64 and RISC-V to ELF, COFF and Mach-O.
     _ = try ctx.addModule("assembler", "src/assembler/assembler.sig");
     _ = try addTest(ctx, test_all, "test-assembler", "src/assembler/assembler.sig", &.{});
+    // The C++ front end (docs/CXX.md).
+    _ = try ctx.addModule("cxx", "src/cxx/cxx.sig");
+    _ = try addTest(ctx, test_all, "test-cxx", "src/cxx/cxx.sig", &.{});
 
     // compress.sig is the root; lzfse.sig imports lzvn.sig by relative path.
     _ = try ctx.addModule("compress", "src/compress/compress.sig");
