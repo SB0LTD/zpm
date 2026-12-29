@@ -1507,6 +1507,25 @@ pub const Code = struct {
     /// By symbol instead, for as many as there are; multiples of 2.
     each_sym: []const u16 = &.{},
     each_call: []const u16 = &.{},
+    /// What becomes of a distance behind the symbol, by symbol; `half` for the others.
+    offsets: []const Offset = &.{},
+
+    pub const Offset = enum {
+        /// `larl` counts halves: an odd distance takes `la d,1(d)` as well.
+        half,
+        /// Any distance is in the code of `each_sym` already.
+        inside,
+        /// Added afterwards: `lay d,imm(d)`, or `lgfi r1,imm` and `la d,0(r1,d)`.
+        behind,
+    };
+    /// The bytes that the distance takes.
+    pub fn more(how: Offset, imm: i64) u16 {
+        return switch (how) {
+            .half => if (imm & 1 != 0) 4 else 0,
+            .inside => 0,
+            .behind => if (imm == 0) 0 else if (as.fits(imm, 20)) 6 else 10,
+        };
+    }
 
     pub const Ref = struct { at: u32, size: u16, m: M };
 
@@ -1534,6 +1553,7 @@ pub const Code = struct {
             const each = if (m.op == .sym) p.each_sym else p.each_call;
             size.* = if (m.op == .sym) p.sym_size else p.call_size;
             if (m.aux < each.len) size.* = each[m.aux];
+            if (m.op == .sym) size.* += more(if (m.aux < p.offsets.len) p.offsets[m.aux] else .half, m.imm);
         }
         // Jumps only grow, so this ends.
         var again = true;
