@@ -32,8 +32,8 @@ fn result(loc: u32) u32 {
     const l: ir.Loc = @bitCast(loc);
     return if (loc == none) none else ir.Loc.gp(if (l.n == 0) 10 else 11);
 }
-const gp_clobber = 0xf003_fce2;
-const sse_clobber = 0xf003_fcff;
+const gp_clobber: u32 = 0xf003_fce2;
+const sse_clobber: u32 = 0xf003_fcff;
 
 fn conventions(f: *ir.Func) void {
     for (f.rpo[0..f.nr]) |b| {
