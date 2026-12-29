@@ -116,7 +116,7 @@ pub const Child = struct {
         if (Win.InitializeProcThreadAttributeList(&attributes, 2, 0, &size) == 0) return error.StartFailed;
         defer Win.DeleteProcThreadAttributeList(&attributes);
         var jobs = [1]Handle{job};
-        if (Win.UpdateProcThreadAttribute(&attributes, 0, 0x00020002, given.ptr, given.len * @sizeOf(?Handle), null, null) == 0) return error.StartFailed;
+        if (Win.UpdateProcThreadAttribute(&attributes, 0, 0x00020002, @ptrCast(given.ptr), given.len * @sizeOf(?Handle), null, null) == 0) return error.StartFailed;
         // In the job from its first instruction.
         if (Win.UpdateProcThreadAttribute(&attributes, 0, 0x0002000D, &jobs, @sizeOf(@TypeOf(jobs)), null, null) == 0) return error.StartFailed;
         var info: StartupInfo = std.mem.zeroes(StartupInfo);

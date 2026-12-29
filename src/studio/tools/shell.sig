@@ -439,7 +439,7 @@ const Store = struct {
         if (self.total <= self.head_max) return self.head[0..@intCast(self.total)];
         const behind = self.total - self.head_max;
         const whole = behind <= self.tail_max;
-        var n: usize = if (whole) self.head_max else text.utf8Prefix(self.head[0..self.head_max], self.head_max).len;
+        var n: usize = if (whole) self.head_max else self.head_max - unfinished(self.head[0..self.head_max]);
         @memcpy(self.out[0..n], self.head[0..n]);
         var from: u64 = if (whole) 0 else behind - self.tail_max;
         if (!whole) {
