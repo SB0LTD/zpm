@@ -224,6 +224,14 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
             return self.next(now);
         }
 
+        /// The app is not content with an answer: it stands, `words` are said
+        /// to the model as the user, and it is asked once more.
+        pub fn again(self: *Self, answer: Answer, words: []const u8, now: i64) Step {
+            if (self.phase != .model) return self.current();
+            if (!self.say(.{ .role = .assistant, .content = answer.text, .reasoning = answer.reasoning }) or !self.say(.{ .role = .user, .content = words })) return self.finish(.out_of_room);
+            return self.askModel(now);
+        }
+
         fn addCalls(self: *Self, calls: []const repair.Call, reasoning: []const u8) bool {
             if (calls.len > max_rows - self.row_count) return false;
             self.row_at = self.row_count;
@@ -886,4 +894,17 @@ test "agent: stopping ends all that run beside each other" {
     try testing.expectEqualStrings("Stopped by the user.", m[3].content);
     try testing.expect(T.loop.toolResult(a.id, .{ .ok = true, .text = "late" }, 10) == .finished);
     try testing.expect(T.loop.beside(10) == null);
+}
+
+test "agent: asked once more after an answer that is not enough" {
+    _ = T.begin(.{ .limits = .{ .turns = 2 } });
+    try testing.expect(T.loop.again(.{ .text = "I will look." }, "Then look.", 1).ask_model.tools);
+    const m = T.loop.messages();
+    try testing.expectEqual(@as(usize, 2), m.len);
+    try testing.expect(m[0].role == .assistant and m[1].role == .user);
+    try testing.expectEqualStrings("Then look.", m[1].content);
+    // It counts as a turn like any other.
+    try testing.expect(!T.loop.again(.{ .text = "Hm." }, "Look!", 2).ask_model.tools);
+    try testing.expectEqual(Reason.answered, T.say("Done.").finished);
+    try testing.expect(T.loop.again(.{ .text = "x" }, "y", 3) == .finished);
 }
