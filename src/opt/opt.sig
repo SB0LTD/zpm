@@ -24,6 +24,7 @@ pub const arm64 = @import("arm64.sig");
 pub const loongarch64 = @import("loongarch64.sig");
 pub const ppc64 = @import("ppc64.sig");
 pub const riscv64 = @import("riscv64.sig");
+pub const mips = @import("mips.sig");
 pub const arm32 = @import("arm32.sig");
 pub const x86_32 = @import("x86_32.sig");
 pub const bpf = @import("bpf.sig");
@@ -150,6 +151,9 @@ test {
     _ = riscv64;
     _ = riscv64.as;
     _ = @import("riscv64_testing.sig");
+    _ = mips;
+    _ = mips.as;
+    _ = @import("mips_testing.sig");
     _ = bpf;
     _ = bpf.as;
     _ = softfloat;
