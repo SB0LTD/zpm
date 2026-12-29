@@ -32,6 +32,8 @@ can retry or take another way.
 | `emit.sig` | block layout, parallel moves; x86-64: frame, instructions |
 | `arm64.sig` | ARM64: addresses and constants made to fit, selection, frame, pairs of loads and stores, instructions |
 | `arm64_asm.sig` | ARM64: encoding |
+| `loongarch64.sig` | LoongArch, 64 bits: selection, atomics, frame, instructions, tail calls; a sink that lengthens branches. No vectors |
+| `loongarch64_asm.sig` | LoongArch: encoding and decoding |
 
 ## What the front end does without new operations
 
@@ -88,7 +90,7 @@ arguments took, and no argument in this function's frame; anything else is refus
 
 `Ctx.trace` names the register that the address of the trace travels in, between functions with the
 compiler's own convention: one that no argument of theirs uses. A register that calls keep needs
-nothing else (x28 on ARM64). One that they do not keep is given back on every return, with
+nothing else (x28 on ARM64, s8 on LoongArch). One that they do not keep is given back on every return, with
 `back = true` (r9 on x86-64, as the older backend does). `src/target.sig` lists the backends that
 support traces.
 
@@ -106,10 +108,12 @@ sink turns into a table of addresses or a row of jumps; ARM64 jumps into a row o
 `testing.sig` writes random programs, runs them in an interpreter as written, again after every
 pass, and once more on a simulated processor after code generation. All must agree on the result,
 on memory and on every call. Every program goes through both processors. `sig build test-opt` runs 300 of them.
+`loongarch64_testing.sig` does the same, without vectors, on a simulated LoongArch processor, and decodes
+every word of every program again.
 
 ## Not there yet
 
-- Other processors than x86-64 and ARM64.
+- LoongArch: vectors (LSX, LASX), 32 bits.
 - Vector shifts by amounts that differ, vector comparisons, minimum/maximum of integers; vector
   loops with more than one block.
 - 128-bit values: the front end splits an integer into two halves. There is no 16-byte atomic.

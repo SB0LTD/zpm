@@ -10,15 +10,15 @@ const V = ir.V;
 const B = ir.B;
 const none = ir.none;
 
-const base: i64 = 0x10000;
-const globals = 256;
-const mem_size = 16384;
-const Val = [4]u64;
-const zero: Val = @splat(0);
+pub const base: i64 = 0x10000;
+pub const globals = 256;
+pub const mem_size = 16384;
+pub const Val = [4]u64;
+pub const zero: Val = @splat(0);
 
 pub const Failure = error{ BadAddress, BadFlags, TooLong, Trap, BadRegister, BadReturn, BadStack, Unsupported };
 
-fn mask(x: Val, ty: Ty) Val {
+pub fn mask(x: Val, ty: Ty) Val {
     var r = x;
     const n = ty.size();
     if (n < 8) {
@@ -61,7 +61,7 @@ fn floatOp(comptime F: type, op: ir.Op, a: F, b: F, c: F) ?F {
     if (r != r) return std.math.nan(F);
     return r;
 }
-fn laneOp(op: ir.Op, e: Ty, a: u64, b: u64, c: u64) Failure!u64 {
+pub fn laneOp(op: ir.Op, e: Ty, a: u64, b: u64, c: u64) Failure!u64 {
     if (e == .f32) return @as(u32, @bitCast(floatOp(f32, op, @bitCast(@as(u32, @truncate(a))), @bitCast(@as(u32, @truncate(b))), @bitCast(@as(u32, @truncate(c)))) orelse return error.Unsupported));
     if (e == .f64) return @bitCast(floatOp(f64, op, @bitCast(a), @bitCast(b), @bitCast(c)) orelse return error.Unsupported);
     const n = e.bits();
@@ -101,17 +101,17 @@ fn alu(op: ir.Op, ty: Ty, a: Val, b: Val, c: Val) Failure!Val {
     }
     return r;
 }
-fn toF(ty: Ty, x: u64) f64 {
+pub fn toF(ty: Ty, x: u64) f64 {
     return if (ty == .f32) @as(f32, @bitCast(@as(u32, @truncate(x)))) else @bitCast(x);
 }
-fn fromF(ty: Ty, x: f64) u64 {
+pub fn fromF(ty: Ty, x: f64) u64 {
     if (ty == .f32) {
         const y: f32 = @floatCast(x);
         return @as(u32, @bitCast(if (y != y) std.math.nan(f32) else y));
     }
     return @bitCast(if (x != x) std.math.nan(f64) else x);
 }
-fn fcompare(cc: ir.Cc, x: f64, y: f64) bool {
+pub fn fcompare(cc: ir.Cc, x: f64, y: f64) bool {
     return switch (cc) {
         .eq => x == y,
         .ne => x != y,
@@ -122,7 +122,7 @@ fn fcompare(cc: ir.Cc, x: f64, y: f64) bool {
         else => false,
     };
 }
-fn toInt(ty: Ty, x: f64, arm: bool) u64 {
+pub fn toInt(ty: Ty, x: f64, arm: bool) u64 {
     const lim: f64 = if (ty == .i64) 0x1p63 else 0x1p31;
     // Too large: ARM64 gives the nearest, x86-64 always the least.
     if (arm and x != x) return 0;
@@ -131,27 +131,27 @@ fn toInt(ty: Ty, x: f64, arm: bool) u64 {
     return @bitCast(@as(i64, @trunc(x)));
 }
 
-const Mem = struct {
+pub const Mem = struct {
     b: [mem_size]u8 = @splat(0),
 
-    fn at(m: *Mem, a: i64, n: u32) Failure![]u8 {
+    pub fn at(m: *Mem, a: i64, n: u32) Failure![]u8 {
         const o = a -% base;
         if (o < 0 or o > mem_size - @as(i64, n)) return error.BadAddress;
         return m.b[@intCast(o)..][0..n];
     }
-    fn load(m: *Mem, a: i64, ty: Ty) Failure!Val {
+    pub fn load(m: *Mem, a: i64, ty: Ty) Failure!Val {
         var r = zero;
         @memcpy(std.mem.asBytes(&r)[0..ty.size()], try m.at(a, ty.size()));
         return r;
     }
-    fn store(m: *Mem, a: i64, ty: Ty, v: Val) Failure!void {
+    pub fn store(m: *Mem, a: i64, ty: Ty, v: Val) Failure!void {
         @memcpy(try m.at(a, ty.size()), std.mem.asBytes(&v)[0..ty.size()]);
     }
 };
 
 /// Callee `aux`: takes what `sig` says, writes one global, gives back a mix.
-const callee_args = 11;
-fn callee(m: *Mem, trace: *u64, sum: u64) u64 {
+pub const callee_args = 11;
+pub fn callee(m: *Mem, trace: *u64, sum: u64) u64 {
     trace.* = (trace.* ^ sum) *% 0x100000001b3 +% 7;
     m.b[@intCast(trace.* >> 56)] ^= @truncate(trace.* >> 20);
     return trace.* *% 0x9e3779b97f4a7c15;
@@ -568,14 +568,14 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: emit.Config, in: Inputs
     }
 }
 
-fn argument(k: usize) struct { ty: Ty, loc: u32 } {
+pub fn argument(k: usize) struct { ty: Ty, loc: u32 } {
     const t = [_]Ty{ .i64, .i32, .f64, .i8, .i64, .f32, .i32, .i64, .i64, .f64, .i16 };
     const l = [callee_args]u32{ ir.Loc.gp(7), ir.Loc.gp(6), ir.Loc.sse(0), ir.Loc.gp(2), ir.Loc.gp(1), ir.Loc.sse(1), ir.Loc.gp(8), ir.Loc.gp(9), ir.Loc.stack(0), ir.Loc.stack(8), ir.Loc.stack(16) };
     return .{ .ty = t[k], .loc = l[k] };
 }
 
 /// Makes a random function: local variables in slots, arithmetic, memory, calls, branches, loops.
-const Gen = struct {
+pub const Gen = struct {
     f: *ir.Func,
     r: std.Random,
     b: B = 0,
@@ -585,9 +585,12 @@ const Gen = struct {
     fixed: usize = 0, // locals that only loops write
     big: bool,
     arm: bool = false,
+    /// For processors without vectors.
+    scalar: bool = false,
 
     const all_types = [_]Ty{ .i8, .i16, .i32, .i32, .i64, .i64, .f32, .f64, .v4f32, .v4i32, .v8f32 };
     fn anyType(g: *Gen) Ty {
+        if (g.scalar) return all_types[g.r.uintLessThan(usize, 8)];
         // ARM64 has no vectors of 32 bytes.
         return all_types[g.r.uintLessThan(usize, all_types.len - @intFromBool(g.arm))];
     }
@@ -692,7 +695,7 @@ const Gen = struct {
                     return g.add(.{ .op = if (ty == .f32) .fptrunc else .fpext, .ty = ty, .from = o, .a = try g.expr(o, n) });
                 },
                 6 => return g.add(.{ .op = ([_]ir.Op{ .fneg, .fabs, .fsqrt })[g.r.uintLessThan(usize, 3)], .ty = ty, .a = try g.expr(ty, n) }),
-                7 => if (ty == .f32) {
+                7 => if (ty == .f32 and !g.scalar) {
                     const vt: Ty = if (g.r.boolean() or g.arm) .v4f32 else .v8f32;
                     return g.add(.{ .op = .extract, .ty = ty, .from = vt, .a = try g.expr(vt, n), .imm = g.r.uintLessThan(u32, vt.lanes()) });
                 },
@@ -926,7 +929,7 @@ const Gen = struct {
     fn body(g: *Gen, depth: u32) ir.Error!void {
         for (0..1 + g.r.uintLessThan(usize, if (g.big) 6 else 3)) |_| try g.stmt(depth);
     }
-    fn run(g: *Gen) ir.Error!void {
+    pub fn run(g: *Gen) ir.Error!void {
         g.b = try g.f.newBlock();
         var ps: [params.len]V = undefined;
         for (params, &ps) |p, *v| v.* = try g.add(.{ .op = .param, .ty = p.ty, .aux = p.loc });

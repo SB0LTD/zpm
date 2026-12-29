@@ -19,6 +19,7 @@ pub const select = @import("select.sig");
 pub const regalloc = @import("regalloc.sig");
 pub const emit = @import("emit.sig");
 pub const arm64 = @import("arm64.sig");
+pub const loongarch64 = @import("loongarch64.sig");
 pub const print = @import("print.sig");
 pub const testing = @import("testing.sig");
 
@@ -116,6 +117,9 @@ test {
     _ = emit;
     _ = arm64;
     _ = arm64.as;
+    _ = loongarch64;
+    _ = loongarch64.as;
+    _ = @import("loongarch64_testing.sig");
     _ = print;
     _ = testing;
 }
