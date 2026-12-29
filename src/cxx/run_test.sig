@@ -642,6 +642,11 @@ const Machine = struct {
                     .icmp => r[0] = @intFromBool(i.cc.eval(@bitCast(a[0]), @bitCast(y[0]), i.ty.bits())),
                     .fcmp => r[0] = @intFromBool(kit.fcompare(i.cc, kit.toF(i.ty, a[0]), kit.toF(i.ty, y[0]))),
                     .select => r = if (@as(u8, @truncate(a[0])) != 0) y else c,
+                    .mask => r = kit.maskOf(i.cc, i.ty, a, y),
+                    .blend => r = kit.blend(a, y, c),
+                    // mem2reg.sig reads an element of a vector like this.
+                    .extract => r[0] = kit.lane(a, i.from.elem(), @intCast(i.imm)),
+                    .splat => for (0..i.ty.lanes()) |k| kit.put(&r, i.ty.elem(), @intCast(k), a[0]),
                     .zext => r = kit.mask(a, i.from),
                     .sext => r[0] = @bitCast(ir.signExtend(@bitCast(a[0]), i.from.bits())),
                     .trunc, .bitcast, .copy => r = a,
@@ -673,7 +678,7 @@ const Machine = struct {
                     },
                     .call => {
                         const list = f.args(v);
-                        var held: [40]Held = undefined;
+                        var held: [160]Held = undefined;
                         if (list.len / 2 > held.len) return error.NoSpace;
                         for (0..list.len / 2) |k| held[k] = .{ .loc = list[2 * k + 1], .v = kit.mask(val[list[2 * k]], f.typeOf(list[2 * k])) };
                         const given = held[0 .. list.len / 2];
@@ -937,6 +942,8 @@ const Outcome = struct {
         return true;
     }
     fn print(x: *Outcome) void {
+        // An error that was found while errors were not wanted must not come this far.
+        if (x.bench.log.list.len == 0) std.debug.print("it was refused without a message\n", .{});
         for (x.bench.log.list.slice()) |e| {
             var buf: [512]u8 = undefined;
             var w: std.Io.Writer = .fixed(&buf);
@@ -965,7 +972,11 @@ fn runsOn(src: []const u8, notes: []const i32, arch: ?target.Target.Arch) !void 
             x.print();
             return error.TestUnexpectedResult;
         }
-        try std.testing.expectEqual(0, try x.machine.main());
+        const status = try x.machine.main();
+        if (status != 0) {
+            std.debug.print("main returned {d}\n", .{status});
+            return error.TestExpectedEqual;
+        }
         try std.testing.expectEqualSlices(i32, notes, x.machine.notes.slice());
         try std.testing.expectEqual(0, x.machine.blocks);
     }
@@ -2257,12 +2268,489 @@ test "functions that must not throw" {
     try terminates("int main() { throw 1; }", &.{});
 }
 
+test "a try around a constructor or destructor" {
+    try runs(counted ++
+        \\struct A {
+        \\  T a, b;
+        \\  A(int k) try : a(k), b((k > 5 ? throw 7 : k) + 1) { note(100 + k); if (k == 2) throw 8; if (k == 3) return; note(99); }
+        \\  catch (int e) { note(500 + e); }
+        \\};
+        \\int main() {
+        \\  { A a(1); }
+        \\  try { A a(2); } catch (int e) { note(e); }
+        \\  { A a(3); }
+        \\  try { A a(6); } catch (int e) { note(e); }
+        \\  return 0;
+        \\}
+    , &.{ 1, 2, 101, 99, -2, -1, 2, 3, 102, -3, -2, 508, 8, 3, 4, 103, -4, -3, 6, -6, 507, 7 });
+    // The parts are gone when a handler runs; without `return` it throws again.
+    try runs(counted ++
+        \\struct V { int k; V(int k) : k(k) {} ~V() { note(70 + k); } };
+        \\struct B : virtual V {
+        \\  T a; bool stays;
+        \\  B(int k, bool s) : V(k), a(k), stays(s) {}
+        \\  ~B() noexcept(false) try { note(40); throw 5; } catch (int e) { note(e); if (e == 5 && kept) return; }
+        \\  static bool kept;
+        \\};
+        \\bool B::kept = true;
+        \\int main() {
+        \\  { B b(1, true); }
+        \\  B::kept = false;
+        \\  try { B b(2, false); } catch (int e) { note(e + 1); }
+        \\  return 0;
+        \\}
+    , &.{ 1, 40, -1, 71, 5, 2, 40, -2, 72, 5, 6 });
+    // One that must not throw may still handle what its body throws.
+    try runs(counted ++
+        \\struct D { T a{1}; ~D() try { throw 1; } catch (int) { note(50); return; } };
+        \\template <class U> struct E { U u; E() try : u(9) { throw 'c'; } catch (char) { note(60); } };
+        \\int main() { { D d; } try { E<T> e; } catch (char c) { return c - 'c'; } return 1; }
+    , &.{ 1, -1, 50, 9, -9, 60 });
+    try terminates("struct D { ~D() try { throw 1; } catch (int) {} }; int main() { D d; return 0; }", &.{});
+}
+
 test "what is wrong or has no code yet is said" {
-    try refused("struct A { int n; A() try : n(1) {} catch (...) {} }; int main() { A a; return a.n; }", "try block");
+    try refused("struct A { int n; A() try : n(1) { throw 1; } catch (...) { return; } }; int main() { A a; return a.n; }", "cannot return");
     try refused("int main() { try { } catch (int &&x) { } return 0; }", "rvalue");
     try refused("struct A; int main() { try { } catch (A &) { } return 0; }", "not complete");
     try refused("void f(); int main() { throw f(); }", "void");
     try refused("void f(); int main() { goto in; try { f(); in:; } catch (...) { } return 0; }", "a jump into");
+}
+
+test "functions of the C library by their other names" {
+    try runs(
+        \\#define INF __builtin_huge_val()
+        \\#define NAN __builtin_nan("")
+        \\static_assert(__builtin_isnan(NAN) && !__builtin_isnan(1.0) && __builtin_isinf(-INF) && __builtin_isfinite(3) && __builtin_signbit(-0.0f));
+        \\static_assert(__builtin_isnormal(1e-300) && !__builtin_isnormal(1e-40f) && __builtin_isunordered(1, NAN) && __builtin_islessgreater(1, 2.5));
+        \\static_assert(__builtin_fpclassify(1, 2, 3, 4, 5, 0.0) == 5 && __builtin_fpclassify(1, 2, 3, 4, 5, 1.5) == 3 && __builtin_fpclassify(1, 2, 3, 4, 5, NAN) == 1);
+        \\static_assert(__builtin_fabs(-2.5) == 2.5 && __builtin_floorf(-1.5f) == -2 && __builtin_copysign(3.0, -0.0) == -3 && __builtin_sqrt(6.25) == 2.5);
+        \\static_assert(__builtin_strcmp("abc", "abd") < 0 && __builtin_strncmp("abc", "abd", 2) == 0 && __builtin_wcslen(L"four") == 4 && *__builtin_strchr("xyz", 'y') == 'y');
+        \\static_assert(*__builtin_char_memchr("xyz", 'z', 3) == 'z' && ::__builtin_abs(-5) == 5);
+        \\int kind(double d) { return __builtin_fpclassify(1, 2, 3, 4, 5, d); }
+        \\int kinds(float d) { return (__builtin_isnan(d) ? 1 : 0) | (__builtin_isinf(d) ? 2 : 0) | (__builtin_isfinite(d) ? 4 : 0) | (__builtin_isnormal(d) ? 8 : 0) | (__builtin_signbit(d) ? 16 : 0); }
+        \\int main() {
+        \\  double zero = 0, nan = NAN; float tiny = 1e-40f;
+        \\  if (kind(nan) != 1 || kind(-INF) != 2 || kind(-7) != 3 || kind(5e-324) != 4 || kind(-0.0) != 5) return 1;
+        \\  if (kinds(NAN) & ~16 & ~1 || kinds(INF) != 2 || kinds(-INF) != 18 || kinds(1) != 12 || kinds(-tiny) != 20 || kinds(-0.0f) != 20) return 2;
+        \\  if (__builtin_fabs(zero - 3) != 3 || __builtin_copysign(5.0, zero - 1) != -5 || __builtin_copysign(-5.0, zero) != 5) return 3;
+        \\  if (__builtin_sqrt(zero + 9) != 3 || __builtin_abs(-4) != 4 || __builtin_llabs(-(1ll << 40)) != 1ll << 40) return 4;
+        \\  if (__builtin_isgreater(nan, 1) || !__builtin_isless(zero, 1) || !__builtin_isunordered(zero, nan)) return 5;
+        \\  double s = __builtin_nans("");
+        \\  return __builtin_isnan(s) ? 0 : 6;
+        \\}
+    , &.{});
+}
+
+test "bits of integers of every width" {
+    try runs(
+        \\typedef unsigned __int128 W; typedef unsigned _BitInt(21) B; typedef unsigned char C;
+        \\static_assert(__builtin_clzg((C)1) == 7 && __builtin_ctzg((C)0, 9) == 9 && __builtin_popcountg((W)-1) == 128 && __builtin_clzg((B)1) == 20);
+        \\static_assert(__builtin_bswapg((unsigned short)0x1234) == 0x3412);
+        \\template <class T> bool is(T x, int first, int last, int n) { return __builtin_clzg(x, 1000) == first && __builtin_ctzg(x, 1000) == last && __builtin_popcountg(x) == n; }
+        \\int main() {
+        \\  if (!is((C)0x18, 3, 3, 2) || !is((unsigned short)0, 1000, 1000, 0) || !is(0x80000000u, 0, 31, 1)) return 1;
+        \\  if (!is((W)3 << 100, 26, 100, 2) || !is((W)5, 125, 0, 2) || !is((W)0, 1000, 1000, 0)) return 2;
+        \\  if (!is((B)6, 18, 1, 2) || !is(1ull << 33, 30, 33, 1)) return 3;
+        \\  W w = ((W)0x0102030405060708 << 64) | 0x1112131415161718;
+        \\  if ((unsigned long long)__builtin_bswap128(w) != 0x0807060504030201 || __builtin_bswapg(0x01020304u) != 0x04030201u) return 4;
+        \\  return 0;
+        \\}
+    , &.{});
+}
+
+test "offsets of members" {
+    try runs(
+        \\struct A { int a; struct { char x; union { short s; char c[6]; }; } in; };
+        \\struct B : A { long b[3]; union { int u; float f; }; };
+        \\static_assert(__builtin_offsetof(A, in.c[3]) == 9 && __builtin_offsetof(B, b[2]) == 32 && __builtin_offsetof(B, f) == 40 && __builtin_offsetof(B, in) == 4);
+        \\template <class T> struct Tail { struct S { [[no_unique_address]] T t; char first; }; static const unsigned long size = __builtin_offsetof(S, first); };
+        \\struct P { P(); int i; char c; };
+        \\static_assert(Tail<int>::size == 4 && Tail<P>::size == 5);
+        \\int main() { return 0; }
+    , &.{});
+    try refused("struct A { int n : 3; }; int main() { return __builtin_offsetof(A, n); }", "has no offset");
+}
+
+test "attributes for the linker" {
+    var buf: [1 << 16]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    outcome_text = &w;
+    defer outcome_text = null;
+    const x = &outcome;
+    try std.testing.expect(try x.compile(
+        \\extern "C" {
+        \\int real_one(int n) { return n + 1; }
+        \\extern __typeof(real_one) other __attribute__((weak, alias("real_one")));
+        \\int third(int) __attribute__((visibility("hidden"), alias("real_one")));
+        \\__attribute__((section("notes"))) int kept = 5;
+        \\void first() __attribute__((constructor(200)));
+        \\void first() { }
+        \\__attribute__((destructor)) static void last() { }
+        \\}
+        \\struct S { S(); int n; };
+        \\S late;
+        \\S early __attribute__((init_priority(101)));
+        \\namespace __attribute__((visibility("hidden"))) inside { struct T { void f(); }; void T::f() {} void g() {} }
+        \\int main() { return other(1) + third(2) + kept; }
+    , settings[0]));
+    const m = &x.m;
+    const Got = struct {
+        fn of(y: *const module.Module, z: *Outcome, name: []const u8) !*module.Global {
+            return y.globals.at(y.links.get(try z.bench.symbols.intern(name)) orelse return error.Missing);
+        }
+    };
+    try std.testing.expectEqualStrings("notes", (try Got.of(m, x, "kept")).section.?);
+    for ([_][]const u8{ "third", "_ZN6inside1T1fEv", "_ZN6inside1gEv" }) |name| try std.testing.expectEqual(unit.Visibility.hidden, (try Got.of(m, x, name)).visibility);
+    try std.testing.expectEqual(unit.Visibility.default, (try Got.of(m, x, "real_one")).visibility);
+    try std.testing.expectEqual(@as(u32, 2), m.starts);
+    try m.finishText();
+    const text = w.buffered();
+    for ([_][]const u8{ "\t.weak other\n", "\t.set other, real_one\n", "\t.hidden third\n", "\t.set third, real_one\n" }) |s| {
+        if (std.mem.indexOf(u8, text, s) == null) {
+            std.debug.print("'{s}' is not in:\n{s}", .{ s, text });
+            return error.TestExpectedEqual;
+        }
+    }
+    try refused("extern \"C\" int f() __attribute__((alias(\"g\"))); int main() { return f(); }", "names nothing");
+}
+
+test "templates of the compiler" {
+    try runs(
+        \\template <class T, T... I> struct Seq { static constexpr int n = sizeof...(I); static constexpr int sum = (0 + ... + (int)I); };
+        \\template <class T, T N> using make = __make_integer_seq<Seq, T, N>;
+        \\static_assert(make<int, 5>::sum == 10 && make<unsigned long, 0>::n == 0);
+        \\template <unsigned long N, class... T> using at = __type_pack_element<N, T...>;
+        \\static_assert(__is_same(at<1, char, int, long>, int) && __is_same(__type_pack_element<0, char>, char));
+        \\template <class T> struct Two { T a, b; };
+        \\static_assert(__has_unique_object_representations(int) && !__has_unique_object_representations(float) && __has_unique_object_representations(Two<int>));
+        \\struct Gap { char c; int n; }; struct S { S(int); };
+        \\static_assert(!__has_unique_object_representations(Gap) && !__has_unique_object_representations(Two<Gap>[2]));
+        \\static_assert(__reference_constructs_from_temporary(const S &, int) && !__reference_constructs_from_temporary(const S &, S &) && __reference_converts_from_temporary(int &&, long));
+        \\int main() { return 0; }
+    , &.{});
+}
+
+/// What <compare>, <tuple> and <initializer_list> have, as small as it goes.
+const library =
+    \\namespace std {
+    \\inline namespace v1 {
+    \\struct Zero { constexpr Zero(int) {} };
+    \\struct partial_ordering {
+    \\  signed char v;
+    \\  static const partial_ordering less, equivalent, greater, unordered;
+    \\  friend constexpr bool operator==(partial_ordering a, Zero) { return a.v == 0; }
+    \\  friend constexpr bool operator<(partial_ordering a, Zero) { return a.v == -1; }
+    \\  friend constexpr bool operator>(partial_ordering a, Zero) { return a.v == 1; }
+    \\  friend constexpr bool operator<=(partial_ordering a, Zero) { return a.v == 0 || a.v == -1; }
+    \\  friend constexpr bool operator>=(partial_ordering a, Zero) { return a.v == 0 || a.v == 1; }
+    \\  friend constexpr bool operator<(Zero, partial_ordering a) { return a.v == 1; }
+    \\  friend constexpr bool operator>(Zero, partial_ordering a) { return a.v == -1; }
+    \\  friend constexpr partial_ordering operator<=>(partial_ordering a, Zero) { return a; }
+    \\  friend constexpr partial_ordering operator<=>(Zero, partial_ordering a) { return partial_ordering{(signed char)(a.v == 2 ? 2 : -a.v)}; }
+    \\};
+    \\inline constexpr partial_ordering partial_ordering::less{-1};
+    \\inline constexpr partial_ordering partial_ordering::equivalent{0};
+    \\inline constexpr partial_ordering partial_ordering::greater{1};
+    \\inline constexpr partial_ordering partial_ordering::unordered{2};
+    \\struct strong_ordering {
+    \\  signed char v;
+    \\  static const strong_ordering less, equal, equivalent, greater;
+    \\  constexpr operator partial_ordering() const { return partial_ordering{v}; }
+    \\  friend constexpr bool operator==(strong_ordering a, Zero) { return a.v == 0; }
+    \\  friend constexpr bool operator<(strong_ordering a, Zero) { return a.v < 0; }
+    \\  friend constexpr bool operator>(strong_ordering a, Zero) { return a.v > 0; }
+    \\  friend constexpr bool operator<=(strong_ordering a, Zero) { return a.v <= 0; }
+    \\  friend constexpr bool operator>=(strong_ordering a, Zero) { return a.v >= 0; }
+    \\  friend constexpr bool operator<(Zero, strong_ordering a) { return a.v > 0; }
+    \\  friend constexpr bool operator>(Zero, strong_ordering a) { return a.v < 0; }
+    \\  friend constexpr strong_ordering operator<=>(strong_ordering a, Zero) { return a; }
+    \\  friend constexpr strong_ordering operator<=>(Zero, strong_ordering a) { return strong_ordering{(signed char)-a.v}; }
+    \\};
+    \\inline constexpr strong_ordering strong_ordering::less{-1};
+    \\inline constexpr strong_ordering strong_ordering::equal{0};
+    \\inline constexpr strong_ordering strong_ordering::equivalent{0};
+    \\inline constexpr strong_ordering strong_ordering::greater{1};
+    \\template <class T> class initializer_list {
+    \\  const T *p; unsigned long n;
+    \\  constexpr initializer_list(const T *p, unsigned long n) : p(p), n(n) {}
+    \\public:
+    \\  constexpr initializer_list() : p(nullptr), n(0) {}
+    \\  constexpr unsigned long size() const { return n; }
+    \\  constexpr const T *begin() const { return p; }
+    \\  constexpr const T *end() const { return p + n; }
+    \\};
+    \\template <class T> struct tuple_size;
+    \\template <class T> struct tuple_size<const T> : tuple_size<T> {};
+    \\template <unsigned long N, class T> struct tuple_element;
+    \\template <unsigned long N, class T> struct tuple_element<N, const T> { using type = const typename tuple_element<N, T>::type; };
+    \\}
+    \\}
+    \\
+;
+
+test "three-way comparisons of numbers" {
+    try runs(library ++
+        \\enum class E : unsigned char { a, b };
+        \\static_assert((1 <=> 2) < 0 && (2 <=> 1) > 0 && (3 <=> 3) == 0 && ('a' <=> 98) < 0 && (E::b <=> E::a) > 0);
+        \\static_assert(__is_same(decltype(1 <=> 2), std::strong_ordering) && __is_same(decltype(1 <=> 2.0), std::partial_ordering));
+        \\int n = 0;
+        \\int next() { return ++n; }
+        \\int main() {
+        \\  double nan = __builtin_nan(""); int xs[3];
+        \\  auto o = nan <=> 1.0;
+        \\  if (o == 0 || o < 0 || o > 0) return 1;
+        \\  if ((next() <=> 1) != 0 || n != 1) return 2;
+        \\  if (!((&xs[2] <=> xs) > 0) || (2.5 <=> 2.5) != 0) return 3;
+        \\  return 0;
+        \\}
+    , &.{});
+    try refused("int main() { return (1 <=> 2) < 0; }", "<compare>");
+    try refused(library ++ "int main() { int a; void (*f)() = 0; a <=> f; return 0; }", "cannot compare");
+}
+
+test "comparisons by default" {
+    try runs(library ++
+        \\struct Base { int a; auto operator<=>(const Base &) const = default; };
+        \\struct A : Base { char name[3]; long b; auto operator<=>(const A &) const = default; };
+        \\constexpr A x{{1}, "ab", 5}, y{{1}, "ac", 4}, z{{1}, "ab", 6};
+        \\static_assert(x < y && z > x && x <= x && x == x && x != z && !(x == y) && (y <=> x) > 0);
+        \\static_assert(__is_same(decltype(x <=> y), std::strong_ordering));
+        \\struct F { int a; double d; friend auto operator<=>(const F &, const F &) = default; };
+        \\static_assert(__is_same(decltype(F{} <=> F{}), std::partial_ordering) && F{1, 2} < F{1, 3} && F{1, 2} == F{1, 2});
+        \\struct Old { int n; bool operator==(const Old &o) const { return n == o.n; } bool operator<(const Old &o) const { return n < o.n; } };
+        \\struct G { Old o; std::strong_ordering operator<=>(const G &) const = default; bool operator==(const G &) const = default; };
+        \\struct Q { int n; bool operator==(const Q &) const = default; bool operator!=(const Q &) const = default; };
+        \\template <class T> struct Two { T a, b; bool operator==(const Two &) const = default; };
+        \\template <class T> concept same = requires(T a) { a == a; };
+        \\struct None {};
+        \\static_assert(same<Two<int>> && !same<Two<None>> && noexcept(x == y));
+        \\struct Num { int n; constexpr std::strong_ordering operator<=>(int o) const { return n <=> o; } constexpr bool operator==(int o) const { return n == o; } };
+        \\static_assert(Num{3} < 4 && 4 > Num{3} && (4 <=> Num{3}) > 0 && 3 == Num{3} && 2 != Num{3});
+        \\int main() {
+        \\  A a = x, b = y; F f{1, 2}, g{1, __builtin_nan("")}; G p{{1}}, q{{2}}; Q r{1}, s{2}; Two<A> t{x, y}, u{x, x};
+        \\  if (!(a < b) || a == b || !(a <= a)) return 1;
+        \\  if (f < g || f > g || f == g || !(f == f)) return 2;
+        \\  if (!(p < q) || p == q || (q <=> p) < 0) return 3;
+        \\  if (r == s || !(r != s) || !(t == t) || t == u) return 4;
+        \\  return 0;
+        \\}
+    , &.{});
+    try refused(library ++ "struct N {}; struct A { N n; bool operator==(const A &) const = default; }; int main() { A a; return a == a; }", "deleted");
+}
+
+test "arguments of class templates that are found" {
+    try runs(library ++
+        \\template <class A, class B> struct pair { A first; B second; pair(A a, B b) : first(a), second(b) {} };
+        \\struct M { int locks = 0; void lock() { locks++; } void unlock() { locks--; } };
+        \\template <class T> class guard { T &m; public: typedef T mutex_type; explicit guard(mutex_type &m) : m(m) { m.lock(); } ~guard() { m.unlock(); } guard(const guard &) = delete; };
+        \\template <class F> struct at_end { F f; at_end(F f) : f(f) {} ~at_end() { f(); } };
+        \\template <class T> struct vec { int n; T last; vec(std::initializer_list<T> l) : n(l.size()), last(l.end()[-1]) {} vec(int n, T x) : n(n), last(x) {} };
+        \\template <class T> struct view { using pointer = const T *; pointer p; int n; constexpr view(pointer p, int n) : p(p), n(n) {} template <int N> constexpr view(const T (&a)[N]) : p(a), n(N) {} };
+        \\template <class T> struct name { T t; name(T t) : t(t) {} };
+        \\name(char) -> name<long>;
+        \\template <class T> struct agg { T t; };
+        \\template <class T> agg(T) -> agg<T>;
+        \\template <class T = int> struct plain {};
+        \\constexpr int raw[] = {1, 2, 3};
+        \\constexpr view v = raw;
+        \\static_assert(__is_same(decltype(v), const view<int>) && v.n == 3 && __is_same(decltype(view("ab", 1)), view<char>));
+        \\int main() {
+        \\  pair p(1, 2.5); pair q{'c', p}; auto r = pair(p.first, 3L); const pair s = r;
+        \\  static_assert(__is_same(decltype(p), pair<int, double>) && __is_same(decltype(q), pair<char, pair<int, double>>) && __is_same(decltype(s), const pair<int, long>));
+        \\  if (p.second != 2.5 || q.second.first != 1 || s.second != 3) return 1;
+        \\  M m; int ended = 0;
+        \\  { guard g(m); guard h{m}; at_end e([&] { ended++; }); if (m.locks != 2) return 2; }
+        \\  if (m.locks || ended != 1) return 3;
+        \\  vec a{1, 2, 3}, b(1, 2.5); vec c = a;
+        \\  static_assert(__is_same(decltype(b), vec<double>) && __is_same(decltype(c), vec<int>));
+        \\  if (a.n != 3 || a.last != 3 || b.n != 1 || c.n != 3) return 4;
+        \\  name x('a'); name y(4); agg z{5}; plain w;
+        \\  static_assert(__is_same(decltype(x), name<long>));
+        \\  static_assert(__is_same(decltype(y), name<int>) && __is_same(decltype(z), agg<int>) && __is_same(decltype(w), plain<int>));
+        \\  auto *n = new pair(7, 'x'); int f = n->first; delete n;
+        \\  return f == 7 && z.t == 5 ? 0 : 5;
+        \\}
+    , &.{});
+    try refused("template <class T> struct A { A(T, T); }; int main() { A a(1, 2.0); return 0; }", "cannot be found");
+}
+
+test "lists and copies for auto" {
+    try runs(library ++
+        \\struct S { int n; S(int n) : n(n) {} S(const S &o) : n(o.n + 1) {} };
+        \\int take(S &&s) { return s.n; }
+        \\int main() {
+        \\  auto l = {1, 2, 3}; int sum = 0;
+        \\  static_assert(__is_same(decltype(l), std::initializer_list<int>));
+        \\  for (int x : l) sum += x;
+        \\  for (auto x : {10, 20}) sum += x;
+        \\  if (sum != 36) return 1;
+        \\  S s(4);
+        \\  return take(auto(s)) == 5 && auto{s.n} == 4 ? 0 : 2;
+        \\}
+    , &.{});
+    try refused(library ++ "int main() { auto l = {1, 2.0}; return 0; }", "several types");
+}
+
+test "statements inside of expressions" {
+    try runs(counted ++
+        \\int calls = 0;
+        \\int count(int n) { calls++; return n; }
+        \\constexpr int sum(int n) { return ({ int s = 0; for (int i = 1; i <= n; i++) s += i; s; }); }
+        \\static_assert(sum(4) == 10);
+        \\int main() {
+        \\  int a = ({ T t(3); t.n + 1; }) * 2;
+        \\  note(a);
+        \\  T b = ({ T t(5); T(6); });
+        \\  ({ note(7); });
+        \\  int c = count(0) ?: 9, d = count(4) ?: 9;
+        \\  ({ if (c == 9) goto out; 1; });
+        \\  return 1;
+        \\out:
+        \\  return calls == 2 && d == 4 && b.n == 6 ? 0 : 2;
+        \\}
+    , &.{ 3, -3, 8, 5, 6, -5, 7, -6 });
+    try refused("int x = ({ 1; }); int main() { return x; }", "only in functions");
+}
+
+test "if consteval" {
+    try runs(
+        \\constexpr int where() { if consteval { return 1; } else { return 2; } }
+        \\constexpr int other() { if !consteval { return 1; } return 2; }
+        \\static_assert(where() == 1 && other() == 2);
+        \\int main() { int n = where(), k = other(); constexpr int c = where(); return n == 2 && k == 1 && c == 1 ? 0 : 1; }
+    , &.{});
+}
+
+test "taking tuples apart" {
+    try runs(library ++
+        \\struct A { int n; char c; };
+        \\template <unsigned long N> auto &get(A &a) { if constexpr (N == 0) return a.n; else return a.c; }
+        \\template <unsigned long N> auto get(A &&a) { if constexpr (N == 0) return a.n + 100; else return a.c; }
+        \\struct B { int xs[2] = {1, 2}; template <unsigned long N> constexpr int get() const { return xs[N]; } };
+        \\template <> struct std::tuple_size<A> { static constexpr unsigned long value = 2; };
+        \\template <> struct std::tuple_element<0, A> { using type = int; };
+        \\template <> struct std::tuple_element<1, A> { using type = char; };
+        \\template <> struct std::tuple_size<B> { static constexpr unsigned long value = 2; };
+        \\template <unsigned long N> struct std::tuple_element<N, B> { using type = int; };
+        \\struct Base { int a, b; }; struct D : Base {};
+        \\constexpr int all() { auto [x, y] = B(); return x * 10 + y; }
+        \\static_assert(all() == 12);
+        \\auto [gx, gy] = B();
+        \\int main() {
+        \\  A a{1, 'c'};
+        \\  auto &[n, c] = a; n = 5; c = 'd';
+        \\  if (a.n != 5 || a.c != 'd') return 1;
+        \\  auto [m, d] = a; m++;
+        \\  static_assert(__is_same(decltype(m), int) && __is_same(decltype(d), char));
+        \\  if (m != 106 || a.n != 5 || d != 'd') return 2;
+        \\  if ([m, &n] { n = 9; return m; }() != 106 || a.n != 9) return 3;
+        \\  D ds[2] = {{{1, 2}}, {{3, 4}}}; int sum = 0;
+        \\  for (auto &[x, y] : ds) { sum += x * y; x = 0; }
+        \\  B bs[2]; for (auto [x, y] : bs) sum += x + y;
+        \\  return sum == 20 && ds[1].a == 0 && gx == 1 && gy == 2 ? 0 : 4;
+        \\}
+    , &.{});
+    try refused(library ++ "struct B {}; template <> struct std::tuple_size<B> { static constexpr int value = 2; }; int main() { auto [a] = B(); return 0; }", "another number");
+}
+
+test "initializers for members of unnamed unions" {
+    try runs(
+        \\struct A {
+        \\  int k; union { int n; double d; struct { short a, b; }; };
+        \\  constexpr A(int n) : k(1), n(n) {}
+        \\  constexpr A(double d) : k(2), d(d) {}
+        \\  constexpr A(short a, short b) : k(3), a(a), b(b) {}
+        \\};
+        \\constexpr A x(5), y(2.5), z((short)3, (short)4);
+        \\static_assert(x.n == 5 && y.d == 2.5 && z.a == 3 && z.b == 4);
+        \\int main() { int one = 1; A a(one + 1), b(one + 0.5), c((short)one, (short)(one + 6)); return a.n == 2 && b.d == 1.5 && c.a == 1 && c.b == 7 && c.k == 3 ? 0 : 1; }
+    , &.{});
+    try refused("struct A { union { int a, b; }; A() : a(1), b(2) {} }; int main() { A a; return 0; }", "another member");
+}
+
+test "constraints that say more" {
+    try runs(
+        \\template <class T> concept sized = sizeof(T) > 1;
+        \\template <class T> concept number = sized<T> && (__is_integral(T) || __is_same(T, double));
+        \\template <class T, class U> concept both = sized<T> && sized<U>;
+        \\template <class T> concept any = number<T> || __is_pointer(T);
+        \\template <class T> constexpr int f(T) { return 0; }
+        \\template <sized T> constexpr int f(T) { return 1; }
+        \\template <class T> requires (number<T>) constexpr int f(T) { return 2; }
+        \\template <class T> requires number<T> && (sizeof(T) == 8) constexpr int f(T) { return 3; }
+        \\static_assert(f('c') == 0 && f(nullptr) == 1 && f(1) == 2 && f(1.0) == 3);
+        \\template <any T> constexpr int g(T) { return 1; }
+        \\template <number T> constexpr int g(T) { return 2; }
+        \\static_assert(g(1) == 2 && g("x") == 1);
+        \\template <class T> struct S { static constexpr int n = 0; };
+        \\template <sized T> struct S<T> { static constexpr int n = 1; };
+        \\template <number T> struct S<T> { static constexpr int n = 2; };
+        \\static_assert(S<char>::n == 0 && S<void *>::n == 1 && S<int>::n == 2);
+        \\template <class T> struct M {
+        \\  int n = 0;
+        \\  int kind() { return 0; }
+        \\  int kind() requires sized<T> { return 1; }
+        \\  int kind() requires number<T> { return 2; }
+        \\  ~M() requires number<T> = default;
+        \\  ~M() {}
+        \\};
+        \\static_assert(__is_trivially_destructible(M<int>) && !__is_trivially_destructible(M<char>));
+        \\template <class T> requires both<T, int> int h(T) { return 1; }
+        \\template <class T> requires both<int, T> int h(T *) { return 2; }
+        \\int main() {
+        \\  M<char> a; M<void *> b; M<long> c; int x = 1; long y = 2; double z = 3;
+        \\  if (a.kind() != 0 || b.kind() != 1 || c.kind() != 2) return 1;
+        \\  return f(x) == 2 && f(y) == 3 && f(z) == 3 && f(&x) == 1 && h(1) == 1 && h(&y) == 2 ? 0 : 2;
+        \\}
+    , &.{});
+    try refused("template <class T> concept a = sizeof(T) > 1; template <class T> concept b = sizeof(T) > 2; template <a T> int f(T) { return 1; } template <b T> int f(T) { return 2; } int main() { return f(1); }", "ambiguous");
+}
+
+test "constructor templates of the base" {
+    try runs(
+        \\struct tag {};
+        \\template <class T> struct Base {
+        \\  T t; int how;
+        \\  constexpr Base() : t(), how(0) {}
+        \\  template <class U> constexpr explicit Base(U u) : t(u), how(1) {}
+        \\  template <class... A> constexpr Base(tag, A &&...a) : t(static_cast<A &&>(a)...), how(2) {}
+        \\};
+        \\template <class T> struct Mid : Base<T> { using Base<T>::Base; int more = 7; };
+        \\template <class T> struct Top : Mid<T> { using Mid<T>::Mid; template <class U> constexpr Top(U *) : Mid<T>(3) {} };
+        \\constexpr Mid<int> a(2.5), b(tag{}, 9), c;
+        \\static_assert(a.t == 2 && a.how == 1 && b.t == 9 && b.how == 2 && c.how == 0 && b.more == 7);
+        \\struct P { int x, y; constexpr P(int x, int &&y) : x(x), y(y) {} };
+        \\int main() {
+        \\  Mid<int> m(4); Top<P> p(tag{}, 5, 6); Top<long> q(&m), r('a'), s;
+        \\  return m.t == 4 && m.more == 7 && p.t.x == 5 && p.t.y == 6 && q.t == 3 && r.t == 97 && s.how == 0 ? 0 : 1;
+        \\}
+    , &.{});
+}
+
+test "class templates of class templates, defined outside" {
+    try runs(
+        \\template <class V> struct view {
+        \\  template <bool C> class iterator;
+        \\  struct end_mark;
+        \\  V v;
+        \\  iterator<false> begin() { return iterator<false>(&v); }
+        \\};
+        \\template <class V> template <bool C> class view<V>::iterator {
+        \\  V *p;
+        \\public:
+        \\  explicit iterator(V *p) : p(p) {}
+        \\  static constexpr bool is_const = C;
+        \\  V get() const;
+        \\};
+        \\template <class V> template <bool C> V view<V>::iterator<C>::get() const { return *p + 1; }
+        \\template <class V> struct view<V>::end_mark { V last; };
+        \\int main() {
+        \\  view<int> w{4}; auto i = w.begin(); view<int>::end_mark e{3};
+        \\  static_assert(!decltype(i)::is_const && view<int>::iterator<true>::is_const);
+        \\  return i.get() == 5 && e.last == 3 ? 0 : 1;
+        \\}
+    , &.{});
 }
 
 test "static data as text" {

@@ -352,7 +352,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
     } else {
         try opt.cfg.analyze(&f, &s);
         if (opt.cfg.tidy(&f)) try opt.cfg.analyze(&f, &s);
-        try opt.mem2reg.run(&f, &s);
+        if (m.o.optimize or !m.o.debug_lines) try opt.mem2reg.run(&f, &s);
         _ = try opt.simplify.dce(&f, &s);
     }
     try backend.function(&l, &s);
@@ -407,6 +407,10 @@ pub const Lower = struct {
     quiet: bool = false,
     /// It may end the program by not saying what an exception does in it.
     strict: bool = false,
+    /// In a destructor whose body is a `try`: handlers find the parts destroyed, whatever `quiet` says.
+    guarded: bool = false,
+    /// In a handler of such a constructor: `return` is not possible.
+    in_handler: bool = false,
     /// The next call does not throw.
     nothrow: bool = false,
     /// An exception passes while this code runs: another one ends the program.

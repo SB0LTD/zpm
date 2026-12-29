@@ -325,11 +325,11 @@ pub fn finish(l: *Lower, mark: u32) void {
 
 /// Part of the object of a destructor that may throw.
 pub fn keepPart(l: *Lower, r: Ref, ty: Type, v: mangle.Variant, part: u32) Error!void {
-    if (!l.quiet) return keepPlace(l, r, ty, v, part);
+    if (!l.quiet or l.guarded) return keepPlace(l, r, ty, v, part);
 }
 /// The part `keepPart` was last called for is destroyed now.
 pub fn forget(l: *Lower, ty: Type) void {
-    if (l.quiet or !on(l) or l.unwinding or l.u.types.isRef(ty) or !lower.needsDestroying(l.u, ty)) return;
+    if ((l.quiet and !l.guarded) or !on(l) or l.unwinding or l.u.types.isRef(ty) or !lower.needsDestroying(l.u, ty)) return;
     l.m.cleanups.len -= 1;
 }
 
@@ -346,21 +346,38 @@ pub fn throw(l: *Lower, x: *const Tree) Error!void {
     try l.initialize(x.a, .{ .ref = .{ .p = p }, .ty = ty });
     finish(l, mark);
     const info = try gen_virtual.infoOf(l, ty);
-    var end: V = none;
+    var undoer: V = none;
     if (lower.needsDestroying(l.u, ty)) {
         const f = try m.special(l.u.classType(ty).?, .destructor, l.loc);
-        end = try l.addr(try l.global(try m.functionOf(f, .complete)));
-    } else end = try l.con(.i64, 0);
-    return raise(l, "__cxa_throw", &.{ p, info, end });
+        undoer = try l.addr(try l.global(try m.functionOf(f, .complete)));
+    } else undoer = try l.con(.i64, 0);
+    return raise(l, "__cxa_throw", &.{ p, info, undoer });
 }
 
 // ---- try and catch ----
 
 pub fn tryStatement(l: *Lower, i: u32, x: *const Tree) Error!void {
+    const t = try begin(l, i);
+    try l.stmt(x.a);
+    return end(l, &t);
+}
+
+/// The `try` that is the whole body of a constructor or destructor.
+pub fn wholeTry(u: *const unit.Unit, body: u32) ?u32 {
+    if (body == none or u.tree(body).op != .compound) return null;
+    const list = u.list(u.tree(body).b);
+    if (list.len != 1 or u.tree(list[0]).op != .try_block or !u.tree(list[0]).flags.alt) return null;
+    return list[0];
+}
+
+pub const Open = struct { tree: u32, end: B, depth: u32, first: u32 };
+
+/// What follows, until `end`, is guarded by the `try` of tree `i`.
+pub fn begin(l: *Lower, i: u32) Error!Open {
     const u = l.u;
     const m = l.m;
-    const list = u.list(x.b);
-    const end = try l.newBlock();
+    const list = u.list(u.tree(i).b);
+    const after = try l.newBlock();
     const depth = m.cleanups.len;
     const first = m.catches.len;
     for (list) |h| {
@@ -372,19 +389,24 @@ pub fn tryStatement(l: *Lower, i: u32, x: *const Tree) Error!void {
     try push(l, .{ .kind = .try_, .n = n, .scope = i });
     l.scope = i;
     l.child = 1;
-    try l.stmt(x.a);
-    try l.enter(end);
-    const reached = m.cleanups.at(depth).way != none;
-    m.cleanups.len = depth;
+    return .{ .tree = i, .end = after, .depth = depth, .first = first };
+}
+pub fn end(l: *Lower, t: *const Open) Error!void {
+    const m = l.m;
+    const i = t.tree;
+    const list = l.u.list(l.u.tree(i).b);
+    try l.enter(t.end);
+    const reached = m.cleanups.at(t.depth).way != none;
+    m.cleanups.len = t.depth;
     // Where nothing throws the handlers are never entered.
     if (reached) for (list, 0..) |h, k| {
         l.scope = i;
         l.child = 2 + @as(u32, @intCast(k));
-        l.cur = m.catches.at(first + @as(u32, @intCast(k))).block;
-        try handler(l, h);
-        try l.enter(end);
+        l.cur = m.catches.at(t.first + @as(u32, @intCast(k))).block;
+        try handler(l, h, l.u.tree(i).flags.alt);
+        try l.enter(t.end);
     };
-    l.cur = end;
+    l.cur = t.end;
 }
 
 /// Bytes in front of a thrown object that belong to the unwinder.
@@ -398,7 +420,8 @@ fn beginCatch(l: *Lower, e: V, noisy: bool) Error!V {
     return p;
 }
 
-fn handler(l: *Lower, h: u32) Error!void {
+/// `again`: at the end the exception goes on.
+fn handler(l: *Lower, h: u32, again: bool) Error!void {
     const u = l.u;
     const x = u.tree(h).*;
     if (x.loc != 0) l.loc = x.loc;
@@ -410,7 +433,11 @@ fn handler(l: *Lower, h: u32) Error!void {
         _ = try beginCatch(l, e, true);
     } else try parameter(l, e, x.a);
     l.child = 1;
+    const saved = l.in_handler;
+    defer l.in_handler = saved;
+    if (again) l.in_handler = l.g.decl != none and u.funcOf(l.g.decl).role == .constructor;
     try l.stmt(x.b);
+    if (again) try raise(l, "__cxa_rethrow", &.{});
     return l.leave(depth);
 }
 

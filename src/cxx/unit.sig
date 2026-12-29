@@ -87,7 +87,31 @@ pub const DeclFlags = packed struct(u32) {
     /// typedef names a class or enumeration that has no name of its own.
     names_unnamed: bool = false,
     pack: bool = false,
-    _: u6 = 0,
+    visibility: Visibility = .none,
+    /// `Unit.linkages` has more to say about it.
+    linkage: bool = false,
+    _: u3 = 0,
+};
+
+pub const Visibility = enum(u2) {
+    /// As what it is a member of, or the options, say.
+    none,
+    default,
+    hidden,
+    protected,
+};
+
+/// Attributes for the linker, which few declarations have.
+pub const Linkage = struct {
+    decl: u32 = none,
+    /// Another name of this one.
+    alias: Sym = none,
+    section: Sym = none,
+    /// Run before `main`, or after it, in this order.
+    constructor: ?u16 = null,
+    destructor: ?u16 = null,
+    init_priority: u16 = 65535,
+    dllexport: bool = false,
 };
 
 pub const Decl = struct {
@@ -215,6 +239,8 @@ pub const Class = struct {
     abstract: bool = false,
     has_user_constructor: bool = false,
     has_default_init: bool = false,
+    /// Has `operator<=> = default`.
+    ordered: bool = false,
     aggregate: bool = false,
     standard_layout: bool = false,
     pod: bool = false,
@@ -291,7 +317,12 @@ pub const Template = struct {
     packing: u32 = 0,
     /// The scope its tokens are read in, below that of the arguments: a friend's is the class around it.
     lexical: u32 = none,
+    /// Of a class template: guides.sig has made those from its constructors.
     guide: bool = false,
+    /// Of such a guide: the class template.
+    guides: u32 = none,
+    /// Of a constructor that `using Base::Base;` brought: the template in the base.
+    inherits: u32 = none,
     depth: u32 = 0,
     params: u32 = 0,
     nparams: u32 = 0,
@@ -441,7 +472,7 @@ pub const Op = enum(u8) {
     @"return",
     goto,
     label,
-    /// `a`: block, `b`: list of handlers.
+    /// `a`: block, `b`: list of handlers. `alt`: the whole body of a constructor or destructor.
     try_block,
     /// `a`: variable or none (`...`), `b`: block.
     handler,
@@ -546,6 +577,7 @@ pub const Unit = struct {
     /// The values of constexpr objects.
     objects: List(constant.Object),
     constants: List(constant.Cell),
+    linkages: List(Linkage),
     /// Working room of one step: candidates, lists being built. Who takes from it gives it back.
     stack: List(u32),
     /// (scope, name) to the newest declaration.
@@ -621,6 +653,7 @@ pub const Unit = struct {
             .reals = try .init(a, caps.reals),
             .objects = try .init(a, caps.objects),
             .constants = try .init(a, caps.constants),
+            .linkages = try .init(a, 4000),
             .stack = try .init(a, caps.stack),
             .name_table = try a.fill(NameSlot, size, .{ .scope = none, .name = none, .decl = none }),
             .known = known,
@@ -789,6 +822,12 @@ pub const Unit = struct {
         const s = u.decl(d).scope;
         if (s == none or u.scope(s).kind != .class) return null;
         return u.scope(s).decl;
+    }
+    /// Null for nearly all declarations.
+    pub fn linkageOf(u: *const Unit, d: u32) ?*Linkage {
+        if (!u.decl(d).flags.linkage) return null;
+        for (u.linkages.slice()) |*x| if (x.decl == d) return x;
+        return null;
     }
     pub fn isStaticMember(u: *const Unit, d: u32) bool {
         return u.memberOf(d) != null and u.decl(d).flags.static;

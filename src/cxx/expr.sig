@@ -18,6 +18,9 @@ const traits = @import("traits.sig");
 const check = @import("check.sig");
 const constant = @import("constant.sig");
 const vectors = @import("vectors.sig");
+const builtins = @import("builtins.sig");
+const guides = @import("guides.sig");
+const stmts = @import("stmt.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -161,11 +164,12 @@ fn readConditional(p: *Parser) Error!u32 {
     const saved = p.greater_closes;
     p.greater_closes = false;
     // `a ?: b` gives a, evaluated once.
-    if (p.at(.colon)) return p.unsupported("'?:' without a middle is not supported yet");
-    const a = try readExpression(p);
+    const short = p.at(.colon);
+    const a = if (short) none else try readExpression(p);
     p.greater_closes = saved;
     try p.expect(.colon);
     const b = try readAssignment(p);
+    if (short) return p.over(.conditional, where, &.{ c, b }, .{ .op = .conditional, .a = c, .c = b });
     return p.over(.conditional, where, &.{ c, a, b }, .{ .op = .conditional, .a = c, .b = a, .c = b });
 }
 
@@ -371,6 +375,23 @@ pub fn integerOf(t: *const unit.Tree) u128 {
     return t.value | (@as(u128, t.a) << 64) | (@as(u128, t.b) << 96);
 }
 
+/// At the name of a class template alone: a type whose arguments are still to be found.
+fn withoutArguments(p: *Parser) Error!?Type {
+    const u = p.u;
+    if (!p.at(.ident) and !p.at(.colon_colon)) return null;
+    const m = p.mark();
+    u.log.quiet += 1;
+    defer u.log.quiet -= 1;
+    const n = p.name(.{}) catch |e| {
+        if (e == error.NoSpace) return e;
+        p.back(m);
+        return null;
+    };
+    if (n.args == none and n.special == .plain and n.as_type == types.no_type and guides.canFind(p, n.decl)) return try u.types.classOf(n.decl);
+    p.back(m);
+    return null;
+}
+
 fn readNew(p: *Parser, is_global: bool) Error!u32 {
     const u = p.u;
     const where = p.loc();
@@ -403,9 +424,11 @@ fn readNew(p: *Parser, is_global: bool) Error!u32 {
             t = n.a;
         }
     } else {
-        const s = try decls.specifiers(p, false);
-        if (s.ty == types.no_type) return p.fail("a type is expected after 'new'");
-        t = s.ty;
+        if (try withoutArguments(p)) |x| t = x else {
+            const s = try decls.specifiers(p, false);
+            if (s.ty == types.no_type) return p.fail("a type is expected after 'new'");
+            t = s.ty;
+        }
         while (true) switch (p.kind()) {
             .star => {
                 p.next();
@@ -647,7 +670,7 @@ fn readPrimary(p: *Parser) Error!u32 {
             try p.expect(.r_paren);
             return p.over(.va_arg, where, &.{e}, .{ .op = .va_arg, .a = e, .ty = t });
         },
-        .kw___builtin_offsetof => return p.unsupported("offsetof is not supported yet"),
+        .kw___builtin_offsetof => return builtins.offsetOf(p),
         .kw___func__, .kw___FUNCTION__, .kw___PRETTY_FUNCTION__ => {
             if (p.function == none) return p.fail("there is no function here");
             // The long form would need the types spelled as Clang does.
@@ -721,7 +744,7 @@ fn simpleType(p: *Parser, k: Kind) Error!?Type {
         .kw___int128 => .int128,
         .kw___float128 => .float128,
         .kw__Float16 => .float16,
-        .kw_auto => return p.unsupported("'auto(x)' is not supported yet"),
+        .kw_auto => .auto,
         else => return null,
     };
     p.next();
@@ -773,7 +796,9 @@ fn nameTree(p: *Parser, n: *const parser.Name, address: bool) Error!u32 {
     if (n.ambiguous) return p.failAt(where, "'{s}' could mean several things", n.sym);
     if (!n.found()) {
         // The arguments of a call can still bring a function in.
-        if (p.at(.l_paren) and !n.qualified) return p.make(.{ .op = .overloads, .a = none, .b = n.args, .c = n.sym, .ty = .basic(.overloaded), .loc = where });
+        // Built-in functions are in no namespace, but may be written as if they were in the global one.
+        const own = n.qualified and std.mem.startsWith(u8, u.text(n.sym), "__builtin_") and features.hasBuiltin(u.text(n.sym));
+        if (p.at(.l_paren) and (!n.qualified or own)) return p.make(.{ .op = .overloads, .a = none, .b = n.args, .c = n.sym, .ty = .basic(.overloaded), .loc = where });
         return p.failAt(where, "'{s}' is not declared", n.sym);
     }
     const concept = decls.conceptOf(p, n);
@@ -798,6 +823,8 @@ fn nameTree(p: *Parser, n: *const parser.Name, address: bool) Error!u32 {
             return memberTree(p, try thisTree(p, where), n, true, where);
         },
         .template => {
+            // `pair(1, 2)`
+            if (n.args == none and guides.canFind(p, d) and (p.at(.l_paren) or p.at(.l_brace))) return p.make(.{ .op = .nothing, .a = (try u.types.classOf(d)).raw(), .loc = where });
             // A variable template; without arguments it means nothing.
             if (n.args == none) return p.failAt(where, "the template '{s}' needs arguments", n.sym);
             if (u.types.argsDependent(n.args)) {
@@ -885,7 +912,11 @@ fn readParen(p: *Parser) Error!u32 {
     const saved = p.greater_closes;
     p.greater_closes = false;
     defer p.greater_closes = saved;
-    if (p.at(.l_brace)) return p.unsupported("statement expressions are not supported yet");
+    if (p.at(.l_brace)) {
+        const s = try stmts.statementExpression(p);
+        try p.expect(.r_paren);
+        return s;
+    }
     if (findDots(p)) |d| return readFold(p, d, where);
     const e = try readExpression(p);
     try p.expect(.r_paren);

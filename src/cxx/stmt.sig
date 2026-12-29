@@ -13,6 +13,7 @@ const template = @import("template.sig");
 const classes = @import("class.sig");
 const check = @import("check.sig");
 const constant = @import("constant.sig");
+const comparisons = @import("compare.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -33,8 +34,9 @@ pub fn isMade(u: *const unit.Unit, f: u32) bool {
 pub fn functionBody(p: *Parser, f: u32) Error!void {
     const u = p.u;
     const x = u.funcOf(f);
+    const compares = x.body_tokens.empty() and x.body == none and comparisons.isDefaulted(u, f);
     const made = x.body_tokens.empty() and isMade(u, f);
-    if (x.body != none or (x.body_tokens.empty() and !made)) return;
+    if (x.body != none or (x.body_tokens.empty() and !made and !compares)) return;
     const range = x.body_tokens;
     const inits = x.init_tokens;
     if (p.depth >= Parser.max_depth) return p.failAt(u.decl(f).loc, "functions need each other too deeply", none);
@@ -44,7 +46,7 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
     defer x.reading = false;
     // What is wrong in a body is an error even where a wrong type would only be passed over.
     const quiet = u.log.quiet;
-    u.log.quiet = 0;
+    if (!compares) u.log.quiet = 0;
     defer u.log.quiet = quiet;
     const saved = p.*;
     defer p.* = saved;
@@ -85,8 +87,16 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
         const l = try check.memberInitializers(p, f, inits.end);
         u.funcOf(f).inits = l;
     }
+    if (compares) {
+        const b = try comparisons.body(p, f);
+        u.funcOf(f).body = b;
+        return;
+    }
     p.pos = range.start;
+    const guards = p.at(.kw_try) and (x.role == .constructor or x.role == .destructor);
     const body = if (made) try p.make(.{ .op = .compound, .b = try u.makeList(&.{}), .loc = u.decl(f).loc }) else if (p.at(.kw_try)) try p.make(.{ .op = .compound, .b = try u.makeList(&.{try tryStatement(p)}), .loc = u.decl(f).loc }) else try compound(p, false);
+    // What it guards begins with the bases and members, and its handlers throw again at their end.
+    if (guards) u.tree(u.list(u.tree(body).b)[0]).flags.alt = true;
     // Labels that were only gone to.
     var d = u.scope(u.decl(f).inner).first;
     while (d != none) : (d = u.decl(d).sibling) {
@@ -95,6 +105,24 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
     const y = u.funcOf(f);
     if (y.deduce_result) try check.setResult(p, f, .basic(.void));
     y.body = body;
+}
+
+/// `({ ... })` at the brace: statements, and the value of the last one.
+pub fn statementExpression(p: *Parser) Error!u32 {
+    const u = p.u;
+    const where = p.loc();
+    if (p.function == none) return p.fail("statements stand only in functions");
+    const c = try compound(p, true);
+    const l = u.list(u.tree(c).b);
+    var n = l.len;
+    var last: u32 = none;
+    if (n != 0 and u.tree(l[n - 1]).op == .expr_stmt) {
+        last = u.tree(l[n - 1]).a;
+        n -= 1;
+    }
+    const t: unit.Tree = .{ .op = .statement_expr, .a = last, .b = try u.makeList(l[0..n]), .loc = where };
+    if (last == none) return p.over(.statement_expr, where, &.{}, t);
+    return p.over(.statement_expr, where, &.{last}, t);
 }
 
 /// `{ ... }`. `opens`: with a scope of its own (a function's body has its parameters').
@@ -167,9 +195,11 @@ pub fn atDeclaration(p: *Parser) Error!bool {
         .ident, .colon_colon => {
             if (words) break;
             words = true;
-            if (decls.traitAt(p) != null) {
+            if (decls.traitAt(p)) |t| {
                 p.next();
-                try p.skipBalanced();
+                if (t.takesAngles()) {
+                    if (!try p.skipAngles()) return p.fail("'>' is missing");
+                } else try p.skipBalanced();
             } else {
                 const n = try p.name(.{});
                 // A concept: `auto` follows.
@@ -437,8 +467,18 @@ fn ifStatement(p: *Parser) Error!u32 {
     const saved = p.scope;
     defer p.scope = saved;
     p.scope = try u.newScope(.block, p.scope, none);
-    if (p.at(.bang) and p.peek(1) == .kw_consteval) return p.unsupported("'if consteval' is not supported yet");
-    if (p.at(.kw_consteval)) return p.unsupported("'if consteval' is not supported yet");
+    if (p.at(.kw_consteval) or (p.at(.bang) and p.peek(1) == .kw_consteval)) {
+        // As `if (__builtin_is_constant_evaluated())`.
+        const not = p.eat(.bang);
+        p.next();
+        const c = try check.builtinCall(p, &.{ .op = .call, .loc = where }, .__builtin_is_constant_evaluated, &.{}, .basic(.bool));
+        const e = try p.make(c);
+        u.tree(e).flags.checked = true;
+        if (!p.at(.l_brace)) return p.fail("'{' is expected here");
+        const yes = try inner(p);
+        const no = if (p.eat(.kw_else)) try inner(p) else none;
+        return p.make(.{ .op = .@"if", .a = e, .b = if (not) no else yes, .c = if (not) yes else no, .loc = where });
+    }
     const known = p.eat(.kw_constexpr);
     try p.expect(.l_paren);
     const first = if (hasInit(p)) try simple(p) else none;
@@ -603,6 +643,8 @@ fn tryStatement(p: *Parser) Error!u32 {
     const where = p.loc();
     if (!u.options.exceptions) return p.fail("exceptions are switched off");
     p.next();
+    // Of a constructor: read already.
+    if (p.at(.colon) and p.function != none and !u.funcOf(p.function).init_tokens.empty()) p.pos = u.funcOf(p.function).init_tokens.end;
     const block = try compound(p, true);
     const mark = u.stack.len;
     if (!p.at(.kw_catch)) return p.fail("'catch' is expected here");

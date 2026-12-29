@@ -25,6 +25,7 @@ const convert = @import("convert.sig");
 const check = @import("check.sig");
 const deduce = @import("deduce.sig");
 const traits = @import("traits.sig");
+const guides = @import("guides.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -56,8 +57,13 @@ fn depthAround(p: *const Parser) u32 {
 /// `<class T, int N = 3, class... Ts>` and a requires-clause; the names are declared in a new
 /// scope, which becomes the parser's.
 pub fn header(p: *Parser) Error!Header {
+    return headerAfter(p, null);
+}
+
+/// The parameters of `old`, if it is given, and behind them those that are read.
+pub fn headerAfter(p: *Parser, old: ?Header) Error!Header {
     const u = p.u;
-    const depth = depthAround(p);
+    const depth = if (old != null and old.?.count != 0) u.template_params.at(old.?.params).depth else depthAround(p);
     try p.expect(.less);
     const scope = try u.newScope(.template, p.scope, none);
     p.scope = scope;
@@ -66,6 +72,10 @@ pub fn header(p: *Parser) Error!Header {
     defer p.greater_closes = saved;
     var buf: [max_params]unit.TemplateParam = undefined;
     var n: u32 = 0;
+    if (old) |o| while (n < o.count) : (n += 1) {
+        buf[n] = u.template_params.at(o.params + n).*;
+    };
+    const before = n;
     while (!p.at(.greater)) {
         if (n == buf.len) return error.NoSpace;
         buf[n] = try headerParam(p, scope, depth, n);
@@ -79,7 +89,7 @@ pub fn header(p: *Parser) Error!Header {
     for (0..n) |i| {
         const x = u.template_params.at(first + @as(u32, @intCast(i)));
         u.decl(x.decl).x = first + @as(u32, @intCast(i));
-        if (!x.default.empty()) x.default_header = first;
+        if (i >= before and !x.default.empty()) x.default_header = first;
     }
     var h: Header = .{ .params = first, .count = n, .scope = scope };
     p.greater_closes = false;
@@ -487,7 +497,12 @@ fn isOutside(p: *Parser, start: u32) bool {
             p.u.log.quiet += 1;
             defer p.u.log.quiet -= 1;
             const n = p.name(.{ .filter = .before_colons, .declaring = true, .stop = stop }) catch return false;
-            return n.as_type != types.no_type and p.u.types.kind(n.as_type) == .template_id;
+            if (n.as_type == types.no_type) return false;
+            if (p.u.types.kind(n.as_type) == .template_id) return true;
+            // A member of that class may be the template: `A<int>::B<T>::f`.
+            if (p.u.classType(n.as_type) == null) return false;
+            p.pos = stop;
+            continue;
         }
         p.next();
     }
@@ -665,14 +680,6 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
     if (s.typedef) return p.fail("a typedef cannot be a template");
     const ty = if (s.ty == types.no_type) Type.basic(.void) else s.ty;
     const d = try decls.declarator(p, ty, .named);
-    if (decls.isGuide(p, &s, &d)) {
-        // Class template argument deduction is not supported: whoever needs it is told so.
-        while (!p.at(.semi)) {
-            if (p.at(.eof)) return p.fail("';' is expected here");
-            p.next();
-        }
-        return p.next();
-    }
     const scope = if (s.flags.friend and d.name.scope == none) u.namespaceAround(outer) else if (d.name.scope != none) d.name.scope else outer;
     // A friend sees what is around it, a name with `::` what is in its scope.
     const lexical = if (scope == outer or d.name.scope == none) outer else try decls.inside(p, outer, scope);
@@ -863,7 +870,17 @@ fn outside(p: *Parser, h: Header, start: u32) Error!void {
     var from = name_at;
     while (from > m and (u.tokens[from - 1].kind == .colon_colon or (u.tokens[from - 1].kind == .ident and u.tokens[from].kind == .colon_colon))) from -= 1;
     p.pos = from;
-    const n = try p.name(.{ .filter = .before_colons, .declaring = true, .stop = colonsAfter(p, name_at) });
+    var n = try p.name(.{ .filter = .before_colons, .declaring = true, .stop = colonsAfter(p, name_at) });
+    // Of a class that is an instance already, the member template that follows.
+    while (n.as_type != types.no_type and u.classType(n.as_type) != null) {
+        while (!p.at(.ident) or p.peek(1) != .less or colonsAfter(p, p.pos) == none) {
+            if (p.at(.l_paren) or p.at(.l_brace) or p.at(.semi) or p.at(.equal) or p.at(.eof)) return p.failAt(n.loc, "'{s}' is no class template", n.sym);
+            p.next();
+        }
+        name_at = p.pos;
+        p.pos = from;
+        n = try p.name(.{ .filter = .before_colons, .declaring = true, .stop = colonsAfter(p, name_at) });
+    }
     const t = if (n.as_type != types.no_type and u.types.kind(n.as_type) == .template_id) u.types.node(n.as_type).b else return p.failAt(n.loc, "'{s}' is no class template", n.sym);
     const args = u.types.node(n.as_type).hi;
     // To the end of the definition.
@@ -930,7 +947,7 @@ fn sameArgs(p: *const Parser, a: types.Args, b: types.Args) bool {
 }
 
 /// The arguments that are a template's own parameters: `A<T, Ts...>` inside A.
-fn identity(p: *Parser, t: u32) Error!types.Args {
+pub fn identity(p: *Parser, t: u32) Error!types.Args {
     const u = p.u;
     const x = u.templateOf(t).*;
     var list: [max_params]Arg = undefined;
@@ -1144,8 +1161,9 @@ pub fn normalize(p: *Parser, t: u32, written: types.Args, where: u32) Error!?typ
 pub fn fitted(p: *Parser, t: u32, list: []Arg) Error!?types.Args {
     const u = p.u;
     const x = u.templateOf(t).*;
-    const scope = try u.newScope(.template, x.lexical, t);
+    var scope = try u.newScope(.template, x.lexical, t);
     for (list, 0..) |*a, i| {
+        if (x.guides != none and i == u.templateOf(x.guides).nparams) scope = try guides.scoped(p, t, list[0..i], scope);
         const q = u.template_params.at(x.params + @as(u32, @intCast(i))).*;
         if (q.pack) {
             var items: [256]Arg = undefined;
@@ -1165,8 +1183,9 @@ pub fn defaultArg(p: *Parser, t: u32, params: u32, i: u32, before: []const Arg, 
     const q = u.template_params.at(params + i).*;
     if (q.default.empty()) return null;
     if (p.depth >= Parser.max_depth) return p.failAt(where, "templates need each other too deeply", none);
-    const scope = try u.newScope(.template, u.templateOf(t).lexical, t);
+    var scope = try u.newScope(.template, u.templateOf(t).lexical, t);
     for (before, 0..) |a, k| try bindOne(p, scope, u.template_params.at(q.default_header + @as(u32, @intCast(k))).*, a);
+    if (u.templateOf(t).guides != none) scope = try guides.scoped(p, t, before, scope);
     p.depth += 1;
     defer p.depth -= 1;
     return switch (q.kind) {
@@ -1223,6 +1242,7 @@ pub fn bind(p: *Parser, t: u32, params: u32, args: types.Args) Error!u32 {
     const u = p.u;
     const scope = try u.newScope(.template, u.templateOf(t).lexical, t);
     for (0..u.types.argsOf(args).len) |i| try bindOne(p, scope, u.template_params.at(params + @as(u32, @intCast(i))).*, u.types.argsOf(args)[i]);
+    if (u.templateOf(t).guides != none) return guides.scoped(p, t, u.types.argsOf(args), scope);
     return scope;
 }
 
@@ -1254,7 +1274,7 @@ fn aliasFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!Type {
 }
 
 /// The class of these arguments: declared, and defined when somebody needs it.
-fn classFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!u32 {
+pub fn classFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!u32 {
     const u = p.u;
     if (u.instance(t, args)) |i| return u.instances.at(i).decl;
     if (!try traits.templateHolds(p, t, args)) return p.failAt(where, "the constraints of '{s}' are not satisfied", u.decl(t).name);
@@ -1296,6 +1316,8 @@ pub fn tryComplete(p: *Parser, c: u32, where: u32) Error!void {
     defer u.log.quiet = quiet;
     p.depth += 1;
     var args = x.args;
+    // Its definition may stand outside of the class template it is a member of.
+    if (u.memberOf(x.from)) |o| try defineMembers(p, o);
     const t = try deduce.choosePartial(p, x.from, &args, where);
     const y = u.templateOf(t).*;
     if (!y.defined) return;
@@ -1321,7 +1343,7 @@ pub fn tryComplete(p: *Parser, c: u32, where: u32) Error!void {
 }
 
 /// The parser as it is at the beginning of a declaration in `scope`.
-fn clean(p: *Parser, scope: u32) void {
+pub fn clean(p: *Parser, scope: u32) void {
     p.enterScope(scope);
     p.unbound = 0;
     p.unevaluated = 0;
@@ -1389,6 +1411,19 @@ pub fn functionFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!u32 {
     defer {
         p.* = saved;
         u.stack.len = mark;
+    }
+    if (x.guides != none) {
+        p.depth += 1;
+        const g = try guides.instance(p, t, args, where);
+        _ = try u.addInstance(t, args, g, where, .made);
+        return g;
+    }
+    if (x.inherits != none) {
+        p.depth += 1;
+        const f = try classes.inheritedInstance(p, t, try functionFor(p, x.inherits, args, where));
+        u.decl(f).args = args;
+        _ = try u.addInstance(t, args, f, where, .made);
+        return f;
     }
     const scope = try bind(p, t, x.params, args);
     clean(p, scope);

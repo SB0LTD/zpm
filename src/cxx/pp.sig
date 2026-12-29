@@ -338,7 +338,7 @@ pub const Preprocessor = struct {
         };
     }
 
-    fn fileAt(p: *const Preprocessor, loc: u32) ?*File {
+    pub fn fileAt(p: *const Preprocessor, loc: u32) ?*File {
         var lo: u32 = 0;
         var hi: u32 = p.files.len;
         while (lo < hi) {

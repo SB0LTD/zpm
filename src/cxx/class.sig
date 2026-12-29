@@ -13,6 +13,9 @@ const stmts = @import("stmt.sig");
 const template = @import("template.sig");
 const check = @import("check.sig");
 const constant = @import("constant.sig");
+const traits = @import("traits.sig");
+const constraints = @import("constraints.sig");
+const comparisons = @import("compare.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -79,6 +82,7 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
         d = try newClass(p, scope, n.sym, key, n.loc);
         if (s.flags.friend) u.decl(d).flags.hidden = true;
         u.decl(d).abi_tag = a.abi_tag;
+        try decls.setLinkage(p, d, &a);
     } else if (!s.flags.friend) u.decl(d).flags.hidden = false;
     if (defines) {
         if (u.classOf(d).complete) return p.failAt(n.loc, "the class '{s}' is defined twice", n.sym);
@@ -124,6 +128,7 @@ pub fn define(p: *Parser, d: u32, a: decls.Attributes) Error!void {
     c.is_packed = a.is_packed;
     c.alignment = a.alignment;
     c.pack = p.packing;
+    try decls.setLinkage(p, d, &a);
     const saved = .{ p.scope, p.class, p.this_type, p.greater_closes, p.function, p.lambda };
     defer {
         p.scope = saved[0];
@@ -183,6 +188,7 @@ pub fn define(p: *Parser, d: u32, a: decls.Attributes) Error!void {
     c.being_defined = false;
     c.complete = true;
     try implicitMembers(p, d);
+    if (c.ordered) try comparisons.implicitEquality(p, d);
     // The destructor may override a pure one.
     if (c.abstract) c.abstract = hasPure(p, d, d);
 
@@ -271,7 +277,7 @@ fn member(p: *Parser, m: *Members) Error!void {
         .kw_using => return decls.using(p, m.access),
         .kw_static_assert => return decls.staticAssert(p),
         .kw_template => return template.declaration(p, m.access),
-        .pragma => return p.unsupported("a pragma inside a class is not supported yet"),
+        .pragma => return decls.pragma(p),
         .kw___extension__ => p.next(),
         else => {},
     }
@@ -420,7 +426,12 @@ pub fn inheritConstructors(p: *Parser, b: u32, where: u32) Error!void {
     var d = u.named(u.decl(b).inner, own);
     while (d != none) : (d = u.decl(d).next) {
         const x = u.decl(d).*;
-        if (x.kind == .template) return p.failAt(where, "inheriting a constructor template is not supported yet", none);
+        if (x.kind == .template) {
+            const t = u.templateOf(d).*;
+            const i = try template.newTemplate(p, .{ .params = t.params, .count = t.nparams, .scope = none, .requires = t.requires }, p.scope, t.lexical, own, where, x.flags.access, .{ .decl = 0, .kind = .function, .defined = true, .tokens = t.tokens, .pattern = t.pattern, .inherits = d });
+            u.templateOf(i).seen_until = t.seen_until;
+            continue;
+        }
         if (x.kind != .function) continue;
         const ps = u.types.params_of(x.ty);
         if (ps.len == 0) continue;
@@ -429,15 +440,30 @@ pub fn inheritConstructors(p: *Parser, b: u32, where: u32) Error!void {
         var mine = u.named(p.scope, own);
         while (mine != none and !(u.decl(mine).kind == .function and decls.sameSignature(p, u.decl(mine).ty, x.ty))) mine = u.decl(mine).next;
         if (mine != none) continue;
-        var f = u.funcOf(d).*;
-        f.synthesized = true;
-        f.trivial = false;
-        f.body = none;
-        f.body_tokens = .{};
-        f.init_tokens = .{};
-        // `a`: the constructor of the base that it calls.
-        _ = try u.newFunction(.{ .kind = .function, .name = own, .loc = where, .scope = p.scope, .ty = x.ty, .flags = .{ .@"inline" = true, .defined = true, .constexpr = x.flags.constexpr, .access = x.flags.access }, .a = d, .inner = x.inner }, f);
+        const f = inheritedFunction(u, d, own, p.scope, where);
+        _ = try u.newFunction(f.decl, f.func);
     }
+}
+/// A constructor in the class `scope` that calls `d`, the one of the base, with its parameters.
+fn inheritedFunction(u: *const Unit, d: u32, name: base.Sym, scope: u32, where: u32) struct { decl: unit.Decl, func: unit.Func } {
+    const x = u.decl(d).*;
+    var f = u.funcOf(d).*;
+    f.synthesized = true;
+    f.trivial = false;
+    f.body = none;
+    f.body_tokens = .{};
+    f.init_tokens = .{};
+    // `a`: the constructor of the base that it calls.
+    return .{ .decl = .{ .kind = .function, .name = name, .loc = where, .scope = scope, .ty = x.ty, .flags = .{ .@"inline" = true, .defined = true, .constexpr = x.flags.constexpr, .access = x.flags.access }, .a = d, .inner = x.inner }, .func = f };
+}
+/// What the inherited template `t` makes when that of the base has made `d`. Only the template finds it.
+pub fn inheritedInstance(p: *Parser, t: u32, d: u32) Error!u32 {
+    const u = p.u;
+    const o = u.decl(t).*;
+    var f = inheritedFunction(u, d, o.name, o.scope, o.loc);
+    f.decl.x = try u.funcs.add(f.func);
+    f.decl.from = t;
+    return u.declareUnnamed(f.decl);
 }
 
 // ---- virtual functions ----
@@ -609,6 +635,20 @@ pub fn isCopyLike(u: *const Unit, f: u32) bool {
     return true;
 }
 
+/// [special]: of several with the same parameters, the one whose constraints hold and say most.
+fn isEligible(p: *Parser, f: u32) Error!bool {
+    const u = p.u;
+    const x = u.funcOf(f);
+    if (!x.requires_tokens.empty() and !try traits.constraintsHold(p, f)) return false;
+    var i = u.named(u.decl(f).scope, u.decl(f).name);
+    while (i != none) : (i = u.decl(i).next) {
+        if (i == f or u.decl(i).kind != .function or u.funcOf(i).requires_tokens.empty()) continue;
+        if (x.role != .destructor and !decls.sameSignature(p, u.decl(i).ty, u.decl(f).ty)) continue;
+        if (try traits.constraintsHold(p, i) and try constraints.compareFunctions(p, i, f) > 0) return false;
+    }
+    return true;
+}
+
 pub const Which = enum { default_constructor, copy_constructor, move_constructor, copy_assignment, move_assignment, destructor };
 
 /// The class's special member function, or none. For moving, the copying one if there is no other.
@@ -623,10 +663,12 @@ pub fn special(p: *Parser, d: u32, which: Which) Error!u32 {
     var f = u.named(u.decl(d).inner, name);
     while (f != none) : (f = u.decl(f).next) {
         if (u.decl(f).kind != .function) continue;
+        if (!try isEligible(p, f)) continue;
         switch (which) {
             .destructor => return f,
             .default_constructor => {
-                var needs = false;
+                // One that is inherited never is it.
+                var needs = u.decl(f).a != none;
                 for (u.paramsOf(f)) |x| needs = needs or (u.decl(x).init_tokens.empty() and u.decl(x).init == none);
                 if (!needs) return f;
             },
@@ -714,9 +756,12 @@ fn implicitMembers(p: *Parser, d: u32) Error!void {
     var f = u.scope(u.decl(d).inner).first;
     while (f != none) : (f = u.decl(f).sibling) {
         const k = u.decl(f).kind;
-        if (k == .template and u.templateOf(f).pattern != none and u.decl(u.templateOf(f).pattern).kind == .function and u.funcOf(u.templateOf(f).pattern).role == .constructor) any_constructor = true;
+        if (k == .template and u.templateOf(f).inherits == none and u.templateOf(f).pattern != none and u.decl(u.templateOf(f).pattern).kind == .function and u.funcOf(u.templateOf(f).pattern).role == .constructor) any_constructor = true;
         if (k != .function) continue;
         const x = u.funcOf(f);
+        // Those that are inherited do not take the place of the class's own.
+        if (x.role == .constructor and u.decl(f).a != none) continue;
+        if (!try isEligible(p, f)) continue;
         const copies = isCopyLike(u, f);
         const moves = copies and u.types.kind(u.types.params_of(u.decl(f).ty)[0]) == .rref;
         switch (x.role) {

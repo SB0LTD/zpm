@@ -20,6 +20,7 @@ const lower = @import("lower.sig");
 const gen_expr = @import("gen_expr.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
+const gen_stmt = @import("gen_stmt.sig");
 const layout = @import("layout.sig");
 const variadic = @import("variadic.sig");
 const atomics = @import("atomics.sig");
@@ -199,6 +200,11 @@ fn makeAs(l: *Lower, e: u32, to: Ref, ty: Type, v: mangle.Variant) Error!void {
             }
             if (from.category != .prvalue or !u.types.unatomic(from.ty).sameBare(ty)) return l.no(e, "this cast is not supported yet");
             return makeAs(l, x.a, to, ty, v);
+        },
+        .statement_expr => {
+            const w = try gen_stmt.enter(l, e, &x);
+            try makeAs(l, x.a, to, ty, v);
+            try gen_stmt.exit(l, &w);
         },
         .lambda => {
             const mark = l.m.cleanups.len;
@@ -639,6 +645,17 @@ pub fn destroyAs(l: *Lower, r: Ref, ty: Type, v: mangle.Variant) Error!void {
 
 /// A whole destructor: its body, then the members and bases, the last first.
 pub fn destructor(l: *Lower, d: u32, v: mangle.Variant, written: bool) Error!void {
+    const body = if (written) l.u.funcOf(d).body else none;
+    if (gen_unwind.wholeTry(l.u, body)) |i| {
+        const t = try gen_unwind.begin(l, i);
+        l.guarded = true;
+        try undoParts(l, d, v, l.u.tree(i).a);
+        l.guarded = false;
+        try gen_unwind.end(l, &t);
+    } else try undoParts(l, d, v, body);
+    return l.returnValue(if (l.returnsThis(d)) .{ .v = try l.this() } else .none);
+}
+fn undoParts(l: *Lower, d: u32, v: mangle.Variant, body: u32) Error!void {
     const u = l.u;
     const class = u.memberOf(d).?;
     _ = try l.measure(u.decl(class).ty);
@@ -655,7 +672,8 @@ pub fn destructor(l: *Lower, d: u32, v: mangle.Variant, written: bool) Error!voi
             try gen_unwind.keepPart(l, at(r, @intCast(off)), u.decl(b).ty, .base, try gen_virtual.partOf(l, class, b, off));
         }
         l.part = 0;
-        try l.callMember(d, .base, r.p, &.{});
+        // The handlers of a `try` are for all of it: then the body is here too.
+        if (l.guarded) try undoOwn(l, d, v, body) else try l.callMember(d, .base, r.p, &.{});
         while (k > mark) {
             k -= 1;
             const b = u.stack.items[k];
@@ -664,8 +682,14 @@ pub fn destructor(l: *Lower, d: u32, v: mangle.Variant, written: bool) Error!voi
             gen_unwind.forget(l, u.decl(b).ty);
             try destroyAs(l, at(r, @intCast(off)), u.decl(b).ty, .base);
         }
-        return l.returnValue(if (l.returnsThis(d)) .{ .v = try l.this() } else .none);
+        return;
     }
+    return undoOwn(l, d, v, body);
+}
+/// The body, the members and the bases that are not virtual.
+fn undoOwn(l: *Lower, d: u32, v: mangle.Variant, body: u32) Error!void {
+    const u = l.u;
+    const class = u.memberOf(d).?;
     // The body calls the virtual functions of this class: what was made from it is gone.
     try gen_virtual.setPointers(l, class, v);
     const c = u.classOf(class).*;
@@ -680,9 +704,9 @@ pub fn destructor(l: *Lower, d: u32, v: mangle.Variant, written: bool) Error!voi
             if (lower.isMember(u, f)) try gen_unwind.keepPart(l, (try l.field(r, f)).ref, u.decl(f).ty, .complete, 0);
         }
     }
-    if (written) {
+    if (body != none) {
         l.epilogue = try l.newBlock();
-        try l.stmt(u.funcOf(d).body);
+        try l.stmt(body);
         try l.enter(l.epilogue);
         l.epilogue = none;
     }
@@ -705,7 +729,6 @@ pub fn destructor(l: *Lower, d: u32, v: mangle.Variant, written: bool) Error!voi
             try destroyAs(l, at(r, @intCast(b.offset)), b.ty, .base);
         }
     }
-    return l.returnValue(if (l.returnsThis(d)) .{ .v = try l.this() } else .none);
 }
 
 /// The destructor that `delete` finds in the vtable: it also frees the memory, as the class wants it.
@@ -730,6 +753,13 @@ pub fn deleting(l: *Lower, d: u32) Error!void {
 
 /// A constructor up to its end: bases and members, then the body.
 pub fn constructor(l: *Lower, d: u32, v: mangle.Variant) Error!void {
+    const body = l.u.funcOf(d).body;
+    const i = gen_unwind.wholeTry(l.u, body) orelse return makeParts(l, d, v, body);
+    const t = try gen_unwind.begin(l, i);
+    try makeParts(l, d, v, l.u.tree(i).a);
+    return gen_unwind.end(l, &t);
+}
+fn makeParts(l: *Lower, d: u32, v: mangle.Variant, body: u32) Error!void {
     const u = l.u;
     const class = u.memberOf(d).?;
     _ = try l.measure(u.decl(class).ty);
@@ -787,7 +817,7 @@ pub fn constructor(l: *Lower, d: u32, v: mangle.Variant) Error!void {
         try gen_unwind.keepPlace(l, place, ty, how, part);
     }
     if (!pointed) try gen_virtual.setPointers(l, class, v);
-    return l.stmt(u.funcOf(d).body);
+    return l.stmt(body);
 }
 
 // ---- new and delete ----
@@ -1224,10 +1254,10 @@ pub fn initializer(l: *Lower, d: u32) Error!void {
 }
 /// The function that the C library calls before `main`.
 pub fn start(l: *Lower) Error!void {
-    for (l.m.starting.slice()) |d| {
+    for (l.m.starting.slice()) |d| if (l.m.priorityOf(d) == l.g.n) {
         const g = try l.m.initializerOf(d);
         _ = try l.call(.{ .sym = try l.m.calleeOf(g) }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);
-    }
+    };
     return l.returnValue(.none);
 }
 

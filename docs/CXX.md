@@ -67,6 +67,11 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `convert.sig` | conversion sequences, overload resolution, constructors, aggregates |
 | `constant.sig` | values of constant expressions |
 | `template.sig`, `deduce.sig`, `traits.sig` | instances; deduction and partial order; traits, constraints, concepts |
+| `constraints.sig` | which of two constraints says more |
+| `guides.sig` | arguments of class templates found from an initializer, deduction guides |
+| `compare.sig` | `<=>` of numbers and pointers, comparisons by `= default`, `a ?: b` |
+| `bindings.sig` | structured bindings: arrays, classes, tuples |
+| `builtins.sig` | the built-in functions that C has too, `__builtin_offsetof`, bits of integers |
 | `lambda.sig` | lambdas and their captures |
 | `vtable.sig` | what is in vtables and VTTs, thunks, key functions |
 | `module.sig` | what one file defines: names, linkage, sections, data, the queue of functions |
@@ -78,6 +83,7 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `gen_virtual.sig` | virtual calls and bases, thunks, `typeid`, `dynamic_cast` |
 | `gen_unwind.sig` | `throw`, `try`, landing pads, what an exception destroys |
 | `landing.sig` | the tables of the personality function, as text |
+| `debug.sig` | DWARF 4 as text: lines, types, functions, variables |
 | `variadic.sig` | `va_list`, `va_start`, `va_arg`, `va_copy`: checks and code |
 | `atomics.sig` | `_Atomic(T)` and the built-in functions `__c11_atomic_`, `__atomic_`, `__sync_`: checks and code |
 | `vectors.sig` | vectors of GCC and Clang and `_Complex`: conversions, operators, built-in functions, and their code |
@@ -152,23 +158,24 @@ and the function has one step that reads and writes these registers. Without ope
 
 ## What is an error, and what is not right yet
 
-Errors that say "not supported": constructors and destructors whose body is a `try` block, coroutines, modules, `if consteval`, the built-in `<=>`, class
-template argument deduction, tuples in structured bindings, lists as ranges and for `auto`, explicit object
-parameters, class objects and functions with several overloads as template arguments, inherited constructor
-templates, `offsetof`, atomic arithmetic by built-in functions on more than 8 bytes, floating `max` and `min`,
-`?:` with a vector as its condition, `++` of vectors, elements named `.x`, `vector_size` that depends on a template
-parameter, division of complex integers, `__builtin_reduce_` of floats, the `__builtin_ia32_` functions, `asm goto`,
-operands of `asm` on the x87 stack or in two registers, flags as outputs, statement expressions, a
-pragma inside of a class, `__has_unique_object_representations`, defaults given to a function template before
-its definition, explicit specializations of member templates, explicit instantiations of variables, computed
-goto, classes with several `operator delete`, thunks of variadic functions, lists for classes with virtual
-bases. In constants: `new` and `delete`, `__builtin_bit_cast`, virtual bases, vectors and `_Complex`.
+Errors that say "not supported": coroutines, modules, explicit object parameters, class template arguments found for an
+aggregate without a guide or through an alias template, class objects and functions with several overloads as template
+arguments, atomic arithmetic by built-in functions on more than 8 bytes, `?:` with a vector as its condition, `++` of vectors,
+elements named `.x`, `vector_size` that depends on a template parameter, division of complex integers, `__builtin_reduce_` of
+floats, the `__builtin_ia32_` functions, `asm goto`, operands of `asm` on the x87 stack or in two registers, flags as outputs,
+defaults given to a function template before its definition, explicit specializations of member templates, explicit
+instantiations of variables, computed goto, classes with several `operator delete`, thunks of variadic functions, lists for
+classes with virtual bases, arithmetic on `_Float16`. In constants: `new` and `delete`, `__builtin_bit_cast`, virtual bases,
+vectors and `_Complex`.
 
 Differences without an error at the place:
 
 - Access (`private`, `protected`) is not checked.
 - Conversion function templates are not candidates.
-- Of two constrained templates neither is better, even if one constraint contains the other (ambiguous).
+- Names of constrained functions end in `Q` and a hash of the constraint's tokens, where other compilers write the
+  expression: objects of this front end fit each other, but not those of Clang or GCC for these functions.
+- `C... Ts` and `C auto n` are taken as a whole when constraints are compared.
+- A constructor whose parameters need members of the class other than aliases gives no deduction guide.
 - Signatures of redeclared templates with long dependent expressions may not be seen to be the same.
 - `decltype((x))` in a lambda that copies `x` lacks a const.
 - `__PRETTY_FUNCTION__` is only the name.
@@ -183,7 +190,8 @@ Differences without an error at the place:
 - The key function of a class is chosen when its vtable is needed: a function that is declared inline outside
   of the class later in the file still counts.
 - `::operator delete(p)` needs `<new>` or a declaration.
-- There is no debug information.
+- Debug information has the variables of all blocks of a function in one list; optimized code tells only of variables in
+  memory. CodeView is not written.
 - macOS: the function of a thread_local variable keeps no more registers than others. Clang's callers in other files
   expect that it does (`cxx_fast_tlscc`), so a thread_local variable with code cannot be shared with their objects.
 - Instances nest 400 deep, which needs a thread with a large stack.
@@ -194,15 +202,13 @@ Lines are estimates.
 
 | Work | Lines |
 |---|---|
-| `try` around the bodies of constructors and destructors | 150 |
-| Debug lines, then types and variables | 1200 |
-| Argument deduction for classes, deduction guides | 600 |
-| Order of constraints, `<=>`, tuple bindings, `auto` from lists, explicit object parameters, other refusals above | 2500 |
+| Explicit object parameters, class objects as template arguments, other refusals above | 1800 |
+| `new`, `__builtin_bit_cast`, vectors in constants | 600 |
 | Coroutines | 1500 |
 | Reading all of libc++ and its tests | 3000 changed |
 | Later: Microsoft ABI | 5000 |
 
-Next are `try` around those bodies and debug lines; libunwind can be the first library.
+Next is compiling libunwind, then libc++abi: nothing that they use is known to be refused, but that is from reading them.
 
 ## Tests
 

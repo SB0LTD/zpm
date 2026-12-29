@@ -24,7 +24,10 @@ const gen_unwind = @import("gen_unwind.sig");
 const vtable = @import("vtable.sig");
 const variadic = @import("variadic.sig");
 const atomics = @import("atomics.sig");
+const builtins = @import("builtins.sig");
 const vectors = @import("vectors.sig");
+const gen_stmt = @import("gen_stmt.sig");
+const bindings = @import("bindings.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -101,7 +104,15 @@ pub fn expr(l: *Lower, i: u32) Error!Value {
             return .none;
         },
         .va_arg => return variadic.next(l, i, &x),
-        .statement_expr => return l.no(i, "a statement as an expression is not supported yet"),
+        .statement_expr => {
+            const w = try gen_stmt.enter(l, i, &x);
+            var v: Value = .none;
+            if (x.a != none) if (u.types.kind(x.ty) == .void) try l.discard(x.a) else {
+                v = try l.expr(x.a);
+            };
+            try gen_stmt.exit(l, &w);
+            return v;
+        },
         else => return l.no(i, "code for this expression is not supported yet"),
     }
 }
@@ -116,7 +127,7 @@ pub fn integer(l: *Lower, ty: Type, v: u128) Error!Value {
         else => error.Unsupported,
     };
 }
-fn real(l: *Lower, ty: Type, v: f128) Error!Value {
+pub fn real(l: *Lower, ty: Type, v: f128) Error!Value {
     var b: [16]u8 = @splat(0);
     l.m.realBytes(&b, ty, v);
     switch (l.repOf(ty)) {
@@ -311,17 +322,14 @@ fn named(l: *Lower, i: u32, d: u32, ty: Type) Error!LVal {
             return .{ .ref = try l.variable(d), .ty = ty };
         },
         .binding => {
+            if (x.b == bindings.by_reference) return named(l, i, x.a, ty);
             const o = u.types.deref(u.decl(x.a).ty);
             const r = (try named(l, i, x.a, o)).ref;
             if (u.types.kind(o) == .array) return .{ .ref = at(r, @intCast(x.b * try l.sizeOf(u.types.node(o).a))), .ty = ty };
-            const class = u.classType(o) orelse return l.no(i, "a structured binding of this type is not supported yet");
-            var k: u32 = 0;
-            for (u.fieldsOf(class)) |f| {
-                if (u.decl(f).name == none) continue;
-                if (k == x.b) return through(l, try l.field(r, f), ty);
-                k += 1;
-            }
-            return l.no(i, "a structured binding of this type is not supported yet");
+            const class = u.classType(o) orelse return l.no(i, "this cannot be taken apart");
+            const from = bindings.holder(u, class);
+            const f = bindings.memberOf(u, from, x.b) orelse return l.no(i, "this cannot be taken apart");
+            return through(l, try l.field(try gen_virtual.related(l, r, class, from), f), ty);
         },
         else => return l.no(i, "code for this name is not supported yet"),
     }
@@ -942,12 +950,12 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) E
         },
         .__builtin_va_start, .__builtin_va_end, .__builtin_va_copy => return variadic.code(l, i, x, b),
         .__builtin_shufflevector, .__builtin_reduce_add, .__builtin_reduce_mul, .__builtin_reduce_and, .__builtin_reduce_or, .__builtin_reduce_xor, .__builtin_reduce_max, .__builtin_reduce_min => return vectors.builtinCode(l, x, b),
-        else => return try atomics.code(l, i, x, b, into) orelse l.no(i, "code for this built-in function is not supported yet"),
+        else => return if (builtins.has(b)) builtins.code(l, i, x, b) else try atomics.code(l, i, x, b, into) orelse l.no(i, "code for this built-in function is not supported yet"),
     }
 }
 
 /// A function of the C library with arguments and result as the tree has them.
-fn library(l: *Lower, x: *const Tree, name: []const u8, args: []const u32) Error!Value {
+pub fn library(l: *Lower, x: *const Tree, name: []const u8, args: []const u32) Error!Value {
     var values: [4]Value = undefined;
     var reps: [4]Rep = undefined;
     for (args, 0..) |a, k| {
@@ -957,13 +965,13 @@ fn library(l: *Lower, x: *const Tree, name: []const u8, args: []const u32) Error
     return l.callNamed(name, l.repOf(x.ty), values[0..args.len], reps[0..args.len]);
 }
 
-fn leadingZeros(l: *Lower, ty: Ty, v: V) Error!V {
+pub fn leadingZeros(l: *Lower, ty: Ty, v: V) Error!V {
     if (l.m.arch == .aarch64 or l.m.features.lzcnt) return l.un(.clz, ty, v);
     const text = if (ty == .i64) "\tbsrq %rax, %rax\n" else "\tbsrl %eax, %eax\n";
     const r = (try l.blob(text, &.{.{ v, Loc.gp(0) }}, .{ .ret = .{ .{ .ty = ty, .loc = Loc.gp(0) }, .{} } }))[0];
     return l.binc(.xor, ty, r, ty.bits() - 1);
 }
-fn bitCount(l: *Lower, ty: Ty, v: V) Error!V {
+pub fn bitCount(l: *Lower, ty: Ty, v: V) Error!V {
     if (l.m.arch == .aarch64 or l.m.features.popcnt) return l.un(.popcnt, ty, v);
     // Sums of pairs, of fours, of bytes, then all bytes at once.
     const fives: i64 = 0x5555_5555_5555_5555;

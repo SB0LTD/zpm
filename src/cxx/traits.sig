@@ -16,6 +16,7 @@ const template = @import("template.sig");
 const constant = @import("constant.sig");
 const convert = @import("convert.sig");
 const check = @import("check.sig");
+const constraints = @import("constraints.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -196,7 +197,18 @@ fn holds(p: *Parser, trait: Trait, as: []const types.Arg, where: u32) Error!bool
             const d = try classes.special(p, c, .default_constructor);
             return u.classOf(c).trivial_copy and d != none and u.funcOf(d).trivial and !u.funcOf(d).deleted;
         },
-        .__has_unique_object_representations => return p.failAt(where, "__has_unique_object_representations is not supported yet", none),
+        .__has_unique_object_representations => {
+            _ = try completeClass(p, a, where);
+            return try uniqueBits(p, a, where) != null;
+        },
+        .__reference_constructs_from_temporary, .__reference_converts_from_temporary => {
+            if (!t.isRef(a) or t.kind(b) == .void) return false;
+            const made = if (trait == .__reference_converts_from_temporary)
+                try quietly(p, try valueOf(p, b, where), a, .{}) orelse return false
+            else
+                try constructs(p, a, as[1..], where) orelse return false;
+            return bindsTemporary(p, made, !t.isRef(b) and t.kind(b) != .func);
+        },
         .__has_virtual_destructor => {
             if (k != .record) return false;
             const d = try classes.special(p, (try completeClass(p, a, where)).?, .destructor);
@@ -247,6 +259,56 @@ fn holds(p: *Parser, trait: Trait, as: []const types.Arg, where: u32) Error!bool
         },
         else => return p.failAt(where, "this trait is not supported yet", none),
     }
+}
+
+/// How many bits of a `ty` say what its value is, when all its bits do; otherwise null.
+fn uniqueBits(p: *Parser, ty: Type, where: u32) Error!?u64 {
+    const u = p.u;
+    const t = &u.types;
+    const size = 8 * (layout.sizeOf(u, ty, where) catch |e| return if (e == error.NoSpace) e else null).size;
+    switch (t.kind(ty)) {
+        .array => return if (try uniqueBits(p, t.node(ty).a, where) == null) null else size,
+        .pointer, .member_ptr => return size,
+        .enum_ => return size,
+        .record => {
+            const c = u.classType(ty).?;
+            const x = u.classOf(c).*;
+            if (!x.trivial_copy or x.polymorphic or x.nvbases != 0) return null;
+            var sum: u64 = 0;
+            for (0..x.nbases) |i| {
+                const of = u.basesOf(c)[i].class;
+                if (!u.classOf(of).empty) sum += try uniqueBits(p, u.decl(of).ty, where) orelse return null;
+            }
+            for (0..x.nfields) |i| {
+                const f = u.fieldsOf(c)[i];
+                const fty = u.decl(f).ty;
+                if (t.isRef(fty)) return null;
+                const field = u.fieldOf(f);
+                if (field.is_bits and u.decl(f).name == none) return null;
+                const n: u64 = if (field.is_bits) field.bits else try uniqueBits(p, fty, where) orelse return null;
+                if (x.key == .@"union") {
+                    if (n != size) return null;
+                } else sum += n;
+            }
+            return if (x.key == .@"union" or sum == size) size else null;
+        },
+        else => return if (t.isInteger(ty) and (t.kind(ty) == .bool or t.intBits(ty) == size)) size else null,
+    }
+}
+
+/// Whether the reference that `e` makes is bound to a temporary object. `plain`: the operand is one.
+fn bindsTemporary(p: *const Parser, e: u32, plain: bool) bool {
+    var i = e;
+    while (i != none) {
+        const x = p.u.tree(i);
+        switch (x.op) {
+            .materialize => return true,
+            .nothing => return plain,
+            .cast, .paren => i = x.a,
+            else => return false,
+        }
+    }
+    return false;
 }
 
 /// Whether function `f` promises not to throw.
@@ -346,8 +408,9 @@ pub fn traitType(p: *Parser) Error!Type {
     const where = p.loc();
     const trait = decls.traitAt(p).?;
     p.next();
-    const args = try arguments(p);
+    const args = if (trait.takesAngles()) try p.argumentList() else try arguments(p);
     if (t.argsDependent(args)) return t.traitOf(@backingInt(trait), args);
+    if (trait.takesAngles()) return byNumber(p, trait, args, where);
     const as = t.argsOf(args);
     if (as.len != 1 or as[0].kind != .type) return p.failAt(where, "this trait takes one type", none);
     const a = as[0].ty;
@@ -381,6 +444,30 @@ pub fn traitType(p: *Parser) Error!Type {
         },
         else => p.failAt(where, "this trait is not supported yet", none),
     };
+}
+
+/// `__make_integer_seq<S, T, 3>` is S<T, 0, 1, 2>; `__type_pack_element<1, A, B, C>` is B.
+fn byNumber(p: *Parser, trait: Trait, args: types.Args, where: u32) Error!Type {
+    const u = p.u;
+    const as = u.types.argsOf(args);
+    if (trait == .__type_pack_element) {
+        if (as.len == 0 or as[0].kind != .value) return p.failAt(where, "a number is expected here", none);
+        if (as[0].lo >= as.len - 1) return p.failAt(where, "there are not so many types", none);
+        const x = as[1 + @as(usize, @intCast(as[0].lo))];
+        if (x.kind != .type) return p.failAt(where, "a type is expected here", none);
+        return x.ty;
+    }
+    if (as.len != 3 or as[0].kind != .template or as[1].kind != .type or as[2].kind != .value) return p.failAt(where, "a template, an integer type and a number are expected here", none);
+    const of, const ty, const n = .{ as[0].x, as[1].ty.bare(), as[2].lo };
+    if (!u.types.isInteger(ty)) return p.failAt(where, "an integer type is expected here", none);
+    if (n > 1 << 20) return p.failAt(where, "this is too long for a sequence", none);
+    const mark = u.stack.len;
+    defer u.stack.len = mark;
+    try p.pushArg(.{ .kind = .type, .ty = ty });
+    for (0..@intCast(n)) |i| try p.pushArg(.{ .kind = .value, .ty = ty, .lo = i });
+    const list = try p.argsFromStack(mark);
+    if (u.decl(of).kind != .template) return p.failAt(where, "a class template is expected here", none);
+    return try template.typeFor(p, of, list, where) orelse p.failAt(where, "a class template is expected here", none);
 }
 
 fn removeCv(p: *Parser, ty: Type, c: bool, v: bool) Error!Type {
@@ -437,7 +524,7 @@ fn conjunction(p: *Parser, end: u32) Error!bool {
 }
 
 /// Where the atomic constraint at the current token ends: before `&&` or `||` outside of brackets.
-fn atomEnd(p: *Parser, end: u32) Error!u32 {
+pub fn atomEnd(p: *Parser, end: u32) Error!u32 {
     const start = p.pos;
     defer p.pos = start;
     while (p.pos < end) switch (p.kind()) {
@@ -577,11 +664,12 @@ pub fn conceptValue(p: *Parser, c: u32, args: types.Args, where: u32) Error!u32 
     return exprs.integer(p, where, @intFromBool(try conceptHolds(p, c, args, where)), .basic(.bool));
 }
 
-/// Of two templates that are otherwise equal the one with constraints is better. Whether one
-/// constraint contains the other is not worked out: then neither is.
-pub fn moreConstrained(p: *const Parser, a: u32, b: u32) Error!i8 {
+/// Of two templates that are otherwise equal the one with constraints is better, or the one whose
+/// constraints contain the other's.
+pub fn moreConstrained(p: *Parser, a: u32, b: u32) Error!i8 {
     const x = isConstrained(p, a);
     const y = isConstrained(p, b);
+    if (x and y) return constraints.compareTemplates(p, a, b);
     if (x == y) return 0;
     return if (x) 1 else -1;
 }

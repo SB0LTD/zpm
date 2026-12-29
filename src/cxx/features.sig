@@ -64,6 +64,8 @@ pub const Trait = enum(u8) {
     __is_nothrow_convertible,
     __is_same,
     __is_trivially_assignable,
+    __reference_constructs_from_temporary,
+    __reference_converts_from_temporary,
     // Of a type and the arguments of its constructor, to bool.
     __is_constructible,
     __is_nothrow_constructible,
@@ -87,9 +89,16 @@ pub const Trait = enum(u8) {
     __remove_reference_t,
     __remove_volatile,
     __underlying_type,
+    // To a type, with arguments in `<` and `>`.
+    __make_integer_seq,
+    __type_pack_element,
 
     pub fn givesType(t: Trait) bool {
         return @backingInt(t) >= @backingInt(Trait.__add_lvalue_reference);
+    }
+    /// Written like a template.
+    pub fn takesAngles(t: Trait) bool {
+        return t == .__make_integer_seq or t == .__type_pack_element;
     }
     /// How many arguments it takes; null: one or more.
     pub fn arity(t: Trait) ?u32 {
@@ -101,6 +110,8 @@ pub const Trait = enum(u8) {
             .__is_nothrow_convertible,
             .__is_same,
             .__is_trivially_assignable,
+            .__reference_constructs_from_temporary,
+            .__reference_converts_from_temporary,
             .__array_extent,
             => 2,
             .__is_constructible, .__is_nothrow_constructible, .__is_trivially_constructible => null,
@@ -230,7 +241,96 @@ pub const Builtin = enum(u8) {
     __builtin_reduce_xor,
     __builtin_reduce_max,
     __builtin_reduce_min,
+    // builtins.sig
+    /// One of `libraryFunction`.
+    library_function,
+    __builtin_bswap128,
+    __builtin_bswapg,
+    __builtin_clzg,
+    __builtin_ctzg,
+    __builtin_popcountg,
+    __builtin_eh_return_data_regno,
+    __builtin_fpclassify,
+    __builtin_isfinite,
+    __builtin_isgreater,
+    __builtin_isgreaterequal,
+    __builtin_isinf,
+    __builtin_isless,
+    __builtin_islessequal,
+    __builtin_islessgreater,
+    __builtin_isnan,
+    __builtin_isnormal,
+    __builtin_isunordered,
+    __builtin_nans,
+    __builtin_nansf,
+    __builtin_nansl,
+    __builtin_signbit,
+    __builtin_verbose_trap,
 };
+
+/// A function of the C library that has a second name with `__builtin_` in front. The signature is
+/// a letter for the result and one for each parameter: R `real`, D long double, i int, l long,
+/// L long long, z size_t, W wchar_t; the pointers s to const char, c to char, p to const void,
+/// w to const wchar_t, u to wchar_t, I to int, P to R.
+pub const LibraryFunction = struct {
+    name: []const u8,
+    signature: []const u8,
+    real: enum { double, float, ldouble } = .double,
+};
+
+/// Those with a variant for each floating point type.
+const real_functions = [_]struct { []const u8, []const u8 }{
+    .{ "RR", "acos acosh asin asinh atan atanh cbrt ceil cos cosh erf erfc exp exp2 expm1 fabs floor lgamma log log10 log1p log2 logb nearbyint rint round roundeven sin sinh sqrt tan tanh tgamma trunc" },
+    .{ "RRR", "atan2 copysign fdim fmax fmin fmod hypot nextafter pow remainder" },
+    .{ "RRRR", "fma" },
+    .{ "iR", "ilogb" },
+    .{ "lR", "lrint lround" },
+    .{ "LR", "llrint llround" },
+    .{ "RRi", "ldexp scalbn" },
+    .{ "RRl", "scalbln" },
+    .{ "RRI", "frexp" },
+    .{ "RRP", "modf" },
+    .{ "RRRI", "remquo" },
+    .{ "RRD", "nexttoward" },
+};
+const other_functions = [_]struct { []const u8, []const u8, []const u8 }{
+    .{ "abs", "ii", "abs" },
+    .{ "labs", "ll", "labs" },
+    .{ "llabs", "LL", "llabs" },
+    .{ "char_memchr", "csiz", "memchr" },
+    .{ "strcat", "ccs", "strcat" },
+    .{ "strchr", "csi", "strchr" },
+    .{ "strcmp", "iss", "strcmp" },
+    .{ "strcpy", "ccs", "strcpy" },
+    .{ "strncmp", "issz", "strncmp" },
+    .{ "strncpy", "ccsz", "strncpy" },
+    .{ "strpbrk", "css", "strpbrk" },
+    .{ "strrchr", "csi", "strrchr" },
+    .{ "strstr", "css", "strstr" },
+    .{ "wcscmp", "iww", "wcscmp" },
+    .{ "wcslen", "zw", "wcslen" },
+    .{ "wmemchr", "uwWz", "wmemchr" },
+    .{ "wmemcmp", "iwwz", "wmemcmp" },
+};
+
+pub fn libraryFunction(full: []const u8) ?LibraryFunction {
+    const name = std.mem.cutPrefix(u8, full, "__builtin_") orelse return null;
+    if (name.len == 0) return null;
+    for (other_functions) |f| if (std.mem.eql(u8, f[0], name)) return .{ .name = f[2], .signature = f[1] };
+    // `modf` is no variant of `mod`, and `modff` one of it: the whole name first.
+    for (0..2) |short| {
+        const stem = name[0 .. name.len - short];
+        const last = name[name.len - 1];
+        if (short == 1 and last != 'f' and last != 'l') return null;
+        for (real_functions) |f| {
+            var words = std.mem.tokenizeScalar(u8, f[1], ' ');
+            while (words.next()) |w| if (std.mem.eql(u8, w, stem)) {
+                return .{ .name = name, .signature = f[0], .real = if (short == 0) .double else if (last == 'f') .float else .ldouble };
+            };
+        }
+    }
+    return null;
+}
 
 /// Keywords that `__has_builtin` knows as well.
 const keyword_builtins = [_][]const u8{ "__builtin_bit_cast", "__builtin_convertvector", "__builtin_offsetof", "__builtin_va_arg" };
@@ -239,6 +339,7 @@ pub fn hasBuiltin(name: []const u8) bool {
     for (std.enums.values(Trait)) |t| if (std.mem.eql(u8, @tagName(t), name)) return true;
     for (std.enums.values(Builtin)) |t| if (std.mem.eql(u8, @tagName(t), name)) return true;
     for (keyword_builtins) |k| if (std.mem.eql(u8, k, name)) return true;
+    if (libraryFunction(name) != null) return true;
     return false;
 }
 
@@ -325,12 +426,14 @@ pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
         "constructor",
         "deprecated",
         "destructor",
+        "dllexport",
+        "dllimport",
         "fallthrough",
         "format",
+        "init_priority",
         "hot",
         "malloc",
         "may_alias",
-        "mode",
         "no_sanitize",
         "noinline",
         "nonnull",
@@ -377,7 +480,11 @@ pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
 test "answers" {
     const o: Options = .{ .exceptions = false };
     try std.testing.expect(hasBuiltin("__is_same") and hasBuiltin("__builtin_unreachable"));
-    try std.testing.expect(!hasBuiltin("__builtin_nothing"));
+    try std.testing.expect(!hasBuiltin("__builtin_nothing") and hasBuiltin("__builtin_sqrtl"));
+    try std.testing.expectEqualStrings("modff", libraryFunction("__builtin_modff").?.name);
+    try std.testing.expectEqualStrings("RRP", libraryFunction("__builtin_modff").?.signature);
+    try std.testing.expect(libraryFunction("__builtin_modf").?.real == .double and libraryFunction("__builtin_erff").?.real == .float);
+    try std.testing.expect(libraryFunction("__builtin_f") == null and libraryFunction("sqrt") == null);
     try std.testing.expect(!hasFeature(&o, "cxx_exceptions") and hasFeature(&o, "__cxx_attributes__") and hasFeature(&o, "cxx_lambdas"));
     try std.testing.expectEqual(@as(u32, 201907), hasAttribute("", "nodiscard"));
     try std.testing.expectEqual(@as(u32, 1), hasAttribute("_Clang", "__lifetimebound__"));

@@ -333,6 +333,17 @@ pub const Types = struct {
         };
     }
 
+    /// `auto` for the class template `template` without its arguments: guides.sig finds them.
+    pub fn classOf(s: *Types, template: u32) Error!Type {
+        return s.intern(.{ .kind = .auto, .b = template, .hi = 1 });
+    }
+    /// The template of such a type.
+    pub fn classToFind(s: *const Types, t: Type) ?u32 {
+        if (t == no_type) return null;
+        const n = s.node(t);
+        return if (n.kind == .auto and n.hi == 1) n.b else null;
+    }
+
     pub const Func = struct {
         variadic: bool = false,
         noexcept: bool = false,
