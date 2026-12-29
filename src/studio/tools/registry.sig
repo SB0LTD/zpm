@@ -195,6 +195,9 @@ const Checker = struct {
                 var it: json.Items = .init(kind);
                 while (it.next()) |one| fits = fits or isType(one, value);
             } else fits = isType(kind, value);
+            // Written as a list, but with a bracket or a quote too few.
+            const almost = value.len > 1 and value[0] == '"' and (value[1] == '[' or value[1] == '{') and (std.mem.eql(u8, kind, "\"array\"") or std.mem.eql(u8, kind, "\"object\""));
+            if (!fits and almost) return self.fail("\"{s}\" is not valid JSON of type {s}: look at its brackets, quotes and commas, and write it again whole.", .{ name, kind });
             if (!fits) return self.fail("\"{s}\" must be of type {s}.", .{ name, kind });
         }
         if (json.get(schema, "enum")) |choices| {
@@ -405,6 +408,7 @@ test "registry: arguments against the schema" {
     try testing.expect(mismatch(schema, "{\"path\":\"a\",\"edits\":[{\"old\":\"x\",\"new\":\"\"}]}", &out) == null);
     try testing.expectEqualStrings("\"path\" is missing.", mismatch(schema, "{\"edits\":[{\"old\":\"x\",\"new\":\"\"}]}", &out).?);
     try testing.expectEqualStrings("\"path\" must be of type \"string\".", mismatch(schema, "{\"path\":1,\"edits\":[]}", &out).?);
+    try testing.expect(std.mem.find(u8, mismatch(schema, "{\"path\":\"a\",\"edits\":\"[{}\"}", &out).?, "brackets") != null);
     try testing.expect(mismatch(schema, "{\"path\":\"a\",\"edits\":[]}", &out) != null);
     try testing.expect(mismatch(schema, "{\"path\":\"a\",\"edits\":[{\"old\":\"\",\"new\":\"\"}]}", &out) != null);
     try testing.expectEqualStrings("There is no argument \"extra\".", mismatch(schema, "{\"path\":\"a\",\"edits\":[{\"old\":\"x\",\"new\":\"\"}],\"extra\":1}", &out).?);
