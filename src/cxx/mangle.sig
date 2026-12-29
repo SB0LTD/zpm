@@ -14,6 +14,8 @@ const lex = @import("lex.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
 const features = @import("features.sig");
+const layout = @import("layout.sig");
+const constant_ = @import("constant.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -129,6 +131,15 @@ pub const Mangler = struct {
             .function => at_global and x.name == u.known.main,
             else => false,
         };
+    }
+
+    /// `_ZTA` and the value of the constexpr variable `d`, whose object is known: the name of an
+    /// object that is a template argument.
+    pub fn ofObject(m: *Mangler, d: u32) Error![]const u8 {
+        m.loc = m.u.decl(d).loc;
+        try m.put("_ZTA");
+        try m.objectArgument(d);
+        return m.out[0..m.len];
     }
 
     pub const Special = enum { vtable, vtt, typeinfo, typeinfo_name };
@@ -786,6 +797,7 @@ pub const Mangler = struct {
             .type => try m.typeName(a.ty),
             .value => try m.constant(a.ty, a.lo, a.hi),
             .address => {
+                if (u.types.kind(a.ty) == .record) return m.objectArgument(a.x);
                 const by_ref = u.types.isRef(a.ty);
                 if (a.lo != 0) return m.refuse("a template argument that points into an object is not supported");
                 if (!by_ref) try m.put("Xad");
@@ -864,6 +876,138 @@ pub const Mangler = struct {
             if (is_signed) try m.print("{d}", .{@abs(x)}) else try m.print("{d}", .{@as(u128, @bitCast(x))});
         }
         try m.put("E");
+    }
+
+    // ---- objects as template arguments ----
+
+    fn objectArgument(m: *Mangler, d: u32) Error!void {
+        const u = m.u;
+        const o = u.objects.at(u.decl(d).x).*;
+        try m.put("X");
+        try m.piece(u.constants.items[o.first..][0..o.n], u.decl(d).ty, 0);
+        try m.put("E");
+    }
+
+    /// Whether what lies in these bits of an object is zero.
+    fn isZero(cells: []const constant_.Cell, at: u64, bits: u64) bool {
+        for (cells) |c| {
+            if (c.at < at or c.at >= at + bits or !c.set) continue;
+            const zero = switch (c.value) {
+                .int => |n| n == 0,
+                // -0.0 is another value.
+                .real => |r| r == 0 and !std.math.signbit(r),
+                .address => |a| a.isNull(),
+                .nothing => true,
+            };
+            if (!zero) return false;
+        }
+        return true;
+    }
+
+    /// The bits a member takes in its class.
+    const Place = struct { ty: Type, at: u64, bits: u64 };
+    fn placeOf(m: *Mangler, class: u32, i: usize) Error!?Place {
+        const u = m.u;
+        const c = u.classOf(class).*;
+        if (i < c.nbases) {
+            const b = u.basesOf(class)[i];
+            return .{ .ty = b.ty, .at = b.offset * 8, .bits = (try layout.sizeOf(u, b.ty, m.loc)).size * 8 };
+        }
+        const d = u.fieldsOf(class)[i - c.nbases];
+        const f = u.fieldOf(d).*;
+        const ty = u.decl(d).ty;
+        // Bit-fields without a name are no members.
+        if (f.is_bits and u.decl(d).name == none) return null;
+        return .{ .ty = ty, .at = f.offset * 8 + f.bit, .bits = if (f.is_bits) f.bits else (try layout.sizeOf(u, u.types.deref(ty), m.loc)).size * 8 };
+    }
+
+    /// The value of the part of type `ty` that begins `at` bits from the start of the object.
+    fn piece(m: *Mangler, cells: []const constant_.Cell, ty: Type, at: u64) Error!void {
+        const u = m.u;
+        switch (u.types.kind(ty)) {
+            .array => {
+                const of = u.types.node(ty).a;
+                const bits = (try layout.sizeOf(u, of, m.loc)).size * 8;
+                try m.put("tl");
+                try m.typeName(ty.bare());
+                // Zeros at the end are left out.
+                var n = u.types.arrayLen(ty);
+                while (n > 0 and isZero(cells, at + (n - 1) * bits, bits)) n -= 1;
+                for (0..@intCast(n)) |i| try m.piece(cells, of, at + i * bits);
+            },
+            .record => {
+                const class = u.types.node(ty).b;
+                const c = u.classOf(class).*;
+                try m.put("tl");
+                try m.typeName(ty.bare());
+                var n: usize = c.nbases + c.nfields;
+                if (c.key == .@"union") {
+                    // The member that has a value.
+                    for (0..n) |i| {
+                        const q = try m.placeOf(class, i) orelse continue;
+                        const has = for (cells) |x| {
+                            if (x.set and x.at >= at + q.at and x.at < at + q.at + q.bits and isIn(u, q.ty, x.ty)) break true;
+                        } else false;
+                        if (!has or isZero(cells, at + q.at, q.bits)) continue;
+                        const name = u.decl(u.fieldsOf(class)[i]).name;
+                        if (name == none) return m.refuse("an object with an unnamed union as a template argument is not supported yet");
+                        try m.put("di");
+                        try m.source(u.text(name));
+                        try m.piece(cells, q.ty, at + q.at);
+                        break;
+                    }
+                    return m.put("E");
+                }
+                while (n > 0) : (n -= 1) {
+                    const q = try m.placeOf(class, n - 1) orelse continue;
+                    if (!isZero(cells, at + q.at, q.bits)) break;
+                }
+                for (0..n) |i| {
+                    const q = try m.placeOf(class, i) orelse continue;
+                    try m.piece(cells, q.ty, at + q.at);
+                }
+            },
+            else => {
+                const v: constant_.Value = for (cells) |c| {
+                    if (c.set and c.at == at and c.ty.sameBare(ty)) break c.value;
+                } else .nothing;
+                return m.scalar(ty, v);
+            },
+        }
+        return m.put("E");
+    }
+    /// Whether a number of type `ty` can be one of those in a `whole`.
+    fn isIn(u: *const Unit, whole: Type, ty: Type) bool {
+        return switch (u.types.kind(whole)) {
+            .array => isIn(u, u.types.node(whole).a, ty),
+            .record => true,
+            else => whole.sameBare(ty),
+        };
+    }
+
+    fn scalar(m: *Mangler, ty: Type, v: constant_.Value) Error!void {
+        const u = m.u;
+        switch (v) {
+            .nothing => return m.constant(ty, 0, 0),
+            .int => |n| {
+                const bits: u128 = @bitCast(n);
+                return m.constant(ty, @truncate(bits), @truncate(bits >> 64));
+            },
+            .real => |r| return m.constant(ty, switch (u.types.kind(ty)) {
+                .float16 => @as(u16, @bitCast(@as(f16, @floatCast(r)))),
+                .float => @as(u32, @bitCast(@as(f32, @floatCast(r)))),
+                .double => @as(u64, @bitCast(@as(f64, @floatCast(r)))),
+                else => 0,
+            }, 0),
+            .address => |a| {
+                if (a.isNull()) return m.constant(ty, 0, 0);
+                if (a.base != .decl or a.offset != 0) return m.refuse("an object with this address in it cannot be a template argument");
+                if (!u.types.isRef(ty)) try m.put("ad");
+                try m.put("L");
+                try m.linked(a.x);
+                return m.put("E");
+            },
+        }
     }
 
     // ---- expressions of dependent types ----

@@ -764,6 +764,11 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
             if (z.init_tokens.empty() and !y.init_tokens.empty() and defined) return p.failAt(d.loc, "default arguments of a function template that is defined later are not supported yet", none);
         }
         const before = o.defined and !isMemberSpecialization(p, outer);
+        // Said by the declaration in the class, and not again.
+        if (u.decl(o.pattern).flags.static) u.decl(f).flags.static = true;
+        if (u.funcOf(o.pattern).explicit) u.funcOf(f).explicit = true;
+        // A friend that is declared in its namespace now is found like others.
+        if (!s.flags.friend) u.decl(x).flags.hidden = false;
         try merge(p, x, h, outer, lexical, tokens, defined, d.loc);
         if (!before) {
             u.templateOf(x).pattern = f;
@@ -872,7 +877,8 @@ fn outside(p: *Parser, h: Header, start: u32) Error!void {
             p.next();
             if (p.at(.less) and try p.skipAngles() and p.at(.colon_colon) and candidate == none) candidate = at;
             if (!p.at(.colon_colon)) {
-                if (p.at(.l_paren) or p.at(.equal) or p.at(.semi) or p.at(.l_brace) or p.at(.l_square) or p.at(.colon)) {
+                const is_final = p.at(.ident) and p.token().sym == u.known.final and (p.peek(1) == .colon or p.peek(1) == .l_brace);
+                if (is_final or p.at(.l_paren) or p.at(.equal) or p.at(.semi) or p.at(.l_brace) or p.at(.l_square) or p.at(.colon)) {
                     name_at = candidate;
                     break;
                 }
@@ -1008,10 +1014,101 @@ pub fn argFromExpr(p: *Parser, e: u32) Error!Arg {
     const u = p.u;
     const x = u.tree(e).*;
     if (x.flags.dependent) return .{ .kind = .expr, .x = try sharedTree(p, e), .ty = x.ty, .lo = @intFromBool(x.flags.open_pack) };
-    if (u.types.kind(x.ty) == .overloaded) return p.failAt(x.loc, "the name of an overloaded function as a template argument is not supported yet", none);
-    if (u.types.kind(x.ty) == .record) return p.failAt(x.loc, "objects of classes as template arguments are not supported yet", none);
+    const waits: Arg = .{ .kind = .expr, .x = e, .ty = x.ty, .lo = Arg.pending };
+    if (u.types.kind(x.ty) == .overloaded or u.types.kind(x.ty) == .record or x.op == .string) return waits;
+    if (x.category == .lvalue and u.types.kind(x.ty) != .array and u.types.kind(x.ty) != .func) {
+        // A variable that is no constant can be what a reference is bound to.
+        u.log.quiet += 1;
+        defer u.log.quiet -= 1;
+        const v = readable(p, e) catch |err| {
+            if (err == error.NoSpace) return err;
+            const a = constant.value(p, e) catch |other| if (other == error.NoSpace) return other else @as(constant.Value, .nothing);
+            if (a == .address and a.address.base == .decl) return waits;
+            // Said aloud below.
+            return aloud(p, e);
+        };
+        return argFromValue(p, v, try u.types.decay(x.ty), x.loc);
+    }
     const v = try constant.value(p, try convert.rvalue(p, e));
     return argFromValue(p, v, try u.types.decay(x.ty), x.loc);
+}
+
+fn readable(p: *Parser, e: u32) Error!constant.Value {
+    return constant.value(p, try convert.rvalue(p, e));
+}
+/// The error that reading `e` is.
+fn aloud(p: *Parser, e: u32) Error!Arg {
+    const quiet = p.u.log.quiet;
+    p.u.log.quiet = quiet - 1;
+    defer p.u.log.quiet = quiet;
+    _ = try readable(p, e);
+    return p.failAt(p.u.tree(e).loc, "this is no constant", none);
+}
+
+/// The settled tree `e` for a parameter of type `to`: a converted constant. Null when it is none.
+fn argForType(p: *Parser, e: u32, to: Type) Error!?Arg {
+    const u = p.u;
+    const where = u.tree(e).loc;
+    u.log.quiet += 1;
+    defer u.log.quiet -= 1;
+    const refused = u.log.refused;
+    return convertedArg(p, e, to, where) catch |err| {
+        if (err == error.NoSpace) return err;
+        u.log.blame(refused);
+        return null;
+    };
+}
+fn convertedArg(p: *Parser, e: u32, to: Type, where: u32) Error!?Arg {
+    const u = p.u;
+    const t = &u.types;
+    var ty = to;
+    if (t.classToFind(ty) != null) {
+        ty = try guides.find(p, ty, &.{e}, .{}, where);
+    } else if (check.hasAuto(p, ty)) {
+        if (t.kind(u.tree(e).ty) == .overloaded) {
+            var o = e;
+            while (u.tree(o).op == .paren or u.tree(o).op == .unary) o = u.tree(o).a;
+            const f = u.tree(try check.single(p, o)).ty;
+            if (t.kind(f) != .func) return null;
+            ty = if (t.isRef(to)) try t.lref(f) else try t.pointer(f);
+        } else if (t.isRef(to)) {
+            if (u.tree(e).category != .lvalue) return null;
+            ty = try t.lref(u.tree(e).ty);
+        } else ty = try t.decay(u.tree(e).ty);
+    }
+    if (t.isDependent(ty)) return .{ .kind = .expr, .x = e, .ty = u.tree(e).ty, .lo = Arg.pending };
+    ty = try t.withoutCv(ty);
+    const c = try convert.into(p, e, ty, .{});
+    if (t.kind(ty) == .record) return try argFromObject(p, c, ty, where);
+    const v = try constant.value(p, c);
+    if (t.isRef(ty)) {
+        if (v != .address or v.address.base != .decl or v.address.offset != 0) return null;
+        return .{ .kind = .address, .ty = ty, .x = v.address.x };
+    }
+    return try argFromValue(p, v, ty, where);
+}
+
+/// The object that `e` makes, which every template with an equal argument shares: a variable with
+/// the value in its name.
+fn argFromObject(p: *Parser, e: u32, ty: Type, where: u32) Error!Arg {
+    const u = p.u;
+    const d = try u.declareUnnamed(.{
+        .kind = .variable,
+        .loc = where,
+        .scope = Unit.global,
+        .ty = try u.types.withCv(ty, true, false),
+        .init = e,
+        .flags = .{ .constexpr = true, .@"inline" = true, .defined = true },
+    });
+    _ = try constant.object(p, d);
+    var buf: [4096]u8 = undefined;
+    var m: mangle.Mangler = .init(u, &buf);
+    const name = try u.symbols.intern(try m.ofObject(d));
+    const old = u.named(Unit.global, name);
+    if (old != none) return .{ .kind = .address, .ty = ty, .x = old };
+    u.decl(d).name = name;
+    try u.makeVisible(Unit.global, name, d);
+    return .{ .kind = .address, .ty = ty, .x = d };
 }
 
 fn argFromValue(p: *Parser, v: constant.Value, ty: Type, where: u32) Error!Arg {
@@ -1092,8 +1189,8 @@ pub fn valueOfArg(p: *Parser, a: Arg, where: u32) Error!u32 {
         },
         .address => {
             const n = try check.nameOf(p, a.x, where);
-            if (u.types.isRef(a.ty)) return n;
             check.want(p, a.x);
+            if (u.types.isRef(a.ty) or u.types.kind(a.ty) == .record) return n;
             if (u.types.kind(u.decl(a.x).ty) == .array or u.types.kind(u.decl(a.x).ty) == .func) return convert.implicit(p, n, a.ty);
             return p.make(.{ .op = .unary, .sub = @backingInt(Kind.amp), .a = n, .ty = a.ty, .loc = where, .flags = .{ .checked = true } });
         },
@@ -1116,8 +1213,10 @@ fn fit(p: *Parser, q: unit.TemplateParam, a: Arg, scope: u32) Error!?Arg {
         .value => {},
     }
     if (a.kind != .value and a.kind != .address and a.kind != .expr) return null;
-    if (a.kind == .expr) return a;
+    if (a.kind == .expr and a.lo & Arg.pending == 0) return a;
     var ty = try decls.elsewhere(p, q.declaration, scope, Type, valueType);
+    if (a.kind == .expr) return argForType(p, a.x, ty);
+    if (u.types.classToFind(ty) != null and u.types.kind(a.ty) != .record) return argForType(p, try valueOfArg(p, a, u.tokens[q.declaration.start].loc), ty);
     if (check.hasAuto(p, ty)) ty = a.ty;
     if (u.types.isDependent(ty)) return a;
     ty = try u.types.withoutCv(ty);
@@ -1506,6 +1605,11 @@ pub fn functionFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!u32 {
     if (u.types.kind(d.ty) != .func) return p.failAt(where, "with these arguments '{s}' is no function", u.decl(t).name);
     // It is found through the template, friend or not.
     spec.flags.friend = false;
+    // The definition outside of the class does not repeat these.
+    if (x.pattern != none) {
+        if (u.decl(x.pattern).flags.static) spec.flags.static = true;
+        if (u.funcOf(x.pattern).explicit) spec.explicit = true;
+    }
     p.detached = t;
     const f = try decls.declareFunction(p, &spec, d, u.decl(t).flags.access);
     u.decl(f).args = args;
@@ -1655,7 +1759,15 @@ pub fn explicitInstantiation(p: *Parser, is_extern: bool) Error!void {
     if (s.ty == types.no_type and !p.at(.ident)) return p.fail("a function is expected here");
     const d = try decls.declarator(p, if (s.ty == types.no_type) .basic(.void) else s.ty, .named);
     try p.expect(.semi);
-    if (u.types.kind(d.ty) != .func) return if (is_extern) {} else p.failAt(d.loc, "explicit instantiations of variables are not supported yet", none);
+    if (u.types.kind(d.ty) != .func) {
+        if (is_extern) return;
+        var v = d.name.decl;
+        if (v != none and u.decl(v).kind == .template and d.name.args != none) v = try variableFor(p, v, d.name.args, d.loc);
+        if (v == none or u.decl(v).kind != .variable) return p.failAt(d.loc, "no template '{s}' makes this variable", d.name.sym);
+        if (u.memberOf(v)) |c| try defineMembers(p, c);
+        u.decl(v).flags.used = true;
+        return;
+    }
     const f = try functionOfTemplate(p, &d, d.ty) orelse return p.failAt(d.loc, "no template '{s}' makes this function", d.name.sym);
     if (!is_extern) check.want(p, f);
 }

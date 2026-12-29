@@ -625,7 +625,11 @@ pub const Parser = struct {
                 .kw_decltype => {
                     if (n.qualified) return p.fail("a name is expected after '::'");
                     n.as_type = try decls.decltypeSpecifier(p);
-                    if (!p.at(.colon_colon)) return p.fail("'::' is expected after decltype");
+                    if (!p.at(.colon_colon)) {
+                        // A base class can be written like this.
+                        if (how.want_type) return n;
+                        return p.fail("'::' is expected after decltype");
+                    }
                     try p.enter(&n);
                     continue;
                 },

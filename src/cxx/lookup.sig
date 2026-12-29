@@ -259,11 +259,11 @@ pub fn unqualified(u: *Unit, from: u32, name: Sym, limit: u32, filter: Filter) E
         var l = x.links;
         while (l != none) : (l = u.links.at(l).next) {
             const k = u.links.at(l).*;
-            if (!k.inline_child) try addDirective(u, &directives, &nd, k.scope, s);
+            if (k.inline_child) try addInner(u, &directives, &nd, k.scope) else try addDirective(u, &directives, &nd, k.scope, s);
         }
         var found = if (is_space) try withInline(u, s, name, limit, filter, f.mark) else try direct(u, s, name, limit, filter, f.mark);
         if (is_space) for (directives[0..nd]) |d| {
-            if (d.at == s and try withInline(u, d.space, name, limit, filter, f.mark)) found = true;
+            if ((d.at == s or isInlineIn(u, d.at, s)) and try withInline(u, d.space, name, limit, filter, f.mark)) found = true;
         };
         if (found) {
             f.ambiguous = isMixed(u, f.items(u));
@@ -272,6 +272,25 @@ pub fn unqualified(u: *Unit, from: u32, name: Sym, limit: u32, filter: Filter) E
     }
     f.scope = none;
     return f;
+}
+
+/// Directives and unnamed namespaces inside inline namespace `space`: their names are seen from around it too.
+fn addInner(u: *const Unit, list: *[64]Directive, n: *u32, space: u32) Error!void {
+    var l = u.scope(space).links;
+    while (l != none) : (l = u.links.at(l).next) {
+        const k = u.links.at(l).*;
+        if (k.inline_child) try addInner(u, list, n, k.scope) else try addDirective(u, list, n, k.scope, space);
+    }
+}
+
+/// Whether namespace `s` can be reached from `inner` through the ends of inline namespaces only.
+fn isInlineIn(u: *const Unit, inner: u32, s: u32) bool {
+    var x = inner;
+    while (u.scope(x).is_inline) {
+        x = u.namespaceAround(u.scope(x).parent);
+        if (x == s) return true;
+    }
+    return false;
 }
 
 fn addDirective(u: *const Unit, list: *[64]Directive, n: *u32, space: u32, from: u32) Error!void {

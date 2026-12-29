@@ -1422,6 +1422,8 @@ pub const Runner = struct {
                 const v = r.eval(args[0]) catch |e| return if (e == error.NoSpace) e else .{ .int = 0 };
                 return .{ .int = @intFromBool(v == .int or v == .real) };
             },
+            // The same as an ordinary use of the memory: nothing is promised here.
+            .__builtin_assume_dereferenceable => return .nothing,
             .__builtin_expect, .__builtin_launder, .__builtin_assume_aligned => return r.eval(args[0]),
             .__builtin_addressof => return r.eval(args[0]),
             .__builtin_unreachable, .__builtin_trap, .__builtin_abort => return r.fail(i, "the end of what is allowed is reached in this constant"),

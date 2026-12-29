@@ -964,6 +964,8 @@ fn matching(l: *Lower, i: u32, f: u32, of: Type, array: bool) Error!?u32 {
     const ps = u.types.params_of(u.decl(f).ty);
     const class = u.memberOf(f);
     if (class == null and ps.len == 1) return none;
+    // `operator new(size_t, std::align_val_t)`: the global one that is told the alignment.
+    if (class == null and ps.len == 2 and u.types.kind(ps[1]) == .enum_ and u.decl(u.types.node(ps[1]).b).name == u.known.align_val_t) return none;
     const mark = u.stack.len;
     defer u.stack.len = mark;
     const name = try u.symbols.intern(if (array) "operator delete[]" else "operator delete");

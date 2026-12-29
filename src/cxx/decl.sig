@@ -171,6 +171,11 @@ pub fn attributes(p: *Parser, a: *Attributes) Error!void {
             p.next();
             try p.expect(.l_paren);
             if (try tryTypeId(p, .paren)) |t| {
+                if (p.u.types.isDependent(t)) {
+                    try p.expect(.r_paren);
+                    continue;
+                }
+                if (p.u.classType(p.u.types.cvOf(t))) |c| try template.complete(p, c, p.loc());
                 a.alignment = @max(a.alignment, (try layout.sizeOf(p.u, t, p.loc())).alignment);
             } else try alignment(p, a);
             try p.expect(.r_paren);
@@ -931,7 +936,8 @@ fn suffixes(p: *Parser, d: *Declarator, mode: Mode, near: bool) Error!void {
         },
         .l_paren => {
             // `T x(1)` is a variable; `T x(int)`, `T x()` a function.
-            if (near and mode != .abstract and d.name.sym != none and d.name.special == .plain and !try atParameters(p, d.name.scope)) return;
+            // There are no variables of type void: what is wrong with its parameters is said then.
+            if (near and mode != .abstract and d.name.sym != none and d.name.special == .plain and u.types.kind(d.ty) != .void and !try atParameters(p, d.name.scope)) return;
             try functionSuffix(p, d);
         },
         else => {},
@@ -946,7 +952,12 @@ fn atParameters(p: *Parser, of: u32) Error!bool {
     if (of != none) p.scope = try inside(p, p.scope, of);
     p.next();
     if (p.at(.r_paren) or p.at(.ellipsis)) return true;
-    if (p.at(.kw_this) or (p.at(.l_square) and p.peek(1) == .l_square)) return true;
+    if (p.at(.kw_this)) {
+        // `T x(this)` is a variable, `f(this T x)` a function.
+        p.next();
+        return atType(p);
+    }
+    if (p.at(.l_square) and p.peek(1) == .l_square) return true;
     // No expression begins with an attribute of GCC.
     if (p.at(.kw_auto) or p.at(.kw___attribute__)) return true;
     if (!try atType(p)) return false;
@@ -1189,7 +1200,7 @@ pub fn skipConstraint(p: *Parser) Error!void {
             while (true) {
                 if (p.at(.less) and any) {
                     if (!try p.skipAngles()) return p.fail("'>' is missing");
-                } else if (p.at(.ident) or p.at(.colon_colon) or p.at(.kw_template) or p.at(.kw_true) or p.at(.kw_false) or p.at(.number)) {
+                } else if (p.at(.ident) or p.at(.colon_colon) or (p.at(.kw_template) and p.u.tokens[p.pos - 1].kind == .colon_colon) or p.at(.kw_true) or p.at(.kw_false) or p.at(.number)) {
                     // Two names in a row: the second belongs to the declaration.
                     if (p.at(.ident) and any and p.u.tokens[p.pos - 1].kind != .colon_colon and p.u.tokens[p.pos - 1].kind != .kw_template) break;
                     p.next();
@@ -2184,6 +2195,11 @@ pub fn initializer(p: *Parser, v: u32) Error!void {
     const d = u.decl(v);
     if (form == .none and d.flags.@"extern") return;
     if (form == .none and u.memberOf(v) != null and p.class != none) return;
+    if (form == .none and u.memberOf(v) != null and d.flags.static and d.flags.defined and !d.flags.outside) {
+        // `const int A::n;`: the value stands in the class.
+        d.flags.outside = true;
+        return;
+    }
     if (d.flags.defined) return p.failAt(where, "'{s}' is defined twice", d.name);
     if (p.isDependentTree(e) or u.types.isDependent(d.ty)) {
         d.init = e;

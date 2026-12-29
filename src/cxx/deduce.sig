@@ -504,11 +504,10 @@ fn explicit(d: *Deduced, t: u32, written: types.Args) Error!bool {
     const u = d.p.u;
     const x = u.templateOf(t).*;
     const as = u.types.argsOf(written);
-    for (as, 0..) |a, i| {
-        const last: u32 = if (x.nparams == 0) return false else x.nparams - 1;
-        const k: u32 = @min(@as(u32, @intCast(i)), last);
+    var k: u32 = 0;
+    for (as) |a| {
+        if (k >= x.nparams) return false;
         const q = u.template_params.at(x.params + k).*;
-        if (i > last and !q.pack) return false;
         const fits = switch (q.kind) {
             .type => a.kind == .type,
             .template => a.kind == .template,
@@ -516,8 +515,7 @@ fn explicit(d: *Deduced, t: u32, written: types.Args) Error!bool {
         };
         if (!fits) return false;
         if (q.pack) {
-            // A pack in the middle takes the rest too.
-            if (k != last) return false;
+            // A pack takes the rest, wherever it stands: those behind it have defaults or are deduced.
             if (d.nitems == d.items.len) return error.NoSpace;
             d.items[d.nitems] = .{ .param = k, .arg = a };
             d.nitems += 1;
@@ -525,6 +523,7 @@ fn explicit(d: *Deduced, t: u32, written: types.Args) Error!bool {
         } else {
             d.known[k] = a;
             d.written |= @as(u64, 1) << @intCast(k);
+            k += 1;
         }
     }
     return true;

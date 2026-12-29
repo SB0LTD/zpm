@@ -164,12 +164,11 @@ and the function has one step that reads and writes these registers. Without ope
 ## What is an error, and what is not right yet
 
 Errors that say "not supported": coroutines, modules, explicit object parameters, class template arguments found through an
-alias template, class objects and functions with several overloads as template
-arguments, atomic arithmetic by built-in functions on more than 8 bytes, `?:` with a vector as its condition, `++` of vectors,
+alias template, constant variables as arguments for parameters that are references, objects with an unnamed union or with
+addresses of parts as template arguments, atomic arithmetic by built-in functions on more than 8 bytes, `?:` with a vector as its condition, `++` of vectors,
 elements named `.x`, `vector_size` that depends on a template parameter, division of complex integers, `__builtin_reduce_` of
 floats, the `__builtin_ia32_` functions, `asm goto`, operands of `asm` on the x87 stack or in two registers, flags as outputs,
-defaults given to a function template before its definition, explicit
-instantiations of variables, computed goto, classes with several `operator delete`, thunks of variadic functions, lists for
+defaults given to a function template before its definition, computed goto, classes with several `operator delete`, thunks of variadic functions, lists for
 classes with virtual bases, arithmetic on `_Float16`. In constants: `new` and `delete`, `__builtin_bit_cast`, virtual bases,
 vectors and `_Complex`.
 
@@ -194,7 +193,6 @@ Differences without an error at the place:
 - A returned variable is moved, not made in its last place.
 - The key function of a class is chosen when its vtable is needed: a function that is declared inline outside
   of the class later in the file still counts.
-- `::operator delete(p)` needs `<new>` or a declaration.
 - Debug information has the variables of all blocks of a function in one list; optimized code tells only of variables in
   memory. CodeView is not written.
 - macOS: the function of a thread_local variable keeps no more registers than others. Clang's callers in other files
@@ -207,7 +205,7 @@ Lines are estimates.
 
 | Work | Lines |
 |---|---|
-| Explicit object parameters, class objects as template arguments, other refusals above | 1800 |
+| Explicit object parameters, other refusals above | 1500 |
 | `new`, `__builtin_bit_cast`, vectors in constants | 600 |
 | Coroutines | 1500 |
 | Reading all of libc++ and its tests | 3000 changed |

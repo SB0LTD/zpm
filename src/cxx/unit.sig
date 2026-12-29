@@ -90,7 +90,9 @@ pub const DeclFlags = packed struct(u32) {
     visibility: Visibility = .none,
     /// `Unit.linkages` has more to say about it.
     linkage: bool = false,
-    _: u3 = 0,
+    /// A static member with its value in the class that is defined outside of it too.
+    outside: bool = false,
+    _: u2 = 0,
 };
 
 pub const Visibility = enum(u2) {

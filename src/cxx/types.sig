@@ -159,13 +159,16 @@ pub const Arg = struct {
         template,
         /// Several arguments: the list `x`.
         pack,
-        /// An expression that depends on parameters: the node `x`.
+        /// An expression that depends on parameters: the node `x`. Or, with `pending` in `lo`, one that
+        /// needs the type of the parameter to mean something: functions with one name, an object.
         expr,
     },
     ty: Type = no_type,
     x: u32 = none,
     lo: u64 = 0,
     hi: u64 = 0,
+
+    pub const pending: u64 = 2;
 };
 
 /// A list of template arguments, each list once: equal lists have equal numbers. 0 is the empty one.
@@ -472,7 +475,7 @@ pub const Types = struct {
     pub fn argDependent(s: *const Types, x: Arg) bool {
         return switch (x.kind) {
             .type => s.node(x.ty).dependent,
-            .expr => true,
+            .expr => x.lo & Arg.pending == 0,
             .pack => s.argsDependent(x.x),
             else => false,
         };

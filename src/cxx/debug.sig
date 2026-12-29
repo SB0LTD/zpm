@@ -896,7 +896,7 @@ fn writeArgs(u: *const unit.Unit, w: *Writer, list: types.Args, first: *bool, de
                     try w.print("{d}", .{a.lo});
                     continue;
                 }
-                if (!u.types.isRef(a.ty)) try w.writeByte('&');
+                if (!u.types.isRef(a.ty) and u.types.kind(a.ty) != .record) try w.writeByte('&');
                 try writeOwner(u, w, u.decl(a.x).scope, true, depth);
                 try writeName(u, w, a.x, depth);
             },

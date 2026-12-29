@@ -813,7 +813,9 @@ fn nameTree(p: *Parser, n: *const parser.Name, address: bool) Error!u32 {
         // The arguments of a call can still bring a function in.
         // Built-in functions are in no namespace, but may be written as if they were in the global one.
         const own = n.qualified and std.mem.startsWith(u8, u.text(n.sym), "__builtin_") and features.hasBuiltin(u.text(n.sym));
-        if (p.at(.l_paren) and (!n.qualified or own)) return p.make(.{ .op = .overloads, .a = none, .b = n.args, .c = n.sym, .ty = .basic(.overloaded), .loc = where });
+        // operator new and delete are there without a declaration.
+        const always = n.op == .kw_new or n.op == .kw_delete;
+        if (p.at(.l_paren) and (!n.qualified or own or always)) return p.make(.{ .op = .overloads, .a = none, .b = n.args, .c = n.sym, .ty = .basic(.overloaded), .loc = where });
         return p.failAt(where, "'{s}' is not declared", n.sym);
     }
     const concept = decls.conceptOf(p, n);
@@ -835,8 +837,13 @@ fn nameTree(p: *Parser, n: *const parser.Name, address: bool) Error!u32 {
     var d = n.decl;
     switch (u.decl(d).kind) {
         // Only `&C::m` is a pointer to a member: `&m` is where the member of this object is.
-        .field => if (!(address and n.qualified) and p.this_type != types.no_type) {
-            return memberTree(p, try thisTree(p, where), n, true, where);
+        .field => {
+            if (check.unnamedVariable(u, u.memberOf(d).?)) |v| {
+                // Of an unnamed union that is a variable.
+                const whole = if (try lambdas.variable(p, v, where)) |e| e else try p.over(.name, where, &.{}, .{ .op = .name, .a = v, .ty = u.decl(v).ty, .category = .lvalue });
+                return p.over(.member, where, &.{whole}, .{ .op = .member, .a = whole, .b = d });
+            }
+            if (!(address and n.qualified) and p.this_type != types.no_type) return memberTree(p, try thisTree(p, where), n, true, where);
         },
         .template => {
             // `pair(1, 2)`

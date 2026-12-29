@@ -231,3 +231,125 @@ test "a guide of the program goes before the others" {
         \\int main() { auto p = pair{f(1), f(2)}; one o{5}; const int c = 3; auto q = pair{c, 'x'}; static_assert(__is_same(decltype(q), pair<int, char>)); return p.second == 2 && o.t == 5 && q.first == 3 ? 0 : 1; }
     , &.{});
 }
+
+test "static members with a value in the class that are defined outside of it" {
+    try runs(
+        \\template <class T> struct text { typedef unsigned long size_type; static const size_type npos = -1; static constexpr int width = 4; };
+        \\template <class T> const typename text<T>::size_type text<T>::npos;
+        \\template <class T> constexpr int text<T>::width;
+        \\template const text<char>::size_type text<char>::npos;
+        \\struct plain { static const int n = 3; static constexpr int m = 5; };
+        \\const int plain::n;
+        \\constexpr int plain::m;
+        \\const int *at(const int &r) { return &r; }
+        \\int main() { const unsigned long *p = &text<char>::npos; return *p == ~0ul && *at(plain::n) == 3 && *at(plain::m) == 5 && *at(text<int>::width) == 4 ? 0 : 1; }
+    , &.{});
+    try refused("struct A { static const int n = 3; }; const int A::n; const int A::n; int main() { return 0; }", "defined twice");
+}
+
+test "bases by decltype, and written arguments around a pack" {
+    try runs(
+        \\struct yes { static constexpr bool value = true; }; struct no { static constexpr bool value = false; };
+        \\template <class T> yes test(int, typename T::type * = 0); template <class T> no test(...);
+        \\template <class T> struct has : decltype(test<T>(0)) {};
+        \\struct with { typedef int type; };
+        \\template <class... Ts, int N = 7> constexpr int count() { return sizeof...(Ts) * 10 + N; }
+        \\int main() { return has<with>::value && !has<int>::value && count<int, char>() == 27 && count<>() == 7 ? 0 : 1; }
+    , &.{});
+}
+
+test "explicit conversions to the class that is made, and lists that are assigned" {
+    try runs(
+        \\struct days { int n; explicit constexpr days(int n) : n(n) {} };
+        \\struct date { int y; explicit constexpr operator days() const { return days(y * 365); } };
+        \\struct pair { int a, b; };
+        \\int main() { date d{2}; auto x = days{d}; days y(d); auto z = static_cast<days>(d); pair p{1, 2}; p = {3, 4}; int s = p.a * 10 + p.b; p = {}; return x.n == 730 && y.n == 730 && z.n == 730 && s == 34 && p.a == 0 && p.b == 0 ? 0 : 1; }
+    , &.{});
+    try refused("struct A {}; struct B { explicit operator A() const { return A(); } }; int main() { B b; A a = b; return 0; }", "");
+}
+
+test "members of unnamed unions that are variables" {
+    try runs(
+        \\struct A { int n; int f(int x) { union { int i; unsigned char c[4]; }; i = x; c[0] = 9; n = i; return i; } };
+        \\int g(int x) { union { int i; struct { short lo, hi; }; }; i = x; return lo + hi; }
+        \\int main() { A a{0}; return a.f(256) == 265 && a.n == 265 && g(0x20001) == 3 ? 0 : 1; }
+    , &.{});
+}
+
+test "definitions outside of the class do not repeat static" {
+    try runs(
+        \\template <class T> struct space { static int find(int n); template <class U> static int each(U u); template <class U> struct in; T t; };
+        \\template <class T> int space<T>::find(int n) { return n + each('a'); }
+        \\template <class T> template <class U> int space<T>::each(U u) { return sizeof(T) + sizeof(u); }
+        \\template <class T> template <class U> struct space<T>::in final { U u; T t; };
+        \\struct plain { template <class U> static int f(U u); }; template <class U> int plain::f(U u) { return u + 1; }
+        \\int main() { space<int>::in<char> i{'a', 3}; return space<int>::find(1) == 6 && plain::f(4) == 5 && i.t == 3 ? 0 : 1; }
+    , &.{});
+}
+
+test "names of inline and unnamed namespaces, and variables made from this" {
+    try runs(
+        \\namespace lib { inline namespace v1 { namespace { enum order { relaxed, acquire = 2 }; } } int f() { return acquire; } }
+        \\struct part; struct whole { int n; int f(); };
+        \\struct part { whole *w; part(whole *w) : w(w) {} int get() { return w->n; } };
+        \\int whole::f() { part p(this); return p.get(); }
+        \\int main() { whole w{4}; return lib::f() == 2 && w.f() == 4 ? 0 : 1; }
+    , &.{});
+}
+
+test "constructors of abstract classes that call another, and alignas of a class" {
+    try runs(
+        \\struct node { int k; node(int k, int) : k(k) {} node(int k) : node(k + 1, 0) {} virtual int f() = 0; };
+        \\struct leaf : node { leaf() : node(1) {} int f() override { return k; } };
+        \\template <class T> struct alignas(16) wide { T t; };
+        \\template <class T> struct room { alignas(wide<T>) char bytes[sizeof(wide<T>)]; };
+        \\int main() { leaf l; node &n = l; return n.f() == 2 && alignof(room<int>) == 16 ? 0 : 1; }
+    , &.{});
+}
+
+test "operator new and delete that nobody declares" {
+    try runs(
+        \\namespace std { enum class align_val_t : unsigned long {}; }
+        \\struct alignas(64) line { int n; line() : n(3) {} };
+        \\int main() {
+        \\    void *a = ::operator new(8); ::operator delete(a);
+        \\    void *b = __builtin_operator_new(8, std::align_val_t(64)); bool good = (unsigned long)b % 64 == 0; __builtin_operator_delete(b, std::align_val_t(64));
+        \\    line *l = new line[2]; good = good && (unsigned long)l % 64 == 0 && l[1].n == 3; delete[] l;
+        \\    int x = 4; __builtin_assume_dereferenceable(&x, sizeof x);
+        \\    return good && x == 4 ? 0 : 1;
+        \\}
+    , &.{});
+}
+
+test "objects of classes as template arguments" {
+    try runs(
+        \\struct point { int x, y; constexpr point(int x, int y) : x(x), y(y) {} constexpr point operator+(point o) const { return point(x + o.x, y + o.y); } };
+        \\template <point P> struct at { static constexpr int sum = P.x + P.y; int get() { const point &r = P; return r.x; } };
+        \\template <point P> int id() { static int n; return ++n; }
+        \\template <class T> struct box { T t; constexpr box(T t) : t(t) {} };
+        \\template <box B> constexpr auto open() { return B.t; }
+        \\template <auto V> constexpr int first() { return V.x; }
+        \\int main() {
+        \\    static_assert(__is_same(at<point(1, 2)>, at<point(0, 1) + point(1, 1)>));
+        \\    static_assert(!__is_same(at<point(1, 2)>, at<point(2, 1)>));
+        \\    id<point(1, 0)>(); id<point{1, 0}>();
+        \\    return at<point(1, 2)>::sum == 3 && at<point(5, 2)>().get() == 5 && id<point(1, 0)>() == 3 && id<point(0, 0)>() == 1 && open<7>() == 7 && first<point(8, 1)>() == 8 ? 0 : 1;
+        \\}
+    , &.{});
+    try refused("struct A { int n; constexpr A(int n) : n(n) {} }; template <A a> struct B {}; int v; B<A(v)> b; int main() { return 0; }", "");
+}
+
+test "overloaded functions and references to variables as template arguments" {
+    try runs(
+        \\struct lock { int n; };
+        \\int twice(int x) { return 2 * x; } long twice(long x) { return 3 * x; }
+        \\template <class T> T same(T t) { return t; }
+        \\template <int (*F)(int)> int call(int x) { return F(x); }
+        \\template <class T, T (*F)(T)> struct user { static T run(T t) { return F(t); } };
+        \\template <class T> struct global { static T instance; }; template <class T> T global<T>::instance = {5};
+        \\template <class T, T &R> struct guard { static int get() { return ++R.n; } };
+        \\int count = 1;
+        \\template <int &R> void add() { R += 2; }
+        \\int main() { add<count>(); return call<twice>(4) == 8 && user<long, twice>::run(4) == 12 && call<same>(6) == 6 && guard<lock, global<lock>::instance>::get() == 6 && global<lock>::instance.n == 6 && count == 3 ? 0 : 1; }
+    , &.{});
+}

@@ -128,6 +128,7 @@ pub const Builtin = enum(u8) {
     __builtin_alloca,
     __builtin_assume,
     __builtin_assume_aligned,
+    __builtin_assume_dereferenceable,
     __builtin_bswap16,
     __builtin_bswap32,
     __builtin_bswap64,

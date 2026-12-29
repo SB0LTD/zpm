@@ -921,7 +921,7 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) E
             for (args[1..]) |a| try l.discard(a);
             return v;
         },
-        .__builtin_prefetch => {
+        .__builtin_prefetch, .__builtin_assume_dereferenceable => {
             for (args) |a| try l.discard(a);
             return .none;
         },

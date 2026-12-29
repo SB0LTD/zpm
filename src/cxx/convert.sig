@@ -481,7 +481,9 @@ pub fn compare(p: *Parser, a: *const Conv, b: *const Conv) i8 {
     if (a.init_list != b.init_list and a.rank != .bad and b.rank != .bad) return if (a.init_list) 1 else -1;
     if (a.rank != b.rank) return if (@backingInt(a.rank) < @backingInt(b.rank)) 1 else -1;
     if (a.rank == .user) {
-        if (a.by != b.by or a.by == none) return 0;
+        if (a.by != b.by) return 0;
+        // `x = {1, 2}` of an aggregate: a copy and a move are made from the same object.
+        if (a.by == none and (a.to == types.no_type or b.to == types.no_type or !t.deref(a.to).sameBare(t.deref(b.to)))) return 0;
         if (a.then != b.then) return if (@backingInt(a.then) < @backingInt(b.then)) 1 else -1;
     }
     if (a.to_bool != b.to_bool) return if (b.to_bool) 1 else -1;
@@ -560,6 +562,8 @@ pub const Call = struct {
     how: How = .{},
     /// Constructors: explicit ones are left out.
     no_explicit: bool = false,
+    /// `T(x)`, `T{x}`: explicit conversion functions of x that give a T count too, [over.match.copy].
+    direct: bool = false,
     /// More candidates that are no declarations: check.sig's built-in operators. One conversion per
     /// argument in `Parser.convs` from here, `args.len` each.
     builtin: u32 = none,
@@ -584,6 +588,15 @@ fn takes(p: *const Parser, f: u32, n: usize) bool {
         if (u.decl(x).init_tokens.empty() and u.decl(x).init == none) return false;
     };
     return true;
+}
+
+/// Whether constructor `f` copies or moves an object, to be made from `e` of another class first.
+fn fromOther(p: *const Parser, f: u32, to: Type, e: u32) bool {
+    const u = p.u;
+    const own = u.memberOf(f) orelse return false;
+    if (u.funcOf(f).role != .constructor or !u.types.isRef(to)) return false;
+    const c = u.classType(u.tree(e).ty) orelse return false;
+    return c != own and u.classType(u.types.deref(to)) == own;
 }
 
 pub fn choose(p: *Parser, c: Call) Error!Result {
@@ -619,7 +632,8 @@ pub fn choose(p: *Parser, c: Call) Error!Result {
         _ = try p.convs.add(object);
         for (c.args, 0..) |a, i| {
             const params = u.types.params_of(u.decl(f).ty);
-            const one: Conv = if (!good) .{} else if (i < params.len) try sequence(p, a, params[i], c.how) else .{ .rank = .ellipsis };
+            const how: How = if (c.direct and c.args.len == 1 and i < params.len and fromOther(p, f, params[i], a)) .{ .user = c.how.user, .explicit = true } else c.how;
+            const one: Conv = if (!good) .{} else if (i < params.len) try sequence(p, a, params[i], how) else .{ .rank = .ellipsis };
             good = good and one.good();
             _ = try p.convs.add(one);
         }
@@ -802,7 +816,7 @@ fn chooseConstructor(p: *Parser, class: u32, args: []const u32, how: Constructin
     defer u.stack.len = mark;
     var d = u.named(u.decl(class).inner, try decls.constructorName(p));
     while (d != none) : (d = u.decl(d).next) _ = try u.stack.add(d);
-    var c: Call = .{ .candidates = u.stack.from(mark), .args = args, .where = where, .how = .{ .user = !how.nested or args.len > 1 }, .no_explicit = !how.explicit };
+    var c: Call = .{ .candidates = u.stack.from(mark), .args = args, .where = where, .how = .{ .user = !how.nested or args.len > 1 }, .no_explicit = !how.explicit, .direct = how.explicit };
     if (how.braces and args.len != 0) {
         // Those that take a std::initializer_list come first, with the whole list.
         const lists = u.stack.len;
@@ -875,6 +889,10 @@ fn constructed(p: *Parser, f: u32, ty: Type, args: []const u32, where: u32, how:
         }
     };
     if (braces) for (args, 0..) |a, i| if (i < ps.len) try refuseNarrowing(p, a, u.types.params_of(u.decl(f).ty)[i]);
+    if (how.explicit and args.len == 1 and ps.len != 0 and fromOther(p, f, ps[0], args[0])) {
+        const other = try into(p, args[0], ps[0], .{ .explicit = true });
+        return finish(p, f, ty, try arguments(p, f, u.decl(f).ty, &.{other}, where), where, false);
+    }
     // [dcl.init.general]: zero first, unless the program wrote the constructor.
     const zeroed = args.len == 0 and (braces or how.value) and u.funcOf(f).synthesized and u.funcOf(f).defaulted;
     return finish(p, f, ty, try arguments(p, f, u.decl(f).ty, args, where), where, zeroed);

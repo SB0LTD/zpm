@@ -464,6 +464,22 @@ fn unnamedField(u: *const unit.Unit, own: u32) ?u32 {
     return null;
 }
 
+/// The variable without a name that is the unnamed union `class`, or has it in it; null: a class has it.
+pub fn unnamedVariable(u: *const unit.Unit, class: u32) ?u32 {
+    var own = class;
+    while (u.decl(own).flags.anonymous) {
+        var i = own + 1;
+        while (i < u.decls.len) : (i += 1) {
+            const d = u.decl(i);
+            if (d.flags.anonymous and (d.kind == .field or d.kind == .variable) and u.classType(d.ty) == own) break;
+        }
+        if (i == u.decls.len) return null;
+        if (u.decl(i).kind == .variable) return i;
+        own = u.memberOf(i) orelse return null;
+    }
+    return null;
+}
+
 /// The object `e` of class `from`, or the unnamed union in it that has the class `own`.
 fn throughUnnamed(p: *Parser, e: u32, y: *Tree, own: u32) Error!u32 {
     const u = p.u;
@@ -1181,6 +1197,7 @@ fn callByName(p: *Parser, x: *const Tree, f: *const Tree, args: []const u32, bar
         };
         try lookup.byArguments(u, f.c, ts[0..args.len], mark);
     }
+    if (isAllocation(u.text(f.c)) and (u.stack.len == mark or u.memberOf(u.stack.items[mark]) == null)) try withImplicit(p, f.c, mark);
     if (u.stack.len == mark) {
         if (std.meta.stringToEnum(features.Builtin, u.text(f.c))) |b| return builtin(p, x, b, args);
         if (try builtins.libraryCall(p, x, f.c, args)) |y| return y;
@@ -1212,10 +1229,21 @@ fn builtin(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32) E
     const text = try t.pointer(try t.withCv(.basic(.char), true, false));
     const size = try sizeType(p);
     const int = Type.basic(.int);
+    if ((b == .__builtin_operator_new or b == .__builtin_operator_delete) and args.len > 1) {
+        // With an alignment or a size: one of the global functions.
+        const spelled = try u.symbols.intern(if (b == .__builtin_operator_new) "operator new" else "operator delete");
+        const mark = u.stack.len;
+        defer u.stack.len = mark;
+        _ = try lookup.inNamespace(u, unit.Unit.global, spelled, p.limit, .any);
+        try withImplicit(p, spelled, mark);
+        const d = try convert_.resolve(p, .{ .candidates = u.stack.from(mark), .args = args, .where = x.loc }, spelled);
+        return callFunction(p, d, args, x.loc);
+    }
     const s: Of = switch (b) {
         .__builtin_abort, .__builtin_trap, .__builtin_unreachable => Of.make(.basic(.void), &.{}),
         .__builtin_alloca => Of.make(void_ptr, &.{size}),
         .__builtin_assume => Of.make(.basic(.void), &.{.basic(.bool)}),
+        .__builtin_assume_dereferenceable => Of.make(.basic(.void), &.{ const_void_ptr, size }),
         .__builtin_bswap16 => Of.make(.basic(.ushort), &.{.basic(.ushort)}),
         .__builtin_bswap32 => Of.make(.basic(.uint), &.{.basic(.uint)}),
         .__builtin_bswap64 => Of.make(try t.makeUnsigned(differenceType(p)), &.{size}),
@@ -1523,6 +1551,62 @@ fn allocationFunctions(p: *Parser, spelled: []const u8, c: ?u32, is_global: bool
     _ = try lookup.inNamespace(u, unit.Unit.global, s, p.limit, .any);
 }
 
+fn isAllocation(s: []const u8) bool {
+    for ([_][]const u8{ "operator new", "operator new[]", "operator delete", "operator delete[]" }) |x| {
+        if (std.mem.eql(u8, s, x)) return true;
+    }
+    return false;
+}
+
+/// The global operator new or delete `sym` that every program has, [basic.stc.dynamic]: what nobody
+/// has declared is declared now. All of them are candidates behind those from `mark` on.
+fn withImplicit(p: *Parser, sym: Sym, mark: u32) Error!void {
+    const u = p.u;
+    const spelled = u.text(sym);
+    const is_new = std.mem.startsWith(u8, spelled, "operator new");
+    const size = try sizeType(p);
+    const memory = try u.types.pointer(.basic(.void));
+    const a = if (u.std_scope == none) none else u.named(u.std_scope, u.known.align_val_t);
+    const alignment: Type = if (a == none) types.no_type else u.decl(a).ty;
+    const Signature = struct { n: usize, params: [3]Type };
+    const first = if (is_new) size else memory;
+    const forms = [_]Signature{
+        .{ .n = 1, .params = .{ first, size, size } },
+        .{ .n = 2, .params = .{ first, alignment, size } },
+        .{ .n = 2, .params = .{ first, size, size } },
+        .{ .n = 3, .params = .{ first, size, alignment } },
+    };
+    // Only what gives memory back can be told the size.
+    for (forms[0..if (is_new) 2 else forms.len]) |*k| {
+        const params = k.params[0..k.n];
+        if (std.mem.indexOfScalar(Type, params, types.no_type) != null) continue;
+        var d = u.named(unit.Unit.global, sym);
+        while (d != none) : (d = u.decl(d).next) {
+            if (u.decl(d).kind == .function and std.mem.eql(Type, u.types.params_of(u.decl(d).ty), params)) break;
+        }
+        if (d == none) {
+            const scope = try u.newScope(.function, unit.Unit.global, none);
+            const l = u.extra.len;
+            for (params, 0..) |ty, i| _ = try u.extra.add(try u.declare(.{ .kind = .parameter, .scope = scope, .ty = ty, .a = @intCast(i) }));
+            d = try u.newFunction(.{
+                .kind = .function,
+                .name = sym,
+                .scope = unit.Unit.global,
+                .inner = scope,
+                .ty = try u.types.func(if (is_new) memory else .basic(.void), params, .{ .noexcept = !is_new }),
+            }, .{
+                .role = .operator,
+                .op = if (is_new) .kw_new else .kw_delete,
+                .array = std.mem.endsWith(u8, spelled, "[]"),
+                .params = l,
+                .nparams = @intCast(params.len),
+            });
+            u.scope(scope).decl = d;
+        }
+        if (std.mem.indexOfScalar(u32, u.stack.from(mark), d) == null) _ = try u.stack.add(d);
+    }
+}
+
 fn new(p: *Parser, x: *const Tree) Error!Tree {
     const u = p.u;
     const t = &u.types;
@@ -1556,6 +1640,7 @@ fn new(p: *Parser, x: *const Tree) Error!Tree {
     const mark = u.stack.len;
     defer u.stack.len = mark;
     try allocationFunctions(p, if (array) "operator new[]" else "operator new", class, x.flags.alt);
+    if (z.alignment > 16 and (u.stack.len == mark or u.memberOf(u.stack.items[mark]) == null)) try withImplicit(p, try u.symbols.intern(if (array) "operator new[]" else "operator new"), mark);
     const n = u.stack.len;
     if (n == mark or (u.list(x.b).len == 0 and z.alignment <= 16 and onlyPlacement(u, u.stack.from(mark)))) {
         // Declared by nobody: the plain one is known to the compiler; others need <new>.
@@ -1575,6 +1660,11 @@ fn new(p: *Parser, x: *const Tree) Error!Tree {
             k = 2;
         }
         for (placed, args[k..][0..placed.len]) |a, *b| b.* = a;
+        // [expr.new]: one of a class may know nothing of alignments.
+        if (k == 2 and try convert_.choose(p, .{ .candidates = u.stack.from(mark), .args = args[0 .. 2 + placed.len], .where = x.loc }) == .none) {
+            for (placed, args[1..][0..placed.len]) |a, *b| b.* = a;
+            k = 1;
+        }
         const f = try convert_.resolve(p, .{ .candidates = u.stack.from(mark), .args = args[0 .. k + placed.len], .where = x.loc }, u.decl(u.stack.items[mark]).name);
         // `b` becomes the call; the size of an array is put in by the lowering.
         const c = try p.make(try callFunction(p, f, args[0 .. k + placed.len], x.loc));
@@ -2267,7 +2357,7 @@ fn memberInit(c: *Written, p: *Parser) Error!void {
         const x = u.tree(e).*;
         try settleList(p, x.b);
         const args = u.list(x.b);
-        e = try convert_.construct(p, ty.bare(), args, .{ .braces = x.flags.braces, .explicit = true, .value = args.len == 0, .base = target != c.class }, where);
+        e = try convert_.construct(p, ty.bare(), args, .{ .braces = x.flags.braces, .explicit = true, .value = args.len == 0, .base = true }, where);
     } else try settle(p, e);
     if (u.decl(target).kind == .field) while (u.memberOf(target).? != c.class) {
         // A member of an unnamed union or class: a list for that with only this value.

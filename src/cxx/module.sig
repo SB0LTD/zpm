@@ -822,8 +822,8 @@ pub const Module = struct {
             return if (f == .once) .once else .local;
         }
         if (m.insideFunction(o)) return .once;
-        // `static const int n = 3;` in a class, wherever the definition is.
-        if (x.kind == .variable and x.flags.defined and x.flags.static) return if (x.init != none and u.types.cvOf(x.ty).is_const and u.types.isScalar(u.types.cvOf(x.ty))) .once else .external;
+        // `static const int n = 3;` in a class whose definition is elsewhere.
+        if (x.kind == .variable and x.flags.defined and x.flags.static) return if (!x.flags.outside and x.init != none and u.types.cvOf(x.ty).is_const and u.types.isScalar(u.types.cvOf(x.ty))) .once else .external;
         return .external;
     }
     pub fn insideFunction(m: *const Module, d: u32) bool {
@@ -1005,7 +1005,7 @@ pub const Module = struct {
                 if (x.flags.used) return m.need(try m.variableOf(d));
                 // Members of templates only when they are used.
                 if (m.isTemplated(d)) return;
-                if (try m.bindingOf(d) != .external and !lower.needsDestroying(u, x.ty) and try m.startOf(d) != .dynamic) return;
+                if (try m.bindingOf(d) != .external and !x.flags.outside and !lower.needsDestroying(u, x.ty) and try m.startOf(d) != .dynamic) return;
                 try m.need(try m.variableOf(d));
             },
             else => {},
