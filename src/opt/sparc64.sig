@@ -344,7 +344,7 @@ fn adds(x: i64) bool {
 /// Every address and constant becomes one an instruction can hold, and what the processor
 /// does not have becomes what it has.
 fn legal(f: *Func, conf: Config) Error!void {
-    if (conf.small()) try halves(f);
+    if (conf.small()) try doubleParams(f);
     for (f.rpo[0..f.nr]) |b| {
         var known: Known = .{};
         var v = f.blocks[b].first;
@@ -472,7 +472,7 @@ fn doubles(f: *Func, v: V) Error!void {
     }
 }
 /// The same for this function's own parameters: two of 32 bits each, and behind all of them the f64.
-fn halves(f: *Func) Error!void {
+fn doubleParams(f: *Func) Error!void {
     if (f.nr == 0) return;
     var last: V = none;
     var v = f.blocks[f.rpo[0]].first;
@@ -494,7 +494,7 @@ fn halves(f: *Func) Error!void {
         i.from = .i32;
         i.a = low;
         i.b = high;
-        i.aux = 0;
+        i.aux = none;
         if (end == none) f.linkLast(f.rpo[0], v) else f.linkBefore(end, v);
     }
 }
