@@ -49,7 +49,7 @@ pub fn sizeOf(u: *Unit, t: Type, loc: u32) Error!Size {
             const n = std.math.ceilPowerOfTwoAssert(u32, @intCast(e.size));
             return .{ .size = n, .alignment = @max(e.alignment, n) };
         },
-        .vector, .complex => return u.fail(loc, "this type is not supported as an element", none),
+        .vector, .complex => return u.fail(loc, "a vector or complex number of this type is not supported", none),
         else => return u.fail(loc, "the size of this type is not known", none),
     }
 }

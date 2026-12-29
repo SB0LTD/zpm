@@ -39,6 +39,8 @@ pub const gen_unwind = @import("gen_unwind.sig");
 pub const landing = @import("landing.sig");
 pub const variadic = @import("variadic.sig");
 pub const atomics = @import("atomics.sig");
+pub const vectors = @import("vectors.sig");
+pub const inline_asm = @import("inline_asm.sig");
 
 test {
     _ = base;
@@ -77,6 +79,8 @@ test {
     _ = landing;
     _ = variadic;
     _ = atomics;
+    _ = vectors;
+    _ = inline_asm;
     _ = @import("pp_test.sig");
     _ = @import("parse_test.sig");
     _ = @import("run_test.sig");

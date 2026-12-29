@@ -220,10 +220,20 @@ pub const Builtin = enum(u8) {
     __sync_lock_release,
     __sync_synchronize,
     __sync_swap,
+    // vectors.sig
+    __builtin_complex,
+    __builtin_shufflevector,
+    __builtin_reduce_add,
+    __builtin_reduce_mul,
+    __builtin_reduce_and,
+    __builtin_reduce_or,
+    __builtin_reduce_xor,
+    __builtin_reduce_max,
+    __builtin_reduce_min,
 };
 
 /// Keywords that `__has_builtin` knows as well.
-const keyword_builtins = [_][]const u8{ "__builtin_bit_cast", "__builtin_offsetof", "__builtin_va_arg" };
+const keyword_builtins = [_][]const u8{ "__builtin_bit_cast", "__builtin_convertvector", "__builtin_offsetof", "__builtin_va_arg" };
 
 pub fn hasBuiltin(name: []const u8) bool {
     for (std.enums.values(Trait)) |t| if (std.mem.eql(u8, @tagName(t), name)) return true;
@@ -343,6 +353,7 @@ pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
         "acquire_shared_capability",
         "capability",
         "exclude_from_explicit_instantiation",
+        "ext_vector_type",
         "internal_linkage",
         "lifetimebound",
         "no_specializations",

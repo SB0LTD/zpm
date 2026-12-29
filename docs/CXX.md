@@ -80,6 +80,8 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `landing.sig` | the tables of the personality function, as text |
 | `variadic.sig` | `va_list`, `va_start`, `va_arg`, `va_copy`: checks and code |
 | `atomics.sig` | `_Atomic(T)` and the built-in functions `__c11_atomic_`, `__atomic_`, `__sync_`: checks and code |
+| `vectors.sig` | vectors of GCC and Clang and `_Complex`: conversions, operators, built-in functions, and their code |
+| `inline_asm.sig` | `asm` in and outside of functions: constraints, registers, the text for `src/assembler` |
 
 Use: `pp.Preprocessor.run`, `unit.Unit.init` with its tokens, `parser.Parser.init`,
 `decl.translationUnit`. The program is good when `log.errors` is 0; `parse_test.sig` shows it. Then
@@ -137,20 +139,30 @@ promise that there is no code. More at the top of `module.sig`.
 **Atomic operations** on 1, 2, 4 and 8 bytes are instructions, all others calls of `__atomic_load`, `__atomic_store`,
 `__atomic_exchange` and `__atomic_compare_exchange`; `__atomic_always_lock_free` says the same. All are sequentially
 consistent, except relaxed and release stores. An `_Atomic` class of at most 16 bytes is as large as a power of two, and
-the bytes behind its value are zero.
+the bytes behind its value are zero. `++x` and `x += 1` of an `_Atomic` object are one step and give the new value, not
+the variable: reading it again could give what somebody else wrote.
+
+**Vectors and `_Complex`** stay in memory between operations, and a vector is worked on element by element; joining them
+is left to the optimizer. Integers in vectors wrap around. A vector of bool (`ext_vector_type`) has one bit for each
+element. The product of complex numbers is computed in place and by `__muldc3` only when both halves are no numbers;
+quotients come from `__divdc3`. Static variables of these types with a value get it when the program starts.
+
+**Inline assembly**: the operands get registers in `inline_asm.sig`, the text is filled in by `assembler.inline_asm.expand`,
+and the function has one step that reads and writes these registers. Without operands the text goes out as it is.
 
 ## What is an error, and what is not right yet
 
-Errors that say "not supported": constructors and destructors whose body is a `try` block, coroutines, inline
-assembly, modules, `if consteval`, the built-in `<=>`, class
+Errors that say "not supported": constructors and destructors whose body is a `try` block, coroutines, modules, `if consteval`, the built-in `<=>`, class
 template argument deduction, tuples in structured bindings, lists as ranges and for `auto`, explicit object
 parameters, class objects and functions with several overloads as template arguments, inherited constructor
-templates, `offsetof`, `++` and compound assignment of `_Atomic` objects, atomic arithmetic on more than 8 bytes, floating
-`max` and `min`, operators of vectors, `_Complex` parts, statement expressions, a
+templates, `offsetof`, atomic arithmetic by built-in functions on more than 8 bytes, floating `max` and `min`,
+`?:` with a vector as its condition, `++` of vectors, elements named `.x`, `vector_size` that depends on a template
+parameter, division of complex integers, `__builtin_reduce_` of floats, the `__builtin_ia32_` functions, `asm goto`,
+operands of `asm` on the x87 stack or in two registers, flags as outputs, statement expressions, a
 pragma inside of a class, `__has_unique_object_representations`, defaults given to a function template before
 its definition, explicit specializations of member templates, explicit instantiations of variables, computed
 goto, classes with several `operator delete`, thunks of variadic functions, lists for classes with virtual
-bases. In constants: `new` and `delete`, `__builtin_bit_cast`, virtual bases.
+bases. In constants: `new` and `delete`, `__builtin_bit_cast`, virtual bases, vectors and `_Complex`.
 
 Differences without an error at the place:
 
@@ -183,7 +195,6 @@ Lines are estimates.
 | Work | Lines |
 |---|---|
 | `try` around the bodies of constructors and destructors | 150 |
-| Vectors, `_Complex`, inline assembly | 1000 |
 | Debug lines, then types and variables | 1200 |
 | Argument deduction for classes, deduction guides | 600 |
 | Order of constraints, `<=>`, tuple bindings, `auto` from lists, explicit object parameters, other refusals above | 2500 |
@@ -191,7 +202,7 @@ Lines are estimates.
 | Reading all of libc++ and its tests | 3000 changed |
 | Later: Microsoft ABI | 5000 |
 
-Next is inline assembly and what stands with it; then libunwind can be the first library.
+Next are `try` around those bodies and debug lines; libunwind can be the first library.
 
 ## Tests
 

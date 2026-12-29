@@ -297,6 +297,8 @@ pub const Template = struct {
     nparams: u32 = 0,
     /// What stands after `template <...>`: read again with the arguments put in.
     tokens: Range = .{},
+    /// Of an alias: attributes that change its type.
+    attributes: Range = .{},
     requires: Range = .{},
     /// The declaration with its dependent types: for deduction and mangling.
     pattern: u32 = none,
@@ -446,7 +448,9 @@ pub const Op = enum(u8) {
     asm_stmt,
 };
 
-pub const CastKind = enum(u8) { c_style, functional, static, dynamic, constant, reinterpret, bit, implicit };
+pub const CastKind = enum(u8) { c_style, functional, static, dynamic, constant, reinterpret, bit, implicit,
+    /// `__builtin_convertvector`: of a vector element by element.
+    lanes };
 
 pub const TreeFlags = packed struct(u8) {
     arrow: bool = false,
@@ -550,6 +554,9 @@ pub const Unit = struct {
     /// Names the compiler looks for itself.
     known: Known,
     std_scope: u32 = none,
+    /// `asm` outside of functions: string trees, each with the next one in `c`.
+    first_asm: u32 = none,
+    last_asm: u32 = none,
     /// What `va_list` is; variadic.sig.
     va_list: Type = types.no_type,
 

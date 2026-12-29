@@ -41,6 +41,7 @@ const check = @import("check.sig");
 const vtable = @import("vtable.sig");
 const tables = @import("tables.sig");
 const lower = @import("lower.sig");
+const vectors = @import("vectors.sig");
 const gen_unwind = @import("gen_unwind.sig");
 
 const none = base.none;
@@ -826,6 +827,13 @@ pub const Module = struct {
     // ---- the file ----
 
     pub fn run(m: *Module, backend: anytype) Error!void {
+        var text = m.u.first_asm;
+        while (text != none) {
+            const x = m.u.tree(text).*;
+            if (m.out == null) return m.fail(x.loc, "asm outside of functions needs an assembler, which is not supported here", none);
+            try m.print("\t.text\n{s}\n", .{m.u.strings.items[x.a..][0..x.b]});
+            text = x.c;
+        }
         m.roots() catch |e| if (e != error.Invalid) return e else {
             m.failed = true;
         };
@@ -933,7 +941,8 @@ pub const Module = struct {
         return switch (x.op) {
             .int => x.value == 0 and x.a == 0 and x.b == 0,
             .braced => blk: {
-                if (u.types.kind(x.ty) != .array or !m.isZero(x.c)) break :blk false;
+                if (u.types.kind(x.ty) != .array and !vectors.isWide(&u.types, x.ty)) break :blk false;
+                if (!m.isZero(x.c)) break :blk false;
                 for (u.list(x.b)) |k| if (!m.isZero(k)) break :blk false;
                 break :blk true;
             },

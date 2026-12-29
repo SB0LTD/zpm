@@ -612,7 +612,12 @@ pub const Mangler = struct {
                 try m.typeName(n.a);
             },
             .vector => {
-                try m.print("Dv{d}_", .{n.b});
+                // One of another kind of vector has the same name.
+                if (n.flags.by_expr) {
+                    try m.put("Dv_");
+                    try m.expression(n.b);
+                    try m.put("_");
+                } else try m.print("Dv{d}_", .{n.b});
                 try m.typeName(n.a);
             },
             .member_ptr => {
@@ -922,6 +927,7 @@ pub const Mangler = struct {
                     .constant => "cc",
                     .reinterpret => "rc",
                     .bit => return m.refuse("__builtin_bit_cast in a signature is not supported"),
+                    .lanes => return m.refuse("__builtin_convertvector in a signature is not supported"),
                     else => "cv",
                 });
                 try m.typeName(e.ty);
@@ -1201,7 +1207,7 @@ test "types" {
     try b.expectType("PDoFvPFviES0_E", try t.pointer(try t.func(@"void", &.{ try t.pointer(try t.func(@"void", &.{int}, .{})), try t.pointer(try t.func(@"void", &.{int}, .{})) }, .{ .noexcept = true })));
     try b.expectType("A3_A4_i", try t.array(try t.array(int, 4), 3));
     try b.expectType("RA5_Kc", try t.lref(try t.withCv(try t.array(char, 5), true, false)));
-    try b.expectType("Dv4_f", try t.vector(.basic(.float), 4));
+    try b.expectType("Dv4_f", try t.vector(.basic(.float), 4, false));
     try b.expectType("DB7_", try t.bitInt(7, false));
     try b.expectType("PVKi", try t.pointer(try t.withCv(int, true, true)));
 }

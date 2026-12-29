@@ -8,6 +8,7 @@ const unit = @import("unit.sig");
 const parser = @import("parser.sig");
 const decls = @import("decl.sig");
 const exprs = @import("expr.sig");
+const inline_asm = @import("inline_asm.sig");
 const template = @import("template.sig");
 const classes = @import("class.sig");
 const check = @import("check.sig");
@@ -368,7 +369,7 @@ pub fn statement(p: *Parser) Error!u32 {
             return p.make(.{ .op = .goto, .a = l, .loc = where });
         },
         .kw_try => return tryStatement(p),
-        .kw_asm => return p.unsupported("inline assembly is not supported yet"),
+        .kw_asm => return inline_asm.statement(p),
         .kw_co_return => return p.unsupported("coroutines are not supported yet"),
         .kw___label__ => return p.unsupported("__label__ is not supported"),
         .pragma => {

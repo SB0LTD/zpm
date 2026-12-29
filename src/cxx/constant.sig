@@ -9,6 +9,7 @@ const lex = @import("lex.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
 const layout = @import("layout.sig");
+const vectors = @import("vectors.sig");
 const features = @import("features.sig");
 const parser = @import("parser.sig");
 const exprs = @import("expr.sig");
@@ -776,6 +777,8 @@ const Runner = struct {
         try r.step(i);
         const t = u.tree(i).*;
         if (t.flags.dependent) return r.fail(i, "this value depends on a template parameter");
+        if (t.category == .prvalue and vectors.isWide(&u.types, t.ty)) return r.fail(i, "this type in a constant is not supported yet");
+        if (t.op == .postfix or (t.op == .assign and t.category == .prvalue)) if (u.types.kind(u.tree(t.a).ty) == .atomic) return r.fail(i, "changing an _Atomic object in a constant is not supported yet");
         const is_object = u.types.kind(t.ty) == .record or u.types.kind(t.ty) == .array;
         if (is_object and t.category == .prvalue and t.op != .paren and t.op != .throw) {
             const at = try r.newLocal(t.loc, none, t.ty);
@@ -982,6 +985,7 @@ const Runner = struct {
             .amp, .star => return if (v == .address) v else r.fail(i, "this is no constant"),
             .plus_plus, .minus_minus => {
                 const ty = u.tree(t.a).ty;
+                if (u.types.kind(ty) == .atomic) return r.fail(i, "changing an _Atomic object in a constant is not supported yet");
                 const old = try r.load(t.a, v, ty);
                 try r.store(i, v, ty, try r.stepped(i, old, ty, k == .plus_plus));
                 return v;

@@ -475,7 +475,7 @@ fn isConstant(p: *Parser, d: u32) Error!bool {
 /// a generic one known.
 pub fn head(p: *Parser, s: *decls.Spec, d: *decls.Declarator) Error!void {
     const where = p.loc();
-    s.* = .{ .loc = where, .ty = .basic(.auto) };
+    s.* = .{ .loc = where, .ty = .basic(.auto), .attributes = .{} };
     d.* = .{ .ty = .basic(.auto), .loc = where, .closure = .{} };
     d.name = .{ .loc = where, .sym = try p.u.symbols.intern("operator()"), .special = .operator, .op = .l_paren };
     try decls.attributes(p, &s.attributes);

@@ -160,6 +160,21 @@ pub fn number(text: []const u8, long_double: u32) Error!Number {
     return n;
 }
 
+/// The suffix of an imaginary number without its `i` or `j`: "", "f", "l"; null: it is none.
+pub fn withoutI(suffix: []const u8) ?[]const u8 {
+    const isI = struct {
+        fn is(c: u8) bool {
+            return switch (c) {
+                'i', 'I', 'j', 'J' => true,
+                else => false,
+            };
+        }
+    }.is;
+    if (suffix.len == 0 or suffix.len > 2) return null;
+    const rest = if (isI(suffix[0])) suffix[1..] else if (isI(suffix[suffix.len - 1])) suffix[0 .. suffix.len - 1] else return null;
+    return if (rest.len == 0 or eqlLower(rest, "f") or eqlLower(rest, "l")) rest else null;
+}
+
 pub const Encoding = enum(u8) { char, wide, utf8, utf16, utf32 };
 
 pub const Text = struct {

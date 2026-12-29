@@ -109,7 +109,7 @@ fn packsIn(d: *const Deduced, ty: Type) u64 {
         .template_id => packsInArgs(d, n.hi),
         .member_ptr => packsIn(d, n.a) | packsIn(d, .of(n.b)),
         .member_of => packsIn(d, n.a) | (if (n.hi != none) packsInArgs(d, n.hi) else 0),
-        .array => packsIn(d, n.a) | (if (n.flags.by_expr) packsInTree(d, n.b) else 0),
+        .array, .vector => packsIn(d, n.a) | (if (n.flags.by_expr) packsInTree(d, n.b) else 0),
         .decltype_ => 0,
         .trait => packsInArgs(d, n.b),
         else => packsIn(d, n.a),
@@ -187,6 +187,13 @@ fn unify(d: *Deduced, pattern: Type, given: Type, more: bool) Error!bool {
             if (g.flags.by_expr) return d.put(q.index, q.pack, .{ .kind = .expr, .x = g.b, .ty = .basic(.dependent) });
             // Of the type of the parameter when it is an argument: template.fit does that.
             return d.put(q.index, q.pack, .{ .kind = .value, .ty = .basic(if (u.target.longSize() == 8) .ulong else .ullong), .lo = t.arrayLen(given) });
+        },
+        .vector => {
+            if (n.flags.unsigned != g.flags.unsigned or !try unify(d, n.a, g.a, false)) return false;
+            if (!n.flags.by_expr) return !g.flags.by_expr and n.b == g.b;
+            const q = valueParam(d, n.b) orelse return true;
+            if (g.flags.by_expr) return d.put(q.index, q.pack, .{ .kind = .expr, .x = g.b, .ty = .basic(.dependent) });
+            return d.put(q.index, q.pack, .{ .kind = .value, .ty = .basic(if (u.target.longSize() == 8) .ulong else .ullong), .lo = g.b });
         },
         .func => {
             if (n.cv != g.cv or n.flags.ref != g.flags.ref or n.flags.variadic != g.flags.variadic) return false;
@@ -532,7 +539,7 @@ fn isSettled(d: *const Deduced, ty: Type) bool {
             return areSettled(d, n.hi);
         },
         .member_ptr => isSettled(d, n.a) and isSettled(d, .of(n.b)),
-        .array => isSettled(d, n.a) and (!n.flags.by_expr or isTreeSettled(d, n.b)),
+        .array, .vector => isSettled(d, n.a) and (!n.flags.by_expr or isTreeSettled(d, n.b)),
         .expansion => false,
         // Nothing is deduced from these in any case.
         .member_of, .decltype_, .trait, .dependent => true,

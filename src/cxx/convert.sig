@@ -16,6 +16,7 @@ const exprs = @import("expr.sig");
 const classes = @import("class.sig");
 const template = @import("template.sig");
 const traits = @import("traits.sig");
+const vectors = @import("vectors.sig");
 const deduce = @import("deduce.sig");
 const constant = @import("constant.sig");
 const layout = @import("layout.sig");
@@ -133,17 +134,24 @@ fn isNoexceptOf(p: *const Parser, from: Type, to: Type) bool {
 }
 
 /// Conversions between types that are no classes: `from` has decayed already.
-fn standard(p: *Parser, e: u32, from: Type, to: Type, where: u32) Error!Conv {
+fn standard(p: *Parser, e: u32, from_: Type, to_: Type, where: u32) Error!Conv {
     const t = &p.u.types;
+    // An _Atomic object is read, and what is written to one becomes its value first.
+    const from = t.unatomic(from_).bare();
+    const to = t.unatomic(to_).bare();
     const f = t.kind(from);
     const k = t.kind(to);
-    var c: Conv = .{ .to = to };
+    var c: Conv = .{ .to = to_ };
     if (from.sameBare(to)) {
         c.rank = .exact;
         return c;
     }
     const enum_from = f == .enum_;
     if (enum_from and isScoped(p, from)) return c;
+    if (vectors.isWide(t, from) or vectors.isWide(t, to)) {
+        c.rank = try vectors.conversion(p, from, to);
+        return c;
+    }
     if (t.isArithmetic(to)) {
         if (t.isArithmetic(from) or enum_from) {
             const promoted = try check.promoted(p, from);
@@ -202,8 +210,7 @@ fn standard(p: *Parser, e: u32, from: Type, to: Type, where: u32) Error!Conv {
                 c.up = n;
             }
         },
-        .atomic => return standard(p, e, from, t.node(to).a, where),
-        else => if (f == .atomic) return standard(p, e, t.node(from).a, to, where),
+        else => {},
     }
     return c;
 }
@@ -333,7 +340,7 @@ fn fromBraces(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
         c.by = f;
         return c;
     }
-    if (t.kind(r) == .array) {
+    if (t.kind(r) == .array or (vectors.isWide(t, r) and xs.len != 0)) {
         c.rank = .conversion;
         return c;
     }
@@ -691,9 +698,11 @@ fn variadic(p: *Parser, e: u32) Error!u32 {
     if (t.kind(x.ty) == .record) {
         const c = try needClass(p, x.ty, x.loc);
         if (!p.u.classOf(c.?).trivial_copy) return p.failAt(x.loc, "only trivial objects can be passed through '...'", none);
-        return e;
+        // The function gets a copy, as for a parameter.
+        if (x.category == .prvalue) return e;
+        return construct(p, x.ty.bare(), &.{e}, .{ .converting = true }, x.loc);
     }
-    const d = try t.decay(x.ty);
+    const d = t.unatomic(try t.decay(x.ty)).bare();
     const target = switch (t.kind(d)) {
         .float, .float16 => Type.basic(.double),
         .nullptr => try t.pointer(.basic(.void)),
@@ -951,8 +960,8 @@ fn refuseNarrowing(p: *Parser, e: u32, target: Type) Error!void {
     const u = p.u;
     const t = &u.types;
     const x = u.tree(e);
-    const v = t.deref(target);
-    const from = x.ty;
+    const v = t.unatomic(t.deref(target));
+    const from = t.unatomic(x.ty);
     if (x.op == .braced or !t.isArithmetic(v) or !(t.isArithmetic(from) or t.kind(from) == .enum_)) return;
     if (from.sameBare(v)) return;
     const fi = !t.isFloat(from);
@@ -1065,6 +1074,7 @@ fn listTo(p: *Parser, e: u32, target: Type) Error!u32 {
         if (xs.len == 1 and u.tree(xs[0]).op == .string and isCharacter(p, t.node(r).a)) return string(p, xs[0], r, x.loc);
         return aggregate(p, r, xs, x.loc);
     }
+    if (vectors.isWide(t, r)) return vectors.fromList(p, r, xs, x.loc);
     if (xs.len == 0) return zero(p, r, x.loc);
     if (xs.len != 1) return p.failAt(x.loc, "one value is expected in these braces", none);
     try refuseNarrowing(p, xs[0], r);
@@ -1081,6 +1091,7 @@ pub fn zero(p: *Parser, ty: Type, where: u32) Error!u32 {
     }
     if (t.isInteger(v) or t.kind(v) == .enum_) return exprs.integer(p, where, 0, v);
     if (t.isFloat(v)) return p.make(.{ .op = .real, .a = try p.u.reals.add(0), .ty = v, .loc = where, .flags = .{ .checked = true } });
+    if (vectors.isWide(t, v)) return vectors.fromList(p, v, &.{}, where);
     if (t.kind(v) == .array) return aggregate(p, v, &.{}, where);
     if (t.kind(v) == .void) return p.failAt(where, "a value of type void is needed", none);
     const e = try p.make(.{ .op = .null_ptr, .ty = .basic(.nullptr), .loc = where, .flags = .{ .checked = true } });

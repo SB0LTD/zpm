@@ -768,7 +768,8 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // The C++ front end (docs/CXX.md).
     const cxx_module = try ctx.addModule("cxx", "src/cxx/cxx.sig");
     try wire(ctx, cxx_module, "opt", "src/opt/opt.sig");
-    _ = try addTest(ctx, test_all, "test-cxx", "src/cxx/cxx.sig", &.{importEntry("opt", "src/opt/opt.sig")});
+    try wire(ctx, cxx_module, "assembler", "src/assembler/assembler.sig");
+    _ = try addTest(ctx, test_all, "test-cxx", "src/cxx/cxx.sig", &.{ importEntry("opt", "src/opt/opt.sig"), importEntry("assembler", "src/assembler/assembler.sig") });
 
     // compress.sig is the root; lzfse.sig imports lzvn.sig by relative path.
     _ = try ctx.addModule("compress", "src/compress/compress.sig");

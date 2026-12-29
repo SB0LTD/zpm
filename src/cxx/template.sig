@@ -572,8 +572,9 @@ fn alias(p: *Parser, h: Header, outer: u32, access: unit.Access) Error!void {
     const name = p.token().sym;
     const where = p.loc();
     p.next();
-    var a: decls.Attributes = .{};
-    try decls.attributes(p, &a);
+    var given: unit.Range = .{ .start = p.pos, .end = p.pos };
+    const a = try decls.aliasAttributes(p);
+    if (a.vector != .none) given.end = p.pos;
     try p.expect(.equal);
     const start = p.pos;
     while (!p.at(.semi)) switch (p.kind()) {
@@ -583,7 +584,7 @@ fn alias(p: *Parser, h: Header, outer: u32, access: unit.Access) Error!void {
     };
     const old = existing(p, outer, name);
     if (old != none) return p.failAt(where, "'{s}' is declared twice", name);
-    const d = try newTemplate(p, h, outer, outer, name, where, access, .{ .decl = 0, .kind = .alias, .defined = true, .tokens = .{ .start = start, .end = p.pos } });
+    const d = try newTemplate(p, h, outer, outer, name, where, access, .{ .decl = 0, .kind = .alias, .defined = true, .attributes = given, .tokens = .{ .start = start, .end = p.pos } });
     u.templateOf(d).seen_until = u.decls.len;
     p.next();
 }
@@ -1246,7 +1247,10 @@ fn aliasFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!Type {
     const scope = try bind(p, t, x.params, args);
     p.depth += 1;
     defer p.depth -= 1;
-    return decls.elsewhere(p, x.tokens, scope, Type, decls.typeId);
+    const ty = try decls.elsewhere(p, x.tokens, scope, Type, decls.typeId);
+    if (x.attributes.empty()) return ty;
+    var a = try decls.elsewhere(p, x.attributes, scope, decls.Attributes, decls.aliasAttributes);
+    return decls.vectorType(p, &a, ty, where);
 }
 
 /// The class of these arguments: declared, and defined when somebody needs it.
@@ -1400,6 +1404,7 @@ pub fn functionFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!u32 {
         d = try decls.declarator(p, if (spec.ty == types.no_type) .basic(.void) else spec.ty, .named);
     }
     try decls.attributes(p, &spec.attributes);
+    d.ty = try decls.vectorType(p, &spec.attributes, d.ty, d.loc);
     while (p.at(.ident)) p.next();
     if (u.types.kind(d.ty) != .func) return p.failAt(where, "with these arguments '{s}' is no function", u.decl(t).name);
     // It is found through the template, friend or not.

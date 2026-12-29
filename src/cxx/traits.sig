@@ -188,10 +188,10 @@ fn holds(p: *Parser, trait: Trait, as: []const types.Arg, where: u32) Error!bool
             return u.classOf(c).empty and u.classOf(c).key != .@"union";
         },
         .__is_aggregate => return k == .array or (k == .record and u.classOf((try completeClass(p, a, where)).?).aggregate),
-        .__is_standard_layout => return if (try completeClass(p, a, where)) |c| u.classOf(c).standard_layout else t.isScalar(elementOf(p, a)),
-        .__is_trivially_copyable => return if (try completeClass(p, a, where)) |c| u.classOf(c).trivial_copy else t.isScalar(elementOf(p, a)),
+        .__is_standard_layout => return if (try completeClass(p, a, where)) |c| u.classOf(c).standard_layout else t.isPlain(elementOf(p, a)),
+        .__is_trivially_copyable => return if (try completeClass(p, a, where)) |c| u.classOf(c).trivial_copy else t.isPlain(elementOf(p, a)),
         .__is_trivial, .__is_pod => {
-            const c = try completeClass(p, a, where) orelse return t.isScalar(elementOf(p, a));
+            const c = try completeClass(p, a, where) orelse return t.isPlain(elementOf(p, a));
             if (trait == .__is_pod) return u.classOf(c).pod;
             const d = try classes.special(p, c, .default_constructor);
             return u.classOf(c).trivial_copy and d != none and u.funcOf(d).trivial and !u.funcOf(d).deleted;

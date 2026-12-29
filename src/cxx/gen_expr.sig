@@ -2,7 +2,7 @@
 //! is; an object of a class is made where it is wanted (gen_object.sig), here in a temporary.
 //! The functions are methods of `Lower`.
 //!
-//! gen_virtual.sig has what needs a vtable.
+//! gen_virtual.sig has what needs a vtable, vectors.sig vectors and complex numbers.
 //!
 //! Not done, with an error at its place: statements as expressions, setjmp.
 
@@ -24,6 +24,7 @@ const gen_unwind = @import("gen_unwind.sig");
 const vtable = @import("vtable.sig");
 const variadic = @import("variadic.sig");
 const atomics = @import("atomics.sig");
+const vectors = @import("vectors.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -71,7 +72,15 @@ pub fn expr(l: *Lower, i: u32) Error!Value {
         .paren => return l.expr(x.a),
         .default_arg => return l.expr(u.decl(x.a).init),
         .unary => return unary(l, i, &x),
-        .postfix => return (try step(l, try l.place(x.a), x.sub == @backingInt(Kind.plus_plus))).old,
+        .postfix => {
+            const up = x.sub == @backingInt(Kind.plus_plus);
+            if (u.types.kind(u.tree(x.a).ty) == .atomic) return (try atomicStep(l, try l.place(x.a), up)).old;
+            return (try step(l, try l.place(x.a), up)).old;
+        },
+        // Of an _Atomic object the new value.
+        .assign => return atomicAssign(l, i, &x),
+        .braced => if (vectors.isWide(&u.types, x.ty)) return vectors.listCode(l, &x) else return l.no(i, "code for this expression is not supported yet"),
+        .index => return vectors.elementOf(l, &x),
         .binary => return binary(l, i, &x),
         .conditional => return conditional(l, &x),
         .cast => return cast(l, i, &x),
@@ -218,9 +227,11 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
                 _ = try step(l, p, x.sub == @backingInt(Kind.plus_plus));
                 return p;
             },
+            .kw___real__, .kw___imag__ => return vectors.halfAt(l, &x, (try l.place(x.a)).ref),
             else => {},
         },
         .assign => return assign(l, i, &x),
+        .index => return vectors.elementAt(l, &x, (try l.place(x.a)).ref),
         .cast => {
             const kind: unit.CastKind = @fromBackingInt(x.sub);
             if (kind == .dynamic) return .{ .ref = .{ .p = try gen_virtual.dynamicCast(l, &x) }, .ty = x.ty };
@@ -343,7 +354,12 @@ pub fn field(l: *Lower, r: Ref, d: u32) Error!LVal {
 fn unary(l: *Lower, i: u32, x: *const Tree) Error!Value {
     const u = l.u;
     const rep = l.repOf(x.ty);
-    switch (@as(Kind, @fromBackingInt(x.sub))) {
+    const k: Kind = @fromBackingInt(x.sub);
+    const from = u.tree(x.a).ty;
+    if (k != .amp and k != .kw___real__ and k != .kw___imag__ and vectors.isWide(&u.types, from)) return vectors.unaryCode(l, k, from, try l.expr(x.a), x.ty);
+    switch (k) {
+        .kw___real__, .kw___imag__ => return l.get(try vectors.halfAt(l, x, (try l.expr(x.a)).at)),
+        .plus_plus, .minus_minus => return (try atomicStep(l, try l.place(x.a), k == .plus_plus)).new,
         .plus => return l.expr(x.a),
         .minus => return l.negate(rep, try l.expr(x.a)),
         .tilde => {
@@ -389,6 +405,35 @@ fn step(l: *Lower, p: LVal, up: bool) Error!Step {
     return .{ .old = old, .new = try l.set(p, y) };
 }
 
+/// `++` and `--` of an _Atomic object in one step.
+fn atomicStep(l: *Lower, p: LVal, up: bool) Error!Step {
+    const t = &l.u.types;
+    const ty = t.unatomic(p.ty).bare();
+    const rep = l.repOf(ty);
+    var c: atomics.Change = .{ .op = if (up) .plus else .minus, .rep = if (rep == .int and rep.int.ty.size() < 4) i32_rep else rep };
+    if (t.kind(ty) == .pointer) {
+        const size: i64 = @intCast(try l.sizeOf(t.pointee(ty)));
+        c.delta = try l.con(.i64, if (up) size else -size);
+    } else c.right = try l.convert(.{ .v = try l.con(.i32, 1) }, i32_rep, c.rep);
+    const r = try atomics.change(l, p.ref, p.ty, c);
+    return .{ .old = r[0], .new = r[1] };
+}
+/// `op=` of an _Atomic object: the new value.
+fn atomicAssign(l: *Lower, i: u32, x: *const Tree) Error!Value {
+    const t = &l.u.types;
+    const op = vectors.plainOf(@fromBackingInt(x.sub)) orelse return l.no(i, "code for this operator is not supported yet");
+    const v = try l.expr(x.b);
+    const p = try l.place(x.a);
+    const from = l.u.tree(x.b).ty;
+    const ty = t.unatomic(p.ty).bare();
+    if (t.kind(ty) == .pointer) {
+        const n = try times(l, try l.toInt(v, l.repOf(from), i64_rep.int), try l.sizeOf(t.pointee(ty)));
+        return (try atomics.change(l, p.ref, p.ty, .{ .op = op, .rep = i64_rep, .delta = if (op == .minus) try l.un(.neg, .i64, n) else n }))[1];
+    }
+    const rep = l.repOf(.of(x.c));
+    return (try atomics.change(l, p.ref, p.ty, .{ .op = op, .rep = rep, .right = try l.convert(v, l.repOf(from), rep) }))[1];
+}
+
 /// The right side is computed first.
 fn assign(l: *Lower, i: u32, x: *const Tree) Error!LVal {
     const k: Kind = @fromBackingInt(x.sub);
@@ -399,19 +444,11 @@ fn assign(l: *Lower, i: u32, x: *const Tree) Error!LVal {
         _ = try l.set(p, v);
         return p;
     }
-    const op: Kind = switch (k) {
-        .plus_equal => .plus,
-        .minus_equal => .minus,
-        .star_equal => .star,
-        .slash_equal => .slash,
-        .percent_equal => .percent,
-        .caret_equal => .caret,
-        .amp_equal => .amp,
-        .pipe_equal => .pipe,
-        .less_less_equal => .less_less,
-        .greater_greater_equal => .greater_greater,
-        else => return l.no(i, "code for this operator is not supported yet"),
-    };
+    const op = vectors.plainOf(k) orelse return l.no(i, "code for this operator is not supported yet");
+    if (vectors.isWide(&l.u.types, p.ty)) {
+        try vectors.assignCode(l, x, op, p, v);
+        return p;
+    }
     const old = try l.get(p);
     const from = l.u.tree(x.b).ty;
     if (l.u.types.kind(p.ty) == .pointer) {
@@ -469,6 +506,7 @@ fn binary(l: *Lower, i: u32, x: *const Tree) Error!Value {
     const a = try l.expr(x.a);
     const b = try l.expr(x.b);
     if (x.loc != 0) l.loc = x.loc;
+    if (vectors.isWide(t, ta) or vectors.isWide(t, tb)) return vectors.binaryCode(l, k, ta, a, tb, b, x.ty);
     const rep = l.repOf(ta);
     switch (k) {
         .equal_equal, .bang_equal => {
@@ -663,7 +701,7 @@ fn convertTo(l: *Lower, i: u32, x: Value, from: Type, to: Type, kind: unit.CastK
     const a = t.kind(from);
     const b = t.kind(to);
     if (a == .atomic or b == .atomic) return convertTo(l, i, x, t.unatomic(from), t.unatomic(to), kind);
-    if (a == .vector or b == .vector or a == .complex or b == .complex) return l.no(i, "code for this type is not supported yet");
+    if (vectors.isWide(t, from) or vectors.isWide(t, to)) return vectors.convert(l, x, from, to, kind);
     if (b == .member_ptr) {
         if (a != .member_ptr) return if (l.repOf(to) == .mem) .{ .at = try nullFunction(l) } else .{ .v = try l.con(.i64, -1) };
         if (kind == .reinterpret) return x;
@@ -903,6 +941,7 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) E
             return .{ .v = if (ty == .i64) try l.conv(.trunc, .i32, .i64, r) else r };
         },
         .__builtin_va_start, .__builtin_va_end, .__builtin_va_copy => return variadic.code(l, i, x, b),
+        .__builtin_shufflevector, .__builtin_reduce_add, .__builtin_reduce_mul, .__builtin_reduce_and, .__builtin_reduce_or, .__builtin_reduce_xor, .__builtin_reduce_max, .__builtin_reduce_min => return vectors.builtinCode(l, x, b),
         else => return try atomics.code(l, i, x, b, into) orelse l.no(i, "code for this built-in function is not supported yet"),
     }
 }

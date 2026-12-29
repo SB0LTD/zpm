@@ -11,6 +11,7 @@ const base = @import("base.sig");
 const unit = @import("unit.sig");
 const exprs = @import("expr.sig");
 const lower = @import("lower.sig");
+const inline_asm = @import("inline_asm.sig");
 const gen_object = @import("gen_object.sig");
 const gen_unwind = @import("gen_unwind.sig");
 
@@ -43,6 +44,11 @@ pub fn stmt(l: *Lower, i: u32) Error!void {
     }
     switch (x.op) {
         .empty => {},
+        .asm_stmt => {
+            const old = l.beginFull();
+            try inline_asm.code(l, i);
+            try l.endFull(old);
+        },
         .compound => {
             const depth = l.m.cleanups.len;
             for (u.list(x.b), 0..) |s, k| {

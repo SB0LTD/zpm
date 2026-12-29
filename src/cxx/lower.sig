@@ -860,8 +860,17 @@ pub const Lower = struct {
             .size = std.math.cast(u32, z.size) orelse return error.Unsupported,
             .alignment = z.alignment,
             .aggregate = true,
+            .complex = l.u.types.kind(ty) == .complex,
             .leaves = &.{},
         };
+        if (l.u.types.kind(ty) == .vector) {
+            t.aggregate = false;
+            // Those of a few bytes travel as an integer.
+            const leaf = try l.m.work.take(cabi.Leaf, 1);
+            leaf[0] = .{ .off = 0, .size = t.size, .kind = if (t.size <= 4) .int else .vector };
+            t.leaves = leaf;
+            return t;
+        }
         var list: base.List(cabi.Leaf) = try .init(&l.m.work, 128);
         // Large ones go through memory whatever is in them.
         if (t.size <= 64) try l.leaves(&list, &t.unaligned, 0, ty);
@@ -902,6 +911,12 @@ pub const Lower = struct {
                 }
             },
             .atomic => return l.leaves(list, unaligned, off, u.types.node(ty).a),
+            .vector => try addLeaf(list, .{ .off = off, .size = @intCast(try l.sizeOf(ty)), .kind = .vector }),
+            .complex => {
+                const of = u.types.node(ty).a;
+                try l.leaves(list, unaligned, off, of);
+                try l.leaves(list, unaligned, off + @as(u32, @intCast(try l.sizeOf(of))), of);
+            },
             .member_ptr => {
                 try addLeaf(list, .{ .off = off, .size = 8, .kind = .int });
                 if (l.repOf(ty) == .mem) try addLeaf(list, .{ .off = off + 8, .size = 8, .kind = .int });
@@ -1061,7 +1076,7 @@ pub const Lower = struct {
             },
             .x87 => {
                 const r = try l.addr(x.at);
-                _ = try l.blob("\tfldt (%rcx)\n", &.{.{ r, Loc.gp(1) }}, .{});
+                _ = try l.blob(if (l.ret.n == 2) "\tfldt 16(%rcx)\n\tfldt (%rcx)\n" else "\tfldt (%rcx)\n", &.{.{ r, Loc.gp(1) }}, .{});
             },
             .parts => {
                 np = l.ret.n;

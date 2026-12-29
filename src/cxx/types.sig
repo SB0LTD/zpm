@@ -11,7 +11,7 @@
 //!   array         element         length         hi: upper half of the length; flags unknown, by_expr (b: node)
 //!   func          result          parameters     flags; hi: node of a dependent noexcept, or none
 //!   record enum_  -               declaration
-//!   vector        element         count
+//!   vector        element         count          flag unsigned: one of `ext_vector_type`; by_expr (b: node)
 //!   complex       element
 //!   atomic        value
 //!   bitint        -               bits           flag unsigned
@@ -304,8 +304,17 @@ pub const Types = struct {
         const n = s.node(t);
         return n.b | (@as(u64, n.hi) << 32);
     }
-    pub fn vector(s: *Types, of: Type, count: u32) Error!Type {
-        return s.intern(.{ .kind = .vector, .a = of.bare(), .b = count });
+    /// `ext`: made by `ext_vector_type`, which converts more.
+    pub fn vector(s: *Types, of: Type, count: u32, ext: bool) Error!Type {
+        const n = s.node(of);
+        return s.intern(.{ .kind = .vector, .flags = .{ .unsigned = ext }, .a = of.bare(), .b = count, .dependent = n.dependent, .open_pack = n.open_pack });
+    }
+    /// An ext vector whose count depends on a template parameter.
+    pub fn vectorByExpr(s: *Types, of: Type, expr: u32, open_pack: bool) Error!Type {
+        return s.intern(.{ .kind = .vector, .flags = .{ .unsigned = true, .by_expr = true }, .a = of.bare(), .b = expr, .dependent = true, .open_pack = open_pack or s.node(of).open_pack });
+    }
+    pub fn isExt(s: *const Types, t: Type) bool {
+        return s.kind(t) == .vector and s.node(t).flags.unsigned;
     }
     pub fn bitInt(s: *Types, bits: u32, unsigned: bool) Error!Type {
         return s.intern(.{ .kind = .bitint, .flags = .{ .unsigned = unsigned }, .b = bits });
@@ -497,6 +506,13 @@ pub const Types = struct {
             else => false,
         };
     }
+    /// Without classes: what can be copied as bytes.
+    pub fn isPlain(s: *const Types, t: Type) bool {
+        return s.isScalar(t) or switch (s.kind(t)) {
+            .vector, .complex => true,
+            else => false,
+        };
+    }
     pub fn isFuncPointer(s: *const Types, t: Type) bool {
         return s.kind(t) == .pointer and s.kind(s.pointee(t)) == .func;
     }
@@ -536,7 +552,10 @@ pub const Types = struct {
             },
             .vector => {
                 const e = s.scalarSize(s.node(t).a) orelse return null;
-                const z = std.math.ceilPowerOfTwo(u64, e.size * s.node(t).b) catch return null;
+                const count = s.node(t).b;
+                // Of bool: one bit for each.
+                const bytes = if (s.kind(s.node(t).a) == .bool) (@as(u64, count) + 7) / 8 else e.size * count;
+                const z = std.math.ceilPowerOfTwo(u64, bytes) catch return null;
                 return .{ .size = z, .alignment = @intCast(z) };
             },
             .complex, .atomic => {

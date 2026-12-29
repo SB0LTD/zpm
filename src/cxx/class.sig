@@ -305,9 +305,10 @@ fn member(p: *Parser, m: *Members) Error!void {
         if (p.at(.colon)) {
             try field(p, m, &s, .{ .ty = ty, .loc = p.loc() });
         } else {
-            const d = try decls.declarator(p, ty, .named);
+            var d = try decls.declarator(p, ty, .named);
             var spec = s;
             try decls.attributes(p, &spec.attributes);
+            d.ty = try decls.vectorType(p, &spec.attributes, d.ty, d.loc);
             if (s.typedef) {
                 _ = try u.declare(.{ .kind = .alias, .name = d.name.sym, .loc = d.loc, .scope = p.scope, .ty = d.ty, .flags = .{ .access = m.access } });
             } else if (u.types.kind(d.ty) == .func) {

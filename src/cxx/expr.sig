@@ -17,6 +17,7 @@ const lambdas = @import("lambda.sig");
 const traits = @import("traits.sig");
 const check = @import("check.sig");
 const constant = @import("constant.sig");
+const vectors = @import("vectors.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -241,7 +242,6 @@ fn readCast(p: *Parser) Error!u32 {
 }
 
 fn readUnary(p: *Parser) Error!u32 {
-    const u = p.u;
     const where = p.loc();
     const k = p.kind();
     switch (k) {
@@ -303,9 +303,10 @@ fn readUnary(p: *Parser) Error!u32 {
                 return readDelete(p, true);
             }
         },
-        .ident => {
-            const s = u.text(p.token().sym);
-            if (std.mem.eql(u8, s, "__real__") or std.mem.eql(u8, s, "__imag__")) return p.unsupported("__real__ and __imag__ are not supported yet");
+        .kw___real__, .kw___imag__ => {
+            p.next();
+            const e = try readCast(p);
+            return p.over(.unary, where, &.{e}, .{ .op = .unary, .sub = @backingInt(k), .a = e });
         },
         else => {},
     }
@@ -627,6 +628,15 @@ fn readPrimary(p: *Parser) Error!u32 {
             const e = try readAssignment(p);
             try p.expect(.r_paren);
             return p.over(.cast, where, &.{e}, .{ .op = .cast, .sub = @backingInt(unit.CastKind.bit), .a = e, .ty = t });
+        },
+        .kw___builtin_convertvector => {
+            p.next();
+            try p.expect(.l_paren);
+            const e = try readAssignment(p);
+            try p.expect(.comma);
+            const t = try decls.typeId(p);
+            try p.expect(.r_paren);
+            return p.over(.cast, where, &.{e}, .{ .op = .cast, .sub = @backingInt(unit.CastKind.lanes), .a = e, .ty = t });
         },
         .kw___builtin_va_arg => {
             p.next();
@@ -1005,8 +1015,17 @@ fn literalError(p: *Parser, e: literal.Error, where: u32) Error {
 fn readNumber(p: *Parser) Error!u32 {
     const u = p.u;
     const where = p.loc();
-    const n = literal.number(u.text(p.token().sym), u.target.longDoubleBits()) catch |e| return literalError(p, e, where);
+    const text = u.text(p.token().sym);
+    var n = literal.number(text, u.target.longDoubleBits()) catch |e| return literalError(p, e, where);
     p.next();
+    // `1.0i`: imaginary unless the program has such an operator.
+    var imaginary = false;
+    if (literal.withoutI(n.suffix)) |rest| if (!try hasLiteralOperator(p, n.suffix)) {
+        var buf: [600]u8 = undefined;
+        const s = std.fmt.bufPrint(&buf, "{s}{s}", .{ text[0..n.body], rest }) catch return p.failAt(where, "this literal is too large", none);
+        n = literal.number(s, u.target.longDoubleBits()) catch |e| return literalError(p, e, where);
+        imaginary = true;
+    };
     var e: u32 = undefined;
     if (n.float) {
         const t: types.Kind = switch (n.rank) {
@@ -1022,8 +1041,15 @@ fn readNumber(p: *Parser) Error!u32 {
         const t = if (n.suffix.len != 0) Type.basic(.ullong) else integerType(p, &n) orelse return p.failAt(where, "this number is too large", none);
         e = try integer(p, where, n.int, t);
     }
+    if (imaginary) return vectors.imaginary(p, e);
     if (n.suffix.len == 0) return e;
     return userLiteral(p, n.suffix, &.{e}, where);
+}
+
+fn hasLiteralOperator(p: *Parser, suffix: []const u8) Error!bool {
+    const f = try lookup.unqualified(p.u, p.scope, try p.literalName(suffix), p.limit, .any);
+    defer p.u.stack.len = f.mark;
+    return f.any(p.u);
 }
 
 /// The first type of the list in [lex.icon] that holds the value.
@@ -1079,7 +1105,7 @@ fn stringTree(p: *Parser, where: u32, at: u32, bytes: u32, encoding: literal.Enc
     return p.make(.{ .op = .string, .a = at, .b = bytes, .sub = @backingInt(encoding), .ty = t, .category = .lvalue, .loc = where, .flags = .{ .checked = true } });
 }
 
-fn readString(p: *Parser) Error!u32 {
+pub fn readString(p: *Parser) Error!u32 {
     const u = p.u;
     const where = p.loc();
     // Neighbours are one string; one with a prefix gives it to all.

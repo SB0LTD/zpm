@@ -10,6 +10,7 @@ const features = @import("features.sig");
 const layout = @import("layout.sig");
 const parser = @import("parser.sig");
 const exprs = @import("expr.sig");
+const inline_asm = @import("inline_asm.sig");
 const stmts = @import("stmt.sig");
 const classes = @import("class.sig");
 const template = @import("template.sig");
@@ -40,8 +41,11 @@ pub const Attributes = struct {
     alignment: u32 = 0,
     abi_tag: Sym = none,
     asm_name: Sym = none,
-    /// Bytes, or 0.
-    vector_size: u32 = 0,
+    /// Of `vector_size` the bytes, of `ext_vector_type` the elements, or the tree that says how many
+    /// there are. `vectorType` carries it out where `takes_vector` is set.
+    vector: enum { none, bytes, elements, dependent } = .none,
+    vector_n: u32 = 0,
+    takes_vector: bool = false,
 };
 
 pub const Spec = struct {
@@ -59,7 +63,9 @@ pub const Spec = struct {
     tag: u32 = none,
     /// In front of `auto`.
     concept: Range = .{},
-    attributes: Attributes = .{},
+    /// `register`: with `asm` behind it a variable of a function is in that register.
+    register: bool = false,
+    attributes: Attributes = .{ .takes_vector = true },
 };
 
 pub const FuncPart = struct {
@@ -163,10 +169,22 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         try alignment(p, a);
         return p.expect(.r_paren);
     }
-    if (open and eql(u8, n, "vector_size")) {
+    if (open and (eql(u8, n, "vector_size") or eql(u8, n, "ext_vector_type"))) {
+        const ext = n[0] == 'e';
+        if (!a.takes_vector) return p.failAt(where, "the attribute '{s}' is not supported here", word);
+        if (a.vector != .none) return p.failAt(where, "a type is a vector only once", none);
         p.next();
         const e = try exprs.constantExpression(p);
-        a.vector_size = @intCast(@min(try constant.unsigned(p, e), 1 << 16));
+        if (p.isDependentTree(e)) {
+            if (!ext) return p.failAt(where, "vector_size with a number that depends on a template parameter is not supported yet", none);
+            a.vector = .dependent;
+            a.vector_n = e;
+        } else {
+            const size = try constant.unsigned(p, e);
+            if (size == 0 or size > 1 << 16) return p.failAt(where, "a vector of this size is not possible", none);
+            a.vector = if (ext) .elements else .bytes;
+            a.vector_n = @intCast(size);
+        }
         return p.expect(.r_paren);
     }
     if (open and eql(u8, n, "abi_tag")) {
@@ -210,10 +228,39 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         return;
     }
     // Those that change what the program does, and are not carried out.
-    for ([_][]const u8{ "alias", "ifunc", "mode", "constructor", "destructor", "section", "cleanup", "ext_vector_type", "address_space", "naked", "weakref", "overloadable", "enable_if" }) |x| {
+    for ([_][]const u8{ "alias", "ifunc", "mode", "constructor", "destructor", "section", "cleanup", "address_space", "naked", "weakref", "overloadable", "enable_if" }) |x| {
         if (eql(u8, n, x)) return p.failAt(where, "the attribute '{s}' is not supported yet", word);
     }
     // The others only advise.
+}
+
+/// The attributes in front of the `=` of an alias.
+pub fn aliasAttributes(p: *Parser) Error!Attributes {
+    var a: Attributes = .{ .takes_vector = true };
+    try attributes(p, &a);
+    return a;
+}
+
+/// `ty` as an element of the vector that an attribute asked for, or `ty` itself.
+pub fn vectorType(p: *Parser, a: *Attributes, ty: Type, where: u32) Error!Type {
+    const t = &p.u.types;
+    const how = a.vector;
+    if (how == .none) return ty;
+    a.vector = .none;
+    const n = a.vector_n;
+    var r: Type = undefined;
+    if (t.isDependent(ty) or how == .dependent) {
+        if (how == .bytes) return p.failAt(where, "vector_size of a type that depends on a template parameter is not supported yet", none);
+        r = if (how == .dependent) try t.vectorByExpr(ty, n, p.isOpen(n)) else try t.vector(ty, n, true);
+    } else {
+        const k = t.kind(ty);
+        const possible = (t.isInteger(ty) and k != .bitint and (k != .bool or how == .elements)) or k == .float or k == .double or k == .float16;
+        if (!possible) return p.failAt(where, "there are no vectors of this type", none);
+        const size = t.scalarSize(ty).?.size;
+        if (how == .bytes and n % size != 0) return p.failAt(where, "vector_size must be a multiple of the size of an element", none);
+        r = try t.vector(ty, if (how == .bytes) @intCast(n / size) else n, how == .elements);
+    }
+    return t.withCv(r, ty.is_const, ty.is_volatile);
 }
 
 /// `asm("name")` after a declarator.
@@ -331,7 +378,8 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                 try attributes(p, &s.attributes);
                 continue;
             },
-            .kw___extension__, .kw_register => {},
+            .kw___extension__ => {},
+            .kw_register => s.register = true,
             .kw_static => s.flags.static = true,
             .kw_extern => s.flags.@"extern" = true,
             .kw_inline => s.flags.@"inline" = true,
@@ -493,10 +541,7 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
     }
     if (s.ty != types.no_type) {
         if (is_atomic) s.ty = try u.types.atomic(s.ty);
-        if (s.attributes.vector_size != 0) {
-            const z = u.types.scalarSize(s.ty) orelse return p.failAt(s.loc, "vector_size needs a number type", none);
-            s.ty = try u.types.vector(s.ty, @intCast(s.attributes.vector_size / z.size));
-        }
+        s.ty = try vectorType(p, &s.attributes, s.ty, s.loc);
         s.ty = try u.types.withCv(s.ty, is_const, is_volatile);
     } else if (is_const or is_volatile) return p.failAt(s.loc, "a type is expected here", none);
     return s;
@@ -790,7 +835,7 @@ fn parameter(c: *ParamContext, p: *Parser) Error!void {
     const d = try declarator(p, from, .either);
     var a = s.attributes;
     try attributes(p, &a);
-    var t = d.ty;
+    var t = try vectorType(p, &a, d.ty, d.loc);
     switch (u.types.kind(t)) {
         .array => t = try u.types.pointer(u.types.node(t).a),
         .func => t = try u.types.pointer(t),
@@ -1206,7 +1251,7 @@ pub fn declaration(p: *Parser) Error!void {
         .kw_using => return using(p, .public),
         .kw_static_assert => return staticAssert(p),
         .kw_template => return template.declaration(p, .public),
-        .kw_asm => return p.unsupported("asm outside of functions is not supported yet"),
+        .kw_asm => return inline_asm.global(p),
         .kw_export => return p.unsupported("modules are not supported"),
         .kw_extern => {
             if (p.peek(1) == .kw_template) {
@@ -1356,10 +1401,9 @@ pub fn using(p: *Parser, access: unit.Access) Error!void {
     if (p.at(.ident) and (p.peek(1) == .equal or p.peek(1) == .l_square or p.peek(1) == .kw___attribute__)) {
         const name = p.token().sym;
         p.next();
-        var a: Attributes = .{};
-        try attributes(p, &a);
+        var a = try aliasAttributes(p);
         try p.expect(.equal);
-        const t = try typeId(p);
+        const t = try vectorType(p, &a, try typeId(p), where);
         try declareAlias(p, name, t, where, access);
         return p.expect(.semi);
     }
@@ -1488,11 +1532,13 @@ pub fn simpleDeclaration(p: *Parser, one: bool) Error!void {
 }
 
 /// One declarator with its initializer or body. True when the declaration ends with a body.
-fn declareOne(p: *Parser, s: *const Spec, d: Declarator) Error!bool {
+fn declareOne(p: *Parser, s: *const Spec, from: Declarator) Error!bool {
     const u = p.u;
     var spec = s.*;
+    var d = from;
     try asmName(p, &spec.attributes);
     try attributes(p, &spec.attributes);
+    d.ty = try vectorType(p, &spec.attributes, d.ty, d.loc);
     if (s.typedef) {
         if (d.name.sym == none or d.name.qualified) return p.failAt(d.loc, "a name is expected here", none);
         try declareAlias(p, d.name.sym, d.ty, d.loc, .public);
@@ -1852,6 +1898,7 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
         .asm_name = s.attributes.asm_name,
         .abi_tag = s.attributes.abi_tag,
     };
+    if (s.register and x.asm_name != none and (!local or flags.static)) return p.failAt(d.loc, "a variable in a register outside of functions is not supported yet", none);
     if (local and flags.static) x.b = try localNumber(p, n.sym);
     x.from = detached;
     return if (detached != none) u.declareUnnamed(x) else u.declare(x);

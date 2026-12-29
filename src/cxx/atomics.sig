@@ -9,6 +9,7 @@
 const std = @import("std");
 const opt = @import("opt");
 const base = @import("base.sig");
+const lex = @import("lex.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
 const layout = @import("layout.sig");
@@ -26,6 +27,7 @@ const Type = types.Type;
 const Tree = unit.Tree;
 const Parser = parser.Parser;
 const Lower = lower.Lower;
+const Rep = lower.Rep;
 const Ref = lower.Ref;
 const Value = lower.Value;
 const u64_rep = lower.u64_rep;
@@ -557,6 +559,60 @@ fn storeLarge(l: *Lower, p: V, from: Ref, ty: Type) lower.Error!void {
 }
 
 // ---- _Atomic(T) without a function ----
+
+/// What `++` and `op=` do: `old op right`, in the type of `rep`; of a pointer `delta` bytes more.
+pub const Change = struct { op: lex.Kind, rep: Rep, right: Value = .none, delta: ?V = null };
+
+/// Changes the object at `r`, of type `ty`: `_Atomic(T)`. Gives the old value and the new one.
+pub fn change(l: *Lower, r: Ref, ty: Type, c: Change) lower.Error![2]Value {
+    const v = l.u.types.unatomic(ty).bare();
+    const p = try l.addr(r);
+    const own = l.repOf(v);
+    const word = wordOf(try l.sizeOf(ty)) orelse {
+        // The library gives what was there when somebody was faster.
+        const want = try loadLarge(l, p, ty);
+        const new = try room(l, ty);
+        const head = try l.newBlock();
+        const end = try l.newBlock();
+        try l.enter(head);
+        const y = try changed(l, v, &c, try l.read(v, want));
+        try l.write(v, new, y);
+        const all = [_]Value{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(want) }, .{ .v = try l.addr(new) }, try strictest(l), try strictest(l) };
+        const done = (try l.callNamed("__atomic_compare_exchange", i32_rep, &all, &.{ u64_rep, u64_rep, u64_rep, u64_rep, i32_rep, i32_rep })).v;
+        try l.branch(try l.cmpc(.ne, .i32, done, 0), end, head, 1);
+        l.cur = end;
+        return .{ try l.read(v, want), try l.read(v, new) };
+    };
+    // Whole integers wrap around as the instruction does.
+    const add: ?V = c.delta orelse blk: {
+        if (own != .int or c.rep != .int or (c.op != .plus and c.op != .minus)) break :blk null;
+        if (l.u.types.kind(v) == .bool or own.int.bits != own.int.ty.bits()) break :blk null;
+        const y = try l.resize(c.right.v, c.rep.int, word);
+        break :blk if (c.op == .plus) y else try l.un(.neg, word, y);
+    };
+    if (add) |y| {
+        const old = try l.add(.{ .op = .fetchadd, .ty = word, .a = p, .c = y, .flags = .{ .ordered = true } });
+        return .{ .{ .v = old }, .{ .v = try l.bin(.add, word, old, y) } };
+    }
+    const slot = try l.newSlot(8, 8);
+    try l.store(word, try l.slotRef(slot), try loadBits(l, word, p), false);
+    const head = try l.newBlock();
+    const end = try l.newBlock();
+    try l.enter(head);
+    const bits = try l.load(word, try l.slotRef(slot), false);
+    const old = try fromBits(l, v, word, bits, null);
+    const new = try changed(l, v, &c, old);
+    const was = try swapIf(l, word, p, bits, try toBits(l, v, word, new));
+    try l.store(word, try l.slotRef(slot), was, false);
+    try l.branch(try l.cmp(.eq, word, was, bits), end, head, 1);
+    l.cur = end;
+    return .{ old, new };
+}
+fn changed(l: *Lower, v: Type, c: *const Change, old: Value) lower.Error!Value {
+    const own = l.repOf(v);
+    const y = try l.arith(c.op, c.rep, try l.convert(old, own, c.rep), c.right);
+    return if (l.u.types.kind(v) == .bool) .{ .v = try l.truth(y, c.rep) } else l.convert(y, c.rep, own);
+}
 
 /// The value of the object at `r`, of type `ty`: `_Atomic(T)`.
 pub fn read(l: *Lower, r: Ref, ty: Type, into: ?Ref) lower.Error!Value {

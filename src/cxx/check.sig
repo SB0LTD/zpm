@@ -26,6 +26,7 @@ const template = @import("template.sig");
 const constant = @import("constant.sig");
 const convert_ = @import("convert.sig");
 const variadic = @import("variadic.sig");
+const vectors = @import("vectors.sig");
 const atomics = @import("atomics.sig");
 
 const none = base.none;
@@ -76,7 +77,7 @@ pub fn promoted(p: *const Parser, t: Type) Error!Type {
 }
 
 /// The usual arithmetic conversions.
-fn commonType(p: *Parser, a: Type, b: Type) Error!Type {
+pub fn commonType(p: *Parser, a: Type, b: Type) Error!Type {
     const t = &p.u.types;
     if (t.isFloat(a) or t.isFloat(b)) {
         if (!t.isFloat(a)) return b.bare();
@@ -246,11 +247,11 @@ fn typed(p: *Parser, x: *const Tree) Error!Tree {
             y.category = e.category;
             return y;
         },
-        .unary => return unary(p, x),
+        .unary => return if (x.sub == @backingInt(Kind.kw___real__) or x.sub == @backingInt(Kind.kw___imag__)) vectors.half(p, x) else unary(p, x),
         .postfix => {
             if (try operator(p, x, @fromBackingInt(x.sub), &.{ x.a, try exprs.integer(p, x.loc, 0, .basic(.int)) })) |c| return c;
             try mustChange(p, x.a);
-            const ty = u.tree(x.a).ty;
+            const ty = t.unatomic(u.tree(x.a).ty);
             if (!t.isArithmetic(ty) and t.kind(ty) != .pointer) return p.failAt(x.loc, "this cannot be counted up or down", none);
             if (t.kind(ty) == .pointer) _ = try layout.sizeOf(u, t.pointee(ty), x.loc);
             y.ty = ty.bare();
@@ -469,7 +470,7 @@ pub fn arrowOperand(p: *Parser, i: u32) Error!u32 {
     return p.failAt(u.tree(i).loc, "operator-> goes on for too long", none);
 }
 
-fn mustChange(p: *Parser, e: u32) Error!void {
+pub fn mustChange(p: *Parser, e: u32) Error!void {
     const x = p.u.tree(e);
     if (x.category != .lvalue) return p.failAt(x.loc, "this is no variable that can be changed", none);
     if (p.u.types.cvOf(x.ty).is_const) return p.failAt(x.loc, "this is const", none);
@@ -498,6 +499,7 @@ fn unary(p: *Parser, x: *const Tree) Error!Tree {
     }
     switch (k) {
         .bang => {
+            if (t.kind(u.tree(a).ty) == .vector) return vectors.unary(p, x, k, try rvalue(p, a));
             y.a = try toBool(p, a);
             y.ty = .basic(.bool);
         },
@@ -512,12 +514,14 @@ fn unary(p: *Parser, x: *const Tree) Error!Tree {
         },
         .plus_plus, .minus_minus => {
             try mustChange(p, a);
-            const ty = u.tree(a).ty;
+            const is_atomic = t.kind(u.tree(a).ty) == .atomic;
+            const ty = t.unatomic(u.tree(a).ty);
             if ((!t.isArithmetic(ty) and t.kind(ty) != .pointer) or t.kind(ty) == .bool) return p.failAt(x.loc, "this cannot be counted up or down", none);
             if (t.kind(ty) == .pointer) _ = try layout.sizeOf(u, t.pointee(ty), x.loc);
             y.a = a;
-            y.ty = ty;
-            y.category = .lvalue;
+            // Of an _Atomic object the value it got: to read it again could give another one.
+            y.ty = if (is_atomic) ty.bare() else ty;
+            y.category = if (is_atomic) .prvalue else .lvalue;
         },
         else => {
             const v = try rvalue(p, a);
@@ -527,8 +531,7 @@ fn unary(p: *Parser, x: *const Tree) Error!Tree {
                 y.ty = ty;
                 return y;
             }
-            const vector = t.kind(ty) == .vector;
-            if (vector) return p.failAt(x.loc, "operators of vectors are not supported yet", none);
+            if (vectors.isWide(t, ty)) return vectors.unary(p, x, k, v);
             if (!t.isArithmetic(ty) and (t.kind(ty) != .enum_ or isScoped(p, ty))) return p.failAt(x.loc, "this operator needs a number", none);
             if (k == .tilde and t.isFloat(ty)) return p.failAt(x.loc, "this operator needs an integer", none);
             y.ty = try promoted(p, ty);
@@ -755,7 +758,7 @@ fn binary(p: *Parser, x: *const Tree) Error!Tree {
     var b = try plainOperand(p, x.b, order, x.loc);
     var ta = u.tree(a).ty;
     var tb = u.tree(b).ty;
-    if (t.kind(ta) == .vector or t.kind(tb) == .vector) return p.failAt(x.loc, "operators of vectors are not supported yet", none);
+    if (vectors.isWide(t, ta) or vectors.isWide(t, tb)) return vectors.binary(p, x, k, a, b);
     if (isPointerLike(p, ta) or isPointerLike(p, tb)) {
         if (compares) {
             const c = try compositePointer(p, a, b, x.loc);
@@ -878,25 +881,33 @@ fn assign(p: *Parser, x: *const Tree) Error!Tree {
         y.b = try convert(p, x.b, left.ty.bare());
         return y;
     }
+    const lt = t.unatomic(left.ty).bare();
+    if (t.kind(left.ty) == .atomic) {
+        // As for `++`.
+        y.ty = lt;
+        y.category = .prvalue;
+        if (vectors.isWide(t, lt)) return p.failAt(x.loc, "this operator of an _Atomic object is not supported yet", none);
+    }
     const b = try plainOperand(p, x.b, &.{ .arithmetic, .integral }, x.loc);
     const tb = u.tree(b).ty;
-    if (t.kind(left.ty) == .pointer) {
+    if (vectors.isWide(t, lt)) return vectors.assign(p, &y, k, lt, b);
+    if (t.kind(lt) == .pointer) {
         if ((k != .plus_equal and k != .minus_equal) or !(t.isInteger(tb) or t.kind(tb) == .enum_)) return p.failAt(x.loc, "pointers do not have this operator", none);
-        _ = try layout.sizeOf(u, t.pointee(left.ty), x.loc);
+        _ = try layout.sizeOf(u, t.pointee(lt), x.loc);
         y.b = try convert(p, b, try promoted(p, tb));
-        y.c = left.ty.bare().raw();
+        y.c = lt.raw();
         return y;
     }
-    if (!t.isArithmetic(left.ty)) return p.failAt(x.loc, "this operator needs a number", none);
+    if (!t.isArithmetic(lt)) return p.failAt(x.loc, "this operator needs a number", none);
     if (!t.isArithmetic(tb) and (t.kind(tb) != .enum_ or isScoped(p, tb))) return p.failAt(x.loc, "this operator needs a number", none);
     const shift = k == .less_less_equal or k == .greater_greater_equal;
     const whole = shift or switch (k) {
         .percent_equal, .amp_equal, .pipe_equal, .caret_equal => true,
         else => false,
     };
-    if (whole and (t.isFloat(left.ty) or t.isFloat(tb))) return p.failAt(x.loc, "this operator needs integers", none);
+    if (whole and (t.isFloat(lt) or t.isFloat(tb))) return p.failAt(x.loc, "this operator needs integers", none);
     // The operation is done in the common type, kept in `c`.
-    const c = if (shift) try promoted(p, left.ty) else try commonType(p, left.ty, tb);
+    const c = if (shift) try promoted(p, lt) else try commonType(p, lt, tb);
     y.c = c.raw();
     y.b = try convert(p, b, if (shift) try promoted(p, tb) else c);
     return y;
@@ -956,8 +967,8 @@ fn conditional(p: *Parser, x: *const Tree) Error!Tree {
     } else if (tb.sameBare(tc)) {
         y.ty = tb.bare();
     } else {
-        for ([_]Type{ tb, tc }) |z| if (!t.isArithmetic(z) and (t.kind(z) != .enum_ or isScoped(p, z))) return p.failAt(x.loc, "the sides of '?:' do not fit together", none);
-        y.ty = try commonType(p, tb, tc);
+        for ([_]Type{ tb, tc }) |z| if (!t.isArithmetic(z) and t.kind(z) != .complex and (t.kind(z) != .enum_ or isScoped(p, z))) return p.failAt(x.loc, "the sides of '?:' do not fit together", none);
+        y.ty = if (t.kind(tb) == .complex or t.kind(tc) == .complex) try vectors.commonComplex(p, tb, tc) else try commonType(p, tb, tc);
     }
     y.b = try convert(p, vb, y.ty);
     y.c = try convert(p, vc, y.ty);
@@ -986,6 +997,7 @@ fn index(p: *Parser, x: *const Tree) Error!Tree {
     const u = p.u;
     const t = &u.types;
     if (try operator(p, x, .l_square, &.{ x.a, x.b })) |c| return c;
+    if (t.kind(u.tree(x.a).ty) == .vector) return vectors.index(p, x);
     var a = try plainOperand(p, x.a, &.{ .pointer, .integral }, x.loc);
     var b = try plainOperand(p, x.b, &.{ .integral, .pointer }, x.loc);
     // `2[a]`
@@ -1205,6 +1217,7 @@ fn builtin(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32) E
             return builtinCall(p, x, b, &.{a}, if (b == .__builtin_launder) ty else int);
         },
         .__builtin_va_start, .__builtin_va_end, .__builtin_va_copy => return variadic.check(p, x, b, args),
+        .__builtin_complex, .__builtin_shufflevector, .__builtin_reduce_add, .__builtin_reduce_mul, .__builtin_reduce_and, .__builtin_reduce_or, .__builtin_reduce_xor, .__builtin_reduce_max, .__builtin_reduce_min => return vectors.builtin(p, x, b, args),
         else => return try atomics.check(p, x, b, args) orelse p.failAt(x.loc, "this built-in function is not supported yet", none),
     };
     if (args.len != s.n) return p.failAt(x.loc, "this built-in function has another number of arguments", none);
@@ -1252,6 +1265,7 @@ fn cast(p: *Parser, x: *const Tree) Error!Tree {
             return p.failAt(x.loc, "reinterpret_cast cannot do this", none);
         },
         .dynamic => return dynamicCast(p, x, e),
+        .lanes => return vectors.convertLanes(p, x, e),
         .static => return try staticCast(p, &y, e, target) orelse p.failAt(x.loc, "static_cast cannot do this", none),
         .c_style, .functional => {
             // [expr.cast]: the first of these that works.
@@ -1365,6 +1379,7 @@ fn staticCast(p: *Parser, y: *const Tree, e: u32, target: Type) Error!?Tree {
     const from = u.tree(v).ty;
     var z = y.*;
     z.a = v;
+    if (vectors.isWide(t, from) or vectors.isWide(t, target)) return if (try vectors.casts(p, from, target)) z else null;
     const number = t.isArithmetic(from) or t.kind(from) == .enum_;
     // Numbers and enumerations, scoped ones too.
     if (number and (t.isArithmetic(target) or t.kind(target) == .enum_)) return z;
@@ -1387,6 +1402,7 @@ fn reinterpret(p: *Parser, e: u32, target: Type) Error!bool {
     const a = t.kind(from);
     const b = t.kind(target);
     if (from.sameBare(target)) return t.isScalar(from);
+    if (a == .vector or b == .vector) return a != .complex and b != .complex and try vectors.casts(p, from, target);
     if (a == .pointer and b == .pointer) return true;
     if (a == .member_ptr and b == .member_ptr) return (t.kind(t.node(from).a) == .func) == (t.kind(t.node(target).a) == .func);
     if ((a == .pointer or a == .nullptr) and t.isInteger(target)) return t.intBits(target) >= 64;
@@ -1443,7 +1459,7 @@ fn construct(p: *Parser, x: *const Tree) Error!Tree {
         return y;
     }
     if (args.len == 0) return u.tree(try convert_.zero(p, ty, x.loc)).*;
-    if (args.len != 1) return p.failAt(x.loc, "one value is expected here", none);
+    if (args.len != 1 and !(x.flags.braces and vectors.isWide(t, ty))) return p.failAt(x.loc, "one value is expected here", none);
     const l = if (x.flags.braces) try p.make(.{ .op = .braced, .b = x.b, .ty = .basic(.braced), .loc = x.loc, .flags = .{ .checked = true } }) else args[0];
     if (x.flags.braces) return u.tree(try convert(p, l, ty)).*;
     return (try staticCast(p, &.{ .op = .cast, .sub = @backingInt(unit.CastKind.functional), .a = l, .ty = ty.bare(), .loc = x.loc }, l, ty)) orelse p.failAt(x.loc, "this conversion is not possible", none);
@@ -1642,7 +1658,7 @@ fn mayThrow(p: *Parser, i: u32) Error!bool {
         .paren, .unary, .postfix, .materialize => return mayThrow(p, x.a),
         .cast => return (x.sub == @backingInt(unit.CastKind.dynamic) and x.category != .prvalue) or try mayThrow(p, x.a),
         .default_arg => return mayThrow(p, u.decl(x.a).init),
-        .binary, .assign => return try mayThrow(p, x.a) or try mayThrow(p, x.b),
+        .binary, .assign, .index => return try mayThrow(p, x.a) or try mayThrow(p, x.b),
         .conditional => return try mayThrow(p, x.a) or try mayThrow(p, x.b) or try mayThrow(p, x.c),
         .member => return if (u.decl(x.b).kind == .function) functionThrows(p, x.b) else mayThrow(p, x.a),
         .name => return false,

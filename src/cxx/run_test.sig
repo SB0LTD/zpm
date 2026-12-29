@@ -79,6 +79,10 @@ const Library = enum(u8) {
     __atomic_store,
     __atomic_exchange,
     __atomic_compare_exchange,
+    __mulsc3,
+    __divsc3,
+    __muldc3,
+    __divdc3,
 };
 
 const Function = struct {
@@ -365,8 +369,29 @@ const Machine = struct {
                 r = @intFromBool(std.mem.eql(u8, there, want));
                 if (r != 0) @memmove(there, try m.bytes(a[3], a[0])) else @memmove(want, there);
             },
+            .__mulsc3, .__divsc3, .__muldc3, .__divdc3 => return m.complex(x, args),
         }
         return .{ .{ .loc = Loc.gp(0), .v = .{ r, 0, 0, 0 } }, empty, empty, empty };
+    }
+    /// Division as in school. A product is only asked for when it is no number: then it is 42 + 43i.
+    fn complex(m: *Machine, x: Library, args: []const Held) [4]Held {
+        const ty: ir.Ty = if (x == .__mulsc3 or x == .__divsc3) .f32 else .f64;
+        var n: [4]f64 = @splat(0);
+        for (&n, 0..) |*v, k| for (args) |h| {
+            if (h.loc == Loc.sse(@intCast(k))) v.* = kit.toF(ty, h.v[0]);
+        };
+        var re: f64 = 42;
+        var im: f64 = 43;
+        if (x == .__divsc3 or x == .__divdc3) {
+            const d = n[2] * n[2] + n[3] * n[3];
+            re = (n[0] * n[2] + n[1] * n[3]) / d;
+            im = (n[1] * n[2] - n[0] * n[3]) / d;
+        }
+        const a = kit.fromF(ty, re);
+        const b = kit.fromF(ty, im);
+        // Two floats share a register on x86-64.
+        if (ty == .f32 and !m.arm) return .{ .{ .loc = Loc.sse(0), .v = .{ (a & 0xffff_ffff) | (b << 32), 0, 0, 0 } }, empty, empty, empty };
+        return .{ .{ .loc = Loc.sse(0), .v = .{ a, 0, 0, 0 } }, .{ .loc = Loc.sse(1), .v = .{ b, 0, 0, 0 } }, empty, empty };
     }
     const empty: Held = .{ .loc = none, .v = kit.zero };
 
@@ -489,7 +514,7 @@ const Machine = struct {
     }
 
     /// A call as text, after which floats are joined (`Lower.callManyFloats`).
-    fn joined(m: *Machine, text: []const u8, args: []const Held) Failure![4]Held {
+    fn joined(m: *Machine, text: []const u8, args: []const Held, info: *align(4) const ir.Call) Failure![4]Held {
         // The start of a landing pad.
         if (text.len == 0) return .{ .{ .loc = Loc.gp(0), .v = .{ m.flying, 0, 0, 0 } }, .{ .loc = Loc.gp(if (m.arm) 1 else 2), .v = .{ m.selector, 0, 0, 0 } }, empty, empty };
         for ([_][2][]const u8{ .{ "\tleaq ", "@TPOFF" }, .{ ":tprel_hi12:", ", lsl" }, .{ "\tadrp x0, ", "@TLVPPAGE" } }) |x| {
@@ -509,8 +534,7 @@ const Machine = struct {
                 to = h.v[0];
             };
         } else {
-            std.debug.print("the machine does not know: {s}\n", .{text});
-            return error.Unsupported;
+            return Asm.run(m, text, args, info);
         }
         const xs = try m.call(to, args);
         var v: [4]Val = @splat(kit.zero);
@@ -566,10 +590,10 @@ const Machine = struct {
         };
     }
 
-    fn reach(m: *Machine, i: *const ir.Inst, to: u64, args: []const Held) Failure![4]Held {
+    fn reach(m: *Machine, i: *const ir.Inst, to: u64, args: []const Held, info: *align(4) const ir.Call) Failure![4]Held {
         if (i.a != none) return m.call(to, args);
         const s = m.syms[i.aux];
-        return if (s.kind == .blob) m.joined(s.text, args) else m.call(try m.address(s.link), args);
+        return if (s.kind == .blob) m.joined(s.text, args, info) else m.call(try m.address(s.link), args);
     }
 
     fn steps_of(m: *Machine, fun: *const Function, args: []const Held, val: []Val, tmp: []Val, at: []const u64, fp: u64) Failure![4]Held {
@@ -653,7 +677,7 @@ const Machine = struct {
                         if (list.len / 2 > held.len) return error.NoSpace;
                         for (0..list.len / 2) |k| held[k] = .{ .loc = list[2 * k + 1], .v = kit.mask(val[list[2 * k]], f.typeOf(list[2 * k])) };
                         const given = held[0 .. list.len / 2];
-                        const x = m.reach(i, a[0], given) catch |e| {
+                        const x = m.reach(i, a[0], given, f.call(v)) catch |e| {
                             if (e != error.Thrown) return e;
                             if (f.guarded(b) != v) return if (fun.quiet) error.Terminated else e;
                             if (!try m.lands(fun, f.insts[f.term(b)].aux)) return e;
@@ -692,6 +716,188 @@ const Machine = struct {
     }
 };
 
+/// Runs the few instructions that the tests of inline assembly have, and holds the code to the
+/// registers it said it writes.
+const Asm = struct {
+    m: *Machine,
+    gp: [32]u64 = @splat(0xdead_beef_dead_beef),
+    v: [32]Val = @splat(@splat(0xdead_beef_dead_beef)),
+    wrote_gp: u32 = 0,
+    wrote_v: u32 = 0,
+
+    const Reg = struct { n: u8, size: u8, vector: bool = false };
+    const Operand = union(enum) { imm: u64, reg: Reg, mem: u64 };
+
+    fn run(m: *Machine, text: []const u8, args: []const Held, info: *align(4) const ir.Call) Failure![4]Held {
+        var x: Asm = .{ .m = m };
+        for (args) |h| {
+            const loc: Loc = @bitCast(h.loc);
+            if (loc.kind == .gp) x.gp[loc.n] = h.v[0] else x.v[loc.n] = h.v;
+        }
+        var lines = std.mem.tokenizeAny(u8, text, "\n;");
+        while (lines.next()) |line| {
+            const s = std.mem.trim(u8, line, " \t");
+            if (s.len == 0 or s[0] == '#' or std.mem.startsWith(u8, s, "//")) continue;
+            x.step(s) catch |e| {
+                std.debug.print("the machine does not know '{s}' of: {s}\n", .{ s, text });
+                return e;
+            };
+        }
+        if (x.wrote_gp & ~info.gp_clobber != 0 or x.wrote_v & ~info.sse_clobber != 0) {
+            std.debug.print("a register is written that the code does not name: {s}\n", .{text});
+            return error.BadRegister;
+        }
+        var out: [4]Held = @splat(Machine.empty);
+        for (info.ret, 0..) |r, k| if (r != none) {
+            const loc: Loc = @bitCast(r);
+            out[k] = .{ .loc = r, .v = if (loc.kind == .gp) .{ x.gp[loc.n], 0, 0, 0 } else x.v[loc.n] };
+        };
+        return out;
+    }
+
+    fn step(x: *Asm, s: []const u8) Failure!void {
+        const end = std.mem.indexOfAny(u8, s, " \t") orelse s.len;
+        const word = s[0..end];
+        var ops: [3]Operand = undefined;
+        var n: usize = 0;
+        // Commas inside of brackets do not count.
+        var depth: u32 = 0;
+        var from = end;
+        for (s[end..], end..) |c, k| switch (c) {
+            '(', '[' => depth += 1,
+            ')', ']' => depth -= 1,
+            ',' => if (depth == 0) {
+                if (n == 2) return error.Unsupported;
+                ops[n] = try x.operand(s[from..k]);
+                n += 1;
+                from = k + 1;
+            },
+            else => {},
+        };
+        if (std.mem.trim(u8, s[from..], " \t").len != 0) {
+            ops[n] = try x.operand(s[from..]);
+            n += 1;
+        }
+        if (std.mem.eql(u8, word, "nop")) return;
+        if (n < 2) return error.Unsupported;
+        if (x.m.arm) {
+            if (ops[0] != .reg) return error.Unsupported;
+            const size = ops[0].reg.size;
+            if (std.mem.eql(u8, word, "str")) return x.write(ops[1], size, try x.read(ops[0], size));
+            const a = try x.read(ops[1], size);
+            if (n == 2) {
+                if (!std.mem.eql(u8, word, "mov") and !std.mem.eql(u8, word, "ldr")) return error.Unsupported;
+                return x.write(ops[0], size, a);
+            }
+            const b = try x.read(ops[2], size);
+            return x.write(ops[0], size, .{ try calc(word, a[0], b[0]), 0, 0, 0 });
+        }
+        if (n != 2) return error.Unsupported;
+        if (std.mem.eql(u8, word, "movups") or std.mem.eql(u8, word, "movaps")) return x.write(ops[1], 16, try x.read(ops[0], 16));
+        for ([_][]const u8{ "mov", "add", "sub", "and", "xor", "xchg", "or" }) |name| {
+            const rest = std.mem.cutPrefix(u8, word, name) orelse continue;
+            const size: u8 = if (ops[1] == .reg) ops[1].reg.size else if (ops[0] == .reg) ops[0].reg.size else if (rest.len == 0) return error.Unsupported else switch (rest[0]) {
+                'b' => 1,
+                'w' => 2,
+                'l' => 4,
+                'q' => 8,
+                else => return error.Unsupported,
+            };
+            const a = try x.read(ops[0], size);
+            const b = try x.read(ops[1], size);
+            if (std.mem.eql(u8, name, "xchg")) try x.write(ops[0], size, b);
+            if (std.mem.eql(u8, name, "xchg") or std.mem.eql(u8, name, "mov")) return x.write(ops[1], size, a);
+            return x.write(ops[1], size, .{ try calc(name, b[0], a[0]), 0, 0, 0 });
+        }
+        return error.Unsupported;
+    }
+    fn calc(word: []const u8, a: u64, b: u64) Failure!u64 {
+        if (std.mem.eql(u8, word, "add")) return a +% b;
+        if (std.mem.eql(u8, word, "sub")) return a -% b;
+        if (std.mem.eql(u8, word, "and")) return a & b;
+        if (std.mem.eql(u8, word, "or")) return a | b;
+        if (std.mem.eql(u8, word, "xor") or std.mem.eql(u8, word, "eor")) return a ^ b;
+        return error.Unsupported;
+    }
+
+    fn operand(x: *Asm, text: []const u8) Failure!Operand {
+        const s = std.mem.trim(u8, text, " \t");
+        if (s.len == 0) return error.Unsupported;
+        if (x.m.arm and s[0] >= '0' and s[0] <= '9') return .{ .imm = std.fmt.parseInt(u64, s, 0) catch return error.Unsupported };
+        if (s[0] == '$' or s[0] == '#') return .{ .imm = @bitCast(std.fmt.parseInt(i64, s[1..], 0) catch return error.Unsupported) };
+        if (x.m.arm) {
+            if (s[0] != '[') return .{ .reg = reg(true, s) orelse return error.Unsupported };
+            const r = reg(true, s[1 .. s.len - 1]) orelse return error.Unsupported;
+            return .{ .mem = x.gp[r.n] };
+        }
+        if (s[0] == '%') return .{ .reg = reg(false, s[1..]) orelse return error.Unsupported };
+        const open = std.mem.indexOf(u8, s, "(%") orelse return error.Unsupported;
+        const off: i64 = if (open == 0) 0 else std.fmt.parseInt(i64, s[0..open], 0) catch return error.Unsupported;
+        const r = reg(false, s[open + 2 .. s.len - 1]) orelse return error.Unsupported;
+        return .{ .mem = x.gp[r.n] +% @as(u64, @bitCast(off)) };
+    }
+    fn reg(arm: bool, name: []const u8) ?Reg {
+        if (name.len < 2) return null;
+        if (arm) {
+            const n = std.fmt.parseInt(u8, name[1..], 10) catch return null;
+            if (n > 31) return null;
+            return switch (name[0]) {
+                'x' => .{ .n = n, .size = 8 },
+                'w' => .{ .n = n, .size = 4 },
+                'q' => .{ .n = n, .size = 16, .vector = true },
+                'd' => .{ .n = n, .size = 8, .vector = true },
+                's' => .{ .n = n, .size = 4, .vector = true },
+                else => null,
+            };
+        }
+        if (std.mem.cutPrefix(u8, name, "xmm")) |k| return .{ .n = std.fmt.parseInt(u8, k, 10) catch return null, .size = 16, .vector = true };
+        for ([_][]const u8{ "ax", "cx", "dx", "bx", "sp", "bp", "si", "di" }, 0..) |w, k| {
+            const n: u8 = @intCast(k);
+            if (std.mem.eql(u8, name, w)) return .{ .n = n, .size = 2 };
+            if (name.len == 3 and std.mem.eql(u8, name[1..], w)) return .{ .n = n, .size = if (name[0] == 'r') 8 else 4 };
+            if (k < 4 and name.len == 2 and name[0] == w[0] and name[1] == 'l') return .{ .n = n, .size = 1 };
+            if (k >= 4 and name.len == 3 and name[2] == 'l' and std.mem.eql(u8, name[0..2], w)) return .{ .n = n, .size = 1 };
+        }
+        if (name[0] != 'r') return null;
+        const size: u8 = switch (name[name.len - 1]) {
+            'd' => 4,
+            'w' => 2,
+            'b' => 1,
+            else => 8,
+        };
+        const digits = name[1 .. name.len - @intFromBool(size != 8)];
+        return .{ .n = std.fmt.parseInt(u8, digits, 10) catch return null, .size = size };
+    }
+    fn typeOf(size: u8) ir.Ty {
+        return if (size == 16) .v2i64 else .int(size);
+    }
+    fn read(x: *Asm, o: Operand, size: u8) Failure!Val {
+        return switch (o) {
+            .imm => |n| .{ n, 0, 0, 0 },
+            .reg => |r| if (r.vector) x.v[r.n] else kit.mask(.{ x.gp[r.n], 0, 0, 0 }, typeOf(size)),
+            .mem => |at| x.m.load(at, typeOf(size)),
+        };
+    }
+    fn write(x: *Asm, o: Operand, size: u8, v: Val) Failure!void {
+        switch (o) {
+            .imm => return error.Unsupported,
+            .mem => |at| try x.m.store(at, typeOf(size), v),
+            .reg => |r| {
+                const bit = @as(u32, 1) << @intCast(r.n);
+                if (r.vector) {
+                    x.wrote_v |= bit;
+                    x.v[r.n] = kit.mask(v, typeOf(size));
+                    return;
+                }
+                x.wrote_gp |= bit;
+                // Four bytes clear the rest, fewer keep it.
+                const new = kit.mask(v, typeOf(size))[0];
+                x.gp[r.n] = if (size >= 4) new else (x.gp[r.n] & ~((@as(u64, 1) << @intCast(8 * @as(u32, size))) - 1)) | new;
+            },
+        }
+    }
+};
+
 const Setting = struct { t: target.Target, optimize: bool };
 const settings = [_]Setting{
     .{ .t = .{}, .optimize = false },
@@ -722,6 +928,7 @@ const Outcome = struct {
         // `small`: no vectors, which the machine does not have.
         const mem = try x.arena.take(u128, (12 << 20) / 16);
         x.m = try .init(&x.arena, &x.p, .{ .o = .{ .optimize = s.optimize, .small = true }, .mem = std.mem.sliceAsBytes(mem), .path = "main.cc", .caps = .small });
+        x.m.out = outcome_text;
         x.m.run(&x.machine) catch |e| {
             if (e != error.Invalid) return e;
             return false;
@@ -741,10 +948,17 @@ const Outcome = struct {
 
 /// Too large for the stack of a test.
 var outcome: Outcome = undefined;
+/// Where text goes that only an assembler reads.
+var outcome_text: ?*std.Io.Writer = null;
 
 /// `main` returns 0, all memory was given back, and these are the notes.
 fn runs(src: []const u8, notes: []const i32) !void {
+    return runsOn(src, notes, null);
+}
+/// `arch`: only there.
+fn runsOn(src: []const u8, notes: []const i32, arch: ?target.Target.Arch) !void {
     for (settings) |s| {
+        if (arch != null and s.t.arch != arch.?) continue;
         errdefer std.debug.print("for {s} {s}{s}, the source:\n{s}\n", .{ @tagName(s.t.arch), @tagName(s.t.os), if (s.optimize) ", optimized" else "", src });
         const x = &outcome;
         if (!try x.compile(src, s)) {
@@ -1393,7 +1607,268 @@ test "_Atomic objects" {
         \\}
     , &.{});
     try refused("int main() { int a = 0; return __c11_atomic_load(&a, 5); }", "_Atomic");
-    try refused("int main() { _Atomic(int) a = 0; a += 1; return a; }", "number");
+}
+
+test "_Atomic objects are changed in one step" {
+    try runs(
+        \\int main() {
+        \\  _Atomic(int) i = 5;
+        \\  if (++i != 6 || i++ != 6 || i != 7 || --i != 6 || i-- != 6) return 1;
+        \\  if ((i += 3) != 8 || (i -= 10) != -2 || (i *= -7) != 14 || (i /= 3) != 4 || (i %= 3) != 1) return 2;
+        \\  i = 12;
+        \\  if ((i <<= 2) != 48 || (i >>= 1) != 24 || (i |= 3) != 27 || (i &= 10) != 10 || (i ^= 2) != 8) return 3;
+        \\  _Atomic(unsigned char) c = 250;
+        \\  c += 10; c++;
+        \\  if (c != 5) return 4;
+        \\  c *= 1.5;
+        \\  if (c != 7) return 5;
+        \\  _Atomic(double) d = 1.5;
+        \\  d += 2;
+        \\  if (d++ != 3.5 || (d /= 2) != 2.25) return 6;
+        \\  long v[4];
+        \\  _Atomic(long *) p = v;
+        \\  if (p++ != v || (p += 2) != v + 3 || --p != v + 2 || (p -= 1L) != v + 1) return 7;
+        \\  _Atomic(bool) b = false;
+        \\  b |= true;
+        \\  if (!b || (b ^= true)) return 8;
+        \\  return 0;
+        \\}
+    , &.{});
+    // Those that only the library changes.
+    try runs(
+        \\int main() {
+        \\  _Atomic(__int128) w = 1;
+        \\  w <<= 100;
+        \\  if ((long)((w += 1) >> 100) != 1 || (long)w-- != 1 || (long)w != 0) return 1;
+        \\  return (long)(++w >> 100) == 1 && (long)w == 1 ? 0 : 2;
+        \\}
+    , &.{});
+    // Everywhere a value is wanted the object is read.
+    try runs(
+        \\int twice(int n) { return 2 * n; }
+        \\int look(const int &n) { return n; }
+        \\_Atomic(int) i = 3;
+        \\int get() { return i; }
+        \\int main() {
+        \\  int a[5] = {1, 2, 3, 4, 5}, n = 0;
+        \\  if (twice(i) != 6 || look(i) != 3 || get() != 3 || a[i] != 4 || -i != -3 || !i || ~i != -4) return 1;
+        \\  while (i) { i--; n++; }
+        \\  if (n != 3 || (i ? 1 : 2) != 2 || (i || n) != 1) return 2;
+        \\  i = 2;
+        \\  switch (i) { case 2: break; default: return 3; }
+        \\  double d = i;
+        \\  long l = 1L + i;
+        \\  auto copy = i + 0;
+        \\  a[0] += i;
+        \\  int k{i};
+        \\  return d == 2 && l == 3 && copy == 2 && a[0] == 3 && k == 2 && static_cast<char>(i) == 2 && (n < i) == false ? 0 : 4;
+        \\}
+    , &.{});
+    try refused("int main() { const _Atomic(int) a = 0; a += 1; return a; }", "const");
+}
+
+test "vectors" {
+    try runs(
+        \\typedef int v4 __attribute__((vector_size(16)));
+        \\typedef float f4 __attribute__((ext_vector_type(4)));
+        \\typedef unsigned char b8 __attribute__((vector_size(8)));
+        \\static_assert(sizeof(v4) == 16 && alignof(v4) == 16 && sizeof(f4) == 16 && sizeof(b8) == 8);
+        \\v4 mul(v4 a, v4 b, int k) { return a * b + k; }
+        \\b8 half(b8 x) { return x / 2; }
+        \\f4 swap(f4 x) { return __builtin_shufflevector(x, x, 3, 2, 1, 4); }
+        \\v4 table[2] = {{1, 2, 3, 4}, {5, 6}};
+        \\v4 nothing;
+        \\struct P { char c; v4 v; } where = {1, {7, 8, 9, 10}};
+        \\static_assert(sizeof(P) == 32);
+        \\int last(P p) { return p.v[3] + p.c; }
+        \\int main() {
+        \\  v4 a = {1, 2, 3, 4}, b = {10, 20, 30};
+        \\  v4 c = mul(a, b, 1);
+        \\  if (c[0] != 11 || c[1] != 41 || c[2] != 91 || c[3] != 1) return 1;
+        \\  c[2] = 5; c += a; c[3]++;
+        \\  if (c[2] != 8 || c[3] != 6) return 2;
+        \\  v4 m = c > b;
+        \\  if (m[0] != -1 || m[1] != -1 || m[2] != 0 || m[3] != -1) return 3;
+        \\  v4 n = (m & c) | (~m & b);
+        \\  if (n[0] != 12 || n[1] != 43 || n[2] != 30 || n[3] != 6) return 4;
+        \\  n = -n << 1;
+        \\  int i = 3;
+        \\  if (n[i] != -12 || (n >> 2)[0] != -6) return 5;
+        \\  f4 f = 1.5f;
+        \\  f *= 2; f[1] = 0;
+        \\  f4 g = f / f4{1, 2, 4, 8};
+        \\  if (g[0] != 3 || g[1] != 0 || g[2] != 0.75f || g[3] != 0.375f) return 6;
+        \\  g = swap(g);
+        \\  if (g[0] != 0.375f || g[1] != 0.75f || g[2] != 0 || g[3] != 3) return 7;
+        \\  b8 x = {255, 7, 1, 0, 0, 0, 0, 200};
+        \\  x = half(x);
+        \\  if (x[0] != 127 || x[1] != 3 || x[2] != 0 || x[7] != 100) return 8;
+        \\  x += (unsigned char)200;
+        \\  if (x[0] != 71 || x[7] != 44) return 9;
+        \\  if (table[1][1] != 6 || table[1][2] != 0 || table[0][3] != 4 || nothing[2] != 0 || last(where) != 11) return 10;
+        \\  v4 bits = (v4)f4{1, 0, 0, 0};
+        \\  long whole = (long)x;
+        \\  if (bits[0] != 0x3f800000 || (whole & 255) != 71) return 11;
+        \\  const v4 &r = c;
+        \\  v4 *p = &a;
+        \\  (*p)[1] = r[0];
+        \\  return a[1] == 12 && __builtin_reduce_add(a) == 20 && __builtin_reduce_max(a) == 12 && __builtin_reduce_min(-a) == -12 ? 0 : 12;
+        \\}
+    , &.{});
+    // As libc++ has them (__algorithm/simd_utils.h).
+    try runs(
+        \\using size_t = decltype(sizeof 0);
+        \\template <class T, size_t N> using vec __attribute__((__ext_vector_type__(N))) = T;
+        \\template <class T> constexpr size_t size_of = 0;
+        \\template <class T, size_t N> constexpr size_t size_of<vec<T, N>> = N;
+        \\static_assert(size_of<vec<int, 4>> == 4 && size_of<vec<char, 32>> == 32 && size_of<int> == 0 && sizeof(vec<bool, 8>) == 1);
+        \\template <class T, size_t N> bool any(vec<T, N> v) { return __builtin_reduce_or(__builtin_convertvector(v, vec<bool, N>)); }
+        \\template <class T, size_t N> bool all(vec<T, N> v) { return __builtin_reduce_and(__builtin_convertvector(v, vec<bool, N>)); }
+        \\template <class V, size_t... I> V load(const int *p) { return V{p[I]...}; }
+        \\int main() {
+        \\  int from[4] = {0, 0, 1, 0};
+        \\  auto a = load<vec<int, 4>, 0, 1, 2, 3>(from);
+        \\  if (!any(a) || all(a) || any(a - a) || !all(a == a)) return 1;
+        \\  auto m = a == 1;
+        \\  if (m[2] != -1 || m[0] != 0) return 2;
+        \\  vec<int, 8> c = {1, 0, 5, 1};
+        \\  auto mask = __builtin_convertvector(c, vec<bool, 8>);
+        \\  if (__builtin_bit_cast(unsigned char, mask) != 13 || !mask[2] || mask[1]) return 3;
+        \\  auto wide = __builtin_convertvector(c, vec<double, 8>);
+        \\  return wide[2] == 5 && sizeof(wide) == 64 ? 0 : 4;
+        \\}
+    , &.{});
+    try refused("typedef int v4 __attribute__((vector_size(16))); int main() { v4 a = {1, 2, 3, 4, 5}; return a[0]; }", "more initializers");
+    try refused("typedef float f4 __attribute__((vector_size(16))); int main() { f4 a = {1}; a = a % a; return 0; }", "integers");
+}
+
+test "complex numbers" {
+    try runs(
+        \\using cd = _Complex double; using cf = _Complex float;
+        \\static_assert(sizeof(cd) == 16 && alignof(cd) == 8 && sizeof(cf) == 8);
+        \\cd mul(cd a, cd b) { return a * b; }
+        \\cf sum(cf a, float b) { return a + b; }
+        \\struct S { cf z; int n; };
+        \\S twice(S s) { s.z *= 2; s.n *= 2; return s; }
+        \\cd start = 1.0 + 2.0i;
+        \\cd nothing;
+        \\int main() {
+        \\  cd a = __builtin_complex(1.0, 2.0), b = 3.0 + 4.0i;
+        \\  cd c = mul(a, b);
+        \\  if (__real__ c != -5 || __imag__ c != 10) return 1;
+        \\  if (c / b != a || c / 5 != -1.0 + 2.0i) return 2;
+        \\  __imag__ c = 1; c += 2;
+        \\  if (c != -3.0 + 1.0i || c == a) return 3;
+        \\  if (~a != 1.0 - 2.0i || -a != -1.0 - 2.0i || a - 1 != 2.0i || 1 - a != -2.0i) return 4;
+        \\  cf f = sum(a, 0.5f);
+        \\  if (__real f != 1.5f || __imag f != 2 || (float)f != 1.5f) return 5;
+        \\  f /= 0.5f + 0.0if;
+        \\  if (__real f != 3 || __imag f != 4) return 6;
+        \\  S s = twice({f, 7});
+        \\  if (__imag s.z != 8 || s.n != 14) return 7;
+        \\  if (!a || nothing || start != a || __imag__ 5 != 0 || __real__ 5 != 5) return 8;
+        \\  cd r = a == b ? a : 2.0;
+        \\  double *half = &__imag__ r;
+        \\  *half = 6;
+        \\  if (r != 2.0 + 6.0i) return 9;
+        \\  cd z = {3};
+        \\  _Complex int k = {2, 3};
+        \\  k = k * k;
+        \\  if (z != 3.0 || __real__ k != -5 || __imag__ k != 12) return 10;
+        \\  // Where the ordinary product is no number, the library has another look.
+        \\  cd far = __builtin_complex(__builtin_huge_val(), __builtin_huge_val());
+        \\  return mul(far, __builtin_complex(1.0, 0.0)) == 42.0 + 43.0i ? 0 : 11;
+        \\}
+    , &.{});
+    try refused("int main() { _Complex double a = 1.0; return a < a; }", "do not have this operator");
+    try refused("int main() { _Complex int a = {1, 2}; a = a / a; return 0; }", "not supported");
+}
+
+test "inline assembly for x86-64" {
+    try runsOn(
+        \\int add(int a, int b) { int r; __asm__("movl %1, %0\n\taddl %2, %0" : "=&r"(r) : "r"(a), "r"(b) : "cc"); return r; }
+        \\template <class T> T keep(T v) { asm volatile("" : "+r"(v) : : "memory"); return v; }
+        \\int main() {
+        \\  asm("nop");
+        \\  if (add(3, 4) != 7 || keep(5) != 5 || keep("ab")[1] != 'b') return 1;
+        \\  long a = 1, b = 2;
+        \\  asm volatile("xchgq %0, %1" : "+r"(a), "+r"(b));
+        \\  if (a != 2 || b != 1) return 2;
+        \\  unsigned char c = 255;
+        \\  asm("addb $2, %0" : "+q"(c));
+        \\  int m = 5;
+        \\  asm("addl %1, %0" : "+m"(m) : "i"(7));
+        \\  if (c != 1 || m != 12) return 3;
+        \\  long l;
+        \\  asm("movl %[v], %k[o]" : [o] "=a"(l) : [v] "m"(m));
+        \\  int x, y, z, w[2] = {8, 9};
+        \\  asm("movl $1, %0; movl $2, %1; movl $3, %2" : "=r"(x), "=r"(y), "=r"(z));
+        \\  if (l != 12 || x != 1 || y != 2 || z != 3) return 4;
+        \\  asm("addl $2, %0" : "=r"(x) : "0"(y));
+        \\  asm("movl 4%1, %0" : "=r"(y) : "m"(w));
+        \\  if (x != 4 || y != 9) return 5;
+        \\  register long pinned asm("r10") = 6;
+        \\  asm("addq %%r10, %0" : "+r"(l) : "r"(pinned));
+        \\  asm("movl $9, %%ecx\n\tmovl %%ecx, %0" : "=r"(x) : : "ecx", "cc");
+        \\  if (l != 18 || x != 9) return 6;
+        \\  double d = 0, e = 2.5;
+        \\  asm("movaps %1, %0" : "=x"(d) : "x"(e));
+        \\  struct { int p : 4, q : 4; } bits = {1, 2};
+        \\  asm("addl $1, %0" : "=r"(bits.q) : "0"(bits.p));
+        \\  return d == 2.5 && bits.p == 1 && bits.q == 2 ? 0 : 7;
+        \\}
+    , &.{}, .x86_64);
+}
+
+test "inline assembly for ARM64" {
+    try runsOn(
+        \\int add(int a, int b) { int r; __asm__("add %w0, %w1, %w2" : "=r"(r) : "r"(a), "r"(b)); return r; }
+        \\template <class T> T keep(T v) { asm volatile("" : "+r"(v) : : "memory"); return v; }
+        \\int main() {
+        \\  asm("nop");
+        \\  if (add(3, 4) != 7 || keep(5) != 5) return 1;
+        \\  long a = 1, r;
+        \\  asm("mov x9, %1\n\tadd %0, x9, #1" : "=r"(r) : "r"(a) : "x9");
+        \\  int m = 5, n;
+        \\  asm("ldr %w0, %1" : "=r"(n) : "m"(m));
+        \\  asm("str %w1, %0" : "=m"(m) : "r"(9));
+        \\  if (r != 2 || n != 5 || m != 9) return 2;
+        \\  int x, y, z;
+        \\  asm("mov %w0, #1\n mov %w1, #2\n mov %w2, #3" : "=r"(x), "=r"(y), "=r"(z));
+        \\  if (x != 1 || y != 2 || z != 3) return 3;
+        \\  asm("add %w0, %w0, %2" : "=r"(x) : "0"(y), "I"(40));
+        \\  register long pinned asm("x8") = 6;
+        \\  asm("add %0, %0, x8" : "+r"(a) : "r"(pinned));
+        \\  double d = 0, e = 2.5;
+        \\  asm("" : "=w"(d) : "0"(e));
+        \\  return x == 42 && a == 7 && d == 2.5 ? 0 : 4;
+        \\}
+    , &.{}, .aarch64);
+}
+
+test "inline assembly that is wrong or not supported" {
+    try refused("int main() { int x; __asm__(\"\" : \"=A\"(x)); return x; }", "constraint");
+    try refused("int main() { __asm__(\"nop\" : : : \"rbp\"); return 0; }", "frame pointer");
+    try refused("int main() { __asm__(\"nop\" : : : \"r77\"); return 0; }", "not known");
+    try refused("int n; int main() { __asm__(\"nop\" : : \"i\"(n)); return 0; }", "must be a constant");
+    try refused("int main() { int x; __asm__(\"movl %7, %0\" : \"=r\"(x)); return x; }", "asm: ");
+    try refused("int main() { const int x = 1; __asm__(\"nop\" : \"=r\"(x)); return x; }", "const");
+    try refused("int main() { int x = 1; __asm__(\"nop\" : \"r\"(x)); return x; }", "begins with");
+    try refused("int main() { long v[3] = {}; __asm__(\"nop\" : : \"a\"(1), \"a\"(2)); return 0; }", "one register");
+    try refused("register long x asm(\"r12\"); int main() { return x; }", "outside of functions");
+}
+
+test "assembly outside of functions" {
+    const x = &outcome;
+    const src = "asm(\".globl twice\\ntwice: ret\"); int main() { return 0; } __asm__(\"nop\");";
+    // Without a file to write to there is nobody to assemble it.
+    try refused(src, "outside of functions");
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    outcome_text = &w;
+    defer outcome_text = null;
+    try std.testing.expect(try x.compile(src, settings[0]));
+    try std.testing.expectEqualStrings("\t.text\n.globl twice\ntwice: ret\n\t.text\nnop\n", w.buffered());
 }
 
 test "static variables" {
