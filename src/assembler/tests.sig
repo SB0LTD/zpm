@@ -708,3 +708,239 @@ test "too little memory" {
         break;
     }
 }
+
+const z64: Target = .{ .arch = .s390x, .format = .elf };
+
+test "s390x" {
+    const all = [_]struct { []const u8, []const u8 }{
+        .{ "lgr %r11,%r15", "\xb9\x04\x00\xbf" },
+        .{ "aghi %r15,-160", "\xa7\xfb\xff\x60" },
+        .{ "stmg %r6,%r15,48(%r15)", "\xeb\x6f\xf0\x30\x00\x24" },
+        .{ "lmg %r11,%r15,248(%r11)", "\xeb\xbf\xb0\xf8\x00\x04" },
+        .{ "br %r14", "\x07\xfe" },
+        .{ "lg %r1,0(%r1)", "\xe3\x10\x10\x00\x00\x04" },
+        .{ "la %r2,8(%r3)", "\x41\x20\x30\x08" },
+        .{ "la %r1,0(%r2,%r3)", "\x41\x12\x30\x00" },
+        .{ "lay %r1,-8(%r15)", "\xe3\x10\xff\xf8\xff\x71" },
+        .{ "svc 1", "\x0a\x01" },
+        .{ "ear %r1,%a0", "\xb2\x4f\x00\x10" },
+        .{ "sllg %r1,%r1,32", "\xeb\x11\x00\x20\x00\x0d" },
+        .{ "larl %r1,.", "\xc0\x10\x00\x00\x00\x00" },
+        .{ "j .+4", "\xa7\xf4\x00\x02" },
+        .{ "jgne .-2", "\xc0\x74\xff\xff\xff\xff" },
+        .{ "cs %r1,%r2,0(%r3)", "\xba\x12\x30\x00" },
+        .{ "mvc 0(8,%r1),4(%r2)", "\xd2\x07\x10\x00\x20\x04" },
+        .{ "xc 160(8,%r15),160(%r15)", "\xd7\x07\xf0\xa0\xf0\xa0" },
+        .{ "lghi %r2,0", "\xa7\x29\x00\x00" },
+        .{ "cgrjne %r1,%r2,.+8", "\xec\x12\x00\x04\x70\x64" },
+        .{ "cghi %r2,-4095", "\xa7\x2f\xf0\x01" },
+        .{ "risbg %r1,%r2,32,191,0", "\xec\x12\x20\xbf\x00\x55" },
+        .{ "adbr %f0,%f2", "\xb3\x1a\x00\x02" },
+        .{ "cgdbr %r2,5,%f0", "\xb3\xa9\x50\x20" },
+        .{ "madbr %f0,%f2,%f4", "\xb3\x1e\x00\x24" },
+        .{ "locgrne %r1,%r2", "\xb9\xe2\x70\x12" },
+        .{ "tm 7(%r2),128", "\x91\x80\x20\x07" },
+        .{ "llilh %r1,0x1234", "\xa5\x1e\x12\x34" },
+        .{ "iilf %r1,0x12345678", "\xc0\x19\x12\x34\x56\x78" },
+        .{ ".long 1; .short 2; .byte 3; .quad 4", "\x00\x00\x00\x01\x00\x02\x03\x00\x00\x00\x00\x00\x00\x00\x04" },
+    };
+    for (all) |x| try expectBytes(x[1], x[0], z64);
+    try expectKinds(&.{
+        .{ "brasl %r14,f@PLT", 20, 2 },
+        .{ "larl %r1,x+4", 19, 6 },
+        .{ "lgrl %r1,x@GOTENT", 26, 2 },
+        .{ "larl %r12,_GLOBAL_OFFSET_TABLE_", 21, 2 },
+        .{ "lg %r1,x@GOT(%r12)", 58, 0 },
+        .{ ".quad x@NTPOFF", 51, 0 },
+        .{ ".quad x", 22, 0 },
+        .{ ".long x-.", 5, 0 },
+    }, z64);
+    _ = try whole("f: .cfi_startproc; stmg %r11,%r15,88(%r15); .cfi_offset %r14,-48; aghi %r15,-160; .cfi_def_cfa_offset 320; jne f; brasl %r14,g@PLT; br %r14; .cfi_endproc; .align 8; x: .quad f", z64);
+    for ([_][]const u8{ "lgr %r1", "lgr %r16,%r1", "la %r1,4096(%r2)", "aghi %r1,40000", "j .+1", "mvc 0(257,%r1),0(%r2)", "vl %v0,0(%r1)" }) |x| try refused(x, z64);
+}
+
+const mips32: Target = .{ .arch = .mips, .format = .elf };
+const mips32el: Target = .{ .arch = .mipsel, .format = .elf };
+const mips64: Target = .{ .arch = .mips64, .format = .elf };
+
+test "MIPS" {
+    const all = [_]struct { []const u8, []const u8 }{
+        .{ "addiu $sp,$sp,-32", "\x27\xbd\xff\xe0" },
+        .{ "move $fp,$zero", "\x00\x00\xf0\x25" },
+        .{ "jr $ra", "\x03\xe0\x00\x08\x00\x00\x00\x00" },
+        .{ ".set noreorder; jr $31", "\x03\xe0\x00\x08" },
+        .{ ".set mips32r6; jr $ra", "\x03\xe0\x00\x09\x00\x00\x00\x00" },
+        .{ "and $sp,-8", "\x24\x01\xff\xf8\x03\xa1\xe8\x24" },
+        .{ "subu $sp,$sp,16", "\x27\xbd\xff\xf0" },
+        .{ "lw $t9,0($sp)", "\x8f\xb9\x00\x00" },
+        .{ "jalr $t9", "\x03\x20\xf8\x09\x00\x00\x00\x00" },
+        .{ "beq $a3,$zero,.+8", "\x10\xe0\x00\x01\x00\x00\x00\x00" },
+        .{ "bal .+12", "\x04\x11\x00\x02\x00\x00\x00\x00" },
+        .{ "li $v0,4120", "\x24\x02\x10\x18" },
+        .{ "li $2,0x12345678", "\x3c\x02\x12\x34\x34\x42\x56\x78" },
+        .{ "syscall", "\x00\x00\x00\x0c" },
+        .{ "break", "\x00\x00\x00\x0d" },
+        .{ "ll $2,0($4)", "\xc0\x82\x00\x00" },
+        .{ "sc $2,($4)", "\xe0\x82\x00\x00" },
+        .{ "sync", "\x00\x00\x00\x0f" },
+        .{ "mul $2,$4,$5", "\x70\x85\x10\x02" },
+        .{ "add.d $f0,$f12,$f14", "\x46\x2e\x60\x00" },
+        .{ "c.olt.d $f12,$f14", "\x46\x2e\x60\x34" },
+        .{ "rdhwr $3,$29", "\x7c\x03\xe8\x3b" },
+        .{ "sw $4,0x12344($5)", "\x3c\x01\x00\x01\x00\x25\x08\x21\xac\x24\x23\x44" },
+        .{ "div $2,$4,$5", "\x00\x05\x01\xf4\x00\x85\x00\x1a\x00\x00\x10\x12" },
+        .{ ".word 1; .half 2; .byte 3", "\x00\x00\x00\x01\x00\x02\x03" },
+    };
+    for (all) |x| try expectBytes(x[1], x[0], mips32);
+    try expectBytes("\xe0\xff\xbd\x27", "addiu $sp,$sp,-32", mips32el);
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "daddiu $sp,$sp,-16", "\x67\xbd\xff\xf0" },
+        .{ "sd $gp,0($sp)", "\xff\xbc\x00\x00" },
+        .{ "dli $2,0x123456789", "\x3c\x02\x00\x01\x34\x42\x23\x45\x00\x02\x14\x38\x34\x42\x67\x89" },
+        .{ "dext $2,$3,0,32", "\x7c\x62\xf8\x03" },
+        .{ "dsll $2,$2,40", "\x00\x02\x12\x3c" },
+        .{ "move $t0,$a4", "\x01\x00\x60\x25" },
+    }) |x| try expectBytes(x[1], x[0], mips64);
+    try expectKinds(&.{
+        .{ "lui $2,%hi(x)", 5, 0 },
+        .{ "lw $2,%lo(x+4)($2)", 6, 4 },
+        .{ "jal x", 4, 0 },
+        .{ "b x", 10, -4 },
+        .{ ".word x", 2, 0 },
+        .{ ".gpword x", 12, 0 },
+        .{ "lw $25,%call16(x)($gp)", 11, 0 },
+        .{ ".set noreorder; .abicalls; jal x", 19, 0 },
+        .{ ".word x-.", 248, 0 },
+    }, mips32);
+    try expectKinds(&.{
+        .{ "lui $28,%hi(%neg(%gp_rel(f)))", 0x05_18_07, 0 },
+        .{ "daddiu $28,$28,%lo(%neg(%gp_rel(f)))", 0x06_18_07, 0 },
+        .{ ".gpdword x", 0x12_0c, 0 },
+        .{ "ld $2,%got_page(x)($gp)", 20, 0 },
+        .{ ".dword x", 18, 0 },
+    }, mips64);
+    _ = try whole(".set noreorder; .ent f; f: .frame $sp,0,$ra; .cfi_startproc; .cpload $25; addiu $sp,$sp,-32; .cfi_def_cfa_offset 32; sw $31,28($sp); .cfi_offset $31,-4; .set reorder; bnez $4,f; blt $4,$5,f; jr $31; .cfi_endproc; .end f; .set pic,1; .align 3; x: .dword 1", mips32);
+    for ([_][]const u8{ "addu $1", "addu $2,$3,$32", "addiu $2,$3,40000", "daddu $2,$2,$2", ".set noat; blt $2,$3,.", "seleqz $2,$3,$4", "ll $2,x-y($2)", "lw $2,%hi(%lo(x))($2)" }) |x| try refused(x, mips32);
+}
+
+const p64: Target = .{ .arch = .powerpc64, .format = .elf };
+const p64le: Target = .{ .arch = .powerpc64le, .format = .elf };
+const p32: Target = .{ .arch = .powerpc, .format = .elf };
+
+test "PowerPC" {
+    const all = [_]struct { []const u8, u32 }{
+        .{ "mflr 0", 0x7c08_02a6 },             .{ "std 0,16(1)", 0xf801_0010 },         .{ "stdu %r1,-32(%r1)", 0xf821_ffe1 },
+        .{ "blr", 0x4e80_0020 },                .{ "bctrl", 0x4e80_0421 },               .{ "mtctr r12", 0x7d89_03a6 },
+        .{ "nop", 0x6000_0000 },                .{ "li 3,0", 0x3860_0000 },              .{ "lis r3,0x8000", 0x3c60_8000 },
+        .{ "cmpwi cr7,3,0", 0x2f83_0000 },      .{ "cmpdi 3,0", 0x2c23_0000 },           .{ "cmpw 3,4", 0x7c03_2000 },
+        .{ "bnelr cr7", 0x4c9e_0020 },          .{ "bns+ .+8", 0x40e3_0008 },            .{ "bne- cr0,.-8", 0x40c2_fff8 },
+        .{ "bdnz .-4", 0x4200_fffc },           .{ "bcl 20,31,.+4", 0x429f_0005 },       .{ "b .+12", 0x4800_000c },
+        .{ "clrrdi 1,1,4", 0x7821_06e4 },       .{ "sldi 3,3,3", 0x7863_1f24 },          .{ "srdi 3,3,32", 0x7863_0022 },
+        .{ "clrldi 3,3,32", 0x7863_0020 },      .{ "slwi 3,3,2", 0x5463_103a },          .{ "srwi 3,3,31", 0x5463_0ffe },
+        .{ "lwarx 5,0,3", 0x7ca0_1828 },        .{ "stwcx. 6,0,3", 0x7cc0_192d },        .{ "lwsync", 0x7c20_04ac },
+        .{ "sync", 0x7c00_04ac },               .{ "isync", 0x4c00_012c },               .{ "trap", 0x7fe0_0008 },
+        .{ "sc", 0x4400_0002 },                 .{ "crclr 4*cr1+eq", 0x4cc6_3182 },      .{ "fmr f1,f2", 0xfc20_1090 },
+        .{ "fmadd 1,2,3,4", 0xfc22_20fa },      .{ "mfcr 3", 0x7c60_0026 },              .{ "mfocrf 3,128", 0x7c78_0026 },
+        .{ "xxlor vs1,vs2,vs3", 0xf022_1c90 },  .{ "lxvd2x 0,0,3", 0x7c00_1e98 },        .{ "mr 3,4", 0x7c83_2378 },
+        .{ "add. 3,4,5", 0x7c64_2a15 },         .{ "neg 3,3", 0x7c63_00d0 },             .{ "subf 3,4,5", 0x7c64_2850 },
+        .{ "sub 3,5,4", 0x7c64_2850 },          .{ "isel 3,4,5,2", 0x7c64_289e },        .{ "lwz 3,4*2(1)", 0x8061_0008 },
+        .{ "addis 3,4,(0x12348000)@ha", 0x3c64_1235 }, .{ "lwz 3,(8+8)(1)", 0x8061_0010 }, .{ "ld 3,-8(1)", 0xe861_fff8 },
+    };
+    for (all) |x| {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, x[1], .big);
+        try expectBytes(&b, x[0], p64);
+        std.mem.writeInt(u32, &b, x[1], .little);
+        try expectBytes(&b, x[0], p64le);
+    }
+    try expectBytes("\x00\x00\x00\x01\x00\x02\x03", ".long 1; .short 2; .byte 3", p32);
+    const kinds: Kinds = &.{
+        .{ "bl f", 10, 0 },                     .{ "beq f", 11, 0 },                     .{ "addis 3,2,x@toc@ha", 50, 0 },
+        .{ "ld 3,x@toc@l(3)", 64, 0 },          .{ "addi 3,3,x@toc@l", 48, 0 },          .{ "ld 3,x@got@l(3)", 59, 0 },
+        .{ "addis 3,13,x@tprel@ha", 72, 0 },    .{ "ld 3,x@got@tprel@l(3)", 88, 0 },     .{ "add 3,3,x@tls", 67, 0 },
+        .{ ".quad x", 38, 0 },                  .{ ".long x-.", 26, 0 },                 .{ "bl f@notoc", 116, 0 },
+        .{ "lis 3,x+4@ha", 6, 4 },
+    };
+    try expectKinds(kinds, p64le);
+    try expectKinds(kinds, p64);
+    // Half an instruction sits at its end, and counts from there.
+    try expectKinds(&.{ .{ "1: nop; addis 2,12,.TOC.-1b@ha", 252, 6 }, .{ "addi 2,2,.TOC.-.@l", 250, 2 } }, p64);
+    try expectKinds(&.{.{ "1: nop; addis 2,12,.TOC.-1b@ha", 252, 4 }}, p64le);
+    try expectKinds(&.{ .{ "lwz 3,x@got@tprel@l(3)", 88, 0 }, .{ "bl f@plt", 18, 0 }, .{ "bl f@local", 23, 0 }, .{ "lis 3,x@ha", 6, 0 } }, p32);
+    _ = try whole(".abiversion 2; .globl f; .type f,@function; f: addis 2,12,.TOC.-f@ha; addi 2,2,.TOC.-f@l; .localentry f,.-f; .cfi_startproc; mflr 0; std 0,16(1); .cfi_offset lr,16; stdu 1,-32(1); .cfi_def_cfa_offset 32; bl g; nop; blr; .cfi_endproc", p64le);
+    for ([_][]const u8{ "add 3,4", "addi 3,4,40000", "ld 3,2(1)", "lwz 3,4", "li 32,0", "slwi 3,3,32", "bogus 1", "b 4", "ld 3,x@nothing(2)" }) |x| try refused(x, p64le);
+    for ([_][]const u8{ "ld 3,0(1)", "sldi 3,3,1" }) |x| try refused(x, p32);
+}
+
+const sparc: Target = .{ .arch = .sparc64, .format = .elf };
+
+test "SPARC" {
+    const all = [_]struct { []const u8, []const u8 }{
+        .{ "save %sp,-176,%sp", "\x9d\xe3\xbf\x50" },
+        .{ "ret", "\x81\xc7\xe0\x08" },
+        .{ "retl", "\x81\xc3\xe0\x08" },
+        .{ "restore", "\x81\xe8\x00\x00" },
+        .{ "nop", "\x01\x00\x00\x00" },
+        .{ "mov %i0,%o0", "\x90\x10\x00\x18" },
+        .{ "mov 1, %g1 ! exit", "\x82\x10\x20\x01" },
+        .{ "add %o0,%o1,%o0", "\x90\x02\x00\x09" },
+        .{ "sub %i1, 192 + 2047, %o1", "\x92\x26\x68\xbf" },
+        .{ "sethi %hi(0x12345678),%g1", "\x03\x04\x8d\x15" },
+        .{ "or %g1,%lo(0x12345678),%o0", "\x90\x10\x62\x78" },
+        .{ "set 0x12345678,%g1", "\x03\x04\x8d\x15\x82\x10\x62\x78" },
+        .{ "cmp %o0,0", "\x80\xa2\x20\x00" },
+        .{ "bne,pt %xcc,.+8", "\x12\x68\x00\x02" },
+        .{ "bcs,pn %xcc, 1f; 1:", "\x0a\x60\x00\x01" },
+        .{ "brz,pt %o0,.+8", "\x02\xca\x00\x02" },
+        .{ "brnz %o1, .+8", "\x0a\xca\x40\x02" },
+        .{ "ba,a .-4", "\x30\xbf\xff\xff" },
+        .{ "fbe,a,pt %fcc1,.+8", "\x33\x58\x00\x02" },
+        .{ "cas [%o0],%o1,%o2", "\xd5\xe2\x10\x09" },
+        .{ "casa [%o0] #ASI_P,%o1,%o2", "\xd5\xe2\x10\x09" },
+        .{ "ldxa [%g1] 0x88,%o0", "\xd0\xd8\x51\x00" },
+        .{ "ldd [%sp+2175],%f0", "\xc1\x1b\xa8\x7f" },
+        .{ "ldx [%fp + 176 + 2047], %o4", "\xd8\x5f\xa8\xaf" },
+        .{ "stx %o0,[%g3-8]", "\xd0\x70\xff\xf8" },
+        .{ "clr [%o0+%o1]", "\xc0\x22\x00\x09" },
+        .{ "clr %o0", "\x90\x10\x00\x00" },
+        .{ "dec %o1", "\x92\x22\x60\x01" },
+        .{ "neg %o0", "\x90\x20\x00\x08" },
+        .{ "faddd %f0,%f2,%f4", "\x89\xa0\x08\x42" },
+        .{ "fmovd %f32,%f2", "\x85\xa0\x00\x41" },
+        .{ "fcmpd %fcc0,%f0,%f2", "\x81\xa8\x0a\x42" },
+        .{ "fmovdl %fcc0,%f2,%f0", "\x81\xa9\x00\x42" },
+        .{ "move %icc,1,%o0", "\x91\x64\x60\x01" },
+        .{ "movrz %o0,1,%o1", "\x93\x7a\x24\x01" },
+        .{ "srax %o0,63,%o0", "\x91\x3a\x30\x3f" },
+        .{ "t 0x6d", "\x91\xd0\x20\x6d" },
+        .{ "ta 5", "\x91\xd0\x20\x05" },
+        .{ "tne %xcc,6", "\x93\xd0\x30\x06" },
+        .{ "rd %pc,%g5", "\x8b\x41\x40\x00" },
+        .{ "rd %ccr,%g0", "\x81\x40\x80\x00" },
+        .{ "membar #StoreLoad", "\x81\x43\xe0\x02" },
+        .{ "membar #StoreLoad|#StoreStore", "\x81\x43\xe0\x0a" },
+        .{ "flushw", "\x81\x58\x00\x00" },
+        .{ "jmp %g4", "\x81\xc1\x00\x00" },
+        .{ "call %g2", "\x9f\xc0\x80\x00" },
+        .{ "illtrap 0", "\x00\x00\x00\x00" },
+        .{ ".word 1; .half 2; .byte 3; .xword 4; .uaxword 5", "\x00\x00\x00\x01\x00\x02\x03\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x05" },
+    };
+    for (all) |x| try expectBytes(x[1], x[0], sparc);
+    try expectKinds(&.{
+        .{ "call f", 7, 0 },
+        .{ "call f@PLT", 18, 0 },
+        .{ "sethi %hi(x),%o0", 9, 0 },
+        .{ "or %o0,%lo(x+4),%o0", 12, 4 },
+        .{ "sethi %pc22(_DYNAMIC-4),%o0", 17, -4 },
+        .{ "add %o0,%pc10(_DYNAMIC+4),%o0", 16, 4 },
+        .{ "sethi %got22(x),%o0", 15, 0 },
+        .{ "sethi %tle_hix22(x),%o0", 72, 0 },
+        .{ "xor %o0,%tle_lox10(x),%o0", 73, 0 },
+        .{ "bne %xcc,x", 41, 0 },
+        .{ "brz %o0,x", 40, 0 },
+        .{ ".xword x", 32, 0 },
+        .{ ".word x-.", 6, 0 },
+    }, sparc);
+    _ = try whole("f: .cfi_startproc; save %sp,-176,%sp; .cfi_window_save; .cfi_register 15,31; .cfi_def_cfa_register 30; bne f; nop; ldx [%l7+%o0],%o0,%gdop(main); ret; restore; .cfi_endproc; .align 8; x: .xword f; .type f,#function", sparc);
+    for ([_][]const u8{ "add %o0,%o1", "add %o0,4096,%o0", "mov %q1,%o0", "faddd %f0,%f1,%f2", "ldd [%o0],%o1", "sll %o0,32,%o0", "b .+2", "bne %fcc0,.", "vis %o0", "cas [%o0+8],%o1,%o2" }) |x| try refused(x, sparc);
+}

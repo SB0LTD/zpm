@@ -443,7 +443,8 @@ fn part(p: *Pass, v: V, st: V, r: Range) Error!bool {
     const from = f.typeOf(x);
     if (!from.isInt()) return false;
     const ty = f.insts[v].ty;
-    if (at != 0) x = try f.before(v, .{ .op = .shr, .ty = from, .a = x, .imm = 8 * at });
+    const above = if (f.big) w.size - r.size - at else at;
+    if (above != 0) x = try f.before(v, .{ .op = .shr, .ty = from, .a = x, .imm = 8 * above });
     const it = ir.Ty.int(ty.size());
     if (it == .void) return false;
     if (it != from) x = try f.before(v, .{ .op = .trunc, .ty = it, .from = from, .a = x });
@@ -506,6 +507,9 @@ fn through(p: *Pass, v: V, r: Range) Error!bool {
         const from = &f.insts[l];
         if (from.op != .load or from.flags.@"volatile" or from.from != .void or n == loads.len) return false;
         if (skip + w.size > from.ty.size()) return false;
+        if (f.big) skip = from.ty.size() - w.size - skip;
+        // What was aligned for the wide load is so for a part of it.
+        if (f.strict and (from.ty.size() < r.size or @mod(at + skip, r.size) != 0)) return false;
         var q = range(f, l);
         q.off +%= at +% skip;
         q.size = r.size;

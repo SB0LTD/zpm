@@ -219,13 +219,18 @@ const Case = struct {
 
 /// One seed: a function, what it does, and the machine-independent passes.
 pub fn make(f: *ir.Func, s: *ir.Scratch, seed: u64, stats: *testing.Stats, w: ?*std.Io.Writer) !?Case {
-    return makeWith(f, s, seed, .{ .bytes = 0 }, stats, w);
+    return makeFor(f, s, false, seed, stats, w);
 }
-fn makeWith(f: *ir.Func, s: *ir.Scratch, seed: u64, o: opt.vector.Options, stats: *testing.Stats, w: ?*std.Io.Writer) !?Case {
+/// The same for a big-endian processor.
+pub fn makeFor(f: *ir.Func, s: *ir.Scratch, big: bool, seed: u64, stats: *testing.Stats, w: ?*std.Io.Writer) !?Case {
+    return makeWith(f, s, big, seed, .{ .bytes = 0 }, stats, w);
+}
+fn makeWith(f: *ir.Func, s: *ir.Scratch, big: bool, seed: u64, o: opt.vector.Options, stats: *testing.Stats, w: ?*std.Io.Writer) !?Case {
     var prng: std.Random.DefaultPrng = .init(seed);
     const r = prng.random();
     f.* = try .init(s, .{ .insts = 200000, .blocks = 2000, .extra = 200000, .slots = 8000 });
     f.ptr = .i32;
+    f.big = big;
     f.halves = if (seed % 2 == 0) &halves else &no_pack;
     var g: testing.Gen = .{ .f = f, .r = r, .big = seed % 3 == 0, .arm = true, .ptr = .i32 };
     try g.run();
@@ -248,9 +253,12 @@ fn makeWith(f: *ir.Func, s: *ir.Scratch, seed: u64, o: opt.vector.Options, stats
 
 /// One seed as far as the halves.
 pub fn checkSplit(mem: []align(16) u8, seed: u64, stats: *testing.Stats, w: ?*std.Io.Writer) !void {
+    try checkSplitFor(mem, false, seed, stats, w);
+}
+fn checkSplitFor(mem: []align(16) u8, big: bool, seed: u64, stats: *testing.Stats, w: ?*std.Io.Writer) !void {
     var s: ir.Scratch = .{ .mem = mem };
     var f: ir.Func = undefined;
-    const c = try make(&f, &s, seed, stats, w) orelse return;
+    const c = try makeFor(&f, &s, big, seed, stats, w) orelse return;
     try opt.split64.run(&f, &s);
     try c.after("split64");
     try noneWide(&f);
@@ -268,6 +276,15 @@ test "random functions do the same with 64-bit integers in halves" {
         return e;
     };
     try std.testing.expect(st.ran > 200);
+}
+
+test "and where the upper half comes first" {
+    var st: testing.Stats = .{};
+    for (0..200) |seed| checkSplitFor(&test_mem, true, seed, &st, null) catch |e| {
+        std.debug.print("seed {d}: {s} after {s}\n", .{ seed, @errorName(e), st.pass });
+        return e;
+    };
+    try std.testing.expect(st.ran > 130);
 }
 
 // Every operation on two integers of 64 bits, for values where halves go wrong.
@@ -822,7 +839,7 @@ pub fn checkMachine(mem: []align(16) u8, seed: u64, stats: *testing.Stats, w: ?*
     const neon = seed % 3 == 0;
     // Without `flush` floats take part too: the simulated processor keeps small numbers.
     const o: opt.vector.Options = if (neon) .{ .bytes = 16, .mul32 = true, .small = true, .masks = true, .double = false, .divide = false, .flush = seed % 2 == 0 } else .{ .bytes = 0 };
-    const c = try makeWith(&f, &s, seed, o, stats, w) orelse return;
+    const c = try makeWith(&f, &s, false, seed, o, stats, w) orelse return;
     var prng: std.Random.DefaultPrng = .init(seed ^ 0x5eed);
     const r = prng.random();
     f.halves = &with_neon;

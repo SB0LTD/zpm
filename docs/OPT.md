@@ -42,6 +42,12 @@ the call and the function). `inline.sig` adds those of a body it copies when `Bo
 | `arm64_asm.sig` | ARM64: encoding |
 | `loongarch64.sig` | LoongArch, 64 bits: selection, atomics, frame, instructions, tail calls; a sink that lengthens branches. No vectors |
 | `loongarch64_asm.sig` | LoongArch: encoding and decoding |
+| `ppc64.sig` | PowerPC, 64 bits (ELFv2) and 32, either order of bytes: selection, atomics, frame, instructions, tail calls; a sink that lengthens branches. No vectors |
+| `ppc64_asm.sig` | PowerPC: encoding and decoding |
+| `s390x.sig` | z/Architecture, from the z10 on: the same steps, with condition codes. No vectors |
+| `s390x_asm.sig` | z/Architecture: encoding and decoding |
+| `sparc64.sig` | SPARC V9: register windows, leaves without one, what waits behind jumps. No vectors |
+| `sparc64_asm.sig` | SPARC V9: encoding and decoding |
 | `riscv64.sig` | RISC-V, 64 and 32 bits (`Config.rv32`), also with 16 registers and without M: selection, atomics, frame, instructions; a sink that shortens and lengthens branches. No vectors |
 | `riscv64_asm.sig` | RISC-V: encoding, 32 and 16 bits (RV64GC, RV32GC, Zba, Zbb, Zbs) |
 | `split64.sig` | for a processor with registers of 32 bits: 64-bit integers become halves |
@@ -110,7 +116,7 @@ arguments took, and no argument in this function's frame; anything else is refus
 
 `Ctx.trace` names the register that the address of the trace travels in, between functions with the
 compiler's own convention: one that no argument of theirs uses. A register that calls keep needs
-nothing else (x28 on ARM64, s11 on RISC-V, s8 on LoongArch). One that they do not keep is given back on every return, with
+nothing else (x28 on ARM64, s11 on RISC-V, s8 on LoongArch, r30 on PowerPC, r10 on z/Architecture). One that they do not keep is given back on every return, with
 `back = true` (r9 on x86-64, as the older backend does). `src/target.sig` lists the backends that
 support traces.
 
@@ -129,7 +135,9 @@ sink turns into a table of addresses or a row of jumps; ARM64 jumps into a row o
 pass, and once more on a simulated processor after code generation. All must agree on the result,
 on memory and on every call. Every program goes through both processors. `sig build test-opt` runs 300 of them.
 `loongarch64_testing.sig` does the same, without vectors, on a simulated LoongArch processor, and decodes
-every word of every program again.
+every word of every program again. `s390x_testing.sig` is the same for z/Architecture, with the most significant byte of memory first. `sparc64_testing.sig` is the same for SPARC V9.
+`ppc64_testing.sig` does the same, without vectors, on a simulated PowerPC of 64 and of 32 bits, little-endian and
+big-endian.
 `riscv64_testing.sig` does the same, without vectors, on a simulated RISC-V processor of 64 and of 32 bits.
 `testing32.sig` does the same with addresses of 32 bits: programs before and after `split64`, and on
 a simulated ARM in both instruction sets, with 64-bit, 32-bit and no float registers.
@@ -138,8 +146,10 @@ a simulated ARM in both instruction sets, with 64-bit, 32-bit and no float regis
 ## Not there yet
 
 - LoongArch: vectors (LSX, LASX), 32 bits.
+- PowerPC: vectors (AltiVec, VSX), the ELFv1 convention, SPE.
+- z/Architecture: vectors, operands in memory, 128-bit floats in registers.
 - 32-bit ARM: Thumb-1 (ARMv6-M, ARMv8-M baseline), big-endian, vectors.
-- Other processors than x86, ARM, RISC-V, LoongArch and BPF.
+- Other processors than x86, ARM, RISC-V, LoongArch, PowerPC, z/Architecture and BPF.
 - Vector shifts by amounts that differ; comparisons in vector loops of elements of another size
   than the values they choose; vector loops with more than one block.
 - 128-bit values in the IR: the front end splits an integer into two halves. A 16-byte atomic is a call

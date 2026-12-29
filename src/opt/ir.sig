@@ -628,6 +628,12 @@ pub const Func = struct {
     has_call: bool = false,
     /// The type of an address: i32 on a 32-bit processor.
     ptr: Ty = .i64,
+    /// Big-endian: the upper bytes of a number come first in memory, and the upper half of an i64
+    /// first in a pair of registers.
+    big: bool = false,
+    /// A load or store of an address that is no multiple of its size fails: the front end makes
+    /// none, and no pass may.
+    strict: bool = false,
     /// For split64.sig.
     halves: ?*const Halves = null,
     /// Every access to memory is announced to this library.

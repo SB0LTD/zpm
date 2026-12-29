@@ -307,14 +307,18 @@ const Split = struct {
         try p.write(a, 0, x);
         return .{ .op = .load, .ty = .f64, .a = a };
     }
+    /// Where half `k` is in memory, 0 the lower one.
+    fn half(p: *const Split, k: i64) i64 {
+        return 4 * (if (p.f.big) 1 - k else k);
+    }
     fn write(p: *Split, a: V, off: i64, x: Pair) Error!void {
-        _ = try p.put(.{ .op = .store, .ty = .i32, .a = a, .c = x.lo, .imm = off });
-        _ = try p.put(.{ .op = .store, .ty = .i32, .a = a, .c = x.hi, .imm = off + 4 });
+        _ = try p.put(.{ .op = .store, .ty = .i32, .a = a, .c = x.lo, .imm = off + p.half(0) });
+        _ = try p.put(.{ .op = .store, .ty = .i32, .a = a, .c = x.hi, .imm = off + p.half(1) });
     }
     fn read(p: *Split, a: V, off: i64) Error!Pair {
         return .{
-            .lo = try p.put(.{ .op = .load, .ty = .i32, .a = a, .imm = off }),
-            .hi = try p.put(.{ .op = .load, .ty = .i32, .a = a, .imm = off + 4 }),
+            .lo = try p.put(.{ .op = .load, .ty = .i32, .a = a, .imm = off + p.half(0) }),
+            .hi = try p.put(.{ .op = .load, .ty = .i32, .a = a, .imm = off + p.half(1) }),
         };
     }
     /// `v` does what `i` says from now on.
@@ -337,8 +341,8 @@ const Split = struct {
         switch (i.op) {
             .iconst => if (wide) return p.set(v, try p.number(i.imm)),
             .param => if (wide) return p.set(v, .{
-                .lo = try p.put(.{ .op = .param, .ty = .i32, .aux = i.aux }),
-                .hi = try p.put(.{ .op = .param, .ty = .i32, .aux = try upper(i.aux) }),
+                .lo = try p.put(.{ .op = .param, .ty = .i32, .aux = if (f.big) try upper(i.aux) else i.aux }),
+                .hi = try p.put(.{ .op = .param, .ty = .i32, .aux = if (f.big) i.aux else try upper(i.aux) }),
             }),
             // An address counted in 64 bits.
             .sym, .slot, .frame => if (wide) {
@@ -449,15 +453,15 @@ const Split = struct {
             },
             .load => if (wide) {
                 if (i.flags.ordered) return p.set(v, try p.helper(&p.h.load, &.{ try p.address(&i), try p.con(seq_cst) }));
-                const lo = try p.load(&i, 0);
-                return p.set(v, .{ .lo = lo, .hi = try p.load(&i, 4) });
+                const lo = try p.load(&i, p.half(0));
+                return p.set(v, .{ .lo = lo, .hi = try p.load(&i, p.half(1)) });
             },
             .store => if (wide) {
                 const c = try p.pair(i.c);
                 if (i.flags.ordered) {
                     _ = try p.helper(&p.h.store, &.{ try p.address(&i), c.lo, c.hi, try p.con(seq_cst) });
                 } else for ([_]V{ c.lo, c.hi }, 0..) |x, k| {
-                    _ = try p.put(.{ .op = .store, .ty = .i32, .a = p.get(i.a), .b = p.get(i.b), .c = x, .scale = i.scale, .imm = i.imm + 4 * @as(i64, @intCast(k)), .flags = i.flags });
+                    _ = try p.put(.{ .op = .store, .ty = .i32, .a = p.get(i.a), .b = p.get(i.b), .c = x, .scale = i.scale, .imm = i.imm + p.half(@intCast(k)), .flags = i.flags });
                 }
                 return f.remove(v);
             },
@@ -510,6 +514,7 @@ const Split = struct {
             if (p.hi[x] == none) continue;
             new[n] = p.hi[x];
             new[n + 1] = if (ret_hi != none and loc == Loc.gp(0)) ret_hi else try upper(loc);
+            if (p.f.big) std.mem.swap(u32, &new[n - 1], &new[n + 1]);
             n += 2;
         }
     }
@@ -528,7 +533,10 @@ const Split = struct {
         c.nargs += n;
         if (i.ty != .i64) return;
         if (c.ret[0] == none) return error.Unsupported;
-        if (c.ret[1] == none) c.ret[1] = try upper(c.ret[0]);
+        if (c.ret[1] == none) {
+            c.ret[1] = try upper(c.ret[0]);
+            if (f.big) std.mem.swap(u32, &c.ret[0], &c.ret[1]);
+        }
         i.ty = .i32;
         const hi = try f.make(.{ .op = .callres, .ty = .i32, .a = v, .loc = i.loc });
         f.linkAfter(v, hi);

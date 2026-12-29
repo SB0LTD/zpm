@@ -19,11 +19,31 @@ pub const Arch = enum {
     thumb,
     riscv64,
     riscv32,
+    s390x,
+    mips,
+    mipsel,
+    mips64,
+    mips64el,
     loongarch64,
+    powerpc64,
+    powerpc64le,
+    powerpc,
+    powerpcle,
+    sparc64,
 
     pub fn is64(a: Arch) bool {
         return switch (a) {
-            .x86_64, .aarch64, .riscv64, .loongarch64 => true,
+            .x86_64, .aarch64, .riscv64, .loongarch64, .s390x, .mips64, .mips64el, .powerpc64, .powerpc64le, .sparc64 => true,
+            else => false,
+        };
+    }
+    /// The most significant byte of a number comes first.
+    pub fn isBig(a: Arch) bool {
+        return a == .s390x or a == .mips or a == .mips64 or a == .powerpc64 or a == .powerpc or a == .sparc64;
+    }
+    pub fn isPpc(a: Arch) bool {
+        return switch (a) {
+            .powerpc64, .powerpc64le, .powerpc, .powerpcle => true,
             else => false,
         };
     }
@@ -33,12 +53,23 @@ pub const Arch = enum {
     pub fn isArm32(a: Arch) bool {
         return a == .arm or a == .thumb;
     }
+    pub fn isMips(a: Arch) bool {
+        return switch (a) {
+            .mips, .mipsel, .mips64, .mips64el => true,
+            else => false,
+        };
+    }
     pub fn isRiscv(a: Arch) bool {
         return a == .riscv64 or a == .riscv32;
     }
 };
 pub const Format = enum { elf, coff, macho };
-pub const Target = struct { arch: Arch, format: Format };
+pub const Target = struct {
+    arch: Arch,
+    format: Format,
+    /// MIPS: release 6, whose words are other ones.
+    release6: bool = false,
+};
 
 pub const Diag = struct {
     /// Line of the source, from 1; 0: none.
