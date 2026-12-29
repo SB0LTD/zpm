@@ -111,8 +111,11 @@ const Writer = struct {
     }
     /// Adds a number to the one that is there.
     fn addTo(w: *Writer, comptime T: type, at: usize, v: i64) Error!void {
-        const S = std.meta.Int(.signed, @bitSizeOf(T));
-        if (@bitSizeOf(T) < 64 and (v < std.math.minInt(S) or v > std.math.maxInt(T))) return error.Unsupported;
+        // As a number with a sign or without one.
+        if (@bitSizeOf(T) < 64) {
+            const half = @as(i64, 1) << (@bitSizeOf(T) - 1);
+            if (v < -half or v >= 2 * half) return error.Unsupported;
+        }
         w.set(T, at, w.get(T, at) +% @as(T, @truncate(@as(u64, @bitCast(v)))));
     }
 };

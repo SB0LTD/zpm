@@ -1479,11 +1479,12 @@ fn encode(i: *Inst, x: E) Error!void {
             const t = try precision(i, 0);
             const f = try floatAt(i, 1);
             // Zero is no such number; the zero register has it.
-            if (f == 0 and !std.math.signbit(f)) return i.emit(switch (o[0].class) {
+            const zero: u32 = switch (o[0].class) {
                 .s => 0x1e27_03e0,
                 .d => 0x9e67_03e0,
                 else => 0x1ee7_03e0,
-            } | try i.reg(0, o[0].class));
+            };
+            if (f == 0 and !std.math.signbit(f)) return i.emit(zero | try i.reg(0, o[0].class));
             const v = floatImm(f) orelse return i.a.fail("fmov cannot hold this number", .{});
             return i.emit(0x1e20_1000 | t | (@as(u32, v) << 13) | try i.reg(0, o[0].class));
         },
