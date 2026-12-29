@@ -48,6 +48,8 @@ the call and the function). `inline.sig` adds those of a body it copies when `Bo
 | `s390x_asm.sig` | z/Architecture: encoding and decoding |
 | `sparc64.sig` | SPARC V9: register windows, leaves without one, what waits behind jumps. No vectors |
 | `sparc64_asm.sig` | SPARC V9: encoding and decoding |
+| `m68k.sig` | Motorola 68020 and later: data and address registers, operands from memory, floats of 80 bits rounded to size |
+| `m68k_asm.sig` | Motorola 68020 and later: encoding |
 | `riscv64.sig` | RISC-V, 64 and 32 bits (`Config.rv32`), also with 16 registers and without M: selection, atomics, frame, instructions; a sink that shortens and lengthens branches. No vectors |
 | `riscv64_asm.sig` | RISC-V: encoding, 32 and 16 bits (RV64GC, RV32GC, Zba, Zbb, Zbs) |
 | `split64.sig` | for a processor with registers of 32 bits: 64-bit integers become halves |

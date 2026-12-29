@@ -106,6 +106,10 @@ pub const Ra = struct {
                 const g = if (r.ties[t].with == none) r.ties[t].reg else reg[r.ties[t].with];
                 if (g != no_reg) score[g] += r.ties[t].weight;
             }
+            // Where one kind of general register suits the value better than another.
+            if (comptime @hasDecl(T, "bias")) for (score[0..T.vec], 0..) |*x, g| {
+                x.* += T.bias(conf, m, g);
+            };
         }
         var best: u8 = no_reg;
         var best_score: f32 = -1e30;
