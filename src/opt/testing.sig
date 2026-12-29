@@ -42,7 +42,7 @@ fn put(x: *Val, e: Ty, k: u32, v: u64) void {
     const sh: u6 = @intCast(at % 64);
     x[at / 64] = (x[at / 64] & ~(m << sh)) | ((v & m) << sh);
 }
-fn floatOp(comptime F: type, op: ir.Op, a: F, b: F, c: F) ?F {
+pub fn floatOp(comptime F: type, op: ir.Op, a: F, b: F, c: F) ?F {
     const r = switch (op) {
         .fadd => a + b,
         .fsub => a - b,
@@ -836,8 +836,8 @@ pub const Gen = struct {
                     const o: Ty = if (ty == .f32) .f64 else .f32;
                     return g.add(.{ .op = if (ty == .f32) .fptrunc else .fpext, .ty = ty, .from = o, .a = try g.expr(o, n) });
                 },
-                6 => return g.add(.{ .op = ([_]ir.Op{ .fneg, .fabs, .fsqrt })[g.r.uintLessThan(usize, 3)], .ty = ty, .a = try g.expr(ty, n) }),
-                7 => if (ty == .f32 and g.ptr == .i64 and !g.scalar) {
+                6 => return g.same(try g.add(.{ .op = ([_]ir.Op{ .fneg, .fabs, .fsqrt })[g.r.uintLessThan(usize, 3)], .ty = ty, .a = try g.expr(ty, n) })),
+                7 => if (ty == .f32 and !g.scalar and g.ptr == .i64) {
                     const vt: Ty = if (g.r.boolean() or g.arm) .v4f32 else .v8f32;
                     return g.add(.{ .op = .extract, .ty = ty, .from = vt, .a = try g.expr(vt, n), .imm = g.r.uintLessThan(u32, vt.lanes()) });
                 },
@@ -851,7 +851,7 @@ pub const Gen = struct {
                 else => {},
             }
             const ops = [_]ir.Op{ .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax };
-            return g.add(.{ .op = ops[g.r.uintLessThan(usize, 6)], .ty = ty, .a = try g.expr(ty, n), .b = try g.expr(ty, n) });
+            return g.same(try g.add(.{ .op = ops[g.r.uintLessThan(usize, 6)], .ty = ty, .a = try g.expr(ty, n), .b = try g.expr(ty, n) }));
         }
         switch (pick) {
             4 => { // width change
@@ -897,6 +897,11 @@ pub const Gen = struct {
         }
         const ops = [_]ir.Op{ .add, .add, .sub, .mul, .@"and", .@"or", .xor };
         return g.add(.{ .op = ops[g.r.uintLessThan(usize, ops.len)], .ty = ty, .a = try g.expr(ty, n), .b = try g.expr(ty, n) });
+    }
+    fn same(g: *Gen, x: V) ir.Error!V {
+        if (!g.scalar) return x;
+        const ty = g.f.insts[x].ty;
+        return g.add(.{ .op = .fadd, .ty = ty, .a = x, .b = try g.leaf(ty) });
     }
     fn goto(g: *Gen, t: B) ir.Error!void {
         _ = try g.add(.{ .op = .br });
@@ -1849,6 +1854,81 @@ test "a tail call gives its frame back and jumps on ARM64" {
         try std.testing.expectEqual(1, stores);
     }
 }
+
+/// A function without arguments that stores twice, at two places, and returns 7.
+fn placed(s: *ir.Scratch) !ir.Func {
+    var g: ir.Func = try .init(s, .{ .insts = 100, .blocks = 10, .extra = 100, .slots = 10 });
+    g.places = try s.take(ir.Place, 20);
+    g.scopes = try s.take(ir.Scope, 10);
+    const one = g.newPlace(.{ .line = 11, .column = 1 }).?;
+    const in = g.newScope(.{ .parent = 0, .loc = one, .func = 300 }).?;
+    const two = g.newPlace(.{ .line = 12, .column = 2, .scope = in }).?;
+    const b = try g.newBlock();
+    const slot = try g.append(b, .{ .op = .slot, .ty = .i64, .aux = try g.newSlot(8, 3) });
+    const x = try g.append(b, .{ .op = .iconst, .ty = .i64, .imm = 7, .loc = one });
+    _ = try g.append(b, .{ .op = .store, .ty = .i64, .a = slot, .c = x, .loc = two });
+    const n = try g.newExtra(3);
+    g.extra[n..][0..3].* = .{ 1, x, ir.Loc.gp(0) };
+    _ = try g.append(b, .{ .op = .ret, .aux = n, .loc = one });
+    return g;
+}
+
+fn placedCall(f: *ir.Func, b: ir.B, loc: u32) !V {
+    const at = try f.newExtra(ir.Call.words);
+    const v = try f.append(b, .{ .op = .call, .ty = .i64, .aux = 0, .info = at, .loc = loc });
+    f.call(v).* = .{ .gp_clobber = 0x07c7, .sse_clobber = 0xffff, .ret = .{ ir.Loc.gp(0), none }, .stack_size = 0, .noreturn_ = 0, .nargs = 0 };
+    return v;
+}
+
+test "an inlined function keeps its places and the calls around them" {
+    var s: ir.Scratch = .{ .mem = &test_mem };
+    const g = try placed(&s);
+    var inner = opt.inliner.body(&g);
+    inner.func = 200;
+    for ([_]usize{ 20, 2 }) |room| {
+        var f: ir.Func = try .init(&s, .{ .insts = 200, .blocks = 20, .extra = 200, .slots = 20 });
+        f.places = try s.take(ir.Place, room);
+        f.scopes = try s.take(ir.Scope, 10);
+        const at = f.newPlace(.{ .line = 5, .column = 9 }).?;
+        const b = try f.newBlock();
+        const v = try placedCall(&f, b, at);
+        const n = try f.newExtra(3);
+        f.extra[n..][0..3].* = .{ 1, v, ir.Loc.gp(0) };
+        _ = try f.append(b, .{ .op = .ret, .aux = n, .loc = at });
+        const first = f.n;
+        try opt.inliner.expand(&f, v, inner, &.{});
+        const store = f.insts[first + 2];
+        try std.testing.expectEqual(ir.Op.store, store.op);
+        if (room == 2) {
+            // No room: everything stands at the call.
+            for (f.insts[first..][0..g.n]) |i| try std.testing.expectEqual(at, i.loc);
+            try std.testing.expectEqual(0, f.nsc);
+            continue;
+        }
+        // The slot had no place of its own.
+        try std.testing.expectEqual(at, f.insts[first].loc);
+        const p = f.places[store.loc - 1];
+        try std.testing.expectEqual(12, p.line);
+        const x = f.scopes[p.scope - 1];
+        try std.testing.expectEqual(300, x.func);
+        try std.testing.expectEqual(11, f.places[x.loc - 1].line);
+        const y = f.scopes[x.parent - 1];
+        try std.testing.expectEqual(200, y.func);
+        try std.testing.expectEqual(0, y.parent);
+        try std.testing.expectEqual(5, f.places[y.loc - 1].line);
+        // From the function itself into both, and back.
+        try std.testing.expectEqual(x.parent, f.nextScope(0, p.scope));
+        try std.testing.expectEqual(p.scope, f.nextScope(x.parent, p.scope));
+        try std.testing.expectEqual(x.parent, f.nextScope(p.scope, 0));
+        try std.testing.expectEqual(0, f.nextScope(x.parent, 0));
+        // To a second copy of the same function: out of the first, then in.
+        const z = f.newScope(.{ .parent = 0, .loc = at, .func = 200 }).?;
+        try std.testing.expectEqual(x.parent, f.nextScope(p.scope, z));
+        try std.testing.expectEqual(0, f.nextScope(x.parent, z));
+        try std.testing.expectEqual(z, f.nextScope(0, z));
+    }
+}
+
 test "a slot read whole and in halves becomes values" {
     var s: ir.Scratch = .{ .mem = &test_mem };
     var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });

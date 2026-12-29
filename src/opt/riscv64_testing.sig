@@ -342,7 +342,6 @@ pub fn simulate(p: *const riscv.Code, s: *ir.Scratch, conf: riscv.Config, locs: 
                     else => a >= b,
                 };
                 if (yes) {
-                    if (i.from != .void) try c.plain(i.d, i.from);
                     pc = to;
                 }
             },

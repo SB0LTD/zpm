@@ -17,6 +17,14 @@ memory (`Scratch`), so functions can be compiled on any number of threads.
 `error.NoSpace` (more memory needed) and `error.Unsupported` leave nothing behind, so the caller
 can retry or take another way.
 
+## Lines
+
+`Inst.loc` goes with every instruction to the sink; the passes only copy it. A front end that wants
+the chain of calls of inlined code gives `Func.places` and `Func.scopes` memory and makes `loc` a
+number from `newPlace`: line, column, and the inlined copy the place is in (`newScope`: the place of
+the call and the function). `inline.sig` adds those of a body it copies when `Body.func` names it.
+`nextScope` gives a sink the way from one scope to another, one function to leave or to enter at a time.
+
 ## Passes
 
 | File | What it does |
@@ -41,6 +49,8 @@ can retry or take another way.
 | `x86_32.sig` | 32-bit x86 with SSE2: selection, what the allocator has to know, frame, instructions; needs `split64.sig` |
 | `x86_32_asm.sig` | 32-bit x86: encoding, short and long jumps, what the linker fills in |
 | `testing_x86_32.sig` | the random functions on a simulated 32-bit x86 |
+| `bpf.sig`, `bpf_asm.sig` | BPF (Solana's sBPF version 3 and the Linux kernel's eBPF): selection for ten registers and two operands, output, encoding, decoding |
+| `softfloat.sig` | processors without floating point: f32 and f64 become integers, their operations calls of compiler_rt |
 
 ## What the front end does without new operations
 
@@ -118,11 +128,12 @@ on memory and on every call. Every program goes through both processors. `sig bu
 `riscv64_testing.sig` does the same, without vectors, on a simulated RISC-V processor of 64 and of 32 bits.
 `testing32.sig` does the same with addresses of 32 bits: programs before and after `split64`, and on
 a simulated ARM in both instruction sets, with 64-bit, 32-bit and no float registers.
+`bpf_testing.sig` does the same for BPF, on the bytes, after the checks of Solana's loader.
 
 ## Not there yet
 
 - 32-bit ARM: Thumb-1 (ARMv6-M, ARMv8-M baseline), big-endian, vectors.
-- Other processors than x86, ARM and RISC-V.
+- Other processors than x86, ARM, RISC-V and BPF.
 - Vector shifts by amounts that differ; comparisons in vector loops of elements of another size
   than the values they choose; vector loops with more than one block.
 - 128-bit values in the IR: the front end splits an integer into two halves. A 16-byte atomic is a call
