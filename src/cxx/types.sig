@@ -273,6 +273,10 @@ pub const Types = struct {
     pub fn atomic(s: *Types, of: Type) Error!Type {
         return s.wrap(.atomic, of.bare());
     }
+    /// What an `_Atomic(T)` holds; other types are themselves.
+    pub fn unatomic(s: *const Types, t: Type) Type {
+        return if (s.kind(t) == .atomic) s.node(t).a else t;
+    }
     pub fn expansion(s: *Types, pattern: Type) Error!Type {
         return s.wrap(.expansion, pattern);
     }

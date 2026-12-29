@@ -25,6 +25,11 @@ pub const no: u8 = 0xff;
 /// Which of the two instruction sets, and what every one of its processors has.
 pub const Isa = struct {
     thumb: bool = false,
+    /// Only what ARMv6-M has (Cortex-M0, M0+ and M1): instructions of 16 bits, and a few others.
+    /// Wants `thumb`.
+    thumb1: bool = false,
+    /// With `thumb1`: also what ARMv8-M baseline has added (Cortex-M23).
+    base8: bool = false,
 };
 
 pub const Op = enum(u8) {
@@ -84,6 +89,7 @@ pub const Op = enum(u8) {
     udf,
     sym, // the address of symbol aux + imm
     tpoff, // the offset of thread-local aux + imm from the thread pointer
+    lit, // d <- imm, which stands behind the code; Thumb-1
     // floats; ty: f32 or f64, or (NEON) a vector type for vadd, vsub, vmul, vfma, vneg and vabs,
     // of integers as well for the first three
     vadd,
@@ -287,6 +293,20 @@ fn pick(comptime T: type, x: ?T) Error!T {
 /// `to`: for `b`, the distance in bytes from this instruction's first byte.
 pub fn encode(m: M, to: i64, isa: Isa) Error!Code {
     var c: Code = .{};
+    if (isa.thumb1) {
+        if (m.cc != .al and m.op != .b) return error.Unsupported;
+        const x: u32 = switch (m.op) {
+            .bl, .dmb => try thumb32(m, to),
+            .udiv, .sdiv, .ldrex, .strex => if (isa.base8) try thumb32(m, to) else return error.Unsupported,
+            else => {
+                c.half(try thumb16(m, to));
+                return c;
+            },
+        };
+        c.half(x >> 16);
+        c.half(x & 0xffff);
+        return c;
+    }
     if (isa.thumb) {
         const branch = m.op == .b;
         if (m.cc != .al and !branch) c.half(0xbf08 | (@as(u32, @backingInt(m.cc)) << 4));
@@ -647,6 +667,146 @@ fn narrow(m: M) Error!?u32 {
         else => {},
     }
     return null;
+}
+
+/// A low register, the only ones that most instructions of 16 bits know.
+fn low3(g: u8) Error!u32 {
+    return if (g < 8) g else error.Unsupported;
+}
+/// `x` divided by `unit`, in `bits` bits.
+fn scaled(x: i64, unit: i64, bits: u5) Error!u32 {
+    if (x < 0 or @rem(x, unit) != 0 or @divTrunc(x, unit) >> bits != 0) return error.Unsupported;
+    return @intCast(@divTrunc(x, unit));
+}
+/// Whether [low register + x] is an address for `ty`.
+pub fn shortFits(x: i64, ty: Ty) bool {
+    const n: i64 = ty.size();
+    return n <= 4 and x >= 0 and @rem(x, n) == 0 and @divTrunc(x, n) < 32;
+}
+/// The same for a word at [sp + x].
+pub fn stackFits(x: i64) bool {
+    return x >= 0 and x < 1024 and x & 3 == 0;
+}
+
+/// Whether a jump over `to` bytes from its own start fits into one instruction of 16 bits.
+pub fn jumpFits(cc: Cond, to: i64) bool {
+    const x = to - 4;
+    const far: i64 = if (cc == .al) 2048 else 256;
+    return x & 1 == 0 and x >= -far and x < far;
+}
+
+/// ARMv6-M. Most of these set the flags, whether somebody wants them or not: `s` has to say so.
+fn thumb16(m: M, to: i64) Error!u16 {
+    const x = m.imm;
+    if (m.shift != 0 and m.op != .mov) return error.Unsupported;
+    // An operation of two registers, whose first is also the result.
+    const two: ?u32 = switch (m.op) {
+        .@"and" => 0,
+        .eor => 1,
+        .shift => switch (m.sh) {
+            .lsl => 2,
+            .lsr => 3,
+            .asr => 4,
+            .ror => 7,
+        },
+        .adc => 5,
+        .sbc => 6,
+        .orr => 12,
+        .mul => 13,
+        .bic => 14,
+        else => null,
+    };
+    if (two) |k| {
+        if (!m.s or m.b == no or m.d != m.a) return error.Unsupported;
+        return @intCast(0x4000 | (k << 6) | (try low3(m.b) << 3) | try low3(m.d));
+    }
+    const r: u32 = switch (m.op) {
+        .mov => blk: {
+            if (m.b == no) break :blk if (m.s and x >= 0 and x < 256) 0x2000 | (try low3(m.d) << 8) | @as(u32, @intCast(x)) else return error.Unsupported;
+            if (m.shift == 0) {
+                if (m.s) return error.Unsupported;
+                break :blk 0x4600 | ((try reg(m.d) & 8) << 4) | (try reg(m.b) << 3) | (m.d & 7);
+            }
+            if (!m.s or m.shift > 31 or m.sh == .ror) return error.Unsupported;
+            break :blk (@as(u32, @backingInt(m.sh)) << 11) | (@as(u32, m.shift) << 6) | (try low3(m.b) << 3) | try low3(m.d);
+        },
+        .mvn => if (m.s and m.b != no) 0x43c0 | (try low3(m.b) << 3) | try low3(m.d) else return error.Unsupported,
+        .rsb => if (m.s and m.b == no and x == 0) 0x4240 | (try low3(m.a) << 3) | try low3(m.d) else return error.Unsupported,
+        .add, .sub => blk: {
+            const sub: u32 = @intFromBool(m.op == .sub);
+            if (m.b != no) {
+                if (m.s) break :blk 0x1800 | (sub << 9) | (try low3(m.b) << 6) | (try low3(m.a) << 3) | try low3(m.d);
+                // Any registers, and the flags stay.
+                if (sub != 0 or m.d != m.a or (m.d == pc and m.b == pc)) return error.Unsupported;
+                break :blk 0x4400 | ((try reg(m.d) & 8) << 4) | (try reg(m.b) << 3) | (m.d & 7);
+            }
+            if (m.a == sp) {
+                if (m.s) return error.Unsupported;
+                if (m.d == sp) break :blk 0xb000 | (sub << 7) | try scaled(x, 4, 7);
+                if (sub != 0) return error.Unsupported;
+                break :blk 0xa800 | (try low3(m.d) << 8) | try scaled(x, 4, 8);
+            }
+            if (!m.s or x < 0) return error.Unsupported;
+            if (x < 8) break :blk 0x1c00 | (sub << 9) | (@as(u32, @intCast(x)) << 6) | (try low3(m.a) << 3) | try low3(m.d);
+            if (x > 255 or m.d != m.a) return error.Unsupported;
+            break :blk 0x3000 | (sub << 11) | (try low3(m.d) << 8) | @as(u32, @intCast(x));
+        },
+        .cmp => blk: {
+            if (m.b == no) break :blk if (x >= 0 and x < 256) 0x2800 | (try low3(m.a) << 8) | @as(u32, @intCast(x)) else return error.Unsupported;
+            if (m.a < 8 and m.b < 8) break :blk 0x4280 | (@as(u32, m.b) << 3) | m.a;
+            if (m.a == pc or m.b == pc) return error.Unsupported;
+            break :blk 0x4500 | ((try reg(m.a) & 8) << 4) | (try reg(m.b) << 3) | (m.a & 7);
+        },
+        .cmn => if (m.b != no) 0x42c0 | (try low3(m.b) << 3) | try low3(m.a) else return error.Unsupported,
+        .tst => if (m.b != no) 0x4200 | (try low3(m.b) << 3) | try low3(m.a) else return error.Unsupported,
+        .sxth => 0xb200 | (try low3(m.a) << 3) | try low3(m.d),
+        .sxtb => 0xb240 | (try low3(m.a) << 3) | try low3(m.d),
+        .uxth => 0xb280 | (try low3(m.a) << 3) | try low3(m.d),
+        .uxtb => 0xb2c0 | (try low3(m.a) << 3) | try low3(m.d),
+        .rev => 0xba00 | (try low3(m.a) << 3) | try low3(m.d),
+        .ldr, .ldrs, .str => blk: {
+            const load = m.op != .str;
+            const d = try low3(m.d);
+            if (m.b != no) {
+                if (x != 0) return error.Unsupported;
+                const k: u32 = if (m.op == .ldrs) switch (m.ty) {
+                    .i8 => 3,
+                    .i16 => 7,
+                    else => return error.Unsupported,
+                } else @as(u32, if (load) 4 else 0) + @as(u32, switch (m.ty) {
+                    .i32 => 0,
+                    .i16 => 1,
+                    .i8 => 2,
+                    else => return error.Unsupported,
+                });
+                break :blk 0x5000 | (k << 9) | (try low3(m.b) << 6) | (try low3(m.a) << 3) | d;
+            }
+            if (m.op == .ldrs) return error.Unsupported;
+            const l: u32 = if (load) 0x800 else 0;
+            if (m.a == sp) break :blk if (m.ty == .i32) 0x9000 | l | (d << 8) | try scaled(x, 4, 8) else return error.Unsupported;
+            const what: u32 = switch (m.ty) {
+                .i32 => 0x6000,
+                .i8 => 0x7000,
+                .i16 => 0x8000,
+                else => return error.Unsupported,
+            };
+            break :blk what | l | (try scaled(x, m.ty.size(), 5) << 6) | (try low3(m.a) << 3) | d;
+        },
+        // `to`: from the multiple of 4 at or before the next instruction but one.
+        .lit => 0x4800 | (try low3(m.d) << 8) | try scaled(to, 4, 8),
+        .push => if (x & ~@as(i64, 0x40ff) == 0 and x != 0) 0xb400 | @as(u32, @intCast((x & 0xff) | ((x >> 14) << 8))) else return error.Unsupported,
+        .pop => if (x & ~@as(i64, 0x80ff) == 0 and x != 0) 0xbc00 | @as(u32, @intCast((x & 0xff) | ((x >> 15) << 8))) else return error.Unsupported,
+        .blx => 0x4780 | (try reg(m.a) << 3),
+        .bx => 0x4700 | (try reg(m.a) << 3),
+        .udf => 0xde00,
+        .b => blk: {
+            if (!jumpFits(m.cc, to)) return error.Unsupported;
+            const n: u32 = @truncate(@as(u64, @bitCast((to - 4) >> 1)));
+            break :blk if (m.cc == .al) 0xe000 | (n & 0x7ff) else 0xd000 | (@as(u32, @backingInt(m.cc)) << 8) | (n & 0xff);
+        },
+        else => return error.Unsupported,
+    };
+    return @intCast(r);
 }
 
 /// The first half in the upper 16 bits.
@@ -1022,4 +1182,97 @@ test "Thumb halves" {
     try expectTo(.{ .op = .b }, 4, thumb, &halves(0xf000b800));
     try expectTo(.{ .op = .b, .cc = .ne }, 0, thumb, &halves(0xf47faffe));
     try expectTo(.{ .op = .b, .cc = .eq }, 0x104, thumb, &halves(0xf0008080));
+}
+
+test "Thumb halves of ARMv6-M" {
+    const t1: Isa = .{ .thumb = true, .thumb1 = true };
+    const t = [_]struct { M, u16 }{
+        .{ .{ .op = .mov, .s = true, .d = 3, .imm = 255 }, 0x23ff },
+        .{ .{ .op = .mov, .d = 12, .b = 3 }, 0x469c },
+        .{ .{ .op = .mov, .d = 0, .b = 1 }, 0x4608 },
+        .{ .{ .op = .mov, .d = sp, .b = 7 }, 0x46bd },
+        .{ .{ .op = .mov, .s = true, .sh = .lsl, .shift = 4, .d = 0, .b = 1 }, 0x0108 },
+        .{ .{ .op = .mov, .s = true, .sh = .lsr, .shift = 31, .d = 2, .b = 3 }, 0x0fda },
+        .{ .{ .op = .mov, .s = true, .sh = .asr, .shift = 1, .d = 2, .b = 3 }, 0x105a },
+        .{ .{ .op = .mvn, .s = true, .d = 0, .b = 1 }, 0x43c8 },
+        .{ .{ .op = .rsb, .s = true, .d = 0, .a = 1, .imm = 0 }, 0x4248 },
+        .{ .{ .op = .add, .s = true, .d = 0, .a = 1, .b = 2 }, 0x1888 },
+        .{ .{ .op = .sub, .s = true, .d = 0, .a = 1, .b = 2 }, 0x1a88 },
+        .{ .{ .op = .add, .s = true, .d = 0, .a = 1, .imm = 7 }, 0x1dc8 },
+        .{ .{ .op = .sub, .s = true, .d = 0, .a = 1, .imm = 1 }, 0x1e48 },
+        .{ .{ .op = .add, .s = true, .d = 4, .a = 4, .imm = 200 }, 0x34c8 },
+        .{ .{ .op = .sub, .s = true, .d = 4, .a = 4, .imm = 200 }, 0x3cc8 },
+        .{ .{ .op = .add, .d = 0, .a = 0, .b = sp }, 0x4468 },
+        .{ .{ .op = .add, .d = sp, .a = sp, .b = 3 }, 0x449d },
+        .{ .{ .op = .add, .d = 1, .a = 1, .b = pc }, 0x4479 },
+        .{ .{ .op = .add, .d = 7, .a = sp, .imm = 8 }, 0xaf02 },
+        .{ .{ .op = .add, .d = sp, .a = sp, .imm = 508 }, 0xb07f },
+        .{ .{ .op = .sub, .d = sp, .a = sp, .imm = 16 }, 0xb084 },
+        .{ .{ .op = .@"and", .s = true, .d = 0, .a = 0, .b = 1 }, 0x4008 },
+        .{ .{ .op = .eor, .s = true, .d = 0, .a = 0, .b = 1 }, 0x4048 },
+        .{ .{ .op = .shift, .sh = .lsl, .s = true, .d = 0, .a = 0, .b = 1 }, 0x4088 },
+        .{ .{ .op = .shift, .sh = .lsr, .s = true, .d = 0, .a = 0, .b = 1 }, 0x40c8 },
+        .{ .{ .op = .shift, .sh = .asr, .s = true, .d = 0, .a = 0, .b = 1 }, 0x4108 },
+        .{ .{ .op = .adc, .s = true, .d = 1, .a = 1, .b = 3 }, 0x4159 },
+        .{ .{ .op = .sbc, .s = true, .d = 1, .a = 1, .b = 3 }, 0x4199 },
+        .{ .{ .op = .orr, .s = true, .d = 1, .a = 1, .b = 3 }, 0x4319 },
+        .{ .{ .op = .mul, .s = true, .d = 0, .a = 0, .b = 1 }, 0x4348 },
+        .{ .{ .op = .bic, .s = true, .d = 0, .a = 0, .b = 1 }, 0x4388 },
+        .{ .{ .op = .tst, .a = 0, .b = 1 }, 0x4208 },
+        .{ .{ .op = .cmn, .a = 0, .b = 1 }, 0x42c8 },
+        .{ .{ .op = .cmp, .a = 0, .b = 1 }, 0x4288 },
+        .{ .{ .op = .cmp, .a = sp, .b = 1 }, 0x458d },
+        .{ .{ .op = .cmp, .a = 5, .imm = 255 }, 0x2dff },
+        .{ .{ .op = .sxth, .d = 0, .a = 1 }, 0xb208 },
+        .{ .{ .op = .sxtb, .d = 0, .a = 1 }, 0xb248 },
+        .{ .{ .op = .uxth, .d = 0, .a = 1 }, 0xb288 },
+        .{ .{ .op = .uxtb, .d = 0, .a = 1 }, 0xb2c8 },
+        .{ .{ .op = .rev, .d = 0, .a = 1 }, 0xba08 },
+        .{ .{ .op = .str, .d = 0, .a = 1, .b = 2 }, 0x5088 },
+        .{ .{ .op = .str, .ty = .i16, .d = 0, .a = 1, .b = 2 }, 0x5288 },
+        .{ .{ .op = .str, .ty = .i8, .d = 0, .a = 1, .b = 2 }, 0x5488 },
+        .{ .{ .op = .ldrs, .ty = .i8, .d = 0, .a = 1, .b = 2 }, 0x5688 },
+        .{ .{ .op = .ldr, .d = 0, .a = 1, .b = 2 }, 0x5888 },
+        .{ .{ .op = .ldr, .ty = .i16, .d = 0, .a = 1, .b = 2 }, 0x5a88 },
+        .{ .{ .op = .ldr, .ty = .i8, .d = 0, .a = 1, .b = 2 }, 0x5c88 },
+        .{ .{ .op = .ldrs, .ty = .i16, .d = 0, .a = 1, .b = 2 }, 0x5e88 },
+        .{ .{ .op = .ldr, .d = 0, .a = 1, .imm = 124 }, 0x6fc8 },
+        .{ .{ .op = .str, .d = 0, .a = 1, .imm = 4 }, 0x6048 },
+        .{ .{ .op = .ldr, .ty = .i8, .d = 0, .a = 1, .imm = 31 }, 0x7fc8 },
+        .{ .{ .op = .str, .ty = .i16, .d = 0, .a = 1, .imm = 2 }, 0x8048 },
+        .{ .{ .op = .ldr, .d = 2, .a = sp, .imm = 1020 }, 0x9aff },
+        .{ .{ .op = .str, .d = 2, .a = sp, .imm = 4 }, 0x9201 },
+        .{ .{ .op = .push, .imm = 0x40f0 }, 0xb5f0 },
+        .{ .{ .op = .pop, .imm = 0x80f0 }, 0xbdf0 },
+        .{ .{ .op = .bx, .a = lr }, 0x4770 },
+        .{ .{ .op = .blx, .a = 3 }, 0x4798 },
+        .{ .{ .op = .udf }, 0xde00 },
+    };
+    for (t) |x| try expect(x[0], t1, &.{ @truncate(x[1]), @truncate(x[1] >> 8) });
+    try expectTo(.{ .op = .lit, .d = 1 }, 8, t1, &.{ 0x02, 0x49 }); // ldr r1, [pc, #8]
+    try expectTo(.{ .op = .b }, 0, t1, &.{ 0xfe, 0xe7 });
+    try expectTo(.{ .op = .b, .cc = .ne }, 0, t1, &.{ 0xfe, 0xd1 });
+    try expectTo(.{ .op = .b, .cc = .eq }, 258, t1, &.{ 0x7f, 0xd0 });
+    try expect(.{ .op = .bl }, t1, &halves(0xf7fffffe));
+    try expect(.{ .op = .dmb }, t1, &halves(0xf3bf8f5b));
+    try expect(.{ .op = .udiv, .d = 0, .a = 0, .b = 1 }, .{ .thumb = true, .thumb1 = true, .base8 = true }, &halves(0xfbb0f0f1));
+    // What there is not.
+    for ([_]M{
+        .{ .op = .mov, .d = 0, .imm = 1 }, // it sets the flags
+        .{ .op = .mov, .s = true, .d = 0, .imm = 256 },
+        .{ .op = .mov, .s = true, .d = 8, .imm = 1 },
+        .{ .op = .add, .s = true, .d = 0, .a = 1, .imm = 8 },
+        .{ .op = .@"and", .s = true, .d = 0, .a = 1, .b = 2 },
+        .{ .op = .add, .s = true, .d = 0, .a = 1, .b = 8 },
+        .{ .op = .ldr, .d = 0, .a = 1, .imm = 128 },
+        .{ .op = .ldr, .d = 0, .a = 1, .imm = 2 },
+        .{ .op = .ldr, .ty = .i8, .d = 0, .a = sp },
+        .{ .op = .ldrs, .ty = .i8, .d = 0, .a = 1 },
+        .{ .op = .udiv, .d = 0, .a = 0, .b = 1 },
+        .{ .op = .clz, .d = 0, .a = 0 },
+        .{ .op = .mov, .cc = .ne, .d = 0, .b = 1 },
+        .{ .op = .pop, .imm = 0x4010 },
+    }) |m| try std.testing.expectError(error.Unsupported, encode(m, 0, t1));
+    try std.testing.expectError(error.Unsupported, encode(.{ .op = .b, .cc = .eq }, 260, t1));
+    try std.testing.expectError(error.Unsupported, encode(.{ .op = .b }, 2052, t1));
 }

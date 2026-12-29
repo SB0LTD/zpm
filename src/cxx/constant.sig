@@ -241,7 +241,11 @@ const Runner = struct {
                     if (f.is_bits) try r.cell(where, u.decl(d).ty, at + f.offset * 8 + f.bit, f.bits, inside, true) else try r.shape(where, u.decl(d).ty, at + f.offset * 8, inside);
                 }
             },
-            .vector, .complex, .atomic => return p.failAt(where, "this type in a constant is not supported yet", none),
+            .vector, .complex => return p.failAt(where, "this type in a constant is not supported yet", none),
+            .atomic => {
+                if (t.kind(t.node(ty).a) == .record) return p.failAt(where, "an _Atomic class in a constant is not supported yet", none);
+                try r.cell(where, ty, at, (try layout.sizeOf(u, ty, where)).size * 8, shared, false);
+            },
             else => try r.cell(where, ty, at, (try layout.sizeOf(u, ty, where)).size * 8, shared, false),
         }
     }
@@ -877,6 +881,7 @@ const Runner = struct {
                     return if (u.types.isRef(x.ty)) r.load(i, at, x.ty) else at;
                 }
                 if (x.kind == .parameter) return r.fail(i, "a parameter is no constant");
+                if (x.flags.thread_local and !x.flags.constexpr) return r.fail(i, "a thread_local variable is another one in every thread");
                 if (u.types.isRef(x.ty)) {
                     if (x.init == none) return r.fail(i, "this reference is no constant");
                     return r.outside(i, x.init);
@@ -1132,10 +1137,12 @@ const Runner = struct {
         return .{ .address = x };
     }
 
-    fn convert(r: *Runner, i: u32, v: Value, from: Type, to: Type) Error!Value {
+    fn convert(r: *Runner, i: u32, v: Value, from_: Type, to_: Type) Error!Value {
         const p = r.p;
         const u = p.u;
         const t = &u.types;
+        const from = t.unatomic(from_);
+        const to = t.unatomic(to_);
         if (from.sameBare(to)) return v;
         if (t.kind(to) == .void) return .nothing;
         const integral = t.isInteger(to) or t.kind(to) == .enum_;
@@ -1391,6 +1398,12 @@ const Runner = struct {
             .__builtin_unreachable, .__builtin_trap, .__builtin_abort => return r.fail(i, "the end of what is allowed is reached in this constant"),
             .__builtin_huge_val, .__builtin_huge_valf, .__builtin_huge_vall => return .{ .real = std.math.inf(f128) },
             .__builtin_nan, .__builtin_nanf, .__builtin_nanl => return .{ .real = std.math.nan(f128) },
+            .__atomic_always_lock_free, .__atomic_is_lock_free, .__c11_atomic_is_lock_free => {
+                // Those that take instructions alone; atomics.sig.
+                const n = try r.eval(args[0]);
+                if (n != .int) return r.fail(i, "this is no constant");
+                return .{ .int = @intFromBool(n.int == 1 or n.int == 2 or n.int == 4 or n.int == 8) };
+            },
             .__builtin_strlen => {
                 const v = try r.eval(args[0]);
                 if (v != .address) return r.fail(i, "this is no constant");
@@ -1603,6 +1616,8 @@ const Runner = struct {
                 return r.run(t.c);
             },
             .label => return r.run(t.c),
+            // What throws is no constant.
+            .try_block => return r.run(t.a),
             .@"break" => return .breaks,
             .@"continue" => return .continues,
             else => return r.fail(s, "this statement in a constant is not supported yet"),

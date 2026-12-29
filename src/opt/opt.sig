@@ -32,6 +32,7 @@ pub const arm32 = @import("arm32.sig");
 pub const x86_32 = @import("x86_32.sig");
 pub const bpf = @import("bpf.sig");
 pub const avr = @import("avr.sig");
+pub const wasm = @import("wasm.sig");
 pub const softfloat = @import("softfloat.sig");
 pub const cabi = @import("cabi.sig");
 pub const print = @import("print.sig");
@@ -176,6 +177,9 @@ test {
     _ = avr;
     _ = avr.as;
     _ = @import("avr_testing.sig");
+    _ = wasm;
+    _ = wasm.as;
+    _ = @import("wasm_testing.sig");
     _ = cabi;
     _ = print;
     _ = testing;

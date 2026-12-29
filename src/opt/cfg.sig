@@ -291,7 +291,9 @@ pub fn tidy(f: *Func) bool {
             }
             break;
         }
-        // An empty block between b and what follows: go straight there.
+        // An empty block between b and what follows: go straight there. Behind an `invoke` it stays:
+        // it is where passes may put what the landing pad must not see.
+        if (f.blocks[b].last != none and f.insts[f.blocks[b].last].op == .invoke) continue;
         for (f.succs(b)) |*way| {
             const m = way.*;
             if (m == b) continue;

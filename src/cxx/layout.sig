@@ -42,7 +42,14 @@ pub fn sizeOf(u: *Unit, t: Type, loc: u32) Error!Size {
         },
         .func => return u.fail(loc, "a function has no size", none),
         .void => return u.fail(loc, "void has no size", none),
-        .atomic, .vector, .complex => return u.fail(loc, "this type is not supported as an element", none),
+        .atomic => {
+            // Of a class: as large and aligned as an integer that holds it.
+            const e = try sizeOf(u, u.types.node(t).a, loc);
+            if (e.size == 0 or e.size > 16) return e;
+            const n = std.math.ceilPowerOfTwoAssert(u32, @intCast(e.size));
+            return .{ .size = n, .alignment = @max(e.alignment, n) };
+        },
+        .vector, .complex => return u.fail(loc, "this type is not supported as an element", none),
         else => return u.fail(loc, "the size of this type is not known", none),
     }
 }

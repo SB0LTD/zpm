@@ -465,7 +465,8 @@ fn mem(op3: u32) u32 {
 pub fn instruction(a: *Asm, name: []const u8, l: *Lex) Error!void {
     var buf: [16]u8 = undefined;
     if (name.len > buf.len) return a.unsupported("unknown instruction '{s}'", .{name});
-    const w = std.ascii.lowerString(&buf, name);
+    for (buf[0..name.len], name) |*o, c| o.* = std.ascii.toLower(c);
+    const w: []const u8 = buf[0..name.len];
     var i: Inst = .{ .a = a, .l = l };
     if (find(w)) |r| {
         try one(&i, r);

@@ -27,6 +27,8 @@ pub const State = struct {
     thumb: bool = false,
     /// A processor whose Thumb has only the short instructions.
     thumb1: bool = false,
+    /// With `thumb1`: ARMv8-M baseline, which has some long ones too.
+    base8: bool = false,
     /// After `.thumb_func`: the next label is a function.
     func: bool = false,
     /// An instruction is being written, no data.
@@ -810,8 +812,20 @@ pub const Inst = struct {
         try i.a.int(w, 2);
     }
     pub fn t32(i: *Inst, w: u32) Error!void {
-        if (i.a.arm.thumb1) return i.a.fail("this processor has no short form of this '{s}'", .{i.name});
+        if (i.a.arm.thumb1 and !(i.a.arm.base8 and baseline(w))) return i.a.fail("this processor has no short form of this '{s}'", .{i.name});
         try i.t32Any(w);
+    }
+    /// The long instructions of ARMv8-M baseline that ARMv6-M does not have.
+    fn baseline(w: u32) bool {
+        const op3 = (w >> 4) & 15;
+        return w & 0xfb70_8000 == 0xf240_0000 or // movw, movt
+            w & 0xf800_d000 == 0xf000_9000 or // b
+            w & 0xffd0_f0f0 == 0xfb90_f0f0 or // sdiv, udiv
+            w & 0xffe0_0000 == 0xe840_0000 or // strex, ldrex, tt
+            // stlb, stlh, stl, strexb, strexh, stlex, and the loads
+            (w & 0xffe0_0000 == 0xe8c0_0000 and op3 >= 4 and op3 != 6 and op3 != 7 and op3 != 11 and op3 != 15) or
+            w == 0xf3bf_8f2f or // clrex
+            w == 0xe97f_e97f; // sg
     }
     /// What every Thumb has.
     fn t32Any(i: *Inst, w: u32) Error!void {
@@ -2586,6 +2600,10 @@ pub fn directive(a: *Asm, w: []const u8, l: *Lex) Error!bool {
         s.thumb1 = for (short_only) |y| {
             if (std.ascii.eqlIgnoreCase(x, y)) break true;
         } else false;
+        s.base8 = for ([_][]const u8{ "armv8-m.base", "cortex-m23" }) |y| {
+            if (std.ascii.eqlIgnoreCase(x, y)) break true;
+        } else false;
+        if (s.base8) s.thumb1 = true;
     } else if (eql(u8, w, ".fpu")) {
         const x = l.rest();
         if (!attributes.floats(&s.attributes, x)) return a.unsupported("unknown .fpu '{s}'", .{x});
@@ -3285,6 +3303,19 @@ test "directives and what musl and libunwind write" {
         try testing.expectEqual(t.arch == .thumb, out.find("setjmp").?.thumb);
         _ = try object.write(&out, t, &Room.file);
     }
+}
+
+test "processors with the short Thumb instructions" {
+    const v6m: types.Target = .{ .arch = .thumb, .format = .elf, .thumb = .v6 };
+    const v8m: types.Target = .{ .arch = .thumb, .format = .elf, .thumb = .v8m_base };
+    for ([_]types.Target{ v6m, v8m }) |t| {
+        // mrs, cpsid, msr and dmb are the long ones that all have.
+        try expectCode("mrs r3, primask\ncpsid i\nmsr primask, r3\ndmb", t, &.{ 0xf3ef, 0x8310, 0xb672, 0xf383, 0x8810, 0xf3bf, 0x8f5f }, 2);
+        try expectCode("add lr, lr, r1\nmovs r0, #255\nsub sp, #4\nmov r8, r0\nadds r1, r2, r3", t, &.{ 0x448e, 0x20ff, 0xb081, 0x4680, 0x18d1 }, 2);
+        for ([_][]const u8{ "add r0, r1, #300", "mov r0, #1", "it eq\nmoveq r0, r1", "ldr r8, [r0]", "ldrd r0, r1, [r2]", "tbb [pc, r0]", "umull r0, r1, r2, r3", "ldrexd r0, r1, [r2]" }) |x| try expectRefused(x, t);
+    }
+    try expectCode("udiv r0, r1, r2\nsdiv r3, r4, r5\nmovw r0, #1\nmovt r0, #2\nldrexb r1, [r2]\nstrex r0, r1, [r2]", v8m, &.{ 0xfbb1, 0xf0f2, 0xfb94, 0xf3f5, 0xf240, 0x0001, 0xf2c0, 0x0002, 0xe8d2, 0x1f4f, 0xe842, 0x1000 }, 2);
+    for ([_][]const u8{ "udiv r0, r1, r2", "movw r0, #1", "ldrex r1, [r2]" }) |x| try expectRefused(x, v6m);
 }
 
 test "build attributes" {

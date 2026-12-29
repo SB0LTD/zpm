@@ -4,8 +4,8 @@
 Clang. It allocates nothing: the caller gives one block of memory (`base.Arena`), lists have a fixed
 capacity, things refer to each other by index, and `error.NoSpace` says that more memory is needed.
 
-**State:** the front end, constants of classes, and code for functions, objects, virtual functions and type
-information are there. Exceptions and what the table at the end lists are not.
+**State:** the front end, constants of classes, and code for functions, objects, virtual functions, type
+information, exceptions, thread_local variables, arguments behind `...` and atomic operations are there. What the table at the end lists is not.
 
 ## What it must be able to do
 
@@ -76,6 +76,10 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `gen_expr.sig`, `gen_stmt.sig` | code for expressions and statements |
 | `gen_object.sig` | constructors, destructors, copies, `new`, `delete`, static variables |
 | `gen_virtual.sig` | virtual calls and bases, thunks, `typeid`, `dynamic_cast` |
+| `gen_unwind.sig` | `throw`, `try`, landing pads, what an exception destroys |
+| `landing.sig` | the tables of the personality function, as text |
+| `variadic.sig` | `va_list`, `va_start`, `va_arg`, `va_copy`: checks and code |
+| `atomics.sig` | `_Atomic(T)` and the built-in functions `__c11_atomic_`, `__atomic_`, `__sync_`: checks and code |
 
 Use: `pp.Preprocessor.run`, `unit.Unit.init` with its tokens, `parser.Parser.init`,
 `decl.translationUnit`. The program is good when `log.errors` is 0; `parse_test.sig` shows it. Then
@@ -117,13 +121,32 @@ calls; calls have all arguments, default ones included; objects are made by `con
 constructor, or with one value for every base and field; temporaries are `materialize`; a lambda is its
 class and the values of its fields.
 
+**Exceptions.** A call that an exception may leave with something to do here ends its block with `invoke`
+(`src/opt/ir.sig`): successor 1 is its landing pad, `aux` an action (which types are caught, whether something is
+destroyed). `Module.cleanups` is one stack for all ways out; entries for parts of unfinished objects, memory of
+`new` and `try` itself matter to exceptions only. Each entry has at most one piece of code for exceptions, which goes on to
+the entry below. The backend puts labels around those calls and has `landing.write` make the table. The
+personality functions are those of the C++ library: `__gxx_personality_v0`, and `__gxx_personality_seh0` on
+Windows. Functions that must not throw leave calls out of the table, which ends the program.
+
+**thread_local variables** that need code are reached through a function that has them begin (`_ZTW...`), as the ABI
+says; `_ZTH...` exists where a file has something to do for them. All of a file begin when a thread first uses one of
+them, those of templates and inline ones each alone, those of functions at their declaration. `constinit` and `__thread`
+promise that there is no code. More at the top of `module.sig`.
+
+**Atomic operations** on 1, 2, 4 and 8 bytes are instructions, all others calls of `__atomic_load`, `__atomic_store`,
+`__atomic_exchange` and `__atomic_compare_exchange`; `__atomic_always_lock_free` says the same. All are sequentially
+consistent, except relaxed and release stores. An `_Atomic` class of at most 16 bytes is as large as a power of two, and
+the bytes behind its value are zero.
+
 ## What is an error, and what is not right yet
 
-Errors that say "not supported": exceptions (`throw`, `try`, function-try-blocks), coroutines, inline
-assembly, modules, `if consteval`, `va_arg`, thread_local variables that need code, the built-in `<=>`, class
+Errors that say "not supported": constructors and destructors whose body is a `try` block, coroutines, inline
+assembly, modules, `if consteval`, the built-in `<=>`, class
 template argument deduction, tuples in structured bindings, lists as ranges and for `auto`, explicit object
 parameters, class objects and functions with several overloads as template arguments, inherited constructor
-templates, `offsetof`, values for `new T[n]`, operators of vectors, `_Complex` parts, statement expressions, a
+templates, `offsetof`, `++` and compound assignment of `_Atomic` objects, atomic arithmetic on more than 8 bytes, floating
+`max` and `min`, operators of vectors, `_Complex` parts, statement expressions, a
 pragma inside of a class, `__has_unique_object_representations`, defaults given to a function template before
 its definition, explicit specializations of member templates, explicit instantiations of variables, computed
 goto, classes with several `operator delete`, thunks of variadic functions, lists for classes with virtual
@@ -140,13 +163,17 @@ Differences without an error at the place:
 - Friend class templates are skipped; a friend with a qualified name does not see the class's parameters.
 - Static data members of a class template are read with the class, not when they are used.
 - Two empty classes of one type can get the same address when one is in a virtual base.
-- An exception that passes through a function does not run its destructors.
+- An object that `return` has made is not destroyed when the destructor of a local variable throws afterwards.
+- `throw x` copies a local variable; it could move it.
+- The type of a handler is not checked against those before it, which may take everything.
 - Operands of an overloaded `=` are not evaluated from right to left.
 - A returned variable is moved, not made in its last place.
 - The key function of a class is chosen when its vtable is needed: a function that is declared inline outside
   of the class later in the file still counts.
 - `::operator delete(p)` needs `<new>` or a declaration.
 - There is no debug information.
+- macOS: the function of a thread_local variable keeps no more registers than others. Clang's callers in other files
+  expect that it does (`cxx_fast_tlscc`), so a thread_local variable with code cannot be shared with their objects.
 - Instances nest 400 deep, which needs a thread with a large stack.
 
 ## What is left
@@ -155,8 +182,8 @@ Lines are estimates.
 
 | Work | Lines |
 |---|---|
-| Exceptions: calls that can unwind in `ir.sig`, landing pads, tables, Windows | 1800 |
-| `va_arg`, atomics, vectors, `_Complex`, inline assembly, `thread_local` | 2000 |
+| `try` around the bodies of constructors and destructors | 150 |
+| Vectors, `_Complex`, inline assembly | 1000 |
 | Debug lines, then types and variables | 1200 |
 | Argument deduction for classes, deduction guides | 600 |
 | Order of constraints, `<=>`, tuple bindings, `auto` from lists, explicit object parameters, other refusals above | 2500 |
@@ -164,7 +191,7 @@ Lines are estimates.
 | Reading all of libc++ and its tests | 3000 changed |
 | Later: Microsoft ABI | 5000 |
 
-Next are exceptions; then libunwind can be the first library.
+Next is inline assembly and what stands with it; then libunwind can be the first library.
 
 ## Tests
 

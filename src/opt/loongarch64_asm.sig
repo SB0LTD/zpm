@@ -81,7 +81,7 @@ pub const Op = enum(u8) {
     div_du,
     mod_du,
     sladd_w, // (a << imm) + b, imm 1 to 4
-    sladd_wu, // the lower half of a, zeros above, shifted; plus b
+    sladd_wu, // the lower half of a << n plus b, zeros above: no address of 64 bits
     sladd_d,
     clz_w,
     ctz_w,

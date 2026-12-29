@@ -1251,7 +1251,7 @@ pub fn thread(f: *Func, s: *Scratch) Error!bool {
             // One edge from p only, and not one that carries the loop around.
             var edges: u32 = 0;
             for (f.succs(p)) |q| edges += @intFromBool(q == b);
-            if (edges > 1 or f.dominates(b, p)) {
+            if (edges > 1 or f.dominates(b, p) or f.insts[f.term(p)].op == .invoke) {
                 k += 1;
                 continue;
             }

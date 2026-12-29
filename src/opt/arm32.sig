@@ -3,8 +3,9 @@
 //! the register allocator has to know, and the output as arm32_asm.sig's instructions.
 //! The order of the steps is that of arm64.sig.
 //!
-//! From ARMv6 on; Thumb wants Thumb-2 (ARMv7, ARMv8-M mainline). Little-endian, and loads and
-//! stores of integers may be unaligned.
+//! From ARMv6 on, and Thumb-2 (ARMv7, ARMv8-M mainline). Little-endian, and loads and stores of
+//! integers may be unaligned. The small processors that have no Thumb-2 (`Config.thumb1`) are in
+//! arm32_thumb1.sig from the selection on.
 
 const std = @import("std");
 const ir = @import("ir.sig");
@@ -16,6 +17,7 @@ const emit = @import("emit.sig");
 const split64 = @import("split64.sig");
 pub const softfloat = @import("softfloat32.sig");
 pub const as = @import("arm32_asm.sig");
+pub const thumb1 = @import("arm32_thumb1.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
 const Error = ir.Error;
@@ -46,10 +48,17 @@ pub const Config = struct {
     saved_gp: u32 = 0x0ff0,
     saved_sse: u32 = 0xff00,
     thumb: bool = false,
+    /// Thumb without Thumb-2: ARMv6-M, or ARMv8-M baseline with `base8`. Wants `thumb` and no
+    /// `fpu`; `v7` and `narrow_atomics` mean nothing then. What a load or store reads has to be
+    /// at a multiple of its size.
+    thumb1: bool = false,
+    base8: bool = false,
     /// movw, movt, mls, rbit (ARMv6T2, ARMv7).
     v7: bool = true,
-    /// Exclusive loads and stores of 8 and 16 bits (ARMv6K, ARMv7).
+    /// Exclusive loads and stores of 8 and 16 bits (ARMv6K, ARMv7). Else `sync` has to know them.
     narrow_atomics: bool = true,
+    /// Functions for atomic operations that the processor has no instructions for.
+    sync: ?*const Sync = null,
     /// udiv and sdiv.
     hdiv: bool = false,
     /// Constants in vmov (VFPv3).
@@ -86,12 +95,22 @@ pub const Config = struct {
     }
 };
 const Conf = Config;
+
+/// Symbols of functions for 1, 2 and 4 bytes; each gives back what was there before, and nobody
+/// gets in between. The address is in r0 and the value in r1; for `cas` what is expected is in r1
+/// and the new value in r2.
+pub const Sync = struct {
+    swap: [3]u32 = @splat(none), // __sync_lock_test_and_set_N
+    fetchadd: [3]u32 = @splat(none), // __sync_fetch_and_add_N
+    cas: [3]u32 = @splat(none), // __sync_val_compare_and_swap_N
+};
 /// Where a `ret` that jumps to another function has its target's address (`imm` 2).
 pub const tail: u32 = Loc.gp(t0);
 
 /// Everything after the machine-independent passes. `sink` has label(block) and inst(M).
 pub fn generate(f: *Func, s: *Scratch, conf: Config, sink: anytype) !void {
     try narrow(f, s, conf);
+    if (conf.thumb1) return thumb1.generate(f, s, conf, sink);
     try select(f, s, conf);
     if (conf.neon) try unaligned(f, s);
     const ns = f.ns;
@@ -124,7 +143,9 @@ fn unaligned(f: *Func, s: *Scratch) Error!void {
 /// Only types the processor has. Needs cfg.analyze.
 pub fn narrow(f: *Func, s: *Scratch, conf: Config) Error!void {
     if (f.ptr != .i32) return error.Unsupported;
-    if (conf.thumb and !conf.v7) return error.Unsupported;
+    if (conf.thumb1) {
+        if (!conf.thumb or conf.fpu != .none) return error.Unsupported;
+    } else if (conf.thumb and !conf.v7) return error.Unsupported;
     if (conf.neon and conf.fpu != .double) return error.Unsupported;
     if (conf.fpu != .double) try softfloat.run(f, conf.soft orelse return error.Unsupported);
     try places(f);
@@ -302,7 +323,7 @@ fn rename(f: *Func, from: V, to: V, but: V) void {
     }
 }
 /// `v` does what `i` says from now on.
-fn turn(f: *Func, v: V, i: ir.Inst) void {
+pub fn turn(f: *Func, v: V, i: ir.Inst) void {
     const o = &f.insts[v];
     const block, const prev, const next, const loc = .{ o.block, o.prev, o.next, o.loc };
     o.* = i;
@@ -383,7 +404,7 @@ pub const Target = struct {
 };
 
 /// The function has a frame pointer.
-fn record(f: *const Func, conf: Conf) bool {
+pub fn record(f: *const Func, conf: Conf) bool {
     if (conf.naked) return false;
     if (conf.frame or conf.varargs) return true;
     for (f.slots[0..f.ns]) |x| if (x.log2_align > 3) return true;
@@ -423,6 +444,11 @@ pub fn select(f: *Func, s: *Scratch, conf: Conf) Error!void {
             v = f.insts[v].prev;
         }
     }
+    try tidy(f, uses);
+}
+/// What selection has left without a use goes, and stack addresses get a register where an
+/// instruction wants one.
+pub fn tidy(f: *Func, uses: []u32) Error!void {
     @memset(uses, 0);
     sel.count(f, uses);
     for (f.rpo[0..f.nr]) |b| {
@@ -481,18 +507,79 @@ pub fn select(f: *Func, s: *Scratch, conf: Conf) Error!void {
     }
 }
 /// Its instructions leave the flags alone, and may stand between them and their reader.
-fn quiet(op: ir.Op) bool {
+pub fn quiet(op: ir.Op) bool {
     return switch (op) {
         .iconst, .sym, .lea, .reload, .spill, .nop, .slot => true,
         else => false,
     };
 }
-fn reads(i: *const ir.Inst) bool {
+pub fn reads(i: *const ir.Inst) bool {
     return switch (i.op) {
         .setcc, .selcc, .brcc, .sbcf => true,
         .adc, .sbb => i.c == none,
         else => false,
     };
+}
+
+/// The atomic operation `v` becomes a call of the library.
+pub fn synchronized(f: *Func, v: V, conf: Conf) Error!void {
+    const i = f.insts[v];
+    const lib = conf.sync orelse return error.Unsupported;
+    const k: usize = switch (i.ty) {
+        .i8 => 0,
+        .i16 => 1,
+        .i32 => 2,
+        else => return error.Unsupported,
+    };
+    const sym = switch (i.op) {
+        .swap => lib.swap[k],
+        .fetchadd => lib.fetchadd[k],
+        else => lib.cas[k],
+    };
+    if (sym == none) return error.Unsupported;
+    var x = [2]V{ i.c, i.b };
+    const n: u32 = if (i.op == .cas) 2 else 1;
+    // Arguments are whole registers.
+    if (i.ty != .i32) for (x[0..n]) |*y| {
+        y.* = try f.before(v, .{ .op = .zext, .ty = .i32, .from = i.ty, .a = y.* });
+    };
+    const at = try f.newExtra(ir.Call.words + 2 * (1 + n));
+    turn(f, v, .{ .op = .call, .ty = i.ty, .aux = sym, .info = at });
+    f.call(v).* = .{
+        .gp_clobber = conf.lib_gp,
+        .sse_clobber = conf.lib_sse,
+        .ret = .{ Loc.gp(0), none },
+        .stack_size = 0,
+        .noreturn_ = 0,
+        .nargs = 1 + n,
+    };
+    const ar = f.args(v);
+    ar[0..4].* = .{ i.a, Loc.gp(0), x[0], Loc.gp(1) };
+    if (n == 2) ar[4..6].* = .{ x[1], Loc.gp(2) };
+    f.has_call = true;
+}
+
+/// The division `v` becomes a call of the library.
+pub fn divided(f: *Func, v: V, conf: Conf) Error!void {
+    const i = f.insts[v];
+    if (i.ty != .i32) return error.Unsupported;
+    const rem = i.op == .urem or i.op == .srem;
+    const signed = i.op == .sdiv or i.op == .srem;
+    const sym = if (rem) (if (signed) conf.sdivmod else conf.udivmod) else if (signed) conf.sdiv else conf.udiv;
+    if (sym == none) return error.Unsupported;
+    const y = if (i.b != none) i.b else try f.iconst(v, .i32, i.imm);
+    const at = try f.newExtra(ir.Call.words + 4);
+    turn(f, v, .{ .op = .call, .ty = .i32, .aux = sym, .info = at });
+    f.call(v).* = .{
+        .gp_clobber = conf.lib_gp,
+        .sse_clobber = conf.lib_sse,
+        .ret = .{ Loc.gp(if (rem) 1 else 0), none },
+        .stack_size = 0,
+        .noreturn_ = 0,
+        .nargs = 2,
+    };
+    f.args(v)[0..4].* = .{ i.a, Loc.gp(0), y, Loc.gp(1) };
+    f.has_call = true;
 }
 
 /// Operations this processor needs several instructions or the library for.
@@ -519,26 +606,7 @@ fn expand(f: *Func, conf: Conf) Error!void {
                     x = try h.by(f, v, .mul, x, 0x0101_0101);
                     turn(f, v, .{ .op = .shr, .ty = .i32, .a = x, .imm = 24 });
                 },
-                .udiv, .sdiv, .urem, .srem => if (!conf.hdiv) {
-                    if (i.ty != .i32) return error.Unsupported;
-                    const rem = i.op == .urem or i.op == .srem;
-                    const signed = i.op == .sdiv or i.op == .srem;
-                    const sym = if (rem) (if (signed) conf.sdivmod else conf.udivmod) else if (signed) conf.sdiv else conf.udiv;
-                    if (sym == none) return error.Unsupported;
-                    const y = if (i.b != none) i.b else try f.iconst(v, .i32, i.imm);
-                    const at = try f.newExtra(ir.Call.words + 4);
-                    turn(f, v, .{ .op = .call, .ty = .i32, .aux = sym, .info = at });
-                    f.call(v).* = .{
-                        .gp_clobber = conf.lib_gp,
-                        .sse_clobber = conf.lib_sse,
-                        .ret = .{ Loc.gp(if (rem) 1 else 0), none },
-                        .stack_size = 0,
-                        .noreturn_ = 0,
-                        .nargs = 2,
-                    };
-                    f.args(v)[0..4].* = .{ i.a, Loc.gp(0), y, Loc.gp(1) };
-                    f.has_call = true;
-                },
+                .udiv, .sdiv, .urem, .srem => if (!conf.hdiv) try divided(f, v, conf),
                 .fptosi => if (!i.ty.isSse()) {
                     // The number appears in a float register.
                     const x = try f.before(v, .{ .op = .fptosi, .ty = .f32, .from = i.from, .a = i.a });
@@ -550,6 +618,7 @@ fn expand(f: *Func, conf: Conf) Error!void {
                     }
                 },
                 .sitofp => if (i.from != .i32) return error.Unsupported,
+                .swap, .fetchadd, .cas => if (i.ty != .i32 and !conf.narrow_atomics) try synchronized(f, v, conf),
                 .fma => if (!conf.fma) return error.Unsupported,
                 .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .fcmp, .fneg, .fabs, .fsqrt, .fpext, .fptrunc => {
                     // `softfloat` has left only what the processor does.
@@ -565,11 +634,11 @@ fn expand(f: *Func, conf: Conf) Error!void {
 }
 
 /// What this block has computed already, for `legal`.
-const Known = struct {
+pub const Known = struct {
     v: [16]V = @splat(none),
     n: usize = 0,
 
-    fn get(k: *Known, f: *Func, at: V, i: ir.Inst) Error!V {
+    pub fn get(k: *Known, f: *Func, at: V, i: ir.Inst) Error!V {
         for (k.v) |v| if (v != none) {
             const x = &f.insts[v];
             if (x.op == i.op and x.ty == i.ty and x.a == i.a and x.b == i.b and x.scale == i.scale and x.imm == i.imm) return v;
@@ -586,7 +655,7 @@ const Known = struct {
         };
         return false;
     }
-    fn con(k: *Known, f: *Func, at: V, ty: Ty, x: i64) Error!V {
+    pub fn con(k: *Known, f: *Func, at: V, ty: Ty, x: i64) Error!V {
         return k.get(f, at, .{ .op = .iconst, .ty = ty, .imm = ir.signExtend(x, ty.bits()), .flags = .{ .mark = true } });
     }
 };
@@ -715,7 +784,7 @@ fn shared(f: *const Func, v: V) bool {
 }
 
 /// Nothing but zeros above the bits of this narrow value.
-fn clean(f: *const Func, v: V, depth: u32) bool {
+pub fn clean(f: *const Func, v: V, depth: u32) bool {
     const i = &f.insts[v];
     if (depth == 0) return false;
     return switch (i.op) {
@@ -730,7 +799,7 @@ fn clean(f: *const Func, v: V, depth: u32) bool {
     };
 }
 /// `x` with the bits above its narrow type made right.
-fn wide(f: *Func, at: V, x: V, ty: Ty, signed: bool, uses: []u32) Error!V {
+pub fn wide(f: *Func, at: V, x: V, ty: Ty, signed: bool, uses: []u32) Error!V {
     if (f.insts[x].op == .iconst and f.insts[x].ty == .i32) return x; // by `legal`
     if (!signed and clean(f, x, 4)) return x;
     const e = try f.before(at, .{ .op = if (signed) .sext else .zext, .ty = .i32, .from = ty, .a = x });
@@ -1832,11 +1901,29 @@ pub const Words = struct {
     /// By symbol, where it is not `sym_bytes`, or not 4 for a call.
     each: []const u16 = &.{},
     each_call: []const u16 = &.{},
+    /// Thumb-1 only, where constants and addresses stand behind the code, or in a gap of it, and
+    /// a jump is as long as its distance wants: for each jump how long it is, 0 at first.
+    /// `sym_bytes` and `each` are `Reach` there.
+    long: []u8 = &.{},
+    pool: thumb1.Pool = .{},
+    /// A jump goes so far that it destroys lr.
+    lost_lr: bool = false,
 
     pub const Jump = struct { at: u32, nr: u32, m: M };
-    pub const Ref = struct { at: u32, m: M };
+    /// In Thumb-1 `at` is, for a `sym`, where the number stands. `near`: with `relative` and
+    /// `table`, how far that is behind the place the distance counts from.
+    pub const Ref = struct { at: u32, m: M, near: u32 = 0 };
+    /// How a register gets the address of a symbol in Thumb-1.
+    pub const Reach = struct {
+        /// The number is the address: ldr.
+        pub const absolute = 2;
+        /// The distance: ldr; add d, pc.
+        pub const relative = 4;
+        /// The distance of the address in memory: ldr; add d, pc; ldr d, [d].
+        pub const table = 6;
+    };
 
-    fn put(p: *Words, c: as.Code) Error!void {
+    pub fn put(p: *Words, c: as.Code) Error!void {
         if (p.b.len - p.n < c.n) return error.NoSpace;
         @memcpy(p.b[p.n..][0..c.n], c.b[0..c.n]);
         p.n += c.n;
@@ -1845,6 +1932,7 @@ pub const Words = struct {
         p.labels[b] = p.n;
     }
     pub fn inst(p: *Words, m: M) Error!void {
+        if (p.isa.thumb1) return thumb1.write(p, m);
         if (p.ns == p.starts.len) return error.NoSpace;
         p.starts[p.ns] = p.n;
         p.ns += 1;
@@ -1872,13 +1960,36 @@ pub const Words = struct {
         }
         try p.put(try as.encode(m, 0, p.isa));
     }
+    /// Where `j` goes to.
+    pub fn target(p: *const Words, j: *const Jump) Error!i64 {
+        if (j.m.aux != none) return p.labels[j.m.aux];
+        const k = @as(i64, j.nr) + j.m.imm;
+        if (k < 0 or k > p.ns) return error.Unsupported;
+        return if (k == p.ns) p.n else p.starts[@intCast(k)];
+    }
+    /// Thumb-1: writes what is still open. False: some jumps are longer than was thought; again
+    /// from the start, after `restart`.
+    pub fn settled(p: *Words) Error!bool {
+        return if (p.isa.thumb1) thumb1.settled(p) else true;
+    }
+    pub fn restart(p: *Words) void {
+        p.n = 0;
+        p.ns = 0;
+        p.nj = 0;
+        p.nr = 0;
+        p.pool = .{ .tries = p.pool.tries };
+        p.lost_lr = false;
+        @memset(p.labels, none);
+    }
+    /// A jump has destroyed lr.
+    pub fn losesLr(p: *const Words) bool {
+        return p.lost_lr;
+    }
     pub fn finish(p: *Words) Error!void {
-        for (p.jumps[0..p.nj]) |j| {
-            const to: i64 = if (j.m.aux != none) p.labels[j.m.aux] else blk: {
-                const k = @as(i64, j.nr) + j.m.imm;
-                if (k < 0 or k > p.ns) return error.Unsupported;
-                break :blk if (k == p.ns) p.n else p.starts[@intCast(k)];
-            };
+        // Its jumps are in place already.
+        if (p.isa.thumb1) return if (try p.settled()) {} else error.Unsupported;
+        for (p.jumps[0..p.nj]) |*j| {
+            const to = try p.target(j);
             const c = try as.encode(j.m, to - j.at, p.isa);
             @memcpy(p.b[j.at..][0..4], c.b[0..4]);
         }

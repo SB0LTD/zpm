@@ -1,7 +1,7 @@
 //! @zpm/cxx: a C++ front end without an allocator (docs/CXX.md). Preprocessor, parser, names,
 //! classes, overloads, constants, templates, and the names of the Itanium ABI. They make a checked
 //! tree of the program; module.sig and lower.sig make the optimizer's IR (src/opt) from it.
-//! Exceptions have no code yet.
+//! variadic.sig and atomics.sig have both halves of what they are about.
 
 pub const base = @import("base.sig");
 pub const lex = @import("lex.sig");
@@ -35,6 +35,10 @@ pub const gen_expr = @import("gen_expr.sig");
 pub const gen_object = @import("gen_object.sig");
 pub const gen_stmt = @import("gen_stmt.sig");
 pub const gen_virtual = @import("gen_virtual.sig");
+pub const gen_unwind = @import("gen_unwind.sig");
+pub const landing = @import("landing.sig");
+pub const variadic = @import("variadic.sig");
+pub const atomics = @import("atomics.sig");
 
 test {
     _ = base;
@@ -69,6 +73,10 @@ test {
     _ = gen_object;
     _ = gen_stmt;
     _ = gen_virtual;
+    _ = gen_unwind;
+    _ = landing;
+    _ = variadic;
+    _ = atomics;
     _ = @import("pp_test.sig");
     _ = @import("parse_test.sig");
     _ = @import("run_test.sig");

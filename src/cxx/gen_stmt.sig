@@ -12,6 +12,7 @@ const unit = @import("unit.sig");
 const exprs = @import("expr.sig");
 const lower = @import("lower.sig");
 const gen_object = @import("gen_object.sig");
+const gen_unwind = @import("gen_unwind.sig");
 
 const ir = opt.ir;
 const V = ir.V;
@@ -189,7 +190,7 @@ pub fn stmt(l: *Lower, i: u32) Error!void {
             try l.enter(try labelBlock(l, x.a));
             try l.stmt(x.c);
         },
-        .try_block, .handler => return l.no(i, "'try' is not supported yet"),
+        .try_block => try gen_unwind.tryStatement(l, i, &x),
         else => return l.no(i, "code for this statement is not supported yet"),
     }
 }
@@ -434,6 +435,11 @@ const Path = struct {
             .range_for => return w.inside(u, i, 2, u.list(x.b)[7], label),
             .@"switch" => return w.inside(u, i, 1, x.b, label),
             .case, .default => return w.find(u, x.c, label),
+            .try_block => {
+                if (try w.inside(u, i, 1, x.a, label)) return true;
+                for (u.list(x.b), 0..) |h, k| if (try w.inside(u, i, @intCast(2 + k), h, label)) return true;
+            },
+            .handler => return w.inside(u, i, 1, x.b, label),
             .label => return x.a == label or try w.find(u, x.c, label),
             else => {},
         }
@@ -458,6 +464,8 @@ fn gotoStatement(l: *Lower, i: u32, d: u32) Error!void {
     const list = l.m.cleanups.slice();
     while (depth < list.len) : (depth += 1) {
         const c = list[depth];
+        // Parts of the object of this constructor or destructor.
+        if (c.kind.isExceptional()) continue;
         const stays = for (w.items[0..w.len]) |p| {
             if (p.tree == c.scope and c.child < p.child) break true;
         } else false;
@@ -475,11 +483,18 @@ fn gotoStatement(l: *Lower, i: u32, d: u32) Error!void {
                 for ([_]u32{ xs[1], xs[2], xs[3], xs[6] }) |v| try alive(l, i, v, depth);
             },
             .@"switch" => for ([_]u32{ x.a, x.c }) |s| try passes(l, i, s, depth),
+            .try_block => if (p.child == 1 and !isInside(l, p.tree, .try_, depth)) return l.no(i, "a jump into a 'try'"),
+            .handler => if (!isInside(l, p.tree, .end_catch, depth)) return l.no(i, "a jump into a handler"),
             else => {},
         }
     }
     try l.unwind(depth);
     return l.goto(try labelBlock(l, d));
+}
+/// Whether the jump comes from the same `try` or handler.
+fn isInside(l: *Lower, tree: u32, kind: lower.Cleanup.Kind, depth: u32) bool {
+    for (l.m.cleanups.items[0..depth]) |c| if (c.kind == kind and c.scope == tree) return true;
+    return false;
 }
 /// The variables of statement `i` must be there when a jump lands behind it.
 fn passes(l: *Lower, jump: u32, i: u32, depth: u32) Error!void {

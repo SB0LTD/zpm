@@ -17,6 +17,7 @@ pub const object = @import("object.sig");
 pub const inline_asm = @import("inline_asm.sig");
 pub const constraints = @import("constraints.sig");
 pub const arm_attributes = @import("arm_attributes.sig");
+pub const powerpc = @import("powerpc.sig");
 
 pub const Error = types.Error;
 pub const Arch = types.Arch;

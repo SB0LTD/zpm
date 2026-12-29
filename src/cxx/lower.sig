@@ -13,7 +13,7 @@
 //!
 //! What a statement leaves to be destroyed is on one stack, `Module.cleanups`: variables until
 //! their block ends, temporaries until the whole expression ends. What is made only on some ways
-//! through an expression has a flag. Exceptions are not done: nothing is destroyed when one passes.
+//! through an expression has a flag. What an exception does with that stack is in gen_unwind.sig.
 
 const std = @import("std");
 const opt = @import("opt");
@@ -30,6 +30,9 @@ const gen_expr = @import("gen_expr.sig");
 const gen_object = @import("gen_object.sig");
 const gen_stmt = @import("gen_stmt.sig");
 const gen_virtual = @import("gen_virtual.sig");
+const gen_unwind = @import("gen_unwind.sig");
+const variadic_ = @import("variadic.sig");
+const atomics = @import("atomics.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -102,10 +105,11 @@ pub const Local = struct {
     };
 };
 
-/// An object to be destroyed.
+/// An object to be destroyed, or something else to be done when control leaves.
 pub const Cleanup = struct {
-    slot: u32,
-    ty: Type,
+    kind: Kind = .object,
+    slot: u32 = none,
+    ty: Type = .basic(.void),
     /// A slot that says whether it was made; none: it was.
     flag: u32 = none,
     /// A temporary that lives as long as the variable it is bound to.
@@ -114,6 +118,47 @@ pub const Cleanup = struct {
     decl: u32 = none,
     scope: u32 = none,
     child: u32 = 0,
+    /// Where it is: a value, and so many bytes behind it.
+    p: V = none,
+    off: i64 = 0,
+    /// Of `place`: which destructor, and `Lower.part` for it. Of `try_` and `memory`: the number in
+    /// `Module.tries`, the operator delete.
+    variant: mangle.Variant = .complete,
+    n: u32 = 0,
+    /// Of `memory`.
+    bytes: V = none,
+    array: bool = false,
+    alignment: u32 = 0,
+    /// Of `end_catch`: destroying the exception may throw.
+    noisy: bool = false,
+    /// The code that undoes this and all below it when an exception passes.
+    way: B = none,
+
+    pub const Kind = enum {
+        object,
+        /// A handler ends.
+        end_catch,
+        // The others do nothing on ordinary ways.
+        try_,
+        /// Part of an object that is not complete yet.
+        place,
+        /// Elements of an array that is not.
+        range,
+        /// Memory of `new` whose object is being made.
+        memory,
+        /// A static variable that is being made.
+        guard,
+        /// An exception object that is being made.
+        exception,
+        dead,
+
+        pub fn isExceptional(k: Kind) bool {
+            return switch (k) {
+                .place, .range, .memory, .guard, .exception => true,
+                else => false,
+            };
+        }
+    };
 };
 
 pub const Case = struct { lo: i64, hi: i64, block: B };
@@ -144,7 +189,8 @@ pub const Extended = struct {
     }
 };
 
-pub const Blob = struct { gp: u32 = 0, sse: u32 = 0, ret: [2]Out = .{ .{}, .{} }, noreturn_: bool = false, stack: u32 = 0 };
+/// `throws`: an exception may leave it.
+pub const Blob = struct { gp: u32 = 0, sse: u32 = 0, ret: [2]Out = .{ .{}, .{} }, noreturn_: bool = false, throws: bool = false, stack: u32 = 0 };
 pub const Out = struct { ty: Ty = .void, loc: u32 = none };
 pub const Target = union(enum) { sym: u32, ptr: V };
 /// `ty`: for the sign of what is widened; null: signed.
@@ -254,6 +300,11 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
     m.work.pos = 0;
     m.cleanups.len = 0;
     m.cases.len = 0;
+    m.tries.len = 0;
+    m.catches.len = 0;
+    m.filters.len = 0;
+    m.actions.len = 0;
+    m.chain.len = 0;
     // The newest first: then the places of the older ones are as they were.
     while (m.local_list.len != 0) {
         m.local_list.len -= 1;
@@ -272,12 +323,18 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
     };
     l.cur = try f.newBlock();
     switch (g.what) {
-        .function => try l.wholeFunction(g.decl, g.variant),
+        .function => {
+            l.quiet = gen_unwind.on(&l) and try gen_unwind.isQuiet(&l, g.decl, .basic(.void));
+            try l.wholeFunction(g.decl, g.variant);
+        },
         .initializer => try gen_object.initializer(&l, g.decl),
         .destroyer => try gen_object.destroyer(&l, g.decl, g.n, g.ty),
         .start => try gen_object.start(&l),
         .invoker => try gen_object.invoker(&l, g.decl),
         .thunk => try gen_virtual.thunk(&l),
+        .thread_wrapper => try gen_object.threadWrapper(&l, g.decl),
+        .thread_init => try gen_object.threadInit(&l, g.decl),
+        .thread_start => try gen_object.threadStart(&l),
         else => return error.Unsupported,
     }
     _ = try l.add(.{ .op = .unreach });
@@ -336,14 +393,34 @@ pub const Lower = struct {
     full: Full = .{},
     extended: Extended = .{},
 
-    /// Of a variadic function; nothing reads them yet.
-    va: struct { on: bool = false, gp: u32 = 0, sse: u32 = 0, stack: u32 = 0, area: u32 = none } = .{},
+    /// Of a variadic function: what its named parameters use, and where the registers are saved.
+    va: struct { on: bool = false, gp: u32 = 0, sse: u32 = 0, stack: i64 = 0, area: u32 = none } = .{},
     volatile_locals: bool = false,
     dynamic: bool = false,
     /// Registers that blobs and calls with another convention write.
     touched_gp: u32 = 0,
     touched_sse: u32 = 0,
     trap_block: B = none,
+
+    // gen_unwind.sig
+    /// This function must not throw.
+    quiet: bool = false,
+    /// It may end the program by not saying what an exception does in it.
+    strict: bool = false,
+    /// The next call does not throw.
+    nothrow: bool = false,
+    /// An exception passes while this code runs: another one ends the program.
+    unwinding: bool = false,
+    /// Entries of `Module.cleanups`, from the first of these to before the second, that are being
+    /// undone on an ordinary way: an exception finds only what is below, and what was added since.
+    hole: [2]u32 = .{ 0, 0 },
+    /// Calls with a landing pad.
+    guards: u32 = 0,
+    exception_slot: u32 = none,
+    selector_slot: u32 = none,
+    pad_symbol: u32 = none,
+    resume_block: B = none,
+    stop_block: B = none,
 
     // arith.sig
     pub const toInt = numbers.toInt;
@@ -524,6 +601,7 @@ pub const Lower = struct {
         return l.f.newSlot(n, std.math.log2_int(u32, @min(alignment, 128)));
     }
     pub fn slotRef(l: *Lower, slot: u32) Error!Ref {
+        std.debug.assert(slot != none);
         return .{ .p = try l.add(.{ .op = .slot, .ty = .i64, .aux = slot }) };
     }
     pub fn temp(l: *Lower, size: u64, alignment: u32) Error!Ref {
@@ -595,6 +673,7 @@ pub const Lower = struct {
                 else => .quad,
             },
             .float128 => .quad,
+            .atomic => l.repOf(t.node(ty).a),
             else => blk: {
                 const bits = t.intBits(ty);
                 if (!t.isInteger(ty) or bits == 0 or bits > 128) break :blk .mem;
@@ -613,6 +692,7 @@ pub const Lower = struct {
     pub fn isObject(l: *const Lower, ty: Type) bool {
         return switch (l.u.types.kind(ty)) {
             .record, .array => true,
+            .atomic => l.isObject(l.u.types.node(ty).a),
             else => false,
         };
     }
@@ -669,6 +749,7 @@ pub const Lower = struct {
     }
 
     pub fn get(l: *Lower, x: LVal) Error!Value {
+        if (l.u.types.kind(x.ty) == .atomic) return atomics.read(l, x.ref, x.ty, null);
         const rep = l.repOf(x.ty);
         const b = x.bits orelse return l.read(x.ty, x.ref);
         const vol = x.ty.is_volatile;
@@ -697,6 +778,10 @@ pub const Lower = struct {
 
     /// Stores; the result is the value the object has then.
     pub fn set(l: *Lower, x: LVal, v: Value) Error!Value {
+        if (l.u.types.kind(x.ty) == .atomic) {
+            try atomics.write(l, x.ref, x.ty, v);
+            return v;
+        }
         const rep = l.repOf(x.ty);
         const b = x.bits orelse {
             try l.write(x.ty, x.ref, v);
@@ -816,6 +901,7 @@ pub const Lower = struct {
                     try l.leaves(list, unaligned, o, u.decl(d).ty);
                 }
             },
+            .atomic => return l.leaves(list, unaligned, off, u.types.node(ty).a),
             .member_ptr => {
                 try addLeaf(list, .{ .off = off, .size = 8, .kind = .int });
                 if (l.repOf(ty) == .mem) try addLeaf(list, .{ .off = off + 8, .size = 8, .kind = .int });
@@ -896,6 +982,13 @@ pub const Lower = struct {
             }
         }
         for (u.paramsOf(d)) |x| try l.parameter(&s, x);
+        if (variadic) try variadic_.save(l, &s);
+    }
+    /// Where a parameter is, for `param`: Windows on ARM64 saves the registers of a variadic function
+    /// below those on the stack.
+    fn placeOf(s: *const cabi.State, loc: u32) u32 {
+        const x: Loc = @bitCast(loc);
+        return if (x.kind == .stack and s.abi == .win_arm64 and s.variadic) Loc.stack(x.n + 64) else loc;
     }
     pub fn takeResult(l: *Lower, s: *cabi.State) Error!void {
         l.ret = s.ret(l.result.t);
@@ -915,12 +1008,12 @@ pub const Lower = struct {
             .ignore, .x87 => .{ .slot = try l.newSlot(1, 1) },
             .pointer => blk: {
                 const slot = try l.newSlot(8, 8);
-                const v = try l.add(.{ .op = .param, .ty = .i64, .aux = pass.parts[0].loc });
+                const v = try l.add(.{ .op = .param, .ty = .i64, .aux = placeOf(s, pass.parts[0].loc) });
                 try l.store(.i64, try l.slotRef(slot), v, false);
                 break :blk .{ .pointer = slot };
             },
             .stack => blk: {
-                const off = 16 + @as(i64, @as(Loc, @bitCast(pass.parts[0].loc)).n);
+                const off = variadic_.stackArguments(l, s.variadic) + @as(i64, @as(Loc, @bitCast(pass.parts[0].loc)).n);
                 if (!by_address) break :blk .{ .caller = off };
                 const slot = try l.newSlot(8, 8);
                 const fp = try l.add(.{ .op = .frame, .ty = .i64, .imm = 1 });
@@ -928,11 +1021,20 @@ pub const Lower = struct {
                 break :blk .{ .pointer = slot };
             },
             .parts => blk: {
-                const slot = try l.newSlot(@max(16, t.size), @max(8, t.alignment));
+                const slot = try l.newSlot(@max(16, t.size + 7), @max(8, t.alignment));
                 for (pass.slice()) |part| {
                     const x: Loc = @bitCast(part.loc);
+                    if (x.kind == .stack and part.size > 8) {
+                        // The rest of an object that began in registers.
+                        var o: u32 = 0;
+                        while (o < part.size) : (o += 8) {
+                            const v = try l.add(.{ .op = .param, .ty = .i64, .aux = placeOf(s, Loc.stack(x.n + o)) });
+                            try l.store(.i64, at(try l.slotRef(slot), part.off + o), v, false);
+                        }
+                        continue;
+                    }
                     const w = partType(part.size, x.kind == .sse);
-                    const v = try l.add(.{ .op = .param, .ty = w, .aux = part.loc });
+                    const v = try l.add(.{ .op = .param, .ty = w, .aux = placeOf(s, part.loc) });
                     // A few bytes too many of an odd size stay inside the slot.
                     try l.store(w, at(try l.slotRef(slot), part.off), v, false);
                 }
@@ -1039,6 +1141,7 @@ pub const Lower = struct {
         }
     }
     pub fn rawCall(l: *Lower, sym: u32, target: V, args: []const [2]u32, o: Blob) Error![2]V {
+        const guard = if (o.throws) try gen_unwind.guard(l) else null;
         const n: u32 = @intCast(args.len);
         const info = try l.f.newExtra(ir.Call.words + 2 * n);
         var gp = o.gp;
@@ -1048,18 +1151,27 @@ pub const Lower = struct {
             const x: Loc = @bitCast(r.loc);
             if (x.kind == .gp) gp |= @as(u32, 1) << @intCast(x.n) else sse |= @as(u32, 1) << @intCast(x.n);
         };
-        l.f.extra[info..][0..ir.Call.words].* = .{ gp, sse, o.ret[0].loc, o.ret[1].loc, o.stack, @intFromBool(o.noreturn_), 0, n };
+        l.f.extra[info..][0..ir.Call.words].* = .{ gp, sse, o.ret[0].loc, o.ret[1].loc, o.stack, @intFromBool(o.noreturn_ and guard == null), 0, n };
         for (args, 0..) |a, i| l.f.extra[info + ir.Call.words + 2 * i ..][0..2].* = a;
         l.f.has_call = true;
         const v = try l.add(.{ .op = .call, .ty = o.ret[0].ty, .a = target, .aux = sym, .info = info });
         var r: [2]V = .{ v, none };
         if (o.ret[1].loc != none) r[1] = try l.add(.{ .op = .callres, .ty = o.ret[1].ty, .a = v });
-        if (o.noreturn_) try l.stop(.unreach);
+        if (guard) |x| {
+            _ = try l.add(.{ .op = .invoke, .aux = x.action });
+            const next = try l.newBlock();
+            l.f.blocks[l.cur].succ = .{ next, x.pad };
+            l.cur = next;
+        }
+        // Windows finds a function by the address behind the call: that has to be in it.
+        if (o.noreturn_) try l.stop(if (l.m.format == .coff and gen_unwind.on(l)) .trap else .unreach);
         return r;
     }
 
     /// `vararg`: of a variadic function. `into`: where a result in memory goes; else a temporary.
     pub fn call(l: *Lower, target: Target, vararg: bool, rep: Rep, rt: cabi.Type, args: []const Arg, noreturn_: bool, into: ?Ref) Error!Value {
+        const throws = !l.nothrow and gen_unwind.on(l);
+        l.nothrow = false;
         var s: cabi.State = .init(l.abi, vararg);
         const r = s.ret(rt);
         // Two registers for each part at most, and a word for each eight bytes on the stack.
@@ -1131,7 +1243,7 @@ pub const Lower = struct {
         if (l.abi == .sysv and vararg) _ = try list.add(.{ try l.con(.i32, s.sse), Loc.gp(0) });
 
         const c = clobbers(l.abi);
-        var o: Blob = .{ .gp = c.gp, .sse = c.sse, .stack = std.mem.alignForward(u32, s.stack, 16) };
+        var o: Blob = .{ .gp = c.gp, .sse = c.sse, .throws = throws, .stack = std.mem.alignForward(u32, s.stack, 16) };
         l.touched_gp |= c.gp;
         l.touched_sse |= c.sse;
         var tgt: V = none;
@@ -1219,6 +1331,7 @@ pub const Lower = struct {
     pub fn callNamed(l: *Lower, name: []const u8, rep: Rep, xs: []const Value, reps: []const Rep) Error!Value {
         var args: [6]Arg = undefined;
         for (xs, reps, 0..) |x, r, i| args[i] = .{ .x = x, .ty = null, .t = try l.abiRep(r, 0) };
+        l.nothrow = !gen_unwind.libraryThrows(name);
         return l.call(.{ .sym = try l.m.library(name) }, false, rep, try l.abiRep(rep, 0), args[0..xs.len], false, null);
     }
     /// Calls constructor or destructor `f` on the object at `this_`; more arguments follow it.
@@ -1232,6 +1345,7 @@ pub const Lower = struct {
         @memcpy(args[first..], rest);
         const gives = l.returnsThis(f);
         const rep: Rep = if (gives) u64_rep else .none;
+        l.nothrow = try gen_unwind.isQuiet(l, f, .basic(.void));
         _ = try l.call(.{ .sym = try l.m.calleeOf(g) }, l.u.types.node(l.u.decl(f).ty).flags.variadic, rep, try l.abiRep(rep, 0), args, g.noreturn_, null);
     }
 
@@ -1264,6 +1378,15 @@ pub const Lower = struct {
     pub fn global(l: *Lower, g: *Global) Error!Ref {
         if (g.thread_local) return .{ .p = try l.threadLocal(g) };
         return .{ .p = try l.add(.{ .op = .sym, .ty = .i64, .aux = try l.m.symOf(g) }) };
+    }
+    /// Static variable `d` as the program sees it: it has begun, and a reference is what it refers to.
+    pub fn variable(l: *Lower, d: u32) Error!Ref {
+        if (try l.m.wrapperOf(d)) |w| {
+            const r = try l.call(.{ .sym = try l.m.calleeOf(w) }, false, u64_rep, try l.abiRep(u64_rep, 0), &.{}, false, null);
+            return .{ .p = r.v };
+        }
+        const r = try l.global(try l.m.variableOf(d));
+        return if (l.u.types.isRef(l.u.decl(d).ty)) .{ .p = try l.load(.i64, r, false) } else r;
     }
     /// The address of a variable of the running thread.
     pub fn threadLocal(l: *Lower, g: *module.Global) Error!V {
@@ -1353,11 +1476,15 @@ pub const Lower = struct {
     pub fn endFull(l: *Lower, old: Full) Error!void {
         const list = &l.m.cleanups;
         const mark = l.full.mark;
-        var i = list.len;
+        const hole = l.hole;
+        const end = list.len;
+        var i = end;
         while (i > mark) {
             i -= 1;
-            if (!list.at(i).extended) try l.clean(list.at(i).*);
+            l.hole = .{ i, end };
+            if (!list.at(i).extended) try l.clean(list.at(i));
         }
+        l.hole = hole;
         l.keepExtended(mark);
         l.full = old;
     }
@@ -1371,6 +1498,8 @@ pub const Lower = struct {
             c.extended = false;
             c.scope = l.scope;
             c.child = l.child;
+            // The code for it may undo others that are over now.
+            c.way = none;
             list.items[n] = c;
             n += 1;
         }
@@ -1406,7 +1535,17 @@ pub const Lower = struct {
         return v;
     }
 
-    fn clean(l: *Lower, c: Cleanup) Error!void {
+    /// What an ordinary way has to do for `c`.
+    pub fn clean(l: *Lower, c: *const Cleanup) Error!void {
+        switch (c.kind) {
+            .object => {},
+            .end_catch => {
+                l.nothrow = !c.noisy;
+                _ = try l.call(.{ .sym = try l.m.library("__cxa_end_catch") }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);
+                return;
+            },
+            else => return,
+        }
         if (c.flag == none) return l.destroy(try l.slotRef(c.slot), c.ty);
         const yes = try l.newBlock();
         const end = try l.newBlock();
@@ -1418,10 +1557,14 @@ pub const Lower = struct {
     }
     /// Destroys what was made since `depth`, on a way that leaves; the others still have it.
     pub fn unwind(l: *Lower, depth: u32) Error!void {
-        var i = l.m.cleanups.len;
+        const hole = l.hole;
+        defer l.hole = hole;
+        const end = l.m.cleanups.len;
+        var i = end;
         while (i > depth) {
             i -= 1;
-            try l.clean(l.m.cleanups.at(i).*);
+            l.hole = .{ i, end };
+            try l.clean(l.m.cleanups.at(i));
         }
     }
     /// The end of a block.

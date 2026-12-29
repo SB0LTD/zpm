@@ -350,7 +350,8 @@ fn split(d: u64) u64 {
 pub fn instruction(a: *Asm, name: []const u8, l: *Lex) Error!void {
     var buf: [16]u8 = undefined;
     if (name.len > buf.len) return a.unsupported("unknown instruction '{s}'", .{name});
-    const w = std.ascii.lowerString(&buf, name);
+    for (buf[0..name.len], name) |*o, c| o.* = std.ascii.toLower(c);
+    const w: []const u8 = buf[0..name.len];
     var i: Inst = .{ .a = a, .l = l };
     // brasl %r14,x and 80 others have a plain name.
     if (find(w)) |r| {
@@ -413,8 +414,8 @@ fn one(i: *Inst, r: Found, m: ?u4) Error!void {
             if (r.digits == 5) return i.emit(op << 12, 4);
             if (r.digits == 2) return i.emit((op << 8) | (try i.reg() << 4) | try i.reg(), 2);
             const x = try i.reg();
-            // Some do without the second.
-            const y = if (i.more()) try i.reg() else 0;
+            // epsw does without the second.
+            const y = if (op == 0xb98d and !i.more()) 0 else try i.reg();
             return i.emit(high | (x << 4) | y, 4);
         },
         .rre1 => return i.emit(high | (try i.reg() << 4), 4),

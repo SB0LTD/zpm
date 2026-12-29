@@ -82,7 +82,8 @@ pub fn suffix(a: *Asm, l: *Lex, e: u32) Error!u32 {
     var buf: [32]u8 = undefined;
     const t = l.s[start..l.i];
     if (t.len > buf.len) return a.unsupported("unknown operator '@{s}'", .{t});
-    const m = operators.get(std.ascii.lowerString(&buf, t)) orelse return a.unsupported("unknown operator '@{s}'", .{t});
+    for (buf[0..t.len], t) |*o, c| o.* = std.ascii.toLower(c);
+    const m = operators.get(buf[0..t.len]) orelse return a.unsupported("unknown operator '@{s}'", .{t});
     return a.node(.{ .op = .wrap, .a = e, .mod = m });
 }
 
@@ -422,7 +423,8 @@ const Inst = struct {
             return;
         }
         try i.comma();
-        i.word |= switch (c) {
+        // First the operand: it sets bits of the word too.
+        const bits: u32 = switch (c) {
             'D' => try i.named(general, 31, "register") << 21,
             'A' => try i.named(general, 31, "register") << 16,
             'B' => blk: {
@@ -526,6 +528,7 @@ const Inst = struct {
             },
             else => return i.a.fail("the operand is not supported", .{}),
         };
+        i.word |= bits;
     }
 
     fn emit(i: *Inst) Error!void {
@@ -592,7 +595,8 @@ fn shift(i: *Inst, what: Shift) Error!void {
     const insert = p(20, 0);
     const left = p(30, 0);
     const right = p(30, 2);
-    i.word |= switch (what) {
+    // First the operand: it sets bits of the word too.
+    const bits: u32 = switch (what) {
         .slwi => turn | w(n, 0, 31 - n),
         .srwi => turn | w(32 - n, n, 31),
         .clrlwi => turn | w(0, n, 31),
@@ -615,6 +619,7 @@ fn shift(i: *Inst, what: Shift) Error!void {
         .insrdi => p(30, 6) | sh6(64 - (b + n)) | mb6(b),
         .clrlsldi => p(30, 4) | sh6(b) | mb6(n - b),
     };
+    i.word |= bits;
 }
 
 const Condition = struct { []const u8, u32, u32 };
@@ -696,7 +701,8 @@ fn branch(i: *Inst, w: []const u8) Error!bool {
 pub fn instruction(a: *Asm, w0: []const u8, l: *Lex) Error!void {
     var buf: [16]u8 = undefined;
     if (w0.len == 0 or w0.len > buf.len) return a.unsupported("unknown instruction '{s}'", .{w0});
-    const w = std.ascii.lowerString(&buf, w0);
+    for (buf[0..w0.len], w0) |*o, c| o.* = std.ascii.toLower(c);
+    const w: []const u8 = buf[0..w0.len];
     var i: Inst = .{ .a = a, .l = l, .word = 0 };
     if (!try one(&i, w)) return a.unsupported("unknown instruction '{s}'", .{w0});
     if (!l.done()) return a.fail("unexpected '{s}' after the operands", .{l.rest()});

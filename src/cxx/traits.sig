@@ -249,7 +249,8 @@ fn holds(p: *Parser, trait: Trait, as: []const types.Arg, where: u32) Error!bool
     }
 }
 
-fn noThrow(p: *Parser, f: u32) Error!bool {
+/// Whether function `f` promises not to throw.
+pub fn noThrow(p: *Parser, f: u32) Error!bool {
     if (!p.u.funcOf(f).noexcept_tokens.empty()) try decls.readNoexcept(p, f);
     return p.u.types.node(p.u.decl(f).ty).flags.noexcept;
 }

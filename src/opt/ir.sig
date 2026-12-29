@@ -36,6 +36,17 @@
 //!   phi              -         -        -        aux: extra index of the inputs, one per predecessor
 //!   br               -         -        -        successor 0 of the block
 //!   cbr              cond      -        -        successor 0 when cond != 0, else successor 1
+//!   invoke           -         -        -        the last call of the block may be left by an exception:
+//!                                                successor 0 when it returns, successor 1 (the landing pad)
+//!                                                when an exception passes that `aux`, a number of the front
+//!                                                end, wants to see. Nothing but `callres` stands between
+//!                                                the two when the front end makes them. A landing pad has
+//!                                                no other predecessor, and so has successor 0: what a pass
+//!                                                puts at the end of a predecessor must not be seen by the
+//!                                                landing pad. The pad begins with a call that has no code
+//!                                                and whose results are the registers the unwinder fills.
+//!                                                x86-64 and ARM64 only, where the sink of the code knows
+//!                                                `guardBegin()` and `guardEnd(aux, landing pad)`
 //!   table            index     -        -        a branch with any number of successors, which are not in
 //!                                                `Block.succ` (`Func.succs` has those of every block). ty: the
 //!                                                index's type, i64 or i32, a whole register. aux: extra index:
@@ -284,10 +295,12 @@ pub const Op = enum(u8) {
     umax,
     mask,
     blend,
+    // control
+    invoke,
 
     pub fn isTerm(op: Op) bool {
         return switch (op) {
-            .br, .cbr, .ret, .unreach, .trap, .brcc, .table => true,
+            .br, .cbr, .ret, .unreach, .trap, .brcc, .table, .invoke => true,
             else => false,
         };
     }
@@ -823,6 +836,14 @@ pub const Func = struct {
     pub fn entries(f: *const Func, v: V) []u32 {
         const at = f.insts[v].aux;
         return f.extra[at + 2 + f.extra[at] ..][0..f.extra[at + 1]];
+    }
+    /// The call that the `invoke` at the end of `b` guards; none: there is no `invoke`.
+    pub fn guarded(f: *const Func, b: B) V {
+        const last = f.term(b);
+        if (last == none or f.insts[last].op != .invoke) return none;
+        var v = f.insts[last].prev;
+        while (v != none and f.insts[v].op != .call) v = f.insts[v].prev;
+        return v;
     }
     pub fn nsucc(f: *const Func, b: B) u32 {
         return @intCast(f.succs(b).len);

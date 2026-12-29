@@ -383,6 +383,8 @@ pub const Op = enum(u8) {
     /// `.name = value`: `a`: name, `b`: value.
     designated,
     /// `b`: list of arguments placed before the type; `a`: initializer; `ty`: pointer to the type; `c`: array size.
+    /// `flags.braces`: an array whose size is that of the list. When it is settled `a` makes one
+    /// object, or every element behind all dimensions; of an array type, it has the first values.
     new,
     delete,
     /// `a`: operand; the raw type when `b` is none.
@@ -548,6 +550,8 @@ pub const Unit = struct {
     /// Names the compiler looks for itself.
     known: Known,
     std_scope: u32 = none,
+    /// What `va_list` is; variadic.sig.
+    va_list: Type = types.no_type,
 
     const NameSlot = struct { scope: u32, name: Sym, decl: u32 };
 

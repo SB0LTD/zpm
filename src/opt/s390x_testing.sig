@@ -549,7 +549,7 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *t.Stats, verbose: ?*std.Io.
         };
         if (odd) break;
         if (!std.meta.eql(got, o)) {
-            if (verbose != null) std.debug.print("want {x} {x} got {x} {x} mem {}\n", .{ o.ret, o.trace, got.ret, got.trace, std.mem.eql(u8, &o.mem, &got.mem) });
+            if (verbose != null) std.debug.print("want {x} {x} got {x} {x} mem {}\n", .{ o.ret, o.trace, got.ret, got.trace, std.mem.eql(u8, &o.mem, &got.mem) }); if (verbose != null) for (&o.mem, &got.mem, 0..) |q, w, k| if (q != w) std.debug.print("DIFF {x}: {x} {x}\n", .{ k, q, w });
             return error.WrongMachineCode;
         }
     }

@@ -218,7 +218,13 @@ pub fn sequence(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
         if (try pickByType(p, e, to)) |_| return .{ .rank = .exact, .to = to, .binds = if (t.kind(to) == .lref) .lref else if (t.kind(to) == .rref) .rref else .no };
         return .{};
     }
+    if (readsAtomic(p, &x, to)) return sequence(p, try rvalue(p, e), to, how);
     if (t.isRef(to)) return reference(p, e, to, how);
+    if (isAtomicClass(p, to)) {
+        var c = try sequence(p, e, t.node(to).a.bare(), how);
+        c.to = to;
+        return c;
+    }
     if (t.kind(to) == .record) {
         if (try baseSteps(p, x.ty, to, x.loc)) |n| return .{ .rank = if (n == 0) .exact else .conversion, .up = n, .to = to };
         return if (how.user) userDefined(p, e, to, how) else .{};
@@ -229,6 +235,16 @@ pub fn sequence(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
     // Only direct initialization makes a bool of nullptr.
     if (!c.good() and how.explicit and t.kind(x.ty) == .nullptr and t.kind(to) == .bool) c.rank = .conversion;
     return c;
+}
+
+fn isAtomicClass(p: *const Parser, ty: Type) bool {
+    const t = &p.u.types;
+    return t.kind(ty) == .atomic and t.kind(t.node(ty).a) == .record;
+}
+
+/// Whether `x` is an _Atomic class of which the value is wanted, not the object.
+fn readsAtomic(p: *const Parser, x: *const unit.Tree, to: Type) bool {
+    return x.category != .prvalue and isAtomicClass(p, x.ty) and !p.u.types.deref(to).sameBare(x.ty);
 }
 
 /// [dcl.init.ref]
@@ -830,7 +846,7 @@ const Cursor = struct { items: []const u32, i: usize = 0 };
 
 /// [dcl.init.aggr]: a tree `construct` with braces: one tree for every base and member, none
 /// where nothing was given (zero, or the member's own initializer).
-fn aggregate(p: *Parser, ty: Type, args: []const u32, where: u32) Error!u32 {
+pub fn aggregate(p: *Parser, ty: Type, args: []const u32, where: u32) Error!u32 {
     var c: Cursor = .{ .items = args };
     const e = try fill(p, ty, &c, where);
     if (c.i != args.len) return p.failAt(where, "there are more initializers than members", none);
@@ -923,7 +939,7 @@ pub fn string(p: *Parser, e: u32, ty: Type, where: u32) Error!u32 {
     return e;
 }
 
-fn isCharacter(p: *const Parser, t: Type) bool {
+pub fn isCharacter(p: *const Parser, t: Type) bool {
     return switch (p.u.types.kind(t)) {
         .char, .schar, .uchar, .char8, .char16, .char32, .wchar => true,
         else => false,
@@ -974,6 +990,7 @@ pub fn rvalue(p: *Parser, e: u32) Error!u32 {
     if (k == .overloaded) return p.failAt(x.loc, "it is not clear which function is meant", none);
     if (k == .bound_member) return p.failAt(x.loc, "a member function can only be called", none);
     if (k == .array or k == .func) return implicit(p, e, try u.types.decay(x.ty));
+    if (k == .atomic) return implicit(p, e, u.types.unatomic(x.ty).bare());
     if (x.category == .prvalue or k == .record or k == .void) return e;
     return implicit(p, e, x.ty.bare());
 }
@@ -1058,6 +1075,10 @@ fn listTo(p: *Parser, e: u32, target: Type) Error!u32 {
 pub fn zero(p: *Parser, ty: Type, where: u32) Error!u32 {
     const t = &p.u.types;
     const v = ty.bare();
+    if (t.kind(v) == .atomic) {
+        const of = t.node(v).a.bare();
+        return implicit(p, if (t.kind(of) == .record) try construct(p, of, &.{}, .{ .braces = true, .explicit = true }, where) else try zero(p, of, where), v);
+    }
     if (t.isInteger(v) or t.kind(v) == .enum_) return exprs.integer(p, where, 0, v);
     if (t.isFloat(v)) return p.make(.{ .op = .real, .a = try p.u.reals.add(0), .ty = v, .loc = where, .flags = .{ .checked = true } });
     if (t.kind(v) == .array) return aggregate(p, v, &.{}, where);
@@ -1084,6 +1105,8 @@ pub fn apply(p: *Parser, e: u32, c: *const Conv, target: Type) Error!u32 {
         if (k == .member_ptr) return p.make(.{ .op = .unary, .sub = @backingInt(lex.Kind.amp), .a = n, .ty = target, .loc = x.loc, .flags = .{ .checked = true } });
         return if (t.isRef(target)) n else implicit(p, n, target.bare());
     }
+    if (readsAtomic(p, &x, target)) return apply(p, try rvalue(p, e), c, target);
+    if (isAtomicClass(p, target)) return implicit(p, try into(p, e, t.node(target).a.bare(), .{}), target.bare());
     if (c.rank == .user) return userApply(p, e, c, target);
     if (t.isRef(target)) {
         const r = t.node(target).a;

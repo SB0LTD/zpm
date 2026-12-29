@@ -4,8 +4,7 @@
 //!
 //! gen_virtual.sig has what needs a vtable.
 //!
-//! Not done, with an error at its place: `throw`, atomics,
-//! arguments behind `...` of the function itself, statements as expressions, setjmp.
+//! Not done, with an error at its place: statements as expressions, setjmp.
 
 const std = @import("std");
 const opt = @import("opt");
@@ -21,7 +20,10 @@ const constant = @import("constant.sig");
 const lower = @import("lower.sig");
 const gen_object = @import("gen_object.sig");
 const gen_virtual = @import("gen_virtual.sig");
+const gen_unwind = @import("gen_unwind.sig");
 const vtable = @import("vtable.sig");
+const variadic = @import("variadic.sig");
+const atomics = @import("atomics.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -85,8 +87,11 @@ pub fn expr(l: *Lower, i: u32) Error!Value {
             try l.discard(x.a);
             return .none;
         },
-        .throw => return l.no(i, "'throw' is not supported yet"),
-        .va_arg => return l.no(i, "va_arg is not supported yet"),
+        .throw => {
+            try gen_unwind.throw(l, &x);
+            return .none;
+        },
+        .va_arg => return variadic.next(l, i, &x),
         .statement_expr => return l.no(i, "a statement as an expression is not supported yet"),
         else => return l.no(i, "code for this expression is not supported yet"),
     }
@@ -265,7 +270,6 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
         // A reference is a pointer.
         .call => return .{ .ref = .{ .p = (try call(l, i, &x, null)).v }, .ty = x.ty },
         .type_id => return .{ .ref = try gen_virtual.typeId(l, &x), .ty = x.ty },
-        .throw => return l.no(i, "'throw' is not supported yet"),
         else => {},
     }
     return l.no(i, "code for this expression is not supported yet");
@@ -293,9 +297,7 @@ fn named(l: *Lower, i: u32, d: u32, ty: Type) Error!LVal {
                 if (l.isObject(x.ty)) return .{ .ref = try l.global(try l.m.objectOf(try constant.object(l.p, d))), .ty = ty };
                 return .{ .ref = try l.inMemory(ty.bare(), try l.expr(x.init)), .ty = ty };
             }
-            const r = try l.global(try l.m.variableOf(d));
-            if (!u.types.isRef(x.ty)) return .{ .ref = r, .ty = ty };
-            return .{ .ref = .{ .p = try l.load(.i64, r, false) }, .ty = ty };
+            return .{ .ref = try l.variable(d), .ty = ty };
         },
         .binding => {
             const o = u.types.deref(u.decl(x.a).ty);
@@ -660,7 +662,8 @@ fn convertTo(l: *Lower, i: u32, x: Value, from: Type, to: Type, kind: unit.CastK
     const t = &u.types;
     const a = t.kind(from);
     const b = t.kind(to);
-    if (a == .atomic or b == .atomic or a == .vector or b == .vector or a == .complex or b == .complex) return l.no(i, "code for this type is not supported yet");
+    if (a == .atomic or b == .atomic) return convertTo(l, i, x, t.unatomic(from), t.unatomic(to), kind);
+    if (a == .vector or b == .vector or a == .complex or b == .complex) return l.no(i, "code for this type is not supported yet");
     if (b == .member_ptr) {
         if (a != .member_ptr) return if (l.repOf(to) == .mem) .{ .at = try nullFunction(l) } else .{ .v = try l.con(.i64, -1) };
         if (kind == .reinterpret) return x;
@@ -738,7 +741,7 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     var e = x.a;
     while (u.tree(e).op == .paren) e = u.tree(e).a;
     const c = u.tree(e).*;
-    if (c.op == .nothing) return builtin(l, i, x, @fromBackingInt(@as(u8, @intCast(c.a))));
+    if (c.op == .nothing) return builtin(l, i, x, @fromBackingInt(@as(u8, @intCast(c.a))), into);
     var f: u32 = none;
     var self: ?V = null;
     var target: lower.Target = undefined;
@@ -778,6 +781,7 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     if (self) |o| args[0] = .{ .x = .{ .v = o }, .t = try l.abiRep(u64_rep, 0) };
     if (x.loc != 0) l.loc = x.loc;
     const r = try l.resultOf(u.types.node(fty).a);
+    l.nothrow = try gen_unwind.isQuiet(l, f, fty);
     return l.call(target, u.types.node(fty).flags.variadic, r.rep, r.t, args, noreturn_, into);
 }
 
@@ -830,7 +834,8 @@ fn boundFunction(l: *Lower, o: V, m: Ref) Error![2]V {
 
 // ---- built-in functions ----
 
-fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin) Error!Value {
+/// `into`: where an object goes that it gives.
+fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) Error!Value {
     const u = l.u;
     const args = u.list(x.b);
     switch (b) {
@@ -853,6 +858,7 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin) Error!Value {
             return .none;
         },
         .__builtin_abort => {
+            l.nothrow = true;
             _ = try l.call(.{ .sym = try l.m.library("abort") }, false, .none, try l.abiRep(.none, 0), &.{}, true, null);
             return .none;
         },
@@ -896,7 +902,8 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin) Error!Value {
             };
             return .{ .v = if (ty == .i64) try l.conv(.trunc, .i32, .i64, r) else r };
         },
-        else => return l.no(i, "code for this built-in function is not supported yet"),
+        .__builtin_va_start, .__builtin_va_end, .__builtin_va_copy => return variadic.code(l, i, x, b),
+        else => return try atomics.code(l, i, x, b, into) orelse l.no(i, "code for this built-in function is not supported yet"),
     }
 }
 

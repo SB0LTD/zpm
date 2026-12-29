@@ -25,6 +25,8 @@ const classes = @import("class.sig");
 const template = @import("template.sig");
 const constant = @import("constant.sig");
 const convert_ = @import("convert.sig");
+const variadic = @import("variadic.sig");
+const atomics = @import("atomics.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -42,7 +44,7 @@ pub const Form = enum { none, copy, direct };
 pub fn sizeType(p: *const Parser) Error!Type {
     return .basic(if (p.u.target.longSize() == 8) .ulong else .ullong);
 }
-fn differenceType(p: *const Parser) Type {
+pub fn differenceType(p: *const Parser) Type {
     return .basic(if (p.u.target.longSize() == 8) .long else .llong);
 }
 
@@ -232,7 +234,8 @@ fn typed(p: *Parser, x: *const Tree) Error!Tree {
             if (x.op == .throw and x.a != none) {
                 if (!u.options.exceptions) return p.failAt(x.loc, "exceptions are switched off", none);
                 const ty = try t.decay(u.tree(x.a).ty);
-                y.a = try convert(p, x.a, ty);
+                if (t.kind(ty) == .void) return p.failAt(x.loc, "void cannot be thrown", none);
+                y.a = try convert(p, x.a, ty.bare());
             }
             return y;
         },
@@ -290,6 +293,9 @@ fn typed(p: *Parser, x: *const Tree) Error!Tree {
         },
         .noexcept_value => return known(.basic(.bool), @intFromBool(!try mayThrow(p, x.a)), x.loc),
         .va_arg => {
+            y.a = try variadic.list(p, x.a, x.loc);
+            if (t.isRef(x.ty) or t.kind(x.ty) == .array or t.kind(x.ty) == .func) return p.failAt(x.loc, "nothing of this type can be passed through '...'", none);
+            _ = try layout.sizeOf(u, x.ty, x.loc);
             if (t.kind(x.ty) == .record and !u.classOf(u.classType(x.ty).?).trivial_copy) return p.failAt(x.loc, "only trivial objects are taken from '...'", none);
             return y;
         },
@@ -355,7 +361,7 @@ fn overloads(p: *Parser, x: *const Tree) Error!Tree {
 }
 
 /// A single function named by an `overloads` tree, as an lvalue.
-fn single(p: *Parser, i: u32) Error!u32 {
+pub fn single(p: *Parser, i: u32) Error!u32 {
     const u = p.u;
     var e = i;
     while (u.tree(e).op == .paren) e = u.tree(e).a;
@@ -1198,7 +1204,8 @@ fn builtin(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32) E
             if (b == .__builtin_launder and t.kind(ty) != .pointer) return p.failAt(x.loc, "a pointer is expected here", none);
             return builtinCall(p, x, b, &.{a}, if (b == .__builtin_launder) ty else int);
         },
-        else => return p.failAt(x.loc, "this built-in function is not supported yet", none),
+        .__builtin_va_start, .__builtin_va_end, .__builtin_va_copy => return variadic.check(p, x, b, args),
+        else => return try atomics.check(p, x, b, args) orelse p.failAt(x.loc, "this built-in function is not supported yet", none),
     };
     if (args.len != s.n) return p.failAt(x.loc, "this built-in function has another number of arguments", none);
     var out: [4]u32 = undefined;
@@ -1207,7 +1214,7 @@ fn builtin(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32) E
 }
 
 /// The callee is a tree `nothing` whose `a` is the number of the function.
-fn builtinCall(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32, result: Type) Error!Tree {
+pub fn builtinCall(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32, result: Type) Error!Tree {
     const callee = try p.make(.{ .op = .nothing, .a = @backingInt(b), .loc = x.loc, .flags = .{ .checked = true } });
     return .{ .op = .call, .a = callee, .b = try p.u.makeList(args), .ty = result, .loc = x.loc };
 }
@@ -1465,11 +1472,20 @@ fn new(p: *Parser, x: *const Tree) Error!Tree {
         ty = try t.decay(u.tree(u.list(l)[0]).ty);
         y.ty = try t.pointer(ty);
     }
-    const class = try convert_.needClass(p, t.cvOf(ty), x.loc);
+    if (x.c == none and !x.flags.braces and t.kind(ty) == .array and !t.node(ty).flags.unknown) {
+        // A name for an array type.
+        y.c = try exprs.integer(p, x.loc, t.arrayLen(ty), try sizeType(p));
+        ty = t.node(ty).a;
+        y.ty = try t.pointer(ty);
+    }
+    // The elements behind all dimensions.
+    var inner = ty;
+    while (t.kind(inner) == .array) inner = t.node(inner).a;
+    const class = try convert_.needClass(p, t.cvOf(inner), x.loc);
     if (class) |c| try template.complete(p, c, x.loc);
     const z = try layout.sizeOf(u, ty, x.loc);
-    const array = x.c != none;
-    if (array) y.c = try convert(p, x.c, try sizeType(p));
+    const array = y.c != none or x.flags.braces;
+    if (y.c != none) y.c = try convert(p, y.c, try sizeType(p));
     // The function: (size[, alignment], placed arguments).
     const mark = u.stack.len;
     defer u.stack.len = mark;
@@ -1506,8 +1522,22 @@ fn new(p: *Parser, x: *const Tree) Error!Tree {
         const init = u.tree(x.a).*;
         const args = u.list(init.b);
         if (array) {
-            if (args.len != 0) return p.failAt(x.loc, "values for the elements of a new array are not supported yet", none);
-            y.a = if (class != null) try defaultObject(p, ty, x.loc) else try convert_.zero(p, ty, x.loc);
+            const how: convert_.Constructing = .{ .explicit = true, .value = true, .braces = init.op == .braced };
+            if (class) |c| try needDestructor(p, c, x.loc);
+            if (args.len == 0 and !x.flags.braces) {
+                y.a = if (class != null) try convert_.construct(p, inner, &.{}, how, x.loc) else try convert_.zero(p, inner, x.loc);
+                return y;
+            }
+            y.a = try firstValues(p, ty, &init, x.loc);
+            const count = t.arrayLen(u.tree(y.a).ty);
+            if (x.flags.braces) {
+                y.c = try exprs.integer(p, x.loc, count, try sizeType(p));
+                y.flags.braces = false;
+            }
+            const n_ = try lengthOf(p, y.c);
+            if (n_) |k| if (k < count) return p.failAt(x.loc, "there are more values than elements", none);
+            // What the others are made from.
+            if (class != null and (n_ == null or n_.? > count)) u.tree(y.a).c = try convert_.construct(p, inner, &.{}, how, x.loc);
         } else {
             const e = try p.make(.{ .op = .construct, .b = init.b, .ty = ty, .loc = x.loc, .flags = .{ .braces = init.op == .braced } });
             try settle(p, e);
@@ -1515,6 +1545,32 @@ fn new(p: *Parser, x: *const Tree) Error!Tree {
         }
     }
     return y;
+}
+
+/// The values that `new` was given for an array of `ty`: a tree of an array type that is as long as
+/// the list.
+fn firstValues(p: *Parser, ty: Type, init: *const Tree, where: u32) Error!u32 {
+    const u = p.u;
+    const args = u.list(init.b);
+    const any = try u.types.arrayUnknown(ty);
+    if (args.len == 1 and u.tree(args[0]).op == .string and convert_.isCharacter(p, ty)) return convert_.string(p, args[0], any, where);
+    if (init.op == .braced) return convert_.aggregate(p, any, args, where);
+    // In parentheses each one is the value of one element.
+    const mark = u.stack.len;
+    for (0..args.len) |i| _ = try u.stack.add(try convert(p, u.list(init.b)[i], ty));
+    return p.make(.{ .op = .braced, .b = try u.popList(mark), .ty = try u.types.array(ty, args.len), .loc = where, .flags = .{ .checked = true } });
+}
+/// The number of elements, if it is constant.
+fn lengthOf(p: *Parser, e: u32) Error!?u64 {
+    const log = p.u.log;
+    const refused = log.refused;
+    log.quiet += 1;
+    defer {
+        log.quiet -= 1;
+        log.refused = refused;
+    }
+    const v = constant.value(p, e) catch |x| return if (x == error.NoSpace) x else null;
+    return if (v == .int) std.math.cast(u64, v.int) else null;
 }
 
 /// Whether none of these functions of the global namespace takes a size alone: the one that does
@@ -1614,7 +1670,7 @@ fn mayThrow(p: *Parser, i: u32) Error!bool {
         },
         .new => {
             if (x.b == none) return true;
-            return try mayThrow(p, x.b) or try mayThrow(p, x.a);
+            return try mayThrow(p, x.b) or try mayThrow(p, x.a) or try mayThrow(p, x.c);
         },
         .delete => {
             const c = u.classType(u.types.pointee(u.tree(x.a).ty)) orelse return mayThrow(p, x.a);

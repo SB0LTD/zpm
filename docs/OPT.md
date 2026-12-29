@@ -58,6 +58,7 @@ the call and the function). `inline.sig` adds those of a body it copies when `Bo
 | `x86_32_asm.sig` | 32-bit x86: encoding, short and long jumps, what the linker fills in |
 | `testing_x86_32.sig` | the random functions on a simulated 32-bit x86 |
 | `bpf.sig`, `bpf_asm.sig` | BPF (Solana's sBPF version 3 and the Linux kernel's eBPF): selection for ten registers and two operands, output, encoding, decoding |
+| `wasm.sig`, `wasm_asm.sig` | WebAssembly with 32- and 64-bit addresses: values on the operand stack, locals shared by values that are not needed at the same time, blocks, loops and ifs from the control-flow graph (loops with several entries get one); encoding, and what each instruction takes and leaves |
 | `softfloat.sig` | processors without floating point: f32 and f64 become integers, their operations calls of compiler_rt |
 
 ## What the front end does without new operations
@@ -142,6 +143,8 @@ big-endian.
 `testing32.sig` does the same with addresses of 32 bits: programs before and after `split64`, and on
 a simulated ARM in both instruction sets, with 64-bit, 32-bit and no float registers.
 `bpf_testing.sig` does the same for BPF, on the bytes, after the checks of Solana's loader.
+`wasm_testing.sig` does the same for WebAssembly, on the bytes, after the specification's check of the operand
+stack, and with random control-flow graphs of any shape.
 
 ## Not there yet
 
@@ -149,7 +152,8 @@ a simulated ARM in both instruction sets, with 64-bit, 32-bit and no float regis
 - PowerPC: vectors (AltiVec, VSX), the ELFv1 convention, SPE.
 - z/Architecture: vectors, operands in memory, 128-bit floats in registers.
 - 32-bit ARM: Thumb-1 (ARMv6-M, ARMv8-M baseline), big-endian, vectors.
-- Other processors than x86, ARM, RISC-V, LoongArch, PowerPC, z/Architecture and BPF.
+- Other processors than x86, ARM, RISC-V, LoongArch, PowerPC, z/Architecture, BPF and WebAssembly.
+- WebAssembly: exceptions, vectors other than those of loops, relaxed SIMD.
 - Vector shifts by amounts that differ; comparisons in vector loops of elements of another size
   than the values they choose; vector loops with more than one block.
 - 128-bit values in the IR: the front end splits an integer into two halves. A 16-byte atomic is a call

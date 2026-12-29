@@ -16,6 +16,7 @@ const template = @import("template.sig");
 const traits = @import("traits.sig");
 const check = @import("check.sig");
 const constant = @import("constant.sig");
+const variadic = @import("variadic.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -337,7 +338,12 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
             .kw_constexpr => s.flags.constexpr = true,
             .kw_consteval => s.flags.consteval = true,
             .kw_constinit => s.flags.constinit = true,
-            .kw_thread_local, .kw___thread => s.flags.thread_local = true,
+            .kw_thread_local => s.flags.thread_local = true,
+            .kw___thread => {
+                // The older one never needs code to begin.
+                s.flags.thread_local = true;
+                s.flags.constinit = true;
+            },
             .kw_mutable => s.flags.mutable = true,
             .kw_friend => s.flags.friend = true,
             .kw_typedef => s.typedef = true,
@@ -1133,6 +1139,7 @@ fn inBlock(p: *const Parser) bool {
 
 /// Everything up to the end of the file.
 pub fn translationUnit(p: *Parser) Error!void {
+    try variadic.declare(p);
     while (!p.at(.eof)) {
         const start = p.pos;
         declaration(p) catch |e| {
@@ -1537,7 +1544,7 @@ pub fn functionEnd(p: *Parser, f: u32) Error!bool {
     }
     if (!p.at(.l_brace) and !p.at(.colon) and !p.at(.kw_try)) return false;
     if (u.decl(f).flags.defined) return p.failAt(p.loc(), "the function '{s}' is defined twice", u.decl(f).name);
-    if (p.at(.kw_try)) return p.unsupported("a function whose body is a try block is not supported yet");
+    if (p.at(.kw_try) and (x.role == .constructor or x.role == .destructor)) return p.unsupported("a constructor or destructor whose body is a try block is not supported yet");
     if (p.at(.colon)) {
         const start = p.pos + 1;
         p.next();
@@ -1557,7 +1564,18 @@ pub fn functionEnd(p: *Parser, f: u32) Error!bool {
         if (!p.at(.l_brace)) return p.fail("the body of the constructor is expected here");
     }
     const start = p.pos;
-    try p.skipBalanced();
+    if (p.eat(.kw_try)) {
+        // The handlers belong to it.
+        if (!p.at(.l_brace)) return p.fail("'{' is expected here");
+        try p.skipBalanced();
+        if (!p.at(.kw_catch)) return p.fail("'catch' is expected here");
+        while (p.eat(.kw_catch)) {
+            if (!p.at(.l_paren)) return p.fail("'(' is expected here");
+            try p.skipBalanced();
+            if (!p.at(.l_brace)) return p.fail("'{' is expected here");
+            try p.skipBalanced();
+        }
+    } else try p.skipBalanced();
     x.body_tokens = .{ .start = start, .end = p.pos };
     u.decl(f).flags.defined = true;
     // Inside a class bodies wait until it is complete.
@@ -1807,6 +1825,7 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
         // The definition of a static member, or of what `extern` announced.
         if (!s.flags.@"extern") x.flags.@"extern" = false;
         x.flags.@"inline" = x.flags.@"inline" or s.flags.@"inline";
+        x.flags.constinit = x.flags.constinit or s.flags.constinit;
         x.alignment = @max(x.alignment, s.attributes.alignment);
         return old;
     }
@@ -1821,6 +1840,7 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
     // A static member is as visible as its class.
     if (!local and flags.static and u.scope(scope).kind != .class) flags.internal = true;
     if (local) flags.c_linkage = false;
+    if (local and flags.thread_local and !flags.@"extern") flags.static = true;
     var x: unit.Decl = .{
         .kind = .variable,
         .name = n.sym,

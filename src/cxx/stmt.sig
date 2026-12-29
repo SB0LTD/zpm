@@ -85,7 +85,7 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
         u.funcOf(f).inits = l;
     }
     p.pos = range.start;
-    const body = if (made) try p.make(.{ .op = .compound, .b = try u.makeList(&.{}), .loc = u.decl(f).loc }) else try compound(p, false);
+    const body = if (made) try p.make(.{ .op = .compound, .b = try u.makeList(&.{}), .loc = u.decl(f).loc }) else if (p.at(.kw_try)) try p.make(.{ .op = .compound, .b = try u.makeList(&.{try tryStatement(p)}), .loc = u.decl(f).loc }) else try compound(p, false);
     // Labels that were only gone to.
     var d = u.scope(u.decl(f).inner).first;
     while (d != none) : (d = u.decl(d).sibling) {
@@ -584,6 +584,19 @@ fn rangeFor(p: *Parser, first: u32, where: u32) Error!u32 {
     return p.make(.{ .op = .range_for, .b = try u.makeList(&.{ first, hidden.range, hidden.begin, hidden.end, hidden.condition, hidden.step, v, b }), .loc = where });
 }
 
+/// Whether a handler can be for type `ty`.
+fn mustCatch(p: *Parser, ty: Type, where: u32) Error!void {
+    const u = p.u;
+    if (u.types.isDependent(ty)) return;
+    if (u.types.kind(ty) == .rref) return p.failAt(where, "a handler takes no rvalue reference", none);
+    const of = u.types.deref(ty);
+    if (u.types.kind(of) == .void) return p.failAt(where, "there are no objects of type void", none);
+    const c = u.classType(of) orelse return;
+    if (!u.classOf(c).complete) try template.complete(p, c, where);
+    if (!u.classOf(c).complete) return p.failAt(where, "the class '{s}' is not complete here", u.decl(c).name);
+    if (u.classOf(c).abstract and !u.types.isRef(ty)) return p.failAt(where, "'{s}' has pure virtual functions: there are no objects of it", u.decl(c).name);
+}
+
 fn tryStatement(p: *Parser) Error!u32 {
     const u = p.u;
     const where = p.loc();
@@ -608,6 +621,7 @@ fn tryStatement(p: *Parser) Error!u32 {
                 .array, .func => try u.types.decay(d.ty),
                 else => d.ty,
             };
+            try mustCatch(p, t, d.loc);
             v = try u.declare(.{ .kind = .variable, .name = d.name.sym, .loc = d.loc, .scope = p.scope, .ty = t, .flags = .{ .defined = true } });
         }
         try p.expect(.r_paren);

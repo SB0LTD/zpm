@@ -13,6 +13,7 @@ const vtable = @import("vtable.sig");
 const tables = @import("tables.sig");
 const lower = @import("lower.sig");
 const gen_expr = @import("gen_expr.sig");
+const gen_unwind = @import("gen_unwind.sig");
 
 const V = opt.ir.V;
 const none = base.none;
@@ -47,6 +48,7 @@ pub fn destroy(l: *Lower, f: u32, o: V, free: bool) Error!void {
     const to = try functionAt(l, o, n);
     const rep: Rep = if (l.returnsThis(f)) u64_rep else .none;
     const args = [_]Arg{.{ .x = .{ .v = o }, .t = try l.abiRep(u64_rep, 0) }};
+    l.nothrow = try gen_unwind.isQuiet(l, f, .basic(.void));
     _ = try l.call(.{ .ptr = to }, false, rep, try l.abiRep(rep, 0), &args, false, null);
 }
 
@@ -181,7 +183,7 @@ pub fn setPointers(l: *Lower, d: u32, v: mangle.Variant) Error!void {
 
 // ---- type information ----
 
-fn infoOf(l: *Lower, ty: Type) Error!V {
+pub fn infoOf(l: *Lower, ty: Type) Error!V {
     return l.addr(try l.global(try tables.infoOf(l.m, ty)));
 }
 

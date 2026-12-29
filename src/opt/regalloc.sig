@@ -191,7 +191,7 @@ pub const Ra = struct {
 pub fn hasReg(f: *const Func, v: V) bool {
     const i = &f.insts[v];
     return switch (i.op) {
-        .nop, .store, .memcpy, .memmove, .memset, .br, .cbr, .brcc, .table, .ret, .unreach, .trap, .cmpf, .testf, .fcmpf, .spill, .slot => false,
+        .nop, .store, .memcpy, .memmove, .memset, .br, .cbr, .brcc, .table, .invoke, .ret, .unreach, .trap, .cmpf, .testf, .fcmpf, .spill, .slot => false,
         .call => i.ty != .void,
         else => i.ty != .void,
     };

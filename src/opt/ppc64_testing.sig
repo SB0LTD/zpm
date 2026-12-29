@@ -744,6 +744,7 @@ test "integers and floats" {
     };
 }
 test "comparisons as values and as choices" {
+    @setEvalBranchQuota(100_000);
     const F = struct {
         fn value(comptime cc: ir.Cc, comptime ty: Ty, comptime k: ?i64) Body {
             return struct {
@@ -760,7 +761,7 @@ test "comparisons as values and as choices" {
     };
     const xs = [_]i64{ 0, 1, -1, 0x7fff, 0x8000, -0x8000, 0xffff, 0x7fff_ffff, -0x8000_0000, 0x1234_5678 };
     inline for ([_]Ty{ .i8, .i16, .i32, .i64 }) |ty| inline for (std.enums.values(ir.Cc)) |cc| inline for ([_]?i64{ null, 0, 1, -1, 100, 0x8000, -0x8000 }) |k| {
-        const c: ?i64 = if (k) |q| ir.signExtend(q, ty.bits()) else null;
+        const c: ?i64 = comptime if (k) |q| ir.signExtend(q, ty.bits()) else null;
         for (machines[0..4], 0..) |conf, m| for (xs, 0..) |x, n| {
             const y = xs[(n + m + 3) % xs.len];
             const yes = cc.eval(x, c orelse y, ty.bits());
