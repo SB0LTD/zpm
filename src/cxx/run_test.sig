@@ -803,8 +803,8 @@ const Asm = struct {
             const rest = std.mem.cutPrefix(u8, word, name) orelse continue;
             const size: u8 = if (std.mem.eql(u8, rest, "l")) 4 else if (std.mem.eql(u8, rest, "q")) 8 else return error.Unsupported;
             const a = (try x.read(ops[0], size))[0];
-            // Of 0 the result is what the register had, which no code may want.
-            if (a == 0) return error.Unsupported;
+            // Of 0 the result is not known: something that no code may count on.
+            if (a == 0) return x.write(ops[1], size, .{ 0x5a5a5a5a, 0, 0, 0 });
             const bit: u64 = if (name[2] == 'r') 63 - @as(u64, @clz(a)) else @ctz(a);
             return x.write(ops[1], size, .{ bit, 0, 0, 0 });
         }

@@ -557,7 +557,7 @@ fn merge(p: *Parser, d: u32, h: Header, outer: u32, lexical: u32, tokens: Range,
             old.default_header = new.default_header;
         }
     }
-    if (defined and t.defined) return p.failAt(where, "the template '{s}' is defined twice", u.decl(d).name);
+    if (defined and t.defined and !instead) return p.failAt(where, "the template '{s}' is defined twice", u.decl(d).name);
     // A declaration after the definition changes nothing but the defaults.
     if (t.defined and !instead) return;
     t.params = h.params;
@@ -1041,7 +1041,7 @@ fn argFromValue(p: *Parser, v: constant.Value, ty: Type, where: u32) Error!Arg {
 
 /// Equal dependent expressions are one tree, so that types with them can be equal. Only the
 /// plain name of a parameter is looked for; [temp.over.link] allows more.
-fn sharedTree(p: *Parser, e: u32) Error!u32 {
+pub fn sharedTree(p: *Parser, e: u32) Error!u32 {
     const u = p.u;
     var i = e;
     while (u.tree(i).op == .paren) i = u.tree(i).a;
@@ -1336,6 +1336,7 @@ pub fn complete(p: *Parser, c: u32, where: u32) Error!void {
 pub fn tryComplete(p: *Parser, c: u32, where: u32) Error!void {
     const u = p.u;
     const x = u.decl(c).*;
+    if (!u.classOf(c).later.empty()) return defineLater(p, c, where);
     if (u.classOf(c).complete or u.classOf(c).being_defined or x.from == none or u.decl(x.from).kind != .template) return;
     const i = u.instance(x.from, x.args) orelse return;
     const state = u.instances.at(i).state;
@@ -1374,6 +1375,33 @@ pub fn tryComplete(p: *Parser, c: u32, where: u32) Error!void {
     _ = try classes.classSpecifier(p, &s);
     u.instances.at(i).state = .made;
     try membersOutside(p, c);
+}
+
+/// Defines class `c`, a member of an instance, whose text was only stepped over.
+fn defineLater(p: *Parser, c: u32, where: u32) Error!void {
+    const u = p.u;
+    if (p.depth >= Parser.max_depth) return p.failAt(where, "templates need each other too deeply", none);
+    const k = u.classOf(c);
+    const start = k.later.start;
+    k.later = .{};
+    const saved = p.*;
+    const quiet = u.log.quiet;
+    u.log.quiet = 0;
+    defer u.log.quiet = quiet;
+    clean(p, u.decl(c).scope);
+    p.depth += 1;
+    // What waits for the class around it goes on waiting.
+    const waits = saved.open_classes != 0 and u.classOf(u.memberOf(c).?).being_defined;
+    p.open_classes = @intFromBool(waits);
+    p.packing = k.pack;
+    p.pos = start;
+    p.making = c;
+    var s: decls.Spec = .{};
+    const r = classes.classSpecifier(p, &s);
+    const late = p.late.len;
+    p.* = saved;
+    if (waits) p.late.len = late;
+    _ = try r;
 }
 
 /// The parser as it is at the beginning of a declaration in `scope`.
@@ -1637,7 +1665,10 @@ fn wantMembers(p: *Parser, c: u32) Error!void {
     var d = u.scope(u.decl(c).inner).first;
     while (d != none) : (d = u.decl(d).sibling) switch (u.decl(d).kind) {
         .function => if (!u.funcOf(d).deleted) check.want(p, d),
-        .class => if (u.classOf(d).complete) try wantMembers(p, d),
+        .class => {
+            try tryComplete(p, d, u.decl(d).loc);
+            if (u.classOf(d).complete) try wantMembers(p, d);
+        },
         else => {},
     };
 }
@@ -1645,11 +1676,19 @@ fn wantMembers(p: *Parser, c: u32) Error!void {
 /// The function that one of the templates (or ordinary members) named by a declarator makes with type `ty`.
 fn functionOfTemplate(p: *Parser, d: *const decls.Declarator, ty: Type) Error!?u32 {
     const u = p.u;
-    const list: []const u32 = if (d.name.decl != none) &.{d.name.decl} else u.list(d.name.set);
+    const mark = u.stack.len;
+    defer u.stack.len = mark;
+    if (d.name.decl != none and u.decl(d.name.decl).kind == .class and d.name.scope != none) {
+        // `A<int>::A(int)`
+        var c = u.named(d.name.scope, try decls.constructorName(p));
+        while (c != none) : (c = u.decl(c).next) _ = try u.stack.add(c);
+    }
+    const constructors = u.stack.len - mark;
     var best: ?u32 = null;
     var from: u32 = none;
-    for (0..list.len) |i| {
-        const t = list[i];
+    const n = if (constructors != 0) constructors else if (d.name.decl != none) 1 else if (d.name.set != none) u.list(d.name.set).len else 0;
+    for (0..n) |i| {
+        const t = if (constructors != 0) u.stack.items[mark + i] else if (d.name.decl != none) d.name.decl else u.list(d.name.set)[i];
         if (u.decl(t).kind == .function and decls.sameSignature(p, u.decl(t).ty, ty)) return t;
         if (u.decl(t).kind != .template) continue;
         const f = try deduce.deduceType(p, t, d.name.args, ty, d.loc) orelse continue;

@@ -105,7 +105,11 @@ pub fn commonType(p: *Parser, a: Type, b: Type) Error!Type {
 /// The function's code is needed.
 pub fn want(p: *Parser, d: u32) void {
     const u = p.u;
-    if (u.log.quiet != 0 or p.unevaluated != 0 or u.decl(d).flags.wanted) return;
+    if (u.decl(d).flags.wanted) return;
+    if (u.log.quiet != 0 or p.unevaluated != 0) {
+        u.unasked += 1;
+        return;
+    }
     u.decl(d).flags.wanted = true;
     // A lambda as a pointer to a function: that calls the lambda.
     if (u.decl(d).kind == .function and u.funcOf(d).role == .conversion and u.decl(d).a != none) want(p, u.decl(d).a);
@@ -256,7 +260,7 @@ fn typed(p: *Parser, x: *const Tree) Error!Tree {
             try mustChange(p, x.a);
             const ty = t.unatomic(u.tree(x.a).ty);
             if (!t.isArithmetic(ty) and t.kind(ty) != .pointer) return p.failAt(x.loc, "this cannot be counted up or down", none);
-            if (t.kind(ty) == .pointer) _ = try layout.sizeOf(u, t.pointee(ty), x.loc);
+            if (t.kind(ty) == .pointer) try needSize(p, t.pointee(ty), x.loc);
             y.ty = ty.bare();
             return y;
         },
@@ -384,6 +388,12 @@ pub fn single(p: *Parser, i: u32) Error!u32 {
     try needResult(p, d, x.loc);
     want(p, d);
     return p.make(.{ .op = .name, .a = d, .ty = u.decl(d).ty, .category = .lvalue, .loc = x.loc, .flags = .{ .checked = true, .qualified = x.flags.qualified } });
+}
+
+/// What a pointer to `ty` steps over: an object that has a size.
+fn needSize(p: *Parser, ty: Type, where: u32) Error!void {
+    _ = try convert_.needClass(p, p.u.types.cvOf(ty), where);
+    _ = try layout.sizeOf(p.u, ty, where);
 }
 
 /// Knows the result of a function declared with `auto`.
@@ -533,7 +543,7 @@ fn unary(p: *Parser, x: *const Tree) Error!Tree {
             const is_atomic = t.kind(u.tree(a).ty) == .atomic;
             const ty = t.unatomic(u.tree(a).ty);
             if ((!t.isArithmetic(ty) and t.kind(ty) != .pointer) or t.kind(ty) == .bool) return p.failAt(x.loc, "this cannot be counted up or down", none);
-            if (t.kind(ty) == .pointer) _ = try layout.sizeOf(u, t.pointee(ty), x.loc);
+            if (t.kind(ty) == .pointer) try needSize(p, t.pointee(ty), x.loc);
             y.a = a;
             // Of an _Atomic object the value it got: to read it again could give another one.
             y.ty = if (is_atomic) ty.bare() else ty;
@@ -797,7 +807,7 @@ fn binary(p: *Parser, x: *const Tree) Error!Tree {
             std.mem.swap(Type, &ta, &tb);
         }
         if ((k != .plus and k != .minus) or t.kind(ta) != .pointer) return p.failAt(x.loc, "pointers do not have this operator", none);
-        _ = try layout.sizeOf(u, t.pointee(ta), x.loc);
+        try needSize(p, t.pointee(ta), x.loc);
         if (t.kind(tb) == .pointer) {
             if (k != .minus or (try t.withoutCv(t.pointee(ta))) != (try t.withoutCv(t.pointee(tb)))) return p.failAt(x.loc, "these pointers cannot be subtracted", none);
             y.a = a;
@@ -917,7 +927,7 @@ fn assign(p: *Parser, x: *const Tree) Error!Tree {
     if (vectors.isWide(t, lt)) return vectors.assign(p, &y, k, lt, b);
     if (t.kind(lt) == .pointer) {
         if ((k != .plus_equal and k != .minus_equal) or !(t.isInteger(tb) or t.kind(tb) == .enum_)) return p.failAt(x.loc, "pointers do not have this operator", none);
-        _ = try layout.sizeOf(u, t.pointee(lt), x.loc);
+        try needSize(p, t.pointee(lt), x.loc);
         y.b = try convert(p, b, try promoted(p, tb));
         y.c = lt.raw();
         return y;
@@ -1030,7 +1040,7 @@ fn index(p: *Parser, x: *const Tree) Error!Tree {
     const ty = u.tree(a).ty;
     const n = u.tree(b).ty;
     if (t.kind(ty) != .pointer or !(t.isInteger(n) or (t.kind(n) == .enum_ and !isScoped(p, n)))) return p.failAt(x.loc, "'[]' needs a pointer and an integer", none);
-    _ = try layout.sizeOf(u, t.pointee(ty), x.loc);
+    try needSize(p, t.pointee(ty), x.loc);
     // *(a + b)
     const sum = try p.make(.{ .op = .binary, .sub = @backingInt(Kind.plus), .a = a, .b = try convert(p, b, try promoted(p, n)), .ty = ty.bare(), .loc = x.loc, .flags = .{ .checked = true } });
     return .{ .op = .unary, .sub = @backingInt(Kind.star), .a = sum, .ty = t.pointee(ty), .category = .lvalue, .loc = x.loc };

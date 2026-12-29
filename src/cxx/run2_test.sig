@@ -138,3 +138,96 @@ test "arguments of aggregates and members said for some classes" {
         \\}
     , &.{});
 }
+
+test "attributes behind a constraint" {
+    try runs(
+        \\template <class T> concept small = sizeof(T) < 4;
+        \\struct f {
+        \\  template <class T> requires small<T> [[nodiscard]] constexpr auto operator()(T) const noexcept(noexcept(T())) { return 1; }
+        \\  template <class T> requires(!small<T>) [[nodiscard]] constexpr auto operator()(T) const -> decltype(sizeof(T)) { return 2; }
+        \\};
+        \\int main() { return f{}('a') == 1 && f{}(1) == 2 ? 0 : 1; }
+    , &.{});
+}
+
+test "members defined outside whose parameters have types of the class" {
+    try runs(
+        \\template <class T> struct traits;
+        \\template <> struct traits<char> { typedef char type; static int length(const type *s); static bool less(type a, type b) noexcept { return a < b; } };
+        \\inline int traits<char>::length(const type *s) { int n = 0; for (; !less(*s, type(1)); ++s) ++n; return n; }
+        \\struct space { typedef unsigned long place; int at(place p); explicit space(place p); template <class R> bool holds(typename R::word w, place &p); int base; };
+        \\inline int space::at(place p) { return base + (int)p; }
+        \\space::space(place p) : base((int)p) {}
+        \\struct regs { typedef int word; };
+        \\template <class R> inline bool space::holds(typename R::word w, place &p) { p = w; return w != 0; }
+        \\int main() { space s(3); unsigned long p = 0; return traits<char>::length("abc") == 3 && s.at(4) == 7 && s.holds<regs>(5, p) && p == 5 ? 0 : 1; }
+    , &.{});
+}
+
+test "a class with the name of a template around it" {
+    try runs(
+        \\namespace a {
+        \\template <class T> struct less { bool operator()(T x, T y) const { return x < y; } };
+        \\template <class T> void destroy(T *) {}
+        \\namespace ranges {
+        \\struct less { template <class T, class U> constexpr bool operator()(T x, U y) const { return x < y; } using is_transparent = void; };
+        \\struct destroy { constexpr int operator()(int *p) const { return *p; } };
+        \\inline namespace cpo { inline constexpr auto gone = destroy{}; }
+        \\template <class C = less> bool in_order(int x, long y, C c = {}) { return c(x, y); }
+        \\}
+        \\}
+        \\int main() { int n = 5; return a::ranges::in_order(1, 2) && a::less<int>()(1, 2) && a::ranges::gone(&n) == 5 ? 0 : 1; }
+    , &.{});
+}
+
+test "classes in class templates are defined when they are needed" {
+    try runs(
+        \\template <int N> struct big {
+        \\  struct division { big quotient{}; big rest{}; };
+        \\  template <class T> struct typed { T value; constexpr explicit typed(T v) : value(v) {} };
+        \\  struct never { typename typed<big>::nothing x; };
+        \\  struct exponent : typed<int> { using up = typed<int>; using up::up; static constexpr auto zero() { return exponent(N); } };
+        \\  union both { int i; char c; };
+        \\  int word = N;
+        \\  constexpr big() = default;
+        \\  constexpr division divide() const { division d; d.rest.word = word % 10; d.quotient.word = word / 10; return d; }
+        \\  static int step(both *p) { return (int)((char *)(p + 1) - (char *)p); }
+        \\};
+        \\static_assert(big<42>().divide().rest.word == 2 && big<3>::exponent::zero().value == 3);
+        \\int main() { return big<57>().divide().quotient.word == 5 && big<1>::exponent(4).value == 4 && big<1>::step(nullptr) == 4 ? 0 : 1; }
+    , &.{});
+    try refused("template <class T> struct a { struct in { typename T::nothing x; }; in *p; }; int main() { a<int> x; return x.p->x; }", "");
+}
+
+test "a constructor of an instance that is asked for" {
+    try runs(
+        \\template <class T> struct list { typedef T value; int n; list(); list(const value &x, int n); list(const list &); ~list(); };
+        \\template <class T> inline list<T>::list() : n(1) {}
+        \\template <class T> list<T>::list(const value &, int n) : n(n) {}
+        \\template <class T> list<T>::list(const list &o) : n(o.n + 1) {}
+        \\template <class T> list<T>::~list() {}
+        \\template list<int>::list(const int &, int);
+        \\template list<int>::~list();
+        \\int main() { list<int> a(1, 5), b = a; return b.n == 6 && list<char>().n == 1 ? 0 : 1; }
+    , &.{});
+}
+
+test "types that are known while constants are computed" {
+    try runs(
+        \\namespace std { class type_info { public: virtual ~type_info(); const char *name() const { return s; } bool operator==(const type_info &o) const { return s == o.s; } private: const char *s; }; }
+        \\struct policy { void (*const call)(); bool empty; const std::type_info *info; };
+        \\template <class T> const policy *make() { static constexpr policy p = {nullptr, true, &typeid(T)}; return &p; }
+        \\int main() { return make<int>()->info == &typeid(int) && make<void>()->info != make<int>()->info && make<policy>()->empty ? 0 : 1; }
+    , &.{});
+}
+
+test "a guide of the program goes before the others" {
+    try runs(
+        \\template <class A, class B> struct pair { A first; B second; constexpr pair(const A &a, const B &b) : first(a), second(b) {} template <class U, class V> constexpr pair(U &&u, V &&v) : first(u), second(v) {} };
+        \\template <class A, class B> pair(A, B) -> pair<A, B>;
+        \\template <class T> struct one { T t; };
+        \\template <class T> one(T) -> one<T>;
+        \\constexpr int f(int n) { return n; }
+        \\int main() { auto p = pair{f(1), f(2)}; one o{5}; const int c = 3; auto q = pair{c, 'x'}; static_assert(__is_same(decltype(q), pair<int, char>)); return p.second == 2 && o.t == 5 && q.first == 3 ? 0 : 1; }
+    , &.{});
+}

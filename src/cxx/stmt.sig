@@ -178,7 +178,8 @@ pub fn atDeclaration(p: *Parser) Error!bool {
             p.next();
         },
         .kw_decltype, .kw___typeof__, .kw__Atomic, .kw__BitInt => {
-            if (words) break;
+            // `unsigned _BitInt(9)`
+            if (words and !p.at(.kw__BitInt)) break;
             words = true;
             p.next();
             if (p.at(.l_paren)) try p.skipBalanced();

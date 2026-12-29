@@ -1236,6 +1236,11 @@ pub const Module = struct {
                 return g.link;
             },
             .string => return m.syms.at(try m.string(a.x)).link,
+            .type_info => {
+                const g = try tables.infoOf(m, .of(a.x));
+                try m.need(g);
+                return g.link;
+            },
             .object => {
                 const g = try m.objectOf(a.x);
                 try m.need(g);

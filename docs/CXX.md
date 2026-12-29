@@ -114,6 +114,10 @@ checker, not a second pass over dependent trees. What follows from that:
 
 - Dependent types exist only where something must be compared or deduced: signatures of function
   templates and arguments of partial specializations.
+- Classes declared in an instance of a class template are only stepped over (`Class.later`) and defined when
+  somebody needs them ([temp.inst]): their members can have the type of the class around them.
+- What could be a type or an expression is read more than once. `Parser.names` remembers the names read last,
+  with what they meant, so that nested template arguments are not read twice for every level.
 - Names of a template's own surroundings are looked up again for an instance. `Template.seen_until` hides
   what was declared later in namespaces; lookup by arguments sees everything, as it must.
 - An expansion reads its pattern once for every element.

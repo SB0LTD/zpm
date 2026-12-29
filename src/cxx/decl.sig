@@ -922,7 +922,7 @@ fn suffixes(p: *Parser, d: *Declarator, mode: Mode, near: bool) Error!void {
             if (len == none) {
                 d.ty = try u.types.arrayUnknown(rest.ty);
             } else if (p.isDependentTree(len)) {
-                d.ty = try u.types.arrayByExpr(rest.ty, len, p.isOpen(len));
+                d.ty = try u.types.arrayByExpr(rest.ty, try template.sharedTree(p, len), p.isOpen(len));
             } else {
                 const n = try constant.integer(p, len);
                 if (n < 0 or n > 1 << 60) return p.failAt(where, "the length of an array must not be negative or this large", none);
@@ -931,17 +931,19 @@ fn suffixes(p: *Parser, d: *Declarator, mode: Mode, near: bool) Error!void {
         },
         .l_paren => {
             // `T x(1)` is a variable; `T x(int)`, `T x()` a function.
-            if (near and mode != .abstract and d.name.sym != none and d.name.special == .plain and !try atParameters(p)) return;
+            if (near and mode != .abstract and d.name.sym != none and d.name.special == .plain and !try atParameters(p, d.name.scope)) return;
             try functionSuffix(p, d);
         },
         else => {},
     }
 }
 
-/// At `(`: whether parameters stand inside.
-fn atParameters(p: *Parser) Error!bool {
+/// At `(` behind a name: whether parameters stand inside. `of`: the scope before its last `::`, or
+/// none; what follows the name is looked for there first.
+fn atParameters(p: *Parser, of: u32) Error!bool {
     const m = p.mark();
     defer p.back(m);
+    if (of != none) p.scope = try inside(p, p.scope, of);
     p.next();
     if (p.at(.r_paren) or p.at(.ellipsis)) return true;
     if (p.at(.kw_this) or (p.at(.l_square) and p.peek(1) == .l_square)) return true;
@@ -1587,9 +1589,13 @@ fn usingItem(c: *UsingContext, p: *Parser) Error!void {
     if (n.dependent(u) or p.pack.counting) return;
     const flags: unit.DeclFlags = .{ .access = c.access };
     // The constructors of a base.
-    if (n.scope != none and u.scope(n.scope).kind == .class and n.decl != none and u.classType(n.qualifier) != null and n.decl == u.scope(n.scope).decl) {
-        if (p.class == none) return p.failAt(n.loc, "constructors can only be inherited in a class", none);
-        return classes.inheritConstructors(p, n.decl, n.loc);
+    if (n.scope != none and u.scope(n.scope).kind == .class and u.classType(n.qualifier) != null) {
+        // `using Base = A<int>; using Base::Base;`: the name of the alias once more.
+        const again = p.pos >= 3 and u.tokens[p.pos - 1].kind == .ident and u.tokens[p.pos - 3].kind == .ident and u.tokens[p.pos - 3].sym == n.sym;
+        if ((n.decl != none and n.decl == u.scope(n.scope).decl) or (again and n.special == .plain)) {
+            if (p.class == none) return p.failAt(n.loc, "constructors can only be inherited in a class", none);
+            return classes.inheritConstructors(p, u.scope(n.scope).decl, n.loc);
+        }
     }
     if (!n.found()) return p.failAt(n.loc, "'{s}' is not declared there", n.sym);
     if (n.decl != none) {
@@ -1900,7 +1906,7 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         const x = u.decl(old);
         if (in_class) return p.failAt(d.loc, "'{s}' is declared twice in the class", name);
         if (u.types.node(x.ty).a != u.types.node(ty).a and role != .constructor and role != .destructor) {
-            const waiting = u.types.kind(u.types.node(ty).a) == .auto or u.funcOf(old).deduce_result;
+            const waiting = check.hasAuto(p, u.types.node(ty).a) or u.funcOf(old).deduce_result;
             if (!waiting) return p.failAt(d.loc, "'{s}' was declared with another result type", name);
         }
         x.flags.@"inline" = x.flags.@"inline" or s.flags.@"inline" or s.flags.constexpr;
@@ -1953,7 +1959,7 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         .virtual = s.virtual,
         .explicit = s.explicit,
         .explicit_this = part.explicit_this,
-        .deduce_result = u.types.kind(u.types.node(ty).a) == .auto or u.types.kind(u.types.node(ty).a) == .decltype_auto,
+        .deduce_result = check.hasAuto(p, u.types.node(ty).a),
         .noexcept_tokens = part.noexcept_tokens,
         .requires_tokens = part.requires_tokens,
     };

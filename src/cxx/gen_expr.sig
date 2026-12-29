@@ -147,6 +147,7 @@ fn known(l: *Lower, v: constant.Value, ty: Type) Error!?Value {
         .address => |a| {
             if (l.u.types.kind(ty) == .member_ptr) return null;
             if (a.isNull()) return .{ .v = try l.con(.i64, a.offset) };
+            if (a.base == .type_info and a.offset == 0) return .{ .v = try gen_virtual.infoOf(l, .of(a.x)) };
             const g = switch (a.base) {
                 .decl => if (l.u.decl(a.x).kind == .variable and !lower.isAutomatic(l.u, a.x)) try l.m.variableOf(a.x) else return null,
                 .object => try l.m.objectOf(a.x),

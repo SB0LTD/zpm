@@ -129,6 +129,29 @@ pub const Parser = struct {
     serial: u32 = 0,
     /// convert.sig: the conversions of the candidates of the calls being resolved.
     convs: base.List(convert.Conv),
+    /// The names read last, each at the place its first token says: what could be a type or an
+    /// expression is read more than once, and what stands in its `<...>` would be read again for each.
+    /// All of them are there from the beginning.
+    names: base.List(Read),
+
+    const Read = struct {
+        start: u32 = none,
+        end: u32 = 0,
+        how: How = .{},
+        name: Name = .{ .loc = 0 },
+        scope: u32 = none,
+        limit: u32 = 0,
+        unbound: u32 = 0,
+        this_type: Type = types.no_type,
+        /// Declarations when it had been read: nothing may have come since.
+        decls: u32 = 0,
+        before: Pack = .{},
+        after: Pack = .{},
+        /// It names no pack that is expanded outside of it.
+        plain: bool = false,
+        /// It names no function whose code is needed, or that was said.
+        asks: bool = true,
+    };
 
     pub const Pack = struct {
         /// Reading a pattern again: which element, or none.
@@ -155,7 +178,9 @@ pub const Parser = struct {
     pub const max_depth = 400;
 
     pub fn init(a: *base.Arena, u: *Unit) Error!Parser {
-        return .{ .u = u, .late = try .init(a, 50_000), .locals = try .init(a, 100_000), .cells = try .init(a, 300_000), .convs = try .init(a, 100_000) };
+        const p: Parser = .{ .u = u, .late = try .init(a, 50_000), .locals = try .init(a, 100_000), .cells = try .init(a, 300_000), .convs = try .init(a, 100_000), .names = try .init(a, 64) };
+        for (p.names.items) |*x| x.* = .{};
+        return p;
     }
 
     // ---- tokens ----
@@ -372,6 +397,7 @@ pub const Parser = struct {
     /// A bound pack of `len` elements was named: which element is meant now, or null when it is
     /// only being counted.
     pub fn packElement(p: *Parser, len: u32) ?u32 {
+        p.u.pack_uses += 1;
         if (p.pack.index != none) return if (p.pack.index < len) p.pack.index else null;
         if (p.pack.seen != none and p.pack.seen != len) p.pack.differ = true;
         p.pack.seen = len;
@@ -383,6 +409,7 @@ pub const Parser = struct {
         const u = p.u;
         if (!isExpansion(u, a)) return a;
         p.pack.again = true;
+        u.pack_uses += 1;
         return switch (a.kind) {
             .type => .{ .kind = .type, .ty = u.types.node(a.ty).a },
             .expr => .{ .kind = .expr, .x = u.tree(a.x).a, .ty = a.ty, .lo = 1 },
@@ -403,6 +430,7 @@ pub const Parser = struct {
         // Nothing is expanded in the rest of the list: the usual case.
         if (!p.dotsAhead()) return item(context, p);
         const outer = p.pack;
+        const uses = p.u.pack_uses;
         // Quiet: an element of a pack that does not exist can make nonsense of the text.
         p.pack.counting = true;
         p.u.log.quiet += 1;
@@ -457,6 +485,8 @@ pub const Parser = struct {
         p.back(m);
         p.u.stack.len = m.stack + kept;
         p.pack = outer;
+        // Nothing of the packs around was used.
+        p.u.pack_uses = uses;
         p.pos = end;
         try p.expect(.ellipsis);
     }
@@ -505,6 +535,54 @@ pub const Parser = struct {
     /// Reads a name with everything before it. What it finds is in the result; whether that fits is
     /// the caller's business. A name that is not found is no error yet.
     pub fn name(p: *Parser, how: How) Error!Name {
+        const u = p.u;
+        const start = p.pos;
+        const i = start % p.names.items.len;
+        if (p.names.items[i].start == start) {
+            const x = &p.names.items[i];
+            const same = x.scope == p.scope and x.limit == p.limit and x.unbound == p.unbound and x.this_type == p.this_type and x.decls == u.decls.len and
+                x.before.bound == p.pack.bound and (x.plain or std.meta.eql(x.before, p.pack)) and
+                (!x.asks or u.log.quiet != 0 or p.unevaluated != 0);
+            // `want_type` only means something for a name that depends on a parameter.
+            const fits = x.how.object == how.object and x.how.filter == how.filter and x.how.stop == how.stop and x.how.elaborated == how.elaborated and x.how.declaring == how.declaring and
+                (x.how.want_type == how.want_type or !x.name.dependent(u));
+            if (same and fits) {
+                p.pos = x.end;
+                if (!x.plain) {
+                    p.pack = x.after;
+                    u.pack_uses += 1;
+                }
+                if (x.asks) u.unasked += 1;
+                return x.name;
+            }
+        }
+        const before = p.pack;
+        const uses = u.pack_uses;
+        const unasked = u.unasked;
+        const unsure = u.unsure;
+        const refused = u.log.refused;
+        const n = try p.readName(how);
+        // One token is read faster than it is found here.
+        if (p.pos - start < 3 or u.unsure != unsure or u.log.refused != refused) return n;
+        p.names.items[i] = .{
+            .start = start,
+            .end = p.pos,
+            .how = how,
+            .name = n,
+            .scope = p.scope,
+            .limit = p.limit,
+            .unbound = p.unbound,
+            .this_type = p.this_type,
+            .decls = u.decls.len,
+            .before = before,
+            .after = p.pack,
+            .plain = u.pack_uses == uses,
+            .asks = u.unasked != unasked,
+        };
+        return n;
+    }
+
+    fn readName(p: *Parser, how: How) Error!Name {
         var n: Name = .{ .loc = p.loc() };
         if (p.at(.colon_colon)) {
             p.next();

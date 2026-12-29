@@ -508,6 +508,8 @@ fn readPostfix(p: *Parser, first: u32) Error!u32 {
         const where = p.loc();
         switch (p.kind()) {
             .l_square => {
+                // `requires C<T> [[nodiscard]] int f();`: two of them always begin attributes.
+                if (p.peek(1) == .l_square) return e;
                 p.next();
                 const i = if (p.at(.l_brace)) try bracedList(p) else try inBrackets(p);
                 try p.expect(.r_square);

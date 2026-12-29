@@ -42,6 +42,7 @@ const this_mark: u32 = none - 1;
 pub fn expression(p: *Parser) Error!u32 {
     const u = p.u;
     const where = p.loc();
+    u.unsure += 1;
     if (p.unbound != 0) return p.unsupported("a lambda in the signature of a template is not supported yet");
     if (p.pack.counting) {
         try count(p);

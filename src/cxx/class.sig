@@ -29,6 +29,7 @@ const Type = types.Type;
 pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
     const u = p.u;
     const where = p.loc();
+    const start = p.pos;
     const key: unit.ClassKey = switch (p.kind()) {
         .kw_class => .class,
         .kw_struct => .@"struct",
@@ -56,6 +57,8 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
         return u.classType(n.as_type) orelse none;
     }
     var d = n.decl;
+    // `struct less { ... };` is a new class, whatever has this name around it.
+    if (d != none and defines and !n.qualified and u.decl(d).scope != p.scope) d = none;
     if (d != none and u.decl(d).kind == .alias) {
         // The name of an unnamed class made by typedef.
         d = u.types.declOf(u.decl(d).ty) orelse return p.failAt(n.loc, "'{s}' is no class", n.sym);
@@ -85,13 +88,53 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
         try decls.setLinkage(p, d, &a);
     } else if (!s.flags.friend) u.decl(d).flags.hidden = false;
     if (defines) {
-        if (u.classOf(d).complete) return p.failAt(n.loc, "the class '{s}' is defined twice", n.sym);
-        u.classOf(d).key = key;
+        const c = u.classOf(d);
+        if (c.complete or !c.later.empty()) return p.failAt(n.loc, "the class '{s}' is defined twice", n.sym);
+        c.key = key;
+        if (!n.qualified and n.sym != none and ofInstance(p) and try overBody(p)) {
+            c.later = .{ .start = start, .end = p.pos };
+            c.pack = p.packing;
+            return d;
+        }
         // Defined outside of the class template it is in: its header's names count inside.
         if (n.qualified) u.scope(u.decl(d).inner).parent = try decls.inside(p, p.scope, here);
         try define(p, d, a);
     }
     return d;
+}
+
+/// Whether what is read are the members of an instance of a class template. [temp.inst]: the classes
+/// declared in it are defined when they are needed; their members can name the class around them, which
+/// is not complete yet.
+fn ofInstance(p: *const Parser) bool {
+    if (p.unbound != 0 or p.class == none or p.scope != p.u.decl(p.class).inner) return false;
+    var c: ?u32 = p.class;
+    while (c) |x| : (c = p.u.memberOf(x)) if (p.u.classOf(x).pattern != none) return true;
+    return false;
+}
+
+/// Steps over bases and body if `;` follows; otherwise nothing is read.
+fn overBody(p: *Parser) Error!bool {
+    const m = p.mark();
+    while (!p.at(.l_brace)) switch (p.kind()) {
+        .l_paren, .l_square => try p.skipBalanced(),
+        .semi, .eof => {
+            p.back(m);
+            return false;
+        },
+        .less => {
+            const inner = p.mark();
+            if (!try p.skipAngles()) {
+                p.back(inner);
+                p.next();
+            }
+        },
+        else => p.next(),
+    };
+    try p.skipBalanced();
+    if (p.at(.semi)) return true;
+    p.back(m);
+    return false;
 }
 
 fn placeFor(p: *Parser) u32 {

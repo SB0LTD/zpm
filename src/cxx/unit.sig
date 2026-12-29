@@ -289,6 +289,8 @@ pub const Class = struct {
     /// its arguments, and the last definition of a member that has been read for it.
     pattern: u32 = none,
     last_member: u32 = none,
+    /// Of a class declared in an instance: its text from `class` to `}`, until somebody needs it.
+    later: Range = .{},
 };
 
 pub const TemplateParam = struct {
@@ -592,6 +594,11 @@ pub const Unit = struct {
     /// `asm` outside of functions: string trees, each with the next one in `c`.
     first_asm: u32 = none,
     last_asm: u32 = none,
+    /// For what `Parser.name` remembers: how often packs were named, functions were named whose code
+    /// was not asked for, and lambdas were read.
+    pack_uses: u32 = 0,
+    unasked: u32 = 0,
+    unsure: u32 = 0,
     /// What `va_list` is; variadic.sig.
     va_list: Type = types.no_type,
 

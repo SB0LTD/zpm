@@ -11,6 +11,7 @@ const types = @import("types.sig");
 const unit = @import("unit.sig");
 const parser = @import("parser.sig");
 const template = @import("template.sig");
+const check = @import("check.sig");
 const traits = @import("traits.sig");
 
 const none = base.none;
@@ -753,7 +754,7 @@ pub fn deduceType(p: *Parser, t: u32, written: types.Args, ty: Type, where: u32)
     const a = u.types.node(own).*;
     const b = u.types.node(ty).*;
     if (a.cv != b.cv or a.flags.ref != b.flags.ref or a.flags.variadic != b.flags.variadic) return null;
-    const open = u.types.kind(a.a) == .auto or u.types.kind(a.a) == .decltype_auto;
+    const open = check.hasAuto(p, a.a);
     if (!open and !try unify(&d, a.a, b.a, false)) return null;
     // Written packs would be compared with themselves: the parameters decide.
     if (d.explicit_items == 0 and !try unifyTypes(&d, u.types.params_of(own), u.types.params_of(ty))) return null;

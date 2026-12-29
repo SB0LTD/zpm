@@ -673,7 +673,22 @@ fn better(p: *Parser, a: *const Candidate, b: *const Candidate, width: u32) Erro
     const x = u.funcOf(a.decl);
     const y = u.funcOf(b.decl);
     if (x.role == .constructor and y.role == .constructor and (u.decl(a.decl).a == none) != (u.decl(b.decl).a == none)) return u.decl(a.decl).a == none;
+    if (x.role == .guide and y.role == .guide) {
+        const m = guideKind(u, a.from);
+        const n = guideKind(u, b.from);
+        if (m != n) return m < n;
+    }
     return a.from == none and try constraints.compareFunctions(p, a.decl, b.decl) > 0;
+}
+
+/// [over.match.best]: which of two guides that fit alike is taken. First those of the program, then
+/// the copy of the class, then those of constructors, templates last.
+fn guideKind(u: *const unit.Unit, t: u32) u8 {
+    if (t == none) return 0;
+    const x = u.templateOf(t);
+    if (x.guides == none) return 0;
+    if (x.tokens.empty() and !x.aggregate and u.funcOf(x.pattern).nparams == 1) return 1;
+    return if (x.nparams == u.templateOf(x.guides).nparams) 2 else 3;
 }
 
 /// The function of a call, or an error that names it.

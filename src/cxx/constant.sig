@@ -41,6 +41,8 @@ pub const Address = struct {
         local,
         /// `x`: in `Unit.objects`: a temporary that lives as long as the program.
         object,
+        /// `x`: a type, whose std::type_info it is.
+        type_info,
     } = .nothing,
     x: u32 = none,
     /// Of a local one: which it was. Its place is used again after its end.
@@ -306,10 +308,11 @@ pub const Runner = struct {
     fn cellsOf(r: *Runner, i: u32, a: Address, writes: bool) Error![]Cell {
         const p = r.p;
         const u = p.u;
-        if (writes and (a.base == .decl or a.base == .object)) return r.fail(i, "a constant changes something outside of itself");
+        if (writes and (a.base == .decl or a.base == .object or a.base == .type_info)) return r.fail(i, "a constant changes something outside of itself");
         switch (a.base) {
             .nothing => return r.fail(i, "a null pointer is followed"),
             .string => return r.fail(i, "a string is no object that can be used here"),
+            .type_info => return r.fail(i, "what a std::type_info has in it is no constant"),
             .local => {
                 if (a.x >= p.locals.len or p.locals.at(a.x).serial != a.serial) return r.fail(i, "an object is used after its end");
                 const l = p.locals.at(a.x);
@@ -861,6 +864,8 @@ pub const Runner = struct {
             },
             .throw => return r.fail(i, "an exception is thrown while a constant is computed"),
             .this => return if (r.self) |a| .{ .address = a } else r.fail(i, "'this' is no constant"),
+            // Of an expression it may be another one each time.
+            .type_id => return if (t.b == none) .{ .address = .{ .base = .type_info, .x = t.a } } else r.fail(i, "this is no constant"),
             .new, .delete => return r.fail(i, "new and delete in a constant are not supported yet"),
             .statement_expr => {
                 const mark = p.locals.len;
