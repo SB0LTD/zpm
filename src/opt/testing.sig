@@ -1829,7 +1829,7 @@ test "a large frame touches its pages on ARM64, and its top slot is the highest"
         var s: ir.Scratch = .{ .mem = &test_mem };
         var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
         const b = try f.newBlock();
-        const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.gp(0) });
+        const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = params[2].loc });
         const high = try f.newSlot(8, 3);
         f.slots[high].top = true;
         const low = try f.newSlot(size, 4);
@@ -1858,7 +1858,7 @@ test "a large frame touches its pages on ARM64, and its top slot is the highest"
         try opt.arm64.generate(&f, &s, conf, &p);
         try std.testing.expect(f.slots[high].off >= f.slots[low].off + size);
         var in: Inputs = @splat(0);
-        in[0] = 0x1234_5678_9abc_def0;
+        in[2] = 0x1234_5678_9abc_def0;
         try std.testing.expectEqual(0x1234_5678_9abc_def0, (try simulate64(&p, &s, conf, in, 1000)).ret);
     };
 }

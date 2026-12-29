@@ -221,7 +221,7 @@ const Case = struct {
 pub fn make(f: *ir.Func, s: *ir.Scratch, seed: u64, stats: *testing.Stats, w: ?*std.Io.Writer) !?Case {
     return makeWith(f, s, seed, .{ .bytes = 0 }, stats, w);
 }
-fn makeWith(f: *ir.Func, s: *ir.Scratch, seed: u64, o: opt.Options, stats: *testing.Stats, w: ?*std.Io.Writer) !?Case {
+fn makeWith(f: *ir.Func, s: *ir.Scratch, seed: u64, o: opt.vector.Options, stats: *testing.Stats, w: ?*std.Io.Writer) !?Case {
     var prng: std.Random.DefaultPrng = .init(seed);
     const r = prng.random();
     f.* = try .init(s, .{ .insts = 200000, .blocks = 2000, .extra = 200000, .slots = 8000 });
@@ -821,7 +821,7 @@ pub fn checkMachine(mem: []align(16) u8, seed: u64, stats: *testing.Stats, w: ?*
     var f: ir.Func = undefined;
     const neon = seed % 3 == 0;
     // Without `flush` floats take part too: the simulated processor keeps small numbers.
-    const o: opt.Options = if (neon) .{ .bytes = 16, .mul32 = true, .small = true, .masks = true, .double = false, .divide = false, .flush = seed % 2 == 0 } else .{ .bytes = 0 };
+    const o: opt.vector.Options = if (neon) .{ .bytes = 16, .mul32 = true, .small = true, .masks = true, .double = false, .divide = false, .flush = seed % 2 == 0 } else .{ .bytes = 0 };
     const c = try makeWith(&f, &s, seed, o, stats, w) orelse return;
     var prng: std.Random.DefaultPrng = .init(seed ^ 0x5eed);
     const r = prng.random();
@@ -904,10 +904,10 @@ pub fn checkMachine(mem: []align(16) u8, seed: u64, stats: *testing.Stats, w: ?*
         }
         try out.flush();
     }
-    for (c.in, c.want) |x, o| {
+    for (c.in, c.want) |x, want| {
         const got = try simulate(&p, &s, conf, abi, x, 16_000_000);
-        if (!std.meta.eql(got, o)) {
-            if (w != null) std.debug.print("want {x} {x} got {x} {x} mem {}\n", .{ o.ret, o.trace, got.ret, got.trace, std.mem.eql(u8, &o.mem, &got.mem) });
+        if (!std.meta.eql(got, want)) {
+            if (w != null) std.debug.print("want {x} {x} got {x} {x} mem {}\n", .{ want.ret, want.trace, got.ret, got.trace, std.mem.eql(u8, &want.mem, &got.mem) });
             return error.WrongMachineCode;
         }
     }

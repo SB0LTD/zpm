@@ -1,5 +1,5 @@
 //! Instructions of 32-bit ARM, in unified syntax: A32 and Thumb (T32, and what ARMv6-M has of
-//! it) for v4T to v8, with VFP. No NEON. The numbers are those of the Arm Architecture Reference
+//! it) for v4T to v8, with VFP; NEON is in arm_simd.sig. The numbers are those of the Arm Architecture Reference
 //! Manual (ARMv7-A/R, ARMv8-A), the relocations those of AAELF32, the unwind tables of EHABI32.
 //!
 //! Thumb instructions take the short form where there is one that does the same; `.w` and `.n`
@@ -10,6 +10,8 @@ const std = @import("std");
 const types = @import("types.sig");
 const core = @import("core.sig");
 const directives = @import("directives.sig");
+const simd = @import("arm_simd.sig");
+pub const attributes = @import("arm_attributes.sig");
 
 const Asm = core.Asm;
 const Lex = core.Lex;
@@ -41,6 +43,8 @@ pub const State = struct {
     ops_len: u32 = 0,
     groups: [32]u32 = @splat(0),
     groups_len: u32 = 0,
+    /// For `.ARM.attributes`.
+    attributes: attributes.Values = .{},
 };
 
 // -------------------------------------------------------------------- registers
@@ -2193,6 +2197,7 @@ pub fn settle(a: *Asm) Error!void {
         const s = a.symbols.at(@intCast(k));
         if (s.state == .label and s.in_thumb and s.kind == .func) s.thumb = true;
     }
+    try writeAttributes(a);
 }
 
 /// `x(GOT)`: the operator after a name, whose '(' is next.
@@ -2510,6 +2515,40 @@ pub fn nops(b: []u8, thumb: bool) void {
 
 // -------------------------------------------------------------------- directives
 
+/// .eabi_attribute 28, 1 or Tag_ABI_VFP_args, 1
+fn attribute(a: *Asm, l: *Lex) Error!void {
+    const c = l.peek();
+    const tag: i64 = if (std.ascii.isAlphabetic(c)) blk: {
+        const w = l.word();
+        break :blk attributes.tagNumber(w) orelse return a.unsupported("unknown attribute '{s}'", .{w});
+    } else try a.absolute(l);
+    if (tag < 0 or tag > 0xffff) return a.fail("{d} is no attribute", .{tag});
+    if (!l.eat(',')) return a.fail("an attribute needs a value", .{});
+    var number: ?u32 = null;
+    var text: []const u8 = "";
+    if (l.peek() == '"') text = try a.name(l) else {
+        const v = try a.absolute(l);
+        if (v < 0 or v > 0xffff_ffff) return a.fail("an attribute cannot have the value {d}", .{v});
+        number = @intCast(v);
+    }
+    a.arm.attributes.attribute(@intCast(tag), number, text) catch |err| return switch (err) {
+        error.UnknownTag => a.unsupported("unknown attribute {d}", .{tag}),
+        error.NeedsNumber => a.fail("the attribute {d} needs a number", .{tag}),
+        error.NeedsText => a.fail("the attribute {d} needs a text", .{tag}),
+    };
+}
+fn writeAttributes(a: *Asm) Error!void {
+    const v = &a.arm.attributes;
+    if (!v.any or a.loose or !a.elf()) return;
+    const texts = v.raw_name.len + v.cpu_name.len + v.conformance.len;
+    const b = try a.arena.alloc(u8, 1024 + texts);
+    const all = v.write(b) catch return error.NoSpace;
+    const cur = a.cur;
+    try a.enterSection(try a.findSection(.{ .name = attributes.name, .kind = attributes.kind, .flags = 0 }, 0), 0);
+    try a.bytes(all);
+    a.cur = cur;
+}
+
 pub fn directive(a: *Asm, w: []const u8, l: *Lex) Error!bool {
     const s = &a.arm;
     if (eql(u8, w, ".syntax")) {
@@ -2543,12 +2582,31 @@ pub fn directive(a: *Asm, w: []const u8, l: *Lex) Error!bool {
             "cortex-m0",  "cortex-m0+",   "cortex-m0plus", "cortex-m1", "arm7tdmi", "arm9tdmi", "arm926ej-s", "arm1136j-s", "arm1136jf-s",
             "arm1176jz-s", "arm1176jzf-s",
         };
+        attributes.processor(&s.attributes, x, eql(u8, w, ".cpu"));
         s.thumb1 = for (short_only) |y| {
             if (std.ascii.eqlIgnoreCase(x, y)) break true;
         } else false;
-    } else if (eql(u8, w, ".fpu") or eql(u8, w, ".arch_extension") or eql(u8, w, ".object_arch") or eql(u8, w, ".eabi_attribute")) {
-        // Everything known is allowed; the build attributes are not written.
-        _ = l.rest();
+    } else if (eql(u8, w, ".fpu")) {
+        const x = l.rest();
+        if (!attributes.floats(&s.attributes, x)) return a.unsupported("unknown .fpu '{s}'", .{x});
+    } else if (eql(u8, w, ".eabi_attribute")) {
+        try attribute(a, l);
+    } else if (eql(u8, w, ".arch_extension") or eql(u8, w, ".object_arch")) {
+        // Everything known is allowed.
+        const x = l.rest();
+        if (eql(u8, w, ".arch_extension")) {
+            if (eql(u8, x, "idiv")) s.attributes.put(.DIV_use, 2);
+            if (eql(u8, x, "mp")) s.attributes.put(.MPextension_use, 1);
+        } else {
+            var other: attributes.Values = .{};
+            attributes.processor(&other, x, false);
+            const k = @backingInt(attributes.Tag.CPU_arch);
+            if (!other.set[k]) return a.unsupported("unknown architecture '{s}'", .{x});
+            s.attributes.any = true;
+            s.attributes.set[k] = true;
+            s.attributes.fixed[k] = true;
+            s.attributes.value[k] = other.value[k];
+        }
     } else if (std.mem.startsWith(u8, w, ".inst")) {
         const how = w[5..];
         const narrow = eql(u8, how, ".n");
@@ -3227,6 +3285,24 @@ test "directives and what musl and libunwind write" {
         try testing.expectEqual(t.arch == .thumb, out.find("setjmp").?.thumb);
         _ = try object.write(&out, t, &Room.file);
     }
+}
+
+test "build attributes" {
+    const out = try assembled(
+        \\.syntax unified
+        \\.cpu cortex-m4
+        \\.fpu fpv4-sp-d16
+        \\.eabi_attribute Tag_ABI_VFP_args, 1
+        \\  bx lr
+    , t32_elf);
+    const s = out.sections[out.sections.len - 1];
+    try testing.expectEqualStrings(".ARM.attributes", s.name);
+    try testing.expectEqual(@as(u32, 0x7000_0003), s.kind);
+    // The length, 6 bytes for the vendor, then 5+11+12 for the file.
+    try testing.expectEqualSlices(u8, "A" ++ "\x26\x00\x00\x00" ++ "aeabi\x00" ++ "\x01\x1c\x00\x00\x00" ++
+        "\x05" ++ "cortex-m4\x00" ++ "\x06\x0d\x07\x4d\x09\x02\x0a\x06\x1b\x01\x1c\x01", s.bytes);
+    // Without any of the directives there is no such section.
+    for ((try assembled("nop", a32_elf)).sections) |x| try testing.expect(x.kind != attributes.kind);
 }
 
 test "inline assembly" {

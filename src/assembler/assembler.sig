@@ -16,6 +16,7 @@ const types = @import("types.sig");
 pub const object = @import("object.sig");
 pub const inline_asm = @import("inline_asm.sig");
 pub const constraints = @import("constraints.sig");
+pub const arm_attributes = @import("arm_attributes.sig");
 
 pub const Error = types.Error;
 pub const Arch = types.Arch;
@@ -59,6 +60,8 @@ test {
     _ = @import("arm64.sig");
     _ = @import("arm64_simd.sig");
     _ = @import("arm.sig");
+    _ = @import("arm_simd.sig");
+    _ = arm_attributes;
     _ = @import("riscv.sig");
     _ = @import("loongarch.sig");
     _ = object;
