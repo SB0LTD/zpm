@@ -50,6 +50,10 @@ pub const Tool = struct {
     always_ask: bool = false,
     /// It uses the person's screen, mouse and keyboard.
     screen: Screen = .no,
+    /// Calls of it that stand together in one turn may run at the same time,
+    /// each for as long as it needs: it has limits of its own. Only for a
+    /// tool that asks the policy again for whatever it does (an agent).
+    beside: bool = false,
     /// Changes when the definition or the server's address changes: a
     /// remembered approval is for one exact definition.
     fingerprint: u64 = 0,
