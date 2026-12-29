@@ -55,7 +55,7 @@ pub const target = 4;
 
 /// With 32 bits: the number of the place on the stack where the address of a structure goes that
 /// the function gives back, below the arguments.
-pub const hidden = 1 << 24;
+pub const hidden = (1 << 24) - 8;
 
 pub const Model = enum {
     /// Registers and addresses of 64 bits.
