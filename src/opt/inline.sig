@@ -21,10 +21,21 @@ pub const Body = struct {
     blocks: []const ir.Block,
     extra: []const u32,
     slots: []const ir.Slot,
+    /// The front end's name for the function. Without it the copy has the place of the call.
+    func: u32 = none,
+    places: []const ir.Place = &.{},
+    scopes: []const ir.Scope = &.{},
 };
 
 pub fn body(f: *const Func) Body {
-    return .{ .insts = f.insts[0..f.n], .blocks = f.blocks[0..f.nb], .extra = f.extra[0..f.ne], .slots = f.slots[0..f.ns] };
+    return .{
+        .insts = f.insts[0..f.n],
+        .blocks = f.blocks[0..f.nb],
+        .extra = f.extra[0..f.ne],
+        .slots = f.slots[0..f.ns],
+        .places = f.places[0..f.np],
+        .scopes = f.scopes[0..f.nsc],
+    };
 }
 
 /// Integers and bits pass between different types of the same place; anything else does not.
@@ -78,6 +89,18 @@ pub fn possible(f: *const Func, call: V, g: Body) bool {
     return true;
 }
 
+/// Copies the places of `g`, called at `loc`, and says what to add to its numbers for them.
+/// null: everything is at the call.
+fn copyPlaces(f: *Func, g: Body, loc: u32) ?u32 {
+    if (g.func == none or loc == 0 or loc > f.np) return null;
+    if (f.places.len - f.np < g.places.len or f.scopes.len - f.nsc < g.scopes.len + 1) return null;
+    const first = f.np;
+    const scope = f.newScope(.{ .parent = f.places[loc - 1].scope, .loc = loc, .func = g.func }) orelse return null;
+    for (g.scopes) |x| _ = f.newScope(.{ .parent = x.parent + scope, .loc = x.loc + first, .func = x.func });
+    for (g.places) |x| _ = f.newPlace(.{ .line = x.line, .column = x.column, .scope = x.scope + scope });
+    return first;
+}
+
 /// Replaces `call` by a copy of `g`, which must be `possible`. `symbols` gives this
 /// function's number for each of g's. The new instructions are the last ones of `f`.
 pub fn expand(f: *Func, call: V, g: Body, symbols: []const u32) Error!void {
@@ -89,6 +112,7 @@ pub fn expand(f: *Func, call: V, g: Body, symbols: []const u32) Error!void {
     const ss = f.ns;
     const b = f.insts[call].block;
     const loc = f.insts[call].loc;
+    const places = copyPlaces(f, g, loc);
     f.n += @intCast(g.insts.len);
     f.nb += @intCast(g.blocks.len);
     f.ne += @intCast(g.extra.len);
@@ -140,7 +164,7 @@ pub fn expand(f: *Func, call: V, g: Body, symbols: []const u32) Error!void {
             @field(i, name) += vs;
         };
         if (i.block != none) i.block += bs;
-        i.loc = loc;
+        i.loc = if (i.loc == 0) loc else if (places) |first| i.loc + first else loc;
         switch (i.op) {
             .slot => i.aux += ss,
             .sym => i.aux = symbols[i.aux],

@@ -398,10 +398,30 @@ pub const Inst = struct {
     /// call: extra index of the description.
     info: u32 = none,
     imm: i64 = 0,
+    /// Where it is from: a number for the front end that the passes only carry along, 0 for none.
+    /// A front end that inlines makes it one more than an index into `Func.places`.
     loc: u32 = 0,
     block: B = none,
     prev: V = none,
     next: V = none,
+};
+
+/// A place in the source.
+pub const Place = struct {
+    line: u32,
+    column: u32,
+    /// The copy of a function it is in: one more than an index into `Func.scopes`; 0: the
+    /// function itself.
+    scope: u32 = 0,
+};
+/// A copy of a function that was put in place of a call. It comes after the one around it.
+pub const Scope = struct {
+    /// The scope the call is in.
+    parent: u32,
+    /// The place of the call.
+    loc: u32,
+    /// The front end's name for the function.
+    func: u32,
 };
 
 pub const Block = struct {
@@ -537,6 +557,12 @@ pub const Func = struct {
     halves: ?*const Halves = null,
     /// A division costs what a multiplication costs: leave it one.
     cheap_div: bool = false,
+    /// For the lines of debug information; both may stay empty. When they are full, code just
+    /// looks as if it stood at the call around it.
+    places: []Place = &.{},
+    np: u32 = 0,
+    scopes: []Scope = &.{},
+    nsc: u32 = 0,
 
     pub fn init(s: *Scratch, caps: Caps) Error!Func {
         return .{
@@ -565,6 +591,30 @@ pub const Func = struct {
         const at = f.ne;
         f.ne += n;
         return at;
+    }
+    /// A value for `Inst.loc`. null: no room.
+    pub fn newPlace(f: *Func, p: Place) ?u32 {
+        if (f.np == f.places.len) return null;
+        f.places[f.np] = p;
+        f.np += 1;
+        return f.np;
+    }
+    pub fn newScope(f: *Func, x: Scope) ?u32 {
+        if (x.loc == 0 or f.nsc == f.scopes.len) return null;
+        f.scopes[f.nsc] = x;
+        f.nsc += 1;
+        return f.nsc;
+    }
+    /// The next scope on the way from `at` to `to`, which differ: one inside `at` (a greater
+    /// number), or the one around it.
+    pub fn nextScope(f: *const Func, at: u32, to: u32) u32 {
+        var x = to;
+        while (x > at) {
+            const up = f.scopes[x - 1].parent;
+            if (up == at) return x;
+            x = up;
+        }
+        return f.scopes[at - 1].parent;
     }
     /// An instruction in no block yet.
     pub fn make(f: *Func, i: Inst) Error!V {

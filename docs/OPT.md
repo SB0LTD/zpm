@@ -17,6 +17,14 @@ memory (`Scratch`), so functions can be compiled on any number of threads.
 `error.NoSpace` (more memory needed) and `error.Unsupported` leave nothing behind, so the caller
 can retry or take another way.
 
+## Lines
+
+`Inst.loc` goes with every instruction to the sink; the passes only copy it. A front end that wants
+the chain of calls of inlined code gives `Func.places` and `Func.scopes` memory and makes `loc` a
+number from `newPlace`: line, column, and the inlined copy the place is in (`newScope`: the place of
+the call and the function). `inline.sig` adds those of a body it copies when `Body.func` names it.
+`nextScope` gives a sink the way from one scope to another, one function to leave or to enter at a time.
+
 ## Passes
 
 | File | What it does |
