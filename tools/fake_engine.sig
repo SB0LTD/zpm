@@ -26,10 +26,16 @@
 //!   /steps A        A, B and so on, divided by lines of three hyphens, as
 //!   ---             the raw output of the answers that follow: one for each
 //!   B               turn of a reply with tools, then as usual
+//!   /no-notes       anywhere in the chat: what is written when notes are
+//!                   asked for is none
 //!   /form           whether the calls of tools are held to their forms
 //!   /error          the engine fails while it answers, and goes on
 //!   /crash          the engine faults while it answers
 //!   /exit N         the engine ends with that code while it answers
+//!
+//! When the studio asks for notes of a chat that became long, the answer names
+//! the message before that, and what was to be kept in any case. After notes
+//! within a reply /steps goes on with its last answer.
 //!
 //! Pictures are opened as a real engine would, by their headers alone: with
 //! some in the last user message, the plain answer begins with a line for
@@ -442,6 +448,7 @@ pub const Backend = struct {
                 self.say("</think>\n\n");
             } else self.say("Let me think: \u{e9}\u{1F600}.</think>\n\n");
         }
+        if (std.mem.startsWith(u8, message, note_request)) return self.notes(seen[0..from -| open.len], message);
         if (toolStep(seen)) |text| return self.say(text);
         if (std.mem.startsWith(u8, message, "/long")) {
             self.long = self.script_len + count;
@@ -554,11 +561,38 @@ pub const Backend = struct {
         }
     }
 
+    const note_request = "This conversation has become too long to keep whole.";
+    fn notes(self: *Backend, before: []const u8, request: []const u8) void {
+        if (std.mem.indexOf(u8, before, "/no-notes") != null) return self.say("I am sorry.");
+        const open = "\xf8user\n";
+        const from = if (std.mem.lastIndexOf(u8, before, open)) |at| at + open.len else before.len;
+        const to = std.mem.indexOfScalarPos(u8, before, from, 0xf9) orelse before.len;
+        self.say("1. The task: ");
+        // (words only: a call in it would be one here)
+        for (before[from..@min(to, from + 300)]) |c| {
+            const one: [1]u8 = .{if (std.ascii.isAlphanumeric(c) or c == '_') c else ' '};
+            self.say(&one);
+        }
+        self.say("\n2. Nothing was decided.\n5. These are notes of the engine that stands in for a model, and the work goes on from here.");
+        const kept = "kept in any case: ";
+        if (std.mem.indexOf(u8, request, kept)) |at| {
+            self.say("\nKept as asked: ");
+            self.say(request[at + kept.len ..]);
+        }
+    }
+
     /// The piece of the newest /steps whose turn it is.
     fn toolStep(seen: []const u8) ?[]const u8 {
         const open = "\xf8user\n/steps ";
         const from = (std.mem.lastIndexOf(u8, seen, open) orelse return null) + open.len;
         const to = std.mem.indexOfScalarPos(u8, seen, from, 0xf9) orelse seen.len;
+        // With notes in it the earlier turns are gone, and nobody can count.
+        if (std.mem.indexOf(u8, seen[from..to], "\n\n[The first part of your work on this was left out")) |end| {
+            var last: []const u8 = "";
+            var all = std.mem.splitSequence(u8, seen[from..][0..end], "\n---\n");
+            while (all.next()) |piece| last = piece;
+            return last;
+        }
         // The answer that begins now has its opening already.
         const turn = std.mem.count(u8, seen[to..], "\xf8assistant\n");
         if (turn == 0) return null;
