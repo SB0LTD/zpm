@@ -21,6 +21,7 @@ pub const select = @import("select.sig");
 pub const regalloc = @import("regalloc.sig");
 pub const emit = @import("emit.sig");
 pub const arm64 = @import("arm64.sig");
+pub const loongarch64 = @import("loongarch64.sig");
 pub const riscv64 = @import("riscv64.sig");
 pub const arm32 = @import("arm32.sig");
 pub const x86_32 = @import("x86_32.sig");
@@ -113,7 +114,7 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
     try watch.after("dce");
 }
 
-/// The x86-64 part (`arm64.generate` and `riscv64.generate` are the others). `sink` has begin(Frame), label(block) and inst(emit.M).
+/// The x86-64 part (the other processors have their own `generate`). `sink` has begin(Frame), label(block) and inst(emit.M).
 pub fn generate(f: *Func, s: *Scratch, conf: emit.Config, sink: anytype) !emit.Frame {
     try select.run(f, s, conf.feat);
     const r = try regalloc.run(f, s, conf.regs);
@@ -138,6 +139,9 @@ test {
     _ = emit;
     _ = arm64;
     _ = arm64.as;
+    _ = loongarch64;
+    _ = loongarch64.as;
+    _ = @import("loongarch64_testing.sig");
     _ = riscv64;
     _ = riscv64.as;
     _ = @import("riscv64_testing.sig");
