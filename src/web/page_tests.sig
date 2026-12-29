@@ -406,10 +406,11 @@ test "libraries that left an object are modules, whole and in parts" {
         \\<script type=module>import _,{chunk} from 'lodash';import late from 'lodash/debounce';import {debounce} from 'lodash/debounce.js';import {color} from 'chart.js/helpers';
         \\import {scaleLinear} from 'd3-scale';import own,{Line} from 'recharts';import * as all from 'd3';
         \\console.log(chunk(),_.chunk===chunk,late(),late===debounce,color(),scaleLinear(),own,Line,Object.keys(all).join());
-        \\import('lodash/nothing').catch(e=>console.log(e.message));import('date-fns').catch(e=>console.log(e.message))</script>
+        \\import('lodash/nothing').catch(e=>console.log(e.message));import('date-fns').catch(e=>console.log(e.message));
+        \\(async()=>console.log(Object.keys(await import('data:text/javascript,1')).length,Object.keys(await import(URL.createObjectURL(new Blob(['export const b=1,a=2,B=3;export default 4'])))).join()))().catch(e=>console.log(e))</script>
     , "https://page.test/");
     turn();
-    try said("= cut true late true red scale own line default,scaleLinear\n= Failed to resolve module specifier 'lodash/nothing'\n= Failed to resolve module specifier 'date-fns'\n");
+    try said("= cut true late true red scale own line default,scaleLinear\n= Failed to resolve module specifier 'lodash/nothing'\n= Failed to resolve module specifier 'date-fns'\n= 0 B,a,b,default\n");
 }
 const search = @import("search.sig");
 test "words are found across elements and lines, and only what is shown" {

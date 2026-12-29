@@ -150,15 +150,27 @@ fn spaceBox(vm: *Vm, m: *Object) Error!Value {
     if (at(m, .space_box).isUndef()) at(m, .space_box).* = Value.cell(try vm.newBox(s));
     return at(m, .space_box).*;
 }
-/// `import * as`: an object with a getter for each export.
+/// `import * as`: an object with a getter for each export, by their names'
+/// code units.
 pub fn namespace(vm: *Vm, m: *Object) Error!Value {
     if (at(m, .space).isObject()) return at(m, .space).*;
     const o = try vm.bare(null);
     at(m, .space).* = Value.obj(o);
-    try addNames(vm, o, m, m, 0);
+    const names = try vm.bare(null);
+    try addNames(vm, names, m, m, 0);
+    const props: []val.Prop = if (names.props) |all| all[0..names.n] else &.{};
+    std.sort.pdq(val.Prop, props, vm, earlier);
+    for (props) |x| try object.add(vm, o, x.key, x.v, x.flags);
     try object.set(vm, o, Value.sym(vm.sym.toStringTag), try vm.str("Module"), val.PropFlags.frozen);
     o.flags.fixed = true;
     return Value.obj(o);
+}
+fn earlier(vm: *Vm, a: val.Prop, b: val.Prop) bool {
+    if (a.key.isString() and b.key.isString()) return a.key.asStr().chars().order(b.key.asStr().chars()) == .lt;
+    // (a number as a name)
+    var x: [80]u8 = undefined;
+    var y: [80]u8 = undefined;
+    return std.mem.lessThan(u8, vm.keyText(a.key, &x), vm.keyText(b.key, &y));
 }
 fn addNames(vm: *Vm, o: *Object, top: *Object, m: *Object, depth: u32) Error!void {
     if (depth > 60) return;
