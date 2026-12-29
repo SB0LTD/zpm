@@ -395,7 +395,7 @@ fn code(s: *ir.Scratch, short: bool) ir.Error!riscv.Code {
     return .{
         .m = try s.take(as.M, 100000),
         .at = try s.take(u32, 100001),
-        .size = try s.take(u8, 100000),
+        .size = try s.take(u16, 100000),
         .labels = try s.fill(u32, 4000, none),
         .bytes = try s.take(u8, 400000),
         .refs = try s.take(riscv.Code.Ref, 8000),

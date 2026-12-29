@@ -1535,20 +1535,20 @@ pub const Code = struct {
     /// Where each instruction begins, and the end; as long as `m` and one more.
     at: []u32,
     /// Bytes of each instruction.
-    size: []u8,
+    size: []u16,
     labels: []u32, // per block, `none` at first; indexes `m`
     bytes: []u8,
     len: u32 = 0,
     refs: []Ref,
     nr: usize = 0,
     short: bool,
-    sym_size: u8 = 8,
-    call_size: u8 = 8,
-    /// By symbol, where that differs (0: it does not).
-    each_sym: []const u8 = &.{},
-    each_call: []const u8 = &.{},
+    sym_size: u16 = 8,
+    call_size: u16 = 8,
+    /// By symbol instead, for as many as there are. A call may be of any even size, none too.
+    each_sym: []const u16 = &.{},
+    each_call: []const u16 = &.{},
 
-    pub const Ref = struct { at: u32, size: u8, m: M };
+    pub const Ref = struct { at: u32, size: u16, m: M };
 
     pub fn label(p: *Code, b: B) Error!void {
         p.labels[b] = p.n;
@@ -1575,7 +1575,7 @@ pub const Code = struct {
             if (m.op == .sym or m.op == .call) {
                 const each = if (m.op == .sym) p.each_sym else p.each_call;
                 size.* = if (m.op == .sym) p.sym_size else p.call_size;
-                if (m.aux < each.len and each[m.aux] != 0) size.* = each[m.aux];
+                if (m.aux < each.len) size.* = each[m.aux];
             } else if (isJump(m)) {
                 var near = m.*;
                 near.imm = 0;
@@ -1595,7 +1595,7 @@ pub const Code = struct {
             for (list, 0..) |*m, k| if (isJump(m)) {
                 var x = m.*;
                 x.imm = try p.far(k);
-                const size: u8 = if (p.size[k] == 2 and as.compressJump(x) != null)
+                const size: u16 = if (p.size[k] == 2 and as.compressJump(x) != null)
                     2
                 else if (m.op == .jal or (x.imm >= -4096 and x.imm < 4096))
                     4
@@ -1653,7 +1653,7 @@ test "branches reach" {
     // A loop of `n` instructions around a branch out of it, short and long.
     var m: [3000]M = undefined;
     var at: [3001]u32 = undefined;
-    var size: [3000]u8 = undefined;
+    var size: [3000]u16 = undefined;
     var bytes: [12000]u8 = undefined;
     var refs: [4]Code.Ref = undefined;
     for ([_]u32{ 1, 60, 62, 1000, 1030, 2900 }) |n| for ([_]bool{ false, true }) |short| {
@@ -1670,6 +1670,6 @@ test "branches reach" {
         const over = 4 * n + p.size[n + 1] + p.size[0];
         try std.testing.expectEqual(p.at[n + 2], over);
         try std.testing.expectEqual(p.len, over + @as(u32, if (short) 2 else 4));
-        try std.testing.expectEqual(@as(u8, if (over >= 4096) 8 else if (short and over < 256) 2 else 4), p.size[0]);
+        try std.testing.expectEqual(@as(u16, if (over >= 4096) 8 else if (short and over < 256) 2 else 4), p.size[0]);
     };
 }
