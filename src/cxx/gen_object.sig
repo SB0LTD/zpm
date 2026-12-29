@@ -24,6 +24,7 @@ const gen_stmt = @import("gen_stmt.sig");
 const layout = @import("layout.sig");
 const variadic = @import("variadic.sig");
 const atomics = @import("atomics.sig");
+const more = @import("target_more.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -41,7 +42,6 @@ const Value = lower.Value;
 const Arg = lower.Arg;
 const Global = module.Global;
 const at = lower.at;
-const u64_rep = lower.u64_rep;
 const i32_rep = lower.i32_rep;
 
 // ---- temporaries ----
@@ -130,7 +130,7 @@ fn keep(l: *Lower, e: u32) Error!void {
 /// Gives what is at `p` its first value.
 pub fn initialize(l: *Lower, e: u32, p: LVal) Error!void {
     if (e == none) return;
-    if (l.u.types.isRef(p.ty)) return l.store(.i64, p.ref, try l.address(e), false);
+    if (l.u.types.isRef(p.ty)) return l.store(l.ptr, p.ref, try l.address(e), false);
     if (l.isObject(p.ty)) return l.make(e, p.ref, p.ty.bare());
     // A constant may have its first value.
     var to = p;
@@ -173,7 +173,7 @@ fn makeAs(l: *Lower, e: u32, to: Ref, ty: Type, v: mangle.Variant) Error!void {
         // Bytes behind the value are compared with it.
         const size = try l.sizeOf(ty);
         const of = u.types.unatomic(ty).bare();
-        if (size != try l.sizeOf(of)) try l.clear(to, size);
+        if (size != try l.sizeOf(of)) try l.clear(try l.objectAt(of, to), size);
         return makeAs(l, e, to, of, v);
     }
     if (u.types.kind(ty) == .array) return makeArray(l, e, &x, to, ty);
@@ -186,13 +186,13 @@ fn makeAs(l: *Lower, e: u32, to: Ref, ty: Type, v: mangle.Variant) Error!void {
         .call => _ = try gen_expr.call(l, e, &x, to),
         .va_arg => {
             const from = try variadic.next(l, e, &x);
-            return l.copy(to, from.at, try l.sizeOf(ty));
+            return l.copy(try l.objectAt(ty, to), try l.objectAt(ty, from.at), try l.sizeOf(ty));
         },
         .cast => {
             const from = u.tree(x.a).*;
             if (x.sub == @backingInt(unit.CastKind.bit)) {
                 const r = if (l.isObject(from.ty) or from.category != .prvalue) (try l.place(x.a)).ref else try l.inMemory(from.ty, try l.expr(x.a));
-                return l.copy(to, r, try l.sizeOf(ty));
+                return l.copy(try l.objectAt(ty, to), try l.objectAt(from.ty, r), try l.sizeOf(ty));
             }
             if (from.category != .prvalue and u.types.kind(from.ty) == .atomic and u.types.unatomic(from.ty).sameBare(ty)) {
                 _ = try atomics.read(l, (try l.place(x.a)).ref, from.ty, to);
@@ -272,13 +272,13 @@ const Made = struct {
         if (!gen_unwind.on(l) or l.unwinding or !lower.needsDestroying(l.u, of)) return .{ .mark = mark };
         const x: Made = .{ .slot = try l.newSlot(8, 8), .mark = mark };
         const first = try l.addr(to);
-        try l.store(.i64, try l.slotRef(x.slot), first, false);
+        try l.store(l.ptr, try l.slotRef(x.slot), first, false);
         try gen_unwind.keepRange(l, first, x.slot, elements(l, of).of);
         return x;
     }
     /// They are there up to `r`.
     fn upTo(x: *const Made, l: *Lower, r: Ref) Error!void {
-        if (x.slot != none) try l.store(.i64, try l.slotRef(x.slot), try l.addr(r), false);
+        if (x.slot != none) try l.store(l.ptr, try l.slotRef(x.slot), try l.addr(r), false);
     }
     fn end(x: *const Made, l: *Lower) void {
         gen_unwind.finish(l, x.mark);
@@ -300,18 +300,18 @@ const Loop = struct {
 /// one at hand.
 fn begin(l: *Lower, first: V, last: V, size: u64, back: bool, owns: ?Type) Error!Loop {
     const slot = try l.newSlot(8, 8);
-    try l.store(.i64, try l.slotRef(slot), if (back) last else first, false);
+    try l.store(l.ptr, try l.slotRef(slot), if (back) last else first, false);
     const head = try l.newBlock();
     const body = try l.newBlock();
     const end = try l.newBlock();
     try l.enter(head);
-    const p = try l.load(.i64, try l.slotRef(slot), false);
-    try l.branch(try l.cmp(.ne, .i64, p, if (back) first else last), body, end, 0);
+    const p = try l.load(l.ptr, try l.slotRef(slot), false);
+    try l.branch(try l.cmp(.ne, l.ptr, p, if (back) first else last), body, end, 0);
     l.cur = body;
     var x: Loop = .{ .slot = slot, .head = head, .end = end, .size = @intCast(size), .back = back, .old = undefined, .p = p };
     if (back) {
-        x.p = try l.binc(.add, .i64, p, -x.size);
-        try l.store(.i64, try l.slotRef(slot), x.p, false);
+        x.p = try l.binc(.add, l.ptr, p, -x.size);
+        try l.store(l.ptr, try l.slotRef(slot), x.p, false);
     }
     // Temporaries are over before the next element.
     x.old = l.beginFull();
@@ -320,7 +320,7 @@ fn begin(l: *Lower, first: V, last: V, size: u64, back: bool, owns: ?Type) Error
 }
 fn finish(l: *Lower, x: *const Loop) Error!void {
     try l.endFull(x.old);
-    if (!x.back) try l.store(.i64, try l.slotRef(x.slot), try l.binc(.add, .i64, x.p, x.size), false);
+    if (!x.back) try l.store(l.ptr, try l.slotRef(x.slot), try l.binc(.add, l.ptr, x.p, x.size), false);
     try l.enter(x.head);
     l.cur = x.end;
 }
@@ -340,7 +340,7 @@ fn repeat(l: *Lower, e: u32, to: Ref, ty: Type, n: u64) Error!void {
         return done.end(l);
     }
     const first = try l.addr(to);
-    const x = try begin(l, first, try l.binc(.add, .i64, first, @intCast(n * size)), size, false, elements(l, ty).of);
+    const x = try begin(l, first, try l.binc(.add, l.ptr, first, @intCast(n * size)), size, false, elements(l, ty).of);
     try l.initialize(e, .{ .ref = .{ .p = x.p }, .ty = ty });
     try finish(l, &x);
 }
@@ -353,9 +353,10 @@ fn makeArray(l: *Lower, e: u32, x: *const Tree, to: Ref, ty: Type) Error!void {
     switch (x.op) {
         .string => {
             const n = @min(len * size, x.b + size);
-            const from = try l.add(.{ .op = .sym, .ty = .i64, .aux = try l.m.string(e) });
-            try l.copy(to, .{ .p = from }, n);
-            return l.clear(at(to, @intCast(n)), len * size - n);
+            const from = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.string(e) });
+            const loose = l.placed(to, @intCast(size));
+            try l.copy(loose, l.placed(.{ .p = from }, @intCast(size)), n);
+            return l.clear(at(loose, @intCast(n)), len * size - n);
         },
         .braced => {
             const xs = u.list(x.b);
@@ -402,9 +403,9 @@ fn makeList(l: *Lower, e: u32, x: *const Tree, to: Ref, ty: Type) Error!void {
     const fs = u.fieldsOf(class);
     if (fs.len != 2 or u.types.kind(u.decl(fs[0]).ty) != .pointer) return l.no(e, "std::initializer_list has other members than known here");
     const first = try l.addr(r.ref);
-    try l.store(.i64, (try l.field(to, fs[0])).ref, first, false);
-    const last = if (u.types.kind(u.decl(fs[1]).ty) == .pointer) try l.binc(.add, .i64, first, @intCast(xs.len * size)) else try l.con(.i64, @intCast(xs.len));
-    try l.store(.i64, (try l.field(to, fs[1])).ref, last, false);
+    try l.store(l.ptr, (try l.field(to, fs[0])).ref, first, false);
+    const last = if (u.types.kind(u.decl(fs[1]).ty) == .pointer) try l.binc(.add, l.ptr, first, @intCast(xs.len * size)) else try l.con(l.ptr, @intCast(xs.len));
+    try l.store(l.ptr, (try l.field(to, fs[1])).ref, last, false);
 }
 
 fn makeAggregate(l: *Lower, e: u32, x: *const Tree, to: Ref, ty: Type) Error!void {
@@ -453,7 +454,7 @@ fn memberDefault(l: *Lower, e: u32, d: u32, to: Ref) Error!void {
     const saved = l.this_slot;
     defer l.this_slot = saved;
     l.this_slot = try l.newSlot(8, 8);
-    try l.store(.i64, try l.slotRef(l.this_slot), try l.addr(to), false);
+    try l.store(l.ptr, try l.slotRef(l.this_slot), try l.addr(to), false);
     return l.initialize(v, try l.field(to, d));
 }
 
@@ -469,7 +470,7 @@ fn clearPlace(l: *Lower, p: LVal) Error!void {
 }
 /// Makes everything zero. `part`: of a base, whose padding may be somebody else's.
 fn clear(l: *Lower, to: Ref, ty: Type, part: bool) Error!void {
-    try l.clear(to, try extent(l, ty, part));
+    try l.clear(try l.objectAt(ty, to), try extent(l, ty, part));
     if (hasMemberPointer(l, ty)) try markNull(l, to, ty);
 }
 /// How many bytes of an object say something.
@@ -495,7 +496,7 @@ fn markNull(l: *Lower, to: Ref, ty: Type) Error!void {
     const u = l.u;
     if (!hasMemberPointer(l, ty)) return;
     switch (u.types.kind(ty)) {
-        .member_ptr => try l.store(.i64, to, try l.con(.i64, -1), false),
+        .member_ptr => try l.store(l.ptr, to, try l.con(l.ptr, -1), false),
         .array => {
             const of = u.types.node(ty).a;
             const size = try l.sizeOf(of);
@@ -519,7 +520,7 @@ fn markNull(l: *Lower, to: Ref, ty: Type) Error!void {
 
 /// Copies the bytes of a class. `part`: the object may be a base, with others in its padding.
 pub fn copyObject(l: *Lower, to: Ref, from: Ref, ty: Type, part: bool) Error!void {
-    return l.copy(to, from, try extent(l, ty, part));
+    return l.copy(try l.objectAt(ty, to), try l.objectAt(ty, from), try extent(l, ty, part));
 }
 
 /// The rest of a function that copies or moves an object, or gives a lambda as a pointer.
@@ -582,16 +583,16 @@ pub fn copier(l: *Lower, d: u32, v: mangle.Variant) Error!void {
 pub fn copyPart(l: *Lower, assigns: bool, moves: bool, to: LVal, from: LVal, v: mangle.Variant) Error!void {
     const u = l.u;
     const ty = to.ty;
-    if (u.types.isRef(ty)) return l.copy(to.ref, from.ref, 8);
+    if (u.types.isRef(ty)) return l.copy(to.ref, from.ref, l.word());
     switch (u.types.kind(ty)) {
         .array => {
             const y = elements(l, ty);
-            if (u.classType(y.of) == null) return l.copy(to.ref, from.ref, try l.sizeOf(ty));
+            if (u.classType(y.of) == null) return l.copy(try l.objectAt(ty, to.ref), try l.objectAt(ty, from.ref), try l.sizeOf(ty));
             const size = try l.sizeOf(y.of);
             const a = try l.addr(to.ref);
-            const far = try l.bin(.sub, .i64, try l.addr(from.ref), a);
-            const x = try begin(l, a, try l.binc(.add, .i64, a, @intCast(y.n * size)), size, false, if (assigns) null else y.of);
-            try copyPart(l, assigns, moves, .{ .ref = .{ .p = x.p }, .ty = y.of }, .{ .ref = .{ .p = try l.bin(.add, .i64, x.p, far) }, .ty = y.of }, .complete);
+            const far = try l.bin(.sub, l.ptr, try l.addr(from.ref), a);
+            const x = try begin(l, a, try l.binc(.add, l.ptr, a, @intCast(y.n * size)), size, false, if (assigns) null else y.of);
+            try copyPart(l, assigns, moves, .{ .ref = .{ .p = x.p }, .ty = y.of }, .{ .ref = .{ .p = try l.bin(.add, l.ptr, x.p, far) }, .ty = y.of }, .complete);
             return finish(l, &x);
         },
         .record => {
@@ -603,9 +604,9 @@ pub fn copyPart(l: *Lower, assigns: bool, moves: bool, to: LVal, from: LVal, v: 
             const fty = u.decl(f).ty;
             const params = u.types.params_of(fty);
             if (params.len != 1 or !u.types.isRef(params[0])) return l.fail("a member whose copying takes a value or more arguments is not supported here yet");
-            const arg: Arg = .{ .x = .{ .v = try l.addr(from.ref) }, .t = try l.abiRep(u64_rep, 0) };
+            const arg: Arg = .{ .x = .{ .v = try l.addr(from.ref) }, .t = try l.abiRep(l.ptrRep(), 0) };
             if (!assigns) return l.callMember(f, v, try l.addr(to.ref), &.{arg});
-            const self: Arg = .{ .x = .{ .v = try l.addr(to.ref) }, .t = try l.abiRep(u64_rep, 0) };
+            const self: Arg = .{ .x = .{ .v = try l.addr(to.ref) }, .t = try l.abiRep(l.ptrRep(), 0) };
             const r = try l.resultOf(u.types.node(fty).a);
             if (lower.needsDestroying(u, u.types.node(fty).a)) return l.fail("an assignment that returns an object to be destroyed is not supported here yet");
             const g = try l.m.functionOf(f, .plain);
@@ -630,7 +631,7 @@ pub fn destroy(l: *Lower, r: Ref, ty: Type) Error!void {
     if (l.u.types.kind(ty) != .array) return destroyAs(l, r, ty, .complete);
     const y = elements(l, ty);
     const first = try l.addr(r);
-    return destroyRange(l, first, try l.binc(.add, .i64, first, @intCast(y.n * try l.sizeOf(y.of))), y.of);
+    return destroyRange(l, first, try l.binc(.add, l.ptr, first, @intCast(y.n * try l.sizeOf(y.of))), y.of);
 }
 pub fn destroyRange(l: *Lower, first: V, last: V, of: Type) Error!void {
     const x = try begin(l, first, last, try l.sizeOf(of), true, of);
@@ -743,7 +744,7 @@ pub fn deleting(l: *Lower, d: u32) Error!void {
     u.stack.len = mark;
     if (n > 1) return l.fail("a class with several operator delete is not supported yet");
     const p = try l.this();
-    const bytes = try l.con(.i64, @intCast(z.size));
+    const bytes = try l.con(l.ptr, @intCast(z.size));
     try gen_unwind.keepMemory(l, f, p, bytes, false, z.alignment);
     try l.callMember(d, .complete, p, &.{});
     gen_unwind.finish(l, 0);
@@ -825,8 +826,9 @@ fn makeParts(l: *Lower, d: u32, v: mangle.Variant, body: u32) Error!void {
 /// The function of the library that `new` calls without a declaration.
 pub fn newName(l: *const Lower, array: bool) []const u8 {
     // The letter is that of size_t.
-    if (l.m.format == .coff) return if (array) "_Znay" else "_Znwy";
-    return if (array) "_Znam" else "_Znwm";
+    if (l.m.format == .coff and l.ptr == .i64) return if (array) "_Znay" else "_Znwy";
+    if (l.ptr == .i64 or l.m.arch == .wasm32) return if (array) "_Znam" else "_Znwm";
+    return if (array) "_Znaj" else "_Znwj";
 }
 
 /// Whether the class has an operator delete[] that wants to know the size.
@@ -849,11 +851,17 @@ fn cookieSize(l: *Lower, of: Type) Error!u64 {
     const class = u.classType(of) orelse return 0;
     if (!lower.needsDestroying(u, of) and !try sizedDelete(l, class)) return 0;
     const z = try l.measure(of);
-    return @max(if (l.abi == .apple_arm64) @as(u64, 16) else 8, z.alignment);
+    return @max(@as(u64, if (countsFirst(l)) 2 else 1) * l.word(), z.alignment);
+}
+/// ARM's way, Apple's too: the size of an element and their number are where the memory begins, not
+/// the number right before the first element.
+fn countsFirst(l: *const Lower) bool {
+    return l.abi == .apple_arm64 or l.u.target.eabi();
 }
 /// Where the number of elements is, from the first element.
 fn countPlace(l: *const Lower, cookie: u64) i64 {
-    return if (l.abi == .apple_arm64) 8 - @as(i64, @intCast(cookie)) else -8;
+    const w: i64 = l.word();
+    return if (countsFirst(l)) w - @as(i64, @intCast(cookie)) else -w;
 }
 /// `operator new(size_t, void*)`: gives back its argument.
 fn isPlacement(l: *const Lower, f: u32) bool {
@@ -876,20 +884,20 @@ pub fn new(l: *Lower, i: u32, x: *const Tree) Error!Value {
     }
     const placed = f != none and isPlacement(l, f);
     const cookie: u64 = if (array and !placed) try cookieSize(l, y.of) else 0;
-    var bytes = try l.con(.i64, @intCast(size));
+    var bytes = try l.con(l.ptr, @intCast(size));
     var n: V = none;
     if (array) {
         n = (try l.expr(x.c)).v;
-        bytes = try l.binc(.add, .i64, try gen_expr.times(l, n, size), @intCast(cookie));
+        bytes = try l.binc(.add, l.ptr, try gen_expr.times(l, n, size), @intCast(cookie));
         // Not more than there can be, nor fewer than there are values.
         const given: u64 = if (hasValues(l, x.a)) u.types.arrayLen(u.tree(x.a).ty) else 0;
-        const most = (@as(u64, std.math.maxInt(i64)) - cookie) / @max(1, size);
+        const most = (@as(u64, if (l.ptr == .i64) std.math.maxInt(i64) else std.math.maxInt(i32)) - cookie) / @max(1, size);
         const fits = if (constantOf(l, n)) |k| k >= given and k <= most else placed and given == 0;
         if (!fits) {
-            const wrong = try l.cmp(.ugt, .i64, try l.binc(.sub, .i64, n, @intCast(given)), try l.con(.i64, @intCast(most -| given)));
+            const wrong = try l.cmp(.ugt, l.ptr, try l.binc(.sub, l.ptr, n, @intCast(given)), try l.con(l.ptr, @intCast(most -| given)));
             if (f != none and !placed and u.types.node(u.decl(f).ty).flags.noexcept) {
                 // This one says that there is no memory.
-                bytes = try l.sel(.i64, wrong, try l.con(.i64, -1), bytes);
+                bytes = try l.sel(l.ptr, wrong, try l.con(l.ptr, -1), bytes);
             } else {
                 const refuse = try l.newBlock();
                 const good = try l.newBlock();
@@ -904,7 +912,7 @@ pub fn new(l: *Lower, i: u32, x: *const Tree) Error!Value {
     var may_fail = false;
     var extra: V = none;
     if (f == none) {
-        raw = (try l.callNamed(newName(l, array), u64_rep, &.{.{ .v = bytes }}, &.{u64_rep})).v;
+        raw = (try l.callNamed(newName(l, array), l.ptrRep(), &.{.{ .v = bytes }}, &.{l.ptrRep()})).v;
     } else {
         const c = u.tree(x.b).*;
         const fty = u.decl(f).ty;
@@ -930,7 +938,7 @@ pub fn new(l: *Lower, i: u32, x: *const Tree) Error!Value {
     const with = if (extra != none) extra else bytes;
     const alignment = (try l.measure(y.of)).alignment;
     if (!may_fail) {
-        const p = try l.binc(.add, .i64, raw, @intCast(cookie));
+        const p = try l.binc(.add, l.ptr, raw, @intCast(cookie));
         const mark = l.m.cleanups.len;
         if (owned) |g| try gen_unwind.keepMemory(l, g, raw, with, array, alignment);
         try fill(l, x, .{ .p = p }, ty, n, cookie);
@@ -939,13 +947,13 @@ pub fn new(l: *Lower, i: u32, x: *const Tree) Error!Value {
     }
     // Null from an operator new that does not throw is the result.
     const slot = try l.newSlot(8, 8);
-    try l.store(.i64, try l.slotRef(slot), raw, false);
+    try l.store(l.ptr, try l.slotRef(slot), raw, false);
     const yes = try l.newBlock();
     const end = try l.newBlock();
-    try l.branch(try l.cmpc(.ne, .i64, raw, 0), yes, end, 2);
+    try l.branch(try l.cmpc(.ne, l.ptr, raw, 0), yes, end, 2);
     l.cur = yes;
-    const p = try l.binc(.add, .i64, raw, @intCast(cookie));
-    try l.store(.i64, try l.slotRef(slot), p, false);
+    const p = try l.binc(.add, l.ptr, raw, @intCast(cookie));
+    try l.store(l.ptr, try l.slotRef(slot), p, false);
     l.full.conditional += 1;
     const mark = l.m.cleanups.len;
     if (owned) |g| try gen_unwind.keepMemory(l, g, raw, with, array, alignment);
@@ -953,7 +961,7 @@ pub fn new(l: *Lower, i: u32, x: *const Tree) Error!Value {
     gen_unwind.finish(l, mark);
     l.full.conditional -= 1;
     try l.enter(end);
-    return .{ .v = try l.load(.i64, try l.slotRef(slot), false) };
+    return .{ .v = try l.load(l.ptr, try l.slotRef(slot), false) };
 }
 
 /// The operator delete that takes back the memory of operator new `f` (none: the global one of the
@@ -985,7 +993,7 @@ fn matching(l: *Lower, i: u32, f: u32, of: Type, array: bool) Error!?u32 {
         for (ps[1..], qs[1..]) |a, b| {
             if (!a.sameBare(b)) break;
         } else {
-            if (ps.len != 2 or l.repOf(ps[1]) != .int or l.repOf(ps[1]).int.ty != .i64) return l.no(i, "an operator delete with these arguments, for when the object cannot be made, is not supported yet");
+            if (ps.len != 2 or l.repOf(ps[1]) != .int or l.repOf(ps[1]).int.ty != l.ptr) return l.no(i, "an operator delete with these arguments, for when the object cannot be made, is not supported yet");
             return d;
         }
     }
@@ -1022,14 +1030,14 @@ fn fillValues(l: *Lower, e: u32, to: Ref, ty: Type, n: V) Error!void {
     defer done.end(l);
     if (constantOf(l, n)) |k| if (k == count) return;
     const rest = try l.addr(at(to, @intCast(count * size)));
-    const left = try gen_expr.times(l, try l.binc(.sub, .i64, n, @intCast(count)), size);
+    const left = try gen_expr.times(l, try l.binc(.sub, l.ptr, n, @intCast(count)), size);
     if (x.c == none) {
         if (!hasMemberPointer(l, y.of)) {
-            _ = try l.callNamed("memset", .none, &.{ .{ .v = rest }, .{ .v = try l.con(.i32, 0) }, .{ .v = left } }, &.{ u64_rep, i32_rep, u64_rep });
+            _ = try l.callNamed("memset", .none, &.{ .{ .v = rest }, .{ .v = try l.con(.i32, 0) }, .{ .v = left } }, &.{ l.ptrRep(), i32_rep, l.ptrRep() });
             return;
         }
     } else if (isNothing(l, x.c)) return;
-    const loop = try begin(l, rest, try l.bin(.add, .i64, rest, left), try l.sizeOf(y.of), false, y.of);
+    const loop = try begin(l, rest, try l.bin(.add, l.ptr, rest, left), try l.sizeOf(y.of), false, y.of);
     if (x.c == none) try clear(l, .{ .p = loop.p }, y.of, false) else try l.initialize(x.c, .{ .ref = .{ .p = loop.p }, .ty = y.of });
     return finish(l, &loop);
 }
@@ -1042,20 +1050,20 @@ fn fill(l: *Lower, x: *const Tree, to: Ref, ty: Type, n: V, cookie: u64) Error!v
     const total = try gen_expr.times(l, n, y.n);
     const size = try l.sizeOf(y.of);
     if (cookie != 0) {
-        try l.store(.i64, at(to, countPlace(l, cookie)), total, false);
+        try l.store(l.ptr, at(to, countPlace(l, cookie)), total, false);
         // The size of an element stands before it.
-        if (l.abi == .apple_arm64) try l.store(.i64, at(to, -@as(i64, @intCast(cookie))), try l.con(.i64, @intCast(size)), false);
+        if (countsFirst(l)) try l.store(l.ptr, at(to, -@as(i64, @intCast(cookie))), try l.con(l.ptr, @intCast(size)), false);
     }
     if (x.a == none or isNothing(l, x.a)) return;
     if (hasValues(l, x.a)) return fillValues(l, x.a, to, ty, n);
     const bytes = try gen_expr.times(l, total, size);
     if (u.classType(y.of) == null and !hasMemberPointer(l, y.of)) {
         // The only initializer of such an array is `()`.
-        _ = try l.callNamed("memset", .none, &.{ .{ .v = try l.addr(to) }, .{ .v = try l.con(.i32, 0) }, .{ .v = bytes } }, &.{ u64_rep, i32_rep, u64_rep });
+        _ = try l.callNamed("memset", .none, &.{ .{ .v = try l.addr(to) }, .{ .v = try l.con(.i32, 0) }, .{ .v = bytes } }, &.{ l.ptrRep(), i32_rep, l.ptrRep() });
         return;
     }
     const first = try l.addr(to);
-    const loop = try begin(l, first, try l.bin(.add, .i64, first, bytes), size, false, y.of);
+    const loop = try begin(l, first, try l.bin(.add, l.ptr, first, bytes), size, false, y.of);
     if (u.classType(y.of) == null) try clear(l, .{ .p = loop.p }, y.of, false) else try l.initialize(x.a, .{ .ref = .{ .p = loop.p }, .ty = y.of });
     return finish(l, &loop);
 }
@@ -1073,7 +1081,7 @@ pub fn delete(l: *Lower, x: *const Tree) Error!void {
     const p = (try l.expr(x.a)).v;
     const yes = try l.newBlock();
     const end = try l.newBlock();
-    try l.branch(try l.cmpc(.ne, .i64, p, 0), yes, end, 0);
+    try l.branch(try l.cmpc(.ne, l.ptr, p, 0), yes, end, 0);
     l.cur = yes;
     if (open != none) {
         if (!x.flags.alt) {
@@ -1081,24 +1089,24 @@ pub fn delete(l: *Lower, x: *const Tree) Error!void {
             return l.enter(end);
         }
         // `::delete p`: the memory begins where the whole object does.
-        const t = try l.load(.i64, .{ .p = p }, false);
-        const whole = try l.bin(.add, .i64, p, try l.load(.i64, .{ .p = t, .off = -16 }, false));
+        const t = try l.load(l.ptr, .{ .p = p }, false);
+        const whole = try l.bin(.add, l.ptr, p, try l.load(l.ptr, .{ .p = t, .off = -2 * @as(i64, l.word()) }, false));
         try gen_virtual.destroy(l, open, p, false);
-        try release(l, none, whole, try l.con(.i64, 0), false, 1);
+        try release(l, none, whole, try l.con(l.ptr, 0), false, 1);
         return l.enter(end);
     }
     const cookie: u64 = if (array) try cookieSize(l, y.of) else 0;
-    var bytes = try l.con(.i64, @intCast(try l.sizeOf(ty)));
-    const raw = try l.binc(.add, .i64, p, -@as(i64, @intCast(cookie)));
+    var bytes = try l.con(l.ptr, @intCast(try l.sizeOf(ty)));
+    const raw = try l.binc(.add, l.ptr, p, -@as(i64, @intCast(cookie)));
     const alignment = (try l.measure(y.of)).alignment;
     const mark = l.m.cleanups.len;
     if (array) {
         if (cookie != 0) {
-            const n = try l.load(.i64, .{ .p = p, .off = countPlace(l, cookie) }, false);
+            const n = try l.load(l.ptr, .{ .p = p, .off = countPlace(l, cookie) }, false);
             const all = try gen_expr.times(l, n, try l.sizeOf(y.of));
-            bytes = try l.binc(.add, .i64, all, @intCast(cookie));
+            bytes = try l.binc(.add, l.ptr, all, @intCast(cookie));
             try gen_unwind.keepMemory(l, x.b, raw, bytes, array, alignment);
-            if (lower.needsDestroying(u, y.of)) try destroyRange(l, p, try l.bin(.add, .i64, p, all), y.of);
+            if (lower.needsDestroying(u, y.of)) try destroyRange(l, p, try l.bin(.add, l.ptr, p, all), y.of);
         }
     } else {
         try gen_unwind.keepMemory(l, x.b, raw, bytes, array, alignment);
@@ -1112,11 +1120,12 @@ pub fn delete(l: *Lower, x: *const Tree) Error!void {
 pub fn release(l: *Lower, f: u32, p: V, bytes: V, array: bool, alignment: u32) Error!void {
     const u = l.u;
     if (f == none) {
-        if (alignment <= 16) {
-            _ = try l.callNamed(if (array) "_ZdaPv" else "_ZdlPv", .none, &.{.{ .v = p }}, &.{u64_rep});
+        if (alignment <= more.newAlign(l.u.target)) {
+            _ = try l.callNamed(if (array) "_ZdaPv" else "_ZdlPv", .none, &.{.{ .v = p }}, &.{l.ptrRep()});
         } else {
-            const a = try l.con(.i64, alignment);
-            _ = try l.callNamed(if (array) "_ZdaPvSt11align_val_t" else "_ZdlPvSt11align_val_t", .none, &.{ .{ .v = p }, .{ .v = a } }, &.{ u64_rep, u64_rep });
+            const a = try l.con(l.ptr, alignment);
+            // std::align_val_t is a size_t.
+            _ = try l.callNamed(if (array) "_ZdaPvSt11align_val_t" else "_ZdlPvSt11align_val_t", .none, &.{ .{ .v = p }, .{ .v = a } }, &.{ l.ptrRep(), l.ptrRep() });
         }
         return;
     }
@@ -1129,7 +1138,7 @@ pub fn release(l: *Lower, f: u32, p: V, bytes: V, array: bool, alignment: u32) E
 /// Calls operator delete `f`, which takes an address and perhaps `second`.
 pub fn giveBack(l: *Lower, f: u32, p: V, second: V) Error!void {
     const ps = l.u.types.params_of(l.u.decl(f).ty);
-    const t = try l.abiRep(u64_rep, 0);
+    const t = try l.abiRep(l.ptrRep(), 0);
     const args = [_]Arg{ .{ .x = .{ .v = p }, .t = t }, .{ .x = .{ .v = second }, .t = t } };
     const g = try l.m.functionOf(f, .plain);
     l.nothrow = true;
@@ -1146,16 +1155,23 @@ fn atExit(l: *Lower, d: u32, n: u32, ty: Type, r: Ref) Error!void {
     const g = if (whole) try m.destroyerOf(d, n, ty) else try m.functionOf(try m.special(l.u.classType(ty).?, .destructor, l.loc), .complete);
     const f = try l.addr(try l.global(g));
     if (in_thread and m.format == .macho) {
-        _ = try l.callNamed("_tlv_atexit", .none, &.{ .{ .v = f }, .{ .v = try l.addr(r) } }, &.{ u64_rep, u64_rep });
+        _ = try l.callNamed("_tlv_atexit", .none, &.{ .{ .v = f }, .{ .v = try l.addr(r) } }, &.{ l.ptrRep(), l.ptrRep() });
         return;
     }
     if (m.format == .coff and !in_thread) {
-        _ = try l.callNamed("atexit", i32_rep, &.{.{ .v = f }}, &.{u64_rep});
+        _ = try l.callNamed("atexit", i32_rep, &.{.{ .v = f }}, &.{l.ptrRep()});
+        return;
+    }
+    if (l.u.target.eabi() and !in_thread) {
+        // The run-time ABI of ARM: the object comes first.
+        const link = m.u.text(try m.u.symbols.intern(try m.linkName("__dso_handle")));
+        const file = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try m.symNamed(link, false) });
+        _ = try l.callNamed("__aeabi_atexit", i32_rep, &.{ .{ .v = try l.addr(r) }, .{ .v = f }, .{ .v = file } }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep() });
         return;
     }
     const link = m.u.text(try m.u.symbols.intern(try m.linkName("__dso_handle")));
-    const file = try l.add(.{ .op = .sym, .ty = .i64, .aux = try m.symNamed(link, false) });
-    _ = try l.callNamed(if (in_thread) "__cxa_thread_atexit" else "__cxa_atexit", i32_rep, &.{ .{ .v = f }, .{ .v = try l.addr(r) }, .{ .v = file } }, &.{ u64_rep, u64_rep, u64_rep });
+    const file = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try m.symNamed(link, false) });
+    _ = try l.callNamed(if (in_thread) "__cxa_thread_atexit" else "__cxa_atexit", i32_rep, &.{ .{ .v = f }, .{ .v = try l.addr(r) }, .{ .v = file } }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep() });
 }
 /// The function `atExit` names where a destructor alone does not do.
 pub fn destroyer(l: *Lower, d: u32, n: u32, ty: Type) Error!void {
@@ -1188,8 +1204,8 @@ fn startVariable(l: *Lower, d: u32) Error!void {
 /// The function that gives the address of `d`.
 pub fn threadWrapper(l: *Lower, d: u32) Error!void {
     const u = l.u;
-    l.result = .{ .rep = u64_rep, .t = try l.abiRep(u64_rep, 0) };
-    var s: cabi.State = .init(l.abi, false);
+    l.result = .{ .rep = l.ptrRep(), .t = try l.abiRep(l.ptrRep(), 0) };
+    var s = l.newState(false);
     try l.takeResult(&s);
     const v = try l.m.variableOf(d);
     if (!v.defined) {
@@ -1198,18 +1214,18 @@ pub fn threadWrapper(l: *Lower, d: u32) Error!void {
         try l.m.need(g);
         const f = if (l.m.format == .coff)
             // No distance reaches 0 there.
-            try l.load(.i64, .{ .p = try l.add(.{ .op = .sym, .ty = .i64, .aux = try l.m.symNamed(try l.m.wordFor(g.link), false) }) }, false)
+            try l.load(l.ptr, .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.symNamed(try l.m.wordFor(g.link), false) }) }, false)
         else
             try l.addr(try l.global(g));
         const some = try l.newBlock();
         const go = try l.newBlock();
-        try l.branch(try l.cmpc(.ne, .i64, f, 0), some, go, 0);
+        try l.branch(try l.cmpc(.ne, l.ptr, f, 0), some, go, 0);
         l.cur = some;
         _ = try l.call(.{ .ptr = f }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);
         try l.enter(go);
     } else if (try l.m.isLively(d)) try beginThread(l, d);
     const r = try l.global(v);
-    return l.returnValue(.{ .v = if (u.types.isRef(u.decl(d).ty)) try l.load(.i64, r, false) else try l.addr(r) });
+    return l.returnValue(.{ .v = if (u.types.isRef(u.decl(d).ty)) try l.load(l.ptr, r, false) else try l.addr(r) });
 }
 fn beginThread(l: *Lower, d: u32) Error!void {
     const m = l.m;
@@ -1286,17 +1302,19 @@ pub fn localStatic(l: *Lower, d: u32) Error!void {
     // What the thread that made it wrote has to be seen as well.
     const seen = try l.add(.{ .op = .load, .ty = .i8, .a = try l.addr(guard), .flags = .{ .@"volatile" = true, .ordered = true } });
     _ = try l.add(.{ .op = .fence });
-    try l.branch(try l.cmpc(.ne, .i8, seen, 0), end, slow, 2);
+    // ARM promises only the lowest bit.
+    const ready = if (l.u.target.eabi()) try l.binc(.@"and", .i8, seen, 1) else seen;
+    try l.branch(try l.cmpc(.ne, .i8, ready, 0), end, slow, 2);
     l.cur = slow;
     const p: Value = .{ .v = try l.addr(guard) };
-    const mine = (try l.callNamed("__cxa_guard_acquire", i32_rep, &.{p}, &.{u64_rep})).v;
+    const mine = (try l.callNamed("__cxa_guard_acquire", i32_rep, &.{p}, &.{l.ptrRep()})).v;
     try l.branch(try l.cmpc(.ne, .i32, mine, 0), first, end, 0);
     l.cur = first;
     const mark = l.m.cleanups.len;
     try gen_unwind.keepGuard(l, p.v);
     try startVariable(l, d);
     gen_unwind.finish(l, mark);
-    _ = try l.callNamed("__cxa_guard_release", .none, &.{p}, &.{u64_rep});
+    _ = try l.callNamed("__cxa_guard_release", .none, &.{p}, &.{l.ptrRep()});
     return l.enter(end);
 }
 
@@ -1310,12 +1328,12 @@ pub fn invoker(l: *Lower, d: u32) Error!void {
     const params = u.paramsOf(d);
     const args = try l.m.work.take(Arg, params.len + 1);
     const self = try l.temp(1, 1);
-    args[0] = .{ .x = .{ .v = try l.addr(self) }, .t = try l.abiRep(u64_rep, 0) };
+    args[0] = .{ .x = .{ .v = try l.addr(self) }, .t = try l.abiRep(l.ptrRep(), 0) };
     for (params, args[1..]) |p, *a| {
         const r = try l.localRef(p) orelse return error.Unsupported;
         a.* = try gen_expr.passed(l, u.decl(p).ty, r);
     }
-    const into: ?Ref = if (l.ret.kind == .pointer) .{ .p = try l.load(.i64, try l.slotRef(l.ret_slot), false) } else null;
+    const into: ?Ref = if (l.ret.kind == .pointer) .{ .p = try l.load(l.ptr, try l.slotRef(l.ret_slot), false) } else null;
     const x = try l.call(.{ .sym = try l.m.calleeOf(g) }, u.types.node(u.decl(d).ty).flags.variadic, l.result.rep, l.result.t, args, g.noreturn_, into);
     return l.returnValue(if (into != null) .none else x);
 }

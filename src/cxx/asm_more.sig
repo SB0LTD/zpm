@@ -1,0 +1,267 @@
+//! @zpm/cxx: what `asm` statements have to know of the processors besides x86-64 and ARM64: the
+//! names of their registers, which an operand may be given, and what the letters of a constraint
+//! mean there (src/assembler/constraints.sig knows those). As in cfront/inline_asm.sig in Sig.
+
+const std = @import("std");
+const opt = @import("opt");
+const assembler = @import("assembler");
+const target = @import("target.sig");
+
+const constraints = assembler.constraints;
+const Arch = target.Target.Arch;
+const Loc = opt.ir.Loc;
+const eql = std.mem.eql;
+
+pub const Immediate = constraints.Immediate;
+
+/// The assembler's name for the processor.
+pub fn archOf(a: Arch) ?assembler.Arch {
+    return switch (a) {
+        .x86_64 => .x86_64,
+        .aarch64 => .aarch64,
+        .x86 => .x86,
+        .arm => .arm,
+        .thumb => .thumb,
+        .riscv64 => .riscv64,
+        .riscv32 => .riscv32,
+        .loongarch64 => .loongarch64,
+        .mips => .mips,
+        .mipsel => .mipsel,
+        .mips64 => .mips64,
+        .mips64el => .mips64el,
+        .powerpc => .powerpc,
+        .powerpc64 => .powerpc64,
+        .powerpc64le => .powerpc64le,
+        .s390x => .s390x,
+        .sparc => .sparc,
+        .sparc64 => .sparc64,
+        .m68k => .m68k,
+        .wasm32 => null,
+    };
+}
+
+/// The processors that `letters`, `general` and the texts below know.
+pub fn isKnown(a: Arch) bool {
+    return switch (a) {
+        .x86, .arm, .thumb, .riscv64, .riscv32, .loongarch64, .mips, .mipsel, .mips64, .mips64el, .powerpc, .powerpc64, .powerpc64le => true,
+        else => false,
+    };
+}
+
+const x86_names = [_][]const u8{ "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi" };
+
+/// The register as an operand has it. `buf` has the text.
+pub fn regName(a: Arch, loc: u32, buf: *[8]u8) error{Unsupported}![]const u8 {
+    const x: Loc = @bitCast(loc);
+    const gp = x.kind == .gp;
+    return switch (a) {
+        .x86 => if (gp) (if (x.n < 8) x86_names[x.n] else error.Unsupported) else print(buf, "xmm{d}", .{x.n}),
+        .arm, .thumb => print(buf, "{c}{d}", .{ @as(u8, if (gp) 'r' else 'd'), x.n }),
+        .riscv64, .riscv32 => print(buf, "{c}{d}", .{ @as(u8, if (gp) 'x' else 'f'), x.n }),
+        .loongarch64 => print(buf, "${c}{d}", .{ @as(u8, if (gp) 'r' else 'f'), x.n }),
+        .mips, .mipsel, .mips64, .mips64el => if (gp) print(buf, "${d}", .{x.n}) else print(buf, "$f{d}", .{x.n}),
+        // A plain number: the instruction says which kind.
+        .powerpc, .powerpc64, .powerpc64le => print(buf, "{d}", .{x.n}),
+        else => error.Unsupported,
+    };
+}
+fn print(buf: *[8]u8, comptime fmt: []const u8, args: anytype) error{Unsupported}![]const u8 {
+    return std.fmt.bufPrint(buf, fmt, args) catch error.Unsupported;
+}
+
+/// `size` bytes of a register, or all of it if that is no float, to memory whose address is in
+/// another; or null where nobody knows how.
+pub fn storeText(a: Arch, loc: u32, size: u32, to: u32, buf: *[48]u8) error{Unsupported}![]const u8 {
+    const vec = @as(Loc, @bitCast(loc)).kind != .gp;
+    const small = size == 4;
+    var names: [2][8]u8 = undefined;
+    const from = try regName(a, loc, &names[0]);
+    const p = try regName(a, to, &names[1]);
+    return switch (a) {
+        .x86 => std.fmt.bufPrint(buf, "\t{s} %{s}, (%{s})\n", .{ if (vec) "movups" else "movl", from, p }),
+        .arm, .thumb => std.fmt.bufPrint(buf, "\t{s} {s}, [{s}]\n", .{ if (vec) "vstr" else "str", from, p }),
+        .riscv64, .riscv32 => std.fmt.bufPrint(buf, "\t{s} {s}, 0({s})\n", .{ if (vec) (if (small) "fsw" else "fsd") else if (a == .riscv64) "sd" else "sw", from, p }),
+        .loongarch64 => std.fmt.bufPrint(buf, "\t{s} {s}, {s}, 0\n", .{ if (vec) (if (small) "fst.s" else "fst.d") else "st.d", from, p }),
+        .mips, .mipsel, .mips64, .mips64el => std.fmt.bufPrint(buf, "\t{s} {s}, 0({s})\n", .{ if (vec) (if (small) "swc1" else "sdc1") else if (a.word() == 8) "sd" else "sw", from, p }),
+        .powerpc, .powerpc64, .powerpc64le => std.fmt.bufPrint(buf, "\t{s} {s}, 0({s})\n", .{ if (vec) (if (small) "stfs" else "stfd") else if (a.word() == 8) "std" else "stw", from, p }),
+        else => return error.Unsupported,
+    } catch error.Unsupported;
+}
+
+/// The registers that point at the frame and the stack.
+pub fn pointers(a: Arch) struct { frame: u32, stack: u32 } {
+    return switch (a) {
+        .x86_64, .x86 => .{ .frame = 5, .stack = 4 },
+        .aarch64 => .{ .frame = 29, .stack = 31 },
+        .arm => .{ .frame = 11, .stack = 13 },
+        .thumb => .{ .frame = 7, .stack = 13 },
+        .riscv64, .riscv32 => .{ .frame = 8, .stack = 2 },
+        .loongarch64 => .{ .frame = 22, .stack = 3 },
+        .mips, .mipsel, .mips64, .mips64el => .{ .frame = 30, .stack = 29 },
+        .powerpc, .powerpc64, .powerpc64le => .{ .frame = 31, .stack = 1 },
+        .s390x => .{ .frame = 11, .stack = 15 },
+        .sparc, .sparc64 => .{ .frame = 30, .stack = 14 },
+        .m68k => .{ .frame = 14, .stack = 15 },
+        .wasm32 => .{ .frame = 0, .stack = 0 },
+    };
+}
+
+/// Registers the code generator changes between instructions: no value may be there when the text
+/// of an `asm` begins or ends.
+pub fn passing(a: Arch, loc: u32) bool {
+    const x: Loc = @bitCast(loc);
+    const n = x.n;
+    if (x.kind == .gp) return switch (a) {
+        .arm, .thumb => n == 12 or n == 14,
+        .riscv64, .riscv32 => n == 1 or (n >= 5 and n <= 7),
+        .loongarch64 => n == 1 or (n >= 18 and n <= 20),
+        .mips, .mipsel, .mips64, .mips64el => n <= 1 or n == 15 or (n >= 24 and n <= 28) or n == 31,
+        .powerpc, .powerpc64, .powerpc64le => n == 0 or n == 2 or (n >= 11 and n <= 13),
+        else => false,
+    };
+    return switch (a) {
+        .x86 => n >= 6,
+        .riscv64, .riscv32 => n >= 30,
+        .loongarch64 => n == 22 or n == 23,
+        .mips, .mipsel, .mips64, .mips64el => n == 8 or n == 10,
+        .powerpc, .powerpc64, .powerpc64le => n == 0,
+        else => false,
+    };
+}
+
+/// Registers an operand may be given where the constraint names none: not the stack and frame
+/// pointers, and not those the code generator uses between instructions.
+pub fn general(a: Arch) u32 {
+    return switch (a) {
+        .x86 => 0xcf,
+        // Without r7, r8 and r11: pointers to the frame.
+        .arm, .thumb => 0x067f,
+        .riscv64, .riscv32 => 0xffff_fc00,
+        .loongarch64 => 0xff03_fff0,
+        .mips, .mipsel, .mips64, .mips64el => 0x007f_7ffc,
+        .powerpc, .powerpc64, .powerpc64le => 0x5fff_c7f8,
+        else => 0,
+    };
+}
+pub fn vectors(a: Arch) u32 {
+    return switch (a) {
+        .x86 => 0x3f,
+        .arm, .thumb => 0xffff,
+        .riscv64, .riscv32 => 0x3fff_ffff,
+        .loongarch64 => 0xff3f_ffff,
+        .mips, .mipsel => 0x5555_5055,
+        .mips64, .mips64el => 0xffff_faff,
+        .powerpc, .powerpc64, .powerpc64le => 0xffff_fffe,
+        else => 0,
+    };
+}
+
+pub const Named = union(enum) { loc: u32, nothing };
+
+/// A register by any of its names, without the `%` in front.
+pub fn named(a: Arch, name: []const u8) ?Named {
+    for ([_][]const u8{ "vl", "vtype", "vxsat", "fflags", "frm", "fcsr" }) |x| if (eql(u8, name, x)) return .nothing;
+    if (a == .loongarch64 and std.mem.startsWith(u8, name, "$fcc")) return .nothing;
+    if (a.isMips()) {
+        const rest = if (name.len > 0 and name[0] == '$') name[1..] else name;
+        if (eql(u8, rest, "hi") or eql(u8, rest, "lo") or std.mem.startsWith(u8, rest, "fcc") or std.mem.startsWith(u8, rest, "ac")) return .nothing;
+    }
+    if (a.isPpc()) {
+        for ([_][]const u8{ "cr0", "cr1", "cr5", "cr6", "cr7", "ctr", "lr", "xer", "ca", "fpscr", "vscr" }) |x| if (eql(u8, name, x)) return .nothing;
+        // Of the vector registers only those that no function has to give back.
+        if (name.len > 1 and name[0] == 'v') if (std.fmt.parseInt(u32, name[1..], 10)) |n| {
+            return if (n < 20) .nothing else null;
+        } else |_| {};
+    }
+    if (a.isArm()) {
+        if (eql(u8, name, "fp")) return .{ .loc = Loc.gp(11) };
+        // Two single ones in each of the first 16 double ones.
+        if (name.len > 1 and (name[0] == 's' or name[0] == 'd')) {
+            const n = std.fmt.parseInt(u32, name[1..], 10) catch 99;
+            if (n < 32 and name[0] == 's') return .{ .loc = Loc.sse(n / 2) };
+            if (n >= 16 and n < 32) return .nothing;
+        }
+    }
+    const own = archOf(a) orelse return null;
+    var found = constraints.byName(name, own);
+    if (found == null and a == .loongarch64 and name.len > 0 and name.len < 8 and name[0] != '$') {
+        // LoongArch names them with a sign and without.
+        var buf: [8]u8 = undefined;
+        buf[0] = '$';
+        @memcpy(buf[1..][0..name.len], name);
+        found = constraints.byName(buf[0 .. name.len + 1], own);
+    }
+    const x = found orelse return null;
+    if (x.general != 0) return .{ .loc = Loc.gp(@ctz(x.general)) };
+    // Two registers for one double.
+    if ((a == .mips or a == .mipsel) and x.vector != 0) return .{ .loc = Loc.sse(@ctz(x.vector) & ~@as(u32, 1)) };
+    if (x.vector != 0) return .{ .loc = Loc.sse(@ctz(x.vector)) };
+    // No value stays on the x87 stack between two steps of a function.
+    return .nothing;
+}
+
+/// What the first alternative of a constraint allows.
+pub const Letters = struct {
+    gp: u32,
+    sse: u32,
+    mem: bool,
+    imm: bool,
+    form: Immediate,
+    lo: i64 = std.math.minInt(i64),
+    hi: i64 = std.math.maxInt(i64),
+    both: bool,
+    tied: ?u32,
+};
+/// Or null for one that is not supported.
+pub fn letters(a: Arch, text: []const u8) ?Letters {
+    const own = archOf(a) orelse return null;
+    // edx:eax
+    if (a == .x86 and std.mem.findScalar(u8, text, 'A') != null) return null;
+    var diag: assembler.Diag = .{};
+    const c = constraints.parse(text, own, &diag) catch return null;
+    if (c.flag.len != 0 or c.named.len != 0) return null;
+    const x = c.alternatives()[0];
+    const r = x.registers;
+    if (r.mmx != 0 or r.mask != 0 or r.x87 != 0) return null;
+    var w: Letters = .{
+        .gp = if (@popCount(r.general) > 1) r.general & general(a) else r.general,
+        .sse = if (@popCount(r.vector) > 1) r.vector & vectors(a) else r.vector,
+        .mem = x.memory,
+        .imm = x.immediate != null or x.symbol,
+        .form = x.immediate orelse .any,
+        .both = c.inout,
+        .tied = if (c.tied) |t| t else null,
+    };
+    switch (w.form) {
+        .range => |y| {
+            w.lo = y.min;
+            w.hi = y.max;
+        },
+        else => {},
+    }
+    return w;
+}
+
+const testing = std.testing;
+
+test "registers of the other processors" {
+    var buf: [8]u8 = undefined;
+    try testing.expectEqualStrings("eax", try regName(.x86, Loc.gp(0), &buf));
+    try testing.expectEqualStrings("d8", try regName(.arm, Loc.sse(8), &buf));
+    try testing.expectEqualStrings("$r4", try regName(.loongarch64, Loc.gp(4), &buf));
+    try testing.expectEqual(Named{ .loc = Loc.gp(17) }, named(.riscv64, "a7").?);
+    try testing.expectEqual(Named{ .loc = Loc.gp(11) }, named(.loongarch64, "$a7").?);
+    try testing.expectEqual(Named{ .loc = Loc.gp(7) }, named(.arm, "r7").?);
+    try testing.expectEqual(Named{ .loc = Loc.gp(3) }, named(.x86, "ebx").?);
+    try testing.expectEqual(null, named(.riscv64, "q9"));
+}
+
+test "letters of the other processors" {
+    try testing.expectEqual(@as(u32, 1), letters(.x86, "=a").?.gp);
+    try testing.expectEqual(@as(u32, 0xcf), letters(.x86, "r").?.gp);
+    try testing.expectEqual(null, letters(.x86, "=A"));
+    const i = letters(.riscv64, "rI").?;
+    try testing.expect(i.imm and i.gp == 0xffff_fc00);
+    try testing.expect(letters(.loongarch64, "=m").?.mem);
+    try testing.expect(letters(.thumb, "+r").?.both);
+}

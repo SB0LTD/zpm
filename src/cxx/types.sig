@@ -554,19 +554,24 @@ pub const Types = struct {
             .wchar => s.target.wcharSize(),
             .char32, .int, .uint, .float => 4,
             .long, .ulong => s.target.longSize(),
-            .llong, .ullong, .double, .pointer, .lref, .rref, .nullptr => 8,
+            .llong, .ullong, .double => return .{ .size = 8, .alignment = s.target.wideAlign() },
+            .pointer, .lref, .rref, .nullptr => s.target.word(),
             .int128, .uint128, .float128 => 16,
-            .ldouble => if (s.target.longDoubleBits() == 64) 8 else 16,
-            .member_ptr => return .{ .size = if (s.kind(s.node(t).a) == .func) 16 else 8, .alignment = 8 },
+            .ldouble => {
+                const z = s.target.longDoubleSize();
+                return .{ .size = z.size, .alignment = z.alignment };
+            },
+            .member_ptr => {
+                const w = s.target.word();
+                return .{ .size = if (s.kind(s.node(t).a) == .func) 2 * w else w, .alignment = w };
+            },
             .bitint => {
                 const bits = s.node(t).b;
-                if (bits > 64) {
-                    // x86-64 aligns by words, AAPCS64 by 16 bytes.
-                    if (s.target.arch == .x86_64) return .{ .size = std.mem.alignForward(u64, (bits + 7) / 8, 8), .alignment = 8 };
-                    return .{ .size = std.mem.alignForward(u64, (bits + 7) / 8, 16), .alignment = 16 };
-                }
+                // x86-64 aligns the long ones by words, AAPCS64 by 16 bytes.
+                const most = s.target.bitIntAlign();
+                if (bits > 64) return .{ .size = std.mem.alignForward(u64, (bits + 7) / 8, most[0]), .alignment = most[0] };
                 const z = std.math.ceilPowerOfTwo(u32, (bits + 7) / 8) catch return null;
-                return .{ .size = z, .alignment = z };
+                return .{ .size = z, .alignment = @min(z, most[1]) };
             },
             .vector => {
                 const e = s.scalarSize(s.node(t).a) orelse return null;
@@ -574,16 +579,31 @@ pub const Types = struct {
                 // Of bool: one bit for each.
                 const bytes = if (s.kind(s.node(t).a) == .bool) (@as(u64, count) + 7) / 8 else e.size * count;
                 const z = std.math.ceilPowerOfTwo(u64, bytes) catch return null;
-                return .{ .size = z, .alignment = @intCast(z) };
+                return .{ .size = z, .alignment = @intCast(@min(z, s.target.vectorAlign())) };
             },
             .complex, .atomic => {
                 const e = s.scalarSize(s.node(t).a) orelse return null;
-                if (s.kind(t) == .atomic) return .{ .size = e.size, .alignment = @intCast(@max(e.alignment, if (e.size <= 16 and std.math.isPowerOfTwo(e.size)) e.size else 1)) };
+                if (s.kind(t) == .atomic) return .{ .size = e.size, .alignment = @intCast(@max(e.alignment, if (e.size <= s.target.atomicAlign() and std.math.isPowerOfTwo(e.size)) e.size else 1)) };
                 return .{ .size = 2 * e.size, .alignment = e.alignment };
             },
             else => return null,
         };
         return .{ .size = n, .alignment = n };
+    }
+    /// The type of sizes, and with a sign that of differences.
+    pub fn sizeType(s: *const Types) Type {
+        return .basic(switch (s.target.sizeWord()) {
+            .int => .uint,
+            .long => .ulong,
+            .llong => .ullong,
+        });
+    }
+    pub fn differenceType(s: *const Types) Type {
+        return .basic(switch (s.target.sizeWord()) {
+            .int => .int,
+            .long => .long,
+            .llong => .llong,
+        });
     }
     /// Bits of an integer's value.
     pub fn intBits(s: *const Types, t: Type) u32 {

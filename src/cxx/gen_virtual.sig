@@ -25,15 +25,13 @@ const Ref = lower.Ref;
 const Arg = lower.Arg;
 const Rep = lower.Rep;
 const at = lower.at;
-const u64_rep = lower.u64_rep;
-const i64_rep = lower.i64_rep;
 
 // ---- calls ----
 
 /// The address in word `n` of the vtable of the object at `o`.
 pub fn functionAt(l: *Lower, o: V, n: u32) Error!V {
-    const t = try l.load(.i64, .{ .p = o }, false);
-    return l.load(.i64, .{ .p = t, .off = 8 * @as(i64, n) }, false);
+    const t = try l.load(l.ptr, .{ .p = o }, false);
+    return l.load(l.ptr, l.wordAt(.{ .p = t }, n), false);
 }
 
 /// Whether a call of `f` has to look which function it ends in.
@@ -46,8 +44,8 @@ pub fn isOpen(u: *const unit.Unit, f: u32) bool {
 pub fn destroy(l: *Lower, f: u32, o: V, free: bool) Error!void {
     const n = try vtable.slotOf(l.p, f) + @intFromBool(free);
     const to = try functionAt(l, o, n);
-    const rep: Rep = if (l.returnsThis(f)) u64_rep else .none;
-    const args = [_]Arg{.{ .x = .{ .v = o }, .t = try l.abiRep(u64_rep, 0) }};
+    const rep: Rep = if (l.returnsThis(f)) l.ptrRep() else .none;
+    const args = [_]Arg{.{ .x = .{ .v = o }, .t = try l.abiRep(l.ptrRep(), 0) }};
     l.nothrow = try gen_unwind.isQuiet(l, f, .basic(.void));
     _ = try l.call(.{ .ptr = to }, false, rep, try l.abiRep(rep, 0), &args, false, null);
 }
@@ -69,8 +67,8 @@ pub fn related(l: *Lower, r: Ref, from: u32, to: u32) Error!Ref {
 pub fn virtualBase(l: *Lower, r: Ref, d: u32, v: u32) Error!Ref {
     const place = try vtable.basePlace(l.p, d, v);
     const o = try l.addr(r);
-    const t = try l.load(.i64, .{ .p = o }, false);
-    return .{ .p = try l.bin(.add, .i64, o, try l.load(.i64, .{ .p = t, .off = place }, false)) };
+    const t = try l.load(l.ptr, .{ .p = o }, false);
+    return .{ .p = try l.bin(.add, l.ptr, o, try l.load(l.ptr, .{ .p = t, .off = place }, false)) };
 }
 
 /// The two classes when a pointer to one becomes one to the other and has to be another address.
@@ -90,7 +88,7 @@ pub fn relatedPointer(l: *Lower, p: V, from: u32, to: u32, never_null: bool) Err
     const q = try layout.findBase(l.u, from, to);
     if (q == null or q.?.through == none) {
         const r = try related(l, .{ .p = p }, from, to);
-        return l.sel(.i64, try l.cmpc(.eq, .i64, p, 0), try l.con(.i64, 0), try l.addr(r));
+        return l.sel(l.ptr, try l.cmpc(.eq, l.ptr, p, 0), try l.con(l.ptr, 0), try l.addr(r));
     }
     // Nothing can be read from it before it is known not to be null.
     const x = try maybe(l, p);
@@ -104,19 +102,19 @@ const Maybe = struct {
     done: opt.ir.B,
 
     fn give(x: *const Maybe, l: *Lower, v: V) Error!void {
-        try l.store(.i64, try l.slotRef(x.slot), v, false);
+        try l.store(l.ptr, try l.slotRef(x.slot), v, false);
     }
     fn end(x: *const Maybe, l: *Lower) Error!V {
         try l.enter(x.done);
-        return l.load(.i64, try l.slotRef(x.slot), false);
+        return l.load(l.ptr, try l.slotRef(x.slot), false);
     }
 };
 fn maybe(l: *Lower, p: V) Error!Maybe {
     const slot = try l.newSlot(8, 8);
-    try l.store(.i64, try l.slotRef(slot), try l.con(.i64, 0), false);
+    try l.store(l.ptr, try l.slotRef(slot), try l.con(l.ptr, 0), false);
     const yes = try l.newBlock();
     const done = try l.newBlock();
-    try l.branch(try l.cmpc(.ne, .i64, p, 0), yes, done, 0);
+    try l.branch(try l.cmpc(.ne, l.ptr, p, 0), yes, done, 0);
     l.cur = yes;
     return .{ .slot = slot, .done = done };
 }
@@ -137,8 +135,8 @@ pub fn takesVtt(l: *Lower, f: u32, v: mangle.Variant) Error!bool {
 
 /// The VTT for the base that `Lower.part` was set for.
 pub fn vttFor(l: *Lower) Error!V {
-    const off = 8 * @as(i64, l.part);
-    if (l.vtt_slot != none) return l.binc(.add, .i64, try l.load(.i64, try l.slotRef(l.vtt_slot), false), off);
+    const off = @as(i64, l.word()) * l.part;
+    if (l.vtt_slot != none) return l.binc(.add, l.ptr, try l.load(l.ptr, try l.slotRef(l.vtt_slot), false), off);
     const f = l.g.decl;
     const d = (if (f == none) null else l.u.memberOf(f)) orelse return l.fail("a base with virtual bases cannot be made here");
     return l.addr(at(try l.global(try tables.vttOf(l.m, d)), off));
@@ -170,14 +168,14 @@ pub fn setPointers(l: *Lower, d: u32, v: mangle.Variant) Error!void {
         var value: V = undefined;
         if (is_part and (x.through != none or u.classOf(x.class).nvbases != 0)) {
             const n = t.?.indexOf(x.class, x.at) orelse return l.fail(odd);
-            value = try l.load(.i64, .{ .p = try l.load(.i64, try l.slotRef(l.vtt_slot), false), .off = 8 * @as(i64, n) }, false);
+            value = try l.load(l.ptr, .{ .p = try l.load(l.ptr, try l.slotRef(l.vtt_slot), false), .off = @as(i64, l.word()) * n }, false);
         } else {
             const point = g.pointOf(x.at) orelse return l.fail(odd);
             value = try l.addr(at(try l.global(try tables.vtableOf(l.m, d)), point));
         }
         // The first is the object's own: with it the way to the others is known.
         const r = if (is_part and x.through != none) at(try virtualBase(l, self, d, x.through), @intCast(x.offset)) else at(self, @intCast(x.at));
-        try l.store(.i64, r, value, false);
+        try l.store(l.ptr, r, value, false);
     }
 }
 
@@ -201,13 +199,13 @@ pub fn typeId(l: *Lower, x: *const Tree) Error!Ref {
     if (y.op == .unary and y.sub == @backingInt(lex.Kind.star)) {
         const bad = try l.newBlock();
         const good = try l.newBlock();
-        try l.branch(try l.cmpc(.eq, .i64, o, 0), bad, good, 1);
+        try l.branch(try l.cmpc(.eq, l.ptr, o, 0), bad, good, 1);
         l.cur = bad;
         try fails(l, "__cxa_bad_typeid");
         try l.enter(good);
     }
-    const t = try l.load(.i64, .{ .p = o }, false);
-    return .{ .p = try l.load(.i64, .{ .p = t, .off = -8 }, false) };
+    const t = try l.load(l.ptr, .{ .p = o }, false);
+    return .{ .p = try l.load(l.ptr, .{ .p = t, .off = -@as(i64, l.word()) }, false) };
 }
 /// Calls a function of the library that throws.
 fn fails(l: *Lower, name: []const u8) Error!void {
@@ -226,7 +224,7 @@ pub fn dynamicCast(l: *Lower, x: *const Tree) Error!V {
         const r = try search(l, o, from, to);
         const bad = try l.newBlock();
         const good = try l.newBlock();
-        try l.branch(try l.cmpc(.eq, .i64, r, 0), bad, good, 1);
+        try l.branch(try l.cmpc(.eq, l.ptr, r, 0), bad, good, 1);
         l.cur = bad;
         try fails(l, "__cxa_bad_cast");
         try l.enter(good);
@@ -235,15 +233,15 @@ pub fn dynamicCast(l: *Lower, x: *const Tree) Error!V {
     const m = try maybe(l, o);
     if (t.kind(to) == .void) {
         // The start of the whole object.
-        const table = try l.load(.i64, .{ .p = o }, false);
-        try m.give(l, try l.bin(.add, .i64, o, try l.load(.i64, .{ .p = table, .off = -16 }, false)));
+        const table = try l.load(l.ptr, .{ .p = o }, false);
+        try m.give(l, try l.bin(.add, l.ptr, o, try l.load(l.ptr, .{ .p = table, .off = -2 * @as(i64, l.word()) }, false)));
     } else try m.give(l, try search(l, o, from, to));
     return m.end(l);
 }
 fn search(l: *Lower, o: V, from: Type, to: Type) Error!V {
     const u = l.u;
-    const hint = try l.con(.i64, try tables.hintOf(u, u.classType(from).?, u.classType(to).?));
-    return (try l.callNamed("__dynamic_cast", u64_rep, &.{ .{ .v = o }, .{ .v = try infoOf(l, from) }, .{ .v = try infoOf(l, to) }, .{ .v = hint } }, &.{ u64_rep, u64_rep, u64_rep, i64_rep })).v;
+    const hint = try l.con(l.ptr, try tables.hintOf(u, u.classType(from).?, u.classType(to).?));
+    return (try l.callNamed("__dynamic_cast", l.ptrRep(), &.{ .{ .v = o }, .{ .v = try infoOf(l, from) }, .{ .v = try infoOf(l, to) }, .{ .v = hint } }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), .{ .int = l.ptrDiff() } })).v;
 }
 
 // ---- thunks ----
@@ -259,14 +257,14 @@ pub fn thunk(l: *Lower) Error!void {
     const params = u.paramsOf(d);
     const args = try l.m.work.take(Arg, params.len + 1);
     var o = try l.this();
-    if (g.this.fixed != 0) o = try l.binc(.add, .i64, o, g.this.fixed);
+    if (g.this.fixed != 0) o = try l.binc(.add, l.ptr, o, g.this.fixed);
     if (g.this.vcall != 0) o = try byTable(l, o, g.this.vcall);
-    args[0] = .{ .x = .{ .v = o }, .t = try l.abiRep(u64_rep, 0) };
+    args[0] = .{ .x = .{ .v = o }, .t = try l.abiRep(l.ptrRep(), 0) };
     for (params, args[1..]) |p, *a| {
         const r = try l.localRef(p) orelse return error.Unsupported;
         a.* = try gen_expr.passed(l, u.decl(p).ty, r);
     }
-    const into: ?Ref = if (l.ret.kind == .pointer) .{ .p = try l.load(.i64, try l.slotRef(l.ret_slot), false) } else null;
+    const into: ?Ref = if (l.ret.kind == .pointer) .{ .p = try l.load(l.ptr, try l.slotRef(l.ret_slot), false) } else null;
     const x = try l.call(.{ .sym = try l.m.calleeOf(f) }, false, l.result.rep, l.result.t, args, f.noreturn_, into);
     const r = g.result orelse return l.returnValue(if (into != null) .none else x);
     if (x != .v) return error.Unsupported;
@@ -277,10 +275,10 @@ pub fn thunk(l: *Lower) Error!void {
 }
 /// `o` moved by what its vtable says at `place`.
 fn byTable(l: *Lower, o: V, place: i64) Error!V {
-    const t = try l.load(.i64, .{ .p = o }, false);
-    return l.bin(.add, .i64, o, try l.load(.i64, .{ .p = t, .off = place }, false));
+    const t = try l.load(l.ptr, .{ .p = o }, false);
+    return l.bin(.add, l.ptr, o, try l.load(l.ptr, .{ .p = t, .off = place }, false));
 }
 fn moved(l: *Lower, p: V, r: vtable.Adjust) Error!V {
     const q = if (r.vcall != 0) try byTable(l, p, r.vcall) else p;
-    return if (r.fixed != 0) l.binc(.add, .i64, q, r.fixed) else q;
+    return if (r.fixed != 0) l.binc(.add, l.ptr, q, r.fixed) else q;
 }

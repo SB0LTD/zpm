@@ -394,7 +394,7 @@ fn oneVariable(l: *Lower, d: u32) Error!void {
     if (x.flags.constexpr and x.x != none and u.types.kind(x.ty) == .array and !lower.needsDestroying(u, x.ty)) {
         // Its value is known as bytes.
         const from = try l.global(try l.m.objectOf(x.x));
-        return l.copy(try l.slotRef(slot), from, z.size);
+        return l.copy(l.placed(try l.slotRef(slot), z.alignment), l.placed(from, z.alignment), z.size);
     }
     if (x.init != none) try begin(l, d, slot);
     return l.atEnd(slot, x.ty, d);
@@ -423,7 +423,7 @@ fn returnStatement(l: *Lower, x: *const Tree) Error!void {
         } else if (l.isObject(l.ret_ty)) {
             if (l.ret.kind == .pointer) {
                 // It is made where the caller wants it.
-                const to = try l.load(.i64, try l.slotRef(l.ret_slot), false);
+                const to = try l.load(l.ptr, try l.slotRef(l.ret_slot), false);
                 try l.make(x.a, .{ .p = to }, l.ret_ty.bare());
             } else {
                 const to = try l.tempFor(l.ret_ty);

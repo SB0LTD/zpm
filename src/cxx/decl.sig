@@ -556,6 +556,7 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
             .kw___complex__ => b.complex = true,
             .kw_void, .kw_bool, .kw_char, .kw_char8_t, .kw_char16_t, .kw_char32_t, .kw_wchar_t, .kw_int, .kw_float, .kw_double, .kw___int128, .kw___float128, .kw__Float16 => {
                 if (b.kind != null or s.ty != types.no_type) return p.fail("two types in one declaration");
+                if (k == .kw___int128 and !p.u.target.hasInt128()) return p.fail("__int128 is not supported on this processor");
                 b.kind = switch (k) {
                     .kw_void => .void,
                     .kw_bool => .bool,
@@ -1350,10 +1351,10 @@ fn inBlock(p: *const Parser) bool {
 pub fn translationUnit(p: *Parser) Error!void {
     try variadic.declare(p);
     // Clang knows these two without a header.
-    for ([_][]const u8{ "__int128_t", "__uint128_t" }, [_]types.Kind{ .int128, .uint128 }) |text, k| {
+    if (p.u.target.hasInt128()) for ([_][]const u8{ "__int128_t", "__uint128_t" }, [_]types.Kind{ .int128, .uint128 }) |text, k| {
         const name = p.u.symbols.find(text) orelse continue;
         _ = try p.u.declare(.{ .kind = .alias, .name = name, .loc = 0, .scope = unit.Unit.global, .ty = .basic(k) });
-    }
+    };
     while (!p.at(.eof)) {
         const start = p.pos;
         declaration(p) catch |e| {

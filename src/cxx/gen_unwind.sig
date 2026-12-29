@@ -25,6 +25,7 @@ const mangle = @import("mangle.sig");
 const traits = @import("traits.sig");
 const tables = @import("tables.sig");
 const lower = @import("lower.sig");
+const cpu_ = @import("cpu.sig");
 const gen_object = @import("gen_object.sig");
 const gen_virtual = @import("gen_virtual.sig");
 
@@ -40,7 +41,6 @@ const Error = lower.Error;
 const Ref = lower.Ref;
 const Arg = lower.Arg;
 const Cleanup = lower.Cleanup;
-const u64_rep = lower.u64_rep;
 
 /// A `catch`: of function `Module.catches`.
 pub const Catch = struct {
@@ -167,7 +167,7 @@ fn slots(l: *Lower) Error!void {
 /// The exception that is on its way.
 fn exception(l: *Lower) Error!V {
     try slots(l);
-    return l.load(.i64, try l.slotRef(l.exception_slot), false);
+    return l.load(l.ptr, try l.slotRef(l.exception_slot), false);
 }
 
 /// A landing pad: every call has its own. It goes to `to`.
@@ -178,11 +178,12 @@ fn landing(l: *Lower, to: B) Error!B {
     const b = try l.newBlock();
     l.cur = b;
     if (l.pad_symbol == none) l.pad_symbol = try l.m.blob("");
+    const regs = cpu_.landing(l.m.arch);
     const r = try l.rawCall(l.pad_symbol, none, &.{}, .{ .ret = .{
-        .{ .ty = .i64, .loc = Loc.gp(0) },
-        .{ .ty = .i32, .loc = Loc.gp(if (l.m.arch == .x86_64) 2 else 1) },
+        .{ .ty = l.ptr, .loc = Loc.gp(regs[0]) },
+        .{ .ty = .i32, .loc = Loc.gp(regs[1]) },
     } });
-    try l.store(.i64, try l.slotRef(l.exception_slot), r[0], false);
+    try l.store(l.ptr, try l.slotRef(l.exception_slot), r[0], false);
     try l.store(.i32, try l.slotRef(l.selector_slot), r[1], false);
     try l.enter(to);
     l.guards += 1;
@@ -238,10 +239,10 @@ fn undo(l: *Lower, c: *const Cleanup) Error!void {
             l.part = c.n;
             if (c.variant == .complete) try l.destroy(r, c.ty) else try gen_object.destroyAs(l, r, c.ty, c.variant);
         },
-        .range => try gen_object.destroyRange(l, c.p, try l.load(.i64, try l.slotRef(c.slot), false), c.ty),
+        .range => try gen_object.destroyRange(l, c.p, try l.load(l.ptr, try l.slotRef(c.slot), false), c.ty),
         .memory => if (c.n == none) try gen_object.release(l, none, c.p, c.bytes, c.array, c.alignment) else try gen_object.giveBack(l, c.n, c.p, c.bytes),
-        .guard => _ = try l.callNamed("__cxa_guard_abort", .none, &.{.{ .v = c.p }}, &.{u64_rep}),
-        .exception => _ = try l.callNamed("__cxa_free_exception", .none, &.{.{ .v = c.p }}, &.{u64_rep}),
+        .guard => _ = try l.callNamed("__cxa_guard_abort", .none, &.{.{ .v = c.p }}, &.{l.ptrRep()}),
+        .exception => _ = try l.callNamed("__cxa_free_exception", .none, &.{.{ .v = c.p }}, &.{l.ptrRep()}),
         .try_, .dead => {},
     }
 }
@@ -253,7 +254,8 @@ fn resumeBlock(l: *Lower) Error!B {
     defer l.cur = saved;
     l.resume_block = try l.newBlock();
     l.cur = l.resume_block;
-    try last(l, "_Unwind_Resume", &.{try exception(l)});
+    // On ARM the personality function has noted which exception it is.
+    if (l.u.target.eabi()) try last(l, "__cxa_end_cleanup", &.{}) else try last(l, "_Unwind_Resume", &.{try exception(l)});
     return l.resume_block;
 }
 /// Ends the program because of the exception.
@@ -263,7 +265,7 @@ fn stopBlock(l: *Lower) Error!B {
     defer l.cur = saved;
     l.stop_block = try l.newBlock();
     l.cur = l.stop_block;
-    _ = try l.callNamed("__cxa_begin_catch", u64_rep, &.{.{ .v = try exception(l) }}, &.{u64_rep});
+    _ = try l.callNamed("__cxa_begin_catch", l.ptrRep(), &.{.{ .v = try exception(l) }}, &.{l.ptrRep()});
     try last(l, "_ZSt9terminatev", &.{});
     return l.stop_block;
 }
@@ -275,7 +277,7 @@ fn last(l: *Lower, name: []const u8, xs: []const V) Error!void {
 /// Calls a function of the library that does not come back.
 pub fn raise(l: *Lower, name: []const u8, xs: []const V) Error!void {
     var args: [3]Arg = undefined;
-    for (xs, args[0..xs.len]) |x, *a| a.* = .{ .x = .{ .v = x }, .t = try l.abiRep(u64_rep, 0) };
+    for (xs, args[0..xs.len]) |x, *a| a.* = .{ .x = .{ .v = x }, .t = try l.abiRep(l.ptrRep(), 0) };
     _ = try l.call(.{ .sym = try l.m.library(name) }, false, .none, try l.abiRep(.none, 0), args[0..xs.len], true, null);
 }
 
@@ -340,7 +342,7 @@ pub fn throw(l: *Lower, x: *const Tree) Error!void {
     if (x.a == none) return raise(l, "__cxa_rethrow", &.{});
     const ty = l.u.tree(x.a).ty.bare();
     const z = try l.measure(ty);
-    const p = (try l.callNamed("__cxa_allocate_exception", u64_rep, &.{.{ .v = try l.con(.i64, @intCast(z.size)) }}, &.{u64_rep})).v;
+    const p = (try l.callNamed("__cxa_allocate_exception", l.ptrRep(), &.{.{ .v = try l.con(l.ptr, @intCast(z.size)) }}, &.{l.ptrRep()})).v;
     const mark = m.cleanups.len;
     try push(l, .{ .kind = .exception, .p = p });
     try l.initialize(x.a, .{ .ref = .{ .p = p }, .ty = ty });
@@ -350,7 +352,7 @@ pub fn throw(l: *Lower, x: *const Tree) Error!void {
     if (lower.needsDestroying(l.u, ty)) {
         const f = try m.special(l.u.classType(ty).?, .destructor, l.loc);
         undoer = try l.addr(try l.global(try m.functionOf(f, .complete)));
-    } else undoer = try l.con(.i64, 0);
+    } else undoer = try l.con(l.ptr, 0);
     return raise(l, "__cxa_throw", &.{ p, info, undoer });
 }
 
@@ -411,11 +413,17 @@ pub fn end(l: *Lower, t: *const Open) Error!void {
 
 /// Bytes in front of a thrown object that belong to the unwinder.
 fn headerSize(l: *const Lower) i64 {
-    return if (l.m.format == .coff) 64 else 32;
+    if (l.m.format == .coff) return 64;
+    // ARM's has room for the unwinder's own notes.
+    if (l.u.target.eabi()) return 88;
+    return switch (l.m.arch) {
+        .mips, .mipsel => 24,
+        else => 32,
+    };
 }
 
 fn beginCatch(l: *Lower, e: V, noisy: bool) Error!V {
-    const p = (try l.callNamed("__cxa_begin_catch", u64_rep, &.{.{ .v = e }}, &.{u64_rep})).v;
+    const p = (try l.callNamed("__cxa_begin_catch", l.ptrRep(), &.{.{ .v = e }}, &.{l.ptrRep()})).v;
     try push(l, .{ .kind = .end_catch, .noisy = noisy, .scope = l.scope });
     return p;
 }
@@ -456,11 +464,11 @@ fn parameter(l: *Lower, e: V, d: u32) Error!void {
             if (u.types.kind(u.types.pointee(of)) == .record) {
                 // It may have been changed to one to a base: a variable of its own.
                 const own = try l.temp(8, 8);
-                try l.store(.i64, own, p, false);
+                try l.store(l.ptr, own, p, false);
                 p = try l.addr(own);
-            } else p = try l.binc(.add, .i64, e, headerSize(l));
+            } else p = try l.binc(.add, l.ptr, e, headerSize(l));
         }
-        return l.store(.i64, try l.slotRef(slot), p, false);
+        return l.store(l.ptr, try l.slotRef(slot), p, false);
     }
     const z = try l.measure(of);
     const slot = try l.newSlot(z.size, z.alignment);
@@ -470,7 +478,7 @@ fn parameter(l: *Lower, e: V, d: u32) Error!void {
         const f = try l.m.special(c, .copy_constructor, u.decl(d).loc);
         if (!u.funcOf(f).trivial) {
             // Copied before it counts as caught: what that throws ends the program.
-            const from = (try l.callNamed("__cxa_get_exception_ptr", u64_rep, &.{.{ .v = e }}, &.{u64_rep})).v;
+            const from = (try l.callNamed("__cxa_get_exception_ptr", l.ptrRep(), &.{.{ .v = e }}, &.{l.ptrRep()})).v;
             const saved = l.unwinding;
             l.unwinding = true;
             defer l.unwinding = saved;

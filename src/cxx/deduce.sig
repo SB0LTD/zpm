@@ -191,20 +191,20 @@ fn unify(d: *Deduced, pattern: Type, given: Type, more: bool) Error!bool {
             const q = valueParam(d, n.b) orelse return true;
             if (g.flags.by_expr) return d.put(q.index, q.pack, .{ .kind = .expr, .x = g.b, .ty = .basic(.dependent) });
             // Of the type of the parameter when it is an argument: template.fit does that.
-            return d.put(q.index, q.pack, .{ .kind = .value, .ty = .basic(if (u.target.longSize() == 8) .ulong else .ullong), .lo = t.arrayLen(given) });
+            return d.put(q.index, q.pack, .{ .kind = .value, .ty = u.types.sizeType(), .lo = t.arrayLen(given) });
         },
         .vector => {
             if (n.flags.unsigned != g.flags.unsigned or !try unify(d, n.a, g.a, false)) return false;
             if (!n.flags.by_expr) return !g.flags.by_expr and n.b == g.b;
             const q = valueParam(d, n.b) orelse return true;
             if (g.flags.by_expr) return d.put(q.index, q.pack, .{ .kind = .expr, .x = g.b, .ty = .basic(.dependent) });
-            return d.put(q.index, q.pack, .{ .kind = .value, .ty = .basic(if (u.target.longSize() == 8) .ulong else .ullong), .lo = g.b });
+            return d.put(q.index, q.pack, .{ .kind = .value, .ty = u.types.sizeType(), .lo = g.b });
         },
         .bitint => {
             if (n.flags.unsigned != g.flags.unsigned or !n.flags.by_expr) return false;
             const q = valueParam(d, n.b) orelse return true;
             if (g.flags.by_expr) return d.put(q.index, q.pack, .{ .kind = .expr, .x = g.b, .ty = .basic(.dependent) });
-            return d.put(q.index, q.pack, .{ .kind = .value, .ty = .basic(if (u.target.longSize() == 8) .ulong else .ullong), .lo = g.b });
+            return d.put(q.index, q.pack, .{ .kind = .value, .ty = u.types.sizeType(), .lo = g.b });
         },
         .func => {
             if (n.cv != g.cv or n.flags.ref != g.flags.ref or n.flags.variadic != g.flags.variadic) return false;
@@ -660,7 +660,7 @@ fn fromArgument(d: *Deduced, parameter: Type, e: u32) Error!bool {
             for (0..count) |i| if (!try fromArgument(d, n.a, u.list(x.b)[i])) return false;
             if (n.flags.unknown or !n.flags.by_expr) return true;
             const q = valueParam(d, n.b) orelse return true;
-            return d.put(q.index, q.pack, .{ .kind = .value, .ty = .basic(if (u.target.longSize() == 8) .ulong else .ullong), .lo = count });
+            return d.put(q.index, q.pack, .{ .kind = .value, .ty = u.types.sizeType(), .lo = count });
         }
         if (t.kind(r) != .template_id or !traits.isInitializerListTemplate(p, t.node(r).b)) return true;
         const as = t.argsOf(t.node(r).hi);

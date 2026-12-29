@@ -196,18 +196,22 @@ const Out = struct {
     n: usize = 0,
 
     fn init(m: *Module, a: *base.Arena, words: usize) Error!Out {
-        return .{ .m = m, .bytes = try a.fill(u8, words * 8, 0), .relocs = try .init(a, words) };
+        return .{ .m = m, .bytes = try a.fill(u8, words * m.wordSize(), 0), .relocs = try .init(a, words) };
     }
     fn word(o: *Out, x: i64) void {
-        std.mem.writeInt(i64, o.bytes[o.n..][0..8], x, .little);
-        o.n += 8;
+        const n = o.m.wordSize();
+        Module.writeWord(o.bytes[o.n..][0..n], x);
+        o.n += n;
     }
-    fn halves(o: *Out, x: u32, y: u32) void {
-        o.word(@bitCast(x | (@as(u64, y) << 32)));
+    /// Two numbers of 32 bits; alone the first one, and in front of an address a gap where one is.
+    fn halves(o: *Out, x: u32, y: ?u32) void {
+        if (o.m.wordSize() == 8) return o.word(@bitCast(x | (@as(u64, y orelse 0) << 32)));
+        o.word(x);
+        if (y) |z| o.word(z);
     }
     fn link(o: *Out, name: []const u8, add: i64) Error!void {
         _ = try o.relocs.add(.{ .at = o.n, .link = name, .add = add });
-        o.n += 8;
+        o.n += o.m.wordSize();
     }
     fn global(o: *Out, g: *Global, add: i64) Error!void {
         try o.m.need(g);
@@ -217,7 +221,7 @@ const Out = struct {
         return o.link(o.m.syms.at(try o.m.library(name)).link, add);
     }
     fn object(o: *const Out, g: *const Global) module.Object {
-        return .{ .g = g, .link = g.link, .size = o.n, .kind = .relro, .alignment = 8, .bytes = o.bytes[0..o.n], .relocs = o.relocs.slice() };
+        return .{ .g = g, .link = g.link, .size = o.n, .kind = .relro, .alignment = o.m.wordSize(), .bytes = o.bytes[0..o.n], .relocs = o.relocs.slice() };
     }
 };
 
@@ -283,7 +287,7 @@ fn describe(m: *Module, a: *base.Arena, ty: Type) Error!Out {
     const t = &u.types;
     const class = u.classType(ty);
     const bases: []const unit.Base = if (class) |d| (if (u.classOf(d).complete) u.basesOf(d) else &.{}) else &.{};
-    var o: Out = try .init(m, a, 5 + 2 * bases.len);
+    var o: Out = try .init(m, a, 6 + 2 * bases.len);
     const single = class != null and bases.len == 1 and try isSingle(m, class.?);
     // The object is one of a class of the library, whose vtable begins with two other words.
     try o.library(switch (t.kind(ty)) {
@@ -294,7 +298,7 @@ fn describe(m: *Module, a: *base.Arena, ty: Type) Error!Out {
         .func => "_ZTVN10__cxxabiv120__function_type_infoE",
         .enum_ => "_ZTVN10__cxxabiv116__enum_type_infoE",
         else => "_ZTVN10__cxxabiv123__fundamental_type_infoE",
-    }, 16);
+    }, vtable.head * @as(i64, m.wordSize()));
     try o.global(try nameOf(m, ty), 0);
     switch (t.kind(ty)) {
         .pointer, .member_ptr => {
@@ -313,7 +317,7 @@ fn describe(m: *Module, a: *base.Arena, ty: Type) Error!Out {
             }
             const member = t.kind(ty) == .member_ptr;
             if (member and isIncomplete(m, t.memberClass(ty))) flags |= incomplete_class_flag;
-            o.halves(flags, 0);
+            o.halves(flags, null);
             try o.global(try infoOf(m, to), 0);
             if (member) try o.global(try infoOf(m, t.memberClass(ty)), 0);
         },

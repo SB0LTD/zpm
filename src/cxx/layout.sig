@@ -47,7 +47,7 @@ pub fn sizeOf(u: *Unit, t: Type, loc: u32) Error!Size {
             const e = try sizeOf(u, u.types.node(t).a, loc);
             if (e.size == 0 or e.size > 16) return e;
             const n = std.math.ceilPowerOfTwoAssert(u32, @intCast(e.size));
-            return .{ .size = n, .alignment = @max(e.alignment, n) };
+            return .{ .size = n, .alignment = if (n <= u.target.atomicAlign()) @max(e.alignment, n) else e.alignment };
         },
         .vector, .complex => return u.fail(loc, "a vector or complex number of this type is not supported", none),
         else => return u.fail(loc, "the size of this type is not known", none),
@@ -254,7 +254,7 @@ fn placeBits(s: *State, d: *unit.Decl, x: *unit.Field, is_union: bool) Error!voi
         return;
     }
     // On ARM64 bit-fields without a name count for the alignment as well.
-    const counts = d.name != none or (u.target.arch == .aarch64 and u.target.os == .linux);
+    const counts = d.name != none or u.target.namelessBits();
     if (x.bits == 0) {
         if (!is_union) s.bits = alignUp(s.bits, z.alignment * 8);
         s.dsize = @max(s.dsize, (s.bits + 7) / 8);
@@ -305,7 +305,7 @@ fn collectIndirect(u: *Unit, d: u32, mark: u32) Error!void {
 
 fn nearlyEmpty(u: *Unit, d: u32) bool {
     const c = u.classOf(d);
-    return (c.polymorphic or c.nvbases != 0) and c.nv_size == 8;
+    return (c.polymorphic or c.nvbases != 0) and c.nv_size == u.target.word();
 }
 
 fn vbaseOffset(list: []const u32, d: u32) ?u64 {
@@ -409,8 +409,8 @@ pub fn layOut(u: *Unit, class: u32) Error!void {
         }
         if (c.primary == none) c.own_vptr = true;
         if (c.primary == none or c.primary_virtual) {
-            s.setData(8);
-            s.raiseAlign(8);
+            s.setData(u.target.word());
+            s.raiseAlign(u.target.word());
         }
     }
 
@@ -642,6 +642,28 @@ test "layout of classes" {
     try std.testing.expectEqual(@as(u64, 12), u.basesOf(e3)[0].offset);
     const un = try m.class(&.{}, &.{ int, double, char }, .{ .key = .@"union" });
     try m.expect(un, 8, 8, 8);
+}
+
+test "layout with words of 32 bits" {
+    var a: base.Arena = .{ .mem = &testkit.memory };
+    var symbols: base.Symbols = undefined;
+    var log: base.Log = undefined;
+    for ([_]bool{ false, true }) |arm| {
+        a.pos = 0;
+        var u = try unit.forTest(&a, &symbols, &log, .{ .arch = if (arm) .arm else .x86 });
+        const m: Maker = .{ .u = &u };
+        const int: Type = .basic(.int);
+        const double: Type = .basic(.double);
+        const p = try m.class(&.{}, &.{int}, .{ .poly = true });
+        try m.expect(p, 8, 4, 8);
+        // i386 aligns double by 4 bytes.
+        const q = try m.class(&.{p}, &.{ int, double }, .{ .poly = true });
+        try m.expect(q, if (arm) 24 else 20, if (arm) 8 else 4, if (arm) 24 else 20);
+        const i = try m.class(&.{}, &.{}, .{ .poly = true });
+        const x = try m.class(&.{i}, &.{int}, .{ .virt = true });
+        try m.expect(x, 8, 4, 8);
+        try std.testing.expectEqual(@as(u64, 0), (try findBase(&u, x, i)).?.offset);
+    }
 }
 
 test "virtual bases" {

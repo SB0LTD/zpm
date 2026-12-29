@@ -756,7 +756,7 @@ fn simpleType(p: *Parser, k: Kind) Error!?Type {
         .kw_long => .long,
         .kw_float => .float,
         .kw_double => .double,
-        .kw___int128 => .int128,
+        .kw___int128 => if (p.u.target.hasInt128()) .int128 else return p.fail("__int128 is not supported on this processor"),
         .kw___float128 => .float128,
         .kw__Float16 => .float16,
         .kw_auto => .auto,
@@ -1112,7 +1112,7 @@ fn integerType(p: *const Parser, n: *const literal.Number) ?Type {
     const first: usize = switch (n.rank) {
         .plain => 0,
         .l => 1,
-        .z => if (p.u.target.longSize() == 8) 1 else 2,
+        .z => @backingInt(p.u.target.sizeWord()),
         else => 2,
     };
     for (pairs[first..]) |pair| {

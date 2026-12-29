@@ -30,6 +30,7 @@ pub const module = @import("module.sig");
 pub const vtable = @import("vtable.sig");
 pub const tables = @import("tables.sig");
 pub const lower = @import("lower.sig");
+pub const cpu = @import("cpu.sig");
 pub const arith = @import("arith.sig");
 pub const gen_expr = @import("gen_expr.sig");
 pub const gen_object = @import("gen_object.sig");
@@ -55,6 +56,9 @@ test {
     _ = literal;
     _ = features;
     _ = target;
+    _ = @import("target_more.sig");
+    _ = @import("asm_more.sig");
+    _ = cpu;
     _ = pp;
     _ = types;
     _ = unit;

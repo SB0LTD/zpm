@@ -1249,7 +1249,7 @@ fn E(comptime Sink: type) type {
                     1 => try e.copy(.i32, d, as.ebp),
                     else => return error.Unsupported,
                 },
-                .br, .brcc, .unreach => {},
+                .br, .brcc, .invoke, .unreach => {},
                 .ret => {
                     // A naked function leaves by itself.
                     if (e.conf.naked) return error.Unsupported;
@@ -1442,23 +1442,29 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             }
             try e.flush();
         }
+        const guarded = f.guarded(b);
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
             if (f.insts[v].loc != 0) e.loc = f.insts[v].loc;
+            if (v == guarded) try emit.guardBegin(sink);
             e.inst(v) catch |x| {
                 conf.refuse(f.insts[v].op, x);
                 return x;
             };
+            if (v == guarded) try emit.guardEnd(sink, f.insts[f.term(b)].aux, f.blocks[b].succ[1]);
         }
         const t = &f.insts[f.term(b)];
-        if (t.op != .br and t.op != .brcc) continue;
+        if (t.op == .invoke) {
+            const p = f.blocks[f.blocks[b].succ[1]].first;
+            if (guarded == none or (p != none and f.insts[p].op == .phi)) return error.Unsupported; // no place for its move
+        } else if (t.op != .br and t.op != .brcc) continue;
         var next: B = none;
         for (f.rpo[n + 1 .. f.nr]) |q| if (fwd[q] == q) {
             next = q;
             break;
         };
         const s0 = fwd[f.blocks[b].succ[0]];
-        if (t.op == .br) {
+        if (t.op == .br or t.op == .invoke) {
             try e.edge(b, f.blocks[b].succ[0]);
             try e.flush();
             if (s0 != next) try e.out(.{ .op = .jmp, .aux = s0 });

@@ -604,8 +604,8 @@ pub fn halfAt(l: *Lower, x: *const Tree, r: Ref) lower.Error!LVal {
 pub fn elementAt(l: *Lower, x: *const Tree, r: Ref) lower.Error!LVal {
     const size = try l.sizeOf(x.ty);
     if (try number(l, x.b)) |n| return .{ .ref = at(r, @as(i64, @truncate(n)) *% @as(i64, @intCast(size))), .ty = x.ty };
-    const n = try l.toInt(try l.expr(x.b), l.repOf(l.u.tree(x.b).ty), lower.i64_rep.int);
-    return .{ .ref = .{ .p = try l.bin(.add, .i64, try l.addr(r), try gen_expr.times(l, n, size)) }, .ty = x.ty };
+    const n = try l.toInt(try l.expr(x.b), l.repOf(l.u.tree(x.b).ty), l.ptrDiff());
+    return .{ .ref = .{ .p = try l.bin(.add, l.ptr, try l.addr(r), try gen_expr.times(l, n, size)) }, .ty = x.ty };
 }
 fn number(l: *Lower, e: u32) lower.Error!?i128 {
     const v = try l.m.tryValue(e) orelse return null;
@@ -615,9 +615,9 @@ fn number(l: *Lower, e: u32) lower.Error!?i128 {
 pub fn elementOf(l: *Lower, x: *const Tree) lower.Error!Value {
     const r = (try l.expr(x.a)).at;
     if (l.u.types.kind(x.ty) != .bool) return l.read(x.ty, (try elementAt(l, x, r)).ref);
-    const n = try l.toInt(try l.expr(x.b), l.repOf(l.u.tree(x.b).ty), lower.i64_rep.int);
-    const byte = try l.load(.i8, .{ .p = try l.bin(.add, .i64, try l.addr(r), try l.binc(.shr, .i64, n, 3)) }, false);
-    const bit = try l.bin(.shr, .i32, try l.conv(.zext, .i32, .i8, byte), try l.conv(.trunc, .i32, .i64, try l.binc(.@"and", .i64, n, 7)));
+    const n = try l.toInt(try l.expr(x.b), l.repOf(l.u.tree(x.b).ty), l.ptrDiff());
+    const byte = try l.load(.i8, .{ .p = try l.bin(.add, l.ptr, try l.addr(r), try l.binc(.shr, l.ptr, n, 3)) }, false);
+    const bit = try l.bin(.shr, .i32, try l.conv(.zext, .i32, .i8, byte), try l.resize(try l.binc(.@"and", l.ptr, n, 7), l.ptrInt(), .i32));
     return .{ .v = try l.conv(.trunc, .i8, .i32, try l.binc(.@"and", .i32, bit, 1)) };
 }
 

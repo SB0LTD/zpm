@@ -1427,7 +1427,7 @@ fn E(comptime Sink: type) type {
             const ty = i.ty;
             const thumb = e.conf.thumb;
             switch (i.op) {
-                .nop, .phi, .param, .callres, .slot, .br, .brcc, .unreach => {},
+                .nop, .phi, .param, .callres, .slot, .br, .brcc, .invoke, .unreach => {},
                 .iconst => {
                     if (d == ra.no_reg) return;
                     if (!ty.isSse()) return e.movImm(d, i.imm);
@@ -1780,20 +1780,26 @@ fn E(comptime Sink: type) type {
                     }
                     try e.flush();
                 }
+                const guarded = f.guarded(b);
                 var v = f.blocks[b].first;
                 while (v != none) : (v = f.insts[v].next) {
                     if (f.insts[v].loc != 0) e.loc = f.insts[v].loc;
+                    if (v == guarded) try emit.guardBegin(sink);
                     try e.inst(v);
+                    if (v == guarded) try emit.guardEnd(sink, f.insts[f.term(b)].aux, f.blocks[b].succ[1]);
                 }
                 const t = &f.insts[f.term(b)];
-                if (t.op != .br and t.op != .brcc) continue;
+                if (t.op == .invoke) {
+                    const p = f.blocks[f.blocks[b].succ[1]].first;
+                    if (guarded == none or (p != none and f.insts[p].op == .phi)) return error.Unsupported; // no place for its move
+                } else if (t.op != .br and t.op != .brcc) continue;
                 var next: B = none;
                 for (f.rpo[k + 1 .. f.nr]) |q| if (fwd[q] == q) {
                     next = q;
                     break;
                 };
                 const s0 = fwd[f.blocks[b].succ[0]];
-                if (t.op == .br) {
+                if (t.op == .br or t.op == .invoke) {
                     try e.edge(b, f.blocks[b].succ[0]);
                     try e.flush();
                     if (s0 != next) try e.out(.{ .op = .b, .aux = s0 });

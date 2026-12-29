@@ -243,7 +243,8 @@ pub const Debug = struct {
         const m = l.m;
         const first = d.locals.len;
         const arm = m.arch == .aarch64;
-        const known = !l.dynamic or below != null;
+        // On other processors nobody says yet where the variables are.
+        const known = m.cpu == null and (!l.dynamic or below != null);
         const from: i64 = if (l.dynamic) -(below orelse 0) else 0;
         const fp: u8 = if (arm) 29 else 6;
         const reg: u8 = if (l.dynamic) fp else if (arm) 31 else 7;
@@ -256,7 +257,7 @@ pub const Debug = struct {
             _ = try d.locals.add(switch (x.where) {
                 .slot => |s| slot(l, x.decl, .there, s, known, reg, from),
                 .pointer => |s| slot(l, x.decl, if (m.u.types.isRef(y.ty)) .there else .behind, s, known, reg, from),
-                .caller => |off| .{ .decl = x.decl, .how = .there, .reg = fp, .off = off },
+                .caller => |off| .{ .decl = x.decl, .how = if (m.cpu == null) .there else .gone, .reg = fp, .off = off },
             });
         };
         _ = try d.items.add(.{
@@ -298,13 +299,13 @@ pub const Debug = struct {
         try m.print("{s}debug_abbrev0:\n", .{l});
         try section(m, "debug_ranges");
         try m.print("{s}debug_ranges0:\n", .{l});
-        for (d.items.slice()) |x| if (x.kind == .function) try m.print("\t.quad {s}, {s}\n", .{ x.start, x.end });
-        try m.print("\t.quad 0, 0\n", .{});
+        for (d.items.slice()) |x| if (x.kind == .function) try m.print("\t{s} {s}, {s}\n", .{ m.wordName(), x.start, x.end });
+        try m.print("\t{s} 0, 0\n", .{m.wordName()});
 
         try section(m, "debug_info");
         try m.print("{s}debug_info0:\n\t.long {s}debug_info2-{s}debug_info1\n{s}debug_info1:\n\t.short 4\n", .{ l, l, l, l });
         try offset(m, "debug_abbrev0");
-        try m.print("\t.byte 8\n", .{});
+        try m.print("\t.byte {d}\n", .{m.wordSize()});
         var e: Entry = .{ .tag = .compile_unit, .children = true };
         // C++14; the later ones have no number in this version.
         e.add(.language, .{ .half = 0x21 });
@@ -348,7 +349,7 @@ pub const Debug = struct {
     }
     fn section(m: *Module, name: []const u8) Error!void {
         switch (m.format) {
-            .elf => try m.print("\t.section .{s},\"\",@progbits\n", .{name}),
+            .elf => try m.print("\t.section .{s},\"\",{c}progbits\n", .{ name, m.sigil() }),
             .coff => try m.print("\t.section .{s},\"dr\"\n", .{name}),
             .macho => try m.print("\t.section __DWARF,__{s},regular,debug\n", .{name}),
         }
@@ -406,13 +407,13 @@ pub const Debug = struct {
             .text => |x| try string(m, x),
             .type => |x| try m.print("\t.long {s}debug_type{d}-{s}debug_info0\n", .{ l, x, l }),
             .member => |x| try m.print("\t.long {s}debug_member{d}-{s}debug_info0\n", .{ l, x, l }),
-            .address => |x| try m.print("\t.quad {s}\n", .{x}),
-            .length => |x| try m.print("\t.quad {s}-{s}\n", .{ x[1], x[0] }),
+            .address => |x| try m.print("\t{s} {s}\n", .{ m.wordName(), x }),
+            .length => |x| try m.print("\t{s} {s}-{s}\n", .{ m.wordName(), x[1], x[0] }),
             .offset => |x| try offset(m, x),
             .expression => |*x| {
-                try m.print("\t.uleb128 {d}\n", .{@as(u32, x.len) + @as(u32, if (x.link != null) 8 else 0)});
+                try m.print("\t.uleb128 {d}\n", .{@as(u32, x.len) + if (x.link != null) m.wordSize() else 0});
                 for (x.bytes[0..x.len]) |b| try m.print("\t.byte {d}\n", .{b});
-                if (x.link) |link| try m.print("\t.quad {s}\n", .{try m.quoted(link)});
+                if (x.link) |link| try m.print("\t{s} {s}\n", .{ m.wordName(), try m.quoted(link) });
             },
         };
     }

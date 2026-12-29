@@ -44,6 +44,7 @@ const lower = @import("lower.sig");
 const vectors = @import("vectors.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const debug_ = @import("debug.sig");
+const cpu_ = @import("cpu.sig");
 
 const none = base.none;
 const Type = types.Type;
@@ -52,7 +53,7 @@ const Lower = lower.Lower;
 pub const Error = error{ NoSpace, Invalid, Unsupported };
 
 pub const Format = enum { elf, coff, macho };
-pub const Arch = enum { x86_64, aarch64 };
+pub const Arch = @import("target.sig").Target.Arch;
 
 pub const Options = struct {
     pic: bool = false,
@@ -191,7 +192,7 @@ pub const Object = struct {
     thread_local: bool = false,
     /// Empty when everything is zero.
     bytes: []const u8 = &.{},
-    /// Addresses of 8 bytes, in the order of their places.
+    /// Addresses of `Module.wordSize` bytes, in the order of their places.
     relocs: []const Reloc = &.{},
     /// Of `init` and `fini`: 65535 for those without one.
     priority: u16 = 65535,
@@ -279,6 +280,8 @@ pub const Config = struct {
     o: Options = .{},
     features: opt.select.Features = .{},
     lse: bool = false,
+    /// What the optimizer's user knows about the other processors than x86-64 and ARM64.
+    cpu: ?*const cpu_.Cpu = null,
     /// Where text goes: a fixed buffer. A backend that makes no text needs none.
     out: ?*std.Io.Writer = null,
     /// For one function or variable at a time; its size limits theirs. 64 MB is plenty.
@@ -303,6 +306,7 @@ pub const Module = struct {
     abi: opt.cabi.Abi,
     features: opt.select.Features,
     lse: bool,
+    cpu: ?*const cpu_.Cpu = null,
     o: Options,
     out: ?*std.Io.Writer,
     mem: []align(16) u8,
@@ -356,16 +360,19 @@ pub const Module = struct {
     pub fn init(a: *base.Arena, p: *parser.Parser, c: Config) Error!Module {
         const t = p.u.target;
         const k = c.caps;
+        if (c.cpu == null and t.arch != .x86_64 and t.arch != .aarch64) return error.Unsupported;
         return .{
             .p = p,
             .u = p.u,
-            .arch = if (t.arch == .x86_64) .x86_64 else .aarch64,
+            .arch = t.arch,
             .format = switch (t.os) {
                 .linux => .elf,
                 .macos => .macho,
                 .windows => .coff,
             },
-            .abi = if (t.arch == .x86_64)
+            .abi = if (c.cpu) |x|
+                x.abi
+            else if (t.arch == .x86_64)
                 (if (t.os == .windows) .win64 else .sysv)
             else switch (t.os) {
                 .linux => .aapcs64,
@@ -374,6 +381,7 @@ pub const Module = struct {
             },
             .features = c.features,
             .lse = c.lse,
+            .cpu = c.cpu,
             .o = c.o,
             .out = c.out,
             .mem = c.mem,
@@ -421,6 +429,18 @@ pub const Module = struct {
         const s = std.fmt.bufPrint(m.text_mem.mem[m.text_mem.pos..], fmt, args) catch return error.NoSpace;
         m.text_mem.pos += s.len;
         return s;
+    }
+    /// Bytes of an address.
+    pub fn wordSize(m: *const Module) u32 {
+        return m.arch.word();
+    }
+    /// The assembler's word for one.
+    pub fn wordName(m: *const Module) []const u8 {
+        return if (m.wordSize() == 8) ".quad" else ".long";
+    }
+    /// In front of the type of a section or symbol: `@` begins a comment on ARM.
+    pub fn sigil(m: *const Module) u8 {
+        return if (m.arch.isArm()) '%' else '@';
     }
     /// The name with quotes where the assembler needs them.
     pub fn quoted(m: *Module, name: []const u8) Error![]const u8 {
@@ -654,7 +674,7 @@ pub const Module = struct {
         const key = keyOf(.guard, d, 0);
         if (m.known.get(key)) |g| return m.globals.at(g);
         const v = (try m.variableOf(d)).*;
-        var g: Global = .{ .link = undefined, .name = "", .kind = .variable, .what = .guard, .decl = d, .ty = .basic(.ullong), .binding = v.binding, .defined = true, .thread_local = v.thread_local };
+        var g: Global = .{ .link = undefined, .name = "", .kind = .variable, .what = .guard, .decl = d, .ty = .basic(if (m.u.target.eabi()) .uint else .ullong), .binding = v.binding, .defined = true, .thread_local = v.thread_local };
         if (g.binding == .external or g.binding == .weak) g.binding = .local;
         if (g.binding == .local) {
             g.link = try m.own("guard");
@@ -928,20 +948,22 @@ pub const Module = struct {
         for (m.pool.slice()) |*c| {
             try backend.object(m, &Object{ .g = null, .link = c.link, .size = c.bytes.len, .kind = .rodata, .alignment = c.alignment, .bytes = c.bytes });
         }
-        const zero: [8]u8 = @splat(0);
+        const zeros: [8]u8 = @splat(0);
+        const size = m.wordSize();
+        const zero = zeros[0..size];
         for (m.words.slice()) |*w| {
-            try backend.object(m, &Object{ .g = null, .link = w.label, .size = 8, .kind = .relro, .alignment = 8, .bytes = &zero, .relocs = &.{.{ .at = 0, .link = w.link, .add = 0 }} });
+            try backend.object(m, &Object{ .g = null, .link = w.label, .size = size, .kind = .relro, .alignment = size, .bytes = zero, .relocs = &.{.{ .at = 0, .link = w.link, .add = 0 }} });
         }
         for (0..m.starts) |k| {
             const f = m.globals.at(m.start + @as(u32, @intCast(k)));
-            try backend.object(m, &Object{ .g = null, .link = "", .size = 8, .kind = .init, .alignment = 8, .bytes = &zero, .relocs = &.{.{ .at = 0, .link = f.link, .add = 0 }}, .priority = @intCast(f.n) });
+            try backend.object(m, &Object{ .g = null, .link = "", .size = size, .kind = .init, .alignment = size, .bytes = zero, .relocs = &.{.{ .at = 0, .link = f.link, .add = 0 }}, .priority = @intCast(f.n) });
         }
         for (m.u.linkages.slice()) |k| inline for (.{ "constructor", "destructor" }) |which| if (@field(k, which)) |order| {
             const d = k.decl;
             if (m.u.decl(d).kind != .function) return m.fail(m.u.decl(d).loc, "only a function can run before or after 'main'", none);
             if (m.known.get(keyOf(.function, d, @backingInt(mangle.Variant.plain)))) |g| {
                 const f = m.globals.at(g);
-                if (f.defined) try backend.object(m, &Object{ .g = null, .link = "", .size = 8, .kind = if (which[0] == 'c') .init else .fini, .alignment = 8, .bytes = &zero, .relocs = &.{.{ .at = 0, .link = f.link, .add = 0 }}, .priority = order });
+                if (f.defined) try backend.object(m, &Object{ .g = null, .link = "", .size = size, .kind = if (which[0] == 'c') .init else .fini, .alignment = size, .bytes = zero, .relocs = &.{.{ .at = 0, .link = f.link, .add = 0 }}, .priority = order });
             }
         };
     }
@@ -1179,21 +1201,29 @@ pub const Module = struct {
             .real => |v| m.realBytes(bytes[first..][0..@min(16, c.bits / 8)], ty, v),
             .address => |a| {
                 const to = bytes[first..];
+                const n = m.wordSize();
                 if (u.types.kind(ty) == .member_ptr) {
                     const w = try m.memberPointer(ty, if (a.isNull()) none else a.x, loc);
                     if (w.sym) |g| {
                         _ = try relocs.add(.{ .at = first, .link = g.link, .add = 0 });
-                        std.mem.writeInt(i64, to[8..16], w.offset, .little);
-                    } else if (w.slot) |n| {
-                        std.mem.writeInt(i64, to[0..8], n, .little);
-                        std.mem.writeInt(i64, to[8..16], w.offset, .little);
-                    } else std.mem.writeInt(i64, to[0..8], w.offset, .little);
+                        writeWord(to[n..][0..n], w.offset);
+                    } else if (w.slot) |k| {
+                        writeWord(to[0..n], k);
+                        writeWord(to[n..][0..n], w.offset);
+                    } else writeWord(to[0..n], w.offset);
                     return;
                 }
-                if (a.isNull()) return std.mem.writeInt(i64, to[0..8], a.offset, .little);
+                if (a.isNull()) return writeWord(to[0..n], a.offset);
                 _ = try relocs.add(.{ .at = first, .link = try m.linkOf(a, loc), .add = a.offset });
             },
         }
+    }
+
+    /// The low bytes of `x`.
+    pub fn writeWord(to: []u8, x: i64) void {
+        var b: [8]u8 = undefined;
+        std.mem.writeInt(i64, &b, x, .little);
+        @memcpy(to, b[0..to.len]);
     }
 
     pub const MemberPointer = struct {
@@ -1214,12 +1244,12 @@ pub const Module = struct {
         if (is_function) {
             if (u.funcOf(d).virtual) {
                 // On ARM functions may begin at odd addresses: there the other half says that it is virtual.
-                const n = 8 * @as(i64, try vtable.slotOf(m.p, d));
-                return if (m.arch == .aarch64) .{ .slot = n, .offset = 2 * off + 1 } else .{ .slot = n + 1, .offset = off };
+                const n = @as(i64, m.wordSize()) * try vtable.slotOf(m.p, d);
+                return if (u.target.armMembers()) .{ .slot = n, .offset = 2 * off + 1 } else .{ .slot = n + 1, .offset = off };
             }
             const g = try m.functionOf(d, .plain);
             try m.need(g);
-            return .{ .sym = g, .offset = if (m.arch == .aarch64) 2 * off else off };
+            return .{ .sym = g, .offset = if (u.target.armMembers()) 2 * off else off };
         }
         try layout.layOut(u, u.memberOf(d).?);
         return .{ .offset = off + @as(i64, @intCast(u.fieldOf(d).offset)) };
@@ -1341,8 +1371,8 @@ pub const Module = struct {
                 };
                 const whole = if ((separate or once) and name.len == 0) try m.fmtText("{s}.{s}", .{ of, link }) else of;
                 if (once) {
-                    try m.print("\t.section {s},\"{s}G\",@{s},{s},comdat\n", .{ try m.quoted(whole), flags, ty, try m.quoted(link) });
-                } else try m.print("\t.section {s},\"{s}\",@{s}\n", .{ try m.quoted(whole), flags, ty });
+                    try m.print("\t.section {s},\"{s}G\",{c}{s},{s},comdat\n", .{ try m.quoted(whole), flags, m.sigil(), ty, try m.quoted(link) });
+                } else try m.print("\t.section {s},\"{s}\",{c}{s}\n", .{ try m.quoted(whole), flags, m.sigil(), ty });
             },
             .macho => {
                 if (name.len != 0) return m.print("\t.section {s}\n", .{name});
@@ -1390,7 +1420,7 @@ pub const Module = struct {
             switch (m.format) {
                 .elf => {
                     const name = if (first) "init_array" else "fini_array";
-                    if (plain) try m.print("\t.section .{s},\"aw\",@{s}\n", .{ name, name }) else try m.print("\t.section .{s}.{d:0>5},\"aw\",@{s}\n", .{ name, x.priority, name });
+                    if (plain) try m.print("\t.section .{s},\"aw\",{c}{s}\n", .{ name, m.sigil(), name }) else try m.print("\t.section .{s}.{d:0>5},\"aw\",{c}{s}\n", .{ name, x.priority, m.sigil(), name });
                 },
                 .macho => {
                     if (!first) return m.fail(0, "a function to be run after 'main' is not supported for macOS yet", none);
@@ -1402,7 +1432,7 @@ pub const Module = struct {
                     if (plain) try m.print("\t.section {s},\"dw\"\n", .{name}) else try m.print("\t.section {s}.{d:0>5},\"dw\"\n", .{ name, 65535 - x.priority });
                 },
             }
-            try m.print("\t.p2align 3\n", .{});
+            try m.alignTo(m.wordSize());
             return m.writeData(x);
         }
         const name = try m.quoted(x.link);
@@ -1427,7 +1457,7 @@ pub const Module = struct {
         }, m.o.data_sections and x.g != null, x.link);
         try m.alignTo(x.alignment);
         if (m.format == .elf and x.g != null) {
-            try m.print("\t.type {s},@{s}\n\t.size {s}, {d}\n", .{ name, if (x.thread_local) "tls_object" else "object", name, x.size });
+            try m.print("\t.type {s},{c}{s}\n\t.size {s}, {d}\n", .{ name, m.sigil(), if (x.thread_local) "tls_object" else "object", name, x.size });
         }
         try m.print("{s}:\n", .{name});
         // Two names must not share an address, and Mach-O cuts sections at symbols.
@@ -1441,8 +1471,9 @@ pub const Module = struct {
             const to: usize = @intCast(r.at);
             try m.writeBytes(x.bytes[at..to]);
             const name = try m.quoted(r.link);
-            if (r.add == 0) try m.print("\t.quad {s}\n", .{name}) else if (r.add > 0) try m.print("\t.quad {s}+{d}\n", .{ name, r.add }) else try m.print("\t.quad {s}-{d}\n", .{ name, @abs(r.add) });
-            at = to + 8;
+            const word = m.wordName();
+            if (r.add == 0) try m.print("\t{s} {s}\n", .{ word, name }) else if (r.add > 0) try m.print("\t{s} {s}+{d}\n", .{ word, name, r.add }) else try m.print("\t{s} {s}-{d}\n", .{ word, name, @abs(r.add) });
+            at = to + m.wordSize();
         }
         try m.writeBytes(x.bytes[at..]);
     }
@@ -1476,7 +1507,7 @@ pub const Module = struct {
                 const target = m.links.get(try m.u.symbols.intern(try m.kept(to)));
                 if (target == null or !m.globals.at(target.?).defined) return m.fail(loc, "the alias '{s}' names nothing that is defined here", m.u.decl(g.decl).name);
                 try m.linkage(g, name);
-                if (m.format == .elf) try m.print("\t.type {s},@{s}\n", .{ name, if (g.kind == .function) "function" else if (g.thread_local) "tls_object" else "object" });
+                if (m.format == .elf) try m.print("\t.type {s},{c}{s}\n", .{ name, m.sigil(), if (g.kind == .function) "function" else if (g.thread_local) "tls_object" else "object" });
                 try m.print("\t.set {s}, {s}\n", .{ name, try m.quoted(m.globals.at(target.?).link) });
             } else if (!g.defined) {
                 if (g.binding == .weak) try m.print("\t{s} {s}\n", .{ if (m.format == .macho) ".weak_reference" else ".weak", name });
@@ -1484,7 +1515,7 @@ pub const Module = struct {
             }
         }
         switch (m.format) {
-            .elf => try m.print("\t.section .note.GNU-stack,\"\",@progbits\n", .{}),
+            .elf => try m.print("\t.section .note.GNU-stack,\"\",{c}progbits\n", .{m.sigil()}),
             .macho => try m.print("\t.subsections_via_symbols\n", .{}),
             .coff => {},
         }

@@ -8,7 +8,7 @@
 //! where `%` means nothing.
 //!
 //! Not done, with an error at its place: `asm goto`, operands on the x87 stack, flags as outputs
-//! (`=@cc`), and the constraint `A`.
+//! (`=@cc`), and the constraint `A`. The processors besides x86-64 and ARM64 are in asm_more.sig.
 
 const std = @import("std");
 const opt = @import("opt");
@@ -21,6 +21,7 @@ const exprs = @import("expr.sig");
 const checks = @import("check.sig");
 const convert_ = @import("convert.sig");
 const lower = @import("lower.sig");
+const more = @import("asm_more.sig");
 
 const expansion = assembler.inline_asm;
 const V = opt.ir.V;
@@ -137,6 +138,8 @@ const Want = struct {
     imm: bool = false,
     lo: i64 = std.math.minInt(i64),
     hi: i64 = std.math.maxInt(i64),
+    /// And only those an instruction can hold.
+    form: more.Immediate = .any,
     /// Whatever is there.
     any: bool = false,
     tied: ?u32 = null,
@@ -163,14 +166,32 @@ const Item = struct {
 
 const x86_gp = [_][]const u8{ "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15" };
 
+/// The processors this file knows by itself.
+fn hasOwn(l: *const Lower) bool {
+    return l.m.arch == .x86_64 or l.m.arch == .aarch64;
+}
+/// The most bytes in one register.
+fn most(l: *const Lower, is_vector: bool) u32 {
+    if (!is_vector) return l.word();
+    return if (hasOwn(l) or l.m.arch == .x86) 16 else 8;
+}
+
 fn regName(l: *Lower, loc: u32) lower.Error![]const u8 {
     const x: Loc = @bitCast(loc);
+    if (!hasOwn(l)) {
+        var buf: [8]u8 = undefined;
+        return l.format("{s}", .{try more.regName(l.m.arch, loc, &buf)});
+    }
     if (l.m.arch == .x86_64) return if (x.kind == .gp) x86_gp[x.n] else l.format("xmm{d}", .{x.n});
     return l.format("{c}{d}", .{ @as(u8, if (x.kind == .gp) 'x' else 'v'), x.n });
 }
 
 /// A register to memory whose address is in another.
-fn storeText(l: *Lower, loc: u32, to: u32) lower.Error![]const u8 {
+fn storeText(l: *Lower, loc: u32, size: u32, to: u32) lower.Error![]const u8 {
+    if (!hasOwn(l)) {
+        var buf: [48]u8 = undefined;
+        return l.format("{s}", .{try more.storeText(l.m.arch, loc, size, to, &buf)});
+    }
     const is_vector = State.index(loc) == 1;
     const from = try regName(l, loc);
     const p = try regName(l, to);
@@ -185,6 +206,10 @@ fn named(l: *const Lower, name0: []const u8) ?Named {
     var name = name0;
     while (name.len != 0 and (name[0] == '%' or name[0] == '#')) name = name[1..];
     for ([_][]const u8{ "memory", "cc", "flags", "dirflag", "fpsr", "fpcr", "mxcsr", "redzone" }) |x| if (eql(u8, name, x)) return .nothing;
+    if (!hasOwn(l)) return switch (more.named(l.m.arch, name) orelse return null) {
+        .loc => |loc| .{ .loc = loc },
+        .nothing => .nothing,
+    };
     if (l.m.arch == .x86_64) {
         for (x86_gp, 0..) |x, n| {
             const loc: Named = .{ .loc = Loc.gp(@intCast(n)) };
@@ -220,9 +245,11 @@ fn named(l: *const Lower, name0: []const u8) ?Named {
 /// Registers an operand may be given where the constraint names none: not the stack and frame
 /// pointers, and not those the code generator uses between instructions.
 fn general(l: *const Lower) u32 {
+    if (!hasOwn(l)) return more.general(l.m.arch);
     return if (l.m.arch == .x86_64) 0xffff & ~@as(u32, (1 << 4) | (1 << 5) | (1 << 10)) else 0x1ff8_ffff;
 }
 fn vectors(l: *const Lower) u32 {
+    if (!hasOwn(l)) return more.vectors(l.m.arch);
     return if (l.m.arch == .x86_64) 0x1fff else 0x3fff_ffff;
 }
 
@@ -230,6 +257,10 @@ fn parse(l: *Lower, i: u32) lower.Error!Want {
     const text = textOf(l.u, i);
     const x86 = l.m.arch == .x86_64;
     const unknown = "this constraint is not supported yet";
+    if (!hasOwn(l)) {
+        const c = more.letters(l.m.arch, text) orelse return l.no(i, unknown);
+        return .{ .gp = c.gp, .sse = c.sse, .mem = c.mem, .imm = c.imm, .form = c.form, .lo = c.lo, .hi = c.hi, .both = c.both, .tied = c.tied };
+    }
     var w: Want = .{};
     var k: usize = 0;
     while (k < text.len) : (k += 1) switch (text[k]) {
@@ -344,9 +375,9 @@ fn pinned(l: *Lower, i: u32) lower.Error!?u32 {
         .loc => |loc| {
             const r: Loc = @bitCast(loc);
             // The stack and frame pointers belong to the function.
-            const frame: u32 = if (l.m.arch == .x86_64) 5 else 29;
-            const stack: u32 = if (l.m.arch == .x86_64) 4 else 31;
-            if (r.kind != .gp or (r.n != frame and r.n != stack)) return loc;
+            const own = more.pointers(l.m.arch);
+            if (more.passing(l.m.arch, loc)) return l.no(i, "a variable in this register is not supported");
+            if (r.kind != .gp or (r.n != own.frame and r.n != own.stack)) return loc;
         },
         .nothing => {},
     }
@@ -360,13 +391,13 @@ fn constantOf(l: *Lower, it: *const Item) lower.Error!?expansion.Operand.Value {
     switch (v) {
         .int => |n| {
             const x: i64 = @truncate(n);
-            return if (x >= w.lo and x <= w.hi) .{ .imm = x } else null;
+            return if (x >= w.lo and x <= w.hi and w.form.fits(x)) .{ .imm = x } else null;
         },
         .address => |a| {
             if (l.repOf(it.ty) != .int) return null;
             if (a.isNull()) return if (a.offset >= w.lo and a.offset <= w.hi) .{ .imm = a.offset } else null;
             // With a register to choose, only numbers: an address needs an instruction of its own.
-            if (w.lo != std.math.minInt(i64) or (w.gp != 0 and !w.any)) return null;
+            if (w.lo != std.math.minInt(i64) or w.form != .any or (w.gp != 0 and !w.any)) return null;
             return .{ .symbol = .{ .name = try l.m.quoted(try l.m.linkOf(a, l.u.tree(it.tree).loc)), .addend = a.offset } };
         },
         else => return null,
@@ -405,6 +436,10 @@ fn regType(size: u32, is_vector: bool) Ty {
 fn bitsOf(l: *Lower, it: *const Item, v: Value, is_vector: bool) lower.Error!V {
     const ty = regType(it.size, is_vector);
     if (is_vector and it.size < 4) return l.no(it.tree, "this operand in a vector register is not supported yet");
+    const x0 = try plainBits(l, it, v, is_vector, ty);
+    return if (is_vector) x0 else l.widened(x0, l.isSigned(it.ty));
+}
+fn plainBits(l: *Lower, it: *const Item, v: Value, is_vector: bool, ty: Ty) lower.Error!V {
     switch (v) {
         .none => return error.Unsupported,
         .v => |x| {
@@ -447,6 +482,8 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
     const u = l.u;
     const x = u.tree(i).*;
     const template = textOf(u, x.a);
+    if (!hasOwn(l) and !more.isKnown(l.m.arch) and !x.flags.alt) return l.no(i, "asm with operands is not supported yet on this processor");
+    const special = more.pointers(l.m.arch);
     if (x.flags.alt) {
         _ = try l.blob(try l.format("{s}\n", .{template}), &.{}, .{});
         return;
@@ -462,9 +499,9 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
         .loc => |loc| {
             const n = @as(Loc, @bitCast(loc)).n;
             const is_gp = State.index(loc) == 0;
-            if (is_gp and n == @as(u32, if (l.m.arch == .x86_64) 5 else 29)) return l.no(c, "asm that overwrites the frame pointer is not supported");
+            if (is_gp and n == special.frame) return l.no(c, "asm that overwrites the frame pointer is not supported");
             // The stack pointer is as it was afterwards.
-            if (is_gp and l.m.arch == .x86_64 and n == 4) continue;
+            if (is_gp and n == special.stack) continue;
             s.clobber[State.index(loc)] |= State.bit(loc);
         },
     };
@@ -510,7 +547,8 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
     for (items) |*it| if (it.imm == null and !it.mem and it.want.tied == null and it.want.fixed) {
         const loc = if (it.want.gp != 0) Loc.gp(@ctz(it.want.gp)) else Loc.sse(@ctz(it.want.sse));
         const k = State.index(loc);
-        if (it.size > @as(u32, if (k == 1) 16 else 8)) return l.no(it.tree, "an operand of more than one register is not supported yet");
+        if (more.passing(l.m.arch, loc)) return l.no(it.tree, "an operand in this register is not supported yet");
+        if (it.size > most(l, k == 1)) return l.no(it.tree, "an operand of more than one register is not supported yet");
         const side = if (it.out) &s.out[k] else &s.in[k];
         if (side.* & State.bit(loc) != 0) return l.no(it.tree, "two operands of the asm are in one register");
         side.* |= State.bit(loc);
@@ -520,8 +558,10 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
     for (items) |*it| if (it.imm == null and !it.mem and it.want.tied == null and !it.want.fixed) {
         // Floats go where they are at home if there is a choice.
         const is_vector = it.want.sse != 0 and (it.want.gp == 0 or l.repOf(it.ty) == .flt);
-        const fits = it.size <= @as(u32, if (is_vector) 16 else 8) and it.size != 0;
-        const loc = if (!fits) null else s.pick(if (is_vector) .{ 0, it.want.sse } else .{ it.want.gp, 0 });
+        const fits = it.size <= most(l, is_vector) and it.size != 0;
+        // Of esi and edi there is no byte.
+        const gps = if (l.m.arch == .x86 and it.size == 1) it.want.gp & 0xf else it.want.gp;
+        const loc = if (!fits) null else s.pick(if (is_vector) .{ 0, it.want.sse } else .{ gps, 0 });
         it.reg = loc orelse {
             if (!it.want.mem) return l.no(it.tree, if (fits) too_many else "an operand of more than one register is not supported yet");
             it.mem = true;
@@ -564,7 +604,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
                 _ = try l.set(to.lval, v);
                 continue;
             }
-            if (it.size > @as(u32, if (State.index(to.reg.?) == 1) 16 else 8)) return l.no(it.tree, "an operand of more than one register is not supported yet");
+            if (it.size > most(l, State.index(to.reg.?) == 1)) return l.no(it.tree, "an operand of more than one register is not supported yet");
         }
         const loc = it.reg.?;
         s.in[State.index(loc)] |= State.bit(loc);
@@ -591,7 +631,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
         k.* = t;
         args[n] = .{ try l.addr(t), p };
         n += 1;
-        after = try l.format("{s}{s}", .{ after, try storeText(l, loc, p) });
+        after = try l.format("{s}{s}", .{ after, try storeText(l, loc, it.size, p) });
     }
 
     var ops: [max_operands]expansion.Operand = undefined;
@@ -605,7 +645,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
     const w = &l.m.work;
     const text = expansion.expand(template, ops[0..count], .{
         .target = .{
-            .arch = if (l.m.arch == .x86_64) .x86_64 else .aarch64,
+            .arch = more.archOf(l.m.arch) orelse return error.Unsupported,
             .format = switch (l.m.format) {
                 .elf => .elf,
                 .coff => .coff,
@@ -624,7 +664,9 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
     for (items[0..nout], kept[0..nout]) |*it, k| {
         if (it.mem) continue;
         const ty = regType(it.size, State.index(it.reg.?) == 1);
-        const v = if (k) |t| try l.load(ty, t, false) else blk: {
+        // The text stored a whole register.
+        const behind = if (l.isBig() and ty.isInt()) l.word() - ty.size() else 0;
+        const v = if (k) |t| try l.load(ty, at(t, behind), false) else blk: {
             nret += 1;
             break :blk r[nret - 1];
         };

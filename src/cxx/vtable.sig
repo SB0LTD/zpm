@@ -22,8 +22,8 @@ const Unit = unit.Unit;
 const Parser = parser.Parser;
 pub const Adjust = mangle.Mangler.Adjust;
 
-/// The bytes in front of the first function: the way to the start of the object, and its type.
-pub const head = 16;
+/// The words in front of the first function: the way to the start of the object, and its type.
+pub const head = 2;
 
 /// A function and where the class that has it is.
 pub const Place = struct { f: u32, at: u64 };
@@ -203,8 +203,8 @@ fn find(p: *const Parser, xs: []const u32, kind: u32, d: u32) ?usize {
     return null;
 }
 /// Where the `n`th of them is from the address of the vtable.
-fn before(n: usize) i64 {
-    return -(@as(i64, @intCast(n)) * 8 + head + 8);
+fn before(u: *const Unit, n: usize) i64 {
+    return -(@as(i64, @intCast(n)) + head + 1) * u.target.word();
 }
 
 /// Whether one of two virtual functions overrides the other when their classes allow it.
@@ -224,7 +224,7 @@ pub fn basePlace(p: *Parser, d: u32, v: u32) Error!i64 {
     const mark = u.stack.len;
     defer u.stack.len = mark;
     try h.offsets(d, 0, 0, false, mark);
-    return before(find(p, u.stack.from(mark), Shape.base_offset, v) orelse return u.fail(u.decl(d).loc, "'{s}' does not have this virtual base", u.decl(d).name));
+    return before(u, find(p, u.stack.from(mark), Shape.base_offset, v) orelse return u.fail(u.decl(d).loc, "'{s}' does not have this virtual base", u.decl(d).name));
 }
 /// The same for how `this` moves when `f` of the virtual base `v` is called.
 fn callPlace(p: *Parser, v: u32, f: u32) Error!i64 {
@@ -233,7 +233,7 @@ fn callPlace(p: *Parser, v: u32, f: u32) Error!i64 {
     const mark = u.stack.len;
     defer u.stack.len = mark;
     try h.offsets(v, 0, 0, true, mark);
-    return before(find(p, u.stack.from(mark), Shape.call_offset, f) orelse return u.fail(u.decl(f).loc, "'{s}' has no place in the vtable of a virtual base", u.decl(f).name));
+    return before(u, find(p, u.stack.from(mark), Shape.call_offset, f) orelse return u.fail(u.decl(f).loc, "'{s}' has no place in the vtable of a virtual base", u.decl(f).name));
 }
 
 /// The number of the word that virtual function `f` has in the vtable of its class. A destructor has
@@ -301,10 +301,12 @@ pub const Table = struct { at: u64, point: u32 };
 pub const Group = struct {
     entries: base.List(Entry),
     tables: base.List(Table),
+    /// Bytes of an entry.
+    word: u32,
 
     /// Bytes from the start of the group to the address of the vtable for the object at `at`.
     pub fn pointOf(g: *const Group, at: u64) ?u32 {
-        for (g.tables.slice()) |t| if (t.at == at) return t.point * 8;
+        for (g.tables.slice()) |t| if (t.at == at) return t.point * g.word;
         return null;
     }
 };
@@ -401,7 +403,7 @@ pub fn construction(p: *Parser, a: *base.Arena, whole: u32, d: u32, at: u64, is_
     const n = count(p.u, d);
     var b: Builder = .{
         .h = h,
-        .g = .{ .entries = try .init(a, n.words()), .tables = try .init(a, n.parts) },
+        .g = .{ .entries = try .init(a, n.words()), .tables = try .init(a, n.parts), .word = p.u.target.word() },
         .shared = try .init(a, n.parts),
         .done = try .init(a, n.parts),
     };
