@@ -1550,3 +1550,69 @@ fn onlyStores(f: *const ir.Func, want: u32) !void {
     }
     try std.testing.expectEqual(want, stores);
 }
+
+/// Sums a slot and a parameter around a call; what `dynamic` promises is checked on its output.
+fn dynamicFunc(s: *ir.Scratch, call_gp: u32, call_sse: u32) !ir.Func {
+    var f: ir.Func = try .init(s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
+    const b = try f.newBlock();
+    const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.gp(1) });
+    const slot = try f.append(b, .{ .op = .slot, .ty = .i64, .aux = try f.newSlot(32, 4) });
+    const info = try f.newExtra(ir.Call.words + 4);
+    f.extra[info..][0..ir.Call.words].* = .{ call_gp, call_sse, ir.none, ir.none, 0, 0, 2 };
+    f.extra[info + ir.Call.words ..][0..4].* = .{ slot, ir.Loc.gp(1), x, ir.Loc.gp(2) };
+    _ = try f.append(b, .{ .op = .call, .aux = 0, .info = info });
+    f.has_call = true;
+    const y = try f.append(b, .{ .op = .load, .ty = .i64, .a = slot, .imm = 8 });
+    const sum = try f.append(b, .{ .op = .add, .ty = .i64, .a = x, .b = y });
+    const n = try f.newExtra(3);
+    f.extra[n..][0..3].* = .{ 1, sum, ir.Loc.gp(0) };
+    _ = try f.append(b, .{ .op = .ret, .aux = n });
+    return f;
+}
+test "slots of a function that moves the stack pointer are found from the frame pointer" {
+    const X86 = struct {
+        slots: *u32,
+        size: *u32,
+        pub fn begin(k: @This(), fr: opt.emit.Frame) !void {
+            k.size.* = fr.size + 48 + 8 * @as(u32, @popCount(fr.saved_gp));
+        }
+        pub fn label(_: @This(), _: u32) !void {}
+        pub fn inst(k: @This(), m: opt.emit.M) !void {
+            if (m.b != .mem) return;
+            try std.testing.expect(m.b.mem.base != 4);
+            if (m.b.mem.base != 5) return;
+            try std.testing.expect(m.b.mem.disp < 0 and -m.b.mem.disp <= k.size.*);
+            k.slots.* += 1;
+        }
+    };
+    var slots: u32 = 0;
+    var size: u32 = 0;
+    var s: ir.Scratch = .{ .mem = &test_mem };
+    var f = try dynamicFunc(&s, 0x0fc7, 0xffff);
+    try opt.optimize(&f, &s, .{});
+    _ = try opt.generate(&f, &s, .{
+        .regs = .{ .saved_gp = 0xf008, .saved_sse = 0, .bmi2 = false, .avx = false },
+        .feat = .{},
+        .in_align = 16,
+        .call_align = 16,
+        .dynamic = true,
+        .extra = 48,
+    }, X86{ .slots = &slots, .size = &size });
+    try std.testing.expect(slots >= 2);
+
+    const Arm = struct {
+        slots: *u32,
+        pub fn label(_: @This(), _: u32) !void {}
+        pub fn inst(k: @This(), m: opt.arm64.as.M) !void {
+            if (m.op == .add_imm or m.op == .sub_imm or m.op == .ldr) if (m.a == 29 and m.d != opt.arm64.as.sp) {
+                k.slots.* += 1;
+            };
+        }
+    };
+    slots = 0;
+    s.pos = 0;
+    f = try dynamicFunc(&s, 0x4007_ffff, 0xffff_00ff);
+    try opt.optimize(&f, &s, .{});
+    try opt.arm64.generate(&f, &s, .{ .dynamic = true }, Arm{ .slots = &slots });
+    try std.testing.expect(slots >= 2);
+}

@@ -41,6 +41,9 @@ pub const Config = struct {
     frame: bool = false,
     /// Touch every page of a large frame, in order: Windows grows the stack only that way.
     probe: bool = false,
+    /// The function moves the stack pointer itself (alloca, arrays of variable length): its slots
+    /// are found from the frame pointer. No slot may ask for more than 16.
+    dynamic: bool = false,
 };
 
 /// Everything after the machine-independent passes. `sink` has label(block) and inst(M).
@@ -609,6 +612,7 @@ fn E(comptime Sink: type) type {
             return if (ty == .i64) .i64 else .i32;
         }
         fn slotMem(e: *Self, slot: u32, off: i64) emit.Mem {
+            if (e.conf.dynamic) return .{ .base = fp, .disp = @intCast(@as(i64, e.f.slots[slot].off) + off - e.size - e.saved_size) };
             return .{ .base = sp, .disp = @intCast(@as(i64, e.f.slots[slot].off) + off) };
         }
         fn copy(e: *Self, ty: Ty, d: u8, s: u8) !void {
@@ -673,7 +677,8 @@ fn E(comptime Sink: type) type {
             const d = &e.f.insts[i.a];
             if (d.op == .slot) {
                 if (i.b != none) return error.Unsupported;
-                return e.access(m, sp, e.slotMem(d.aux, d.imm + i.imm).disp, t0);
+                const at = e.slotMem(d.aux, d.imm + i.imm);
+                return e.access(m, at.base, at.disp, t0);
             }
             if (i.b == none) return e.access(m, try e.reg(i.a), i.imm, t0);
             m.a = try e.reg(i.a);
@@ -788,7 +793,7 @@ fn E(comptime Sink: type) type {
             } else if (size != 0) try e.addImm(.i64, sp, sp, -size);
         }
         fn leave(e: *Self) !void {
-            if (e.realign != 0) {
+            if (e.realign != 0 or e.conf.dynamic) {
                 try e.addImm(.i64, sp, fp, -@as(i64, e.saved_size));
             } else if (e.size != 0) try e.addImm(.i64, sp, sp, e.size);
             try e.saves(false);
@@ -1115,7 +1120,8 @@ fn E(comptime Sink: type) type {
                     const s = &f.insts[i.a];
                     if (s.op == .slot) {
                         if (i.b != none) return error.Unsupported;
-                        return e.addImm(.i64, d, sp, e.slotMem(s.aux, s.imm + i.imm).disp);
+                        const at = e.slotMem(s.aux, s.imm + i.imm);
+                        return e.addImm(.i64, d, at.base, at.disp);
                     }
                     var a = try e.reg(i.a);
                     if (i.b != none) {
@@ -1182,7 +1188,8 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         buf[n] = @intCast(vec + g);
         n += 1;
     };
-    var record = conf.frame or lay.has_call or lay.need > 16;
+    if (conf.dynamic and lay.need > 16) return error.Unsupported;
+    var record = conf.frame or conf.dynamic or lay.has_call or lay.need > 16;
     var count: usize = 0;
     for (f.rpo[0..f.nr]) |b| {
         var v = f.blocks[b].first;
