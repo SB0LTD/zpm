@@ -29,16 +29,17 @@ pub const Arch = enum {
     powerpc64le,
     powerpc,
     powerpcle,
+    sparc64,
 
     pub fn is64(a: Arch) bool {
         return switch (a) {
-            .x86_64, .aarch64, .riscv64, .loongarch64, .s390x, .mips64, .mips64el, .powerpc64, .powerpc64le => true,
+            .x86_64, .aarch64, .riscv64, .loongarch64, .s390x, .mips64, .mips64el, .powerpc64, .powerpc64le, .sparc64 => true,
             else => false,
         };
     }
     /// The most significant byte of a number comes first.
     pub fn isBig(a: Arch) bool {
-        return a == .s390x or a == .mips or a == .mips64 or a == .powerpc64 or a == .powerpc;
+        return a == .s390x or a == .mips or a == .mips64 or a == .powerpc64 or a == .powerpc or a == .sparc64;
     }
     pub fn isPpc(a: Arch) bool {
         return switch (a) {

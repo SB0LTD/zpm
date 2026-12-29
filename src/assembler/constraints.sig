@@ -176,6 +176,7 @@ pub fn parse(text: []const u8, arch: Arch, diag: *Diag) Error!Constraint {
                 .loongarch64 => loongarchLetter(a, text[i..]),
                 .arm, .thumb => arm32Letter(a, text[i..], arch == .thumb),
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => ppcLetter(a, text[i..]),
+                .sparc64 => sparcLetter(a, text[i..]),
             };
             if (used == 0) return fail(diag, "unknown constraint '{s}'", .{text});
             i += used - 1;
@@ -216,6 +217,9 @@ fn allGeneral(arch: Arch) u32 {
         .arm, .thumb => 0x5fff,
         // r1, r2 and r13 have a purpose of their own.
         .powerpc64, .powerpc64le, .powerpc, .powerpcle => 0xffff_dff9,
+        // Not %g0, what an address takes on the way (%g1, %g5), what the system has, the
+        // stack, frames and ways back.
+        .sparc64 => sparc_general,
     };
 }
 
@@ -396,6 +400,23 @@ fn mipsLetter(a: *Alternative, t: []const u8) usize {
     return 1;
 }
 
+const sparc_general = 0x3fff_3f1c;
+fn sparcLetter(a: *Alternative, t: []const u8) usize {
+    switch (t[0]) {
+        // Of bit n the register is %f(2n), or for 32 bits %f(2n+1).
+        'f', 'e' => a.registers.vector |= 0x7fff,
+        'h' => a.registers.general |= sparc_general,
+        'I' => a.immediate = range(-4096, 4095),
+        'J' => a.immediate = range(0, 0),
+        'L' => a.immediate = range(-1024, 1023),
+        'M' => a.immediate = range(-512, 511),
+        'O' => a.immediate = range(4096, 4096),
+        'P' => a.immediate = range(-1, -1),
+        'T' => a.memory = true,
+        else => return 0,
+    }
+    return 1;
+}
 fn zLetter(a: *Alternative, t: []const u8) usize {
     switch (t[0]) {
         'a' => a.registers.general |= 0x7ffe,
@@ -492,6 +513,11 @@ pub fn byName(name: []const u8, arch: Arch) ?Registers {
             const n = arm32.plain(name) orelse return null;
             const bit = @as(u32, 1) << @intCast(n & 31);
             return if (n < 16) .{ .general = bit } else .{ .vector = bit };
+        },
+        .sparc64 => {
+            const s = @import("sparc64.sig");
+            if (s.general(name)) |n| return .{ .general = @as(u32, 1) << @intCast(n) };
+            return .{ .vector = @as(u32, 1) << @intCast((s.float(name) orelse return null) / 2) };
         },
     }
 }

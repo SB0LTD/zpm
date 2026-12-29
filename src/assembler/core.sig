@@ -18,6 +18,7 @@ const s390x = @import("s390x.sig");
 const mips = @import("mips.sig");
 const loongarch = @import("loongarch.sig");
 const powerpc = @import("powerpc.sig");
+const sparc64 = @import("sparc64.sig");
 const cfi = @import("cfi.sig");
 const lines = @import("lines.sig");
 
@@ -383,6 +384,9 @@ pub const Fix = enum(u8) {
     p_ds16,
     p_r16,
     p_mark,
+    // SPARC; aux: the relocation, which says what field it is
+    v_abs,
+    v_pc,
 
     pub fn relative(f: Fix) bool {
         return switch (f) {
@@ -396,6 +400,7 @@ pub const Fix = enum(u8) {
             .m_b24, .m_ldr12, .m_ldr8, .m_vldr, .m_adr, .m_movw_rel, .m_movt_rel, .m_prel31 => true,
             .t_b24, .t_b20, .t_b11, .t_b8, .t_cbz, .t_ldr12, .t_ldr8, .t_ldrd8, .t_adr12, .t_adr8, .t_movw_rel, .t_movt_rel => true,
             .p_b24, .p_b14, .p_r16 => true,
+            .v_pc => true,
             else => false,
         };
     }
@@ -873,6 +878,7 @@ pub const Asm = struct {
                 if (a.arch() == .s390x and try s390x.directive(a, w, &l)) return;
                 if (a.arch().isArm32() and try arm.directive(a, w, &l)) return;
                 if (a.arch().isPpc() and try powerpc.directive(a, w, &l)) return;
+                if (a.arch() == .sparc64 and try sparc64.directive(a, w, &l)) return;
                 return a.unsupported("unknown directive '{s}'", .{w});
             }
             // Name .req register
@@ -908,6 +914,7 @@ pub const Asm = struct {
             .loongarch64 => try loongarch.instruction(a, w, l),
             .arm, .thumb => try arm.instruction(a, w, l),
             .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.instruction(a, w, l),
+            .sparc64 => try sparc64.instruction(a, w, l),
         }
         if (!l.done()) return a.fail("unexpected '{s}' after the instruction", .{l.rest()});
     }
@@ -2224,6 +2231,7 @@ pub const Asm = struct {
                         .loongarch64 => loongarch.nops(b),
                         .arm, .thumb => arm.nops(b, f.cc != 0),
                         .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.nops(b, a.arch().isBig()),
+                        .sparc64 => sparc64.nops(b),
                     } else {
                         const v: u64 = if (f.expr == none) 0 else @bitCast(a.constOf(f.expr) orelse 0);
                         repeat(b, v, f.width, a.arch().isBig());
@@ -2413,6 +2421,7 @@ pub const Asm = struct {
             .loongarch64 => try loongarch.relocation(a, kind, v.mod),
             .arm, .thumb => try arm.relocation(a, kind, v.mod, a.aux_now),
             .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.relocation(a, kind, v.mod),
+            .sparc64 => try sparc64.relocation(a, kind, v.mod, a.aux_now),
         } };
     }
 
@@ -2426,6 +2435,7 @@ pub const Asm = struct {
             .loongarch64 => loongarch.dataReloc(a, kind, mod),
             .arm, .thumb => arm.dataReloc(a, kind, mod),
             .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.dataReloc(a, kind, mod),
+            .sparc64 => sparc64.dataReloc(a, kind, mod),
         };
     }
 
@@ -2553,6 +2563,7 @@ pub const Asm = struct {
                 .loongarch64 => try loongarch.patch(a, f, b, x, mod),
                 .arm, .thumb => try arm.patch(a, f, b, x, mod),
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.patch(a, f, b, x, mod),
+                .sparc64 => try sparc64.patch(a, f, b, x, mod),
                 else => return a.fail("the value cannot be put here", .{}),
             },
         }
@@ -2704,6 +2715,7 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
         .comment = switch (t.arch) {
             .x86_64, .x86, .riscv64, .riscv32, .loongarch64, .s390x => '#',
             .mips, .mipsel, .mips64, .mips64el, .powerpc64, .powerpc64le, .powerpc, .powerpcle => '#',
+            .sparc64 => '!',
             .aarch64 => if (t.format == .macho) ';' else 0,
             .arm, .thumb => '@',
         },
@@ -2722,6 +2734,7 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
     if (t.format != .elf and (t.arch.isRiscv() or t.arch == .loongarch64)) return a.unsupported("this processor has only ELF", .{});
     if (t.format != .elf and t.arch.isArm32()) return a.unsupported("32-bit ARM has only ELF", .{});
     if (t.format != .elf and t.arch.isPpc()) return a.unsupported("PowerPC has only ELF", .{});
+    if (t.format != .elf and t.arch == .sparc64) return a.unsupported("SPARC has only ELF", .{});
     try directives.start(&a);
     return a;
 }
