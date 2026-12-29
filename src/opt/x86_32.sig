@@ -1194,10 +1194,12 @@ fn E(comptime Sink: type) type {
                     try e.copy(.i32, d, as.eax);
                 },
                 .fence => if (i.imm != 0) try e.out(.{ .op = .mfence }),
-                .frame => if (i.imm == 0)
-                    try e.out(.{ .op = .mov, .d = d, .b = .{ .mem = .{ .base = as.ebp, .disp = 4 } } })
-                else
-                    try e.copy(.i32, d, as.ebp),
+                .frame => switch (i.imm) {
+                    0 => try e.out(.{ .op = .mov, .d = d, .b = .{ .mem = .{ .base = as.ebp, .disp = 4 } } }),
+                    // The arguments on the stack begin 8 bytes behind it.
+                    1 => try e.copy(.i32, d, as.ebp),
+                    else => return error.Unsupported,
+                },
                 .br, .brcc, .unreach => {},
                 .ret => {
                     const ar = f.rets(v);
@@ -1266,7 +1268,19 @@ fn E(comptime Sink: type) type {
             }
             if (i.a == none) {
                 try e.flush();
-                try e.out(.{ .op = .call_sym, .aux = i.aux, .how = e.conf.reach(i.aux) });
+                const how = e.conf.reach(i.aux);
+                var t: u8 = as.no_reg;
+                if (how == .got) {
+                    // One that has no argument and is the callee's anyway.
+                    t = for ([_]u8{ as.eax, as.ecx, as.edx }) |g| {
+                        if ((c.gp_clobber >> @intCast(g)) & 1 == 0) continue;
+                        k = 0;
+                        while (k < ar.len) : (k += 2) {
+                            if (ar[k + 1] != top80 and ra.regOf(Target, ar[k + 1]) == g) break;
+                        } else break g;
+                    } else return error.Unsupported;
+                }
+                try e.out(.{ .op = .call_sym, .d = t, .aux = i.aux, .how = how });
             } else {
                 const t = try e.reg(i.a);
                 const wait: emit.Mem = .{ .base = as.esp, .disp = if (fast) @intCast(c.stack_size - 4) else 0 };

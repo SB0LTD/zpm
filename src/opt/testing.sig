@@ -210,7 +210,7 @@ pub const params32 = [params.len]Param{
     .{ .ty = .i32, .loc = ir.Loc.stack(8) },
 };
 pub const Inputs = [params.len]u64;
-/// Library functions of a 32-bit processor (split64.sig, softfloat.sig) as the interpreter knows them.
+/// Library functions of a 32-bit processor (split64.sig, softfloat32.sig) as the interpreter knows them.
 pub const Library = *const fn (m: *Mem, sym: u32, args: []const u32) Failure!?u64;
 
 /// Runs the IR.
@@ -1100,7 +1100,7 @@ pub const Gen = struct {
                 try g.set(sum, ty, try g.add(.{ .op = all[g.r.uintLessThan(usize, 4)], .ty = ty, .a = try g.get(sum, ty), .b = x }));
             }
         }
-        if (ty == .i64 and sum != none and g.r.boolean()) {
+        if (g.ptr == .i64 and ty == .i64 and sum != none and g.r.boolean()) {
             const m = try g.add(.{ .op = .add, .ty = .i64, .a = i, .b = try g.con(.i64, g.r.uintLessThan(u32, 3)) });
             const w = try g.add(.{ .op = .mul, .ty = .i64, .a = m, .b = try g.con(.i64, ([_]i64{ 6, 7, 24, -40 })[g.r.uintLessThan(usize, 4)]) });
             try g.set(sum, .i64, try g.add(.{ .op = .xor, .ty = .i64, .a = try g.get(sum, .i64), .b = w }));

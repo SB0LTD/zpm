@@ -410,6 +410,7 @@ const Split = struct {
                 const lo = if (i.from == .i32) a else try p.put(.{ .op = i.op, .ty = .i32, .from = i.from, .a = a });
                 return p.set(v, .{ .lo = lo, .hi = if (i.op == .zext) try p.con(0) else try p.by(.sar, lo, 31) });
             },
+            .copy => if (wide) return p.set(v, try p.pair(i.a)),
             .trunc => if (i.from == .i64) {
                 if (ty == .i32) {
                     p.fwd[v] = p.get(i.a);

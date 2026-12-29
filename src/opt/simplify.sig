@@ -458,6 +458,8 @@ fn part(p: *Pass, v: V, st: V, r: Range) Error!bool {
 fn through(p: *Pass, v: V, r: Range) Error!bool {
     const f = p.f;
     if (r.size > 32 or f.insts[r.base].op != .slot) return false;
+    // A 32-bit processor's float loads want an aligned address, which copied integers do not promise.
+    if (f.ptr == .i32 and f.insts[v].ty.isFloat()) return false;
     const all: u32 = @truncate((@as(u64, 1) << @intCast(r.size)) - 1);
     var have: u32 = 0;
     var loads: [32]V = undefined;
