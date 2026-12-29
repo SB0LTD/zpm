@@ -15,8 +15,18 @@ const V = ir.V;
 const B = ir.B;
 const none = ir.none;
 
-/// A memory-changing instruction, and what came before it.
-const Mem = struct { v: V, up: u32 };
+/// A memory-changing instruction, and what came before it. Without one: where ways meet at the
+/// start of `block`, `up` is the state before they parted. Unknown memory has neither.
+const Mem = struct {
+    v: V = none,
+    up: u32 = none,
+    block: B = none,
+    /// Of a loop: what it writes, `writes[first..][0..n]`.
+    first: u32 = 0,
+    n: u32 = 0,
+};
+/// A loop that writes more often is unknown memory.
+const max_writes = 12;
 
 const Pass = struct {
     f: *Func,
@@ -25,6 +35,8 @@ const Pass = struct {
     chain: []V,
     mem: []Mem,
     nm: u32 = 1, // node 0: unknown memory
+    writes: []V,
+    nw: u32 = 0,
     /// Memory state at the end of each block, and at each load (by instruction).
     out: []u32,
     at_load: []u32,
@@ -36,6 +48,65 @@ const Pass = struct {
         if (v == none) return v;
         while (p.repl[v] != none) v = p.repl[v];
         return v;
+    }
+
+    /// Memory at the start of a block that is reached in several ways.
+    fn meet(p: *Pass, b: B) Mem {
+        const f = p.f;
+        if (b == 0 or f.blocks[b].npreds == 0) return .{};
+        var m: Mem = .{ .block = b, .up = p.out[f.blocks[b].idom], .first = p.nw };
+        var loop = false;
+        for (f.preds(b)) |x| if (f.blocks[x].order >= f.blocks[b].order) {
+            if (!f.dominates(b, x)) return .{};
+            loop = true;
+        };
+        if (!loop) return m;
+        if (f.blocks[b].header != b) return .{};
+        for (f.rpo[f.blocks[b].order..f.nr]) |x| {
+            if (!cfg.inLoop(f, b, x)) continue;
+            var v = f.blocks[x].first;
+            while (v != none) : (v = f.insts[v].next) switch (f.insts[v].op) {
+                .store, .memcpy, .memmove, .memset => {
+                    if (m.n == max_writes) return .{};
+                    p.writes[m.first + m.n] = v;
+                    m.n += 1;
+                },
+                // Only a slot nobody else knows survives those.
+                else => |op| if (op == .call or op.isAtomic()) {
+                    if (m.n == max_writes) return .{};
+                    p.writes[m.first + m.n] = v;
+                    m.n += 1;
+                },
+            };
+        }
+        p.nw += m.n;
+        return m;
+    }
+    /// Whether nothing between `from` and the earlier state `to` can change the bytes of `r`.
+    fn untouched(p: *Pass, from: u32, to: u32, r: Range, left: *u32) bool {
+        var node = from;
+        while (node != to) {
+            if (left.* == 0) return false;
+            left.* -= 1;
+            const m = p.mem[node];
+            if (m.v != none) {
+                if (clobbers(p.f, p.escaped, m.v, r) != .no) return false;
+            } else if (!p.across(m, r, left)) return false;
+            node = m.up;
+        }
+        return true;
+    }
+    /// The same from the start of a block where ways meet to where they parted. An address of
+    /// another round of a loop is no danger: what is found before the loop was computed there.
+    fn across(p: *Pass, m: Mem, r: Range, left: *u32) bool {
+        const f = p.f;
+        if (m.block == none) return false;
+        for (p.writes[m.first..][0..m.n]) |w| if (clobbers(f, p.escaped, w, r) != .no) return false;
+        for (f.preds(m.block)) |x| {
+            if (f.blocks[x].order >= f.blocks[m.block].order) continue;
+            if (!p.untouched(p.out[x], m.up, r, left)) return false;
+        }
+        return true;
     }
 };
 
@@ -49,17 +120,20 @@ pub fn run(f: *Func, s: *Scratch) Error!bool {
     for (f.insts[0..f.n]) |*i| if (i.op.hasEffect()) {
         stores += 1;
     };
+    var headers: usize = 0;
+    for (f.rpo[0..f.nr]) |b| headers += @intFromBool(f.blocks[b].header == b);
     var p: Pass = .{
         .f = f,
         .repl = try s.fill(V, f.insts.len, none),
         .table = try s.fill(V, @as(usize, 1) << tbits, none),
         .chain = try s.fill(V, f.insts.len, none),
         .mem = try s.take(Mem, stores + f.nb),
+        .writes = try s.take(V, headers * max_writes),
         .out = try s.fill(u32, f.nb, 0),
         .at_load = try s.fill(u32, f.insts.len, 0),
         .escaped = try s.fill(bool, f.ns + 1, false),
     };
-    p.mem[0] = .{ .v = none, .up = none };
+    p.mem[0] = .{};
     escapes(f, p.escaped);
     var changed = false;
     for (f.rpo[0..f.nr]) |b| {
@@ -67,7 +141,7 @@ pub fn run(f: *Func, s: *Scratch) Error!bool {
         if (preds.len == 1 and f.blocks[preds[0]].order < f.blocks[b].order) {
             p.now = p.out[preds[0]];
         } else {
-            p.mem[p.nm] = .{ .v = none, .up = none };
+            p.mem[p.nm] = p.meet(b);
             p.now = p.nm;
             p.nm += 1;
         }
@@ -296,6 +370,7 @@ fn visitMemory(p: *Pass, v: V) Error!bool {
     } else c = none;
     const r = range(f, v);
     var node = p.now;
+    var left: u32 = 100;
     for (0..48) |_| {
         if (c != none and p.at_load[c] == node) {
             p.repl[v] = c;
@@ -303,7 +378,11 @@ fn visitMemory(p: *Pass, v: V) Error!bool {
             return true;
         }
         const m = p.mem[node];
-        if (m.v == none) break;
+        if (m.v == none) {
+            if (!p.across(m, r, &left)) break;
+            node = m.up;
+            continue;
+        }
         const d = &f.insts[m.v];
         switch (clobbers(f, p.escaped, m.v, r)) {
             .no => {},
