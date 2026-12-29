@@ -1194,10 +1194,12 @@ fn E(comptime Sink: type) type {
                     try e.copy(.i32, d, as.eax);
                 },
                 .fence => if (i.imm != 0) try e.out(.{ .op = .mfence }),
-                .frame => if (i.imm == 0)
-                    try e.out(.{ .op = .mov, .d = d, .b = .{ .mem = .{ .base = as.ebp, .disp = 4 } } })
-                else
-                    try e.copy(.i32, d, as.ebp),
+                .frame => switch (i.imm) {
+                    0 => try e.out(.{ .op = .mov, .d = d, .b = .{ .mem = .{ .base = as.ebp, .disp = 4 } } }),
+                    // The arguments on the stack begin 8 bytes behind it.
+                    1 => try e.copy(.i32, d, as.ebp),
+                    else => return error.Unsupported,
+                },
                 .br, .brcc, .unreach => {},
                 .ret => {
                     const ar = f.rets(v);
