@@ -464,7 +464,9 @@ pub const Mangler = struct {
                     },
                     .literal => {
                         try m.put("li");
-                        try m.source(u.text(x.name));
+                        // The name is `""_x`.
+                        const n = u.text(x.name);
+                        try m.source(if (n.len > 2) n[2..] else n);
                     },
                     .guide => return m.refuse("a deduction guide has no name in object files"),
                     .plain => {

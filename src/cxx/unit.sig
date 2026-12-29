@@ -40,7 +40,7 @@ pub const DeclKind = enum(u8) {
     class,
     /// `ty` is the enumeration, `a` raw underlying type.
     enumeration,
-    /// `lo`/`hi` in `a`, `b`: the value.
+    /// `a` and `b`: the low and high 32 bits of the value.
     enumerator,
     /// `x` is its Template. The declaration it makes is `Template.pattern`.
     template,
@@ -697,7 +697,11 @@ pub const Unit = struct {
     pub fn target_of(u: *const Unit, d: u32) u32 {
         var i = d;
         while (true) switch (u.decl(i).kind) {
-            .using_shadow, .namespace_alias => i = u.decl(i).a,
+            .using_shadow, .namespace_alias => {
+                // A bound pack of templates stands for no single one.
+                if (u.decl(i).a == none) return i;
+                i = u.decl(i).a;
+            },
             else => return i,
         };
     }
