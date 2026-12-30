@@ -11,6 +11,7 @@ const unit = @import("unit.sig");
 const layout = @import("layout.sig");
 const lookup = @import("lookup.sig");
 const features = @import("features.sig");
+const gen_unwind = @import("gen_unwind.sig");
 const parser = @import("parser.sig");
 const decls = @import("decl.sig");
 const exprs = @import("expr.sig");
@@ -165,10 +166,23 @@ pub fn check(p: *Parser, x: *const Tree, b: Builtin, args: []const u32) base.Err
         .__builtin_isgreater, .__builtin_isgreaterequal, .__builtin_isless, .__builtin_islessequal, .__builtin_islessgreater, .__builtin_isunordered, .__builtin_verbose_trap => 2,
         .__builtin_fpclassify => 6,
         .library_function => return p.failAt(x.loc, "this function is not declared", none),
+        .__builtin_wasm_memory_grow, .__builtin_wasm_throw => 2,
         else => 1,
     };
     if (args.len != n) return p.failAt(x.loc, "this built-in function has another number of arguments", none);
     switch (b) {
+        .__builtin_wasm_memory_size, .__builtin_wasm_memory_grow => {
+            if (u.target.arch != .wasm32) return p.failAt(x.loc, "this built-in function is only for WebAssembly", none);
+            if (try constant.unsigned(p, args[0]) != 0) return p.failAt(x.loc, "there is only the memory 0", none);
+            const word = try checks.sizeType(p);
+            if (b == .__builtin_wasm_memory_size) return checks.builtinCall(p, x, b, &.{args[0]}, word);
+            return checks.builtinCall(p, x, b, &.{ args[0], try checks.convert(p, args[1], word) }, word);
+        },
+        .__builtin_wasm_throw => {
+            if (u.target.arch != .wasm32) return p.failAt(x.loc, "this built-in function is only for WebAssembly", none);
+            if (try constant.unsigned(p, args[0]) > 1) return p.failAt(x.loc, "there are only the exceptions 0, of C++, and 1, of longjmp", none);
+            return checks.builtinCall(p, x, b, &.{ args[0], try checks.convert(p, args[1], try t.pointer(.basic(.void))) }, .basic(.void));
+        },
         .__builtin_bswap128 => return checks.builtinCall(p, x, b, &.{try checks.convert(p, args[0], .basic(.uint128))}, .basic(.uint128)),
         .__builtin_bswapg, .__builtin_clzg, .__builtin_ctzg, .__builtin_popcountg => {
             const v = try convert_.rvalue(p, args[0]);
@@ -245,6 +259,7 @@ pub fn value(r: *Runner, i: u32, t: *const Tree, b: Builtin) base.Error!constant
     const ty = u.tree(args[0]).ty;
     switch (b) {
         .library_function => return libraryValue(r, i, t, args),
+        .__builtin_wasm_memory_size, .__builtin_wasm_memory_grow, .__builtin_wasm_throw => return r.fail(i, "this built-in function is no constant"),
         .__builtin_nans, .__builtin_nansf, .__builtin_nansl => return r.fail(i, "a signaling NaN is no constant"),
         .__builtin_verbose_trap => return r.fail(i, "the end of what is allowed is reached in this constant"),
         .__builtin_bswap128, .__builtin_bswapg, .__builtin_clzg, .__builtin_ctzg, .__builtin_popcountg => {
@@ -359,6 +374,19 @@ pub fn code(l: *Lower, i: u32, x: *const Tree, b: Builtin) lower.Error!Value {
     const ty = u.tree(args[0]).ty;
     switch (b) {
         .library_function => return libraryCode(l, x, args),
+        .__builtin_wasm_memory_size, .__builtin_wasm_memory_grow => {
+            const grows = b == .__builtin_wasm_memory_grow;
+            var list: [1][2]u32 = undefined;
+            if (grows) list[0] = .{ (try l.expr(args[1])).v, opt.ir.Loc.gp(0) };
+            const r = try l.blob(if (grows) "\tmemory.grow 0\n" else "\tmemory.size 0\n", list[0..@intFromBool(grows)], .{ .ret = .{ .{ .ty = .i32, .loc = opt.ir.Loc.gp(0) }, .{} } });
+            return .{ .v = r[0] };
+        },
+        .__builtin_wasm_throw => {
+            const which = try constant.unsigned(l.p, args[0]);
+            const e = (try l.expr(args[1])).v;
+            _ = try l.blob(if (which == 0) "\tthrow __cpp_exception\n" else "\tthrow __c_longjmp\n", &.{.{ e, opt.ir.Loc.gp(0) }}, .{ .noreturn_ = true, .throws = which == 0 and gen_unwind.on(l) });
+            return .none;
+        },
         .__builtin_verbose_trap => {
             try l.stop(.trap);
             return .none;

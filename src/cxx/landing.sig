@@ -21,6 +21,8 @@ const Lower = lower.Lower;
 
 /// Whether the function in `l` needs any of this.
 pub fn isNeeded(l: *const Lower) bool {
+    // Nobody but the code itself asks: `writeActions`.
+    if (l.m.arch == .wasm32) return false;
     return l.guards != 0 or l.strict;
 }
 
@@ -90,16 +92,7 @@ pub fn write(l: *Lower, label: []const u8, calls: []const [2]u32, number: u32, f
     }
     try m.print("{s}d:\n", .{label});
 
-    for (m.actions.slice()) |x| {
-        if (x.n == 0) continue;
-        const list = m.chain.items[x.first..][0..x.n];
-        for (list, 0..) |f, k| {
-            // The next record follows, or there is none.
-            const more = k + 1 < list.len or x.cleanup;
-            try m.print("\t.sleb128 {d}\n\t.byte {d}\n", .{ f, @intFromBool(more) });
-        }
-        if (x.cleanup) try m.print("\t.byte 0\n\t.byte 0\n", .{});
-    }
+    try writeRecords(l);
 
     if (filters.len == 0) return;
     try m.alignTo(if (m.format == .coff) 8 else 4);
@@ -125,6 +118,61 @@ pub fn write(l: *Lower, label: []const u8, calls: []const [2]u32, number: u32, f
     try m.print("{s}t:\n", .{label});
 }
 
+/// The filters of each action.
+fn writeRecords(l: *Lower) Error!void {
+    const m = l.m;
+    for (m.actions.slice()) |x| {
+        if (x.n == 0) continue;
+        const list = m.chain.items[x.first..][0..x.n];
+        for (list, 0..) |f, k| {
+            // The next record follows, or there is none.
+            const more = k + 1 < list.len or x.cleanup;
+            try m.print("\t.sleb128 {d}\n\t.byte {d}\n", .{ f, @intFromBool(more) });
+        }
+        if (x.cleanup) try m.print("\t.byte 0\n\t.byte 0\n", .{});
+    }
+}
+
+/// The table on WebAssembly: there are no addresses in it, the landing pads say themselves which
+/// action is theirs. So it has an entry for every action, in place of those for calls.
+pub fn writeActions(l: *Lower) Error!void {
+    const m = l.m;
+    const name = l.exception_table;
+    if (name.len == 0) return;
+    const work = m.work.pos;
+    defer m.work.pos = work;
+    const filters = m.filters.slice();
+    const places = try m.work.take(u32, m.actions.len);
+    // Bytes of the entries, and of the records so far.
+    var calls: u32 = 0;
+    var records: u32 = 0;
+    for (m.actions.slice(), places, 0..) |x, *p, k| {
+        p.* = if (x.n == 0) 0 else records + 1;
+        calls += ulebSize(@intCast(k)) + ulebSize(p.*);
+        if (x.n == 0) continue;
+        for (m.chain.items[x.first..][0..x.n]) |f| records += slebSize(f) + 1;
+        if (x.cleanup) records += 2;
+    }
+    // The distance to the end of the types always takes three bytes: the space in front of them
+    // depends on it.
+    const front = 1 + ulebSize(calls) + calls + records;
+    const space = (4 - (5 + front) % 4) % 4;
+    const far = front + space + 4 * filters.len;
+    if (far >= 1 << 21) return error.Unsupported;
+    try enterSection(l);
+    try m.print("\t.type {s},@object\n\t.size {s}, {d}\n{s}:\n\t.byte 255\n\t.byte 0\n", .{ name, name, 5 + far, name });
+    try m.print("\t.byte {d}\n\t.byte {d}\n\t.byte {d}\n", .{ (far & 127) | 128, ((far >> 7) & 127) | 128, far >> 14 });
+    try m.print("\t.byte 1\n\t.uleb128 {d}\n", .{calls});
+    for (places, 0..) |p, k| try m.print("\t.uleb128 {d}\n\t.uleb128 {d}\n", .{ k, p });
+    try writeRecords(l);
+    if (space != 0) try m.print("\t.zero {d}\n", .{space});
+    var k = filters.len;
+    while (k > 0) {
+        k -= 1;
+        if (filters[k].link.len == 0) try m.print("\t.long 0\n", .{}) else try m.print("\t.long {s}\n", .{try m.quoted(filters[k].link)});
+    }
+}
+
 fn enterSection(l: *Lower) Error!void {
     const m = l.m;
     switch (m.format) {
@@ -132,7 +180,9 @@ fn enterSection(l: *Lower) Error!void {
             // `.handlerdata` is the section already.
             if (m.arch.isArm()) return m.alignTo(4);
             const g = m.now orelse return error.Unsupported;
-            const name = if (g.selectany or m.o.function_sections) try m.quoted(try l.format(".gcc_except_table.{s}", .{g.link})) else ".gcc_except_table";
+            // All data is in one memory there, and so is this.
+            const of: []const u8 = if (m.arch == .wasm32) ".rodata.gcc_except_table" else ".gcc_except_table";
+            const name = if (g.selectany or m.o.function_sections) try m.quoted(try l.format("{s}.{s}", .{ of, g.link })) else of;
             if (g.selectany) {
                 // It goes when the function goes.
                 try m.print("\t.section {s},\"aG\",{c}progbits,{s},comdat\n", .{ name, m.sigil(), try m.quoted(g.link) });
@@ -148,6 +198,12 @@ fn enterSection(l: *Lower) Error!void {
     }
 }
 
+fn ulebSize(v: u32) u32 {
+    var n: u32 = 1;
+    var x = v;
+    while (x > 127) : (x >>= 7) n += 1;
+    return n;
+}
 fn slebSize(v: u32) u32 {
     var n: u32 = 1;
     var x = v;
@@ -161,4 +217,6 @@ test "sizes of filters" {
     try std.testing.expectEqual(2, slebSize(64));
     try std.testing.expectEqual(2, slebSize(8191));
     try std.testing.expectEqual(3, slebSize(8192));
+    try std.testing.expectEqual(1, ulebSize(127));
+    try std.testing.expectEqual(2, ulebSize(128));
 }

@@ -15,6 +15,10 @@
 //! Windows the unwinder does not ask when the call is the last thing before the function's end,
 //! so there these calls have a landing pad as well. An exception that leaves a destructor while
 //! another one passes ends the program too, by a landing pad that catches everything.
+//!
+//! WebAssembly has no unwinder that reads tables: the engine gives every exception of C++ to the
+//! innermost landing pad, so a function that must not throw needs one too. Where a handler may be
+//! meant, the landing pad itself asks the personality function (`choose`).
 
 const std = @import("std");
 const opt = @import("opt");
@@ -59,9 +63,10 @@ pub const Filter = struct { link: []const u8 };
 
 pub const Guard = struct { action: u32, pad: B };
 
-/// Whether exceptions exist at all.
+/// Whether exceptions exist at all. On WebAssembly the engine has to know them, and only the
+/// option for that says so: without it a `throw` calls the library, and no handler is entered.
 pub fn on(l: *const Lower) bool {
-    return l.u.options.exceptions;
+    return l.u.options.exceptions and (l.m.arch != .wasm32 or l.u.options.wasm_exceptions);
 }
 
 /// Functions of the library that throw. The others are asked for without looking.
@@ -78,7 +83,7 @@ pub fn libraryThrows(name: []const u8) bool {
 pub fn guard(l: *Lower) Error!?Guard {
     if (!on(l)) return null;
     const m = l.m;
-    const gaps = l.quiet and m.format != .coff;
+    const gaps = l.quiet and m.format != .coff and m.arch != .wasm32;
     const first = m.chain.len;
     if (l.unwinding) {
         if (gaps) {
@@ -86,7 +91,7 @@ pub fn guard(l: *Lower) Error!?Guard {
             return null;
         }
         _ = try m.chain.add(try filterOf(l, null));
-        return .{ .action = try actionOf(l, first, false), .pad = try landing(l, try stopBlock(l)) };
+        return .{ .action = try actionOf(l, first, false), .pad = try landing(l, try stopBlock(l), null) };
     }
     var cleanup = false;
     var some = false;
@@ -114,9 +119,10 @@ pub fn guard(l: *Lower) Error!?Guard {
         }
         _ = try m.chain.add(try filterOf(l, null));
         // The program ends: what would have been destroyed does not matter.
-        if (!some) return .{ .action = try actionOf(l, first, false), .pad = try landing(l, try stopBlock(l)) };
+        if (!some) return .{ .action = try actionOf(l, first, false), .pad = try landing(l, try stopBlock(l), null) };
     } else if (!some and !cleanup) return null;
-    return .{ .action = try actionOf(l, first, cleanup), .pad = try landing(l, try way(l, top)) };
+    const action = try actionOf(l, first, cleanup);
+    return .{ .action = action, .pad = try landing(l, try way(l, top), if (some) action else null) };
 }
 
 /// How many of the first `n` entries matter here: those above are being undone, or no longer needed.
@@ -170,14 +176,22 @@ fn exception(l: *Lower) Error!V {
     return l.load(l.ptr, try l.slotRef(l.exception_slot), false);
 }
 
-/// A landing pad: every call has its own. It goes to `to`.
-fn landing(l: *Lower, to: B) Error!B {
+/// A landing pad: every call has its own. It goes to `to`. `action`: if there are handlers.
+fn landing(l: *Lower, to: B, action: ?u32) Error!B {
     const saved = l.cur;
     defer l.cur = saved;
     try slots(l);
     const b = try l.newBlock();
     l.cur = b;
     if (l.pad_symbol == none) l.pad_symbol = try l.m.blob("");
+    if (l.m.arch == .wasm32) {
+        const e = (try l.rawCall(l.pad_symbol, none, &.{}, .{ .ret = .{ .{ .ty = l.ptr, .loc = Loc.gp(0) }, .{} } }))[0];
+        try l.store(l.ptr, try l.slotRef(l.exception_slot), e, false);
+        try l.store(.i32, try l.slotRef(l.selector_slot), if (action) |k| try choose(l, e, k) else try l.con(.i32, 0), false);
+        try l.enter(to);
+        l.guards += 1;
+        return b;
+    }
     const regs = cpu_.landing(l.m.arch);
     // Some of them belong to the caller of this function, which has to save them then.
     for (regs) |n| l.touch(Loc.gp(n));
@@ -190,6 +204,26 @@ fn landing(l: *Lower, to: B) Error!B {
     try l.enter(to);
     l.guards += 1;
     return b;
+}
+
+/// WebAssembly: asks the personality function which handler wants exception `e`. It and its answer
+/// are in a variable of the library: the number of the action, the table, and the selector.
+fn choose(l: *Lower, e: V, action: u32) Error!V {
+    const m = l.m;
+    if (l.exception_table.len == 0) {
+        m.number += 1;
+        l.exception_table = try m.fmtText("GCC_except_table{d}", .{m.number});
+    }
+    const name = "__wasm_lpad_context";
+    const c = m.cpu orelse return error.Unsupported;
+    const to: Ref = .{ .p = if (m.hasThreads())
+        (try l.blob((try c.threadLocal(c.ctx, m, name, .initial_exec)).text, &.{}, .{ .ret = .{ .{ .ty = l.ptr, .loc = Loc.gp(0) }, .{} } }))[0]
+    else
+        try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try m.symNamed(name, false) }) };
+    try l.store(.i32, to, try l.con(.i32, action), false);
+    try l.store(l.ptr, lower.at(to, 4), try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try m.symNamed(l.exception_table, false) }), false);
+    _ = try l.callNamed("_Unwind_CallPersonality", .{ .int = .{ .ty = .i32, .bits = 32, .signed = true } }, &.{.{ .v = e }}, &.{l.ptrRep()});
+    return l.load(.i32, lower.at(to, 8), false);
 }
 
 /// The code that undoes the first `n` entries of the stack, the last first, and goes on outside.
@@ -256,6 +290,10 @@ fn resumeBlock(l: *Lower) Error!B {
     defer l.cur = saved;
     l.resume_block = try l.newBlock();
     l.cur = l.resume_block;
+    if (l.m.arch == .wasm32) {
+        _ = try l.blob("\tthrow __cpp_exception\n", &.{.{ try exception(l), Loc.gp(0) }}, .{ .noreturn_ = true });
+        return l.resume_block;
+    }
     // On ARM the personality function has noted which exception it is.
     if (l.u.target.eabi()) try last(l, "__cxa_end_cleanup", &.{}) else try last(l, "_Unwind_Resume", &.{try exception(l)});
     return l.resume_block;

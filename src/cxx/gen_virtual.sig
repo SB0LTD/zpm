@@ -44,7 +44,7 @@ pub fn isOpen(u: *const unit.Unit, f: u32) bool {
 pub fn destroy(l: *Lower, f: u32, o: V, free: bool) Error!void {
     const n = try vtable.slotOf(l.p, f) + @intFromBool(free);
     const to = try functionAt(l, o, n);
-    const rep: Rep = if (l.returnsThis(f)) l.ptrRep() else .none;
+    const rep: Rep = if (l.returnsThis(f, if (free) .deleting else .complete)) l.ptrRep() else .none;
     const args = [_]Arg{.{ .x = .{ .v = o }, .t = try l.abiRep(l.ptrRep(), 0) }};
     l.nothrow = try gen_unwind.isQuiet(l, f, .basic(.void));
     _ = try l.call(.{ .ptr = to }, false, rep, try l.abiRep(rep, 0), &args, false, null);

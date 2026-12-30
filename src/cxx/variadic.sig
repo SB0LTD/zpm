@@ -169,6 +169,13 @@ pub fn save(l: *Lower, s: *const cabi.State) lower.Error!void {
             if (s.gp < 4) l.va.stack = -@as(i64, (4 - s.gp) * 4);
             return;
         },
+        // The caller has all of them in memory, and the last parameter says where.
+        .wasm32 => {
+            l.va.area = try l.newSlot(8, 8);
+            const v = try l.add(.{ .op = .param, .ty = l.ptr, .aux = Loc.gp(s.gp) });
+            try l.store(l.ptr, try l.slotRef(l.va.area), v, false);
+            return;
+        },
         // Where the words of the first arguments would be.
         .mips, .mipsel => {
             l.va.stack = 4 * @as(i64, s.gp);
@@ -271,6 +278,7 @@ fn start(l: *Lower, i: u32, e: u32) lower.Error!void {
     const va = l.va;
     if (!va.on) return l.no(i, "va_start in a function without variable arguments");
     const p = try listOf(l, e);
+    if (l.abi == .wasm32) return l.store(l.ptr, p, try l.load(l.ptr, try l.slotRef(va.area), false), false);
     const stack = try l.binc(.add, l.ptr, try l.incoming(), stackArguments(l, true) + va.stack);
     switch (l.abi) {
         .sysv => {
@@ -329,6 +337,8 @@ pub fn next(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
             for (t.leaves) |y| if (y.size == 16 and y.kind != .int) {
                 alignment = 16;
             };
+        } else if (l.m.arch == .wasm32) {
+            if (!by_ref) alignment = @max(w, t.alignment);
         } else if (!by_ref and l.m.arch != .m68k and l.m.arch != .sparc and t.alignment >= 2 * w and (l.abi != .elfv2 or t.aggregate)) alignment = 2 * w;
         var cur = try l.load(l.ptr, p, false);
         if (alignment > w) cur = try l.binc(.@"and", l.ptr, try l.binc(.add, l.ptr, cur, alignment - 1), -@as(i64, alignment));

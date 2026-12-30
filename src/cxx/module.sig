@@ -45,6 +45,7 @@ const vectors = @import("vectors.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const debug_ = @import("debug.sig");
 const cpu_ = @import("cpu.sig");
+const wasm_calls = @import("wasm_calls.sig");
 
 const none = base.none;
 const Type = types.Type;
@@ -72,6 +73,8 @@ pub const Options = struct {
     strict_align: bool = false,
     /// -fvisibility=hidden
     hidden: bool = false,
+    /// There is a C library that calls `main`.
+    hosted: bool = true,
 };
 
 /// What `aux` of a symbol or of a call names.
@@ -438,6 +441,10 @@ pub const Module = struct {
     pub fn wordName(m: *const Module) []const u8 {
         return if (m.wordSize() == 8) ".quad" else ".long";
     }
+    /// Whether a variable of the thread has other memory in each of them: WebAssembly may have one.
+    pub fn hasThreads(m: *const Module) bool {
+        return if (wasm_calls.facts(m)) |w| w.threads else true;
+    }
     /// In front of the type of a section or symbol: `@` begins a comment on ARM.
     pub fn sigil(m: *const Module) u8 {
         return if (m.arch.isArm()) '%' else '@';
@@ -484,7 +491,8 @@ pub const Module = struct {
 
     /// Whether the address must come from a table: the thing may be in another file of the program.
     fn isIndirect(m: *const Module, g: *const Global) bool {
-        if (g.isLocal()) return false;
+        // On WebAssembly the linker decides all addresses.
+        if (g.isLocal() or m.arch == .wasm32) return false;
         switch (m.format) {
             .coff => return false,
             .macho => return !g.defined or g.binding == .once or g.binding == .weak,
@@ -603,6 +611,8 @@ pub const Module = struct {
         if (!has and g.binding == .once) g.binding = .external;
         if (!has and g.binding == .local) return m.fail(x.loc, "the function '{s}' is used and has no body", x.name);
         g.link = try m.functionName(d, v, g.binding == .local);
+        // The name says to the library which `main` it is.
+        if (m.arch == .wasm32 and m.o.hosted and std.mem.eql(u8, g.link, "main") and m.u.types.params_of(x.ty).len == 2) g.link = "__main_argc_argv";
         // A function of this file only, and one with the same name elsewhere in it.
         if (g.binding == .local and m.links.get(try m.u.symbols.intern(g.link)) != null) g.link = try m.own(g.link);
         return m.add(key, g);
@@ -674,7 +684,7 @@ pub const Module = struct {
         const key = keyOf(.guard, d, 0);
         if (m.known.get(key)) |g| return m.globals.at(g);
         const v = (try m.variableOf(d)).*;
-        var g: Global = .{ .link = undefined, .name = "", .kind = .variable, .what = .guard, .decl = d, .ty = .basic(if (m.u.target.eabi()) .uint else .ullong), .binding = v.binding, .defined = true, .thread_local = v.thread_local };
+        var g: Global = .{ .link = undefined, .name = "", .kind = .variable, .what = .guard, .decl = d, .ty = .basic(if (m.u.target.armGuards()) .uint else .ullong), .binding = v.binding, .defined = true, .thread_local = v.thread_local };
         if (g.binding == .external or g.binding == .weak) g.binding = .local;
         if (g.binding == .local) {
             g.link = try m.own("guard");
@@ -963,6 +973,10 @@ pub const Module = struct {
             if (m.u.decl(d).kind != .function) return m.fail(m.u.decl(d).loc, "only a function can run before or after 'main'", none);
             if (m.known.get(keyOf(.function, d, @backingInt(mangle.Variant.plain)))) |g| {
                 const f = m.globals.at(g);
+                if (m.arch == .wasm32) {
+                    const ty = m.u.decl(d).ty;
+                    if (m.u.types.params_of(ty).len != 0 or m.u.types.kind(m.u.types.node(ty).a) != .void) return m.fail(m.u.decl(d).loc, "a constructor or destructor function with parameters or a result is not supported on WebAssembly", none);
+                }
                 if (f.defined) try backend.object(m, &Object{ .g = null, .link = "", .size = size, .kind = if (which[0] == 'c') .init else .fini, .alignment = size, .bytes = zero, .relocs = &.{.{ .at = 0, .link = f.link, .add = 0 }}, .priority = order });
             }
         };
@@ -1092,7 +1106,7 @@ pub const Module = struct {
             .size = z.size,
             .kind = .bss,
             .alignment = @max(g.alignment, z.alignment),
-            .thread_local = g.thread_local,
+            .thread_local = g.thread_local and m.hasThreads(),
         };
         var from: Start = .zero;
         switch (g.what) {
@@ -1350,6 +1364,11 @@ pub const Module = struct {
 
     // ---- for the assembler ----
 
+    /// Whether a directive says it. WebAssembly has no name for `protected`, which hides nothing.
+    fn isShown(m: *const Module, v: unit.Visibility) bool {
+        return v != .default and v != .none and !(v == .protected and m.arch == .wasm32);
+    }
+
     /// Global or local, weak, hidden.
     pub fn linkage(m: *Module, g: *const Global, name: []const u8) Error!void {
         if (g.isLocal()) return;
@@ -1357,7 +1376,7 @@ pub const Module = struct {
         switch (m.format) {
             .elf => {
                 try m.print("\t.{s} {s}\n", .{ if (weak) "weak" else "globl", name });
-                if (g.visibility != .default) try m.print("\t.{s} {s}\n", .{ @tagName(g.visibility), name });
+                if (m.isShown(g.visibility)) try m.print("\t.{s} {s}\n", .{ @tagName(g.visibility), name });
             },
             .macho => {
                 try m.print("\t.globl {s}\n", .{name});
@@ -1442,6 +1461,7 @@ pub const Module = struct {
     pub fn writeObject(m: *Module, x: *const Object) Error!void {
         if (x.kind == .init or x.kind == .fini) {
             const first = x.kind == .init;
+            if (m.arch == .wasm32) return m.beforeMain(x);
             const plain = x.priority == 65535;
             switch (m.format) {
                 .elf => {
@@ -1491,6 +1511,25 @@ pub const Module = struct {
         if (x.size == 0) return m.print("\t.zero 1\n", .{});
         try m.writeData(x);
     }
+    /// WebAssembly knows only functions for the start. One for the end becomes one that asks the
+    /// library to call it then.
+    fn beforeMain(m: *Module, x: *const Object) Error!void {
+        const link = x.relocs[0].link;
+        var name = try m.quoted(link);
+        if (x.kind == .fini) {
+            const at_end = try m.quoted(try m.fmtText("{s}.at_end", .{link}));
+            const start_link = try m.fmtText("{s}.at_start", .{link});
+            const at_start = try m.quoted(start_link);
+            const ask = m.syms.at(try m.library("__cxa_atexit")).text;
+            try wasm_calls.library(m, ask, &.{ .i32, .i32, .i32 }, .i32);
+            try m.section("", .text, m.o.function_sections, start_link);
+            try m.print("\t.type {s},@function\n{s}:\n\t.functype {s} (i32) -> ()\n\tcall {s}\n\tend_function\n", .{ at_end, at_end, at_end, name });
+            try m.print("\t.hidden __dso_handle\n\t.type {s},@function\n{s}:\n\t.functype {s} () -> ()\n\ti32.const {s}\n\ti32.const 0\n\ti32.const __dso_handle\n\tcall {s}\n\tdrop\n\tend_function\n", .{ at_start, at_start, at_start, at_end, ask });
+            name = at_start;
+        }
+        if (x.priority == 65535) try m.print("\t.section .init_array,\"aw\",@init_array\n", .{}) else try m.print("\t.section .init_array.{d:0>5},\"aw\",@init_array\n", .{x.priority});
+        return m.print("\t.p2align 2\n\t.long {s}\n", .{name});
+    }
     fn writeData(m: *Module, x: *const Object) Error!void {
         if (x.bytes.len == 0) return m.print("\t.zero {d}\n", .{x.size});
         var at: usize = 0;
@@ -1534,18 +1573,33 @@ pub const Module = struct {
                 const target = m.links.get(try m.u.symbols.intern(try m.kept(to)));
                 if (target == null or !m.globals.at(target.?).defined) return m.fail(loc, "the alias '{s}' names nothing that is defined here", m.u.decl(g.decl).name);
                 try m.linkage(g, name);
-                if (m.format == .elf) try m.print("\t.type {s},{c}{s}\n", .{ name, m.sigil(), if (g.kind == .function) "function" else if (g.thread_local) "tls_object" else "object" });
+                if (m.format == .elf) try m.print("\t.type {s},{c}{s}\n", .{ name, m.sigil(), if (g.kind == .function) "function" else if (g.thread_local and m.hasThreads()) "tls_object" else "object" });
+                if (g.kind == .function) try wasm_calls.declare(m, g, true);
                 try m.print("\t.set {s}, {s}\n", .{ name, try m.quoted(m.globals.at(target.?).link) });
             } else if (!g.defined) {
                 if (g.binding == .weak) try m.print("\t{s} {s}\n", .{ if (m.format == .macho) ".weak_reference" else ".weak", name });
-                if (g.visibility != .default and m.format == .elf) try m.print("\t.{s} {s}\n", .{ @tagName(g.visibility), name });
+                if (m.isShown(g.visibility) and m.format == .elf) try m.print("\t.{s} {s}\n", .{ @tagName(g.visibility), name });
+                if (g.kind == .function) try wasm_calls.declare(m, g, false);
             }
+            if (m.arch == .wasm32) try m.outside(g, name);
         }
         switch (m.format) {
             .elf => try m.print("\t.section .note.GNU-stack,\"\",{c}progbits\n", .{m.sigil()}),
             .macho => try m.print("\t.subsections_via_symbols\n", .{}),
             .coff => {},
         }
+    }
+
+    /// WebAssembly: what the linker wants to know about functions besides.
+    fn outside(m: *Module, g: *const Global, name: []const u8) Error!void {
+        if (g.used and g.defined) try m.print("\t.no_dead_strip {s}\n", .{name});
+        if (g.what != .function) return;
+        if (m.u.linkageOf(g.decl)) |k| inline for (.{ "import_module", "import_name", "export_name" }) |which| {
+            const to = @field(k, which);
+            if (to != none and g.defined == (which[0] == 'e')) try m.print("\t." ++ which ++ " {s}, \"{s}\"\n", .{ name, m.u.text(to) });
+        };
+        // Under this name the library looks for a `main` without parameters.
+        if (g.defined and m.o.hosted and std.mem.eql(u8, g.link, "main") and m.u.types.params_of(m.u.decl(g.decl).ty).len == 0) try m.print("\t.globl __main_void\n\t.hidden __main_void\n\t.type __main_void,@function\n\t.set __main_void, main\n", .{});
     }
 
     /// The body of `d`, read if it has not been: `Func.body` is there afterwards.

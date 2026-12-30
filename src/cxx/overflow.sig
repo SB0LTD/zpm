@@ -120,7 +120,7 @@ fn manyBits(l: *Lower, op: lex.Kind, ty: Type, rep: lower.Rep, va: lower.Value, 
     const b = vb.pair;
     if (op == .star and k.signed) {
         const flag = try l.temp(4, 4);
-        const r = try l.callNamed("__muloti4", rep, &.{ va, vb, .{ .v = try l.addr(flag) } }, &.{ rep, rep, lower.u64_rep });
+        const r = try l.callNamed("__muloti4", rep, &.{ va, vb, .{ .v = try l.addr(flag) } }, &.{ rep, rep, l.ptrRep() });
         const over = try l.cmpc(.ne, .i32, try l.load(.i32, flag, false), 0);
         try l.write(ty, to, r);
         return .{ .v = over };

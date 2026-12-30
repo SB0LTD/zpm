@@ -35,6 +35,7 @@ const gen_unwind = @import("gen_unwind.sig");
 const variadic_ = @import("variadic.sig");
 const atomics = @import("atomics.sig");
 const more_calls = @import("more_calls.sig");
+const wasm_calls = @import("wasm_calls.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -334,7 +335,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
     f.ptr = l.ptr;
     f.big = m.arch.isBig();
     var halves: ir.Halves = .{};
-    if (l.ptr == .i32) {
+    if (l.ptr == .i32 and !l.hasEights()) {
         const c = m.cpu orelse return error.Unsupported;
         halves = try c.halves(c.ctx, m);
         f.halves = &halves;
@@ -355,6 +356,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         .thread_start => try gen_object.threadStart(&l),
         else => return error.Unsupported,
     }
+    try wasm_calls.define(&l);
     _ = try l.add(.{ .op = .unreach });
     if (l.goto_block != none) try gen_stmt.computedGotos(&l, g.decl);
     if (l.trap_block != none) {
@@ -368,6 +370,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
             .bytes = if (m.o.small or m.cpu != null) 0 else if (m.features.avx2) 32 else 16,
             .mul32 = m.arch == .aarch64 or m.features.sse41,
             .small = m.arch == .aarch64 or m.features.avx2,
+            .tables = m.arch == .wasm32,
         });
     } else {
         try opt.cfg.analyze(&f, &s);
@@ -450,6 +453,8 @@ pub const Lower = struct {
     exception_slot: u32 = none,
     selector_slot: u32 = none,
     pad_symbol: u32 = none,
+    /// WebAssembly: the name of the table that landing.sig writes for this function.
+    exception_table: []const u8 = "",
     resume_block: B = none,
     stop_block: B = none,
 
@@ -524,7 +529,7 @@ pub const Lower = struct {
             },
         }
         // The end of the body.
-        if (l.returnsThis(d)) return l.returnValue(.{ .v = try l.this() });
+        if (l.returnsThis(d, v)) return l.returnValue(.{ .v = try l.this() });
         if (l.result.rep == .none and !l.result.by_address and l.ret.kind == .ignore) return l.returnValue(.none);
         if (isMain(u, d)) return l.returnValue(.{ .v = try l.con(.i32, 0) });
         // Without a value nothing may get here.
@@ -579,6 +584,10 @@ pub const Lower = struct {
     }
     pub fn isBig(l: *const Lower) bool {
         return l.m.arch.isBig();
+    }
+    /// There are integers of 64 bits, whatever an address has.
+    pub fn hasEights(l: *const Lower) bool {
+        return l.ptr == .i64 or l.m.arch == .wasm32;
     }
     /// The first register for arguments of functions and of instructions as text; on x86 eax.
     pub fn reg(l: *const Lower, k: u32) u32 {
@@ -765,7 +774,7 @@ pub const Lower = struct {
         var off: u64 = 0;
         while (off < size) : (n += 1) {
             const left = @min(size - off, most);
-            const w: u32 = if (left >= 8 and l.ptr == .i64) 8 else if (left >= 4) 4 else if (left >= 2) 2 else 1;
+            const w: u32 = if (left >= 8 and l.hasEights()) 8 else if (left >= 4) 4 else if (left >= 2) 2 else 1;
             vals[n] = .{ .ty = .int(w), .off = @intCast(off), .v = try l.load(.int(w), at(from, @intCast(off)), false) };
             off += w;
         }
@@ -780,7 +789,7 @@ pub const Lower = struct {
         var off: u64 = 0;
         while (off < size) {
             const left = @min(size - off, most);
-            const w: u32 = if (left >= 8 and l.ptr == .i64) 8 else if (left >= 4) 4 else if (left >= 2) 2 else 1;
+            const w: u32 = if (left >= 8 and l.hasEights()) 8 else if (left >= 4) 4 else if (left >= 2) 2 else 1;
             try l.store(.int(w), at(to, @intCast(off)), try l.con(.int(w), 0), false);
             off += w;
         }
@@ -834,7 +843,7 @@ pub const Lower = struct {
     pub fn sizeOf(l: *Lower, ty: Type) Error!u64 {
         return (try l.measure(ty)).size;
     }
-    fn isEmpty(l: *Lower, ty: Type) Error!bool {
+    pub fn isEmpty(l: *Lower, ty: Type) Error!bool {
         const c = l.u.classType(ty) orelse return false;
         _ = try l.measure(ty);
         return l.u.classOf(c).empty;
@@ -984,7 +993,9 @@ pub const Lower = struct {
         const rep = l.repOf(ty);
         if (rep != .mem) return l.abiRep(rep, 0);
         const z = try l.measure(ty);
-        if (try l.isEmpty(ty)) switch (l.abi) {
+        if (l.abi == .wasm32) {
+            if (wasm_calls.isNothing(l, ty)) return l.abiRep(.none, 0);
+        } else if (try l.isEmpty(ty)) switch (l.abi) {
             .sysv, .apple_arm64 => return l.abiRep(.none, 0),
             // Others have a byte for it, which nobody reads.
             .aapcs64 => return l.abiRep(if (is_result) .none else .{ .int = .{ .ty = .i8, .bits = 8, .signed = false } }, 0),
@@ -1017,6 +1028,11 @@ pub const Lower = struct {
         t.leaves = list.slice();
         t.single = l.m.arch == .s390x and try l.isSingle(ty, t.size);
         if (cabi.vectorStruct(l.abi, t)) return l.fail("a struct of vectors as an argument or result is not supported yet on this processor");
+        if (l.abi == .wasm32) if (try wasm_calls.onlyScalar(l, ty)) |q| {
+            if (l.u.types.kind(q) == .vector) return l.fail("a class with a vector as an argument or result is not supported yet on this processor");
+            t.leaves = (try l.abiRep(l.repOf(q), 0)).leaves;
+            t.single = true;
+        };
         return t;
     }
     /// A class whose only member, or only base, is a float or such a class, of the same size.
@@ -1137,7 +1153,7 @@ pub const Lower = struct {
         if (rep == .quad and l.m.arch.isPpc()) return l.fail("long double of 128 bits as an argument or result, or arithmetic with it, is not supported yet on PowerPC");
         if (rep == .x87) try l.needX87();
         if (rep == .half) switch (l.m.arch) {
-            .s390x, .sparc, .sparc64, .m68k => return l.fail("_Float16 as an argument or result, or arithmetic with it, is not supported on this processor"),
+            .s390x, .sparc, .sparc64, .m68k, .wasm32 => return l.fail("_Float16 as an argument or result, or arithmetic with it, is not supported on this processor"),
             else => {},
         };
         const leaf = try l.m.work.take(cabi.Leaf, 1);
@@ -1171,10 +1187,14 @@ pub const Lower = struct {
         if (try l.byAddress(ty)) return l.abiRep(l.ptrRep(), 0);
         return l.abiType(ty, false);
     }
-    /// Apple's ARM64 and ARM of 32 bits: constructors and destructors give the object's address back.
-    pub fn returnsThis(l: *const Lower, f: u32) bool {
-        if (l.abi != .apple_arm64 and !l.u.target.eabi()) return false;
+    /// Apple's ARM64, ARM of 32 bits and WebAssembly: constructors and destructors give the object's
+    /// address back.
+    pub fn returnsThis(l: *const Lower, f: u32, v: mangle.Variant) bool {
+        const wasm = l.abi == .wasm32;
+        if (l.abi != .apple_arm64 and !l.u.target.eabi() and !wasm) return false;
         const r = l.u.funcOf(f).role;
+        // Of a deleting destructor nobody expects it, and here a caller has to know.
+        if (wasm and r == .destructor and v == .deleting) return false;
         return r == .constructor or r == .destructor;
     }
 
@@ -1190,7 +1210,7 @@ pub const Lower = struct {
         var s = l.newState(variadic);
         l.ret_ty = u.types.node(ty).a;
         if (u.funcOf(d).role == .constructor or u.funcOf(d).role == .destructor) l.ret_ty = .basic(.void);
-        l.result = if (l.returnsThis(d)) .{ .rep = l.ptrRep(), .t = try l.abiRep(l.ptrRep(), 0) } else try l.resultOf(l.ret_ty);
+        l.result = if (l.returnsThis(d, l.g.variant)) .{ .rep = l.ptrRep(), .t = try l.abiRep(l.ptrRep(), 0) } else try l.resultOf(l.ret_ty);
         // Its parts are used until the function ends.
         try l.takeResult(&s);
         if (with_this) {
@@ -1211,7 +1231,7 @@ pub const Lower = struct {
         return s;
     }
     /// The next parameter, an address, in a slot of its own.
-    fn pointerParameter(l: *Lower, s: *cabi.State) Error!u32 {
+    pub fn pointerParameter(l: *Lower, s: *cabi.State) Error!u32 {
         const pass = s.arg(try l.abiRep(l.ptrRep(), 0), true);
         const slot = try l.newSlot(8, 8);
         // Where all arguments are on the stack, it stays there; a copy is as good.
@@ -1227,9 +1247,10 @@ pub const Lower = struct {
         return l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 });
     }
     /// Where a parameter is, for `param`: Windows on ARM64 saves the registers of a variadic function
-    /// below those on the stack.
-    fn placeOf(s: *const cabi.State, loc: u32) u32 {
+    /// below those on the stack. WebAssembly counts all parameters together.
+    pub fn placeOf(s: *const cabi.State, loc: u32) u32 {
         const x: Loc = @bitCast(loc);
+        if (s.abi == .wasm32) return Loc.gp(x.n);
         return if (x.kind == .stack and s.abi == .win_arm64 and s.variadic) Loc.stack(x.n + 64) else loc;
     }
     pub fn takeResult(l: *Lower, s: *cabi.State) Error!void {
@@ -1356,7 +1377,7 @@ pub const Lower = struct {
             .parts => {
                 np = l.ret.n;
                 const ty: ?Type = if (l.u.types.kind(l.ret_ty) == .void) null else l.ret_ty;
-                for (l.ret.slice(), 0..) |part, i| parts[i] = .{ try l.partOf(x, ty, part, l.result.t.size, i), part.loc };
+                for (l.ret.slice(), 0..) |part, i| parts[i] = .{ try l.partOf(x, ty, part, l.result.t.size, i), if (l.abi == .wasm32) Loc.gp(0) else part.loc };
                 // A pointer comes back in %d0 and in %a0: compilers do not agree on where to look.
                 if (l.m.arch == .m68k and np == 1 and ty != null) switch (l.u.types.kind(ty.?)) {
                     .pointer, .lref, .rref, .nullptr => {
@@ -1475,6 +1496,8 @@ pub const Lower = struct {
     }
     pub fn touch(l: *Lower, loc: u32) void {
         const x: Loc = @bitCast(loc);
+        // Those are no registers but numbers without an end.
+        if (l.m.arch == .wasm32) return;
         switch (x.kind) {
             .gp => l.touched_gp |= @as(u32, 1) << @intCast(x.n),
             .sse => l.touched_sse |= floatBit(x),
@@ -1487,8 +1510,8 @@ pub const Lower = struct {
         const info = try l.f.newExtra(ir.Call.words + 2 * n);
         var gp = o.gp;
         var sse = o.sse;
-        // A result's register is written too.
-        for (o.ret) |r| if (r.loc != none) {
+        // A result's register is written too. WebAssembly has none, and the number of a type there.
+        if (l.abi != .wasm32) for (o.ret) |r| if (r.loc != none) {
             const x: Loc = @bitCast(r.loc);
             if (x.kind == .gp) {
                 gp |= @as(u32, 1) << @intCast(x.n);
@@ -1515,6 +1538,7 @@ pub const Lower = struct {
 
     /// `vararg`: of a variadic function. `into`: where a result in memory goes; else a temporary.
     pub fn call(l: *Lower, target: Target, vararg: bool, rep: Rep, rt: cabi.Type, args: []const Arg, noreturn_: bool, into: ?Ref) Error!Value {
+        if (l.abi == .wasm32) return wasm_calls.call(l, target, vararg, rep, rt, args, noreturn_, into);
         const throws = !l.nothrow and gen_unwind.on(l);
         l.nothrow = false;
         var s = l.newState(vararg);
@@ -1725,6 +1749,10 @@ pub const Lower = struct {
     /// A function of the C library or of compiler-rt.
     pub fn callNamed(l: *Lower, name: []const u8, rep: Rep, xs: []const Value, reps: []const Rep) Error!Value {
         if (l.m.arch == .sparc64) if (more_calls.sparc_quad.get(name)) |own| return more_calls.quadSparc(l, own, rep, xs, reps);
+        // Every call has to know that they give the address back.
+        if (rep == .none and l.abi == .wasm32) for ([_][]const u8{ "memcpy", "memmove", "memset" }) |x| if (std.mem.eql(u8, name, x)) {
+            return l.callNamed(name, l.ptrRep(), xs, reps);
+        };
         var args: [6]Arg = undefined;
         for (xs, reps, 0..) |x, r, i| args[i] = .{ .x = x, .ty = null, .t = try l.abiRep(r, 0) };
         l.nothrow = !gen_unwind.libraryThrows(name);
@@ -1739,7 +1767,7 @@ pub const Lower = struct {
         args[0] = .{ .x = .{ .v = this_ }, .t = try l.abiRep(l.ptrRep(), 0) };
         if (with_vtt) args[1] = .{ .x = .{ .v = try gen_virtual.vttFor(l) }, .t = try l.abiRep(l.ptrRep(), 0) };
         @memcpy(args[first..], rest);
-        const gives = l.returnsThis(f);
+        const gives = l.returnsThis(f, v);
         const rep: Rep = if (gives) l.ptrRep() else .none;
         l.nothrow = try gen_unwind.isQuiet(l, f, .basic(.void));
         _ = try l.call(.{ .sym = try l.m.calleeOf(g) }, l.u.types.node(l.u.decl(f).ty).flags.variadic, rep, try l.abiRep(rep, 0), args, g.noreturn_, null);
@@ -1772,7 +1800,7 @@ pub const Lower = struct {
     }
     /// The address of a function or static object.
     pub fn global(l: *Lower, g: *Global) Error!Ref {
-        if (g.thread_local) return .{ .p = try l.threadLocal(g) };
+        if (g.thread_local and l.m.hasThreads()) return .{ .p = try l.threadLocal(g) };
         return .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.symOf(g) }) };
     }
     /// Static variable `d` as the program sees it: it has begun, and a reference is what it refers to.

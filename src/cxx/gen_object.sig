@@ -655,7 +655,7 @@ pub fn destructor(l: *Lower, d: u32, v: mangle.Variant, written: bool) Error!voi
         l.guarded = false;
         try gen_unwind.end(l, &t);
     } else try undoParts(l, d, v, body);
-    return l.returnValue(if (l.returnsThis(d)) .{ .v = try l.this() } else .none);
+    return l.returnValue(if (l.returnsThis(d, v)) .{ .v = try l.this() } else .none);
 }
 fn undoParts(l: *Lower, d: u32, v: mangle.Variant, body: u32) Error!void {
     const u = l.u;
@@ -749,7 +749,7 @@ pub fn deleting(l: *Lower, d: u32) Error!void {
         gen_unwind.finish(l, 0);
         try release(l, form, p, bytes, false, z.alignment);
     }
-    return l.returnValue(if (l.returnsThis(d)) .{ .v = try l.this() } else .none);
+    return l.returnValue(if (l.returnsThis(d, .deleting)) .{ .v = try l.this() } else .none);
 }
 
 /// A constructor up to its end: bases and members, then the body.
@@ -1183,8 +1183,9 @@ pub fn giveBack(l: *Lower, f: u32, p: V, bytes: V, alignment: u32) Error!void {
 /// Has the object at `r` destroyed when the program, or its thread, ends: that of variable `d`, or its temporary `n`.
 fn atExit(l: *Lower, d: u32, n: u32, ty: Type, r: Ref) Error!void {
     const m = l.m;
-    const in_thread = l.u.decl(d).flags.thread_local;
-    const whole = l.u.types.kind(ty) == .array or (m.format == .coff and !in_thread);
+    const in_thread = l.u.decl(d).flags.thread_local and m.hasThreads();
+    // The destructor gives something back on WebAssembly: that is another type than the library calls.
+    const whole = l.u.types.kind(ty) == .array or (m.format == .coff and !in_thread) or m.arch == .wasm32;
     const g = if (whole) try m.destroyerOf(d, n, ty) else try m.functionOf(try m.special(l.u.classType(ty).?, .destructor, l.loc), .complete);
     const f = try l.addr(try l.global(g));
     if (in_thread and m.format == .macho) {
@@ -1209,6 +1210,11 @@ fn atExit(l: *Lower, d: u32, n: u32, ty: Type, r: Ref) Error!void {
 /// The function `atExit` names where a destructor alone does not do.
 pub fn destroyer(l: *Lower, d: u32, n: u32, ty: Type) Error!void {
     const g = if (n == 0) try l.m.variableOf(d) else try l.m.temporaryOf(d, n - 1, ty);
+    if (l.m.arch == .wasm32) {
+        // The library gives the object's address, and the engine wants to see that it is taken.
+        var s = l.newState(false);
+        _ = try l.pointerParameter(&s);
+    }
     try destroy(l, try l.global(g), ty);
     return l.returnValue(.none);
 }
@@ -1336,7 +1342,7 @@ pub fn localStatic(l: *Lower, d: u32) Error!void {
     const seen = try l.add(.{ .op = .load, .ty = .i8, .a = try l.addr(guard), .flags = .{ .@"volatile" = true, .ordered = true } });
     _ = try l.add(.{ .op = .fence });
     // ARM promises only the lowest bit.
-    const ready = if (l.u.target.eabi()) try l.binc(.@"and", .i8, seen, 1) else seen;
+    const ready = if (l.u.target.armGuards()) try l.binc(.@"and", .i8, seen, 1) else seen;
     try l.branch(try l.cmpc(.ne, .i8, ready, 0), end, slow, 2);
     l.cur = slow;
     const p: Value = .{ .v = try l.addr(guard) };

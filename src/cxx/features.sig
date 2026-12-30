@@ -11,6 +11,8 @@ pub const Options = struct {
     rtti: bool = true,
     char_unsigned: bool = false,
     thread_sanitizer: bool = false,
+    /// -fwasm-exceptions: the engine passes them on.
+    wasm_exceptions: bool = false,
 };
 
 /// Type traits: written like calls whose arguments are types. The field's name is the spelling.
@@ -267,6 +269,10 @@ pub const Builtin = enum(u8) {
     __builtin_nansl,
     __builtin_signbit,
     __builtin_verbose_trap,
+    // WebAssembly
+    __builtin_wasm_memory_size,
+    __builtin_wasm_memory_grow,
+    __builtin_wasm_throw,
 };
 
 /// A function of the C library that has a second name with `__builtin_` in front. The signature is
@@ -429,10 +435,13 @@ pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
         "destructor",
         "dllexport",
         "dllimport",
+        "export_name",
         "fallthrough",
         "format",
         "init_priority",
         "hot",
+        "import_module",
+        "import_name",
         "malloc",
         "may_alias",
         "no_sanitize",

@@ -436,7 +436,7 @@ fn returnStatement(l: *Lower, x: *const Tree) Error!void {
     try l.unwind(0);
     if (l.in_handler) return l.fail("a constructor cannot return from a handler of its own 'try'");
     if (l.epilogue != none) return l.goto(l.epilogue);
-    if (l.g.what == .function and l.returnsThis(l.g.decl)) v = .{ .v = try l.this() };
+    if (l.g.what == .function and l.returnsThis(l.g.decl, l.g.variant)) v = .{ .v = try l.this() };
     return l.returnValue(v);
 }
 

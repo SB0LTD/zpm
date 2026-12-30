@@ -61,6 +61,7 @@ test {
     _ = @import("target_more.sig");
     _ = @import("asm_more.sig");
     _ = @import("more_calls.sig");
+    _ = @import("wasm_calls.sig");
     _ = cpu;
     _ = pp;
     _ = types;
