@@ -202,6 +202,14 @@ test "concepts, requires and defaults asked inside of a lambda" {
     , &.{});
 }
 
+test "the first use of a class template is an operator" {
+    try runs(
+        \\template <class C> struct O { O &operator*() { return *this; } O &operator++() { return *this; } friend int operator%(int a, O) { return a; } int n = 2; }; template <class T> concept star = requires(T o) { *o; }; template <class T> concept mod = requires(T o) { 1 % o; };
+        \\static_assert(mod<O<char>> && star<O<int>> && requires(O<long> o) { ++o; } && !star<int>); O<short> &get(); int f() { return (*get()).n; } O<short> own; O<short> &get() { return own; }
+        \\int main() { return f() - 2; }
+    , &.{});
+}
+
 test "names of functions as pointers" {
     try runs(
         \\extern "C" int puts(const char *);

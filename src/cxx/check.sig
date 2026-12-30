@@ -634,6 +634,8 @@ pub fn operator(p: *Parser, x: *const Tree, k: Kind, args: []const u32) Error!?T
     var buf: [24]u8 = undefined;
     const spelled = if (k == .l_paren) "()" else if (k == .l_square) "[]" else if (k == .kw_co_await) " co_await" else k.punct();
     const full = std.fmt.bufPrint(&buf, "operator{s}", .{spelled}) catch unreachable;
+    // The name may be in no text but that of a class nobody has needed yet.
+    for (args) |a| _ = try convert_.needClass(p, u.tree(a).ty, x.loc);
     const sym = u.symbols.find(full);
     const mark = u.stack.len;
     defer u.stack.len = mark;
