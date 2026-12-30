@@ -105,9 +105,9 @@ fn inSpace(w: anytype) !void {
     try l.begin(w.width, w.height, w.scale);
     for (0..40) |i| {
         const k: f32 = @floatFromInt(i);
-        for (0..64) |e| {
+        for (0..256) |e| {
             const lit = (e * 7 + i * 13) % 31 == 0;
-            try l.beam(.box(.{ k * 2.5 - 50, @as(f32, @floatFromInt(e / 8)) * 0.5 + 2, @as(f32, @floatFromInt(e % 8)) * 0.5 - 2 }, .{ if (lit) 1.2 else 0.1, 0.3, 0.3 }, if (lit) .{ 0.6, 0.4, 1 } else .{ 0.3, 0.4, 0.6 }));
+            try l.beam(.box(.{ k * 2.5 - 50, @as(f32, @floatFromInt(e / 16)) * 0.5 + 2, @as(f32, @floatFromInt(e % 16)) * 0.5 - 2 }, .{ if (lit) 1.2 else 0.1, 0.3, 0.3 }, if (lit) .{ 0.6, 0.4, 1 } else .{ 0.3, 0.4, 0.6 }));
             if (lit) l.beams[l.n_beams - 1].glow = 0.5;
         }
         try l.beam(.{ .a = .{ k * 2.5 - 50, 0, 0 }, .b = .{ k * 2.5 - 47.5, 0, 0 }, .high = 0.1, .deep = 0.1, .color = .{ 0.3, 0.7, 1 }, .glow = if (i % 5 == 0) 0.8 else 0 });
