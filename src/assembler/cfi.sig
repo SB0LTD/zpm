@@ -346,6 +346,8 @@ fn table(a: *Asm, eh: bool) Error!void {
                 .avr => try a.bytes(&.{ 0x0c, 32, 3, 0x80 | 36, 2 }),
                 // The return address is on top of the stack: CFA = %sp + 4.
                 .m68k => try a.bytes(&.{ 0x0c, 15, 4, 0x80 | m68k.return_column, 1 }),
+                // Has no frames in memory to describe.
+                .wasm32, .wasm64 => {},
             };
             try a.alignTo(ptr, 0, 1, 0);
             try a.defineHere(stop);
