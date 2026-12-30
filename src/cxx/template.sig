@@ -27,6 +27,7 @@ const check = @import("check.sig");
 const deduce = @import("deduce.sig");
 const traits = @import("traits.sig");
 const guides = @import("guides.sig");
+const dealloc = @import("dealloc.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -1736,6 +1737,7 @@ pub fn finish(p: *Parser) Error!void {
         while (i < u.decls.len) : (i += 1) {
             const d = u.decl(i);
             if (d.kind != .function or !d.flags.wanted or d.flags.invalid) continue;
+            if (u.funcOf(i).role == .destructor and u.funcOf(i).virtual) try dealloc.wantOf(p, u.memberOf(i).?);
             if (u.funcOf(i).body != none) continue;
             const where = d.loc;
             define(p, i, where) catch |e| {

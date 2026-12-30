@@ -242,7 +242,7 @@ fn undo(l: *Lower, c: *const Cleanup) Error!void {
             if (c.variant == .complete) try l.destroy(r, c.ty) else try gen_object.destroyAs(l, r, c.ty, c.variant);
         },
         .range => try gen_object.destroyRange(l, c.p, try l.load(l.ptr, try l.slotRef(c.slot), false), c.ty),
-        .memory => if (c.n == none) try gen_object.release(l, none, c.p, c.bytes, c.array, c.alignment) else try gen_object.giveBack(l, c.n, c.p, c.bytes),
+        .memory => if (c.n == none) try gen_object.release(l, .{}, c.p, c.bytes, c.array, c.alignment) else try gen_object.giveBack(l, c.n, c.p, c.bytes, c.alignment),
         .guard => _ = try l.callNamed("__cxa_guard_abort", .none, &.{.{ .v = c.p }}, &.{l.ptrRep()}),
         .exception => _ = try l.callNamed("__cxa_free_exception", .none, &.{.{ .v = c.p }}, &.{l.ptrRep()}),
         .try_, .dead => {},
@@ -299,7 +299,7 @@ pub fn keepRange(l: *Lower, first: V, slot: u32, of: Type) Error!void {
     return push(l, .{ .kind = .range, .p = first, .slot = slot, .ty = of });
 }
 /// Memory that `f`, an operator delete, gives back; none: the global one. `bytes`: how many, or
-/// what else `f` wants behind the address.
+/// what else `f` wants behind the address: then `alignment` is 0.
 pub fn keepMemory(l: *Lower, f: u32, p: V, bytes: V, array: bool, alignment: u32) Error!void {
     if (!on(l) or l.unwinding) return;
     return push(l, .{ .kind = .memory, .n = f, .p = p, .bytes = bytes, .array = array, .alignment = alignment });

@@ -11,6 +11,7 @@ const lex = @import("lex.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
 const lookup = @import("lookup.sig");
+const dealloc = @import("dealloc.sig");
 const classes = @import("class.sig");
 const traits = @import("traits.sig");
 const check = @import("check.sig");
@@ -737,18 +738,17 @@ pub fn deleting(l: *Lower, d: u32) Error!void {
     const u = l.u;
     const class = u.memberOf(d).?;
     const z = try l.measure(u.decl(class).ty);
-    const mark = u.stack.len;
-    _ = try lookup.inClass(u, class, try u.symbols.intern("operator delete"), .any);
-    const n = u.stack.len - mark;
-    const f = if (n == 0) none else u.stack.items[mark];
-    u.stack.len = mark;
-    if (n > 1) return l.fail("a class with several operator delete is not supported yet");
+    const form = try dealloc.usual(u, class, false, z.alignment, false) orelse return l.fail("no operator delete of this class fits its objects");
     const p = try l.this();
     const bytes = try l.con(l.ptr, @intCast(z.size));
-    try gen_unwind.keepMemory(l, f, p, bytes, false, z.alignment);
-    try l.callMember(d, .complete, p, &.{});
-    gen_unwind.finish(l, 0);
-    try release(l, f, p, bytes, false, z.alignment);
+    if (form.destroying) {
+        try release(l, form, try ofOperator(l, form.f, p, class), bytes, false, z.alignment);
+    } else {
+        try gen_unwind.keepMemory(l, form.f, p, bytes, false, z.alignment);
+        try l.callMember(d, .complete, p, &.{});
+        gen_unwind.finish(l, 0);
+        try release(l, form, p, bytes, false, z.alignment);
+    }
     return l.returnValue(if (l.returnsThis(d)) .{ .v = try l.this() } else .none);
 }
 
@@ -847,17 +847,9 @@ pub fn newName(l: *const Lower, array: bool) []const u8 {
 
 /// Whether the class has an operator delete[] that wants to know the size.
 fn sizedDelete(l: *Lower, class: u32) Error!bool {
-    const u = l.u;
-    const mark = u.stack.len;
-    defer u.stack.len = mark;
-    _ = try lookup.inClass(u, class, try u.symbols.intern("operator delete[]"), .any);
-    for (u.stack.from(mark)) |f| {
-        if (u.decl(f).kind != .function) continue;
-        const ps = u.types.params_of(u.decl(f).ty);
-        if (ps.len == 1) return false;
-        if (ps.len == 2 and u.types.isInteger(ps[1])) return true;
-    }
-    return false;
+    const z = try l.measure(l.u.decl(class).ty);
+    const form = try dealloc.usual(l.u, class, true, z.alignment, false) orelse return false;
+    return form.sized;
 }
 /// Bytes in front of an array from `new[]` that remember how many elements it has.
 fn cookieSize(l: *Lower, of: Type) Error!u64 {
@@ -947,10 +939,19 @@ pub fn new(l: *Lower, i: u32, x: *const Tree) Error!Value {
     const nothing = x.a == none or isNothing(l, x.a);
     if (nothing and cookie == 0) return .{ .v = raw };
     // If the object cannot be made, the memory goes back.
-    const owned: ?u32 = if (placed or !gen_unwind.on(l)) null else try matching(l, i, f, y.of, array);
-    // An operator delete with an argument more than the address gets that of operator new.
-    const with = if (extra != none) extra else bytes;
-    const alignment = (try l.measure(y.of)).alignment;
+    const params: []const Type = if (f == none) &.{} else u.types.params_of(u.decl(f).ty);
+    const aligned = extra != none and dealloc.isStd(u, params[1], u.known.align_val_t);
+    var alignment = (try l.measure(y.of)).alignment;
+    if (aligned) {
+        if (constantOf(l, extra)) |k| alignment = std.math.cast(u32, k) orelse alignment;
+        // Memory from this one goes back to the one that is told the alignment.
+        if (u.memberOf(f) == null) alignment = @max(alignment, 2 * more.newAlign(u.target));
+    }
+    const plain = params.len <= 1 or aligned;
+    const owned: ?u32 = if (placed or !gen_unwind.on(l)) null else try matching(l, i, f, y.of, array, plain, alignment, x.flags.alt);
+    // An operator delete for a new with an argument gets the same one.
+    const with = if (plain) bytes else extra;
+    if (!plain and owned != null and owned.? != none) alignment = 0;
     if (!may_fail) {
         const p = try l.binc(.add, l.ptr, raw, @intCast(cookie));
         const mark = l.m.cleanups.len;
@@ -980,29 +981,25 @@ pub fn new(l: *Lower, i: u32, x: *const Tree) Error!Value {
 
 /// The operator delete that takes back the memory of operator new `f` (none: the global one of the
 /// library) when an object of class `of` cannot be made; none: the global one. Null: there is none.
-fn matching(l: *Lower, i: u32, f: u32, of: Type, array: bool) Error!?u32 {
+/// `plain`: `f` takes nothing but the size and the alignment. `outside`: it is `::new`.
+fn matching(l: *Lower, i: u32, f: u32, of: Type, array: bool, plain: bool, alignment: u32, outside: bool) Error!?u32 {
     const u = l.u;
-    if (f == none) return none;
+    const own = if (outside) null else u.classType(of);
+    if (plain) {
+        const form = try dealloc.usual(u, own orelse return none, array, alignment, true) orelse return null;
+        return form.f;
+    }
     const ps = u.types.params_of(u.decl(f).ty);
     const class = u.memberOf(f);
-    if (class == null and ps.len == 1) return none;
-    // `operator new(size_t, std::align_val_t)`: the global one that is told the alignment.
-    if (class == null and ps.len == 2 and u.types.kind(ps[1]) == .enum_ and u.decl(u.types.node(ps[1]).b).name == u.known.align_val_t) return none;
     const mark = u.stack.len;
     defer u.stack.len = mark;
     const name = try u.symbols.intern(if (array) "operator delete[]" else "operator delete");
     if (class) |c| {
         _ = try lookup.inClass(u, u.classType(of) orelse c, name, .any);
     } else _ = try lookup.direct(u, u.decl(f).scope, name, lookup.no_limit, .any, mark);
-    var sized: ?u32 = null;
     for (u.stack.from(mark)) |d| {
         if (u.decl(d).kind != .function) continue;
         const qs = u.types.params_of(u.decl(d).ty);
-        if (ps.len == 1) {
-            if (qs.len == 1) return d;
-            if (qs.len == 2 and u.types.isInteger(qs[1])) sized = d;
-            continue;
-        }
         if (qs.len != ps.len) continue;
         for (ps[1..], qs[1..]) |a, b| {
             if (!a.sameBare(b)) break;
@@ -1011,8 +1008,7 @@ fn matching(l: *Lower, i: u32, f: u32, of: Type, array: bool) Error!?u32 {
             return d;
         }
     }
-    // A class that has none leaves it to the global one.
-    return if (ps.len != 1) null else sized orelse none;
+    return null;
 }
 
 /// Whether an array from `new` gets values for its first elements.
@@ -1088,9 +1084,10 @@ pub fn delete(l: *Lower, x: *const Tree) Error!void {
     const array = x.flags.braces;
     const y = elements(l, ty);
     var open: u32 = none;
+    const form: dealloc.Form = if (x.b == none) .{} else dealloc.formOf(u, x.b) orelse return l.fail("this operator delete does not fit");
     if (!array) if (u.classType(ty)) |c| {
-        const f = try l.m.special(c, .destructor, l.loc);
-        if (gen_virtual.isOpen(u, f)) open = f;
+        const f = try classes.special(l.p, c, .destructor);
+        if (f != none and gen_virtual.isOpen(u, f)) open = f;
     };
     const p = (try l.expr(x.a)).v;
     const yes = try l.newBlock();
@@ -1106,13 +1103,17 @@ pub fn delete(l: *Lower, x: *const Tree) Error!void {
         const t = try l.load(l.ptr, .{ .p = p }, false);
         const whole = try l.bin(.add, l.ptr, p, try l.load(l.ptr, .{ .p = t, .off = -2 * @as(i64, l.word()) }, false));
         try gen_virtual.destroy(l, open, p, false);
-        try release(l, none, whole, try l.con(l.ptr, 0), false, 1);
+        try release(l, .{}, whole, try l.con(l.ptr, 0), false, 1);
         return l.enter(end);
     }
     const cookie: u64 = if (array) try cookieSize(l, y.of) else 0;
     var bytes = try l.con(l.ptr, @intCast(try l.sizeOf(ty)));
     const raw = try l.binc(.add, l.ptr, p, -@as(i64, @intCast(cookie)));
     const alignment = (try l.measure(y.of)).alignment;
+    if (form.destroying) {
+        try release(l, form, try ofOperator(l, form.f, p, u.classType(ty).?), bytes, array, alignment);
+        return l.enter(end);
+    }
     const mark = l.m.cleanups.len;
     if (array) {
         if (cookie != 0) {
@@ -1127,13 +1128,19 @@ pub fn delete(l: *Lower, x: *const Tree) Error!void {
         try destroy(l, .{ .p = p }, ty);
     }
     gen_unwind.finish(l, mark);
-    try release(l, x.b, raw, bytes, array, alignment);
+    try release(l, form, raw, bytes, array, alignment);
     return l.enter(end);
 }
-/// Gives the memory back with the class's operator `f`; none: the global one.
-pub fn release(l: *Lower, f: u32, p: V, bytes: V, array: bool, alignment: u32) Error!void {
+/// The object of `class` at `p` as what the destroying operator delete `f` takes: a base of it.
+fn ofOperator(l: *Lower, f: u32, p: V, class: u32) Error!V {
     const u = l.u;
-    if (f == none) {
+    const ty = u.types.params_of(u.decl(f).ty)[0];
+    const to = if (u.types.kind(ty) == .pointer) u.classType(u.types.pointee(ty)) else null;
+    return l.addr(try gen_virtual.related(l, .{ .p = p }, class, to orelse return l.fail("a destroying operator delete takes a pointer to its class")));
+}
+/// Gives the memory back in the way of `form`.
+pub fn release(l: *Lower, form: dealloc.Form, p: V, bytes: V, array: bool, alignment: u32) Error!void {
+    if (form.f == none) {
         if (alignment <= more.newAlign(l.u.target)) {
             _ = try l.callNamed(if (array) "_ZdaPv" else "_ZdlPv", .none, &.{.{ .v = p }}, &.{l.ptrRep()});
         } else {
@@ -1143,19 +1150,31 @@ pub fn release(l: *Lower, f: u32, p: V, bytes: V, array: bool, alignment: u32) E
         }
         return;
     }
-    const ps = u.types.params_of(u.decl(f).ty);
-    const sized = ps.len == 2 and u.types.isInteger(ps[1]);
-    if (ps.len != 1 and !sized) return l.fail("this operator delete is not supported yet");
-    if (u.types.kind(ps[0]) != .pointer or u.types.kind(u.types.pointee(ps[0])) != .void) return l.fail("a destroying operator delete is not supported yet");
-    return giveBack(l, f, p, bytes);
+    return giveBack(l, form.f, p, bytes, alignment);
 }
-/// Calls operator delete `f`, which takes an address and perhaps `second`.
-pub fn giveBack(l: *Lower, f: u32, p: V, second: V) Error!void {
-    const ps = l.u.types.params_of(l.u.decl(f).ty);
+/// Calls operator delete `f`, which takes an address and perhaps the size and the alignment. When
+/// `alignment` is 0 it takes `bytes` instead, whatever that is.
+pub fn giveBack(l: *Lower, f: u32, p: V, bytes: V, alignment: u32) Error!void {
+    const u = l.u;
+    const ps = u.types.params_of(u.decl(f).ty);
     const t = try l.abiRep(l.ptrRep(), 0);
-    const args = [_]Arg{ .{ .x = .{ .v = p }, .t = t }, .{ .x = .{ .v = second }, .t = t } };
+    var args: [4]Arg = undefined;
+    if (ps.len > args.len) return l.fail("this operator delete is not supported yet");
+    args[0] = .{ .x = .{ .v = p }, .t = t };
+    var destroying = false;
+    for (ps[1..], args[1..ps.len]) |ty, *a| {
+        if (alignment != 0 and u.types.kind(ty) == .record) {
+            // std::destroying_delete_t, which is empty.
+            destroying = true;
+            const r = try l.tempFor(ty.bare());
+            try l.clear(r, try l.sizeOf(ty));
+            a.* = try gen_expr.passed(l, ty, r);
+        } else if (alignment == 0 or u.types.isInteger(ty)) {
+            a.* = .{ .x = .{ .v = bytes }, .t = t };
+        } else a.* = .{ .x = .{ .v = try l.con(l.ptr, alignment) }, .t = t };
+    }
     const g = try l.m.functionOf(f, .plain);
-    l.nothrow = true;
+    l.nothrow = if (destroying) try gen_unwind.isQuiet(l, f, u.decl(f).ty) else true;
     _ = try l.call(.{ .sym = try l.m.calleeOf(g) }, false, .none, try l.abiRep(.none, 0), args[0..ps.len], g.noreturn_, null);
 }
 

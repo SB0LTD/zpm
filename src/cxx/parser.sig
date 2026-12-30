@@ -22,6 +22,7 @@ const decls = @import("decl.sig");
 const exprs = @import("expr.sig");
 const template = @import("template.sig");
 const constant = @import("constant.sig");
+const memory = @import("memory.sig");
 const convert = @import("convert.sig");
 
 const none = base.none;
@@ -126,6 +127,8 @@ pub const Parser = struct {
     /// many there have been.
     locals: base.List(constant.Local),
     cells: base.List(constant.Cell),
+    /// What `new` gave them.
+    heap: base.List(memory.Memory),
     serial: u32 = 0,
     /// convert.sig: the conversions of the candidates of the calls being resolved.
     convs: base.List(convert.Conv),
@@ -178,7 +181,7 @@ pub const Parser = struct {
     pub const max_depth = 400;
 
     pub fn init(a: *base.Arena, u: *Unit) Error!Parser {
-        const p: Parser = .{ .u = u, .late = try .init(a, 50_000), .locals = try .init(a, 100_000), .cells = try .init(a, 300_000), .convs = try .init(a, 100_000), .names = try .init(a, 64) };
+        const p: Parser = .{ .u = u, .late = try .init(a, 50_000), .locals = try .init(a, 100_000), .cells = try .init(a, 300_000), .heap = try .init(a, 20_000), .convs = try .init(a, 100_000), .names = try .init(a, 64) };
         for (p.names.items) |*x| x.* = .{};
         return p;
     }

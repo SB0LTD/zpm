@@ -1,7 +1,8 @@
 //! @zpm/cxx: the values of constant expressions: checked trees are carried out, constexpr
 //! functions included. Objects are kept as cells, one for every number, pointer and reference in
 //! them, found by their place; so members, bases and elements are read and written like variables.
-//! Not supported yet, and an error where a constant is needed: `new`, virtual bases, vectors.
+//! Memory of `new` and the search for whole objects are in memory.sig. Not supported yet, and an
+//! error where a constant is needed: vectors and complex numbers.
 
 const std = @import("std");
 const base = @import("base.sig");
@@ -10,6 +11,7 @@ const types = @import("types.sig");
 const unit = @import("unit.sig");
 const layout = @import("layout.sig");
 const vectors = @import("vectors.sig");
+const memory = @import("memory.sig");
 const builtins = @import("builtins.sig");
 const overflow = @import("overflow.sig");
 const features = @import("features.sig");
@@ -43,16 +45,18 @@ pub const Address = struct {
         object,
         /// `x`: a type, whose std::type_info it is.
         type_info,
+        /// `x`: the place in `Parser.heap`. It never is in a finished constant.
+        heap,
     } = .nothing,
     x: u32 = none,
-    /// Of a local one: which it was. Its place is used again after its end.
+    /// Of a local one, or one from `new`: which it was. Its place is used again after its end.
     serial: u32 = 0,
     /// Of a bit-field: its first bit, counted from `offset`.
     bit: u16 = 0,
     /// Bytes from the start of the object.
     offset: i64 = 0,
 
-    fn sameObject(a: Address, b: Address) bool {
+    pub fn sameObject(a: Address, b: Address) bool {
         return a.base == b.base and a.x == b.x and a.serial == b.serial;
     }
     pub fn isNull(a: Address) bool {
@@ -108,29 +112,49 @@ pub const Object = struct { decl: u32, ty: Type, first: u32, n: u32 };
 const max_steps = 4_000_000;
 const max_depth = 200;
 
+/// How much there is of what is being computed.
+const Mark = struct {
+    locals: u32,
+    cells: u32,
+    room: []Cell,
+    heap: u32,
+
+    fn of(p: *const Parser) Mark {
+        return .{ .locals = p.locals.len, .cells = p.cells.len, .room = p.cells.items, .heap = p.heap.len };
+    }
+    fn back(m: *const Mark, p: *Parser) void {
+        p.locals.len = m.locals;
+        p.cells.len = m.cells;
+        p.cells.items = m.room;
+        p.heap.len = m.heap;
+    }
+};
+
 // ---- asking ----
 
 /// The value of an expression; for one of class type only that it has one.
 pub fn value(p: *Parser, e: u32) Error!Value {
-    const locals = p.locals.len;
-    const cells = p.cells.len;
-    defer {
-        p.locals.len = locals;
-        p.cells.len = cells;
+    const m: Mark = .of(p);
+    defer m.back(p);
+    var r: Runner = .{ .p = p, .frame = m.locals, .floor = m.heap };
+    const v = try r.eval(e);
+    if (p.heap.len != m.heap) {
+        // The temporaries give back what they have, but not the object that is the result.
+        const x = p.u.tree(e).*;
+        const k = p.u.types.kind(x.ty);
+        const made = x.category == .prvalue and (k == .record or k == .array) and v == .address and v.address.base == .local;
+        try r.end(e, if (made) v.address.x + 1 else m.locals);
+        try memory.allBack(&r, e, m.heap);
     }
-    var r: Runner = .{ .p = p, .frame = locals };
-    return r.eval(e);
+    if (v == .address and v.address.base == .heap) return r.fail(e, "a pointer to memory from new is no constant");
+    return v;
 }
 
 /// The object in `Unit.objects` that the initializer of variable `d` makes.
 pub fn object(p: *Parser, d: u32) Error!u32 {
-    const locals = p.locals.len;
-    const cells = p.cells.len;
-    defer {
-        p.locals.len = locals;
-        p.cells.len = cells;
-    }
-    var r: Runner = .{ .p = p, .frame = locals };
+    const m: Mark = .of(p);
+    defer m.back(p);
+    var r: Runner = .{ .p = p, .frame = m.locals, .floor = m.heap };
     return r.objectOf(p.u.decl(d).init, d);
 }
 
@@ -176,6 +200,11 @@ fn isPlainLambda(u: *const unit.Unit, f: u32) bool {
     return u.classOf(c).lambda and u.classOf(c).nfields == 0 and u.funcOf(f).role == .operator;
 }
 
+/// Whether objects of this class have a vtable pointer.
+fn hasTable(c: *const unit.Class) bool {
+    return c.polymorphic or c.nvbases != 0;
+}
+
 /// Not a bit-field without a name, which only takes room.
 fn isMember(u: *const unit.Unit, d: u32) bool {
     return !(u.fieldOf(d).is_bits and u.decl(d).name == none);
@@ -190,8 +219,18 @@ pub const Runner = struct {
     frame: u32,
     steps: u32 = 0,
     depth: u32 = 0,
-    /// Constructors around: the class of the object is not yet its last one.
-    building: u32 = 0,
+    /// The class whose constructor or destructor is being run.
+    making: u32 = none,
+    /// What was being run when this was called.
+    outer: ?*const Runner = null,
+    /// Of a constructor: its object is a base. The same for the object that is made next.
+    is_part: bool = false,
+    next_part: bool = false,
+    /// The function being run, and whether std::allocator is one of those around it.
+    function: u32 = none,
+    allocating: bool = false,
+    /// What is before it in `Parser.heap` is not of this constant.
+    floor: u32 = 0,
     result: Value = .nothing,
     /// Where the function being run puts its result, if that is an object.
     dest: ?Address = null,
@@ -221,7 +260,7 @@ pub const Runner = struct {
     }
 
     /// Adds the cells of an object of type `ty` that lies `at` bits from the start of its whole.
-    fn shape(r: *Runner, where: u32, ty: Type, at: u64, shared: bool) Error!void {
+    pub fn shape(r: *Runner, where: u32, ty: Type, at: u64, shared: bool) Error!void {
         const p = r.p;
         const u = p.u;
         const t = &u.types;
@@ -238,19 +277,11 @@ pub const Runner = struct {
                 const class = t.node(ty).b;
                 _ = try layout.sizeOf(u, ty, where);
                 const c = u.classOf(class).*;
-                if (c.nvbases != 0) return p.failAt(where, "a class with virtual bases in a constant is not supported yet", none);
-                for (0..c.nbases) |k| {
-                    const b = u.basesOf(class)[k];
-                    try r.shape(where, b.ty, at + b.offset * 8, shared);
-                }
-                // In a union the cell of an object with a vtable says that it is the one that is there.
-                if (shared and c.polymorphic) try r.cell(where, ty, at, @as(u64, p.u.target.word()) * 8, true, false);
-                const inside = shared or c.key == .@"union";
-                for (0..c.nfields) |k| {
-                    const d = u.fieldsOf(class)[k];
-                    const f = u.fieldOf(d).*;
-                    if (!isMember(u, d)) continue;
-                    if (f.is_bits) try r.cell(where, u.decl(d).ty, at + f.offset * 8 + f.bit, f.bits, inside, true) else try r.shape(where, u.decl(d).ty, at + f.offset * 8, inside);
+                if (c.nvbases != 0 and u.options.standard < 26) return p.failAt(where, "a class with virtual bases is no constant before C++26", none);
+                try r.shapeParts(where, class, at, shared);
+                for (0..c.nvbases) |k| {
+                    const v = u.extra.items[c.vbases + 3 * k];
+                    try r.shapeParts(where, v, at + layout.virtualBase(u, class, v).? * 8, shared);
                 }
             },
             .vector, .complex => return p.failAt(where, "this type in a constant is not supported yet", none),
@@ -262,19 +293,44 @@ pub const Runner = struct {
         }
     }
 
+    /// The members of the `class` that lies at `at`, and of its bases that are not virtual.
+    fn shapeParts(r: *Runner, where: u32, class: u32, at: u64, shared: bool) Error!void {
+        const p = r.p;
+        const u = p.u;
+        const c = u.classOf(class).*;
+        for (0..c.nbases) |k| {
+            const b = u.basesOf(class)[k];
+            if (!b.virtual) try r.shapeParts(where, b.class, at + b.offset * 8, shared);
+        }
+        // In a union the cell of an object with a vtable says that it is the one that is there.
+        if (shared and hasTable(&c)) try r.cell(where, u.decl(class).ty, at, @as(u64, u.target.word()) * 8, true, false);
+        const inside = shared or c.key == .@"union";
+        for (0..c.nfields) |k| {
+            const d = u.fieldsOf(class)[k];
+            const f = u.fieldOf(d).*;
+            if (!isMember(u, d)) continue;
+            if (f.is_bits) try r.cell(where, u.decl(d).ty, at + f.offset * 8 + f.bit, f.bits, inside, true) else try r.shape(where, u.decl(d).ty, at + f.offset * 8, inside);
+        }
+    }
+    /// The cells of a whole object, in the order of their places.
+    pub fn shapeOf(r: *Runner, where: u32, ty: Type) Error!void {
+        const first = r.p.cells.len;
+        try r.shape(where, ty, 0, false);
+        const cells = r.p.cells.from(first);
+        for (1..@max(cells.len, 1)) |k| if (cells[k].at < cells[k - 1].at) {
+            std.mem.sort(Cell, cells, {}, before);
+            break;
+        };
+    }
+
     /// A new object whose cells have no values yet.
     fn newLocal(r: *Runner, where: u32, d: u32, ty: Type) Error!Address {
         const p = r.p;
         if (p.u.classType(ty)) |c| try template.complete(p, c, where);
         const first = p.cells.len;
-        try r.shape(where, ty, 0, false);
-        const cells = p.cells.from(first);
-        for (1..@max(cells.len, 1)) |k| if (cells[k].at < cells[k - 1].at) {
-            std.mem.sort(Cell, cells, {}, before);
-            break;
-        };
+        try r.shapeOf(where, ty);
         p.serial += 1;
-        const l = p.locals.add(.{ .decl = d, .ty = ty, .serial = p.serial, .first = first, .n = @intCast(cells.len) }) catch return p.failAt(where, "this constant needs too many variables", none);
+        const l = p.locals.add(.{ .decl = d, .ty = ty, .serial = p.serial, .first = first, .n = p.cells.len - first }) catch return p.failAt(where, "this constant needs too many variables", none);
         return .{ .base = .local, .x = l, .serial = p.serial };
     }
     fn before(_: void, a: Cell, b: Cell) bool {
@@ -282,7 +338,7 @@ pub const Runner = struct {
     }
 
     /// Ends the variables and temporaries from `mark` on, the last first.
-    fn end(r: *Runner, i: u32, mark: u32) Error!void {
+    pub fn end(r: *Runner, i: u32, mark: u32) Error!void {
         const p = r.p;
         var k = p.locals.len;
         while (k > mark) {
@@ -295,7 +351,7 @@ pub const Runner = struct {
     fn finish(r: *Runner, i: u32, k: u32) Error!void {
         const l = r.p.locals.at(k).*;
         if (l.serial == 0) return;
-        if (r.hasDestructor(l.ty)) try r.destroy(i, .{ .base = .local, .x = k, .serial = l.serial }, l.ty);
+        if (r.hasDestructor(l.ty)) try r.destroy(i, .{ .base = .local, .x = k, .serial = l.serial }, l.ty, false);
         r.p.locals.at(k).serial = 0;
         r.p.locals.at(k).decl = none;
     }
@@ -307,7 +363,7 @@ pub const Runner = struct {
     }
 
     /// The cells of the object `a` points into.
-    fn cellsOf(r: *Runner, i: u32, a: Address, writes: bool) Error![]Cell {
+    pub fn cellsOf(r: *Runner, i: u32, a: Address, writes: bool) Error![]Cell {
         const p = r.p;
         const u = p.u;
         if (writes and (a.base == .decl or a.base == .object or a.base == .type_info)) return r.fail(i, "a constant changes something outside of itself");
@@ -319,6 +375,11 @@ pub const Runner = struct {
                 if (a.x >= p.locals.len or p.locals.at(a.x).serial != a.serial) return r.fail(i, "an object is used after its end");
                 const l = p.locals.at(a.x);
                 return p.cells.items[l.first..][0..l.n];
+            },
+            .heap => {
+                const m = try memory.at(r, i, a);
+                if (m.ty == types.no_type) return r.fail(i, "memory is used that is not of any type yet");
+                return m.cells;
             },
             .object, .decl => {
                 if (a.base == .decl) {
@@ -332,7 +393,7 @@ pub const Runner = struct {
     }
 
     /// The cell of type `ty` at `a`.
-    fn find(r: *Runner, i: u32, cells: []Cell, a: Address, ty: Type) Error!*Cell {
+    pub fn find(r: *Runner, i: u32, cells: []Cell, a: Address, ty: Type) Error!*Cell {
         if (a.offset < 0 or a.offset >= 1 << 60) return r.fail(i, "this is outside of the object");
         const at = @as(u64, @intCast(a.offset)) * 8 + a.bit;
         var low: usize = 0;
@@ -385,6 +446,8 @@ pub const Runner = struct {
         const saved = r.*;
         r.frame = r.p.locals.len;
         r.self = null;
+        r.making = none;
+        r.outer = &saved;
         r.depth += 1;
         const v = try r.eval(e);
         r.restore(saved);
@@ -411,7 +474,7 @@ pub const Runner = struct {
     /// The object of a class with a vtable at `a` is there, instead of another member of a union.
     fn begins(r: *Runner, i: u32, a: Address, class: u32) Error!void {
         const u = r.p.u;
-        if (!u.classOf(class).polymorphic or a.base != .local or a.offset < 0) return;
+        if (!hasTable(u.classOf(class)) or (a.base != .local and a.base != .heap) or a.offset < 0) return;
         const cells = try r.cellsOf(i, a, true);
         const at = @as(u64, @intCast(a.offset)) * 8;
         const own = for (cells) |*c| {
@@ -433,21 +496,6 @@ pub const Runner = struct {
         return b;
     }
 
-    /// How far a `to` is from the start of a `from` that has it as a base, or the other way round.
-    fn baseOffset(r: *Runner, i: u32, from: u32, to: u32) Error!i64 {
-        const u = r.p.u;
-        if (from == to) return 0;
-        if (try layout.findBase(u, from, to)) |q| {
-            if (q.through != none or q.ambiguous) return r.fail(i, "a virtual base in a constant is not supported yet");
-            return @intCast(q.offset);
-        }
-        if (try layout.findBase(u, to, from)) |q| {
-            if (q.through != none or q.ambiguous) return r.fail(i, "a virtual base in a constant is not supported yet");
-            return -@as(i64, @intCast(q.offset));
-        }
-        return r.fail(i, "this cast is not allowed in a constant");
-    }
-
     /// The variable's object, kept for the rest of the program.
     fn objectOf(r: *Runner, i: u32, d: u32) Error!u32 {
         const p = r.p;
@@ -458,15 +506,24 @@ pub const Runner = struct {
         if (r.depth >= max_depth) return r.fail(i, "this constant needs itself");
         const saved = r.*;
         const mark = p.locals.len;
+        const heap = p.heap.len;
         r.frame = mark;
         r.self = null;
         r.dest = null;
         r.seek = none;
-        r.building = 0;
+        r.making = none;
+        r.outer = &saved;
+        r.function = none;
+        r.allocating = false;
         r.depth += 1;
         const at = try r.newLocal(x.loc, d, x.ty);
         try r.init(x.init, at, x.ty);
         const o = try r.keep(i, at.x);
+        if (p.heap.len != heap) {
+            // The temporaries give back what they have.
+            try r.end(i, at.x + 1);
+            try memory.allBack(r, i, heap);
+        }
         r.drop(mark);
         r.restore(saved);
         u.decl(d).x = o;
@@ -484,7 +541,9 @@ pub const Runner = struct {
         p.locals.at(l).object = o;
         for (0..x.n) |k| {
             const c = u.constants.at(first + @as(u32, @intCast(k)));
-            if (!c.set or c.value != .address or c.value.address.base != .local) continue;
+            if (!c.set or c.value != .address) continue;
+            if (c.value.address.base == .heap) return r.fail(i, "a pointer to memory from new is no constant");
+            if (c.value.address.base != .local) continue;
             var a = c.value.address;
             if (a.x >= p.locals.len or p.locals.at(a.x).serial != a.serial) return r.fail(i, "this constant points to an object that is over");
             const d = p.locals.at(a.x).decl;
@@ -500,7 +559,7 @@ pub const Runner = struct {
     // ---- making objects ----
 
     /// Gives the object, number or reference of type `ty` at `at` the value of tree `e`; none: it keeps none.
-    fn init(r: *Runner, e: u32, at: Address, ty: Type) Error!void {
+    pub fn init(r: *Runner, e: u32, at: Address, ty: Type) Error!void {
         if (e == none) return;
         const t = &r.p.u.types;
         switch (t.kind(ty)) {
@@ -518,12 +577,18 @@ pub const Runner = struct {
         const u = p.u;
         try r.step(e);
         const x = u.tree(e).*;
+        const part = r.next_part;
+        r.next_part = false;
         if (x.flags.dependent) return r.fail(e, "this value depends on a template parameter");
-        switch (x.op) {
-            .paren => return r.make(x.a, at, ty),
-            .default_arg => return r.make(u.decl(x.a).init, at, ty),
-            .conditional => return r.make(if (try r.truthOf(x.a)) x.b else x.c, at, ty),
-            else => {},
+        const instead = switch (x.op) {
+            .paren => x.a,
+            .default_arg => u.decl(x.a).init,
+            .conditional => if (try r.truthOf(x.a)) x.b else x.c,
+            else => none,
+        };
+        if (instead != none) {
+            r.next_part = part;
+            return r.make(instead, at, ty);
         }
         if (u.types.kind(ty) == .array) return r.makeArray(e, &x, at, ty);
         switch (x.op) {
@@ -540,6 +605,10 @@ pub const Runner = struct {
                 try r.end(e, mark);
             },
             .cast => {
+                if (x.sub == @backingInt(unit.CastKind.bit)) {
+                    _ = try memory.bitCast(r, e, &x, at);
+                    return;
+                }
                 const from = u.tree(x.a);
                 if (from.category != .prvalue or !from.ty.sameBare(ty)) return r.fail(e, "this cast in a constant is not supported yet");
                 return r.make(x.a, at, ty);
@@ -551,15 +620,15 @@ pub const Runner = struct {
             .braced => return r.makeList(e, &x, at, ty),
             .construct => {
                 if (x.a == none) return r.makeAggregate(e, &x, at, ty);
-                if (x.flags.alt) try r.clear(e, at, ty);
-                _ = try r.callWith(e, x.a, at, null, x.b);
+                if (x.flags.alt) try r.clearAs(e, at, ty, part);
+                _ = try r.callWith(e, x.a, at, null, x.b, part);
             },
             .throw => _ = try r.eval(e),
             else => return r.fail(e, "an object made this way in a constant is not supported yet"),
         }
     }
 
-    fn makeArray(r: *Runner, e: u32, x: *const unit.Tree, at: Address, ty: Type) Error!void {
+    pub fn makeArray(r: *Runner, e: u32, x: *const unit.Tree, at: Address, ty: Type) Error!void {
         const u = r.p.u;
         const of = u.types.node(ty).a;
         const size = (try layout.sizeOf(u, of, x.loc)).size;
@@ -646,6 +715,8 @@ pub const Runner = struct {
         const v = try check.fieldDefault(r.p, d, r.p.u.tree(e).loc);
         const saved = r.*;
         r.self = at;
+        r.making = none;
+        r.outer = &saved;
         r.frame = r.p.locals.len;
         try r.init(v, try r.fieldAt(at, d), r.p.u.decl(d).ty);
         r.restore(saved);
@@ -653,6 +724,10 @@ pub const Runner = struct {
 
     /// Makes everything zero; of a union the first member.
     fn clear(r: *Runner, i: u32, at: Address, ty: Type) Error!void {
+        return r.clearAs(i, at, ty, false);
+    }
+    /// `part`: a base, which leaves its virtual bases to the whole object.
+    fn clearAs(r: *Runner, i: u32, at: Address, ty: Type, part: bool) Error!void {
         const u = r.p.u;
         switch (u.types.kind(ty)) {
             .array => {
@@ -663,7 +738,14 @@ pub const Runner = struct {
             .record => {
                 const class = u.types.node(ty).b;
                 const c = u.classOf(class).*;
-                for (0..c.nbases) |k| try r.clear(i, at.plus(u.basesOf(class)[k].offset), u.basesOf(class)[k].ty);
+                for (0..c.nbases) |k| {
+                    const b = u.basesOf(class)[k];
+                    if (!b.virtual) try r.clearAs(i, at.plus(b.offset), b.ty, true);
+                }
+                if (!part) for (0..c.nvbases) |k| {
+                    const v = u.extra.items[c.vbases + 3 * k];
+                    try r.clearAs(i, at.plus(layout.virtualBase(u, class, v).?), u.decl(v).ty, true);
+                };
                 for (0..c.nfields) |k| {
                     const d = u.fieldsOf(class)[k];
                     if (!isMember(u, d)) continue;
@@ -708,7 +790,7 @@ pub const Runner = struct {
     }
 
     /// The copying or moving constructor or assignment `f`, from an object that is there.
-    fn copyWith(r: *Runner, i: u32, f: u32, to: Address, from: Address) Error!void {
+    fn copyWith(r: *Runner, i: u32, f: u32, to: Address, from: Address, part: bool) Error!void {
         const p = r.p;
         const u = p.u;
         const x = u.funcOf(f).*;
@@ -723,38 +805,51 @@ pub const Runner = struct {
             if (u.types.isRef(first)) {
                 try r.store(i, .{ .address = l }, first, .{ .address = from });
             } else return r.fail(i, "an assignment by value of a member in a constant is not supported yet");
-            _ = try r.invoke(i, f, to, null, start, &.{l.x});
+            _ = try r.invoke(i, f, to, null, start, &.{l.x}, part);
             return;
         }
         if (x.trivial or c.key == .@"union") return r.copyCells(i, to, from, u.decl(class).ty);
         if (!u.decl(f).flags.constexpr) return p.failAt(u.tree(i).loc, "copying a '{s}' is not constexpr", u.decl(class).name);
         const moves = u.types.kind(first) == .rref;
         const assigns = x.role != .constructor;
+        _ = try layout.sizeOf(u, u.decl(class).ty, u.tree(i).loc);
+        if (c.nvbases != 0 and !assigns and !part) {
+            const mark = u.stack.len;
+            defer u.stack.len = mark;
+            try layout.makeOrder(u, class, mark);
+            for (0..u.stack.len - mark) |k| {
+                const v = u.stack.items[mark + k];
+                try r.copyPart(i, false, moves, try memory.reach(r, i, to, class, v), try memory.reach(r, i, from, class, v), u.decl(v).ty, true);
+            }
+        }
         for (0..c.nbases) |k| {
             const b = u.basesOf(class)[k];
-            try r.copyPart(i, assigns, moves, to.plus(b.offset), from.plus(b.offset), b.ty);
+            // An assignment does it for virtual ones too, as often as they come.
+            if (!b.virtual) {
+                try r.copyPart(i, assigns, moves, to.plus(b.offset), from.plus(b.offset), b.ty, true);
+            } else if (assigns) try r.copyPart(i, true, moves, try memory.reach(r, i, to, class, b.class), try memory.reach(r, i, from, class, b.class), b.ty, true);
         }
         for (0..c.nfields) |k| {
             const d = u.fieldsOf(class)[k];
-            if (isMember(u, d)) try r.copyPart(i, assigns, moves, try r.fieldAt(to, d), try r.fieldAt(from, d), u.decl(d).ty);
+            if (isMember(u, d)) try r.copyPart(i, assigns, moves, try r.fieldAt(to, d), try r.fieldAt(from, d), u.decl(d).ty, false);
         }
         if (!assigns) try r.begins(i, to, class);
     }
-    fn copyPart(r: *Runner, i: u32, assigns: bool, moves: bool, to: Address, from: Address, ty: Type) Error!void {
+    fn copyPart(r: *Runner, i: u32, assigns: bool, moves: bool, to: Address, from: Address, ty: Type, part: bool) Error!void {
         const u = r.p.u;
         switch (u.types.kind(ty)) {
             .array => {
                 const of = u.types.node(ty).a;
                 if (u.classType(u.types.cvOf(ty)) == null) return r.copyCells(i, to, from, ty);
                 const size = (try layout.sizeOf(u, of, u.tree(i).loc)).size;
-                for (0..@intCast(u.types.arrayLen(ty))) |k| try r.copyPart(i, assigns, moves, to.plus(k * size), from.plus(k * size), of);
+                for (0..@intCast(u.types.arrayLen(ty))) |k| try r.copyPart(i, assigns, moves, to.plus(k * size), from.plus(k * size), of, false);
             },
             .record => {
                 const m = moves and !ty.is_const;
                 const which: classes.Which = if (assigns) (if (m) .move_assignment else .copy_assignment) else if (m) .move_constructor else .copy_constructor;
                 const f = try classes.special(r.p, u.types.node(ty).b, which);
                 if (f == none) return r.fail(i, "a part of this object cannot be copied");
-                return r.copyWith(i, f, to, from);
+                return r.copyWith(i, f, to, from, part);
             },
             else => return r.copyCell(i, to, from, ty),
         }
@@ -768,7 +863,8 @@ pub const Runner = struct {
         return u.classOf(c).complete and !u.classOf(c).trivial_destructor;
     }
 
-    fn destroy(r: *Runner, i: u32, at: Address, ty: Type) Error!void {
+    /// `part`: a base, which leaves its virtual bases to the whole object.
+    pub fn destroy(r: *Runner, i: u32, at: Address, ty: Type, part: bool) Error!void {
         const p = r.p;
         const u = p.u;
         if (!r.hasDestructor(ty)) return;
@@ -778,7 +874,7 @@ pub const Runner = struct {
             var k: usize = @intCast(u.types.arrayLen(ty));
             while (k != 0) {
                 k -= 1;
-                try r.destroy(i, at.plus(k * size), of);
+                try r.destroy(i, at.plus(k * size), of, false);
             }
             return;
         }
@@ -787,19 +883,29 @@ pub const Runner = struct {
         const f = try classes.special(p, class, .destructor);
         if (f == none) return;
         if (!u.decl(f).flags.constexpr) return p.failAt(u.tree(i).loc, "the destructor of '{s}' is not constexpr", u.decl(class).name);
-        if (!u.funcOf(f).synthesized) _ = try r.invoke(i, f, at, null, p.locals.len, &.{});
+        if (!u.funcOf(f).synthesized) _ = try r.invoke(i, f, at, null, p.locals.len, &.{}, part);
         if (c.key == .@"union") return;
         var k = c.nfields;
         while (k != 0) {
             k -= 1;
             const d = u.fieldsOf(class)[k];
-            if (isMember(u, d)) try r.destroy(i, try r.fieldAt(at, d), u.decl(d).ty);
+            if (isMember(u, d)) try r.destroy(i, try r.fieldAt(at, d), u.decl(d).ty, false);
         }
         k = c.nbases;
         while (k != 0) {
             k -= 1;
             const b = u.basesOf(class)[k];
-            try r.destroy(i, at.plus(b.offset), b.ty);
+            if (!b.virtual) try r.destroy(i, at.plus(b.offset), b.ty, true);
+        }
+        if (part or c.nvbases == 0) return;
+        const mark = u.stack.len;
+        defer u.stack.len = mark;
+        try layout.makeOrder(u, class, mark);
+        var n = u.stack.len;
+        while (n != mark) {
+            n -= 1;
+            const v = u.stack.items[n];
+            try r.destroy(i, at.plus(layout.virtualBase(u, class, v) orelse return r.fail(i, "this is no constant")), u.decl(v).ty, true);
         }
     }
 
@@ -825,6 +931,7 @@ pub const Runner = struct {
             .int => return .{ .int = wrap(p, t.ty, @bitCast(exprs.integerOf(&t))) },
             .real => return .{ .real = u.reals.at(t.a).* },
             .null_ptr => return .{ .address = .{} },
+            .label_address => return .{ .address = .{ .offset = t.a } },
             .string => return .{ .address = .{ .base = .string, .x = i } },
             .paren => return r.eval(t.a),
             .name => return r.name(i, t.a),
@@ -886,7 +993,8 @@ pub const Runner = struct {
             .this => return if (r.self) |a| .{ .address = a } else r.fail(i, "'this' is no constant"),
             // Of an expression it may be another one each time.
             .type_id => return if (t.b == none) .{ .address = .{ .base = .type_info, .x = t.a } } else r.fail(i, "this is no constant"),
-            .new, .delete => return r.fail(i, "new and delete in a constant are not supported yet"),
+            .new => return memory.new(r, i, &t),
+            .delete => return memory.delete(r, i, &t),
             .statement_expr => {
                 const mark = p.locals.len;
                 try r.statements(i, &t);
@@ -947,9 +1055,7 @@ pub const Runner = struct {
                 const class = u.classType(ty) orelse return r.fail(i, "this is no constant");
                 const from = bindings.holder(u, class);
                 const f = bindings.memberOf(u, from, x.b) orelse return r.fail(i, "this is no constant");
-                var a = o.address;
-                a.offset +|= try r.baseOffset(i, class, from);
-                return r.fieldOf(i, a, f);
+                return r.fieldOf(i, try memory.reach(r, i, o.address, class, from), f);
             },
             else => return r.fail(i, "this is no constant"),
         }
@@ -1069,8 +1175,7 @@ pub const Runner = struct {
                 const d = m.address.x;
                 if (u.decl(d).kind != .field) return r.fail(i, "this is no constant");
                 // The object has been brought to the class of the pointer; the member may be in a base of it.
-                var a = o.address;
-                a.offset += try r.baseOffset(i, u.classType(u.types.memberClass(u.tree(t.b).ty)).?, u.memberOf(d).?);
+                const a = try memory.reach(r, i, o.address, u.classType(u.types.memberClass(u.tree(t.b).ty)).?, u.memberOf(d).?);
                 return r.fieldOf(i, a, d);
             },
             else => {},
@@ -1214,7 +1319,7 @@ pub const Runner = struct {
                 }
             },
             .address => |a| {
-                if (t.kind(to) == .bool) return .{ .int = @intFromBool(!a.isNull()) };
+                if (t.kind(to) == .bool) return .{ .int = @intFromBool(!a.isNull() or a.offset != 0) };
                 if (t.kind(to) == .pointer or t.kind(to) == .nullptr or t.kind(to) == .member_ptr) return v;
             },
             .nothing => {},
@@ -1224,15 +1329,16 @@ pub const Runner = struct {
 
     fn cast(r: *Runner, i: u32, t: *const unit.Tree) Error!Value {
         const u = r.p.u;
+        if (t.sub == @backingInt(unit.CastKind.bit)) return memory.bitCast(r, i, t, null);
         const from = u.tree(t.a);
         const v = try r.eval(t.a);
         if (t.sub == @backingInt(unit.CastKind.reinterpret) or t.sub == @backingInt(unit.CastKind.dynamic)) return r.fail(i, "this cast is not allowed in a constant");
-        if (t.sub == @backingInt(unit.CastKind.bit)) return r.fail(i, "__builtin_bit_cast in a constant is not supported yet");
         if (u.types.kind(t.ty) == .void) return .nothing;
         // Arrays and functions become pointers.
         const k = u.types.kind(from.ty);
         if (t.category == .prvalue and (k == .array or k == .func)) return v;
         if (from.category == .prvalue and t.category == .prvalue) {
+            if (k == .pointer and v == .address and u.types.kind(t.ty) == .pointer) try memory.typed(r, i, v.address, u.types.pointee(t.ty));
             if (k == .pointer and u.types.kind(t.ty) == .pointer) return r.moved(i, v, u.types.pointee(from.ty), u.types.pointee(t.ty));
             return r.convert(i, v, from.ty, t.ty);
         }
@@ -1247,9 +1353,7 @@ pub const Runner = struct {
         const a = r.p.u.classType(from) orelse return v;
         const b = r.p.u.classType(to) orelse return v;
         if (v.address.isNull() or from.sameBare(to)) return v;
-        var x = v.address;
-        x.offset +|= try r.baseOffset(i, a, b);
-        return .{ .address = x };
+        return .{ .address = try memory.reach(r, i, v.address, a, b) };
     }
 
     // ---- calls ----
@@ -1281,9 +1385,7 @@ pub const Runner = struct {
             if (o != .address or m != .address or o.address.isNull() or m.address.isNull()) return r.fail(i, "a null pointer is followed");
             f = m.address.x;
             if (u.decl(f).kind != .function) return r.fail(i, "this function is not known");
-            var a = o.address;
-            a.offset += try r.baseOffset(i, u.classType(u.types.memberClass(u.tree(callee.b).ty)).?, u.memberOf(f).?);
-            self = a;
+            self = try memory.reach(r, i, o.address, u.classType(u.types.memberClass(u.tree(callee.b).ty)).?, u.memberOf(f).?);
             if (u.funcOf(f).virtual) try r.overrider(i, &f, &self.?);
         } else {
             const v = try r.eval(t.a);
@@ -1291,38 +1393,24 @@ pub const Runner = struct {
             f = v.address.x;
         }
         if (u.funcOf(f).role == .destructor) {
-            try r.destroy(i, self orelse return r.fail(i, "this is no constant"), u.decl(u.memberOf(f).?).ty);
+            try r.destroy(i, self orelse return r.fail(i, "this is no constant"), u.decl(u.memberOf(f).?).ty, false);
             return .nothing;
         }
-        return r.callWith(i, f, self, dest, t.b);
+        if (memory.isLibrary(u, f)) |is_new| return memory.library(r, i, is_new, u.list(t.b));
+        return r.callWith(i, f, self, dest, t.b, false);
     }
 
     /// The function a virtual call of `f` on the object at `self` ends in.
     fn overrider(r: *Runner, i: u32, f: *u32, self: *Address) Error!void {
-        const p = r.p;
-        const u = p.u;
-        const late = "this virtual call in a constant is not supported yet";
-        // Only of a whole variable is it known what it is.
-        const ty = switch (self.base) {
-            .local => p.locals.at(self.x).ty,
-            .object => u.objects.at(self.x).ty,
-            .decl => u.decl(self.x).ty,
-            else => return r.fail(i, late),
-        };
-        const most = u.classType(ty) orelse return r.fail(i, late);
-        const own = u.memberOf(f.*).?;
-        if (r.building != 0) return r.fail(i, late);
-        if (most != own) {
-            const q = try layout.findBase(u, most, own) orelse return r.fail(i, late);
-            if (q.through != none or q.ambiguous or self.offset != q.offset) return r.fail(i, late);
-        } else if (self.offset != 0) return r.fail(i, late);
-        f.* = classes.finalOverrider(p, most, f.*);
+        const u = r.p.u;
+        const w = try memory.dynamicOf(r, i, self.*, u.memberOf(f.*).?) orelse return r.fail(i, "of which class the object of this virtual call is, is not known in this constant");
+        f.* = classes.finalOverrider(r.p, w.class, f.*);
         if (u.funcOf(f.*).pure) return r.fail(i, "a pure virtual function is called");
-        self.offset = try r.baseOffset(i, most, u.memberOf(f.*).?);
+        self.* = try memory.reach(r, i, w.at, w.class, u.memberOf(f.*).?);
     }
 
     /// Calls `f` with the arguments in list `l` of trees.
-    fn callWith(r: *Runner, i: u32, f: u32, self: ?Address, dest: ?Address, l: u32) Error!Value {
+    fn callWith(r: *Runner, i: u32, f: u32, self: ?Address, dest: ?Address, l: u32, part: bool) Error!Value {
         const p = r.p;
         const u = p.u;
         const x = u.funcOf(f).*;
@@ -1334,7 +1422,7 @@ pub const Runner = struct {
         if (x.synthesized and !inherited and classes.isCopyLike(u, f)) {
             const from = try r.eval(args[0]);
             if (from != .address or self == null) return r.fail(i, "this is no constant");
-            try r.copyWith(i, f, self.?, from.address);
+            try r.copyWith(i, f, self.?, from.address, part);
             return .{ .address = self.? };
         }
         if (x.synthesized and x.trivial) return .nothing;
@@ -1350,11 +1438,12 @@ pub const Runner = struct {
             // Temporaries of the arguments stand between.
             _ = try u.stack.add(at.x);
         }
-        return r.invoke(i, f, self, dest, start, u.stack.from(mark));
+        return r.invoke(i, f, self, dest, start, u.stack.from(mark), part);
     }
 
     /// Runs `f`. Its arguments are the variables `args`; they and their temporaries begin at `start`.
-    fn invoke(r: *Runner, i: u32, f: u32, self: ?Address, dest: ?Address, start: u32, args: []const u32) Error!Value {
+    /// `part`: the object it makes is a base.
+    fn invoke(r: *Runner, i: u32, f: u32, self: ?Address, dest: ?Address, start: u32, args: []const u32, part: bool) Error!Value {
         const p = r.p;
         const u = p.u;
         const where = u.tree(i).loc;
@@ -1376,7 +1465,12 @@ pub const Runner = struct {
         r.dest = dest;
         r.seek = none;
         r.result = .nothing;
-        if (x.role == .constructor or x.role == .destructor) r.building += 1;
+        r.making = if (x.role == .constructor or x.role == .destructor) u.memberOf(f).? else none;
+        r.outer = &saved;
+        r.is_part = part;
+        r.next_part = false;
+        r.function = f;
+        r.allocating = r.allocating or memory.isAllocator(u, f);
         if (x.role == .constructor) {
             const at = self orelse return r.fail(i, "this is no constant");
             try r.members(i, f, at);
@@ -1413,13 +1507,22 @@ pub const Runner = struct {
             const mark = p.locals.len;
             if (d == class) {
                 // Another constructor of the class does it.
+                r.next_part = r.is_part;
                 try r.make(e, self, u.decl(d).ty);
             } else if (u.decl(d).kind == .class) {
-                const b = for (u.basesOf(class)) |q| {
-                    if (q.class == d and !q.virtual) break q;
-                } else return r.fail(i, "a virtual base in a constant is not supported yet");
                 _ = try layout.sizeOf(u, u.decl(class).ty, u.tree(i).loc);
-                try r.make(e, self.plus(b.offset), b.ty);
+                if (layout.virtualBase(u, class, d)) |off| {
+                    // Virtual bases are made by the constructor of the whole object.
+                    if (r.is_part) continue;
+                    r.next_part = true;
+                    try r.make(e, self.plus(off), u.decl(d).ty);
+                } else {
+                    const b = for (u.basesOf(class)) |q| {
+                        if (q.class == d) break q;
+                    } else return r.fail(i, "this is no constant");
+                    r.next_part = true;
+                    try r.make(e, self.plus(b.offset), b.ty);
+                }
             } else try r.init(e, try r.fieldAt(self, d), u.decl(d).ty);
             try r.end(e, mark);
         }
@@ -1436,18 +1539,20 @@ pub const Runner = struct {
             .__builtin_constant_p => {
                 u.log.quiet += 1;
                 const saved = r.*;
-                const mark = .{ p.locals.len, p.cells.len };
+                const mark: Mark = .of(p);
+                r.floor = mark.heap;
                 defer {
                     u.log.quiet -= 1;
                     r.restore(saved);
-                    p.locals.len = mark[0];
-                    p.cells.len = mark[1];
+                    mark.back(p);
                 }
                 const v = r.eval(args[0]) catch |e| return if (e == error.NoSpace) e else .{ .int = 0 };
                 return .{ .int = @intFromBool(v == .int or v == .real) };
             },
             // The same as an ordinary use of the memory: nothing is promised here.
             .__builtin_assume_dereferenceable => return .nothing,
+            .__builtin_operator_new => return memory.library(r, i, true, args),
+            .__builtin_operator_delete => return memory.library(r, i, false, args),
             .__builtin_expect, .__builtin_launder, .__builtin_assume_aligned => return r.eval(args[0]),
             .__builtin_addressof => return r.eval(args[0]),
             .__builtin_unreachable, .__builtin_trap, .__builtin_abort => return r.fail(i, "the end of what is allowed is reached in this constant"),

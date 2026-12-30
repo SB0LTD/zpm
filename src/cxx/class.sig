@@ -751,7 +751,7 @@ fn quality(p: *Parser, d: u32, which: Which) Error!Quality {
         const b = u.bases.items[c.bases + i];
         if (b.virtual) {
             q.trivial = q.trivial and which == .destructor;
-            q.constexpr = false;
+            q.constexpr = q.constexpr and u.options.standard >= 26;
         }
         try join(p, &q, b.class, which);
     }

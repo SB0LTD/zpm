@@ -270,7 +270,15 @@ fn readUnary(p: *Parser) Error!u32 {
             const e = try readCast(p);
             return p.over(.unary, where, &.{e}, .{ .op = .unary, .sub = @backingInt(k), .a = e, .flags = .{ .alt = true } });
         },
-        .amp_amp => return p.unsupported("addresses of labels are not supported"),
+        .amp_amp => {
+            p.next();
+            if (!p.at(.ident) or p.function == none) return p.fail("the name of a label of the function is expected here");
+            const d = try stmts.label(p, p.token().sym);
+            // A computed goto may come to it.
+            p.u.decl(d).flags.used = true;
+            p.next();
+            return p.over(.label_address, where, &.{}, .{ .op = .label_address, .a = d, .ty = try p.u.types.pointer(.basic(.void)) });
+        },
         .kw___extension__ => {
             p.next();
             return readCast(p);

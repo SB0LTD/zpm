@@ -4,8 +4,7 @@
 //! Both are values that stay in memory (`Rep.mem`). Vectors are worked on element by element; the
 //! optimizer joins what it can. An ext vector of bool is a mask: one bit for each element.
 //!
-//! Not done, with an error at its place: `++` of vectors, `?:` with a vector as its condition,
-//! elements named `.xyzw`, division of complex integers, all of it in constants (a static variable
+//! Not done, with an error at its place: `++` of vectors, `a ?: b` with a vector, elements named `.xyzw`, division of complex integers, all of it in constants (a static variable
 //! gets its value when the program starts).
 
 const opt = @import("opt");
@@ -288,6 +287,38 @@ pub fn assign(p: *Parser, y: *Tree, k: Kind, ty: Type, b: u32) Error!Tree {
     y.b = try checks.convert(p, b, if (t.kind(tb) == .complex) c else t.node(c).a);
     y.c = c.raw();
     return y.*;
+}
+
+/// `m ? a : b` with a vector `m`: each element of the result is one of `a` or of `b`; both are computed.
+pub fn choose(p: *Parser, x: *const Tree) Error!Tree {
+    const u = p.u;
+    const t = &u.types;
+    var y = x.*;
+    y.a = try convert_.rvalue(p, x.a);
+    const m = u.tree(y.a).ty;
+    const of = t.node(m).a;
+    if (!t.isInteger(of)) return p.failAt(x.loc, "the elements of the condition are no integers", none);
+    const b = try convert_.rvalue(p, x.b);
+    const c = try convert_.rvalue(p, x.c);
+    const tb = u.tree(b).ty;
+    const tc = u.tree(c).ty;
+    var ty: Type = undefined;
+    if (t.kind(tb) == .vector) {
+        ty = tb.bare();
+    } else if (t.kind(tc) == .vector) {
+        ty = tc.bare();
+    } else {
+        for ([_]Type{ tb, tc }) |z| if (!t.isArithmetic(z)) return p.failAt(x.loc, "the sides of '?:' are no vectors and no numbers", none);
+        ty = try t.vector(if (tb.sameBare(tc)) tb.bare() else try checks.commonType(p, tb, tc), t.node(m).b, t.isExt(m));
+    }
+    if (t.kind(tb) == .vector and t.kind(tc) == .vector and !tb.sameBare(tc)) return p.failAt(x.loc, "the sides of '?:' are vectors of two types", none);
+    if (t.node(ty).b != t.node(m).b) return p.failAt(x.loc, "the condition of '?:' has another number of elements", none);
+    if (t.kind(of) != .bool and sizeOf(t, of) != sizeOf(t, t.node(ty).a)) return p.failAt(x.loc, "the elements of the condition of '?:' have another size", none);
+    y.b = try operand(p, b, ty, x.loc);
+    y.c = try operand(p, c, ty, x.loc);
+    y.ty = ty;
+    y.category = .prvalue;
+    return y;
 }
 
 /// `v[i]`: a variable if `v` is one. The bits of a mask are only read.
@@ -576,6 +607,44 @@ pub fn binaryCode(l: *Lower, k: Kind, ta: Type, a: Value, tb: Type, b: Value, re
         const x = try lane(l, &v, a.at, i);
         const y = try lane(l, &v, b.at, i);
         try setLane(l, &m, r, i, if (isComparison(k)) try truthLane(l, &m, try l.compare(k, rep, x, y)) else try laneArith(l, k, rep, x, y));
+    }
+    return .{ .at = r };
+}
+
+/// Whether element `k` of the condition at `r` chooses the first: the highest bit says so in an ext
+/// vector, any bit in one of GCC.
+fn chooses(l: *Lower, m: *const Vector, r: Ref, k: u32) lower.Error!V {
+    if (m.bits) return (try lane(l, m, r, k)).v;
+    if (!l.u.types.isExt(m.ty)) return l.truth(try lane(l, m, r, k), l.repOf(m.of));
+    const n = @min(m.size, l.word());
+    const top = try l.load(.int(@intCast(n)), at(r, k * m.size + (if (l.isBig()) 0 else m.size - n)), false);
+    if (n >= 4) return l.cmpc(.slt, .int(@intCast(n)), top, 0);
+    return l.cmpc(.slt, .i32, try l.conv(.sext, .i32, .int(@intCast(n)), top), 0);
+}
+pub fn chooseCode(l: *Lower, x: *const Tree) lower.Error!Value {
+    const c = (try l.expr(x.a)).at;
+    const a = (try l.expr(x.b)).at;
+    const b = (try l.expr(x.c)).at;
+    const m = try vectorOf(l, l.u.tree(x.a).ty);
+    const v = try vectorOf(l, x.ty);
+    const r = try fresh(l, &v);
+    for (0..v.n) |j| {
+        const k: u32 = @intCast(j);
+        const which = try chooses(l, &m, c, k);
+        if (v.bits) {
+            try setLane(l, &v, r, k, .{ .v = try l.sel(.i8, which, (try lane(l, &v, a, k)).v, (try lane(l, &v, b, k)).v) });
+            continue;
+        }
+        // As whole numbers, whatever the elements are.
+        var off: i64 = 0;
+        while (off < v.size) {
+            var n: i64 = l.word();
+            while (n > v.size - off) n = @divExact(n, 2);
+            const part: opt.ir.Type = .int(@intCast(n));
+            const place = k * v.size + off;
+            try l.store(part, at(r, place), try l.sel(part, which, try l.load(part, at(a, place), false), try l.load(part, at(b, place), false)), false);
+            off += n;
+        }
     }
     return .{ .at = r };
 }

@@ -931,7 +931,8 @@ const Outcome = struct {
     /// Reads the program and makes its code. False: it has errors.
     fn compile(x: *Outcome, src: []const u8, s: Setting) !bool {
         x.arena = .{ .mem = &testkit.memory };
-        const options: pp.Options = .{};
+        var options: pp.Options = .{};
+        options.features.standard = standard;
         try x.bench.setup(&x.arena, &.{.{ "main.cc", src }}, options);
         try x.bench.p.run("main.cc");
         x.u = try .init(&x.arena, &x.bench.symbols, &x.bench.log, s.t, options.features, x.bench.p.out.slice(), .small);
@@ -966,6 +967,16 @@ const Outcome = struct {
 var outcome: Outcome = undefined;
 /// Where text goes that only an assembler reads.
 var outcome_text: ?*std.Io.Writer = null;
+
+/// Of C++, for the programs that are compiled next.
+var standard: u8 = 20;
+
+/// The same as `runs` with another standard.
+pub fn runsAs(version: u8, src: []const u8, notes: []const i32) !void {
+    standard = version;
+    defer standard = 20;
+    return runs(src, notes);
+}
 
 /// `main` returns 0, all memory was given back, and these are the notes.
 pub fn runs(src: []const u8, notes: []const i32) !void {

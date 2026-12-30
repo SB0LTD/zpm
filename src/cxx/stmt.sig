@@ -395,7 +395,13 @@ pub fn statement(p: *Parser) Error!u32 {
         },
         .kw_goto => {
             p.next();
-            if (!p.at(.ident)) return p.unsupported("computed goto is not supported");
+            if (p.eat(.star)) {
+                var e = try exprs.assignmentOrComma(p);
+                try p.expect(.semi);
+                if (!p.isDependentTree(e)) e = try check.convert(p, e, try u.types.pointer(try u.types.withCv(.basic(.void), true, false)));
+                return p.make(.{ .op = .goto, .a = none, .b = e, .loc = where });
+            }
+            if (!p.at(.ident)) return p.fail("the name of a label is expected here");
             const l = try label(p, p.token().sym);
             p.next();
             try p.expect(.semi);
@@ -445,7 +451,7 @@ fn caseValue(p: *Parser) Error!u32 {
 }
 
 /// Labels have names of their own, `:x`.
-fn label(p: *Parser, name: Sym) Error!u32 {
+pub fn label(p: *Parser, name: Sym) Error!u32 {
     const u = p.u;
     var buf: [512]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, ":{s}", .{u.text(name)}) catch return error.NoSpace;
