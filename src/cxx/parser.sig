@@ -120,6 +120,8 @@ pub const Parser = struct {
     /// In the block of a handler; the first `return` of the function; a word of coroutines in what
     /// `if constexpr` leaves out.
     catching: bool = false,
+    /// The scope around the innermost `try` whose block is being read.
+    try_scope: u32 = none,
     returns: u32 = none,
     left_out: u32 = none,
     /// The function whose result was found by its first `return`, and what was declared.

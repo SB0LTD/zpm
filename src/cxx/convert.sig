@@ -595,7 +595,21 @@ pub const Result = union(enum) {
     builtin: u32,
 };
 
-/// Parameters of a function that a call with `n` arguments can leave out have defaults.
+/// Whether function or function template `d` takes its object as the first parameter.
+fn takesObject(u: *const unit.Unit, d: u32) bool {
+    const f = if (u.decl(d).kind == .template) u.templateOf(d).pattern else d;
+    return f != none and u.decl(f).kind == .function and u.funcOf(f).explicit_this;
+}
+
+/// The object of a member call as an argument: `*object` after `->`.
+pub fn objectOf(p: *Parser, object: u32, arrow: bool) Error!u32 {
+    if (!arrow) return object;
+    const v = try rvalue(p, object);
+    const x = p.u.tree(v).*;
+    return p.make(.{ .op = .unary, .sub = @backingInt(lex.Kind.star), .a = v, .ty = p.u.types.pointee(x.ty), .category = .lvalue, .loc = x.loc, .flags = .{ .checked = true } });
+}
+
+/// Parameters of a function that a call with `n` arguments, the object not counted, can leave out have defaults.
 fn takes(p: *const Parser, f: u32, n: usize) bool {
     const u = p.u;
     const params = u.paramsOf(f);
@@ -626,39 +640,54 @@ pub fn choose(p: *Parser, c: Call) Error!Result {
     u.log.quiet += 1;
     defer u.log.quiet -= 1;
     const width: u32 = @intCast(c.args.len + 1);
+    // The arguments for functions that take the object as one; made when there is such a function.
+    var with_object: []const u32 = &.{};
+    const stack = u.stack.len;
+    defer u.stack.len = stack;
     for (0..c.candidates.len) |ci| {
         const d = c.candidates[ci];
         // The object of a member that is an operator is no argument for it.
         const skip: usize = @intFromBool(ci < c.members);
         const behind = c.args[skip..];
+        const explicit = takesObject(u, d);
+        if (explicit and with_object.len == 0) {
+            if (skip != 0) {
+                with_object = c.args;
+            } else {
+                if (c.object == none) continue;
+                _ = try u.stack.add(try objectOf(p, c.object, c.arrow));
+                _ = try u.stack.addAll(c.args);
+                with_object = u.stack.from(stack);
+            }
+        }
         var f = d;
         var from: u32 = none;
         if (u.decl(d).kind == .template) {
             from = d;
-            f = try deduce.deduceCall(p, d, c.explicit_args, behind, c.where) orelse continue;
+            f = try deduce.deduceCall(p, d, c.explicit_args, if (explicit) with_object else behind, c.where) orelse continue;
         } else if (c.explicit_args != none) continue;
         if (u.decl(f).kind != .function) continue;
         if (!takes(p, f, behind.len)) continue;
         if (u.decl(f).flags.hidden and u.funcOf(f).implicit) continue;
         if (c.no_explicit and u.funcOf(f).explicit) continue;
         if (!try traits.constraintsHold(p, f)) continue;
-        if (u.funcOf(f).explicit_this) return u.fail(c.where, "calls of functions with an explicit object parameter are not supported yet", none);
         const at = p.convs.len;
         var good = true;
         const has_object = c.object != none and u.memberOf(f) != null and u.funcOf(f).role != .constructor;
-        const object: Conv = if (has_object) try objectConv(p, f, u.tree(c.object), c.arrow) else .{ .rank = .exact };
+        const by_param: Conv = if (explicit) try sequence(p, with_object[0], u.types.params_of(u.decl(f).ty)[0], .{}) else .{};
+        const object: Conv = if (explicit and skip == 0) by_param else if (has_object) try objectConv(p, f, u.tree(c.object), c.arrow) else .{ .rank = .exact };
         // A member function named without an object: static, or an error the caller tells of.
         good = object.good();
         _ = try p.convs.add(object);
         if (skip != 0) {
-            var own: Conv = if (u.memberOf(f) != null) try objectConv(p, f, u.tree(c.args[0]), false) else .{};
+            var own: Conv = if (explicit) by_param else if (u.memberOf(f) != null) try objectConv(p, f, u.tree(c.args[0]), false) else .{};
             // Beside functions that are no members: the object of a base is a conversion as for them.
-            if (own.good() and own.up != 0 and !broughtDown(u, u.classType(u.tree(c.args[0]).ty).?, d)) own.rank = .conversion;
+            if (!explicit and own.good() and own.up != 0 and !broughtDown(u, u.classType(u.tree(c.args[0]).ty).?, d)) own.rank = .conversion;
             good = own.good();
             _ = try p.convs.add(own);
         }
         for (behind, 0..) |a, i| {
-            const params = u.types.params_of(u.decl(f).ty);
+            const params = u.types.params_of(u.decl(f).ty)[@intFromBool(explicit)..];
             const how: How = if (c.direct and c.args.len == 1 and i < params.len and fromOther(p, f, params[i], a)) .{ .user = c.how.user, .explicit = true } else c.how;
             const one: Conv = if (!good) .{} else if (i < params.len) try sequence(p, a, params[i], how) else .{ .rank = .ellipsis };
             good = good and one.good();

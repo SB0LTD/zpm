@@ -8,6 +8,7 @@ const unit = @import("unit.sig");
 const layout = @import("layout.sig");
 const check = @import("check.sig");
 const constant = @import("constant.sig");
+const wide = @import("wide.sig");
 const template = @import("template.sig");
 const dealloc = @import("dealloc.sig");
 const classes = @import("class.sig");
@@ -510,15 +511,23 @@ pub fn bitCast(r: *Runner, i: u32, t: *const Tree, dest: ?Address) Error!Value {
     const p = r.p;
     const u = p.u;
     const from = u.tree(t.a).*;
-    if ((try layout.sizeOf(u, t.ty, t.loc)).size > most_bytes) return r.fail(i, "a bit cast of so large an object in a constant is not supported yet");
-    var b: Bits = .{ .big = u.target.isBig() };
     var v = try r.eval(t.a);
-    if (isObject(u, from.ty)) {
+    if (!wide.isObject(&u.types, from.ty) and from.category != .prvalue) v = try r.load(t.a, v, from.ty);
+    return sameBits(r, i, v, from.ty, t.ty, dest);
+}
+/// The value `v` of type `from`, or the object at `v`, read as a `to_`.
+pub fn sameBits(r: *Runner, i: u32, v: Value, from: Type, to_: Type, dest: ?Address) Error!Value {
+    const p = r.p;
+    const u = p.u;
+    const where = u.tree(i).loc;
+    if ((try layout.sizeOf(u, to_, where)).size > most_bytes) return r.fail(i, "a bit cast of so large an object in a constant is not supported yet");
+    var b: Bits = .{ .big = u.target.isBig() };
+    if (wide.isObject(&u.types, from)) {
         if (v != .address) return r.fail(i, not_constant);
-        const cells = try r.cellsOf(t.a, v.address, false);
+        const cells = try r.cellsOf(i, v.address, false);
         const mark = p.cells.len;
         defer p.cells.len = mark;
-        try r.shape(t.loc, from.ty, 0, false);
+        try r.shape(where, from, 0, false);
         for (mark..p.cells.len) |k| {
             const c = p.cells.items[k];
             if (c.shared) return r.fail(i, "a bit cast of a union is no constant");
@@ -527,15 +536,12 @@ pub fn bitCast(r: *Runner, i: u32, t: *const Tree, dest: ?Address) Error!Value {
             const x = try r.find(i, cells, a, c.ty);
             if (x.set) try b.write(r, i, c.ty, c.at, c.bits, x.value);
         }
-    } else {
-        if (from.category != .prvalue) v = try r.load(t.a, v, from.ty);
-        try b.write(r, i, from.ty, 0, @intCast((try layout.sizeOf(u, from.ty, t.loc)).size * 8), v);
-    }
-    const to = dest orelse return try b.read(r, i, t.ty, 0, @intCast((try layout.sizeOf(u, t.ty, t.loc)).size * 8)) orelse r.fail(i, "a bit cast in a constant reads what has no value");
+    } else try b.write(r, i, from, 0, @intCast((try layout.sizeOf(u, from, where)).size * 8), v);
+    const to = dest orelse return try b.read(r, i, to_, 0, @intCast((try layout.sizeOf(u, to_, where)).size * 8)) orelse r.fail(i, "a bit cast in a constant reads what has no value");
     const cells = try r.cellsOf(i, to, true);
     const mark = p.cells.len;
     defer p.cells.len = mark;
-    try r.shape(t.loc, t.ty, 0, false);
+    try r.shape(where, to_, 0, false);
     for (mark..p.cells.len) |k| {
         const c = p.cells.items[k];
         if (c.shared) return r.fail(i, "a bit cast to a union is no constant");
@@ -547,7 +553,4 @@ pub fn bitCast(r: *Runner, i: u32, t: *const Tree, dest: ?Address) Error!Value {
         x.value = y orelse .nothing;
     }
     return .nothing;
-}
-fn isObject(u: *const Unit, ty: Type) bool {
-    return u.types.kind(ty) == .record or u.types.kind(ty) == .array;
 }

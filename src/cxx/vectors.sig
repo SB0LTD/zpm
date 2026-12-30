@@ -4,8 +4,8 @@
 //! Both are values that stay in memory (`Rep.mem`). Vectors are worked on element by element; the
 //! optimizer joins what it can. An ext vector of bool is a mask: one bit for each element.
 //!
-//! Not done, with an error at its place: `++` of vectors, `a ?: b` with a vector, elements named `.xyzw`, division of complex integers, all of it in constants (a static variable
-//! gets its value when the program starts).
+//! Not done, with an error at its place: `a ?: b` with a vector and elements named `.xyzw`. In
+//! constants wide.sig computes them.
 
 const opt = @import("opt");
 const base = @import("base.sig");
@@ -58,7 +58,7 @@ pub fn plainOf(k: Kind) ?Kind {
     };
 }
 
-fn isComparison(k: Kind) bool {
+pub fn isComparison(k: Kind) bool {
     return switch (k) {
         .equal_equal, .bang_equal, .less, .greater, .less_equal, .greater_equal => true,
         else => false,
@@ -232,15 +232,11 @@ pub fn binary(p: *Parser, x: *const Tree, k: Kind, a: u32, b: u32) Error!Tree {
     }
     for ([_]Type{ ta, tb }) |z| if (t.kind(z) != .complex and !isNumber(p, z)) return p.failAt(x.loc, "this operator does not fit these operands", none);
     const c = try commonComplex(p, ta, tb);
-    if (k == .slash) try divides(p, c, x.loc);
     // A real number stays one: its imaginary half is not 0, there is none.
     y.a = try checks.convert(p, a, if (t.kind(ta) == .complex or k == .slash) c else t.node(c).a);
     y.b = try checks.convert(p, b, if (t.kind(tb) == .complex) c else t.node(c).a);
     y.ty = if (isComparison(k)) .basic(.bool) else c;
     return y;
-}
-fn divides(p: *Parser, c: Type, where: u32) Error!void {
-    if (!p.u.types.isFloat(p.u.types.node(c).a)) return p.failAt(where, "division of complex integers is not supported yet", none);
 }
 
 /// One side of an operator as a vector of type `ty`.
@@ -283,7 +279,6 @@ pub fn assign(p: *Parser, y: *Tree, k: Kind, ty: Type, b: u32) Error!Tree {
     }
     if (t.kind(tb) != .complex and !isNumber(p, tb)) return p.failAt(y.loc, "this operator does not fit these operands", none);
     const c = try commonComplex(p, ty, tb);
-    if (op == .slash) try divides(p, c, y.loc);
     y.b = try checks.convert(p, b, if (t.kind(tb) == .complex) c else t.node(c).a);
     y.c = c.raw();
     return y.*;
@@ -372,7 +367,6 @@ pub fn builtin(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u3
         const second = try convert_.rvalue(p, args[1]);
         const ty = u.tree(first).ty;
         if (t.kind(ty) != .vector or !u.tree(second).ty.sameBare(ty)) return p.failAt(x.loc, "__builtin_shufflevector takes two vectors of one type", none);
-        if (t.kind(t.node(ty).a) == .bool) return p.failAt(x.loc, "this built-in function is not supported yet for vectors of bool", none);
         _ = try u.stack.addAll(&.{ first, second });
         for (args[2..]) |a| {
             const n = try constant.integer(p, a);
@@ -533,7 +527,13 @@ fn complexArith(l: *Lower, op: Kind, of: Type, a: Num, b: Num) lower.Error!Value
         },
         .slash => {
             const x = a.im.?;
-            const y = b.im orelse return join(l, of, try l.arith(.slash, rep, a.re, b.re), try l.arith(.slash, rep, x, b.re));
+            const y = b.im orelse return join(l, of, try laneArith(l, .slash, rep, a.re, b.re), try laneArith(l, .slash, rep, x, b.re));
+            if (rep == .int or rep == .wide) {
+                const n = try laneArith(l, .plus, rep, try laneArith(l, .star, rep, b.re, b.re), try laneArith(l, .star, rep, y, y));
+                const re = try laneArith(l, .plus, rep, try laneArith(l, .star, rep, a.re, b.re), try laneArith(l, .star, rep, x, y));
+                const im = try laneArith(l, .minus, rep, try laneArith(l, .star, rep, x, b.re), try laneArith(l, .star, rep, a.re, y));
+                return join(l, of, try laneArith(l, .slash, rep, re, n), try laneArith(l, .slash, rep, im, n));
+            }
             return byLibrary(l, "div", of, .{ a.re, x, b.re, y });
         },
         else => return error.Unsupported,
@@ -663,6 +663,22 @@ pub fn assignCode(l: *Lower, x: *const Tree, op: Kind, to: LVal, right: Value) l
     const old = try convert(l, try l.get(to), own, common, .implicit);
     const y = try binaryCode(l, op, common, old, l.u.tree(x.b).ty, right, common);
     _ = try l.set(to, try convert(l, y, common, own, .implicit));
+}
+
+/// `++` and `--` of the variable `p`: every element, but only the real half of a complex number.
+/// Gives what it was.
+pub fn stepCode(l: *Lower, p: LVal, up: bool) lower.Error!Value {
+    const t = &l.u.types;
+    const ty = t.unatomic(p.ty).bare();
+    const of = t.node(ty).a;
+    const old = try l.tempFor(ty);
+    try l.copy(old, (try l.get(p)).at, try l.sizeOf(ty));
+    const one = try l.convert(.{ .v = try l.con(.i32, 1) }, i32_rep, l.repOf(of));
+    const k: Kind = if (up) .plus else .minus;
+    if (t.kind(ty) == .complex) {
+        _ = try l.set(p, try binaryCode(l, k, ty, .{ .at = old }, of, one, ty));
+    } else _ = try l.set(p, try binaryCode(l, k, ty, .{ .at = old }, ty, try convert(l, one, of, ty, .implicit), ty));
+    return .{ .at = old };
 }
 
 /// The value of `{a, b}`.

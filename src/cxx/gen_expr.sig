@@ -415,6 +415,7 @@ fn unary(l: *Lower, i: u32, x: *const Tree) Error!Value {
 const Step = struct { old: Value, new: Value };
 
 fn step(l: *Lower, p: LVal, up: bool) Error!Step {
+    if (vectors.isWide(&l.u.types, p.ty)) return .{ .old = try vectors.stepCode(l, p, up), .new = .{ .at = p.ref } };
     const old = try l.get(p);
     const rep = l.repOf(p.ty);
     const op: Kind = if (up) .plus else .minus;

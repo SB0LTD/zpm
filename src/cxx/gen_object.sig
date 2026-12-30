@@ -385,7 +385,12 @@ fn makeArray(l: *Lower, e: u32, x: *const Tree, to: Ref, ty: Type) Error!void {
             if (u.classType(y.of) == null) return l.no(e, "an array made this way is not supported yet");
             return repeat(l, e, to, y.of, y.n);
         },
-        else => return l.no(e, "an array made this way is not supported yet"),
+        else => {
+            if (x.category == .prvalue) return l.no(e, "an array made this way is not supported yet");
+            // A copy: what a lambda or a structured binding keeps.
+            const from = (try l.place(e)).ref;
+            return copyPart(l, false, x.category == .xvalue, .{ .ref = to, .ty = ty }, .{ .ref = from, .ty = ty }, .complete);
+        },
     }
 }
 

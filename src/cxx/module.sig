@@ -42,6 +42,7 @@ const vtable = @import("vtable.sig");
 const tables = @import("tables.sig");
 const lower = @import("lower.sig");
 const vectors = @import("vectors.sig");
+const wide = @import("wide.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const debug_ = @import("debug.sig");
 const cpu_ = @import("cpu.sig");
@@ -1108,7 +1109,7 @@ pub const Module = struct {
         const u = m.u;
         const x = u.decl(d).*;
         if (x.init == none or m.isZero(x.init)) return .zero;
-        const is_object = u.types.kind(x.ty) == .record or u.types.kind(x.ty) == .array;
+        const is_object = wide.isObject(&u.types, x.ty);
         if (is_object and x.x != none) return .{ .object = x.x };
         // What makes a constant too large, or is not constant, is code.
         if (is_object and (try layout.sizeOf(u, x.ty, x.loc)).size > 1 << 20) return .dynamic;

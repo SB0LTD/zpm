@@ -48,7 +48,6 @@ fn begin(p: *Parser, where: u32) Error!u32 {
     if (d.flags.consteval or (d.flags.constexpr and !closure)) return p.failAt(where, "a constexpr function cannot be a coroutine", none);
     if (x.deduce_result or p.deduced == f) return p.failAt(where, "the result type of a coroutine must be written", none);
     if (p.returns != none) return p.failAt(p.returns, "a coroutine has 'co_return', not 'return'", none);
-    if (x.explicit_this) return p.failAt(where, "a coroutine with an explicit object parameter is not supported yet", none);
     if (u.std_scope == none) return p.failAt(where, "a coroutine needs <coroutine>", none);
     const result = t.node(d.ty).a;
 

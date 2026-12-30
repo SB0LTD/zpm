@@ -374,6 +374,7 @@ pub const Mangler = struct {
         try m.put("N");
         if (x.kind == .function) {
             const n = u.types.node(x.ty);
+            if (u.funcOf(d).explicit_this) try m.put("H");
             if (n.cv & 2 != 0) try m.put("V");
             if (n.cv & 1 != 0) try m.put("K");
             switch (n.flags.ref) {

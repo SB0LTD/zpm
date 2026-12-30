@@ -1007,6 +1007,7 @@ const ParamContext = struct {
 fn parameter(c: *ParamContext, p: *Parser) Error!void {
     const u = p.u;
     if (p.at(.kw_this)) {
+        if (c.count != 0) return p.fail("only the first parameter can be the object");
         p.next();
         c.explicit_this = true;
     }
@@ -1140,9 +1141,15 @@ pub fn functionSuffix(p: *Parser, d: *Declarator) Error!void {
         .kw___restrict => p.next(),
         else => break,
     };
+    if (c.explicit_this) {
+        if (d.closure != null) f.cv = 0;
+        if (f.cv != 0 or f.ref != .none) return p.failAt(d.loc, "a function whose object is a parameter has no qualifiers behind it", none);
+    }
     // In what follows `this` can be used.
     const class = if (d.name.scope != none and u.scope(d.name.scope).kind == .class) u.scope(d.name.scope).decl else p.class;
-    if (class != none and d.closure == null) p.this_type = try u.types.pointer(try u.types.withCv(u.decl(class).ty, f.cv & 1 != 0, f.cv & 2 != 0));
+    if (c.explicit_this) {
+        p.this_type = types.no_type;
+    } else if (class != none and d.closure == null) p.this_type = try u.types.pointer(try u.types.withCv(u.decl(class).ty, f.cv & 1 != 0, f.cv & 2 != 0));
     if (p.eat(.kw_noexcept)) {
         f.noexcept = true;
         if (p.at(.l_paren)) {
@@ -1934,6 +1941,17 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
     }
     if (class == none and (u.types.node(ty).cv != 0 or u.types.node(ty).flags.ref != .none)) return p.failAt(d.loc, "only member functions have qualifiers", none);
 
+    if (part.explicit_this) {
+        if (class == none) return p.failAt(d.loc, "only member functions have an object as a parameter", none);
+        if (s.virtual or (s.flags.static and p.detached == none)) return p.failAt(d.loc, "a function whose object is a parameter is not virtual or static", none);
+        switch (role) {
+            .plain => {},
+            .operator => if (n.op == .equal) return p.failAt(d.loc, "an assignment whose object is a parameter is not supported yet", none),
+            .conversion => return p.failAt(d.loc, "a conversion whose object is a parameter is not supported yet", none),
+            else => return p.failAt(d.loc, "this function cannot have its object as a parameter", none),
+        }
+    }
+
     const detached = p.detached;
     p.detached = none;
     if (n.qualified and detached == none) scope = u.home(scope, name);
@@ -2006,6 +2024,8 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         if (role == .operator and (n.op == .kw_new or n.op == .kw_delete)) flags.static = true;
     }
     if (role == .literal) flags.c_linkage = false;
+    // Apart from its calls it is a function like others.
+    if (part.explicit_this) flags.static = true;
     if (flags.constexpr or flags.consteval) flags.@"inline" = true;
     // A friend declared here for the first time is found only by its arguments.
     flags.hidden = s.flags.friend;

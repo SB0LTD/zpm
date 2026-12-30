@@ -1867,7 +1867,6 @@ test "complex numbers" {
         \\}
     , &.{});
     try refused("int main() { _Complex double a = 1.0; return a < a; }", "do not have this operator");
-    try refused("int main() { _Complex int a = {1, 2}; a = a / a; return 0; }", "not supported");
 }
 
 test "inline assembly for x86-64" {

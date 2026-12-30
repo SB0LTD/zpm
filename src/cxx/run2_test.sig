@@ -1231,3 +1231,72 @@ test "members defaulted after their class" {
     , &.{ 1, 7, 4, 1, 2, 8, 3, 17, 4, 4, 1, 7, 4 });
     try refused("struct R { int &r; R &operator=(const R &); }; R &R::operator=(const R &) = default; int main() { return 0; }", "cannot be defaulted");
 }
+
+test "vectors in constants" {
+    try runs(
+        \\typedef int v4 __attribute__((vector_size(16))); typedef float f4 __attribute__((vector_size(16))); typedef short s8 __attribute__((vector_size(16)));
+        \\template <class T, unsigned long N> using vec __attribute__((__ext_vector_type__(N))) = T;
+        \\constexpr v4 a = {1, 2, 3, 4};
+        \\static_assert(a[2] == 3 && __builtin_reduce_add(a) == 10 && __builtin_reduce_max(-a) == -1);
+        \\constexpr v4 change(v4 x, int k) { x += k; x[0] = 9; ++x; v4 old = x--; return old * old + x - x; }
+        \\static_assert(change(a, 1)[0] == 100 && change(a, 1)[3] == 36);
+        \\static_assert((a > 2)[3] == -1 && (a > 2)[0] == 0 && (a > 2 ? a : -a)[0] == -1 && (~a & 1)[1] == 1 && (a << 2)[3] == 16);
+        \\static_assert(__builtin_shufflevector(a, a * 5, 3, 5)[0] == 4 && __builtin_shufflevector(a, a * 5, 3, 5)[1] == 10);
+        \\static_assert(__builtin_convertvector(a, f4)[3] == 4.0f && ((v4)f4{1, 0, 2, 0})[2] == 0x40000000);
+        \\constexpr vec<int, 8> c = {1, 0, 5, 1};
+        \\static_assert(__builtin_bit_cast(unsigned char, __builtin_convertvector(c, vec<bool, 8>)) == 13);
+        \\constexpr vec<float, 4> all = 1.5f; static_assert(all[3] == 1.5f && (all + 1)[0] == 2.5f);
+        \\struct S { char c; v4 v; constexpr S(int n) : c(1), v{n, n + 1} {} constexpr int sum() const { int s = 0; for (int i = 0; i < 4; ++i) s += v[i]; return s; } };
+        \\static_assert(S(3).sum() == 7);
+        \\const v4 table[2] = {a, a * 2}; const S one(5); const s8 small = {1, -2, 3, 4, 5, 6, 7, 8}; const vec<bool, 8> bits = {true, false, true};
+        \\template <class V, int... I> constexpr V count() { return V{I...}; }
+        \\int main() {
+        \\  volatile int i = 1; if (table[i][3] != 8 || one.v[i] != 6 || small[i] != -2 || !bits[i + 1] || bits[i]) return 1;
+        \\  constexpr v4 local = count<v4, 4, 5, 6, 7>(); static const v4 kept = local + a; if (kept[i] != 7 || local[i + 2] != 7) return 2;
+        \\  auto f = [] { return local[2]; }; if (f() != 6) return 3;
+        \\  v4 x = {1, 2}; v4 y = x++; if (y[1] != 2 || x[1] != 3 || x[3] != 1 || (--x)[0] != 1) return 4;
+        \\  return 0;
+        \\}
+    , &.{});
+    try refused("typedef int v4 __attribute__((vector_size(16))); constexpr v4 a = {1}; static_assert(a[4] == 0); int main() { return 0; }", "no element");
+    try refused("typedef int v4 __attribute__((vector_size(16))); constexpr v4 a = {0x7fffffff}; constexpr v4 b = a + 1; int main() { return 0; }", "overflows");
+    try refused("typedef int v4 __attribute__((vector_size(16))); constexpr int f() { v4 a; return a[1]; } static_assert(f() == 0); int main() { return 0; }", "without a value");
+}
+
+test "complex numbers in constants, and complex integers" {
+    try runs(
+        \\using cd = _Complex double; using ci = _Complex int;
+        \\constexpr cd b = 3.0 + 4.0i, c = (1.0 + 2.0i) * b;
+        \\static_assert(__real__ c == -5 && __imag__ c == 10 && c / b == 1.0 + 2.0i && c / 5 == -1.0 + 2.0i && c != b && ~b == 3.0 - 4.0i);
+        \\static_assert(c - 1 == -6.0 + 10.0i && 1 - c == 6.0 - 10.0i && (double)b == 3 && b && !cd());
+        \\constexpr cd turn(cd x, int n) { while (n--) { x *= 1.0i; __imag__ x += 1; } x++; return x; }
+        \\static_assert(turn(1.0, 2) == -1.0 + 1.0i);
+        \\constexpr ci k = {7, 1}; static_assert(__real__(k / ci{2, -1}) == 2 && __imag__(k / ci{2, -1}) == 1);
+        \\cd start = c * 2; ci whole[2] = {k, {1}};
+        \\int main() {
+        \\  ci d = {2, -1}, q = whole[0] / d; if (__real__ q != 2 || __imag__ q != 1 || __real__ whole[1] != 1) return 1;
+        \\  cd z = start; z++; if (z != -9.0 + 20.0i) return 2;
+        \\  q /= 1; return __real__ q == 2 ? 0 : 3;
+        \\}
+    , &.{});
+    try refused("constexpr _Complex double a = 1.0 / (0.0 + 0.0i); int main() { return 0; }", "division by zero");
+}
+
+test "functions that take their object as a parameter" {
+    try runs(
+        \\struct A { int n; int get(this const A &a, int k) { return a.n + k; } template <class S> auto &&own(this S &&s) { return s.n; } A plus(this A a) { a.n++; return a; } int operator[](this const A &a, int i) { return a.n * i; } };
+        \\struct B : A { template <class S> int all(this S &&s) { return s.get(1); } };
+        \\int main() { A a{4}; const A c{6}; B b{{8}}; A *p = &a; a.own() = 5; auto fib = [](this auto self, int n) -> int { return n < 2 ? n : self(n - 1) + self(n - 2); }; int k = 3; auto g = [&k](this auto &&self, int n) -> int { return n ? k + self(n - 1) : 0; };
+        \\  int (*f)(const A &, int) = &A::get; static_assert(__is_same(decltype(c.own()), const int &));
+        \\  return a.get(1) == 6 && p->get(2) == 7 && c.own() == 6 && a.plus().n == 6 && a.n == 5 && b.all() == 9 && fib(10) == 55 && g(4) == 12 && f(a, 1) == 6 && a[3] == 15 ? 0 : 1; }
+    , &.{});
+}
+
+test "captured arrays and packs, throwing by moving, literals of C" {
+    try runs(
+        \\template <class T> struct Box { T v; Box(T x) : v(x) {} Box(Box &&o) : v(o.v) { o.v = 0; } Box(const Box &) = delete; }; struct P { int a, b; };
+        \\template <class... T> int sum(T... t) { auto f = [...x = t + 1]() { return (x + ...); }; return f(); }
+        \\int main() { int a[3] = {1, 2, 3}; auto f = [a](int i) { return a[i]; }; auto [x, y, z] = a; a[1] = 9; int got = 0; try { Box<int> b(7); throw b; } catch (Box<int> &e) { got = e.v; }
+        \\  P p = (P){4, 5}; int s = 0; for (int v : a) s += v; return f(1) == 2 && y == 2 && z == 3 && x == 1 && got == 7 && sum(1, 2, 3) == 9 && p.b == 5 && s == 13 ? 0 : 1; }
+    , &.{});
+}

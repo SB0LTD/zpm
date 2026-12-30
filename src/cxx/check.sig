@@ -27,6 +27,7 @@ const constant = @import("constant.sig");
 const convert_ = @import("convert.sig");
 const variadic = @import("variadic.sig");
 const vectors = @import("vectors.sig");
+const wide = @import("wide.sig");
 const atomics = @import("atomics.sig");
 const builtins = @import("builtins.sig");
 const overflow = @import("overflow.sig");
@@ -246,6 +247,13 @@ fn typed(p: *Parser, x: *const Tree) Error!Tree {
                 if (!u.options.exceptions) return p.failAt(x.loc, "exceptions are switched off", none);
                 const ty = try t.decay(u.tree(x.a).ty);
                 if (t.kind(ty) == .void) return p.failAt(x.loc, "void cannot be thrown", none);
+                if (t.kind(ty) == .record) if (try movable(p, x.a)) |moved| {
+                    const c = try convert_.sequence(p, moved, ty.bare(), .{});
+                    if (c.good()) {
+                        y.a = try convert_.apply(p, moved, &c, ty.bare());
+                        return y;
+                    }
+                };
                 y.a = try convert(p, x.a, ty.bare());
             }
             return y;
@@ -262,7 +270,8 @@ fn typed(p: *Parser, x: *const Tree) Error!Tree {
             if (try operator(p, x, @fromBackingInt(x.sub), &.{ x.a, try exprs.integer(p, x.loc, 0, .basic(.int)) })) |c| return c;
             try mustChange(p, x.a);
             const ty = t.unatomic(u.tree(x.a).ty);
-            if (!t.isArithmetic(ty) and t.kind(ty) != .pointer) return p.failAt(x.loc, "this cannot be counted up or down", none);
+            const of = if (vectors.isWide(t, ty) and t.kind(u.tree(x.a).ty) != .atomic) t.node(ty).a else ty;
+            if (!t.isArithmetic(of) and t.kind(ty) != .pointer) return p.failAt(x.loc, "this cannot be counted up or down", none);
             if (t.kind(ty) == .pointer) try needSize(p, t.pointee(ty), x.loc);
             y.ty = ty.bare();
             return y;
@@ -564,7 +573,8 @@ fn unary(p: *Parser, x: *const Tree) Error!Tree {
             try mustChange(p, a);
             const is_atomic = t.kind(u.tree(a).ty) == .atomic;
             const ty = t.unatomic(u.tree(a).ty);
-            if ((!t.isArithmetic(ty) and t.kind(ty) != .pointer) or t.kind(ty) == .bool) return p.failAt(x.loc, "this cannot be counted up or down", none);
+            const of = if (vectors.isWide(t, ty) and !is_atomic) t.node(ty).a else ty;
+            if ((!t.isArithmetic(of) and t.kind(ty) != .pointer) or t.kind(of) == .bool) return p.failAt(x.loc, "this cannot be counted up or down", none);
             if (t.kind(ty) == .pointer) try needSize(p, t.pointee(ty), x.loc);
             y.a = a;
             // Of an _Atomic object the value it got: to read it again could give another one.
@@ -1104,6 +1114,13 @@ pub fn callMember(p: *Parser, object: u32, arrow: bool, f: u32, args: []const u3
 fn memberCall(p: *Parser, object: u32, arrow: bool, qualified: bool, f: u32, args: []const u32, where: u32) Error!Tree {
     const u = p.u;
     const t = &u.types;
+    if (u.funcOf(f).explicit_this) {
+        const mark = u.stack.len;
+        defer u.stack.len = mark;
+        _ = try u.stack.add(try convert_.objectOf(p, object, arrow));
+        _ = try u.stack.addAll(args);
+        return callFunction(p, f, u.stack.from(mark), where);
+    }
     try needResult(p, f, where);
     const l = try convert_.arguments(p, f, u.decl(f).ty, args, where);
     want(p, f);
@@ -1212,7 +1229,7 @@ fn callByName(p: *Parser, x: *const Tree, f: *const Tree, args: []const u32, bar
         return p.failAt(f.loc, "'{s}' is not declared", f.c);
     }
     const d = try convert_.resolve(p, .{ .candidates = u.stack.from(mark), .explicit_args = f.b, .args = args, .where = x.loc }, f.c);
-    if (u.memberOf(d) != null and !u.decl(d).flags.static) return p.failAt(x.loc, "'{s}' needs an object", f.c);
+    if (u.memberOf(d) != null and (!u.decl(d).flags.static or u.funcOf(d).explicit_this)) return p.failAt(x.loc, "'{s}' needs an object", f.c);
     return callFunction(p, d, args, x.loc);
 }
 
@@ -2044,6 +2061,7 @@ pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void
     const listed = e != none and form == .direct and u.tree(e).op == .construct and !u.tree(e).flags.checked;
     const args: []const u32 = if (listed) u.list(u.tree(e).b) else &.{};
     var ty = u.decl(v).ty;
+    var whole: u32 = none;
     if (t.classToFind(ty) != null) {
         const in_braces = e != none and !listed and u.tree(e).op == .braced;
         const one: []const u32 = if (e == none) &.{} else &.{e};
@@ -2059,7 +2077,12 @@ pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void
             from = u.list(u.tree(e).b)[0];
             x = from;
         }
-        ty = try deduceAuto(p, ty, from, where);
+        const o = u.tree(from);
+        if (u.decl(v).name == none and t.kind(ty) == .auto and t.kind(o.ty) == .array and o.op != .string and o.category != .prvalue) {
+            // `auto [a, b] = array;` keeps a copy of the array.
+            whole = from;
+            ty = try t.withCv(o.ty, t.cvOf(o.ty).is_const or ty.is_const, t.cvOf(o.ty).is_volatile or ty.is_volatile);
+        } else ty = try deduceAuto(p, ty, from, where);
         u.decl(v).ty = ty;
     }
     const constexpr = u.decl(v).flags.constexpr;
@@ -2078,7 +2101,9 @@ pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void
         return;
     }
     var r: u32 = undefined;
-    if (t.kind(ty) == .record) {
+    if (whole != none) {
+        r = whole;
+    } else if (t.kind(ty) == .record) {
         const from = u.tree(x).*;
         if (listed) {
             r = if (args.len == 1 and u.tree(args[0]).category == .prvalue and u.tree(args[0]).ty.sameBare(ty)) args[0] else try convert_.construct(p, ty, args, .{ .explicit = true, .value = args.len == 0 }, where);
@@ -2099,7 +2124,7 @@ pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void
         } else if (t.node(ty).flags.unknown) u.decl(v).ty = try t.withCv(n.ty, t.cvOf(ty).is_const, t.cvOf(ty).is_volatile);
     }
     u.decl(v).init = r;
-    if (constexpr and (t.kind(ty) == .record or t.kind(ty) == .array)) return keepConstant(p, v);
+    if (constexpr and wide.isObject(t, ty)) return keepConstant(p, v);
     if (constexpr and !t.isRef(ty)) {
         // It must have a value; numbers are kept as such.
         const n = try constant.value(p, r);
@@ -2187,12 +2212,12 @@ pub fn returned(p: *Parser, e: u32, where: u32) Error!u32 {
     }
     if (e == none) return p.failAt(where, "a value must be returned here", none);
     // A local variable is moved out, if that works.
-    const x = u.tree(e).*;
-    if (x.op == .name and t.kind(r) == .record) {
-        const d = u.decl(x.a);
-        const local = (d.kind == .variable or d.kind == .parameter) and !d.flags.static and !t.isRef(d.ty) and !d.ty.is_volatile and u.namespaceAround(d.scope) != d.scope and u.memberOf(x.a) == null;
-        if (local and t.kind(d.ty) == .record) {
-            const moved = try p.make(.{ .op = .cast, .sub = @backingInt(unit.CastKind.implicit), .a = e, .ty = x.ty, .category = .xvalue, .loc = x.loc, .flags = .{ .checked = true } });
+    if (t.kind(r) == .record) {
+        const around = p.try_scope;
+        // Returning ends the variables around a try block too.
+        p.try_scope = none;
+        defer p.try_scope = around;
+        if (try movable(p, e)) |moved| {
             const c = try convert_.sequence(p, moved, r, .{});
             if (c.good()) return convert_.apply(p, moved, &c, r);
         }
@@ -2200,11 +2225,28 @@ pub fn returned(p: *Parser, e: u32, where: u32) Error!u32 {
     return convert(p, e, r);
 }
 
+/// `e` as something to move from when it names an object of a class that ends with the function, or
+/// inside the innermost try block; else null.
+fn movable(p: *Parser, e: u32) Error!?u32 {
+    const u = p.u;
+    const x = u.tree(e).*;
+    if (x.op != .name) return null;
+    const d = u.decl(x.a);
+    if ((d.kind != .variable and d.kind != .parameter) or u.types.kind(d.ty) != .record) return null;
+    if (d.flags.static or d.flags.thread_local or d.flags.@"extern" or d.ty.is_volatile or u.namespaceAround(d.scope) == d.scope or u.memberOf(x.a) != null) return null;
+    var s = p.try_scope;
+    while (s != none) : (s = u.scope(s).parent) if (s == d.scope) return null;
+    return try p.make(.{ .op = .cast, .sub = @backingInt(unit.CastKind.implicit), .a = e, .ty = x.ty, .category = .xvalue, .loc = x.loc, .flags = .{ .checked = true } });
+}
+
 pub const RangeVariables = struct { range: u32, begin: u32, end: u32, condition: u32, step: u32 };
 
 pub fn hiddenVariable(p: *Parser, ty: Type, e: u32, where: u32) Error!u32 {
     const v = try p.u.declareUnnamed(.{ .kind = .variable, .loc = where, .scope = p.scope, .ty = ty });
-    try initialize(p, v, .copy, e, where);
+    // Without a name `initialize` takes it for a structured binding, which keeps a whole array.
+    const t = &p.u.types;
+    const from = if (t.kind(ty) == .auto and t.kind(p.u.tree(e).ty) == .array and p.u.tree(e).op != .braced) try convert_.rvalue(p, e) else e;
+    try initialize(p, v, .copy, from, where);
     p.u.decl(v).flags.defined = true;
     return v;
 }

@@ -2,7 +2,7 @@
 //! functions included. Objects are kept as cells, one for every number, pointer and reference in
 //! them, found by their place; so members, bases and elements are read and written like variables.
 //! Memory of `new` and the search for whole objects are in memory.sig. Not supported yet, and an
-//! error where a constant is needed: vectors and complex numbers.
+//! error where a constant is needed: _Atomic classes. Vectors and complex numbers are in wide.sig.
 
 const std = @import("std");
 const base = @import("base.sig");
@@ -12,6 +12,7 @@ const unit = @import("unit.sig");
 const layout = @import("layout.sig");
 const vectors = @import("vectors.sig");
 const decls = @import("decl.sig");
+const wide = @import("wide.sig");
 const memory = @import("memory.sig");
 const builtins = @import("builtins.sig");
 const overflow = @import("overflow.sig");
@@ -142,8 +143,7 @@ pub fn value(p: *Parser, e: u32) Error!Value {
     if (p.heap.len != m.heap) {
         // The temporaries give back what they have, but not the object that is the result.
         const x = p.u.tree(e).*;
-        const k = p.u.types.kind(x.ty);
-        const made = x.category == .prvalue and (k == .record or k == .array) and v == .address and v.address.base == .local;
+        const made = x.category == .prvalue and wide.isObject(&p.u.types, x.ty) and v == .address and v.address.base == .local;
         try r.end(e, if (made) v.address.x + 1 else m.locals);
         try memory.allBack(&r, e, m.heap);
     }
@@ -301,9 +301,12 @@ pub const Runner = struct {
                     try r.shapeParts(where, v, at + layout.virtualBase(u, class, v).? * 8, shared);
                 }
             },
-            .vector, .complex => return p.failAt(where, "this type in a constant is not supported yet", none),
+            .vector, .complex => {
+                const v: wide.Lanes = try .get(u, ty, where);
+                for (0..v.n) |k| try r.cell(where, v.of, at + v.place(@intCast(k)), if (v.bits) 1 else v.size * 8, shared, v.bits);
+            },
             .atomic => {
-                if (t.kind(t.node(ty).a) == .record) return p.failAt(where, "an _Atomic class in a constant is not supported yet", none);
+                if (wide.isObject(t, t.node(ty).a)) return p.failAt(where, "an _Atomic class in a constant is not supported yet", none);
                 try r.cell(where, ty, at, (try layout.sizeOf(u, ty, where)).size * 8, shared, false);
             },
             else => try r.cell(where, ty, at, (try layout.sizeOf(u, ty, where)).size * 8, shared, false),
@@ -341,7 +344,7 @@ pub const Runner = struct {
     }
 
     /// A new object whose cells have no values yet.
-    fn newLocal(r: *Runner, where: u32, d: u32, ty: Type) Error!Address {
+    pub fn newLocal(r: *Runner, where: u32, d: u32, ty: Type) Error!Address {
         const p = r.p;
         if (p.u.classType(ty)) |c| try template.complete(p, c, where);
         const first = p.cells.len;
@@ -430,6 +433,11 @@ pub const Runner = struct {
         const u = p.u;
         if (v != .address) return r.fail(i, "this is no constant");
         const a = v.address;
+        if (vectors.isWide(&u.types, ty)) {
+            const to = try r.newLocal(u.tree(i).loc, none, ty.bare());
+            try wide.copy(r, i, to, a, ty);
+            return .{ .address = to };
+        }
         if (a.base == .string) {
             const s = u.tree(a.x).*;
             const size: i64 = @intCast((try layout.sizeOf(u, ty, s.loc)).size);
@@ -444,7 +452,7 @@ pub const Runner = struct {
             try decls.needInitializer(r.p, a.x);
             const d = u.decl(a.x).*;
             const k = u.types.kind(d.ty);
-            if (d.kind == .variable and k != .record and k != .array) {
+            if (d.kind == .variable and !wide.isObject(&u.types, d.ty)) {
                 const plain = d.ty.is_const and !d.ty.is_volatile and (u.types.isInteger(d.ty) or k == .enum_);
                 if (!d.flags.constexpr and !plain) return r.fail(i, "this variable is no constant");
                 if (d.init == none) return r.fail(i, "the value of this variable is not known here");
@@ -474,6 +482,7 @@ pub const Runner = struct {
 
     pub fn store(r: *Runner, i: u32, at: Value, ty: Type, v: Value) Error!void {
         if (at != .address or at.address.base == .string) return r.fail(i, "a constant changes something outside of itself");
+        if (vectors.isWide(&r.p.u.types, ty)) return if (v == .address) wide.copy(r, i, at.address, v.address, ty) else r.fail(i, "this is no constant");
         const cells = try r.cellsOf(i, at.address, true);
         const c = try r.find(i, cells, at.address, ty);
         c.value = v;
@@ -665,6 +674,12 @@ pub const Runner = struct {
                 }
             },
             else => {
+                if (x.category != .prvalue) {
+                    // A copy: what a lambda or a structured binding keeps.
+                    const from = try r.eval(e);
+                    if (from != .address) return r.fail(e, "this is no constant");
+                    return r.copyPart(e, false, x.category == .xvalue, at, from.address, ty, false);
+                }
                 // One constructor for every element.
                 if (u.classType(x.ty) == null) return r.fail(e, "an array made this way in a constant is not supported yet");
                 for (0..len) |k| try r.make(e, at.plus(k * size), of);
@@ -772,6 +787,7 @@ pub const Runner = struct {
                     if (c.key == .@"union") break;
                 }
             },
+            .vector, .complex => return wide.clear(r, i, at, ty),
             // Its constructor will say what it refers to.
             .lref, .rref => {},
             else => try r.store(i, .{ .address = at }, ty, try r.zero(i, ty)),
@@ -906,6 +922,7 @@ pub const Runner = struct {
                 if (f == none) return r.fail(i, "a part of this object cannot be copied");
                 return r.copyWith(i, f, to, from, part);
             },
+            .vector, .complex => return r.copyCells(i, to, from, ty),
             else => return r.copyCell(i, to, from, ty),
         }
     }
@@ -974,12 +991,16 @@ pub const Runner = struct {
         try r.step(i);
         const t = u.tree(i).*;
         if (t.flags.dependent) return r.fail(i, "this value depends on a template parameter");
-        if (t.category == .prvalue and vectors.isWide(&u.types, t.ty)) return r.fail(i, "this type in a constant is not supported yet");
         if (t.op == .postfix or (t.op == .assign and t.category == .prvalue)) if (u.types.kind(u.tree(t.a).ty) == .atomic) return r.fail(i, "changing an _Atomic object in a constant is not supported yet");
         const is_object = u.types.kind(t.ty) == .record or u.types.kind(t.ty) == .array;
         if (is_object and t.category == .prvalue and t.op != .paren and t.op != .throw) {
             const at = try r.newLocal(t.loc, none, t.ty);
             try r.make(i, at, t.ty);
+            return .{ .address = at };
+        }
+        if (t.category == .prvalue and vectors.isWide(&u.types, t.ty) and t.op != .paren and t.op != .throw) {
+            const at = try r.newLocal(t.loc, none, t.ty.bare());
+            try wide.make(r, i, &t, at);
             return .{ .address = at };
         }
         switch (t.op) {
@@ -1004,10 +1025,16 @@ pub const Runner = struct {
                 const ty = u.tree(t.a).ty;
                 const at = try r.eval(t.a);
                 const old = try r.load(t.a, at, ty);
+                if (vectors.isWide(&u.types, ty)) {
+                    // What was read is a copy.
+                    try wide.step(r, i, at.address, ty, t.sub == @backingInt(Kind.plus_plus));
+                    return old;
+                }
                 try r.store(i, at, ty, try r.stepped(i, old, ty, t.sub == @backingInt(Kind.plus_plus)));
                 return old;
             },
             .binary => return r.binary(i, &t),
+            .index => return wide.index(r, i, &t),
             .assign => {
                 const v = try r.eval(t.b);
                 const at = try r.eval(t.a);
@@ -1015,6 +1042,10 @@ pub const Runner = struct {
                 const ty = u.tree(t.a).ty;
                 if (k == .equal) {
                     try r.store(i, at, ty, v);
+                    return at;
+                }
+                if (vectors.isWide(&u.types, ty)) {
+                    try wide.assign(r, i, &t, compound(k), at, v);
                     return at;
                 }
                 // check.sig left the common type in `c`.
@@ -1031,7 +1062,7 @@ pub const Runner = struct {
                 const v = try r.eval(t.a);
                 const ty = u.tree(t.a).ty;
                 // Classes and arrays are somewhere already.
-                if (u.types.kind(ty) == .record or u.types.kind(ty) == .array) return v;
+                if (wide.isObject(&u.types, ty)) return v;
                 const at = try r.newLocal(t.loc, none, ty);
                 try r.store(i, .{ .address = at }, ty, v);
                 return .{ .address = at };
@@ -1118,7 +1149,7 @@ pub const Runner = struct {
         }
     }
 
-    fn zero(r: *Runner, i: u32, ty: Type) Error!Value {
+    pub fn zero(r: *Runner, i: u32, ty: Type) Error!Value {
         const t = &r.p.u.types;
         if (t.isFloat(ty)) return .{ .real = 0 };
         if (t.isInteger(ty) or t.kind(ty) == .enum_) return .{ .int = 0 };
@@ -1126,7 +1157,7 @@ pub const Runner = struct {
         return r.fail(i, "this type in a constant is not supported yet");
     }
 
-    fn truthOf(r: *Runner, i: u32) Error!bool {
+    pub fn truthOf(r: *Runner, i: u32) Error!bool {
         const v = try r.eval(i);
         return switch (v) {
             .int => |x| x != 0,
@@ -1153,7 +1184,7 @@ pub const Runner = struct {
     }
 
     /// The result of an operation on integers: outside of a signed type it is no constant.
-    fn whole(r: *Runner, i: u32, ty: Type, x: i128) Error!Value {
+    pub fn whole(r: *Runner, i: u32, ty: Type, x: i128) Error!Value {
         const y = wrap(r.p, ty, x);
         const v = check.valueType(r.p, ty);
         if (r.p.u.types.isSigned(v) and y != x and r.p.u.types.rank(v) >= 4) return r.fail(i, "this overflows");
@@ -1179,6 +1210,7 @@ pub const Runner = struct {
         const k: Kind = @fromBackingInt(t.sub);
         const v = try r.eval(t.a);
         switch (k) {
+            .kw___real__, .kw___imag__ => return wide.half(r, i, t, v),
             .plus => return v,
             .minus => return switch (v) {
                 .int => |x| r.whole(i, t.ty, -%x),
@@ -1192,6 +1224,11 @@ pub const Runner = struct {
             .plus_plus, .minus_minus => {
                 const ty = u.tree(t.a).ty;
                 if (u.types.kind(ty) == .atomic) return r.fail(i, "changing an _Atomic object in a constant is not supported yet");
+                if (vectors.isWide(&u.types, ty)) {
+                    if (v != .address) return r.fail(i, "this is no constant");
+                    try wide.step(r, i, v.address, ty, k == .plus_plus);
+                    return v;
+                }
                 const old = try r.load(t.a, v, ty);
                 try r.store(i, v, ty, try r.stepped(i, old, ty, k == .plus_plus));
                 return v;
@@ -1239,11 +1276,15 @@ pub const Runner = struct {
         }
         const a = try r.eval(t.a);
         const b = try r.eval(t.b);
-        return r.arithmetic(i, k, a, b, u.tree(t.a).ty, t.ty);
+        const ta = u.tree(t.a).ty;
+        const tb = u.tree(t.b).ty;
+        // Of vectors the result is one too, and not computed here.
+        if (vectors.isWide(&u.types, ta) or vectors.isWide(&u.types, tb)) return .{ .int = @intFromBool(try wide.same(r, i, a, ta, b, tb) == (k == .equal_equal)) };
+        return r.arithmetic(i, k, a, b, ta, t.ty);
     }
 
     /// Both sides have been brought to one type, `ty`, except in shifts and with pointers.
-    fn arithmetic(r: *Runner, i: u32, k: Kind, a: Value, b: Value, ty: Type, result: Type) Error!Value {
+    pub fn arithmetic(r: *Runner, i: u32, k: Kind, a: Value, b: Value, ty: Type, result: Type) Error!Value {
         const p = r.p;
         const u = p.u;
         if (a == .address or b == .address) return r.pointers(i, k, a, b, ty);
@@ -1346,7 +1387,7 @@ pub const Runner = struct {
         return .{ .address = x };
     }
 
-    fn convert(r: *Runner, i: u32, v: Value, from_: Type, to_: Type) Error!Value {
+    pub fn convert(r: *Runner, i: u32, v: Value, from_: Type, to_: Type) Error!Value {
         const p = r.p;
         const u = p.u;
         const t = &u.types;
@@ -1354,6 +1395,7 @@ pub const Runner = struct {
         const to = t.unatomic(to_);
         if (from.sameBare(to)) return v;
         if (t.kind(to) == .void) return .nothing;
+        if (vectors.isWide(t, from)) return wide.number(r, i, v, from, to);
         const integral = t.isInteger(to) or t.kind(to) == .enum_;
         switch (v) {
             .int => |x| {
@@ -1416,7 +1458,7 @@ pub const Runner = struct {
     // ---- calls ----
 
     /// `dest`: where the object goes that the function returns.
-    fn call(r: *Runner, i: u32, t: *const unit.Tree, dest: ?Address) Error!Value {
+    pub fn call(r: *Runner, i: u32, t: *const unit.Tree, dest: ?Address) Error!Value {
         const p = r.p;
         const u = p.u;
         const callee = u.tree(t.a).*;
@@ -1591,6 +1633,7 @@ pub const Runner = struct {
         const u = p.u;
         const args = u.list(t.b);
         if (builtins.has(b)) return builtins.value(r, i, t, b);
+        if (try wide.reduce(r, i, t, b)) |v| return v;
         if (b == .__builtin_add_overflow or b == .__builtin_sub_overflow or b == .__builtin_mul_overflow) return overflow.value(r, i, t, b);
         switch (b) {
             .__builtin_is_constant_evaluated => return .{ .int = 1 },
@@ -1902,7 +1945,7 @@ pub const Runner = struct {
         for (bindings.others(r.p.u, d)) |k| try r.oneVariable(k, reached);
     }
     /// Those in front of the value of `({ ... })`.
-    fn statements(r: *Runner, i: u32, t: *const unit.Tree) Error!void {
+    pub fn statements(r: *Runner, i: u32, t: *const unit.Tree) Error!void {
         for (r.p.u.list(t.b)) |s| if (try r.run(s) != .next) return r.fail(i, "a way out of an expression in a constant is not supported yet");
     }
     fn oneVariable(r: *Runner, d: u32, reached: bool) Error!void {

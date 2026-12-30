@@ -644,13 +644,13 @@ test "what is not supported is said" {
     try bad("typedef int v4 __attribute__((vector_size(16))); typedef float f4 __attribute__((vector_size(16))); void f(v4 a, f4 b) { a + b; }", "do not fit");
     try bad("int f() { co_return 1; }", "a coroutine needs <coroutine>");
     try bad("int g[2]; auto f() { return [g] { return 1; }; }", "");
-    try bad("void f() { int g[2]; auto h = [g] { return g[0]; }; }", "not supported");
+    try good("constexpr int f() { int g[2] = {3, 4}; auto h = [g] { return g[1]; }; g[1] = 5; return h(); } static_assert(f() == 4);");
     try good("constexpr int f() { int *p = new int(3); int n = *p; delete p; return n; } static_assert(f() == 3);");
     try bad("constexpr int f() { int *p = new int(3); return *p; } static_assert(f() == 3);", "not given back");
     try bad("constexpr int f() { int *p = new int(3); delete p; return *p; } static_assert(f() == 3);", "given back");
     // Not taken for a failed substitution.
     try bad(
-        \\typedef int v4 __attribute__((vector_size(16))); constexpr int n() { v4 v = {3}; return v[0]; }
+        \\constexpr int n() { switch (2) { for (;;) { case 2: return 3; } } return 0; }
         \\template<int N> struct A {};
         \\template<class T> A<n() + sizeof(T)> f(T); int f(...);
         \\int x = f(1);

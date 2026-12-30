@@ -239,7 +239,11 @@ fn readCast(p: *Parser) Error!u32 {
     p.greater_closes = false;
     if (try decls.tryTypeId(p, .paren)) |t| if (p.eat(.r_paren)) {
         p.greater_closes = m.half;
-        if (p.at(.l_brace)) return p.unsupported("compound literals are not supported");
+        if (p.at(.l_brace)) {
+            // A compound literal of C: here the same as `T{...}`.
+            if (p.u.types.kind(t) == .array) return p.unsupported("compound literals of arrays are not supported");
+            return readPostfix(p, try construct(p, t, where));
+        }
         if (beginsOperand(p)) {
             const e = try readCast(p);
             return p.over(.cast, where, &.{e}, .{ .op = .cast, .sub = @backingInt(unit.CastKind.c_style), .a = e, .ty = t });

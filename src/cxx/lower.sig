@@ -523,7 +523,6 @@ pub const Lower = struct {
     fn wholeFunction(l: *Lower, d: u32, v: mangle.Variant) Error!void {
         const u = l.u;
         const x = u.funcOf(d).*;
-        if (x.explicit_this) return l.fail("an explicit object parameter is not supported yet");
         const written = !x.synthesized or (x.role == .constructor and (u.decl(d).a != none or !classes.isCopyLike(u, d)));
         if (x.role == .destructor and v == .deleting) {
             try l.parameters(d);

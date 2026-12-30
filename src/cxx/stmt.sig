@@ -82,6 +82,7 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
     p.loops = 0;
     p.switches = 0;
     p.catching = false;
+    p.try_scope = none;
     p.returns = none;
     p.left_out = none;
     for (u.paramsOf(f)) |d| {
@@ -672,7 +673,10 @@ fn tryStatement(p: *Parser) Error!u32 {
     p.next();
     // Of a constructor: read already.
     if (p.at(.colon) and p.function != none and !u.funcOf(p.function).init_tokens.empty()) p.pos = u.funcOf(p.function).init_tokens.end;
+    const outer = p.try_scope;
+    p.try_scope = p.scope;
     const block = try compound(p, true);
+    p.try_scope = outer;
     const mark = u.stack.len;
     if (!p.at(.kw_catch)) return p.fail("'catch' is expected here");
     while (p.at(.kw_catch)) {

@@ -123,7 +123,8 @@ fn read(p: *Parser) Error!u32 {
         _ = try u.stack.add(d);
     };
     const plain = u.stack.len == mark and u.classOf(c).default_capture == .none;
-    if (plain and u.decl(u.classOf(c).call).kind == .function) try pointerConversion(p, c);
+    const call = u.classOf(c).call;
+    if (plain and u.decl(call).kind == .function and !u.funcOf(call).explicit_this) try pointerConversion(p, c);
     try classes.finishClosure(p, c, mark, plain);
     u.classOf(c).number = number(u, c);
     return c;
@@ -248,6 +249,9 @@ const Captures = struct {
     /// The variables of captures with initializers: visible only behind the last capture.
     made: [64]u32 = undefined,
     n: usize = 0,
+    /// The names of packs of them.
+    packs: [16]u32 = undefined,
+    npacks: usize = 0,
 };
 
 /// After `[`, up to and with `]`.
@@ -264,12 +268,73 @@ fn captures(p: *Parser, c: u32, block: u32) Error!void {
         if (!p.eat(.comma)) break;
     }
     try p.expect(.r_square);
-    for (x.made[0..x.n]) |v| {
+    for (x.made[0..x.n]) |v| u.decl(v).scope = block;
+    for ([_][]const u32{ x.made[0..x.n], x.packs[0..x.npacks] }) |all| for (all) |v| {
         const name = u.decl(v).name;
+        // An element of a pack.
+        if (name == none) continue;
         if (u.named(block, name) != none) return p.failAt(u.decl(v).loc, "'{s}' is captured twice", name);
         u.decl(v).scope = block;
         try u.makeVisible(block, name, v);
+    };
+}
+
+/// At what follows the name of a capture with an initializer: `auto name = ...`, moved into the field.
+fn initialized(x: *Captures, p: *Parser, name: base.Sym, by_ref: bool, where: u32) Error!u32 {
+    const u = p.u;
+    const auto: Type = .basic(.auto);
+    const v = try u.declareUnnamed(.{ .kind = .variable, .name = name, .loc = where, .scope = p.scope, .ty = if (by_ref) try u.types.lref(auto) else auto });
+    try decls.initializer(p, v);
+    if (u.decl(v).init == none) return p.failAt(where, "the initializer of a captured variable is expected here", none);
+    if (x.n == x.made.len) return error.NoSpace;
+    x.made[x.n] = v;
+    x.n += 1;
+    _ = try addField(p, x.class, v, u.decl(v).ty, u.decl(v).init, where);
+    return v;
+}
+
+/// At `...name = init`: one variable for each element of the packs that `init` names.
+fn initializedPack(x: *Captures, p: *Parser, by_ref: bool, where: u32) Error!void {
+    const u = p.u;
+    p.next();
+    if (!p.at(.ident)) return p.fail("the name of a variable is expected here");
+    const name = p.token().sym;
+    p.next();
+    const start = p.pos;
+    switch (p.kind()) {
+        .equal => {
+            p.next();
+            _ = try p.skipInitializer();
+        },
+        .l_paren, .l_brace => try p.skipBalanced(),
+        else => return p.fail("the initializer of a pack of captures is expected here"),
     }
+    const end = p.pos;
+    const outer = p.pack;
+    if (outer.counting) return;
+    defer p.pack = outer;
+    p.pack = .{ .bound = outer.bound, .counting = true };
+    for (start..end) |i| {
+        const at: u32 = @intCast(i);
+        if (u.tokens[at].kind != .ident or isMemberName(u, at)) continue;
+        const d = try nameAt(p, at, p.scope) orelse continue;
+        const n = packLength(u, d) orelse continue;
+        if (!expanded(u, start, end, at)) _ = p.packElement(n);
+    }
+    const n = p.pack.seen;
+    if (n == none) return p.failAt(where, "'...' has no parameter pack behind it", none);
+    if (p.pack.differ) return p.failAt(where, "packs of different lengths are expanded together", none);
+    const mark = u.stack.len;
+    defer u.stack.len = mark;
+    for (0..n) |i| {
+        p.pos = start;
+        p.pack = .{ .bound = outer.bound, .index = @intCast(i) };
+        _ = try u.stack.add(try initialized(x, p, none, by_ref, where));
+    }
+    p.pos = end;
+    if (x.npacks == x.packs.len) return error.NoSpace;
+    x.packs[x.npacks] = try u.declareUnnamed(.{ .kind = .parameter, .name = name, .loc = where, .scope = p.scope, .flags = .{ .pack = true }, .b = try u.makeList(u.stack.from(mark)) });
+    x.npacks += 1;
 }
 
 fn captureOpen(_: *Captures, p: *Parser, _: u32) Error!void {
@@ -290,7 +355,7 @@ fn captureItem(x: *Captures, p: *Parser) Error!void {
         return;
     }
     const by_ref = p.eat(.amp);
-    if (p.at(.ellipsis)) return p.unsupported("a pack of captures with initializers is not supported yet");
+    if (p.at(.ellipsis)) return initializedPack(x, p, by_ref, where);
     if (!p.at(.ident)) return p.fail("the name of a variable is expected here");
     const after = p.peek(1);
     if (after == .equal or after == .l_paren or after == .l_brace) {
@@ -302,15 +367,7 @@ fn captureItem(x: *Captures, p: *Parser) Error!void {
             _ = try p.skipInitializer();
             return;
         }
-        // `auto name = ...`, moved into the field.
-        const auto: Type = .basic(.auto);
-        const v = try u.declareUnnamed(.{ .kind = .variable, .name = name, .loc = where, .scope = p.scope, .ty = if (by_ref) try u.types.lref(auto) else auto });
-        try decls.initializer(p, v);
-        if (u.decl(v).init == none) return p.failAt(where, "the initializer of '{s}' is expected here", name);
-        if (x.n == x.made.len) return error.NoSpace;
-        x.made[x.n] = v;
-        x.n += 1;
-        _ = try addField(p, c, v, u.decl(v).ty, u.decl(v).init, where);
+        _ = try initialized(x, p, name, by_ref, where);
         return;
     }
     const n = try p.name(.{});
@@ -372,7 +429,7 @@ fn add(p: *Parser, c: u32, d: u32, by_ref: bool, where: u32) Error!u32 {
         const r = try u.types.lref(ty);
         return addField(p, c, d, r, try conversions.into(p, e, r, .{}), where);
     }
-    if (u.types.kind(ty) == .array) return p.failAt(where, "capturing an array by copy is not supported yet", none);
+    if (u.types.kind(ty) == .array) return addField(p, c, d, ty, e, where);
     return addField(p, c, d, ty, try conversions.into(p, e, ty, .{}), where);
 }
 
@@ -449,6 +506,13 @@ pub fn this(p: *Parser, where: u32) Error!?u32 {
 
 fn fieldTree(p: *Parser, c: u32, f: u32, where: u32) Error!u32 {
     const u = p.u;
+    if (u.funcOf(p.function).explicit_this) {
+        // `this auto &&self`: it may be an object of a class made from the lambda's.
+        const self = try check.nameOf(p, u.paramsOf(p.function)[0], where);
+        const own = u.tree(self).ty;
+        const whole = if (u.classType(own) == c) self else try check.convert(p, self, try u.types.lref(try u.types.withCv(u.decl(c).ty, own.is_const, own.is_volatile)));
+        return p.over(.member, where, &.{whole}, .{ .op = .member, .a = whole, .b = f });
+    }
     if (u.decl(p.function).flags.static) return p.failAt(where, "a static lambda captures nothing", none);
     const cv = u.types.node(u.decl(p.function).ty).cv;
     const ty = try u.types.pointer(try u.types.withCv(u.decl(c).ty, cv & 1 != 0, cv & 2 != 0));
