@@ -59,6 +59,10 @@ pub const Config = struct {
     red_zone: bool = true,
     /// What the stack pointer is a multiple of.
     stack_align: u32 = 16,
+    /// The function moves the stack pointer by itself.
+    dynamic: bool = false,
+    /// The symbol of the call without code that landing pads begin with: it gives the exception.
+    landing: u32 = none,
     /// Where to say what is not supported.
     why: ?*[]const u8 = null,
 
@@ -119,7 +123,7 @@ pub fn generate(f: *Func, s: *Scratch, conf: Config, sink: anytype) !void {
         .child = try s.fill(B, f.nb, none),
         .after = try s.fill(B, f.nb, none),
         .sibling = try s.fill(B, f.nb, none),
-        // Every block opens at most one block and one loop, every branch one if.
+        // Every block opens at most one block and one loop, every branch one if, or a try.
         .ctx = try s.take(Ctx, 3 * @as(usize, f.nb) + 4),
         .work = try s.take(Work, 8 * @as(usize, f.nb) + 8),
         .code = &.{},
@@ -478,7 +482,7 @@ const Lower = struct {
             },
             .hadd => return l.conf.no("the sum of a vector's lanes"),
             .adc, .sbb, .icmpc, .pack, .unpack => return l.conf.no("halves of an integer"),
-            .invoke => return l.conf.no("an exception"),
+            .invoke => if (l.conf.landing == none) return l.conf.no("an exception"),
             else => {},
         }
     }
@@ -704,8 +708,15 @@ const Stackify = struct {
     f: *Func,
     uses: []const u32,
     in: []bool,
+    /// These are operands of a call whose exceptions go to a landing pad.
+    guards: bool = false,
 
     const most = 100;
+
+    fn isGuarded(f: *const Func, x: V) bool {
+        const i = &f.insts[x];
+        return i.op == .call and f.insts[f.term(i.block)].op == .invoke and f.guarded(i.block) == x;
+    }
 
     fn writes(i: *const Inst) bool {
         return i.op.hasEffect();
@@ -739,6 +750,8 @@ const Stackify = struct {
         const i = &f.insts[x];
         // Its second result would lie on top.
         if (i.op == .call and f.call(x).ret[1] != none) return false;
+        // Its result has a local, so that what is made of it comes behind the end of the `try`.
+        if (isGuarded(f, x)) return false;
         return i.block == b and t.uses[x] == 1 and !t.in[x] and !isFree(f, x) and i.op != .phi and i.op != .param and i.op != .callres;
     }
     /// The operands of `v`, last one first, right in front of `ip`. Returns the first
@@ -746,6 +759,9 @@ const Stackify = struct {
     fn tree(t: *Stackify, v: V, depth: u32) V {
         const f = t.f;
         if (depth == 0 or guarded(&f.insts[v])) return v;
+        const outer = t.guards;
+        defer t.guards = outer;
+        if (isGuarded(f, v)) t.guards = true;
         var n: u32 = 0;
         while (operandAt(f, v, n) != null) n += 1;
         var ip = v;
@@ -759,6 +775,8 @@ const Stackify = struct {
     fn take(t: *Stackify, x: V, b: B, ip: V, depth: u32) V {
         const f = t.f;
         if (!t.alone(x, b) or !t.canMove(x, ip)) return ip;
+        // What another call throws is not for that landing pad.
+        if (t.guards and f.insts[x].op == .call) return ip;
         if (f.insts[x].next != ip) {
             f.unlink(x);
             f.linkBefore(ip, x);
@@ -822,6 +840,11 @@ const Layout = struct {
     wanted: bool = false,
     /// Others must know about it.
     told: bool = false,
+    /// There are landing pads. In these locals: the exception, and where the stack pointer was at
+    /// the call, if `base` does not say it.
+    guards: bool = false,
+    caught: u32 = none,
+    saved: u32 = none,
 };
 
 fn layout(f: *Func, conf: *const Config, uses: []const u32) Error!Layout {
@@ -839,6 +862,11 @@ fn layout(f: *Func, conf: *const Config, uses: []const u32) Error!Layout {
                 r.wanted = true;
             },
             .call => calls = true,
+            // The functions that the exception has passed have not put the stack pointer back.
+            .invoke => {
+                r.guards = true;
+                if (!conf.dynamic) r.wanted = true;
+            },
             else => {},
         };
     }
@@ -925,7 +953,7 @@ fn wantsLocal(f: *const Func, uses: []const u32, in: []const bool, v: V) bool {
 
 fn color(f: *Func, s: *Scratch, conf: *const Config, uses: []const u32, in: []const bool, frame: *Layout) Error!Colors {
     const local = try s.fill(u32, f.n, none);
-    const types = try s.take(Val, @as(usize, f.n) + conf.params.len + 2);
+    const types = try s.take(Val, @as(usize, f.n) + conf.params.len + 4);
     const mark = s.pos;
     defer s.pos = mark;
 
@@ -1186,6 +1214,16 @@ fn finishColors(
             r.n += 1;
         }
     }
+    if (frame.guards) {
+        frame.caught = @intCast(r.n);
+        r.types[r.n] = word;
+        r.n += 1;
+        if (conf.dynamic) {
+            frame.saved = @intCast(r.n);
+            r.types[r.n] = word;
+            r.n += 1;
+        }
+    }
 
     // Equal types in a row.
     const number = try s.take(u32, r.n);
@@ -1200,6 +1238,8 @@ fn finishColors(
     @memcpy(r.types[conf.params.len..r.n], sorted[conf.params.len..r.n]);
     if (frame.base != none) frame.base = number[frame.base];
     if (frame.before != none) frame.before = number[frame.before];
+    if (frame.caught != none) frame.caught = number[frame.caught];
+    if (frame.saved != none) frame.saved = number[frame.saved];
     for (f.rpo[0..f.nr]) |b| {
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
@@ -1219,6 +1259,8 @@ const leave: B = none - 1;
 const Work = union(enum) {
     tree: B,
     body: B,
+    /// What is behind a call with a landing pad.
+    rest: B,
     edge: struct { from: B, k: u8 },
     otherwise,
     close,
@@ -1298,6 +1340,10 @@ fn Shape(comptime Sink: type) type {
                 switch (e.work[e.nw]) {
                     .tree => |b| try e.tree(b),
                     .body => |b| try e.body(b),
+                    .rest => |b| {
+                        try e.plain(e.f.insts[e.f.guarded(b)].next, e.f.blocks[b].last);
+                        try e.edge(b, 0);
+                    },
                     .edge => |x| try e.edge(x.from, x.k),
                     .otherwise => {
                         try e.op(.@"else");
@@ -1321,7 +1367,7 @@ fn Shape(comptime Sink: type) type {
             var n: usize = 1;
             open_[0] = @intCast(e.nc);
             for (e.code[0..e.nc], 0..) |m, k| switch (m.op) {
-                .block, .loop, .@"if" => {
+                .block, .loop, .@"if", .@"try" => {
                     used[k] = m.op != .block;
                     open_[n] = @intCast(k);
                     n += 1;
@@ -1343,7 +1389,7 @@ fn Shape(comptime Sink: type) type {
             for (e.code[0..e.nc], 0..) |m0, k| {
                 var m = m0;
                 switch (m.op) {
-                    .block, .loop, .@"if" => {
+                    .block, .loop, .@"if", .@"try" => {
                         open_[n] = @intCast(k);
                         kept[n] = kept[n - 1] + @intFromBool(used[k]);
                         n += 1;
@@ -1478,10 +1524,10 @@ fn Shape(comptime Sink: type) type {
             }
         }
 
-        fn body(e: *Self, b: B) !void {
+        /// The instructions from `first` to the one before `last`.
+        fn plain(e: *Self, first: V, last: V) !void {
             const f = e.f;
-            var v = f.blocks[b].first;
-            const last = f.blocks[b].last;
+            var v = first;
             while (v != last) : (v = f.insts[v].next) {
                 const i = &f.insts[v];
                 if (e.in[v] or i.op == .phi or i.op == .param or i.op == .callres or isFree(f, v)) continue;
@@ -1493,6 +1539,31 @@ fn Shape(comptime Sink: type) type {
                     if (e.local[v] != none) try e.out(.{ .op = .local_set, .aux = e.local[v] }) else if (i.op != .fence) try e.op(.drop);
                 }
             }
+        }
+        fn body(e: *Self, b: B) !void {
+            const f = e.f;
+            const last = f.blocks[b].last;
+            const call = f.guarded(b);
+            if (call != none) {
+                try e.plain(f.blocks[b].first, call);
+                e.loc = f.insts[call].loc;
+                if (e.frame.saved != none) {
+                    try e.op(.stack_get);
+                    try e.out(.{ .op = .local_set, .aux = e.frame.saved });
+                }
+                // Nothing gets to the end of the handler: all ways leave it.
+                try e.open(.@"try", none);
+                try e.expr(call);
+                try e.results(call);
+                try e.op(.@"catch");
+                try e.out(.{ .op = .local_set, .aux = e.frame.caught });
+                try e.out(.{ .op = .local_get, .aux = if (e.frame.saved != none) e.frame.saved else e.frame.base });
+                try e.op(.stack_set);
+                try e.push(.{ .rest = b });
+                try e.push(.close);
+                return e.push(.{ .edge = .{ .from = b, .k = 1 } });
+            }
+            try e.plain(f.blocks[b].first, last);
             const i = &f.insts[last];
             e.loc = i.loc;
             switch (i.op) {
@@ -2125,6 +2196,7 @@ fn Shape(comptime Sink: type) type {
                     if (look) try e.op(.end);
                 },
                 .call => {
+                    if (i.a == none and i.aux == e.conf.landing) return e.out(.{ .op = .local_get, .aux = e.frame.caught });
                     const ar = f.args(v);
                     var k: usize = 0;
                     while (k < ar.len) : (k += 2) try e.value(ar[k]);
