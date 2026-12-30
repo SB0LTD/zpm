@@ -417,16 +417,23 @@ fn fresh(l: *Lower, v: *const Vector) lower.Error!Ref {
     if (v.bits or size != @as(u64, @intCast(v.size)) * v.n) try l.clear(r, size);
     return r;
 }
+/// The bit of element `k` of a mask in its byte. As one number the first element is the lowest bit, or
+/// the highest where the high bytes come first.
+fn bitOf(l: *const Lower, k: u32) u32 {
+    return if (l.isBig()) 7 - k % 8 else k % 8;
+}
 fn lane(l: *Lower, v: *const Vector, r: Ref, k: u32) lower.Error!Value {
     if (!v.bits) return l.read(v.of, at(r, k * v.size));
     const byte = try l.load(.i8, at(r, k / 8), false);
-    return .{ .v = try l.binc(.@"and", .i8, if (k % 8 == 0) byte else try l.binc(.shr, .i8, byte, k % 8), 1) };
+    const n = bitOf(l, k);
+    return .{ .v = try l.binc(.@"and", .i8, if (n == 0) byte else try l.binc(.shr, .i8, byte, n), 1) };
 }
 /// Each element once: the bits of a mask are only added.
 fn setLane(l: *Lower, v: *const Vector, r: Ref, k: u32, x: Value) lower.Error!void {
     if (!v.bits) return l.write(v.of, at(r, k * v.size), x);
     const to = at(r, k / 8);
-    const bit = if (k % 8 == 0) x.v else try l.binc(.shl, .i8, x.v, k % 8);
+    const n = bitOf(l, k);
+    const bit = if (n == 0) x.v else try l.binc(.shl, .i8, x.v, n);
     try l.store(.i8, to, try l.bin(.@"or", .i8, try l.load(.i8, to, false), bit), false);
 }
 
@@ -698,7 +705,9 @@ pub fn elementOf(l: *Lower, x: *const Tree) lower.Error!Value {
     if (l.u.types.kind(x.ty) != .bool) return l.read(x.ty, (try elementAt(l, x, r)).ref);
     const n = try l.toInt(try l.expr(x.b), l.repOf(l.u.tree(x.b).ty), l.ptrDiff());
     const byte = try l.load(.i8, .{ .p = try l.bin(.add, l.ptr, try l.addr(r), try l.binc(.shr, l.ptr, n, 3)) }, false);
-    const bit = try l.bin(.shr, .i32, try l.conv(.zext, .i32, .i8, byte), try l.resize(try l.binc(.@"and", l.ptr, n, 7), l.ptrInt(), .i32));
+    const low = try l.binc(.@"and", l.ptr, n, 7);
+    const nth = if (l.isBig()) try l.binc(.xor, l.ptr, low, 7) else low;
+    const bit = try l.bin(.shr, .i32, try l.conv(.zext, .i32, .i8, byte), try l.resize(nth, l.ptrInt(), .i32));
     return .{ .v = try l.conv(.trunc, .i8, .i32, try l.binc(.@"and", .i32, bit, 1)) };
 }
 
