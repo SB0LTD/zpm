@@ -68,6 +68,14 @@ pub const Target = struct {
     pub fn longSize(t: Target) u32 {
         return if (t.os == .windows) 4 else t.word();
     }
+    /// The most that a number or a pointer is aligned by because of its type.
+    pub fn plainAlign(t: Target) u32 {
+        return switch (t.arch) {
+            .m68k => 2,
+            .s390x => 8,
+            else => 16,
+        };
+    }
     pub const Word = enum { int, long, llong };
     /// Which type `size_t` and `ptrdiff_t` are.
     pub fn sizeWord(t: Target) Word {
@@ -140,7 +148,7 @@ pub const Target = struct {
     pub fn longDoubleSize(t: Target) struct { size: u32, alignment: u32 } {
         if (t.arch == .x86) return .{ .size = 12, .alignment = 4 };
         if (t.arch == .m68k) return .{ .size = 12, .alignment = 2 };
-        return if (t.longDoubleBits() == 64) .{ .size = 8, .alignment = t.wideAlign() } else .{ .size = 16, .alignment = 16 };
+        return if (t.longDoubleBits() == 64) .{ .size = 8, .alignment = t.wideAlign() } else .{ .size = 16, .alignment = t.plainAlign() };
     }
     /// Bit-fields as Microsoft lays them out; GCC for Windows does so too.
     pub fn msBitfields(t: Target) bool {

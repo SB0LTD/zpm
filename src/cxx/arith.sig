@@ -195,6 +195,7 @@ pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
 
 /// Instructions of the x87: `rax` the result's address, `rcx` and `rdx` the operands'.
 pub fn x87(l: *Lower, text: []const u8, d: Ref, a: Ref, b: ?Ref) Error!void {
+    try l.needX87();
     var args: [3][2]u32 = undefined;
     args[0] = .{ try l.addr(d), Loc.gp(0) };
     args[1] = .{ try l.addr(a), Loc.gp(1) };
@@ -202,6 +203,7 @@ pub fn x87(l: *Lower, text: []const u8, d: Ref, a: Ref, b: ?Ref) Error!void {
     _ = try l.blob(text, args[0..if (b != null) 3 else 2], .{});
 }
 pub fn x87ToInt(l: *Lower, x: Ref, to: Int) Error!V {
+    try l.needX87();
     const d = try l.temp(16, 8);
     const cut = "\tfldt (%rcx)\n\tfnstcw 8(%rax)\n\tmovzwl 8(%rax), %edx\n\torl $0xc00, %edx\n\tmovw %dx, 10(%rax)\n\tfldcw 10(%rax)\n\tfistpll (%rax)\n\tfldcw 8(%rax)\n";
     const args = [_][2]u32{ .{ try l.addr(d), Loc.gp(0) }, .{ try l.addr(x), Loc.gp(1) } };
@@ -428,6 +430,7 @@ pub fn compare(l: *Lower, op: Kind, rep: Rep, a: Value, b: Value) Error!V {
             return l.sel(.i8, same, try l.cmp(low, .i64, a.pair[0], b.pair[0]), try l.cmp(cc, .i64, a.pair[1], b.pair[1]));
         },
         .x87 => {
+            try l.needX87();
             // Unordered sets carry: only "above" and "above or equal" are safe.
             const swap = cc == .ult or cc == .ule;
             const take = switch (cc) {
@@ -450,7 +453,8 @@ pub fn compare(l: *Lower, op: Kind, rep: Rep, a: Value, b: Value) Error!V {
                 .ugt => .{ "__gttf2", .sgt },
                 else => .{ "__getf2", .sge },
             };
-            return l.cmpc(c, .i32, (try l.callNamed(name, i32_rep, &.{ a, b }, &.{ .quad, .quad })).v, 0);
+            // Those of SPARC say yes or no.
+            return l.cmpc(if (l.m.arch == .sparc64) .ne else c, .i32, (try l.callNamed(name, i32_rep, &.{ a, b }, &.{ .quad, .quad })).v, 0);
         },
         .half => return l.halfToFloat(none),
         .none, .mem => return error.Unsupported,
@@ -468,7 +472,7 @@ pub fn negate(l: *Lower, rep: Rep, x: Value) Error!Value {
         .x87, .quad => {
             const d = try l.temp(16, 16);
             try l.copy(d, x.at, if (rep == .x87 and l.ptr == .i32) 12 else 16);
-            const top: i64 = if (rep == .x87) 9 else 15;
+            const top: i64 = if (l.isBig()) 0 else if (rep == .x87) 9 else 15;
             const b = try l.load(.i8, at(d, top), false);
             try l.store(.i8, at(d, top), try l.binc(.xor, .i8, b, 0x80), false);
             return .{ .at = d };

@@ -34,6 +34,7 @@ const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const variadic_ = @import("variadic.sig");
 const atomics = @import("atomics.sig");
+const more_calls = @import("more_calls.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -888,7 +889,8 @@ pub const Lower = struct {
         var r = try l.con(.i64, 0);
         const bytes = (b.shift + b.width + 7) / 8;
         for (0..bytes) |k| {
-            const v = try l.conv(.zext, .i64, .i8, try l.load(.i8, at(x.ref, @intCast(k)), vol));
+            const nth: i64 = @intCast(if (l.isBig()) bytes - 1 - k else k);
+            const v = try l.conv(.zext, .i64, .i8, try l.load(.i8, at(x.ref, nth), vol));
             const to = @as(i64, @intCast(8 * k)) - b.shift;
             r = try l.bin(.@"or", .i64, r, if (to == 0) v else if (to > 0) try l.binc(.shl, .i64, v, to) else try l.binc(.shr, .i64, v, -to));
         }
@@ -933,7 +935,7 @@ pub const Lower = struct {
                 const lo: u32 = if (k == 0) b.shift else 0;
                 const hi: u32 = @min(8, b.shift + b.width - 8 * @as(u32, @intCast(k)));
                 const mask = ((@as(u32, 1) << @intCast(hi)) - 1) & ~((@as(u32, 1) << @intCast(lo)) - 1);
-                const r = at(x.ref, @intCast(k));
+                const r = at(x.ref, @intCast(if (l.isBig()) bytes - 1 - k else k));
                 if (mask == 0xff) {
                     try l.store(.i8, r, p, vol);
                 } else {
@@ -984,6 +986,7 @@ pub const Lower = struct {
             .alignment = z.alignment,
             .aggregate = true,
             .complex = l.u.types.kind(ty) == .complex,
+            .has_union = l.hasUnion(ty),
             .leaves = &.{},
         };
         if (l.u.types.kind(ty) == .vector) {
@@ -997,26 +1000,74 @@ pub const Lower = struct {
         }
         var list: base.List(cabi.Leaf) = try .init(&l.m.work, 128);
         // Large ones go through memory whatever is in them.
-        if (t.size <= 64) try l.leaves(&list, &t.unaligned, 0, ty);
+        if (t.size <= 64) try l.leaves(&list, &t.unaligned, 0, ty, false);
         if (list.len == 0) _ = try list.add(.{ .off = 0, .size = @min(t.size, 8), .kind = .int });
         t.leaves = list.slice();
+        t.single = l.m.arch == .s390x and try l.isSingle(ty, t.size);
         return t;
     }
-    fn leaves(l: *Lower, list: *base.List(cabi.Leaf), unaligned: *bool, off: u32, ty: Type) Error!void {
+    /// A class whose only member, or only base, is a float or such a class, of the same size.
+    fn isSingle(l: *Lower, ty: Type, size: u64) Error!bool {
         const u = l.u;
+        switch (u.types.kind(ty)) {
+            .float, .double => return try l.sizeOf(ty) == size,
+            .record => {},
+            else => return false,
+        }
+        const c = u.classType(ty).?;
+        if (u.classOf(c).key == .@"union" or try l.sizeOf(ty) != size) return false;
+        var only: ?Type = null;
+        for (u.basesOf(c)) |b| {
+            if (try l.isEmpty(b.ty)) continue;
+            if (only != null) return false;
+            only = b.ty;
+        }
+        for (u.fieldsOf(c)) |d| {
+            if (!isMember(u, d) or try l.isEmpty(u.decl(d).ty)) continue;
+            if (only != null or u.fieldOf(d).is_bits) return false;
+            only = u.decl(d).ty;
+        }
+        return l.isSingle((only orelse return false).bare(), size);
+    }
+    fn hasUnion(l: *const Lower, ty: Type) bool {
+        const u = l.u;
+        switch (u.types.kind(ty)) {
+            .array => return l.hasUnion(u.types.node(ty).a),
+            .record => {
+                const c = u.classType(ty).?;
+                if (u.classOf(c).key == .@"union") return true;
+                for (u.basesOf(c)) |b| if (l.hasUnion(b.ty)) return true;
+                for (u.fieldsOf(c)) |d| if (l.hasUnion(u.decl(d).ty)) return true;
+                return false;
+            },
+            else => return false,
+        }
+    }
+    /// `deep`: see `cabi.Leaf`.
+    fn leaves(l: *Lower, list: *base.List(cabi.Leaf), unaligned: *bool, off: u32, ty: Type, deep: bool) Error!void {
+        const u = l.u;
+        // SPARC: floats in arrays and unions travel as other bytes do.
+        if (l.abi == .sparcv9) switch (u.types.kind(ty)) {
+            .array, .record => if (u.types.kind(ty) == .array or u.classOf(u.classType(ty).?).key == .@"union") {
+                const size: u32 = @intCast(try l.sizeOf(ty));
+                if (size != 0) try addLeaf(list, .{ .off = off, .size = size, .kind = .int, .deep = deep });
+                return;
+            },
+            else => {},
+        };
         switch (u.types.kind(ty)) {
             .array => {
                 const of = u.types.node(ty).a;
                 const size: u32 = @intCast(try l.sizeOf(of));
                 if (size == 0) return;
-                for (0..@intCast(u.types.arrayLen(ty))) |i| try l.leaves(list, unaligned, off + @as(u32, @intCast(i)) * size, of);
+                for (0..@intCast(u.types.arrayLen(ty))) |i| try l.leaves(list, unaligned, off + @as(u32, @intCast(i)) * size, of, true);
             },
             .record => {
                 const c = u.classType(ty).?;
                 if (try l.isEmpty(ty)) return;
                 for (u.basesOf(c)) |b| {
                     if (b.virtual) return l.fail("a class with virtual bases is not supported here yet");
-                    try l.leaves(list, unaligned, off + @as(u32, @intCast(b.offset)), b.ty);
+                    try l.leaves(list, unaligned, off + @as(u32, @intCast(b.offset)), b.ty, true);
                 }
                 for (u.fieldsOf(c)) |d| {
                     if (!isMember(u, d)) continue;
@@ -1025,21 +1076,25 @@ pub const Lower = struct {
                         if (x.bits == 0) continue;
                         const first: u32 = @intCast(x.offset + x.bit / 8);
                         const last: u32 = @intCast(x.offset + (x.bit + x.bits - 1) / 8);
-                        try addLeaf(list, .{ .off = off + first, .size = last - first + 1, .kind = .int });
+                        try addLeaf(list, .{ .off = off + first, .size = last - first + 1, .kind = .int, .deep = deep });
                         continue;
                     }
                     const o = off + @as(u32, @intCast(x.offset));
                     const z = try l.measure(u.decl(d).ty);
                     if (o % @max(1, @min(16, z.alignment)) != 0) unaligned.* = true;
-                    try l.leaves(list, unaligned, o, u.decl(d).ty);
+                    const inner = switch (u.types.kind(u.decl(d).ty)) {
+                        .record, .array, .complex => true,
+                        else => deep or u.classOf(c).key == .@"union",
+                    };
+                    try l.leaves(list, unaligned, o, u.decl(d).ty, inner);
                 }
             },
-            .atomic => return l.leaves(list, unaligned, off, u.types.node(ty).a),
-            .vector => try addLeaf(list, .{ .off = off, .size = @intCast(try l.sizeOf(ty)), .kind = .vector }),
+            .atomic => return l.leaves(list, unaligned, off, u.types.node(ty).a, deep),
+            .vector => try addLeaf(list, .{ .off = off, .size = @intCast(try l.sizeOf(ty)), .kind = .vector, .deep = deep }),
             .complex => {
                 const of = u.types.node(ty).a;
-                try l.leaves(list, unaligned, off, of);
-                try l.leaves(list, unaligned, off + @as(u32, @intCast(try l.sizeOf(of))), of);
+                try l.leaves(list, unaligned, off, of, deep);
+                try l.leaves(list, unaligned, off + @as(u32, @intCast(try l.sizeOf(of))), of, deep);
             },
             .member_ptr => {
                 const w = l.word();
@@ -1048,7 +1103,7 @@ pub const Lower = struct {
             },
             else => {
                 const t = try l.abiRep(l.repOf(ty), try l.sizeOf(ty));
-                for (t.leaves) |x| try addLeaf(list, .{ .off = off + x.off, .size = x.size, .kind = x.kind });
+                for (t.leaves) |x| try addLeaf(list, .{ .off = off + x.off, .size = x.size, .kind = x.kind, .deep = deep });
             },
         }
     }
@@ -1057,9 +1112,18 @@ pub const Lower = struct {
         for (list.slice()) |y| if (y.off == x.off and y.size == x.size and y.kind == x.kind) return;
         _ = list.add(x) catch return error.Unsupported;
     }
+    /// The 68881 has the same numbers, but no text for them is here yet.
+    pub fn needX87(l: *Lower) Error!void {
+        if (l.m.arch == .x86_64 or l.m.arch == .x86) return;
+        return l.fail("long double of 80 bits as an argument or result, or arithmetic with it, is not supported yet on this processor");
+    }
     pub fn abiRep(l: *Lower, rep: Rep, size: u64) Error!cabi.Type {
         if (rep == .quad and l.m.arch.isPpc()) return l.fail("long double of 128 bits as an argument or result, or arithmetic with it, is not supported yet on PowerPC");
-        if (rep == .x87 and l.m.arch != .x86_64 and l.m.arch != .x86) return l.fail("long double of 80 bits as an argument or result, or arithmetic with it, is not supported yet on this processor");
+        if (rep == .x87) try l.needX87();
+        if (rep == .half) switch (l.m.arch) {
+            .s390x, .sparc, .sparc64, .m68k => return l.fail("_Float16 as an argument or result, or arithmetic with it, is not supported on this processor"),
+            else => {},
+        };
         const leaf = try l.m.work.take(cabi.Leaf, 1);
         // A long double of 80 bits: 12 bytes with an alignment of 4 where registers have 32 bits.
         const long: u32 = if (l.ptr == .i64) 16 else 12;
@@ -1260,6 +1324,11 @@ pub const Lower = struct {
                 if (back) |x_| {
                     parts[0] = .{ p, Loc.gp(x_) };
                     np = 1;
+                    // Whoever takes the function for one that returns a pointer looks in %a0.
+                    if (l.m.arch == .m68k) {
+                        parts[1] = .{ p, Loc.gp(8) };
+                        np = 2;
+                    }
                 }
             },
             .x87 => {
@@ -1270,6 +1339,14 @@ pub const Lower = struct {
                 np = l.ret.n;
                 const ty: ?Type = if (l.u.types.kind(l.ret_ty) == .void) null else l.ret_ty;
                 for (l.ret.slice(), 0..) |part, i| parts[i] = .{ try l.partOf(x, ty, part, l.result.t.size, i), part.loc };
+                // A pointer comes back in %d0 and in %a0: compilers do not agree on where to look.
+                if (l.m.arch == .m68k and np == 1 and ty != null) switch (l.u.types.kind(ty.?)) {
+                    .pointer, .lref, .rref, .nullptr => {
+                        parts[1] = .{ parts[0][0], Loc.gp(8) };
+                        np = 2;
+                    },
+                    else => {},
+                };
             },
         }
         const e = try l.f.newExtra(1 + 2 * np);
@@ -1568,6 +1645,8 @@ pub const Lower = struct {
     pub fn callManyFloats(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, rt: cabi.Type, args: []const [2]u32, o0: Blob, dst: Ref) Error!Value {
         const size = r.parts[0].size;
         if (l.m.arch.isArm()) return l.callManyArm(sym, tgt, rt, args, o0, dst);
+        if (l.m.arch == .sparc64) return more_calls.manySparc(l, sym, tgt, r, rt.size, args, o0, dst);
+        if (l.m.arch.isPpc()) return more_calls.floatsPpc(l, sym, tgt, r, args, o0, dst);
         if (l.m.arch != .aarch64) return l.fail("not supported yet: a call that returns more than two floats on this processor");
         var list: base.List([2]u32) = try .init(&l.m.work, args.len + 1);
         _ = try list.addAll(args);
@@ -1615,6 +1694,7 @@ pub const Lower = struct {
 
     /// A function of the C library or of compiler-rt.
     pub fn callNamed(l: *Lower, name: []const u8, rep: Rep, xs: []const Value, reps: []const Rep) Error!Value {
+        if (l.m.arch == .sparc64) if (more_calls.sparc_quad.get(name)) |own| return more_calls.quadSparc(l, own, rep, xs, reps);
         var args: [6]Arg = undefined;
         for (xs, reps, 0..) |x, r, i| args[i] = .{ .x = x, .ty = null, .t = try l.abiRep(r, 0) };
         l.nothrow = !gen_unwind.libraryThrows(name);

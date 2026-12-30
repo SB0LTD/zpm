@@ -1160,10 +1160,11 @@ pub const Module = struct {
         return false;
     }
 
-    fn writeBits(bytes: []u8, at: u64, bits: u32, v: u128) void {
+    /// High byte first, bits count from the highest one of the first byte.
+    fn writeBits(big: bool, bytes: []u8, at: u64, bits: u32, v: u128) void {
         for (0..@min(bits, 128)) |k| {
-            const i = at + k;
-            const mask = @as(u8, 1) << @intCast(i % 8);
+            const i = if (big) at + bits - 1 - k else at + k;
+            const mask = if (big) @as(u8, 0x80) >> @intCast(i % 8) else @as(u8, 1) << @intCast(i % 8);
             const b = &bytes[@intCast(i / 8)];
             if ((v >> @intCast(k)) & 1 != 0) b.* |= mask else b.* &= ~mask;
         }
@@ -1190,6 +1191,21 @@ pub const Module = struct {
         const n = @min(to.len, 16);
         @memcpy(to[0..n], b[0..n]);
     }
+    /// The same for memory: as the processor wants to read it. `to` is as long as the type.
+    fn realInMemory(m: *const Module, to: []u8, ty: Type, v: f128) void {
+        m.realBytes(to, ty, v);
+        m.ordered(to);
+    }
+    /// Turns the bytes of a floating point number, the lowest one first, into those of memory.
+    pub fn ordered(m: *const Module, b: []u8) void {
+        if (!m.arch.isBig()) return;
+        // The 68881's number of 80 bits: the exponent, a gap of 16 bits, the fraction.
+        if (b.len == 12) {
+            const x = b[0..12].*;
+            b[0..4].* = .{ x[9], x[8], 0, 0 };
+            for (b[4..12], 0..) |*to, k| to.* = x[7 - k];
+        } else std.mem.reverse(u8, b);
+    }
 
     fn writeCell(m: *Module, bytes: []u8, relocs: *base.List(Reloc), c: *const constant_.Cell, loc: u32) Error!void {
         const u = m.u;
@@ -1197,8 +1213,8 @@ pub const Module = struct {
         const ty = u.types.unatomic(c.ty);
         switch (c.value) {
             .nothing => {},
-            .int => |v| writeBits(bytes, c.at, c.bits, @bitCast(v)),
-            .real => |v| m.realBytes(bytes[first..][0..@min(16, c.bits / 8)], ty, v),
+            .int => |v| writeBits(m.arch.isBig(), bytes, c.at, c.bits, @bitCast(v)),
+            .real => |v| m.realInMemory(bytes[first..][0..@min(16, c.bits / 8)], ty, v),
             .address => |a| {
                 const to = bytes[first..];
                 const n = m.wordSize();
@@ -1206,24 +1222,29 @@ pub const Module = struct {
                     const w = try m.memberPointer(ty, if (a.isNull()) none else a.x, loc);
                     if (w.sym) |g| {
                         _ = try relocs.add(.{ .at = first, .link = g.link, .add = 0 });
-                        writeWord(to[n..][0..n], w.offset);
+                        m.writeWord(to[n..][0..n], w.offset);
                     } else if (w.slot) |k| {
-                        writeWord(to[0..n], k);
-                        writeWord(to[n..][0..n], w.offset);
-                    } else writeWord(to[0..n], w.offset);
+                        m.writeWord(to[0..n], k);
+                        m.writeWord(to[n..][0..n], w.offset);
+                    } else m.writeWord(to[0..n], w.offset);
                     return;
                 }
-                if (a.isNull()) return writeWord(to[0..n], a.offset);
+                if (a.isNull()) return m.writeWord(to[0..n], a.offset);
                 _ = try relocs.add(.{ .at = first, .link = try m.linkOf(a, loc), .add = a.offset });
             },
         }
     }
 
     /// The low bytes of `x`.
-    pub fn writeWord(to: []u8, x: i64) void {
+    pub fn writeWord(m: *const Module, to: []u8, x: i64) void {
         var b: [8]u8 = undefined;
-        std.mem.writeInt(i64, &b, x, .little);
-        @memcpy(to, b[0..to.len]);
+        if (m.arch.isBig()) {
+            std.mem.writeInt(i64, &b, x, .big);
+            @memcpy(to, b[8 - to.len ..]);
+        } else {
+            std.mem.writeInt(i64, &b, x, .little);
+            @memcpy(to, b[0..to.len]);
+        }
     }
 
     pub const MemberPointer = struct {
@@ -1319,6 +1340,11 @@ pub const Module = struct {
         const s = u.strings.items[at..][0 .. x.b + size];
         @memcpy(s[0..x.b], u.strings.items[x.a..][0..x.b]);
         @memset(s[x.b..], 0);
+        // The front end keeps characters with the lowest byte first.
+        if (m.arch.isBig() and size > 1) {
+            var k: usize = 0;
+            while (k + size <= s.len) : (k += size) std.mem.reverse(u8, s[k..][0..size]);
+        }
         return m.constant(s, size);
     }
 
@@ -1455,7 +1481,8 @@ pub const Module = struct {
             .relro => .relro,
             .bss => .bss,
         }, m.o.data_sections and x.g != null, x.link);
-        try m.alignTo(x.alignment);
+        // z/Architecture finds an address by its distance in halves: nothing may begin between two.
+        try m.alignTo(if (m.arch == .s390x) @max(2, x.alignment) else x.alignment);
         if (m.format == .elf and x.g != null) {
             try m.print("\t.type {s},{c}{s}\n\t.size {s}, {d}\n", .{ name, m.sigil(), if (x.thread_local) "tls_object" else "object", name, x.size });
         }
@@ -1486,7 +1513,7 @@ pub const Module = struct {
                 try m.print("\t.zero {d}\n", .{z - i});
                 i = z;
             } else if (bytes.len - i >= 8) {
-                try m.print("\t.quad 0x{x}\n", .{std.mem.readInt(u64, bytes[i..][0..8], .little)});
+                try m.print("\t.quad 0x{x}\n", .{std.mem.readInt(u64, bytes[i..][0..8], if (m.arch.isBig()) .big else .little)});
                 i += 8;
             } else {
                 try m.print("\t.byte 0x{x}\n", .{bytes[i]});

@@ -132,7 +132,11 @@ pub fn real(l: *Lower, ty: Type, v: f128) Error!Value {
     switch (l.repOf(ty)) {
         .flt => |t| return .{ .v = try l.floatCon(t, if (t == .f32) std.mem.readInt(u32, b[0..4], .little) else std.mem.readInt(u64, b[0..8], .little)) },
         .half => return .{ .v = try l.con(.i16, std.mem.readInt(i16, b[0..2], .little)) },
-        .x87, .quad => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(&b, 16) }) } },
+        .x87, .quad => {
+            const size: usize = if (l.repOf(ty) == .x87 and l.isBig()) 12 else 16;
+            l.m.ordered(b[0..size]);
+            return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(b[0..size], 16) }) } };
+        },
         else => return error.Unsupported,
     }
 }
@@ -348,14 +352,17 @@ pub fn field(l: *Lower, r: Ref, d: u32) Error!LVal {
     if (f.bits == 0) return error.Unsupported;
     const size = if (c.data_size != 0) c.data_size else c.size;
     const first = 8 * f.offset + f.bit;
-    // The smallest integer in its natural place that holds all of it.
+    // The smallest integer in its natural place that holds all of it. High byte first, the first
+    // field has its highest bits.
     for ([_]u32{ 1, 2, 4, 8 }) |n| {
         const start = first / (8 * n) * n;
         if (first + f.bits <= (start + n) * 8 and start + n <= size) {
-            return .{ .ref = inPacked(l, packed_, c.full_align, at(r, @intCast(start)), start), .ty = ty, .bits = .{ .shift = @intCast(first - start * 8), .width = f.bits, .unit = .int(n) } };
+            return .{ .ref = inPacked(l, packed_, c.full_align, at(r, @intCast(start)), start), .ty = ty, .bits = .{ .shift = @intCast(if (l.isBig()) (start + n) * 8 - first - f.bits else first - start * 8), .width = f.bits, .unit = .int(n) } };
         }
     }
-    return .{ .ref = at(r, @intCast(first / 8)), .ty = ty, .bits = .{ .shift = @intCast(first % 8), .width = f.bits, .unit = .void } };
+    // Of all bytes it is in, as one number.
+    const over = (first + f.bits + 7) / 8 * 8 - first - f.bits;
+    return .{ .ref = at(r, @intCast(first / 8)), .ty = ty, .bits = .{ .shift = @intCast(if (l.isBig()) over else first % 8), .width = f.bits, .unit = .void } };
 }
 
 /// `r`, `off` behind the beginning of an object of a packed class with this alignment: some

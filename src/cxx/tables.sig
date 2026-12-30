@@ -200,12 +200,15 @@ const Out = struct {
     }
     fn word(o: *Out, x: i64) void {
         const n = o.m.wordSize();
-        Module.writeWord(o.bytes[o.n..][0..n], x);
+        o.m.writeWord(o.bytes[o.n..][0..n], x);
         o.n += n;
     }
     /// Two numbers of 32 bits; alone the first one, and in front of an address a gap where one is.
     fn halves(o: *Out, x: u32, y: ?u32) void {
-        if (o.m.wordSize() == 8) return o.word(@bitCast(x | (@as(u64, y orelse 0) << 32)));
+        if (o.m.wordSize() == 8) {
+            const z: u64 = y orelse 0;
+            return o.word(@bitCast(if (o.m.arch.isBig()) (@as(u64, x) << 32) | z else x | (z << 32)));
+        }
         o.word(x);
         if (y) |z| o.word(z);
     }

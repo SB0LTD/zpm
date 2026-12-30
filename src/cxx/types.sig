@@ -563,7 +563,7 @@ pub const Types = struct {
             },
             .member_ptr => {
                 const w = s.target.word();
-                return .{ .size = if (s.kind(s.node(t).a) == .func) 2 * w else w, .alignment = w };
+                return .{ .size = if (s.kind(s.node(t).a) == .func) 2 * w else w, .alignment = @min(w, s.target.plainAlign()) };
             },
             .bitint => {
                 const bits = s.node(t).b;
@@ -588,7 +588,7 @@ pub const Types = struct {
             },
             else => return null,
         };
-        return .{ .size = n, .alignment = n };
+        return .{ .size = n, .alignment = @min(n, s.target.plainAlign()) };
     }
     /// The type of sizes, and with a sign that of differences.
     pub fn sizeType(s: *const Types) Type {

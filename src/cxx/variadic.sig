@@ -31,14 +31,19 @@ const Ref = lower.Ref;
 const Value = lower.Value;
 const at = lower.at;
 
-const Kind = enum { pointer, sysv, aapcs, arm };
+const Kind = enum { pointer, sysv, aapcs, arm, ppc32, s390x };
 
 fn kindOf(t: Target) Kind {
     if (t.os == .windows) return .pointer;
     if (t.arch == .x86_64) return .sysv;
     if (t.arch.isArm()) return .arm;
-    // PowerPC 32 and s390x have arrays of a structure; there is no C++ for them yet.
+    if (t.arch == .powerpc) return .ppc32;
+    if (t.arch == .s390x) return .s390x;
     return if (t.os == .macos or t.arch != .aarch64) .pointer else .aapcs;
+}
+/// Whether it is an array of one structure, which a parameter of the type is a pointer to.
+fn isArray(k: Kind) bool {
+    return k == .sysv or k == .ppc32 or k == .s390x;
 }
 /// What the pointer points at, which says how functions with one are named.
 fn pointee(t: Target) Type {
@@ -63,6 +68,14 @@ pub fn declare(p: *Parser) base.Error!void {
     u.va_list = switch (kindOf(u.target)) {
         .pointer => try t.pointer(pointee(u.target)),
         .sysv => try t.array(try record(p, global, "__va_list_tag", &.{ "gp_offset", "fp_offset", "overflow_arg_area", "reg_save_area" }, &.{ uint, uint, any, any }), 1),
+        .ppc32 => blk: {
+            const byte = Type.basic(.uchar);
+            break :blk try t.array(try record(p, global, "__va_list_tag", &.{ "gpr", "fpr", "reserved", "overflow_arg_area", "reg_save_area" }, &.{ byte, byte, .basic(.ushort), any, any }), 1);
+        },
+        .s390x => blk: {
+            const long = Type.basic(.long);
+            break :blk try t.array(try record(p, global, "__va_list_tag", &.{ "__gpr", "__fpr", "__overflow_arg_area", "__reg_save_area" }, &.{ long, long, any, any }), 1);
+        },
         .aapcs => blk: {
             if (u.std_scope == none) _ = try u.newNamespace(global, u.known.std, false, 0);
             break :blk try record(p, u.std_scope, "__va_list", &.{ "__stack", "__gr_top", "__vr_top", "__gr_offs", "__vr_offs" }, &.{ any, any, any, int, int });
@@ -91,14 +104,14 @@ fn record(p: *Parser, scope: u32, name: []const u8, names: []const []const u8, t
 
 // ---- checks ----
 
-/// The tree that names a list, as the code wants it: the address of the structure on x86-64, where
-/// a parameter of that type is a pointer already; elsewhere the variable.
+/// The tree that names a list, as the code wants it: the address of the structure where the type is
+/// an array, and a parameter of that type a pointer already; elsewhere the variable.
 pub fn list(p: *Parser, e: u32, where: u32) base.Error!u32 {
     const u = p.u;
     const t = &u.types;
     const wrong = "a va_list is expected here";
     if (u.va_list == types.no_type) return p.failAt(where, wrong, none);
-    if (kindOf(u.target) == .sysv) {
+    if (isArray(kindOf(u.target))) {
         const v = try convert_.rvalue(p, e);
         const ty = u.tree(v).ty;
         if (t.kind(ty) != .pointer or !t.pointee(ty).sameBare(t.node(u.va_list).a)) return p.failAt(where, wrong, none);
@@ -174,6 +187,29 @@ pub fn save(l: *Lower, s: *const cabi.State) lower.Error!void {
             l.va.stack = 8 * @as(i64, s.gp);
             return;
         },
+        .powerpc => {
+            l.va.area = try l.newSlot(32 + 64, 8);
+            for (@min(8, s.gp)..8) |k| {
+                const v = try l.add(.{ .op = .param, .ty = .i32, .aux = Loc.gp(@intCast(3 + k)) });
+                try l.store(.i32, at(try l.slotRef(l.va.area), @intCast(4 * k)), v, true);
+            }
+            for (@min(8, s.sse)..8) |k| {
+                const v = try l.add(.{ .op = .param, .ty = .f64, .aux = Loc.sse(@intCast(1 + k)) });
+                try l.store(.f64, at(try l.slotRef(l.va.area), @intCast(32 + 8 * k)), v, true);
+            }
+            return;
+        },
+        // The prologue stores all of them: r2 to r6 and the floats 16 and 128 bytes above `frame`.
+        .s390x => return,
+        // Here too, where the words of the first arguments would be.
+        .sparc64 => {
+            l.va.stack = 8 * @as(i64, s.gp) - 48;
+            return;
+        },
+        .sparc => {
+            l.va.stack = 4 * @as(i64, s.gp) - 24;
+            return;
+        },
         // No argument is in a register.
         .x86, .m68k => return,
         else => return error.Unsupported,
@@ -208,7 +244,7 @@ pub fn save(l: *Lower, s: *const cabi.State) lower.Error!void {
 }
 
 fn listOf(l: *Lower, e: u32) lower.Error!Ref {
-    if (kindOf(l.u.target) == .sysv) return .{ .p = (try l.expr(e)).v };
+    if (isArray(kindOf(l.u.target))) return .{ .p = (try l.expr(e)).v };
     return (try l.place(e)).ref;
 }
 
@@ -221,7 +257,8 @@ pub fn code(l: *Lower, i: u32, x: *const Tree, b: features.Builtin) lower.Error!
             const size: u64 = switch (kindOf(l.u.target)) {
                 .pointer, .arm => l.word(),
                 .sysv => 24,
-                .aapcs => 32,
+                .aapcs, .s390x => 32,
+                .ppc32 => 12,
             };
             try l.copy(to, try listOf(l, args[1]), size);
         },
@@ -251,6 +288,20 @@ fn start(l: *Lower, i: u32, e: u32) lower.Error!void {
             try l.store(.i32, at(p, 24), try l.con(.i32, -8 * (8 - @as(i64, @min(8, va.gp)))), false);
             try l.store(.i32, at(p, 28), try l.con(.i32, -16 * (8 - @as(i64, @min(8, va.sse)))), false);
         },
+        .ppc32 => {
+            // How many registers are used up.
+            try l.store(.i8, p, try l.con(.i8, va.gp), false);
+            try l.store(.i8, at(p, 1), try l.con(.i8, va.sse), false);
+            try l.store(.i32, at(p, 4), stack, false);
+            try l.store(.i32, at(p, 8), (try l.slotRef(va.area)).p, false);
+        },
+        .s390x => {
+            // The same, and where the caller has room for all of them.
+            try l.store(.i64, p, try l.con(.i64, va.gp), false);
+            try l.store(.i64, at(p, 8), try l.con(.i64, va.sse), false);
+            try l.store(.i64, at(p, 16), stack, false);
+            try l.store(.i64, at(p, 24), try l.add(.{ .op = .frame, .ty = .i64, .imm = 2 }), false);
+        },
         else => try l.store(l.ptr, p, stack, false),
     }
 }
@@ -264,8 +315,10 @@ pub fn next(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
     const p = try listOf(l, x.a);
     if (t.size == 0) return if (l.repOf(ty) == .mem) .{ .at = try l.temp(1, 1) } else .none;
     const kind = kindOf(l.u.target);
-    var s = l.newState(kind == .pointer or kind == .arm);
+    var s = l.newState(kind != .sysv and kind != .aapcs);
     const pass = s.arg(t, l.m.abi != .apple_arm64);
+    if (kind == .s390x) return ofZ(l, ty, p, &pass, t);
+    if (kind == .ppc32) return ofPpc(l, i, ty, p, &pass, t);
     if (l.m.cpu != null) {
         // One pointer over words, the first of which came in registers.
         const w = l.word();
@@ -301,7 +354,7 @@ pub fn next(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
         },
         .aapcs => {},
         // Not without a `cpu`.
-        .arm => return error.Unsupported,
+        .arm, .ppc32, .s390x => return error.Unsupported,
     }
     const by_ref = pass.kind == .pointer;
     if (pass.kind != .parts and !by_ref) return l.no(i, "va_arg for this type is not supported yet");
@@ -339,6 +392,68 @@ pub fn next(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
     var from = try l.load(.i64, try l.slotRef(found), false);
     if (by_ref) from = try l.load(.i64, .{ .p = from }, false);
     return own(l, ty, .{ .p = from });
+}
+
+/// z/Architecture: how many registers are used up, and where all of them are.
+fn ofZ(l: *Lower, ty: Type, p: Ref, pass: *const cabi.Pass, t: cabi.Type) lower.Error!Value {
+    const by_ref = pass.kind == .pointer;
+    const float = !by_ref and @as(Loc, @bitCast(pass.parts[0].loc)).kind == .sse;
+    const inset: i64 = if (by_ref) 0 else cabi.State.inset(l.abi, t);
+    const used = at(p, if (float) 8 else 0);
+    const place = try l.newSlot(8, 8);
+    const regs = try l.newBlock();
+    const mem = try l.newBlock();
+    const end = try l.newBlock();
+    const k = try l.load(.i64, used, false);
+    try l.branch(try l.cmpc(.ult, .i64, k, if (float) 4 else 5), regs, mem, 0);
+    l.cur = regs;
+    const area = try l.load(.i64, at(p, 24), false);
+    const word = try l.bin(.add, .i64, area, try l.binc(.shl, .i64, k, 3));
+    // A small float is at the beginning of its register, and of its place there.
+    try l.store(.i64, try l.slotRef(place), try l.binc(.add, .i64, word, if (float) 128 else 16 + inset), false);
+    try l.store(.i64, used, try l.binc(.add, .i64, k, 1), false);
+    try l.enter(end);
+    l.cur = mem;
+    const stack = try l.load(.i64, at(p, 16), false);
+    try l.store(.i64, try l.slotRef(place), try l.binc(.add, .i64, stack, inset), false);
+    try l.store(.i64, at(p, 16), try l.binc(.add, .i64, stack, 8), false);
+    try l.enter(end);
+    var from = try l.load(.i64, try l.slotRef(place), false);
+    if (by_ref) from = try l.load(.i64, .{ .p = from }, false);
+    return own(l, ty, .{ .p = from });
+}
+/// PowerPC of 32 bits, in the same way.
+fn ofPpc(l: *Lower, i: u32, ty: Type, p: Ref, pass: *const cabi.Pass, t: cabi.Type) lower.Error!Value {
+    const by_ref = pass.kind == .pointer;
+    const float = @as(Loc, @bitCast(pass.parts[0].loc)).kind == .sse;
+    if (float and t.size != 8) return l.no(i, "va_arg for this type is not supported yet");
+    const n: u32 = if (!float and !by_ref and t.size == 8) 2 else 1;
+    const size: u32 = if (!by_ref and t.size == 8) 8 else 4;
+    const used = at(p, if (float) 1 else 0);
+    const place = try l.newSlot(4, 4);
+    const regs = try l.newBlock();
+    const mem = try l.newBlock();
+    const end = try l.newBlock();
+    var k = try l.conv(.zext, .i32, .i8, try l.load(.i8, used, false));
+    if (n == 2) k = try l.binc(.@"and", .i32, try l.binc(.add, .i32, k, 1), -2);
+    try l.branch(try l.cmpc(.ule, .i32, k, 8 - n), regs, mem, 0);
+    l.cur = regs;
+    const area = try l.load(.i32, at(p, 8), false);
+    const off = try l.binc(.shl, .i32, k, if (float) 3 else 2);
+    try l.store(.i32, try l.slotRef(place), try l.binc(.add, .i32, try l.bin(.add, .i32, area, off), if (float) 32 else 0), false);
+    try l.store(.i8, used, try l.conv(.trunc, .i8, .i32, try l.binc(.add, .i32, k, n)), false);
+    try l.enter(end);
+    l.cur = mem;
+    // A pair that did not fit leaves nothing for those behind it.
+    try l.store(.i8, used, try l.con(.i8, 8), false);
+    var stack = try l.load(.i32, at(p, 4), false);
+    if (size == 8) stack = try l.binc(.@"and", .i32, try l.binc(.add, .i32, stack, 7), -8);
+    try l.store(.i32, try l.slotRef(place), stack, false);
+    try l.store(.i32, at(p, 4), try l.binc(.add, .i32, stack, size), false);
+    try l.enter(end);
+    var from = try l.load(.i32, try l.slotRef(place), false);
+    if (by_ref) from = try l.load(.i32, .{ .p = from }, false);
+    return own(l, ty, .{ .p = from, .off = if (by_ref) 0 else cabi.State.inset(l.abi, t) });
 }
 
 /// x86-64: all parts are in registers, or all of it is on the stack.

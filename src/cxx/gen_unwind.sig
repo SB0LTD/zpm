@@ -179,6 +179,8 @@ fn landing(l: *Lower, to: B) Error!B {
     l.cur = b;
     if (l.pad_symbol == none) l.pad_symbol = try l.m.blob("");
     const regs = cpu_.landing(l.m.arch);
+    // Some of them belong to the caller of this function, which has to save them then.
+    for (regs) |n| l.touch(Loc.gp(n));
     const r = try l.rawCall(l.pad_symbol, none, &.{}, .{ .ret = .{
         .{ .ty = l.ptr, .loc = Loc.gp(regs[0]) },
         .{ .ty = .i32, .loc = Loc.gp(regs[1]) },
@@ -416,10 +418,8 @@ fn headerSize(l: *const Lower) i64 {
     if (l.m.format == .coff) return 64;
     // ARM's has room for the unwinder's own notes.
     if (l.u.target.eabi()) return 88;
-    return switch (l.m.arch) {
-        .mips, .mipsel => 24,
-        else => 32,
-    };
+    // LLVM's unwinder fills it up to that with words of 32 bits as well.
+    return 32;
 }
 
 fn beginCatch(l: *Lower, e: V, noisy: bool) Error!V {

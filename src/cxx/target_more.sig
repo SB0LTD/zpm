@@ -81,7 +81,7 @@ pub fn predefined(t: Target, w: *W) W.Error!void {
             try ones(w, &.{ "__sparc__", "__sparc", "sparc" });
             if (t.arch == .sparc64) try ones(w, &.{ "__sparcv9", "__sparcv9__", "__sparc_v9__", "__sparc64__", "__arch64__" });
         },
-        .m68k => try ones(w, &.{ "__m68k__", "__mc68000__", "mc68000", "__mc68020__", "__HAVE_68881__" }),
+        .m68k => try ones(w, &.{ "__m68k__", "__mc68000__", "__mc68000", "mc68000", "__HAVE_68881__" }),
     }
 }
 
@@ -116,6 +116,8 @@ test "macros of all processors" {
     const thirty_two: Target = .{ .arch = .x86 };
     try std.testing.expectEqual(@as(u32, 12), thirty_two.longDoubleSize().size);
     try std.testing.expectEqual(@as(u32, 4), thirty_two.wideAlign());
+    try std.testing.expectEqual(@as(u32, 12), (Target{ .arch = .m68k }).longDoubleSize().size);
+    try std.testing.expectEqual(@as(u32, 8), (Target{ .arch = .s390x }).longDoubleSize().alignment);
     try std.testing.expectEqual(Target.Word.int, thirty_two.sizeWord());
     try std.testing.expectEqual(Target.Word.long, (Target{ .arch = .wasm32 }).sizeWord());
     try std.testing.expect(!(Target{ .arch = .arm }).wcharSigned() and (Target{ .arch = .riscv64 }).wcharSigned());
