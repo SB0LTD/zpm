@@ -190,6 +190,18 @@ test "member templates defined outside name the parameters of their class" {
     , &.{});
 }
 
+test "concepts, requires and defaults asked inside of a lambda" {
+    try runs(
+        \\template <class T> int en(T &t) { return t.n; } template <class T> concept has = requires(T &t) { en(t); t.n; }; template <class T> concept big = has<T> && requires(const T &u) { sizeof(u); u.n + 1; };
+        \\struct S { int n = 3; int f(int k = sizeof(S)) { return n + k; } }; template <class T> struct A { static constexpr int v = sizeof(T); };
+        \\template <class T> int g(T t) { if constexpr (big<T>) return 1; else return 2; }
+        \\int main() { S s; long x = 0;
+        \\  auto a = [](S t) { return g(t) + t.f(); }; auto b = [](auto t) requires big<decltype(t)> { return A<decltype(t)>::v; };
+        \\  auto c = [] { return requires { x + 1; } ? 5 : 6; }; auto d = [](auto t) { return requires { t.n; } ? 7 : 8; };
+        \\  return a(s) == 8 && b(s) == 4 && c() == 5 && d(s) == 7 && d(1) == 8 ? 0 : 1; }
+    , &.{});
+}
+
 test "names of functions as pointers" {
     try runs(
         \\extern "C" int puts(const char *);

@@ -488,6 +488,9 @@ fn satisfied(p: *Parser, range: Range, scope: u32) Error!bool {
     }
     p.enterScope(scope);
     p.unbound = 0;
+    // Asked in a lambda, that captures nothing of what stands here.
+    p.lambda = none;
+    p.unevaluated += 1;
     p.detached = none;
     p.making = none;
     p.depth += 1;
@@ -716,6 +719,7 @@ pub fn requiresExpression(p: *Parser) Error!u32 {
         p.pos = end;
     }
     if (p.unbound != 0 or dependentAround(p)) return p.make(.{ .op = .requires, .ty = .basic(.bool), .flags = .{ .dependent = true }, .loc = where });
+    p.unevaluated += 1;
     var yes = true;
     const refused = u.log.refused;
     u.log.quiet += 1;

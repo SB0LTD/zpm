@@ -2067,6 +2067,7 @@ pub fn elsewhere(p: *Parser, r: Range, scope: u32, comptime T: type, comptime f:
     p.pos = r.start;
     p.unbound = 0;
     p.unevaluated = 0;
+    p.lambda = none;
     p.detached = none;
     p.making = none;
     const x = f(p);
@@ -2112,6 +2113,8 @@ pub fn needInitializer(p: *Parser, v: u32) Error!void {
     p.pos = range.start;
     p.unbound = 0;
     p.unevaluated = 0;
+    p.lambda = none;
+    p.function = none;
     p.detached = none;
     p.making = none;
     u.decl(v).flags.defined = false;
