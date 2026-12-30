@@ -923,6 +923,27 @@ fn implicitMembers(p: *Parser, d: u32) Error!void {
     c.pod = c.pod and c.trivial_copy;
 }
 
+/// `A::~A() = default;` after the class: its body is made as for one defaulted in the class, but this
+/// file has it like any other function, and it is not trivial.
+pub fn defaultedOutside(p: *Parser, f: u32, where: u32) Error!void {
+    const u = p.u;
+    const x = u.funcOf(f);
+    if (!x.defaulted or x.synthesized or x.deleted) return;
+    const d = u.memberOf(f) orelse return;
+    if (!u.classOf(d).complete or u.types.isDependent(u.decl(d).ty)) return;
+    const copies = isCopyLike(u, f);
+    const moves = copies and u.types.kind(u.types.params_of(u.decl(f).ty)[0]) == .rref;
+    const w: Which = switch (x.role) {
+        .destructor => .destructor,
+        .constructor => if (moves) .move_constructor else if (copies) .copy_constructor else if (x.nparams == 0) .default_constructor else return p.failAt(where, "this constructor cannot be defaulted", none),
+        .operator => if (x.op != .equal) return else if (moves) .move_assignment else if (copies) .copy_assignment else return p.failAt(where, "this operator cannot be defaulted", none),
+        else => return p.failAt(where, "'{s}' cannot be defaulted", u.decl(f).name),
+    };
+    if ((try quality(p, d, w)).deleted) return p.failAt(where, "'{s}' cannot be defaulted: a base or member does not allow it", u.decl(f).name);
+    x.synthesized = true;
+    x.trivial = false;
+}
+
 /// Whether a class or one around it was made from a template: its bodies are read when they are used.
 pub fn isInstance(u: *const Unit, d: u32) bool {
     var x = d;

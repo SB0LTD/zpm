@@ -1025,3 +1025,28 @@ test "coroutines: what is wrong is said" {
     try refused(coroutine ++ "gen f() { alignas(64) int a[4] = {}; co_yield a[0]; } int main() { f(); return 0; }", "alignment");
     try refused(coroutine ++ "struct S { struct promise_type { S get_return_object() { return {}; } std::suspend_never initial_suspend() { return {}; } std::suspend_never final_suspend() { return {}; } void return_void() {} void unhandled_exception() {} }; }; S f() { co_return; } int main() { return 0; }", "must be noexcept");
 }
+
+test "members defaulted after their class" {
+    try runs(
+        \\extern "C" void note(int);
+        \\struct Part { int n; Part() : n(7) { note(1); } Part(const Part &o) : n(o.n + 1) { note(2); } Part &operator=(const Part &o) { n = o.n + 10; note(3); return *this; } ~Part() { note(4); } };
+        \\struct A { Part a; A(); A(const A &); A &operator=(const A &); virtual ~A(); virtual int g() = 0; };
+        \\A::A() = default;
+        \\A::A(const A &) = default;
+        \\A &A::operator=(const A &) = default;
+        \\A::~A() = default;
+        \\struct B : A { int g() override { return a.n; } };
+        \\template <class T> struct Box { T t; Box(); ~Box(); };
+        \\template <class T> Box<T>::Box() = default;
+        \\template <class T> Box<T>::~Box() = default;
+        \\struct M { int n = 5; M() = default; M(M &&); };
+        \\M::M(M &&) = default;
+        \\int main() {
+        \\  { A *p = new B; note(p->g()); delete p; }
+        \\  { B x; B y(x); note(y.g()); y = x; note(y.g()); }
+        \\  { Box<Part> b; note(b.t.n); }
+        \\  M m; M k(static_cast<M &&>(m)); return k.n == 5 ? 0 : 1;
+        \\}
+    , &.{ 1, 7, 4, 1, 2, 8, 3, 17, 4, 4, 1, 7, 4 });
+    try refused("struct R { int &r; R &operator=(const R &); }; R &R::operator=(const R &) = default; int main() { return 0; }", "cannot be defaulted");
+}

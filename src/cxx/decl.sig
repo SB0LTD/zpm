@@ -1759,7 +1759,9 @@ fn declareOne(p: *Parser, s: *const Spec, from: Declarator) Error!bool {
     }
     if (u.types.kind(d.ty) == .func) {
         const f = try declareFunction(p, &spec, d, .public);
-        return functionEnd(p, f);
+        const has_body = try functionEnd(p, f);
+        try classes.defaultedOutside(p, f, d.loc);
+        return has_body;
     }
     if (s.ty == types.no_type) return p.failAt(d.loc, "'{s}' is declared without a type", d.name.sym);
     const v = try declareVariable(p, &spec, d);

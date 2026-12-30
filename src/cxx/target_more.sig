@@ -54,8 +54,8 @@ pub fn predefined(t: Target, w: *W) W.Error!void {
             try ones(w, &.{"__riscv_cmodel_medany"});
         },
         .loongarch64 => {
-            try ones(w, &.{ "__loongarch__", "__loongarch64", "__loongarch_lp64", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8" });
-            try w.writeAll("#define __loongarch_grlen 64\n#define __loongarch_arch \"loongarch64\"\n#define __loongarch_tune \"loongarch64\"\n");
+            try ones(w, &.{ "__loongarch__", "__loongarch64", "__loongarch_lp64", "__loongarch_hard_float", "__loongarch_double_float", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8" });
+            try w.writeAll("#define __loongarch_grlen 64\n#define __loongarch_frlen 64\n#define __loongarch_arch \"loongarch64\"\n#define __loongarch_tune \"loongarch64\"\n");
         },
         .wasm32 => try ones(w, &.{ "__wasm", "__wasm__", "__wasm32", "__wasm32__", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8" }),
         .mips, .mipsel, .mips64, .mips64el => {
