@@ -640,7 +640,7 @@ pub fn chooseCode(l: *Lower, x: *const Tree) lower.Error!Value {
         while (off < v.size) {
             var n: i64 = l.word();
             while (n > v.size - off) n = @divExact(n, 2);
-            const part: opt.ir.Type = .int(@intCast(n));
+            const part: opt.ir.Ty = .int(@intCast(n));
             const place = k * v.size + off;
             try l.store(part, at(r, place), try l.sel(part, which, try l.load(part, at(a, place), false), try l.load(part, at(b, place), false)), false);
             off += n;
