@@ -1549,6 +1549,11 @@ pub const Runner = struct {
                 const v = r.eval(args[0]) catch |e| return if (e == error.NoSpace) e else .{ .int = 0 };
                 return .{ .int = @intFromBool(v == .int or v == .real) };
             },
+            // In a constant what is promised is looked at.
+            .__builtin_assume => {
+                if (!try r.truthOf(args[0])) return r.fail(i, "what __builtin_assume promises is not so");
+                return .nothing;
+            },
             // The same as an ordinary use of the memory: nothing is promised here.
             .__builtin_assume_dereferenceable => return .nothing,
             .__builtin_operator_new => return memory.library(r, i, true, args),

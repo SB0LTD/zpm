@@ -18,6 +18,7 @@ const module = @import("module.sig");
 const lower = @import("lower.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const testkit = @import("testkit.sig");
+const cpu = @import("cpu.sig");
 
 const ir = opt.ir;
 const kit = opt.testing;
@@ -912,7 +913,7 @@ const Asm = struct {
     }
 };
 
-const Setting = struct { t: target.Target, optimize: bool };
+const Setting = struct { t: target.Target, optimize: bool, cpu: ?*const cpu.Cpu = null };
 const settings = [_]Setting{
     .{ .t = .{}, .optimize = false },
     .{ .t = .{}, .optimize = true },
@@ -942,7 +943,7 @@ const Outcome = struct {
         x.machine = try .init(&x.arena, s.t);
         // `small`: no vectors, which the machine does not have.
         const mem = try x.arena.take(u128, (12 << 20) / 16);
-        x.m = try .init(&x.arena, &x.p, .{ .o = .{ .optimize = s.optimize, .small = true }, .mem = std.mem.sliceAsBytes(mem), .path = "main.cc", .caps = .small });
+        x.m = try .init(&x.arena, &x.p, .{ .o = .{ .optimize = s.optimize, .small = true }, .mem = std.mem.sliceAsBytes(mem), .path = "main.cc", .caps = .small, .cpu = s.cpu });
         x.m.out = outcome_text;
         x.m.run(&x.machine) catch |e| {
             if (e != error.Invalid) return e;
@@ -1013,6 +1014,38 @@ fn terminates(src: []const u8, notes: []const i32) !void {
         }
         try std.testing.expectError(error.Terminated, x.machine.main());
         try std.testing.expectEqualSlices(i32, notes, x.machine.notes.slice());
+    }
+}
+
+/// The code is made for another processor, with the calls of `abi`; nobody runs it.
+pub fn compiles(src: []const u8, arch: target.Target.Arch, abi: opt.cabi.Abi, first: u8) !void {
+    errdefer std.debug.print("for {s}, the source:\n{s}\n", .{ @tagName(arch), src });
+    const S = struct {
+        fn halves(_: *anyopaque, _: *module.Module) module.Error!ir.Halves {
+            return error.Unsupported;
+        }
+        fn threadLocal(_: *anyopaque, _: *module.Module, _: []const u8, _: cpu.Model) module.Error!cpu.Tls {
+            return error.Unsupported;
+        }
+    };
+    var nothing: u8 = 0;
+    const facts: cpu.Cpu = .{
+        .abi = abi,
+        .first = first,
+        .clobbers = .{ .gp = 0xffff, .sse = 0xffff },
+        .stack_align = 16,
+        .has_base = false,
+        .get_stack = "",
+        .end_stack = "",
+        .allocate = "",
+        .ctx = &nothing,
+        .halves = S.halves,
+        .threadLocal = S.threadLocal,
+    };
+    const x = &outcome;
+    if (!try x.compile(src, .{ .t = .{ .arch = arch }, .optimize = false, .cpu = &facts })) {
+        x.print();
+        return error.TestUnexpectedResult;
     }
 }
 

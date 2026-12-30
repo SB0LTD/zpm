@@ -4,6 +4,7 @@ const run_test = @import("run_test.sig");
 const runs = run_test.runs;
 const refused = run_test.refused;
 const runsAs = run_test.runsAs;
+const compiles = run_test.compiles;
 
 test "packs in the template arguments of a called function" {
     try runs(
@@ -600,7 +601,7 @@ test "vectors made by their type and a list" {
 
 test "several operator delete in one class" {
     const start =
-        \\using size_t = decltype(sizeof 0); void note(int); void operator delete(void *) noexcept; void *operator new(size_t);
+        \\using size_t = decltype(sizeof 0); extern "C" void note(int); void operator delete(void *) noexcept; void *operator new(size_t);
         \\namespace std { enum class align_val_t : size_t {}; struct destroying_delete_t { explicit destroying_delete_t() = default; }; }
         \\
     ;
@@ -738,4 +739,52 @@ test "computed goto" {
     , &.{});
     try refused("struct S { ~S() {} }; int main() { void *p = &&end; { S s; goto *p; } end: return 0; }", "computed goto");
     try refused("int main() { void *p = &&nowhere; return p != nullptr; }", "no label");
+}
+
+test "__builtin_assume and words that are shifted in constants" {
+    try runs(
+        \\template <class W, unsigned N> struct words { W w[N]; constexpr W &operator[](unsigned i) { return w[i]; } constexpr const W &operator[](unsigned i) const { return w[i]; } };
+        \\template <bool left, class W, unsigned N> constexpr words<W, N> shift(words<W, N> array, unsigned offset) {
+        \\  constexpr unsigned bits = 8 * sizeof(W); if (offset == 0) return array;
+        \\  constexpr auto at = [](unsigned index) -> int { if constexpr (left) return int(N) - int(index) - 1; return int(index); };
+        \\  const auto get = [&](unsigned index) -> W { const int i = at(index); if (i < 0) return 0; if (i >= int(N)) return 0; return array[static_cast<unsigned>(i)]; };
+        \\  const unsigned whole = offset / bits, rest = offset % bits; __builtin_assume(whole < N); words<W, N> out = {};
+        \\  for (unsigned index = 0; index < N; ++index) {
+        \\    const W a = get(index + whole), b = get(index + whole + 1); W &to = out[static_cast<unsigned>(at(index))];
+        \\    if (rest == 0) to = a; else if constexpr (left) to = static_cast<W>((a << rest) | (b >> (bits - rest))); else to = static_cast<W>((a >> rest) | (b << (bits - rest)));
+        \\  }
+        \\  return out;
+        \\}
+        \\template <class W> struct mask { static constexpr words<W, 3> value = shift<true>(words<W, 3>{0xffff, 0, 1}, 40); };
+        \\static_assert(mask<unsigned>::value[0] == 0 && mask<unsigned>::value[1] == 0xffff00 && mask<unsigned>::value[2] == 0);
+        \\static_assert(shift<false>(words<unsigned, 3>{1, 2, 0x80000000}, 33)[0] == 1);
+        \\int main() { return mask<unsigned>::value[1] == 0xffff00 && shift<false>(words<unsigned, 3>{1, 2, 4}, 1)[0] == 0 ? 0 : 1; }
+    , &.{});
+    try refused("constexpr int f(int n) { __builtin_assume(n > 3); return n; } static_assert(f(4) == 4); static_assert(f(3) == 3); int main() { return 0; }", "__builtin_assume");
+}
+
+test "__int128 where it goes through memory" {
+    const src =
+        \\typedef __int128 wide;
+        \\struct S { wide v; S(const wide &x) : v(x) {} virtual wide get(int k) { return v + k; } };
+        \\struct T : S { T(wide x) : S(x) {} wide get(int k) override { return S::get(k) - 1; } };
+        \\struct both { wide a; int b; };
+        \\wide twice(wide a) { return a * 2; }
+        \\wide last(long, long, long, long, long, long, long, long, long, long, long, long, wide x) { return x; }
+        \\both make(wide a) { return {twice(a), 1}; }
+        \\bool less(const wide &a, const wide &b) { return a < b; }
+        \\template <class F> wide apply(F f, wide x) { return f(x); }
+        \\int main() {
+        \\  T t(twice(5)); S *s = &t; const wide &r = twice(3); wide n = last(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, s->get(2)); n += twice(n); wide (*f)(wide) = [](wide x) { return twice(x); };
+        \\  twice(1); return less(twice(1), make(n).a) && r == 6 && n == 33 && (bool)apply(f, 4) && -twice(2) == -4 ? 0 : 1;
+        \\}
+    ;
+    // Its function of the library gives its result back in the same way.
+    const part = "\nunsigned __int128 part(unsigned __int128 a, unsigned __int128 b) { return a / b; }";
+    try runs(src, &.{});
+    try compiles(src ++ part, .s390x, .s390x, 2);
+    try compiles(src ++ part, .sparc64, .sparcv9, 8);
+    try compiles(src ++ part, .mips64, .n64, 4);
+    try compiles(src ++ part, .powerpc64le, .elfv2, 3);
+    try compiles(src ++ part, .riscv64, .lp64d, 10);
 }

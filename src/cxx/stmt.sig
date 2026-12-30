@@ -396,7 +396,7 @@ pub fn statement(p: *Parser) Error!u32 {
         .kw_goto => {
             p.next();
             if (p.eat(.star)) {
-                var e = try exprs.assignmentOrComma(p);
+                var e = try exprs.expression(p);
                 try p.expect(.semi);
                 if (!p.isDependentTree(e)) e = try check.convert(p, e, try u.types.pointer(try u.types.withCv(.basic(.void), true, false)));
                 return p.make(.{ .op = .goto, .a = none, .b = e, .loc = where });

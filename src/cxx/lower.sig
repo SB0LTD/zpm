@@ -1611,7 +1611,11 @@ pub const Lower = struct {
         var v = try l.rawCall(sym, tgt, list.slice(), o);
         switch (r.kind) {
             .ignore, .stack => return .none,
-            .pointer => return .{ .at = dst },
+            // A number whose callee wanted memory for it: __int128 on z/Architecture.
+            .pointer => return switch (rep) {
+                .int, .flt, .half, .wide => l.readRep(rep, dst, false),
+                else => .{ .at = dst },
+            },
             .x87 => {
                 _ = try l.blob(if (r.n == 2) "\tfstpt (%rcx)\n\tfstpt 16(%rcx)\n" else "\tfstpt (%rcx)\n", &.{.{ try l.addr(dst), Loc.gp(1) }}, .{});
                 return .{ .at = dst };
