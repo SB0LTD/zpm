@@ -551,6 +551,8 @@ const Candidate = struct {
 pub const Call = struct {
     /// Functions and function templates.
     candidates: []const u32,
+    /// So many of them, the first, are member functions for an operator: the first argument is their object.
+    members: usize = 0,
     /// Written template arguments, or none.
     explicit_args: types.Args = none,
     args: []const u32,
@@ -611,14 +613,17 @@ pub fn choose(p: *Parser, c: Call) Error!Result {
     const width: u32 = @intCast(c.args.len + 1);
     for (0..c.candidates.len) |ci| {
         const d = c.candidates[ci];
+        // The object of a member that is an operator is no argument for it.
+        const skip: usize = @intFromBool(ci < c.members);
+        const behind = c.args[skip..];
         var f = d;
         var from: u32 = none;
         if (u.decl(d).kind == .template) {
             from = d;
-            f = try deduce.deduceCall(p, d, c.explicit_args, c.args, c.where) orelse continue;
+            f = try deduce.deduceCall(p, d, c.explicit_args, behind, c.where) orelse continue;
         } else if (c.explicit_args != none) continue;
         if (u.decl(f).kind != .function) continue;
-        if (!takes(p, f, c.args.len)) continue;
+        if (!takes(p, f, behind.len)) continue;
         if (u.decl(f).flags.hidden and u.funcOf(f).implicit) continue;
         if (c.no_explicit and u.funcOf(f).explicit) continue;
         if (!try traits.constraintsHold(p, f)) continue;
@@ -630,7 +635,12 @@ pub fn choose(p: *Parser, c: Call) Error!Result {
         // A member function named without an object: static, or an error the caller tells of.
         good = object.good();
         _ = try p.convs.add(object);
-        for (c.args, 0..) |a, i| {
+        if (skip != 0) {
+            const own: Conv = if (u.memberOf(f) != null) try objectConv(p, f, u.tree(c.args[0]), false) else .{};
+            good = own.good();
+            _ = try p.convs.add(own);
+        }
+        for (behind, 0..) |a, i| {
             const params = u.types.params_of(u.decl(f).ty);
             const how: How = if (c.direct and c.args.len == 1 and i < params.len and fromOther(p, f, params[i], a)) .{ .user = c.how.user, .explicit = true } else c.how;
             const one: Conv = if (!good) .{} else if (i < params.len) try sequence(p, a, params[i], how) else .{ .rank = .ellipsis };
@@ -679,6 +689,8 @@ fn better(p: *Parser, a: *const Candidate, b: *const Candidate, width: u32) Erro
     // A program's function is better than a built-in operator, a function than a template's.
     if (a.decl == none or b.decl == none) return b.decl == none and a.decl != none;
     if ((a.from == none) != (b.from == none)) return a.from == none;
+    // A member and another function have different parameters.
+    if ((u.memberOf(a.decl) == null) != (u.memberOf(b.decl) == null)) return false;
     if (a.from != none) {
         const order = try deduce.moreSpecialized(p, a.from, b.from);
         if (order != 0) return order > 0;

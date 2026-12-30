@@ -561,6 +561,7 @@ fn merge(p: *Parser, d: u32, h: Header, outer: u32, lexical: u32, tokens: Range,
     // A declaration after the definition changes nothing but the defaults.
     if (t.defined and !instead) return;
     t.params = h.params;
+    if (h.count != 0) t.depth = u.template_params.at(h.params).depth;
     t.lexical = lexical;
     t.requires = h.requires;
     t.tokens = tokens;
@@ -614,7 +615,7 @@ fn alias(p: *Parser, h: Header, outer: u32, access: unit.Access) Error!void {
     if (old != none) {
         // The same once more.
         const x = u.templateOf(old).*;
-        const same = x.kind == .alias and sameTokens(p, x.tokens, .{ .start = start, .end = p.pos }) and sameTokens(p, x.attributes, given) and sameTokens(p, x.requires, h.requires) and x.nparams == h.count and sameConstraints(p, x.params, h.params, h.count);
+        const same = x.kind == .alias and sameTokens(p, x.tokens, .{ .start = start, .end = p.pos }) and sameTokens(p, x.attributes, given) and sameTokens(p, x.requires, h.requires) and x.nparams == h.count and sameConstraints(p, x.params, h.params, h.count, .{ 0, 0 });
         if (!same) return p.failAt(where, "'{s}' is declared twice", name);
         try merge(p, old, h, outer, x.lexical, x.tokens, false, where);
         return p.next();
@@ -754,8 +755,10 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
         if (u.decl(x).kind != .template) continue;
         const o = u.templateOf(x);
         if (o.pattern == none or o.nparams != h.count or u.decl(o.pattern).kind != .function) continue;
-        if (!sameTemplateSignature(p, o.pattern, f) or !sameTokens(p, o.requires, h.requires) or !sameTokens(p, u.funcOf(o.pattern).requires_tokens, own.requires_tokens)) continue;
-        if (!sameConstraints(p, o.params, h.params, h.count)) continue;
+        // A friend in an instance of a class template has a header inside of one that is known.
+        const depths: [2]u32 = if (h.count != 0 and u.template_params.at(h.params).depth != o.depth) .{ o.depth, u.template_params.at(h.params).depth } else .{ 0, 0 };
+        if (!sameTemplateSignature(p, o.pattern, f, depths) or !sameTokens(p, o.requires, h.requires) or !sameTokens(p, u.funcOf(o.pattern).requires_tokens, own.requires_tokens)) continue;
+        if (!sameConstraints(p, o.params, h.params, h.count, depths)) continue;
         // Default arguments given before.
         for (u.paramsOf(o.pattern), u.paramsOf(f)) |a1, b1| {
             const y = u.decl(a1);
@@ -790,16 +793,25 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
     try u.makeVisible(scope, name, t);
 }
 
-fn sameTemplateSignature(p: *const Parser, a: u32, b: u32) bool {
+fn sameTemplateSignature(p: *const Parser, a: u32, b: u32, depths: [2]u32) bool {
     const t = &p.u.types;
     const x = p.u.decl(a).ty;
     const y = p.u.decl(b).ty;
-    return decls.sameSignature(p, x, y) and mangle.sameSpelling(p.u, t.node(x).a, t.node(y).a);
+    if (!mangle.sameSpellingIn(p.u, t.node(x).a, depths[0], t.node(y).a, depths[1])) return false;
+    if (depths[0] == depths[1]) return decls.sameSignature(p, x, y);
+    const v = t.node(x);
+    const w = t.node(y);
+    if (v.cv != w.cv or v.flags.ref != w.flags.ref or v.flags.variadic != w.flags.variadic) return false;
+    const xs = t.params_of(x);
+    const ys = t.params_of(y);
+    if (xs.len != ys.len) return false;
+    for (xs, ys) |c, d| if (!mangle.sameSpellingIn(p.u, c, depths[0], d, depths[1])) return false;
+    return true;
 }
 
 /// `integral T` and `class T` are different parameters, and so are constants of different types:
 /// `enable_if<A, int>::type = 0` and `enable_if<!A, int>::type = 0`.
-fn sameConstraints(p: *const Parser, a: u32, b: u32, n: u32) bool {
+fn sameConstraints(p: *const Parser, a: u32, b: u32, n: u32, depths: [2]u32) bool {
     const u = p.u;
     for (0..n) |i| {
         const k: u32 = @intCast(i);
@@ -807,7 +819,7 @@ fn sameConstraints(p: *const Parser, a: u32, b: u32, n: u32) bool {
         const y = u.template_params.at(b + k);
         if (x.kind != y.kind or x.pack != y.pack or !sameTokens(p, x.constraint, y.constraint)) return false;
         // Types with expressions in them are never equal: then the spelling decides.
-        if (x.kind == .value and !mangle.sameSpelling(u, u.decl(x.decl).ty, u.decl(y.decl).ty) and !sameTokens(p, x.declaration, y.declaration)) return false;
+        if (x.kind == .value and !mangle.sameSpellingIn(u, u.decl(x.decl).ty, depths[0], u.decl(y.decl).ty, depths[1]) and !sameTokens(p, x.declaration, y.declaration)) return false;
     }
     return true;
 }

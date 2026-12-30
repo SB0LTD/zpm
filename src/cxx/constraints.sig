@@ -185,7 +185,7 @@ fn atom(p: *Parser, f: *Forms, end: u32, args: types.Args) Error!u32 {
     const start = p.pos;
     if (p.at(.l_paren)) {
         try p.skipBalanced();
-        const whole = p.pos == end;
+        const whole = p.pos == end and !traits.isFold(p, start + 1, end - 1);
         p.pos = start;
         if (whole) {
             p.next();

@@ -57,8 +57,8 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
         return u.classType(n.as_type) orelse none;
     }
     var d = n.decl;
-    // `struct less { ... };` is a new class, whatever has this name around it.
-    if (d != none and defines and !n.qualified and u.decl(d).scope != p.scope) d = none;
+    // `struct less { ... };` and `class iterator;` are new classes, whatever has this name around them.
+    if (d != none and (defines or (p.at(.semi) and !s.flags.friend)) and !n.qualified and u.decl(d).scope != p.scope) d = none;
     if (d != none and u.decl(d).kind == .alias) {
         // The name of an unnamed class made by typedef.
         d = u.types.declOf(u.decl(d).ty) orelse return p.failAt(n.loc, "'{s}' is no class", n.sym);
@@ -98,6 +98,10 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
         }
         // Defined outside of the class template it is in: its header's names count inside.
         if (n.qualified) u.scope(u.decl(d).inner).parent = try decls.inside(p, p.scope, here);
+        // So do they in the list of its bases.
+        const around = p.scope;
+        defer p.scope = around;
+        if (n.qualified) p.scope = u.scope(u.decl(d).inner).parent;
         try define(p, d, a);
     }
     return d;

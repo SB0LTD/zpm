@@ -353,3 +353,97 @@ test "overloaded functions and references to variables as template arguments" {
         \\int main() { add<count>(); return call<twice>(4) == 8 && user<long, twice>::run(4) == 12 && call<same>(6) == 6 && guard<lock, global<lock>::instance>::get() == 6 && global<lock>::instance.n == 6 && count == 3 ? 0 : 1; }
     , &.{});
 }
+
+test "a pointer that is said to be aligned" {
+    try runs(
+        \\template <unsigned long N, class T> constexpr T *assume(T *p) { return static_cast<T *>(__builtin_assume_aligned(p, N)); }
+        \\alignas(16) int a[4] = {1, 2, 3, 4};
+        \\int main() { const int *p = a; const void *q = __builtin_assume_aligned(p + 1, 16, sizeof(int)); return assume<16>(a)[2] == 3 && *assume<16>(p) == 1 && q == a + 1 ? 0 : 1; }
+    , &.{});
+    try refused("int main() { int x; __builtin_assume_aligned(&x); return 0; }", "two or three arguments");
+}
+
+test "a class in a class with the name of a template around it" {
+    try runs(
+        \\namespace lib { template <class C, class T> struct iterator { T t; };
+        \\struct path { class iterator; typedef iterator const_iterator; iterator begin() const; int n = 6; };
+        \\class path::iterator { public: int at; int operator*() const { return at; } };
+        \\path::iterator path::begin() const { iterator i; i.at = n; return i; } }
+        \\int main() { lib::path p; lib::iterator<int, char> i{'a'}; return *p.begin() == 6 && i.t == 'a' ? 0 : 1; }
+    , &.{});
+}
+
+test "a class with a qualified name whose bases are named from inside" {
+    try runs(
+        \\namespace lib { struct locale { struct facet { int refs; facet(int r) : refs(r) {} virtual ~facet() {} virtual int id() const { return 1; } }; class imp; static int run(); }; }
+        \\class lib::locale::imp : public facet { public: imp() : facet(3) {} int id() const override { return refs + 1; } };
+        \\int lib::locale::run() { imp i; const facet &f = i; return f.id(); }
+        \\int main() { return lib::locale::run() == 4 ? 0 : 1; }
+    , &.{});
+}
+
+test "a member operator against free ones that fit alike" {
+    try runs(
+        \\template <class C> struct stream { int got = 0; stream &operator<<(double) { got = 1; return *this; } stream &operator<<(const void *) { got = 2; return *this; } };
+        \\template <class C> stream<C> &operator<<(stream<C> &s, char) { s.got = 3; return s; }
+        \\template <class C> stream<C> &operator<<(stream<C> &s, signed char) { s.got = 4; return s; }
+        \\template <class C> stream<C> &operator<<(stream<C> &s, const char *) { s.got = 5; return s; }
+        \\int main() { stream<char> s; s << 1.5; int a = s.got; s << 'x'; int b = s.got; s << "x"; int c = s.got; s << &a; return a == 1 && b == 3 && c == 5 && s.got == 2 ? 0 : 1; }
+    , &.{});
+    try refused("struct A { int operator+(long); }; int operator+(A &, char); int main() { A a; return a + 1; }", "more than one operator");
+}
+
+test "an operator template of a namespace that is a friend of a class template" {
+    try runs(
+        \\template <class C, class T> struct string;
+        \\template <class C, class T> bool operator==(const string<C, T> &a, const C *b);
+        \\template <class C, class T> struct string { C c; string(C c) : c(c) {} template <class C2, class T2> friend bool operator==(const string<C2, T2> &, const C2 *); private: int secret = 1; };
+        \\template <class C, class T> bool operator==(const string<C, T> &a, const C *b) { return a.c == *b && a.secret == 1; }
+        \\int main() { string<char, int> s('*'); string<wchar_t, int> w(L'*'); return s == "*" && !(s == "+") && w == L"*" ? 0 : 1; }
+    , &.{});
+}
+
+test "constant unions with objects that have virtual functions" {
+    try runs(
+        \\struct base { constexpr base(int n) : n(n) {} virtual int get() const { return n; } int n; };
+        \\struct leaf : base { constexpr leaf(int n) : base(n), m(n + 1) {} int get() const override { return m; } int m; };
+        \\union holder { leaf l; char none; constexpr holder() : l(4) {} constexpr holder(int) : none(0) {} ~holder() {} };
+        \\struct two { base b; leaf l; constexpr two() : b(1), l(2) {} };
+        \\union pair { struct both { two t; } x; char none; constexpr pair() : x{} {} ~pair() {} };
+        \\constinit holder h; constinit holder empty(0); constinit pair q;
+        \\int ask(const base &b) { return b.get(); }
+        \\int main() { return ask(h.l) == 5 && *(void **)&empty == nullptr && ask(q.x.t.b) == 1 && ask(q.x.t.l) == 3 ? 0 : 1; }
+    , &.{});
+}
+
+test "folds in the constraints of an alias" {
+    try runs(
+        \\template <class T> concept small = sizeof(T) <= 4; template <class F, class... A> concept calls = requires(F f, A... a) { f(a...); };
+        \\template <class F, class... A> requires(small<A> && ...) && calls<F, A...> using result = decltype(F()(A()...));
+        \\struct add { long operator()(int a, char b) { return a + b; } };
+        \\template <class F, class... A> concept has = requires { typename result<F, A...>; };
+        \\template <class... A> requires(... || small<A>) int any(A...) { return 1; } int any(...) { return 2; }
+        \\static_assert(has<add, int, char> && !has<add, long, char> && !has<add, int *, char>);
+        \\int main() { result<add, int, char> r = 3; return r == 3 && any(1l, 1) == 1 && any(1l, 2l) == 2 ? 0 : 1; }
+    , &.{});
+}
+
+test "constructors inherited through the name of an alias template" {
+    try runs(
+        \\template <class Op, class I, class... A> struct forward_impl { int n; template <class... B> constexpr explicit forward_impl(B... b) : n((0 + ... + b)) {} };
+        \\template <class Op, class... A> using forward = forward_impl<Op, int, A...>;
+        \\template <class F, class A> struct bind_back : forward<F, A> { using forward<F, A>::forward; };
+        \\int main() { bind_back<int, char> b(1, 2, 3); return b.n == 6 ? 0 : 1; }
+    , &.{});
+}
+
+test "a pack in a parameter from which nothing is deduced" {
+    try runs(
+        \\template <class T> struct identity { using type = T; }; template <class T> using identity_t = typename identity<T>::type;
+        \\template <class C, class... A> struct checked { const C *s; template <class T> constexpr checked(const T &t) : s(t) {} };
+        \\template <class... A> using format_string = checked<char, identity_t<A>...>;
+        \\template <class... A> int format(format_string<A...> f, A &&...a) { return f.s[0] + sizeof...(a); }
+        \\struct text { int n; };
+        \\int main() { const text t{1}; return format("a", t, 2) == 'a' + 2 && format("b") == 'b' ? 0 : 1; }
+    , &.{});
+}

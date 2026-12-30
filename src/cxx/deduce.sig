@@ -553,7 +553,7 @@ fn isSettled(d: *const Deduced, ty: Type) bool {
         .member_ptr => isSettled(d, n.a) and isSettled(d, .of(n.b)),
         .array, .vector => isSettled(d, n.a) and (!n.flags.by_expr or isTreeSettled(d, n.b)),
         .bitint => isTreeSettled(d, n.b),
-        .expansion => false,
+        .expansion => isSettled(d, n.a),
         // Nothing is deduced from these in any case.
         .member_of, .decltype_, .trait, .dependent => true,
         else => isSettled(d, n.a),
@@ -561,8 +561,9 @@ fn isSettled(d: *const Deduced, ty: Type) bool {
 }
 fn areSettled(d: *const Deduced, l: types.Args) bool {
     const u = d.p.u;
-    for (u.types.argsOf(l)) |a| {
-        if (expansionOf(d, a) != null) return false;
+    for (u.types.argsOf(l)) |whole| {
+        // `type_identity_t<Ts>...`: nothing is deduced from it, though it is a pack.
+        const a = expansionOf(d, whole) orelse whole;
         const good = switch (a.kind) {
             .type => isSettled(d, a.ty),
             .pack => areSettled(d, a.x),

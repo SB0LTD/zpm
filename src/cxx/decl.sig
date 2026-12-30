@@ -1603,7 +1603,7 @@ fn usingItem(c: *UsingContext, p: *Parser) Error!void {
     // The constructors of a base.
     if (n.scope != none and u.scope(n.scope).kind == .class and u.classType(n.qualifier) != null) {
         // `using Base = A<int>; using Base::Base;`: the name of the alias once more.
-        const again = p.pos >= 3 and u.tokens[p.pos - 1].kind == .ident and u.tokens[p.pos - 3].kind == .ident and u.tokens[p.pos - 3].sym == n.sym;
+        const again = p.pos >= 3 and u.tokens[p.pos - 1].kind == .ident and namedBefore(u, p.pos - 2, n.sym);
         if ((n.decl != none and n.decl == u.scope(n.scope).decl) or (again and n.special == .plain)) {
             if (p.class == none) return p.failAt(n.loc, "constructors can only be inherited in a class", none);
             return classes.inheritConstructors(p, u.scope(n.scope).decl, n.loc);
@@ -1617,6 +1617,28 @@ fn usingItem(c: *UsingContext, p: *Parser) Error!void {
     for (0..u.list(n.set).len) |i| {
         _ = try u.declare(.{ .kind = .using_shadow, .name = n.sym, .loc = n.loc, .scope = p.scope, .a = u.list(n.set)[i], .flags = flags });
     }
+}
+
+/// Whether the name before the `::` at `at` is `name`, with or without template arguments.
+fn namedBefore(u: *const unit.Unit, at: u32, name: Sym) bool {
+    var i = at;
+    var open: u32 = 0;
+    while (i > 0) {
+        i -= 1;
+        switch (u.tokens[i].kind) {
+            .greater => open += 1,
+            .greater_greater => open += 2,
+            .less => {
+                if (open == 0) return false;
+                open -= 1;
+                continue;
+            },
+            .semi, .l_brace, .r_brace => return false,
+            else => {},
+        }
+        if (open == 0) return u.tokens[i].kind == .ident and u.tokens[i].sym == name;
+    }
+    return false;
 }
 
 fn declareAlias(p: *Parser, name: Sym, t: Type, where: u32, access: unit.Access) Error!void {

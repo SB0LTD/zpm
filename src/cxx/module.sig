@@ -1137,9 +1137,9 @@ pub const Module = struct {
                 relocs = try .init(&s, @intCast(y.n + x.size / 8 + 1));
                 for (0..y.n) |k| {
                     const c = u.constants.at(y.first + @as(u32, @intCast(k))).*;
-                    if (c.set) try m.writeCell(bytes, &relocs, &c, loc);
+                    if (c.set and c.value != .nothing) try m.writeCell(bytes, &relocs, &c, loc);
                 }
-                try tables.pointersIn(m, &relocs, g.ty, 0, loc);
+                try tables.pointersIn(m, &relocs, u.constants.items[y.first..][0..y.n], g.ty, 0, loc);
             },
             else => unreachable,
         }
