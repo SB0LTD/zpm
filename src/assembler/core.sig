@@ -2181,6 +2181,7 @@ pub const Asm = struct {
             try a.flushLiterals();
         }
         if (a.arch().isArm32()) try arm.settle(a);
+        if (a.arch().isPpc()) try powerpc.settle(a);
         if (a.frame != none) return a.fail("a .cfi_startproc has no .cfi_endproc", .{});
         if (a.seh != none) return a.fail("a .seh_proc has no .seh_endproc", .{});
         for (0..a.versions.len) |i| {

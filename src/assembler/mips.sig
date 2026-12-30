@@ -579,7 +579,8 @@ const Inst = struct {
     fn freg(i: *Inst) Error!u32 {
         try i.comma();
         const w = i.l.word();
-        return float(w) orelse return i.a.fail("not a floating-point register: '{s}'", .{w});
+        // A number alone will do.
+        return float(w) orelse (if (w.len > 1 and w[0] == '$') small(w[1..]) else null) orelse return i.a.fail("not a floating-point register: '{s}'", .{w});
     }
     fn expr(i: *Inst) Error!u32 {
         try i.comma();

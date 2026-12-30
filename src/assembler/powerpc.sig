@@ -686,7 +686,10 @@ fn branch(i: *Inst, w: []const u8) Error!bool {
             l.skip();
             const save = l.i;
             if (l.peek() == '%') l.i += 1;
-            const n = numbered(l.word(), "cr", 8);
+            const name = l.word();
+            var n = numbered(name, "cr", 8);
+            // A bare number is the field only when the label follows.
+            if (n == null and l.peek() == ',') n = numbered(name, "", 8);
             if (n != null and (l.done() or l.peek() == ',')) {
                 i.word |= n.? << 18;
                 i.first = false;
@@ -775,6 +778,23 @@ pub fn directive(a: *Asm, w: []const u8, l: *Lex) Error!bool {
     } else return false;
     if (!l.done()) return a.fail("unexpected '{s}' after {s}", .{ l.rest(), w });
     return true;
+}
+
+/// Another name for a function has the function's second entry, too: a call through it that kept
+/// only r2 right would come to the first one.
+pub fn settle(a: *Asm) Error!void {
+    for (0..a.symbols.len) |k| {
+        const s = a.symbols.at(@intCast(k));
+        if (s.state != .value or s.other & 0xe0 != 0) continue;
+        var to = s;
+        for (0..16) |_| {
+            if (to.state != .value) break;
+            const v = try a.eval(to.expr);
+            if (v.plus == none or v.minus != none or v.off != 0) break;
+            to = a.symbols.at(v.plus);
+        }
+        if (to.state == .label) s.other |= to.other & 0xe0;
+    }
 }
 
 pub fn nops(b: []u8, big: bool) void {
