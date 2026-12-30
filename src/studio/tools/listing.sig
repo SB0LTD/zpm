@@ -8,12 +8,17 @@
 //!
 //! `del` and `erase` fail in the same way, though the files may be deleted.
 //! Nothing else in cmd deletes a file, so sandbox_delete.sig does it.
+//!
+//! PowerShell needs something added where a line calls it: see nested.sig.
 const std = @import("std");
+const nested = @import("nested.sig");
 
 /// The files in the `in` folder of a workspace, which a program cannot change.
 pub const files = [_]struct { name: []const u8, text: []const u8 }{
     .{ .name = "~dir.cmd", .text = script },
     .{ .name = "~del.cmd", .text = del_script },
+    .{ .name = nested.files[0].name, .text = nested.files[0].text },
+    .{ .name = nested.files[1].name, .text = nested.files[1].text },
 };
 
 /// Switches: /b, /s, /ad, /a-d; others do nothing. Paths may have * and ?.
@@ -185,7 +190,8 @@ fn crlf(comptime text: []const u8) []const u8 {
 }
 
 /// `line` with each call of `dir`, `del` and `erase` replaced by one of its
-/// file in `folder`; null when there is none, or no room in `out`.
+/// file in `folder`, and what PowerShell needs added where it is called; null
+/// when there is none, or no room in `out`.
 pub fn rewrite(line: []const u8, folder: []const u8, out: []u8) ?[]const u8 {
     var n: usize = 0;
     var i: usize = 0;
@@ -207,6 +213,17 @@ pub fn rewrite(line: []const u8, folder: []const u8, out: []u8) ?[]const u8 {
                 const put = std.fmt.bufPrint(out[n..], "call \"{s}\\{s}\"{s}", .{ folder, files[k].name, if (end < line.len and line[end] == '/') " " else "" }) catch return null;
                 n += put.len;
                 i = end;
+                any = true;
+                begins = false;
+                continue;
+            }
+            if (begins and nested.isShell(word)) {
+                if (n + word.len > out.len) return null;
+                @memcpy(out[n..][0..word.len], word);
+                n += word.len;
+                const put = nested.rewrite(line[end..], folder, out[n..]) orelse return null;
+                n += put.written;
+                i = end + put.read;
                 any = true;
                 begins = false;
                 continue;
@@ -257,9 +274,11 @@ test "listing: dir is replaced where it is a command, and nowhere else" {
         .{ "for /f %i in ('dir /b') do @echo %i", "for /f %i in ('call \"P\\~dir.cmd\" /b') do @echo %i" },
         .{ "cd sub && dir > list.txt", "cd sub && call \"P\\~dir.cmd\" > list.txt" },
         .{ "findstr a, b.csv & del b.csv", "findstr a, b.csv & call \"P\\~del.cmd\" b.csv" },
+        .{ "echo a & powershell -c \"dir | del\" & dir", "echo a & powershell -MTA -c \". 'P\\~start.ps1';\" \"dir | del\" & call \"P\\~dir.cmd\"" },
+        .{ "if exist a (powershell.exe Get-Date)", "if exist a (powershell.exe -MTA -Command \". 'P\\~start.ps1';\" Get-Date)" },
         .{ "ERASE/q *.tmp", "call \"P\\~del.cmd\" /q *.tmp" },
     }) |x| try testing.expectEqualStrings(x[1], rewrite(x[0], "P", &out).?);
-    for ([_][]const u8{ "echo dir", "echo del", "delete a", "echo \"a & dir\"", "dir.exe", "mkdir a", "echo do dir", "echo a ^& dir", "type dir.txt", "" }) |x|
+    for ([_][]const u8{ "echo dir", "echo powershell -c 1", "powershell_ise", "echo del", "delete a", "echo \"a & dir\"", "dir.exe", "mkdir a", "echo do dir", "echo a ^& dir", "type dir.txt", "" }) |x|
         try testing.expect(rewrite(x, "P", &out) == null);
     var small: [10]u8 = undefined;
     try testing.expect(rewrite("dir", "C:\\a\\in", &small) == null);

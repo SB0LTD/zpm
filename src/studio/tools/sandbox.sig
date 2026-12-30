@@ -35,6 +35,7 @@ const sys = services.sys;
 const net = services.net_socket;
 const child = @import("child.sig");
 const listing = @import("listing.sig");
+const nested = @import("nested.sig");
 
 pub const Cancel = net.Cancel;
 
@@ -307,12 +308,15 @@ pub const Sandbox = struct {
                 }, allowed);
             },
             .powershell => {
+                var start_buf: [sys.path_max]u8 = undefined;
+                var in_buf: [sys.path_max]u8 = undefined;
                 const script = try writeScript(workspace, &script_buf, "run.ps1", "\xEF\xBB\xBF", request.code);
-                // PowerShell looks at every folder above the current one and,
-                // refused, falls back to C:\\; a drive rooted at `work` has
-                // none above it. Paths hold no quote: see Workspace.open.
+                for (nested.files) |x| _ = try writeScript(workspace, &start_buf, x.name, "\xEF\xBB\xBF", x.text);
+                // (what it does, and why: see nested.sig)
+                const first = try sys.join(&start_buf, try workspace.inputPath(&in_buf), nested.files[0].name);
+                // Paths hold no quote: see Workspace.open.
                 var line: [3 * sys.path_max]u8 = undefined;
-                const command = std.fmt.bufPrint(&line, "$null = New-PSDrive -Name work -PSProvider FileSystem -Root '{s}'; Set-Location work:\\; & '{s}'; exit $LASTEXITCODE", .{ work, script }) catch return error.PathTooLong;
+                const command = std.fmt.bufPrint(&line, ". '{s}'; & '{s}'; exit $LASTEXITCODE", .{ first, script }) catch return error.PathTooLong;
                 return self.start(workspace, .{
                     .program = std.fmt.bufPrint(&program, "{s}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", .{root}) catch return error.PathTooLong,
                     .args = &.{ "-NoLogo", "-NoProfile", "-NonInteractive", "-MTA", "-ExecutionPolicy", "Bypass", "-Command", command },
@@ -403,6 +407,9 @@ pub const Sandbox = struct {
             self.vars[n] = .{ .name = name, .value = launch.directory };
             n += 1;
         }
+        // For a script that a PowerShell within the run starts.
+        self.vars[n] = .{ .name = "PSExecutionPolicyPreference", .value = "Bypass" };
+        n += 1;
         const own = n;
         for (request.vars[0..@min(request.vars.len, 8)]) |v| {
             for (self.vars[0..own]) |*old| {

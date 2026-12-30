@@ -10,6 +10,7 @@ const agent = @import("agent.sig");
 const json = @import("json.sig");
 const paths = @import("paths.sig");
 const files = @import("files.sig");
+const nested = @import("nested.sig");
 const sandbox = @import("sandbox.sig");
 const web = @import("web.sig");
 const skills = @import("skills.sig");
@@ -267,6 +268,7 @@ pub const Engine = struct {
             try w.writeAll(json.plain(part[1], half, &self.scratch));
             try w.writeAll("\n");
         };
+        if (nested.crashed(r.code, r.errors)) try w.writeAll(nested.advice ++ "\n");
         return .{ .ok = r.end == .exited and r.code == 0, .text = w.buffered() };
     }
 

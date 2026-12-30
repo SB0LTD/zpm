@@ -114,6 +114,28 @@ test "sandbox: every limit holds on this machine, then code runs" {
     });
     for ([_][]const u8{ "sum 55", "file made", "refused", "offline" }) |want| try has(r, want);
 
+    // PowerShell that a line of cmd starts, and one that PowerShell starts:
+    // it runs, in the folder it was started in, and can print.
+    r = try box.run(&space, .{ .language = .command, .code = "mkdir ps & cd ps & powershell -Command \"'sum ' + (1+2); (Get-Location).Path; Write-Host shown -ForegroundColor Red; 'y' | Set-Content in.txt\" & type in.txt" });
+    for ([_][]const u8{ "sum 3", "work:\\ps", "shown", "y\r\n" }) |want| try has(r, want);
+    try testing.expect(r.code == 0 and r.errors.len == 0);
+    r = try box.run(&space, .{ .language = .command, .code = "echo param($a,$n) Write-Host \"a=$a n=$n rest=$args\"; exit 7 > s.ps1 & powershell -ExecutionPolicy Bypass -File s.ps1 one -n two three" });
+    try has(r, "a=one n=two rest=three");
+    try testing.expectEqual(@as(u32, 7), r.code);
+    r = try box.run(&space, .{ .language = .command, .code = "powershell -File none.ps1" });
+    try testing.expect(r.code == 1 and std.mem.find(u8, r.errors, "no script none.ps1") != null);
+    r = try box.run(&space, .{ .language = .powershell, .code =
+        \\Write-Host one two -Separator '-'; 'three' | Write-Host
+        \\powershell -Command "'inner ' + (1+1); (Get-Location).Path; Write-Host in"
+        \\powershell { 'block ' + (2+2) }
+        \\powershell.exe -NoProfile -File s.ps1 four
+    });
+    for ([_][]const u8{ "one-two", "three", "inner 2", "work:\\", "in\r\n", "block 4", "a=four" }) |want| try has(r, want);
+    try testing.expect(r.code == 7 and r.errors.len == 0);
+    // What starts it in another way meets the error that is explained.
+    r = try box.run(&space, .{ .language = .command, .code = "echo powershell -Command 1 > b.bat & call b.bat" });
+    try testing.expect(@import("nested.sig").crashed(r.code, r.errors));
+
     // Another chat's folder is as closed as the user's.
     const s = struct {
         var other: sandbox.Workspace = .{};

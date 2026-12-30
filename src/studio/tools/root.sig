@@ -59,5 +59,6 @@ test {
     _ = sandbox;
     _ = @import("listing.sig");
     _ = sandbox_delete;
+    _ = @import("nested.sig");
     _ = @import("sandbox_test.sig");
 }
