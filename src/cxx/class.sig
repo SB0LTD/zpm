@@ -15,6 +15,7 @@ const check = @import("check.sig");
 const constant = @import("constant.sig");
 const traits = @import("traits.sig");
 const constraints = @import("constraints.sig");
+const deduce = @import("deduce.sig");
 const comparisons = @import("compare.sig");
 
 const none = base.none;
@@ -780,9 +781,22 @@ fn quality(p: *Parser, d: u32, which: Which) Error!Quality {
     return q;
 }
 
+/// The constructor that one of the class's templates makes for no arguments, or none.
+fn fromTemplate(p: *Parser, d: u32) Error!u32 {
+    const u = p.u;
+    var f = u.named(u.decl(d).inner, try decls.constructorName(p));
+    while (f != none) : (f = u.decl(f).next) {
+        if (u.decl(f).kind != .template) continue;
+        if (try deduce.deduceCall(p, f, none, &.{}, u.decl(d).loc)) |made| return made;
+    }
+    return none;
+}
+
 fn join(p: *Parser, q: *Quality, k: u32, which: Which) Error!void {
     const u = p.u;
-    const f = try special(p, k, which);
+    var f = try special(p, k, which);
+    // `template <bool B = true, class = enable_if_t<B>> C();`
+    if (f == none and which == .default_constructor) f = try fromTemplate(p, k);
     if (f == none) {
         // Only templates or constructors with arguments.
         q.deleted = true;

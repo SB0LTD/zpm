@@ -84,6 +84,20 @@ test "constants where a number is needed" {
     , &.{});
 }
 
+test "members whose default constructor is a template" {
+    try runs(
+        \\template <bool B, class T = void> struct en {}; template <class T> struct en<true, T> { typedef T type; };
+        \\template <class T, class U> struct same { static const bool value = false; }; template <class T> struct same<T, T> { static const bool value = true; };
+        \\struct u { int k; template <bool D = true, class = typename en<D>::type> u() : k(7) {} u(u &&) = default; };
+        \\struct many { int n; template <class... A> many(A...) : n(sizeof...(A)) {} };
+        \\template <class T> struct never { template <class U = T, class = typename en<same<U, int>::value>::type> never() {} };
+        \\struct c { u r; many m; }; struct d : c { int more = 1; };
+        \\struct no { never<char> x; }; struct yes { never<int> x; };
+        \\static_assert(!__is_constructible(no) && __is_constructible(yes) && __is_constructible(d));
+        \\int main() { c x; d y; return x.r.k == 7 && x.m.n == 0 && y.r.k == 7 && y.more == 1 ? 0 : 1; }
+    , &.{});
+}
+
 test "names of functions as pointers" {
     try runs(
         \\extern "C" int puts(const char *);
