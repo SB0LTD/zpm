@@ -12,14 +12,36 @@ pub const cfg = @import("cfg.sig");
 pub const inliner = @import("inline.sig");
 pub const mem2reg = @import("mem2reg.sig");
 pub const simplify = @import("simplify.sig");
+pub const sanitize = @import("sanitize.sig");
 pub const loops = @import("loops.sig");
+pub const switches = @import("switches.sig");
 pub const vector = @import("vector.sig");
+pub const split64 = @import("split64.sig");
+pub const softfloat32 = @import("softfloat32.sig");
 pub const select = @import("select.sig");
 pub const regalloc = @import("regalloc.sig");
 pub const emit = @import("emit.sig");
 pub const arm64 = @import("arm64.sig");
+pub const loongarch64 = @import("loongarch64.sig");
+pub const ppc64 = @import("ppc64.sig");
+pub const s390x = @import("s390x.sig");
+pub const sparc64 = @import("sparc64.sig");
+pub const riscv64 = @import("riscv64.sig");
+pub const mips = @import("mips.sig");
+pub const arm32 = @import("arm32.sig");
+pub const x86_32 = @import("x86_32.sig");
+pub const bpf = @import("bpf.sig");
+pub const avr = @import("avr.sig");
+pub const avr_asm = @import("avr_asm.sig");
+pub const m68k = @import("m68k.sig");
+pub const m68k_asm = @import("m68k_asm.sig");
+pub const wasm = @import("wasm.sig");
+pub const softfloat = @import("softfloat.sig");
+pub const cabi = @import("cabi.sig");
 pub const print = @import("print.sig");
 pub const testing = @import("testing.sig");
+pub const testing_x86_32 = @import("testing_x86_32.sig");
+pub const testing32 = @import("testing32.sig");
 
 pub const Func = ir.Func;
 pub const Scratch = ir.Scratch;
@@ -34,7 +56,9 @@ pub fn optimize(f: *Func, s: *Scratch, o: vector.Options) Error!void {
 
 /// The same, telling `watch` after every pass.
 pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !void {
+    if (!o.tables) _ = try switches.lower(f, s);
     try cfg.analyze(f, s);
+    try watch.after("switches");
     for (0..4) |_| {
         if (!cfg.tidy(f)) break;
         try cfg.analyze(f, s);
@@ -69,6 +93,10 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
         }
         if (!changed) break;
     }
+    if (f.threads) |t| {
+        _ = try sanitize.run(f, s, t);
+        try watch.after("sanitize");
+    }
     if (try loops.hoist(f, s)) try cfg.analyze(f, s);
     try watch.after("hoist");
     _ = try mem2reg.halves(f, s);
@@ -88,11 +116,20 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
         if (cfg.tidy(f)) try cfg.analyze(f, s);
         try watch.after("simplify after vector");
     }
+    if (try loops.carry(f, s)) {
+        try cfg.analyze(f, s);
+        try watch.after("carry");
+        _ = try simplify.run(f, s);
+        try cfg.analyze(f, s);
+        if (cfg.tidy(f)) try cfg.analyze(f, s);
+        try watch.after("simplify after carry");
+    }
+    if (try loops.reduce(f, s)) try watch.after("reduce");
     _ = try simplify.dce(f, s);
     try watch.after("dce");
 }
 
-/// The x86-64 part (`arm64.generate` is the other one). `sink` has begin(Frame), label(block) and inst(emit.M).
+/// The x86-64 part (the other processors have their own `generate`). `sink` has begin(Frame), label(block) and inst(emit.M).
 pub fn generate(f: *Func, s: *Scratch, conf: emit.Config, sink: anytype) !emit.Frame {
     try select.run(f, s, conf.feat);
     const r = try regalloc.run(f, s, conf.regs);
@@ -105,13 +142,56 @@ test {
     _ = inliner;
     _ = mem2reg;
     _ = simplify;
+    _ = sanitize;
     _ = loops;
+    _ = switches;
     _ = vector;
+    _ = split64;
+    _ = softfloat32;
+    _ = arm32;
+    _ = arm32.as;
     _ = select;
     _ = regalloc;
     _ = emit;
     _ = arm64;
     _ = arm64.as;
+    _ = loongarch64;
+    _ = loongarch64.as;
+    _ = @import("loongarch64_testing.sig");
+    _ = ppc64;
+    _ = ppc64.as;
+    _ = @import("ppc64_testing.sig");
+    _ = s390x;
+    _ = s390x.as;
+    _ = @import("s390x_testing.sig");
+    _ = sparc64;
+    _ = sparc64.as;
+    _ = @import("sparc64_testing.sig");
+    _ = @import("sparc32_testing.sig");
+    _ = riscv64;
+    _ = riscv64.as;
+    _ = @import("riscv64_testing.sig");
+    _ = mips;
+    _ = mips.as;
+    _ = @import("mips_testing.sig");
+    _ = bpf;
+    _ = bpf.as;
+    _ = softfloat;
+    _ = @import("bpf_testing.sig");
+    _ = avr;
+    _ = avr.as;
+    _ = @import("avr_testing.sig");
+    _ = m68k;
+    _ = m68k.as;
+    _ = @import("m68k_testing.sig");
+    _ = wasm;
+    _ = wasm.as;
+    _ = @import("wasm_testing.sig");
+    _ = cabi;
     _ = print;
     _ = testing;
+    _ = x86_32;
+    _ = x86_32.as;
+    _ = testing_x86_32;
+    _ = testing32;
 }

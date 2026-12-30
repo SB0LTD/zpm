@@ -1,0 +1,1423 @@
+//! @zpm/cxx: the preprocessor. Reads a file and everything it includes, and appends the tokens
+//! that are left to `out`, keywords recognized.
+//!
+//! Macros are expanded with a stack of contexts: a macro's replacement is read before the rest of
+//! what surrounds it, and the macro is off while its own replacement is being read. A name that
+//! was met while off is never expanded afterwards.
+//!
+//! A position (`loc`) counts bytes over all files in the order they were entered; `where` turns
+//! it into file, line and column. Tokens from a macro have the position of its use.
+
+const std = @import("std");
+const base = @import("base.sig");
+const lex = @import("lex.sig");
+const literal = @import("literal.sig");
+const features = @import("features.sig");
+
+const none = base.none;
+const Error = base.Error;
+const Sym = base.Sym;
+const Kind = lex.Kind;
+const List = base.List;
+
+pub const Token = struct {
+    kind: Kind,
+    flags: Flags = .{},
+    /// The spelling; `none` for operators.
+    sym: Sym = none,
+    loc: u32 = 0,
+
+    pub const Flags = packed struct(u8) {
+        bol: bool = false,
+        space: bool = false,
+        /// A macro's name that was met inside the macro.
+        no_expand: bool = false,
+        /// Of `>`: the next token is a `>` that follows without a space. `>>` arrives as two.
+        glued: bool = false,
+        /// In a file whose warnings do not matter.
+        system: bool = false,
+        /// Of macro_param in a body: written after `#`; next to `##`.
+        stringize: bool = false,
+        raw: bool = false,
+        _: u1 = 0,
+    };
+};
+
+/// How the preprocessor reads files. The text must stay until the end.
+pub const Files = struct {
+    ctx: *anyopaque,
+    /// null when there is no such file.
+    read: *const fn (ctx: *anyopaque, path: []const u8) ?[]const u8,
+};
+
+pub const Dir = struct { path: []const u8, system: bool = false };
+
+pub const Options = struct {
+    /// Only for `#include "..."`.
+    quote_dirs: []const Dir = &.{},
+    dirs: []const Dir = &.{},
+    /// Text read before the main file: the target's macros, and those of the command line.
+    predefined: []const u8 = "",
+    /// `"Mmm dd yyyy"` and `"hh:mm:ss"`.
+    date: []const u8 = "Jan  1 1970",
+    time: []const u8 = "00:00:00",
+    features: features.Options = .{},
+};
+
+pub const Caps = struct {
+    macros: u32 = 40_000,
+    bodies: u32 = 600_000,
+    work: u32 = 1_000_000,
+    args: u32 = 500_000,
+    contexts: u32 = 4096,
+    files: u32 = 20_000,
+    conditionals: u32 = 512,
+    out: u32 = 4_000_000,
+};
+
+const Special = enum(u8) {
+    no,
+    file,
+    file_name,
+    base_file,
+    line,
+    counter,
+    include_level,
+    date,
+    time,
+    timestamp,
+    pragma_operator,
+    // These take arguments.
+    has_include,
+    has_include_next,
+    has_builtin,
+    has_feature,
+    has_extension,
+    has_attribute,
+    has_cpp_attribute,
+    has_declspec_attribute,
+    has_warning,
+    is_identifier,
+    building_module,
+};
+
+const special_names = [_]struct { []const u8, Special }{
+    .{ "__FILE__", .file },
+    .{ "__FILE_NAME__", .file_name },
+    .{ "__BASE_FILE__", .base_file },
+    .{ "__LINE__", .line },
+    .{ "__COUNTER__", .counter },
+    .{ "__INCLUDE_LEVEL__", .include_level },
+    .{ "__DATE__", .date },
+    .{ "__TIME__", .time },
+    .{ "__TIMESTAMP__", .timestamp },
+    .{ "_Pragma", .pragma_operator },
+    .{ "__has_include", .has_include },
+    .{ "__has_include_next", .has_include_next },
+    .{ "__has_builtin", .has_builtin },
+    .{ "__has_feature", .has_feature },
+    .{ "__has_extension", .has_extension },
+    .{ "__has_attribute", .has_attribute },
+    .{ "__has_cpp_attribute", .has_cpp_attribute },
+    .{ "__has_declspec_attribute", .has_declspec_attribute },
+    .{ "__has_warning", .has_warning },
+    .{ "__is_identifier", .is_identifier },
+    .{ "__building_module", .building_module },
+};
+
+const Macro = struct {
+    name: Sym,
+    body: u32 = 0,
+    body_len: u32 = 0,
+    params: u32 = 0,
+    /// Function-like. The last parameter is the variable one if `variadic`.
+    func: bool = false,
+    variadic: bool = false,
+    /// Being expanded.
+    off: bool = false,
+    special: Special = .no,
+    loc: u32 = 0,
+};
+
+const Context = struct {
+    /// A range of `work`; `pos` is next.
+    start: u32,
+    pos: u32,
+    end: u32,
+    macro: u32 = none,
+    /// Reading stops here: the end of an argument expanded on its own.
+    stop: bool = false,
+};
+
+pub const File = struct {
+    path: Sym,
+    src: []const u8,
+    /// Position of its first byte.
+    base: u32,
+    /// Of the `#include`; none for the first.
+    from: u32,
+    system: bool,
+    /// Index in the search list, for include_next.
+    dir: u32,
+    /// From #line.
+    line_delta: i32 = 0,
+    name: Sym,
+};
+
+/// A loaded path.
+const Loaded = struct {
+    src: ?[]const u8,
+    once: bool = false,
+    /// The whole file is inside `#ifndef guard`.
+    guard: Sym = none,
+};
+
+const Open = struct {
+    file: u32,
+    lexer: lex.Lexer,
+    conds: u32,
+    /// 0: nothing but blanks so far; 1: inside a guard that began the file; 2: after its #endif; 3: no guard.
+    guard_state: u8 = 0,
+    guard: Sym = none,
+};
+
+const Cond = struct {
+    /// A branch was taken; the current one is; #else was seen; the whole is inside a skipped part.
+    taken: bool,
+    active: bool,
+    seen_else: bool = false,
+    dead: bool,
+    loc: u32,
+};
+
+const max_include_depth = 200;
+
+pub const Preprocessor = struct {
+    symbols: *base.Symbols,
+    log: *base.Log,
+    reader: Files,
+    options: Options,
+    macros: List(Macro),
+    bodies: List(Token),
+    work: List(Token),
+    args: List(Token),
+    contexts: List(Context),
+    files: List(File),
+    loaded: List(Loaded),
+    conds: List(Cond),
+    open: []Open,
+    nopen: u32 = 0,
+    next_base: u32 = 0,
+    out: List(Token),
+    /// Saved by push_macro: (name, macro).
+    saved: List([2]u32),
+    /// Libraries named by `#pragma comment(lib, ...)`.
+    libs: List(Sym),
+    text_buf: []u8,
+    counter: u32 = 0,
+    /// Inside a directive's line.
+    in_directive: bool = false,
+    y: Names,
+
+    const Names = struct {
+        va_args: Sym,
+        va_opt: Sym,
+        defined: Sym,
+        once: Sym,
+        dunder_has_include: Sym,
+    };
+
+    pub fn init(a: *base.Arena, symbols: *base.Symbols, log: *base.Log, reader: Files, options: Options, caps: Caps) Error!Preprocessor {
+        var p: Preprocessor = .{
+            .symbols = symbols,
+            .log = log,
+            .reader = reader,
+            .options = options,
+            .macros = try .init(a, caps.macros),
+            .bodies = try .init(a, caps.bodies),
+            .work = try .init(a, caps.work),
+            .args = try .init(a, caps.args),
+            .contexts = try .init(a, caps.contexts),
+            .files = try .init(a, caps.files),
+            .loaded = try .init(a, caps.files),
+            .conds = try .init(a, caps.conditionals),
+            .open = try a.take(Open, max_include_depth),
+            .out = try .init(a, caps.out),
+            .saved = try .init(a, 256),
+            .libs = try .init(a, 64),
+            .text_buf = try a.take(u8, 1 << 16),
+            .y = .{
+                .va_args = try symbols.intern("__VA_ARGS__"),
+                .va_opt = try symbols.intern("__VA_OPT__"),
+                .defined = try symbols.intern("defined"),
+                .once = try symbols.intern("once"),
+                .dunder_has_include = try symbols.intern("__has_include"),
+            },
+        };
+        for (special_names) |s| {
+            const name = try symbols.intern(s[0]);
+            symbols.list.at(name).macro = try p.macros.add(.{ .name = name, .special = s[1] });
+        }
+        return p;
+    }
+
+    /// Reads `path` and appends its tokens to `out`, `eof` last. An error in a directive or a
+    /// macro is logged and reading goes on; the result is of use only if `log.errors` is 0.
+    pub fn run(p: *Preprocessor, path: []const u8) Error!void {
+        const main_path = try p.symbols.intern(path);
+        const main = try p.load(main_path) orelse return p.log.fail(0, "cannot read '{s}'", main_path);
+        try p.enter(main_path, main, none, false, none);
+        if (p.options.predefined.len != 0) {
+            const name = try p.symbols.intern("<built-in>");
+            const l = try p.loaded.add(.{ .src = p.options.predefined });
+            p.symbols.list.at(name).file = l;
+            try p.enter(name, l, none, true, none);
+        }
+        while (true) {
+            const t = p.expanded() catch |e| switch (e) {
+                error.Invalid => continue,
+                error.NoSpace => return e,
+            };
+            try p.emit(t);
+            if (t.kind == .eof) break;
+        }
+    }
+
+    fn emit(p: *Preprocessor, t: Token) Error!void {
+        var x = t;
+        switch (t.kind) {
+            .ident => x.kind = p.symbols.list.at(t.sym).kind,
+            .greater_greater => {
+                x.kind = .greater;
+                x.flags.glued = true;
+                _ = try p.out.add(x);
+                x.flags = .{ .system = t.flags.system };
+            },
+            else => {},
+        }
+        x.flags.no_expand = false;
+        _ = try p.out.add(x);
+    }
+
+    // ---- files ----
+
+    /// The file at `path` in `loaded`, or null.
+    fn load(p: *Preprocessor, path: Sym) Error!?u32 {
+        const e = p.symbols.list.at(path);
+        if (e.file == none) {
+            const src = p.reader.read(p.reader.ctx, p.symbols.text(path));
+            e.file = try p.loaded.add(.{ .src = src });
+        }
+        return if (p.loaded.at(e.file).src == null) null else e.file;
+    }
+
+    fn enter(p: *Preprocessor, path: Sym, file: u32, from: u32, system: bool, dir: u32) Error!void {
+        const src = p.loaded.at(file).src.?;
+        const at = if (from == none) 0 else from;
+        if (p.nopen == p.open.len) return p.log.fail(at, "#include is nested too deeply in '{s}'", path);
+        if (src.len >= none - 1 - p.next_base) return error.NoSpace;
+        const f = try p.files.add(.{ .path = path, .src = src, .base = p.next_base, .from = from, .system = system, .dir = dir, .name = path });
+        p.next_base += @intCast(src.len + 1);
+        p.open[p.nopen] = .{ .file = f, .lexer = .init(src), .conds = p.conds.len };
+        p.nopen += 1;
+    }
+
+    pub const Where = struct { path: []const u8, line: u32, column: u32, from: u32 };
+
+    /// The file, line and column (from 1) of a position.
+    pub fn where(p: *const Preprocessor, loc: u32) Where {
+        const f = p.fileAt(loc) orelse return .{ .path = "", .line = 0, .column = 0, .from = none };
+        const at = @min(loc - f.base, f.src.len);
+        const before = f.src[0..at];
+        const line = std.mem.count(u8, before, "\n") + 1;
+        const start = if (std.mem.lastIndexOfScalar(u8, before, '\n')) |i| i + 1 else 0;
+        const shown = @as(i64, @intCast(line)) + f.line_delta;
+        return .{
+            .path = p.symbols.text(f.name),
+            .line = if (shown > 0) @intCast(shown) else 0,
+            .column = @intCast(at - start + 1),
+            .from = f.from,
+        };
+    }
+
+    pub fn fileAt(p: *const Preprocessor, loc: u32) ?*File {
+        var lo: u32 = 0;
+        var hi: u32 = p.files.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (p.files.at(mid).base <= loc) lo = mid + 1 else hi = mid;
+        }
+        return if (lo == 0) null else p.files.at(lo - 1);
+    }
+
+    fn top(p: *Preprocessor) *Open {
+        return &p.open[p.nopen - 1];
+    }
+    fn topFile(p: *Preprocessor) *File {
+        return p.files.at(p.top().file);
+    }
+    fn here(p: *Preprocessor) u32 {
+        return p.topFile().base + p.top().lexer.i;
+    }
+
+    // ---- tokens before expansion ----
+
+    /// The next token of the innermost file, as it is.
+    fn lexed(p: *Preprocessor) Error!Token {
+        const o = p.top();
+        const r = o.lexer.next();
+        const f = p.files.at(o.file);
+        var t: Token = .{
+            .kind = r.kind,
+            .flags = .{ .bol = r.bol, .space = r.space, .system = f.system },
+            .loc = f.base + r.start,
+        };
+        switch (r.kind) {
+            .ident, .number, .char_lit, .string_lit, .other => {
+                const s = o.lexer.spelling(r, p.text_buf) catch return error.NoSpace;
+                t.sym = try p.symbols.intern(s);
+                if (r.kind == .ident) t.kind = operatorWord(p.symbols.list.at(t.sym).kind);
+            },
+            else => {},
+        }
+        if (o.lexer.problem != .none and p.live()) {
+            const text = switch (o.lexer.problem) {
+                .comment => "the comment is not closed",
+                .string => "the string is not closed",
+                .char => "the character literal is not closed",
+                .raw_string => "the raw string is not closed",
+                .none => unreachable,
+            };
+            o.lexer.problem = .none;
+            // An apostrophe in #error text is fine.
+            if (!p.in_directive) return p.log.fail(t.loc, text, none);
+        }
+        return t;
+    }
+
+    fn operatorWord(k: Kind) Kind {
+        return if (k.isPunct()) k else .ident;
+    }
+
+    fn live(p: *const Preprocessor) bool {
+        return p.conds.len == 0 or p.conds.at(p.conds.len - 1).active;
+    }
+
+    /// The next token of the files outside directives; carries out the directives on the way.
+    fn fileToken(p: *Preprocessor) Error!Token {
+        while (true) {
+            const t = try p.lexed();
+            if (p.in_directive) return t;
+            const o = p.top();
+            if (t.kind == .hash and t.flags.bol) {
+                try p.directive(t);
+                continue;
+            }
+            if (t.kind == .eof) {
+                if (p.conds.len > o.conds) {
+                    const c = p.conds.at(p.conds.len - 1).*;
+                    p.conds.len = o.conds;
+                    return p.log.fail(c.loc, "this conditional has no #endif", none);
+                }
+                if (o.guard_state == 2) p.loaded.at(p.symbols.list.at(p.topFile().path).file).guard = o.guard;
+                if (p.nopen == 1) return t;
+                p.nopen -= 1;
+                continue;
+            }
+            if (!p.live()) continue;
+            if (o.guard_state != 1) o.guard_state = 3;
+            return t;
+        }
+    }
+
+    /// The next token without expansion: from the innermost context, then from the files.
+    fn raw(p: *Preprocessor) Error!Token {
+        while (p.contexts.len != 0) {
+            const c = p.contexts.at(p.contexts.len - 1);
+            if (c.pos < c.end) {
+                const t = p.work.at(c.pos).*;
+                c.pos += 1;
+                if (t.kind == .placemarker) continue;
+                return t;
+            }
+            if (c.stop) return .{ .kind = .arg_end };
+            p.pop();
+        }
+        return p.fileToken();
+    }
+
+    fn push(p: *Preprocessor, start: u32, macro: u32, stop: bool) Error!void {
+        _ = try p.contexts.add(.{ .start = start, .pos = start, .end = p.work.len, .macro = macro, .stop = stop });
+        if (macro != none) p.macros.at(macro).off = true;
+    }
+    fn pop(p: *Preprocessor) void {
+        const c = p.contexts.at(p.contexts.len - 1).*;
+        if (c.macro != none) p.macros.at(c.macro).off = false;
+        p.work.len = c.start;
+        p.contexts.len -= 1;
+    }
+
+    /// Whether `(` is the next token; nothing is consumed.
+    fn parenNext(p: *Preprocessor) bool {
+        var i = p.contexts.len;
+        while (i > 0) {
+            i -= 1;
+            const c = p.contexts.at(i);
+            for (p.work.items[c.pos..c.end]) |t| if (t.kind != .placemarker) return t.kind == .l_paren;
+            if (c.stop) return false;
+        }
+        if (p.nopen == 0) return false;
+        var l = p.top().lexer;
+        return l.next().kind == .l_paren;
+    }
+
+    // ---- expansion ----
+
+    /// The next token after macro expansion.
+    fn expanded(p: *Preprocessor) Error!Token {
+        while (true) {
+            var t = try p.raw();
+            if (t.kind != .ident or t.flags.no_expand) return t;
+            const m = p.symbols.list.at(t.sym).macro;
+            if (m == none) return t;
+            const mac = p.macros.at(m);
+            if (mac.off) {
+                t.flags.no_expand = true;
+                return t;
+            }
+            if (mac.special != .no) {
+                if (@backingInt(mac.special) >= @backingInt(Special.pragma_operator) and !p.parenNext()) return t;
+                return try p.special(mac.special, t) orelse continue;
+            }
+            if (!mac.func) {
+                const start = p.work.len;
+                _ = try p.work.addAll(p.bodies.items[mac.body..][0..mac.body_len]);
+                p.settle(start, t);
+                try p.push(start, m, false);
+                continue;
+            }
+            if (!p.parenNext()) return t;
+            const args_at = p.args.len;
+            defer p.args.len = args_at;
+            const start = try p.substitute(m, t);
+            p.settle(start, t);
+            try p.push(start, m, false);
+        }
+    }
+
+    /// Gives the replacement from `start` the position and spacing of the macro's name.
+    fn settle(p: *Preprocessor, start: u32, name: Token) void {
+        const ts = p.work.from(start);
+        for (ts) |*t| {
+            t.loc = name.loc;
+            t.flags.bol = false;
+            t.flags.system = name.flags.system;
+        }
+        if (ts.len != 0) {
+            ts[0].flags.space = name.flags.space;
+            ts[0].flags.bol = name.flags.bol;
+        }
+    }
+
+    const Arg = struct { start: u32, end: u32, ex_start: u32 = 0, ex_end: u32 = 0 };
+    const max_args = 256;
+
+    /// Reads a call's arguments into `args`. Returns how many there are; the variable ones are one.
+    fn collect(p: *Preprocessor, name: Token, params: u32, variadic: bool, out: *[max_args]Arg) Error!u32 {
+        _ = try p.raw(); // (
+        var n: u32 = 0;
+        var depth: u32 = 0;
+        out[0] = .{ .start = p.args.len, .end = 0 };
+        while (true) {
+            const t = try p.raw();
+            switch (t.kind) {
+                .eof, .newline, .arg_end => {
+                    if (t.kind == .eof) return p.log.fail(name.loc, "the arguments of macro '{s}' have no ')'", name.sym);
+                    return p.log.fail(name.loc, "the arguments of macro '{s}' end too early", name.sym);
+                },
+                .l_paren => depth += 1,
+                .r_paren => {
+                    if (depth == 0) break;
+                    depth -= 1;
+                },
+                .comma => if (depth == 0 and !(variadic and n + 1 >= params)) {
+                    out[n].end = p.args.len;
+                    n += 1;
+                    if (n == max_args) return p.log.fail(name.loc, "macro '{s}' has too many arguments", name.sym);
+                    out[n] = .{ .start = p.args.len, .end = 0 };
+                    continue;
+                },
+                else => {},
+            }
+            _ = try p.args.add(t);
+        }
+        out[n].end = p.args.len;
+        return n + 1;
+    }
+
+    /// Expands the arguments of a function-like macro and appends its replacement to `work`.
+    fn substitute(p: *Preprocessor, m: u32, name: Token) Error!u32 {
+        const mac = p.macros.at(m).*;
+        var argv: [max_args]Arg = undefined;
+        var n = try p.collect(name, mac.params, mac.variadic, &argv);
+        if (mac.params == 0) {
+            if (n != 1 or argv[0].start != argv[0].end) return p.log.fail(name.loc, "macro '{s}' takes no arguments", name.sym);
+        } else if (mac.variadic and n + 1 == mac.params) {
+            // The variable arguments may be left out.
+            argv[n] = .{ .start = p.args.len, .end = p.args.len };
+            n += 1;
+        } else if (n != mac.params) {
+            return p.log.fail(name.loc, if (n < mac.params) "macro '{s}' needs more arguments" else "macro '{s}' has too many arguments", name.sym);
+        }
+        const body = p.bodies.items[mac.body..][0..mac.body_len];
+        for (argv[0..mac.params], 0..) |*x, k| {
+            var used = false;
+            for (body) |t| {
+                if (t.kind == .macro_param and t.sym == k and !t.flags.stringize and !t.flags.raw) used = true;
+                if (t.kind == .ident and t.sym == p.y.va_opt) used = true;
+            }
+            if (used) try p.expandArg(x);
+        }
+        const start = p.work.len;
+        try p.replace(body, &argv, mac.params, name);
+        return start;
+    }
+
+    fn expandArg(p: *Preprocessor, x: *Arg) Error!void {
+        const at = p.work.len;
+        const depth = p.contexts.len;
+        _ = try p.work.addAll(p.args.items[x.start..x.end]);
+        try p.push(at, none, true);
+        errdefer while (p.contexts.len > depth) p.pop();
+        x.ex_start = p.args.len;
+        while (true) {
+            const t = try p.expanded();
+            if (t.kind == .arg_end) break;
+            _ = try p.args.add(t);
+        }
+        x.ex_end = p.args.len;
+        p.pop();
+    }
+
+    /// Appends `body` with its parameters replaced.
+    fn replace(p: *Preprocessor, body: []const Token, argv: *const [max_args]Arg, params: u32, name: Token) Error!void {
+        const first = p.work.len;
+        var paste = false;
+        var i: usize = 0;
+        while (i < body.len) : (i += 1) {
+            const t = body[i];
+            if (t.kind == .hash_hash and t.flags.raw) {
+                paste = true;
+                continue;
+            }
+            const at = p.work.len;
+            var own_space = false;
+            if (t.kind == .macro_param) {
+                const x = argv[t.sym];
+                if (t.flags.stringize) {
+                    const s = try p.stringize(p.args.items[x.start..x.end]);
+                    _ = try p.work.add(.{ .kind = .string_lit, .sym = s });
+                } else if (t.flags.raw) {
+                    // GNU: `, ## __VA_ARGS__` drops the comma when there is nothing after it.
+                    const comma = paste and at > first and p.work.at(at - 1).kind == .comma and t.sym + 1 == params and i >= 2 and body[i - 2].kind == .comma;
+                    if (comma) {
+                        paste = false;
+                        own_space = true;
+                        if (x.start == x.end) {
+                            p.work.at(at - 1).* = .{ .kind = .placemarker };
+                        } else _ = try p.work.addAll(p.args.items[x.start..x.end]);
+                    } else if (x.start == x.end) {
+                        _ = try p.work.add(.{ .kind = .placemarker });
+                    } else _ = try p.work.addAll(p.args.items[x.start..x.end]);
+                } else _ = try p.work.addAll(p.args.items[x.ex_start..x.ex_end]);
+            } else if (t.kind == .ident and t.sym == p.y.va_opt) {
+                const end = vaOptEnd(body, i);
+                const va = argv[params - 1];
+                if (va.ex_end != va.ex_start) try p.replace(body[i + 2 .. end], argv, params, name);
+                if (p.work.len == at) _ = try p.work.add(.{ .kind = .placemarker });
+                i = end;
+            } else _ = try p.work.add(t);
+            if (p.work.len > at and !own_space) p.work.at(at).flags.space = t.flags.space;
+            if (paste) {
+                paste = false;
+                if (at > first and p.work.len > at) {
+                    p.work.at(at - 1).* = try p.join(p.work.at(at - 1).*, p.work.at(at).*, name);
+                    const rest = p.work.from(at);
+                    std.mem.copyForwards(Token, rest[0 .. rest.len - 1], rest[1..]);
+                    p.work.len -= 1;
+                }
+            }
+        }
+    }
+
+    /// Index of the `)` of `__VA_OPT__(...)` at `i`; `define` has checked that it is there.
+    fn vaOptEnd(body: []const Token, i: usize) usize {
+        var depth: u32 = 0;
+        for (body[i + 1 ..], i + 1..) |t, k| switch (t.kind) {
+            .l_paren => depth += 1,
+            .r_paren => {
+                depth -= 1;
+                if (depth == 0) return k;
+            },
+            else => {},
+        };
+        return body.len;
+    }
+
+    fn spelled(p: *const Preprocessor, t: Token) []const u8 {
+        return if (t.sym == none) t.kind.punct() else p.symbols.text(t.sym);
+    }
+
+    fn put(p: *Preprocessor, n: *usize, s: []const u8) Error!void {
+        if (s.len > p.text_buf.len - n.*) return error.NoSpace;
+        @memcpy(p.text_buf[n.*..][0..s.len], s);
+        n.* += s.len;
+    }
+
+    fn stringize(p: *Preprocessor, ts: []const Token) Error!Sym {
+        var n: usize = 0;
+        try p.put(&n, "\"");
+        for (ts, 0..) |t, i| {
+            if (i != 0 and (t.flags.space or t.flags.bol)) try p.put(&n, " ");
+            const s = p.spelled(t);
+            if (t.kind == .string_lit or t.kind == .char_lit) {
+                for (s) |c| {
+                    if (c == '"' or c == '\\') try p.put(&n, "\\");
+                    if (c == '\n') try p.put(&n, "\\n") else try p.put(&n, &.{c});
+                }
+            } else try p.put(&n, s);
+        }
+        try p.put(&n, "\"");
+        return p.symbols.intern(p.text_buf[0..n]);
+    }
+
+    fn join(p: *Preprocessor, a: Token, b: Token, name: Token) Error!Token {
+        if (b.kind == .placemarker) return a;
+        if (a.kind == .placemarker) {
+            var r = b;
+            r.flags.space = a.flags.space;
+            return r;
+        }
+        var n: usize = 0;
+        try p.put(&n, p.spelled(a));
+        try p.put(&n, p.spelled(b));
+        const text = p.text_buf[0..n];
+        var l: lex.Lexer = .init(text);
+        const r = l.next();
+        if (r.end != n or r.kind == .other or r.kind == .eof or r.start != 0) return p.log.fail(name.loc, "'##' makes '{s}', which is no token", try p.symbols.intern(text));
+        var t: Token = .{ .kind = r.kind, .flags = .{ .space = a.flags.space } };
+        if (!r.kind.isPunct()) {
+            t.sym = try p.symbols.intern(text);
+            if (t.kind == .ident) t.kind = operatorWord(p.symbols.list.at(t.sym).kind);
+        }
+        return t;
+    }
+
+    // ---- macros the preprocessor knows ----
+
+    fn numberToken(p: *Preprocessor, name: Token, x: u64) Error!Token {
+        var buf: [24]u8 = undefined;
+        const s = std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable;
+        return .{ .kind = .number, .flags = name.flags, .sym = try p.symbols.intern(s), .loc = name.loc };
+    }
+
+    fn stringToken(p: *Preprocessor, name: Token, s: []const u8) Error!Token {
+        // `s` may be a symbol's text, never text_buf.
+        var n: usize = 0;
+        try p.put(&n, "\"");
+        for (s) |c| {
+            if (c == '"' or c == '\\') try p.put(&n, "\\");
+            try p.put(&n, &.{c});
+        }
+        try p.put(&n, "\"");
+        return .{ .kind = .string_lit, .flags = name.flags, .sym = try p.symbols.intern(p.text_buf[0..n]), .loc = name.loc };
+    }
+
+    /// null: it left no token.
+    fn special(p: *Preprocessor, s: Special, name: Token) Error!?Token {
+        switch (s) {
+            .no => unreachable,
+            .file => return try p.stringToken(name, p.symbols.text(p.topFile().name)),
+            .file_name => {
+                const path = p.symbols.text(p.topFile().name);
+                const slash = std.mem.lastIndexOfAny(u8, path, "/\\");
+                return try p.stringToken(name, if (slash) |i| path[i + 1 ..] else path);
+            },
+            .base_file => return try p.stringToken(name, p.symbols.text(p.files.at(0).name)),
+            .line => return try p.numberToken(name, p.where(name.loc).line),
+            .counter => {
+                p.counter += 1;
+                return try p.numberToken(name, p.counter - 1);
+            },
+            .include_level => return try p.numberToken(name, p.nopen - 1),
+            .date => return try p.stringToken(name, p.options.date),
+            .time => return try p.stringToken(name, p.options.time),
+            .timestamp => {
+                var buf: [64]u8 = undefined;
+                const d = p.options.date;
+                if (d.len != 11) return try p.stringToken(name, d);
+                const x = std.fmt.bufPrint(&buf, "??? {s} {s} {s}", .{ d[0..6], p.options.time, d[7..] }) catch return error.NoSpace;
+                return try p.stringToken(name, x);
+            },
+            .pragma_operator => {
+                var argv: [max_args]Arg = undefined;
+                const at = p.args.len;
+                defer p.args.len = at;
+                const n = try p.collect(name, 1, false, &argv);
+                // The string may be what a macro makes.
+                try p.expandArg(&argv[0]);
+                const x = p.args.items[argv[0].ex_start..argv[0].ex_end];
+                if (n != 1 or x.len != 1 or x[0].kind != .string_lit) return p.log.fail(name.loc, "_Pragma takes one string", none);
+                const t = literal.split(p.symbols.text(x[0].sym)) catch return p.log.fail(name.loc, "_Pragma takes one string", none);
+                var i: usize = 0;
+                var len: usize = 0;
+                while (i < t.body.len) : (i += 1) {
+                    if (!t.raw and t.body[i] == '\\' and i + 1 < t.body.len and (t.body[i + 1] == '"' or t.body[i + 1] == '\\')) i += 1;
+                    try p.put(&len, t.body[i .. i + 1]);
+                }
+                const text = try p.symbols.intern(std.mem.trim(u8, p.text_buf[0..len], " \t"));
+                return p.pragma(p.symbols.text(text), name);
+            },
+            .has_include, .has_include_next => return try p.hasInclude(s == .has_include_next, name),
+            else => {
+                var argv: [max_args]Arg = undefined;
+                const at = p.args.len;
+                defer p.args.len = at;
+                const n = try p.collect(name, 1, false, &argv);
+                const x = p.args.items[argv[0].start..argv[0].end];
+                if (n != 1 or x.len == 0) return p.log.fail(name.loc, "'{s}' takes one name", name.sym);
+                // There are no modules of headers.
+                if (s == .building_module) return try p.numberToken(name, 0);
+                if (s == .has_warning) {
+                    if (x[0].kind != .string_lit) return p.log.fail(name.loc, "'{s}' takes one string", name.sym);
+                    // Every warning can be named in a pragma: none is an error.
+                    return try p.numberToken(name, 1);
+                }
+                var scope: []const u8 = "";
+                var word = x[0];
+                if (x.len == 3 and x[1].kind == .colon_colon) {
+                    scope = p.symbols.text(x[0].sym);
+                    word = x[2];
+                } else if (x.len != 1) return p.log.fail(name.loc, "'{s}' takes one name", name.sym);
+                if (s == .is_identifier) {
+                    const plain = word.kind == .ident and p.symbols.list.at(word.sym).kind == .ident;
+                    return try p.numberToken(name, @intFromBool(plain));
+                }
+                if (word.kind != .ident) return p.log.fail(name.loc, "'{s}' takes one name", name.sym);
+                const w = p.symbols.text(word.sym);
+                const o = &p.options.features;
+                return try p.numberToken(name, switch (s) {
+                    .has_builtin => @intFromBool(features.hasBuiltin(w)),
+                    .has_feature => @intFromBool(features.hasFeature(o, w)),
+                    .has_extension => @intFromBool(features.hasExtension(o, w)),
+                    .has_attribute => features.hasAttribute("gnu", w),
+                    .has_cpp_attribute => features.hasAttribute(scope, w),
+                    .has_declspec_attribute => 0,
+                    else => unreachable,
+                });
+            },
+        }
+    }
+
+    fn hasInclude(p: *Preprocessor, next: bool, name: Token) Error!Token {
+        _ = try p.raw(); // (
+        var t = try p.raw();
+        // The name may come from a macro.
+        if (t.kind == .ident) {
+            const at = p.work.len;
+            _ = try p.work.add(t);
+            try p.push(at, none, false);
+            t = try p.expanded();
+        }
+        var quoted = true;
+        var n: usize = 0;
+        if (t.kind == .string_lit) {
+            const s = p.symbols.text(t.sym);
+            if (s.len >= 2) try p.put(&n, s[1 .. s.len - 1]);
+        } else if (t.kind == .less) {
+            quoted = false;
+            while (true) {
+                const x = try p.raw();
+                if (x.kind == .greater) break;
+                if (x.kind == .eof or x.kind == .newline or x.kind == .arg_end) return p.log.fail(name.loc, "'{s}' needs \"file\" or <file>", name.sym);
+                if (x.flags.space and n != 0) try p.put(&n, " ");
+                // spelled() of a symbol never points into text_buf.
+                try p.put(&n, p.spelled(x));
+            }
+        } else return p.log.fail(name.loc, "'{s}' needs \"file\" or <file>", name.sym);
+        if ((try p.raw()).kind != .r_paren) return p.log.fail(name.loc, "'{s}' has no ')'", name.sym);
+        const wanted = try p.symbols.intern(p.text_buf[0..n]);
+        return p.numberToken(name, @intFromBool(try p.search(wanted, quoted, next) != null));
+    }
+
+    // ---- includes ----
+
+    const Found = struct { path: Sym, file: u32, dir: u32, system: bool };
+
+    fn joinPath(p: *Preprocessor, dir: []const u8, name: Sym) Error!Sym {
+        var n: usize = 0;
+        try p.put(&n, dir);
+        if (dir.len != 0 and dir[dir.len - 1] != '/' and dir[dir.len - 1] != '\\') try p.put(&n, "/");
+        try p.put(&n, p.symbols.text(name));
+        return p.symbols.intern(p.text_buf[0..n]);
+    }
+
+    fn search(p: *Preprocessor, name: Sym, quoted: bool, next: bool) Error!?Found {
+        const text = p.symbols.text(name);
+        if (text.len == 0) return null;
+        const current = p.topFile().*;
+        if (text[0] == '/' or text[0] == '\\' or (text.len > 1 and text[1] == ':')) {
+            const f = try p.load(name) orelse return null;
+            return .{ .path = name, .file = f, .dir = none, .system = current.system };
+        }
+        const nq: u32 = @intCast(p.options.quote_dirs.len);
+        // Directories are numbered: those for quotes, then the others.
+        var i: u32 = if (quoted) 0 else nq;
+        if (next and current.dir != none) {
+            i = @max(i, current.dir + 1);
+        } else if (quoted) {
+            const own = p.symbols.text(current.path);
+            const slash = std.mem.lastIndexOfAny(u8, own, "/\\");
+            const path = try p.joinPath(if (slash) |k| own[0 .. k + 1] else "", name);
+            if (try p.load(path)) |f| return .{ .path = path, .file = f, .dir = current.dir, .system = current.system };
+        }
+        while (i < nq + p.options.dirs.len) : (i += 1) {
+            const d = if (i < nq) p.options.quote_dirs[i] else p.options.dirs[i - nq];
+            const path = try p.joinPath(d.path, name);
+            if (try p.load(path)) |f| return .{ .path = path, .file = f, .dir = i, .system = d.system };
+        }
+        return null;
+    }
+
+    fn include(p: *Preprocessor, hash: Token, next: bool) Error!void {
+        const o = p.top();
+        // The header's name is read byte by byte.
+        const line = o.lexer.restOfLine();
+        const lead = std.mem.trimStart(u8, line, " \t");
+        var quoted = true;
+        var name: Sym = none;
+        if (lead.len != 0 and (lead[0] == '<' or lead[0] == '"')) {
+            quoted = lead[0] == '"';
+            const end = std.mem.indexOfScalarPos(u8, lead, 1, if (quoted) '"' else '>') orelse
+                return p.log.fail(hash.loc, "#include has no closing quote", none);
+            name = try p.symbols.intern(lead[1..end]);
+        } else {
+            const at = p.args.len;
+            defer p.args.len = at;
+            try p.restExpanded(false);
+            const ts = p.args.from(at);
+            if (ts.len == 1 and ts[0].kind == .string_lit) {
+                const s = p.symbols.text(ts[0].sym);
+                name = try p.symbols.intern(s[1 .. s.len - 1]);
+            } else if (ts.len > 2 and ts[0].kind == .less and ts[ts.len - 1].kind == .greater) {
+                quoted = false;
+                var n: usize = 0;
+                for (ts[1 .. ts.len - 1], 0..) |t, k| {
+                    if (k != 0 and t.flags.space) try p.put(&n, " ");
+                    try p.put(&n, p.spelled(t));
+                }
+                name = try p.symbols.intern(p.text_buf[0..n]);
+            } else return p.log.fail(hash.loc, "#include needs \"file\" or <file>", none);
+        }
+        const f = try p.search(name, quoted, next) orelse return p.log.fail(hash.loc, "file '{s}' not found", name);
+        p.finishLine();
+        const l = p.loaded.at(f.file);
+        if (l.once or (l.guard != none and p.symbols.list.at(l.guard).macro != none)) return;
+        try p.enter(f.path, f.file, hash.loc, f.system, f.dir);
+    }
+
+    // ---- directives ----
+
+    fn finishLine(p: *Preprocessor) void {
+        if (!p.in_directive) return;
+        p.in_directive = false;
+        p.top().lexer.endLine();
+    }
+
+    /// The rest of the line, expanded, onto `args`. `in_condition`: `defined` is replaced by 0 or 1.
+    fn restExpanded(p: *Preprocessor, in_condition: bool) Error!void {
+        while (true) {
+            var t = try p.expanded();
+            if (t.kind == .newline or t.kind == .eof) break;
+            if (in_condition and t.kind == .ident and t.sym == p.y.defined) {
+                var x = try p.raw();
+                const paren = x.kind == .l_paren;
+                if (paren) x = try p.raw();
+                if (x.kind != .ident) return p.log.fail(t.loc, "'defined' needs a name", none);
+                if (paren and (try p.raw()).kind != .r_paren) return p.log.fail(t.loc, "'defined' has no ')'", none);
+                t = try p.numberToken(t, @intFromBool(p.symbols.list.at(x.sym).macro != none));
+            }
+            _ = try p.args.add(t);
+        }
+    }
+
+    const Directive = enum {
+        define,
+        undef,
+        include,
+        include_next,
+        import,
+        @"if",
+        ifdef,
+        ifndef,
+        elif,
+        elifdef,
+        elifndef,
+        @"else",
+        endif,
+        line,
+        @"error",
+        warning,
+        pragma,
+        ident,
+        sccs,
+    };
+
+    fn directive(p: *Preprocessor, hash: Token) Error!void {
+        const o = p.top();
+        o.lexer.directive = true;
+        p.in_directive = true;
+        const file = p.nopen;
+        errdefer {
+            // Go on with the next line, unless the file was left.
+            while (p.contexts.len != 0 and p.in_directive) p.pop();
+            if (p.nopen == file) p.finishLine();
+        }
+        const word = try p.lexed();
+        if (word.kind == .newline or word.kind == .eof) return p.finishLine();
+        const which: ?Directive = if (word.kind == .ident) std.meta.stringToEnum(Directive, p.symbols.text(word.sym)) else null;
+        const d = which orelse {
+            // `# 12 "file"` as compilers write it is a #line.
+            if (word.kind == .number and p.live()) try p.lineDirective(word) else if (p.live()) {
+                return p.log.fail(hash.loc, "unknown directive '#{s}'", word.sym);
+            }
+            return p.finishLine();
+        };
+        // A guard is an #ifndef before everything else, and nothing follows its #endif.
+        const was_blank = o.guard_state == 0;
+        if (o.guard_state != 1) o.guard_state = 3;
+        switch (d) {
+            .@"if", .ifdef, .ifndef => {
+                if (!p.live()) {
+                    _ = try p.conds.add(.{ .taken = true, .active = false, .dead = true, .loc = hash.loc });
+                    return p.finishLine();
+                }
+                var yes = false;
+                if (d == .@"if") {
+                    yes = try p.condition(hash.loc);
+                } else {
+                    const name = try p.macroName();
+                    yes = (p.symbols.list.at(name).macro != none) == (d == .ifdef);
+                    if (d == .ifndef and was_blank and p.conds.len == o.conds) {
+                        o.guard_state = 1;
+                        o.guard = name;
+                    }
+                }
+                _ = try p.conds.add(.{ .taken = yes, .active = yes, .dead = false, .loc = hash.loc });
+                return p.finishLine();
+            },
+            .elif, .elifdef, .elifndef, .@"else", .endif => {
+                if (p.conds.len <= o.conds) return p.log.fail(hash.loc, "'#{s}' without #if", word.sym);
+                const c = p.conds.at(p.conds.len - 1);
+                const outer = p.conds.len - 1 == o.conds;
+                if (d == .endif) {
+                    p.conds.len -= 1;
+                    if (outer and o.guard_state == 1) o.guard_state = 2;
+                    return p.finishLine();
+                }
+                if (outer) o.guard_state = 3;
+                if (c.seen_else) return p.log.fail(hash.loc, "'#{s}' after #else", word.sym);
+                if (d == .@"else") c.seen_else = true;
+                if (c.dead) return p.finishLine();
+                if (c.taken) {
+                    c.active = false;
+                    return p.finishLine();
+                }
+                var yes = true;
+                if (d == .elif) {
+                    // The condition is read as live text.
+                    c.active = true;
+                    yes = try p.condition(hash.loc);
+                } else if (d != .@"else") yes = (p.symbols.list.at(try p.macroName()).macro != none) == (d == .elifdef);
+                c.active = yes;
+                c.taken = yes;
+                return p.finishLine();
+            },
+            else => if (!p.live()) return p.finishLine(),
+        }
+        switch (d) {
+            .define => try p.define(),
+            .undef => p.symbols.list.at(try p.macroName()).macro = none,
+            .include, .include_next, .import => {
+                if (d == .import) return p.log.fail(hash.loc, "#import is not supported", none);
+                return p.include(hash, d == .include_next);
+            },
+            .line => {
+                const at = p.args.len;
+                defer p.args.len = at;
+                try p.restExpanded(false);
+                if (p.args.len == at) return p.log.fail(hash.loc, "#line needs a number", none);
+                try p.setLine(p.args.from(at), hash.loc);
+            },
+            .@"error", .warning => {
+                const text = std.mem.trim(u8, o.lexer.restOfLine(), " \t\r");
+                const s = try p.symbols.intern(text);
+                if (d == .@"error") return p.log.fail(hash.loc, "#error {s}", s);
+                p.log.note(.warning, hash.loc, "#warning {s}", s);
+            },
+            .pragma => {
+                const text = std.mem.trim(u8, o.lexer.restOfLine(), " \t\r");
+                const s = try p.symbols.intern(text);
+                const t = try p.pragma(p.symbols.text(s), hash);
+                p.finishLine();
+                if (t) |x| try p.emit(x);
+            },
+            .ident, .sccs => {},
+            else => unreachable,
+        }
+        p.finishLine();
+    }
+
+    fn lineDirective(p: *Preprocessor, first: Token) Error!void {
+        const at = p.args.len;
+        defer p.args.len = at;
+        _ = try p.args.add(first);
+        try p.restExpanded(false);
+        try p.setLine(p.args.from(at), first.loc);
+    }
+
+    fn setLine(p: *Preprocessor, ts: []const Token, loc: u32) Error!void {
+        const n = std.fmt.parseInt(i32, p.spelled(ts[0]), 10) catch return p.log.fail(loc, "#line needs a number", none);
+        const f = p.topFile();
+        // What is before stays as it was only for positions already turned into lines.
+        const real: i64 = @intCast(std.mem.count(u8, f.src[0..@min(loc - f.base, f.src.len)], "\n") + 2);
+        f.line_delta = @intCast(@as(i64, n) - real);
+        if (ts.len > 1 and ts[1].kind == .string_lit) {
+            const s = p.symbols.text(ts[1].sym);
+            f.name = try p.symbols.intern(s[1 .. s.len - 1]);
+        }
+    }
+
+    fn macroName(p: *Preprocessor) Error!Sym {
+        const t = try p.lexed();
+        if (t.kind != .ident) return p.log.fail(t.loc, "a macro's name is expected here", none);
+        if (t.sym == p.y.defined) return p.log.fail(t.loc, "'defined' is no macro name", none);
+        return t.sym;
+    }
+
+    fn define(p: *Preprocessor) Error!void {
+        const name = try p.macroName();
+        var m: Macro = .{ .name = name, .loc = p.here(), .body = p.bodies.len };
+        var params: [max_args]Sym = undefined;
+        var t = try p.lexed();
+        if (t.kind == .l_paren and !t.flags.space) {
+            m.func = true;
+            t = try p.lexed();
+            while (t.kind != .r_paren) {
+                if (m.params == max_args - 1 or m.variadic) return p.log.fail(t.loc, "bad parameter list of macro '{s}'", name);
+                if (t.kind == .ellipsis) {
+                    params[m.params] = p.y.va_args;
+                    m.variadic = true;
+                } else if (t.kind == .ident) {
+                    params[m.params] = t.sym;
+                } else return p.log.fail(t.loc, "bad parameter list of macro '{s}'", name);
+                m.params += 1;
+                t = try p.lexed();
+                // GNU: `name...`
+                if (t.kind == .ellipsis and !m.variadic) {
+                    m.variadic = true;
+                    t = try p.lexed();
+                }
+                if (t.kind == .comma) {
+                    t = try p.lexed();
+                    if (t.kind == .r_paren) return p.log.fail(t.loc, "bad parameter list of macro '{s}'", name);
+                } else if (t.kind != .r_paren) return p.log.fail(t.loc, "bad parameter list of macro '{s}'", name);
+            }
+            t = try p.lexed();
+        }
+        errdefer p.bodies.len = m.body;
+        var hash = false;
+        while (t.kind != .newline and t.kind != .eof) : (t = try p.lexed()) {
+            t.flags.bol = false;
+            if (m.func and t.kind == .ident) {
+                for (params[0..m.params], 0..) |x, k| if (x == t.sym) {
+                    t.kind = .macro_param;
+                    t.sym = @intCast(k);
+                    t.flags.stringize = hash;
+                    if (hash) {
+                        // The # goes.
+                        t.flags.space = p.bodies.at(p.bodies.len - 1).flags.space;
+                        p.bodies.len -= 1;
+                    }
+                    break;
+                };
+            }
+            if (hash and t.kind != .macro_param) return p.log.fail(t.loc, "'#' must stand before a parameter in macro '{s}'", name);
+            hash = m.func and t.kind == .hash;
+            _ = try p.bodies.add(t);
+        }
+        if (hash) return p.log.fail(t.loc, "'#' must stand before a parameter in macro '{s}'", name);
+        const body = p.bodies.from(m.body);
+        m.body_len = @intCast(body.len);
+        if (body.len != 0) {
+            body[0].flags.space = false;
+            if (body[0].kind == .hash_hash or body[body.len - 1].kind == .hash_hash) return p.log.fail(m.loc, "'##' cannot be first or last in macro '{s}'", name);
+        }
+        for (body, 0..) |*x, k| {
+            if (x.kind == .hash_hash) {
+                x.flags.raw = true;
+                if (body[k - 1].kind == .macro_param) body[k - 1].flags.raw = true;
+                if (body[k + 1].kind == .macro_param) body[k + 1].flags.raw = true;
+            }
+            if (x.kind == .ident and x.sym == p.y.va_opt) {
+                if (!m.variadic or k + 1 >= body.len or body[k + 1].kind != .l_paren or vaOptEnd(body, k) == body.len) {
+                    return p.log.fail(m.loc, "bad __VA_OPT__ in macro '{s}'", name);
+                }
+            }
+        }
+        if (!m.func) for (body) |x| {
+            if (x.kind == .hash_hash) return p.pasteInObject(m, name);
+        };
+        const e = p.symbols.list.at(name);
+        if (e.macro != none) {
+            const old = p.macros.at(e.macro);
+            if (old.special != .no) return p.log.fail(m.loc, "macro '{s}' cannot be redefined", name);
+            if (!p.sameMacro(old.*, m) and !p.topFile().system) p.log.note(.warning, m.loc, "macro '{s}' redefined", name);
+        }
+        e.macro = try p.macros.add(m);
+    }
+
+    /// An object-like macro with `##`: joined once, here.
+    fn pasteInObject(p: *Preprocessor, m: Macro, name: Sym) Error!void {
+        const at = p.work.len;
+        defer p.work.len = at;
+        const argv: [max_args]Arg = undefined;
+        try p.replace(p.bodies.items[m.body..][0..m.body_len], &argv, 0, .{ .kind = .ident, .sym = name, .loc = m.loc });
+        const r = p.work.from(at);
+        @memcpy(p.bodies.items[m.body..][0..r.len], r);
+        p.bodies.len = m.body + @as(u32, @intCast(r.len));
+        var x = m;
+        x.body_len = @intCast(r.len);
+        p.symbols.list.at(name).macro = try p.macros.add(x);
+    }
+
+    fn sameMacro(p: *const Preprocessor, a: Macro, b: Macro) bool {
+        if (a.func != b.func or a.params != b.params or a.variadic != b.variadic or a.body_len != b.body_len) return false;
+        for (p.bodies.items[a.body..][0..a.body_len], p.bodies.items[b.body..][0..b.body_len]) |x, y| {
+            if (x.kind != y.kind or x.sym != y.sym or x.flags.stringize != y.flags.stringize) return false;
+        }
+        return true;
+    }
+
+    /// A pragma the parser must see becomes a token.
+    fn pragma(p: *Preprocessor, text: []const u8, at: Token) Error!?Token {
+        var l: lex.Lexer = .init(text);
+        const first = wordOf(&l);
+        const eql = std.mem.eql;
+        if (eql(u8, first, "once")) {
+            p.loaded.at(p.symbols.list.at(p.topFile().path).file).once = true;
+            return null;
+        }
+        if (eql(u8, first, "push_macro") or eql(u8, first, "pop_macro")) {
+            _ = l.next();
+            const s = l.next();
+            const quoted = text[s.start..s.end];
+            if (s.kind != .string_lit or quoted.len < 3) return p.log.fail(at.loc, "#pragma {s} needs (\"name\")", try p.symbols.intern(first));
+            const name = try p.symbols.intern(quoted[1 .. quoted.len - 1]);
+            const e = p.symbols.list.at(name);
+            if (first[1] == 'u') {
+                _ = try p.saved.add(.{ name, e.macro });
+                return null;
+            }
+            var i = p.saved.len;
+            while (i > 0) {
+                i -= 1;
+                if (p.saved.at(i)[0] != name) continue;
+                e.macro = p.saved.at(i)[1];
+                const rest = p.saved.from(i);
+                std.mem.copyForwards([2]u32, rest[0 .. rest.len - 1], rest[1..]);
+                p.saved.len -= 1;
+                break;
+            }
+            return null;
+        }
+        if (eql(u8, first, "GCC") or eql(u8, first, "clang")) {
+            const second = wordOf(&l);
+            if (eql(u8, second, "system_header")) {
+                p.topFile().system = true;
+                return null;
+            }
+            if (eql(u8, second, "poison")) return p.log.fail(at.loc, "#pragma {s} poison is not supported", try p.symbols.intern(first));
+            if (eql(u8, second, "error")) return p.log.fail(at.loc, "#pragma {s}", try p.symbols.intern(text));
+            if (eql(u8, second, "visibility") or eql(u8, second, "attribute")) return try p.pragmaToken(text, at);
+            // diagnostic, optimize hints, loop, unroll, ivdep, assume_nonnull ...
+            return null;
+        }
+        if (eql(u8, first, "comment")) {
+            _ = l.next();
+            if (!eql(u8, wordOf(&l), "lib")) return null;
+            _ = l.next();
+            const s = l.next();
+            if (s.kind == .string_lit and s.end - s.start > 2) _ = try p.libs.add(try p.symbols.intern(text[s.start + 1 .. s.end - 1]));
+            return null;
+        }
+        for ([_][]const u8{ "pack", "weak", "redefine_extname", "section", "init_seg" }) |w| {
+            if (eql(u8, first, w)) return try p.pragmaToken(text, at);
+        }
+        // As the standard says, an unknown pragma does nothing.
+        return null;
+    }
+
+    fn wordOf(l: *lex.Lexer) []const u8 {
+        const t = l.next();
+        return if (t.kind == .ident) l.src[t.start..t.end] else "";
+    }
+
+    fn pragmaToken(p: *Preprocessor, text: []const u8, at: Token) Error!Token {
+        return .{ .kind = .pragma, .flags = at.flags, .sym = try p.symbols.intern(text), .loc = at.loc };
+    }
+
+    // ---- #if ----
+
+    const Value = struct { v: u64, unsigned: bool = false };
+
+    fn condition(p: *Preprocessor, loc: u32) Error!bool {
+        const at = p.args.len;
+        defer p.args.len = at;
+        try p.restExpanded(true);
+        var i = at;
+        const v = try p.conditional(&i, loc, true);
+        if (i != p.args.len) return p.log.fail(loc, "unexpected text after the condition", none);
+        return v.v != 0;
+    }
+
+    fn token(p: *const Preprocessor, i: u32) Kind {
+        return if (i < p.args.len) p.args.at(i).kind else .newline;
+    }
+
+    /// `active`: false in an operand that is not evaluated.
+    fn conditional(p: *Preprocessor, i: *u32, loc: u32, active: bool) Error!Value {
+        const c = try p.binary(i, loc, 0, active);
+        if (p.token(i.*) != .question) return c;
+        i.* += 1;
+        const x = try p.conditional(i, loc, active and c.v != 0);
+        if (p.token(i.*) != .colon) return p.log.fail(loc, "'?' without ':' in the condition", none);
+        i.* += 1;
+        const y = try p.conditional(i, loc, active and c.v == 0);
+        return .{ .v = if (c.v != 0) x.v else y.v, .unsigned = x.unsigned or y.unsigned };
+    }
+
+    fn level(k: Kind) u8 {
+        return switch (k) {
+            .pipe_pipe => 1,
+            .amp_amp => 2,
+            .pipe => 3,
+            .caret => 4,
+            .amp => 5,
+            .equal_equal, .bang_equal => 6,
+            .less, .greater, .less_equal, .greater_equal => 7,
+            .less_less, .greater_greater => 8,
+            .plus, .minus => 9,
+            .star, .slash, .percent => 10,
+            else => 0,
+        };
+    }
+
+    fn binary(p: *Preprocessor, i: *u32, loc: u32, min: u8, active: bool) Error!Value {
+        var x = try p.unary(i, loc, active);
+        while (true) {
+            const op = p.token(i.*);
+            const l = level(op);
+            if (l == 0 or l <= min) return x;
+            i.* += 1;
+            const go = active and !(op == .pipe_pipe and x.v != 0) and !(op == .amp_amp and x.v == 0);
+            const y = try p.binary(i, loc, l, go);
+            const uns = x.unsigned or y.unsigned;
+            const sx: i64 = @bitCast(x.v);
+            const sy: i64 = @bitCast(y.v);
+            var r: Value = .{ .v = 0, .unsigned = uns };
+            switch (op) {
+                .pipe_pipe, .amp_amp, .equal_equal, .bang_equal, .less, .greater, .less_equal, .greater_equal => {
+                    r.unsigned = false;
+                    r.v = @intFromBool(switch (op) {
+                        .pipe_pipe => x.v != 0 or y.v != 0,
+                        .amp_amp => x.v != 0 and y.v != 0,
+                        .equal_equal => x.v == y.v,
+                        .bang_equal => x.v != y.v,
+                        .less => if (uns) x.v < y.v else sx < sy,
+                        .greater => if (uns) x.v > y.v else sx > sy,
+                        .less_equal => if (uns) x.v <= y.v else sx <= sy,
+                        else => if (uns) x.v >= y.v else sx >= sy,
+                    });
+                },
+                .pipe => r.v = x.v | y.v,
+                .caret => r.v = x.v ^ y.v,
+                .amp => r.v = x.v & y.v,
+                .plus => r.v = x.v +% y.v,
+                .minus => r.v = x.v -% y.v,
+                .star => r.v = x.v *% y.v,
+                .less_less, .greater_greater => {
+                    r.unsigned = x.unsigned;
+                    const n: u6 = @truncate(y.v);
+                    r.v = if (op == .less_less) x.v << n else if (x.unsigned) x.v >> n else @bitCast(sx >> n);
+                },
+                .slash, .percent => {
+                    if (y.v == 0) {
+                        if (go) return p.log.fail(loc, "division by zero in the condition", none);
+                    } else if (uns) {
+                        r.v = if (op == .slash) x.v / y.v else x.v % y.v;
+                    } else if (sy == -1) {
+                        r.v = if (op == .slash) 0 -% x.v else 0;
+                    } else r.v = @bitCast(if (op == .slash) @divTrunc(sx, sy) else @rem(sx, sy));
+                },
+                else => unreachable,
+            }
+            x = r;
+        }
+    }
+
+    fn unary(p: *Preprocessor, i: *u32, loc: u32, active: bool) Error!Value {
+        const k = p.token(i.*);
+        const at = i.*;
+        i.* += 1;
+        switch (k) {
+            .plus => return p.unary(i, loc, active),
+            .minus => {
+                const x = try p.unary(i, loc, active);
+                return .{ .v = 0 -% x.v, .unsigned = x.unsigned };
+            },
+            .tilde => {
+                const x = try p.unary(i, loc, active);
+                return .{ .v = ~x.v, .unsigned = x.unsigned };
+            },
+            .bang => return .{ .v = @intFromBool((try p.unary(i, loc, active)).v == 0) },
+            .l_paren => {
+                const x = try p.conditional(i, loc, active);
+                if (p.token(i.*) != .r_paren) return p.log.fail(loc, "')' is missing in the condition", none);
+                i.* += 1;
+                return x;
+            },
+            .number => {
+                const n = literal.number(p.symbols.text(p.args.at(at).sym), 64) catch return p.log.fail(loc, "bad number '{s}' in the condition", p.args.at(at).sym);
+                if (n.float or n.suffix.len != 0 or n.int > std.math.maxInt(u64)) return p.log.fail(loc, "bad number '{s}' in the condition", p.args.at(at).sym);
+                const v: u64 = @intCast(n.int);
+                return .{ .v = v, .unsigned = n.unsigned or (v >> 63) != 0 };
+            },
+            .char_lit => {
+                const t = literal.split(p.symbols.text(p.args.at(at).sym)) catch return p.log.fail(loc, "bad character in the condition", none);
+                var multi = false;
+                const v = literal.character(t, 4, &multi) catch return p.log.fail(loc, "bad character in the condition", none);
+                if (t.encoding == .char and !multi and v >= 0x80 and !p.options.features.char_unsigned) return .{ .v = @as(u64, v) | 0xffff_ffff_ffff_ff00 };
+                return .{ .v = v };
+            },
+            .ident => {
+                // `true` is 1; every other name that is left is 0.
+                const name = p.args.at(at).sym;
+                if (p.symbols.list.at(name).kind == .kw_true) return .{ .v = 1 };
+                if (p.token(i.*) == .l_paren) return p.log.fail(loc, "'{s}' is no macro that takes arguments", name);
+                return .{ .v = 0 };
+            },
+            else => return p.log.fail(loc, "a value is missing in the condition", none),
+        }
+    }
+};

@@ -32,7 +32,7 @@ pub const Op = enum(u8) {
     eor,
     cmp,
     tst,
-    add_ext, // a may be sp
+    add_ext, // d <- a + (b << shift), b as `ext` says and shift at most 4; a may be sp
     madd, // d <- c + a * b
     msub, // d <- c - a * b
     smull, // 32 x 32 -> 64
@@ -52,7 +52,8 @@ pub const Op = enum(u8) {
     rev,
     csel, // cc ? a : b
     csinc, // cc ? a : b + 1
-    // memory: [a + (b << shift) + imm]; ty: what is there, from: the register for signed loads
+    // memory: [a + (b << shift) + imm], b as `ext` says; ty: what is there, from: the register
+    // for signed loads
     ldr,
     ldrs,
     str,
@@ -60,6 +61,10 @@ pub const Op = enum(u8) {
     stp,
     stp_pre, // a += imm first
     ldp_post, // a += imm afterwards
+    ldr_pre, // a += imm first; d is not a
+    str_pre,
+    ldr_post, // a += imm afterwards; d is not a
+    str_post,
     ldar,
     stlr,
     // Of the next five, imm 1 is the relaxed form, which orders nothing else.
@@ -79,6 +84,10 @@ pub const Op = enum(u8) {
     bl,
     blr,
     ret,
+    /// A jump to the symbol aux, which the caller writes as it writes `bl`.
+    tail,
+    br,
+    adr, // d <- the address of this instruction, plus imm
     brk,
     /// d <- the address of symbol aux, plus imm. The caller of this library writes it.
     sym,
@@ -114,6 +123,14 @@ pub const Op = enum(u8) {
     vshl,
     vshr,
     vsar,
+    vsmin,
+    vsmax,
+    vumin,
+    vumax,
+    vcmeq, // all bits of each lane where a op b, else none
+    vcmgt,
+    fcmeq,
+    fcmge,
     dup, // from a general register
     dup_lane, // lane imm of a, everywhere
     lane, // lane imm of a, alone
@@ -125,6 +142,8 @@ pub const Op = enum(u8) {
 
 pub const Cond = enum(u4) { eq, ne, cs, cc, mi, pl, vs, vc, hi, ls, ge, lt, gt, le, al, nv };
 pub const Shift = enum(u2) { lsl, lsr, asr, ror };
+/// Of an index: all 64 bits, or the lower 32 without or with their sign.
+pub const Ext = enum { none, uxtw, sxtw };
 
 pub const M = struct {
     op: Op,
@@ -133,6 +152,7 @@ pub const M = struct {
     cc: Cond = .al,
     sh: Shift = .lsl,
     shift: u8 = 0,
+    ext: Ext = .none,
     d: u8 = zr,
     a: u8 = zr,
     b: u8 = zr,
@@ -252,6 +272,11 @@ pub fn encode(m: M, to: i64) error{Unsupported}!u32 {
     const sf: u32 = if (x) 1 << 31 else 0;
     const cc = field(@backingInt(m.cc), 12);
     const sh = field(@backingInt(m.sh), 22) | field(m.shift, 10);
+    const ext: u32 = switch (m.ext) {
+        .none => 0x6000,
+        .uxtw => 0x4000,
+        .sxtw => 0xc000,
+    };
     const dbl: u32 = if (m.ty.elem() == .f64) 1 << 22 else 0;
     const imm: u32 = @truncate(@as(u64, @bitCast(m.imm)));
     const v = m.ty.isVec();
@@ -288,7 +313,7 @@ pub fn encode(m: M, to: i64) error{Unsupported}!u32 {
         .orn => sf | 0x2a200000 | sh | dab,
         .eor => sf | 0x4a000000 | sh | dab,
         .tst => sf | 0x6a000000 | sh | dab,
-        .add_ext => 0x8b206000 | dab,
+        .add_ext => if (m.shift > 4) return error.Unsupported else 0x8b200000 | ext | field(m.shift, 10) | dab,
         .madd => sf | 0x1b000000 | c | dab,
         .msub => sf | 0x1b008000 | c | dab,
         .smull => 0x9b207c00 | dab,
@@ -307,15 +332,24 @@ pub fn encode(m: M, to: i64) error{Unsupported}!u32 {
         .rev => (if (x) @as(u32, 0xdac00c00) else 0x5ac00800) | a | d,
         .csel => sf | 0x1a800000 | cc | dab,
         .csinc => sf | 0x1a800400 | cc | dab,
-        .ldr, .ldrs, .str => blk: {
+        .ldr, .ldrs, .str, .ldr_pre, .str_pre, .ldr_post, .str_post => blk: {
             const fp = m.ty.isSse();
             const size = m.ty.size();
             const l2: u32 = @ctz(size);
-            const opc: u32 = if (size == 16) (if (m.op == .str) 2 else 3) else if (m.op == .str) 0 else if (m.op == .ldr) 1 else if (m.from == .i64) 2 else 3;
+            const save = m.op == .str or m.op == .str_pre or m.op == .str_post;
+            const opc: u32 = if (size == 16) (if (save) 2 else 3) else if (save) 0 else if (m.op != .ldrs) 1 else if (m.from == .i64) 2 else 3;
             const top = field(l2 & 3, 30) | (if (fp) @as(u32, 1 << 26) else 0) | field(opc, 22) | a | d;
+            switch (m.op) {
+                .ldr, .ldrs, .str => {},
+                else => |op| {
+                    if (m.d == m.a) return error.Unsupported;
+                    const pre = op == .ldr_pre or op == .str_pre;
+                    break :blk top | @as(u32, if (pre) 0x38000c00 else 0x38000400) | field(try signed(m.imm, 9), 12);
+                },
+            }
             if (m.b != zr) {
                 if (m.imm != 0 or (m.shift != 0 and m.shift != l2)) return error.Unsupported;
-                break :blk top | 0x38206800 | (if (m.shift != 0) @as(u32, 1 << 12) else 0) | b;
+                break :blk top | 0x38200800 | ext | (if (m.shift != 0) @as(u32, 1 << 12) else 0) | b;
             }
             if (m.imm >= 0 and @rem(m.imm, size) == 0 and @divExact(m.imm, size) < 4096) break :blk top | 0x39000000 | field(imm / size, 10);
             break :blk top | 0x38000000 | field(try signed(m.imm, 9), 12);
@@ -347,6 +381,12 @@ pub fn encode(m: M, to: i64) error{Unsupported}!u32 {
         .cbnz => sf | 0x35000000 | field(try signed(to, 19), 5) | field(m.a & 31, 0),
         .tbz, .tbnz => @as(u32, if (m.op == .tbz) 0x36000000 else 0x37000000) | field(imm >> 5, 31) | field(imm & 31, 19) | field(try signed(to, 14), 5) | (m.a & 31),
         .bl => 0x94000000,
+        .tail => 0x14000000,
+        .br => 0xd61f0000 | a,
+        .adr => blk: {
+            const far = try signed(m.imm, 21);
+            break :blk 0x10000000 | field(far & 3, 29) | field(far >> 2, 5) | d;
+        },
         .blr => 0xd63f0000 | a,
         .ret => 0xd65f03c0,
         .brk => 0xd4200000 | field(imm & 0xffff, 5),
@@ -384,6 +424,16 @@ pub fn encode(m: M, to: i64) error{Unsupported}!u32 {
         .vand => 0x4e201c00 | dab,
         .vorr => 0x4ea01c00 | dab,
         .veor => 0x6e201c00 | dab,
+        .vsmin, .vsmax, .vumin, .vumax => if (lg == 3) error.Unsupported else @as(u32, switch (m.op) {
+            .vsmin => 0x4e206c00,
+            .vsmax => 0x4e206400,
+            .vumin => 0x6e206c00,
+            else => 0x6e206400,
+        }) | field(lg, 22) | dab,
+        .vcmeq => 0x6e208c00 | field(lg, 22) | dab,
+        .vcmgt => 0x4e203400 | field(lg, 22) | dab,
+        .fcmeq => 0x4e20e400 | dbl | dab,
+        .fcmge => 0x6e20e400 | dbl | dab,
         .vshl => 0x4f005400 | field(m.ty.elem().bits() + imm, 16) | a | d,
         .vshr => 0x6f000400 | field(2 * m.ty.elem().bits() - imm, 16) | a | d,
         .vsar => 0x4f000400 | field(2 * m.ty.elem().bits() - imm, 16) | a | d,
@@ -425,9 +475,23 @@ test "words" {
         .{ .{ .op = .ldp_post, .d = 29, .c = 30, .a = sp, .imm = 16 }, 0xa8c17bfd },
         .{ .{ .op = .ldr, .ty = .i32, .d = 0, .a = 1, .imm = 4 }, 0xb9400420 },
         .{ .{ .op = .ldr, .d = 0, .a = 1, .b = 2, .shift = 3 }, 0xf8627820 },
+        .{ .{ .op = .ldr, .d = 0, .a = 1, .b = 2, .shift = 3, .ext = .uxtw }, 0xf8625820 },
+        .{ .{ .op = .str, .ty = .i32, .d = 0, .a = 1, .b = 2, .ext = .sxtw }, 0xb822c820 },
+        .{ .{ .op = .add_ext, .d = 0, .a = 1, .b = 2, .shift = 3, .ext = .uxtw }, 0x8b224c20 },
+        .{ .{ .op = .ldr_post, .d = 0, .a = 1, .imm = 8 }, 0xf8408420 },
+        .{ .{ .op = .str_pre, .ty = .i32, .d = 0, .a = 1, .imm = -4 }, 0xb81fcc20 },
         .{ .{ .op = .madd, .ty = .i32, .d = 0, .a = 0, .b = 1 }, 0x1b017c00 },
         .{ .{ .op = .and_imm, .ty = .i32, .d = 0, .a = 0, .imm = 0xff }, 0x12001c00 },
         .{ .{ .op = .ret }, 0xd65f03c0 },
+        .{ .{ .op = .vsmax, .ty = .v4i32, .d = 32, .a = 33, .b = 34 }, 0x4ea26420 },
+        .{ .{ .op = .vumin, .ty = .v16i8, .d = 32, .a = 33, .b = 34 }, 0x6e226c20 },
+        .{ .{ .op = .vcmeq, .ty = .v2i64, .d = 32, .a = 33, .b = 34 }, 0x6ee28c20 },
+        .{ .{ .op = .vcmgt, .ty = .v8i16, .d = 32, .a = 33, .b = 34 }, 0x4e623420 },
+        .{ .{ .op = .fcmeq, .ty = .v4f32, .d = 32, .a = 33, .b = 34 }, 0x4e22e420 },
+        .{ .{ .op = .fcmge, .ty = .v2f64, .d = 32, .a = 33, .b = 34 }, 0x6e62e420 },
+        .{ .{ .op = .br, .a = 16 }, 0xd61f0200 },
+        .{ .{ .op = .tail }, 0x14000000 },
+        .{ .{ .op = .adr, .d = 16, .imm = 12 }, 0x10000070 },
     };
     for (t) |x| try std.testing.expectEqual(x[1], try encode(x[0], 0));
 }

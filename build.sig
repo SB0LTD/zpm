@@ -779,6 +779,22 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // The optimizing code generator of the Sig compiler (docs/OPT.md).
     _ = try ctx.addModule("opt", "src/opt/opt.sig");
     _ = try addTest(ctx, test_all, "test-opt", "src/opt/opt.sig", &.{});
+    // Static libraries and stub shared objects, also for the Sig compiler.
+    _ = try ctx.addModule("archive", "src/archive/archive.sig");
+    _ = try addTest(ctx, test_all, "test-archive", "src/archive/archive.sig", &.{});
+
+    // PDB files, for the Windows programs of the Sig compiler (docs/PDB.md).
+    _ = try ctx.addModule("pdb", "src/pdb/pdb.sig");
+    _ = try addTest(ctx, test_all, "test-pdb", "src/pdb/pdb.sig", &.{});
+    // The assembler of the Sig compiler: x86, ARM64 and RISC-V to ELF, COFF and Mach-O.
+    const assembler_module = try ctx.addModule("assembler", "src/assembler/assembler.sig");
+    try wire(ctx, assembler_module, "opt", "src/opt/opt.sig");
+    _ = try addTest(ctx, test_all, "test-assembler", "src/assembler/assembler.sig", &.{importEntry("opt", "src/opt/opt.sig")});
+    // The C++ front end (docs/CXX.md).
+    const cxx_module = try ctx.addModule("cxx", "src/cxx/cxx.sig");
+    try wire(ctx, cxx_module, "opt", "src/opt/opt.sig");
+    try wire(ctx, cxx_module, "assembler", "src/assembler/assembler.sig");
+    _ = try addTest(ctx, test_all, "test-cxx", "src/cxx/cxx.sig", &.{ importEntry("opt", "src/opt/opt.sig"), importEntry("assembler", "src/assembler/assembler.sig") });
 
     // compress.sig is the root; lzfse.sig imports lzvn.sig by relative path.
     _ = try ctx.addModule("compress", "src/compress/compress.sig");

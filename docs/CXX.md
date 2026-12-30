@@ -1,0 +1,247 @@
+# cxx: a C++ front end
+
+`src/cxx/` reads C++, checks it and makes functions of the optimizer (`src/opt/ir.sig`), so that the Sig compiler can compile C++ without
+Clang. It allocates nothing: the caller gives one block of memory (`base.Arena`), lists have a fixed
+capacity, things refer to each other by index, and `error.NoSpace` says that more memory is needed.
+
+**State:** the front end, constants of classes, and code for functions, objects, virtual functions, type
+information, exceptions, thread_local variables, arguments behind `...` and atomic operations are there. What the table at the end lists is not.
+
+## What it must be able to do
+
+The C++ that Sig ships (`lib/libcxx`, `lib/libcxxabi`, `lib/libunwind`, `lib/libtsan`: 1690 files,
+391,000 lines) and ordinary C++17/20 programs, with exceptions and RTTI, first for the Itanium ABI
+(Linux, macOS, MinGW). libc++ is built as C++26 and asks for a compiler that says it is Clang 21.
+
+How often these libraries use a feature (matching lines; include, src of libc++, then the others):
+
+| Feature | libcxx include | libcxx src | libcxxabi | libunwind | libtsan |
+|---|---|---|---|---|---|
+| `template` | 14884 | 202 | 190 | 125 | 279 |
+| `constexpr` | 12390 | 170 | 40 | 36 | 199 |
+| `noexcept` | 4520 | 373 | 67 | 0 | 3 |
+| alias declarations | 2685 | 55 | 17 | 0 | 62 |
+| specializations | 2124 | 76 | 5 | 0 | 23 |
+| `requires` / `concept` | 2015 / 445 | 15 | 14 | 7 | 24 |
+| `enable_if`, `void_t` | 1540 | | | | |
+| `friend` | 1212 | 1 | 3 | 0 | 14 |
+| `#pragma`, `_Pragma` | 1098 | 21 | 26 | 8 | 58 |
+| `__has_*` | 791 | 27 | 41 | 30 | 42 |
+| `if constexpr` | 713 | 38 | | | |
+| `decltype` | 668 | 15 | 15 | 3 | 31 |
+| lambdas | 432 | 40 | 16 | 1 | 45 |
+| `virtual` | 304 | 19 | 70 | 53 | 88 |
+| `<=>` | 243 | 5 | 1 | 0 | 2 |
+| fold expressions | 217 | 8 | 4 | 10 | 135 |
+| `explicit(bool)` | 177 | 2 | | | |
+| deduction guides | 158 | | | | |
+| `throw` / `try` | 109 / 91 | 20 / 19 | 48 / 16 | 6 / 1 | 2 / 34 |
+| pointers to members | 75 | 0 | 5 | 0 | 18 |
+| explicit object parameter | 53 | 4 | 5 | 2 | 3 |
+| structured bindings | 38 | 1 | 0 | 0 | 2 |
+| `typeid` / `dynamic_cast` | 27 / 6 | 5 / 3 | 12 / 73 | | |
+| coroutines | 13 | 0 | 1 | | |
+| inline assembly | 3 | 5 | 1 | 21 | 326 |
+| `if consteval` | 2 | | | | |
+| modules | 0 | | | | |
+
+So templates, constant evaluation and constraints come before everything else. The easiest library to
+finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/src, libtsan.
+
+## Files, from the bottom up
+
+| File | What it does |
+|---|---|
+| `base.sig` | arena, lists, symbols, messages |
+| `lex.sig`, `literal.sig` | tokens; values of numbers, characters and strings |
+| `features.sig`, `target.sig` | answers for `__has_*`, traits, built-in functions; sizes and predefined macros of a machine |
+| `pp.sig` | the preprocessor: macros, includes, conditions, pragmas |
+| `types.sig` | types, each stored once, so equal types have equal numbers |
+| `unit.sig` | declarations, scopes, trees and the table of template instances |
+| `layout.sig` | sizes, offsets, bases, vtable pointers (Itanium ABI) |
+| `mangle.sig` | names in object files (Itanium ABI) |
+| `lookup.sig` | names in scopes, classes, by using-directives and by arguments |
+| `parser.sig` | place in the tokens, going back, names, template argument lists, packs |
+| `decl.sig`, `class.sig`, `stmt.sig`, `expr.sig` | the grammar, by its chapters |
+| `check.sig` | types and conversions of a tree once it is read; initialization, returns, loops over ranges |
+| `convert.sig` | conversion sequences, overload resolution, constructors, aggregates |
+| `constant.sig` | values of constant expressions |
+| `memory.sig` | in constants: memory of `new`, whole objects and their virtual bases, `__builtin_bit_cast` |
+| `dealloc.sig` | which `operator delete` of a class is used |
+| `template.sig`, `deduce.sig`, `traits.sig` | instances; deduction and partial order; traits, constraints, concepts |
+| `constraints.sig` | which of two constraints says more |
+| `guides.sig` | arguments of class templates found from an initializer, deduction guides |
+| `compare.sig` | `<=>` of numbers and pointers, comparisons by `= default`, `a ?: b` |
+| `bindings.sig` | structured bindings: arrays, classes, tuples |
+| `builtins.sig` | the built-in functions that C has too, `__builtin_offsetof`, bits of integers |
+| `overflow.sig` | `__builtin_add_overflow` and its two siblings |
+| `lambda.sig` | lambdas and their captures |
+| `coroutine.sig` | which calls `co_await`, `co_yield`, `co_return` and the start of a coroutine stand for |
+| `vtable.sig` | what is in vtables and VTTs, thunks, key functions |
+| `module.sig` | what one file defines: names, linkage, sections, data, the queue of functions |
+| `tables.sig` | data of vtables, VTTs and type information |
+| `lower.sig` | one function: types of the machine, calls by the ABI, variables, cleanups |
+| `arith.sig` | arithmetic and conversions |
+| `gen_expr.sig`, `gen_stmt.sig` | code for expressions and statements |
+| `gen_coroutine.sig` | the function that starts a coroutine, its body, and the frame |
+| `gen_object.sig` | constructors, destructors, copies, `new`, `delete`, static variables |
+| `gen_virtual.sig` | virtual calls and bases, thunks, `typeid`, `dynamic_cast` |
+| `gen_unwind.sig` | `throw`, `try`, landing pads, what an exception destroys |
+| `landing.sig` | the tables of the personality function, as text |
+| `debug.sig` | DWARF 4 as text: lines, types, functions, variables |
+| `variadic.sig` | `va_list`, `va_start`, `va_arg`, `va_copy`: checks and code |
+| `atomics.sig` | `_Atomic(T)` and the built-in functions `__c11_atomic_`, `__atomic_`, `__sync_`: checks and code |
+| `vectors.sig` | vectors of GCC and Clang and `_Complex`: conversions, operators, built-in functions, and their code |
+| `inline_asm.sig` | `asm` in and outside of functions: constraints, registers, the text for `src/assembler` |
+
+Use: `pp.Preprocessor.run`, `unit.Unit.init` with its tokens, `parser.Parser.init`,
+`decl.translationUnit`. The program is good when `log.errors` is 0; `parse_test.sig` shows it. Then
+`module.Module.init` and `run(backend)`: the backend gets every function (`function`) and piece of data
+(`object`), and prints or keeps it. `run_test.sig` has one that runs the code; the compiler's is
+`src/cfront/cpp.sig` in the Sig repository.
+
+## Decisions
+
+**An own preprocessor.** The C lane keeps Aro. Aro's preprocessor allocates everywhere and has no C++ mode:
+no raw strings, literal suffixes of the program, `<=>`, `->*`, `::`, alternative words. To change that means
+most of its 6600 lines. `pp.sig` and `lex.sig` are 2100, and give the parser a plain array of tokens, which
+going back and templates need. Macros, `__has_*`, `_Pragma`, `push_macro`, `#pragma pack` and
+`system_header` are there; diagnostics pragmas are skipped.
+
+**Going back.** Where C++ is ambiguous the parser reads one way with messages off, looks at what it got, and
+returns to a saved place (`Parser.mark`, `back`). What can be a declaration is one, what can be a function
+is one.
+
+**Templates are text.** A template is kept as a range of tokens. An instance is made by reading them again in
+a scope where the parameters are aliases, constants or packs that are known. So there is one parser and one
+checker, not a second pass over dependent trees. What follows from that:
+
+- Dependent types exist only where something must be compared or deduced: signatures of function
+  templates and arguments of partial specializations.
+- Classes declared in an instance of a class template are only stepped over (`Class.later`) and defined when
+  somebody needs them ([temp.inst]): their members can have the type of the class around them.
+- What could be a type or an expression is read more than once. `Parser.names` remembers the names read last,
+  with what they meant, so that nested template arguments are not read twice for every level.
+- Names of a template's own surroundings are looked up again for an instance. `Template.seen_until` hides
+  what was declared later in namespaces; lookup by arguments sees everything, as it must.
+- An expansion reads its pattern once for every element.
+- Substitution that fails is a read with messages off. Errors in the body of a class or function are errors.
+- Mistakes in a template that is never used are not reported.
+
+**Nothing unsupported passes.** A message with "not supported" that comes up in a quiet read is counted. If the
+program then goes another way because of it (another overload, a trait that says no), `Log.blame` makes it a
+real error at its place.
+
+**The tree after checking** (more at the top of `check.sig`): the type of an expression is never a reference,
+its category says that; every read of a value and every conversion is a `cast`; overloaded operators are
+calls; calls have all arguments, default ones included; objects are made by `construct` with their
+constructor, or with one value for every base and field; temporaries are `materialize`; a lambda is its
+class and the values of its fields.
+
+**Exceptions.** A call that an exception may leave with something to do here ends its block with `invoke`
+(`src/opt/ir.sig`): successor 1 is its landing pad, `aux` an action (which types are caught, whether something is
+destroyed). `Module.cleanups` is one stack for all ways out; entries for parts of unfinished objects, memory of
+`new` and `try` itself matter to exceptions only. Each entry has at most one piece of code for exceptions, which goes on to
+the entry below. The backend puts labels around those calls and has `landing.write` make the table. The
+personality functions are those of the C++ library: `__gxx_personality_v0`, and `__gxx_personality_seh0` on
+Windows. Functions that must not throw leave calls out of the table, which ends the program.
+
+**thread_local variables** that need code are reached through a function that has them begin (`_ZTW...`), as the ABI
+says; `_ZTH...` exists where a file has something to do for them. All of a file begin when a thread first uses one of
+them, those of templates and inline ones each alone, those of functions at their declaration. `constinit` and `__thread`
+promise that there is no code. More at the top of `module.sig`.
+
+**Atomic operations** on 1, 2, 4 and 8 bytes are instructions, all others calls of `__atomic_load`, `__atomic_store`,
+`__atomic_exchange` and `__atomic_compare_exchange`; `__atomic_always_lock_free` says the same. All are sequentially
+consistent, except relaxed and release stores. An `_Atomic` class of at most 16 bytes is as large as a power of two, and
+the bytes behind its value are zero. `++x` and `x += 1` of an `_Atomic` object are one step and give the new value, not
+the variable: reading it again could give what somebody else wrote.
+
+**Vectors and `_Complex`** stay in memory between operations, and a vector is worked on element by element; joining them
+is left to the optimizer. Integers in vectors wrap around. A vector of bool (`ext_vector_type`) has one bit for each
+element. The product of complex numbers is computed in place and by `__muldc3` only when both halves are no numbers;
+quotients come from `__divdc3`. Static variables of these types with a value get it when the program starts.
+
+**Inline assembly**: the operands get registers in `inline_asm.sig`, the text is filled in by `assembler.inline_asm.expand`,
+and the function has one step that reads and writes these registers. Without operands the text goes out as it is.
+
+**Coroutines** are two functions and a frame. The function itself takes the memory, copies the parameters, makes the
+promise and the result, and calls the body, `void body(void *frame)`. The body is lowered as every function is; then
+`gen_coroutine.move` puts its slots and all values that are needed after a stop into the frame, and a number there says
+where it goes on. The first two words of the frame (go on, destroy) and the place of the promise are those of other
+compilers, so handles can be shared with their objects. Destroying goes on with the body, which sees a flag and leaves
+all blocks. The body is compiled first: only then its frame has a size. Going on with another coroutine
+(`await_suspend` that returns a handle) is a jump on x86, ARM, RISC-V and LoongArch; elsewhere it is a call, and a long
+chain needs stack. All variables are in the frame, also those that no stop separates, and the memory is always taken:
+both could be better. Refused: more alignment than `new` gives, `alloca`, and a function
+in which only a branch that `if constexpr` leaves out has one of the three words.
+
+## What is an error, and what is not right yet
+
+Errors that say "not supported": modules, an assignment or a conversion function whose object is a parameter, class
+template arguments found through an alias template that fixes some of the arguments of its class, constant variables as
+arguments for parameters that are references, objects with an unnamed union or with addresses of parts as template
+arguments, atomic arithmetic by built-in functions on more than 8 bytes, elements of vectors named `.x`, `vector_size`
+that depends on a template parameter, `__builtin_reduce_` of floats, the `__builtin_ia32_` functions, `asm goto`, operands
+of `asm` on the x87 stack or in two registers, flags as outputs, default arguments in more than two declarations of a
+function template, compound literals of arrays, thunks of variadic functions, lists for classes with virtual bases,
+arithmetic on `_Float16`. In constants: `_Atomic` classes.
+
+**`consteval`**: `gen_expr.immediate` computes such a call when the code around it is made, and writes down the result; an
+object is copied from a constant. When it is no constant, the error says which rule was broken and names the call. Inside
+of functions that become consteval themselves (lambdas, defaulted functions, instances of constexpr templates) it is an
+ordinary call. A function that is never compiled is not checked.
+
+**Memory in constants** has its cells at the end of the room of `Parser.cells`, because it outlives the variables of the
+function that asked for it. All of it must be given back before the constant is finished. Memory of `operator new` (only
+in `std::allocator`) has no type until its `void *` becomes a pointer to one. Objects with virtual bases are constants
+since C++26; where such a base is in a variable is known in every standard.
+
+**Computed goto**: `&&x` is a number, and all `goto *` of a function meet in one switch over the labels whose address is
+taken. It is refused where it could leave a block with objects that are destroyed.
+
+Differences without an error at the place:
+
+- Access (`private`, `protected`) is not checked.
+- Two conversion function templates that fit alike are not ordered: the call is ambiguous.
+- `a != b` of two enumerations takes the operator of the language when the program has only `==` for them.
+- Names of constrained functions end in `Q` and a hash of the constraint's tokens, where other compilers write the
+  expression: objects of this front end fit each other, but not those of Clang or GCC for these functions.
+- `C... Ts` and `C auto n` are taken as a whole when constraints are compared.
+- A constructor whose parameters need members of the class other than aliases gives no deduction guide.
+- Signatures of redeclared templates with long dependent expressions may not be seen to be the same.
+- `decltype((x))` in a lambda that copies `x` lacks a const.
+- `__PRETTY_FUNCTION__` is only the name.
+- Friend class templates are skipped; a friend with a qualified name does not see the class's parameters.
+- Two empty classes of one type can get the same address when one is in a virtual base.
+- An object that `return` has made is not destroyed when the destructor of a local variable throws afterwards.
+- The type of a handler is not checked against those before it, which may take everything.
+- Operands of an overloaded `=` are not evaluated from right to left.
+- A returned variable is moved, not made in its last place.
+- The key function of a class is chosen when its vtable is needed: a function that is declared inline outside
+  of the class later in the file still counts.
+- Debug information has the variables of all blocks of a function in one list; optimized code tells only of variables in
+  memory. CodeView is not written.
+- macOS: the function of a thread_local variable keeps no more registers than others. Clang's callers in other files
+  expect that it does (`cxx_fast_tlscc`), so a thread_local variable with code cannot be shared with their objects.
+- Instances nest 400 deep, which needs a thread with a large stack.
+
+## What is left
+
+Lines are estimates.
+
+| Work | Lines |
+|---|---|
+| The refusals above | 1000 |
+| Coroutines: smaller frames, their variables in debug information, symmetric transfer elsewhere | 600 |
+| The tests of libc++ | 3000 changed |
+| Later: Microsoft ABI | 5000 |
+
+All sources of libunwind (3), libc++abi (18) and libc++ (62) are read, and programs with iostreams, exceptions, threads,
+containers, `std::format`, `<regex>`, `<filesystem>`, `<ranges>` and `std::async` print the same on 15 processors under Linux.
+
+## Tests
+
+`sig build test-cxx`. The lower files test themselves; `pp_test.sig` tests the preprocessor with the examples of
+the standard, and `parse_test.sig` whole programs that ask with `static_assert` what they mean. `run_test.sig` compiles
+programs, runs their functions (as `ir.Func`) in a small machine, and looks at the static data.

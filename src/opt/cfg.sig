@@ -18,19 +18,20 @@ pub fn analyze(f: *Func, s: *Scratch) Error!void {
     // Reverse postorder, by an explicit stack.
     for (blocks) |*b| b.order = none;
     const stack = try s.take(u32, f.nb + 1);
-    const next = try s.fill(u8, f.nb, 0);
+    const next = try s.fill(u32, f.nb, 0);
     var sp: usize = 1;
     stack[0] = 0;
     blocks[0].order = 0;
     var at: u32 = f.nb;
     while (sp > 0) {
         const b = stack[sp - 1];
-        // Successor 1 first, so successor 0 follows its block.
+        // The last successor first, so successor 0 follows its block.
         const k = next[b];
-        if (k < 2) {
+        const to = f.succs(b);
+        if (k < to.len) {
             next[b] = k + 1;
-            const t = blocks[b].succ[1 - k];
-            if (t != none and blocks[t].order == none) {
+            const t = to[to.len - 1 - k];
+            if (blocks[t].order == none) {
                 blocks[t].order = 0;
                 stack[sp] = t;
                 sp += 1;
@@ -58,8 +59,8 @@ fn hasPhi(f: *const Func, b: B) bool {
 fn predecessors(f: *Func, s: *Scratch) Error!void {
     const blocks = f.blocks[0..f.nb];
     const count = try s.fill(u32, f.nb, 0);
-    for (f.rpo[0..f.nr]) |b| for (blocks[b].succ) |t| {
-        if (t != none) count[t] += 1;
+    for (f.rpo[0..f.nr]) |b| for (f.succs(b)) |t| {
+        count[t] += 1;
     };
     for (f.rpo[0..f.nr]) |b| {
         const blk = &blocks[b];
@@ -71,7 +72,7 @@ fn predecessors(f: *Func, s: *Scratch) Error!void {
             for (0..old) |i| {
                 const p = list[i];
                 var edges: u32 = 0;
-                if (blocks[p].order != none) for (blocks[p].succ) |t| {
+                if (blocks[p].order != none) for (f.succs(p)) |t| {
                     if (t == b) edges += 1;
                 };
                 for (list[0..kept]) |q| if (q == p) {
@@ -93,8 +94,8 @@ fn predecessors(f: *Func, s: *Scratch) Error!void {
         if (count[b] > blk.npreds or blk.preds == 0) blk.preds = try f.newExtra(count[b]);
         blk.npreds = 0;
     }
-    for (f.rpo[0..f.nr]) |b| for (blocks[b].succ) |t| {
-        if (t == none or hasPhi(f, t)) continue;
+    for (f.rpo[0..f.nr]) |b| for (f.succs(b)) |t| {
+        if (hasPhi(f, t)) continue;
         const blk = &blocks[t];
         f.extra[blk.preds + blk.npreds] = b;
         blk.npreds += 1;
@@ -201,18 +202,37 @@ pub fn decide(f: *Func, b: B, k: u1) void {
     t.a = none;
 }
 
+/// The `table` that ends `b` always goes to successor `k`.
+pub fn choose(f: *Func, b: B, k: usize) void {
+    const to = f.succs(b);
+    for (to, 0..) |t, i| if (i != k) dropEdge(f, b, t);
+    const t = &f.insts[f.term(b)];
+    f.blocks[b].succ = .{ to[k], none };
+    t.op = .br;
+    t.ty = .void;
+    t.a = none;
+    t.aux = none;
+}
+
+/// Which successor of `p` leads to `t`: the first.
+pub fn edgeTo(f: *const Func, p: B, t: B) usize {
+    for (f.succs(p), 0..) |q, k| if (q == t) return k;
+    unreachable;
+}
+
 /// A new empty block on the edge from `p` through its successor `k`.
 pub fn splitEdge(f: *Func, p: B, k: usize) Error!B {
-    const t = f.blocks[p].succ[k];
+    const t = f.succs(p)[k];
     const m = try f.newBlock();
     _ = try f.append(m, .{ .op = .br, .loc = f.insts[f.term(p)].loc });
     f.blocks[m].succ = .{ t, none };
     f.blocks[m].preds = try f.newExtra(1);
     f.blocks[m].npreds = 1;
     f.extra[f.blocks[m].preds] = p;
-    f.blocks[p].succ[k] = m;
-    // With two edges p -> t, the first in the list stands for successor 0.
-    var skip: usize = if (k == 1 and f.blocks[p].succ[0] == t) 1 else 0;
+    // With several edges p -> t, their order in the list is that of the successors.
+    var skip: usize = 0;
+    for (f.succs(p)[0..k]) |q| skip += @intFromBool(q == t);
+    f.succs(p)[k] = m;
     for (f.preds(t)) |*q| if (q.* == p) {
         if (skip == 0) {
             q.* = m;
@@ -263,20 +283,20 @@ pub fn tidy(f: *Func) bool {
                 f.blocks[b].hint = tb.hint;
                 tb.succ = .{ none, none };
                 tb.order = none;
-                for (f.blocks[b].succ) |u| if (u != none) {
-                    for (f.preds(u)) |*q| if (q.* == t) {
-                        q.* = b;
-                    };
+                for (f.succs(b)) |u| for (f.preds(u)) |*q| if (q.* == t) {
+                    q.* = b;
                 };
                 changed = true;
                 continue;
             }
             break;
         }
-        // An empty block between b and what follows: go straight there.
-        for (0..2) |k| {
-            const m = f.blocks[b].succ[k];
-            if (m == none or m == b) continue;
+        // An empty block between b and what follows: go straight there. Behind an `invoke` it stays:
+        // it is where passes may put what the landing pad must not see.
+        if (f.blocks[b].last != none and f.insts[f.blocks[b].last].op == .invoke) continue;
+        for (f.succs(b)) |*way| {
+            const m = way.*;
+            if (m == b) continue;
             const mb = &f.blocks[m];
             if (mb.first != mb.last or f.insts[mb.last].op != .br) continue;
             const t = mb.succ[0];
@@ -287,7 +307,7 @@ pub fn tidy(f: *Func) bool {
                 };
                 mb.order = none;
                 mb.succ = .{ none, none };
-                f.blocks[b].succ[k] = t;
+                way.* = t;
                 changed = true;
             }
         }

@@ -6,6 +6,7 @@ const ir = @import("ir.sig");
 const cfg = @import("cfg.sig");
 const loops = @import("loops.sig");
 const sel = @import("select.sig");
+const simplify = @import("simplify.sig");
 const ra = @import("regalloc.sig");
 const emit = @import("emit.sig");
 pub const as = @import("arm64_asm.sig");
@@ -41,6 +42,15 @@ pub const Config = struct {
     frame: bool = false,
     /// Touch every page of a large frame, in order: Windows grows the stack only that way.
     probe: bool = false,
+    /// Save and restore two registers at once only if their numbers follow each other: the unwind
+    /// information of Windows has no code for others.
+    adjacent: bool = false,
+    /// The function takes a variable number of arguments: it stores x0-x7 right below the
+    /// arguments on the stack, and `frame` with imm 2 is where that array begins.
+    varargs: bool = false,
+    /// The function moves the stack pointer itself (alloca, arrays of variable length): its slots
+    /// are found from the frame pointer. No slot may ask for more than 16.
+    dynamic: bool = false,
 };
 
 /// Everything after the machine-independent passes. `sink` has label(block) and inst(M).
@@ -70,6 +80,7 @@ pub const Target = struct {
         return switch (i.op) {
             .swap, .fetchadd, .cas => true,
             .fma, .fmin, .fmax => i.ty.isVec() and k <= 1,
+            .blend => k >= 1,
             else => false,
         };
     }
@@ -94,7 +105,7 @@ pub const Target = struct {
             while (v != none) : (v = f.insts[v].next) {
                 const i = &f.insts[v];
                 const x = switch (i.op) {
-                    .copy, .trunc, .zext, .bitcast => i.a,
+                    .copy, .trunc, .zext, .bitcast, .blend => i.a,
                     .cas => i.c,
                     .fma => if (i.ty.isVec()) i.c else continue,
                     .memcpy, .memmove, .memset => return error.Unsupported,
@@ -109,6 +120,26 @@ pub const Target = struct {
 const Conf = Config;
 
 // Selection.
+
+/// The index of a load, store or `lea`, and `b` of an `add`, may be the lower half of its
+/// register: `cc` is .ult then, or .slt for one with a sign.
+fn index(f: *Func, v: V, uses: []u32) void {
+    const i = &f.insts[v];
+    i.cc = .eq;
+    if (i.b == none or i.b == i.a or !half(f, i.b)) return;
+    const d = f.insts[i.b];
+    const old = i.b;
+    i.b = d.a;
+    i.cc = if (d.op == .zext) .ult else .slt;
+    sel.release(f, old, uses);
+}
+fn half(f: *const Func, x: V) bool {
+    const d = &f.insts[x];
+    return (d.op == .zext or d.op == .sext) and d.from == .i32 and d.ty == .i64;
+}
+fn extension(i: *const ir.Inst) as.Ext {
+    return if (i.cc == .ult) .uxtw else if (i.cc == .slt) .sxtw else .none;
+}
 
 /// An operand's shift by a constant travels in `scale` (how far) and `from` (which way) of
 /// add, sub, and, or, xor and cmpf.
@@ -150,6 +181,7 @@ pub fn select(f: *Func, s: *Scratch) Error!void {
             v = pv;
         }
     }
+    try neighbours(f, s);
     // Flags nobody reads, and stack addresses wanted in a register.
     for (f.rpo[0..f.nr]) |b| {
         var v = f.blocks[b].first;
@@ -185,6 +217,93 @@ pub fn select(f: *Func, s: *Scratch) Error!void {
             v = nx;
         }
     }
+}
+
+/// Loads and stores that touch, moved next to each other: one instruction does both.
+fn neighbours(f: *Func, s: *Scratch) Error!void {
+    // Any other instruction may know where the slots are by now.
+    const escaped = try s.fill(bool, f.ns, true);
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) {
+            const mate = findMate(f, escaped, v);
+            if (mate == none) {
+                v = f.insts[v].next;
+                continue;
+            }
+            const next = f.insts[mate].next;
+            if (f.insts[v].op == .load) {
+                // Its address in the terms of the first one: a slot may be named further down.
+                const i = &f.insts[mate];
+                i.imm = offset(f, mate) - (offset(f, v) - f.insts[v].imm);
+                i.a = f.insts[v].a;
+                if (f.insts[v].next != mate) {
+                    f.unlink(mate);
+                    f.linkAfter(v, mate);
+                    v = f.insts[mate].next;
+                } else v = next;
+            } else {
+                if (f.insts[v].next != mate) {
+                    f.unlink(v);
+                    f.linkBefore(mate, v);
+                }
+                v = next;
+            }
+        }
+    }
+}
+/// From the register or the slot that the address begins with.
+fn offset(f: *const Func, v: V) i64 {
+    const i = &f.insts[v];
+    return i.imm + if (f.insts[i.a].op == .slot) f.insts[i.a].imm else 0;
+}
+fn single(f: *const Func, v: V) bool {
+    const i = &f.insts[v];
+    if (i.op != .load and i.op != .store) return false;
+    return i.b == none and !i.flags.@"volatile" and !i.flags.ordered and i.ty.size() >= 4 and
+        (i.op == .store or i.from == .void) and @rem(offset(f, v), i.ty.size()) == 0;
+}
+/// An access behind `v` for the bytes right before or after, if nothing between them minds.
+fn findMate(f: *const Func, escaped: []const bool, v: V) V {
+    if (!single(f, v)) return none;
+    const i = &f.insts[v];
+    const base = &f.insts[i.a];
+    const mine = simplify.range(f, v);
+    var seen: [4]V = undefined; // what changes memory on the way
+    var n: usize = 0;
+    var u = i.next;
+    for (0..14) |_| {
+        if (u == none) return none;
+        const x = &f.insts[u];
+        const same = x.op == i.op and x.ty == i.ty and single(f, u) and
+            (x.a == i.a or (base.op == .slot and f.insts[x.a].op == .slot and f.insts[x.a].aux == base.aux));
+        if (same and @abs(offset(f, u) - offset(f, v)) == i.ty.size() and @abs(offset(f, v)) < 60 * i.ty.size()) {
+            if (i.op == .store) return u;
+            const r = simplify.range(f, u);
+            for (seen[0..n]) |m| if (simplify.clobbers(f, escaped, m, r) != .no) return none;
+            return u;
+        }
+        switch (x.op) {
+            .load => {
+                if (x.flags.ordered) return none;
+                if (i.op == .store and simplify.alias(f, escaped, simplify.range(f, u), mine) != .no) return none;
+            },
+            .store => {
+                if (x.flags.ordered) return none;
+                if (i.op == .store) {
+                    if (simplify.clobbers(f, escaped, u, mine) != .no) return none;
+                } else {
+                    if (n == seen.len) return none;
+                    seen[n] = u;
+                    n += 1;
+                }
+            },
+            .cmpf, .testf, .fcmpf => {},
+            else => |op| if (op.hasEffect()) return none,
+        }
+        u = x.next;
+    }
+    return none;
 }
 
 /// What this block has computed already, for `legal`.
@@ -498,7 +617,14 @@ fn lower(f: *Func, v: V, uses: []u32) Error!void {
                 };
                 f.remove(old);
             }
+            i.cc = .eq;
+            if (i.op == .add and i.ty == .i64 and i.from == Way.lsl and i.scale <= 4) {
+                if (i.scale == 0 and half(f, i.a) and !half(f, i.b)) std.mem.swap(V, &i.a, &i.b);
+                index(f, v, uses);
+            }
         },
+        .load, .store => index(f, v, uses),
+        .lea => if (i.ty == .i64 and i.scale <= 4) index(f, v, uses),
         .zext, .sext => if (i.ty.isInt() and sel.foldableLoad(f, i.a, v, uses) and f.insts[i.a].from == .void and !f.insts[i.a].flags.ordered) {
             const d = f.insts[i.a];
             const old = i.a;
@@ -508,10 +634,12 @@ fn lower(f: *Func, v: V, uses: []u32) Error!void {
             i.a = d.a;
             i.b = d.b;
             i.scale = d.scale;
+            i.cc = .eq;
             i.imm = d.imm;
             i.flags = d.flags;
             i.flags.nsw = signed;
             f.remove(old);
+            index(f, v, uses);
         },
         else => {},
     }
@@ -559,7 +687,7 @@ fn E(comptime Sink: type) type {
         realign: u32,
         /// Small enough for branches of 32 KB.
         small: bool,
-        /// The last memory access, which the next may join.
+        /// The last memory access, which the next may join, or an addition to an address.
         wait: ?M = null,
 
         fn put(e: *Self, m0: M) !void {
@@ -574,10 +702,23 @@ fn E(comptime Sink: type) type {
             }
         }
         fn out(e: *Self, m: M) !void {
-            const single = (m.op == .ldr or m.op == .str) and m.b == zr and !m.fixed and m.ty.size() >= 4 and @rem(m.imm, m.ty.size()) == 0;
+            const alone = (m.op == .ldr or m.op == .str) and m.b == zr and !m.fixed and m.ty.size() >= 4 and @rem(m.imm, m.ty.size()) == 0;
+            // One instruction can do this and an access through `d`.
+            const step = (m.op == .add_imm or m.op == .sub_imm) and m.ty == .i64 and m.d == m.a and m.d != sp and m.shift == 0 and m.imm < 256;
             if (e.wait) |w| {
                 const size = m.ty.size();
-                if (single and w.op == m.op and w.a == m.a and w.ty == m.ty and @abs(w.imm - m.imm) == size and
+                const access_ = w.op == .ldr or w.op == .str;
+                if ((step and access_ and w.a == m.d and w.imm == 0 and w.d != w.a) or
+                    (alone and !access_ and m.a == w.d and m.imm == 0 and m.d != m.a))
+                {
+                    var x = if (step) w else m;
+                    const by = if (step) m else w;
+                    x.imm = if (by.op == .add_imm) by.imm else -by.imm;
+                    x.op = if (step) (if (w.op == .ldr) .ldr_post else .str_post) else if (m.op == .ldr) .ldr_pre else .str_pre;
+                    e.wait = null;
+                    return e.put(x);
+                }
+                if (alone and w.op == m.op and w.a == m.a and w.ty == m.ty and @abs(w.imm - m.imm) == size and
                     (m.op == .str or (w.d != m.d and w.d != m.a)))
                 {
                     const lo = if (w.imm < m.imm) w else m;
@@ -590,7 +731,7 @@ fn E(comptime Sink: type) type {
                 }
                 try e.rest();
             }
-            if (single) {
+            if (alone or step) {
                 e.wait = m;
                 e.wait.?.loc = e.loc;
             } else try e.put(m);
@@ -609,6 +750,7 @@ fn E(comptime Sink: type) type {
             return if (ty == .i64) .i64 else .i32;
         }
         fn slotMem(e: *Self, slot: u32, off: i64) emit.Mem {
+            if (e.conf.dynamic) return .{ .base = fp, .disp = @intCast(@as(i64, e.f.slots[slot].off) + off - e.size - e.saved_size) };
             return .{ .base = sp, .disp = @intCast(@as(i64, e.f.slots[slot].off) + off) };
         }
         fn copy(e: *Self, ty: Ty, d: u8, s: u8) !void {
@@ -673,12 +815,14 @@ fn E(comptime Sink: type) type {
             const d = &e.f.insts[i.a];
             if (d.op == .slot) {
                 if (i.b != none) return error.Unsupported;
-                return e.access(m, sp, e.slotMem(d.aux, d.imm + i.imm).disp, t0);
+                const at = e.slotMem(d.aux, d.imm + i.imm);
+                return e.access(m, at.base, at.disp, t0);
             }
             if (i.b == none) return e.access(m, try e.reg(i.a), i.imm, t0);
             m.a = try e.reg(i.a);
             m.b = try e.reg(i.b);
             m.shift = i.scale;
+            m.ext = extension(i);
             try e.out(m);
         }
 
@@ -771,14 +915,27 @@ fn E(comptime Sink: type) type {
             }
         }
 
+        const args_size = 64;
         fn enter(e: *Self) !void {
+            if (e.conf.varargs) {
+                try e.put(.{ .op = .sub_imm, .d = sp, .a = sp, .imm = args_size });
+                for (0..4) |k| try e.put(.{ .op = .stp, .ty = .i64, .d = @intCast(2 * k), .c = @intCast(2 * k + 1), .a = sp, .imm = @intCast(16 * k) });
+            }
             if (e.record) {
                 try e.put(.{ .op = .stp_pre, .d = fp, .c = lr, .a = sp, .imm = -16 });
                 try e.put(.{ .op = .add_imm, .d = fp, .a = sp });
             }
             try e.saves(true);
             var size: i64 = e.size;
-            if (e.conf.probe) while (size >= 4096) : (size -= 4096) {
+            if (e.conf.probe and !e.conf.adjacent and size >= 3 * 4096) {
+                // Windows, which has to be told how to undo it, does not come here.
+                try e.movImm(t0, .i64, size >> 12);
+                try e.put(.{ .op = .sub_imm, .d = sp, .a = sp, .imm = 1, .shift = 12 });
+                try e.put(.{ .op = .ldr, .ty = .i64, .d = 31, .a = sp });
+                try e.put(.{ .op = .sub_imm, .d = t0, .a = t0, .imm = 1 });
+                try e.put(.{ .op = .cbnz, .ty = .i64, .a = t0, .imm = -3 });
+                size &= 4095;
+            } else if (e.conf.probe) while (size >= 4096) : (size -= 4096) {
                 try e.put(.{ .op = .sub_imm, .d = sp, .a = sp, .imm = 1, .shift = 12 });
                 try e.put(.{ .op = .ldr, .ty = .i64, .d = 31, .a = sp }); // to the zero register
             };
@@ -787,13 +944,15 @@ fn E(comptime Sink: type) type {
                 try e.put(.{ .op = .and_imm, .d = sp, .a = t0, .imm = -@as(i64, e.realign) });
             } else if (size != 0) try e.addImm(.i64, sp, sp, -size);
         }
-        fn leave(e: *Self) !void {
-            if (e.realign != 0) {
+        /// `last`: the return, or the jump of a tail call.
+        fn leave(e: *Self, last: M) !void {
+            if (e.realign != 0 or e.conf.dynamic) {
                 try e.addImm(.i64, sp, fp, -@as(i64, e.saved_size));
             } else if (e.size != 0) try e.addImm(.i64, sp, sp, e.size);
             try e.saves(false);
             if (e.record) try e.put(.{ .op = .ldp_post, .d = fp, .c = lr, .a = sp, .imm = 16 });
-            try e.put(.{ .op = .ret });
+            if (e.conf.varargs) try e.put(.{ .op = .add_imm, .d = sp, .a = sp, .imm = args_size });
+            try e.put(last);
         }
         /// Saves or restores in pairs of one kind.
         fn saves(e: *Self, save: bool) !void {
@@ -805,7 +964,9 @@ fn E(comptime Sink: type) type {
                 const g = e.saved[k];
                 const ty: Ty = if (g >= vec) .f64 else .i64;
                 const off: i64 = @intCast(8 * k);
-                if (k + 1 < e.saved.len and (e.saved[k + 1] >= vec) == (g >= vec)) {
+                if (k + 1 < e.saved.len and (e.saved[k + 1] >= vec) == (g >= vec) and
+                    (!e.conf.adjacent or e.saved[k + 1] == g + 1))
+                {
                     try e.put(.{ .op = if (save) .stp else .ldp, .ty = ty, .d = g, .c = e.saved[k + 1], .a = sp, .imm = off });
                     k += 2;
                 } else {
@@ -821,6 +982,7 @@ fn E(comptime Sink: type) type {
         }
         /// Integer arithmetic with a register (shifted) or a constant.
         fn arith(e: *Self, op: as.Op, i: *const ir.Inst, d: u8) !void {
+            if (op == .add and extension(i) != .none) return e.out(.{ .op = .add_ext, .d = d, .a = try e.reg(i.a), .b = try e.reg(i.b), .shift = i.scale, .ext = extension(i) });
             try e.out(.{
                 .op = op,
                 .ty = w32(i.ty),
@@ -913,7 +1075,7 @@ fn E(comptime Sink: type) type {
             const d = e.r.reg[v];
             const ty = i.ty;
             switch (i.op) {
-                .nop, .phi, .param, .callres, .slot, .br, .brcc, .unreach => {},
+                .nop, .phi, .param, .callres, .slot, .br, .brcc, .table, .invoke, .unreach => {},
                 .iconst => {
                     if (d == ra.no_reg) return;
                     if (!ty.isSse()) return e.movImm(d, ty, i.imm);
@@ -1023,6 +1185,28 @@ fn E(comptime Sink: type) type {
                     try e.out(.{ .op = .fcmp, .ty = ty, .a = a, .b = b });
                     try e.out(.{ .op = .fcsel, .ty = ty, .from = ty, .d = d, .a = a, .b = b, .cc = if (i.op == .fmin) .mi else .gt });
                 },
+                .smin => try e.three(.vsmin, i, d),
+                .smax => try e.three(.vsmax, i, d),
+                .umin => try e.three(.vumin, i, d),
+                .umax => try e.three(.vumax, i, d),
+                .mask => {
+                    if (!ty.isFloat()) return e.three(switch (i.cc) {
+                        .eq => .vcmeq,
+                        .sgt => .vcmgt,
+                        else => return error.Unsupported,
+                    }, i, d);
+                    if (i.cc == .eq) return e.three(.fcmeq, i, d);
+                    if (i.cc != .ult and i.cc != .ule) return error.Unsupported;
+                    // There is only "greater".
+                    try e.out(.{ .op = if (i.cc == .ult) .fcmgt else .fcmge, .ty = ty, .d = d, .a = try e.reg(i.b), .b = try e.reg(i.a) });
+                },
+                .blend => {
+                    const b = try e.reg(i.b);
+                    const c = try e.reg(i.c);
+                    if (b == d or c == d) return error.Unsupported;
+                    try e.copy(ty, d, try e.reg(i.a));
+                    try e.out(.{ .op = .bsl, .ty = ty, .d = d, .a = b, .b = c });
+                },
                 .fma => {
                     const a = try e.reg(i.a);
                     const b = try e.reg(i.b);
@@ -1115,11 +1299,12 @@ fn E(comptime Sink: type) type {
                     const s = &f.insts[i.a];
                     if (s.op == .slot) {
                         if (i.b != none) return error.Unsupported;
-                        return e.addImm(.i64, d, sp, e.slotMem(s.aux, s.imm + i.imm).disp);
+                        const at = e.slotMem(s.aux, s.imm + i.imm);
+                        return e.addImm(.i64, d, at.base, at.disp);
                     }
                     var a = try e.reg(i.a);
                     if (i.b != none) {
-                        try e.out(.{ .op = .add, .ty = w32(ty), .d = d, .a = a, .b = try e.reg(i.b), .shift = i.scale });
+                        try e.out(.{ .op = if (extension(i) == .none) .add else .add_ext, .ty = w32(ty), .d = d, .a = a, .b = try e.reg(i.b), .shift = i.scale, .ext = extension(i) });
                         if (i.imm == 0) return;
                         a = d;
                     }
@@ -1148,17 +1333,29 @@ fn E(comptime Sink: type) type {
                 },
                 .swap, .fetchadd, .cas => try e.exclusive(i, d),
                 .fence => if (i.imm != 0) try e.out(.{ .op = .dmb, .imm = i.imm }),
-                .frame => if (i.imm == 0)
-                    try e.out(.{ .op = .ldr, .d = d, .a = fp, .imm = 8 })
-                else
-                    try e.copy(.i64, d, fp),
+                .frame => switch (i.imm) {
+                    0 => try e.out(.{ .op = .ldr, .d = d, .a = fp, .imm = 8 }),
+                    1 => try e.copy(.i64, d, fp),
+                    2 => try e.out(.{ .op = .add_imm, .d = d, .a = fp, .imm = 16 }),
+                    else => return error.Unsupported,
+                },
                 .ret => {
                     const ar = f.rets(v);
                     var k: usize = 0;
-                    while (k < ar.len) : (k += 2) try e.move(.{ .reg = ra.regOf(Target, ar[k + 1]) }, ar[k], emit.spillTy(f.insts[ar[k]].ty));
+                    while (k < ar.len) : (k += 2) {
+                        const loc: ir.Loc = @bitCast(ar[k + 1]);
+                        const at = f.insts[ar[k]].ty;
+                        if (loc.kind == .stack) {
+                            // Of a tail call: where this function's own arguments came.
+                            if (e.conf.varargs) return error.Unsupported;
+                            try e.move(.{ .mem = .{ .base = fp, .disp = 16 + @as(i32, @intCast(loc.n)) } }, ar[k], at);
+                        } else try e.move(.{ .reg = ra.regOf(Target, ar[k + 1]) }, ar[k], emit.spillTy(at));
+                    }
                     try e.flush();
+                    // The target came in the link register, which gets its old value back now.
+                    if (i.imm == 2) try e.copy(.i64, t0, lr);
                     try e.rest();
-                    try e.leave();
+                    try e.leave(if (i.imm == 1) .{ .op = .tail, .aux = i.info } else if (i.imm == 2) .{ .op = .br, .a = t0 } else .{ .op = .ret });
                 },
                 .trap => try e.out(.{ .op = .brk, .imm = 0xf000 }),
                 else => return error.Unsupported,
@@ -1182,14 +1379,25 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         buf[n] = @intCast(vec + g);
         n += 1;
     };
-    var record = conf.frame or lay.has_call or lay.need > 16;
+    if (conf.dynamic and lay.need > 16) return error.Unsupported;
+    var record = conf.frame or conf.varargs or conf.dynamic or lay.has_call or lay.need > 16;
     var count: usize = 0;
     for (f.rpo[0..f.nr]) |b| {
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
             const i = &f.insts[v];
-            count += if (i.op == .call or i.op == .ret) 24 else 1;
+            count += if (i.op == .call or i.op == .ret) 24 else if (i.op == .table) f.entries(v).len + 8 else 1;
             if (i.op == .frame or (i.op == .param and @as(ir.Loc, @bitCast(i.aux)).kind == .stack)) record = true;
+            if (i.op == .ret and i.imm != 0) {
+                // An indirect target passes through the link register.
+                if (i.imm == 2) record = true;
+                const ar = f.rets(v);
+                var j: usize = 0;
+                while (j < ar.len) : (j += 2) if (@as(ir.Loc, @bitCast(ar[j + 1])).kind == .stack) {
+                    record = true;
+                };
+            }
+            if (i.op == .frame and i.imm == 2 and !conf.varargs) return error.Unsupported;
         }
     }
     var e: E(@TypeOf(sink)) = .{
@@ -1205,8 +1413,10 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         .realign = if (lay.need > 16) lay.need else 0,
         .small = count < 1500,
     };
-    if (e.size >= @as(u32, if (conf.probe) 1 << 16 else 1 << 24)) return error.Unsupported;
+    if (e.size >= @as(u32, if (conf.probe and conf.adjacent) 1 << 16 else 1 << 24)) return error.Unsupported;
     const fwd = try emit.forward(f, s, &e);
+    f.slots_at = if (conf.dynamic) .{ .reg = fp, .off = -@as(i64, e.size) - e.saved_size } else .{ .reg = sp };
+    f.frame_at = if (record) .{ .reg = fp } else .{};
     try e.enter();
     for (f.rpo[0..f.nr], 0..) |b, k| {
         if (fwd[b] != b) continue;
@@ -1219,25 +1429,50 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
                 const ty = f.insts[v].ty;
                 const loc: ir.Loc = @bitCast(f.insts[v].aux);
                 if (loc.kind == .stack) {
-                    try e.push(p, .{ .mem = .{ .base = fp, .disp = 16 + @as(i32, @intCast(loc.n)) } }, ty);
+                    const args: i32 = if (conf.varargs) 64 else 0;
+                    try e.push(p, .{ .mem = .{ .base = fp, .disp = 16 + args + @as(i32, @intCast(loc.n)) } }, ty);
                 } else try e.push(p, .{ .reg = ra.regOf(Target, f.insts[v].aux) }, emit.spillTy(ty));
             }
             try e.flush();
         }
+        const guarded = f.guarded(b);
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
             if (f.insts[v].loc != 0) e.loc = f.insts[v].loc;
+            if (v == guarded) try emit.guardBegin(sink);
             try e.inst(v);
+            if (v == guarded) try emit.guardEnd(sink, f.insts[f.term(b)].aux, f.blocks[b].succ[1]);
         }
         const t = &f.insts[f.term(b)];
-        if (t.op != .br and t.op != .brcc) continue;
+        if (t.op == .table) {
+            const to = f.succs(b);
+            for (to) |q| {
+                const p = f.blocks[q].first;
+                if (p != none and f.insts[p].op == .phi) return error.Unsupported;
+            }
+            const list = f.entries(f.term(b));
+            if (t.ty != .i64 or list.len > 4095) return error.Unsupported;
+            const a = try e.reg(t.a);
+            // The entries are jumps themselves: no data among the code, and nothing to load.
+            try e.out(.{ .op = .cmp_imm, .ty = .i64, .a = a, .imm = @intCast(list.len) });
+            try e.out(.{ .op = .bcond, .cc = as.cond(.uge, false), .aux = fwd[to[0]] });
+            try e.out(.{ .op = .adr, .d = t0, .imm = 12 });
+            try e.out(.{ .op = .add, .ty = .i64, .d = t0, .a = t0, .b = a, .shift = 2 });
+            try e.out(.{ .op = .br, .a = t0 });
+            for (list) |x| try e.out(.{ .op = .b, .aux = fwd[to[x]] });
+            continue;
+        }
+        if (t.op == .invoke) {
+            const p = f.blocks[f.blocks[b].succ[1]].first;
+            if (guarded == none or (p != none and f.insts[p].op == .phi)) return error.Unsupported;
+        } else if (t.op != .br and t.op != .brcc) continue;
         var next: B = none;
         for (f.rpo[k + 1 .. f.nr]) |q| if (fwd[q] == q) {
             next = q;
             break;
         };
         const s0 = fwd[f.blocks[b].succ[0]];
-        if (t.op == .br) {
+        if (t.op == .br or t.op == .invoke) {
             try e.edge(b, f.blocks[b].succ[0]);
             try e.flush();
             if (s0 != next) try e.out(.{ .op = .b, .aux = s0 });
@@ -1271,7 +1506,13 @@ pub const Words = struct {
     sym_words: u32,
     /// By symbol, where that differs.
     each: []const u8 = &.{},
+    /// By symbol, of a call that is not one instruction.
+    each_call: []const u8 = &.{},
+    /// Where the source position changes; room for one per word is enough. Empty: not wanted.
+    lines: []Line = &.{},
+    nl: usize = 0,
 
+    pub const Line = struct { at: u32, loc: u32 };
     pub const Jump = struct { at: u32, m: M };
     pub const Ref = struct { at: u32, m: M };
 
@@ -1283,7 +1524,22 @@ pub const Words = struct {
     pub fn label(p: *Words, b: B) Error!void {
         p.labels[b] = p.n;
     }
+    fn line(p: *Words, loc: u32) Error!void {
+        if (p.lines.len == 0 or loc == 0) return;
+        if (p.nl > 0) {
+            const last = &p.lines[p.nl - 1];
+            if (last.loc == loc) return;
+            if (last.at == p.n) {
+                last.loc = loc;
+                return;
+            }
+        }
+        if (p.nl == p.lines.len) return error.NoSpace;
+        p.lines[p.nl] = .{ .at = p.n, .loc = loc };
+        p.nl += 1;
+    }
     pub fn inst(p: *Words, m: M) Error!void {
+        try p.line(m.loc);
         switch (m.op) {
             .b, .bcond, .cbz, .cbnz, .tbz, .tbnz => if (m.aux != none) {
                 if (p.nj == p.jumps.len) return error.NoSpace;
@@ -1291,11 +1547,12 @@ pub const Words = struct {
                 p.nj += 1;
                 return p.word(0);
             },
-            .bl, .sym => {
+            .bl, .tail, .sym => {
                 if (p.nr == p.refs.len) return error.NoSpace;
                 p.refs[p.nr] = .{ .at = p.n, .m = m };
                 p.nr += 1;
-                for (0..if (m.op == .bl) 1 else if (m.aux < p.each.len) p.each[m.aux] else p.sym_words) |_| try p.word(0xd503201f);
+                const call: u8 = if (m.op == .bl and m.aux < p.each_call.len) p.each_call[m.aux] else 1;
+                for (0..if (m.op != .sym) call else if (m.aux < p.each.len) p.each[m.aux] else p.sym_words) |_| try p.word(0xd503201f);
                 return;
             },
             else => {},

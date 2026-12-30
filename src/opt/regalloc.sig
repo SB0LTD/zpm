@@ -106,6 +106,10 @@ pub const Ra = struct {
                 const g = if (r.ties[t].with == none) r.ties[t].reg else reg[r.ties[t].with];
                 if (g != no_reg) score[g] += r.ties[t].weight;
             }
+            // Where one kind of general register suits the value better than another.
+            if (comptime @hasDecl(T, "bias")) for (score[0..T.vec], 0..) |*x, g| {
+                x.* += T.bias(conf, m, g);
+            };
         }
         var best: u8 = no_reg;
         var best_score: f32 = -1e30;
@@ -191,7 +195,7 @@ pub const Ra = struct {
 pub fn hasReg(f: *const Func, v: V) bool {
     const i = &f.insts[v];
     return switch (i.op) {
-        .nop, .store, .memcpy, .memmove, .memset, .br, .cbr, .brcc, .ret, .unreach, .trap, .cmpf, .testf, .fcmpf, .spill, .slot => false,
+        .nop, .store, .memcpy, .memmove, .memset, .br, .cbr, .brcc, .table, .invoke, .ret, .unreach, .trap, .cmpf, .testf, .fcmpf, .spill, .slot => false,
         .call => i.ty != .void,
         else => i.ty != .void,
     };
@@ -216,6 +220,8 @@ pub const X86 = struct {
         const i = &f.insts[v];
         return switch (i.op) {
             // dst = a op b: a moves into dst first.
+            .blend => k == 0 and !cfg_.avx,
+            .mask => k == 1 and !cfg_.avx,
             .sub, .fsub, .fdiv, .fmin, .fmax => if (i.flags.mem) k >= 1 else k == 1 and !(i.ty.isSse() and cfg_.avx),
             .add, .mul, .@"and", .@"or", .xor, .fadd, .fmul => i.flags.mem and k >= 1,
             .udiv, .sdiv, .urem, .srem => k == 1,
@@ -289,7 +295,7 @@ pub const X86 = struct {
                         r.addTie(v, i.c, 0, w);
                         r.addTie(i.c, v, 0, w);
                     },
-                    .add, .sub, .mul, .@"and", .@"or", .xor, .neg, .not, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .copy, .trunc, .zext, .sext, .bswap, .bitcast, .fma => {
+                    .add, .sub, .mul, .@"and", .@"or", .xor, .neg, .not, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .smin, .smax, .umin, .umax, .mask, .copy, .trunc, .zext, .sext, .bswap, .bitcast, .fma => {
                         if (i.ty.isSse() and conf.avx and i.op != .copy and i.op != .fma) continue;
                         if (i.a != none) {
                             r.addTie(v, i.a, 0, w);
@@ -337,6 +343,19 @@ fn conventions(comptime T: type, r: *Ra) void {
                 },
                 .call => {
                     const c = f.call(v);
+                    // What stands in an argument's register gets lost there, also where the callee, or a
+                    // piece of text, leaves the argument alone.
+                    {
+                        const ar = f.args(v);
+                        var k: usize = 0;
+                        while (k < ar.len) : (k += 2) {
+                            const loc: ir.Loc = @bitCast(ar[k + 1]);
+                            if (loc.kind == .stack or regOf(T, ar[k + 1]) >= 2 * T.vec) continue;
+                            const bit = @as(u64, 1) << @intCast(regOf(T, ar[k + 1]));
+                            c.gp_clobber |= @truncate(bit & ((@as(u64, 1) << T.vec) - 1));
+                            c.sse_clobber |= @truncate(bit >> T.vec);
+                        }
+                    }
                     for (0..T.vec) |g| if ((c.gp_clobber >> @intCast(g)) & 1 != 0) r.hold(@intCast(g), .{ .start = p + late, .end = p + late, .next = 0 });
                     for (0..T.vec) |g| if ((c.sse_clobber >> @intCast(g)) & 1 != 0) r.hold(@intCast(T.vec + g), .{ .start = p + late, .end = p + late, .next = 0 });
                     const ar = f.args(v);
@@ -354,7 +373,10 @@ fn conventions(comptime T: type, r: *Ra) void {
                 .ret => {
                     const ar = f.rets(v);
                     var k: usize = 0;
-                    while (k < ar.len) : (k += 2) if (ar[k] != none) r.addTie(ar[k], none, regOf(T, ar[k + 1]), w);
+                    while (k < ar.len) : (k += 2) {
+                        const loc: ir.Loc = @bitCast(ar[k + 1]);
+                        if (loc.kind != .stack and ar[k] != none) r.addTie(ar[k], none, regOf(T, ar[k + 1]), w);
+                    }
                 },
                 else => {},
             }
@@ -381,9 +403,10 @@ pub fn For(comptime T: type) type {
             // Edges that need copies and cannot hold them.
             for (0..f.nr) |ri| {
                 const b = f.rpo[ri];
-                if (f.blocks[b].succ[1] == none) continue;
-                for (0..2) |k| {
-                    const t = f.blocks[b].succ[k];
+                const n = f.nsucc(b);
+                if (n < 2) continue;
+                for (0..n) |k| {
+                    const t = f.succs(b)[k];
                     if (f.blocks[t].npreds > 1) _ = try cfg.splitEdge(f, b, k);
                 }
             }
@@ -484,7 +507,11 @@ pub fn For(comptime T: type) type {
             const live_in = try s.fill(u32, f.nb, none);
             const touched = try s.take(B, f.nb);
             const work = try s.take(B, f.nb);
-            r.segs = try s.take(Seg, 6 * @as(usize, f.n) + 16 * @as(usize, f.nb));
+            // How many there are is known afterwards: a value of a loop with many blocks is in all of
+            // them, and where constants need registers there are many such values.
+            const from = std.mem.alignForward(usize, s.pos, @alignOf(Seg));
+            if (from > s.mem.len) return error.NoSpace;
+            r.segs = try s.take(Seg, @min((s.mem.len - from) / @sizeOf(Seg), none));
             for (f.rpo[0..f.nr]) |b| {
                 var v = f.blocks[b].first;
                 while (v != none) : (v = f.insts[v].next) {
@@ -539,7 +566,7 @@ pub fn For(comptime T: type) type {
                     }
                     // Read only as a constant, or not at all: no register.
                     if (nt == 1 and last[b] == p0) switch (f.insts[v].op) {
-                        .iconst, .call, .callres, .param, .phi => continue,
+                        .iconst, .sym, .call, .callres, .param, .phi => continue,
                         else => {},
                     };
                     for (touched[0..nt]) |t| try r.addSeg(v, if (t == b) p0 else start[t], last[t]);
@@ -549,6 +576,8 @@ pub fn For(comptime T: type) type {
                     if (short[v]) r.weight[v] = std.math.floatMax(f32) / @as(f32, @floatFromInt(r.len[v]));
                 }
             }
+            r.segs = r.segs[0..r.nsegs];
+            s.pos = from + r.segs.len * @sizeOf(Seg);
             conventions(T, &r);
             try T.constraints(&r, conf);
 
@@ -635,7 +664,7 @@ pub fn For(comptime T: type) type {
             const ty = f.insts[v].ty;
             const again = f.insts[v].op == .iconst or f.insts[v].op == .sym;
             if (!again) {
-                const size = @max(ty.size(), 8);
+                const size = @max(ty.size(), f.ptr.size());
                 slot[v] = try f.newSlot(size, @intCast(@ctz(size)));
             }
             var prev: V = none;

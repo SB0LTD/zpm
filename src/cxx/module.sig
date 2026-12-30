@@ -1,0 +1,1688 @@
+//! @zpm/cxx: the code of one translation unit: which functions and variables it has, their names
+//! and what they mean to the linker, and the values of static data. lower.sig makes the functions.
+//!
+//! It starts from what other files can see and follows the references: inline functions, instances
+//! of templates and members made by the compiler are made once somebody uses them.
+//!
+//! The result goes to a `backend`, any value with
+//!
+//!     fn function(b, l: *Lower, s: *opt.ir.Scratch) Error!void   the function `l.g` in `l.f`
+//!     fn object(b, m: *Module, x: *const Object) Error!void      static data
+//!
+//! For text for an assembler the first is the writer of the processor and the second is
+//! `Module.writeObject`; fields and functions here have the names of the C front end's module
+//! (cfront/Module.sig in Sig), so that one writer serves both.
+//!
+//! Dynamic initialization: one function for every variable, called in the order of their
+//! definitions by one that the C library runs before `main`. debug.sig writes what debuggers read.
+//!
+//! `thread_local` variables that need code begin in every thread when it first uses one of them.
+//! A program reaches them through a function that begins them first and gives back the address
+//! (`_ZTW...`, `thread_wrapper`); every file that names such a variable has that function, except
+//! on macOS, where only the file with the variable has it. It calls `_ZTH...` (`thread_init`),
+//! which only exists where there is something to do: it begins all such variables of its file
+//! (`thread_start`), or its own one if that is a member of a template or inline. Those of functions
+//! begin at their declaration.
+
+const std = @import("std");
+const opt = @import("opt");
+const base = @import("base.sig");
+const types = @import("types.sig");
+const unit = @import("unit.sig");
+const layout = @import("layout.sig");
+const literal = @import("literal.sig");
+const mangle = @import("mangle.sig");
+const parser = @import("parser.sig");
+const stmts = @import("stmt.sig");
+const classes = @import("class.sig");
+const template = @import("template.sig");
+const constant_ = @import("constant.sig");
+const check = @import("check.sig");
+const vtable = @import("vtable.sig");
+const tables = @import("tables.sig");
+const lower = @import("lower.sig");
+const vectors = @import("vectors.sig");
+const wide = @import("wide.sig");
+const gen_unwind = @import("gen_unwind.sig");
+const debug_ = @import("debug.sig");
+const cpu_ = @import("cpu.sig");
+const wasm_calls = @import("wasm_calls.sig");
+
+const none = base.none;
+const Type = types.Type;
+const Lower = lower.Lower;
+
+pub const Error = error{ NoSpace, Invalid, Unsupported };
+
+pub const Format = enum { elf, coff, macho };
+pub const Arch = @import("target.sig").Target.Arch;
+
+pub const Options = struct {
+    pic: bool = false,
+    pie: bool = false,
+    optimize: bool = false,
+    small: bool = false,
+    function_sections: bool = false,
+    data_sections: bool = false,
+    omit_frame_pointer: bool = true,
+    unwind_tables: bool = true,
+    /// Without `optimize`, variables stay where a debugger finds them.
+    debug_lines: bool = false,
+    /// -fsanitize=undefined with traps.
+    trap_undefined: bool = false,
+    wrapv: bool = false,
+    strict_align: bool = false,
+    /// -fvisibility=hidden
+    hidden: bool = false,
+    /// There is a C library that calls `main`.
+    hosted: bool = true,
+};
+
+/// What `aux` of a symbol or of a call names.
+pub const Sym = struct {
+    kind: Kind,
+    /// The name as the assembler wants it, or the instructions of a blob, one a line.
+    text: []const u8,
+    /// The name without quotes.
+    link: []const u8 = "",
+    pub const Kind = enum {
+        /// Its address is a fixed distance away.
+        direct,
+        /// Its address is in the global offset table.
+        indirect,
+        /// Instructions to put where a call would be.
+        blob,
+    };
+};
+
+pub const What = enum(u8) {
+    function,
+    variable,
+    /// Says whether the variable `decl` has been initialized.
+    guard,
+    /// Bound to a reference that lives as long as the program: the `n`th of variable `decl`.
+    temporary,
+    /// `Unit.objects[n]`: part of a constant.
+    object,
+    /// Initializes variable `decl`.
+    initializer,
+    /// Destroys the object of `decl`, or its `n`th temporary (0: itself).
+    destroyer,
+    /// Calls the initializers.
+    start,
+    /// The function a lambda without captures is as a pointer: calls `decl`.
+    invoker,
+    // Of thread_local variables.
+    /// Gives the address of `decl`, which has begun then.
+    thread_wrapper,
+    /// Has `decl` begin if it has not.
+    thread_init,
+    /// Has all of this file begin, and says whether they have.
+    thread_start,
+    thread_guard,
+    // Of class `decl`; tables.sig.
+    vtable,
+    vtt,
+    /// Its vtables while its base `sub` at `at` is made.
+    construction,
+    /// std::type_info of type `ty`, and its name.
+    type_info,
+    type_name,
+    /// Calls `decl` with `this` moved by `this`, and moves what it returns by `result`.
+    thunk,
+    // gen_coroutine.sig
+    /// The body of the coroutine `decl`, and what destroys it.
+    coroutine,
+    coroutine_end,
+    /// The frame of std::noop_coroutine(), and its two functions, which are one.
+    noop_frame,
+    noop,
+};
+
+pub const Global = struct {
+    /// Of the assembler, unquoted.
+    link: []const u8,
+    name: []const u8,
+    kind: enum { function, variable },
+    what: What,
+    decl: u32 = none,
+    variant: mangle.Variant = .plain,
+    n: u32 = 0,
+    /// Of variables.
+    ty: Type = types.no_type,
+    binding: Binding = .local,
+    needed: bool = false,
+    defined: bool = false,
+    thread_local: bool = false,
+    noreturn_: bool = false,
+    used: bool = false,
+    /// `binding` is `once`: every file that needs it has it, the linker keeps one.
+    selectany: bool = false,
+    dllexport: bool = false,
+    section: ?[]const u8 = null,
+    visibility: unit.Visibility = .default,
+    /// Another name of this one: nothing is made for it.
+    alias: ?[]const u8 = null,
+    alignment: u32 = 0,
+    sub: u32 = none,
+    at: u64 = 0,
+    /// Of `coroutine`: the size of its frame, once it is made.
+    frame: u64 = 0,
+    /// Of a thread_local variable: whether it takes code to begin or end it, when that is known.
+    lively: ?bool = null,
+    is_virtual: bool = false,
+    this: mangle.Mangler.Adjust = .{},
+    result: ?mangle.Mangler.Adjust = null,
+
+    pub const Binding = enum { local, external, weak, once };
+
+    pub fn isLocal(g: *const Global) bool {
+        return g.binding == .local;
+    }
+    pub fn isDefined(g: *const Global) bool {
+        return g.defined;
+    }
+};
+
+pub const Reloc = struct {
+    at: u64,
+    link: []const u8,
+    add: i64,
+
+    fn before(_: void, a: Reloc, b: Reloc) bool {
+        return a.at < b.at;
+    }
+};
+
+/// Static data as it goes to the object file.
+pub const Object = struct {
+    /// None for constants without a name.
+    g: ?*const Global,
+    link: []const u8,
+    size: u64,
+    kind: Kind,
+    alignment: u32,
+    thread_local: bool = false,
+    /// Empty when everything is zero.
+    bytes: []const u8 = &.{},
+    /// Addresses of `Module.wordSize` bytes, in the order of their places.
+    relocs: []const Reloc = &.{},
+    /// Of `init` and `fini`: 65535 for those without one.
+    priority: u16 = 65535,
+
+    pub const Kind = enum {
+        data,
+        rodata,
+        /// Never changes, but has addresses.
+        relro,
+        bss,
+        /// The address of a function to be run before `main`, and after it.
+        init,
+        fini,
+    };
+};
+
+/// How a variable begins.
+pub const Start = union(enum) { zero, object: u32, value: constant_.Value, dynamic };
+
+/// Keys of 64 bits to numbers.
+pub const Table = struct {
+    keys: []u64,
+    vals: []u32,
+    used: usize = 0,
+
+    const empty: u64 = std.math.maxInt(u64);
+
+    pub fn init(a: *base.Arena, cap: usize) base.Error!Table {
+        const n = std.math.ceilPowerOfTwo(usize, @max(16, cap * 2)) catch return error.NoSpace;
+        return .{ .keys = try a.fill(u64, n, empty), .vals = try a.take(u32, n) };
+    }
+    fn place(t: *const Table, key: u64) usize {
+        const mask = t.keys.len - 1;
+        var i = @as(usize, @truncate((key *% 0x9e3779b97f4a7c15) >> 20)) & mask;
+        while (t.keys[i] != empty and t.keys[i] != key) i = (i + 1) & mask;
+        return i;
+    }
+    pub fn get(t: *const Table, key: u64) ?u32 {
+        const i = t.place(key);
+        return if (t.keys[i] == key) t.vals[i] else null;
+    }
+    pub fn put(t: *Table, key: u64, v: u32) base.Error!void {
+        const i = t.place(key);
+        if (t.keys[i] != key) {
+            if (t.used >= t.keys.len / 2) return error.NoSpace;
+            t.used += 1;
+            t.keys[i] = key;
+        }
+        t.vals[i] = v;
+    }
+    /// Only in the opposite order of `put`: then nobody else's way led over this place.
+    pub fn remove(t: *Table, key: u64) void {
+        const i = t.place(key);
+        if (t.keys[i] != key) return;
+        t.keys[i] = empty;
+        t.used -= 1;
+    }
+};
+
+pub const Caps = struct {
+    globals: u32 = 200_000,
+    syms: u32 = 600_000,
+    constants: u32 = 200_000,
+    /// Text of the names with quotes, and of labels.
+    text: u32 = 16_000_000,
+    /// Assembler text that stands for calls, of one function.
+    blobs: u32 = 1_000_000,
+    /// Variables of one function; things to destroy; labels of switches.
+    locals: u32 = 60_000,
+    /// Working room of one statement.
+    work: u32 = 4_000_000,
+
+    pub const small: Caps = .{
+        .globals = 2000,
+        .syms = 10_000,
+        .constants = 1000,
+        .text = 200_000,
+        .blobs = 50_000,
+        .locals = 2000,
+        .work = 400_000,
+    };
+};
+
+pub const Config = struct {
+    o: Options = .{},
+    features: opt.select.Features = .{},
+    lse: bool = false,
+    /// What the optimizer's user knows about the other processors than x86-64 and ARM64.
+    cpu: ?*const cpu_.Cpu = null,
+    /// Where text goes: a fixed buffer. A backend that makes no text needs none.
+    out: ?*std.Io.Writer = null,
+    /// For one function or variable at a time; its size limits theirs. 64 MB is plenty.
+    mem: []align(16) u8,
+    /// Only for the name of the function that starts the file.
+    path: []const u8 = "",
+    /// What a debugger wants to know is written too.
+    debug: ?debug_.Config = null,
+    caps: Caps = .{},
+};
+
+pub const Constant = struct { link: []const u8, bytes: []const u8, alignment: u32 };
+pub const Word = struct { label: []const u8, link: []const u8 };
+
+const max_name = 1 << 16;
+
+pub const Module = struct {
+    p: *parser.Parser,
+    u: *unit.Unit,
+    arch: Arch,
+    format: Format,
+    abi: opt.cabi.Abi,
+    features: opt.select.Features,
+    lse: bool,
+    cpu: ?*const cpu_.Cpu = null,
+    o: Options,
+    out: ?*std.Io.Writer,
+    mem: []align(16) u8,
+    path: []const u8,
+    debug: ?debug_.Debug = null,
+
+    globals: base.List(Global),
+    /// (what, declaration, ...) to the global; its name to the global; a symbol's name to the symbol.
+    known: Table,
+    links: Table,
+    sym_index: Table,
+    syms: base.List(Sym),
+    /// Globals that have to be made.
+    queue: base.List(u32),
+    pool: base.List(Constant),
+    constants: Table,
+    /// Words with the address of something, where code and tables cannot name it themselves.
+    words: base.List(Word),
+    word_index: Table,
+    /// Variables with code to run before `main`, and the functions that do so: `starts` from `start`
+    /// on, one for each priority.
+    starting: base.List(u32),
+    start: u32 = none,
+    starts: u32 = 0,
+    /// thread_local ones that begin together, in the order of their definitions, and their function.
+    threads: base.List(u32),
+    thread_start: u32 = none,
+    thread_made: bool = false,
+    text_mem: base.Arena,
+    name_buf: []u8,
+    number: u32 = 0,
+    failed: bool = false,
+    /// This is the C++ library, which has the type information of `int` and the like.
+    fundamentals: bool = false,
+    /// What is being made: its section may be one of its own.
+    now: ?*const Global = null,
+    // Of the function being made; lower.sig.
+    blobs: base.List(u8),
+    locals: Table,
+    local_list: base.List(lower.Local),
+    cleanups: base.List(lower.Cleanup),
+    cases: base.List(lower.Case),
+    /// Where the coroutine being made goes on after its first stop, its second ...
+    resumes: base.List(opt.ir.B),
+    // gen_unwind.sig
+    tries: base.List(gen_unwind.Try),
+    catches: base.List(gen_unwind.Catch),
+    filters: base.List(gen_unwind.Filter),
+    actions: base.List(gen_unwind.Action),
+    chain: base.List(u32),
+    work: base.Arena,
+
+    pub fn init(a: *base.Arena, p: *parser.Parser, c: Config) Error!Module {
+        const t = p.u.target;
+        const k = c.caps;
+        if (c.cpu == null and t.arch != .x86_64 and t.arch != .aarch64) return error.Unsupported;
+        return .{
+            .p = p,
+            .u = p.u,
+            .arch = t.arch,
+            .format = switch (t.os) {
+                .linux => .elf,
+                .macos => .macho,
+                .windows => .coff,
+            },
+            .abi = if (c.cpu) |x|
+                x.abi
+            else if (t.arch == .x86_64)
+                (if (t.os == .windows) .win64 else .sysv)
+            else switch (t.os) {
+                .linux => .aapcs64,
+                .macos => .apple_arm64,
+                .windows => .win_arm64,
+            },
+            .features = c.features,
+            .lse = c.lse,
+            .cpu = c.cpu,
+            .o = c.o,
+            .out = c.out,
+            .mem = c.mem,
+            .path = c.path,
+            .debug = if (c.debug) |x| try .init(a, x, k) else null,
+            .globals = try .init(a, k.globals),
+            .known = try .init(a, k.globals),
+            .links = try .init(a, k.globals),
+            .sym_index = try .init(a, k.syms),
+            .syms = try .init(a, k.syms),
+            .queue = try .init(a, k.globals),
+            .pool = try .init(a, k.constants),
+            .constants = try .init(a, k.constants),
+            .words = try .init(a, k.constants / 4),
+            .word_index = try .init(a, k.constants / 4),
+            .starting = try .init(a, k.globals),
+            .threads = try .init(a, k.globals / 8),
+            .text_mem = .{ .mem = std.mem.sliceAsBytes(try a.take(u128, k.text / 16)) },
+            .name_buf = try a.take(u8, max_name),
+            .blobs = try .init(a, k.blobs),
+            .locals = try .init(a, k.locals),
+            .local_list = try .init(a, k.locals),
+            .cleanups = try .init(a, k.locals),
+            .cases = try .init(a, k.locals),
+            .resumes = try .init(a, k.locals / 4),
+            .tries = try .init(a, k.locals / 8),
+            .catches = try .init(a, k.locals / 4),
+            .filters = try .init(a, k.locals / 8),
+            .actions = try .init(a, k.locals),
+            .chain = try .init(a, k.locals * 2),
+            .work = .{ .mem = std.mem.sliceAsBytes(try a.take(u128, k.work / 16)) },
+        };
+    }
+
+    pub fn fail(m: *Module, loc: u32, message: []const u8, arg: base.Sym) error{Invalid} {
+        return m.u.fail(loc, message, arg);
+    }
+
+    // ---- text ----
+
+    pub fn print(m: *Module, comptime fmt: []const u8, args: anytype) Error!void {
+        const w = m.out orelse return error.Unsupported;
+        w.print(fmt, args) catch return error.NoSpace;
+    }
+    pub fn fmtText(m: *Module, comptime fmt: []const u8, args: anytype) Error![]const u8 {
+        const s = std.fmt.bufPrint(m.text_mem.mem[m.text_mem.pos..], fmt, args) catch return error.NoSpace;
+        m.text_mem.pos += s.len;
+        return s;
+    }
+    /// Bytes of an address.
+    pub fn wordSize(m: *const Module) u32 {
+        return m.arch.word();
+    }
+    /// The assembler's word for one.
+    pub fn wordName(m: *const Module) []const u8 {
+        return if (m.wordSize() == 8) ".quad" else ".long";
+    }
+    /// Whether a variable of the thread has other memory in each of them: WebAssembly may have one.
+    pub fn hasThreads(m: *const Module) bool {
+        return if (wasm_calls.facts(m)) |w| w.threads else true;
+    }
+    /// In front of the type of a section or symbol: `@` begins a comment on ARM.
+    pub fn sigil(m: *const Module) u8 {
+        return if (m.arch.isArm()) '%' else '@';
+    }
+    /// The name with quotes where the assembler needs them.
+    pub fn quoted(m: *Module, name: []const u8) Error![]const u8 {
+        for (name) |c| switch (c) {
+            'a'...'z', 'A'...'Z', '0'...'9', '_', '.' => {},
+            else => return m.fmtText("\"{s}\"", .{name}),
+        };
+        return name;
+    }
+    /// What the assembler calls the function `name` of C.
+    pub fn linkName(m: *Module, name: []const u8) Error![]const u8 {
+        return if (m.format == .macho) m.fmtText("_{s}", .{name}) else name;
+    }
+    /// A label the linker never sees.
+    pub fn localLabel(m: *Module, what: []const u8) Error![]const u8 {
+        m.number += 1;
+        return m.fmtText("{s}{s}{d}", .{ if (m.format == .macho) "L" else ".L", what, m.number });
+    }
+
+    // ---- symbols ----
+
+    /// A symbol of the assembler by its (unquoted) name.
+    pub fn symNamed(m: *Module, link: []const u8, indirect: bool) Error!u32 {
+        const key = (@as(u64, try m.u.symbols.intern(link)) << 1) | @intFromBool(indirect);
+        if (m.sym_index.get(key)) |s| return s;
+        const s = try m.syms.add(.{ .kind = if (indirect) .indirect else .direct, .text = try m.quoted(link), .link = link });
+        try m.sym_index.put(key, s);
+        return s;
+    }
+    /// A function of the C library, of the C++ one or of compiler-rt, by its name in C.
+    pub fn library(m: *Module, name: []const u8) Error!u32 {
+        const link = m.u.text(try m.u.symbols.intern(try m.linkName(name)));
+        if (m.links.get(try m.u.symbols.intern(link))) |g| try m.need(m.globals.at(g));
+        return m.symNamed(link, false);
+    }
+    /// Instructions; they live as long as the function.
+    pub fn blob(m: *Module, text: []const u8) Error!u32 {
+        const at = try m.blobs.addAll(text);
+        return m.syms.add(.{ .kind = .blob, .text = m.blobs.items[at..][0..text.len] });
+    }
+
+    /// Whether the address must come from a table: the thing may be in another file of the program.
+    fn isIndirect(m: *const Module, g: *const Global) bool {
+        // On WebAssembly the linker decides all addresses.
+        if (g.isLocal() or m.arch == .wasm32) return false;
+        switch (m.format) {
+            .coff => return false,
+            .macho => return !g.defined or g.binding == .once or g.binding == .weak,
+            .elf => {
+                if (g.defined) return m.o.pic and !m.o.pie and g.visibility == .default;
+                // A weak symbol without a definition is 0, which no distance reaches.
+                if (g.binding == .weak) return true;
+                return (m.o.pic or m.o.pie) and g.visibility != .hidden;
+            },
+        }
+    }
+    pub fn symOf(m: *Module, g: *Global) Error!u32 {
+        try m.need(g);
+        return m.symNamed(g.link, m.isIndirect(g));
+    }
+    /// The same for a call: the linker makes a jump where one is needed.
+    pub fn calleeOf(m: *Module, g: *Global) Error!u32 {
+        try m.need(g);
+        return m.symNamed(g.link, false);
+    }
+    pub fn need(m: *Module, g: *Global) Error!void {
+        if (g.needed) return;
+        g.needed = true;
+        if (g.defined and g.alias == null) _ = try m.queue.add(m.indexOf(g));
+    }
+    fn indexOf(m: *const Module, g: *const Global) u32 {
+        return @intCast((@intFromPtr(g) - @intFromPtr(m.globals.items.ptr)) / @sizeOf(Global));
+    }
+
+    // ---- functions and variables ----
+
+    pub fn add(m: *Module, key: u64, g: Global) Error!*Global {
+        const i = try m.globals.add(g);
+        const x = m.globals.at(i);
+        if (x.name.len == 0) x.name = x.link;
+        x.selectany = x.binding == .once;
+        x.visibility = m.visibilityOf(x);
+        if (x.what == .function or x.what == .variable) if (m.u.linkageOf(x.decl)) |k| {
+            if (k.section != none) x.section = m.u.text(k.section);
+            x.dllexport = k.dllexport and m.format == .coff and x.defined;
+        };
+        try m.known.put(key, i);
+        try m.links.put(try m.u.symbols.intern(x.link), i);
+        return x;
+    }
+    /// What the program says of `g` or of what it is in, or the options say of all that is defined.
+    fn visibilityOf(m: *const Module, g: *const Global) unit.Visibility {
+        const u = m.u;
+        var d = if (g.what == .type_info or g.what == .type_name) u.types.declOf(g.ty) orelse none else g.decl;
+        while (d != none) {
+            const x = u.decl(d);
+            if (x.flags.visibility != .none) return x.flags.visibility;
+            var s = x.scope;
+            while (s != none and switch (u.scope(s).kind) {
+                .class, .function, .namespace => u.scope(s).decl == none,
+                else => true,
+            }) s = u.scope(s).parent;
+            d = if (s == none) none else u.scope(s).decl;
+        }
+        return if (g.defined and m.o.hidden) .hidden else .default;
+    }
+    fn aliasOf(m: *const Module, d: u32) ?[]const u8 {
+        const k = m.u.linkageOf(d) orelse return null;
+        return if (k.alias == none) null else m.u.text(k.alias);
+    }
+    /// Lower numbers begin earlier.
+    pub fn priorityOf(m: *const Module, d: u32) u16 {
+        return if (m.u.linkageOf(d)) |k| k.init_priority else 65535;
+    }
+    fn beginsBefore(m: *Module, a: u32, b: u32) bool {
+        const x = m.priorityOf(a);
+        const y = m.priorityOf(b);
+        return if (x != y) x < y else a < b;
+    }
+
+    pub fn keyOf(what: What, d: u32, more: u32) u64 {
+        return (@as(u64, @backingInt(what)) << 56) | (@as(u64, more & 0xff_ffff) << 32) | d;
+    }
+
+    /// The text of a mangled name, kept.
+    pub fn kept(m: *Module, name: []const u8) Error![]const u8 {
+        // Mach-O has an underscore in front of every name of C.
+        if (m.format != .macho) return m.u.text(try m.u.symbols.intern(name));
+        const at = try m.fmtText("_{s}", .{name});
+        return m.u.text(try m.u.symbols.intern(at));
+    }
+    /// A name nobody else has, for things only this file sees.
+    pub fn own(m: *Module, what: []const u8) Error![]const u8 {
+        m.number += 1;
+        return m.kept(try m.fmtText("{s}.{d}", .{ what, m.number }));
+    }
+
+    pub fn functionOf(m: *Module, d: u32, v: mangle.Variant) Error!*Global {
+        const key = keyOf(.function, d, @backingInt(v));
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        const x = m.u.decl(d).*;
+        if (m.u.funcOf(d).deleted) return m.fail(x.loc, "the deleted function '{s}' is needed", x.name);
+        const alias = m.aliasOf(d);
+        const has = alias != null or try m.hasBody(d);
+        const binding = try m.bindingOf(d);
+        var g: Global = .{
+            .alias = alias,
+            .link = undefined,
+            .name = m.u.text(x.name),
+            .kind = .function,
+            .what = .function,
+            .decl = d,
+            .variant = v,
+            .binding = if (x.flags.weak and binding == .external) .weak else binding,
+            .defined = has,
+            .noreturn_ = x.flags.noreturn,
+            .used = x.flags.used,
+            .alignment = x.alignment,
+        };
+        // An inline function without a body here is somewhere else.
+        if (!has and g.binding == .once) g.binding = .external;
+        if (!has and g.binding == .local) return m.fail(x.loc, "the function '{s}' is used and has no body", x.name);
+        g.link = try m.functionName(d, v, g.binding == .local);
+        // The name says to the library which `main` it is.
+        if (m.arch == .wasm32 and m.o.hosted and std.mem.eql(u8, g.link, "main") and m.u.types.params_of(x.ty).len == 2) g.link = "__main_argc_argv";
+        // A function of this file only, and one with the same name elsewhere in it.
+        if (g.binding == .local and m.links.get(try m.u.symbols.intern(g.link)) != null) g.link = try m.own(g.link);
+        return m.add(key, g);
+    }
+    fn functionName(m: *Module, d: u32, v: mangle.Variant, local: bool) Error![]const u8 {
+        var w: mangle.Mangler = .init(m.u, m.name_buf);
+        if (!local) return m.kept(try w.symbol(d, v));
+        // What only this file sees may have no name in the ABI: a lambda of a variable.
+        m.u.log.quiet += 1;
+        defer m.u.log.quiet -= 1;
+        const name = w.symbol(d, v) catch |e| {
+            if (e == error.NoSpace) return e;
+            return m.own("function");
+        };
+        return m.kept(name);
+    }
+
+    /// Whether the code of `d` is made here.
+    pub fn hasBody(m: *Module, d: u32) Error!bool {
+        try template.define(m.p, d, m.u.decl(d).loc);
+        const f = m.u.funcOf(d);
+        return f.body != none or !f.body_tokens.empty() or f.synthesized or f.reading;
+    }
+
+    /// A variable that lives as long as the program or thread.
+    pub fn variableOf(m: *Module, d: u32) Error!*Global {
+        const key = keyOf(.variable, d, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        const u = m.u;
+        if (!u.decl(d).flags.defined) if (u.memberOf(d)) |c| try template.defineMembers(m.p, c);
+        const x = u.decl(d).*;
+        const alias = m.aliasOf(d);
+        const defined = alias != null or (x.flags.defined and !x.flags.@"extern");
+        const k = u.scope(x.scope).kind;
+        if (!defined and (k == .block or k == .function)) return m.fail(x.loc, "a declaration inside a function of a variable outside is not supported yet", none);
+        var g: Global = .{
+            .alias = alias,
+            .link = undefined,
+            .name = u.text(x.name),
+            .kind = .variable,
+            .what = .variable,
+            .decl = d,
+            .ty = x.ty,
+            .binding = try m.bindingOf(d),
+            .defined = defined,
+            .thread_local = x.flags.thread_local,
+            .used = x.flags.used,
+            .alignment = x.alignment,
+        };
+        if (x.flags.weak and g.binding == .external) g.binding = .weak;
+        if (!defined and g.binding == .once) g.binding = .external;
+        if (!defined and g.binding == .local) return m.fail(x.loc, "the variable '{s}' is used and not defined", x.name);
+        if (x.name == none or x.flags.anonymous) {
+            // A structured binding, an unnamed union.
+            g.binding = .local;
+            g.link = try m.own("unnamed");
+        } else {
+            var w: mangle.Mangler = .init(u, m.name_buf);
+            g.link = try m.kept(try w.symbol(d, .plain));
+            // Two functions of the file may have one of the same name.
+            if (g.binding == .local) if (m.links.get(try u.symbols.intern(g.link)) != null) {
+                g.link = try m.own(g.link);
+            };
+        }
+        return m.add(key, g);
+    }
+
+    pub fn guardOf(m: *Module, d: u32) Error!*Global {
+        const key = keyOf(.guard, d, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        const v = (try m.variableOf(d)).*;
+        var g: Global = .{ .link = undefined, .name = "", .kind = .variable, .what = .guard, .decl = d, .ty = .basic(if (m.u.target.armGuards()) .uint else .ullong), .binding = v.binding, .defined = true, .thread_local = v.thread_local };
+        if (g.binding == .external or g.binding == .weak) g.binding = .local;
+        if (g.binding == .local) {
+            g.link = try m.own("guard");
+        } else {
+            var w: mangle.Mangler = .init(m.u, m.name_buf);
+            g.link = try m.kept(try w.ofVariable(.guard, d));
+        }
+        return m.add(key, g);
+    }
+
+    /// The `n`th object that a reference in the initializer of `d` keeps alive.
+    pub fn temporaryOf(m: *Module, d: u32, n: u32, ty: Type) Error!*Global {
+        const key = keyOf(.temporary, d, n);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        const v = (try m.variableOf(d)).*;
+        var g: Global = .{ .link = undefined, .name = "", .kind = .variable, .what = .temporary, .decl = d, .n = n, .ty = ty, .binding = v.binding, .defined = true, .thread_local = v.thread_local };
+        if (g.binding == .external or g.binding == .weak) g.binding = .local;
+        if (g.binding == .local) {
+            g.link = try m.own("temporary");
+        } else {
+            var w: mangle.Mangler = .init(m.u, m.name_buf);
+            g.link = try m.kept(try w.referenceTemporary(d, n));
+        }
+        return m.add(key, g);
+    }
+
+    /// The constant object number `o`.
+    pub fn objectOf(m: *Module, o: u32) Error!*Global {
+        const key = keyOf(.object, o, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        return m.add(key, .{ .link = try m.own("constant"), .name = "", .kind = .variable, .what = .object, .n = o, .ty = m.u.objects.at(o).ty, .defined = true });
+    }
+
+    /// The function that destroys variable `d`, or its temporary `n` (counted from 1).
+    pub fn destroyerOf(m: *Module, d: u32, n: u32, ty: Type) Error!*Global {
+        const key = keyOf(.destroyer, d, n);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        return m.add(key, .{ .link = try m.own("destroy"), .name = "", .kind = .function, .what = .destroyer, .decl = d, .n = n, .ty = ty, .defined = true });
+    }
+
+    /// The function that starts variable `d` before `main`.
+    pub fn initializerOf(m: *Module, d: u32) Error!*Global {
+        const key = keyOf(.initializer, d, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        return m.add(key, .{ .link = try m.own("initialize"), .name = "", .kind = .function, .what = .initializer, .decl = d, .defined = true });
+    }
+
+    /// Whether `d` belongs to a function.
+    fn isOfFunction(m: *const Module, d: u32) bool {
+        const u = m.u;
+        const s = u.decl(d).scope;
+        if (s == none) return false;
+        return switch (u.scope(s).kind) {
+            .block, .function, .params => true,
+            else => false,
+        };
+    }
+    /// Whether thread_local variable `d`, which is defined here, takes code to begin or end.
+    pub fn isLively(m: *Module, d: u32) Error!bool {
+        const g = try m.variableOf(d);
+        if (g.lively == null) g.lively = lower.needsDestroying(m.u, m.u.decl(d).ty) or try m.startOf(d) == .dynamic;
+        return g.lively.?;
+    }
+    /// The function that gives the address of variable `d`; null: the variable can be taken as it is.
+    pub fn wrapperOf(m: *Module, d: u32) Error!?*Global {
+        const x = m.u.decl(d).*;
+        if (!x.flags.thread_local or m.isOfFunction(d)) return null;
+        const v = try m.variableOf(d);
+        if (v.defined) {
+            if (!try m.isLively(d)) return null;
+        } else if (x.flags.constinit) return null;
+        return try m.threadWrapper(d);
+    }
+    fn threadWrapper(m: *Module, d: u32) Error!*Global {
+        const key = keyOf(.thread_wrapper, d, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        const v = (try m.variableOf(d)).*;
+        const mac = m.format == .macho;
+        var w: mangle.Mangler = .init(m.u, m.name_buf);
+        return m.add(key, .{
+            .link = if (v.binding == .local) try m.own("wrapper") else try m.kept(try w.ofVariable(.tls_wrapper, d)),
+            .name = "",
+            .kind = .function,
+            .what = .thread_wrapper,
+            .decl = d,
+            .binding = if (v.binding == .local) .local else if (mac and v.binding != .once) .external else .once,
+            .defined = v.defined or !mac,
+        });
+    }
+    /// The function that has variable `d` begin. Of one of another file: perhaps there is none.
+    pub fn threadInit(m: *Module, d: u32) Error!*Global {
+        const key = keyOf(.thread_init, d, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        const v = (try m.variableOf(d)).*;
+        var w: mangle.Mangler = .init(m.u, m.name_buf);
+        return m.add(key, .{
+            .link = if (v.binding == .local) try m.own("begin") else try m.kept(try w.ofVariable(.tls_init, d)),
+            .name = "",
+            .kind = .function,
+            .what = .thread_init,
+            .decl = d,
+            .binding = if (v.defined) v.binding else .weak,
+            .defined = v.defined,
+        });
+    }
+    /// The function that has all of them begin. It is made at the end, when all are known.
+    pub fn threadStart(m: *Module) Error!*Global {
+        if (m.thread_start != none) return m.globals.at(m.thread_start);
+        const g = try m.add(keyOf(.thread_start, 0, 0), .{ .link = try m.own("__tls_init"), .name = "", .kind = .function, .what = .thread_start, .needed = true, .defined = true });
+        m.thread_start = m.indexOf(g);
+        return g;
+    }
+    pub fn threadGuard(m: *Module) Error!*Global {
+        const key = keyOf(.thread_guard, 0, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        return m.add(key, .{ .link = try m.own("__tls_guard"), .name = "", .kind = .variable, .what = .thread_guard, .ty = .basic(.uchar), .defined = true, .thread_local = true });
+    }
+
+    pub fn invokerOf(m: *Module, d: u32) Error!*Global {
+        const key = keyOf(.invoker, d, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        return m.add(key, .{ .link = try m.own("lambda"), .name = "", .kind = .function, .what = .invoker, .decl = d, .defined = true });
+    }
+
+    /// The body of coroutine `d`: gen_coroutine.sig makes it before the function itself.
+    pub fn coroutineOf(m: *Module, d: u32) Error!*Global {
+        const key = keyOf(.coroutine, d, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        return m.add(key, .{ .link = try m.own("coroutine"), .name = "", .kind = .function, .what = .coroutine, .decl = d, .needed = true, .defined = true });
+    }
+    pub fn coroutineEndOf(m: *Module, d: u32) Error!*Global {
+        const key = keyOf(.coroutine_end, d, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        return m.add(key, .{ .link = try m.own("coroutine_end"), .name = "", .kind = .function, .what = .coroutine_end, .decl = d, .defined = true });
+    }
+    pub fn noopFrame(m: *Module) Error!*Global {
+        const key = keyOf(.noop_frame, 0, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        return m.add(key, .{ .link = try m.own("noop_frame"), .name = "", .kind = .variable, .what = .noop_frame, .ty = .basic(.uchar), .defined = true });
+    }
+    fn noopFunction(m: *Module) Error!*Global {
+        const key = keyOf(.noop, 0, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        return m.add(key, .{ .link = try m.own("noop"), .name = "", .kind = .function, .what = .noop, .defined = true });
+    }
+
+    // ---- what the linker is told ----
+
+    /// Whether `d` was made from a template and not written for these arguments.
+    pub fn isTemplated(m: *const Module, d: u32) bool {
+        const u = m.u;
+        var x = d;
+        while (true) {
+            const y = u.decl(x);
+            if (y.flags.specialized) return false;
+            if (y.from != none) {
+                if (y.args == none or u.decl(y.from).kind != .template) return true;
+                const i = u.instance(y.from, y.args) orelse return true;
+                if (u.instances.at(i).state != .explicit) return true;
+            }
+            // Of a local class: also what the function around is.
+            x = m.around(x) orelse return false;
+        }
+    }
+    /// The class or function whose scope `d` is in.
+    fn around(m: *const Module, d: u32) ?u32 {
+        const u = m.u;
+        var s = u.decl(d).scope;
+        while (s != none) : (s = u.scope(s).parent) switch (u.scope(s).kind) {
+            .class, .function => return if (u.scope(s).decl == none) null else u.scope(s).decl,
+            .global, .namespace => return null,
+            else => {},
+        };
+        return null;
+    }
+
+    fn bindingOf(m: *Module, d: u32) Error!Global.Binding {
+        const u = m.u;
+        const x = u.decl(d).*;
+        if (m.isInternal(d, 0)) return .local;
+        // Members of classes inside of functions are as good as inline.
+        if (x.flags.@"inline" or m.isTemplated(d)) return .once;
+        if (x.kind == .function and u.funcOf(d).implicit) return .once;
+        const o = m.around(d) orelse return .external;
+        if (u.decl(o).kind == .function) {
+            // A static variable is what its function is.
+            const f = try m.bindingOf(o);
+            return if (f == .once) .once else .local;
+        }
+        if (m.insideFunction(o)) return .once;
+        // `static const int n = 3;` in a class whose definition is elsewhere.
+        if (x.kind == .variable and x.flags.defined and x.flags.static) return if (!x.flags.outside and x.init != none and u.types.cvOf(x.ty).is_const and u.types.isScalar(u.types.cvOf(x.ty))) .once else .external;
+        return .external;
+    }
+    pub fn insideFunction(m: *const Module, d: u32) bool {
+        var x: ?u32 = d;
+        while (x) |y| : (x = m.around(y)) if (m.u.decl(y).kind == .function) return true;
+        return false;
+    }
+
+    /// Nobody outside of this file can name it: `static`, unnamed namespaces, types from there.
+    pub fn isInternal(m: *const Module, d: u32, depth: u32) bool {
+        const u = m.u;
+        const x = u.decl(d);
+        if (x.flags.internal) return true;
+        if (depth > 20) return false;
+        if (x.flags.c_linkage) return false;
+        const outer = m.around(d);
+        if (outer) |o| {
+            if (m.isInternal(o, depth + 1)) return true;
+        } else if (x.kind == .class and (x.name == none or u.classOf(d).lambda)) return true;
+        if (x.args != none) for (u.types.argsOf(x.args)) |a| if (m.argInternal(a, depth + 1)) return true;
+        if (x.kind == .function) {
+            for (u.types.params_of(x.ty)) |t| if (m.typeInternal(t, depth + 1)) return true;
+        } else if (x.kind == .variable) return m.typeInternal(x.ty, depth + 1);
+        return false;
+    }
+    fn argInternal(m: *const Module, a: types.Arg, depth: u32) bool {
+        return switch (a.kind) {
+            .type => m.typeInternal(a.ty, depth),
+            .address, .template => a.x != none and m.isInternal(a.x, depth),
+            .pack => for (m.u.types.argsOf(a.x)) |b| {
+                if (m.argInternal(b, depth)) break true;
+            } else false,
+            else => false,
+        };
+    }
+    pub fn typeInternal(m: *const Module, ty: Type, depth: u32) bool {
+        const t = &m.u.types;
+        if (ty == types.no_type or depth > 20) return false;
+        const n = t.node(ty);
+        return switch (n.kind) {
+            .pointer, .lref, .rref, .array => m.typeInternal(n.a, depth),
+            .member_ptr => m.typeInternal(n.a, depth) or m.typeInternal(t.memberClass(ty), depth),
+            .record, .enum_ => m.isInternal(n.b, depth),
+            .func => blk: {
+                if (m.typeInternal(n.a, depth)) break :blk true;
+                for (t.params_of(ty)) |p| if (m.typeInternal(p, depth + 1)) break :blk true;
+                break :blk false;
+            },
+            else => false,
+        };
+    }
+
+    // ---- the file ----
+
+    pub fn run(m: *Module, backend: anytype) Error!void {
+        var text = m.u.first_asm;
+        while (text != none) {
+            const x = m.u.tree(text).*;
+            if (m.out == null) return m.fail(x.loc, "asm outside of functions needs an assembler, which is not supported here", none);
+            try m.print("\t.text\n{s}\n", .{m.u.strings.items[x.a..][0..x.b]});
+            text = x.c;
+        }
+        m.roots() catch |e| if (e != error.Invalid) return e else {
+            m.failed = true;
+        };
+        var i: u32 = 0;
+        while (true) {
+            while (i < m.queue.len) : (i += 1) {
+                const g = m.globals.at(m.queue.at(i).*);
+                m.now = g;
+                defer m.now = null;
+                const r = if (g.kind == .function) lower.compile(m, g, backend) else m.data(g, backend);
+                if (g.what == .variable) if (m.debug) |*x| try x.variable(g);
+                r catch |e| {
+                    // The others may have something to say too.
+                    if (e != error.Invalid) return e;
+                    m.failed = true;
+                };
+            }
+            if (m.thread_start != none and !m.thread_made) {
+                m.thread_made = true;
+                std.mem.sort(u32, m.threads.slice(), {}, std.sort.asc(u32));
+                _ = try m.queue.add(m.thread_start);
+                continue;
+            }
+            if (m.starting.len == 0 or m.start != none) break;
+            const file = if (std.mem.lastIndexOfAny(u8, m.path, "/\\")) |k| m.path[k + 1 ..] else m.path;
+            // In the order of the definitions, where nothing else is said.
+            std.mem.sort(u32, m.starting.slice(), m, beginsBefore);
+            var last: ?u16 = null;
+            for (m.starting.slice()) |d| {
+                const n = m.priorityOf(d);
+                if (last == n) continue;
+                last = n;
+                const g = try m.add(keyOf(.start, 0, n), .{ .link = try m.own(try m.fmtText("_GLOBAL__sub_I_{s}", .{file})), .name = "", .kind = .function, .what = .start, .n = n, .defined = true });
+                if (m.start == none) m.start = m.indexOf(g);
+                m.starts += 1;
+                try m.need(g);
+            }
+        }
+        if (m.failed or m.u.log.errors != 0) return error.Invalid;
+        for (m.pool.slice()) |*c| {
+            try backend.object(m, &Object{ .g = null, .link = c.link, .size = c.bytes.len, .kind = .rodata, .alignment = c.alignment, .bytes = c.bytes });
+        }
+        const zeros: [8]u8 = @splat(0);
+        const size = m.wordSize();
+        const zero = zeros[0..size];
+        for (m.words.slice()) |*w| {
+            try backend.object(m, &Object{ .g = null, .link = w.label, .size = size, .kind = .relro, .alignment = size, .bytes = zero, .relocs = &.{.{ .at = 0, .link = w.link, .add = 0 }} });
+        }
+        for (0..m.starts) |k| {
+            const f = m.globals.at(m.start + @as(u32, @intCast(k)));
+            try backend.object(m, &Object{ .g = null, .link = "", .size = size, .kind = .init, .alignment = size, .bytes = zero, .relocs = &.{.{ .at = 0, .link = f.link, .add = 0 }}, .priority = @intCast(f.n) });
+        }
+        for (m.u.linkages.slice()) |k| inline for (.{ "constructor", "destructor" }) |which| if (@field(k, which)) |order| {
+            const d = k.decl;
+            if (m.u.decl(d).kind != .function) return m.fail(m.u.decl(d).loc, "only a function can run before or after 'main'", none);
+            if (m.known.get(keyOf(.function, d, @backingInt(mangle.Variant.plain)))) |g| {
+                const f = m.globals.at(g);
+                if (m.arch == .wasm32) {
+                    const ty = m.u.decl(d).ty;
+                    if (m.u.types.params_of(ty).len != 0 or m.u.types.kind(m.u.types.node(ty).a) != .void) return m.fail(m.u.decl(d).loc, "a constructor or destructor function with parameters or a result is not supported on WebAssembly", none);
+                }
+                if (f.defined) try backend.object(m, &Object{ .g = null, .link = "", .size = size, .kind = if (which[0] == 'c') .init else .fini, .alignment = size, .bytes = zero, .relocs = &.{.{ .at = 0, .link = f.link, .add = 0 }}, .priority = order });
+            }
+        };
+    }
+
+    /// What has to be there though nobody here may use it.
+    fn roots(m: *Module) Error!void {
+        const u = m.u;
+        var bad = false;
+        // More declarations come while templates are read; none of those is a root.
+        const n = u.decls.len;
+        for (0..n) |k| {
+            const d: u32 = @intCast(k);
+            m.root(d) catch |e| {
+                if (e != error.Invalid) return e;
+                bad = true;
+            };
+        }
+        // What has a second name may be known in this file only.
+        for (u.linkages.slice()) |k| if (k.alias != none) for (0..n) |i| {
+            const d: u32 = @intCast(i);
+            const x = u.decl(d);
+            if (x.name != k.alias or d == k.decl or u.memberOf(d) != null) continue;
+            if (x.kind == .function and x.flags.c_linkage and x.flags.defined) try m.need(try m.functionOf(d, .plain));
+            if (x.kind == .variable and x.flags.defined and u.scope(x.scope).kind == .global) try m.need(try m.variableOf(d));
+        };
+        if (bad) return error.Invalid;
+    }
+    fn root(m: *Module, d: u32) Error!void {
+        const u = m.u;
+        const x = u.decl(d).*;
+        if (x.flags.invalid or u.types.isDependent(x.ty)) return;
+        if (u.linkageOf(d)) |k| if (k.alias != none) {
+            return m.need(if (x.kind == .function) try m.functionOf(d, .plain) else if (x.kind == .variable) try m.variableOf(d) else return);
+        };
+        switch (x.kind) {
+            .function => {
+                const f = u.funcOf(d).*;
+                const runs = if (u.linkageOf(d)) |k| (k.constructor != null or k.destructor != null) and x.flags.defined else false;
+                if (runs) return m.need(try m.functionOf(d, .plain));
+                const written = f.body != none or (f.synthesized and !f.implicit and x.flags.defined);
+                const wanted = x.flags.used or x.flags.made_here;
+                if (!(written or wanted) or f.deleted) return;
+                const b = try m.bindingOf(d);
+                if (b != .external and !wanted) return;
+                if (!try m.hasBody(d)) return;
+                switch (f.role) {
+                    .constructor, .destructor => {
+                        try m.need(try m.functionOf(d, .complete));
+                        try m.need(try m.functionOf(d, .base));
+                        if (f.virtual) try m.need(try m.functionOf(d, .deleting));
+                    },
+                    else => try m.need(try m.functionOf(d, .plain)),
+                }
+                if (f.virtual) try tables.needWith(m, d);
+            },
+            .variable => {
+                if (x.scope == none) return;
+                const k = u.scope(x.scope).kind;
+                if (k != .global and k != .namespace and k != .class) return;
+                if (!x.flags.defined or x.flags.@"extern") return;
+                if (x.init != none and u.tree(x.init).flags.dependent) return;
+                if (x.flags.used or x.flags.made_here) return m.need(try m.variableOf(d));
+                // Members of templates only when they are used.
+                if (m.isTemplated(d)) return;
+                if (try m.bindingOf(d) != .external and !x.flags.outside and !lower.needsDestroying(u, x.ty) and try m.startOf(d) != .dynamic) return;
+                try m.need(try m.variableOf(d));
+            },
+            else => {},
+        }
+    }
+
+    // ---- static data ----
+
+    /// Whether everything a static variable gets from this tree is zero.
+    fn isZero(m: *const Module, e: u32) bool {
+        const u = m.u;
+        if (e == none) return true;
+        const x = u.tree(e).*;
+        return switch (x.op) {
+            .int => x.value == 0 and x.a == 0 and x.b == 0,
+            .braced => blk: {
+                if (u.types.kind(x.ty) != .array and !vectors.isWide(&u.types, x.ty)) break :blk false;
+                if (!m.isZero(x.c)) break :blk false;
+                for (u.list(x.b)) |k| if (!m.isZero(k)) break :blk false;
+                break :blk true;
+            },
+            .construct => x.a != none and u.funcOf(x.a).trivial and u.list(x.b).len == 0,
+            else => false,
+        };
+    }
+
+    pub fn startOf(m: *Module, d: u32) Error!Start {
+        const u = m.u;
+        const x = u.decl(d).*;
+        if (x.init == none or m.isZero(x.init)) return .zero;
+        const is_object = wide.isObject(&u.types, x.ty);
+        if (is_object and x.x != none) return .{ .object = x.x };
+        // What makes a constant too large, or is not constant, is code.
+        if (is_object and (try layout.sizeOf(u, x.ty, x.loc)).size > 1 << 20) return .dynamic;
+        const mark = .{ u.objects.len, u.constants.len };
+        u.log.quiet += 1;
+        defer u.log.quiet -= 1;
+        if (is_object) {
+            const o = constant_.object(m.p, d) catch {
+                u.objects.len = mark[0];
+                u.constants.len = mark[1];
+                return .dynamic;
+            };
+            return .{ .object = o };
+        }
+        const v = constant_.value(m.p, x.init) catch return .dynamic;
+        if (v == .nothing or (v == .address and v.address.base == .local)) return .dynamic;
+        return .{ .value = v };
+    }
+
+    fn data(m: *Module, g: *Global, backend: anytype) Error!void {
+        const u = m.u;
+        switch (g.what) {
+            .vtable, .vtt, .construction, .type_info, .type_name => return tables.write(m, g, backend),
+            .noop_frame => {
+                const f = try m.noopFunction();
+                try m.need(f);
+                const w = m.wordSize();
+                const zeros: [16]u8 = @splat(0);
+                return backend.object(m, &Object{ .g = g, .link = g.link, .size = 2 * w, .kind = .relro, .alignment = w, .bytes = zeros[0 .. 2 * w], .relocs = &.{ .{ .at = 0, .link = f.link, .add = 0 }, .{ .at = w, .link = f.link, .add = 0 } } });
+            },
+            else => {},
+        }
+        const loc = if (g.decl != none) u.decl(g.decl).loc else 0;
+        const z = if (u.types.isRef(g.ty)) types.Types.Size{ .size = 8, .alignment = 8 } else try layout.sizeOf(u, g.ty, loc);
+        var x: Object = .{
+            .g = g,
+            .link = g.link,
+            .size = z.size,
+            .kind = .bss,
+            .alignment = @max(g.alignment, z.alignment),
+            .thread_local = g.thread_local and m.hasThreads(),
+        };
+        var from: Start = .zero;
+        switch (g.what) {
+            .variable => {
+                from = try m.startOf(g.decl);
+                const local = m.isOfFunction(g.decl);
+                const ends = lower.needsDestroying(u, g.ty);
+                const lively = (from == .dynamic or ends) and !local;
+                if (g.thread_local) {
+                    if (g.binding == .external or g.binding == .weak) {
+                        // Other files use these.
+                        if (m.format == .macho) {
+                            if (!local and !u.decl(g.decl).flags.constinit) try m.need(try m.threadWrapper(g.decl));
+                        } else if (lively) try m.need(try m.threadInit(g.decl));
+                    }
+                    // Those that every file may have begin on their own.
+                    if (lively and g.binding != .once) {
+                        _ = try m.threads.add(g.decl);
+                        try m.need(try m.initializerOf(g.decl));
+                    }
+                } else if (lively) {
+                    _ = try m.starting.add(g.decl);
+                    // Now, not when the list is made: it may need more variables that start.
+                    try m.need(try m.initializerOf(g.decl));
+                }
+            },
+            .object => from = .{ .object = g.n },
+            else => {},
+        }
+        if (from == .zero or from == .dynamic) return backend.object(m, &x);
+        var s: base.Arena = .{ .mem = m.mem };
+        const bytes = try s.fill(u8, @intCast(x.size), 0);
+        var relocs: base.List(Reloc) = undefined;
+        switch (from) {
+            .value => |v| {
+                relocs = try .init(&s, 2);
+                try m.writeCell(bytes, &relocs, &.{ .value = v, .at = 0, .bits = @intCast(x.size * 8), .ty = g.ty.bare(), .set = true }, loc);
+            },
+            .object => |o| {
+                const y = u.objects.at(o).*;
+                // Every word may be an address.
+                relocs = try .init(&s, @intCast(y.n + x.size / 8 + 1));
+                for (0..y.n) |k| {
+                    const c = u.constants.at(y.first + @as(u32, @intCast(k))).*;
+                    if (c.set and c.value != .nothing) try m.writeCell(bytes, &relocs, &c, loc);
+                }
+                try tables.pointersIn(m, &relocs, u.constants.items[y.first..][0..y.n], g.ty, 0, loc);
+            },
+            else => unreachable,
+        }
+        std.mem.sort(Reloc, relocs.slice(), {}, Reloc.before);
+        x.bytes = bytes;
+        x.relocs = relocs.slice();
+        const cv = u.types.cvOf(g.ty);
+        const fixed = g.what == .object or u.types.isRef(g.ty) or (cv.is_const and !cv.is_volatile and !m.hasMutable(cv) and !lower.needsDestroying(u, g.ty));
+        x.kind = if (!fixed) .data else if (x.relocs.len != 0) .relro else .rodata;
+        return backend.object(m, &x);
+    }
+
+    fn hasMutable(m: *const Module, ty: Type) bool {
+        const u = m.u;
+        const c = u.classType(u.types.cvOf(ty)) orelse return false;
+        for (u.basesOf(c)) |b| if (m.hasMutable(b.ty)) return true;
+        for (u.fieldsOf(c)) |f| if (u.decl(f).flags.mutable or m.hasMutable(u.decl(f).ty)) return true;
+        return false;
+    }
+
+    /// High byte first, bits count from the highest one of the first byte.
+    fn writeBits(big: bool, bytes: []u8, at: u64, bits: u32, v: u128) void {
+        for (0..@min(bits, 128)) |k| {
+            const i = if (big) at + bits - 1 - k else at + k;
+            const mask = if (big) @as(u8, 0x80) >> @intCast(i % 8) else @as(u8, 1) << @intCast(i % 8);
+            const b = &bytes[@intCast(i / 8)];
+            if ((v >> @intCast(k)) & 1 != 0) b.* |= mask else b.* &= ~mask;
+        }
+    }
+
+    /// The bytes of a floating point number of type `ty`; at least 16.
+    pub fn realBytes(m: *const Module, to: []u8, ty: Type, v: f128) void {
+        const bits: u32 = switch (m.u.types.kind(ty)) {
+            .float16 => 16,
+            .float => 32,
+            .double => 64,
+            .ldouble => m.u.target.longDoubleBits(),
+            else => 128,
+        };
+        const x: u128 = switch (bits) {
+            16 => @as(u16, @bitCast(@as(f16, @floatCast(v)))),
+            32 => @as(u32, @bitCast(@as(f32, @floatCast(v)))),
+            64 => @as(u64, @bitCast(@as(f64, @floatCast(v)))),
+            80 => @as(u80, @bitCast(@as(f80, @floatCast(v)))),
+            else => @bitCast(v),
+        };
+        var b: [16]u8 = undefined;
+        std.mem.writeInt(u128, &b, x, .little);
+        const n = @min(to.len, 16);
+        @memcpy(to[0..n], b[0..n]);
+    }
+    /// The same for memory: as the processor wants to read it. `to` is as long as the type.
+    fn realInMemory(m: *const Module, to: []u8, ty: Type, v: f128) void {
+        m.realBytes(to, ty, v);
+        m.ordered(to);
+    }
+    /// Turns the bytes of a floating point number, the lowest one first, into those of memory.
+    pub fn ordered(m: *const Module, b: []u8) void {
+        if (!m.arch.isBig()) return;
+        // The 68881's number of 80 bits: the exponent, a gap of 16 bits, the fraction.
+        if (b.len == 12) {
+            const x = b[0..12].*;
+            b[0..4].* = .{ x[9], x[8], 0, 0 };
+            for (b[4..12], 0..) |*to, k| to.* = x[7 - k];
+        } else std.mem.reverse(u8, b);
+    }
+
+    fn writeCell(m: *Module, bytes: []u8, relocs: *base.List(Reloc), c: *const constant_.Cell, loc: u32) Error!void {
+        const u = m.u;
+        const first: usize = @intCast(c.at / 8);
+        const ty = u.types.unatomic(c.ty);
+        switch (c.value) {
+            .nothing => {},
+            .int => |v| writeBits(m.arch.isBig(), bytes, c.at, c.bits, @bitCast(v)),
+            .real => |v| m.realInMemory(bytes[first..][0..@min(16, c.bits / 8)], ty, v),
+            .address => |a| {
+                const to = bytes[first..];
+                const n = m.wordSize();
+                if (u.types.kind(ty) == .member_ptr) {
+                    const w = try m.memberPointer(ty, if (a.isNull()) none else a.x, loc);
+                    if (w.sym) |g| {
+                        _ = try relocs.add(.{ .at = first, .link = g.link, .add = 0 });
+                        m.writeWord(to[n..][0..n], w.offset);
+                    } else if (w.slot) |k| {
+                        m.writeWord(to[0..n], k);
+                        m.writeWord(to[n..][0..n], w.offset);
+                    } else m.writeWord(to[0..n], w.offset);
+                    return;
+                }
+                if (a.isNull()) return m.writeWord(to[0..n], a.offset);
+                _ = try relocs.add(.{ .at = first, .link = try m.linkOf(a, loc), .add = a.offset });
+            },
+        }
+    }
+
+    /// The low bytes of `x`.
+    pub fn writeWord(m: *const Module, to: []u8, x: i64) void {
+        var b: [8]u8 = undefined;
+        if (m.arch.isBig()) {
+            std.mem.writeInt(i64, &b, x, .big);
+            @memcpy(to, b[8 - to.len ..]);
+        } else {
+            std.mem.writeInt(i64, &b, x, .little);
+            @memcpy(to, b[0..to.len]);
+        }
+    }
+
+    pub const MemberPointer = struct {
+        /// Of a function: its address goes first, `offset` follows. Else `offset` is all.
+        sym: ?*Global = null,
+        /// Of a virtual one: where it is in the vtable, instead of the address.
+        slot: ?i64 = null,
+        offset: i64,
+    };
+
+    /// A pointer to member of type `ty`, to field or function `d`; none: null.
+    pub fn memberPointer(m: *Module, ty: Type, d: u32, loc: u32) Error!MemberPointer {
+        const u = m.u;
+        const is_function = u.types.kind(u.types.node(ty).a) == .func;
+        if (d == none) return .{ .offset = @as(i64, if (is_function) 0 else -1) };
+        const from = u.classType(u.types.memberClass(ty)) orelse return m.fail(loc, "a pointer to a member of this type is not supported yet", none);
+        const off = try lower.baseOffset(u, from, u.memberOf(d).?, loc);
+        if (is_function) {
+            if (u.funcOf(d).virtual) {
+                // On ARM functions may begin at odd addresses: there the other half says that it is virtual.
+                const n = @as(i64, m.wordSize()) * try vtable.slotOf(m.p, d);
+                return if (u.target.armMembers()) .{ .slot = n, .offset = 2 * off + 1 } else .{ .slot = n + 1, .offset = off };
+            }
+            const g = try m.functionOf(d, .plain);
+            try m.need(g);
+            return .{ .sym = g, .offset = if (u.target.armMembers()) 2 * off else off };
+        }
+        try layout.layOut(u, u.memberOf(d).?);
+        return .{ .offset = off + @as(i64, @intCast(u.fieldOf(d).offset)) };
+    }
+
+    /// The name of what an address in a constant is counted from.
+    pub fn linkOf(m: *Module, a: constant_.Address, loc: u32) Error![]const u8 {
+        const u = m.u;
+        switch (a.base) {
+            .decl => {
+                const g = if (u.decl(a.x).kind == .function) (if (m.isLambdaCall(a.x)) try m.invokerOf(a.x) else try m.functionOf(a.x, .plain)) else try m.staticOf(a.x);
+                if (g.thread_local) return m.fail(loc, "the address of a thread_local variable is no constant", none);
+                try m.need(g);
+                return g.link;
+            },
+            .string => return m.syms.at(try m.string(a.x)).link,
+            .type_info => {
+                const g = try tables.infoOf(m, .of(a.x));
+                try m.need(g);
+                return g.link;
+            },
+            .object => {
+                const g = try m.objectOf(a.x);
+                try m.need(g);
+                return g.link;
+            },
+            else => return m.fail(loc, "the address of a temporary object here is not supported yet", none),
+        }
+    }
+    /// A variable that a constant points to; one of a function that is constant is kept as an object.
+    fn staticOf(m: *Module, d: u32) Error!*Global {
+        if (lower.isAutomatic(m.u, d)) return m.objectOf(try constant_.object(m.p, d));
+        return m.variableOf(d);
+    }
+    fn isLambdaCall(m: *const Module, d: u32) bool {
+        const c = m.u.memberOf(d) orelse return false;
+        return m.u.classOf(c).lambda and m.u.funcOf(d).role == .operator and !m.u.decl(d).flags.static;
+    }
+
+    /// Bytes that never change, by their value.
+    pub fn constant(m: *Module, bytes: []const u8, alignment: u32) Error!u32 {
+        const y = try m.u.symbols.intern(bytes);
+        const key = (@as(u64, alignment) << 32) | y;
+        if (m.constants.get(key)) |s| return s;
+        const link = try m.localLabel("C");
+        _ = try m.pool.add(.{ .link = link, .bytes = m.u.text(y), .alignment = alignment });
+        const s = try m.symNamed(link, false);
+        try m.constants.put(key, s);
+        return s;
+    }
+    /// The label of a word with the address of `link`. It is written at the end of the file.
+    pub fn wordFor(m: *Module, link: []const u8) Error![]const u8 {
+        const y = try m.u.symbols.intern(link);
+        if (m.word_index.get(y)) |i| return m.words.at(i).label;
+        const label = try m.localLabel("W");
+        try m.word_index.put(y, try m.words.add(.{ .label = label, .link = m.u.text(y) }));
+        return label;
+    }
+    /// The symbol of the string literal `e`, with its zero.
+    pub fn string(m: *Module, e: u32) Error!u32 {
+        const u = m.u;
+        const x = u.tree(e).*;
+        const size = literal.unitSize(@fromBackingInt(x.sub), u.target.wcharSize());
+        const mark = u.strings.len;
+        defer u.strings.len = mark;
+        const at = try u.strings.grow(x.b + size);
+        const s = u.strings.items[at..][0 .. x.b + size];
+        @memcpy(s[0..x.b], u.strings.items[x.a..][0..x.b]);
+        @memset(s[x.b..], 0);
+        // The front end keeps characters with the lowest byte first.
+        if (m.arch.isBig() and size > 1) {
+            var k: usize = 0;
+            while (k + size <= s.len) : (k += size) std.mem.reverse(u8, s[k..][0..size]);
+        }
+        return m.constant(s, size);
+    }
+
+    // ---- for the assembler ----
+
+    /// Whether a directive says it. WebAssembly has no name for `protected`, which hides nothing.
+    fn isShown(m: *const Module, v: unit.Visibility) bool {
+        return v != .default and v != .none and !(v == .protected and m.arch == .wasm32);
+    }
+
+    /// Global or local, weak, hidden.
+    pub fn linkage(m: *Module, g: *const Global, name: []const u8) Error!void {
+        if (g.isLocal()) return;
+        const weak = g.binding == .weak or g.binding == .once;
+        switch (m.format) {
+            .elf => {
+                try m.print("\t.{s} {s}\n", .{ if (weak) "weak" else "globl", name });
+                if (m.isShown(g.visibility)) try m.print("\t.{s} {s}\n", .{ @tagName(g.visibility), name });
+            },
+            .macho => {
+                try m.print("\t.globl {s}\n", .{name});
+                if (weak) try m.print("\t.weak_definition {s}\n", .{name});
+                if (g.visibility == .hidden) try m.print("\t.private_extern {s}\n", .{name});
+                if (g.used) try m.print("\t.no_dead_strip {s}\n", .{name});
+            },
+            .coff => {
+                try m.print("\t.{s} {s}\n", .{ if (g.binding == .weak) "weak" else "globl", name });
+                if (g.dllexport) try m.print("\t.section .drectve,\"yn\"\n\t.ascii \" -export:{s}{s}\"\n", .{ g.link, if (g.kind == .variable) ",data" else "" });
+            },
+        }
+    }
+
+    /// The section a definition goes to. What every file may have goes to one that the linker
+    /// keeps once.
+    pub fn section(m: *Module, name: []const u8, kind: enum { text, data, rodata, relro, bss, tdata, tbss }, separate: bool, link: []const u8) Error!void {
+        const once = m.now != null and m.now.?.selectany and std.mem.eql(u8, m.now.?.link, link);
+        switch (m.format) {
+            .elf => {
+                const flags: []const u8, const ty: []const u8 = switch (kind) {
+                    .text => .{ "ax", "progbits" },
+                    .data, .relro => .{ "aw", "progbits" },
+                    .rodata => .{ "a", "progbits" },
+                    .bss => .{ "aw", "nobits" },
+                    .tdata => .{ "awT", "progbits" },
+                    .tbss => .{ "awT", "nobits" },
+                };
+                const of = if (name.len != 0) name else switch (kind) {
+                    .text => ".text",
+                    .data => ".data",
+                    .relro => ".data.rel.ro",
+                    .rodata => ".rodata",
+                    .bss => ".bss",
+                    .tdata => ".tdata",
+                    .tbss => ".tbss",
+                };
+                const whole = if ((separate or once) and name.len == 0) try m.fmtText("{s}.{s}", .{ of, link }) else of;
+                if (once) {
+                    try m.print("\t.section {s},\"{s}G\",{c}{s},{s},comdat\n", .{ try m.quoted(whole), flags, m.sigil(), ty, try m.quoted(link) });
+                } else try m.print("\t.section {s},\"{s}\",{c}{s}\n", .{ try m.quoted(whole), flags, m.sigil(), ty });
+            },
+            .macho => {
+                if (name.len != 0) return m.print("\t.section {s}\n", .{name});
+                try m.print("\t.section {s}\n", .{switch (kind) {
+                    .text => "__TEXT,__text,regular,pure_instructions",
+                    .data => "__DATA,__data",
+                    .rodata => "__TEXT,__const",
+                    .relro => "__DATA,__const",
+                    .bss => "__DATA,__bss,zerofill",
+                    .tdata => "__DATA,__thread_data,thread_local_regular",
+                    .tbss => "__DATA,__thread_bss,thread_local_zerofill",
+                }});
+            },
+            .coff => {
+                const flags = switch (kind) {
+                    .text => "xr",
+                    .data => "dw",
+                    .rodata, .relro => "dr",
+                    .bss => "bw",
+                    .tdata, .tbss => "dw",
+                };
+                const of = if (name.len != 0) name else switch (kind) {
+                    .text => ".text",
+                    .data => ".data",
+                    .rodata, .relro => ".rdata",
+                    .bss => ".bss",
+                    .tdata, .tbss => ".tls$",
+                };
+                if (once) {
+                    try m.print("\t.section {s},\"{s}\",discard,{s}\n", .{ try m.quoted(try m.fmtText("{s}${s}", .{ of, link })), flags, try m.quoted(link) });
+                } else try m.print("\t.section {s},\"{s}\"\n", .{ try m.quoted(of), flags });
+            },
+        }
+    }
+
+    pub fn alignTo(m: *Module, alignment: u32) Error!void {
+        if (alignment > 1) try m.print("\t.p2align {d}\n", .{std.math.log2_int(u32, alignment)});
+    }
+
+    /// Static data as text.
+    pub fn writeObject(m: *Module, x: *const Object) Error!void {
+        if (x.kind == .init or x.kind == .fini) {
+            const first = x.kind == .init;
+            if (m.arch == .wasm32) return m.beforeMain(x);
+            const plain = x.priority == 65535;
+            switch (m.format) {
+                .elf => {
+                    const name = if (first) "init_array" else "fini_array";
+                    if (plain) try m.print("\t.section .{s},\"aw\",{c}{s}\n", .{ name, m.sigil(), name }) else try m.print("\t.section .{s}.{d:0>5},\"aw\",{c}{s}\n", .{ name, x.priority, m.sigil(), name });
+                },
+                .macho => {
+                    if (!first) return m.fail(0, "a function to be run after 'main' is not supported for macOS yet", none);
+                    try m.print("\t.section __DATA,__mod_init_func,mod_init_funcs\n", .{});
+                },
+                .coff => {
+                    const name = if (first) ".ctors" else ".dtors";
+                    // These are walked from the end.
+                    if (plain) try m.print("\t.section {s},\"dw\"\n", .{name}) else try m.print("\t.section {s}.{d:0>5},\"dw\"\n", .{ name, 65535 - x.priority });
+                },
+            }
+            try m.alignTo(m.wordSize());
+            return m.writeData(x);
+        }
+        const name = try m.quoted(x.link);
+        const zero = x.bytes.len == 0;
+        if (x.thread_local and m.format == .macho) {
+            // The name is that of a descriptor.
+            const from = try m.quoted(try m.fmtText("{s}$tlv$init", .{x.link}));
+            try m.section("", if (zero) .tbss else .tdata, false, "");
+            try m.alignTo(x.alignment);
+            try m.print("{s}:\n", .{from});
+            try m.writeData(x);
+            try m.print("\t.section __DATA,__thread_vars,thread_local_variables\n", .{});
+            if (x.g) |g| try m.linkage(g, name);
+            return m.print("\t.p2align 3\n{s}:\n\t.quad __tlv_bootstrap\n\t.quad 0\n\t.quad {s}\n", .{ name, from });
+        }
+        if (x.g) |g| try m.linkage(g, name);
+        try m.section(if (x.g) |g| g.section orelse "" else "", if (x.thread_local) (if (zero and m.format != .coff) .tbss else .tdata) else switch (x.kind) {
+            .data, .init, .fini => .data,
+            .rodata => .rodata,
+            .relro => .relro,
+            .bss => .bss,
+        }, m.o.data_sections and x.g != null, x.link);
+        // z/Architecture finds an address by its distance in halves: nothing may begin between two.
+        try m.alignTo(if (m.arch == .s390x) @max(2, x.alignment) else x.alignment);
+        if (m.format == .elf and x.g != null) {
+            try m.print("\t.type {s},{c}{s}\n\t.size {s}, {d}\n", .{ name, m.sigil(), if (x.thread_local) "tls_object" else "object", name, x.size });
+        }
+        try m.print("{s}:\n", .{name});
+        // Two names must not share an address, and Mach-O cuts sections at symbols.
+        if (x.size == 0) return m.print("\t.zero 1\n", .{});
+        try m.writeData(x);
+    }
+    /// WebAssembly knows only functions for the start. One for the end becomes one that asks the
+    /// library to call it then.
+    fn beforeMain(m: *Module, x: *const Object) Error!void {
+        const link = x.relocs[0].link;
+        var name = try m.quoted(link);
+        if (x.kind == .fini) {
+            const at_end = try m.quoted(try m.fmtText("{s}.at_end", .{link}));
+            const start_link = try m.fmtText("{s}.at_start", .{link});
+            const at_start = try m.quoted(start_link);
+            const ask = m.syms.at(try m.library("__cxa_atexit")).text;
+            try wasm_calls.library(m, ask, &.{ .i32, .i32, .i32 }, .i32);
+            try m.section("", .text, m.o.function_sections, start_link);
+            try m.print("\t.type {s},@function\n{s}:\n\t.functype {s} (i32) -> ()\n\tcall {s}\n\tend_function\n", .{ at_end, at_end, at_end, name });
+            try m.print("\t.hidden __dso_handle\n\t.type {s},@function\n{s}:\n\t.functype {s} () -> ()\n\ti32.const {s}\n\ti32.const 0\n\ti32.const __dso_handle\n\tcall {s}\n\tdrop\n\tend_function\n", .{ at_start, at_start, at_start, at_end, ask });
+            name = at_start;
+        }
+        if (x.priority == 65535) try m.print("\t.section .init_array,\"aw\",@init_array\n", .{}) else try m.print("\t.section .init_array.{d:0>5},\"aw\",@init_array\n", .{x.priority});
+        return m.print("\t.p2align 2\n\t.long {s}\n", .{name});
+    }
+    fn writeData(m: *Module, x: *const Object) Error!void {
+        if (x.bytes.len == 0) return m.print("\t.zero {d}\n", .{x.size});
+        var at: usize = 0;
+        for (x.relocs) |r| {
+            const to: usize = @intCast(r.at);
+            try m.writeBytes(x.bytes[at..to]);
+            const name = try m.quoted(r.link);
+            const word = m.wordName();
+            if (r.add == 0) try m.print("\t{s} {s}\n", .{ word, name }) else if (r.add > 0) try m.print("\t{s} {s}+{d}\n", .{ word, name, r.add }) else try m.print("\t{s} {s}-{d}\n", .{ word, name, @abs(r.add) });
+            at = to + m.wordSize();
+        }
+        try m.writeBytes(x.bytes[at..]);
+    }
+    pub fn writeBytes(m: *Module, bytes: []const u8) Error!void {
+        var i: usize = 0;
+        while (i < bytes.len) {
+            var z = i;
+            while (z < bytes.len and bytes[z] == 0) z += 1;
+            if (z - i >= 16 or (z == bytes.len and z - i > 1)) {
+                try m.print("\t.zero {d}\n", .{z - i});
+                i = z;
+            } else if (bytes.len - i >= 8) {
+                try m.print("\t.quad 0x{x}\n", .{std.mem.readInt(u64, bytes[i..][0..8], if (m.arch.isBig()) .big else .little)});
+                i += 8;
+            } else {
+                try m.print("\t.byte 0x{x}\n", .{bytes[i]});
+                i += 1;
+            }
+        }
+    }
+
+    /// The end of the text.
+    pub fn finishText(m: *Module) Error!void {
+        if (m.debug) |*x| try x.write(m);
+        for (m.globals.slice()) |*g| {
+            if (!g.needed) continue;
+            const name = try m.quoted(g.link);
+            if (g.alias) |to| {
+                const loc = m.u.decl(g.decl).loc;
+                if (m.format == .macho) return m.fail(loc, "there are no aliases on macOS", none);
+                const target = m.links.get(try m.u.symbols.intern(try m.kept(to)));
+                if (target == null or !m.globals.at(target.?).defined) return m.fail(loc, "the alias '{s}' names nothing that is defined here", m.u.decl(g.decl).name);
+                try m.linkage(g, name);
+                if (m.format == .elf) try m.print("\t.type {s},{c}{s}\n", .{ name, m.sigil(), if (g.kind == .function) "function" else if (g.thread_local and m.hasThreads()) "tls_object" else "object" });
+                if (g.kind == .function) try wasm_calls.declare(m, g, true);
+                try m.print("\t.set {s}, {s}\n", .{ name, try m.quoted(m.globals.at(target.?).link) });
+            } else if (!g.defined) {
+                if (g.binding == .weak) try m.print("\t{s} {s}\n", .{ if (m.format == .macho) ".weak_reference" else ".weak", name });
+                if (m.isShown(g.visibility) and m.format == .elf) try m.print("\t.{s} {s}\n", .{ @tagName(g.visibility), name });
+                if (g.kind == .function) try wasm_calls.declare(m, g, false);
+            }
+            if (m.arch == .wasm32) try m.outside(g, name);
+        }
+        switch (m.format) {
+            .elf => if (m.arch != .wasm32) try m.print("\t.section .note.GNU-stack,\"\",{c}progbits\n", .{m.sigil()}),
+            .macho => try m.print("\t.subsections_via_symbols\n", .{}),
+            .coff => {},
+        }
+    }
+
+    /// WebAssembly: what the linker wants to know about functions besides.
+    fn outside(m: *Module, g: *const Global, name: []const u8) Error!void {
+        if (g.used and g.defined) try m.print("\t.no_dead_strip {s}\n", .{name});
+        if (g.what != .function) return;
+        if (m.u.linkageOf(g.decl)) |k| inline for (.{ "import_module", "import_name", "export_name" }) |which| {
+            const to = @field(k, which);
+            if (to != none and g.defined == (which[0] == 'e')) try m.print("\t." ++ which ++ " {s}, \"{s}\"\n", .{ name, m.u.text(to) });
+        };
+        // Under this name the library looks for a `main` without parameters.
+        if (g.defined and m.o.hosted and std.mem.eql(u8, g.link, "main") and m.u.types.params_of(m.u.decl(g.decl).ty).len == 0) try m.print("\t.globl __main_void\n\t.hidden __main_void\n\t.type __main_void,@function\n\t.set __main_void, main\n", .{});
+    }
+
+    /// The body of `d`, read if it has not been: `Func.body` is there afterwards.
+    pub fn readBody(m: *Module, d: u32) Error!void {
+        const f = m.u.funcOf(d);
+        if (f.body == none) try stmts.functionBody(m.p, d);
+        if (m.u.funcOf(d).body == none) return m.fail(m.u.decl(d).loc, "the body of '{s}' cannot be read", m.u.decl(d).name);
+    }
+
+    /// The special member of class `c`, whose code is about to be needed.
+    pub fn special(m: *Module, c: u32, which: classes.Which, loc: u32) Error!u32 {
+        const f = try classes.special(m.p, c, which);
+        if ((f == none or m.u.funcOf(f).deleted) and m.u.decl(c).name == none) return m.fail(loc, "an object of an unnamed class cannot be copied, moved or destroyed", none);
+        if (f == none or m.u.funcOf(f).deleted) return m.fail(loc, "an object of class '{s}' cannot be copied, moved or destroyed", m.u.decl(c).name);
+        return f;
+    }
+
+    /// The constant value of tree `e`, if it has one.
+    pub fn tryValue(m: *Module, e: u32) Error!?constant_.Value {
+        m.u.log.quiet += 1;
+        defer m.u.log.quiet -= 1;
+        const v = constant_.value(m.p, e) catch |x| return if (x == error.NoSpace) x else null;
+        if (v == .address and v.address.base == .local) return null;
+        return v;
+    }
+
+    /// The type an enumeration has as a number.
+    pub fn valueType(m: *const Module, ty: Type) Type {
+        return check.valueType(m.p, ty);
+    }
+};
+
+test "a table of keys" {
+    var mem: [4096]u8 align(16) = undefined;
+    var a: base.Arena = .{ .mem = &mem };
+    var t: Table = try .init(&a, 20);
+    for (0..20) |i| try t.put(i * 0x1_0000_0001, @intCast(i));
+    for (0..20) |i| try std.testing.expectEqual(@as(?u32, @intCast(i)), t.get(i * 0x1_0000_0001));
+    try std.testing.expectEqual(@as(?u32, null), t.get(5));
+    for (0..10) |i| t.remove((19 - i) * 0x1_0000_0001);
+    for (0..20) |i| try std.testing.expectEqual(if (i < 10) @as(?u32, @intCast(i)) else null, t.get(i * 0x1_0000_0001));
+}

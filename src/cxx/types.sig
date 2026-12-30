@@ -1,0 +1,746 @@
+//! @zpm/cxx: types, each once: two types are the same exactly when their `Type` values are equal.
+//!
+//! `Type` is an index with const, volatile and restrict beside it. Aliases leave no trace. In
+//! templates that are not instantiated there are dependent types too; the mangler and deduction
+//! need them, everything else refuses them.
+//!
+//!   kind          a               b              more
+//!   pointer       pointee
+//!   lref rref     referent
+//!   member_ptr    pointee         class
+//!   array         element         length         hi: upper half of the length; flags unknown, by_expr (b: node)
+//!   func          result          parameters     flags; hi: node of a dependent noexcept, or none
+//!   record enum_  -               declaration
+//!   vector        element         count          flag unsigned: one of `ext_vector_type`; by_expr (b: node)
+//!   complex       element
+//!   atomic        value
+//!   bitint        -               bits           flag unsigned; by_expr (b: node)
+//!   param         -               depth << 16 | index    flag pack
+//!   template_id   -               template       hi: arguments
+//!   member_of     qualifier       name           hi: arguments or none
+//!   decltype_     -               node
+//!   trait         -               arguments      hi: features.Trait
+//!   expansion     pattern
+
+const std = @import("std");
+const base = @import("base.sig");
+const Target = @import("target.sig").Target;
+
+const none = base.none;
+const Error = base.Error;
+
+pub const Kind = enum(u8) {
+    void,
+    bool,
+    char,
+    schar,
+    uchar,
+    wchar,
+    char8,
+    char16,
+    char32,
+    short,
+    ushort,
+    int,
+    uint,
+    long,
+    ulong,
+    llong,
+    ullong,
+    int128,
+    uint128,
+    float16,
+    float,
+    double,
+    ldouble,
+    float128,
+    nullptr,
+    /// What the compiler has yet to find out: `auto`, `decltype(auto)`.
+    auto,
+    decltype_auto,
+    /// Of an expression that depends on a template parameter.
+    dependent,
+    /// Of an expression: the name of overloaded functions; `{...}`; `x.f` of a member function.
+    overloaded,
+    braced,
+    bound_member,
+
+    pointer,
+    lref,
+    rref,
+    member_ptr,
+    array,
+    func,
+    record,
+    enum_,
+    vector,
+    complex,
+    atomic,
+    bitint,
+
+    param,
+    template_id,
+    member_of,
+    decltype_,
+    trait,
+    expansion,
+
+    pub const first_compound: Kind = .pointer;
+};
+
+pub const Type = packed struct(u32) {
+    is_restrict: bool = false,
+    is_volatile: bool = false,
+    is_const: bool = false,
+    id: u29,
+
+    pub fn basic(k: Kind) Type {
+        return .{ .id = @backingInt(k) };
+    }
+    /// Without its own const and volatile.
+    pub fn bare(t: Type) Type {
+        return .{ .id = t.id };
+    }
+    pub fn hasCv(t: Type) bool {
+        return t.is_const or t.is_volatile;
+    }
+    pub fn sameBare(t: Type, u: Type) bool {
+        return t.id == u.id;
+    }
+    /// Has every qualifier of `u`.
+    pub fn covers(t: Type, u: Type) bool {
+        return (t.is_const or !u.is_const) and (t.is_volatile or !u.is_volatile) and (t.is_restrict or !u.is_restrict);
+    }
+    pub fn raw(t: Type) u32 {
+        return @bitCast(t);
+    }
+    pub fn of(x: u32) Type {
+        return @bitCast(x);
+    }
+};
+
+/// Kept at a place that has no type.
+pub const no_type: Type = .{ .id = std.math.maxInt(u29) };
+
+pub const Flags = packed struct(u8) {
+    unknown: bool = false,
+    by_expr: bool = false,
+    variadic: bool = false,
+    noexcept: bool = false,
+    unsigned: bool = false,
+    pack: bool = false,
+    ref: Ref = .none,
+
+    pub const Ref = enum(u2) { none, l, r };
+};
+
+pub const Node = struct {
+    kind: Kind,
+    flags: Flags = .{},
+    /// Of member functions.
+    cv: u8 = 0,
+    /// Depends on a template parameter; names a pack that is not expanded yet.
+    dependent: bool = false,
+    open_pack: bool = false,
+    a: Type = no_type,
+    b: u32 = 0,
+    hi: u32 = 0,
+};
+
+/// One template argument.
+pub const Arg = struct {
+    kind: enum(u8) {
+        type,
+        /// A constant: `lo` and `hi` are its bits, `ty` its type.
+        value,
+        /// The address of declaration `x` (or the reference to it), `lo` bytes further.
+        address,
+        /// A template: `x`.
+        template,
+        /// Several arguments: the list `x`.
+        pack,
+        /// An expression that depends on parameters: the node `x`. Or, with `pending` in `lo`, one that
+        /// needs the type of the parameter to mean something: functions with one name, an object.
+        expr,
+    },
+    ty: Type = no_type,
+    x: u32 = none,
+    lo: u64 = 0,
+    hi: u64 = 0,
+
+    pub const pending: u64 = 2;
+};
+
+/// A list of template arguments, each list once: equal lists have equal numbers. 0 is the empty one.
+pub const Args = u32;
+
+const ArgList = struct { first: u32, len: u32, hash: u32 };
+
+pub const Caps = struct {
+    types: u32 = 400_000,
+    params: u32 = 800_000,
+    args: u32 = 800_000,
+    lists: u32 = 400_000,
+};
+
+fn mix(h: u32, x: u32) u32 {
+    const y = (h ^ x) *% 0x9e3779b1;
+    return y ^ (y >> 15);
+}
+
+pub const Types = struct {
+    target: Target,
+    nodes: base.List(Node),
+    table: []u32,
+    /// Parameters of functions: the count, then the types.
+    params: base.List(u32),
+    args: base.List(Arg),
+    lists: base.List(ArgList),
+    list_table: []u32,
+
+    fn tableFor(a: *base.Arena, n: u32) Error![]u32 {
+        var size: u32 = 1024;
+        while (size < @as(u64, n) * 2) size *= 2;
+        return a.fill(u32, size, none);
+    }
+
+    pub fn init(a: *base.Arena, target: Target, caps: Caps) Error!Types {
+        var t: Types = .{
+            .target = target,
+            .nodes = try .init(a, caps.types),
+            .table = try tableFor(a, caps.types),
+            .params = try .init(a, caps.params),
+            .args = try .init(a, caps.args),
+            .lists = try .init(a, caps.lists),
+            .list_table = try tableFor(a, caps.lists + caps.types),
+        };
+        for (std.enums.values(Kind)) |k| {
+            if (@backingInt(k) >= @backingInt(Kind.first_compound)) break;
+            _ = try t.nodes.add(.{ .kind = k, .dependent = k == .dependent });
+        }
+        _ = try t.lists.add(.{ .first = 0, .len = 0, .hash = 0 });
+        return t;
+    }
+
+    pub fn node(s: *const Types, t: Type) *const Node {
+        return s.nodes.at(t.id);
+    }
+    pub fn kind(s: *const Types, t: Type) Kind {
+        return if (t == no_type) .void else s.node(t).kind;
+    }
+
+    fn intern(s: *Types, n: Node) Error!Type {
+        const flags: u8 = @bitCast(n.flags);
+        var h: u32 = @as(u32, @backingInt(n.kind)) | (@as(u32, flags) << 8) | (@as(u32, n.cv) << 16);
+        h = mix(mix(mix(mix(7, h), n.a.raw()), n.b), n.hi);
+        const mask: u32 = @intCast(s.table.len - 1);
+        var i = h & mask;
+        while (s.table[i] != none) : (i = (i + 1) & mask) {
+            const m = s.nodes.at(s.table[i]);
+            if (m.kind == n.kind and @as(u8, @bitCast(m.flags)) == flags and m.cv == n.cv and m.a == n.a and m.b == n.b and m.hi == n.hi) {
+                return .{ .id = @intCast(s.table[i]) };
+            }
+        }
+        const id = try s.nodes.add(n);
+        s.table[i] = id;
+        return .{ .id = @intCast(id) };
+    }
+
+    // ---- making types ----
+
+    fn wrap(s: *Types, k: Kind, of: Type) Error!Type {
+        const n = s.node(of);
+        return s.intern(.{ .kind = k, .a = of, .dependent = n.dependent, .open_pack = n.open_pack and k != .expansion });
+    }
+
+    pub fn pointer(s: *Types, to: Type) Error!Type {
+        return s.wrap(.pointer, to);
+    }
+    /// `T&`, with references collapsed.
+    pub fn lref(s: *Types, to: Type) Error!Type {
+        return switch (s.kind(to)) {
+            .lref => to.bare(),
+            .rref => s.wrap(.lref, s.node(to).a),
+            else => s.wrap(.lref, to),
+        };
+    }
+    pub fn rref(s: *Types, to: Type) Error!Type {
+        return switch (s.kind(to)) {
+            .lref, .rref => to.bare(),
+            else => s.wrap(.rref, to),
+        };
+    }
+    pub fn complex(s: *Types, of: Type) Error!Type {
+        return s.wrap(.complex, of.bare());
+    }
+    pub fn atomic(s: *Types, of: Type) Error!Type {
+        return s.wrap(.atomic, of.bare());
+    }
+    /// What an `_Atomic(T)` holds; other types are themselves.
+    pub fn unatomic(s: *const Types, t: Type) Type {
+        return if (s.kind(t) == .atomic) s.node(t).a else t;
+    }
+    pub fn expansion(s: *Types, pattern: Type) Error!Type {
+        return s.wrap(.expansion, pattern);
+    }
+    pub fn memberPointer(s: *Types, class: Type, to: Type) Error!Type {
+        const c = s.node(class);
+        const n = s.node(to);
+        return s.intern(.{ .kind = .member_ptr, .a = to, .b = class.bare().raw(), .dependent = c.dependent or n.dependent, .open_pack = c.open_pack or n.open_pack });
+    }
+    /// The class of a pointer to member.
+    pub fn memberClass(s: *const Types, t: Type) Type {
+        return .of(s.node(t).b);
+    }
+    pub fn array(s: *Types, of: Type, len: u64) Error!Type {
+        const n = s.node(of);
+        return s.intern(.{ .kind = .array, .a = of, .b = @truncate(len), .hi = @intCast(len >> 32), .dependent = n.dependent, .open_pack = n.open_pack });
+    }
+    pub fn arrayUnknown(s: *Types, of: Type) Error!Type {
+        const n = s.node(of);
+        return s.intern(.{ .kind = .array, .flags = .{ .unknown = true }, .a = of, .dependent = n.dependent, .open_pack = n.open_pack });
+    }
+    pub fn arrayByExpr(s: *Types, of: Type, expr: u32, open_pack: bool) Error!Type {
+        return s.intern(.{ .kind = .array, .flags = .{ .by_expr = true }, .a = of, .b = expr, .dependent = true, .open_pack = open_pack or s.node(of).open_pack });
+    }
+    pub fn arrayLen(s: *const Types, t: Type) u64 {
+        const n = s.node(t);
+        return n.b | (@as(u64, n.hi) << 32);
+    }
+    /// `ext`: made by `ext_vector_type`, which converts more.
+    pub fn vector(s: *Types, of: Type, count: u32, ext: bool) Error!Type {
+        const n = s.node(of);
+        return s.intern(.{ .kind = .vector, .flags = .{ .unsigned = ext }, .a = of.bare(), .b = count, .dependent = n.dependent, .open_pack = n.open_pack });
+    }
+    /// An ext vector whose count depends on a template parameter.
+    pub fn vectorByExpr(s: *Types, of: Type, expr: u32, open_pack: bool) Error!Type {
+        return s.intern(.{ .kind = .vector, .flags = .{ .unsigned = true, .by_expr = true }, .a = of.bare(), .b = expr, .dependent = true, .open_pack = open_pack or s.node(of).open_pack });
+    }
+    pub fn isExt(s: *const Types, t: Type) bool {
+        return s.kind(t) == .vector and s.node(t).flags.unsigned;
+    }
+    pub fn bitInt(s: *Types, bits: u32, unsigned: bool) Error!Type {
+        return s.intern(.{ .kind = .bitint, .flags = .{ .unsigned = unsigned }, .b = bits });
+    }
+    /// A _BitInt whose width depends on a template parameter.
+    pub fn bitIntByExpr(s: *Types, expr: u32, unsigned: bool, open_pack: bool) Error!Type {
+        return s.intern(.{ .kind = .bitint, .flags = .{ .unsigned = unsigned, .by_expr = true }, .b = expr, .dependent = true, .open_pack = open_pack });
+    }
+    pub fn record(s: *Types, decl: u32) Error!Type {
+        return s.intern(.{ .kind = .record, .b = decl });
+    }
+    pub fn enumeration(s: *Types, decl: u32) Error!Type {
+        return s.intern(.{ .kind = .enum_, .b = decl });
+    }
+    /// The declaration of a class or enumeration.
+    pub fn declOf(s: *const Types, t: Type) ?u32 {
+        return switch (s.kind(t)) {
+            .record, .enum_ => s.node(t).b,
+            else => null,
+        };
+    }
+
+    /// `auto` for the class template `template` without its arguments: guides.sig finds them.
+    pub fn classOf(s: *Types, template: u32) Error!Type {
+        return s.intern(.{ .kind = .auto, .b = template, .hi = 1 });
+    }
+    /// The template of such a type.
+    pub fn classToFind(s: *const Types, t: Type) ?u32 {
+        if (t == no_type) return null;
+        const n = s.node(t);
+        return if (n.kind == .auto and n.hi == 1) n.b else null;
+    }
+
+    pub const Func = struct {
+        variadic: bool = false,
+        noexcept: bool = false,
+        /// 1: const, 2: volatile, of the object.
+        cv: u8 = 0,
+        ref: Flags.Ref = .none,
+        noexcept_expr: u32 = none,
+    };
+
+    /// The parameters' own const and volatile are no part of the type.
+    pub fn func(s: *Types, result: Type, params: []const Type, f: Func) Error!Type {
+        var dependent = s.node(result).dependent or f.noexcept_expr != none;
+        var open = s.node(result).open_pack;
+        const at = s.params.len;
+        _ = try s.params.add(@intCast(params.len));
+        for (params) |p| {
+            const n = s.node(p);
+            dependent = dependent or n.dependent;
+            open = open or n.open_pack;
+            _ = try s.params.add(p.bare().raw());
+        }
+        // The parameter lists are shared too.
+        const words = s.params.from(at);
+        const known = s.findParams(words);
+        if (known != at) s.params.len = at;
+        return s.intern(.{
+            .kind = .func,
+            .flags = .{ .variadic = f.variadic, .noexcept = f.noexcept, .ref = f.ref },
+            .cv = f.cv,
+            .a = result,
+            .b = known,
+            .hi = f.noexcept_expr,
+            .dependent = dependent,
+            .open_pack = open,
+        });
+    }
+
+    /// Where an equal parameter list is; this one, at the end of `params`, if it is new.
+    fn findParams(s: *Types, words: []const u32) u32 {
+        var h: u32 = 99;
+        for (words) |w| h = mix(h, w);
+        const mask: u32 = @intCast(s.list_table.len - 1);
+        var i = h & mask;
+        // Parameter lists are marked by the top bit in the table they share with argument lists.
+        while (s.list_table[i] != none) : (i = (i + 1) & mask) {
+            const x = s.list_table[i];
+            if (x & 0x8000_0000 == 0) continue;
+            const at = x & 0x7fff_ffff;
+            const n = s.params.items[at];
+            if (n + 1 == words.len and std.mem.eql(u32, s.params.items[at..][0 .. n + 1], words)) return at;
+        }
+        const at: u32 = @intCast((@intFromPtr(words.ptr) - @intFromPtr(s.params.items.ptr)) / @sizeOf(u32));
+        s.list_table[i] = at | 0x8000_0000;
+        return at;
+    }
+
+    pub fn params_of(s: *const Types, t: Type) []const Type {
+        const at = s.node(t).b;
+        const n = s.params.items[at];
+        return @ptrCast(s.params.items[at + 1 ..][0..n]);
+    }
+    /// A function type's qualities, to make another like it.
+    pub fn funcInfo(s: *const Types, t: Type) Func {
+        const n = s.node(t);
+        return .{ .variadic = n.flags.variadic, .noexcept = n.flags.noexcept, .cv = n.cv, .ref = n.flags.ref, .noexcept_expr = n.hi };
+    }
+
+    pub fn param(s: *Types, depth: u32, index: u32, pack: bool) Error!Type {
+        return s.intern(.{ .kind = .param, .flags = .{ .pack = pack }, .b = (depth << 16) | index, .dependent = true, .open_pack = pack });
+    }
+    pub fn templateId(s: *Types, template: u32, args: Args) Error!Type {
+        return s.intern(.{ .kind = .template_id, .b = template, .hi = args, .dependent = true, .open_pack = s.argsOpen(args) });
+    }
+    pub fn memberOf(s: *Types, qualifier: Type, name: base.Sym, args: Args) Error!Type {
+        const open = s.node(qualifier).open_pack or (args != none and s.argsOpen(args));
+        return s.intern(.{ .kind = .member_of, .a = qualifier, .b = name, .hi = args, .dependent = true, .open_pack = open });
+    }
+    pub fn decltypeOf(s: *Types, expr: u32, open_pack: bool) Error!Type {
+        return s.intern(.{ .kind = .decltype_, .b = expr, .dependent = true, .open_pack = open_pack });
+    }
+    pub fn traitOf(s: *Types, trait: u8, args: Args) Error!Type {
+        return s.intern(.{ .kind = .trait, .b = args, .hi = trait, .dependent = true, .open_pack = s.argsOpen(args) });
+    }
+
+    // ---- template arguments ----
+
+    fn sameArg(x: Arg, y: Arg) bool {
+        return x.kind == y.kind and x.ty == y.ty and x.x == y.x and x.lo == y.lo and x.hi == y.hi;
+    }
+
+    pub fn list(s: *Types, xs: []const Arg) Error!Args {
+        if (xs.len == 0) return 0;
+        var h: u32 = @intCast(xs.len);
+        for (xs) |x| {
+            h = mix(mix(h, @backingInt(x.kind)), x.ty.raw());
+            h = mix(mix(h, x.x), @truncate(x.lo));
+            h = mix(mix(h, @truncate(x.lo >> 32)), @truncate(x.hi));
+        }
+        const mask: u32 = @intCast(s.list_table.len - 1);
+        var i = h & mask;
+        next: while (s.list_table[i] != none) : (i = (i + 1) & mask) {
+            if (s.list_table[i] & 0x8000_0000 != 0) continue;
+            const e = s.lists.at(s.list_table[i]);
+            if (e.hash != h or e.len != xs.len) continue;
+            for (s.args.items[e.first..][0..e.len], xs) |x, y| if (!sameArg(x, y)) continue :next;
+            return s.list_table[i];
+        }
+        const first = try s.args.addAll(xs);
+        const id = try s.lists.add(.{ .first = first, .len = @intCast(xs.len), .hash = h });
+        s.list_table[i] = id;
+        return id;
+    }
+    pub fn argsOf(s: *const Types, l: Args) []const Arg {
+        const e = s.lists.at(l);
+        return s.args.items[e.first..][0..e.len];
+    }
+
+    pub fn argsDependent(s: *const Types, l: Args) bool {
+        for (s.argsOf(l)) |x| if (s.argDependent(x)) return true;
+        return false;
+    }
+    pub fn argDependent(s: *const Types, x: Arg) bool {
+        return switch (x.kind) {
+            .type => s.node(x.ty).dependent,
+            .expr => x.lo & Arg.pending == 0,
+            .pack => s.argsDependent(x.x),
+            else => false,
+        };
+    }
+    pub fn argsOpen(s: *const Types, l: Args) bool {
+        for (s.argsOf(l)) |x| switch (x.kind) {
+            .type => if (s.node(x.ty).open_pack) return true,
+            .pack => if (s.argsOpen(x.x)) return true,
+            // Expressions say so with `lo`.
+            .expr => if (x.lo & 1 != 0) return true,
+            else => {},
+        };
+        return false;
+    }
+
+    // ---- asking ----
+
+    pub fn isDependent(s: *const Types, t: Type) bool {
+        return t != no_type and s.node(t).dependent;
+    }
+    pub fn isRef(s: *const Types, t: Type) bool {
+        const k = s.kind(t);
+        return k == .lref or k == .rref;
+    }
+    /// The type referred to, or the type itself.
+    pub fn deref(s: *const Types, t: Type) Type {
+        return if (s.isRef(t)) s.node(t).a else t;
+    }
+    pub fn pointee(s: *const Types, t: Type) Type {
+        return s.node(t).a;
+    }
+    pub fn isInteger(s: *const Types, t: Type) bool {
+        const k = s.kind(t);
+        return (@backingInt(k) >= @backingInt(Kind.bool) and @backingInt(k) <= @backingInt(Kind.uint128)) or k == .bitint;
+    }
+    pub fn isFloat(s: *const Types, t: Type) bool {
+        const k = s.kind(t);
+        return @backingInt(k) >= @backingInt(Kind.float16) and @backingInt(k) <= @backingInt(Kind.float128);
+    }
+    pub fn isArithmetic(s: *const Types, t: Type) bool {
+        return s.isInteger(t) or s.isFloat(t);
+    }
+    pub fn isScalar(s: *const Types, t: Type) bool {
+        return s.isArithmetic(t) or switch (s.kind(t)) {
+            .pointer, .member_ptr, .enum_, .nullptr => true,
+            else => false,
+        };
+    }
+    /// Without classes: what can be copied as bytes.
+    pub fn isPlain(s: *const Types, t: Type) bool {
+        return s.isScalar(t) or switch (s.kind(t)) {
+            .vector, .complex => true,
+            else => false,
+        };
+    }
+    pub fn isFuncPointer(s: *const Types, t: Type) bool {
+        return s.kind(t) == .pointer and s.kind(s.pointee(t)) == .func;
+    }
+    pub fn isSigned(s: *const Types, t: Type) bool {
+        return switch (s.kind(t)) {
+            .char => s.target.charSigned(),
+            .wchar => s.target.wcharSigned(),
+            .schar, .short, .int, .long, .llong, .int128, .float16, .float, .double, .ldouble, .float128 => true,
+            .bitint => !s.node(t).flags.unsigned,
+            else => false,
+        };
+    }
+
+    pub const Size = struct { size: u64, alignment: u32 };
+
+    /// Of the types that have a size of their own; null for classes, enumerations, arrays and what has none.
+    pub fn scalarSize(s: *const Types, t: Type) ?Size {
+        const n: u32 = switch (s.kind(t)) {
+            .bool, .char, .schar, .uchar, .char8 => 1,
+            .char16, .short, .ushort, .float16 => 2,
+            .wchar => s.target.wcharSize(),
+            .char32, .int, .uint, .float => 4,
+            .long, .ulong => s.target.longSize(),
+            .llong, .ullong, .double => return .{ .size = 8, .alignment = s.target.wideAlign() },
+            .pointer, .lref, .rref, .nullptr => s.target.word(),
+            .int128, .uint128, .float128 => 16,
+            .ldouble => {
+                const z = s.target.longDoubleSize();
+                return .{ .size = z.size, .alignment = z.alignment };
+            },
+            .member_ptr => {
+                const w = s.target.word();
+                return .{ .size = if (s.kind(s.node(t).a) == .func) 2 * w else w, .alignment = @min(w, s.target.plainAlign()) };
+            },
+            .bitint => {
+                const bits = s.node(t).b;
+                // x86-64 aligns the long ones by words, AAPCS64 by 16 bytes.
+                const most = s.target.bitIntAlign();
+                if (bits > 64) return .{ .size = std.mem.alignForward(u64, (bits + 7) / 8, most[0]), .alignment = most[0] };
+                const z = std.math.ceilPowerOfTwo(u32, (bits + 7) / 8) catch return null;
+                return .{ .size = z, .alignment = @min(z, most[1]) };
+            },
+            .vector => {
+                const e = s.scalarSize(s.node(t).a) orelse return null;
+                const count = s.node(t).b;
+                // Of bool: one bit for each.
+                const bytes = if (s.kind(s.node(t).a) == .bool) (@as(u64, count) + 7) / 8 else e.size * count;
+                const z = std.math.ceilPowerOfTwo(u64, bytes) catch return null;
+                return .{ .size = z, .alignment = @intCast(@min(z, s.target.vectorAlign())) };
+            },
+            .complex, .atomic => {
+                const e = s.scalarSize(s.node(t).a) orelse return null;
+                if (s.kind(t) == .atomic) return .{ .size = e.size, .alignment = @intCast(@max(e.alignment, if (e.size <= s.target.atomicAlign() and std.math.isPowerOfTwo(e.size)) e.size else 1)) };
+                return .{ .size = 2 * e.size, .alignment = e.alignment };
+            },
+            else => return null,
+        };
+        return .{ .size = n, .alignment = @min(n, s.target.plainAlign()) };
+    }
+    /// The type of sizes, and with a sign that of differences.
+    pub fn sizeType(s: *const Types) Type {
+        return .basic(switch (s.target.sizeWord()) {
+            .int => .uint,
+            .long => .ulong,
+            .llong => .ullong,
+        });
+    }
+    pub fn differenceType(s: *const Types) Type {
+        return .basic(switch (s.target.sizeWord()) {
+            .int => .int,
+            .long => .long,
+            .llong => .llong,
+        });
+    }
+    /// Bits of an integer's value.
+    pub fn intBits(s: *const Types, t: Type) u32 {
+        return switch (s.kind(t)) {
+            .bool => 1,
+            .bitint => s.node(t).b,
+            else => if (s.scalarSize(t)) |z| @intCast(z.size * 8) else 0,
+        };
+    }
+    /// The conversion rank of integers, [conv.rank].
+    pub fn rank(s: *const Types, t: Type) u32 {
+        return switch (s.kind(t)) {
+            .bool => 1,
+            .char, .schar, .uchar, .char8 => 2,
+            .short, .ushort, .char16 => 3,
+            .int, .uint, .char32 => 4,
+            .wchar => if (s.target.wcharSize() == 2) 3 else 4,
+            .long, .ulong => 5,
+            .llong, .ullong => 6,
+            .int128, .uint128 => 7,
+            else => 0,
+        };
+    }
+
+    // ---- changing ----
+
+    /// Adds const and volatile. Those of an array are its elements'; functions and references have none.
+    pub fn withCv(s: *Types, t: Type, c: bool, v: bool) Error!Type {
+        if (!c and !v) return t;
+        switch (s.kind(t)) {
+            .func, .lref, .rref => return t,
+            .array => {
+                const n = s.node(t).*;
+                const e = try s.withCv(n.a, c, v);
+                if (e == n.a) return t;
+                var m = n;
+                m.a = e;
+                return s.intern(m);
+            },
+            else => return .{ .id = t.id, .is_const = t.is_const or c, .is_volatile = t.is_volatile or v, .is_restrict = t.is_restrict },
+        }
+    }
+    /// Without const and volatile at the top, for arrays without those of the elements.
+    pub fn withoutCv(s: *Types, t: Type) Error!Type {
+        if (s.kind(t) != .array) return t.bare();
+        const n = s.node(t).*;
+        const e = try s.withoutCv(n.a);
+        if (e == n.a) return t.bare();
+        var m = n;
+        m.a = e;
+        return s.intern(m);
+    }
+    /// const and volatile of the type, for an array of its elements.
+    pub fn cvOf(s: *const Types, t: Type) Type {
+        var x = t;
+        while (s.kind(x) == .array) x = s.node(x).a;
+        return x;
+    }
+    /// What a parameter or a value of this type becomes: arrays and functions are pointers.
+    pub fn decay(s: *Types, t: Type) Error!Type {
+        const x = s.deref(t);
+        return switch (s.kind(x)) {
+            .array => s.pointer(s.node(x).a),
+            .func => s.pointer(x),
+            else => x.bare(),
+        };
+    }
+    pub fn makeUnsigned(s: *Types, t: Type) Error!Type {
+        return switch (s.kind(t)) {
+            .char, .schar, .uchar, .char8 => .basic(.uchar),
+            .short, .ushort, .char16 => .basic(.ushort),
+            .int, .uint, .char32 => .basic(.uint),
+            .wchar => .basic(if (s.target.wcharSize() == 2) .ushort else .uint),
+            .long, .ulong => .basic(.ulong),
+            .llong, .ullong => .basic(.ullong),
+            .int128, .uint128 => .basic(.uint128),
+            .bitint => s.bitInt(s.node(t).b, true),
+            else => t.bare(),
+        };
+    }
+    pub fn makeSigned(s: *Types, t: Type) Error!Type {
+        return switch (s.kind(t)) {
+            .char, .schar, .uchar, .char8 => .basic(.schar),
+            .short, .ushort, .char16 => .basic(.short),
+            .int, .uint, .char32 => .basic(.int),
+            .wchar => .basic(if (s.target.wcharSize() == 2) .short else .int),
+            .long, .ulong => .basic(.long),
+            .llong, .ullong => .basic(.llong),
+            .int128, .uint128 => .basic(.int128),
+            .bitint => s.bitInt(s.node(t).b, false),
+            else => t.bare(),
+        };
+    }
+};
+
+pub const small: Caps = .{ .types = 20_000, .params = 20_000, .args = 20_000, .lists = 10_000 };
+
+test "each type once" {
+    const testkit = @import("testkit.sig");
+    var a: base.Arena = .{ .mem = &testkit.memory };
+    var s = try Types.init(&a, .{}, small);
+    const int: Type = .basic(.int);
+    const p = try s.pointer(int);
+    try std.testing.expect(p == try s.pointer(int));
+    try std.testing.expect(p != try s.pointer(try s.withCv(int, true, false)));
+    // int& && is int&, int&& && is int&&.
+    const l = try s.lref(int);
+    const r = try s.rref(int);
+    try std.testing.expect(l != r and try s.rref(l) == l and try s.lref(r) == l and try s.rref(r) == r);
+    const f = try s.func(int, &.{ p, try s.withCv(int, true, false) }, .{});
+    const g = try s.func(int, &.{ p, int }, .{});
+    try std.testing.expect(f == g);
+    try std.testing.expect(f != try s.func(int, &.{ p, int }, .{ .variadic = true }));
+    try std.testing.expectEqual(@as(usize, 2), s.params_of(f).len);
+    try std.testing.expect(s.params_of(f)[0] == p);
+    const arr = try s.withCv(try s.array(int, 5), true, false);
+    try std.testing.expect(arr == try s.array(try s.withCv(int, true, false), 5));
+    try std.testing.expect(try s.withoutCv(arr) == try s.array(int, 5));
+    try std.testing.expect(try s.decay(arr) == try s.pointer(try s.withCv(int, true, false)));
+    try std.testing.expectEqual(@as(u64, 1 << 40), s.arrayLen(try s.array(int, 1 << 40)));
+}
+
+test "argument lists" {
+    const testkit = @import("testkit.sig");
+    var a: base.Arena = .{ .mem = &testkit.memory };
+    var s = try Types.init(&a, .{ .os = .windows }, small);
+    const int: Type = .basic(.int);
+    const x = try s.list(&.{ .{ .kind = .type, .ty = int }, .{ .kind = .value, .ty = int, .lo = 3 } });
+    try std.testing.expectEqual(x, try s.list(&.{ .{ .kind = .type, .ty = int }, .{ .kind = .value, .ty = int, .lo = 3 } }));
+    try std.testing.expect(x != try s.list(&.{ .{ .kind = .type, .ty = int }, .{ .kind = .value, .ty = int, .lo = 4 } }));
+    try std.testing.expectEqual(@as(Args, 0), try s.list(&.{}));
+    try std.testing.expect(!s.argsDependent(x));
+    const p = try s.param(0, 1, true);
+    const y = try s.list(&.{.{ .kind = .type, .ty = try s.pointer(p) }});
+    try std.testing.expect(s.argsDependent(y));
+    const t = try s.templateId(4, y);
+    try std.testing.expect(s.node(t).open_pack and !s.node(try s.expansion(t)).open_pack);
+    try std.testing.expectEqual(@as(u64, 4), s.scalarSize(.basic(.long)).?.size);
+    try std.testing.expectEqual(@as(u32, 16), s.intBits(.basic(.wchar)));
+}

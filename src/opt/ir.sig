@@ -28,12 +28,60 @@
 //!   cas              address   new      expected writes `new` if `expected` is there; what was there
 //!   fence            -         -        -        no memory access moves across; imm != 0: in the processor too
 //!   frame            -         -        -        imm 0: the return address, 1: the frame's own
+//!                                                2: the array of argument registers that a function with
+//!                                                variable arguments has stored right below those on the
+//!                                                stack (where the processor's `Config.varargs` asks for it)
 //!   call             target    -        -        extra (see Call); aux: symbol when target is none
 //!   callres          call      -        -        the call's second result
 //!   phi              -         -        -        aux: extra index of the inputs, one per predecessor
 //!   br               -         -        -        successor 0 of the block
 //!   cbr              cond      -        -        successor 0 when cond != 0, else successor 1
+//!   invoke           -         -        -        the last call of the block may be left by an exception:
+//!                                                successor 0 when it returns, successor 1 (the landing pad)
+//!                                                when an exception passes that `aux`, a number of the front
+//!                                                end, wants to see. Nothing but `callres` stands between
+//!                                                the two when the front end makes them. A landing pad has
+//!                                                no other predecessor, and so has successor 0: what a pass
+//!                                                puts at the end of a predecessor must not be seen by the
+//!                                                landing pad. The pad begins with a call that has no code
+//!                                                and whose results are the registers the unwinder fills
+//!                                                (WebAssembly: its only one is the exception).
+//!                                                x86-64 and ARM64 only, where the sink of the code knows
+//!                                                `guardBegin()` and `guardEnd(aux, landing pad)`
+//!   table            index     -        -        a branch with any number of successors, which are not in
+//!                                                `Block.succ` (`Func.succs` has those of every block). ty: the
+//!                                                index's type, i64 or i32, a whole register. aux: extra index:
+//!                                                how many successors, how many entries, the successors, the
+//!                                                entries. An index below the number of entries goes to the
+//!                                                successor its entry numbers, any other one to successor 0.
+//!                                                `optimize` turns it into comparisons (switches.sig) unless
+//!                                                `Options.tables` says that the processor knows it
+//!   smin..umax       x         y        -        the smaller or greater of each pair of lanes
+//!   mask             x         y        -        in each lane all bits, or none, as `x cc y` holds. ty: the
+//!                                                operands' vector type. cc: .eq and .sgt for integers; .eq, .ult
+//!                                                and .ule for floats, none of which holds for a NaN
+//!   blend            mask      x        y        in each lane x where the mask is set, else y. The mask may
+//!                                                come from lanes of another type of the same size
+//!                                                These six are for vectors only, and only `vector.run` makes
+//!                                                them, for processors with `Options.masks`
 //!   ret              -         -        -        aux: extra index: count, then (value, location) pairs
+//!                                                imm != 0: a tail call. After everything a return does the
+//!                                                processor jumps instead: 1: to the symbol `info`, 2: to the
+//!                                                address in the last pair, whose register is the one the
+//!                                                processor keeps for that. The pairs are the arguments; those
+//!                                                on the stack go where this function's own ones came. Only
+//!                                                for processors that say they know it (docs/OPT.md)
+//!
+//! Processors of 32 bits: `Func.ptr` is `.i32`. Then `sym`, `slot`, `frame`, `lea`, the bases,
+//! indexes and lengths of memory operations and all arithmetic on addresses are `.i32`, and an
+//! address is taken modulo 2^32. Integers of 64 bits stay ordinary values through every pass;
+//! split64.sig then makes two halves of each, with these, where `b` may be `imm` as above:
+//!
+//!   adc sbb          x         y        carry    x + y + carry, x - y - borrow; the third is i8 0 or 1
+//!   icmpc            x         y        borrow   the upper halves' comparison: slt, sge, ult or uge;
+//!                                                the result is i8 (`ty`), from: the operands' type
+//!   pack             low       high     -        an f64 from two halves; from: i32 or f32
+//!   unpack           f64       -        -        imm: 0 the lower half, 1 the upper one; ty: i32 or f32
 
 const std = @import("std");
 
@@ -194,6 +242,12 @@ pub const Op = enum(u8) {
     splat,
     extract, // imm: lane
     hadd, // the sum of all lanes, in lane order for integers; pairwise halves for floats
+    // halves of 64-bit integers, and of an f64 (split64.sig)
+    adc,
+    sbb,
+    icmpc,
+    pack,
+    unpack,
     // memory
     load,
     store,
@@ -229,16 +283,31 @@ pub const Op = enum(u8) {
     madd, // c + a * b (ARM64)
     extr, // the bits of a:b from imm up (ARM64)
     msub, // c - a * b
+    // carries between halves (ARM32): the next adc or sbb without operand c takes the flags
+    addf, // add, and the flags
+    subf, // sub, and the flags
+    sbcf, // the flags of a - b - borrow
+    // control
+    table,
+    // vectors, per lane
+    smin,
+    smax,
+    umin,
+    umax,
+    mask,
+    blend,
+    // control
+    invoke,
 
     pub fn isTerm(op: Op) bool {
         return switch (op) {
-            .br, .cbr, .ret, .unreach, .trap, .brcc => true,
+            .br, .cbr, .ret, .unreach, .trap, .brcc, .table, .invoke => true,
             else => false,
         };
     }
     pub fn commutes(op: Op) bool {
         return switch (op) {
-            .add, .mul, .@"and", .@"or", .xor, .mulhu, .mulhs, .fadd, .fmul => true,
+            .add, .mul, .@"and", .@"or", .xor, .mulhu, .mulhs, .fadd, .fmul, .smin, .smax, .umin, .umax => true,
             else => false,
         };
     }
@@ -249,12 +318,14 @@ pub const Op = enum(u8) {
             .swap, .fetchadd, .cas, .fence => false,
             .udiv, .sdiv, .urem, .srem => false, // may trap; see Func.isSafe
             .cmpf, .testf, .fcmpf, .setcc, .selcc, .reload, .spill, .copy => false,
+            .addf, .subf, .sbcf => false,
             else => !op.isTerm(),
         };
     }
     pub fn hasEffect(op: Op) bool {
         return switch (op) {
             .store, .memcpy, .memmove, .memset, .call, .spill, .cmpf, .testf, .fcmpf => true,
+            .addf, .subf, .sbcf => true,
             else => op.isTerm() or op.isAtomic(),
         };
     }
@@ -378,10 +449,30 @@ pub const Inst = struct {
     /// call: extra index of the description.
     info: u32 = none,
     imm: i64 = 0,
+    /// Where it is from: a number for the front end that the passes only carry along, 0 for none.
+    /// A front end that inlines makes it one more than an index into `Func.places`.
     loc: u32 = 0,
     block: B = none,
     prev: V = none,
     next: V = none,
+};
+
+/// A place in the source.
+pub const Place = struct {
+    line: u32,
+    column: u32,
+    /// The copy of a function it is in: one more than an index into `Func.scopes`; 0: the
+    /// function itself.
+    scope: u32 = 0,
+};
+/// A copy of a function that was put in place of a call. It comes after the one around it.
+pub const Scope = struct {
+    /// The scope the call is in.
+    parent: u32,
+    /// The place of the call.
+    loc: u32,
+    /// The front end's name for the function.
+    func: u32,
 };
 
 pub const Block = struct {
@@ -406,6 +497,11 @@ pub const Slot = struct {
     /// regalloc.sig, frame layout: offset from the stack pointer.
     off: u32 = 0,
     used: bool = false,
+    /// Someone else looks at it (a debugger): it stays in memory, with everything stored there.
+    keep: bool = false,
+    /// It lies above the slots without this, next to the saved registers: what runs over the end
+    /// of another one reaches it first.
+    top: bool = false,
 };
 
 /// Where a parameter, argument or result lives, as `u32`.
@@ -432,9 +528,68 @@ pub const Call = struct {
     ret: [2]u32, // locations; none
     stack_size: u32, // bytes of stack arguments
     noreturn_: u32,
+    /// Bytes of stack arguments that the callee takes off (32-bit x86). PowerPC of 32 bits:
+    /// what a function with variable arguments is told, 1: no float is in a register, 2: some are.
+    /// SPARC of 32 bits: the size of the result in memory, which stands behind the call.
+    pop: u32 = 0,
     nargs: u32,
 
-    pub const words = 7;
+    pub const words = 8;
+};
+
+/// What a 32-bit processor's front end offers for integers of 64 bits (split64.sig).
+pub const Halves = struct {
+    /// The processor moves between an f64 and two halves; else that goes through the stack.
+    pack: bool = false,
+    /// Where the upper half of a result returned in the first general register goes; none: the next one.
+    ret_hi: u32 = none,
+    /// Registers a library function may change.
+    gp_clobber: u32 = 0,
+    sse_clobber: u32 = 0,
+    // x.lo, x.hi, y.lo, y.hi
+    udiv: Helper = .{},
+    sdiv: Helper = .{},
+    urem: Helper = .{},
+    srem: Helper = .{},
+    /// A float to an i64: the float.
+    from_f32: Helper = .{},
+    from_f64: Helper = .{},
+    // In one step for all threads. `order` is the C number, always 5.
+    load: Helper = .{}, // address, order
+    store: Helper = .{}, // address, lo, hi, order
+    swap: Helper = .{}, // address, lo, hi, order
+    fetchadd: Helper = .{}, // address, lo, hi, order
+    /// address, address of what is expected (what was there is written to it), new lo, new hi, order, order
+    cas: Helper = .{},
+
+    pub const Helper = struct {
+        /// The caller's symbol; none: there is no such function.
+        sym: u32 = none,
+        args: [6]u32 = @splat(none), // locations
+        ret: [2]u32 = @splat(none), // of the halves
+        /// Bytes of stack arguments.
+        stack: u32 = 0,
+    };
+};
+
+/// What ThreadSanitizer's library offers (sanitize.sig): the caller's symbols.
+pub const Threads = struct {
+    /// For 1, 2, 4, 8 and 16 bytes, at any address: the address.
+    read: [5]u32,
+    write: [5]u32,
+    /// The address, how many bytes.
+    read_range: u32,
+    write_range: u32,
+    /// Where the function was called from.
+    entry: u32,
+    exit: u32,
+    /// Where the two arguments go.
+    args: [2]u32,
+    /// Registers these functions may change.
+    gp_clobber: u32,
+    sse_clobber: u32,
+    /// Bytes of stack they want.
+    stack: u32 = 0,
 };
 
 /// Memory carved front to back; `mark` and `reset` give it back.
@@ -459,6 +614,10 @@ pub const Scratch = struct {
 
 pub const Caps = struct { insts: u32, blocks: u32, extra: u32, slots: u32 };
 
+/// A place in the frame that stays from the end of the prologue to the way out: a register by
+/// DWARF's number, or on WebAssembly the number of a local, plus `off`.
+pub const Anchor = struct { reg: u32 = none, off: i64 = 0 };
+
 pub const Func = struct {
     insts: []Inst,
     n: u32 = 0,
@@ -474,6 +633,30 @@ pub const Func = struct {
     /// Bytes at the bottom of the frame for stack arguments of calls.
     out_args: u32 = 0,
     has_call: bool = false,
+    /// The type of an address: i32 on a 32-bit processor.
+    ptr: Ty = .i64,
+    /// Big-endian: the upper bytes of a number come first in memory, and the upper half of an i64
+    /// first in a pair of registers.
+    big: bool = false,
+    /// A load or store of an address that is no multiple of its size fails: the front end makes
+    /// none, and no pass may.
+    strict: bool = false,
+    /// For split64.sig.
+    halves: ?*const Halves = null,
+    /// Every access to memory is announced to this library.
+    threads: ?*const Threads = null,
+    /// A division costs what a multiplication costs: leave it one.
+    cheap_div: bool = false,
+    /// For the lines of debug information; both may stay empty. When they are full, code just
+    /// looks as if it stood at the call around it.
+    places: []Place = &.{},
+    np: u32 = 0,
+    scopes: []Scope = &.{},
+    nsc: u32 = 0,
+    /// For debug information, set when the code is written: `Slot.off` counts from here in the
+    /// slots that are `used`, and this is what `frame` with the number 1 gives.
+    slots_at: Anchor = .{},
+    frame_at: Anchor = .{},
 
     pub fn init(s: *Scratch, caps: Caps) Error!Func {
         return .{
@@ -502,6 +685,30 @@ pub const Func = struct {
         const at = f.ne;
         f.ne += n;
         return at;
+    }
+    /// A value for `Inst.loc`. null: no room.
+    pub fn newPlace(f: *Func, p: Place) ?u32 {
+        if (f.np == f.places.len) return null;
+        f.places[f.np] = p;
+        f.np += 1;
+        return f.np;
+    }
+    pub fn newScope(f: *Func, x: Scope) ?u32 {
+        if (x.loc == 0 or f.nsc == f.scopes.len) return null;
+        f.scopes[f.nsc] = x;
+        f.nsc += 1;
+        return f.nsc;
+    }
+    /// The next scope on the way from `at` to `to`, which differ: one inside `at` (a greater
+    /// number), or the one around it.
+    pub fn nextScope(f: *const Func, at: u32, to: u32) u32 {
+        var x = to;
+        while (x > at) {
+            const up = f.scopes[x - 1].parent;
+            if (up == at) return x;
+            x = up;
+        }
+        return f.scopes[at - 1].parent;
     }
     /// An instruction in no block yet.
     pub fn make(f: *Func, i: Inst) Error!V {
@@ -627,9 +834,30 @@ pub const Func = struct {
     pub fn term(f: *const Func, b: B) V {
         return f.blocks[b].last;
     }
+    /// The successors of `b`; the same block may be there twice.
+    pub fn succs(f: *const Func, b: B) []B {
+        const blk = &f.blocks[b];
+        if (blk.last != none and f.insts[blk.last].op == .table) {
+            const at = f.insts[blk.last].aux;
+            return f.extra[at + 2 ..][0..f.extra[at]];
+        }
+        return blk.succ[0..if (blk.succ[0] == none) 0 else if (blk.succ[1] == none) 1 else 2];
+    }
+    /// The entries of the `table` `v`: which successor each index goes to.
+    pub fn entries(f: *const Func, v: V) []u32 {
+        const at = f.insts[v].aux;
+        return f.extra[at + 2 + f.extra[at] ..][0..f.extra[at + 1]];
+    }
+    /// The call that the `invoke` at the end of `b` guards; none: there is no `invoke`.
+    pub fn guarded(f: *const Func, b: B) V {
+        const last = f.term(b);
+        if (last == none or f.insts[last].op != .invoke) return none;
+        var v = f.insts[last].prev;
+        while (v != none and f.insts[v].op != .call) v = f.insts[v].prev;
+        return v;
+    }
     pub fn nsucc(f: *const Func, b: B) u32 {
-        const s = &f.blocks[b].succ;
-        return if (s[0] == none) 0 else if (s[1] == none) 1 else 2;
+        return @intCast(f.succs(b).len);
     }
     pub fn dominates(f: *const Func, a: B, b: B) bool {
         var x = b;

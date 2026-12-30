@@ -1,0 +1,126 @@
+//! @zpm/cxx: facts about the processors besides x86-64 and ARM64, and the macros they all have.
+//! What depends on the model of a processor is added by whoever knows it.
+
+const std = @import("std");
+const target = @import("target.sig");
+
+const Target = target.Target;
+const W = std.Io.Writer;
+
+/// The processor changes 8 bytes at once, or the system's library does it for it.
+pub fn wideAtomics(t: Target) bool {
+    return switch (t.arch) {
+        .riscv32, .mips, .mipsel, .powerpc, .sparc, .m68k => false,
+        else => true,
+    };
+}
+
+/// The largest alignment of any type without attributes.
+pub fn biggestAlign(t: Target) u32 {
+    return switch (t.arch) {
+        .arm, .thumb, .mips, .mipsel, .s390x, .sparc => 8,
+        .m68k => 2,
+        else => 16,
+    };
+}
+
+/// What `operator new` without an alignment gives: what malloc of the system promises.
+pub fn newAlign(t: Target) u32 {
+    if (t.arch == .wasm32) return 16;
+    if (t.word() == 8) return 16;
+    return if (t.arch == .riscv32 and t.libc == .musl) 16 else 8;
+}
+
+fn ones(w: *W, names: []const []const u8) W.Error!void {
+    for (names) |n| try w.print("#define {s} 1\n", .{n});
+}
+
+/// The macros that say which processor it is.
+pub fn predefined(t: Target, w: *W) W.Error!void {
+    switch (t.arch) {
+        .x86_64, .aarch64 => {},
+        .x86 => {
+            try ones(w, &.{ "__i386", "__i386__", "i386", "__MMX__", "__SSE__", "__SSE2__", "__FXSR__", "__SSE_MATH__", "__SSE2_MATH__", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8" });
+            try w.writeAll("#define __SIZEOF_FLOAT128__ 16\n#define __FLOAT128__ 1\n");
+            if (t.os != .windows) try w.writeAll("#define __code_model_small__ 1\n");
+        },
+        .arm, .thumb => {
+            try ones(w, &.{ "__arm__", "__arm", "__ARMEL__", "__ARM_32BIT_STATE", "__APCS_32__", "__VFP_FP__", "__ARM_EABI__", "__ARM_PCS", "__ARM_FP16_ARGS", "__ARM_FP16_FORMAT_IEEE", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8" });
+            if (t.arch == .thumb) try ones(w, &.{ "__thumb__", "__thumb2__" });
+            try w.writeAll("#define __ARM_ACLE 200\n#define __ARM_SIZEOF_MINIMAL_ENUM 4\n#define __ARM_SIZEOF_WCHAR_T 4\n");
+        },
+        .riscv64, .riscv32 => {
+            try w.print("#define __riscv 1\n#define __riscv_xlen {d}\n", .{t.word() * 8});
+            try ones(w, &.{"__riscv_cmodel_medany"});
+        },
+        .loongarch64 => {
+            try ones(w, &.{ "__loongarch__", "__loongarch64", "__loongarch_lp64", "__loongarch_hard_float", "__loongarch_double_float", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8" });
+            try w.writeAll("#define __loongarch_grlen 64\n#define __loongarch_frlen 64\n#define __loongarch_arch \"loongarch64\"\n#define __loongarch_tune \"loongarch64\"\n");
+        },
+        .wasm32 => try ones(w, &.{ "__wasm", "__wasm__", "__wasm32", "__wasm32__", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8" }),
+        .mips, .mipsel, .mips64, .mips64el => {
+            try ones(w, &.{ "__mips__", "_mips", "mips" });
+            try ones(w, if (t.isBig()) &.{ "_MIPSEB", "__MIPSEB", "__MIPSEB__", "MIPSEB" } else &.{ "_MIPSEL", "__MIPSEL", "__MIPSEL__", "MIPSEL" });
+            if (t.word() == 8) {
+                try w.writeAll("#define __mips 64\n#define __mips64 1\n#define __mips64__ 1\n#define __mips_n64 1\n#define _ABI64 3\n#define _MIPS_SIM _ABI64\n#define _MIPS_ISA _MIPS_ISA_MIPS64\n#define _MIPS_SZPTR 64\n#define _MIPS_SZLONG 64\n");
+            } else {
+                try w.writeAll("#define __mips 32\n#define __mips_o32 1\n#define _ABIO32 1\n#define _MIPS_SIM _ABIO32\n#define _MIPS_ISA _MIPS_ISA_MIPS32\n#define _MIPS_SZPTR 32\n#define _MIPS_SZLONG 32\n");
+            }
+            try w.writeAll("#define _MIPS_SZINT 32\n");
+        },
+        .powerpc, .powerpc64, .powerpc64le => {
+            try ones(w, &.{ "__ppc__", "__PPC__", "_ARCH_PPC", "__powerpc__", "__POWERPC__" });
+            if (t.arch != .powerpc) {
+                try ones(w, &.{ "_ARCH_PPC64", "__powerpc64__", "__PPC64__", "__ppc64__" });
+                try w.writeAll("#define _CALL_ELF 2\n");
+            } else try ones(w, &.{"_CALL_SYSV"});
+            try ones(w, if (t.isBig()) &.{"_BIG_ENDIAN"} else &.{"_LITTLE_ENDIAN"});
+        },
+        .s390x => try ones(w, &.{ "__s390__", "__s390x__", "__zarch__" }),
+        .sparc, .sparc64 => {
+            try ones(w, &.{ "__sparc__", "__sparc", "sparc" });
+            if (t.arch == .sparc64) try ones(w, &.{ "__sparcv9", "__sparcv9__", "__sparc_v9__", "__sparc64__", "__arch64__" });
+        },
+        .m68k => try ones(w, &.{ "__m68k__", "__mc68000__", "__mc68000", "mc68000", "__HAVE_68881__" }),
+    }
+}
+
+test "macros of all processors" {
+    var buf: [40 << 10]u8 = undefined;
+    for (std.enums.values(Target.Arch)) |arch| {
+        const t: Target = .{ .arch = arch };
+        var w: W = .fixed(&buf);
+        try target.predefined(t, .{}, &w);
+        const s = w.buffered();
+        const has = struct {
+            fn inside(text: []const u8, line: []const u8) bool {
+                return std.mem.indexOf(u8, text, line) != null;
+            }
+        }.inside;
+        try std.testing.expect(has(s, if (t.word() == 8) "#define __SIZEOF_POINTER__ 8\n" else "#define __SIZEOF_POINTER__ 4\n"));
+        try std.testing.expect(has(s, if (t.word() == 8) "#define __LONG_MAX__ 9223372036854775807L\n" else "#define __LONG_MAX__ 2147483647L\n"));
+        try std.testing.expectEqual(t.word() == 8, has(s, "#define __LP64__ 1\n"));
+        try std.testing.expectEqual(t.isBig(), has(s, "#define __BIG_ENDIAN__ 1\n"));
+        try std.testing.expectEqual(!t.charSigned(), has(s, "#define __CHAR_UNSIGNED__ 1\n"));
+        // A macro is there once.
+        var lines = std.mem.splitScalar(u8, s, '\n');
+        var at: usize = 0;
+        while (lines.next()) |line| {
+            at += line.len + 1;
+            const name = std.mem.sliceTo(std.mem.cutPrefix(u8, line, "#define ") orelse continue, ' ');
+            var name_buf: [100]u8 = undefined;
+            const again = try std.fmt.bufPrint(&name_buf, "#define {s} ", .{name});
+            try std.testing.expect(std.mem.indexOfPos(u8, s, @min(at, s.len), again) == null);
+        }
+    }
+    const thirty_two: Target = .{ .arch = .x86 };
+    try std.testing.expectEqual(@as(u32, 12), thirty_two.longDoubleSize().size);
+    try std.testing.expectEqual(@as(u32, 4), thirty_two.wideAlign());
+    try std.testing.expectEqual(@as(u32, 12), (Target{ .arch = .m68k }).longDoubleSize().size);
+    try std.testing.expectEqual(@as(u32, 8), (Target{ .arch = .s390x }).longDoubleSize().alignment);
+    try std.testing.expectEqual(@as(u32, 16), (Target{ .arch = .sparc }).longDoubleSize().size);
+    try std.testing.expectEqual(@as(u32, 8), (Target{ .arch = .sparc }).longDoubleSize().alignment);
+    try std.testing.expectEqual(Target.Word.int, thirty_two.sizeWord());
+    try std.testing.expectEqual(Target.Word.long, (Target{ .arch = .wasm32 }).sizeWord());
+    try std.testing.expect(!(Target{ .arch = .arm }).wcharSigned() and (Target{ .arch = .riscv64 }).wcharSigned());
+}
