@@ -94,6 +94,85 @@ fn run(given: Host, context: usize) !void {
     try server.run();
 }
 
+/// The reports for one request, as they came.
+const Reports = struct {
+    lines: std.mem.SplitIterator(u8, .scalar),
+    id: u64,
+    store: [32 << 10]u8 = undefined,
+    fn init(id: u64) Reports {
+        return .{ .lines = std.mem.splitScalar(u8, host.out[0..host.len], '\n'), .id = id };
+    }
+    fn next(self: *Reports) !?p.Seen {
+        while (self.lines.next()) |line| if (line.len != 0) switch (try p.decodeEvent(line, &self.store)) {
+            .look => |seen| if (seen.id == self.id) return seen,
+            else => {},
+        };
+        return null;
+    }
+};
+
+test "reports of what happens inside the model" {
+    backend.looks = true;
+    defer backend.looks = false;
+    try run(.{ .waits = &.{ user("1", "look here", ",\"temperature\":0"), user("2", "look here", ",\"temperature\":0,\"look\":true,\"look_layer\":3") } }, 4096);
+    const plain = try turn(1);
+    // turn() keeps its text in one place.
+    var unwatched: [256]u8 = undefined;
+    @memcpy(unwatched[0..plain.text.len], plain.text);
+    const watched = try turn(2);
+    try t.expectEqualStrings(unwatched[0..plain.text.len], watched.text);
+    try t.expectEqual(plain.done.?.output_tokens, watched.done.?.output_tokens);
+    var none = Reports.init(1);
+    try t.expect(try none.next() == null);
+
+    var reports = Reports.init(2);
+    var at: ?u32 = null;
+    var pass: u32 = 0;
+    var blocks: usize = 0;
+    var thrown: usize = 0;
+    var said: [256]u8 = undefined;
+    var len: usize = 0;
+    while (try reports.next()) |seen| {
+        // Without a gap: each word that was kept begins where the one before ended.
+        if (at) |place| try t.expectEqual(place, seen.at);
+        try t.expect(seen.pass == pass or seen.pass == pass + 1);
+        pass = seen.pass;
+        if (seen.kept) at = seen.at + seen.read else thrown += 1;
+        if (seen.text.len == 0) blocks += 1 else if (seen.kept) {
+            @memcpy(said[len..][0..seen.text.len], seen.text);
+            len += seen.text.len;
+        }
+        var chosen: [320]u32 = undefined;
+        var scores: [256]f32 = undefined;
+        try t.expectEqual(320, p.numbers(u32, seen.experts, &chosen).?.len);
+        try t.expectEqual(3, seen.layer.?);
+        const given = p.numbers(f32, seen.scores, &scores).?;
+        try t.expectEqual(std.mem.max(f32, given), given[chosen[3 * 8]]);
+        var times: [336]u32 = undefined;
+        var sum: u32 = seen.other_us;
+        for (p.numbers(u32, seen.times, &times).?) |time| sum += time;
+        try t.expectEqual(seen.us, sum);
+    }
+    try t.expect(blocks >= 1 and thrown >= 1);
+    // The last word is written but not read.
+    try t.expect(len > 0 and std.mem.startsWith(u8, watched.text, said[0..len]));
+}
+
+test "reports begin and end while an answer is written" {
+    backend.looks = true;
+    defer backend.looks = false;
+    try run(.{ .waits = &.{user("1", "/long 60", "")}, .during = "{\"op\":\"look\",\"id\":9,\"layer\":1}\n{\"op\":\"look\",\"id\":1,\"layer\":2}\n", .during_after = 10 }, 4096);
+    var reports = Reports.init(1);
+    const seen = (try reports.next()).?;
+    try t.expectEqual(2, seen.layer.?);
+    try t.expectEqual(0, seen.pass);
+    try t.expect(seen.text.len == 1);
+    try t.expectEqual(.stop, (try turn(1)).done.?.reason);
+    // One that comes too late is no error.
+    try run(.{ .waits = &.{"{\"op\":\"look\",\"id\":1}\n"} }, 4096);
+    try t.expect(std.mem.indexOf(u8, host.out[0..host.len], "error") == null);
+}
+
 fn user(comptime id: []const u8, comptime text: []const u8, comptime more: []const u8) []const u8 {
     return "{\"op\":\"generate\",\"id\":" ++ id ++ ",\"messages\":[{\"role\":\"user\",\"content\":\"" ++ text ++ "\"}]" ++ more ++ "}\n";
 }

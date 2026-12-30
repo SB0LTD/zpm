@@ -135,9 +135,19 @@ pub const Generate = struct {
     /// With `form` and `tools` a call may come instead of the answer, and is
     /// always held to the names.
     tool_forms: bool = false,
+    /// Report what happens inside the model with each word, as `look` events.
+    /// The answer is the same with and without. Only for engines whose ready
+    /// event has a `look`.
+    look: bool = false,
+    /// With `look`: the layer that is reported in detail as well.
+    look_layer: ?u32 = null,
 };
 
-pub const Request = union(enum) { generate: Generate, cancel: u64, quit };
+/// While an answer is written: begin or end the reports, or choose another
+/// layer. One that arrives after the answer ended does nothing.
+pub const Look = struct { id: u64, on: bool = true, layer: ?u32 = null };
+
+pub const Request = union(enum) { generate: Generate, look: Look, cancel: u64, quit };
 
 pub const RequestError = error{ Malformed, MissingField, BadField, UnknownOperation, TooManyMessages, TooManyPictures, TooManySounds, TooManyStops, StopTooLong, LineTooLong };
 
@@ -181,10 +191,12 @@ pub fn decodeRequest(line: []const u8, store: *RequestStore) RequestError!Reques
     if (!validObject(line)) return error.Malformed;
     var reader = json.Reader.init(line);
     _ = reader.next();
-    const Op = enum { generate, cancel, quit };
+    const Op = enum { generate, look, cancel, quit };
     var op: ?Op = null;
     var unknown_op = false;
     var out: Generate = .{ .id = 0, .messages = &.{} };
+    var look: Look = .{ .id = 0 };
+    var look_problem: ?RequestError = null;
     var has_messages = false;
     // A refusal should name the request even when the id comes after the
     // field that is wrong, so the first problem waits for the end.
@@ -197,6 +209,10 @@ pub fn decodeRequest(line: []const u8, store: *RequestStore) RequestError!Reques
         const start = reader;
         readField(store, &reader, name, value, &out, &has_messages) catch |err| {
             if (problem == null) problem = err;
+        };
+        reader = start;
+        readLook(&reader, name, value, &look) catch |err| {
+            if (look_problem == null) look_problem = err;
         };
         if (std.mem.eql(u8, name, "op")) {
             op = if (value.kind == .string) std.meta.stringToEnum(Op, reader.str(value)) else null;
@@ -211,6 +227,11 @@ pub fn decodeRequest(line: []const u8, store: *RequestStore) RequestError!Reques
     switch (op orelse return error.MissingField) {
         .quit => return .quit,
         .cancel => return .{ .cancel = store.id orelse return error.MissingField },
+        .look => {
+            if (look_problem) |err| return err;
+            look.id = store.id orelse return error.MissingField;
+            return .{ .look = look };
+        },
         .generate => {
             if (problem) |err| return err;
             out.id = store.id orelse return error.MissingField;
@@ -220,8 +241,16 @@ pub fn decodeRequest(line: []const u8, store: *RequestStore) RequestError!Reques
     }
 }
 
+fn readLook(reader: *json.Reader, name: []const u8, value: json.Token, out: *Look) RequestError!void {
+    const Field = enum { on, layer };
+    switch (std.meta.stringToEnum(Field, name) orelse return) {
+        .on => out.on = try yes(value),
+        .layer => out.layer = if (value.kind == .null_) null else try integer(u32, reader, value),
+    }
+}
+
 fn readField(store: *RequestStore, reader: *json.Reader, name: []const u8, value: json.Token, out: *Generate, has_messages: *bool) RequestError!void {
-    const Field = enum { messages, max_tokens, temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, seed, thinking, thinking_budget, direct, stop, tools, adapters, shorten, guess, form, tool_forms };
+    const Field = enum { messages, max_tokens, temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, seed, thinking, thinking_budget, direct, stop, tools, adapters, shorten, guess, form, tool_forms, look, look_layer };
     switch (std.meta.stringToEnum(Field, name) orelse return) {
         .messages => {
             out.messages = try readMessages(store, reader, value);
@@ -240,6 +269,8 @@ fn readField(store: *RequestStore, reader: *json.Reader, name: []const u8, value
         .direct => out.direct = try yes(value),
         .guess => out.guess = try yes(value),
         .tool_forms => out.tool_forms = try yes(value),
+        .look => out.look = try yes(value),
+        .look_layer => out.look_layer = if (value.kind == .null_) null else try integer(u32, reader, value),
         .form => {
             if (value.kind == .null_) return;
             if (value.kind != .begin_object) return error.BadField;
@@ -436,6 +467,13 @@ pub fn writeRequest(out: []u8, request: Request) WriteError![]const u8 {
             w.field("op", "cancel");
             number(&w, "id", id);
         },
+        .look => |look| {
+            w.field("op", "look");
+            number(&w, "id", look.id);
+            w.key("on");
+            w.boolean(look.on);
+            if (look.layer) |layer| number(&w, "layer", layer);
+        },
         .generate => |g| {
             w.field("op", "generate");
             number(&w, "id", g.id);
@@ -501,6 +539,11 @@ pub fn writeRequest(out: []u8, request: Request) WriteError![]const u8 {
             if (g.tool_forms) {
                 w.key("tool_forms");
                 w.boolean(true);
+            }
+            if (g.look) {
+                w.key("look");
+                w.boolean(true);
+                if (g.look_layer) |layer| number(&w, "look_layer", layer);
             }
         },
     }
@@ -632,6 +675,8 @@ pub const Ready = struct {
     adapters: List(Adapter, max_adapters) = .{},
     /// Each way in which the load is less than what was asked for or usual.
     notes: List(Note, max_notes) = .{},
+    /// What it can report of the work inside the model (`Generate.look`).
+    look: Layout = .{},
 
     pub const CardMb = struct { weights: u32 = 0, cache: u32 = 0, work: u32 = 0 };
     pub const OneCard = struct { name: []const u8 = "", layers: u32 = 0, mb: CardMb = .{} };
@@ -666,6 +711,143 @@ pub const Ready = struct {
 /// last turn included; `dropped` counts messages left out.
 pub const Prefill = struct { id: u64, done: u32, total: u32, reused: u32, dropped: u32 = 0 };
 pub const Delta = struct { id: u64, channel: Channel, text: []const u8 };
+
+/// How a model is built, for the view of what happens in it.
+pub const Layout = struct {
+    /// One letter for each column, in the order of the work: r a layer that
+    /// remembers in a state, a one that looks back (attention), g a layer that
+    /// guesses words ahead, h the head that chooses a word. Empty: the engine
+    /// reports nothing.
+    columns: []const u8 = "",
+    /// The operations of a column in their order, divided by commas: of
+    /// lookup, mix_in, remember, mix_again, pick, fetch, experts, word.
+    ops: []const u8 = "",
+    experts: u32 = 0,
+    active: u32 = 0,
+    streams: u32 = 0,
+    /// What this engine does not report, divided by commas.
+    without: []const u8 = "",
+};
+pub const max_columns = 128;
+pub const max_ops = 12;
+
+/// What was measured while the model read one word, or one block of a prompt.
+/// The lists are JSON arrays as they stand in the line; read them with
+/// `numbers` and `Words`. An empty one was not measured, which is not zero.
+pub const Seen = struct {
+    id: u64,
+    /// Counts the passes of this answer from 0. The words of one pass were
+    /// worked on together and share its times.
+    pass: u32,
+    /// Where in the conversation, in tokens, and how many tokens were read.
+    at: u32,
+    read: u32 = 1,
+    row: u32 = 0,
+    rows: u32 = 1,
+    /// A word that was guessed ahead (`row` over 0) and turned out wrong: it
+    /// was thrown away.
+    kept: bool = true,
+    /// The word that was read; empty for a block.
+    text: []const u8 = "",
+    /// The graphics card's time for the pass, and what of it belongs to no
+    /// operation below.
+    us: u32 = 0,
+    other_us: u32 = 0,
+    /// What it took to collect the reports of this pass, and to write down
+    /// those of the pass before.
+    cost_us: u32 = 0,
+    /// Microseconds, column by column, for each operation; 0: not in it.
+    times: []const u8 = "",
+    /// Layer by layer: the chosen experts, the likeliest first.
+    experts: []const u8 = "",
+    /// Their shares in thousandths; after them that of the shared expert,
+    /// which counts by itself.
+    shares: []const u8 = "",
+    /// Layer by layer a sum of 1 << i for each chosen expert i that had to be
+    /// fetched to the card.
+    fetched: []const u8 = "",
+    /// Layer by layer the root mean square of each stream after it.
+    strength: []const u8 = "",
+    /// Likeliest next words: [["word",0.51], ..].
+    next: []const u8 = "",
+    /// The layer in detail: the score of every expert, and the values that go
+    /// on, the root mean square of 32 at a time, stream by stream.
+    layer: ?u32 = null,
+    scores: []const u8 = "",
+    values: []const u8 = "",
+};
+
+/// Writes numbers as an array behind the `used` bytes of `out`: whole ones as
+/// they are, others with about four digits. Empty when it does not fit.
+pub fn writeNumbers(out: []u8, used: *usize, values: anytype) []const u8 {
+    const start = used.*;
+    var n = start;
+    if (values.len == 0) return "";
+    for (values, 0..) |value, i| {
+        const head: []const u8 = if (i == 0) "[" else ",";
+        const text = (if (@typeInfo(@TypeOf(value)) != .float)
+            std.fmt.bufPrint(out[n..], "{s}{d}", .{ head, value })
+        else if (value == 0 or !std.math.isFinite(value))
+            std.fmt.bufPrint(out[n..], "{s}0", .{head})
+        else if (@abs(value) >= 0.1 and @abs(value) < 1e6)
+            std.fmt.bufPrint(out[n..], "{s}{d:.3}", .{ head, value })
+        else
+            std.fmt.bufPrint(out[n..], "{s}{e:.3}", .{ head, value })) catch return "";
+        n += text.len;
+    }
+    if (n == out.len) return "";
+    out[n] = ']';
+    used.* = n + 1;
+    return out[start .. n + 1];
+}
+
+/// Reads an array of numbers into `out`; null when it is none or too long.
+pub fn numbers(comptime T: type, raw: []const u8, out: []T) ?[]T {
+    if (raw.len == 0) return out[0..0];
+    var reader = json.Reader.init(raw);
+    if (reader.next().kind != .begin_array) return null;
+    var n: usize = 0;
+    while (true) : (n += 1) {
+        const item = reader.next();
+        if (item.kind == .end_array) return out[0..n];
+        if (n == out.len) return null;
+        out[n] = if (@typeInfo(T) == .float) real(&reader, item) catch return null else integer(T, &reader, item) catch return null;
+    }
+}
+
+/// Writes `Seen.next`. Empty when it does not fit.
+pub fn writeWords(out: []u8, texts: []const []const u8, shares: []const f32) []const u8 {
+    var w = json.Writer.init(out);
+    w.beginArray();
+    for (texts, shares) |text, share| {
+        w.beginArray();
+        w.string(text);
+        var number_text: [32]u8 = undefined;
+        w.raw(std.fmt.bufPrint(&number_text, "{d:.3}", .{share}) catch return "");
+        w.endArray();
+    }
+    w.endArray();
+    return if (w.overflow) "" else w.bytes();
+}
+
+/// The words of `Seen.next`.
+pub const Words = struct {
+    reader: json.Reader,
+    pub fn init(raw: []const u8) ?Words {
+        var reader = json.Reader.init(raw);
+        if (raw.len == 0 or reader.next().kind != .begin_array) return null;
+        return .{ .reader = reader };
+    }
+    pub fn next(self: *Words, store: []u8) ?struct { text: []const u8, share: f32 } {
+        if (self.reader.next().kind != .begin_array) return null;
+        const word_token = self.reader.next();
+        if (word_token.kind != .string) return null;
+        const text = json.unescape(self.reader.src[word_token.start..word_token.end], store) orelse return null;
+        const share = real(&self.reader, self.reader.next()) catch return null;
+        if (self.reader.next().kind != .end_array) return null;
+        return .{ .text = text, .share = share };
+    }
+};
 /// What a model that fills in blocks of words has of the block that it is at,
 /// after what came as deltas: it takes the place of the last one, may still
 /// change, and has a dot for each word that is not there yet. `step` counts
@@ -687,7 +869,7 @@ pub const Done = struct {
 };
 /// `id` null: not about one request.
 pub const Failure = struct { id: ?u64, code: []const u8, message: []const u8 };
-pub const Event = union(enum) { loading: f32, ready: Ready, prefill: Prefill, delta: Delta, block: Block, done: Done, failed: Failure };
+pub const Event = union(enum) { loading: f32, ready: Ready, prefill: Prefill, delta: Delta, block: Block, look: Seen, done: Done, failed: Failure };
 
 /// The codes the engines here send. An app must accept others.
 pub const code = struct {
@@ -717,6 +899,8 @@ pub const code = struct {
     /// Too long, or no memory for it.
     pub const sound_too_large = "sound_too_large";
 };
+
+const seen_lists = .{ "times", "experts", "shares", "fetched", "strength", "next", "scores", "values" };
 
 /// One event as a line, newline included.
 pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
@@ -748,6 +932,17 @@ pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
             if (ready.features.direct) w.string("direct");
             w.endArray();
             try writeLoad(&w, &ready);
+            if (ready.look.columns.len != 0) {
+                w.key("look");
+                w.beginObject();
+                try putText(&w, "columns", ready.look.columns);
+                try putText(&w, "ops", ready.look.ops);
+                number(&w, "experts", ready.look.experts);
+                number(&w, "active", ready.look.active);
+                number(&w, "streams", ready.look.streams);
+                if (ready.look.without.len != 0) try putText(&w, "without", ready.look.without);
+                w.endObject();
+            }
         },
         .prefill => |prefill| {
             w.field("ev", "prefill");
@@ -770,6 +965,28 @@ pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
             try putText(&w, "text", block.text);
             number(&w, "step", block.step);
             number(&w, "steps", block.steps);
+        },
+        .look => |seen| {
+            w.field("ev", "look");
+            number(&w, "id", seen.id);
+            number(&w, "pass", seen.pass);
+            number(&w, "at", seen.at);
+            number(&w, "read", seen.read);
+            number(&w, "row", seen.row);
+            number(&w, "rows", seen.rows);
+            if (!seen.kept) {
+                w.key("kept");
+                w.boolean(false);
+            }
+            if (seen.text.len != 0) try putText(&w, "text", seen.text);
+            number(&w, "us", seen.us);
+            number(&w, "other_us", seen.other_us);
+            number(&w, "cost_us", seen.cost_us);
+            if (seen.layer) |layer| number(&w, "layer", layer);
+            inline for (seen_lists) |name| if (@field(seen, name).len != 0) {
+                w.key(name);
+                w.raw(@field(seen, name));
+            };
         },
         .done => |done| {
             w.field("ev", "done");
@@ -913,7 +1130,7 @@ pub const EventError = error{ Malformed, MissingField, BadField, UnknownEvent, L
 pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
     if (line.len > max_line) return error.LineTooLong;
     if (!validObject(line)) return error.Malformed;
-    const Kind = enum { loading, ready, prefill, delta, block, done, @"error" };
+    const Kind = enum { loading, ready, prefill, delta, block, look, done, @"error" };
     const kind = kind: {
         const fields: Fields = .{ .line = line };
         const token = fields.find("ev") orelse return error.MissingField;
@@ -992,6 +1209,13 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
                 }
                 break :notes out;
             },
+            .look = look: {
+                var part = try fields.object("look") orelse break :look .{};
+                const look: Layout = .{ .columns = try part.string("columns"), .ops = try part.string("ops"), .experts = try part.countOr(u32, "experts", 0), .active = try part.countOr(u32, "active", 0), .streams = try part.countOr(u32, "streams", 0), .without = try part.stringOr("without") };
+                if (look.columns.len > max_columns or std.mem.countScalar(u8, look.ops, ',') >= max_ops) return error.BadField;
+                fields.used += part.used;
+                break :look look;
+            },
             .features = features: {
                 var out: Features = .{};
                 const token = fields.find("features") orelse break :features out;
@@ -1035,6 +1259,24 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
             .text = try fields.string("text"),
             .step = try fields.count(u32, "step"),
             .steps = try fields.count(u32, "steps"),
+        } },
+        .look => .{ .look = seen: {
+            var seen: Seen = .{
+                .id = try fields.count(u64, "id"),
+                .pass = try fields.count(u32, "pass"),
+                .at = try fields.count(u32, "at"),
+                .read = try fields.countOr(u32, "read", 1),
+                .row = try fields.countOr(u32, "row", 0),
+                .rows = try fields.countOr(u32, "rows", 1),
+                .kept = if (fields.find("kept")) |token| yes(token) catch return error.BadField else true,
+                .text = try fields.stringOr("text"),
+                .us = try fields.countOr(u32, "us", 0),
+                .other_us = try fields.countOr(u32, "other_us", 0),
+                .cost_us = try fields.countOr(u32, "cost_us", 0),
+                .layer = if (fields.find("layer") == null) null else try fields.count(u32, "layer"),
+            };
+            inline for (seen_lists) |name| @field(seen, name) = try fields.rawList(name);
+            break :seen seen;
         } },
         .done => .{ .done = .{
             .id = try fields.count(u64, "id"),
@@ -1096,6 +1338,18 @@ const Fields = struct {
         const token = self.find(name) orelse return null;
         if (token.kind != .begin_array) return error.BadField;
         return .{ .src = self.line, .pos = token.end };
+    }
+    /// An array as it stands, or nothing.
+    fn rawList(self: *Fields, name: []const u8) EventError![]const u8 {
+        const token = self.find(name) orelse return "";
+        if (token.kind != .begin_array) return error.BadField;
+        var reader: json.Reader = .{ .src = self.line, .pos = token.end };
+        const raw = reader.raw(token) orelse return error.Malformed;
+        if (raw.len > self.store.len - self.used) return error.StoreFull;
+        const out = self.store[self.used..][0..raw.len];
+        @memcpy(out, raw);
+        self.used += raw.len;
+        return out;
     }
     fn nextObject(_: *const Fields, list: *json.Reader) EventError!?[]const u8 {
         const token = list.next();

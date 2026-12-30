@@ -444,6 +444,12 @@ pub const Process = struct {
                             .name => |*name| whole = keep(slot, &used, name) and whole,
                         }
                     }
+                    inline for (.{ "columns", "ops", "without" }) |name| whole = keep(slot, &used, &@field(ready.look, name)) and whole;
+                    break :all whole;
+                },
+                .look => |*seen| all: {
+                    var whole = keep(slot, &used, &seen.text);
+                    inline for (.{ "times", "experts", "shares", "fetched", "strength", "next", "scores", "values" }) |name| whole = keep(slot, &used, &@field(seen, name)) and whole;
                     break :all whole;
                 },
                 .failed => |*failed| both: {

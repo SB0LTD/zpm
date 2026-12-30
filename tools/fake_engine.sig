@@ -6,7 +6,7 @@
 //!               [--load-ms N] [--token-ms N] [--prefill-ms N] [--vision 0]
 //!               [--tools 0] [--forms 0|1|2] [--calls tags|json]
 //!               [--checkpoints N] [--hearing 0|1] [--cards N]
-//!               [--each-layer 0|1]
+//!               [--each-layer 0|1] [--look 0|1]
 //!   fake_engine --show-template PATH | --check-template FILE
 //!                 one line, as decoder_engine says it: a short template; and
 //!                 an error when the file opens more than it closes
@@ -57,6 +57,11 @@
 //! --cards N plays an engine that has put a model of 32 layers on so many
 //! graphics cards (up to 2) and says so; with --each-layer 1 each has a piece
 //! of every layer, or, when there is one, the engine says why not.
+//!
+//! --look 1 plays an engine that reports what happens inside its model: 40
+//! layers of 256 experts, with numbers made from the word and the layer, the
+//! same each time. They mean nothing; they are for testing a view of them.
+//! It says that it can not report where a layer looks back to.
 //!
 //! --checkpoints N saves so many states, as an engine whose model can not cut
 //! back what it has read; N is 0 without it, and then an edited message makes
@@ -163,6 +168,13 @@ pub const Backend = struct {
     /// For tests: slots from here on have no memory.
     saved_memory: usize = 256,
     returns: usize = 0,
+    /// Whether it reports the work inside the model, and what was asked for.
+    looks: bool = false,
+    wanted: ?serve.Ask = null,
+    /// The last pass: its words and how many of them were read for good.
+    pass: struct { tokens: [2]u32 = undefined, rows: u32 = 0, block: u32 = 0 } = .{},
+    look_text: [16 << 10]u8 = undefined,
+    guesses: [3]serve.Looked.Guess = undefined,
     /// Of the request at work.
     id: u64 = 0,
     /// Where in the script the text of /blocks begins.
@@ -277,6 +289,7 @@ pub const Backend = struct {
     }
 
     pub fn describe(self: *const Backend, ready: *protocol.Ready) void {
+        if (self.looks) ready.look = made.layout;
         if (self.cards == 0) return;
         ready.layers = 32;
         ready.card_layers = 32;
@@ -316,6 +329,8 @@ pub const Backend = struct {
     pub fn prefill(self: *Backend, rest: []const u32, control: serve.Control) !serve.Chunk {
         const n = @min(rest.len, 256);
         for (rest[0..n]) |token| try self.see(token);
+        self.pass = .{ .rows = 1, .block = @intCast(n) };
+        self.pass.tokens[0] = rest[n - 1];
         if (self.host) |host| {
             var left = self.prefill_ms;
             while (left != 0) {
@@ -333,6 +348,8 @@ pub const Backend = struct {
     pub fn advance(self: *Backend, history: []const u32, left: usize, greedy: bool) !serve.Step {
         if (history.len != self.len + 1) return error.WrongPosition;
         if (self.host) |host| host.sleepMs(self.token_ms);
+        self.pass = .{ .rows = 1 };
+        self.pass.tokens[0] = history[self.len];
         try self.see(history[self.len]);
         var step: serve.Step = .{ .next = try self.next() };
         // Ahead by one now and then, as a drafting engine is.
@@ -340,9 +357,103 @@ pub const Backend = struct {
             step.accepted[0] = step.next;
             step.count = 1;
             try self.see(step.next);
+            self.pass.tokens[1] = step.next;
+            self.pass.rows = 2;
             step.next = try self.next();
+        } else if (greedy and left >= 1 and self.at % 3 == 2) {
+            // A guess that was wrong.
+            self.pass.tokens[1] = 'x';
+            self.pass.rows = 2;
         }
         return step;
+    }
+
+    /// The made-up model of --look.
+    const made = struct {
+        const layers = 40;
+        const experts = 256;
+        const active = 8;
+        const lanes = 4;
+        const columns = layers + 2;
+        const layout: protocol.Layout = .{
+            .columns = ("rrra" ** (layers / 4)) ++ "gh",
+            .ops = "lookup,mix_in,remember,mix_again,pick,fetch,experts,word",
+            .experts = experts,
+            .active = active,
+            .streams = lanes,
+            .without = "attention",
+        };
+        fn scores(token: u32, layer: usize) [experts]f32 {
+            var random = std.Random.DefaultPrng.init((@as(u64, token) << 8) | layer);
+            var out: [experts]f32 = undefined;
+            for (&out) |*x| x.* = random.random().float(f32) * 8 - 4;
+            return out;
+        }
+    };
+
+    pub fn look(self: *Backend, wanted: ?serve.Ask) void {
+        self.wanted = wanted;
+    }
+
+    pub fn looked(self: *Backend, i: usize) ?serve.Looked {
+        const wanted = self.wanted orelse return null;
+        if (!self.looks or i >= self.pass.rows) return null;
+        const token = self.pass.tokens[i];
+        var times: [made.columns * 8]u32 = @splat(0);
+        var chosen: [made.layers * made.active]u32 = undefined;
+        var shares: [made.layers * (made.active + 1)]u32 = undefined;
+        var fetched: [made.layers]u32 = @splat(0);
+        var strength: [made.layers * made.lanes]f32 = undefined;
+        var us: u32 = 60;
+        for (0..made.layers) |layer| {
+            var left = made.scores(token, layer);
+            var top: [made.active]f32 = undefined;
+            var sum: f32 = 0;
+            for (&top, 0..) |*share, k| {
+                const best = std.mem.indexOfMax(f32, &left);
+                chosen[layer * made.active + k] = @intCast(best);
+                share.* = @exp(left[best]);
+                sum += share.*;
+                left[best] = -100;
+                if ((best + token) % 11 == 0) fetched[layer] |= @as(u32, 1) << @intCast(k);
+            }
+            for (top, 0..) |share, k| shares[layer * (made.active + 1) + k] = @intFromFloat(@round(share / sum * 1000));
+            shares[layer * (made.active + 1) + made.active] = @intCast((token * 7 + layer * 13) % 1000);
+            for (0..made.lanes) |k| strength[layer * made.lanes + k] = @floatFromInt(1 + (layer * (k + 1) + token) % 50);
+            const time = times[layer * 8 ..][0..8];
+            time.* = .{ if (layer == 1) 30 else 0, 12, if (layer % 4 == 3) 70 else 40, 12, 9, 25 * @as(u32, @popCount(fetched[layer])), 90, 0 };
+        }
+        // Words of one pass share its times.
+        for (made.layers..made.columns) |column| times[column * 8 ..][0..8].* = if (column == made.layers) .{ 0, 12, 40, 12, 9, 0, 90, 60 } else .{ 0, 12, 0, 0, 0, 0, 0, 200 };
+        for (times) |time| us += time;
+        var used: usize = 0;
+        const out = &self.look_text;
+        self.guesses = .{ .{ .token = self.last, .share = 0.62 }, .{ .token = 'e', .share = 0.21 }, .{ .token = 0xc3, .share = 0.05 } };
+        const last = i + 1 == self.pass.rows;
+        var seen: protocol.Seen = .{
+            .id = 0,
+            .pass = 0,
+            .at = @intCast(i),
+            .read = @max(1, self.pass.block),
+            .row = @intCast(i),
+            .rows = self.pass.rows,
+            .us = us,
+            .other_us = 60,
+            .times = protocol.writeNumbers(out, &used, &times),
+            .experts = protocol.writeNumbers(out, &used, &chosen),
+            .shares = protocol.writeNumbers(out, &used, &shares),
+            .fetched = protocol.writeNumbers(out, &used, &fetched),
+            .strength = protocol.writeNumbers(out, &used, &strength),
+        };
+        if (wanted.layer) |layer| if (layer < made.layers) {
+            var values: [made.lanes * 64]f32 = undefined;
+            for (&values, 0..) |*x, k| x.* = @floatFromInt((k * k + token + layer) % 97);
+            seen.layer = layer;
+            const all = made.scores(token, layer);
+            seen.scores = protocol.writeNumbers(out, &used, &all);
+            seen.values = protocol.writeNumbers(out, &used, &values);
+        };
+        return .{ .seen = seen, .token = if (self.pass.block > 0) null else token, .next = if (last) &self.guesses else &.{} };
     }
 
     pub fn logits(self: *Backend) ![]const f32 {
@@ -742,7 +853,7 @@ pub fn main(init: std.process.Init) !u8 {
         const value = text[used..][0..given.len];
         @memcpy(value, given);
         used += given.len;
-        const Option = enum { @"--scenario", @"--model", @"--context", @"--load-ms", @"--token-ms", @"--prefill-ms", @"--vision", @"--tools", @"--forms", @"--calls", @"--checkpoints", @"--hearing", @"--cards", @"--each-layer", @"--show-template", @"--check-template" };
+        const Option = enum { @"--scenario", @"--model", @"--context", @"--load-ms", @"--token-ms", @"--prefill-ms", @"--vision", @"--tools", @"--forms", @"--calls", @"--checkpoints", @"--hearing", @"--cards", @"--each-layer", @"--look", @"--show-template", @"--check-template" };
         const number = std.fmt.parseInt(u32, value, 10) catch null;
         switch (std.meta.stringToEnum(Option, name) orelse wrong("unknown option")) {
             .@"--scenario" => options.scenario = std.meta.stringToEnum(Scenario, value) orelse wrong("unknown scenario"),
@@ -758,6 +869,7 @@ pub fn main(init: std.process.Init) !u8 {
             .@"--hearing" => options.hearing = (number orelse wrong("--hearing takes 0 or 1")) != 0,
             .@"--cards" => backend.cards = number orelse wrong("--cards takes a number"),
             .@"--each-layer" => backend.each_layer = (number orelse wrong("--each-layer takes 0 or 1")) != 0,
+            .@"--look" => backend.looks = (number orelse wrong("--look takes 0 or 1")) != 0,
             .@"--show-template" => show = true,
             .@"--check-template" => check = value,
             .@"--prefill-ms" => backend.prefill_ms = number orelse wrong("--prefill-ms takes a number"),

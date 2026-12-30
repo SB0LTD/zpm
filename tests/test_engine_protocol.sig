@@ -235,6 +235,47 @@ test "a request without guesses survives the trip" {
     }
 }
 
+test "requests to look inside the model" {
+    var out: [512]u8 = undefined;
+    for ([_]p.Request{ .{ .look = .{ .id = 4, .on = false } }, .{ .look = .{ .id = 4, .layer = 39 } } }) |request| {
+        const line = try p.writeRequest(&out, request);
+        try t.expectEqualDeep(request, try p.decodeRequest(line[0 .. line.len - 1], &store));
+    }
+    try t.expectError(error.BadField, p.decodeRequest("{\"op\":\"look\",\"id\":1,\"on\":3}", &store));
+    try t.expectError(error.MissingField, p.decodeRequest("{\"op\":\"look\"}", &store));
+    const line = try p.writeRequest(&out, .{ .generate = .{ .id = 1, .messages = &.{.{ .role = .user, .content = "a" }}, .look = true, .look_layer = 7 } });
+    const back = (try p.decodeRequest(line[0 .. line.len - 1], &store)).generate;
+    try t.expect(back.look and back.look_layer.? == 7);
+    // A field of the other request, wrong there, is nobody's business here.
+    const other = (try p.decodeRequest("{\"op\":\"generate\",\"id\":1,\"layer\":\"x\",\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]}", &store)).generate;
+    try t.expect(!other.look and other.look_layer == null);
+}
+
+test "lists of numbers and words" {
+    var out: [256]u8 = undefined;
+    var used: usize = 0;
+    const whole = p.writeNumbers(&out, &used, &[_]u32{ 0, 7, 4000000000 });
+    try t.expectEqualStrings("[0,7,4000000000]", whole);
+    const some = p.writeNumbers(&out, &used, &[_]f32{ 1.5, -0.00012345, 0, std.math.nan(f32), 3e9 });
+    try t.expect(p.validValue(some));
+    var numbers: [5]f32 = undefined;
+    const back = p.numbers(f32, some, &numbers).?;
+    for ([_]f32{ 1.5, -0.00012345, 0, 0, 3e9 }, back) |a, b| try t.expectApproxEqRel(a, b, 0.001);
+    var few: [2]u32 = undefined;
+    try t.expect(p.numbers(u32, whole, &few) == null);
+    try t.expectEqual(0, p.numbers(u32, "", &few).?.len);
+    used = 0;
+    try t.expectEqualStrings("", p.writeNumbers(out[0..4], &used, &[_]u32{12345}));
+    const raw = p.writeWords(&out, &.{ " \"a\"", "\n" }, &.{ 0.5, 0.25 });
+    var words = p.Words.init(raw).?;
+    var letters: [16]u8 = undefined;
+    const first = words.next(&letters).?;
+    try t.expectEqualStrings(" \"a\"", first.text);
+    try t.expectEqual(0.5, first.share);
+    try t.expectEqualStrings("\n", words.next(&letters).?.text);
+    try t.expect(words.next(&letters) == null);
+}
+
 test "every event survives the trip" {
     const events = [_]p.Event{
         .{ .loading = 0.25 },
@@ -242,6 +283,9 @@ test "every event survives the trip" {
         .{ .prefill = .{ .id = 1, .done = 2, .total = 3, .reused = 1 } },
         .{ .delta = .{ .id = 5, .channel = .reasoning, .text = "a\n\u{1F600}\"\\\x00" } },
         .{ .block = .{ .id = 5, .channel = .text, .text = "a \u{b7} b", .step = 3, .steps = 32 } },
+        .{ .ready = .{ .model = "m", .context = 1, .load_ms = 2, .features = .{}, .look = .{ .columns = "rrah", .ops = "mix_in,remember,word", .experts = 256, .active = 8, .streams = 4, .without = "strength" } } },
+        .{ .look = .{ .id = 5, .pass = 2, .at = 90, .us = 12 } },
+        .{ .look = .{ .id = 5, .pass = 3, .at = 91, .row = 1, .rows = 3, .kept = false, .text = " a", .us = 9000, .other_us = 5, .cost_us = 7, .times = "[1,2]", .experts = "[3]", .shares = "[4]", .fetched = "[5]", .strength = "[0.5,1e-3]", .next = "[[\" b\",0.5]]", .layer = 3, .scores = "[-1.5]", .values = "[2]" } },
         .{ .done = .{ .id = 5, .reason = .cancelled, .prompt_tokens = 1, .reused_tokens = 2, .output_tokens = 3, .prefill_ms = 4, .decode_ms = 5 } },
         .{ .failed = .{ .id = null, .code = "x", .message = "y" } },
         .{ .failed = .{ .id = 8, .code = "x", .message = "" } },

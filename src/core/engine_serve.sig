@@ -51,6 +51,12 @@
 //!                                          any of it is read. A text says why
 //!                                          the request is refused. Nothing of
 //!                                          the request holds after the call.
+//!            look(?Ask) void               optional, with the next: whether to
+//!                                          measure from the next pass on, and
+//!                                          which layer in detail
+//!            looked(i: usize) ?Looked      report i of the last pass; null: no
+//!                                          more. Holds until the next call.
+//!                                          `describe` says what is in them
 //!   Codec    encode, special, decode, size: see chat_encode.QwenCodec
 //!            chat                          optional: a module that takes
 //!                                          chat_encode's place; `reason` in it
@@ -82,6 +88,18 @@ pub const Chunk = struct { read: usize, token: u32 = 0 };
 /// The tokens the model agreed to ahead, all read by now, and the likeliest
 /// one after them.
 pub const Step = struct { accepted: [2]u32 = undefined, count: usize = 0, next: u32 };
+
+/// What is to be reported: a layer in detail as well, or none.
+pub const Ask = struct { layer: ?u32 = null };
+/// One report. The server fills in `id`, `pass`, `kept`, `text` and `next` of
+/// `seen`, and adds the place of the pass to `at`.
+pub const Looked = struct {
+    seen: protocol.Seen,
+    /// The word that was read; null: a block.
+    token: ?u32 = null,
+    next: []const Guess = &.{},
+    pub const Guess = struct { token: u32, share: f32 };
+};
 
 pub const Info = InfoFor(usual_chat);
 pub fn InfoFor(comptime chat: type) type {
@@ -151,6 +169,13 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
         answer_whole: bool,
         sampler: Sampler(max_vocabulary),
 
+        /// Reports of the answer at work: wanted, how many passes, and what
+        /// writing the last ones took.
+        looking: ?Ask,
+        passes: u32,
+        look_ns: u64,
+        words: [4 << 10]u8,
+
         active: u64,
         cancelled: bool,
         ended: bool,
@@ -217,7 +242,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
             switch (request) {
                 .quit => self.ended = true,
                 // It ended before the cancel arrived.
-                .cancel => {},
+                .cancel, .look => {},
                 .generate => |asked| try self.answerOne(asked),
             }
         }
@@ -244,6 +269,9 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
                     switch (request) {
                         .quit => self.ended = true,
                         .cancel => |id| self.cancelled = id == self.active,
+                        .look => |look| if (look.id == self.active) {
+                            self.looking = if (look.on) .{ .layer = look.layer } else null;
+                        },
                         .generate => |other| try self.fail(other.id, protocol.code.busy, "another answer is being written"),
                     }
                     // Lines after the cancel wait for their turn.
@@ -259,6 +287,9 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
         fn answerOne(self: *Self, request: protocol.Generate) !void {
             self.active = request.id;
             self.cancelled = false;
+            self.looking = if (request.look) .{ .layer = request.look_layer } else null;
+            self.passes = 0;
+            self.look_ns = 0;
             self.writeAnswer(request) catch |err| switch (@as(anyerror, err)) {
                 error.HostWrite, error.HostRead => return err,
                 else => {
@@ -428,6 +459,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
                     continue;
                 }
                 if (try self.stopping()) return self.done(.cancelled, start, null, 0);
+                self.ask();
                 const chunk = self.backend.prefill(self.tokens[self.read..stop], control) catch |err| {
                     if (@as(anyerror, err) != error.Cancelled) return err;
                     try self.recover();
@@ -436,6 +468,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
                 std.debug.assert(chunk.read != 0 and chunk.read <= stop - self.read);
                 self.read += chunk.read;
                 token = chunk.token;
+                try self.looked(self.read - chunk.read, chunk.read);
                 try self.report(self.read);
             }
             const greedy = settings.greedy();
@@ -469,6 +502,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
                     }
                     while (self.read < count + emitted) {
                         if (try self.stopping()) break :writing .cancelled;
+                        self.ask();
                         const chunk = self.backend.prefill(self.tokens[self.read .. count + emitted], .{ .context = self, .call = closingStops }) catch |err| {
                             if (@as(anyerror, err) != error.Cancelled) return err;
                             try self.recover();
@@ -476,6 +510,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
                         };
                         self.read += chunk.read;
                         token = chunk.token;
+                        try self.looked(self.read - chunk.read, chunk.read);
                     }
                     if (!greedy) token = try self.pick();
                 };
@@ -489,9 +524,11 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
                 if (emitted == limit) break .length;
                 if (try self.stopping()) break .cancelled;
                 std.debug.assert(self.read + 1 == count + emitted);
+                self.ask();
                 const step = try self.backend.advance(self.tokens[0 .. self.read + 1], limit - emitted, greedy);
                 std.debug.assert(step.count == 0 or (greedy and step.count <= limit - emitted));
                 self.read += 1 + step.count;
+                try self.looked(self.read - 1 - step.count, 1 + step.count);
                 // All of these are in the model now, wanted or not.
                 @memcpy(self.tokens[count + emitted ..][0..step.count], step.accepted[0..step.count]);
                 for (step.accepted[0..step.count]) |ahead| {
@@ -528,6 +565,70 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
         fn closingStops(context: *anyopaque, _: usize) bool {
             const self: *Self = @ptrCast(@alignCast(context));
             return self.stopping() catch true;
+        }
+
+        fn ask(self: *Self) void {
+            if (@hasDecl(Backend, "looked")) self.backend.look(self.looking);
+        }
+
+        /// Hands on what the backend measured in the pass that began after
+        /// `from` tokens and kept `kept`.
+        fn looked(self: *Self, from: usize, kept: usize) !void {
+            if (!@hasDecl(Backend, "looked")) return;
+            if (self.looking == null) return;
+            const start = self.host.nowNs();
+            const before = self.look_ns;
+            var i: usize = 0;
+            while (self.backend.looked(i)) |one| : (i += 1) {
+                var seen = one.seen;
+                seen.id = self.active;
+                seen.pass = self.passes;
+                seen.kept = seen.at < kept;
+                seen.at += @intCast(from);
+                seen.cost_us +|= std.math.lossyCast(u32, before / 1000);
+                var used: usize = 0;
+                if (one.token) |token| {
+                    seen.text = self.word(token, &used);
+                }
+                if (one.next.len != 0) {
+                    var texts: [8][]const u8 = undefined;
+                    var shares: [8]f32 = undefined;
+                    const n = @min(one.next.len, texts.len);
+                    for (one.next[0..n], texts[0..n], shares[0..n]) |guess, *text, *share| {
+                        text.* = self.word(guess.token, &used);
+                        share.* = guess.share;
+                    }
+                    seen.next = protocol.writeWords(self.words[used..], texts[0..n], shares[0..n]);
+                }
+                try self.emit(.{ .look = seen });
+            }
+            if (i != 0) self.passes += 1;
+            self.look_ns = self.host.nowNs() -| start;
+        }
+
+        /// A token's text to show: part of a character is shown as unknown.
+        fn word(self: *Self, token: u32, used: *usize) []const u8 {
+            var bytes: [max_token]u8 = undefined;
+            const raw = self.codec.decode(token, &bytes) catch return "";
+            var out: [96]u8 = undefined;
+            var n: usize = 0;
+            var i: usize = 0;
+            while (i < raw.len and n + 4 <= out.len) {
+                const size = std.unicode.utf8ByteSequenceLength(raw[i]) catch 0;
+                if (size != 0 and i + size <= raw.len and std.unicode.utf8ValidateSlice(raw[i..][0..size])) {
+                    @memcpy(out[n..][0..size], raw[i..][0..size]);
+                    n += size;
+                    i += size;
+                } else {
+                    out[n..][0..3].* = "\u{fffd}".*;
+                    n += 3;
+                    i += 1;
+                }
+            }
+            const kept = self.words[used.*..][0..n];
+            @memcpy(kept, out[0..n]);
+            used.* += n;
+            return kept;
         }
 
         fn extends(self: *Self, tokens: usize) bool {
