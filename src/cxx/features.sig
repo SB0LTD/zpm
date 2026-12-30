@@ -242,6 +242,14 @@ pub const Builtin = enum(u8) {
     __builtin_reduce_xor,
     __builtin_reduce_max,
     __builtin_reduce_min,
+    // Coroutines: the address is that of the frame. The last two are only written by coroutine.sig.
+    __builtin_coro_resume,
+    __builtin_coro_destroy,
+    __builtin_coro_done,
+    __builtin_coro_promise,
+    __builtin_coro_noop,
+    __builtin_coro_frame,
+    __builtin_coro_size,
     // builtins.sig
     /// One of `libraryFunction`.
     library_function,

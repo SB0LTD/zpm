@@ -707,6 +707,12 @@ const Machine = struct {
                     .ret => {
                         const rs = f.rets(v);
                         var out: [4]Held = @splat(empty);
+                        if (i.imm == 2) {
+                            // The last pair is where it goes on.
+                            const n = rs.len / 2 - 1;
+                            for (out[0..n], 0..) |*o, k| o.* = .{ .loc = rs[2 * k + 1], .v = val[rs[2 * k]] };
+                            return m.call(val[rs[2 * n]][0], out[0..n]);
+                        }
                         for (0..rs.len / 2) |k| out[k] = .{ .loc = rs[2 * k + 1], .v = kit.mask(val[rs[2 * k]], f.typeOf(rs[2 * k])) };
                         return out;
                     },

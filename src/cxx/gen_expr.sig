@@ -28,6 +28,7 @@ const builtins = @import("builtins.sig");
 const overflow = @import("overflow.sig");
 const vectors = @import("vectors.sig");
 const gen_stmt = @import("gen_stmt.sig");
+const gen_coroutine = @import("gen_coroutine.sig");
 const bindings = @import("bindings.sig");
 
 const ir = opt.ir;
@@ -104,6 +105,7 @@ pub fn expr(l: *Lower, i: u32) Error!Value {
         },
         .va_arg => return variadic.next(l, i, &x),
         .label_address => return .{ .v = try l.con(l.ptr, x.a) },
+        .co_await => return l.expr(try gen_coroutine.wait(l, &x)),
         .statement_expr => {
             const w = try gen_stmt.enter(l, i, &x);
             var v: Value = .none;
@@ -297,6 +299,7 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
         // A reference is a pointer.
         .call => return .{ .ref = .{ .p = (try call(l, i, &x, null)).v }, .ty = x.ty },
         .type_id => return .{ .ref = try gen_virtual.typeId(l, &x), .ty = x.ty },
+        .co_await => return l.place(try gen_coroutine.wait(l, &x)),
         else => {},
     }
     return l.no(i, "code for this expression is not supported yet");
@@ -967,6 +970,7 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) E
             return .{ .v = if (ty == .i64) try l.conv(.trunc, .i32, .i64, r) else r };
         },
         .__builtin_va_start, .__builtin_va_end, .__builtin_va_copy => return variadic.code(l, i, x, b),
+        .__builtin_coro_resume, .__builtin_coro_destroy, .__builtin_coro_done, .__builtin_coro_promise, .__builtin_coro_noop, .__builtin_coro_frame, .__builtin_coro_size => return gen_coroutine.builtin(l, i, x),
         .__builtin_add_overflow, .__builtin_sub_overflow, .__builtin_mul_overflow => return overflow.code(l, i, x, b),
         .__builtin_shufflevector, .__builtin_reduce_add, .__builtin_reduce_mul, .__builtin_reduce_and, .__builtin_reduce_or, .__builtin_reduce_xor, .__builtin_reduce_max, .__builtin_reduce_min => return vectors.builtinCode(l, x, b),
         else => return if (builtins.has(b)) builtins.code(l, i, x, b) else try atomics.code(l, i, x, b, into) orelse l.no(i, "code for this built-in function is not supported yet"),

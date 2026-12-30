@@ -126,6 +126,13 @@ pub const What = enum(u8) {
     type_name,
     /// Calls `decl` with `this` moved by `this`, and moves what it returns by `result`.
     thunk,
+    // gen_coroutine.sig
+    /// The body of the coroutine `decl`, and what destroys it.
+    coroutine,
+    coroutine_end,
+    /// The frame of std::noop_coroutine(), and its two functions, which are one.
+    noop_frame,
+    noop,
 };
 
 pub const Global = struct {
@@ -155,6 +162,8 @@ pub const Global = struct {
     alignment: u32 = 0,
     sub: u32 = none,
     at: u64 = 0,
+    /// Of `coroutine`: the size of its frame, once it is made.
+    frame: u64 = 0,
     /// Of a thread_local variable: whether it takes code to begin or end it, when that is known.
     lively: ?bool = null,
     is_virtual: bool = false,
@@ -349,6 +358,8 @@ pub const Module = struct {
     local_list: base.List(lower.Local),
     cleanups: base.List(lower.Cleanup),
     cases: base.List(lower.Case),
+    /// Where the coroutine being made goes on after its first stop, its second ...
+    resumes: base.List(opt.ir.B),
     // gen_unwind.sig
     tries: base.List(gen_unwind.Try),
     catches: base.List(gen_unwind.Catch),
@@ -406,6 +417,7 @@ pub const Module = struct {
             .local_list = try .init(a, k.locals),
             .cleanups = try .init(a, k.locals),
             .cases = try .init(a, k.locals),
+            .resumes = try .init(a, k.locals / 4),
             .tries = try .init(a, k.locals / 8),
             .catches = try .init(a, k.locals / 4),
             .filters = try .init(a, k.locals / 8),
@@ -799,6 +811,28 @@ pub const Module = struct {
         return m.add(key, .{ .link = try m.own("lambda"), .name = "", .kind = .function, .what = .invoker, .decl = d, .defined = true });
     }
 
+    /// The body of coroutine `d`: gen_coroutine.sig makes it before the function itself.
+    pub fn coroutineOf(m: *Module, d: u32) Error!*Global {
+        const key = keyOf(.coroutine, d, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        return m.add(key, .{ .link = try m.own("coroutine"), .name = "", .kind = .function, .what = .coroutine, .decl = d, .needed = true, .defined = true });
+    }
+    pub fn coroutineEndOf(m: *Module, d: u32) Error!*Global {
+        const key = keyOf(.coroutine_end, d, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        return m.add(key, .{ .link = try m.own("coroutine_end"), .name = "", .kind = .function, .what = .coroutine_end, .decl = d, .defined = true });
+    }
+    pub fn noopFrame(m: *Module) Error!*Global {
+        const key = keyOf(.noop_frame, 0, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        return m.add(key, .{ .link = try m.own("noop_frame"), .name = "", .kind = .variable, .what = .noop_frame, .ty = .basic(.uchar), .defined = true });
+    }
+    fn noopFunction(m: *Module) Error!*Global {
+        const key = keyOf(.noop, 0, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        return m.add(key, .{ .link = try m.own("noop"), .name = "", .kind = .function, .what = .noop, .defined = true });
+    }
+
     // ---- what the linker is told ----
 
     /// Whether `d` was made from a template and not written for these arguments.
@@ -1082,6 +1116,13 @@ pub const Module = struct {
         const u = m.u;
         switch (g.what) {
             .vtable, .vtt, .construction, .type_info, .type_name => return tables.write(m, g, backend),
+            .noop_frame => {
+                const f = try m.noopFunction();
+                try m.need(f);
+                const w = m.wordSize();
+                const zeros: [16]u8 = @splat(0);
+                return backend.object(m, &Object{ .g = g, .link = g.link, .size = 2 * w, .kind = .relro, .alignment = w, .bytes = zeros[0 .. 2 * w], .relocs = &.{ .{ .at = 0, .link = f.link, .add = 0 }, .{ .at = w, .link = f.link, .add = 0 } } });
+            },
             else => {},
         }
         const loc = if (g.decl != none) u.decl(g.decl).loc else 0;

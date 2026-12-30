@@ -788,3 +788,218 @@ test "__int128 where it goes through memory" {
     try compiles(src ++ part, .powerpc64le, .elfv2, 3);
     try compiles(src ++ part, .riscv64, .lp64d, 10);
 }
+
+// What <coroutine> has, and what the tests make of it.
+const coroutine =
+    \\namespace std {
+    \\template <class R, class... A> struct coroutine_traits { using promise_type = typename R::promise_type; };
+    \\template <class P = void> struct coroutine_handle;
+    \\template <> struct coroutine_handle<void> {
+    \\  void *at = nullptr;
+    \\  constexpr coroutine_handle() noexcept {}
+    \\  static coroutine_handle from_address(void *a) noexcept { coroutine_handle h; h.at = a; return h; }
+    \\  constexpr void *address() const noexcept { return at; }
+    \\  explicit operator bool() const noexcept { return at != nullptr; }
+    \\  bool done() const { return __builtin_coro_done(at); }
+    \\  void resume() const { __builtin_coro_resume(at); }
+    \\  void destroy() const { __builtin_coro_destroy(at); }
+    \\};
+    \\template <class P> struct coroutine_handle {
+    \\  void *at = nullptr;
+    \\  constexpr coroutine_handle() noexcept {}
+    \\  static coroutine_handle from_address(void *a) noexcept { coroutine_handle h; h.at = a; return h; }
+    \\  static coroutine_handle from_promise(P &p) { return from_address(__builtin_coro_promise(__builtin_addressof(p), alignof(P), true)); }
+    \\  constexpr void *address() const noexcept { return at; }
+    \\  explicit operator bool() const noexcept { return at != nullptr; }
+    \\  operator coroutine_handle<>() const noexcept { return coroutine_handle<>::from_address(at); }
+    \\  bool done() const { return __builtin_coro_done(at); }
+    \\  void resume() const { __builtin_coro_resume(at); }
+    \\  void destroy() const { __builtin_coro_destroy(at); }
+    \\  P &promise() const { return *static_cast<P *>(__builtin_coro_promise(at, alignof(P), false)); }
+    \\};
+    \\inline coroutine_handle<> noop_coroutine() noexcept { return coroutine_handle<>::from_address(__builtin_coro_noop()); }
+    \\struct suspend_always { bool await_ready() const noexcept { return false; } void await_suspend(coroutine_handle<>) const noexcept {} void await_resume() const noexcept {} };
+    \\struct suspend_never { bool await_ready() const noexcept { return true; } void await_suspend(coroutine_handle<>) const noexcept {} void await_resume() const noexcept {} };
+    \\}
+    \\extern "C" void note(int);
+    \\struct own { int n; ~own() { note(n); } };
+    \\struct gen {
+    \\  struct promise_type {
+    \\    int value = 0;
+    \\    ~promise_type() { note(90); }
+    \\    gen get_return_object() { return gen(std::coroutine_handle<promise_type>::from_promise(*this)); }
+    \\    std::suspend_always initial_suspend() { return {}; }
+    \\    std::suspend_always final_suspend() noexcept { return {}; }
+    \\    std::suspend_always yield_value(int v) { value = v; return {}; }
+    \\    void return_void() {}
+    \\    void unhandled_exception() { throw; }
+    \\  };
+    \\  std::coroutine_handle<promise_type> h;
+    \\  explicit gen(std::coroutine_handle<promise_type> x) : h(x) {}
+    \\  gen(const gen &) = delete;
+    \\  ~gen() { h.destroy(); }
+    \\  bool next() { h.resume(); return !h.done(); }
+    \\  int get() { return h.promise().value; }
+    \\  int sum() { int s = 0; while (next()) s = 10 * s + get(); return s; }
+    \\};
+    \\
+;
+
+test "coroutines: a generator, to its end and destroyed before" {
+    try runs(coroutine ++
+        \\gen squares(int n) { own a{1}; for (int i = 0; i < n; ++i) { own b{10 + i}; co_yield i * i; } }
+        \\int main() {
+        \\  { gen g = squares(3); if (g.sum() != 14) return 1; }
+        \\  note(0);
+        \\  { gen g = squares(3); g.next(); g.next(); if (g.get() != 1) return 2; }
+        \\  note(0);
+        \\  gen never = squares(5);
+        \\  return 0;
+        \\}
+    , &.{ 10, 11, 12, 1, 90, 0, 10, 11, 1, 90, 0, 90 });
+}
+
+test "coroutines: lambdas, members, templates, references and jumps" {
+    try runs(coroutine ++
+        \\struct M { int k; gen each(int n) const { for (int i = 1; i <= n; ++i) co_yield k * i; } };
+        \\template <class T> gen twice(T x) { co_yield x; if constexpr (sizeof(T) > 4) co_yield 7; co_yield x + x; }
+        \\gen refs(int &r) { ++r; co_yield r; ++r; co_yield r; }
+        \\gen jumps(int n) { again: if (n == 0) co_return; { own o{n}; co_yield n; --n; goto again; } }
+        \\int main() {
+        \\  M m{2}; if (m.each(3).sum() != 246) return 1;
+        \\  if (twice(3).sum() != 36 || twice(1ll).sum() != 172) return 2;
+        \\  int r = 1; if (refs(r).sum() != 23 || r != 3) return 3;
+        \\  auto f = [](int n) -> gen { co_yield n; co_yield n + 1; }; if (f(4).sum() != 45) return 4;
+        \\  return jumps(2).sum() == 21 ? 0 : 5;
+        \\}
+    , &.{ 90, 90, 90, 90, 90, 2, 1, 90 });
+}
+
+const task =
+    \\struct task {
+    \\  struct promise_type {
+    \\    int v; std::coroutine_handle<> next;
+    \\    task get_return_object() { return task(std::coroutine_handle<promise_type>::from_promise(*this)); }
+    \\    std::suspend_always initial_suspend() { return {}; }
+    \\    struct last { bool await_ready() noexcept { return false; } std::coroutine_handle<> await_suspend(std::coroutine_handle<promise_type> h) noexcept { return h.promise().next; } void await_resume() noexcept {} };
+    \\    last final_suspend() noexcept { return {}; }
+    \\    void return_value(int x) { v = x; }
+    \\    void unhandled_exception() { v = -1; }
+    \\  };
+    \\  std::coroutine_handle<promise_type> h;
+    \\  explicit task(std::coroutine_handle<promise_type> x) : h(x) {}
+    \\  task(const task &) = delete;
+    \\  ~task() { h.destroy(); }
+    \\  bool await_ready() { return false; }
+    \\  std::coroutine_handle<> await_suspend(std::coroutine_handle<> c) { h.promise().next = c; return h; }
+    \\  int await_resume() { return h.promise().v; }
+    \\  int run() { h.promise().next = std::noop_coroutine(); h.resume(); return h.promise().v; }
+    \\};
+    \\task leaf(int n) { co_return n * 2; }
+    \\task sum(int n) { int s = 0; for (int i = 1; i <= n; i++) s += co_await leaf(i); co_return s + co_await leaf(100); }
+    \\int main() { return sum(4).run() == 220 && leaf(4).run() == 8 ? 0 : 1; }
+;
+
+test "coroutines: tasks that wait for each other" {
+    try runs(coroutine ++ task, &.{});
+    try compiles(coroutine ++ task, .riscv64, .lp64d, 10);
+    try compiles(coroutine ++ task, .powerpc64le, .elfv2, 3);
+    try compiles(coroutine ++ task, .s390x, .s390x, 2);
+}
+
+test "coroutines: values on both sides of a stop, conditions and awaiters" {
+    try runs(coroutine ++
+        \\struct ask { int n; bool ready; bool stop; bool await_ready() { return ready; } bool await_suspend(std::coroutine_handle<>) { note(n); return stop; } long await_resume() { return n; } ~ask() { note(-n); } };
+        \\struct deep { int n; ask operator co_await() const { return {n, false, true}; } };
+        \\struct job {
+        \\  struct promise_type {
+        \\    long out = 0;
+        \\    job get_return_object() { return {std::coroutine_handle<promise_type>::from_promise(*this)}; }
+        \\    std::suspend_never initial_suspend() { return {}; }
+        \\    std::suspend_always final_suspend() noexcept { return {}; }
+        \\    ask await_transform(int n) { return {n, n > 5, n > 2}; }
+        \\    deep await_transform(deep d) { return d; }
+        \\    void return_value(long x) { out = x; }
+        \\    void unhandled_exception() {}
+        \\  };
+        \\  std::coroutine_handle<promise_type> h;
+        \\};
+        \\double half(double x) { return x / 2; }
+        \\job work(long a, double b) { long r = a * 3 + co_await 1 * (a > 1 && co_await 3 ? co_await 6 : 50); r += (long)(half(b) + co_await deep{4}); co_return r; }
+        \\int main() {
+        \\  job j = work(2, 5.0); int n = 0; while (!j.h.done()) { j.h.resume(); ++n; }
+        \\  const long r = j.h.promise().out; j.h.destroy(); return n == 2 && r == 18 ? 0 : 1;
+        \\}
+    , &.{ 1, 3, -6, -3, -1, 4, -4 });
+}
+
+const eager =
+    \\struct par { int n; par(int x) : n(x) {} par(par &&o) : n(o.n) { note(41); } ~par() { note(40); } };
+    \\template <bool early> struct fire {
+    \\  struct promise_type {
+    \\    int seen;
+    \\    promise_type(par &p, int k) : seen(p.n + k) { note(seen); }
+    \\    ~promise_type() { note(91); }
+    \\    fire get_return_object() { return {}; }
+    \\    std::suspend_never initial_suspend() { if (early) { note(3); throw 4; } return {}; }
+    \\    std::suspend_never final_suspend() noexcept { return {}; }
+    \\    void return_void() {}
+    \\    void unhandled_exception() { note(60); }
+    \\  };
+    \\};
+    \\template <bool early> fire<early> run(par p, int k) { own a{2}; if (k) throw 5; note(7); co_return; }
+    \\
+;
+
+test "coroutines: exceptions and copies of parameters" {
+    try runs(coroutine ++ eager ++
+        \\int main() { run<false>(par(20), 1); note(0); run<false>(par(20), 0); return 0; }
+    , &.{ 41, 21, 2, 60, 91, 40, 40, 0, 41, 20, 7, 2, 91, 40, 40 });
+    // Before it has begun an exception is the caller's.
+    try runs(coroutine ++ eager ++
+        \\int main() { try { run<true>(par(20), 1); } catch (int e) { note(e); } return 0; }
+    , &.{ 41, 21, 3, 91, 40, 40, 4 });
+    // The promise throws it again: the coroutine is at its end then.
+    try runs(coroutine ++
+        \\gen boom(int n) { own a{1}; co_yield n; throw 8; }
+        \\int main() {
+        \\  gen g = boom(5); if (!g.next()) return 1;
+        \\  try { g.next(); return 2; } catch (int e) { note(e); }
+        \\  return g.h.done() ? 0 : 3;
+        \\}
+    , &.{ 1, 8, 90 });
+}
+
+test "coroutines: where the memory comes from" {
+    try runs(coroutine ++
+        \\typedef decltype(sizeof 0) size;
+        \\bool full; size got;
+        \\struct S {
+        \\  struct promise_type {
+        \\    static void *operator new(size n) noexcept { got = n; return full ? nullptr : ::operator new(n); }
+        \\    static void operator delete(void *p, size n) { note(n == got && n != 0); ::operator delete(p); }
+        \\    static S get_return_object_on_allocation_failure() { return S{-1}; }
+        \\    S get_return_object() { return S{1}; }
+        \\    std::suspend_never initial_suspend() { return {}; }
+        \\    std::suspend_never final_suspend() noexcept { return {}; }
+        \\    void return_void() {}
+        \\    void unhandled_exception() {}
+        \\  };
+        \\  int n;
+        \\};
+        \\S f(int k) { int a[20] = {k}; co_await std::suspend_never(); note(a[0] + a[19]); }
+        \\int main() { if (f(5).n != 1) return 1; full = true; return f(6).n == -1 ? 0 : 2; }
+    , &.{ 5, 1 });
+}
+
+test "coroutines: what is wrong is said" {
+    try refused(coroutine ++ "auto f() { co_yield 1; } int main() { return 0; }", "must be written");
+    try refused(coroutine ++ "gen f(gen &g) { co_yield 1; return gen(g.h); } int main() { return 0; }", "co_return");
+    try refused(coroutine ++ "int main() { co_return 0; }", "'main' cannot be a coroutine");
+    try refused(coroutine ++ "gen f(int n) { try { co_yield 1; } catch (...) { co_yield n; } } int main() { return 0; }", "a handler cannot wait");
+    try refused(coroutine ++ "gen f(int n, ...) { co_yield n; } int main() { return 0; }", "'...'");
+    try refused(coroutine ++ "constexpr gen f() { co_yield 1; } int main() { return 0; }", "constexpr");
+    try refused(coroutine ++ "gen f() { co_await 1; } int main() { return 0; }", "cannot be waited for");
+    try refused(coroutine ++ "gen f() { alignas(64) int a[4] = {}; co_yield a[0]; } int main() { f(); return 0; }", "alignment");
+    try refused(coroutine ++ "struct S { struct promise_type { S get_return_object() { return {}; } std::suspend_never initial_suspend() { return {}; } std::suspend_never final_suspend() { return {}; } void return_void() {} void unhandled_exception() {} }; }; S f() { co_return; } int main() { return 0; }", "must be noexcept");
+}

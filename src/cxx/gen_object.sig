@@ -22,6 +22,7 @@ const gen_expr = @import("gen_expr.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const gen_stmt = @import("gen_stmt.sig");
+const gen_coroutine = @import("gen_coroutine.sig");
 const layout = @import("layout.sig");
 const variadic = @import("variadic.sig");
 const atomics = @import("atomics.sig");
@@ -202,6 +203,7 @@ fn makeAs(l: *Lower, e: u32, to: Ref, ty: Type, v: mangle.Variant) Error!void {
             if (from.category != .prvalue or !u.types.unatomic(from.ty).sameBare(ty)) return l.no(e, "this cast is not supported yet");
             return makeAs(l, x.a, to, ty, v);
         },
+        .co_await => return makeAs(l, try gen_coroutine.wait(l, &x), to, ty, v),
         .statement_expr => {
             const w = try gen_stmt.enter(l, e, &x);
             try makeAs(l, x.a, to, ty, v);

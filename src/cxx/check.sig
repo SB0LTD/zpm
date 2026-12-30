@@ -33,6 +33,7 @@ const overflow = @import("overflow.sig");
 const guides = @import("guides.sig");
 const dealloc = @import("dealloc.sig");
 const comparisons = @import("compare.sig");
+const coroutines = @import("coroutine.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -198,7 +199,7 @@ pub fn settle(p: *Parser, i: u32) Error!void {
 
 fn settleKids(p: *Parser, x: *const Tree) Error!void {
     switch (x.op) {
-        .paren, .unary, .postfix, .cast, .throw, .delete, .materialize, .va_arg, .member, .pseudo_destroy => try settle(p, x.a),
+        .paren, .unary, .postfix, .cast, .throw, .delete, .materialize, .va_arg, .member, .pseudo_destroy, .co_await => try settle(p, x.a),
         .sizeof_value, .noexcept_value => {
             p.unevaluated += 1;
             defer p.unevaluated -= 1;
@@ -315,6 +316,7 @@ fn typed(p: *Parser, x: *const Tree) Error!Tree {
         },
         .nothing => return p.failAt(x.loc, "a value is expected here, not a type", none),
         .int, .real, .string, .null_ptr, .label_address, .materialize, .default_arg => return y,
+        .co_await => return coroutines.waiting(p, x),
         .statement_expr => {
             y.ty = .basic(.void);
             if (x.a == none or t.kind(u.tree(x.a).ty) == .void) return y;
@@ -618,7 +620,7 @@ fn addressOf(p: *Parser, x: *const Tree) Error!Tree {
 
 /// `operator` functions for operands of which one is a class or enumeration. Null: the operator
 /// is the built-in one (after conversions of the operands that are classes).
-fn operator(p: *Parser, x: *const Tree, k: Kind, args: []const u32) Error!?Tree {
+pub fn operator(p: *Parser, x: *const Tree, k: Kind, args: []const u32) Error!?Tree {
     const u = p.u;
     const t = &u.types;
     var overloadable = false;
@@ -628,7 +630,7 @@ fn operator(p: *Parser, x: *const Tree, k: Kind, args: []const u32) Error!?Tree 
     }
     if (!overloadable) return null;
     var buf: [24]u8 = undefined;
-    const spelled = if (k == .l_paren) "()" else if (k == .l_square) "[]" else k.punct();
+    const spelled = if (k == .l_paren) "()" else if (k == .l_square) "[]" else if (k == .kw_co_await) " co_await" else k.punct();
     const full = std.fmt.bufPrint(&buf, "operator{s}", .{spelled}) catch unreachable;
     const sym = u.symbols.find(full);
     const mark = u.stack.len;
@@ -1050,7 +1052,7 @@ fn asResult(p: *const Parser, y: *Tree, r: Type) void {
     if (y.category == .prvalue and p.u.types.kind(y.ty) != .record) y.ty = y.ty.bare();
 }
 
-fn callFunction(p: *Parser, f: u32, args: []const u32, where: u32) Error!Tree {
+pub fn callFunction(p: *Parser, f: u32, args: []const u32, where: u32) Error!Tree {
     const u = p.u;
     try needResult(p, f, where);
     const l = try convert_.arguments(p, f, u.decl(f).ty, args, where);
@@ -1241,6 +1243,18 @@ fn builtin(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32) E
         .__builtin_operator_delete => Of.make(.basic(.void), &.{void_ptr}),
         .__builtin_operator_new => Of.make(void_ptr, &.{size}),
         .__builtin_strlen => Of.make(size, &.{text}),
+        .__builtin_coro_resume, .__builtin_coro_destroy => Of.make(.basic(.void), &.{void_ptr}),
+        .__builtin_coro_done => Of.make(.basic(.bool), &.{void_ptr}),
+        .__builtin_coro_noop => Of.make(void_ptr, &.{}),
+        .__builtin_coro_promise => {
+            // (address, alignment of the promise, whether the address is that of the promise)
+            if (args.len != 3) return p.failAt(x.loc, "this built-in function has another number of arguments", none);
+            const where = [_]u32{ try convert(p, args[0], void_ptr), try convert(p, args[1], size), try convert(p, args[2], .basic(.bool)) };
+            for (where[1..]) |a| if (!p.isDependentTree(a)) {
+                _ = try constant.integer(p, a);
+            };
+            return builtinCall(p, x, b, &where, void_ptr);
+        },
         .__builtin_addressof => {
             if (args.len != 1) return p.failAt(x.loc, "this built-in function has one argument", none);
             const a = u.tree(args[0]);
@@ -1539,7 +1553,7 @@ fn construct(p: *Parser, x: *const Tree) Error!Tree {
 }
 
 /// operator new or delete for class `c` (or none): candidates on the stack.
-fn allocationFunctions(p: *Parser, spelled: []const u8, c: ?u32, is_global: bool) Error!void {
+pub fn allocationFunctions(p: *Parser, spelled: []const u8, c: ?u32, is_global: bool) Error!void {
     const u = p.u;
     const s = try u.symbols.intern(spelled);
     const mark = u.stack.len;
@@ -1559,7 +1573,7 @@ fn isAllocation(s: []const u8) bool {
 
 /// The global operator new or delete `sym` that every program has, [basic.stc.dynamic]: what nobody
 /// has declared is declared now. All of them are candidates behind those from `mark` on.
-fn withImplicit(p: *Parser, sym: Sym, mark: u32) Error!void {
+pub fn withImplicit(p: *Parser, sym: Sym, mark: u32) Error!void {
     const u = p.u;
     const spelled = u.text(sym);
     const is_new = std.mem.startsWith(u8, spelled, "operator new");
@@ -1774,7 +1788,7 @@ fn delete(p: *Parser, x: *const Tree) Error!Tree {
 }
 
 /// A class's destructor will be called.
-fn needDestructor(p: *Parser, c: u32, where: u32) Error!void {
+pub fn needDestructor(p: *Parser, c: u32, where: u32) Error!void {
     const d = try classes.special(p, c, .destructor);
     if (d == none) return;
     if (p.u.funcOf(d).deleted) return p.failAt(where, "the destructor of '{s}' is deleted", p.u.decl(c).name);
@@ -1782,7 +1796,7 @@ fn needDestructor(p: *Parser, c: u32, where: u32) Error!void {
 }
 
 /// `T x;`: the constructor without arguments, for an array that of every element; none for what has no class.
-fn defaultObject(p: *Parser, ty: Type, where: u32) Error!u32 {
+pub fn defaultObject(p: *Parser, ty: Type, where: u32) Error!u32 {
     return defaultPart(p, ty, false, where);
 }
 fn defaultPart(p: *Parser, ty: Type, is_base: bool, where: u32) Error!u32 {
@@ -1802,7 +1816,7 @@ pub fn mayThrow(p: *Parser, i: u32) Error!bool {
     if (i == none) return false;
     const x = u.tree(i).*;
     switch (x.op) {
-        .throw => return true,
+        .throw, .co_await => return true,
         .paren, .unary, .postfix, .materialize => return mayThrow(p, x.a),
         .statement_expr => {
             // Only what compare.sig made is known to have nothing else.
@@ -1833,7 +1847,10 @@ pub fn mayThrow(p: *Parser, i: u32) Error!bool {
         .call => {
             const f = u.tree(x.a).*;
             for (0..u.list(x.b).len) |k| if (try mayThrow(p, u.list(x.b)[k])) return true;
-            if (f.op == .nothing) return f.a == @backingInt(features.Builtin.__builtin_operator_new);
+            if (f.op == .nothing) return switch (@as(features.Builtin, @fromBackingInt(@as(u8, @intCast(f.a))))) {
+                .__builtin_operator_new, .__builtin_coro_resume, .__builtin_coro_destroy => true,
+                else => false,
+            };
             if (f.op == .name and u.decl(f.a).kind == .function) return functionThrows(p, f.a);
             if (f.op == .member and u.decl(f.b).kind == .function) return try mayThrow(p, f.a) or try functionThrows(p, f.b);
             if (f.ty != types.no_type and u.types.kind(f.ty) == .pointer and u.types.kind(u.types.pointee(f.ty)) == .func) return !u.types.node(u.types.pointee(f.ty)).flags.noexcept or try mayThrow(p, x.a);
@@ -2109,6 +2126,8 @@ pub fn returned(p: *Parser, e: u32, where: u32) Error!u32 {
     const t = &u.types;
     const f = p.function;
     const role = u.funcOf(f).role;
+    if (u.funcOf(f).co != none) return p.failAt(where, "a coroutine has 'co_return', not 'return'", none);
+    if (p.returns == none) p.returns = where;
     if (e != none) try settle(p, e);
     if (role == .constructor or role == .destructor) {
         if (e != none) return p.failAt(where, "a constructor or destructor returns nothing", none);
@@ -2148,7 +2167,7 @@ pub fn returned(p: *Parser, e: u32, where: u32) Error!u32 {
 
 pub const RangeVariables = struct { range: u32, begin: u32, end: u32, condition: u32, step: u32 };
 
-fn hiddenVariable(p: *Parser, ty: Type, e: u32, where: u32) Error!u32 {
+pub fn hiddenVariable(p: *Parser, ty: Type, e: u32, where: u32) Error!u32 {
     const v = try p.u.declare(.{ .kind = .variable, .loc = where, .scope = p.scope, .ty = ty });
     try initialize(p, v, .copy, e, where);
     p.u.decl(v).flags.defined = true;

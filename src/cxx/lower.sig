@@ -32,6 +32,7 @@ const gen_object = @import("gen_object.sig");
 const gen_stmt = @import("gen_stmt.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
+const gen_coroutine = @import("gen_coroutine.sig");
 const variadic_ = @import("variadic.sig");
 const atomics = @import("atomics.sig");
 const more_calls = @import("more_calls.sig");
@@ -141,12 +142,16 @@ pub const Cleanup = struct {
         object,
         /// A handler ends.
         end_catch,
-        // The others do nothing on ordinary ways.
+        // The others but `frame` do nothing on ordinary ways.
         try_,
         /// Part of an object that is not complete yet.
         place,
         /// Elements of an array that is not.
         range,
+        /// The memory of a coroutine: `n` is its number in `Unit.coroutines`.
+        frame,
+        /// The same while the coroutine is started.
+        new_frame,
         /// Memory of `new` whose object is being made.
         memory,
         /// A static variable that is being made.
@@ -157,7 +162,7 @@ pub const Cleanup = struct {
 
         pub fn isExceptional(k: Kind) bool {
             return switch (k) {
-                .place, .range, .memory, .guard, .exception => true,
+                .place, .range, .new_frame, .memory, .guard, .exception => true,
                 else => false,
             };
         }
@@ -272,6 +277,8 @@ pub fn baseOffset(u: *unit.Unit, from: u32, to: u32, loc: u32) Error!i64 {
 
 /// Makes the function `g` and gives it to the backend.
 pub fn compile(m: *Module, g: *Global, backend: anytype) Error!void {
+    // First, since what a failed attempt has written is taken back.
+    if (g.what == .function) try gen_coroutine.prepare(m, g, backend);
     const loc = if (g.decl != none) m.u.decl(g.decl).loc else 0;
     const text = if (m.out) |w| w.end else 0;
     var insts: u32 = 32_000;
@@ -309,6 +316,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
     m.work.pos = 0;
     m.cleanups.len = 0;
     m.cases.len = 0;
+    m.resumes.len = 0;
     m.tries.len = 0;
     m.catches.len = 0;
     m.filters.len = 0;
@@ -353,6 +361,9 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         .thread_wrapper => try gen_object.threadWrapper(&l, g.decl),
         .thread_init => try gen_object.threadInit(&l, g.decl),
         .thread_start => try gen_object.threadStart(&l),
+        .coroutine => try gen_coroutine.body(&l, g.decl),
+        .coroutine_end => try gen_coroutine.ending(&l, g.decl),
+        .noop => try gen_coroutine.nothing(&l),
         else => return error.Unsupported,
     }
     _ = try l.add(.{ .op = .unreach });
@@ -363,6 +374,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
     }
     try l.closeBlocks();
     if (l.dynamic) if (m.cpu) |c| if (c.has_base) try l.endStacks(c.end_stack);
+    if (g.what == .coroutine) try gen_coroutine.move(&l, &s);
     if (full) {
         try opt.optimize(&f, &s, .{
             .bytes = if (m.o.small or m.cpu != null) 0 else if (m.features.avx2) 32 else 16,
@@ -428,6 +440,7 @@ pub const Lower = struct {
     touched_gp: u32 = 0,
     touched_sse: u32 = 0,
     trap_block: B = none,
+    co: gen_coroutine.State = .{},
 
     // gen_unwind.sig
     /// This function must not throw.
@@ -512,6 +525,7 @@ pub const Lower = struct {
             return gen_object.deleting(l, d);
         }
         if (written) try l.m.readBody(d);
+        if (u.funcOf(d).co != none) return gen_coroutine.start(l, d);
         try l.parameters(d);
         const y = u.funcOf(d).*;
         l.body = y.body;
@@ -1207,7 +1221,7 @@ pub const Lower = struct {
         return s;
     }
     /// The next parameter, an address, in a slot of its own.
-    fn pointerParameter(l: *Lower, s: *cabi.State) Error!u32 {
+    pub fn pointerParameter(l: *Lower, s: *cabi.State) Error!u32 {
         const pass = s.arg(try l.abiRep(l.ptrRep(), 0), true);
         const slot = try l.newSlot(8, 8);
         // Where all arguments are on the stack, it stays there; a copy is as good.
@@ -1934,6 +1948,7 @@ pub const Lower = struct {
     pub fn clean(l: *Lower, c: *const Cleanup) Error!void {
         switch (c.kind) {
             .object => {},
+            .frame => return gen_coroutine.release(l, c),
             .end_catch => {
                 l.nothrow = !c.noisy;
                 _ = try l.call(.{ .sym = try l.m.library("__cxa_end_catch") }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);

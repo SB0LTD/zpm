@@ -1453,6 +1453,7 @@ pub const Runner = struct {
         if (u.funcOf(f).body == none) try stmts.functionBody(p, f);
         const x = u.funcOf(f).*;
         if (x.body == none) return p.failAt(where, "'{s}' has no body here", u.decl(f).name);
+        if (x.co != none) return p.failAt(where, "'{s}' is a coroutine: its call is no constant", u.decl(f).name);
         // Only now they have names: in a recursion the caller's parameters have the same.
         const params = u.paramsOf(f);
         for (args, 0..) |l, k| if (k < params.len) {

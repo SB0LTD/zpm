@@ -76,12 +76,14 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `builtins.sig` | the built-in functions that C has too, `__builtin_offsetof`, bits of integers |
 | `overflow.sig` | `__builtin_add_overflow` and its two siblings |
 | `lambda.sig` | lambdas and their captures |
+| `coroutine.sig` | which calls `co_await`, `co_yield`, `co_return` and the start of a coroutine stand for |
 | `vtable.sig` | what is in vtables and VTTs, thunks, key functions |
 | `module.sig` | what one file defines: names, linkage, sections, data, the queue of functions |
 | `tables.sig` | data of vtables, VTTs and type information |
 | `lower.sig` | one function: types of the machine, calls by the ABI, variables, cleanups |
 | `arith.sig` | arithmetic and conversions |
 | `gen_expr.sig`, `gen_stmt.sig` | code for expressions and statements |
+| `gen_coroutine.sig` | the function that starts a coroutine, its body, and the frame |
 | `gen_object.sig` | constructors, destructors, copies, `new`, `delete`, static variables |
 | `gen_virtual.sig` | virtual calls and bases, thunks, `typeid`, `dynamic_cast` |
 | `gen_unwind.sig` | `throw`, `try`, landing pads, what an exception destroys |
@@ -163,9 +165,20 @@ quotients come from `__divdc3`. Static variables of these types with a value get
 **Inline assembly**: the operands get registers in `inline_asm.sig`, the text is filled in by `assembler.inline_asm.expand`,
 and the function has one step that reads and writes these registers. Without operands the text goes out as it is.
 
+**Coroutines** are two functions and a frame. The function itself takes the memory, copies the parameters, makes the
+promise and the result, and calls the body, `void body(void *frame)`. The body is lowered as every function is; then
+`gen_coroutine.move` puts its slots and all values that are needed after a stop into the frame, and a number there says
+where it goes on. The first two words of the frame (go on, destroy) and the place of the promise are those of other
+compilers, so handles can be shared with their objects. Destroying goes on with the body, which sees a flag and leaves
+all blocks. The body is compiled first: only then its frame has a size. Going on with another coroutine
+(`await_suspend` that returns a handle) is a jump on x86, ARM, RISC-V and LoongArch; elsewhere it is a call, and a long
+chain needs stack. All variables are in the frame, also those that no stop separates, and the memory is always taken:
+both could be better. Refused: more alignment than `new` gives, `alloca`, an explicit object parameter, and a function
+in which only a branch that `if constexpr` leaves out has one of the three words.
+
 ## What is an error, and what is not right yet
 
-Errors that say "not supported": coroutines, modules, explicit object parameters, class template arguments found through an
+Errors that say "not supported": modules, explicit object parameters, class template arguments found through an
 alias template that fixes some of the arguments of its class, constant variables as arguments for parameters that are references, objects with an unnamed union or with
 addresses of parts as template arguments, atomic arithmetic by built-in functions on more than 8 bytes, `++` of vectors,
 elements named `.x`, `vector_size` that depends on a template parameter, division of complex integers, `__builtin_reduce_` of
@@ -216,7 +229,7 @@ Lines are estimates.
 |---|---|
 | Explicit object parameters, other refusals above | 1500 |
 | Vectors in constants | 250 |
-| Coroutines | 1500 |
+| Coroutines: smaller frames, their variables in debug information, symmetric transfer elsewhere | 600 |
 | Reading all of libc++ and its tests | 3000 changed |
 | Later: Microsoft ABI | 5000 |
 

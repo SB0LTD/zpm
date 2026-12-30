@@ -14,6 +14,7 @@ const classes = @import("class.sig");
 const check = @import("check.sig");
 const constant = @import("constant.sig");
 const comparisons = @import("compare.sig");
+const coroutines = @import("coroutine.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -80,6 +81,9 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
     }
     p.loops = 0;
     p.switches = 0;
+    p.catching = false;
+    p.returns = none;
+    p.left_out = none;
     for (u.paramsOf(f)) |d| {
         const t = u.decl(d).ty;
         if (u.classType(t)) |c| if (!u.classOf(c).complete) try template.complete(p, c, u.decl(d).loc);
@@ -96,7 +100,7 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
     }
     p.pos = range.start;
     const guards = p.at(.kw_try) and (x.role == .constructor or x.role == .destructor);
-    const body = if (made) try p.make(.{ .op = .compound, .b = try u.makeList(&.{}), .loc = u.decl(f).loc }) else if (p.at(.kw_try)) try p.make(.{ .op = .compound, .b = try u.makeList(&.{try tryStatement(p)}), .loc = u.decl(f).loc }) else try compound(p, false);
+    var body = if (made) try p.make(.{ .op = .compound, .b = try u.makeList(&.{}), .loc = u.decl(f).loc }) else if (p.at(.kw_try)) try p.make(.{ .op = .compound, .b = try u.makeList(&.{try tryStatement(p)}), .loc = u.decl(f).loc }) else try compound(p, false);
     // What it guards begins with the bases and members, and its handlers throw again at their end.
     if (guards) u.tree(u.list(u.tree(body).b)[0]).flags.alt = true;
     // Labels that were only gone to.
@@ -105,6 +109,9 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
         if (u.decl(d).kind == .label and !u.decl(d).flags.defined) return p.failAt(u.decl(d).loc, "there is no label with this name in the function", none);
     }
     const y = u.funcOf(f);
+    if (y.co != none) {
+        body = try coroutines.finish(p, body);
+    } else if (p.left_out != none) return p.failAt(p.left_out, "whether the function is a coroutine depends on a branch that is not taken: this is not supported yet", none);
     if (y.deduce_result) try check.setResult(p, f, .basic(.void));
     y.body = body;
 }
@@ -409,7 +416,12 @@ pub fn statement(p: *Parser) Error!u32 {
         },
         .kw_try => return tryStatement(p),
         .kw_asm => return inline_asm.statement(p),
-        .kw_co_return => return p.unsupported("coroutines are not supported yet"),
+        .kw_co_return => {
+            p.next();
+            const e = if (p.at(.semi)) none else if (p.at(.l_brace)) try exprs.bracedList(p) else try exprs.assignmentOrComma(p);
+            try p.expect(.semi);
+            return coroutines.returning(p, e, where);
+        },
         .kw___label__ => return p.unsupported("__label__ is not supported"),
         .pragma => {
             // Only advice reaches a function: loop hints and the like.
@@ -499,9 +511,9 @@ fn ifStatement(p: *Parser) Error!u32 {
         const yes = try constant.truth(p, if (u.tree(c).op == .decl_stmt) u.tree(c).a else c);
         // In a template the branch not taken is not read at all.
         const drops = p.isInstance();
-        if (yes or !drops) then = try inner(p) else try skipStatement(p);
+        if (yes or !drops) then = try inner(p) else try leaveOut(p);
         if (p.eat(.kw_else)) {
-            if (!yes or !drops) other = try inner(p) else try skipStatement(p);
+            if (!yes or !drops) other = try inner(p) else try leaveOut(p);
         }
         if (then == none) then = try p.make(.{ .op = .empty, .loc = where });
     } else {
@@ -511,6 +523,12 @@ fn ifStatement(p: *Parser) Error!u32 {
     const e = try p.make(.{ .op = .@"if", .a = c, .b = then, .c = other, .loc = where, .flags = .{ .alt = known } });
     if (first == none) return e;
     return p.make(.{ .op = .compound, .b = try u.makeList(&.{ first, e }), .loc = where });
+}
+
+fn leaveOut(p: *Parser) Error!void {
+    const from = p.pos;
+    try skipStatement(p);
+    if (p.left_out == none and coroutines.isNamed(p, from, p.pos)) p.left_out = p.u.tokens[from].loc;
 }
 
 /// Steps over one statement without reading it.
@@ -677,7 +695,10 @@ fn tryStatement(p: *Parser) Error!u32 {
             v = try u.declare(.{ .kind = .variable, .name = d.name.sym, .loc = d.loc, .scope = p.scope, .ty = t, .flags = .{ .defined = true } });
         }
         try p.expect(.r_paren);
+        const around = p.catching;
+        p.catching = true;
         const b = try compound(p, true);
+        p.catching = around;
         _ = try u.stack.add(try p.make(.{ .op = .handler, .a = v, .b = b, .loc = at }));
         if (v == none and p.at(.kw_catch)) return p.fail("nothing can follow 'catch (...)'");
     }

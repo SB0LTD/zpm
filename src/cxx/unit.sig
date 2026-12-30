@@ -201,6 +201,28 @@ pub const Func = struct {
     /// Of an explicit specialization: declarations up to here are seen by its body, not only those in
     /// front of the class template. Otherwise none.
     sees: u32 = none,
+    /// Of a coroutine: its record in `Unit.coroutines`.
+    co: u32 = none,
+};
+
+/// What a coroutine does besides its body (coroutine.sig). All but the lists are settled trees.
+pub const Coroutine = struct {
+    function: u32,
+    /// The word that makes it one.
+    loc: u32,
+    /// The hidden variable that is the promise.
+    promise: u32 = none,
+    /// For every parameter what makes the copy that the coroutine keeps; none for a reference.
+    params: u32 = none,
+    /// The calls that give the memory and take it back.
+    allocate: u32 = none,
+    free: u32 = none,
+    /// The result when there is no memory: `allocate` then can give null.
+    failure: u32 = none,
+    /// The result of the call; or the variable `object`, from which `returned` makes it at the end.
+    result: u32 = none,
+    object: u32 = none,
+    returned: u32 = none,
 };
 
 pub const Base = struct {
@@ -450,6 +472,10 @@ pub const Op = enum(u8) {
     offset_of,
     /// `a`: statement.
     statement_expr,
+    /// Not settled: `a`: operand, `sub`: whether `co_await` or `co_yield`. Settled: `b`: list of the
+    /// hidden variable of the awaiter and the calls that ask it whether it is ready, tell it that the
+    /// coroutine has stopped, and give the value; `sub`, `c`: coroutine.sig's Suspends and Stage.
+    co_await,
     /// `&&x`: `a`: the label. Its value is a number that only `goto *` of the same function understands.
     label_address,
     va_arg,
@@ -490,6 +516,10 @@ pub const Op = enum(u8) {
     /// `a`: variable or none (`...`), `b`: block.
     handler,
     asm_stmt,
+    /// `b`: what is evaluated first, or none; `a`: the call that tells the promise.
+    co_return,
+    /// In the handler around the body of a coroutine: `a`: the call that tells the promise.
+    co_unhandled,
 };
 
 pub const CastKind = enum(u8) { c_style, functional, static, dynamic, constant, reinterpret, bit, implicit,
@@ -591,6 +621,7 @@ pub const Unit = struct {
     objects: List(constant.Object),
     constants: List(constant.Cell),
     linkages: List(Linkage),
+    coroutines: List(Coroutine),
     /// Working room of one step: candidates, lists being built. Who takes from it gives it back.
     stack: List(u32),
     /// (scope, name) to the newest declaration.
@@ -634,6 +665,7 @@ pub const Unit = struct {
         override: Sym,
         final: Sym,
         main: Sym,
+        promise_type: Sym,
     };
 
     pub fn init(
@@ -676,6 +708,7 @@ pub const Unit = struct {
             .objects = try .init(a, caps.objects),
             .constants = try .init(a, caps.constants),
             .linkages = try .init(a, 4000),
+            .coroutines = try .init(a, 4000),
             .stack = try .init(a, caps.stack),
             .name_table = try a.fill(NameSlot, size, .{ .scope = none, .name = none, .decl = none }),
             .known = known,

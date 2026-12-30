@@ -144,7 +144,11 @@ fn readAssignment(p: *Parser) Error!u32 {
             };
             return p.over(.throw, where, &.{e}, .{ .op = .throw, .a = e, .ty = .basic(.void) });
         },
-        .kw_co_yield => return p.unsupported("coroutines are not supported yet"),
+        .kw_co_yield => {
+            p.next();
+            const e = if (p.at(.l_brace)) try bracedList(p) else try readAssignment(p);
+            return p.over(.co_await, where, &.{e}, .{ .op = .co_await, .sub = @backingInt(Kind.kw_co_yield), .a = e });
+        },
         else => {},
     }
     const l = try readConditional(p);
@@ -302,7 +306,11 @@ fn readUnary(p: *Parser) Error!u32 {
             try p.expect(.r_paren);
             return p.over(.noexcept_value, where, &.{e}, .{ .op = .noexcept_value, .a = e, .ty = .basic(.bool) });
         },
-        .kw_co_await => return p.unsupported("coroutines are not supported yet"),
+        .kw_co_await => {
+            p.next();
+            const e = try readCast(p);
+            return p.over(.co_await, where, &.{e}, .{ .op = .co_await, .sub = @backingInt(Kind.kw_co_await), .a = e });
+        },
         .kw_new => return readNew(p, false),
         .kw_delete => return readDelete(p, false),
         .colon_colon => {

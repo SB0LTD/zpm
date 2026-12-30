@@ -444,6 +444,7 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         \\#define __cpp_constexpr_in_decltype 201711L
         \\#define __cpp_constinit 201907L
         \\#define __cpp_designated_initializers 201707L
+        \\#define __cpp_impl_coroutine 201902L
         \\#define __cpp_impl_three_way_comparison 201907L
         \\#define __cpp_using_enum 201907L
         \\

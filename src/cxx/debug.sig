@@ -248,10 +248,12 @@ pub const Debug = struct {
         const from: i64 = if (l.dynamic) -(below orelse 0) else 0;
         const fp: u8 = if (arm) 29 else 6;
         const reg: u8 = if (l.dynamic) fp else if (arm) 31 else 7;
-        if (d.c.types and l.this_slot != none) {
+        // The variables of a coroutine are in its frame, which nobody describes yet.
+        const shown = d.c.types and l.g.what != .coroutine;
+        if (shown and l.this_slot != none) {
             _ = try d.locals.add(slot(l, none, .there, l.this_slot, known, reg, from));
         }
-        if (d.c.types) for (m.local_list.slice()) |x| {
+        if (shown) for (m.local_list.slice()) |x| {
             const y = m.u.decl(x.decl);
             if (y.name == none or (y.kind != .variable and y.kind != .parameter)) continue;
             _ = try d.locals.add(switch (x.where) {

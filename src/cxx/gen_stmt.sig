@@ -15,6 +15,7 @@ const inline_asm = @import("inline_asm.sig");
 const gen_object = @import("gen_object.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const bindings = @import("bindings.sig");
+const gen_coroutine = @import("gen_coroutine.sig");
 
 const ir = opt.ir;
 const V = ir.V;
@@ -198,6 +199,8 @@ pub fn stmt(l: *Lower, i: u32) Error!void {
             try l.stmt(x.c);
         },
         .try_block => try gen_unwind.tryStatement(l, i, &x),
+        .co_return => try gen_coroutine.returning(l, &x),
+        .co_unhandled => try gen_coroutine.unhandled(l, &x),
         else => return l.no(i, "code for this statement is not supported yet"),
     }
 }
@@ -345,7 +348,7 @@ fn switchStatement(l: *Lower, i: u32, x: *const Tree) Error!void {
 }
 
 /// Finds the case by halves; `s` is sorted and has no overlaps.
-fn dispatch(l: *Lower, v: V, i: Int, s: []const Case, default: B) Error!void {
+pub fn dispatch(l: *Lower, v: V, i: Int, s: []const Case, default: B) Error!void {
     if (s.len == 0) return l.branch(v, default, default, 0);
     if (s.len <= 3) {
         for (s, 0..) |c, k| {
@@ -389,6 +392,7 @@ fn oneVariable(l: *Lower, d: u32) Error!void {
         return begin(l, d, slot);
     }
     const z = try l.measure(x.ty);
+    if (!gen_coroutine.fits(l, @max(x.alignment, z.alignment))) return l.fail("a variable with this alignment in a coroutine is not supported yet");
     const slot = try l.newSlot(z.size, @max(x.alignment, z.alignment));
     try l.setLocal(d, .{ .slot = slot });
     if (x.flags.constexpr and x.x != none and u.types.kind(x.ty) == .array and !lower.needsDestroying(u, x.ty)) {
@@ -411,27 +415,29 @@ fn begin(l: *Lower, d: u32, slot: u32) Error!void {
     return l.endFull(old);
 }
 
-fn returnStatement(l: *Lower, x: *const Tree) Error!void {
+/// What `return e` gives back; `.none` when it is already where the caller wants it.
+pub fn resultValue(l: *Lower, e: u32) Error!Value {
     const u = l.u;
-    const old = l.beginFull();
-    var v: Value = .none;
-    if (x.a != none) {
-        if (u.types.isRef(l.ret_ty)) {
-            v = .{ .v = try l.address(x.a) };
-        } else if (u.types.kind(l.ret_ty) == .void) {
-            try l.discard(x.a);
-        } else if (l.isObject(l.ret_ty)) {
-            if (l.ret.kind == .pointer) {
-                // It is made where the caller wants it.
-                const to = try l.load(l.ptr, try l.slotRef(l.ret_slot), false);
-                try l.make(x.a, .{ .p = to }, l.ret_ty.bare());
-            } else {
-                const to = try l.tempFor(l.ret_ty);
-                try l.make(x.a, to, l.ret_ty.bare());
-                if (l.ret.kind != .ignore) v = .{ .at = to };
-            }
-        } else v = try l.expr(x.a);
+    if (e == none) return .none;
+    if (u.types.isRef(l.ret_ty)) return .{ .v = try l.address(e) };
+    if (u.types.kind(l.ret_ty) == .void) {
+        try l.discard(e);
+        return .none;
     }
+    if (!l.isObject(l.ret_ty)) return l.expr(e);
+    if (l.ret.kind == .pointer) {
+        const to = try l.load(l.ptr, try l.slotRef(l.ret_slot), false);
+        try l.make(e, .{ .p = to }, l.ret_ty.bare());
+        return .none;
+    }
+    const to = try l.tempFor(l.ret_ty);
+    try l.make(e, to, l.ret_ty.bare());
+    return if (l.ret.kind != .ignore) .{ .at = to } else .none;
+}
+
+pub fn returnStatement(l: *Lower, x: *const Tree) Error!void {
+    const old = l.beginFull();
+    var v = try resultValue(l, x.a);
     try l.endFull(old);
     try l.unwind(0);
     if (l.in_handler) return l.fail("a constructor cannot return from a handler of its own 'try'");
@@ -543,7 +549,7 @@ fn depthAt(l: *Lower, i: u32, d: u32) Error!u32 {
     while (depth < list.len) : (depth += 1) {
         const c = list[depth];
         // Parts of the object of this constructor or destructor.
-        if (c.kind.isExceptional()) continue;
+        if (c.kind.isExceptional() or c.scope == gen_coroutine.everywhere) continue;
         const stays = for (w.items[0..w.len]) |p| {
             if (p.tree == c.scope and c.child < p.child) break true;
         } else false;
