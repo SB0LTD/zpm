@@ -1485,6 +1485,22 @@ test "thread_local variables" {
     , &.{ 4, -4 });
 }
 
+test "templates made here, and members written for one instance" {
+    const src =
+        \\template <class C, class R> void s(R a, R b, C c); extern template void s<int &, char *>(char *, char *, int &); template <class C, class R> void s(R a, R b, C c) { a = b; } template void s<int &, char *>(char *, char *, int &);
+        \\template <class T> struct M { void ex(int) const; void in() {} static int n; static int k; }; template <> void M<char>::ex(int) const; template <> void M<char>::ex(int) const {} template <> inline void M<char>::in() {} template <> int M<char>::n = 4;
+        \\template <class T> struct A { A() {} void f() {} void g() requires (sizeof(T) == 1) { T::none; } __attribute__((exclude_from_explicit_instantiation)) void h() {} }; template struct A<int>; template struct A<long>;
+        \\int main() { return 0; }
+    ;
+    const x = &outcome;
+    try std.testing.expect(try x.compile(src, settings[0]));
+    for ([_]struct { []const u8, module.Global.Binding }{ .{ "_Z1sIRiPcEvT0_S2_T_", .once }, .{ "_ZNK1MIcE2exEi", .external }, .{ "_ZN1MIcE1nE", .external }, .{ "_ZN1AIiEC1Ev", .once }, .{ "_ZN1AIlE1fEv", .once } }) |k| {
+        const g = x.m.globals.at(x.m.links.get(try x.bench.symbols.intern(k[0])) orelse return error.TestUnexpectedResult);
+        try std.testing.expect(g.defined and g.needed and g.binding == k[1]);
+    }
+    for ([_][]const u8{ "_ZN1MIcE2inEv", "_ZN1MIcE1kE", "_ZN1AIiE1hEv" }) |n| try std.testing.expectEqual(null, x.m.links.get(try x.bench.symbols.intern(n)));
+}
+
 test "thread_local variables of other files" {
     const src = "extern thread_local int far; extern __thread int near; extern thread_local constinit int quick; thread_local int mine = 1; int main() { return far + near + quick + mine; }";
     const x = &outcome;

@@ -40,6 +40,7 @@ pub const Attributes = struct {
     no_inline: bool = false,
     no_unique_address: bool = false,
     is_packed: bool = false,
+    excluded: bool = false,
     /// alignas and aligned: the strictest, or 0.
     alignment: u32 = 0,
     abi_tag: Sym = none,
@@ -58,7 +59,7 @@ pub const Attributes = struct {
 
     /// Adds those of `b`, which stand further behind.
     pub fn join(a: *Attributes, b: *const Attributes) void {
-        inline for (.{ "noreturn", "weak", "used", "deprecated", "always_inline", "no_inline", "no_unique_address", "is_packed" }) |f| {
+        inline for (.{ "noreturn", "weak", "used", "deprecated", "always_inline", "no_inline", "no_unique_address", "is_packed", "excluded" }) |f| {
             @field(a, f) = @field(a, f) or @field(b, f);
         }
         a.alignment = @max(a.alignment, b.alignment);
@@ -274,6 +275,7 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         .{ "used", "used" },
         .{ "deprecated", "deprecated" },
         .{ "always_inline", "always_inline" },
+        .{ "exclude_from_explicit_instantiation", "excluded" },
         .{ "noinline", "no_inline" },
         .{ "no_unique_address", "no_unique_address" },
         .{ "packed", "is_packed" },
@@ -2027,6 +2029,7 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         .array = n.array,
         .virtual = s.virtual,
         .explicit = s.explicit,
+        .excluded = s.attributes.excluded,
         .explicit_this = part.explicit_this,
         .deduce_result = check.hasAuto(p, u.types.node(ty).a),
         .noexcept_tokens = part.noexcept_tokens,

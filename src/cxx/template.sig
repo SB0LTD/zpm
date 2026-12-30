@@ -1826,19 +1826,29 @@ pub fn explicitInstantiation(p: *Parser, is_extern: bool) Error!void {
         if (v == none or u.decl(v).kind != .variable) return p.failAt(d.loc, "no template '{s}' makes this variable", d.name.sym);
         if (u.memberOf(v)) |c| try defineMembers(p, c);
         try decls.needInitializer(p, v);
-        u.decl(v).flags.used = true;
+        u.decl(v).flags.made_here = true;
         return;
     }
     const f = try functionOfTemplate(p, &d, d.ty) orelse return p.failAt(d.loc, "no template '{s}' makes this function", d.name.sym);
-    if (!is_extern) check.want(p, f);
+    if (is_extern) return;
+    check.want(p, f);
+    u.decl(f).flags.made_here = true;
 }
 
 fn wantMembers(p: *Parser, c: u32) Error!void {
     const u = p.u;
     var d = u.scope(u.decl(c).inner).first;
     while (d != none) : (d = u.decl(d).sibling) switch (u.decl(d).kind) {
-        .function => if (!u.funcOf(d).deleted) check.want(p, d),
-        .variable => try decls.needInitializer(p, d),
+        .function => {
+            const f = u.funcOf(d);
+            if (f.deleted or f.excluded or !try traits.constraintsHold(p, d)) continue;
+            check.want(p, d);
+            if (!f.implicit) u.decl(d).flags.made_here = true;
+        },
+        .variable => {
+            try decls.needInitializer(p, d);
+            u.decl(d).flags.made_here = u.decl(d).flags.defined;
+        },
         .class => {
             try tryComplete(p, d, u.decl(d).loc);
             if (u.classOf(d).complete) try wantMembers(p, d);
@@ -1934,9 +1944,10 @@ fn explicitSpecialization(p: *Parser) Error!void {
         x.defaulted = false;
         const flags = &u.decl(f).flags;
         flags.defined = false;
-        // It is a function like any other: inline only if it says so.
-        flags.@"inline" = s.flags.@"inline" or s.flags.constexpr;
+        // It is a function like any other: inline only if it says so, here or before.
+        flags.@"inline" = (flags.specialized and flags.@"inline") or s.flags.@"inline" or s.flags.constexpr;
         flags.constexpr = s.flags.constexpr;
+        flags.specialized = true;
         try decls.adoptParameters(p, f, d.func.?, false);
         var a: decls.Attributes = .{};
         try decls.attributes(p, &a);
@@ -1964,8 +1975,11 @@ fn explicitSpecialization(p: *Parser) Error!void {
         x.init_tokens = .{};
         x.defaulted = false;
         x.deleted = false;
-        u.decl(d.name.decl).flags.defined = false;
-    }
+        const flags = &u.decl(d.name.decl).flags;
+        flags.defined = false;
+        if (!flags.specialized) flags.@"inline" = false;
+        flags.specialized = true;
+    } else if (!is_function and d.name.decl != none and u.decl(d.name.decl).kind == .variable) u.decl(d.name.decl).flags.specialized = true;
     p.pos = start;
     return decls.simpleDeclaration(p, false);
 }

@@ -92,7 +92,10 @@ pub const DeclFlags = packed struct(u32) {
     linkage: bool = false,
     /// A static member with its value in the class that is defined outside of it too.
     outside: bool = false,
-    _: u2 = 0,
+    /// `template void f<int>();`: made in this file, used here or not.
+    made_here: bool = false,
+    /// `template <> void A<int>::f() {}`: written for these arguments, though its class was not.
+    specialized: bool = false,
 };
 
 pub const Visibility = enum(u2) {
@@ -180,6 +183,8 @@ pub const Func = struct {
     /// Declared by the compiler.
     implicit: bool = false,
     trivial: bool = false,
+    /// exclude_from_explicit_instantiation.
+    excluded: bool = false,
     /// The function has no body in the program but is written by the compiler.
     synthesized: bool = false,
     /// `this` as an explicit first parameter.

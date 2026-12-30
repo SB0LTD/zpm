@@ -851,6 +851,7 @@ pub const Module = struct {
         var x = d;
         while (true) {
             const y = u.decl(x);
+            if (y.flags.specialized) return false;
             if (y.from != none) {
                 if (y.args == none or u.decl(y.from).kind != .template) return true;
                 const i = u.instance(y.from, y.args) orelse return true;
@@ -1052,9 +1053,10 @@ pub const Module = struct {
                 const runs = if (u.linkageOf(d)) |k| (k.constructor != null or k.destructor != null) and x.flags.defined else false;
                 if (runs) return m.need(try m.functionOf(d, .plain));
                 const written = f.body != none or (f.synthesized and !f.implicit and x.flags.defined);
-                if (!(written or x.flags.used) or f.deleted) return;
+                const wanted = x.flags.used or x.flags.made_here;
+                if (!(written or wanted) or f.deleted) return;
                 const b = try m.bindingOf(d);
-                if (b != .external and !x.flags.used) return;
+                if (b != .external and !wanted) return;
                 if (!try m.hasBody(d)) return;
                 switch (f.role) {
                     .constructor, .destructor => {
@@ -1072,7 +1074,7 @@ pub const Module = struct {
                 if (k != .global and k != .namespace and k != .class) return;
                 if (!x.flags.defined or x.flags.@"extern") return;
                 if (x.init != none and u.tree(x.init).flags.dependent) return;
-                if (x.flags.used) return m.need(try m.variableOf(d));
+                if (x.flags.used or x.flags.made_here) return m.need(try m.variableOf(d));
                 // Members of templates only when they are used.
                 if (m.isTemplated(d)) return;
                 if (try m.bindingOf(d) != .external and !x.flags.outside and !lower.needsDestroying(u, x.ty) and try m.startOf(d) != .dynamic) return;
