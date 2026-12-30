@@ -196,6 +196,139 @@ const ServeBackend = struct {
         try executor.restoreState(saved[slot].bytes, saved[slot].place);
     }
 
+    // ── What happens inside the model, for whoever watches ──
+
+    const Look = native.Look;
+    const looks = struct {
+        const streams = qwen.streams;
+        const cells = Look.cells / streams;
+        var columns: [Look.columns]u8 = undefined;
+        const layout: protocol.Layout = .{
+            .ops = "lookup,mix_in,remember,mix_again,pick,fetch,experts,word",
+            .experts = qwen.experts,
+            .active = qwen.active_experts,
+            .streams = streams,
+            .without = "attention",
+        };
+        var text: [16 << 10]u8 = undefined;
+        var guesses: [4]engine_serve.Looked.Guess = undefined;
+    };
+    const Pass = struct { tokens: [3]u32 = @splat(0), rows: u32 = 0, read: u32 = 0, kept: u32 = 0, layer: ?u32 = null, collect_ns: u64 = 0 };
+    var pass: Pass = .{};
+
+    pub fn describe(_: *const ServeBackend, ready: *protocol.Ready) void {
+        for (looks.columns[0..qwen.trunk_layers], executor.plan.layers[0..qwen.trunk_layers]) |*c, *layer| c.* = if (layer.recurrent) 'r' else 'a';
+        looks.columns[Look.guessing] = 'g';
+        looks.columns[Look.head] = 'h';
+        var layout = looks.layout;
+        layout.columns = &looks.columns;
+        ready.look = layout;
+    }
+
+    pub fn look(_: *ServeBackend, wanted: ?engine_serve.Ask) void {
+        pass = .{};
+        const ask = wanted orelse return executor.endLook();
+        executor.beginLook(ask.layer) catch return executor.endLook();
+        pass.layer = executor.look.layer;
+    }
+
+    fn passed(these: []const u32, read: usize, kept: usize) void {
+        pass.read = @intCast(read);
+        pass.kept = @intCast(kept);
+        pass.rows = @intCast(@min(these.len, pass.tokens.len));
+        @memcpy(pass.tokens[0..pass.rows], these[0..pass.rows]);
+        if (!executor.look.on) return;
+        const start = nowNs();
+        executor.readLook();
+        pass.collect_ns = nowNs() - start;
+    }
+
+    pub fn looked(_: *ServeBackend, i: usize) ?engine_serve.Looked {
+        const measured = &executor.look;
+        if (!measured.on or pass.read == 0 or i >= @max(1, pass.rows)) return null;
+        const start = nowNs();
+        var times: [Look.columns * Look.op_count]u32 = undefined;
+        var total = measured.other_ns;
+        for (measured.ns, 0..) |column, c| for (column, 0..) |ns, op| {
+            total += ns;
+            times[c * Look.op_count + op] = std.math.lossyCast(u32, (ns + 500) / 1000);
+        };
+        var used: usize = 0;
+        const out_text = &looks.text;
+        var seen: protocol.Seen = .{
+            .id = 0,
+            .pass = 0,
+            .at = @intCast(i),
+            .read = if (pass.rows == 0) pass.read else 1,
+            .row = @intCast(i),
+            .rows = @max(1, pass.rows),
+            .us = std.math.lossyCast(u32, total / 1000),
+            .other_us = std.math.lossyCast(u32, measured.other_ns / 1000),
+            .times = protocol.writeNumbers(out_text, &used, &times),
+        };
+        var found: engine_serve.Looked = .{ .seen = seen, .token = if (pass.rows == 0) null else pass.tokens[i] };
+        // Of a block only the times.
+        if (i < measured.rows and i < pass.rows) {
+            const layers = qwen.trunk_layers;
+            const active = qwen.active_experts;
+            var chosen: [layers * active]u32 = undefined;
+            var shares: [layers * (active + 1)]u32 = undefined;
+            var fetched: [layers]u32 = undefined;
+            var strength: [layers * looks.streams]f32 = undefined;
+            for (0..layers) |layer| {
+                const row = executor.lookRow(layer, i);
+                chosen[layer * active ..][0..active].* = row.chosen;
+                for (shares[layer * (active + 1) ..][0 .. active + 1], row.weights[0 .. active + 1]) |*share, w| share.* = std.math.lossyCast(u32, @round(w * 1000));
+                fetched[layer] = row.fetched;
+                for (strength[layer * looks.streams ..][0..looks.streams], 0..) |*x, stream| {
+                    var sum: f32 = 0;
+                    for (row.squares[stream * looks.cells ..][0..looks.cells]) |square| sum += square;
+                    x.* = @sqrt(sum / looks.cells);
+                }
+            }
+            if (std.mem.allEqual(bool, &measured.routed, true)) {
+                seen.experts = protocol.writeNumbers(out_text, &used, &chosen);
+                seen.shares = protocol.writeNumbers(out_text, &used, &shares);
+                seen.fetched = protocol.writeNumbers(out_text, &used, &fetched);
+            }
+            seen.strength = protocol.writeNumbers(out_text, &used, &strength);
+            if (pass.layer) |layer| {
+                seen.layer = layer;
+                if (measured.scored) seen.scores = protocol.writeNumbers(out_text, &used, executor.lookScores(i));
+                var values: [Look.cells]f32 = undefined;
+                for (&values, executor.lookRow(layer, i).squares) |*x, square| x.* = @sqrt(square);
+                seen.values = protocol.writeNumbers(out_text, &used, &values);
+            }
+        }
+        // The head's work on a prompt is for its last word.
+        const guessed: ?usize = if (measured.guessed == 0) null else if (measured.guessed == measured.rows and i < measured.guessed) i else if (measured.guessed == 1 and i + 1 == @max(1, pass.rows)) 0 else null;
+        if (guessed) |row| {
+            likeliest(executor.lookNext(row), &looks.guesses);
+            found.next = &looks.guesses;
+        }
+        seen.cost_us = std.math.lossyCast(u32, (measured.watching_ns + pass.collect_ns + nowNs() - start) / 1000);
+        found.seen = seen;
+        return found;
+    }
+
+    /// The likeliest words and their shares of all.
+    fn likeliest(scores: []const f32, best: []engine_serve.Looked.Guess) void {
+        for (best) |*one| one.* = .{ .token = 0, .share = -std.math.inf(f32) };
+        for (scores, 0..) |score, id| {
+            if (!(score > best[best.len - 1].share)) continue;
+            var at = best.len - 1;
+            while (at > 0 and score > best[at - 1].share) : (at -= 1) best[at] = best[at - 1];
+            best[at] = .{ .token = @intCast(id), .share = score };
+        }
+        const top = best[0].share;
+        var sum: f32 = 0;
+        // What lies further below adds less than a thousandth in all.
+        for (scores) |score| if (score > top - 20) {
+            sum += @exp(score - top);
+        };
+        for (best) |*one| one.share = @exp(one.share - top) / sum;
+    }
+
     pub fn prefill(self: *ServeBackend, rest: []const u32, _: engine_serve.Control) !engine_serve.Chunk {
         // A turn may continue at any position. Whole index pools, and the
         // padded last chunk, need it on a pool's edge.
@@ -207,6 +340,7 @@ const ServeBackend = struct {
             .{ span.tokens, try executor.prefillPadded(rest[0..span.tokens], span.rows, span.tokens == rest.len) }
         else
             try self.prefillFew(rest, true);
+        passed(if (read <= 3) rest[0..read] else &.{}, read, read);
         if (read == rest.len) {
             if (self.lookup) lookup_draft.reset();
             self.controller = .{};
@@ -229,7 +363,9 @@ const ServeBackend = struct {
             // The draft's own cache must hold every token of a state that a
             // later turn may continue.
             if (self.drafts) _ = try executor.draft(token, false);
-            return .{ .next = try executor.step(token, true) };
+            const next = try executor.step(token, true);
+            passed(&.{token}, 1, 1);
+            return .{ .next = next };
         }
         var cached = if (self.chain and self.lookup) lookup_draft.propose(history) else null;
         // Nothing past the end of an answer may enter the state.
@@ -246,9 +382,11 @@ const ServeBackend = struct {
             if (cached == null) proposed[1] = try executor.draftNext(proposed[0]);
             const verified = if (cached == null) try executor.verifyTriplet(token, proposed) else try executor.verifyLookupTriplet(token, proposed);
             step = .{ .accepted = proposed, .count = verified.accepted, .next = verified.token };
+            passed(&.{ token, proposed[0], proposed[1] }, 3, 1 + step.count);
         } else {
             const verified = try executor.verifyPair(token, proposed[0]);
             step = .{ .accepted = proposed, .count = @intFromBool(verified.accepted), .next = verified.token };
+            passed(&.{ token, proposed[0] }, 2, 1 + step.count);
         }
         if (adapt) self.controller.observe(double, nowNs() - start, 1 + step.count);
         return step;

@@ -128,7 +128,58 @@ const PlePrefetch = struct {
     }
 };
 
-pub const Kernel = enum { copy, plain, q80_quant, qsa_quant_mirror, swiglu, swiglu_hybrid, q4, q4_pair, q4_triple, q4_streams, q4_raw, q80, q80_tiled, q80_pair, q80_triple, q80_raw_pair, q80_raw_triple, q5, q5_pair, q5_triple, iq1s, iq1m, iq2xxs, iq2xs, q4_gate, q5_gate, iq1s_gate, iq1s_gate_mma_panel, iq1m_gate, iq2xxs_gate, iq2xxs_gate_union, iq2xxs_gate_mma, iq2xxs_gate_mma_panel, iq2xs_gate, iq2xs_gate_union, q4_down, q5_down, iq1s_down, iq1s_down_mma_panel, iq1m_down, iq2xxs_down, iq2xxs_down_union, iq2xxs_down_mma, iq2xxs_down_mma_panel, iq2xs_down, iq2xs_down_union, f32, bf16, norm, norm_q80, norm_q80_tile, combine_norm_q80, low, low_quant, mix, hc_q4_mix, hc_q4_mix_pair, hc_q4_mix_triple, combine, combine_tile, combine_panels, merge, merge_tile, ple_gate, ple_conv, ple_conv_to, conv, conv_to, conv_pair, conv_triple, gdn, gdn_to, gdn_pair, gdn_triple, prepare, prepare_kv, bulk_prepare, bulk_prepare_kv, scores, softmax, values, argmax_tiles, argmax_final, route_experts, route_experts_marked, clear_expert_marks, stage_expert_weights, route_union_pair, route_union_triple, gather_experts, cache_route, cache_route_pair, cache_route_triple, gather_cache, draft_input, qsa_query, qsa_pool, qsa_pool_panels, qsa_scores, qsa_select, qsa_merge, qsa_order, qsa_gather, qsa_values, qsa_reduce, qsa_attn_pair, qsa_attn_triple, qsa_softmax_wide, qsa_score_panels, qsa_softmax_panels, qsa_value_panels, bulk_q4_panels, bulk_q5_panels, bulk_draft_input, bulk_draft_norm, bulk_draft_q4_raw, bulk_ple_bf16, bulk_ple_f32, bulk_q4_transpose, bulk_q4_mma, bulk_norm_q80, bulk_q80_panels, bulk_conv, bulk_gdn, bulk_gdn_prepare, bulk_gdn_columns, bulk_gdn_normalize, bulk_q4_blocked, bulk_q5_blocked, tensor_gdn, tensor_round, tensor_round_joined, tensor_pack, tensor_q4, tensor_q5, tensor_pack_q8, tensor_q8, tensor_plan_clear, tensor_plan_count, tensor_plan_layout, tensor_plan_slots, tensor_merge, tensor_iq1s_gate, tensor_iq1s_down, tensor_iq1m_gate, tensor_iq1m_down, tensor_iq2xxs_gate, tensor_iq2xxs_down, tensor_iq2xs_gate, tensor_iq2xs_down, q5_four, route_union_four, cache_route_four, route_union_eight, cache_route_eight, route_union_sixteen, cache_route_sixteen, route_union_resident, route_union_resident_wide, route_union_resident_long, route_union_resident_extended, route_tensor_four, route_tensor_eight, route_tensor_sixteen, route_tensor_resident, route_tensor_resident_wide, route_tensor_resident_long, route_tensor_resident_extended, route_tensor_compact, route_union_compact, route_tensor_compact_extended, route_union_compact_extended, clear_union_grid, merge_experts_panel, iq1s_gate_union, iq1m_gate_union, iq1s_down_union, iq1m_down_union, f32_pair, bf16_pair, f32_triple, bf16_triple, iq1s_gate_persistent, iq1s_down_persistent, iq1m_gate_persistent, iq1m_down_persistent, iq2xxs_gate_persistent, iq2xxs_down_persistent, iq2xs_gate_persistent, iq2xs_down_persistent };
+pub const Kernel = enum { copy, residual_strength, plain, q80_quant, qsa_quant_mirror, swiglu, swiglu_hybrid, q4, q4_pair, q4_triple, q4_streams, q4_raw, q80, q80_tiled, q80_pair, q80_triple, q80_raw_pair, q80_raw_triple, q5, q5_pair, q5_triple, iq1s, iq1m, iq2xxs, iq2xs, q4_gate, q5_gate, iq1s_gate, iq1s_gate_mma_panel, iq1m_gate, iq2xxs_gate, iq2xxs_gate_union, iq2xxs_gate_mma, iq2xxs_gate_mma_panel, iq2xs_gate, iq2xs_gate_union, q4_down, q5_down, iq1s_down, iq1s_down_mma_panel, iq1m_down, iq2xxs_down, iq2xxs_down_union, iq2xxs_down_mma, iq2xxs_down_mma_panel, iq2xs_down, iq2xs_down_union, f32, bf16, norm, norm_q80, norm_q80_tile, combine_norm_q80, low, low_quant, mix, hc_q4_mix, hc_q4_mix_pair, hc_q4_mix_triple, combine, combine_tile, combine_panels, merge, merge_tile, ple_gate, ple_conv, ple_conv_to, conv, conv_to, conv_pair, conv_triple, gdn, gdn_to, gdn_pair, gdn_triple, prepare, prepare_kv, bulk_prepare, bulk_prepare_kv, scores, softmax, values, argmax_tiles, argmax_final, route_experts, route_experts_marked, clear_expert_marks, stage_expert_weights, route_union_pair, route_union_triple, gather_experts, cache_route, cache_route_pair, cache_route_triple, gather_cache, draft_input, qsa_query, qsa_pool, qsa_pool_panels, qsa_scores, qsa_select, qsa_merge, qsa_order, qsa_gather, qsa_values, qsa_reduce, qsa_attn_pair, qsa_attn_triple, qsa_softmax_wide, qsa_score_panels, qsa_softmax_panels, qsa_value_panels, bulk_q4_panels, bulk_q5_panels, bulk_draft_input, bulk_draft_norm, bulk_draft_q4_raw, bulk_ple_bf16, bulk_ple_f32, bulk_q4_transpose, bulk_q4_mma, bulk_norm_q80, bulk_q80_panels, bulk_conv, bulk_gdn, bulk_gdn_prepare, bulk_gdn_columns, bulk_gdn_normalize, bulk_q4_blocked, bulk_q5_blocked, tensor_gdn, tensor_round, tensor_round_joined, tensor_pack, tensor_q4, tensor_q5, tensor_pack_q8, tensor_q8, tensor_plan_clear, tensor_plan_count, tensor_plan_layout, tensor_plan_slots, tensor_merge, tensor_iq1s_gate, tensor_iq1s_down, tensor_iq1m_gate, tensor_iq1m_down, tensor_iq2xxs_gate, tensor_iq2xxs_down, tensor_iq2xs_gate, tensor_iq2xs_down, q5_four, route_union_four, cache_route_four, route_union_eight, cache_route_eight, route_union_sixteen, cache_route_sixteen, route_union_resident, route_union_resident_wide, route_union_resident_long, route_union_resident_extended, route_tensor_four, route_tensor_eight, route_tensor_sixteen, route_tensor_resident, route_tensor_resident_wide, route_tensor_resident_long, route_tensor_resident_extended, route_tensor_compact, route_union_compact, route_tensor_compact_extended, route_union_compact_extended, clear_union_grid, merge_experts_panel, iq1s_gate_union, iq1m_gate_union, iq1s_down_union, iq1m_down_union, f32_pair, bf16_pair, f32_triple, bf16_triple, iq1s_gate_persistent, iq1s_down_persistent, iq1m_gate_persistent, iq1m_down_persistent, iq2xxs_gate_persistent, iq2xxs_down_persistent, iq2xs_gate_persistent, iq2xs_down_persistent };
+/// What is measured of the work inside the model when it is asked for
+/// (beginLook). Dispatches are only added, none is changed: the results stay
+/// what they are. The columns are the layers, the one that guesses ahead, and
+/// the head.
+pub const Look = struct {
+    pub const columns = q.trunk_layers + 2;
+    pub const guessing = q.trunk_layers;
+    pub const head = q.trunk_layers + 1;
+    pub const max_rows = 3;
+    /// Values of a row whose mean square is one number.
+    pub const cells = 256;
+    pub const Op = enum(u8) { lookup, mix_in, remember, mix_again, pick, fetch, experts, word, other, watching };
+    pub const op_count = 8;
+    const chosen_bytes = max_rows * q.active_experts * 4;
+    const weight_bytes = aligned(max_rows * expert_batch * 4);
+    const miss_bytes = aligned((1 + max_rows * q.active_experts) * 4);
+    const layer_bytes = chosen_bytes + weight_bytes + miss_bytes + max_rows * cells * 4;
+    const score_bytes = aligned(max_rows * (q.experts + 1) * 4);
+    const logit_bytes = q.vocabulary * 4;
+    const logits_at = q.trunk_layers * layer_bytes + score_bytes;
+    const buffer_bytes = logits_at + max_rows * logit_bytes;
+
+    on: bool = false,
+    layer: ?u32 = null,
+    buffer: Buffer = .{},
+    /// Where the next dispatches belong.
+    column: u8 = head,
+    op: Op = .other,
+    places: [run_capacity]struct { column: u8, op: Op } = undefined,
+    ns: [columns][op_count]u64 = @splat(@splat(0)),
+    other_ns: u64 = 0,
+    watching_ns: u64 = 0,
+    /// Rows of the last pass whose values were copied; 0: none.
+    rows: u32 = 0,
+    routed: [q.trunk_layers]bool = @splat(false),
+    /// Whether the scores are those of each row.
+    scored: bool = false,
+    /// Rows whose next words were copied.
+    guessed: u32 = 0,
+
+    /// What was copied of one row of one layer.
+    pub const Row = struct {
+        chosen: [q.active_experts]u32,
+        /// Of the chosen ones, then of the shared one.
+        weights: [expert_batch]f32,
+        fetched: u32,
+        /// Mean squares, stream by stream.
+        squares: *const [cells]f32,
+    };
+};
+
 const Scratch = enum { upload, input, rope, ple_input, route, route_weights, route_slots, winner, logits_host, residual, normalized, gates, low, mixed, block, qkv, coeff, key, value, query, scores, attention, expert_pair, expert_out, aq, ad, sums, expert_aq, expert_ad, expert_sums, ple_key, ple_value, ple_query, ple_gated, ple_normed, ple_history, logits, tiles, gathered, selected, misses, draft_residual, draft_concat, pair_input, pair_rope, pair_ple_input, pair_residual, ple_checkpoint, pair_logits, draft_aq, draft_ad, draft_sums, pair_mixed, pair_inject, pair_qkv, pair_coeff, pair_attention, pair_blocks, pair_normalized, pair_gates, pair_q80_scales, draft_input_host, draft_rope_host, third_input, third_rope, third_ple_input, third_residual, union_map, tensor_union_map, cpu_stage, expert_grids, index_raw_query, index_query, index_scores, index_tiles_a, index_tiles_b, index_selected, index_rope, kv_token, kv_compact, qsa_partials };
 
 pub const InitStage = enum { setup, compile, load_program, scratch, codebooks, layer_dense, layer_experts, layer_state, kv_prefix_arena, kv_hot, kv_hot_scales, kv_host, kv_host_scales, kv_index, head, draft, rope, reset };
@@ -393,6 +444,7 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
         previous: [2]u32 = @splat(0),
         stats: Stats = .{},
         host_clock: ?*const fn () u64 = null,
+        look: Look = .{},
         profiling: bool = false,
         profile: [@typeInfo(Kernel).@"enum".field_names.len]Profile = @splat(.{}),
 
@@ -534,6 +586,7 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
                 if (tag == .cache_route_triple and (!enable_chain or !adaptive)) continue;
                 const kernel = try switch (tag) {
                     .copy => k.copy(storage, dev.caps),
+                    .residual_strength => ops.residualStrength(storage, dev.caps),
                     .plain => k.quant(storage, dev.caps, .plain),
                     .q80_quant => k.q80Quant(storage, dev.caps),
                     .qsa_quant_mirror => k.q80QuantWithMirror(storage, dev.caps, q.head_size),
@@ -936,6 +989,7 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
         }
 
         pub fn deinit(self: *Self) void {
+            if (self.look.buffer.gpu != 0) self.dev.free(self.look.buffer);
             self.ple_prefetch.stop();
             self.freeKv(self.draft_state);
             for (self.tentative_states) |state| {
@@ -1057,6 +1111,7 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
             @memcpy(params, words);
             self.work.dispatches[i] = .{ .prog = &self.programs[@intFromEnum(tag)].?, .groups = groups, .buffers = bindings, .params = params };
             self.work.tags[i] = tag;
+            if (self.look.on) self.look.places[i] = .{ .column = self.look.column, .op = self.lookOp(tag) };
             self.count += 1;
         }
 
@@ -1075,7 +1130,157 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
             self.completeSubmission();
         }
 
+        // ── What happens inside, when it is asked for ──
+
+        /// Measure from the next pass on; `layer`: its scores as well.
+        pub fn beginLook(self: *Self, layer: ?u32) !void {
+            if (self.look.buffer.gpu == 0) self.look.buffer = try self.dev.alloc(Look.buffer_bytes, .host);
+            if (!self.look.on and !self.dev.profile(true)) return error.Unsupported;
+            self.look.on = true;
+            self.look.layer = if (layer != null and layer.? < q.trunk_layers) layer else null;
+            self.look.ns = @splat(@splat(0));
+            self.look.other_ns = 0;
+            self.look.watching_ns = 0;
+            self.look.rows = 0;
+            self.look.routed = @splat(false);
+            self.look.scored = false;
+            self.look.guessed = 0;
+            self.look.op = .other;
+        }
+        pub fn endLook(self: *Self) void {
+            if (self.look.on and !self.profiling) _ = self.dev.profile(false);
+            self.look.on = false;
+        }
+        /// The dispatches from here on belong to this column.
+        fn lookAt(self: *Self, column: usize, op: Look.Op) void {
+            self.look.column = @intCast(column);
+            self.look.op = op;
+        }
+        /// A mix begins: which one, its weights say.
+        fn lookMix(self: *Self, norm: u16) void {
+            const look = &self.look;
+            if (!look.on) return;
+            look.op = .mix_in;
+            if (look.column < Look.head and norm == self.plan.layers[look.column].get(.hc_ffn_norm)) look.op = .mix_again;
+        }
+        /// It is over: what follows in its layer?
+        fn lookMixed(self: *Self, norm: u16) void {
+            const look = &self.look;
+            if (!look.on) return;
+            const layer = if (look.column < Look.head) &self.plan.layers[look.column] else return self.lookAt(look.column, .word);
+            look.op = if (norm == layer.get(.hc_attn_norm)) .remember else if (norm == layer.get(.hc_ffn_norm)) .pick else .word;
+        }
+        fn lookOp(self: *Self, tag: Kernel) Look.Op {
+            const look = &self.look;
+            switch (tag) {
+                .gather_cache, .gather_experts, .stage_expert_weights => return .fetch,
+                .cache_route, .cache_route_pair, .cache_route_triple, .cache_route_four, .cache_route_eight, .cache_route_sixteen => return .pick,
+                // The scores are done; the experts follow.
+                .route_experts, .route_experts_marked => {
+                    look.op = .experts;
+                    return .pick;
+                },
+                // Their input, prepared while the scores are worked out.
+                .plain => if (look.op == .pick) return .experts,
+                else => {},
+            }
+            return look.op;
+        }
+        /// Copies what a layer left for `count` words.
+        fn lookLayer(self: *Self, i: usize, layer: *const q.Layer, count: u32) !void {
+            if (!self.look.on) return;
+            const op = self.look.op;
+            self.look.op = .watching;
+            defer self.look.op = op;
+            const to = self.look.buffer;
+            const base = i * Look.layer_bytes;
+            const cache = &self.cache[i];
+            const routed = cache.complete and (count == 1 or supportsExpertTile(cache, self.index.tensors[layer.get(.expert_gate)].ggml_type, self.index.tensors[layer.get(.expert_down)].ggml_type, count));
+            self.look.routed[i] = routed;
+            var at = base;
+            if (routed) {
+                const partial = cache.backing.gpu != 0;
+                try self.queueCopy(self.buf(if (partial) .selected else .route_slots), view(to, at, Look.chosen_bytes), count * q.active_experts * 4);
+                at += Look.chosen_bytes;
+                try self.queueCopy(self.buf(.route_weights), view(to, at, Look.weight_bytes), aligned(count * expert_batch * 4));
+                at += Look.weight_bytes;
+                if (partial) try self.queueCopy(self.buf(.misses), view(to, at, Look.miss_bytes), aligned((@as(u64, @intFromBool(self.compact_cache)) + count * q.active_experts) * 4));
+                if (self.look.layer) |wanted| if (wanted == i) {
+                    const router = joinWeights(self.weights[layer.get(.router)], self.weights[layer.get(.shared_router)]);
+                    // Otherwise one row's scores take the place of another's.
+                    self.look.scored = count == 1 or (router != null and (router.?.kind == 0 or router.?.kind == 30));
+                    if (self.look.scored) try self.queueCopy(self.buf(.route), view(to, q.trunk_layers * Look.layer_bytes, Look.score_bytes), aligned(count * (q.experts + 1) * 4));
+                };
+            }
+            at = base + Look.chosen_bytes + Look.weight_bytes + Look.miss_bytes;
+            const offsets: [3]u32 = switch (count) {
+                1 => self.residualOffsets(1),
+                2 => self.residualOffsets(2),
+                else => self.residualOffsets(3),
+            };
+            try self.add(.residual_strength, .{ Look.cells / 32, count, 1 }, &.{ self.residual_arena, view(to, at, Look.max_rows * Look.cells * 4) }, &offsets);
+            self.look.rows = count;
+        }
+        /// What was copied, once the pass is over. Before this: `readLook`.
+        pub fn lookRow(self: *Self, layer: usize, row: usize) Look.Row {
+            const bytes = self.look.buffer.cpu[layer * Look.layer_bytes ..][0..Look.layer_bytes];
+            const words: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, bytes));
+            const floats: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, bytes));
+            var out: Look.Row = undefined;
+            out.chosen = words[row * q.active_experts ..][0..q.active_experts].*;
+            out.weights = floats[Look.chosen_bytes / 4 + row * expert_batch ..][0..expert_batch].*;
+            out.fetched = 0;
+            const misses = words[(Look.chosen_bytes + Look.weight_bytes) / 4 ..];
+            const cache = &self.cache[layer];
+            if (cache.backing.gpu != 0) {
+                if (self.compact_cache) {
+                    // How many, then which.
+                    for (misses[1..][0..@min(misses[0], Look.max_rows * q.active_experts)]) |one| if (one / q.active_experts == row) {
+                        out.fetched |= @as(u32, 1) << @intCast(one % q.active_experts);
+                    };
+                } else for (misses[row * q.active_experts ..][0..q.active_experts], 0..) |one, i| {
+                    if (one != 0) out.fetched |= @as(u32, 1) << @intCast(i);
+                }
+            }
+            out.squares = floats[(Look.chosen_bytes + Look.weight_bytes + Look.miss_bytes) / 4 + row * Look.cells ..][0..Look.cells];
+            return out;
+        }
+        pub fn readLook(self: *Self) void {
+            if (self.look.rows != 0) self.dev.fromDevice(self.look.buffer, 0, Look.logits_at);
+            if (self.look.guessed != 0) self.dev.fromDevice(self.look.buffer, Look.logits_at, self.look.guessed * Look.logit_bytes);
+        }
+        fn lookLogits(self: *Self, logits: Buffer, count: u32) !void {
+            if (!self.look.on) return;
+            const op = self.look.op;
+            self.look.op = .watching;
+            defer self.look.op = op;
+            for (0..count) |row| try self.queueCopy(view(logits, row * Look.logit_bytes, Look.logit_bytes), view(self.look.buffer, Look.logits_at + row * Look.logit_bytes, Look.logit_bytes), Look.logit_bytes);
+            self.look.guessed = count;
+        }
+        /// The score of every word as the next one after this row.
+        pub fn lookNext(self: *Self, row: usize) []const f32 {
+            return @alignCast(std.mem.bytesAsSlice(f32, self.look.buffer.cpu[Look.logits_at + row * Look.logit_bytes ..][0..Look.logit_bytes]));
+        }
+        /// The scores of the layer that was asked for.
+        pub fn lookScores(self: *Self, row: usize) []const f32 {
+            const all: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, self.look.buffer.cpu[q.trunk_layers * Look.layer_bytes ..][0..Look.score_bytes]));
+            return all[row * (q.experts + 1) ..][0..q.experts];
+        }
+
         fn completeSubmission(self: *Self) void {
+            if (self.look.on) {
+                const n = self.dev.dispatchNs(&self.work.ends);
+                var previous: u64 = 0;
+                for (self.work.ends[0..n], self.look.places[0..n]) |end, place| {
+                    const ns = end -| previous;
+                    switch (place.op) {
+                        .other => self.look.other_ns += ns,
+                        .watching => self.look.watching_ns += ns,
+                        else => self.look.ns[place.column][@intFromEnum(place.op)] += ns,
+                    }
+                    previous = @max(previous, end);
+                }
+            }
             if (self.profiling) {
                 const n = self.dev.dispatchNs(&self.work.ends);
                 var previous: u64 = 0;
@@ -1572,6 +1777,8 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
         }
 
         fn mixInternal(self: *Self, norm: u16, down: u16, up: u16, update: bool) !void {
+            self.lookMix(norm);
+            defer self.lookMixed(norm);
             const weight = self.weights[down];
             const epsilon = [_]u32{@bitCast(self.plan.epsilon)};
             if (weight.kind == 8) {
@@ -2508,6 +2715,8 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
         }
 
         fn pairedMix(self: *Self, norm: u16, down: u16, up: u16, comptime count: u32) !void {
+            self.lookMix(norm);
+            defer self.lookMixed(norm);
             const down_weight = self.weights[down];
             if (down_weight.kind != 8 or down_weight.width != q.wide) return error.UnsupportedDenseFormat;
             const normalized = self.buf(.pair_normalized);
@@ -2753,12 +2962,18 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
         fn targetHead(self: *Self) !void {
             try self.mix(self.plan.head_norm, self.plan.head_down, self.plan.head_up);
             try self.project(self.plan.output, .mixed, .logits);
+            try self.lookLogits(self.buf(.logits), 1);
         }
 
         pub fn step(self: *Self, token: u32, output: bool) !u32 {
             if (self.position >= self.context or token >= q.vocabulary) return error.ContextCapacity;
             try self.loadInput(token, self.previous, null, false);
-            for (self.plan.layers[0..q.trunk_layers], self.states, 0..) |*layer, state, i| try self.stepLayer(layer, state, i, 0);
+            for (self.plan.layers[0..q.trunk_layers], self.states, 0..) |*layer, state, i| {
+                self.lookAt(i, .lookup);
+                try self.stepLayer(layer, state, i, 0);
+                try self.lookLayer(i, layer, 1);
+            }
+            self.lookAt(Look.head, .mix_in);
             self.position += 1;
             self.previous[1] = self.previous[0];
             self.previous[0] = token;
@@ -2890,6 +3105,8 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
         }
 
         fn bulkMixFrom(self: *Self, norm: u16, down: u16, up: u16, residuals: Buffer) !void {
+            self.lookMix(norm);
+            defer self.lookMixed(norm);
             const down_weight = self.weights[down];
             const up_weight = self.weights[up];
             const stream_bytes = self.bulk_rows * q.wide * 4;
@@ -3626,6 +3843,7 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
                 }
                 if (rows != tokens.len) previous = .{ tokens[tokens.len - 1], tokens[tokens.len - 2] };
                 for (self.plan.layers[0..q.trunk_layers], 0..) |*layer, i| {
+                    self.lookAt(i, .lookup);
                     if (self.supportsBulkAttention(layer)) {
                         try self.bulkAttentionLayer(layer,i,position);
                         continue;
@@ -3648,6 +3866,7 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
                 }
             }
             const live_residual = self.buf(.residual);
+            self.lookAt(Look.guessing, .mix_in);
             if (bulk_draft) {
                 try self.prefillDraftKv(position, live_residual);
             } else if (self.draft_enabled) {
@@ -3660,6 +3879,7 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
             }
             self.position = position + tokens.len;
             self.previous = previous;
+            self.lookAt(Look.head, .other);
             try self.queueCopy(self.bulkResidual(tokens.len - 1), live_residual, q.wide * 4);
             if (!output) {
                 try self.flush();
@@ -3718,8 +3938,11 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
             var previous = self.previous;
             try self.stageTileInput(count, tokens, position, &previous, false);
             for (self.plan.layers[0..q.trunk_layers], self.states, 0..) |*layer, state, i| {
+                self.lookAt(i, .lookup);
                 try self.tileLayer(layer, state, i, position, count);
+                try self.lookLayer(i, layer, count);
             }
+            self.lookAt(Look.head, .mix_in);
         }
 
         fn recordPleSlot(self: *Self, position: usize, row: usize) !void {
@@ -3814,6 +4037,7 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
             const logits = self.buf(.pair_logits);
             try self.projectDenseTile(self.weights[self.plan.output], head_input, logits, count);
             for (0..count) |row| try self.queueArgmax(view(logits, row * q.vocabulary * 4, q.vocabulary * 4), view(results, row * 4, 4), q.vocabulary);
+            try self.lookLogits(logits, count);
             try self.flush();
             self.dev.fromDevice(results, 0, count * 4);
             var winners: [count]u32 = undefined;
@@ -3944,6 +4168,9 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
         fn draftFrom(self: *Self, token: u32, output: bool, from_draft: bool, stage: usize) !u32 {
             if (!self.draft_enabled or self.position >= self.context) return error.DraftUnavailable;
             const layer = &self.plan.layers[q.trunk_layers];
+            const looked = .{ self.look.column, self.look.op };
+            defer self.lookAt(looked[0], looked[1]);
+            self.lookAt(Look.guessing, .mix_in);
             try self.tokenEmbedding(token);
             // Target and draft work can be submitted together. Each pending
             // draft row owns its host embedding and RoPE until the fence.

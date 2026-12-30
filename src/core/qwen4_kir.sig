@@ -689,6 +689,55 @@ pub fn clearExpertMarks(storage: kir.Storage, caps: gpu.Caps) !kir.Kernel {
     return kernel;
 }
 
+/// The mean square of every 32 values of up to three residual rows, 256 a
+/// row, for the reports of what happens in the model. The parameters are the
+/// rows' places in bytes.
+pub fn residualStrength(storage: kir.Storage, caps: gpu.Caps) !kir.Kernel {
+    var kernel = k.begin(storage, "qwen4_residual_strength", 32);
+    var b = Builder.init(&kernel, caps);
+    const input = kernel.binding();
+    const output = kernel.binding();
+    kernel.param_words = 3;
+    const row = b.gid(1);
+    const cell = b.add(R(b.shl(R(b.gid(0)), 5)), R(b.tid(0)));
+    const later = b.sel(.u32, b.icmp(.u32, .eq, R(row), U(1)), R(b.param(1)), R(b.param(2)));
+    const start = b.sel(.u32, b.icmp(.u32, .eq, R(row), U(0)), R(b.param(0)), R(later));
+    const address = b.add(R(start), R(b.shl(R(cell), 7)));
+    var sum = b.mov(.f32, F(0));
+    for (0..32) |i| {
+        const value = b.ld(input, .f32, R(address), @intCast(i * 4), 5);
+        sum = b.fadd(R(sum), R(b.fmul(R(value), R(value))));
+    }
+    b.st(output, R(b.add(R(b.shl(R(row), 10)), R(b.shl(R(cell), 2)))), 0, 5, b.fmul(R(sum), F(1.0 / 32.0)));
+    try kernel.finish();
+    return kernel;
+}
+
+test "the strength of residual rows" {
+    const Memory = struct {
+        var instructions: [1024]kir.Inst = undefined;
+        var types: [1024]kir.Ty = undefined;
+        var scratch: [8 << 20]u8 align(64) = undefined;
+        var rows: [3][q.wide]f32 align(16) = undefined;
+        var out: [3][256]f32 align(16) = undefined;
+    };
+    var caps = gpu.interp_caps;
+    caps.subgroup = 32;
+    const kernel = try residualStrength(.{ .insts = &Memory.instructions, .tys = &Memory.types }, caps);
+    for (&Memory.rows, 0..) |*row, r| for (row, 0..) |*x, i| {
+        x.* = @as(f32, @floatFromInt(i / 32)) * (if (i % 2 == 0) @as(f32, 1) else -1) + @as(f32, @floatFromInt(r));
+    };
+    // In another order than they lie.
+    var work = gpu.Work.init(&Memory.scratch);
+    var trap: gpu.interp.Trap = .{};
+    _ = try gpu.interp.runKernel(&kernel, caps, .{ 8, 3, 1 }, &.{ std.mem.asBytes(&Memory.rows), std.mem.asBytes(&Memory.out) }, &.{ q.wide * 8, 0, q.wide * 4 }, &work, &trap);
+    for ([_]usize{ 2, 0, 1 }, &Memory.out) |from, *got| for (got, 0..) |x, i| {
+        const base: f32 = @floatFromInt(i);
+        const shift: f32 = @floatFromInt(from);
+        try std.testing.expectApproxEqAbs(base * base + shift * shift, x, 0.05);
+    };
+}
+
 /// Flatten the expert routes of a speculative tile. Each record contains
 /// the physical slot, the number of matching rows, and their packed
 /// (token row, output expert) indices. Duplicate records are marked absent.
