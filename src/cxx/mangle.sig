@@ -1213,6 +1213,29 @@ pub fn sameSpellingIn(u: *Unit, a: Type, outer_a: u32, b: Type, outer_b: u32) bo
     if (a == b) return true;
     if (!u.types.isDependent(a) or !u.types.isDependent(b)) return false;
     if (u.types.kind(a) != u.types.kind(b) or a.is_const != b.is_const or a.is_volatile != b.is_volatile) return false;
+    return spelledAlike(u, .{ .type = a }, outer_a, .{ .type = b }, outer_b);
+}
+/// The same for lists of template arguments.
+pub fn sameArguments(u: *Unit, a: types.Args, b: types.Args) bool {
+    if (a == b) return true;
+    if (a == none or b == none or !u.types.argsDependent(a) or !u.types.argsDependent(b)) return false;
+    if (u.types.argsOf(a).len != u.types.argsOf(b).len) return false;
+    return spelledAlike(u, .{ .args = a }, 0, .{ .args = b }, 0);
+}
+
+const Spelled = union(enum) {
+    type: Type,
+    args: types.Args,
+
+    fn put(s: Spelled, m: *Mangler) Error!void {
+        switch (s) {
+            .type => |t| try m.typeName(t),
+            .args => |l| try m.arguments(l),
+        }
+    }
+};
+
+fn spelledAlike(u: *Unit, a: Spelled, outer_a: u32, b: Spelled, outer_b: u32) bool {
     // What has no name is not equal to anything; nobody needs to hear of it.
     const log = u.log;
     const refused = .{ log.refused, log.refused_text, log.refused_loc, log.refused_arg };
@@ -1225,10 +1248,10 @@ pub fn sameSpellingIn(u: *Unit, a: Type, outer_a: u32, b: Type, outer_b: u32) bo
     var y: [4096]u8 = undefined;
     var m: Mangler = .init(u, &x);
     m.outer = outer_a;
-    m.typeName(a) catch return false;
+    a.put(&m) catch return false;
     var n: Mangler = .init(u, &y);
     n.outer = outer_b;
-    n.typeName(b) catch return false;
+    b.put(&n) catch return false;
     return std.mem.eql(u8, x[0..m.len], y[0..n.len]);
 }
 

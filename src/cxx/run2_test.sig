@@ -447,3 +447,98 @@ test "a pack in a parameter from which nothing is deduced" {
         \\int main() { const text t{1}; return format("a", t, 2) == 'a' + 2 && format("b") == 'b' ? 0 : 1; }
     , &.{});
 }
+
+test "a class that is only named in an alias" {
+    try runs(
+        \\struct stat { int size; }; int stat(const char *, struct stat *s) { s->size = 5; return 0; }
+        \\namespace lib { using info = struct stat; using fixed = const struct stat; struct later; using early = struct later; struct later { int n; };
+        \\int ask() { info i; ::stat("", &i); fixed f = i; early e{2}; return f.size + e.n; } }
+        \\int main() { return lib::ask() == 7 ? 0 : 1; }
+    , &.{});
+}
+
+test "an unnamed union whose member the program destroys" {
+    try runs(
+        \\int gone; struct part { int n; part(int n) : n(n) {} ~part() { ++gone; } };
+        \\struct whole { part first; union { part last; }; whole(bool yes) : first(1), last(2) { if (yes) throw 3; } ~whole() { last.~part(); } };
+        \\struct outer : whole { outer() : whole(false) {} };
+        \\int main() {
+        \\    { outer o; if (o.last.n != 2) return 1; } if (gone != 2) return 2;
+        \\    try { whole w(true); } catch (int i) { return i == 3 && gone == 4 ? 0 : 3; }
+        \\    return 4;
+        \\}
+    , &.{});
+    try refused("struct A { ~A(); }; struct B { union { A a; }; B() {} }; int main() { B b; return 0; }", "");
+}
+
+test "attributes behind the parameters of a lambda" {
+    try runs(
+        \\template <int... I> struct list {};
+        \\template <class T> int all(T *p) { return [=]<int... I>(list<I...>) __attribute__((__always_inline__)) noexcept { return (p[I] + ...); }(list<0, 1, 2>{}); }
+        \\int main() { int a[] = {1, 2, 3}; auto f = [&](int i) __attribute__((__no_sanitize__("memory"))) noexcept -> int { return a[i]; }; static_assert(noexcept(f(0))); return all(a) == 6 && f(2) == 3 ? 0 : 1; }
+    , &.{});
+}
+
+test "arguments of alias templates that are found" {
+    try runs(
+        \\template <class F> struct guard_impl { F f; bool done = false; guard_impl() = delete; explicit guard_impl(F f) : f(f) {} guard_impl(const guard_impl &) = delete; ~guard_impl() { if (!done) f(); } };
+        \\template <class F> using guard = guard_impl<F>;
+        \\template <class A, class B> struct pair { A a; B b; pair(A a, B b) : a(a), b(b) {} };
+        \\template <class X, class Y> using turned = pair<Y, X>;
+        \\int main() {
+        \\    int n = 0; { guard g([&] { n += 2; }); guard h{[&] { n += 1; }}; h.done = true; }
+        \\    turned t(1, 'a'); static_assert(__is_same(decltype(t), pair<int, char>)); const turned u = t; static_assert(__is_same(decltype(u), const pair<int, char>));
+        \\    return n == 2 && t.b == 'a' && u.a == 1 ? 0 : 1;
+        \\}
+    , &.{});
+    try refused("template <class T, class U> struct A { A(T) {} T t; }; template <class T> using B = A<T, int>; int main() { B b(1); return 0; }", "");
+    try refused("template <class T> using P = T *; int main() { P p(0); return 0; }", "needs arguments");
+}
+
+test "what the body of an explicit specialization sees" {
+    try runs(
+        \\template <class T> struct store { const int *weeks() const; template <class U> int each(U u) const { return 0; } };
+        \\static int *begin() { static int days[2]; days[1] = 7; return days; }
+        \\template <> const int *store<char>::weeks() const { static const int *w = begin(); return w; }
+        \\template <> template <> int store<char>::each(int i) const { return begin()[i]; }
+        \\int main() { store<char> s; return s.weeks()[1] == 7 && s.each(1) == 7 && s.each('a') == 0 ? 0 : 1; }
+    , &.{});
+}
+
+test "a friend declaration that comes while the body of the function is read" {
+    try runs(
+        \\struct stream { int n; }; int file(stream &s);
+        \\template <class T> struct buffer { T t; friend int file(stream &); };
+        \\int file(stream &s) { buffer<int> b{s.n}; return b.t + s.n; }
+        \\int main() { stream s{4}; return file(s) == 8 ? 0 : 1; }
+    , &.{});
+}
+
+test "functions that must run while compiling" {
+    try runs(
+        \\template <class A, class B> inline constexpr bool same = false; template <class A> inline constexpr bool same<A, A> = true;
+        \\template <class T> consteval int kind(); template <class T> requires same<T, char> consteval int kind() { return 1; } template <class T> consteval int kind() { return 2; }
+        \\template <class... T> struct kinds { static constexpr int all[sizeof...(T)] = {kind<T>()...}; };
+        \\int main() { static_assert(kinds<char, int>::all[0] == 1); return kinds<int, char>::all[0] == 2 && kinds<int, char>::all[1] == 1 ? 0 : 1; }
+    , &.{});
+}
+
+test "constraints whose arguments have expressions in them" {
+    try runs(
+        \\template <class T> T &&declval() noexcept; template <class T> using result = decltype(*declval<T &>());
+        \\template <class T> concept any = sizeof(T *) != 0; template <class T> concept plain = any<result<T>>; template <class T> concept more = plain<T> && any<T>;
+        \\template <class T> struct traits { static const int n = 0; }; template <plain T> struct traits<T> { static const int n = 1; }; template <more T> struct traits<T> { static const int n = 2; };
+        \\struct it { it operator*(); };
+        \\int main() { return traits<it>::n == 2 && traits<int>::n == 0 ? 0 : 1; }
+    , &.{});
+}
+
+test "noexcept of a friend whose constraints do not hold" {
+    try runs(
+        \\void swap_all(int &, int &) noexcept; void swap_all(int &a, int &b) noexcept { int c = a; a = b; b = c; }
+        \\template <class T> concept swaps = requires(T &a) { swap_all(a, a); };
+        \\template <class T> struct box { T t; friend void swap(box &a, box &b) noexcept(noexcept(swap_all(a.t, b.t))) requires swaps<T> { swap_all(a.t, b.t); } };
+        \\struct other {};
+        \\int main() { box<other> o; box<int> a{1}, b{2}; static_assert(noexcept(swap(a, b))); swap(a, b); return a.t == 2 && b.t == 1 ? 0 : 1; }
+    , &.{});
+}

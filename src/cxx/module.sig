@@ -1531,6 +1531,7 @@ pub const Module = struct {
     /// The special member of class `c`, whose code is about to be needed.
     pub fn special(m: *Module, c: u32, which: classes.Which, loc: u32) Error!u32 {
         const f = try classes.special(m.p, c, which);
+        if ((f == none or m.u.funcOf(f).deleted) and m.u.decl(c).name == none) return m.fail(loc, "an object of an unnamed class cannot be copied, moved or destroyed", none);
         if (f == none or m.u.funcOf(f).deleted) return m.fail(loc, "an object of class '{s}' cannot be copied, moved or destroyed", m.u.decl(c).name);
         return f;
     }

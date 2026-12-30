@@ -58,7 +58,13 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
     }
     var d = n.decl;
     // `struct less { ... };` and `class iterator;` are new classes, whatever has this name around them.
-    if (d != none and (defines or (p.at(.semi) and !s.flags.friend)) and !n.qualified and u.decl(d).scope != p.scope) d = none;
+    // `using T = struct stat;` only names one.
+    const named = start != 0 and switch (u.tokens[start - 1].kind) {
+        .equal, .arrow, .kw_new, .kw_operator, .kw_const, .kw_volatile => true,
+        else => false,
+    };
+    const declares = defines or (p.at(.semi) and !n.qualified and !s.flags.friend and !named);
+    if (d != none and declares and !n.qualified and u.decl(d).scope != p.scope) d = none;
     if (d != none and u.decl(d).kind == .alias) {
         // The name of an unnamed class made by typedef.
         d = u.types.declOf(u.decl(d).ty) orelse return p.failAt(n.loc, "'{s}' is no class", n.sym);
@@ -70,7 +76,6 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
     }
     if (d != none and u.decl(d).kind != .class) return p.failAt(n.loc, "'{s}' is no class", n.sym);
     const here = if (n.scope != none) u.home(n.scope, n.sym) else p.scope;
-    const declares = defines or (p.at(.semi) and !n.qualified and !s.flags.friend);
     if (d != none and declares and u.decl(d).scope != here) {
         // A new class with the name of an outer one.
         if (n.qualified) return p.failAt(n.loc, "'{s}' is not declared there", n.sym);
@@ -442,7 +447,11 @@ pub fn anonymousUnion(p: *Parser, tag: u32, flags: unit.DeclFlags, where: u32) E
     const v = try u.declare(d);
     u.decl(tag).flags.anonymous = true;
     if (!in_class) {
-        if (!flags.static and u.scope(p.scope).kind != .block) return p.failAt(where, "an unnamed union of a namespace must be static", none);
+        const outside = switch (u.scope(p.scope).kind) {
+            .global, .namespace => true,
+            else => false,
+        };
+        if (outside and !flags.static) return p.failAt(where, "an unnamed union of a namespace must be static", none);
         try check.initialize(p, v, .none, none, where);
         u.decl(v).flags.defined = true;
     }

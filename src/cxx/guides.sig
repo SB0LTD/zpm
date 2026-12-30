@@ -14,7 +14,9 @@
 //! it is asked for, with the types of the first bases and members. Members whose types are classes
 //! declared inside of the class give none, and neither do inner braces that are left out.
 //!
-//! Not done, with an error at its place: names of alias templates.
+//! The name of an alias template: the arguments are found for the class it stands for; then the alias has
+//! to be able to give that class. Not done, with an error at its place: an alias that says some of the
+//! arguments of the class otherwise than the class would find them.
 
 const std = @import("std");
 const base = @import("base.sig");
@@ -25,6 +27,7 @@ const parser = @import("parser.sig");
 const decls = @import("decl.sig");
 const traits = @import("traits.sig");
 const template = @import("template.sig");
+const deduce = @import("deduce.sig");
 const convert = @import("convert.sig");
 
 const none = base.none;
@@ -42,9 +45,11 @@ pub fn symbol(p: *Parser, name: Sym) Error!Sym {
     return p.u.symbols.intern(s);
 }
 
-/// Whether `d` is a class template whose arguments can be found this way.
+/// Whether `d` is a class template, or an alias, whose arguments can be found this way.
 pub fn canFind(p: *const Parser, d: u32) bool {
-    return d != none and p.u.decl(d).kind == .template and p.u.templateOf(d).kind == .class;
+    if (d == none or p.u.decl(d).kind != .template) return false;
+    const k = p.u.templateOf(d).kind;
+    return k == .class or k == .alias;
 }
 
 pub const How = struct {
@@ -58,6 +63,7 @@ pub const How = struct {
 pub fn find(p: *Parser, ty: Type, args: []const u32, how: How, where: u32) Error!Type {
     const u = p.u;
     const t = u.types.classToFind(ty).?;
+    if (u.templateOf(t).kind == .alias) return throughAlias(p, t, ty, args, how, where);
     // Another object of the same template in braces is copied.
     if (how.braces and args.len == 1) if (u.classType(u.tree(args[0]).ty)) |c| if (u.decl(c).from == t) {
         return u.types.withCv(u.decl(c).ty, ty.is_const, ty.is_volatile);
@@ -97,6 +103,23 @@ pub fn find(p: *Parser, ty: Type, args: []const u32, how: How, where: u32) Error
         .ambiguous => return p.failAt(where, "the arguments of the template '{s}' cannot be found: more than one constructor or guide fits", u.decl(t).name),
         else => return p.failAt(where, "the arguments of the template '{s}' cannot be found from these values", u.decl(t).name),
     }
+}
+
+fn throughAlias(p: *Parser, t: u32, ty: Type, args: []const u32, how: How, where: u32) Error!Type {
+    const u = p.u;
+    if (p.depth >= Parser.max_depth) return p.failAt(where, "templates need each other too deeply", none);
+    p.depth += 1;
+    defer p.depth -= 1;
+    const pattern = try template.aliasPattern(p, t, where);
+    const n = u.types.node(pattern).*;
+    if (n.kind != .template_id or u.decl(n.b).kind != .template) return p.failAt(where, "the template '{s}' needs arguments", u.decl(t).name);
+    const open = try u.types.withCv(try u.types.classOf(n.b), ty.is_const or pattern.is_const, ty.is_volatile or pattern.is_volatile);
+    const found = try find(p, open, args, how, where);
+    const c = u.classType(found).?;
+    if (u.decl(c).from == n.b) if (try deduce.aliasArgs(p, t, n.hi, u.decl(c).args)) |own| {
+        if ((try template.aliasFor(p, t, own, where)).sameBare(found)) return found;
+    };
+    return p.failAt(where, "finding the arguments of the alias template '{s}' from these values is not supported yet", u.decl(t).name);
 }
 
 /// Whether the first parameter of a guide is a std::initializer_list.

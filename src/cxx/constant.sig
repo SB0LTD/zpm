@@ -763,6 +763,8 @@ pub const Runner = struct {
     fn hasDestructor(r: *const Runner, ty: Type) bool {
         const u = r.p.u;
         const c = u.classType(u.types.cvOf(ty)) orelse return false;
+        // The program destroys what is in an unnamed union itself.
+        if (u.decl(c).flags.anonymous and u.classOf(c).key == .@"union") return false;
         return u.classOf(c).complete and !u.classOf(c).trivial_destructor;
     }
 

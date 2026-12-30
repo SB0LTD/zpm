@@ -2,7 +2,7 @@
 //!
 //! `requires A<T> && B<T>` is better than `requires A<T>` when both hold. Constraints are taken
 //! apart into atoms: concepts are replaced by what they say, `&&` and `||` stay. Two atoms are the
-//! same when they stand at the same tokens of the same concept with the same arguments; so an
+//! same when they stand at the same tokens of the same concept with arguments that are spelled alike; so an
 //! expression that is only spelled alike in two templates is not. Parameters of the two templates
 //! are the same when they have the same place.
 //!
@@ -16,6 +16,7 @@ const parser = @import("parser.sig");
 const decls = @import("decl.sig");
 const template = @import("template.sig");
 const traits = @import("traits.sig");
+const mangle = @import("mangle.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -30,7 +31,8 @@ const Form = struct {
 };
 
 const Forms = struct {
-    items: [600]Form = undefined,
+    u: *unit.Unit,
+    items: [2000]Form = undefined,
     len: u32 = 0,
     depth: u32 = 0,
     steps: u32 = 0,
@@ -49,7 +51,7 @@ const Forms = struct {
 
 /// Of two templates whose constraints both hold: above 0 if `a` is better, below if `b` is.
 pub fn compareTemplates(p: *Parser, a: u32, b: u32) Error!i8 {
-    var f: Forms = .{};
+    var f: Forms = .{ .u = p.u };
     const x = try ofTemplate(p, &f, a);
     const y = try ofTemplate(p, &f, b);
     return compare(&f, x, y);
@@ -61,7 +63,7 @@ pub fn compareFunctions(p: *Parser, a: u32, b: u32) Error!i8 {
     const r = u.funcOf(a).requires_tokens;
     const s = u.funcOf(b).requires_tokens;
     if (r.empty() and s.empty()) return 0;
-    var f: Forms = .{};
+    var f: Forms = .{ .u = u };
     const x = if (r.empty()) none else try inScope(p, &f, r, u.decl(a).inner, none, 0);
     const y = if (s.empty()) none else try inScope(p, &f, s, u.decl(b).inner, none, 0);
     return compare(&f, x, y);
@@ -205,7 +207,7 @@ fn atom(p: *Parser, f: *Forms, end: u32, args: types.Args) Error!u32 {
     return try ofConcept(p, f, c, n.args, n.loc) orelse f.add(itself);
 }
 
-const Known = struct { items: [100]u32 = undefined, len: usize = 0 };
+const Known = struct { items: [500]u32 = undefined, len: usize = 0 };
 
 /// Whether `q` is true whenever `x` is.
 fn follows(f: *Forms, x: u32, q: u32) bool {
@@ -238,13 +240,31 @@ fn fromKnown(f: *Forms, known: Known, q: u32) bool {
             },
         }
     }
+    return holds(f, &k, q);
+}
+
+/// Whether `q` follows from the atoms `k`.
+fn holds(f: *Forms, k: *const Known, q: u32) bool {
+    f.steps += 1;
+    if (f.steps > 20_000) return false;
     const y = f.items[q];
-    return switch (y.kind) {
-        .both => fromKnown(f, k, y.a) and fromKnown(f, k, y.b),
-        .either => fromKnown(f, k, y.a) or fromKnown(f, k, y.b),
-        .atom => for (k.items[0..k.len]) |i_| {
-            const x = f.items[i_];
-            if (x.a == y.a and x.b == y.b) break true;
-        } else false,
-    };
+    switch (y.kind) {
+        .both => return holds(f, k, y.a) and holds(f, k, y.b),
+        .either => return holds(f, k, y.a) or holds(f, k, y.b),
+        .atom => {
+            for (k.items[0..k.len]) |i| {
+                const x = f.items[i];
+                if (x.a == y.a and x.b == y.b) return true;
+            }
+            // Arguments with expressions in them are never one list: then the spelling decides.
+            for (k.items[0..k.len]) |i| {
+                const x = &f.items[i];
+                if (x.a != y.a or !mangle.sameArguments(f.u, x.b, y.b)) continue;
+                // So that it is found at once the next time.
+                x.b = y.b;
+                return true;
+            }
+            return false;
+        },
+    }
 }

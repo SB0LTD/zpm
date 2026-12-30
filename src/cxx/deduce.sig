@@ -374,6 +374,15 @@ pub fn partialArgs(p: *Parser, t: u32, args: types.Args) Error!?types.Args {
     return own;
 }
 
+/// What the parameters of alias template `t`, which stands for a class with the arguments `pattern`, are
+/// when the class has `args`; null when they cannot be found.
+pub fn aliasArgs(p: *Parser, t: u32, pattern: types.Args, args: types.Args) Error!?types.Args {
+    var d: Deduced = .{ .p = p, .depth = p.u.templateOf(t).depth };
+    if (!try unifyArgs(&d, pattern, args)) return null;
+    const own = try gather(&d, t, 0, true) orelse return null;
+    return if (p.u.types.argsDependent(own)) null else own;
+}
+
 /// The argument list of a partial specialization, read again with its parameters known.
 fn substituted(p: *Parser, t: u32, own: types.Args) Error!?types.Args {
     const u = p.u;

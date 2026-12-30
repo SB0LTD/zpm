@@ -1404,7 +1404,12 @@ pub fn typeFor(p: *Parser, t: u32, written: types.Args, where: u32) Error!?Type 
     return u.decl(try classFor(p, t, args, where)).ty;
 }
 
-fn aliasFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!Type {
+/// What the alias template `t` stands for, with its own parameters in it.
+pub fn aliasPattern(p: *Parser, t: u32, where: u32) Error!Type {
+    return aliasFor(p, t, try identity(p, t), where);
+}
+
+pub fn aliasFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!Type {
     const u = p.u;
     const x = u.templateOf(t).*;
     if (!try traits.templateHolds(p, t, args)) return p.failAt(where, "the constraints of '{s}' are not satisfied", u.decl(t).name);
@@ -1875,6 +1880,7 @@ fn explicitSpecialization(p: *Parser) Error!void {
         };
         const x = u.funcOf(f);
         if (x.body != none) return p.failAt(d.loc, "'{s}' was used before this specialization", d.name.sym);
+        x.sees = u.decls.len;
         x.body_tokens = .{};
         x.init_tokens = .{};
         x.deleted = false;
@@ -1906,6 +1912,7 @@ fn explicitSpecialization(p: *Parser) Error!void {
         const x = u.funcOf(d.name.decl);
         if (x.body != none) return p.failAt(d.loc, "'{s}' was used before this specialization", d.name.sym);
         // What the template says is not used.
+        x.sees = u.decls.len;
         x.body_tokens = .{};
         x.init_tokens = .{};
         x.defaulted = false;
