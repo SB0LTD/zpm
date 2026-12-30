@@ -164,7 +164,7 @@ and the function has one step that reads and writes these registers. Without ope
 ## What is an error, and what is not right yet
 
 Errors that say "not supported": coroutines, modules, explicit object parameters, class template arguments found through an
-alias template, constant variables as arguments for parameters that are references, objects with an unnamed union or with
+alias template that fixes some of the arguments of its class, constant variables as arguments for parameters that are references, objects with an unnamed union or with
 addresses of parts as template arguments, atomic arithmetic by built-in functions on more than 8 bytes, `?:` with a vector as its condition, `++` of vectors,
 elements named `.x`, `vector_size` that depends on a template parameter, division of complex integers, `__builtin_reduce_` of
 floats, the `__builtin_ia32_` functions, `asm goto`, operands of `asm` on the x87 stack or in two registers, flags as outputs,

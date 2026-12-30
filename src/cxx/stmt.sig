@@ -37,6 +37,7 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
     const compares = x.body_tokens.empty() and x.body == none and comparisons.isDefaulted(u, f);
     const made = x.body_tokens.empty() and isMade(u, f);
     if (x.body != none or (x.body_tokens.empty() and !made and !compares)) return;
+    if (!x.noexcept_tokens.empty() and p.open_classes == 0) try decls.readNoexcept(p, f);
     const range = x.body_tokens;
     const inits = x.init_tokens;
     if (p.depth >= Parser.max_depth) return p.failAt(u.decl(f).loc, "functions need each other too deeply", none);
@@ -53,6 +54,7 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
     const mark = u.stack.len;
     defer u.stack.len = mark;
     p.enterScope(u.decl(f).inner);
+    if (x.sees != none) p.limit = x.sees;
     p.depth += 1;
     p.function = f;
     p.deduced = none;

@@ -7,6 +7,7 @@ const base = @import("base.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
 const layout = @import("layout.sig");
+const constant_ = @import("constant.sig");
 const convert_ = @import("convert.sig");
 const mangle = @import("mangle.sig");
 const vtable = @import("vtable.sig");
@@ -407,40 +408,58 @@ fn hasBase(u: *const unit.Unit, d: u32, to: u32) bool {
 
 // ---- constants ----
 
-/// The vtable pointers in the object of type `ty` at `at` of static data.
-pub fn pointersIn(m: *Module, relocs: *base.List(module.Reloc), ty: Type, at: u64, loc: u32) Error!void {
-    const u = m.u;
-    if (!try hasPointers(m, ty)) return;
-    if (u.types.kind(ty) == .array) {
-        const of = u.types.node(ty).a;
-        const size = (try layout.sizeOf(u, of, loc)).size;
-        for (0..@intCast(u.types.arrayLen(ty))) |k| try pointersIn(m, relocs, of, at + k * size, loc);
-        return;
-    }
-    const d = u.classType(u.types.cvOf(ty)).?;
-    if (u.classOf(d).key == .@"union") return m.fail(loc, "a constant union with an object that has virtual functions is not supported yet", none);
-    if (try vtable.isDynamic(u, d)) {
-        const mark = m.work.pos;
-        defer m.work.pos = mark;
-        const g = try vtable.group(m.p, &m.work, d);
-        const list_ = try vtable.pointers(m.p, &m.work, d);
-        const table = try vtableOf(m, d);
-        try m.need(table);
-        for (list_.slice()) |x| {
-            const point = g.pointOf(x.at) orelse return m.fail(loc, "the vtables of '{s}' are not supported yet", u.decl(d).name);
-            const old = for (relocs.slice()) |r| {
-                if (r.at == at + x.at) break true;
-            } else false;
-            if (!old) _ = try relocs.add(.{ .at = at + x.at, .link = table.link, .add = point });
+/// The vtable pointers in the object of type `ty` at `at` of static data that has these cells.
+pub fn pointersIn(m: *Module, relocs: *base.List(module.Reloc), cells: []const constant_.Cell, ty: Type, at: u64, loc: u32) Error!void {
+    var x: Pointers = .{ .m = m, .relocs = relocs, .cells = cells, .loc = loc };
+    return x.inObject(ty, at, false);
+}
+
+const Pointers = struct {
+    m: *Module,
+    relocs: *base.List(module.Reloc),
+    cells: []const constant_.Cell,
+    loc: u32,
+
+    /// `shared`: in a union, where an object is only there when its cell says so.
+    fn inObject(x: *Pointers, ty: Type, at: u64, shared: bool) Error!void {
+        const m = x.m;
+        const u = m.u;
+        if (!try hasPointers(m, ty)) return;
+        if (u.types.kind(ty) == .array) {
+            const of = u.types.node(ty).a;
+            const size = (try layout.sizeOf(u, of, x.loc)).size;
+            for (0..@intCast(u.types.arrayLen(ty))) |k| try x.inObject(of, at + k * size, shared);
+            return;
         }
+        const d = u.classType(u.types.cvOf(ty)).?;
+        if (try vtable.isDynamic(u, d)) {
+            if (shared) {
+                for (x.cells) |c| {
+                    if (c.set and c.at == at * 8 and c.ty.sameBare(ty)) break;
+                } else return;
+            }
+            const mark = m.work.pos;
+            defer m.work.pos = mark;
+            const g = try vtable.group(m.p, &m.work, d);
+            const list_ = try vtable.pointers(m.p, &m.work, d);
+            const table = try vtableOf(m, d);
+            try m.need(table);
+            for (list_.slice()) |y| {
+                const point = g.pointOf(y.at) orelse return m.fail(x.loc, "the vtables of '{s}' are not supported yet", u.decl(d).name);
+                const old = for (x.relocs.slice()) |r| {
+                    if (r.at == at + y.at) break true;
+                } else false;
+                if (!old) _ = try x.relocs.add(.{ .at = at + y.at, .link = table.link, .add = point });
+            }
+        }
+        try x.inFields(d, at, shared or u.classOf(d).key == .@"union");
     }
-    try fieldsIn(m, relocs, d, at, loc);
-}
-fn fieldsIn(m: *Module, relocs: *base.List(module.Reloc), d: u32, at: u64, loc: u32) Error!void {
-    const u = m.u;
-    for (u.basesOf(d)) |b| if (!b.virtual) try fieldsIn(m, relocs, b.class, at + b.offset, loc);
-    for (u.fieldsOf(d)) |f| if (!u.fieldOf(f).is_bits and !u.types.isRef(u.decl(f).ty)) try pointersIn(m, relocs, u.decl(f).ty, at + u.fieldOf(f).offset, loc);
-}
+    fn inFields(x: *Pointers, d: u32, at: u64, shared: bool) Error!void {
+        const u = x.m.u;
+        for (u.basesOf(d)) |b| if (!b.virtual) try x.inFields(b.class, at + b.offset, shared);
+        for (u.fieldsOf(d)) |f| if (!u.fieldOf(f).is_bits and !u.types.isRef(u.decl(f).ty)) try x.inObject(u.decl(f).ty, at + u.fieldOf(f).offset, shared);
+    }
+};
 /// Whether there is a vtable pointer in objects of this type.
 fn hasPointers(m: *Module, ty: Type) Error!bool {
     const u = m.u;

@@ -223,7 +223,13 @@ pub fn clobbers(abi: cabi.Abi) struct { gp: u32, sse: u32 } {
 /// Whether something happens at the end of the life of an object of this type.
 pub fn needsDestroying(u: *const unit.Unit, ty: Type) bool {
     const c = u.classType(u.types.cvOf(ty)) orelse return false;
+    // Which member of an unnamed union is there only the program knows: it destroys that itself.
+    if (isUnnamedUnion(u, c)) return false;
     return !u.classOf(c).trivial_destructor;
+}
+/// `union { ... };` as a member or variable without a name.
+pub fn isUnnamedUnion(u: *const unit.Unit, c: u32) bool {
+    return u.decl(c).flags.anonymous and u.classOf(c).key == .@"union";
 }
 
 /// A variable or parameter that every call of a function has anew.

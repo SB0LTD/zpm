@@ -525,7 +525,11 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
             .kw_extern => s.flags.@"extern" = true,
             .kw_inline => s.flags.@"inline" = true,
             .kw_constexpr => s.flags.constexpr = true,
-            .kw_consteval => s.flags.consteval = true,
+            .kw_consteval => {
+                // What must run while compiling can.
+                s.flags.consteval = true;
+                s.flags.constexpr = true;
+            },
             .kw_constinit => s.flags.constinit = true,
             .kw_thread_local => s.flags.thread_local = true,
             .kw___thread => {
@@ -1086,6 +1090,8 @@ pub fn functionSuffix(p: *Parser, d: *Declarator) Error!void {
     const this = p.this_type;
     defer p.this_type = this;
     if (d.closure) |*k| {
+        // `[](int x) __attribute__((always_inline)) noexcept { }`
+        try attributes(p, &d.attributes);
         // Its object is const unless `mutable` says otherwise.
         f.cv = 1;
         while (true) : (p.next()) switch (p.kind()) {
@@ -1603,7 +1609,7 @@ fn usingItem(c: *UsingContext, p: *Parser) Error!void {
     // The constructors of a base.
     if (n.scope != none and u.scope(n.scope).kind == .class and u.classType(n.qualifier) != null) {
         // `using Base = A<int>; using Base::Base;`: the name of the alias once more.
-        const again = p.pos >= 3 and u.tokens[p.pos - 1].kind == .ident and u.tokens[p.pos - 3].kind == .ident and u.tokens[p.pos - 3].sym == n.sym;
+        const again = p.pos >= 3 and u.tokens[p.pos - 1].kind == .ident and namedBefore(u, p.pos - 2, n.sym);
         if ((n.decl != none and n.decl == u.scope(n.scope).decl) or (again and n.special == .plain)) {
             if (p.class == none) return p.failAt(n.loc, "constructors can only be inherited in a class", none);
             return classes.inheritConstructors(p, u.scope(n.scope).decl, n.loc);
@@ -1617,6 +1623,28 @@ fn usingItem(c: *UsingContext, p: *Parser) Error!void {
     for (0..u.list(n.set).len) |i| {
         _ = try u.declare(.{ .kind = .using_shadow, .name = n.sym, .loc = n.loc, .scope = p.scope, .a = u.list(n.set)[i], .flags = flags });
     }
+}
+
+/// Whether the name before the `::` at `at` is `name`, with or without template arguments.
+fn namedBefore(u: *const unit.Unit, at: u32, name: Sym) bool {
+    var i = at;
+    var open: u32 = 0;
+    while (i > 0) {
+        i -= 1;
+        switch (u.tokens[i].kind) {
+            .greater => open += 1,
+            .greater_greater => open += 2,
+            .less => {
+                if (open == 0) return false;
+                open -= 1;
+                continue;
+            },
+            .semi, .l_brace, .r_brace => return false,
+            else => {},
+        }
+        if (open == 0) return u.tokens[i].kind == .ident and u.tokens[i].sym == name;
+    }
+    return false;
 }
 
 fn declareAlias(p: *Parser, name: Sym, t: Type, where: u32, access: unit.Access) Error!void {
@@ -1931,7 +1959,20 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         x.flags.no_inline = x.flags.no_inline or s.attributes.no_inline;
         if (s.attributes.asm_name != none) x.asm_name = s.attributes.asm_name;
         try setLinkage(p, old, &s.attributes);
-        try adoptParameters(p, old, part, true);
+        const o = u.funcOf(old);
+        if (o.reading or o.body != none or !o.body_tokens.empty()) {
+            // The body names the parameters it was written with: a friend declaration in a class that is
+            // completed in the middle of it, for one.
+            const new = u.list(part.params);
+            for (0..@min(new.len, o.nparams)) |k| {
+                const y = u.decl(u.paramsOf(old)[k]);
+                const z = u.decl(new[k]);
+                if (z.init_tokens.empty() or !y.init_tokens.empty()) continue;
+                y.init_tokens = z.init_tokens;
+                y.init = z.init;
+                y.b = if (z.b != none) z.b else part.scope;
+            }
+        } else try adoptParameters(p, old, part, true);
         return old;
     }
     if (n.qualified and !n.global and detached == none) return p.failAt(d.loc, "'{s}' is not declared there with these parameters", name);
@@ -1981,7 +2022,9 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
     try setLinkage(p, f, &s.attributes);
     try adoptParameters(p, f, part, false);
     if (!part.noexcept_tokens.empty() and p.unbound == 0) {
-        if (p.open_classes != 0) {
+        if (!part.requires_tokens.empty() and p.isInstance()) {
+            // Where its constraints do not hold it need not make sense: when somebody asks.
+        } else if (p.open_classes != 0) {
             _ = try p.late.add(.{ .kind = .noexcept_spec, .decl = f });
         } else if (detached == none) try readNoexcept(p, f);
         // Of an instance only when somebody asks.

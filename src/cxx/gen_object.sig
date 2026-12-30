@@ -811,6 +811,20 @@ fn makeParts(l: *Lower, d: u32, v: mangle.Variant, body: u32) Error!void {
             const p = try l.field(r, what);
             place = p.ref;
             try l.initialize(e, p);
+            // Of an unnamed union: the member of it that was made.
+            var value = e;
+            while (u.classType(ty)) |own| {
+                if (!lower.isUnnamedUnion(u, own) or u.tree(value).op != .construct) break;
+                const parts = u.list(u.tree(value).b);
+                const fields = u.fieldsOf(own);
+                const n = @min(parts.len, fields.len);
+                var i: usize = 0;
+                while (i < n and parts[i] == none) i += 1;
+                if (i == n) break;
+                value = parts[i];
+                place = (try l.field(place, fields[i])).ref;
+                ty = u.decl(fields[i]).ty;
+            }
         }
         const part = l.part;
         if (u.decl(what).kind == .class and what != class) try makeAs(l, e, place, ty.bare(), .base);

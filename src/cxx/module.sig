@@ -1137,9 +1137,9 @@ pub const Module = struct {
                 relocs = try .init(&s, @intCast(y.n + x.size / 8 + 1));
                 for (0..y.n) |k| {
                     const c = u.constants.at(y.first + @as(u32, @intCast(k))).*;
-                    if (c.set) try m.writeCell(bytes, &relocs, &c, loc);
+                    if (c.set and c.value != .nothing) try m.writeCell(bytes, &relocs, &c, loc);
                 }
-                try tables.pointersIn(m, &relocs, g.ty, 0, loc);
+                try tables.pointersIn(m, &relocs, u.constants.items[y.first..][0..y.n], g.ty, 0, loc);
             },
             else => unreachable,
         }
@@ -1558,6 +1558,7 @@ pub const Module = struct {
     /// The special member of class `c`, whose code is about to be needed.
     pub fn special(m: *Module, c: u32, which: classes.Which, loc: u32) Error!u32 {
         const f = try classes.special(m.p, c, which);
+        if ((f == none or m.u.funcOf(f).deleted) and m.u.decl(c).name == none) return m.fail(loc, "an object of an unnamed class cannot be copied, moved or destroyed", none);
         if (f == none or m.u.funcOf(f).deleted) return m.fail(loc, "an object of class '{s}' cannot be copied, moved or destroyed", m.u.decl(c).name);
         return f;
     }

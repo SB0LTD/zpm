@@ -198,6 +198,9 @@ pub const Func = struct {
     inits: u32 = none,
     /// Index in the vtable of the class, or none.
     slot: u32 = none,
+    /// Of an explicit specialization: declarations up to here are seen by its body, not only those in
+    /// front of the class template. Otherwise none.
+    sees: u32 = none,
 };
 
 pub const Base = struct {

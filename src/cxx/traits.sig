@@ -540,6 +540,23 @@ pub fn atomEnd(p: *Parser, end: u32) Error!u32 {
     return p.pos;
 }
 
+/// Whether the tokens between two parentheses are a fold, `C<Ts> && ...`: one constraint, not several.
+pub fn isFold(p: *const Parser, start: u32, end: u32) bool {
+    const ts = p.u.tokens;
+    var depth: u32 = 0;
+    for (start..end) |i| switch (ts[i].kind) {
+        .l_paren, .l_brace, .l_square => depth += 1,
+        .r_paren, .r_brace, .r_square => depth -|= 1,
+        .ellipsis => {
+            if (depth != 0) continue;
+            if (i > start and (ts[i - 1].kind == .amp_amp or ts[i - 1].kind == .pipe_pipe)) return true;
+            if (i + 1 < end and (ts[i + 1].kind == .amp_amp or ts[i + 1].kind == .pipe_pipe)) return true;
+        },
+        else => {},
+    };
+    return false;
+}
+
 fn atom(p: *Parser, end: u32) Error!bool {
     const u = p.u;
     const where = p.loc();
@@ -547,7 +564,7 @@ fn atom(p: *Parser, end: u32) Error!bool {
         // All of it in parentheses: a constraint again.
         const start = p.pos;
         try p.skipBalanced();
-        const whole = p.pos == end;
+        const whole = p.pos == end and !isFold(p, start + 1, end - 1);
         p.pos = start;
         if (whole) {
             p.next();

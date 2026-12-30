@@ -243,6 +243,8 @@ pub const Runner = struct {
                     const b = u.basesOf(class)[k];
                     try r.shape(where, b.ty, at + b.offset * 8, shared);
                 }
+                // In a union the cell of an object with a vtable says that it is the one that is there.
+                if (shared and c.polymorphic) try r.cell(where, ty, at, @as(u64, p.u.target.word()) * 8, true, false);
                 const inside = shared or c.key == .@"union";
                 for (0..c.nfields) |k| {
                     const d = u.fieldsOf(class)[k];
@@ -403,6 +405,21 @@ pub const Runner = struct {
         if (!c.shared) return;
         for (cells) |*o| {
             if (o != c and o.shared and o.at < c.at + c.bits and c.at < o.at + o.bits) o.set = false;
+        }
+    }
+
+    /// The object of a class with a vtable at `a` is there, instead of another member of a union.
+    fn begins(r: *Runner, i: u32, a: Address, class: u32) Error!void {
+        const u = r.p.u;
+        if (!u.classOf(class).polymorphic or a.base != .local or a.offset < 0) return;
+        const cells = try r.cellsOf(i, a, true);
+        const at = @as(u64, @intCast(a.offset)) * 8;
+        const own = for (cells) |*c| {
+            if (c.at == at and c.ty.sameBare(u.decl(class).ty)) break c;
+        } else return;
+        own.set = true;
+        for (cells) |*o| {
+            if (o != own and o.shared and o.at < own.at + own.bits and own.at < o.at + o.bits) o.set = false;
         }
     }
 
@@ -721,6 +738,7 @@ pub const Runner = struct {
             const d = u.fieldsOf(class)[k];
             if (isMember(u, d)) try r.copyPart(i, assigns, moves, try r.fieldAt(to, d), try r.fieldAt(from, d), u.decl(d).ty);
         }
+        if (!assigns) try r.begins(i, to, class);
     }
     fn copyPart(r: *Runner, i: u32, assigns: bool, moves: bool, to: Address, from: Address, ty: Type) Error!void {
         const u = r.p.u;
@@ -745,6 +763,8 @@ pub const Runner = struct {
     fn hasDestructor(r: *const Runner, ty: Type) bool {
         const u = r.p.u;
         const c = u.classType(u.types.cvOf(ty)) orelse return false;
+        // The program destroys what is in an unnamed union itself.
+        if (u.decl(c).flags.anonymous and u.classOf(c).key == .@"union") return false;
         return u.classOf(c).complete and !u.classOf(c).trivial_destructor;
     }
 
@@ -1357,7 +1377,11 @@ pub const Runner = struct {
         r.seek = none;
         r.result = .nothing;
         if (x.role == .constructor or x.role == .destructor) r.building += 1;
-        if (x.role == .constructor) try r.members(i, f, self orelse return r.fail(i, "this is no constant"));
+        if (x.role == .constructor) {
+            const at = self orelse return r.fail(i, "this is no constant");
+            try r.members(i, f, at);
+            try r.begins(i, at, u.memberOf(f).?);
+        }
         const flow = try r.run(x.body);
         const v = r.result;
         r.restore(saved);

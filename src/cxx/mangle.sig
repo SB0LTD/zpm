@@ -43,6 +43,8 @@ pub const Mangler = struct {
     subs: [max_subs]u64 = undefined,
     nsubs: u32 = 0,
     loc: u32 = 0,
+    /// The depth of the headers whose parameters are T_, T0_: those further out have their arguments.
+    outer: u32 = 0,
 
     const type_key: u64 = 1 << 32;
     const decl_key: u64 = 2 << 32;
@@ -238,6 +240,9 @@ pub const Mangler = struct {
     fn encoding(m: *Mangler, d: u32, v: Variant) Error!void {
         const u = m.u;
         const x = u.decl(d);
+        const outer = m.outer;
+        defer m.outer = outer;
+        if (m.templateFor(d)) |t| m.outer = u.templateOf(t).depth;
         try m.nameOf(d, v);
         if (x.kind != .function) return;
         if (m.isPlain(d)) return;
@@ -533,6 +538,9 @@ pub const Mangler = struct {
                     if (c.call == none) return m.refuse("the lambda is not complete");
                     const call = u.decl(c.call);
                     if (call.kind == .template) {
+                        const outer = m.outer;
+                        defer m.outer = outer;
+                        m.outer = u.templateOf(c.call).depth;
                         try m.parameters(u.decl(u.templateOf(c.call).pattern).ty);
                     } else try m.parameters(call.ty);
                     try m.put("E");
@@ -741,7 +749,7 @@ pub const Mangler = struct {
     }
 
     fn templateParam(m: *Mangler, at: u32) Error!void {
-        const depth = at >> 16;
+        const depth = (at >> 16) -| m.outer;
         const n = at & 0xffff;
         try m.put("T");
         if (depth != 0) try m.print("L{d}_", .{depth - 1});
@@ -1198,9 +1206,36 @@ pub const Mangler = struct {
 /// Whether two dependent types are spelled the same, whatever their parameters are called: they are
 /// equal in the declarations of a template ([temp.over.link]).
 pub fn sameSpelling(u: *Unit, a: Type, b: Type) bool {
+    return sameSpellingIn(u, a, 0, b, 0);
+}
+/// The same for types from two headers that stand inside of so many others.
+pub fn sameSpellingIn(u: *Unit, a: Type, outer_a: u32, b: Type, outer_b: u32) bool {
     if (a == b) return true;
     if (!u.types.isDependent(a) or !u.types.isDependent(b)) return false;
     if (u.types.kind(a) != u.types.kind(b) or a.is_const != b.is_const or a.is_volatile != b.is_volatile) return false;
+    return spelledAlike(u, .{ .type = a }, outer_a, .{ .type = b }, outer_b);
+}
+/// The same for lists of template arguments.
+pub fn sameArguments(u: *Unit, a: types.Args, b: types.Args) bool {
+    if (a == b) return true;
+    if (a == none or b == none or !u.types.argsDependent(a) or !u.types.argsDependent(b)) return false;
+    if (u.types.argsOf(a).len != u.types.argsOf(b).len) return false;
+    return spelledAlike(u, .{ .args = a }, 0, .{ .args = b }, 0);
+}
+
+const Spelled = union(enum) {
+    type: Type,
+    args: types.Args,
+
+    fn put(s: Spelled, m: *Mangler) Error!void {
+        switch (s) {
+            .type => |t| try m.typeName(t),
+            .args => |l| try m.arguments(l),
+        }
+    }
+};
+
+fn spelledAlike(u: *Unit, a: Spelled, outer_a: u32, b: Spelled, outer_b: u32) bool {
     // What has no name is not equal to anything; nobody needs to hear of it.
     const log = u.log;
     const refused = .{ log.refused, log.refused_text, log.refused_loc, log.refused_arg };
@@ -1212,9 +1247,11 @@ pub fn sameSpelling(u: *Unit, a: Type, b: Type) bool {
     var x: [4096]u8 = undefined;
     var y: [4096]u8 = undefined;
     var m: Mangler = .init(u, &x);
-    m.typeName(a) catch return false;
+    m.outer = outer_a;
+    a.put(&m) catch return false;
     var n: Mangler = .init(u, &y);
-    n.typeName(b) catch return false;
+    n.outer = outer_b;
+    b.put(&n) catch return false;
     return std.mem.eql(u8, x[0..m.len], y[0..n.len]);
 }
 

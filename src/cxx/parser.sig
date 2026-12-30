@@ -841,7 +841,9 @@ pub const Parser = struct {
                 const ends = p.at(.comma) or p.at(.greater) or p.at(.ellipsis);
                 if (ends and x.args == none) {
                     const t = p.templateOfName(&x);
-                    if (t != none) {
+                    // `call<same>`: a function template's name is a value.
+                    const is_function = t != none and u.decl(t).kind == .template and u.templateOf(t).kind == .function;
+                    if (t != none and !is_function) {
                         const y = u.decl(t);
                         const open = y.kind == .template_param and u.template_params.at(y.x).pack;
                         return p.pushArg(.{ .kind = .template, .x = t, .lo = @intFromBool(open) });

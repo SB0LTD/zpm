@@ -374,6 +374,15 @@ pub fn partialArgs(p: *Parser, t: u32, args: types.Args) Error!?types.Args {
     return own;
 }
 
+/// What the parameters of alias template `t`, which stands for a class with the arguments `pattern`, are
+/// when the class has `args`; null when they cannot be found.
+pub fn aliasArgs(p: *Parser, t: u32, pattern: types.Args, args: types.Args) Error!?types.Args {
+    var d: Deduced = .{ .p = p, .depth = p.u.templateOf(t).depth };
+    if (!try unifyArgs(&d, pattern, args)) return null;
+    const own = try gather(&d, t, 0, true) orelse return null;
+    return if (p.u.types.argsDependent(own)) null else own;
+}
+
 /// The argument list of a partial specialization, read again with its parameters known.
 fn substituted(p: *Parser, t: u32, own: types.Args) Error!?types.Args {
     const u = p.u;
@@ -553,7 +562,7 @@ fn isSettled(d: *const Deduced, ty: Type) bool {
         .member_ptr => isSettled(d, n.a) and isSettled(d, .of(n.b)),
         .array, .vector => isSettled(d, n.a) and (!n.flags.by_expr or isTreeSettled(d, n.b)),
         .bitint => isTreeSettled(d, n.b),
-        .expansion => false,
+        .expansion => isSettled(d, n.a),
         // Nothing is deduced from these in any case.
         .member_of, .decltype_, .trait, .dependent => true,
         else => isSettled(d, n.a),
@@ -561,8 +570,9 @@ fn isSettled(d: *const Deduced, ty: Type) bool {
 }
 fn areSettled(d: *const Deduced, l: types.Args) bool {
     const u = d.p.u;
-    for (u.types.argsOf(l)) |a| {
-        if (expansionOf(d, a) != null) return false;
+    for (u.types.argsOf(l)) |whole| {
+        // `type_identity_t<Ts>...`: nothing is deduced from it, though it is a pack.
+        const a = expansionOf(d, whole) orelse whole;
         const good = switch (a.kind) {
             .type => isSettled(d, a.ty),
             .pack => areSettled(d, a.x),

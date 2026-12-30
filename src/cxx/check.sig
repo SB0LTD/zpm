@@ -649,24 +649,18 @@ fn operator(p: *Parser, x: *const Tree, k: Kind, args: []const u32) Error!?Tree 
     }
     const all = u.stack.from(mark);
     if (all.len != 0) {
-        const members = all[0..from_class];
-        const others = all[from_class..];
-        var m: convert_.Result = .none;
-        if (members.len != 0) m = try convert_.choose(p, .{ .candidates = members, .args = args[1..], .object = args[0], .where = x.loc });
-        var o: convert_.Result = .none;
-        if (others.len != 0) o = try convert_.choose(p, .{ .candidates = others, .args = args, .where = x.loc });
-        if (m == .ambiguous or o == .ambiguous) return p.failAt(x.loc, "more than one operator{s} fits", try u.symbols.intern(spelled));
-        if (m == .decl and o == .decl) {
-            // One of each: compared argument by argument.
-            const order = try memberOrFree(p, m.decl, o.decl, args);
-            if (order == 0) return p.failAt(x.loc, "more than one operator{s} fits", try u.symbols.intern(spelled));
-            if (order > 0) o = .none else m = .none;
-        }
-        if (m == .decl) return try takeOperator(p, args[0], m.decl, args[1..], x.loc);
-        if (o == .decl) {
-            try comparisons.ready(p, o.decl);
-            if (u.funcOf(o.decl).deleted) return p.failAt(x.loc, "operator{s} is deleted", try u.symbols.intern(spelled));
-            return try callFunction(p, o.decl, args, x.loc);
+        // Members and others together: the best of one kind may be better than two of the other that
+        // are equally good.
+        switch (try convert_.choose(p, .{ .candidates = all, .members = from_class, .args = args, .where = x.loc })) {
+            .none => {},
+            .builtin => unreachable,
+            .ambiguous => return p.failAt(x.loc, "more than one operator{s} fits", try u.symbols.intern(spelled)),
+            .decl => |f| {
+                if (u.memberOf(f) != null) return try takeOperator(p, args[0], f, args[1..], x.loc);
+                try comparisons.ready(p, f);
+                if (u.funcOf(f).deleted) return p.failAt(x.loc, "operator{s} is deleted", try u.symbols.intern(spelled));
+                return try callFunction(p, f, args, x.loc);
+            },
         }
     }
     return rewritten(p, x, k, args);
@@ -694,29 +688,6 @@ fn freeOperators(p: *Parser, s: Sym) Error!void {
         n += 1;
     }
     u.stack.len = n;
-}
-
-fn memberOrFree(p: *Parser, m: u32, o: u32, args: []const u32) Error!i8 {
-    const u = p.u;
-    var total: i8 = 0;
-    const ps = u.types.params_of(u.decl(m).ty);
-    for (args, 0..) |a, i| {
-        const free = try convert_.sequence(p, a, u.types.params_of(u.decl(o).ty)[i], .{});
-        const own: convert_.Conv = if (i == 0) blk: {
-            const cv = u.types.node(u.decl(m).ty).cv;
-            const c = try u.types.withCv(u.decl(u.memberOf(m).?).ty, cv & 1 != 0, cv & 2 != 0);
-            break :blk .{ .rank = .exact, .binds = .lref, .plain_object = true, .to = try u.types.lref(c) };
-        } else if (i - 1 < ps.len) try convert_.sequence(p, a, ps[i - 1], .{}) else .{ .rank = .ellipsis };
-        const order = convert_.compare(p, &own, &free);
-        if (order == 0) continue;
-        if (total != 0 and total != order) return 0;
-        total = order;
-    }
-    if (total != 0) return total;
-    const mt = u.decl(m).from != none and u.decl(u.decl(m).from).kind == .template and u.memberOf(u.decl(m).from) != null;
-    const ot = u.decl(o).from != none and u.decl(u.decl(o).from).kind == .template;
-    if (mt != ot) return if (ot) 1 else -1;
-    return 0;
 }
 
 /// C++20: `a != b` from `==`, and the comparisons from `<=>`.
@@ -1273,6 +1244,13 @@ fn builtin(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32) E
             const a = u.tree(args[0]);
             if (a.category != .lvalue) return p.failAt(x.loc, "this has no address", none);
             return .{ .op = .unary, .sub = @backingInt(Kind.amp), .a = args[0], .ty = try t.pointer(a.ty), .loc = x.loc };
+        },
+        .__builtin_assume_aligned => {
+            // (pointer, alignment[, how far behind an aligned place])
+            if (args.len != 2 and args.len != 3) return p.failAt(x.loc, "this built-in function has two or three arguments", none);
+            var out: [3]u32 = undefined;
+            for (args, 0..) |a, i| out[i] = try convert(p, a, if (i == 0) const_void_ptr else size);
+            return builtinCall(p, x, b, out[0..args.len], void_ptr);
         },
         .__builtin_launder, .__builtin_constant_p => {
             if (args.len != 1) return p.failAt(x.loc, "this built-in function has one argument", none);
