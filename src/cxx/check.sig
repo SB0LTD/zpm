@@ -1321,7 +1321,8 @@ fn cast(p: *Parser, x: *const Tree) Error!Tree {
             return p.failAt(x.loc, "const_cast cannot do this", none);
         },
         .reinterpret => {
-            if (try reinterpret(p, e, target)) return finishCast(p, y, e, target);
+            const s = try single(p, e);
+            if (try reinterpret(p, s, target)) return finishCast(p, y, s, target);
             return p.failAt(x.loc, "reinterpret_cast cannot do this", none);
         },
         .dynamic => return dynamicCast(p, x, e),
@@ -1342,7 +1343,9 @@ fn cast(p: *Parser, x: *const Tree) Error!Tree {
                     return y;
                 }
             }
-            if (try reinterpret(p, e, target)) return finishCast(p, y, e, target);
+            // `(void *)f`: no conversion chooses between functions, so there has to be only one.
+            const s = try single(p, e);
+            if (try reinterpret(p, s, target)) return finishCast(p, y, s, target);
             return p.failAt(x.loc, "this cast is not possible", none);
         },
     }
@@ -1447,7 +1450,7 @@ fn staticCast(p: *Parser, y: *const Tree, e: u32, target: Type) Error!?Tree {
         return z;
     }
     if (t.isRef(target)) return null;
-    const v = try rvalue(p, e);
+    const v = try rvalue(p, try single(p, e));
     const from = u.tree(v).ty;
     var z = y.*;
     z.a = v;

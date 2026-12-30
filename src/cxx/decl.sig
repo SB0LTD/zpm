@@ -387,7 +387,9 @@ fn modeType(p: *Parser, mode: Sym, ty: Type, where: u32) Error!Type {
         .QI, .byte => .schar,
         .HI => .short,
         .SI => .int,
-        .DI, .word, .pointer, .unwind_word => if (long) .long else .llong,
+        .DI => if (long) .long else .llong,
+        // As wide as a pointer.
+        .word, .pointer, .unwind_word => if (p.u.target.word() < 8) .int else if (long) .long else .llong,
         .TI => .int128,
         .SF => .float,
         .DF => .double,

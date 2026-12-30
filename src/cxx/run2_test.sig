@@ -84,6 +84,22 @@ test "constants where a number is needed" {
     , &.{});
 }
 
+test "names of functions as pointers" {
+    try runs(
+        \\extern "C" int puts(const char *);
+        \\void g(int) {}
+        \\template <bool B, class T = void> struct en {}; template <class T> struct en<true, T> { typedef T type; };
+        \\template <class T> struct us { static const bool value = false; }; template <> struct us<unsigned> { static const bool value = true; };
+        \\template <class T, typename en<us<T>::value, int>::type = 0> int at(const char *, T &v) { v = 4; return 1; }
+        \\template <class T, class F> int comb(const char *p, T &v, F f) { unsigned x; int r = f(p, x); v = x; return r; }
+        \\template <class T, typename en<!us<T>::value, int>::type = 0> int at(const char *p, T &v) { return comb(p, v, at<unsigned>); }
+        \\int main() {
+        \\  void *a = (void *)g, *b = (void *)&g, *c = reinterpret_cast<void *>(g); unsigned long d = (unsigned long)g; void *m = (void *)main;
+        \\  int v = 0;
+        \\  return a && a == b && b == c && d == (unsigned long)a && m != a && at("", v) == 1 && v == 4 ? 0 : 1; }
+    , &.{});
+}
+
 test "arithmetic that says whether it overflows" {
     try runs(
         \\template <class A, class B, class R> constexpr bool add(A a, B b, R r) { R x{}; return !__builtin_add_overflow(a, b, &x) && x == r; }

@@ -685,13 +685,19 @@ fn fromArgument(d: *Deduced, parameter: Type, e: u32) Error!bool {
         const by_address = o.op == .unary;
         if (by_address) o = u.tree(o.a).*;
         while (o.op == .paren) o = u.tree(o.a).*;
-        if (o.op != .overloads or o.a == none or u.list(o.a).len != 1) return true;
-        const f = u.list(o.a)[0];
-        if (u.decl(f).kind != .function) {
-            const g = if (o.b == none) null else try template.explicitFunction(p, f, o.b, o.loc);
-            if (g == null) return true;
-            given = u.decl(g.?).ty;
-        } else given = u.decl(f).ty;
+        if (o.op != .overloads or o.a == none) return true;
+        // `f<int>` of several templates: often the arguments fit only one of them.
+        var one: ?u32 = null;
+        for (0..u.list(o.a).len) |i| {
+            const f = u.list(o.a)[i];
+            const g = if (u.decl(f).kind == .function) (if (o.b == none) f else continue) else g: {
+                if (o.b == none) return true;
+                break :g try template.explicitFunction(p, f, o.b, o.loc) orelse continue;
+            };
+            if (one != null and one.? != g) return true;
+            one = g;
+        }
+        given = u.decl(one orelse return true).ty;
         if (by_address or !t.isRef(pattern)) given = try t.pointer(given);
     }
     if (t.kind(given) == .bound_member or t.kind(given) == .void) return false;
