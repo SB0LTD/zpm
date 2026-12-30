@@ -1,7 +1,7 @@
 //! The part of the assembler that knows no processor: statements, macros, expressions, symbols,
 //! sections, layout and relocations. directives.sig has the directives; x86.sig, arm64.sig,
 //! arm.sig, riscv.sig, loongarch.sig, mips.sig, powerpc.sig, s390x.sig,
-//! avr.sig and m68k.sig the instructions.
+//! avr.sig, m68k.sig and wasm.sig the instructions.
 //!
 //! A section is a chain of fragments. Most hold bytes; the others have a size that is only known
 //! once the addresses are (alignment, `.org`, jumps with a short and a long form, LEB128). What an
@@ -18,6 +18,7 @@ const riscv = @import("riscv.sig");
 const s390x = @import("s390x.sig");
 const avr = @import("avr.sig");
 const m68k = @import("m68k.sig");
+const wasm = @import("wasm.sig");
 const mips = @import("mips.sig");
 const loongarch = @import("loongarch.sig");
 const powerpc = @import("powerpc.sig");
@@ -240,6 +241,11 @@ pub const Mod = enum(u8) {
     b_gs_hi8,
     b_pm,
     b_gs,
+    // WebAssembly: from the bases of position-independent code, and a function by its number
+    w_tlsrel,
+    w_mbrel,
+    w_tbrel,
+    w_funcindex,
 };
 
 const mod_names = [_]struct { []const u8, Mod }{
@@ -258,6 +264,8 @@ const mod_names = [_]struct { []const u8, Mod }{
     .{ "PAGEOFF", .pageoff },         .{ "GOTPAGE", .gotpage },
     .{ "GOTPAGEOFF", .gotpageoff },   .{ "TLVPPAGE", .tlvppage },
     .{ "TLVPPAGEOFF", .tlvppageoff }, .{ "GOTENT", .gotent },
+    .{ "TLSREL", .w_tlsrel },         .{ "MBREL", .w_mbrel },
+    .{ "TBREL", .w_tbrel },           .{ "FUNCINDEX", .w_funcindex },
 };
 
 pub const Op = enum(u8) {
@@ -420,6 +428,9 @@ pub const Fix = enum(u8) {
     b_port5,
     b_port6,
     b_ldi,
+    // WebAssembly: a LEB128 number of 5 and of 10 bytes; aux: `wasm.Use`
+    w_leb,
+    w_leb64,
 
     pub fn relative(f: Fix) bool {
         return switch (f) {
@@ -445,6 +456,8 @@ pub const Fix = enum(u8) {
             .t_b11, .t_b8, .t_cbz, .t_ldr8, .t_adr8 => 2,
             .b_7, .b_13, .b_16, .b_6, .b_adiw, .b_port5, .b_port6, .b_ldi => 2,
             .d64, .p64, .x_abs64, .r_call, .l_call36 => 8,
+            .w_leb => 5,
+            .w_leb64 => 10,
             .raw, .x_tlscall, .p_mark => 0,
             else => 4,
         };
@@ -555,6 +568,8 @@ pub const Sym = struct {
     line: u32 = 0,
     out: u32 = none,
     next: u32 = none,
+    /// WebAssembly: what more is known, in `wasm.State.infos`.
+    wasm: u32 = none,
 };
 pub const Loc = struct {
     frag: u32,
@@ -730,6 +745,7 @@ pub const Asm = struct {
     /// After `.option pic`: `la` goes through the GOT.
     rv_pic: bool = false,
     arm: arm.State = .{},
+    wasm: wasm.State = .{},
 
     pub fn fail(a: *Asm, comptime fmt: []const u8, args: anytype) Error {
         @branchHint(.cold);
@@ -909,6 +925,8 @@ pub const Asm = struct {
                 if (isConditional(w)) return directives.condition(a, w, &l, true);
                 // Its `.set` and `.end` are others.
                 if (a.arch().isMips() and try mips.directive(a, w, &l)) return;
+                // Its `.local` is another one as well.
+                if (a.arch().isWasm() and try wasm.directive(a, w, &l)) return;
                 if (try directives.run(a, s, w, &l)) return;
                 if (a.arch() == .aarch64 and try arm64.directive(a, w, &l)) return;
                 if (a.arch().isRiscv() and try riscv.directive(a, w, &l)) return;
@@ -956,6 +974,7 @@ pub const Asm = struct {
             .sparc64, .sparc => try sparc64.instruction(a, w, l),
             .avr => try avr.instruction(a, w, l),
             .m68k => try m68k.instruction(a, w, l),
+            .wasm32, .wasm64 => try wasm.instruction(a, w, l),
         }
         if (!l.done()) return a.fail("unexpected '{s}' after the instruction", .{l.rest()});
     }
@@ -1927,6 +1946,8 @@ pub const Asm = struct {
         if (alignment <= 1) return;
         if (!std.math.isPowerOfTwo(alignment) or alignment > (1 << 31)) return a.fail("{d} is no alignment", .{alignment});
         const s = a.section();
+        // Functions are not at addresses.
+        if (a.arch().isWasm() and a.isCode(s)) return;
         s.out.alignment = @max(s.out.alignment, @as(u32, @intCast(alignment)));
         _ = try a.addFrag(.{
             .kind = .@"align",
@@ -2237,6 +2258,7 @@ pub const Asm = struct {
             }
         }
         const symbols = try a.collectSymbols();
+        const more: types.Wasm = if (a.arch().isWasm()) try wasm.collect(a, symbols, sections) else .{};
         for (all) |*r| {
             switch (r.target) {
                 .symbol => |x| {
@@ -2257,6 +2279,7 @@ pub const Asm = struct {
             .min_version = a.min_version,
             .sdk_version = a.sdk_version,
             .file = a.file,
+            .wasm = more,
         };
     }
     fn fillSection(a: *Asm, s: *Section, out: []u8) Error!void {
@@ -2281,6 +2304,7 @@ pub const Asm = struct {
                         .sparc64, .sparc => sparc64.nops(b),
                         .avr => @memset(b, 0),
                         .m68k => m68k.nops(b),
+                        .wasm32, .wasm64 => @memset(b, 1),
                     } else {
                         const v: u64 = if (f.expr == none) 0 else @bitCast(a.constOf(f.expr) orelse 0);
                         repeat(b, v, f.width, a.arch().isBig());
@@ -2339,12 +2363,14 @@ pub const Asm = struct {
         const place = a.frags.at(f.frag).addr + f.at;
         const s = &sections[sec];
         if (f.kind == .raw) {
+            if (a.arch().isWasm()) return a.unsupported(".reloc is not supported for WebAssembly", .{});
             const v = try a.eval(f.expr);
             const r = try a.reference(v, sec, false);
             return .{ .section = sec, .offset = place, .kind = f.aux32, .target = r.target, .addend = r.addend };
         }
         if (s.nobits) return a.fail("contents in section '{s}', which has none", .{s.name});
         const b = @constCast(s.bytes)[@intCast(place)..][0..f.kind.size()];
+        if (a.arch().isWasm()) return wasm.resolve(a, f, b, sec, place);
         var v = try a.eval(f.expr);
         v.off +%= f.adj;
         a.aux_now = f.aux;
@@ -2474,6 +2500,7 @@ pub const Asm = struct {
             .sparc64, .sparc => try sparc64.relocation(a, kind, v.mod, a.aux_now),
             .avr => try avr.relocation(a, kind, v.mod),
             .m68k => try m68k.relocation(a, kind, v.mod),
+            .wasm32, .wasm64 => return a.fail("there is no such relocation", .{}),
         } };
     }
 
@@ -2490,12 +2517,13 @@ pub const Asm = struct {
             .sparc64, .sparc => sparc64.dataReloc(a, kind, mod),
             .avr => avr.dataReloc(a, kind, mod),
             .m68k => m68k.dataReloc(a, kind, mod),
+            .wasm32, .wasm64 => a.fail("there is no such relocation", .{}),
         };
     }
 
-    const Reference = struct { target: types.Ref, addend: i64 };
+    pub const Reference = struct { target: types.Ref, addend: i64 };
     /// Which symbol or section a relocation names.
-    fn reference(a: *Asm, v: Value, sec: u32, by_symbol: bool) Error!Reference {
+    pub fn reference(a: *Asm, v: Value, sec: u32, by_symbol: bool) Error!Reference {
         _ = sec;
         if (v.plus == none) return .{ .target = .none, .addend = v.off };
         var i = v.plus;
@@ -2777,6 +2805,7 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
             .sparc64, .sparc => '!',
             .avr => ';',
             .m68k => '|',
+            .wasm32, .wasm64 => '#',
             .aarch64 => if (t.format == .macho) ';' else 0,
             .arm, .thumb => '@',
         },
@@ -2798,6 +2827,7 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
     if (t.format != .elf and t.arch.isSparc()) return a.unsupported("SPARC has only ELF", .{});
     if (t.arch == .sparc and t.v8plus) a.flags = 0x100;
     if (t.format != .elf and t.arch == .m68k) return a.unsupported("68020 has only ELF", .{});
+    if (t.format != .elf and t.arch.isWasm()) return a.unsupported("WebAssembly has one format", .{});
     if (t.arch == .avr) {
         if (t.format != .elf) return a.unsupported("AVR has only ELF", .{});
         a.flags = 2;

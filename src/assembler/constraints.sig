@@ -179,6 +179,7 @@ pub fn parse(text: []const u8, arch: Arch, diag: *Diag) Error!Constraint {
                 .sparc64, .sparc => sparcLetter(a, text[i..]),
                 .avr => avrLetter(a, text[i..]),
                 .m68k => m68kLetter(a, text[i..]),
+                .wasm32, .wasm64 => 0,
             };
             if (used == 0) return fail(diag, "unknown constraint '{s}'", .{text});
             i += used - 1;
@@ -226,6 +227,8 @@ fn allGeneral(arch: Arch) u32 {
         .avr => 0xcfff_fffc,
         // Not d1 and a1, which the compiler needs on the way, the frame and the stack.
         .m68k => m68k_general,
+        // Locals: as many as there are operands.
+        .wasm32, .wasm64 => 0xffff_ffff,
     };
 }
 
@@ -575,6 +578,7 @@ pub fn byName(name: []const u8, arch: Arch) ?Registers {
             const bit = @as(u32, 1) << @intCast(n & 15);
             return if (n < 16) .{ .general = bit } else .{ .vector = bit };
         },
+        .wasm32, .wasm64 => return null,
         .sparc64, .sparc => {
             const s = @import("sparc64.sig");
             if (s.general(name)) |n| return .{ .general = @as(u32, 1) << @intCast(n) };

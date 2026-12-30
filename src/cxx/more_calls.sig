@@ -6,6 +6,7 @@ const std = @import("std");
 const opt = @import("opt");
 const base = @import("base.sig");
 const lower = @import("lower.sig");
+const types = @import("types.sig");
 
 const cabi = opt.cabi;
 const V = opt.ir.V;
@@ -17,16 +18,37 @@ const Rep = lower.Rep;
 const Value = lower.Value;
 const Error = lower.Error;
 
-/// PowerPC (ELFv2): up to eight floats in as many registers, stored right behind the call.
+/// How a vector of type `ty` is passed on processors besides x86-64 and ARM64.
+pub fn vector(l: *Lower, ty: types.Type, size: u32, alignment: u32, result: bool, registers: bool, leaf: *[1]cabi.Leaf) Error!cabi.Type {
+    const x = l.u.types.node(ty).*;
+    // Masks have bits, not elements with an address.
+    if (l.u.types.kind(x.a) != .bool) if (cabi.vector(l.abi, .{
+        .size = size,
+        .alignment = alignment,
+        .count = std.math.cast(u32, x.b) orelse 0,
+        .element = @intCast(try l.sizeOf(x.a)),
+        .float = switch (l.repOf(x.a)) {
+            .flt, .half, .x87, .quad => true,
+            else => false,
+        },
+        .result = result,
+        .registers = registers,
+    }, leaf)) |t| return t else |_| {};
+    return l.fail("vectors of this size as arguments or results are not supported yet on this processor");
+}
+
+/// PowerPC: up to eight floats, or elements of a vector, in as many registers, stored right behind
+/// the call.
 pub fn floatsPpc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, args: []const [2]u32, o0: lower.Blob, dst: Ref) Error!Value {
     var o = o0;
     var list: base.List([2]u32) = try .init(&l.m.work, args.len + 2);
     _ = try list.addAll(args);
-    var text = if (sym != none and l.m.syms.at(sym).kind == .direct) try l.format("\tbl {s}\n\tnop\n", .{l.m.syms.at(sym).text}) else blk: {
+    const wide = l.word() == 8;
+    var text = if (wide and sym != none and l.m.syms.at(sym).kind == .direct) try l.format("\tbl {s}\n\tnop\n", .{l.m.syms.at(sym).text}) else blk: {
         const p = if (sym != none) try l.add(.{ .op = .sym, .ty = l.ptr, .aux = sym }) else tgt;
         // The function may have another table of contents.
         _ = try list.add(.{ p, Loc.gp(12) });
-        break :blk "\tstd 2, 24(1)\n\tmtctr 12\n\tbctrl\n\tld 2, 24(1)\n";
+        break :blk if (wide) "\tstd 2, 24(1)\n\tmtctr 12\n\tbctrl\n\tld 2, 24(1)\n" else "\tmtctr 12\n\tbctrl\n";
     };
     // Another function gives r28 back; nothing else may be in it.
     o.gp |= 1 << 28;
@@ -35,7 +57,9 @@ pub fn floatsPpc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, args: []const
     var size: u32 = 0;
     for (r.slice()) |part| {
         const loc: Loc = @bitCast(part.loc);
-        text = try l.format("{s}\t{s} {d}, {d}(28)\n", .{ text, if (part.size == 4) "stfs" else "stfd", loc.n, part.off });
+        if (loc.kind == .gp and part.size == 8) {
+            text = try l.format("{s}\tstw {d}, {d}(28)\n\tstw {d}, {d}(28)\n", .{ text, loc.n, part.off, loc.n + 1, part.off + 4 });
+        } else text = try l.format("{s}\t{s} {d}, {d}(28)\n", .{ text, if (loc.kind == .gp) @as([]const u8, if (part.size == 1) "stb" else if (part.size == 2) "sth" else "stw") else if (part.size == 4) "stfs" else "stfd", loc.n, part.off });
         size = @max(size, part.off + part.size);
     }
     _ = try l.blob(text, list.slice(), o);
@@ -43,12 +67,12 @@ pub fn floatsPpc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, args: []const
     return .{ .at = dst };
 }
 
-/// SPARC V9: up to four words of a struct, and floats besides.
+/// SPARC: up to four words of a struct, and floats besides, or the elements of a vector.
 pub fn manySparc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, size: u32, args: []const [2]u32, o0: lower.Blob, dst: Ref) Error!Value {
     var o = o0;
     var list: base.List([2]u32) = try .init(&l.m.work, args.len + 2);
     _ = try list.addAll(args);
-    var text = if (sym != none and l.m.syms.at(sym).kind == .direct) blk: {
+    var text = if (l.word() == 8 and sym != none and l.m.syms.at(sym).kind == .direct) blk: {
         // Through the table for functions of other files, which may be this one's own.
         const far = l.m.o.pic or l.m.o.pie;
         break :blk try l.format("\tcall {s}{s}\n\tnop\n", .{ l.m.syms.at(sym).text, if (far) "@plt" else "" });
@@ -64,8 +88,12 @@ pub fn manySparc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, size: u32, ar
     for (r.slice()) |part| {
         const loc: Loc = @bitCast(part.loc);
         text = if (loc.kind == .gp)
-            // Only %o0 to %o3 have results.
-            try l.format("{s}\tstx %o{d}, [%l7+{d}]\n", .{ text, loc.n - 8, part.off })
+            // Only %o0 to %o5 have results. An element is the lower end of its register; one of 8 bytes
+            // is in two of 32 bits.
+            if (part.size == 8 and l.word() == 4)
+                try l.format("{s}\tst %o{d}, [%l7+{d}]\n\tst %o{d}, [%l7+{d}]\n", .{ text, loc.n - 8, part.off, loc.n - 7, part.off + 4 })
+            else
+                try l.format("{s}\t{s} %o{d}, [%l7+{d}]\n", .{ text, storeSparc(&part), loc.n - 8, part.off })
         else if (part.size == 8)
             try l.format("{s}\tstd %f{d}, [%l7+{d}]\n", .{ text, 2 * loc.n, part.off })
         else
@@ -75,6 +103,16 @@ pub fn manySparc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, size: u32, ar
     _ = try l.blob(text, list.slice(), o);
     try l.copy(dst, t, size);
     return .{ .at = dst };
+}
+
+fn storeSparc(part: *const cabi.Part) []const u8 {
+    if (part.image) return "stx";
+    return switch (part.size) {
+        1 => "stb",
+        2 => "sth",
+        4 => "st",
+        else => "stx",
+    };
 }
 
 /// SPARC V9 has other names for what the library does with floats of 128 bits, and passes their

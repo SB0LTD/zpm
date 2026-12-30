@@ -1017,9 +1017,9 @@ pub const Lower = struct {
         if (t.complex and l.abi == .sparcv8 and l.repOf(l.u.types.node(ty).a) != .flt) return l.fail("complex numbers other than of float and double as arguments or results are not supported on this processor");
         if (l.u.types.kind(ty) == .vector) {
             t.aggregate = false;
-            if (l.m.cpu != null and !(l.m.arch == .x86 and t.size == 16)) return l.fail("vectors of this size as arguments or results are not supported yet on this processor");
-            // Those of a few bytes travel as an integer.
             const leaf = try l.m.work.take(cabi.Leaf, 1);
+            if (l.m.cpu) |c| return more_calls.vector(l, ty, t.size, t.alignment, is_result, c.vectors, leaf[0..1]);
+            // Those of a few bytes travel as an integer.
             leaf[0] = .{ .off = 0, .size = t.size, .kind = if (t.size <= 4) .int else .vector };
             t.leaves = leaf;
             return t;
@@ -1030,6 +1030,7 @@ pub const Lower = struct {
         if (list.len == 0) _ = try list.add(.{ .off = 0, .size = @min(t.size, 8), .kind = .int });
         t.leaves = list.slice();
         t.single = l.m.arch == .s390x and try l.isSingle(ty, t.size);
+        if (cabi.vectorStruct(l.abi, t)) return l.fail("a struct of vectors as an argument or result is not supported yet on this processor");
         return t;
     }
     /// A class whose only member, or only base, is a float or such a class, of the same size.
@@ -1116,7 +1117,10 @@ pub const Lower = struct {
                 }
             },
             .atomic => return l.leaves(list, unaligned, off, u.types.node(ty).a, deep),
-            .vector => try addLeaf(list, .{ .off = off, .size = @intCast(try l.sizeOf(ty)), .kind = .vector, .deep = deep }),
+            .vector => {
+                const size: u32 = @intCast(try l.sizeOf(ty));
+                try addLeaf(list, .{ .off = off, .size = size, .kind = if (size <= 4) .int else .vector, .deep = deep });
+            },
             .complex => {
                 const of = u.types.node(ty).a;
                 try l.leaves(list, unaligned, off, of, deep);
@@ -1288,9 +1292,11 @@ pub const Lower = struct {
                     }
                     const how = l.wordOf(part);
                     const w = if (how == .plain) partType(part.size, x.kind == .sse) else l.ptr;
-                    // High byte first, a narrow one is at the end of its word on the stack.
-                    const back = if (l.isBig() and !l.widens() and x.kind == .stack and !part.image and w.size() < word_) word_ - w.size() else 0;
-                    var v = try l.add(.{ .op = .param, .ty = w, .aux = shifted(placeOf(s, part.loc), back) });
+                    // High byte first, a narrow one is at the end of its word on the stack, and the
+                    // processors load words.
+                    const narrow = l.isBig() and !l.widens() and x.kind == .stack and !part.image and w.size() < word_;
+                    var v = try l.add(.{ .op = .param, .ty = if (narrow) l.ptr else w, .aux = placeOf(s, part.loc) });
+                    if (narrow) v = try l.conv(.trunc, w, l.ptr, v);
                     if (how == .low) v = try l.binc(.shl, w, v, 8 * (word_ - part.size));
                     // A few bytes too many of an odd size stay inside the slot.
                     try l.store(w, at(try l.slotRef(slot), part.off), v, false);
@@ -1674,8 +1680,8 @@ pub const Lower = struct {
     /// They are joined right behind the call.
     pub fn callManyFloats(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, rt: cabi.Type, args: []const [2]u32, o0: Blob, dst: Ref) Error!Value {
         const size = r.parts[0].size;
-        if (l.m.arch.isArm()) return l.callManyArm(sym, tgt, rt, args, o0, dst);
-        if (l.m.arch == .sparc64) return more_calls.manySparc(l, sym, tgt, r, rt.size, args, o0, dst);
+        if (l.m.arch.isArm()) return l.callManyArm(sym, tgt, r, rt, args, o0, dst);
+        if (l.m.arch == .sparc64 or l.m.arch == .sparc) return more_calls.manySparc(l, sym, tgt, r, rt.size, args, o0, dst);
         if (l.m.arch.isPpc()) return more_calls.floatsPpc(l, sym, tgt, r, args, o0, dst);
         if (l.m.arch != .aarch64) return l.fail("not supported yet: a call that returns more than two floats on this processor");
         var list: base.List([2]u32) = try .init(&l.m.work, args.len + 1);
@@ -1704,7 +1710,7 @@ pub const Lower = struct {
     }
 
     /// ARM of 32 bits: up to four of them, stored right behind the call.
-    fn callManyArm(l: *Lower, sym: u32, tgt: V, rt: cabi.Type, args: []const [2]u32, o0: Blob, dst: Ref) Error!Value {
+    fn callManyArm(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, rt: cabi.Type, args: []const [2]u32, o0: Blob, dst: Ref) Error!Value {
         var list: base.List([2]u32) = try .init(&l.m.work, args.len + 2);
         _ = try list.addAll(args);
         const jump = if (sym != none and l.m.syms.at(sym).kind == .direct) try l.format("\tbl {s}\n", .{l.m.syms.at(sym).text}) else blk: {
@@ -1717,6 +1723,14 @@ pub const Lower = struct {
         // Another function gives r4 back; nothing else may be in it.
         o.gp |= 1 << 4;
         _ = try list.add(.{ try l.addr(t), Loc.gp(4) });
+        if (@as(Loc, @bitCast(r.parts[0].loc)).kind == .gp) {
+            // The elements of a vector.
+            var text: []const u8 = jump;
+            for (r.slice()) |part| text = try l.format("{s}\t{s} r{d}, [r4, #{d}]\n", .{ text, if (part.size == 1) "strb" else if (part.size == 2) "strh" else "str", @as(Loc, @bitCast(part.loc)).n, part.off });
+            _ = try l.blob(text, list.slice(), o);
+            try l.copy(dst, t, rt.size);
+            return .{ .at = dst };
+        }
         _ = try l.blob(try l.format("{s}\tvstmia r4, {{d0-d{d}}}\n", .{ jump, (rt.size + 7) / 8 - 1 }), list.slice(), o);
         try l.copy(dst, t, rt.size);
         return .{ .at = dst };
