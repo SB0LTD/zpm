@@ -23,7 +23,7 @@ const S = struct {
     var hard_px: [MAX]u8 = undefined;
     var soft_px: [MAX]u8 = undefined;
     var fallback: [MAX]u8 = undefined;
-    var png: [(MAX + 1) << 20]u8 = undefined;
+    var png: [MAX + (1 << 20)]u8 = undefined;
 };
 
 /// Channel steps (of 255) two pictures may differ by: every layer under a
@@ -95,7 +95,54 @@ pub fn main() !void {
         if (frame == 1) try save(frame, "soft", try t.png(&S.png));
     }
     if (strays > 0) return error.PicturesDiffer;
+    try inSpace(w);
 }
+
+/// A scene through the shaders and in software. The edges are means of
+/// points that the card chooses, so a few pixels may differ.
+fn inSpace(w: anytype) !void {
+    var l = S.list.list();
+    try l.begin(w.width, w.height, w.scale);
+    for (0..40) |i| {
+        const k: f32 = @floatFromInt(i);
+        for (0..64) |e| {
+            const lit = (e * 7 + i * 13) % 31 == 0;
+            try l.beam(.box(.{ k * 2.5 - 50, @as(f32, @floatFromInt(e / 8)) * 0.5 + 2, @as(f32, @floatFromInt(e % 8)) * 0.5 - 2 }, .{ if (lit) 1.2 else 0.1, 0.3, 0.3 }, if (lit) .{ 0.6, 0.4, 1 } else .{ 0.3, 0.4, 0.6 }));
+            if (lit) l.beams[l.n_beams - 1].glow = 0.5;
+        }
+        try l.beam(.{ .a = .{ k * 2.5 - 50, 0, 0 }, .b = .{ k * 2.5 - 47.5, 0, 0 }, .high = 0.1, .deep = 0.1, .color = .{ 0.3, 0.7, 1 }, .glow = if (i % 5 == 0) 0.8 else 0 });
+    }
+    try l.scene(.{ .x = 20, .y = 20, .w = l.size().x - 40, .h = l.size().y - 60 }, 12, .{ .distance = 60, .yaw = -0.6, .pitch = 0.3 }, .{ 0.02, 0.025, 0.05, 1 }, 0.004);
+    try l.end();
+    var took: i64 = 0;
+    for (0..20) |i| {
+        const start = ticks();
+        try S.gl.render(&l, &S.images, &S.text.atlas, kit.glass.Theme.canvas);
+        glFinish();
+        if (i >= 10) took += ticks() - start;
+    }
+    const size = @as(usize, w.width) * w.height * 4;
+    try S.gl.readPixels(S.hard_px[0..size]);
+    const t = try kit.canvas_soft.Target.init(S.soft_px[0..size], w.width, w.height);
+    t.clear(kit.glass.Theme.canvas);
+    const start = ticks();
+    try kit.canvas_soft.render(&l, &S.images, &S.text.atlas, t);
+    const soft_took = ticks() - start;
+    var apart: usize = 0;
+    var sum: usize = 0;
+    for (S.hard_px[0..size], S.soft_px[0..size], 0..) |p, q, i| {
+        if (i % 4 == 3) continue;
+        const d: usize = if (p > q) p - q else q - p;
+        sum += d;
+        if (d > 24) apart += 1;
+    }
+    std.debug.print("in space: {d} beams, own room: {}, {d} us a frame, software {d} us; {d} values far apart, mean {d:.3}\n", .{ l.n_beams, S.gl.room.many != 0, @divTrunc(took, 10), soft_took, apart, @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(size / 4 * 3)) });
+    const g = try kit.canvas_soft.Target.init(S.hard_px[0..size], w.width, w.height);
+    try save(9, "gl", try g.png(&S.png));
+    try save(9, "soft", try t.png(&S.png));
+    if (apart > size / 400) return error.PicturesDiffer;
+}
+extern "opengl32" fn glFinish() callconv(.c) void;
 
 const Difference = struct { worst: u32, strays: usize };
 

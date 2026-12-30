@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const canvas = @import("canvas.sig");
+const space = canvas.space;
 const png_encode = @import("png_encode");
 
 const Rect = canvas.Rect;
@@ -66,6 +67,7 @@ pub fn render(l: *const canvas.List, images: *const canvas.Images, atlas: *const
                 const im = try images.get(cmd.image);
                 box(t, clip, cmd, 0, im);
             },
+            .scene => scene(t, clip, cmd, &l.scenes[cmd.first], l.beams),
             .shadow, .glow => box(t, clip, cmd, cmd.soft, null),
             else => box(t, clip, cmd, 0, null),
         }
@@ -341,6 +343,164 @@ fn glyph(t: Target, atlas: *const canvas.Atlas, clip: canvas.Clip, cmd: *const C
     }
 }
 
+// ── Things in space ─────────────────────────────────────────────────────────
+
+/// Points of a pixel that are looked at, as graphics cards have them.
+const spots = [4][2]f32{ .{ 0.375, 0.875 }, .{ 0.875, 0.625 }, .{ 0.125, 0.375 }, .{ 0.625, 0.125 } };
+const widest = 4096;
+const rows_at_once = 16;
+/// A strip of the picture: how far off each point is, and its colour.
+const Strip = struct {
+    var busy: std.atomic.Value(bool) = .init(false);
+    var depth: [widest * rows_at_once * 4]f32 = undefined;
+    var color: [widest * rows_at_once * 4][3]f32 = undefined;
+};
+const Window = struct { w: usize, h: f32, y0: usize, rows: usize };
+
+/// The scene alone into `out`, a picture of its own size, or over `t`.
+pub fn scene(t: Target, clip: canvas.Clip, cmd: *const Cmd, s: *const space.Scene, beams: []const space.Beam) void {
+    const w: usize = @intFromFloat(@min(cmd.box.w, widest));
+    const h: usize = @intFromFloat(cmd.box.h);
+    const left: i32 = @intFromFloat(cmd.box.x);
+    const top: i32 = @intFromFloat(cmd.box.y);
+    const seen = area(t.width, t.height, clip, cmd.box, 0);
+    if (seen.x1 <= seen.x0 or seen.y1 <= seen.y0) return;
+    while (Strip.busy.swap(true, .acquire)) std.atomic.spinLoopHint();
+    defer Strip.busy.store(false, .release);
+    var y0: usize = @intCast(@max(0, seen.y0 - top));
+    const y1: usize = @intCast(@max(0, seen.y1 - top));
+    while (y0 < y1) : (y0 += rows_at_once) {
+        const part: Window = .{ .w = w, .h = @floatFromInt(h), .y0 = y0, .rows = @min(rows_at_once, y1 - y0) };
+        const n = w * part.rows * 4;
+        @memset(Strip.depth[0..n], 1);
+        @memset(Strip.color[0..n], s.ground);
+        const mine = beams[s.first..][0..s.count];
+        for (mine) |*b| {
+            if (!touches(s, b, part)) continue;
+            var f: [3]space.Face = undefined;
+            for (f[0..space.faces(s, b, &f)]) |*one| face(part, one);
+        }
+        for (mine) |*b| {
+            if (b.glow <= 0 or !touches(s, b, part)) continue;
+            if (space.halo(s, b, @floatFromInt(w), part.h)) |x| light(part, &x);
+        }
+        for (0..part.rows) |row| {
+            const y = top + @as(i32, @intCast(y0 + row));
+            var x = seen.x0;
+            while (x < seen.x1) : (x += 1) {
+                const at = (row * w + @min(w - 1, @as(usize, @intCast(x - left)))) * 4;
+                var sum: V4 = .{ 0, 0, 0, 4 };
+                for (Strip.color[at..][0..4]) |c| sum += V4{ @min(c[0], 1), @min(c[1], 1), @min(c[2], 1), 0 };
+                const px = @as(f32, @floatFromInt(x)) + 0.5;
+                const py = @as(f32, @floatFromInt(y)) + 0.5;
+                const cov = cover(px, py, cmd.box, cmd.radii) * clipCover(clip, px, py) * cmd.alpha;
+                if (cov > 0) blend(t, x, y, scaled(sum, cov / 4), 0);
+            }
+        }
+    }
+}
+
+/// Whether a beam can reach into the strip: by the ball around it.
+fn touches(s: *const space.Scene, b: *const space.Beam, part: Window) bool {
+    const mid: space.Vec3 = .{ (b.a[0] + b.b[0]) / 2, (b.a[1] + b.b[1]) / 2, (b.a[2] + b.b[2]) / 2 };
+    const d: space.Vec3 = .{ b.a[0] - mid[0], b.a[1] - mid[1], b.a[2] - mid[2] };
+    const r = @sqrt(space.dot(d, d)) + b.high + b.deep + b.glow;
+    const c = s.view.clip(mid);
+    if (c[3] + r < space.Camera.near) return false;
+    if (c[3] - r < space.Camera.near) return true;
+    // (the farthest a ball can show from its middle, and a little more)
+    const reach = r * 3.2 / (c[3] - r) * part.h / 2 + 1;
+    const y = (1 - c[1] / c[3]) / 2 * part.h;
+    const y0: f32 = @floatFromInt(part.y0);
+    const y1: f32 = @floatFromInt(part.y0 + part.rows);
+    return y + reach >= y0 and y - reach <= y1;
+}
+
+const Corner = struct { x: f32, y: f32, z: f32, k: f32, c: [3]f32 };
+
+fn face(part: Window, f: *const space.Face) void {
+    // Cut off what is nearer than the camera sees.
+    var p: [5]Corner = undefined;
+    var n: usize = 0;
+    for (0..4) |i| {
+        const j = (i + 1) % 4;
+        const a = f.p[i];
+        const b = f.p[j];
+        const da = a[2] + a[3];
+        const db = b[2] + b[3];
+        if (da > 0) {
+            p[n] = corner(part, a, f.c[i]);
+            n += 1;
+        }
+        if ((da > 0) != (db > 0) and n < p.len) {
+            const k = da / (da - db);
+            var q: space.Vec4 = undefined;
+            for (&q, a, b) |*o, u, v| o.* = u + (v - u) * k;
+            var c: space.Vec3 = undefined;
+            for (&c, f.c[i], f.c[j]) |*o, u, v| o.* = u + (v - u) * k;
+            p[n] = corner(part, q, c);
+            n += 1;
+        }
+    }
+    if (n < 3) return;
+    for (1..n - 1) |i| corners(part, p[0], p[i], p[i + 1]);
+}
+fn corner(part: Window, p: space.Vec4, c: space.Vec3) Corner {
+    const k = 1 / @max(p[3], 1e-6);
+    return .{ .x = (p[0] * k + 1) / 2 * @as(f32, @floatFromInt(part.w)), .y = (1 - p[1] * k) / 2 * part.h, .z = p[2] * k, .k = k, .c = .{ c[0] * k, c[1] * k, c[2] * k } };
+}
+fn span(lo: f32, hi: f32, from: usize, to: usize) [2]usize {
+    const a: f32 = @floatFromInt(from);
+    const b: f32 = @floatFromInt(to);
+    return .{ @intFromFloat(std.math.clamp(@floor(lo), a, b)), @intFromFloat(std.math.clamp(@ceil(hi), a, b)) };
+}
+fn corners(part: Window, a: Corner, b: Corner, c: Corner) void {
+    const twice = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    if (@abs(twice) < 1e-6) return;
+    const xs = span(@min(a.x, @min(b.x, c.x)), @max(a.x, @max(b.x, c.x)), 0, part.w);
+    const ys = span(@min(a.y, @min(b.y, c.y)), @max(a.y, @max(b.y, c.y)), part.y0, part.y0 + part.rows);
+    for (ys[0]..ys[1]) |y| for (xs[0]..xs[1]) |x| for (spots, 0..) |spot, i| {
+        const px = @as(f32, @floatFromInt(x)) + spot[0];
+        const py = @as(f32, @floatFromInt(y)) + spot[1];
+        const u = ((b.x - px) * (c.y - py) - (b.y - py) * (c.x - px)) / twice;
+        const v = ((c.x - px) * (a.y - py) - (c.y - py) * (a.x - px)) / twice;
+        const q = 1 - u - v;
+        if (u < 0 or v < 0 or q < 0) continue;
+        const z = a.z * u + b.z * v + c.z * q;
+        const at = ((y - part.y0) * part.w + x) * 4 + i;
+        if (z >= Strip.depth[at] or z < -1) continue;
+        Strip.depth[at] = z;
+        const k = 1 / (a.k * u + b.k * v + c.k * q);
+        for (&Strip.color[at], a.c, b.c, c.c) |*o, l, m, r| o.* = (l * u + m * v + r * q) * k;
+    };
+}
+fn light(part: Window, x: *const space.Halo) void {
+    var p: [4]Corner = undefined;
+    for (&p, x.p) |*o, q| o.* = corner(part, q, .{ 0, 0, 0 });
+    const xs = span(@min(@min(p[0].x, p[1].x), @min(p[2].x, p[3].x)), @max(@max(p[0].x, p[1].x), @max(p[2].x, p[3].x)), 0, part.w);
+    const ys = span(@min(@min(p[0].y, p[1].y), @min(p[2].y, p[3].y)), @max(@max(p[0].y, p[1].y), @max(p[2].y, p[3].y)), part.y0, part.y0 + part.rows);
+    const wide = x.long + 2 * x.reach;
+    const ax = (p[1].x - p[0].x) / wide;
+    const ay = (p[1].y - p[0].y) / wide;
+    for (ys[0]..ys[1]) |y| for (xs[0]..xs[1]) |at_x| {
+        // (one value for a pixel, as the card has it)
+        const mx = @as(f32, @floatFromInt(at_x)) + 0.5 - p[0].x;
+        const my = @as(f32, @floatFromInt(y)) + 0.5 - p[0].y;
+        const along = mx * ax + my * ay - x.reach;
+        const side = @abs(my * ax - mx * ay) - x.reach;
+        const out = @max(@max(-along, along - x.long), 0);
+        const away = @sqrt(out * out + side * side);
+        // (`side` counts from the edge of the strip, its middle is `reach` off)
+        const k = clamp01(1 - away / x.reach);
+        if (k <= 0) continue;
+        const z = p[0].z + (p[1].z - p[0].z) * clamp01((along + x.reach) / wide);
+        const first = ((y - part.y0) * part.w + at_x) * 4;
+        for (Strip.depth[first..][0..4], Strip.color[first..][0..4]) |d, *o| if (z < d) {
+            for (o, x.c) |*v, c| v.* += c * k * k;
+        };
+    };
+}
+
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
@@ -400,6 +560,31 @@ test "an outline leaves its inside alone; a shadow its caster" {
     try testing.expectEqual(@as(u8, 255), t.at(18, 4)[0]);
     try testing.expect(t.at(18, 25)[0] > 60);
     try testing.expect(t.at(4, 4)[0] < 80);
+}
+
+test "in a scene the near thing hides the far one, and light reaches past its beam" {
+    var l = S.st.list();
+    const t = try begin(&l);
+    try l.beam(.box(.{ 0, 0, 0 }, .{ 4, 4, 0.1 }, .{ 0, 1, 0 }));
+    try l.beam(.box(.{ 0, 0, -3 }, .{ 8, 8, 0.1 }, .{ 1, 0, 0 }));
+    try l.scene(Rect.init(5, 5, 30, 20), 0, .{ .distance = 20 }, .{ 0, 0, 1, 1 }, 0);
+    try render(&l, &S.images, &S.atlas, t);
+    try testing.expectEqual(@as(u8, 0), t.at(20, 15)[0]);
+    try testing.expect(t.at(20, 15)[1] > 200);
+    try testing.expect(t.at(20, 11)[0] > 150 and t.at(20, 11)[1] == 0);
+    try testing.expectEqual([4]u8{ 0, 0, 255, 255 }, t.at(6, 6));
+    try testing.expectEqual([4]u8{ 0, 0, 0, 255 }, t.at(3, 15));
+    // A second scene has only its own beams.
+    try l.begin(40, 30, 1);
+    try l.beam(.box(.{ 0, 0, 0 }, .{ 9, 9, 9 }, .{ 1, 1, 1 }));
+    try l.scene(Rect.init(0, 0, 5, 5), 0, .{ .distance = 20 }, black, 0);
+    try l.beam(.{ .a = .{ -1, 0, 0 }, .b = .{ 1, 0, 0 }, .high = 1, .deep = 1, .color = .{ 1, 1, 1 }, .glow = 3 });
+    try l.scene(Rect.init(5, 5, 30, 20), 0, .{ .distance = 20 }, black, 0);
+    try render(&l, &S.images, &S.atlas, t);
+    try testing.expect(@max(t.at(20, 15)[0], t.at(20, 14)[0]) > 120);
+    try testing.expect(t.at(20, 17)[0] > 20 and t.at(20, 17)[0] < 200);
+    try testing.expectEqual(@as(u8, 0), t.at(8, 7)[0]);
+    try testing.expectEqual(@as(usize, 1), l.scenes[1].count);
 }
 
 test "an image is sampled where it belongs; a stale glyph is an error" {

@@ -13,6 +13,7 @@
 //! What lies wholly outside the clip is not recorded.
 
 const std = @import("std");
+pub const space = @import("canvas_scene.sig");
 
 /// render/materials' colour: r, g, b, a from 0 to 1, straight alpha.
 pub const Color = [4]f32;
@@ -139,6 +140,9 @@ pub const Kind = enum(u8) {
     image = 7,
     /// glyphs[first..][0..count]: masks in c0, colour glyphs with c0's alpha.
     glyphs = 8,
+    /// scenes[first], drawn into the box as a picture of its own that hides
+    /// what is under it, within cover(box, radii). See canvas_scene.sig.
+    scene = 9,
 };
 
 pub const Cmd = struct {
@@ -199,7 +203,7 @@ const LIMIT: f32 = 1_000_000;
 
 /// The arrays a list records into. `Storage(.{})` is what one window needs;
 /// keep it in static storage.
-pub const Caps = struct { cmds: usize = 16384, glyphs: usize = 65536, points: usize = 32768, clips: usize = 2048, islands: usize = 4096 };
+pub const Caps = struct { cmds: usize = 16384, glyphs: usize = 65536, points: usize = 32768, clips: usize = 2048, islands: usize = 4096, beams: usize = 20480, scenes: usize = 4 };
 
 pub fn Storage(comptime caps: Caps) type {
     return struct {
@@ -208,10 +212,12 @@ pub fn Storage(comptime caps: Caps) type {
         points: [caps.points]Vec2 = undefined,
         clips: [caps.clips]Clip = undefined,
         islands: [caps.islands][2]f32 = undefined,
+        beams: [caps.beams]space.Beam = undefined,
+        scenes: [caps.scenes]space.Scene = undefined,
 
         /// A list over this storage; call `begin` on it before drawing.
         pub fn list(s: *@This()) List {
-            return .{ .cmds = &s.cmds, .glyphs = &s.glyphs, .points = &s.points, .clips = &s.clips, .islands = &s.islands };
+            return .{ .cmds = &s.cmds, .glyphs = &s.glyphs, .points = &s.points, .clips = &s.clips, .islands = &s.islands, .beams = &s.beams, .scenes = &s.scenes };
         }
     };
 }
@@ -224,6 +230,10 @@ pub const List = struct {
     /// From where to where each island reaches, in device pixels.
     islands: [][2]f32 = &.{},
     n_islands: usize = 0,
+    beams: []space.Beam = &.{},
+    scenes: []space.Scene = &.{},
+    n_beams: usize = 0,
+    n_scenes: usize = 0,
     /// The one that is drawn on now; 0: none.
     island: u16 = 0,
     /// It will be turned round (left to right) when it is finished: for
@@ -255,6 +265,8 @@ pub const List = struct {
         l.n_glyphs = 0;
         l.n_points = 0;
         l.n_clips = 0;
+        l.n_beams = 0;
+        l.n_scenes = 0;
         // (number 0 stands for no island)
         l.n_islands = 0;
         l.island = 0;
@@ -334,7 +346,7 @@ pub const List = struct {
                     .polyline, .triangle => for (l.points[c.first..][0..if (c.kind == .triangle) 3 else c.count]) |*p| {
                         p.x += by;
                     },
-                    .image => {},
+                    .image, .scene => {},
                     else => {
                         c.axis[0] += by;
                         c.axis[2] += by;
@@ -350,7 +362,7 @@ pub const List = struct {
                     p.x = wide - p.x;
                 },
                 // (a part of the picture, not a place)
-                .image => {},
+                .image, .scene => {},
                 // The box that throws it: from left to right again.
                 .shadow => {
                     const x0 = c.axis[0];
@@ -598,6 +610,33 @@ pub const List = struct {
             pts[i] = .{ .x = cx + @cos(t) * radius, .y = cy + @sin(t) * radius };
         }
         return l.polyline(pts[0 .. steps + 1], width, c);
+    }
+
+    /// One more beam of the scene that is drawn next.
+    pub fn beam(l: *List, b: space.Beam) Error!void {
+        if (l.n_beams == l.beams.len) return l.full();
+        l.beams[l.n_beams] = b;
+        l.n_beams += 1;
+    }
+
+    /// All beams since the last scene, as `camera` sees them in `r`, on the
+    /// colour `ground`. Its left and right stay in every language.
+    pub fn scene(l: *List, r: Rect, radius: f32, camera: space.Camera, ground: Color, fog: f32) Error!void {
+        const first = if (l.n_scenes == 0) 0 else l.scenes[l.n_scenes - 1].first + l.scenes[l.n_scenes - 1].count;
+        if (l.n_scenes == l.scenes.len) return l.full();
+        const b = snapBox(l.dev(r));
+        if (b.w < 1 or b.h < 1) {
+            l.n_beams = first;
+            return;
+        }
+        const before = l.n_cmds;
+        try l.add(.{ .kind = .scene, .alpha = 0, .clip = 0, .box = b, .radii = l.devRadii(same(radius), b), .c0 = .{ 1, 1, 1, 1 }, .first = @intCast(l.n_scenes) }, 0);
+        if (l.n_cmds == before) {
+            l.n_beams = first;
+            return;
+        }
+        l.scenes[l.n_scenes] = .{ .view = camera.view(b.w, b.h), .ground = ground[0..3].*, .fog = fog, .first = first, .count = @intCast(l.n_beams - first) };
+        l.n_scenes += 1;
     }
 
     pub fn triangle(l: *List, a: Vec2, b: Vec2, c: Vec2, color: Color) Error!void {

@@ -10,6 +10,7 @@
 const std = @import("std");
 const canvas = @import("canvas.sig");
 const soft = @import("canvas_soft.sig");
+const space = canvas.space;
 const gl = @import("gl");
 
 const Cmd = canvas.Cmd;
@@ -44,6 +45,21 @@ const ATTRIBUTES = [_][*:0]const u8{ "a_pos", "a_box", "a_radii", "a_c0", "a_c1"
 
 const QUADS = 2048;
 
+/// Of a side of a beam, or of the light round one.
+const Spot = extern struct {
+    /// In clip space.
+    p: V4,
+    c: V4,
+    /// Along and across the light, its length and its reach (0: a side).
+    at: V4,
+};
+const SPOT_ATTRIBUTES = [_][*:0]const u8{ "a_p", "a_c", "a_at" };
+const SIDES = 2048;
+
+/// Where scenes are drawn before they are put into the window: several
+/// points of each pixel, then their mean in a texture.
+const Room = struct { w: i32 = 0, h: i32 = 0, many: u32 = 0, color: u32 = 0, depth: u32 = 0, one: u32 = 0, texture: u32 = 0 };
+
 const Texture = struct { name: u32 = 0, w: u32 = 0, h: u32 = 0, gen: u16 = 0, version: u32 = 0 };
 
 pub const Backend = struct {
@@ -55,6 +71,12 @@ pub const Backend = struct {
     max_texture: i32,
     vertices: [QUADS * 4]Vertex,
     n: usize,
+    /// For scenes; without `rooms` or `lamp` they are drawn in software.
+    rooms: ?Rooms,
+    lamp: u32,
+    room: Room,
+    spots: [SIDES * 4]Spot,
+    n_spots: usize,
     bound: u32,
     width: u32,
     height: u32,
@@ -82,6 +104,10 @@ pub const Backend = struct {
         b.pages = @splat(.{});
         b.textures = @splat(.{});
         b.n = 0;
+        b.rooms = null;
+        b.lamp = 0;
+        b.room = .{};
+        b.n_spots = 0;
         b.bound = 0;
         b.width = 0;
         b.height = 0;
@@ -93,16 +119,19 @@ pub const Backend = struct {
         b.log_len = 0;
         b.max_texture = 0;
         glGetIntegerv(0x0D33, @ptrCast(&b.max_texture));
-        b.f = Functions.load() orelse return;
+        b.f = found(Functions) orelse return;
         for ([_][2][]const u8{ .{ head130v, head130f }, .{ head120v, head120f } }) |heads| {
-            b.program = b.build(heads[0], heads[1]);
-            if (b.program != 0) break;
+            b.program = b.build(heads[0], vertex_body, heads[1], fragment_body, &ATTRIBUTES);
+            if (b.program == 0) continue;
+            b.lamp = b.build(heads[0], spot_vertex, heads[1], spot_fragment, &SPOT_ATTRIBUTES);
+            break;
         }
         if (b.program == 0) return;
         b.u_size = b.f.glGetUniformLocation(b.program, "u_size");
         b.f.glUseProgram(b.program);
         b.f.glUniform1i(b.f.glGetUniformLocation(b.program, "u_tex"), 0);
         b.f.glUseProgram(0);
+        b.rooms = found(Rooms);
     }
 
     pub fn accelerated(b: *const Backend) bool {
@@ -119,14 +148,17 @@ pub const Backend = struct {
             if (t.name != 0) gl.glDeleteTextures(1, &t.name);
             t.* = .{};
         }
+        b.leaveRoom();
+        if (b.lamp != 0) b.f.glDeleteProgram(b.lamp);
+        b.lamp = 0;
         if (b.program != 0) b.f.glDeleteProgram(b.program);
         b.program = 0;
     }
 
-    fn build(b: *Backend, vertex_head: []const u8, fragment_head: []const u8) u32 {
+    fn build(b: *Backend, vertex_head: []const u8, vertex: []const u8, fragment_head: []const u8, fragment: []const u8, names: []const [*:0]const u8) u32 {
         const f = &b.f;
-        const v = b.shader(0x8B31, vertex_head, vertex_body);
-        const p = b.shader(0x8B30, fragment_head, fragment_body);
+        const v = b.shader(0x8B31, vertex_head, vertex);
+        const p = b.shader(0x8B30, fragment_head, fragment);
         defer {
             if (v != 0) f.glDeleteShader(v);
             if (p != 0) f.glDeleteShader(p);
@@ -135,7 +167,7 @@ pub const Backend = struct {
         const program = f.glCreateProgram();
         f.glAttachShader(program, v);
         f.glAttachShader(program, p);
-        for (ATTRIBUTES, 0..) |name, i| f.glBindAttribLocation(program, @intCast(i), name);
+        for (names, 0..) |name, i| f.glBindAttribLocation(program, @intCast(i), name);
         f.glLinkProgram(program);
         var ok: i32 = 0;
         f.glGetProgramiv(program, 0x8B82, &ok);
@@ -196,13 +228,8 @@ pub const Backend = struct {
         }
         gl.glEnable(gl.BLEND);
         gl.glBlendFunc(1, gl.ONE_MINUS_SRC_ALPHA);
-        f.glUseProgram(b.program);
-        f.glUniform2f(b.u_size, @floatFromInt(l.width), @floatFromInt(l.height));
         f.glBindBuffer(0x8892, 0);
-        for (0..ATTRIBUTES.len) |i| {
-            f.glEnableVertexAttribArray(@intCast(i));
-            f.glVertexAttribPointer(@intCast(i), 4, 0x1406, 0, @sizeOf(Vertex), @as([*]const u8, @ptrCast(&b.vertices)) + i * 16);
-        }
+        b.forQuads();
         defer {
             for (0..ATTRIBUTES.len) |i| f.glDisableVertexAttribArray(@intCast(i));
             f.glUseProgram(0);
@@ -252,6 +279,169 @@ pub const Backend = struct {
             const z = out[(b.height - 1 - y) * row ..][0..row];
             for (a, z) |*p, *q| std.mem.swap(u8, p, q);
         }
+    }
+
+    fn forQuads(b: *Backend) void {
+        const f = &b.f;
+        f.glUseProgram(b.program);
+        f.glUniform2f(b.u_size, @floatFromInt(b.width), @floatFromInt(b.height));
+        for (0..ATTRIBUTES.len) |i| {
+            f.glEnableVertexAttribArray(@intCast(i));
+            f.glVertexAttribPointer(@intCast(i), 4, 0x1406, 0, @sizeOf(Vertex), @as([*]const u8, @ptrCast(&b.vertices)) + i * 16);
+        }
+    }
+
+    // ── Things in space ─────────────────────────────────────────────────────
+
+    fn leaveRoom(b: *Backend) void {
+        const f = b.rooms orelse return;
+        const r = &b.room;
+        if (r.many != 0) f.glDeleteFramebuffers(1, &r.many);
+        if (r.one != 0) f.glDeleteFramebuffers(1, &r.one);
+        if (r.color != 0) f.glDeleteRenderbuffers(1, &r.color);
+        if (r.depth != 0) f.glDeleteRenderbuffers(1, &r.depth);
+        if (r.texture != 0) gl.glDeleteTextures(1, &r.texture);
+        r.* = .{};
+    }
+
+    /// False: this card can not draw scenes of this size.
+    fn enterRoom(b: *Backend, w: i32, h: i32) bool {
+        const f = b.rooms orelse return false;
+        if (b.lamp == 0 or w > b.max_texture or h > b.max_texture) return false;
+        const r = &b.room;
+        if (r.many != 0 and r.w == w and r.h == h) {
+            f.glBindFramebuffer(0x8D40, r.many);
+            return true;
+        }
+        b.leaveRoom();
+        r.w = w;
+        r.h = h;
+        var most: i32 = 0;
+        glGetIntegerv(0x8D57, @ptrCast(&most));
+        const each = std.math.clamp(most, 0, 4);
+        r.texture = newTexture();
+        gl.glTexImage2D(gl.TEXTURE_2D, 0, 0x8058, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        f.glGenFramebuffers(1, &r.one);
+        f.glBindFramebuffer(0x8D40, r.one);
+        f.glFramebufferTexture2D(0x8D40, 0x8CE0, gl.TEXTURE_2D, r.texture, 0);
+        const first = f.glCheckFramebufferStatus(0x8D40) == 0x8CD5;
+        f.glGenFramebuffers(1, &r.many);
+        f.glBindFramebuffer(0x8D40, r.many);
+        f.glGenRenderbuffers(1, &r.color);
+        f.glBindRenderbuffer(0x8D41, r.color);
+        f.glRenderbufferStorageMultisample(0x8D41, each, 0x8058, w, h);
+        f.glFramebufferRenderbuffer(0x8D40, 0x8CE0, 0x8D41, r.color);
+        f.glGenRenderbuffers(1, &r.depth);
+        f.glBindRenderbuffer(0x8D41, r.depth);
+        f.glRenderbufferStorageMultisample(0x8D41, each, 0x81A6, w, h);
+        f.glFramebufferRenderbuffer(0x8D40, 0x8D00, 0x8D41, r.depth);
+        f.glBindRenderbuffer(0x8D41, 0);
+        if (first and f.glCheckFramebufferStatus(0x8D40) == 0x8CD5 and glGetError() == 0) return true;
+        f.glBindFramebuffer(0x8D40, 0);
+        b.leaveRoom();
+        // (it would fail for every frame)
+        b.rooms = null;
+        return false;
+    }
+
+    fn scene(b: *Backend, l: *const canvas.List, cmd: *const Cmd, v_: Vertex) Error!void {
+        const s = &l.scenes[cmd.first];
+        const w: i32 = @intFromFloat(cmd.box.w);
+        const h: i32 = @intFromFloat(cmd.box.h);
+        b.flush();
+        b.bound = 0;
+        if (!b.enterRoom(w, h)) return b.softScene(l, cmd, s, v_);
+        const rooms = b.rooms.?;
+        const f = &b.f;
+        gl.glViewport(0, 0, w, h);
+        gl.glClearColor(s.ground[0], s.ground[1], s.ground[2], 1);
+        gl.glDisable(gl.BLEND);
+        gl.glEnable(gl.DEPTH_TEST);
+        glDepthFunc(0x0201);
+        glDepthMask(1);
+        gl.glClear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        f.glUseProgram(b.lamp);
+        for (0..ATTRIBUTES.len) |i| f.glDisableVertexAttribArray(@intCast(i));
+        for (0..SPOT_ATTRIBUTES.len) |i| {
+            f.glEnableVertexAttribArray(@intCast(i));
+            f.glVertexAttribPointer(@intCast(i), 4, 0x1406, 0, @sizeOf(Spot), @as([*]const u8, @ptrCast(&b.spots)) + i * 16);
+        }
+        const mine = l.beams[s.first..][0..s.count];
+        for (mine) |*one| {
+            var sides: [3]space.Face = undefined;
+            for (sides[0..space.faces(s, one, &sides)]) |*side| {
+                const out = b.fourSpots();
+                for (out, side.p, side.c) |*o, p, c| o.* = .{ .p = p, .c = .{ c[0], c[1], c[2], 1 }, .at = .{ 0, 0, 0, 0 } };
+            }
+        }
+        b.flushSpots();
+        // The light is added, and hidden by what is in front of it.
+        glDepthMask(0);
+        gl.glEnable(gl.BLEND);
+        for (mine) |*one| {
+            const x = space.halo(s, one, cmd.box.w, cmd.box.h) orelse continue;
+            const out = b.fourSpots();
+            for (out, x.p, x.at) |*o, p, at| o.* = .{ .p = p, .c = .{ x.c[0], x.c[1], x.c[2], 0 }, .at = .{ at[0], at[1], x.long, x.reach } };
+        }
+        b.flushSpots();
+        glDepthMask(1);
+        gl.glDisable(gl.DEPTH_TEST);
+        rooms.glBindFramebuffer(0x8CA9, b.room.one);
+        rooms.glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, 0x2600);
+        rooms.glBindFramebuffer(0x8D40, 0);
+        gl.glViewport(0, 0, @intCast(b.width), @intCast(b.height));
+        b.forQuads();
+        // (its first row is the lowest one)
+        b.picture(cmd, b.room.texture, .{ 0, 1, 1, 0 }, v_, l);
+    }
+
+    fn picture(b: *Backend, cmd: *const Cmd, texture: u32, part: V4, v_: Vertex, l: *const canvas.List) void {
+        var v = v_;
+        v.pos[2] = @floatFromInt(@intFromEnum(canvas.Kind.image));
+        v.axis = part;
+        v.c1 = .{ cmd.box.w, cmd.box.h, 1, 0 };
+        v.param[3] = 0;
+        b.use(texture);
+        b.quad(soft.area(b.width, b.height, l.clips[cmd.clip], cmd.box, 1), v);
+        b.flush();
+        b.bound = 0;
+    }
+
+    /// Drawn on the processor and shown as a picture.
+    fn softScene(b: *Backend, l: *const canvas.List, cmd: *const Cmd, s: *const space.Scene, v: Vertex) Error!void {
+        const w: u32 = @intFromFloat(cmd.box.w);
+        const h: u32 = @intFromFloat(cmd.box.h);
+        const need = @as(usize, w) * h * 4;
+        if (b.fallback.len < need) if (b.more) |ask| {
+            b.fallback = ask();
+        };
+        if (b.fallback.len < need) return error.NoShaders;
+        const t = try soft.Target.init(b.fallback[0..need], w, h);
+        t.clear(.{ 0, 0, 0, 1 });
+        var alone = cmd.*;
+        alone.box.x = 0;
+        alone.box.y = 0;
+        alone.radii = @splat(0);
+        alone.alpha = 1;
+        soft.scene(t, .{ .x0 = 0, .y0 = 0, .x1 = @intCast(w), .y1 = @intCast(h) }, &alone, s, l.beams);
+        const name = newTexture();
+        defer gl.glDeleteTextures(1, &name);
+        gl.glPixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        gl.glTexImage2D(gl.TEXTURE_2D, 0, 0x8058, @intCast(w), @intCast(h), 0, gl.RGBA, gl.UNSIGNED_BYTE, t.pixels.ptr);
+        b.picture(cmd, name, .{ 0, 0, 1, 1 }, v, l);
+    }
+
+    fn fourSpots(b: *Backend) *[4]Spot {
+        if (b.n_spots == SIDES) b.flushSpots();
+        b.n_spots += 1;
+        return b.spots[(b.n_spots - 1) * 4 ..][0..4];
+    }
+    fn flushSpots(b: *Backend) void {
+        if (b.n_spots == 0) return;
+        glDrawArrays(gl.QUADS, 0, @intCast(b.n_spots * 4));
+        b.draws += 1;
+        b.quads += @intCast(b.n_spots);
+        b.n_spots = 0;
     }
 
     // ── Textures ────────────────────────────────────────────────────────────
@@ -358,6 +548,7 @@ pub const Backend = struct {
                 v.c1 = .{ @floatFromInt(im.w), @floatFromInt(im.h), @floatFromInt(@intFromBool(im.premultiplied)), 0 };
                 b.quad(soft.area(b.width, b.height, clip, cmd.box, 1), v);
             },
+            .scene => try b.scene(l, cmd, v),
             .shadow, .glow => b.quad(soft.area(b.width, b.height, clip, cmd.box, cmd.soft + 1), v),
             else => b.quad(soft.area(b.width, b.height, clip, cmd.box, 1), v),
         }
@@ -400,11 +591,13 @@ const head130v =
     \\#version 130
     \\#define IN in
     \\#define PASS flat out
+    \\#define MOVE out
     \\
 ;
 const head130f =
     \\#version 130
     \\#define PASS flat in
+    \\#define MOVE in
     \\#define SAMPLE texture
     \\#define OUT color
     \\out vec4 color;
@@ -414,11 +607,13 @@ const head120v =
     \\#version 120
     \\#define IN attribute
     \\#define PASS varying
+    \\#define MOVE varying
     \\
 ;
 const head120f =
     \\#version 120
     \\#define PASS varying
+    \\#define MOVE varying
     \\#define SAMPLE texture2D
     \\#define OUT gl_FragColor
     \\
@@ -533,12 +728,33 @@ const fragment_body =
     \\
 ;
 
+const spot_vertex =
+    \\IN vec4 a_p, a_c, a_at;
+    \\MOVE vec4 v_c, v_at;
+    \\void main() { v_c = a_c; v_at = a_at; gl_Position = a_p; }
+    \\
+;
+const spot_fragment =
+    \\MOVE vec4 v_c, v_at;
+    \\void main() {
+    \\  vec4 c = v_c;
+    \\  if (v_at.w > 0.0) {
+    \\    float k = clamp(1.0 - length(vec2(max(max(-v_at.x, v_at.x - v_at.z), 0.0), v_at.y)) / v_at.w, 0.0, 1.0);
+    \\    c = vec4(v_c.rgb * (k * k), 0.0);
+    \\  }
+    \\  OUT = c;
+    \\}
+    \\
+;
+
 // ── OpenGL beyond gl.sig ────────────────────────────────────────────────────
 
 extern "opengl32" fn glGetError() callconv(.c) u32;
 extern "opengl32" fn glGetIntegerv(u32, *i32) callconv(.c) void;
 extern "opengl32" fn glTexSubImage2D(u32, i32, i32, i32, i32, i32, u32, u32, ?*const anyopaque) callconv(.c) void;
 extern "opengl32" fn glDrawArrays(u32, i32, i32) callconv(.c) void;
+extern "opengl32" fn glDepthFunc(u32) callconv(.c) void;
+extern "opengl32" fn glDepthMask(u8) callconv(.c) void;
 extern "opengl32" fn glDrawPixels(i32, i32, u32, u32, ?*const anyopaque) callconv(.c) void;
 extern "opengl32" fn glRasterPos2f(f32, f32) callconv(.c) void;
 extern "opengl32" fn glPixelZoom(f32, f32) callconv(.c) void;
@@ -568,15 +784,30 @@ const Functions = struct {
     glEnableVertexAttribArray: *const fn (u32) callconv(.c) void,
     glDisableVertexAttribArray: *const fn (u32) callconv(.c) void,
     glVertexAttribPointer: *const fn (u32, i32, u32, u8, i32, ?*const anyopaque) callconv(.c) void,
-
-    fn load() ?Functions {
-        var f: Functions = undefined;
-        inline for (@typeInfo(Functions).@"struct".field_names) |name| {
-            const p = wglGetProcAddress(name) orelse return null;
-            // (some drivers answer with small numbers instead of null)
-            if (@intFromPtr(p) <= 3 or @intFromPtr(p) == std.math.maxInt(usize)) return null;
-            @field(f, name) = @ptrCast(@alignCast(p));
-        }
-        return f;
-    }
 };
+
+/// OpenGL 3: drawing into a picture.
+const Rooms = struct {
+    glGenFramebuffers: *const fn (i32, *u32) callconv(.c) void,
+    glDeleteFramebuffers: *const fn (i32, *const u32) callconv(.c) void,
+    glBindFramebuffer: *const fn (u32, u32) callconv(.c) void,
+    glCheckFramebufferStatus: *const fn (u32) callconv(.c) u32,
+    glFramebufferTexture2D: *const fn (u32, u32, u32, u32, i32) callconv(.c) void,
+    glFramebufferRenderbuffer: *const fn (u32, u32, u32, u32) callconv(.c) void,
+    glGenRenderbuffers: *const fn (i32, *u32) callconv(.c) void,
+    glDeleteRenderbuffers: *const fn (i32, *const u32) callconv(.c) void,
+    glBindRenderbuffer: *const fn (u32, u32) callconv(.c) void,
+    glRenderbufferStorageMultisample: *const fn (u32, i32, u32, i32, i32) callconv(.c) void,
+    glBlitFramebuffer: *const fn (i32, i32, i32, i32, i32, i32, i32, i32, u32, u32) callconv(.c) void,
+};
+
+fn found(comptime Set: type) ?Set {
+    var f: Set = undefined;
+    inline for (@typeInfo(Set).@"struct".field_names) |name| {
+        const p = wglGetProcAddress(name) orelse return null;
+        // (some drivers answer with small numbers instead of null)
+        if (@intFromPtr(p) <= 3 or @intFromPtr(p) == std.math.maxInt(usize)) return null;
+        @field(f, name) = @ptrCast(@alignCast(p));
+    }
+    return f;
+}
