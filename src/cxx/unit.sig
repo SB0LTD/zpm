@@ -369,6 +369,9 @@ pub const Template = struct {
     requires: Range = .{},
     /// The declaration with its dependent types: for deduction and mangling.
     pattern: u32 = none,
+    /// Default arguments that stand in another declaration than the one in `tokens`: its header, the
+    /// names they were written with, and the scope around it.
+    defaults: struct { params: u32 = none, lexical: u32 = none } = .{},
     /// Names declared later are not seen by the ordinary lookup of its instantiations.
     seen_until: u32 = 0,
     /// Of a partial specialization: the arguments it is for, and the template.

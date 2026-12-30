@@ -1052,6 +1052,8 @@ pub fn inside(p: *Parser, from: u32, scope: u32) Error!u32 {
     var d = x.first;
     // Every name is there once, so the chains of equal names are not touched.
     while (d != none) : (d = u.decl(d).sibling) if (u.decl(d).name != none) try u.makeVisible(s, u.decl(d).name, d);
+    // So that this one can be copied too.
+    u.scope(s).first = x.first;
     return s;
 }
 

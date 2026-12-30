@@ -547,6 +547,13 @@ fn objectConv(p: *Parser, f: u32, object: *const unit.Tree, arrow: bool) Error!C
     };
 }
 
+/// Whether a using-declaration in `class` names `d`, a member of a base: it counts as the class's own.
+fn broughtDown(u: *const unit.Unit, class: u32, d: u32) bool {
+    var x = u.named(u.decl(class).inner, u.decl(d).name);
+    while (x != none) : (x = u.decl(x).next) if (u.decl(x).kind == .using_shadow and u.decl(x).a == d) return true;
+    return false;
+}
+
 const Candidate = struct {
     decl: u32,
     /// The template it was made from, or none.
@@ -644,7 +651,9 @@ pub fn choose(p: *Parser, c: Call) Error!Result {
         good = object.good();
         _ = try p.convs.add(object);
         if (skip != 0) {
-            const own: Conv = if (u.memberOf(f) != null) try objectConv(p, f, u.tree(c.args[0]), false) else .{};
+            var own: Conv = if (u.memberOf(f) != null) try objectConv(p, f, u.tree(c.args[0]), false) else .{};
+            // Beside functions that are no members: the object of a base is a conversion as for them.
+            if (own.good() and own.up != 0 and !broughtDown(u, u.classType(u.tree(c.args[0]).ty).?, d)) own.rank = .conversion;
             good = own.good();
             _ = try p.convs.add(own);
         }

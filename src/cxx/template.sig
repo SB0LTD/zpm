@@ -229,7 +229,7 @@ pub fn declaration(p: *Parser, access: unit.Access) Error!void {
     const h = try header(p);
     if (p.at(.kw_template)) {
         // A member template of a class template, defined outside: the first header is the class's.
-        return outside(p, h, start);
+        return outside(p, h, outer, start);
     }
     switch (p.kind()) {
         .kw_concept => return concept(p, h, outer),
@@ -247,7 +247,7 @@ pub fn declaration(p: *Parser, access: unit.Access) Error!void {
     var autos: [max_params]u32 = undefined;
     if (outsideName(p)) {
         if (try autosAhead(p, &autos) != 0) return p.unsupported("'auto' parameters of a member defined outside of its class template are not supported yet");
-        return outside(p, h, start);
+        return outside(p, h, outer, start);
     }
     if (classAhead(p)) |at| return class(p, h, outer, access, at);
     return functionOrVariable(p, (try invent(p, h)).?, outer, access);
@@ -761,13 +761,25 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
         if (!sameTemplateSignature(p, o.pattern, f, depths) or !sameTokens(p, o.requires, h.requires) or !sameTokens(p, u.funcOf(o.pattern).requires_tokens, own.requires_tokens)) continue;
         if (!sameConstraints(p, o.params, h.params, h.count, depths)) continue;
         // Default arguments given before.
-        for (u.paramsOf(o.pattern), u.paramsOf(f)) |a1, b1| {
+        const before = o.defined and !isMemberSpecialization(p, outer);
+        // The declaration that stays, and the other.
+        const keep, const other = if (before) .{ o.pattern, f } else .{ f, o.pattern };
+        var own_ones = false;
+        var others = false;
+        for (u.paramsOf(keep), u.paramsOf(other)) |a1, b1| {
             const y = u.decl(a1);
             const z = u.decl(b1);
-            // They were written with other names of the parameters.
-            if (z.init_tokens.empty() and !y.init_tokens.empty() and defined) return p.failAt(d.loc, "default arguments of a function template that is defined later are not supported yet", none);
+            own_ones = own_ones or !y.init_tokens.empty();
+            if (!y.init_tokens.empty() or z.init_tokens.empty()) continue;
+            y.init_tokens = z.init_tokens;
+            y.b = if (z.b != none) z.b else u.decl(other).inner;
+            others = true;
         }
-        const before = o.defined and !isMemberSpecialization(p, outer);
+        // They were written with other names of the parameters.
+        if (others) {
+            if ((before or own_ones) and o.defaults.params != none) return p.failAt(d.loc, "default arguments in more than two declarations of a function template are not supported yet", none);
+            if (before) o.defaults = .{ .params = h.params, .lexical = lexical } else if (o.defaults.params == none) o.defaults = .{ .params = o.params, .lexical = o.lexical };
+        }
         // Said by the declaration in the class, and not again.
         if (u.decl(o.pattern).flags.static) u.decl(f).flags.static = true;
         if (u.funcOf(o.pattern).explicit) u.funcOf(f).explicit = true;
@@ -868,7 +880,7 @@ fn variable(p: *Parser, h: Header, outer: u32, scope: u32, lexical: u32, access:
 }
 
 /// A member of a class template defined outside of it: kept for its instances.
-fn outside(p: *Parser, h: Header, start: u32) Error!void {
+fn outside(p: *Parser, h: Header, outer: u32, start: u32) Error!void {
     const u = p.u;
     const begin = p.pos;
     // Further headers belong to the member.
@@ -959,7 +971,9 @@ fn outside(p: *Parser, h: Header, start: u32) Error!void {
         if (x == none) return p.failAt(n.loc, "no specialization of '{s}' has these arguments", n.sym);
         owner = x;
     }
-    const i = try u.templates.add(.{ .decl = owner, .kind = .function, .defined = true, .depth = 0, .params = h.params, .nparams = h.count, .requires = h.requires, .tokens = .{ .start = begin, .end = p.pos } });
+    // Of a class template in an instance of another one: the definition named the parameters of both.
+    const lexical = if (u.scope(outer).kind == .template) try decls.inside(p, outer, u.templateOf(owner).lexical) else u.templateOf(owner).lexical;
+    const i = try u.templates.add(.{ .decl = owner, .kind = .function, .lexical = lexical, .defined = true, .depth = 0, .params = h.params, .nparams = h.count, .requires = h.requires, .tokens = .{ .start = begin, .end = p.pos } });
     const o = u.templateOf(owner);
     if (o.first_member == none) o.first_member = i else u.templates.at(o.last_member).next_member = i;
     o.last_member = i;
@@ -1381,8 +1395,11 @@ fn bindOne(p: *Parser, scope: u32, q: unit.TemplateParam, a: Arg) Error!void {
 
 /// A scope with all arguments, for the header `params`.
 pub fn bind(p: *Parser, t: u32, params: u32, args: types.Args) Error!u32 {
+    return bindIn(p, t, params, args, p.u.templateOf(t).lexical);
+}
+fn bindIn(p: *Parser, t: u32, params: u32, args: types.Args, lexical: u32) Error!u32 {
     const u = p.u;
-    const scope = try u.newScope(.template, u.templateOf(t).lexical, t);
+    const scope = try u.newScope(.template, lexical, t);
     for (0..u.types.argsOf(args).len) |i| try bindOne(p, scope, u.template_params.at(params + @as(u32, @intCast(i))).*, u.types.argsOf(args)[i]);
     if (u.templateOf(t).guides != none) return guides.scoped(p, t, u.types.argsOf(args), scope);
     return scope;
@@ -1563,7 +1580,7 @@ fn membersOutside(p: *Parser, c: u32) Error!void {
         const y = u.templates.at(i).*;
         var args = u.decl(c).args;
         if (u.templateOf(t).primary != none) args = try deduce.partialArgs(p, t, args) orelse return;
-        const scope = try bind(p, t, y.params, args);
+        const scope = try bindIn(p, t, y.params, args, y.lexical);
         clean(p, scope);
         p.class = none;
         p.depth += 1;
@@ -1631,9 +1648,33 @@ pub fn functionFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!u32 {
     p.detached = t;
     const f = try decls.declareFunction(p, &spec, d, u.decl(t).flags.access);
     u.decl(f).args = args;
+    try takeDefaults(p, t, f, args);
     _ = try decls.functionEnd(p, f);
     _ = try u.addInstance(t, args, f, where, .made);
     return f;
+}
+
+/// The default arguments of the instance `f` that another declaration of the template has.
+fn takeDefaults(p: *Parser, t: u32, f: u32, args: types.Args) Error!void {
+    const u = p.u;
+    const x = u.templateOf(t).*;
+    if (x.defaults.params == none) return;
+    const scope = try bindIn(p, t, x.defaults.params, args, x.defaults.lexical);
+    const from = u.paramsOf(x.pattern);
+    const to = u.paramsOf(f);
+    var pack = false;
+    for (from, 0..) |a, k| {
+        const y = u.decl(a);
+        pack = pack or y.flags.pack;
+        if (y.init_tokens.empty()) continue;
+        // Behind a pack the places are counted from the end.
+        const i = if (pack) (to.len + k) -% from.len else k;
+        if (i >= to.len) continue;
+        const z = u.decl(to[i]);
+        if (!z.init_tokens.empty()) continue;
+        z.init_tokens = y.init_tokens;
+        z.b = scope;
+    }
 }
 
 /// `f<int>` where nothing is left to deduce; null otherwise.

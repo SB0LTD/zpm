@@ -157,6 +157,39 @@ test "static member functions as values inside their class" {
     , &.{});
 }
 
+test "default arguments of a function template that is defined later" {
+    try runs(
+        \\template <class T> int f(T a, int n = sizeof(T), T z = T(3)); template <class U> int f(U x, int m, U y) { return x + m + y; }
+        \\template <class K> struct M { typedef K size_type; int v; template <class I> M(I a, I b, size_type n = sizeof(I), const K &k = K(2)); template <class I> int g(I a, int q = v0) const; static const int v0 = 9; };
+        \\template <class A> template <class It> M<A>::M(It x, It y, size_type c, const A &e) : v(x + y + c + e) {}
+        \\template <class A> template <class It> int M<A>::g(It x, int w) const { return x + w; }
+        \\template <class T> int late(T a, int b) { return a + b; } template <class V> int late(V a, int b = sizeof(V) * 2);
+        \\template <class T> int twice(T a, int b = 5); template <class T> int twice(T, int); template <class Q> int twice(Q a, int b) { return a * b; }
+        \\int main() {
+        \\  M<int> m(1, 2); M<long> n((char)1, (char)2); if (m.v != 9 || n.v != 6 || m.g(1) != 10 || n.g(1, 1) != 2) return 1;
+        \\  return f((short)1) == 6 && f(1, 1) == 5 && f(1, 1, 1) == 3 && late((short)1) == 5 && twice(2) == 10 ? 0 : 2; }
+    , &.{});
+}
+
+test "operators of a base beside those that are no members" {
+    try runs(
+        \\struct B { int last = 0; B &operator<<(const void *) { last = 1; return *this; } B &operator<<(bool) { last = 2; return *this; } B &operator<<(long) { last = 3; return *this; } };
+        \\struct D : B {}; struct E : B { using B::operator<<; void operator<<(char *) { last = 5; } };
+        \\template <class S> struct W { }; B &operator<<(B &b, const char *) { b.last = 4; return b; }
+        \\int main() { D d; d << "a"; if (d.last != 4) return 1; d << true; if (d.last != 2) return 2; d << (void *)0; if (d.last != 1) return 3; E e; e << (void *)0; return e.last == 1 ? 0 : 4; }
+    , &.{});
+}
+
+test "member templates defined outside name the parameters of their class" {
+    try runs(
+        \\template <class K, int N> struct M { int v; template <class I> M(I a, K n); template <class I> K g(I a, K n) const; template <class I> struct In { template <class J> K h(I i, J j, K k); }; };
+        \\template <class A, int B> template <class It> M<A, B>::M(It x, A c) : v(x + c + B) {}
+        \\template <class A, int B> template <class It> A M<A, B>::g(It x, A c) const { A r = x * c; return r + B; }
+        \\template <class A, int B> template <class C> template <class D> A M<A, B>::In<C>::h(C i, D j, A k) { return i + j + k + B; }
+        \\int main() { M<int, 4> m((char)1, 2); M<int, 4>::In<char> i; return m.v == 7 && m.g(2, 3) == 10 && i.h(1, 2L, 3) == 10 ? 0 : 1; }
+    , &.{});
+}
+
 test "names of functions as pointers" {
     try runs(
         \\extern "C" int puts(const char *);
