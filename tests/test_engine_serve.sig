@@ -142,6 +142,10 @@ test "reports of what happens inside the model" {
             @memcpy(said[len..][0..seen.text.len], seen.text);
             len += seen.text.len;
         }
+        if (seen.read > 1) {
+            try t.expectEqual(0, seen.experts.len);
+            continue;
+        }
         var chosen: [320]u32 = undefined;
         var scores: [256]f32 = undefined;
         try t.expectEqual(320, p.numbers(u32, seen.experts, &chosen).?.len);

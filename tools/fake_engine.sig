@@ -440,11 +440,13 @@ pub const Backend = struct {
             .us = us,
             .other_us = 60,
             .times = protocol.writeNumbers(out, &used, &times),
-            .experts = protocol.writeNumbers(out, &used, &chosen),
-            .shares = protocol.writeNumbers(out, &used, &shares),
-            .fetched = protocol.writeNumbers(out, &used, &fetched),
-            .strength = protocol.writeNumbers(out, &used, &strength),
         };
+        // As the real one: of words read together only the times.
+        if (self.pass.block > 1) return .{ .seen = seen };
+        seen.experts = protocol.writeNumbers(out, &used, &chosen);
+        seen.shares = protocol.writeNumbers(out, &used, &shares);
+        seen.fetched = protocol.writeNumbers(out, &used, &fetched);
+        seen.strength = protocol.writeNumbers(out, &used, &strength);
         if (wanted.layer) |layer| if (layer < made.layers) {
             var values: [made.lanes * 64]f32 = undefined;
             for (&values, 0..) |*x, k| x.* = @floatFromInt((k * k + token + layer) % 97);
