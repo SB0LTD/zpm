@@ -1584,7 +1584,7 @@ pub const Module = struct {
             if (m.arch == .wasm32) try m.outside(g, name);
         }
         switch (m.format) {
-            .elf => try m.print("\t.section .note.GNU-stack,\"\",{c}progbits\n", .{m.sigil()}),
+            .elf => if (m.arch != .wasm32) try m.print("\t.section .note.GNU-stack,\"\",{c}progbits\n", .{m.sigil()}),
             .macho => try m.print("\t.subsections_via_symbols\n", .{}),
             .coff => {},
         }
