@@ -37,7 +37,7 @@ const Reg = union(enum) {
 pub fn register(w: []const u8) ?u8 {
     var buf: [4]u8 = undefined;
     if (w.len < 2 or w.len > 3) return null;
-    std.ascii.lowerString(buf[0..w.len], w);
+    _ = std.ascii.lowerString(buf[0..w.len], w);
     const s = buf[0..w.len];
     if (eql(u8, s, "sp")) return words.sp;
     if (eql(u8, s, "fp")) return words.fp;
@@ -592,7 +592,7 @@ fn find(w: []const u8) ?*const Entry {
 pub fn instruction(a: *Asm, name: []const u8, l: *Lex) Error!void {
     var buf: [12]u8 = undefined;
     if (name.len > buf.len) return a.unsupported("unknown instruction '{s}'", .{name});
-    std.ascii.lowerString(buf[0..name.len], name);
+    _ = std.ascii.lowerString(buf[0..name.len], name);
     const all = buf[0..name.len];
     var i: Inst = .{ .a = a, .l = l };
     // `move.l` or `movel`

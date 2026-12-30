@@ -305,7 +305,7 @@ const Inst = struct {
 pub fn instruction(a: *Asm, name: []const u8, l: *Lex) Error!void {
     var buf: [8]u8 = undefined;
     if (name.len > buf.len) return a.unsupported("unknown instruction '{s}'", .{name});
-    std.ascii.lowerString(buf[0..name.len], name);
+    _ = std.ascii.lowerString(buf[0..name.len], name);
     const w = buf[0..name.len];
     var i: Inst = .{ .a = a, .l = l };
     for (&table) |*t| if (eql(u8, t[0], w)) return one(&i, t[1], t[2]);
