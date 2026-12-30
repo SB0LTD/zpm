@@ -235,7 +235,6 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         \\#define __SIZEOF_FLOAT__ 4
         \\#define __SIZEOF_DOUBLE__ 8
         \\#define __BITINT_MAXWIDTH__ 128
-        \\#define __USER_LABEL_PREFIX__
         \\#define __REGISTER_PREFIX__
         \\#define __GCC_ATOMIC_TEST_AND_SET_TRUEVAL 1
         \\#define __GCC_HAVE_DWARF2_CFI_ASM 1
@@ -364,6 +363,8 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         else => try more.predefined(t, w),
     }
     if (!t.charSigned()) try defineInt(w, "__CHAR_UNSIGNED__", 1);
+    // What stands before the name of a C function in assembly.
+    try w.writeAll(if (mac or (win and p_size == 4)) "#define __USER_LABEL_PREFIX__ _\n" else "#define __USER_LABEL_PREFIX__\n");
     switch (t.os) {
         // An engine is no system: whoever knows one adds its macros.
         .linux => if (t.arch != .wasm32) {
