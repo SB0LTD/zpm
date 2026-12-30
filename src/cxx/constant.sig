@@ -159,6 +159,22 @@ pub fn object(p: *Parser, d: u32) Error!u32 {
     return r.objectOf(p.u.decl(d).init, d);
 }
 
+/// The object in `Unit.objects` that the prvalue `e` of a class makes.
+pub fn objectMade(p: *Parser, e: u32) Error!u32 {
+    const m: Mark = .of(p);
+    defer m.back(p);
+    var r: Runner = .{ .p = p, .frame = m.locals, .floor = m.heap };
+    const x = p.u.tree(e).*;
+    const at = try r.newLocal(x.loc, none, x.ty);
+    try r.init(e, at, x.ty);
+    const o = try r.keep(e, at.x);
+    if (p.heap.len != m.heap) {
+        try r.end(e, at.x + 1);
+        try memory.allBack(&r, e, m.heap);
+    }
+    return o;
+}
+
 pub fn integer(p: *Parser, e: u32) Error!i128 {
     const where = p.u.tree(e).loc;
     // A variable stands for its value here, and a class for the integer it converts to.
@@ -790,6 +806,42 @@ pub const Runner = struct {
             y.set = x.set;
         }
         p.cells.len = mark;
+    }
+
+    /// `n` bytes from `from` to `to`, which may overlap: whole numbers and pointers, each to one of its type.
+    fn moveBytes(r: *Runner, i: u32, to: Address, from: Address, n: u64) Error!void {
+        const target = try r.cellsOf(i, to, true);
+        if (to.offset < 0 or target.len == 0) return r.fail(i, "this is outside of the object");
+        const low = @as(u64, @intCast(to.offset)) * 8;
+        const high = low + n * 8;
+        var first: usize = 0;
+        while (first < target.len and target[first].at < low) first += 1;
+        var last = first;
+        while (last < target.len and target[last].at < high) last += 1;
+        if (first != 0 and target[first - 1].at + target[first - 1].bits > low) return r.fail(i, "a part of a number is copied");
+        if (last == first) return r.fail(i, "this is outside of the object");
+        if (target[last - 1].at + target[last - 1].bits > high) return r.fail(i, "a part of a number is copied");
+        if (last == target.len) {
+            // Behind the last one is at most what fills the object up.
+            var widest: u64 = 8;
+            for (target) |c| widest = @max(widest, c.bits);
+            if (high > std.mem.alignForward(u64, target[last - 1].at + target[last - 1].bits, std.math.ceilPowerOfTwoAssert(u64, widest))) return r.fail(i, "this is outside of the object");
+        }
+        const back = to.sameObject(from) and to.offset > from.offset;
+        for (0..last - first) |k| {
+            try r.step(i);
+            const y = &target[if (back) last - 1 - k else first + k];
+            var a = from.plus((y.at - low) / 8);
+            a.bit = @intCast(y.at % 8);
+            if (a.base == .string or a.base == .decl) {
+                y.value = try r.load(i, .{ .address = a }, y.ty);
+                y.set = true;
+                continue;
+            }
+            const x = (try r.find(i, try r.cellsOf(i, a, false), a, y.ty)).*;
+            y.value = x.value;
+            y.set = x.set;
+        }
     }
 
     /// The copying or moving constructor or assignment `f`, from an object that is there.
@@ -1600,6 +1652,14 @@ pub const Runner = struct {
                     if (x != y) return .{ .int = @as(i128, if (x < y) -1 else 1) };
                 }
                 return .{ .int = 0 };
+            },
+            .__builtin_memcpy, .__builtin_memmove => {
+                const to = try r.eval(args[0]);
+                const from = try r.eval(args[1]);
+                const n = try r.eval(args[2]);
+                if (to != .address or from != .address or n != .int or n.int < 0 or n.int > max_steps) return r.fail(i, "this is no constant");
+                if (n.int != 0) try r.moveBytes(i, to.address, from.address, @intCast(n.int));
+                return to;
             },
             .__builtin_memchr => {
                 const a = try r.eval(args[0]);

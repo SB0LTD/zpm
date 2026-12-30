@@ -800,6 +800,63 @@ pub fn passed(l: *Lower, ty: Type, r: Ref) Error!Arg {
     return .{ .x = try l.read(ty.bare(), r), .ty = ty, .t = t };
 }
 
+/// [expr.const]: a call of the consteval function `f` is a constant and no code. What tree `i`, that
+/// call, is then, or null when it is made like any other: its value cannot be written down, or the
+/// function around is one of those that become consteval themselves.
+pub fn immediate(l: *Lower, i: u32, f: u32, into: ?Ref) Error!?Value {
+    const u = l.u;
+    if (!u.decl(f).flags.consteval) return null;
+    const x = u.tree(i).*;
+    const log = u.log;
+    const refused = log.refused;
+    var result: ?Value = null;
+    const good = blk: {
+        log.quiet += 1;
+        defer log.quiet -= 1;
+        if (into) |to| {
+            const o = constant.objectMade(l.p, i) catch |e| break :blk if (e == error.NoSpace) return e else false;
+            const y = u.objects.at(o).*;
+            for (0..y.n) |k| {
+                const c = u.constants.at(y.first + @as(u32, @intCast(k)));
+                if (!c.set or c.value != .address) continue;
+                const a = c.value.address;
+                if (a.base == .decl and u.decl(a.x).kind != .function and lower.isAutomatic(u, a.x)) break :blk false;
+                // It points into itself, and would point into the constant.
+                if (a.base == .object and a.x == o) return null;
+            }
+            const ty = x.ty.bare();
+            try l.copy(try l.objectAt(ty, to), try l.objectAt(ty, try l.global(try l.m.objectOf(o))), try l.sizeOf(ty));
+            return .none;
+        }
+        const v = constant.value(l.p, i) catch |e| break :blk if (e == error.NoSpace) return e else false;
+        if (v == .address and v.address.base == .decl and u.decl(v.address.x).kind != .function and lower.isAutomatic(u, v.address.x)) break :blk false;
+        if (u.types.kind(x.ty) == .void) return .none;
+        if (x.category == .prvalue and !l.isObject(x.ty)) result = try known(l, v, x.ty);
+        break :blk true;
+    };
+    if (good or escalates(l)) return result;
+    if (log.refused != refused) {
+        // This compiler cannot run it yet: then it is code.
+        log.refused = refused;
+        return null;
+    }
+    // Once more, to hear why.
+    const own = u.funcOf(f).role == .constructor;
+    log.note(.note, if (x.loc != 0) x.loc else l.loc, "in this call of the consteval function '{s}'", u.decl(if (own) u.memberOf(f).? else f).name);
+    if (into != null) _ = constant.objectMade(l.p, i) catch |e| return e else _ = constant.value(l.p, i) catch |e| return e;
+    return l.m.fail(if (x.loc != 0) x.loc else l.loc, "the value of a call of a consteval function points to a variable of this function: it is no constant", none);
+}
+/// Whether the function being made becomes consteval by a call that is no constant.
+fn escalates(l: *const Lower) bool {
+    const u = l.u;
+    const d = l.g.decl;
+    if (d == none or u.decl(d).kind != .function) return false;
+    const x = u.decl(d);
+    if (x.flags.consteval or u.funcOf(d).defaulted or u.funcOf(d).synthesized) return true;
+    if (u.memberOf(d)) |c| if (u.classOf(c).lambda) return true;
+    return x.flags.constexpr and l.m.isTemplated(d);
+}
+
 /// The call `i`. `into`: where an object goes that the function returns.
 pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     const u = l.u;
@@ -815,8 +872,10 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     var fty = c.ty;
     if (c.op == .name and u.decl(c.a).kind == .function) {
         f = c.a;
+        if (try immediate(l, i, f, into)) |v| return v;
     } else if (c.op == .member and u.decl(c.b).kind == .function) {
         f = c.b;
+        if (try immediate(l, i, f, into)) |v| return v;
         if (!lower.hasThis(u, f)) {
             try l.discard(c.a);
         } else self = if (c.flags.arrow) (try l.expr(c.a)).v else try l.address(c.a);

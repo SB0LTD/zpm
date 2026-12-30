@@ -221,6 +221,7 @@ fn makeAs(l: *Lower, e: u32, to: Ref, ty: Type, v: mangle.Variant) Error!void {
         .braced => return makeList(l, e, &x, to, ty),
         .construct => {
             if (x.a == none) return makeAggregate(l, e, &x, to, ty);
+            if (v == .complete) if (try gen_expr.immediate(l, e, x.a, to)) |_| return;
             if (x.flags.alt) try clear(l, to, ty, v == .base);
             return construct(l, x.a, to, x.b, v);
         },

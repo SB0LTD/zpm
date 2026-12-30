@@ -658,9 +658,12 @@ pub fn operator(p: *Parser, x: *const Tree, k: Kind, args: []const u32) Error!?T
     if (all.len != 0) {
         // Members and others together: the best of one kind may be better than two of the other that
         // are equally good.
-        switch (try convert_.choose(p, .{ .candidates = all, .members = from_class, .args = args, .where = x.loc })) {
+        const convs = p.convs.len;
+        defer p.convs.len = convs;
+        const plain = try ownOperator(p, k, args);
+        switch (try convert_.choose(p, .{ .candidates = all, .members = from_class, .args = args, .where = x.loc, .builtin = convs, .builtins = @intFromBool(plain) })) {
             .none => {},
-            .builtin => unreachable,
+            .builtin => return null,
             .ambiguous => return p.failAt(x.loc, "more than one operator{s} fits", try u.symbols.intern(spelled)),
             .decl => |f| {
                 if (u.memberOf(f) != null) return try takeOperator(p, args[0], f, args[1..], x.loc);
@@ -671,6 +674,31 @@ pub fn operator(p: *Parser, x: *const Tree, k: Kind, args: []const u32) Error!?T
         }
     }
     return rewritten(p, x, k, args);
+}
+
+/// [over.built]: whether the language has operator `k` for these numbers and enumerations. Then their
+/// conversions are added to `Parser.convs`: a function that makes an object of one loses against it.
+fn ownOperator(p: *Parser, k: Kind, args: []const u32) Error!bool {
+    const u = p.u;
+    const t = &u.types;
+    const compares = switch (k) {
+        .equal_equal, .bang_equal, .less, .greater, .less_equal, .greater_equal, .spaceship => true,
+        .plus, .minus, .star, .slash, .percent, .caret, .amp, .pipe, .less_less, .greater_greater => false,
+        else => return false,
+    };
+    if (args.len != 2) return false;
+    const a = u.tree(args[0]).ty;
+    const b = u.tree(args[1]).ty;
+    const same = compares and t.kind(a) == .enum_ and a.sameBare(b);
+    if (!same) for ([_]Type{ a, b }) |ty| {
+        // One with a scope is no number.
+        if (!t.isArithmetic(ty) and (t.kind(ty) != .enum_ or isScoped(p, ty))) return false;
+    };
+    for ([_]Type{ a, b }) |ty| {
+        const rises = !same and !(try promoted(p, ty)).sameBare(ty);
+        _ = try p.convs.add(.{ .rank = if (rises) .promotion else .exact, .to = ty.bare() });
+    }
+    return true;
 }
 
 fn takeOperator(p: *Parser, object: u32, f: u32, args: []const u32, where: u32) Error!Tree {

@@ -11,6 +11,7 @@ const base = @import("base.sig");
 const unit = @import("unit.sig");
 const exprs = @import("expr.sig");
 const lower = @import("lower.sig");
+const features = @import("features.sig");
 const inline_asm = @import("inline_asm.sig");
 const gen_object = @import("gen_object.sig");
 const gen_unwind = @import("gen_unwind.sig");
@@ -282,6 +283,13 @@ fn ifStatement(l: *Lower, i: u32, x: *const Tree) Error!void {
         const yes = v == .int and v.int != 0;
         l.child = if (yes) 1 else 2;
         try l.stmt(if (yes) x.b else x.c);
+        return l.leave(depth);
+    }
+    const asks = u.tree(x.a);
+    if (asks.op == .call and u.tree(asks.a).op == .nothing and u.tree(asks.a).a == @backingInt(features.Builtin.__builtin_is_constant_evaluated)) {
+        // `if consteval`: what stands there is only for constants.
+        l.child = 2;
+        try l.stmt(x.c);
         return l.leave(depth);
     }
     const yes = try l.newBlock();

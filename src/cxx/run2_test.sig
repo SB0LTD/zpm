@@ -210,6 +210,45 @@ test "the first use of a class template is an operator" {
     , &.{});
 }
 
+test "calls of consteval functions are constants" {
+    try runs(
+        \\consteval int sq(int x) { if (!__builtin_is_constant_evaluated()) return -1; return x * x; } constexpr int both(int x) { if consteval { return sq(3) + x; } else { return x; } }
+        \\struct S { const char *p; int n; consteval S(const char *q) : p(q), n(0) { while (q[n]) n++; if (!__builtin_is_constant_evaluated()) n = -1; if (n > 5) throw 1; } }; int len(S s) { return s.n + s.p[0]; }
+        \\template <class T> struct F { const char *p; int k; template <class U> consteval F(const U &q) : p(q), k(__builtin_is_constant_evaluated()) {} consteval int m() const { return k + 1; } }; int ff(F<int> f) { return f.k; }
+        \\template <class T> constexpr int up(T x) { return x + 1; } struct Self { Self *me; consteval Self() : me(this) {} }; consteval void nothing() {} consteval const int &ref(const int &x) { return x; } int g = 7; const int h = 8;
+        \\int main(int c, char **) { constexpr int k = 4; auto l = [](int x) consteval { return x + 1; }; Self s; nothing(); int run = c;
+        \\  return sq(k) == 16 && both(run) == run && len("abc") == 3 + 97 && ff("x") == 1 && F<int>("y").m() == 2 && up(sq(2)) == 5 && l(2) == 3 && s.me == &s && &ref(g) == &g && ref(h) == 8 ? 0 : 1; }
+    , &.{});
+    for ([_][]const u8{
+        "consteval int f(int x) { if (x > 3) throw 1; return x; } int main() { return f(4); }",
+        "struct S { const char *p; consteval S(const char *q) : p(q) { if (q[0] == 97) throw 1; } }; int g(S s) { return s.p[0]; } int main() { return g(\"abc\"); }",
+        "consteval int f(int x) { return x; } int main(int c, char **) { return f(c); }",
+        "struct S { const int *p; consteval S(const int &q) : p(&q) {} }; int g(S s) { return *s.p; } int main() { int x = 1; return g(x); }",
+    }) |src| try refused(src, "in this call of the consteval function");
+}
+
+test "memory is copied in constants" {
+    try runs(
+        \\struct P { short a; int b; const char *c; }; constexpr const char *text = "hello";
+        \\constexpr int f() { char a[8] = {}; __builtin_memmove(a + 1, "hey", 4); __builtin_memmove(a + 2, a + 1, 3); __builtin_memmove(a, a + 1, 4); P p[3] = {{1, 2, text}, {3, 4, text + 1}, {5, 6, text + 2}}; __builtin_memcpy(p, p + 1, 2 * sizeof(P)); __builtin_memcpy(a, a + 1, 0);
+        \\  return a[0] == 'h' && a[1] == 'h' && a[2] == 'e' && a[3] == 'y' && a[4] == 'y' && p[0].a == 3 && p[1].b == 6 && *p[1].c == 'l' && p[2].a == 5; }
+        \\static_assert(f()); int main() { return f() ? 0 : 1; }
+    , &.{});
+    for ([_][]const u8{
+        "constexpr int f() { char a[3] = {}; __builtin_memcpy(a, \"abc\", 4); return a[0]; } static_assert(f()); int main() {}",
+        "constexpr int f() { char a[4] = {}; char b[3] = {}; __builtin_memcpy(a, b, 4); return a[0] + 1; } static_assert(f()); int main() {}",
+    }) |src| try refused(src, "this is outside of the object");
+    try refused("constexpr int f() { int a[2] = {}, b[2] = {}; __builtin_memcpy(a, b, 6); return 1; } static_assert(f()); int main() {}", "a part of a number is copied");
+}
+
+test "operators of the language beside those of the program" {
+    try runs(
+        \\struct Id { long v; Id(long x) : v(x) {} }; bool operator==(Id, Id) { return false; } int operator+(Id, Id) { return 100; } enum E { a, b }; enum class S { x, y }; bool operator<(E, E) { return true; }
+        \\bool operator==(S, S) { return false; } S operator|(S, S) { return S::y; } struct In { enum K { p, q } k; constexpr bool is() const { return k == q; } }; static_assert(In{In::q}.is());
+        \\int main() { E e = b; S s = S::x; return e == b && e + 1 == 2 && b < a && !(s == S::x) && (s | s) == S::y == false && (e == Id(1)) == false && e + Id(1) == 100 ? 0 : 1; }
+    , &.{});
+}
+
 test "names of functions as pointers" {
     try runs(
         \\extern "C" int puts(const char *);
