@@ -34,7 +34,7 @@ const Unit = unit.Unit;
 const Type = types.Type;
 
 /// In `Decl.a` of a field: the object of the function around, or the pointer to it.
-const this_mark: u32 = none - 1;
+pub const this_mark: u32 = none - 1;
 
 // ---- the expression ----
 

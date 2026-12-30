@@ -17,6 +17,7 @@ const std = @import("std");
 const base = @import("base.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const lambda = @import("lambda.sig");
 const layout = @import("layout.sig");
 const vtable = @import("vtable.sig");
 const module = @import("module.sig");
@@ -790,7 +791,9 @@ pub const Debug = struct {
                 const at = u.fieldOf(f).*;
                 var z: Entry = .{ .tag = .member };
                 // An unnamed union, a captured variable.
-                const name = if (y.name != none) y.name else if (c.lambda and y.a != none) u.decl(y.a).name else none;
+                const is_this = y.name == none and c.lambda and y.a == lambda.this_mark;
+                const name = if (y.name != none) y.name else if (c.lambda and y.a != none and !is_this) u.decl(y.a).name else none;
+                if (is_this) z.add(.name, .{ .text = "this" });
                 if (name != none and !y.flags.anonymous) z.add(.name, .{ .text = u.text(name) });
                 try d.placed(&z, y.loc);
                 try d.typed(m, &z, .type, y.ty);
