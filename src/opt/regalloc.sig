@@ -343,6 +343,19 @@ fn conventions(comptime T: type, r: *Ra) void {
                 },
                 .call => {
                     const c = f.call(v);
+                    // What stands in an argument's register gets lost there, also where the callee, or a
+                    // piece of text, leaves the argument alone.
+                    {
+                        const ar = f.args(v);
+                        var k: usize = 0;
+                        while (k < ar.len) : (k += 2) {
+                            const loc: ir.Loc = @bitCast(ar[k + 1]);
+                            if (loc.kind == .stack or regOf(T, ar[k + 1]) >= 2 * T.vec) continue;
+                            const bit = @as(u64, 1) << @intCast(regOf(T, ar[k + 1]));
+                            c.gp_clobber |= @truncate(bit & ((@as(u64, 1) << T.vec) - 1));
+                            c.sse_clobber |= @truncate(bit >> T.vec);
+                        }
+                    }
                     for (0..T.vec) |g| if ((c.gp_clobber >> @intCast(g)) & 1 != 0) r.hold(@intCast(g), .{ .start = p + late, .end = p + late, .next = 0 });
                     for (0..T.vec) |g| if ((c.sse_clobber >> @intCast(g)) & 1 != 0) r.hold(@intCast(T.vec + g), .{ .start = p + late, .end = p + late, .next = 0 });
                     const ar = f.args(v);
