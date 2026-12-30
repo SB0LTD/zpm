@@ -121,10 +121,17 @@ pub fn fromList(p: *Parser, ty: Type, xs: []const u32, where: u32) Error!u32 {
     return p.make(.{ .op = .braced, .b = try u.popList(mark), .ty = ty.bare(), .loc = where, .flags = .{ .checked = true } });
 }
 
+/// `V{1, 2}`: a value of its own. The list alone would look like one that has no type yet.
+pub fn whole(e: u32, ty: Type, where: u32) Tree {
+    return .{ .op = .paren, .a = e, .ty = ty.bare(), .loc = where, .flags = .{ .checked = true } };
+}
+
 /// The literal `e` followed by `i`.
 pub fn imaginary(p: *Parser, e: u32) Error!u32 {
     const x = p.u.tree(e).*;
-    return p.make(.{ .op = .braced, .b = try p.u.makeList(&.{ try convert_.zero(p, x.ty, x.loc), e }), .ty = try p.u.types.complex(x.ty), .loc = x.loc, .flags = .{ .checked = true } });
+    const ty = try p.u.types.complex(x.ty);
+    const l = try p.make(.{ .op = .braced, .b = try p.u.makeList(&.{ try convert_.zero(p, x.ty, x.loc), e }), .ty = ty, .loc = x.loc, .flags = .{ .checked = true } });
+    return p.make(whole(l, ty, x.loc));
 }
 
 /// The type of `?:` and of arithmetic when one side is complex.

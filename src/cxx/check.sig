@@ -1511,10 +1511,16 @@ fn construct(p: *Parser, x: *const Tree) Error!Tree {
         y.b = try u.makeList(&.{});
         return y;
     }
-    if (args.len == 0) return u.tree(try convert_.zero(p, ty, x.loc)).*;
+    if (args.len == 0) {
+        const e = try convert_.zero(p, ty, x.loc);
+        return if (vectors.isWide(t, ty)) vectors.whole(e, ty, x.loc) else u.tree(e).*;
+    }
     if (args.len != 1 and !(x.flags.braces and vectors.isWide(t, ty))) return p.failAt(x.loc, "one value is expected here", none);
     const l = if (x.flags.braces) try p.make(.{ .op = .braced, .b = x.b, .ty = .basic(.braced), .loc = x.loc, .flags = .{ .checked = true } }) else args[0];
-    if (x.flags.braces) return u.tree(try convert(p, l, ty)).*;
+    if (x.flags.braces) {
+        const e = try convert(p, l, ty);
+        return if (vectors.isWide(t, ty)) vectors.whole(e, ty, x.loc) else u.tree(e).*;
+    }
     return (try staticCast(p, &.{ .op = .cast, .sub = @backingInt(unit.CastKind.functional), .a = l, .ty = ty.bare(), .loc = x.loc }, l, ty)) orelse p.failAt(x.loc, "this conversion is not possible", none);
 }
 
@@ -2303,6 +2309,18 @@ fn memberInit(c: *Written, p: *Parser) Error!void {
     } else {
         const n = try p.name(.{ .want_type = true, .filter = .types });
         ty = try decls.typeOfName(p, &n) orelse return p.failAt(where, "'{s}' is no member and no base", n.sym);
+        if (p.pack.counting and u.types.isDependent(ty)) {
+            // `: Base<Ts>(args)...`: which base it is shows when the elements are read one by one.
+            const mark = u.stack.len;
+            defer u.stack.len = mark;
+            if (p.at(.l_brace)) {
+                _ = try exprs.bracedList(p);
+                return;
+            }
+            try p.expect(.l_paren);
+            try exprs.expressionList(p, .r_paren);
+            return p.expect(.r_paren);
+        }
         target = u.classType(ty) orelse return p.failAt(where, "'{s}' is no member and no base", n.sym);
         if (target == c.class) {
             c.delegates = true;

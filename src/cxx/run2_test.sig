@@ -542,3 +542,57 @@ test "noexcept of a friend whose constraints do not hold" {
         \\int main() { box<other> o; box<int> a{1}, b{2}; static_assert(noexcept(swap(a, b))); swap(a, b); return a.t == 2 && b.t == 1 ? 0 : 1; }
     , &.{});
 }
+
+test "constructors of a class made from a template that are written for it alone" {
+    try runs(
+        \\struct base { int n; base(int n) : n(n) {} };
+        \\template <class T> struct store : base { int more; explicit store(int); explicit store(const T *); ~store(); void init() { more = n + 1; } };
+        \\static int gone = 0; static int twice(int n) { return n * 2; } template <class T> struct temp { T t; explicit temp(T t) : t(t) {} };
+        \\template <> store<char>::store(int n) : base(twice(n)) { const temp<int> t(n); more = t.t; }
+        \\template <> store<char>::store(const char *s) : base(s[0]) { init(); }
+        \\template <> store<char>::~store() { gone += twice(1); }
+        \\int main() { { store<char> a(4), b("a"); if (a.n != 8 || a.more != 4 || b.n != 'a' || b.more != 'b') return 1; } return gone == 4 ? 0 : 2; }
+    , &.{});
+    try refused("template <class T> struct A { A(int) {} }; template <> A<char>::A(char *) {} int main() { return 0; }", "no template");
+}
+
+test "functions bind to & before &&" {
+    try runs(
+        \\template <class T> T *address(T &x) noexcept { return &x; } template <class T> T *address(const T &&) noexcept = delete;
+        \\template <class T> void proxy(void *p) { *static_cast<T *>(p) = 5; } void plain(void *p) { *static_cast<int *>(p) += 1; }
+        \\void call(void *p, void (*f)(void *)) { f(p); } template <class T> int which(T &) { return 1; } template <class T> int which(T &&) { return 2; }
+        \\int main() { int n = 0; call(address(n), address(proxy<int>)); call(&n, address(plain)); return n == 6 && which(plain) == 1 && which(n) == 1 && which(3) == 2 ? 0 : 1; }
+    , &.{});
+}
+
+test "bases of a pack in the initializers of a constructor" {
+    try runs(
+        \\template <int I, class T> struct leaf { T t; template <class U> explicit leaf(U &&u) : t(static_cast<U &&>(u)) {} leaf(int, int n) : t(n + I) {} };
+        \\template <int... I> struct list {}; struct each {}; template <class L, class... T> struct impl;
+        \\template <int... I, class... T> struct impl<list<I...>, T...> : leaf<I, T>... {
+        \\  template <class... A> explicit impl(each, A &&...a) : leaf<I, T>(static_cast<A &&>(a))... {}
+        \\  explicit impl(int n) : leaf<I, T>{0, n}... {}
+        \\};
+        \\template <class... B> struct all : B... { all(B... b) : B(b)... {} };
+        \\struct one { int a; }; struct two { int b; };
+        \\int main() {
+        \\  int n = 7; impl<list<0, 1>, int &, char> x(each(), n, 'c'); static_cast<leaf<0, int &> &>(x).t = 8;
+        \\  impl<list<0, 1>, int, long> y(3); impl<list<>> none(each{});
+        \\  all<one, two> z(one{1}, two{2});
+        \\  return n == 8 && static_cast<leaf<1, char> &>(x).t == 'c' && static_cast<leaf<1, long> &>(y).t == 4 && z.a == 1 && z.b == 2 ? 0 : 1;
+        \\}
+    , &.{});
+}
+
+test "vectors made by their type and a list" {
+    try runs(
+        \\template <class T, unsigned long N> using vec __attribute__((__ext_vector_type__(N))) = T; template <int... I> struct list {};
+        \\template <class V, class P> V load(P p) { return [=]<int... I, int... Z>(list<I...>, list<Z...>) { return V{p[I]..., ((void)Z, 0)...}; }(list<0, 1, 2>{}, list<0>{}); }
+        \\template <class T, unsigned long N> T last(vec<T, N> v) { return v[N - 1]; }
+        \\int main() {
+        \\  char c[] = {1, 2, 3, 4}; auto a = load<vec<int, 4>>(c); auto b = vec<int, 4>{5, 6}; auto z = vec<int, 4>{};
+        \\  static_assert(__is_same(decltype(b), vec<int, 4>) && __is_same(decltype(z), vec<int, 4>));
+        \\  return a[2] == 3 && a[3] == 0 && b[1] == 6 && z[0] == 0 && last(vec<int, 4>{1, 2, 3, 9}) == 9 ? 0 : 1;
+        \\}
+    , &.{});
+}

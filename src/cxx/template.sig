@@ -1873,7 +1873,9 @@ fn explicitSpecialization(p: *Parser) Error!void {
     const d = try decls.declarator(p, ty, .named);
     const is_function = u.types.kind(d.ty) == .func;
     const own = d.name.decl != none and u.decl(d.name.decl).kind == .template;
-    if (is_function and (own or d.name.set != none)) {
+    // `template <> A<int>::A(int) : ...`
+    const constructs = s.no_type and d.name.decl != none and u.decl(d.name.decl).kind == .class;
+    if (is_function and (own or constructs or d.name.set != none)) {
         const f = try functionOfTemplate(p, &d, d.ty) orelse return p.failAt(d.loc, "no template '{s}' makes this function", d.name.sym);
         if (u.decl(f).from != none) if (u.instance(u.decl(f).from, u.decl(f).args)) |i| {
             u.instances.at(i).state = .explicit;

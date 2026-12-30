@@ -489,7 +489,10 @@ pub fn compare(p: *Parser, a: *const Conv, b: *const Conv) i8 {
     if (a.to_bool != b.to_bool) return if (b.to_bool) 1 else -1;
     if (a.up != b.up and a.rank == .conversion) return if (a.up < b.up) 1 else -1;
     // An rvalue prefers &&; a function name &.
-    if (a.binds != .no and b.binds != .no and !a.plain_object and !b.plain_object and a.binds != b.binds) return if (a.binds == .rref) 1 else -1;
+    if (a.binds != .no and b.binds != .no and !a.plain_object and !b.plain_object and a.binds != b.binds) {
+        const functions = t.kind(t.deref(a.to)) == .func and t.kind(t.deref(b.to)) == .func;
+        return if ((a.binds == .rref) != functions) 1 else -1;
+    }
     // Fewer qualifiers added.
     if (a.to != types.no_type and b.to != types.no_type and a.to != b.to) {
         const x = t.deref(a.to);
