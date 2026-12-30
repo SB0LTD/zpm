@@ -356,6 +356,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         else => return error.Unsupported,
     }
     _ = try l.add(.{ .op = .unreach });
+    if (l.goto_block != none) try gen_stmt.computedGotos(&l, g.decl);
     if (l.trap_block != none) {
         l.cur = l.trap_block;
         _ = try l.add(.{ .op = .trap });
@@ -409,8 +410,11 @@ pub const Lower = struct {
     /// The statement being made, and which of its parts.
     scope: u32 = none,
     child: u32 = 0,
-    labels: [64]struct { decl: u32, block: B } = undefined,
+    labels: [512]struct { decl: u32, block: B } = undefined,
     nlabels: u32 = 0,
+    /// Where all computed gotos meet, and what they were given.
+    goto_block: B = none,
+    goto_slot: u32 = none,
     body: u32 = none,
 
     full: Full = .{},
@@ -1607,7 +1611,11 @@ pub const Lower = struct {
         var v = try l.rawCall(sym, tgt, list.slice(), o);
         switch (r.kind) {
             .ignore, .stack => return .none,
-            .pointer => return .{ .at = dst },
+            // A number whose callee wanted memory for it: __int128 on z/Architecture.
+            .pointer => return switch (rep) {
+                .int, .flt, .half, .wide => l.readRep(rep, dst, false),
+                else => .{ .at = dst },
+            },
             .x87 => {
                 _ = try l.blob(if (r.n == 2) "\tfstpt (%rcx)\n\tfstpt 16(%rcx)\n" else "\tfstpt (%rcx)\n", &.{.{ try l.addr(dst), Loc.gp(1) }}, .{});
                 return .{ .at = dst };

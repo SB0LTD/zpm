@@ -3,6 +3,8 @@
 const run_test = @import("run_test.sig");
 const runs = run_test.runs;
 const refused = run_test.refused;
+const runsAs = run_test.runsAs;
+const compiles = run_test.compiles;
 
 test "packs in the template arguments of a called function" {
     try runs(
@@ -541,4 +543,248 @@ test "noexcept of a friend whose constraints do not hold" {
         \\struct other {};
         \\int main() { box<other> o; box<int> a{1}, b{2}; static_assert(noexcept(swap(a, b))); swap(a, b); return a.t == 2 && b.t == 1 ? 0 : 1; }
     , &.{});
+}
+
+test "constructors of a class made from a template that are written for it alone" {
+    try runs(
+        \\struct base { int n; base(int n) : n(n) {} };
+        \\template <class T> struct store : base { int more; explicit store(int); explicit store(const T *); ~store(); void init() { more = n + 1; } };
+        \\static int gone = 0; static int twice(int n) { return n * 2; } template <class T> struct temp { T t; explicit temp(T t) : t(t) {} };
+        \\template <> store<char>::store(int n) : base(twice(n)) { const temp<int> t(n); more = t.t; }
+        \\template <> store<char>::store(const char *s) : base(s[0]) { init(); }
+        \\template <> store<char>::~store() { gone += twice(1); }
+        \\int main() { { store<char> a(4), b("a"); if (a.n != 8 || a.more != 4 || b.n != 'a' || b.more != 'b') return 1; } return gone == 4 ? 0 : 2; }
+    , &.{});
+    try refused("template <class T> struct A { A(int) {} }; template <> A<char>::A(char *) {} int main() { return 0; }", "no template");
+}
+
+test "functions bind to & before &&" {
+    try runs(
+        \\template <class T> T *address(T &x) noexcept { return &x; } template <class T> T *address(const T &&) noexcept = delete;
+        \\template <class T> void proxy(void *p) { *static_cast<T *>(p) = 5; } void plain(void *p) { *static_cast<int *>(p) += 1; }
+        \\void call(void *p, void (*f)(void *)) { f(p); } template <class T> int which(T &) { return 1; } template <class T> int which(T &&) { return 2; }
+        \\int main() { int n = 0; call(address(n), address(proxy<int>)); call(&n, address(plain)); return n == 6 && which(plain) == 1 && which(n) == 1 && which(3) == 2 ? 0 : 1; }
+    , &.{});
+}
+
+test "bases of a pack in the initializers of a constructor" {
+    try runs(
+        \\template <int I, class T> struct leaf { T t; template <class U> explicit leaf(U &&u) : t(static_cast<U &&>(u)) {} leaf(int, int n) : t(n + I) {} };
+        \\template <int... I> struct list {}; struct each {}; template <class L, class... T> struct impl;
+        \\template <int... I, class... T> struct impl<list<I...>, T...> : leaf<I, T>... {
+        \\  template <class... A> explicit impl(each, A &&...a) : leaf<I, T>(static_cast<A &&>(a))... {}
+        \\  explicit impl(int n) : leaf<I, T>{0, n}... {}
+        \\};
+        \\template <class... B> struct all : B... { all(B... b) : B(b)... {} };
+        \\struct one { int a; }; struct two { int b; };
+        \\int main() {
+        \\  int n = 7; impl<list<0, 1>, int &, char> x(each(), n, 'c'); static_cast<leaf<0, int &> &>(x).t = 8;
+        \\  impl<list<0, 1>, int, long> y(3); impl<list<>> none(each{});
+        \\  all<one, two> z(one{1}, two{2});
+        \\  return n == 8 && static_cast<leaf<1, char> &>(x).t == 'c' && static_cast<leaf<1, long> &>(y).t == 4 && z.a == 1 && z.b == 2 ? 0 : 1;
+        \\}
+    , &.{});
+}
+
+test "vectors made by their type and a list" {
+    try runs(
+        \\template <class T, unsigned long N> using vec __attribute__((__ext_vector_type__(N))) = T; template <int... I> struct list {};
+        \\template <class V, class P> V load(P p) { return [=]<int... I, int... Z>(list<I...>, list<Z...>) { return V{p[I]..., ((void)Z, 0)...}; }(list<0, 1, 2>{}, list<0>{}); }
+        \\template <class T, unsigned long N> T last(vec<T, N> v) { return v[N - 1]; }
+        \\int main() {
+        \\  char c[] = {1, 2, 3, 4}; auto a = load<vec<int, 4>>(c); auto b = vec<int, 4>{5, 6}; auto z = vec<int, 4>{};
+        \\  static_assert(__is_same(decltype(b), vec<int, 4>) && __is_same(decltype(z), vec<int, 4>));
+        \\  return a[2] == 3 && a[3] == 0 && b[1] == 6 && z[0] == 0 && last(vec<int, 4>{1, 2, 3, 9}) == 9 ? 0 : 1;
+        \\}
+    , &.{});
+}
+
+test "several operator delete in one class" {
+    const start =
+        \\using size_t = decltype(sizeof 0); extern "C" void note(int); void operator delete(void *) noexcept; void *operator new(size_t);
+        \\namespace std { enum class align_val_t : size_t {}; struct destroying_delete_t { explicit destroying_delete_t() = default; }; }
+        \\
+    ;
+    try runs(start ++
+        \\struct A {
+        \\  long a; ~A() {} static void operator delete(void *p, size_t n) { note(2); ::operator delete(p); } static void operator delete(void *p) { note(1); ::operator delete(p); }
+        \\  static void operator delete[](void *p, size_t n) { note(n >= 24 ? 24 : 0); ::operator delete(p); } static void operator delete[](void *p, int, int);
+        \\};
+        \\struct B { virtual ~B() {} static void operator delete(void *p, size_t n, std::align_val_t) { note(3); ::operator delete(p); } static void operator delete(void *p, size_t n) { note((int)n); ::operator delete(p); } };
+        \\struct C : B { long c[2]; };
+        \\template <class T> struct D { virtual ~D() {} static void operator delete(void *p) { note(sizeof(T)); ::operator delete(p); } static void operator delete(void *p, size_t) { note(4); } };
+        \\struct E : D<short> { ~E() {} };
+        \\int main() { delete new A; delete[] new A[2]; B *b = new C; delete b; D<short> *d = new E; delete d; return 0; }
+    , &.{ 1, 24, 24, 2 });
+    // It destroys the object itself; the one with an alignment is for objects that need it.
+    try runs(start ++
+        \\struct A {
+        \\  int n; explicit A(int n) : n(n) {} ~A() { note(n); }
+        \\  static void operator delete(A *a, std::destroying_delete_t) { note(100); a->~A(); ::operator delete(a); }
+        \\  static void operator delete(void *p) { note(5); }
+        \\};
+        \\struct B : A { B() : A(7) {} };
+        \\struct V { virtual ~V() { note(1); } static void operator delete(V *v, std::destroying_delete_t, size_t n) { note((int)n); v->~V(); ::operator delete(v); } };
+        \\struct W : V { long w; ~W() { note(2); } };
+        \\struct alignas(32) L { char c; static void operator delete(void *p) { note(6); } static void operator delete(void *p, std::align_val_t a) { note((int)a); ::operator delete(p); } static void *operator new(size_t n) { return ::operator new(n); } };
+        \\int main() { delete new A(3); A *b = new B; delete b; V *v = new W; delete v; delete new L; A *none = nullptr; delete none; return 0; }
+    , &.{ 100, 3, 100, 7, 16, 2, 1, 32 });
+    try refused(start ++ "struct A { static void operator delete(void *, int, int); }; void f(A *a) { delete a; } int main() { return 0; }", "fits");
+    try refused(start ++ "struct A { static void operator delete(void *) = delete; static void operator delete(void *, size_t); }; void f(A *a) { delete a; } int main() { return 0; }", "is deleted");
+}
+
+test "a base of an lvalue by an rvalue reference" {
+    try runs(
+        \\template <int I, class T> struct leaf { T t; explicit leaf(T &&t) : t(static_cast<T &&>(t)) {} T &get() { return t; } leaf(leaf &&) = delete; };
+        \\template <class T> struct both : leaf<1, int>, leaf<0, T> { both(int n, T &&t) : leaf<1, int>(static_cast<int &&>(n)), leaf<0, T>(static_cast<T &&>(t)) {} };
+        \\template <class T> T &&get(both<T> &&b) { return static_cast<T &&>(static_cast<leaf<0, T> &&>(b).get()); }
+        \\struct fun { int *p; void operator()() && { ++*p; } };
+        \\int main() { int n = 0; fun f{&n}; both<fun &&> b(1, static_cast<fun &&>(f)); get(static_cast<both<fun &&> &&>(b))(); leaf<1, int> &&l = static_cast<leaf<1, int> &&>(b); l.t = 5; return n == 1 && b.leaf<1, int>::t == 5 ? 0 : 1; }
+    , &.{});
+}
+
+test "memory of new in constants" {
+    try runs(
+        \\struct node { int n; node *next = nullptr; constexpr node(int n) : n(n) {} constexpr ~node() { delete next; } };
+        \\constexpr int chain(int k) { node *first = nullptr; for (int i = 0; i < k; i++) { node *x = new node(i); x->next = first; first = x; } int s = 0; for (node *x = first; x; x = x->next) s = s * 3 + x->n; delete first; return s; }
+        \\static_assert(chain(4) == 3 * 27 + 2 * 9 + 1 * 3);
+        \\constexpr int array(int n) { int *p = new int[n]{1, 2}; int s = 0; for (int i = 0; i < n; i++) s = s * 10 + p[i]; delete[] p; return s; } static_assert(array(4) == 1200);
+        \\struct counted { int *n; constexpr counted() : n(nullptr) {} constexpr ~counted() { if (n) ++*n; } };
+        \\constexpr int all() { int n = 0; counted *p = new counted[3]; for (int i = 0; i < 3; i++) p[i].n = &n; delete[] p; return n; } static_assert(all() == 3);
+        \\struct base { constexpr virtual int id() const { return 1; } constexpr virtual ~base() {} }; struct derived : base { int *n; constexpr derived(int *n) : n(n) {} constexpr int id() const override { return 2; } constexpr ~derived() { *n = 9; } };
+        \\constexpr int poly() { int n = 0; base *b = new derived(&n); int k = b->id(); delete b; return k * 10 + n; } static_assert(poly() == 29);
+        \\constexpr int size(const char *s) { struct text { char *p; int n = 0; constexpr text(const char *s) { while (s[n]) ++n; p = new char[n + 1]{}; for (int i = 0; i < n; i++) p[i] = s[i]; } constexpr ~text() { delete[] p; } }; return text(s).n; }
+        \\constexpr int length = size("four"); static_assert(length == 4);
+        \\int main() { return chain(3) == 2 * 9 + 3 && array(3) == 120 && poly() == 29 ? 0 : 1; }
+    , &.{});
+    // std::allocator and std::construct_at.
+    try runs(
+        \\using size_t = decltype(sizeof 0); void *operator new(size_t); void operator delete(void *) noexcept; constexpr void *operator new(size_t, void *p) noexcept { return p; }
+        \\namespace std {
+        \\  template <class T> struct allocator { constexpr T *allocate(size_t n) { return static_cast<T *>(::operator new(n * sizeof(T))); } constexpr void deallocate(T *p, size_t) { ::operator delete(p); } };
+        \\  template <class T, class... A> constexpr T *construct_at(T *p, A &&...a) { return ::new ((void *)p) T(static_cast<A &&>(a)...); }
+        \\  template <class T> constexpr void destroy_at(T *p) { p->~T(); }
+        \\}
+        \\template <class T> struct list {
+        \\  T *p = nullptr; size_t n = 0, room = 0; std::allocator<T> a;
+        \\  constexpr void add(T t) { if (n == room) { size_t m = room ? 2 * room : 1; T *q = a.allocate(m); for (size_t i = 0; i < n; i++) { std::construct_at(q + i, static_cast<T &&>(p[i])); std::destroy_at(p + i); } if (p) a.deallocate(p, room); p = q; room = m; } std::construct_at(p + n++, static_cast<T &&>(t)); }
+        \\  constexpr ~list() { for (size_t i = 0; i < n; i++) std::destroy_at(p + i); if (p) a.deallocate(p, room); }
+        \\};
+        \\struct pair { int a; long b; constexpr pair(int a, long b) : a(a), b(b) {} };
+        \\constexpr long sum(int n) { list<pair> l; for (int i = 0; i < n; i++) l.add(pair(i, i * i)); long s = 0; for (size_t i = 0; i < l.n; i++) s += l.p[i].a + l.p[i].b; return s; }
+        \\static_assert(sum(10) == 45 + 285);
+        \\int main() { return sum(5) == 10 + 30 ? 0 : 1; }
+    , &.{});
+    try refused("constexpr int f() { int *p = new int[2]{}; delete p; return 1; } static_assert(f()); int main() { return 0; }", "delete[]");
+    try refused("constexpr int f() { int n = 1; delete &n; return 1; } static_assert(f()); int main() { return 0; }", "not from new");
+    try refused("constexpr int *p = new int(3); int main() { return 0; }", "");
+    try refused("constexpr int f() { return *new int; } static_assert(f()); int main() { return 0; }", "without a value");
+}
+
+test "__builtin_bit_cast in constants" {
+    try runs(
+        \\static_assert(__builtin_bit_cast(unsigned, 1.0f) == 0x3f800000 && __builtin_bit_cast(double, 0x4000000000000000ull) == 2.0 && __builtin_bit_cast(int, 0xffffffffu) == -1);
+        \\struct two { unsigned short a; unsigned char b[2]; }; struct bits { unsigned low : 4, high : 12, rest : 16; }; struct gap { char c; int n; }; struct bytes { unsigned char b[8]; };
+        \\constexpr two t = __builtin_bit_cast(two, 0x04030201u); static_assert(t.a == 0x0201 && t.b[0] == 3 && t.b[1] == 4 && __builtin_bit_cast(unsigned, t) == 0x04030201u);
+        \\constexpr bits b = __builtin_bit_cast(bits, 0xabcd1234u); static_assert(b.low == 4 && b.high == 0x123 && b.rest == 0xabcd);
+        \\constexpr bytes y = __builtin_bit_cast(bytes, gap{7, 0x01020304}); static_assert(y.b[0] == 7 && y.b[4] == 4 && y.b[7] == 1);
+        \\int main() { return __builtin_bit_cast(unsigned, t) == 0x04030201u && y.b[5] == 3 ? 0 : 1; }
+    , &.{});
+    try refused("struct gap { char c; int n; }; static_assert(__builtin_bit_cast(long, gap{1, 2}) != 0); int main() { return 0; }", "no value");
+    try refused("int n; constexpr long f() { return __builtin_bit_cast(long, &n); } static_assert(f() != 0); int main() { return 0; }", "pointer");
+}
+
+test "virtual bases in constants" {
+    // Where the base of a variable is, is known in every standard.
+    try runs("struct A { int a = 3; }; struct B : virtual A { int b = 4; }; struct C : B { int c = 5; }; C c; constinit A *a = &c; int main() { return a == static_cast<A *>(&c) && a->a == 3 ? 0 : 1; }", &.{});
+    try runsAs(26,
+        \\struct A { int a; constexpr A(int a) : a(a) {} constexpr virtual int id() const { return a; } };
+        \\struct B : virtual A { int b = 2; constexpr B() : A(10) {} }; struct C : virtual A { int c = 3; constexpr C() : A(20) {} constexpr int id() const override { return a * 100 + c; } };
+        \\struct D : B, C { int d = 4; constexpr D() : A(30) {} };
+        \\constexpr int through(const B &b) { const A &a = b; return a.id(); }
+        \\constexpr D d; static_assert(d.a == 30 && through(d) == 3003 && static_cast<const A &>(static_cast<const C &>(d)).a == 30);
+        \\constexpr int copied() { D x = d; x.a = 1; D y(x); D *p = new D(y); const A *q = p; int r = q->id(); delete p; return r; } static_assert(copied() == 103);
+        \\constexpr int whole() { D x; B &b = x; A &a = b; a.a = 7; return x.a; } static_assert(whole() == 7);
+        \\int main() { const A *p = &d; return p->id() == 3003 && through(d) == 3003 ? 0 : 1; }
+    , &.{});
+    try refused("struct A { int a = 1; }; struct B : virtual A { constexpr B() {} }; constexpr B b; int main() { return 0; }", "virtual bases");
+}
+
+test "a vector as the condition of ?:" {
+    try runs(
+        \\typedef int v4 __attribute__((vector_size(16))); typedef float f4 __attribute__((vector_size(16))); typedef int e4 __attribute__((ext_vector_type(4))); typedef unsigned char b16 __attribute__((vector_size(16)));
+        \\template <class M, class T> T pick(M m, T a, T b) { return m ? a : b; }
+        \\int main() {
+        \\  v4 a = {1, 5, 3, 8}, b = {4, 2, 6, 7}; v4 most = a > b ? a : b; if (most[0] != 4 || most[1] != 5 || most[2] != 6 || most[3] != 8) return 1;
+        \\  f4 x = {1, 2, 3, 4}; f4 y = a ? x : 0.5f; v4 none = {0, 1, 0, 2}; y = pick(none, x, y + y); if (y[0] != 2 || y[1] != 2 || y[2] != 6 || y[3] != 4) return 2;
+        \\  e4 m = {-1, 1, 0, -5}, p = {1, 2, 3, 4}, q = {5, 6, 7, 8}; e4 r = m ? p : q; if (r[0] != 1 || r[1] != 6 || r[2] != 7 || r[3] != 4) return 3;
+        \\  v4 n = none ? 3 : 9; if (n[0] != 9 || n[1] != 3) return 4;
+        \\  b16 s = {1, 0, 1}, t = s ? s + (unsigned char)4 : s; return t[0] == 5 && t[1] == 0 && t[2] == 5 && t[15] == 0 ? 0 : 5;
+        \\}
+    , &.{});
+    try refused("typedef int v4 __attribute__((vector_size(16))); typedef int v2 __attribute__((vector_size(8))); int main() { v4 a = {}; v2 b = {}; a ? b : b; return 0; }", "number of elements");
+}
+
+test "computed goto" {
+    try runs(
+        \\int run(const char *s) {
+        \\  static void *const code[] = {&&stop, &&add, &&twice, &&less}; int n = 0; goto *code[*s++];
+        \\add: n += *s++; goto *code[*s++];
+        \\twice: n *= 2; goto *code[*s++];
+        \\less: --n; goto *code[*s++];
+        \\stop: return n;
+        \\}
+        \\template <class T> T count(T n) { void *p = n > 3 ? &&large : &&small; if (!p) return 0; T k = 0; { struct own { int n; } o{1}; k += o.n; goto *p; } large: k += 10; small: return k + n; }
+        \\int main() { const char s[] = {1, 5, 2, 1, 3, 3, 0}; return run(s) == 12 && count(2) == 3 && count(4L) == 15 ? 0 : 1; }
+    , &.{});
+    try refused("struct S { ~S() {} }; int main() { void *p = &&end; { S s; goto *p; } end: return 0; }", "computed goto");
+    try refused("int main() { void *p = &&nowhere; return p != nullptr; }", "no label");
+}
+
+test "__builtin_assume and words that are shifted in constants" {
+    try runs(
+        \\template <class W, unsigned N> struct words { W w[N]; constexpr W &operator[](unsigned i) { return w[i]; } constexpr const W &operator[](unsigned i) const { return w[i]; } };
+        \\template <bool left, class W, unsigned N> constexpr words<W, N> shift(words<W, N> array, unsigned offset) {
+        \\  constexpr unsigned bits = 8 * sizeof(W); if (offset == 0) return array;
+        \\  constexpr auto at = [](unsigned index) -> int { if constexpr (left) return int(N) - int(index) - 1; return int(index); };
+        \\  const auto get = [&](unsigned index) -> W { const int i = at(index); if (i < 0) return 0; if (i >= int(N)) return 0; return array[static_cast<unsigned>(i)]; };
+        \\  const unsigned whole = offset / bits, rest = offset % bits; __builtin_assume(whole < N); words<W, N> out = {};
+        \\  for (unsigned index = 0; index < N; ++index) {
+        \\    const W a = get(index + whole), b = get(index + whole + 1); W &to = out[static_cast<unsigned>(at(index))];
+        \\    if (rest == 0) to = a; else if constexpr (left) to = static_cast<W>((a << rest) | (b >> (bits - rest))); else to = static_cast<W>((a >> rest) | (b << (bits - rest)));
+        \\  }
+        \\  return out;
+        \\}
+        \\template <class W> struct mask { static constexpr words<W, 3> value = shift<true>(words<W, 3>{0xffff, 0, 1}, 40); };
+        \\static_assert(mask<unsigned>::value[0] == 0 && mask<unsigned>::value[1] == 0xffff00 && mask<unsigned>::value[2] == 0);
+        \\static_assert(shift<false>(words<unsigned, 3>{1, 2, 0x80000000}, 33)[0] == 1);
+        \\int main() { return mask<unsigned>::value[1] == 0xffff00 && shift<false>(words<unsigned, 3>{1, 2, 4}, 1)[0] == 0 ? 0 : 1; }
+    , &.{});
+    try refused("constexpr int f(int n) { __builtin_assume(n > 3); return n; } static_assert(f(4) == 4); static_assert(f(3) == 3); int main() { return 0; }", "__builtin_assume");
+}
+
+test "__int128 where it goes through memory" {
+    const src =
+        \\typedef __int128 wide;
+        \\struct S { wide v; S(const wide &x) : v(x) {} virtual wide get(int k) { return v + k; } };
+        \\struct T : S { T(wide x) : S(x) {} wide get(int k) override { return S::get(k) - 1; } };
+        \\struct both { wide a; int b; };
+        \\wide twice(wide a) { return a * 2; }
+        \\wide last(long, long, long, long, long, long, long, long, long, long, long, long, wide x) { return x; }
+        \\both make(wide a) { return {twice(a), 1}; }
+        \\bool less(const wide &a, const wide &b) { return a < b; }
+        \\template <class F> wide apply(F f, wide x) { return f(x); }
+        \\int main() {
+        \\  T t(twice(5)); S *s = &t; const wide &r = twice(3); wide n = last(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, s->get(2)); n += twice(n); wide (*f)(wide) = [](wide x) { return twice(x); };
+        \\  twice(1); return less(twice(1), make(n).a) && r == 6 && n == 33 && (bool)apply(f, 4) && -twice(2) == -4 ? 0 : 1;
+        \\}
+    ;
+    // Its function of the library gives its result back in the same way.
+    const part = "\nunsigned __int128 part(unsigned __int128 a, unsigned __int128 b) { return a / b; }";
+    try runs(src, &.{});
+    try compiles(src ++ part, .s390x, .s390x, 2);
+    try compiles(src ++ part, .sparc64, .sparcv9, 8);
+    try compiles(src ++ part, .mips64, .n64, 4);
+    try compiles(src ++ part, .powerpc64le, .elfv2, 3);
+    try compiles(src ++ part, .riscv64, .lp64d, 10);
 }

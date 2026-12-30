@@ -27,6 +27,7 @@ const check = @import("check.sig");
 const deduce = @import("deduce.sig");
 const traits = @import("traits.sig");
 const guides = @import("guides.sig");
+const dealloc = @import("dealloc.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -1736,6 +1737,7 @@ pub fn finish(p: *Parser) Error!void {
         while (i < u.decls.len) : (i += 1) {
             const d = u.decl(i);
             if (d.kind != .function or !d.flags.wanted or d.flags.invalid) continue;
+            if (u.funcOf(i).role == .destructor and u.funcOf(i).virtual) try dealloc.wantOf(p, u.memberOf(i).?);
             if (u.funcOf(i).body != none) continue;
             const where = d.loc;
             define(p, i, where) catch |e| {
@@ -1873,7 +1875,9 @@ fn explicitSpecialization(p: *Parser) Error!void {
     const d = try decls.declarator(p, ty, .named);
     const is_function = u.types.kind(d.ty) == .func;
     const own = d.name.decl != none and u.decl(d.name.decl).kind == .template;
-    if (is_function and (own or d.name.set != none)) {
+    // `template <> A<int>::A(int) : ...`
+    const constructs = s.no_type and d.name.decl != none and u.decl(d.name.decl).kind == .class;
+    if (is_function and (own or constructs or d.name.set != none)) {
         const f = try functionOfTemplate(p, &d, d.ty) orelse return p.failAt(d.loc, "no template '{s}' makes this function", d.name.sym);
         if (u.decl(f).from != none) if (u.instance(u.decl(f).from, u.decl(f).args)) |i| {
             u.instances.at(i).state = .explicit;

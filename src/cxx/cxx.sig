@@ -49,6 +49,8 @@ pub const constraints = @import("constraints.sig");
 pub const bindings = @import("bindings.sig");
 pub const vectors = @import("vectors.sig");
 pub const inline_asm = @import("inline_asm.sig");
+pub const dealloc = @import("dealloc.sig");
+pub const memory = @import("memory.sig");
 
 test {
     _ = base;

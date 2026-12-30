@@ -450,6 +450,8 @@ pub const Op = enum(u8) {
     offset_of,
     /// `a`: statement.
     statement_expr,
+    /// `&&x`: `a`: the label. Its value is a number that only `goto *` of the same function understands.
+    label_address,
     va_arg,
     /// Implicit: `a` is evaluated to a temporary object whose name this is.
     materialize,
@@ -480,6 +482,7 @@ pub const Op = enum(u8) {
     @"break",
     @"continue",
     @"return",
+    /// `a`: the label, or none: then `b` is what `goto *` is given.
     goto,
     label,
     /// `a`: block, `b`: list of handlers. `alt`: the whole body of a constructor or destructor.
@@ -616,6 +619,10 @@ pub const Unit = struct {
         initializer_list: Sym,
         type_info: Sym,
         align_val_t: Sym,
+        destroying_delete_t: Sym,
+        allocator: Sym,
+        allocate: Sym,
+        deallocate: Sym,
         nothrow_t: Sym,
         bad_alloc: Sym,
         begin: Sym,

@@ -66,6 +66,8 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `check.sig` | types and conversions of a tree once it is read; initialization, returns, loops over ranges |
 | `convert.sig` | conversion sequences, overload resolution, constructors, aggregates |
 | `constant.sig` | values of constant expressions |
+| `memory.sig` | in constants: memory of `new`, whole objects and their virtual bases, `__builtin_bit_cast` |
+| `dealloc.sig` | which `operator delete` of a class is used |
 | `template.sig`, `deduce.sig`, `traits.sig` | instances; deduction and partial order; traits, constraints, concepts |
 | `constraints.sig` | which of two constraints says more |
 | `guides.sig` | arguments of class templates found from an initializer, deduction guides |
@@ -165,12 +167,19 @@ and the function has one step that reads and writes these registers. Without ope
 
 Errors that say "not supported": coroutines, modules, explicit object parameters, class template arguments found through an
 alias template that fixes some of the arguments of its class, constant variables as arguments for parameters that are references, objects with an unnamed union or with
-addresses of parts as template arguments, atomic arithmetic by built-in functions on more than 8 bytes, `?:` with a vector as its condition, `++` of vectors,
+addresses of parts as template arguments, atomic arithmetic by built-in functions on more than 8 bytes, `++` of vectors,
 elements named `.x`, `vector_size` that depends on a template parameter, division of complex integers, `__builtin_reduce_` of
 floats, the `__builtin_ia32_` functions, `asm goto`, operands of `asm` on the x87 stack or in two registers, flags as outputs,
-defaults given to a function template before its definition, computed goto, classes with several `operator delete`, thunks of variadic functions, lists for
-classes with virtual bases, arithmetic on `_Float16`. In constants: `new` and `delete`, `__builtin_bit_cast`, virtual bases,
-vectors and `_Complex`.
+defaults given to a function template before its definition, thunks of variadic functions, lists for
+classes with virtual bases, arithmetic on `_Float16`. In constants: vectors and `_Complex`.
+
+**Memory in constants** has its cells at the end of the room of `Parser.cells`, because it outlives the variables of the
+function that asked for it. All of it must be given back before the constant is finished. Memory of `operator new` (only
+in `std::allocator`) has no type until its `void *` becomes a pointer to one. Objects with virtual bases are constants
+since C++26; where such a base is in a variable is known in every standard.
+
+**Computed goto**: `&&x` is a number, and all `goto *` of a function meet in one switch over the labels whose address is
+taken. It is refused where it could leave a block with objects that are destroyed.
 
 Differences without an error at the place:
 
@@ -206,7 +215,7 @@ Lines are estimates.
 | Work | Lines |
 |---|---|
 | Explicit object parameters, other refusals above | 1500 |
-| `new`, `__builtin_bit_cast`, vectors in constants | 600 |
+| Vectors in constants | 250 |
 | Coroutines | 1500 |
 | Reading all of libc++ and its tests | 3000 changed |
 | Later: Microsoft ABI | 5000 |

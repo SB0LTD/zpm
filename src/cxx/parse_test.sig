@@ -645,10 +645,12 @@ test "what is not supported is said" {
     try bad("int f() { co_return 1; }", "not supported");
     try bad("int g[2]; auto f() { return [g] { return 1; }; }", "");
     try bad("void f() { int g[2]; auto h = [g] { return g[0]; }; }", "not supported");
-    try bad("constexpr int f() { int *p = new int(3); int n = *p; delete p; return n; } static_assert(f() == 3);", "not supported");
+    try good("constexpr int f() { int *p = new int(3); int n = *p; delete p; return n; } static_assert(f() == 3);");
+    try bad("constexpr int f() { int *p = new int(3); return *p; } static_assert(f() == 3);", "not given back");
+    try bad("constexpr int f() { int *p = new int(3); delete p; return *p; } static_assert(f() == 3);", "given back");
     // Not taken for a failed substitution.
     try bad(
-        \\constexpr int n() { int *p = new int(3); return *p; }
+        \\typedef int v4 __attribute__((vector_size(16))); constexpr int n() { v4 v = {3}; return v[0]; }
         \\template<int N> struct A {};
         \\template<class T> A<n() + sizeof(T)> f(T); int f(...);
         \\int x = f(1);

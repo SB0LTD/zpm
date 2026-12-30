@@ -31,6 +31,7 @@ const atomics = @import("atomics.sig");
 const builtins = @import("builtins.sig");
 const overflow = @import("overflow.sig");
 const guides = @import("guides.sig");
+const dealloc = @import("dealloc.sig");
 const comparisons = @import("compare.sig");
 
 const none = base.none;
@@ -313,7 +314,7 @@ fn typed(p: *Parser, x: *const Tree) Error!Tree {
             return y;
         },
         .nothing => return p.failAt(x.loc, "a value is expected here, not a type", none),
-        .int, .real, .string, .null_ptr, .materialize, .default_arg => return y,
+        .int, .real, .string, .null_ptr, .label_address, .materialize, .default_arg => return y,
         .statement_expr => {
             y.ty = .basic(.void);
             if (x.a == none or t.kind(u.tree(x.a).ty) == .void) return y;
@@ -940,6 +941,7 @@ fn conditional(p: *Parser, x: *const Tree) Error!Tree {
     const t = &u.types;
     var y = x.*;
     if (x.b == none) return comparisons.orElse(p, x);
+    if (t.kind(t.unatomic(u.tree(x.a).ty)) == .vector) return vectors.choose(p, x);
     y.a = try toBool(p, x.a);
     const b = try single(p, x.b);
     const c = try single(p, x.c);
@@ -1406,7 +1408,19 @@ fn staticCast(p: *Parser, y: *const Tree, e: u32, target: Type) Error!?Tree {
             }
         }
         // An lvalue as an rvalue.
-        if (t.kind(target) == .rref and x.category == .lvalue and x.ty.sameBare(to) and to.covers(x.ty)) return try finishCast(p, y.*, e, target);
+        if (t.kind(target) == .rref and x.category == .lvalue and to.covers(x.ty)) {
+            if (x.ty.sameBare(to)) return try finishCast(p, y.*, e, target);
+            // The base in it, not a copy of that.
+            const b = u.classType(to);
+            if (f != null and b != null and f.? != b.?) {
+                _ = try convert_.needClass(p, x.ty, x.loc);
+                if (lookup.derives(u, f.?, b.?)) {
+                    const path = (try layout.findBase(u, f.?, b.?)) orelse return null;
+                    if (path.ambiguous) return p.failAt(x.loc, "the class has this base more than once", none);
+                    return try finishCast(p, y.*, e, target);
+                }
+            }
+        }
     }
     const c = try convert_.sequence(p, e, target, .{ .explicit = true });
     if (c.good()) {
@@ -1511,10 +1525,16 @@ fn construct(p: *Parser, x: *const Tree) Error!Tree {
         y.b = try u.makeList(&.{});
         return y;
     }
-    if (args.len == 0) return u.tree(try convert_.zero(p, ty, x.loc)).*;
+    if (args.len == 0) {
+        const e = try convert_.zero(p, ty, x.loc);
+        return if (vectors.isWide(t, ty)) vectors.whole(e, ty, x.loc) else u.tree(e).*;
+    }
     if (args.len != 1 and !(x.flags.braces and vectors.isWide(t, ty))) return p.failAt(x.loc, "one value is expected here", none);
     const l = if (x.flags.braces) try p.make(.{ .op = .braced, .b = x.b, .ty = .basic(.braced), .loc = x.loc, .flags = .{ .checked = true } }) else args[0];
-    if (x.flags.braces) return u.tree(try convert(p, l, ty)).*;
+    if (x.flags.braces) {
+        const e = try convert(p, l, ty);
+        return if (vectors.isWide(t, ty)) vectors.whole(e, ty, x.loc) else u.tree(e).*;
+    }
     return (try staticCast(p, &.{ .op = .cast, .sub = @backingInt(unit.CastKind.functional), .a = l, .ty = ty.bare(), .loc = x.loc }, l, ty)) orelse p.failAt(x.loc, "this conversion is not possible", none);
 }
 
@@ -1621,6 +1641,11 @@ fn new(p: *Parser, x: *const Tree) Error!Tree {
     try allocationFunctions(p, if (array) "operator new[]" else "operator new", class, x.flags.alt);
     if (z.alignment > 16 and (u.stack.len == mark or u.memberOf(u.stack.items[mark]) == null)) try withImplicit(p, try u.symbols.intern(if (array) "operator new[]" else "operator new"), mark);
     const n = u.stack.len;
+    // What takes the memory back when the object cannot be made.
+    if (class) |c| if (!x.flags.alt) {
+        const form = try dealloc.usual(u, c, array, z.alignment, true);
+        if (form) |y_| if (y_.f != none and !u.funcOf(y_.f).deleted) want(p, y_.f);
+    };
     // What the plain ones promise.
     const most = target_more.newAlign(u.target);
     if (n == mark or (u.list(x.b).len == 0 and z.alignment <= most and onlyPlacement(u, u.stack.from(mark)))) {
@@ -1732,15 +1757,17 @@ fn delete(p: *Parser, x: *const Tree) Error!Tree {
     if (t.kind(t.pointee(ty)) == .void) return p.failAt(x.loc, "a void* cannot be deleted", none);
     if (try convert_.needClass(p, t.pointee(ty), x.loc)) |c| {
         if (!u.classOf(c).complete) return p.failAt(x.loc, "the class '{s}' is not complete", u.decl(c).name);
-        try needDestructor(p, c, x.loc);
-        const mark = u.stack.len;
-        defer u.stack.len = mark;
-        const own = try u.symbols.intern(if (x.flags.braces) "operator delete[]" else "operator delete");
-        _ = try lookup.inClass(u, c, own, .any);
-        if (u.stack.len - mark > 1) return p.failAt(x.loc, "a class with several operator delete is not supported yet", none);
-        if (u.stack.len != mark and !x.flags.alt) {
-            y.b = u.stack.items[mark];
+        try layout.layOut(u, c);
+        const form: dealloc.Form = if (x.flags.alt) .{} else try dealloc.usual(u, c, x.flags.braces, u.classOf(c).full_align, false) orelse return p.failAt(x.loc, "no operator delete of class '{s}' fits", u.decl(c).name);
+        if (form.f != none) {
+            if (u.funcOf(form.f).deleted) return p.failAt(x.loc, "the operator delete of class '{s}' is deleted", u.decl(c).name);
+            y.b = form.f;
             want(p, y.b);
+        }
+        // A destroying one does what the destructor would.
+        if (!form.destroying) try needDestructor(p, c, x.loc) else {
+            const d = try classes.special(p, c, .destructor);
+            if (d != none and !u.funcOf(d).deleted) want(p, d);
         }
     }
     return y;
@@ -1818,6 +1845,7 @@ pub fn mayThrow(p: *Parser, i: u32) Error!bool {
         },
         .delete => {
             const c = u.classType(u.types.pointee(u.tree(x.a).ty)) orelse return mayThrow(p, x.a);
+            if (x.b != none) if (dealloc.formOf(u, x.b)) |y| if (y.destroying) return try functionThrows(p, x.b) or try mayThrow(p, x.a);
             const d = try classes.special(p, c, .destructor);
             return (d != none and try functionThrows(p, d)) or try mayThrow(p, x.a);
         },
@@ -2303,6 +2331,18 @@ fn memberInit(c: *Written, p: *Parser) Error!void {
     } else {
         const n = try p.name(.{ .want_type = true, .filter = .types });
         ty = try decls.typeOfName(p, &n) orelse return p.failAt(where, "'{s}' is no member and no base", n.sym);
+        if (p.pack.counting and u.types.isDependent(ty)) {
+            // `: Base<Ts>(args)...`: which base it is shows when the elements are read one by one.
+            const mark = u.stack.len;
+            defer u.stack.len = mark;
+            if (p.at(.l_brace)) {
+                _ = try exprs.bracedList(p);
+                return;
+            }
+            try p.expect(.l_paren);
+            try exprs.expressionList(p, .r_paren);
+            return p.expect(.r_paren);
+        }
         target = u.classType(ty) orelse return p.failAt(where, "'{s}' is no member and no base", n.sym);
         if (target == c.class) {
             c.delegates = true;

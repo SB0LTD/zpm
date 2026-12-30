@@ -192,7 +192,7 @@ pub fn stmt(l: *Lower, i: u32) Error!void {
             try l.goto(e.block);
         },
         .@"return" => try returnStatement(l, &x),
-        .goto => try gotoStatement(l, i, x.a),
+        .goto => if (x.a == none) try computedGoto(l, i, x.b) else try gotoStatement(l, i, x.a),
         .label => {
             try l.enter(try labelBlock(l, x.a));
             try l.stmt(x.c);
@@ -489,6 +489,51 @@ const Path = struct {
 };
 
 fn gotoStatement(l: *Lower, i: u32, d: u32) Error!void {
+    try l.unwind(try depthAt(l, i, d));
+    return l.goto(try labelBlock(l, d));
+}
+
+/// `goto *e`: every label whose address the function takes may be meant, so none of them may need
+/// that something is destroyed on the way.
+fn computedGoto(l: *Lower, i: u32, e: u32) Error!void {
+    const u = l.u;
+    const old = l.beginFull();
+    const v = (try l.expr(e)).v;
+    try l.endFull(old);
+    var d = u.scope(u.decl(l.g.decl).inner).first;
+    while (d != none) : (d = u.decl(d).sibling) {
+        if (u.decl(d).kind != .label or !u.decl(d).flags.used) continue;
+        const depth = try depthAt(l, i, d);
+        for (l.m.cleanups.from(depth)) |c| if (!c.kind.isExceptional() and c.kind != .try_ and c.kind != .dead) return l.no(i, "a computed goto out of a block with objects that are destroyed at its end");
+    }
+    if (l.goto_block == none) {
+        l.goto_block = try l.newBlock();
+        l.goto_slot = try l.newSlot(8, 8);
+    }
+    try l.store(l.ptr, try l.slotRef(l.goto_slot), v, false);
+    return l.goto(l.goto_block);
+}
+/// The code behind all computed gotos of function `f`: finds the label by its number.
+pub fn computedGotos(l: *Lower, f: u32) Error!void {
+    const u = l.u;
+    const mark = l.m.cases.len;
+    defer l.m.cases.len = mark;
+    var d = u.scope(u.decl(f).inner).first;
+    while (d != none) : (d = u.decl(d).sibling) {
+        if (u.decl(d).kind != .label or !u.decl(d).flags.used) continue;
+        _ = try l.m.cases.add(.{ .lo = d, .hi = d, .block = try labelBlock(l, d) });
+    }
+    const list = l.m.cases.from(mark);
+    std.mem.sort(Case, list, false, before);
+    l.cur = l.goto_block;
+    const v = try l.load(l.ptr, try l.slotRef(l.goto_slot), false);
+    // Another number is no label: what happens then is not defined.
+    return dispatch(l, v, l.ptrInt(), list, try l.newBlock());
+}
+
+/// How many of the cleanups stay when statement `i` jumps to label `d`. An error when it would pass
+/// by something that has to be made.
+fn depthAt(l: *Lower, i: u32, d: u32) Error!u32 {
     const u = l.u;
     var w: Path = .{};
     if (!try w.find(u, l.body, d)) return l.no(i, "the label is not in the body of this function");
@@ -521,8 +566,7 @@ fn gotoStatement(l: *Lower, i: u32, d: u32) Error!void {
             else => {},
         }
     }
-    try l.unwind(depth);
-    return l.goto(try labelBlock(l, d));
+    return depth;
 }
 /// Whether the jump comes from the same `try` or handler.
 fn isInside(l: *Lower, tree: u32, kind: lower.Cleanup.Kind, depth: u32) bool {

@@ -103,6 +103,7 @@ pub fn expr(l: *Lower, i: u32) Error!Value {
             return .none;
         },
         .va_arg => return variadic.next(l, i, &x),
+        .label_address => return .{ .v = try l.con(l.ptr, x.a) },
         .statement_expr => {
             const w = try gen_stmt.enter(l, i, &x);
             var v: Value = .none;
@@ -555,6 +556,7 @@ fn binary(l: *Lower, i: u32, x: *const Tree) Error!Value {
 /// `a ? b : c` for values.
 fn conditional(l: *Lower, x: *const Tree) Error!Value {
     const u = l.u;
+    if (u.types.kind(u.tree(x.a).ty) == .vector) return vectors.chooseCode(l, x);
     const rep = l.repOf(x.ty);
     const yes = try l.newBlock();
     const other = try l.newBlock();

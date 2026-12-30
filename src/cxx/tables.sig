@@ -452,7 +452,13 @@ const Pointers = struct {
                 if (!old) _ = try x.relocs.add(.{ .at = at + y.at, .link = table.link, .add = point });
             }
         }
-        try x.inFields(d, at, shared or u.classOf(d).key == .@"union");
+        const inside = shared or u.classOf(d).key == .@"union";
+        try x.inFields(d, at, inside);
+        const c = u.classOf(d).*;
+        for (0..c.nvbases) |k| {
+            const v = u.extra.items[c.vbases + 3 * k];
+            try x.inFields(v, at + layout.virtualBase(u, d, v).?, inside);
+        }
     }
     fn inFields(x: *Pointers, d: u32, at: u64, shared: bool) Error!void {
         const u = x.m.u;
