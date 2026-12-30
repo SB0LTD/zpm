@@ -614,6 +614,10 @@ pub const Scratch = struct {
 
 pub const Caps = struct { insts: u32, blocks: u32, extra: u32, slots: u32 };
 
+/// A place in the frame that stays from the end of the prologue to the way out: a register by
+/// DWARF's number, or on WebAssembly the number of a local, plus `off`.
+pub const Anchor = struct { reg: u32 = none, off: i64 = 0 };
+
 pub const Func = struct {
     insts: []Inst,
     n: u32 = 0,
@@ -649,6 +653,10 @@ pub const Func = struct {
     np: u32 = 0,
     scopes: []Scope = &.{},
     nsc: u32 = 0,
+    /// For debug information, set when the code is written: `Slot.off` counts from here in the
+    /// slots that are `used`, and this is what `frame` with the number 1 gives.
+    slots_at: Anchor = .{},
+    frame_at: Anchor = .{},
 
     pub fn init(s: *Scratch, caps: Caps) Error!Func {
         return .{

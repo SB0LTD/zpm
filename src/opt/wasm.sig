@@ -107,6 +107,8 @@ pub fn generate(f: *Func, s: *Scratch, conf: Config, sink: anytype) !void {
     const in = try stackify(f, s, uses);
     var frame = try layout(f, &conf, uses);
     const c = try color(f, s, &conf, uses, in, &frame);
+    f.slots_at = .{ .reg = frame.base };
+    f.frame_at = f.slots_at;
     try sink.begin(.{ .locals = c.types[conf.params.len..c.n], .size = frame.size });
     var e: Shape(@TypeOf(sink.*)) = .{
         .f = f,

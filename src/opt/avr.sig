@@ -2059,6 +2059,11 @@ fn E(comptime Sink: type) type {
                 while (left != 0 and x != l.order[0] and e.isEmpty(x)) : (left -= 1) x = l.blk[x].succ[0];
                 e.to[b] = if (left == 0) b else x;
             }
+            // The register pair Y.
+            if (l.frame) {
+                f.slots_at = .{ .reg = as.y };
+                f.frame_at = .{ .reg = as.y };
+            }
             try e.enter();
             for (l.order[0..l.no], 0..) |b, k| {
                 if (e.to[b] != b) continue;

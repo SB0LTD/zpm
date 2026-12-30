@@ -1636,6 +1636,8 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     // Without a call there is no slot to keep it in, and no need.
     if (gp and !lay.has_call and conf.gp == .lost) e.conf.gp = .kept;
     const fwd = try emit.forward(f, s, &e);
+    f.slots_at = .{ .reg = sp };
+    f.frame_at = if (record) .{ .reg = fp } else .{};
     if (!conf.naked) try e.enter();
     for (f.rpo[0..f.nr], 0..) |b, k| {
         if (fwd[b] != b) continue;

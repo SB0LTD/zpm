@@ -997,6 +997,8 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         .size = size,
         .spare = spare,
     };
+    f.slots_at = .{ .reg = fp, .off = -@as(i64, size) };
+    f.frame_at = .{ .reg = fp };
     const fwd = try emit.forward(f, s, &e);
     for (f.rpo[0..f.nr], 0..) |b, k| {
         if (fwd[b] != b) continue;
@@ -1057,7 +1059,12 @@ pub const Words = struct {
     nj: usize = 0,
     refs: []Ref,
     nr: usize = 0,
+    /// By `at`; a place may follow itself. Empty: not wanted.
+    lines: []Line = &.{},
+    nl: usize = 0,
 
+    /// The instructions from here on come from there: see `ir.Inst.loc`.
+    pub const Line = struct { at: u32, loc: u32 };
     pub const Jump = struct { at: u32, m: M };
     /// `m.op` is lddw (the address of the symbol + imm) or call.
     pub const Ref = struct { at: u32, m: M };
@@ -1072,6 +1079,11 @@ pub const Words = struct {
     }
     pub fn inst(p: *Words, m0: M) Error!void {
         var m = m0;
+        if (p.lines.len != 0 and m.loc != 0 and (p.nl == 0 or p.lines[p.nl - 1].loc != m.loc)) {
+            if (p.nl == p.lines.len) return error.NoSpace;
+            p.lines[p.nl] = .{ .at = p.n, .loc = m.loc };
+            p.nl += 1;
+        }
         if (m.aux != none) {
             if (m.op.isJump()) {
                 if (p.nj == p.jumps.len) return error.NoSpace;

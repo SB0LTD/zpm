@@ -835,6 +835,9 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     try sink.begin(frame);
 
     var e: E(@TypeOf(sink)) = .{ .f = f, .r = r, .conf = conf, .sink = sink, .moves = try s.take(Move, lay.max_moves), .frame = frame };
+    // rbp and rsp in DWARF.
+    f.slots_at = if (conf.dynamic) .{ .reg = 6, .off = -(@as(i64, frame.size) + conf.extra + 8 * @as(i64, @popCount(frame.saved_gp))) } else .{ .reg = 7 };
+    f.frame_at = .{ .reg = 6 };
     const fwd = try forward(f, s, &e);
     for (f.rpo[0..f.nr], 0..) |b, i| {
         if (fwd[b] != b) continue;

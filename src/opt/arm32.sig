@@ -1067,6 +1067,34 @@ const Frame = struct {
     }
 };
 
+/// How to undo the frame, from a byte of the code on; the words are those of RISC-V.
+pub const Unwind = struct {
+    at: u32,
+    op: Op,
+
+    pub const Op = @import("riscv64.sig").Unwind.Op;
+};
+
+/// Tells a sink that wants to know (it has frame(Unwind.Op)) how the frame is undone. Only
+/// functions with a frame record are described.
+pub fn told(e: anytype, op: Unwind.Op) !void {
+    const S = switch (@typeInfo(@TypeOf(e.sink))) {
+        .pointer => |p| p.child,
+        else => @TypeOf(e.sink),
+    };
+    if (comptime !@hasDecl(S, "frame")) return;
+    if (e.frame.record) try e.sink.frame(op);
+}
+/// The registers of `set` have been pushed, or popped, `above` bytes below the stack pointer the
+/// caller had.
+pub fn toldSet(e: anytype, set: u32, above: u32, push: bool) !void {
+    var off = -@as(i64, above) - 4 * @as(i64, @popCount(set));
+    for (0..16) |g| if ((set >> @intCast(g)) & 1 != 0) {
+        try told(e, if (push) .{ .saved = .{ .reg = @intCast(g), .off = off } } else .{ .restored = @intCast(g) });
+        off += 4;
+    };
+}
+
 /// Finds out what the output needs, and keeps none of it.
 const Dry = struct {
     pub fn label(_: *Dry, _: B) Error!void {}
@@ -1272,15 +1300,27 @@ fn E(comptime Sink: type) type {
         fn enter(e: *Self) !void {
             if (e.conf.naked) return;
             const x = &e.frame;
-            if (e.conf.varargs) try e.sink.inst(.{ .op = .push, .imm = 0x000f });
+            const args: u32 = if (e.conf.varargs) args_size else 0;
+            if (e.conf.varargs) {
+                try e.sink.inst(.{ .op = .push, .imm = 0x000f });
+                try told(e, .{ .cfa = .{ .reg = sp, .off = args } });
+            }
             const second = e.upperSet();
             const first = x.gp & ~second;
+            const high = args + 4 * @as(u32, @popCount(first));
             if (first != 0) try e.sink.inst(.{ .op = .push, .imm = first });
             if (x.record) {
                 const fp = e.conf.fp();
-                try e.addImm(fp, sp, 4 * @as(i64, @popCount(first & ((@as(u32, 1) << @intCast(fp)) - 1))));
+                try told(e, .{ .cfa = .{ .reg = sp, .off = high } });
+                try toldSet(e, first, args, true);
+                const under = 4 * @as(i64, @popCount(first & ((@as(u32, 1) << @intCast(fp)) - 1)));
+                try e.addImm(fp, sp, under);
+                try told(e, .{ .cfa = .{ .reg = fp, .off = high - under } });
             }
-            if (second != 0) try e.sink.inst(.{ .op = .push, .imm = second });
+            if (second != 0) {
+                try e.sink.inst(.{ .op = .push, .imm = second });
+                try toldSet(e, second, high, true);
+            }
             if (x.nsse != 0) try e.out(.{ .op = .vpush, .d = vec + 8, .imm = x.nsse });
             // Each page in turn, so that a full stack is noticed.
             const done: i64 = if (e.conf.probe) x.size & ~@as(u32, 4095) else 0;
@@ -1304,6 +1344,8 @@ fn E(comptime Sink: type) type {
             if (to != null and e.conf.varargs) return error.Unsupported;
             const second = e.upperSet();
             const first = x.gp & ~second;
+            const args: u32 = if (e.conf.varargs) args_size else 0;
+            try told(e, .remember);
             if (x.realign != 0) {
                 const fp = e.conf.fp();
                 const below = 4 * @as(u32, @popCount(second | (first & ((@as(u32, 1) << @intCast(fp)) - 1)))) + 8 * x.nsse;
@@ -1315,20 +1357,36 @@ fn E(comptime Sink: type) type {
                 try e.out(.{ .op = .mov, .d = sp, .b = t1 });
             } else if (x.size != 0) try e.addImm(sp, sp, x.size);
             if (x.nsse != 0) try e.out(.{ .op = .vpop, .d = vec + 8, .imm = x.nsse });
-            if (second != 0) try e.sink.inst(.{ .op = .pop, .imm = second });
+            if (second != 0) {
+                try e.sink.inst(.{ .op = .pop, .imm = second });
+                try toldSet(e, second, 0, false);
+            }
             if (e.conf.varargs) {
                 // Its frame record has the return address.
                 try e.sink.inst(.{ .op = .pop, .imm = first });
+                try told(e, .{ .cfa = .{ .reg = sp, .off = args } });
+                try toldSet(e, first, 0, false);
                 try e.addImm(sp, sp, args_size);
-                return e.sink.inst(.{ .op = .bx, .a = lr });
+                try told(e, .{ .cfa = .{ .reg = sp, .off = 0 } });
+                try e.sink.inst(.{ .op = .bx, .a = lr });
+                return told(e, .recall);
             }
             if (to) |m| {
                 if (first != 0) try e.sink.inst(.{ .op = .pop, .imm = first });
-                return e.sink.inst(m);
+                try told(e, .{ .cfa = .{ .reg = sp, .off = 0 } });
+                try toldSet(e, first, 0, false);
+                try e.sink.inst(m);
+                return told(e, .recall);
             }
-            if (first & (1 << lr) != 0) return e.sink.inst(.{ .op = .pop, .imm = (first & ~@as(u32, 1 << lr)) | (1 << pc) });
+            if (first & (1 << lr) != 0) {
+                try e.sink.inst(.{ .op = .pop, .imm = (first & ~@as(u32, 1 << lr)) | (1 << pc) });
+                return told(e, .recall);
+            }
             if (first != 0) try e.sink.inst(.{ .op = .pop, .imm = first });
+            try told(e, .{ .cfa = .{ .reg = sp, .off = 0 } });
+            try toldSet(e, first, 0, false);
             try e.sink.inst(.{ .op = .bx, .a = lr });
+            try told(e, .recall);
         }
 
         fn three(e: *Self, op: as.Op, i: *const ir.Inst, d: u8) !void {
@@ -1887,6 +1945,8 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         .frame = dry.frame,
         .spare = dry.spare,
     };
+    f.slots_at = .{ .reg = sp };
+    f.frame_at = if (rec) .{ .reg = conf.fp() } else .{};
     try e.body(fwd);
     if (e.used_lr and !save_lr and !conf.naked) return error.Unsupported;
 }
@@ -1916,6 +1976,12 @@ pub const Words = struct {
     pool: thumb1.Pool = .{},
     /// A jump goes so far that it destroys lr.
     lost_lr: bool = false,
+    /// Room for what `Unwind` says; empty: nobody asks.
+    unwind: []Unwind = &.{},
+    nu: usize = 0,
+    /// Where the code of another place in the source begins (`M.loc`); empty: nobody asks.
+    lines: []Line = &.{},
+    nl: usize = 0,
 
     pub const Jump = struct { at: u32, nr: u32, m: M };
     /// In Thumb-1 `at` is, for a `sym`, where the number stands. `near`: with `relative` and
@@ -1931,6 +1997,14 @@ pub const Words = struct {
         pub const table = 6;
     };
 
+    pub const Line = struct { at: u32, loc: u32 };
+
+    pub fn frame(p: *Words, op: Unwind.Op) Error!void {
+        if (p.unwind.len == 0) return;
+        if (p.nu == p.unwind.len) return error.NoSpace;
+        p.unwind[p.nu] = .{ .at = p.n, .op = op };
+        p.nu += 1;
+    }
     pub fn put(p: *Words, c: as.Code) Error!void {
         if (p.b.len - p.n < c.n) return error.NoSpace;
         @memcpy(p.b[p.n..][0..c.n], c.b[0..c.n]);
@@ -1940,6 +2014,11 @@ pub const Words = struct {
         p.labels[b] = p.n;
     }
     pub fn inst(p: *Words, m: M) Error!void {
+        if (p.lines.len != 0 and m.loc != 0 and (p.nl == 0 or p.lines[p.nl - 1].loc != m.loc)) {
+            if (p.nl == p.lines.len) return error.NoSpace;
+            p.lines[p.nl] = .{ .at = p.n, .loc = m.loc };
+            p.nl += 1;
+        }
         if (p.isa.thumb1) return thumb1.write(p, m);
         if (p.ns == p.starts.len) return error.NoSpace;
         p.starts[p.ns] = p.n;
@@ -1985,6 +2064,8 @@ pub const Words = struct {
         p.ns = 0;
         p.nj = 0;
         p.nr = 0;
+        p.nu = 0;
+        p.nl = 0;
         p.pool = .{ .tries = p.pool.tries };
         p.lost_lr = false;
         @memset(p.labels, none);

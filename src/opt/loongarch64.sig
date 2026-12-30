@@ -82,7 +82,11 @@ pub const Config = struct {
 };
 const Conf = Config;
 
-/// Everything after the machine-independent passes. `sink` has label(block) and inst(M).
+/// How to undo the frame, from an instruction on, in the same words as on RISC-V.
+pub const Unwind = @import("riscv64.sig").Unwind;
+
+/// Everything after the machine-independent passes. `sink` has label(block), inst(M) and
+/// frame(Unwind.Op).
 pub fn generate(f: *Func, s: *Scratch, conf: Config, sink: anytype) !void {
     try select(f, s);
     const r = try ra.For(Target).run(f, s, conf);
@@ -933,6 +937,26 @@ fn E(comptime Sink: type) type {
             }
         }
         const args_size = 64;
+        /// For whoever finds the way back up the stack: `Code.unwind`.
+        fn frame(e: *Self, op: Unwind.Op) !void {
+            if (!e.conf.naked) try e.sink.frame(op);
+        }
+        /// The saved registers, by where they are below the stack pointer the caller had.
+        fn savedAt(e: *Self, save: bool) !void {
+            var off = -e.arguments();
+            if (e.record) for ([_]u8{ lr, fp }) |g| {
+                off -= 8;
+                try e.frame(if (save) .{ .saved = .{ .reg = g, .off = off } } else .{ .restored = g });
+            };
+            for (e.saved) |g| {
+                off -= 8;
+                try e.frame(if (save) .{ .saved = .{ .reg = g, .off = off } } else .{ .restored = g });
+            }
+        }
+        /// Bytes above the frame for the argument registers of a variadic function.
+        fn arguments(e: *const Self) i64 {
+            return if (e.conf.varargs) args_size else 0;
+        }
         /// Makes room for the slots.
         fn down(e: *Self) !void {
             var size = e.size;
@@ -960,21 +984,37 @@ fn E(comptime Sink: type) type {
                 for (0..8) |k| try e.access(.st_d, @intCast(a0 + k), sp, @intCast(8 * k));
             }
             if (e.top != 0) try e.addImm(.addi_d, sp, sp, -e.top);
+            const above = e.arguments();
+            if (e.top + above != 0) try e.frame(.{ .cfa = .{ .reg = sp, .off = e.top + above } });
             try e.saves(true);
-            if (e.record) try e.addImm(.addi_d, fp, sp, e.top);
-            if (e.size != 0) try e.down();
+            try e.savedAt(true);
+            if (e.record) {
+                try e.addImm(.addi_d, fp, sp, e.top);
+                try e.frame(.{ .cfa = .{ .reg = fp, .off = above } });
+            }
+            if (e.size != 0) {
+                try e.down();
+                if (!e.record) try e.frame(.{ .cfa = .{ .reg = sp, .off = e.top + e.size + above } });
+            }
             // Zeros into its lowest bits.
             if (e.realign != 0) try e.imm(.bstrins_d, sp, as.zero, as.field(0, @ctz(e.realign)));
         }
         /// `last`: the return, or the jump of a tail call.
         fn leave(e: *Self, last: M) !void {
+            const back = e.top + e.arguments();
+            if (back + e.size != 0) try e.frame(.remember);
             if (e.realign != 0) {
                 try e.addImm(.addi_d, sp, fp, -e.top);
             } else if (e.size != 0) try e.addImm(.addi_d, sp, sp, e.size);
+            if (back + e.size != 0) try e.frame(.{ .cfa = .{ .reg = sp, .off = back } });
             try e.saves(false);
-            const back = e.top + @as(i64, if (e.conf.varargs) args_size else 0);
-            if (back != 0) try e.addImm(.addi_d, sp, sp, back);
+            if (back != 0) {
+                try e.savedAt(false);
+                try e.addImm(.addi_d, sp, sp, back);
+                try e.frame(.{ .cfa = .{ .reg = sp, .off = 0 } });
+            }
             try e.out(last);
+            if (back + e.size != 0) try e.frame(.recall);
         }
 
         /// A comparison of `a` with `b`, or with x where `b` is null, as 0 or 1 in `d`.
@@ -1516,6 +1556,8 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         .realign = if (realign) lay.need else 0,
     };
     const fwd = try emit.forward(f, s, &e);
+    f.slots_at = .{ .reg = sp };
+    f.frame_at = if (record) .{ .reg = fp } else .{};
     try e.enter();
     for (f.rpo[0..f.nr], 0..) |b, k| {
         if (fwd[b] != b) continue;
@@ -1592,8 +1634,18 @@ pub const Code = struct {
     /// By symbol instead, for as many as there are; multiples of 4.
     each_sym: []const u16 = &.{},
     each_call: []const u16 = &.{},
+    /// Room for what `Unwind` says, no more than there are instructions; empty: nobody asks.
+    unwind: []Unwind = &.{},
+    nu: usize = 0,
 
     pub const Ref = struct { at: u32, size: u16, m: M };
+
+    pub fn frame(p: *Code, op: Unwind.Op) Error!void {
+        if (p.unwind.len == 0) return;
+        if (p.nu == p.unwind.len) return error.NoSpace;
+        p.unwind[p.nu] = .{ .at = p.n, .op = op };
+        p.nu += 1;
+    }
 
     pub fn label(p: *Code, b: B) Error!void {
         p.labels[b] = p.n;

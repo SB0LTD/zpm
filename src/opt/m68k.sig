@@ -1670,6 +1670,9 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         .realign = if (realign and lay.size != 0) lay.need else 0,
     };
     const fwd = try emit.forward(f, s, &e);
+    // In DWARF the address registers follow the eight of data.
+    f.slots_at = if (conf.dynamic) .{ .reg = 14, .off = @as(i64, e.savedPlaces()[1]) - size } else .{ .reg = 15 };
+    f.frame_at = if (record) .{ .reg = 14 } else .{};
     if (!conf.naked) try e.enter();
     for (f.rpo[0..f.nr], 0..) |b, n| {
         if (fwd[b] != b) continue;

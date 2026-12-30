@@ -1471,6 +1471,8 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         .realign = if (lay.need > 8 and !conf.naked) lay.need else 0,
     };
     const fwd = try emit.forward(f, s, &e);
+    f.slots_at = .{ .reg = sp, .off = slots };
+    f.frame_at = if (record) .{ .reg = fp } else .{};
     try e.enter();
     for (f.rpo[0..f.nr], 0..) |b, k| {
         if (fwd[b] != b) continue;

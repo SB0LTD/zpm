@@ -1425,6 +1425,8 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     var e: E(@TypeOf(sink)) = .{ .f = f, .r = r, .conf = conf, .sink = sink, .moves = try s.take(emit.Move, lay.max_moves + 1), .frame = frame };
     const fwd = try emit.forward(f, s, &e);
     if (conf.naked and (frame.size != 0 or frame.realign != 0 or frame.saved_gp != 0)) return error.Unsupported;
+    f.slots_at = .{ .reg = as.esp };
+    f.frame_at = if (conf.naked) .{} else .{ .reg = as.ebp };
     if (!conf.naked) try e.enter();
     for (f.rpo[0..f.nr], 0..) |b, n| {
         if (fwd[b] != b) continue;

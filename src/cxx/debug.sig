@@ -14,6 +14,7 @@
 //! place that still live in memory.
 
 const std = @import("std");
+const ir = @import("opt").ir;
 const base = @import("base.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
@@ -22,6 +23,7 @@ const layout = @import("layout.sig");
 const vtable = @import("vtable.sig");
 const module = @import("module.sig");
 const lower = @import("lower.sig");
+const wasm_calls = @import("wasm_calls.sig");
 
 const none = base.none;
 const Error = lower.Error;
@@ -48,6 +50,8 @@ const Item = struct {
     end: []const u8 = "",
     first: u32 = 0,
     count: u32 = 0,
+    /// WebAssembly: the local that the places of its variables count from.
+    frame: u32 = none,
     /// Next one that is a member of the same class.
     next: u32 = none,
     thread_local: bool = false,
@@ -57,9 +61,7 @@ const Local = struct {
     /// none: `this`.
     decl: u32,
     how: How,
-    /// The register it counts from, by DWARF's numbers.
-    reg: u8 = 0,
-    off: i64 = 0,
+    from: ir.Anchor = .{},
 
     const How = enum {
         gone,
@@ -131,6 +133,10 @@ const op_addr = 0x03;
 const op_deref = 0x06;
 const op_consts = 0x11;
 const op_dup = 0x12;
+const op_fbreg = 0x91;
+const op_stack_value = 0x9f;
+/// Followed by 0 and the number of a local.
+const op_wasm_location = 0xed;
 const op_plus = 0x22;
 const op_breg = 0x70;
 const op_call_frame_cfa = 0x9c;
@@ -155,10 +161,11 @@ const Expression = struct {
             if (last) return;
         }
     }
-    fn at(reg: u8, off: i64) Expression {
+    /// No register that anything counts from has a number above 31.
+    fn at(from: ir.Anchor) Expression {
         var x: Expression = .{};
-        x.byte(op_breg + reg);
-        x.signed(off);
+        x.byte(op_breg + @as(u8, @intCast(from.reg)));
+        x.signed(from.off);
         return x;
     }
 };
@@ -189,7 +196,7 @@ const Value = union(enum) {
             .text => 0x08,
             .type, .member => 0x13,
             .address => 0x01,
-            .length => 0x07,
+            .length => 0x06,
             .offset => 0x17,
             .expression => 0x18,
         };
@@ -238,29 +245,31 @@ pub const Debug = struct {
         };
     }
 
-    /// The code of the function in `l` stands between two labels, which stay. `below`: how far
-    /// under the frame pointer the slots begin where they are not found from the stack pointer.
-    pub fn function(d: *Debug, l: *lower.Lower, start: []const u8, end: []const u8, below: ?i64) Error!void {
+    /// The code of the function in `l` is written and stands between two labels, which stay.
+    /// `keeps`: the register that has the value of the stack pointer in a function that moves
+    /// that one, for backends that need one.
+    pub fn function(d: *Debug, l: *lower.Lower, start: []const u8, end: []const u8, keeps: ?u32) Error!void {
         const m = l.m;
         const first = d.locals.len;
-        const arm = m.arch == .aarch64;
-        // On other processors nobody says yet where the variables are.
-        const known = m.cpu == null and (!l.dynamic or below != null);
-        const from: i64 = if (l.dynamic) -(below orelse 0) else 0;
-        const fp: u8 = if (arm) 29 else 6;
-        const reg: u8 = if (l.dynamic) fp else if (arm) 31 else 7;
+        var slots = l.f.slots_at;
+        var frame = l.f.frame_at;
+        if (keeps) |g| {
+            // Both may be found from the stack pointer.
+            if (frame.reg == slots.reg) frame.reg = g;
+            slots.reg = g;
+        }
         // The variables of a coroutine are in its frame, which nobody describes yet.
         const shown = d.c.types and l.g.what != .coroutine;
         if (shown and l.this_slot != none) {
-            _ = try d.locals.add(slot(l, none, .there, l.this_slot, known, reg, from));
+            _ = try d.locals.add(slot(l, none, .there, l.this_slot, slots));
         }
         if (shown) for (m.local_list.slice()) |x| {
             const y = m.u.decl(x.decl);
             if (y.name == none or (y.kind != .variable and y.kind != .parameter)) continue;
             _ = try d.locals.add(switch (x.where) {
-                .slot => |s| slot(l, x.decl, .there, s, known, reg, from),
-                .pointer => |s| slot(l, x.decl, if (m.u.types.isRef(y.ty)) .there else .behind, s, known, reg, from),
-                .caller => |off| .{ .decl = x.decl, .how = if (m.cpu == null) .there else .gone, .reg = fp, .off = off },
+                .slot => |s| slot(l, x.decl, .there, s, slots),
+                .pointer => |s| slot(l, x.decl, if (m.u.types.isRef(y.ty)) .there else .behind, s, slots),
+                .caller => |off| .{ .decl = x.decl, .how = if (frame.reg != none) .there else .gone, .from = .{ .reg = frame.reg, .off = frame.off + off } },
             });
         };
         _ = try d.items.add(.{
@@ -272,12 +281,16 @@ pub const Debug = struct {
             .end = end,
             .first = first,
             .count = d.locals.len - first,
+            .frame = if (isWasm(m)) slots.reg else none,
         });
     }
-    fn slot(l: *const lower.Lower, decl: u32, how: Local.How, s: u32, known: bool, reg: u8, from: i64) Local {
+    fn slot(l: *const lower.Lower, decl: u32, how: Local.How, s: u32, from: ir.Anchor) Local {
         const x = &l.f.slots[s];
-        if (!known or !x.used) return .{ .decl = decl, .how = .gone };
-        return .{ .decl = decl, .how = how, .reg = reg, .off = from + x.off };
+        if (from.reg == none or !x.used) return .{ .decl = decl, .how = .gone };
+        return .{ .decl = decl, .how = how, .from = .{ .reg = from.reg, .off = from.off + x.off } };
+    }
+    fn isWasm(m: *const Module) bool {
+        return wasm_calls.facts(m) != null;
     }
 
     pub fn variable(d: *Debug, g: *const module.Global) Error!void {
@@ -411,7 +424,7 @@ pub const Debug = struct {
             .type => |x| try m.print("\t.long {s}debug_type{d}-{s}debug_info0\n", .{ l, x, l }),
             .member => |x| try m.print("\t.long {s}debug_member{d}-{s}debug_info0\n", .{ l, x, l }),
             .address => |x| try m.print("\t{s} {s}\n", .{ m.wordName(), x }),
-            .length => |x| try m.print("\t{s} {s}-{s}\n", .{ m.wordName(), x[1], x[0] }),
+            .length => |x| try m.print("\t.long {s}-{s}\n", .{ x[1], x[0] }),
             .offset => |x| try offset(m, x),
             .expression => |*x| {
                 try m.print("\t.uleb128 {d}\n", .{@as(u32, x.len) + if (x.link != null) m.wordSize() else 0});
@@ -499,8 +512,19 @@ pub const Debug = struct {
         e.add(.low_pc, .{ .address = x.start });
         e.add(.high_pc, .{ .length = .{ x.start, x.end } });
         var frame: Expression = .{};
-        frame.byte(op_call_frame_cfa);
-        e.add(.frame_base, .{ .expression = frame });
+        if (!isWasm(m)) frame.byte(op_call_frame_cfa) else if (x.frame != none) {
+            // Five groups of seven bits: the length does not depend on the number.
+            frame.byte(op_wasm_location);
+            frame.byte(0);
+            var n = x.frame;
+            for (0..4) |_| {
+                frame.byte(@as(u8, @intCast(n & 0x7f)) | 0x80);
+                n >>= 7;
+            }
+            frame.byte(@intCast(n));
+            frame.byte(op_stack_value);
+        }
+        if (frame.len != 0) e.add(.frame_base, .{ .expression = frame });
         try d.put(m, &e);
         for (d.locals.items[x.first..][0..x.count]) |*y| {
             const is_param = y.decl == none or u.decl(y.decl).kind == .parameter;
@@ -515,7 +539,11 @@ pub const Debug = struct {
                 try d.typed(m, &z, .type, u.decl(y.decl).ty);
             }
             if (y.how != .gone) {
-                var p: Expression = .at(y.reg, y.off);
+                var p: Expression = .{};
+                if (isWasm(m)) {
+                    p.byte(op_fbreg);
+                    p.signed(y.from.off);
+                } else p = .at(y.from);
                 if (y.how == .behind) p.byte(op_deref);
                 z.add(.location, .{ .expression = p });
             }
@@ -657,7 +685,7 @@ pub const Debug = struct {
                     .lref => .reference,
                     else => .rvalue_reference,
                 };
-                e.add(.byte_size, .{ .byte = 8 });
+                e.add(.byte_size, .{ .byte = @intCast(m.wordSize()) });
                 try d.typed(m, &e, .type, n.a);
             },
             .atomic => {

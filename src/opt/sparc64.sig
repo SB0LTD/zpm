@@ -1698,6 +1698,8 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         .realign = if (lay.need > even) lay.need else 0,
     };
     const fwd = try emit.forward(f, s, &e);
+    f.slots_at = .{ .reg = sp, .off = conf.bias() + slots };
+    f.frame_at = if (e.window) .{ .reg = fp, .off = conf.bias() } else .{};
     try e.enter();
     for (f.rpo[0..f.nr], 0..) |b, k| {
         if (fwd[b] != b) continue;

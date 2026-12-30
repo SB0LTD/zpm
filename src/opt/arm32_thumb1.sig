@@ -801,9 +801,20 @@ fn E(comptime Sink: type) type {
         fn enter(e: *Self) !void {
             if (e.conf.naked) return;
             const x = &e.frame;
-            if (e.conf.varargs) try e.sink.inst(.{ .op = .push, .imm = 0x000f });
+            const args: u32 = if (e.conf.varargs) args_size else 0;
+            if (e.conf.varargs) {
+                try e.sink.inst(.{ .op = .push, .imm = 0x000f });
+                try arm32.told(e, .{ .cfa = .{ .reg = sp, .off = args } });
+            }
             if (x.gp != 0) try e.sink.inst(.{ .op = .push, .imm = x.gp });
-            if (x.record) try e.addImm(fp, sp, 4 * @as(i64, @popCount(x.gp & 0x7f)));
+            if (x.record) {
+                const high = args + 4 * @as(u32, @popCount(x.gp));
+                try arm32.told(e, .{ .cfa = .{ .reg = sp, .off = high } });
+                try arm32.toldSet(e, x.gp, args, true);
+                const under = 4 * @as(i64, @popCount(x.gp & 0x7f));
+                try e.addImm(fp, sp, under);
+                try arm32.told(e, .{ .cfa = .{ .reg = fp, .off = high - under } });
+            }
             // Each page in turn, so that a full stack is noticed.
             const done: i64 = if (e.conf.probe) x.size & ~@as(u32, 4095) else 0;
             if (done != 0) {
@@ -841,6 +852,8 @@ fn E(comptime Sink: type) type {
             if (how != .back and e.conf.varargs) return error.Unsupported;
             e.busy0 = how != .back;
             defer e.busy0 = false;
+            const args: u32 = if (e.conf.varargs) args_size else 0;
+            try arm32.told(e, .remember);
             if (x.realign != 0) {
                 const l = try e.borrow(0, x.free());
                 try e.addImm(l.g, fp, -4 * @as(i64, @popCount(x.gp & 0x7f)));
@@ -861,19 +874,35 @@ fn E(comptime Sink: type) type {
                     try e.copy(t0, 4);
                 }
                 try e.out(.{ .op = .pop, .imm = low });
-                if (saved) try e.out(.{ .op = .add, .d = sp, .a = sp, .imm = 4 });
-                return e.out(.{ .op = .bx, .a = t0 });
+                try arm32.told(e, .{ .cfa = .{ .reg = sp, .off = if (saved) 4 else 0 } });
+                try arm32.toldSet(e, x.gp, 0, false);
+                if (saved) {
+                    try e.out(.{ .op = .add, .d = sp, .a = sp, .imm = 4 });
+                    try arm32.told(e, .{ .cfa = .{ .reg = sp, .off = 0 } });
+                }
+                try e.out(.{ .op = .bx, .a = t0 });
+                return arm32.told(e, .recall);
             }
             if (e.conf.varargs) {
                 // Results are in r0 and r1 at most.
                 if (low != 0) try e.sink.inst(.{ .op = .pop, .imm = low });
+                // The return address is where it was until the last instruction.
+                try arm32.told(e, .{ .cfa = .{ .reg = sp, .off = args + 4 } });
+                try arm32.toldSet(e, low, 0, false);
                 try e.sink.inst(.{ .op = .pop, .imm = 1 << 3 });
+                try arm32.told(e, .{ .cfa = .{ .reg = sp, .off = args } });
                 try e.sink.inst(.{ .op = .add, .d = sp, .a = sp, .imm = args_size });
-                return e.sink.inst(.{ .op = .bx, .a = 3 });
+                try arm32.told(e, .{ .cfa = .{ .reg = sp, .off = 0 } });
+                try e.sink.inst(.{ .op = .bx, .a = 3 });
+                return arm32.told(e, .recall);
             }
-            if (saved) return e.sink.inst(.{ .op = .pop, .imm = low | (1 << pc) });
+            if (saved) {
+                try e.sink.inst(.{ .op = .pop, .imm = low | (1 << pc) });
+                return arm32.told(e, .recall);
+            }
             if (low != 0) try e.sink.inst(.{ .op = .pop, .imm = low });
             try e.sink.inst(.{ .op = .bx, .a = lr });
+            try arm32.told(e, .recall);
         }
 
         /// d <- a op b, whose result has to begin as a copy of the first.
@@ -1300,6 +1329,8 @@ fn run(f: *Func, s: *Scratch, conf: Conf, r: *const ra.Result, sink: anytype) !v
         else => @TypeOf(sink),
     };
     if (comptime !@hasDecl(S, "settled")) return error.Unsupported;
+    f.slots_at = .{ .reg = sp };
+    f.frame_at = if (rec) .{ .reg = fp } else .{};
     while (true) {
         sink.restart();
         try e.body(fwd);

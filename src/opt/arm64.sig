@@ -1415,6 +1415,8 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     };
     if (e.size >= @as(u32, if (conf.probe and conf.adjacent) 1 << 16 else 1 << 24)) return error.Unsupported;
     const fwd = try emit.forward(f, s, &e);
+    f.slots_at = if (conf.dynamic) .{ .reg = fp, .off = -@as(i64, e.size) - e.saved_size } else .{ .reg = sp };
+    f.frame_at = if (record) .{ .reg = fp } else .{};
     try e.enter();
     for (f.rpo[0..f.nr], 0..) |b, k| {
         if (fwd[b] != b) continue;
