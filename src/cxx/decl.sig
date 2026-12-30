@@ -75,6 +75,9 @@ pub const Attributes = struct {
         x.destructor = y.destructor orelse x.destructor;
         x.init_priority = @min(x.init_priority, y.init_priority);
         x.dllexport = x.dllexport or y.dllexport;
+        inline for (.{ "import_module", "import_name", "export_name" }) |f| {
+            if (@field(y, f) != none) @field(x, f) = @field(y, f);
+        }
     }
 };
 
@@ -291,16 +294,22 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
 
 /// Attributes for the linker, with their arguments. False when `n` is none of them.
 fn linking(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Error!bool {
-    const Which = enum { alias, section, visibility, type_visibility, constructor, destructor, init_priority, dllexport };
+    const Which = enum { alias, section, visibility, type_visibility, constructor, destructor, init_priority, dllexport, import_module, import_name, export_name };
     const x = &a.linkage;
     const which = std.meta.stringToEnum(Which, n) orelse return false;
     switch (which) {
-        .alias, .section, .visibility, .type_visibility => {
+        .alias, .section, .visibility, .type_visibility, .import_module, .import_name, .export_name => {
             try p.expect(.l_paren);
             const s = p.u.text(p.token().sym);
             if (!p.at(.string_lit) or s.len < 3 or s[0] != '"') return p.fail("a name in quotes is expected here");
             const text = s[1 .. s.len - 1];
+            var links = true;
             switch (which) {
+                // They say nothing to the others.
+                inline .import_module, .import_name, .export_name => |k| {
+                    links = p.u.target.arch == .wasm32;
+                    if (links) @field(x, @tagName(k)) = try p.u.symbols.intern(text);
+                },
                 .alias => x.alias = try p.u.symbols.intern(text),
                 .section => x.section = try p.u.symbols.intern(text),
                 else => {
@@ -309,11 +318,12 @@ fn linking(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Er
                     if (how == .none) return p.fail("this is no visibility");
                     // That of the type information alone gives way.
                     if (which == .visibility or a.visibility == .none) a.visibility = how;
+                    links = false;
                 },
             }
             p.next();
             try p.expect(.r_paren);
-            a.links = a.links or which == .alias or which == .section;
+            a.links = a.links or links;
             return true;
         },
         .constructor, .destructor, .init_priority => {

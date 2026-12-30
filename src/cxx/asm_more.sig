@@ -36,14 +36,14 @@ pub fn archOf(a: Arch) ?assembler.Arch {
         .sparc => .sparc,
         .sparc64 => .sparc64,
         .m68k => .m68k,
-        .wasm32 => null,
+        .wasm32 => .wasm32,
     };
 }
 
 /// The processors that `letters`, `general` and the texts below know.
 pub fn isKnown(a: Arch) bool {
     return switch (a) {
-        .x86, .arm, .thumb, .riscv64, .riscv32, .loongarch64, .mips, .mipsel, .mips64, .mips64el, .powerpc, .powerpc64, .powerpc64le, .s390x, .sparc, .sparc64, .m68k => true,
+        .x86, .arm, .thumb, .riscv64, .riscv32, .loongarch64, .mips, .mipsel, .mips64, .mips64el, .powerpc, .powerpc64, .powerpc64le, .s390x, .sparc, .sparc64, .m68k, .wasm32 => true,
         else => false,
     };
 }
@@ -163,6 +163,8 @@ pub fn general(a: Arch) u32 {
         .s390x => 0x33fc,
         .sparc, .sparc64 => 0x3f3f_3f1c,
         .m68k => 0x3dfd,
+        // Any local of the function.
+        .wasm32 => 0xffff_ffff,
         else => 0,
     };
 }

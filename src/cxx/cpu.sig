@@ -41,6 +41,22 @@ pub const Cpu = struct {
     halves: *const fn (ctx: *anyopaque, m: *module.Module) module.Error!ir.Halves,
     /// The text lives as long as the function being made.
     threadLocal: *const fn (ctx: *anyopaque, m: *module.Module, name: []const u8, model: Model) module.Error!Tls,
+    wasm: ?Wasm = null,
+};
+
+/// The type of a parameter or a result on WebAssembly.
+pub const Val = opt.wasm.as.Val;
+/// The type of a function there: its definition and all calls of it have the same one.
+pub const Signature = struct { params: []const Val, ret: ?Val = null };
+/// What only WebAssembly has; wasm_calls.sig uses it.
+pub const Wasm = struct {
+    /// Threads are possible: variables of one have memory of their own.
+    threads: bool,
+    /// Notes the type of the function with this name (the assembler's) if none is known, and gives
+    /// the known one. `here`: this file defines it.
+    sign: *const fn (ctx: *anyopaque, name: []const u8, s: Signature, here: bool) module.Error!Signature,
+    /// The number of a type for a call through an address.
+    typeNumber: *const fn (ctx: *anyopaque, s: Signature) module.Error!u32,
 };
 
 /// Where the unwinder puts the exception and the number of its type for a landing pad:

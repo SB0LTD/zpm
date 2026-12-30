@@ -44,7 +44,8 @@
 //!                                                no other predecessor, and so has successor 0: what a pass
 //!                                                puts at the end of a predecessor must not be seen by the
 //!                                                landing pad. The pad begins with a call that has no code
-//!                                                and whose results are the registers the unwinder fills.
+//!                                                and whose results are the registers the unwinder fills
+//!                                                (WebAssembly: its only one is the exception).
 //!                                                x86-64 and ARM64 only, where the sink of the code knows
 //!                                                `guardBegin()` and `guardEnd(aux, landing pad)`
 //!   table            index     -        -        a branch with any number of successors, which are not in

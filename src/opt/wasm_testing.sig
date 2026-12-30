@@ -135,7 +135,7 @@ const Reader = struct {
 };
 
 /// The function a call calls.
-const Callee = struct { args: []const Ty, two: bool };
+const Callee = struct { args: []const Ty, two: bool, throws: bool = false };
 
 const Failure = t.Failure || ir.Error || Reader.Bad || error{BadTypes};
 
@@ -151,7 +151,8 @@ const Machine = struct {
     labels: []Label,
 
     /// `to`: where a branch goes on, for a loop its beginning.
-    const Label = struct { to: usize, height: usize, loop: bool };
+    /// `handler`: where the `catch` of a `try` is that has not been entered.
+    const Label = struct { to: usize, height: usize, loop: bool, handler: usize = 0 };
     const Block = struct { op: as.Op, at: usize, height: usize, dead: bool = false };
 
     fn init(s: *ir.Scratch, code: *const Code, results: []const Val, callee: Callee) ir.Error!Machine {
@@ -207,13 +208,13 @@ const Machine = struct {
             const m = try r.next();
             switch (m.op) {
                 .@"unreachable" => x.die(),
-                .block, .loop, .@"if" => {
+                .block, .loop, .@"if", .@"try" => {
                     if (m.op == .@"if") try x.pop(.i32);
                     if (x.no == x.open.len) return error.BadStack;
                     x.open[x.no] = .{ .op = m.op, .at = r.at, .height = x.n };
                     x.no += 1;
                 },
-                .@"else", .end => {
+                .@"else", .end, .@"catch" => {
                     const b = &x.open[x.no - 1];
                     if (m.op == .end and x.no == 1) {
                         var n = k.results.len;
@@ -227,7 +228,15 @@ const Machine = struct {
                     if (m.op == .@"else") {
                         if (b.op != .@"if") return error.BadCode;
                         b.* = .{ .op = .@"else", .at = r.at, .height = b.height };
-                    } else x.no -= 1;
+                    } else if (m.op == .@"catch") {
+                        if (b.op != .@"try" or m.aux != 0) return error.BadCode;
+                        b.* = .{ .op = .@"catch", .at = r.at, .height = b.height };
+                        try x.push(word);
+                    } else {
+                        // Nothing else needs a try without a handler.
+                        if (b.op == .@"try") return error.BadCode;
+                        x.no -= 1;
+                    }
                 },
                 .br, .br_if => {
                     if (m.op == .br_if) try x.pop(.i32);
@@ -346,7 +355,12 @@ const Machine = struct {
                         nl += 1;
                     }
                 },
-                .@"else" => {
+                .@"try" => {
+                    const handler = k.far[r.at];
+                    k.labels[nl] = .{ .to = k.far[handler], .height = n, .loop = false, .handler = handler };
+                    nl += 1;
+                },
+                .@"else", .@"catch" => {
                     // The first part is over.
                     r.at = k.far[r.at];
                     nl -= 1;
@@ -383,6 +397,19 @@ const Machine = struct {
                     n -= list.len;
                     for (list, st[n..][0..list.len]) |ty, x| sum = t.mix(sum, t.mask(x, ty)[0], small and ty.size() == 8);
                     const y = t.callee(k.m, trace, sum);
+                    if (k.callee.throws and y & 1 != 0) {
+                        // The callee leaves its frame behind.
+                        sp -= 64;
+                        while (nl > 0 and k.labels[nl - 1].handler == 0) nl -= 1;
+                        if (nl == 0) return error.Trap;
+                        const l = &k.labels[nl - 1];
+                        r.at = l.handler;
+                        l.handler = 0;
+                        n = l.height;
+                        st[n] = .{ y, 0, 0, 0 };
+                        n += 1;
+                        continue;
+                    }
                     st[n] = .{ y, 0, 0, 0 };
                     n += 1;
                     if (k.callee.two) {
@@ -1069,4 +1096,125 @@ test "what cannot be done is refused by name" {
     var code: Code = try .init(&s, &f, &.{.f64});
     try std.testing.expectError(error.Unsupported, wasm.generate(&f, &s, .{ .params = &.{.f64}, .why = &why }, &code));
     try std.testing.expect(std.mem.indexOf(u8, why, "one step") != null);
+}
+
+/// Calls that may throw, in a loop: what they give and what they throw go into one number, and some
+/// landing pads call as well. `want` does the same without WebAssembly.
+fn landing(f: *ir.Func, slots: bool) ir.Error!void {
+    const pad_symbol = 9;
+    for (0..7) |_| _ = try f.newBlock();
+    const S = struct {
+        fn call(g: *ir.Func, b: B, sym: u32, arg: V) ir.Error!V {
+            const n: u32 = @intFromBool(arg != none);
+            const info = try g.newExtra(ir.Call.words + 2 * n);
+            g.extra[info..][0..ir.Call.words].* = .{ 0, 0, ir.Loc.gp(0), none, 0, 0, 0, n };
+            if (n != 0) g.extra[info + ir.Call.words ..][0..2].* = .{ arg, ir.Loc.gp(0) };
+            g.has_call = true;
+            return g.append(b, .{ .op = .call, .ty = .i64, .aux = sym, .info = info });
+        }
+    };
+    const sum = try f.newSlot(8, 3);
+    const left = try f.newSlot(8, 3);
+    if (slots) for (f.slots[0..2]) |*x| {
+        x.keep = true;
+    };
+    const Slot = struct {
+        fn get(g: *ir.Func, b: B, q: u32) ir.Error!V {
+            return g.append(b, .{ .op = .load, .ty = .i64, .a = try g.append(b, .{ .op = .slot, .ty = g.ptr, .aux = q }) });
+        }
+        fn set(g: *ir.Func, b: B, q: u32, v: V) ir.Error!void {
+            _ = try g.append(b, .{ .op = .store, .ty = .i64, .a = try g.append(b, .{ .op = .slot, .ty = g.ptr, .aux = q }), .c = v });
+        }
+        fn mix(g: *ir.Func, b: B, v: V, by: i64) ir.Error!void {
+            const x = try g.append(b, .{ .op = .mul, .ty = .i64, .a = try get(g, b, sum_), .imm = by });
+            try set(g, b, sum_, try g.append(b, .{ .op = .add, .ty = .i64, .a = x, .b = v }));
+        }
+        const sum_ = 0;
+    };
+    try Slot.set(f, 0, sum, try f.append(0, .{ .op = .param, .ty = .i64, .aux = ir.Loc.gp(0) }));
+    try Slot.set(f, 0, left, try f.append(0, .{ .op = .iconst, .ty = .i64, .imm = 6 }));
+    _ = try f.append(0, .{ .op = .br });
+    f.blocks[0].succ = .{ 1, none };
+    // The loop: a call, and 3 when it throws.
+    _ = try S.call(f, 1, 1, try Slot.get(f, 1, sum));
+    const first = f.blocks[1].last;
+    _ = try f.append(1, .{ .op = .invoke, .aux = 0 });
+    f.blocks[1].succ = .{ 2, 3 };
+    try Slot.mix(f, 2, first, 3);
+    _ = try f.append(2, .{ .op = .br });
+    f.blocks[2].succ = .{ 4, none };
+    // In the landing pad another call that may throw: the end then is 6.
+    try Slot.mix(f, 3, try S.call(f, 3, pad_symbol, none), 5);
+    const second = try S.call(f, 3, 2, try Slot.get(f, 3, sum));
+    _ = try f.append(3, .{ .op = .invoke, .aux = 0 });
+    const on = try f.newBlock();
+    f.blocks[3].succ = .{ on, 6 };
+    try Slot.mix(f, on, second, 7);
+    _ = try f.append(on, .{ .op = .br });
+    f.blocks[on].succ = .{ 4, none };
+    const c = try f.append(4, .{ .op = .add, .ty = .i64, .a = try Slot.get(f, 4, left), .imm = -1 });
+    try Slot.set(f, 4, left, c);
+    _ = try f.append(4, .{ .op = .cbr, .a = try f.append(4, .{ .op = .icmp, .ty = .i64, .cc = .ne, .a = c }) });
+    f.blocks[4].succ = .{ 1, 5 };
+    try Slot.mix(f, 6, try S.call(f, 6, pad_symbol, none), 11);
+    _ = try f.append(6, .{ .op = .br });
+    const end = try f.newBlock();
+    f.blocks[6].succ = .{ end, none };
+    _ = try f.append(5, .{ .op = .br });
+    f.blocks[5].succ = .{ end, none };
+    const e = try f.newExtra(3);
+    f.extra[e..][0..3].* = .{ 1, try Slot.get(f, end, sum), ir.Loc.gp(0) };
+    _ = try f.append(end, .{ .op = .ret, .aux = e });
+}
+fn landed(m: *t.Mem, trace: *u64, x: u64) u64 {
+    var sum = x;
+    for (0..6) |_| {
+        const a = t.callee(m, trace, t.mix(1, sum, false));
+        if (a & 1 == 0) {
+            sum = sum *% 3 +% a;
+            continue;
+        }
+        sum = sum *% 5 +% a;
+        const b = t.callee(m, trace, t.mix(2, sum, false));
+        if (b & 1 != 0) return sum *% 11 +% b;
+        sum = sum *% 7 +% b;
+    }
+    return sum;
+}
+
+test "landing pads" {
+    var ends: [2]u32 = .{ 0, 0 };
+    for (0..64) |seed| {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const r = prng.random();
+        var s: ir.Scratch = .{ .mem = &test_mem };
+        var f: ir.Func = try .init(&s, .{ .insts = 4000, .blocks = 200, .extra = 4000, .slots = 40 });
+        // The exception is an address, and numbers of 64 bits are thrown here.
+        f.ptr = .i64;
+        try landing(&f, seed % 4 == 3);
+        try opt.cfg.analyze(&f, &s);
+        if (seed % 2 == 0) try opt.optimize(&f, &s, .{ .tables = true });
+        var conf = someConfig(r, &.{.i64});
+        conf.landing = 9;
+        conf.dynamic = seed % 8 >= 4;
+        var code: Code = try .init(&s, &f, &.{.i64});
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        try wasm.generate(&f, &s, conf, &code);
+        var k: Machine = try .init(&s, &code, &.{.i64}, .{ .args = &.{.i64}, .two = false, .throws = true });
+        try k.validate(&s);
+        for (0..20) |_| {
+            const x = r.int(u64);
+            fresh(k.m);
+            var trace: u64 = 1;
+            const got = (try k.run(&.{.{ x, 0, 0, 0 }}, &trace, 100_000))[0];
+            const mine = trace;
+            fresh(k.m);
+            trace = 1;
+            try std.testing.expectEqual(landed(k.m, &trace, x), got);
+            try std.testing.expectEqual(trace, mine);
+            ends[@intFromBool(trace & 1 != 0)] += 1;
+        }
+    }
+    // Both ways out of the loop have been taken.
+    try std.testing.expect(ends[0] != 0 and ends[1] != 0);
 }

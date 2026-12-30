@@ -541,7 +541,7 @@ pub const Debug = struct {
             if (x.external) e.add(.external, .flag);
         }
         // Where the variables of a thread are the assembler cannot say.
-        if (!x.thread_local) {
+        if (!x.thread_local or !m.hasThreads()) {
             var p: Expression = .{ .link = x.link };
             p.byte(op_addr);
             e.add(.location, .{ .expression = p });

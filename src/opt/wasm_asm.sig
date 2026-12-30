@@ -25,6 +25,9 @@ pub const Op = enum(u16) {
     loop = 0x03,
     @"if" = 0x04,
     @"else" = 0x05,
+    @"try" = 0x06,
+    /// Of the one tag there is, that of C++.
+    @"catch" = 0x07,
     end = 0x0b,
     br = 0x0c,
     br_if = 0x0d,
@@ -377,13 +380,13 @@ pub const Imm = enum {
 pub fn immOf(op: Op) Imm {
     const n = @backingInt(op);
     return switch (op) {
-        .block, .loop, .@"if" => .block,
+        .block, .loop, .@"if", .@"try" => .block,
         .br, .br_if => .label,
         .br_table => .labels,
         .call, .return_call => .func,
         .call_indirect, .return_call_indirect => .type_table,
         .select_t => .valtypes,
-        .local_get, .local_set, .local_tee, .global_get, .global_set => .index,
+        .local_get, .local_set, .local_tee, .global_get, .global_set, .@"catch" => .index,
         .i32_const => .i32,
         .i64_const => .i64,
         .f32_const => .f32,

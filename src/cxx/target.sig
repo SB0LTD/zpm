@@ -118,6 +118,10 @@ pub const Target = struct {
     pub fn eabi(t: Target) bool {
         return t.arch.isArm();
     }
+    /// The variable that guards a static one has 32 bits, of which the lowest counts.
+    pub fn armGuards(t: Target) bool {
+        return t.arch.isArm() or t.arch == .wasm32;
+    }
     /// A pointer to a member function has its "virtual" bit in the adjustment, not in the address.
     pub fn armMembers(t: Target) bool {
         return t.arch == .aarch64 or t.arch.isArm() or t.arch.isMips() or t.arch == .wasm32;
@@ -314,7 +318,7 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
     }
     if (!t.wcharSigned()) try defineInt(w, "__WCHAR_UNSIGNED__", 1);
     if (!mac and t.arch != .wasm32) try defineInt(w, "__WINT_UNSIGNED__", 1);
-    try intType(w, "SIG_ATOMIC", "int", 4, true, "");
+    if (t.arch == .wasm32) try intType(w, "SIG_ATOMIC", "long int", 4, true, "L") else try intType(w, "SIG_ATOMIC", "int", 4, true, "");
     // Clang uses long long for 64 bits on Apple's systems, and long where long has 64 bits elsewhere.
     const twice = mac or !wide_long;
     const s64 = if (twice) "long long int" else "long int";
@@ -361,7 +365,8 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
     }
     if (!t.charSigned()) try defineInt(w, "__CHAR_UNSIGNED__", 1);
     switch (t.os) {
-        .linux => {
+        // An engine is no system: whoever knows one adds its macros.
+        .linux => if (t.arch != .wasm32) {
             try w.writeAll("#define __linux 1\n#define __linux__ 1\n#define linux 1\n#define __gnu_linux__ 1\n#define __unix 1\n#define __unix__ 1\n#define unix 1\n#define __ELF__ 1\n#define _GNU_SOURCE 1\n");
         },
         .macos => {

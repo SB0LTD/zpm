@@ -498,6 +498,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
     const list = u.list(x.b);
     const nout = list[0];
     const count = nout + list[1];
+    if (l.m.arch == .wasm32) return stackMachine(l, i, x.loc, template, list);
     var store: [max_operands]Item = @splat(.{});
     const items = store[0..count];
     var s: State = .{};
@@ -680,4 +681,105 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
         };
         _ = try l.set(it.lval, try valueOf(l, it, ty, v));
     }
+}
+
+/// WebAssembly: every operand is a local of its own, which is what `%0` stands for. The values come
+/// from the operand stack and go back there. The first line asks whoever prints the function for
+/// the locals: `@L0@` is the first of them (`with_locals` in cfront/wasm_text.sig in Sig).
+fn stackMachine(l: *Lower, i: u32, loc: u32, template: []const u8, list: []const u32) lower.Error!void {
+    const u = l.u;
+    const nout = list[0];
+    const count = nout + list[1];
+    for (list[3 + 3 * count ..]) |c| if ((named(l, textOf(u, c)) orelse return l.no(c, "this register is not known")) != .nothing) return l.no(c, "this clobber is not supported");
+    if (nout > 2) return l.no(i, "asm with more than two outputs is not supported here");
+    var store: [max_operands]Item = @splat(.{});
+    const items = store[0..count];
+    var ops: [max_operands]expansion.Operand = undefined;
+    var args: [2 * max_operands][2]u32 = undefined;
+    // Behind each other: the last one is on top of the stack.
+    var pushed: [2 * max_operands]u32 = undefined;
+    var n: u32 = 0;
+    var numbers: [max_operands]u32 = @splat(0);
+    var next: u32 = 0;
+    var locals: []const u8 = "@LOCALS@";
+    var o: lower.Blob = .{};
+    for (items, ops[0..count], 0..) |*it, *op, k| {
+        const own = list[3 + 3 * k ..][0..3];
+        const out = k < nout;
+        it.* = .{
+            .tree = own[2],
+            .name = if (own[0] == none) "" else u.text(own[0]),
+            .want = try parse(l, own[1]),
+            .ty = u.tree(own[2]).ty.bare(),
+            .out = out,
+        };
+        const w = &it.want;
+        if (!out and w.imm and w.tied == null) if (try constantOf(l, it)) |v| {
+            op.* = .{ .name = it.name, .size = 4, .value = v };
+            continue;
+        };
+        if (w.tied) |t| {
+            if (out or t >= nout) return l.no(own[1], "this is not the number of an output");
+        } else if (w.gp == 0) return l.no(it.tree, if (w.mem) "an operand in memory is not supported here: give its address" else "this operand must be a constant");
+        const rep = l.repOf(u.types.unatomic(it.ty).bare());
+        const ty: Ty = switch (rep) {
+            .int => |x| x.ty,
+            .flt => |x| x,
+            else => return l.no(it.tree, "an operand of this type is not supported here"),
+        };
+        const number = if (w.tied) |t| numbers[t] else blk: {
+            locals = try l.format("{s}{s}{s}", .{ locals, if (next == 0) "" else " ", switch (ty) {
+                .f32 => "f32",
+                .f64 => "f64",
+                .i64 => "i64",
+                else => "i32",
+            } });
+            next += 1;
+            break :blk next - 1;
+        };
+        if (w.tied) |t| {
+            const other = switch (l.repOf(u.types.unatomic(items[t].ty).bare())) {
+                .int => |x| x.ty,
+                .flt => |x| x,
+                else => return error.Unsupported,
+            };
+            const same = if (ty.isInt() and other.isInt()) (ty.size() > 4) == (other.size() > 4) else ty == other;
+            if (!same) return l.no(it.tree, "this input has another type than its output");
+        }
+        numbers[k] = number;
+        op.* = .{ .name = it.name, .size = @intCast(ty.size()), .value = .{ .reg = try l.format("@L{d}@", .{number}) } };
+        if (out) {
+            it.lval = try l.place(it.tree);
+            o.ret[k] = .{ .ty = ty, .loc = Loc.gp(@intCast(k)) };
+            if (!w.both) continue;
+        }
+        const v = switch (if (out) try l.get(it.lval) else try l.expr(it.tree)) {
+            .v => |v| if (rep == .int) try l.widened(v, l.isSigned(it.ty)) else v,
+            else => return error.Unsupported,
+        };
+        args[n] = .{ v, Loc.gp(n) };
+        pushed[n] = number;
+        n += 1;
+    }
+    var before: []const u8 = "";
+    var after: []const u8 = "";
+    var k = n;
+    while (k > 0) {
+        k -= 1;
+        before = try l.format("{s}\tlocal.set @L{d}@\n", .{ before, pushed[k] });
+    }
+    for (numbers[0..nout]) |x| after = try l.format("{s}\tlocal.get @L{d}@\n", .{ after, x });
+    l.m.number += 1;
+    var diag: assembler.Diag = .{};
+    const w = &l.m.work;
+    const text = expansion.expand(template, ops[0..count], .{
+        .target = .{ .arch = .wasm32, .format = .elf },
+        .unique = l.m.number,
+    }, w.mem[w.pos..], &diag) catch |e| switch (e) {
+        error.NoSpace => return error.NoSpace,
+        else => return l.m.fail(if (loc != 0) loc else l.loc, "asm: {s}", u.symbols.intern(diag.message()) catch none),
+    };
+    w.pos += text.len;
+    const r = try l.blob(try l.format("{s}\n{s}{s}\n{s}", .{ locals, before, text, after }), args[0..n], o);
+    for (items[0..nout], r[0..nout]) |*it, v| _ = try l.set(it.lval, .{ .v = v });
 }

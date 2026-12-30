@@ -12,6 +12,7 @@ const convert_ = @import("convert.sig");
 const mangle = @import("mangle.sig");
 const vtable = @import("vtable.sig");
 const module = @import("module.sig");
+const wasm_calls = @import("wasm_calls.sig");
 
 const none = base.none;
 const Error = module.Error;
@@ -222,7 +223,10 @@ const Out = struct {
         return o.link(g.link, add);
     }
     fn library(o: *Out, name: []const u8, add: i64) Error!void {
-        return o.link(o.m.syms.at(try o.m.library(name)).link, add);
+        const s = o.m.syms.at(try o.m.library(name)).*;
+        // Those of the tables of functions end the program.
+        if (std.mem.startsWith(u8, name, "__cxa_")) try wasm_calls.library(o.m, s.text, &.{}, null);
+        return o.link(s.link, add);
     }
     fn object(o: *const Out, g: *const Global) module.Object {
         return .{ .g = g, .link = g.link, .size = o.n, .kind = .relro, .alignment = o.m.wordSize(), .bytes = o.bytes[0..o.n], .relocs = o.relocs.slice() };
