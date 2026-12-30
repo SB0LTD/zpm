@@ -100,7 +100,7 @@ fn begin(p: *Parser, where: u32) Error!u32 {
     }
     y.params = try u.popList(mark);
     // The promise: from the parameters, if a constructor takes them.
-    y.promise = try u.declare(.{ .kind = .variable, .loc = where, .scope = d.inner, .ty = promise, .flags = .{ .defined = true } });
+    y.promise = try u.declareUnnamed(.{ .kind = .variable, .loc = where, .scope = d.inner, .ty = promise, .flags = .{ .defined = true } });
     const how: convert.Constructing = .{ .explicit = true };
     const takes = n != 0 and try convert.constructorFor(p, c, names[0..n], how, where) != none;
     const start = if (takes) try convert.construct(p, promise, names[0..n], how, where) else try check.defaultObject(p, promise, where);
@@ -126,7 +126,7 @@ fn begin(p: *Parser, where: u32) Error!u32 {
     } else {
         // It becomes the result when the coroutine has stopped for the first time.
         if (t.kind(given) == .void) return p.failAt(where, "'get_return_object' gives nothing", none);
-        y.object = try u.declare(.{ .kind = .variable, .loc = where, .scope = d.inner, .ty = given.bare() });
+        y.object = try u.declareUnnamed(.{ .kind = .variable, .loc = where, .scope = d.inner, .ty = given.bare() });
         try check.initialize(p, y.object, .copy, object, where);
         u.decl(y.object).flags.defined = true;
         const name = try check.nameOf(p, y.object, where);

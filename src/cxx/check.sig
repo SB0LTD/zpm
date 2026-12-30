@@ -2168,7 +2168,7 @@ pub fn returned(p: *Parser, e: u32, where: u32) Error!u32 {
 pub const RangeVariables = struct { range: u32, begin: u32, end: u32, condition: u32, step: u32 };
 
 pub fn hiddenVariable(p: *Parser, ty: Type, e: u32, where: u32) Error!u32 {
-    const v = try p.u.declare(.{ .kind = .variable, .loc = where, .scope = p.scope, .ty = ty });
+    const v = try p.u.declareUnnamed(.{ .kind = .variable, .loc = where, .scope = p.scope, .ty = ty });
     try initialize(p, v, .copy, e, where);
     p.u.decl(v).flags.defined = true;
     return v;

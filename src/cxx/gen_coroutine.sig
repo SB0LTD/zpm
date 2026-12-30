@@ -209,8 +209,9 @@ pub fn start(l: *Lower, d: u32) Error!void {
         try l.endFull(third);
         gen_unwind.finish(l, 0);
         if (l.isObject(l.ret_ty)) {
-            const r: Ref = if (v == .at) v.at else .{ .p = try l.load(l.ptr, try l.slotRef(l.ret_slot), false) };
-            if (v == .at or l.ret.kind == .pointer) try gen_unwind.keepPlace(l, r, l.ret_ty, .complete, 0);
+            // An empty one has no place.
+            if (v == .at) try gen_unwind.keepPlace(l, v.at, l.ret_ty, .complete, 0) else if (l.ret.kind == .pointer)
+                try gen_unwind.keepPlace(l, .{ .p = try l.load(l.ptr, try l.slotRef(l.ret_slot), false) }, l.ret_ty, .complete, 0);
         }
     } else {
         const x = u.decl(y.object).*;
@@ -519,7 +520,8 @@ pub fn builtin(l: *Lower, i: u32, x: *const Tree) Error!Value {
             return .{ .v = try l.load(l.ptr, try l.slotRef(l.co.frame), false) };
         },
         .__builtin_coro_size => {
-            if (l.co.frame == none) return l.no(i, "this has a meaning only in a coroutine");
+            if (l.co.frame == none and l.co.total == 0) return l.no(i, "this has a meaning only in a coroutine");
+            // Asked for before there is a frame, too: to get the memory for it.
             if (!l.co.is_body) return .{ .v = try l.con(l.ptr, @intCast(l.co.total)) };
             return .{ .v = try l.load(l.ptr, try l.slotRef(l.co.bytes), false) };
         },
