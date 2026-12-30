@@ -584,6 +584,16 @@ fn readMember(p: *Parser, object: u32, arrow: bool, where: u32) Error!u32 {
     return memberTree(p, e, &n, arrow, where);
 }
 
+/// Whether one of the functions in the list is a static member, or a template of one.
+fn anyStatic(p: *const Parser, l: u32) bool {
+    const u = p.u;
+    for (u.list(l)) |d| {
+        if (u.decl(d).kind == .function and u.decl(d).flags.static) return true;
+        if (u.decl(d).kind == .template and u.templateOf(d).pattern != none and u.decl(u.templateOf(d).pattern).flags.static) return true;
+    }
+    return false;
+}
+
 fn isFunction(p: *const Parser, d: u32) bool {
     const u = p.u;
     const x = u.decl(d);
@@ -843,7 +853,9 @@ fn nameTree(p: *Parser, n: *const parser.Name, address: bool) Error!u32 {
     if (n.decl == none or isFunction(p, n.decl)) {
         const l = if (n.decl == none) n.set else try u.makeList(&.{n.decl});
         const member = u.memberOf(u.list(l)[0]) != null;
-        if (member and p.this_type != types.no_type and !address and reaches(p, u.memberOf(u.list(l)[0]).?)) {
+        // `callback = f;`: a static one as a value needs no object.
+        const called = p.at(.l_paren) or (p.at(.r_paren) and p.peek(1) == .l_paren);
+        if (member and p.this_type != types.no_type and !address and (called or !anyStatic(p, l)) and reaches(p, u.memberOf(u.list(l)[0]).?)) {
             return memberTree(p, try thisTree(p, where), n, true, where);
         }
         const e = try p.make(.{ .op = .overloads, .a = l, .b = n.args, .c = n.sym, .ty = .basic(.overloaded), .loc = where, .flags = .{ .qualified = n.qualified } });

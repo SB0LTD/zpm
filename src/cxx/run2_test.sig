@@ -146,6 +146,17 @@ test "static members of a class template are read when they are used" {
     try refused("template <class T> struct S { static constexpr int v = T::none; }; struct X {}; int main() { return S<X>::v; }", "none");
 }
 
+test "static member functions as values inside their class" {
+    try runs(
+        \\struct B { typedef void (*F)(B &, int); F f; int c = 0; B(F g, int n) : f(g), c(n) {} };
+        \\template <class T> struct D : B {
+        \\  char s[8]; static void pw(B &b, int k) { static_cast<D &>(b).pw(k + 1); } void pw(int k) { c = k; }
+        \\  D() : B{pw, 8} {} void again() { f = pw; (pw)(*this, 6); auto g = one; c += g(1); c += (one)(1) + one(1); }
+        \\  static int one(int x) { return x; } template <class U> static U many(U u) { return u; } int m() { int (*g)(int) = many<int>; int (*h)(int) = many; return g(1) + h(2); } };
+        \\int main() { D<int> d; d.f(d, 1); int a = d.c; d.again(); int b = d.c; d.f(d, 2); return a == 2 && b == 10 && d.c == 3 && d.m() == 3 ? 0 : 1; }
+    , &.{});
+}
+
 test "names of functions as pointers" {
     try runs(
         \\extern "C" int puts(const char *);
