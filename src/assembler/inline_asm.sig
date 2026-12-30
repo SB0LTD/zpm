@@ -195,6 +195,7 @@ const Expander = struct {
                 .sparc64, .sparc => try x.sparcOperand(q, m),
                 .avr => try x.avrOperand(q, m),
                 .m68k => try x.m68kOperand(q, m),
+                .wasm32, .wasm64 => try x.wasmOperand(q, m),
             }
         }
         if (part != null) return x.fail("missing '}}' in the assembly", .{});
@@ -667,6 +668,18 @@ const Expander = struct {
     }
 
     // ------------------------------------------------------------------- AVR
+
+    /// A register is the number of a local: `local.get %1`.
+    fn wasmOperand(x: *Expander, q: *const Operand, m: u8) Error!void {
+        if (m != 0) return x.fail("unknown modifier '{c}'", .{m});
+        switch (q.value) {
+            .label => return x.fail("a jump out of the assembly is not possible", .{}),
+            .imm => |v| try x.print("{d}", .{v}),
+            .symbol => |s| try x.symbol(s.name, s.addend),
+            .reg => |name| try x.put(name),
+            .mem => return x.fail("an operand in memory has no spelling", .{}),
+        }
+    }
 
     /// A, B, C, D and so on: a byte of the operand, the first one the lowest. a: as X, Y or Z.
     /// r: only the number.

@@ -313,6 +313,7 @@ pub fn next(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
     defer l.m.work.pos = mark;
     const t = try l.abiType(ty, false);
     const p = try listOf(l, x.a);
+    if (!cabi.vectorInRow(l.m.abi, t)) return l.no(i, "va_arg for this vector is not supported on this processor");
     if (t.size == 0) return if (l.repOf(ty) == .mem) .{ .at = try l.temp(1, 1) } else .none;
     const kind = kindOf(l.u.target);
     var s = l.newState(kind != .sysv and kind != .aapcs);

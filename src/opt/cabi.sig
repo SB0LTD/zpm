@@ -1,8 +1,8 @@
 //! How C functions pass arguments and results: System V x86-64, Windows x64, AAPCS64,
 //! Apple's ARM64 and Windows on ARM64; the conventions of 32-bit x86, AAPCS for ARM of 32 bits,
 //! those of RISC-V and LoongArch, of MIPS (o32, n64), of PowerPC (System V for 32 bits, ELFv2), of
-//! z/Architecture, of SPARC (V9 and V8), of the 68000's family (System V, as Linux has it) and of AVR
-//! (avr-gcc's).
+//! z/Architecture, of SPARC (V9 and V8), of the 68000's family (System V, as Linux has it), of AVR
+//! (avr-gcc's) and of WebAssembly (the tool conventions' "BasicCABI").
 //!
 //! A front end describes a type by its size, its alignment and its scalar parts (`Type`),
 //! and gets back where the bytes go. No allocator, no dependency on a front end's types.
@@ -78,6 +78,10 @@ pub const Abi = enum {
     // AVR: a word has 2 bytes, and `Loc.stack` counts bytes. A part in registers may be a byte
     // larger than what is left of the value.
     avr,
+    // WebAssembly: every part is a parameter of its own, whatever its type, and they have one
+    // count: `Loc.gp(k)` and, for floats, `Loc.sse(k)`. What stands for `...` is the front end's.
+    wasm32,
+    wasm64,
 
     /// ARM64.
     pub fn isArm(a: Abi) bool {
@@ -95,7 +99,7 @@ pub const Abi = enum {
     /// Bytes of a general register.
     pub fn word(a: Abi) u32 {
         return switch (a) {
-            .sysv, .win64, .aapcs64, .apple_arm64, .win_arm64, .lp64, .lp64f, .lp64d, .n64, .elfv2, .s390x, .sparcv9 => 8,
+            .sysv, .win64, .aapcs64, .apple_arm64, .win_arm64, .lp64, .lp64f, .lp64d, .n64, .elfv2, .s390x, .sparcv9, .wasm64 => 8,
             .avr => 2,
             else => 4,
         };
@@ -190,9 +194,138 @@ pub const Type = struct {
     complex: bool = false,
     /// There is a union in it: RISC-V and LoongArch pass it as integers.
     has_union: bool = false,
-    /// A struct with one field, which is a float or such a struct. z/Architecture asks.
+    /// A struct with one field, which is a float or such a struct. z/Architecture asks. For
+    /// WebAssembly the field may be any scalar, also in a union or an array of one, and is all of it.
     single: bool = false,
+    /// What `vector` found for a vector that is no number of another kind to the convention.
+    vector: enum {
+        none,
+        /// As an argument by its address.
+        indirect,
+        /// `count` arguments or results: the one leaf is the first of them, the others follow it.
+        split,
+        /// In vector registers, 16 bytes in each.
+        simd,
+    } = .none,
+    count: u32 = 0,
 };
+
+pub const Vector = struct {
+    size: u32,
+    alignment: u32,
+    /// Elements, bytes of each, and whether they are floats.
+    count: u32,
+    element: u32,
+    float: bool,
+    result: bool,
+    /// The processor has the registers for vectors that its convention asks for: NEON, AltiVec or, for
+    /// more than 16 bytes, AVX.
+    registers: bool,
+};
+/// How a vector travels, by the rule Clang has for the processor (x86-64 and ARM64: their front ends
+/// know it). `leaf` lives as long as the type. An error: the place depends on registers we make no
+/// code for, or on more than the caller of a function can receive.
+pub fn vector(abi: Abi, v: Vector, leaf: *[1]Leaf) error{Unsupported}!Type {
+    if (v.size == 0 or v.count == 0 or v.element == 0 or v.count > v.size / v.element) return error.Unsupported;
+    leaf[0] = .{ .off = 0, .size = v.size, .kind = .int };
+    var t: Type = .{ .size = v.size, .alignment = v.alignment, .leaves = leaf };
+    const even = std.math.isPowerOfTwo(v.count);
+    var element = v.element;
+    var count = v.count;
+    var float = v.float;
+    switch (abi) {
+        // Only the size counts.
+        .lp64, .lp64f, .lp64d, .ilp32, .ilp32f, .ilp32d => return t,
+        .s390x => {
+            leaf[0].kind = .vector;
+            return t;
+        },
+        // As a struct of integers.
+        .n64 => {
+            t.aggregate = true;
+            return t;
+        },
+        .o32 => {
+            // Integers come back in registers, 16 bytes of them in four.
+            if (v.result and !float and v.size == 16) return error.Unsupported;
+            t.aggregate = !v.result or float or v.size > 16;
+            return t;
+        },
+        .elfv2 => {
+            if (v.size == 16) return error.Unsupported;
+            if (v.size > 16) t.vector = .indirect;
+            return t;
+        },
+        .ppc32 => if (v.registers) return error.Unsupported,
+        .sparcv8, .m68k => {},
+        .sparcv9 => if (v.size > @as(u32, if (v.result) 32 else 16)) return t,
+        .aapcs, .aapcs_vfp => {
+            const whole = v.size == 8 or v.size == 16;
+            if (v.result) {
+                if (v.size > 16) {
+                    t.aggregate = true;
+                    return t;
+                }
+                // Elements of a short one are made wider to fill the register.
+                if (v.registers and !whole) return error.Unsupported;
+            } else {
+                if (v.size <= 4) return t;
+                if (!even and !whole) {
+                    t.vector = .indirect;
+                    return t;
+                }
+            }
+            t.alignment = 8;
+            if (v.registers) {
+                if (v.size > 128) return error.Unsupported;
+                if (v.size == 8) leaf[0].kind = .float else t.vector = .simd;
+                return t;
+            }
+            if (!even and !v.result) {
+                element = 4;
+                count = v.size / 4;
+                float = false;
+            }
+        },
+        else => {
+            const x = abi.x86() orelse return error.Unsupported;
+            if (v.count == 1) {
+                // The number itself.
+                if (x.system != .sysv or v.size > 8) return error.Unsupported;
+                if (float) leaf[0].kind = .float;
+                return t;
+            }
+            // What the registers of MMX held.
+            if (!v.result and x.system == .sysv and !float and v.element < 8 and v.count * v.element == 8) return t;
+            if (v.size > 16 and (v.registers or !even)) return error.Unsupported;
+            // More than two registers with a result, and no room for all parts.
+            if ((v.result and v.size > 32 and v.size <= 64) or v.size > 16 * max_parts) return error.Unsupported;
+            leaf[0].kind = .vector;
+            t.vector = .simd;
+            return t;
+        },
+    }
+    if (element > 8 or count > max_parts - 2 or (float and element < 4)) return error.Unsupported;
+    t.vector = .split;
+    t.count = count;
+    leaf[0] = .{ .off = 0, .size = element, .kind = if (float) .float else .int };
+    return t;
+}
+/// Whether `va_arg` finds a `vector` where a call puts it: its bytes are in a row.
+pub fn vectorInRow(abi: Abi, t: Type) bool {
+    return switch (t.vector) {
+        .none, .indirect => true,
+        .split => abi != .ppc32 and t.leaves[0].size >= abi.word(),
+        .simd => !abi.isX86() or t.size == 16,
+    };
+}
+/// A struct of nothing but vectors has a rule of its own, for registers we make no code for.
+pub fn vectorStruct(abi: Abi, t: Type) bool {
+    if (abi != .aapcs_vfp and abi != .elfv2) return false;
+    if (t.leaves.len == 0 or t.leaves[0].kind != .vector) return false;
+    const size = same(t, if (abi == .elfv2) 8 else 4) orelse return false;
+    return size == 16 or (size == 8 and abi == .aapcs_vfp);
+}
 
 pub const max_leaves = 64;
 
@@ -240,7 +373,8 @@ pub const Pass = struct {
         p.n += 1;
     }
 };
-pub const max_parts = 9;
+/// The elements of a vector of 32 are the most.
+pub const max_parts = 34;
 
 const sysv_gp = [_]u8{ 7, 6, 2, 1, 8, 9 };
 const win_gp = [_]u8{ 1, 2, 8, 9 };
@@ -258,6 +392,8 @@ pub const State = struct {
     /// SPARC of 32 bits: the size of the structure that comes back, as far as an instruction has
     /// room for it; never 0.
     returned: u32 = 0,
+    /// Windows, x86 of 32 bits: vectors that had registers.
+    vectors: u32 = 0,
     /// RISC-V and LoongArch: the first register for words and for floats; `loongarch`
     /// changes them, the conventions are the same.
     word0: u32 = 10,
@@ -304,6 +440,11 @@ pub const State = struct {
     /// part's location, and on x86-64 the callee gives that address back in rax.
     pub fn ret(s: *State, t: Type) Pass {
         if (t.size == 0) return .{ .kind = .ignore };
+        switch (t.vector) {
+            .none, .indirect => {},
+            .split => return s.retSplit(t),
+            .simd => return s.retSimd(t),
+        }
         switch (s.abi) {
             .sysv => {
                 if (isX87(t)) return .{ .kind = .x87, .n = if (t.complex) 2 else 1 };
@@ -375,6 +516,14 @@ pub const State = struct {
                 return .one(.parts, t.size, Loc.gp(8));
             },
             .m68k => return retM68k(t),
+            .wasm32, .wasm64 => {
+                if (wasmScalar(t) == null or t.size > 8) {
+                    s.gp = 1;
+                    return .one(.pointer, s.abi.word(), Loc.gp(0));
+                }
+                var r: State = .init(s.abi, false);
+                return r.argWasm(t);
+            },
             .avr => {
                 if (t.size > 8) {
                     // The first argument.
@@ -408,6 +557,18 @@ pub const State = struct {
     /// `named`: a parameter of the prototype, not one behind `...`.
     pub fn arg(s: *State, t: Type, named: bool) Pass {
         if (t.size == 0) return .{ .kind = .ignore };
+        switch (t.vector) {
+            .none => {},
+            .indirect => {
+                const w = s.abi.word();
+                const one = [1]Leaf{.{ .off = 0, .size = w, .kind = .int }};
+                var p = s.arg(.{ .size = w, .alignment = w, .leaves = &one }, named);
+                p.kind = .pointer;
+                return p;
+            },
+            .split => return s.argSplit(t, named),
+            .simd => return s.argSimd(t),
+        }
         return switch (s.abi) {
             .sysv => s.argSysV(t),
             .win64 => s.argWin64(t),
@@ -423,8 +584,158 @@ pub const State = struct {
             .sparcv8 => s.argSparc32(t),
             .m68k => s.onStack(t, 4, 4),
             .avr => s.argAvr(t),
+            .wasm32, .wasm64 => s.argWasm(t),
             else => s.argX86(t),
         };
+    }
+
+    // Vectors.
+
+    /// Every element is an argument of its own; the first one begins where a number of 8 bytes would
+    /// (SPARC V9: of 16).
+    fn argSplit(s: *State, t: Type, named: bool) Pass {
+        const e = t.leaves[0];
+        const one: Type = .{ .size = e.size, .alignment = e.size, .leaves = t.leaves };
+        if (t.count > 1) switch (s.abi) {
+            .ppc32 => if (e.kind == .int) {
+                s.gp = std.mem.alignForward(u32, s.gp, 2);
+                if (s.gp >= 8) s.stack = std.mem.alignForward(u32, s.stack, 8);
+            },
+            .aapcs, .aapcs_vfp => if (e.kind == .int or s.abi == .aapcs or s.variadic) {
+                s.gp = std.mem.alignForward(u32, s.gp, 2);
+                if (s.gp >= 4) s.stack = std.mem.alignForward(u32, s.stack, 8);
+            },
+            .sparcv9 => s.gp = std.mem.alignForward(u32, s.gp, 2),
+            else => {},
+        };
+        var p: Pass = .{ .kind = .parts };
+        for (0..t.count) |i| {
+            const off = @as(u32, @intCast(i)) * e.size;
+            const q = s.arg(one, named);
+            for (q.parts[0..q.n]) |x| p.add(off + x.off, x.size, x.loc);
+        }
+        return p;
+    }
+    /// Each in the next register for its kind, or all in memory.
+    fn retSplit(s: *State, t: Type) Pass {
+        const e = t.leaves[0];
+        const n = t.count;
+        // Registers for one element.
+        const k = (e.size + s.abi.word() - 1) / s.abi.word();
+        const hard = e.kind == .float and switch (s.abi) {
+            .aapcs, .m68k => false,
+            .aapcs_vfp => !s.variadic,
+            else => true,
+        };
+        const most: u32 = switch (s.abi) {
+            .ppc32 => 8,
+            .sparcv8 => if (!hard) 6 else 16 / e.size,
+            .sparcv9 => if (!hard) 6 else 32 / e.size,
+            // LLVM has registers for integers only.
+            .m68k => if (e.kind == .float) 0 else 2,
+            else => if (hard) 16 / e.size else 4,
+        };
+        const from: u32 = switch (s.abi) {
+            .ppc32 => 3,
+            .sparcv8, .sparcv9 => 8,
+            else => 0,
+        };
+        if (n * (if (hard) @as(u32, 1) else k) > most) {
+            if (s.abi == .sparcv8) {
+                s.returned = if (t.size & 0xfff != 0) t.size & 0xfff else 0x1000;
+                return .one(.pointer, 4, Loc.stack(@import("sparc64.sig").hidden));
+            }
+            if (s.abi != .m68k) s.gp = 1;
+            return .one(.pointer, s.abi.word(), Loc.gp(if (s.abi == .m68k) 9 else from));
+        }
+        var p: Pass = .{ .kind = .parts };
+        if (hard and s.abi == .aapcs_vfp) {
+            // As a struct of them: see `retArm32`.
+            var off: u32 = 0;
+            while (off < n * e.size) {
+                const part: u32 = if (n > 2 and n * e.size - off >= 8) 8 else e.size;
+                p.add(off, part, armFloat(off / 4, part));
+                off += part;
+            }
+            return p;
+        }
+        for (0..n) |j| {
+            const i: u32 = @intCast(j);
+            const loc = if (!hard) Loc.gp(from + i * k) else if (s.abi == .ppc32) Loc.sse(1 + i) else if (e.size == 8) Loc.sse(i)
+                // SPARC: %f0 is the first half of a register, %f1 its second one.
+                else Loc.sse(if (i % 2 == 0) 16 + i / 2 else i / 2);
+            p.add(i * e.size, e.size, loc);
+        }
+        return p;
+    }
+    fn argSimd(s: *State, t: Type) Pass {
+        var p: Pass = .{ .kind = .parts };
+        var off: u32 = 0;
+        if (s.abi.isArm32()) {
+            if (s.abi == .aapcs or s.variadic) {
+                // The same words as a struct of doubles has.
+                var u = t;
+                u.vector = .none;
+                u.aggregate = true;
+                return s.argArm32(u);
+            }
+            while (off < t.size) : (off += 16) {
+                if (s.singles(4, 4)) |k| {
+                    p.add(off, 8, armFloat(k, 8));
+                    p.add(off + 8, 8, armFloat(k + 2, 8));
+                } else p.add(off, 16, Loc.stack(s.take(16, 8, 4)));
+            }
+            return p;
+        }
+        if (s.abi.x86().?.system != .sysv and !s.variadic) {
+            if (s.vectors == 3) return .one(.pointer, 4, Loc.stack(s.take(4, 4, 4)));
+            s.vectors += 1;
+        }
+        while (off < t.size) : (off += 16) {
+            const size = @min(16, t.size - off);
+            if (!s.variadic and s.sse < 3) {
+                p.add(off, size, Loc.sse(s.sse));
+                s.sse += 1;
+            } else p.add(off, size, Loc.stack(s.take(16, 16, 4)));
+        }
+        return p;
+    }
+    fn retSimd(s: *State, t: Type) Pass {
+        var p: Pass = .{ .kind = .parts };
+        var off: u32 = 0;
+        if (s.abi.isArm32()) {
+            const w: u32 = if (s.abi == .aapcs or s.variadic) 4 else 8;
+            while (off < t.size) : (off += w) p.add(off, w, if (w == 4) Loc.gp(p.n) else Loc.sse(p.n));
+            return p;
+        }
+        if (t.size > 64) {
+            var u = t;
+            u.vector = .none;
+            return s.retX86(u);
+        }
+        while (off < t.size) : (off += 16) p.add(off, @min(16, t.size - off), Loc.sse(p.n));
+        return p;
+    }
+
+    /// The number that is all of `t`.
+    fn wasmScalar(t: Type) ?Leaf {
+        if (t.complex or (t.aggregate and !t.single) or t.leaves.len == 0) return null;
+        return t.leaves[0];
+    }
+    fn argWasm(s: *State, t: Type) Pass {
+        const l = wasmScalar(t) orelse {
+            s.gp += 1;
+            return .one(.pointer, s.abi.word(), Loc.gp(s.gp - 1));
+        };
+        var p: Pass = .{ .kind = .parts };
+        // An integer or a float of 128 bits is two of 64.
+        var off: u32 = 0;
+        while (off < t.size) : (off += 8) {
+            const float = l.kind == .float and t.size <= 8;
+            p.add(off, @min(8, t.size - off), if (float) Loc.sse(s.gp) else Loc.gp(s.gp));
+            s.gp += 1;
+        }
+        return p;
     }
 
     /// In a data register what has the size of a number and its alignment, in fp0 a float, also one
@@ -1115,7 +1426,9 @@ fn same(t: Type, most: u32) ?u32 {
     if (t.leaves.len == 0) return null;
     const size = t.leaves[0].size;
     const kind = t.leaves[0].kind;
-    if (size == 0 or t.size > most * size or t.size % size != 0) return null;
+    if (size == 0 or size > 16 or t.size > most * size or t.size % size != 0) return null;
+    // Smaller ones are numbers.
+    if (kind == .vector and size < 8) return null;
     // Every place must be taken: padding is not part of such a type.
     var taken: u32 = 0;
     for (t.leaves) |l| {
@@ -1214,6 +1527,15 @@ test "ARM64" {
 const i64_4: Type = .{ .size = 8, .alignment = 4, .leaves = &.{.{ .off = 0, .size = 8, .kind = .int }} };
 const f32_: Type = .{ .size = 4, .alignment = 4, .leaves = &.{.{ .off = 0, .size = 4, .kind = .float }} };
 
+test "ARM64: vectors larger than a register" {
+    var s: State = .init(.aapcs64, false);
+    const wide: Type = .{ .size = 32, .alignment = 16, .leaves = &.{.{ .off = 0, .size = 32, .kind = .vector }} };
+    try testing.expectEqual(Pass.Kind.pointer, s.ret(wide).kind);
+    try testing.expectEqual(Pass.Kind.pointer, s.arg(wide, true).kind);
+    const one: Type = .{ .size = 16, .alignment = 16, .leaves = &.{.{ .off = 0, .size = 16, .kind = .vector }} };
+    try testing.expectEqual(Loc.sse(0), s.arg(one, true).parts[0].loc);
+}
+
 test "RISC-V and LoongArch" {
     var s: State = .init(.lp64d, true);
     try testing.expectEqual(Loc.gp(10), s.ret(big).parts[0].loc);
@@ -1239,6 +1561,97 @@ test "RISC-V and LoongArch" {
     try testing.expectEqual(@as(u8, 2), d.n);
     try testing.expectEqual(Loc.gp(17), d.parts[0].loc);
     try testing.expectEqual(Loc.stack(0), d.parts[1].loc);
+}
+
+/// `count` elements of `element` bytes, integers.
+fn row32(count: u32, element: u32, result: bool, registers: bool) Vector {
+    const size = std.math.ceilPowerOfTwoAssert(u32, count * element);
+    return .{ .size = size, .alignment = size, .count = count, .element = element, .float = false, .result = result, .registers = registers };
+}
+
+test "vectors where nothing has registers for them" {
+    var leaf: [1]Leaf = undefined;
+    // By their address: 32 chars, and what comes back as large.
+    for ([_]Abi{ .lp64d, .ilp32d, .s390x, .elfv2, .sparcv9 }) |abi| {
+        var s: State = .init(abi, false);
+        try testing.expectEqual(Pass.Kind.pointer, s.arg(try vector(abi, row32(32, 1, false, false), &leaf), true).kind);
+    }
+    for ([_]Abi{ .lp64d, .ilp32d, .s390x, .elfv2, .sparcv9, .sparcv8, .ppc32, .m68k, .aapcs, .aapcs_vfp, .o32, .n64 }) |abi| {
+        var s: State = .init(abi, false);
+        try testing.expectEqual(Pass.Kind.pointer, s.ret(try vector(abi, row32(32, 1, true, false), &leaf)).kind);
+    }
+    // Words of a struct.
+    var m: State = .init(.o32, false);
+    const a = m.arg(try vector(.o32, row32(32, 1, false, false), &leaf), true);
+    try testing.expectEqual(@as(u8, 5), a.n);
+    try testing.expectEqual(@as(u32, 16), a.parts[4].size);
+    try testing.expectError(error.Unsupported, vector(.o32, row32(4, 4, true, false), &leaf));
+    try testing.expectEqual(Loc.gp(2), m.ret(try vector(.o32, row32(2, 4, true, false), &leaf)).parts[0].loc);
+    // Each element in a word of its own.
+    var p: State = .init(.ppc32, false);
+    _ = p.arg(int(4), true);
+    const b = p.arg(try vector(.ppc32, row32(32, 1, false, false), &leaf), true);
+    try testing.expectEqual(@as(u8, 32), b.n);
+    try testing.expectEqual(Loc.gp(5), b.parts[0].loc);
+    try testing.expectEqual(Loc.gp(10), b.parts[5].loc);
+    try testing.expectEqual(Loc.stack(0), b.parts[6].loc);
+    try testing.expectEqual(Loc.stack(100), b.parts[31].loc);
+    try testing.expectEqual(@as(u32, 31), b.parts[31].off);
+    const c = p.ret(try vector(.ppc32, row32(8, 1, true, false), &leaf));
+    try testing.expectEqual(@as(u8, 8), c.n);
+    try testing.expectEqual(Loc.gp(10), c.parts[7].loc);
+    try testing.expectError(error.Unsupported, vector(.ppc32, row32(4, 4, false, true), &leaf));
+    var v: State = .init(.sparcv8, false);
+    var q = row32(4, 4, true, false);
+    q.float = true;
+    const d = v.ret(try vector(.sparcv8, q, &leaf));
+    try testing.expectEqual(@as(u8, 4), d.n);
+    try testing.expectEqual(Loc.sse(16), d.parts[0].loc);
+    try testing.expectEqual(Loc.sse(1), d.parts[3].loc);
+    var w: State = .init(.sparcv9, false);
+    _ = w.arg(int(8), true);
+    // The first one begins at an even word.
+    try testing.expectEqual(Loc.gp(10), w.arg(try vector(.sparcv9, row32(2, 4, false, false), &leaf), true).parts[0].loc);
+    var k: State = .init(.m68k, false);
+    try testing.expectEqual(Loc.stack(4), k.arg(try vector(.m68k, row32(4, 1, false, false), &leaf), true).parts[1].loc);
+    try testing.expectEqual(Loc.gp(1), k.ret(try vector(.m68k, row32(2, 4, true, false), &leaf)).parts[1].loc);
+    try testing.expectEqual(Pass.Kind.pointer, k.ret(try vector(.m68k, row32(4, 1, true, false), &leaf)).kind);
+}
+
+test "vectors: ARM of 32 bits and x86" {
+    var leaf: [1]Leaf = undefined;
+    // With NEON: d and q registers, and a q one is not divided.
+    var s: State = .init(.aapcs_vfp, false);
+    try testing.expectEqual(Loc.sse(0), s.arg(try vector(.aapcs_vfp, row32(8, 1, false, true), &leaf), true).parts[0].loc);
+    const a = s.arg(try vector(.aapcs_vfp, row32(32, 1, false, true), &leaf), true);
+    try testing.expectEqual(@as(u8, 4), a.n);
+    try testing.expectEqual(Loc.sse(2), a.parts[0].loc);
+    try testing.expectEqual(Loc.sse(5), a.parts[3].loc);
+    const b = s.arg(try vector(.aapcs_vfp, row32(32, 1, false, true), &leaf), true);
+    try testing.expectEqual(Loc.sse(7), b.parts[1].loc);
+    try testing.expectEqual(Loc.stack(0), b.parts[2].loc);
+    try testing.expectEqual(@as(u32, 16), b.parts[2].size);
+    // Without: words.
+    var q: State = .init(.aapcs_vfp, false);
+    _ = q.arg(int(4), true);
+    const c = q.arg(try vector(.aapcs_vfp, row32(32, 1, false, false), &leaf), true);
+    try testing.expectEqual(@as(u8, 32), c.n);
+    try testing.expectEqual(Loc.gp(2), c.parts[0].loc);
+    try testing.expectEqual(Loc.stack(0), c.parts[2].loc);
+    try testing.expectEqual(Pass.Kind.pointer, q.ret(try vector(.aapcs_vfp, row32(16, 1, true, false), &leaf)).kind);
+    try testing.expectEqual(@as(u8, 4), q.ret(try vector(.aapcs_vfp, row32(4, 4, true, false), &leaf)).n);
+    // x86: three registers for arguments, 16 bytes in each.
+    var x: State = .init(.sysv32_cdecl, false);
+    try testing.expectEqual(@as(u8, 2), x.ret(try vector(.sysv32_cdecl, row32(32, 1, true, false), &leaf)).n);
+    try testing.expectEqual(Pass.Kind.stack, x.arg(try vector(.sysv32_cdecl, row32(8, 1, false, false), &leaf), true).kind);
+    _ = x.arg(try vector(.sysv32_cdecl, row32(32, 1, false, false), &leaf), true);
+    const d = x.arg(try vector(.sysv32_cdecl, row32(32, 1, false, false), &leaf), true);
+    try testing.expectEqual(Loc.sse(2), d.parts[0].loc);
+    try testing.expectEqual(Loc.stack(16), d.parts[1].loc);
+    try testing.expectError(error.Unsupported, vector(.sysv32_cdecl, row32(32, 1, false, true), &leaf));
+    var w: State = .init(.msvc32_cdecl, false);
+    for (0..3) |_| _ = w.arg(try vector(.msvc32_cdecl, row32(4, 4, false, false), &leaf), true);
+    try testing.expectEqual(Pass.Kind.pointer, w.arg(try vector(.msvc32_cdecl, row32(4, 4, false, false), &leaf), true).kind);
 }
 
 test "ARM of 32 bits" {
@@ -1496,6 +1909,28 @@ test "68000 family" {
     try testing.expectEqual(Loc.sse(0), q.ret(f64_).parts[0].loc);
     try testing.expectEqual(Loc.gp(0), q.ret(int(8)).parts[0].loc);
     try testing.expectEqual(Pass.Kind.pointer, q.ret(bytes).kind);
+}
+
+test "WebAssembly" {
+    // struct { double x, y; } f(int, double, struct { float x; }, __int128, struct { char a, b; })
+    var s: State = .init(.wasm32, false);
+    const two: Type = .{ .size = 16, .alignment = 8, .aggregate = true, .leaves = &.{ .{ .off = 0, .size = 8, .kind = .float }, .{ .off = 8, .size = 8, .kind = .float } } };
+    try testing.expectEqual(Pass.Kind.pointer, s.ret(two).kind);
+    try testing.expectEqual(Loc.gp(1), s.arg(int(4), true).parts[0].loc);
+    try testing.expectEqual(Loc.sse(2), s.arg(.{ .size = 8, .alignment = 8, .leaves = &.{.{ .off = 0, .size = 8, .kind = .float }} }, true).parts[0].loc);
+    const one: Type = .{ .size = 4, .alignment = 4, .aggregate = true, .single = true, .leaves = &.{.{ .off = 0, .size = 4, .kind = .float }} };
+    try testing.expectEqual(Loc.sse(3), s.arg(one, true).parts[0].loc);
+    const wide = s.arg(int(16), true);
+    try testing.expectEqual(@as(u8, 2), wide.n);
+    try testing.expectEqual(Loc.gp(5), wide.parts[1].loc);
+    const bytes: Type = .{ .size = 2, .alignment = 1, .aggregate = true, .leaves = &.{ .{ .off = 0, .size = 1, .kind = .int }, .{ .off = 1, .size = 1, .kind = .int } } };
+    const p = s.arg(bytes, true);
+    try testing.expectEqual(Pass.Kind.pointer, p.kind);
+    try testing.expectEqual(Loc.gp(6), p.parts[0].loc);
+    try testing.expectEqual(@as(u32, 7), s.gp);
+    var q: State = .init(.wasm64, false);
+    try testing.expectEqual(Loc.sse(0), q.ret(one).parts[0].loc);
+    try testing.expectEqual(Pass.Kind.pointer, q.ret(int(16)).kind);
 }
 
 test "AVR" {

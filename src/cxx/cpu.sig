@@ -23,6 +23,9 @@ pub const Cpu = struct {
     clobbers: Clobbers,
     /// What the stack pointer is a multiple of.
     stack_align: u32,
+    /// It has the registers for vectors that Clang would use for arguments, though no code is made
+    /// for them: NEON, AltiVec, AVX. See `opt.cabi.vector`.
+    vectors: bool = false,
     /// Registers of 64 bits have numbers of 32 with copies of the sign above them; those without a
     /// sign with zeros?
     extends: bool = false,
