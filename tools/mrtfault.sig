@@ -104,7 +104,7 @@ const Prog = struct {
         const x = k.op2(.fmul, .f32, kir.r(io.frag_coord[0]), kir.f(1.0 / 2048.0));
         const y = k.op2(.fmul, .f32, kir.r(io.frag_coord[1]), kir.f(1.0 / 1024.0));
         for (0..raster.MAX_TARGETS) |t| {
-            if (writes >> @intCast(t) & 1 == 0) continue;
+            if ((writes >> @intCast(t)) & 1 == 0) continue;
             const r0 = if (t == 3) k.op2(.fmul, .f32, kir.r(io.frag_coord[0]), kir.f(1.0 / 64.0)) else k.op2(.fadd, .f32, kir.r(x), kir.f(0.1 * @as(f32, @floatFromInt(t))));
             var blue = k.mov(.f32, kir.f(0.5));
             if (t == 0) for (0..nvary) |w| {
@@ -291,9 +291,9 @@ pub fn main(init: std.process.Init) void {
     for (0..ntris) |i| {
         for (0..3) |v| {
             seed = seed *% 1664525 +% 1013904223;
-            const x = @as(f32, @floatFromInt(seed >> 8 & 0xffff)) / 32768.0 - 1;
+            const x = @as(f32, @floatFromInt((seed >> 8) & 0xffff)) / 32768.0 - 1;
             seed = seed *% 1664525 +% 1013904223;
-            const y = @as(f32, @floatFromInt(seed >> 8 & 0xffff)) / 32768.0 - 1;
+            const y = @as(f32, @floatFromInt((seed >> 8) & 0xffff)) / 32768.0 - 1;
             const z = @as(f32, @floatFromInt(i % 97)) / 100.0;
             verts[i * 3 + v] = .{ x, y, z, 1 };
         }

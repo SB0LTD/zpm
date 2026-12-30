@@ -502,7 +502,7 @@ test "registers written in a branch inside a loop live only as long as they are 
     k.endloop();
     k.store(.u32, kir.global(bo, 32), r(off), r(acc));
     var av = zeros(64 * 4);
-    for (0..64) |n| std.mem.writeInt(u32, av[n * 4 ..][0..4], @intCast(n * 2654435761 % 4294967291), .little);
+    for (0..64) |n| std.mem.writeInt(u32, av[n * 4 ..][0..4], @intCast((n * 2654435761) % 4294967291), .little);
     var out = zeros(64 * 4);
     const run = try both(&k, .{ 1, 1, 1 }, &.{ &av, &out }, &.{});
     try std.testing.expect(run.stats.full_regs <= 48);
@@ -1437,7 +1437,7 @@ fn q4kCase(comptime tokens: comptime_int, rows: u32, blocks: u32) !void {
     const out_hand = try d.alloc(tokens * rows * 4, .host);
     const out_kir = try d.alloc(tokens * rows * 4, .host);
     var seed: u32 = 4242;
-    for (w.cpu, 0..) |*b, i| b.* = @truncate(lcg(&seed) >> 13 ^ i);
+    for (w.cpu, 0..) |*b, i| b.* = @truncate((lcg(&seed) >> 13) ^ i);
     for (0..rows * blocks) |bi| {
         const at = bi * hand.Q4_K_BLOCK;
         std.mem.writeInt(u16, w.cpu[at..][0..2], @intCast(0x1400 + (lcg(&seed) >> 22)), .little);

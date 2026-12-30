@@ -220,7 +220,7 @@ const Fake = struct {
                 1 => { // add
                     p.fd = args[0].h;
                     p.stride = args[3].u;
-                    p.modifier = @as(u64, args[4].u) << 32 | args[5].u;
+                    p.modifier = (@as(u64, args[4].u) << 32) | args[5].u;
                 },
                 3 => { // create_immed
                     const b = out.?;

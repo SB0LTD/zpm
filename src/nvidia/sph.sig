@@ -251,7 +251,7 @@ test "sph: what is not a version 4 vertex or pixel header is neither" {
     var w: [WORDS]u32 = @splat(0);
     try testing.expectEqual(@as(?Stage, null), stageOf(&w));
     w = vertex(.{});
-    w[0] ^= 1 << 10 | 1 << 11; // (stage 2: tessellation's first)
+    w[0] ^= (1 << 10) | (1 << 11); // (stage 2: tessellation's first)
     try testing.expectEqual(@as(?Stage, null), stageOf(&w));
     try testing.expectEqual(@as(u32, 0x80), generic(0, 0));
     try testing.expectEqual(@as(u32, 0x9c), generic(1, 3));

@@ -463,7 +463,7 @@ pub const GpuModel = struct {
     fn sec2Microcode(m: *falcon.Model) void {
         const g: *GpuModel = @ptrCast(@alignCast(m.ctx.?));
         const mark = std.mem.readInt(u32, m.data[0..4], .little);
-        const mbox = @as(u64, m.regs[falcon.MAILBOX1 / 4]) << 32 | m.regs[falcon.MAILBOX0 / 4];
+        const mbox = (@as(u64, m.regs[falcon.MAILBOX1 / 4]) << 32) | m.regs[falcon.MAILBOX0 / 4];
         const fresh = m.resets != g.sec2_resets;
         g.sec2_resets = m.resets;
         if (!fresh) {
@@ -504,7 +504,7 @@ const testing = std.testing;
 test "turing: VRAM's size and the VGA workspace as nouveau reads them" {
     // 11 GiB: magnitude 11, scale 10 (MiB << 10)
     try testing.expectEqual(@as(u64, 11 << 30), vidmemSize(0xba));
-    try testing.expectEqual(@as(u64, 8 << 30), vidmemSize(0x1 << 4 | 13));
+    try testing.expectEqual(@as(u64, 8 << 30), vidmemSize((0x1 << 4) | 13));
     // (ECC: fifteen sixteenths)
     try testing.expectEqual(@as(u64, 15 << 30), vidmemSize(0x4000_0000 | (0x1 << 4) | 14));
     const fb: u64 = 11 << 30;

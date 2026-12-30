@@ -122,7 +122,7 @@ pub const Word = struct {
     }
 
     pub fn of(lo_word: u64, hi_word: u64) Word {
-        return .{ .bits = @as(u128, hi_word) << 64 | lo_word };
+        return .{ .bits = (@as(u128, hi_word) << 64) | lo_word };
     }
 
     /// Bits [at, at + n) set to v's low n bits.
@@ -1174,7 +1174,7 @@ const Cx = struct {
             cx.w.put(34, 48, bits >> 8);
             return;
         }
-        const raw: u64 = cx.get(16, 8) | cx.get(34, 48) << 8;
+        const raw: u64 = cx.get(16, 8) | (cx.get(34, 48) << 8);
         // (56 bits, signed)
         try cx.pushTarget(@as(i64, @bitCast(raw << 8)) >> 8);
     }
@@ -1391,7 +1391,7 @@ fn srcIn(cx: *Cx, o: Operand, s: SrcSpec, uniform: bool) Error!In {
                 // (two operands: the high half, then the low)
                 const h = try immValue(o, s.imm, 16);
                 const l = try immValue(try cx.take(), s.imm, 16);
-                return .{ .src = .{ .imm = @intCast(h << 16 | l) } };
+                return .{ .src = .{ .imm = @intCast((h << 16) | l) } };
             }
             return .{ .src = .{ .imm = @intCast(try immValue(o, s.imm, 32)) } };
         },
@@ -2126,7 +2126,7 @@ fn plop3(cx: *Cx, uniform: bool) Error!void {
         const l0 = try immValue(try cx.take(), .hex, 8);
         cx.w.put(64, 3, l0 & 7);
         cx.w.put(72, 5, l0 >> 3);
-    } else try cx.push(.{ .imm = .{ .bits = cx.get(64, 3) | cx.get(72, 5) << 3 } });
+    } else try cx.push(.{ .imm = .{ .bits = cx.get(64, 3) | (cx.get(72, 5) << 3) } });
     _ = try cx.imm(16, 8, .hex);
 }
 
@@ -2462,7 +2462,7 @@ fn cF2fp(cx: *Cx) Error!void {
 
 /// After a conversion's types: the 64-bit opcode when either is 64 bits.
 fn wideOp(cx: *Cx, op64: u9) void {
-    if (cx.enc() and (cx.w.get(76, 1) == 1 and cx.w.get(75, 1) == 1 or cx.w.get(84, 2) == 3)) cx.w.put(0, 9, op64);
+    if (cx.enc() and ((cx.w.get(76, 1) == 1 and cx.w.get(75, 1) == 1) or cx.w.get(84, 2) == 3)) cx.w.put(0, 9, op64);
 }
 
 /// F2I(.FTZ)(.type)(.F64)(.round)(.NTZ) Rd, b
@@ -3358,7 +3358,7 @@ const Big = struct {
         var i = b.len;
         while (i > 0) {
             i -= 1;
-            const v = rem << 32 | b.limbs[i];
+            const v = (rem << 32) | b.limbs[i];
             b.limbs[i] = @intCast(v / d);
             rem = v % d;
         }
@@ -3428,7 +3428,7 @@ pub fn regsAt(in: *const Instr, i: usize) u8 {
     if (eql(op, "TEX") or eql(op, "TLD")) return texRegs(in, i);
     if (eql(op, "HMMA") or eql(op, "IMMA")) {
         const hmma = eql(op, "HMMA");
-        const small = in.has("1688") or in.has("16816") and !hmma;
+        const small = in.has("1688") or (in.has("16816") and !hmma);
         return switch (i) {
             0, 3 => if (hmma and in.has("F16")) 2 else 4,
             1 => if (small) 2 else 4,
@@ -4058,7 +4058,7 @@ test "every alu form's opcode stays clear of the exact ones (but its own: SEL.64
     for (FORMS) |f| {
         if (!f.alu) continue;
         for (1..8) |form| {
-            const op: u12 = @intCast(f.opcode | form << 9);
+            const op: u12 = @intCast(f.opcode | (form << 9));
             for (FORMS) |g| {
                 if (!g.alu and g.opcode == op) try testing.expect(g.codec == f.codec);
             }

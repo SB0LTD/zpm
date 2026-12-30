@@ -42,11 +42,13 @@ are evaluated once.
 
 Per 64-slot block, each program decodes its columns from the compact
 projection and evaluates column-wise; a row's value is NULL when any of its
-columns is (`scan_nonnull`). Comparisons AND `valid & compare` into the
+columns is (`scan_nonnull`, one bit plane per column). Comparisons AND `valid & compare` into the
 block mask after the compact predicates; aggregates read the value of each
 selected row.
 
-Each 64-slot block starts from its live mask and ANDs every predicate's mask
+Tables of at least 65,536 slots go a zone at a time instead
+(`docs/SQL_BATCH_FOLDS.md`), with the same answers. In smaller ones each
+64-slot block starts from its live mask and ANDs every predicate's mask
 (`predicateMask`: offset-space compares at the column's stored width, block
 presence filters, zone maps). Selected rows add into per-key buckets of
 `FactorAggregate` channels (i128 totals; MIN/MAX keep the extreme in the

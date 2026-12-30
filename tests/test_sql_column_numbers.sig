@@ -415,7 +415,7 @@ fn storageAndChecks() !void {
 
     try run("CREATE TABLE ic (a float CHECK (a > 10.2), b float)");
     try run("CREATE TABLE icc () INHERITS (ic)");
-    const checks = "SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid, true), coninhcount, conislocal, connoinherit FROM pg_constraint WHERE contype = 'c' ORDER BY 1, 2";
+    const checks = "SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid, true), coninhcount, conislocal, connoinherit FROM pg_constraint WHERE contype = 'c' AND conrelid <> 0 ORDER BY 1, 2";
     try both(checks, "ic|ic_a_check|CHECK (a > 10.2::double precision)|0|t|f;icc|ic_a_check|CHECK (a > 10.2::double precision)|1|f|f");
     try run("ALTER TABLE ic ALTER COLUMN a TYPE numeric");
     try both(checks, "ic|ic_a_check|CHECK (a::double precision > 10.2::double precision)|0|t|f;icc|ic_a_check|CHECK (a::double precision > 10.2::double precision)|1|f|f");

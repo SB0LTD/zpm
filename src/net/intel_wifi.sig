@@ -135,10 +135,10 @@ pub const Firmware = struct {
         return .{ 99, 99 };
     }
     pub fn hasApi(self: *const Firmware, bit: u7) bool {
-        return self.api[bit >> 5] >> @as(u5, @truncate(bit)) & 1 != 0;
+        return (self.api[bit >> 5] >> @as(u5, @truncate(bit))) & 1 != 0;
     }
     pub fn hasCapa(self: *const Firmware, bit: u7) bool {
-        return self.capa[bit >> 5] >> @as(u5, @truncate(bit)) & 1 != 0;
+        return (self.capa[bit >> 5] >> @as(u5, @truncate(bit))) & 1 != 0;
     }
     pub fn txAntennas(self: *const Firmware) u32 {
         return (self.phy >> 16) & 15;
@@ -241,7 +241,7 @@ pub fn phyCommand(b: *[32]u8, action: Action, channel: u8) void {
 }
 
 pub fn receiveChainCommand(b: *[32]u8, antennas: u32) void {
-    put32(b, 4, antennas << 1 | 1 << 10 | 1 << 12);
+    put32(b, 4, (antennas << 1) | (1 << 10) | (1 << 12));
 }
 
 /// What the access point's beacons say about their own timing: needed to
@@ -380,7 +380,7 @@ pub const Rings = struct { free: u64, used: u64, status: u64, commands: u64 };
 pub fn contextInfo(b: *[1792]u8, revision: u16, rings: Rings) void {
     put16(b, 0, revision);
     put16(b, 4, 1792 / 4);
-    put32(b, 8, 0x100 | 9 << 4 | 4 << 9); // long descriptors, 512 receive buffers of 4 KiB
+    put32(b, 8, 0x100 | (9 << 4) | (4 << 9)); // long descriptors, 512 receive buffers of 4 KiB
     put64(b, 24, rings.free);
     put64(b, 32, rings.used);
     put64(b, 40, rings.status);
@@ -469,7 +469,7 @@ pub const Mpdu = struct {
             if (status & 0x700 != 0x200 or status & 0x840 != 0x840 or len < hl + 8) return null;
             const iv = f[hl..][0..8];
             if (iv[3] & 0x20 == 0) return null;
-            m.pn = @as(u48, std.mem.readInt(u32, iv[4..8], .little)) << 16 | std.mem.readInt(u16, iv[0..2], .little);
+            m.pn = (@as(u48, std.mem.readInt(u32, iv[4..8], .little)) << 16) | std.mem.readInt(u16, iv[0..2], .little);
             m.key_id = @truncate(iv[3] >> 6);
             start += 8;
         }
@@ -754,11 +754,11 @@ pub fn Device(comptime Io: type) type {
             d.clear(csr.control, 8);
         }
         fn prphRead(d: *Self, reg: u32) u32 {
-            d.wr(csr.prph_read_addr, (reg & 0xfffff) | 3 << 24);
+            d.wr(csr.prph_read_addr, (reg & 0xfffff) | (3 << 24));
             return d.rd(csr.prph_read);
         }
         fn prphWrite(d: *Self, reg: u32, v: u32) void {
-            d.wr(csr.prph_write_addr, (reg & 0xfffff) | 3 << 24);
+            d.wr(csr.prph_write_addr, (reg & 0xfffff) | (3 << 24));
             d.wr(csr.prph_write, v);
         }
         fn at(d: *Self, comptime T: type, offset: usize) T {
@@ -863,7 +863,7 @@ pub fn Device(comptime Io: type) type {
             d.wr(csr.int, 0xffffffff);
             try d.powerUp();
             const phy = d.fw.phy;
-            const shape = (d.revision & 0xc) | (d.revision & 3) | (phy & 3) << 10 | (phy >> 2 & 3) << 14 | (phy >> 4 & 3) << 12;
+            const shape = (d.revision & 0xc) | (d.revision & 3) | ((phy & 3) << 10) | (((phy >> 2) & 3) << 14) | (((phy >> 4) & 3) << 12);
             d.wr(csr.config, (d.rd(csr.config) & ~@as(u32, 0xff0f)) | shape);
             d.io.write8(csr.coalescing, 0x40);
             d.set(csr.shadow, 0x800fffff);
@@ -950,7 +950,7 @@ pub fn Device(comptime Io: type) type {
             }
             {
                 const b = d.begin(2, 0x01, 8);
-                put32(b, 0, d.platform.ltr_delay << 2 | @as(u32, if (d.platform.low_latency_crystal) 2 else 0));
+                put32(b, 0, (d.platform.ltr_delay << 2) | @as(u32, if (d.platform.low_latency_crystal) 2 else 0));
                 put32(b, 4, d.platform.crystal_us);
                 try d.finish();
             }
@@ -1117,7 +1117,7 @@ pub fn Device(comptime Io: type) type {
                 return;
             }
             const b = p.data;
-            switch (@as(u16, group) << 8 | p.op) {
+            switch ((@as(u16, group) << 8) | p.op) {
                 0x101 => if (b.len >= 144) {
                     d.lmac_error = get32(b, 20);
                     d.umac_error = get32(b, 108);
@@ -1256,7 +1256,7 @@ pub fn Device(comptime Io: type) type {
                 d.finish() catch |err| if (err != error.CommandRefused) return err; // (it had just ended)
                 d.protection = .none;
             }
-            for (0..4) |i| if (d.group_keys >> @intCast(i) & 1 != 0) try d.removeKey(@intCast(i), true);
+            for (0..4) |i| if ((d.group_keys >> @intCast(i)) & 1 != 0) try d.removeKey(@intCast(i), true);
             if (d.added.pairwise) try d.removeKey(0, false);
             if (d.added.station) {
                 drainCommand(d.fixed(1, 0x18, 48), true);
@@ -1345,7 +1345,7 @@ pub fn Device(comptime Io: type) type {
             put16(bytes, 2 * @as(usize, d.tx_at), @intCast((24 + len + 3) / 4));
             d.tx_at +%= 1;
             d.io.barrier();
-            d.wr(csr.write_pointer, @as(u32, d.tx_queue) << 16 | d.tx_at);
+            d.wr(csr.write_pointer, (@as(u32, d.tx_queue) << 16) | d.tx_at);
             return true;
         }
 

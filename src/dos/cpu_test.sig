@@ -851,7 +851,7 @@ test "cpu: invalid opcodes are int 6; CR0 and the system instructions" {
 fn f64at(a: u32) f64 {
     const lo: u64 = bus.rd32(a);
     const hi: u64 = bus.rd32(a + 4);
-    return @bitCast(lo | hi << 32);
+    return @bitCast(lo | (hi << 32));
 }
 
 test "x87: arithmetic, stores, FSTSW" {

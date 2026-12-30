@@ -174,15 +174,15 @@ pub fn put64(b: []u8, at: usize, v: u64) void {
 }
 
 pub fn get16(b: []const u8, at: usize) u16 {
-    return @as(u16, b[at]) | @as(u16, b[at + 1]) << 8;
+    return @as(u16, b[at]) | (@as(u16, b[at + 1]) << 8);
 }
 
 pub fn get32(b: []const u8, at: usize) u32 {
-    return @as(u32, get16(b, at)) | @as(u32, get16(b, at + 2)) << 16;
+    return @as(u32, get16(b, at)) | (@as(u32, get16(b, at + 2)) << 16);
 }
 
 pub fn get64(b: []const u8, at: usize) u64 {
-    return @as(u64, get32(b, at)) | @as(u64, get32(b, at + 4)) << 32;
+    return @as(u64, get32(b, at)) | (@as(u64, get32(b, at + 4)) << 32);
 }
 
 /// A device the hypervisor offers.

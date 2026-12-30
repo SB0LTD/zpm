@@ -237,18 +237,18 @@ pub fn parseResponse(data: []const u8) ?[4]u8 {
     if (!pending.active) return null;
 
     // Transaction ID must be the pending query's.
-    const txid = @as(u16, data[0]) << 8 | data[1];
+    const txid = (@as(u16, data[0]) << 8) | data[1];
     if (txid != pending.txid) return null;
 
     // Check flags: must be a response
-    const flags = @as(u16, data[2]) << 8 | data[3];
+    const flags = (@as(u16, data[2]) << 8) | data[3];
     if (flags & FLAG_QR == 0) return null; // Not a response
 
     // Check RCODE
     if (flags & RCODE_MASK != 0) return null; // Error
 
-    const qdcount = @as(u16, data[4]) << 8 | data[5];
-    const ancount = @as(u16, data[6]) << 8 | data[7];
+    const qdcount = (@as(u16, data[4]) << 8) | data[5];
+    const ancount = (@as(u16, data[6]) << 8) | data[7];
 
     // Exactly our one question, for our name (case-insensitively: servers
     // echo the case we sent, but 0x20 randomization may be added later).
@@ -267,8 +267,8 @@ pub fn parseResponse(data: []const u8) ?[4]u8 {
     while (q < qdcount) : (q += 1) {
         offset = skipName(data, offset) orelse return null;
         if (offset + 4 > data.len) return null;
-        const qtype = @as(u16, data[offset]) << 8 | data[offset + 1];
-        const qclass = @as(u16, data[offset + 2]) << 8 | data[offset + 3];
+        const qtype = (@as(u16, data[offset]) << 8) | data[offset + 1];
+        const qclass = (@as(u16, data[offset + 2]) << 8) | data[offset + 3];
         if (qtype != TYPE_A or qclass != CLASS_IN) return null;
         offset += 4; // QTYPE + QCLASS
     }
@@ -280,13 +280,13 @@ pub fn parseResponse(data: []const u8) ?[4]u8 {
         offset = skipName(data, offset) orelse return null;
         if (offset + 10 > data.len) return null;
 
-        const rtype = @as(u16, data[offset]) << 8 | data[offset + 1];
-        const rclass = @as(u16, data[offset + 2]) << 8 | data[offset + 3];
-        const ttl = @as(u32, data[offset + 4]) << 24 |
-            @as(u32, data[offset + 5]) << 16 |
-            @as(u32, data[offset + 6]) << 8 |
+        const rtype = (@as(u16, data[offset]) << 8) | data[offset + 1];
+        const rclass = (@as(u16, data[offset + 2]) << 8) | data[offset + 3];
+        const ttl = (@as(u32, data[offset + 4]) << 24) |
+            (@as(u32, data[offset + 5]) << 16) |
+            (@as(u32, data[offset + 6]) << 8) |
             data[offset + 7];
-        const rdlength = @as(u16, data[offset + 8]) << 8 | data[offset + 9];
+        const rdlength = (@as(u16, data[offset + 8]) << 8) | data[offset + 9];
         offset += 10;
 
         if (offset + rdlength > data.len) return null;

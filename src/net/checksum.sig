@@ -24,7 +24,7 @@ pub fn sum(data: []const u8) u32 {
 
     // Sum 16-bit words
     while (i + 1 < data.len) : (i += 2) {
-        acc += @as(u32, data[i]) << 8 | @as(u32, data[i + 1]);
+        acc += (@as(u32, data[i]) << 8) | @as(u32, data[i + 1]);
     }
 
     // Handle odd trailing byte
@@ -64,11 +64,11 @@ pub fn combine(a: u32, b: u32) u32 {
 pub fn pseudoHeaderSum(src_ip: [4]u8, dst_ip: [4]u8, protocol: u8, length: u16) u32 {
     var acc: u32 = 0;
     // Source IP (2 × 16-bit words)
-    acc += @as(u32, src_ip[0]) << 8 | @as(u32, src_ip[1]);
-    acc += @as(u32, src_ip[2]) << 8 | @as(u32, src_ip[3]);
+    acc += (@as(u32, src_ip[0]) << 8) | @as(u32, src_ip[1]);
+    acc += (@as(u32, src_ip[2]) << 8) | @as(u32, src_ip[3]);
     // Destination IP (2 × 16-bit words)
-    acc += @as(u32, dst_ip[0]) << 8 | @as(u32, dst_ip[1]);
-    acc += @as(u32, dst_ip[2]) << 8 | @as(u32, dst_ip[3]);
+    acc += (@as(u32, dst_ip[0]) << 8) | @as(u32, dst_ip[1]);
+    acc += (@as(u32, dst_ip[2]) << 8) | @as(u32, dst_ip[3]);
     // Zero + Protocol
     acc += @as(u32, protocol);
     // L4 length

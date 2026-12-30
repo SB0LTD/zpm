@@ -23,12 +23,12 @@ pub const Cpu = struct {
     advanced_power: u32 = 0,
 
     pub fn model(c: Cpu) u32 {
-        return (c.signature >> 4 & 0xf) | (c.signature >> 12 & 0xf0);
+        return ((c.signature >> 4) & 0xf) | ((c.signature >> 12) & 0xf0);
     }
 
     /// An Intel client CPU this knows, on the bare machine.
     fn known(c: Cpu) bool {
-        if (!std.mem.eql(u8, &c.vendor, "GenuineIntel") or c.signature >> 8 & 0xf != 6) return false;
+        if (!std.mem.eql(u8, &c.vendor, "GenuineIntel") or (c.signature >> 8) & 0xf != 6) return false;
         if (c.features & (1 << 31) != 0) return false; // (a virtual machine)
         return switch (c.model()) {
             0x4E, 0x8E, 0x9E, 0xA5, 0xA6 => true, // Skylake-U, Kaby to Comet Lake
@@ -48,7 +48,7 @@ pub fn deepest(c: Cpu) ?u32 {
     var state: u5 = 7;
     while (state >= 2) : (state -= 1) {
         // (hint 0x00 is C1; the first sub-state, which always exists)
-        if (c.mwait_states >> (state * 4) & 0xf != 0) return (@as(u32, state) - 1) << 4;
+        if ((c.mwait_states >> (state * 4)) & 0xf != 0) return (@as(u32, state) - 1) << 4;
     }
     return null;
 }

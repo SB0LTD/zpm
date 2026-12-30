@@ -160,7 +160,7 @@ pub const Engine = struct {
         while (sentences.next()) |sentence| {
             var rest = sentence;
             while (rest.len > 0) {
-                const end = if (rest.len <= g2p.MAX_SENTENCE) rest.len else (std.mem.findScalarLast(u8, rest[0..g2p.MAX_SENTENCE], ' ') orelse g2p.MAX_SENTENCE - 1) + 1;
+                const end = if (rest.len <= g2p.MAX_SENTENCE) rest.len else (std.mem.findScalarLast(u8, rest[0..g2p.MAX_SENTENCE], ' ') orelse (g2p.MAX_SENTENCE - 1)) + 1;
                 self.sounds.len = 0;
                 try speller.sentence(&self.words, rest[0..end], &self.sounds);
                 rest = rest[end..];

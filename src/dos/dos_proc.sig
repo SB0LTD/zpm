@@ -237,7 +237,7 @@ pub fn load(st: *State, mem: *Memory, host: Host, p: []const u8, env_src: u16, t
     const d2 = mem.rd8(pa + 0x6C);
     const ok1: u16 = if (d1 == 0 or d1 == S.DRIVE_C + 1) 0 else 0xFF;
     const ok2: u16 = if (d2 == 0 or d2 == S.DRIVE_C + 1) 0 else 0xFF;
-    out.ax = ok2 << 8 | ok1;
+    out.ax = (ok2 << 8) | ok1;
     return .{ .ok = out };
 }
 

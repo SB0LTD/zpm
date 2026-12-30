@@ -17,7 +17,6 @@
 //! grantors and grant options, acldefault until a GRANT / REVOKE).
 //!
 //! Not represented (empty or NULL here; nothing in the engine stores them):
-//! columns typed by a domain,
 //! WITH CHECK OPTION, temporary schemas, table row types, foreign tables,
 //! user mappings, transforms, routine and view dependencies on routines.
 const std = @import("std");
@@ -415,6 +414,9 @@ pub fn Rows(comptime config: types.Config) type {
                 /// domain-routines lane: USER-DEFINED with the type as udt).
                 fn signatureUserType(self: *const Self, oid: u32) ?UserType {
                     if (self.compositeType(oid)) |known| return known;
+                    // information_schema's own domains.
+                    if (IS.domainOf(oid)) |domain| return .{ .schema = "information_schema", .name = IS.domainName(domain) };
+                    if (IS.arrayDomainOf(oid)) |domain| return .{ .schema = "information_schema", .name = IS.domainArrayName(domain), .array = true };
                     if (self.objects().byOid(.domain, oid, self.snap) orelse self.objects().byOid(.enum_type, oid, self.snap)) |index| {
                         const object = &self.objects().items[index];
                         return .{ .schema = self.namespaceName(object.target), .name = object.name.slice() };
@@ -478,6 +480,7 @@ pub fn Rows(comptime config: types.Config) type {
                 /// array's array type, a composite type, else the built-in.
                 fn columnUdt(self: *const Self, column: *const V.Column) Udt {
                     if (self.columnDomain(column)) |o| return self.domainBaseUdt(o);
+                    if (IS.arrayDomainOf(column.domain)) |domain| return .{ .schema = "information_schema", .name = IS.domainArrayName(domain), .user_defined = true };
                     if (column.domain > CO.first_oid) if (self.objects().byOid(.domain, column.domain - 1, self.snap)) |index| {
                         const o = &self.objects().items[index];
                         return .{ .schema = self.namespaceName(o.target), .name = o.arrayName(), .owner = o.owner, .user_defined = true };
@@ -1138,6 +1141,7 @@ pub fn Rows(comptime config: types.Config) type {
                                 .position = S.columnNumber(table, index),
                                 .data_type = if (column.data_type == .mysql_bigint_unsigned) .numeric else column.data_type,
                                 .typmod = column.typmod,
+                                .domain = IS.domainOf(column.domain),
                                 .user_domain = if (domain) |o| .{ .schema = self.namespaceName(o.target), .name = o.name.slice() } else null,
                                 .udt = self.columnUdt(column),
                                 // A NOT NULL domain makes the column NOT NULL.
@@ -1271,8 +1275,8 @@ pub fn Rows(comptime config: types.Config) type {
                     // information_schema's own domains (cardinal_number,
                     // yes_or_no) come first, as initdb creates them.
                     if (self.hasRole(CO.bootstrap_role)) {
-                        try self.checkRow("information_schema", "cardinal_number_domain_check", "(VALUE >= 0)");
-                        try self.checkRow("information_schema", "yes_or_no_check", "((VALUE)::text = ANY ((ARRAY['YES'::character varying, 'NO'::character varying])::text[]))");
+                        try self.checkRow("information_schema", IS.domainConstraint(.number), IS.domainCheckClause(.number));
+                        try self.checkRow("information_schema", IS.domainConstraint(.yes_no), IS.domainCheckClause(.yes_no));
                     }
                     for (&self.objects().items) |*o| {
                         if (o.kind != .domain or !O.visible(o, self.snap) or !self.hasRole(o.owner)) continue;
@@ -2751,8 +2755,8 @@ pub fn Rows(comptime config: types.Config) type {
                 }
 
                 /// Columns typed by a domain the role owns: information_schema's
-                /// own relations (their domains belong to the bootstrap
-                /// role). Table columns cannot have a domain type yet.
+                /// own domains, which its relations and any table may use,
+                /// belong to the bootstrap role.
                 fn columnDomainUsage(self: *Self) Error!void {
                     // User domain columns of tables and views (domains lane).
                     for (self.relations) |found| {
@@ -2764,6 +2768,11 @@ pub fn Rows(comptime config: types.Config) type {
                         }
                         const schema = self.namespaceName(table.namespace);
                         for (table.columns[0..table.column_count]) |*column| {
+                            if (IS.domainOf(column.domain)) |domain| {
+                                if (self.hasRole(CO.bootstrap_role)) try self.add(&.{ try self.catalogName(), try static("information_schema"), try static(IS.domainName(domain)),
+                                    try self.catalogName(), try self.text(schema), try self.text(table.name.slice()), try self.text(column.name.slice()) });
+                                continue;
+                            }
                             const o = self.columnDomain(column) orelse continue;
                             if (!self.hasRole(o.owner)) continue;
                             try self.add(&.{ try self.catalogName(), try self.text(self.namespaceName(o.target)), try self.text(o.name.slice()),

@@ -218,14 +218,14 @@ pub fn Card(comptime Host: type) type {
                     const want: u32 = VOLTAGES | if (self.version2) @as(u32, 1 << 30) else 0;
                     const r = try host.command(41, want, .r3);
                     self.ocr = r[0];
-                    if (r[0] & 1 << 31 == 0) {
+                    if (r[0] & (1 << 31) == 0) {
                         // (it may take a second to start)
                         if (host.nowUs() > self.deadline) return error.Timeout;
                         self.due = host.nowUs() + 10_000;
                         return;
                     }
                     if (r[0] & VOLTAGES == 0) return self.unusable("it needs a voltage this slot does not have");
-                    self.by_block = r[0] & 1 << 30 != 0;
+                    self.by_block = r[0] & (1 << 30) != 0;
                     self.stage = .identify;
                 },
                 .identify => {
@@ -386,7 +386,7 @@ pub fn Card(comptime Host: type) type {
             while (true) {
                 const s = try self.checked(13, self.rca, .r1);
                 // (ready for data, in the transfer state)
-                if (s & 1 << 8 != 0 and (s >> 9) & 0xf == 4) return;
+                if (s & (1 << 8) != 0 and (s >> 9) & 0xf == 4) return;
                 if (self.host.nowUs() > until) return error.Timeout;
                 self.host.delay(100);
             }
@@ -422,12 +422,12 @@ pub const STATUS_LOCKED: u32 = 1 << 25;
 const STATUS_PROTECTED: u32 = 1 << 26;
 /// Out of range, address, block length, erase, lock, illegal command (of the
 /// command itself), ECC, controller, general error.
-const STATUS_ERRORS: u32 = 1 << 31 | 1 << 30 | 1 << 29 | 1 << 28 | 1 << 27 | 1 << 24 | 1 << 21 | 1 << 20 | 1 << 19;
+const STATUS_ERRORS: u32 = (1 << 31) | (1 << 30) | (1 << 29) | (1 << 28) | (1 << 27) | (1 << 24) | (1 << 21) | (1 << 20) | (1 << 19);
 
 /// `len` bits from bit `lo` of a 128-bit register (word 0 holds bits 127:96).
 pub fn bits(r: [4]u32, lo: u7, len: u6) u32 {
-    const v = @as(u128, r[0]) << 96 | @as(u128, r[1]) << 64 | @as(u128, r[2]) << 32 | r[3];
-    return @truncate(v >> lo & (@as(u128, 1) << len) - 1);
+    const v = (@as(u128, r[0]) << 96) | (@as(u128, r[1]) << 64) | (@as(u128, r[2]) << 32) | r[3];
+    return @truncate((v >> lo) & ((@as(u128, 1) << len) - 1));
 }
 
 /// The card's size in 512-byte sectors, from its CSD.
@@ -437,7 +437,7 @@ pub fn capacity(csd: [4]u32) ?u64 {
             const block: u6 = @intCast(bits(csd, 80, 4));
             if (block < 9 or block > 11) return null;
             const shift: u6 = @intCast(bits(csd, 47, 3) + 2);
-            return (@as(u64, bits(csd, 62, 12)) + 1) << shift << (block - 9);
+            return ((@as(u64, bits(csd, 62, 12)) + 1) << shift) << (block - 9);
         },
         1 => return (@as(u64, bits(csd, 48, 22)) + 1) * 1024,
         else => return null,

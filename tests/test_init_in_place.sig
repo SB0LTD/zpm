@@ -139,7 +139,7 @@ fn same(comptime F: type, comptime expected: F, actual: *const F, reference: *co
     if (comptime mem_init.isUndefined(F, expected)) return true;
     compared += 1;
     switch (@typeInfo(F)) {
-        .@"struct" => |info| if (info.layout != .@"packed") {
+        .@"struct" => |info| if (comptime (info.layout == .auto or info.layout == .@"extern")) {
             inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
                 if (attrs.@"comptime") continue;
                 if (!same(Field, @field(expected, name), &@field(actual.*, name), &@field(reference.*, name))) {

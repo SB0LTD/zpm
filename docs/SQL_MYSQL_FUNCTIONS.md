@@ -1,5 +1,9 @@
 # MySQL IFNULL and DATE_ADD
 
+This page describes the engine's own MySQL subset, which a MySQL connection
+reads when no dialect layer is bound. RamSQL binds one: see
+[the MySQL dialect layer](SQL_MYSQL_DIALECT.md).
+
 - `IFNULL(a,b)` accepts signed INT and BIGINT operands and SQL NULL when the
   other operand has a supported type. It evaluates the second argument only
   if the first is NULL. Signed integer literals select BIGINT. This slice

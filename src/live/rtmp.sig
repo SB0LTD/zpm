@@ -423,7 +423,7 @@ fn isError(code: []const u8) bool {
 }
 
 fn readU24(b: []const u8) u32 {
-    return @as(u32, b[0]) << 16 | @as(u32, b[1]) << 8 | b[2];
+    return (@as(u32, b[0]) << 16) | (@as(u32, b[1]) << 8) | b[2];
 }
 
 /// Writes a chunk's basic header and message header (type 0 or 3) into

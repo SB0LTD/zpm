@@ -60,20 +60,20 @@ pub const Header = struct {
         // Verify header checksum
         if (!checksum.verify(data[0..hdr_len])) return null;
 
-        const total_length = @as(u16, data[2]) << 8 | data[3];
-        const flags_frag = @as(u16, data[6]) << 8 | data[7];
+        const total_length = (@as(u16, data[2]) << 8) | data[3];
+        const flags_frag = (@as(u16, data[6]) << 8) | data[7];
 
         return .{
             .version = version,
             .ihl = ihl,
             .dscp = data[1],
             .total_length = total_length,
-            .identification = @as(u16, data[4]) << 8 | data[5],
+            .identification = (@as(u16, data[4]) << 8) | data[5],
             .flags = @intCast(flags_frag >> 13),
             .fragment_offset = flags_frag & 0x1FFF,
             .ttl = data[8],
             .protocol = data[9],
-            .header_checksum = @as(u16, data[10]) << 8 | data[11],
+            .header_checksum = (@as(u16, data[10]) << 8) | data[11],
             .src_ip = data[12..16].*,
             .dst_ip = data[16..20].*,
         };

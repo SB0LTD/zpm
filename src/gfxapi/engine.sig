@@ -3502,7 +3502,7 @@ pub const Engine = struct {
         // from an image (galaxy-pe's layers past the first) has its own
         // level offsets, a moved image its own address)
         var key: u64 = img.buf.gpu ^ (@as(u64, img.width) << 40) ^ (@as(u64, img.height) << 20) ^ (@as(u64, @intFromEnum(img.format)) << 58) ^
-            (@as(u64, img.bc) << 61) ^ (@as(u64, img.levels) << 52) ^ (@as(u64, img.stride) << 7) ^ @as(u64, @intFromBool(img.layout.block)) << 63 ^ @as(u64, img.row_align) << 1;
+            (@as(u64, img.bc) << 61) ^ (@as(u64, img.levels) << 52) ^ (@as(u64, img.stride) << 7) ^ (@as(u64, @intFromBool(img.layout.block)) << 63) ^ (@as(u64, img.row_align) << 1);
         for (img.level_at[0..@min(img.levels, MAX_LEVELS)]) |at| key = (key ^ at) *% 0x100_0000_01b3;
         if (img.tex_gen != e.tex_gen or img.tex_key != key) {
             img.tex_heads = .{ 0, 0, 0 };
@@ -3665,12 +3665,12 @@ pub const Engine = struct {
         if (!block or !rows) return true;
         const pre = "colour targets of both layouts (rows and block linear) in one draw, one kept rows: ";
         if (!d.color.layout.block and !e.promote(d.color)) {
-            e.sayCompute(e.promoteWhyNot(d.color, pre) orelse pre ++ "no GPU memory to move it");
+            e.sayCompute(e.promoteWhyNot(d.color, pre) orelse (pre ++ "no GPU memory to move it"));
             return false;
         }
         for (d.targets[1..]) |tt| if (tt) |x| {
             if (x.img.layout.block or e.promote(x.img)) continue;
-            e.sayCompute(e.promoteWhyNot(x.img, pre) orelse pre ++ "no GPU memory to move it");
+            e.sayCompute(e.promoteWhyNot(x.img, pre) orelse (pre ++ "no GPU memory to move it"));
             return false;
         };
         return true;
@@ -3695,7 +3695,7 @@ pub const Engine = struct {
     /// the targets' shapes, said once a refusal and first target's shape.
     fn sayFloat(e: *Engine, d: *const raster.Draw) void {
         const c = d.color;
-        const key: u64 = (@as(u64, @intFromPtr(e.last_why.ptr)) *% 0x9e37_79b9_7f4a_7c15) ^ (@as(u64, c.width) << 40) ^ (@as(u64, c.height) << 20) ^ (@as(u64, c.stride) << 2) ^ @intFromEnum(c.format) ^ @as(u64, @intFromBool(d.color_off)) << 63;
+        const key: u64 = (@as(u64, @intFromPtr(e.last_why.ptr)) *% 0x9e37_79b9_7f4a_7c15) ^ (@as(u64, c.width) << 40) ^ (@as(u64, c.height) << 20) ^ (@as(u64, c.stride) << 2) ^ @intFromEnum(c.format) ^ (@as(u64, @intFromBool(d.color_off)) << 63);
         for (&e.said_float) |*s| {
             if (s.* == key) return;
             if (s.* == 0) {
@@ -4382,7 +4382,7 @@ pub const Engine = struct {
                 const d = dst[j * dst_stride ..][0 .. @as(usize, w) * db];
                 for (0..w) |i| {
                     const zs = depthStencilAt(img, x + @as(u32, @intCast(i)), y + @as(u32, @intCast(j)));
-                    putPixel(d[i * db ..], db, floatTo24(zs.bits) | @as(u32, zs.stencil) << 24);
+                    putPixel(d[i * db ..], db, floatTo24(zs.bits) | (@as(u32, zs.stencil) << 24));
                 }
             }
             e.stats.cpu_ops += 1;

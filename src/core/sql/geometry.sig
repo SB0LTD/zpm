@@ -88,7 +88,7 @@ pub fn word(bytes: []const u8, index: usize) f64 {
 }
 
 pub fn count(bytes: []const u8) usize {
-    return @as(usize, bytes[2]) | @as(usize, bytes[3]) << 8 | @as(usize, bytes[4]) << 16 | @as(usize, bytes[5]) << 24;
+    return @as(usize, bytes[2]) | (@as(usize, bytes[3]) << 8) | (@as(usize, bytes[4]) << 16) | (@as(usize, bytes[5]) << 24);
 }
 
 pub fn closed(bytes: []const u8) bool {

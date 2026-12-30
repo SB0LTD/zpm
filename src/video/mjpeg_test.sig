@@ -15,7 +15,7 @@ var dec: mjpeg.Decoder = .{};
 var out: [160 * 96 * 2]u8 = undefined;
 
 fn want(x: u32, y: u32, w: u32, h: u32) [3]f64 {
-    const l = (x * 3 + y * 2) / 4 % 100 + 28 + ((x / 5 + y / 5) & 1) * 110;
+    const l = ((x * 3 + y * 2) / 4) % 100 + 28 + ((x / 5 + y / 5) & 1) * 110;
     return .{ @floatFromInt(l), @floatFromInt(64 + x * 128 / w), @floatFromInt(64 + y * 128 / h) };
 }
 

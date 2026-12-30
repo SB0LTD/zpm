@@ -126,7 +126,7 @@ pub fn header(op: u8, words: u32, flags: u8) u32 {
     std.debug.assert(words >= 2 and words <= MAX_WORDS);
     // (a NOP of the most words would read as the one-word filler)
     std.debug.assert(op != OP.NOP or words < MAX_WORDS);
-    return 0xC000_0000 | (words - 2) << 16 | @as(u32, op) << 8 | flags;
+    return 0xC000_0000 | ((words - 2) << 16) | (@as(u32, op) << 8) | flags;
 }
 
 /// A NOP of a sub-type.
@@ -145,7 +145,7 @@ pub fn flagsOf(h: u32) u8 {
 /// Whether a word is a one-word filler: a type-2 header, or the NOP with
 /// no payload.
 pub fn isFiller(h: u32) bool {
-    return h >> 30 == 2 or h & 0x3FFF_FF00 == 0x3FFF_1000 and h >> 30 == 3;
+    return h >> 30 == 2 or (h & 0x3FFF_FF00 == 0x3FFF_1000 and h >> 30 == 3);
 }
 
 /// How many words the packet a header starts takes. Null: not a header
@@ -153,7 +153,7 @@ pub fn isFiller(h: u32) bool {
 pub fn lengthOf(h: u32) ?u32 {
     if (isFiller(h)) return 1;
     if (h >> 30 != 3) return null;
-    return (h >> 16 & 0x3FFF) + 2;
+    return ((h >> 16) & 0x3FFF) + 2;
 }
 
 // ── Registers ───────────────────────────────────────────────────────────────
@@ -235,7 +235,7 @@ pub const Packet = struct {
     }
     /// Two of its words as a 64-bit value, low word first (an address).
     pub fn pair(p: Packet, low: usize) u64 {
-        return @as(u64, p.body[low + 1]) << 32 | p.body[low];
+        return (@as(u64, p.body[low + 1]) << 32) | p.body[low];
     }
 };
 

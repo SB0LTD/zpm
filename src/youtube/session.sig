@@ -95,7 +95,7 @@ pub fn bootstrap(sess: *Session, chal: *challenge.Challenge) bool {
     // EU consent interstitial: consent.youtube.com or a "CONSENT" bounce. If the
     // body looks like a consent page (or we got redirected there), set a
     // pre-consent cookie and retry — this is what "reject all"/"accept" does.
-    if (isConsentPage(resp.body) or sess.jar.get("CONSENT") != null and startsWithPending(sess.jar.get("CONSENT").?)) {
+    if (isConsentPage(resp.body) or (sess.jar.get("CONSENT") != null and startsWithPending(sess.jar.get("CONSENT").?))) {
         print("  [session] consent interstitial -> setting CONSENT and retrying\n");
         // A commonly-accepted consent cookie value form (YES+ with a random-ish
         // suffix). YouTube accepts a "YES+" prefix to bypass the interstitial.

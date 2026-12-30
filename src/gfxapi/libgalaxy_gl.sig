@@ -232,7 +232,7 @@ fn checkOf(block: []const u8) ?u32 {
         const v = std.mem.trim(u8, kv[key.len..], " ");
         if (v.len == 0 or std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "off")) return null;
         if (std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "on")) return 128 * 128;
-        return std.fmt.parseInt(u32, v, 10) catch 128 * 128;
+        return std.fmt.parseInt(u32, v, 10) catch (128 * 128);
     }
     return null;
 }

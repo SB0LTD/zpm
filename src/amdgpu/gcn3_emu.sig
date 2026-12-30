@@ -124,14 +124,14 @@ pub const Wave = struct {
     hw: [8]u32,
 
     fn exec(wv: *const Wave) u64 {
-        return @as(u64, wv.s[gcn3.EXEC_HI]) << 32 | wv.s[gcn3.EXEC_LO];
+        return (@as(u64, wv.s[gcn3.EXEC_HI]) << 32) | wv.s[gcn3.EXEC_LO];
     }
     fn setExec(wv: *Wave, x: u64) void {
         wv.s[gcn3.EXEC_LO] = @truncate(x);
         wv.s[gcn3.EXEC_HI] = @truncate(x >> 32);
     }
     fn vcc(wv: *const Wave) u64 {
-        return @as(u64, wv.s[gcn3.VCC_HI]) << 32 | wv.s[gcn3.VCC_LO];
+        return (@as(u64, wv.s[gcn3.VCC_HI]) << 32) | wv.s[gcn3.VCC_LO];
     }
 };
 
@@ -282,7 +282,7 @@ fn runGroup(w: *Work, mem: *const Memory, d: *const Dispatch, gid: [3]u32, nwave
             sg += 1;
         }
         // MODE as the descriptor sets it; HW_ID's wave id.
-        wv.hw[1] = @as(u32, cfg.float_round_mode_32) | @as(u32, cfg.float_round_mode_16_64) << 2 | @as(u32, cfg.float_denorm_mode_32) << 4 | @as(u32, cfg.float_denorm_mode_16_64) << 6 | @as(u32, @intFromBool(cfg.dx10_clamp)) << 8 | @as(u32, @intFromBool(cfg.ieee_mode)) << 9;
+        wv.hw[1] = @as(u32, cfg.float_round_mode_32) | (@as(u32, cfg.float_round_mode_16_64) << 2) | (@as(u32, cfg.float_denorm_mode_32) << 4) | (@as(u32, cfg.float_denorm_mode_16_64) << 6) | (@as(u32, @intFromBool(cfg.dx10_clamp)) << 8) | (@as(u32, @intFromBool(cfg.ieee_mode)) << 9);
         wv.hw[4] = @intCast(i);
         var exec: u64 = 0;
         for (0..LANES) |l| {
@@ -290,7 +290,7 @@ fn runGroup(w: *Work, mem: *const Memory, d: *const Dispatch, gid: [3]u32, nwave
             if (item >= lanes) continue;
             exec |= @as(u64, 1) << @intCast(l);
             wv.v[0][l] = item % wg[0];
-            if (cfg.workitem_id >= 1) wv.v[1][l] = item / wg[0] % wg[1];
+            if (cfg.workitem_id >= 1) wv.v[1][l] = (item / wg[0]) % wg[1];
             if (cfg.workitem_id >= 2) wv.v[2][l] = item / (@as(u32, wg[0]) * wg[1]);
         }
         wv.setExec(exec);
@@ -488,7 +488,7 @@ fn mask64(bits_: u7) u64 {
 }
 
 fn hwField(imm: u32) struct { id: u32, off: u5, size: u6 } {
-    return .{ .id = imm & 63, .off = @intCast(imm >> 6 & 31), .size = @intCast((imm >> 11 & 31) + 1) };
+    return .{ .id = imm & 63, .off = @intCast((imm >> 6) & 31), .size = @intCast(((imm >> 11) & 31) + 1) };
 }
 
 fn salu(w: *Work, d: *const Dispatch, wv: *Wave, in: *const Instr, next: u32) Error!void {
@@ -569,10 +569,10 @@ fn salu(w: *Work, d: *const Dispatch, wv: *Wave, in: *const Instr, next: u32) Er
                 op("s_bfm_b32") => r = ((@as(u64, 1) << @intCast(a & 31)) - 1) << @intCast(b & 31),
                 op("s_bfm_b64") => r = ((@as(u64, 1) << @intCast(a & 63)) -% 1) << @intCast(b & 63),
                 op("s_mul_i32") => r = a32 *% bv,
-                op("s_bfe_u32") => r = bfe(a32, @intCast(b & 31), @intCast(b >> 16 & 0x7f), false, 32),
-                op("s_bfe_i32") => r = bfe(a32, @intCast(b & 31), @intCast(b >> 16 & 0x7f), true, 32),
-                op("s_bfe_u64") => r = bfe(a, @intCast(b & 63), @intCast(b >> 16 & 0x7f), false, 64),
-                op("s_bfe_i64") => r = bfe(a, @intCast(b & 63), @intCast(b >> 16 & 0x7f), true, 64),
+                op("s_bfe_u32") => r = bfe(a32, @intCast(b & 31), @intCast((b >> 16) & 0x7f), false, 32),
+                op("s_bfe_i32") => r = bfe(a32, @intCast(b & 31), @intCast((b >> 16) & 0x7f), true, 32),
+                op("s_bfe_u64") => r = bfe(a, @intCast(b & 63), @intCast((b >> 16) & 0x7f), false, 64),
+                op("s_bfe_i64") => r = bfe(a, @intCast(b & 63), @intCast((b >> 16) & 0x7f), true, 64),
                 op("s_absdiff_i32") => r = @abs(@as(i64, ia) - ib) & 0xffff_ffff,
                 else => return w.fail(error.Unsupported, "{s}", .{df.name}),
             }
@@ -644,7 +644,7 @@ fn salu(w: *Work, d: *const Dispatch, wv: *Wave, in: *const Instr, next: u32) Er
                     const x: u64 = if (o == op("s_setreg_b32")) cur else in.lit;
                     if (f.id < wv.hw.len) {
                         const m = mask64(f.size) << f.off;
-                        wv.hw[f.id] = @truncate((wv.hw[f.id] & ~m) | (x << f.off & m));
+                        wv.hw[f.id] = @truncate((wv.hw[f.id] & ~m) | ((x << f.off) & m));
                     }
                 },
                 else => return w.fail(error.Unsupported, "{s}", .{df.name}),
@@ -682,7 +682,7 @@ fn salu(w: *Work, d: *const Dispatch, wv: *Wave, in: *const Instr, next: u32) Er
                 op("s_barrier") => wv.barrier = true,
                 op("s_waitcnt") => {
                     const vm = in.imm & 15;
-                    const lgkm = in.imm >> 8 & 15;
+                    const lgkm = (in.imm >> 8) & 15;
                     if (wv.vm_issued - wv.vm_done > vm) wv.vm_done = wv.vm_issued - vm;
                     if (lgkm == 0) {
                         wv.lgkm_done = wv.lgkm_issued;
@@ -826,7 +826,7 @@ fn smem(w: *Work, mem: *const Memory, wv: *Wave, in: *const Instr, stats: *Stats
         base = rsrc.base;
         limit = rsrc.num_records;
     } else {
-        base = (@as(u64, wv.s[in.src[0] + 1]) << 32 | wv.s[in.src[0]]) & 0xffff_ffff_ffff;
+        base = ((@as(u64, wv.s[in.src[0] + 1]) << 32) | wv.s[in.src[0]]) & 0xffff_ffff_ffff;
     }
     const addr = (base + off) & ~@as(u64, 3);
     for (0..n) |i| {
@@ -958,24 +958,24 @@ fn med3(comptime T: type, a: T, b: T, c: T) T {
 fn sadU8(a: u32, b: u32) u32 {
     var s: u32 = 0;
     for (0..4) |i| {
-        const x: i32 = @intCast(a >> @intCast(8 * i) & 0xff);
-        const y: i32 = @intCast(b >> @intCast(8 * i) & 0xff);
+        const x: i32 = @intCast((a >> @intCast(8 * i)) & 0xff);
+        const y: i32 = @intCast((b >> @intCast(8 * i)) & 0xff);
         s += @abs(x - y);
     }
     return s;
 }
 
 fn perm(a: u32, b: u32, sel: u32) u32 {
-    const data = @as(u64, a) << 32 | b;
+    const data = (@as(u64, a) << 32) | b;
     var r: u32 = 0;
     for (0..4) |i| {
-        const s_ = sel >> @intCast(8 * i) & 0xff;
+        const s_ = (sel >> @intCast(8 * i)) & 0xff;
         const byte: u32 = switch (s_) {
-            0...7 => @truncate(data >> @intCast(8 * s_) & 0xff),
-            8 => if (data >> 15 & 1 != 0) 0xff else 0,
-            9 => if (data >> 31 & 1 != 0) 0xff else 0,
-            10 => if (data >> 47 & 1 != 0) 0xff else 0,
-            11 => if (data >> 63 & 1 != 0) 0xff else 0,
+            0...7 => @truncate((data >> @intCast(8 * s_)) & 0xff),
+            8 => if ((data >> 15) & 1 != 0) 0xff else 0,
+            9 => if ((data >> 31) & 1 != 0) 0xff else 0,
+            10 => if ((data >> 47) & 1 != 0) 0xff else 0,
+            11 => if ((data >> 63) & 1 != 0) 0xff else 0,
             12 => 0,
             else => 0xff,
         };
@@ -1046,8 +1046,8 @@ fn lane1(w: *const Work, o: gcn3.Op, a: u64, b: u64, c: u64, old: u64, ln: u32) 
         op("v_bfe_i32") => bfe(a32, @intCast(b32_ & 31), @intCast(c32 & 31), true, 32) & 0xffff_ffff,
         op("v_bfi_b32") => (a32 & b32_) | (~a32 & c32),
         op("v_bfm_b32") => @as(u32, @truncate(((@as(u64, 1) << @intCast(a32 & 31)) - 1) << @intCast(b32_ & 31))),
-        op("v_alignbit_b32") => @as(u32, @truncate((@as(u64, a32) << 32 | b32_) >> @intCast(c32 & 31))),
-        op("v_alignbyte_b32") => @as(u32, @truncate((@as(u64, a32) << 32 | b32_) >> @intCast(8 * (c32 & 3)))),
+        op("v_alignbit_b32") => @as(u32, @truncate(((@as(u64, a32) << 32) | b32_) >> @intCast(c32 & 31))),
+        op("v_alignbyte_b32") => @as(u32, @truncate(((@as(u64, a32) << 32) | b32_) >> @intCast(8 * (c32 & 3)))),
         op("v_bcnt_u32_b32") => @popCount(a32) +% b32_,
         op("v_mbcnt_lo_u32_b32") => blk: {
             const m: u32 = if (ln >= 32) 0xffff_ffff else (@as(u32, 1) << @intCast(ln)) - 1;
@@ -1072,23 +1072,23 @@ fn lane1(w: *const Work, o: gcn3.Op, a: u64, b: u64, c: u64, old: u64, ln: u32) 
             var r: u32 = 0;
             for (0..4) |i| {
                 const sh: u5 = @intCast(8 * i);
-                const x = (a32 >> sh & 0xff) + (b32_ >> sh & 0xff) + (c32 >> sh & 1);
-                r |= (x >> 1 & 0xff) << sh;
+                const x = ((a32 >> sh) & 0xff) + ((b32_ >> sh) & 0xff) + ((c32 >> sh) & 1);
+                r |= ((x >> 1) & 0xff) << sh;
             }
             break :blk r;
         },
-        op("v_cvt_pk_u16_u32") => (a32 & 0xffff) | (b32_ & 0xffff) << 16,
+        op("v_cvt_pk_u16_u32") => (a32 & 0xffff) | ((b32_ & 0xffff) << 16),
         op("v_cvt_pk_i16_i32") => blk: {
             const x: i32 = std.math.clamp(ia, -32768, 32767);
             const y: i32 = std.math.clamp(ib, -32768, 32767);
-            break :blk @as(u32, @as(u16, @bitCast(@as(i16, @intCast(x))))) | @as(u32, @as(u16, @bitCast(@as(i16, @intCast(y))))) << 16;
+            break :blk @as(u32, @as(u16, @bitCast(@as(i16, @intCast(x))))) | (@as(u32, @as(u16, @bitCast(@as(i16, @intCast(y))))) << 16);
         },
         op("v_lshlrev_b64") => b << @intCast(a32 & 63),
         op("v_lshrrev_b64") => b >> @intCast(a32 & 63),
         op("v_ashrrev_i64") => @bitCast(@as(i64, @bitCast(b)) >> @intCast(a32 & 63)),
         op("v_cvt_f32_ubyte0") => b32(@floatFromInt(a32 & 0xff)),
-        op("v_cvt_f32_ubyte1") => b32(@floatFromInt(a32 >> 8 & 0xff)),
-        op("v_cvt_f32_ubyte2") => b32(@floatFromInt(a32 >> 16 & 0xff)),
+        op("v_cvt_f32_ubyte1") => b32(@floatFromInt((a32 >> 8) & 0xff)),
+        op("v_cvt_f32_ubyte2") => b32(@floatFromInt((a32 >> 16) & 0xff)),
         op("v_cvt_f32_ubyte3") => b32(@floatFromInt(a32 >> 24)),
         // f32
         op("v_add_f32") => F(fa + fb, ftz),
@@ -1115,7 +1115,7 @@ fn lane1(w: *const Work, o: gcn3.Op, a: u64, b: u64, c: u64, old: u64, ln: u32) 
         op("v_cvt_flr_i32_f32") => cvtI32(@floor(fa)),
         op("v_cvt_f16_f32") => b16(@floatCast(fa)),
         op("v_cvt_f32_f16") => F(@floatCast(ha), ftz),
-        op("v_cvt_pkrtz_f16_f32") => @as(u32, f16rtz(fa)) | @as(u32, f16rtz(fb)) << 16,
+        op("v_cvt_pkrtz_f16_f32") => @as(u32, f16rtz(fa)) | (@as(u32, f16rtz(fb)) << 16),
         op("v_cvt_f32_f64") => F(@floatCast(da), ftz),
         op("v_cvt_f64_f32") => b64(fa),
         op("v_fract_f32") => F(fract(f32, fa), ftz),
@@ -1287,11 +1287,11 @@ fn vsrc(w: *Work, wv: *const Wave, in: *const Instr, i: usize, t: Ty, ln: usize)
     if (code >= gcn3.VGPR0) {
         const r = code - gcn3.VGPR0;
         x = wv.v[r][ln];
-        if (in.sdwa and i < 2) x = sdwaSrc(@truncate(x), in.sel[i], in.sext >> @intCast(i) & 1 != 0);
+        if (in.sdwa and i < 2) x = sdwaSrc(@truncate(x), in.sel[i], (in.sext >> @intCast(i)) & 1 != 0);
         if (t.dwords() == 2) x |= @as(u64, wv.v[r + 1][ln]) << 32;
         x &= mask(t);
     } else x = try sread(w, wv, code, in.lit, t);
-    return applyMods(x, t, in.neg >> @intCast(i) & 1 != 0, in.abs >> @intCast(i) & 1 != 0);
+    return applyMods(x, t, (in.neg >> @intCast(i)) & 1 != 0, (in.abs >> @intCast(i)) & 1 != 0);
 }
 
 fn vwrite(wv: *Wave, code: u16, t: Ty, ln: usize, x: u64) void {
@@ -1349,13 +1349,13 @@ fn class(x: u64, t: Ty, m: u32) bool {
     };
     const bit: u5 = if (std.math.isNan(f)) blk: {
         const quiet = switch (t) {
-            .f16 => x >> 9 & 1,
-            .f32 => x >> 22 & 1,
-            else => x >> 51 & 1,
+            .f16 => (x >> 9) & 1,
+            .f32 => (x >> 22) & 1,
+            else => (x >> 51) & 1,
         };
         break :blk if (quiet != 0) 1 else 0;
     } else if (std.math.isInf(f)) (if (neg) 2 else 9) else if (f == 0) (if (neg) 5 else 6) else if (sub) (if (neg) 4 else 7) else (if (neg) 3 else 8);
-    return m >> bit & 1 != 0;
+    return (m >> bit) & 1 != 0;
 }
 
 fn valu(w: *Work, wv: *Wave, in: *const Instr, stats: *Stats) Error!void {
@@ -1370,7 +1370,7 @@ fn valu(w: *Work, wv: *Wave, in: *const Instr, stats: *Stats) Error!void {
             var res: u64 = 0;
             const code = df.code;
             for (0..LANES) |ln| {
-                if (exec >> @intCast(ln) & 1 == 0) continue;
+                if ((exec >> @intCast(ln)) & 1 == 0) continue;
                 const a = try vsrc(w, wv, in, 0, df.s[0], ln);
                 const b = try vsrc(w, wv, in, 1, df.s[1], ln);
                 const t = df.s[0];
@@ -1398,10 +1398,10 @@ fn valu(w: *Work, wv: *Wave, in: *const Instr, stats: *Stats) Error!void {
             var carry: u64 = 0;
             const cin_mask = if (df.shape == .vop_carry_in) try sread(w, wv, in.src[2], 0, .b64) else 0;
             for (0..LANES) |ln| {
-                if (exec >> @intCast(ln) & 1 == 0) continue;
+                if ((exec >> @intCast(ln)) & 1 == 0) continue;
                 const a = try vsrc(w, wv, in, 0, .b32, ln);
                 const b = try vsrc(w, wv, in, 1, .b32, ln);
-                const cin: u64 = cin_mask >> @intCast(ln) & 1;
+                const cin: u64 = (cin_mask >> @intCast(ln)) & 1;
                 var r: u64 = 0;
                 var co = false;
                 switch (o) {
@@ -1426,10 +1426,10 @@ fn valu(w: *Work, wv: *Wave, in: *const Instr, stats: *Stats) Error!void {
         .vop_cndmask => {
             const m = try sread(w, wv, in.src[2], 0, .b64);
             for (0..LANES) |ln| {
-                if (exec >> @intCast(ln) & 1 == 0) continue;
+                if ((exec >> @intCast(ln)) & 1 == 0) continue;
                 const a = try vsrc(w, wv, in, 0, .b32, ln);
                 const b = try vsrc(w, wv, in, 1, .b32, ln);
-                vwrite32(wv, in, ln, @truncate(if (m >> @intCast(ln) & 1 != 0) b else a));
+                vwrite32(wv, in, ln, @truncate(if ((m >> @intCast(ln)) & 1 != 0) b else a));
             }
         },
         .vop_sdst => {
@@ -1446,7 +1446,7 @@ fn valu(w: *Work, wv: *Wave, in: *const Instr, stats: *Stats) Error!void {
             if (o != op("v_mad_u64_u32") and o != op("v_mad_i64_i32")) return w.fail(error.Unsupported, "{s}", .{df.name});
             var carry: u64 = 0;
             for (0..LANES) |ln| {
-                if (exec >> @intCast(ln) & 1 == 0) continue;
+                if ((exec >> @intCast(ln)) & 1 == 0) continue;
                 const a = try vsrc(w, wv, in, 0, .b32, ln);
                 const b = try vsrc(w, wv, in, 1, .b32, ln);
                 const c = try vsrc(w, wv, in, 2, .b64, ln);
@@ -1478,7 +1478,7 @@ fn valu(w: *Work, wv: *Wave, in: *const Instr, stats: *Stats) Error!void {
             }
             if (df.d.dwords() > 2) return w.fail(error.Unsupported, "{s}", .{df.name});
             for (0..LANES) |ln| {
-                if (exec >> @intCast(ln) & 1 == 0) continue;
+                if ((exec >> @intCast(ln)) & 1 == 0) continue;
                 var a: u64 = 0;
                 var b: u64 = 0;
                 var c: u64 = 0;
@@ -1553,15 +1553,15 @@ fn lds(w: *Work, wv: *Wave, in: *const Instr, stats: *Stats) Error!void {
             for (0..LANES) |ln| {
                 var from: usize = ln;
                 if (off & 0x8000 != 0) {
-                    from = (ln & ~@as(usize, 3)) | (off >> @intCast(2 * (ln & 3)) & 3);
+                    from = (ln & ~@as(usize, 3)) | ((off >> @intCast(2 * (ln & 3))) & 3);
                 } else {
-                    const j = ((ln & 31 & (off & 31)) | (off >> 5 & 31)) ^ (off >> 10 & 31);
+                    const j = ((ln & 31 & (off & 31)) | ((off >> 5) & 31)) ^ ((off >> 10) & 31);
                     from = (ln & 32) | j;
                 }
-                out[ln] = if (exec >> @intCast(from) & 1 != 0) src[from] else 0;
+                out[ln] = if ((exec >> @intCast(from)) & 1 != 0) src[from] else 0;
             }
             for (0..LANES) |ln| {
-                if (exec >> @intCast(ln) & 1 != 0) wv.v[in.dst - gcn3.VGPR0][ln] = out[ln];
+                if ((exec >> @intCast(ln)) & 1 != 0) wv.v[in.dst - gcn3.VGPR0][ln] = out[ln];
             }
             markPending(wv, in.dst, 1, false, true);
             return;
@@ -1574,16 +1574,16 @@ fn lds(w: *Work, wv: *Wave, in: *const Instr, stats: *Stats) Error!void {
         const addr = wv.v[in.src[0] - gcn3.VGPR0];
         const data = wv.v[in.src[1] - gcn3.VGPR0];
         for (0..LANES) |ln| {
-            if (exec >> @intCast(ln) & 1 == 0) continue;
+            if ((exec >> @intCast(ln)) & 1 == 0) continue;
             const sel: usize = @intCast(((addr[ln] +% in.imm) >> 2) & 63);
             if (o == op("ds_permute_b32")) {
                 out[sel] = data[ln];
             } else {
-                out[ln] = if (exec >> @intCast(sel) & 1 != 0) data[sel] else 0;
+                out[ln] = if ((exec >> @intCast(sel)) & 1 != 0) data[sel] else 0;
             }
         }
         for (0..LANES) |ln| {
-            if (exec >> @intCast(ln) & 1 != 0) wv.v[in.dst - gcn3.VGPR0][ln] = out[ln];
+            if ((exec >> @intCast(ln)) & 1 != 0) wv.v[in.dst - gcn3.VGPR0][ln] = out[ln];
         }
         markPending(wv, in.dst, 1, false, true);
         return;
@@ -1594,7 +1594,7 @@ fn lds(w: *Work, wv: *Wave, in: *const Instr, stats: *Stats) Error!void {
     const is64 = std.mem.endsWith(u8, name, "64");
     const st64 = std.mem.indexOf(u8, name, "st64") != null;
     for (0..LANES) |ln| {
-        if (exec >> @intCast(ln) & 1 == 0) continue;
+        if ((exec >> @intCast(ln)) & 1 == 0) continue;
         const base: u64 = wv.v[in.src[0] - gcn3.VGPR0][ln];
         stats.lds_bytes += 4;
         if (two) {
@@ -1744,7 +1744,7 @@ fn buffer(w: *Work, mem: *const Memory, wv: *Wave, in: *const Instr, stats: *Sta
         sub = .sshort;
     }
     if (std.mem.indexOf(u8, name, "format") != null) {
-        const fmt: u32 = if (df.enc == .mtbuf) in.fmt else (rsrc.word3 >> 15 & 15) | (rsrc.word3 >> 12 & 7) << 4;
+        const fmt: u32 = if (df.enc == .mtbuf) in.fmt else ((rsrc.word3 >> 15) & 15) | (((rsrc.word3 >> 12) & 7) << 4);
         const dfmt = fmt & 15;
         const nfmt = fmt >> 4;
         if (!(dfmt == 4 or dfmt == 11 or dfmt == 13 or dfmt == 14) or !(nfmt == 4 or nfmt == 5 or nfmt == 7)) return w.fail(error.Unsupported, "{s} with format {d}", .{ name, fmt });
@@ -1753,7 +1753,7 @@ fn buffer(w: *Work, mem: *const Memory, wv: *Wave, in: *const Instr, stats: *Sta
     const ndw = df.d.dwords();
     const vaddr = in.src[0] - gcn3.VGPR0;
     for (0..LANES) |ln| {
-        if (exec >> @intCast(ln) & 1 == 0) continue;
+        if ((exec >> @intCast(ln)) & 1 == 0) continue;
         const index: u64 = if (in.idxen) wv.v[vaddr][ln] else 0;
         const voff: u64 = if (in.offen) wv.v[vaddr + @intFromBool(in.idxen)][ln] else 0;
         const offset = in.imm + voff;
@@ -1763,7 +1763,7 @@ fn buffer(w: *Work, mem: *const Memory, wv: *Wave, in: *const Instr, stats: *Sta
         const in_range = if (rsrc.stride == 0) offset + size <= rsrc.num_records else index < rsrc.num_records;
         if (!in_range and strict) return w.fail(error.Fault, "{s} lane {d}: offset 0x{x} past the V#'s 0x{x} records", .{ name, ln, offset, rsrc.num_records });
         if (atomic) {
-            const is64 = ndw == 2 and !std.mem.endsWith(u8, name, "cmpswap") or ndw == 4;
+            const is64 = (ndw == 2 and !std.mem.endsWith(u8, name, "cmpswap")) or ndw == 4;
             const n: usize = if (is64) 8 else 4;
             var old: u64 = 0;
             if (in_range) {
@@ -1787,7 +1787,7 @@ fn buffer(w: *Work, mem: *const Memory, wv: *Wave, in: *const Instr, stats: *Sta
             if (sub == .dword) {
                 for (0..ndw) |i| {
                     var x = [4]u8{ 0, 0, 0, 0 };
-                    if (rsrc.stride != 0 and in_range or rsrc.stride == 0 and offset + 4 * i + 4 <= rsrc.num_records) try readMem(w, mem, addr + 4 * i, &x, stats);
+                    if ((rsrc.stride != 0 and in_range) or (rsrc.stride == 0 and offset + 4 * i + 4 <= rsrc.num_records)) try readMem(w, mem, addr + 4 * i, &x, stats);
                     wv.v[dr + i][ln] = std.mem.readInt(u32, &x, .little);
                 }
             } else {
@@ -1804,7 +1804,7 @@ fn buffer(w: *Work, mem: *const Memory, wv: *Wave, in: *const Instr, stats: *Sta
         } else {
             if (sub == .dword) {
                 for (0..ndw) |i| {
-                    if (!(rsrc.stride != 0 and in_range or rsrc.stride == 0 and offset + 4 * i + 4 <= rsrc.num_records)) continue;
+                    if (!((rsrc.stride != 0 and in_range) or (rsrc.stride == 0 and offset + 4 * i + 4 <= rsrc.num_records))) continue;
                     var x: [4]u8 = undefined;
                     std.mem.writeInt(u32, &x, wv.v[dr + i][ln], .little);
                     try writeMem(w, mem, addr + 4 * i, &x, stats);
@@ -1818,7 +1818,7 @@ fn buffer(w: *Work, mem: *const Memory, wv: *Wave, in: *const Instr, stats: *Sta
     }
     if (df.shape == .buf_load) markPending(wv, in.dst, @intCast(ndw + @intFromBool(in.tfe)), true, false);
     if (atomic and in.glc) markPending(wv, in.dst, @intCast(ndw), true, false);
-    if (df.shape == .buf_store and ndw > 2 or (atomic and ndw > 2)) {
+    if ((df.shape == .buf_store and ndw > 2) or (atomic and ndw > 2)) {
         wv.store_lo = in.dst - gcn3.VGPR0;
         wv.store_hi = wv.store_lo + ndw;
         wv.store_ws = wv.ws + 1;
@@ -1859,7 +1859,7 @@ fn flat(w: *Work, mem: *const Memory, wv: *Wave, in: *const Instr, stats: *Stats
         signed = std.mem.endsWith(u8, name, "sshort");
     }
     for (0..LANES) |ln| {
-        if (exec >> @intCast(ln) & 1 == 0) continue;
+        if ((exec >> @intCast(ln)) & 1 == 0) continue;
         const addr = vgpr64(wv, in.src[0], ln, 2);
         switch (df.shape) {
             .flat_load => {
@@ -1904,7 +1904,7 @@ fn flat(w: *Work, mem: *const Memory, wv: *Wave, in: *const Instr, stats: *Stats
         }
     }
     if (df.shape == .flat_load or (df.shape == .flat_atomic and in.glc)) markPending(wv, in.dst, df.d.dwords(), true, true);
-    if (df.shape == .flat_store and df.s[1].dwords() > 2 or (df.shape == .flat_atomic and df.s[1].dwords() > 2)) {
+    if ((df.shape == .flat_store and df.s[1].dwords() > 2) or (df.shape == .flat_atomic and df.s[1].dwords() > 2)) {
         wv.store_lo = in.src[1] - gcn3.VGPR0;
         wv.store_hi = wv.store_lo + df.s[1].dwords();
         wv.store_ws = wv.ws + 1;

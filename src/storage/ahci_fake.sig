@@ -136,7 +136,7 @@ pub const Chip = struct {
     pub fn replug(self: *Chip, p: *Port) void {
         _ = self;
         @memcpy(p.cache, p.medium);
-        p.serr |= 1 << 26 | 1 << 16;
+        p.serr |= (1 << 26) | (1 << 16);
         p.busy = 0x80;
         p.waiting_fis = true;
         p.parked = false;
@@ -214,7 +214,7 @@ pub const Chip = struct {
                 p.link_at = null;
                 p.det = 3;
                 p.busy = 0x80;
-                p.serr |= 1 << 26 | 1 << 16; // DIAG.X, DIAG.N
+                p.serr |= (1 << 26) | (1 << 16); // DIAG.X, DIAG.N
                 if (p.kind != .silent) p.ready_at = self.now + p.spin_after;
             };
             if (p.ready_at) |at| if (self.now >= at) {
@@ -222,7 +222,7 @@ pub const Chip = struct {
                 p.waiting_fis = true;
             };
             // (the first FIS: taken once DIAG.X is clear)
-            if (p.waiting_fis and p.serr & 1 << 26 == 0) {
+            if (p.waiting_fis and p.serr & (1 << 26) == 0) {
                 p.waiting_fis = false;
                 p.busy = if (p.kind == .optical) 0 else 0x50;
                 p.err = 1;
@@ -257,8 +257,8 @@ pub const Chip = struct {
 
     fn reported(p: *const Port) u32 {
         var v = p.is;
-        if (p.serr & 1 << 26 != 0) v |= 1 << 6;
-        if (p.serr & 1 << 16 != 0) v |= 1 << 22;
+        if (p.serr & (1 << 26) != 0) v |= 1 << 6;
+        if (p.serr & (1 << 16) != 0) v |= 1 << 22;
         return v;
     }
 
@@ -275,8 +275,8 @@ pub const Chip = struct {
                 0x0c => @truncate(p.fb >> 32),
                 0x10 => reported(p),
                 0x14 => 0,
-                0x18 => p.cmd | @as(u32, @intFromBool(p.cr)) << 15 | @as(u32, @intFromBool(p.fr)) << 14 | @as(u32, @intFromBool(p.external)) << 21 | @as(u32, @intFromBool(p.hot_plug)) << 18 | 4,
-                0x20 => @as(u32, p.err) << 8 | p.busy,
+                0x18 => p.cmd | (@as(u32, @intFromBool(p.cr)) << 15) | (@as(u32, @intFromBool(p.fr)) << 14) | (@as(u32, @intFromBool(p.external)) << 21) | (@as(u32, @intFromBool(p.hot_plug)) << 18) | 4,
+                0x20 => (@as(u32, p.err) << 8) | p.busy,
                 0x24 => p.sig,
                 0x28 => if (p.det == 3) 0x133 else p.det,
                 0x2c => p.sctl,
@@ -289,7 +289,7 @@ pub const Chip = struct {
             };
         }
         return switch (at) {
-            0x00 => @as(u32, @intFromBool(self.wide)) << 31 | @as(u32, @intFromBool(self.staggered)) << 27 | 1 << 18 | 31 << 8 | @as(u32, self.np),
+            0x00 => (@as(u32, @intFromBool(self.wide)) << 31) | (@as(u32, @intFromBool(self.staggered)) << 27) | (1 << 18) | (31 << 8) | @as(u32, self.np),
             0x04 => self.ghc,
             0x0c => self.implemented,
             0x10 => self.version,
@@ -311,11 +311,11 @@ pub const Chip = struct {
 
     fn port(self: *Chip, at: u32) ?*Port {
         const n = (at - 0x100) / 0x80;
-        if (n >= 32 or self.implemented >> @intCast(n) & 1 == 0) {
+        if (n >= 32 or (self.implemented >> @intCast(n)) & 1 == 0) {
             self.fault("a port that is not implemented", at);
             return null;
         }
-        if (self.ghc & 1 << 31 == 0) self.fault("a port before GHC.AE is set", at);
+        if (self.ghc & (1 << 31) == 0) self.fault("a port before GHC.AE is set", at);
         if (self.ghc & 1 != 0) self.fault("a port during the controller's reset", at);
         if (self.has_handoff and self.bohc & 1 != 0 and !self.bios_never) self.fault("a port the firmware still owns", at);
         return &self.ports[n];
@@ -326,9 +326,9 @@ pub const Chip = struct {
         if (self.dead) return;
         if (at < 0x100) return switch (at) {
             0x04 => {
-                if (v & 1 << 31 == 0 and v != 0) self.fault("GHC.AE cleared with other bits set", v);
+                if (v & (1 << 31) == 0 and v != 0) self.fault("GHC.AE cleared with other bits set", v);
                 if (v & 2 != 0) self.fault("interrupts asked for", v);
-                self.ghc = (self.ghc & 1) | (v & 1 << 31);
+                self.ghc = (self.ghc & 1) | (v & (1 << 31));
                 if (v & 1 != 0) {
                     if (self.has_handoff and self.bohc & 1 != 0 and !self.bios_never) self.fault("a reset while the firmware owns it", v);
                     self.hba_resets += 1;
@@ -357,17 +357,17 @@ pub const Chip = struct {
             0x00 => {
                 if (p.cr or p.cmd & 1 != 0) self.fault("the command list moved while running", v);
                 if (v & 0x3ff != 0) self.fault("a command list that is not 1 KiB aligned", v);
-                p.clb = p.clb & ~@as(u64, 0xffff_ffff) | v;
+                p.clb = (p.clb & ~@as(u64, 0xffff_ffff)) | v;
             },
             0x08 => {
                 if (p.fr or p.cmd & 16 != 0) self.fault("the FIS area moved while receiving", v);
                 if (v & 0xff != 0) self.fault("a FIS area that is not 256 bytes aligned", v);
-                p.fb = p.fb & ~@as(u64, 0xffff_ffff) | v;
+                p.fb = (p.fb & ~@as(u64, 0xffff_ffff)) | v;
             },
             0x04, 0x0c => {
                 if (!self.wide) self.fault("upper address bits on a 32-bit controller", v);
                 const x = if (at & 0x7f == 4) &p.clb else &p.fb;
-                x.* = x.* & 0xffff_ffff | @as(u64, v) << 32;
+                x.* = (x.* & 0xffff_ffff) | (@as(u64, v) << 32);
             },
             0x10 => p.is &= ~v,
             0x14 => if (v != 0) self.fault("interrupts asked for", v),
@@ -406,7 +406,7 @@ pub const Chip = struct {
         const started = v & 1 != 0 and p.cmd & 1 == 0;
         const stopped = v & 1 == 0 and p.cmd & 1 != 0;
         if (started) {
-            if (v & 16 == 0 or p.cmd & 16 == 0 and v & 16 == 0) self.fault("started without FIS receive", v);
+            if (v & 16 == 0 or (p.cmd & 16 == 0 and v & 16 == 0)) self.fault("started without FIS receive", v);
             if (p.cr) self.fault("started before it stopped", v);
             if (p.busy & 0x88 != 0) self.fault("started while the drive is busy", p.busy);
             if (p.det != 3) self.fault("started without a drive", p.det);
@@ -429,11 +429,11 @@ pub const Chip = struct {
             if (p.fr) self.fault("FIS receive started before it stopped", v);
             p.fr = true;
         }
-        if (v & 3 << 26 != 0) self.fault("link power saving asked for", v);
+        if (v & (3 << 26) != 0) self.fault("link power saving asked for", v);
         if (v & 8 != 0) self.fault("a command list override at the wrong time", v);
         if (v & 2 != 0 and p.cmd & 2 == 0) self.comreset(p);
         if (!self.staggered and v & 2 == 0) {
-            p.cmd = v & 0x11 | 2;
+            p.cmd = (v & 0x11) | 2;
         } else p.cmd = v & 0x13;
     }
 
@@ -459,7 +459,7 @@ pub const Chip = struct {
         if (flags & 0x1f != 5) self.fault("a command FIS that is not 5 words", flags);
         if (flags & 0xffa0 != 0) self.fault("header bits that are not for a disk", flags);
         if (w(h, 1) != 0) self.fault("PRDBC that software did not clear", w(h, 1));
-        const table_at = @as(u64, w(h, 3)) << 32 | w(h, 2);
+        const table_at = (@as(u64, w(h, 3)) << 32) | w(h, 2);
         if (table_at & 0x7f != 0) self.fault("a command table that is not 128 bytes aligned", table_at);
         const regions = flags >> 16;
         const c = self.dma(table_at, 0x80 + regions * 16) orelse return;
@@ -481,7 +481,7 @@ pub const Chip = struct {
         if (p.link_errors > 0) {
             p.link_errors -= 1;
             p.is |= 1 << 27;
-            p.serr |= 1 << 21 | 1 << 9;
+            p.serr |= (1 << 21) | (1 << 9);
             p.busy = 0xd0;
             p.halted = true;
             return;
@@ -490,13 +490,13 @@ pub const Chip = struct {
             p.fail.times -= 1;
             return finish(p, p.fail.err, p.fail.status);
         }
-        const count = @as(u16, c[13]) << 8 | c[12];
+        const count = (@as(u16, c[13]) << 8) | c[12];
         p.last_count = count;
-        const long = @as(u64, c[10]) << 40 | @as(u64, c[9]) << 32 | @as(u64, c[8]) << 24 | @as(u64, c[6]) << 16 | @as(u64, c[5]) << 8 | c[4];
-        const short = @as(u64, c[7] & 0xf) << 24 | @as(u64, c[6]) << 16 | @as(u64, c[5]) << 8 | c[4];
+        const long = (@as(u64, c[10]) << 40) | (@as(u64, c[9]) << 32) | (@as(u64, c[8]) << 24) | (@as(u64, c[6]) << 16) | (@as(u64, c[5]) << 8) | c[4];
+        const short = (@as(u64, c[7] & 0xf) << 24) | (@as(u64, c[6]) << 16) | (@as(u64, c[5]) << 8) | c[4];
         const unit = @as(usize, 1) << p.shift;
         const write = code == 0x35 or code == 0xca;
-        if (flags >> 6 & 1 != @intFromBool(write)) self.fault("the header's direction is not the command's", flags);
+        if ((flags >> 6) & 1 != @intFromBool(write)) self.fault("the header's direction is not the command's", flags);
         switch (code) {
             0xec => {
                 var id: [512]u8 = undefined;
@@ -642,7 +642,7 @@ pub const Chip = struct {
         for (to, 0..) |*x, i| {
             const a: u16 = if (2 * i < s.len) s[2 * i] else ' ';
             const b: u16 = if (2 * i + 1 < s.len) s[2 * i + 1] else ' ';
-            x.* = a << 8 | b;
+            x.* = (a << 8) | b;
         }
     }
 };

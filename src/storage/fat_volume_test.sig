@@ -190,7 +190,7 @@ fn lost() !i64 {
         const in_use = switch (vol.kind) {
             .fat16 => std.mem.readInt(u16, store[f + c * 2 ..][0..2], .little) != 0,
             .fat32 => std.mem.readInt(u32, store[f + c * 4 ..][0..4], .little) != 0,
-            .exfat => store[@intCast(b + 72 * 512 + (c - 2) / 8)] >> @intCast((c - 2) % 8) & 1 != 0,
+            .exfat => (store[@intCast(b + 72 * 512 + (c - 2) / 8)] >> @intCast((c - 2) % 8)) & 1 != 0,
         };
         if (in_use) used += 1;
     }

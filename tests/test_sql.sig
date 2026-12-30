@@ -542,6 +542,15 @@ fn snapshots() !void {
     try execute(&target, &result, "INSERT INTO t VALUES (2, 'reused')");
     try execute(&target, &result, "SELECT value FROM t WHERE id = 2");
     try same(result.row(0)[0].text.slice(), "reused");
+    // A copy holds the storage parameters of its tables, and only those.
+    try execute(&source, &result, "ALTER TABLE unindexed SET (fillfactor = 70)");
+    target.copyFrom(&source);
+    var settings: usize = 0;
+    for (&target.tables) |*table| {
+        try check(std.mem.eql(u8, target.rel_options.find(table.oid), source.rel_options.find(table.oid)));
+        if (std.mem.indexOf(u8, target.rel_options.find(table.oid), "fillfactor=70") != null) settings += 1;
+    }
+    try check(settings == 1);
     try execute(&source, &result, "DROP TABLE t");
     try execute(&source, &result, "DROP TABLE unindexed");
     target.copyFrom(&source);

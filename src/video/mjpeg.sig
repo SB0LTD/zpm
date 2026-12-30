@@ -96,7 +96,7 @@ const Huffman = struct {
                 for (0..n) |j| {
                     const at = (code + @as(u32, @intCast(j))) << @intCast(LOOK - len);
                     const span = @as(usize, 1) << @intCast(LOOK - len);
-                    @memset(h.fast[at..][0..span], @as(u16, @intCast(len)) << 8 | h.vals[k + j]);
+                    @memset(h.fast[at..][0..span], (@as(u16, @intCast(len)) << 8) | h.vals[k + j]);
                 }
             }
             code += n;

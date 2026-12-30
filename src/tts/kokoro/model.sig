@@ -592,7 +592,7 @@ fn source(net: *const Net, out: Signal, curves: Signal, settings: Settings) Erro
     for (0..FFT) |n| {
         const window = 0.5 - 0.5 * @cos(std.math.tau * @as(f64, @floatFromInt(n)) / FFT);
         for (0..BINS) |k| {
-            const angle = std.math.tau * @as(f64, @floatFromInt(n * k % FFT)) / FFT;
+            const angle = std.math.tau * @as(f64, @floatFromInt((n * k) % FFT)) / FFT;
             table[n * nn.PANEL + k] = @floatCast(window * @cos(angle));
             table[(FFT + n) * nn.PANEL + k] = @floatCast(-window * @sin(angle));
         }
@@ -645,7 +645,7 @@ fn inverseTransform(net: *const Net, out: []f32, spectrum: Signal) void {
         const w = 0.5 - 0.5 * @cos(std.math.tau * @as(f64, @floatFromInt(n)) / FFT);
         window[n] = @floatCast(w * w);
         for (0..BINS) |k| {
-            const angle = std.math.tau * @as(f64, @floatFromInt(n * k % FFT)) / FFT;
+            const angle = std.math.tau * @as(f64, @floatFromInt((n * k) % FFT)) / FFT;
             const both: f64 = if (k == 0 or k == BINS - 1) 1 else 2;
             from_re[k][n] = @floatCast(w * both * @cos(angle) / FFT);
             from_im[k][n] = if (both == 1) 0 else @floatCast(-w * both * @sin(angle) / FFT);

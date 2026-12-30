@@ -59,7 +59,7 @@ fn exec(source: []const u8) !void {
 // ---- the generator ---------------------------------------------------------
 
 fn hash(i: u64, factor: u64) u64 {
-    return i * factor % 2147483647;
+    return (i * factor) % 2147483647;
 }
 fn productOf(i: u64) i64 {
     return @intCast(hash(i, 1103515245) % 1000 + 1);
@@ -77,7 +77,7 @@ fn quantityOf(i: u64) i64 {
     return @intCast(hash(i, 1226874159) % 7 + 1);
 }
 fn discountOf(i: u64) i64 {
-    return @intCast(hash(i, 630360016) % 4 * 5);
+    return @intCast((hash(i, 630360016) % 4) * 5);
 }
 fn amountOf(i: u64) i64 {
     const price: i64 = 100 + @mod(productOf(i) * 7919, 10000);
@@ -215,7 +215,7 @@ fn checkDictionaries() !void {
     const codes = Db.textCodes(customers, 1) orelse return error.NarrowScanContract;
     try check(codes.count == 4);
     for (0..customers.scan_high) |slot| {
-        if (!live(customers, slot) or customers.scan_nonnull[slot] & 2 == 0) continue;
+        if (!live(customers, slot) or !Db.scanPresent(customers, 1, slot)) continue;
         const customer = Db.scanValue(customers, 0, slot);
         try check(std.mem.eql(u8, codes.text(codes.codes[slot]), segments[segmentOf(customer).?]));
     }

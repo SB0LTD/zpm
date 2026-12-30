@@ -189,6 +189,9 @@ pub fn Mvcc(comptime config: types.Config) type {
             /// resumed statement continues after them.
             progress: usize = 0,
             progress_affected: usize = 0,
+            /// Of those, the rows ON DUPLICATE KEY UPDATE left as they were
+            /// (MySQL layer; set with `progress`).
+            progress_unchanged: u32 = 0,
             mysql_insert_value: ?struct { value: i64, generated: bool } = null,
             mysql_first_generated: u64 = 0,
             mysql_explicit_insert_id: u64 = 0,
@@ -343,7 +346,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                 const deletion = version.pendingDeletion() orelse return null;
                 const creation = version.pendingCreation() orelse return null;
                 if (creation.tx.epoch != epoch or deletion.tx.epoch != epoch) return null;
-                return @as(u64, creation.cid) << 32 | deletion.cid;
+                return (@as(u64, creation.cid) << 32) | deletion.cid;
             }
 
             pub fn collect(self: *Combos, db: anytype, tx: *const Tx) void {
@@ -397,9 +400,26 @@ pub fn Mvcc(comptime config: types.Config) type {
             return false;
         }
 
+        /// The tables whose committed or shared state publishing or undoing
+        /// writes[start..] changes (docs/SQL_PUBLISH_BESIDE_READERS.md): the
+        /// rows of the tables written. Anything but row changes is not
+        /// confined to a table.
+        pub fn writeScope(db: anytype, slot: usize, start: usize) exclusive.Scope {
+            const tx = &db.txs[slot];
+            if (tx.structural) return exclusive.everything;
+            var scope = exclusive.unstated;
+            for (tx.writes[start..tx.write_len]) |*entry| switch (entry.kind) {
+                .insert, .update, .delete => scope |= S.scopeOf(&db.tables[entry.table]),
+                .event_role, .event_when => {},
+                else => return exclusive.everything,
+            };
+            return scope;
+        }
+
         /// Undoes writes[start..] newest first and releases locks[lock_start..].
         pub fn abortSlice(db: anytype, slot: usize, start: usize, lock_start: usize) void {
-            exclusive.require();
+            const outer = exclusive.enter(writeScope(db, slot, start));
+            defer exclusive.leave(outer);
             const tx = &db.txs[slot];
             for (&tx.trigger_handled) |*mark| mark.* = @min(mark.*, @as(u32, @intCast(start)));
             if (start != 0 and start < tx.write_len and undoesOwn(db, tx, start)) keepCombos(db, tx, start);
@@ -572,8 +592,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                     },
                     .update => {
                         const table = &db.tables[entry.table];
-                        S.summarizeUpdate(table, entry.old, entry.new, csn);
-                        S.scanPublish(table, entry.new, true);
+                        S.publishUpdate(table, entry.old, entry.new, csn);
                         const own = if (subtransactions) csn + creator(table, entry.new) else csn;
                         table.versions[entry.new].publishCreation(own);
                         table.versions[entry.old].publishDeletion(own);

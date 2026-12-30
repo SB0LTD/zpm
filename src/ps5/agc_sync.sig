@@ -277,7 +277,7 @@ pub fn sceAgcCbReleaseMem(buf: Buf, action: u8, gcr: u16, dst: u8, cache: u8, la
     var value = data;
     if (select == 5) {
         if (data != 0) return null;
-        value = @as(u64, gds_offset) | @as(u64, gds_size) << 16;
+        value = @as(u64, gds_offset) | (@as(u64, gds_size) << 16);
     } else if (gds_offset != 0 or gds_size > 1) return null;
     if (select == 1 and data >> 32 != 0) return null;
     if (irq == 4 and (label != 0 or data != 0)) return null;

@@ -228,7 +228,7 @@ pub fn readBits(bytes: []const u8, bit: u32, size: u8) u32 {
     while (i < size) : (i += 1) {
         const at = bit + i;
         if (at / 8 >= bytes.len) break;
-        if (bytes[at / 8] >> @intCast(at % 8) & 1 != 0) v |= @as(u32, 1) << @intCast(i);
+        if ((bytes[at / 8] >> @intCast(at % 8)) & 1 != 0) v |= @as(u32, 1) << @intCast(i);
     }
     return v;
 }
@@ -239,7 +239,7 @@ pub fn writeBits(bytes: []u8, bit: u32, size: u8, v: u32) void {
         const at = bit + i;
         if (at / 8 >= bytes.len) break;
         const m: u8 = @as(u8, 1) << @intCast(at % 8);
-        if (v >> @intCast(i) & 1 != 0) bytes[at / 8] |= m else bytes[at / 8] &= ~m;
+        if ((v >> @intCast(i)) & 1 != 0) bytes[at / 8] |= m else bytes[at / 8] &= ~m;
     }
 }
 

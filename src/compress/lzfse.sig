@@ -1200,7 +1200,7 @@ test "lzfse: L/M/D symbol mapping inverts the base tables" {
     while (v <= MAX_D_VALUE) : (v += 1) {
         const sym = dBase(v);
         const base: u32 = @intCast(d_base_value[sym]);
-        try T.expect(base <= v and v - base < (@as(u32, 1) << @intCast(d_extra_bits[sym])) or (sym == 0 and v == 0));
+        try T.expect((base <= v and v - base < (@as(u32, 1) << @intCast(d_extra_bits[sym]))) or (sym == 0 and v == 0));
     }
     v = 0;
     while (v <= MAX_L_VALUE) : (v += 1) {

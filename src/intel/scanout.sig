@@ -69,17 +69,17 @@ pub fn read(ver: u8, ctx: anytype, comptime rd: fn (@TypeOf(ctx), u32) u32) Scan
             if (ver == 8) {
                 p.stride = rd(ctx, regs.PLANE_STRIDE + at) & 0xffc0;
                 const src = rd(ctx, 0x6_001c + p0); // PIPESRC: width - 1, height - 1
-                p.width = (src >> 16 & 0x1fff) + 1;
+                p.width = ((src >> 16) & 0x1fff) + 1;
                 p.height = (src & 0xfff) + 1;
                 // tiled: bit 10; turned: bit 15
-                p.plain = ctl & (1 << 10 | 1 << 15) == 0;
+                p.plain = ctl & ((1 << 10) | (1 << 15)) == 0;
             } else {
                 p.stride = (rd(ctx, regs.PLANE_STRIDE + at) & 0xfff) * 64;
                 const size = rd(ctx, regs.PLANE_SIZE + at);
                 p.width = (size & 0x1fff) + 1;
-                p.height = (size >> 16 & 0x1fff) + 1;
+                p.height = ((size >> 16) & 0x1fff) + 1;
                 // tiling 12:10, compression 15 and (Gen12) 4, rotation 1:0
-                const odd: u32 = 7 << 10 | 1 << 15 | 3 | @as(u32, if (ver >= 12) 1 << 4 else 0);
+                const odd: u32 = (7 << 10) | (1 << 15) | 3 | @as(u32, if (ver >= 12) 1 << 4 else 0);
                 p.plain = ctl & odd == 0;
             }
             p.bytes = p.stride * p.height;

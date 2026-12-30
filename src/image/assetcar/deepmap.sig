@@ -61,11 +61,11 @@ pub const Error = codec.Error || error{
 };
 
 fn le32(b: []const u8, off: usize) u32 {
-    return @as(u32, b[off]) | @as(u32, b[off + 1]) << 8 | @as(u32, b[off + 2]) << 16 | @as(u32, b[off + 3]) << 24;
+    return @as(u32, b[off]) | (@as(u32, b[off + 1]) << 8) | (@as(u32, b[off + 2]) << 16) | (@as(u32, b[off + 3]) << 24);
 }
 
 fn le16(b: []const u8, off: usize) u16 {
-    return @as(u16, b[off]) | @as(u16, b[off + 1]) << 8;
+    return @as(u16, b[off]) | (@as(u16, b[off + 1]) << 8);
 }
 
 fn is4(b: []const u8, off: usize, comptime m: *const [4]u8) bool {
@@ -176,7 +176,7 @@ pub fn decode(codecs: codec.Codecs, src: []const u8, width: u32, height: u32, ds
 /// Decodes one container into `dst` (rows x row_bytes); returns rows made.
 fn decodeContainer(codecs: codec.Codecs, c: []const u8, width: u32, rows: u32, dst: []u8, scratch: []u8) Error!usize {
     if (c.len < 28) return error.BadDeepmap;
-    const declared = @as(u64, le32(c, 8)) | @as(u64, le32(c, 12)) << 32;
+    const declared = @as(u64, le32(c, 8)) | (@as(u64, le32(c, 12)) << 32);
     if (declared > c.len - 16) return error.BadDeepmap;
     const end: usize = @intCast(16 + declared);
     if (is4(c, 16, "dmap")) return decodeLegacy(codecs, c[0..end], width, rows, dst, scratch);
@@ -311,7 +311,7 @@ fn reconstruct(src: []const u8, w: usize, rows: usize, lay: PixelLayout, dst: []
         var i = y * w * rc;
         for (0..w) |x| {
             for (0..rc) |c| {
-                const e: u16 = @as(u16, hi[i]) << 8 | lo[i];
+                const e: u16 = (@as(u16, hi[i]) << 8) | lo[i];
                 i += 1;
                 const mag: i16 = @intCast(e >> 1);
                 cur[x * 3 + c] = if (e & 1 != 0) -%mag else mag;

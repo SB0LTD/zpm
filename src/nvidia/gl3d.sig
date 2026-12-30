@@ -462,18 +462,18 @@ pub const Sampler = struct {
 /// The 8 words of sampler `s` (NVK's fields and its legacy font-filter
 /// bits; normalized coordinates as the header says; the first level).
 pub fn samplerWords(s: Sampler) [8]u32 {
-    var w0: u32 = @as(u32, @intFromEnum(s.wrap[0])) | @as(u32, @intFromEnum(s.wrap[1])) << 3 | @as(u32, @intFromEnum(s.wrap[2])) << 6;
-    if (s.compare) |c| w0 |= 1 << 9 | @as(u32, c) << 10;
-    w0 |= 1 << 13 | 1 << 14 | 1 << 17;
+    var w0: u32 = @as(u32, @intFromEnum(s.wrap[0])) | (@as(u32, @intFromEnum(s.wrap[1])) << 3) | (@as(u32, @intFromEnum(s.wrap[2])) << 6);
+    if (s.compare) |c| w0 |= (1 << 9) | (@as(u32, c) << 10);
+    w0 |= (1 << 13) | (1 << 14) | (1 << 17);
     const f: u32 = if (s.linear) 2 else 1;
     // (MAG, MIN, MIP_POINT; the cube seams AUTO_SPAN_SEAM, as NVK's)
-    const w1: u32 = f | f << 4 | 2 << 6 | 2 << 8;
+    const w1: u32 = f | (f << 4) | (2 << 6) | (2 << 8);
     return .{ w0, w1, 0, 0, s.border[0], s.border[1], s.border[2], s.border[3] };
 }
 
 /// The word a TEX instruction is handed: header `h`, sampler `s`.
 pub fn handleOf(h: u32, s: u32) u32 {
-    return (h & 0xf_ffff) | s << 20;
+    return (h & 0xf_ffff) | (s << 20);
 }
 
 /// A colour target past the first: rows of `pitch` bytes from `va` (128
@@ -512,7 +512,7 @@ pub fn frontCcwOf(word: u32) bool {
 }
 
 fn ctWrite(mask: u4) u32 {
-    return @as(u32, mask & 1) | @as(u32, (mask >> 1) & 1) << 4 | @as(u32, (mask >> 2) & 1) << 8 | @as(u32, (mask >> 3) & 1) << 12;
+    return @as(u32, mask & 1) | (@as(u32, (mask >> 1) & 1) << 4) | (@as(u32, (mask >> 2) & 1) << 8) | (@as(u32, (mask >> 3) & 1) << 12);
 }
 
 /// OGL_SET_CULL_FACE (cl9097.h): the faces culled when OGL_SET_CULL is on.
@@ -777,7 +777,7 @@ fn emitDraw(p: *Push, d: *const Draw, whole: bool) void {
     } else one(p, gr.SET_BLEND, 0);
     // the programs, constant buffer 0 of both stages
     for ([_]struct { u32, u32, Prog }{ .{ gr.STAGE_VERTEX, gr.GROUP_VERTEX, d.vertex }, .{ gr.STAGE_PIXEL, gr.GROUP_PIXEL, d.pixel } }) |s| {
-        one(p, gr.SET_PIPELINE_SHADER + 64 * s[0], 1 | s[0] << 4);
+        one(p, gr.SET_PIPELINE_SHADER + 64 * s[0], 1 | (s[0] << 4));
         gr.programAddress(p, d.sm, s[0], s[2].va, @intCast(@min((s[2].bytes + 255) / 256, 127)));
         many(p, gr.SET_PIPELINE_REGISTER_COUNT + 64 * s[0], &.{ s[2].registers, s[1] });
     }
@@ -786,8 +786,8 @@ fn emitDraw(p: *Push, d: *const Draw, whole: bool) void {
     one(p, gr.BIND_GROUP_CONSTANT_BUFFER + 32 * gr.GROUP_PIXEL, 1);
     if (d.cb1_bytes != 0) {
         many(p, gr.SET_CONSTANT_BUFFER_SELECTOR_A, &.{ d.cb1_bytes, @truncate(d.cb1_va >> 32), @truncate(d.cb1_va) });
-        one(p, gr.BIND_GROUP_CONSTANT_BUFFER + 32 * gr.GROUP_VERTEX, 1 | 1 << 4);
-        one(p, gr.BIND_GROUP_CONSTANT_BUFFER + 32 * gr.GROUP_PIXEL, 1 | 1 << 4);
+        one(p, gr.BIND_GROUP_CONSTANT_BUFFER + 32 * gr.GROUP_VERTEX, 1 | (1 << 4));
+        one(p, gr.BIND_GROUP_CONSTANT_BUFFER + 32 * gr.GROUP_PIXEL, 1 | (1 << 4));
     }
     if (whole) one(p, gr.INVALIDATE_SHADER_CACHES_NO_WFI, 0x1001); // the code and the constants
     // the texture unit's pools (each draw's: a run's draws may name others)
@@ -949,7 +949,7 @@ test "gl3d: texture headers and samplers: a level of RGBA8 rows is the renderer'
     try testing.expectEqual(want[0], lin[0]);
     try testing.expectEqual(want[1] & ~@as(u32, 1 << 25), lin[1]);
     const near = samplerWords(.{ .wrap = .{ .wrap, .mirror, .border }, .compare = 3, .border = .{ 1, 2, 3, 4 } });
-    try testing.expectEqual(@as(u32, 0 | 1 << 3 | 3 << 6), near[0] & 0x1ff);
+    try testing.expectEqual(@as(u32, 0 | (1 << 3) | (3 << 6)), near[0] & 0x1ff);
     try testing.expect(near[0] & (1 << 9) != 0);
     try testing.expectEqual(@as(u32, 3), (near[0] >> 10) & 7);
     try testing.expectEqual(@as(u32, 1), near[1] & 7);

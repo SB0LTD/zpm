@@ -267,7 +267,7 @@ pub const Engine = struct {
         if (v & 3 != 0 or (v >> gl3d.REPORT_STRUCTURE_SHIFT) & 3 != 0 or (v >> 7) & 0x1f != 0)
             return g.refuse("a report other than a four-word release");
         const pl = gl3d.REPORT_SEMAPHORE_PAYLOAD_LOWER;
-        const va = @as(u64, g.reg(pl + 12) & 0x1ff_ffff) << 32 | g.reg(pl + 8);
+        const va = (@as(u64, g.reg(pl + 12) & 0x1ff_ffff) << 32) | g.reg(pl + 8);
         const b = host.mem.find(va, 16) orelse return g.refuse("a report's memory is not mapped");
         std.mem.writeInt(u64, b[0..8], g.reg(pl), .little);
         std.mem.writeInt(u64, b[8..16], if (host.clock_ns) |c| c.* else 0, .little);
@@ -284,7 +284,7 @@ pub const Engine = struct {
         }
         const sel = gr.SET_CONSTANT_BUFFER_SELECTOR_A;
         const size = g.reg(sel) & 0x1_ffff;
-        const va = @as(u64, g.reg(sel + 4) & 0xff) << 32 | g.reg(sel + 8);
+        const va = (@as(u64, g.reg(sel + 4) & 0xff) << 32) | g.reg(sel + 8);
         // (NVK: a buffer's address a multiple of 64 bytes, 64 KiB at most)
         if (size == 0 or size > 0x1_0000 or va % 64 != 0) return g.refuse("a constant buffer bound with no size, more than 64 KiB, or an address that is not a multiple of 64");
         g.bound[group][slot] = .{ .valid = true, .va = va, .size = size };
@@ -348,7 +348,7 @@ pub const Engine = struct {
     fn targetAt(g: *Engine, i: u32) error{BadStream}!?Target {
         const a = gr.SET_COLOR_TARGET_A + 64 * i;
         if (g.reg(a + 16) == 0) return null;
-        const va = @as(u64, g.reg(a) & 0xff) << 32 | g.reg(a + 4);
+        const va = (@as(u64, g.reg(a) & 0xff) << 32) | g.reg(a + 4);
         const pitch = g.reg(a + 8);
         const height = g.reg(a + 12);
         const format: Fmt = switch (g.reg(a + 16)) {
@@ -424,7 +424,7 @@ pub const Engine = struct {
     fn depthTarget(g: *Engine) error{BadStream}!?ZT {
         if (g.reg(gr.SET_ZT_SELECT) == 0) return null;
         const a = gl3d.SET_ZT_A;
-        const va = @as(u64, g.reg(a) & 0xff) << 32 | g.reg(a + 4);
+        const va = (@as(u64, g.reg(a) & 0xff) << 32) | g.reg(a + 4);
         const fmt = g.reg(a + 8);
         const sep = gl3d.ZT_STENCIL_IS_SEPARATE;
         const on_turing = g.turing();
@@ -450,7 +450,7 @@ pub const Engine = struct {
         var z = ZT{ .bytes = mem, .pitch = pitch, .width = w, .height = h, .gobs = gobs, .float = is_float, .words = on_turing, .combined = on_turing and fmt == gl3d.ZT_S8Z24 };
         if (separate) {
             const st = gl3d.SET_ST_A;
-            const sva = @as(u64, g.reg(st) & 0xff) << 32 | g.reg(st + 4);
+            const sva = (@as(u64, g.reg(st) & 0xff) << 32) | g.reg(st + 4);
             try g.need(g.reg(st + 8) == bs and sva % 512 == 0, "a stencil plane not on a GOB, or its blocks not the depth's");
             const sw = g.reg(gl3d.SET_ST_SIZE_A);
             try g.need(sw >= w and sw % 64 == 0 and g.reg(gl3d.SET_ST_SIZE_A + 4) >= h, "a stencil plane narrower or shorter than the depth, or not whole GOBs across");
@@ -495,7 +495,7 @@ pub const Engine = struct {
     fn program(g: *Engine, j: u32, kind: sph.Stage, head: *[sph.WORDS]u32, code: []u64, n_out: *usize) anyerror!u32 {
         const sh = g.reg(gr.SET_PIPELINE_SHADER + 64 * j);
         try g.need(sh & 1 != 0 and (sh >> 4) & 0xf == j, "the vertex or the pixel stage is off, or its type is not its index");
-        const va = @as(u64, g.reg(gr.SET_PIPELINE_PROGRAM_ADDRESS_A + 64 * j) & 0xff) << 32 | g.reg(gr.SET_PIPELINE_PROGRAM_ADDRESS_A + 64 * j + 4);
+        const va = (@as(u64, g.reg(gr.SET_PIPELINE_PROGRAM_ADDRESS_A + 64 * j) & 0xff) << 32) | g.reg(gr.SET_PIPELINE_PROGRAM_ADDRESS_A + 64 * j + 4);
         try g.need(va % sph.BYTES == 0, "a program's header is not at a multiple of 128 bytes");
         const hb = g.host.mem.find(va, sph.BYTES) orelse return g.refuse("a program's header is not in mapped memory");
         for (head, 0..) |*w, k| w.* = std.mem.readInt(u32, hb[k * 4 ..][0..4], .little);
@@ -555,8 +555,8 @@ pub const Engine = struct {
     const IndexBuffer = struct { bytes: []const u8, size: u32 };
 
     fn indexBuffer(g: *Engine, first: u32, count: u32) error{BadStream}!IndexBuffer {
-        const va = @as(u64, g.reg(gl3d.SET_INDEX_BUFFER_A) & 0xff) << 32 | g.reg(gl3d.SET_INDEX_BUFFER_A + 4);
-        const limit = @as(u64, g.reg(gl3d.SET_INDEX_BUFFER_SIZE_A) & 0xff) << 32 | g.reg(gl3d.SET_INDEX_BUFFER_SIZE_A + 4);
+        const va = (@as(u64, g.reg(gl3d.SET_INDEX_BUFFER_A) & 0xff) << 32) | g.reg(gl3d.SET_INDEX_BUFFER_A + 4);
+        const limit = (@as(u64, g.reg(gl3d.SET_INDEX_BUFFER_SIZE_A) & 0xff) << 32) | g.reg(gl3d.SET_INDEX_BUFFER_SIZE_A + 4);
         const size: u32 = switch (g.reg(gl3d.SET_INDEX_BUFFER_E) & 3) {
             0 => 1,
             1 => 2,
@@ -984,7 +984,7 @@ pub const Engine = struct {
             // (target 0 off: a depth-only pass, its output dropped)
             const tt = (try g.targetAt(i)) orelse continue;
             const ct = g.reg(gr.SET_CT_WRITE + 4 * i);
-            const mask: u4 = @intCast((ct & 1) | ((ct >> 4) & 1) << 1 | ((ct >> 8) & 1) << 2 | ((ct >> 12) & 1) << 3);
+            const mask: u4 = @intCast((ct & 1) | (((ct >> 4) & 1) << 1) | (((ct >> 8) & 1) << 2) | (((ct >> 12) & 1) << 3));
             outs[n_out] = .{ .t = tt, .bl = try g.blendAt(i), .mask = mask, .reg = base };
             n_out += 1;
         }
@@ -1023,7 +1023,7 @@ pub const Engine = struct {
         // byte with S8Z24: the guess the header names)
         const at = blAddress(z.pitch, z.gobs, x * 4, y);
         const zb = z24Bytes(z.pitch, z.gobs, x, y);
-        const w = if (z.float or z.words) std.mem.readInt(u32, z.bytes[at..][0..4], .little) else @as(u32, z.bytes[zb[0]]) | @as(u32, z.bytes[zb[1]]) << 8 | @as(u32, z.bytes[zb[2]]) << 16;
+        const w = if (z.float or z.words) std.mem.readInt(u32, z.bytes[at..][0..4], .little) else @as(u32, z.bytes[zb[0]]) | (@as(u32, z.bytes[zb[1]]) << 8) | (@as(u32, z.bytes[zb[2]]) << 16);
         const zq = if (z.float) depthBits(zw) else depthWord(zw);
         const old_z = if (z.float) w else w & 0xff_ffff;
         const s_at = if (z.stencil != null) blAddress8(z.s_pitch, z.gobs, x, y) else 0;
@@ -1078,12 +1078,12 @@ pub const Engine = struct {
         if (sampled) try g.need(si <= g.reg(sp + 8), "a texture handle names a sampler past the pool's last");
         // (the pools' upper address: 8 bits on Turing, 25 on Blackwell)
         const upper: u32 = if (on_turing) 0xff else 0x1ff_ffff;
-        const hva = (@as(u64, g.reg(hp) & upper) << 32 | g.reg(hp + 4)) + @as(u64, hi) * 32;
-        const sva = (@as(u64, g.reg(sp) & upper) << 32 | g.reg(sp + 4)) + @as(u64, si) * 32;
+        const hva = ((@as(u64, g.reg(hp) & upper) << 32) | g.reg(hp + 4)) + @as(u64, hi) * 32;
+        const sva = ((@as(u64, g.reg(sp) & upper) << 32) | g.reg(sp + 4)) + @as(u64, si) * 32;
         const hb = g.host.mem.find(hva, 32) orelse return g.refuse("the texture header pool is not in mapped memory");
         var h: [8]u32 = undefined;
         // (a fetch's: point, clamped to the edge, the header's coordinates)
-        var s: [8]u32 = .{ 2 | 2 << 3, 1 | 1 << 4, 0, 0, 0, 0, 0, 0 };
+        var s: [8]u32 = .{ 2 | (2 << 3), 1 | (1 << 4), 0, 0, 0, 0, 0, 0 };
         for (&h, 0..) |*w, k| w.* = std.mem.readInt(u32, hb[k * 4 ..][0..4], .little);
         if (sampled) {
             const sb = g.host.mem.find(sva, 32) orelse return g.refuse("the sampler pool is not in mapped memory");
@@ -1134,12 +1134,12 @@ pub const Engine = struct {
                 try g.need(n <= 5, "a block-linear texture's blocks over 32 GOBs high");
                 t.block = n;
                 t.pitch = (t.width * t.size + 63) / 64 * 64;
-                va = @as(u64, h[1] & 0x1ff_ffff) << 32 | (h[0] & 0xffff_fe00);
+                va = (@as(u64, h[1] & 0x1ff_ffff) << 32) | (h[0] & 0xffff_fe00);
                 const rows_of_blocks = (t.height + (@as(u32, 8) << n) - 1) >> (@as(u5, n) + 3);
-                bytes = @as(usize, rows_of_blocks) * (t.pitch / 64) << (@as(u6, n) + 9);
+                bytes = (@as(usize, rows_of_blocks) * (t.pitch / 64)) << (@as(u6, n) + 9);
             } else {
                 try g.need(t.pitch >= t.width * t.size, "a texture's rows are shorter than its width");
-                va = @as(u64, h[1] & 0x1ff_ffff) << 32 | (h[0] & 0xffff_ffe0);
+                va = (@as(u64, h[1] & 0x1ff_ffff) << 32) | (h[0] & 0xffff_ffe0);
                 bytes = @as(usize, t.pitch) * (t.height - 1) + @as(usize, t.width) * t.size;
             }
             t.va = va;
@@ -1171,7 +1171,7 @@ pub const Engine = struct {
         try g.need(components == 0x08 or components == 0x1d, "a texture's components are not A8B8G8R8 or R8");
         return .{
             .bytes = &.{},
-            .va = @as(u64, h[2] & 0xffff) << 32 | (h[1] & 0xffff_ffe0),
+            .va = (@as(u64, h[2] & 0xffff) << 32) | (h[1] & 0xffff_ffe0),
             .pitch = (h[3] & 0xffff) << 5,
             .width = (h[4] & 0xffff) + 1,
             .height = (h[5] & 0xffff) + 1,

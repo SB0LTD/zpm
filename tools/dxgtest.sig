@@ -426,7 +426,7 @@ fn bench3d() noreturn {
     };
     const sys_img = d.alloc(bytes) catch linux.exit(1);
     const sys_tgt = d.alloc(bytes) catch linux.exit(1);
-    for (0..W * H) |i| std.mem.writeInt(u32, sys_img.cpu[i * 4 ..][0..4], @intCast(0xff00_0000 | (i *% 2654435761) & 0xffffff), .little);
+    for (0..W * H) |i| std.mem.writeInt(u32, sys_img.cpu[i * 4 ..][0..4], @intCast((0xff00_0000 | (i *% 2654435761)) & 0xffffff), .little);
     const vimg = g.allocVideo(std.mem.alignForward(u64, bytes, 64 << 10)) catch linux.exit(1);
     const vtgt = g.allocVideo(std.mem.alignForward(u64, bytes, 64 << 10)) catch linux.exit(1);
     const scratch = g.allocVideo(4 << 20) catch linux.exit(1);

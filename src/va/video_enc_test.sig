@@ -154,5 +154,5 @@ test "video_enc: H.264's SPS and PPS only ahead of its IDRs (the first, every 5,
             try std.testing.expectEqual(@as(u8, 1), types[0]);
         }
     }
-    try std.testing.expectEqual(@as(u32, 1 << 0 | 1 << 5 | 1 << 7), keys);
+    try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 5) | (1 << 7)), keys);
 }

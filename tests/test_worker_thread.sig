@@ -144,7 +144,7 @@ pub fn main(init: std.process.Init) !void {
         while (round < 50) : (round += 1) {
             while (parked_ready.load(.acquire) <= round) workers.yieldProcessor();
             // Let the sleeper reach its wait (or not: both orders must work).
-            for (0..round % 4 * 2000) |_| std.atomic.spinLoopHint();
+            for (0..(round % 4) * 2000) |_| std.atomic.spinLoopHint();
             parked.store(round + 1, .release);
             workers.wakeAll(&parked);
         }

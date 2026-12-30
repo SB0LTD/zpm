@@ -64,7 +64,9 @@ executor and errors.
   remains. A new Query can abandon the unnamed portal; Close and full transaction
   end also release it.
 - Input, value, statement, connection and storage budgets remain explicit.
-  Nominal/composite conversion, MySQL and TDS keep their existing paths. This is
+  Nominal/composite conversion and MySQL keep their existing paths; TDS batches
+  and RPCs stream (a NUMERIC column without a declared scale takes the first
+  batch's scale, and a later value that needs more digits is an error). This is
   not unlimited SQL/memory or complete PostgreSQL parity.
 
 `run-contract-pg_stream` includes the two new result-stream test files alongside

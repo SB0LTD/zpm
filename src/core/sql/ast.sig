@@ -367,7 +367,7 @@ pub const XmlTableColumn = struct {
     nullability: bool = false,
 
     pub fn encode(self: XmlTableColumn) i64 {
-        return @as(i64, @intFromBool(self.ordinality)) | @as(i64, @intFromBool(self.not_null)) << 1 | @as(i64, @intFromBool(self.nullability)) << 2;
+        return @as(i64, @intFromBool(self.ordinality)) | (@as(i64, @intFromBool(self.not_null)) << 1) | (@as(i64, @intFromBool(self.nullability)) << 2);
     }
 
     pub fn decode(raw: i64) XmlTableColumn {
@@ -702,7 +702,7 @@ fn defaultValue(comptime T: type) T {
 fn storeDefined(comptime F: type, comptime value: F, ptr: *F) void {
     if (comptime undefinedValue(F, value)) return;
     switch (@typeInfo(F)) {
-        .@"struct" => |info| if (info.layout != .@"packed") {
+        .@"struct" => |info| if (info.layout == .auto or info.layout == .@"extern") {
             inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
                 if (attrs.@"comptime") continue;
                 storeDefined(Field, @field(value, name), &@field(ptr.*, name));
@@ -870,6 +870,8 @@ pub const Node = struct {
     /// Aggregate ORDER BY (inside the call) or WITHIN GROUP (ORDER BY ...)
     /// keys: an index into Pool.windows whose `order` keys hold them (B11).
     order: u16 = none,
+    /// On a bound column: its stored value may be a compressed one, until
+    /// compression_bind.sig seals the reference.
     within_group: bool = false,
     /// Collation (collation.sig): a COLLATE clause on this node
     /// (`collate_clause`: a built-in OID, or a Pool.collation_names slot
@@ -1042,6 +1044,13 @@ pub fn Ast(comptime config: types.Config) type {
             /// The bound UPDATE or DELETE reads a system column of its
             /// target's row (binder systemColumnUse).
             target_system: bool = false,
+            /// One of them is changed by the write itself (cmin, xmax, cmax):
+            /// the old row no longer shows the value WHERE read.
+            target_system_written: bool = false,
+            /// A reference to a compressed column was bound and not sealed
+            /// yet (compression_bind.sig), and the nodes seen by the last seal.
+            compressed: bool = false,
+            sealed_len: usize = 0,
             /// Strict NULL record comparisons need a post-binding constant pass.
             discarded_row_constants: bool = false,
             planned_nulls: bool = false,
@@ -1382,6 +1391,9 @@ pub fn Ast(comptime config: types.Config) type {
                 self.limit = .none;
                 self.complex = false;
                 self.target_system = false;
+                self.target_system_written = false;
+                self.compressed = false;
+                self.sealed_len = 0;
                 self.discarded_row_constants = false;
                 self.planned_nulls = false;
                 self.catalog_ref_len = 0;
@@ -1553,6 +1565,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// STORAGE { PLAIN | EXTERNAL | EXTENDED | MAIN }: attstorage
             /// p e x m (0: not written, or DEFAULT).
             storage: u8 = 0,
+            /// COMPRESSION { pglz | lz4 }: attcompression p l (0: not
+            /// written, or DEFAULT).
+            compression: u8 = 0,
             /// PARTITION OF column options: no type was written (round 2,
             /// partitioning lane); the column must exist in the parent.
             options_only: bool = false,
@@ -1664,6 +1679,8 @@ pub fn Ast(comptime config: types.Config) type {
             comments: bool = false,
             /// INCLUDING STORAGE: the source columns' attstorage.
             storage: bool = false,
+            /// INCLUDING COMPRESSION: the source columns' attcompression.
+            compression: bool = false,
             /// INCLUDING STATISTICS: the source's extended statistics.
             statistics: bool = false,
         };
@@ -2387,7 +2404,8 @@ pub fn Ast(comptime config: types.Config) type {
             /// `using` is the expression's source span.
             alter_type: struct { column: Ident, type_name: TypeName, typmod: i32 = -1, collation: CollateClause = .{}, using: Span = .{}, user_type: Ident = .{}, user_type_schema: Ident = .{}, user_array: bool = false },
             /// ALTER [COLUMN] c SET STATISTICS n / SET STORAGE s / SET
-            /// COMPRESSION m (ddl-alter): checked, nothing is stored.
+            /// COMPRESSION m (ddl-alter; the binder keeps the last two in
+            /// the table's settings, rel_settings.sig).
             column_option: struct { column: Ident, option: ColumnOption, value: i64 = 0 },
             /// ALTER CONSTRAINT name [[NOT] DEFERRABLE] [INITIALLY
             /// {DEFERRED | IMMEDIATE}] (ddl-alter): 0 unset, 1 no, 2 yes.

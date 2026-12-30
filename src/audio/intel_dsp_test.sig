@@ -125,7 +125,7 @@ test "what is captured is what the microphones gave, in order, across the ring's
     try setup();
     const Square = struct {
         fn ripple(n: u64) i32 {
-            return if (n / 24 % 2 == 0) 6_553_600 else -6_553_600;
+            return if ((n / 24) % 2 == 0) 6_553_600 else -6_553_600;
         }
     };
     chip.left = Square.ripple;
@@ -137,7 +137,7 @@ test "what is captured is what the microphones gave, in order, across the ring's
         device.step();
         while (device.take(&out)) {
             if (got > 100 * 960) for (0..960) |i| {
-                const high = (got + i) / 24 % 2 == 0;
+                const high = ((got + i) / 24) % 2 == 0;
                 if ((out[2 * i] > 0) != high or out[2 * i] != out[2 * i + 1]) return error.TestUnexpectedResult;
             };
             got += 960;
@@ -261,7 +261,7 @@ test "a controller without what this needs is only read" {
     chip.hda[0x716] = 0;
     std.mem.writeInt(u32, chip.hda[0x700..][0..4], 0x0007_0500, .little);
     try expectError(error.NoDecoupling, device.start());
-    std.mem.writeInt(u16, chip.hda[0..2], 0x4401 & 0xf0ff | 0x0200, .little);
+    std.mem.writeInt(u16, chip.hda[0..2], (0x4401 & 0xf0ff) | 0x0200, .little);
     try expectError(error.NoStreams, device.start());
     @memset(&chip.hda, 0xff);
     try expectError(error.NoRegisters, device.start());

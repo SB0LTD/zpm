@@ -183,7 +183,7 @@ pub fn Volume(comptime Dev: type) type {
             var s: [512]u8 = undefined;
             for (0..count) |i| {
                 if (i % 4 == 0) try self.readRaw(table + i / 4, &s);
-                const e = s[i % 4 * 128 ..][0..128];
+                const e = s[(i % 4) * 128 ..][0..128];
                 if (leave_alone) |t| if (std.mem.eql(u8, e[0..16], &t)) {
                     self.why = "it is a Galaxy disk";
                     return error.NotSupported;
@@ -400,9 +400,9 @@ pub fn Volume(comptime Dev: type) type {
             const per: u32 = if (self.kind == .fat16) 256 else 128;
             const s = try self.fatSector(cluster / per);
             return switch (self.kind) {
-                .fat16 => rd16(s, cluster % per * 2),
-                .fat32 => rd32(s, cluster % per * 4) & 0x0fffffff,
-                .exfat => rd32(s, cluster % per * 4),
+                .fat16 => rd16(s, (cluster % per) * 2),
+                .fat32 => rd32(s, (cluster % per) * 4) & 0x0fffffff,
+                .exfat => rd32(s, (cluster % per) * 4),
             };
         }
 
@@ -419,9 +419,9 @@ pub fn Volume(comptime Dev: type) type {
             const per: u32 = if (self.kind == .fat16) 256 else 128;
             const s = try self.fatSector(cluster / per);
             switch (self.kind) {
-                .fat16 => std.mem.writeInt(u16, s[cluster % per * 2 ..][0..2], @truncate(value), .little),
-                .fat32 => wr32(s, cluster % per * 4, (rd32(s, cluster % per * 4) & 0xf0000000) | (value & 0x0fffffff)),
-                .exfat => wr32(s, cluster % per * 4, value),
+                .fat16 => std.mem.writeInt(u16, s[(cluster % per) * 2 ..][0..2], @truncate(value), .little),
+                .fat32 => wr32(s, (cluster % per) * 4, (rd32(s, (cluster % per) * 4) & 0xf0000000) | (value & 0x0fffffff)),
+                .exfat => wr32(s, (cluster % per) * 4, value),
             }
             changed(&self.fat, self.fat_at + cluster / per);
         }
@@ -454,14 +454,14 @@ pub fn Volume(comptime Dev: type) type {
             var c = self.bitmap.first;
             for (0..byte / self.clusterBytes()) |_| c = (try self.next(c)) orelse return error.Damaged;
             if (!self.valid(c)) return error.Damaged;
-            return self.load(&self.bits, self.sectorOf(c) + byte % self.clusterBytes() / 512);
+            return self.load(&self.bits, self.sectorOf(c) + (byte % self.clusterBytes()) / 512);
         }
 
         fn isFree(self: *Self, cluster: u32) Error!bool {
             if (self.kind != .exfat) return try self.link(cluster) == 0;
             const s = try self.bitSector(cluster);
             const i = cluster - 2;
-            return s[i / 8 % 512] >> @intCast(i % 8) & 1 == 0;
+            return (s[(i / 8) % 512] >> @intCast(i % 8)) & 1 == 0;
         }
 
         fn setUsed(self: *Self, cluster: u32, used: bool) Error!void {
@@ -469,7 +469,7 @@ pub fn Volume(comptime Dev: type) type {
             const s = try self.bitSector(cluster);
             const i = cluster - 2;
             const m = @as(u8, 1) << @intCast(i % 8);
-            if (used) s[i / 8 % 512] |= m else s[i / 8 % 512] &= ~m;
+            if (used) s[(i / 8) % 512] |= m else s[(i / 8) % 512] &= ~m;
             changed(&self.bits, self.bits.at + (@intFromPtr(s) - @intFromPtr(self.bits.buf)) / 512);
         }
 
@@ -519,7 +519,7 @@ pub fn Volume(comptime Dev: type) type {
                 if (pos >= written) break;
                 const index: u32 = @intCast(pos / unit);
                 var c = try self.seek(d, index, cur);
-                const start = self.sectorOf(c) + pos % unit / 512;
+                const start = self.sectorOf(c) + (pos % unit) / 512;
                 var n: u64 = unit - pos % unit;
                 const want = @min(out.len - done, written - pos);
                 // (clusters in a row are one transfer)
@@ -1146,7 +1146,7 @@ pub fn Volume(comptime Dev: type) type {
                 if (!try walk.advance()) break;
             }
             var n: u32 = 1;
-            while (n < 1024 and used[n / 8] >> @intCast(n % 8) & 1 != 0) n += 1;
+            while (n < 1024 and (used[n / 8] >> @intCast(n % 8)) & 1 != 0) n += 1;
             if (n == 1024) n = @max(top + 1, 1024);
             if (n >= 1_000_000) return error.Full;
             short.* = numbered(base, n);
@@ -1370,11 +1370,11 @@ fn utf16(text: []const u8, out: *[NAME_MAX]u16) ?usize {
 /// Seconds since 1970 from a DOS date and time; `zone`: exFAT's quarter
 /// hours from UTC (bit 7: given), 0 for local time.
 fn fromDos(date: u16, time: u16, zone: u8) i64 {
-    const month = date >> 5 & 0xf;
+    const month = (date >> 5) & 0xf;
     const day = date & 0x1f;
     if (month < 1 or month > 12 or day < 1) return 0;
     const secs = daysTo(1980 + @as(i64, date >> 9), month, day) * 86400 +
-        @as(i64, time >> 11) * 3600 + @as(i64, time >> 5 & 0x3f) * 60 + @as(i64, time & 0x1f) * 2;
+        @as(i64, time >> 11) * 3600 + @as(i64, (time >> 5) & 0x3f) * 60 + @as(i64, time & 0x1f) * 2;
     if (zone & 0x80 == 0) return secs;
     const quarters: i64 = @as(i7, @bitCast(@as(u7, @truncate(zone))));
     return secs - quarters * 900;
@@ -1397,8 +1397,8 @@ fn toDos(t: i64) struct { date: u16, time: u16 } {
     const y = yoe + era * 400 + @as(i64, if (m <= 2) 1 else 0);
     const s = secs - day * 86400;
     return .{
-        .date = @intCast((y - 1980) << 9 | m << 5 | d),
-        .time = @intCast(@divFloor(s, 3600) << 11 | @divFloor(@mod(s, 3600), 60) << 5 | @divFloor(@mod(s, 60), 2)),
+        .date = @intCast(((y - 1980) << 9) | (m << 5) | d),
+        .time = @intCast((@divFloor(s, 3600) << 11) | (@divFloor(@mod(s, 3600), 60) << 5) | @divFloor(@mod(s, 60), 2)),
     };
 }
 

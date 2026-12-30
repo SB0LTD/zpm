@@ -158,7 +158,7 @@ pub fn summary(cells: []const Cell, ac: ?bool) ?Battery {
     // A charger too weak for what the machine draws must not hide an empty
     // battery; one that holds at 80 % must not look like no charger.
     const losing = state & DISCHARGING != 0 and drain > 0;
-    const plugged = (state & CHARGING != 0) or (ac orelse false and !(losing and percent <= 10));
+    const plugged = (state & CHARGING != 0) or ((ac orelse false) and !(losing and percent <= 10));
     var minutes: u32 = 0;
     if (!plugged and drain_known and drain > 0) minutes = @intCast(@min(left * 60 / drain, 99 * 60));
     return .{ .percent = percent, .charging = plugged, .minutes_left = minutes };
@@ -616,11 +616,11 @@ pub const Laptop = struct {
     fn events(l: *Laptop) void {
         for (0..8) |_| {
             if (!l.controller.eventWaiting()) return;
-            const q = l.controller.query() catch {
+            const q = (l.controller.query() catch {
                 l.ec_retry = nowOf(l) + 1_000_000;
                 l.mention("[ec] a query failed: status 0x{x} step {d}\n", .{ l.controller.last_status, l.controller.last_step });
                 return;
-            } orelse return;
+            }) orelse return;
             const hex = "0123456789ABCDEF";
             const name = [4]u8{ '_', 'Q', hex[q >> 4], hex[q & 15] };
             const id = l.vm.child(l.ec_node.?, &name) orelse {

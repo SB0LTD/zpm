@@ -246,9 +246,9 @@ pub fn Gpu(comptime Io: type) type {
         /// `ggc` is the graphics function's configuration word 0x50.
         pub fn probe(s: *Self, p: ids.Platform, pci_id: u16, stepping: u8, ggc: u16) bool {
             s.platform = p;
-            const size: u5 = @intCast(ggc >> 6 & 3);
+            const size: u5 = @intCast((ggc >> 6) & 3);
             // 2, 4 or 8 MiB of entries, 8 bytes each
-            s.ggtt_entries = if (size == 0) 0 else (@as(u32, 1) << size << 20) / 8;
+            s.ggtt_entries = if (size == 0) 0 else ((@as(u32, 1) << size) << 20) / 8;
             for (s.domains()) |d| s.wr(d.set, regs.maskedOff(0xffff));
             if (!s.wake()) {
                 s.say("does not wake: GT ack=0x{x} render ack=0x{x}", .{ s.rd(regs.FORCEWAKE_GT.ack), if (p.ver() == 8) 0 else s.rd(regs.FORCEWAKE_RENDER.ack) });
@@ -260,7 +260,7 @@ pub fn Gpu(comptime Io: type) type {
             const cap = s.rd(regs.RP_STATE_CAP);
             const unit: u32 = if (p.ver() == 8) 1 else 3; // (the register counts 50 MHz)
             s.fastest = (cap & 0xff) * unit;
-            s.slowest = (cap >> 16 & 0xff) * unit;
+            s.slowest = ((cap >> 16) & 0xff) * unit;
             return s.topology.eus != 0 and s.ggtt_entries != 0;
         }
 
@@ -276,9 +276,9 @@ pub fn Gpu(comptime Io: type) type {
         /// The clock now (0 while it sleeps).
         pub fn clockMhz(s: *Self) u32 {
             return s.mhz(switch (s.platform.ver()) {
-                8 => s.rd(regs.RPSTAT) >> 7 & 0x7f,
+                8 => (s.rd(regs.RPSTAT) >> 7) & 0x7f,
                 9, 11 => s.rd(regs.RPSTAT) >> 23,
-                else => s.rd(regs.RPSTAT_GEN12) >> 11 & 0x1ff,
+                else => (s.rd(regs.RPSTAT_GEN12) >> 11) & 0x1ff,
             });
         }
 
@@ -429,7 +429,7 @@ pub fn Gpu(comptime Io: type) type {
         fn apply(s: *Self, w: workarounds.Setting) void {
             switch (w.how) {
                 .masked, .write => s.wr(w.reg, w.value),
-                .set => s.wr(w.reg, s.rd(w.reg) & ~w.clear | w.value),
+                .set => s.wr(w.reg, (s.rd(w.reg) & ~w.clear) | w.value),
             }
         }
         /// Reads of a register there is one of in every subslice come from
@@ -438,16 +438,16 @@ pub fn Gpu(comptime Io: type) type {
             const ss: u32 = if (s.topology.subslice_mask == 0) 0 else @ctz(s.topology.subslice_mask);
             const v = s.rd(0xfdc);
             if (s.platform.ver() >= 11)
-                s.wr(0xfdc, v & ~@as(u32, 0xf << 27 | 7 << 24) | (ss & 7) << 24)
+                s.wr(0xfdc, (v & ~@as(u32, (0xf << 27) | (7 << 24))) | ((ss & 7) << 24))
             else
-                s.wr(0xfdc, v & ~@as(u32, 3 << 26 | 3 << 24) | (ss & 3) << 24);
+                s.wr(0xfdc, (v & ~@as(u32, (3 << 26) | (3 << 24))) | ((ss & 3) << 24));
         }
         /// WaProgramL3SqcReg1Default:bdw, with WaTempDisableDOPClkGating
         /// around it.
         fn creditsGen8(s: *Self) void {
             const gate = s.rd(0x9424);
             s.wr(0x9424, gate & ~@as(u32, 1));
-            s.wr(0xb100, s.rd(0xb100) & ~@as(u32, 0x1f << 19 | 0x1f << 14) | 15 << 19 | 1 << 14);
+            s.wr(0xb100, (s.rd(0xb100) & ~@as(u32, (0x1f << 19) | (0x1f << 14))) | (15 << 19) | (1 << 14));
             _ = s.rd(0xb100);
             s.pause(2);
             s.wr(0x9424, gate);
@@ -462,8 +462,8 @@ pub fn Gpu(comptime Io: type) type {
             const LLC: u32 = 1 << 2;
             const BOTH: u32 = 2 << 2; // (LLC and eLLC)
             const table: [8]u32 = switch (s.platform.ver()) {
-                8 => .{ WB | LLC, WC | BOTH, WT | BOTH, UC, WB | BOTH, WB | BOTH | 1 << 4, WB | BOTH | 2 << 4, WB | BOTH | 3 << 4 },
-                9, 11 => .{ WB | LLC, WC | BOTH, WB, UC, WB | BOTH, WB | BOTH | 1 << 4, WB | BOTH | 2 << 4, WB | BOTH | 3 << 4 },
+                8 => .{ WB | LLC, WC | BOTH, WT | BOTH, UC, WB | BOTH, WB | BOTH | (1 << 4), WB | BOTH | (2 << 4), WB | BOTH | (3 << 4) },
+                9, 11 => .{ WB | LLC, WC | BOTH, WB, UC, WB | BOTH, WB | BOTH | (1 << 4), WB | BOTH | (2 << 4), WB | BOTH | (3 << 4) },
                 else => .{ WB, WC, WT, UC, WB, WB, WB, WB },
             };
             switch (s.platform.ver()) {
@@ -491,7 +491,7 @@ pub fn Gpu(comptime Io: type) type {
                     // entry 0; there the page tables decide.
                     s.wr(regs.MOCS_BCS_GEN9 + 4 * n, if (i == 0) mocs(s.platform, 1).control else m.control);
                 }
-                if (i % 2 == 0) s.wr(regs.LNCFCMOCS + 2 * n, m.l3 | mocs(s.platform, i + 1).l3 << 16);
+                if (i % 2 == 0) s.wr(regs.LNCFCMOCS + 2 * n, m.l3 | (mocs(s.platform, i + 1).l3 << 16));
             }
         }
 
@@ -509,7 +509,7 @@ pub fn Gpu(comptime Io: type) type {
             if (eir != 0) s.wr(b + regs.ring.EIR, eir);
             // The status buffer's pointers survive a reset on some parts.
             const last: u32 = if (ver >= 11) 11 else 5;
-            s.wr(b + regs.ring.CONTEXT_STATUS_PTR, 0xffff << 16 | last << 8 | last);
+            s.wr(b + regs.ring.CONTEXT_STATUS_PTR, (0xffff << 16) | (last << 8) | last);
             // Copies take their memory rules from here on Gen12: from the
             // shared cache (entry 5), to memory (entry 3).
             if (ver >= 12 and e == .copy) s.wr(b + regs.ring.BLIT_CCTL, BLIT_MOCS);
@@ -653,7 +653,7 @@ pub fn Gpu(comptime Io: type) type {
 
         fn clockControl(s: *const Self) u32 {
             // software asks for a clock, the hardware counts how busy it is
-            return (if (s.platform.ver() > 9) 0 else @as(u32, 1) << 11) | 2 << 9 | 1 << 8 | 1 << 7 | 2 << 3 | 2;
+            return (if (s.platform.ver() > 9) 0 else @as(u32, 1) << 11) | (2 << 9) | (1 << 8) | (1 << 7) | (2 << 3) | 2;
         }
         /// The fastest clock while there is work, the slowest else; the GPU
         /// and the processor's power control still decide what it gets.
@@ -664,7 +664,7 @@ pub fn Gpu(comptime Io: type) type {
             const shift: u5 = if (s.platform.ver() == 8) 24 else 23;
             const low: u5 = if (s.platform.ver() == 8) 16 else 14;
             s.wr(regs.RPNSWREQ, v << shift);
-            s.wr(regs.RP_INTERRUPT_LIMITS, s.fastest << shift | (if (fast) 0 else s.slowest << low));
+            s.wr(regs.RP_INTERRUPT_LIMITS, (s.fastest << shift) | (if (fast) 0 else s.slowest << low));
         }
 
         // ── Contexts ────────────────────────────────────────────────────────
@@ -750,7 +750,7 @@ pub fn Gpu(comptime Io: type) type {
         fn leaf(s: *Self, c: *Context, va: u64, make: bool) ?*[512]u64 {
             var t = s.entries(c.root);
             inline for (.{ 39, 30, 21 }) |shift| {
-                const e = &t[@as(usize, @intCast(va >> shift & 511))];
+                const e = &t[@as(usize, @intCast((va >> shift) & 511))];
                 if (e.* & PRESENT == 0) {
                     if (!make) return null;
                     const page = s.io.allocPage() orelse return null;
@@ -766,14 +766,14 @@ pub fn Gpu(comptime Io: type) type {
             // Gen11 and Gen12 have no read-only pages (HSDES 1807136187):
             // the bit there would stop reads too.
             const w = writable or s.platform.ver() >= 11;
-            @atomicStore(u64, &t[@as(usize, @intCast(va >> 12 & 511))], pte(s.platform.ver(), pa, kind, w), .release);
+            @atomicStore(u64, &t[@as(usize, @intCast((va >> 12) & 511))], pte(s.platform.ver(), pa, kind, w), .release);
             return true;
         }
         /// The physical page that was there. The engine forgets it before
         /// the next request, so nothing may run that uses it.
         pub fn unmap(s: *Self, i: u8, va: u64) ?u64 {
             const t = s.leaf(&s.contexts[i], va, false) orelse return null;
-            const e = &t[@as(usize, @intCast(va >> 12 & 511))];
+            const e = &t[@as(usize, @intCast((va >> 12) & 511))];
             if (e.* & PRESENT == 0) return null;
             defer @atomicStore(u64, e, 0, .release);
             return e.* & ADDRESS;
@@ -1002,7 +1002,7 @@ pub fn Gpu(comptime Io: type) type {
 
 /// Gen12: MOCS entry 3 (uncached) to write with, 5 (last level cache only)
 /// to read with; the register holds entries doubled.
-pub const BLIT_MOCS: u32 = (3 << 1) << 8 | 5 << 1;
+pub const BLIT_MOCS: u32 = ((3 << 1) << 8) | (5 << 1);
 
 pub const Mocs = struct { control: u32, l3: u32 };
 
@@ -1010,20 +1010,20 @@ pub const Mocs = struct { control: u32, l3: u32 };
 /// (intel_mocs.c), so indices mean the same as for programs written for it.
 /// Before Gen12 unused entries follow the page tables.
 pub fn mocs(p: ids.Platform, i: usize) Mocs {
-    const UC: u32 = 1 | 1 << 2; // (uncached, LLC)
-    const WB: u32 = 3 | 1 << 2 | 3 << 4; // (write back, LLC, stays longest)
+    const UC: u32 = 1 | (1 << 2); // (uncached, LLC)
+    const WB: u32 = 3 | (1 << 2) | (3 << 4); // (write back, LLC, stays longest)
     const L3_UC: u32 = 1 << 4;
     const L3_WB: u32 = 3 << 4;
     if (p.ver() == 9) return switch (i) {
-        0 => .{ .control = 1 | 2 << 2, .l3 = L3_UC },
-        2 => .{ .control = 3 | 2 << 2 | 3 << 4, .l3 = L3_WB },
+        0 => .{ .control = 1 | (2 << 2), .l3 = L3_UC },
+        2 => .{ .control = 3 | (2 << 2) | (3 << 4), .l3 = L3_WB },
         63 => .{ .control = WB, .l3 = L3_UC },
         else => .{ .control = 3 << 4, .l3 = L3_WB },
     };
     const wb_l3: Mocs = .{ .control = WB, .l3 = L3_WB };
     const wb: Mocs = .{ .control = WB, .l3 = L3_UC };
-    const age1: u32 = 3 | 1 << 2 | 1 << 4;
-    const age2: u32 = 3 | 1 << 2 | 2 << 4;
+    const age1: u32 = 3 | (1 << 2) | (1 << 4);
+    const age2: u32 = 3 | (1 << 2) | (2 << 4);
     switch (i) {
         2 => return wb_l3,
         3 => return .{ .control = UC, .l3 = L3_UC },
@@ -1031,16 +1031,16 @@ pub fn mocs(p: ids.Platform, i: usize) Mocs {
         5, 62, 63 => return wb,
         6, 7 => return .{ .control = age1, .l3 = if (i == 6) L3_UC else L3_WB },
         8, 9 => return .{ .control = age2, .l3 = if (i == 8) L3_UC else L3_WB },
-        10, 11 => return .{ .control = WB | 1 << 6, .l3 = if (i == 10) L3_UC else L3_WB },
-        12, 13 => return .{ .control = age1 | 1 << 6, .l3 = if (i == 12) L3_UC else L3_WB },
-        14, 15 => return .{ .control = age2 | 1 << 6, .l3 = if (i == 14) L3_UC else L3_WB },
-        16, 17 => return .{ .control = UC | 1 << 14, .l3 = if (i == 16) L3_UC else L3_WB },
-        18 => return .{ .control = WB | 3 << 17, .l3 = L3_WB },
-        19 => return .{ .control = WB | 7 << 8, .l3 = L3_WB },
-        20 => return .{ .control = WB | 3 << 8, .l3 = L3_WB },
-        21 => return .{ .control = WB | 1 << 8, .l3 = L3_WB },
-        22 => return .{ .control = WB | 1 << 7 | 3 << 8, .l3 = L3_WB },
-        23 => return .{ .control = WB | 1 << 7 | 7 << 8, .l3 = L3_WB },
+        10, 11 => return .{ .control = WB | (1 << 6), .l3 = if (i == 10) L3_UC else L3_WB },
+        12, 13 => return .{ .control = age1 | (1 << 6), .l3 = if (i == 12) L3_UC else L3_WB },
+        14, 15 => return .{ .control = age2 | (1 << 6), .l3 = if (i == 14) L3_UC else L3_WB },
+        16, 17 => return .{ .control = UC | (1 << 14), .l3 = if (i == 16) L3_UC else L3_WB },
+        18 => return .{ .control = WB | (3 << 17), .l3 = L3_WB },
+        19 => return .{ .control = WB | (7 << 8), .l3 = L3_WB },
+        20 => return .{ .control = WB | (3 << 8), .l3 = L3_WB },
+        21 => return .{ .control = WB | (1 << 8), .l3 = L3_WB },
+        22 => return .{ .control = WB | (1 << 7) | (3 << 8), .l3 = L3_WB },
+        23 => return .{ .control = WB | (1 << 7) | (7 << 8), .l3 = L3_WB },
         else => {},
     }
     if (p.ver() == 11) return switch (i) {

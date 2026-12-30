@@ -91,7 +91,7 @@ const F_BC_SHIFT = 22;
 // D_SWZ: 3 bits a channel: 0..3 one of the texel's, 4 zero, 5 one
 pub const SWZ_ZERO = 4;
 pub const SWZ_ONE = 5;
-pub const IDENTITY: u32 = 0 | 1 << 3 | 2 << 6 | 3 << 9;
+pub const IDENTITY: u32 = 0 | (1 << 3) | (2 << 6) | (3 << 9);
 // D_MODE: wrap s (bits 0..1), wrap t (4..5), wrap r (12..13), compare
 // (16..18), magnification LINEAR (8)
 const M_LINEAR: u32 = 1 << 8;
@@ -156,10 +156,10 @@ pub fn descriptor(s: State, out: *[DESC_WORDS]u32) void {
     out[D_W] = img.width;
     out[D_H] = img.height;
     out[D_STRIDE] = img.stride;
-    out[D_FMT] = std.math.log2_int(u32, fmt.bytes()) | @as(u32, @intFromEnum(fmt.kind())) << 4 | fmt.channels() << 8 |
-        F_VALID | (if (s.srgb) F_SRGB else 0) | (if (fmt == .d24s8) F_DEPTH else 0) | @as(u32, img.bc) << F_BC_SHIFT;
+    out[D_FMT] = std.math.log2_int(u32, fmt.bytes()) | (@as(u32, @intFromEnum(fmt.kind())) << 4) | (fmt.channels() << 8) |
+        F_VALID | (if (s.srgb) F_SRGB else 0) | (if (fmt == .d24s8) F_DEPTH else 0) | (@as(u32, img.bc) << F_BC_SHIFT);
     if (img.layout.block) {
-        out[D_FMT] |= F_BLOCK | @as(u32, @intFromEnum(img.layout.swizzle)) << 16 | @as(u32, img.layout.gobs_log2) << 18;
+        out[D_FMT] |= F_BLOCK | (@as(u32, @intFromEnum(img.layout.swizzle)) << 16) | (@as(u32, img.layout.gobs_log2) << 18);
     }
     if (img.row_align == 32) out[D_FMT] |= F_ROW32;
     // (the format's R, G, B, A as the texel's channels: bgra8's B, G, R, A)
@@ -172,16 +172,16 @@ pub fn descriptor(s: State, out: *[DESC_WORDS]u32) void {
         swz |= cc << @intCast(3 * i);
     }
     out[D_SWZ] = swz;
-    out[D_MODE] = @as(u32, @intFromEnum(s.wrap_s)) | @as(u32, @intFromEnum(s.wrap_t)) << 4 |
-        @as(u32, @intFromEnum(s.wrap_r)) << 12 | @as(u32, s.compare) << 16 | (if (s.linear) M_LINEAR else 0);
+    out[D_MODE] = @as(u32, @intFromEnum(s.wrap_s)) | (@as(u32, @intFromEnum(s.wrap_t)) << 4) |
+        (@as(u32, @intFromEnum(s.wrap_r)) << 12) | (@as(u32, s.compare) << 16) | (if (s.linear) M_LINEAR else 0);
     out[D_LAST] = @intCast(@min(@max(bytes / 4, 1) - 1, 0xffff_ffff));
     const matters = s.mip != .none or s.min_linear != s.linear;
-    out[D_LOD] = @as(u32, s.base) | @as(u32, s.last) << 4 | @as(u32, @intFromEnum(s.mip)) << 8 | (if (s.min_linear) L_MIN_LINEAR else 0) | (if (matters) L_MATTERS else 0);
+    out[D_LOD] = @as(u32, s.base) | (@as(u32, s.last) << 4) | (@as(u32, @intFromEnum(s.mip)) << 8) | (if (s.min_linear) L_MIN_LINEAR else 0) | (if (matters) L_MATTERS else 0);
     out[D_MIN_LOD] = @bitCast(s.min_lod);
     out[D_MAX_LOD] = @bitCast(s.max_lod);
     // (GL: 0.5 when magnifying LINEAR and minifying NEAREST_MIPMAP_*)
     out[D_C] = @bitCast(@as(f32, if (s.linear and s.mip != .none and !s.min_linear) 0.5 else 0));
-    out[D_LOD] |= fixedLevel(out, LAM_BASE) << FIX_BASE | fixedLevel(out, 0) << FIX_ZERO;
+    out[D_LOD] |= (fixedLevel(out, LAM_BASE) << FIX_BASE) | (fixedLevel(out, 0) << FIX_ZERO);
     for (0..img.levels) |l| out[D_AT + l] = img.level_at[l];
     out[D_LAYERS] = s.layers;
     out[D_IMAGE_LEVELS] = img.levels;
@@ -228,7 +228,7 @@ test "fixedLevel: the level and filter sampleArray works out" {
     var d: [DESC_WORDS]u32 = @splat(0);
     // (no texture: the base, nearest)
     try std.testing.expectEqual(@as(u32, 0), fixedLevel(&d, 0));
-    d[D_LOD] = 2 | 9 << 4 | 2 << 8 | L_MIN_LINEAR;
+    d[D_LOD] = 2 | (9 << 4) | (2 << 8) | L_MIN_LINEAR;
     d[D_MODE] = M_LINEAR;
     d[D_MIN_LOD] = @bitCast(@as(f32, -1000));
     d[D_MAX_LOD] = @bitCast(@as(f32, 1000));
@@ -240,7 +240,7 @@ test "fixedLevel: the level and filter sampleArray works out" {
     d[D_MODE] = 0;
     try std.testing.expectEqual(@as(u32, 4 | 16), fixedLevel(&d, 0));
     // the nearest level of 2.75 is base + 3, never past the last
-    d[D_LOD] = 2 | 4 << 4 | 1 << 8;
+    d[D_LOD] = 2 | (4 << 4) | (1 << 8);
     d[D_MIN_LOD] = @bitCast(@as(f32, 2.75));
     try std.testing.expectEqual(@as(u32, 4), fixedLevel(&d, 0));
 }
@@ -1352,8 +1352,8 @@ test "texture: a descriptor's words" {
     try std.testing.expectEqual(@as(u32, 4), w[D_W]);
     try std.testing.expectEqual(@as(u32, 8), w[D_STRIDE]);
     // two bytes (log2 1), unorm, two channels, valid
-    try std.testing.expectEqual(@as(u32, 1 | 2 << 8 | F_VALID), w[D_FMT]);
-    try std.testing.expectEqual(@as(u32, 0 | 0 << 3 | 0 << 6 | 1 << 9), w[D_SWZ]);
+    try std.testing.expectEqual(@as(u32, 1 | (2 << 8) | F_VALID), w[D_FMT]);
+    try std.testing.expectEqual(@as(u32, 0 | (0 << 3) | (0 << 6) | (1 << 9)), w[D_SWZ]);
     try std.testing.expectEqual(@as(u32, 1 | M_LINEAR), w[D_MODE]);
     try std.testing.expectEqual(@as(u32, 15), w[D_LAST]);
     descriptor(.{}, &w);

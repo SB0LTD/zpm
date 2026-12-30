@@ -184,7 +184,7 @@ pub const Chip = struct {
 
     fn boot(c: *Chip) void {
         c.boots += 1;
-        c.context = c.regs[0x40 / 4] | @as(u64, c.regs[0x44 / 4]) << 32;
+        c.context = c.regs[0x40 / 4] | (@as(u64, c.regs[0x44 / 4]) << 32);
         const info: *const [1792]u8 = @ptrFromInt(c.context);
         std.debug.assert(get16(info, 4) == 448 and get32(info, 8) == 0x990 and info[56] == 5);
         // Each list of sections is where the loader reads it.
@@ -309,7 +309,7 @@ pub const Chip = struct {
     }
 
     fn command(c: *Chip, group: u8, op: u8, index: u8, b: []const u8) void {
-        const id = @as(u16, group) << 8 | op;
+        const id = (@as(u16, group) << 8) | op;
         c.log[c.log_len] = id;
         c.log_len += 1;
         if (c.mute == id) return;

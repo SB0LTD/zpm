@@ -9,6 +9,7 @@ const types = @import("types.sig");
 const storage = @import("storage.sig");
 const exclusive = @import("exclusive.sig");
 const heap_module = @import("value_heap.sig");
+const compression_store = @import("compression_store.sig");
 const Error = types.Error;
 
 pub const Heap = heap_module.Heap;
@@ -17,6 +18,7 @@ pub const Stats = heap_module.Stats;
 pub fn Store(comptime config: types.Config) type {
     const V = types.Values(config);
     const S = storage.Storage(config);
+    const Packing = compression_store.Store(config);
     return struct {
         /// Whether cells of `tag` keep their bytes in a Text payload (and
         /// so may be out of line).
@@ -41,6 +43,15 @@ pub fn Store(comptime config: types.Config) type {
             for (db.tables[0..]) |*table| S.markValues(table, heap);
             db.markPendingValues();
             heap.sweep();
+        }
+
+        /// collect while a replayed record may hold a reservation: what is
+        /// left of it is reserved again afterwards.
+        pub fn collectReserved(db: anytype) void {
+            const heap: *Heap = &db.value_heap;
+            const left = heap.reserve_end - heap.reserve_at;
+            collect(db);
+            if (left != 0) _ = heap.reserve(left);
         }
 
         /// A heap copy of `bytes` (collecting once when it does not fit).
@@ -72,8 +83,10 @@ pub fn Store(comptime config: types.Config) type {
         /// The row a version stores: `cells` itself when every value is
         /// inline or already in the heap, else `db.value_row` with the other
         /// out-of-line values copied into the heap. Called right before the
-        /// version is created, after every check that can fail.
-        pub fn ownedRow(db: anytype, cells: *const [config.columns]V.Cell) Error!*const [config.columns]V.Cell {
+        /// version is created, after every check that can fail. `table`
+        /// stores the row: its columns with a compression method get their
+        /// long values compressed on the way (compression_store.sig).
+        pub fn ownedRow(db: anytype, table: *const S.Table, cells: *const [config.columns]V.Cell) Error!*const [config.columns]V.Cell {
             var first: ?usize = null;
             for (cells, 0..) |*cell, index| if (V.outOfLine(cell)) |bytes| {
                 if (!db.value_heap.owns(bytes)) {
@@ -87,10 +100,13 @@ pub fn Store(comptime config: types.Config) type {
             // until its version exists (nothing runs in between).
             db.value_heap.advance();
             db.value_row.cells = cells.*;
+            if (Packing.packs(table)) try Packing.packRow(db, table, &db.value_row.cells);
             for (db.value_row.cells[start..]) |*cell| if (V.outOfLine(cell)) |bytes| {
                 if (db.value_heap.owns(bytes)) continue;
                 if (!V.storableOutOfLine(cell)) return error.TextCapacity;
-                cell.* = V.relocated(cell, try keep(db, bytes));
+                const kept = try keep(db, bytes);
+                if (V.packedMark(cell)) |padding| db.value_heap.setPacked(kept, padding);
+                cell.* = V.relocated(cell, kept);
             };
             return &db.value_row.cells;
         }
@@ -159,6 +175,14 @@ pub fn Store(comptime config: types.Config) type {
             }
         }
 
+        /// `cell`, a compressed value of `len` bytes in `bytes` (another
+        /// heap's), kept in this heap as one.
+        fn keptPacked(db: anytype, cell: *const V.Cell, bytes: []const u8, len: usize) Error!V.Cell {
+            const kept = keep(db, bytes) catch |err| return if (err == error.ProgramLimitExceeded) err else error.WorkspaceCapacity;
+            db.value_heap.setPacked(kept, bytes.len - len);
+            return V.relocated(cell, kept);
+        }
+
         fn anyTextCell(result: anytype) bool {
             const columns = result.column_count;
             for (0..result.row_count) |row_index| {
@@ -178,6 +202,10 @@ pub fn Store(comptime config: types.Config) type {
                 fn cell(self: @This(), value: *V.Cell) Error!void {
                     const bytes = V.outOfLine(value) orelse return;
                     if (!self.source.value_heap.contains(bytes.ptr)) return;
+                    if (self.source.value_heap.packedValue(bytes)) |stored| {
+                        value.* = try keptPacked(self.db, value, bytes, stored.len);
+                        return;
+                    }
                     const kept = keep(self.db, bytes) catch |err| return if (err == error.ProgramLimitExceeded) err else error.WorkspaceCapacity;
                     value.* = V.relocated(value, kept);
                 }
@@ -199,6 +227,10 @@ pub fn Store(comptime config: types.Config) type {
                         const cell = S.borrowVersionCell(table, index, column, &scratch);
                         const bytes = V.outOfLine(cell) orelse continue;
                         if (!source.value_heap.contains(bytes.ptr)) continue;
+                        if (source.value_heap.packedValue(bytes)) |stored| {
+                            S.setVersionCell(table, index, column, try keptPacked(db, cell, bytes, stored.len));
+                            continue;
+                        }
                         const kept = keep(db, bytes) catch |err| return if (err == error.ProgramLimitExceeded) err else error.WorkspaceCapacity;
                         S.setVersionCell(table, index, column, V.relocated(cell, kept));
                     }

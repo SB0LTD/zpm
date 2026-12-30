@@ -273,7 +273,7 @@ pub const Chip = struct {
     }
     fn decoupled(c: *Chip, s: u32) bool {
         const v = get32(&c.hda, pp + 4);
-        return v & (1 << 30) != 0 and v >> @intCast(s) & 1 != 0;
+        return v & (1 << 30) != 0 and (v >> @intCast(s)) & 1 != 0;
     }
 
     pub fn write32(c: *Chip, bar: dsp.Bar, off: u32, v: u32) void {
@@ -286,7 +286,7 @@ pub const Chip = struct {
             },
             pp + 4 => {
                 if (v & (1 << 31) != 0) c.bad("interrupts asked for", .{});
-                if (v & (1 << 0 | 1 << inputs) != 0) c.bad("the playback driver's stream decoupled", .{});
+                if (v & ((1 << 0) | (1 << inputs)) != 0) c.bad("the playback driver's stream decoupled", .{});
                 put32(&c.hda, off, v);
             },
             spib + 4 => put32(&c.hda, off, v),
@@ -344,9 +344,9 @@ pub const Chip = struct {
     /// The code loader: the ROM takes the image from the stream it was told.
     fn load(c: *Chip, s: u32, off: u32, cbl: u32) void {
         if (c.core != .rom or get32(&c.windows, 0) & 0xffffff != 1) return c.bad("loading before the ROM is ready", .{});
-        if (s - inputs != c.loader_channel or get32(&c.hda, off) >> 20 & 0xf != c.loader_channel + 1)
+        if (s - inputs != c.loader_channel or (get32(&c.hda, off) >> 20) & 0xf != c.loader_channel + 1)
             return c.bad("the ROM waits on channel {d}, the stream is {d}", .{ c.loader_channel, s });
-        if (get32(&c.hda, spib + 4) >> @intCast(s) & 1 == 0 or get32(&c.hda, spib + 8 + 8 * s) != cbl) return c.bad("SPIB does not cover the image", .{});
+        if ((get32(&c.hda, spib + 4) >> @intCast(s)) & 1 == 0 or get32(&c.hda, spib + 8 + 8 * s) != cbl) return c.bad("SPIB does not cover the image", .{});
         if (get32(&c.hda, 0x1030) & 0x2000 != 0 or c.config[0] & 4 == 0 or c.config[1] & 2 != 0) c.bad("gating on during the load", .{});
         const spare = 0x80 + 0x20 * 2;
         if (get32(&c.hda, spare) & 2 == 0 or c.hda[0x1048] & 0x7f != 95) c.bad("no capture stream beside the load", .{});
@@ -417,7 +417,7 @@ pub const Chip = struct {
         } else if (v & 0x100 == 0 and c.core == .reset) {
             const told = get32(&c.regs, 0xd0);
             if (told & 0x81ff_c1ff != 0x8100_4000) c.bad("the ROM was told {x}", .{told});
-            c.loader_channel = told >> 9 & 0x1f;
+            c.loader_channel = (told >> 9) & 0x1f;
             c.core = .rom;
             c.core_at = c.now + 2_000;
             c.boots += 1;
@@ -615,12 +615,12 @@ pub const Chip = struct {
         if (get32(p, 56) == 0 or bytes % get32(p, 56) != 0) return -22;
         // The host's stream is set for the same, with its tag.
         if (get16(&c.hda, sd + 0x12) != 0x41 or get32(&c.hda, sd + 8) != bytes) return -22;
-        if (get32(&c.hda, sd) >> 20 & 0xf != get16(p, 48)) return -22;
+        if ((get32(&c.hda, sd) >> 20) & 0xf != get16(p, 48)) return -22;
         const list = get32(&c.hda, sd + 0x18);
         const first = get32(c.at(list, 16) orelse return -14, 0);
         for (0..pages) |i| {
             const bit = i * 20;
-            const page = get32(table, bit / 8) >> @intCast(bit % 8) & 0xfffff;
+            const page = (get32(table, bit / 8) >> @intCast(bit % 8)) & 0xfffff;
             if (page != (first >> 12) + i) return -14;
         }
         c.params = true;

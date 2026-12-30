@@ -654,7 +654,7 @@ fn fastPaths() !void {
             if (i != id) load.add(", ");
             load.print("({d}, {d}, ", .{ i, i % 40 });
             if (i % 37 == 0) load.add("NULL, ") else load.print("{d}, ", .{i % 10});
-            if (i % 29 == 0) load.add("NULL)") else load.print("{d})", .{i * 3 % 101});
+            if (i % 29 == 0) load.add("NULL)") else load.print("{d})", .{(i * 3) % 101});
         }
         try bothLoad(load.slice());
     }
@@ -665,7 +665,7 @@ fn fastPaths() !void {
         load.add("INSERT INTO g VALUES ");
         for (id..id + 50) |i| {
             if (i != id) load.add(", ");
-            load.print("({d}, {d}, {d}, {d})", .{ i, (i % 25) * 1000, i % 10, i * 7 % 103 });
+            load.print("({d}, {d}, {d}, {d})", .{ i, (i % 25) * 1000, i % 10, (i * 7) % 103 });
         }
         try bothLoad(load.slice());
     }

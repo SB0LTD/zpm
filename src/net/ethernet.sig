@@ -46,7 +46,7 @@ pub const Header = struct {
         return .{
             .dst_mac = frame[0..6].*,
             .src_mac = frame[6..12].*,
-            .ethertype = @as(u16, frame[12]) << 8 | @as(u16, frame[13]),
+            .ethertype = (@as(u16, frame[12]) << 8) | @as(u16, frame[13]),
         };
     }
 

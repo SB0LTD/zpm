@@ -745,7 +745,7 @@ pub const Linker = struct {
                 OP_DCL_INPUT...OP_DCL_OUTPUT_SIV => {},
                 OP_RET => if (p + len != t.len) return k.fail(error.Unsupported, "{s}: returns before its end (not done yet)", .{f.name}),
                 OP_RETC, OP_CALL, OP_CALLC, OP_LABEL => return k.fail(error.Unsupported, "{s}: calls and early returns are not done yet", .{f.name}),
-                else => if (op >= OP_DCL_RESOURCE and op <= OP_DCL_GLOBAL_FLAGS or op >= OP_SM5_FIRST)
+                else => if ((op >= OP_DCL_RESOURCE and op <= OP_DCL_GLOBAL_FLAGS) or op >= OP_SM5_FIRST)
                     return k.fail(error.Unsupported, "{s}: opcode {d} is not done yet", .{ f.name, op }),
             }
             p += len;

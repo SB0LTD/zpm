@@ -347,7 +347,7 @@ pub fn validateLearning(body: []const u8, evidence: []const Evidence, explicit_o
 pub fn decay(confidence: u16, elapsed: u64, half_life: u64) u16 {
     if (half_life == 0) return confidence;
     const periods = @min(elapsed / half_life, 16);
-    return confidence >> @as(u4, @intCast(@min(periods, 15))) >> @as(u4, @intCast(if (periods == 16) @as(u4, 1) else 0));
+    return (confidence >> @as(u4, @intCast(@min(periods, 15)))) >> @as(u4, @intCast(if (periods == 16) @as(u4, 1) else 0));
 }
 test "source revision invalidates derived context even at high similarity" {
     const cs = [_]Candidate{.{ .id = 1, .reference = .{ .source = 2, .revision = 1 }, .origin = .derived, .relevance = 65535, .full = "old", .deps = .{ .{ .source = 1, .revision = 1 }, .{}, .{}, .{} }, .dep_count = 1 }};

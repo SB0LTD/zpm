@@ -1201,7 +1201,7 @@ test "the streaming ISTFT inverts a same-padded STFT" {
                 const at = @as(isize, @intCast(f * HOP + n)) - pad;
                 if (at < 0 or at >= signal.len) continue;
                 const x = @as(f64, signal[@intCast(at)]) * istft_window[n];
-                const angle = -2.0 * @import("std").math.pi * @as(f64, @floatFromInt(k * n % FFT_SIZE)) / FFT_SIZE;
+                const angle = -2.0 * @import("std").math.pi * @as(f64, @floatFromInt((k * n) % FFT_SIZE)) / FFT_SIZE;
                 re += x * @cos(angle);
                 im += x * @sin(angle);
             }

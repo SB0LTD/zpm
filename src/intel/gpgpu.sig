@@ -87,13 +87,13 @@ pub const State = struct {
 };
 
 const GFX: u32 = 3 << 29;
-const MEDIA_VFE_STATE: u32 = GFX | 2 << 27 | 0 << 24 | 0 << 16 | 7;
-const MEDIA_CURBE_LOAD: u32 = GFX | 2 << 27 | 0 << 24 | 1 << 16 | 2;
-const MEDIA_INTERFACE_DESCRIPTOR_LOAD: u32 = GFX | 2 << 27 | 0 << 24 | 2 << 16 | 2;
-const MEDIA_STATE_FLUSH: u32 = GFX | 2 << 27 | 0 << 24 | 4 << 16 | 0;
-const GPGPU_WALKER: u32 = GFX | 2 << 27 | 1 << 24 | 5 << 16 | 13;
-const STATE_BASE_ADDRESS: u32 = GFX | 0 << 27 | 1 << 24 | 1 << 16;
-const PIPELINE_SELECT: u32 = GFX | 1 << 27 | 1 << 24 | 4 << 16;
+const MEDIA_VFE_STATE: u32 = GFX | (2 << 27) | (0 << 24) | (0 << 16) | 7;
+const MEDIA_CURBE_LOAD: u32 = GFX | (2 << 27) | (0 << 24) | (1 << 16) | 2;
+const MEDIA_INTERFACE_DESCRIPTOR_LOAD: u32 = GFX | (2 << 27) | (0 << 24) | (2 << 16) | 2;
+const MEDIA_STATE_FLUSH: u32 = GFX | (2 << 27) | (0 << 24) | (4 << 16) | 0;
+const GPGPU_WALKER: u32 = GFX | (2 << 27) | (1 << 24) | (5 << 16) | 13;
+const STATE_BASE_ADDRESS: u32 = GFX | (0 << 27) | (1 << 24) | (1 << 16);
+const PIPELINE_SELECT: u32 = GFX | (1 << 27) | (1 << 24) | (4 << 16);
 
 const Pipeline = enum(u32) { render = 0, gpgpu = 2 };
 
@@ -102,7 +102,7 @@ fn select(w: *cmd.Writer, gen: Gen, p: Pipeline) void {
     const mask: u32 = switch (gen) {
         .gen8 => 0,
         .gen9, .gen11 => 3 << 8,
-        .gen12 => 0x13 << 8 | 1 << 4,
+        .gen12 => (0x13 << 8) | (1 << 4),
     };
     w.put(&.{PIPELINE_SELECT | mask | @backingInt(p)});
 }
@@ -137,7 +137,7 @@ pub fn begin(w: *cmd.Writer, s: Setup) void {
     const base = struct {
         fn of(va: u64, mocs: u8) [2]u32 {
             const x = va & 0xffff_ffff_ffff;
-            return .{ @as(u32, @truncate(x)) | @as(u32, mocs) << 4 | 1, @truncate(x >> 32) };
+            return .{ @as(u32, @truncate(x)) | (@as(u32, mocs) << 4) | 1, @truncate(x >> 32) };
         }
     }.of;
     const zero = base(0, s.mocs);
@@ -149,7 +149,7 @@ pub fn begin(w: *cmd.Writer, s: Setup) void {
         .gen9 => 19,
         .gen11, .gen12 => 22,
     };
-    w.put(&.{ STATE_BASE_ADDRESS | words - 2, zero[0], zero[1], @as(u32, s.mocs) << 16, state[0], state[1], state[0], state[1], zero[0], zero[1], code[0], code[1], whole, whole, whole, whole });
+    w.put(&.{ STATE_BASE_ADDRESS | (words - 2), zero[0], zero[1], @as(u32, s.mocs) << 16, state[0], state[1], state[0], state[1], zero[0], zero[1], code[0], code[1], whole, whole, whole, whole });
     // (the bindless heaps: none)
     if (words >= 19) w.put(&.{ zero[0], zero[1], 0 });
     if (words >= 22) w.put(&.{ zero[0], zero[1], 0 });
@@ -163,9 +163,9 @@ pub fn begin(w: *cmd.Writer, s: Setup) void {
     const reset_timer: u32 = if (gen == .gen8 or gen == .gen9) 1 << 7 else 0;
     w.put(&.{
         MEDIA_VFE_STATE, 0, 0,
-        (s.max_threads - 1) << 16 | 2 << 8 | reset_timer, // (two URB entries ...
+        ((s.max_threads - 1) << 16) | (2 << 8) | reset_timer, // (two URB entries ...
         0,
-        2 << 16 | std.mem.alignForward(u32, s.curbe_regs, 2), // ... of two registers)
+        (2 << 16) | std.mem.alignForward(u32, s.curbe_regs, 2), // ... of two registers)
         0,
         0,
         0,
@@ -205,13 +205,13 @@ pub fn launch(w: *cmd.Writer, st: *State, gen: Gen, mocs: u8, l: *const Launch, 
     // (binding table entries are read ahead, up to 30)
     d[4] = table | @min(n, 30);
     d[5] = l.own_regs << 16;
-    d[6] = l.threads | slmField(gen, l.shared_bytes) << 16 | @as(u32, @intFromBool(l.barrier)) << 21;
+    d[6] = l.threads | (slmField(gen, l.shared_bytes) << 16) | (@as(u32, @intFromBool(l.barrier)) << 21);
     d[7] = l.cross_regs;
     if (regs != 0) w.put(&.{ MEDIA_CURBE_LOAD, 0, bytes, curbe });
     w.put(&.{ MEDIA_INTERFACE_DESCRIPTOR_LOAD, 0, 32, desc });
     w.put(&.{
         GPGPU_WALKER,                                                 0,           0,           0,
-        @as(u32, if (l.simd == 16) 1 else 0) << 30 | (l.threads - 1), 0,           0,           l.groups[0],
+        (@as(u32, if (l.simd == 16) 1 else 0) << 30) | (l.threads - 1), 0,           0,           l.groups[0],
         0,                                                            0,           l.groups[1], 0,
         l.groups[2],                                                  l.last_mask, 0xffff_ffff,
     });
@@ -226,11 +226,11 @@ fn surfaceState(d: *[16]u32, mocs: u8, s: Surface) void {
     const n: u32 = @intCast(std.mem.alignForward(u64, @max(s.bytes, 4), 4) - 1);
     const BUFFER = 4;
     const RAW = 0x1ff;
-    d[0] = BUFFER << 29 | RAW << 18 | 1 << 16 | 1 << 14;
+    d[0] = (BUFFER << 29) | (RAW << 18) | (1 << 16) | (1 << 14);
     d[1] = @as(u32, mocs) << 24;
-    d[2] = (n >> 7 & 0x3fff) << 16 | (n & 0x7f);
+    d[2] = (((n >> 7) & 0x3fff) << 16) | (n & 0x7f);
     d[3] = (n >> 21) << 21; // (a pitch of one byte)
-    d[7] = 4 << 25 | 5 << 22 | 6 << 19 | 7 << 16; // red, green, blue, alpha as they are
+    d[7] = (4 << 25) | (5 << 22) | (6 << 19) | (7 << 16); // red, green, blue, alpha as they are
     d[8] = @truncate(s.va);
     d[9] = @truncate(s.va >> 32);
 }
@@ -244,7 +244,7 @@ pub fn barrier(w: *cmd.Writer, gen: Gen) void {
 /// `va`.
 pub fn timestamp(w: *cmd.Writer, gen: Gen, va: u64) void {
     stall(w, gen, 0);
-    w.put(&.{ cmd.PIPE_CONTROL, pc.CS_STALL | pc.DC_FLUSH | 3 << 14, @truncate(va), @truncate(va >> 32), 0, 0 });
+    w.put(&.{ cmd.PIPE_CONTROL, pc.CS_STALL | pc.DC_FLUSH | (3 << 14), @truncate(va), @truncate(va >> 32), 0, 0 });
 }
 /// The same for the number `x`.
 pub fn store(w: *cmd.Writer, gen: Gen, va: u64, x: u64) void {

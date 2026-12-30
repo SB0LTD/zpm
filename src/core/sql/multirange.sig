@@ -63,7 +63,7 @@ pub fn Multiranges(comptime V: type) type {
         }
 
         pub fn count(bytes: []const u8) usize {
-            return @as(usize, bytes[1]) | @as(usize, bytes[2]) << 8;
+            return @as(usize, bytes[1]) | (@as(usize, bytes[2]) << 8);
         }
 
         /// The ranges in order.
@@ -79,7 +79,7 @@ pub fn Multiranges(comptime V: type) type {
 
             pub fn nextBytes(self: *Iterator) ?[]const u8 {
                 if (self.index == count(self.bytes)) return null;
-                var len = @as(usize, self.bytes[self.at]) | @as(usize, self.bytes[self.at + 1]) << 8;
+                var len = @as(usize, self.bytes[self.at]) | (@as(usize, self.bytes[self.at + 1]) << 8);
                 if (len == 0) {
                     len = std.mem.readInt(u32, self.bytes[self.at + 2 ..][0..4], .little);
                     self.at += 4;

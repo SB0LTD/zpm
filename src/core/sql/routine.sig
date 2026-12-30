@@ -5998,7 +5998,7 @@ pub fn Routines(comptime config: types.Config) type {
                     const leave = c.is("exit");
                     try c.advance();
                     var name: Name = .{};
-                    if (c.current.kind == .word and !c.is("when") or c.current.kind == .quoted_word) name = try c.anyIdentifier();
+                    if ((c.current.kind == .word and !c.is("when")) or c.current.kind == .quoted_word) name = try c.anyIdentifier();
                     var condition: ?Span = null;
                     if (try c.take("when")) condition = try self.expression(.{});
                     try c.expectSymbol(.semicolon);

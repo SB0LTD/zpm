@@ -948,7 +948,7 @@ pub const Planner = struct {
             // Already done below?
             if (subset(sj.min_lhs, a) and subset(sj.min_rhs, a)) continue;
             if (subset(sj.min_lhs, b) and subset(sj.min_rhs, b)) continue;
-            if (sj.kind == .full and (overlap(a, sj.syn_rhs) and overlap(a, sj.syn_lhs) or overlap(b, sj.syn_rhs) and overlap(b, sj.syn_lhs))) {
+            if (sj.kind == .full and ((overlap(a, sj.syn_rhs) and overlap(a, sj.syn_lhs)) or (overlap(b, sj.syn_rhs) and overlap(b, sj.syn_lhs)))) {
                 // Only the whole sides may be joined by a full join.
                 return .{ .ok = false };
             }
@@ -1248,8 +1248,8 @@ pub const Planner = struct {
                 (subset(c.left, inner_rel.set) and subset(c.right, outer_rel.set))) hash_mask |= m;
         }
         const filter_mask = mask & ~pushed_mask;
-        const unique = kind == .inner and self.innerUnique(filter_mask, inner_rel.set) or
-            kind == .left and self.innerUnique(filter_mask, inner_rel.set);
+        const unique = (kind == .inner and self.innerUnique(filter_mask, inner_rel.set)) or
+            (kind == .left and self.innerUnique(filter_mask, inner_rel.set));
         const sf = if (kind == .semi or kind == .anti or kind == .right_semi or kind == .right_anti)
             self.semiFactors(filter_mask, outer_rel.set, outer_rel.rows, inner_rel.rows)
         else if (unique)

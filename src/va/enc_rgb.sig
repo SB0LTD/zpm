@@ -300,7 +300,7 @@ test "enc_rgb: the KIR kernel on EmuDevice against the CPU's conversion, odd siz
                 defer dev.free(d);
                 const s = try dev.alloc(src_bytes, .host);
                 defer dev.free(s);
-                for (s.cpu[0..src_bytes], 0..) |*b, n| b.* = @truncate(n *% 2654435761 >> 11);
+                for (s.cpu[0..src_bytes], 0..) |*b, n| b.* = @truncate((n *% 2654435761) >> 11);
                 @memset(d.cpu[0..@intCast(layout.bytes)], 0);
                 dev.toDevice(s, 0, s.bytes);
                 dev.toDevice(d, 0, d.bytes);
@@ -340,7 +340,7 @@ test "enc_rgb: the kernel compiled to sm_120 on the emulated RTX against the CPU
     defer dev.free(d);
     const s = try dev.alloc(pitch * 36, .host);
     defer dev.free(s);
-    for (s.cpu[0 .. pitch * 36], 0..) |*b, n| b.* = @truncate(n *% 2246822519 >> 9);
+    for (s.cpu[0 .. pitch * 36], 0..) |*b, n| b.* = @truncate((n *% 2246822519) >> 9);
     @memset(d.cpu[0..@intCast(layout.bytes)], 0);
     dev.toDevice(s, 0, s.bytes);
     dev.toDevice(d, 0, d.bytes);

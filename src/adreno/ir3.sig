@@ -2208,7 +2208,7 @@ pub fn format(gen: u16, in: *const Instr, buf: []u8) Error![]const u8 {
             if (in.jp) t.s("(jp)");
             t.print("{s} ({s})(", .{ nm, @tagName(in.ty) });
             for (swiz, 0..) |c, k| {
-                if (in.wrmask >> @intCast(k) & 1 != 0) t.s(&[_]u8{c});
+                if ((in.wrmask >> @intCast(k)) & 1 != 0) t.s(&[_]u8{c});
             }
             t.s(")");
             putH(&t, in.dst.half);

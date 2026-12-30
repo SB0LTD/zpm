@@ -40,13 +40,13 @@ pub const ArpPacket = struct {
         if (data.len < ARP_PACKET_SIZE) return null;
 
         // Validate hardware/protocol types
-        const htype = @as(u16, data[0]) << 8 | data[1];
-        const ptype = @as(u16, data[2]) << 8 | data[3];
+        const htype = (@as(u16, data[0]) << 8) | data[1];
+        const ptype = (@as(u16, data[2]) << 8) | data[3];
         if (htype != HTYPE_ETHERNET or ptype != PTYPE_IPV4) return null;
         if (data[4] != HLEN_ETHERNET or data[5] != PLEN_IPV4) return null;
 
         return .{
-            .opcode = @as(u16, data[6]) << 8 | data[7],
+            .opcode = (@as(u16, data[6]) << 8) | data[7],
             .sender_mac = data[8..14].*,
             .sender_ip = data[14..18].*,
             .target_mac = data[18..24].*,

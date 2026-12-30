@@ -831,7 +831,7 @@ fn blockPlaneSample(eng: *engine.Engine) !void {
         try std.testing.expect(eng.shareOwn(&img, &sh));
         try std.testing.expectEqual(plane.pitch, img.stride);
         var linear: [pw * 4 * ph]u8 = undefined;
-        for (&linear, 0..) |*b, i| b.* = @truncate(i *% 2654435761 >> 11);
+        for (&linear, 0..) |*b, i| b.* = @truncate((i *% 2654435761) >> 11);
         var tiled: [8192]u8 = undefined;
         @memset(&tiled, 0);
         tiling.tile(&tiled, plane, cs.swizzle, &linear, pw * bpp, pw * bpp, ph);

@@ -39,7 +39,7 @@ fn clean(d: *Drive) !void {
     }
 }
 fn fill(seed: u8, b: []u8) void {
-    for (b, 0..) |*x, i| x.* = @truncate((i *% 167 >> 3) +% i +% seed);
+    for (b, 0..) |*x, i| x.* = @truncate(((i *% 167) >> 3) +% i +% seed);
 }
 
 test "a drive is started, named, read and written" {

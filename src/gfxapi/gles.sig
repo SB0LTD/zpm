@@ -438,9 +438,9 @@ fn packColor(fmt: Format, c: [4]f32) u32 {
     const b = unorm(c[2], 8);
     const a = unorm(c[3], 8);
     return switch (fmt) {
-        .rgba8 => r | gr << 8 | b << 16 | a << 24,
-        .bgra8 => b | gr << 8 | r << 16 | a << 24,
-        .rg8 => r | gr << 8,
+        .rgba8 => r | (gr << 8) | (b << 16) | (a << 24),
+        .bgra8 => b | (gr << 8) | (r << 16) | (a << 24),
+        .rg8 => r | (gr << 8),
         .r8 => r,
         else => unreachable,
     };

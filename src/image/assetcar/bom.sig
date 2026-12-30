@@ -36,11 +36,11 @@ pub const Error = error{
 };
 
 pub fn be32(b: []const u8, off: usize) u32 {
-    return @as(u32, b[off]) << 24 | @as(u32, b[off + 1]) << 16 | @as(u32, b[off + 2]) << 8 | @as(u32, b[off + 3]);
+    return (@as(u32, b[off]) << 24) | (@as(u32, b[off + 1]) << 16) | (@as(u32, b[off + 2]) << 8) | @as(u32, b[off + 3]);
 }
 
 pub fn be16(b: []const u8, off: usize) u16 {
-    return @as(u16, b[off]) << 8 | @as(u16, b[off + 1]);
+    return (@as(u16, b[off]) << 8) | @as(u16, b[off + 1]);
 }
 
 /// Byte-wise three-way compare: <0, 0, >0.

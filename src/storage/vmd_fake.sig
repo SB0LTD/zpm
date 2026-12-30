@@ -53,7 +53,7 @@ pub const Tree = struct {
             n.regs[0] = n.id;
             n.regs[1] = 0x0010_0000;
             n.regs[2] = (if (n.is_bridge) 0x060400 else n.class) << 8;
-            n.regs[3] = (@as(u32, if (n.is_bridge) 1 else 0) | @as(u32, if (n.multi) 0x80 else 0)) << 16 | 0x10;
+            n.regs[3] = ((@as(u32, if (n.is_bridge) 1 else 0) | @as(u32, if (n.multi) 0x80 else 0)) << 16) | 0x10;
             n.regs[0x34 / 4] = 0x40;
             n.regs[0x40 / 4] = 0x0003_6001; // power management, then PCI Express
             n.regs[0x44 / 4] = if (n.asleep) 0x8003 else 0;
@@ -83,14 +83,14 @@ pub const Tree = struct {
     }
 
     pub fn first(t: *const Tree) u32 {
-        return switch (t.vmconfig >> 8 & 3) {
+        return switch ((t.vmconfig >> 8) & 3) {
             0 => 0,
             1 => 0x80,
             else => 0xe0,
         };
     }
     fn rootBus(t: *const Tree, n: *const Node) u32 {
-        return if (t.vmconfig >> 8 & 3 == 3) t.ranges[n.root] & 0xff else t.first();
+        return if ((t.vmconfig >> 8) & 3 == 3) t.ranges[n.root] & 0xff else t.first();
     }
 
     fn awake(n: *const Node) bool {
@@ -104,23 +104,23 @@ pub const Tree = struct {
         const above = t.busOf(b) orelse return null;
         if (!awake(b)) return null;
         const v = b.regs[0x18 / 4];
-        const secondary = v >> 8 & 0xff;
-        const subordinate = v >> 16 & 0xff;
+        const secondary = (v >> 8) & 0xff;
+        const subordinate = (v >> 16) & 0xff;
         if (secondary <= above or subordinate < secondary) return null;
         // Each bridge above must pass this bus on.
         var up = b;
         while (up.parent) |q| {
             up = &t.nodes[q];
             const w = up.regs[0x18 / 4];
-            if (secondary < w >> 8 & 0xff or secondary > w >> 16 & 0xff) return null;
+            if (secondary < (w >> 8) & 0xff or secondary > (w >> 16) & 0xff) return null;
         }
         return secondary;
     }
 
     fn find(t: *Tree, at: u32) ?*Node {
         const bus = (at >> 20) + t.first();
-        const dev = at >> 15 & 31;
-        const func = at >> 12 & 7;
+        const dev = (at >> 15) & 31;
+        const func = (at >> 12) & 7;
         var hit: ?*Node = null;
         for (t.nodes) |*n| {
             if (n.dev != dev or n.func != func) continue;
@@ -213,7 +213,7 @@ pub const Tree = struct {
                     t.fault("an I/O BAR touched", at);
                 } else {
                     const size = n.bars[i].size;
-                    new = if (size == 0) 0 else new & ~(size - 1) & 0xffff_fff0 | @as(u32, if (n.bars[i].wide) 4 else 0);
+                    new = if (size == 0) 0 else (new & ~(size - 1) & 0xffff_fff0) | @as(u32, if (n.bars[i].wide) 4 else 0);
                 }
             },
             0x30 / 4 => if (!n.is_bridge) t.fault("an expansion ROM touched", at), // (a bridge: upper I/O)
@@ -235,7 +235,7 @@ pub const Tree = struct {
                 const b = &t.nodes[p];
                 const w = b.regs[0x20 / 4];
                 const from = @as(u64, w & 0xfff0) << 16;
-                const to = @as(u64, w >> 16 & 0xfff0) << 16 | 0xfffff;
+                const to = (@as(u64, (w >> 16) & 0xfff0) << 16) | 0xfffff;
                 if (b.regs[1] & 2 == 0 or address < from or address > to) break false;
                 up = b.parent;
             } else true;

@@ -226,7 +226,7 @@ pub const Gpu = struct {
     }
 
     fn clockAt(c: []const u32, i: usize) u64 {
-        return @as(u64, c[2 * i + 1]) << 32 | c[2 * i];
+        return (@as(u64, c[2 * i + 1]) << 32) | c[2 * i];
     }
 
     fn ns(g: *const Gpu, ticks: u64) u64 {

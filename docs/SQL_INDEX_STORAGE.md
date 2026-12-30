@@ -72,6 +72,16 @@ of half-full nodes, so it never runs out while the entries fit):
 | 8,192 (RAMSQL default) | 289,344 |
 | 1,048,576 | 36,910,368 |
 
+**Runs outside the bank arena.** `BankPolicy.page_words` (0: off) keeps large
+runs out of the plan. `tableBankWords` then counts at most `page_words` of
+index runs per table, a run block of at least that size comes from the slot's
+row arenas when an index is created, and a bank block the arena has no room
+for (the second copy CREATE INDEX or a table move needs) comes from there
+too. Each block returns to where it came from. A refused block is
+VersionCapacity (53200) for that statement, which changes nothing. A plan for
+a table of 32 million versions with eight possible indexes counted 282 bytes
+per row for runs nobody had asked for.
+
 RAMSQL's default plan with four bound indexes per table is 92,129,280
 bytes (84,967,424 with hash-only runs). Inline storage sizes each run the
 same way from `index_entries`: the sql-storage suite reports

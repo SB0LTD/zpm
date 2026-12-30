@@ -126,7 +126,7 @@ const Bits = struct {
         if (v) b.set(u) else b.w[u >> 6] &= ~(@as(u64, 1) << @intCast(u & 63));
     }
     fn isSet(b: *const Bits, u: usize) bool {
-        return b.w[u >> 6] >> @intCast(u & 63) & 1 != 0;
+        return (b.w[u >> 6] >> @intCast(u & 63)) & 1 != 0;
     }
     fn setUnion(b: *Bits, o: Bits) void {
         for (&b.w, o.w) |*x, y| x.* |= y;

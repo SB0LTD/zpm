@@ -103,7 +103,7 @@ fn say(comptime fmt: []const u8, a: anytype) void {
 // ── Versions, limits and the lists the driver reports ──────────────────────
 
 pub fn makeVersion(major: u32, minor: u32, patch: u32) u32 {
-    return major << 22 | minor << 12 | patch;
+    return (major << 22) | (minor << 12) | patch;
 }
 pub const INSTANCE_VERSION = makeVersion(1, 1, 0);
 pub const DEVICE_VERSION = makeVersion(1, 1, 0);
@@ -238,7 +238,7 @@ const Hdr = extern struct { loader: usize };
 const Tag = enum(u8) { memory = 1, buffer, set_layout, pipeline_layout, pool, set, shader, pipeline, cmd_pool, fence, semaphore, cache, image, view, sampler, render_pass, framebuffer, gpipe, template, swapchain, query_pool };
 
 fn handle(tag: Tag, i: u32) u64 {
-    return @as(u64, @intFromEnum(tag)) << 48 | (@as(u64, i) + 1);
+    return (@as(u64, @intFromEnum(tag)) << 48) | (@as(u64, i) + 1);
 }
 fn unhandle(tag: Tag, h: u64) ?u32 {
     if (h >> 48 != @intFromEnum(tag)) return null;
@@ -332,7 +332,7 @@ fn Bitmap(comptime n: usize) type {
         bits: [n / 64]u64 = [_]u64{0} ** (n / 64),
         const Self = @This();
         fn get(s: *const Self, i: usize) bool {
-            return s.bits[i / 64] >> @intCast(i % 64) & 1 != 0;
+            return (s.bits[i / 64] >> @intCast(i % 64)) & 1 != 0;
         }
         fn put(s: *Self, i: usize, v: bool) void {
             const m = @as(u64, 1) << @intCast(i % 64);
@@ -2489,9 +2489,9 @@ const Exec = struct {
                 params[2 * i + 1] = @intCast(@min(im.slice(lv) * depth, 0xffff_ffff));
                 params[w0] = im.pitch(lv);
                 params[w0 + 1] = @intCast(@min(im.slice(lv), 0xffff_ffff));
-                params[w0 + 2] = im.lw(lv) | im.lh(lv) << 16;
+                params[w0 + 2] = im.lw(lv) | (im.lh(lv) << 16);
                 params[w0 + 3] = depth;
-                if (p.writes >> @intCast(i) & 1 != 0) e.markDirty(im.mem);
+                if ((p.writes >> @intCast(i)) & 1 != 0) e.markDirty(im.mem);
                 continue;
             }
             const pl = e.place(d.buf) orelse continue;
@@ -2501,7 +2501,7 @@ const Exec = struct {
             bufs[i] = T.memories[pl.mem].buf;
             params[2 * i] = @truncate(off);
             params[2 * i + 1] = @intCast(@min(range, 0xffff_ffff));
-            if (p.writes >> @intCast(i) & 1 != 0) e.markDirty(pl.mem);
+            if ((p.writes >> @intCast(i)) & 1 != 0) e.markDirty(pl.mem);
         }
         // sampled images: each slot's image memory bound, its descriptor
         // (texture.sig's) in staging words bound after the buffers
@@ -2769,7 +2769,7 @@ const Exec = struct {
     }
 
     fn sayOnce(e: *Exec, bit: u5, comptime fmt: []const u8, a: anytype) void {
-        if (e.gfx.said >> bit & 1 != 0) return;
+        if ((e.gfx.said >> bit) & 1 != 0) return;
         e.gfx.said |= @as(u32, 1) << bit;
         say(fmt, a);
     }
@@ -2803,7 +2803,7 @@ const Exec = struct {
             .stencil => {
                 const s = as(StencilSet, body);
                 for (0..2) |f| {
-                    if (s.faces >> @intCast(f) & 1 == 0) continue;
+                    if ((s.faces >> @intCast(f)) & 1 == 0) continue;
                     switch (s.what) {
                         0 => gx.sref[f] = @truncate(s.value),
                         1 => gx.scmask[f] = @truncate(s.value),
@@ -2925,7 +2925,7 @@ const Exec = struct {
             // (multiview: the views' layers only)
             if (rp.view_mask != 0) {
                 for (0..32) |vw| {
-                    if (rp.view_mask >> @intCast(vw) & 1 != 0) e.clearAtt(@intCast(a), aspects, b.clears[a], b.x, b.y, b.w, b.h, @intCast(vw), 1);
+                    if ((rp.view_mask >> @intCast(vw)) & 1 != 0) e.clearAtt(@intCast(a), aspects, b.clears[a], b.x, b.y, b.w, b.h, @intCast(vw), 1);
                 }
             } else e.clearAtt(@intCast(a), aspects, b.clears[a], b.x, b.y, b.w, b.h, 0, fb.layers);
         }
@@ -3032,7 +3032,7 @@ const Exec = struct {
         const mask = T.render_passes[gx.rp].view_mask;
         if (mask == 0) return e.drawView(dc, 0);
         for (0..32) |v| {
-            if (mask >> @intCast(v) & 1 != 0) e.drawView(dc, @intCast(v));
+            if ((mask >> @intCast(v)) & 1 != 0) e.drawView(dc, @intCast(v));
         }
     }
 
@@ -3078,7 +3078,7 @@ const Exec = struct {
                 d.buffers[j] = &bimg[j];
                 words[W_VIEWS + 2 * j] = @truncate(im.at(lv, if (im.ty == 2) 0 else v.base_layer));
                 words[W_VIEWS + 2 * j + 1] = @intCast(@min(im.slice(lv) * depth, 0xffff_ffff));
-                words[W_IMAGES + 4 * j ..][0..4].* = .{ im.pitch(lv), @intCast(@min(im.slice(lv), 0xffff_ffff)), im.lw(lv) | im.lh(lv) << 16, depth };
+                words[W_IMAGES + 4 * j ..][0..4].* = .{ im.pitch(lv), @intCast(@min(im.slice(lv), 0xffff_ffff)), im.lw(lv) | (im.lh(lv) << 16), depth };
                 e.markDirty(im.mem);
                 continue;
             }
@@ -3261,7 +3261,7 @@ const Exec = struct {
     /// The transfer kernel's mode and texel bytes for one aspect between a
     /// buffer and an image (to_image: the buffer is the source).
     fn aspectMode(fi: *const format.Info, aspect: u32, to_image: bool) struct { mode: XMode, buf: u32, img: u32, fmt: u32 = 0 } {
-        if (fi.wide != .none) return .{ .mode = if (to_image) .widen else .narrow, .buf = fi.app_bytes, .img = fi.bytes, .fmt = @as(u32, @intFromEnum(fi.wide)) | @as(u32, fi.wcomps) << 8 };
+        if (fi.wide != .none) return .{ .mode = if (to_image) .widen else .narrow, .buf = fi.app_bytes, .img = fi.bytes, .fmt = @as(u32, @intFromEnum(fi.wide)) | (@as(u32, fi.wcomps) << 8) };
         if (aspect & format.ASPECT_STENCIL != 0 and aspect & format.ASPECT_DEPTH == 0 and fi.aspects & format.ASPECT_STENCIL != 0) {
             return .{ .mode = if (to_image) .s8_in else .s8_out, .buf = 1, .img = 4 };
         }
@@ -4719,7 +4719,7 @@ fn makeGPipe(di: u32, pi: u32, ci: *const abi.GraphicsPipelineCreateInfo) Result
     p.n_var = @max(p.n_color, 1);
     var top: u8 = 0;
     for (0..raster.MAX_ATTRS) |a| {
-        if (p.res.attrs >> @intCast(a) & 1 != 0) top = @intCast(a + 1);
+        if ((p.res.attrs >> @intCast(a)) & 1 != 0) top = @intCast(a + 1);
     }
     for (0..p.n_var) |v| {
         p.emit[v] = .{ .pipe = pi, .loc = if (p.n_color == 0) NONE else @intCast(v) };
@@ -4892,7 +4892,7 @@ fn emitFragment(ctx: ?*const anyopaque, k: *kir.Kernel, fio: *raster.FragmentIO)
     io.odd_x = fio.odd_x;
     io.odd_y = fio.odd_y;
     io.color_loc = em.loc;
-    io.srgb = em.loc != NONE and em.loc < 32 and p.srgb >> @intCast(em.loc) & 1 != 0;
+    io.srgb = em.loc != NONE and em.loc < 32 and (p.srgb >> @intCast(em.loc)) & 1 != 0;
     var res = p.res;
     if (!emitStage(p, .fragment, k, &io, &res)) {
         if (k.err == null) k.err = error.BadOperand;
@@ -5111,14 +5111,14 @@ fn colorWords(fi: *const format.Info, cv: abi.ClearColorValue) [4]u32 {
             };
             const b = [4]u32{ unorm(c[0], 255), unorm(c[1], 255), unorm(c[2], 255), unorm(c[3], 255) };
             w[0] = switch (fi.fmt) {
-                .bgra8 => b[2] | b[1] << 8 | b[0] << 16 | b[3] << 24,
+                .bgra8 => b[2] | (b[1] << 8) | (b[0] << 16) | (b[3] << 24),
                 .r8 => b[0],
-                .rg8 => b[0] | b[1] << 8,
-                else => b[0] | b[1] << 8 | b[2] << 16 | b[3] << 24,
+                .rg8 => b[0] | (b[1] << 8),
+                else => b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24),
             };
         },
         .r16 => w[0] = unorm(cv.float32[0], 65535),
-        .rg16 => w[0] = unorm(cv.float32[0], 65535) | unorm(cv.float32[1], 65535) << 16,
+        .rg16 => w[0] = unorm(cv.float32[0], 65535) | (unorm(cv.float32[1], 65535) << 16),
         else => w = cv.uint32,
     }
     return w;
@@ -5130,7 +5130,7 @@ fn keepOf(f: engine.Format, mask: u32) u32 {
     const at: [4]u5 = if (f == .bgra8) .{ 16, 8, 0, 24 } else .{ 0, 8, 16, 24 };
     var keep: u32 = 0;
     for (0..4) |c| {
-        if (mask >> @intCast(c) & 1 == 0) keep |= @as(u32, 0xff) << at[c];
+        if ((mask >> @intCast(c)) & 1 == 0) keep |= @as(u32, 0xff) << at[c];
     }
     return keep;
 }

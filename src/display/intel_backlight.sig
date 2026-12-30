@@ -221,7 +221,7 @@ pub const Panel = struct {
 
     pub fn level(p: Panel) u32 {
         if (p.caps[2] & 4 == 0) return p.now[2];
-        return @as(u32, p.now[2]) << 8 | p.now[3];
+        return (@as(u32, p.now[2]) << 8) | p.now[3];
     }
 };
 
@@ -424,7 +424,7 @@ pub fn Backlight(comptime Io: type) type {
             if (ctl == 0xffff_ffff or ctl & ENABLE == 0) return false;
             if (d.pch == .spt) {
                 if (period >> 16 != d.max) return false;
-                const both = d.max << 16 | v;
+                const both = (d.max << 16) | v;
                 d.wr(d.at(Reg.pwm_period), both);
                 return d.rd(d.at(Reg.pwm_period)) == both;
             }
@@ -463,7 +463,7 @@ pub fn Backlight(comptime Io: type) type {
             const ours = try d.powerAux();
             defer if (ours) d.wr(Reg.aux_well, d.rd(Reg.aux_well) & ~@as(u32, 2));
             var message: [20]u8 = @splat(0);
-            message[0] = command << 4 | @as(u8, @intCast(address >> 16));
+            message[0] = (command << 4) | @as(u8, @intCast(address >> 16));
             message[1] = @truncate(address >> 8);
             message[2] = @truncate(address);
             message[3] = @intCast(size - 1);
@@ -543,14 +543,14 @@ pub fn Backlight(comptime Io: type) type {
             // The longest time-out, 32 sync pulses, 8 for a fast wake (PRM:
             // the field is always 7); the old results cleared.
             const size: u32 = @intCast(message.len);
-            d.wr(Reg.aux_ctl, ENABLE | DONE | TIMED_OUT | RECEIVE_ERROR | 3 << 26 | size << 20 | 7 << 5 | 31);
+            d.wr(Reg.aux_ctl, ENABLE | DONE | TIMED_OUT | RECEIVE_ERROR | (3 << 26) | (size << 20) | (7 << 5) | 31);
             const s = d.settled(10_000) orelse return error.Busy;
             d.aux_status = s;
             d.wr(Reg.aux_ctl, (s & ~ENABLE) | DONE | TIMED_OUT | RECEIVE_ERROR);
             if (s & TIMED_OUT != 0) return error.Timeout;
             if (s & RECEIVE_ERROR != 0) return error.Receive;
             if (s & DONE == 0) return error.Timeout;
-            const got = s >> 20 & 0x1f;
+            const got = (s >> 20) & 0x1f;
             if (got == 0 or got > 20) return error.BadReply;
             i = 0;
             while (i < got) : (i += 4) {

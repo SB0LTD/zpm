@@ -226,6 +226,7 @@ const std = @import("std");
 const types = @import("types.sig");
 const index_catalog = @import("index_catalog.sig");
 const collation_module = @import("collation.sig");
+const information_schema = @import("information_schema.sig");
 const storage = @import("storage.sig");
 const numeric = @import("numeric.sig");
 const temporal = @import("temporal.sig");
@@ -245,6 +246,7 @@ const LargePages = @import("large_object_pages.sig");
 const text_search = @import("text_search.sig");
 const value_heap = @import("value_heap.sig");
 const value_store = @import("value_store.sig");
+const compression_store = @import("compression_store.sig");
 const Error = types.Error;
 
 fn std_zero(bytes: []const u8) bool {
@@ -596,6 +598,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
             for (again.buffer[0..again.used], bytes) |left, right| if (left != right) return error.UnreplayableValue;
         }
 
+        /// Inner tag bit of value tag 51: a compressed value.
+        const packed_flag: u8 = 0x80;
+
         /// Value tag 51 (value-heap lane): inner tag, u32 length, bytes.
         fn encodeOutOfLine(writer: *Writer, inner: u8, bytes: []const u8) Error!void {
             if (bytes.len > 0xffff_ffff) return error.TransactionLogCapacity;
@@ -636,7 +641,16 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     // Never stored: a value the heap does not hold is not logged.
                     else => return error.TextCapacity,
                 };
-                if (inner != 0) return encodeOutOfLine(writer, inner, bytes);
+                if (inner != 0) {
+                    // A compressed value (compression_store.sig): bit 7, and
+                    // the zero bytes that end it.
+                    const padding = V.packedMark(cell) orelse return encodeOutOfLine(writer, inner, bytes);
+                    try writer.int(u8, 51);
+                    try writer.int(u8, inner | packed_flag);
+                    try writer.int(u16, @intCast(padding));
+                    try writer.int(u32, @intCast(bytes.len));
+                    return writer.bytes(bytes);
+                }
             }
             switch (cell.*) {
                 .null_value => try writer.int(u8, 0),
@@ -1488,7 +1502,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
 
             fn position(self: *const PageOverlay, key: LargePages.Key) Error!usize {
                 const id = key.rowId();
-                var at: usize = @intCast((id *% 0x9e3779b97f4a7c15 ^ (id >> 29)) % cap);
+                var at: usize = @intCast(((id *% 0x9e3779b97f4a7c15) ^ (id >> 29)) % cap);
                 for (0..cap) |_| {
                     if (self.items[at].key == 0 or self.items[at].key == id) return at;
                     at = (at + 1) % cap;
@@ -2029,8 +2043,15 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const keys: [*]KeyEntry = @ptrCast(@alignCast(bytes.ptr + keys_at));
             scratch.rows = rows[0..capacity];
             scratch.keys = keys[0..capacity];
-            @memset(scratch.rows, .{});
-            @memset(scratch.keys, .{});
+            // An entry counts only with the running epoch, so clearing its
+            // epoch is enough; memory that is zero already is not written,
+            // so fresh pages stay unbacked until a record needs them.
+            for (scratch.rows) |*entry| if (entry.epoch != 0) {
+                entry.* = .{};
+            };
+            for (scratch.keys) |*entry| if (entry.epoch != 0) {
+                entry.* = .{};
+            };
             scratch.epoch = 0;
         }
 
@@ -2312,6 +2333,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if (negative == 1 and limbs.len == 0) return error.InvalidChangeRecord;
                 return .{ .numeric = out };
             }
+            if (inner & packed_flag != 0) return decodePacked(reader, inner & ~packed_flag);
             const len: usize = try reader.int(u32);
             if (inner != 3 and inner != 11 and inner != 12 and inner != 14 and inner != 27 and inner != 28 and inner != 29 and inner != 41) return error.InvalidChangeRecord;
             const bytes = try reader.take(len);
@@ -2342,6 +2364,33 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 },
                 else => .{ .xml = text },
             };
+        }
+
+        /// A compressed value of value tag 51: its header is checked here,
+        /// its data when it is read. The cell carries the packed mark until
+        /// the value is in the heap.
+        fn decodePacked(reader: *Reader, inner: u8) Error!V.Cell {
+            const compression = @import("compression.sig");
+            const padding: usize = try reader.int(u16);
+            const len: usize = try reader.int(u32);
+            const bytes = try reader.take(len);
+            if (padding >= len or padding > value_heap.max_padding) return error.InvalidChangeRecord;
+            const head = compression.header(bytes[0 .. len - padding]) catch return error.InvalidChangeRecord;
+            // A build that keeps longer values in the cell cannot tell a
+            // compressed one there.
+            if (comptime config.text_bytes < V.packed_mark_end) return error.ChangeRecordConflict;
+            if (len <= config.text_bytes or head.raw_len > config.max_value_bytes) return error.ChangeRecordConflict;
+            const text = V.Text.fromValueBytes(bytes);
+            var cell: V.Cell = switch (inner) {
+                3 => .{ .text = text },
+                11 => .{ .jsonb = text },
+                12 => .{ .bpchar = text },
+                14 => .{ .bytea = text },
+                27 => .{ .xml = text },
+                else => return error.InvalidChangeRecord,
+            };
+            V.markPacked(&cell, padding);
+            return cell;
         }
 
         /// The replaying database's statement scratch (value-heap lane):
@@ -2380,6 +2429,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             if (db.value_heap.owns(bytes)) return cell;
             const out = db.value_heap.takeReserved(bytes.len) orelse return error.ChangeRecordConflict;
             @memcpy(out, bytes);
+            if (V.packedMark(&cell)) |padding| db.value_heap.setPacked(out, padding);
             return V.relocated(&cell, out);
         }
 
@@ -3247,7 +3297,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     }
                     if (flags & 4 != 0) {
                         column.domain = try reader.int(u32);
-                        if (column.domain < first_oid) return error.InvalidChangeRecord;
+                        if (column.domain < first_oid and !information_schema.domainTypeOid(column.domain)) return error.InvalidChangeRecord;
                     }
                 }
                 if (!any and version == column_extension_format_version) return error.InvalidChangeRecord;
@@ -3556,9 +3606,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const base_sequence = if (comptime base_image) image.op == .create_sequence else false;
             if (comptime base_image) {
                 const required: usize = if (base_sequence) 2 else 1;
-                // A view definition may carry its options op (115 / 125).
-                const view_options = image.full and image.op == .create_table and count == 2;
-                if (count == 0 or count > config.tx_writes or (image.op != .insert and count != required and !view_options))
+                // A definition may carry its options op: a view's (115 /
+                // 125), or a table's settings (157).
+                const options = image.op == .create_table and count == 2;
+                if (count == 0 or count > config.tx_writes or (image.op != .insert and count != required and !options))
                     return error.InvalidChangeRecord;
             }
             // An unbound external overlay validates nothing (capacity lane).
@@ -3660,9 +3711,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             tag == @intFromEnum(Op.create_scoped_serial_sequence));
                     const private_schema = image.with_schemas and required == .create_schema and tag == @intFromEnum(Op.create_private_schema);
                     const owned_schema = image.full and required == .create_schema and tag == @intFromEnum(Op.create_owned_schema);
-                    if (image.full and image.op == .create_table and part == 1) {
-                        // Only the definition's own view options follow it.
-                        if (tag != @intFromEnum(Op.view_check_option) and tag != @intFromEnum(Op.view_options) and tag != @intFromEnum(Op.table_options)) return error.InvalidChangeRecord;
+                    if (image.op == .create_table and part == 1) {
+                        // Only the definition's own options follow it. A
+                        // compact image has no views; up to 0.5.1 it was
+                        // written for tables with settings too.
+                        const view = tag == @intFromEnum(Op.view_check_option) or tag == @intFromEnum(Op.view_options);
+                        if (tag != @intFromEnum(Op.table_options) and !(image.full and view)) return error.InvalidChangeRecord;
                     } else if (tag != @intFromEnum(required) and !cached_definition and !scoped_sequence and !private_schema and !owned_schema) return error.InvalidChangeRecord;
                 }
                 switch (tag) {
@@ -4422,6 +4476,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
             }
             try resolveDefaultOids(&definition, table.columns[0..table.column_count], sources[0..definition.count], &db.next_default_oid);
             const old_count = table.column_count;
+            // Compressed values: the columns new keys read take their plain
+            // ones, the others go on (compression_store.sig).
+            const Packing = compression_store.Store(config);
+            try Packing.restoreKeys(db, table, definition.columns[0..definition.count], &sources, definition.constraints[0..definition.constraint_count], &definition.extras);
+            Packing.carry(definition.columns[0..definition.count], table, &sources);
             if (!S.indexFits(table, definition.extras.index_count, 0)) return error.ChangeRecordConflict;
             // Existing rows must fit every ordered index entry
             // (a replica with a smaller index_key_bytes).

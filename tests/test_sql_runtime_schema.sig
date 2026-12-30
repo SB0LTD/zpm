@@ -292,7 +292,7 @@ fn body() !void {
     const per_column = (wide_words - narrow_words) * 8 / (max_columns - 2);
     report("schema: image {d} bytes for 4096 tables (static definitions at 64 tables {d}); narrow table {d} bytes, 1600-column table {d} bytes, {d} bytes per column; catalog relations {d} bytes",
         .{ @sizeOf(Db), @sizeOf(StaticDb), narrow_words * 8, wide_words * 8, per_column, wide_usage.catalog_bytes });
-    try check(narrow_words * 8 < 8192 and wide_words < Db.schemaArenaWords(.{ .tables = 1, .columns = max_columns }) catch unreachable);
+    try check(narrow_words * 8 < 8192 and wide_words < (Db.schemaArenaWords(.{ .tables = 1, .columns = max_columns }) catch unreachable));
     // A view's stored text lives in its definition block too.
     try run("CREATE VIEW nview AS SELECT id, v FROM n1 WHERE v >= 0");
     try check(std.mem.endsWith(u8, viewText("nview"), "WHERE v >= 0"));

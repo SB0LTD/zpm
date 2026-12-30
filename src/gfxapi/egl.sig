@@ -2260,7 +2260,7 @@ pub fn createImage(comptime T: type, handle: ?*anyopaque, ctx: ?*anyopaque, targ
     // so, sampled here where the decoder wrote them). Any other: BAD_MATCH.
     var layout: blocklinear.Layout = .{};
     if (mod_lo) |lo| {
-        const m = @as(u64, mod_hi.?) << 32 | lo;
+        const m = (@as(u64, mod_hi.?) << 32) | lo;
         if (m != MOD_INVALID) layout = blocklinear.parseModifier(m) orelse return fail(?*EImage, BAD_MATCH, null);
     }
     return importImage(d, fd, width, height, code, pitch, offset, layout);

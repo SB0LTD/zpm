@@ -27,8 +27,8 @@ the initial greeting; TDS `begin` returns zero; PostgreSQL waits for startup.
 `Session.responseCapacity()` is the conservative output capacity required
 before accepting a request. Too-small output is rejected before executing a
 mutation. PostgreSQL bounds packets at 16 KiB, SQL at 4 KiB, parameters at 32,
-and statements/portals at eight each. MySQL/TDS request storage is bounded at
-64 KiB. Oversized/malformed input fails explicitly. A PostgreSQL session keeps
+and statements/portals at eight each. MySQL request storage is bounded at
+64 KiB, TDS at 256 KiB (one statement with its values: 64 KiB). Oversized/malformed input fails explicitly. A PostgreSQL session keeps
 one materialized suspended result at a time; conflicting portal execution is
 rejected rather than overwriting it.
 
@@ -44,21 +44,44 @@ standard_conforming_strings and TimeZone at startup, and every changed value
 before ReadyForQuery (`Connection.takeParameterChanges`). The store resolves
 TimeZone through the caller's `zone_provider` (TZif bytes it owns), built-in
 UTC or POSIX TZ strings, and supplies statement/transaction timestamps from
-`wall_clock`. MySQL and TDS sessions return the step 3.2 types as text columns
-(`Result.textify`).
+`wall_clock`. MySQL and TDS send every step 3.2 type that MySQL or SQL Server has as
+that type; the others are text columns (`Result.textify`).
 COPY FROM STDIN / TO STDOUT (text, csv, binary) runs over the simple query
 protocol only (extended-protocol COPY is 0A000): `pg_copy.sig` frames rows,
 CopyData bodies are streamed (not bounded by the packet limit), a row is at
 most `copy_line_bytes`, and a row whose key is held by a live inserter parks
 the COPY like a blocked statement (`Reply.blocked` with the bytes consumed
 through that row). Errors discard the remaining CopyData as PostgreSQL does.
-MySQL supports protocol 10, COM_QUERY, PING, INIT_DB and text results; COM_STMT
-binary preparation is not implemented. TDS 7.2–7.4 supports PRELOGIN/LOGIN7,
-SQL_BATCH, typed nullable values, packet fragmentation, transaction-manager
-messages and bounded `sp_executesql` RPC with integer/boolean/NVARCHAR/NULL
-parameters. RPC substitution validates the entire request first and respects
-quoted strings, identifiers and comments. Other RPC and unsupported data types
-return errors.
+MySQL supports protocol 10 with multi-statements, binary prepared statements
+(all COM_STMT commands, long data, read-only cursors), true column metadata
+(`Connection.columnOrigins`), CLIENT_DEPRECATE_EOF, FOUND_ROWS and SESSION_TRACK,
+CHANGE_USER, RESET_CONNECTION, FIELD_LIST, STATISTICS, SET_OPTION and KILL (through
+`Session.configureConnection`). It has no compression and refuses LOAD DATA LOCAL.
+A reply with `written` bytes and `consumed` 0 is one part of a longer answer: send it
+and deliver the same packet again (`continuingResponse()`). A packet above
+`max_request_bytes` is dropped and answered with error 1153; the connection goes on.
+TDS 7.2–7.4 and 8.0 (`tds.sig` and
+`tds_*.sig`) support PRELOGIN/LOGIN7, SQL_BATCH, `sp_executesql`, the
+`sp_prepare` and `sp_cursor` families, the two describe procedures, output
+parameters, every scalar parameter type, transaction-manager messages, bulk
+load, connection reset and Attention. An answer comes in parts: while
+`Session.continuing()`, call `handle` again when its output has room, also
+without input. The owner that sees an Attention behind a running request calls
+`noteAttention()` and `Connection.requestCancel()`. RPC values are read
+completely before anything runs; substitution respects quoted strings,
+identifiers and comments. Table-valued parameters, CLR types, MARS and
+distributed transactions return errors. Browse mode, server cursors and
+descriptions name base tables, keys, identity and computed columns from
+`Connection.columnOrigins`; a plain SELECT does not ask for them.
+
+A connection with a T-SQL front end declares `runs_tsql = true` and
+`TsqlRunner`. The session then hands it batches, `sp_executesql` and prepared
+statements and procedure calls (`start`, `declare`), writes its events (`next`,
+`moreRows`) as tokens and returns OUTPUT parameters from its variables
+(`parameterAt`). Descriptions and server cursors ask it for a preview and use
+the statement it gives, so no T-SQL reaches the engine as it was written. The
+runner's texts and values lie in the session's RPC buffers while it runs
+(`frontBuffers`). `execute` and `describe` take the engine's SQL either way.
 
 These are bounded compatibility subsets, not complete SQL dialect or catalog
 implementations. PostgreSQL optionally enforces SCRAM-SHA-256: import `scram`,

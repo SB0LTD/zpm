@@ -419,7 +419,7 @@ fn pointScene(e: *engine.Engine, ns: usize, out: []u32) !void {
                         return n + (n & 1);
                     }
                 }.f_;
-                want = 0xff00_0000 | b8(t_) << 8 | b8(s);
+                want = 0xff00_0000 | (b8(t_) << 8) | b8(s);
             }
             const got = px[y * W + x];
             if (got != want) {

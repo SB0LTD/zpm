@@ -235,8 +235,8 @@ test "draws: the words of each, the registers a modifier names, what is refused"
     // The first vertex and instance into user registers: slots 3 and 5 of
     // the vertex stage (0x8C on), and of stage 3 (0x10C on).
     cb = CommandBuffer.over(&mem);
-    _ = sceAgcDcbDrawIndexIndirect(&cb, 0, 1 | 4 | 3 << 9 | 5 << 19);
-    _ = sceAgcDcbDrawIndexIndirect(&cb, 0, 1 | 3 << 29);
+    _ = sceAgcDcbDrawIndexIndirect(&cb, 0, 1 | 4 | (3 << 9) | (5 << 19));
+    _ = sceAgcDcbDrawIndexIndirect(&cb, 0, 1 | (3 << 29));
     try testing.expectEqualSlices(u32, &.{ 0x8F, 0x91 }, mem[2..4]);
     try testing.expectEqualSlices(u32, &.{ 0x10C, 0x280 }, mem[7..9]);
     // A modifier past 33 bits, an index address of 0, an offset not in
@@ -272,7 +272,7 @@ test "draws of several records, bracketed by tags" {
     try testing.expectEqual(@as(Out, null), sceAgcDcbDrawIndirectMulti(&cb, 0, 1, 5, 0, 16, 0));
     try testing.expectEqual(@as(Out, null), sceAgcDcbDrawIndirectMulti(&cb, 0, 3, 5, ca, 16, 0));
     cb = CommandBuffer.over(&mem);
-    _ = sceAgcDcbDrawIndirectMulti(&cb, 0, 2, 5, 0, 16, 8 | 0x10 | 7 << 24);
+    _ = sceAgcDcbDrawIndirectMulti(&cb, 0, 2, 5, 0, 16, 8 | 0x10 | (7 << 24));
     try testing.expectEqual(@as(u32, 0x8000_0000 | 0x0800_0000 | 0x93), mem[7]);
     try testing.expectEqual(@as(usize, 16), cb.written().len);
 

@@ -106,7 +106,7 @@ fn isBlank(b: []const u8) bool {
 }
 /// Printable, whatever the language (a file may be UTF-8).
 pub fn isText(b: []const u8) bool {
-    for (b) |c| if (c < ' ' and !std.ascii.isWhitespace(c) or c == 0x7f) return false;
+    for (b) |c| if ((c < ' ' and !std.ascii.isWhitespace(c)) or c == 0x7f) return false;
     return true;
 }
 

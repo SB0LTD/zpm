@@ -692,6 +692,99 @@ fn queryLane18() !void {
     try db.execute("DROP TABLE ag18", &result);
 }
 
+/// UPDATE ... FROM and DELETE ... USING whose RETURNING reads the source,
+/// at the top and in WITH, and joined by the target's ctid.
+fn returnedSources() !void {
+    try db.execute("CREATE TABLE rs_t (k text PRIMARY KEY, v int)", &result);
+    try db.execute("CREATE TABLE rs_e (k text, w int)", &result);
+    try db.execute("INSERT INTO rs_t VALUES ('a', 100), ('b', 200)", &result);
+    try db.execute("INSERT INTO rs_e VALUES ('a', 1), ('b', 2)", &result);
+    try rows("UPDATE rs_t t SET v = s.w + 1 FROM (SELECT ctid AS c, w FROM rs_e) s WHERE t.ctid = s.c RETURNING t.k, t.v, s.w, t.ctid, old.ctid", &.{ "a|2|1|(0,3)|(0,1)", "b|3|2|(0,4)|(0,2)" });
+    try rows("WITH u AS (UPDATE rs_t t SET v = 7 FROM rs_e e WHERE e.k = t.k RETURNING t.k, e.w, old.v, new.v AS n) SELECT * FROM u ORDER BY 1", &.{ "a|1|2|7", "b|2|3|7" });
+    try rows("WITH s AS (SELECT t.ctid AS c, e.w FROM rs_t t JOIN rs_e e USING (k)), u AS (UPDATE rs_t t SET v = s.w FROM s WHERE t.ctid = s.c RETURNING t.*, s.w) SELECT * FROM u ORDER BY 1", &.{ "a|1|1", "b|2|2" });
+    try rows("WITH u AS (UPDATE rs_t t SET v = 8 FROM rs_e e WHERE e.k = t.k RETURNING t.k, e.w), d AS (DELETE FROM rs_e e USING rs_t t WHERE t.k = e.k RETURNING e.k, t.v) SELECT * FROM u JOIN d USING (k) ORDER BY 1", &.{ "a|1|1", "b|2|2" });
+    try rows("SELECT (SELECT count(*) FROM rs_e), array_agg(v) FROM rs_t", &.{"0|{8,8}"});
+    try db.execute("INSERT INTO rs_e VALUES ('a', 1), ('b', 2)", &result);
+    try rows("WITH u AS (UPDATE rs_t t SET v = 9 FROM rs_e e WHERE e.k = t.k RETURNING t.k, e.w) INSERT INTO rs_e SELECT k || 'x', w * 10 FROM u RETURNING *", &.{ "ax|10", "bx|20" });
+    try rows("DELETE FROM rs_t t USING (SELECT t.ctid AS c, e.w FROM rs_t t JOIN rs_e e USING (k)) s WHERE t.ctid = s.c RETURNING t.k, s.w", &.{ "a|1", "b|2" });
+    try db.execute("DROP TABLE rs_t, rs_e", &result);
+}
+
+/// UPDATE ... FROM / DELETE ... USING over enough rows to be hashed: the
+/// same rows as with a condition that is judged for every pair (`+ 0`).
+const HashDB = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 160, .text_bytes = 256, .expr_nodes = 1024, .work_rows = 2048, .relations = 6 });
+
+fn hashedSources() !void {
+    const hashed = struct {
+        var hash_db: HashDB = .{};
+        var hash_result: HashDB.Result = .{};
+
+        fn run(source: []const u8) !void {
+            hash_db.execute(source, &hash_result) catch |err| {
+                std.debug.print("{s}\n  {s}\n", .{ source, @errorName(err) });
+                return err;
+            };
+        }
+
+        fn rows(source: []const u8, expected: []const []const u8) !void {
+            try run(source);
+            try check(hash_result.row_count == expected.len);
+            var buffer: [HashDB.Io.format_bytes]u8 = undefined;
+            for (expected, 0..) |line, row| {
+                var fields = std.mem.splitScalar(u8, line, '|');
+                for (0..hash_result.column_count) |column| {
+                    const text = try HashDB.Io.format(&hash_result.row(row)[column], false, HashDB.Result.default_session, &buffer);
+                    const wanted = fields.next() orelse return error.QueryLaneContractFailed;
+                    if (!std.mem.eql(u8, text, wanted)) std.debug.print("{s}\n  got {s} want {s}\n", .{ source, text, wanted });
+                    try check(std.mem.eql(u8, text, wanted));
+                }
+            }
+        }
+    };
+    for ([_][]const u8{ "hj_a", "hj_b" }) |name| {
+        var text: [160]u8 = undefined;
+        try hashed.run(try std.fmt.bufPrint(&text, "CREATE TABLE {s} (id int, k text, v int)", .{name}));
+        try hashed.run(try std.fmt.bufPrint(&text, "INSERT INTO {s} SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE 'k' || g % 40 END, 0 FROM generate_series(1, 120) g", .{name}));
+    }
+    try hashed.run("CREATE TABLE hj_s (id int, k text, w bigint)");
+    // Every key twice, some of them NULL.
+    try hashed.run("INSERT INTO hj_s SELECT g % 60, CASE WHEN g % 11 = 0 THEN NULL ELSE 'k' || g % 60 END, g FROM generate_series(1, 120) g");
+    const same = "SELECT count(*), count(*) FILTER (WHERE a.v <> 0) > 0 FROM hj_a a JOIN hj_b b ON b.id = a.id AND b.k IS NOT DISTINCT FROM a.k AND b.v = a.v";
+    try hashed.run("UPDATE hj_a t SET v = s.w FROM hj_s s WHERE t.id = s.id");
+    try hashed.run("UPDATE hj_b t SET v = s.w FROM hj_s s WHERE t.id + 0 = s.id");
+    try hashed.rows(same, &.{"120|t"});
+    // The first source row of the key, in the source's order.
+    try hashed.rows("SELECT id, v FROM hj_a WHERE id IN (1, 59, 60) ORDER BY 1", &.{ "1|1", "59|59", "60|0" });
+    try hashed.run("UPDATE hj_a t SET v = s.w * 2 FROM hj_s s JOIN hj_s o ON o.w = s.w WHERE t.k = s.k AND t.id = o.id AND s.w > 60");
+    try hashed.run("UPDATE hj_b t SET v = s.w * 2 FROM hj_s s JOIN hj_s o ON o.w = s.w WHERE t.k || '' = s.k AND t.id + 0 = o.id AND s.w > 60");
+    try hashed.rows(same, &.{"120|t"});
+    try hashed.rows("SELECT count(*) FROM (SELECT 1) q, hj_a WHERE k IS NULL AND v > 120", &.{"0"});
+    try hashed.rows("WITH u AS (UPDATE hj_a t SET v = -1 FROM hj_s s WHERE s.k = t.k AND s.w = 1 RETURNING t.id, s.w) SELECT * FROM u ORDER BY 1", &.{ "1|1", "41|1", "81|1" });
+    try hashed.rows("UPDATE hj_b t SET v = -1 FROM hj_s s WHERE s.k = t.k AND s.w = 1 AND t.id < 50 RETURNING t.id, s.w, s.k", &.{ "1|1|k1", "41|1|k1" });
+    try hashed.run("UPDATE hj_b SET v = -1 WHERE id = 81");
+    try hashed.rows(same, &.{"120|t"});
+    // A correlated subquery asked by many rows of an UPDATE / DELETE.
+    try hashed.run("UPDATE hj_a t SET v = (SELECT s.w FROM hj_s s WHERE s.id = t.id AND s.w > 60)");
+    try hashed.run("UPDATE hj_b t SET v = (SELECT s.w FROM hj_s s WHERE s.id + 0 = t.id AND s.w > 60)");
+    try hashed.rows("SELECT count(*), count(*) FILTER (WHERE a.v IS NULL), sum(a.v) FROM hj_a a JOIN hj_b b ON b.id = a.id AND b.v IS NOT DISTINCT FROM a.v", &.{"120|61|5310"});
+    // It reads the table as it was before the statement.
+    try hashed.run("UPDATE hj_a t SET v = (SELECT count(*) FROM hj_a o WHERE o.k = t.k AND o.v IS NULL)");
+    try hashed.run("UPDATE hj_b t SET v = (SELECT count(*) FROM hj_b o WHERE o.k || '' = t.k AND o.v IS NULL)");
+    try hashed.rows(same, &.{"120|t"});
+    try hashed.run("DELETE FROM hj_a t USING hj_s s WHERE s.id = t.id AND s.w % 2 = 0");
+    try hashed.run("DELETE FROM hj_b t USING hj_s s WHERE s.id = t.id AND s.w > 90");
+    try hashed.rows("SELECT (SELECT count(*) FROM hj_a), (SELECT count(*) FROM hj_b)", &.{"91|91"});
+    for ([_][]const u8{ "hj_a", "hj_b" }) |name| {
+        var text: [160]u8 = undefined;
+        try hashed.run(try std.fmt.bufPrint(&text, "DELETE FROM {s}", .{name}));
+        try hashed.run(try std.fmt.bufPrint(&text, "INSERT INTO {s} SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE 'k' || g % 40 END, 0 FROM generate_series(1, 120) g", .{name}));
+    }
+    try hashed.run("DELETE FROM hj_a t WHERE EXISTS (SELECT 1 FROM hj_a o WHERE o.k = t.k AND o.id < t.id)");
+    try hashed.run("DELETE FROM hj_b t WHERE EXISTS (SELECT 1 FROM hj_b o WHERE o.k || '' = t.k AND o.id < t.id)");
+    try hashed.rows("SELECT (SELECT count(*) FROM hj_a), (SELECT count(*) FROM hj_a a JOIN hj_b b USING (id)), (SELECT count(*) FROM hj_b)", &.{"57|57|57"});
+    try hashed.run("DROP TABLE hj_a, hj_b, hj_s");
+}
+
 /// Round 19 (query lane): ctid follows PostgreSQL's heap without VACUUM:
 /// a new version takes the next position, not a reclaimed one, and a
 /// truncated table starts again at (0,1) (returning.sql after TRUNCATE).
@@ -1101,6 +1194,8 @@ pub fn main() !void {
     try queryLane17();
     try queryLane18();
     try queryLane19();
+    try returnedSources();
+    try hashedSources();
     try mergeSubPartitions();
     try mergeReturningCells();
     try mergeReturningSubqueries();

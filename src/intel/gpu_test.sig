@@ -151,10 +151,10 @@ test "a context's register page, against the PRMs' tables" {
 
 test "descriptors" {
     // valid, 64-bit legacy, privileged, coherent (Gen8), restore forced
-    try eq(@as(u64, 7 << 32 | 0x00fe_d000 | 0x13d), lrc.descriptor(8, .render, 0xfed000, 7, true));
-    try eq(@as(u64, 7 << 32 | 0x00fe_d000 | 0x119), lrc.descriptor(9, .copy, 0xfed000, 7, false));
+    try eq(@as(u64, (7 << 32) | 0x00fe_d000 | 0x13d), lrc.descriptor(8, .render, 0xfed000, 7, true));
+    try eq(@as(u64, (7 << 32) | 0x00fe_d000 | 0x119), lrc.descriptor(9, .copy, 0xfed000, 7, false));
     // Gen11: context id at 37, engine class at 61 (copy: 3)
-    try eq(@as(u64, 3 << 61 | 7 << 37 | 0x00fe_d000 | 0x119), lrc.descriptor(12, .copy, 0xfed000, 7, false));
+    try eq(@as(u64, (3 << 61) | (7 << 37) | 0x00fe_d000 | 0x119), lrc.descriptor(12, .copy, 0xfed000, 7, false));
 }
 
 test "copy commands, word by word" {
@@ -200,7 +200,7 @@ test "up and down: engines, the global table, and all of it put back" {
         try clean();
         try eq(@as(usize, 0), f.pagesUsed());
         for (f.ggtt, 0..) |e, i| {
-            const want: u64 = if (i < fake.SCREEN_PAGES) (fake.SCREEN_AT + i * 4096) | 1 else 0x7a00_0001 | @as(u64, i % 7) << 12;
+            const want: u64 = if (i < fake.SCREEN_PAGES) (fake.SCREEN_AT + i * 4096) | 1 else 0x7a00_0001 | (@as(u64, i % 7) << 12);
             if (e != want) return error.EntryNotRestored;
         }
         try expect(f.get(0x130044) & 1 == 0);
@@ -216,7 +216,7 @@ fn batchPage(c: u8) !Batch {
 }
 /// Stores `v` in the page's word 512.
 fn storeBatch(t: Batch, v: u32) void {
-    @memcpy(t.words[0..5], &[_]u32{ 0x20 << 23 | 2, @truncate(t.va + 2048), @truncate((t.va + 2048) >> 32), v, 0x0a << 23 });
+    @memcpy(t.words[0..5], &[_]u32{ (0x20 << 23) | 2, @truncate(t.va + 2048), @truncate((t.va + 2048) >> 32), v, 0x0a << 23 });
 }
 
 test "batches on the render engine, many of them, over the ring's end" {
@@ -282,7 +282,7 @@ test "a hang: found, the engine reset and given up, the other goes on" {
         const c = try g.openContext(.render);
         g.setLimit(.render, 2_000);
         const t = try batchPage(c);
-        @memcpy(t.words[0..5], &[_]u32{ 0x1c << 23 | 2, 1, 0, 0, 0x0a << 23 }); // (a semaphore nobody sets)
+        @memcpy(t.words[0..5], &[_]u32{ (0x1c << 23) | 2, 1, 0, 0, 0x0a << 23 }); // (a semaphore nobody sets)
         const resets = f.resets;
         const seq = try g.submit(c, .{ .batch = t.va });
         try std.testing.expectError(error.DeviceLost, g.wait(c, seq, 1_000_000));
@@ -301,7 +301,7 @@ test "a hung engine whose reset fails keeps its memory" {
     const c = try g.openContext(.render);
     g.setLimit(.render, 2_000);
     const t = try batchPage(c);
-    @memcpy(t.words[0..5], &[_]u32{ 0x1c << 23 | 2, 1, 0, 0, 0x0a << 23 });
+    @memcpy(t.words[0..5], &[_]u32{ (0x1c << 23) | 2, 1, 0, 0, 0x0a << 23 });
     f.no_reset = true;
     try std.testing.expectError(error.DeviceLost, g.wait(c, try g.submit(c, .{ .batch = t.va }), 1_000_000));
     try expect(!g.idle(c));
@@ -490,16 +490,16 @@ test "scanout the blitter must not touch" {
     try expect(g.shown.showing(0).?.plain);
     try eq(@as(u32, fake.SCREEN_PITCH), g.shown.showing(0).?.stride);
     for ([_]u32{ 1 << 10, 4 << 10, 1 << 15, 1 << 4, 2 }) |odd| {
-        f.set(0x70180, 1 << 31 | 4 << 24 | odd);
+        f.set(0x70180, (1 << 31) | (4 << 24) | odd);
         try expect(!g.planes().showing(0).?.plain);
     }
     f.set(0x43208, 1 << 31);
     try expect(g.planes().fbc);
     // a second pipe's plane near the top pushes the window down
     f.set(0x43208, 0);
-    f.set(0x71180, 1 << 31 | 4 << 24);
+    f.set(0x71180, (1 << 31) | (4 << 24));
     f.set(0x71188, 1920 * 4 / 64);
-    f.set(0x71190, 1079 << 16 | 1919);
+    f.set(0x71190, (1079 << 16) | 1919);
     f.set(0x7119c, (fake.ENTRIES - 2100) << 12);
     g.shown = g.planes();
     try expect(g.up(0, fake.SCREEN_PAGES));

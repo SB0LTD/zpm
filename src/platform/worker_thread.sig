@@ -333,6 +333,54 @@ pub const Mutex = struct {
     const mutex_spins: u32 = if (spin_before_sleep) 256 else 0;
 };
 
+/// A mutex whose holder can say that it will keep it for long (`pause`).
+/// A thread in `lockUnlessPaused` then gives up instead of sleeping, also
+/// when it was asleep already, and can do other work. States as Mutex on
+/// Linux, on every platform (a wait on two words is not portable).
+pub const PausableMutex = struct {
+    state: std.atomic.Value(u32) = .init(0),
+    paused: std.atomic.Value(bool) = .init(false),
+
+    pub fn tryLock(self: *PausableMutex) bool {
+        return self.state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null;
+    }
+    fn lockSpinning(self: *PausableMutex) bool {
+        if (self.tryLock()) return true;
+        var spins: u32 = 0;
+        while (spins < Mutex.mutex_spins) : (spins += 1) {
+            std.atomic.spinLoopHint();
+            if (self.state.load(.monotonic) == 0 and self.state.cmpxchgWeak(0, 1, .acquire, .monotonic) == null) return true;
+        }
+        return false;
+    }
+    pub fn lock(self: *PausableMutex) void {
+        if (self.lockSpinning()) return;
+        while (self.state.swap(2, .acquire) != 0) waitForChange(&self.state, 2, 1000);
+    }
+    /// False: the holder is paused and the mutex was not taken.
+    pub fn lockUnlessPaused(self: *PausableMutex) bool {
+        if (self.lockSpinning()) return true;
+        while (self.state.swap(2, .acquire) != 0) {
+            if (self.paused.load(.acquire)) return false;
+            // `pause` does not change `state`: its wake can come between
+            // the test above and the sleep, so the sleep is short.
+            waitForChange(&self.state, 2, 20);
+        }
+        return true;
+    }
+    pub fn unlock(self: *PausableMutex) void {
+        if (self.state.swap(0, .release) == 2) wakeOne(&self.state);
+    }
+    /// The holder only. `proceed` before it unlocks.
+    pub fn pause(self: *PausableMutex) void {
+        self.paused.store(true, .release);
+        wakeAll(&self.state);
+    }
+    pub fn proceed(self: *PausableMutex) void {
+        self.paused.store(false, .release);
+    }
+};
+
 /// Caller-owned reader/writer gate. Linux writer intent prevents a stream of
 /// new readers from indefinitely bypassing a queued writer. Windows uses SRW.
 /// No recursive acquisition, upgrades, movable live state or heap allocation.
@@ -443,11 +491,29 @@ const WorkerFlag = struct {
 const spin_before_sleep = builtin.os.tag == .linux;
 const gate_spins: u32 = if (spin_before_sleep) 2048 else 0;
 
+/// A reader's slot, on a cache line of its own.
+const ReaderFlag = struct {
+    /// Odd while the slot's reader is in. Each entry and exit adds one, so a
+    /// writer can tell one long read from a stream of short ones, and what a
+    /// reader declared (below) from what a later one did not: 64 bits never
+    /// come round to a value they had before.
+    value: std.atomic.Value(u64) align(128) = .init(0),
+    /// What the reader with ticket `declared` reads (ReaderSlotGate.declare).
+    /// Only a reader that has been in for long writes these.
+    declared: std.atomic.Value(u64) = .init(0),
+    reads: std.atomic.Value(u64) = .init(0),
+};
+
 pub fn ReaderSlotGate(comptime capacity: usize) type {
     if (capacity == 0) @compileError("reader slot gate needs at least one slot");
     return struct {
         const Self = @This();
-        slots: [capacity]WorkerFlag = @splat(.{}),
+        /// Parts of the guarded data, one bit each. A writer that changes
+        /// only the parts of a scope passes the readers that declared others.
+        pub const Scope = u64;
+        /// The whole of it: every reader has to be out.
+        pub const everything: Scope = ~@as(Scope, 0);
+        slots: [capacity]ReaderFlag = @splat(.{}),
         reader_count: usize = capacity,
         writers: std.atomic.Value(u32) align(128) = .init(0),
         writer_mutex: Mutex = .{},
@@ -463,9 +529,10 @@ pub fn ReaderSlotGate(comptime capacity: usize) type {
         pub fn tryLockRead(self: *Self, slot: usize) bool {
             std.debug.assert(slot < self.reader_count);
             const indicator = &self.slots[slot].value;
-            std.debug.assert(indicator.load(.monotonic) == 0);
+            const ticket = indicator.load(.monotonic);
+            std.debug.assert(ticket & 1 == 0);
             if (self.writers.load(.seq_cst) != 0) return false;
-            indicator.store(1, .seq_cst);
+            indicator.store(ticket +% 1, .seq_cst);
             if (self.writers.load(.seq_cst) == 0) return true;
             self.unlockRead(slot);
             return false;
@@ -493,47 +560,157 @@ pub fn ReaderSlotGate(comptime capacity: usize) type {
         pub fn unlockRead(self: *Self, slot: usize) void {
             std.debug.assert(slot < self.reader_count);
             const indicator = &self.slots[slot].value;
-            std.debug.assert(indicator.load(.monotonic) == 1);
-            indicator.store(0, .seq_cst);
+            const ticket = indicator.load(.monotonic);
+            std.debug.assert(ticket & 1 == 1);
+            indicator.store(ticket +% 1, .seq_cst);
             // SC pairs the clear/check with the writer's intent/scan. Either
             // the writer observes this release, or this owner wakes its drain.
             // In the usual reader-only case there is no epoch RMW or OS wake.
             if (self.writers.load(.seq_cst) != 0) self.signal.notify();
         }
 
-        fn drained(self: *Self) bool {
+        /// A reader that is in and turned out to be long says which parts it
+        /// reads: from here to its unlockRead it touches guarded data of no
+        /// other part, so writers of the others pass it (`passed`). It may
+        /// repeat the same parts, never add to them: a writer may be at work
+        /// already. Costs readers that never call it nothing.
+        pub fn declare(self: *Self, slot: usize, reads: Scope) void {
+            std.debug.assert(slot < self.reader_count);
+            const flag = &self.slots[slot];
+            const ticket = flag.value.load(.monotonic);
+            std.debug.assert(ticket & 1 == 1);
+            if (flag.declared.load(.monotonic) == ticket) return;
+            flag.reads.store(reads, .monotonic);
+            // SC as in unlockRead: a waiting writer sees the declaration, or
+            // this owner sees the writer and wakes it. The release half
+            // orders `reads` before it.
+            flag.declared.store(ticket, .seq_cst);
+            if (self.writers.load(.seq_cst) != 0) self.signal.notify();
+        }
+
+        /// Whether no reader that is in can be reading a part of `scope`.
+        /// It stays so only while a writer is announced (the gate is shut):
+        /// no reader enters then, and one that declared never widens.
+        pub fn passed(self: *const Self, scope: Scope) bool {
             for (self.slots[0..self.reader_count]) |*slot| {
-                if (slot.value.load(.seq_cst) != 0) return false;
+                const ticket = slot.value.load(.seq_cst);
+                if (ticket & 1 != 0 and !clearOf(slot, ticket, scope)) return false;
             }
             return true;
         }
 
+        fn clearOf(slot: *const ReaderFlag, ticket: u64, scope: Scope) bool {
+            if (scope == everything) return false;
+            // A declaration of an earlier entry names an earlier ticket.
+            if (slot.declared.load(.seq_cst) != ticket) return false;
+            return slot.reads.load(.monotonic) & scope == 0;
+        }
+
         pub fn tryLockWrite(self: *Self) bool {
+            return self.tryLockWriteFor(everything);
+        }
+
+        /// lockWrite for a writer of `scope` only (see `passed`), without
+        /// waiting. The gate is shut to new readers either way.
+        pub fn tryLockWriteFor(self: *Self, scope: Scope) bool {
             if (!self.writer_mutex.tryLock()) return false;
             if (self.writers.cmpxchgStrong(0, 1, .seq_cst, .seq_cst) != null) {
                 self.writer_mutex.unlock();
                 return false;
             }
-            if (self.drained()) return true;
+            if (self.passed(scope)) return true;
             self.unlockWrite();
             return false;
         }
 
         pub fn lockWrite(self: *Self) void {
+            self.lockWriteFor(everything);
+        }
+
+        pub fn lockWriteFor(self: *Self, scope: Scope) void {
             if (self.writers.fetchAdd(1, .seq_cst) == std.math.maxInt(u32)) @panic("writer count overflow");
             self.writer_mutex.lock();
             // Readers in flight usually finish within a brief spin; while
             // this writer waits, new readers queue behind it, so a shorter
             // wait helps both sides.
+            self.awaitPassed(scope);
+        }
+
+        /// The owner of the shut gate waits until the readers of `scope` are
+        /// out too (a writer that finds it changes more than it first said).
+        pub fn awaitPassed(self: *Self, scope: Scope) void {
             var spins: u32 = 0;
             while (spins < gate_spins) : (spins += 1) {
-                if (self.drained()) return;
+                if (self.passed(scope)) return;
                 std.atomic.spinLoopHint();
             }
             while (true) {
                 const epoch = self.signal.epoch.load(.acquire);
-                if (self.drained()) return;
+                if (self.passed(scope)) return;
                 self.signal.wait(epoch, 100);
+            }
+        }
+
+        /// lockWrite that gives up at `deadline` (by `clock`) and lets the
+        /// readers in again: one long read must not hold back every new one
+        /// for as long as it lasts. Then `holders` and `awaitHolders` tell
+        /// when the readers that outlasted it have left.
+        pub fn lockWriteUntil(self: *Self, clock: *const fn () i64, deadline: i64) bool {
+            return self.lockWriteUntilFor(clock, deadline, everything);
+        }
+
+        pub fn lockWriteUntilFor(self: *Self, clock: *const fn () i64, deadline: i64, scope: Scope) bool {
+            if (self.writers.fetchAdd(1, .seq_cst) == std.math.maxInt(u32)) @panic("writer count overflow");
+            self.writer_mutex.lock();
+            var spins: u32 = 0;
+            while (spins < gate_spins) : (spins += 1) {
+                if (self.passed(scope)) return true;
+                std.atomic.spinLoopHint();
+            }
+            while (true) {
+                const epoch = self.signal.epoch.load(.acquire);
+                if (self.passed(scope)) return true;
+                const left = deadline -| clock();
+                if (left <= 0) break;
+                self.signal.wait(epoch, @intCast(@min(@divTrunc(left, 1000000) + 1, 100)));
+            }
+            self.unlockWrite();
+            return false;
+        }
+
+        /// The slots with a reader in, each with its ticket.
+        pub const Holders = [capacity]u64;
+        pub fn holders(self: *const Self) Holders {
+            return self.holdersOf(everything);
+        }
+        /// Those of them that a writer of `scope` has to wait for.
+        pub fn holdersOf(self: *const Self, scope: Scope) Holders {
+            var tickets: Holders = @splat(0);
+            for (self.slots[0..self.reader_count], tickets[0..self.reader_count]) |*slot, *ticket| {
+                const now = slot.value.load(.acquire);
+                if (now & 1 != 0 and !clearOf(slot, now, scope)) ticket.* = now;
+            }
+            return tickets;
+        }
+        /// True once each of `tickets`' readers has left; false after about
+        /// `turns` ms. No writer is announced meanwhile, so nobody signals a
+        /// departure and this looks every millisecond (the reads it waits
+        /// for are long).
+        pub fn awaitHolders(self: *Self, tickets: *const Holders, turns: u32) bool {
+            return self.awaitHoldersOf(tickets, turns, everything);
+        }
+
+        /// ... or has declared that it reads nothing of `scope`.
+        pub fn awaitHoldersOf(self: *Self, tickets: *const Holders, turns: u32, scope: Scope) bool {
+            var turn: u32 = 0;
+            while (true) : (turn += 1) {
+                const epoch = self.signal.epoch.load(.acquire);
+                const left = for (self.slots[0..self.reader_count], tickets[0..self.reader_count]) |*slot, ticket| {
+                    if (ticket != 0 and slot.value.load(.acquire) == ticket and !clearOf(slot, ticket, scope)) break true;
+                } else false;
+                if (!left) return true;
+                if (turn >= turns) return false;
+                self.signal.wait(epoch, 1);
             }
         }
 
@@ -552,13 +729,20 @@ pub fn ReaderSlotGate(comptime capacity: usize) type {
         /// other writers out using a separate mutex and publishes consistent
         /// data before yielding. Slow/unrunnable readers cannot stall it.
         pub fn yieldWrite(self: *Self) bool {
+            if (!self.openForReaders()) return false;
+            self.lockWrite();
+            return true;
+        }
+
+        /// The first half of yieldWrite: true when the gate was opened. The
+        /// caller has to take it again (lockWrite or lockWriteUntil).
+        pub fn openForReaders(self: *Self) bool {
             if (self.readers_waiting.load(.seq_cst) == 0) return false;
             self.unlockWrite();
             var spins: usize = 0;
             while (self.readers_waiting.load(.seq_cst) != 0 and spins < 4096) : (spins += 1) {
                 if (spins % 64 == 63) yieldProcessor() else std.atomic.spinLoopHint();
             }
-            self.lockWrite();
             return true;
         }
     };

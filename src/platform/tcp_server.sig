@@ -179,8 +179,8 @@ pub const Address = struct {
             if (end == text.len and std.mem.indexOfScalar(u8, piece, '.') != null) {
                 if (count > 6) return null;
                 const octets = parseIpv4(piece) orelse return null;
-                groups[count] = @as(u16, octets[0]) << 8 | octets[1];
-                groups[count + 1] = @as(u16, octets[2]) << 8 | octets[3];
+                groups[count] = (@as(u16, octets[0]) << 8) | octets[1];
+                groups[count + 1] = (@as(u16, octets[2]) << 8) | octets[3];
                 count += 2;
                 break;
             }
@@ -222,7 +222,7 @@ pub const Address = struct {
             try writer.print("::ffff:{d}.{d}.{d}.{d}", .{ octets[0], octets[1], octets[2], octets[3] });
         } else {
             var groups: [8]u16 = undefined;
-            for (&groups, 0..) |*group, slot| group.* = @as(u16, self.bytes[slot * 2]) << 8 | self.bytes[slot * 2 + 1];
+            for (&groups, 0..) |*group, slot| group.* = (@as(u16, self.bytes[slot * 2]) << 8) | self.bytes[slot * 2 + 1];
             var best_start: usize = 8;
             var best_len: usize = 0;
             var slot: usize = 0;

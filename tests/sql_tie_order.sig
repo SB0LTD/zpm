@@ -124,7 +124,7 @@ pub fn keyed(source: []const u8, buffer: []u8) ?Keyed {
         distinct = "DISTINCT ";
         head += distinct.len;
     }
-    const list_end = topLevel(source[head..order_at], " FROM ", true) orelse order_at - head;
+    const list_end = topLevel(source[head..order_at], " FROM ", true) orelse (order_at - head);
     var targets: [64][]const u8 = undefined;
     const target_count = splitItems(source[head..][0..list_end], &targets) orelse return null;
     var items: [16][]const u8 = undefined;

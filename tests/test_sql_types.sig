@@ -146,7 +146,7 @@ fn numeric() !void {
     try check(result.row_count == 3 and result.row(0)[0].integer == 2 and result.row(2)[0].integer == 3);
     try check(result.column_typmods[0] == -1);
     try db.execute("SELECT amount FROM amounts", &result);
-    try check(result.column_types[0] == .numeric and result.column_typmods[0] == (18 << 16 | 4) + 4);
+    try check(result.column_types[0] == .numeric and result.column_typmods[0] == ((18 << 16) | 4) + 4);
     try db.execute("CREATE TABLE small (id INTEGER PRIMARY KEY, amount NUMERIC(5,2))", &result);
     try rejects("INSERT INTO small VALUES (1, 1000)", error.NumericValueOutOfRange);
     try rejects("INSERT INTO small VALUES (1, 999.999)", error.NumericValueOutOfRange);
@@ -455,7 +455,7 @@ fn changeLog() !void {
         const b = &result.row(index)[column];
         try check(std.meta.activeTag(a.*) == std.meta.activeTag(b.*) and DB.compareCells(a, b) == 0);
     };
-    try check(result.column_typmods[1] == (10 << 16 | 3) + 4 and result.column_typmods[4] == 2);
+    try check(result.column_typmods[1] == ((10 << 16) | 3) + 4 and result.column_typmods[4] == 2);
     var buffer: [Io.format_bytes]u8 = undefined;
     try check(std.mem.eql(u8, try Io.format(&result.row(0)[1], false, &db.session, &buffer), "24.692"));
     try check(std.mem.eql(u8, try Io.format(&result.row(0)[4], false, &db.session, &buffer), "2026-10-22 12:00:00.13+00"));

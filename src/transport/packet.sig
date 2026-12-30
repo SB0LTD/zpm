@@ -218,7 +218,7 @@ fn parseLongHeader(buf: []const u8, h: *PacketHeader) HeaderResult {
     if (buf.len < 5) return .{ .header = h.*, .err = .truncated };
 
     // Version (bytes 1-4)
-    h.version = @as(u32, buf[1]) << 24 | @as(u32, buf[2]) << 16 | @as(u32, buf[3]) << 8 | buf[4];
+    h.version = (@as(u32, buf[1]) << 24) | (@as(u32, buf[2]) << 16) | (@as(u32, buf[3]) << 8) | buf[4];
 
     // Raw type bits from first byte
     const raw_type: u2 = @truncate((buf[0] >> 4) & 0x03);

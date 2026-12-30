@@ -84,12 +84,17 @@ pub fn defaultOf(comptime T: type) T {
     return value;
 }
 
+/// `bitpack` (Sig 0.7) or `packed` (0.6): the layout with a backing integer.
+fn bitPacked(layout: anytype) bool {
+    return layout != .auto and layout != .@"extern";
+}
+
 /// Stores the parts of `value` that are not zero bytes into `ptr`, which
 /// already holds zero bytes.
 fn fill(comptime F: type, comptime value: F, ptr: *F) void {
     if (comptime isZero(F, value)) return;
     switch (@typeInfo(F)) {
-        .@"struct" => |info| if (info.layout != .@"packed") {
+        .@"struct" => |info| if (comptime !bitPacked(info.layout)) {
             inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
                 if (attrs.@"comptime") continue;
                 fill(Field, @field(value, name), &@field(ptr.*, name));
@@ -112,7 +117,7 @@ fn fill(comptime F: type, comptime value: F, ptr: *F) void {
 /// Struct elements are filled field by field; other elements are stored whole.
 fn recurses(comptime F: type) bool {
     return switch (@typeInfo(F)) {
-        .@"struct" => |info| info.layout != .@"packed",
+        .@"struct" => |info| !bitPacked(info.layout),
         .array => true,
         else => false,
     };
@@ -156,8 +161,7 @@ pub fn isZero(comptime F: type, comptime value: F) bool {
         .pointer => |info| info.size == .c and value == null,
         .array => |info| info.len == 0 or (isSplat(F, value) and isZero(info.child, value[0])),
         .@"struct" => |info| switch (info.layout) {
-            .@"packed" => @as(info.backing_integer.?, @bitCast(value)) == 0,
-            else => inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+            else => if (comptime bitPacked(info.layout)) @as(info.backing_integer.?, @bitCast(value)) == 0 else inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
                 if (!attrs.@"comptime" and !isZero(Field, @field(value, name))) break false;
             } else true,
         },
@@ -168,7 +172,7 @@ pub fn isZero(comptime F: type, comptime value: F) bool {
                 if (tag == @field(Tag, name)) break :tagged isZero(Field, @field(value, name));
             }
             break :tagged false;
-        } else if (info.layout == .@"packed") @as(info.backing_integer.?, @bitCast(value)) == 0 else false,
+        } else if (comptime bitPacked(info.layout)) @as(info.backing_integer.?, @bitCast(value)) == 0 else false,
         // Untagged auto unions carry a hidden safety tag in safe builds;
         // vectors, error sets and error unions are small: store them.
         else => false,

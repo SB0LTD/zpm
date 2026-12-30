@@ -129,7 +129,7 @@ const Pool = struct {
 
     fn start(self: *Pool, workers: usize) !void {
         self.count = workers;
-        self.share_cpus = workers + 1 > (std.Thread.getCpuCount() catch MAX_WORKERS + 1);
+        self.share_cpus = workers + 1 > (std.Thread.getCpuCount() catch (MAX_WORKERS + 1));
         for (self.threads[0..workers]) |*thread| try thread.start(&workerMain, self);
     }
 

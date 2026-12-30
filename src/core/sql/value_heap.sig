@@ -5,7 +5,8 @@
 //! 16-byte header followed by its payload: units u32 (block size in 16-byte
 //! units, header included), len u32 (payload bytes; the free-list link while
 //! free), epoch u32 (the statement epoch that allocated it), state u32 (a
-//! magic, the used bit and the mark bit). Blocks never move: a value's
+//! magic, the used bit, the mark bit and, for a compressed payload, the
+//! packed bit with its padding). Blocks never move: a value's
 //! handle is the address of its payload.
 //!
 //! Allocation bumps the high-water mark while it fits, then takes the first
@@ -25,6 +26,12 @@ const magic: u32 = 0x5648_0000;
 const magic_mask: u32 = 0xffff_0000;
 const used_bit: u32 = 1;
 const mark_bit: u32 = 2;
+/// The payload is a compressed value (compression.sig); the bits above
+/// count the zero bytes that follow it.
+const packed_bit: u32 = 4;
+const padding_shift: u5 = 4;
+/// The most zero bytes a compressed payload may be filled up with.
+pub const max_padding: usize = 0xfff;
 /// Size classes: class k holds free blocks of [2^k, 2^(k+1)) units.
 const class_count: usize = 33;
 /// The largest heap the u32 unit offsets address (64 GiB).
@@ -140,6 +147,51 @@ pub const Heap = struct {
     pub fn advance(self: *Heap) void {
         self.epoch +%= 1;
         if (self.epoch == 0) self.epoch = 1;
+    }
+
+    /// Records that `payload`, a value alloc or takeReserved just gave, holds
+    /// a compressed value followed by `padding` zero bytes. The block says
+    /// so for as long as it lives; the cell that refers to it does not.
+    pub fn setPacked(self: *Heap, payload: []const u8, padding: usize) void {
+        const at = (@intFromPtr(payload.ptr) - @intFromPtr(self.bytes.ptr)) / unit - 1;
+        const h = self.header(at);
+        write32(h, 12, read32(h, 12) | packed_bit | (@as(u32, @intCast(padding)) << padding_shift));
+    }
+
+    /// The compressed value `payload` is, without the bytes it was filled up
+    /// with; null for every other value, stored here or not.
+    pub fn packedValue(self: *const Heap, payload: []const u8) ?[]const u8 {
+        if (!self.owns(payload)) return null;
+        const at = (@intFromPtr(payload.ptr) - @intFromPtr(self.bytes.ptr)) / unit - 1;
+        const state = read32(self.headerConst(at), 12);
+        if (state & packed_bit == 0) return null;
+        return payload[0 .. payload.len - ((state & ~magic_mask) >> padding_shift)];
+    }
+
+    /// Shortens the value `payload` (one alloc just gave) to `len` bytes and
+    /// gives the rest of its block back.
+    pub fn shrink(self: *Heap, payload: []u8, len: usize) []u8 {
+        const at = (@intFromPtr(payload.ptr) - @intFromPtr(self.bytes.ptr)) / unit - 1;
+        const h = self.header(at);
+        const units: usize = read32(h, 0);
+        const keep = unitsFor(len).?;
+        write32(h, 4, @intCast(len));
+        // A remainder too small for a value stays in the block.
+        if (units - keep >= 2) {
+            write32(h, 0, @intCast(keep));
+            self.used_units -= units - keep;
+            if (at + units == self.high) self.high = at + keep else self.setFree(at + keep, units - keep);
+        }
+        return payload[0..len];
+    }
+
+    /// Gives back a value alloc just gave and nothing refers to.
+    pub fn discard(self: *Heap, payload: []const u8) void {
+        const at = (@intFromPtr(payload.ptr) - @intFromPtr(self.bytes.ptr)) / unit - 1;
+        const units: usize = read32(self.header(at), 0);
+        self.used_blocks -= 1;
+        self.used_units -= units;
+        if (at + units == self.high) self.high = at else self.setFree(at, units);
     }
 
     fn header(self: *Heap, at: usize) []u8 {

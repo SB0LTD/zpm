@@ -145,6 +145,11 @@ pub const Config = struct {
     rows_per_table: usize = 128,
     name_bytes: usize = 32,
     text_bytes: usize = 128,
+    /// The MySQL dialect layer (docs/SQL_MYSQL_DIALECT.md): MySQL
+    /// connections of a Store bound to a MysqlLayer.Workspace are
+    /// translated. Off, a MySQL connection reads the engine's own small
+    /// MySQL subset. PostgreSQL and TDS statements never enter it.
+    mysql_dialect: bool = false,
     /// Maximum boolean leaf predicates (comparison, IS, IN, BETWEEN, LIKE)
     /// in one WHERE clause; more raise PredicateCapacity (54000).
     predicates: usize = 8,
@@ -2342,6 +2347,34 @@ pub fn Values(comptime config: Config) type {
             return null;
         }
 
+        /// Bytes of an out-of-line Text up to the end of its packed mark.
+        pub const packed_mark_end: usize = @sizeOf(usize) + 2;
+
+        /// A compressed value on its way to or from the change log
+        /// (compression_store.sig): its cell says so beside the pointer,
+        /// with the zero bytes that fill the value up. Stored cells carry
+        /// no mark; the value heap's block has it.
+        pub fn markPacked(cell: *Cell, padding: usize) void {
+            if (comptime config.text_bytes < packed_mark_end) return;
+            switch (cell.*) {
+                .text, .jsonb, .bpchar, .bytea, .xml => |*text| std.mem.writeInt(u16, text.bytes[@sizeOf(usize)..packed_mark_end], @intCast(padding + 1), .little),
+                else => {},
+            }
+        }
+
+        /// The padding a cell's packed mark gives; null: not marked.
+        pub fn packedMark(cell: *const Cell) ?usize {
+            if (comptime config.text_bytes < packed_mark_end) return null;
+            switch (cell.*) {
+                .text, .jsonb, .bpchar, .bytea, .xml => |*text| {
+                    if (!text.indirect()) return null;
+                    const mark = std.mem.readInt(u16, text.bytes[@sizeOf(usize)..packed_mark_end], .little);
+                    return if (mark == 0) null else mark - 1;
+                },
+                else => return null,
+            }
+        }
+
         /// `value` with its payload bytes at `bytes` (same kind and length).
         pub fn relocated(value: *const Cell, bytes: []const u8) Cell {
             var out = value.*;
@@ -2603,7 +2636,11 @@ pub fn Values(comptime config: Config) type {
             /// NOT NULL ... NOT VALID (pg_constraint.convalidated false):
             /// new rows are checked, existing ones not yet.
             invalid: bool = false,
-            _: u6 = 0,
+            /// The column's stored values may be compressed ones
+            /// (compression_store.sig): a reference to it restores them.
+            /// Derived from the table's settings, never logged.
+            packs: bool = false,
+            _: u5 = 0,
         };
 
         pub fn cellTag(data_type: DataType) CellTag {
@@ -2779,7 +2816,7 @@ pub fn Values(comptime config: Config) type {
                 // network_cmp ignores the cidr flag; so does the hash.
                 .inet => |*address| {
                     mix(&code, tag);
-                    mix(&code, @as(u64, address.family) << 8 | address.bits);
+                    mix(&code, (@as(u64, address.family) << 8) | address.bits);
                     for (address.address) |byte| code = (code ^ byte) *% 1099511628211;
                 },
                 .macaddr => |*bytes| {
@@ -2898,6 +2935,8 @@ pub fn Values(comptime config: Config) type {
                 }
                 return;
             }
+            // A replayed compressed value was checked before it was stored.
+            if (packedMark(value) != null) return;
             switch (column.data_type) {
                 .mysql_bigint_unsigned => if (mysqlUnsignedValue(&value.numeric) == null) return error.IntegerOverflow,
                 .varchar => {
@@ -2992,6 +3031,10 @@ pub const Limit = enum(u8) {
     /// work_rows: the rows a single-table query matched, all held until
     /// they are ordered and returned (Work.limit_count of them fit).
     matched_rows,
+    /// The result's own region for values longer than text_bytes, which it
+    /// keeps after the statement (Work.limit_count bytes; the server's
+    /// --max-value-bytes sizes it).
+    result_values,
     /// work_rows: something an operator names (Work.fit) fits the
     /// workspace in no form it can take.
     work_fit,

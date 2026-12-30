@@ -514,10 +514,7 @@ pub fn Radix(comptime config: types.Config) type {
         }
 
         inline fn columnMask(table: *const S.Table, start: usize, count: usize, column: usize) u64 {
-            var mask: u64 = 0;
-            const bit = S.columnBit(column);
-            for (0..count) |i| mask |= @as(u64, @intFromBool(table.scan_nonnull[start + i] & bit != 0)) << @intCast(i);
-            return mask;
+            return S.nonnullBlock(table, column, start, count);
         }
 
         /// One side's view while it is scanned.
@@ -710,14 +707,12 @@ pub fn Radix(comptime config: types.Config) type {
         /// A grouping key or aggregate argument as the fold reads it.
         const Column = struct {
             view: S.ScanColumn,
-            nonnull: [*]const S.ColumnMask,
-            bit: S.ColumnMask,
-            nullable: bool,
+            nonnull: S.NullPlane,
         };
 
         fn columnOf(table: *const S.Table, column: u16) Column {
-            return .{ .view = S.scanColumn(table, column), .nonnull = table.scan_nonnull.ptr, .bit = S.columnBit(column),
-                .nullable = table.summary.columns[column].nonnull != table.summary.rows };
+            return .{ .view = S.scanColumn(table, column),
+                .nonnull = if (table.summary.columns[column].nonnull == table.summary.rows) null else S.nonnullPlane(table, column) };
         }
 
         /// The group table: `capacity` records of the grouping key values,
@@ -800,7 +795,7 @@ pub fn Radix(comptime config: types.Config) type {
             }
 
             inline fn present(column: *const Column, slot: usize) bool {
-                return !column.nullable or column.nonnull[slot] & column.bit != 0;
+                return S.present(column.nonnull, slot);
             }
 
             /// One joined row: `slots[side]`, absent for the NULL-extended

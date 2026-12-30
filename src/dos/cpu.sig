@@ -1246,7 +1246,7 @@ pub const Cpu = struct {
                 self.regs.eip = t & ipMask(P, T == u32);
             },
             3, 5 => {
-                if (!m.mem) return self.ud(bus, 0xFF00 | @as(u32, m.reg) << 3);
+                if (!m.mem) return self.ud(bus, 0xFF00 | (@as(u32, m.reg) << 3));
                 const off = try self.rdS(bus, T, m.seg, m.off);
                 const sel = try self.rdS(bus, u16, m.seg, m.off +% @sizeOf(T));
                 if (P) {

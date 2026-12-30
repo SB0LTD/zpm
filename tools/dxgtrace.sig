@@ -309,7 +309,7 @@ var pages: [1 << 18]Page = [_]Page{.{}} ** (1 << 18);
 
 /// The page's place in the open-addressed table of page hashes.
 fn pageSlot(a: u64) ?*Page {
-    var i: usize = @intCast((a >> 12) *% 0x9e3779b97f4a7c15 >> 46);
+    var i: usize = @intCast(((a >> 12) *% 0x9e3779b97f4a7c15) >> 46);
     for (0..pages.len) |_| {
         if (pages[i].addr == a or pages[i].addr == 0) return &pages[i];
         i = (i + 1) & (pages.len - 1);

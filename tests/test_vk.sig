@@ -328,7 +328,7 @@ const Vk = struct {
 
     fn memType(v: *const Vk, want: u32, bits: u32) u32 {
         for (0..v.mp.memoryTypeCount) |i| {
-            if (bits >> @intCast(i) & 1 != 0 and v.mp.memoryTypes[i].propertyFlags & want == want) return @intCast(i);
+            if ((bits >> @intCast(i)) & 1 != 0 and v.mp.memoryTypes[i].propertyFlags & want == want) return @intCast(i);
         }
         @panic("no memory type");
     }
@@ -637,8 +637,8 @@ fn computeTextures(open: *const fn () ?icd.Gpu) !void {
     const iview = try g.newView(itex.img, 41, 1, 1, 0, 1);
     const staging = try v.buffer(256, 2);
     const sw: [*]u32 = @ptrCast(@alignCast(staging.ptr.?));
-    for (0..16) |i| sw[i] = @as(u32, @intCast(i * 16)) | 0x40 << 8 | @as(u32, @intCast(255 - i)) << 16 | 0xff << 24;
-    for (0..16) |i| sw[16 + i] = @as(u32, @intCast(i)) | @as(u32, @intCast(200 + i)) << 24;
+    for (0..16) |i| sw[i] = @as(u32, @intCast(i * 16)) | (0x40 << 8) | (@as(u32, @intCast(255 - i)) << 16) | (0xff << 24);
+    for (0..16) |i| sw[16 + i] = @as(u32, @intCast(i)) | (@as(u32, @intCast(200 + i)) << 24);
     const sampler_ci = abi.SamplerCreateInfo{ .sType = ST.sampler_create_info, .pNext = null, .flags = 0, .magFilter = 0, .minFilter = 0, .mipmapMode = 0, .addressModeU = 2, .addressModeV = 2, .addressModeW = 2, .mipLodBias = 0, .anisotropyEnable = 0, .maxAnisotropy = 1, .compareEnable = 0, .compareOp = 0, .minLod = 0, .maxLod = 32, .borderColor = 0, .unnormalizedCoordinates = 0 };
     var sampler: H = 0;
     try testing.expectEqual(R.success, g.f("vkCreateSampler", *const fn (Ptr, *const abi.SamplerCreateInfo, ?*const anyopaque, *H) callconv(.c) Res)(v.dev, &sampler_ci, null, &sampler));
@@ -700,9 +700,9 @@ fn cubeArrayAniso(open: *const fn () ?icd.Gpu) !void {
     const staging = try v.buffer(1024, 2);
     const sw: [*]u32 = @ptrCast(@alignCast(staging.ptr.?));
     for (0..12) |f| {
-        for (0..4) |t| sw[f * 4 + t] = @as(u32, @intCast(20 * f + 5)) | @as(u32, @intCast(f % 6)) << 8 | @as(u32, @intCast(f / 6 * 200)) << 16 | 0xff << 24;
+        for (0..4) |t| sw[f * 4 + t] = @as(u32, @intCast(20 * f + 5)) | (@as(u32, @intCast(f % 6)) << 8) | (@as(u32, @intCast(f / 6 * 200)) << 16) | (0xff << 24);
     }
-    for (0..16) |i| sw[48 + i] = @as(u32, @intCast(i * 15)) | @as(u32, @intCast(255 - i * 10)) << 8 | 0x80 << 16 | 0xff << 24;
+    for (0..16) |i| sw[48 + i] = @as(u32, @intCast(i * 15)) | (@as(u32, @intCast(255 - i * 10)) << 8) | (0x80 << 16) | (0xff << 24);
     const create_sampler = g.f("vkCreateSampler", *const fn (Ptr, *const abi.SamplerCreateInfo, ?*const anyopaque, *H) callconv(.c) Res);
     var sci = abi.SamplerCreateInfo{ .sType = ST.sampler_create_info, .pNext = null, .flags = 0, .magFilter = 0, .minFilter = 0, .mipmapMode = 0, .addressModeU = 2, .addressModeV = 2, .addressModeW = 2, .mipLodBias = 0, .anisotropyEnable = 0, .maxAnisotropy = 1, .compareEnable = 0, .compareOp = 0, .minLod = 0, .maxLod = 32, .borderColor = 0, .unnormalizedCoordinates = 0 };
     var nearest: H = 0;
@@ -1289,9 +1289,9 @@ fn quadDraw(open: *const fn () ?icd.Gpu, srgb: bool) !void {
     const aview = try g.newView(arr.img, RGBA8, 5, 1, 0, 2);
     const staging = try v.buffer(4096, 2);
     const sw: [*]u32 = @ptrCast(@alignCast(staging.ptr.?));
-    for (0..16) |i| sw[i] = @as(u32, @intCast(i * 16)) | 0x40 << 8 | 0x80 << 16 | 0xff << 24; // level 0
-    for (0..4) |i| sw[16 + i] = 0x11 * @as(u32, @intCast(i + 1)) | 0xff << 24; // level 1
-    for (0..32) |i| sw[32 + i] = @as(u32, @intCast(i)) << 8 | 0xff << 24; // the array's two layers
+    for (0..16) |i| sw[i] = @as(u32, @intCast(i * 16)) | (0x40 << 8) | (0x80 << 16) | (0xff << 24); // level 0
+    for (0..4) |i| sw[16 + i] = (0x11 * @as(u32, @intCast(i + 1))) | (0xff << 24); // level 1
+    for (0..32) |i| sw[32 + i] = (@as(u32, @intCast(i)) << 8) | (0xff << 24); // the array's two layers
     const sampler_ci = abi.SamplerCreateInfo{ .sType = ST.sampler_create_info, .pNext = null, .flags = 0, .magFilter = 0, .minFilter = 0, .mipmapMode = 0, .addressModeU = 2, .addressModeV = 2, .addressModeW = 2, .mipLodBias = 0, .anisotropyEnable = 0, .maxAnisotropy = 1, .compareEnable = 0, .compareOp = 0, .minLod = 0, .maxLod = 32, .borderColor = 0, .unnormalizedCoordinates = 0 };
     var sampler: H = 0;
     try testing.expectEqual(R.success, g.f("vkCreateSampler", *const fn (Ptr, *const abi.SamplerCreateInfo, ?*const anyopaque, *H) callconv(.c) Res)(v.dev, &sampler_ci, null, &sampler));

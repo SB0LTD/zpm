@@ -29,10 +29,10 @@ pub const Header = struct {
     pub fn parse(data: []const u8) ?Header {
         if (data.len < HEADER_SIZE) return null;
         return .{
-            .src_port = @as(u16, data[0]) << 8 | data[1],
-            .dst_port = @as(u16, data[2]) << 8 | data[3],
-            .length = @as(u16, data[4]) << 8 | data[5],
-            .checksum_val = @as(u16, data[6]) << 8 | data[7],
+            .src_port = (@as(u16, data[0]) << 8) | data[1],
+            .dst_port = (@as(u16, data[2]) << 8) | data[3],
+            .length = (@as(u16, data[4]) << 8) | data[5],
+            .checksum_val = (@as(u16, data[6]) << 8) | data[7],
         };
     }
 

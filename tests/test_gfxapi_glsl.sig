@@ -401,7 +401,7 @@ fn check(o: *const Out) !void {
     try E([4]u8{ 255, 128, 0, 255 }, px(&o.fbo, 28, 3));
     // C: all 30 checks held (m = 2^30 - 1); a failed one's bit names it
     const mc = px(&o.fbo, 1, 29);
-    const mask = @as(u32, mc[0]) | @as(u32, mc[1]) << 8 | @as(u32, mc[2]) << 16 | @as(u32, mc[3]) << 24;
+    const mask = @as(u32, mc[0]) | (@as(u32, mc[1]) << 8) | (@as(u32, mc[2]) << 16) | (@as(u32, mc[3]) << 24);
     if (mask != (1 << 30) - 1) std.debug.print("math checks failed: {b:0>30}\n", .{~mask & ((1 << 30) - 1)});
     try E(@as(u32, (1 << 30) - 1), mask);
     // nowhere magenta (the loops' sums held everywhere drawn)

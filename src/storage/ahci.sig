@@ -74,11 +74,11 @@ const CMD_ACTIVE: u32 = 1 << 28;
 const IS_TFES: u32 = 1 << 30;
 /// Host bus fatal, host bus data and interface fatal errors, overflow.
 const IS_BROKEN: u32 = 0x3900_0000;
-const IS_LINK: u32 = 1 << 27 | 1 << 22 | IS_CAME; // (22: PhyRdy changed)
+const IS_LINK: u32 = (1 << 27) | (1 << 22) | IS_CAME; // (22: PhyRdy changed)
 /// PCS: the drive came anew; it wants a COMRESET (6.2.2.3).
 const IS_CAME: u32 = 1 << 6;
 /// PxSERR: the link was away (PhyRdy changed) or a drive announced itself.
-const SERR_CAME: u32 = 1 << 26 | 1 << 16;
+const SERR_CAME: u32 = (1 << 26) | (1 << 16);
 const TFD_BUSY: u32 = 0x88; // BSY, DRQ
 const TFD_ERR: u32 = 0x21; // ERR, and DF (the drive's own fault)
 /// No Partial, no Slumber: the link stays awake.
@@ -345,7 +345,7 @@ pub fn Hba(comptime Io: type) type {
             if (self.io.read32(reg.CAP2) & 1 == 0) return;
             const v = self.io.read32(reg.BOHC);
             if (v & 1 == 0) return; // (it does not own it)
-            self.io.write32(reg.BOHC, v & ~@as(u32, 8) | 2);
+            self.io.write32(reg.BOHC, (v & ~@as(u32, 8)) | 2);
             const from = self.io.nowUs();
             var until = self.limit(25_000);
             while (true) {
@@ -363,7 +363,7 @@ pub fn Hba(comptime Io: type) type {
         /// 10.4.3. The list of ports is the firmware's, and some controllers
         /// forget it.
         fn reset(self: *Self) Error!void {
-            self.io.write32(reg.GHC, self.io.read32(reg.GHC) & ~@as(u32, 3) | GHC_AE);
+            self.io.write32(reg.GHC, (self.io.read32(reg.GHC) & ~@as(u32, 3)) | GHC_AE);
             const ports = self.io.read32(reg.PI);
             // (all ones may be true of the ports, never of GHC)
             if (ports == 0xffff_ffff and self.io.read32(reg.GHC) == 0xffff_ffff) return error.Gone;
@@ -380,14 +380,14 @@ pub fn Hba(comptime Io: type) type {
             const some = self.io.read32(reg.REMAP_CAP);
             if (some == 0xffff_ffff) return;
             for (0..3) |i| {
-                if (some >> @intCast(i) & 1 != 0 and self.io.read32(reg.REMAP_CLASS + @as(u32, @intCast(i)) * 0x80) == 0x010802) self.hidden_nvme += 1;
+                if ((some >> @intCast(i)) & 1 != 0 and self.io.read32(reg.REMAP_CLASS + @as(u32, @intCast(i)) * 0x80) == 0x010802) self.hidden_nvme += 1;
             }
         }
 
         fn choosePorts(self: *Self) void {
             const last = self.cap & 0x1f;
             for (0..32) |p| {
-                if (self.ports >> @intCast(p) & 1 == 0) continue;
+                if ((self.ports >> @intCast(p)) & 1 == 0) continue;
                 if (p > last and @popCount(self.ports) > last + 1) continue;
                 if (at(@intCast(p), 0x80) > self.window) continue;
                 self.drives[self.drive_count] = .{ .owner = self, .port = @intCast(p), .page = @intCast(self.drive_count) };
@@ -580,8 +580,8 @@ pub fn Hba(comptime Io: type) type {
             self.last_command = c.code;
             const table: [*]volatile u32 = @ptrFromInt(self.area(d, TABLE));
             const fis = [5]u32{
-                0x27 | 1 << 15 | @as(u32, c.code) << 16 | @as(u32, c.feature) << 24,
-                @as(u32, @as(u24, @truncate(c.lba))) | @as(u32, c.device) << 24,
+                0x27 | (1 << 15) | (@as(u32, c.code) << 16) | (@as(u32, c.feature) << 24),
+                @as(u32, @as(u24, @truncate(c.lba))) | (@as(u32, c.device) << 24),
                 @as(u24, @truncate(c.lba >> 24)),
                 c.count,
                 0,
@@ -594,7 +594,7 @@ pub fn Hba(comptime Io: type) type {
             table[35] = c.len -| 1;
             const header: [*]volatile u32 = @ptrFromInt(self.area(d, LIST));
             const where = self.area(d, TABLE) +% self.mem.bus;
-            header[0] = 5 | @as(u32, @intFromBool(c.write)) << 6 | @as(u32, @intFromBool(c.len != 0)) << 16;
+            header[0] = 5 | (@as(u32, @intFromBool(c.write)) << 6) | (@as(u32, @intFromBool(c.len != 0)) << 16);
             header[1] = 0;
             header[2] = @truncate(where);
             header[3] = @truncate(where >> 32);
@@ -732,7 +732,7 @@ pub fn Hba(comptime Io: type) type {
                 if (fresh and d.known and c.code != ata.identify) try self.confirm(d);
                 tries += 1;
                 // (aborted: the drive does not know the command)
-                const known = e != error.Refused or self.last_tfd >> 8 & 0x04 == 0 or self.last_tfd >> 8 & 0x80 != 0;
+                const known = e != error.Refused or (self.last_tfd >> 8) & 0x04 == 0 or (self.last_tfd >> 8) & 0x80 != 0;
                 if (!known or tries > @as(u32, if (e == error.Link) 3 else 1)) {
                     if (e == error.Timeout) self.giveUp(d);
                     return e;
@@ -941,13 +941,13 @@ pub fn parse(page: *const [512]u8) error{ NotADisk, Old, Locked, BlockSize, Empt
     f.long = said and w[83] & 0x0400 != 0;
     f.cached = !said or w[85] & 0x20 != 0;
     f.blocks = if (f.long)
-        @as(u64, w[103]) << 48 | @as(u64, w[102]) << 32 | @as(u64, w[101]) << 16 | w[100]
+        (@as(u64, w[103]) << 48) | (@as(u64, w[102]) << 32) | (@as(u64, w[101]) << 16) | w[100]
     else
-        @as(u64, w[61] & 0x0fff) << 16 | w[60];
+        (@as(u64, w[61] & 0x0fff) << 16) | w[60];
     if (f.blocks == 0) return error.Empty;
     // Word 106 (when bits 15:14 are 01), bit 12: blocks of words 117 and 118.
     if (w[106] >> 14 == 1 and w[106] & 0x1000 != 0) {
-        const words = @as(u32, w[118]) << 16 | w[117];
+        const words = (@as(u32, w[118]) << 16) | w[117];
         f.shift = switch (words) {
             256 => 9,
             2048 => 12,

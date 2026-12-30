@@ -449,7 +449,9 @@ writes its result: fallible projections and sort keys are evaluated first.
 
 Dialect: `Database.dialect` (`.postgres` default, `.mysql`, `.tds`) is session
 state set by the caller before each statement; `db_store` connections set it,
-and the MySQL/TDS sessions set theirs on their first message. On `.postgres`
+and the MySQL/TDS sessions set theirs on their first message. With
+`Config.mysql_dialect` a Store translates MySQL statements first and runs them
+under `.postgres`: [the MySQL dialect layer](SQL_MYSQL_DIALECT.md). On `.postgres`
 an unqualified INTEGER is always int4 and BIGINT int8. On `.mysql`/`.tds`
 `Config.integer_bits` (default 64) selects INTEGER's width and integer 0/1 may
 be assigned to BOOLEAN; expression typing is identical in every dialect.

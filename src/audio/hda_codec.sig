@@ -59,13 +59,13 @@ const Widget = struct {
     n: u8 = 0,
 
     fn inAmp(w: Widget) bool {
-        return w.caps & 1 << 1 != 0;
+        return w.caps & (1 << 1) != 0;
     }
     fn outAmp(w: Widget) bool {
-        return w.caps & 1 << 2 != 0;
+        return w.caps & (1 << 2) != 0;
     }
     fn digital(w: Widget) bool {
-        return w.caps & 1 << 9 != 0;
+        return w.caps & (1 << 9) != 0;
     }
 };
 
@@ -145,12 +145,12 @@ pub fn Codec(comptime Link: type) type {
         }
 
         fn set(s: *Self, nid: u32, verb: u12, payload: u8) void {
-            _ = s.command(nid, @as(u32, verb) << 8 | payload);
+            _ = s.command(nid, (@as(u32, verb) << 8) | payload);
         }
 
         /// The verbs of four bits with sixteen of payload.
         fn set16(s: *Self, nid: u32, verb: u4, payload: u16) void {
-            _ = s.command(nid, @as(u32, verb) << 16 | payload);
+            _ = s.command(nid, (@as(u32, verb) << 16) | payload);
         }
 
         /// Read the codec's graph. False: no audio in it.
@@ -160,7 +160,7 @@ pub fn Codec(comptime Link: type) type {
             s.vendor = s.command(0, 0xF0000) orelse return false;
             if (s.vendor == 0 or s.vendor == 0xFFFF_FFFF) return false;
             const groups = s.param(0, 0x04);
-            const first_group = groups >> 16 & 0xFF;
+            const first_group = (groups >> 16) & 0xFF;
             for (0..@min(groups & 0xFF, WIDGETS)) |i| {
                 const g = first_group + i;
                 if (g >= WIDGETS) break;
@@ -181,7 +181,7 @@ pub fn Codec(comptime Link: type) type {
             s.subsystem = s.command(s.group, 0xF2000) orelse 0;
             s.group_amp = .{ s.param(s.group, 0x0D), s.param(s.group, 0x12) };
             const nodes = s.param(s.group, 0x04);
-            const first = nodes >> 16 & 0xFF;
+            const first = (nodes >> 16) & 0xFF;
             for (first..@min(first + (nodes & 0xFF), WIDGETS)) |nid| s.readWidget(@intCast(nid));
             return s.silent < SILENCE;
         }
@@ -189,15 +189,15 @@ pub fn Codec(comptime Link: type) type {
         fn readWidget(s: *Self, nid: u8) void {
             const w = &s.widgets[nid];
             w.caps = s.command(nid, 0xF0009) orelse return;
-            w.kind = @enumFromInt(w.caps >> 20 & 0xF);
+            w.kind = @enumFromInt((w.caps >> 20) & 0xF);
             w.there = true;
-            if (w.caps & 1 << 10 != 0) s.set(nid, 0x705, 0); // D0
+            if (w.caps & (1 << 10) != 0) s.set(nid, 0x705, 0); // D0
             if (w.kind == .pin) {
                 w.pin_caps = s.param(nid, 0x0C);
                 // (no answer: treated as wired to nothing)
                 w.config = s.command(nid, 0xF1C00) orelse 0x4000_0000;
             }
-            if (w.caps & 1 << 8 != 0) s.readConnections(nid);
+            if (w.caps & (1 << 8) != 0) s.readConnections(nid);
         }
 
         fn readConnections(s: *Self, nid: u8) void {
@@ -233,7 +233,7 @@ pub fn Codec(comptime Link: type) type {
 
         fn ampCaps(s: *Self, nid: u8, side: Side) u32 {
             // (bit 3: parameters of its own, not the group's)
-            if (s.widgets[nid].caps & 1 << 3 == 0) return s.group_amp[@intFromEnum(side)];
+            if (s.widgets[nid].caps & (1 << 3) == 0) return s.group_amp[@intFromEnum(side)];
             return s.param(nid, if (side == .in) 0x0D else 0x12);
         }
 
@@ -244,7 +244,7 @@ pub fn Codec(comptime Link: type) type {
             if (!(if (side == .in) w.inAmp() else w.outAmp()) or index > 15) return;
             const gain: u16 = if (on) @truncate(s.ampCaps(nid, side) & 0x7F) else 0x80;
             const which: u16 = if (side == .in) 0x4000 else 0x8000;
-            s.set16(nid, 0x3, which | 0x3000 | @as(u16, @intCast(index)) << 8 | gain);
+            s.set16(nid, 0x3, which | 0x3000 | (@as(u16, @intCast(index)) << 8) | gain);
         }
 
         // ── Routes ──────────────────────────────────────────────────────
@@ -443,7 +443,7 @@ pub fn Codec(comptime Link: type) type {
             s.settled = now;
             var headphones = false;
             for (s.outputs[0..s.n_outputs], 0..) |o, i| {
-                if (o.device == .headphone and now >> @intCast(i) & 1 != 0) headphones = true;
+                if (o.device == .headphone and (now >> @intCast(i)) & 1 != 0) headphones = true;
             }
             if (headphones != s.headphones_in) {
                 s.headphones_in = headphones;
@@ -452,7 +452,7 @@ pub fn Codec(comptime Link: type) type {
             if (s.listening) |old| {
                 var best: ?usize = null;
                 for (s.inputs[0..s.n_inputs], ROUTES..) |in, i| {
-                    if (in.device == .microphone and now >> @intCast(i) & 1 != 0) {
+                    if (in.device == .microphone and (now >> @intCast(i)) & 1 != 0) {
                         best = i - ROUTES;
                         break;
                     }

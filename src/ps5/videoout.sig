@@ -380,14 +380,14 @@ fn nowNs() u64 {
 /// argument, a vblank's number.
 fn eventData(old: i64, arg: u64) i64 {
     const before: u64 = @bitCast(old);
-    const count: u64 = @min((before >> 12 & 0xF) + 1, 0xF);
-    return @bitCast(arg << 16 | count << 12 | (arg >> 48 & 0xFFF));
+    const count: u64 = @min(((before >> 12) & 0xF) + 1, 0xF);
+    return @bitCast((arg << 16) | (count << 12) | ((arg >> 48) & 0xFFF));
 }
 
 /// What `eventData` is given: the event's own 48 bits, and the time in
 /// the 12 above them (they are not part of what a game reads back).
 fn eventArg(payload: u64, time: u64) u64 {
-    return (payload & 0xFFFF_FFFF_FFFF) | (time & 0xFFF) << 48;
+    return (payload & 0xFFFF_FFFF_FFFF) | ((time & 0xFFF) << 48);
 }
 
 /// Posts an event to every queue that asked for it. A queue that is gone
@@ -576,7 +576,7 @@ fn convert(f: Frame, out: [*]u32) bool {
             for (0..g.height) |y| {
                 for (out[y * w ..][0..w], src[y * pitch ..][0..w]) |*o, p| {
                     // (red and blue change places)
-                    o.* = p & 0xFF00_FF00 | (p & 0xFF) << 16 | (p >> 16 & 0xFF);
+                    o.* = (p & 0xFF00_FF00) | ((p & 0xFF) << 16) | ((p >> 16) & 0xFF);
                 }
             }
         },
@@ -586,10 +586,10 @@ fn convert(f: Frame, out: [*]u32) bool {
             for (0..g.height) |y| {
                 for (out[y * w ..][0..w], src[y * pitch ..][0..w]) |*o, p| {
                     // (each colour's top 8 of its 10 bits)
-                    const low = p >> 2 & 0xFF;
-                    const mid = p >> 12 & 0xFF;
-                    const high = p >> 22 & 0xFF;
-                    o.* = 0xFF00_0000 | mid << 8 | if (red_low) low << 16 | high else high << 16 | low;
+                    const low = (p >> 2) & 0xFF;
+                    const mid = (p >> 12) & 0xFF;
+                    const high = (p >> 22) & 0xFF;
+                    o.* = 0xFF00_0000 | (mid << 8) | if (red_low) (low << 16) | high else (high << 16) | low;
                 }
             }
         },
@@ -598,7 +598,7 @@ fn convert(f: Frame, out: [*]u32) bool {
             const red: usize = if (g.layout == .rgba16f) 0 else 2;
             for (0..g.height) |y| {
                 for (out[y * w ..][0..w], src[y * pitch ..][0..w]) |*o, p| {
-                    o.* = 0xFF00_0000 | @as(u32, half8(p[red])) << 16 | @as(u32, half8(p[1])) << 8 | half8(p[2 - red]);
+                    o.* = 0xFF00_0000 | (@as(u32, half8(p[red])) << 16) | (@as(u32, half8(p[1])) << 8) | half8(p[2 - red]);
                 }
             }
         },
@@ -1050,7 +1050,7 @@ fn sceVideoOutGetEventData(ev: ?*const equeue.Event, out: ?*i64) callconv(.c) i3
 fn sceVideoOutGetEventCount(ev: ?*const equeue.Event) callconv(.c) i32 {
     const e = ev orelse return ERROR.INVALID_ADDRESS;
     if (e.filter != equeue.FILTER.VIDEO_OUT) return ERROR.INVALID_EVENT;
-    return @intCast(@as(u64, @bitCast(e.data)) >> 12 & 0xF);
+    return @intCast((@as(u64, @bitCast(e.data)) >> 12) & 0xF);
 }
 
 /// The picture's margins in a window, its colours' gamma, what the screen
@@ -1396,7 +1396,7 @@ test "frames: each pixel format as the display's words; a tiled one only from th
     var addr = [_]u64{@intFromPtr(&abgr)};
     try std.testing.expectEqual(@as(i32, 0), sceVideoOutRegisterBuffers(h, 0, &addr, 1, &attr));
     // Ten bits a colour: red 0x3FF, green 0x200, blue 0.
-    var ten = [_]u32{@as(u32, 0x3FF) << 20 | @as(u32, 0x200) << 10} ** 4;
+    var ten = [_]u32{(@as(u32, 0x3FF) << 20) | (@as(u32, 0x200) << 10)} ** 4;
     sceVideoOutSetBufferAttribute(&attr, FORMAT.A2R10G10B10, TILING.LINEAR, 0, 2, 2, 2);
     addr[0] = @intFromPtr(&ten);
     try std.testing.expectEqual(@as(i32, 1), sceVideoOutRegisterBuffers(h, 1, &addr, 1, &attr));

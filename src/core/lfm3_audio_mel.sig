@@ -219,7 +219,7 @@ test "the mixed-radix FFT equals a direct f64 DFT" {
         var re: f64 = 0;
         var im: f64 = 0;
         for (reference, 0..) |value, j| {
-            const angle = -2.0 * math.pi * @as(f64, @floatFromInt(k * j % WINDOW)) / WINDOW;
+            const angle = -2.0 * math.pi * @as(f64, @floatFromInt((k * j) % WINDOW)) / WINDOW;
             re += value * @cos(angle);
             im += value * @sin(angle);
         }

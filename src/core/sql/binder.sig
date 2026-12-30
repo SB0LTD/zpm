@@ -38,6 +38,8 @@ const catalog_objects = @import("catalog_objects.sig");
 const flat_record = @import("flat_record.sig");
 const record_module = @import("record.sig");
 const row_types = @import("row_types.sig");
+const tsql_types = @import("tsql_types.sig");
+const tsql_functions = @import("tsql_functions.sig");
 const toast = @import("toast.sig");
 const messages = @import("messages.sig");
 const routine_types = @import("routine_types.sig");
@@ -52,6 +54,9 @@ const IC = @import("index_catalog.sig");
 const EX = @import("extensions.sig");
 const join_hash = @import("join_hash.sig");
 const RS = @import("rel_settings.sig");
+const compression = @import("compression.sig");
+const compression_store = @import("compression_store.sig");
+const compression_bind = @import("compression_bind.sig");
 const operator_catalog = @import("operator_catalog.sig");
 const server_sets = @import("server_sets.sig");
 const Error = types.Error;
@@ -460,6 +465,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// A target names a system column of the written row (OLD /
             /// NEW): its images carry them after the table's columns.
             system_columns: bool = false,
+            /// The list reads a FROM / USING item (returning_sources..), or
+            /// holds a subquery that may.
+            reads_sources: bool = false,
             /// One of xmin, cmin, xmax and cmax of the row as written: a
             /// row routed without a conversion has none (Self.routedImage).
             transaction_columns: bool = false,
@@ -1583,7 +1591,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
 
             fn booleanIntegers(self: *const Context) bool {
-                return self.legacy or self.dialect != .postgres;
+                return self.legacy or self.dialect != .postgres or self.session.tsql != .off;
             }
         };
 
@@ -1734,6 +1742,7 @@ pub fn Binder(comptime config: types.Config) type {
                 };
                 item = next;
             }
+            try sealCompressed(context);
         }
 
         pub const no_cte: u8 = 0xff;
@@ -3674,6 +3683,523 @@ pub fn Binder(comptime config: types.Config) type {
 
         const MixSide = enum { left, right };
 
+        // ---- T-SQL (Session.tsql; tsql_translate.sig) -------------------------
+
+        /// What the T-SQL translator writes as `tsql_<name>(...)` where the
+        /// meaning depends on the operands' types, which only binding knows.
+        /// Each becomes the plain expression it stands for, so plans,
+        /// indexes and evaluation see no T-SQL.
+        const TsqlForm = enum {
+            eq, ne, lt, le, gt, ge,
+            /// x IN (...) / x NOT IN (...)
+            in, notin,
+            add, sub, div,
+            /// An ORDER BY or IN (SELECT ...) key.
+            key,
+            isnull,
+            /// The aggregate as T-SQL types it.
+            sum, avg,
+            /// CONVERT's text, truncated integer, number, bit and bytes.
+            str, int, num, bit, bytes, size,
+            /// DATEADD and DATETRUNC, of their date's own type.
+            dateadd, datetrunc,
+        };
+
+        /// Binds a `tsql_*` form whose arguments are typed. False: not one
+        /// (its host functions bind as any host function does).
+        noinline fn tsqlForm(context: *const Context, n: *ast.Node) Error!bool {
+            if (n.kind != .function or n.qualifier.len != 0 or n.name.len == 0 or n.star or n.window != none or n.c != none or n.distinct or n.order != none or n.within_group) return false;
+            const wanted = toName(context, n.name);
+            if (!std.mem.startsWith(u8, wanted.slice(), "tsql_")) return false;
+            const form = std.meta.stringToEnum(TsqlForm, wanted.slice()[5..]) orelse return tsqlCall(context, n, wanted.slice());
+            const first = n.b;
+            if (first == none) return false;
+            const second = context.node(first).next;
+            if (context.report) |report| if (report.active) report.reset();
+            if (form == .in or form == .notin) {
+                if (second == none) return false;
+                context.node(first).next = none;
+                try tsqlIn(context, n, first, second, form == .notin);
+                return true;
+            }
+            const third = if (second == none) none else context.node(second).next;
+            if (form == .dateadd or form == .datetrunc) {
+                if (second == none) return false;
+                context.node(first).next = none;
+                tsqlReplace(context, n, try tsqlDated(context, form == .dateadd, first, second));
+                return true;
+            }
+            if (third != none) return false;
+            context.node(first).next = none;
+            if (second != none) context.node(second).next = none;
+            const made: u16 = switch (form) {
+                .eq => try tsqlCompare(context, first, second, .eq),
+                .ne => try tsqlCompare(context, first, second, .ne),
+                .lt => try tsqlCompare(context, first, second, .lt),
+                .le => try tsqlCompare(context, first, second, .le),
+                .gt => try tsqlCompare(context, first, second, .gt),
+                .ge => try tsqlCompare(context, first, second, .ge),
+                .add => try tsqlArithmetic(context, first, second, .add),
+                .sub => try tsqlArithmetic(context, first, second, .sub),
+                .div => try tsqlArithmetic(context, first, second, .div),
+                .key => if (tsqlText(context, first)) try tsqlFold(context, first, tsqlExact(context, first)) else first,
+                .isnull => try tsqlIsNull(context, first, second),
+                .sum, .avg => try tsqlAggregate(context, first, form == .avg),
+                .str => try tsqlString(context, first, second),
+                .int => try tsqlTruncated(context, first),
+                .num => if (context.node(first).ty == .boolean) try convert(context, first, .int4, -1, .explicit) else first,
+                .bit => try tsqlBit(context, first),
+                .bytes => try tsqlBytes(context, first),
+                .size => try tsqlHost(context, "tsql_datalength", first, try tsqlClassNode(context, first), .int4),
+                .in, .notin, .dateadd, .datetrunc => unreachable,
+            };
+            tsqlReplace(context, n, made);
+            return true;
+        }
+
+        /// `n` becomes the bound expression `made`, in its own place.
+        fn tsqlReplace(context: *const Context, n: *ast.Node, made: u16) void {
+            const saved = n.*;
+            n.* = context.node(made).*;
+            n.next = saved.next;
+            n.depth = @max(saved.depth, n.depth);
+        }
+
+        fn tsqlText(context: *const Context, id: u16) bool {
+            const n = context.node(id);
+            return n.kind != .null_literal and (n.ty == .unknown or value.characterType(n.ty));
+        }
+
+        /// A case-sensitive (_CS_AS / _BIN: "C") operand.
+        fn tsqlExact(context: *const Context, id: u16) bool {
+            const n = context.node(id);
+            return n.collation == collation.c_oid;
+        }
+
+        /// A typed call of a built-in text function over one text argument.
+        fn tsqlTextCall(context: *const Context, func: ast.Func, argument: u16) Error!u16 {
+            const id = try context.pool.add(.{ .kind = .function, .func = func, .b = argument });
+            try context.pool.raise(id, argument);
+            try bindSignature(context, context.node(id), &[_]ast.Type{.text}, .text, true);
+            try deriveCollation(context, id);
+            return id;
+        }
+
+        /// A string as the default collation compares it: trailing spaces
+        /// and (unless `exact`) letter case do not count.
+        fn tsqlFold(context: *const Context, id: u16, exact: bool) Error!u16 {
+            if (context.node(id).ty == .unknown) try coerce(context, id, .text);
+            const trimmed = try tsqlTextCall(context, .rtrim, id);
+            return if (exact) trimmed else tsqlTextCall(context, .lower, trimmed);
+        }
+
+        fn tsqlCompare(context: *const Context, left: u16, right: u16, op: ast.Op) Error!u16 {
+            if (left == none or right == none) return error.UndefinedFunction;
+            var a = left;
+            var b = right;
+            const text_a = tsqlText(context, a);
+            const text_b = tsqlText(context, b);
+            const ta = context.node(a).ty;
+            const tb = context.node(b).ty;
+            if (text_a and text_b) {
+                const exact = tsqlExact(context, a) or tsqlExact(context, b);
+                a = try tsqlFold(context, a, exact);
+                b = try tsqlFold(context, b, exact);
+            } else if (ta == .boolean or tb == .boolean) {
+                if (ta == .boolean) b = try tsqlBoolean(context, b) else a = try tsqlBoolean(context, a);
+                // A number no bit has: compared as numbers.
+                if (context.node(a).ty != context.node(b).ty and context.node(a).ty != .unknown and context.node(b).ty != .unknown) {
+                    if (context.node(a).ty == .boolean) a = try convert(context, a, .int4, -1, .explicit);
+                    if (context.node(b).ty == .boolean) b = try convert(context, b, .int4, -1, .explicit);
+                }
+            } else if (value.characterType(ta) and tb != .unknown) {
+                // The type that is not a string has precedence.
+                a = try convert(context, a, tb, -1, .explicit);
+            } else if (value.characterType(tb) and ta != .unknown) {
+                b = try convert(context, b, ta, -1, .explicit);
+            }
+            return plainComparison(context, a, b, op);
+        }
+
+        /// The other side of a bit: the constants 0 and 1 as bits, a string
+        /// read as one, any other number as it is.
+        fn tsqlBoolean(context: *const Context, id: u16) Error!u16 {
+            const n = context.node(id);
+            if (n.kind == .int_literal and (n.integer == 0 or n.integer == 1)) {
+                try legacyBoolean(context, id);
+                return id;
+            }
+            if (value.characterType(n.ty)) return convert(context, id, .boolean, -1, .explicit);
+            return id;
+        }
+
+        fn tsqlIn(context: *const Context, n: *ast.Node, left: u16, head: u16, negated: bool) Error!void {
+            const saved = n.*;
+            var a = left;
+            var list = head;
+            var result = context.node(a).ty;
+            var text = tsqlText(context, a);
+            var other: ast.Type = .unknown;
+            var item = list;
+            while (item != none) : (item = context.node(item).next) {
+                const ty = context.node(item).ty;
+                if (ty != .unknown and !value.characterType(ty)) {
+                    text = false;
+                    try unifyInto(&other, ty);
+                }
+            }
+            if (text) {
+                const exact = tsqlExact(context, a);
+                a = try tsqlFold(context, a, exact);
+                var previous: u16 = none;
+                item = list;
+                while (item != none) {
+                    const following = context.node(item).next;
+                    context.node(item).next = none;
+                    const folded = try tsqlFold(context, item, exact);
+                    if (previous == none) list = folded else context.node(previous).next = folded;
+                    previous = folded;
+                    item = following;
+                }
+                result = .text;
+            } else {
+                if (result == .boolean) {
+                    item = list;
+                    while (item != none) : (item = context.node(item).next) if (context.node(item).kind == .int_literal) try legacyBoolean(context, item);
+                } else if (result == .unknown or value.characterType(result)) {
+                    if (other == .unknown) return error.UndefinedFunction;
+                    a = try convert(context, a, other, -1, .explicit);
+                    result = other;
+                } else if (other != .unknown) try unifyInto(&result, other);
+                if (result == .unknown) return error.UndefinedFunction;
+                if (value.integral(result)) {
+                    item = list;
+                    while (item != none) : (item = context.node(item).next) if (context.node(item).ty == .unknown) try coerce(context, item, result);
+                }
+                a = try convert(context, a, result, -1, .implicit);
+                list = try convertListMode(context, list, result, -1, .explicit);
+            }
+            n.* = .{ .kind = .in_list, .a = a, .b = list, .negated = negated, .ty = .boolean, .constant = isConstant(context, a) and listConstant(context, list), .next = saved.next, .depth = saved.depth };
+            const id = nodeIndex(context, n);
+            try context.pool.raise(id, a);
+            item = list;
+            while (item != none) : (item = context.node(item).next) try context.pool.raise(id, item);
+        }
+
+        fn tsqlBinary(context: *const Context, op: ast.Op, a: u16, b: u16) Error!u16 {
+            const id = try context.pool.add(.{ .kind = .binary, .op = op, .a = a, .b = b });
+            const n = context.node(id);
+            n.constant = isConstant(context, a) and isConstant(context, b);
+            if (op == .concat) n.ty = .text else try arithmeticType(context, n);
+            try context.pool.raise(id, n.a);
+            try context.pool.raise(id, n.b);
+            try deriveCollation(context, id);
+            return id;
+        }
+
+        fn tsqlConcatOperand(context: *const Context, id: u16) Error!u16 {
+            if (context.node(id).ty == .unknown) {
+                try coerce(context, id, .text);
+                return id;
+            }
+            return convert(context, id, .text, -1, .implicit);
+        }
+
+        fn tsqlNumber(ty: ast.Type) bool {
+            return value.integral(ty) or ty == .numeric or ty == .float4 or ty == .float8;
+        }
+
+        fn tsqlArithmetic(context: *const Context, left: u16, right: u16, op: ast.Op) Error!u16 {
+            if (left == none or right == none) return error.UndefinedFunction;
+            var a = left;
+            var b = right;
+            const character_a = context.node(a).ty == .unknown or value.characterType(context.node(a).ty);
+            const character_b = context.node(b).ty == .unknown or value.characterType(context.node(b).ty);
+            if (op == .add and character_a and character_b) return tsqlBinary(context, .concat, try tsqlConcatOperand(context, a), try tsqlConcatOperand(context, b));
+            if (op == .add and context.node(a).ty == .bytea and context.node(b).ty == .bytea) {
+                const id = try tsqlBinary(context, .concat, a, b);
+                context.node(id).ty = .bytea;
+                return id;
+            }
+            if (context.node(a).ty == .boolean) a = try convert(context, a, .int4, -1, .explicit);
+            if (context.node(b).ty == .boolean) b = try convert(context, b, .int4, -1, .explicit);
+            // A string meets the other operand as its type.
+            if (value.characterType(context.node(a).ty) and tsqlNumber(context.node(b).ty)) a = try convert(context, a, context.node(b).ty, -1, .explicit);
+            if (value.characterType(context.node(b).ty) and tsqlNumber(context.node(a).ty)) b = try convert(context, b, context.node(a).ty, -1, .explicit);
+            const ta = context.node(a).ty;
+            const tb = context.node(b).ty;
+            if (op != .div and ta == .timestamp and tsqlNumber(tb)) return tsqlHost(context, if (op == .add) "tsql_dateshift" else "tsql_dateback", a, b, .timestamp);
+            if (op == .add and tb == .timestamp and tsqlNumber(ta)) return tsqlHost(context, "tsql_dateshift", b, a, .timestamp);
+            if (op != .div or !(ta == .numeric or tb == .numeric) or ta == .float8 or tb == .float8 or ta == .float4 or tb == .float4) return tsqlBinary(context, op, a, b);
+            // decimal / decimal: truncated to the scale T-SQL gives it.
+            const scale = tsqlQuotientScale(tsqlPrecision(context, a), tsqlPrecision(context, b));
+            return tsqlScaled(context, try tsqlBinary(context, .div, a, b), scale);
+        }
+
+        const TsqlPrecision = struct { precision: i32 = 38, scale: i32 = -1 };
+
+        /// The decimal(p, s) an operand has; scale -1 when nothing says.
+        fn tsqlPrecision(context: *const Context, id: u16) TsqlPrecision {
+            const n = context.node(id);
+            switch (n.ty) {
+                .int2 => return .{ .precision = 5, .scale = 0 },
+                .int4 => return .{ .precision = 10, .scale = 0 },
+                .int8 => return .{ .precision = 19, .scale = 0 },
+                else => {},
+            }
+            const typmod = if (n.kind == .column or n.kind == .cast) n.typmod else -1;
+            if (typmod < 4) return .{};
+            return .{ .precision = (typmod - 4) >> 16, .scale = (typmod - 4) & 0x7ff };
+        }
+
+        /// decimal division's result scale (SQL Server's "Precision, scale,
+        /// and length"): max(6, s1 + p2 + 1), cut back to 6 where the
+        /// precision would pass 38.
+        fn tsqlQuotientScale(a: TsqlPrecision, b: TsqlPrecision) i32 {
+            if (a.scale < 0 or b.scale < 0) return 6;
+            const scale = @max(6, a.scale + b.precision + 1);
+            const precision = a.precision - a.scale + b.scale + scale;
+            if (precision <= 38) return scale;
+            return @max(scale - (precision - 38), @min(scale, 6));
+        }
+
+        /// A numeric truncated to `scale` digits, as decimal(38, scale).
+        fn tsqlScaled(context: *const Context, id: u16, scale: i32) Error!u16 {
+            const digits = try context.pool.add(.{ .kind = .int_literal, .integer = scale, .ty = .int4, .constant = true });
+            const argument = try convert(context, id, .numeric, -1, .implicit);
+            context.node(argument).next = digits;
+            const cut = try context.pool.add(.{ .kind = .function, .func = .trunc, .b = argument, .ty = .numeric, .constant = isConstant(context, argument) });
+            try context.pool.raise(cut, argument);
+            return tsqlCast(context, cut, .numeric, ((@as(i32, 38) << 16) | scale) + 4);
+        }
+
+        fn tsqlCast(context: *const Context, id: u16, ty: ast.Type, typmod: i32) Error!u16 {
+            const cast_id = try context.pool.add(.{ .kind = .cast, .cast_type = ty, .typmod = typmod, .a = id, .ty = ty });
+            context.node(cast_id).constant = isConstant(context, id);
+            castCollation(context, cast_id, id);
+            return cast_id;
+        }
+
+        /// ISNULL(a, b): the type of `a`.
+        fn tsqlIsNull(context: *const Context, a: u16, second: u16) Error!u16 {
+            if (second == none) return error.UndefinedFunction;
+            if (context.node(a).kind == .null_literal) return second;
+            var b = second;
+            var ty = context.node(a).ty;
+            if (ty == .unknown) {
+                try coerce(context, a, .text);
+                ty = .text;
+            }
+            if (ty == .boolean) b = try tsqlBit(context, b);
+            if (value.integral(ty)) b = try tsqlTruncated(context, b);
+            if (context.node(b).ty == .unknown) try coerce(context, b, ty) else if (!(value.integral(ty) and value.integral(context.node(b).ty))) b = try convert(context, b, ty, -1, .explicit);
+            context.node(a).next = b;
+            const id = try context.pool.add(.{ .kind = .coalesce, .b = a, .ty = ty, .constant = isConstant(context, a) and isConstant(context, b) });
+            try context.pool.raise(id, a);
+            try context.pool.raise(id, b);
+            try deriveCollation(context, id);
+            return id;
+        }
+
+        /// SUM and AVG over integers are integers (AVG truncated), and AVG
+        /// over decimal(p, s) has at least six digits.
+        fn tsqlAggregate(context: *const Context, id: u16, average: bool) Error!u16 {
+            const n = context.node(id);
+            const argument = if (n.kind == .aggregate) n.a else if (n.kind == .function and n.func == .window_call) n.b else none;
+            const input: ast.Type = if (argument == none) .unknown else context.node(argument).ty;
+            if (input == .int2 or input == .int4 or (input == .unknown and n.ty == .int8)) return convert(context, if (average) try tsqlTruncated(context, id) else id, .int4, -1, .explicit);
+            if (input == .int8) return convert(context, if (average) try tsqlTruncated(context, id) else id, .int8, -1, .explicit);
+            if (!average or n.ty != .numeric) return id;
+            const scale = if (argument == none) 6 else @max(6, tsqlPrecision(context, argument).scale);
+            return tsqlScaled(context, id, scale);
+        }
+
+        /// A number without its fraction, a bit as 0 or 1.
+        fn tsqlTruncated(context: *const Context, id: u16) Error!u16 {
+            const ty = context.node(id).ty;
+            if (ty == .boolean) return convert(context, id, .int4, -1, .explicit);
+            if (ty != .numeric and ty != .float4 and ty != .float8) return id;
+            const target: ast.Type = if (ty == .numeric) .numeric else .float8;
+            const argument = try convert(context, id, target, -1, .implicit);
+            const cut = try context.pool.add(.{ .kind = .function, .func = .trunc, .b = argument, .ty = target, .constant = isConstant(context, argument) });
+            try context.pool.raise(cut, argument);
+            return cut;
+        }
+
+        /// CONVERT(bit, x): any number but 0 is 1.
+        fn tsqlBit(context: *const Context, id: u16) Error!u16 {
+            const n = context.node(id);
+            if (n.kind == .int_literal) {
+                n.integer = @intFromBool(n.integer != 0);
+                try legacyBoolean(context, id);
+                return id;
+            }
+            if (!tsqlNumber(n.ty)) return id;
+            const zero = try context.pool.add(.{ .kind = .int_literal, .integer = 0, .ty = .int4, .constant = true });
+            return plainComparison(context, id, zero, .ne);
+        }
+
+        /// The SQL Server type of a value, as tsql_functions.sig names it
+        /// (Class): what a text conversion or a size depends on.
+        fn tsqlClass(context: *const Context, id: u16) tsql_types.Class {
+            const n = context.node(id);
+            if (n.kind == .column and n.nominal != 0 and !n.nominal_array) if (tsqlIdentity(context, n.nominal)) |marker| switch (marker) {
+                tsql_types.Marker.tinyint => return .tinyint,
+                tsql_types.Marker.money, tsql_types.Marker.smallmoney => return .money,
+                tsql_types.Marker.datetime => return .datetime,
+                tsql_types.Marker.smalldatetime => return .smalldatetime,
+                tsql_types.Marker.varchar, tsql_types.Marker.char => return .single,
+                else => {},
+            };
+            return switch (n.ty) {
+                .boolean => .bit,
+                .int2 => .smallint,
+                .int4 => .int,
+                .int8 => .bigint,
+                .numeric => .decimal,
+                .float4 => .real,
+                .float8 => .float,
+                .date => .date,
+                .time => .time,
+                .timestamp => if (n.typmod == 3) .datetime else .datetime2,
+                .timestamptz => .datetimeoffset,
+                .uuid => .uniqueidentifier,
+                .bytea => .binary,
+                .unknown, .text, .varchar, .bpchar, .name => .national,
+                else => .other,
+            };
+        }
+
+        fn tsqlClassNode(context: *const Context, id: u16) Error!u16 {
+            return context.pool.add(.{ .kind = .int_literal, .integer = @intFromEnum(tsqlClass(context, id)), .ty = .int4, .constant = true });
+        }
+
+        /// CONVERT(<string>, x [, style]).
+        fn tsqlString(context: *const Context, id: u16, style: u16) Error!u16 {
+            const ty = context.node(id).ty;
+            if (ty == .unknown) {
+                try coerce(context, id, .text);
+                return id;
+            }
+            if (value.characterType(ty) or value.integral(ty)) return convert(context, id, .text, -1, .explicit);
+            const class = try tsqlClassNode(context, id);
+            context.node(class).next = style;
+            return tsqlHost(context, "tsql_text", id, class, .text);
+        }
+
+        /// CONVERT(varbinary, x) without a style.
+        fn tsqlBytes(context: *const Context, id: u16) Error!u16 {
+            const ty = context.node(id).ty;
+            if (ty == .bytea) return id;
+            if (ty == .unknown) try coerce(context, id, .text);
+            return switch (tsqlClass(context, id)) {
+                .national, .single, .tinyint, .smallint, .int, .bigint, .bit, .uniqueidentifier => tsqlHost(context, "tsql_tobytes", id, try tsqlClassNode(context, id), .bytea),
+                else => error.UnsupportedStatement,
+            };
+        }
+
+        /// A call of the dialect's own host function `name` over `first`
+        /// and the list `rest`.
+        fn tsqlHost(context: *const Context, name: []const u8, first: u16, rest: u16, result: ast.Type) Error!u16 {
+            if (context.node(first).ty == .unknown) try coerce(context, first, .text);
+            context.node(first).next = rest;
+            var count: usize = 1;
+            var item = rest;
+            while (item != none) : (item = context.node(item).next) count += 1;
+            const found = tsql_functions.resolve(name, count) orelse return error.UndefinedFunction;
+            const id = try context.pool.add(.{ .kind = .function, .func = .host_function, .integer = found.id, .b = first, .ty = result });
+            item = first;
+            while (item != none) : (item = context.node(item).next) try context.pool.raise(id, item);
+            try deriveCollation(context, id);
+            return id;
+        }
+
+        /// A call of tsql_functions.sig as the translator wrote it.
+        fn tsqlCall(context: *const Context, n: *ast.Node, name: []const u8) Error!bool {
+            var count: usize = 0;
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) count += 1;
+            const found = tsql_functions.resolve(name, count) orelse return false;
+            if (context.report) |report| if (report.active) report.reset();
+            var constant = true;
+            item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                if (context.node(item).ty == .unknown) try coerce(context, item, .text);
+                constant = constant and isConstant(context, item);
+            }
+            n.func = .host_function;
+            n.integer = found.id;
+            n.ty = found.result;
+            n.typmod = -1;
+            n.constant = constant;
+            return true;
+        }
+
+        /// DATEADD(part, n, d) (as `d, part, n`) and DATETRUNC(part, d): a
+        /// string is read as a datetime.
+        fn tsqlDated(context: *const Context, add: bool, first: u16, rest: u16) Error!u16 {
+            var date = first;
+            const ty = context.node(date).ty;
+            if (ty == .unknown) try coerce(context, date, .timestamp) else if (value.characterType(ty)) date = try convert(context, date, .timestamp, -1, .explicit);
+            const result = context.node(date).ty;
+            if (result != .timestamp and result != .timestamptz and result != .date and result != .time) return error.UndefinedFunction;
+            if (context.node(rest).ty == .unknown) try coerce(context, rest, .text);
+            return tsqlHost(context, if (add) "tsql_adddate" else "tsql_truncdate", date, rest, result);
+        }
+
+        /// An assignment T-SQL converts and PostgreSQL does not: any number
+        /// or string to bit, a string to a number or date, a fraction cut
+        /// for an integer. Null: PostgreSQL's assignment.
+        fn tsqlAssigned(context: *const Context, id: u16, target: ast.Type) Error!?u16 {
+            const ty = context.node(id).ty;
+            if (target == .boolean and tsqlNumber(ty)) return try tsqlBit(context, id);
+            if (value.integral(target) and (tsqlNumber(ty) or ty == .boolean)) return try convert(context, try tsqlTruncated(context, id), target, -1, .explicit);
+            if (ty == .boolean and tsqlNumber(target)) return try convert(context, try convert(context, id, .int4, -1, .explicit), target, -1, .explicit);
+            if (value.characterType(ty) and !value.characterType(target) and value.castable(ty, target, .explicit)) return try convert(context, id, target, -1, .explicit);
+            return null;
+        }
+
+        /// The marker of a column's `sys` type (tsql_types.sig), by its domain.
+        noinline fn tsqlIdentity(context: *const Context, domain: u32) ?i32 {
+            const objects = compositeCatalog(context) orelse return null;
+            const index = objects.byOid(.domain, domain, context.snapshot) orelse return null;
+            return tsql_types.markerOf(objects.items[index].name.slice());
+        }
+
+        /// A column reference no name matched as written: the one name that
+        /// matches in another letter case (the default collation compares
+        /// identifiers so). False: none; more than one is ambiguous.
+        noinline fn tsqlColumn(context: *const Context, scope: *const Scope, n: *ast.Node, err: Error) Error!bool {
+            if (err != error.ColumnNotFound and err != error.TableNotFound and err != error.UndefinedObject) return false;
+            if (n.star or n.name.len == 0) return false;
+            const wanted = toName(context, n.name);
+            const qualifier: ?V.Name = if (n.qualifier.len != 0) toName(context, n.qualifier) else null;
+            var current: ?*const Scope = scope;
+            var level: u8 = 0;
+            while (current) |s| {
+                var found: ?[2]usize = null;
+                for (s.rels[s.rel_first..s.rel_count], s.rel_first..) |*rel, index| {
+                    if (qualifier) |q| {
+                        if (!types.keyword(rel.name.slice(), q.slice())) continue;
+                    } else if (rel.qualified_only) continue;
+                    for (0..relationWidth(context, rel)) |column| {
+                        if (!types.keyword(relationColumnName(context, rel, column), wanted.slice())) continue;
+                        if (found != null) return false;
+                        found = .{ index, column };
+                    }
+                }
+                if (found) |hit| {
+                    if (context.report) |report| if (report.active) report.reset();
+                    try opaqueColumn(context, scope, &s.rels[hit[0]], hit[1]);
+                    bindColumn(context, scope, n, s, level, hit[0], hit[1]);
+                    return true;
+                }
+                current = s.parent;
+                level += 1;
+            }
+            return false;
+        }
+
         /// Session.sqlite_semantics: which operand of a number / string pair
         /// is the string (null: not such a pair, or PostgreSQL's rules).
         fn sqliteNumericMix(context: *const Context, left: ast.Type, right: ast.Type) ?MixSide {
@@ -5426,7 +5952,8 @@ pub fn Binder(comptime config: types.Config) type {
                     if (config_node.kind == .text_literal) _ = try Io.TextSearch.configByName(E.literalText(context.source, config_node.text).slice());
                     return builtinSignature(context, n, args[0..2], &[_]T{ .text, .text }, .tsquery);
                 },
-                .pg_get_sequence_data => return typeSequenceData(context, n, args[0..count]),
+                .pg_get_sequence_data => return typeSequenceData(context, n, args[0..count], .record),
+                .pg_sequence_last_value => return typeSequenceData(context, n, args[0..count], .int8),
                 .pg_input_is_valid, .pg_input_error_info => return typeInputCheck(context, scope, n, args[0..count], f),
                 .tsquery_and, .tsquery_or => return builtinSignature(context, n, args[0..count], &[_]T{ .tsquery, .tsquery }, .tsquery),
                 .tsquery_not => return builtinSignature(context, n, args[0..count], &[_]T{.tsquery}, .tsquery),
@@ -5532,8 +6059,9 @@ pub fn Binder(comptime config: types.Config) type {
         /// relation the name denotes, 42P01 when missing), an OID or an
         /// integer (int8 through its range-checked cast); name, bpchar and
         /// other types match no function (42883). The result is an
-        /// anonymous record (last_value int8, is_called boolean).
-        noinline fn typeSequenceData(context: *const Context, n: *ast.Node, args: []u16) Error!void {
+        /// anonymous record (last_value int8, is_called boolean);
+        /// pg_sequence_last_value(regclass) resolves alike and gives int8.
+        noinline fn typeSequenceData(context: *const Context, n: *ast.Node, args: []u16, output: ast.Type) Error!void {
             if (args.len != 1) return error.UndefinedFunction;
             const argument = args[0];
             switch (context.node(argument).ty) {
@@ -5551,7 +6079,7 @@ pub fn Binder(comptime config: types.Config) type {
             const depth = context.node(args[0]).depth + 1;
             if (depth > config.expr_depth) return over(context, .expr_depth, error.StatementTooComplex);
             n.depth = @max(n.depth, depth);
-            finishBuiltin(context, n, args[0..1], .record, true);
+            finishBuiltin(context, n, args[0..1], output, true);
             n.typmod = -1;
             n.constant = false;
         }
@@ -7510,51 +8038,55 @@ pub fn Binder(comptime config: types.Config) type {
                 return bindRoutineCall(context, n, count);
             }
             if (n.within_group) return typeOrderedSet(context, scope, n);
-            switch (orderedSetName(context, n)) {
-                // ParseFuncOrColumn: an ordered-set aggregate needs WITHIN GROUP.
-                .percentile_cont, .percentile_disc, .mode => if (n.window == none and n.qualifier.len == 0)
-                    return failAt(context, error.WrongObjectType, identStart(n.name)).message("WITHIN GROUP is required for ordered-set aggregate {s}", .{toName(context, n.name).slice()}).raise(),
-                else => {},
-            }
-            if (n.order != none) {
-                // Aggregate ORDER BY is not implemented for window functions;
-                // elsewhere ORDER BY needs an aggregate (42809).
-                if (n.window != none) return error.UnsupportedStatement;
-                if (aggregateKind(context, n) == .none and !userAggregateNamed(context, n)) return error.WrongObjectType;
-            }
-            if(n.window!=none) return typeWindow(context,scope,n);
-            if(valueWindowName(context,n)) {try typeValueArguments(context,scope,n);return error.WrongObjectType;}
-            if(offsetWindowName(context,n)) {
-                try typeOffsetArguments(context,scope,n);
-                return error.WrongObjectType;
-            }
-            if(rankWindowName(context,n)) {try typeRankArguments(context,scope,n);return error.WrongObjectType;}
-            const window_name=toName(context,n.name);
-            if(types.same(window_name.slice(),"ntile")) {try typeNtileArgument(context,scope,n);return error.WrongObjectType;}
-            switch (n.func) {
-                // Bound internally (identity defaults, reg casts): already typed.
-                .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out, .regprocedure_in, .regprocedure_out, .regrole_in, .regrole_out, .regx_in, .regx_out => {
-                    n.constant = false;
-                    return;
-                },
-                // Bound routine calls and variables (B11 wave 3).
-                .routine, .routine_param, .host_function => {
-                    n.constant = false;
-                    return;
-                },
-                // Built by typePairAggregate with typed arguments.
-                .aggregate_pair => return,
-                else => {},
-            }
-            const agg = aggregateKind(context, n);
-            if (agg != .none) {
-                try typeAggregate(context, scope, n, agg);
-                return outerLevelAggregate(context, scope, n);
-            }
-            // A user aggregate (round 2, routines lane).
-            if (n.func == .none and userAggregateNamed(context, n)) {
-                try typeUserAggregate(context, scope, n, false);
-                return outerLevelAggregate(context, scope, n);
+            // A subscript carries its base's name for messages, and calls nothing:
+            // (array_agg(x))[1], or a column rank[1], is no aggregate or window call.
+            if (n.func != .array_subscript) {
+                switch (orderedSetName(context, n)) {
+                    // ParseFuncOrColumn: an ordered-set aggregate needs WITHIN GROUP.
+                    .percentile_cont, .percentile_disc, .mode => if (n.window == none and n.qualifier.len == 0)
+                        return failAt(context, error.WrongObjectType, identStart(n.name)).message("WITHIN GROUP is required for ordered-set aggregate {s}", .{toName(context, n.name).slice()}).raise(),
+                    else => {},
+                }
+                if (n.order != none) {
+                    // Aggregate ORDER BY is not implemented for window functions;
+                    // elsewhere ORDER BY needs an aggregate (42809).
+                    if (n.window != none) return error.UnsupportedStatement;
+                    if (aggregateKind(context, n) == .none and !userAggregateNamed(context, n)) return error.WrongObjectType;
+                }
+                if(n.window!=none) return typeWindow(context,scope,n);
+                if(valueWindowName(context,n)) {try typeValueArguments(context,scope,n);return error.WrongObjectType;}
+                if(offsetWindowName(context,n)) {
+                    try typeOffsetArguments(context,scope,n);
+                    return error.WrongObjectType;
+                }
+                if(rankWindowName(context,n)) {try typeRankArguments(context,scope,n);return error.WrongObjectType;}
+                const window_name=toName(context,n.name);
+                if(types.same(window_name.slice(),"ntile")) {try typeNtileArgument(context,scope,n);return error.WrongObjectType;}
+                switch (n.func) {
+                    // Bound internally (identity defaults, reg casts): already typed.
+                    .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out, .regprocedure_in, .regprocedure_out, .regrole_in, .regrole_out, .regx_in, .regx_out => {
+                        n.constant = false;
+                        return;
+                    },
+                    // Bound routine calls and variables (B11 wave 3).
+                    .routine, .routine_param, .host_function => {
+                        n.constant = false;
+                        return;
+                    },
+                    // Built by typePairAggregate with typed arguments.
+                    .aggregate_pair => return,
+                    else => {},
+                }
+                const agg = aggregateKind(context, n);
+                if (agg != .none) {
+                    try typeAggregate(context, scope, n, agg);
+                    return outerLevelAggregate(context, scope, n);
+                }
+                // A user aggregate (round 2, routines lane).
+                if (n.func == .none and userAggregateNamed(context, n)) {
+                    try typeUserAggregate(context, scope, n, false);
+                    return outerLevelAggregate(context, scope, n);
+                }
             }
             if (n.distinct or n.c != none or n.star) return error.UndefinedFunction;
             // GREATEST/LEAST are grammar forms, not ordinary named functions.
@@ -7629,6 +8161,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .routine, .routine_param, .host_function => {},
                 .none => return bindRoutineCall(context, n, count) catch |err| {
+                    if (err == error.UndefinedFunction and try tsqlForm(context, n)) return;
                     if (err == error.UndefinedFunction and try typeNameCallCast(context, n, count)) return;
                     if (err == error.UndefinedFunction and try rangeOperatorFunction(context, n, count)) return;
                     if (err == error.UndefinedFunction and try textSearchIoCall(context, n, count)) return;
@@ -10538,6 +11071,8 @@ pub fn Binder(comptime config: types.Config) type {
                     // A routine parameter is a Param, no function call
                     // (an inlined SQL body's arguments; round 16).
                     .routine_param => {},
+                    // T-SQL's own functions are pure (tsql_functions.sig).
+                    .host_function => if (n.integer < tsql_functions.first_id) return false,
                     // coerce_type runs the input function of a literal at
                     // once: 'name'::regclass is a constant.
                     .regclass_in, .regtype_in, .regnamespace_in, .regprocedure_in, .regrole_in, .regx_in => {
@@ -10900,6 +11435,7 @@ pub fn Binder(comptime config: types.Config) type {
             try typeExpr(&sub, &scope, id);
             try booleanArgument(&sub, id);
             markStoredSources(&sub, id, -1);
+            try sealCompressed(&sub);
             return id;
         }
 
@@ -11045,6 +11581,7 @@ pub fn Binder(comptime config: types.Config) type {
             for (entry.constraints[0..entry.constraint_count], 0..) |*constraint, position| {
                 if (constraint.kind == .check and flags[position] and !constraint.not_enforced) checks[position] = try bindCheckText(context, constraint.expression.slice(), index);
             }
+            try sealCompressed(context);
         }
 
         /// The flagged generated columns of a table, bound for its rows
@@ -11055,6 +11592,7 @@ pub fn Binder(comptime config: types.Config) type {
             for (entry.columns[0..entry.column_count], 0..) |*column, position| {
                 if (column.default_kind == .generated and flags[position]) generated[position] = try bindExpressionText(context, column, index, storedSource(index, position));
             }
+            try sealCompressed(context);
         }
 
         /// CHECK expressions of a table definition just written to storage
@@ -11273,9 +11811,10 @@ pub fn Binder(comptime config: types.Config) type {
                             break :blk .any;
                         };
                 }
-            } else if (conflict.action == .update) {
+            } else if (conflict.action == .update and !context.session.mysql) {
                 return (if (conflict.at != 0) failAt(context, error.Syntax, conflict.at) else fail(context, error.Syntax)).message("ON CONFLICT DO UPDATE requires inference specification or constraint name", .{}).hint("For example, ON CONFLICT (column_name).", .{}).raise();
             } else {
+                // (ON DUPLICATE KEY UPDATE reads this way too: any key.)
                 out.arbiter = .any;
             }
             out.action = conflict.action;
@@ -11327,7 +11866,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// SET STATISTICS / STORAGE / COMPRESSION (ddl-alter): PostgreSQL's
-        /// checks; nothing is stored.
+        /// checks (bindSettings keeps the last two).
         fn checkColumnOption(context: *const Context, table: []const u8, columns: []const V.Column, option: anytype) Error!void {
             // A column by number is an index's (ATExecSetStatistics, 0A000).
             if (option.option == .index_statistics) {
@@ -11343,7 +11882,9 @@ pub fn Binder(comptime config: types.Config) type {
                     .statistics => if (option.value < -1) return error.InvalidParameterValue,
                     // Fixed-length types "can only have storage PLAIN" (42804).
                     .storage_external, .storage_extended, .storage_main => if (!varlenaColumn(column.data_type)) return error.TypeMismatch,
-                    .storage_plain, .storage_default, .compression_pglz, .compression_lz4, .compression_default, .index_statistics => {},
+                    // GetAttributeCompression.
+                    .compression_pglz, .compression_lz4 => try compressible(context, column),
+                    .storage_plain, .storage_default, .compression_default, .index_statistics => {},
                 }
                 return;
             }
@@ -11361,6 +11902,35 @@ pub fn Binder(comptime config: types.Config) type {
                 .storage_default => 0,
                 else => null,
             };
+        }
+
+        /// The attcompression letter SET COMPRESSION gives (0: DEFAULT);
+        /// null for an option other than COMPRESSION.
+        fn compressionLetter(option: Ast.ColumnOption) ?u8 {
+            return switch (option) {
+                .compression_pglz => 'p',
+                .compression_lz4 => 'l',
+                .compression_default => 0,
+                else => null,
+            };
+        }
+
+        /// A fixed-length type has no compression method (0A000).
+        fn compressible(context: *const Context, column: *const V.Column) Error!void {
+            if (varlenaColumn(column.data_type)) return;
+            return fail(context, error.UnsupportedStatement).message("column data type {s} does not support compression", .{typeDisplayName(types.typeOfData(column.data_type))}).raise();
+        }
+
+        /// A column's attcompression setting: p, l, or 0.
+        fn columnCompression(context: *const Context, oid: u32, attnum: usize) u8 {
+            const pool = context.rel_options orelse return 0;
+            const letter = compression_store.setting(pool.find(oid), attnum);
+            return if (letter == compression_store.default_letter) 0 else letter;
+        }
+
+        fn compressionName(letter: u8) []const u8 {
+            const method = compression.Method.fromLetter(letter) orelse return "???";
+            return method.name();
         }
 
         /// A column's attstorage: its stored setting (rel_settings "s"),
@@ -12847,11 +13417,6 @@ pub fn Binder(comptime config: types.Config) type {
             // CoerceToDomain (domains lane): a domain's non-default
             // collation is the result's (implicit) unless the input's is
             // explicit, as parse_collate.c.
-            if (n.kind == .cast and n.domain_cast and n.nominal == 0 and !n.boolean and merged.state != .explicit and collation.collatable(n.ty)) {
-                // information_schema's character_data and yes_or_no.
-                n.collation = collation.c_oid;
-                n.collation_state = .implicit;
-            }
             if (n.kind == .cast and n.domain_cast and n.nominal != 0 and merged.state != .explicit and collation.collatable(n.ty)) {
                 const domain_collation = domainCollation(context, if (n.nominal_array) n.nominal - 1 else n.nominal);
                 if (domain_collation != 0) {
@@ -12863,6 +13428,8 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// A version-2 domain's collation (0: its base type's).
         fn domainCollation(context: *const Context, oid: u32) u32 {
+            // information_schema's character_data and yes_or_no.
+            if (information_schema.domainOf(oid)) |domain| return if (information_schema.domainCollates(domain)) collation.c_oid else 0;
             const objects = compositeCatalog(context) orelse return 0;
             const index = objects.byOid(.domain, oid, context.snapshot) orelse return 0;
             const domain = &objects.items[index].domain;
@@ -13033,6 +13600,7 @@ pub fn Binder(comptime config: types.Config) type {
                         return;
                     }
                     resolveColumn(context, scope, n) catch |err| {
+                        if (context.session.tsql != .off and try tsqlColumn(context, scope, n, err)) return;
                         // transformColumnRef: `rel.name` naming no column of
                         // rel is the call name(rel) (functional notation).
                         if (err == error.ColumnNotFound and n.qualifier.len != 0 and !n.star and ast.columnSchema(n) == null and context.dialect == .postgres) {
@@ -14512,6 +15080,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if (value.integral(target) and value.integral(ty)) return id;
             if (ty == target) return id;
+            if (context.session.tsql != .off) if (try tsqlAssigned(context, id, target)) |converted| return converted;
             return convert(context, id, target, -1, .assignment) catch |err| assignmentMismatch(context, id, column, ty, target, err);
         }
 
@@ -15254,7 +15823,9 @@ pub fn Binder(comptime config: types.Config) type {
             const id = try P.parseExpression(text, context.pool);
             const scope = tableScope(&sub, table);
             try typeExpr(&sub, &scope, id);
-            return if (immutableExpression(&sub, id, false)) id else null;
+            if (!immutableExpression(&sub, id, false)) return null;
+            try sealCompressed(&sub);
+            return id;
         }
 
         fn bindIndexText(context: *const Context, text: []const u8, table: usize, predicate: bool) Error!u16 {
@@ -16136,6 +16707,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 },
             };
+            if (context.session.tsql == .identity and n.kind == .column and n.nominal != 0 and !n.nominal_array) return tsqlIdentity(context, n.nominal) orelse n.typmod;
             return switch (n.kind) {
                 .column, .aggregate => n.typmod,
                 .cast => if (n.typmod == ast.mysql_integer_cast_typmod) -1 else n.typmod,
@@ -16222,9 +16794,10 @@ pub fn Binder(comptime config: types.Config) type {
                     for (entry.columns[0..entry.column_count], 0..) |*column, position| {
                         if (out.count == config.columns) return over(context, .columns, error.ColumnCapacity);
                         out.targets[out.count] = try context.pool.add(.{ .kind = .column, .relation = relation, .column = @intCast(position), .ty = types.typeOfData(column.data_type), .typmod = column.typmod });
+                        if (column.not_null_state.packs) compression_bind.mark(context.pool, context.node(out.targets[out.count]));
                         out.names[out.count] = column.name;
                         out.types[out.count] = column.data_type;
-                        out.typmods[out.count] = column.typmod;
+                        out.typmods[out.count] = if (context.session.tsql == .identity and column.domain != 0) tsqlIdentity(context, column.domain) orelse column.typmod else column.typmod;
                         if (deleted) out.deleted_columns.set(out.count);
                         if (list.output and fixedInt4(context, &.{.{ .table = index }}, out.targets[out.count]))
                             out.non_null_columns.set(out.count);
@@ -16270,6 +16843,9 @@ pub fn Binder(comptime config: types.Config) type {
                 else if (frameStart(context, first.expr)) |start| failAt(context, error.Syntax, start) else fail(context, error.Syntax);
                 return builder.message("RETURNING must have at least one column", .{}).raise();
             }
+            if (sources != null) for (out.targets[0..out.count]) |id| {
+                out.reads_sources = out.reads_sources or readsSources(context, id);
+            };
             const base = entry.column_count;
             for (out.targets[0..out.count]) |id| if (imageSystemColumn(context, id, base, false)) {
                 out.system_columns = true;
@@ -16282,6 +16858,25 @@ pub fn Binder(comptime config: types.Config) type {
             return out;
         }
 
+        /// Expression `id` of a RETURNING list reads a FROM / USING item; a
+        /// subquery counts (its outer references are not walked).
+        fn readsSources(context: *const Context, id: u16) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => return true,
+                .column => if (n.level != 0 or n.relation >= returning_sources) return true,
+                else => {},
+            }
+            if (readsSources(context, n.a) or readsSources(context, n.c)) return true;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (readsSources(context, item)) return true;
+                return false;
+            }
+            return readsSources(context, n.b);
+        }
+
         /// Expression `id` reads a system column of a RETURNING image
         /// (relations 0 .. 2, at `base` past the table's columns);
         /// `written`: one other than ctid, of the row as written (not OLD).
@@ -16289,7 +16884,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (id == none) return false;
             const n = context.node(id);
             if (n.kind == .column and n.level == 0 and n.relation < returning_sources and n.column >= base and n.column < base + system_column_count and
-                (!written or n.relation != 1 and n.column != base)) return true;
+                (!written or (n.relation != 1 and n.column != base))) return true;
             if (imageSystemColumn(context, n.a, base, written) or imageSystemColumn(context, n.c, base, written)) return true;
             if (listOwner(n.kind)) {
                 var item = n.b;
@@ -17912,6 +18507,15 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn userColumnType(context: *const Context, definition: *const Ast.ColumnDef, column: *V.Column) Error!void {
             if (definition.typmod >= 0 and (try userTypeLookup(context, definition.user_type, definition.user_type_schema, .base_type, false)) == null) return error.UnsupportedStatement;
+            if (informationDomainNamed(context, definition.user_type, definition.user_type_schema)) |domain| {
+                // One of information_schema's own domains, or an array of it.
+                const base = types.dataTypeOf(information_schema.domainType(domain));
+                column.data_type = if (definition.user_array) types.arrayData(base) orelse return error.UnsupportedStatement else base;
+                column.domain = information_schema.domainOid(domain) + @intFromBool(definition.user_array);
+                column.typmod = information_schema.domainTypmod(domain);
+                if (column.collation == 0 and information_schema.domainCollates(domain)) column.collation = collation.c_oid;
+                return;
+            }
             if (try userTypeLookup(context, definition.user_type, definition.user_type_schema, .domain, true)) |index| {
                 const object = &compositeCatalog(context).?.items[index];
                 const info = object.domain;
@@ -18207,39 +18811,46 @@ pub fn Binder(comptime config: types.Config) type {
             return true;
         }
 
-        /// A cast to one of information_schema's own domains, which are not
-        /// user types: the base type's cast and typmod; those with a CHECK
-        /// or a collation keep CoerceToDomain (`integer` holds the domain,
-        /// `nominal` 0). false for any other name.
-        fn bindInformationDomain(context: *const Context, n: *ast.Node) Error!bool {
-            if (context.dialect != .postgres or n.name.len == 0) return false;
-            const name = toName(context, n.name);
-            const domain = information_schema.domainNamed(name.slice()) orelse return false;
-            if (n.qualifier.len == 0) {
+        /// The one of information_schema's own domains a (qualified) type
+        /// name denotes, or null.
+        fn informationDomainNamed(context: *const Context, name_ident: ast.Ident, qualifier: ast.Ident) ?information_schema.Domain {
+            if (context.dialect != .postgres or name_ident.len == 0) return null;
+            const name = toName(context, name_ident);
+            const domain = information_schema.domainNamed(name.slice()) orelse return null;
+            if (qualifier.len == 0) {
                 // The search path's first schema with a type of that name.
-                if (!context.routine_path_known) return false;
+                if (!context.routine_path_known) return null;
                 const user_types = compositeCatalog(context);
                 for (context.relation_path orelse context.routine_path) |candidate| {
-                    if (candidate == information_schema_namespace) break;
-                    if (user_types) |objects| if (objects.userTypeNameTaken(candidate, name.slice(), context.snapshot)) return false;
-                    if (tableRowTypeIn(context, candidate, name.slice()) != null) return false;
-                } else return false;
-            } else if (!types.same(toName(context, n.qualifier).slice(), "information_schema")) return false;
+                    if (candidate == information_schema.namespace) break;
+                    if (user_types) |objects| if (objects.userTypeNameTaken(candidate, name.slice(), context.snapshot)) return null;
+                    if (tableRowTypeIn(context, candidate, name.slice()) != null) return null;
+                } else return null;
+            } else if (!types.same(toName(context, qualifier).slice(), "information_schema")) return null;
+            return domain;
+        }
+
+        /// A cast to one of information_schema's own domains, which are no
+        /// catalog objects; false for any other name.
+        fn bindInformationDomain(context: *const Context, n: *ast.Node) Error!bool {
+            const domain = informationDomainNamed(context, n.name, n.qualifier) orelse return false;
+            try setInformationDomain(n, domain);
+            return true;
+        }
+
+        /// The base type's cast and typmod; those with a CHECK or a
+        /// collation keep CoerceToDomain. The value's type is the domain,
+        /// or with `star` its array type (`nominal`).
+        fn setInformationDomain(n: *ast.Node, domain: information_schema.Domain) Error!void {
             const base = information_schema.domainType(domain);
             n.cast_type = if (n.star) types.arrayType(base) orelse return error.UnsupportedStatement else base;
             n.typmod = information_schema.domainTypmod(domain);
             n.domain_cast = information_schema.domainChecks(domain);
             n.boolean = false;
-            n.nominal = 0;
-            n.nominal_array = false;
-            n.integer = @intFromEnum(domain);
-            return true;
+            n.nominal = information_schema.domainOid(domain) + @intFromBool(n.star);
+            n.nominal_array = n.star;
+            n.integer = 0;
         }
-
-        const information_schema_namespace = blk: {
-            for (catalog.namespaces) |namespace| if (std.mem.eql(u8, namespace.name, "information_schema")) break :blk namespace.oid;
-            unreachable;
-        };
 
         /// A cast to an enum type (domains lane, B11 wave 6): enum_value with
         /// the type's OID as typmod (`[]`: its array type).
@@ -18327,6 +18938,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// Whether user type OID `oid` is a domain's array type.
         fn domainArrayType(context: *const Context, oid: u32) bool {
+            if (oid < catalog_objects.first_oid) return information_schema.arrayDomainOf(oid) != null;
             const user_types = compositeCatalog(context) orelse return false;
             if (user_types.byOid(.domain, oid, context.snapshot) != null) return false;
             return oid > catalog_objects.first_oid and user_types.byOid(.domain, oid - 1, context.snapshot) != null;
@@ -18366,6 +18978,8 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// The domain (or `domain[]`) a value or column names, else `ty`.
         fn nominalTypeName(context: *const Context, oid: u32, ty: ast.Type, out: *[128]u8) []const u8 {
+            if (information_schema.domainOf(oid) orelse information_schema.arrayDomainOf(oid)) |domain|
+                return std.fmt.bufPrint(out, "information_schema.{s}{s}", .{ information_schema.domainName(domain), if (information_schema.arrayDomainOf(oid) != null) "[]" else "" }) catch typeDisplayName(ty);
             if (oid != 0) if (compositeCatalog(context)) |user_types| {
                 const array = domainArrayType(context, oid);
                 if (user_types.byOid(.domain, if (array) oid - 1 else oid, context.snapshot)) |index|
@@ -18586,13 +19200,19 @@ pub fn Binder(comptime config: types.Config) type {
 
         const Int4Source = union(enum) { table: usize, query: u16 };
 
-        /// Admit fixed TDS INT4 only from bound expressions that cannot
-        /// produce NULL. The relation map contains only direct, non-extended
-        /// FROM items. Conversions and general expressions remain nullable.
+        /// The answer tells a SQL Server client which columns cannot be NULL.
+        fn tellsNullability(context: *const Context) bool {
+            return context.dialect == .tds or context.session.tsql == .identity;
+        }
+
+        /// What cannot be NULL in a SQL Server client's result: columns
+        /// declared NOT NULL and INT constants. The relation map contains
+        /// only direct, non-extended FROM items. Conversions and general
+        /// expressions remain nullable.
         fn fixedInt4(context: *const Context, relations: []const ?Int4Source, id: u16) bool {
             if (id == none) return false;
             const node = context.node(id);
-            if (node.ty != .int4 or node.planned_null) return false;
+            if (node.planned_null or (node.ty != .int4 and node.kind != .column)) return false;
             return switch (node.kind) {
                 .int_literal => true,
                 .unary => signedLiteral(context, id) != null,
@@ -18661,6 +19281,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (out.count == config.columns) return over(context, .columns, error.ColumnCapacity);
                         const data_type = projectedDataType(context, column.data_type);
                         const id = try context.pool.add(.{ .kind = .column, .column = @intCast(index), .ty = types.typeOfData(data_type), .typmod = column.typmod, .nominal = column.domain });
+                        if (column.not_null_state.packs) compression_bind.mark(context.pool, context.node(id));
                         if (column.domain != 0 and domainArrayType(context, column.domain)) {
                             context.node(id).nominal_array = true;
                             if (!out.has_nominal_types) @memset(&out.nominal_types, .{});
@@ -18670,8 +19291,8 @@ pub fn Binder(comptime config: types.Config) type {
                         out.targets[out.count] = id;
                         out.names[out.count] = column.name;
                         out.types[out.count] = data_type;
-                        out.typmods[out.count] = column.typmod;
-                        if (context.dialect == .tds and fixedInt4(context, &.{origin}, id))
+                        out.typmods[out.count] = if (context.session.tsql == .identity and column.domain != 0) tsqlIdentity(context, column.domain) orelse column.typmod else column.typmod;
+                        if (tellsNullability(context) and fixedInt4(context, &.{origin}, id))
                             out.non_null_columns.set(out.count);
                         out.count += 1;
                     }
@@ -18714,7 +19335,7 @@ pub fn Binder(comptime config: types.Config) type {
                 out.names[out.count] = if (target.alias) |alias| toName(context, alias) else targetName(context, target.expr);
                 out.types[out.count] = types.dataTypeOf(context.node(target.expr).ty);
                 out.typmods[out.count] = outputTypmod(context, target.expr);
-                if (context.dialect == .tds and fixedInt4(context, &.{origin}, target.expr))
+                if (tellsNullability(context) and fixedInt4(context, &.{origin}, target.expr))
                     out.non_null_columns.set(out.count);
                 out.count += 1;
             }
@@ -18812,7 +19433,10 @@ pub fn Binder(comptime config: types.Config) type {
                 if (stored != 0) return stored;
                 return collation.typeCollation(ty);
             }
-            if (rel.view == null and rel.plan != none) return planColumnCollation(context, &plansOf(context).items[rel.plan], column, ty);
+            if (rel.view) |view| {
+                // information_schema's character_data and yes_or_no.
+                if (catalog.viewColumns(view)[column].domain) |domain| if (information_schema.domainCollates(domain)) return collation.c_oid;
+            } else if (rel.plan != none) return planColumnCollation(context, &plansOf(context).items[rel.plan], column, ty);
             return collation.typeCollation(ty);
         }
 
@@ -18971,6 +19595,26 @@ pub fn Binder(comptime config: types.Config) type {
             return @intCast(typed.typmod);
         }
 
+        /// The information_schema domain a system view's column is of (0:
+        /// none, as in every pg_catalog relation).
+        fn viewColumnDomain(view: catalog.View, column: usize) u32 {
+            const domain = catalog.viewColumns(view)[column].domain orelse return 0;
+            return information_schema.domainOid(domain);
+        }
+
+        /// The domain of a derived column: a FROM subquery's or view's
+        /// output column keeps its expression's (exprType of the Var), a
+        /// routine's result column its declared one. A CTE's columns, which
+        /// may still be binding, and a set operation's (a partitioned
+        /// table is one of all its partitions: too long a walk for every
+        /// column reference) report their base types.
+        fn derivedColumnDomain(context: *const Context, rel: *const Relation, column: usize) u32 {
+            if (rel.plan == none or rel.cte != no_cte) return 0;
+            const plan = &plansOf(context).items[rel.plan];
+            if (plan.series != .none or plan.function != none) return functionColumnDomain(context, rel, column);
+            return if (plan.set_op != .none) 0 else outputDomain(context, plan, column);
+        }
+
         /// The domain of a routine's result column in FROM (domain-routines
         /// lane): its OUT parameter's or result type's; 0 for others.
         fn functionColumnDomain(context: *const Context, rel: *const Relation, column: usize) u32 {
@@ -19045,11 +19689,12 @@ pub fn Binder(comptime config: types.Config) type {
                 n.kind = .column;
                 n.ty = relationColumnType(context, rel, column);
                 n.typmod = relationColumnTypmod(context, rel, column);
+                markCompressed(context, rel, column, n);
                 // A regclass (regtype, ...) column of a table or FROM item
                 // keeps printing names.
                 if (n.ty == .oid and rel.view == null) n.reg = ast.regKind(n.typmod);
                 // A domain column's values are named by the domain.
-                n.nominal = if (rel.view == null) if (rel.table) |index| context.tables[index].columns[column].domain else functionColumnDomain(context, rel, column) else 0;
+                n.nominal = if (rel.view) |view| viewColumnDomain(view, column) else if (rel.table) |index| context.tables[index].columns[column].domain else derivedColumnDomain(context, rel, column);
                 n.nominal_array = n.nominal != 0 and domainArrayType(context, n.nominal);
                 // A secured family's hidden tableoid is no column of the table.
                 const hidden = rel.family_tableoid and column + 1 == plansOf(context).items[rel.plan].count;
@@ -19079,6 +19724,20 @@ pub fn Binder(comptime config: types.Config) type {
                     def.path_used = true;
                 }
             }
+        }
+
+        /// Marks a reference to a table's column that may hold compressed
+        /// values (compression_bind.sig).
+        inline fn markCompressed(context: *const Context, rel: *const Relation, column: usize, n: *ast.Node) void {
+            if (rel.view != null) return;
+            const index = rel.table orelse return;
+            if (context.tables[index].columns[column].not_null_state.packs) compression_bind.mark(context.pool, n);
+        }
+
+        /// The bound references to compressed columns, made ready to run:
+        /// the last step of binding anything that is evaluated.
+        pub inline fn sealCompressed(context: *const Context) Error!void {
+            if (context.pool.compressed) try compression_bind.seal(context.pool, context.plans);
         }
 
         fn columnNode(context: *const Context, scope: *const Scope, relation: usize, column: usize) Error!u16 {
@@ -19558,13 +20217,16 @@ pub fn Binder(comptime config: types.Config) type {
         /// CoerceToDomain of a bound value: a cast to the domain (or domain
         /// array type) `typed.domain` over it.
         fn domainCoercion(context: *const Context, id: u16, typed: *const routine_types.ValueType) Error!u16 {
-            const user_types = compositeCatalog(context) orelse return error.UnsupportedStatement;
             const array = typed.kind == .domain_array;
             const oid = if (array) typed.domain - 1 else typed.domain;
-            const index = user_types.byOid(.domain, oid, context.snapshot) orelse return error.UndefinedObject;
+            const own = information_schema.domainOf(oid);
+            const index = if (own != null) 0 else blk: {
+                const user_types = compositeCatalog(context) orelse return error.UnsupportedStatement;
+                break :blk user_types.byOid(.domain, oid, context.snapshot) orelse return error.UndefinedObject;
+            };
             const cast_id = try context.pool.add(.{ .kind = .cast, .a = id, .star = array });
             const n = context.node(cast_id);
-            try setDomainCast(context, n, index);
+            if (own) |domain| try setInformationDomain(n, domain) else try setDomainCast(context, n, index);
             n.ty = n.cast_type;
             n.constant = false;
             castCollation(context, cast_id, id);
@@ -20146,10 +20808,12 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.kind == .function and n.window != none) return error.WindowingError;
             const column = target orelse {
                 if (n.ty == .unknown) try coerce(context, id, .text);
+                try sealCompressed(context);
                 return id;
             };
             const bound = try assignment(context, id, column);
             if (column.data_type == .boolean and context.node(bound).ty != .boolean) return error.TypeMismatch;
+            try sealCompressed(context);
             return bound;
         }
 
@@ -20165,12 +20829,18 @@ pub fn Binder(comptime config: types.Config) type {
             const n = context.node(id);
             if (n.kind == .aggregate) return error.GroupingError;
             if (n.kind == .function and n.window != none) return error.WindowingError;
-            if (n.ty == .record or n.ty == .unknown) return assignment(context, id, target);
+            if (n.ty == .record or n.ty == .unknown) {
+                const bound = try assignment(context, id, target);
+                try sealCompressed(context);
+                return bound;
+            }
             n.next = none;
             const row = try context.pool.add(.{ .kind = .row_constructor, .b = id, .ty = .record, .typmod = -1 });
             context.node(row).constant = isConstant(context, id);
             try context.pool.raise(row, id);
-            return assignment(context, row, target);
+            const bound = try assignment(context, row, target);
+            try sealCompressed(context);
+            return bound;
         }
 
         /// `schema.table.column` (B11 wave 5): the relation must be an
@@ -20624,6 +21294,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (s.system_rows) return relation < returning_sources;
             if (s.target_rows) {
                 if (relation == 0) context.pool.target_system = true;
+                if (relation == 0 and which >= 2) context.pool.target_system_written = true;
                 return relation == 0;
             }
             if (s.plan == none) return false;
@@ -23541,6 +24212,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const left = outputDomain(context, &plans.items[p.left], column);
                 return if (left != 0 and left == outputDomain(context, &plans.items[p.right], column)) left else 0;
             }
+            if (p.values != none or p.function != none) return 0;
             if (column >= p.count or column >= p.targets.len or p.targets[column] == none) return 0;
             return context.node(p.targets[column]).nominal;
         }
@@ -27097,7 +27769,7 @@ pub fn Binder(comptime config: types.Config) type {
             try lowerGroupSetCalls(context,id);
             try lowerWindows(context,id);
             if (q.order_count != 0) try lowerDistinctSets(context,id);
-            if (context.dialect == .tds and !p.grouped and p.window_count == 0) {
+            if (tellsNullability(context) and !p.grouped and p.window_count == 0) {
                 var direct: [config.relations]?Int4Source = @splat(null);
                 for (p.sources[0..p.source_count], 0..) |operand, index| {
                     if (operand.group_end != none) {
@@ -27887,6 +28559,7 @@ pub fn Binder(comptime config: types.Config) type {
                 }
             }
             if(context.describe_only) return;
+            try sealCompressed(context);
             try planOutputDemand(context,bound);
             try validatePlannedExpressions(context,bound);
             if(context.plans) |plans| for(plans.items[0..plans.len],0..) |*plan,index| {
@@ -28731,6 +29404,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (create.partition_of) |parent| try bindPartitionOf(context, create, table_name, namespace, parent, bound) else try bindCreateAs(context, create, table_name, namespace, bound);
                         if (bound.* == .create_table) {
                             bound.create_table.extras.on_commit = on_commit;
+                            if (create.partition_of != null) try createCompression(context, create, bound.create_table, &reloptions);
                             bound.create_table.extras.reloptions = reloptions;
                             if (create.partition_of != null) bound.create_table.plain_definition = plain;
                         }
@@ -28880,6 +29554,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     out.extras.on_commit = on_commit;
                     try createStorage(context, create, out, &reloptions);
+                    try createCompression(context, create, out, &reloptions);
                     if (create.foreign) {
                         try foreignTable(context, create, &reloptions);
                         out.extras.relkind = 'f';
@@ -29000,7 +29675,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     // SQLite's INSERT OR action: a syntax error under
                     // PostgreSQL's rules (OR is reserved there).
-                    if (insert.or_action != .none and !context.session.sqlite_semantics) return error.Syntax;
+                    if (insert.or_action != .none and !context.session.sqlite_semantics and !context.session.mysql) return error.Syntax;
                     bound.* = .{ .insert = .{ .table = index, .count = count, .rows = insert.rows, .row_count = insert.row_count, .replace = insert.replace, .or_action = insert.or_action } };
                     const out = &bound.insert;
                     for (0..count) |position| out.mapping[position] = @intCast(mapping[position]);
@@ -29118,7 +29793,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // An inheritance parent's UPDATE reaches its children
                     // through Database.familyMutation, one member at a time.
                     if (!family and !update.only and hasChildren(context, entry.oid)) return error.UnsupportedStatement;
-                    if (update.or_action != .none and !context.session.sqlite_semantics) return error.Syntax;
+                    if (update.or_action != .none and !context.session.sqlite_semantics and !context.session.mysql) return error.Syntax;
                     bound.* = .{ .update = .{ .table = index, .values = @splat(none), .where = none, .key = none, .or_action = update.or_action } };
                     const out = &bound.update;
                     var with_env: CteEnv = .{};
@@ -29129,6 +29804,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     scope.target_rows = true;
                     context.pool.target_system = false;
+                    context.pool.target_system_written = false;
                     const items = context.pool.assignmentsOf(update.assignments);
                     var folded: std.StaticBitSet(config.columns) = .empty;
                     for (items, 0..) |*item, position| {
@@ -29170,8 +29846,10 @@ pub fn Binder(comptime config: types.Config) type {
                     out.where = try orderedQuals(context, try withSecurity(context, &scope, try bindWhere(context, &scope, update.where), update.security, update.table));
                     scope.target_rows = false;
                     out.system_row = context.pool.target_system;
-                    // RETURNING joins FROM's rows again, by WHERE over the stored row.
-                    if (out.system_row and out.from != none and update.returning.targets.len != 0) return error.UnsupportedStatement;
+                    // RETURNING joins FROM's rows again, by WHERE over the old
+                    // row with its ctid and xmin (returningSourceRow); the
+                    // write changed the other system columns.
+                    const written = context.pool.target_system_written;
                     if (out.from != none and out.current_of == null and !out.system_row) try joinQuals(context, out.where, out.from, &out.quals);
                     out.current_of = update.current_of;
                     // The key probe reads relation 0 only: no probe with FROM.
@@ -29182,6 +29860,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindChecks(context, index, entry, &out.checks);
                     if (update.returning.output and out.from != none) return error.UnsupportedStatement;
                     out.returning = try bindReturning(context, index, &update.returning, if (family) update.alias orelse update.table else update.alias, .update, &scope);
+                    if (written and out.returning.reads_sources) return error.UnsupportedStatement;
                     return;
                 },
                 .delete => {
@@ -29206,14 +29885,16 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     scope.target_rows = true;
                     context.pool.target_system = false;
+                    context.pool.target_system_written = false;
                     out.where = try orderedQuals(context, try withSecurity(context, &scope, try bindWhere(context, &scope, delete.where), delete.security, delete.table));
                     scope.target_rows = false;
                     out.system_row = context.pool.target_system;
-                    if (out.system_row and out.using != none and delete.returning.targets.len != 0) return error.UnsupportedStatement;
+                    const written = context.pool.target_system_written;
                     if (out.using != none and delete.current_of == null and !out.system_row) try joinQuals(context, out.where, out.using, &out.quals);
                     out.current_of = delete.current_of;
                     if (delete.returning.output and out.using != none) return error.UnsupportedStatement;
                     out.returning = try bindReturning(context, index, &delete.returning, if (family) delete.alias orelse delete.table else delete.alias, .delete, &scope);
+                    if (written and out.returning.reads_sources) return error.UnsupportedStatement;
                     if (out.using == none) out.key = primaryKey(context, &context.tables[index], out.where);
                     if (out.key == none and out.current_of == null) out.index = planIndex(context, index, out.where);
                     return;
@@ -29352,7 +30033,8 @@ pub fn Binder(comptime config: types.Config) type {
             const raw = context.source[options.unknown_type_at..][0..options.unknown_type_len];
             var buffer: [64]u8 = undefined;
             if (raw.len > buffer.len) return;
-            const name = std.ascii.lowerString(buffer[0..raw.len], raw);
+            const name = buffer[0..raw.len];
+            _ = std.ascii.lowerString(name, raw);
             if (compositeCatalog(context)) |user_types| if (user_types.userTypeNameTaken(catalog.public_namespace, name, context.snapshot)) return;
             if (context.catalog.findIn(catalog.public_namespace, name, context.snapshot) != null) return;
             return fail(context, error.UndefinedObject).message("type \"{s}\" does not exist", .{name}).position(options.unknown_type_at).raise();
@@ -30931,6 +31613,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .replica_identity => true,
                 // The method its later partitions take (no recursion).
                 .set_access_method => true,
+                // So for the compression method.
+                .column_option => |*option| compressionLetter(option.option) != null,
                 .validate_constraint => |ident| blk: {
                     const keyed = &context.tables[index];
                     const name = toName(context, ident);
@@ -30969,9 +31653,12 @@ pub fn Binder(comptime config: types.Config) type {
             var sets_defaults = alter.actions.len != 0;
             var has_legacy_options = false;
             for (context.pool.actionsOf(alter.actions)) |*action| {
-                // SET STATISTICS / COMPRESSION store nothing either; SET
-                // STORAGE of a plain table is kept (attstorage, bindSettings).
-                const kept_storage = action.* == .column_option and kind == 'r' and storageLetter(action.column_option.option) != null;
+                // SET STATISTICS stores nothing either; SET STORAGE of a
+                // plain table is kept (attstorage, bindSettings).
+                // So is a table's compression method; a materialized view's
+                // is only checked (docs/SQL_COMPRESSION.md).
+                const kept_storage = action.* == .column_option and ((kind == 'r' and storageLetter(action.column_option.option) != null) or
+                    ((kind == 'r' or kind == 'p') and compressionLetter(action.column_option.option) != null));
                 const legacy = action.* == .legacy_attribute_options or (action.* == .column_option and !kept_storage) or
                     (action.* == .column_settings and attverOnly(alter, context, &action.column_settings));
                 has_legacy_options = has_legacy_options or legacy;
@@ -32300,7 +32987,8 @@ pub fn Binder(comptime config: types.Config) type {
             var any = current.len != 0;
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
                 .set_persistence, .table_options, .cluster_on, .without_cluster, .set_access_method, .replica_identity, .column_settings, .of_type, .not_of => any = true,
-                .column_option => |*option| any = any or storageLetter(option.option) != null,
+                .column_option => |*option| any = any or storageLetter(option.option) != null or compressionLetter(option.option) != null,
+                .add_column => |*added| any = any or added.column.storage != 0 or added.column.compression != 0,
                 else => {},
             };
             if (!any) return;
@@ -32322,6 +33010,13 @@ pub fn Binder(comptime config: types.Config) type {
                 if (RS.columnSetting(list.slice(), position + 1, 's') == null) continue;
                 var next = Step.swap(&lists, &which, &list);
                 try RS.putColumnSetting(list.slice(), position + 1, 's', null, &next);
+                list = next;
+            }
+            // Its compression method goes when the new type has none.
+            for (out.columns[0..out.count], 0..) |*column, position| {
+                if (varlenaColumn(column.data_type) or compression_store.setting(list.slice(), position + 1) == 0) continue;
+                var next = Step.swap(&lists, &which, &list);
+                try RS.putColumnSetting(list.slice(), position + 1, 'c', null, &next);
                 list = next;
             }
             var method_set = false;
@@ -32351,6 +33046,36 @@ pub fn Binder(comptime config: types.Config) type {
                     var next = Step.swap(&lists, &which, &list);
                     try RS.putColumnSetting(list.slice(), position + 1, 's', if (letter == 0 or letter == own) null else &[_]u8{letter}, &next);
                     list = next;
+                } else if (compressionLetter(option.option)) |letter| {
+                    // ATExecSetCompression, which never recurses.
+                    if (context.family_target != null) continue;
+                    const column_name = toName(context, option.column);
+                    const position = alterColumn(out, column_name.slice()) orelse
+                        return missingAttribute(context, out.name.slice(), column_name.slice());
+                    // DEFAULT leaves a column without a method alone, and
+                    // hands one that has it to default_toast_compression.
+                    const chosen = if (letter != 0) letter else compression_store.default_letter;
+                    if (letter == 0 and compression_store.setting(list.slice(), position + 1) == 0) continue;
+                    var next = Step.swap(&lists, &which, &list);
+                    try RS.putColumnSetting(list.slice(), position + 1, 'c', &[_]u8{chosen}, &next);
+                    list = next;
+                },
+                // ADD COLUMN ... STORAGE s COMPRESSION m.
+                .add_column => |*added| {
+                    if (added.column.storage == 0 and added.column.compression == 0) continue;
+                    const position = alterColumn(out, toName(context, added.column.name).slice()) orelse continue;
+                    const column = &out.columns[position];
+                    if (added.column.storage != 0 and added.column.storage != types.typeStorage(column.data_type)) {
+                        var next = Step.swap(&lists, &which, &list);
+                        try RS.putColumnSetting(list.slice(), position + 1, 's', &[_]u8{added.column.storage}, &next);
+                        list = next;
+                    }
+                    if (added.column.compression != 0) {
+                        try compressible(context, column);
+                        var next = Step.swap(&lists, &which, &list);
+                        try RS.putColumnSetting(list.slice(), position + 1, 'c', &[_]u8{added.column.compression}, &next);
+                        list = next;
+                    }
                 },
                 .set_persistence => |unlogged| {
                     const own = tablePersistence(context, entry);
@@ -32716,6 +33441,60 @@ pub fn Binder(comptime config: types.Config) type {
                 reloptions.bytes[reloptions.len] = 0;
                 reloptions.len += 1;
             }
+        }
+
+        /// attcompression of a new table's columns (MergeAttributes,
+        /// expandTableLikeClause): the parents' and the LIKE INCLUDING
+        /// COMPRESSION sources' methods (which must agree, 42804), then the
+        /// column's own clause.
+        fn createCompression(context: *const Context, create: *const Ast.CreateTable, out: *const Create, reloptions: *S.RelOptions) Error!void {
+            var slots: [3 + ast.inherit_more]usize = undefined;
+            var count: usize = 0;
+            if (create.partition_of) |parent| {
+                slots[0] = try resolveQualified(context, parent.schema, parent.name);
+                count = 1;
+            }
+            if (create.inherits != null) {
+                var parent_slots: [1 + ast.inherit_more]usize = undefined;
+                for (try inheritParents(context, create, out.namespace, &parent_slots)) |slot| {
+                    slots[count] = slot;
+                    count += 1;
+                }
+            }
+            for ([_]?Ast.Like{ create.like, create.like_more }) |maybe| if (maybe) |like| if (like.compression) {
+                slots[count] = (try resolveRelation(context, like.table.schema, like.table.name)).slot;
+                count += 1;
+            };
+            for (out.columns[0..out.count], 0..) |*column, position| {
+                const name = column.name.slice();
+                var letter: u8 = 0;
+                for (slots[0..count]) |slot| {
+                    const source = &context.tables[slot];
+                    const at = definitionColumn(source.columns[0..source.column_count], name) orelse continue;
+                    const own = columnCompression(context, source.oid, @as(usize, at) + 1);
+                    try sameCompression(context, name, letter, own);
+                    if (own != 0) letter = own;
+                }
+                for (context.pool.columnDefsOf(create.columns)) |*definition| {
+                    if (definition.compression == 0 or !types.same(toName(context, definition.name).slice(), name)) continue;
+                    try compressible(context, column);
+                    try sameCompression(context, name, letter, definition.compression);
+                    letter = definition.compression;
+                }
+                if (letter == 0) continue;
+                var bytes: [S.reloptions_capacity]u8 = undefined;
+                var next: RS.Builder = .{ .out = &bytes };
+                RS.putColumnSetting(reloptions.slice(), position + 1, 'c', &[_]u8{letter}, &next) catch
+                    return fail(context, error.ProgramLimitExceeded).message("the storage parameters of one table take more than {d} bytes (a limit of the engine with no option of its own)", .{S.reloptions_capacity}).raise();
+                @memcpy(reloptions.bytes[0..next.len], next.slice());
+                reloptions.len = @intCast(next.len);
+            }
+        }
+
+        fn sameCompression(context: *const Context, name: []const u8, first: u8, second: u8) Error!void {
+            if (first == 0 or second == 0 or first == second) return;
+            return fail(context, error.TypeMismatch).message("column \"{s}\" has a compression method conflict", .{name})
+                .detail("{s} versus {s}", .{ compressionName(first), compressionName(second) }).raise();
         }
 
         fn sourceColumn(context: *const Context, parents: []const usize, source: InheritedSource) *const V.Column {
@@ -35582,6 +36361,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             try typeExpr(context, &scope, id);
             try booleanArgument(context, id);
+            try sealCompressed(context);
             return id;
         }
 
@@ -35657,6 +36437,8 @@ pub fn Binder(comptime config: types.Config) type {
                 // A domain-typed output column needs USAGE on its domain
                 // (BuildDescForRelation; test11a, round 15).
                 const domain = outputDomain(context, plan, index);
+                // The column is of the domain, or its array type.
+                if (context.dialect == .postgres) column.domain = domain;
                 if (domain != 0) if (context.type_usage) |usage| if (context.dialect == .postgres)
                     try usage.check(usage.ptr, domain, plan.tys[index], typmod, false, context.snapshot);
                 if (index < create.as_columns.len) column.name = toName(context, context.pool.namesOf(create.as_columns)[index]);
@@ -36061,6 +36843,7 @@ pub fn Binder(comptime config: types.Config) type {
                             const ty = relationColumnType(context, rel, column);
                             const typmod = relationColumnTypmod(context, rel, column);
                             result.targets[result.count] = try context.pool.add(.{ .kind = .column, .relation = @intCast(relation), .column = @intCast(column), .ty = ty, .typmod = typmod });
+                            markCompressed(context, rel, column, context.node(result.targets[result.count]));
                             result.names[result.count] = literalName(relationColumnName(context, rel, column));
                             result.types[result.count] = types.dataTypeOf(ty);
                             result.typmods[result.count] = typmod;
@@ -37415,6 +38198,7 @@ pub fn Binder(comptime config: types.Config) type {
                 try validatePlannedStored(context,&seen,index,&out.defaults);
                 try validatePlannedStored(context,&seen,index,&out.generated);
             }
+            try sealCompressed(context);
             return out;
         }
     };

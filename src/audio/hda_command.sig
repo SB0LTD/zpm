@@ -190,7 +190,7 @@ const Fake = struct {
         while (f.corb_rp != f.get(u16, 0x48) and f.regs[0x5D] & 1 == 0) {
             f.corb_rp = (f.corb_rp + 1) % entries(f.regs[0x4E]);
             const word = f.page[f.corb_rp];
-            if (f.chatter) f.respond(0xDEAD, 0x10 | word >> 28);
+            if (f.chatter) f.respond(0xDEAD, 0x10 | (word >> 28));
             f.respond(answer(word), word >> 28);
         }
     }
@@ -223,7 +223,7 @@ const FakeBus = struct {
     }
     pub fn read16(b: *FakeBus, at: u16) u16 {
         return switch (at) {
-            0x4A => b.f.get(u16, 0x4A) & 0x8000 | b.f.corb_rp,
+            0x4A => (b.f.get(u16, 0x4A) & 0x8000) | b.f.corb_rp,
             0x58 => b.f.rirb_wp,
             else => b.f.get(u16, at),
         };

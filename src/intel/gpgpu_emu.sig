@@ -191,7 +191,7 @@ pub const Emu = struct {
 /// Bits hi..lo of a structure, numbered through its words.
 fn field(w: []align(1) const u32, hi: u32, lo: u32) u64 {
     var v: u64 = 0;
-    for (lo..hi + 1) |b| v |= @as(u64, w[b / 32] >> @intCast(b % 32) & 1) << @intCast(b - lo);
+    for (lo..hi + 1) |b| v |= @as(u64, (w[b / 32] >> @intCast(b % 32)) & 1) << @intCast(b - lo);
     return v;
 }
 /// An address field: its value in place, low bits zero.
@@ -228,7 +228,7 @@ const Stream = struct {
             const left = s.w[s.i..];
             const kind = h >> 29;
             if (kind == 0) {
-                switch (h >> 23 & 0x3f) {
+                switch ((h >> 23) & 0x3f) {
                     0 => s.i += 1,
                     0x0a => return,
                     else => return s.bad("an MI command"),
@@ -285,7 +285,7 @@ const Stream = struct {
     }
 
     fn pipelineSelect(s: *Stream, h: u32) Bad!void {
-        const mask: u32 = if (s.e.gen == .gen8) 3 else h >> 8 & 0xff;
+        const mask: u32 = if (s.e.gen == .gen8) 3 else (h >> 8) & 0xff;
         if (mask & 3 != 3) return s.bad("PIPELINE_SELECT's mask");
         if (!s.stalled) return s.bad("PIPELINE_SELECT without a stall");
         s.pipeline = @truncate(h);
@@ -293,20 +293,20 @@ const Stream = struct {
 
     fn pipeControl(s: *Stream, c: []const u32) Bad!void {
         if (c.len != 6) return s.bad("PIPE_CONTROL's length");
-        const stall = c[1] >> 20 & 1 != 0;
+        const stall = (c[1] >> 20) & 1 != 0;
         // (Broadwell: a stall comes with something to stall for)
-        if (stall and c[1] & (1 << 0 | 1 << 1 | 1 << 5 | 1 << 12 | 1 << 13 | 3 << 14) == 0) return s.bad("a stall alone");
+        if (stall and c[1] & ((1 << 0) | (1 << 1) | (1 << 5) | (1 << 12) | (1 << 13) | (3 << 14)) == 0) return s.bad("a stall alone");
         if (stall) {
             s.stalled = true;
             s.e.stalls += 1;
         }
-        const op = c[1] >> 14 & 3;
+        const op = (c[1] >> 14) & 3;
         if (op == 0) return;
-        if (c[1] >> 24 & 1 != 0) return s.bad("a write to the global table");
-        const to = s.e.at(@as(u64, c[3]) << 32 | c[2], 8) orelse return s.bad("a write outside memory");
+        if ((c[1] >> 24) & 1 != 0) return s.bad("a write to the global table");
+        const to = s.e.at((@as(u64, c[3]) << 32) | c[2], 8) orelse return s.bad("a write outside memory");
         s.e.clock += 100;
         std.mem.writeInt(u64, to[0..8], switch (op) {
-            1 => @as(u64, c[5]) << 32 | c[4],
+            1 => (@as(u64, c[5]) << 32) | c[4],
             3 => s.e.clock,
             else => return s.bad("PIPE_CONTROL's write"),
         }, .little);
@@ -410,7 +410,7 @@ const Stream = struct {
                 const r0: *[8]u32 = @ptrCast(payload[0..32]);
                 // the header: group ids; the barrier's number among other
                 // things in r0.2; the rest only the hardware's
-                r0.* = .{ 0xdead_0000, @intCast(x), 0x8000_0000 | 5 << 24 | 0x0000_abcd, 0xdead_0003, 0xdead_0004, 0xdead_0005, @intCast(y), @intCast(z) };
+                r0.* = .{ 0xdead_0000, @intCast(x), 0x8000_0000 | (5 << 24) | 0x0000_abcd, 0xdead_0003, 0xdead_0004, 0xdead_0005, @intCast(y), @intCast(z) };
                 @memcpy(payload[32..][0 .. cross * 32], curbe[0 .. cross * 32]);
                 @memcpy(payload[32 + cross * 32 ..][0 .. own * 32], curbe[(cross + own * i) * 32 ..][0 .. own * 32]);
                 t.start(if (i + 1 == threads) right & full else full, payload[0 .. (1 + cross + own) * 32]);
@@ -439,7 +439,7 @@ const Stream = struct {
         if (field(w, 31, 29) != 4 or field(w, 27, 18) != 0x1ff) return s.bad("a surface that is no raw buffer");
         if (field(w, 13, 12) != 0 or field(w, 113, 96) != 0) return s.bad("a surface's tiling or pitch");
         if (field(w, 62, 56) != s.e.info.mocs_wb) return s.bad("a surface's MOCS");
-        const size = (field(w, 70, 64) | field(w, 93, 80) << 7 | field(w, 127, 117) << 21) + 1;
+        const size = (field(w, 70, 64) | (field(w, 93, 80) << 7) | (field(w, 127, 117) << 21)) + 1;
         if (s.e.gen == .gen8 and size > 1 << 30) return s.bad("a surface too large");
         const va = field(w, 319, 256);
         if (va % 4 != 0) return s.bad("a surface's address");

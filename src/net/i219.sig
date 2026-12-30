@@ -899,8 +899,8 @@ const Model = struct {
         @memset(&self.regs, 0);
         self.regs[R.TIPG / 4] = 0x0060_2008;
         const m = self.nvm_mac;
-        self.regs[R.RAL0 / 4] = @as(u32, m[0]) | @as(u32, m[1]) << 8 | @as(u32, m[2]) << 16 | @as(u32, m[3]) << 24;
-        self.regs[R.RAH0 / 4] = @as(u32, m[4]) | @as(u32, m[5]) << 8 | RAH_AV;
+        self.regs[R.RAL0 / 4] = @as(u32, m[0]) | (@as(u32, m[1]) << 8) | (@as(u32, m[2]) << 16) | (@as(u32, m[3]) << 24);
+        self.regs[R.RAH0 / 4] = @as(u32, m[4]) | (@as(u32, m[5]) << 8) | RAH_AV;
     }
 
     fn loadPhyDefaults(self: *Model) void {
@@ -979,7 +979,7 @@ const Model = struct {
     }
 
     fn transmit(self: *Model, tdt: u32) void {
-        const ring: [*]TxDesc = @ptrFromInt(@as(u64, self.regs[R.TDBAH / 4]) << 32 | self.regs[R.TDBAL / 4]);
+        const ring: [*]TxDesc = @ptrFromInt((@as(u64, self.regs[R.TDBAH / 4]) << 32) | self.regs[R.TDBAL / 4]);
         const count = self.regs[R.TDLEN / 4] / 16;
         var head = self.regs[R.TDH / 4];
         while (head != tdt) {
@@ -1001,7 +1001,7 @@ const Model = struct {
     /// A frame from the wire: into the next free receive descriptor.
     fn deliver(self: *Model, frame: []const u8) bool {
         if (self.regs[R.RCTL / 4] & RCTL_EN == 0) return false;
-        const ring: [*]RxDesc = @ptrFromInt(@as(u64, self.regs[R.RDBAH / 4]) << 32 | self.regs[R.RDBAL / 4]);
+        const ring: [*]RxDesc = @ptrFromInt((@as(u64, self.regs[R.RDBAH / 4]) << 32) | self.regs[R.RDBAL / 4]);
         const count = self.regs[R.RDLEN / 4] / 16;
         const head = self.regs[R.RDH / 4];
         if (head == self.regs[R.RDT / 4]) return false; // (no free descriptor)

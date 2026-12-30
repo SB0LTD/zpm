@@ -101,17 +101,17 @@ pub const Fake = struct {
         const ver = f.ver;
         for (&f.ram) |*p| @memset(p, 0xcc);
         // The firmware's table: its picture first, one page for the rest.
-        for (&f.ggtt, 0..) |*e, i| e.* = if (i < SCREEN_PAGES) (f.screen_at + i * 4096) | 1 else 0x7a00_0001 | @as(u64, i % 7) << 12;
+        for (&f.ggtt, 0..) |*e, i| e.* = if (i < SCREEN_PAGES) (f.screen_at + i * 4096) | 1 else 0x7a00_0001 | (@as(u64, i % 7) << 12);
         f.ggtt_dirty = false;
         f.set(0x9120, 1 << 25);
-        f.set(0x145998, 0x0c_0010 | 6 << 16); // (RP0 16, RPn 14)
+        f.set(0x145998, 0x0c_0010 | (6 << 16)); // (RP0 16, RPn 14)
         if (ver == 12) f.set(0x913c, 0x3f);
-        if (ver >= 9) f.set(0xd00, 1 << 3 | 3 << 1);
+        if (ver >= 9) f.set(0xd00, (1 << 3) | (3 << 1));
         // One plane on: linear, 32 bits a pixel.
-        f.set(0x70180, 1 << 31 | if (ver == 8) @as(u32, 6 << 26) else 4 << 24);
+        f.set(0x70180, (1 << 31) | if (ver == 8) @as(u32, 6 << 26) else 4 << 24);
         f.set(0x70188, if (ver == 8) SCREEN_PITCH else SCREEN_PITCH / 64);
-        f.set(0x70190, (SCREEN_H - 1) << 16 | (SCREEN_PITCH / 4 - 1));
-        f.set(0x6001c, (SCREEN_PITCH / 4 - 1) << 16 | (SCREEN_H - 1));
+        f.set(0x70190, ((SCREEN_H - 1) << 16) | (SCREEN_PITCH / 4 - 1));
+        f.set(0x6001c, ((SCREEN_PITCH / 4 - 1) << 16) | (SCREEN_H - 1));
         f.set(0x7019c, 0);
     }
 
@@ -222,7 +222,7 @@ pub const Fake = struct {
         for (&f.engines) |*e| if (off == e.base + 0x234) {
             const running = e.busy or f.never_idle or f.now < e.idle_at;
             // Gen8/9: bits 15:14 an element runs, 3 list 0 valid. Gen11+: bit 0 idle.
-            return if (f.ver >= 11) @intFromBool(!running) else if (running) 1 << 14 | 1 << 3 else 0;
+            return if (f.ver >= 11) @intFromBool(!running) else if (running) (1 << 14) | (1 << 3) else 0;
         };
         return f.get(off);
     }
@@ -236,14 +236,14 @@ pub const Fake = struct {
             const ack: u32 = if (off == 0xa188) 0x130044 else 0xd84;
             if (f.asleep_for_good) return;
             const was = f.get(ack);
-            const next = was & ~(v >> 16) | v & v >> 16;
+            const next = ((was & ~(v >> 16)) | v) & (v >> 16);
             // (an answer that only comes along with the spare bit's)
             if (f.lazy_ack and next & 1 != was & 1 and next >> 15 == 0) {
                 f.set(off, next);
                 return;
             }
-            f.set(ack, if (f.lazy_ack) next | f.get(off) & 1 else next);
-            if (f.lazy_ack and v >> 16 & 1 != 0) f.set(ack, next);
+            f.set(ack, if (f.lazy_ack) (next | f.get(off)) & 1 else next);
+            if (f.lazy_ack and (v >> 16) & 1 != 0) f.set(ack, next);
             return;
         }
         if (sleeps(off) and !f.awake()) return f.bad("wrote 0x{x} of a sleeping GPU", .{off});
@@ -253,12 +253,12 @@ pub const Fake = struct {
             switch (r) {
                 0x9c, 0x29c, 0x50, 0x244 => {
                     if (v >> 16 == 0) f.bad("0x{x} = 0x{x} changes nothing", .{ off, v });
-                    var n = f.get(off) & ~(v >> 16) | v & v >> 16;
-                    if (r == 0x9c) n = n & ~@as(u32, 1 << 9) | (if (n & 1 << 8 != 0 and !e.busy) @as(u32, 1 << 9) else 0);
+                    var n = ((f.get(off) & ~(v >> 16)) | v) & (v >> 16);
+                    if (r == 0x9c) n = (n & ~@as(u32, 1 << 9)) | (if (n & (1 << 8) != 0 and !e.busy) @as(u32, 1 << 9) else 0);
                     return f.set(off, n);
                 },
                 0xd0 => {
-                    var n = f.get(off) & ~(v >> 16) | v & v >> 16;
+                    var n = ((f.get(off) & ~(v >> 16)) | v) & (v >> 16);
                     n = if (n & 1 != 0) n | 2 else n & ~@as(u32, 2);
                     return f.set(off, n & ~@as(u32, 4));
                 },
@@ -270,7 +270,7 @@ pub const Fake = struct {
                     if (e.elsp_n < 4) return;
                     e.elsp_n = 0;
                     if (e.elsp[0] | e.elsp[1] != 0) f.bad("a second context", .{});
-                    return f.start(e, @as(u64, e.elsp[2]) << 32 | e.elsp[3]);
+                    return f.start(e, (@as(u64, e.elsp[2]) << 32) | e.elsp[3]);
                 },
                 0x550 => {
                     if (f.ver < 11) return f.bad("0x{x}: no such register on Gen{d}", .{ off, f.ver });
@@ -278,7 +278,7 @@ pub const Fake = struct {
                     for (1..8) |k| {
                         if (f.get(e.base + 0x510 + 8 * @as(u32, @intCast(k))) & 1 != 0) f.bad("a second context", .{});
                     }
-                    return f.start(e, @as(u64, f.get(e.base + 0x514)) << 32 | f.get(e.base + 0x510));
+                    return f.start(e, (@as(u64, f.get(e.base + 0x514)) << 32) | f.get(e.base + 0x510));
                 },
                 else => {},
             }
@@ -290,7 +290,7 @@ pub const Fake = struct {
         }
         for (masked) |m| if (off == m) {
             if (v >> 16 == 0) f.bad("0x{x} = 0x{x} changes nothing", .{ off, v });
-            return f.set(off, f.get(off) & ~(v >> 16) | v & v >> 16);
+            return f.set(off, ((f.get(off) & ~(v >> 16)) | v) & (v >> 16));
         };
         f.set(off, v);
     }
@@ -315,7 +315,7 @@ pub const Fake = struct {
         for (0..0x40000 / 4) |i| f.regs[i] = 0;
         f.set(0x130044, 0);
         for (&f.engines) |*e| e.* = .{ .base = e.base };
-        for (f.ggtt[SCREEN_PAGES..], 0..) |*e, i| e.* = 0x7a00_0001 | @as(u64, (SCREEN_PAGES + i) % 7) << 12;
+        for (f.ggtt[SCREEN_PAGES..], 0..) |*e, i| e.* = 0x7a00_0001 | (@as(u64, (SCREEN_PAGES + i) % 7) << 12);
     }
 
     // ── The engines ─────────────────────────────────────────────────────────
@@ -346,19 +346,19 @@ pub const Fake = struct {
         f.submissions += 1;
         const mode_bit: u32 = if (f.ver >= 11) 1 << 3 else 1 << 15;
         if (f.get(e.base + 0x29c) & mode_bit == 0) f.bad("execution lists are not on: 0x{x}", .{f.get(e.base + 0x29c)});
-        if (f.get(e.base + 0x9c) & 1 << 8 != 0) f.bad("the ring is stopped", .{});
+        if (f.get(e.base + 0x9c) & (1 << 8) != 0) f.bad("the ring is stopped", .{});
         if (e.busy) f.bad("submitted to a busy engine", .{});
         if (f.ggtt_dirty) f.bad("the global table changed and was not flushed", .{});
         if (d & 1 == 0) return f.bad("descriptor 0x{x} is not valid", .{d});
         // bits 4:3 = 3: 64-bit legacy; 8: privileged; 5 (Gen8): coherent
         const low: u32 = @truncate(d);
-        if (low >> 3 & 3 != 3 or low >> 8 & 1 != 1) f.bad("descriptor 0x{x}", .{d});
-        if (f.ver == 8 and low >> 5 & 1 == 0) f.bad("descriptor 0x{x}: not coherent", .{d});
+        if ((low >> 3) & 3 != 3 or (low >> 8) & 1 != 1) f.bad("descriptor 0x{x}", .{d});
+        if (f.ver == 8 and (low >> 5) & 1 == 0) f.bad("descriptor 0x{x}: not coherent", .{d});
         if (f.ver >= 11) {
             if (d >> 61 != (if (e.base == RCS) @as(u64, 0) else 3)) f.bad("descriptor 0x{x}: engine class", .{d});
-            if (d >> 48 & 0x3f != 0) f.bad("descriptor 0x{x}: engine instance", .{d});
-            if (d >> 37 & 0x7ff == 0) f.bad("descriptor 0x{x}: no context id", .{d});
-        } else if (d >> 32 & 0x1f_ffff == 0) f.bad("descriptor 0x{x}: no context id", .{d});
+            if ((d >> 48) & 0x3f != 0) f.bad("descriptor 0x{x}: engine instance", .{d});
+            if ((d >> 37) & 0x7ff == 0) f.bad("descriptor 0x{x}: no context id", .{d});
+        } else if ((d >> 32) & 0x1f_ffff == 0) f.bad("descriptor 0x{x}: no context id", .{d});
         e.desc = d;
         f.load(e);
         e.busy = true;
@@ -378,7 +378,7 @@ pub const Fake = struct {
             }
             if (w >> 23 == 0x0a) break;
             if (w >> 23 != 0x22) return f.bad("context word {d}: 0x{x}", .{ i, w });
-            if (f.ver >= 11 and w >> 19 & 1 == 0) f.bad("context word {d}: addresses of its own engine only", .{i});
+            if (f.ver >= 11 and (w >> 19) & 1 == 0) f.bad("context word {d}: addresses of its own engine only", .{i});
             const n = ((w & 0xff) + 1) / 2;
             for (0..n) |k| {
                 const r = (f.global(at + (i + 1 + 2 * @as(u32, @intCast(k))) * 4) orelse return).*;
@@ -388,7 +388,7 @@ pub const Fake = struct {
                     0x244 => {
                         const lrca = @as(u32, @truncate(e.desc)) >> 12;
                         const before = std.mem.indexOfScalar(u32, f.ran[0..f.ran_n], lrca) != null;
-                        if (v >> 16 & 1 == 0) f.bad("CONTEXT_CONTROL 0x{x}", .{v});
+                        if ((v >> 16) & 1 == 0) f.bad("CONTEXT_CONTROL 0x{x}", .{v});
                         if (before == (v & 1 != 0)) f.bad("CONTEXT_CONTROL 0x{x}, but it {s}", .{ v, if (before) "ran before" else "never ran" });
                         seen |= 1;
                     },
@@ -407,7 +407,7 @@ pub const Fake = struct {
         if (seen != 127) f.bad("the context lacks registers: 0x{x}", .{seen});
         if (f.get(e.base + 0x3c) & 1 == 0) f.bad("the context's ring is off", .{});
         if ((f.get(e.base + 0x3c) & 0x1f_f000) + 4096 != 16384) f.bad("the ring's size", .{});
-        const root = @as(u64, f.get(e.base + 0x274)) << 32 | f.get(e.base + 0x270);
+        const root = (@as(u64, f.get(e.base + 0x274)) << 32) | f.get(e.base + 0x270);
         if (f.physical(root) == null) f.bad("page tables at 0x{x}", .{root});
     }
 
@@ -418,7 +418,7 @@ pub const Fake = struct {
         const tail = f.get(e.base + 0x30);
         while (h != tail) : (h = (h + 4) % 16384) {
             const w = f.ringWord(e, h);
-            if (w >> 22 == 2 << 7 | 0x42 or w >> 22 == 2 << 7 | 0x53) {
+            if (w >> 22 == (2 << 7) | 0x42 or w >> 22 == (2 << 7) | 0x53) {
                 const a = f.ringWord(e, (h + 8) % 16384);
                 const b = f.ringWord(e, (h + 12) % 16384);
                 t += @as(u64, (b >> 16) -| (a >> 16)) * ((b & 0xffff) -| (a & 0xffff)) / f.gpu_rate;
@@ -494,7 +494,7 @@ pub const Fake = struct {
 
     fn length(w: u32) u32 {
         return switch (w >> 29) {
-            0 => if (w >> 23 & 0x3f < 0x10) 1 else (w & 0xff) + 2,
+            0 => if ((w >> 23) & 0x3f < 0x10) 1 else (w & 0xff) + 2,
             2, 3 => (w & 0xff) + 2,
             else => 0,
         };
@@ -503,7 +503,7 @@ pub const Fake = struct {
     fn command(f: *Fake, e: *Hw, st: *State, c: []const u32) void {
         const render = e.base == RCS;
         switch (c[0] >> 29) {
-            0 => switch (c[0] >> 23 & 0x3f) {
+            0 => switch ((c[0] >> 23) & 0x3f) {
                 0x00, 0x02 => {},
                 0x05 => {
                     if (c[0] & 0xffff != 0 and f.ver < 12) f.bad("MI_ARB_CHECK 0x{x} on Gen{d}", .{ c[0], f.ver });
@@ -511,16 +511,16 @@ pub const Fake = struct {
                 0x08 => st.arbitration = c[0] & 1 != 0,
                 0x1c => {
                     // register poll, equal
-                    if (c[0] >> 16 & 1 == 0) {
+                    if ((c[0] >> 16) & 1 == 0) {
                         e.stuck = true; // (a batch that waits for ever)
                         return;
                     }
-                    if (c[0] >> 12 & 7 != 4 or c.len != 5) f.bad("semaphore 0x{x}", .{c[0]});
+                    if ((c[0] >> 12) & 7 != 4 or c.len != 5) f.bad("semaphore 0x{x}", .{c[0]});
                     if (f.get(c[2]) != c[1]) f.bad("waits for 0x{x} for ever", .{c[2]});
                 },
                 0x20 => {
                     if (c.len != 4) return f.bad("MI_STORE_DATA_IMM 0x{x}", .{c[0]});
-                    f.store(e, @as(u64, c[2]) << 32 | c[1], c[3]);
+                    f.store(e, (@as(u64, c[2]) << 32) | c[1], c[3]);
                     st.flushed = false;
                 },
                 0x22 => {
@@ -546,18 +546,18 @@ pub const Fake = struct {
                     if (render) f.bad("MI_FLUSH_DW on the render engine", .{});
                     if (c.len != 4) f.bad("MI_FLUSH_DW 0x{x}", .{c[0]});
                     st.flushed = true;
-                    if (c[0] >> 18 & 1 != 0) {
-                        if (c[0] >> 14 & 3 == 0) f.bad("a TLB invalidate without a write", .{});
+                    if ((c[0] >> 18) & 1 != 0) {
+                        if ((c[0] >> 14) & 3 == 0) f.bad("a TLB invalidate without a write", .{});
                         st.fresh = true;
                     }
-                    if (c[0] >> 14 & 3 == 1) f.post(e, c[0] >> 21 & 1 != 0, c[1] >> 2 & 1 != 0, c[1] & ~@as(u32, 7), c[3]);
+                    if ((c[0] >> 14) & 3 == 1) f.post(e, (c[0] >> 21) & 1 != 0, (c[1] >> 2) & 1 != 0, c[1] & ~@as(u32, 7), c[3]);
                 },
                 0x31 => {
                     if (c.len != 3) f.bad("MI_BATCH_BUFFER_START 0x{x}", .{c[0]});
-                    if (c[0] >> 8 & 1 == 0) f.bad("a batch in the global table", .{});
+                    if ((c[0] >> 8) & 1 == 0) f.bad("a batch in the global table", .{});
                     if (!st.fresh) f.bad("a batch with an old TLB", .{});
                     st.in_batch = true;
-                    f.batch(e, st, @as(u64, c[2]) << 32 | c[1]);
+                    f.batch(e, st, (@as(u64, c[2]) << 32) | c[1]);
                     st.in_batch = false;
                     st.flushed = false;
                 },
@@ -573,15 +573,15 @@ pub const Fake = struct {
                 if (c[0] >> 16 != 0x7a00 or c.len != 6) return f.bad("command 0x{x}", .{c[0]});
                 if (!render) f.bad("PIPE_CONTROL on the copy engine", .{});
                 const b = c[1];
-                st.stalled = b >> 20 & 1 != 0;
-                if (b >> 5 & 1 != 0 and st.stalled) st.flushed = true;
-                if (b >> 18 & 1 != 0 and st.stalled) st.fresh = true;
-                if (b >> 28 & 1 != 0 and f.ver < 11) f.bad("a tile cache on Gen{d}", .{f.ver});
-                if (c[0] & 1 << 9 != 0 and f.ver < 12) f.bad("an HDC pipeline flush on Gen{d}", .{f.ver});
-                if (b >> 14 & 3 == 1) {
+                st.stalled = (b >> 20) & 1 != 0;
+                if ((b >> 5) & 1 != 0 and st.stalled) st.flushed = true;
+                if ((b >> 18) & 1 != 0 and st.stalled) st.fresh = true;
+                if ((b >> 28) & 1 != 0 and f.ver < 11) f.bad("a tile cache on Gen{d}", .{f.ver});
+                if (c[0] & (1 << 9) != 0 and f.ver < 12) f.bad("an HDC pipeline flush on Gen{d}", .{f.ver});
+                if ((b >> 14) & 3 == 1) {
                     if (!st.flushed) f.bad("a fence before the flush", .{});
                     if (!st.stalled) f.bad("a fence without a stall", .{});
-                    f.post(e, b >> 21 & 1 != 0, b >> 24 & 1 != 0, c[2], c[4]);
+                    f.post(e, (b >> 21) & 1 != 0, (b >> 24) & 1 != 0, c[2], c[4]);
                 }
             },
         }
@@ -625,14 +625,14 @@ pub const Fake = struct {
 
     /// 48-bit tables, four levels; a missing page is a fault.
     fn walk(f: *Fake, e: *Hw, va: u64, write: bool) ?*align(4) u32 {
-        var table = @as(u64, f.get(e.base + 0x274)) << 32 | f.get(e.base + 0x270);
+        var table = (@as(u64, f.get(e.base + 0x274)) << 32) | f.get(e.base + 0x270);
         for ([_]u6{ 39, 30, 21, 12 }) |shift| {
             const t: *[512]u64 = @ptrCast(f.physical(table & 0x7f_ffff_f000) orelse {
                 f.bad("page table at 0x{x}", .{table});
                 e.stuck = true;
                 return null;
             });
-            const x = t[@intCast(va >> shift & 511)];
+            const x = t[@intCast((va >> shift) & 511)];
             if (x & 1 == 0 or (write and x & 2 == 0)) {
                 const reg: u32 = if (f.ver >= 12) 0xcec4 else 0x4094;
                 f.set(reg, 1);
@@ -652,9 +652,9 @@ pub const Fake = struct {
     /// The display reads memory, not the cache: its pages have to be
     /// uncached, everything else write back.
     fn kind(f: *Fake, x: u64) void {
-        const i: u5 = @intCast(x >> 3 & 1 | (x >> 4 & 1) << 1 | (x >> 7 & 1) << 2);
+        const i: u5 = @intCast(((x >> 3) & 1) | (((x >> 4) & 1) << 1) | (((x >> 7) & 1) << 2));
         const v = switch (f.ver) {
-            8, 9 => f.get(0x40e0 + @as(u32, i / 4) * 4) >> (i % 4) * 8,
+            8, 9 => f.get(0x40e0 + @as(u32, i / 4) * 4) >> ((i % 4) * 8),
             11 => f.get(0x40e0 + @as(u32, i) * 4),
             else => f.get(0x4800 + @as(u32, i) * 4),
         } & 3;
@@ -671,17 +671,17 @@ pub const Fake = struct {
 
     /// XY_SRC_COPY_BLT (opcode 53h) and XY_FAST_COPY_BLT (42h).
     fn blit(f: *Fake, e: *Hw, c: []const u32) void {
-        const op = c[0] >> 22 & 0x7f;
+        const op = (c[0] >> 22) & 0x7f;
         if (c.len != 10) return f.bad("blit 0x{x}: {d} words", .{ c[0], c.len });
         if (op == 0x53) {
-            if (c[0] >> 20 & 3 != 3) f.bad("blit 0x{x} leaves channels out", .{c[0]});
-            if (c[0] >> 15 & 1 != 0 or c[0] >> 11 & 1 != 0) f.bad("blit 0x{x}: tiled", .{c[0]});
-            if (c[1] >> 16 & 0xff != 0xcc) f.bad("raster operation 0x{x}", .{c[1]});
-            if (c[1] >> 24 & 3 != 3 or c[1] >> 30 & 1 != 0) f.bad("blit colours 0x{x}", .{c[1]});
+            if ((c[0] >> 20) & 3 != 3) f.bad("blit 0x{x} leaves channels out", .{c[0]});
+            if ((c[0] >> 15) & 1 != 0 or (c[0] >> 11) & 1 != 0) f.bad("blit 0x{x}: tiled", .{c[0]});
+            if ((c[1] >> 16) & 0xff != 0xcc) f.bad("raster operation 0x{x}", .{c[1]});
+            if ((c[1] >> 24) & 3 != 3 or (c[1] >> 30) & 1 != 0) f.bad("blit colours 0x{x}", .{c[1]});
         } else if (op == 0x42) {
             if (f.ver < 9) f.bad("a fast copy on Gen{d}", .{f.ver});
-            if (c[0] >> 20 & 3 != 0 or c[0] >> 13 & 3 != 0) f.bad("blit 0x{x}: tiled", .{c[0]});
-            if (c[1] >> 24 & 7 != 3) f.bad("blit colours 0x{x}", .{c[1]});
+            if ((c[0] >> 20) & 3 != 0 or (c[0] >> 13) & 3 != 0) f.bad("blit 0x{x}: tiled", .{c[0]});
+            if ((c[1] >> 24) & 7 != 3) f.bad("blit colours 0x{x}", .{c[1]});
             if ((c[2] & 0xffff) % 4 != 0 or (c[6] & 0xffff) % 4 != 0) f.bad("a fast copy off its 16 bytes", .{});
             f.fast_blits += 1;
             const rows = (c[3] >> 16) - (c[2] >> 16);
@@ -691,8 +691,8 @@ pub const Fake = struct {
         const dp: u64 = c[1] & 0xffff;
         const sp: u64 = c[7] & 0xffff;
         if (dp > 0x7fff or sp > 0x7fff) f.bad("a pitch below 0", .{});
-        const dst = @as(u64, c[5]) << 32 | c[4];
-        const src = @as(u64, c[9]) << 32 | c[8];
+        const dst = (@as(u64, c[5]) << 32) | c[4];
+        const src = (@as(u64, c[9]) << 32) | c[8];
         const x0 = c[2] & 0xffff;
         const y0 = c[2] >> 16;
         const x1 = c[3] & 0xffff;

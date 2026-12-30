@@ -13,7 +13,9 @@
 //!   RAMSQL's reactors and workers).
 //! - Linux, the main thread: the top of the stack (the page holding the
 //!   AT_EXECFN string the kernel copies there, read from libc's getauxval
-//!   when libc is linked) minus RLIMIT_STACK.
+//!   when libc is linked) minus RLIMIT_STACK. With no limit (`ulimit -s
+//!   unlimited`) or a very large one, minus a size the kernel always has
+//!   room for (mainStackSize).
 //! - Linux, other threads: the /proc/self/maps mapping that holds the stack
 //!   pointer (it starts above the thread's guard page). Its upper end may
 //!   include adjacent mappings, so report only depth below the initial frame.
@@ -103,6 +105,12 @@ pub fn setThreadStack(low: usize, high: usize) void {
     State.depth_kib = (high - State.floor) / 1024;
 }
 
+/// Reads the calling thread's bounds again at its next check: for a program
+/// that changes its own RLIMIT_STACK while it runs.
+pub fn forgetThreadStack() void {
+    State.floor = if (thread_local) unknown else 0;
+}
+
 fn discover(frame: usize) void {
     const bounds = threadStack(frame) orelse return setThreadStack(0, 0);
     // The frame must lie inside the bounds read; otherwise they are wrong.
@@ -165,10 +173,29 @@ fn mainStack(frame: usize) ?[2]usize {
     const top = if (execfn != 0) std.mem.alignForward(usize, execfn + 1, page) else (mappingAt(frame) orelse return null)[1];
     var limits: linux.rlimit = undefined;
     if (linux.errno(linux.getrlimit(.STACK, &limits)) != .SUCCESS) return null;
-    // An unlimited stack still meets other mappings; assume the default.
-    const size: usize = if (limits.cur == linux.RLIM.INFINITY or limits.cur > top) 8 * 1024 * 1024 else @intCast(limits.cur);
-    if (size <= page) return null;
+    const size = mainStackSize(if (limits.cur == linux.RLIM.INFINITY) null else limits.cur, top -| frame);
+    if (size <= page or size >= top) return null;
     return .{ top - size + page, top };
+}
+
+/// The room a main thread without a stack limit is given below its first
+/// check: Sig's own main stack size. Its startup raises RLIMIT_STACK to
+/// that size but leaves an unlimited one alone, so the usual 8 MiB would
+/// refuse a program that needs what it was linked for, only when the
+/// limit is unlimited.
+const unlimited_room: u64 = 16 * 1024 * 1024;
+
+/// The most a main stack is trusted to grow. No limit is no promise: the
+/// stack ends at the next mapping below it. Linux keeps at least 128 MiB
+/// (less its random offset) free there, whatever the limit was when the
+/// program started or is raised to later.
+const largest_main_stack: u64 = 64 * 1024 * 1024;
+
+/// Usable bytes below the main stack's top under RLIMIT_STACK `limit`
+/// (null: unlimited), when `used` bytes are in use at the first check.
+pub fn mainStackSize(limit: ?u64, used: usize) usize {
+    const wanted: u64 = limit orelse (unlimited_room +| used);
+    return @intCast(@min(wanted, largest_main_stack));
 }
 
 /// getauxval. With libc linked (Linux contracts and servers link glibc),
@@ -217,7 +244,7 @@ fn mappingAt(address: usize) ?[2]usize {
                             continue;
                         }
                         digits += 1;
-                        if (field == 0) start = start << 4 | nibble else end = end << 4 | nibble;
+                        if (field == 0) start = (start << 4) | nibble else end = (end << 4) | nibble;
                     } else if (field == 0 and byte == '-') {
                         field = 1;
                         digits = 0;

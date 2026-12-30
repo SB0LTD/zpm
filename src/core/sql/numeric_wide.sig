@@ -158,7 +158,7 @@ pub fn digitCount(limbs: []const u32) usize {
 pub fn digitAt(limbs: []const u32, position: usize) u8 {
     const index = position / limb_digits;
     if (index >= limbs.len) return 0;
-    return @intCast(limbs[index] / pow10_limb[position % limb_digits] % 10);
+    return @intCast((limbs[index] / pow10_limb[position % limb_digits]) % 10);
 }
 
 /// Whether any digit below 10^position is non-zero.

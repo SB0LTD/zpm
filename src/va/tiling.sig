@@ -134,8 +134,8 @@ pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 /// GOB kind generation g (20..21), page kind k (12..19), log2 of the
 /// block's height in GOBs h (0..3), bit 4 set (block linear).
 pub fn nvidiaBlockLinear2d(c: u3, s: u3, g: u2, k: u8, h: u4) u64 {
-    return DRM_FORMAT_MOD_VENDOR_NVIDIA << 56 | 0x10 | @as(u64, h) | @as(u64, k) << 12 | @as(u64, g) << 20 |
-        @as(u64, s & 1) << 22 | @as(u64, s & 6) << 25 | @as(u64, c) << 23;
+    return (DRM_FORMAT_MOD_VENDOR_NVIDIA << 56) | 0x10 | @as(u64, h) | (@as(u64, k) << 12) | (@as(u64, g) << 20) |
+        (@as(u64, s & 1) << 22) | (@as(u64, s & 6) << 25) | (@as(u64, c) << 23);
 }
 
 /// The modifier's fields, chosen for NVDEC's pictures on the RTX 5070
@@ -473,7 +473,7 @@ test "tiling: detile against the block-linear formula, odd sizes" {
             const plane = Plane.of(@intCast(width), @intCast(rows));
             try testing.expect(plane.bytes() <= test_src.len);
             // every byte of the plane distinct-ish
-            for (test_src[0..plane.bytes()], 0..) |*b, i| b.* = @truncate(i *% 2654435761 >> 7);
+            for (test_src[0..plane.bytes()], 0..) |*b, i| b.* = @truncate((i *% 2654435761) >> 7);
             const pitch = width + 3; // (a pitch that is not the plane's)
             @memset(test_dst[0 .. pitch * rows], 0xee);
             detile(&test_dst, pitch, &test_src, plane, s, width, rows);
@@ -532,7 +532,7 @@ test "tiling: the GOB-line tile against the byte-by-byte one; P010 layouts and t
         const rows = 37;
         const plane = Plane.of(width, rows);
         var pic: [width * rows]u8 = undefined;
-        for (&pic, 0..) |*b, i| b.* = @truncate(i *% 2654435761 >> 9);
+        for (&pic, 0..) |*b, i| b.* = @truncate((i *% 2654435761) >> 9);
         @memset(test_src[0..plane.bytes()], 0);
         @memset(test_dst[0..plane.bytes()], 0);
         tile(&test_src, plane, s, &pic, width, width, rows);

@@ -309,7 +309,7 @@ pub const Variant = struct {
     floats: u8 = 0,
 
     pub fn key(v: Variant) u32 {
-        return @as(u32, @intFromBool(v.stencil)) | @as(u32, std.math.log2_int(u32, v.samples)) << 1 | @as(u32, v.targets) << 3 | @as(u32, @intFromBool(v.lines)) << 11 | @as(u32, v.floats) << 12;
+        return @as(u32, @intFromBool(v.stencil)) | (@as(u32, std.math.log2_int(u32, v.samples)) << 1) | (@as(u32, v.targets) << 3) | (@as(u32, @intFromBool(v.lines)) << 11) | (@as(u32, v.floats) << 12);
     }
 
     fn name(v: Variant) []const u8 {
@@ -424,10 +424,10 @@ pub const Pipeline = struct {
 /// A program's key among a pipeline's `more`: a setup kernel's (kind) or
 /// a tile kernel's (its variant's key).
 pub fn setupKey(kind: SetupKind) u32 {
-    return 1 << 20 | @as(u32, @intFromEnum(kind));
+    return (1 << 20) | @as(u32, @intFromEnum(kind));
 }
 pub fn tileKey(v: Variant) u32 {
-    return 2 << 20 | v.key();
+    return (2 << 20) | v.key();
 }
 
 // a vertex's record: x, y (1/SUB pixel, i32), depth (window), 1/w (< 0:
@@ -2183,14 +2183,14 @@ pub fn rasterKernelFor(s: kir.Storage, p: *const Pipeline, v: Variant) kir.Kerne
     tb[0] = b_c;
     on[0] = v.targets & 1 != 0;
     for (1..MAX_TARGETS) |tt| {
-        if (v.targets >> @intCast(tt) & 1 == 0) continue;
+        if ((v.targets >> @intCast(tt)) & 1 == 0) continue;
         on[tt] = true;
         tb[tt] = k.binding();
     }
     // (float targets: their channels as f32s, single-sampled only)
     std.debug.assert(!ms or v.floats == 0);
     var isf: [MAX_TARGETS]bool = @splat(false);
-    for (0..MAX_TARGETS) |tt| isf[tt] = on[tt] and v.floats >> @intCast(tt) & 1 != 0;
+    for (0..MAX_TARGETS) |tt| isf[tt] = on[tt] and (v.floats >> @intCast(tt)) & 1 != 0;
     const lx = k.tid(0);
     const ly = k.tid(1);
     const odd_x: V = if (sh.quads) k.cmp(.u32, .ne, r(k.op2(.@"and", .u32, r(lx), u(1))), u(0)) else .none;
@@ -3051,7 +3051,7 @@ pub fn vertexParams(d: *const Draw, out: []u32) []u32 {
             w.* = .{ 0, 0, 0, 0, a.constant[0], a.constant[1], a.constant[2], a.constant[3] };
             continue;
         }
-        var fmt: u32 = a.comps | @as(u32, a.size) << 4;
+        var fmt: u32 = a.comps | (@as(u32, a.size) << 4);
         if (a.float) fmt |= F_FLOAT;
         if (a.signed) fmt |= F_SIGNED;
         if (a.normalized and !a.integer and !a.float) fmt |= F_NORM;
@@ -3069,7 +3069,7 @@ pub fn vertexParams(d: *const Draw, out: []u32) []u32 {
 /// a block's GOBs, and its GOBs' swizzle (blocklinear.Swizzle) from bit 8.
 pub fn colourBlWord(img: *const engine.Image) u32 {
     if (!img.layout.block) return 0;
-    return (@as(u32, img.layout.gobs_log2) + 1) | @as(u32, @intFromEnum(img.layout.swizzle)) << 8;
+    return (@as(u32, img.layout.gobs_log2) + 1) | (@as(u32, @intFromEnum(img.layout.swizzle)) << 8);
 }
 
 /// Primitive restart's word (a byte offset after the draw's vertex
@@ -3194,7 +3194,7 @@ pub fn rasterParams(d: *const Draw, bins: Bins, out: []u32) []u32 {
             std.debug.assert(stencil.samples == 1);
             const l = stencil.s8Layout();
             out[R_S_STRIDE] = stencil.s8Pitch();
-            out[R_S_BL] = (@as(u32, l.gobs_log2) + 1) | @as(u32, @intFromEnum(l.swizzle)) << 8;
+            out[R_S_BL] = (@as(u32, l.gobs_log2) + 1) | (@as(u32, @intFromEnum(l.swizzle)) << 8);
             out[R_S_BYTE] = 1;
             out[R_S_BASE] = stencil.s8_at;
         } else {

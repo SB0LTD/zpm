@@ -1283,7 +1283,7 @@ pub const Gen = struct {
 
     /// An op with a fresh result; operands all immediates get the first in a register.
     fn op2(g: *Gen, op: kir.Op, ty: kir.Ty, a: Arg, b: Arg) Arg {
-        const aa = if (a == .imm and (b == .imm or b == .reg and b.reg == .none)) r(g.reg(a, ty)) else a;
+        const aa = if (a == .imm and (b == .imm or (b == .reg and b.reg == .none))) r(g.reg(a, ty)) else a;
         return r(g.k.op2(op, ty, aa, b));
     }
     fn op1(g: *Gen, op: kir.Op, ty: kir.Ty, a: Arg) Arg {

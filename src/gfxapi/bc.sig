@@ -67,8 +67,8 @@ pub fn decode(k: Kind, block: []const u8, out: []u8, stride: usize, w: u32, h: u
             color(block[8..16], &px, false);
             const a = std.mem.readInt(u64, block[0..8], .little);
             for (0..16) |i| {
-                const v: u8 = @truncate(a >> @intCast(4 * i) & 0xf);
-                px[i][3] = v << 4 | v;
+                const v: u8 = @truncate((a >> @intCast(4 * i)) & 0xf);
+                px[i][3] = (v << 4) | v;
             }
         },
         .bc3 => {
@@ -117,11 +117,11 @@ pub fn decode(k: Kind, block: []const u8, out: []u8, stride: usize, w: u32, h: u
 
 /// A 5-, 6-bit channel to 8 bits (the top bits repeated).
 fn expand(v: u32, bits: u5) u32 {
-    return v << @intCast(8 - bits) | v >> @intCast(2 * bits - 8);
+    return (v << @intCast(8 - bits)) | (v >> @intCast(2 * bits - 8));
 }
 
 fn rgb565(v: u16) [3]u32 {
-    return .{ expand(v >> 11, 5), expand(v >> 5 & 0x3f, 6), expand(v & 0x1f, 5) };
+    return .{ expand(v >> 11, 5), expand((v >> 5) & 0x3f, 6), expand(v & 0x1f, 5) };
 }
 
 /// A BC1 colour block (BC2's and BC3's colours: always four colours).
@@ -150,7 +150,7 @@ fn color(b: *const [8]u8, out: *[16][4]u8, bc1: bool) void {
         pal[3] = .{ 0, 0, 0, 0 };
     }
     const idx = std.mem.readInt(u32, b[4..8], .little);
-    for (0..16) |i| out[i] = pal[idx >> @intCast(2 * i) & 3];
+    for (0..16) |i| out[i] = pal[(idx >> @intCast(2 * i)) & 3];
 }
 
 /// A BC3 alpha block (BC4's and BC5's unsigned channels).
@@ -168,7 +168,7 @@ fn alphaU(b: *const [8]u8, out: *[16]u8) void {
         pal[7] = 255;
     }
     const idx = std.mem.readInt(u48, b[2..8], .little);
-    for (0..16) |i| out[i] = pal[@intCast(idx >> @intCast(3 * i) & 7)];
+    for (0..16) |i| out[i] = pal[@intCast((idx >> @intCast(3 * i)) & 7)];
 }
 
 /// A signed BC4 block: values -1 to 1 (-128 reads as -127).
@@ -192,7 +192,7 @@ fn alphaS(b: *const [8]u8, out: *[16]f32) void {
         pal[7] = 1;
     }
     const idx = std.mem.readInt(u48, b[2..8], .little);
-    for (0..16) |i| out[i] = pal[@intCast(idx >> @intCast(3 * i) & 7)];
+    for (0..16) |i| out[i] = pal[@intCast((idx >> @intCast(3 * i)) & 7)];
 }
 
 test "bc: BC1 four colours and three with transparent black" {
@@ -336,7 +336,7 @@ const Bits = struct {
 fn widen7(v: u8, bits: u8) u8 {
     if (bits >= 8) return v;
     const w = @as(u16, v) << @intCast(8 - bits);
-    return @truncate(w | w >> @intCast(bits));
+    return @truncate(w | (w >> @intCast(bits)));
 }
 
 /// One BC7 block's 16 texels, row by row, as RGBA8. A reserved mode (the
@@ -368,8 +368,8 @@ pub fn decodeBc7(block: *const [16]u8, out: *[16][4]u8) void {
         const pb = if (m.shared_pbits != 0) pa else b.read(1);
         for (0..4) |c| {
             if (c == 3 and m.alpha_bits == 0) continue;
-            ep[s * 2][c] = ep[s * 2][c] << 1 | pa;
-            ep[s * 2 + 1][c] = ep[s * 2 + 1][c] << 1 | pb;
+            ep[s * 2][c] = (ep[s * 2][c] << 1) | pa;
+            ep[s * 2 + 1][c] = (ep[s * 2 + 1][c] << 1) | pb;
         }
     };
     for (0..ns * 2) |e| {

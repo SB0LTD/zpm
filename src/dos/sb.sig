@@ -428,7 +428,7 @@ pub const SoundBlaster = struct {
             const sign = code >> (bits - 1) != 0;
             const mag: i32 = code & ((@as(u8, 1) << (bits - 1)) - 1);
             const maxmag: i32 = (@as(i32, 1) << (bits - 1)) - 1;
-            const delta = ((mag << 1) | 1) << self.ad_step >> 1;
+            const delta = (((mag << 1) | 1) << self.ad_step) >> 1;
             self.ad_ref = std.math.clamp(if (sign) self.ad_ref - delta else self.ad_ref + delta, 0, 255);
             if (mag >= maxmag and self.ad_step < top) self.ad_step += 1;
             if (mag == 0 and self.ad_step > 0) self.ad_step -= 1;

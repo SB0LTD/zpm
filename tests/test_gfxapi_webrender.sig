@@ -574,7 +574,7 @@ fn run3d(pipe: *raster.Pipeline, uniforms: []const u32, nslots: usize, seed: u64
             if (first == null) first = i;
         }
     }
-    if (first) |at| std.debug.print("3D apart: {s} seed {d}: {d} pixels; the first ({d}, {d}): 3D {any}, CPU {any}\n", .{ name, seed, bad, at / 4 % 64, at / 4 / 64, px3d[at..][0..4], pxcpu[at..][0..4] });
+    if (first) |at| std.debug.print("3D apart: {s} seed {d}: {d} pixels; the first ({d}, {d}): 3D {any}, CPU {any}\n", .{ name, seed, bad, (at / 4) % 64, at / 4 / 64, px3d[at..][0..4], pxcpu[at..][0..4] });
     cmp_runs += 1;
     cmp_px += bad;
     if (bad == 0) cmp_exact += 1 else if (bad <= 64 * 64 / 20) cmp_near += 1;

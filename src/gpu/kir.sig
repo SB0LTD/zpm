@@ -1235,7 +1235,7 @@ fn exactSqrt(k: *Kernel, caps: Caps, dst: V, a: Arg) void {
     const ab = x.bitsOf(a);
     // fast: positive, exponent in [-60, 100] (Dekker's smallest product,
     // about a * 2^-46, stays normal)
-    const slow = x.ucmp(.gt, r(x.iu(.isub, r(ab), u(67 << 23))), u((227 << 23 | 0x007f_ffff) - (67 << 23)));
+    const slow = x.ucmp(.gt, r(x.iu(.isub, r(ab), u(67 << 23))), u(((227 << 23) | 0x007f_ffff) - (67 << 23)));
     // (the slow path's mantissa and half its exponent, written once in the
     // block; selected after it)
     var mant: V = undefined;

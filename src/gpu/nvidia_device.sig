@@ -227,7 +227,7 @@ const Slot = struct {
 
 /// Slot i's buffer's handle: its index + 1, the slot's generation above.
 fn handleAt(a: *const Adapter, i: usize) u32 {
-    return @as(u32, @intCast(i + 1)) | @as(u32, a.bufs[i].gen) << 16;
+    return @as(u32, @intCast(i + 1)) | (@as(u32, a.bufs[i].gen) << 16);
 }
 
 const Set = struct {
@@ -2253,7 +2253,7 @@ fn runCase(caps: gpu.Caps, cs: OpCase) !void {
         const want = X.ref[i];
         const have = g32[i];
         if (want == have) continue;
-        const float_out = !half and cs.ty == .f32 and cs.op != .cvt or (cs.op == .cvt and @as(kir.Cvt, @bitCast(cs.aux)).to == .f32);
+        const float_out = (!half and cs.ty == .f32 and cs.op != .cvt) or (cs.op == .cvt and @as(kir.Cvt, @bitCast(cs.aux)).to == .f32);
         if (float_out and isNan32(want) and isNan32(have)) continue;
         if (half) {
             // (two halves a word: NaNs as NaNs)
@@ -3556,7 +3556,7 @@ fn indirectDispatch() !void {
             const ran = n != 0 and i % 8 < c[0] and i / 8 < c[1];
             try testing.expectEqual(if (ran) @as(u32, @intCast(i)) + 0x1000 else 0, w[i]);
         }
-        try testing.expectEqual(if (n != 0) c[0] | c[1] << 8 else 0, w[62]);
+        try testing.expectEqual(if (n != 0) c[0] | (c[1] << 8) else 0, w[62]);
     }
 }
 

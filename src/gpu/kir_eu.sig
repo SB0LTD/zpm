@@ -138,7 +138,7 @@ pub const Info = struct {
         e[0] = i.instructions;
         e[1] = @backingInt(i.gen);
         e[2] = i.simd;
-        e[3] = @as(u32, @intFromBool(i.barrier)) | @as(u32, @intFromBool(i.shared)) << 1;
+        e[3] = @as(u32, @intFromBool(i.barrier)) | (@as(u32, @intFromBool(i.shared)) << 1);
         e[4] = i.cross_regs;
         e[5] = i.axes;
         e[6] = i.gsize_at;
@@ -199,7 +199,7 @@ pub const Info = struct {
                 const at = t * i.simd + @as(u32, @intCast(c));
                 out[axis * 16 + c] = @truncate(switch (axis) {
                     0 => at % group[0],
-                    1 => at / group[0] % group[1],
+                    1 => (at / group[0]) % group[1],
                     else => at / group[0] / group[1],
                 });
             }
@@ -1658,9 +1658,9 @@ fn multiplyHigh(w: *Work, in: Inst) Error!void {
     const b = if (in.a == .imm) in.a else in.b;
     if (a == .imm) {
         const x = if (in.ty == .i32)
-            @as(u32, @truncate(@as(u64, @bitCast(@as(i64, @as(i32, @bitCast(a.imm))) * @as(i32, @bitCast(b.imm)) >> 32))))
+            @as(u32, @truncate(@as(u64, @bitCast((@as(i64, @as(i32, @bitCast(a.imm))) * @as(i32, @bitCast(b.imm))) >> 32))))
         else
-            @as(u32, @intCast(@as(u64, a.imm) * b.imm >> 32));
+            @as(u32, @intCast((@as(u64, a.imm) * b.imm) >> 32));
         _ = try alu(w, .mov, try dst(w, in.dst, .ud), eu.immUd(x), null);
         return;
     }
@@ -1788,7 +1788,7 @@ fn dot(w: *Work, in: Inst) Error!void {
         o[i] = eu.grf(g, ty, Region.v8);
         if (w.simd == 8) {
             // (half a register each)
-            t.sub = @intCast(i % 2 * 16);
+            t.sub = @intCast((i % 2) * 16);
             o[i].sub = t.sub;
         }
         _ = try alu(w, .mul, t, x, y);
@@ -2045,13 +2045,13 @@ fn memory(w: *Work, in: Inst) Error!void {
     var sfid = eu.Sfid.dc1;
     if (small) {
         sfid = eu.Sfid.dc0;
-        const ctl = @as(u32, @intFromBool(s16)) | (@as(u32, m.width_log2) - 3) << 2;
-        desc |= ctl << 8 | @as(u32, if (store) 12 else 4) << 14;
+        const ctl = @as(u32, @intFromBool(s16)) | ((@as(u32, m.width_log2) - 3) << 2);
+        desc |= (ctl << 8) | (@as(u32, if (store) 12 else 4) << 14);
         if (!store) answer = vr;
     } else if (in.op == .ld or store) {
         // (a set bit leaves a channel out)
         const mask = 0xf & (@as(u32, 0xf) << @intCast(n));
-        desc |= (mask | @as(u32, if (s16) 1 else 2) << 4) << 8 | @as(u32, if (store) 9 else 1) << 14;
+        desc |= ((mask | (@as(u32, if (s16) 1 else 2) << 4)) << 8) | (@as(u32, if (store) 9 else 1) << 14);
         if (!store) answer = n * vr;
     } else {
         const signed = in.ty == .i32;
@@ -2064,12 +2064,12 @@ fn memory(w: *Work, in: Inst) Error!void {
             .max => if (signed) 10 else 12,
             .min => if (signed) 11 else 13,
         };
-        desc |= (op | @as(u32, @intFromBool(!s16)) << 4 | 1 << 5) << 8 | 2 << 14;
+        desc |= ((op | (@as(u32, @intFromBool(!s16)) << 4) | (1 << 5)) << 8) | (2 << 14);
         answer = vr;
     }
     const size_: u32 = if (has_data) n * vr else 0;
     const joined = w.gen == .gen8;
-    desc |= (vr + if (joined) size_ else 0) << 25 | answer << 20;
+    desc |= ((vr + if (joined) size_ else 0) << 25) | (answer << 20);
     const to: ?u32 = if (answer == 0) null else blk: {
         const l = w.loc[ix(in.dst)];
         // (a result nobody reads has no place)
@@ -2170,7 +2170,7 @@ fn spanOf(m: *const MI, o: *const Opd, is_dst: bool) Span {
     } else {
         const wd = @as(u32, 1) << o.region.w;
         const vs: u32 = if (o.region.vs == 0) 0 else @as(u32, 1) << @intCast(o.region.vs - 1);
-        end = o.sub + ((c - 1) / wd * vs + (c - 1) % wd * hs) * sz + sz;
+        end = o.sub + ((c - 1) / wd * vs + ((c - 1) % wd) * hs) * sz + sz;
     }
     return .{ .lo = o.nr, .n = (end + 31) / 32 };
 }
@@ -2252,9 +2252,9 @@ fn waits(w: *Work) Error!void {
         var srcs: [3]Span = .{ .{}, .{}, .{} };
         var ds = Span{};
         if (op == .send) {
-            srcs[0] = .{ .lo = m.in.src[0].nr, .n = m.in.desc >> 25 & 0xf };
-            srcs[1] = .{ .lo = m.in.src[1].nr, .n = m.in.ex_desc >> 6 & 0xf };
-            ds = .{ .lo = m.in.dst.nr, .n = m.in.desc >> 20 & 0x1f };
+            srcs[0] = .{ .lo = m.in.src[0].nr, .n = (m.in.desc >> 25) & 0xf };
+            srcs[1] = .{ .lo = m.in.src[1].nr, .n = (m.in.ex_desc >> 6) & 0xf };
+            ds = .{ .lo = m.in.dst.nr, .n = (m.in.desc >> 20) & 0x1f };
         } else {
             const k: usize = switch (eu.form(op)) {
                 .one => 1,

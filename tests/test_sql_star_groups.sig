@@ -82,6 +82,7 @@ fn same() !void {
 
 fn exec(source: []const u8) !void {
     db.workspace.query.lanes = null;
+    db.workspace.query.batch_min_rows = 4 * 16384;
     try run(source, 0);
 }
 
@@ -99,6 +100,11 @@ fn compare(fast: []const u8, oracle: []const u8, expect: bool) !void {
     };
     for (hooks, 0..) |hook, which| {
         db.workspace.query.lanes = if (hook.helpers == 0) null else .{ .ptr = hook.ptr, .helpers = hook.helpers, .run = hook.run };
+        // The row-at-a-time kernel first, then a zone at a time.
+        db.workspace.query.batch_min_rows = std.math.maxInt(usize);
+        try run(fast, 1);
+        try same();
+        db.workspace.query.batch_min_rows = 0;
         try run(fast, 1);
         const plans = db.workspace.query.stream_stats.star_plans;
         if (expect and plans != 1) {

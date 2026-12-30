@@ -527,7 +527,7 @@ pub fn Keys(comptime config: types.Config) type {
                         lexer.decodeQuoted(source, n.text, self.out.text[self.out.text_len..][0..length]);
                         const offset: u16 = self.out.text_len;
                         self.out.text_len += @intCast(length);
-                        return self.push(.{ .tag = .text, .arg = offset << 8 | @as(u16, @intCast(length)) }) and grow(depth, 1);
+                        return self.push(.{ .tag = .text, .arg = (offset << 8) | @as(u16, @intCast(length)) }) and grow(depth, 1);
                     },
                     .column => {
                         if (n.level != 0 or n.relation != 0 or n.column >= config.columns) return false;
@@ -549,7 +549,7 @@ pub fn Keys(comptime config: types.Config) type {
                         }
                         if (!self.emit(pool, source, n.a, depth, nesting + 1) or !self.emit(pool, source, n.b, depth, nesting + 1)) return false;
                         depth.* -= 1;
-                        return self.push(.{ .tag = .like, .arg = @as(u16, @intFromBool(n.negated)) | @as(u16, @intFromBool(n.insensitive)) << 1, .ty = .boolean });
+                        return self.push(.{ .tag = .like, .arg = @as(u16, @intFromBool(n.negated)) | (@as(u16, @intFromBool(n.insensitive)) << 1), .ty = .boolean });
                     },
                     .not_op => {
                         if (!self.predicate or pool.nodes[n.a].ty != .boolean) return false;

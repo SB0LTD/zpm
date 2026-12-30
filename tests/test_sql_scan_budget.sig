@@ -118,8 +118,10 @@ fn same(source: []const u8) !void {
 fn scanBudget() !void {
     const full_bytes = try DB.backingBytesFor(normal, refs);
     const lean_bytes = try DB.backingBytesFor(reduced, refs);
+    // Values and live flags, the non-NULL planes (one bit per slot and
+    // column), the presence filters.
     // Zone maps (docs/SQL_ZONE_MAPS.md) are sized with the compact projection.
-    try check(full_bytes - lean_bytes == 128 * (8 * 8 + 8 + 1) + 2 * 8 * 4 * 8 + (try DB.zoneWords(128)) * 8);
+    try check(full_bytes - lean_bytes == 128 * (8 * 8 + 1) + 2 * 8 * 8 + 2 * 8 * 4 * 8 + (try DB.zoneWords(128)) * 8);
     if (comptime @bitSizeOf(usize) >= 64) {
         var large = normal;
         large[0].rows = 100000000;
@@ -127,7 +129,7 @@ fn scanBudget() !void {
         const with_scan = try DB.backingBytesFor(large, refs);
         large[0].omit_compact_scan = true;
         const without_scan = try DB.backingBytesFor(large, refs);
-        try check(with_scan - without_scan == 7700000000 + (try DB.zoneWords(100000000)) * 8);
+        try check(with_scan - without_scan == 7000000000 + (try DB.zoneWords(100000000)) * 8);
     }
     @memset(&memory[0], 0xa5);
     @memset(&memory[1], 0xa5);

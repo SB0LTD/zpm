@@ -179,7 +179,7 @@ test "Direct3D: vertex colours as halves, as B8G8R8A8 bytes, and as packed R10G1
     const bgra = [8]u8{ 64, 128, 255, 255, 0, 0, 0, 0 };
     try near(try drawColorAttr(.{ .comps = 4, .size = 1, .float = false, .normalized = true, .bgra = true }, bgra), .{ 255, 128, 64, 255 }, 1);
     // R 1023, G 512, B 256 of 1023; A 3 of 3
-    const w: u32 = 1023 | 512 << 10 | 256 << 20 | 3 << 30;
+    const w: u32 = 1023 | (512 << 10) | (256 << 20) | (3 << 30);
     var p: [8]u8 = @splat(0);
     std.mem.writeInt(u32, p[0..4], w, .little);
     try near(try drawColorAttr(.{ .comps = 4, .size = 1, .float = false, .normalized = true, .rgb10a2 = true }, p), .{ 255, 128, 64, 255 }, 1);
@@ -434,7 +434,7 @@ test "texture: the descriptor puts R, G, B, A where the format keeps them" {
     // (the API's swizzle, in R, G, B, A; the border red 1.0, blue 0.25)
     texture.descriptor(.{ .img = &img, .swizzle = .{ 0, 1, 2, texture.SWZ_ONE }, .border = .{ @bitCast(@as(f32, 1)), 0, @bitCast(@as(f32, 0.25)), 0 } }, &dw);
     const swz = dw[4];
-    try std.testing.expectEqual(@as(u32, 2 | 1 << 3 | 0 << 6 | texture.SWZ_ONE << 9), swz);
+    try std.testing.expectEqual(@as(u32, 2 | (1 << 3) | (0 << 6) | (texture.SWZ_ONE << 9)), swz);
     // (the border's words in the texel's order: blue first)
     try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, 0.25))), dw[texture.DESC_WORDS - 4]);
     try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, 1))), dw[texture.DESC_WORDS - 2]);

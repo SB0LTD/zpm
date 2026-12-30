@@ -194,7 +194,7 @@ fn concatenation() !void {
     // 1,000 operands: a letter in every eighth, the empty string between
     // them (a value holds text_bytes).
     begin("SELECT 'a'");
-    for (1..terms) |index| put(if (index % 8 != 0) " || ''" else if (index / 8 % 2 == 0) " || 'a'" else " || 'b'");
+    for (1..terms) |index| put(if (index % 8 != 0) " || ''" else if ((index / 8) % 2 == 0) " || 'a'" else " || 'b'");
     try run(text[0..len]);
     const got = try DB.Io.format(&r.row(0)[0], false, DB.Result.default_session, &format);
     try check(got.len == terms / 8);

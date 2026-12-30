@@ -63,7 +63,7 @@ pub const Counter = struct {
     fn effective(c: *const Counter) u32 {
         var v: u32 = c.cr;
         if (c.bcd) {
-            v = (v >> 12 & 0xF) * 1000 + (v >> 8 & 0xF) * 100 + (v >> 4 & 0xF) * 10 + (v & 0xF);
+            v = ((v >> 12) & 0xF) * 1000 + ((v >> 8) & 0xF) * 100 + ((v >> 4) & 0xF) * 10 + (v & 0xF);
             if (v > 9999) v = 9999;
         }
         return if (v == 0) c.modulus() else v;
@@ -331,7 +331,7 @@ pub const Counter = struct {
         if (!c.loaded) v = 0;
         v %= c.modulus();
         if (c.bcd) {
-            return @intCast((v / 1000) << 12 | ((v / 100) % 10) << 8 | ((v / 10) % 10) << 4 | (v % 10));
+            return @intCast(((v / 1000) << 12) | (((v / 100) % 10) << 8) | (((v / 10) % 10) << 4) | (v % 10));
         }
         return @intCast(v);
     }

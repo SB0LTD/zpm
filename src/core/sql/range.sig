@@ -127,7 +127,7 @@ pub fn Ranges(comptime V: type) type {
         /// their flags and bound values are.
         pub fn hash(bytes: []const u8) u64 {
             const range = decode(bytes);
-            var code: u64 = 0x9e3779b97f4a7c15 ^ (@as(u64, bytes[0]) << 8 | bytes[1]);
+            var code: u64 = 0x9e3779b97f4a7c15 ^ ((@as(u64, bytes[0]) << 8) | bytes[1]);
             if (!range.lower.infinite and !range.empty) code = mix(code, V.hash(&range.lower.value));
             if (!range.upper.infinite and !range.empty) code = mix(code, V.hash(&range.upper.value) ^ 0x5bd1e995);
             return code;

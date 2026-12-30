@@ -119,9 +119,9 @@ fn setup() !void {
     try run("INSERT INTO t VALUES (1, 10, 100, 1000), (2, 20, 200, 2000), (3, 30, 300, 3000)");
     try run("CREATE TABLE big (id int PRIMARY KEY, v int, w int)");
     var buffer: [96]u8 = undefined;
-    for (0..240) |index| try run(try std.fmt.bufPrint(&buffer, "INSERT INTO big VALUES ({d}, {d}, {d})", .{ index, index % 7, index * 31 % 101 }));
+    for (0..240) |index| try run(try std.fmt.bufPrint(&buffer, "INSERT INTO big VALUES ({d}, {d}, {d})", .{ index, index % 7, (index * 31) % 101 }));
     try run("CREATE TABLE mid (id int PRIMARY KEY, v int, w int)");
-    for (0..200) |index| try run(try std.fmt.bufPrint(&buffer, "INSERT INTO mid VALUES ({d}, {d}, {d})", .{ index, index % 7, index * 31 % 101 }));
+    for (0..200) |index| try run(try std.fmt.bufPrint(&buffer, "INSERT INTO mid VALUES ({d}, {d}, {d})", .{ index, index % 7, (index * 31) % 101 }));
 }
 
 fn expressionNodes() !void {

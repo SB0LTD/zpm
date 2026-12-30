@@ -2736,7 +2736,7 @@ pub fn TextSearch(comptime cell_bytes: usize, comptime depth_limit: usize) type 
                 at += 3;
                 var positions: PositionCursor = .{ .raw = item.positions };
                 while (positions.next()) |position| {
-                    std.mem.writeInt(u16, out[at..][0..2], @intCast(@as(u32, position.weight) << 14 | (position.value & 0x3fff)), .big);
+                    std.mem.writeInt(u16, out[at..][0..2], @intCast((@as(u32, position.weight) << 14) | (position.value & 0x3fff)), .big);
                     at += 2;
                 }
             }

@@ -53,6 +53,9 @@ Values move from a shorter-lived owner to a longer-lived one by copying,
 never by aliasing: a row version never points into scratch, and a result
 never points into the heap (section 7).
 
+A column with a COMPRESSION method may keep its values compressed in the heap
+(`docs/SQL_COMPRESSION.md`).
+
 ## 3. The value heap
 
 `src/core/sql/value_heap.sig`. One heap per `Database`, bound at startup:

@@ -175,7 +175,7 @@ pub fn Blitter(comptime G: type) type {
         }
         const UNTOUCHED: u32 = 0x5a5a_a5a5;
         fn pattern(i: usize) u32 {
-            return @as(u32, @truncate(i)) *% 0x9e37_79b1 ^ 0x0012_3456;
+            return (@as(u32, @truncate(i)) *% 0x9e37_79b1) ^ 0x0012_3456;
         }
         fn pixelsOf(g: *G, pa: u64) *[1024]u32 {
             return @ptrCast(g.io.page(pa));

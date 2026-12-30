@@ -18,6 +18,7 @@ const ast = @import("ast.sig");
 const messages = @import("messages.sig");
 const stack_guard = @import("stack_guard.sig");
 const value_module = @import("value.sig");
+const tsql_functions = @import("tsql_functions.sig");
 const temporal = @import("temporal.sig");
 const time_of_day = @import("time_of_day.sig");
 const formatting = @import("formatting.sig");
@@ -399,7 +400,7 @@ pub fn Eval(comptime config: types.Config) type {
             switch (n.relation) {
                 0 => {
                     if (n.integer < 0 or n.integer >= frame.count) return error.UnsupportedStatement;
-                    if (frame.lazy) |lazy| if (n.integer < 64 and lazy.pending >> @intCast(n.integer) & 1 != 0) try lazy.value(lazy.ptr, @intCast(n.integer));
+                    if (frame.lazy) |lazy| if (n.integer < 64 and (lazy.pending >> @intCast(n.integer)) & 1 != 0) try lazy.value(lazy.ptr, @intCast(n.integer));
                     return frame.cells[@intCast(n.integer)];
                 },
                 1 => return if (frame.new) |row| row[n.column] else .null_value,
@@ -498,6 +499,7 @@ pub fn Eval(comptime config: types.Config) type {
         /// order, handed to the hook, its value converted to the call's type.
         fn hostCall(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             try stack_guard.check();
+            if (n.integer >= tsql_functions.first_id) return tsqlCall(ctx, n);
             const hook = ctx.session.host_functions orelse return error.UndefinedFunction;
             var cells: [value_module.host_function_args]V.Cell = undefined;
             var values: [value_module.host_function_args]HostValue = undefined;
@@ -511,6 +513,25 @@ pub fn Eval(comptime config: types.Config) type {
             for (cells[0..count], values[0..count]) |*cell, *slot| slot.* = try hostArgument(cell, ctx.session);
             var out: value_module.HostResult = .{};
             hook.call(hook.ptr, @intCast(n.integer), values[0..count], &out) catch |err| return hostFailure(ctx.session, err, &out);
+            return hostCell(out.value, n.ty, n.typmod, ctx.session);
+        }
+
+        /// A call of the SQL Server dialect's own function (tsql_functions.sig),
+        /// its result built in this frame.
+        noinline fn tsqlCall(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [8]V.Cell = undefined;
+            var values: [8]HostValue = undefined;
+            var count: usize = 0;
+            var item = n.b;
+            while (item != none) : (item = node(ctx, item).next) {
+                if (count == cells.len) return error.ColumnCapacity;
+                cells[count] = try eval(ctx, item);
+                count += 1;
+            }
+            for (cells[0..count], values[0..count]) |*cell, *slot| slot.* = try hostArgument(cell, ctx.session);
+            var scratch: [tsql_functions.scratch_bytes]u8 = undefined;
+            var out: value_module.HostResult = .{};
+            tsql_functions.call(@intCast(n.integer), values[0..count], &out, &scratch) catch |err| return hostFailure(ctx.session, err, &out);
             return hostCell(out.value, n.ty, n.typmod, ctx.session);
         }
 
@@ -1616,7 +1637,7 @@ pub fn Eval(comptime config: types.Config) type {
         /// which sits under deep wide-cell call chains.
         noinline fn coerceToDomain(ctx: *const Context, n: *const ast.Node, converted: *const V.Cell) Error!void {
             if (ctx.session.domains != null and n.nominal != 0) return value_module.checkDomain(ctx.session, n.nominal, converted);
-            if (!n.boolean) return informationSchemaCheck(ctx, @enumFromInt(n.integer), converted);
+            if (!n.boolean) return informationSchemaCheck(ctx.session, information_schema.domainOf(n.nominal) orelse information_schema.arrayDomainOf(n.nominal) orelse return, converted);
             if (converted.* == .null_value) {
                 if (n.domain_not_null) return error.NotNullViolation;
             } else if (!n.domain_comparison.accepts(converted.integer, n.integer)) return error.CheckViolation;
@@ -1632,15 +1653,17 @@ pub fn Eval(comptime config: types.Config) type {
         }
 
         /// The CHECK of information_schema's own domains (setInformationDomain
-        /// in the binder): cardinal_number's VALUE >= 0 and yes_or_no's
-        /// VALUE IN ('YES', 'NO'); an array checks each element.
-        noinline fn informationSchemaCheck(ctx: *const Context, domain: information_schema.Domain, cell: *const V.Cell) Error!void {
+        /// in the binder, checkDomainValue in the Database): cardinal_number's
+        /// VALUE >= 0 and yes_or_no's VALUE IN ('YES', 'NO'); an array checks
+        /// each element.
+        pub noinline fn informationSchemaCheck(session: *const Session, domain: information_schema.Domain, cell: *const V.Cell) Error!void {
+            if (domain != .number and domain != .yes_no) return;
             const holds = switch (cell.*) {
                 .null_value => true,
                 .array => {
                     var reader = V.Arrays.Reader.init(cell.array.slice());
                     var element: V.Cell = undefined;
-                    while (reader.next(&element)) try informationSchemaCheck(ctx, domain, &element);
+                    while (reader.next(&element)) try informationSchemaCheck(session, domain, &element);
                     return;
                 },
                 .integer => |number| domain != .number or number >= 0,
@@ -1650,7 +1673,7 @@ pub fn Eval(comptime config: types.Config) type {
             if (holds) return;
             const name = information_schema.domainName(domain);
             const constraint = information_schema.domainConstraint(domain);
-            if (ctx.session.report) |report| _ = report.begin(error.CheckViolation)
+            if (session.report) |report| _ = report.begin(error.CheckViolation)
                 .message("value for domain information_schema.{s} violates check constraint \"{s}\"", .{ name, constraint })
                 .schema("information_schema").datatype(name).constraint(constraint);
             return error.CheckViolation;

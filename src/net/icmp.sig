@@ -49,19 +49,19 @@ pub const Header = struct {
         return .{
             .msg_type = data[0],
             .code = data[1],
-            .checksum_val = @as(u16, data[2]) << 8 | data[3],
+            .checksum_val = (@as(u16, data[2]) << 8) | data[3],
             .rest = data[4..8].*,
         };
     }
 
     /// For echo request/reply: get the identifier.
     pub fn echoId(self: *const Header) u16 {
-        return @as(u16, self.rest[0]) << 8 | self.rest[1];
+        return (@as(u16, self.rest[0]) << 8) | self.rest[1];
     }
 
     /// For echo request/reply: get the sequence number.
     pub fn echoSeq(self: *const Header) u16 {
-        return @as(u16, self.rest[2]) << 8 | self.rest[3];
+        return (@as(u16, self.rest[2]) << 8) | self.rest[3];
     }
 };
 

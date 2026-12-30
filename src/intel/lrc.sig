@@ -141,8 +141,8 @@ pub fn init(page: []u32, ver: u8, e: Engine, s: Setup) void {
     var end: usize = 0;
     for (lists(ver, e)) |l| {
         var i: usize = l.at;
-        page[i] = 0x22 << 23 | @as(u32, @intCast(2 * l.regs.len - 1)) | @as(u32, @intFromBool(l.posted)) << 12 |
-            @as(u32, @intFromBool(ver >= 11)) << 19;
+        page[i] = (0x22 << 23) | @as(u32, @intCast(2 * l.regs.len - 1)) | (@as(u32, @intFromBool(l.posted)) << 12) |
+            (@as(u32, @intFromBool(ver >= 11)) << 19);
         i += 1;
         for (l.regs) |r| {
             page[i] = e.base() + r;
@@ -151,7 +151,7 @@ pub fn init(page: []u32, ver: u8, e: Engine, s: Setup) void {
         end = i;
     }
     // (nothing after the lists is a register yet)
-    page[end] = 0x0a << 23 | @as(u32, @intFromBool(ver >= 11));
+    page[end] = (0x0a << 23) | @as(u32, @intFromBool(ver >= 11));
     page[at.CONTROL] = control(ver, true);
     page[at.RING_START] = s.ring;
     page[at.RING_CTL] = (s.ring_bytes - 4096) | 1;
@@ -176,8 +176,8 @@ pub fn ran(page: []u32, ver: u8) void {
 /// Context descriptor. `id` tells contexts apart (not 0).
 pub fn descriptor(ver: u8, e: Engine, lrca: u32, id: u11, restore: bool) u64 {
     var d: u64 = lrca | 1 // valid
-    | 3 << 3 // 64-bit page tables, "legacy" (no shared memory)
-    | 1 << 8; // privileged: its page tables are the driver's
+    | (3 << 3) // 64-bit page tables, "legacy" (no shared memory)
+    | (1 << 8); // privileged: its page tables are the driver's
     if (ver == 8) d |= 1 << 5; // L3 and LLC coherent
     if (restore) d |= 1 << 2; // even if it ran last
     if (ver >= 11) {
@@ -193,16 +193,16 @@ pub fn power(ver: u8, slices: u8, subslices: u8, eus_per_subslice: u8) u32 {
     if (ver == 8 or subslices == 0) return 0;
     if (ver == 9) {
         var v: u32 = 0;
-        if (slices > 1) v |= ON | 1 << 18 | @as(u32, slices) << 15;
-        if (eus_per_subslice > 2) v |= ON | @as(u32, eus_per_subslice) << 4 | eus_per_subslice;
+        if (slices > 1) v |= ON | (1 << 18) | (@as(u32, slices) << 15);
+        if (eus_per_subslice > 2) v |= ON | (@as(u32, eus_per_subslice) << 4) | eus_per_subslice;
         return v;
     }
     if (ver == 11) {
         // The subslice count has room for four, so all of them are asked for
         // as two slices (i915's intel_sseu_make_rpcs has the rule).
-        var v = ON | 1 << 18 | @as(u32, eus_per_subslice) << 4 | eus_per_subslice;
-        if (subslices % 2 == 0) v |= 2 << 12 else v |= 1 << 12 | 1 << 11 | @as(u32, @min(4, subslices)) << 8;
+        var v = ON | (1 << 18) | (@as(u32, eus_per_subslice) << 4) | eus_per_subslice;
+        if (subslices % 2 == 0) v |= 2 << 12 else v |= (1 << 12) | (1 << 11) | (@as(u32, @min(4, subslices)) << 8);
         return v;
     }
-    return ON | 1 << 18 | @as(u32, slices) << 12;
+    return ON | (1 << 18) | (@as(u32, slices) << 12);
 }
