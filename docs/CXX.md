@@ -173,18 +173,24 @@ compilers, so handles can be shared with their objects. Destroying goes on with 
 all blocks. The body is compiled first: only then its frame has a size. Going on with another coroutine
 (`await_suspend` that returns a handle) is a jump on x86, ARM, RISC-V and LoongArch; elsewhere it is a call, and a long
 chain needs stack. All variables are in the frame, also those that no stop separates, and the memory is always taken:
-both could be better. Refused: more alignment than `new` gives, `alloca`, an explicit object parameter, and a function
+both could be better. Refused: more alignment than `new` gives, `alloca`, and a function
 in which only a branch that `if constexpr` leaves out has one of the three words.
 
 ## What is an error, and what is not right yet
 
-Errors that say "not supported": modules, explicit object parameters, class template arguments found through an
-alias template that fixes some of the arguments of its class, constant variables as arguments for parameters that are references, objects with an unnamed union or with
-addresses of parts as template arguments, atomic arithmetic by built-in functions on more than 8 bytes, `++` of vectors,
-elements named `.x`, `vector_size` that depends on a template parameter, division of complex integers, `__builtin_reduce_` of
-floats, the `__builtin_ia32_` functions, `asm goto`, operands of `asm` on the x87 stack or in two registers, flags as outputs,
-defaults given to a function template before its definition, thunks of variadic functions, lists for
-classes with virtual bases, arithmetic on `_Float16`. In constants: vectors and `_Complex`.
+Errors that say "not supported": modules, an assignment or a conversion function whose object is a parameter, class
+template arguments found through an alias template that fixes some of the arguments of its class, constant variables as
+arguments for parameters that are references, objects with an unnamed union or with addresses of parts as template
+arguments, atomic arithmetic by built-in functions on more than 8 bytes, elements of vectors named `.x`, `vector_size`
+that depends on a template parameter, `__builtin_reduce_` of floats, the `__builtin_ia32_` functions, `asm goto`, operands
+of `asm` on the x87 stack or in two registers, flags as outputs, default arguments in more than two declarations of a
+function template, compound literals of arrays, thunks of variadic functions, lists for classes with virtual bases,
+arithmetic on `_Float16`. In constants: `_Atomic` classes.
+
+**`consteval`**: `gen_expr.immediate` computes such a call when the code around it is made, and writes down the result; an
+object is copied from a constant. When it is no constant, the error says which rule was broken and names the call. Inside
+of functions that become consteval themselves (lambdas, defaulted functions, instances of constexpr templates) it is an
+ordinary call. A function that is never compiled is not checked.
 
 **Memory in constants** has its cells at the end of the room of `Parser.cells`, because it outlives the variables of the
 function that asked for it. All of it must be given back before the constant is finished. Memory of `operator new` (only
@@ -197,7 +203,8 @@ taken. It is refused where it could leave a block with objects that are destroye
 Differences without an error at the place:
 
 - Access (`private`, `protected`) is not checked.
-- Conversion function templates are not candidates.
+- Two conversion function templates that fit alike are not ordered: the call is ambiguous.
+- `a != b` of two enumerations takes the operator of the language when the program has only `==` for them.
 - Names of constrained functions end in `Q` and a hash of the constraint's tokens, where other compilers write the
   expression: objects of this front end fit each other, but not those of Clang or GCC for these functions.
 - `C... Ts` and `C auto n` are taken as a whole when constraints are compared.
@@ -206,10 +213,8 @@ Differences without an error at the place:
 - `decltype((x))` in a lambda that copies `x` lacks a const.
 - `__PRETTY_FUNCTION__` is only the name.
 - Friend class templates are skipped; a friend with a qualified name does not see the class's parameters.
-- Static data members of a class template are read with the class, not when they are used.
 - Two empty classes of one type can get the same address when one is in a virtual base.
 - An object that `return` has made is not destroyed when the destructor of a local variable throws afterwards.
-- `throw x` copies a local variable; it could move it.
 - The type of a handler is not checked against those before it, which may take everything.
 - Operands of an overloaded `=` are not evaluated from right to left.
 - A returned variable is moved, not made in its last place.
@@ -227,13 +232,13 @@ Lines are estimates.
 
 | Work | Lines |
 |---|---|
-| Explicit object parameters, other refusals above | 1500 |
-| Vectors in constants | 250 |
+| The refusals above | 1000 |
 | Coroutines: smaller frames, their variables in debug information, symmetric transfer elsewhere | 600 |
-| Reading all of libc++ and its tests | 3000 changed |
+| The tests of libc++ | 3000 changed |
 | Later: Microsoft ABI | 5000 |
 
-Next is compiling libunwind, then libc++abi: nothing that they use is known to be refused, but that is from reading them.
+All sources of libunwind (3), libc++abi (18) and libc++ (62) are read, and programs with iostreams, exceptions, threads,
+containers, `std::format`, `<regex>`, `<filesystem>`, `<ranges>` and `std::async` print the same on 15 processors under Linux.
 
 ## Tests
 
