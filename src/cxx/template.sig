@@ -1784,6 +1784,7 @@ pub fn explicitInstantiation(p: *Parser, is_extern: bool) Error!void {
         if (v != none and u.decl(v).kind == .template and d.name.args != none) v = try variableFor(p, v, d.name.args, d.loc);
         if (v == none or u.decl(v).kind != .variable) return p.failAt(d.loc, "no template '{s}' makes this variable", d.name.sym);
         if (u.memberOf(v)) |c| try defineMembers(p, c);
+        try decls.needInitializer(p, v);
         u.decl(v).flags.used = true;
         return;
     }
@@ -1796,6 +1797,7 @@ fn wantMembers(p: *Parser, c: u32) Error!void {
     var d = u.scope(u.decl(c).inner).first;
     while (d != none) : (d = u.decl(d).sibling) switch (u.decl(d).kind) {
         .function => if (!u.funcOf(d).deleted) check.want(p, d),
+        .variable => try decls.needInitializer(p, d),
         .class => {
             try tryComplete(p, d, u.decl(d).loc);
             if (u.classOf(d).complete) try wantMembers(p, d);

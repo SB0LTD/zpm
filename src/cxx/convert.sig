@@ -395,14 +395,17 @@ fn fitsAggregate(p: *Parser, class: u32, xs: []const u32) Error!bool {
 // ---- user-defined conversions ----
 
 /// Pushes the conversion functions of a class and its bases on the stack.
-fn conversionFunctions(p: *Parser, class: u32, name: Sym) Error!void {
+fn conversionFunctions(p: *Parser, class: u32, name: Sym, to: Type, where: u32) Error!void {
     const u = p.u;
     var d = u.named(u.decl(class).inner, name);
     while (d != none) : (d = u.decl(d).next) {
         const t = u.target_of(d);
         if (u.decl(t).kind == .function) _ = try u.stack.add(t);
+        if (u.decl(t).kind == .template) if (try deduce.deduceConversion(p, t, to, where)) |f| {
+            _ = try u.stack.add(f);
+        };
     }
-    for (0..u.classOf(class).nbases) |i| try conversionFunctions(p, u.basesOf(class)[i].class, name);
+    for (0..u.classOf(class).nbases) |i| try conversionFunctions(p, u.basesOf(class)[i].class, name, to, where);
 }
 
 fn userDefined(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
@@ -420,7 +423,7 @@ fn userDefined(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
     if (try needClass(p, u.tree(e).ty, where)) |class| {
         const mark = u.stack.len;
         defer u.stack.len = mark;
-        try conversionFunctions(p, class, try u.symbols.intern("operator "));
+        try conversionFunctions(p, class, try u.symbols.intern("operator "), to, where);
         for (0..u.stack.len - mark) |i| {
             const f = u.stack.items[mark + i];
             if (u.funcOf(f).explicit and !how.explicit) continue;
@@ -441,7 +444,9 @@ fn userDefined(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
             }
             const order = compare(p, &object, &best_object);
             const second = @as(i8, @intFromBool(@backingInt(after.rank) < @backingInt(best.then))) - @as(i8, @intFromBool(@backingInt(after.rank) > @backingInt(best.then)));
-            const total = if (order != 0) order else second;
+            // A function is preferred to one made from a template.
+            const third = @as(i8, @intFromBool(u.decl(best.by).args != none)) - @as(i8, @intFromBool(u.decl(f).args != none));
+            const total = if (order != 0) order else if (second != 0) second else third;
             if (total > 0) {
                 best = c;
                 best_object = object;
@@ -926,8 +931,18 @@ const Cursor = struct { items: []const u32, i: usize = 0 };
 pub fn aggregate(p: *Parser, ty: Type, args: []const u32, where: u32) Error!u32 {
     var c: Cursor = .{ .items = args };
     const e = try fill(p, ty, &c, where);
+    if (c.i < args.len and p.u.tree(args[c.i]).op == .designated) return p.failAt(p.u.tree(args[c.i]).loc, "the members must be named in their order", none);
     if (c.i != args.len) return p.failAt(where, "there are more initializers than members", none);
     return e;
+}
+
+/// Whether the anonymous class or union `ty` has the member, or one inside it.
+fn hasMember(u: *const unit.Unit, ty: Type, name: u32) bool {
+    for (u.fieldsOf(u.classType(ty) orelse return false)) |f| {
+        const x = u.decl(f);
+        if (x.name == name or (x.flags.anonymous and hasMember(u, x.ty, name))) return true;
+    }
+    return false;
 }
 
 fn fill(p: *Parser, ty: Type, c: *Cursor, where: u32) Error!u32 {
@@ -972,6 +987,9 @@ fn fill(p: *Parser, ty: Type, c: *Cursor, where: u32) Error!u32 {
                     c.i += 1;
                     e = try into(p, item.b, x.ty, .{});
                     used += 1;
+                } else if (x.flags.anonymous and hasMember(u, x.ty, item.a)) {
+                    e = try fill(p, x.ty, c, where);
+                    used += 1;
                 }
             } else {
                 e = try next(p, x.ty, c, where);
@@ -982,7 +1000,6 @@ fn fill(p: *Parser, ty: Type, c: *Cursor, where: u32) Error!u32 {
         if (e == none and !skipped and k.key != .@"union" and x.init_tokens.empty() and u.classType(x.ty) != null) e = try construct(p, x.ty, &.{}, .{ .braces = true }, where);
         _ = try u.stack.add(e);
     }
-    if (designated and c.i < c.items.len) return p.failAt(u.tree(c.items[c.i]).loc, "the members must be named in their order", none);
     return p.make(.{ .op = .construct, .b = try u.popList(mark), .ty = ty.bare(), .loc = where, .flags = .{ .braces = true, .checked = true } });
 }
 

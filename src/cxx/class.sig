@@ -391,7 +391,16 @@ fn member(p: *Parser, m: *Members) Error!void {
                 u.decl(v).flags.access = m.access;
                 if (s.flags.constexpr or s.flags.@"inline" or p.at(.equal) or p.at(.l_brace)) {
                     if (s.flags.constexpr) u.decl(v).flags.@"inline" = true;
-                    try decls.initializer(p, v);
+                    if (p.isInstance() and !p.at(.semi) and !p.at(.comma) and !decidesType(p, d.ty)) {
+                        // Read when somebody uses it: `decls.needInitializer`.
+                        const start = p.pos;
+                        if (p.at(.equal)) {
+                            p.next();
+                            _ = try p.skipInitializer();
+                        } else try p.skipBalanced();
+                        u.decl(v).init_tokens = .{ .start = start, .end = p.pos };
+                        u.decl(v).flags.defined = true;
+                    } else try decls.initializer(p, v);
                 }
             } else {
                 if (s.ty == types.no_type) return p.failAt(d.loc, "'{s}' is declared without a type", d.name.sym);
@@ -401,6 +410,12 @@ fn member(p: *Parser, m: *Members) Error!void {
         if (!p.eat(.comma)) break;
     }
     return p.expect(.semi);
+}
+
+/// Whether a variable of type `ty` gets its final type from its initializer.
+fn decidesType(p: *const Parser, ty: Type) bool {
+    const t = &p.u.types;
+    return check.hasAuto(p, ty) or t.classToFind(ty) != null or (t.kind(ty) == .array and t.node(ty).flags.unknown);
 }
 
 fn field(p: *Parser, m: *Members, s: *const decls.Spec, d: decls.Declarator) Error!void {

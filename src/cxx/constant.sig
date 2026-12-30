@@ -11,6 +11,7 @@ const types = @import("types.sig");
 const unit = @import("unit.sig");
 const layout = @import("layout.sig");
 const vectors = @import("vectors.sig");
+const decls = @import("decl.sig");
 const memory = @import("memory.sig");
 const builtins = @import("builtins.sig");
 const overflow = @import("overflow.sig");
@@ -424,6 +425,7 @@ pub const Runner = struct {
             return .{ .int = wrap(p, ty, @bitCast(x)) };
         }
         if (a.base == .decl) {
+            try decls.needInitializer(r.p, a.x);
             const d = u.decl(a.x).*;
             const k = u.types.kind(d.ty);
             if (d.kind == .variable and k != .record and k != .array) {
@@ -500,6 +502,7 @@ pub const Runner = struct {
     fn objectOf(r: *Runner, i: u32, d: u32) Error!u32 {
         const p = r.p;
         const u = p.u;
+        try decls.needInitializer(p, d);
         const x = u.decl(d).*;
         if (x.x != none) return x.x;
         if (x.init == none) return r.fail(i, "the value of this variable is not known here");
@@ -1038,8 +1041,10 @@ pub const Runner = struct {
                 if (x.kind == .parameter) return r.fail(i, "a parameter is no constant");
                 if (x.flags.thread_local and !x.flags.constexpr) return r.fail(i, "a thread_local variable is another one in every thread");
                 if (u.types.isRef(x.ty)) {
-                    if (x.init == none) return r.fail(i, "this reference is no constant");
-                    return r.outside(i, x.init);
+                    try decls.needInitializer(p, d);
+                    const from = u.decl(d).init;
+                    if (from == none) return r.fail(i, "this reference is no constant");
+                    return r.outside(i, from);
                 }
                 return .{ .address = .{ .base = .decl, .x = d } };
             },

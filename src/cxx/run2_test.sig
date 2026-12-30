@@ -98,6 +98,54 @@ test "members whose default constructor is a template" {
     , &.{});
 }
 
+test "designators of members in an anonymous union" {
+    try runs(
+        \\struct A { int x : 3; }; struct B { int y; int z; };
+        \\struct S { union { int al : 3; A a; B b; }; int w; int p; struct { int m; union { int n; char o; }; }; int last = 9; };
+        \\constexpr S made(int k) { return S{.b = B{.y = 1, .z = k}, .w{2}, .p{3}}; }
+        \\static_assert(made(4).b.z == 4 && made(4).w == 2);
+        \\int main() {
+        \\  S s{.a = A{.x = 1}, .w = 2, .p = 3, .m = 5, .o = 'x'}; S t = made(6);
+        \\  return s.a.x == 1 && s.w == 2 && s.p == 3 && s.m == 5 && s.o == 'x' && s.last == 9 && t.b.y == 1 && t.b.z == 6 && t.p == 3 && t.m == 0 ? 0 : 1; }
+    , &.{});
+    try refused("struct S { union { int a; int b; }; int w; }; int main() { S s{.w = 1, .a = 2}; return 0; }", "order");
+}
+
+test "conversion operators that are templates" {
+    try runs(
+        \\template <class A, class B> struct res { A in; B out; }; struct it { int *p; };
+        \\template <class A, class B> struct own { A in; B out;
+        \\  template <class C, class D> requires __is_convertible(A, C) constexpr operator res<C, D>() const & { return {in, out}; }
+        \\  template <class C, class D> requires __is_convertible(A, C) constexpr operator res<C, D>() && { return {in, {out.p + 1}}; } };
+        \\own<const char *, it> mk(it x) { return {"a", x}; }
+        \\res<const char *, it> f(it x) { return mk(x); }
+        \\struct any { template <class T> operator T() const { return T(sizeof(T)); } operator char() const { return 'c'; } };
+        \\template <class T> struct ref { T *p; template <class U> operator U &() const { return *p; } };
+        \\struct no { int a; }; static_assert(!__is_convertible(own<const char *, it>, no) && !__is_convertible(own<int, it>, res<it, it>));
+        \\int main() {
+        \\  int k[2] = {}; own<const char *, it> o = mk({k}); res<const char *, it> r = o; any a; short s = a; long l = a; char c = a;
+        \\  int n = 5; ref<int> m{&n}; int &z = m; z = 6;
+        \\  return f({k}).out.p == k + 1 && r.out.p == k && s == 2 && l == 8 && c == 'c' && n == 6 ? 0 : 1; }
+    , &.{});
+}
+
+test "static members of a class template are read when they are used" {
+    try runs(
+        \\template <class T> struct bad { bad() = delete; }; template <class T> constexpr int en() { bad<T> x; return 1; }
+        \\template <class T> struct S { static constexpr int never{en<T>()}; static constexpr int n = sizeof(T), m = n * 2; int k; };
+        \\template <class T> struct A { static constexpr T list[3] = {1, 2, 3}; static const int len = sizeof(list) / sizeof(T); static inline T count = 5; static constexpr const T &first = list[1]; };
+        \\template <int N> struct fac { static constexpr int v = N * fac<N - 1>::v; }; template <> struct fac<0> { static constexpr int v = 1; };
+        \\template <class T> struct late { static const int n = 7; T x[n]; static int f() { return n; } }; template <class T> const int late<T>::n;
+        \\template <int N> struct num { static constexpr int v = N; }; struct P { int a; };
+        \\template <class T> struct Q { static constexpr P p{4}; P q[p.a]; };
+        \\static_assert(sizeof(S<int>) == 4 && S<int>::m == 8 && fac<5>::v == 120 && sizeof(A<short>::list) == 6 && num<A<int>::len>::v == 3);
+        \\int main() {
+        \\  A<int>::count++; const int *p = &late<char>::n; decltype(A<int>::first) r = A<int>::first; S<char> s{};
+        \\  return A<int>::count == 6 && *p == 7 && late<char>::f() == 7 && r == 2 && s.n == 1 && sizeof(Q<int>) == 16 && A<int>::list[2] == 3 ? 0 : 1; }
+    , &.{});
+    try refused("template <class T> struct S { static constexpr int v = T::none; }; struct X {}; int main() { return S<X>::v; }", "none");
+}
+
 test "names of functions as pointers" {
     try runs(
         \\extern "C" int puts(const char *);

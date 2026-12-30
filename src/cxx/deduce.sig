@@ -756,6 +756,31 @@ fn basesUnify(d: *Deduced, pattern: Type, class: u32, before: *const Deduced, fo
     return true;
 }
 
+/// [temp.deduct.conv]: the function of a template like `template <class T> operator A<T>()` that gives
+/// a `to`, or null.
+pub fn deduceConversion(p: *Parser, t: u32, to: Type, where: u32) Error!?u32 {
+    const u = p.u;
+    const x = u.templateOf(t).*;
+    if (x.kind != .function or x.pattern == none) return null;
+    var d: Deduced = .{ .p = p, .depth = x.depth };
+    const gives = u.types.node(u.decl(x.pattern).ty).a;
+    const wanted = u.types.deref(to);
+    if (u.types.isRef(gives)) {
+        if (!try unify(&d, u.types.deref(gives), wanted, true)) return null;
+    } else if (!try unify(&d, gives.bare(), wanted.bare(), true)) return null;
+    const all = try gather(&d, t, where, true) orelse return null;
+    if (u.types.argsDependent(all)) return null;
+    u.log.quiet += 1;
+    defer u.log.quiet -= 1;
+    if (!try traits.templateHolds(p, t, all)) return null;
+    const refused = u.log.refused;
+    return template.functionFor(p, t, all, where) catch |e| {
+        if (e == error.NoSpace) return e;
+        u.log.blame(refused);
+        return null;
+    };
+}
+
 /// The function of template `t` that has the type `ty` (the address of a template, explicit
 /// specializations), or null.
 pub fn deduceType(p: *Parser, t: u32, written: types.Args, ty: Type, where: u32) Error!?u32 {

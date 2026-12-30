@@ -2085,6 +2085,38 @@ pub fn readCondition(p: *Parser, r: Range) Error!bool {
     return elsewhere(p, r, p.scope, bool, conditionValue);
 }
 
+/// [temp.inst]: the initializer of a static member in the instance of a class template is only read
+/// when the member is used, and has to be right only then.
+pub fn needInitializer(p: *Parser, v: u32) Error!void {
+    const u = p.u;
+    const range = u.decl(v).init_tokens;
+    if (u.decl(v).kind != .variable or range.empty()) return;
+    // Who asks again while it is read finds none.
+    u.decl(v).init_tokens = .{};
+    if (p.depth >= Parser.max_depth) return p.failAt(u.decl(v).loc, "templates need each other too deeply", none);
+    const saved = p.*;
+    const mark = u.stack.len;
+    const quiet = u.log.quiet;
+    u.log.quiet = 0;
+    defer {
+        p.* = saved;
+        u.stack.len = mark;
+        u.log.quiet = quiet;
+    }
+    p.enterScope(u.decl(v).scope);
+    p.depth += 1;
+    p.class = u.memberOf(v).?;
+    p.this_type = types.no_type;
+    p.pos = range.start;
+    p.unbound = 0;
+    p.unevaluated = 0;
+    p.detached = none;
+    p.making = none;
+    u.decl(v).flags.defined = false;
+    try initializer(p, v);
+    if (p.pos != range.end) return p.failAt(u.tokens[@min(p.pos, u.tokens.len - 1)].loc, "something else is expected here", none);
+}
+
 /// `noexcept(...)` of a function, now that its class is complete.
 pub fn readNoexcept(p: *Parser, f: u32) Error!void {
     const u = p.u;

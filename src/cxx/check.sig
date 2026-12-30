@@ -336,6 +336,7 @@ fn known(ty: Type, v: u64, where: u32) Tree {
 fn name(p: *Parser, x: *const Tree) Error!Tree {
     const u = p.u;
     var y = x.*;
+    if (p.unevaluated == 0) try decls.needInitializer(p, x.a);
     const d = u.decl(x.a);
     switch (d.kind) {
         .enumerator => {
@@ -418,6 +419,7 @@ fn member(p: *Parser, x: *const Tree) Error!Tree {
         y.ty = .basic(.bound_member);
         return y;
     }
+    if (p.unevaluated == 0) try decls.needInitializer(p, x.b);
     const d = u.decl(x.b);
     if (d.kind == .enumerator) return name(p, &.{ .op = .name, .a = x.b, .loc = x.loc });
     y.ty = t.deref(d.ty);
@@ -492,7 +494,7 @@ fn throughUnnamed(p: *Parser, e: u32, y: *Tree, own: u32) Error!u32 {
     const o = if (u.decl(outer).flags.anonymous) try throughUnnamed(p, e, y, outer) else try toOwner(p, e, y.flags.arrow, outer, y.loc);
     const x = u.tree(o);
     const c = if (y.flags.arrow) u.types.pointee(x.ty) else x.ty;
-    const m = try p.make(.{ .op = .member, .a = o, .b = i, .ty = try u.types.withCv(u.decl(i).ty, c.is_const, c.is_volatile), .category = if (y.flags.arrow) .lvalue else x.category, .loc = y.loc, .flags = .{ .arrow = y.flags.arrow, .checked = true } });
+    const m = try p.make(.{ .op = .member, .a = o, .b = i, .ty = try u.types.withCv(u.decl(i).ty, c.is_const, c.is_volatile), .category = if (y.flags.arrow or x.category == .lvalue) .lvalue else .xvalue, .loc = y.loc, .flags = .{ .arrow = y.flags.arrow, .checked = true } });
     y.flags.arrow = false;
     return m;
 }
