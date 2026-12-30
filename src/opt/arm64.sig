@@ -39,6 +39,8 @@ pub const Config = struct {
     lse: bool = false,
     /// A frame record even where nothing needs it.
     frame: bool = false,
+    /// Touch every page of a large frame, in order: Windows grows the stack only that way.
+    probe: bool = false,
 };
 
 /// Everything after the machine-independent passes. `sink` has label(block) and inst(M).
@@ -775,10 +777,15 @@ fn E(comptime Sink: type) type {
                 try e.put(.{ .op = .add_imm, .d = fp, .a = sp });
             }
             try e.saves(true);
+            var size: i64 = e.size;
+            if (e.conf.probe) while (size >= 4096) : (size -= 4096) {
+                try e.put(.{ .op = .sub_imm, .d = sp, .a = sp, .imm = 1, .shift = 12 });
+                try e.put(.{ .op = .ldr, .ty = .i64, .d = 31, .a = sp }); // to the zero register
+            };
             if (e.realign != 0) {
-                try e.addImm(.i64, t0, sp, -@as(i64, e.size));
+                try e.addImm(.i64, t0, sp, -size);
                 try e.put(.{ .op = .and_imm, .d = sp, .a = t0, .imm = -@as(i64, e.realign) });
-            } else if (e.size != 0) try e.addImm(.i64, sp, sp, -@as(i64, e.size));
+            } else if (size != 0) try e.addImm(.i64, sp, sp, -size);
         }
         fn leave(e: *Self) !void {
             if (e.realign != 0) {
@@ -1198,7 +1205,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         .realign = if (lay.need > 16) lay.need else 0,
         .small = count < 1500,
     };
-    if (e.size >= 1 << 24) return error.Unsupported;
+    if (e.size >= @as(u32, if (conf.probe) 1 << 16 else 1 << 24)) return error.Unsupported;
     const fwd = try emit.forward(f, s, &e);
     try e.enter();
     for (f.rpo[0..f.nr], 0..) |b, k| {
