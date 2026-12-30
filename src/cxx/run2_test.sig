@@ -763,6 +763,28 @@ test "__builtin_assume and words that are shifted in constants" {
     try refused("constexpr int f(int n) { __builtin_assume(n > 3); return n; } static_assert(f(4) == 4); static_assert(f(3) == 3); int main() { return 0; }", "__builtin_assume");
 }
 
+test "vectors as arguments and results on every processor" {
+    const src =
+        \\typedef char v32 __attribute__((ext_vector_type(32))); typedef unsigned char v8 __attribute__((vector_size(8))); typedef double d32 __attribute__((vector_size(32)));
+        \\v32 pass(v32 a, int n, v32 b) { a[3] += n; return a + b; }
+        \\v8 little(int n, v8 a, v8 b) { a[1] += n; return a + b; }
+        \\template <class V, class T> V fill(T x) { V v = {}; v[0] = x; v[1] = x; return v; }
+        \\d32 twice(d32 a) { return a + a; }
+        \\v32 (*through)(v32, int, v32) = pass;
+        \\int main() {
+        \\  v32 a = fill<v32>((char)3), b = through(a, 5, pass(a, 1, a)); if (b[0] != 9 || b[1] != 9 || b[3] != 6 || b[31] != 0) return 1;
+        \\  v8 c = little(2, fill<v8>((unsigned char)4), fill<v8>((unsigned char)1)); if (c[0] != 5 || c[1] != 7 || c[7] != 0) return 2;
+        \\  return twice(fill<d32>(1.5))[1] == 3 ? 0 : 3;
+        \\}
+    ;
+    try runs(src, &.{});
+    try compiles(src, .s390x, .s390x, 2);
+    try compiles(src, .sparc64, .sparcv9, 8);
+    try compiles(src, .mips64, .n64, 4);
+    try compiles(src, .powerpc64le, .elfv2, 3);
+    try compiles(src, .riscv64, .lp64d, 10);
+}
+
 test "__int128 where it goes through memory" {
     const src =
         \\typedef __int128 wide;
