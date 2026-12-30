@@ -1,4 +1,4 @@
-//! Writes an `Output` as an object file: ELF, COFF or Mach-O.
+//! Writes an `Output` as an object file: ELF, COFF, Mach-O or, in wasm_object.sig, WebAssembly.
 //!
 //! Everything goes into the buffer of the caller; tables that are only needed while writing are at
 //! its end. `NoSpace`: call again with a larger one. `Unsupported`: the format cannot say this.
@@ -6,6 +6,7 @@
 const std = @import("std");
 const types = @import("types.sig");
 const arm32 = @import("arm.sig");
+const wasm_object = @import("wasm_object.sig");
 
 const Error = types.Error;
 const Output = types.Output;
@@ -19,7 +20,7 @@ const eql = std.mem.eql;
 /// A buffer that is large enough for `out`.
 pub fn sizeFor(out: *const Output) usize {
     var n: usize = 4096 + out.file.len;
-    for (out.sections) |*s| n += s.bytes.len + s.alignment + 2 * s.name.len + s.group.len + 512;
+    for (out.sections) |*s| n += (if (s.nobits and out.wasm.symbols.len > 0) @as(usize, @intCast(@min(s.size, 1 << 30))) else s.bytes.len) + s.alignment + 2 * s.name.len + s.group.len + 512;
     for (out.symbols) |*s| n += s.name.len * 2 + 128;
     return n + out.relocs.len * 32;
 }
@@ -42,7 +43,10 @@ pub fn write(out: *const Output, target: Target, buffer: []u8) Error![]const u8 
         if (s.link) |i| if (i >= out.sections.len) return error.Invalid;
     }
     var w: Writer = .{ .buf = buffer, .top = buffer.len, .order = if (target.arch.isBig()) .big else .little };
-    switch (target.format) {
+    if (target.arch.isWasm()) {
+        if (target.format != .elf) return error.Unsupported;
+        try wasm_object.write(out, target, &w);
+    } else switch (target.format) {
         .elf => try elf(out, target, &w),
         .coff => try coff(out, target, &w),
         .macho => try macho(out, target, &w),
@@ -50,26 +54,26 @@ pub fn write(out: *const Output, target: Target, buffer: []u8) Error![]const u8 
     return buffer[0..w.pos];
 }
 
-const List = []align(1) u32;
-const Writer = struct {
+pub const List = []align(1) u32;
+pub const Writer = struct {
     buf: []u8,
     pos: usize = 0,
     /// From here on the tables for the time of writing.
     top: usize,
     order: std.lang.Endian,
 
-    fn skip(w: *Writer, n: usize) Error!usize {
+    pub fn skip(w: *Writer, n: usize) Error!usize {
         if (n > w.top - w.pos) return error.NoSpace;
         const at = w.pos;
         w.pos += n;
         return at;
     }
-    fn zeros(w: *Writer, n: usize) Error!usize {
+    pub fn zeros(w: *Writer, n: usize) Error!usize {
         const at = try w.skip(n);
         @memset(w.buf[at..][0..n], 0);
         return at;
     }
-    fn put(w: *Writer, b: []const u8) Error!void {
+    pub fn put(w: *Writer, b: []const u8) Error!void {
         const at = try w.skip(b.len);
         @memcpy(w.buf[at..][0..b.len], b);
     }
@@ -92,7 +96,7 @@ const Writer = struct {
         try w.put(&.{0});
     }
     /// Numbers that are needed only while writing.
-    fn list(w: *Writer, n: usize, fill: u32) Error!List {
+    pub fn list(w: *Writer, n: usize, fill: u32) Error!List {
         const size = std.math.mul(usize, n, 4) catch return error.NoSpace;
         if (size > w.top - w.pos) return error.NoSpace;
         w.top -= size;
@@ -107,7 +111,7 @@ const Writer = struct {
         try w.put(s.bytes);
         return at;
     }
-    fn small(w: *Writer, v: usize) Error!u32 {
+    pub fn small(w: *Writer, v: usize) Error!u32 {
         _ = w;
         return if (v < 0xffff_ffff) @intCast(v) else error.Unsupported;
     }
@@ -172,6 +176,7 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
         .sparc => if (out.flags & 0x100 != 0) 18 else 2,
         .avr => 83,
         .m68k => 4,
+        .wasm32, .wasm64 => return error.Unsupported,
     };
     const word: usize = if (wide) 8 else 4;
     const n = out.sections.len;

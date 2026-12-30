@@ -34,10 +34,13 @@ pub const Arch = enum {
     sparc,
     avr,
     m68k,
+    /// Their format is called `elf` here; object.sig writes an object of WebAssembly.
+    wasm32,
+    wasm64,
 
     pub fn is64(a: Arch) bool {
         return switch (a) {
-            .x86_64, .aarch64, .riscv64, .loongarch64, .s390x, .mips64, .mips64el, .powerpc64, .powerpc64le, .sparc64 => true,
+            .x86_64, .aarch64, .riscv64, .loongarch64, .s390x, .mips64, .mips64el, .powerpc64, .powerpc64le, .sparc64, .wasm64 => true,
             else => false,
         };
     }
@@ -53,6 +56,9 @@ pub const Arch = enum {
             .powerpc64, .powerpc64le, .powerpc, .powerpcle => true,
             else => false,
         };
+    }
+    pub fn isWasm(a: Arch) bool {
+        return a == .wasm32 or a == .wasm64;
     }
     pub fn isX86(a: Arch) bool {
         return a == .x86_64 or a == .x86;
@@ -225,6 +231,32 @@ pub const Reloc = struct {
     minus: ?u32 = null,
 };
 
+/// What only WebAssembly has: its functions have types, and are more than a place in a section.
+pub const Wasm = struct {
+    /// The bytes of value types.
+    pub const Type = struct { params: []const u8, results: []const u8 };
+    /// A body: the types of its locals, the instructions, the last `end`.
+    pub const Func = struct { section: u32, start: u64, end: u64, type: u32 };
+    pub const Kind = enum(u8) { data, func, global, table, tag };
+    pub const Extra = struct {
+        kind: Wasm.Kind = .data,
+        /// Of functions and tags.
+        type: u32 = none,
+        /// Of globals and tables.
+        val: u8 = 0,
+        mutable: bool = true,
+        import_module: []const u8 = "",
+        import_name: []const u8 = "",
+        export_name: []const u8 = "",
+    };
+
+    types: []const Wasm.Type = &.{},
+    /// By section, then place.
+    funcs: []const Func = &.{},
+    /// One for each of `Output.symbols`.
+    symbols: []const Extra = &.{},
+};
+
 pub const Output = struct {
     sections: []const Section = &.{},
     symbols: []const Symbol = &.{},
@@ -238,6 +270,7 @@ pub const Output = struct {
     sdk_version: u32 = 0,
     /// `.file` of the source.
     file: []const u8 = "",
+    wasm: Wasm = .{},
 
     pub fn relocsOf(o: *const Output, section: u32) []const Reloc {
         const s = &o.sections[section];

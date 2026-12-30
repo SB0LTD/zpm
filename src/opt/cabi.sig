@@ -1,8 +1,8 @@
 //! How C functions pass arguments and results: System V x86-64, Windows x64, AAPCS64,
 //! Apple's ARM64 and Windows on ARM64; the conventions of 32-bit x86, AAPCS for ARM of 32 bits,
 //! those of RISC-V and LoongArch, of MIPS (o32, n64), of PowerPC (System V for 32 bits, ELFv2), of
-//! z/Architecture, of SPARC (V9 and V8), of the 68000's family (System V, as Linux has it) and of AVR
-//! (avr-gcc's).
+//! z/Architecture, of SPARC (V9 and V8), of the 68000's family (System V, as Linux has it), of AVR
+//! (avr-gcc's) and of WebAssembly (the tool conventions' "BasicCABI").
 //!
 //! A front end describes a type by its size, its alignment and its scalar parts (`Type`),
 //! and gets back where the bytes go. No allocator, no dependency on a front end's types.
@@ -78,6 +78,10 @@ pub const Abi = enum {
     // AVR: a word has 2 bytes, and `Loc.stack` counts bytes. A part in registers may be a byte
     // larger than what is left of the value.
     avr,
+    // WebAssembly: every part is a parameter of its own, whatever its type, and they have one
+    // count: `Loc.gp(k)` and, for floats, `Loc.sse(k)`. What stands for `...` is the front end's.
+    wasm32,
+    wasm64,
 
     /// ARM64.
     pub fn isArm(a: Abi) bool {
@@ -95,7 +99,7 @@ pub const Abi = enum {
     /// Bytes of a general register.
     pub fn word(a: Abi) u32 {
         return switch (a) {
-            .sysv, .win64, .aapcs64, .apple_arm64, .win_arm64, .lp64, .lp64f, .lp64d, .n64, .elfv2, .s390x, .sparcv9 => 8,
+            .sysv, .win64, .aapcs64, .apple_arm64, .win_arm64, .lp64, .lp64f, .lp64d, .n64, .elfv2, .s390x, .sparcv9, .wasm64 => 8,
             .avr => 2,
             else => 4,
         };
@@ -190,7 +194,8 @@ pub const Type = struct {
     complex: bool = false,
     /// There is a union in it: RISC-V and LoongArch pass it as integers.
     has_union: bool = false,
-    /// A struct with one field, which is a float or such a struct. z/Architecture asks.
+    /// A struct with one field, which is a float or such a struct. z/Architecture asks. For
+    /// WebAssembly the field may be any scalar, also in a union or an array of one, and is all of it.
     single: bool = false,
 };
 
@@ -375,6 +380,14 @@ pub const State = struct {
                 return .one(.parts, t.size, Loc.gp(8));
             },
             .m68k => return retM68k(t),
+            .wasm32, .wasm64 => {
+                if (wasmScalar(t) == null or t.size > 8) {
+                    s.gp = 1;
+                    return .one(.pointer, s.abi.word(), Loc.gp(0));
+                }
+                var r: State = .init(s.abi, false);
+                return r.argWasm(t);
+            },
             .avr => {
                 if (t.size > 8) {
                     // The first argument.
@@ -423,8 +436,30 @@ pub const State = struct {
             .sparcv8 => s.argSparc32(t),
             .m68k => s.onStack(t, 4, 4),
             .avr => s.argAvr(t),
+            .wasm32, .wasm64 => s.argWasm(t),
             else => s.argX86(t),
         };
+    }
+
+    /// The number that is all of `t`.
+    fn wasmScalar(t: Type) ?Leaf {
+        if (t.complex or (t.aggregate and !t.single) or t.leaves.len == 0) return null;
+        return t.leaves[0];
+    }
+    fn argWasm(s: *State, t: Type) Pass {
+        const l = wasmScalar(t) orelse {
+            s.gp += 1;
+            return .one(.pointer, s.abi.word(), Loc.gp(s.gp - 1));
+        };
+        var p: Pass = .{ .kind = .parts };
+        // An integer or a float of 128 bits is two of 64.
+        var off: u32 = 0;
+        while (off < t.size) : (off += 8) {
+            const float = l.kind == .float and t.size <= 8;
+            p.add(off, @min(8, t.size - off), if (float) Loc.sse(s.gp) else Loc.gp(s.gp));
+            s.gp += 1;
+        }
+        return p;
     }
 
     /// In a data register what has the size of a number and its alignment, in fp0 a float, also one
@@ -1496,6 +1531,28 @@ test "68000 family" {
     try testing.expectEqual(Loc.sse(0), q.ret(f64_).parts[0].loc);
     try testing.expectEqual(Loc.gp(0), q.ret(int(8)).parts[0].loc);
     try testing.expectEqual(Pass.Kind.pointer, q.ret(bytes).kind);
+}
+
+test "WebAssembly" {
+    // struct { double x, y; } f(int, double, struct { float x; }, __int128, struct { char a, b; })
+    var s: State = .init(.wasm32, false);
+    const two: Type = .{ .size = 16, .alignment = 8, .aggregate = true, .leaves = &.{ .{ .off = 0, .size = 8, .kind = .float }, .{ .off = 8, .size = 8, .kind = .float } } };
+    try testing.expectEqual(Pass.Kind.pointer, s.ret(two).kind);
+    try testing.expectEqual(Loc.gp(1), s.arg(int(4), true).parts[0].loc);
+    try testing.expectEqual(Loc.sse(2), s.arg(.{ .size = 8, .alignment = 8, .leaves = &.{.{ .off = 0, .size = 8, .kind = .float }} }, true).parts[0].loc);
+    const one: Type = .{ .size = 4, .alignment = 4, .aggregate = true, .single = true, .leaves = &.{.{ .off = 0, .size = 4, .kind = .float }} };
+    try testing.expectEqual(Loc.sse(3), s.arg(one, true).parts[0].loc);
+    const wide = s.arg(int(16), true);
+    try testing.expectEqual(@as(u8, 2), wide.n);
+    try testing.expectEqual(Loc.gp(5), wide.parts[1].loc);
+    const bytes: Type = .{ .size = 2, .alignment = 1, .aggregate = true, .leaves = &.{ .{ .off = 0, .size = 1, .kind = .int }, .{ .off = 1, .size = 1, .kind = .int } } };
+    const p = s.arg(bytes, true);
+    try testing.expectEqual(Pass.Kind.pointer, p.kind);
+    try testing.expectEqual(Loc.gp(6), p.parts[0].loc);
+    try testing.expectEqual(@as(u32, 7), s.gp);
+    var q: State = .init(.wasm64, false);
+    try testing.expectEqual(Loc.sse(0), q.ret(one).parts[0].loc);
+    try testing.expectEqual(Pass.Kind.pointer, q.ret(int(16)).kind);
 }
 
 test "AVR" {

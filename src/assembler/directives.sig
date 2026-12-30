@@ -213,6 +213,11 @@ const table = std.StaticStringMap(D).initComptime(.{
     .{ ".8byte", .quad },
     .{ ".xword", .quad },
     .{ ".dword", .quad },
+    // LLVM's names for WebAssembly.
+    .{ ".int8", .byte },
+    .{ ".int16", .short },
+    .{ ".int32", .long },
+    .{ ".int64", .quad },
     .{ ".octa", .octa },
     .{ ".16byte", .octa },
     .{ ".ascii", .ascii },
@@ -922,12 +927,15 @@ fn elfSection(a: *Asm, l: *Lex) Error!void {
         },
         else => return a.fail("unknown section flag '{c}'", .{c}),
     };
-    s.flags = flags;
+    // LLVM has no flags there for what the name says: `.section .data.x,"",@`.
+    const by_name = a.arch().isWasm() and flags & 7 == 0;
+    s.flags = if (by_name) flags | wasmFlags(&s) else flags;
     if (l.eat(',')) blk: {
         const c = l.peek();
         if (c == '@' or c == '%' or c == '#') {
             l.i += 1;
             const t = l.word();
+            if (t.len == 0 and a.arch().isWasm()) break :blk;
             s.kind = elfType(t) orelse return a.fail("unknown section type '{s}'", .{t});
         } else if (c == '"') {
             const t = try a.name(l);
@@ -977,6 +985,11 @@ fn elfSection(a: *Asm, l: *Lex) Error!void {
     if (link != none) x.link_symbol = link;
     if (linked and link == none) x.out.flags &= ~@as(u64, 0x80);
     try a.enterSection(i, 0);
+}
+fn wasmFlags(s: *const types.Section) u64 {
+    if (s.flags != 0) return s.flags;
+    for ([_][]const u8{ ".custom_section.", ".debug_", ".comment", ".note" }) |x| if (startsWith(u8, s.name, x)) return 0;
+    return 3;
 }
 fn elfType(t: []const u8) ?u32 {
     const known = [_]struct { []const u8, u32 }{

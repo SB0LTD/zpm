@@ -109,6 +109,7 @@ fn register(a: *Asm, l: *Lex) Error!u32 {
         .sparc64, .sparc => sparc64.dwarf(w),
         .avr => avr.dwarf(w),
         .m68k => m68k.dwarf(w),
+        .wasm32, .wasm64 => null,
     } orelse return a.fail("not a register: '{s}'", .{w});
 }
 
@@ -120,6 +121,7 @@ fn here(a: *Asm) Error!u32 {
 pub fn directive(a: *Asm, w: []const u8, l: *Lex) Error!void {
     if (eql(u8, w, ".cfi_startproc")) {
         if (a.frame != none) return a.fail(".cfi_startproc inside of a .cfi_startproc", .{});
+        if (a.arch().isWasm()) return a.fail("the stack of WebAssembly is not described", .{});
         const simple = l.eatWord("simple");
         a.frame = try a.frames.add(&a.arena, .{
             .start = try here(a),
@@ -136,6 +138,7 @@ pub fn directive(a: *Asm, w: []const u8, l: *Lex) Error!void {
                 .sparc64, .sparc => 15,
                 .avr => 36,
                 .m68k => m68k.return_column,
+                .wasm32, .wasm64 => unreachable,
             },
             .simple = simple,
             .line = a.line,
