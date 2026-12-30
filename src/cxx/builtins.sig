@@ -187,8 +187,9 @@ pub fn check(p: *Parser, x: *const Tree, b: Builtin, args: []const u32) base.Err
         .__builtin_eh_return_data_regno => {
             const k = try constant.unsigned(p, args[0]);
             if (k > 1) return p.failAt(x.loc, "there are only two such registers", none);
-            // RAX and RDX, or X0 and X1: in the numbers of the tables both are 0 and 1.
-            return u.tree(try exprs.integer(p, x.loc, k, int)).*;
+            // RAX and RDX are 0 and 1 in the numbers of the tables; the others have the same there.
+            const own = @import("cpu.sig").landing(u.target.arch);
+            return u.tree(try exprs.integer(p, x.loc, if (u.target.arch == .x86_64) k else own[@intCast(k)], int)).*;
         },
         .__builtin_nans, .__builtin_nansf, .__builtin_nansl => {
             const text = try t.pointer(try t.withCv(.basic(.char), true, false));
@@ -382,13 +383,14 @@ pub fn code(l: *Lower, i: u32, x: *const Tree, b: Builtin) lower.Error!Value {
         .__builtin_clzg, .__builtin_ctzg, .__builtin_popcountg => return countCode(l, b, args),
         .__builtin_signbit => {
             const v = try l.expr(args[0]);
-            const last: i64 = switch (l.repOf(ty)) {
+            var last: i64 = switch (l.repOf(ty)) {
                 .half => return asInt(l, try l.conv(.trunc, .i8, .i16, try l.binc(.shr, .i16, v.v, 15))),
                 .flt => |t| if (t == .f32) 3 else 7,
                 .x87 => 9,
                 .quad => 15,
                 else => return error.Unsupported,
             };
+            if (l.isBig()) last = 0;
             const top = try l.load(.i8, lower.at(try l.inMemory(ty, v), last), false);
             return asInt(l, try l.binc(.shr, .i8, top, 7));
         },
@@ -506,7 +508,9 @@ fn signaling(l: *Lower, ty: Type) lower.Error!Value {
         .quad => b[13] |= 0x40,
         else => return error.Unsupported,
     }
-    return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(&b, 16) }) } };
+    const size: usize = if (l.repOf(ty) == .x87 and l.isBig()) 12 else 16;
+    l.m.ordered(b[0..size]);
+    return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(b[0..size], 16) }) } };
 }
 
 fn libraryCode(l: *Lower, x: *const Tree, args: []const u32) lower.Error!Value {

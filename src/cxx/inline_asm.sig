@@ -186,6 +186,13 @@ fn regName(l: *Lower, loc: u32) lower.Error![]const u8 {
     return l.format("{c}{d}", .{ @as(u8, if (x.kind == .gp) 'x' else 'v'), x.n });
 }
 
+/// The same for a value of `size` bytes.
+fn sizedName(l: *Lower, loc: u32, size: u32) lower.Error![]const u8 {
+    if (hasOwn(l)) return regName(l, loc);
+    var buf: [8]u8 = undefined;
+    return l.format("{s}", .{try more.sizedName(l.m.arch, loc, size, &buf)});
+}
+
 /// A register to memory whose address is in another.
 fn storeText(l: *Lower, loc: u32, size: u32, to: u32) lower.Error![]const u8 {
     if (!hasOwn(l)) {
@@ -502,6 +509,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
             if (is_gp and n == special.frame) return l.no(c, "asm that overwrites the frame pointer is not supported");
             // The stack pointer is as it was afterwards.
             if (is_gp and n == special.stack) continue;
+            if ((l.m.arch == .sparc64 or l.m.arch == .sparc) and is_gp and n == 31) return l.no(c, "asm that overwrites the return address is not supported");
             s.clobber[State.index(loc)] |= State.bit(loc);
         },
     };
@@ -638,7 +646,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
     for (ops[0..count], items) |*to, *it| to.* = .{
         .name = it.name,
         .size = @intCast(@min(it.size, 16)),
-        .value = if (it.imm) |v| v else if (it.mem) .{ .mem = .{ .base = try regName(l, it.reg.?) } } else .{ .reg = try regName(l, it.reg.?) },
+        .value = if (it.imm) |v| v else if (it.mem) .{ .mem = .{ .base = try regName(l, it.reg.?) } } else .{ .reg = try sizedName(l, it.reg.?, it.size) },
     };
     l.m.number += 1;
     var diag: assembler.Diag = .{};

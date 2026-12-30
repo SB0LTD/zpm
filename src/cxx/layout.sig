@@ -410,7 +410,7 @@ pub fn layOut(u: *Unit, class: u32) Error!void {
         if (c.primary == none) c.own_vptr = true;
         if (c.primary == none or c.primary_virtual) {
             s.setData(u.target.word());
-            s.raiseAlign(u.target.word());
+            s.raiseAlign(@min(u.target.word(), u.target.plainAlign()));
         }
     }
 

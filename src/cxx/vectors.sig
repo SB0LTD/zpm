@@ -457,7 +457,12 @@ fn byLibrary(l: *Lower, comptime what: []const u8, of: Type, xs: [4]Value) lower
     };
     var args: [4]lower.Arg = undefined;
     for (xs, &args) |x, *a| a.* = .{ .x = x, .t = try l.abiRep(rep, 0) };
-    const result = try l.abiType(try l.u.types.complex(of), true);
+    // On SPARC of 32 bits the library gives back a structure, which is another thing there.
+    const result = if (l.m.arch != .sparc) try l.abiType(try l.u.types.complex(of), true) else blk: {
+        var t = try l.abiRep(.mem, 2 * try l.sizeOf(of));
+        t.aggregate = true;
+        break :blk t;
+    };
     l.nothrow = true;
     return l.call(.{ .sym = try l.m.library(name) }, false, .mem, result, &args, false, null);
 }

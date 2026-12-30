@@ -1,7 +1,7 @@
 //! How C functions pass arguments and results: System V x86-64, Windows x64, AAPCS64,
 //! Apple's ARM64 and Windows on ARM64; the conventions of 32-bit x86, AAPCS for ARM of 32 bits,
 //! those of RISC-V and LoongArch, of MIPS (o32, n64), of PowerPC (System V for 32 bits, ELFv2), of
-//! z/Architecture and of SPARC V9, of the 68000's family (System V, as Linux has it) and of AVR
+//! z/Architecture, of SPARC (V9 and V8), of the 68000's family (System V, as Linux has it) and of AVR
 //! (avr-gcc's).
 //!
 //! A front end describes a type by its size, its alignment and its scalar parts (`Type`),
@@ -68,6 +68,11 @@ pub const Abi = enum {
     // bits else in its second one.
     s390x,
     sparcv9,
+    // SPARC of 32 bits: all arguments are words in a row, floats too, and a number of 8 bytes may
+    // be parted. `Loc.stack` counts from 92 bytes above the caller's stack pointer. The address of a
+    // result in memory is at `Loc.stack(sparc64.hidden)`, comes back as well, and `State.pops` is
+    // what the word behind the call says.
+    sparcv8,
     // The 68000's family with float registers: every argument is on the stack.
     m68k,
     // AVR: a word has 2 bytes, and `Loc.stack` counts bytes. A part in registers may be a byte
@@ -97,7 +102,7 @@ pub const Abi = enum {
     }
     /// What the stack pointer is a multiple of at a call.
     pub fn stackAlign(a: Abi) u32 {
-        return if (a == .avr) 1 else if (a == .m68k) 4 else if (a.isArm32() or a == .o32 or a == .s390x) 8 else 16;
+        return if (a == .avr) 1 else if (a == .m68k) 4 else if (a.isArm32() or a == .o32 or a == .s390x or a == .sparcv8) 8 else 16;
     }
 
     pub const X86 = struct {
@@ -250,6 +255,9 @@ pub const State = struct {
     free: u32 = 0xffff,
     /// The address of the result's memory is the first argument on the stack.
     hidden: bool = false,
+    /// SPARC of 32 bits: the size of the structure that comes back, as far as an instruction has
+    /// room for it; never 0.
+    returned: u32 = 0,
     /// RISC-V and LoongArch: the first register for words and for floats; `loongarch`
     /// changes them, the conventions are the same.
     word0: u32 = 10,
@@ -275,7 +283,7 @@ pub const State = struct {
 
     /// After all arguments: how many bytes of them the callee takes off the stack.
     pub fn pops(s: *const State) u32 {
-        const x = s.abi.x86() orelse return 0;
+        const x = s.abi.x86() orelse return s.returned;
         if (x.how != .cdecl and !s.variadic) return s.stack;
         return if (s.hidden and x.system == .sysv) 4 else 0;
     }
@@ -350,6 +358,22 @@ pub const State = struct {
                 if (isFloat(t) and t.size <= 4) return .one(.parts, t.size, Loc.sse(16));
                 return sparcWords(t, 0, true);
             },
+            .sparcv8 => {
+                const float: u32 = if (t.leaves.len != 0 and t.leaves[0].kind == .float) t.leaves[0].size else 0;
+                if (t.complex and (float == 4 or float == 8)) {
+                    // %f0 and %f1, or %d0 and %d2.
+                    var p: Pass = .{ .kind = .parts };
+                    p.add(0, float, Loc.sse(if (float == 4) 16 else 0));
+                    p.add(float, float, Loc.sse(if (float == 4) 0 else 1));
+                    return p;
+                }
+                if (t.aggregate or t.size > 8) {
+                    s.returned = if (t.size & 0xfff != 0) t.size & 0xfff else 0x1000;
+                    return .one(.pointer, 4, Loc.stack(@import("sparc64.sig").hidden));
+                }
+                if (float != 0) return .one(.parts, t.size, Loc.sse(if (float == 4) 16 else 0));
+                return .one(.parts, t.size, Loc.gp(8));
+            },
             .m68k => return retM68k(t),
             .avr => {
                 if (t.size > 8) {
@@ -396,6 +420,7 @@ pub const State = struct {
             .elfv2 => s.argElfv2(t, named),
             .s390x => s.argS390(t),
             .sparcv9 => s.argSparc(t, named),
+            .sparcv8 => s.argSparc32(t),
             .m68k => s.onStack(t, 4, 4),
             .avr => s.argAvr(t),
             else => s.argX86(t),
@@ -856,6 +881,25 @@ pub const State = struct {
         s.stack = 8 * (s.gp -| 6);
         if (large) return .one(.pointer, 8, sparcPlace(k));
         return sparcWords(t, k, named);
+    }
+    /// Structures, and what is larger than two words, by their address.
+    fn argSparc32(s: *State, t: Type) Pass {
+        const k = s.gp;
+        const large = t.aggregate or t.size > 8;
+        s.gp += if (large or t.size <= 4) 1 else 2;
+        s.stack = 4 * (s.gp -| 6);
+        const S = struct {
+            fn place(n: u32) u32 {
+                return if (n < 6) Loc.gp(8 + n) else Loc.stack(4 * (n - 6));
+            }
+        };
+        if (large) return .one(.pointer, 4, S.place(k));
+        // In two registers it is one number.
+        if (t.size <= 4 or k < 5) return .one(.parts, t.size, S.place(k));
+        var p: Pass = .{ .kind = .parts };
+        p.add(0, 4, S.place(k));
+        p.add(4, 4, S.place(k + 1));
+        return p;
     }
     /// The words of `t`, of which there are no more than 4, from number `k` on.
     fn sparcWords(t: Type, k: u32, named: bool) Pass {
@@ -1391,6 +1435,46 @@ test "SPARC V9" {
     try testing.expectEqual(Loc.gp(8), d.parts[0].loc);
     try testing.expectEqual(Loc.sse(0), d.parts[1].loc);
     try testing.expectEqual(@as(u32, 4), d.parts[1].off);
+}
+
+test "SPARC of 32 bits" {
+    // struct { double a; int b; } f(int, double, long long, char, double, mixed, char)
+    var s: State = .init(.sparcv8, false);
+    const r = s.ret(mixed);
+    try testing.expectEqual(Pass.Kind.pointer, r.kind);
+    try testing.expectEqual(Loc.stack(@import("sparc64.sig").hidden), r.parts[0].loc);
+    try testing.expectEqual(@as(u32, 16), s.pops());
+    try testing.expectEqual(Loc.gp(8), s.arg(int(4), true).parts[0].loc);
+    const a = s.arg(f64_, true);
+    try testing.expectEqual(@as(u8, 1), a.n);
+    try testing.expectEqual(Loc.gp(9), a.parts[0].loc);
+    try testing.expectEqual(Loc.gp(11), s.arg(int(8), true).parts[0].loc);
+    // Half of it is in the last register.
+    const b = s.arg(f64_, true);
+    try testing.expectEqual(@as(u8, 2), b.n);
+    try testing.expectEqual(Loc.gp(13), b.parts[0].loc);
+    try testing.expectEqual(Loc.stack(0), b.parts[1].loc);
+    try testing.expectEqual(@as(u32, 4), b.parts[1].off);
+    const c = s.arg(mixed, true);
+    try testing.expectEqual(Pass.Kind.pointer, c.kind);
+    try testing.expectEqual(Loc.stack(4), c.parts[0].loc);
+    try testing.expectEqual(Loc.stack(8), s.arg(int(1), true).parts[0].loc);
+    try testing.expectEqual(@as(u32, 3), State.inset(.sparcv8, int(1)));
+    try testing.expectEqual(@as(u32, 12), s.stack);
+    var q: State = .init(.sparcv8, false);
+    try testing.expectEqual(Loc.gp(8), q.ret(int(8)).parts[0].loc);
+    try testing.expectEqual(Loc.sse(16), q.ret(f32_).parts[0].loc);
+    try testing.expectEqual(Loc.sse(0), q.ret(f64_).parts[0].loc);
+    try testing.expectEqual(@as(u32, 0), q.pops());
+    // double _Complex
+    const z: Type = .{ .size = 16, .alignment = 8, .aggregate = true, .complex = true, .leaves = &.{
+        .{ .off = 0, .size = 8, .kind = .float },
+        .{ .off = 8, .size = 8, .kind = .float },
+    } };
+    const d = q.ret(z);
+    try testing.expectEqual(@as(u8, 2), d.n);
+    try testing.expectEqual(Loc.sse(1), d.parts[1].loc);
+    try testing.expectEqual(Pass.Kind.pointer, q.arg(z, true).kind);
 }
 
 test "68000 family" {
