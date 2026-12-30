@@ -978,7 +978,7 @@ pub const Lower = struct {
             .sysv, .apple_arm64 => return l.abiRep(.none, 0),
             // Others have a byte for it, which nobody reads.
             .aapcs64 => return l.abiRep(if (is_result) .none else .{ .int = .{ .ty = .i8, .bits = 8, .signed = false } }, 0),
-            .win64, .win_arm64 => {},
+            .win64, .win_arm64, .sparcv8 => {},
             else => return l.abiRep(if (is_result or l.abi.isX86()) .none else .{ .int = .{ .ty = .i8, .bits = 8, .signed = false } }, 0),
         };
         var t: cabi.Type = .{
@@ -989,6 +989,8 @@ pub const Lower = struct {
             .has_union = l.hasUnion(ty),
             .leaves = &.{},
         };
+        // Integers and floats of 128 bits have rules of their own there.
+        if (t.complex and l.abi == .sparcv8 and l.repOf(l.u.types.node(ty).a) != .flt) return l.fail("complex numbers other than of float and double as arguments or results are not supported on this processor");
         if (l.u.types.kind(ty) == .vector) {
             t.aggregate = false;
             if (l.m.cpu != null and !(l.m.arch == .x86 and t.size == 16)) return l.fail("vectors of this size as arguments or results are not supported yet on this processor");
@@ -1318,7 +1320,7 @@ pub const Lower = struct {
                     .aarch64 => if (l.abi == .win_arm64) 0 else null,
                     .mips, .mipsel, .mips64, .mips64el => 2,
                     .powerpc, .powerpc64, .powerpc64le => 3,
-                    .sparc64 => 8,
+                    .sparc64, .sparc => 8,
                     else => null,
                 };
                 if (back) |x_| {

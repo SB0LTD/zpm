@@ -328,7 +328,7 @@ pub fn next(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
             for (t.leaves) |y| if (y.size == 16 and y.kind != .int) {
                 alignment = 16;
             };
-        } else if (!by_ref and l.m.arch != .m68k and t.alignment >= 2 * w and (l.abi != .elfv2 or t.aggregate)) alignment = 2 * w;
+        } else if (!by_ref and l.m.arch != .m68k and l.m.arch != .sparc and t.alignment >= 2 * w and (l.abi != .elfv2 or t.aggregate)) alignment = 2 * w;
         var cur = try l.load(l.ptr, p, false);
         if (alignment > w) cur = try l.binc(.@"and", l.ptr, try l.binc(.add, l.ptr, cur, alignment - 1), -@as(i64, alignment));
         const size = if (by_ref) w else std.mem.alignForward(u32, t.size, w);

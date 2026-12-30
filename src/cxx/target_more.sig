@@ -118,6 +118,8 @@ test "macros of all processors" {
     try std.testing.expectEqual(@as(u32, 4), thirty_two.wideAlign());
     try std.testing.expectEqual(@as(u32, 12), (Target{ .arch = .m68k }).longDoubleSize().size);
     try std.testing.expectEqual(@as(u32, 8), (Target{ .arch = .s390x }).longDoubleSize().alignment);
+    try std.testing.expectEqual(@as(u32, 16), (Target{ .arch = .sparc }).longDoubleSize().size);
+    try std.testing.expectEqual(@as(u32, 8), (Target{ .arch = .sparc }).longDoubleSize().alignment);
     try std.testing.expectEqual(Target.Word.int, thirty_two.sizeWord());
     try std.testing.expectEqual(Target.Word.long, (Target{ .arch = .wasm32 }).sizeWord());
     try std.testing.expect(!(Target{ .arch = .arm }).wcharSigned() and (Target{ .arch = .riscv64 }).wcharSigned());

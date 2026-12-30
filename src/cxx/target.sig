@@ -72,7 +72,7 @@ pub const Target = struct {
     pub fn plainAlign(t: Target) u32 {
         return switch (t.arch) {
             .m68k => 2,
-            .s390x => 8,
+            .s390x, .sparc => 8,
             else => 16,
         };
     }
@@ -140,7 +140,7 @@ pub const Target = struct {
     pub fn longDoubleBits(t: Target) u32 {
         return switch (t.arch) {
             .x86_64, .x86, .m68k => 80,
-            .arm, .thumb, .mips, .mipsel, .powerpc, .powerpc64, .powerpc64le, .sparc => 64,
+            .arm, .thumb, .mips, .mipsel, .powerpc, .powerpc64, .powerpc64le => 64,
             else => if (t.os == .linux) 128 else 64,
         };
     }

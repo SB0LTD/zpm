@@ -43,7 +43,7 @@ pub fn archOf(a: Arch) ?assembler.Arch {
 /// The processors that `letters`, `general` and the texts below know.
 pub fn isKnown(a: Arch) bool {
     return switch (a) {
-        .x86, .arm, .thumb, .riscv64, .riscv32, .loongarch64, .mips, .mipsel, .mips64, .mips64el, .powerpc, .powerpc64, .powerpc64le, .s390x, .sparc64, .m68k => true,
+        .x86, .arm, .thumb, .riscv64, .riscv32, .loongarch64, .mips, .mipsel, .mips64, .mips64el, .powerpc, .powerpc64, .powerpc64le, .s390x, .sparc, .sparc64, .m68k => true,
         else => false,
     };
 }
@@ -64,7 +64,7 @@ pub fn regName(a: Arch, loc: u32, buf: *[8]u8) error{Unsupported}![]const u8 {
         .powerpc, .powerpc64, .powerpc64le => print(buf, "{d}", .{x.n}),
         .s390x => print(buf, "{c}{d}", .{ @as(u8, if (gp) 'r' else 'f'), x.n }),
         // The even number of a double.
-        .sparc64 => if (!gp) print(buf, "f{d}", .{2 * x.n}) else if (x.n < 32) print(buf, "{c}{d}", .{ "goli"[x.n / 8], x.n % 8 }) else error.Unsupported,
+        .sparc, .sparc64 => if (!gp) print(buf, "f{d}", .{2 * x.n}) else if (x.n < 32) print(buf, "{c}{d}", .{ "goli"[x.n / 8], x.n % 8 }) else error.Unsupported,
         .m68k => if (!gp) print(buf, "fp{d}", .{x.n}) else if (x.n == 15) "sp" else print(buf, "{c}{d}", .{ @as(u8, if (x.n < 8) 'd' else 'a'), x.n % 8 }),
         else => error.Unsupported,
     };
@@ -72,7 +72,7 @@ pub fn regName(a: Arch, loc: u32, buf: *[8]u8) error{Unsupported}![]const u8 {
 /// The same for a value of `size` bytes: on SPARC a small float is the second half of the register.
 pub fn sizedName(a: Arch, loc: u32, size: u32, buf: *[8]u8) error{Unsupported}![]const u8 {
     const x: Loc = @bitCast(loc);
-    if (a == .sparc64 and x.kind == .sse and size == 4) return print(buf, "f{d}", .{2 * x.n + 1});
+    if ((a == .sparc or a == .sparc64) and x.kind == .sse and size == 4) return print(buf, "f{d}", .{2 * x.n + 1});
     return regName(a, loc, buf);
 }
 fn print(buf: *[8]u8, comptime fmt: []const u8, args: anytype) error{Unsupported}![]const u8 {
@@ -95,7 +95,7 @@ pub fn storeText(a: Arch, loc: u32, size: u32, to: u32, buf: *[48]u8) error{Unsu
         .mips, .mipsel, .mips64, .mips64el => std.fmt.bufPrint(buf, "\t{s} {s}, 0({s})\n", .{ if (vec) (if (small) "swc1" else "sdc1") else if (a.word() == 8) "sd" else "sw", from, p }),
         .powerpc, .powerpc64, .powerpc64le => std.fmt.bufPrint(buf, "\t{s} {s}, 0({s})\n", .{ if (vec) (if (small) "stfs" else "stfd") else if (a.word() == 8) "std" else "stw", from, p }),
         .s390x => std.fmt.bufPrint(buf, "\t{s} %{s}, 0(%{s})\n", .{ if (vec) (if (small) "ste" else "std") else "stg", from, p }),
-        .sparc64 => std.fmt.bufPrint(buf, "\t{s} %{s}, [%{s}]\n", .{ if (vec) (if (small) "st" else "std") else "stx", from, p }),
+        .sparc, .sparc64 => std.fmt.bufPrint(buf, "\t{s} %{s}, [%{s}]\n", .{ if (vec) (if (small) "st" else "std") else if (a == .sparc) "st" else "stx", from, p }),
         .m68k => std.fmt.bufPrint(buf, "\t{s} %{s}, (%{s})\n", .{ if (!vec) "move.l" else if (small) "fmove.s" else "fmove.d", from, p }),
         else => return error.Unsupported,
     } catch error.Unsupported;
@@ -131,7 +131,7 @@ pub fn passing(a: Arch, loc: u32) bool {
         .mips, .mipsel, .mips64, .mips64el => n <= 1 or n == 15 or (n >= 24 and n <= 28) or n == 31,
         .powerpc, .powerpc64, .powerpc64le => n == 0 or n == 2 or (n >= 11 and n <= 13),
         .s390x => n <= 1 or n == 14,
-        .sparc64 => n == 1 or (n >= 5 and n <= 7) or n == 15,
+        .sparc, .sparc64 => n == 1 or (n >= 5 and n <= 7) or n == 15,
         .m68k => n == 1 or n == 9,
         else => false,
     };
@@ -142,7 +142,7 @@ pub fn passing(a: Arch, loc: u32) bool {
         .mips, .mipsel, .mips64, .mips64el => n == 8 or n == 10,
         .powerpc, .powerpc64, .powerpc64le => n == 0,
         .s390x => n == 1,
-        .sparc64 => n == 15,
+        .sparc, .sparc64 => n == 15,
         .m68k => n == 1,
         else => false,
     };
@@ -161,7 +161,7 @@ pub fn general(a: Arch) u32 {
         .powerpc, .powerpc64, .powerpc64le => 0x5fff_c7f8,
         // Without r0, which is no address, and r10; without %l6 and %l7; without d1 and a1.
         .s390x => 0x33fc,
-        .sparc64 => 0x3f3f_3f1c,
+        .sparc, .sparc64 => 0x3f3f_3f1c,
         .m68k => 0x3dfd,
         else => 0,
     };
@@ -176,7 +176,7 @@ pub fn vectors(a: Arch) u32 {
         .mips64, .mips64el => 0xffff_faff,
         .powerpc, .powerpc64, .powerpc64le => 0xffff_fffe,
         .s390x => 0xfffd,
-        .sparc64 => 0x7fff,
+        .sparc, .sparc64 => 0x7fff,
         .m68k => 0xfd,
         else => 0,
     };
@@ -204,7 +204,7 @@ pub fn named(a: Arch, name: []const u8) ?Named {
         const n = std.fmt.parseInt(u32, name[1..], 10) catch return null;
         return if (n < 16) .{ .loc = Loc.sse(n) } else if (n < 32) .nothing else null;
     }
-    if (a == .sparc64) {
+    if (a == .sparc or a == .sparc64) {
         for ([_][]const u8{ "icc", "xcc", "fcc0", "fcc1", "fcc2", "fcc3", "y", "asi", "gsr" }) |x| if (eql(u8, name, x)) return .nothing;
         // Those behind %f31 have no value in them.
         if (constraints.byName(name, .sparc64)) |x| if (x.vector >> 16 != 0) return .nothing;
@@ -300,6 +300,7 @@ test "registers of the other processors" {
     try testing.expectEqual(Named{ .loc = Loc.gp(2) }, named(.s390x, "r2").?);
     var text: [48]u8 = undefined;
     try testing.expectEqualStrings("\tst %f7, [%g2]\n", try storeText(.sparc64, Loc.sse(3), 4, Loc.gp(2), &text));
+    try testing.expectEqualStrings("\tst %o0, [%g2]\n", try storeText(.sparc, Loc.gp(8), 4, Loc.gp(2), &text));
     try testing.expectEqualStrings("\tstg %r3, 0(%r2)\n", try storeText(.s390x, Loc.gp(3), 8, Loc.gp(2), &text));
 }
 

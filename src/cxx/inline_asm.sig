@@ -509,7 +509,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
             if (is_gp and n == special.frame) return l.no(c, "asm that overwrites the frame pointer is not supported");
             // The stack pointer is as it was afterwards.
             if (is_gp and n == special.stack) continue;
-            if (l.m.arch == .sparc64 and is_gp and n == 31) return l.no(c, "asm that overwrites the return address is not supported");
+            if ((l.m.arch == .sparc64 or l.m.arch == .sparc) and is_gp and n == 31) return l.no(c, "asm that overwrites the return address is not supported");
             s.clobber[State.index(loc)] |= State.bit(loc);
         },
     };
