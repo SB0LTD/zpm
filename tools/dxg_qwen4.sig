@@ -208,8 +208,13 @@ const ServeBackend = struct {
             .experts = qwen.experts,
             .active = qwen.active_experts,
             .streams = streams,
-            .without = "attention",
+            .looks = most_back,
+            .parts = parts,
         };
+        /// Of each layer that looks back.
+        const most_back = 8;
+        const parts = 32;
+        var back: [Look.max_backs * most_back]engine_serve.Looked.Earlier = undefined;
         var text: [16 << 10]u8 = undefined;
         var guesses: [4]engine_serve.Looked.Guess = undefined;
     };
@@ -292,6 +297,18 @@ const ServeBackend = struct {
                 seen.fetched = protocol.writeNumbers(out_text, &used, &fetched);
             }
             seen.strength = protocol.writeNumbers(out_text, &used, &strength);
+            var spread: [Look.max_backs * looks.parts]u32 = undefined;
+            var backs: usize = 0;
+            const whole = for (executor.plan.layers[0..layers], 0..) |*layer, n| {
+                if (layer.recurrent) continue;
+                const looked_back = executor.lookedBack(n, i) orelse break false;
+                backTo(&looked_back, looks.back[backs * looks.most_back ..][0..looks.most_back], spread[backs * looks.parts ..][0..looks.parts]);
+                backs += 1;
+            } else true;
+            if (whole) {
+                found.back = looks.back[0 .. backs * looks.most_back];
+                seen.spread = protocol.writeNumbers(out_text, &used, spread[0 .. backs * looks.parts]);
+            }
             if (pass.layer) |layer| {
                 seen.layer = layer;
                 if (measured.scored) seen.scores = protocol.writeNumbers(out_text, &used, executor.lookScores(i));
@@ -309,6 +326,21 @@ const ServeBackend = struct {
         seen.cost_us = std.math.lossyCast(u32, (measured.watching_ns + pass.collect_ns + nowNs() - start) / 1000);
         found.seen = seen;
         return found;
+    }
+
+    /// The words that count most, and the shares of equal parts of the text.
+    fn backTo(all: *const Look.Back, best: []engine_serve.Looked.Earlier, spread: []u32) void {
+        var sums: [looks.parts]f32 = @splat(0);
+        for (best) |*one| one.* = .{ .at = 0, .share = 0 };
+        for (all.shares, 0..) |share, row| {
+            const at = all.place(row);
+            sums[protocol.partOf(at, all.visible, sums.len)] += share;
+            if (share <= best[best.len - 1].share) continue;
+            var to = best.len - 1;
+            while (to > 0 and best[to - 1].share < share) : (to -= 1) best[to] = best[to - 1];
+            best[to] = .{ .at = at, .share = share };
+        }
+        for (spread, sums) |*out_share, sum| out_share.* = std.math.lossyCast(u32, @round(sum * 1000));
     }
 
     /// The likeliest words and their shares of all.

@@ -52,7 +52,7 @@ var host: Host = undefined;
 
 const Turn = struct { text: []const u8, reasoning: []const u8, done: ?p.Done, failed: ?p.Failure };
 var turn_text: [64 << 10]u8 = undefined;
-var turn_store: [8 << 10]u8 = undefined;
+var turn_store: [128 << 10]u8 = undefined;
 
 /// What the engine wrote for one request.
 fn turn(id: u64) !Turn {
@@ -152,6 +152,16 @@ test "reports of what happens inside the model" {
         try t.expectEqual(3, seen.layer.?);
         const given = p.numbers(f32, seen.scores, &scores).?;
         try t.expectEqual(std.mem.max(f32, given), given[chosen[3 * 8]]);
+        // Every word a layer looks back at is there, with its text.
+        var places: [80]u32 = undefined;
+        for (p.numbers(u32, seen.back, &places).?) |place| try t.expect(place <= seen.at);
+        var words = p.Words.init(seen.earlier).?;
+        var letters: [64]u8 = undefined;
+        var named: usize = 0;
+        while (words.next(&letters)) |one| : (named += 1) if (places[named] == seen.at) try t.expectEqualStrings(seen.text, one.text);
+        try t.expectEqual(80, named);
+        var spread: [320]u32 = undefined;
+        for (p.numbers(u32, seen.spread, &spread).?, 0..) |part, i| if (i % 32 > seen.at) try t.expectEqual(0, part);
         var times: [336]u32 = undefined;
         var sum: u32 = seen.other_us;
         for (p.numbers(u32, seen.times, &times).?) |time| sum += time;

@@ -22,7 +22,10 @@ const missing = std.math.maxInt(u16);
 const expert_batch = q.active_experts + 1;
 const ple_cache_capacity = 32768;
 const token_cache_capacity = 256;
-pub const run_capacity = 1536;
+/// Dispatches of one submission. A pass that is watched can have over 1,536: with
+/// no more room than that it fills a submission, and the card then reads each
+/// launch from host memory (nvidia_device: `near`), about 1 us more for each.
+pub const run_capacity = 2048;
 const q4_layout = k.Layout{ .lanes = 4, .threads = 64, .tiled_q4 = true, .q4_lane_weights = true };
 const recurrent_bytes = q.gdn_value_heads * q.gdn_head_dim * q.gdn_head_dim * 4;
 const conv_bytes = q.gdn_qkv * 4 * 4;
@@ -128,7 +131,7 @@ const PlePrefetch = struct {
     }
 };
 
-pub const Kernel = enum { copy, residual_strength, plain, q80_quant, qsa_quant_mirror, swiglu, swiglu_hybrid, q4, q4_pair, q4_triple, q4_streams, q4_raw, q80, q80_tiled, q80_pair, q80_triple, q80_raw_pair, q80_raw_triple, q5, q5_pair, q5_triple, iq1s, iq1m, iq2xxs, iq2xs, q4_gate, q5_gate, iq1s_gate, iq1s_gate_mma_panel, iq1m_gate, iq2xxs_gate, iq2xxs_gate_union, iq2xxs_gate_mma, iq2xxs_gate_mma_panel, iq2xs_gate, iq2xs_gate_union, q4_down, q5_down, iq1s_down, iq1s_down_mma_panel, iq1m_down, iq2xxs_down, iq2xxs_down_union, iq2xxs_down_mma, iq2xxs_down_mma_panel, iq2xs_down, iq2xs_down_union, f32, bf16, norm, norm_q80, norm_q80_tile, combine_norm_q80, low, low_quant, mix, hc_q4_mix, hc_q4_mix_pair, hc_q4_mix_triple, combine, combine_tile, combine_panels, merge, merge_tile, ple_gate, ple_conv, ple_conv_to, conv, conv_to, conv_pair, conv_triple, gdn, gdn_to, gdn_pair, gdn_triple, prepare, prepare_kv, bulk_prepare, bulk_prepare_kv, scores, softmax, values, argmax_tiles, argmax_final, route_experts, route_experts_marked, clear_expert_marks, stage_expert_weights, route_union_pair, route_union_triple, gather_experts, cache_route, cache_route_pair, cache_route_triple, gather_cache, draft_input, qsa_query, qsa_pool, qsa_pool_panels, qsa_scores, qsa_select, qsa_merge, qsa_order, qsa_gather, qsa_values, qsa_reduce, qsa_attn_pair, qsa_attn_triple, qsa_softmax_wide, qsa_score_panels, qsa_softmax_panels, qsa_value_panels, bulk_q4_panels, bulk_q5_panels, bulk_draft_input, bulk_draft_norm, bulk_draft_q4_raw, bulk_ple_bf16, bulk_ple_f32, bulk_q4_transpose, bulk_q4_mma, bulk_norm_q80, bulk_q80_panels, bulk_conv, bulk_gdn, bulk_gdn_prepare, bulk_gdn_columns, bulk_gdn_normalize, bulk_q4_blocked, bulk_q5_blocked, tensor_gdn, tensor_round, tensor_round_joined, tensor_pack, tensor_q4, tensor_q5, tensor_pack_q8, tensor_q8, tensor_plan_clear, tensor_plan_count, tensor_plan_layout, tensor_plan_slots, tensor_merge, tensor_iq1s_gate, tensor_iq1s_down, tensor_iq1m_gate, tensor_iq1m_down, tensor_iq2xxs_gate, tensor_iq2xxs_down, tensor_iq2xs_gate, tensor_iq2xs_down, q5_four, route_union_four, cache_route_four, route_union_eight, cache_route_eight, route_union_sixteen, cache_route_sixteen, route_union_resident, route_union_resident_wide, route_union_resident_long, route_union_resident_extended, route_tensor_four, route_tensor_eight, route_tensor_sixteen, route_tensor_resident, route_tensor_resident_wide, route_tensor_resident_long, route_tensor_resident_extended, route_tensor_compact, route_union_compact, route_tensor_compact_extended, route_union_compact_extended, clear_union_grid, merge_experts_panel, iq1s_gate_union, iq1m_gate_union, iq1s_down_union, iq1m_down_union, f32_pair, bf16_pair, f32_triple, bf16_triple, iq1s_gate_persistent, iq1s_down_persistent, iq1m_gate_persistent, iq1m_down_persistent, iq2xxs_gate_persistent, iq2xxs_down_persistent, iq2xs_gate_persistent, iq2xs_down_persistent };
+pub const Kernel = enum { copy, residual_strength, attention_seen, plain, q80_quant, qsa_quant_mirror, swiglu, swiglu_hybrid, q4, q4_pair, q4_triple, q4_streams, q4_raw, q80, q80_tiled, q80_pair, q80_triple, q80_raw_pair, q80_raw_triple, q5, q5_pair, q5_triple, iq1s, iq1m, iq2xxs, iq2xs, q4_gate, q5_gate, iq1s_gate, iq1s_gate_mma_panel, iq1m_gate, iq2xxs_gate, iq2xxs_gate_union, iq2xxs_gate_mma, iq2xxs_gate_mma_panel, iq2xs_gate, iq2xs_gate_union, q4_down, q5_down, iq1s_down, iq1s_down_mma_panel, iq1m_down, iq2xxs_down, iq2xxs_down_union, iq2xxs_down_mma, iq2xxs_down_mma_panel, iq2xs_down, iq2xs_down_union, f32, bf16, norm, norm_q80, norm_q80_tile, combine_norm_q80, low, low_quant, mix, hc_q4_mix, hc_q4_mix_pair, hc_q4_mix_triple, combine, combine_tile, combine_panels, merge, merge_tile, ple_gate, ple_conv, ple_conv_to, conv, conv_to, conv_pair, conv_triple, gdn, gdn_to, gdn_pair, gdn_triple, prepare, prepare_kv, bulk_prepare, bulk_prepare_kv, scores, softmax, values, argmax_tiles, argmax_final, route_experts, route_experts_marked, clear_expert_marks, stage_expert_weights, route_union_pair, route_union_triple, gather_experts, cache_route, cache_route_pair, cache_route_triple, gather_cache, draft_input, qsa_query, qsa_pool, qsa_pool_panels, qsa_scores, qsa_select, qsa_merge, qsa_order, qsa_gather, qsa_values, qsa_reduce, qsa_attn_pair, qsa_attn_triple, qsa_softmax_wide, qsa_score_panels, qsa_softmax_panels, qsa_value_panels, bulk_q4_panels, bulk_q5_panels, bulk_draft_input, bulk_draft_norm, bulk_draft_q4_raw, bulk_ple_bf16, bulk_ple_f32, bulk_q4_transpose, bulk_q4_mma, bulk_norm_q80, bulk_q80_panels, bulk_conv, bulk_gdn, bulk_gdn_prepare, bulk_gdn_columns, bulk_gdn_normalize, bulk_q4_blocked, bulk_q5_blocked, tensor_gdn, tensor_round, tensor_round_joined, tensor_pack, tensor_q4, tensor_q5, tensor_pack_q8, tensor_q8, tensor_plan_clear, tensor_plan_count, tensor_plan_layout, tensor_plan_slots, tensor_merge, tensor_iq1s_gate, tensor_iq1s_down, tensor_iq1m_gate, tensor_iq1m_down, tensor_iq2xxs_gate, tensor_iq2xxs_down, tensor_iq2xs_gate, tensor_iq2xs_down, q5_four, route_union_four, cache_route_four, route_union_eight, cache_route_eight, route_union_sixteen, cache_route_sixteen, route_union_resident, route_union_resident_wide, route_union_resident_long, route_union_resident_extended, route_tensor_four, route_tensor_eight, route_tensor_sixteen, route_tensor_resident, route_tensor_resident_wide, route_tensor_resident_long, route_tensor_resident_extended, route_tensor_compact, route_union_compact, route_tensor_compact_extended, route_union_compact_extended, clear_union_grid, merge_experts_panel, iq1s_gate_union, iq1m_gate_union, iq1s_down_union, iq1m_down_union, f32_pair, bf16_pair, f32_triple, bf16_triple, iq1s_gate_persistent, iq1s_down_persistent, iq1m_gate_persistent, iq1m_down_persistent, iq2xxs_gate_persistent, iq2xxs_down_persistent, iq2xs_gate_persistent, iq2xs_down_persistent };
 /// What is measured of the work inside the model when it is asked for
 /// (beginLook). Dispatches are only added, none is changed: the results stay
 /// what they are. The columns are the layers, the one that guesses ahead, and
@@ -149,11 +152,19 @@ pub const Look = struct {
     const score_bytes = aligned(max_rows * (q.experts + 1) * 4);
     const logit_bytes = q.vocabulary * 4;
     const logits_at = q.trunk_layers * layer_bytes + score_bytes;
+    /// The layers that look back, and what is kept of each row of them.
+    pub const max_backs = 16;
+    const back_bytes = aligned(qsa.seen_words * 4);
+    /// Row by row, in each layer by layer.
+    const backs_bytes = max_backs * max_rows * back_bytes;
     const buffer_bytes = logits_at + max_rows * logit_bytes;
 
     on: bool = false,
     layer: ?u32 = null,
     buffer: Buffer = .{},
+    /// What the layers look back at: gathered on the card, then copied once.
+    gathered: Buffer = .{},
+    back_buffer: Buffer = .{},
     /// Where the next dispatches belong.
     column: u8 = head,
     op: Op = .other,
@@ -168,6 +179,29 @@ pub const Look = struct {
     scored: bool = false,
     /// Rows whose next words were copied.
     guessed: u32 = 0,
+
+    /// Of each layer that looks back, in their order, and each row: how many
+    /// words it saw, and how many of the softmax's rows they take; 0: not kept.
+    backs: [max_backs][max_rows]Reach = @splat(@splat(.{})),
+    /// Blocks of a prompt go through the same attention; only times of them.
+    in_block: bool = false,
+
+    const Reach = struct { visible: u32 = 0, rows: u32 = 0 };
+    /// What a word looked back at: the mean of the heads, row by row.
+    pub const Back = struct {
+        visible: u32,
+        shares: []const f32,
+        /// Four words each; null: the rows are the words themselves.
+        pools: ?*const [qsa.selected_pools]u32,
+
+        /// The place in the text of a row.
+        pub fn place(self: *const Back, row: usize) u32 {
+            const at: u32 = @intCast(row);
+            const pools = self.pools orelse return at;
+            if (at < q.indexer_top_k) return pools[at / qsa.pool_width] * qsa.pool_width + at % qsa.pool_width;
+            return self.visible / qsa.pool_width * qsa.pool_width + at - q.indexer_top_k;
+        }
+    };
 
     /// What was copied of one row of one layer.
     pub const Row = struct {
@@ -587,6 +621,7 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
                 const kernel = try switch (tag) {
                     .copy => k.copy(storage, dev.caps),
                     .residual_strength => ops.residualStrength(storage, dev.caps),
+                    .attention_seen => qsa.attentionSeen(storage, dev.caps),
                     .plain => k.quant(storage, dev.caps, .plain),
                     .q80_quant => k.q80Quant(storage, dev.caps),
                     .qsa_quant_mirror => k.q80QuantWithMirror(storage, dev.caps, q.head_size),
@@ -989,7 +1024,7 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
         }
 
         pub fn deinit(self: *Self) void {
-            if (self.look.buffer.gpu != 0) self.dev.free(self.look.buffer);
+            for ([_]Buffer{ self.look.buffer, self.look.gathered, self.look.back_buffer }) |one| if (one.gpu != 0) self.dev.free(one);
             self.ple_prefetch.stop();
             self.freeKv(self.draft_state);
             for (self.tentative_states) |state| {
@@ -1135,6 +1170,8 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
         /// Measure from the next pass on; `layer`: its scores as well.
         pub fn beginLook(self: *Self, layer: ?u32) !void {
             if (self.look.buffer.gpu == 0) self.look.buffer = try self.dev.alloc(Look.buffer_bytes, .host);
+            if (self.look.gathered.gpu == 0) self.look.gathered = try self.dev.alloc(Look.backs_bytes, .device);
+            if (self.look.back_buffer.gpu == 0) self.look.back_buffer = try self.dev.alloc(Look.backs_bytes, .host);
             if (!self.look.on and !self.dev.profile(true)) return error.Unsupported;
             self.look.on = true;
             self.look.layer = if (layer != null and layer.? < q.trunk_layers) layer else null;
@@ -1145,6 +1182,7 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
             self.look.routed = @splat(false);
             self.look.scored = false;
             self.look.guessed = 0;
+            self.look.backs = @splat(@splat(.{}));
             self.look.op = .other;
         }
         pub fn endLook(self: *Self) void {
@@ -1220,6 +1258,38 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
             };
             try self.add(.residual_strength, .{ Look.cells / 32, count, 1 }, &.{ self.residual_arena, view(to, at, Look.max_rows * Look.cells * 4) }, &offsets);
             self.look.rows = count;
+            if (i + 1 == q.trunk_layers) try self.queueCopy(self.look.gathered, self.look.back_buffer, count * Look.max_backs * Look.back_bytes);
+        }
+        /// The layers before this one that look back.
+        fn backsBefore(self: *const Self, layer: usize) usize {
+            var n: usize = 0;
+            for (self.plan.layers[0..layer]) |*one| n += @intFromBool(!one.recurrent);
+            return n;
+        }
+        /// Keeps what a word looks back at, once its softmax is done.
+        fn lookBack(self: *Self, row: usize, scores: Buffer, pools: ?Buffer, stride: u32, rows: u32, visible: usize) !void {
+            const look = &self.look;
+            if (!look.on or look.in_block or look.column >= q.trunk_layers or row >= Look.max_rows or rows > qsa.selected_capacity) return;
+            const n = self.backsBefore(look.column);
+            if (n >= Look.max_backs) return;
+            const op = look.op;
+            look.op = .watching;
+            defer look.op = op;
+            // (a binding has to be there; without pools it is not read)
+            try self.add(.attention_seen, .{ (rows + 31) / 32, 1, 1 }, &.{ scores, pools orelse scores, view(look.gathered, (row * Look.max_backs + n) * Look.back_bytes, Look.back_bytes) },
+                &.{ stride, rows, @intFromBool(pools != null) });
+            look.backs[n][row] = .{ .visible = @intCast(visible), .rows = rows };
+        }
+        /// What a word looked back at in this layer; null: not known.
+        pub fn lookedBack(self: *Self, layer: usize, row: usize) ?Look.Back {
+            if (self.plan.layers[layer].recurrent or row >= Look.max_rows) return null;
+            const n = self.backsBefore(layer);
+            if (n >= Look.max_backs or self.look.backs[n][row].rows == 0) return null;
+            const reach = self.look.backs[n][row];
+            const bytes = self.look.back_buffer.cpu[(row * Look.max_backs + n) * Look.back_bytes ..][0..Look.back_bytes];
+            const shares: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, bytes));
+            const words: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, bytes));
+            return .{ .visible = reach.visible, .shares = shares[0..reach.rows], .pools = if (reach.rows < reach.visible) words[qsa.seen_pools_at..][0..qsa.selected_pools] else null };
         }
         /// What was copied, once the pass is over. Before this: `readLook`.
         pub fn lookRow(self: *Self, layer: usize, row: usize) Look.Row {
@@ -1248,6 +1318,7 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
         pub fn readLook(self: *Self) void {
             if (self.look.rows != 0) self.dev.fromDevice(self.look.buffer, 0, Look.logits_at);
             if (self.look.guessed != 0) self.dev.fromDevice(self.look.buffer, Look.logits_at, self.look.guessed * Look.logit_bytes);
+            if (self.look.rows != 0) self.dev.fromDevice(self.look.back_buffer, 0, self.look.rows * Look.max_backs * Look.back_bytes);
         }
         fn lookLogits(self: *Self, logits: Buffer, count: u32) !void {
             if (!self.look.on) return;
@@ -1998,12 +2069,13 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
             const groups: [3]u32 = if (self.tiled_attention) .{ (rows + qsa.score_rows - 1) / qsa.score_rows, q.kv_heads, 1 } else .{rows, q.attention_heads, 1};
             const scores = self.buf(.scores);
             try self.add(.scores, groups, &.{ query, cache, scores }, &params);
-            try self.finishAttention(scores, cache, qkv, output, stride, rows);
+            try self.finishAttention(scores, cache, qkv, output, stride, rows, self.active_row, self.position + 1);
         }
 
-        fn finishAttention(self: *Self, scores: Buffer, cache: Buffer, qkv: Buffer, output: Buffer, stride: u32, rows: u32) !void {
+        fn finishAttention(self: *Self, scores: Buffer, cache: Buffer, qkv: Buffer, output: Buffer, stride: u32, rows: u32, row: usize, visible: usize) !void {
             const params = [_]u32{ stride, rows - 1, @bitCast(self.plan.epsilon) };
             try self.add(if (self.wide_softmax and rows > 256) .qsa_softmax_wide else .softmax, .{ q.attention_heads, 1, 1 }, &.{scores}, &params);
+            try self.lookBack(row, scores, if (rows < visible) self.buf(.index_selected) else null, stride, rows, visible);
             if (self.context > q.indexer_top_k and rows > 2 * qsa.value_chunk) {
                 const tiles = (rows + qsa.value_chunk - 1) / qsa.value_chunk;
                 const partials = self.buf(.qsa_partials);
@@ -2852,6 +2924,9 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
             const visible: u32 = @intCast(position + count);
             const pools = visible / qsa.pool_width;
             if (prepared_queries == null and !index_ready and try self.attendTile(layer, state, position, mixed, qkv, attention_output, count)) return;
+            const was_block = self.look.in_block;
+            self.look.in_block = was_block or index_ready or prepared_queries != null;
+            defer self.look.in_block = was_block;
             const share_gather = self.batched_attention and state.kv_scales.gpu != 0 and pools <= qsa.selected_pools;
             if (!share_gather or prepared_queries == null) for (0..count) |row| {
                 self.position = position + row;
@@ -2883,7 +2958,7 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
                 try self.add(if (count == 3) .qsa_attn_triple else .qsa_attn_pair, groups, &.{ prepared_queries orelse self.buf(.query), cache, scores }, &.{ stride, visible - 1, 0 });
                 for (0..count) |row| {
                     const projected = view(qkv, row * qkv_bytes, qkv_bytes);
-                    try self.finishAttention(view(scores, row * score_bytes, score_bytes), cache, projected, view(attention_output, row * attention_bytes, attention_bytes), stride, @intCast(position + row + 1));
+                    try self.finishAttention(view(scores, row * score_bytes, score_bytes), cache, projected, view(attention_output, row * attention_bytes, attention_bytes), stride, @intCast(position + row + 1), row, position + row + 1);
                 }
             }
         }
@@ -3607,6 +3682,7 @@ pub fn Executor(comptime capacity: usize, comptime max_context: usize) type {
                     try self.add(.scores, groups, &.{ view(queries, r * attention_bytes, attention_bytes), row.compact, row.scores }, &.{ qsa.selected_capacity, row.visible - 1, epsilon });
                 }
                 for (live) |*row| try self.add(if (self.wide_softmax) .qsa_softmax_wide else .softmax, .{ q.attention_heads, 1, 1 }, &.{row.scores}, &.{ qsa.selected_capacity, row.visible - 1, epsilon });
+                if (ropes != null) for (live, start..) |*row, r| try self.lookBack(r, row.scores, row.selected, qsa.selected_capacity, row.visible, position + r + 1);
                 for (live) |*row| try self.add(.qsa_values, .{ q.attention_heads, (row.visible + qsa.value_chunk - 1) / qsa.value_chunk, 1 }, &.{ row.compact, row.scores, row.partials }, &.{ qsa.selected_capacity, row.visible });
                 for (live, start..) |*row, r| try self.add(.qsa_reduce, .{ q.attention_heads, 1, 1 },
                     &.{ row.partials, view(qkv, r * qkv_bytes, qkv_bytes), view(attended, r * attention_bytes, attention_bytes) }, &.{(row.visible + qsa.value_chunk - 1) / qsa.value_chunk});

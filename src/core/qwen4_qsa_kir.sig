@@ -628,6 +628,38 @@ fn attentionSoftmaxCore(storage: kir.Storage, caps: gpu.Caps, comptime panels: b
     return kernel;
 }
 
+/// Where a word looks back at, for whoever watches: of every row of the
+/// softmax the mean of all heads. When the rows are those of chosen pools
+/// (`sparse`), the pools stand after them.
+pub const seen_pools_at = std.mem.alignForward(u32, selected_capacity, 4);
+pub const seen_words = seen_pools_at + selected_pools;
+pub fn attentionSeen(storage: kir.Storage, caps: gpu.Caps) !kir.Kernel {
+    var kernel = k.begin(storage, "qwen4_attention_seen", 32);
+    var b = Builder.init(&kernel, caps);
+    const scores = kernel.binding();
+    const pools = kernel.binding();
+    const output = kernel.binding();
+    // The stride of a head, the rows, sparse.
+    kernel.param_words = 3;
+    const row = b.add(R(b.shl(R(b.gid(0)), 5)), R(b.tid(0)));
+    const place = b.shl(R(row), 2);
+    b.if_(b.icmp(.u32, .lt, R(row), R(b.param(1))));
+    var sum = b.mov(.f32, F(0));
+    for (0..q.attention_heads) |head| {
+        const from = b.add(R(b.shl(R(b.mul(R(b.param(0)), U(@intCast(head)))), 2)), R(place));
+        sum = b.fadd(R(sum), R(b.ld(scores, .f32, R(from), 0, 5)));
+    }
+    b.st(output, R(place), 0, 5, b.fmul(R(sum), F(1.0 / @as(f32, q.attention_heads))));
+    b.endif();
+    b.if_(b.icmp(.u32, .ne, R(b.param(2)), U(0)));
+    b.if_(b.icmp(.u32, .lt, R(row), U(selected_pools)));
+    b.st(output, R(place), seen_pools_at * 4, 5, b.ld(pools, .u32, R(place), 0, 5));
+    b.endif();
+    b.endif();
+    try kernel.finish();
+    return kernel;
+}
+
 /// Values from each selected tile accumulate independently. The ordered
 /// second pass finishes the gated attention output.
 /// Rows a value sum loads at once.
@@ -983,6 +1015,34 @@ test "packed index scoring handles a partial workgroup" {
             expected += @max(0, dot);
         }
         try std.testing.expectEqual(expected * (1.0 / @sqrt(@as(f32, q.indexer_width))), Memory.scores[row]);
+    }
+}
+
+test "what a word looks back at is the mean of the heads" {
+    const Memory = struct {
+        var instructions: [1024]kir.Inst = undefined;
+        var types: [1024]kir.Ty = undefined;
+        var scratch: [8 << 20]u8 align(64) = undefined;
+        var scores: [q.attention_heads][selected_capacity]f32 align(16) = undefined;
+        var pools: [selected_pools]u32 align(16) = undefined;
+        var out: [seen_words]u32 align(16) = undefined;
+    };
+    var caps = gpu.interp_caps;
+    caps.subgroup = 32;
+    const kernel = try attentionSeen(.{ .insts = &Memory.instructions, .tys = &Memory.types }, caps);
+    for (&Memory.scores, 0..) |*head, h| for (head, 0..) |*x, i| {
+        x.* = @floatFromInt(h * 2 + i);
+    };
+    for (&Memory.pools, 0..) |*x, i| x.* = @intCast(i * 3);
+    for ([_]struct { u32, u32 }{ .{ 45, 0 }, .{ q.indexer_top_k + 1, 1 } }) |one| {
+        const rows, const sparse = one;
+        @memset(&Memory.out, 0xffffffff);
+        var work = gpu.Work.init(&Memory.scratch);
+        var trap: gpu.interp.Trap = .{};
+        _ = try gpu.interp.runKernel(&kernel, caps, .{ (rows + 31) / 32, 1, 1 }, &.{ std.mem.asBytes(&Memory.scores), std.mem.asBytes(&Memory.pools), std.mem.asBytes(&Memory.out) }, &.{ selected_capacity, rows, sparse }, &work, &trap);
+        for (Memory.out[0..rows], 0..) |x, i| try std.testing.expectEqual(@as(f32, @floatFromInt(q.attention_heads - 1 + i)), @as(f32, @bitCast(x)));
+        try std.testing.expectEqual(0xffffffff, Memory.out[rows]);
+        for (Memory.out[seen_pools_at..], 0..) |x, i| try std.testing.expectEqual(if (sparse != 0) @as(u32, @intCast(i * 3)) else 0xffffffff, x);
     }
 }
 

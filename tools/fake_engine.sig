@@ -175,6 +175,9 @@ pub const Backend = struct {
     pass: struct { tokens: [2]u32 = undefined, rows: u32 = 0, block: u32 = 0 } = .{},
     look_text: [16 << 10]u8 = undefined,
     guesses: [3]serve.Looked.Guess = undefined,
+    back: [made.layers / 4 * made.most_back]serve.Looked.Earlier = undefined,
+    /// Where the last pass began.
+    back_from: usize = 0,
     /// Of the request at work.
     id: u64 = 0,
     /// Where in the script the text of /blocks begins.
@@ -328,6 +331,7 @@ pub const Backend = struct {
 
     pub fn prefill(self: *Backend, rest: []const u32, control: serve.Control) !serve.Chunk {
         const n = @min(rest.len, 256);
+        self.back_from = self.len;
         for (rest[0..n]) |token| try self.see(token);
         self.pass = .{ .rows = 1, .block = @intCast(n) };
         self.pass.tokens[0] = rest[n - 1];
@@ -349,6 +353,7 @@ pub const Backend = struct {
         if (history.len != self.len + 1) return error.WrongPosition;
         if (self.host) |host| host.sleepMs(self.token_ms);
         self.pass = .{ .rows = 1 };
+        self.back_from = self.len;
         self.pass.tokens[0] = history[self.len];
         try self.see(history[self.len]);
         var step: serve.Step = .{ .next = try self.next() };
@@ -375,13 +380,16 @@ pub const Backend = struct {
         const active = 8;
         const lanes = 4;
         const columns = layers + 2;
+        const most_back = 8;
+        const parts = 32;
         const layout: protocol.Layout = .{
             .columns = ("rrra" ** (layers / 4)) ++ "gh",
             .ops = "lookup,mix_in,remember,mix_again,pick,fetch,experts,word",
             .experts = experts,
             .active = active,
             .streams = lanes,
-            .without = "attention",
+            .looks = most_back,
+            .parts = parts,
         };
         fn scores(token: u32, layer: usize) [experts]f32 {
             var random = std.Random.DefaultPrng.init((@as(u64, token) << 8) | layer);
@@ -447,6 +455,21 @@ pub const Backend = struct {
         seen.shares = protocol.writeNumbers(out, &used, &shares);
         seen.fetched = protocol.writeNumbers(out, &used, &fetched);
         seen.strength = protocol.writeNumbers(out, &used, &strength);
+        // Each layer that looks back does so at words of its own.
+        const len = self.back_from + i + 1;
+        var spread: [made.layers / 4 * made.parts]u32 = @splat(0);
+        for (0..made.layers / 4) |n| {
+            var left: f32 = 1;
+            for (0..made.most_back) |k| {
+                const share = if (k == 0) 0.3 + 0.05 * @as(f32, @floatFromInt(n % 5)) else left / 3;
+                left -= share;
+                // The first, this one, and some between.
+                const at = if (k == n % 3) 0 else if (k == (n + 1) % 3) len - 1 else (token * 7 + n * 31 + k * 17) % len;
+                self.back[n * made.most_back + k] = .{ .at = @intCast(at), .share = share };
+                spread[n * made.parts + protocol.partOf(at, len, made.parts)] += @intFromFloat(@round(share * 1000));
+            }
+        }
+        seen.spread = protocol.writeNumbers(out, &used, &spread);
         if (wanted.layer) |layer| if (layer < made.layers) {
             var values: [made.lanes * 64]f32 = undefined;
             for (&values, 0..) |*x, k| x.* = @floatFromInt((k * k + token + layer) % 97);
@@ -455,7 +478,7 @@ pub const Backend = struct {
             seen.scores = protocol.writeNumbers(out, &used, &all);
             seen.values = protocol.writeNumbers(out, &used, &values);
         };
-        return .{ .seen = seen, .token = if (self.pass.block > 0) null else token, .next = if (last) &self.guesses else &.{} };
+        return .{ .seen = seen, .token = if (self.pass.block > 0) null else token, .next = if (last) &self.guesses else &.{}, .back = &self.back };
     }
 
     pub fn logits(self: *Backend) ![]const f32 {

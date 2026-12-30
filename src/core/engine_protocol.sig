@@ -725,6 +725,10 @@ pub const Layout = struct {
     experts: u32 = 0,
     active: u32 = 0,
     streams: u32 = 0,
+    /// Of each layer that looks back: how many of the words it looks at most
+    /// are named, and how many parts of the text have a share. 0: none.
+    looks: u32 = 0,
+    parts: u32 = 0,
     /// What this engine does not report, divided by commas.
     without: []const u8 = "",
 };
@@ -768,6 +772,16 @@ pub const Seen = struct {
     fetched: []const u8 = "",
     /// Layer by layer the root mean square of each stream after it.
     strength: []const u8 = "",
+    /// Of each layer that looks back, in their order: where the words stand
+    /// that it looks at most, in tokens from the start, the strongest first;
+    /// and those words with their shares, as `next`. A share is the mean of
+    /// the heads. This word itself is one of them.
+    back: []const u8 = "",
+    earlier: []const u8 = "",
+    /// For each of these layers the shares, in thousandths, of as many equal
+    /// parts of the text up to this word. While it has fewer words than parts,
+    /// each word is one and the rest are 0.
+    spread: []const u8 = "",
     /// Likeliest next words: [["word",0.51], ..].
     next: []const u8 = "",
     /// The layer in detail: the score of every expert, and the values that go
@@ -900,7 +914,12 @@ pub const code = struct {
     pub const sound_too_large = "sound_too_large";
 };
 
-const seen_lists = .{ "times", "experts", "shares", "fetched", "strength", "next", "scores", "values" };
+const seen_lists = .{ "times", "experts", "shares", "fetched", "strength", "back", "earlier", "spread", "next", "scores", "values" };
+
+/// Which part of a text of `len` tokens the one at `at` lies in, for `spread`.
+pub fn partOf(at: usize, len: usize, count: usize) usize {
+    return if (len <= count) at else at * count / len;
+}
 
 /// One event as a line, newline included.
 pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
@@ -940,6 +959,8 @@ pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
                 number(&w, "experts", ready.look.experts);
                 number(&w, "active", ready.look.active);
                 number(&w, "streams", ready.look.streams);
+                if (ready.look.looks != 0) number(&w, "looks", ready.look.looks);
+                if (ready.look.parts != 0) number(&w, "parts", ready.look.parts);
                 if (ready.look.without.len != 0) try putText(&w, "without", ready.look.without);
                 w.endObject();
             }
@@ -1211,7 +1232,7 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
             },
             .look = look: {
                 var part = try fields.object("look") orelse break :look .{};
-                const look: Layout = .{ .columns = try part.string("columns"), .ops = try part.string("ops"), .experts = try part.countOr(u32, "experts", 0), .active = try part.countOr(u32, "active", 0), .streams = try part.countOr(u32, "streams", 0), .without = try part.stringOr("without") };
+                const look: Layout = .{ .columns = try part.string("columns"), .ops = try part.string("ops"), .experts = try part.countOr(u32, "experts", 0), .active = try part.countOr(u32, "active", 0), .streams = try part.countOr(u32, "streams", 0), .looks = try part.countOr(u32, "looks", 0), .parts = try part.countOr(u32, "parts", 0), .without = try part.stringOr("without") };
                 if (look.columns.len > max_columns or std.mem.countScalar(u8, look.ops, ',') >= max_ops) return error.BadField;
                 fields.used += part.used;
                 break :look look;

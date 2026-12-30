@@ -98,6 +98,10 @@ pub const Looked = struct {
     /// The word that was read; null: a block.
     token: ?u32 = null,
     next: []const Guess = &.{},
+    /// The words it looks back at most, layer by layer.
+    back: []const Earlier = &.{},
+    pub const Earlier = struct { at: u32, share: f32 };
+    pub const max_back = 160;
     pub const Guess = struct { token: u32, share: f32 };
 };
 
@@ -174,7 +178,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
         looking: ?Ask,
         passes: u32,
         look_ns: u64,
-        words: [4 << 10]u8,
+        words: [8 << 10]u8,
 
         active: u64,
         cancelled: bool,
@@ -578,6 +582,9 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
             if (self.looking == null) return;
             const start = self.host.nowNs();
             const before = self.look_ns;
+            // The words of this pass: they are not among the others yet, and
+            // those thrown away never are.
+            var ahead: [8]?u32 = @splat(null);
             var i: usize = 0;
             while (self.backend.looked(i)) |one| : (i += 1) {
                 var seen = one.seen;
@@ -588,6 +595,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
                 seen.cost_us +|= std.math.lossyCast(u32, before / 1000);
                 var used: usize = 0;
                 if (one.token) |token| {
+                    if (i < ahead.len) ahead[i] = token;
                     seen.text = self.word(token, &used);
                 }
                 if (one.next.len != 0) {
@@ -599,11 +607,42 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
                         share.* = guess.share;
                     }
                     seen.next = protocol.writeWords(self.words[used..], texts[0..n], shares[0..n]);
+                    used += seen.next.len;
                 }
+                if (one.back.len != 0) self.earlier(one.back, from, &ahead, &seen, &used);
                 try self.emit(.{ .look = seen });
             }
             if (i != 0) self.passes += 1;
             self.look_ns = self.host.nowNs() -| start;
+        }
+
+        /// The words at the places a layer looks back at.
+        fn earlier(self: *Self, back: []const Looked.Earlier, from: usize, ahead: []const ?u32, seen: *protocol.Seen, used: *usize) void {
+            const most = 24;
+            var places: [Looked.max_back]u32 = undefined;
+            var shares: [Looked.max_back]f32 = undefined;
+            var texts: [Looked.max_back][]const u8 = undefined;
+            var letters: [Looked.max_back * most]u8 = undefined;
+            const n = @min(back.len, places.len);
+            var filled: usize = 0;
+            for (back[0..n], 0..) |one, i| {
+                places[i] = one.at;
+                shares[i] = one.share;
+                const token = if (one.at >= from) (if (one.at - from < ahead.len) ahead[one.at - from] else null) else self.tokens[one.at];
+                // (pictures and sounds have no text)
+                var end = used.*;
+                const whole = self.word(token orelse return, &end);
+                var len = @min(whole.len, most);
+                while (len > 0 and len < whole.len and whole[len] & 0xc0 == 0x80) len -= 1;
+                @memcpy(letters[filled..][0..len], whole[0..len]);
+                texts[i] = letters[filled..][0..len];
+                filled += len;
+            }
+            const words = protocol.writeWords(self.words[used.*..], texts[0..n], shares[0..n]);
+            if (words.len == 0) return;
+            used.* += words.len;
+            seen.earlier = words;
+            seen.back = protocol.writeNumbers(&self.words, used, places[0..n]);
         }
 
         /// A token's text to show: part of a character is shown as unknown.

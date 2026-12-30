@@ -276,6 +276,13 @@ test "lists of numbers and words" {
     try t.expect(words.next(&letters) == null);
 }
 
+test "parts of the text up to a word" {
+    try t.expectEqual(4, p.partOf(4, 5, 32));
+    try t.expectEqual(31, p.partOf(31, 32, 32));
+    try t.expectEqual(0, p.partOf(1, 64, 32));
+    try t.expectEqual(31, p.partOf(99_999, 100_000, 32));
+}
+
 test "every event survives the trip" {
     const events = [_]p.Event{
         .{ .loading = 0.25 },
@@ -283,9 +290,9 @@ test "every event survives the trip" {
         .{ .prefill = .{ .id = 1, .done = 2, .total = 3, .reused = 1 } },
         .{ .delta = .{ .id = 5, .channel = .reasoning, .text = "a\n\u{1F600}\"\\\x00" } },
         .{ .block = .{ .id = 5, .channel = .text, .text = "a \u{b7} b", .step = 3, .steps = 32 } },
-        .{ .ready = .{ .model = "m", .context = 1, .load_ms = 2, .features = .{}, .look = .{ .columns = "rrah", .ops = "mix_in,remember,word", .experts = 256, .active = 8, .streams = 4, .without = "strength" } } },
+        .{ .ready = .{ .model = "m", .context = 1, .load_ms = 2, .features = .{}, .look = .{ .columns = "rrah", .ops = "mix_in,remember,word", .experts = 256, .active = 8, .streams = 4, .looks = 2, .parts = 3, .without = "strength" } } },
         .{ .look = .{ .id = 5, .pass = 2, .at = 90, .us = 12 } },
-        .{ .look = .{ .id = 5, .pass = 3, .at = 91, .row = 1, .rows = 3, .kept = false, .text = " a", .us = 9000, .other_us = 5, .cost_us = 7, .times = "[1,2]", .experts = "[3]", .shares = "[4]", .fetched = "[5]", .strength = "[0.5,1e-3]", .next = "[[\" b\",0.5]]", .layer = 3, .scores = "[-1.5]", .values = "[2]" } },
+        .{ .look = .{ .id = 5, .pass = 3, .at = 91, .row = 1, .rows = 3, .kept = false, .text = " a", .us = 9000, .other_us = 5, .cost_us = 7, .times = "[1,2]", .experts = "[3]", .shares = "[4]", .fetched = "[5]", .strength = "[0.5,1e-3]", .back = "[7,0]", .earlier = "[[\"x\",0.5],[\"\",0.1]]", .spread = "[1,2,3]", .next = "[[\" b\",0.5]]", .layer = 3, .scores = "[-1.5]", .values = "[2]" } },
         .{ .done = .{ .id = 5, .reason = .cancelled, .prompt_tokens = 1, .reused_tokens = 2, .output_tokens = 3, .prefill_ms = 4, .decode_ms = 5 } },
         .{ .failed = .{ .id = null, .code = "x", .message = "y" } },
         .{ .failed = .{ .id = 8, .code = "x", .message = "" } },
