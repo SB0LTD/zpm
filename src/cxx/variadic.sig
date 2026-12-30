@@ -219,7 +219,6 @@ pub fn save(l: *Lower, s: *const cabi.State) lower.Error!void {
         },
         // No argument is in a register.
         .x86, .m68k => return,
-        else => return error.Unsupported,
     }
     switch (l.abi) {
         .win64, .win_arm64 => {
