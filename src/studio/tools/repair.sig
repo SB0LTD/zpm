@@ -459,11 +459,18 @@ const Lines = struct {
             const c = body[0];
             if (c == '`' or c == '~') {
                 const run = std.mem.findNone(u8, body, body[0..1]) orelse body.len;
-                if (self.fence == 0 and run >= 3) {
-                    self.fence = c;
-                    self.fence_len = run;
-                } else if (self.fence == c and run >= self.fence_len and trim(body[run..]).len == 0) self.fence = 0;
-                continue;
+                if (self.fence == 0) {
+                    // Fewer than three, or closed on the same line: code
+                    // within a sentence, which a call may follow.
+                    if (run >= 3 and (c == '~' or std.mem.findScalar(u8, body[run..], '`') == null)) {
+                        self.fence = c;
+                        self.fence_len = run;
+                        continue;
+                    }
+                } else {
+                    if (self.fence == c and run >= self.fence_len and trim(body[run..]).len == 0) self.fence = 0;
+                    continue;
+                }
             }
             // Four blanks or a tab make a line code.
             if (self.fence != 0 or indent > 3) continue;
@@ -676,6 +683,12 @@ test "repair: a call right behind a sentence" {
     try testing.expectEqual(@as(usize, 2), calls_of("I'll fix **both**: " ++ call ++ call).len);
     try one("Let me look" ++ call, "read_file", "{\"path\":\"a\"}");
     try one("In `a` it is wrong. <tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a\"}}</tool_call>", "read_file", "{\"path\":\"a\"}");
+    // One that begins with a name in code, also as Qwen4 wrote it.
+    try one("`RotMatrix` works, but returns `$null` inside `ApplyMove`. Let's call it as `ApplyMove` does:" ++ call, "read_file", "{\"path\":\"a\"}");
+    try one("```a``` is wrong:" ++ call, "read_file", "{\"path\":\"a\"}");
+    try testing.expectEqualStrings("`a` is wrong:", visible("`a` is wrong:<tool_call>\n<func", true));
+    try nothing("`The form is:" ++ call);
+    try nothing("```text\n`a` and ```b``` are:" ++ call);
     // Quoted, in code, or with more behind it: text.
     try nothing("The form is `" ++ call);
     try nothing("The form is (" ++ call);
