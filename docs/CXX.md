@@ -178,13 +178,13 @@ in which only a branch that `if constexpr` leaves out has one of the three words
 
 ## What is an error, and what is not right yet
 
-Errors that say "not supported": modules, an assignment or a conversion function whose object is a parameter, class
+Errors that say "not supported": modules, an assignment whose object is a parameter and that is defaulted, class
 template arguments found through an alias template that fixes some of the arguments of its class, constant variables as
 arguments for parameters that are references, objects with an unnamed union or with addresses of parts as template
-arguments, atomic arithmetic by built-in functions on more than 8 bytes, elements of vectors named `.x`, `vector_size`
-that depends on a template parameter, `__builtin_reduce_` of floats, the `__builtin_ia32_` functions, `asm goto`, operands
+arguments, atomic arithmetic by built-in functions on more than 8 bytes, assignment to several elements of a vector at
+once (`v.xy = w`), the `__builtin_ia32_` functions, `asm goto`, operands
 of `asm` on the x87 stack or in two registers, flags as outputs, default arguments in more than two declarations of a
-function template, compound literals of arrays, thunks of variadic functions, lists for classes with virtual bases,
+function template, thunks of variadic functions, lists for classes with virtual bases,
 arithmetic on `_Float16`. In constants: `_Atomic` classes.
 
 **`consteval`**: `gen_expr.immediate` computes such a call when the code around it is made, and writes down the result; an
@@ -200,23 +200,28 @@ since C++26; where such a base is in a variable is known in every standard.
 **Computed goto**: `&&x` is a number, and all `goto *` of a function meet in one switch over the labels whose address is
 taken. It is refused where it could leave a block with objects that are destroyed.
 
+**Vectors** (`elements.sig`): those of `ext_vector_type` have elements with names (`.x`, `.xyz`, `.rgba`, `.s01`, `.lo`,
+`.hi`, `.even`, `.odd`). `__builtin_elementwise_` functions work on numbers and vectors, `__builtin_reduce_max` and `_min`
+on floating point too, where one that is no number loses; `__builtin_ordered_reduce_fadd` and
+`__builtin_reduce_assoc_fadd` add from the first element to the last.
+
+**`(int[]){1, 2}`** lives until the end of the whole expression as in Clang's C++, outside of functions as long as the program.
+
 Differences without an error at the place:
 
 - Access (`private`, `protected`) is not checked.
 - Two conversion function templates that fit alike are not ordered: the call is ambiguous.
-- `a != b` of two enumerations takes the operator of the language when the program has only `==` for them.
 - Names of constrained functions end in `Q` and a hash of the constraint's tokens, where other compilers write the
   expression: objects of this front end fit each other, but not those of Clang or GCC for these functions.
 - `C... Ts` and `C auto n` are taken as a whole when constraints are compared.
 - A constructor whose parameters need members of the class other than aliases gives no deduction guide.
 - Signatures of redeclared templates with long dependent expressions may not be seen to be the same.
-- `decltype((x))` in a lambda that copies `x` lacks a const.
 - `__PRETTY_FUNCTION__` is only the name.
 - Friend class templates are skipped; a friend with a qualified name does not see the class's parameters.
 - Two empty classes of one type can get the same address when one is in a virtual base.
 - An object that `return` has made is not destroyed when the destructor of a local variable throws afterwards.
 - The type of a handler is not checked against those before it, which may take everything.
-- Operands of an overloaded `=` are not evaluated from right to left.
+- In constants, operands of an overloaded `=` are not evaluated from right to left; in code they are.
 - A returned variable is moved, not made in its last place.
 - The key function of a class is chosen when its vtable is needed: a function that is declared inline outside
   of the class later in the file still counts.

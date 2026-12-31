@@ -47,7 +47,7 @@ pub const Attributes = struct {
     asm_name: Sym = none,
     /// Of `vector_size` the bytes, of `ext_vector_type` the elements, or the tree that says how many
     /// there are. `vectorType` carries it out where `takes_vector` is set.
-    vector: enum { none, bytes, elements, dependent } = .none,
+    vector: enum { none, bytes, elements, dependent, dependent_bytes } = .none,
     vector_n: u32 = 0,
     /// Of `mode`: the name of the machine's type.
     mode: Sym = none,
@@ -226,8 +226,7 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         p.next();
         const e = try exprs.constantExpression(p);
         if (p.isDependentTree(e)) {
-            if (!ext) return p.failAt(where, "vector_size with a number that depends on a template parameter is not supported yet", none);
-            a.vector = .dependent;
+            a.vector = if (ext) .dependent else .dependent_bytes;
             a.vector_n = e;
         } else {
             const size = try constant.unsigned(p, e);
@@ -410,9 +409,14 @@ pub fn vectorType(p: *Parser, a: *Attributes, given: Type, where: u32) Error!Typ
     a.vector = .none;
     const n = a.vector_n;
     var r: Type = undefined;
-    if (t.isDependent(ty) or how == .dependent) {
-        if (how == .bytes) return p.failAt(where, "vector_size of a type that depends on a template parameter is not supported yet", none);
-        r = if (how == .dependent) try t.vectorByExpr(ty, n, p.isOpen(n)) else try t.vector(ty, n, true);
+    if (how == .dependent_bytes or (how == .bytes and t.isDependent(ty))) {
+        // As many elements as fit: the size divided by theirs.
+        const size = if (how == .bytes) try exprs.integer(p, where, n, t.sizeType()) else n;
+        const each = try p.over(.sizeof_type, where, &.{}, .{ .op = .sizeof_type, .a = ty.raw(), .flags = .{ .dependent = true, .open_pack = t.node(ty).open_pack } });
+        const count = try p.over(.binary, where, &.{ size, each }, .{ .op = .binary, .sub = @backingInt(Kind.slash), .a = size, .b = each });
+        r = try t.vectorByExpr(ty, count, p.isOpen(count), false);
+    } else if (t.isDependent(ty) or how == .dependent) {
+        r = if (how == .dependent) try t.vectorByExpr(ty, n, p.isOpen(n), true) else try t.vector(ty, n, true);
     } else {
         const k = t.kind(ty);
         const possible = (t.isInteger(ty) and k != .bitint and (k != .bool or how == .elements)) or k == .float or k == .double or k == .float16;
@@ -1800,6 +1804,7 @@ pub fn functionEnd(p: *Parser, f: u32) Error!bool {
     const x = u.funcOf(f);
     if (p.eat(.equal)) {
         if (p.eat(.kw_default)) {
+            if (x.explicit_this and x.role == .operator and x.op == .equal) return p.failAt(u.decl(f).loc, "an assignment whose object is a parameter cannot be defaulted here yet: it is not supported", none);
             x.defaulted = true;
             u.decl(f).flags.defined = true;
             if (x.role == .operator and x.op != .equal) {
@@ -1945,9 +1950,7 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         if (class == none) return p.failAt(d.loc, "only member functions have an object as a parameter", none);
         if (s.virtual or (s.flags.static and p.detached == none)) return p.failAt(d.loc, "a function whose object is a parameter is not virtual or static", none);
         switch (role) {
-            .plain => {},
-            .operator => if (n.op == .equal) return p.failAt(d.loc, "an assignment whose object is a parameter is not supported yet", none),
-            .conversion => return p.failAt(d.loc, "a conversion whose object is a parameter is not supported yet", none),
+            .plain, .operator, .conversion => {},
             else => return p.failAt(d.loc, "this function cannot have its object as a parameter", none),
         }
     }

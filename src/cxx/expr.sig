@@ -21,6 +21,7 @@ const vectors = @import("vectors.sig");
 const builtins = @import("builtins.sig");
 const guides = @import("guides.sig");
 const stmts = @import("stmt.sig");
+const elements = @import("elements.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -241,7 +242,7 @@ fn readCast(p: *Parser) Error!u32 {
         p.greater_closes = m.half;
         if (p.at(.l_brace)) {
             // A compound literal of C: here the same as `T{...}`.
-            if (p.u.types.kind(t) == .array) return p.unsupported("compound literals of arrays are not supported");
+            if (p.u.types.kind(t) == .array and p.function == none and p.class == none and p.unevaluated == 0 and p.unbound == 0 and !p.u.types.isDependent(t)) return readPostfix(p, try elements.fileArray(p, t, where));
             return readPostfix(p, try construct(p, t, where));
         }
         if (beginsOperand(p)) {
@@ -347,6 +348,33 @@ fn inBrackets(p: *Parser) Error!u32 {
     p.greater_closes = false;
     defer p.greater_closes = saved;
     return readExpression(p);
+}
+
+/// C++23: what is between `[` and `]` when that is not one expression but none, several or a pack; a list
+/// then, and the `]` is read. Null, with nothing read, for one.
+fn manyInBrackets(p: *Parser) Error!?u32 {
+    const ts = p.u.tokens;
+    var depth: u32 = 0;
+    var i = p.pos;
+    const many = if (p.at(.r_square)) true else while (i < ts.len) : (i += 1) switch (ts[i].kind) {
+        .l_paren, .l_brace, .l_square => depth += 1,
+        .r_paren, .r_brace, .r_square => {
+            if (depth == 0) break false;
+            depth -= 1;
+        },
+        // A comma in `<...>` only looks like one: then the list has one element, and that is as good.
+        .comma, .ellipsis => if (depth == 0) break true,
+        .semi, .eof => break false,
+        else => {},
+    } else false;
+    if (!many) return null;
+    const mark = p.u.stack.len;
+    const saved = p.greater_closes;
+    p.greater_closes = false;
+    defer p.greater_closes = saved;
+    try expressionList(p, .r_square);
+    try p.expect(.r_square);
+    return try p.u.popList(mark);
 }
 
 /// `(T)` after sizeof and the like; null, with nothing read, for an expression.
@@ -531,6 +559,11 @@ fn readPostfix(p: *Parser, first: u32) Error!u32 {
                 // `requires C<T> [[nodiscard]] int f();`: two of them always begin attributes.
                 if (p.peek(1) == .l_square) return e;
                 p.next();
+                if (u.options.standard >= 23) if (try manyInBrackets(p)) |l| {
+                    const flags = p.isDependentTree(e);
+                    e = try p.over(.index, where, u.list(l), .{ .op = .index, .a = e, .c = l, .flags = .{ .dependent = flags, .open_pack = p.isOpen(e) } });
+                    continue;
+                };
                 const i = if (p.at(.l_brace)) try bracedList(p) else try inBrackets(p);
                 try p.expect(.r_square);
                 e = try p.over(.index, where, &.{ e, i }, .{ .op = .index, .a = e, .b = i });
@@ -577,6 +610,8 @@ fn readMember(p: *Parser, object: u32, arrow: bool, where: u32) Error!u32 {
     const class = u.classType(t);
     if (class) |c| {
         if (!u.classOf(c).complete and !u.classOf(c).being_defined) try template.complete(p, c, where);
+    } else if (p.at(.ident) and elements.hasNames(&u.types, t)) {
+        return elements.named(p, e, arrow, where);
     } else if (!p.at(.tilde) and p.peek(1) != .colon_colon) return p.fail("this object has no members");
     const n = try p.name(.{ .object = t });
     if (class == null) {

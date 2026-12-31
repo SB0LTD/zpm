@@ -1,0 +1,143 @@
+//! @zpm/cxx: programs that are compiled and run, as in run_test.sig: what Clang takes besides the
+//! standard, and corners of the language that the libraries do not need.
+
+const run_test = @import("run_test.sig");
+const runs = run_test.runs;
+const refused = run_test.refused;
+const runsAs = run_test.runsAs;
+
+test "operators of enumerations that only have one of a pair" {
+    try runs(
+        \\enum class E { a, b }; enum F { c, d };
+        \\int asked = 0;
+        \\bool operator==(E x, E y) { ++asked; return (int)x % 1 == (int)y % 1; }
+        \\bool operator==(F x, int y) { ++asked; return (int)x == y + 1; }
+        \\int main() {
+        \\  if (E::a != E::b || asked != 1) return 1;
+        \\  if (!(d == 0) || !(0 == d) || asked != 3) return 2;
+        \\  return d != 0 || 0 != d || asked != 5 ? 3 : 0;
+        \\}
+    , &.{});
+}
+
+test "an overloaded = has its right side first" {
+    try runs(
+        \\extern "C" void note(int);
+        \\struct S { int n; S &operator=(int k) { n = k; return *this; } S &operator+=(const S &o) { n += o.n; return *this; } };
+        \\struct T { int n; };
+        \\struct U { int n; }; U &operator-=(U &a, int k) { a.n -= k; return a; }
+        \\S s[2]; T t[2]; U u;
+        \\S &left(int k) { note(k); return s[0]; } int right(int k) { note(k); return k; }
+        \\T &plain(int k) { note(k); return t[k & 1]; } U &other(int k) { note(k); return u; }
+        \\int main() {
+        \\  left(2) = right(1);
+        \\  left(4) += (note(3), s[0]);
+        \\  t[1].n = 7; plain(6) = plain(5);
+        \\  other(8) -= right(7);
+        \\  int i = 0; S a[2] = {{5}, {6}}; a[i] = i++;
+        \\  return s[0].n == 2 && t[0].n == 7 && u.n == -7 && a[1].n == 0 && a[0].n == 5 ? 0 : 1;
+        \\}
+    , &.{ 1, 2, 3, 4, 5, 6, 7, 8 });
+}
+
+test "elements of vectors by their names" {
+    try runs(
+        \\typedef float f4 __attribute__((ext_vector_type(4)));
+        \\typedef int i2 __attribute__((ext_vector_type(2)));
+        \\int calls = 0;
+        \\f4 made() { ++calls; return f4{1, 2, 3, 4}; }
+        \\int main() {
+        \\  f4 v = {1, 2, 3, 4}; f4 *p = &v;
+        \\  v.x = 9; p->w += 1; v.s1 = 7;
+        \\  if (v[0] != 9 || v[3] != 5 || v.y != 7 || v.b != 3) return 1;
+        \\  auto r = v.wzyx; auto lo = v.lo; auto odd = p->odd;
+        \\  if (r.x != 5 || r.y != 3 || r.z != 7 || r.w != 9 || lo.x != 9 || lo.y != 7 || odd.x != 7 || odd.y != 5) return 2;
+        \\  if (made().xy.y != 2 || made().z != 3 || calls != 2 || sizeof(v.xy) != 8) return 3;
+        \\  i2 n = {3, 4}; int &e = n.y; e = 8;
+        \\  return n.x + n.s1 == 11 ? 0 : 4;
+        \\}
+    , &.{});
+    try refused("typedef int i2 __attribute__((ext_vector_type(2))); int main() { i2 a = {1, 2}; return a.z; }", "no element 'z'");
+    try refused("typedef int i2 __attribute__((vector_size(8))); int main() { i2 a = {1, 2}; return a.x; }", "no members");
+}
+
+test "functions for the elements of vectors" {
+    try runs(
+        \\typedef float f4 __attribute__((ext_vector_type(4)));
+        \\typedef int i4 __attribute__((ext_vector_type(4)));
+        \\int main() {
+        \\  f4 a = {1, -2, 3, __builtin_nanf("")}, b = {4, -5, 2, 6};
+        \\  f4 m = __builtin_elementwise_max(a, b), n = __builtin_elementwise_min(a, b);
+        \\  if (m.x != 4 || m.y != -2 || m.z != 3 || m.w != 6 || n.x != 1 || n.y != -5 || n.w != 6) return 1;
+        \\  if (__builtin_reduce_max(b) != 6 || __builtin_reduce_min(b) != -5 || __builtin_reduce_max(a) != 3) return 2;
+        \\  i4 c = {3, -4, 0, 7}; i4 d = __builtin_elementwise_abs(c); i4 q = __builtin_elementwise_popcount(c);
+        \\  if (d.y != 4 || d.w != 7 || q.x != 2 || q.y != 30) return 3;
+        \\  if (__builtin_elementwise_max(2, 5) != 5 || __builtin_ordered_reduce_fadd(b, 1.0f) != 8) return 4;
+        \\  return 0;
+        \\}
+    , &.{});
+    try refused("typedef float f4 __attribute__((ext_vector_type(4))); int main() { f4 a = {1}; return __builtin_reduce_xor(a) != 0; }", "integers");
+}
+
+test "vector_size of what a template is given" {
+    try runs(
+        \\template <class T, int N> struct pack { typedef T type __attribute__((vector_size(N * sizeof(T)))); type v; };
+        \\template <class T> using wide __attribute__((vector_size(16))) = T;
+        \\template <class T> T first(T x __attribute__((vector_size(16)))) { return x[0]; }
+        \\template <class T, int N> int count(typename pack<T, N>::type x) { return sizeof x / sizeof(T); }
+        \\int main() {
+        \\  pack<int, 4> p = {{1, 2, 3, 4}}; wide<double> d = {1, 2}; wide<float> f = {5, 6, 7, 8};
+        \\  return p.v[3] == 4 && d[1] == 2 && first<float>(f) == 5 && count<int, 4>(p.v) == 4 ? 0 : 1;
+        \\}
+    , &.{});
+}
+
+test "arrays in the middle of an expression" {
+    try runs(
+        \\int sum(const int *p, int n) { int s = 0; for (int i = 0; i != n; ++i) s += p[i]; return s; }
+        \\const char *const *names = (const char *const[]){"ab", "cd"};
+        \\int *table = (int[3]){4, 5};
+        \\int total(const char *s) { int n = 0; while (*s) n += *s++; return n; }
+        \\using three = int[3];
+        \\int main() {
+        \\  if (sum((int[]){1, 2, 3}, 3) != 6 || sum(three{4, 5}, 3) != 9 || (int[]){7, 8}[1] != 8) return 1;
+        \\  if (sizeof((int[]){1, 2, 3}) != 12 || names[1][0] != 'c' || table[1] != 5 || table[2] != 0) return 2;
+        \\  table[2] = 6;
+        \\  return total((char[]){"abc"}) == 'a' + 'b' + 'c' && table[2] == 6 ? 0 : 3;
+        \\}
+    , &.{});
+}
+
+test "functions whose object is a parameter" {
+    try runsAs(23,
+        \\struct A {
+        \\  int n;
+        \\  operator int(this const A &a) { return a.n; }
+        \\  A &operator=(this A &a, const A &b) { a.n = b.n + 1; return a; }
+        \\  A &operator=(this A &a, int k) { a.n = k; return a; }
+        \\};
+        \\int main() { A a{1}, b{5}; a = b; int n = a; b = 9; return n == 6 && b + 1 == 10 ? 0 : 1; }
+    , &.{});
+}
+
+test "several numbers in brackets" {
+    try runsAs(23,
+        \\struct M { int a[2][3]; int &operator[](int i, int j) { return a[i][j]; } int operator[]() { return 42; } int operator[](int i) { return a[i][0]; } };
+        \\template <class... I> int at(M &m, I... i) { return m[i...]; }
+        \\int main() { M m = {{{1, 2, 3}, {4, 5, 6}}}; m[1, 2] += 10; int p[2] = {3, 4};
+        \\  return m[1, 2] == 16 && m[] == 42 && m[1] == 4 && at(m, 0, 1) == 2 && at(m) == 42 && p[1] == 4 ? 0 : 1; }
+    , &.{});
+}
+
+test "the type of a name in a lambda that copies it" {
+    try runs(
+        \\template <class A, class B> constexpr bool same = false; template <class A> constexpr bool same<A, A> = true;
+        \\int main() {
+        \\  int x = 1, y = 2;
+        \\  auto f = [x, &y] { static_assert(same<decltype((x)), const int &> && same<decltype(x), int> && same<decltype((y)), int &>); return x + y; };
+        \\  auto g = [=]() mutable { static_assert(same<decltype((x)), int &>); return x; };
+        \\  auto h = [=] { static_assert(same<decltype((x)), const int &>); return x; };
+        \\  return f() + g() + h() - 5;
+        \\}
+    , &.{});
+}

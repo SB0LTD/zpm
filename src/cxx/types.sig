@@ -313,8 +313,8 @@ pub const Types = struct {
         return s.intern(.{ .kind = .vector, .flags = .{ .unsigned = ext }, .a = of.bare(), .b = count, .dependent = n.dependent, .open_pack = n.open_pack });
     }
     /// An ext vector whose count depends on a template parameter.
-    pub fn vectorByExpr(s: *Types, of: Type, expr: u32, open_pack: bool) Error!Type {
-        return s.intern(.{ .kind = .vector, .flags = .{ .unsigned = true, .by_expr = true }, .a = of.bare(), .b = expr, .dependent = true, .open_pack = open_pack or s.node(of).open_pack });
+    pub fn vectorByExpr(s: *Types, of: Type, expr: u32, open_pack: bool, ext: bool) Error!Type {
+        return s.intern(.{ .kind = .vector, .flags = .{ .unsigned = ext, .by_expr = true }, .a = of.bare(), .b = expr, .dependent = true, .open_pack = open_pack or s.node(of).open_pack });
     }
     pub fn isExt(s: *const Types, t: Type) bool {
         return s.kind(t) == .vector and s.node(t).flags.unsigned;

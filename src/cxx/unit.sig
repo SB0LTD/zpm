@@ -546,7 +546,8 @@ pub const TreeFlags = packed struct(u8) {
     open_pack: bool = false,
     /// `b` is a list of declarations.
     set: bool = false,
-    /// constexpr if; `::new`; `delete[]`; a string's prefix is kept in `sub`.
+    /// constexpr if; `::new`; `delete[]`; a string's prefix is kept in `sub`; a call that is an
+    /// overloaded `=` or `+=`: its operands are computed from right to left.
     alt: bool = false,
     qualified: bool = false,
     /// Its type and conversions are settled.

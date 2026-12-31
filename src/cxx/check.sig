@@ -35,6 +35,8 @@ const guides = @import("guides.sig");
 const dealloc = @import("dealloc.sig");
 const comparisons = @import("compare.sig");
 const coroutines = @import("coroutine.sig");
+const elements = @import("elements.sig");
+const lambdas = @import("lambda.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -207,9 +209,14 @@ fn settleKids(p: *Parser, x: *const Tree) Error!void {
             try settle(p, x.a);
         },
         .type_id => if (x.b != none) try settle(p, x.a),
-        .binary, .assign, .index => {
+        .binary, .assign => {
             try settle(p, x.a);
             try settle(p, x.b);
+        },
+        .index => {
+            try settle(p, x.a);
+            try settle(p, x.b);
+            if (x.c != none) try settleList(p, x.c);
         },
         .conditional => {
             try settle(p, x.a);
@@ -673,7 +680,8 @@ pub fn operator(p: *Parser, x: *const Tree, k: Kind, args: []const u32) Error!?T
         const plain = try ownOperator(p, k, args);
         switch (try convert_.choose(p, .{ .candidates = all, .members = from_class, .args = args, .where = x.loc, .builtin = convs, .builtins = @intFromBool(plain) })) {
             .none => {},
-            .builtin => return null,
+            // A program's `==` may still be better for `!=`: `rewritten` asks with that name.
+            .builtin => {},
             .ambiguous => return p.failAt(x.loc, "more than one operator{s} fits", try u.symbols.intern(spelled)),
             .decl => |f| {
                 if (u.memberOf(f) != null) return try takeOperator(p, args[0], f, args[1..], x.loc);
@@ -741,7 +749,9 @@ pub fn rewritten(p: *Parser, x: *const Tree, k: Kind, args: []const u32) Error!?
     if (u.options.standard < 20 or args.len != 2 or x.value == 1) return null;
     const a = u.tree(args[0]).ty;
     const b = u.tree(args[1]).ty;
-    if (u.types.kind(a) != .record and u.types.kind(b) != .record) return null;
+    var overloadable = false;
+    for ([_]Type{ a, b }) |ty| overloadable = overloadable or u.types.kind(ty) == .record or u.types.kind(ty) == .enum_;
+    if (!overloadable) return null;
     // `value` keeps the second try from trying again.
     var y = x.*;
     y.value = 1;
@@ -939,7 +949,12 @@ fn assign(p: *Parser, x: *const Tree) Error!Tree {
     const k: Kind = @fromBackingInt(x.sub);
     var y = x.*;
     const left = u.tree(x.a).*;
-    if (try operator(p, x, k, &.{ x.a, x.b })) |c| return c;
+    if (try operator(p, x, k, &.{ x.a, x.b })) |c| {
+        // What stands on the right is computed first.
+        y = c;
+        if (y.op == .call) y.flags.alt = true;
+        return y;
+    }
     if (t.kind(left.ty) == .record) return p.failAt(x.loc, "the class has no assignment for this", none);
     try mustChange(p, x.a);
     y.ty = left.ty;
@@ -1065,6 +1080,20 @@ fn matching(p: *Parser, e: u32, other: *const Tree, form: unit.Category) Error!?
 fn index(p: *Parser, x: *const Tree) Error!Tree {
     const u = p.u;
     const t = &u.types;
+    if (x.c != none) {
+        // C++23: any number of them.
+        var args: [33]u32 = undefined;
+        const n = u.list(x.c).len;
+        if (n >= args.len) return error.NoSpace;
+        args[0] = x.a;
+        @memcpy(args[1..][0..n], u.list(x.c));
+        if (try operator(p, x, .l_square, args[0 .. n + 1])) |c| return c;
+        if (n != 1) return p.failAt(x.loc, "'[]' needs one number here", none);
+        var y = x.*;
+        y.b = args[1];
+        y.c = none;
+        return index(p, &y);
+    }
     if (try operator(p, x, .l_square, &.{ x.a, x.b })) |c| return c;
     if (t.kind(u.tree(x.a).ty) == .vector) return vectors.index(p, x);
     var a = try plainOperand(p, x.a, &.{ .pointer, .integral }, x.loc);
@@ -1226,6 +1255,7 @@ fn callByName(p: *Parser, x: *const Tree, f: *const Tree, args: []const u32, bar
     if (u.stack.len == mark) {
         if (std.meta.stringToEnum(features.Builtin, u.text(f.c))) |b| return builtin(p, x, b, args);
         if (try builtins.libraryCall(p, x, f.c, args)) |y| return y;
+        if (try elements.call(p, x, f.c, args)) |y| return y;
         return p.failAt(f.loc, "'{s}' is not declared", f.c);
     }
     const d = try convert_.resolve(p, .{ .candidates = u.stack.from(mark), .explicit_args = f.b, .args = args, .where = x.loc }, f.c);
@@ -1591,6 +1621,7 @@ fn construct(p: *Parser, x: *const Tree) Error!Tree {
         y.b = try u.makeList(&.{});
         return y;
     }
+    if (x.flags.braces and t.kind(ty) == .array) return elements.array(p, ty, x.b, x.loc);
     if (args.len == 0) {
         const e = try convert_.zero(p, ty, x.loc);
         return if (vectors.isWide(t, ty)) vectors.whole(e, ty, x.loc) else u.tree(e).*;
@@ -1942,6 +1973,9 @@ pub fn decltypeOf(p: *Parser, i: u32, paren: bool) Error!Type {
     const y = u.tree(e).*;
     if (t.kind(y.ty) == .overloaded or t.kind(y.ty) == .bound_member) return p.failAt(y.loc, "it is not clear which function is meant", none);
     if (!paren and y.op == .name and u.decl(y.a).kind == .function) return y.ty;
+    var inner = e;
+    while (u.tree(inner).op == .paren) inner = u.tree(inner).a;
+    if (u.tree(inner).op == .name) if (try lambdas.typeInside(p, u.tree(inner).a)) |ty| return t.lref(ty);
     return switch (y.category) {
         .lvalue => t.lref(y.ty),
         .xvalue => t.rref(y.ty),

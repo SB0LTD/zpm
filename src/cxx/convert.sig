@@ -427,7 +427,7 @@ fn userDefined(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
         for (0..u.stack.len - mark) |i| {
             const f = u.stack.items[mark + i];
             if (u.funcOf(f).explicit and !how.explicit) continue;
-            const object = try objectConv(p, f, u.tree(e), false);
+            const object = if (u.funcOf(f).explicit_this) try sequence(p, e, u.types.params_of(u.decl(f).ty)[0], .{ .user = false }) else try objectConv(p, f, u.tree(e), false);
             if (!object.good()) continue;
             const r = t.node(u.decl(f).ty).a;
             const after = try resultTo(p, r, to, where);

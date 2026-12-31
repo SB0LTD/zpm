@@ -104,6 +104,7 @@ test {
     _ = constraints;
     _ = bindings;
     _ = vectors;
+    _ = @import("elements.sig");
     _ = inline_asm;
     _ = coroutine;
     _ = gen_coroutine;
@@ -111,4 +112,5 @@ test {
     _ = @import("parse_test.sig");
     _ = @import("run_test.sig");
     _ = @import("run2_test.sig");
+    _ = @import("gaps_test.sig");
 }

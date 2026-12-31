@@ -4,8 +4,8 @@
 //! Both are values that stay in memory (`Rep.mem`). Vectors are worked on element by element; the
 //! optimizer joins what it can. An ext vector of bool is a mask: one bit for each element.
 //!
-//! Not done, with an error at its place: `a ?: b` with a vector and elements named `.xyzw`. In
-//! constants wide.sig computes them.
+//! Not done, with an error at its place: `a ?: b` with a vector. In constants wide.sig computes them.
+//! Elements with names (`.xyzw`) are in elements.sig.
 
 const opt = @import("opt");
 const base = @import("base.sig");
@@ -18,6 +18,7 @@ const constant = @import("constant.sig");
 const convert_ = @import("convert.sig");
 const checks = @import("check.sig");
 const lower = @import("lower.sig");
+const elements = @import("elements.sig");
 const gen_expr = @import("gen_expr.sig");
 
 const V = opt.ir.V;
@@ -381,7 +382,10 @@ pub fn builtin(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u3
     const ty = u.tree(v).ty;
     if (t.kind(ty) != .vector) return p.failAt(x.loc, "this built-in function takes a vector", none);
     const of = t.node(ty).a;
-    if (t.isFloat(of)) return p.failAt(x.loc, "this built-in function is not supported yet for floating point numbers", none);
+    if (t.isFloat(of)) switch (b) {
+        .__builtin_reduce_max, .__builtin_reduce_min => return elements.extreme(p, v, b == .__builtin_reduce_max, x.loc),
+        else => return p.failAt(x.loc, "this built-in function takes a vector of integers", none),
+    };
     if (t.kind(of) == .bool) switch (b) {
         .__builtin_reduce_and, .__builtin_reduce_or, .__builtin_reduce_xor => {},
         else => return p.failAt(x.loc, "this built-in function is not for vectors of bool", none),

@@ -347,6 +347,30 @@ pub fn libraryFunction(full: []const u8) ?LibraryFunction {
     return null;
 }
 
+/// A function that elements.sig knows: for numbers, or for vectors element by element.
+pub const Elementwise = struct {
+    /// Behind `__builtin_elementwise_`.
+    name: []const u8,
+    args: usize,
+    /// It adds the elements of its first argument to the second.
+    sums: bool = false,
+};
+const elementwise_names = [_][]const u8{
+    "abs popcount ceil floor trunc round roundeven rint nearbyint sqrt sin cos tan asin acos atan sinh cosh tanh exp exp2 log log2 log10",
+    "max min pow atan2 fmod copysign",
+    "fma",
+};
+
+pub fn elementwise(full: []const u8) ?Elementwise {
+    if (std.mem.eql(u8, full, "__builtin_ordered_reduce_fadd") or std.mem.eql(u8, full, "__builtin_reduce_assoc_fadd")) return .{ .name = full, .args = 2, .sums = true };
+    const name = std.mem.cutPrefix(u8, full, "__builtin_elementwise_") orelse return null;
+    for (elementwise_names, 1..) |list, n| {
+        var words = std.mem.tokenizeScalar(u8, list, ' ');
+        while (words.next()) |w| if (std.mem.eql(u8, w, name)) return .{ .name = w, .args = n };
+    }
+    return null;
+}
+
 /// Keywords that `__has_builtin` knows as well.
 const keyword_builtins = [_][]const u8{ "__builtin_bit_cast", "__builtin_convertvector", "__builtin_offsetof", "__builtin_va_arg" };
 
@@ -354,7 +378,7 @@ pub fn hasBuiltin(name: []const u8) bool {
     for (std.enums.values(Trait)) |t| if (std.mem.eql(u8, @tagName(t), name)) return true;
     for (std.enums.values(Builtin)) |t| if (std.mem.eql(u8, @tagName(t), name)) return true;
     for (keyword_builtins) |k| if (std.mem.eql(u8, k, name)) return true;
-    if (libraryFunction(name) != null) return true;
+    if (libraryFunction(name) != null or elementwise(name) != null) return true;
     return false;
 }
 
