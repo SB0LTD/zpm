@@ -906,6 +906,8 @@ const Asm = struct {
             std.debug.print("a jump to nowhere, or something is left on the x87 stack: {s}\n", .{text});
             return error.Unsupported;
         }
+        // The text may use the frame pointer if it gives that its value back.
+        if (!m.arm and x.gp[5] == 0xdead_beef_dead_beef) x.wrote_gp &= ~@as(u32, 1 << 5);
         if (x.wrote_gp & ~info.gp_clobber != 0 or x.wrote_v & ~info.sse_clobber != 0) {
             std.debug.print("a register is written that the code does not name: {s}\n", .{text});
             return error.BadRegister;
@@ -2364,7 +2366,7 @@ test "asm that chooses, and registers with a meaning of their own" {
     try runsOn(
         \\long long all(long long a) {
         \\  register long long p asm("rbp") = a; long long r, q;
-        \\  asm("leaq (%%rdi,%%rsi), %%rax; addq %%rdx, %%rax; addq %%rcx, %%rax; addq %%rbx, %%rax; addq %%rbp, %%rax; movq $0, %%rbp"
+        \\  asm("movq %%rdi, %%rax; addq %%rsi, %%rax; addq %%rdx, %%rax; addq %%rcx, %%rax; addq %%rbx, %%rax; addq %%rbp, %%rax; movq $0, %%rbp"
         \\    : "=a"(r) : "D"(1ll), "S"(2ll), "d"(3ll), "c"(4ll), "b"(5ll), "r"(p) : "r8", "r9", "r11", "r12", "r13", "r14", "r15");
         \\  asm("addq $7, %0" : "+r"(p));
         \\  asm("movq $3, %%rbp; movq %%rbp, %0" : "=r"(q) : : "rbp");
