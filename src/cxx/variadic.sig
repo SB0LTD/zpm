@@ -258,7 +258,7 @@ pub fn save(l: *Lower, s: *const cabi.State) lower.Error!void {
                 const v = try l.add(.{ .op = .param, .ty = .i64, .aux = Loc.gp(r) });
                 try l.store(.i64, at(try l.slotRef(l.va.area), @intCast(8 * i)), v, true);
             };
-            for (0..8) |i| if (i >= s.sse) {
+            if (!l.m.o.general_only) for (0..8) |i| if (i >= s.sse) {
                 const v = try l.add(.{ .op = .param, .ty = .v2i64, .aux = Loc.sse(@intCast(i)) });
                 try l.store(.v2i64, at(try l.slotRef(l.va.area), floats + @as(i64, @intCast(16 * i))), v, true);
             };
@@ -318,7 +318,8 @@ fn start(l: *Lower, i: u32, e: u32) lower.Error!void {
             try l.store(.i64, at(p, 8), try l.binc(.add, .i64, area, 64), false);
             try l.store(.i64, at(p, 16), try l.binc(.add, .i64, area, 64 + 128), false);
             try l.store(.i32, at(p, 24), try l.con(.i32, -8 * (8 - @as(i64, @min(8, va.gp)))), false);
-            try l.store(.i32, at(p, 28), try l.con(.i32, -16 * (8 - @as(i64, @min(8, va.sse)))), false);
+            // None of the others was stored where they may not be used.
+            try l.store(.i32, at(p, 28), try l.con(.i32, if (l.m.o.general_only) 0 else -16 * (8 - @as(i64, @min(8, va.sse)))), false);
         },
         .ppc32 => {
             // How many registers are used up.
@@ -348,6 +349,7 @@ pub fn next(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
         const from = (try l.place(x.a)).ref;
         if (t.size == 0) return if (l.repOf(ty) == .mem) .{ .at = try l.temp(1, 1) } else .none;
         var w: cabi.State = .init(.win64, true);
+        w.soft = l.m.o.soft;
         const by_ref = w.arg(t, true).kind == .pointer;
         const here = try l.load(.i64, from, false);
         try l.store(.i64, from, try l.binc(.add, .i64, here, 8), false);
