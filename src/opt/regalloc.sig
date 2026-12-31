@@ -700,9 +700,10 @@ pub fn For(comptime T: type) type {
 
         /// Whether a block that hands `v` on makes so many constants at its end that one more could
         /// find no register: this one waits in memory then, where the copies read it.
-        fn crowded(f: *const Func, short: []const bool, v: V, uses: anytype) bool {
+        fn crowded(f: *const Func, short: []const bool, renamed: []const V, v: V, uses: anytype) bool {
             var many = false;
-            for (uses) |u| {
+            for (uses) |use| {
+                const u: @TypeOf(use) = .{ .v = if (renamed[use.v] != none) renamed[use.v] else use.v, .k = use.k };
                 if (T.isDirect(f, u.v, u.k)) return false;
                 if (f.insts[u.v].op != .phi) continue;
                 var n: u32 = 0;
@@ -717,7 +718,7 @@ pub fn For(comptime T: type) type {
         /// `v` moves to the stack: written once where it is made, read into a short range at each use.
         fn spill(f: *Func, slot: []u32, short: []bool, renamed: []V, v: V, uses: anytype) Error!void {
             const ty = f.insts[v].ty;
-            const again = (f.insts[v].op == .iconst or f.insts[v].op == .sym) and !crowded(f, short, v, uses);
+            const again = (f.insts[v].op == .iconst or f.insts[v].op == .sym) and !crowded(f, short, renamed, v, uses);
             if (!again) {
                 const size = @max(ty.size(), f.ptr.size());
                 slot[v] = try f.newSlot(size, @intCast(@ctz(size)));
