@@ -1300,3 +1300,22 @@ test "captured arrays and packs, throwing by moving, literals of C" {
         \\  P p = (P){4, 5}; int s = 0; for (int v : a) s += v; return f(1) == 2 && y == 2 && z == 3 && x == 1 && got == 7 && sum(1, 2, 3) == 9 && p.b == 5 && s == 13 ? 0 : 1; }
     , &.{});
 }
+
+test "arithmetic with 16-bit floats" {
+    try runs(
+        \\typedef __UINT16_TYPE__ u16;
+        \\static u16 bits(_Float16 x) { u16 r; __builtin_memcpy(&r, &x, 2); return r; }
+        \\static _Float16 of(u16 x) { _Float16 r; __builtin_memcpy(&r, &x, 2); return r; }
+        \\int main() {
+        \\  volatile float one = 1, third = 3, big = 65520, tiny = 2.98023223876953125e-8f; volatile double d = 1.00048828125000001;
+        \\  _Float16 a = one, b = third;
+        \\  if (bits(a) != 0x3c00 || bits(a / b) != 0x3555 || bits(-a) != 0xbc00) return 1;
+        \\  // Halfway goes to the even one; the double lies above the middle and rounds up only once.
+        \\  if (bits((_Float16)d) != 0x3c01 || bits((_Float16)(float)1.00048828125f) != 0x3c00) return 2;
+        \\  if (bits((_Float16)big) != 0x7c00 || bits((_Float16)tiny) != 0 || bits((_Float16)(tiny * 1.5f)) != 1) return 3;
+        \\  for (int i = 0; i < 0x7c00; i++) { float f = of(i); if (bits((_Float16)f) != i || bits((_Float16)(double)-f) != (i | 0x8000)) return 4; }
+        \\  a += b; a++; if ((int)a != 5 || !(a > b) || (a == b)) return 5;
+        \\  return (float)of(0x0001) == 5.9604644775390625e-8f ? 0 : 6;
+        \\}
+    , &.{});
+}
