@@ -9,7 +9,10 @@ const sel = @import("select.sig");
 const simplify = @import("simplify.sig");
 const ra = @import("regalloc.sig");
 const emit = @import("emit.sig");
+const variables = @import("variables.sig");
+const placement = @import("placement.sig");
 pub const as = @import("arm64_asm.sig");
+pub const vector = @import("arm64_vector.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
 const Error = ir.Error;
@@ -82,6 +85,10 @@ pub const Target = struct {
     pub fn costly(_: usize) bool {
         return false;
     }
+    /// DWARF's number of a register.
+    pub fn dwarf(g: u8) u16 {
+        return if (g < as.vec) g else @as(u16, g) - as.vec + 64;
+    }
     /// Operands read after the result's register has been written.
     pub fn isLate(f: *const Func, v: V, k: u32, _: Conf) bool {
         const i = &f.insts[v];
@@ -89,6 +96,7 @@ pub const Target = struct {
             .swap, .fetchadd, .cas => true,
             .fma, .fmin, .fmax => i.ty.isVec() and k <= 1,
             .blend => k >= 1,
+            .machine => k >= 1 and vector.isTied(i.imm),
             else => false,
         };
     }
@@ -116,6 +124,7 @@ pub const Target = struct {
                     .copy, .trunc, .zext, .bitcast, .blend => i.a,
                     .cas => i.c,
                     .fma => if (i.ty.isVec()) i.c else continue,
+                    .machine => if (vector.isTied(i.imm)) i.a else continue,
                     .memcpy, .memmove, .memset => return error.Unsupported,
                     else => continue,
                 };
@@ -697,19 +706,40 @@ fn E(comptime Sink: type) type {
         small: bool,
         /// The last memory access, which the next may join, or an addition to an address.
         wait: ?M = null,
+        cursor: variables.Cursor = .{},
+        /// Points that come behind that access, whatever it becomes: nobody shall get other code
+        /// because of them.
+        first_held: u32 = 0,
+        held: u32 = 0,
 
+        pub fn point(e: *Self, n: u32, less: bool) !void {
+            if (comptime !variables.knowsPoints(Sink)) return;
+            // A call never waits, so `less` does not matter for what is held.
+            if (e.wait == null) return e.sink.point(n, less);
+            if (e.held == 0) e.first_held = n;
+            e.held += 1;
+        }
+        fn release(e: *Self) !void {
+            const n = e.held;
+            e.held = 0;
+            if (comptime !variables.knowsPoints(Sink)) return;
+            for (0..n) |k| try e.sink.point(e.first_held + @as(u32, @intCast(k)), false);
+        }
         fn put(e: *Self, m0: M) !void {
             var m = m0;
             m.loc = e.loc;
             try e.sink.inst(m);
+            try e.release();
         }
         fn rest(e: *Self) !void {
             if (e.wait) |m| {
                 e.wait = null;
                 try e.sink.inst(m);
+                try e.release();
             }
         }
         fn out(e: *Self, m: M) !void {
+            try e.cursor.out(e);
             const alone = (m.op == .ldr or m.op == .str) and m.b == zr and !m.fixed and m.ty.size() >= 4 and @rem(m.imm, m.ty.size()) == 0;
             // One instruction can do this and an access through `d`.
             const step = (m.op == .add_imm or m.op == .sub_imm) and m.ty == .i64 and m.d == m.a and m.d != sp and m.shift == 0 and m.imm < 256;
@@ -1227,13 +1257,44 @@ fn E(comptime Sink: type) type {
                     try e.copy(ty, d, try e.reg(i.a));
                     try e.out(.{ .op = .bsl, .ty = ty, .d = d, .a = b, .b = c });
                 },
+                .machine => {
+                    if (!vector.known(i.imm)) return error.Unsupported;
+                    var x: [3]u8 = @splat(zr);
+                    for ([_]V{ i.a, i.b, i.c }, &x) |o, *g| g.* = try e.reg(o);
+                    if (vector.isTied(i.imm)) {
+                        if (x[1] == d or (i.c != none and x[2] == d)) return error.Unsupported;
+                        try e.copy(ty, d, x[0]);
+                        x[0] = d;
+                    }
+                    try e.out(.{ .op = .machine, .ty = ty, .d = d, .a = x[0], .b = x[1], .c = x[2], .imm = i.imm, .shift = i.scale });
+                },
+                .bits => {
+                    var a = try e.reg(i.a);
+                    if (i.imm != 0) {
+                        try e.out(.{ .op = .shrn4, .ty = .v8i16, .d = v0, .a = a });
+                        return e.out(.{ .op = .umov, .ty = .v2i64, .d = d, .a = v0 });
+                    }
+                    // As bytes, each with a bit of its own, whose sums are the two bytes wanted.
+                    var t = i.from;
+                    while (t.elem().size() > 1) {
+                        const e2: Ty = Ty.int(t.elem().size() / 2);
+                        try e.out(.{ .op = .xtn, .ty = Ty.vec(Ty.int(t.elem().size()), 16), .d = v0, .a = a });
+                        a = v0;
+                        t = Ty.vec(e2, 16);
+                    }
+                    try e.movImm(d, .i64, @bitCast(@as(u64, 0x8040_2010_0804_0201)));
+                    try e.out(.{ .op = .dup, .ty = .v2i64, .d = v1, .a = d });
+                    try e.out(.{ .op = .vand, .ty = .v16i8, .d = v0, .a = a, .b = v1 });
+                    for (0..3) |_| try e.out(.{ .op = .vaddp, .ty = .v16i8, .d = v0, .a = v0, .b = v0 });
+                    try e.out(.{ .op = .umov, .ty = .v8i16, .d = d, .a = v0 });
+                },
                 .fma => {
                     const a = try e.reg(i.a);
                     const b = try e.reg(i.b);
                     const c = try e.reg(i.c);
-                    if (!ty.isVec()) return e.out(.{ .op = .fmadd, .ty = ty, .d = d, .a = a, .b = b, .c = c });
-                    try e.copy(ty, d, c);
-                    try e.out(.{ .op = .fmla, .ty = ty, .d = d, .a = a, .b = b });
+                    if (!ty.isVec()) return e.out(.{ .op = .fmadd, .ty = ty, .d = d, .a = a, .b = b, .c = c, .imm = i.imm });
+                    if (i.imm & 2 != 0) try e.out(.{ .op = .fneg, .ty = ty, .d = d, .a = c }) else try e.copy(ty, d, c);
+                    try e.out(.{ .op = .fmla, .ty = ty, .d = d, .a = a, .b = b, .imm = i.imm & 1 });
                 },
                 .fneg, .fabs, .fsqrt, .fround => try e.out(.{ .op = switch (i.op) {
                     .fneg => .fneg,
@@ -1279,8 +1340,10 @@ fn E(comptime Sink: type) type {
                 .bitcast => {
                     const a = try e.reg(i.a);
                     if (ty.isSse() == i.from.isSse()) return e.copy(ty, d, a);
-                    if (ty.isVec() or i.from.isVec() or ty.size() < 4) return error.Unsupported;
-                    try e.out(.{ .op = if (ty.isSse()) .fmov_to else .fmov_from, .ty = Ty.int(ty.size()), .d = d, .a = a });
+                    // The lower bytes, where one of them is a whole vector.
+                    const n = @min(ty.size(), i.from.size());
+                    if (n != 4 and n != 8) return error.Unsupported;
+                    try e.out(.{ .op = if (ty.isSse()) .fmov_to else .fmov_from, .ty = Ty.int(n), .d = d, .a = a });
                 },
                 .sitofp => {
                     if (i.from != .i32 and i.from != .i64) return error.Unsupported;
@@ -1291,6 +1354,14 @@ fn E(comptime Sink: type) type {
                 .splat => {
                     const a = try e.reg(i.a);
                     try e.out(.{ .op = if (a < vec) .dup else .dup_lane, .ty = ty, .d = d, .a = a });
+                },
+                .lengthen => {
+                    var a = try e.reg(i.a);
+                    var n = i.from.size() * 2;
+                    while (n <= ty.elem().size()) : (n *= 2) {
+                        try e.out(.{ .op = if (i.imm != 0) .vsshll else .vushll, .ty = Ty.vec(Ty.int(n), 16), .d = d, .a = a });
+                        a = d;
+                    }
                 },
                 .extract => {
                     const a = try e.reg(i.a);
@@ -1386,6 +1457,8 @@ fn E(comptime Sink: type) type {
 }
 
 pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anytype) !void {
+    const placed = try placement.order(f, s);
+    variables.locate(Target, f, s, r, placed);
     const mark = s.pos;
     defer s.pos = mark;
     const lay = try emit.layout(f, r);
@@ -1407,7 +1480,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
             const i = &f.insts[v];
-            count += if (i.op == .call or i.op == .ret) 24 else if (i.op == .table) 2 * f.entries(v).len + 8 else 1;
+            count += if (i.op == .call or i.op == .ret) 24 else if (i.op == .table) 2 * f.entries(v).len + 8 else if (i.op == .bits) 12 else 1;
             if (i.op == .frame or (i.op == .param and @as(ir.Loc, @bitCast(i.aux)).kind == .stack)) record = true;
             if (i.op == .ret and i.imm != 0) {
                 // An indirect target passes through the link register.
@@ -1438,9 +1511,10 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     const fwd = try emit.forward(f, s, &e);
     f.slots_at = if (conf.dynamic) .{ .reg = fp, .off = -@as(i64, e.size) - e.saved_size } else .{ .reg = sp };
     f.frame_at = if (record) .{ .reg = fp } else .{};
+    f.built = .{ .size = @as(u32, if (record) 16 else 0) + @as(u32, if (conf.varargs) 64 else 0) + e.saved_size + e.size, .saved = 8 * @as(u32, @intCast(n)) };
     const pads: []const bool = if (conf.landing) try emit.landingPads(f, s) else &.{};
     try e.enter();
-    for (f.rpo[0..f.nr], 0..) |b, k| {
+    for (placed, 0..) |b, k| {
         if (fwd[b] != b) continue;
         try e.rest();
         try sink.label(b);
@@ -1461,7 +1535,9 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         const guarded = f.guarded(b);
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
-            if (f.insts[v].loc != 0) e.loc = f.insts[v].loc;
+            const loc = f.placeOf(f.insts[v].loc);
+            if (loc != 0) e.loc = loc;
+            try e.cursor.begin(&e, v);
             if (v == guarded) try emit.guardBegin(sink);
             try e.inst(v);
             if (v == guarded) try emit.guardEnd(sink, f.insts[f.term(b)].aux, f.blocks[b].succ[1]);
@@ -1493,7 +1569,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             if (guarded == none or (p != none and f.insts[p].op == .phi)) return error.Unsupported;
         } else if (t.op != .br and t.op != .brcc) continue;
         var next: B = none;
-        for (f.rpo[k + 1 .. f.nr]) |q| if (fwd[q] == q) {
+        for (placed[k + 1 ..]) |q| if (fwd[q] == q) {
             next = q;
             break;
         };
@@ -1517,6 +1593,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         }
     }
     try e.rest();
+    try e.cursor.finish(&e);
 }
 
 /// A sink that makes machine words. Symbols are left to the caller: `sym` takes `sym_words`
@@ -1537,7 +1614,13 @@ pub const Words = struct {
     /// Where the source position changes; room for one per word is enough. Empty: not wanted.
     lines: []Line = &.{},
     nl: usize = 0,
+    /// The points of `Func.vars`, whose number is known only when they come; for more than there is
+    /// room for `np` goes on counting.
+    points: []Point = &.{},
+    np: usize = 0,
 
+    /// In front of the word `at`; `less`: one byte before.
+    pub const Point = struct { at: u32, less: bool };
     pub const Line = struct { at: u32, loc: u32 };
     pub const Jump = struct { at: u32, m: M };
     pub const Ref = struct { at: u32, m: M };
@@ -1549,6 +1632,10 @@ pub const Words = struct {
     }
     pub fn label(p: *Words, b: B) Error!void {
         p.labels[b] = p.n;
+    }
+    pub fn point(p: *Words, n: u32, less: bool) Error!void {
+        if (n < p.points.len) p.points[n] = .{ .at = p.n, .less = less };
+        p.np = n + 1;
     }
     fn line(p: *Words, loc: u32) Error!void {
         if (p.lines.len == 0 or loc == 0) return;

@@ -29,6 +29,8 @@ const coroutine = @import("coroutine.sig");
 const target_more = @import("target_more.sig");
 const gen_stmt = @import("gen_stmt.sig");
 const gen_unwind = @import("gen_unwind.sig");
+const ms_eh = @import("ms_eh.sig");
+const ms_gen = @import("ms_gen.sig");
 
 const ir = opt.ir;
 const V = ir.V;
@@ -71,6 +73,8 @@ pub const State = struct {
     /// `move`: the address of the frame as a value, and its size so far.
     base: V = none,
     size: u64 = 0,
+    /// Then also: where `this` is in the frame. For debuggers, as `lower.Local.framed`.
+    this: u32 = none,
     /// Of the function that starts: the size of the finished frame.
     total: u64 = 0,
 };
@@ -152,6 +156,7 @@ pub fn start(l: *Lower, d: u32) Error!void {
     const q: Plan = try .of(l, &y);
     const code = try m.coroutineOf(d);
     try l.parameters(d);
+    if (u.target.msvc()) try ms_gen.ownParameters(l, d);
     l.co.total = code.frame;
     l.loc = y.loc;
 
@@ -234,6 +239,7 @@ pub fn start(l: *Lower, d: u32) Error!void {
     try enterBody(l, code, p);
     gen_unwind.finish(l, 0);
     if (y.object != none) return gen_stmt.returnStatement(l, &.{ .op = .@"return", .a = y.returned, .loc = y.loc });
+    try l.leave(0);
     return l.returnValue(v);
 }
 /// The name `d` means the object at `r` now.
@@ -491,7 +497,7 @@ pub fn unhandled(l: *Lower, x: *const Tree) Error!void {
     try l.branch(try isSet(l, co.started), later, early, 2);
     // It has not begun: the exception is the caller's, and everything is destroyed on its way there.
     l.cur = early;
-    try gen_unwind.raise(l, "__cxa_rethrow", &.{});
+    try gen_unwind.raise(l, try ms_eh.nameOf(l, "__cxa_rethrow"), &.{});
     l.cur = later;
     // If the promise throws, the coroutine stands at its last stop and is whole.
     co.lost = true;
@@ -560,6 +566,14 @@ pub fn move(l: *Lower, s: *ir.Scratch) Error!void {
         f.slots[k].top = true;
     };
     const passes = try passing(f, s);
+    // For debuggers a variable has its value until its block ends.
+    if (l.m.debug) |*d| if (d.c.types and !l.m.o.optimize) {
+        for (l.m.local_list.slice()) |*x| switch (x.where) {
+            .slot, .pointer => |k| passes[k] = false,
+            .caller => {},
+        };
+        if (l.this_slot != none) passes[l.this_slot] = false;
+    };
     const places = try s.fill(u32, f.n, none);
     for (0..f.nb) |n| {
         const b: B = @intCast(n);
@@ -594,6 +608,11 @@ pub fn move(l: *Lower, s: *ir.Scratch) Error!void {
         if (o.* == none) o.* = if (x.keep) x.off else try room(l, x.size, @as(u32, 1) << @intCast(x.log2_align));
         i.* = .{ .op = .add, .ty = i.ty, .a = co.base, .imm = i.imm + o.*, .loc = i.loc, .block = i.block, .prev = i.prev, .next = i.next };
     }
+    for (l.m.local_list.slice()) |*x| switch (x.where) {
+        .slot, .pointer => |k| x.framed = offs[k],
+        .caller => {},
+    };
+    if (l.this_slot != none) co.this = offs[l.this_slot];
     for (f.slots[0..f.ns]) |*x| {
         x.keep = false;
         x.top = false;

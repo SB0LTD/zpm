@@ -30,6 +30,7 @@ const vectors = @import("vectors.sig");
 const wide = @import("wide.sig");
 const atomics = @import("atomics.sig");
 const builtins = @import("builtins.sig");
+const x86_vectors = @import("x86_vectors.sig");
 const overflow = @import("overflow.sig");
 const guides = @import("guides.sig");
 const dealloc = @import("dealloc.sig");
@@ -83,13 +84,16 @@ pub fn promoted(p: *const Parser, t: Type) Error!Type {
             const bits = u.types.intBits(t);
             return .basic(if (bits < 32 or u.types.isSigned(t)) .int else .uint);
         },
+        .fp16 => return .basic(.float),
         else => return t.bare(),
     }
 }
 
 /// The usual arithmetic conversions.
-pub fn commonType(p: *Parser, a: Type, b: Type) Error!Type {
+pub fn commonType(p: *Parser, a_: Type, b_: Type) Error!Type {
     const t = &p.u.types;
+    const a = if (t.kind(a_) == .fp16) Type.basic(.float) else a_;
+    const b = if (t.kind(b_) == .fp16) Type.basic(.float) else b_;
     if (t.isFloat(a) or t.isFloat(b)) {
         if (!t.isFloat(a)) return b.bare();
         if (!t.isFloat(b)) return a.bare();
@@ -1265,6 +1269,8 @@ fn callByName(p: *Parser, x: *const Tree, f: *const Tree, args: []const u32, bar
     if (u.stack.len == mark) {
         if (std.meta.stringToEnum(features.Builtin, u.text(f.c))) |b| return builtin(p, x, b, args);
         if (try builtins.libraryCall(p, x, f.c, args)) |y| return y;
+        // On an x86 with whole registers; what is not for it, elements.sig does.
+        if (try x86_vectors.call(p, x, f.c, args)) |y| return y;
         if (try elements.call(p, x, f.c, args)) |y| return y;
         return p.failAt(f.loc, "'{s}' is not declared", f.c);
     }
@@ -1313,12 +1319,16 @@ fn builtin(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32) E
         .__builtin_bswap16 => Of.make(.basic(.ushort), &.{.basic(.ushort)}),
         .__builtin_bswap32 => Of.make(.basic(.uint), &.{.basic(.uint)}),
         .__builtin_bswap64 => Of.make(try t.makeUnsigned(differenceType(p)), &.{size}),
-        .__builtin_clz, .__builtin_ctz, .__builtin_popcount => Of.make(int, &.{.basic(.uint)}),
-        .__builtin_clzl, .__builtin_ctzl, .__builtin_popcountl => Of.make(int, &.{.basic(.ulong)}),
-        .__builtin_clzll, .__builtin_ctzll, .__builtin_popcountll => Of.make(int, &.{.basic(.ullong)}),
+        .__builtin_clz, .__builtin_ctz, .__builtin_popcount, .__builtin_parity => Of.make(int, &.{.basic(.uint)}),
+        .__builtin_clzl, .__builtin_ctzl, .__builtin_popcountl, .__builtin_parityl => Of.make(int, &.{.basic(.ulong)}),
+        .__builtin_clzll, .__builtin_ctzll, .__builtin_popcountll, .__builtin_parityll => Of.make(int, &.{.basic(.ullong)}),
+        .__builtin_ffs => Of.make(int, &.{int}),
+        .__builtin_ffsl => Of.make(int, &.{.basic(.long)}),
+        .__builtin_ffsll => Of.make(int, &.{.basic(.llong)}),
         .__builtin_expect => Of.make(.basic(.long), &.{ .basic(.long), .basic(.long) }),
         .__builtin_extract_return_addr => Of.make(void_ptr, &.{void_ptr}),
         .__builtin_frame_address, .__builtin_return_address => Of.make(void_ptr, &.{.basic(.uint)}),
+        .__builtin_thread_pointer => Of.make(void_ptr, &.{}),
         .__builtin_huge_val => Of.make(.basic(.double), &.{}),
         .__builtin_huge_valf => Of.make(.basic(.float), &.{}),
         .__builtin_huge_vall => Of.make(.basic(.ldouble), &.{}),
@@ -2238,6 +2248,7 @@ pub fn setResult(p: *Parser, f: u32, r: Type) Error!void {
     if (x.deduce_result) {
         if (u.types.kind(r) == .void and u.types.kind(now) != .auto and u.types.kind(now) != .decltype_auto) return p.failAt(u.decl(f).loc, "'{s}' returns nothing", u.decl(f).name);
         x.deduce_result = false;
+        x.auto_result = if (u.types.kind(now) == .decltype_auto) .decltype_auto else .auto;
         // Remembered for the next `return`: it must give the same.
         u.decl(f).ty = try u.types.func(r, u.types.params_of(ty), u.types.funcInfo(ty));
     }

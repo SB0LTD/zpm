@@ -645,6 +645,7 @@ const Machine = struct {
                     .select => r = if (@as(u8, @truncate(a[0])) != 0) y else c,
                     .mask => r = kit.maskOf(i.cc, i.ty, a, y),
                     .blend => r = kit.blend(a, y, c),
+                    .machine => r[0..2].* = try kit.vector_sim.run(i.imm, i.scale, .{ a[0..2].*, if (i.b != none) y[0..2].* else .{ 0, 0 }, c[0..2].* }),
                     // mem2reg.sig reads an element of a vector like this.
                     .extract => r[0] = kit.lane(a, i.from.elem(), @intCast(i.imm)),
                     .splat => for (0..i.ty.lanes()) |k| kit.put(&r, i.ty.elem(), @intCast(k), a[0]),
@@ -702,6 +703,12 @@ const Machine = struct {
                     },
                     .cbr => {
                         b = f.blocks[b].succ[if (@as(u8, @truncate(a[0])) != 0) 0 else 1];
+                        break :next;
+                    },
+                    .table => {
+                        const list = f.entries(v);
+                        const at_ = kit.mask(a, i.ty)[0];
+                        b = f.succs(b)[if (at_ < list.len) list[@intCast(at_)] else 0];
                         break :next;
                     },
                     .ret => {
@@ -972,7 +979,7 @@ const Asm = struct {
     }
 };
 
-const Setting = struct { t: target.Target, optimize: bool, cpu: ?*const cpu.Cpu = null };
+const Setting = struct { t: target.Target, optimize: bool, cpu: ?*const cpu.Cpu = null, x86: opt.x86_lower.Set = .{} };
 const settings = [_]Setting{
     .{ .t = .{}, .optimize = false },
     .{ .t = .{}, .optimize = true },
@@ -993,6 +1000,7 @@ const Outcome = struct {
         x.arena = .{ .mem = &testkit.memory };
         var options: pp.Options = .{};
         options.features.standard = standard;
+        options.features.x86 = s.t.arch == .x86_64;
         try x.bench.setup(&x.arena, &.{.{ "main.cc", src }}, options);
         try x.bench.p.run("main.cc");
         x.u = try .init(&x.arena, &x.bench.symbols, &x.bench.log, s.t, options.features, x.bench.p.out.slice(), .small);
@@ -1002,7 +1010,8 @@ const Outcome = struct {
         x.machine = try .init(&x.arena, s.t);
         // `small`: no vectors, which the machine does not have.
         const mem = try x.arena.take(u128, (12 << 20) / 16);
-        x.m = try .init(&x.arena, &x.p, .{ .o = .{ .optimize = s.optimize, .small = true }, .mem = std.mem.sliceAsBytes(mem), .path = "main.cc", .caps = .small, .cpu = s.cpu });
+        const inlining = try x.arena.take(u128, (2 << 20) / 16);
+        x.m = try .init(&x.arena, &x.p, .{ .o = .{ .optimize = s.optimize, .small = true }, .mem = std.mem.sliceAsBytes(mem), .path = "main.cc", .caps = .small, .cpu = s.cpu, .x86 = s.x86, .features = if (s.x86.bits != 0) s.x86.generator() else .{}, .inlining = std.mem.sliceAsBytes(inlining) });
         x.m.out = outcome_text;
         x.m.run(&x.machine) catch |e| {
             if (e != error.Invalid) return e;
@@ -1043,7 +1052,7 @@ pub fn runs(src: []const u8, notes: []const i32) !void {
     return runsOn(src, notes, null);
 }
 /// `arch`: only there.
-fn runsOn(src: []const u8, notes: []const i32, arch: ?target.Target.Arch) !void {
+pub fn runsOn(src: []const u8, notes: []const i32, arch: ?target.Target.Arch) !void {
     for (settings) |s| {
         if (arch != null and s.t.arch != arch.?) continue;
         errdefer std.debug.print("for {s} {s}{s}, the source:\n{s}\n", .{ @tagName(s.t.arch), @tagName(s.t.os), if (s.optimize) ", optimized" else "", src });
@@ -1106,6 +1115,52 @@ pub fn compiles(src: []const u8, arch: target.Target.Arch, abi: opt.cabi.Abi, fi
         x.print();
         return error.TestUnexpectedResult;
     }
+}
+
+/// The features `names`, as in `target("...")`, over those that every x86-64 has.
+fn features(names: []const u8) !opt.x86_lower.Set {
+    var s: opt.x86_lower.Set = .{};
+    s.add(.sse2);
+    var wrong: []const u8 = "";
+    return s.target(names, &wrong) orelse error.TestUnexpectedResult;
+}
+/// The code is made for an x86-64 with these features, and nobody runs it: the machine has no
+/// vectors. `whole`: a function that keeps its vectors in registers.
+pub fn compilesWith(names: []const u8, src: []const u8, whole: []const u8) !void {
+    for ([_]bool{ false, true }) |optimize| {
+        errdefer std.debug.print("with {s}, the source:\n{s}\n", .{ names, src });
+        const x = &outcome;
+        if (!try x.compile(src, .{ .t = .{}, .optimize = optimize, .x86 = try features(names) })) {
+            x.print();
+            return error.TestUnexpectedResult;
+        }
+        if (whole.len == 0 or !optimize) continue;
+        const f = for (x.machine.functions.slice()) |*y| {
+            if (std.mem.eql(u8, y.link, whole)) break &y.f;
+        } else return error.NoFunction;
+        var found = false;
+        for (0..f.nb) |b| {
+            var v = f.blocks[b].first;
+            while (v != ir.none) : (v = f.insts[v].next) {
+                if (f.insts[v].op == .x86) found = true;
+                try std.testing.expect(f.insts[v].op != .slot);
+            }
+        }
+        try std.testing.expect(found);
+    }
+}
+/// The program has this error with these features.
+pub fn refusedWith(names: []const u8, src: []const u8, part: []const u8) !void {
+    errdefer std.debug.print("with {s}, the source:\n{s}\n", .{ names, src });
+    const x = &outcome;
+    if (!try x.compile(src, .{ .t = .{}, .optimize = false, .x86 = try features(names) })) for (x.bench.log.list.slice()) |e| {
+        var buf: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try base.Log.write(e, &x.bench.symbols, &w);
+        if (std.mem.indexOf(u8, w.buffered(), part) != null) return;
+    };
+    x.print();
+    return error.TestUnexpectedResult;
 }
 
 /// The program is right, but this part of it has no code yet.
@@ -2109,6 +2164,10 @@ test "built-in functions" {
         \\  if (__builtin_memcmp(a, b, 4) || __builtin_strlen(b) != 3) return 1;
         \\  if (__builtin_ctz(40) != 3 || __builtin_popcountll(0xff00ff) != 16) return 2;
         \\  if (__builtin_bswap32(0x01020304) != 0x04030201) return 3;
+        \\  static_assert(__builtin_ffs(0) == 0 && __builtin_ffs(-2) == 2 && __builtin_ffsll(1LL << 40) == 41 && __builtin_parity(7) == 1);
+        \\  int bits = 40, none = 0;
+        \\  if (__builtin_ffs(bits) != 4 || __builtin_ffs(none) != 0 || __builtin_ffsll((long long)bits << 32) != 36 || __builtin_ffsl(none) != 0) return 6;
+        \\  if (__builtin_parity(bits) != 0 || __builtin_parityll(bits + 1) != 1) return 7;
         \\  if (__builtin_is_constant_evaluated()) return 4;
         \\  int n = 3;
         \\  return __builtin_expect(n == 3, 1) ? 0 : 5;
@@ -2615,6 +2674,52 @@ test "attributes for the linker" {
     try std.testing.expect(try x.compile("extern \"C\" int f() __attribute__((alias(\"g\"))); int main() { return f(); }", settings[0]));
     try std.testing.expectError(error.Invalid, x.m.finishText());
     try std.testing.expectEqual(1, x.bench.log.errors);
+}
+
+test "weak names: attributes and #pragma weak" {
+    var buf: [1 << 16]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    outcome_text = &w;
+    defer outcome_text = null;
+    const x = &outcome;
+    try std.testing.expect(try x.compile(
+        \\extern "C" int before(int);
+        \\#pragma weak before
+        \\#pragma weak behind
+        \\extern "C" { int behind(int); int strong(int); extern int data __attribute__((weak)); }
+        \\bool is_there = behind != nullptr;
+        \\bool other_there = &data;
+        \\int main() { return (before != nullptr ? before(1) : 2) + (behind ? behind(1) : 3) + strong(1); }
+    , settings[0]));
+    try x.m.finishText();
+    const text = w.buffered();
+    for ([_][]const u8{ "\t.weak before\n", "\t.weak behind\n", "\t.weak data\n" }) |s| try std.testing.expect(std.mem.indexOf(u8, text, s) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\t.weak strong\n") == null);
+    // Both variables get their values when the program runs.
+    try std.testing.expect(x.m.starts != 0);
+    try std.testing.expect(!try x.compile("extern \"C\" int f(); extern \"C\" int g();\n#pragma weak f = g\nint main() { return f(); }", settings[0]));
+}
+
+test "static data with numbers as pointers needs no code" {
+    const x = &outcome;
+    try std.testing.expect(try x.compile(
+        \\typedef void (*handler)(int);
+        \\void *const failed = (void *)-1;
+        \\extern const unsigned long ignore, error;
+        \\const unsigned long ignore = (unsigned long)(handler)1, error = (unsigned long)(handler)-1;
+        \\int number;
+        \\char *bytes = reinterpret_cast<char *>(&number);
+        \\struct S { handler h; void *p; } s = { (handler)1, reinterpret_cast<void *>(16) };
+        \\int main() {
+        \\  if (failed != (void *)-1 || ignore != 1 || error != -1UL) return 1;
+        \\  if (s.h != (handler)1 || (unsigned long)s.p != 16) return 2;
+        \\  *bytes = 1;
+        \\  return number == 0 ? 3 : 0;
+        \\}
+    , settings[0]));
+    try std.testing.expectEqual(@as(u32, 0), x.m.starts);
+    // In a constant expression they are not allowed.
+    try std.testing.expect(!try x.compile("constexpr void *p = (void *)1; int main() { return p != nullptr; }", settings[0]));
 }
 
 test "templates of the compiler" {

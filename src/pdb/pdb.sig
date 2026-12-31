@@ -8,7 +8,8 @@
 //! All memory is the caller's. A table that is full answers `error.NoSpace`; `fits` says so before,
 //! and `grow` moves the table to larger memory.
 //!
-//! See `docs/PDB.md` for the streams.
+//! See `docs/PDB.md` for the streams. A front end that prints assembly fills a `model.Model`, from
+//! which `codeview` makes the sections of an object file, and `dwarf` those of other systems.
 
 const std = @import("std");
 pub const cv = @import("cv.sig");
@@ -18,6 +19,10 @@ pub const types = @import("types.sig");
 pub const names = @import("names.sig");
 pub const gsi = @import("gsi.sig");
 pub const merge = @import("merge.sig");
+// Debug information of C and C++ as assembly text, of which `dwarf` is that of the other systems.
+pub const model = @import("model.sig");
+pub const codeview = @import("codeview.sig");
+pub const dwarf = @import("dwarf.sig");
 
 pub const Table = types.Table;
 pub const Names = names.Names;
@@ -385,5 +390,8 @@ test {
     _ = names;
     _ = gsi;
     _ = merge;
+    _ = model;
+    _ = codeview;
+    _ = dwarf;
     _ = @import("testing.sig");
 }

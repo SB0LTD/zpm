@@ -6,6 +6,8 @@ const std = @import("std");
 const ir = @import("ir.sig");
 const ra = @import("regalloc.sig");
 const select = @import("select.sig");
+const variables = @import("variables.sig");
+const x86_vector = @import("x86_vector.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
 const Error = ir.Error;
@@ -13,6 +15,7 @@ const Ty = ir.Ty;
 const V = ir.V;
 const B = ir.B;
 const none = ir.none;
+const placement = @import("placement.sig");
 
 pub const Op = enum(u8) {
     // general: d <- b, or d <- d op b; ty is the width
@@ -34,6 +37,7 @@ pub const Op = enum(u8) {
     shl, // d <- d shl b (imm or cl)
     shr,
     sar,
+    ror, // d <- d turned right by b (imm)
     shlx, // d <- a shl b
     shrx,
     sarx,
@@ -83,7 +87,7 @@ pub const Op = enum(u8) {
     fxor,
     fsqrt,
     fround, // imm: mode
-    fma213, // d <- d * a + b
+    fma213, // d <- d * a + b; imm 1: -(d * a) + b, 2: d * a - b, 3: -(d * a) - b
     fcmp, // ucomis a, b
     cvt_int_float, // from: general type
     cvt_float_int, // from: float type
@@ -106,10 +110,16 @@ pub const Op = enum(u8) {
     vcmp, // the same for floats; imm: 0 equal, 1 less, 2 less or equal
     vandn, // d <- ~a & b
     vblend, // d <- b where the register imm is set, else a (AVX)
+    vbits, // general register d <- the top bit of each lane of a, whose type is `from`: never of 16 bits
+    vpack, // d <- the 8 lanes of 16 bits of a, then those of b, as 8 bits with a sign
     splat, // d <- lowest lane of a
     extract_half, // d <- upper 16 bytes of a
     shuffle, // d <- a shuffled by imm (pshufd)
+    lengthen, // d <- the lowest lanes of b, of type `from`, made as long as those of ty; imm 1: with the sign
+    unpack, // d <- a's and b's lower lanes in turns (16 bytes)
     zero,
+    vpairs, // d <- the sums of two neighbours of the products of the 16-bit lanes of a and b (pmaddwd)
+    bytes, // instructions as `M.bytes`, which is there only during the call; aux names them (x86_vector.Which)
 };
 
 pub const Mem = struct { base: u8 = ra.no_reg, index: u8 = ra.no_reg, scale: u8 = 0, disp: i32 = 0 };
@@ -128,6 +138,7 @@ pub const M = struct {
     imm: i64 = 0,
     aux: u32 = none,
     loc: u32 = 0,
+    bytes: ?*const x86_vector.Bytes = null,
 };
 
 pub const Frame = struct {
@@ -168,8 +179,13 @@ fn E(comptime Sink: type) type {
         nm: usize = 0,
         loc: u32 = 0,
         frame: Frame,
+        cursor: variables.Cursor = .{},
 
+        pub fn point(e: *Self, n: u32, less: bool) !void {
+            if (comptime variables.knowsPoints(Sink)) try e.sink.point(n, less);
+        }
         fn out(e: *Self, m0: M) !void {
+            try e.cursor.out(e);
             var m = m0;
             m.loc = e.loc;
             try e.sink.inst(m);
@@ -436,6 +452,10 @@ fn E(comptime Sink: type) type {
                     try e.flush();
                     try e.out(.{ .op = op, .ty = ty, .d = d, .b = .{ .reg = ra.rcx } });
                 },
+                .extr => {
+                    try e.copy(i.ty, d, try e.reg(i.a));
+                    try e.out(.{ .op = .ror, .ty = i.ty, .d = d, .b = .{ .imm = i.imm } });
+                },
                 .mulhu, .mulhs => {
                     try e.copy(i.ty, ra.rax, try e.reg(i.a));
                     const x = if (i.b == none) blk: {
@@ -480,6 +500,7 @@ fn E(comptime Sink: type) type {
                 .fmin => try e.fbinary(.fmin, i, d),
                 .fmax => try e.fbinary(.fmax, i, d),
                 .smin => try e.fbinary(.vmins, i, d),
+                .pairs => try e.fbinary(.vpairs, i, d),
                 .smax => try e.fbinary(.vmaxs, i, d),
                 .umin => try e.fbinary(.vminu, i, d),
                 .umax => try e.fbinary(.vmaxu, i, d),
@@ -515,9 +536,25 @@ fn E(comptime Sink: type) type {
                     try e.out(.{ .op = .vand, .ty = i.ty, .d = d, .a = d, .b = .{ .reg = m } });
                     try e.out(.{ .op = .vor, .ty = i.ty, .d = d, .a = d, .b = .{ .reg = t } });
                 },
+                .bits => {
+                    if (i.imm != 0) return error.Unsupported;
+                    const a = try e.reg(i.a);
+                    if (i.from.elem() != .i16) return e.out(.{ .op = .vbits, .ty = .i32, .from = i.from, .d = d, .a = a });
+                    // There is none for lanes of 16 bits: as bytes.
+                    const t = ra.scratch_mem;
+                    if (i.from == .v16i16) {
+                        try e.out(.{ .op = .extract_half, .ty = i.from, .d = t, .a = a });
+                        try e.out(.{ .op = .vpack, .ty = .v8i16, .d = t, .a = a, .b = .{ .reg = t } });
+                        return e.out(.{ .op = .vbits, .ty = .i32, .from = .v16i8, .d = d, .a = t });
+                    }
+                    if (!e.conf.feat.avx) try e.copy(.v8i16, t, a);
+                    try e.out(.{ .op = .vpack, .ty = .v8i16, .d = t, .a = if (e.conf.feat.avx) a else t, .b = .{ .reg = if (e.conf.feat.avx) a else t } });
+                    try e.out(.{ .op = .vbits, .ty = .i32, .from = .v16i8, .d = d, .a = t });
+                    try e.out(.{ .op = .movzx, .ty = .i32, .from = .i8, .d = d, .b = .{ .reg = d } });
+                },
                 .fma => {
                     try e.copy(i.ty, d, try e.reg(i.a));
-                    try e.out(.{ .op = .fma213, .ty = i.ty, .d = d, .a = try e.reg(i.b), .b = .{ .reg = try e.reg(i.c) } });
+                    try e.out(.{ .op = .fma213, .ty = i.ty, .d = d, .a = try e.reg(i.b), .b = .{ .reg = try e.reg(i.c) }, .imm = i.imm });
                 },
                 .fneg, .fabs => {
                     if (i.ty.isVec()) return error.Unsupported;
@@ -576,6 +613,21 @@ fn E(comptime Sink: type) type {
                         try e.out(.{ .op = .gp_to_sse, .ty = it, .d = ra.scratch_mem, .b = .{ .reg = a } });
                     }
                     try e.out(.{ .op = .splat, .ty = i.ty, .d = d, .b = .{ .reg = if (a < 16) ra.scratch_mem else a } });
+                },
+                .lengthen => {
+                    const a = try e.reg(i.a);
+                    if (e.conf.feat.avx or e.conf.feat.sse41) return e.out(.{ .op = .lengthen, .ty = i.ty, .from = i.from, .d = d, .b = .{ .reg = a }, .imm = i.imm });
+                    if (i.ty.size() != 16) return error.Unsupported;
+                    // Twice as long each time: what is above comes from a register of zeros or signs.
+                    const t = ra.scratch_mem;
+                    try e.copy(.v4i32, d, a);
+                    var n = i.from.size();
+                    while (n < i.ty.elem().size()) : (n *= 2) {
+                        const ty = Ty.vec(Ty.int(n), 16);
+                        try e.out(.{ .op = .zero, .ty = .v4i32, .d = t });
+                        if (i.imm != 0) try e.out(.{ .op = .vcmpgt, .ty = ty, .d = t, .a = t, .b = .{ .reg = d } });
+                        try e.out(.{ .op = .unpack, .ty = ty, .d = d, .a = d, .b = .{ .reg = t } });
+                    }
                 },
                 .extract => {
                     var a = try e.reg(i.a);
@@ -653,6 +705,12 @@ fn E(comptime Sink: type) type {
                     try e.flush();
                     try e.out(.{ .op = .ret, .imm = i.imm, .aux = if (i.imm == 1) i.info else none, .a = if (i.imm == 2) ra.scratch_gp else ra.no_reg });
                 },
+                .x86 => {
+                    var o: x86_vector.Bytes = .{};
+                    const r: x86_vector.Regs = .{ .d = d, .a = try e.reg(i.a), .b = try e.reg(i.b), .c = try e.reg(i.c) };
+                    try x86_vector.write(&o, .of(i.aux), i.imm, r, .{ .vex = e.conf.feat.avx, .long = true, .s1 = ra.scratch_sse, .s2 = ra.scratch_mem });
+                    if (o.n != 0) try e.out(.{ .op = .bytes, .ty = i.ty, .d = d, .aux = i.aux, .bytes = &o });
+                },
                 .unreach => {},
                 .trap => try e.out(.{ .op = .ud2 }),
                 .brcc, .table => {},
@@ -712,7 +770,7 @@ pub fn clearsTop(f: *const Func, v: V) bool {
     const i = &f.insts[v];
     if (i.ty != .i32) return false;
     return switch (i.op) {
-        .add, .sub, .mul, .@"and", .@"or", .xor, .shl, .shr, .sar, .neg, .not, .bswap, .clz, .ctz, .popcnt, .lea, .load, .reload, .selcc, .zext, .sext, .fptosi => true,
+        .add, .sub, .mul, .@"and", .@"or", .xor, .shl, .shr, .sar, .neg, .not, .bswap, .clz, .ctz, .popcnt, .lea, .load, .reload, .selcc, .zext, .sext, .fptosi, .extr => true,
         .bitcast => i.from == .f32,
         else => false,
     };
@@ -830,6 +888,8 @@ pub fn forward(f: *const Func, s: *Scratch, e: anytype) Error![]B {
 }
 
 pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anytype) !Frame {
+    const placed = try placement.order(f, s);
+    variables.locate(ra.X86, f, s, r, placed);
     const mark = s.pos;
     defer s.pos = mark;
     const lay = try layout(f, r);
@@ -855,9 +915,11 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     // rbp and rsp in DWARF.
     f.slots_at = if (conf.dynamic) .{ .reg = 6, .off = -(@as(i64, frame.size) + conf.extra + 8 * @as(i64, @popCount(frame.saved_gp))) } else .{ .reg = 7 };
     f.frame_at = .{ .reg = 6 };
+    const pushed = 8 * @as(u32, @popCount(frame.saved_gp));
+    f.built = .{ .size = 8 + pushed + conf.extra + frame.size, .saved = pushed };
     const fwd = try forward(f, s, &e);
     const pads: []const bool = if (conf.landing) try landingPads(f, s) else &.{};
-    for (f.rpo[0..f.nr], 0..) |b, i| {
+    for (placed, 0..) |b, i| {
         if (fwd[b] != b) continue;
         try sink.label(b);
         if (conf.landing and pads[b]) try e.out(.{ .op = .endbr });
@@ -876,7 +938,9 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         const guarded = f.guarded(b);
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
-            if (f.insts[v].loc != 0) e.loc = f.insts[v].loc;
+            const loc = f.placeOf(f.insts[v].loc);
+            if (loc != 0) e.loc = loc;
+            try e.cursor.begin(&e, v);
             if (v == guarded) try guardBegin(sink);
             try e.inst(v);
             if (v == guarded) try guardEnd(sink, f.insts[f.term(b)].aux, f.blocks[b].succ[1]);
@@ -902,7 +966,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             if (guarded == none or (p != none and f.insts[p].op == .phi)) return error.Unsupported;
         } else if (t.op != .br and t.op != .brcc) continue;
         var next: B = none;
-        for (f.rpo[i + 1 .. f.nr]) |n| if (fwd[n] == n) {
+        for (placed[i + 1 ..]) |n| if (fwd[n] == n) {
             next = n;
             break;
         };
@@ -926,5 +990,6 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             if (s1 != next) try e.out(.{ .op = .jmp, .aux = s1 });
         }
     }
+    try e.cursor.finish(&e);
     return frame;
 }

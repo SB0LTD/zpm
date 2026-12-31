@@ -32,11 +32,18 @@ const gen_object = @import("gen_object.sig");
 const gen_stmt = @import("gen_stmt.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
+const ubsan = @import("ubsan.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
 const variadic_ = @import("variadic.sig");
+const x86_vectors = @import("x86_vectors.sig");
 const atomics = @import("atomics.sig");
 const more_calls = @import("more_calls.sig");
 const wasm_calls = @import("wasm_calls.sig");
+const inline_ = @import("inline.sig");
+const ms_member = @import("ms_member.sig");
+const ms_gen = @import("ms_gen.sig");
+const ms_eh = @import("ms_eh.sig");
+const recipes = @import("recipes.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -62,7 +69,7 @@ pub const Rep = union(enum) {
     x87,
     /// IEEE binary128
     quad,
-    /// _Float16, in 16 bits of a general register: see half.sig.
+    /// _Float16 and __fp16, in 16 bits of a general register: see half.sig. __bf16: only moved around.
     half,
     mem,
 
@@ -100,6 +107,10 @@ pub const u64_rep: Rep = .{ .int = u64_int };
 pub const Local = struct {
     decl: u32,
     where: Where,
+    /// For debuggers: the block it is in, of `Module.blocks`.
+    block: u32 = 0,
+    /// Of a coroutine: where its slot is in the frame; none: it stays on the stack, or nobody uses it.
+    framed: u32 = none,
 
     pub const Where = union(enum) {
         slot: u32,
@@ -109,6 +120,12 @@ pub const Local = struct {
         caller: i64,
     };
 };
+
+/// For debuggers: a statement with variables of its own. The first of a function is the function.
+pub const Block = struct { parent: u32 };
+/// Where an instruction comes from, when debuggers ask: `ir.Inst.loc` is one more than the number of
+/// one of these. Otherwise it is the position itself.
+pub const Spot = struct { loc: u32, block: u32 };
 
 /// An object to be destroyed, or something else to be done when control leaves.
 pub const Cleanup = struct {
@@ -126,6 +143,7 @@ pub const Cleanup = struct {
     scope: u32 = none,
     child: u32 = 0,
     /// Where it is: a value, and so many bytes behind it.
+    /// Of `object`: when `slot` is none.
     p: V = none,
     off: i64 = 0,
     /// Of `place`: which destructor, and `Lower.part` for it. Of `try_` and `memory`: the number in
@@ -155,6 +173,8 @@ pub const Cleanup = struct {
         frame,
         /// The same while the coroutine is started.
         new_frame,
+        /// ThreadSanitizer hears that the function is left.
+        exit,
         /// Memory of `new` whose object is being made.
         memory,
         /// A static variable that is being made.
@@ -165,7 +185,7 @@ pub const Cleanup = struct {
 
         pub fn isExceptional(k: Kind) bool {
             return switch (k) {
-                .place, .range, .new_frame, .memory, .guard, .exception => true,
+                .place, .range, .new_frame, .exit, .memory, .guard, .exception => true,
                 else => false,
             };
         }
@@ -207,14 +227,15 @@ pub const Target = union(enum) { sym: u32, ptr: V };
 /// `ty`: for the sign of what is widened; null: signed.
 pub const Arg = struct { x: Value, ty: ?Type = null, t: cabi.Type, named: bool = true };
 /// What a function gives back. `by_address`: an object made in memory of the caller.
-pub const Result = struct { rep: Rep, t: cabi.Type, by_address: bool = false };
+/// `hidden`: see ms_member.sig.
+pub const Result = struct { rep: Rep, t: cabi.Type, by_address: bool = false, hidden: ms_member.Hidden = .usual };
 
 pub fn at(r: Ref, off: i64) Ref {
     return .{ .p = r.p, .off = r.off + off, .loose = r.loose };
 }
 
 pub fn partType(size: u32, sse: bool) Ty {
-    if (sse) return if (size <= 4) .f32 else if (size <= 8) .f64 else .v2i64;
+    if (sse) return if (size <= 4) .f32 else if (size <= 8) .f64 else if (size <= 16) .v2i64 else .v4i64;
     return if (size <= 1) .i8 else if (size <= 2) .i16 else if (size <= 4) .i32 else .i64;
 }
 
@@ -283,7 +304,7 @@ pub fn compile(m: *Module, g: *Global, backend: anytype) Error!void {
     // First, since what a failed attempt has written is taken back.
     if (g.what == .function) try gen_coroutine.prepare(m, g, backend);
     const loc = if (g.decl != none) m.u.decl(g.decl).loc else 0;
-    const text = if (m.out) |w| w.end else 0;
+    var text = if (m.out) |w| w.end else 0;
     var insts: u32 = 32_000;
     while (insts > 4000 and sizeFor(insts) > m.mem.len) insts /= 2;
     var full = m.o.optimize;
@@ -291,6 +312,10 @@ pub fn compile(m: *Module, g: *Global, backend: anytype) Error!void {
         attempt(m, g, insts, full, backend) catch |e| {
             if (m.out) |w| w.end = text;
             switch (e) {
+                error.Again => {
+                    try inline_.summarize(m);
+                    if (m.out) |w| text = w.end;
+                },
                 error.Invalid => return error.Invalid,
                 error.NoSpace => {
                     if (insts >= 1 << 24 or sizeFor(2 * insts) > m.mem.len) return m.fail(loc, "the function '{s}' is too large for the memory of the compiler", nameOf(m, g));
@@ -314,7 +339,24 @@ fn nameOf(m: *Module, g: *const Global) base.Sym {
     return if (g.decl != none) m.u.decl(g.decl).name else m.u.symbols.find(g.link) orelse none;
 }
 
-fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Error!void {
+/// Lowers `g` only to see whether its callers want a copy.
+pub fn keepFunction(m: *Module, g: *Global) Error!void {
+    var insts: u32 = 16_000;
+    while (insts > 4000 and sizeFor(insts) > m.mem.len) insts /= 2;
+    attempt(m, g, insts, true, null) catch |e| switch (e) {
+        error.Again => unreachable,
+        else => |x| return x,
+    };
+}
+
+/// `backend` null: for `inline_.keep`. `Again`: there are functions to look at first.
+fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Error || error{Again})!void {
+    const keeping = @TypeOf(backend) == @TypeOf(null);
+    const inlines = full and m.inl.isOn() and g.what != .coroutine;
+    const later = m.inl.later;
+    m.inl.later = inlines;
+    defer m.inl.later = later;
+    m.inl.throwing.len = 0;
     m.blobs.len = 0;
     m.work.pos = 0;
     m.cleanups.len = 0;
@@ -325,10 +367,25 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
     m.filters.len = 0;
     m.actions.len = 0;
     m.chain.len = 0;
+    m.spots.len = 0;
+    m.blocks.len = 0;
+    _ = try m.blocks.add(.{ .parent = none });
     // The newest first: then the places of the older ones are as they were.
     while (m.local_list.len != 0) {
         m.local_list.len -= 1;
         m.locals.remove(m.local_list.items[m.local_list.len].decl);
+    }
+    const features = m.features;
+    defer {
+        m.features = features;
+        m.x86 = m.x86_all;
+    }
+    switch (g.what) {
+        .function, .coroutine, .coroutine_end => if (try x86_vectors.setOf(m, g.decl)) |x| {
+            m.x86 = x;
+            m.features = x.generator();
+        },
+        else => {},
     }
     var s: ir.Scratch = .{ .mem = m.mem };
     var f: ir.Func = try .init(&s, .{ .insts = insts, .blocks = insts / 4, .extra = insts, .slots = insts / 4 });
@@ -342,6 +399,9 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         .abi = m.abi,
         .loc = if (g.decl != none) m.u.decl(g.decl).loc else 0,
     };
+    const asked = ubsan.asked(m.u, if (g.what == .function or g.what == .coroutine or g.what == .coroutine_end) g.decl else none);
+    l.san = ubsan.options(m, &asked);
+    l.no_coverage = asked.no_coverage;
     f.ptr = l.ptr;
     f.big = m.arch.isBig();
     var halves: ir.Halves = .{};
@@ -354,6 +414,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
     switch (g.what) {
         .function => {
             l.quiet = gen_unwind.on(&l) and try gen_unwind.isQuiet(&l, g.decl, .basic(.void));
+            try gen_unwind.keepExit(&l);
             try l.wholeFunction(g.decl, g.variant);
         },
         .initializer => try gen_object.initializer(&l, g.decl),
@@ -361,7 +422,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         .start => try gen_object.start(&l),
         .invoker => try gen_object.invoker(&l, g.decl),
         // Nobody can pass on arguments whose number is not known: such a thunk is the function once more.
-        .thunk => if (m.u.types.node(m.u.decl(g.decl).ty).flags.variadic) {
+        .thunk => if (m.u.target.msvc()) try ms_gen.thunk(&l) else if (m.u.types.node(m.u.decl(g.decl).ty).flags.variadic) {
             l.quiet = gen_unwind.on(&l) and try gen_unwind.isQuiet(&l, g.decl, .basic(.void));
             try l.wholeFunction(g.decl, g.variant);
         } else try gen_virtual.thunk(&l),
@@ -381,6 +442,9 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         _ = try l.add(.{ .op = .trap });
     }
     try l.closeBlocks();
+    if (l.twice) for (f.insts[0..f.n]) |*i| if (i.op == .load or i.op == .store) {
+        i.flags.@"volatile" = true;
+    };
     var last: u32 = none;
     if (l.dynamic) if (m.cpu) |c| if (c.has_base) {
         last = try l.endStacks(c.end_stack);
@@ -395,19 +459,54 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         f.canary = &canary;
     };
     if (g.what == .coroutine) try gen_coroutine.move(&l, &s);
+    // Copies of a function do not name its variables.
+    if (!keeping) if (m.debug) |*d| d.follow(&l);
+    var threads: ir.Threads = undefined;
+    const cover = m.o.coverage;
+    const outside = if (m.o.tsan or cover.places()) try opt.coverage.callsOf(&l, l.newState(false), l.changed().gp, l.changed().sse) else null;
+    if (m.o.tsan) {
+        const x = &outside.?;
+        threads = try opt.sanitize.libraryOf(m, &x.out, x.numbers, x.ret, m.arch != .x86_64 and m.arch != .aarch64);
+        threads.accesses = !asked.no_tsan;
+        f.threads = &threads;
+    }
+    if (keeping) {
+        // Its variables count in the frame they end up in, and the caller announces what it does.
+        f.canary = null;
+        f.threads = null;
+        return inline_.keep(&l, &s);
+    }
+    if (inlines) {
+        if (try inline_.isMissing(&l)) return error.Again;
+        if (!l.volatile_locals) try inline_.run(&l, &s);
+    }
     if (full) {
+        if (x86_vectors.on(&l)) try opt.x86_lower.elements(&f, &s, m.x86, m.arch == .x86_64);
         try opt.optimize(&f, &s, .{
-            .bytes = if (m.o.small or m.cpu != null) 0 else if (m.features.avx2) 32 else 16,
+            .bytes = if (m.o.small or !m.o.vectorize or m.cpu != null) 0 else if (m.features.avx2) 32 else 16,
             .mul32 = m.arch == .aarch64 or m.features.sse41,
             .small = m.arch == .aarch64 or m.features.avx2,
-            .tables = m.arch == .wasm32,
+            .tables = m.arch == .wasm32 or (m.cpu == null and m.o.jump_tables),
+            .masks = m.cpu == null,
+            .cmp64 = m.arch == .aarch64 or m.features.sse42,
+            .unaligned = m.cpu == null and !m.o.strict_align,
+            .widen = m.cpu == null,
+            .dot = m.arch == .x86_64,
+            .off = m.o.off,
         });
     } else {
         try opt.cfg.analyze(&f, &s);
         if (opt.cfg.tidy(&f)) try opt.cfg.analyze(&f, &s);
         if (m.o.optimize or !m.o.debug_lines) try opt.mem2reg.run(&f, &s);
         _ = try opt.simplify.dce(&f, &s);
+        if (m.o.tsan) _ = try opt.sanitize.run(&f, &s, &threads);
         if (f.canary) |c| _ = try opt.protect.run(&f, &s, c);
+    }
+    if (inlines) try inline_.needLeft(&l);
+    if (!l.no_coverage and cover.places()) {
+        const once = g.selectany and m.format == .elf;
+        const n = try opt.coverage.run(&l, &s, cover, .{ .macho = m.format == .macho, .sigil = m.sigil(), .group = if (once) try m.quoted(g.link) else null }, &outside.?.out);
+        m.counted = m.counted or n != 0;
     }
     try backend.function(&l, &s);
 }
@@ -444,6 +543,7 @@ pub const Lower = struct {
     /// The statement being made, and which of its parts.
     scope: u32 = none,
     child: u32 = 0,
+    debug_block: u32 = 0,
     labels: [512]struct { decl: u32, block: B } = undefined,
     nlabels: u32 = 0,
     /// Where all computed gotos meet, and what they were given.
@@ -462,6 +562,19 @@ pub const Lower = struct {
     touched_gp: u32 = 0,
     touched_sse: u32 = 0,
     trap_block: B = none,
+    // ubsan.sig
+    /// -fsanitize=undefined: the checks of this function.
+    san: opt.ubsan.Options = .{},
+    /// The type of the arithmetic that is being done for an expression of the program; null: for
+    /// something else, which needs no checks.
+    site: ?Type = null,
+    /// The sum being made is used as an address at once; the element named next is only named.
+    used: bool = false,
+    edge: bool = false,
+    /// It calls setjmp: values must be in memory when that returns again.
+    twice: bool = false,
+    /// `no_sanitize("coverage")`
+    no_coverage: bool = false,
     co: gen_coroutine.State = .{},
 
     // gen_unwind.sig
@@ -475,6 +588,11 @@ pub const Lower = struct {
     in_handler: bool = false,
     /// The next call does not throw.
     nothrow: bool = false,
+    /// In which way the next function is called; `usual`: that of C.
+    how: types.Convention = .usual,
+    /// Visual C++: of a constructor, whether the object is not part of a larger one; of a destructor in
+    /// a table, what it has to do besides. A slot, 4 bytes.
+    order_slot: u32 = none,
     /// An exception passes while this code runs: another one ends the program.
     unwinding: bool = false,
     /// Entries of `Module.cleanups`, from the first of these to before the second, that are being
@@ -490,6 +608,15 @@ pub const Lower = struct {
     resume_block: B = none,
     stop_block: B = none,
 
+    pub const SanType = Type;
+    pub const Operand = struct { x: Value, rep: Rep };
+    pub const sanPlace = ubsan.place;
+    pub const sanType = ubsan.typeOf;
+    /// Whether coverage wants to hear of these.
+    pub fn traces(l: *const Lower, comptime what: enum { compare, divide, indirect }) bool {
+        return @field(l.m.o.coverage, @tagName(what)) and !l.no_coverage;
+    }
+
     // arith.sig
     pub const toInt = numbers.toInt;
     pub const resize = numbers.resize;
@@ -503,6 +630,7 @@ pub const Lower = struct {
     pub const x87ToInt = numbers.x87ToInt;
     pub const truth = numbers.truth;
     pub const arith = numbers.arith;
+    pub const sourceArith = numbers.sourceArith;
     pub const intArith = numbers.intArith;
     pub const overflows = numbers.overflows;
     pub const wideArith = numbers.wideArith;
@@ -541,7 +669,13 @@ pub const Lower = struct {
     fn wholeFunction(l: *Lower, d: u32, v: mangle.Variant) Error!void {
         const u = l.u;
         const x = u.funcOf(d).*;
-        const written = !x.synthesized or (x.role == .constructor and (u.decl(d).a != none or !classes.isCopyLike(u, d)));
+        // The whole destructor of Visual C++ only calls that of the class and those of its virtual bases.
+        const elsewhere = u.target.msvc() and x.role == .destructor and v == .complete;
+        const written = !elsewhere and (!x.synthesized or (x.role == .constructor and (u.decl(d).a != none or !classes.isCopyLike(u, d))));
+        if (x.role == .destructor and v == .vector_deleting) {
+            try l.parameters(d);
+            return ms_gen.deleting(l, d);
+        }
         if (x.role == .destructor and v == .deleting) {
             try l.parameters(d);
             return gen_object.deleting(l, d);
@@ -549,7 +683,8 @@ pub const Lower = struct {
         if (written) try l.m.readBody(d);
         if (u.funcOf(d).co != none) return gen_coroutine.start(l, d);
         try l.parameters(d);
-        if (l.g.what == .thunk) try gen_virtual.moveThis(l);
+        if (l.g.what == .thunk and !u.target.msvc()) try gen_virtual.moveThis(l);
+        if (u.target.msvc()) try ms_gen.ownParameters(l, d);
         const y = u.funcOf(d).*;
         l.body = y.body;
         switch (y.role) {
@@ -561,10 +696,12 @@ pub const Lower = struct {
             },
         }
         // The end of the body.
+        try l.leave(0);
         if (l.returnsThis(d, v)) return l.returnValue(.{ .v = try l.this() });
         if (l.result.rep == .none and !l.result.by_address and l.ret.kind == .ignore) return l.returnValue(.none);
         if (isMain(u, d)) return l.returnValue(.{ .v = try l.con(.i32, 0) });
         // Without a value nothing may get here.
+        return ubsan.end(l);
     }
     fn isMain(u: *const unit.Unit, d: u32) bool {
         const x = u.decl(d);
@@ -635,9 +772,24 @@ pub const Lower = struct {
 
     // ---- instructions ----
 
+    fn spot(l: *Lower) Error!u32 {
+        const m = l.m;
+        if (m.debug == null or l.loc == 0) return l.loc;
+        const n = m.spots.len;
+        if (n != 0) {
+            const last = m.spots.at(n - 1);
+            if (last.loc == l.loc and last.block == l.debug_block) return n;
+        }
+        return try m.spots.add(.{ .loc = l.loc, .block = l.debug_block }) + 1;
+    }
+    /// What follows belongs to a block of its own; the caller puts `debug_block` back.
+    pub fn openBlock(l: *Lower) Error!void {
+        if (l.m.debug == null) return;
+        l.debug_block = try l.m.blocks.add(.{ .parent = l.debug_block });
+    }
     pub fn add(l: *Lower, inst: ir.Inst) Error!V {
         var i = inst;
-        i.loc = l.loc;
+        i.loc = try l.spot();
         if (i.op == .param) {
             // All of them stand first.
             const v = try l.f.make(i);
@@ -705,7 +857,7 @@ pub const Lower = struct {
         l.cur = try l.newBlock();
     }
 
-    /// For -fsanitize=undefined: stops the program when `c` holds.
+    /// For -fsanitize-trap=undefined: stops the program when `c` holds.
     pub fn check(l: *Lower, c: V) Error!void {
         if (l.trap_block == none) l.trap_block = try l.newBlock();
         const ok = try l.newBlock();
@@ -861,9 +1013,9 @@ pub const Lower = struct {
             .void => .none,
             .bool => .{ .int = .{ .ty = .i8, .bits = 8, .signed = false } },
             .nullptr, .pointer, .lref, .rref, .func => l.ptrRep(),
-            .member_ptr => if (t.kind(t.node(ty).a) == .func) .mem else .{ .int = l.ptrDiff() },
+            .member_ptr => if (l.u.target.msvc()) ms_member.repOf(l, ty) else if (t.kind(t.node(ty).a) == .func) .mem else .{ .int = l.ptrDiff() },
             .enum_ => l.repOf(l.m.valueType(ty)),
-            .float16 => .half,
+            .bf16, .fp16, .float16 => .half,
             .float => .{ .flt = .f32 },
             .double => .{ .flt = .f64 },
             .ldouble => switch (l.u.target.longDoubleBits()) {
@@ -914,6 +1066,7 @@ pub const Lower = struct {
     }
     pub fn write(l: *Lower, ty: Type, r: Ref, x: Value) Error!void {
         const rep = l.repOf(ty);
+        if (rep == .mem and x == .at and try recipes.copy(l, ty, r, x.at, try l.sizeOf(ty))) return;
         if (rep == .mem and x == .at and l.m.o.strict_align) return l.copy(try l.objectAt(ty, r), try l.objectAt(ty, x.at), try l.sizeOf(ty));
         return l.writeRep(rep, r, x, ty.is_volatile, if (rep.isMem()) try l.sizeOf(ty) else 0);
     }
@@ -1036,6 +1189,7 @@ pub const Lower = struct {
     /// Whether an object of this type is passed by its address: it cannot be copied bit by bit.
     pub fn byAddress(l: *Lower, ty: Type) Error!bool {
         const u = l.u;
+        if (u.target.msvc()) return ms_member.byAddress(l, ty);
         const c = u.classType(ty) orelse return false;
         if (!u.classOf(c).trivial_destructor) return true;
         var some = false;
@@ -1074,7 +1228,7 @@ pub const Lower = struct {
         if (l.u.types.kind(ty) == .vector) {
             t.aggregate = false;
             const leaf = try l.m.work.take(cabi.Leaf, 1);
-            if (l.m.cpu) |c| return more_calls.vector(l, ty, t.size, t.alignment, is_result, c.vectors, leaf[0..1]);
+            if (l.m.cpu) |c| return more_calls.vector(l, ty, t.size, t.alignment, is_result, c.vectors or (l.m.arch == .x86 and l.m.features.avx), leaf[0..1]);
             // Those of a few bytes travel as an integer.
             leaf[0] = .{ .off = 0, .size = t.size, .kind = if (t.size <= 4) .int else .vector };
             t.leaves = leaf;
@@ -1082,7 +1236,7 @@ pub const Lower = struct {
         }
         var list: base.List(cabi.Leaf) = try .init(&l.m.work, 128);
         // Large ones go through memory whatever is in them.
-        if (t.size <= 64) try l.leaves(&list, &t.unaligned, 0, ty, false);
+        if (t.size <= 64 and !(l.abi == .win_arm64 and l.u.target.msvc() and !try ms_member.isUniform(l, ty))) try l.leaves(&list, &t.unaligned, 0, ty, false);
         if (list.len == 0) _ = try list.add(.{ .off = 0, .size = @min(t.size, 8), .kind = .int });
         t.leaves = list.slice();
         t.single = l.m.arch == .s390x and try l.isSingle(ty, t.size);
@@ -1189,6 +1343,7 @@ pub const Lower = struct {
             },
             .member_ptr => {
                 const w = l.word();
+                if (l.u.target.msvc()) return addLeaf(list, .{ .off = off, .size = @intCast(try l.sizeOf(ty)), .kind = .int });
                 try addLeaf(list, .{ .off = off, .size = w, .kind = .int });
                 if (l.repOf(ty) == .mem) try addLeaf(list, .{ .off = off + w, .size = w, .kind = .int });
             },
@@ -1233,6 +1388,14 @@ pub const Lower = struct {
     }
     /// What a call of a function with result type `ty` gives.
     pub fn resultOf(l: *Lower, ty: Type) Error!Result {
+        return l.resultFor(ty, false);
+    }
+    /// `is_method`: the function works on an object.
+    pub fn resultFor(l: *Lower, ty: Type, is_method: bool) Error!Result {
+        if (l.u.target.msvc()) {
+            if (try ms_member.hiddenResult(l, ty, is_method)) |r| return r;
+            return .{ .rep = l.repOf(ty), .t = try l.abiType(ty, true) };
+        }
         if (try l.byAddress(ty)) {
             // Large enough to go through memory everywhere.
             const leaf = try l.m.work.take(cabi.Leaf, 1);
@@ -1249,6 +1412,7 @@ pub const Lower = struct {
     /// Apple's ARM64, ARM of 32 bits and WebAssembly: constructors and destructors give the object's
     /// address back.
     pub fn returnsThis(l: *const Lower, f: u32, v: mangle.Variant) bool {
+        if (l.u.target.msvc()) return l.u.funcOf(f).role == .constructor or (l.u.funcOf(f).role == .destructor and v == .vector_deleting);
         const wasm = l.abi == .wasm32;
         if (l.abi != .apple_arm64 and !l.u.target.eabi() and !wasm) return false;
         const r = l.u.funcOf(f).role;
@@ -1266,25 +1430,41 @@ pub const Lower = struct {
         const u = l.u;
         const ty = u.decl(d).ty;
         const variadic = u.types.node(ty).flags.variadic;
+        try l.convention(ty, with_this);
         var s = l.newState(variadic);
+        l.how = .usual;
         l.ret_ty = u.types.node(ty).a;
         if (u.funcOf(d).role == .constructor or u.funcOf(d).role == .destructor) l.ret_ty = .basic(.void);
-        l.result = if (l.returnsThis(d, l.g.variant)) .{ .rep = l.ptrRep(), .t = try l.abiRep(l.ptrRep(), 0) } else try l.resultOf(l.ret_ty);
+        l.result = if (l.returnsThis(d, l.g.variant)) .{ .rep = l.ptrRep(), .t = try l.abiRep(l.ptrRep(), 0) } else try l.resultFor(l.ret_ty, with_this);
         // Its parts are used until the function ends.
-        try l.takeResult(&s);
+        if (l.result.hidden != .second) try l.takeResult(&s);
         if (with_this) {
             l.this_slot = try l.pointerParameter(&s);
+            if (l.result.hidden == .second) try l.takeResult(&s);
+            if (u.target.msvc() and l.g.what == .function) try ms_gen.enter(l, &s, d, variadic);
             if (l.g.what == .function and try gen_virtual.takesVtt(l, d, l.g.variant)) {
                 l.vtt_slot = try l.pointerParameter(&s);
             }
         }
         for (u.paramsOf(d)) |x| try l.parameter(&s, x);
+        if (u.target.msvc() and (l.g.what == .function or l.g.what == .thunk) and !variadic) try ms_gen.enterLast(l, &s, d);
         l.pops = s.pops();
         if (variadic) try variadic_.save(l, &s);
     }
+    /// The next `newState` is for a function of type `ty`; reset it afterwards.
+    pub fn convention(l: *Lower, ty: Type, is_method: bool) Error!void {
+        if (!l.u.target.msvc() and !l.u.types.target.hasConventions()) return;
+        try ms_member.checkConvention(l, ty, is_method);
+        l.how = l.u.types.conventionOf(ty, is_method);
+    }
     /// How arguments go to a function, or come from its caller.
     pub fn newState(l: *const Lower, variadic: bool) cabi.State {
-        if (l.m.arch != .loongarch64) return .init(l.abi, variadic);
+        if (l.how != .usual) return .init(ms_member.abiFor(l.abi, l.how), variadic);
+        if (l.m.arch != .loongarch64) {
+            var x: cabi.State = .init(l.abi, variadic);
+            x.avx = l.m.features.avx;
+            return x;
+        }
         var s: cabi.State = .loongarch(l.abi);
         s.variadic = variadic;
         return s;
@@ -1313,6 +1493,11 @@ pub const Lower = struct {
         return if (x.kind == .stack and s.abi == .win_arm64 and s.variadic) Loc.stack(x.n + 64) else loc;
     }
     pub fn takeResult(l: *Lower, s: *cabi.State) Error!void {
+        if (l.result.hidden != .usual) {
+            l.ret = .{ .kind = .pointer };
+            l.ret_slot = try l.pointerParameter(s);
+            return;
+        }
         l.ret = s.ret(l.result.t);
         if (l.ret.kind != .pointer) return;
         l.ret_slot = try l.newSlot(8, 8);
@@ -1448,6 +1633,7 @@ pub const Lower = struct {
                 };
             },
         }
+        try x86_vectors.leave(l);
         const e = try l.f.newExtra(1 + 2 * np);
         l.f.extra[e] = np;
         for (parts[0..np], 0..) |p, i| l.f.extra[e + 1 + 2 * i ..][0..2].* = p;
@@ -1566,6 +1752,7 @@ pub const Lower = struct {
     }
     pub fn rawCall(l: *Lower, sym: u32, target: V, args: []const [2]u32, o: Blob) Error![2]V {
         const guard = if (o.throws) try gen_unwind.guard(l) else null;
+        if (o.throws and guard == null) inline_.throws(l, sym);
         const n: u32 = @intCast(args.len);
         const info = try l.f.newExtra(ir.Call.words + 2 * n);
         var gp = o.gp;
@@ -1602,6 +1789,8 @@ pub const Lower = struct {
         const throws = !l.nothrow and gen_unwind.on(l);
         l.nothrow = false;
         var s = l.newState(vararg);
+        // The next one may be another; what an exception runs is called in between.
+        l.how = .usual;
         const r = s.ret(rt);
         const w = l.word();
         // Two registers for each part at most, and a word for each of the stack.
@@ -1754,7 +1943,7 @@ pub const Lower = struct {
         if (l.m.arch == .sparc64 or l.m.arch == .sparc) return more_calls.manySparc(l, sym, tgt, r, rt.size, args, o0, dst);
         if (l.m.arch.isPpc()) return more_calls.floatsPpc(l, sym, tgt, r, args, o0, dst);
         if (l.m.arch != .aarch64) return l.fail("not supported yet: a call that returns more than two floats on this processor");
-        var list: base.List([2]u32) = try .init(&l.m.work, args.len + 1);
+        var list: base.List([2]u32) = try .init(&l.m.work, args.len + 2);
         _ = try list.addAll(args);
         const jump = if (sym != none and l.m.syms.at(sym).kind == .direct) try l.format("\tbl {s}\n", .{l.m.syms.at(sym).text}) else blk: {
             const p = if (sym != none) try l.add(.{ .op = .sym, .ty = .i64, .aux = sym }) else tgt;
@@ -1769,7 +1958,18 @@ pub const Lower = struct {
                 o.ret[1] = .{ .ty = .v2i64, .loc = Loc.sse(1) };
                 break :blk "\tins v0.d[1], v1.d[0]\n\tins v2.d[1], v3.d[0]\n\tmov v1.16b, v2.16b\n";
             },
-            else => return l.fail("not supported yet: a call that returns more than two 128-bit floats"),
+            // Another function gives x19 back; nothing else may be in it.
+            16 => {
+                const all = try l.temp(64, 16);
+                o.ret[0] = .{};
+                o.gp |= 1 << 19;
+                _ = try list.add(.{ try l.addr(all), Loc.gp(19) });
+                const stores = if (r.n == 3) "\tstp q0, q1, [x19]\n\tstr q2, [x19, #32]\n" else "\tstp q0, q1, [x19]\n\tstp q2, q3, [x19, #32]\n";
+                _ = try l.blob(try l.format("{s}{s}", .{ jump, stores }), list.slice(), o);
+                for (0..r.n) |i| try l.store(.v16i8, at(dst, @intCast(16 * i)), try l.load(.v16i8, at(all, @intCast(16 * i)), false), false);
+                return .{ .at = dst };
+            },
+            else => return error.Unsupported,
         };
         const v = try l.blob(try l.format("{s}{s}", .{ jump, join }), list.slice(), o);
         const t = try l.temp(32, 16);
@@ -1779,7 +1979,7 @@ pub const Lower = struct {
         return .{ .at = dst };
     }
 
-    /// ARM of 32 bits: up to four of them, stored right behind the call.
+    /// ARM of 32 bits: up to four of them, or eight halves of vectors, stored right behind the call.
     fn callManyArm(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, rt: cabi.Type, args: []const [2]u32, o0: Blob, dst: Ref) Error!Value {
         var list: base.List([2]u32) = try .init(&l.m.work, args.len + 2);
         _ = try list.addAll(args);
@@ -1789,7 +1989,7 @@ pub const Lower = struct {
             break :blk "\tblx r5\n";
         };
         var o = o0;
-        const t = try l.temp(32, 16);
+        const t = try l.temp(@max(32, rt.size), 16);
         // Another function gives r4 back; nothing else may be in it.
         o.gp |= 1 << 4;
         _ = try list.add(.{ try l.addr(t), Loc.gp(4) });
@@ -1821,6 +2021,7 @@ pub const Lower = struct {
     /// Calls constructor or destructor `f` on the object at `this_`; more arguments follow it.
     pub fn callMember(l: *Lower, f: u32, v: mangle.Variant, this_: V, rest: []const Arg) Error!void {
         const g = try l.m.functionOf(f, v);
+        if (l.u.target.msvc()) return ms_gen.callMember(l, g, f, v, this_, rest);
         const with_vtt = try gen_virtual.takesVtt(l, f, v);
         const first: usize = if (with_vtt) 2 else 1;
         const args = try l.m.work.take(Arg, rest.len + first);
@@ -1842,7 +2043,7 @@ pub const Lower = struct {
             m.local_list.at(i).where = where;
             return;
         }
-        try m.locals.put(d, try m.local_list.add(.{ .decl = d, .where = where }));
+        try m.locals.put(d, try m.local_list.add(.{ .decl = d, .where = where, .block = l.debug_block }));
     }
     /// Where variable `d` of this function is; null if it has none. A reference is what it refers to.
     pub fn localRef(l: *Lower, d: u32) Error!?Ref {
@@ -1860,12 +2061,16 @@ pub const Lower = struct {
     }
     /// The address of a function or static object.
     pub fn global(l: *Lower, g: *Global) Error!Ref {
+        // Data of a DLL: the linker has a word with its address.
+        if (l.m.isImported(g)) return .{ .p = try l.load(l.ptr, .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.symNamed(try l.m.importOf(g), false) }) }, false) };
         if (g.thread_local and l.m.hasThreads()) return .{ .p = try l.threadLocal(g) };
         return .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.symOf(g) }) };
     }
     /// Static variable `d` as the program sees it: it has begun, and a reference is what it refers to.
     pub fn variable(l: *Lower, d: u32) Error!Ref {
-        if (try l.m.wrapperOf(d)) |w| {
+        if (l.u.target.msvc()) {
+            if (try l.m.beginsInThread(d)) try ms_gen.beginThread(l);
+        } else if (try l.m.wrapperOf(d)) |w| {
             const r = try l.call(.{ .sym = try l.m.calleeOf(w) }, false, l.ptrRep(), try l.abiRep(l.ptrRep(), 0), &.{}, false, null);
             return .{ .p = r.v };
         }
@@ -1876,9 +2081,19 @@ pub const Lower = struct {
     pub fn threadLocal(l: *Lower, g: *module.Global) Error!V {
         const m = l.m;
         try m.need(g);
-        const name = try m.quoted(g.link);
+        if (m.o.emulated_tls) {
+            const about = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try m.symOf(g) });
+            return (try l.callNamed("__emutls_get_address", l.ptrRep(), &.{.{ .v = about }}, &.{l.ptrRep()})).v;
+        }
+        const asked: ?cpu_.Model = if (g.what == .variable) (if (m.u.linkageOf(g.decl)) |k| k.tls_model else null) else null;
+        return l.threadAddress(g.link, g.defined, asked);
+    }
+    /// `link`: its name; `defined`: it is in this file; `asked`: the model the program says.
+    pub fn threadAddress(l: *Lower, link: []const u8, defined: bool, asked: ?cpu_.Model) Error!V {
+        const m = l.m;
+        const model: cpu_.Model = asked orelse (m.o.tls_model orelse @as(cpu_.Model, if (m.o.pic and !m.o.pie) .dynamic else if (defined) .local_exec else .initial_exec));
+        const name = try m.quoted(link);
         if (m.cpu) |c| {
-            const model: cpu_.Model = if (m.o.pic and !m.o.pie) .dynamic else if (g.defined) .local_exec else .initial_exec;
             const x = try c.threadLocal(c.ctx, m, name, model);
             return (try l.blob(x.text, &.{}, .{ .gp = x.changed.gp, .sse = x.changed.sse, .stack = x.stack, .ret = .{ .{ .ty = l.ptr, .loc = l.reg(0) }, .{} } }))[0];
         }
@@ -1903,8 +2118,6 @@ pub const Lower = struct {
                 text = try l.format("\tadrp x1, _tls_index\n\tldr w1, [x1, :lo12:_tls_index]\n\tldr x0, [x18, #88]\n\tldr x0, [x0, x1, lsl #3]\n\tadd x0, x0, :secrel_hi12:{s}\n\tadd x0, x0, :secrel_lo12:{s}\n", .{ name, name });
             },
             .elf => {
-                const shared = m.o.pic and !m.o.pie;
-                const model: enum { local_exec, initial_exec, dynamic } = if (shared) .dynamic else if (g.defined) .local_exec else .initial_exec;
                 switch (model) {
                     .local_exec => text = if (x86)
                         try l.format("\tmovq %fs:0, %rax\n\tleaq {s}@TPOFF(%rax), %rax\n", .{name})
@@ -2025,7 +2238,7 @@ pub const Lower = struct {
     }
     fn early(l: *Lower, inst: ir.Inst) Error!V {
         var i = inst;
-        i.loc = l.loc;
+        i.loc = try l.spot();
         const v = try l.f.make(i);
         if (l.full.after == none) l.f.linkFirst(l.full.block, v) else l.f.linkAfter(l.full.after, v);
         l.full.after = v;
@@ -2039,19 +2252,19 @@ pub const Lower = struct {
             .frame => return gen_coroutine.release(l, c),
             .end_catch => {
                 l.nothrow = !c.noisy;
-                _ = try l.call(.{ .sym = try l.m.library("__cxa_end_catch") }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);
+                _ = try l.call(.{ .sym = try l.m.library(try ms_eh.nameOf(l, "__cxa_end_catch")) }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);
                 return;
             },
             else => return,
         }
-        if (c.behind) return l.destroy(.{ .p = try l.load(l.ptr, try l.slotRef(c.slot), false) }, c.ty);
-        if (c.flag == none) return l.destroy(try l.slotRef(c.slot), c.ty);
+        const r: Ref = if (c.behind) .{ .p = try l.load(l.ptr, try l.slotRef(c.slot), false) } else if (c.slot == none) .{ .p = c.p, .off = c.off } else try l.slotRef(c.slot);
+        if (c.behind or c.flag == none) return l.destroy(r, c.ty);
         const yes = try l.newBlock();
         const end = try l.newBlock();
         const on = try l.load(.i8, try l.slotRef(c.flag), false);
         try l.branch(try l.cmpc(.ne, .i8, on, 0), yes, end, 0);
         l.cur = yes;
-        try l.destroy(try l.slotRef(c.slot), c.ty);
+        try l.destroy(if (c.slot == none) r else try l.slotRef(c.slot), c.ty);
         try l.enter(end);
     }
     /// Destroys what was made since `depth`, on a way that leaves; the others still have it.

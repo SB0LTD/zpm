@@ -1215,6 +1215,8 @@ fn argFromObject(p: *Parser, e: u32, ty: Type, where: u32) Error!Arg {
     const old = u.named(Unit.global, name);
     if (old != none) return .{ .kind = .address, .ty = ty, .x = old };
     u.decl(d).name = name;
+    // The names of Visual C++ would have more around it.
+    if (u.target.msvc()) u.decl(d).asm_name = name;
     try u.makeVisible(Unit.global, name, d);
     return .{ .kind = .address, .ty = ty, .x = d };
 }
@@ -1227,7 +1229,7 @@ fn argFromValue(p: *Parser, v: constant.Value, ty: Type, where: u32) Error!Arg {
         },
         .real => |r| {
             const bits: u128 = switch (p.u.types.kind(ty)) {
-                .float16 => @as(u16, @bitCast(@as(f16, @floatCast(r)))),
+                .fp16, .float16 => @as(u16, @bitCast(@as(f16, @floatCast(r)))),
                 .float => @as(u32, @bitCast(@as(f32, @floatCast(r)))),
                 .double => @as(u64, @bitCast(@as(f64, @floatCast(r)))),
                 else => return p.failAt(where, "a long double as a template argument is not supported", none),
@@ -1235,7 +1237,7 @@ fn argFromValue(p: *Parser, v: constant.Value, ty: Type, where: u32) Error!Arg {
             return .{ .kind = .value, .ty = ty.bare(), .lo = @truncate(bits), .hi = 0 };
         },
         .address => |a| {
-            if (a.isNull()) return .{ .kind = .value, .ty = ty.bare() };
+            if (a.isNull() and a.offset == 0) return .{ .kind = .value, .ty = ty.bare() };
             if (a.base != .decl) return p.failAt(where, "this address cannot be a template argument", none);
             if (a.offset != 0) return p.failAt(where, "a template argument that points into an object is not supported", none);
             return .{ .kind = .address, .ty = ty.bare(), .x = a.x };
@@ -1285,7 +1287,7 @@ pub fn valueOfArg(p: *Parser, a: Arg, where: u32) Error!u32 {
         .value => {
             if (u.types.isFloat(a.ty)) {
                 const r: f128 = switch (u.types.kind(a.ty)) {
-                    .float16 => @as(f16, @bitCast(@as(u16, @truncate(a.lo)))),
+                    .fp16, .float16 => @as(f16, @bitCast(@as(u16, @truncate(a.lo)))),
                     .float => @as(f32, @bitCast(@as(u32, @truncate(a.lo)))),
                     else => @as(f64, @bitCast(a.lo)),
                 };
@@ -1738,6 +1740,7 @@ pub fn functionFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!u32 {
         d = try decls.declarator(p, if (spec.ty == types.no_type) .basic(.void) else spec.ty, .named);
     }
     try decls.attributes(p, &spec.attributes);
+    try decls.conventions(p, &spec.attributes, &d, false);
     d.ty = try decls.vectorType(p, &spec.attributes, d.ty, d.loc);
     while (p.at(.ident)) p.next();
     if (u.types.kind(d.ty) != .func) return p.failAt(where, "with these arguments '{s}' is no function", u.decl(t).name);

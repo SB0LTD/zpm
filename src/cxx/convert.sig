@@ -132,7 +132,7 @@ fn isNoexceptOf(p: *const Parser, from: Type, to: Type) bool {
     const t = &p.u.types;
     const a = t.node(from);
     const b = t.node(to);
-    return a.flags.noexcept and !b.flags.noexcept and a.a == b.a and a.b == b.b and a.cv == b.cv and a.flags.variadic == b.flags.variadic and a.flags.ref == b.flags.ref;
+    return a.flags.noexcept and !b.flags.noexcept and a.a == b.a and a.b == b.b and a.cv == b.cv and a.flags.variadic == b.flags.variadic and a.flags.ref == b.flags.ref and a.convention == b.convention;
 }
 
 /// Conversions between types that are no classes: `from` has decayed already.
@@ -158,7 +158,7 @@ fn standard(p: *Parser, e: u32, from_: Type, to_: Type, where: u32) Error!Conv {
         if (t.isArithmetic(from) or enum_from) {
             const promoted = try check.promoted(p, from);
             const is_promotion = (t.isInteger(from) or enum_from) and promoted.sameBare(to) and !promoted.sameBare(from);
-            const float_up = f == .float and k == .double;
+            const float_up = (f == .float and k == .double) or (f == .fp16 and k == .float);
             c.rank = if (is_promotion or float_up) .promotion else .conversion;
             return c;
         }
@@ -820,7 +820,7 @@ fn variadic(p: *Parser, e: u32) Error!u32 {
     }
     const d = t.unatomic(try t.decay(x.ty)).bare();
     const target = switch (t.kind(d)) {
-        .float, .float16 => Type.basic(.double),
+        .float, .fp16, .float16 => Type.basic(.double),
         .nullptr => try t.pointer(.basic(.void)),
         else => if (t.isInteger(d) or (t.kind(d) == .enum_ and !isScoped(p, d))) try check.promoted(p, d) else d,
     };

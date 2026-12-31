@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const diagnostic = @import("diagnostic.sig");
+const x86 = @import("opt").x86_lower;
 
 pub const Options = struct {
     /// 17, 20, 23 or 26 (libc++ itself is built as 26).
@@ -14,10 +15,20 @@ pub const Options = struct {
     thread_sanitizer: bool = false,
     /// -fno-access-control takes it away: `private` and `protected` mean nothing then.
     access_control: bool = true,
+    /// Somebody asks which parameters are said not to be null: they are remembered.
+    nonnull: bool = false,
     /// -fwasm-exceptions: the engine passes them on.
     wasm_exceptions: bool = false,
     /// The -W flags.
     warnings: diagnostic.Set = .{},
+    /// The target is Microsoft's (`Target.msvc`): what the preprocessor has to know.
+    msvc: bool = false,
+    /// Of Microsoft's ABI: the compiler's version the headers ask for (`_MSC_VER`), and whether the
+    /// C library is a DLL.
+    msc_version: u32 = 1944,
+    msvc_dll: bool = false,
+    /// The processor is an x86: `__has_builtin` knows its functions.
+    x86: bool = false,
 };
 
 /// Type traits: written like calls whose arguments are types. The field's name is the spelling.
@@ -148,6 +159,9 @@ pub const Builtin = enum(u8) {
     __builtin_ctzll,
     __builtin_expect,
     __builtin_extract_return_addr,
+    __builtin_ffs,
+    __builtin_ffsl,
+    __builtin_ffsll,
     __builtin_frame_address,
     __builtin_huge_val,
     __builtin_huge_valf,
@@ -165,6 +179,9 @@ pub const Builtin = enum(u8) {
     __builtin_nanl,
     __builtin_operator_delete,
     __builtin_operator_new,
+    __builtin_parity,
+    __builtin_parityl,
+    __builtin_parityll,
     __builtin_popcount,
     __builtin_popcountl,
     __builtin_popcountll,
@@ -172,6 +189,7 @@ pub const Builtin = enum(u8) {
     __builtin_return_address,
     __builtin_strlen,
     __builtin_sub_overflow,
+    __builtin_thread_pointer,
     __builtin_trap,
     __builtin_unreachable,
     __builtin_va_copy,
@@ -261,6 +279,10 @@ pub const Builtin = enum(u8) {
     __builtin_coro_noop,
     __builtin_coro_frame,
     __builtin_coro_size,
+    // x86_vectors.sig; the name stands in the tree of the callee.
+    /// One of `__builtin_ia32_`.
+    ia32_function,
+    general_function,
     // builtins.sig
     /// One of `libraryFunction`.
     library_function,
@@ -370,14 +392,48 @@ const elementwise_names = [_][]const u8{
     "fma",
 };
 
+/// Those that x86_vectors.sig alone knows.
+const elementwise_x86 = [_][]const u8{
+    "",
+    "maxnum minnum add_sat sub_sat clzg ctzg",
+    "fshl fshr",
+};
+
+/// Where `name` stands in the lists: how many arguments it has.
+fn argumentsIn(lists: []const []const u8, name: []const u8) ?usize {
+    for (lists, 1..) |list, n| {
+        var words = std.mem.tokenizeScalar(u8, list, ' ');
+        while (words.next()) |w| if (std.mem.eql(u8, w, name)) return n;
+    }
+    return null;
+}
+
 pub fn elementwise(full: []const u8) ?Elementwise {
     if (std.mem.eql(u8, full, "__builtin_ordered_reduce_fadd") or std.mem.eql(u8, full, "__builtin_reduce_assoc_fadd")) return .{ .name = full, .args = 2, .sums = true };
     const name = std.mem.cutPrefix(u8, full, "__builtin_elementwise_") orelse return null;
-    for (elementwise_names, 1..) |list, n| {
-        var words = std.mem.tokenizeScalar(u8, list, ' ');
-        while (words.next()) |w| if (std.mem.eql(u8, w, name)) return .{ .name = w, .args = n };
-    }
-    return null;
+    return .{ .name = name, .args = argumentsIn(&elementwise_names, name) orelse return null };
+}
+
+/// How many arguments the function `text`, `elementwise_` and what it does, has: x86_vectors.sig does
+/// it with whole vectors.
+pub fn elementwiseArguments(text: []const u8) ?usize {
+    const name = std.mem.cutPrefix(u8, text, "elementwise_") orelse return null;
+    return argumentsIn(&elementwise_names, name) orelse argumentsIn(&elementwise_x86, name);
+}
+
+/// `target("...")` is carried out on an x86 only.
+pub fn hasTarget(o: *const Options, name: []const u8) bool {
+    return o.x86 and std.mem.eql(u8, plain(name), "target");
+}
+
+/// Functions of x86_vectors.sig, for `__has_builtin`.
+pub fn hasVectorBuiltin(o: *const Options, full: []const u8) bool {
+    const name = std.mem.cutPrefix(u8, full, "__builtin_") orelse return false;
+    if (isIn(name, &.{ "nondeterministic_value", "nontemporal_load", "nontemporal_store" })) return true;
+    if (!o.x86) return false;
+    if (isIn(name, &.{ "readcyclecounter", "cpu_init", "cpu_supports", "cpu_is" }) or elementwiseArguments(name) != null) return true;
+    const b = x86.find(std.mem.cutPrefix(u8, name, "ia32_") orelse return false) orelse return false;
+    return b.how.len != 0;
 }
 
 /// Keywords that `__has_builtin` knows as well.
@@ -443,7 +499,19 @@ pub fn hasExtension(o: *const Options, name: []const u8) bool {
 }
 
 /// Attributes whose meaning is carried out, or which may be ignored without changing the program.
-/// The value is what `__has_cpp_attribute` gives. `scope` is "", "gnu" or "clang" (also `_Clang`).
+/// The value is what `__has_cpp_attribute` gives. `scope` is "", "gnu" or "clang" (also `_Clang`),
+/// or with Microsoft's ABI "msvc", where the standard's `no_unique_address` is not carried out.
+pub fn hasAttributeFor(o: *const Options, scope: []const u8, name: []const u8) u32 {
+    if (o.msvc) {
+        if (isIn(scope, &.{"msvc"})) return @intFromBool(isIn(name, &.{ "no_unique_address", "forceinline", "noinline", "intrinsic", "constexpr" }));
+        if (plain(scope).len == 0 and isIn(name, &.{"no_unique_address"})) return 0;
+    }
+    return hasAttribute(scope, name);
+}
+/// `__has_declspec_attribute`.
+pub fn hasDeclspec(name: []const u8) bool {
+    return isIn(name, &.{ "align", "allocate", "allocator", "code_seg", "deprecated", "dllexport", "dllimport", "empty_bases", "noalias", "noinline", "noreturn", "nothrow", "novtable", "restrict", "safebuffers", "selectany", "thread", "uuid" });
+}
 pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
     const n = plain(name);
     const s = plain(scope);
@@ -485,7 +553,11 @@ pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
         "import_name",
         "malloc",
         "may_alias",
+        "min_vector_width",
         "no_sanitize",
+        "no_sanitize_coverage",
+        "no_sanitize_thread",
+        "no_sanitize_undefined",
         "noinline",
         "nonnull",
         "noreturn",
@@ -495,6 +567,7 @@ pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
         "returns_nonnull",
         "returns_twice",
         "section",
+        "tls_model",
         "unused",
         "used",
         "vector_size",
@@ -508,6 +581,8 @@ pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
         "capability",
         "exclude_from_explicit_instantiation",
         "ext_vector_type",
+        "neon_polyvector_type",
+        "neon_vector_type",
         "internal_linkage",
         "lifetimebound",
         "no_specializations",

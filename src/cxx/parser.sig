@@ -77,6 +77,10 @@ pub const no_limit = lookup.no_limit;
 /// Where to come back to.
 pub const Mark = struct { pos: u32, stack: u32, scope: u32, half: bool, pending: u32 };
 
+/// The tokens between `#pragma clang attribute push` and `pop`, and the text of `target("...")` for
+/// the functions declared there. Templates are read again at the same place.
+pub const Region = struct { start: u32, end: u32 = none, target: Sym };
+
 /// Whether an argument stands for any number of them: `T...` of a pack that is not known.
 pub fn isExpansion(u: *const Unit, a: types.Arg) bool {
     return switch (a.kind) {
@@ -112,6 +116,9 @@ pub const Parser = struct {
     packing: u32 = 0,
     packing_stack: [32]u32 = undefined,
     packing_depth: u32 = 0,
+    /// #pragma clang attribute, on an x86: x86_vectors.sig.
+    regions: [256]Region = undefined,
+    nregions: u32 = 0,
     /// Inside a template instantiation inside a template instantiation ...
     depth: u32 = 0,
     /// Classes being read whose members' bodies wait until the outermost is complete.
@@ -144,6 +151,9 @@ pub const Parser = struct {
     /// What `new` gave them.
     heap: base.List(memory.Memory),
     serial: u32 = 0,
+    /// Static data gets what can be known now: numbers become pointers and back, which a constant
+    /// expression does not allow.
+    folding: bool = false,
     /// convert.sig: the conversions of the candidates of the calls being resolved.
     convs: base.List(convert.Conv),
     /// The names read last, each at the place its first token says: what could be a type or an

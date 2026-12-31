@@ -34,19 +34,22 @@ pub const Arch = enum {
     sparc,
     avr,
     m68k,
+    /// eBPF and Solana's sBPF: `Target.bpf`.
+    bpfel,
+    bpfeb,
     /// Their format is called `elf` here; object.sig writes an object of WebAssembly.
     wasm32,
     wasm64,
 
     pub fn is64(a: Arch) bool {
         return switch (a) {
-            .x86_64, .aarch64, .riscv64, .loongarch64, .s390x, .mips64, .mips64el, .powerpc64, .powerpc64le, .sparc64, .wasm64 => true,
+            .x86_64, .aarch64, .riscv64, .loongarch64, .s390x, .mips64, .mips64el, .powerpc64, .powerpc64le, .sparc64, .wasm64, .bpfel, .bpfeb => true,
             else => false,
         };
     }
     /// The most significant byte of a number comes first.
     pub fn isBig(a: Arch) bool {
-        return a == .s390x or a == .mips or a == .mips64 or a == .powerpc64 or a == .powerpc or a.isSparc() or a == .m68k;
+        return a == .s390x or a == .mips or a == .mips64 or a == .powerpc64 or a == .powerpc or a.isSparc() or a == .m68k or a == .bpfeb;
     }
     pub fn isSparc(a: Arch) bool {
         return a == .sparc64 or a == .sparc;
@@ -56,6 +59,9 @@ pub const Arch = enum {
             .powerpc64, .powerpc64le, .powerpc, .powerpcle => true,
             else => false,
         };
+    }
+    pub fn isBpf(a: Arch) bool {
+        return a == .bpfel or a == .bpfeb;
     }
     pub fn isWasm(a: Arch) bool {
         return a == .wasm32 or a == .wasm64;
@@ -87,6 +93,8 @@ pub const Target = struct {
     thumb: enum { all, v6, v8m_base } = .all,
     /// SPARC of 32 bits: the object needs a V9 processor.
     v8plus: bool = false,
+    /// BPF: the kernel's processor, or a version of Solana's, which is the number in the header.
+    bpf: enum { kernel, sbpf0, sbpf1, sbpf2, sbpf3 } = .kernel,
 };
 
 pub const Diag = struct {

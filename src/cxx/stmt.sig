@@ -17,6 +17,7 @@ const comparisons = @import("compare.sig");
 const coroutines = @import("coroutine.sig");
 const trace = @import("trace.sig");
 const warnings = @import("warnings.sig");
+const ms_syntax = @import("ms_syntax.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -152,6 +153,11 @@ fn compound(p: *Parser, opens: bool) Error!u32 {
     const saved = p.scope;
     defer p.scope = saved;
     if (opens) p.scope = try u.newScope(.block, p.scope, none);
+    return compoundRest(p, where);
+}
+/// The statements up to `}`, in the scope that is open.
+fn compoundRest(p: *Parser, where: u32) Error!u32 {
+    const u = p.u;
     const mark = u.stack.len;
     while (!p.at(.r_brace)) {
         if (p.at(.eof)) return p.failAt(where, "this block has no '}'", none);
@@ -192,7 +198,7 @@ pub fn atDeclaration(p: *Parser) Error!bool {
     // Over the type.
     var words = false;
     while (true) switch (p.kind()) {
-        .kw_unsigned, .kw_signed, .kw_short, .kw_long, .kw_int, .kw_char, .kw_double, .kw_const, .kw_volatile, .kw_auto, .kw_void, .kw_bool, .kw_float, .kw_wchar_t, .kw_char8_t, .kw_char16_t, .kw_char32_t, .kw___int128, .kw___float128, .kw__Float16, .kw___complex__ => {
+        .kw_unsigned, .kw_signed, .kw_short, .kw_long, .kw_int, .kw_char, .kw_double, .kw_const, .kw_volatile, .kw_auto, .kw_void, .kw_bool, .kw_float, .kw_wchar_t, .kw_char8_t, .kw_char16_t, .kw_char32_t, .kw___int128, .kw___float128, .kw__Float16, .kw___fp16, .kw___bf16, .kw___complex__ => {
             words = true;
             p.next();
         },
@@ -448,6 +454,15 @@ pub fn statement(p: *Parser) Error!u32 {
             p.next();
             p.next();
             return p.make(.{ .op = .label, .a = l, .c = try labelled(p), .loc = where });
+        } else {
+            try ms_syntax.refuseTry(p);
+            if (try ms_syntax.condition(p)) |reads| {
+                if (!reads) return p.make(.{ .op = .empty, .loc = where });
+                const all = try compoundRest(p, where);
+                // These braces are no block: a variable in them would live on behind them.
+                for (u.list(u.tree(all).b)) |s| if (u.tree(s).op == .decl_stmt and u.list(u.tree(s).b).len != 0) return p.failAt(u.tree(s).loc, "a variable directly in __if_exists is not supported in a function", none);
+                return all;
+            }
         },
         else => {},
     }

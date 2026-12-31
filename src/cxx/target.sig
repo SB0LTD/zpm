@@ -7,7 +7,7 @@ const more = @import("target_more.sig");
 pub const Target = struct {
     arch: Arch = .x86_64,
     os: Os = .linux,
-    /// Linux only.
+    /// Of Linux the library. On Windows `msvc` asks for Microsoft's C++ ABI instead of MinGW's.
     libc: Libc = .gnu,
 
     pub const Arch = enum {
@@ -56,7 +56,16 @@ pub const Target = struct {
         }
     };
     pub const Os = enum { linux, macos, windows };
-    pub const Libc = enum { gnu, musl };
+    pub const Libc = enum { gnu, musl, msvc };
+
+    /// The classes, names, vtables and calls of Visual C++ (ms_*.sig).
+    pub fn msvc(t: Target) bool {
+        return t.os == .windows and t.libc == .msvc;
+    }
+    /// 32-bit x86 has conventions for calls that are a part of a function's type.
+    pub fn hasConventions(t: Target) bool {
+        return t.arch == .x86;
+    }
 
     pub fn isBig(t: Target) bool {
         return t.arch.isBig();
@@ -142,6 +151,7 @@ pub const Target = struct {
     }
     /// The bits long double means: 64, 80 or 128.
     pub fn longDoubleBits(t: Target) u32 {
+        if (t.msvc()) return 64;
         return switch (t.arch) {
             .x86_64, .x86, .m68k => 80,
             .arm, .thumb, .mips, .mipsel, .powerpc, .powerpc64, .powerpc64le => 64,
@@ -150,6 +160,7 @@ pub const Target = struct {
     }
     /// The bytes it takes, and its alignment.
     pub fn longDoubleSize(t: Target) struct { size: u32, alignment: u32 } {
+        if (t.msvc()) return .{ .size = 8, .alignment = 8 };
         if (t.arch == .x86) return .{ .size = 12, .alignment = 4 };
         if (t.arch == .m68k) return .{ .size = 12, .alignment = 2 };
         return if (t.longDoubleBits() == 64) .{ .size = 8, .alignment = t.wideAlign() } else .{ .size = 16, .alignment = t.plainAlign() };
@@ -194,6 +205,16 @@ fn floatType(w: *W, name: []const u8, suffix: []const u8, bits: u32) W.Error!voi
     try w.print("#define __{s}_HAS_DENORM__ 1\n#define __{s}_HAS_INFINITY__ 1\n#define __{s}_HAS_QUIET_NAN__ 1\n", .{ name, name, name });
 }
 
+/// The value of `__cplusplus`.
+pub fn standardValue(o: features.Options) []const u8 {
+    return switch (o.standard) {
+        17 => "201703L",
+        20 => "202002L",
+        23 => "202302L",
+        else => "202400L",
+    };
+}
+
 /// The text to read before a program. `error.WriteFailed`: the writer's buffer is too small (24 KB is enough).
 pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
     // libc++ and the systems' headers ask for the compiler they were written for: this version's
@@ -206,15 +227,8 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         \\#define __clang_version__ "23.1.0 (Sig)"
         \\#define __clang_literal_encoding__ "UTF-8"
         \\#define __VERSION__ "Sig C++"
-        \\#define __GNUC__ 4
-        \\#define __GNUC_MINOR__ 2
-        \\#define __GNUC_PATCHLEVEL__ 1
-        \\#define __GNUG__ 4
         \\#define __GXX_ABI_VERSION 1002
-        \\#define __GXX_WEAK__ 1
-        \\#define __GNUC_GNU_INLINE__ 1
         \\#define __DEPRECATED 1
-        \\#define __STDC__ 1
         \\#define __STDC_HOSTED__ 1
         \\#define __STDC_UTF_16__ 1
         \\#define __STDC_UTF_32__ 1
@@ -252,12 +266,18 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         \\#define __CHAR32_TYPE__ unsigned int
         \\
     );
-    try define(w, "__cplusplus", switch (o.standard) {
-        17 => "201703L",
-        20 => "202002L",
-        23 => "202302L",
-        else => "202400L",
-    });
+    // Microsoft's headers read `__STDC__` as "without extensions", and `__GNUC__` as another compiler.
+    if (!t.msvc()) try w.writeAll(
+        \\#define __GNUC__ 4
+        \\#define __GNUC_MINOR__ 2
+        \\#define __GNUC_PATCHLEVEL__ 1
+        \\#define __GNUG__ 4
+        \\#define __GXX_WEAK__ 1
+        \\#define __GNUC_GNU_INLINE__ 1
+        \\#define __STDC__ 1
+        \\
+    );
+    try define(w, "__cplusplus", standardValue(o));
     for ([_][]const u8{ "BOOL", "CHAR", "CHAR8_T", "CHAR16_T", "CHAR32_T", "WCHAR_T", "SHORT", "INT", "LONG", "LLONG", "POINTER" }) |n| {
         const free: u32 = if (std.mem.eql(u8, n, "LLONG") and !more.wideAtomics(t)) 1 else 2;
         try w.print("#define __GCC_ATOMIC_{s}_LOCK_FREE {d}\n#define __CLANG_ATOMIC_{s}_LOCK_FREE {d}\n", .{ n, free, n, free });
@@ -351,7 +371,7 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
     switch (t.arch) {
         .x86_64 => {
             for ([_][]const u8{ "__x86_64", "__x86_64__", "__amd64", "__amd64__", "__k8", "__k8__", "__MMX__", "__SSE__", "__SSE2__", "__FXSR__", "__SSE_MATH__", "__SSE2_MATH__", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8" }) |n| try defineInt(w, n, 1);
-            if (!mac) try w.writeAll("#define __SIZEOF_FLOAT128__ 16\n#define __FLOAT128__ 1\n");
+            if (!mac and !t.msvc()) try w.writeAll("#define __SIZEOF_FLOAT128__ 16\n#define __FLOAT128__ 1\n");
             if (!win) try w.writeAll("#define __code_model_small__ 1\n");
         },
         .aarch64 => {
@@ -375,7 +395,7 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         .macos => {
             try w.writeAll("#define __APPLE__ 1\n#define __APPLE_CC__ 6000\n#define __MACH__ 1\n#define __apple_build_version__ 21000000\n#define __STDC_NO_THREADS__ 1\n#define __DYNAMIC__ 1\n#define __strong\n#define __unsafe_unretained\n#define __weak __attribute__((objc_gc(weak)))\n");
         },
-        .windows => {
+        .windows => if (t.msvc()) try @import("ms_target.sig").predefined(t, o, w) else {
             try w.writeAll("#define _WIN32 1\n#define __WIN32 1\n#define __WIN32__ 1\n#define WIN32 1\n#define __MINGW32__ 1\n#define __MSVCRT__ 1\n#define WINNT 1\n#define __WINNT 1\n#define __WINNT__ 1\n#define _GNU_SOURCE 1\n#define __declspec(a) __attribute__((a))\n");
             // There is one convention on the processors with 64 bits.
             if (p_size == 8) {
@@ -388,7 +408,7 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
     }
     if (!win) try w.writeAll("#define __pic__ 2\n#define __PIC__ 2\n");
     if (long == 8) try w.writeAll("#define _LP64 1\n#define __LP64__ 1\n");
-    if (p_size == 4) try w.writeAll("#define _ILP32 1\n#define __ILP32__ 1\n");
+    if (p_size == 4 and !t.msvc()) try w.writeAll("#define _ILP32 1\n#define __ILP32__ 1\n");
     try define(w, "__clang_wide_literal_encoding__", if (win) "\"UTF-16\"" else "\"UTF-32\"");
 
     if (o.exceptions) try w.writeAll("#define __EXCEPTIONS 1\n#define __cpp_exceptions 199711L\n");

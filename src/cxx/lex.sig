@@ -178,6 +178,8 @@ pub const Kind = enum(u8) {
     kw__Atomic,
     kw__BitInt,
     kw__Float16,
+    kw___fp16,
+    kw___bf16,
 
     pub fn isKeyword(k: Kind) bool {
         return @backingInt(k) >= @backingInt(Kind.kw_alignas);

@@ -76,6 +76,8 @@ pub const Cpu = enum {
     x86,
     x64,
     arm64,
+    /// 32-bit ARM with Thumb-2.
+    arm,
 
     /// CV_CPU_TYPE_e
     pub fn compile3(c: Cpu) u16 {
@@ -83,6 +85,7 @@ pub const Cpu = enum {
             .x86 => 0x07,
             .x64 => 0xd0,
             .arm64 => 0xf6,
+            .arm => 0xf4,
         };
     }
     /// IMAGE_FILE_MACHINE_*
@@ -91,7 +94,38 @@ pub const Cpu = enum {
             .x86 => 0x014c,
             .x64 => 0x8664,
             .arm64 => 0xaa64,
+            .arm => 0x01c4,
         };
+    }
+    /// The CodeView number of the lowest `size` bytes of the register with this DWARF number, or of all
+    /// of it if they have no name of their own; null: it has none.
+    pub fn part(c: Cpu, dwarf: u32, size: u32) ?u16 {
+        switch (c) {
+            .x64 => if (dwarf < 8) {
+                // rax rdx rcx rbx rsi rdi rbp rsp
+                const names: [8]u16 = switch (size) {
+                    1 => .{ 1, 3, 2, 4, 324, 325, 326, 327 },
+                    2 => .{ 9, 11, 10, 12, 15, 16, 14, 13 },
+                    4 => .{ 17, 19, 18, 20, 23, 24, 22, 21 },
+                    else => return c.register(dwarf),
+                };
+                return names[dwarf];
+            } else if (dwarf < 16) switch (size) {
+                1 => return @intCast(344 + dwarf - 8),
+                2 => return @intCast(352 + dwarf - 8),
+                4 => return @intCast(360 + dwarf - 8),
+                else => {},
+            },
+            .arm64 => if (dwarf < 31) {
+                if (size <= 4) return @intCast(10 + dwarf); // w0-w30
+            } else if (dwarf >= 64 and dwarf < 96) switch (size) {
+                4 => return @intCast(100 + dwarf - 64), // s0-s31
+                8 => return @intCast(140 + dwarf - 64), // d0-d31
+                else => {},
+            },
+            .x86, .arm => {},
+        }
+        return c.register(dwarf);
     }
     /// The CodeView number of the whole register with this DWARF number; null: it has none.
     pub fn register(c: Cpu, dwarf: u32) ?u16 {
@@ -118,6 +152,12 @@ pub const Cpu = enum {
                 if (dwarf < 32) return @intCast(50 + dwarf);
                 if (dwarf == 32) return 83; // pc
                 if (dwarf >= 64 and dwarf < 96) return @intCast(180 + dwarf - 64); // q0-q31
+                return null;
+            },
+            .arm => {
+                // r0-r12, sp, lr, pc
+                if (dwarf < 16) return @intCast(10 + dwarf);
+                if (dwarf >= 256 and dwarf < 288) return @intCast(300 + dwarf - 256); // d0-d31
                 return null;
             },
         }
@@ -442,6 +482,15 @@ pub fn defrangeRegisterRel(o: *Out, reg: u16, offset: i32, range: Range) Error!v
     try range.write(o);
     try endSymbol(o, r);
 }
+/// The part of the variable at `offset_in_variable` is in memory there.
+pub fn defrangeRegisterRelPart(o: *Out, reg: u16, offset_in_variable: u12, offset: i32, range: Range) Error!void {
+    const r = try begin(o, S.defrange_register_rel);
+    try o.u16_(reg);
+    try o.u16_((@as(u16, offset_in_variable) << 4) | 1);
+    try o.int(i32, offset);
+    try range.write(o);
+    try endSymbol(o, r);
+}
 pub fn defrangeFramePointerRel(o: *Out, offset: i32, range: Range) Error!void {
     const r = try begin(o, S.defrange_framepointer_rel);
     try o.int(i32, offset);
@@ -712,6 +761,19 @@ pub const Basic = struct {
     pub const char: u32 = 0x0010;
     pub const uchar: u32 = 0x0020;
     pub const wchar: u32 = 0x0071;
+    /// `char` where it is a type of its own.
+    pub const real_char: u32 = 0x0070;
+    pub const char8: u32 = 0x007c;
+    pub const char16: u32 = 0x007a;
+    pub const char32: u32 = 0x007b;
+    /// `long` with 4 bytes.
+    pub const long: u32 = 0x0012;
+    pub const ulong: u32 = 0x0022;
+    pub const nullptr: u32 = 0x0103;
+    pub const complex32: u32 = 0x0050;
+    pub const complex64: u32 = 0x0051;
+    pub const complex80: u32 = 0x0052;
+    pub const complex128: u32 = 0x0053;
     pub const @"i16": u32 = 0x0072;
     pub const @"u16": u32 = 0x0073;
     pub const @"i32": u32 = 0x0074;
@@ -833,9 +895,33 @@ pub fn reference(o: *Out, to: u32, size: u8) Error!void {
     try pointerTo(o, to, size, 1);
 }
 fn pointerTo(o: *Out, to: u32, size: u8, mode: u32) Error!void {
+    try anyPointer(o, to, .{ .size = size, .mode = @fromBackingInt(@as(u3, @intCast(mode))) });
+}
+pub const Pointer = struct {
+    /// 4 or 8; of a pointer to a member what it takes.
+    size: u8,
+    mode: Mode = .pointer,
+    is_const: bool = false,
+    is_volatile: bool = false,
+    /// Of a pointer to a member: whether pointers have 8 bytes, the class, and how it is made
+    /// (CV_pmtype_e).
+    wide: bool = false,
+    class: u32 = 0,
+    representation: u16 = 0,
+
+    pub const Mode = enum(u3) { pointer = 0, reference = 1, member = 2, member_function = 3, rvalue_reference = 4 };
+};
+pub fn anyPointer(o: *Out, to: u32, x: Pointer) Error!void {
+    const of_member = x.mode == .member or x.mode == .member_function;
+    const wide = if (of_member) x.wide else x.size == 8;
     const r = try begin(o, LF.pointer);
     try o.u32_(to);
-    try o.u32_(@as(u32, if (size == 8) 0x0c else 0x0a) | (mode << 5) | (@as(u32, size) << 13));
+    try o.u32_(@as(u32, if (wide) 0x0c else 0x0a) | (@as(u32, @backingInt(x.mode)) << 5) |
+        (@as(u32, @intFromBool(x.is_volatile)) << 9) | (@as(u32, @intFromBool(x.is_const)) << 10) | (@as(u32, x.size) << 13));
+    if (of_member) {
+        try o.u32_(x.class);
+        try o.u16_(x.representation);
+    }
     try endType(o, r);
 }
 pub fn array(o: *Out, element: u32, index_type: u32, bytes: u64, name: []const u8) Error!void {
@@ -870,11 +956,103 @@ pub fn procedure(o: *Out, returns: u32, params: u16, arglist: u32) Error!void {
     try endType(o, r);
 }
 
+/// How a function is called.
+pub const Convention = enum(u8) { c = 0x00, fast = 0x04, standard = 0x07, this = 0x0b, vector = 0x18 };
+/// The same with another convention than that of C.
+pub fn procedureOf(o: *Out, returns: u32, convention: Convention, params: u16, arglist: u32) Error!void {
+    const r = try begin(o, LF.procedure);
+    try o.u32_(returns);
+    try o.u8_(@backingInt(convention));
+    try o.u8_(0);
+    try o.u16_(params);
+    try o.u32_(arglist);
+    try endType(o, r);
+}
+pub const Method = struct {
+    returns: u32,
+    class: u32,
+    /// The type of `this`; none: a static one.
+    this: u32 = Basic.none,
+    convention: Convention = .c,
+    is_constructor: bool = false,
+    params: u16,
+    arglist: u32,
+};
+pub fn memberFunction(o: *Out, x: Method) Error!void {
+    const r = try begin(o, LF.mfunction);
+    try o.u32_(x.returns);
+    try o.u32_(x.class);
+    try o.u32_(x.this);
+    try o.u8_(@backingInt(x.convention));
+    try o.u8_(if (x.is_constructor) 2 else 0);
+    try o.u16_(x.params);
+    try o.u32_(x.arglist);
+    try o.u32_(0); // what `this` is moved by
+    try endType(o, r);
+}
+/// The functions of a class with one name. `Fields.methods` refers to the list.
+pub const Overload = struct { attributes: u16, type: u32, table_offset: u32 = 0 };
+pub fn methodList(o: *Out, all: []const Overload) Error!void {
+    const r = try begin(o, LF.methodlist);
+    for (all) |x| {
+        try o.u16_(x.attributes);
+        try o.u16_(0);
+        try o.u32_(x.type);
+        if (introduces(x.attributes)) try o.u32_(x.table_offset);
+    }
+    try endType(o, r);
+}
+/// A table of `n` near pointers to virtual functions.
+pub fn tableShape(o: *Out, n: u16) Error!void {
+    const r = try begin(o, LF.vtshape);
+    try o.u16_(n);
+    for (0..(@as(usize, n) + 1) / 2) |_| try o.u8_(0x55);
+    try endType(o, r);
+}
+
 pub const Property = struct {
+    pub const constructor: u16 = 0x0002;
+    pub const nested: u16 = 0x0008;
+    pub const contains_nested: u16 = 0x0010;
     pub const forward: u16 = 0x0080;
     pub const scoped: u16 = 0x0100;
     pub const unique_name: u16 = 0x0200;
 };
+/// A class, struct, union or enum with everything. `unique`: what tells types with the same name
+/// apart; empty: the name does.
+pub const Udt = struct {
+    kind: u16,
+    members: u16 = 0,
+    property: u16 = 0,
+    fields: u32 = 0,
+    /// Of an enum.
+    underlying: u32 = 0,
+    shape: u32 = 0,
+    size: u64 = 0,
+    name: []const u8,
+    unique: []const u8 = "",
+};
+pub fn aggregate(o: *Out, x: Udt) Error!void {
+    const r = try begin(o, x.kind);
+    try o.u16_(x.members);
+    try o.u16_(x.property | if (x.unique.len != 0) Property.unique_name else 0);
+    if (x.kind == LF.@"enum") {
+        try o.u32_(x.underlying);
+        try o.u32_(x.fields);
+    } else {
+        try o.u32_(x.fields);
+        if (x.kind != LF.@"union") {
+            try o.u32_(0); // the class it comes from, which nobody writes
+            try o.u32_(x.shape);
+        }
+        try number(o, .{ .u = x.size });
+    }
+    // Both have to fit.
+    const most = max_name / 2;
+    try o.str(x.name[0..@min(x.name.len, @as(usize, if (x.unique.len != 0) most else max_name))]);
+    if (x.unique.len != 0) try o.str(x.unique[0..@min(x.unique.len, most)]);
+    try endType(o, r);
+}
 /// LF_STRUCTURE or LF_CLASS. A forward reference has the property, no fields and no size.
 pub fn structure(o: *Out, kind: u16, members: u16, property: u16, fields: u32, size: u64, name: []const u8) Error!void {
     const r = try begin(o, kind);
@@ -912,6 +1090,21 @@ pub fn funcId(o: *Out, scope: u32, ty: u32, name: []const u8) Error!void {
     try o.str(cut(name));
     try endType(o, r);
 }
+pub fn memberFuncId(o: *Out, class: u32, ty: u32, name: []const u8) Error!void {
+    const r = try begin(o, LF.mfunc_id);
+    try o.u32_(class);
+    try o.u32_(ty);
+    try o.str(cut(name));
+    try endType(o, r);
+}
+/// Where a type is in the source; `file`: the id of a string.
+pub fn udtSourceLine(o: *Out, ty: u32, file: u32, line: u32) Error!void {
+    const r = try begin(o, LF.udt_src_line);
+    try o.u32_(ty);
+    try o.u32_(file);
+    try o.u32_(line);
+    try endType(o, r);
+}
 pub fn stringId(o: *Out, substrings: u32, text: []const u8) Error!void {
     const r = try begin(o, LF.string_id);
     try o.u32_(substrings);
@@ -927,6 +1120,12 @@ pub fn buildInfoId(o: *Out, strings: []const u32) Error!void {
 }
 
 const public_access: u16 = 3;
+pub const Access = enum(u2) { none = 0, private = 1, protected = 2, public = 3 };
+/// What a member function is.
+pub const MethodKind = enum(u3) { plain = 0, virtual = 1, static = 2, friend = 3, introducing = 4, pure = 5, pure_introducing = 6 };
+pub fn methodAttributes(access: Access, kind: MethodKind, artificial: bool) u16 {
+    return @as(u16, @backingInt(access)) | (@as(u16, @backingInt(kind)) << 2) | (@as(u16, @intFromBool(artificial)) << 8);
+}
 
 /// The fields of a struct, union or enum: one or more records. A record that is full ends with a
 /// link to the rest. The rest needs the lower index, so the last record goes out first: `next`.
@@ -949,6 +1148,82 @@ pub const Fields = struct {
         try f.o.u32_(ty);
         try number(&f.o, .{ .u = offset });
         try f.o.str(cut(name));
+        try padType(&f.o, from);
+        f.count += 1;
+    }
+    /// A field with an access of its own.
+    pub fn data(f: *Fields, access: Access, ty: u32, offset: u64, name: []const u8) Error!void {
+        const from = try f.open(LF.member, @backingInt(access));
+        errdefer f.o.n = from;
+        try f.o.u32_(ty);
+        try number(&f.o, .{ .u = offset });
+        try f.o.str(cut(name));
+        try f.close(from);
+    }
+    pub fn base(f: *Fields, access: Access, ty: u32, offset: u64) Error!void {
+        const from = try f.open(LF.bclass, @backingInt(access));
+        errdefer f.o.n = from;
+        try f.o.u32_(ty);
+        try number(&f.o, .{ .u = offset });
+        try f.close(from);
+    }
+    /// `table`: the type of the pointer to the table with the offsets of virtual bases, which is
+    /// `table_at` bytes into the object; `slot`: which of them. `indirect`: a base of a base.
+    pub fn virtualBase(f: *Fields, access: Access, indirect: bool, ty: u32, table: u32, table_at: u64, slot: u64) Error!void {
+        const from = try f.open(if (indirect) LF.ivbclass else LF.vbclass, @backingInt(access));
+        errdefer f.o.n = from;
+        try f.o.u32_(ty);
+        try f.o.u32_(table);
+        try number(&f.o, .{ .u = table_at });
+        try number(&f.o, .{ .u = slot });
+        try f.close(from);
+    }
+    pub fn staticData(f: *Fields, access: Access, ty: u32, name: []const u8) Error!void {
+        const from = try f.open(LF.stmember, @backingInt(access));
+        errdefer f.o.n = from;
+        try f.o.u32_(ty);
+        try f.o.str(cut(name));
+        try f.close(from);
+    }
+    /// The only function of its name.
+    pub fn method(f: *Fields, x: Overload, name: []const u8) Error!void {
+        const from = try f.open(LF.onemethod, x.attributes);
+        errdefer f.o.n = from;
+        try f.o.u32_(x.type);
+        if (introduces(x.attributes)) try f.o.u32_(x.table_offset);
+        try f.o.str(cut(name));
+        try f.close(from);
+    }
+    pub fn methods(f: *Fields, count: u16, all: u32, name: []const u8) Error!void {
+        const from = try f.open(LF.method, count);
+        errdefer f.o.n = from;
+        try f.o.u32_(all);
+        try f.o.str(cut(name));
+        try f.close(from);
+        f.count += count - 1;
+    }
+    pub fn nested(f: *Fields, ty: u32, name: []const u8) Error!void {
+        const from = try f.open(LF.nesttype, 0);
+        errdefer f.o.n = from;
+        try f.o.u32_(ty);
+        try f.o.str(cut(name));
+        try f.close(from);
+    }
+    /// The pointer to the virtual functions. `ty`: a pointer to their shape.
+    pub fn virtualTable(f: *Fields, ty: u32) Error!void {
+        const from = try f.open(LF.vfunctab, 0);
+        errdefer f.o.n = from;
+        try f.o.u32_(ty);
+        try f.close(from);
+    }
+    fn open(f: *Fields, kind: u16, attributes: u16) Error!usize {
+        const from = f.o.n;
+        errdefer f.o.n = from;
+        try f.o.u16_(kind);
+        try f.o.u16_(attributes);
+        return from;
+    }
+    fn close(f: *Fields, from: usize) Error!void {
         try padType(&f.o, from);
         f.count += 1;
     }

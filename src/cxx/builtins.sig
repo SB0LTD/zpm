@@ -236,7 +236,7 @@ pub fn check(p: *Parser, x: *const Tree, b: Builtin, args: []const u32) base.Err
 /// The smallest number of the type that is kept with all its digits.
 fn smallest(p: *const Parser, ty: Type) f128 {
     return switch (p.u.types.kind(ty)) {
-        .float16 => std.math.floatMin(f16),
+        .fp16, .float16 => std.math.floatMin(f16),
         .float => std.math.floatMin(f32),
         .double => std.math.floatMin(f64),
         .ldouble => if (p.u.target.longDoubleBits() == 64) std.math.floatMin(f64) else std.math.floatMin(f128),

@@ -13,6 +13,7 @@ const mangle = @import("mangle.sig");
 const vtable = @import("vtable.sig");
 const module = @import("module.sig");
 const wasm_calls = @import("wasm_calls.sig");
+const ms_tables = @import("ms_tables.sig");
 
 const none = base.none;
 const Error = module.Error;
@@ -159,6 +160,7 @@ fn isIncomplete(m: *const Module, ty: Type) bool {
 /// The std::type_info of a type; const and volatile do not count.
 pub fn infoOf(m: *Module, of: Type) Error!*Global {
     const u = m.u;
+    if (u.target.msvc()) return ms_tables.descriptorOf(m, of);
     const ty = try u.types.withoutCv(of);
     const key = Module.keyOf(.type_info, ty.id, 0);
     if (m.known.get(key)) |g| return m.globals.at(g);
@@ -444,6 +446,20 @@ const Pointers = struct {
                     if (c.set and c.at == at * 8 and c.ty.sameBare(ty)) break;
                 } else return;
             }
+            if (u.target.msvc()) try ms_tables.pointersIn(m, x.relocs, d, at) else try x.tables(d, at);
+        }
+        const inside = shared or u.classOf(d).key == .@"union";
+        try x.inFields(d, at, inside);
+        const c = u.classOf(d).*;
+        for (0..c.nvbases) |k| {
+            const v = u.extra.items[c.vbases + 3 * k];
+            try x.inFields(v, at + layout.virtualBase(u, d, v).?, inside);
+        }
+    }
+    fn tables(x: *Pointers, d: u32, at: u64) Error!void {
+        const m = x.m;
+        const u = m.u;
+        {
             const mark = m.work.pos;
             defer m.work.pos = mark;
             const g = try vtable.group(m.p, &m.work, d);
@@ -457,13 +473,6 @@ const Pointers = struct {
                 } else false;
                 if (!old) _ = try x.relocs.add(.{ .at = at + y.at, .link = table.link, .add = point });
             }
-        }
-        const inside = shared or u.classOf(d).key == .@"union";
-        try x.inFields(d, at, inside);
-        const c = u.classOf(d).*;
-        for (0..c.nvbases) |k| {
-            const v = u.extra.items[c.vbases + 3 * k];
-            try x.inFields(v, at + layout.virtualBase(u, d, v).?, inside);
         }
     }
     fn inFields(x: *Pointers, d: u32, at: u64, shared: bool) Error!void {

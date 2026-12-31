@@ -32,6 +32,7 @@ pub const module = @import("module.sig");
 pub const vtable = @import("vtable.sig");
 pub const tables = @import("tables.sig");
 pub const lower = @import("lower.sig");
+pub const inlining = @import("inline.sig");
 pub const cpu = @import("cpu.sig");
 pub const arith = @import("arith.sig");
 pub const gen_expr = @import("gen_expr.sig");
@@ -51,11 +52,13 @@ pub const constraints = @import("constraints.sig");
 pub const bindings = @import("bindings.sig");
 pub const vectors = @import("vectors.sig");
 pub const inline_asm = @import("inline_asm.sig");
+pub const lto = @import("lto.sig");
 pub const dealloc = @import("dealloc.sig");
 pub const result = @import("result.sig");
 pub const memory = @import("memory.sig");
 pub const coroutine = @import("coroutine.sig");
 pub const gen_coroutine = @import("gen_coroutine.sig");
+pub const ubsan = @import("ubsan.sig");
 
 test {
     _ = base;
@@ -64,9 +67,23 @@ test {
     _ = features;
     _ = target;
     _ = @import("target_more.sig");
+    _ = @import("ms_target.sig");
+    _ = @import("ms_attr.sig");
+    _ = @import("ms_mangle.sig");
+    _ = @import("ms_layout.sig");
+    _ = @import("ms_vtable.sig");
+    _ = @import("ms_member.sig");
+    _ = @import("ms_gen.sig");
+    _ = @import("ms_tables.sig");
+    _ = @import("ms_intrinsics.sig");
+    _ = @import("ms_syntax.sig");
+    _ = @import("ms_eh.sig");
+    _ = @import("ms_test.sig");
     _ = @import("asm_more.sig");
+    _ = @import("x86_vectors.sig");
     _ = @import("more_calls.sig");
     _ = @import("wasm_calls.sig");
+    _ = @import("recipes.sig");
     _ = cpu;
     _ = pp;
     _ = types;
@@ -98,6 +115,7 @@ test {
     _ = gen_unwind;
     _ = landing;
     _ = debug;
+    _ = @import("debug_codeview.sig");
     _ = variadic;
     _ = atomics;
     _ = builtins;
@@ -114,6 +132,7 @@ test {
     _ = @import("warnings.sig");
     _ = @import("warnings_test.sig");
     _ = inline_asm;
+    _ = lto;
     _ = result;
     _ = coroutine;
     _ = gen_coroutine;
@@ -122,4 +141,5 @@ test {
     _ = @import("run_test.sig");
     _ = @import("run2_test.sig");
     _ = @import("gaps_test.sig");
+    _ = @import("x86_vectors_test.sig");
 }

@@ -6,6 +6,7 @@ const std = @import("std");
 const ir = @import("ir.sig");
 const cfg = @import("cfg.sig");
 const simplify = @import("simplify.sig");
+const variables = @import("variables.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
 const Error = ir.Error;
@@ -55,6 +56,7 @@ pub fn rotate(f: *Func, s: *Scratch) Error!bool {
                     if (map[x] == none) map[x] = try f.newSlot(ty.size(), @intCast(@ctz(ty.size())));
                     const a = try f.before(u, .{ .op = .slot, .ty = f.ptr, .aux = map[x] });
                     p.* = try f.before(u, .{ .op = .load, .ty = ty, .a = a });
+                    if (f.vars.said.len != 0) variables.moved(f, x, p.*);
                 }
             }
         }
@@ -69,6 +71,7 @@ pub fn rotate(f: *Func, s: *Scratch) Error!bool {
             }
             v = nx;
         }
+        if (f.vars.said.len != 0) variables.rotated(f, h);
         // The copy in front.
         const c = try f.newBlock();
         v = f.blocks[h].first;

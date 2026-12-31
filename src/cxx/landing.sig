@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const lower = @import("lower.sig");
+const ms_eh = @import("ms_eh.sig");
 
 const Error = lower.Error;
 const Lower = lower.Lower;
@@ -24,6 +25,11 @@ pub fn isNeeded(l: *const Lower) bool {
     // Nobody but the code itself asks: `writeActions`.
     if (l.m.arch == .wasm32) return false;
     return l.guards != 0 or l.strict;
+}
+
+/// Whether the slots of the function must be found from the frame pointer: ms_eh.sig.
+pub fn byFrame(l: *const Lower) bool {
+    return l.u.target.msvc() and isNeeded(l);
 }
 
 /// A name for the table of one function; it lives as long as the function.
@@ -38,7 +44,7 @@ pub fn head(l: *Lower, label: []const u8) Error![]const u8 {
         // ARM's own tables: the backend says so where the function ends.
         .elf => if (l.m.arch.isArm()) "" else l.format("\t.cfi_personality 155, {s}\n\t.cfi_lsda 27, {s}\n", .{ try l.m.wordFor("__gxx_personality_v0"), label }),
         .macho => l.format("\t.cfi_personality 155, ___gxx_personality_v0\n\t.cfi_lsda 16, {s}\n", .{label}),
-        .coff => "\t.seh_handler __gxx_personality_seh0, @unwind, @except\n",
+        .coff => if (l.u.target.msvc()) "\t.seh_handler " ++ ms_eh.personality ++ ", @unwind, @except\n" else "\t.seh_handler __gxx_personality_seh0, @unwind, @except\n",
     };
 }
 

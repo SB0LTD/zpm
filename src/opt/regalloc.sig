@@ -9,12 +9,15 @@
 const std = @import("std");
 const ir = @import("ir.sig");
 const cfg = @import("cfg.sig");
+const variables = @import("variables.sig");
+const x86_vector = @import("x86_vector.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
 const Error = ir.Error;
 const V = ir.V;
 const B = ir.B;
 const none = ir.none;
+const placement = @import("placement.sig");
 
 pub const rax = 0;
 pub const rcx = 1;
@@ -34,7 +37,7 @@ pub const late = 1;
 pub const def_at = 2;
 const step = 4;
 
-const Seg = struct { start: u32, end: u32, next: u32 };
+pub const Seg = struct { start: u32, end: u32, next: u32 };
 const Tie = struct { with: V, reg: u8, weight: f32, next: u32 };
 
 pub const Result = struct {
@@ -44,6 +47,8 @@ pub const Result = struct {
     slot: []u32,
     used_gp: u32,
     used_sse: u32,
+    /// When which value was where.
+    live: variables.Live = .{},
 };
 
 pub const Config = Conf;
@@ -211,6 +216,11 @@ pub const X86 = struct {
     pub fn allowed(_: u32, _: ir.Ty) bool {
         return true;
     }
+    /// DWARF's number of a register.
+    pub fn dwarf(g: u8) u16 {
+        const first = [8]u8{ 0, 2, 1, 3, 7, 6, 4, 5 };
+        return if (g < 8) first[g] else if (g < 16) g else @as(u16, g) - 16 + 17;
+    }
     /// Without the longer encodings where nothing else decides.
     pub fn costly(g: usize) bool {
         return g & 8 != 0;
@@ -232,6 +242,7 @@ pub const X86 = struct {
             .cas => k <= 1,
             .hadd => true,
             .fneg, .fabs => true,
+            .x86 => x86_vector.isLate(i.aux, k, cfg_.avx),
             else => false,
         };
     }
@@ -295,7 +306,7 @@ pub const X86 = struct {
                         r.addTie(v, i.c, 0, w);
                         r.addTie(i.c, v, 0, w);
                     },
-                    .add, .sub, .mul, .@"and", .@"or", .xor, .neg, .not, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .smin, .smax, .umin, .umax, .mask, .copy, .trunc, .zext, .sext, .bswap, .bitcast, .fma => {
+                    .add, .sub, .mul, .@"and", .@"or", .xor, .neg, .not, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .smin, .smax, .umin, .umax, .pairs, .mask, .copy, .trunc, .zext, .sext, .bswap, .bitcast, .fma, .extr => {
                         if (i.ty.isSse() and conf.avx and i.op != .copy and i.op != .fma) continue;
                         if (i.a != none) {
                             r.addTie(v, i.a, 0, w);
@@ -305,6 +316,10 @@ pub const X86 = struct {
                             r.addTie(v, i.b, 0, w * 0.9);
                             r.addTie(i.b, v, 0, w * 0.9);
                         }
+                    },
+                    .x86 => if (x86_vector.isTied(i.aux, conf.avx)) {
+                        r.addTie(v, i.a, 0, w);
+                        r.addTie(i.a, v, 0, w);
                     },
                     else => {},
                 }
@@ -319,7 +334,7 @@ pub const run = For(X86).run;
 pub fn freq(f: *const Func, b: B) f32 {
     var x: f32 = 1;
     for (0..@min(f.blocks[b].depth, 6)) |_| x *= 10;
-    return x;
+    return x * placement.weight(f, b);
 }
 
 /// Where the conventions want values, and copies worth saving, on every processor.
@@ -416,13 +431,14 @@ pub fn For(comptime T: type) type {
             const slot = try s.fill(u32, f.insts.len, none);
             const short = try s.fill(bool, f.insts.len, false);
             const mark = s.pos;
+            var live: variables.Live = .{};
             var round: u32 = 0;
             while (true) : (round += 1) {
                 if (round == 12) return error.Unsupported;
                 s.pos = mark;
                 @memset(reg, no_reg);
                 var used: u64 = 0;
-                if (try assign(f, s, conf, reg, slot, short, &used)) {
+                if (try assign(f, s, conf, reg, slot, short, &used, &live)) {
                     // What a callee of another convention destroys, this function has destroyed too.
                     for (f.rpo[0..f.nr]) |b| {
                         var v = f.blocks[b].first;
@@ -430,12 +446,12 @@ pub fn For(comptime T: type) type {
                             used |= f.call(v).gp_clobber | (@as(u64, f.call(v).sse_clobber) << T.vec);
                         };
                     }
-                    return .{ .reg = reg, .slot = slot, .used_gp = @intCast(used & ((1 << T.vec) - 1)), .used_sse = @intCast(used >> T.vec) };
+                    return .{ .reg = reg, .slot = slot, .used_gp = @intCast(used & ((1 << T.vec) - 1)), .used_sse = @intCast(used >> T.vec), .live = live };
                 }
             }
         }
 
-        fn assign(f: *Func, s: *Scratch, conf: T.Config, reg: []u8, slot: []u32, short: []bool, used: *u64) Error!bool {
+        fn assign(f: *Func, s: *Scratch, conf: T.Config, reg: []u8, slot: []u32, short: []bool, used: *u64, live: *variables.Live) Error!bool {
             const pos = try s.fill(u32, f.insts.len, none);
             const start = try s.take(u32, f.nb);
             const end = try s.take(u32, f.nb);
@@ -656,6 +672,9 @@ pub fn For(comptime T: type) type {
                     r.take(best, m);
                 }
             }
+            // It stays in `s` as long as the registers.
+            live.* = .{ .pos = pos, .start = start, .end = end, .seg = r.seg, .segs = r.segs };
+            for (r.busy[0..T.regs], live.busy[0..T.regs]) |x, *to| to.* = x;
             return !failed;
         }
 

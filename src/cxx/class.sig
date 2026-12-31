@@ -18,6 +18,7 @@ const constraints = @import("constraints.sig");
 const deduce = @import("deduce.sig");
 const comparisons = @import("compare.sig");
 const access_ = @import("access.sig");
+const ms_syntax = @import("ms_syntax.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -204,6 +205,8 @@ pub fn define(p: *Parser, d: u32, a: decls.Attributes) Error!void {
     c.being_defined = true;
     c.is_packed = a.is_packed;
     c.alignment = a.alignment;
+    c.novtable = a.novtable;
+    c.empty_bases = a.empty_bases;
     c.pack = p.packing;
     try decls.setLinkage(p, d, &a);
     const saved = .{ p.scope, p.class, p.this_type, p.greater_closes, p.function, p.lambda, p.access, p.who };
@@ -370,6 +373,14 @@ fn member(p: *Parser, m: *Members) Error!void {
         .kw___extension__ => p.next(),
         else => {},
     }
+    if (try ms_syntax.condition(p)) |reads| {
+        if (!reads) return;
+        while (!p.at(.r_brace)) {
+            if (p.at(.eof)) return p.fail("'}' is missing");
+            try member(p, m);
+        }
+        return p.next();
+    }
     if (try template.abbreviated(p, m.access)) return;
     const before = u.decls.len;
     var s = try decls.specifiers(p, true);
@@ -405,6 +416,7 @@ fn member(p: *Parser, m: *Members) Error!void {
             var d = try decls.declarator(p, ty, .named);
             var spec = s;
             try decls.attributes(p, &spec.attributes);
+            try decls.conventions(p, &spec.attributes, &d, s.typedef);
             d.ty = try decls.vectorType(p, &spec.attributes, d.ty, d.loc);
             if (s.typedef) {
                 _ = try u.declare(.{ .kind = .alias, .name = d.name.sym, .loc = d.loc, .scope = p.scope, .ty = d.ty, .flags = .{ .access = m.access } });

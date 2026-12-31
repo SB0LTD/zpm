@@ -20,6 +20,7 @@ const unit = @import("unit.sig");
 const features = @import("features.sig");
 const layout = @import("layout.sig");
 const constant_ = @import("constant.sig");
+const ms = @import("ms_mangle.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -34,8 +35,10 @@ pub const Variant = enum {
     complete,
     /// Without them (C2, D2).
     base,
-    /// Also frees the memory (D0).
+    /// Also frees the memory (D0). Of Visual C++: where its argument says so.
     deleting,
+    /// Of Visual C++ only: also of an array, if its argument says so.
+    vector_deleting,
 };
 
 pub const max_subs = 512;
@@ -140,6 +143,12 @@ pub const Mangler = struct {
             try m.put(m.u.text(x.asm_name));
             return m.out[0..m.len];
         }
+        if (m.u.target.msvc()) {
+            var w: ms.Mangler = .init(m.u, m.out);
+            const s = try w.symbol(d, v);
+            m.len = s.len;
+            return s;
+        }
         if (m.isPlain(d)) {
             try m.put(m.u.text(x.name));
             return m.out[0..m.len];
@@ -166,6 +175,10 @@ pub const Mangler = struct {
     /// `_ZTA` and the value of the constexpr variable `d`, whose object is known: the name of an
     /// object that is a template argument.
     pub fn ofObject(m: *Mangler, d: u32) Error![]const u8 {
+        if (m.u.target.msvc()) {
+            var w: ms.Mangler = .init(m.u, m.out);
+            return w.ofObject(d);
+        }
         m.loc = m.u.decl(d).loc;
         try m.put("_ZTA");
         try m.objectArgument(d);
@@ -339,6 +352,10 @@ pub const Mangler = struct {
     /// nobody can write, `Q` is followed by a vendor's expression, `u <name> E`, whose name is a hash of the
     /// tokens: every file that sees the same text gets the same name, but another compiler does not.
     fn constraint(m: *Mangler, d: u32) Error!void {
+        if (m.constraintOf(d)) |h| try m.print("Qu18requires{x:0>10}E", .{h & 0xff_ffff_ffff});
+    }
+    /// The hash of what is asked for, if anything is.
+    pub fn constraintOf(m: *Mangler, d: u32) ?u64 {
         const u = m.u;
         if (m.saysOf(d)) |s| return m.required(s.function, s);
         var h: std.hash.Fnv1a_64 = .init();
@@ -354,7 +371,7 @@ pub const Mangler = struct {
             m.spelled(&h, x.requires, &some);
         }
         m.spelled(&h, u.funcOf(d).requires_tokens, &some);
-        if (some) try m.print("Qu18requires{x:0>10}E", .{h.final() & 0xff_ffff_ffff});
+        return if (some) h.final() else null;
     }
     fn spelled(m: *Mangler, h: *std.hash.Fnv1a_64, r: unit.Range, some: *bool) void {
         if (r.empty()) return;
@@ -712,6 +729,8 @@ pub const Mangler = struct {
             .ullong => "y",
             .int128 => "n",
             .uint128 => "o",
+            .bf16 => "DF16b",
+            .fp16 => "Dh",
             .float16 => "DF16_",
             .float => "f",
             .double => "d",
@@ -722,6 +741,26 @@ pub const Mangler = struct {
             .decltype_auto => "Dc",
             else => null,
         };
+    }
+
+    /// The vectors of `arm_neon.h`: as `__Int8x16_t` on ARM64, elsewhere and at Apple as `__simd128_int8_t`.
+    fn neon(m: *Mangler, n: types.Node) Error!void {
+        const u = m.u;
+        const of = u.types.scalarSize(n.a).?.size;
+        const with_sign = u.types.isSigned(n.a);
+        const float = switch (u.types.kind(n.a)) {
+            .bf16, .fp16, .float16, .float, .double => true,
+            else => false,
+        };
+        const poly = n.hi == @backingInt(types.Types.Neon.polynomial);
+        const new = u.target.arch == .aarch64 and u.target.os != .macos;
+        const what: []const u8 = if (poly) "poly" else if (u.types.kind(n.a) == .bf16) "bfloat" else if (float) "float" else if (with_sign) "int" else "uint";
+        var buf: [40]u8 = undefined;
+        const s = (if (new)
+            std.fmt.bufPrint(&buf, "__{c}{s}{d}x{d}_t", .{ std.ascii.toUpper(what[0]), what[1..], 8 * of, n.b })
+        else
+            std.fmt.bufPrint(&buf, "__simd{d}_{s}{d}_t", .{ 8 * of * n.b, what, 8 * of })) catch return error.NoSpace;
+        try m.print("{d}{s}", .{ s.len, s });
     }
 
     pub fn typeName(m: *Mangler, t: Type) Error!void {
@@ -783,7 +822,7 @@ pub const Mangler = struct {
                 try m.put("U7_Atomic");
                 try m.typeName(n.a);
             },
-            .vector => {
+            .vector => if (u.types.neonOf(t) != .none) try m.neon(n) else {
                 // One of another kind of vector has the same name.
                 if (n.flags.by_expr) {
                     try m.put("Dv_");
@@ -1188,7 +1227,7 @@ pub const Mangler = struct {
         } else if (u.types.isFloat(t)) {
             // The bits, in hexadecimal, without leading zeros left out.
             switch (k) {
-                .float16 => try m.print("{x:0>4}", .{lo}),
+                .fp16, .float16 => try m.print("{x:0>4}", .{lo}),
                 .float => try m.print("{x:0>8}", .{lo}),
                 .double => try m.print("{x:0>16}", .{lo}),
                 else => return m.refuse("a long double as a template argument is not supported"),
@@ -1334,7 +1373,7 @@ pub const Mangler = struct {
                 return m.constant(ty, @truncate(bits), @truncate(bits >> 64));
             },
             .real => |r| return m.constant(ty, switch (u.types.kind(ty)) {
-                .float16 => @as(u16, @bitCast(@as(f16, @floatCast(r)))),
+                .fp16, .float16 => @as(u16, @bitCast(@as(f16, @floatCast(r)))),
                 .float => @as(u32, @bitCast(@as(f32, @floatCast(r)))),
                 .double => @as(u64, @bitCast(@as(f64, @floatCast(r)))),
                 else => 0,
@@ -1938,6 +1977,12 @@ test "types" {
     try b.expectType("A3_A4_i", try t.array(try t.array(int, 4), 3));
     try b.expectType("RA5_Kc", try t.lref(try t.withCv(try t.array(char, 5), true, false)));
     try b.expectType("Dv4_f", try t.vector(.basic(.float), 4, false));
+    try b.expectType("16__simd128_int8_t", try t.neonVector(.basic(.schar), 16, .vector));
+    b.u.target.arch = .aarch64;
+    try b.expectType("11__Int8x16_t", try t.neonVector(.basic(.schar), 16, .vector));
+    try b.expectType("PFv12__Poly16x4_tS_E", try t.pointer(try t.func(@"void", &.{ try t.neonVector(.basic(.ushort), 4, .polynomial), try t.neonVector(.basic(.ushort), 4, .polynomial) }, .{})));
+    try b.expectType("Dh", .basic(.fp16));
+    b.u.target.arch = .x86_64;
     try b.expectType("DB7_", try t.bitInt(7, false));
     try b.expectType("PVKi", try t.pointer(try t.withCv(int, true, true)));
 }

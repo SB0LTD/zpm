@@ -10,17 +10,35 @@ const std = @import("std");
 pub const ir = @import("ir.sig");
 pub const cfg = @import("cfg.sig");
 pub const inliner = @import("inline.sig");
+pub const whole = @import("whole.sig");
+pub const lto = @import("lto.sig");
 pub const mem2reg = @import("mem2reg.sig");
+pub const variables = @import("variables.sig");
 pub const simplify = @import("simplify.sig");
 pub const sanitize = @import("sanitize.sig");
+pub const ubsan = @import("ubsan.sig");
+pub const coverage = @import("coverage.sig");
 pub const protect = @import("protect.sig");
 pub const loops = @import("loops.sig");
 pub const switches = @import("switches.sig");
 pub const vector = @import("vector.sig");
+pub const counters = @import("counters.sig");
+pub const shape = @import("shape.sig");
+pub const pointers = @import("pointers.sig");
+pub const placement = @import("placement.sig");
+pub const dse = @import("dse.sig");
+pub const combine = @import("combine.sig");
+pub const fuse = @import("fuse.sig");
+pub const slp = @import("slp.sig");
+pub const tails = @import("tails.sig");
+pub const passes = @import("passes.sig");
+pub const machine = @import("machine.sig");
 pub const split64 = @import("split64.sig");
 pub const softfloat32 = @import("softfloat32.sig");
 pub const select = @import("select.sig");
 pub const regalloc = @import("regalloc.sig");
+pub const x86_vector = @import("x86_vector.sig");
+pub const x86_lower = @import("x86_lower.sig");
 pub const emit = @import("emit.sig");
 pub const arm64 = @import("arm64.sig");
 pub const loongarch64 = @import("loongarch64.sig");
@@ -32,6 +50,7 @@ pub const mips = @import("mips.sig");
 pub const arm32 = @import("arm32.sig");
 pub const x86_32 = @import("x86_32.sig");
 pub const bpf = @import("bpf.sig");
+pub const bpf_asm = @import("bpf_asm.sig");
 pub const avr = @import("avr.sig");
 pub const avr_asm = @import("avr_asm.sig");
 pub const m68k = @import("m68k.sig");
@@ -40,6 +59,7 @@ pub const m68k_long = @import("m68k_long.sig");
 pub const wasm = @import("wasm.sig");
 pub const softfloat = @import("softfloat.sig");
 pub const cabi = @import("cabi.sig");
+pub const prefetch = @import("prefetch.sig");
 pub const print = @import("print.sig");
 pub const testing = @import("testing.sig");
 pub const testing_x86_32 = @import("testing_x86_32.sig");
@@ -66,15 +86,17 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
         try cfg.analyze(f, s);
     }
     try watch.after("tidy");
-    if (try loops.rotate(f, s)) try cfg.analyze(f, s);
+    if (!o.off.has(.rotate) and try loops.rotate(f, s)) try cfg.analyze(f, s);
     try watch.after("rotate");
+    variables.begin(f, s);
     try mem2reg.run(f, s);
+    f.vars.done = true;
     try watch.after("mem2reg");
     for (0..6) |_| {
         var changed = try simplify.run(f, s);
         try cfg.analyze(f, s);
         try watch.after("simplify");
-        if (try simplify.thread(f, s)) {
+        if (!o.off.has(.thread) and try simplify.thread(f, s)) {
             changed = true;
             try cfg.analyze(f, s);
             try watch.after("thread");
@@ -84,7 +106,7 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
             try cfg.analyze(f, s);
             try watch.after("tidy after thread");
         }
-        if (try simplify.ifConvert(f, s)) {
+        if (!o.off.has(.@"if") and try simplify.ifConvert(f, s)) {
             changed = true;
             try cfg.analyze(f, s);
             try watch.after("ifConvert");
@@ -99,16 +121,25 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
         _ = try sanitize.run(f, s, t);
         try watch.after("sanitize");
     }
-    if (try loops.hoist(f, s)) try cfg.analyze(f, s);
+    if (!o.off.has(.counters) and try counters.run(f, s)) {
+        try watch.after("counters");
+        _ = try simplify.run(f, s);
+        try cfg.analyze(f, s);
+        try watch.after("simplify after counters");
+    }
+    if (o.unaligned and !o.off.has(.combine) and try combine.run(f, s)) try watch.after("combine");
+    if (!o.off.has(.dse) and try dse.run(f, s)) try watch.after("dse");
+    if (!o.off.has(.hoist) and try loops.hoist(f, s)) try cfg.analyze(f, s);
     try watch.after("hoist");
-    _ = try mem2reg.halves(f, s);
+    if (!o.off.has(.halves)) _ = try mem2reg.halves(f, s);
     try watch.after("halves");
     _ = try simplify.run(f, s);
     try cfg.analyze(f, s);
     try watch.after("last simplify");
     if (cfg.tidy(f)) try cfg.analyze(f, s);
     try watch.after("last tidy");
-    if (try vector.run(f, s, o)) {
+    if (o.bytes >= 16 and !o.off.has(.shape) and try shape.run(f, s, o.small)) try watch.after("shape");
+    if (!o.off.has(.vector) and try vector.run(f, s, o)) {
         try cfg.analyze(f, s);
         try watch.after("vector");
         try mem2reg.run(f, s);
@@ -118,7 +149,11 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
         if (cfg.tidy(f)) try cfg.analyze(f, s);
         try watch.after("simplify after vector");
     }
-    if (try loops.carry(f, s)) {
+    if (!o.off.has(.slp) and try slp.run(f, s, o)) {
+        _ = try simplify.dce(f, s);
+        try watch.after("slp");
+    }
+    if (!o.off.has(.carry) and try loops.carry(f, s)) {
         try cfg.analyze(f, s);
         try watch.after("carry");
         _ = try simplify.run(f, s);
@@ -126,7 +161,13 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
         if (cfg.tidy(f)) try cfg.analyze(f, s);
         try watch.after("simplify after carry");
     }
-    if (try loops.reduce(f, s)) try watch.after("reduce");
+    if (o.fma and !o.off.has(.fuse) and try fuse.run(f, s)) try watch.after("fuse");
+    if (!o.off.has(.tails) and try tails.run(f, s)) {
+        try cfg.analyze(f, s);
+        if (cfg.tidy(f)) try cfg.analyze(f, s);
+        try watch.after("tails");
+    }
+    if (!o.off.has(.reduce) and try loops.reduce(f, s)) try watch.after("reduce");
     _ = try simplify.dce(f, s);
     try watch.after("dce");
     // Last, so that only what is really in memory counts, and nothing moves the looks.
@@ -147,22 +188,48 @@ test {
     _ = ir;
     _ = cfg;
     _ = inliner;
+    _ = whole;
+    _ = lto;
     _ = mem2reg;
+    _ = variables;
     _ = simplify;
     _ = sanitize;
+    _ = ubsan;
+    _ = coverage;
     _ = protect;
     _ = loops;
     _ = switches;
     _ = vector;
+    _ = counters;
+    _ = shape;
+    _ = pointers;
+    _ = placement;
+    _ = dse;
+    _ = combine;
+    _ = fuse;
+    _ = slp;
+    _ = tails;
+    _ = passes;
+    _ = prefetch;
     _ = split64;
     _ = softfloat32;
     _ = arm32;
     _ = arm32.as;
+    _ = arm32.vector;
+    _ = @import("arm32_vector_test.sig");
     _ = select;
     _ = regalloc;
+    _ = x86_vector;
+    _ = x86_lower;
+    _ = @import("x86_vector_test.sig");
     _ = emit;
     _ = arm64;
     _ = arm64.as;
+    _ = arm64.vector;
+    _ = machine;
+    _ = @import("machine_test.sig");
+    _ = @import("wasm_vector.sig");
+    _ = @import("wasm_vector_test.sig");
     _ = loongarch64;
     _ = loongarch64.as;
     _ = @import("loongarch64_testing.sig");

@@ -3,6 +3,7 @@
 const std = @import("std");
 const ir = @import("ir.sig");
 const Ty = ir.Ty;
+pub const vector = @import("arm64_vector.sig");
 const none = ir.none;
 
 /// Register numbers: 0-30 general, 31 the stack pointer or zero (as the instruction has it),
@@ -119,8 +120,8 @@ pub const Op = enum(u8) {
     fabs,
     fsqrt,
     frint, // imm: 1 down, 2 up, 3 to zero
-    fmadd, // d <- a * b + c
-    fmla, // d <- d + a * b
+    fmadd, // d <- a * b + c; imm 1: -(a * b) + c, 2: a * b - c, 3: -(a * b) - c
+    fmla, // d <- d + a * b; imm 1: d - a * b
     fcmp,
     fcmp_zero,
     fcsel,
@@ -138,12 +139,17 @@ pub const Op = enum(u8) {
     vshl,
     vshr,
     vsar,
+    vushll, // the lower lanes twice as long, with zeros above; ty: the result's type
+    vsshll, // with the sign
     vsmin,
     vsmax,
     vumin,
     vumax,
     vcmeq, // all bits of each lane where a op b, else none
     vcmgt,
+    xtn, // the lower half of each lane of a; ty: a's type, whose upper half of d becomes 0
+    vaddp, // the sums of the pairs of lanes of a, then those of b
+    shrn4, // 8 bytes: bits 4 to 11 of each lane of 16 bits of a
     fcmeq,
     fcmge,
     dup, // from a general register
@@ -153,6 +159,7 @@ pub const Op = enum(u8) {
     zero,
     cnt, // bits set in each of 8 bytes
     addv, // the sum of 8 bytes
+    machine, // imm: an index of arm64_vector.sig, shift: its number, a, b, c: its operands
 };
 
 pub const Cond = enum(u4) { eq, ne, cs, cc, mi, pl, vs, vc, hi, ls, ge, lt, gt, le, al, nv };
@@ -424,8 +431,14 @@ pub fn encode(m: M, to: i64) error{Unsupported}!u32 {
             3 => @as(u32, if (v) 0x4ea19800 else 0x1e25c000),
             else => return error.Unsupported,
         } | dbl | a | d,
-        .fmadd => 0x1f000000 | dbl | c | dab,
-        .fmla => 0x4e20cc00 | dbl | dab,
+        .fmadd => @as(u32, switch (m.imm) {
+            0 => 0x1f000000,
+            1 => 0x1f008000,
+            2 => 0x1f208000,
+            3 => 0x1f200000,
+            else => return error.Unsupported,
+        }) | dbl | c | dab,
+        .fmla => @as(u32, if (m.imm != 0) 0x4ea0cc00 else 0x4e20cc00) | dbl | dab,
         .fcmp => 0x1e202000 | dbl | a | b,
         .fcmp_zero => 0x1e202008 | dbl | a,
         .fcsel => 0x1e200c00 | dbl | cc | dab,
@@ -446,8 +459,12 @@ pub fn encode(m: M, to: i64) error{Unsupported}!u32 {
             .vumin => 0x6e206c00,
             else => 0x6e206400,
         }) | field(lg, 22) | dab,
+        .vushll, .vsshll => if (lg == 0) error.Unsupported else @as(u32, if (m.op == .vushll) 0x2f00a400 else 0x0f00a400) | (@as(u32, 1) << @intCast(18 + lg)) | a | d,
         .vcmeq => 0x6e208c00 | field(lg, 22) | dab,
         .vcmgt => 0x4e203400 | field(lg, 22) | dab,
+        .xtn => if (lg == 0 or m.ty.size() != 16) error.Unsupported else 0x0e212800 | field(lg - 1, 22) | a | d,
+        .vaddp => 0x4e20bc00 | field(lg, 22) | dab,
+        .shrn4 => 0x0f0c8400 | a | d,
         .fcmeq => 0x4e20e400 | dbl | dab,
         .fcmge => 0x6e20e400 | dbl | dab,
         .vshl => 0x4f005400 | field(m.ty.elem().bits() + imm, 16) | a | d,
@@ -461,6 +478,7 @@ pub fn encode(m: M, to: i64) error{Unsupported}!u32 {
         .zero => 0x6f00e400 | d,
         .cnt => 0x0e205800 | a | d,
         .addv => 0x0e31b800 | a | d,
+        .machine => vector.encode(m.imm, d, m.a & 31, m.b & 31, m.c & 31, m.shift),
     };
 }
 
@@ -501,8 +519,14 @@ test "words" {
         .{ .{ .op = .ret }, 0xd65f03c0 },
         .{ .{ .op = .vsmax, .ty = .v4i32, .d = 32, .a = 33, .b = 34 }, 0x4ea26420 },
         .{ .{ .op = .vumin, .ty = .v16i8, .d = 32, .a = 33, .b = 34 }, 0x6e226c20 },
+        .{ .{ .op = .vushll, .ty = .v8i16, .d = 32, .a = 33 }, 0x2f08a420 },
+        .{ .{ .op = .vsshll, .ty = .v2i64, .d = 32, .a = 33 }, 0x0f20a420 },
         .{ .{ .op = .vcmeq, .ty = .v2i64, .d = 32, .a = 33, .b = 34 }, 0x6ee28c20 },
         .{ .{ .op = .vcmgt, .ty = .v8i16, .d = 32, .a = 33, .b = 34 }, 0x4e623420 },
+        .{ .{ .op = .xtn, .ty = .v8i16, .d = 32, .a = 33 }, 0x0e212820 },
+        .{ .{ .op = .xtn, .ty = .v2i64, .d = 32, .a = 33 }, 0x0ea12820 },
+        .{ .{ .op = .vaddp, .ty = .v16i8, .d = 32, .a = 33, .b = 34 }, 0x4e22bc20 },
+        .{ .{ .op = .shrn4, .ty = .v8i16, .d = 32, .a = 33 }, 0x0f0c8420 },
         .{ .{ .op = .fcmeq, .ty = .v4f32, .d = 32, .a = 33, .b = 34 }, 0x4e22e420 },
         .{ .{ .op = .fcmge, .ty = .v2f64, .d = 32, .a = 33, .b = 34 }, 0x6e62e420 },
         .{ .{ .op = .br, .a = 16 }, 0xd61f0200 },

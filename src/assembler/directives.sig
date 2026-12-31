@@ -6,6 +6,7 @@ const types = @import("types.sig");
 const core = @import("core.sig");
 const cfi = @import("cfi.sig");
 const lines = @import("lines.sig");
+const codeview = @import("codeview.sig");
 const x86 = @import("x86.sig");
 const powerpc = @import("powerpc.sig");
 
@@ -338,6 +339,7 @@ pub fn run(a: *Asm, s: *Source, w: []const u8, l: *Lex) Error!bool {
         try cfi.sehDirective(a, w, l);
         return true;
     }
+    if (startsWith(u8, w, ".cv_")) return codeview.directive(a, w, l);
     const d = table.get(w) orelse return false;
     switch (d) {
         .section => try section(a, l),

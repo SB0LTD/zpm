@@ -195,6 +195,7 @@ const Expander = struct {
                 .sparc64, .sparc => try x.sparcOperand(q, m),
                 .avr => try x.avrOperand(q, m),
                 .m68k => try x.m68kOperand(q, m),
+                .bpfel, .bpfeb => try x.bpfOperand(q, m),
                 .wasm32, .wasm64 => try x.wasmOperand(q, m),
             }
         }
@@ -725,6 +726,31 @@ const Expander = struct {
                     },
                     else => return x.fail("'{s}' is no pointer", .{mem.base}),
                 }
+            },
+        }
+    }
+
+    // ------------------------------------------------------------------- BPF
+
+    /// w: the lower half of a register. A place in memory is `(r1 + 8)`.
+    fn bpfOperand(x: *Expander, q: *const Operand, m: u8) Error!void {
+        const number = @import("bpf.sig").register;
+        switch (q.value) {
+            .label => |name| try x.put(name),
+            .imm => |v| if (m == 0) try x.print("{d}", .{v}) else return x.fail("a number has no modifier '{c}'", .{m}),
+            .symbol => |s| if (m == 0) try x.symbol(s.name, s.addend) else return x.fail("an address has no modifier '{c}'", .{m}),
+            .reg => |name| {
+                const n = number(name) orelse return x.fail("'{s}' is not a register", .{name});
+                switch (m) {
+                    0 => try x.put(name),
+                    'w' => try x.print("w{d}", .{n}),
+                    else => return x.fail("a register has no modifier '{c}'", .{m}),
+                }
+            },
+            .mem => |mem| {
+                if (m != 0) return x.fail("a place in memory has no modifier '{c}'", .{m});
+                if (mem.index.len > 0 or mem.symbol.len > 0 or number(mem.base) == null) return x.fail("this address is not supported", .{});
+                try x.print("({s} {c} {d})", .{ mem.base, @as(u8, if (mem.disp < 0) '-' else '+'), @abs(mem.disp) });
             },
         }
     }

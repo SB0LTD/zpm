@@ -238,6 +238,54 @@ fn expectKinds(all: Kinds, target: Target) !void {
         };
     }
 }
+test "a name for a symbol of another file" {
+    // As libtsan has it: calls of `memcpy` go to its own function, and no symbol `memcpy` is left.
+    const calls = [_]struct { []const u8, Target }{
+        .{ "call memcpy@PLT\n", elf64 },
+        .{ "bl memcpy\n", arm_elf },
+        .{ "call memcpy@plt\n", rv64 },
+    };
+    for (calls) |x| {
+        var buf: [600]u8 = undefined;
+        const out = try whole(try std.fmt.bufPrint(&buf, "memcpy = __sanitizer_internal_memcpy\nmemset = __sanitizer_internal_memset\n.text\n{s}", .{x[0]}), x[1]);
+        try testing.expect(out.relocs.len != 0);
+        try testing.expectEqualStrings("__sanitizer_internal_memcpy", out.symbols[out.relocs[0].target.symbol].name);
+        for (out.symbols) |s| try testing.expect(!std.mem.eql(u8, s.name, "memcpy") and std.mem.indexOf(u8, s.name, "memset") == null);
+    }
+    // Others cannot be told that one of their names is somebody else's.
+    try refused(".globl f\n.set f, g\n", elf64);
+    // Its interceptors: the names of the C library lead to a jump to a function that may be replaced.
+    const out = try whole(
+        \\.weak __interceptor_read
+        \\.set __interceptor_read, ___interceptor_read
+        \\.text
+        \\.weak read
+        \\.set read, __interceptor_trampoline_read
+        \\.globl __interceptor_trampoline_read
+        \\.type  __interceptor_trampoline_read, @function
+        \\__interceptor_trampoline_read:
+        \\.cfi_startproc
+        \\jmp __interceptor_read@plt
+        \\.cfi_endproc
+        \\.size  __interceptor_trampoline_read, .-__interceptor_trampoline_read
+        \\.globl ___interceptor_read
+        \\.type ___interceptor_read, @function
+        \\___interceptor_read:
+        \\ret
+        \\
+    , elf64);
+    var weak: u32 = 0;
+    for (out.symbols) |s| if (s.binding == .weak) {
+        weak += 1;
+        try testing.expect(s.place == .section and s.kind == .func);
+    };
+    try testing.expectEqual(2, weak);
+    var jumps: u32 = 0;
+    for (out.relocs) |r| if (r.target == .symbol and std.mem.eql(u8, out.symbols[r.target.symbol].name, "__interceptor_read")) {
+        jumps += 1;
+    };
+    try testing.expectEqual(1, jumps);
+}
 test "relocations" {
     try expectKinds(&.{
         .{ "call f", 4, -4 },
@@ -1023,6 +1071,72 @@ test "AVR" {
     }, avr_elf);
     _ = try whole("f: .cfi_startproc $ push r28 $ .cfi_def_cfa_offset 4 $ .cfi_offset 28,-3 $ rcall f $ pop r28 $ ret $ .cfi_endproc $ .arch avr5", avr_elf);
     for ([_][]const u8{ "ldi r15,1", "adiw r23,1", "ldd r24,X+1", "in r1,64", "rjmp .+1", "movw r1,r2", "ld r26,X+", "mov r32,r0", "vadd r1,r2", "lpm r1,X" }) |x| try refused(x, avr_elf);
+}
+
+const bpf_elf: Target = .{ .arch = .bpfel, .format = .elf };
+
+test "BPF" {
+    const all = [_]struct { []const u8, []const u8 }{
+        // As clang and the kernel spell them.
+        .{ "r1 = r2", "\xbf\x21\x00\x00\x00\x00\x00\x00" },
+        .{ "w1 = w2", "\xbc\x21\x00\x00\x00\x00\x00\x00" },
+        .{ "r1 = -5", "\xb7\x01\x00\x00\xfb\xff\xff\xff" },
+        .{ "r0 = 0", "\xb7\x00\x00\x00\x00\x00\x00\x00" },
+        .{ "r1 = -r1", "\x87\x01\x00\x00\x00\x00\x00\x00" },
+        .{ "w3 += 0xffffffff", "\x04\x03\x00\x00\xff\xff\xff\xff" },
+        .{ "r3 -= r4", "\x1f\x43\x00\x00\x00\x00\x00\x00" },
+        .{ "r3 <<= 32", "\x67\x03\x00\x00\x20\x00\x00\x00" },
+        .{ "r3 s>>= 32", "\xc7\x03\x00\x00\x20\x00\x00\x00" },
+        .{ "r3 s/= r4", "\x3f\x43\x01\x00\x00\x00\x00\x00" },
+        .{ "r3 = (s8)r4", "\xbf\x43\x08\x00\x00\x00\x00\x00" },
+        .{ "r3 = be16 r3", "\xdc\x03\x00\x00\x10\x00\x00\x00" },
+        .{ "r3 = le64 r3", "\xd4\x03\x00\x00\x40\x00\x00\x00" },
+        .{ "r3 = bswap32 r3", "\xd7\x03\x00\x00\x20\x00\x00\x00" },
+        .{ "r1 = 0x1122334455667788 ll", "\x18\x01\x00\x00\x88\x77\x66\x55\x00\x00\x00\x00\x44\x33\x22\x11" },
+        .{ "r1 = *(u8 *)(r2 + 0)", "\x71\x21\x00\x00\x00\x00\x00\x00" },
+        .{ "w1 = *(u32 *)(r2 + 4)", "\x61\x21\x04\x00\x00\x00\x00\x00" },
+        .{ "r1 = *(s16 *)(r2 - 4)", "\x89\x21\xfc\xff\x00\x00\x00\x00" },
+        .{ "*(u64 *)(r10 - 8) = r1", "\x7b\x1a\xf8\xff\x00\x00\x00\x00" },
+        .{ "*(u32 *)(r10 - 4) = 1", "\x62\x0a\xfc\xff\x01\x00\x00\x00" },
+        .{ "lock *(u64 *)(r1 + 0) += r2", "\xdb\x21\x00\x00\x00\x00\x00\x00" },
+        .{ "r2 = atomic_fetch_add((u64 *)(r1 + 0), r2)", "\xdb\x21\x00\x00\x01\x00\x00\x00" },
+        .{ "r2 = xchg_64(r1 + 0, r2)", "\xdb\x21\x00\x00\xe1\x00\x00\x00" },
+        .{ "w0 = cmpxchg32_32(r1 + 0, w0, w2)", "\xc3\x21\x00\x00\xf1\x00\x00\x00" },
+        .{ "if r1 > 5 goto +1", "\x25\x01\x01\x00\x05\x00\x00\x00" },
+        .{ "if w1 s<= w2 goto -1", "\xde\x21\xff\xff\x00\x00\x00\x00" },
+        .{ "if r1 & 8 goto +0", "\x45\x01\x00\x00\x08\x00\x00\x00" },
+        .{ "goto 1f; exit; 1: exit", "\x05\x00\x01\x00\x00\x00\x00\x00\x95\x00\x00\x00\x00\x00\x00\x00\x95\x00\x00\x00\x00\x00\x00\x00" },
+        .{ "gotol 1f; 1:", "\x06\x00\x00\x00\x00\x00\x00\x00" },
+        .{ "x: call x", "\x85\x10\x00\x00\xff\xff\xff\xff" },
+        .{ "call 14 # bpf_get_current_pid_tgid", "\x85\x00\x00\x00\x0e\x00\x00\x00" },
+        .{ "callx r3", "\x8d\x03\x00\x00\x00\x00\x00\x00" },
+        // As Solana's tools print them.
+        .{ "mov64 r1, r2", "\xbf\x21\x00\x00\x00\x00\x00\x00" },
+        .{ "add32 r1, -1", "\x04\x01\x00\x00\xff\xff\xff\xff" },
+        .{ "ldxdw r1, [r2+8]", "\x79\x21\x08\x00\x00\x00\x00\x00" },
+        .{ "stxb [r10-1], r3", "\x73\x3a\xff\xff\x00\x00\x00\x00" },
+        .{ "stw [r10-4], 7", "\x62\x0a\xfc\xff\x07\x00\x00\x00" },
+        .{ "jne r1, 0, 1f; 1:", "\x55\x01\x00\x00\x00\x00\x00\x00" },
+        .{ "be32 r4", "\xdc\x04\x00\x00\x20\x00\x00\x00" },
+        .{ "lddw r1, 1", "\x18\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" },
+    };
+    for (all) |x| try expectBytes(x[1], x[0], bpf_elf);
+    try expectBytes("\x7b\xa1\xff\xf8\x00\x00\x00\x00", "*(u64 *)(r10 - 8) = r1", .{ .arch = .bpfeb, .format = .elf });
+    try expectKinds(&.{
+        .{ "r1 = x ll", 1, 0 },
+        .{ "r1 = x+8 ll", 1, 8 },
+        .{ "call f", 10, 0 },
+        .{ ".globl f; f: call f", 10, 0 },
+        .{ ".quad x", 2, 0 },
+        .{ ".long x", 3, 0 },
+    }, bpf_elf);
+    const v2: Target = .{ .arch = .bpfel, .format = .elf, .bpf = .sbpf2 };
+    try expectBytes("\x9e\x21\x00\x00\x00\x00\x00\x00", "lmul64 r1, r2", v2);
+    try expectBytes("\x17\x01\x00\x00\x05\x00\x00\x00", "sub64 r1, 5", v2);
+    try testing.expectEqual(@as(u32, 2), (try whole("lddw r1, x; call sol_log_; exit", v2)).flags);
+    _ = try whole("f: .cfi_startproc; r1 = x+8 ll; call g; call h; if r0 == 0 goto 1f; r0 = 0; 1: exit; .cfi_endproc; h: exit; .data; .quad f", bpf_elf);
+    for ([_][]const u8{ "r11 = 0", "r10 = 0", "r1 = w2", "w1 = *(u32 *)(w2 + 0)", "r1 = -r2", "r1 = 0x1ffffffff", "if r1 > 5 goto x", "*(s8 *)(r1 + 0) = r2", "r1 = xchg_64(r1 + 0, r2)", "lmul64 r1, r2", "r1 ?= 5", "goto +40000", "add64 r1", "vadd r1, r2" }) |x| try refused(x, bpf_elf);
+    try refused("mul64 r1, r2", v2);
 }
 
 const m68k_elf: Target = .{ .arch = .m68k, .format = .elf };

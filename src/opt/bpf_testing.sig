@@ -14,13 +14,21 @@ const none = ir.none;
 
 const Failure = t.Failure || ir.Error || error{ Invalid, BadCode, BadStore };
 
+/// The one that ends the program.
+const trap_symbol = 99;
 /// Symbols from here on are compiler_rt's.
 const first_lib = 100;
-/// Where the frame ends. Below lies the frame, above what callees get on the stack.
+/// Where the frame ends. Below lies the frame, above what callees get on the stack; or what
+/// this function gets, in the versions where a frame has any size.
 const top: i64 = t.base + 8192;
 
 fn argLoc(k: usize) u32 {
     return if (k < 5) ir.Loc.gp(@intCast(k + 1)) else ir.Loc.stack(@intCast(8 * (k - 5)));
+}
+/// The same with the convention of `conf`.
+fn place(conf: bpf.Config, k: usize) u32 {
+    if (conf.stack_args != .area) return argLoc(k);
+    return if (k < 4) ir.Loc.gp(@intCast(k + 1)) else ir.Loc.stack(@intCast(8 * (k - 4)));
 }
 const float_conv: softfloat.Conv = .{ .args = .{ argLoc(0), argLoc(1), argLoc(2) }, .ret = ir.Loc.gp(0), .gp_clobber = bpf.clobbers };
 
@@ -30,15 +38,28 @@ const Libs = struct {
     }
 };
 
+const Isa = as.Isa;
+
+/// Any version, with room for what the random functions do.
+fn anyVersion(r: std.Random) bpf.Config {
+    const k = r.int(u3);
+    var c: bpf.Config = if (k < 4) .sbpf(@intCast(k)) else .ebpf(k - 3);
+    c.frame = 4096;
+    c.@"align" = @max(c.@"align", 64);
+    if (c.trap == .none) c.trap = .{ .symbol = trap_symbol };
+    return c;
+}
+
 const Code = struct {
     words: bpf.Words,
     /// By place: the reference there.
     refs: []u32,
     starts: []bool,
 
-    fn init(s: *ir.Scratch) ir.Error!Code {
+    fn init(s: *ir.Scratch, isa: Isa) ir.Error!Code {
         return .{
             .words = .{
+                .isa = isa,
                 .w = try s.take(u64, 100000),
                 .labels = try s.fill(u32, 4000, none),
                 .jumps = try s.take(bpf.Words.Jump, 16000),
@@ -56,21 +77,21 @@ const Code = struct {
             c.refs[r.at] = @intCast(k);
             if (r.m.op != .lddw) continue;
             const m: as.M = .{ .op = .lddw, .d = r.m.d, .imm = t.base + r.m.imm };
-            p.w[r.at] = try as.encode(m);
-            p.w[r.at + 1] = as.rest(m);
+            p.w[r.at] = try as.encode(m, p.isa);
+            p.w[r.at + 1] = as.rest(m, p.isa);
         }
         var at: usize = 0;
         var last: as.Op = .add;
         while (at < p.n) {
             c.starts[at] = true;
-            const m = try as.decode(p.w[at], if (at + 1 < p.n) p.w[at + 1] else 0);
+            const m = try as.decode(p.w[at], if (at + 1 < p.n) p.w[at + 1] else 0, p.isa);
             last = m.op;
             at += as.size(m.op);
         }
         if (at != p.n or (last != .exit and last != .ja)) return error.BadCode;
         at = 0;
         while (at < p.n) {
-            const m = try as.decode(p.w[at], if (at + 1 < p.n) p.w[at + 1] else 0);
+            const m = try as.decode(p.w[at], if (at + 1 < p.n) p.w[at + 1] else 0, p.isa);
             if (m.op.isJump()) {
                 const to = @as(i64, @intCast(at)) + 1 + m.off;
                 if (to < 0 or to >= p.n or !c.starts[@intCast(to)]) return error.BadCode;
@@ -83,10 +104,12 @@ const Code = struct {
 const Cpu = struct {
     r: [11]u64 = undefined,
     m: t.Mem = .{},
+    /// The lowest place in the frame.
+    low: i64 = top - 4096,
 
     fn store(c: *Cpu, a: i64, ty: Ty, x: u64) Failure!void {
         // Globals, the frame, and arguments of callees.
-        if (a >= t.base + t.globals and (a < top - 4096 or a >= top + 8 * (t.callee_args - 5))) return error.BadStore;
+        if (a >= t.base + t.globals and (a < c.low or a >= top + 8 * (t.callee_args - 5))) return error.BadStore;
         try c.m.store(a, ty, .{ x, 0, 0, 0 });
     }
     fn load(c: *Cpu, a: i64, ty: Ty) Failure!u64 {
@@ -148,6 +171,7 @@ fn floatOf(ty: Ty, x: i64) u64 {
 fn execute(code: *const Code, c: *Cpu, conf: bpf.Config, trace: *u64, budget: u32) Failure!u64 {
     const p = &code.words;
     c.r[as.fp] = @bitCast(top);
+    c.low = if (conf.isa.bump) top else top - 4096;
     const before = c.r;
     var pc: usize = 0;
     var left = budget;
@@ -155,17 +179,18 @@ fn execute(code: *const Code, c: *Cpu, conf: bpf.Config, trace: *u64, budget: u3
         if (left == 0) return error.TooLong;
         left -= 1;
         const at = pc;
-        const m = try as.decode(p.w[pc], if (pc + 1 < p.n) p.w[pc + 1] else 0);
+        const m = try as.decode(p.w[pc], if (pc + 1 < p.n) p.w[pc + 1] else 0, p.isa);
         pc += as.size(m.op);
         const x = c.r[m.d];
         const y: u64 = if (m.b != as.no_reg) c.r[m.b] else @bitCast(m.imm);
         const next: i64 = @intCast(pc);
         const far: usize = @intCast(@max(0, next + m.off));
         switch (m.op) {
-            .add, .sub, .mul, .div, .@"or", .@"and", .shl, .shr, .mod, .xor, .mov, .sar, .neg => {
+            .add, .sub, .mul, .div, .@"or", .@"and", .shl, .shr, .mod, .xor, .mov, .sar, .neg, .sdiv, .smod, .mulhu, .mulhs, .rsub => {
                 const r = switch (m.op) {
                     .mov => low(y, m.ty),
                     .neg => low(0 -% x, m.ty),
+                    .rsub => low(y -% x, m.ty),
                     else => low(try t.laneOp(switch (m.op) {
                         .add => .add,
                         .sub => .sub,
@@ -177,28 +202,42 @@ fn execute(code: *const Code, c: *Cpu, conf: bpf.Config, trace: *u64, budget: u3
                         .shr => .shr,
                         .mod => .urem,
                         .xor => .xor,
+                        .sdiv => .sdiv,
+                        .smod => .srem,
+                        .mulhu => .mulhu,
+                        .mulhs => .mulhs,
                         else => .sar,
                     }, m.ty, low(x, m.ty), low(y, m.ty), 0), m.ty),
                 };
-                const extend = conf.signed32 and m.ty == .i32 and (m.op == .add or m.op == .sub or m.op == .mul);
+                const extend = m.ty == .i32 and switch (m.op) {
+                    .add, .sub, .mul => conf.isa.signed32,
+                    .mov => conf.isa.pqr and m.b != as.no_reg,
+                    else => false,
+                };
                 c.r[m.d] = if (extend) @bitCast(sign(r, .i32)) else r;
+                if (m.d == as.fp) c.low = @bitCast(r);
             },
+            .hor => c.r[m.d] = x | (y << 32),
+            .movsx => c.r[m.d] = low(@bitCast(ir.signExtend(@bitCast(y), @intCast(m.off))), m.ty),
+            .keep => c.r[m.d] = low(x, m.ty),
             .swap => c.r[m.d] = try t.laneOp(.bswap, m.ty, low(x, m.ty), 0, 0),
             .lddw => c.r[m.d] = @bitCast(m.imm),
             .load => c.r[m.d] = try c.load(@bitCast(y +% @as(u64, @bitCast(@as(i64, m.off)))), m.ty),
+            .loadsx => c.r[m.d] = @bitCast(sign(try c.load(@bitCast(y +% @as(u64, @bitCast(@as(i64, m.off)))), m.ty), m.ty)),
             .store => try c.store(@bitCast(x +% @as(u64, @bitCast(@as(i64, m.off)))), m.ty, y),
-            .fetchadd, .xchg, .cmpxchg => {
-                if (conf.atomics != .kernel) return error.Unsupported;
+            .fetchadd, .xchg, .cmpxchg, .addmem => {
                 const a: i64 = @bitCast(x +% @as(u64, @bitCast(@as(i64, m.off))));
                 const old = try c.load(a, m.ty);
                 switch (m.op) {
-                    .fetchadd => try c.store(a, m.ty, old +% y),
+                    .fetchadd, .addmem => try c.store(a, m.ty, old +% y),
                     .xchg => try c.store(a, m.ty, y),
                     else => if (low(c.r[0], m.ty) == old) try c.store(a, m.ty, y),
                 }
-                c.r[if (m.op == .cmpxchg) 0 else m.b] = old;
+                if (m.op != .addmem) c.r[if (m.op == .cmpxchg) 0 else m.b] = old;
             },
+            .fetchor, .fetchand, .fetchxor, .ormem, .andmem, .xormem => return error.Unsupported,
             .ja => pc = far,
+            .jal => pc = @intCast(@max(0, next + m.imm)),
             .jset => if (low(x & y, m.ty) != 0) {
                 pc = far;
             },
@@ -206,7 +245,6 @@ fn execute(code: *const Code, c: *Cpu, conf: bpf.Config, trace: *u64, budget: u3
                 const cc = for (std.enums.values(ir.Cc)) |q| {
                     if (as.jump(q) == m.op) break q;
                 } else return error.BadFlags;
-                if (m.ty == .i32 and !conf.jmp32) return error.Unsupported;
                 if (cc.eval(@bitCast(x), @bitCast(y), m.ty.bits())) pc = far;
             },
             .syscall => return error.Trap,
@@ -219,6 +257,7 @@ fn execute(code: *const Code, c: *Cpu, conf: bpf.Config, trace: *u64, budget: u3
                     if (x != t.base + 8) return error.BadAddress;
                     sym = none;
                 }
+                if (sym == trap_symbol) return error.Trap;
                 if (sym >= first_lib and sym != none) {
                     const l: softfloat.Lib = @fromBackingInt(@intCast(sym - first_lib));
                     c.after(try lib(l, c.r[1], c.r[2], c.r[3]));
@@ -227,8 +266,8 @@ fn execute(code: *const Code, c: *Cpu, conf: bpf.Config, trace: *u64, budget: u3
                 var sum: u64 = sym;
                 for (0..t.callee_args) |k| {
                     const q = t.argument(k);
-                    const l: ir.Loc = @bitCast(argLoc(k));
-                    const v = if (l.kind == .gp) c.r[l.n] else try c.load(top + l.n, .i64);
+                    const l: ir.Loc = @bitCast(place(conf, k));
+                    const v = if (l.kind == .gp) c.r[l.n] else try c.load(if (conf.stack_args == .area) @as(i64, @bitCast(c.r[5])) + l.n else if (conf.isa.bump) c.low + l.n else top + l.n, .i64);
                     sum = (sum ^ low(v, q.ty)) *% 0x100000001b3;
                 }
                 const r = t.callee(&c.m, trace, sum);
@@ -237,7 +276,7 @@ fn execute(code: *const Code, c: *Cpu, conf: bpf.Config, trace: *u64, budget: u3
             },
             .exit => {
                 // The call puts r6-r9 back; only the end of the frame is this function's to keep.
-                if (c.r[as.fp] != before[as.fp]) return error.BadReturn;
+                if (c.r[as.fp] != before[as.fp] and !conf.isa.bump) return error.BadReturn;
                 return c.r[0];
             },
         }
@@ -276,36 +315,31 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *t.Stats, verbose: ?*std.Io.
     try opt.optimize(&f, &s, .{});
     for (in, want) |x, o| if (!std.meta.eql(o, try t.interpret(&f, &s, x, 2_000_000, true))) return error.WrongAfterPass;
 
+    var why: []const u8 = "";
+    var conf = anyVersion(r);
+    conf.why = &why;
     // The conventions of this processor.
     for (f.rpo[0..f.nr]) |b| {
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) switch (f.insts[v].op) {
             .param => for (t.params, 0..) |p, k| if (p.loc == f.insts[v].aux) {
-                f.insts[v].aux = argLoc(k);
+                f.insts[v].aux = place(conf, k);
                 break;
             },
             .call => {
                 const c = f.call(v);
                 c.gp_clobber = bpf.clobbers;
                 c.sse_clobber = 0;
-                c.stack_size = 8 * (t.callee_args - 5);
+                c.stack_size = 8 * @as(u32, if (conf.stack_args == .area) t.callee_args - 4 else t.callee_args - 5);
                 c.ret[1] = ir.Loc.gp(1);
-                for (0..t.callee_args) |k| f.args(v)[2 * k + 1] = argLoc(k);
+                for (0..t.callee_args) |k| f.args(v)[2 * k + 1] = place(conf, k);
             },
             else => {},
         };
     }
     try softfloat.run(&f, float_conv, Libs{});
 
-    var why: []const u8 = "";
-    var conf: bpf.Config = .solana;
-    if (r.boolean()) {
-        conf.signed32 = false;
-        conf.jmp32 = r.boolean();
-        if (r.boolean()) conf.atomics = .kernel;
-    }
-    conf.why = &why;
-    var code: Code = try .init(&s);
+    var code: Code = try .init(&s, conf.isa);
     bpf.select(&f, &s, conf) catch |e| {
         if (e == error.Unsupported) stats.unsupported += 1;
         return if (e == error.Unsupported and verbose == null) {} else e;
@@ -331,7 +365,7 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *t.Stats, verbose: ?*std.Io.
         for (ra.reg[0..f.n], ra.slot[0..f.n], 0..) |g1, sl, v| if (g1 != 0xff or sl != none) try w.print("%{d}: r{d} slot {d}\n", .{ v, g1, @as(i32, @bitCast(sl)) });
         var at: usize = 0;
         while (at < code.words.n) {
-            const m = try as.decode(code.words.w[at], if (at + 1 < code.words.n) code.words.w[at + 1] else 0);
+            const m = try as.decode(code.words.w[at], if (at + 1 < code.words.n) code.words.w[at + 1] else 0, conf.isa);
             try w.print("  {d}: {s}.{s} d={d} b={d} off={d} imm={d}\n", .{ at, @tagName(m.op), @tagName(m.ty), m.d, m.b, m.off, m.imm });
             at += as.size(m.op);
         }
@@ -341,10 +375,11 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *t.Stats, verbose: ?*std.Io.
     for (in, want) |x, o| {
         start(c);
         for (t.params, x, 0..) |q, y, k| {
-            const l: ir.Loc = @bitCast(argLoc(k));
+            const l: ir.Loc = @bitCast(place(conf, k));
             const dirty = if (q.ty.size() == 8) y else low(y, q.ty) | (@as(u64, 0x7777_7777_7777_7700) << @intCast(q.ty.bits() - 8));
-            if (l.kind == .gp) c.r[l.n] = dirty else try c.m.store(top - conf.frame + l.n, .i64, .{ dirty, 0, 0, 0 });
+            if (l.kind == .gp) c.r[l.n] = dirty else try c.m.store((if (conf.stack_args == .area or conf.isa.bump) top else top - conf.frame) + l.n, .i64, .{ dirty, 0, 0, 0 });
         }
+        if (conf.stack_args == .area) c.r[5] = @bitCast(top);
         var trace: u64 = 1;
         const ret = try execute(&code, c, conf, &trace, 8_000_000);
         const got: t.Outcome = .{ .ret = ret, .trace = trace, .mem = c.m.b[0..t.globals].* };
@@ -360,11 +395,11 @@ var test_mem: [96 << 20]u8 align(16) = undefined;
 
 test "random functions do the same on BPF" {
     var st: t.Stats = .{};
-    for (0..300) |seed| check(&test_mem, seed, &st, null) catch |e| {
+    for (0..600) |seed| check(&test_mem, seed, &st, null) catch |e| {
         std.debug.print("seed {d}: {s}\n", .{ seed, @errorName(e) });
         return e;
     };
-    try std.testing.expect(st.ran > 150);
+    try std.testing.expect(st.ran > 200);
 }
 
 /// One function of two numbers that does `op`.
@@ -393,7 +428,7 @@ test "every integer operation, also those made of several" {
     const r = prng.random();
     const ops = [_]ir.Op{ .add, .sub, .mul, .@"and", .@"or", .xor, .shl, .shr, .sar, .mulhu, .mulhs, .udiv, .sdiv, .urem, .srem, .neg, .not, .clz, .ctz, .popcnt, .bswap };
     const edge = [_]u64{ 0, 1, 2, 7, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, ~@as(u64, 0) };
-    for (0..2000) |round| {
+    for (0..8000) |round| {
         var s: ir.Scratch = .{ .mem = &test_mem };
         const op = ops[round % ops.len];
         const ty: Ty = if (r.boolean()) .i32 else .i64;
@@ -404,10 +439,8 @@ test "every integer operation, also those made of several" {
         };
         var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 20, .extra = 100, .slots = 40 });
         try small(&s, &f, ty, op, imm);
-        var conf: bpf.Config = .solana;
-        conf.signed32 = r.boolean();
-        conf.jmp32 = r.boolean();
-        var code: Code = try .init(&s);
+        const conf = anyVersion(r);
+        var code: Code = try .init(&s, conf.isa);
         try bpf.generate(&f, &s, conf, &code.words);
         try code.load();
         const c = &(try s.take(Cpu, 1))[0];
@@ -467,7 +500,7 @@ test "values that change places on the stack" {
     _ = try f.append(end, .{ .op = .ret, .aux = at });
     try opt.cfg.analyze(&f, &s);
 
-    var code: Code = try .init(&s);
+    var code: Code = try .init(&s, .sbpf3);
     try bpf.generate(&f, &s, .solana, &code.words);
     try code.load();
     const c = &(try s.take(Cpu, 1))[0];
@@ -495,7 +528,73 @@ test "what a frame cannot hold is refused by name" {
     var why: []const u8 = "";
     var conf: bpf.Config = .solana;
     conf.why = &why;
-    var code: Code = try .init(&s);
+    var code: Code = try .init(&s, .sbpf3);
     try std.testing.expectError(error.Unsupported, bpf.generate(&f, &s, conf, &code.words));
     try std.testing.expect(std.mem.startsWith(u8, why, "more than 4096"));
+}
+
+/// A function that returns what `make` puts into its only block.
+fn generated(s: *ir.Scratch, conf: bpf.Config, comptime make: fn (f: *ir.Func, b: ir.B) ir.Error!V) !Code {
+    var f: ir.Func = try .init(s, .{ .insts = 400, .blocks = 20, .extra = 100, .slots = 40 });
+    const b = try f.newBlock();
+    const v = try make(&f, b);
+    const n = try f.newExtra(3);
+    f.extra[n..][0..3].* = .{ 1, v, ir.Loc.gp(0) };
+    _ = try f.append(b, .{ .op = .ret, .aux = n });
+    try opt.cfg.analyze(&f, s);
+    var code: Code = try .init(s, conf.isa);
+    try bpf.generate(&f, s, conf, &code.words);
+    return code;
+}
+test "a frame of any size, where the version has them" {
+    const T = struct {
+        fn make(f: *ir.Func, b: ir.B) ir.Error!V {
+            const big = try f.append(b, .{ .op = .slot, .ty = .i64, .aux = try f.newSlot(5000, 3) });
+            return f.append(b, .{ .op = .load, .ty = .i64, .a = big, .flags = .{ .@"volatile" = true } });
+        }
+    };
+    for ([_]u2{ 1, 2 }) |version| {
+        var s: ir.Scratch = .{ .mem = &test_mem };
+        const code = try generated(&s, .sbpf(version), T.make);
+        const m = try as.decode(code.words.w[0], 0, code.words.isa);
+        try std.testing.expectEqual(as.M{ .op = .add, .d = as.fp, .imm = -5056 }, m);
+    }
+    var s: ir.Scratch = .{ .mem = &test_mem };
+    try std.testing.expectError(error.Unsupported, generated(&s, .sbpf(0), T.make));
+}
+test "a constant that is called is the number of a function of the system" {
+    const T = struct {
+        fn make(f: *ir.Func, b: ir.B) ir.Error!V {
+            const number = try f.append(b, .{ .op = .iconst, .ty = .i64, .imm = 14 });
+            const c = try f.newExtra(ir.Call.words);
+            const v = try f.append(b, .{ .op = .call, .ty = .i64, .a = number, .info = c });
+            f.call(v).* = .{ .gp_clobber = bpf.clobbers, .sse_clobber = 0, .ret = .{ ir.Loc.gp(0), none }, .stack_size = 0, .noreturn_ = 0, .nargs = 0 };
+            return v;
+        }
+    };
+    var s: ir.Scratch = .{ .mem = &test_mem };
+    const code = try generated(&s, .ebpf(3), T.make);
+    try std.testing.expectEqual([8]u8{ 0x85, 0, 0, 0, 14, 0, 0, 0 }, as.bytes(code.words.w[0], false));
+}
+test "an atomic operation before version 3" {
+    const T = struct {
+        fn make(comptime used: bool) fn (f: *ir.Func, b: ir.B) ir.Error!V {
+            return struct {
+                fn run(f: *ir.Func, b: ir.B) ir.Error!V {
+                    const p = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.gp(1) });
+                    const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.gp(2) });
+                    const old = try f.append(b, .{ .op = .fetchadd, .ty = .i64, .a = p, .c = x });
+                    return if (used) old else x;
+                }
+            }.run;
+        }
+    };
+    var s: ir.Scratch = .{ .mem = &test_mem };
+    const code = try generated(&s, .ebpf(1), T.make(false));
+    const found = for (code.words.w[0..code.words.n]) |w| {
+        if ((try as.decode(w, 0, code.words.isa)).op == .addmem) break true;
+    } else false;
+    try std.testing.expect(found);
+    s = .{ .mem = &test_mem };
+    try std.testing.expectError(error.Unsupported, generated(&s, .ebpf(1), T.make(true)));
 }

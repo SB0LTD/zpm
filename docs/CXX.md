@@ -11,7 +11,7 @@ information, exceptions, thread_local variables, arguments behind `...` and atom
 
 The C++ that Sig ships (`lib/libcxx`, `lib/libcxxabi`, `lib/libunwind`, `lib/libtsan`: 1690 files,
 391,000 lines) and ordinary C++17/20 programs, with exceptions and RTTI, first for the Itanium ABI
-(Linux, macOS, MinGW). libc++ is built as C++26 and asks for a compiler that says it is Clang 21.
+(Linux, macOS, MinGW), then with the library of Visual C++. libc++ is built as C++26 and asks for a compiler that says it is Clang 21.
 
 How often these libraries use a feature (matching lines; include, src of libc++, then the others):
 
@@ -90,13 +90,16 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `gen_virtual.sig` | virtual calls and bases, thunks, `typeid`, `dynamic_cast` |
 | `gen_unwind.sig` | `throw`, `try`, landing pads, what an exception destroys |
 | `landing.sig` | the tables of the personality function, as text |
-| `debug.sig` | DWARF 4 as text: lines, types, functions, variables |
+| `debug.sig` | DWARF 4 and 5 as text: types, functions, blocks, variables |
+| `debug_codeview.sig` | The same as tables of `src/pdb/model.sig`, for CodeView |
 | `variadic.sig` | `va_list`, `va_start`, `va_arg`, `va_copy`: checks and code |
 | `atomics.sig` | `_Atomic(T)` and the built-in functions `__c11_atomic_`, `__atomic_`, `__sync_`: checks and code |
 | `vectors.sig` | vectors of GCC and Clang and `_Complex`: conversions, operators, built-in functions, and their code |
+| `inline.sig`, `lto.sig` | which functions are copied to their callers; those of other files with `-flto` (`module.Module.lto.config`) |
 | `diagnostic.sig` | which warnings are on: the `-W` flags, `#pragma GCC diagnostic` |
 | `warnings.sig` | the warnings, from the finished tree and the tokens of a function |
 | `result.sig` | variables made in the place of the result; results when a destructor throws |
+| `x86_vectors.sig` | x86: vectors in registers, the `__builtin_ia32_` functions under `<immintrin.h>`, `target("...")`, and `__builtin_elementwise_`, `__builtin_cpu_supports` and others |
 | `inline_asm.sig` | `asm` in and outside of functions: constraints, registers, the text for `src/assembler` |
 
 Use: `pp.Preprocessor.run`, `unit.Unit.init` with its tokens, `parser.Parser.init`,
@@ -151,6 +154,15 @@ the entry below. The backend puts labels around those calls and has `landing.wri
 personality functions are those of the C++ library: `__gxx_personality_v0`, and `__gxx_personality_seh0` on
 Windows. Functions that must not throw leave calls out of the table, which ends the program.
 
+**Visual C++** (`Target.libc = .msvc`: x86-64, ARM64 and 32-bit x86) has an ABI of its own, in the files `ms_*.sig`: names
+(`ms_mangle`), places in classes and pointers to members (`ms_layout`, `ms_member`), tables (`ms_vtable`, `ms_tables`), calls
+and code (`ms_gen`), exceptions (`ms_eh`), `__declspec` and other words (`ms_attr`, `ms_syntax`), macros (`ms_target`), the
+functions of `<intrin.h>` that are no functions (`ms_intrinsics`). Exceptions are thrown with `_CxxThrowException` and its
+descriptions of types, so they pass to and from code of `cl`; the functions made here catch them with landing pads and a
+personality function of their own, `__sig_eh_personality`, which the header `__msvc_exceptions.h` of the caller has. On 32-bit
+x86 exceptions are refused, as are `__try`, by-value arguments of classes that cannot be copied as bytes there, and `__vectorcall`
+with more floats than fit.
+
 **thread_local variables** that need code are reached through a function that has them begin (`_ZTW...`), as the ABI
 says; `_ZTH...` exists where a file has something to do for them. All of a file begin when a thread first uses one of
 them, those of templates and inline ones each alone, those of functions at their declaration. `constinit` and `__thread`
@@ -163,7 +175,10 @@ the bytes behind its value are zero. `++x` and `x += 1` of an `_Atomic` object a
 the variable: reading it again could give what somebody else wrote.
 
 **Vectors and `_Complex`** stay in memory between operations, and a vector is worked on element by element; joining them
-is left to the optimizer. Integers in vectors wrap around. A vector of bool (`ext_vector_type`) has one bit for each
+is left to the optimizer. On an x86 with `module.Config.x86` set, vectors of 16 bytes, and of 32 with AVX, are loaded,
+worked on and stored whole, so that `mem2reg` keeps them in registers. A function with `__attribute__((target("avx2")))`
+is compiled for such a processor, is not put in place in others, and clears the upper halves of the registers at its end;
+using a built-in function without its feature is an error. Integers in vectors wrap around. A vector of bool (`ext_vector_type`) has one bit for each
 element. The product of complex numbers is computed in place and by `__muldc3` only when both halves are no numbers;
 quotients come from `__divdc3`. Static variables of these types with a value get it when the program starts.
 
@@ -185,7 +200,8 @@ in which only a branch that `if constexpr` leaves out has one of the three words
 ## What is an error, and what is not right yet
 
 Errors that say "not supported": modules, an assignment whose object is a parameter and that is defaulted, objects with
-addresses of parts as template arguments, the `__builtin_ia32_` functions, `asm goto` elsewhere than on x86-64, AArch64
+addresses of parts as template arguments, those of the `__builtin_ia32_` functions with vectors of 64
+bytes or for AMX, AVX10.2, AVX512-FP16 and XOP, `asm goto` elsewhere than on x86-64, AArch64
 and RISC-V, operands of `asm` on the x87 stack or in two registers elsewhere than on x86-64, flags as outputs elsewhere
 than on x86-64 and AArch64, default arguments in more than two declarations of a function template. In constants: `++`
 and `+=` of `_Atomic` objects.
@@ -242,8 +258,8 @@ Differences without an error at the place:
   `return` in the rest of its block names it; a parameter never is. Constants always move or copy it.
 - The key function of a class can be one that becomes inline outside of it, as with Clang and GCC: then every file with
   that function has the vtable. On ARM, WebAssembly and Apple's ARM64 it is the next function.
-- Debug information has the variables of all blocks of a function in one list; optimized code tells only of variables in
-  memory. CodeView is not written.
+- Debug information of optimized code tells where variables are, in registers too, for x86-64 and ARM64; for other
+  processors only of those in memory. CodeView has no places for the variables of coroutines that stay in memory.
 - macOS: the function of a thread_local variable keeps no more registers than others. Clang's callers in other files
   expect that it does (`cxx_fast_tlscc`), so a thread_local variable with code cannot be shared with their objects.
 - Instances nest 400 deep, which needs a thread with a large stack.
@@ -265,9 +281,9 @@ Lines are estimates.
 | Work | Lines |
 |---|---|
 | The refusals above | 1000 |
-| Coroutines: no memory where the caller could give it (needs their calls inlined, or Clang's `coro_await_elidable`), their variables in debug information | 600 |
+| Coroutines: no memory where the caller could give it (needs their calls inlined, or Clang's `coro_await_elidable`) | 600 |
 | The tests of libc++ | 3000 changed |
-| Later: Microsoft ABI | 5000 |
+| Visual C++: exceptions on 32-bit x86, `__try` | 1000 |
 
 All sources of libunwind (3), libc++abi (18) and libc++ (62) are read, and programs with iostreams, exceptions, threads,
 containers, `std::format`, `<regex>`, `<filesystem>`, `<ranges>` and `std::async` print the same on 15 processors under Linux.

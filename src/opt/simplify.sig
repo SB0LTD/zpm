@@ -380,9 +380,7 @@ fn visitMemory(p: *Pass, v: V) Error!bool {
     var left: u32 = 100;
     for (0..48) |_| {
         if (c != none and p.at_load[c] == node) {
-            p.repl[v] = c;
-            f.remove(v);
-            return true;
+            return become(p, v, c);
         }
         const m = p.mem[node];
         if (m.v == none) {
@@ -403,17 +401,13 @@ fn visitMemory(p: *Pass, v: V) Error!bool {
                 if (f.typeOf(x) != i.ty) {
                     x = try f.before(v, .{ .op = .bitcast, .ty = i.ty, .from = f.typeOf(x), .a = x });
                 }
-                p.repl[v] = x;
-                f.remove(v);
-                return true;
+                return become(p, v, x);
             },
         }
         node = m.up;
     }
     if (c != none and f.insts[c].flags.constant and i.flags.constant) {
-        p.repl[v] = c;
-        f.remove(v);
-        return true;
+        return become(p, v, c);
     }
     if (try through(p, v, r)) return true;
     p.chain[v] = p.table[h];
@@ -449,9 +443,7 @@ fn part(p: *Pass, v: V, st: V, r: Range) Error!bool {
     if (it == .void) return false;
     if (it != from) x = try f.before(v, .{ .op = .trunc, .ty = it, .from = from, .a = x });
     if (it != ty) x = try f.before(v, .{ .op = .bitcast, .ty = ty, .from = it, .a = x });
-    p.repl[v] = x;
-    f.remove(v);
-    return true;
+    return become(p, v, x);
 }
 
 /// A load of bytes that were all copied from one other place, piece by piece, is a load from
@@ -547,6 +539,7 @@ fn isPow2(x: i64) ?u6 {
 /// Replaces `v` by the value `x`.
 fn become(p: *Pass, v: V, x: V) bool {
     p.repl[v] = x;
+    p.f.replaced(v, x);
     p.f.remove(v);
     return true;
 }
