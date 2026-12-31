@@ -276,7 +276,7 @@ pub const Mangler = struct {
     // ---- functions and names ----
 
     /// The template a declaration is an instance of, or null.
-    fn templateFor(m: *Mangler, d: u32) ?u32 {
+    fn templateFor(m: *const Mangler, d: u32) ?u32 {
         const x = m.u.decl(d);
         if (x.from == none or x.args == none or m.u.decl(x.from).kind != .template) return null;
         return x.from;
@@ -356,12 +356,12 @@ pub const Mangler = struct {
     /// nobody can write, `Q` is followed by a vendor's expression, `u <name> E`, whose name is a hash of the
     /// tokens: every file that sees the same text gets the same name, but another compiler does not.
     fn constraint(m: *Mangler, d: u32) Error!void {
+        if (m.saysOf(d)) |s| return m.required(s.function, s);
         if (m.constraintOf(d)) |h| try m.print("Qu18requires{x:0>10}E", .{h & 0xff_ffff_ffff});
     }
     /// The hash of what is asked for, if anything is.
     pub fn constraintOf(m: *Mangler, d: u32) ?u64 {
         const u = m.u;
-        if (m.saysOf(d)) |s| return m.required(s.function, s);
         var h: std.hash.Fnv1a_64 = .init();
         var some = false;
         if (m.templateFor(d)) |t| {
