@@ -1062,6 +1062,20 @@ test "coroutines: a generator, to its end and destroyed before" {
     , &.{ 10, 11, 12, 1, 90, 0, 10, 11, 1, 90, 0, 90 });
 }
 
+test "coroutines go on with each other on every processor" {
+    const src = coroutine ++
+        \\struct other { std::coroutine_handle<> to; bool await_ready() const noexcept { return false; } std::coroutine_handle<> await_suspend(std::coroutine_handle<>) const noexcept { return to; } void await_resume() const noexcept {} };
+        \\gen last() { note(2); co_yield 5; }
+        \\gen first(std::coroutine_handle<> to) { note(1); co_await other{to}; note(3); }
+        \\int main() { gen b = last(); gen a = first(std::coroutine_handle<>::from_address(b.h.address())); a.next(); if (b.get() != 5) return 1; a.next(); return 0; }
+    ;
+    try runs(src, &.{ 1, 2, 3, 90, 90 });
+    try compiles(src, .s390x, .s390x, 2);
+    try compiles(src, .sparc64, .sparcv9, 8);
+    try compiles(src, .mips64, .n64, 4);
+    try compiles(src, .powerpc64le, .elfv2, 3);
+}
+
 test "coroutines: lambdas, members, templates, references and jumps" {
     try runs(coroutine ++
         \\struct M { int k; gen each(int n) const { for (int i = 1; i <= n; ++i) co_yield k * i; } };

@@ -1247,8 +1247,8 @@ fn spelledAlike(u: *Unit, a: Spelled, outer_a: u32, b: Spelled, outer_b: u32) bo
         log.quiet -= 1;
         log.refused, log.refused_text, log.refused_loc, log.refused_arg = refused;
     }
-    var x: [4096]u8 = undefined;
-    var y: [4096]u8 = undefined;
+    var x: [16384]u8 = undefined;
+    var y: [16384]u8 = undefined;
     var m: Mangler = .init(u, &x);
     m.outer = outer_a;
     a.put(&m) catch return false;

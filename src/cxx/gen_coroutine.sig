@@ -135,6 +135,13 @@ fn enterFrame(l: *Lower, to: lower.Target, frame: V) Error!void {
     _ = try l.call(to, false, .none, try l.abiRep(.none, 0), &args, false, null);
 }
 
+/// The same for the body `code` of a coroutine in this file. It may leave by a jump to one of another library:
+/// where that changes the register of the module's data (r2 of ELFv2), only a call by address puts it right.
+fn enterBody(l: *Lower, code: *Global, frame: V) Error!void {
+    if (l.m.arch.isPpc()) return enterFrame(l, .{ .ptr = try functionPointer(l, code) }, frame);
+    return enterFrame(l, .{ .sym = try l.m.calleeOf(code) }, frame);
+}
+
 // ---- the function that is called ----
 
 pub fn start(l: *Lower, d: u32) Error!void {
@@ -223,7 +230,7 @@ pub fn start(l: *Lower, d: u32) Error!void {
         gen_unwind.finish(l, 0);
         try l.atEnd(slot, x.ty, y.object);
     }
-    try enterFrame(l, .{ .sym = try m.calleeOf(code) }, p);
+    try enterBody(l, code, p);
     gen_unwind.finish(l, 0);
     if (y.object != none) return gen_stmt.returnStatement(l, &.{ .op = .@"return", .a = y.returned, .loc = y.loc });
     return l.returnValue(v);
@@ -241,7 +248,7 @@ pub fn ending(l: *Lower, d: u32) Error!void {
     const q: Plan = try .of(l, &y);
     const p = try frameParameter(l);
     try l.store(.i8, at(p, q.destroying), try l.con(.i8, 1), false);
-    try enterFrame(l, .{ .sym = try l.m.calleeOf(try l.m.coroutineOf(d)) }, p);
+    try enterBody(l, try l.m.coroutineOf(d), p);
     return l.returnValue(.none);
 }
 /// What `resume` and `destroy` do for std::noop_coroutine().
@@ -441,7 +448,14 @@ fn jump(l: *Lower, frame: V) Error!void {
         .arm, .thumb => opt.arm32.tail,
         .x86 => opt.x86_32.tail,
         .riscv64, .riscv32, .loongarch64 => Loc.gp(1),
-        else => null,
+        // The register each backend wants the target of such a jump in.
+        .mips, .mipsel, .mips64, .mips64el => Loc.gp(25),
+        .powerpc, .powerpc64, .powerpc64le => Loc.gp(12),
+        .s390x => Loc.gp(14),
+        .sparc, .sparc64 => Loc.gp(opt.sparc64.target),
+        .m68k => Loc.gp(9),
+        // A table of functions has no jump without the extension for tail calls.
+        .wasm32 => null,
     };
     if (register) |r| {
         var s = l.newState(false);

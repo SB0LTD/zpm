@@ -174,7 +174,7 @@ promise and the result, and calls the body, `void body(void *frame)`. The body i
 where it goes on. The first two words of the frame (go on, destroy) and the place of the promise are those of other
 compilers, so handles can be shared with their objects. Destroying goes on with the body, which sees a flag and leaves
 all blocks. The body is compiled first: only then its frame has a size. Going on with another coroutine
-(`await_suspend` that returns a handle) is a jump on x86, ARM, RISC-V and LoongArch; elsewhere it is a call, and a long
+(`await_suspend` that returns a handle) is a jump; only on WebAssembly it is a call, and a long
 chain needs stack. All variables are in the frame, also those that no stop separates, and the memory is always taken:
 both could be better. Refused: more alignment than `new` gives, `alloca`, and a function
 in which only a branch that `if constexpr` leaves out has one of the three words.
@@ -221,7 +221,8 @@ Differences without an error at the place:
   expression: objects of this front end fit each other, but not those of Clang or GCC for these functions.
 - `C... Ts` and `C auto n` are taken as a whole when constraints are compared.
 - A constructor whose parameters need members of the class other than aliases gives no deduction guide.
-- Signatures of redeclared templates with long dependent expressions may not be seen to be the same.
+- Signatures of redeclared templates are not seen to be the same when a dependent type in them has a name of more than 16 KB,
+  or an expression that has no name (a lambda).
 - `__PRETTY_FUNCTION__` (`spell.sig`) is Clang's, but default template arguments are written too, aliases are written as
   what they stand for, and lambdas and unnamed classes do not say where they stand.
 - Friend class templates only say that their class has friends; a friend with a qualified name does not see the class's parameters.
@@ -254,7 +255,7 @@ Lines are estimates.
 | Work | Lines |
 |---|---|
 | The refusals above | 1000 |
-| Coroutines: smaller frames, their variables in debug information, symmetric transfer elsewhere | 600 |
+| Coroutines: smaller frames, their variables in debug information | 600 |
 | The tests of libc++ | 3000 changed |
 | Later: Microsoft ABI | 5000 |
 
