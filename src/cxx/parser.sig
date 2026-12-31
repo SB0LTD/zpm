@@ -222,7 +222,9 @@ pub const Parser = struct {
     pub const max_depth = 400;
 
     pub fn init(a: *base.Arena, u: *Unit) Error!Parser {
-        const p: Parser = .{ .u = u, .late = try .init(a, 50_000), .locals = try .init(a, 100_000), .cells = try .init(a, 300_000), .heap = try .init(a, 20_000), .convs = try .init(a, 100_000), .pending = try .init(a, 2000), .names = try .init(a, 64) };
+        // More with a larger unit.
+        const n: usize = @max(1_000_000, u.decls.items.len);
+        const p: Parser = .{ .u = u, .late = try .init(a, n / 20), .locals = try .init(a, n / 10), .cells = try .init(a, n / 10 * 3), .heap = try .init(a, n / 50), .convs = try .init(a, n / 10), .pending = try .init(a, n / 500), .names = try .init(a, 64) };
         for (p.names.items) |*x| x.* = .{};
         return p;
     }
