@@ -479,7 +479,7 @@ const Split = struct {
             },
             .call => return p.call(v),
             .callres => {
-                if (wide or p.hi[i.a] != none) return error.Unsupported;
+                if (wide) return error.Unsupported;
             },
             .ret => {
                 const old = f.rets(v);
@@ -531,6 +531,7 @@ const Split = struct {
         i.info = at;
         const c = f.call(v);
         c.nargs += n;
+        if (i.next != none and f.insts[i.next].op == .callres) return p.results(v);
         if (i.ty != .i64) return;
         if (c.ret[0] == none) return error.Unsupported;
         if (c.ret[1] == none) {
@@ -542,6 +543,44 @@ const Split = struct {
         f.linkAfter(v, hi);
         p.lo[v] = v;
         p.hi[v] = hi;
+    }
+
+    /// A call with several results: those of 64 bits are two each, and the ones behind move on.
+    fn results(p: *Split, v: V) Error!void {
+        const f = p.f;
+        const most = ir.Call.max_results;
+        var old: [most]V = @splat(none);
+        old[0] = v;
+        var wide = f.insts[v].ty == .i64;
+        var x = f.insts[v].next;
+        while (x != none and f.insts[x].op == .callres) : (x = f.insts[x].next) {
+            old[@intCast(f.insts[x].imm + 1)] = x;
+            wide = wide or f.insts[x].ty == .i64;
+        }
+        if (!wide) return;
+        const c = f.call(v);
+        var places: [most]u32 = @splat(none);
+        var n: usize = 0;
+        for (old, 0..) |r, k| {
+            const loc = c.place(k);
+            if (loc == none) break;
+            if (n == most) return error.Unsupported;
+            places[n] = loc;
+            if (r != none and k != 0) f.insts[r].imm = @intCast(n - 1);
+            n += 1;
+            if (r == none or f.insts[r].ty != .i64) continue;
+            if (n == most) return error.Unsupported;
+            places[n] = try upper(loc);
+            if (f.big) std.mem.swap(u32, &places[n - 1], &places[n]);
+            f.insts[r].ty = .i32;
+            const hi = try f.make(.{ .op = .callres, .ty = .i32, .a = v, .imm = @intCast(n - 1), .loc = f.insts[v].loc });
+            f.linkAfter(r, hi);
+            p.lo[r] = r;
+            p.hi[r] = hi;
+            n += 1;
+        }
+        c.ret = places[0..2].*;
+        c.more = places[2..].*;
     }
 
     fn order(p: *Split, v: V, i: *const Inst) Error!void {
@@ -680,4 +719,40 @@ test "halves of a sum stand together" {
     }
     try std.testing.expectEqual(none, v);
     try std.testing.expectError(error.Unsupported, upper(Loc.sse(0)));
+}
+
+test "a call gives back several numbers of 64 bits" {
+    for ([_]bool{ false, true }) |big| {
+        var mem: [1 << 16]u8 align(16) = undefined;
+        var s: Scratch = .{ .mem = &mem };
+        var f: Func = try .init(&s, .{ .insts = 100, .blocks = 4, .extra = 100, .slots = 4 });
+        f.ptr = .i32;
+        f.big = big;
+        const b = try f.newBlock();
+        const at = try f.newExtra(ir.Call.words);
+        const v = try f.append(b, .{ .op = .call, .ty = .i64, .aux = 0, .info = at });
+        f.call(v).* = .{ .gp_clobber = 0xff, .sse_clobber = 0, .ret = .{ Loc.gp(0), Loc.gp(2) }, .stack_size = 0, .noreturn_ = 0, .nargs = 0 };
+        f.call(v).more[0] = Loc.gp(3);
+        const x = try f.append(b, .{ .op = .callres, .ty = .i32, .a = v, .imm = 0 });
+        const y = try f.append(b, .{ .op = .callres, .ty = .i64, .a = v, .imm = 1 });
+        const out = try f.newExtra(7);
+        f.extra[out..][0..7].* = .{ 3, v, Loc.gp(0), x, Loc.gp(2), y, Loc.gp(3) };
+        _ = try f.append(b, .{ .op = .ret, .aux = out });
+        try @import("cfg.sig").analyze(&f, &s);
+        try run(&f, &s);
+        // Each half is still where the callee has it: 0 to 4, in the order of memory.
+        const c = f.call(v);
+        var where: [5]V = undefined;
+        for (0..5) |k| where[@as(Loc, @bitCast(c.place(k))).n] = if (k == 0) v else blk: {
+            var i = f.insts[v].next;
+            while (f.insts[i].op == .callres and f.insts[i].imm != k - 1) i = f.insts[i].next;
+            try std.testing.expectEqual(ir.Op.callres, f.insts[i].op);
+            try std.testing.expectEqual(ir.Ty.i32, f.insts[i].ty);
+            break :blk i;
+        };
+        try std.testing.expectEqual(none, c.place(5));
+        const r = f.rets(f.term(b));
+        try std.testing.expectEqual(@as(usize, 10), r.len);
+        for (0..5) |k| try std.testing.expectEqual(where[@as(Loc, @bitCast(r[2 * k + 1])).n], r[2 * k]);
+    }
 }

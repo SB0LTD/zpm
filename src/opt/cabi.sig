@@ -278,6 +278,8 @@ pub const Vector = struct {
     bits: bool = false,
     /// The highest byte of a number is first in memory.
     big: bool = false,
+    /// x86: there are registers of 64 bytes (AVX-512).
+    huge: bool = false,
 
     /// In a vector register, with `lane` bytes for each element. `size`: of the register's part that counts.
     fn lanes(v: Vector, leaf: *[1]Leaf, lane: u32, size: u32) Type {
@@ -305,7 +307,7 @@ fn mask(abi: Abi, v: Vector, leaf: *[1]Leaf) error{Unsupported}!Type {
     memory.vector = .memory;
     switch (abi) {
         .sysv, .win64 => {
-            if (abi == .sysv and v.count == 128) return if (v.result) memory else v.apart(leaf);
+            if (abi == .sysv and (v.count == 128 or (v.count == 256 and v.registers) or (v.count == 512 and v.huge))) return if (v.result) memory else v.apart(leaf);
             if (v.size > 4) leaf[0].kind = .vector;
             return t;
         },

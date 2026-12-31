@@ -1933,7 +1933,7 @@ pub const Lower = struct {
                 const p = try l.load(l.ptr, try l.slotRef(l.ret_slot), false);
                 if (sve_.passed(&l.u.types, l.ret_ty)) |s| {
                     if (x == .at) try sve_.copy(l, s, .{ .p = p }, x.at);
-                } else if (x != .none) try l.writeRep(l.result.rep, .{ .p = p }, x, false, l.result.t.size);
+                } else if (x != .none) try l.writeRep(l.result.rep, .{ .p = p }, x, false, try vector_calls.filled(l, l.ret_ty, l.result.t.size));
                 // x86-64 and Windows give the address back.
                 const back: ?u32 = switch (l.m.arch) {
                     .x86_64, .x86, .m68k => 0,

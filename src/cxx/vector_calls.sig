@@ -22,6 +22,16 @@ const Error = lower.Error;
 /// A parameter whose lanes wait for the vector registers to be stored.
 pub const Late = struct { t: cabi.Type, image: u32, slot: u32 };
 
+/// How much of the `size` bytes of a result in memory is written: a caller in another language may have
+/// room for the elements of a vector only, not for what makes its size a power of two.
+pub fn filled(l: *Lower, ty: types.Type, size: u32) Error!u32 {
+    const t = &l.u.types;
+    if (t.kind(ty) != .vector) return size;
+    const x = t.node(ty.bare()).*;
+    if (t.kind(x.a) == .bool) return size;
+    return @min(size, std.math.cast(u32, x.b * try l.sizeOf(x.a)) orelse size);
+}
+
 /// The vector at `from`, with its elements `t.lane` bytes apart.
 pub fn lanes(l: *Lower, t: *const cabi.Type, from: Ref) Error!Ref {
     const r = try l.temp(t.size, 16);

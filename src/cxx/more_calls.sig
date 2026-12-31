@@ -33,6 +33,7 @@ pub fn vector(l: *Lower, ty: types.Type, size: u32, alignment: u32, result: bool
     if (cabi.vector(l.abi, .{
         .bits = bits,
         .big = l.isBig(),
+        .huge = l.m.x86.has(.avx512f),
         .size = size,
         .alignment = alignment,
         .count = std.math.cast(u32, x.b) orelse 0,
