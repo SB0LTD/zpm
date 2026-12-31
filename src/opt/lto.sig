@@ -208,6 +208,17 @@ fn back(o: *Out, value: []const u32, at: u32, v: V) ir.Error!void {
     return o.num(at - value[v]);
 }
 
+/// Whether the reader takes `x` as the place of an argument (`stack`) or a result.
+fn isPlace(x: u32, stack: bool) bool {
+    // Registers are bits of a set.
+    return if (x >> 24 < 2) x & 0xff_ffff < 32 else stack and x >> 24 == 2;
+}
+
+fn putPlace(o: *Out, x: u32) ir.Error!void {
+    if (!isPlace(x, true)) return error.Unsupported;
+    return o.num(x);
+}
+
 fn instruction(o: *Out, f: *const Func, v: V, value: []const u32, block: []const u32, numbers: []const u32) ir.Error!void {
     const i = &f.insts[v];
     // What the reader would refuse is not written.
@@ -233,17 +244,19 @@ fn instruction(o: *Out, f: *const Func, v: V, value: []const u32, block: []const
             if (x == none) return error.Unsupported;
             try o.num(x);
         },
+        .param => try putPlace(o, i.aux),
         else => try o.num(i.aux),
     };
     switch (i.op) {
         .call => {
+            for (f.call(v).ret) |x| if (x != none and !isPlace(x, false)) return error.Unsupported;
             for (f.extra[i.info..][0..ir.Call.words]) |x| try o.num(x);
-            for (f.args(v), 0..) |x, k| if (k % 2 == 0) try back(o, value, at, x) else try o.num(x);
+            for (f.args(v), 0..) |x, k| if (k % 2 == 0) try back(o, value, at, x) else try putPlace(o, x);
         },
         .ret => {
             const list = f.rets(v);
             try o.num(list.len / 2);
-            for (list, 0..) |x, k| if (k % 2 == 0) try back(o, value, at, x) else try o.num(x);
+            for (list, 0..) |x, k| if (k % 2 == 0) try back(o, value, at, x) else try putPlace(o, x);
         },
         .table => {
             const to = f.succs(i.block);
@@ -465,10 +478,7 @@ fn earlier(in: *In, v: V) Invalid!V {
 }
 fn location(in: *In) Invalid!u32 {
     const x = try in.word();
-    if (x >> 24 > 2) return error.Invalid;
-    // Registers are bits of a set.
-    if (x >> 24 < 2 and x & 0xff_ffff >= 32) return error.Invalid;
-    return x;
+    return if (isPlace(x, true)) x else error.Invalid;
 }
 fn put(f: *Func, x: u32) Invalid!void {
     if (f.ne == f.extra.len) return error.Invalid;
@@ -518,7 +528,7 @@ fn one(in: *In, f: *Func, b: u32, v: V, nb: u32, kinds: []const Kind) Invalid!In
             var words: [ir.Call.words]u32 = undefined;
             for (&words) |*x| x.* = try in.word();
             const c: *align(4) const ir.Call = @ptrCast(&words);
-            for (c.ret) |x| if (x != none and (x >> 24 > 1 or x & 0xff_ffff >= 32)) return error.Invalid;
+            for (c.ret) |x| if (x != none and !isPlace(x, false)) return error.Invalid;
             if (c.noreturn_ > 1 or c.stack_size > 1 << 24 or c.nargs > in.bytes.len) return error.Invalid;
             for (words) |x| try put(f, x);
             for (0..c.nargs) |_| {

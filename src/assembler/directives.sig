@@ -990,7 +990,7 @@ fn elfSection(a: *Asm, l: *Lex) Error!void {
 }
 fn wasmFlags(s: *const types.Section) u64 {
     if (s.flags != 0) return s.flags;
-    for ([_][]const u8{ ".custom_section.", ".debug_", ".comment", ".note" }) |x| if (startsWith(u8, s.name, x)) return 0;
+    for ([_][]const u8{ ".custom_section.", ".debug_", ".comment", ".note", ".sig_lto" }) |x| if (startsWith(u8, s.name, x)) return 0;
     return 3;
 }
 fn elfType(t: []const u8) ?u32 {

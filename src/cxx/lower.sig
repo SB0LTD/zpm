@@ -432,6 +432,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
         .g = g,
         .abi = m.abi,
         .loc = if (g.decl != none) m.u.decl(g.decl).loc else 0,
+        .keeping = keeping,
     };
     const asked = ubsan.asked(m.u, if (g.what == .function or g.what == .coroutine or g.what == .coroutine_end) g.decl else none);
     l.san = ubsan.options(m, &asked);
@@ -619,6 +620,8 @@ pub const Lower = struct {
     va: struct { on: bool = false, gp: u32 = 0, sse: u32 = 0, stack: i64 = 0, area: u32 = none } = .{},
     volatile_locals: bool = false,
     dynamic: bool = false,
+    /// The function is only made for `inline_.keep`, and never runs as it is.
+    keeping: bool = false,
     /// Registers that blobs and calls with another convention write.
     touched_gp: u32 = 0,
     touched_sse: u32 = 0,
@@ -1602,7 +1605,7 @@ pub const Lower = struct {
         const pass = s.arg(try l.abiRep(l.ptrRep(), 0), true);
         const slot = try l.newSlot(8, 8);
         // Where all arguments are on the stack, it stays there; a copy is as good.
-        const v = if (pass.kind == .stack) blk: {
+        const v = if (pass.kind == .stack and !l.keeping) blk: {
             const off = variadic_.stackArguments(l, s.variadic) + @as(i64, @as(Loc, @bitCast(pass.parts[0].loc)).n);
             break :blk try l.load(l.ptr, .{ .p = try l.incoming(), .off = off }, false);
         } else try l.add(.{ .op = .param, .ty = l.ptr, .aux = placeOf(s, pass.parts[0].loc) });
@@ -1658,8 +1661,16 @@ pub const Lower = struct {
             },
             .stack => blk: {
                 const off = variadic_.stackArguments(l, s.variadic) + @as(i64, @as(Loc, @bitCast(pass.parts[0].loc)).n) + if (l.isBig()) cabi.State.inset(l.abi, t) else 0;
-                if (!by_address) break :blk .{ .caller = off };
+                if (!by_address) {
+                    if (l.keeping) if (try l.numberOnStack(ty, t, @as(Loc, @bitCast(pass.parts[0].loc)).n)) |slot| break :blk .{ .slot = slot };
+                    break :blk .{ .caller = off };
+                }
                 const slot = try l.newSlot(8, 8);
+                if (l.keeping) {
+                    const v = try l.add(.{ .op = .param, .ty = l.ptr, .aux = pass.parts[0].loc });
+                    try l.store(l.ptr, try l.slotRef(slot), v, false);
+                    break :blk .{ .pointer = slot };
+                }
                 const fp = try l.incoming();
                 try l.store(l.ptr, try l.slotRef(slot), try l.load(l.ptr, .{ .p = fp, .off = off }, false), false);
                 break :blk .{ .pointer = slot };
@@ -1694,6 +1705,24 @@ pub const Lower = struct {
             },
         };
         try l.setLocal(d, where);
+    }
+
+    /// A copy has no arguments on the stack: what `call` would store there takes the place of the
+    /// parameter. null: this one is not a single number for `call`.
+    fn numberOnStack(l: *Lower, ty: Type, t: cabi.Type, off: u32) Error!?u32 {
+        const n: Ty = switch (l.repOf(ty)) {
+            .int => |x| x.ty,
+            .flt => |x| x,
+            else => return null,
+        };
+        // As wide as `call` makes it.
+        const wide = if (l.m.cpu) |c| c.extends else false;
+        const size: u32 = if (!n.isInt() or n.size() > 4 or l.m.arch == .avr or l.abi == .apple_arm64) n.size() else if (wide) 8 else 4;
+        const back = if (l.isBig() and size < l.word()) cabi.State.inset(l.abi, t) else 0;
+        const slot = try l.marked(try l.newSlot(8, @max(8, t.alignment)), ty);
+        const v = try l.add(.{ .op = .param, .ty = n, .aux = Loc.stack(off + back) });
+        try l.store(n, try l.slotRef(slot), v, false);
+        return slot;
     }
 
     /// The optimizer stores and loads every number on the stack as a whole word: its place is that of
