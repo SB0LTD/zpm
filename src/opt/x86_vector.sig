@@ -301,6 +301,11 @@ fn three(row: *const Row, vex: bool) bool {
     };
 }
 
+/// Those of BMI and BMI2: they have VEX, but only general registers, and do not need AVX.
+fn isGeneral(row: *const Row) bool {
+    return row.gp != .void and (row.form == .rvm or row.form == .rmv);
+}
+
 /// The instruction `w` with its copies.
 pub fn write(o: *Bytes, w: Which, imm: i64, r0: Regs, how: How) Error!void {
     const row = w.get() orelse return error.Unsupported;
@@ -309,7 +314,7 @@ pub fn write(o: *Bytes, w: Which, imm: i64, r0: Regs, how: How) Error!void {
     const i: ?u8 = if (row.imm) @truncate(@as(u64, @bitCast(imm))) else null;
     const evex = row.kind == .evex or w.evex or w.len == 2 or w.round != 0;
     if (evex and (!how.vex or !row.promoted)) return error.Unsupported;
-    if (row.kind == .vex and !how.vex) return error.Unsupported;
+    if (row.kind == .vex and !how.vex and !isGeneral(row)) return error.Unsupported;
     if (!how.long and (row.long or (row.byte and r.b >= 4))) return error.Unsupported;
     const triple = three(row, how.vex);
     if (w.len != 0 and !triple) return error.Unsupported;
@@ -648,6 +653,22 @@ test "what an encoding lacks is an error" {
     try testing.expectError(error.Unsupported, write(&o, .{ .row = find("haddps").?, .len = 2 }, 0, r, .{ .vex = true, .long = true }));
     try testing.expectError(error.Unsupported, write(&o, .{ .row = find("crc32q").? }, 0, .{ .b = 1 }, .{ .vex = false, .long = false }));
     try testing.expectError(error.Unsupported, write(&o, .{ .row = 4095 }, 0, r, sse));
+}
+
+test "general registers alone do not need AVX" {
+    for ([_]bool{ false, true }) |avx| for ([_]bool{ false, true }) |long| {
+        const how: How = .{ .vex = avx, .long = long };
+        var o: Bytes = .{};
+        // pdep eax, ecx, edx
+        try write(&o, .{ .row = find("pdepl").? }, 0, .{ .d = 0, .a = 1, .b = 2 }, how);
+        try testing.expectEqualSlices(u8, "\xc4\xe2\x73\xf5\xc2", o.slice());
+        o = .{};
+        // bextr eax, ecx, edx
+        try write(&o, .{ .row = find("bextrl").? }, 0, .{ .d = 0, .a = 1, .b = 2 }, how);
+        try testing.expectEqualSlices(u8, "\xc4\xe2\x68\xf7\xc1", o.slice());
+    };
+    var o: Bytes = .{};
+    try testing.expectError(error.Unsupported, write(&o, .{ .row = find("vtestps").? }, 0, .{ .a = xmm(1), .b = xmm(2) }, .{ .vex = false, .long = true }));
 }
 
 test "an address, and the text" {
