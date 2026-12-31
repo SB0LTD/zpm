@@ -12,6 +12,7 @@ const adapter = @import("adapter.sig");
 const decoder = @import("decoder.sig");
 const watching = @import("card_look.sig");
 const form = @import("look_form.sig");
+const pages = @import("pages.sig");
 const Look = @import("look.sig").Look;
 const Op = @import("look.sig").Op;
 const Storage = exported.Storage;
@@ -699,6 +700,8 @@ pub const Part = struct {
         var i: usize = 0;
         while (i < h.out) : (i += rows) {
             const some = @min(rows, h.out - i);
+            // This part and the one after it, while this one is worked on.
+            pages.soon(w.bytes[w.rowBytes() * (from.first + i) ..][0 .. w.rowBytes() * @min(2 * rows, h.out - i)]);
             const lay: Lay = .{ .from = from, .kind = h.kind, .first = i, .count = some, .line = line, .to = room };
             pool.each((some + Lay.step - 1) / Lay.step, &lay);
             try p.card.put(h.at + i * line, room[0 .. some * line]);
@@ -1329,17 +1332,42 @@ pub fn layRow(kind: kernels.Kind, t: model.Type, row: []const u8, in: usize, to:
     for (0..row.len / size) |b| for (pieces) |x| @memcpy(to[x[2] + b * x[1] ..][0..x[1]], row[b * size + x[0] ..][0..x[1]]);
 }
 
+const windows = builtin.os.tag == .windows;
+/// Linux has a loader of libraries only in libc.
+const has_loader = builtin.os.tag == .linux and builtin.link_libc;
 const Library = opaque {};
 extern "kernel32" fn LoadLibraryExA([*:0]const u8, ?*anyopaque, u32) callconv(.winapi) ?*Library;
 extern "kernel32" fn GetProcAddress(*Library, [*:0]const u8) callconv(.winapi) ?*const anyopaque;
 
-/// Names and types from cuda.h; the versions are what its macros choose.
+/// The part of NVIDIA's driver that runs programs on the card.
+fn openLibrary() ?*Library {
+    if (windows) {
+        const system_folder_only = 0x800;
+        return LoadLibraryExA("nvcuda.dll", null, system_folder_only);
+    }
+    if (has_loader) {
+        // Where the loader looks, and where WSL has it.
+        for ([_][*:0]const u8{ "libcuda.so.1", "/usr/lib/wsl/lib/libcuda.so.1" }) |path| {
+            if (std.c.dlopen(path, .{ .NOW = true })) |library| return @ptrCast(library);
+        }
+    }
+    return null;
+}
+fn functionOf(library: *Library, name: [*:0]const u8) ?*const anyopaque {
+    if (windows) return GetProcAddress(library, name);
+    if (has_loader) return std.c.dlsym(library, name);
+    return null;
+}
+
+/// Names and types from cuda.h; the versions are what its macros choose. What
+/// one of the systems does not have is void there.
 pub const Driver = struct {
     cuInit: *const fn (u32) callconv(.c) c_int,
     cuDeviceGetCount: *const fn (*c_int) callconv(.c) c_int,
     cuDeviceGet: *const fn (*c_int, c_int) callconv(.c) c_int,
     cuDeviceGetName: *const fn ([*]u8, c_int, c_int) callconv(.c) c_int,
-    cuDeviceGetLuid: *const fn (*[8]u8, *c_uint, c_int) callconv(.c) c_int,
+    cuDeviceGetLuid: if (windows) *const fn (*[8]u8, *c_uint, c_int) callconv(.c) c_int else void,
+    cuDeviceGetUuid: if (windows) void else *const fn (*[16]u8, c_int) callconv(.c) c_int,
     cuDeviceGetAttribute: *const fn (*c_int, c_int, c_int) callconv(.c) c_int,
     cuDevicePrimaryCtxRetain: *const fn (*?*anyopaque, c_int) callconv(.c) c_int,
     cuDevicePrimaryCtxRelease_v2: *const fn (c_int) callconv(.c) c_int,
@@ -1367,11 +1395,11 @@ pub const Driver = struct {
     cuLaunchKernel: *const fn (?*anyopaque, u32, u32, u32, u32, u32, u32, u32, ?*anyopaque, [*]const ?*const anyopaque, ?*anyopaque) callconv(.c) c_int,
 
     pub fn load() ?Driver {
-        if (builtin.os.tag != .windows) return null;
-        const system_folder_only = 0x800;
-        const library = LoadLibraryExA("nvcuda.dll", null, system_folder_only) orelse return null;
+        const library = openLibrary() orelse return null;
         var d: Driver = undefined;
-        inline for (@typeInfo(Driver).@"struct".field_names) |name| @field(d, name) = @ptrCast(GetProcAddress(library, name) orelse return null);
+        inline for (@typeInfo(Driver).@"struct".field_names) |name| {
+            if (@FieldType(Driver, name) != void) @field(d, name) = @ptrCast(functionOf(library, name) orelse return null);
+        }
         return d;
     }
     pub fn devices(d: *const Driver) usize {
@@ -1381,15 +1409,19 @@ pub const Driver = struct {
     }
     /// The place of a card in the driver's list of `count`.
     pub fn find(d: *const Driver, name: Name, count: usize) ?usize {
-        const wanted = switch (name) {
+        switch (name) {
             .index => |i| return if (i < count) i else null,
-            .luid => |x| x,
-        };
-        for (0..count) |i| {
-            var device: c_int = 0;
-            var bytes: [8]u8 = undefined;
-            var nodes: c_uint = 0;
-            if (d.cuDeviceGet(&device, @intCast(i)) == 0 and d.cuDeviceGetLuid(&bytes, &nodes, device) == 0 and std.mem.readInt(u64, &bytes, .little) == wanted) return i;
+            .luid => |wanted| if (windows) for (0..count) |i| {
+                var device: c_int = 0;
+                var bytes: [8]u8 = undefined;
+                var nodes: c_uint = 0;
+                if (d.cuDeviceGet(&device, @intCast(i)) == 0 and d.cuDeviceGetLuid(&bytes, &nodes, device) == 0 and std.mem.readInt(u64, &bytes, .little) == wanted) return i;
+            },
+            .uuid => |wanted| if (!windows) for (0..count) |i| {
+                var device: c_int = 0;
+                var bytes: [16]u8 = undefined;
+                if (d.cuDeviceGet(&device, @intCast(i)) == 0 and d.cuDeviceGetUuid(&bytes, device) == 0 and std.mem.eql(u8, &bytes, &wanted)) return i;
+            },
         }
         return null;
     }

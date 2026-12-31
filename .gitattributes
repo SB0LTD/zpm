@@ -1,6 +1,8 @@
 # Package source digests are cross-platform release identities. Keep Sig source
 # bytes canonical so Windows and Unix hosts verify the same content locks.
 *.sig text eol=lf
+# A shell on Linux reads it, also out of a checkout made on Windows.
+/tools/decoder_linux.sh text eol=lf
 /src/train/jinja_cases.txt -text
 # The generated contract records the exact input bytes, including newlines.
 /tools/testdata/sample_contract.json text eol=lf

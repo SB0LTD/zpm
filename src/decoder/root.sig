@@ -42,5 +42,6 @@ test {
     _ = cards;
     _ = experts;
     _ = inputs;
+    _ = @import("pages.sig");
     _ = @import("tests.sig");
 }

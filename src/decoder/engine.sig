@@ -19,6 +19,7 @@ const guess = @import("guess.sig");
 const blocks = @import("blocks.sig");
 const folder = @import("folder.sig");
 const ears = @import("ears.sig");
+const pages = @import("pages.sig");
 const Head = @import("head.sig").Head;
 const Look = @import("look.sig").Look;
 pub const chat = @import("chat.sig");
@@ -280,7 +281,7 @@ pub const Engine = struct {
             };
             e.ears = h.ears;
             // Its pages were copied.
-            if (builtin.os.tag == .windows) _ = VirtualUnlock(h.ears.map.?.memory.ptr, h.ears.map.?.memory.len);
+            if (builtin.os.tag == .windows) _ = VirtualUnlock(h.ears.map.?.memory.ptr, h.ears.map.?.memory.len) else if (h.ears.map.?.section != null) pages.drop(h.ears.map.?.memory);
             e.own_template = options.template == null and std.mem.find(u8, e.chat.source, "AUDIO]") == null;
             if (e.own_template) e.chat.source = ears.template;
         }
@@ -430,7 +431,14 @@ pub const Engine = struct {
         for (list[0..n]) |x| all += std.mem.alignForward(usize, x.len, 64);
         if (how == .locked) {
             e.not_locked = all;
-            if (builtin.os.tag != .windows) return;
+            if (builtin.os.tag != .windows) {
+                pages.allowHeld(all);
+                e.not_locked = 0;
+                for (list[0..n]) |x| if (!pages.hold(x.*)) {
+                    e.not_locked += x.len;
+                };
+                return;
+            }
             // A program may hold as much as its least working set.
             var least: usize = 0;
             var most: usize = 0;
@@ -469,6 +477,18 @@ pub const Engine = struct {
         if (e.made.bytes.len > 0 and bytes.len > 0) e.made.discard(@intFromPtr(bytes.ptr) - @intFromPtr(e.made.bytes.ptr), bytes.len) catch {};
         // Unlocking what was never locked takes it out of the working set.
         if (builtin.os.tag == .windows and bytes.len > 0) _ = VirtualUnlock(bytes.ptr, bytes.len);
+        if (builtin.os.tag != .windows and e.fromFile(bytes)) pages.drop(bytes);
+    }
+    /// Whether they are pages of the model's file: they can be read again.
+    fn fromFile(e: *const Engine, bytes: []const u8) bool {
+        if (e.made.bytes.len > 0 or bytes.len == 0) return false;
+        const at = @intFromPtr(bytes.ptr);
+        for (e.maps[0..e.model.part_count]) |*x| {
+            const from = @intFromPtr(x.memory.ptr);
+            // Without a section the system could not map it, and it is a copy.
+            if (at >= from and at + bytes.len <= from + x.memory.len) return x.section != null;
+        }
+        return false;
     }
     extern "kernel32" fn VirtualLock(*const anyopaque, usize) callconv(.winapi) c_int;
     extern "kernel32" fn VirtualUnlock(*const anyopaque, usize) callconv(.winapi) c_int;
@@ -495,13 +515,15 @@ pub const Engine = struct {
         const size = try file.length(io);
         if (size == 0) return error.Damaged;
         // Without `populate` Windows refuses, and all of the file would be
-        // read into the heap instead.
-        return file.createMemoryMap(io, .{ .len = @intCast(size), .protection = .{ .read = true, .write = false }, .populate = true });
+        // read into the heap instead. Linux would not return before all of it
+        // was read; there `pages.soon` asks for what is needed, in time.
+        return file.createMemoryMap(io, .{ .len = @intCast(size), .protection = .{ .read = true, .write = false }, .populate = builtin.os.tag == .windows });
     }
     fn touch(e: *Engine, bytes: []const u8, counted: anytype) !void {
         var at: usize = 0;
         while (at < bytes.len) {
             const now = bytes[at..@min(bytes.len, at + (64 << 20))];
+            pages.soon(now);
             const part: Touch = .{ .bytes = now };
             e.workers.each((now.len + Touch.step - 1) / Touch.step, &part);
             at += now.len;

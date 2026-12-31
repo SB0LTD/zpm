@@ -265,7 +265,7 @@ pub const File = struct {
             return @intCast(position);
         } else if (builtin.os.tag == .linux) {
             const rc = linux.lseek(self.handle, @intCast(offset), whence);
-            if (linux.errno(@intCast(rc)) != .SUCCESS) return error.FileSeekFailed;
+            if (linux.errno(rc) != .SUCCESS) return error.FileSeekFailed;
             return rc;
         } else if (builtin.os.tag == .macos) {
             while (true) {

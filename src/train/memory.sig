@@ -51,9 +51,27 @@ const Win = struct {
     extern "kernel32" fn GetCurrentProcess() callconv(.winapi) *anyopaque;
     extern "kernel32" fn K32GetProcessMemoryInfo(*anyopaque, *Counters, u32) callconv(.winapi) c_int;
 };
+const linux = std.os.linux;
+/// The number of kilobytes behind `name` in /proc/meminfo, in bytes.
+fn lineOf(text: []const u8, name: []const u8) ?u64 {
+    var it = std.mem.tokenizeScalar(u8, text, '\n');
+    while (it.next()) |line| if (std.mem.startsWith(u8, line, name)) {
+        var words = std.mem.tokenizeScalar(u8, line[name.len..], ' ');
+        return (std.fmt.parseInt(u64, words.next() orelse return null, 10) catch return null) *| 1024;
+    };
+    return null;
+}
 /// Bytes that programs can still have without moving others out; null when
 /// the system does not say.
 pub fn free() ?u64 {
+    if (builtin.os.tag == .linux) {
+        const file = linux.open("/proc/meminfo", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (linux.errno(file) != .SUCCESS) return null;
+        defer _ = linux.close(@intCast(file));
+        var room: [2048]u8 = undefined;
+        const n = linux.read(@intCast(file), &room, room.len);
+        return if (linux.errno(n) == .SUCCESS) lineOf(room[0..n], "MemAvailable:") else null;
+    }
     if (builtin.os.tag != .windows) return null;
     var s: Win.Status = undefined;
     s.size = @sizeOf(Win.Status);
@@ -61,12 +79,23 @@ pub fn free() ?u64 {
 }
 /// The most this process had in memory at one time, mapped files included.
 pub fn peak() ?u64 {
+    if (builtin.os.tag == .linux) {
+        var used: linux.rusage = undefined;
+        if (linux.errno(linux.getrusage(linux.rusage.SELF, &used)) != .SUCCESS) return null;
+        return @as(u64, @intCast(@max(0, used.maxrss))) * 1024;
+    }
     if (builtin.os.tag != .windows) return null;
     var c: Win.Counters = undefined;
     c.size = @sizeOf(Win.Counters);
     return if (Win.K32GetProcessMemoryInfo(Win.GetCurrentProcess(), &c, c.size) == 0) null else c.peak_working;
 }
 
+test "memory: what Linux says" {
+    const text = "MemTotal:       16384 kB\nMemFree:  7 kB\nMemAvailable:    8192 kB\n";
+    try std.testing.expectEqual(@as(?u64, 8 << 20), lineOf(text, "MemAvailable:"));
+    try std.testing.expectEqual(@as(?u64, null), lineOf(text, "Swap:"));
+    if (builtin.os.tag == .windows or builtin.os.tag == .linux) try std.testing.expect(free().? > 0 and peak().? > 0);
+}
 test "memory: pieces, a limit" {
     const S = struct {
         var m: Memory = .{ .limit = 8 << 20 };
