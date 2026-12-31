@@ -90,6 +90,8 @@ const Sig = enum {
     one,
     /// r <- a, b
     two,
+    /// r <- a, b, c
+    three,
     /// a <- a, b
     into1,
     /// a <- a, b, c
@@ -112,6 +114,10 @@ const Sig = enum {
     /// From or to general registers.
     from_gp,
     to_gp,
+    from_w,
+    from_x,
+    to_w,
+    to_x,
     /// a <- a, general register
     into_gp,
     /// r <- any vector
@@ -164,6 +170,8 @@ const Form = enum {
     /// Across lanes, floats: half has another U.
     float_across,
     float_pair,
+    /// Bits 22 and 23: single, double, half; the digits in bits 10 to 15, from 64 downwards.
+    float_type,
     /// Rotations in bits 11 and 12, and in bit 12.
     rotate4,
     rotate2,
@@ -173,7 +181,7 @@ const Form = enum {
 };
 
 /// Which numbers an instruction may carry.
-pub const Imm = enum { none, left, right, lane, lanes, bytes, rotate4, rotate2, six, two_bits };
+pub const Imm = enum { none, left, right, lane, lanes, elements, rotate4, rotate2, six, two_bits, whole32, whole64 };
 
 const Set = u16;
 const Row = struct {
@@ -501,7 +509,7 @@ pub const table = made: {
         row("ins", 0x6e000400, .ins_lane, .into_any, all | set(&.{.d1}), .lanes),
         row("umov", 0x0e003c00, .move_out, .to_gp, all | set(&.{.d1}), .lane),
         row("smov", 0x0e002c00, .move_out, .to_gp, set(&.{ .b8, .b16, .h4, .h8 }), .lane),
-        row("ext", 0x2e000000, .ext, .two, bytes, .bytes),
+        row("ext", 0x2e000000, .ext, .two, all | set(&.{.d1}), .elements),
         row("uzp1", permute(0b001), .sized, .two, all, .none),
         row("trn1", permute(0b010), .sized, .two, all, .none),
         row("zip1", permute(0b011), .sized, .two, all, .none),
@@ -579,10 +587,31 @@ pub const table = made: {
         row("crc32ch", 0x1ac05400, .fixed, .crc, set(&.{.w}), .none),
         row("crc32cw", 0x1ac05800, .fixed, .crc, set(&.{.w}), .none),
         row("crc32cx", 0x9ac05c00, .fixed, .crc, set(&.{.x}), .none),
-        // Single floats the IR has no operation for; f16 next to them.
+        // Floats that are no vectors: those of `op.fadd` and the like, for recipes.
+        row("fadd_s", 0x1e202800, .float_pair, .two, set(&.{ .s, .d }), .none),
+        row("fsub_s", 0x1e203800, .float_pair, .two, set(&.{ .s, .d }), .none),
+        row("fmul_s", 0x1e200800, .float_pair, .two, set(&.{ .s, .d }), .none),
+        row("fdiv_s", 0x1e201800, .float_pair, .two, set(&.{ .s, .d }), .none),
+        row("fmax_s", 0x1e204800, .float_pair, .two, set(&.{ .s, .d }), .none),
+        row("fmin_s", 0x1e205800, .float_pair, .two, set(&.{ .s, .d }), .none),
         row("fmaxnm_s", 0x1e206800, .float_pair, .two, set(&.{ .s, .d }), .none),
         row("fminnm_s", 0x1e207800, .float_pair, .two, set(&.{ .s, .d }), .none),
+        row("fmadd_s", 0x1f000000, .float_pair, .three, set(&.{ .s, .d }), .none),
+        row("fmsub_s", 0x1f008000, .float_pair, .three, set(&.{ .s, .d }), .none),
+        row("fabs_s", 0x1e20c000, .float_pair, .one, set(&.{ .s, .d }), .none),
+        row("fneg_s", 0x1e214000, .float_pair, .one, set(&.{ .s, .d }), .none),
+        row("fsqrt_s", 0x1e21c000, .float_pair, .one, set(&.{ .s, .d }), .none),
         row("frintn_s", 0x1e244000, .float_pair, .one, set(&.{ .s, .d }), .none),
+        row("frintp_s", 0x1e24c000, .float_pair, .one, set(&.{ .s, .d }), .none),
+        row("frintm_s", 0x1e254000, .float_pair, .one, set(&.{ .s, .d }), .none),
+        row("frintz_s", 0x1e25c000, .float_pair, .one, set(&.{ .s, .d }), .none),
+        row("frinta_s", 0x1e264000, .float_pair, .one, set(&.{ .s, .d }), .none),
+        row("frintx_s", 0x1e274000, .float_pair, .one, set(&.{ .s, .d }), .none),
+        row("frinti_s", 0x1e27c000, .float_pair, .one, set(&.{ .s, .d }), .none),
+        row("frint32z_s", 0x1e284000, .float_pair, .one, set(&.{ .s, .d }), .none),
+        row("frint32x_s", 0x1e28c000, .float_pair, .one, set(&.{ .s, .d }), .none),
+        row("frint64z_s", 0x1e294000, .float_pair, .one, set(&.{ .s, .d }), .none),
+        row("frint64x_s", 0x1e29c000, .float_pair, .one, set(&.{ .s, .d }), .none),
         row("bfcvt", 0x1e634000, .fixed, .s1, set(&.{.h}), .none),
         // f16: `h` in vector registers. Only with the extension of ARMv8.2 but the four conversions.
         row("fadd_h", 0x1ee02800, .fixed, .two, set(&.{.h}), .none),
@@ -593,7 +622,8 @@ pub const table = made: {
         row("fmin_h", 0x1ee05800, .fixed, .two, set(&.{.h}), .none),
         row("fmaxnm_h", 0x1ee06800, .fixed, .two, set(&.{.h}), .none),
         row("fminnm_h", 0x1ee07800, .fixed, .two, set(&.{.h}), .none),
-        row("fmadd_h", 0x1fc00000, .fixed, .q3, set(&.{.h}), .none),
+        row("fmadd_h", 0x1fc00000, .fixed, .three, set(&.{.h}), .none),
+        row("fmsub_h", 0x1fc08000, .fixed, .three, set(&.{.h}), .none),
         row("fabs_h", 0x1ee0c000, .fixed, .one, set(&.{.h}), .none),
         row("fneg_h", 0x1ee14000, .fixed, .one, set(&.{.h}), .none),
         row("fsqrt_h", 0x1ee1c000, .fixed, .one, set(&.{.h}), .none),
@@ -606,10 +636,40 @@ pub const table = made: {
         row("frinti_h", 0x1ee7c000, .fixed, .one, set(&.{.h}), .none),
         row("cvt_hs", 0x1ee24000, .fixed, .one, set(&.{.h}), .none), // half -> single
         row("cvt_sh", 0x1e23c000, .fixed, .one, set(&.{.h}), .none), // single -> half
-        row("scvtf_hw", 0x1ee20000, .fixed, .from_gp, set(&.{.h}), .none),
-        row("ucvtf_hw", 0x1ee30000, .fixed, .from_gp, set(&.{.h}), .none),
-        row("fcvtzs_wh", 0x1ef80000, .fixed, .to_gp, set(&.{.h}), .none),
-        row("fcvtzu_wh", 0x1ef90000, .fixed, .to_gp, set(&.{.h}), .none),
+        // Between floats of any size and general registers of 4 and 8 bytes; `_n`: with digits behind
+        // the point.
+        row("fcvtns_w", 0x1e200000, .float_type, .to_w, float_scalars, .none),
+        row("fcvtns_x", 0x9e200000, .float_type, .to_x, float_scalars, .none),
+        row("fcvtnu_w", 0x1e210000, .float_type, .to_w, float_scalars, .none),
+        row("fcvtnu_x", 0x9e210000, .float_type, .to_x, float_scalars, .none),
+        row("fcvtps_w", 0x1e280000, .float_type, .to_w, float_scalars, .none),
+        row("fcvtps_x", 0x9e280000, .float_type, .to_x, float_scalars, .none),
+        row("fcvtpu_w", 0x1e290000, .float_type, .to_w, float_scalars, .none),
+        row("fcvtpu_x", 0x9e290000, .float_type, .to_x, float_scalars, .none),
+        row("fcvtms_w", 0x1e300000, .float_type, .to_w, float_scalars, .none),
+        row("fcvtms_x", 0x9e300000, .float_type, .to_x, float_scalars, .none),
+        row("fcvtmu_w", 0x1e310000, .float_type, .to_w, float_scalars, .none),
+        row("fcvtmu_x", 0x9e310000, .float_type, .to_x, float_scalars, .none),
+        row("fcvtzs_w", 0x1e380000, .float_type, .to_w, float_scalars, .none),
+        row("fcvtzs_x", 0x9e380000, .float_type, .to_x, float_scalars, .none),
+        row("fcvtzu_w", 0x1e390000, .float_type, .to_w, float_scalars, .none),
+        row("fcvtzu_x", 0x9e390000, .float_type, .to_x, float_scalars, .none),
+        row("fcvtas_w", 0x1e240000, .float_type, .to_w, float_scalars, .none),
+        row("fcvtas_x", 0x9e240000, .float_type, .to_x, float_scalars, .none),
+        row("fcvtau_w", 0x1e250000, .float_type, .to_w, float_scalars, .none),
+        row("fcvtau_x", 0x9e250000, .float_type, .to_x, float_scalars, .none),
+        row("scvtf_w", 0x1e220000, .float_type, .from_w, float_scalars, .none),
+        row("fcvtzs_wn", 0x1e180000, .float_type, .to_w, float_scalars, .whole32),
+        row("scvtf_wn", 0x1e020000, .float_type, .from_w, float_scalars, .whole32),
+        row("scvtf_x", 0x9e220000, .float_type, .from_x, float_scalars, .none),
+        row("fcvtzs_xn", 0x9e180000, .float_type, .to_x, float_scalars, .whole64),
+        row("scvtf_xn", 0x9e020000, .float_type, .from_x, float_scalars, .whole64),
+        row("ucvtf_w", 0x1e230000, .float_type, .from_w, float_scalars, .none),
+        row("fcvtzu_wn", 0x1e190000, .float_type, .to_w, float_scalars, .whole32),
+        row("ucvtf_wn", 0x1e030000, .float_type, .from_w, float_scalars, .whole32),
+        row("ucvtf_x", 0x9e230000, .float_type, .from_x, float_scalars, .none),
+        row("fcvtzu_xn", 0x9e190000, .float_type, .to_x, float_scalars, .whole64),
+        row("ucvtf_xn", 0x9e030000, .float_type, .from_x, float_scalars, .whole64),
     };
 };
 
@@ -679,6 +739,10 @@ pub fn describe(i: i64) Desc {
             else => f,
         }, if (s.log() == 3) .x else .w, n, n },
         .to_gp => .{ if (s.log() == 3) .x else .w, if (s.isScalar()) f else .v, n, n },
+        .from_w => .{ f, .w, n, n },
+        .from_x => .{ f, .x, n, n },
+        .to_w => .{ .w, f, n, n },
+        .to_x => .{ .x, f, n, n },
         .into_gp => .{ f, f, if (s.log() == 3) .x else .w, n },
         .of_any => .{ f, .v, n, n },
         .into_any => .{ f, f, .v, n },
@@ -687,7 +751,8 @@ pub fn describe(i: i64) Desc {
         .table_into => .{ f, f, .q, f },
         .q1 => .{ .q, .q, n, n },
         .q2 => .{ .q, .q, .q, n },
-        .q3 => if (s == .h) .{ .s, .s, .s, .s } else .{ .q, .q, .q, .q },
+        .q3 => .{ .q, .q, .q, .q },
+        .three => .{ f, f, f, f },
         .q_into1 => .{ .q, .q, .q, n },
         .q_into2 => .{ .q, .q, .q, .q },
         .qsq => .{ .q, .q, .s, .q },
@@ -732,11 +797,13 @@ pub fn number(i: i64, x: [2]i64, sizes: [3]u32) ?u8 {
         .right => n >= 1 and n <= y.bits,
         .lane => n >= 0 and n < from / size,
         .lanes => n >= 0 and n < sizes[0] / size and x[1] >= 0 and x[1] < sizes[1] / size,
-        .bytes => n >= 0 and n < sizes[0],
+        .elements => n >= 0 and n < sizes[0] / size,
         .rotate4 => n == 0 or n == 90 or n == 180 or n == 270,
         .rotate2 => n == 90 or n == 270,
         .six => n >= 0 and n < 64,
         .two_bits => n >= 0 and n < 4,
+        .whole32 => n >= 1 and n <= 32,
+        .whole64 => n >= 1 and n <= 64,
     };
     if (!fine) return null;
     return switch (y.imm) {
@@ -788,9 +855,14 @@ pub fn encode(i: i64, d: u32, a: u32, b: u32, c: u32, n: u32) Error!u32 {
         .move_out => at_lane | (if (lg == 3) @as(u32, 1 << 30) else 0),
         .ins_lane => field(field(((n & 15) << 1) | 1, lg), 16) | field(field(n >> 4, lg), 11),
         .lane => q | size | (if (lg == 3) field(n, 11) else field(n & 1, 21) | field(n >> 1, 11)),
-        .ext => q | field(n, 11),
+        .ext => q | field(field(n, lg), 11),
         .float_across => q | (if (lg == 2) @as(u32, 1 << 29) else 0),
         .float_pair => dbl,
+        .float_type => field(switch (lg) {
+            1 => 3,
+            2 => 0,
+            else => 1,
+        }, 22) | (if (r.imm == .none) 0 else field(64 - n, 10)),
         .rotate4 => q | size | field(n, 11),
         .rotate2 => q | size | field(n >> 1, 12),
         .six => field(n, 10),
@@ -875,6 +947,9 @@ test "vector instructions: words of the manual" {
         .{ "umov.2d", 1, 0x4e183c20 },
         .{ "smov.16b", 5, 0x0e0b2c20 },
         .{ "ext.16b", 8, 0x6e024020 },
+        .{ "ext.8h", 4, 0x6e024020 },
+        .{ "fmsub_s.d", 0, 0x1f428c20 },
+        .{ "fadd_s.d", 0, 0x1e622820 },
         .{ "uzp1.16b", 0, 0x4e021820 },
         .{ "zip2.4s", 0, 0x4e827820 },
         .{ "trn1.2d", 0, 0x4ec22820 },
@@ -960,12 +1035,15 @@ test "vector instructions: no two have the same word" {
         const x = describe(i);
         const k: u32 = switch (x.imm) {
             .right => x.bits,
+            .whole32, .whole64 => 1,
             .rotate2 => 1,
             else => 0,
         };
         const w = try encode(i, 4, if (x.tied) 4 else 5, 6, 7, k);
         // The same bits, where only the lower halves are known.
         if (i == join_halves) continue;
+        // `ext` moves bytes, whatever they are elements of.
+        if (table[r].form == .ext and shapeOf(i).log() != 0) continue;
         for (words[0..n]) |y| if (y == w) {
             std.debug.print("{s}.{s}: {x}\n", .{ table[r].name, Shape.texts[s], w });
             return error.TestUnexpectedResult;

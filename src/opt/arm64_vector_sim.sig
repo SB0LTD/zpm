@@ -484,7 +484,7 @@ pub fn run(i: i64, n: u32, x: [3]R) Error!R {
     if (eql(u8, name, "smov")) return .{ cut(wide(get(arg[0], bits, n), bits, true)) & 0xffff_ffff, 0 };
     if (eql(u8, name, "fmov_to")) return .{ arg[0][0] & 0xffff_ffff, 0 };
     if (eql(u8, name, "ext")) {
-        for (0..lanes) |k| put(&r, 8, k, if (k + n < lanes) get(arg[0], 8, k + n) else get(arg[1], 8, k + n - lanes));
+        for (0..lanes) |k| put(&r, bits, k, if (k + n < lanes) get(arg[0], bits, k + n) else get(arg[1], bits, k + n - lanes));
         return r;
     }
     if (among(name, "uzp1 uzp2 trn1 trn2 zip1 zip2")) {
@@ -523,11 +523,29 @@ pub fn run(i: i64, n: u32, x: [3]R) Error!R {
         }
         return .{ c, 0 };
     }
-    if (eql(u8, name, "madd") or eql(u8, name, "fmadd")) return .{ fromF(f16, @mulAdd(f16, toF(f16, arg[0][0]), toF(f16, arg[1][0]), toF(f16, arg[2][0]))), 0 };
+    // The number that is added is the last one here, and the first one of the vectors'.
+    if (eql(u8, name, "fmadd") or eql(u8, name, "fmsub")) return .{ anyFloat(bits, if (name[2] == 'a') "fmla" else "fmls", arg[2][0], arg[0][0], arg[1][0]) orelse return error.Unsupported, 0 };
     if (eql(u8, name, "cvt_hs")) return .{ fromF(f32, toF(f16, arg[0][0])), 0 };
     if (eql(u8, name, "cvt_sh")) return .{ fromF(f16, @floatCast(toF(f32, arg[0][0]))), 0 };
-    if (ends(name, "cvtf_hw")) return .{ fromF(f16, @floatFromInt(wide(arg[0][0] & 0xffff_ffff, 32, name[0] == 's'))), 0 };
-    if (starts(name, "fcvtz") and ends(name, "_wh")) return .{ toInt(f16, @trunc(toF(f16, arg[0][0])), 32, name[5] == 's') & 0xffff_ffff, 0 };
+    if (row.form == .float_type) {
+        const w: u32 = if (std.mem.find(u8, name, "_w") != null) 32 else 64;
+        const by = std.math.ldexp(@as(f64, 1), @intCast(n));
+        if (row.sig == .from_w or row.sig == .from_x) {
+            const y = @as(f128, @floatFromInt(wide(if (w == 32) arg[0][0] & 0xffff_ffff else arg[0][0], w, name[0] == 's'))) / by;
+            return .{ switch (bits) {
+                16 => fromF(f16, @floatCast(y)),
+                32 => fromF(f32, @floatCast(y)),
+                else => fromF(f64, @floatCast(y)),
+            }, 0 };
+        }
+        const y: f128 = switch (bits) {
+            16 => toF(f16, arg[0][0]),
+            32 => toF(f32, arg[0][0]),
+            else => toF(f64, arg[0][0]),
+        };
+        const v = toInt(f64, whole(f64, @floatCast(y * by), name[4]), w, name[5] == 's');
+        return .{ if (w == 32) v & 0xffff_ffff else v, 0 };
+    }
     if (row.form == .fixed or row.form == .six) if (crypto(name, arg, n)) |y| return y;
     if (row.form == .two_bits or among(name, "frecpe frsqrte urecpe ursqrte frecpx bfcvt bfdot bfmmla bfmlalb bfmlalt sm4e")) return error.Unsupported;
     for (0..lanes) |k| put(&r, bits, k, element(name, bits, get(arg[0], bits, k), get(arg[1], bits, k), get(arg[2], bits, k), count) orelse return error.Unsupported);

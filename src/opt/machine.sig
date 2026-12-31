@@ -20,7 +20,7 @@
 //!
 //!   ldr.T p #n     the bytes at p + n: T is b, h, s, d or q, for 1 to 16 bytes, at any address
 //!   str.T x p #n
-//!   low x          the lower 8 bytes of 16
+//!   low x          the lower 8 bytes of 16, or 8 of a general register
 //!   full x         8 bytes or fewer as 16, of which the upper ones are anything
 //!   k.d H          8 bytes, and 16, in hexadecimal digits: the lower half first
 //!   k.q L H
@@ -88,7 +88,7 @@ pub fn For(comptime P: type) type {
         values: [max_values]V = undefined,
         n: usize = 0,
         /// What is wrong when `build` returns `error.Unsupported`.
-        problem: []const u8 = "this function on this processor",
+        problem: []const u8 = "these operands",
 
         /// Returns how many of `out` are set; 0: the function gives nothing.
         pub fn build(e: *Self, ctx: anytype, recipe: []const u8, out: *[max_results]V) !usize {
@@ -143,6 +143,7 @@ pub fn For(comptime P: type) type {
                 const to: Ty = if (name[0] == 'l') .f64 else .v16i8;
                 const from = e.f.typeOf(x);
                 if (from == to) return x;
+                if (to == .f64 and from == .i64) return try e.coerce(ctx, x, .d);
                 if (!from.isSse()) return error.Unsupported;
                 return try ctx.add(.{ .op = .bitcast, .ty = to, .from = from, .a = x });
             }

@@ -76,8 +76,8 @@ fn spell(t: *Text, i: i64, n: u32) !void {
         name = name[0 .. name.len - 2];
     } else if (starts(name, "cvt_") or std.mem.eql(u8, name, "fmov_to")) {
         name = if (name[0] == 'c') "fcvt" else "fmov";
-    } else if (ends(name, "_hw") or ends(name, "_wh")) {
-        name = name[0 .. name.len - 3];
+    } else if (row.form == .float_type) {
+        name = name[0..std.mem.findScalarLast(u8, name, '_').?];
     } else if (std.mem.eql(u8, name, "dupr")) {
         name = "dup";
     } else if (std.mem.eql(u8, name, "insr")) name = "ins";
@@ -90,15 +90,16 @@ fn spell(t: *Text, i: i64, n: u32) !void {
     } });
     if (row.sig == .pair) try t.add("p", .{});
     // What the last operands of one form have in place of the shape.
-    const narrow: Shape = if (std.mem.find(u8, name, "dot") != null and name[0] != 'b') (if (s.isQ()) .b16 else .b8) else if (ends(name, "mmla") and name[0] != 'b') .b16 else if (starts(name, "bf")) (if (s.isQ()) .h8 else .h4) else s;
+    const narrow: Shape = if (std.mem.find(u8, name, "dot") != null and name[0] != 'b') (if (s.isQ()) .b16 else .b8) else if (ends(name, "mmla") and name[0] != 'b') .b16 else if (row.form == .ext) (if (s.isQ()) .b16 else .b8) else if (starts(name, "bf")) (if (s.isQ()) .h8 else .h4) else s;
     switch (row.sig) {
         .one, .s1 => {
             const eq = std.mem.eql;
             try t.reg(4, if (eq(u8, row.name, "cvt_hs")) .s else s);
             try t.reg(5, if (eq(u8, row.name, "cvt_sh") or eq(u8, row.name, "bfcvt")) .s else s);
         },
+        .three => for (4..8) |r| try t.reg(@intCast(r), s),
         .two, .into1, .into2 => {
-            try t.reg(4, s);
+            try t.reg(4, if (row.form == .ext) (if (s.isQ()) .b16 else .b8) else s);
             try t.reg(5, narrow);
             if (row.sig != .into1) {
                 if (row.form == .lane) {
@@ -146,6 +147,14 @@ fn spell(t: *Text, i: i64, n: u32) !void {
             try t.reg(4, if (s.log() == 3) .x else .w);
             if (s.isScalar()) try t.reg(5, s) else try t.lane(5, s, n);
         },
+        .from_w, .from_x => {
+            try t.reg(4, s);
+            try t.reg(5, if (row.sig == .from_x) .x else .w);
+        },
+        .to_w, .to_x => {
+            try t.reg(4, if (row.sig == .to_x) .x else .w);
+            try t.reg(5, s);
+        },
         .into_gp => {
             try t.lane(4, s, n);
             try t.reg(5, if (s.log() == 3) .x else .w);
@@ -191,7 +200,8 @@ fn spell(t: *Text, i: i64, n: u32) !void {
     }
     if (zero) try t.add("{s}", .{if (float) ", #0.0" else ", #0"});
     switch (x.imm) {
-        .left, .right, .bytes, .six => try t.number(n),
+        .left, .right, .six, .whole32, .whole64 => try t.number(n),
+        .elements => try t.number(n * s.bits() / 8),
         .rotate4, .rotate2 => try t.number(n * 90),
         else => {},
     }
@@ -226,9 +236,11 @@ test "the optimizer's vector instructions have the words of the assembler's" {
             .none => .{ 0, 0 },
             .left => .{ 0, x.bits - 1 },
             .right => .{ 1, x.bits },
+            .whole32 => .{ 1, 32 },
+            .whole64 => .{ 1, 64 },
             .lane => .{ 0, 128 / x.bits - 1 },
             .lanes => .{ 16 * (128 / x.bits - 1), lanes - 1 },
-            .bytes => .{ 0, lanes - 1 },
+            .elements => .{ 0, lanes - 1 },
             .rotate4 => .{ 0, 3 },
             .rotate2 => .{ 1, 3 },
             .six => .{ 0, 63 },
