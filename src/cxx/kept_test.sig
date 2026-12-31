@@ -49,7 +49,7 @@ const Program = struct {
                 try w.writeByte('(');
                 for (x.u.list(y.b), 0..) |k, i| {
                     if (i != 0) try w.writeByte(',');
-                    try x.shape(k, w);
+                    try x.shape(x.u.kept.decls[k], w);
                 }
                 try w.writeByte(')');
             },

@@ -20,7 +20,8 @@ pub const Shape = struct {
     kind: Kind,
     /// The shape of the type inside; of `alias` the declaration, of `value_of` the expression.
     a: u32 = none,
-    /// Of `function`: a list of the shapes of its parameters; `a` is that of the result.
+    /// Of `function`: a list of the declarations of its parameters, which have shapes and names; `a`
+    /// is the shape of the result.
     b: u32 = none,
 
     pub const Kind = enum(u8) { alias, value_of, pointer, array, function, atomic };
@@ -103,12 +104,10 @@ pub fn function(p: *Parser, result: u32, params: []const u32) Error!void {
     const k = state(p);
     if (!k.on) return;
     var any = result != none;
-    for (params) |d| any = any or k.decls[d] != none;
+    for (params) |d| any = any or k.decls[d] != none or p.u.decl(d).name != none;
     p.written = none;
     if (!any) return;
-    const mark = p.u.stack.len;
-    for (0..params.len) |i| _ = try p.u.stack.add(k.decls[params[i]]);
-    p.written = try k.shapes.add(.{ .kind = .function, .a = result, .b = try p.u.popList(mark) });
+    p.written = try k.shapes.add(.{ .kind = .function, .a = result, .b = try p.u.makeList(params) });
 }
 /// Declaration `d` has the shape `shape`.
 pub fn declared(p: *Parser, d: u32, shape: u32) void {
