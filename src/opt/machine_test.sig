@@ -161,6 +161,14 @@ test "recipes: what is no recipe is refused" {
 }
 
 const cases = [_]Case{
+    .{ .name = "vrecpe_f32", .recipe = "frecpe.2s 0", .args = &.{.{ .d = 0x400000003f800000 }}, .want = &.{.{ .bits = .{ 64, 0x3eff80003f7f8000 } }} },
+    .{ .name = "vrecpe_f32", .recipe = "frecpe.2s 0", .args = &.{.{ .d = 0xff80000080000000 }}, .want = &.{.{ .bits = .{ 64, 0x80000000ff800000 } }} },
+    .{ .name = "vrsqrte_f32", .recipe = "frsqrte.2s 0", .args = &.{.{ .d = 0x408000003f800000 }}, .want = &.{.{ .bits = .{ 64, 0x3eff80003f7f8000 } }} },
+    .{ .name = "vrsqrte_f32", .recipe = "frsqrte.2s 0", .args = &.{.{ .d = 0xbf80000000000000 }}, .want = &.{.{ .bits = .{ 64, 0x7fc000007f800000 } }} },
+    .{ .name = "vrecpe_u32", .recipe = "urecpe.2s 0", .args = &.{.{ .d = 0x8000000000000001 }}, .want = &.{.{ .bits = .{ 64, 0xff800000ffffffff } }} },
+    .{ .name = "vrsqrte_u32", .recipe = "ursqrte.2s 0", .args = &.{.{ .d = 0x400000003fffffff }}, .want = &.{.{ .bits = .{ 64, 0xff800000ffffffff } }} },
+    .{ .name = "vrecpxs_f32", .recipe = "frecpx.s 0", .args = &.{.{ .s = 0x40000000 }}, .want = &.{.{ .bits = .{ 32, 0x3f800000 } }} },
+    .{ .name = "vrecped_f64", .recipe = "frecpe.d 0", .args = &.{.{ .d = 0x4000000000000000 }}, .want = &.{.{ .bits = .{ 64, 0x3fdff00000000000 } }} },
     .{ .name = "vqaddq_s8", .recipe = "sqadd.16b 0 1", .args = &.{ .{ .q = 0x1220b0c937ff2d37f11007f7f7f0c01 }, .{ .q = 0x80e0ff3e014cec507f9e005f7f0192 } }, .want = &.{ .{ .bits = .{ 128, 0x1a2eb0bd17f3ebf7f7f9e7f7f7f0d93 } } } },
     .{ .name = "vqaddq_s8", .recipe = "sqadd.16b 0 1", .args = &.{ .{ .q = 0x8072feff00f11194ff50cac3f680ff80 }, .{ .q = 0x13be2fc4780e28014ea01ff009c8058 } }, .want = &.{ .{ .bits = .{ 128, 0x817fe0fb4780f380133acbc2f68080d8 } } } },
     .{ .name = "vqadd_u16", .recipe = "uqadd.4h 0 1", .args = &.{ .{ .d = 0x8000ffff7fff0001 }, .{ .d = 0xa7ab7ffff3fe9c1c } }, .want = &.{ .{ .bits = .{ 64, 0xffffffffffff9c1d } } } },

@@ -1044,6 +1044,8 @@ test "vector instructions: no two have the same word" {
         if (i == join_halves) continue;
         // `ext` moves bytes, whatever they are elements of.
         if (table[r].form == .ext and shapeOf(i).log() != 0) continue;
+        // One lane that is written or read is the same in 8 and in 16 bytes.
+        if (shapeOf(i).isQ() and (table[r].form == .ins_lane or table[r].form == .move_out or table[r].sig == .into_gp)) continue;
         for (words[0..n]) |y| if (y == w) {
             std.debug.print("{s}.{s}: {x}\n", .{ table[r].name, Shape.texts[s], w });
             return error.TestUnexpectedResult;

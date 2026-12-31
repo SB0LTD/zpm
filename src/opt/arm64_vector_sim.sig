@@ -1,7 +1,6 @@
 //! What the instructions of arm64_vector.sig do, for the simulated ARM64 of testing.sig: written
 //! lane by lane from the Arm manual's descriptions, in numbers wide enough that nothing overflows.
-//! Not here, and `error.Unsupported`: the estimates (frecpe, frsqrte, urecpe, ursqrte, frecpx),
-//! SM3 and SM4, bfloat16 and the frint32 and frint64 families.
+//! Not here, and `error.Unsupported`: SM3 and SM4, bfloat16 and the frint32 and frint64 families.
 
 const std = @import("std");
 const table = @import("arm64_vector.sig");
@@ -25,7 +24,9 @@ fn put(x: *R, bits: u32, k: usize, v: u64) void {
     const sh: u6 = @intCast(at % 64);
     x[at / 64] = (x[at / 64] & ~(m << sh)) | ((v & m) << sh);
 }
-fn wide(x: u64, bits: u32, signed: bool) W {
+/// The lowest `bits` of `all_bits` as a number.
+fn wide(all_bits: u64, bits: u32, signed: bool) W {
+    const x = if (bits == 64) all_bits else all_bits & ((@as(u64, 1) << @intCast(bits)) - 1);
     if (!signed or (x >> @intCast(bits - 1)) & 1 == 0) return x;
     return @as(W, x) - (@as(W, 1) << @intCast(bits));
 }
@@ -192,6 +193,55 @@ fn convert(comptime F: type, name: []const u8, x: u64, n: u32, bits: u32) ?u64 {
     return toInt(f64, whole(f64, y, name[4]), bits, signed);
 }
 
+// The estimates have 8 bits behind the point; the manual says which (RecipEstimate and
+// RecipSqrtEstimate). Both take and give a number of 9 bits.
+
+/// `x`: 256 to 511.
+fn reciprocal(x: u64) u64 {
+    return ((1 << 19) / (2 * x + 1) + 1) / 2;
+}
+/// `x`: 128 to 511, a number from a quarter on.
+fn rootReciprocal(x: u64) u64 {
+    const a = if (x < 256) 2 * x + 1 else 2 * ((x & ~@as(u64, 1)) + 1);
+    var b: u64 = 512;
+    while (a * (b + 1) * (b + 1) < (1 << 28)) b += 1;
+    return (b + 1) / 2;
+}
+fn estimateOf(comptime F: type, name: []const u8, x: F) u64 {
+    const inf = std.math.inf(f64);
+    const minus = std.math.signbit(x);
+    if (x != x) return fromF(F, x);
+    if (eql(u8, name, "frecpx")) {
+        // The exponent turned over, and no fraction.
+        const digits = std.math.floatFractionalBits(F);
+        const top = (@as(u64, 1) << (@bitSizeOf(F) - 1 - digits)) - 1;
+        const e = (@as(u64, @as(Bits(F), @bitCast(x))) >> digits) & top;
+        return (@as(u64, @intFromBool(minus)) << (@bitSizeOf(F) - 1)) | ((if (e == 0) top - 1 else top - e) << digits);
+    }
+    const root = eql(u8, name, "frsqrte");
+    const y: f64 = @abs(@as(f64, x));
+    if (root and minus and y != 0) return fromF(F, std.math.nan(F));
+    const r: f64 = if (y == 0) inf else if (y == inf) 0 else blk: {
+        const p = std.math.frexp(y);
+        if (!root) break :blk std.math.ldexp(@as(f64, @floatFromInt(reciprocal(@intFromFloat(p.significand * 512)))), -p.exponent - 8);
+        const odd = @mod(p.exponent, 2) != 0;
+        const n: u64 = @intFromFloat(p.significand * @as(f64, if (odd) 256 else 512));
+        const e = if (odd) p.exponent + 1 else p.exponent;
+        break :blk std.math.ldexp(@as(f64, @floatFromInt(rootReciprocal(n))), -@divExact(e, 2) - 8);
+    };
+    return fromF(F, @floatCast(if (minus) -r else r));
+}
+fn estimate(name: []const u8, bits: u32, x: u64) ?u64 {
+    if (eql(u8, name, "urecpe")) return if (x < (1 << 31)) all(true) else reciprocal(x >> 23) << 23;
+    if (eql(u8, name, "ursqrte")) return if (x < (1 << 30)) all(true) else rootReciprocal(x >> 23) << 23;
+    return switch (bits) {
+        16 => estimateOf(f16, name, toF(f16, x)),
+        32 => estimateOf(f32, name, toF(f32, x)),
+        64 => estimateOf(f64, name, toF(f64, x)),
+        else => null,
+    };
+}
+
 /// The number of an instruction with `name`, elements of `bits`, with the elements of its
 /// operands; `n`: what it carries.
 fn element(name: []const u8, bits: u32, x: u64, y: u64, z: u64, n: u32) ?u64 {
@@ -342,7 +392,10 @@ pub fn run(i: i64, n: u32, x: [3]R) Error!R {
     }
     if (ends(name, "_h") or ends(name, "_s")) name = name[0 .. name.len - 2];
     if (among(name, "scvtf_n ucvtf_n fcvtzs_n fcvtzu_n")) name = name[0 .. name.len - 2];
-    const upper: usize = if (s.isQ()) lanes else 0;
+    // Of instructions with two sizes of elements, `bits` being the smaller one: how many there are, and
+    // where those of the narrow vector begin.
+    const many: usize = if (s.isScalar()) 1 else 64 / bits;
+    const upper: usize = if (s.isQ()) many else 0;
 
     if (among(name, "sdot udot usdot")) {
         for (0..lanes) |k| {
@@ -376,7 +429,7 @@ pub fn run(i: i64, n: u32, x: [3]R) Error!R {
     };
     switch (row.sig) {
         .long1, .long2, .long_into2, .wide => {
-            for (0..lanes) |k| {
+            for (0..many) |k| {
                 const w = 2 * bits;
                 if (row.sig == .wide) {
                     const b = wide(get(arg[1], bits, upper + k), bits, name[0] == 's');
@@ -415,7 +468,6 @@ pub fn run(i: i64, n: u32, x: [3]R) Error!R {
             const from: usize = @intFromBool(d.tied);
             if (d.tied) r[0] = arg[0][0];
             const to = if (d.tied) lanes / 2 else 0;
-            const many = if (s.isScalar()) 1 else 64 / bits;
             for (0..many) |k| {
                 const a = get(arg[from], 2 * bits, k);
                 const y = if (row.sig == .narrow1) narrow(name, bits, a, count) orelse return error.Unsupported else blk: {
@@ -547,7 +599,11 @@ pub fn run(i: i64, n: u32, x: [3]R) Error!R {
         return .{ if (w == 32) v & 0xffff_ffff else v, 0 };
     }
     if (row.form == .fixed or row.form == .six) if (crypto(name, arg, n)) |y| return y;
-    if (row.form == .two_bits or among(name, "frecpe frsqrte urecpe ursqrte frecpx bfcvt bfdot bfmmla bfmlalb bfmlalt sm4e")) return error.Unsupported;
+    if (among(name, "frecpe frsqrte urecpe ursqrte frecpx")) {
+        for (0..lanes) |k| put(&r, bits, k, estimate(name, bits, get(arg[0], bits, k)) orelse return error.Unsupported);
+        return r;
+    }
+    if (row.form == .two_bits or among(name, "bfcvt bfdot bfmmla bfmlalb bfmlalt sm4e")) return error.Unsupported;
     for (0..lanes) |k| put(&r, bits, k, element(name, bits, get(arg[0], bits, k), get(arg[1], bits, k), get(arg[2], bits, k), count) orelse return error.Unsupported);
     return r;
 }
