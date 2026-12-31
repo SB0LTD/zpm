@@ -276,6 +276,23 @@ test "lists of numbers and words" {
     try t.expect(words.next(&letters) == null);
 }
 
+test "a word that comes again is told by its number" {
+    var out: [200]u8 = undefined;
+    const written = p.writeWordsAgain(&out, &.{ " a", "b\"", "", "" }, &.{ null, null, 1, 0 }, &.{ 0.5, 0.25, 0.125, 0 });
+    var all = p.Words.init(written).?;
+    var kept: [20]u8 = undefined;
+    var other: [20]u8 = undefined;
+    for ([_][]const u8{ " a", "b\"", "b\"", " a" }, [_]f32{ 0.5, 0.25, 0.125, 0 }) |text, share| {
+        const one = all.next(&kept).?;
+        try t.expectEqualStrings(text, all.textOf(one, &other));
+        try t.expectEqual(share, one.share);
+    }
+    try t.expect(all.next(&kept) == null);
+    // A number that is none of them has no text.
+    var bad = p.Words.init("[[9,0.5]]").?;
+    try t.expectEqualStrings("", bad.textOf(bad.next(&kept).?, &other));
+}
+
 test "parts of the text up to a word" {
     try t.expectEqual(4, p.partOf(4, 5, 32));
     try t.expectEqual(31, p.partOf(31, 32, 32));
@@ -292,6 +309,8 @@ test "every event survives the trip" {
         .{ .block = .{ .id = 5, .channel = .text, .text = "a \u{b7} b", .step = 3, .steps = 32 } },
         .{ .ready = .{ .model = "m", .context = 1, .load_ms = 2, .features = .{}, .look = .{ .columns = "rrah", .ops = "mix_in,remember,word", .experts = 256, .active = 8, .streams = 4, .looks = 2, .parts = 3, .without = "strength" } } },
         .{ .look = .{ .id = 5, .pass = 2, .at = 90, .us = 12 } },
+        .{ .ready = .{ .model = "m", .context = 1, .load_ms = 2, .features = .{}, .look = .{ .columns = "aah", .ops = "look_back,work,word", .streams = 1, .shared = false, .processor = 2 } } },
+        .{ .look = .{ .id = 5, .pass = 2, .at = 90, .us = 0, .processor_us = 12, .earlier = "[[\"x\",0.5],[0,0.1]]" } },
         .{ .look = .{ .id = 5, .pass = 3, .at = 91, .row = 1, .rows = 3, .kept = false, .text = " a", .us = 9000, .other_us = 5, .cost_us = 7, .times = "[1,2]", .experts = "[3]", .shares = "[4]", .fetched = "[5]", .strength = "[0.5,1e-3]", .back = "[7,0]", .earlier = "[[\"x\",0.5],[\"\",0.1]]", .spread = "[1,2,3]", .next = "[[\" b\",0.5]]", .layer = 3, .scores = "[-1.5]", .values = "[2]" } },
         .{ .done = .{ .id = 5, .reason = .cancelled, .prompt_tokens = 1, .reused_tokens = 2, .output_tokens = 3, .prefill_ms = 4, .decode_ms = 5 } },
         .{ .failed = .{ .id = null, .code = "x", .message = "y" } },

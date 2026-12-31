@@ -6,7 +6,7 @@
 //!               [--load-ms N] [--token-ms N] [--prefill-ms N] [--vision 0]
 //!               [--tools 0] [--forms 0|1|2] [--calls tags|json]
 //!               [--checkpoints N] [--hearing 0|1] [--cards N]
-//!               [--each-layer 0|1] [--look 0|1]
+//!               [--each-layer 0|1] [--look 0|1|2]
 //!   fake_engine --show-template PATH | --check-template FILE
 //!                 one line, as decoder_engine says it: a short template; and
 //!                 an error when the file opens more than it closes
@@ -61,7 +61,8 @@
 //! --look 1 plays an engine that reports what happens inside its model: 40
 //! layers of 256 experts, with numbers made from the word and the layer, the
 //! same each time. They mean nothing; they are for testing a view of them.
-//! It says that it can not report where a layer looks back to.
+//! 2 plays one with an ordinary model: 20 layers that all look back, with no
+//! experts, the first five on the processor.
 //!
 //! --checkpoints N saves so many states, as an engine whose model can not cut
 //! back what it has read; N is 0 without it, and then an edited message makes
@@ -170,6 +171,7 @@ pub const Backend = struct {
     returns: usize = 0,
     /// Whether it reports the work inside the model, and what was asked for.
     looks: bool = false,
+    ordinary: bool = false,
     wanted: ?serve.Ask = null,
     /// The last pass: its words and how many of them were read for good.
     pass: struct { tokens: [2]u32 = undefined, rows: u32 = 0, block: u32 = 0 } = .{},
@@ -292,7 +294,7 @@ pub const Backend = struct {
     }
 
     pub fn describe(self: *const Backend, ready: *protocol.Ready) void {
-        if (self.looks) ready.look = made.layout;
+        if (self.looks) ready.look = if (self.ordinary) made.ordinary else made.layout;
         if (self.cards == 0) return;
         ready.layers = 32;
         ready.card_layers = 32;
@@ -391,6 +393,18 @@ pub const Backend = struct {
             .looks = most_back,
             .parts = parts,
         };
+        const few = 20;
+        const named = 4;
+        const own = 5;
+        const ordinary: protocol.Layout = .{
+            .columns = ("a" ** few) ++ "h",
+            .ops = "look_back,work,word",
+            .streams = 1,
+            .looks = named,
+            .parts = parts,
+            .shared = false,
+            .processor = own,
+        };
         fn scores(token: u32, layer: usize) [experts]f32 {
             var random = std.Random.DefaultPrng.init((@as(u64, token) << 8) | layer);
             var out: [experts]f32 = undefined;
@@ -403,10 +417,56 @@ pub const Backend = struct {
         self.wanted = wanted;
     }
 
+    /// The model of --look 2.
+    fn lookedPlain(self: *Backend, i: usize, token: u32, layer: ?u32) serve.Looked {
+        var times: [(made.few + 1) * 3]u32 = @splat(0);
+        var us: [2]u32 = .{ 0, 0 };
+        for (0..made.few) |l| {
+            const slow: u32 = if (l < made.own) 6 else 1;
+            times[l * 3 ..][0..2].* = .{ slow * @as(u32, @intCast(30 + (token + l * 7) % 9)), slow * 45 };
+            us[@intFromBool(l < made.own)] += times[l * 3] + times[l * 3 + 1];
+        }
+        times[times.len - 1] = 150;
+        const out = &self.look_text;
+        var used: usize = 0;
+        self.guesses = .{ .{ .token = self.last, .share = 0.62 }, .{ .token = 'e', .share = 0.21 }, .{ .token = 0xc3, .share = 0.05 } };
+        var seen: protocol.Seen = .{
+            .id = 0,
+            .pass = 0,
+            .at = @intCast(i),
+            .read = @max(1, self.pass.block),
+            .row = @intCast(i),
+            .rows = self.pass.rows,
+            .us = us[0] + 150 + 20,
+            .other_us = 20,
+            .processor_us = us[1],
+            .times = protocol.writeNumbers(out, &used, &times),
+        };
+        if (self.pass.block > 1) return .{ .seen = seen };
+        var strength: [made.few]f32 = undefined;
+        for (&strength, 0..) |*x, l| x.* = @floatFromInt(1 + l * 2 + token % 5);
+        seen.strength = protocol.writeNumbers(out, &used, &strength);
+        const len = self.back_from + i + 1;
+        var spread: [made.few * made.parts]u32 = @splat(0);
+        for (0..made.few) |l| for ([made.named]f32{ 0.5, 0.25, 0.15, 0.1 }, 0..) |share, k| {
+            const at = if (k == l % 3) 0 else if (k == (l + 1) % 3) len - 1 else (token * 7 + l * 31 + k * 17) % len;
+            self.back[l * made.named + k] = .{ .at = @intCast(at), .share = share };
+            spread[l * made.parts + protocol.partOf(at, len, made.parts)] += @intFromFloat(@round(share * 1000));
+        };
+        seen.spread = protocol.writeNumbers(out, &used, &spread);
+        if (layer) |l| if (l < made.few) {
+            var values: [144]f32 = undefined;
+            for (&values, 0..) |*x, k| x.* = @floatFromInt((k * k + token + l) % 97);
+            seen.layer = l;
+            seen.values = protocol.writeNumbers(out, &used, &values);
+        };
+        return .{ .seen = seen, .token = if (self.pass.block > 0) null else token, .next = if (i + 1 == self.pass.rows) &self.guesses else &.{}, .back = self.back[0 .. made.few * made.named] };
+    }
     pub fn looked(self: *Backend, i: usize) ?serve.Looked {
         const wanted = self.wanted orelse return null;
         if (!self.looks or i >= self.pass.rows) return null;
         const token = self.pass.tokens[i];
+        if (self.ordinary) return self.lookedPlain(i, token, wanted.layer);
         var times: [made.columns * 8]u32 = @splat(0);
         var chosen: [made.layers * made.active]u32 = undefined;
         var shares: [made.layers * (made.active + 1)]u32 = undefined;
@@ -894,7 +954,11 @@ pub fn main(init: std.process.Init) !u8 {
             .@"--hearing" => options.hearing = (number orelse wrong("--hearing takes 0 or 1")) != 0,
             .@"--cards" => backend.cards = number orelse wrong("--cards takes a number"),
             .@"--each-layer" => backend.each_layer = (number orelse wrong("--each-layer takes 0 or 1")) != 0,
-            .@"--look" => backend.looks = (number orelse wrong("--look takes 0 or 1")) != 0,
+            .@"--look" => {
+                const way = number orelse wrong("--look takes 0, 1 or 2");
+                backend.looks = way != 0;
+                backend.ordinary = way == 2;
+            },
             .@"--show-template" => show = true,
             .@"--check-template" => check = value,
             .@"--prefill-ms" => backend.prefill_ms = number orelse wrong("--prefill-ms takes a number"),
