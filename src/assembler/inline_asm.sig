@@ -299,6 +299,7 @@ const Expander = struct {
                         8 => "qword ptr ",
                         16 => "xmmword ptr ",
                         32 => "ymmword ptr ",
+                        64 => "zmmword ptr ",
                         else => "",
                     });
                     if (mem.segment.len > 0) try x.print("{s}:", .{mem.segment});

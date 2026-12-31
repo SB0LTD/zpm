@@ -894,6 +894,7 @@ pub const Asm = struct {
 
     fn statement(a: *Asm, s: *Source, stmt: []const u8) Error!void {
         var l: Lex = .{ .s = stmt };
+        a.x86_prefix = .{};
         while (true) {
             if (l.done()) return;
             const start = l.i;
@@ -911,7 +912,10 @@ pub const Asm = struct {
             if (c == '{') {
                 // Intel's {vex}, {evex}, ...
                 const e = std.mem.indexOfScalarPos(u8, stmt, l.i, '}') orelse return a.fail("missing '}}'", .{});
-                if (active) return a.unsupported("the prefix '{s}' is not supported", .{stmt[l.i .. e + 1]});
+                if (active) {
+                    if (!a.arch().isX86()) return a.fail("not a statement: '{s}'", .{std.mem.trim(u8, stmt[start..], " \t\r")});
+                    try x86.pseudoPrefix(a, stmt[l.i .. e + 1]);
+                }
                 l.i = e + 1;
                 continue;
             }

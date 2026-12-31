@@ -152,6 +152,83 @@ for m in ('lar', 'lsl'):
     R[m] = [(en, ops, opc, ext, 'short' if ops.startswith('r16') else mode, only) for en, ops, opc, ext, mode, only in R[m]]
 for n,e in (('sldt',0),('str',1)):
     add(n,'m','r16','0f00',e,'short'); add(n,'m','r32','0f00',e); add(n,'m','r64','0f00',e,'long','64')
+# masks of AVX-512: they have a VEX prefix
+for i, (t, m) in enumerate((('w', 'k_m16'), ('b', 'k_m8'), ('q', 'k_m64'), ('d', 'k_m32'))):
+    p = '66' if i & 1 else ''; w = '_w1' if i > 1 else '_w0'
+    for n, o in (('kand', '41'), ('kandn', '42'), ('kor', '45'), ('kxnor', '46'), ('kxor', '47'), ('kadd', '4a')):
+        add(n + t, 'rvm', 'k,k,k', p + '0f' + o, 0, 'vex_256' + w)
+    for n, o in (('knot', '44'), ('kortest', '98'), ('ktest', '99')):
+        add(n + t, 'rm', 'k,k', p + '0f' + o, 0, 'vex_128' + w)
+    add('kmov' + t, 'rm', 'k,' + m, p + '0f90', 0, 'vex_128' + w); add('kmov' + t, 'mr', m[2:] + ',k', p + '0f91', 0, 'vex_128' + w)
+    g = 'r64' if t == 'q' else 'r32'; q = 'f2' if i > 1 else p; ww = '_w1' if t == 'q' else '_w0'; on = '64' if t == 'q' else ''
+    add('kmov' + t, 'rm', 'k,' + g, q + '0f92', 0, 'vex_128' + ww, on); add('kmov' + t, 'rm', g + ',k', q + '0f93', 0, 'vex_128' + ww, on)
+    for n, o in (('kshiftl', 0x32), ('kshiftr', 0x30)):
+        add(n + t, 'rmi', 'k,k,imm8', '660f3a%02x' % (o + (i > 1)), 0, 'vex_128' + ('_w1' if t in 'wq' else '_w0'))
+add('kunpckbw', 'rvm', 'k,k,k', '660f4b', 0, 'vex_256_w0'); add('kunpckwd', 'rvm', 'k,k,k', '0f4b', 0, 'vex_256_w0'); add('kunpckdq', 'rvm', 'k,k,k', '0f4b', 0, 'vex_256_w1')
+# AVX2: many addresses; the mask is the last operand
+for n, o in (('vpgather', 0x90), ('vgather', 0x92)):
+    for t, w, s in (('d' if o == 0x90 else 'ps', '_w0', '32'), ('q' if o == 0x90 else 'pd', '_w1', '64')):
+        add(n + 'd' + t, 'rmv', f'xmm,vx{s},xmm', '660f38%02x' % o, 0, 'vex_128' + w); add(n + 'd' + t, 'rmv', f'ymm,v{"y" if s == "32" else "x"}{s},ymm', '660f38%02x' % o, 0, 'vex_256' + w)
+        r = 'xmm' if s == '32' else 'ymm'
+        add(n + 'q' + t, 'rmv', f'xmm,vx{s},xmm', '660f38%02x' % (o + 1), 0, 'vex_128' + w); add(n + 'q' + t, 'rmv', f'{r},vy{s},{r}', '660f38%02x' % (o + 1), 0, 'vex_256' + w)
+def both(n, en, ops, opc, w):
+    """for xmm and for ymm"""
+    add(n, en, ops, opc, 0, 'vex_128' + w); add(n, en, ops.replace('xmm', 'ymm').replace('128', '256'), opc, 0, 'vex_256' + w)
+RVM = 'xmm,xmm,xmm_m128'
+both('vhsubpd', 'rvm', RVM, '660f7d', '_wig'); both('vhsubps', 'rvm', RVM, 'f20f7d', '_wig')
+add('hsubpd', 'rm', 'xmm,xmm_m128', '660f7d'); add('hsubps', 'rm', 'xmm,xmm_m128', 'f20f7d')
+add('movntsd', 'mr', 'm64,xmm', 'f20f2b'); add('movntss', 'mr', 'm32,xmm', 'f30f2b')
+add('extrq', 'mii', 'xmm,imm8,imm8', '660f78'); add('extrq', 'rm', 'xmm,xmm', '660f79'); add('insertq', 'rmii', 'xmm,xmm,imm8,imm8', 'f20f78'); add('insertq', 'rm', 'xmm,xmm', 'f20f79')
+# AVX-VNNI-INT8 and INT16, AVX-IFMA, AVX-NE-CONVERT, SHA512, SM3, SM4
+for n, p, o in (('bssd', 'f2', 0x50), ('bsud', 'f3', 0x50), ('buud', '', 0x50), ('wsud', 'f3', 0xd2), ('wusd', '66', 0xd2), ('wuud', '', 0xd2)):
+    both('vpdp' + n, 'rvm', RVM, p + '0f38%02x' % o, '_w0'); both('vpdp' + n + 's', 'rvm', RVM, p + '0f38%02x' % (o + 1), '_w0')
+both('vpmadd52luq', 'rvm', RVM, '660f38b4', '_w1'); both('vpmadd52huq', 'rvm', RVM, '660f38b5', '_w1')
+add('vcvtneps2bf16', 'rm', 'xmm,xmm_m128', 'f30f3872', 0, 'vex_128_w0'); add('vcvtneps2bf16', 'rm', 'xmm,ymm_m256', 'f30f3872', 0, 'vex_256_w0')
+for n, p, o, s in (('vbcstnebf162ps', 'f3', 'b1', 'm16'), ('vbcstnesh2ps', '66', 'b1', 'm16'), ('vcvtneebf162ps', 'f3', 'b0', 'm128'), ('vcvtneeph2ps', '66', 'b0', 'm128'), ('vcvtneobf162ps', 'f2', 'b0', 'm128'), ('vcvtneoph2ps', '', 'b0', 'm128')):
+    both(n, 'rm', 'xmm,' + s, p + '0f38' + o, '_w0')
+add('vsha512msg1', 'rm', 'ymm,xmm', 'f20f38cc', 0, 'vex_256_w0'); add('vsha512msg2', 'rm', 'ymm,ymm', 'f20f38cd', 0, 'vex_256_w0'); add('vsha512rnds2', 'rvm', 'ymm,ymm,xmm', 'f20f38cb', 0, 'vex_256_w0')
+add('vsm3msg1', 'rvm', RVM, '0f38da', 0, 'vex_128_w0'); add('vsm3msg2', 'rvm', RVM, '660f38da', 0, 'vex_128_w0'); add('vsm3rnds2', 'rvmi', RVM + ',imm8', '660f3ade', 0, 'vex_128_w0')
+both('vsm4key4', 'rvm', RVM, 'f30f38da', '_w0'); both('vsm4rnds4', 'rvm', RVM, 'f20f38da', '_w0')
+for i, ccs in enumerate(('o', 'no', 'b', 'nb ae', 'z e', 'nz ne', 'be', 'nbe a', 's', 'ns', 'p', 'np', 'l', 'nl ge', 'le', 'nle g')):
+    for cc in ccs.split():
+        add('cmp' + cc + 'xadd', 'mrv', 'm32,r32,r32', '660f38e%x' % i, 0, 'vex_128_w0', '64'); add('cmp' + cc + 'xadd', 'mrv', 'm64,r64,r64', '660f38e%x' % i, 0, 'vex_128_w1', '64')
+# AMX
+def tile(n, en, ops, opc, ext=0):
+    add(n, en, ops, opc, ext, 'vex_128_w0', '64')
+tile('ldtilecfg', 'm', 'm', '0f3849'); tile('sttilecfg', 'm', 'm', '660f3849'); tile('tilerelease', 'z', '', '0f3849c0'); tile('tilezero', 'r', 'tmm', 'f20f3849')
+tile('tileloadd', 'rm', 'tmm,msib', 'f20f384b'); tile('tileloaddt1', 'rm', 'tmm,msib', '660f384b'); tile('tilestored', 'mr', 'msib,tmm', 'f30f384b')
+tile('tileloaddrs', 'rm', 'tmm,msib', 'f20f384a'); tile('tileloaddrst1', 'rm', 'tmm,msib', '660f384a')
+for n, o in (('tdpbssd', 'f20f385e'), ('tdpbsud', 'f30f385e'), ('tdpbusd', '660f385e'), ('tdpbuud', '0f385e'), ('tdpbf16ps', 'f30f385c'), ('tdpfp16ps', 'f20f385c'), ('tcmmimfp16ps', '660f386c'), ('tcmmrlfp16ps', '0f386c'), ('tmmultf32ps', '660f3848')):
+    tile(n, 'rmv', 'tmm,tmm,tmm', o)
+# AMD: FMA4, XOP, TBM, LWP, 3DNow!
+for n, o in (('vfmaddsub', 0x5c), ('vfmsubadd', 0x5e), ('vfmadd', 0x68), ('vfmsub', 0x6c), ('vfnmadd', 0x78), ('vfnmsub', 0x7c)):
+    for i, t in enumerate(('ps', 'pd', 'ss', 'sd')):
+        if i < 2:
+            both(n + t, 'rvrm', 'xmm,xmm,xmm,xmm_m128', '660f3a%02x' % (o + i), '_w1'); both(n + t, 'rvmr', 'xmm,xmm,xmm_m128,xmm', '660f3a%02x' % (o + i), '_w0')
+        elif o >= 0x68:
+            s = 'xmm_m32' if i == 2 else 'xmm_m64'
+            add(n + t, 'rvrm', 'xmm,xmm,xmm,' + s, '660f3a%02x' % (o + i), 0, 'vex_lig_w1'); add(n + t, 'rvmr', 'xmm,xmm,' + s + ',xmm', '660f3a%02x' % (o + i), 0, 'vex_lig_w0')
+def xop(n, en, ops, opc, w=0, ext=0, y=False):
+    add(n, en, ops, opc, ext, 'xop_128_w%d' % w)
+    if y: add(n, en, ops.replace('xmm', 'ymm').replace('128', '256'), opc, ext, 'xop_256_w%d' % w)
+for n, o, s in (('ps', '80', 'm128'), ('pd', '81', 'm128'), ('ss', '82', 'm32'), ('sd', '83', 'm64')): xop('vfrcz' + n, 'rm', 'xmm,xmm_' + s, '09' + o, y=s == 'm128')
+xop('vpcmov', 'rvmr', 'xmm,xmm,xmm_m128,xmm', '08a2', 0, y=True); xop('vpcmov', 'rvrm', 'xmm,xmm,xmm,xmm_m128', '08a2', 1, y=True)
+xop('vpperm', 'rvmr', 'xmm,xmm,xmm_m128,xmm', '08a3', 0); xop('vpperm', 'rvrm', 'xmm,xmm,xmm,xmm_m128', '08a3', 1)
+for i, t in enumerate('bwdq'):
+    xop('vpcom' + t, 'rvmi', RVM + ',imm8', '08%02x' % (0xcc + i)); xop('vpcomu' + t, 'rvmi', RVM + ',imm8', '08%02x' % (0xec + i))
+    xop('vprot' + t, 'rmi', 'xmm,xmm_m128,imm8', '08%02x' % (0xc0 + i))
+    for n, o in (('vprot', 0x90), ('vpshl', 0x94), ('vpsha', 0x98)):
+        xop(n + t, 'rmv', 'xmm,xmm_m128,xmm', '09%02x' % (o + i)); xop(n + t, 'rvm', RVM, '09%02x' % (o + i), 1)
+for n, o in (('ssww', 0x85), ('sswd', 0x86), ('ssdql', 0x87), ('ssdd', 0x8e), ('ssdqh', 0x8f), ('sww', 0x95), ('swd', 0x96), ('sdql', 0x97), ('sdd', 0x9e), ('sdqh', 0x9f)): xop('vpmac' + n, 'rvmr', 'xmm,xmm,xmm_m128,xmm', '08%02x' % o)
+xop('vpmadcsswd', 'rvmr', 'xmm,xmm,xmm_m128,xmm', '08a6'); xop('vpmadcswd', 'rvmr', 'xmm,xmm,xmm_m128,xmm', '08b6')
+for n, o in (('addbw', 'c1'), ('addbd', 'c2'), ('addbq', 'c3'), ('addwd', 'c6'), ('addwq', 'c7'), ('adddq', 'cb'), ('addubw', 'd1'), ('addubd', 'd2'), ('addubq', 'd3'), ('adduwd', 'd6'), ('adduwq', 'd7'), ('addudq', 'db'), ('subbw', 'e1'), ('subwd', 'e2'), ('subdq', 'e3')): xop('vph' + n, 'rm', 'xmm,xmm_m128', '09' + o)
+for s, w, on in (('32', 0, ''), ('64', 1, '64')):
+    def g(n, en, ops, opc, ext=0): add(n, en, ops, opc, ext, 'xop_128_w%d' % w, on)
+    for n, o, e in (('blcfill', '01', 1), ('blsfill', '01', 2), ('blcs', '01', 3), ('tzmsk', '01', 4), ('blcic', '01', 5), ('blsic', '01', 6), ('t1mskc', '01', 7), ('blcmsk', '02', 1), ('blci', '02', 6)): g(n, 'vm', f'r{s},rm{s}', '09' + o, e)
+    g('bextr', 'rmi', f'r{s},rm{s},imm32', '0a10'); g('llwpcb', 'm', 'r' + s, '0912', 0); g('slwpcb', 'm', 'r' + s, '0912', 1); g('lwpins', 'vmi', f'r{s},rm32,imm32', '0a12', 0); g('lwpval', 'vmi', f'r{s},rm32,imm32', '0a12', 1)
+for n, o in dict(pi2fw=0x0c, pi2fd=0x0d, pf2iw=0x1c, pf2id=0x1d, pfnacc=0x8a, pfpnacc=0x8e, pfcmpge=0x90, pfmin=0x94, pfrcp=0x96, pfrsqrt=0x97, pfsub=0x9a, pfadd=0x9e, pfcmpgt=0xa0, pfmax=0xa4, pfrcpit1=0xa6, pfrsqit1=0xa7, pfsubr=0xaa, pfacc=0xae, pfcmpeq=0xb0, pfmul=0xb4, pfrcpit2=0xb6, pmulhrw=0xb7, pswapd=0xbb, pavgusb=0xbf).items():
+    add(n, 'rm', 'mm,mm_m64', '0f0f', o, 'now')
+add('rmpquery', 'z', '', 'f30f01fd', 0, 'none', '64')
 # checks
 R['sgdt']=[]; add('sgdt','m','m','0f01',0)
 R['sidt']=[]; add('sidt','m','m','0f01',1)
@@ -180,6 +257,7 @@ out.append('''//! The instructions of x86 that x86.sig can encode: for each name
 
 /// Which operand goes where: r ModRM.reg, m ModRM.rm, v VEX.vvvv, o the low bits of the opcode, i an
 /// immediate, z nowhere, d a jump distance, f and t an absolute address, 1 and c a shift by 1 and by cl.
+/// A second r is in the upper half of a last byte.
 pub const En = enum(u8) { '''+', '.join(ens)+''' };
 pub const Kind = enum(u8) {''')
 line='   '
@@ -187,7 +265,7 @@ for o in opl:
     if len(line)+len(o)>100: out.append(line); line='   '
     line+=' '+o+','
 out.append(line); out.append('};')
-out.append('''pub const Mode = enum(u8) { none, short, long, wait, vex_128_w0, vex_128_w1, vex_128_wig, vex_256_w0, vex_256_w1, vex_256_wig, vex_lig_w0, vex_lig_w1, vex_lig_wig, vex_lz_w0, vex_lz_w1, vex_lz_wig };
+out.append('''pub const Mode = enum(u8) { none, short, long, wait, vex_128_w0, vex_128_w1, vex_128_wig, vex_256_w0, vex_256_w1, vex_256_wig, vex_lig_w0, vex_lig_w1, vex_lig_wig, vex_lz_w0, vex_lz_w1, vex_lz_wig, xop_128_w0, xop_128_w1, xop_256_w0, xop_256_w1, now };
 pub const Only = enum(u8) { any, code32, code64 };
 pub const Row = struct {
     en: En,

@@ -87,4 +87,5 @@ test {
     _ = inline_asm;
     _ = constraints;
     _ = @import("tests.sig");
+    _ = @import("vectors_test.sig");
 }
