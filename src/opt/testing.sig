@@ -1068,7 +1068,7 @@ pub const Gen = struct {
                 },
                 5 => {
                     const o: Ty = if (ty == .f32) .f64 else .f32;
-                    return g.add(.{ .op = if (ty == .f32) .fptrunc else .fpext, .ty = ty, .from = o, .a = try g.expr(o, n) });
+                    return g.quiet(try g.add(.{ .op = if (ty == .f32) .fptrunc else .fpext, .ty = ty, .from = o, .a = try g.expr(o, n) }));
                 },
                 6 => return g.same(try g.add(.{ .op = ([_]ir.Op{ .fneg, .fabs, .fsqrt })[g.r.uintLessThan(usize, 3)], .ty = ty, .a = try g.expr(ty, n) })),
                 7 => if (ty == .f32 and !g.scalar and g.ptr == .i64) {
@@ -1177,8 +1177,16 @@ pub const Gen = struct {
             _ = try g.add(.{ .op = .store, .ty = each, .a = p.a, .b = p.i, .scale = p.s, .imm = p.o + @as(i64, @intCast(at * each.size())), .c = c });
         }
     }
+    /// A number made from one of the other size: many processors leave in a NaN what it carried,
+    /// and some do nothing at all. The addition makes every NaN the same one.
+    fn quiet(g: *Gen, x: V) ir.Error!V {
+        if (!g.scalar and g.ptr == .i64) return x;
+        const ty = g.f.insts[x].ty;
+        return g.add(.{ .op = .fadd, .ty = ty, .a = x, .b = try g.con(ty, 0) });
+    }
+    /// The same for what may change only the sign of a NaN.
     fn same(g: *Gen, x: V) ir.Error!V {
-        if (!g.scalar) return x;
+        if (!g.scalar) return g.quiet(x);
         const ty = g.f.insts[x].ty;
         return g.add(.{ .op = .fadd, .ty = ty, .a = x, .b = try g.leaf(ty) });
     }
