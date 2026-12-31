@@ -144,6 +144,16 @@ pub fn lengthen(ty: Ty, from: Ty, x: Val, sign: bool) Val {
     }
     return r;
 }
+/// Products of the 16-bit lanes, and the sums of two neighbours.
+pub fn pairsOf(ty: Ty, a: Val, b: Val) Val {
+    var r = zero;
+    for (0..ty.lanes()) |k| {
+        var sum: i64 = 0;
+        for (2 * k..2 * k + 2) |n| sum += ir.signExtend(@bitCast(lane(a, .i16, @intCast(n))), 16) * ir.signExtend(@bitCast(lane(b, .i16, @intCast(n))), 16);
+        put(&r, .i32, @intCast(k), @bitCast(sum));
+    }
+    return r;
+}
 pub fn toF(ty: Ty, x: u64) f64 {
     return if (ty == .f32) @as(f32, @bitCast(@as(u32, @truncate(x)))) else @bitCast(x);
 }
@@ -319,6 +329,7 @@ pub fn interpretWith(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32,
                 .mask => r = maskOf(i.cc, i.ty, a, y),
                 .blend => r = blend(a, y, c),
                 .lengthen => r = lengthen(i.ty, i.from, a, i.imm != 0),
+                .pairs => r = pairsOf(i.ty, a, y),
                 .fma => r = try fused(i.ty, a, y, c, i.imm),
                 .zext => r = mask(a, i.from),
                 .sext => r[0] = @bitCast(ir.signExtend(@bitCast(a[0]), i.from.bits())),
@@ -696,6 +707,10 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: emit.Config, in: Inputs
                     .vcmp => maskOf(if (i.imm == 0) .eq else if (i.imm == 1) .ult else .ule, i.ty, x, y),
                     else => blend(x, zero, y),
                 };
+            },
+            .vpairs => {
+                if (!conf.feat.avx and i.a != i.d) return error.BadRegister;
+                c.r[i.d] = pairsOf(i.ty, c.r[i.a], try c.arg(i.b, i.ty));
             },
             .vblend => {
                 if (!conf.feat.avx) return error.BadRegister;
@@ -1235,6 +1250,13 @@ pub const Gen = struct {
                     else => try g.add(.{ .op = .load, .ty = ty, .a = at[g.r.uintLessThan(usize, 3)], .b = i, .scale = sc, .imm = if (g.r.boolean()) 0 else g.r.uintLessThan(u32, 16 / size) * size }),
                 };
                 const old = x;
+                if (ty == .i32 and !g.scalar and g.ptr == .i64 and sum != none and g.r.uintLessThan(u32, 6) == 0) {
+                    // A product of shorter numbers, added up.
+                    const p = try g.short(ty, at[g.r.uintLessThan(usize, 3)], i);
+                    const q = if (g.r.uintLessThan(u32, 4) == 0) p else try g.short(ty, at[g.r.uintLessThan(usize, 3)], i);
+                    const m = try g.add(.{ .op = .mul, .ty = ty, .a = p, .b = q });
+                    try g.set(sum, ty, try g.add(.{ .op = .add, .ty = ty, .a = try g.get(sum, ty), .b = m }));
+                }
                 x = if (g.fused and !ty.isInt() and g.r.uintLessThan(u32, 3) == 0)
                     try g.add(.{ .op = .fma, .ty = ty, .a = x, .b = y, .c = other, .imm = g.r.uintLessThan(u32, 4) })
                 else
@@ -1417,7 +1439,7 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *Stats, verbose: ?*std.Io.Wr
         }
     };
     const avx = !arm and r.boolean();
-    try opt.optimizeWith(&f, &s, .{ .bytes = if (avx) 32 else 16, .mul32 = true, .small = avx, .tables = seed % 4 != 0, .masks = true, .cmp64 = avx or arm, .unaligned = true, .widen = true }, Watch{ .f = &f, .s = &s, .in = &in, .want = &want, .w = verbose, .stats = stats, .arm = arm });
+    try opt.optimizeWith(&f, &s, .{ .bytes = if (avx) 32 else 16, .mul32 = true, .small = avx, .tables = seed % 4 != 0, .masks = true, .cmp64 = avx or arm, .unaligned = true, .widen = true, .dot = !arm }, Watch{ .f = &f, .s = &s, .in = &in, .want = &want, .w = verbose, .stats = stats, .arm = arm });
     stats.pass = "code generation";
     for (f.insts[0..f.n]) |*i| if (i.op == .load and i.ty.isVec() and i.b != none and i.block != none) {
         stats.vectors += 1;
@@ -2293,7 +2315,7 @@ fn checkLoop(ty: Ty, comptime body: anytype, o: opt.vector.Options, want: ir.Op)
     try std.testing.expect(found);
 }
 test "loops as C writes them run on vectors" {
-    const sse2: opt.vector.Options = .{ .bytes = 16, .masks = true, .widen = true };
+    const sse2: opt.vector.Options = .{ .bytes = 16, .masks = true, .widen = true, .dot = true };
     const avx2: opt.vector.Options = .{ .bytes = 32, .masks = true, .widen = true, .mul32 = true, .small = true, .cmp64 = true };
     const loop = struct {
         // sum += (int)x[i], of bytes
@@ -2330,6 +2352,9 @@ test "loops as C writes them run on vectors" {
     };
     for ([_]opt.vector.Options{ sse2, avx2 }) |o| try checkLoop(.i32, loop.total, o, .lengthen);
     try checkLoop(.i32, loop.dot, avx2, .mul);
+    var both = avx2;
+    both.dot = true;
+    for ([_]opt.vector.Options{ sse2, both }) |o| try checkLoop(.i32, loop.dot, o, .pairs);
     try checkLoop(.i64, loop.many_, avx2, .blend);
     try checkLoop(.i32, loop.bytes, avx2, .add);
 }

@@ -296,7 +296,7 @@ pub const X86 = struct {
                         r.addTie(v, i.c, 0, w);
                         r.addTie(i.c, v, 0, w);
                     },
-                    .add, .sub, .mul, .@"and", .@"or", .xor, .neg, .not, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .smin, .smax, .umin, .umax, .mask, .copy, .trunc, .zext, .sext, .bswap, .bitcast, .fma, .extr => {
+                    .add, .sub, .mul, .@"and", .@"or", .xor, .neg, .not, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .smin, .smax, .umin, .umax, .pairs, .mask, .copy, .trunc, .zext, .sext, .bswap, .bitcast, .fma, .extr => {
                         if (i.ty.isSse() and conf.avx and i.op != .copy and i.op != .fma) continue;
                         if (i.a != none) {
                             r.addTie(v, i.a, 0, w);

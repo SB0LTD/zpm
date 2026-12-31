@@ -28,7 +28,7 @@ const none = ir.none;
 
 pub const magic = "SIGL";
 /// Changes whenever `ir.Op`, `ir.Ty`, `ir.Cc` or anything below does.
-pub const version = 1;
+pub const version = 2;
 const header = 20;
 /// More of anything in one body is no function anybody copies.
 const most = 1 << 20;
@@ -129,7 +129,7 @@ pub const Builder = struct {
 /// Only what a front end makes, before any pass.
 fn isKnown(op: ir.Op) bool {
     return switch (op) {
-        .nop, .frame, .phi, .adc, .sbb, .icmpc, .pack, .unpack, .cmpf, .testf, .fcmpf, .setcc, .selcc, .brcc, .reload, .spill, .madd, .extr, .msub, .addf, .subf, .sbcf, .invoke, .lengthen => false,
+        .nop, .frame, .phi, .adc, .sbb, .icmpc, .pack, .unpack, .cmpf, .testf, .fcmpf, .setcc, .selcc, .brcc, .reload, .spill, .madd, .extr, .msub, .addf, .subf, .sbcf, .invoke, .lengthen, .pairs => false,
         else => true,
     };
 }

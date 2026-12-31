@@ -52,6 +52,8 @@ pub const Options = struct {
     flush: bool = false,
     /// It has `fma` in all its forms: operations marked `fast` become one (fuse.sig).
     fma: bool = false,
+    /// The processor has `pairs`: sums of products of numbers under 32 bits.
+    dot: bool = false,
     /// Passes that are left out, to look for a mistake.
     off: passes.Off = .{},
 };
@@ -86,6 +88,8 @@ const Loop = struct {
     na: usize = 0,
     sums: [4]struct { phi: V, op: V, ask: V } = undefined,
     ns: usize = 0,
+    /// Products of 32 bits that the processor only has as `pairs`.
+    only_pairs: bool = false,
 
     fn at(l: *const Loop, x: V) ?usize {
         for (l.v[0..l.n], 0..) |y, i| if (x == y) return i;
@@ -263,7 +267,11 @@ fn understand(l: *Loop, o: Options) bool {
                 k.* = .op;
             },
             .mul => {
-                if (!l.sized(i.ty) or !(i.ty == .i16 or (i.ty == .i32 and o.mul32))) return false;
+                if (!l.sized(i.ty) or (i.ty != .i16 and i.ty != .i32)) return false;
+                if (i.ty == .i32 and !o.mul32) {
+                    if (!o.dot) return false;
+                    l.only_pairs = true;
+                }
                 k.* = .op;
             },
             .icmp, .fcmp => {
@@ -308,6 +316,7 @@ fn understand(l: *Loop, o: Options) bool {
         }
     }
     if (l.na == 0 or (l.elem.size() < 4 and !o.small)) return false;
+    if (l.only_pairs) for (l.v[0..l.n]) |w| if (f.insts[w].op == .mul and f.insts[w].ty == .i32 and !isPaired(l, w, o)) return false;
     // The index serves addresses only; a sum's steps are seen by nobody inside.
     for (l.v[0..l.n], l.kind[0..l.n]) |w, k| {
         var n: u32 = 0;
@@ -331,6 +340,31 @@ fn understand(l: *Loop, o: Options) bool {
         if (sameBase(f, x1.base, x2.base)) |d| if (x1.off +% d != x2.off or x1.size != x2.size) return false;
     };
     return true;
+}
+/// Whether the product `v` is of two numbers that 16 bits hold with their sign, and only goes into a
+/// sum: then the order of the products is nobody's business, and two of them make one lane.
+fn isPaired(l: *const Loop, v: V, o: Options) bool {
+    const f = l.f;
+    const i = &f.insts[v];
+    if (!o.dot or o.off.has(.dot) or i.op != .mul or i.ty != .i32 or i.b == none) return false;
+    for ([_]V{ i.a, i.b }) |x| {
+        const d = &f.insts[x];
+        if (d.block != l.b or (d.op != .zext and d.op != .sext) or !l.isShort(d.a)) return false;
+        if (d.from != .i8 and !(d.from == .i16 and d.op == .sext)) return false;
+    }
+    // The numbers are read where the product stands.
+    for (l.acc[0..l.na]) |x| if (x.write) return false;
+    var users: u32 = 0;
+    for (l.v[0..l.n]) |w| {
+        var k: u32 = 0;
+        while (f.operand(w, k)) |p| : (k += 1) users += @intFromBool(p.* == v);
+    }
+    if (users != 1) return false;
+    for (l.sums[0..l.ns]) |q| {
+        const d = &f.insts[q.op];
+        if (d.op == .add and ((d.a == q.phi and d.b == v) or (d.b == q.phi and d.a == v))) return true;
+    }
+    return false;
 }
 /// Which of `smin` to `umax` the select `v` of two integers is.
 fn extreme(f: *const Func, v: V) ?ir.Op {
@@ -383,6 +417,8 @@ const Out = struct {
     f: *Func,
     b: B,
     loc: u32,
+    /// The counter of the loop on vectors.
+    index: V = none,
     fn add(e: *Out, what: Inst) Error!V {
         var i = what;
         i.loc = e.loc;
@@ -438,7 +474,10 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
     const lanes: i64 = @divExact(@as(i64, o.bytes), size);
     var work: usize = 0;
     for (l.kind[0..l.n]) |k| work += @intFromBool(k == .load or k == .short or k == .op or k == .ask);
-    const unroll: usize = if (work <= 5) 4 else if (work <= 10) 2 else 1;
+    var unroll: usize = if (work <= 5) 4 else if (work <= 10) 2 else 1;
+    for (l.v[0..l.n]) |v| if (isPaired(l, v, o)) {
+        unroll = @max(unroll, 2);
+    };
     const step = lanes * @as(i64, @intCast(unroll)) * l.unit;
 
     var from_k: usize = 0;
@@ -534,6 +573,7 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
     // many
     var w: Out = .{ .f = f, .b = many, .loc = loc };
     const vi = try w.get(vat, f.ptr);
+    w.index = vi;
     const map = try s.take([max_unroll]V, l.n);
     for (l.v[0..l.n], l.kind[0..l.n], map) |v, k, *m| {
         const i = f.insts[v];
@@ -606,6 +646,17 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
                         m[u] = try chosen(l, &w, &e, map, &i, u, q.mask, q.not, o);
                         continue;
                     }
+                    if (i.op == .mul and isPaired(l, v, o)) {
+                        // Two rounds' numbers in one go; the second has nothing left to add.
+                        if (u & 1 != 0) {
+                            m[u] = try e.con(ty, 0);
+                            continue;
+                        }
+                        const x = try sixteen(l, &w, &e, i.a, u, o);
+                        const y = if (i.a == i.b) x else try sixteen(l, &w, &e, i.b, u, o);
+                        m[u] = try w.two(.pairs, ty, x, y);
+                        continue;
+                    }
                     if (i.op == .mul and i.b == none and i.imm > 1) {
                         // By 2^n + 1 or 2^n: cheaper than a multiplication.
                         const x = try operand(l, &e, map, i.a, u, i.ty, o);
@@ -672,6 +723,30 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
 fn operand(l: *const Loop, e: *Out, map: []const [max_unroll]V, x: V, u: usize, ty: Ty, o: Options) Error!V {
     if (l.at(x)) |k| if (l.f.insts[x].op != .iconst and l.f.insts[x].op != .slot) return map[k][u];
     return e.add(.{ .op = .splat, .ty = Ty.vec(ty, o.bytes), .from = ty, .a = try e.outer(l, x) });
+}
+
+/// The numbers that `x` makes longer, of the parts `u` and `u + 1`, with 16 bits each.
+fn sixteen(l: *const Loop, w: *Out, e: *Out, x: V, u: usize, o: Options) Error!V {
+    const f = l.f;
+    const d = f.insts[x];
+    const i = f.insts[d.a];
+    const a = for (l.acc[0..l.na]) |a| {
+        if (a.v == d.a) break a;
+    } else unreachable;
+    const ty = Ty.vec(.i16, o.bytes);
+    // Of one part, and of both.
+    const width = @divExact(@as(i64, o.bytes) * i.ty.size(), 4);
+    const part: Ty = if (i.ty == .i16) ty else if (2 * width == 8) .f64 else .v4i32;
+    const vi = w.index;
+    const r = try w.add(.{
+        .op = .load,
+        .ty = part,
+        .a = if (a.base == none) vi else try e.outer(l, a.base),
+        .b = if (a.base == none) none else vi,
+        .scale = if (a.base == none) 0 else i.scale,
+        .imm = i.imm + @as(i64, @intCast(u)) * width,
+    });
+    return if (i.ty == .i16) r else w.add(.{ .op = .lengthen, .ty = ty, .from = .i8, .a = r, .imm = @intFromBool(d.op == .sext) });
 }
 
 /// What the `select` or `zext` `i` gives where the mask says so.

@@ -68,6 +68,9 @@
 //!                                                as many as `ty` has. imm: 0 with zeros above, 1 with the sign.
 //!                                                x is an f32, an f64 or a vector of 16 bytes: just that many
 //!                                                bytes. Only `vector.run` makes it, with `Options.widen`
+//!   pairs            x         y        -        x and y are vectors of i16 of the size of `ty`, whose elements are
+//!                                                i32: each is the sum of two products of neighbours, as numbers with
+//!                                                a sign. Only `vector.run` makes it, with `Options.dot`
 //!   ret              -         -        -        aux: extra index: count, then (value, location) pairs
 //!                                                imm != 0: a tail call. After everything a return does the
 //!                                                processor jumps instead: 1: to the symbol `info`, 2: to the
@@ -304,6 +307,7 @@ pub const Op = enum(u8) {
     invoke,
     // vectors
     lengthen,
+    pairs,
 
     pub fn isTerm(op: Op) bool {
         return switch (op) {
@@ -313,7 +317,7 @@ pub const Op = enum(u8) {
     }
     pub fn commutes(op: Op) bool {
         return switch (op) {
-            .add, .mul, .@"and", .@"or", .xor, .mulhu, .mulhs, .fadd, .fmul, .smin, .smax, .umin, .umax => true,
+            .add, .mul, .@"and", .@"or", .xor, .mulhu, .mulhs, .fadd, .fmul, .smin, .smax, .umin, .umax, .pairs => true,
             else => false,
         };
     }

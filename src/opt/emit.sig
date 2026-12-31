@@ -113,6 +113,7 @@ pub const Op = enum(u8) {
     lengthen, // d <- the lowest lanes of b, of type `from`, made as long as those of ty; imm 1: with the sign
     unpack, // d <- a's and b's lower lanes in turns (16 bytes)
     zero,
+    vpairs, // d <- the sums of two neighbours of the products of the 16-bit lanes of a and b (pmaddwd)
 };
 
 pub const Mem = struct { base: u8 = ra.no_reg, index: u8 = ra.no_reg, scale: u8 = 0, disp: i32 = 0 };
@@ -483,6 +484,7 @@ fn E(comptime Sink: type) type {
                 .fmin => try e.fbinary(.fmin, i, d),
                 .fmax => try e.fbinary(.fmax, i, d),
                 .smin => try e.fbinary(.vmins, i, d),
+                .pairs => try e.fbinary(.vpairs, i, d),
                 .smax => try e.fbinary(.vmaxs, i, d),
                 .umin => try e.fbinary(.vminu, i, d),
                 .umax => try e.fbinary(.vmaxu, i, d),
