@@ -6,6 +6,7 @@ const base = @import("base.sig");
 const lex = @import("lex.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const kept = @import("kept.sig");
 const features = @import("features.sig");
 const layout = @import("layout.sig");
 const blocks = @import("blocks.sig");
@@ -158,6 +159,8 @@ pub const Spec = struct {
     register: bool = false,
     /// The typedef that was named has an alignment of its own, or 0.
     aligned_type: u32 = 0,
+    /// kept.sig: the shape of `ty`, or none.
+    written: u32 = none,
     attributes: Attributes = .{ .takes_vector = true },
 
     /// The alignment that a variable or member of type `ty` has from the typedef: not one that is a
@@ -196,6 +199,8 @@ pub const Declarator = struct {
     /// Of a lambda's call operator: the parameters can be missing, and other words follow them.
     closure: ?Closure = null,
     marks: Marks = .{},
+    /// kept.sig: the shape of `ty`, or none.
+    written: u32 = none,
 
     pub const Closure = struct { is_static: bool = false, is_consteval: bool = false };
 };
@@ -218,6 +223,8 @@ pub fn atBrackets(p: *Parser) bool {
 }
 
 pub fn attributes(p: *Parser, a: *Attributes) Error!void {
+    const shape = p.written;
+    defer p.written = shape;
     while (true) switch (p.kind()) {
         .l_square => {
             if (!atBrackets(p)) return;
@@ -755,6 +762,9 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
     var is_const = false;
     var is_volatile = false;
     var is_atomic = false;
+    p.written = none;
+    // Changes only with `s.ty`.
+    var shape: u32 = none;
     while (true) {
         const has_type = s.ty != types.no_type or b.any();
         const k = p.kind();
@@ -849,6 +859,8 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                 p.next();
                 if (p.eat(.l_paren)) {
                     s.ty = try u.types.atomic(try typeId(p));
+                    try kept.around(p, .atomic);
+                    shape = p.written;
                     try p.expect(.r_paren);
                 } else is_atomic = true;
                 continue;
@@ -873,8 +885,11 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                 try p.expect(.l_paren);
                 if (try tryTypeId(p, .paren)) |t| {
                     s.ty = t;
+                    shape = p.written;
                 } else {
                     const e = try exprs.unevaluated(p);
+                    try kept.from(p, .value_of, e);
+                    shape = p.written;
                     // As of a template's parameter: it is read again when that is known.
                     s.ty = if (p.isDependentTree(e)) try u.types.decltypeOf(e, p.isOpen(e)) else u.types.deref(try check.decltypeOf(p, e, true));
                 }
@@ -938,6 +953,10 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                 };
                 s.ty = if (u.options.objc and p.at(.less)) try objc_decl.angled(p, t) else t;
                 s.aligned_type = alignedAlias(p, n.decl);
+                if (n.decl != none and u.decl(u.target_of(n.decl)).kind == .alias) {
+                    try kept.from(p, .alias, u.target_of(n.decl));
+                    shape = p.written;
+                }
                 continue;
             },
             else => break,
@@ -959,6 +978,9 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
         // `static x;`
         s.ty = try u.types.withCv(.basic(.int), is_const, is_volatile);
     } else if (is_const or is_volatile) return p.failAt(s.loc, "a type is expected here", none);
+    p.written = shape;
+    if (is_atomic) try kept.around(p, .atomic);
+    s.written = p.written;
     return s;
 }
 
@@ -1055,6 +1077,7 @@ fn pointers(p: *Parser, from: Type, how: *types.Convention) Error!Type {
         switch (p.kind()) {
             .star => {
                 p.next();
+                try kept.around(p, .pointer);
                 t = try qualified(p, try objc_decl.pointerTo(p, try called(p, t, &word, false)), &word);
             },
             .amp => {
@@ -1170,6 +1193,7 @@ pub fn declarator(p: *Parser, from: Type, mode: Mode) Error!Declarator {
         if (inner.func == null and inner.ty == outer.ty) inner.func = outer.func;
         if (inner.attributes.convention == .usual) inner.attributes.convention = how;
         inner.marks.join(d.marks);
+        inner.written = p.written;
         return inner;
     }
     if (mode != .abstract and (p.at(.ident) or p.at(.colon_colon) or p.at(.kw_operator) or p.at(.tilde) or p.at(.kw_decltype))) {
@@ -1180,6 +1204,7 @@ pub fn declarator(p: *Parser, from: Type, mode: Mode) Error!Declarator {
     var a: Attributes = .{};
     if (p.at(.l_square) and p.peek(1) == .l_square) try attributes(p, &a);
     try suffixes(p, &d, mode, true);
+    d.written = p.written;
     return d;
 }
 
@@ -1217,6 +1242,7 @@ fn suffixes(p: *Parser, d: *Declarator, mode: Mode, near: bool) Error!void {
             if (p.peek(1) == .l_square) return;
             p.next();
             var len: u32 = none;
+            const shape = p.written;
             const where = p.loc();
             // `int a[static 3]`, `int a[*]`: of a parameter, which is a pointer.
             while (p.at(.kw_static) or p.at(.kw_const) or p.at(.kw_volatile) or p.at(.kw___restrict)) p.next();
@@ -1230,7 +1256,9 @@ fn suffixes(p: *Parser, d: *Declarator, mode: Mode, near: bool) Error!void {
             try p.expect(.r_square);
             // `T a[2][3]` is an array of 2 arrays: the right ones first.
             var rest: Declarator = .{ .ty = d.ty };
+            p.written = shape;
             try suffixes(p, &rest, mode, false);
+            try kept.around(p, .array);
             if (u.types.kind(rest.ty) == .func or u.types.isRef(rest.ty)) return p.failAt(where, "there are no arrays of functions or references", none);
             if (len == none) {
                 d.ty = try u.types.arrayUnknown(rest.ty);
@@ -1328,8 +1356,10 @@ fn parameter(c: *ParamContext, p: *Parser) Error!void {
     var x: unit.Decl = .{ .kind = .parameter, .name = d.name.sym, .loc = d.loc, .scope = p.scope, .ty = t, .a = c.count };
     if (p.eat(.equal)) x.init_tokens = try p.skipInitializer();
     c.count += 1;
+    const i = if (p.pack.counting) try u.declareUnnamed(x) else try u.declare(x);
+    kept.declared(p, i, d.written);
     // A list with `...` in it is read more than once: only the last time the name is declared.
-    _ = try u.stack.add(if (p.pack.counting) try u.declareUnnamed(x) else try u.declare(x));
+    _ = try u.stack.add(i);
 }
 
 fn parameterOpen(c: *ParamContext, p: *Parser, from: u32) Error!void {
@@ -1372,6 +1402,7 @@ pub fn functionSuffix(p: *Parser, d: *Declarator) Error!void {
     const u = p.u;
     const mark = u.stack.len;
     defer u.stack.len = mark;
+    const shape = p.written;
     const saved_scope = p.scope;
     const saved_greater = p.greater_closes;
     p.greater_closes = false;
@@ -1412,6 +1443,7 @@ pub fn functionSuffix(p: *Parser, d: *Declarator) Error!void {
     // `(void)`
     const all = u.stack.from(mark);
     if (all.len == 1 and u.types.kind(u.decl(all[0]).ty) == .void and u.decl(all[0]).name == none) u.stack.len = mark;
+    try kept.function(p, shape, u.stack.from(mark));
 
     var part: FuncPart = .{ .params = none, .scope = scope, .explicit_this = c.explicit_this, .names_only = names_only };
     const this = p.this_type;
@@ -1605,11 +1637,15 @@ fn enumSpecifier(p: *Parser, s: *Spec) Error!u32 {
         x.flags.static = true;
     }
     s.flags.deprecated = s.flags.deprecated or a.deprecated;
-    if (!defines) return d;
+    if (!defines) {
+        if (d != n.decl) try kept.item(p, .{ .kind = .enumeration, .a = d, .loc = n.loc, .scope = scope });
+        return d;
+    }
     if (x.flags.defined) return p.failAt(where, "the enumeration '{s}' is defined twice", n.sym);
     p.next();
     try enumerators(p, d, scoped);
     u.decl(d).flags.defined = true;
+    try kept.item(p, .{ .kind = .enumeration, .a = d, .loc = n.loc, .scope = scope, .defines = true });
     return d;
 }
 
@@ -1961,7 +1997,7 @@ pub fn using(p: *Parser, access: unit.Access) Error!void {
         var a = try aliasAttributes(p);
         try p.expect(.equal);
         const t = try vectorType(p, &a, try typeId(p), where);
-        try declareAlias(p, name, t, where, access, a.alignment);
+        try declareAlias(p, name, t, where, access, a.alignment, none);
         return p.expect(.semi);
     }
     var c: UsingContext = .{ .access = access };
@@ -2036,7 +2072,7 @@ fn namedBefore(u: *const unit.Unit, at: u32, name: Sym) bool {
     return false;
 }
 
-fn declareAlias(p: *Parser, name: Sym, t: Type, where: u32, access: unit.Access, own_alignment: u32) Error!void {
+fn declareAlias(p: *Parser, name: Sym, t: Type, where: u32, access: unit.Access, own_alignment: u32, shape: u32) Error!void {
     const u = p.u;
     // The same again is allowed, outside of classes.
     var d = u.named(p.scope, name);
@@ -2049,7 +2085,9 @@ fn declareAlias(p: *Parser, name: Sym, t: Type, where: u32, access: unit.Access,
         // typedef struct S S;
         if ((x.kind == .class or x.kind == .enumeration) and x.ty == t) return;
     }
-    _ = try u.declare(.{ .kind = .alias, .name = name, .loc = where, .scope = p.scope, .ty = t, .alignment = own_alignment, .flags = .{ .access = access } });
+    const own = try u.declare(.{ .kind = .alias, .name = name, .loc = where, .scope = p.scope, .ty = t, .alignment = own_alignment, .flags = .{ .access = access } });
+    kept.declared(p, own, shape);
+    try kept.item(p, .{ .kind = .alias, .a = own, .loc = where, .scope = p.scope });
     // Memory behind a pointer is read as its type says.
     if (own_alignment != 0 and !u.types.isDependent(t) and own_alignment < (try layout.sizeOf(u, t, where)).alignment) switch (u.target.arch) {
         .x86, .x86_64, .aarch64, .wasm32, .wasm64, .avr, .s390x, .powerpc64, .powerpc64le => {},
@@ -2079,6 +2117,7 @@ pub fn staticAssert(p: *Parser) Error!void {
     try p.expect(.r_paren);
     try p.expect(.semi);
     if (p.isDependentTree(e)) return;
+    try kept.item(p, .{ .kind = .static_assert, .a = e, .b = text, .loc = where, .scope = p.scope });
     if (!try constant.truth(p, e)) return p.failAt(where, "static assertion failed: {s}", text);
 }
 
@@ -2137,6 +2176,7 @@ pub fn simpleDeclaration(p: *Parser, one: bool) Error!void {
     }
     const ty = if (s.ty == types.no_type) Type.basic(.void) else s.ty;
     while (true) {
+        p.written = s.written;
         const d = try declarator(p, ty, .named);
         if (try declareOne(p, &s, d, &held)) return;
         if (!p.eat(.comma)) break;
@@ -2163,13 +2203,16 @@ fn declareOne(p: *Parser, s: *const Spec, from: Declarator, held: *const access_
             u.classOf(c).transparent = true;
             try gnu.checkTransparent(p, c, d.loc);
         }
-        try declareAlias(p, d.name.sym, d.ty, d.loc, .public, if (spec.attributes.alignment != 0) spec.attributes.alignment else s.alignmentOf(p, d.ty));
+        try declareAlias(p, d.name.sym, d.ty, d.loc, .public, if (spec.attributes.alignment != 0) spec.attributes.alignment else s.alignmentOf(p, d.ty), d.written);
         return false;
     }
     if (u.types.kind(d.ty) == .func) {
         const f = try declareFunction(p, &spec, d, .public);
+        const again = !u.funcOf(f).body_tokens.empty() or u.funcOf(f).body != none;
+        if (!again) kept.declared(p, f, d.written);
         try access_.settle(p, held, f);
         const has_body = try functionEnd(p, f);
+        try kept.item(p, .{ .kind = .function, .a = f, .loc = d.loc, .scope = p.scope, .defines = has_body, .says_inline = s.flags.@"inline" });
         try classes.defaultedOutside(p, f, d.loc);
         return has_body;
     }
@@ -2177,11 +2220,14 @@ fn declareOne(p: *Parser, s: *const Spec, from: Declarator, held: *const access_
     spec.attributes.alignment = @max(spec.attributes.alignment, s.alignmentOf(p, d.ty));
     const v = try declareVariable(p, &spec, d);
     try access_.settle(p, held, v);
+    kept.declared(p, v, d.written);
     // The initializer of a static member sees the names of its class.
     const saved = p.scope;
     defer p.scope = saved;
     if (d.name.scope != none) p.scope = try inside(p, p.scope, d.name.scope);
+    const has_value = p.at(.equal);
     try initializer(p, v);
+    try kept.item(p, .{ .kind = .variable, .a = v, .loc = d.loc, .scope = p.scope, .defines = has_value });
     return false;
 }
 
@@ -2273,7 +2319,7 @@ pub fn functionEnd(p: *Parser, f: u32) Error!bool {
     // Inline functions of the system's headers are read when they are used.
     const system = u.tokens[start].flags.system;
     const flags = u.decl(f).flags;
-    const waits = system and (flags.@"inline" or flags.constexpr or flags.static or u.decl(f).from != none);
+    const waits = !u.options.keep and system and (flags.@"inline" or flags.constexpr or flags.static or u.decl(f).from != none);
     if (waits) classes.keepView(p, f);
     if (!waits and p.u.log.quiet == 0 and p.depth == 0 and p.unbound == 0) try stmts.functionBody(p, f);
     return true;

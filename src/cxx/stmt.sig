@@ -5,6 +5,7 @@ const base = @import("base.sig");
 const lex = @import("lex.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const kept = @import("kept.sig");
 const parser = @import("parser.sig");
 const decls = @import("decl.sig");
 const exprs = @import("expr.sig");
@@ -319,6 +320,7 @@ pub fn declarationStatement(p: *Parser) Error!u32 {
     const where = p.loc();
     const scope = p.scope;
     const before = u.scope(scope).last;
+    const items = u.kept.items.len;
     try decls.declaration(p);
     const mark = u.stack.len;
     var d = if (before == none) u.scope(scope).first else u.decl(before).sibling;
@@ -326,7 +328,13 @@ pub fn declarationStatement(p: *Parser) Error!u32 {
         if (!u.decl(d).flags.@"extern") _ = try u.stack.add(d);
         if (u.linkageOf(d)) |k| if (k.cleanup != none and k.at_end == none) try callAtEnd(p, d);
     };
-    return p.make(.{ .op = .decl_stmt, .b = try u.popList(mark), .loc = where });
+    var x: unit.Tree = .{ .op = .decl_stmt, .b = try u.popList(mark), .loc = where };
+    if (u.options.keep) {
+        // The items of kept.sig between these two that belong to this scope.
+        x.c = scope;
+        x.value = items | @as(u64, u.kept.items.len) << 32;
+    }
+    return p.make(x);
 }
 
 /// The variable `d` with `__attribute__((cleanup(f)))`: `f(&d);` waits for the end of the block.
@@ -553,7 +561,10 @@ fn caseValue(p: *Parser) Error!u32 {
     if (p.isDependentTree(e) or p.switch_type == types.no_type) return e;
     const c = try check.convert(p, e, p.switch_type);
     const n = try constant.integer(p, c);
-    return exprs.integer(p, p.u.tree(e).loc, @as(u128, @bitCast(n)) & exprs.maskOf(p.u.types.intBits(check.valueType(p, p.switch_type))), p.switch_type);
+    const v = try exprs.integer(p, p.u.tree(e).loc, @as(u128, @bitCast(n)) & exprs.maskOf(p.u.types.intBits(check.valueType(p, p.switch_type))), p.switch_type);
+    // What was written there.
+    if (p.u.options.keep) p.u.kept.originals[v] = c;
+    return v;
 }
 
 fn labelName(p: *Parser, name: Sym) Error!Sym {

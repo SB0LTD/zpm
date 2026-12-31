@@ -166,5 +166,6 @@ test {
     _ = @import("run_test.sig");
     _ = @import("run2_test.sig");
     _ = @import("gaps_test.sig");
+    _ = @import("kept_test.sig");
     _ = @import("x86_vectors_test.sig");
 }

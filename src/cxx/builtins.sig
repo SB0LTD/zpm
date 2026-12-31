@@ -8,6 +8,7 @@ const base = @import("base.sig");
 const lex = @import("lex.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const kept = @import("kept.sig");
 const layout = @import("layout.sig");
 const lookup = @import("lookup.sig");
 const features = @import("features.sig");
@@ -49,6 +50,10 @@ pub fn offsetOf(p: *Parser) base.Error!u32 {
     p.next();
     try p.expect(.l_paren);
     const ty = try decls.typeId(p);
+    const shape = p.written;
+    // For a reader of the source: pairs, 0 and a field or 1 and the number in brackets.
+    const steps = u.stack.len;
+    defer u.stack.len = steps;
     try p.expect(.comma);
     var open = u.types.node(ty).open_pack;
     var dependent = u.types.isDependent(ty);
@@ -66,6 +71,7 @@ pub fn offsetOf(p: *Parser) base.Error!u32 {
             if (dependent) continue;
             if (u.types.kind(now) != .array) return p.failAt(where, "this member is no array", none);
             now = u.types.node(now).a;
+            if (u.options.keep) _ = try u.stack.addAll(&.{ 1, e });
             at +%= try constant.unsigned(p, e) *% (try layout.sizeOf(u, now, where)).size;
             continue;
         }
@@ -85,11 +91,14 @@ pub fn offsetOf(p: *Parser) base.Error!u32 {
         try layout.layOut(u, class);
         at +%= try offsetIn(p, class, d, loc);
         now = u.decl(d).ty.bare();
+        if (u.options.keep) _ = try u.stack.addAll(&.{ 0, d });
     }
     try p.expect(.r_paren);
     const size = try checks.sizeType(p);
     if (dependent) return p.make(.{ .op = .offset_of, .ty = size, .flags = .{ .dependent = true, .open_pack = open }, .loc = where });
-    return exprs.integer(p, where, at, size);
+    const r = try exprs.integer(p, where, at, size);
+    if (u.options.keep) u.kept.originals[r] = kept.said(p, try p.make(.{ .op = .offset_of, .a = ty.raw(), .b = try u.popList(steps), .ty = size, .loc = where, .flags = .{ .checked = true } }), shape);
+    return r;
 }
 
 /// Of field `f` in `class`, also when it is in a base or an unnamed union.

@@ -6,6 +6,7 @@ const base = @import("base.sig");
 const types = @import("types.sig");
 const objc = @import("objc.sig");
 const unit = @import("unit.sig");
+const kept = @import("kept.sig");
 const lookup = @import("lookup.sig");
 const parser = @import("parser.sig");
 const decls = @import("decl.sig");
@@ -115,6 +116,7 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
             d = try newClass(p, scope, n.sym, key, n.loc);
             if (s.flags.friend) u.decl(d).flags.hidden = true;
             u.decl(d).abi_tag = a.abi_tag;
+            if (!defines) try kept.item(p, .{ .kind = .class, .a = d, .loc = n.loc, .scope = scope });
         } else if (!s.flags.friend) {
             u.decl(d).flags.hidden = false;
             u.decl(d).loc = n.loc;
@@ -139,6 +141,7 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
         defer p.scope = around;
         if (n.qualified) p.scope = u.scope(u.decl(d).inner).parent;
         try define(p, d, a);
+        try kept.item(p, .{ .kind = .class, .a = d, .loc = n.loc, .scope = u.decl(d).scope, .defines = true });
     }
     return d;
 }
@@ -448,8 +451,9 @@ fn member(p: *Parser, m: *Members) Error!void {
     while (true) {
         // A bit-field may have no name.
         if (p.at(.colon)) {
-            try field(p, m, &s, .{ .ty = ty, .loc = p.loc() });
+            try field(p, m, &s, .{ .ty = ty, .loc = p.loc(), .written = s.written });
         } else {
+            p.written = s.written;
             var d = try decls.declarator(p, ty, .named);
             var spec = s;
             try decls.attributes(p, &spec.attributes);
@@ -539,7 +543,9 @@ fn field(p: *Parser, m: *Members, s: *const decls.Spec, d: decls.Declarator) Err
         c.has_default_init = true;
     }
     f.x = try u.fields.add(x);
-    _ = try u.stack.add(try u.declare(f));
+    const i = try u.declare(f);
+    kept.declared(p, i, d.written);
+    _ = try u.stack.add(i);
 }
 
 /// An unnamed union (or struct) member or variable: its members are made visible around it.
