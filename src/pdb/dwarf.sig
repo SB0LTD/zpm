@@ -89,6 +89,12 @@ pub const op_deref = 0x06;
 pub const op_consts = 0x11;
 pub const op_dup = 0x12;
 pub const op_fbreg = 0x91;
+pub const op_plus_uconst = 0x23;
+pub const op_reg = 0x50;
+pub const op_regx = 0x90;
+pub const op_bregx = 0x92;
+pub const op_piece = 0x93;
+pub const op_implicit_value = 0x9e;
 pub const op_stack_value = 0x9f;
 /// Followed by 0 and the number of a local.
 pub const op_wasm_location = 0xed;
@@ -115,6 +121,11 @@ pub const Expression = struct {
             x.byte(if (last) low else low | 0x80);
             if (last) return;
         }
+    }
+    pub fn unsigned(x: *Expression, value: u64) void {
+        var v = value;
+        while (v >= 0x80) : (v >>= 7) x.byte(@as(u8, @intCast(v & 0x7f)) | 0x80);
+        x.byte(@intCast(v));
     }
     /// No register that anything counts from has a number above 31.
     pub fn at(from: anytype) Expression {
@@ -172,6 +183,8 @@ pub const Value = union(enum) {
     identity: u64,
     /// Number of a list of ranges.
     ranges: u32,
+    /// Number of a list of places, from `Sink.moreLocations`.
+    locations: u32,
     expression: Expression,
 
     /// `split`: the version of DWARF if addresses are numbers, or 0.
@@ -188,7 +201,7 @@ pub const Value = union(enum) {
             .address => 0x01,
             .length => 0x06,
             .identity => 0x07,
-            .offset, .ranges => 0x17,
+            .offset, .ranges, .locations => 0x17,
             .expression => 0x18,
         };
     }
@@ -215,6 +228,8 @@ pub const Shapes = struct {
     len: u32 = 0,
     /// Of `Split`: how many addresses `.debug_addr` has.
     addresses: u32 = 0,
+    /// Lists of places.
+    locations: u32 = 0,
 
     /// The number of the shape of `e`.
     fn number(s: *Shapes, e: *const Entry, split: u16) Error!u32 {
@@ -466,6 +481,159 @@ pub const Sink = struct {
     fn toRanges(x: *const Sink) Error!void {
         if (x.version < 5) try x.section("debug_ranges") else try x.inner("debug_rnglists");
     }
+
+    fn toLocations(x: *const Sink) Error!void {
+        try x.inner(if (x.version < 5) "debug_loc" else "debug_loclists");
+    }
+    /// Where a variable is in optimized code, while the entries are being written: the number for
+    /// `Value.locations`, or null if it is nowhere.
+    pub fn moreLocations(x: *const Sink, m: *const model.Model, v: model.Pieces) Error!?u32 {
+        const list = m.pieces[v.first..][0..v.n];
+        // Each step looks at all of them. Nobody writes that by hand.
+        if (list.len == 0 or list.len > 2000) return null;
+        const l = x.local();
+        var begun = false;
+        var at: u32 = 0;
+        while (true) {
+            var next: u32 = std.math.maxInt(u32);
+            for (list) |*y| if (y.start < y.end) {
+                if (y.start > at) next = @min(next, y.start) else if (y.end > at) next = @min(next, y.end);
+            };
+            if (next == std.math.maxInt(u32)) break;
+            const from = at;
+            at = next;
+            const len = try x.places(list, from, v, false);
+            if (len == 0) continue;
+            const a = m.points[from];
+            const b = m.points[next];
+            // Numbers of addresses are made in another section.
+            var numbers: [2]u32 = .{ 0, 0 };
+            if (x.split != null) {
+                numbers[0] = try x.pointAddress(a);
+                if (x.version >= 5) numbers[1] = try x.pointAddress(b);
+            }
+            try x.toLocations();
+            if (!begun) {
+                begun = true;
+                if (x.shapes.locations == 0) {
+                    try x.print("{s}debug_locations0:\n", .{l});
+                    if (x.version >= 5) try x.print("\t.long {s}debug_locations_end-{s}debug_locations_start\n{s}debug_locations_start:\n\t.short 5\n\t.byte {d}, 0\n\t.long 0\n", .{ l, l, l, x.word });
+                }
+                x.shapes.locations += 1;
+                try x.print("{s}debug_locations{d}:\n", .{ l, x.shapes.locations });
+            }
+            const minus = [2][]const u8{ if (a.less) "-1" else "", if (b.less) "-1" else "" };
+            if (x.split == null) {
+                if (x.version >= 5) try x.print("\t.byte 7\n", .{});
+                try x.print("\t{s} {s}{s}, {s}{s}\n", .{ x.wordName(), a.label, minus[0], b.label, minus[1] });
+            } else if (x.version >= 5) {
+                try x.print("\t.byte 2\n\t.uleb128 {d}, {d}\n", .{ numbers[0], numbers[1] });
+            } else try x.print("\t.byte 3\n\t.uleb128 {d}\n\t.long {s}{s}-{s}\n", .{ numbers[0], b.label, minus[1], a.label });
+            if (x.version >= 5) try x.print("\t.uleb128 {d}\n", .{len}) else try x.print("\t.short {d}\n", .{len});
+            _ = try x.places(list, from, v, true);
+        }
+        if (!begun) return null;
+        if (x.version >= 5 or x.split != null) try x.print("\t.byte 0\n", .{}) else try x.print("\t{s} 0, 0\n", .{x.wordName()});
+        try x.inner("debug_info");
+        return x.shapes.locations;
+    }
+    /// The number of the address of a point.
+    fn pointAddress(x: *const Sink, p: model.Point) Error!u32 {
+        try x.section("debug_addr");
+        try x.print("\t{s} {s}{s}\n", .{ x.wordName(), p.label, if (p.less) "-1" else "" });
+        x.shapes.addresses += 1;
+        return x.shapes.addresses - 1;
+    }
+    /// The bytes of the expression for all that `list` has from the point `at` on, and with `out` the
+    /// expression. 0: nothing is known there.
+    fn places(x: *const Sink, list: []const model.Piece, at: u32, v: model.Pieces, out: bool) Error!u32 {
+        var len: u32 = 0;
+        var done: u32 = 0;
+        var known = false;
+        while (true) {
+            var best: ?*const model.Piece = null;
+            for (list) |*y| {
+                if (y.start > at or y.end <= at or y.off < done) continue;
+                if (best == null or y.off < best.?.off) best = y;
+            }
+            const y = best orelse break;
+            const alone = y.off == 0 and y.size >= v.size;
+            // Half an address is nothing.
+            if (v.behind and !alone) return 0;
+            var p: Expression = .{};
+            // The bytes in front of it are nowhere.
+            if (y.off > done) {
+                p.byte(op_piece);
+                p.unsigned(y.off - done);
+            }
+            done = y.off + y.size;
+            var found = true;
+            var link: ?[]const u8 = null;
+            var rest: Expression = .{};
+            switch (y.at) {
+                .register => |r| if (v.behind) {
+                    if (r < 32) p.byte(op_breg + @as(u8, @intCast(r))) else {
+                        p.byte(op_bregx);
+                        p.unsigned(r);
+                    }
+                    p.signed(0);
+                } else if (r < 32) p.byte(op_reg + @as(u8, @intCast(r))) else {
+                    p.byte(op_regx);
+                    p.unsigned(r);
+                },
+                .memory => |to| {
+                    p.byte(op_breg + @as(u8, @intCast(to.reg)));
+                    p.signed(to.off);
+                    if (v.behind) p.byte(op_deref);
+                },
+                .address => |to| {
+                    p.byte(op_breg + @as(u8, @intCast(to.reg)));
+                    p.signed(to.off);
+                    if (!v.behind) p.byte(op_stack_value);
+                },
+                .value => |n| if (v.behind or y.size > 8) {
+                    found = false;
+                } else {
+                    p.byte(op_implicit_value);
+                    p.byte(@intCast(y.size));
+                    var bits: u64 = @bitCast(n);
+                    for (0..y.size) |_| {
+                        p.byte(@truncate(bits));
+                        bits >>= 8;
+                    }
+                },
+                // The other file has no addresses.
+                .symbol => |to| if (x.split != null or to.off < 0) {
+                    found = false;
+                } else {
+                    p.byte(op_addr);
+                    link = to.link;
+                    if (to.off != 0) {
+                        rest.byte(op_plus_uconst);
+                        rest.unsigned(@intCast(to.off));
+                    }
+                    if (!v.behind) rest.byte(op_stack_value);
+                },
+            }
+            known = known or found;
+            if (!alone) {
+                rest.byte(op_piece);
+                rest.unsigned(y.size);
+            }
+            len += @as(u32, p.len) + rest.len + @as(u32, if (link != null) x.word else 0);
+            if (out) {
+                for (p.bytes[0..p.len]) |b| try x.print("\t.byte {d}\n", .{b});
+                if (link) |name| {
+                    try x.print("\t{s} ", .{x.wordName()});
+                    try x.symbol(name);
+                    try x.print("\n", .{});
+                }
+                for (rest.bytes[0..rest.len]) |b| try x.print("\t.byte {d}\n", .{b});
+            }
+            if (alone) break;
+        }
+        return if (known) len else 0;
+    }
     /// Ends the unit and writes the shapes.
     pub fn end(x: *const Sink) Error!void {
         const l = x.local();
@@ -474,6 +642,10 @@ pub const Sink = struct {
         if (x.version >= 5) {
             try x.toRanges();
             try x.print("{s}debug_lists2:\n", .{l});
+            if (x.shapes.locations != 0) {
+                try x.toLocations();
+                try x.print("{s}debug_locations_end:\n", .{l});
+            }
             if (x.split != null) {
                 try x.section("debug_addr");
                 try x.print("{s}debug_addr2:\n", .{l});
@@ -532,6 +704,11 @@ pub const Sink = struct {
                 var buf: [32]u8 = undefined;
                 const name = std.fmt.bufPrint(&buf, "debug_ranges{d}", .{y}) catch unreachable;
                 try x.offsetFrom(name, if (x.version < 5) "debug_ranges0" else "debug_lists0");
+            },
+            .locations => |y| {
+                var buf: [32]u8 = undefined;
+                const name = std.fmt.bufPrint(&buf, "debug_locations{d}", .{y}) catch unreachable;
+                if (x.split != null) try x.print("\t.long {s}{s}-{s}debug_locations0\n", .{ l, name, l }) else try x.offsetFrom(name, "debug_locations0");
             },
             .expression => |*y| if (x.split != null and y.link != null) {
                 // The last operation is the one for the address: it takes the number instead.
@@ -663,6 +840,7 @@ const Tree = struct {
                     e.add(.location, .{ .expression = p });
                 },
                 .static => |link| e.add(.location, .{ .expression = address(link) }),
+                .pieces => |z| if (try x.moreLocations(m, z)) |n| e.add(.location, .{ .locations = n }),
             }
             try x.put(&e);
         }
@@ -880,6 +1058,47 @@ test write {
                 return error.TestUnexpectedResult;
             };
     }
+}
+
+test "locations: a variable in pieces that move" {
+    const m: model.Model = .{
+        .path = "a.c",
+        .types = &.{.{ .kind = .base, .name = "long", .size = 8, .encoding = .signed }},
+        .functions = &.{.{ .name = "main", .link = "main", .external = true, .start = ".Lb", .end = ".Le", .scopes = 1, .n = 3 }},
+        .scopes = &.{.{}},
+        .points = &.{ .{ .label = ".L1" }, .{ .label = ".L2" }, .{ .label = ".L3", .less = true } },
+        .pieces = &.{
+            // The first half stays, the second one moves.
+            .{ .start = 0, .end = 2, .off = 0, .size = 4, .at = .{ .register = 3 } },
+            .{ .start = 0, .end = 1, .off = 4, .size = 4, .at = .{ .value = 7 } },
+            .{ .start = 1, .end = 2, .off = 4, .size = 4, .at = .{ .memory = .{ .reg = 7, .off = 16 } } },
+            .{ .start = 1, .end = 2, .off = 0, .size = 8, .at = .{ .register = 40 } },
+            .{ .start = 0, .end = 1, .off = 0, .size = 8, .at = .{ .value = 7 } },
+        },
+        .variables = &.{
+            .{ .name = "a", .type = 0, .place = .{ .pieces = .{ .first = 0, .n = 3, .size = 8 } } },
+            .{ .name = "b", .type = 0, .place = .{ .pieces = .{ .first = 3, .n = 1, .size = 8 } } },
+            // Its address is a number: nobody can say what is there.
+            .{ .name = "c", .type = 0, .place = .{ .pieces = .{ .first = 4, .n = 1, .size = 8, .behind = true } } },
+        },
+    };
+    const both = "\t.byte 83\n\t.byte 147\n\t.byte 4\n\t.byte 119\n\t.byte 16\n\t.byte 147\n\t.byte 4\n";
+    for ([_]u16{ 4, 5 }) |version| for ([_]?Split{ null, .{ .name = "a.dwo" } }) |split| {
+        var buf: [16 << 10]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        var shapes: [500]u32 = undefined;
+        try write(&m, .{ .w = &w, .format = .elf, .word = 8, .version = version, .shapes = &shapes, .split = split });
+        const text = w.buffered();
+        const first: []const u8 = if (split == null)
+            (if (version == 4) "\t.quad .L2, .L3-1\n\t.short 7\n" else "\t.byte 7\n\t.quad .L2, .L3-1\n\t.uleb128 7\n")
+        else
+            (if (version == 4) "\t.long .L3-1-.L2\n\t.short 7\n" else "\t.byte 2\n\t.uleb128 3, 4\n\t.uleb128 7\n");
+        const at = std.mem.indexOf(u8, text, both) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.endsWith(u8, text[0..at], first));
+        try std.testing.expect(std.mem.indexOf(u8, text, "\t.byte 144\n\t.byte 40\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "debug_locations2:\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "debug_locations3:\n") == null);
+    };
 }
 
 test "split: nothing for the linker in the other file" {

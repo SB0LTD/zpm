@@ -20,6 +20,8 @@ pub const Model = struct {
     scopes: []const Scope = &.{},
     ranges: []const Range = &.{},
     variables: []const Variable = &.{},
+    pieces: []const Piece = &.{},
+    points: []const Point = &.{},
     globals: []const Global = &.{},
 };
 
@@ -141,8 +143,58 @@ pub const Place = union(enum) {
     behind: At,
     /// It lives as long as the program; the symbol.
     static: []const u8,
+    /// In optimized code: now here and now there.
+    pieces: Pieces,
     pub const At = struct { reg: u32, off: i64 };
 };
+/// `Model.pieces` of a variable of `size` bytes. What none of them has the optimizer has removed.
+pub const Pieces = struct {
+    first: u32,
+    n: u32,
+    size: u32,
+    /// They are of the address of the variable.
+    behind: bool = false,
+};
+/// Where `size` bytes of a variable from `off` on are between two of the points of its function.
+/// Those of the same bytes do not overlap in the code.
+pub const Piece = struct { start: u32, end: u32, off: u32, size: u32, at: Found };
+pub const Found = union(enum) {
+    /// DWARF's number.
+    register: u32,
+    memory: Place.At,
+    /// The bytes of this number, the lowest first.
+    value: i64,
+    /// The value is an address: what a register holds and `off`, or that of a symbol and `off`.
+    address: Place.At,
+    symbol: struct { link: []const u8, off: i64 },
+};
+/// Here, or one byte in front: inside of the last instruction, a call. `Model.points` has those of a
+/// function in the order of the code.
+pub const Point = struct { label: []const u8, less: bool = false };
+
+/// Tells `ctx` with `add` where the parts of slot `s` of `f` are, an `ir.Func` whose code is written,
+/// and gives back how many these were. `slots`: what the slots count from; `first`: the number of the
+/// first point of `f`; `ctx.symbol` knows the front end's symbols, or gives null.
+pub fn piecesOf(f: anytype, s: u32, slots: Place.At, first: u32, ctx: anytype) !u32 {
+    var n: u32 = 0;
+    for (f.vars.locations) |*x| {
+        if (x.slot != s) continue;
+        const at: Found = switch (x.place) {
+            .reg => |r| .{ .register = r },
+            .slot, .address => |y| blk: {
+                const z = &f.slots[y.slot];
+                if (!z.used or slots.reg == none) continue;
+                const to: Place.At = .{ .reg = slots.reg, .off = slots.off + z.off + y.off };
+                break :blk if (x.place == .slot) .{ .memory = to } else .{ .address = to };
+            },
+            .constant => |v| .{ .value = v },
+            .symbol => |y| .{ .symbol = .{ .link = ctx.symbol(y.sym) orelse continue, .off = y.off } },
+        };
+        try ctx.add(.{ .start = first + x.start, .end = first + x.end, .off = x.off, .size = x.size, .at = at });
+        n += 1;
+    }
+    return n;
+}
 
 pub const Variable = struct {
     name: []const u8,

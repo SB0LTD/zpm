@@ -320,9 +320,37 @@ const Writer = struct {
                 const of = if (y.place == .behind) try x.add(cv.reference, .{ ty, x.word }) else ty;
                 return x.symbol(cv.regrel32, .{ off, of, reg, y.name }, &.{});
             },
+            .pieces => |v| if (try x.pieces(y, ty, v)) return,
             .gone => {},
         }
         try x.symbol(cv.local, .{ ty, @as(u16, if (y.parameter) cv.Local.param else 0) | cv.Local.optimized_out, y.name }, &.{});
+    }
+    /// A variable that moves; false: it is nowhere that these records can name, which are constants and
+    /// addresses that no register holds.
+    fn pieces(x: *Writer, y: *const model.Variable, ty: u32, v: model.Pieces) Error!bool {
+        const m = x.m;
+        var begun = false;
+        for (m.pieces[v.first..][0..v.n]) |*p| {
+            const whole = p.off == 0 and p.size >= v.size;
+            if (p.start >= p.end or p.off > 0xfff or (v.behind and !whole)) continue;
+            const from: struct { u16, ?i32 } = switch (p.at) {
+                .register => |r| .{ x.o.cpu.part(r, p.size) orelse continue, null },
+                .memory => |at| .{ x.o.cpu.register(at.reg) orelse continue, std.math.cast(i32, at.off) orelse continue },
+                .value, .address, .symbol => continue,
+            };
+            if (!begun) {
+                const of = if (v.behind) try x.add(cv.reference, .{ ty, x.word }) else ty;
+                try x.symbol(cv.local, .{ of, @as(u16, if (y.parameter) cv.Local.param else 0), y.name }, &.{});
+                begun = true;
+            }
+            try x.print("\t.cv_def_range {s} {s}, ", .{ m.points[p.start].label, m.points[p.end].label });
+            if (from[1]) |off| {
+                // The flags of a part: that it is one, and where it begins.
+                const flags: u32 = if (whole) 0 else p.off << 4 | 1;
+                try x.print("reg_rel, {d}, {d}, {d}\n", .{ from[0], flags, off });
+            } else if (whole) try x.print("reg, {d}\n", .{from[0]}) else try x.print("subfield_reg, {d}, {d}\n", .{ from[0], p.off });
+        }
+        return begun;
     }
     fn global(x: *Writer, g: *const model.Global) Error!void {
         const kind = if (g.thread_local)
@@ -704,7 +732,7 @@ test "functions, blocks, variables and types" {
         .members = &parts,
         .params = &.{2},
         .functions = &.{
-            .{ .name = "run", .space = "shop", .link = "?run", .external = true, .type = 3, .start = ".Lb", .end = ".Le", .frame = .{ .size = 40, .saved = 8, .reg = 7 }, .scopes = 2, .n = 3 },
+            .{ .name = "run", .space = "shop", .link = "?run", .external = true, .type = 3, .start = ".Lb", .end = ".Le", .frame = .{ .size = 40, .saved = 8, .reg = 7 }, .scopes = 2, .n = 4 },
             .{ .name = "add", .link = "add", .external = false, .type = 3, .class = 1, .this = 7, .start = ".Lb2", .end = ".Le2", .group = "add", .scopes = 1, .first_scope = 0 },
         },
         .scopes = &.{ .{}, .{ .parent = 0, .n = 1 } },
@@ -713,6 +741,13 @@ test "functions, blocks, variables and types" {
             .{ .name = "p", .type = 2, .parameter = true, .place = .{ .memory = .{ .reg = 7, .off = 24 } } },
             .{ .name = "i", .type = 0, .scope = 1, .place = .{ .behind = .{ .reg = 6, .off = -8 } } },
             .{ .name = "o", .type = 0, .place = .gone },
+            .{ .name = "m", .type = 0, .place = .{ .pieces = .{ .first = 0, .n = 3, .size = 4 } } },
+        },
+        .points = &.{ .{ .label = ".L1" }, .{ .label = ".L2" } },
+        .pieces = &.{
+            .{ .start = 0, .end = 1, .off = 0, .size = 4, .at = .{ .register = 3 } },
+            .{ .start = 0, .end = 1, .off = 2, .size = 2, .at = .{ .register = 9 } },
+            .{ .start = 0, .end = 1, .off = 2, .size = 2, .at = .{ .memory = .{ .reg = 7, .off = 40 } } },
         },
         .globals = &.{.{ .name = "shop::last", .link = "last", .type = 5, .external = true }},
     };
@@ -727,6 +762,7 @@ test "functions, blocks, variables and types" {
         "\t.cv_linetable 0, .Lb, .Le\n",
         "\t.long .L2-.L1\n\t.secrel32 .L1\n\t.secidx .L1\n",
         "\t.secrel32 last\n\t.secidx last\n",
+        "\t.cv_def_range .L1 .L2, reg, 20\n\t.cv_def_range .L1 .L2, subfield_reg, 353, 2\n\t.cv_def_range .L1 .L2, reg_rel, 335, 33, 40\n",
         "\t.cv_filechecksums\n\t.cv_stringtable\n",
     }) |part| if (std.mem.indexOf(u8, w.buffered(), part) == null) {
         std.debug.print("no '{s}' in:\n{s}\n", .{ part, w.buffered() });

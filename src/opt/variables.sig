@@ -477,7 +477,7 @@ pub const Cursor = struct {
     fn settle(c: *Cursor, e: anytype) !void {
         if (!c.armed) return;
         c.armed = false;
-        try c.tell(e, c.call);
+        try c.tell(e, c.call and c.n > 0);
     }
     fn tell(c: *Cursor, e: anytype, less: bool) !void {
         const n = c.next;

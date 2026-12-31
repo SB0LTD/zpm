@@ -97,6 +97,36 @@ pub const Cpu = enum {
             .arm => 0x01c4,
         };
     }
+    /// The CodeView number of the lowest `size` bytes of the register with this DWARF number, or of all
+    /// of it if they have no name of their own; null: it has none.
+    pub fn part(c: Cpu, dwarf: u32, size: u32) ?u16 {
+        switch (c) {
+            .x64 => if (dwarf < 8) {
+                // rax rdx rcx rbx rsi rdi rbp rsp
+                const names: [8]u16 = switch (size) {
+                    1 => .{ 1, 3, 2, 4, 324, 325, 326, 327 },
+                    2 => .{ 9, 11, 10, 12, 15, 16, 14, 13 },
+                    4 => .{ 17, 19, 18, 20, 23, 24, 22, 21 },
+                    else => return c.register(dwarf),
+                };
+                return names[dwarf];
+            } else if (dwarf < 16) switch (size) {
+                1 => return @intCast(344 + dwarf - 8),
+                2 => return @intCast(352 + dwarf - 8),
+                4 => return @intCast(360 + dwarf - 8),
+                else => {},
+            },
+            .arm64 => if (dwarf < 31) {
+                if (size <= 4) return @intCast(10 + dwarf); // w0-w30
+            } else if (dwarf >= 64 and dwarf < 96) switch (size) {
+                4 => return @intCast(100 + dwarf - 64), // s0-s31
+                8 => return @intCast(140 + dwarf - 64), // d0-d31
+                else => {},
+            },
+            .x86, .arm => {},
+        }
+        return c.register(dwarf);
+    }
     /// The CodeView number of the whole register with this DWARF number; null: it has none.
     pub fn register(c: Cpu, dwarf: u32) ?u16 {
         switch (c) {
