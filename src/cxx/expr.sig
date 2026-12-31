@@ -23,6 +23,7 @@ const guides = @import("guides.sig");
 const stmts = @import("stmt.sig");
 const elements = @import("elements.sig");
 const spell = @import("spell.sig");
+const ms_syntax = @import("ms_syntax.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -339,7 +340,7 @@ fn readUnary(p: *Parser) Error!u32 {
     return readPostfix(p, try readPrimary(p));
 }
 
-fn dependence(p: *const Parser, t: Type) unit.TreeFlags {
+pub fn dependence(p: *const Parser, t: Type) unit.TreeFlags {
     return .{ .dependent = p.u.types.isDependent(t), .open_pack = p.u.types.node(t).open_pack };
 }
 
@@ -379,7 +380,7 @@ fn manyInBrackets(p: *Parser) Error!?u32 {
 }
 
 /// `(T)` after sizeof and the like; null, with nothing read, for an expression.
-fn typeInParens(p: *Parser) Error!?Type {
+pub fn typeInParens(p: *Parser) Error!?Type {
     if (!p.at(.l_paren)) return null;
     const m = p.mark();
     p.next();
@@ -767,6 +768,7 @@ fn readPrimary(p: *Parser) Error!u32 {
             return construct(p, t, where);
         },
         .ident => {
+            if (try ms_syntax.primary(p)) |e| return e;
             if (std.meta.stringToEnum(features.Trait, u.text(p.token().sym))) |t| {
                 if (p.peek(1) == .l_paren and !t.givesType()) return traits.traitValue(p, t);
             }

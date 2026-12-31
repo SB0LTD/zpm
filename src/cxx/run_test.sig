@@ -705,6 +705,12 @@ const Machine = struct {
                         b = f.blocks[b].succ[if (@as(u8, @truncate(a[0])) != 0) 0 else 1];
                         break :next;
                     },
+                    .table => {
+                        const list = f.entries(v);
+                        const at_ = kit.mask(a, i.ty)[0];
+                        b = f.succs(b)[if (at_ < list.len) list[@intCast(at_)] else 0];
+                        break :next;
+                    },
                     .ret => {
                         const rs = f.rets(v);
                         var out: [4]Held = @splat(empty);
@@ -993,7 +999,8 @@ const Outcome = struct {
         x.machine = try .init(&x.arena, s.t);
         // `small`: no vectors, which the machine does not have.
         const mem = try x.arena.take(u128, (12 << 20) / 16);
-        x.m = try .init(&x.arena, &x.p, .{ .o = .{ .optimize = s.optimize, .small = true }, .mem = std.mem.sliceAsBytes(mem), .path = "main.cc", .caps = .small, .cpu = s.cpu, .x86 = s.x86, .features = if (s.x86.bits != 0) s.x86.generator() else .{} });
+        const inlining = try x.arena.take(u128, (2 << 20) / 16);
+        x.m = try .init(&x.arena, &x.p, .{ .o = .{ .optimize = s.optimize, .small = true }, .mem = std.mem.sliceAsBytes(mem), .path = "main.cc", .caps = .small, .cpu = s.cpu, .x86 = s.x86, .features = if (s.x86.bits != 0) s.x86.generator() else .{}, .inlining = std.mem.sliceAsBytes(inlining) });
         x.m.out = outcome_text;
         x.m.run(&x.machine) catch |e| {
             if (e != error.Invalid) return e;

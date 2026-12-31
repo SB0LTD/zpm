@@ -10,6 +10,8 @@ const std = @import("std");
 pub const ir = @import("ir.sig");
 pub const cfg = @import("cfg.sig");
 pub const inliner = @import("inline.sig");
+pub const whole = @import("whole.sig");
+pub const lto = @import("lto.sig");
 pub const mem2reg = @import("mem2reg.sig");
 pub const simplify = @import("simplify.sig");
 pub const sanitize = @import("sanitize.sig");
@@ -19,6 +21,16 @@ pub const protect = @import("protect.sig");
 pub const loops = @import("loops.sig");
 pub const switches = @import("switches.sig");
 pub const vector = @import("vector.sig");
+pub const counters = @import("counters.sig");
+pub const shape = @import("shape.sig");
+pub const pointers = @import("pointers.sig");
+pub const placement = @import("placement.sig");
+pub const dse = @import("dse.sig");
+pub const combine = @import("combine.sig");
+pub const fuse = @import("fuse.sig");
+pub const slp = @import("slp.sig");
+pub const tails = @import("tails.sig");
+pub const passes = @import("passes.sig");
 pub const machine = @import("machine.sig");
 pub const split64 = @import("split64.sig");
 pub const softfloat32 = @import("softfloat32.sig");
@@ -73,7 +85,7 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
         try cfg.analyze(f, s);
     }
     try watch.after("tidy");
-    if (try loops.rotate(f, s)) try cfg.analyze(f, s);
+    if (!o.off.has(.rotate) and try loops.rotate(f, s)) try cfg.analyze(f, s);
     try watch.after("rotate");
     try mem2reg.run(f, s);
     try watch.after("mem2reg");
@@ -81,7 +93,7 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
         var changed = try simplify.run(f, s);
         try cfg.analyze(f, s);
         try watch.after("simplify");
-        if (try simplify.thread(f, s)) {
+        if (!o.off.has(.thread) and try simplify.thread(f, s)) {
             changed = true;
             try cfg.analyze(f, s);
             try watch.after("thread");
@@ -91,7 +103,7 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
             try cfg.analyze(f, s);
             try watch.after("tidy after thread");
         }
-        if (try simplify.ifConvert(f, s)) {
+        if (!o.off.has(.@"if") and try simplify.ifConvert(f, s)) {
             changed = true;
             try cfg.analyze(f, s);
             try watch.after("ifConvert");
@@ -106,16 +118,25 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
         _ = try sanitize.run(f, s, t);
         try watch.after("sanitize");
     }
-    if (try loops.hoist(f, s)) try cfg.analyze(f, s);
+    if (!o.off.has(.counters) and try counters.run(f, s)) {
+        try watch.after("counters");
+        _ = try simplify.run(f, s);
+        try cfg.analyze(f, s);
+        try watch.after("simplify after counters");
+    }
+    if (o.unaligned and !o.off.has(.combine) and try combine.run(f, s)) try watch.after("combine");
+    if (!o.off.has(.dse) and try dse.run(f, s)) try watch.after("dse");
+    if (!o.off.has(.hoist) and try loops.hoist(f, s)) try cfg.analyze(f, s);
     try watch.after("hoist");
-    _ = try mem2reg.halves(f, s);
+    if (!o.off.has(.halves)) _ = try mem2reg.halves(f, s);
     try watch.after("halves");
     _ = try simplify.run(f, s);
     try cfg.analyze(f, s);
     try watch.after("last simplify");
     if (cfg.tidy(f)) try cfg.analyze(f, s);
     try watch.after("last tidy");
-    if (try vector.run(f, s, o)) {
+    if (o.bytes >= 16 and !o.off.has(.shape) and try shape.run(f, s, o.small)) try watch.after("shape");
+    if (!o.off.has(.vector) and try vector.run(f, s, o)) {
         try cfg.analyze(f, s);
         try watch.after("vector");
         try mem2reg.run(f, s);
@@ -125,7 +146,11 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
         if (cfg.tidy(f)) try cfg.analyze(f, s);
         try watch.after("simplify after vector");
     }
-    if (try loops.carry(f, s)) {
+    if (!o.off.has(.slp) and try slp.run(f, s, o)) {
+        _ = try simplify.dce(f, s);
+        try watch.after("slp");
+    }
+    if (!o.off.has(.carry) and try loops.carry(f, s)) {
         try cfg.analyze(f, s);
         try watch.after("carry");
         _ = try simplify.run(f, s);
@@ -133,7 +158,13 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
         if (cfg.tidy(f)) try cfg.analyze(f, s);
         try watch.after("simplify after carry");
     }
-    if (try loops.reduce(f, s)) try watch.after("reduce");
+    if (o.fma and !o.off.has(.fuse) and try fuse.run(f, s)) try watch.after("fuse");
+    if (!o.off.has(.tails) and try tails.run(f, s)) {
+        try cfg.analyze(f, s);
+        if (cfg.tidy(f)) try cfg.analyze(f, s);
+        try watch.after("tails");
+    }
+    if (!o.off.has(.reduce) and try loops.reduce(f, s)) try watch.after("reduce");
     _ = try simplify.dce(f, s);
     try watch.after("dce");
     // Last, so that only what is really in memory counts, and nothing moves the looks.
@@ -154,6 +185,8 @@ test {
     _ = ir;
     _ = cfg;
     _ = inliner;
+    _ = whole;
+    _ = lto;
     _ = mem2reg;
     _ = simplify;
     _ = sanitize;
@@ -163,6 +196,16 @@ test {
     _ = loops;
     _ = switches;
     _ = vector;
+    _ = counters;
+    _ = shape;
+    _ = pointers;
+    _ = placement;
+    _ = dse;
+    _ = combine;
+    _ = fuse;
+    _ = slp;
+    _ = tails;
+    _ = passes;
     _ = prefetch;
     _ = split64;
     _ = softfloat32;

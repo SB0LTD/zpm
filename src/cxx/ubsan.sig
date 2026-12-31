@@ -130,7 +130,7 @@ pub fn arith(l: *Lower, op: Kind, rep: Rep, a: Value, b: Value, ty: Type) Error!
             defer l.site = null;
             return l.arith(op, rep, a, b);
         },
-        else => return l.arith(op, rep, a, b),
+        else => return l.sourceArith(op, rep, a, b),
     }
 }
 /// The same with more than 64 bits.

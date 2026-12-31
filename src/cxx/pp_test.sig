@@ -107,6 +107,13 @@ test "built-in macros and pragmas" {
     try expectMacro("#if !__building_module(_Builtin_stddef) && defined(__building_module)\nok\n#endif", "ok");
 }
 
+test "what Visual C++ adds" {
+    const o: pp.Options = .{ .features = .{ .msvc = true } };
+    try expectText(&.{.{ "main.cc", "#define P 8\n#define Q P\n#pragma pack(push, Q)\nint\n#define END __pragma(warning(disable: 4, 5)) __pragma(pack(pop)) char\nEND" }}, o, "pack ( push , 8 ) int pack(pop) char");
+    try expectText(&.{.{ "main.cc", "#if __has_cpp_attribute(msvc::no_unique_address) && !__has_cpp_attribute(no_unique_address) && __has_declspec_attribute(uuid)\nok\n#endif" }}, o, "ok");
+    try expectMacro("__pragma(x)", "__pragma(x)");
+}
+
 test "errors" {
     try expectError("#error bad\n", "#error");
     try expectError("#if 1\n", "no #endif");

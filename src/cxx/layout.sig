@@ -2,12 +2,13 @@
 //!
 //! `data_size` is where a derived class or a [[no_unique_address]] member may put its own data:
 //! the padding at the end of a class that is no POD is used again. Bit-fields for Windows follow
-//! Microsoft's rules, as GCC does there.
+//! Microsoft's rules, as GCC does there. Classes for Visual C++ are laid out by ms_layout.sig.
 
 const std = @import("std");
 const base = @import("base.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const ms_layout = @import("ms_layout.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -19,6 +20,7 @@ const Size = types.Types.Size;
 pub fn sizeOf(u: *Unit, t: Type, loc: u32) Error!Size {
     if (u.types.scalarSize(t)) |z| return z;
     switch (u.types.kind(t)) {
+        .member_ptr => return ms_layout.memberPointer(u, t),
         .array => {
             const n = u.types.node(t).*;
             if (n.flags.unknown) return u.fail(loc, "an array of unknown length has no size", none);
@@ -373,6 +375,11 @@ pub fn layOut(u: *Unit, class: u32) Error!void {
         empty = empty and holds_nothing;
     }
     c.empty = empty;
+    if (u.target.msvc()) {
+        try ms_layout.place(u, class);
+        c.laid_out = true;
+        return;
+    }
 
     var s: State = .{ .u = u, .class = class, .c = c, .empties = .{ .mark = mark, .limit = limit } };
 

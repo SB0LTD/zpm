@@ -9,6 +9,7 @@ const sel = @import("select.sig");
 const simplify = @import("simplify.sig");
 const ra = @import("regalloc.sig");
 const emit = @import("emit.sig");
+const placement = @import("placement.sig");
 pub const as = @import("arm64_asm.sig");
 pub const vector = @import("arm64_vector.sig");
 const Func = ir.Func;
@@ -1265,9 +1266,9 @@ fn E(comptime Sink: type) type {
                     const a = try e.reg(i.a);
                     const b = try e.reg(i.b);
                     const c = try e.reg(i.c);
-                    if (!ty.isVec()) return e.out(.{ .op = .fmadd, .ty = ty, .d = d, .a = a, .b = b, .c = c });
-                    try e.copy(ty, d, c);
-                    try e.out(.{ .op = .fmla, .ty = ty, .d = d, .a = a, .b = b });
+                    if (!ty.isVec()) return e.out(.{ .op = .fmadd, .ty = ty, .d = d, .a = a, .b = b, .c = c, .imm = i.imm });
+                    if (i.imm & 2 != 0) try e.out(.{ .op = .fneg, .ty = ty, .d = d, .a = c }) else try e.copy(ty, d, c);
+                    try e.out(.{ .op = .fmla, .ty = ty, .d = d, .a = a, .b = b, .imm = i.imm & 1 });
                 },
                 .fneg, .fabs, .fsqrt, .fround => try e.out(.{ .op = switch (i.op) {
                     .fneg => .fneg,
@@ -1327,6 +1328,14 @@ fn E(comptime Sink: type) type {
                 .splat => {
                     const a = try e.reg(i.a);
                     try e.out(.{ .op = if (a < vec) .dup else .dup_lane, .ty = ty, .d = d, .a = a });
+                },
+                .lengthen => {
+                    var a = try e.reg(i.a);
+                    var n = i.from.size() * 2;
+                    while (n <= ty.elem().size()) : (n *= 2) {
+                        try e.out(.{ .op = if (i.imm != 0) .vsshll else .vushll, .ty = Ty.vec(Ty.int(n), 16), .d = d, .a = a });
+                        a = d;
+                    }
                 },
                 .extract => {
                     const a = try e.reg(i.a);
@@ -1476,7 +1485,8 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     f.frame_at = if (record) .{ .reg = fp } else .{};
     const pads: []const bool = if (conf.landing) try emit.landingPads(f, s) else &.{};
     try e.enter();
-    for (f.rpo[0..f.nr], 0..) |b, k| {
+    const placed = try placement.order(f, s);
+    for (placed, 0..) |b, k| {
         if (fwd[b] != b) continue;
         try e.rest();
         try sink.label(b);
@@ -1529,7 +1539,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             if (guarded == none or (p != none and f.insts[p].op == .phi)) return error.Unsupported;
         } else if (t.op != .br and t.op != .brcc) continue;
         var next: B = none;
-        for (f.rpo[k + 1 .. f.nr]) |q| if (fwd[q] == q) {
+        for (placed[k + 1 ..]) |q| if (fwd[q] == q) {
             next = q;
             break;
         };

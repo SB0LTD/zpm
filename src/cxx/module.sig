@@ -48,6 +48,12 @@ const debug_ = @import("debug.sig");
 const ubsan = @import("ubsan.sig");
 const cpu_ = @import("cpu.sig");
 const wasm_calls = @import("wasm_calls.sig");
+const inline_ = @import("inline.sig");
+const lto_ = @import("lto.sig");
+const ms_tables = @import("ms_tables.sig");
+const ms_member = @import("ms_member.sig");
+const ms_vtable = @import("ms_vtable.sig");
+const ms_mangle = @import("ms_mangle.sig");
 const recipes = @import("recipes.sig");
 
 const none = base.none;
@@ -92,6 +98,15 @@ pub const Options = struct {
     hidden: bool = false,
     /// There is a C library that calls `main`.
     hosted: bool = true,
+    /// Without it only what says `always_inline` is copied to its callers.
+    inlining: bool = true,
+    vectorize: bool = true,
+    /// `switch` may jump through a table.
+    jump_tables: bool = true,
+    /// A product and a sum of one expression in one step.
+    contract: opt.fuse.Allowed = .none,
+    /// Passes of the optimizer to leave out.
+    off: opt.passes.Off = .{},
     /// -femulated-tls, and systems without another way: see `emulated_prefix`.
     emulated_tls: bool = false,
 };
@@ -160,6 +175,21 @@ pub const What = enum(u8) {
     /// The frame of std::noop_coroutine(), and its two functions, which are one.
     noop_frame,
     noop,
+    // Of Visual C++: ms_tables.sig. Those of class `decl` with pointer `n`, its description, and
+    // what that says of base `n`.
+    vftable,
+    vbtable,
+    locator,
+    hierarchy,
+    base_array,
+    base_descriptor,
+    // ms_eh.sig: what a handler wants of type `ty`; that type as it is thrown, and its `n`th way to be caught.
+    handler,
+    throw_info,
+    catchables,
+    catchable,
+    /// ms_member.sig: calls the virtual function in place `n`, for pointers to members.
+    virtual_call,
 };
 
 pub const Global = struct {
@@ -196,6 +226,9 @@ pub const Global = struct {
     is_virtual: bool = false,
     this: mangle.Mangler.Adjust = .{},
     result: ?mangle.Mangler.Adjust = null,
+    /// inline.sig: its entry in `State.fns`; whether anybody has looked at it.
+    kept: u32 = none,
+    seen: bool = false,
 
     pub const Binding = enum { local, external, weak, once };
 
@@ -211,6 +244,8 @@ pub const Reloc = struct {
     at: u64,
     link: []const u8,
     add: i64,
+    /// 32 bits; with addresses of 64, counted from the start of the program (Windows).
+    short: bool = false,
 
     fn before(_: void, a: Reloc, b: Reloc) bool {
         return a.at < b.at;
@@ -230,6 +265,12 @@ pub const Object = struct {
     bytes: []const u8 = &.{},
     /// Addresses of `Module.wordSize` bytes, in the order of their places.
     relocs: []const Reloc = &.{},
+    /// So many of the bytes stand in front of its name.
+    front: u32 = 0,
+    /// Of `init`: it is only there when this one is, which every file may have.
+    with: []const u8 = "",
+    /// Of `init`: when a thread begins.
+    each_thread: bool = false,
     /// Of `init` and `fini`: 65535 for those without one.
     priority: u16 = 65535,
 
@@ -334,6 +375,10 @@ pub const Config = struct {
     /// Where places in the source are, for the reports of -fsanitize=undefined.
     sites: ?ubsan.Sites = null,
     caps: Caps = .{},
+    /// For functions that are copied to where they are called; empty: none are. 64 MB is plenty,
+    /// and less only means fewer copies.
+    inlining: []align(16) u8 = &.{},
+    lto: lto_.Config = .{},
 };
 
 pub const Constant = struct { link: []const u8, bytes: []const u8, alignment: u32 };
@@ -408,6 +453,12 @@ pub const Module = struct {
     actions: base.List(gen_unwind.Action),
     chain: base.List(u32),
     work: base.Arena,
+    inl: inline_.State = .{},
+    lto: lto_.State = .{},
+    /// Of Visual C++: what the thunks do.
+    ms_slots: base.List(ms_vtable.Slot),
+    /// A variable begins with its thread.
+    has_threads: bool = false,
 
     pub fn init(a: *base.Arena, p: *parser.Parser, c: Config) Error!Module {
         const t = p.u.target;
@@ -469,6 +520,9 @@ pub const Module = struct {
             .actions = try .init(a, k.locals),
             .chain = try .init(a, k.locals * 2),
             .work = .{ .mem = std.mem.sliceAsBytes(try a.take(u128, k.work / 16)) },
+            .inl = if (c.o.optimize) try .init(a, c.inlining, k.globals, k.syms, k.locals) else .{},
+            .lto = .{ .config = c.lto },
+            .ms_slots = try .init(a, if (t.msvc()) k.globals / 8 else 0),
         };
     }
 
@@ -513,6 +567,7 @@ pub const Module = struct {
     }
     /// What the assembler calls the function `name` of C.
     pub fn linkName(m: *Module, name: []const u8) Error![]const u8 {
+        if (m.format == .coff and m.arch == .x86 and name.len != 0 and name[0] != '?') return m.fmtText("_{s}", .{name});
         return if (m.format == .macho) m.fmtText("_{s}", .{name}) else name;
     }
     /// A label the linker never sees.
@@ -559,12 +614,12 @@ pub const Module = struct {
         }
     }
     pub fn symOf(m: *Module, g: *Global) Error!u32 {
-        try m.need(g);
+        if (!m.inl.later) try m.need(g);
         return m.symNamed(g.link, m.isIndirect(g));
     }
     /// The same for a call: the linker makes a jump where one is needed.
     pub fn calleeOf(m: *Module, g: *Global) Error!u32 {
-        try m.need(g);
+        if (!m.inl.later) try m.need(g);
         return m.symNamed(g.link, false);
     }
     pub fn need(m: *Module, g: *Global) Error!void {
@@ -572,7 +627,7 @@ pub const Module = struct {
         g.needed = true;
         if (g.defined and g.alias == null) _ = try m.queue.add(m.indexOf(g));
     }
-    fn indexOf(m: *const Module, g: *const Global) u32 {
+    pub fn indexOf(m: *const Module, g: *const Global) u32 {
         return @intCast((@intFromPtr(g) - @intFromPtr(m.globals.items.ptr)) / @sizeOf(Global));
     }
 
@@ -597,6 +652,7 @@ pub const Module = struct {
     /// What the program says of `g` or of what it is in, or the options say of all that is defined.
     fn visibilityOf(m: *const Module, g: *const Global) unit.Visibility {
         const u = m.u;
+        if (m.format == .coff) return .default;
         var d = if (g.what == .type_info or g.what == .type_name) u.types.declOf(g.ty) orelse none else g.decl;
         while (d != none) {
             const x = u.decl(d);
@@ -641,15 +697,19 @@ pub const Module = struct {
         return m.kept(try m.fmtText("{s}.{d}", .{ what, m.number }));
     }
 
-    pub fn functionOf(m: *Module, d: u32, v: mangle.Variant) Error!*Global {
+    pub fn functionOf(m: *Module, d: u32, v_: mangle.Variant) Error!*Global {
+        const v = if (m.u.target.msvc()) try m.variantOf(d, v_) else v_;
         const key = keyOf(.function, d, @backingInt(v));
         if (m.known.get(key)) |g| return m.globals.at(g);
         const x = m.u.decl(d).*;
         if (m.u.funcOf(d).deleted) return m.fail(x.loc, "the deleted function '{s}' is needed", x.name);
         if (recipes.of(m.u, d) != null) return m.fail(x.loc, "'{s}' has no address: it is no function but instructions", x.name);
         const alias = m.aliasOf(d);
-        const has = alias != null or try m.hasBody(d);
-        const binding = try m.bindingOf(d);
+        // Those that Visual C++ has besides the destructor itself are made by everybody who needs them.
+        const added = v == .vector_deleting or (v == .complete and m.u.target.msvc() and m.u.funcOf(d).role == .destructor);
+        const has = added or alias != null or try m.hasBody(d);
+        const own_binding = try m.bindingOf(d);
+        const binding = if (added and own_binding == .external) .once else own_binding;
         var g: Global = .{
             .alias = alias,
             .link = undefined,
@@ -673,6 +733,20 @@ pub const Module = struct {
         // A function of this file only, and one with the same name elsewhere in it.
         if (g.binding == .local and m.links.get(try m.u.symbols.intern(g.link)) != null) g.link = try m.own(g.link);
         return m.add(key, g);
+    }
+    /// Which of its constructors or destructors Visual C++ has for `v`.
+    fn variantOf(m: *Module, d: u32, v: mangle.Variant) Error!mangle.Variant {
+        switch (m.u.funcOf(d).role) {
+            .constructor => return .complete,
+            .destructor => {
+                if (v == .deleting or v == .vector_deleting) return .vector_deleting;
+                if (v == .base) return .base;
+                const c = m.u.memberOf(d).?;
+                try layout.layOut(m.u, c);
+                return if (m.u.classOf(c).nvbases == 0) .base else .complete;
+            },
+            else => return v,
+        }
     }
     fn functionName(m: *Module, d: u32, v: mangle.Variant, local: bool) Error![]const u8 {
         var w: mangle.Mangler = .init(m.u, m.name_buf);
@@ -755,15 +829,32 @@ pub const Module = struct {
         const key = keyOf(.guard, d, 0);
         if (m.known.get(key)) |g| return m.globals.at(g);
         const v = (try m.variableOf(d)).*;
-        var g: Global = .{ .link = undefined, .name = "", .kind = .variable, .what = .guard, .decl = d, .ty = .basic(if (m.u.target.armGuards()) .uint else .ullong), .binding = v.binding, .defined = true, .thread_local = v.thread_local };
+        const ms = m.u.target.msvc();
+        var g: Global = .{ .link = undefined, .name = "", .kind = .variable, .what = .guard, .decl = d, .ty = .basic(if (ms) .int else if (m.u.target.armGuards()) .uint else .ullong), .binding = v.binding, .defined = true, .thread_local = v.thread_local };
         if (g.binding == .external or g.binding == .weak) g.binding = .local;
         if (g.binding == .local) {
             g.link = try m.own("guard");
+        } else if (ms) {
+            g.link = try m.kept(try m.guardName(d, v.thread_local));
         } else {
             var w: mangle.Mangler = .init(m.u, m.name_buf);
             g.link = try m.kept(try w.ofVariable(.guard, d));
         }
         return m.add(key, g);
+    }
+
+    /// The guards of a function are counted, in the order of its variables that need one.
+    fn guardName(m: *Module, d: u32, in_thread: bool) Error![]const u8 {
+        const u = m.u;
+        var n: u32 = 0;
+        for (0..m.globals.len) |i| {
+            const g = m.globals.at(@intCast(i));
+            if (g.what == .guard and g.decl != d and g.thread_local == in_thread and u.decl(g.decl).scope == u.decl(d).scope) n += 1;
+        }
+        var w: ms_mangle.Mangler = .init(u, m.name_buf);
+        const name = try w.guard(d, n);
+        // Another kind of guard, which Visual C++ shares between several.
+        return if (in_thread) m.fmtText("{s}$thread", .{name}) else name;
     }
 
     /// The `n`th object that a reference in the initializer of `d` keeps alive.
@@ -777,7 +868,8 @@ pub const Module = struct {
             g.link = try m.own("temporary");
         } else {
             var w: mangle.Mangler = .init(m.u, m.name_buf);
-            g.link = try m.kept(try w.referenceTemporary(d, n));
+            var ms: ms_mangle.Mangler = .init(m.u, m.name_buf);
+            g.link = try m.kept(if (m.u.target.msvc()) try ms.referenceTemporary(d, n) else try w.referenceTemporary(d, n));
         }
         return m.add(key, g);
     }
@@ -822,12 +914,30 @@ pub const Module = struct {
     /// The function that gives the address of variable `d`; null: the variable can be taken as it is.
     pub fn wrapperOf(m: *Module, d: u32) Error!?*Global {
         const x = m.u.decl(d).*;
-        if (!x.flags.thread_local or m.isOfFunction(d)) return null;
+        if (!x.flags.thread_local or m.isOfFunction(d) or m.u.target.msvc()) return null;
         const v = try m.variableOf(d);
         if (v.defined) {
             if (!try m.isLively(d)) return null;
         } else if (x.flags.constinit) return null;
         return try m.threadWrapper(d);
+    }
+    /// Visual C++: whether variable `d` begins with its thread, which may have been there before it.
+    pub fn beginsInThread(m: *Module, d: u32) Error!bool {
+        const x = m.u.decl(d).*;
+        if (!x.flags.thread_local or m.isOfFunction(d)) return false;
+        const v = try m.variableOf(d);
+        return if (v.defined) try m.isLively(d) else !x.flags.constinit;
+    }
+    /// Data of a DLL, which is reached through a word that the linker makes.
+    pub fn isImported(m: *const Module, g: *const Global) bool {
+        if (g.what != .variable or g.defined or !m.u.target.msvc()) return false;
+        if (m.u.linkageOf(g.decl)) |k| if (k.dllimport) return true;
+        const c = m.u.memberOf(g.decl) orelse return false;
+        return if (m.u.linkageOf(c)) |k| k.dllimport else false;
+    }
+    pub fn importOf(m: *Module, g: *Global) Error![]const u8 {
+        try m.need(g);
+        return m.kept(try m.fmtText("__imp_{s}", .{g.link}));
     }
     fn threadWrapper(m: *Module, d: u32) Error!*Global {
         const key = keyOf(.thread_wrapper, d, 0);
@@ -1013,13 +1123,14 @@ pub const Module = struct {
         m.roots() catch |e| if (e != error.Invalid) return e else {
             m.failed = true;
         };
+        try lto_.open(m);
         var i: u32 = 0;
         while (true) {
             while (i < m.queue.len) : (i += 1) {
                 const g = m.globals.at(m.queue.at(i).*);
                 m.now = g;
                 defer m.now = null;
-                const r = if (g.kind == .function) lower.compile(m, g, backend) else m.data(g, backend);
+                const r = if (g.what == .virtual_call) ms_member.writeVirtualCall(m, g) else if (g.kind == .function) lower.compile(m, g, backend) else m.data(g, backend);
                 if (g.what == .variable) if (m.debug) |*x| try x.variable(g);
                 r catch |e| {
                     // The others may have something to say too.
@@ -1049,6 +1160,7 @@ pub const Module = struct {
             }
         }
         if (m.failed or m.u.log.errors != 0) return error.Invalid;
+        try lto_.end(m);
         for (m.pool.slice()) |*c| {
             try backend.object(m, &Object{ .g = null, .link = c.link, .size = c.bytes.len, .kind = .rodata, .alignment = c.alignment, .bytes = c.bytes });
         }
@@ -1118,14 +1230,14 @@ pub const Module = struct {
                 if (b != .external and !wanted) return;
                 if (!try m.hasBody(d)) return;
                 switch (f.role) {
-                    .constructor, .destructor => {
+                    .constructor, .destructor => if (u.target.msvc()) try m.need(try m.functionOf(d, .base)) else {
                         try m.need(try m.functionOf(d, .complete));
                         try m.need(try m.functionOf(d, .base));
                         if (f.virtual) try m.need(try m.functionOf(d, .deleting));
                     },
                     else => try m.need(try m.functionOf(d, .plain)),
                 }
-                if (f.virtual) try tables.needWith(m, d);
+                if (f.virtual and !u.target.msvc()) try tables.needWith(m, d);
             },
             .variable => {
                 if (x.scope == none) return;
@@ -1183,17 +1295,28 @@ pub const Module = struct {
                 u.constants.len = mark[1];
                 return .dynamic;
             };
+            const y = u.objects.at(o).*;
+            for (u.constants.items[y.first..][0..y.n]) |c| if (c.set and try m.isElsewhere(c.value)) return .dynamic;
             return .{ .object = o };
         }
         const v = constant_.value(m.p, x.init) catch return .dynamic;
         if (v == .nothing or (v == .address and v.address.base == .local)) return .dynamic;
+        if (try m.isElsewhere(v)) return .dynamic;
         return .{ .value = v };
+    }
+    /// Whether it is the address of a variable in a DLL, which only the running program knows.
+    fn isElsewhere(m: *Module, v: constant_.Value) Error!bool {
+        const u = m.u;
+        if (!u.target.msvc() or v != .address or v.address.base != .decl) return false;
+        const d = v.address.x;
+        return u.decl(d).kind == .variable and !lower.isAutomatic(u, d) and m.isImported(try m.variableOf(d));
     }
 
     fn data(m: *Module, g: *Global, backend: anytype) Error!void {
         const u = m.u;
         switch (g.what) {
-            .vtable, .vtt, .construction, .type_info, .type_name => return tables.write(m, g, backend),
+            .vtable, .vtt, .construction, .type_info, .type_name => return if (u.target.msvc()) ms_tables.write(m, g, backend) else tables.write(m, g, backend),
+            .vftable, .vbtable, .locator, .hierarchy, .base_array, .base_descriptor, .handler, .throw_info, .catchables, .catchable => return ms_tables.write(m, g, backend),
             .noop_frame => {
                 const f = try m.noopFunction();
                 try m.need(f);
@@ -1220,7 +1343,12 @@ pub const Module = struct {
                 const local = m.isOfFunction(g.decl);
                 const ends = lower.needsDestroying(u, g.ty);
                 const lively = (from == .dynamic or ends) and !local;
-                if (g.thread_local) {
+                if (g.thread_local and u.target.msvc()) {
+                    if (lively) {
+                        m.has_threads = true;
+                        try m.beginWith(g, true, backend);
+                    }
+                } else if (g.thread_local) {
                     if (g.binding == .external or g.binding == .weak) {
                         // Other files use these.
                         if (m.format == .macho) {
@@ -1232,6 +1360,9 @@ pub const Module = struct {
                         _ = try m.threads.add(g.decl);
                         try m.need(try m.initializerOf(g.decl));
                     }
+                } else if (lively and g.binding == .once and u.target.msvc()) {
+                    // Whoever has the variable that the linker keeps begins it.
+                    try m.beginWith(g, false, backend);
                 } else if (lively) {
                     _ = try m.starting.add(g.decl);
                     // Now, not when the list is made: it may need more variables that start.
@@ -1253,7 +1384,7 @@ pub const Module = struct {
             .object => |o| {
                 const y = u.objects.at(o).*;
                 // Every word may be an address.
-                relocs = try .init(&s, @intCast(y.n + x.size / 8 + 1));
+                relocs = try .init(&s, @intCast(y.n + x.size / m.wordSize() + 1));
                 for (0..y.n) |k| {
                     const c = u.constants.at(y.first + @as(u32, @intCast(k))).*;
                     if (c.set and c.value != .nothing) try m.writeCell(bytes, &relocs, &c, loc);
@@ -1269,6 +1400,15 @@ pub const Module = struct {
         const fixed = g.what == .object or u.types.isRef(g.ty) or (cv.is_const and !cv.is_volatile and !m.hasMutable(cv) and !lower.needsDestroying(u, g.ty));
         x.kind = if (!fixed) .data else if (x.relocs.len != 0) .relro else .rodata;
         return backend.object(m, &x);
+    }
+
+    /// Has the function that starts variable `g` called on its own: before `main` or by every thread.
+    fn beginWith(m: *Module, g: *const Global, each_thread: bool, backend: anytype) Error!void {
+        const f = try m.initializerOf(g.decl);
+        try m.need(f);
+        const zeros: [8]u8 = @splat(0);
+        const size = m.wordSize();
+        try backend.object(m, &Object{ .g = null, .link = "", .size = size, .kind = .init, .alignment = size, .bytes = zeros[0..size], .relocs = &.{.{ .at = 0, .link = f.link, .add = 0 }}, .with = if (g.binding == .once) g.link else "", .each_thread = each_thread, .priority = if (each_thread) 65535 else m.priorityOf(g.decl) });
     }
 
     fn hasMutable(m: *const Module, ty: Type) bool {
@@ -1337,6 +1477,7 @@ pub const Module = struct {
             .address => |a| {
                 const to = bytes[first..];
                 const n = m.wordSize();
+                if (u.types.kind(ty) == .member_ptr and u.target.msvc()) return ms_member.write(m, bytes, relocs, first, ty, if (a.isNull()) none else a.x, loc);
                 if (u.types.kind(ty) == .member_ptr) {
                     const w = try m.memberPointer(ty, if (a.isNull()) none else a.x, loc);
                     if (w.sym) |g| {
@@ -1402,6 +1543,7 @@ pub const Module = struct {
             .decl => {
                 const g = if (u.decl(a.x).kind == .function) (if (m.isLambdaCall(a.x)) try m.invokerOf(a.x) else try m.functionOf(a.x, .plain)) else try m.staticOf(a.x);
                 if (g.thread_local) return m.fail(loc, "the address of a thread_local variable is no constant", none);
+                if (m.isImported(g)) return m.fail(loc, "the address of a variable of a DLL is no constant", none);
                 try m.need(g);
                 return g.link;
             },
@@ -1552,7 +1694,11 @@ pub const Module = struct {
                     .tdata, .tbss => ".tls$",
                 };
                 if (once) {
-                    try m.print("\t.section {s},\"{s}\",discard,{s}\n", .{ try m.quoted(try m.fmtText("{s}${s}", .{ of, link })), flags, try m.quoted(link) });
+                    // The names Visual C++ makes are long and say nothing here. Of tables with and
+                    // without type information the first are larger.
+                    const ms = m.u.target.msvc();
+                    const whole = if (!ms) try m.fmtText("{s}${s}", .{ of, link }) else if (name.len == 0 and kind == .text) ".text$mn" else of;
+                    try m.print("\t.section {s},\"{s}\",{s},{s}\n", .{ try m.quoted(whole), flags, if (m.now.?.what == .vftable) "largest" else "discard", try m.quoted(link) });
                 } else try m.print("\t.section {s},\"{s}\"\n", .{ try m.quoted(of), flags });
             },
         }
@@ -1577,7 +1723,7 @@ pub const Module = struct {
                     if (!first) return m.fail(0, "a function to be run after 'main' is not supported for macOS yet", none);
                     try m.print("\t.section __DATA,__mod_init_func,mod_init_funcs\n", .{});
                 },
-                .coff => {
+                .coff => if (m.u.target.msvc()) try m.startSection(x) else {
                     const name = if (first) ".ctors" else ".dtors";
                     // These are walked from the end.
                     if (plain) try m.print("\t.section {s},\"dw\"\n", .{name}) else try m.print("\t.section {s}.{d:0>5},\"dw\"\n", .{ name, 65535 - x.priority });
@@ -1611,6 +1757,11 @@ pub const Module = struct {
         try m.alignTo(if (m.arch == .s390x) @max(2, x.alignment) else x.alignment);
         if (m.format == .elf and x.g != null) {
             try m.print("\t.type {s},{c}{s}\n\t.size {s}, {d}\n", .{ name, m.sigil(), if (m.isTls(x)) "tls_object" else "object", name, x.size });
+        }
+        if (x.front != 0) {
+            try m.writeRange(x, 0, x.front);
+            try m.print("{s}:\n", .{name});
+            return m.writeRange(x, x.front, x.bytes.len);
         }
         try m.print("{s}:\n", .{name});
         // Two names must not share an address, and Mach-O cuts sections at symbols.
@@ -1657,16 +1808,40 @@ pub const Module = struct {
     }
     fn writeData(m: *Module, x: *const Object) Error!void {
         if (x.bytes.len == 0) return m.print("\t.zero {d}\n", .{x.size});
-        var at: usize = 0;
+        return m.writeRange(x, 0, x.bytes.len);
+    }
+    /// Visual C++: the linker sorts these by what is behind the `$`, and the library calls all.
+    fn startSection(m: *Module, x: *const Object) Error!void {
+        const p = x.priority;
+        const kind: []const u8 = if (x.each_thread) "D" else if (x.kind == .init) "C" else "T";
+        const usual: []const u8 = if (x.kind == .init) "U" else "X";
+        const name = if (p == 65535)
+            try m.fmtText(".CRT$X{s}{s}", .{ kind, usual })
+        else if (p == 200 or p == 400)
+            try m.fmtText(".CRT$X{s}{s}", .{ kind, if (p == 200) "C" else "L" })
+        else
+            try m.fmtText(".CRT$X{s}{s}{d:0>5}", .{ kind, if (p < 200) "A" else if (p < 400) "C" else "T", p });
+        if (x.with.len == 0) return m.print("\t.section {s},\"dr\"\n", .{try m.quoted(name)});
+        return m.print("\t.section {s},\"dr\",associative,{s}\n", .{ try m.quoted(name), try m.quoted(x.with) });
+    }
+    /// The bytes and addresses from `from` to before `end`.
+    fn writeRange(m: *Module, x: *const Object, from: usize, end: usize) Error!void {
+        var at: usize = from;
         for (x.relocs) |r| {
             const to: usize = @intCast(r.at);
+            if (to < from or to >= end) continue;
             try m.writeBytes(x.bytes[at..to]);
             const name = try m.quoted(r.link);
+            if (r.short) {
+                try m.print("\t.long {s}{s}\n", .{ name, if (m.wordSize() == 8) "@IMGREL" else "" });
+                at = to + 4;
+                continue;
+            }
             const word = m.wordName();
             if (r.add == 0) try m.print("\t{s} {s}\n", .{ word, name }) else if (r.add > 0) try m.print("\t{s} {s}+{d}\n", .{ word, name, r.add }) else try m.print("\t{s} {s}-{d}\n", .{ word, name, @abs(r.add) });
             at = to + m.wordSize();
         }
-        try m.writeBytes(x.bytes[at..]);
+        try m.writeBytes(x.bytes[at..end]);
     }
     pub fn writeBytes(m: *Module, bytes: []const u8) Error!void {
         var i: usize = 0;
@@ -1695,7 +1870,7 @@ pub const Module = struct {
             if (g.alias) |to| {
                 const loc = m.u.decl(g.decl).loc;
                 if (m.format == .macho) return m.fail(loc, "there are no aliases on macOS", none);
-                const target = m.links.get(try m.u.symbols.intern(try m.kept(to)));
+                const target = m.links.get(try m.u.symbols.intern(try m.kept(if (m.u.target.msvc()) try m.linkName(to) else to)));
                 if (target == null or !m.globals.at(target.?).defined) return m.fail(loc, "the alias '{s}' names nothing that is defined here", m.u.decl(g.decl).name);
                 try m.linkage(g, name);
                 if (m.format == .elf) try m.print("\t.type {s},{c}{s}\n", .{ name, m.sigil(), if (g.kind == .function) "function" else if (m.isTls(g)) "tls_object" else "object" });
@@ -1711,7 +1886,7 @@ pub const Module = struct {
         switch (m.format) {
             .elf => if (m.arch != .wasm32) try m.print("\t.section .note.GNU-stack,\"\",{c}progbits\n", .{m.sigil()}),
             .macho => try m.print("\t.subsections_via_symbols\n", .{}),
-            .coff => {},
+            .coff => if (m.has_threads) try m.print("\t.section .drectve,\"yn\"\n\t.ascii \" /INCLUDE:{s}\"\n", .{if (m.arch == .x86) "___dyn_tls_init@12" else "__dyn_tls_init"}),
         }
     }
 
