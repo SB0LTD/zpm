@@ -2360,12 +2360,22 @@ test "asm that chooses, and registers with a meaning of their own" {
         \\  return r != 18;
         \\}
     , &.{}, .x86_64);
+    // The frame pointer for something else: it gets its value back, on whatever way the text ends.
+    try runsOn(
+        \\long long all(long long a) {
+        \\  register long long p asm("rbp") = a; long long r, q;
+        \\  asm("leaq (%%rdi,%%rsi), %%rax; addq %%rdx, %%rax; addq %%rcx, %%rax; addq %%rbx, %%rax; addq %%rbp, %%rax; movq $0, %%rbp"
+        \\    : "=a"(r) : "D"(1ll), "S"(2ll), "d"(3ll), "c"(4ll), "b"(5ll), "r"(p) : "r8", "r9", "r11", "r12", "r13", "r14", "r15");
+        \\  asm("addq $7, %0" : "+r"(p));
+        \\  asm("movq $3, %%rbp; movq %%rbp, %0" : "=r"(q) : : "rbp");
+        \\  return 100 * r + 10 * q + p; }
+        \\int main() { long long k = 6; k = all(k); return k != 2100 + 30 + 13; }
+    , &.{}, .x86_64);
     try refused("int main() { register long long s asm(\"rsp\") = 1; asm(\"\" : : \"r\"(s)); return 0; }", "nothing can be put there");
 }
 
 test "inline assembly that is wrong or not supported" {
     try refused("int main() { int x; __asm__(\"\" : \"=f\"(x)); return x; }", "constraint");
-    try refused("int main() { __asm__(\"nop\" : : : \"rbp\"); return 0; }", "frame pointer");
     try refused("int main() { __asm__(\"nop\" : : : \"r77\"); return 0; }", "not known");
     try refused("int n; int main() { __asm__(\"nop\" : : \"i\"(n)); return 0; }", "must be a constant");
     try refused("int main() { int x; __asm__(\"movl %7, %0\" : \"=r\"(x)); return x; }", "asm: ");

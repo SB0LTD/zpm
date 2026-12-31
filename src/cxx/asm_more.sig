@@ -221,6 +221,38 @@ pub fn pointers(a: Arch) struct { frame: u32, stack: u32 } {
     };
 }
 
+/// The register of `pointers(a).frame` to the word `off` bytes above the stack pointer, or back from there: around
+/// a text that uses it for something else. Null: there is no such text for this processor yet.
+pub fn frameText(a: Arch, store: bool, off: u32, buf: *[160]u8) ?[]const u8 {
+    const r, const st, const ld = switch (a) {
+        .x86_64 => .{ "rbp", "movq", "movq" },
+        .x86 => .{ "rbp", "movl", "movl" },
+        .aarch64 => .{ "x29", "str", "ldr" },
+        .arm => .{ "r11", "str", "ldr" },
+        .thumb => .{ "r7", "str", "ldr" },
+        .riscv64 => .{ "s0", "sd", "ld" },
+        .riscv32 => .{ "s0", "sw", "lw" },
+        else => return null,
+    };
+    const op = if (store) st else ld;
+    return switch (a) {
+        .x86_64, .x86 => if (store)
+            std.fmt.bufPrint(buf, "\t{s} %{s}, {d}(%rsp)\n", .{ op, r, off }) catch null
+        else
+            std.fmt.bufPrint(buf, "\t{s} {d}(%rsp), %{s}\n", .{ op, off, r }) catch null,
+        .riscv64, .riscv32 => std.fmt.bufPrint(buf, "\t{s} {s}, {d}(sp)\n", .{ op, r, off }) catch null,
+        else => std.fmt.bufPrint(buf, "\t{s} {s}, [sp, #{d}]\n", .{ op, r, off }) catch null,
+    };
+}
+test frameText {
+    var buf: [160]u8 = undefined;
+    try std.testing.expectEqualStrings("\tmovq %rbp, 8(%rsp)\n", frameText(.x86_64, true, 8, &buf).?);
+    try std.testing.expectEqualStrings("\tmovl 0(%rsp), %rbp\n", frameText(.x86, false, 0, &buf).?);
+    try std.testing.expectEqualStrings("\tldr r7, [sp, #4]\n", frameText(.thumb, false, 4, &buf).?);
+    try std.testing.expectEqualStrings("\tsw s0, 12(sp)\n", frameText(.riscv32, true, 12, &buf).?);
+    try std.testing.expect(frameText(.s390x, true, 0, &buf) == null);
+}
+
 /// Registers the code generator changes between instructions: no value may be there when the text
 /// of an `asm` begins or ends.
 pub fn passing(a: Arch, loc: u32) bool {

@@ -550,11 +550,26 @@ fn pinned(l: *Lower, i: u32) lower.Error!?Pin {
     switch (n) {
         .loc => |loc| {
             const r: Loc = @bitCast(loc);
+            if (isFrame(l, loc) and movesFrame(l)) return .{ .loc = loc };
             if (r.kind != .gp or r.n != more.pointers(l.m.arch).frame) return if (isKept(l, loc)) .{ .kept = loc } else .{ .loc = loc };
         },
         .nothing => {},
     }
     return l.no(i, "a variable in this register is not supported");
+}
+
+/// The frame pointer, which gets its value back behind the text.
+fn isFrame(l: *const Lower, loc: u32) bool {
+    const r: Loc = @bitCast(loc);
+    return r.kind == .gp and r.n == more.pointers(l.m.arch).frame;
+}
+fn movesFrame(l: *const Lower) bool {
+    var buf: [160]u8 = undefined;
+    return more.frameText(l.m.arch, true, 0, &buf) != null;
+}
+fn frameText(l: *Lower, store: bool, off: u32) lower.Error![]const u8 {
+    var buf: [160]u8 = undefined;
+    return l.format("{s}", .{more.frameText(l.m.arch, store, off, &buf) orelse return error.Unsupported});
 }
 
 /// A register that has the same meaning everywhere in the program, besides the pointer to the frame.
@@ -758,6 +773,8 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
     const template = textOf(u, x.a);
     if (!hasOwn(l) and !more.isKnown(l.m.arch) and !x.flags.alt) return l.no(i, "asm with operands is not supported yet on this processor");
     const special = more.pointers(l.m.arch);
+    // The text uses the frame pointer for something else.
+    var framed = false;
     if (x.flags.alt) {
         const own = l.m.marks();
         _ = try l.blob(try l.format("{s}{s}\n{s}", .{ own[0], template, own[1] }), &.{}, .{});
@@ -791,7 +808,11 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
             .loc => |loc| {
                 const n = @as(Loc, @bitCast(loc)).n;
                 const is_gp = State.index(loc) == 0;
-                if (is_gp and (n == special.frame or (l.m.arch == .avr and n == 29))) return l.no(c, "asm that overwrites the frame pointer is not supported");
+                if (is_gp and (n == special.frame or (l.m.arch == .avr and n == 29))) {
+                    if (!movesFrame(l)) return l.no(c, "asm that overwrites the frame pointer is not supported");
+                    framed = true;
+                    continue;
+                }
                 // The stack pointer is as it was afterwards.
                 if (is_gp and n == special.stack) continue;
                 if (l.m.arch == .powerpc64 or l.m.arch == .powerpc64le) if (is_gp and n == 2) return l.no(c, "asm that overwrites the pointer to the table of contents is not supported");
@@ -929,10 +950,16 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
     for (items) |*it| if (it.reg != null and it.hasRegister() and it.want.tied == null) for (it.regs(), 0..) |maybe, k| {
         const loc = maybe orelse continue;
         const i_ = State.index(loc);
-        if (!isKept(l, loc) and !more.passing(l.m.arch, loc)) continue;
+        if (!isKept(l, loc) and !isFrame(l, loc) and !more.passing(l.m.arch, loc)) continue;
+        if (isFrame(l, loc)) {
+            if (it.second != null) return l.no(it.tree, "an operand in this register is not supported yet");
+            framed = true;
+            // What goes in is on the stack until the text begins.
+            if (!it.out) continue;
+        }
         const near = s.pick(if (i_ == 0) .{ general(l), 0 } else .{ 0, vectors(l) }) orelse return l.no(it.tree, too_many);
         if (it.out) s.out[i_] |= State.bit(near);
-        if (!it.out or it.want.both) s.in[i_] |= State.bit(near);
+        if (!isFrame(l, loc) and (!it.out or it.want.both)) s.in[i_] |= State.bit(near);
         it.via[k] = near;
     };
     for (items) |*it| if (it.reg == null and it.hasRegister() and it.want.tied == null) {
@@ -1058,6 +1085,17 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
             if (l.m.arch == .avr and it.size > to.size) return l.no(it.tree, "this input has another size than its output");
         }
         const is_vector = State.index(it.reg.?) == 1;
+        if (isFrame(l, it.reg.?)) {
+            if (it.want.tied != null) {
+                if (s.in[0] & State.bit(it.reg.?) != 0) return l.no(it.tree, "two operands of the asm are in one register");
+                s.in[0] |= State.bit(it.reg.?);
+            }
+            args[n] = .{ try bitsOf(l, it, v, false), Loc.stack(above) };
+            n += 1;
+            before = try l.format("{s}{s}", .{ before, try frameText(l, false, above) });
+            above += l.word();
+            continue;
+        }
         // It shares them with an output, and another input may not be there.
         if (it.want.tied != null) {
             const own = it.span(l.m.arch);
@@ -1091,8 +1129,15 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
         if (load.len != 0) pushes = try l.format("{s}{s}", .{ load, pushes });
     }
 
+    var restore: []const u8 = "";
+    if (framed) {
+        before = try l.format("{s}{s}", .{ try frameText(l, true, above), before });
+        restore = try frameText(l, false, above);
+        above += l.word();
+    }
     // What comes out: two in registers the code generator knows, the others through memory.
     var o: lower.Blob = .{ .gp = s.clobber[0] | s.out[0], .sse = s.clobber[1] | s.out[1], .stack = std.mem.alignForward(u32, above, 16) };
+    if (movesFrame(l)) o.gp &= ~(@as(u32, 1) << @intCast(special.frame));
     var nret: usize = 0;
     var ways: []const u8 = "";
     if (labels.len != 0) {
@@ -1158,7 +1203,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
             continue;
         }
         // Of the stack pointer there is no store everywhere.
-        const from = if (it.second == null and isKept(l, loc)) it.near(0) else loc;
+        const from = if (it.second == null and (isKept(l, loc) or isFrame(l, loc))) it.near(0) else loc;
         if (from != loc) after = try l.format("{s}{s}", .{ after, try moveText(l, from, loc, it.size) });
         after = try l.format("{s}{s}", .{ after, try storeText(l, from, if (it.second != null) it.half else it.size, p, off) });
         if (it.second) |x_| after = try l.format("{s}{s}", .{ after, try storeText(l, x_, it.half, p, off + it.half) });
@@ -1205,7 +1250,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
     }
     const text = try expanded(l, x.loc, template, ops[0..total]);
     const own = l.m.marks();
-    const r = try l.blob(try l.format("{s}{s}{s}{s}\n{s}{s}{s}{s}", .{ pushes, before, own[0], text, own[1], ways, conditions, after }), args[0..n], o);
+    const r = try l.blob(try l.format("{s}{s}{s}{s}\n{s}{s}{s}{s}{s}", .{ pushes, before, own[0], text, own[1], ways, conditions, after, restore }), args[0..n], o);
 
     nret = @intFromBool(labels.len != 0);
     for (items[0..nout], kept[0..nout]) |*it, k| {
