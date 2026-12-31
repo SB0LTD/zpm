@@ -911,7 +911,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
             if (mmx and l.m.o.general_only) return l.no(it.tree, "an operand in a register of MMX, and the target or the options allow only general ones");
             // PowerPC: v0 to v19 are nobody's between two instructions, and those of MMX neither.
             const taken = if (l.m.arch == .m68k) s.clobber[1] | s.in[1] | s.out[1] else try wideClobbers(l, list, count);
-            const free = (if (l.m.arch == .m68k) w.sse else if (mmx) 0xff else 0xf_ffff) & ~(taken | wide_used);
+            const free = (if (l.m.arch == .m68k) w.sse else @as(@TypeOf(w.sse), if (mmx) 0xff else 0xf_ffff)) & ~(taken | wide_used);
             if (free == 0) return l.no(it.tree, too_many);
             const n: u32 = @ctz(free);
             wide_used |= @as(u32, 1) << @intCast(n);
