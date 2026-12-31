@@ -819,6 +819,13 @@ fn languageOf(o: *const @import("features.sig").Options, version: u32) u16 {
     return if (o.standard < 17) 0x1d else 0x2c;
 }
 
+test "the number of the language" {
+    try std.testing.expectEqual(@as(u16, 0x21), languageOf(&.{}, 4));
+    try std.testing.expectEqual(@as(u16, 0x0c), languageOf(&.{ .c = true, .standard = 17 }, 4));
+    try std.testing.expectEqual(@as(u16, 0x2c), languageOf(&.{ .c = true, .standard = 17 }, 5));
+    try std.testing.expectEqual(@as(u16, 0x01), languageOf(&.{ .c = true, .standard = 11, .old = .c90 }, 5));
+}
+
 // ---- names ----
 
 const Writer = std.Io.Writer;

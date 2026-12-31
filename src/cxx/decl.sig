@@ -2668,7 +2668,8 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
     const u = p.u;
     const n = &d.name;
     if (n.special != .plain or n.sym == none) return p.failAt(d.loc, "a name is expected here", none);
-    if (u.types.kind(d.ty) == .void) return p.failAt(d.loc, "the variable '{s}' cannot be void", n.sym);
+    // In C one of another file can be: only its address means something.
+    if (u.types.kind(d.ty) == .void and !(u.options.c and s.flags.@"extern")) return p.failAt(d.loc, "the variable '{s}' cannot be void", n.sym);
     const detached = p.detached;
     p.detached = none;
     if (s.flags.@"extern" and !n.qualified and inBlock(p)) {
