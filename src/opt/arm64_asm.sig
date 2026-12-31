@@ -129,6 +129,9 @@ pub const Op = enum(u8) {
     vumax,
     vcmeq, // all bits of each lane where a op b, else none
     vcmgt,
+    xtn, // the lower half of each lane of a; ty: a's type, whose upper half of d becomes 0
+    vaddp, // the sums of the pairs of lanes of a, then those of b
+    shrn4, // 8 bytes: bits 4 to 11 of each lane of 16 bits of a
     fcmeq,
     fcmge,
     dup, // from a general register
@@ -432,6 +435,9 @@ pub fn encode(m: M, to: i64) error{Unsupported}!u32 {
         }) | field(lg, 22) | dab,
         .vcmeq => 0x6e208c00 | field(lg, 22) | dab,
         .vcmgt => 0x4e203400 | field(lg, 22) | dab,
+        .xtn => if (lg == 0 or m.ty.size() != 16) error.Unsupported else 0x0e212800 | field(lg - 1, 22) | a | d,
+        .vaddp => 0x4e20bc00 | field(lg, 22) | dab,
+        .shrn4 => 0x0f0c8400 | a | d,
         .fcmeq => 0x4e20e400 | dbl | dab,
         .fcmge => 0x6e20e400 | dbl | dab,
         .vshl => 0x4f005400 | field(m.ty.elem().bits() + imm, 16) | a | d,
@@ -487,6 +493,10 @@ test "words" {
         .{ .{ .op = .vumin, .ty = .v16i8, .d = 32, .a = 33, .b = 34 }, 0x6e226c20 },
         .{ .{ .op = .vcmeq, .ty = .v2i64, .d = 32, .a = 33, .b = 34 }, 0x6ee28c20 },
         .{ .{ .op = .vcmgt, .ty = .v8i16, .d = 32, .a = 33, .b = 34 }, 0x4e623420 },
+        .{ .{ .op = .xtn, .ty = .v8i16, .d = 32, .a = 33 }, 0x0e212820 },
+        .{ .{ .op = .xtn, .ty = .v2i64, .d = 32, .a = 33 }, 0x0ea12820 },
+        .{ .{ .op = .vaddp, .ty = .v16i8, .d = 32, .a = 33, .b = 34 }, 0x4e22bc20 },
+        .{ .{ .op = .shrn4, .ty = .v8i16, .d = 32, .a = 33 }, 0x0f0c8420 },
         .{ .{ .op = .fcmeq, .ty = .v4f32, .d = 32, .a = 33, .b = 34 }, 0x4e22e420 },
         .{ .{ .op = .fcmge, .ty = .v2f64, .d = 32, .a = 33, .b = 34 }, 0x6e62e420 },
         .{ .{ .op = .br, .a = 16 }, 0xd61f0200 },

@@ -125,6 +125,16 @@ pub fn maskOf(cc: ir.Cc, ty: Ty, a: Val, b: Val) Val {
     }
     return r;
 }
+/// What `bits` gives: a bit for each lane of mask `x`, or four for each byte.
+pub fn bitsOf(ty: Ty, x: Val, nibbles: bool) Val {
+    const e: Ty = if (nibbles) .i8 else ty.elem();
+    var r: u64 = 0;
+    for (0..ty.size() / e.size()) |k| {
+        if ((lane(x, e, @intCast(k)) >> @intCast(e.bits() - 1)) & 1 == 0) continue;
+        r |= if (nibbles) @as(u64, 15) << @intCast(4 * k) else @as(u64, 1) << @intCast(k);
+    }
+    return .{ r, 0, 0, 0 };
+}
 pub fn blend(m: Val, a: Val, b: Val) Val {
     var r = zero;
     for (&r, m, a, b) |*o, k, x, y| o.* = (k & x) | (~k & y);
@@ -304,6 +314,7 @@ pub fn interpretWith(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32,
                 .select => r = if (@as(u8, @truncate(a[0])) != 0) y else c,
                 .mask => r = maskOf(i.cc, i.ty, a, y),
                 .blend => r = blend(a, y, c),
+                .bits => r = bitsOf(i.from, a, i.imm != 0),
                 .zext => r = mask(a, i.from),
                 .sext => r[0] = @bitCast(ir.signExtend(@bitCast(a[0]), i.from.bits())),
                 .trunc, .bitcast, .copy => r = a,
@@ -666,6 +677,21 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: emit.Config, in: Inputs
                     else => blend(x, zero, y),
                 };
             },
+            .vbits => {
+                if (i.from.elem() == .i16) return error.Unsupported;
+                try c.gp(i.d, .i32, bitsOf(i.from, c.r[i.a], false)[0]);
+            },
+            .vpack => {
+                if (!conf.feat.avx and i.a != i.d) return error.BadRegister;
+                const x = c.r[i.a];
+                const y = c.r[i.b.reg];
+                var z = zero;
+                for (0..16) |k| {
+                    const w = ir.signExtend(@bitCast(lane(if (k < 8) x else y, .i16, @intCast(k % 8))), 16);
+                    put(&z, .i8, @intCast(k), @as(u64, @bitCast(std.math.clamp(w, -128, 127))));
+                }
+                c.r[i.d] = z;
+            },
             .vblend => {
                 if (!conf.feat.avx) return error.BadRegister;
                 c.r[i.d] = blend(c.r[@intCast(i.imm)], c.r[i.b.reg], c.r[i.a]);
@@ -758,6 +784,10 @@ pub const Gen = struct {
     fixed: usize = 0, // locals that only loops write
     big: bool,
     arm: bool = false,
+    /// Comparisons of vectors, and what comes of them; vectors of small elements in memory.
+    masks: bool = false,
+    cmp64: bool = false,
+    wide: bool = false,
     /// For processors without vectors.
     scalar: bool = false,
     /// The type of an address; i32: a 32-bit processor, which has no vectors either; i16: AVR,
@@ -836,6 +866,27 @@ pub const Gen = struct {
         const sc: u8 = @intCast(@min(@ctz(ty.size()), 3));
         return .{ .a = g.glob, .i = m, .s = sc, .o = from + g.r.uintLessThan(u32, 8) * 8 };
     }
+    /// The bits of a comparison of two vectors, straight or through a choice between them.
+    fn asked(g: *Gen, ty: Ty) ir.Error!V {
+        const all = [_]Ty{ .v16i8, .v8i16, .v4i32, .v4f32, .v2f64, .v2i64, .v32i8, .v16i16, .v8i32, .v8f32, .v4f64, .v4i64 };
+        const t = all[g.r.uintLessThan(usize, if (g.wide) 12 else if (g.cmp64) 6 else 5)];
+        var x: [2]V = undefined;
+        for (&x) |*y| {
+            const p = try g.place(.i64);
+            y.* = try g.add(.{ .op = .load, .ty = t, .a = g.glob, .imm = 8 * g.r.uintLessThan(u32, (globals - 32) / 8) });
+            // A number that may come close to what is there.
+            _ = try g.add(.{ .op = .store, .ty = .i64, .a = p.a, .b = p.i, .scale = p.s, .imm = p.o, .c = try g.expr(.i64, 0) });
+        }
+        const cc: ir.Cc = if (t.isFloat()) ([_]ir.Cc{ .eq, .ult, .ule })[g.r.uintLessThan(usize, 3)] else if (g.r.boolean()) .eq else .sgt;
+        var m = try g.add(.{ .op = .mask, .ty = t, .cc = cc, .a = x[0], .b = x[1] });
+        if (g.r.uintLessThan(u32, 3) == 0) {
+            const z = try g.add(.{ .op = .blend, .ty = t, .a = m, .b = x[0], .c = x[1] });
+            m = try g.add(.{ .op = .mask, .ty = t, .cc = .eq, .a = z, .b = x[g.r.uintLessThan(usize, 2)] });
+        }
+        if (g.arm and ty == .i64 and g.r.boolean()) return g.add(.{ .op = .bits, .ty = .i64, .from = t, .a = m, .imm = 1 });
+        const r = try g.add(.{ .op = .bits, .ty = .i32, .from = t, .a = m });
+        return if (ty == .i32) r else g.add(.{ .op = .zext, .ty = ty, .from = .i32, .a = r });
+    }
     fn cond(g: *Gen, d: u32) ir.Error!V {
         const ty = ([_]Ty{ .i8, .i16, .i32, .i64, .f32, .f64 })[g.r.uintLessThan(usize, if (g.ptr == .i16) 4 else 6)];
         const a = try g.expr(ty, d);
@@ -898,6 +949,7 @@ pub const Gen = struct {
             const ops = [_]ir.Op{ .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax };
             return g.same(try g.add(.{ .op = ops[g.r.uintLessThan(usize, 6)], .ty = ty, .a = try g.expr(ty, n), .b = try g.expr(ty, n) }));
         }
+        if (g.masks and ty.size() >= 4 and g.r.uintLessThan(u32, 12) == 0) return g.asked(ty);
         switch (pick) {
             4 => { // width change
                 const from = ([_]Ty{ .i8, .i16, .i32, .i64 })[g.r.uintLessThan(usize, 4)];
@@ -1214,7 +1266,8 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *Stats, verbose: ?*std.Io.Wr
     const r = prng.random();
     var s: ir.Scratch = .{ .mem = mem };
     var f: ir.Func = try .init(&s, .{ .insts = 60000, .blocks = 2000, .extra = 60000, .slots = 4000 });
-    var g: Gen = .{ .f = &f, .r = r, .big = seed % 3 == 0, .arm = arm };
+    const avx = !arm and r.boolean();
+    var g: Gen = .{ .f = &f, .r = r, .big = seed % 3 == 0, .arm = arm, .masks = true, .cmp64 = avx or arm, .wide = avx };
     try g.run();
     try opt.cfg.analyze(&f, &s);
     if (verbose) |w| {
@@ -1255,7 +1308,6 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *Stats, verbose: ?*std.Io.Wr
             }
         }
     };
-    const avx = !arm and r.boolean();
     try opt.optimizeWith(&f, &s, .{ .bytes = if (avx) 32 else 16, .mul32 = true, .small = avx, .tables = seed % 4 != 0, .masks = true, .cmp64 = avx or arm }, Watch{ .f = &f, .s = &s, .in = &in, .want = &want, .w = verbose, .stats = stats, .arm = arm });
     stats.pass = "code generation";
     for (f.insts[0..f.n]) |*i| if (i.op == .load and i.ty.isVec() and i.b != none and i.block != none) {
@@ -1634,6 +1686,28 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
             },
             .vcmeq, .fcmeq => try c.setV(i.d, ty, maskOf(.eq, ty, c.r[i.a], c.r[i.b])),
             .vcmgt => try c.setV(i.d, ty, maskOf(.sgt, ty, c.r[i.a], c.r[i.b])),
+            .xtn => {
+                const half = Ty.int(ty.elem().size() / 2);
+                var r = zero;
+                for (0..ty.lanes()) |k| put(&r, half, @intCast(k), lane(c.r[i.a], ty.elem(), @intCast(k)));
+                try c.setV(i.d, ty, r);
+            },
+            .vaddp => {
+                const e = ty.elem();
+                const n: u32 = ty.lanes() / 2;
+                var r = zero;
+                for (0..n) |k0| {
+                    const k: u32 = @intCast(k0);
+                    put(&r, e, k, lane(c.r[i.a], e, 2 * k) +% lane(c.r[i.a], e, 2 * k + 1));
+                    put(&r, e, n + k, lane(c.r[i.b], e, 2 * k) +% lane(c.r[i.b], e, 2 * k + 1));
+                }
+                try c.setV(i.d, ty, r);
+            },
+            .shrn4 => {
+                var r = zero;
+                for (0..8) |k| put(&r, .i8, @intCast(k), lane(c.r[i.a], .i16, @intCast(k)) >> 4);
+                try c.setV(i.d, .f64, r);
+            },
             .fcmge => try c.setV(i.d, ty, maskOf(.uge, ty, c.r[i.a], c.r[i.b])),
             .fcmgt => {
                 var r = zero;

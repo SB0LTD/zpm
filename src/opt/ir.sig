@@ -62,8 +62,12 @@
 //!                                                and .ule for floats, none of which holds for a NaN
 //!   blend            mask      x        y        in each lane x where the mask is set, else y. The mask may
 //!                                                come from lanes of another type of the same size
-//!                                                These six are for vectors only, and only `vector.run` makes
-//!                                                them, for processors with `Options.masks`
+//!                                                These six are for vectors only, and only for processors with
+//!                                                `Options.masks`
+//!   bits             mask      -        -        what each lane of a mask says, as a number; from: the mask's
+//!                                                type. imm 0: a bit for each lane, lane 0 the lowest, in an i32.
+//!                                                imm 1: four bits for each byte, in an i64 (ARM64, where that
+//!                                                is shorter and enough to know whether any or all are set)
 //!   ret              -         -        -        aux: extra index: count, then (value, location) pairs
 //!                                                imm != 0: a tail call. After everything a return does the
 //!                                                processor jumps instead: 1: to the symbol `info`, 2: to the
@@ -296,6 +300,7 @@ pub const Op = enum(u8) {
     umax,
     mask,
     blend,
+    bits,
     // control
     invoke,
 
