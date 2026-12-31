@@ -314,6 +314,7 @@ fn stopBlock(l: *Lower) Error!B {
 /// Calls a function of the library that does not come back; what it throws goes past this function.
 fn last(l: *Lower, name: []const u8, xs: []const V) Error!void {
     l.nothrow = true;
+    @import("inline.sig").throws(l, none);
     return raise(l, name, xs);
 }
 /// Calls a function of the library that does not come back.

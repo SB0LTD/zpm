@@ -17,6 +17,7 @@ pub const Features = struct {
     avx2: bool = false,
     fma: bool = false,
     sse41: bool = false,
+    sse42: bool = false,
     bmi2: bool = false,
     popcnt: bool = false,
     lzcnt: bool = false,

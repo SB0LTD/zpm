@@ -37,6 +37,7 @@ const variadic_ = @import("variadic.sig");
 const atomics = @import("atomics.sig");
 const more_calls = @import("more_calls.sig");
 const wasm_calls = @import("wasm_calls.sig");
+const inline_ = @import("inline.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -281,7 +282,7 @@ pub fn compile(m: *Module, g: *Global, backend: anytype) Error!void {
     // First, since what a failed attempt has written is taken back.
     if (g.what == .function) try gen_coroutine.prepare(m, g, backend);
     const loc = if (g.decl != none) m.u.decl(g.decl).loc else 0;
-    const text = if (m.out) |w| w.end else 0;
+    var text = if (m.out) |w| w.end else 0;
     var insts: u32 = 32_000;
     while (insts > 4000 and sizeFor(insts) > m.mem.len) insts /= 2;
     var full = m.o.optimize;
@@ -289,6 +290,10 @@ pub fn compile(m: *Module, g: *Global, backend: anytype) Error!void {
         attempt(m, g, insts, full, backend) catch |e| {
             if (m.out) |w| w.end = text;
             switch (e) {
+                error.Again => {
+                    try inline_.summarize(m);
+                    if (m.out) |w| text = w.end;
+                },
                 error.Invalid => return error.Invalid,
                 error.NoSpace => {
                     if (insts >= 1 << 24 or sizeFor(2 * insts) > m.mem.len) return m.fail(loc, "the function '{s}' is too large for the memory of the compiler", nameOf(m, g));
@@ -312,7 +317,24 @@ fn nameOf(m: *Module, g: *const Global) base.Sym {
     return if (g.decl != none) m.u.decl(g.decl).name else m.u.symbols.find(g.link) orelse none;
 }
 
-fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Error!void {
+/// Lowers `g` only to see whether its callers want a copy.
+pub fn keepFunction(m: *Module, g: *Global) Error!void {
+    var insts: u32 = 16_000;
+    while (insts > 4000 and sizeFor(insts) > m.mem.len) insts /= 2;
+    attempt(m, g, insts, true, null) catch |e| switch (e) {
+        error.Again => unreachable,
+        else => |x| return x,
+    };
+}
+
+/// `backend` null: for `inline_.keep`. `Again`: there are functions to look at first.
+fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Error || error{Again})!void {
+    const keeping = @TypeOf(backend) == @TypeOf(null);
+    const inlines = full and m.inl.isOn() and g.what != .coroutine;
+    const later = m.inl.later;
+    m.inl.later = inlines;
+    defer m.inl.later = later;
+    m.inl.throwing.len = 0;
     m.blobs.len = 0;
     m.work.pos = 0;
     m.cleanups.len = 0;
@@ -377,12 +399,19 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
     try l.closeBlocks();
     if (l.dynamic) if (m.cpu) |c| if (c.has_base) try l.endStacks(c.end_stack);
     if (g.what == .coroutine) try gen_coroutine.move(&l, &s);
+    if (keeping) return inline_.keep(&l, &s);
+    if (inlines) {
+        if (try inline_.isMissing(&l)) return error.Again;
+        if (!l.volatile_locals) try inline_.run(&l, &s);
+    }
     if (full) {
         try opt.optimize(&f, &s, .{
-            .bytes = if (m.o.small or m.cpu != null) 0 else if (m.features.avx2) 32 else 16,
+            .bytes = if (m.o.small or !m.o.vectorize or m.cpu != null) 0 else if (m.features.avx2) 32 else 16,
             .mul32 = m.arch == .aarch64 or m.features.sse41,
             .small = m.arch == .aarch64 or m.features.avx2,
-            .tables = m.arch == .wasm32,
+            .tables = m.arch == .wasm32 or (m.cpu == null and m.o.jump_tables),
+            .masks = m.cpu == null,
+            .cmp64 = m.arch == .aarch64 or m.features.sse42,
         });
     } else {
         try opt.cfg.analyze(&f, &s);
@@ -390,6 +419,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         if (m.o.optimize or !m.o.debug_lines) try opt.mem2reg.run(&f, &s);
         _ = try opt.simplify.dce(&f, &s);
     }
+    if (inlines) try inline_.needLeft(&l);
     try backend.function(&l, &s);
 }
 
@@ -1519,6 +1549,7 @@ pub const Lower = struct {
     }
     pub fn rawCall(l: *Lower, sym: u32, target: V, args: []const [2]u32, o: Blob) Error![2]V {
         const guard = if (o.throws) try gen_unwind.guard(l) else null;
+        if (o.throws and guard == null) inline_.throws(l, sym);
         const n: u32 = @intCast(args.len);
         const info = try l.f.newExtra(ir.Call.words + 2 * n);
         var gp = o.gp;

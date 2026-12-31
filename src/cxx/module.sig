@@ -47,6 +47,7 @@ const gen_unwind = @import("gen_unwind.sig");
 const debug_ = @import("debug.sig");
 const cpu_ = @import("cpu.sig");
 const wasm_calls = @import("wasm_calls.sig");
+const inline_ = @import("inline.sig");
 
 const none = base.none;
 const Type = types.Type;
@@ -76,6 +77,11 @@ pub const Options = struct {
     hidden: bool = false,
     /// There is a C library that calls `main`.
     hosted: bool = true,
+    /// Without it only what says `always_inline` is copied to its callers.
+    inlining: bool = true,
+    vectorize: bool = true,
+    /// `switch` may jump through a table.
+    jump_tables: bool = true,
 };
 
 /// What `aux` of a symbol or of a call names.
@@ -173,6 +179,9 @@ pub const Global = struct {
     is_virtual: bool = false,
     this: mangle.Mangler.Adjust = .{},
     result: ?mangle.Mangler.Adjust = null,
+    /// inline.sig: its entry in `State.fns`; whether anybody has looked at it.
+    kept: u32 = none,
+    seen: bool = false,
 
     pub const Binding = enum { local, external, weak, once };
 
@@ -304,6 +313,9 @@ pub const Config = struct {
     /// What a debugger wants to know is written too.
     debug: ?debug_.Config = null,
     caps: Caps = .{},
+    /// For functions that are copied to where they are called; empty: none are. 64 MB is plenty,
+    /// and less only means fewer copies.
+    inlining: []align(16) u8 = &.{},
 };
 
 pub const Constant = struct { link: []const u8, bytes: []const u8, alignment: u32 };
@@ -371,6 +383,7 @@ pub const Module = struct {
     actions: base.List(gen_unwind.Action),
     chain: base.List(u32),
     work: base.Arena,
+    inl: inline_.State = .{},
 
     pub fn init(a: *base.Arena, p: *parser.Parser, c: Config) Error!Module {
         const t = p.u.target;
@@ -428,6 +441,7 @@ pub const Module = struct {
             .actions = try .init(a, k.locals),
             .chain = try .init(a, k.locals * 2),
             .work = .{ .mem = std.mem.sliceAsBytes(try a.take(u128, k.work / 16)) },
+            .inl = if (c.o.optimize) try .init(a, c.inlining, k.globals, k.syms, k.locals) else .{},
         };
     }
 
@@ -518,12 +532,12 @@ pub const Module = struct {
         }
     }
     pub fn symOf(m: *Module, g: *Global) Error!u32 {
-        try m.need(g);
+        if (!m.inl.later) try m.need(g);
         return m.symNamed(g.link, m.isIndirect(g));
     }
     /// The same for a call: the linker makes a jump where one is needed.
     pub fn calleeOf(m: *Module, g: *Global) Error!u32 {
-        try m.need(g);
+        if (!m.inl.later) try m.need(g);
         return m.symNamed(g.link, false);
     }
     pub fn need(m: *Module, g: *Global) Error!void {
@@ -531,7 +545,7 @@ pub const Module = struct {
         g.needed = true;
         if (g.defined and g.alias == null) _ = try m.queue.add(m.indexOf(g));
     }
-    fn indexOf(m: *const Module, g: *const Global) u32 {
+    pub fn indexOf(m: *const Module, g: *const Global) u32 {
         return @intCast((@intFromPtr(g) - @intFromPtr(m.globals.items.ptr)) / @sizeOf(Global));
     }
 

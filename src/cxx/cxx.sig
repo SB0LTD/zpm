@@ -30,6 +30,7 @@ pub const module = @import("module.sig");
 pub const vtable = @import("vtable.sig");
 pub const tables = @import("tables.sig");
 pub const lower = @import("lower.sig");
+pub const inlining = @import("inline.sig");
 pub const cpu = @import("cpu.sig");
 pub const arith = @import("arith.sig");
 pub const gen_expr = @import("gen_expr.sig");
