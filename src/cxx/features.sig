@@ -37,6 +37,8 @@ pub const Options = struct {
     /// With `standard` 11: `__STDC_VERSION__` is that of C99, or there is none, and functions that
     /// nobody declared and names without a type are int, as before C99.
     old: enum { no, c99, c90 } = .no,
+    /// `inline` as GNU C had it before C99 (-fgnu89-inline, and with C90).
+    gnu_inline: bool = false,
     /// Objective-C, alone or with C++.
     objc: bool = false,
     /// `^{ }`

@@ -2022,7 +2022,9 @@ pub fn flagsOf(p: *const Parser, s: *const Spec) unit.DeclFlags {
     f.weak = a.weak;
     f.used = a.used;
     // `extern inline` of C is a definition for everybody; `inline` alone may stand elsewhere too.
-    if (p.u.options.c and f.@"inline" and f.@"extern" and !a.gnu_inline) f.@"inline" = false;
+    // GNU C had it the other way round.
+    const gnu = a.gnu_inline or p.u.options.gnu_inline or p.u.options.old == .c90;
+    if (p.u.options.c and f.@"inline" and !f.static and f.@"extern" != gnu) f.@"inline" = false;
     f.deprecated = f.deprecated or a.deprecated;
     f.always_inline = a.always_inline;
     // Nobody puts it where its instructions are not allowed.
