@@ -17,6 +17,9 @@ pub const Target = struct {
     long_double: u8 = 0,
     /// PowerPC: a `long double` of 128 bits is IEEE's and not two of `double`.
     ieee_long_double: bool = false,
+    /// ARM, ARM64 and RISC-V with the highest byte first. The other processors that can do so have an
+    /// `Arch` of their own for it.
+    big: bool = false,
     /// PowerPC with 64 bits: the address of a function is that of a description of it.
     elfv1: bool = false,
     /// -fshort-wchar: wchar_t is an unsigned short.
@@ -96,7 +99,7 @@ pub const Target = struct {
     }
 
     pub fn isBig(t: Target) bool {
-        return t.arch.isBig();
+        return t.big or t.arch.isBig();
     }
     /// The assembler has an underscore in front of every name of C that the front end does not put
     /// there itself.
@@ -439,7 +442,9 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
             if (!win) try w.writeAll("#define __code_model_small__ 1\n");
         },
         .aarch64 => {
-            for ([_][]const u8{ "__aarch64__", "__AARCH64EL__", "__ARM_64BIT_STATE", "__ARM_ARCH_ISA_A64", "__ARM_NEON", "__ARM_FEATURE_FMA", "__ARM_FEATURE_IDIV", "__ARM_FEATURE_UNALIGNED", "__ARM_PCS_AAPCS64" }) |n| try defineInt(w, n, 1);
+            for ([_][]const u8{ "__aarch64__", "__ARM_64BIT_STATE", "__ARM_ARCH_ISA_A64", "__ARM_FEATURE_FMA", "__ARM_FEATURE_IDIV", "__ARM_FEATURE_UNALIGNED", "__ARM_PCS_AAPCS64" }) |n| try defineInt(w, n, 1);
+            // The order of the lanes would be another one: there are no intrinsics for vectors then.
+            for (if (t.big) [_][]const u8{ "__AARCH64EB__", "__ARM_BIG_ENDIAN" } else [_][]const u8{ "__AARCH64EL__", "__ARM_NEON" }) |n| try defineInt(w, n, 1);
             try w.writeAll("#define __ARM_ARCH 8\n#define __ARM_ARCH_PROFILE 'A'\n#define __ARM_FP 0xE\n#define __ARM_SIZEOF_MINIMAL_ENUM 4\n");
             try defineInt(w, "__ARM_SIZEOF_WCHAR_T", t.wcharSize());
             if (mac) try w.writeAll("#define __arm64 1\n#define __arm64__ 1\n#define __ARM64_ARCH_8__ 1\n");

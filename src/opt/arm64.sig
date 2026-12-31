@@ -75,9 +75,20 @@ pub fn generate(f: *Func, s: *Scratch, conf: Config, sink: anytype) !void {
         try softfloat.countBits(f);
     }
     if (conf.dynamic) try overalign.run(f, 16);
+    if (f.big) try wholeOnly(f);
     try select(f, s);
     const r = try ra.For(Target).run(f, s, conf);
     try run(f, s, conf, &r, sink);
+}
+
+/// With the highest byte first a register holds a vector's memory as one number: the first lane is the
+/// upper one. Whole vectors are right so, and what counts lanes is refused.
+fn wholeOnly(f: *const Func) Error!void {
+    for (f.insts[0..f.n]) |*i| switch (i.op) {
+        .extract, .lengthen, .bits, .machine => return error.Unsupported,
+        .bitcast => if (i.ty.isVec() != i.from.isVec()) return error.Unsupported,
+        else => {},
+    };
 }
 
 /// What the allocator asks.

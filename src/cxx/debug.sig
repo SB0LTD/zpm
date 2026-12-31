@@ -367,7 +367,7 @@ pub const Debug = struct {
             .version = d.c.version,
             .shapes = &d.shapes,
             .split = d.c.split,
-            .big = m.arch.isBig(),
+            .big = m.u.target.isBig(),
         };
     }
 

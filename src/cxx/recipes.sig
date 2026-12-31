@@ -29,6 +29,7 @@ pub fn of(u: *const unit.Unit, d: u32) ?[]const u8 {
 
 /// Whether there are registers, and instructions of a table here, for vectors.
 fn hasVectors(l: *const Lower) bool {
+    if (l.isBig()) return false;
     return switch (l.m.arch) {
         .aarch64 => !l.m.o.general_only,
         .wasm32, .wasm64, .arm, .thumb => l.m.cpu.?.vectors,
@@ -77,6 +78,7 @@ pub fn copy(l: *Lower, ty: Type, to: Ref, from: Ref, size: u64) Error!bool {
 
 /// The call `i` of the function `f` with the recipe `recipe`. `into`: where an object goes.
 pub fn call(l: *Lower, i: u32, f: u32, recipe: []const u8, list: u32, into: ?Ref) Error!Value {
+    if (l.isBig()) return l.no(i, "a function that is vector instructions is not supported with the highest byte first");
     return switch (l.m.arch) {
         .aarch64 => if (hasVectors(l)) callOf(opt.arm64.vector, l, i, f, recipe, list, into) else l.no(i, "a function that is vector instructions, and the target or the options allow only general registers"),
         .arm, .thumb => if (l.m.cpu.?.vectors) callOf(opt.arm32.vector, l, i, f, recipe, list, into) else l.no(i, "a function that is vector instructions needs a processor with NEON"),

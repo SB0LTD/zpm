@@ -144,6 +144,8 @@ fn halved(f: *const Func, list: []const Access) bool {
 }
 /// One vector type, and reads of single lanes of it.
 fn lanes(f: *const Func, list: []const Access) ?ir.Ty {
+    // The lanes have another order then.
+    if (f.big) return null;
     const ty = for (list) |a| {
         if (f.insts[a.v].ty.isVec()) break f.insts[a.v].ty;
     } else return null;

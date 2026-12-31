@@ -3,8 +3,8 @@
 //! the register allocator has to know, and the output as arm32_asm.sig's instructions.
 //! The order of the steps is that of arm64.sig.
 //!
-//! From ARMv6 on, and Thumb-2 (ARMv7, ARMv8-M mainline). Little-endian, and loads and stores of
-//! integers may be unaligned. The small processors that have no Thumb-2 (`Config.thumb1`) are in
+//! From ARMv6 on, and Thumb-2 (ARMv7, ARMv8-M mainline). Loads and stores of integers may be
+//! unaligned. With the highest byte first (`Func.big`) there is no NEON. The small processors that have no Thumb-2 (`Config.thumb1`) are in
 //! arm32_thumb1.sig from the selection on.
 
 const std = @import("std");
@@ -151,7 +151,7 @@ pub fn narrow(f: *Func, s: *Scratch, conf: Config) Error!void {
     if (conf.thumb1) {
         if (!conf.thumb or conf.fpu != .none) return error.Unsupported;
     } else if (conf.thumb and !conf.v7) return error.Unsupported;
-    if (conf.neon and conf.fpu != .double) return error.Unsupported;
+    if (conf.neon and (conf.fpu != .double or f.big)) return error.Unsupported;
     if (conf.fpu != .double) try softfloat.run(f, conf.soft orelse return error.Unsupported);
     try places(f);
     try split64.run(f, s);
@@ -170,6 +170,12 @@ fn inGeneral(loc: u32) bool {
     return @as(Loc, @bitCast(loc)).kind == .gp;
 }
 
+/// Where the lower and the upper half of a double are whose first register is `loc`: as in memory.
+fn halvesAt(f: *const Func, loc: u32) Error![2]u32 {
+    const next = try split64.upper(loc);
+    return if (f.big) .{ next, loc } else .{ loc, next };
+}
+
 /// `Loc.sse(32 + k)` is the register s`k`. Values have whole d registers here, so what shares
 /// one is packed into it; and floats in general registers become integers.
 fn places(f: *Func) Error!void {
@@ -183,12 +189,13 @@ fn places(f: *Func) Error!void {
                 if (i.ty != .f32) return error.Unsupported;
                 at[k] = v;
             } else if (inGeneral(i.aux)) {
-                const lo = try f.make(.{ .op = .param, .ty = .i32, .aux = i.aux });
+                const two: [2]u32 = if (i.ty == .f32) .{ i.aux, none } else try halvesAt(f, i.aux);
+                const lo = try f.make(.{ .op = .param, .ty = .i32, .aux = two[0] });
                 f.linkFirst(0, lo);
                 if (i.ty == .f32) {
                     turn(f, v, .{ .op = .bitcast, .ty = .f32, .from = .i32, .a = lo });
                 } else {
-                    const hi = try f.make(.{ .op = .param, .ty = .i32, .aux = try split64.upper(i.aux) });
+                    const hi = try f.make(.{ .op = .param, .ty = .i32, .aux = two[1] });
                     f.linkFirst(0, hi);
                     turn(f, v, .{ .op = .pack, .ty = .f64, .from = .i32, .a = lo, .b = hi });
                 }
@@ -261,9 +268,11 @@ fn sent(f: *Func, v: V, old: []const u32, new: []u32) Error!u32 {
             if (ty == .f32) {
                 y = try f.before(v, .{ .op = .bitcast, .ty = .i32, .from = .f32, .a = x });
             } else {
+                const two = try halvesAt(f, loc);
                 y = try f.before(v, .{ .op = .unpack, .ty = .i32, .from = .f64, .a = x, .imm = 0 });
+                to = two[0];
                 new[2 * n] = try f.before(v, .{ .op = .unpack, .ty = .i32, .from = .f64, .a = x, .imm = 1 });
-                new[2 * n + 1] = try split64.upper(loc);
+                new[2 * n + 1] = two[1];
                 n += 1;
             }
         }
@@ -307,7 +316,7 @@ fn got(f: *Func, v: V) Error!void {
         f.linkAfter(v, x);
         return rename(f, v, x, none);
     }
-    c.ret[1] = try split64.upper(c.ret[0]);
+    c.ret = try halvesAt(f, c.ret[0]);
     const hi = try f.make(.{ .op = .callres, .ty = .i32, .a = v, .loc = loc });
     f.linkAfter(v, hi);
     const x = try f.make(.{ .op = .pack, .ty = .f64, .from = .i32, .a = v, .b = hi, .loc = loc });

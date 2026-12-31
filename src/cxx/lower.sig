@@ -460,7 +460,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
     l.no_coverage = asked.no_coverage;
     f.ptr = l.ptr;
     f.apart = false;
-    f.big = m.arch.isBig();
+    f.big = m.u.target.isBig();
     var halves: ir.Halves = .{};
     // A division takes as long as an addition there, and a multiplication for it more instructions.
     f.cheap_div = m.arch.isBpf();
@@ -547,14 +547,16 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
         if (!l.volatile_locals) try inline_.run(&l, &s);
     }
     if (full) {
+        // The lanes of ARM64's vectors stand in another order in memory then.
+        const lanes = m.arch == .aarch64 and !f.big;
         if (x86_vectors.on(&l)) try opt.x86_lower.elements(&f, &s, m.x86, m.arch == .x86_64);
         try opt.optimize(&f, &s, .{
-            .bytes = if (m.o.small or m.o.general_only or !m.o.vectorize or m.cpu != null) 0 else if (m.features.avx2) 32 else 16,
-            .mul32 = !m.o.general_only and (m.arch == .aarch64 or m.features.sse41),
-            .small = !m.o.general_only and (m.arch == .aarch64 or m.features.avx2),
+            .bytes = if (f.big or m.o.small or m.o.general_only or !m.o.vectorize or m.cpu != null) 0 else if (m.features.avx2) 32 else 16,
+            .mul32 = !m.o.general_only and (lanes or m.features.sse41),
+            .small = !m.o.general_only and (lanes or m.features.avx2),
             .tables = m.arch.isWasm() or (m.cpu == null and m.o.jump_tables),
-            .masks = m.cpu == null and !m.o.general_only,
-            .cmp64 = m.arch == .aarch64 or m.features.sse42,
+            .masks = m.cpu == null and !m.o.general_only and !f.big,
+            .cmp64 = lanes or m.features.sse42,
             .unaligned = m.cpu == null and !m.o.strict_align,
             .widen = m.cpu == null,
             .dot = m.arch == .x86_64 and !m.o.general_only,
@@ -861,7 +863,7 @@ pub const Lower = struct {
         return at(r, n * l.word());
     }
     pub fn isBig(l: *const Lower) bool {
-        return l.m.arch.isBig();
+        return l.u.target.isBig();
     }
     /// There are integers of 64 bits, whatever an address has.
     pub fn hasEights(l: *const Lower) bool {
@@ -1657,6 +1659,7 @@ pub const Lower = struct {
         }
         if (l.m.arch != .loongarch64) {
             var x: cabi.State = .init(l.abi, variadic);
+            x.big = l.isBig();
             x.avx = l.m.features.avx;
             x.soft = l.m.o.soft;
             return x;
@@ -1789,7 +1792,7 @@ pub const Lower = struct {
         // As wide as `call` makes it.
         const wide = if (l.m.cpu) |c| c.extends else false;
         const size: u32 = if (!n.isInt() or n.size() > 4 or l.m.arch == .avr or l.abi == .apple_arm64) n.size() else if (wide) 8 else 4;
-        const back = if (l.isBig() and size < l.word()) cabi.State.inset(l.abi, t) else 0;
+        const back = if (l.isBig()) insetOf(l.abi, t, size) else 0;
         const slot = try l.marked(try l.newSlot(8, @max(8, t.alignment)), ty);
         const v = try l.add(.{ .op = .param, .ty = n, .aux = Loc.stack(off + back) });
         try l.store(n, try l.slotRef(slot), v, false);
@@ -1818,6 +1821,11 @@ pub const Lower = struct {
             1, 2, 4 => .plain,
             else => .low,
         };
+    }
+    /// By how much a number of `size` bytes, which may be wider than the argument `t` it is made of, stands
+    /// behind the beginning of its word on the stack.
+    fn insetOf(abi: cabi.Abi, t: cabi.Type, size: u32) u32 {
+        return if (cabi.State.inset(abi, t) == 0) 0 else abi.word() -| size;
     }
     fn shifted(loc: u32, by: u32) u32 {
         const x: Loc = @bitCast(loc);
@@ -1908,8 +1916,8 @@ pub const Lower = struct {
             .pair => |p| {
                 if (part.size == 16) {
                     const t = try l.temp(16, 16);
-                    try l.store(.i64, t, p[0], false);
-                    try l.store(.i64, at(t, 8), p[1], false);
+                    try l.store(.i64, at(t, if (l.isBig()) 8 else 0), p[0], false);
+                    try l.store(.i64, at(t, if (l.isBig()) 0 else 8), p[1], false);
                     return l.load(.v2i64, t, false);
                 }
                 if (part.size != 8) {
@@ -2102,8 +2110,7 @@ pub const Lower = struct {
                         .v => |x| {
                             // Apple packs small arguments: exactly their bytes. Elsewhere all of the word is ours.
                             const v = if (l.abi != .apple_arm64) try l.widened(x, a.ty == null or l.isSigned(a.ty.?)) else x;
-                            const narrow = l.isBig() and l.f.typeOf(v).size() < w;
-                            _ = try list.add(.{ v, Loc.stack(off + if (narrow) cabi.State.inset(l.abi, a.t) else 0) });
+                            _ = try list.add(.{ v, Loc.stack(off + if (l.isBig()) insetOf(l.abi, a.t, l.f.typeOf(v).size()) else 0) });
                         },
                         .pair => |x| {
                             const big = l.isBig();
@@ -2219,9 +2226,11 @@ pub const Lower = struct {
         var o = o0;
         o.ret[0] = .{ .ty = .v2i64, .loc = Loc.sse(0) };
         const join = switch (size) {
-            4 => "\tins v0.s[1], v1.s[0]\n\tins v0.s[2], v2.s[0]\n\tins v0.s[3], v3.s[0]\n",
+            // The first one is at the end of the register that is the beginning of the memory.
+            4 => if (l.isBig()) "\tins v0.s[3], v0.s[0]\n\tins v0.s[2], v1.s[0]\n\tins v0.s[1], v2.s[0]\n\tins v0.s[0], v3.s[0]\n" else "\tins v0.s[1], v1.s[0]\n\tins v0.s[2], v2.s[0]\n\tins v0.s[3], v3.s[0]\n",
             8 => blk: {
                 o.ret[1] = .{ .ty = .v2i64, .loc = Loc.sse(1) };
+                if (l.isBig()) break :blk "\tins v0.d[1], v0.d[0]\n\tins v0.d[0], v1.d[0]\n\tins v2.d[1], v2.d[0]\n\tins v2.d[0], v3.d[0]\n\tmov v1.16b, v2.16b\n";
                 break :blk "\tins v0.d[1], v1.d[0]\n\tins v2.d[1], v3.d[0]\n\tmov v1.16b, v2.16b\n";
             },
             // Another function gives x19 back; nothing else may be in it.
@@ -2267,7 +2276,10 @@ pub const Lower = struct {
             try l.copy(dst, t, rt.size);
             return .{ .at = dst };
         }
-        _ = try l.blob(try l.format("{s}\tvstmia r4, {{d0-d{d}}}\n", .{ jump, (rt.size + 7) / 8 - 1 }), list.slice(), o);
+        // Two of them in one double register would change places.
+        if (l.isBig() and r.parts[0].size == 4) {
+            _ = try l.blob(try l.format("{s}\tvstmia r4, {{s0-s{d}}}\n", .{ jump, rt.size / 4 - 1 }), list.slice(), o);
+        } else _ = try l.blob(try l.format("{s}\tvstmia r4, {{d0-d{d}}}\n", .{ jump, (rt.size + 7) / 8 - 1 }), list.slice(), o);
         try l.copy(dst, t, rt.size);
         return .{ .at = dst };
     }

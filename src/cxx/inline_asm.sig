@@ -730,8 +730,8 @@ fn plainBits(l: *Lower, it: *const Item, v: Value, is_vector: bool, ty: Ty) lowe
         },
         .pair => |p| {
             const t = try l.temp(16, 16);
-            try l.store(.i64, t, p[0], false);
-            try l.store(.i64, at(t, 8), p[1], false);
+            try l.store(.i64, at(t, if (l.isBig()) 8 else 0), p[0], false);
+            try l.store(.i64, at(t, if (l.isBig()) 0 else 8), p[1], false);
             return l.load(.v2i64, t, false);
         },
     }
@@ -1372,6 +1372,7 @@ fn expanded(l: *Lower, loc: u32, template: []const u8, ops: []const expansion.Op
     const text = expansion.expand(template, ops, .{
         .target = .{
             .arch = more.archOf(l.m.arch) orelse return error.Unsupported,
+            .big = l.u.target.big,
             .format = switch (l.m.format) {
                 .elf => .elf,
                 .coff => .coff,
