@@ -215,10 +215,10 @@ pub fn save(l: *Lower, s: *const cabi.State) lower.Error!void {
                 const v = try l.add(.{ .op = .param, .ty = .i32, .aux = Loc.gp(@intCast(3 + k)) });
                 try l.store(.i32, at(try l.slotRef(l.va.area), @intCast(4 * k)), v, true);
             }
-            for (@min(8, s.sse)..8) |k| {
+            if (!l.m.o.general_only) for (@min(8, s.sse)..8) |k| {
                 const v = try l.add(.{ .op = .param, .ty = .f64, .aux = Loc.sse(@intCast(1 + k)) });
                 try l.store(.f64, at(try l.slotRef(l.va.area), @intCast(32 + 8 * k)), v, true);
-            }
+            };
             return;
         },
         // The prologue stores all of them: r2 to r6 and the floats 16 and 128 bytes above `frame`.
