@@ -2199,7 +2199,8 @@ pub fn instruction(a: *Asm, w: []const u8, l: *Lex) Error!void {
 pub fn mark(a: *Asm) Error!void {
     const want: u8 = if (!a.arm.code) 'd' else if (a.arm.thumb) 't' else 'a';
     const c = a.chains.at(a.cur);
-    if (c.map == want or a.loose or !a.elf() or !a.isCode(a.section())) return;
+    // Inline assembly needs them only where instructions and data have different orders of bytes.
+    if (c.map == want or (a.loose and !a.target.isBig()) or !a.elf() or !a.isCode(a.section())) return;
     c.map = want;
     const f = try a.dataFrag();
     const i = try a.symbols.add(&a.arena, .{ .name = switch (want) {
