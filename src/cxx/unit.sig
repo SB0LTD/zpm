@@ -196,6 +196,8 @@ pub const Func = struct {
     reading: bool = false,
     /// The body's result is not known yet: `auto`.
     deduce_result: bool = false,
+    /// `auto` or `decltype_auto` when that was written for the result: a part of the names of Visual C++.
+    auto_result: types.Kind = .void,
     /// Parameters: declarations, `nparams` from `params` in `extra`.
     params: u32 = 0,
     nparams: u32 = 0,
@@ -314,6 +316,18 @@ pub const Class = struct {
     /// Where its virtual bases are: triples (class, offset low, high) in `extra`, in the order of layout.
     vbases: u32 = 0,
     nvbases: u32 = 0,
+    // Of Visual C++, ms_layout.sig: the alignment that was asked for, and the other one; where the
+    // pointer to the table of virtual bases is, or none, and whether a base has it already; whether an
+    // empty object is at the end or the start; which virtual bases have a vtordisp, by a bit.
+    required_align: u32 = 0,
+    ms_align: u32 = 1,
+    vbptr: u32 = none,
+    own_vbptr: bool = false,
+    ends_empty: bool = false,
+    leads_empty: bool = false,
+    vtordisps: u64 = 0,
+    /// A pointer to a member was needed before the class was known.
+    unspecified: bool = false,
     /// Of a lambda: the number in its scope, its call operator, captures.
     number: u32 = 0,
     call: u32 = none,
@@ -656,6 +670,8 @@ pub const Unit = struct {
     pack_uses: u32 = 0,
     unasked: u32 = 0,
     unsure: u32 = 0,
+    /// Of all tokens, once it was needed: ms_mangle.sig.
+    file_hash: u32 = 0,
     /// What `va_list` is; variadic.sig.
     va_list: Type = types.no_type,
 

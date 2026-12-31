@@ -611,6 +611,8 @@ pub const Types = struct {
                 return .{ .size = z.size, .alignment = z.alignment };
             },
             .member_ptr => {
+                // The class decides: layout.sizeOf.
+                if (s.target.msvc()) return null;
                 const w = s.target.word();
                 return .{ .size = if (s.kind(s.node(t).a) == .func) 2 * w else w, .alignment = @min(w, s.target.plainAlign()) };
             },

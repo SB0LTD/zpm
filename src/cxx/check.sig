@@ -2175,6 +2175,7 @@ pub fn setResult(p: *Parser, f: u32, r: Type) Error!void {
     if (x.deduce_result) {
         if (u.types.kind(r) == .void and u.types.kind(now) != .auto and u.types.kind(now) != .decltype_auto) return p.failAt(u.decl(f).loc, "'{s}' returns nothing", u.decl(f).name);
         x.deduce_result = false;
+        x.auto_result = if (u.types.kind(now) == .decltype_auto) .decltype_auto else .auto;
         // Remembered for the next `return`: it must give the same.
         u.decl(f).ty = try u.types.func(r, u.types.params_of(ty), u.types.funcInfo(ty));
     }

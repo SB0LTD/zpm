@@ -1396,9 +1396,14 @@ fn enumerators(p: *Parser, d: u32, scoped: bool) Error!void {
         if (!p.eat(.comma)) break;
     }
     try p.expect(.r_brace);
-    if (fixed == null) x.a = (holder(p, low, high) orelse return p.failAt(x.loc, "no integer type holds all values of '{s}'", x.name)).raw();
+    // For Visual C++ it is always int, and larger values lose their upper bits.
+    const is_int = fixed == null and u.target.msvc();
+    if (is_int) x.a = Type.basic(.int).raw() else if (fixed == null) x.a = (holder(p, low, high) orelse return p.failAt(x.loc, "no integer type holds all values of '{s}'", x.name)).raw();
     var e = u.scope(x.inner).first;
-    while (e != none) : (e = u.decl(e).sibling) u.decl(e).ty = x.ty;
+    while (e != none) : (e = u.decl(e).sibling) {
+        u.decl(e).ty = x.ty;
+        if (is_int) u.decl(e).b = if (u.decl(e).a >> 31 != 0) ~@as(u32, 0) else 0;
+    }
 }
 
 fn fits(p: *const Parser, v: i128, t: Type) bool {

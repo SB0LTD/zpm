@@ -1134,6 +1134,8 @@ fn argFromObject(p: *Parser, e: u32, ty: Type, where: u32) Error!Arg {
     const old = u.named(Unit.global, name);
     if (old != none) return .{ .kind = .address, .ty = ty, .x = old };
     u.decl(d).name = name;
+    // The names of Visual C++ would have more around it.
+    if (u.target.msvc()) u.decl(d).asm_name = name;
     try u.makeVisible(Unit.global, name, d);
     return .{ .kind = .address, .ty = ty, .x = d };
 }
