@@ -482,6 +482,15 @@ pub fn defrangeRegisterRel(o: *Out, reg: u16, offset: i32, range: Range) Error!v
     try range.write(o);
     try endSymbol(o, r);
 }
+/// The part of the variable at `offset_in_variable` is in memory there.
+pub fn defrangeRegisterRelPart(o: *Out, reg: u16, offset_in_variable: u12, offset: i32, range: Range) Error!void {
+    const r = try begin(o, S.defrange_register_rel);
+    try o.u16_(reg);
+    try o.u16_(@as(u16, offset_in_variable) << 4 | 1);
+    try o.int(i32, offset);
+    try range.write(o);
+    try endSymbol(o, r);
+}
 pub fn defrangeFramePointerRel(o: *Out, offset: i32, range: Range) Error!void {
     const r = try begin(o, S.defrange_framepointer_rel);
     try o.int(i32, offset);

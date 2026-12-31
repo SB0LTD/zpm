@@ -248,8 +248,9 @@ pub fn interpretWith(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32,
 /// nor repeats: written down while the function runs as written, and compared while its machine code
 /// runs with what a debugger would find there.
 pub const Log = struct {
-    /// The slots of all calls, one after the other.
+    /// The slots of all calls, one after the other, each with the values of `said` behind.
     data: []u8,
+    said: []const opt.variables.Said = &.{},
     /// Bytes for one call, and where each slot begins in them.
     size: usize = 0,
     at: []const i64 = &.{},
@@ -263,11 +264,14 @@ pub const Log = struct {
 
     const first = base + 1024;
 
-    fn write(g: *Log, m: *Mem, at: []const i64, end: i64) void {
+    fn write(g: *Log, m: *Mem, at: []const i64, end: i64, val: []const Val) void {
         g.at = at;
-        g.size = @intCast(end - first);
+        const slots: usize = @intCast(end - first);
+        g.size = slots + 8 * g.said.len;
         if ((g.calls + 1) * g.size > g.data.len) return;
-        @memcpy(g.data[g.calls * g.size ..][0..g.size], m.b[1024..][0..g.size]);
+        const to = g.data[g.calls * g.size ..][0..g.size];
+        @memcpy(to[0..slots], m.b[1024..][0..slots]);
+        for (g.said, 0..) |y, k| to[slots + 8 * k ..][0..8].* = @bitCast(val[y.value][0]);
         g.calls += 1;
     }
     /// `pc`: the call; `slots`: the address of the frame's slots. `r`: the registers by DWARF's number.
@@ -288,7 +292,11 @@ pub const Log = struct {
                 .address => continue,
             };
             const n = @min(x.size, 8);
-            const want = now[@intCast(g.at[x.slot] - first + x.off)..][0..n];
+            const begin: usize = if (x.slot >= opt.variables.no_memory)
+                g.size - 8 * g.said.len + 8 * (x.slot - opt.variables.no_memory) + x.off
+            else
+                @intCast(g.at[x.slot] - first + x.off);
+            const want = now[begin..][0..n];
             if (!std.mem.eql(u8, want, std.mem.asBytes(&have)[0..n])) {
                 std.debug.print("call {d} at {d}: slot {d}+{d} is {x}, not {x} as {any} says\n", .{ g.seen, pc, x.slot, x.off, want, std.mem.asBytes(&have)[0..n], x.place });
                 return error.WrongPlace;
@@ -385,7 +393,7 @@ pub fn interpretLogged(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u3
                     if (i.op == .cas and mask(c, i.ty)[0] == r[0]) try m.store(at, i.ty, y);
                 },
                 .call => {
-                    if (log) |g| g.write(m, soff, top);
+                    if (log) |g| g.write(m, soff, top, val);
                     const ar = f.args(v);
                     if (library) |lib| {
                         var words: [16]u32 = undefined;
@@ -1893,7 +1901,23 @@ fn followed(mem: []align(16) u8, seed: u64, arm: bool) !u32 {
         var g: Gen = .{ .f = f, .r = r, .big = seed % 3 == 0, .arm = arm };
         try g.run();
         try opt.cfg.analyze(f, &s);
+        // Values that have a name but never were in memory.
+        const said = try s.take(opt.variables.Said, 32);
+        var ns: u32 = 0;
+        for (0..200) |_| {
+            const v = r.uintLessThan(u32, f.n);
+            const i = &f.insts[v];
+            if (ns == said.len) break;
+            if (i.block == none or f.blocks[i.block].order == none or !f.typeOf(v).isInt()) continue;
+            switch (i.op) {
+                .load, .add, .sub, .mul, .@"and", .xor, .icmp, .zext, .call, .param => {},
+                else => continue,
+            }
+            said[ns] = .{ .slot = opt.variables.no_memory + ns, .off = 0, .size = f.typeOf(v).size(), .at = v, .behind = true, .value = v };
+            ns += 1;
+        }
         if (k == 0) {
+            log.said = said[0..ns];
             in = .{ @bitCast(base), r.int(u32), r.int(u64), r.int(u8), @as(u32, @bitCast(@as(f32, 2.5))), @bitCast(@as(f64, -7)), r.int(u64), r.int(u32) };
             _ = interpretLogged(f, &s, in, 400_000, arm, null, &log) catch |e| switch (e) {
                 error.TooLong, error.Trap => return 0,
@@ -1906,6 +1930,7 @@ fn followed(mem: []align(16) u8, seed: u64, arm: bool) !u32 {
         } else {
             f.vars.wanted = true;
             for (g.locals[0..g.nl], 1..) |l, n| f.slots[l.slot].name = @intCast(n);
+            f.vars.said = said[0..ns];
         }
         try opt.optimize(f, &s, .{ .bytes = 16, .mul32 = true, .small = arm, .masks = true, .cmp64 = arm });
         const labels = try s.fill(u32, 4000, none);

@@ -1541,7 +1541,13 @@ pub const Words = struct {
     /// Where the source position changes; room for one per word is enough. Empty: not wanted.
     lines: []Line = &.{},
     nl: usize = 0,
+    /// The points of `Func.vars`, whose number is known only when they come; for more than there is
+    /// room for `np` goes on counting.
+    points: []Point = &.{},
+    np: usize = 0,
 
+    /// In front of the word `at`; `less`: one byte before.
+    pub const Point = struct { at: u32, less: bool };
     pub const Line = struct { at: u32, loc: u32 };
     pub const Jump = struct { at: u32, m: M };
     pub const Ref = struct { at: u32, m: M };
@@ -1553,6 +1559,10 @@ pub const Words = struct {
     }
     pub fn label(p: *Words, b: B) Error!void {
         p.labels[b] = p.n;
+    }
+    pub fn point(p: *Words, n: u32, less: bool) Error!void {
+        if (n < p.points.len) p.points[n] = .{ .at = p.n, .less = less };
+        p.np = n + 1;
     }
     fn line(p: *Words, loc: u32) Error!void {
         if (p.lines.len == 0 or loc == 0) return;

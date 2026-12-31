@@ -8,6 +8,9 @@
 //! else of this, so the code is the same with it and without. When the registers are known, `locate`
 //! asks for each instruction in the code whether the values of its place are somewhere.
 //!
+//! A variable that never had memory has a number from `no_memory` on instead of a slot, and the front
+//! end says in `Vars.said` which values it has from where on.
+//!
 //! What is not certain is left out: a debugger then says that the variable is optimized out.
 
 const std = @import("std");
@@ -23,6 +26,14 @@ const none = ir.none;
 /// `size` bytes of the slot from `off` on have the value `value` for all code whose number is
 /// `start` or greater and less than `end`.
 pub const Track = struct { slot: u32, off: u32, size: u32, start: u32, end: u32, value: V };
+
+/// Where the numbers of variables without a slot begin.
+pub const no_memory: u32 = 1 << 31;
+
+/// `size` bytes of a variable without a slot have the value `value` from the instruction `at` on, or
+/// with `behind` from the next one on, in all code that is reached only through it. The value has to
+/// be made before. `size` 0: that is not so any more.
+pub const Said = struct { slot: u32, off: u32, size: u32, at: V, behind: bool, value: V };
 
 /// `size` bytes of the slot from `off` on are at `place` from the point `start` to the point `end`:
 /// indices into `Vars.points`, which are told to the sink with `point`.
@@ -55,6 +66,7 @@ pub const Vars = struct {
     on: bool = false,
     /// mem2reg has been there; what it does later is not followed.
     done: bool = false,
+    said: []Said = &.{},
     places: []u32 = &.{},
     /// By block: the numbers of the first and of the last instruction.
     ends: [][2]u32 = &.{},
@@ -86,16 +98,16 @@ pub fn begin(f: *Func, s: *Scratch) void {
     const named = for (f.slots[0..f.ns]) |*slot| {
         if (slot.name != 0) break true;
     } else false;
-    if (!named) return;
+    if (!named and x.said.len == 0) return;
     var n: usize = 0;
     for (f.rpo[0..f.nr]) |b| {
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) n += 1;
     }
-    const need = (f.insts.len + n + 2 * @as(usize, f.nb)) * 4 + (2 * n + 64) * @sizeOf(Track) + 64;
+    const need = (f.insts.len + n + 3 * @as(usize, f.nb)) * 4 + (2 * n + 4 * x.said.len + 64) * @sizeOf(Track) + 64;
     if (need > (s.mem.len - s.pos) / 8) return;
     const mark = s.pos;
-    take(f, s, n) catch {
+    const under = take(f, s, n) catch {
         s.pos = mark;
         return;
     };
@@ -112,13 +124,73 @@ pub fn begin(f: *Func, s: *Scratch) void {
     }
     x.on = true;
     x.done = false;
+    say(f, under);
 }
-fn take(f: *Func, s: *Scratch, n: usize) Error!void {
+/// Tracks for what the front end has said.
+fn say(f: *Func, under: []u32) void {
+    const x = &f.vars;
+    var fuel: usize = (1 << 18) + 64 * @as(usize, f.nr);
+    for (x.said, 1..) |*y, n| {
+        if (y.size == 0) continue;
+        const i = &f.insts[y.at];
+        const v = &f.insts[y.value];
+        if (i.op == .nop or v.op == .nop) continue;
+        const b = i.block;
+        // Code that nobody reaches.
+        if (x.ends[b][1] == 0 or x.ends[v.block][1] == 0) continue;
+        const after = f.rpo[f.blocks[b].order + 1 .. f.nr];
+        if (after.len >= fuel) return;
+        fuel -= after.len + 1;
+        under[b] = @intCast(n);
+        var start = i.loc + @intFromBool(y.behind);
+        var end = x.ends[b][1] + 1;
+        for (after) |c| {
+            if (under[f.blocks[c].idom] != n) continue;
+            under[c] = @intCast(n);
+            if (x.ends[c][0] != end) {
+                track(f, y.slot, y.off, y.size, start, end, y.value);
+                start = x.ends[c][0];
+            }
+            end = x.ends[c][1] + 1;
+        }
+        track(f, y.slot, y.off, y.size, start, end, y.value);
+    }
+}
+
+/// Of loops.rotate, which makes a second copy of a loop's header `h`: `load` is what other code gets
+/// for the header's value `x` now.
+pub fn moved(f: *Func, x: V, load: V) void {
+    const b = f.insts[load].block;
+    for (f.vars.said) |*y| {
+        if (y.value != x or y.size == 0) continue;
+        const a = f.insts[y.at].block;
+        if (a != b) {
+            if (!f.dominates(a, b)) continue;
+        } else if (y.behind or f.insts[load].next != y.at) {
+            var v = f.insts[load].prev;
+            var steps: u32 = 0;
+            while (v != none and v != y.at and steps < 200) : (steps += 1) v = f.insts[v].prev;
+            if (v != y.at) continue;
+        }
+        y.at = load;
+        y.behind = true;
+        y.value = load;
+    }
+}
+/// Afterwards: either copy of the header may have made the value last.
+pub fn rotated(f: *Func, h: B) void {
+    for (f.vars.said) |*y| {
+        if (y.size != 0 and f.insts[y.value].block == h and f.insts[y.at].block != h) y.size = 0;
+    }
+}
+
+fn take(f: *Func, s: *Scratch, n: usize) Error![]u32 {
     const x = &f.vars;
     x.places = try s.take(u32, n);
-    x.ends = try s.take([2]u32, f.nb);
-    x.tracks = try s.take(Track, 2 * n + 64);
+    x.ends = try s.fill([2]u32, f.nb, .{ 0, 0 });
+    x.tracks = try s.take(Track, 2 * n + 4 * x.said.len + 64);
     x.became = try s.fill(V, f.insts.len, none);
+    return s.fill(u32, f.nb, 0);
 }
 
 /// Whether mem2reg writes down what it does with this slot.
