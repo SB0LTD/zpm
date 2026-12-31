@@ -9,6 +9,7 @@ const std = @import("std");
 const base = @import("base.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const Special = @import("special.sig").Special;
 
 const none = base.none;
 const Unit = unit.Unit;
@@ -101,6 +102,10 @@ pub const Speller = struct {
             .bitint => {
                 if (n.flags.by_expr) return s.unknown();
                 return s.w.print("{s}_BitInt({d})", .{ if (n.flags.unsigned) "unsigned " else "", n.b });
+            },
+            .special => {
+                var buf: [40]u8 = undefined;
+                return s.put(Special.of(n.b).name(&buf));
             },
             .param => return s.parameter(n.b >> 16, n.b & 0xffff),
             .template_id => {

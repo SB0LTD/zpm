@@ -1384,6 +1384,9 @@ pub fn refusedWith(names: []const u8, src: []const u8, part: []const u8) !void {
 pub fn refused(src: []const u8, part: []const u8) !void {
     return refusedAt(src, part, settings[0]);
 }
+pub fn refusedOn(arch: target.Target.Arch, src: []const u8, part: []const u8) !void {
+    return refusedAt(src, part, .{ .t = .{ .arch = arch }, .optimize = false });
+}
 fn refusedAt(src: []const u8, part: []const u8, s: Setting) !void {
     errdefer std.debug.print("the source:\n{s}\n", .{src});
     const x = &outcome;

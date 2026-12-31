@@ -1821,6 +1821,7 @@ pub fn translationUnit(p: *Parser) Error!void {
     if (p.u.options.c) p.c_linkage = true;
     try variadic.declare(p);
     if (p.u.options.objc) try objc.declare(p.u);
+    try @import("special.sig").declare(p.u);
     // Clang knows these two without a header.
     if (p.u.target.hasInt128()) for ([_][]const u8{ "__int128_t", "__uint128_t" }, [_]types.Kind{ .int128, .uint128 }) |text, k| {
         const name = p.u.symbols.find(text) orelse continue;

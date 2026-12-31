@@ -16,6 +16,7 @@
 //!   complex       element
 //!   atomic        value
 //!   bitint        -               bits           flag unsigned; by_expr (b: node)
+//!   special       -               a `Special`    a type of the processor: special.sig
 //!   param         -               depth << 16 | index    flag pack
 //!   template_id   -               template       hi: arguments
 //!   member_of     qualifier       name           hi: arguments or none
@@ -26,6 +27,7 @@
 const std = @import("std");
 const base = @import("base.sig");
 const Target = @import("target.sig").Target;
+const Special = @import("special.sig").Special;
 
 const none = base.none;
 const Error = base.Error;
@@ -82,6 +84,7 @@ pub const Kind = enum(u8) {
     complex,
     atomic,
     bitint,
+    special,
 
     param,
     template_id,
@@ -149,7 +152,8 @@ pub const Flags = packed struct(u8) {
 /// or on Windows `__thiscall` for member functions without `...`.
 ///
 /// Those behind `vectorcall` are attributes: the way of Windows on x86-64 elsewhere and the other
-/// way round, the first arguments in eax, edx and ecx on 32-bit x86, floats in general registers on ARM.
+/// way round, the first arguments in eax, edx and ecx on 32-bit x86, floats in general registers on ARM,
+/// more registers that keep their values on ARM64.
 pub const Convention = enum(u8) {
     usual,
     cdecl,
@@ -163,6 +167,9 @@ pub const Convention = enum(u8) {
     regparm2,
     regparm3,
     aapcs,
+    /// ARM64: the function keeps more registers than others. For its caller it is like any other.
+    vector_pcs,
+    sve_pcs,
 
     /// The whole function is made for another ABI, not only its calls.
     pub fn isForeign(c: Convention) bool {
@@ -407,6 +414,9 @@ pub const Types = struct {
     pub fn bitIntByExpr(s: *Types, expr: u32, unsigned: bool, open_pack: bool) Error!Type {
         return s.intern(.{ .kind = .bitint, .flags = .{ .unsigned = unsigned, .by_expr = true }, .b = expr, .dependent = true, .open_pack = open_pack });
     }
+    pub fn special(s: *Types, x: Special) Error!Type {
+        return s.intern(.{ .kind = .special, .b = x.raw() });
+    }
     pub fn record(s: *Types, decl: u32) Error!Type {
         return s.intern(.{ .kind = .record, .b = decl });
     }
@@ -534,6 +544,7 @@ pub const Types = struct {
             .ms_abi => return if (s.target.arch == .x86_64 and !windows) c else .usual,
             .sysv_abi => return if (s.target.arch == .x86_64 and windows) c else .usual,
             .aapcs => return if (s.target.arch.isArm()) c else .usual,
+            .vector_pcs, .sve_pcs => return if (s.target.arch == .aarch64) c else .usual,
             .regparm1, .regparm2, .regparm3 => return if (s.target.arch == .x86 and !variadic) c else .usual,
             else => {},
         }
@@ -661,7 +672,7 @@ pub const Types = struct {
     /// Without classes: what can be copied as bytes.
     pub fn isPlain(s: *const Types, t: Type) bool {
         return s.isScalar(t) or switch (s.kind(t)) {
-            .vector, .complex => true,
+            .vector, .complex, .special => true,
             else => false,
         };
     }
@@ -718,6 +729,10 @@ pub const Types = struct {
                 const bytes = if (s.kind(s.node(t).a) == .bool) (@as(u64, count) + 7) / 8 else e.size * count;
                 const z = std.math.ceilPowerOfTwo(u64, bytes) catch return null;
                 return .{ .size = z, .alignment = @intCast(@min(z, s.target.vectorAlign())) };
+            },
+            .special => {
+                const z = Special.of(s.node(t).b).size() orelse return null;
+                return .{ .size = z, .alignment = z };
             },
             .complex, .atomic => {
                 const e = s.scalarSize(s.node(t).a) orelse return null;
