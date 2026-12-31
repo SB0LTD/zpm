@@ -55,7 +55,7 @@ pub fn initializerListOf(p: *const Parser, class: u32) ?Type {
 /// Whether std::tuple_size<ty> is a complete class.
 pub fn hasTupleSize(p: *Parser, ty: Type) Error!bool {
     const u = p.u;
-    const f = try lookup.inNamespace(u, u.std_scope, u.known.tuple_size, lookup.no_limit, .any);
+    const f = try lookup.inNamespace(u, u.std_scope, u.known.tuple_size, lookup.anything, .any);
     const t = f.one(u);
     u.stack.len = f.mark;
     if (t == none or u.decl(t).kind != .template) return false;

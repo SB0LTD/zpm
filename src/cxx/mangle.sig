@@ -23,6 +23,7 @@ const constant_ = @import("constant.sig");
 const ms = @import("ms_mangle.sig");
 const objc = @import("objc.sig");
 const blocks = @import("blocks.sig");
+const modules = @import("modules.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -72,6 +73,9 @@ pub const Mangler = struct {
     const param_key: u64 = 4 << 32;
     /// Or-ed to the key of the type.
     const owned_key: u64 = 5 << 32;
+    /// The name of a module, and of a partition.
+    const module_key: u64 = 6 << 32;
+    const partition_key: u64 = 7 << 32;
 
     /// Of a type with parameters in it: the same with another depth is another.
     fn keyOf(m: *const Mangler, t: Type) u64 {
@@ -170,7 +174,7 @@ pub const Mangler = struct {
         if (x.flags.c_linkage) return true;
         const at_global = x.scope == Unit.global;
         return switch (x.kind) {
-            .variable => at_global and x.from == none and !x.flags.internal and !x.flags.static and x.abi_tag == none,
+            .variable => at_global and x.from == none and !x.flags.internal and !x.flags.static and x.abi_tag == none and modules.attachedTo(u, d) == none,
             .function => at_global and x.name == u.known.main,
             else => false,
         };
@@ -232,6 +236,30 @@ pub const Mangler = struct {
         if (n != 0) try m.radix36(n - 1);
         try m.put("_");
         return m.out[0..m.len];
+    }
+
+    /// `_ZGIW1m`, `_ZGIW1mWP1p`: the function by which its importers have module `name`, or the partition
+    /// `part` of it, begin.
+    pub fn ofModule(m: *Mangler, name: base.Sym, part: base.Sym) Error![]const u8 {
+        try m.put("_ZGI");
+        try m.moduleName(m.u.text(name), false);
+        if (part != none) try m.moduleName(m.u.text(part), true);
+        return m.out[0..m.len];
+    }
+    /// `W1aW1b` of `a.b`.
+    fn moduleName(m: *Mangler, text: []const u8, partition: bool) Error!void {
+        const key = (if (partition) partition_key else module_key) | try m.u.symbols.intern(text);
+        if (try m.substituted(key)) return;
+        const dot = std.mem.lastIndexOfScalar(u8, text, '.');
+        if (dot) |k| try m.moduleName(text[0..k], partition);
+        try m.put(if (partition and dot == null) "WP" else "W");
+        try m.source(if (dot) |k| text[k + 1 ..] else text);
+        return m.remember(key);
+    }
+    /// The module that `d` belongs to, in front of its name.
+    fn moduleOf(m: *Mangler, d: u32) Error!void {
+        const y = modules.attachedTo(m.u, d);
+        if (y != none and m.u.decl(d).name != none) try m.moduleName(m.u.text(y), false);
     }
 
     fn radix36(m: *Mangler, n: u32) Error!void {
@@ -647,6 +675,7 @@ pub const Mangler = struct {
     fn unqualified(m: *Mangler, d: u32, v: Variant) Error!void {
         const u = m.u;
         const x = u.decl(d);
+        if (u.mods != null) try m.moduleOf(d);
         switch (x.kind) {
             .function => {
                 const f = u.funcOf(d);
@@ -1017,6 +1046,7 @@ pub const Mangler = struct {
         if (in_std) if (m.standardTemplate(u.decl(t).name)) |short| return m.put(short);
         if (try m.substituted(template_key | t)) return;
         if (in_std) try m.put("St") else try m.prefix(u.scope(s).decl);
+        if (u.mods != null) try m.moduleOf(t);
         try m.source(u.text(u.decl(t).name));
         try m.remember(template_key | t);
     }

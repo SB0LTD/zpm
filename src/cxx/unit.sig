@@ -15,6 +15,7 @@ const constant = @import("constant.sig");
 const records_ = @import("records.sig");
 const objc_ = @import("objc.sig");
 const kept_ = @import("kept.sig");
+const modules = @import("modules.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -569,7 +570,8 @@ pub const Scope = struct {
     /// Lambdas and local classes met, for their numbers.
     count: u32 = 0,
 };
-pub const Link = struct { scope: u32, next: u32, inline_child: bool };
+/// `by`: of a namespace's using-directive or unnamed namespace, the unit that has it (modules.sig), or none.
+pub const Link = struct { scope: u32, next: u32, inline_child: bool, by: u32 = none };
 
 pub const Category = enum(u8) { prvalue, xvalue, lvalue };
 
@@ -864,6 +866,8 @@ pub const Unit = struct {
     file_hash: u32 = 0,
     /// What `va_list` is; variadic.sig.
     va_list: Type = types.no_type,
+    /// Null when the file has nothing to do with modules: modules.sig.
+    mods: ?*modules.State = null,
 
     const NameSlot = struct { scope: u32, name: Sym, decl: u32 };
 
@@ -1073,7 +1077,7 @@ pub const Unit = struct {
         return u.homeOf(s, name) orelse s;
     }
     fn homeOf(u: *const Unit, s: u32, name: Sym) ?u32 {
-        if (u.named(s, name) != none) return s;
+        if (u.nextSame(u.named(s, name)) != none) return s;
         if (u.scope(s).kind != .namespace) return null;
         var l = u.scope(s).links;
         while (l != none) : (l = u.links.at(l).next) {
@@ -1085,6 +1089,7 @@ pub const Unit = struct {
     /// Adds a declaration as a member of its scope, findable by its name if it has one.
     pub fn declare(u: *Unit, d: Decl) Error!u32 {
         const i = try u.decls.add(d);
+        if (u.mods != null) try modules.added(u, i);
         if (u.weak_count != 0) u.weaken(i);
         if (u.rename_count != 0) u.rename(i);
         const s = u.scope(d.scope);
@@ -1113,7 +1118,14 @@ pub const Unit = struct {
     }
     /// A declaration nobody finds by its name.
     pub fn declareUnnamed(u: *Unit, d: Decl) Error!u32 {
-        return u.decls.add(d);
+        const i = try u.decls.add(d);
+        if (u.mods != null) try modules.added(u, i);
+        return i;
+    }
+    /// `d`, or the first one behind it with this name that can be declared again here: the names of
+    /// other modules stand between them.
+    pub fn nextSame(u: *const Unit, d: u32) u32 {
+        return if (u.mods == null) d else modules.next(u, d);
     }
     pub fn makeVisible(u: *Unit, s: u32, name: Sym, d: u32) Error!void {
         const e = u.slotOf(s, name);
@@ -1131,8 +1143,9 @@ pub const Unit = struct {
     pub fn addLink(u: *Unit, s: u32, to: u32, inline_child: bool) Error!void {
         const p = u.scope(s);
         var l = p.links;
-        while (l != none) : (l = u.links.at(l).next) if (u.links.at(l).scope == to) return;
-        p.links = try u.links.add(.{ .scope = to, .next = p.links, .inline_child = inline_child });
+        const by = if (inline_child or (p.kind != .global and p.kind != .namespace)) none else modules.current(u);
+        while (l != none) : (l = u.links.at(l).next) if (u.links.at(l).scope == to and u.links.at(l).by == by) return;
+        p.links = try u.links.add(.{ .scope = to, .next = p.links, .inline_child = inline_child, .by = by });
     }
 
     /// Behind using-declarations and namespace aliases.

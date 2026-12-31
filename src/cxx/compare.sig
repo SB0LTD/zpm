@@ -70,7 +70,7 @@ fn classOf(p: *Parser, o: Order, where: u32) Error!u32 {
     const u = p.u;
     const missing = "'<=>' needs <compare>";
     if (u.std_scope == none) return p.failAt(where, missing, none);
-    const f = try lookup.inNamespace(u, u.std_scope, try u.symbols.intern(@tagName(o)), lookup.no_limit, .any);
+    const f = try lookup.inNamespace(u, u.std_scope, try u.symbols.intern(@tagName(o)), lookup.anything, .any);
     const d = f.one(u);
     u.stack.len = f.mark;
     if (d == none or u.decl(d).kind != .class or !u.classOf(d).complete) return p.failAt(where, missing, none);

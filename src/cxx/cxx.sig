@@ -13,6 +13,8 @@ pub const target = @import("target.sig");
 pub const pp = @import("pp.sig");
 pub const attr_more = @import("attr_more.sig");
 pub const interrupts = @import("interrupts.sig");
+pub const pp_modules = @import("pp_modules.sig");
+pub const modules = @import("modules.sig");
 pub const pp_text = @import("pp_text.sig");
 pub const types = @import("types.sig");
 pub const unit = @import("unit.sig");
@@ -76,6 +78,8 @@ pub const mem_calls = @import("mem_calls.sig");
 test {
     _ = @import("pp_tables.sig");
     _ = @import("number_table.sig");
+    _ = pp_modules;
+    _ = modules;
     _ = base;
     _ = lex;
     _ = literal;

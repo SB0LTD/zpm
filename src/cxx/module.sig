@@ -32,6 +32,8 @@ const unit = @import("unit.sig");
 const layout = @import("layout.sig");
 const literal = @import("literal.sig");
 const mangle = @import("mangle.sig");
+const modules = @import("modules.sig");
+const pp_modules = @import("pp_modules.sig");
 const parser = @import("parser.sig");
 const stmts = @import("stmt.sig");
 const classes = @import("class.sig");
@@ -802,6 +804,7 @@ pub const Module = struct {
         const added = v == .vector_deleting or (v == .complete and m.u.target.msvc() and m.u.funcOf(d).role == .destructor);
         const has = added or alias != null or try m.hasBody(d);
         const own_binding = try m.bindingOf(d);
+        if (m.u.mods != null) try m.checkOwn(d);
         const binding = if (added and own_binding == .external) .once else own_binding;
         var g: Global = .{
             .alias = alias,
@@ -877,9 +880,23 @@ pub const Module = struct {
 
     /// Whether the code of `d` is made here.
     pub fn hasBody(m: *Module, d: u32) Error!bool {
+        if (m.u.mods != null and try m.isOfOther(d)) return false;
         try template.define(m.p, d, m.u.decl(d).loc);
         const f = m.u.funcOf(d);
         return f.body != none or !f.body_tokens.empty() or f.synthesized or f.reading;
+    }
+
+    /// Whether a module has the code or the memory of `d` in its own file.
+    fn isOfOther(m: *Module, d: u32) Error!bool {
+        return modules.elsewhere(m.u, d) and try m.bindingOf(d) == .external;
+    }
+    /// `static` in a module: its inline functions and templates cannot take it along.
+    fn checkOwn(m: *Module, d: u32) Error!void {
+        const u = m.u;
+        const x = u.decl(d);
+        if (!modules.elsewhere(u, d) or !modules.isModules(u, d) or !x.flags.internal) return;
+        if (x.kind == .variable and u.types.cvOf(x.ty).is_const) return;
+        return m.fail(x.loc, "'{s}' is only for the file of its module, and is used outside of it by an inline function or a template", x.name);
     }
 
     /// The name of thread_local variable `link` for the linker.
@@ -908,7 +925,8 @@ pub const Module = struct {
         if (alias) |to| if (x.flags.thread_local) {
             alias = try m.threadLink(to);
         };
-        const defined = alias != null or (x.flags.defined and !x.flags.@"extern");
+        if (u.mods != null) try m.checkOwn(d);
+        const defined = alias != null or (x.flags.defined and !x.flags.@"extern" and !(u.mods != null and try m.isOfOther(d)));
         const k = u.scope(x.scope).kind;
         if (!defined and (k == .block or k == .function)) return m.fail(x.loc, "a declaration inside a function of a variable outside is not supported yet", none);
         var g: Global = .{
@@ -1295,7 +1313,8 @@ pub const Module = struct {
                 try m.registerEnds();
                 continue;
             }
-            if (m.starting.len == 0 or m.start != none) break;
+            const ours = if (m.u.mods) |x| x.starts() else false;
+            if ((m.starting.len == 0 and !ours) or m.start != none) break;
             const file = if (std.mem.lastIndexOfAny(u8, m.path, "/\\")) |k| m.path[k + 1 ..] else m.path;
             // In the order of the definitions, where nothing else is said.
             std.mem.sort(u32, m.starting.slice(), m, beginsBefore);
@@ -1304,11 +1323,9 @@ pub const Module = struct {
                 const n = m.priorityOf(d);
                 if (last == n) continue;
                 last = n;
-                const g = try m.add(keyOf(.start, 0, n), .{ .link = try m.own(try m.fmtText("_GLOBAL__sub_I_{s}", .{file})), .name = "", .kind = .function, .what = .start, .n = n, .defined = true });
-                if (m.start == none) m.start = m.indexOf(g);
-                m.starts += 1;
-                try m.need(g);
+                try m.addStart(file, n);
             }
+            if (ours and last != @as(?u16, 65535)) try m.addStart(file, 65535);
         }
         if (m.failed or m.u.log.errors != 0) return error.Invalid;
         try lto_.end(m);
@@ -1329,6 +1346,7 @@ pub const Module = struct {
         for (m.u.linkages.slice()) |k| inline for (.{ "constructor", "destructor" }) |which| if (@field(k, which)) |order| {
             const d = k.decl;
             if (m.u.decl(d).kind != .function) return m.fail(m.u.decl(d).loc, "only a function can run before or after 'main'", none);
+            if (m.u.mods != null and modules.elsewhere(m.u, d)) continue;
             if (m.known.get(keyOf(.function, d, @backingInt(mangle.Variant.plain)))) |g| {
                 const f = m.globals.at(g);
                 if (m.arch.isWasm()) {
@@ -1338,6 +1356,32 @@ pub const Module = struct {
                 if (f.defined) try backend.object(m, &Object{ .g = null, .link = "", .size = size, .kind = if (which[0] == 'c') .init else .fini, .alignment = size, .bytes = zero, .relocs = &.{.{ .at = 0, .link = f.link, .add = 0 }}, .priority = order });
             }
         };
+    }
+
+    /// The function that starts the variables of priority `n`. The last one also has the imported modules
+    /// begin, and is what the importers of this one call.
+    fn addStart(m: *Module, file: []const u8, n: u16) Error!void {
+        const called = if (m.u.mods) |x| n == 65535 and x.isInterface() else false;
+        const link = if (called) try m.moduleStart(m.u.mods.?.own()) else try m.own(try m.fmtText("_GLOBAL__sub_I_{s}", .{file}));
+        const g = try m.add(keyOf(.start, 0, n), .{ .link = link, .name = "", .kind = .function, .what = .start, .n = n, .defined = true, .binding = if (called) .external else .local });
+        if (called) g.visibility = .default;
+        if (m.start == none) m.start = m.indexOf(g);
+        m.starts += 1;
+        try m.need(g);
+    }
+    fn moduleStart(m: *Module, x: *const pp_modules.Unit) Error![]const u8 {
+        var w: mangle.Mangler = .init(m.u, m.name_buf);
+        return m.kept(try w.ofModule(x.name, x.part));
+    }
+    /// The same of module `x`, which this file imports.
+    pub fn importedStart(m: *Module, x: *const pp_modules.Unit) Error!u32 {
+        return m.symNamed(try m.moduleStart(x), false);
+    }
+    /// Set when the module has begun: it may have more than one importer.
+    pub fn startGuard(m: *Module) Error!*Global {
+        const key = keyOf(.thread_guard, 0, 1);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        return m.add(key, .{ .link = try m.own("begun"), .name = "", .kind = .variable, .what = .thread_guard, .ty = .basic(.uchar), .defined = true });
     }
 
     /// macOS runs nothing after `main` by itself: a function in front of it for each destructor asks for
@@ -1415,6 +1459,8 @@ pub const Module = struct {
         const u = m.u;
         const x = u.decl(d).*;
         if (x.flags.invalid or u.types.isDependent(x.ty)) return;
+        // Of another module: only what is used, and what every file has of its own.
+        if (u.mods != null and modules.elsewhere(u, d)) return;
         if (u.linkageOf(d)) |k| if (k.alias != none) {
             return m.need(if (x.kind == .function) try m.functionOf(d, .plain) else if (x.kind == .variable) try m.variableOf(d) else return);
         };

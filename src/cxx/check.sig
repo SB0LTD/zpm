@@ -2158,7 +2158,7 @@ fn listType(p: *Parser, xs: []const u32, where: u32) Error!Type {
     }
     if (of == types.no_type) return p.failAt(where, "the type of an empty list is not known", none);
     if (u.std_scope == none) return p.failAt(where, "a list in braces needs <initializer_list>", none);
-    const f = try lookup.inNamespace(u, u.std_scope, u.known.initializer_list, lookup.no_limit, .any);
+    const f = try lookup.inNamespace(u, u.std_scope, u.known.initializer_list, lookup.anything, .any);
     const d = f.one(u);
     u.stack.len = f.mark;
     if (d == none or u.decl(d).kind != .template) return p.failAt(where, "a list in braces needs <initializer_list>", none);

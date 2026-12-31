@@ -12,6 +12,7 @@ const std = @import("std");
 const base = @import("base.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const modules = @import("modules.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -50,6 +51,8 @@ pub const Found = struct {
 };
 
 pub const no_limit: u32 = none;
+/// Without one either, and whatever module is being read: for what the compiler itself needs of std.
+pub const anything: u32 = none - 1;
 
 fn passes(u: *const Unit, d: u32, filter: Filter) bool {
     const k = u.decl(d).kind;
@@ -79,10 +82,12 @@ pub fn direct(u: *Unit, s: u32, name: Sym, limit: u32, filter: Filter, mark: u32
     // its arguments, are made anew by every instantiation.
     const k = u.scope(s).kind;
     const late = limit != no_limit and (k == .global or k == .namespace);
+    const some = u.mods != null and limit != anything and (k == .global or k == .namespace);
     var d = u.named(s, name);
     while (d != none) : (d = u.decl(d).next) {
         const x = u.decl(d);
         if (x.flags.hidden or (late and d > limit)) continue;
+        if (some and !modules.visible(u, d)) continue;
         const t = u.target_of(d);
         if (passes(u, t, filter)) try push(u, mark, t);
     }
@@ -144,6 +149,7 @@ fn inSpace(u: *Unit, s: u32, name: Sym, limit: u32, filter: Filter, mark: u32, s
     var l = u.scope(s).links;
     while (l != none) : (l = u.links.at(l).next) {
         const k = u.links.at(l).*;
+        if (!modules.follows(u, k.by)) continue;
         if (try inSpace(u, k.scope, name, limit, filter, mark, seen)) found = true;
     }
     return found;
@@ -270,6 +276,7 @@ pub fn unqualified(u: *Unit, from: u32, name: Sym, limit: u32, filter: Filter) E
         var l = x.links;
         while (l != none) : (l = u.links.at(l).next) {
             const k = u.links.at(l).*;
+            if (!modules.follows(u, k.by)) continue;
             if (k.inline_child) try addInner(u, &directives, &nd, k.scope) else try addDirective(u, &directives, &nd, k.scope, s);
         }
         var found = if (is_space) try withInline(u, s, name, limit, filter, f.mark) else try direct(u, s, name, limit, filter, f.mark);
@@ -290,6 +297,7 @@ fn addInner(u: *const Unit, list: *[64]Directive, n: *u32, space: u32) Error!voi
     var l = u.scope(space).links;
     while (l != none) : (l = u.links.at(l).next) {
         const k = u.links.at(l).*;
+        if (!modules.follows(u, k.by)) continue;
         if (k.inline_child) try addInner(u, list, n, k.scope) else try addDirective(u, list, n, k.scope, space);
     }
 }
@@ -313,6 +321,7 @@ fn addDirective(u: *const Unit, list: *[64]Directive, n: *u32, space: u32, from:
     var l = u.scope(space).links;
     while (l != none) : (l = u.links.at(l).next) {
         const k = u.links.at(l).*;
+        if (!modules.follows(u, k.by)) continue;
         try addDirective(u, list, n, k.scope, if (k.inline_child) space else from);
     }
 }
@@ -322,7 +331,16 @@ fn addDirective(u: *const Unit, list: *[64]Directive, n: *u32, space: u32, from:
 const Associated = struct {
     spaces: Visited = .{},
     classes: Visited = .{},
+    /// The modules that classes and enumerations among them are attached to.
+    modules: [16]Sym = undefined,
+    nmodules: u32 = 0,
 
+    fn module(a: *Associated, u: *const Unit, d: u32) void {
+        const y = modules.attachedTo(u, d);
+        if (y == none or a.nmodules == a.modules.len or std.mem.indexOfScalar(Sym, a.modules[0..a.nmodules], y) != null) return;
+        a.modules[a.nmodules] = y;
+        a.nmodules += 1;
+    }
     fn space(a: *Associated, u: *const Unit, from: u32) Error!void {
         var s = u.namespaceAround(from);
         // The whole set of inline namespaces belongs together.
@@ -337,6 +355,7 @@ const Associated = struct {
 
     fn class(a: *Associated, u: *const Unit, d: u32) Error!void {
         if (!try a.classes.enter(d)) return;
+        a.module(u, d);
         try a.space(u, u.decl(d).scope);
         if (u.memberOf(d)) |outer| {
             _ = try a.classes.enter(outer);
@@ -347,6 +366,7 @@ const Associated = struct {
     /// Of a base its namespace counts, but not its template arguments.
     fn baseClass(a: *Associated, u: *const Unit, d: u32) Error!void {
         if (!try a.classes.enter(d)) return;
+        a.module(u, d);
         try a.space(u, u.decl(d).scope);
         for (u.basesOf(d)) |b| if (b.class != none) try a.baseClass(u, b.class);
     }
@@ -372,6 +392,7 @@ const Associated = struct {
             },
             .record => try a.class(u, n.b),
             .enum_ => {
+                a.module(u, n.b);
                 try a.space(u, u.decl(n.b).scope);
                 if (u.memberOf(n.b)) |outer| {
                     _ = try a.classes.enter(outer);
@@ -397,6 +418,7 @@ pub fn byArguments(u: *Unit, name: Sym, args: []const types.Type, mark: u32) Err
             if (!is_function) continue;
             // A friend that is declared nowhere else belongs to its class; `b` is the class.
             if (x.flags.hidden and std.mem.indexOfScalar(u32, a.classes.list[0..a.classes.n], x.b) == null) continue;
+            if (!x.flags.hidden and !modules.visibleToCall(u, d, a.modules[0..a.nmodules])) continue;
             try push(u, mark, t);
         }
     }

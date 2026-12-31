@@ -36,6 +36,8 @@ const x86_vectors = @import("x86_vectors.sig");
 const ubsan = @import("opt").ubsan;
 const objc = @import("objc.sig");
 const pragmas = @import("pragmas.sig");
+const modules = @import("modules.sig");
+const pp_modules = @import("pp_modules.sig");
 const vla = @import("vla.sig");
 const registers = @import("registers.sig");
 const objc_decl = @import("objc_decl.sig");
@@ -1686,6 +1688,13 @@ fn enumSpecifier(p: *Parser, s: *Spec) Error!u32 {
     if (d != none and u.decl(d).kind != .enumeration) d = none;
     const scope = if (n.scope != none) n.scope else if (u.options.c) classes.placeFor(p) else p.scope;
     if (d != none and defines and !n.qualified and u.decl(d).scope != scope) d = none;
+    const declares = defines or under != types.no_type;
+    if (d == none and declares and u.mods != null and n.sym != none) {
+        // Another file's, which this one has not seen yet.
+        d = u.nextSame(u.named(scope, n.sym));
+        while (d != none and u.decl(d).kind != .enumeration) d = u.nextSame(u.decl(d).next);
+    }
+    if (d != none and declares) try modules.again(u, d);
     if (d == none) {
         if (!defines and under == types.no_type and !u.options.c) return p.failAt(where, "the enumeration '{s}' is not declared", n.sym);
         d = try u.declare(.{ .kind = .enumeration, .name = n.sym, .loc = n.loc, .scope = scope });
@@ -1890,6 +1899,11 @@ fn recover(p: *Parser, start: u32) Error!void {
 
 /// A declaration of a namespace or block.
 pub fn declaration(p: *Parser) Error!void {
+    if (p.u.mods) |m| if (modules.wants(p, m)) return modules.declaration(p, m);
+    return plain(p);
+}
+/// The same, whoever has it.
+pub fn plain(p: *Parser) Error!void {
     const u = p.u;
     if (try ms_syntax.condition(p)) |reads| {
         if (!reads) return;
@@ -1924,7 +1938,7 @@ pub fn declaration(p: *Parser) Error!void {
         .kw_static_assert => return staticAssert(p),
         .kw_template => return template.declaration(p, .public),
         .kw_asm => return inline_asm.global(p),
-        .kw_export => return p.unsupported("modules are not supported"),
+        .kw_export => return p.fail("'export' stands in the interface of a module only"),
         .kw_extern => {
             if (p.peek(1) == .kw_template) {
                 p.next();
@@ -1959,6 +1973,8 @@ pub fn declaration(p: *Parser) Error!void {
 
 pub fn pragma(p: *Parser) Error!void {
     const text = p.u.text(p.token().sym);
+    // Where a module begins and ends: modules.sig has read it.
+    if (std.mem.startsWith(u8, text, pp_modules.mark_prefix)) return p.next();
     if (std.mem.cutPrefix(u8, text, "vtordisp")) |rest| {
         if (!ms_layout.pragma(&p.vtordisp, rest)) return p.unsupported("this #pragma vtordisp is not supported");
         return p.next();
@@ -2052,7 +2068,7 @@ fn openNamespace(p: *Parser, name: Sym, is_inline: bool, where: u32) Error!u32 {
         while (l != none) : (l = u.links.at(l).next) {
             const s = u.links.at(l).scope;
             const o = u.decl(u.scope(s).decl);
-            if (o.name == none and o.scope == p.scope) return s;
+            if (o.name == none and o.scope == p.scope and u.links.at(l).by == modules.current(u)) return s;
         }
     }
     return u.decl(try u.newNamespace(p.scope, name, is_inline, where)).inner;
@@ -2164,11 +2180,11 @@ fn namedBefore(u: *const unit.Unit, at: u32, name: Sym) bool {
 fn declareAlias(p: *Parser, name: Sym, t: Type, where: u32, access: unit.Access, own_alignment: u32, shape: u32) Error!void {
     const u = p.u;
     // The same again is allowed, outside of classes.
-    var d = u.named(p.scope, name);
-    while (d != none) : (d = u.decl(d).next) {
+    var d = u.nextSame(u.named(p.scope, name));
+    while (d != none) : (d = u.nextSame(u.decl(d).next)) {
         const x = u.decl(d);
         if (x.kind == .alias) {
-            if (x.ty == t) return;
+            if (x.ty == t) return modules.again(u, d);
             return p.failAt(where, "'{s}' was declared as another type", name);
         }
         // typedef struct S S;
@@ -2364,6 +2380,10 @@ pub fn isGuide(p: *const Parser, s: *const Spec, d: *const Declarator) bool {
 pub fn functionEnd(p: *Parser, f: u32) Error!bool {
     const u = p.u;
     const x = u.funcOf(f);
+    if (u.mods != null) switch (p.kind()) {
+        .equal, .l_brace, .colon, .kw_try => try modules.defines(u, f),
+        else => {},
+    };
     if (p.eat(.equal)) {
         if (p.eat(.kw_default)) {
             if (x.explicit_this and x.role == .operator and x.op == .equal) return p.failAt(u.decl(f).loc, "an assignment whose object is a parameter cannot be defaulted here yet: it is not supported", none);
@@ -2434,7 +2454,7 @@ pub fn functionEnd(p: *Parser, f: u32) Error!bool {
     }
     // Inside a class bodies wait until it is complete.
     if (p.open_classes != 0) {
-        u.decl(f).flags.@"inline" = true;
+        if (modules.staysInline(p)) u.decl(f).flags.@"inline" = true;
         _ = try p.late.add(.{ .kind = .body, .decl = f });
         return true;
     }
@@ -2547,11 +2567,11 @@ fn declareAround(p: *Parser, spec: *const Spec, d: Declarator, access: unit.Acce
     p.detached = none;
     if (n.qualified and detached == none) scope = u.home(scope, name);
     // Declared before?
-    var old = if (detached != none) none else u.named(scope, name);
+    var old = if (detached != none) none else u.nextSame(u.named(scope, name));
     // With the same parameters, but constraints that are spelled in another way.
     var similar: u32 = none;
     var several = false;
-    while (old != none) : (old = u.decl(old).next) {
+    while (old != none) : (old = u.nextSame(u.decl(old).next)) {
         const x = u.decl(old);
         if (x.kind != .function or x.from != none) continue;
         const both_c = p.c_linkage and x.flags.c_linkage and !s.attributes.overloadable;
@@ -2574,6 +2594,7 @@ fn declareAround(p: *Parser, spec: *const Spec, d: Declarator, access: unit.Acce
     if (old == none and n.qualified and !several) old = similar;
     if (old != none) {
         const x = u.decl(old);
+        try modules.again(u, old);
         // `int f();` says nothing about the parameters.
         var vague = false;
         var fresh = false;
@@ -2883,11 +2904,12 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
         return v;
     }
     const scope = if (n.scope != none) u.home(n.scope, n.sym) else if (detached != none) u.decl(detached).scope else p.scope;
-    var old = if (detached != none) none else u.named(scope, n.sym);
-    while (old != none and u.decl(old).kind != .variable) old = u.decl(old).next;
+    var old = if (detached != none) none else u.nextSame(u.named(scope, n.sym));
+    while (old != none and u.decl(old).kind != .variable) old = u.nextSame(u.decl(old).next);
     const local = inBlock(p) and !n.qualified;
     if (old != none and !(local and !s.flags.@"extern")) {
         const x = u.decl(old);
+        try modules.again(u, old);
         const grows = u.types.kind(x.ty) == .array and u.types.kind(d.ty) == .array and u.types.node(x.ty).flags.unknown and u.types.node(x.ty).a == u.types.node(d.ty).a;
         const again = if (s.flags.constexpr and u.types.kind(d.ty) != .auto) try u.types.withCv(d.ty, true, false) else d.ty;
         const same = u.options.c and old_c.compatible(p, x.ty, again);
@@ -2917,7 +2939,7 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
     try vla.checkDeclared(p, ty, flags, local, d.loc);
     // const at namespace scope is static, unless it says otherwise.
     const cv = u.types.cvOf(ty);
-    if (!local and !u.options.c and cv.is_const and !cv.is_volatile and !flags.@"extern" and !flags.@"inline" and u.scope(scope).kind != .class) flags.static = true;
+    if (!local and !u.options.c and cv.is_const and !cv.is_volatile and !flags.@"extern" and !flags.@"inline" and u.scope(scope).kind != .class and !modules.sharesConstants(u)) flags.static = true;
     // That of C23 is another one in every file too.
     if (!local and u.options.c and s.flags.constexpr) flags.static = true;
     // A static member is as visible as its class.
@@ -2994,6 +3016,7 @@ pub fn initializer(p: *Parser, v: u32) Error!void {
     }
     const d = u.decl(v);
     if (form == .none and d.flags.@"extern") return;
+    if (u.mods != null) try modules.defines(u, v);
     if (registers.isRegister(u, v)) return p.failAt(where, "a register of the whole file is given no value here", none);
     if (u.options.c and !inBlock(p)) {
         // `int x;` defines it only when nothing else in the file does: `outside` says so.
