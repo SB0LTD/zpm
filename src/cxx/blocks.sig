@@ -175,6 +175,8 @@ pub const Kept = enum {
     block,
     /// An object of Objective-C, which the copy retains.
     object,
+    /// A `__weak` variable: the runtime knows where it is.
+    weak,
     /// A C++ object with a constructor or destructor of its own.
     class,
 
@@ -184,7 +186,7 @@ pub const Kept = enum {
             .byref => 8,
             .block => 7,
             .object => 3,
-            .plain, .class => 0,
+            .plain, .weak, .class => 0,
         };
     }
 };
@@ -192,6 +194,7 @@ pub const Kept = enum {
 pub fn keptAs(u: *const Unit, f: u32) Kept {
     const x = u.decl(f);
     if (x.a < lambdas.this_mark and isByref(u, x.a)) return .byref;
+    if (objc.ownership(u, x.ty)) |o| if (o != .strong) return if (o == .weak) .weak else .plain;
     if (functionOf(u, x.ty) != null) return .block;
     if (objc.pointee(u, x.ty) != null) return .object;
     const c = u.classType(u.types.cvOf(x.ty)) orelse return .plain;

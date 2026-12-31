@@ -43,6 +43,17 @@ pub fn as(p: *Parser, e: u32, ty: Type) Error!u32 {
     if (p.u.tree(v).ty == ty) return v;
     return p.make(.{ .op = .cast, .sub = @backingInt(unit.CastKind.reinterpret), .a = v, .ty = ty.bare(), .loc = p.u.tree(e).loc, .flags = .{ .checked = true } });
 }
+/// `(__bridge_transfer T)e` and `(__bridge_retained T)e`: the count goes with the pointer.
+pub fn bridge(p: *Parser, x: *const Tree) Error!Tree {
+    const u = p.u;
+    const e = try convert_.rvalue(p, try check.single(p, x.a));
+    const from = u.tree(e).ty;
+    const comes = x.value == objc.Mark.given;
+    if (u.types.kind(from) != .pointer or u.types.kind(x.ty) != .pointer or objc.isObject(u, from) == comes or objc.isObject(u, x.ty) != comes) {
+        return p.failAt(x.loc, if (comes) "'__bridge_transfer' makes an object from a pointer that is none" else "'__bridge_retained' makes a pointer that is no object from an object", none);
+    }
+    return .{ .op = .cast, .sub = @backingInt(unit.CastKind.reinterpret), .a = e, .ty = x.ty.bare(), .value = x.value, .loc = x.loc };
+}
 /// The operator `k` over ready trees.
 pub fn both(p: *Parser, k: Kind, a: u32, b: u32, where: u32) Error!u32 {
     const op: unit.Op = if (k == .equal) .assign else .binary;
@@ -189,20 +200,6 @@ pub const Receiver = struct {
     super: bool = false,
 };
 
-const Family = enum { none, alloc, copy, init, mutable_copy, new, self, retain, autorelease };
-/// What the name of a method says about its result.
-fn familyOf(selector: []const u8) Family {
-    var s = selector;
-    while (s.len != 0 and s[0] == '_') s = s[1..];
-    if (eql(u8, s, "self")) return .self;
-    if (eql(u8, s, "retain")) return .retain;
-    if (eql(u8, s, "autorelease")) return .autorelease;
-    for ([_][]const u8{ "alloc", "copy", "init", "mutableCopy", "new" }, [_]Family{ .alloc, .copy, .init, .mutable_copy, .new }) |w, f| {
-        if (std.mem.startsWith(u8, s, w) and (s.len == w.len or !std.ascii.isLower(s[w.len]))) return f;
-    }
-    return .none;
-}
-
 /// The method with this name that some class has: for receivers that say nothing.
 fn anywhere(u: *const Unit, selector: Sym, of_class: bool) u32 {
     var found: u32 = none;
@@ -279,7 +276,7 @@ pub fn send(p: *Parser, r: Receiver, selector: Sym, args: []const u32, where: u3
         const m = u.objc.methods.at(k.method).*;
         variadic = m.variadic;
         result = m.result;
-        const family = familyOf(u.text(selector));
+        const family = m.family orelse objc.Family.of(u.text(selector));
         const related = switch (family) {
             .alloc, .new => k.class_message,
             .init, .self, .retain, .autorelease => !k.class_message,

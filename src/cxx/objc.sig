@@ -35,13 +35,56 @@ pub const Marks = struct {
     /// `NSObject`: a pointer of C that is an object all the same.
     object: bool = false,
     runtime_name: Sym = none,
+    /// `__weak` and so on.
+    own: ?types.Own = null,
+    /// `objc_method_family`
+    family: ?Family = null,
 
     pub fn join(a: *Marks, b: *const Marks) void {
         inline for (.{ "root", "exception", "weak_import", "returns_retained", "returns_unretained", "consumes_self", "consumed", "object" }) |f| {
             @field(a, f) = @field(a, f) or @field(b, f);
         }
         if (b.runtime_name != none) a.runtime_name = b.runtime_name;
+        if (b.own != null) a.own = b.own;
+        if (b.family != null) a.family = b.family;
     }
+};
+
+/// What the name of a method says about its result: `newFoo` gives an object that the caller has to
+/// release.
+pub const Family = enum {
+    none,
+    alloc,
+    copy,
+    init,
+    mutable_copy,
+    new,
+    self,
+    retain,
+    autorelease,
+
+    pub fn of(selector: []const u8) Family {
+        var s = selector;
+        while (s.len != 0 and s[0] == '_') s = s[1..];
+        if (std.mem.eql(u8, s, "self")) return .self;
+        if (std.mem.eql(u8, s, "retain")) return .retain;
+        if (std.mem.eql(u8, s, "autorelease")) return .autorelease;
+        for ([_][]const u8{ "alloc", "copy", "init", "mutableCopy", "new" }, [_]Family{ .alloc, .copy, .init, .mutable_copy, .new }) |w, f| {
+            // The part up to the first ':' decides.
+            if (std.mem.startsWith(u8, s, w) and (s.len == w.len or !std.ascii.isLower(s[w.len]))) return f;
+        }
+        return .none;
+    }
+};
+
+/// With ARC, in `value` of a call or a cast.
+pub const Mark = struct {
+    /// The object it gives has been retained for whoever uses it.
+    pub const given: u64 = 1;
+    /// It takes an object that has been retained for it.
+    pub const take: u64 = 2;
+    /// The address of a variable of the caller as that of one for a result: gen_arc.sig.
+    pub const write_back: u64 = 3;
 };
 
 /// Methods and properties in the order of the text, and lists of protocols.
@@ -121,6 +164,7 @@ pub const Method = struct {
     returns_unretained: bool = false,
     consumes_self: bool = false,
     direct: bool = false,
+    family: ?Family = null,
     result: Type,
     /// A list of raw types; of `in`, `out` and so on: a list of masks, the result's first, or none.
     params: u32,
@@ -151,6 +195,9 @@ pub const Property = struct {
     class_property: bool = false,
     optional: bool = false,
     dynamic: bool = false,
+    /// The attributes of its getter about ownership.
+    returns_retained: bool = false,
+    returns_unretained: bool = false,
     /// The field with its value once it is synthesized.
     ivar: u32 = none,
     next: u32 = none,
@@ -256,6 +303,59 @@ pub fn pointee(u: *const Unit, ty: Type) ?*Interface {
 /// Whether values of the type are objects of Objective-C: blocks are as well.
 pub fn isObject(u: *const Unit, ty: Type) bool {
     return pointee(u, ty) != null or blocks.functionOf(u, ty) != null;
+}
+/// Who keeps the object in a variable of this type, or in the elements of an array; null when the
+/// compiler does not count it. `Class` needs nobody.
+pub fn ownership(u: *const Unit, ty: Type) ?types.Own {
+    if (!u.options.arc and !u.options.weak) return null;
+    const t = u.types.cvOf(ty);
+    if (!u.options.arc and t.own != .weak) return null;
+    if (blocks.functionOf(u, t) == null) {
+        const x = pointee(u, t) orelse return null;
+        if (x.what == .meta) return null;
+    }
+    return t.own;
+}
+pub fn isWeak(u: *const Unit, ty: Type) bool {
+    return (ownership(u, ty) orelse .strong) == .weak;
+}
+/// Whether something happens when such a variable begins and ends.
+pub fn isManaged(u: *const Unit, ty: Type) bool {
+    const o = ownership(u, ty) orelse return false;
+    return o == .strong or o == .weak;
+}
+/// Whether a pointer to an `a` cannot be one to a `b`: somebody else would count the object.
+pub fn ownersDiffer(u: *const Unit, a: Type, b: Type) bool {
+    const x = ownership(u, a) orelse return false;
+    const y = ownership(u, b) orelse return false;
+    if (x == y) return false;
+    return x == .weak or y == .weak or !u.types.cvOf(b).is_const;
+}
+/// Whether the address of an `a` can be given where a function wants to leave a `b`: then a variable
+/// of its own stands between the two.
+pub fn writesBack(u: *const Unit, a: Type, b: Type) bool {
+    if (!isManaged(u, a) or (ownership(u, b) orelse return false) != .autoreleasing) return false;
+    if (u.types.kind(a) != .pointer or u.types.kind(b) != .pointer or b.is_const or a.is_const) return false;
+    if (a.sameBare(b)) return true;
+    return if (fit(u, a, b)) |k| k != .unrelated else false;
+}
+/// Whether the result of method `m` has been retained for the caller.
+pub fn gives(u: *const Unit, m: *const Method) bool {
+    if (!isObject(u, m.result) or m.returns_unretained) return false;
+    if (m.returns_retained) return true;
+    return switch (familyOf(u, m)) {
+        .alloc, .copy, .mutable_copy, .new, .init => true,
+        else => false,
+    };
+}
+pub fn familyOf(u: *const Unit, m: *const Method) Family {
+    const f = m.family orelse Family.of(u.text(m.selector));
+    // Only a method of an object can begin it.
+    return if (f == .init and (m.class_method or !isObject(u, m.result))) .none else f;
+}
+/// Whether method `m` takes over the object it is called for.
+pub fn takesSelf(u: *const Unit, m: *const Method) bool {
+    return !m.class_method and (m.consumes_self or familyOf(u, m) == .init);
 }
 pub fn isSelector(u: *const Unit, ty: Type) bool {
     if (u.types.kind(ty) != .pointer) return false;
@@ -396,6 +496,7 @@ fn keepCv(x: Type, from: Type) Type {
     var y = x;
     y.is_const = y.is_const or from.is_const;
     y.is_volatile = y.is_volatile or from.is_volatile;
+    if (from.own != .strong) y.own = from.own;
     return y;
 }
 

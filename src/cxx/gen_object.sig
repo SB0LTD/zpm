@@ -22,6 +22,9 @@ const gen_expr = @import("gen_expr.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const gen_stmt = @import("gen_stmt.sig");
+const gen_arc = @import("gen_arc.sig");
+const gen_block = @import("gen_block.sig");
+const objc = @import("objc.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
 const layout = @import("layout.sig");
 const variadic = @import("variadic.sig");
@@ -71,7 +74,7 @@ pub fn room(l: *Lower, i: u32, ty: Type) Error!Room {
 }
 pub fn made(l: *Lower, r: Room) Error!void {
     if (r.slot != none) return l.later(r.slot, r.ty, r.extended);
-    if (lower.needsDestroying(l.u, r.ty)) try atExit(l, l.extended.static, r.n + 1, r.ty, r.ref);
+    if (lower.hasDestructor(l.u, r.ty)) try atExit(l, l.extended.static, r.n + 1, r.ty, r.ref);
 }
 
 /// Finds the temporaries in the initializer `e` that live as long as what it initializes.
@@ -134,6 +137,7 @@ pub fn initialize(l: *Lower, e: u32, p: LVal) Error!void {
     if (e == none) return;
     if (l.u.types.isRef(p.ty)) return l.store(l.ptr, p.ref, try l.address(e), false);
     if (l.isObject(p.ty)) return l.make(e, p.ref, p.ty.bare());
+    if (objc.ownership(l.u, p.ty)) |o| return gen_arc.initialize(l, e, p, o);
     // A constant may have its first value.
     var to = p;
     // Nobody else knows it yet: also an atomic object is only written.
@@ -242,8 +246,10 @@ fn construct(l: *Lower, f: u32, to: Ref, list: u32, v: mangle.Variant) Error!voi
     }
     const mark = l.m.work.pos;
     defer l.m.work.pos = mark;
+    const backs = l.nbacks;
     const args = try gen_expr.arguments(l, u.decl(f).ty, list, 0);
-    return l.callMember(f, v, try l.addr(to), args);
+    try l.callMember(f, v, try l.addr(to), args);
+    if (l.nbacks != backs) try gen_arc.writeBack(l, backs);
 }
 /// Whether making an object this way does nothing at all.
 fn isNothing(l: *const Lower, e: u32) bool {
@@ -593,10 +599,11 @@ pub fn copyPart(l: *Lower, assigns: bool, moves: bool, to: LVal, from: LVal, v: 
     const u = l.u;
     const ty = to.ty;
     if (u.types.isRef(ty)) return l.copy(to.ref, from.ref, l.word());
+    if (u.types.kind(ty) == .pointer and objc.isManaged(u, ty)) return gen_arc.copy(l, assigns, moves, to, from);
     switch (u.types.kind(ty)) {
         .array => {
             const y = elements(l, ty);
-            if (u.classType(y.of) == null) return l.copy(try l.objectAt(ty, to.ref), try l.objectAt(ty, from.ref), try l.sizeOf(ty));
+            if (u.classType(y.of) == null and !objc.isManaged(u, y.of)) return l.copy(try l.objectAt(ty, to.ref), try l.objectAt(ty, from.ref), try l.sizeOf(ty));
             const size = try l.sizeOf(y.of);
             const a = try l.addr(to.ref);
             const far = try l.bin(.sub, l.ptr, try l.addr(from.ref), a);
@@ -649,6 +656,8 @@ pub fn destroyRange(l: *Lower, first: V, last: V, of: Type) Error!void {
 }
 pub fn destroyAs(l: *Lower, r: Ref, ty: Type, v: mangle.Variant) Error!void {
     if (!lower.needsDestroying(l.u, ty)) return;
+    if (objc.isManaged(l.u, ty)) return gen_arc.end(l, r, ty);
+    if (l.u.classOf(l.u.classType(ty).?).block) return gen_block.drop(l, r, l.u.classType(ty).?);
     const f = try l.m.special(l.u.classType(ty).?, .destructor, l.loc);
     return l.callMember(f, v, try l.addr(r), &.{});
 }
@@ -786,6 +795,12 @@ fn makeParts(l: *Lower, d: u32, v: mangle.Variant, body: u32) Error!void {
         } else if (u.decl(what).kind != .class and !pointed) {
             pointed = true;
             try gen_virtual.setPointers(l, class, v);
+        }
+        if (e == none and u.decl(what).kind == .field and c.key != .@"union" and objc.isManaged(u, u.decl(what).ty)) {
+            // An object's variable without a value holds none.
+            const p = try l.field(r, what);
+            try l.clear(p.ref, try l.sizeOf(p.ty));
+            try gen_unwind.keepPlace(l, p.ref, p.ty, .complete, 0);
         }
         if (e == none or isNothing(l, e)) continue;
         const is_virtual = u.decl(what).kind == .class and what != class and layout.virtualBase(u, class, what) != null;
@@ -945,6 +960,7 @@ pub fn new(l: *Lower, i: u32, x: *const Tree) Error!Value {
         }
     }
     const nothing = x.a == none or isNothing(l, x.a);
+    if (x.a == none and objc.isManaged(u, y.of)) return l.no(i, "'new' for objects needs a value with ARC: '()'");
     if (nothing and cookie == 0) return .{ .v = raw };
     // If the object cannot be made, the memory goes back.
     const params: []const Type = if (f == none) &.{} else u.types.params_of(u.decl(f).ty);
@@ -1243,7 +1259,7 @@ fn startVariable(l: *Lower, d: u32) Error!void {
         try l.initialize(x.init, .{ .ref = r, .ty = x.ty });
         try l.endFull(old);
     }
-    if (!u.types.isRef(x.ty) and lower.needsDestroying(u, x.ty)) try atExit(l, d, 0, x.ty, r);
+    if (!u.types.isRef(x.ty) and lower.hasDestructor(u, x.ty)) try atExit(l, d, 0, x.ty, r);
 }
 
 // thread_local ones; module.sig says how they work together.
@@ -1330,7 +1346,7 @@ pub fn start(l: *Lower) Error!void {
 pub fn localStatic(l: *Lower, d: u32) Error!void {
     const u = l.u;
     const x = u.decl(d).*;
-    const ends = !u.types.isRef(x.ty) and lower.needsDestroying(u, x.ty);
+    const ends = !u.types.isRef(x.ty) and lower.hasDestructor(u, x.ty);
     if (try l.m.startOf(d) != .dynamic and !ends) return;
     const guard = try l.global(try l.m.guardOf(d));
     if (x.flags.thread_local) {

@@ -90,6 +90,8 @@ pub const Parser = struct {
     limit: u32 = lookup.no_limit,
     /// What the declarator being read says about its variable behind a `*` or `^`.
     marks: decls.Marks = .{},
+    /// `__strong` stands in the type that is being read.
+    strong_said: bool = false,
     /// Bodies of functions are put aside in `late`: in an @implementation.
     aside: bool = false,
     /// In the block of a `@finally`, which cannot be left in the middle.

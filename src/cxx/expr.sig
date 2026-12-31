@@ -24,6 +24,7 @@ const stmts = @import("stmt.sig");
 const rules = @import("rules.sig");
 const objc = @import("objc.sig");
 const objc_expr = @import("objc_expr.sig");
+const objc_decl = @import("objc_decl.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -235,6 +236,14 @@ fn readCast(p: *Parser) Error!u32 {
     const where = p.loc();
     p.next();
     p.greater_closes = false;
+    if (objc_decl.bridge(p)) |mark| {
+        // `(__bridge T)e`
+        const t = try decls.typeId(p);
+        try p.expect(.r_paren);
+        p.greater_closes = m.half;
+        const e = try readCast(p);
+        return p.over(.cast, where, &.{e}, .{ .op = .cast, .sub = @backingInt(unit.CastKind.c_style), .a = e, .ty = t, .value = mark });
+    }
     if (try decls.tryTypeId(p, .paren)) |t| if (p.eat(.r_paren)) {
         p.greater_closes = m.half;
         if (p.at(.l_brace)) {

@@ -11,6 +11,7 @@ const classes = @import("class.sig");
 const records = @import("records.sig");
 const lower = @import("lower.sig");
 const gen_object = @import("gen_object.sig");
+const objc = @import("objc.sig");
 const gen_unwind = @import("gen_unwind.sig");
 
 const none = base.none;
@@ -46,6 +47,7 @@ pub fn literal(l: *Lower, x: *const Tree) Error!Value {
     const mark = l.m.cleanups.len;
     for (u.list(x.b)[blocks.head_fields..], blocks.head_fields..) |k, i| {
         const p = try l.field(to, u.fieldsOf(class)[i]);
+        if ((objc.ownership(u, p.ty) orelse .strong) == .autoreleasing) return l.no(k, "a block cannot capture an '__autoreleasing' variable");
         try l.initialize(k, p);
         try gen_unwind.keepPlace(l, p.ref, p.ty, .complete, 0);
     }
@@ -53,6 +55,17 @@ pub fn literal(l: *Lower, x: *const Tree) Error!Value {
     // It lives until the block of statements around it ends.
     try l.later(slot, ty, true);
     return .{ .v = try l.addr(try l.slotRef(slot)) };
+}
+
+/// The captures of the block of `class` at `r` end with it.
+pub fn drop(l: *Lower, r: Ref, class: u32) Error!void {
+    const u = l.u;
+    var i = u.classOf(class).nfields;
+    while (i > blocks.head_fields) {
+        i -= 1;
+        const f = u.fieldsOf(class)[i];
+        if (!u.types.isRef(u.decl(f).ty)) try l.destroy((try l.field(r, f)).ref, u.decl(f).ty);
+    }
 }
 
 /// The function that copies the captures of a block, or the one that destroys them: the library
@@ -70,6 +83,13 @@ pub fn helper(l: *Lower, class: u32, copies: bool) Error!void {
         const kept = blocks.keptAs(u, f);
         if (kept == .plain) continue;
         const p = try l.field(to, f);
+        if (kept == .weak) {
+            const v: Value = .{ .v = try l.addr(p.ref) };
+            if (copies) {
+                _ = try l.callNamed("objc_copyWeak", .none, &.{ v, .{ .v = try l.addr((try l.field(from, f)).ref) } }, &.{ l.ptrRep(), l.ptrRep() });
+            } else _ = try l.callNamed("objc_destroyWeak", .none, &.{v}, &.{l.ptrRep()});
+            continue;
+        }
         if (kept != .class) {
             const flags: Value = .{ .v = try l.con(.i32, kept.flags()) };
             const v: Value = .{ .v = try l.load(l.ptr, (try l.field(from, f)).ref, false) };

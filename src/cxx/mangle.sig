@@ -16,6 +16,7 @@ const unit = @import("unit.sig");
 const features = @import("features.sig");
 const layout = @import("layout.sig");
 const constant_ = @import("constant.sig");
+const objc = @import("objc.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -49,6 +50,7 @@ pub const Mangler = struct {
     const type_key: u64 = 1 << 32;
     const decl_key: u64 = 2 << 32;
     const template_key: u64 = 3 << 32;
+    const owned_key: u64 = 4 << 32;
 
     pub fn init(u: *Unit, out: []u8) Mangler {
         return .{ .u = u, .out = out };
@@ -614,6 +616,25 @@ pub const Mangler = struct {
         };
     }
 
+    /// A type inside of another one, or as an argument: who keeps the object is a part of it there.
+    fn inner(m: *Mangler, t: Type) Error!void {
+        const word = switch (objc.ownership(m.u, t) orelse return m.typeName(t)) {
+            .strong => "U8__strong",
+            .weak => "U6__weak",
+            .autoreleasing => "U15__autoreleasing",
+            .unsafe => return m.typeName(t),
+        };
+        if (m.u.types.kind(t) != .pointer) return m.typeName(t);
+        const key = owned_key | t.raw();
+        if (try m.substituted(key)) return;
+        try m.put(word);
+        if (t.is_restrict) try m.put("r");
+        if (t.is_volatile) try m.put("V");
+        if (t.is_const) try m.put("K");
+        try m.typeName(t.bare());
+        return m.remember(key);
+    }
+
     pub fn typeName(m: *Mangler, t: Type) Error!void {
         const u = m.u;
         const k = u.types.kind(t);
@@ -652,15 +673,15 @@ pub const Mangler = struct {
                 try m.typeName(f);
             } else {
                 try m.put("P");
-                try m.typeName(n.a);
+                try m.inner(n.a);
             },
             .lref => {
                 try m.put("R");
-                try m.typeName(n.a);
+                try m.inner(n.a);
             },
             .rref => {
                 try m.put("O");
-                try m.typeName(n.a);
+                try m.inner(n.a);
             },
             .complex => {
                 try m.put("C");
@@ -688,7 +709,7 @@ pub const Mangler = struct {
                 try m.put("A");
                 if (n.flags.by_expr) try m.expression(n.b) else if (!n.flags.unknown) try m.print("{d}", .{u.types.arrayLen(t)});
                 try m.put("_");
-                try m.typeName(n.a);
+                try m.inner(n.a);
             },
             .func => {
                 if (n.cv & 2 != 0) try m.put("V");
@@ -806,7 +827,7 @@ pub const Mangler = struct {
     fn argument(m: *Mangler, a: types.Arg) Error!void {
         const u = m.u;
         switch (a.kind) {
-            .type => try m.typeName(a.ty),
+            .type => try m.inner(a.ty),
             .value => try m.constant(a.ty, a.lo, a.hi),
             .address => {
                 if (u.types.kind(a.ty) == .record) return m.objectArgument(a.x);

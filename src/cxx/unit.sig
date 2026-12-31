@@ -216,6 +216,8 @@ pub const Func = struct {
     co: u32 = none,
     /// Of a method of Objective-C: `Unit.objc.methods`.
     method: u32 = none,
+    /// The object it gives has been retained for the caller: ns_returns_retained.
+    returns_retained: bool = false,
 };
 
 /// What a coroutine does besides its body (coroutine.sig). All but the lists are settled trees.

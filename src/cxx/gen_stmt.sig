@@ -19,6 +19,8 @@ const bindings = @import("bindings.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
 const gen_block = @import("gen_block.sig");
 const blocks = @import("blocks.sig");
+const gen_arc = @import("gen_arc.sig");
+const objc = @import("objc.sig");
 
 const ir = opt.ir;
 const V = ir.V;
@@ -412,7 +414,7 @@ fn oneVariable(l: *Lower, d: u32) Error!void {
         const from = try l.global(try l.m.objectOf(x.x));
         return l.copy(l.placed(try l.slotRef(slot), z.alignment), l.placed(from, z.alignment), z.size);
     }
-    if (x.init != none) try begin(l, d, slot);
+    if (x.init != none) try begin(l, d, slot) else if (objc.ownership(u, x.ty) != null) try l.clear(try l.slotRef(slot), z.size);
     return l.atEnd(slot, x.ty, d);
 }
 /// Gives variable `d` in `slot` its value. What it refers to lives as long as it does.
@@ -436,6 +438,7 @@ pub fn resultValue(l: *Lower, e: u32) Error!Value {
         try l.discard(e);
         return .none;
     }
+    if (gen_arc.isCounted(l, l.ret_ty)) return .{ .v = try gen_arc.owned(l, e) };
     if (!l.isObject(l.ret_ty)) return l.expr(e);
     if (l.ret.kind == .pointer) {
         const to = try l.load(l.ptr, try l.slotRef(l.ret_slot), false);
@@ -454,6 +457,7 @@ pub fn returnStatement(l: *Lower, x: *const Tree) Error!void {
     try l.unwind(0);
     if (l.in_handler) return l.fail("a constructor cannot return from a handler of its own 'try'");
     if (l.epilogue != none) return l.goto(l.epilogue);
+    if (x.a != none and gen_arc.isCounted(l, l.ret_ty)) v = .{ .v = try gen_arc.result(l, v.v) };
     if (l.g.what == .function and l.returnsThis(l.g.decl, l.g.variant)) v = .{ .v = try l.this() };
     return l.returnValue(v);
 }

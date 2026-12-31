@@ -14,6 +14,7 @@ const classes = @import("class.sig");
 const stmts = @import("stmt.sig");
 const objc = @import("objc.sig");
 const objc_expr = @import("objc_expr.sig");
+const blocks = @import("blocks.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -71,7 +72,7 @@ pub const Text = struct {
 /// Those that only this language has. False: it is none of them.
 pub fn attribute(p: *Parser, a: *decls.Attributes, n: []const u8, open: bool, where: u32) Error!bool {
     const u = p.u;
-    const Which = enum { objc_root_class, objc_exception, objc_runtime_name, weak_import, ns_returns_retained, ns_returns_not_retained, ns_returns_autoreleased, ns_consumes_self, ns_consumed, NSObject, objc_ownership, objc_gc, objc_direct, objc_direct_members, objc_class_stub };
+    const Which = enum { objc_root_class, objc_exception, objc_runtime_name, weak_import, ns_returns_retained, ns_returns_not_retained, ns_returns_autoreleased, ns_consumes_self, ns_consumed, NSObject, objc_ownership, objc_gc, objc_method_family, objc_direct, objc_direct_members, objc_class_stub };
     const which = std.meta.stringToEnum(Which, n) orelse return false;
     const x = &a.objc;
     switch (which) {
@@ -81,7 +82,10 @@ pub fn attribute(p: *Parser, a: *decls.Attributes, n: []const u8, open: bool, wh
         .ns_returns_retained => x.returns_retained = true,
         .ns_returns_not_retained, .ns_returns_autoreleased => x.returns_unretained = true,
         .ns_consumes_self => x.consumes_self = true,
-        .ns_consumed => x.consumed = true,
+        .ns_consumed => {
+            if (u.options.arc and !u.tokens[p.pos].flags.system) return p.failAt(where, "parameters that take over an object (ns_consumed) are not supported yet with ARC", none);
+            x.consumed = true;
+        },
         .NSObject => x.object = true,
         .objc_runtime_name => {
             if (!open) return p.fail("'(' is expected here");
@@ -95,9 +99,19 @@ pub fn attribute(p: *Parser, a: *decls.Attributes, n: []const u8, open: bool, wh
         },
         .objc_ownership, .objc_gc => {
             if (!open) return p.fail("'(' is expected here");
-            const weak = eql(u8, wordAt(p, 1), "weak");
+            const w = wordAt(p, 1);
+            const own: types.Own = if (eql(u8, w, "weak")) .weak else if (eql(u8, w, "autoreleasing")) .autoreleasing else if (eql(u8, w, "none")) .unsafe else .strong;
+            // `id x __weak;`
+            if (own != .strong and p.pos > 4 and u.tokens[p.pos - 5].kind == .ident and (p.peek(5) == .semi or p.peek(5) == .equal)) return p.failAt(where, "this has to stand in front of the name", none);
             // The headers of the system say it for those who count otherwise.
-            if (weak and !u.tokens[p.pos].flags.system) return p.failAt(where, "'__weak' is not supported yet without garbage collection or ARC", none);
+            if (u.options.arc or (u.options.weak and own == .weak)) {
+                x.own = own;
+            } else if (own == .weak and !u.tokens[p.pos].flags.system) return p.failAt(where, "'__weak' needs ARC (-fobjc-arc) or -fobjc-weak", none);
+        },
+        .objc_method_family => {
+            if (!open) return p.fail("'(' is expected here");
+            const w = wordAt(p, 1);
+            x.family = if (eql(u8, w, "mutableCopy")) .mutable_copy else std.meta.stringToEnum(objc.Family, w) orelse return p.fail("there is no such family of methods");
         },
         // Their methods are functions that the runtime does not know: a message would not find them.
         .objc_direct, .objc_direct_members => return p.failAt(where, "methods that are called directly (objc_direct) are not supported yet", none),
@@ -105,6 +119,61 @@ pub fn attribute(p: *Parser, a: *decls.Attributes, n: []const u8, open: bool, wh
     }
     if (open) try p.skipBalanced();
     return true;
+}
+
+/// Gives a variable of type `ty` the owner that the attributes `a` say. A class, or the result of a
+/// block, keeps it until the declarator has made the pointer.
+pub fn withOwner(p: *Parser, ty: Type, a: *const decls.Attributes) Type {
+    const o = a.objc.own orelse return ty;
+    if (o == .strong) p.strong_said = true;
+    if (p.u.types.kind(ty) == .pointer and !objc.isObject(p.u, ty)) return ty;
+    var t = ty;
+    t.own = o;
+    return t;
+}
+fn ownless(ty: Type) Type {
+    var t = ty;
+    t.own = .strong;
+    return t;
+}
+/// `t *`
+pub fn pointerTo(p: *Parser, t: Type) Error!Type {
+    const u = p.u;
+    if (t.own == .strong or u.types.kind(t) == .pointer) return u.types.pointer(t);
+    var x = try u.types.pointer(ownless(t));
+    if (objc.isObject(u, x)) x.own = t.own;
+    return x;
+}
+/// A pointer to a block for the function type `t`.
+pub fn blockPointerTo(p: *Parser, t: Type) Error!Type {
+    const u = p.u;
+    if (u.types.kind(t) != .func or u.types.node(t).a.own == .strong) return blocks.pointerTo(p, t);
+    const result = u.types.node(t).a;
+    var x = try blocks.pointerTo(p, try u.types.func(ownless(result), u.types.params_of(t), u.types.funcInfo(t)));
+    x.own = result.own;
+    return x;
+}
+/// `NSError **` as a parameter: whoever is called leaves an object there that nobody has to release.
+pub fn outParameter(p: *Parser, ty: Type) Error!Type {
+    const u = p.u;
+    if (!u.options.arc or p.strong_said) return ty;
+    var of = u.types.pointee(ty);
+    if (u.types.kind(of) != .pointer or of.is_const or of.own != .strong or objc.ownership(u, of) == null) return ty;
+    of.own = .autoreleasing;
+    var x = try u.types.pointer(of);
+    x.is_const = ty.is_const;
+    x.is_volatile = ty.is_volatile;
+    x.is_restrict = ty.is_restrict;
+    return x;
+}
+/// At `__bridge` and its like in a cast: what they say, which is read. Null: it is none of them.
+pub fn bridge(p: *Parser) ?u64 {
+    if (!p.u.options.arc or !p.at(.ident)) return null;
+    const w = wordAt(p, 0);
+    if (!std.mem.startsWith(u8, w, "__bridge")) return null;
+    const mark: u64 = if (eql(u8, w, "__bridge")) 0 else if (eql(u8, w, "__bridge_transfer")) objc.Mark.given else if (eql(u8, w, "__bridge_retained")) objc.Mark.take else return null;
+    p.next();
+    return mark;
 }
 
 // ---- protocols and arguments in angle brackets ----
@@ -511,11 +580,13 @@ fn head(p: *Parser, d: u32, optional: bool, h: *Head) Error!objc.Method {
         p.next();
         if (h.n == h.names.len) return error.NoSpace;
         masks[h.n + 1] = 0;
+        p.strong_said = false;
         var t = if (p.at(.l_paren)) try methodType(p, &masks[h.n + 1]) else try objc.idType(u);
         switch (u.types.kind(t)) {
             .array => t = try u.types.pointer(u.types.node(t).a),
             .func => t = try u.types.pointer(t),
             .void => return p.fail("a parameter cannot be void"),
+            .pointer => t = try outParameter(p, t),
             else => {},
         }
         var b: decls.Attributes = .{};
@@ -549,6 +620,7 @@ fn head(p: *Parser, d: u32, optional: bool, h: *Head) Error!objc.Method {
         .returns_retained = a.objc.returns_retained,
         .returns_unretained = a.objc.returns_unretained,
         .consumes_self = a.objc.consumes_self,
+        .family = a.objc.family,
         .result = result,
         .params = try u.makeList(u.stack.from(mark)),
         .owner = d,

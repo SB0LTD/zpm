@@ -32,6 +32,7 @@ const objc = @import("objc.sig");
 const lower = @import("lower.sig");
 const cpu_ = @import("cpu.sig");
 const gen_object = @import("gen_object.sig");
+const gen_arc = @import("gen_arc.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
 
@@ -397,7 +398,7 @@ pub fn throw(l: *Lower, x: *const Tree) Error!void {
     finish(l, mark);
     const info = try gen_virtual.infoOf(l, ty);
     var undoer: V = none;
-    if (lower.needsDestroying(l.u, ty)) {
+    if (lower.hasDestructor(l.u, ty)) {
         const f = try m.special(l.u.classType(ty).?, .destructor, l.loc);
         undoer = try l.addr(try l.global(try m.functionOf(f, .complete)));
     } else undoer = try l.con(l.ptr, 0);
@@ -539,6 +540,10 @@ fn parameter(l: *Lower, e: V, d: u32) Error!void {
         return l.atEnd(slot, of, d);
     }
     const p = try beginCatch(l, e, false);
+    if (objc.ownership(u, ty) != null) {
+        try gen_arc.hold(l, to.ref, ty, p);
+        return l.atEnd(slot, ty, d);
+    }
     if (u.types.kind(of) == .pointer) return l.write(of, to.ref, .{ .v = p });
     _ = try l.set(to, try l.get(.{ .ref = .{ .p = p }, .ty = of }));
 }

@@ -53,6 +53,8 @@ pub const Conv = struct {
     then: Rank = .exact,
     /// One that only C has: rules.sig.
     loose: ?rules.Loose = null,
+    /// `&error` where a function wants to leave an object: objc.writesBack.
+    write_back: bool = false,
 
     pub fn good(c: Conv) bool {
         return c.rank != .bad;
@@ -123,7 +125,7 @@ fn qualifies(p: *Parser, from: Type, to: Type) bool {
         b = t.node(b).a;
         const x = t.cvOf(a);
         const y = t.cvOf(b);
-        if (!y.covers(x)) return false;
+        if (!y.covers(x) or objc.ownersDiffer(p.u, a, b)) return false;
         if (x.is_const != y.is_const or x.is_volatile != y.is_volatile) {
             if (!all_const) return false;
         }
@@ -198,6 +200,11 @@ fn strict(p: *Parser, e: u32, from_: Type, to_: Type, where: u32) Error!Conv {
             const b = t.pointee(to);
             if (qualifies(p, from, to)) {
                 c.rank = .exact;
+                return c;
+            }
+            if (objc.writesBack(p.u, a, b)) {
+                c.rank = .conversion;
+                c.write_back = true;
                 return c;
             }
             if (!t.cvOf(b).covers(t.cvOf(a))) return c;
@@ -292,7 +299,7 @@ fn reference(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
     const steps: ?u8 = if (same) 0 else try baseSteps(p, x.ty, r, x.loc);
     const similar = steps == null and (qualifies(p, x.ty.bare(), r.bare()) and t.kind(r) != .record);
     if (steps != null or similar) {
-        const fits = cv_to.covers(cv_from);
+        const fits = cv_to.covers(cv_from) and !objc.ownersDiffer(u, cv_from, cv_to);
         const is_func = t.kind(x.ty) == .func;
         const direct = if (is_l) x.category == .lvalue else (x.category != .lvalue or is_func);
         if (direct and fits) {
@@ -1294,6 +1301,11 @@ pub fn apply(p: *Parser, e: u32, c: *const Conv, target: Type) Error!u32 {
         return construct(p, target, &.{e}, .{ .converting = true }, x.loc);
     }
     const v = try rvalue(p, e);
+    if (c.write_back) {
+        const y = try implicit(p, v, target.bare());
+        u.tree(y).value = objc.Mark.write_back;
+        return y;
+    }
     if (c.loose) |how| {
         if (how.warning.len != 0) u.log.note(.warning, x.loc, how.warning, none);
         const y = try implicit(p, v, target.bare());

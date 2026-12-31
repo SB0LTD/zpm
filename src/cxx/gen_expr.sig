@@ -30,6 +30,8 @@ const vectors = @import("vectors.sig");
 const gen_stmt = @import("gen_stmt.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
 const gen_block = @import("gen_block.sig");
+const gen_arc = @import("gen_arc.sig");
+const objc = @import("objc.sig");
 const blocks = @import("blocks.sig");
 const bindings = @import("bindings.sig");
 
@@ -88,8 +90,8 @@ pub fn expr(l: *Lower, i: u32) Error!Value {
         .index => return vectors.elementOf(l, &x),
         .binary => return binary(l, i, &x),
         .conditional => return conditional(l, &x),
-        .cast => return cast(l, i, &x),
-        .call => return call(l, i, &x, null),
+        .cast => return try gen_arc.cast(l, i, &x) orelse cast(l, i, &x),
+        .call => return if (gen_arc.isCounted(l, x.ty)) gen_arc.kept(l, i) else call(l, i, &x, null),
         // Of type void: nothing.
         .construct => return .none,
         .new => return gen_object.new(l, i, &x),
@@ -116,6 +118,7 @@ pub fn expr(l: *Lower, i: u32) Error!Value {
         .label_address => return .{ .v = try l.con(l.ptr, x.a) },
         .co_await => return l.expr(try gen_coroutine.wait(l, &x)),
         .statement_expr => {
+            if (x.a != none and gen_arc.isCounted(l, x.ty)) return gen_arc.kept(l, i);
             const w = try gen_stmt.enter(l, i, &x);
             var v: Value = .none;
             if (x.a != none) if (u.types.kind(x.ty) == .void) try l.discard(x.a) else {
@@ -202,6 +205,7 @@ pub fn discard(l: *Lower, i: u32) Error!void {
             l.full.conditional -= 1;
             return l.enter(end);
         },
+        .call => if (x.category == .prvalue and gen_arc.isCounted(l, x.ty)) return gen_arc.unused(l, i, &x),
         else => {},
     }
     if (x.category != .prvalue) {
@@ -263,7 +267,17 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
         .compound_literal => {
             const v = u.decl(x.a).*;
             if (!v.flags.static) {
-                if (lower.needsDestroying(u, v.ty)) return l.no(i, "a compound literal whose object has to be destroyed is not supported");
+                const ends = lower.needsDestroying(u, v.ty);
+                if (ends and !objc.isManaged(u, v.ty)) return l.no(i, "a compound literal whose object has to be destroyed is not supported");
+                if (ends) {
+                    // It lives as long as the block around it.
+                    const z = try l.measure(v.ty);
+                    const slot = try l.newSlot(z.size, z.alignment);
+                    try l.setLocal(x.a, .{ .slot = slot });
+                    try l.initialize(v.init, .{ .ref = try l.slotRef(slot), .ty = v.ty });
+                    try l.later(slot, v.ty, true);
+                    return named(l, i, x.a, x.ty);
+                }
                 if (try l.localRef(x.a) == null) {
                     const z = try l.measure(v.ty);
                     try l.setLocal(x.a, .{ .slot = try l.newSlot(z.size, z.alignment) });
@@ -498,6 +512,7 @@ fn atomicAssign(l: *Lower, i: u32, x: *const Tree) Error!Value {
 /// The right side is computed first.
 fn assign(l: *Lower, i: u32, x: *const Tree) Error!LVal {
     const k: Kind = @fromBackingInt(x.sub);
+    if (k == .equal) if (objc.ownership(l.u, l.u.tree(x.a).ty)) |o| return gen_arc.assign(l, x, o);
     const v = try l.expr(x.b);
     const p = try l.place(x.a);
     if (l.isObject(p.ty)) return l.no(i, "an object is assigned by a function");
@@ -821,6 +836,7 @@ fn argument(l: *Lower, e: u32, ty: Type) Error!Arg {
         try l.later(slot, ty, false);
         return passed(l, ty, try l.slotRef(slot));
     }
+    if (gen_arc.lends(l, e)) |k| return .{ .x = .{ .v = try gen_arc.lend(l, k) }, .ty = ty, .t = try l.abiType(ty, false) };
     return .{ .x = try l.expr(e), .ty = ty, .t = try l.abiType(ty, false) };
 }
 /// The object, reference or value of type `ty` at `r` as an argument.
@@ -892,6 +908,12 @@ fn escalates(l: *const Lower) bool {
 
 /// The call `i`. `into`: where an object goes that the function returns.
 pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
+    const mark = l.nbacks;
+    const v = try plainCall(l, i, x, into);
+    if (l.nbacks != mark) try gen_arc.writeBack(l, mark);
+    return v;
+}
+fn plainCall(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     const u = l.u;
     const mark = l.m.work.pos;
     defer l.m.work.pos = mark;

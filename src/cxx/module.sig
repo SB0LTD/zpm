@@ -776,7 +776,7 @@ pub const Module = struct {
     /// Whether thread_local variable `d`, which is defined here, takes code to begin or end.
     pub fn isLively(m: *Module, d: u32) Error!bool {
         const g = try m.variableOf(d);
-        if (g.lively == null) g.lively = lower.needsDestroying(m.u, m.u.decl(d).ty) or try m.startOf(d) == .dynamic;
+        if (g.lively == null) g.lively = lower.hasDestructor(m.u, m.u.decl(d).ty) or try m.startOf(d) == .dynamic;
         return g.lively.?;
     }
     /// The function that gives the address of variable `d`; null: the variable can be taken as it is.
@@ -1115,7 +1115,7 @@ pub const Module = struct {
                 if (x.flags.used or x.flags.made_here) return m.need(try m.variableOf(d));
                 // Members of templates only when they are used.
                 if (m.isTemplated(d)) return;
-                if (try m.bindingOf(d) != .external and !x.flags.outside and !lower.needsDestroying(u, x.ty) and try m.startOf(d) != .dynamic) return;
+                if (try m.bindingOf(d) != .external and !x.flags.outside and !lower.hasDestructor(u, x.ty) and try m.startOf(d) != .dynamic) return;
                 try m.need(try m.variableOf(d));
             },
             else => {},
@@ -1195,7 +1195,7 @@ pub const Module = struct {
             .variable => {
                 from = try m.startOf(g.decl);
                 const local = m.isOfFunction(g.decl);
-                const ends = lower.needsDestroying(u, g.ty);
+                const ends = lower.hasDestructor(u, g.ty);
                 const lively = (from == .dynamic or ends) and !local;
                 if (g.thread_local) {
                     if (g.binding == .external or g.binding == .weak) {
@@ -1243,7 +1243,7 @@ pub const Module = struct {
         x.bytes = bytes;
         x.relocs = relocs.slice();
         const cv = u.types.cvOf(g.ty);
-        const fixed = g.what == .object or u.types.isRef(g.ty) or (cv.is_const and !cv.is_volatile and !m.hasMutable(cv) and !lower.needsDestroying(u, g.ty));
+        const fixed = g.what == .object or u.types.isRef(g.ty) or (cv.is_const and !cv.is_volatile and !m.hasMutable(cv) and !lower.hasDestructor(u, g.ty));
         x.kind = if (!fixed) .data else if (x.relocs.len != 0) .relro else .rodata;
         return backend.object(m, &x);
     }

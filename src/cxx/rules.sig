@@ -15,6 +15,7 @@ const exprs = @import("expr.sig");
 const check = @import("check.sig");
 const convert = @import("convert.sig");
 const constant = @import("constant.sig");
+const objc = @import("objc.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -40,6 +41,7 @@ pub fn loosely(p: *const Parser, from: Type, to: Type) ?Loose {
     if (f != .pointer or k != .pointer) return null;
     const a = t.pointee(from);
     const b = t.pointee(to);
+    if (objc.ownersDiffer(p.u, a, b)) return null;
     const drops = !t.cvOf(b).covers(t.cvOf(a));
     if (t.kind(a) == .void or t.kind(b) == .void) return .{ .warning = if (drops) "this conversion forgets 'const'" else "" };
     if (t.cvOf(a).sameBare(t.cvOf(b))) return .{ .warning = "this conversion forgets 'const'" };

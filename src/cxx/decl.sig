@@ -769,7 +769,7 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
     if (s.ty != types.no_type) {
         if (is_atomic) s.ty = try u.types.atomic(s.ty);
         s.ty = try vectorType(p, &s.attributes, s.ty, s.loc);
-        s.ty = try u.types.withCv(s.ty, is_const, is_volatile);
+        s.ty = objc_decl.withOwner(p, try u.types.withCv(s.ty, is_const, is_volatile), &s.attributes);
     } else if (is_const or is_volatile) return p.failAt(s.loc, "a type is expected here", none);
     return s;
 }
@@ -843,7 +843,7 @@ fn pointers(p: *Parser, from: Type) Error!Type {
         switch (p.kind()) {
             .star => {
                 p.next();
-                t = try qualified(p, try u.types.pointer(t));
+                t = try qualified(p, try objc_decl.pointerTo(p, t));
             },
             .amp => {
                 p.next();
@@ -859,10 +859,11 @@ fn pointers(p: *Parser, from: Type) Error!Type {
                 var a: Attributes = .{};
                 try attributes(p, &a);
                 p.marks.join(a.marks);
+                t = objc_decl.withOwner(p, t, &a);
             },
             .caret => {
                 if (!u.options.blocks) return p.fail("blocks are switched off: -fblocks");
-                t = try blocks.pointerTo(p, t);
+                t = try objc_decl.blockPointerTo(p, t);
                 p.next();
                 t = try qualified(p, t);
             },
@@ -894,6 +895,7 @@ fn qualified(p: *Parser, from: Type) Error!Type {
             var a: Attributes = .{};
             try attributes(p, &a);
             p.marks.join(a.marks);
+            t = objc_decl.withOwner(p, t, &a);
         },
         else => return t,
     };
@@ -1082,6 +1084,9 @@ fn parameter(c: *ParamContext, p: *Parser) Error!void {
         c.explicit_this = true;
     }
     const start = p.pos;
+    const around = p.strong_said;
+    defer p.strong_said = around;
+    p.strong_said = false;
     const s = try specifiers(p, false);
     if (s.ty == types.no_type) return p.fail("the type of a parameter is expected here");
     if (u.types.classToFind(s.ty)) |t| return p.failAt(s.loc, "the type of a parameter needs the arguments of the template '{s}'", u.decl(t).name);
@@ -1094,6 +1099,7 @@ fn parameter(c: *ParamContext, p: *Parser) Error!void {
         .array => t = try u.types.pointer(u.types.node(t).a),
         .func => t = try u.types.pointer(t),
         .void => if (d.name.sym != none or c.count != 0 or !p.at(.r_paren)) return p.failAt(s.loc, "a parameter cannot be void", none),
+        .pointer => t = try objc_decl.outParameter(p, t),
         else => {},
     }
     var x: unit.Decl = .{ .kind = .parameter, .name = d.name.sym, .loc = d.loc, .scope = p.scope, .ty = t, .a = c.count };
@@ -2101,6 +2107,7 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         if (s.attributes.asm_name != none) x.asm_name = s.attributes.asm_name;
         try setLinkage(p, old, &s.attributes);
         const o = u.funcOf(old);
+        o.returns_retained = o.returns_retained or s.attributes.objc.returns_retained;
         if (o.reading or o.body != none or !o.body_tokens.empty()) {
             // The body names the parameters it was written with: a friend declaration in a class that is
             // completed in the middle of it, for one.
@@ -2159,6 +2166,7 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         .deduce_result = check.hasAuto(p, u.types.node(ty).a),
         .noexcept_tokens = part.noexcept_tokens,
         .requires_tokens = part.requires_tokens,
+        .returns_retained = s.attributes.objc.returns_retained,
     };
     const f = if (detached != none) try newDetached(u, own, how) else try u.newFunction(own, how);
     if (!s.explicit_condition.empty()) u.funcOf(f).explicit = try readCondition(p, s.explicit_condition);

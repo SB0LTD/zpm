@@ -33,6 +33,9 @@ const gen_stmt = @import("gen_stmt.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const gen_block = @import("gen_block.sig");
+const gen_arc = @import("gen_arc.sig");
+const objc = @import("objc.sig");
+const blocks = @import("blocks.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
 const variadic_ = @import("variadic.sig");
 const atomics = @import("atomics.sig");
@@ -235,7 +238,16 @@ pub fn clobbers(abi: cabi.Abi) struct { gp: u32, sse: u32 } {
 
 /// Whether something happens at the end of the life of an object of this type.
 pub fn needsDestroying(u: *const unit.Unit, ty: Type) bool {
+    return objc.isManaged(u, ty) or hasDestructor(u, ty);
+}
+/// The same without the variables whose objects ARC counts: static ones keep them to the end.
+pub fn hasDestructor(u: *const unit.Unit, ty: Type) bool {
     const c = u.classType(u.types.cvOf(ty)) orelse return false;
+    if (u.classOf(c).block) {
+        // Its captures are destroyed one by one.
+        for (u.fieldsOf(c)[blocks.head_fields..]) |f| if (!u.types.isRef(u.decl(f).ty) and needsDestroying(u, u.decl(f).ty)) return true;
+        return false;
+    }
     // Which member of an unnamed union is there only the program knows: it destroys that itself.
     if (isUnnamedUnion(u, c)) return false;
     return !u.classOf(c).trivial_destructor;
@@ -452,6 +464,9 @@ pub const Lower = struct {
 
     full: Full = .{},
     extended: Extended = .{},
+    /// Variables that get a result when the call at hand is over: gen_arc.sig.
+    backs: [16]gen_arc.Back = undefined,
+    nbacks: u32 = 0,
 
     /// Of a variadic function: what its named parameters use, and where the registers are saved.
     va: struct { on: bool = false, gp: u32 = 0, sse: u32 = 0, stack: i64 = 0, area: u32 = none } = .{},
@@ -547,8 +562,12 @@ pub const Lower = struct {
             return gen_object.deleting(l, d);
         }
         if (written) try l.m.readBody(d);
-        if (u.funcOf(d).co != none) return gen_coroutine.start(l, d);
+        if (u.funcOf(d).co != none) {
+            if (u.options.arc) return l.fail("coroutines are not supported yet with ARC");
+            return gen_coroutine.start(l, d);
+        }
         try l.parameters(d);
+        try gen_arc.parameters(l, d);
         const y = u.funcOf(d).*;
         l.body = y.body;
         switch (y.role) {
@@ -560,6 +579,8 @@ pub const Lower = struct {
             },
         }
         // The end of the body.
+        if (l.nbacks != 0) return l.fail("the address of a variable is given for a result where that is not supported yet");
+        if (u.options.arc) try l.leave(0);
         if (l.returnsThis(d, v)) return l.returnValue(.{ .v = try l.this() });
         if (l.result.rep == .none and !l.result.by_address and l.ret.kind == .ignore) return l.returnValue(.none);
         if (isMain(u, d)) return l.returnValue(.{ .v = try l.con(.i32, 0) });
@@ -921,6 +942,7 @@ pub const Lower = struct {
     }
 
     pub fn get(l: *Lower, x: LVal) Error!Value {
+        if (objc.isWeak(l.u, x.ty)) return gen_arc.loadWeak(l, x);
         if (l.u.types.kind(x.ty) == .atomic) return atomics.read(l, x.ref, x.ty, null);
         const rep = l.repOf(x.ty);
         const b = x.bits orelse return l.read(x.ty, x.ref);

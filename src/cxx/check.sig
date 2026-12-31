@@ -1370,6 +1370,7 @@ fn cast(p: *Parser, x: *const Tree) Error!Tree {
     const u = p.u;
     const t = &u.types;
     const kind: unit.CastKind = @fromBackingInt(x.sub);
+    if (x.value != 0 and u.options.arc) return objc_expr.bridge(p, x);
     var y = x.*;
     const target = x.ty;
     const e = if (t.isRef(target) or t.kind(target) == .pointer or t.kind(target) == .member_ptr) x.a else try single(p, x.a);
@@ -2043,7 +2044,11 @@ fn replaceAuto(p: *Parser, pattern: Type, part: Type, from: Type) Error!?Type {
 fn putAuto(p: *Parser, pattern: Type, found: Type) Error!Type {
     const t = &p.u.types;
     var r = switch (t.kind(pattern)) {
-        .auto => return t.withCv(found, pattern.is_const, pattern.is_volatile),
+        .auto => {
+            var x = try t.withCv(found, pattern.is_const, pattern.is_volatile);
+            if (pattern.own != .strong) x.own = pattern.own;
+            return x;
+        },
         .pointer => try t.pointer(try putAuto(p, t.node(pattern).a, found)),
         .lref => return t.lref(try putAuto(p, t.node(pattern).a, found)),
         .rref => return t.rref(try putAuto(p, t.node(pattern).a, found)),
@@ -2053,6 +2058,7 @@ fn putAuto(p: *Parser, pattern: Type, found: Type) Error!Type {
     r.is_const = pattern.is_const;
     r.is_volatile = pattern.is_volatile;
     r.is_restrict = pattern.is_restrict;
+    r.own = pattern.own;
     return r;
 }
 
