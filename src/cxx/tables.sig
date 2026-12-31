@@ -166,6 +166,9 @@ pub fn infoOf(m: *Module, of: Type) Error!*Global {
     if (m.known.get(key)) |g| return m.globals.at(g);
     var w: Where = .{ .binding = .once };
     if (isFundamental(m, ty)) {
+        // `long double` and `__float128` may be one type for the ABI: then they have one of these.
+        const link = try linkFor(m, .typeinfo, ty, false);
+        if (m.links.get(try u.symbols.intern(link))) |g| return m.globals.at(g);
         w = .{ .binding = .external, .defined = m.fundamentals };
     } else {
         const class = try convert_.needClass(m.p, ty, 0);

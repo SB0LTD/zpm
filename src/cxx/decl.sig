@@ -2199,7 +2199,7 @@ fn declareAlias(p: *Parser, name: Sym, t: Type, where: u32, access: unit.Access,
     try kept.item(p, .{ .kind = .alias, .a = own, .loc = where, .scope = p.scope });
     // Memory behind a pointer is read as its type says.
     if (own_alignment != 0 and !u.types.isDependent(t) and own_alignment < (try layout.sizeOf(u, t, where)).alignment) switch (u.target.arch) {
-        .x86, .x86_64, .aarch64, .wasm32, .wasm64, .avr, .s390x, .powerpc64, .powerpc64le => {},
+        .x86, .x86_64, .aarch64, .wasm32, .wasm64, .avr, .s390x, .loongarch64, .powerpc64, .powerpc64le => {},
         else => return p.failAt(where, "a type with a smaller alignment is not supported for this processor", none),
     };
     // typedef struct { } S; gives the class its name for linkage.
