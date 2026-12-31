@@ -1427,7 +1427,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
             const i = &f.insts[v];
-            count += if (i.op == .call or i.op == .ret) 24 else if (i.op == .table) 2 * f.entries(v).len + 8 else 1;
+            count += if (i.op == .call or i.op == .ret) 24 else if (i.op == .table) 2 * f.entries(v).len + 8 else if (i.op == .bits) 12 else 1;
             if (i.op == .frame or (i.op == .param and @as(ir.Loc, @bitCast(i.aux)).kind == .stack)) record = true;
             if (i.op == .ret and i.imm != 0) {
                 // An indirect target passes through the link register.
