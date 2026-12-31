@@ -215,6 +215,19 @@ pub const Rounds = struct {
         return std.mem.alignForward(usize, (in + cut - 1) / cut, least_part);
     }
 
+    /// The attention of a piece of a prompt (`a`: as for `Attend`), when it is
+    /// one that `several` is made for; false: nothing was done.
+    pub fn prompt(r: *const Rounds, c: *Card, a: Args) card.Error!bool {
+        // With few rows a block has little to do for what it brings.
+        if (a.n[0] < 16 or a.n[2] != 128 or a.n[6] != 128 or a.p[5] != 0) return false;
+        // Few rows leave room for more heads.
+        var heads: u32 = if (a.n[0] > 32) 2 else 4;
+        while (a.n[4] % heads != 0) heads /= 2;
+        var b = a;
+        b.p[6] = heads;
+        try r.start(c, .several, b);
+        return true;
+    }
     /// The attention of single queries (`a`: as for `Look`), when it is one
     /// that `Gaze` is made for; false: nothing was done. `longest`: the keys
     /// that the query with most of them sees.
@@ -498,6 +511,46 @@ test "attention in spans gives what one query and head at a time give" {
         try std.testing.expect(try tried.rounds.look(c, .f16, a, @min(2000, sees)));
         try c.get(std.mem.sliceAsBytes(&S.other), a.p[3]);
         for (S.one, S.other) |x, y| try std.testing.expectApproxEqAbs(x, y, 5e-3);
+    }
+}
+test "attention of several heads gives what one at a time gives" {
+    tried = .{};
+    try tried.open();
+    defer tried.close();
+    const places = 4096;
+    const S = struct {
+        // Two slots of two groups, keys and then values.
+        var kept: [2 * 4 * places * 128]f16 = undefined;
+        var q: [512 * 32 * 128]f16 = undefined;
+        var one: [512 * 32 * 128]f32 = undefined;
+        var other: [512 * 32 * 128]f32 = undefined;
+    };
+    for (&S.kept) |*to| to.* = @floatCast(Tried.number());
+    for (&S.q) |*to| to.* = @floatCast(Tried.number());
+    const c = &tried.card;
+    const q = c.memory + (20 << 20);
+    const out = c.memory + (30 << 20);
+    try c.put(c.memory, std.mem.sliceAsBytes(&S.kept));
+    try c.put(q, std.mem.sliceAsBytes(&S.q));
+    const Try = struct { rows: u32, place: u32, sees: u32, shared: u32, cap: f32 = 0 };
+    for ([_]Try{ .{ .rows = 512, .place = 3000, .sees = 1 << 30, .shared = 16 }, .{ .rows = 512, .place = 3584, .sees = 2048, .shared = 16 }, .{ .rows = 100, .place = 0, .sees = 1 << 30, .shared = 16 }, .{ .rows = 30, .place = 5000, .sees = 700, .shared = 16, .cap = 20 }, .{ .rows = 17, .place = 60, .sees = 9, .shared = 2 } }) |x| {
+        var a: Args = .{ .f = .{ 0.7, x.cap } };
+        a.p[0..4].* = .{ q, c.memory, c.memory + 2 * places * 128 * 2, out };
+        a.n = .{ x.rows, x.place, 128, 32, x.shared, 32 * 128, 128, places, 0, x.sees, 4, 1 };
+        var took: [2]f64 = undefined;
+        for (0..2) |new| {
+            a.p[3] = out + new * (12 << 20);
+            const start = std.Io.Clock.awake.now(std.testing.io);
+            for (0..20) |_| if (new == 0) try c.team(.attend_f16, a) else try std.testing.expect(try tried.rounds.prompt(c, a));
+            try c.wait();
+            took[new] = @as(f64, @floatFromInt(@as(i64, @intCast(start.untilNow(std.testing.io, .awake).nanoseconds)))) / 20;
+        }
+        const all = x.rows * 32 * 128;
+        try c.get(std.mem.sliceAsBytes(S.one[0..all]), out);
+        try c.get(std.mem.sliceAsBytes(S.other[0..all]), a.p[3]);
+        const macs = @as(f64, @floatFromInt(all)) * 2 * @as(f64, @floatFromInt(@min(x.sees, x.place + x.rows)));
+        std.debug.print("{d} rows from {d} on: {d:.1} and now {d:.1} T/s\n", .{ x.rows, x.place, macs / took[0] / 1e3, macs / took[1] / 1e3 });
+        for (S.one[0..all], S.other[0..all]) |p, o| try std.testing.expectApproxEqAbs(p, o, 5e-3);
     }
 }
 test "the likeliest words are those of a plain search" {

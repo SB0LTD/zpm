@@ -1312,6 +1312,7 @@ pub const Part = struct {
                 b.p[4] = 0;
                 b.n[1] = rows[0].place;
                 b.n[11] = rows[0].slot;
+                if (p.plan.kind == .f16 and p.rounds.on() and try p.rounds.prompt(c, b)) continue;
                 try c.team(switch (p.plan.kind) {
                     inline else => |kind| @field(kernels.Team, "attend_" ++ @tagName(kind)),
                 }, b);

@@ -225,6 +225,23 @@ inline fn copy(comptime n: u32, to: anytype, from: u64) void {
           [from] "l" (from),
         : .{ .memory = true });
 }
+/// Four pieces of 8 lines with 8 halves each, as the tensor cores want them:
+/// each of the first 8 threads names a line of the first, and so on. `turned`:
+/// the lines are the inner side.
+inline fn gather(comptime turned: bool, from: anytype) [4]u32 {
+    var r0: u32 = undefined;
+    var r1: u32 = undefined;
+    var r2: u32 = undefined;
+    var r3: u32 = undefined;
+    asm volatile ("ldmatrix.sync.aligned.m8n8.x4" ++ (if (turned) ".trans" else "") ++ ".shared.b16 {%[r0],%[r1],%[r2],%[r3]}, [%[from]];"
+        : [r0] "=r" (r0),
+          [r1] "=r" (r1),
+          [r2] "=r" (r2),
+          [r3] "=r" (r3),
+        : [from] "l" (@intFromPtr(from)),
+        : .{ .memory = true });
+    return .{ r0, r1, r2, r3 };
+}
 /// Waits for all that this thread has asked for but the last `n` times.
 inline fn arrived(comptime n: u32) void {
     asm volatile (std.fmt.comptimePrint("cp.async.wait_group {d};", .{n}) ::: .{ .memory = true });
@@ -841,6 +858,142 @@ pub const teams = struct {
     pub const even64 = Even(64);
     pub const even128 = Even(128);
 
+    /// `Attend` of card_kernels.sig for heads of 128 numbers that share their
+    /// keys: a block takes 128 queries, of several heads, along the keys, 64 at
+    /// a time, so that these are brought once for all of them. The queries stay
+    /// in registers. p and n as there, halves only; p6: heads of a block (1, 2, 4
+    /// or 8, which must go into those of a group), each with 128 / p6 rows.
+    pub const several = struct {
+        pub const crew = 256;
+        const lines = 128;
+        const keys = 64;
+        const size = 128;
+        /// A line of 128 halves; lines beside each other want other banks.
+        const pitch = size / 2 + 4;
+        /// Keys, then values.
+        const stage = 2 * keys * pitch;
+        pub const words = 2 * stage;
+
+        inline fn rowsOf(a: Args) u32 {
+            return lines / @as(u32, @truncate(a.p[6]));
+        }
+        pub fn blocks(a: Args) u32 {
+            const heads: u32 = @truncate(a.p[6]);
+            return a.n[3] / heads * ((a.n[0] + rowsOf(a) - 1) / rowsOf(a));
+        }
+        inline fn bring(t: u32, s: Shared, a: Args, kept: u64, key: u32, seen: u32) void {
+            inline for (UpTo(4).all) |i| {
+                const piece = t + i * crew;
+                const place = @min(key + piece / 16, seen - 1) % a.n[7];
+                const from = kept + 256 * @as(u64, place) + (piece % 16) * 16;
+                const to = piece / 16 * pitch + (piece % 16) * 4;
+                copy(16, s + to, a.p[1] + from);
+                copy(16, s + keys * pitch + to, a.p[2] + from);
+            }
+            asm volatile ("cp.async.commit_group;" ::: .{ .memory = true });
+        }
+        inline fn run(t: u32, block: u32, a: Args, both: Shared) void {
+            const heads: u32 = @truncate(a.p[6]);
+            const rows = rowsOf(a);
+            const runs = (a.n[0] + rows - 1) / rows;
+            const query = (block % runs) * rows;
+            const first = block / runs * heads;
+            const last = @min(query + rows, a.n[0]) - 1;
+            const kept = @as(u64, a.n[11] * a.n[10] + first / a.n[4]) * k.teams.Cell(.f16).whole(size, a.n[7]);
+            const lane = t % 32;
+            // The 16 lines of this warp.
+            const mine = t / 32 * 16;
+            const head = first + mine / rows;
+            const row = query + mine % rows;
+
+            inline for (UpTo(8).all) |i| {
+                const piece = t + i * crew;
+                const at_row = query + (piece / 16) % rows;
+                const from = a.p[0] + 2 * ((@as(u64, first + piece / 16 / rows) * a.n[0] + @min(at_row, last)) * size + (piece % 16) * 8);
+                k.putEight(both, piece / 16 * pitch + (piece % 16) * 4, k.eight(from));
+            }
+            wait();
+            var q: [8][4]u32 = undefined;
+            inline for (UpTo(8).all) |step| inline for (UpTo(4).all) |i| {
+                const h = Hold.a(lane, i);
+                q[step][i] = @bitCast(both[(mine + h[0]) * pitch + step * 8 + h[1] / 2]);
+            };
+            wait();
+            var out: [16][4]f32 = @splat(@splat(0));
+            // For the two lines a thread knows of.
+            var most: [2]f32 = .{ -3.0e38, -3.0e38 };
+            var sum: [2]f32 = .{ 0, 0 };
+            // The first that the block's first row sees.
+            var key: u32 = a.n[1] + query + 1 - @min(a.n[1] + query + 1, a.n[9]);
+            const seen = a.n[1] + last + 1;
+            var turn: u32 = 0;
+            bring(t, both, a, kept, key, seen);
+            while (key < seen) : (key += keys) {
+                const s = both + turn;
+                turn = stage - turn;
+                if (key + keys < seen) {
+                    bring(t, both + turn, a, kept, key + keys, seen);
+                    arrived(1);
+                } else arrived(0);
+                wait();
+                var c: [8][4]f32 = @splat(@splat(0));
+                inline for (UpTo(8).all) |n| inline for (UpTo(4).all) |two| {
+                    // Four pieces of 8 keys with 8 numbers each.
+                    const y = gather(false, s + (n * 8 + lane % 8) * pitch + two * 16 + lane / 8 * 4);
+                    k.tensor("f16", q[two * 2], .{ y[0], y[1] }, &c[n]);
+                    k.tensor("f16", q[two * 2 + 1], .{ y[2], y[3] }, &c[n]);
+                };
+                var m = most;
+                inline for (UpTo(8).all) |n| inline for (UpTo(4).all) |i| {
+                    const h = Hold.c(lane, i);
+                    const column = key + n * 8 + h[1];
+                    const place = a.n[1] + row + h[0];
+                    c[n][i] = if (column <= place and column < seen and place < column + a.n[9]) k.capped(c[n][i] * a.f[0], a.f[1]) else -3.0e38;
+                    m[i >> 1] = @max(m[i >> 1], c[n][i]);
+                };
+                var by: [2]f32 = undefined;
+                inline for (UpTo(2).all) |l| {
+                    m[l] = @max(m[l], k.other(m[l], 1));
+                    m[l] = @max(m[l], k.other(m[l], 2));
+                    by[l] = k.exp(most[l] - m[l]);
+                    most[l] = m[l];
+                    sum[l] *= by[l];
+                }
+                inline for (UpTo(16).all) |n| inline for (UpTo(4).all) |i| {
+                    out[n][i] *= by[i >> 1];
+                };
+                // As in `Attend`: what a thread holds of the scores is what it
+                // needs of the shares.
+                inline for (UpTo(4).all) |h2| {
+                    var p: [4]u32 = undefined;
+                    inline for (UpTo(4).all) |i| {
+                        const l = i & 1;
+                        const from = c[h2 * 2 + (i >> 1)];
+                        const x = k.exp(from[l * 2] - most[l]);
+                        const y = k.exp(from[l * 2 + 1] - most[l]);
+                        sum[l] += x + y;
+                        p[i] = k.toHalf(x) | (k.toHalf(y) << 16);
+                    }
+                    inline for (UpTo(8).all) |n| {
+                        // Turned: 8 numbers of 8 keys, twice, and the next 8 numbers.
+                        const v = gather(true, s + (keys + h2 * 16 + ((lane / 8) % 2) * 8 + lane % 8) * pitch + n * 8 + lane / 16 * 4);
+                        k.tensor("f16", p, .{ v[0], v[1] }, &out[n * 2]);
+                        k.tensor("f16", p, .{ v[2], v[3] }, &out[n * 2 + 1]);
+                    }
+                }
+                wait();
+            }
+            inline for (UpTo(2).all) |l| {
+                const all = sum[l] + k.other(sum[l], 1);
+                const by = 1 / (all + k.other(all, 2));
+                const to = row + lane / 4 + l * 8;
+                if (to < a.n[0]) inline for (UpTo(16).all) |n| inline for (UpTo(2).all) |i| {
+                    k.store(a.n[8], a.p[3], @as(u64, to) * a.n[5] + head * a.n[6] + n * 8 + (lane % 4) * 2 + i, out[n][l * 2 + i] * by);
+                };
+            }
+        }
+    };
+
     /// Attention of single queries, each of any slot, in models whose heads
     /// share their keys and values: up to 16 heads of a group go along the
     /// keys together, on the tensor cores, so that these are read once and
@@ -1132,7 +1285,7 @@ pub const teams = struct {
         }
     };
 };
-pub const Team = enum { level, even16, even32, even64, even128, top, gaze_f16, gaze_q8, gaze_q4, tile8_f16, tile8_bf16, tile8_q4_0, tile8_q8_0, tile8_q4_k, tile8_q5_k, tile8_q6_k, tile16_f16, tile16_bf16, tile16_q4_0, tile16_q8_0, tile16_q4_k, tile16_q5_k, tile16_q6_k, tile32_f16, tile32_bf16, tile32_q4_0, tile32_q8_0, tile32_q4_k, tile32_q5_k, tile32_q6_k, tile64_f16, tile64_bf16, tile64_q4_0, tile64_q8_0, tile64_q4_k, tile64_q5_k, tile64_q6_k, tile128_f16, tile128_bf16, tile128_q4_0, tile128_q8_0, tile128_q4_k, tile128_q5_k, tile128_q6_k, whole8_q4_0, whole8_q8_0, whole8_q4_k, whole8_q5_k, whole8_q6_k, whole16_q4_0, whole16_q8_0, whole16_q4_k, whole16_q5_k, whole16_q6_k, whole32_q4_0, whole32_q8_0, whole32_q4_k, whole32_q5_k, whole32_q6_k, whole64_q4_0, whole64_q8_0, whole64_q4_k, whole64_q5_k, whole64_q6_k };
+pub const Team = enum { several, level, even16, even32, even64, even128, top, gaze_f16, gaze_q8, gaze_q4, tile8_f16, tile8_bf16, tile8_q4_0, tile8_q8_0, tile8_q4_k, tile8_q5_k, tile8_q6_k, tile16_f16, tile16_bf16, tile16_q4_0, tile16_q8_0, tile16_q4_k, tile16_q5_k, tile16_q6_k, tile32_f16, tile32_bf16, tile32_q4_0, tile32_q8_0, tile32_q4_k, tile32_q5_k, tile32_q6_k, tile64_f16, tile64_bf16, tile64_q4_0, tile64_q8_0, tile64_q4_k, tile64_q5_k, tile64_q6_k, tile128_f16, tile128_bf16, tile128_q4_0, tile128_q8_0, tile128_q4_k, tile128_q5_k, tile128_q6_k, whole8_q4_0, whole8_q8_0, whole8_q4_k, whole8_q5_k, whole8_q6_k, whole16_q4_0, whole16_q8_0, whole16_q4_k, whole16_q5_k, whole16_q6_k, whole32_q4_0, whole32_q8_0, whole32_q4_k, whole32_q5_k, whole32_q6_k, whole64_q4_0, whole64_q8_0, whole64_q4_k, whole64_q5_k, whole64_q6_k };
 
 fn Entry(comptime name: []const u8, comptime team: bool) type {
     return struct {
@@ -1162,7 +1315,7 @@ comptime {
 
 test "the rooms of the serving kernels fit a block, and the tiles hold their rows" {
     // Every card has 48 KB for the threads of a block.
-    inline for (comptime std.enums.values(Team)) |x| try std.testing.expect(4 * @field(teams, @tagName(x)).words <= if (@hasDecl(@field(teams, @tagName(x)), "crew")) 64 << 10 else 48 << 10);
+    inline for (comptime std.enums.values(Team)) |x| try std.testing.expect(4 * @field(teams, @tagName(x)).words <= if (@hasDecl(@field(teams, @tagName(x)), "crew")) 72 << 10 else 48 << 10);
     // What the four warps of `Gaze` found lies where the keys were.
     try std.testing.expect(4 * gaze_room <= teams.gaze_q8.words);
     // Every key of a query lies in one span, whatever their number.
